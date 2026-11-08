@@ -131,6 +131,11 @@ ExecResult execute_command(char *const argv[], int timeout_sec, char *out_buf, s
         return res;
     }
 
+    /* Resolved before fork: the child of a multithreaded process may only
+     * call async-signal-safe functions (snprintf/access are not). */
+    char resolved[PATH_MAX];
+    int have_path = resolve_trusted_path(argv[0], resolved, sizeof(resolved));
+
     int pipefd[2];
     if (pipe(pipefd) != 0) {
         return res;
@@ -179,14 +184,9 @@ ExecResult execute_command(char *const argv[], int timeout_sec, char *out_buf, s
         as_limit.rlim_max = as_limit.rlim_cur;
         setrlimit(RLIMIT_AS, &as_limit);
 
-        {
-            char resolved[PATH_MAX];
-            if (resolve_trusted_path(argv[0], resolved, sizeof(resolved))) {
-                execv(resolved, argv);
-            }
-            /* Not found in a trusted directory, or exec itself failed --
-             * never fall back to execvp()'s $PATH search here. */
-        }
+        if (have_path) execv(resolved, argv);
+        /* Not found in a trusted directory, or exec itself failed --
+         * never fall back to execvp()'s $PATH search here. */
         _exit(127);
     }
 

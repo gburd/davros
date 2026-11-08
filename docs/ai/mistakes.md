@@ -5,6 +5,18 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-08.
 
+### 2026-11-08 — Non-async-signal-safe calls after fork; racy lazy init of LUT tables
+- Found by the libxtc design review (§7.14 of `docs/design/libxtc-architecture.md`).
+- `cmd_exec.c` resolved the command path (`snprintf` + `access`) in the child after `fork()`.
+  In a multithreaded process (the server) only async-signal-safe calls are allowed there; a lock
+  held by another thread at fork time (stdio, malloc) can deadlock the child. Fix: resolve before
+  `fork`; the child only does `dup2`/`close`/`setrlimit`/`execv`/`_exit`.
+- `ternary_matmul_lut_avx512bw.c` built its digit tables on first call behind a plain `int`
+  flag, so two pool threads could race on it. The tables are constants: now `static const`
+  initializers, no init at all.
+- Prevention: nothing but async-signal-safe calls between `fork` and `exec`; constant tables are
+  initializers, not lazily built.
+
 ### 2026-11-08 — Remote stack overflow in the chat-template parser and macro renderer
 - Found by the libxtc design review (it sized fiber stacks and checked what recurses on a request
   path). `chat_template.cpp` is recursive descent with no depth bound: each `(` in an expression

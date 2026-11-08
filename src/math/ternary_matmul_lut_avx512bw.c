@@ -97,24 +97,11 @@ void lut_pack_weights(const int8_t *W, int K, int N, int8_t *P);
  * For L (bottom 2 trits), index t in [0,8]:
  *   d3[t] = t/3 - 1,  d4[t] = t%3 - 1
  */
-static int16_t g_d0[27], g_d1[27], g_d2[27];
-static int16_t g_d3[9],  g_d4[9];
-static int     g_digit_tables_init = 0;
-
-static void init_digit_tables(void) {
-    if (g_digit_tables_init) return;
-    int t;
-    for (t = 0; t < 27; t++) {
-        g_d0[t] = (int16_t)(t / 9     - 1);
-        g_d1[t] = (int16_t)(t / 3 % 3 - 1);
-        g_d2[t] = (int16_t)(t % 3     - 1);
-    }
-    for (t = 0; t < 9; t++) {
-        g_d3[t] = (int16_t)(t / 3 - 1);
-        g_d4[t] = (int16_t)(t % 3 - 1);
-    }
-    g_digit_tables_init = 1;
-}
+static const int16_t g_d0[27] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+static const int16_t g_d1[27] = { -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1 };
+static const int16_t g_d2[27] = { -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1 };
+static const int16_t g_d3[9]  = { -1, -1, -1, 0, 0, 0, 1, 1, 1 };
+static const int16_t g_d4[9]  = { -1, 0, 1, -1, 0, 1, -1, 0, 1 };
 
 /*
  * Balanced ternary multipliers:
@@ -384,7 +371,6 @@ void lut_mm_avx512bw(const int8_t * restrict A, const int8_t * restrict P,
                      int M, int K, int N, int32_t * restrict C) {
     assert(K % 5 == 0 && "K must be a multiple of 5 for 5-trit LUT kernel");
 
-    init_digit_tables();
 
     int K5     = K / 5;
     int n_full = N & ~31;
