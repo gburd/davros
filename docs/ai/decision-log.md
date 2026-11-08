@@ -4,6 +4,26 @@
 > Read at session start. Last updated: 2026-11-08. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-08 — davros direction: libxtc in the server, own scheduler, Vulkan first (proposed)
+
+- Inputs: `docs/research/llm-engines-survey.md`, `docs/design/libxtc-architecture.md`,
+  `docs/research/models-and-accelerators.md`, `docs/research/portability-audit.md`; order of work
+  in `docs/ROADMAP.md`. Status: proposed; the owner's open decisions are listed there.
+- libxtc runs the `--server` path only at first: one `xtc_app`, one I/O loop, pinned procs, HTTP
+  on fibers, one supervised `engine` proc replacing `generation_mutex`/`GenQueue`/`CancelState`.
+- The K-5 SIMD spin pool stays (bandwidth-bound tight loops must not migrate or yield); a
+  persistent device thread drives it and reports by message. GPU/NPU devices use the same shape.
+  No model compute or vendor runtime calls on fibers (256 KiB stacks).
+- `xtc_batch` is not used for scheduling: `xtc_batch_create` refuses once the loop has run
+  (`XTC_E_AGAIN`, checked in libxtc `src/ptc/batch.c`), which breaks restart, and its admission
+  model cannot express prefix-match slot choice. `xtc_tnt` isolates are not used either.
+- Accelerator completion: pollable fence fds exist only for Vulkan SYNC_FD, OpenCL
+  `cl_khr_external_semaphore_sync_fd`, DRM syncobj and IREE; Level Zero's external semaphores are
+  `OPAQUE_FD` (checked in oneapi-src/level-zero `ze_api.h`), not a sync_file. Others use a waiter
+  thread + `xtc_promise`.
+- Recommended first GPU backend: Vulkan, then Metal, then CUDA/HIP; Intel NPU via OpenVINO as an
+  experiment.
+
 ### 2026-11-08 — Fork Project Zero as davros; rename everything, no compatibility shims
 
 - Owner's decision: fork Project Zero v0.2.0+8 (`79f0f91`) as **davros**

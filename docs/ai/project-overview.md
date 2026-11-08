@@ -2,7 +2,7 @@
 
 > Canonical source of truth. Tool adapters (CLAUDE.md, AGENTS.md, gemini/GEMINI.md,
 > .github/copilot-instructions.md) summarize and link here. Keep this current.
-> Last updated: 2026-10-22.
+> Last updated: 2026-11-08.
 
 ## Purpose
 `davros` is a from-scratch, CPU-optimized LLM inference engine in C/C++ targeting
@@ -126,6 +126,13 @@ see `docs/RELEASING.md`).
   itself lives in `src/multimodal/vision_pipeline.c`, shared with the CLI's `--image`, active
   when the server is started with `--vision`/`--proj`).
 - **Conversion tools** (`tools/convert_*`, `import_model.py`) bridge HuggingFace → engine formats.
+
+## davros direction (2026-11-08)
+Order of work and owner decisions: **`docs/ROADMAP.md`**. It draws on
+`docs/research/llm-engines-survey.md` (competitor engines, gap list),
+`docs/design/libxtc-architecture.md` (libxtc migration design, phases P0–P6),
+`docs/research/models-and-accelerators.md` (model coverage, GPU/NPU backends) and
+`docs/research/portability-audit.md` (Linux/macOS/Windows/FreeBSD/Solnix).
 
 ## Reference reports
 `docs/REGRESSION_VERIFICATION_2026-06-07.md`, `BENCHMARK_REPORT.md`,

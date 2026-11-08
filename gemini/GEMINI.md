@@ -10,9 +10,9 @@
 > (procedure in `docs/ai/tool-sync-policy.md`).
 
 ## What this project is
-CPU-optimized LLM inference engine in C99/C++17 — BitNet ternary + DeepSeek-V2 (MoE/MLA) — with
-an OpenAI-compatible HTTP API. Builds with `Makefile` (primary) and `CMakeLists.txt`.
-See `docs/ai/project-overview.md`.
+LLM inference engine in C99/C++17 (a fork of Project Zero) — BitNet ternary, MoE/MLA and dense
+GGUF models — with an OpenAI-compatible HTTP API. Builds with `Makefile` (primary) and
+`CMakeLists.txt`. See `docs/ai/project-overview.md`; order of work: `docs/ROADMAP.md`.
 
 ## Durable rules (summary — full text in `docs/ai/engineering-rules.md`)
 - Extreme modularity; reuse existing patterns (`simd_dispatch`, GGUF reader, `tn_aligned_*`,

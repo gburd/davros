@@ -116,7 +116,8 @@ make dist      # portable x86-64 binary, as shipped in releases
 Kernels are in [src/math/](src/math/), model loading in [src/core/](src/core/), the forward pass
 in [src/transformer/](src/transformer/), the server in [src/api/](src/api/) and the web UI in
 [webui/src/](webui/src/). How the kernels work: [docs/KERNEL_INTERNALS.md](docs/KERNEL_INTERNALS.md).
-What is done and planned: [docs/architecture/IMPLEMENTATION_PLAN.md](docs/architecture/IMPLEMENTATION_PLAN.md).
+What is planned: [docs/ROADMAP.md](docs/ROADMAP.md). Project Zero's phase history:
+[docs/architecture/IMPLEMENTATION_PLAN.md](docs/architecture/IMPLEMENTATION_PLAN.md).
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Open problems where help is
 welcome:
