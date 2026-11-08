@@ -301,7 +301,53 @@ static void test_method_call_on_variable_still_works(void) {
     }
 }
 
+/* ================================================================
+ * Nesting and recursion are bounded (2026-11-08). A request may carry its
+ * own chat_template (allow_request_template is on by default), so a deeply
+ * nested expression or a self-calling macro must fail closed (NULL), not
+ * overflow the thread or fiber stack.
+ * ================================================================ */
+
+static void test_deep_nesting_fails_closed(void) {
+    const int depth = 20000;
+    char *tmpl = malloc((size_t)depth * 2 + 16);
+    TEST_ASSERT(tmpl != NULL, "alloc");
+    if (!tmpl) return;
+    char *p = tmpl;
+    p += sprintf(p, "{{ ");
+    for (int i = 0; i < depth; i++) *p++ = '(';
+    *p++ = '1';
+    for (int i = 0; i < depth; i++) *p++ = ')';
+    strcpy(p, " }}");
+    const char *roles[1] = {"user"};
+    const char *contents[1] = {"hi"};
+    char *out = chat_template_apply(tmpl, roles, contents, 1, "", "", 0);
+    TEST_ASSERT(out == NULL, "20000 nested parens -> NULL, no stack overflow");
+    free(out);
+    for (int i = 0; i < depth; i++) tmpl[3 + i] = i < 20 ? '(' : ' ';
+    for (int i = 0; i < depth; i++) tmpl[3 + depth + 1 + i] = i < 20 ? ')' : ' ';
+    out = chat_template_apply(tmpl, roles, contents, 1, "", "", 0);
+    TEST_ASSERT(out && strcmp(out, "1") == 0, "20 nested parens still render");
+    free(out);
+    free(tmpl);
+}
+
+static void test_recursive_macro_fails_closed(void) {
+    const char *tmpl = "{% macro f() %}{{ f() }}{% endmacro %}{{ f() }}";
+    const char *roles[1] = {"user"};
+    const char *contents[1] = {"hi"};
+    char *out = chat_template_apply(tmpl, roles, contents, 1, "", "", 0);
+    TEST_ASSERT(out == NULL, "self-recursive macro -> NULL, no stack overflow");
+    free(out);
+    const char *ok = "{% macro g(n) %}{% if n > 0 %}{{ n }}{{ g(n - 1) }}{% endif %}{% endmacro %}{{ g(5) }}";
+    out = chat_template_apply(ok, roles, contents, 1, "", "", 0);
+    TEST_ASSERT(out && strcmp(out, "54321") == 0, "bounded recursion still renders");
+    free(out);
+}
+
 int main(void) {
+    RUN_TEST(test_deep_nesting_fails_closed);
+    RUN_TEST(test_recursive_macro_fails_closed);
     RUN_TEST(test_kwarg_call_does_not_stall);
     RUN_TEST(test_dotted_set_mutates_namespace);
     RUN_TEST(test_macro_positional_and_default_args);

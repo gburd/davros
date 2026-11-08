@@ -5,6 +5,23 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-08.
 
+### 2026-11-08 — Remote stack overflow in the chat-template parser and macro renderer
+- Found by the libxtc design review (it sized fiber stacks and checked what recurses on a request
+  path). `chat_template.cpp` is recursive descent with no depth bound: each `(` in an expression
+  re-enters `parse_expr`, and a macro that calls itself re-enters `eval`/`exec`. Per-request
+  `chat_template` is on by default (`server_config.c`, cap 64 KiB), so one POST of
+  `{{ ((((…1…)))) }}` (20 000 parens, 40 KB) killed the server with SIGSEGV (reproduced against the
+  unmodified binary: exit 139, no response). The existing guards bounded iterations and output
+  size, not depth.
+- Fix: `TN_JINJA_MAX_DEPTH` (64) enforced by a `DepthGuard` in `parse_expr`/`parse_not`/
+  `parse_unary`/`parse_block` and on each macro call (counter on the root `Scope`); exceeding it
+  throws, which `chat_template_apply` already turns into NULL → HTTP 400. Tests:
+  `test_deep_nesting_fails_closed`, `test_recursive_macro_fails_closed` (and that 20-deep nesting and
+  bounded recursion still render). All 75 llama.cpp reference templates render byte-identically
+  before and after.
+- Prevention: any recursive parser or evaluator fed from a request gets a depth bound, sized for
+  the smallest stack it may run on (libxtc fibers will be far smaller than 8 MiB pthread stacks).
+
 ### 2026-11-08 — ARM dotprod ignored forced scalar; AVX tiers trusted CPUID without XGETBV
 - Found by the portability audit (`docs/research/portability-audit.md` §3.4, Phase 0.1/0.2).
 - `simd_dispatch.c`: every tier tested `!force_scalar` except `TN_HAS_ARM_DOTPROD`, so on any ARM

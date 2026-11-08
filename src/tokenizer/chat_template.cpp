@@ -323,9 +323,18 @@ using NodePtr = std::unique_ptr<Node>;
  *  SECTION 4 — PARSER
  * ======================================================================== */
 
+/* Nesting bound for the recursive-descent parser and for macro calls at
+ * render time (2026-11-08). Templates can come from a request
+ * (allow_request_template), so "{{ ((((...)))) }}" or a self-calling macro
+ * must fail closed, not overflow the stack. Each parser level costs ~1 KiB
+ * of stack across its ~12 frames (eval/exec more), so 64 keeps the worst
+ * case well inside a 1 MiB stack; real chat templates nest under 10. */
+#define TN_JINJA_MAX_DEPTH 64
+
 struct Parser {
     const std::vector<Token>& toks;
     size_t pos = 0;
+    int depth = 0;
 
     const Token& peek(int off = 0) const {
         size_t i = pos + (size_t)off;
@@ -357,6 +366,17 @@ struct Parser {
               ||k=="endblock"||k=="endmacro"||k=="endcall"
               ||k=="endfilter"||k=="endset";
     }
+};
+
+/* Counts one nesting level for the scope of a parse/render call. */
+struct DepthGuard {
+    int& d;
+    explicit DepthGuard(int& depth) : d(depth) {
+        if (++d > TN_JINJA_MAX_DEPTH) { --d; throw std::runtime_error("chat template nested too deeply"); }
+    }
+    ~DepthGuard() { --d; }
+    DepthGuard(const DepthGuard&) = delete;
+    DepthGuard& operator=(const DepthGuard&) = delete;
 };
 
 /* Forward declarations */
@@ -571,6 +591,7 @@ static NodePtr parse_filter(Parser& p) {
 
 /* ---- Unary minus ---- */
 static NodePtr parse_unary(Parser& p) {
+    DepthGuard g(p.depth);
     if (p.is(TK::Minus)) {
         p.next();
         auto u = std::make_unique<Node>(NT::Unop);
@@ -658,6 +679,7 @@ static NodePtr parse_compare(Parser& p) {
 
 /* ---- not ---- */
 static NodePtr parse_not(Parser& p) {
+    DepthGuard g(p.depth);
     if (p.kw("not")) {
         p.next();
         auto u = std::make_unique<Node>(NT::Unop); u->sval="not";
@@ -693,6 +715,7 @@ static NodePtr parse_or(Parser& p) {
 
 /* ---- Ternary: value if cond else other ---- */
 static NodePtr parse_expr(Parser& p) {
+    DepthGuard g(p.depth);
     auto n = parse_or(p);
     if (p.kw("if")) {
         p.next();
@@ -854,6 +877,7 @@ static NodePtr parse_stmt(Parser& p) {
 }
 
 static NodePtr parse_block(Parser& p) {
+    DepthGuard g(p.depth);
     auto blk = std::make_unique<Node>(NT::Block);
     /* Deterministic non-termination guard: parse_stmt must strictly advance
      * p.pos every call (Parser::next() is a no-op once pos==toks.size()-1,
@@ -926,10 +950,14 @@ public:
         return it != root().macros_.end() ? it->second : nullptr;
     }
 
+    /* Live macro-call depth, kept on the root (TN_JINJA_MAX_DEPTH). */
+    int& macro_depth() { return root().macro_depth_; }
+
 private:
     std::map<std::string, Value> vars_;
     std::map<std::string, const Node*> macros_;
     Scope* parent_ = nullptr;
+    int macro_depth_ = 0;
 };
 
 static Value eval(const Node* n, Scope& sc);
@@ -1242,6 +1270,7 @@ static Value eval(const Node* n, Scope& sc) {
             if (fname=="list") { Value a; a.type=VType::Array; return a; }
 
             if (const Node* def = sc.find_macro(fname)) {
+                DepthGuard g(sc.macro_depth());
                 /* Macros execute in their *definition* scope (root), not
                  * the call site's — matches real Jinja and keeps this
                  * simple (no closures to capture). ch[0]=body,

@@ -35,6 +35,10 @@ section becomes the version's entry and is published as its release notes. Writi
 - Fix AVX2/AVX-512 kernels being selected when the CPU has them but the OS has not enabled their register state (XGETBV check); such hosts now fall back to a supported tier instead of crashing with SIGILL.
 - Align the right border of the startup "Hardware Profile" box; rows were padded to different widths.
 
+### Security
+
+- Fix a server crash from one request: a `chat_template` with deeply nested parentheses (thousands of `(`) or a macro that calls itself overflowed the stack in the template parser and renderer. Nesting is now capped at 64 levels and such a template is refused with HTTP 400. Affects Project Zero 0.2.0 and earlier with `--server`, where per-request templates are allowed by default.
+
 ## [0.2.0] - 2026-10-22
 
 ### Changed
