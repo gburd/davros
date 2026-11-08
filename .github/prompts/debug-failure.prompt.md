@@ -1,6 +1,6 @@
 ---
 mode: agent
-description: Diagnose a project-zero build/test/CI failure to root cause.
+description: Diagnose a davros build/test/CI failure to root cause.
 ---
 Debug methodically:
 1. Reproduce locally with the exact failing command (note compiler + platform; clang ASan is

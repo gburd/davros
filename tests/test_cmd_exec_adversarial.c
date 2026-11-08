@@ -141,7 +141,7 @@ static void test_symlink_escape_now_blocked(void) {
      * run, 2026-09-21. mkstemp() under the system tmp dir gives a target
      * that's guaranteed to exist and guaranteed outside CWD on every POSIX
      * platform this project targets. */
-    char target_template[] = "/tmp/pz_symlink_escape_target_XXXXXX";
+    char target_template[] = "/tmp/davros_symlink_escape_target_XXXXXX";
     int target_fd = mkstemp(target_template);
     if (target_fd < 0) {
         printf("  SKIP: could not create outside-CWD target file (%s)\n", strerror(errno));
@@ -194,7 +194,7 @@ static void test_shell_metacharacters_are_literal(void) {
     char *a[] = {"ls", "; rm -rf /", NULL};
     assert_allowed_by_policy(a, "'; rm -rf /' is policy-allowed as a literal filename candidate");
     /* Proof it's inert: run it for real and confirm no shell side effect. */
-    char marker[] = "/tmp/pz_adv_test_should_not_exist_marker";
+    char marker[] = "/tmp/davros_adv_test_should_not_exist_marker";
     unlink(marker);
     char injected[128];
     snprintf(injected, sizeof(injected), "; touch %s ;", marker);

@@ -1,6 +1,6 @@
 # Weight Loading Analysis - Complete Documentation
 
-This directory contains comprehensive analysis of the BitNet-2B weight loading mechanism in Project Zero.
+This directory contains comprehensive analysis of the BitNet-2B weight loading mechanism in davros.
 
 ## 📄 Reference Documents
 
@@ -9,7 +9,7 @@ This directory contains comprehensive analysis of the BitNet-2B weight loading m
    - Exact reading order (1-14)
    - Key assertions for validation
    - 10-point checklist
-   - File: `/home/<USER>/Documents/project-zero/QUICK_SUMMARY.txt`
+   - File: `/home/<USER>/Documents/davros/QUICK_SUMMARY.txt`
 
 ### 2. **WEIGHT_LOADING_REFERENCE.md** (Comprehensive)
    - Complete technical specification
@@ -21,7 +21,7 @@ This directory contains comprehensive analysis of the BitNet-2B weight loading m
    - Bounds checking & validation
    - Ternary unpacking format
    - Integration example
-   - File: `/home/<USER>/Documents/project-zero/WEIGHT_LOADING_REFERENCE.md`
+   - File: `/home/<USER>/Documents/davros/WEIGHT_LOADING_REFERENCE.md`
 
 ### 3. **weight_loading_summary.md**
    - File locations
@@ -29,7 +29,7 @@ This directory contains comprehensive analysis of the BitNet-2B weight loading m
    - Per-layer weight breakdown
    - Memory mapping details
    - Example size calculations
-   - File: `/home/<USER>/Documents/project-zero/weight_loading_summary.md`
+   - File: `/home/<USER>/Documents/davros/weight_loading_summary.md`
 
 ### 4. **offset_calculation_sequence.txt**
    - Detailed offset calculation walkthrough
@@ -37,7 +37,7 @@ This directory contains comprehensive analysis of the BitNet-2B weight loading m
    - Read macros (MAP_PTR, ALIGN64, COPY_VAL_ALIGN)
    - Layer-by-layer sequence with actual calculations
    - Bounds checking throughout
-   - File: `/home/<USER>/Documents/project-zero/offset_calculation_sequence.txt`
+   - File: `/home/<USER>/Documents/davros/offset_calculation_sequence.txt`
 
 ## 🎯 Key Findings
 
@@ -134,5 +134,5 @@ When comparing a converter to this loader:
 ---
 
 **Last Updated**: March 15, 2025
-**Analysis Scope**: Project Zero, src/core/weights.c lines 1-141
+**Analysis Scope**: davros, src/core/weights.c lines 1-141
 **Format**: 2-bit ternary, 64-byte aligned, mmap-based loading

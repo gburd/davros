@@ -1,8 +1,8 @@
-# MoE Models in Project-Zero: Comprehensive Research Document & Fix Plan
+# MoE Models in davros: Comprehensive Research Document & Fix Plan
 
 **Status:** Research Complete — Fix Plan Ready for Implementation
 **Date:** 2026-04-03
-**Scope:** Everything done to run MoE models in PZ, what worked, what failed, repeated mistakes, llama.cpp comparison, and exact fix plan
+**Scope:** Everything done to run MoE models in davros, what worked, what failed, repeated mistakes, llama.cpp comparison, and exact fix plan
 
 ---
 
@@ -70,7 +70,7 @@ Also added: `expert_w13_quant_per_layer[]` array in `TransformerWeights` to trac
 **Why the fix should work:** Zeroing a corrupt scale converts NaN-producing blocks into zero-output blocks (silent bad block vs NaN cascade). For a Q2K model with billions of blocks, a single zeroed block is imperceptible. The logits stay finite → argmax works → coherent output.
 
 **What still needs validation:**
-1. Download model and run: `./pz --model models/DeepSeek-V2-Lite-Chat-Q2_K.gguf --prompt "What is the capital of France?" --max-tokens 20 --temperature 0.0`
+1. Download model and run: `./davros --model models/DeepSeek-V2-Lite-Chat-Q2_K.gguf --prompt "What is the capital of France?" --max-tokens 20 --temperature 0.0`
 2. Confirm output is coherent (not `ãĢįãĢį...`)
 3. Measure tok/s — must be ≥ 0.63 tok/s (no regression from P7)
 4. Compare with llama.cpp: `llama-cli -m models/DeepSeek-V2-Lite-Chat-Q2_K.gguf -ngl 0 --threads 4 -n 30 --temp 0 -p "What is the capital of France?"`
@@ -126,7 +126,7 @@ hf_hub_download(
 Even with P7's 70% speedup, we're still 3.7× slower than llama.cpp. The gap is not in matmul speed — the fused Q2K kernel is efficient. It's in **memory access pattern**:
 
 - **llama.cpp** repacks expert weights at model load into a layout where top-k expert weights for each token are contiguous in cache. Reading 6 experts × 924 KB = 5.5 MB from a warm cache (L3 = 3 MB on i5-5250U, but with prefetch).
-- **Project-Zero** reads each expert's weights at their original offset in the mmap'd model file. For 64 experts spread across 6.43 GB, the 6 selected experts' weights are nearly guaranteed to be in different cache lines, causing LLC misses on every block.
+- **davros** reads each expert's weights at their original offset in the mmap'd model file. For 64 experts spread across 6.43 GB, the 6 selected experts' weights are nearly guaranteed to be in different cache lines, causing LLC misses on every block.
 
 **Next steps for performance (P9+):**
 - P9: Expert weight repacking at load time (sort by expert index, all 64 experts for layer L contiguous in memory). Matches llama.cpp's `ggml_tensor_extra_gpu`/CPU repack approach.
@@ -139,7 +139,7 @@ Even with P7's 70% speedup, we're still 3.7× slower than llama.cpp. The gap is 
 
 ```bash
 # 1. Switch to the right branch
-cd /Users/<AUTHOR>/Documents/project-zero
+cd /Users/<AUTHOR>/Documents/davros
 git checkout claude/moe-optimization-plan-ujHaL
 
 # 2. Build
@@ -149,14 +149,14 @@ make release   # or: cmake -B build && cmake --build build -j4
 make test
 
 # 4. Once model is downloaded, test for garbled output fix
-./pz \
+./davros \
   --model models/DeepSeek-V2-Lite-Chat-Q2_K.gguf \
   --prompt "What is the capital of France?" \
   --max-tokens 20 \
   --temperature 0.0
 
 # 5. Benchmark
-./pz \
+./davros \
   --model models/DeepSeek-V2-Lite-Chat-Q2_K.gguf \
   --prompt "Explain quantum entanglement in simple terms." \
   --max-tokens 50 \
@@ -173,7 +173,7 @@ cd ~/llama.cpp
 ## Table of Contents
 
 1. [Executive Summary](#1-executive-summary)
-2. [Project-Zero MoE Architecture — Current State](#2-project-zero-moe-architecture--current-state)
+2. [davros MoE Architecture — Current State](#2-davros-moe-architecture--current-state)
 3. [Complete History of All Fixes Applied](#3-complete-history-of-all-fixes-applied)
 4. [Complete History of All Failed Approaches](#4-complete-history-of-all-failed-approaches)
 5. [Repeated Mistakes — Pattern Analysis](#5-repeated-mistakes--pattern-analysis)
@@ -187,22 +187,22 @@ cd ~/llama.cpp
 
 ## 1. Executive Summary
 
-Project-Zero (PZ) is a from-scratch CPU LLM inference engine in C. It supports DeepSeek-V2-Lite-Chat, a MoE+MLA model, via GGUF format. After extensive debugging across multiple sessions, **correctness has been achieved** — PZ produces identical output to llama.cpp ("The capital of France is Paris."). However, **performance remains 7–30× slower than llama.cpp** depending on measurement conditions.
+davros (davros) is a from-scratch CPU LLM inference engine in C. It supports DeepSeek-V2-Lite-Chat, a MoE+MLA model, via GGUF format. After extensive debugging across multiple sessions, **correctness has been achieved** — davros produces identical output to llama.cpp ("The capital of France is Paris."). However, **performance remains 7–30× slower than llama.cpp** depending on measurement conditions.
 
 ### Key Numbers (Verified from DEBUGGING_JOURNAL.md and BENCHMARK_REPORT.md)
 
-| Metric | Project-Zero | llama.cpp | Source |
+| Metric | davros | llama.cpp | Source |
 |--------|-------------|-----------|--------|
 | DeepSeek Q4K_S, T=4, "Paris" prompt | 0.59–1.06 tok/s | 13.79–18.09 tok/s | DEBUGGING_JOURNAL.md:1156, 1293 |
 | SmolLM2 F16, T=4 | 33.73 tok/s | 22.48 tok/s | DEBUGGING_JOURNAL.md:47 |
 | IPC (DeepSeek) | 0.84–1.64 | 2.33 | DEBUGGING_JOURNAL.md:1157 |
 | LLC miss rate | 52–90% | 76.5% | DEBUGGING_JOURNAL.md:1157 |
 
-**Critical finding:** PZ *beats* llama.cpp on dense F16 models (SmolLM2) at T≥2 by up to 50%. The performance gap is **exclusively in MoE model handling**. This narrows the fix scope to the MoE FFN pipeline.
+**Critical finding:** davros *beats* llama.cpp on dense F16 models (SmolLM2) at T≥2 by up to 50%. The performance gap is **exclusively in MoE model handling**. This narrows the fix scope to the MoE FFN pipeline.
 
 ---
 
-## 2. Project-Zero MoE Architecture — Current State
+## 2. davros MoE Architecture — Current State
 
 ### 2.1 MoE Source Files
 
@@ -506,7 +506,7 @@ Every fix listed below is documented in DEBUGGING_JOURNAL.md with exact commit r
 
 **Pattern:** Changes to compute-bound components when the workload is memory-bandwidth-bound.
 
-**Evidence:** DEBUGGING_JOURNAL.md:1157 shows IPC=0.84 (PZ) vs 2.33 (llama.cpp) — clear memory stall signature.
+**Evidence:** DEBUGGING_JOURNAL.md:1157 shows IPC=0.84 (davros) vs 2.33 (llama.cpp) — clear memory stall signature.
 
 ### Mistake Pattern 4: Stacking Changes on Broken State
 
@@ -582,7 +582,7 @@ switch (gating_op) {
 }
 ```
 
-**Verified fact:** DeepSeek-V2-Lite uses SOFTMAX gating. PZ's `moe_router.c` also uses softmax (line 22-36). ✅ Match.
+**Verified fact:** DeepSeek-V2-Lite uses SOFTMAX gating. davros's `moe_router.c` also uses softmax (line 22-36). ✅ Match.
 
 **6.2.2 Expert Selection:**
 ```cpp
@@ -598,7 +598,7 @@ ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts);
 **6.2.4 Expert Weight Normalization:**
 For DeepSeek-V2-Lite: `hparams.expert_weights_norm = false`, `hparams.expert_weights_scale = 1.0`. This means **raw softmax probabilities are used directly** (no renormalization, no scaling).
 
-**Verified fact:** PZ's `moe_router.c` line 94-99 copies raw softmax scores without renormalization. ✅ Match.
+**Verified fact:** davros's `moe_router.c` line 94-99 copies raw softmax scores without renormalization. ✅ Match.
 
 **6.2.5 Expert FFN Execution — The Critical `ggml_mul_mat_id` Operation:**
 ```cpp
@@ -659,11 +659,11 @@ Key operations per superblock (256 elements):
 4. Min correction via bsums
 5. `acc += d_a * d_w * float(sumi) - d_a * dmin_w * float(min_sum)`
 
-**Verified:** PZ's `dot_q4k_row_q8k()` in `src/math/matmul_q4k.c` lines 260-398 implements the **exact same algorithm** with the same scale shuffle table and maddubs pattern. ✅ Match.
+**Verified:** davros's `dot_q4k_row_q8k()` in `src/math/matmul_q4k.c` lines 260-398 implements the **exact same algorithm** with the same scale shuffle table and maddubs pattern. ✅ Match.
 
 ### 6.5 Key Architectural Difference: Stacked Tensors and `mul_mat_id`
 
-The most significant difference between llama.cpp and PZ is how expert weights are accessed:
+The most significant difference between llama.cpp and davros is how expert weights are accessed:
 
 **llama.cpp:**
 - All 64 experts' gate weights stored in ONE contiguous tensor `ffn_gate_exps.weight` [expert_hdim, dim, 64]
@@ -672,13 +672,13 @@ The most significant difference between llama.cpp and PZ is how expert weights a
 - The graph scheduler handles activation quantization once, reuses Q8K blocks for all experts
 - Thread parallelism managed by ggml's thread pool across rows of the output
 
-**PZ:**
+**davros:**
 - Per-expert pointers (`w->moe_w1[l][e]`) computed from the stacked tensor's base (same underlying data)
 - `parallel_matmul_q4k_batch()` passes pointer arrays to the thread pool
 - Activation quantized once via `quantize_to_q8k()` before dispatch (same as llama.cpp)
 - Thread parallelism via `threadpool_dispatch()` across total_rows = k × expert_hdim
 
-**Analysis:** The weight data layout is functionally identical — both point into the same stacked GGUF tensor. PZ's batch dispatch is architecturally equivalent to llama.cpp's `mul_mat_id`. The remaining performance difference is NOT in the algorithmic approach.
+**Analysis:** The weight data layout is functionally identical — both point into the same stacked GGUF tensor. davros's batch dispatch is architecturally equivalent to llama.cpp's `mul_mat_id`. The remaining performance difference is NOT in the algorithmic approach.
 
 ---
 
@@ -686,7 +686,7 @@ The most significant difference between llama.cpp and PZ is how expert weights a
 
 ### 7.1 Components That Match llama.cpp
 
-| Component | PZ Implementation | llama.cpp Implementation | Match? |
+| Component | davros Implementation | llama.cpp Implementation | Match? |
 |-----------|------------------|-------------------------|--------|
 | Q4K×Q8K dot product kernel | `dot_q4k_row_q8k()` with maddubs | `ggml_vec_dot_q4_K_q8_K()` with maddubs | ✅ Yes |
 | Activation quantization | `quantize_to_q8k()` per 256-block | `quantize_row_q8_K_ref()` per 256-block | ✅ Yes |
@@ -703,12 +703,12 @@ The most significant difference between llama.cpp and PZ is how expert weights a
 
 ### 7.2 Components That Differ
 
-| Component | PZ | llama.cpp | Impact |
+| Component | davros | llama.cpp | Impact |
 |-----------|-----|-----------|--------|
 | **Expert down projection** | Q5_0/Q5_1 fused kernel (on-the-fly) | Q5_0/Q5_1 via ggml_vec_dot (on-the-fly) | Low — both decode on-the-fly |
 | **Gate weight format** | F32 pointer → `parallel_matmul_float32()` | F32 tensor → `ggml_mul_mat()` | Low — gate is tiny (2048×64) |
-| **Thread pool dispatch model** | 3 dispatches per MoE layer (gate/up/down batched) | Graph-level parallelism across all ops | **Medium** — PZ has dispatch overhead between gate/up/down |
-| **Activation pre-quantization scope** | Per `parallel_matmul_q4k()` call (module-level static buffer) | Graph-level Q8K quantization (computed once in graph) | **Medium** — PZ requantizes for each projection call |
+| **Thread pool dispatch model** | 3 dispatches per MoE layer (gate/up/down batched) | Graph-level parallelism across all ops | **Medium** — davros has dispatch overhead between gate/up/down |
+| **Activation pre-quantization scope** | Per `parallel_matmul_q4k()` call (module-level static buffer) | Graph-level Q8K quantization (computed once in graph) | **Medium** — davros requantizes for each projection call |
 | **Weight memory access pattern** | mmap'd stacked tensor + per-expert pointer offset | mmap'd stacked tensor + `mul_mat_id` index | **Low** — equivalent data access |
 | **Software prefetch** | `Q4K_PF_DIST=4` in batch task | None explicitly in vec_dot (relies on hardware prefetcher) | **Low** — may be slightly helpful |
 
@@ -791,9 +791,9 @@ That's 4 redundant Q8K quantizations of the same 2048-element vector per MoE lay
 
 3. **Memory access pattern optimization:** Because all experts' rows are processed in a single pass, the hardware prefetcher sees a more sequential access pattern — consecutive rows within the stacked tensor, not jumping between 6 different regions.
 
-4. **No per-call allocation overhead:** PZ's `q8k_buf_ensure()` checks and potentially reallocates on every call. llama.cpp's activation buffers are pre-allocated as part of the graph context.
+4. **No per-call allocation overhead:** davros's `q8k_buf_ensure()` checks and potentially reallocates on every call. llama.cpp's activation buffers are pre-allocated as part of the graph context.
 
-### 8.6 Realistic Achievable Performance on PZ's Current Hardware
+### 8.6 Realistic Achievable Performance on davros's Current Hardware
 
 **Source:** DEBUGGING_JOURNAL.md:1382-1406.
 
@@ -1116,7 +1116,7 @@ Phase 3 (High complexity, highest impact):
 ## Methodology Note
 
 This document follows the zero-assumption rule:
-- Every claim about PZ code is backed by specific file paths and line numbers from the repository
+- Every claim about davros code is backed by specific file paths and line numbers from the repository
 - Every claim about llama.cpp is backed by reading specific files from github.com/ggml-org/llama.cpp with SHA references
 - Performance numbers are cited from DEBUGGING_JOURNAL.md or BENCHMARK_REPORT.md with exact line references
 - Where I could not verify a claim (e.g., llama.cpp's `repack.cpp`), I explicitly state this

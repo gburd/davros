@@ -316,7 +316,7 @@ int main(void) {
     pthread_detach(hb);
 
     const char *backend = tn_simd_init();
-    printf("--- PROJECT ZERO FORENSIC AUDIT SUITE (Backend: %s) ---\n", backend);
+    printf("--- DAVROS FORENSIC AUDIT SUITE (Backend: %s) ---\n", backend);
     fflush(stdout);
 
     RUN_PROTECTED_TEST(test_blackbox_config_validation, 2);

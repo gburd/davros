@@ -1,6 +1,6 @@
 ---
 name: update-changelog
-description: Add or curate project-zero CHANGELOG.md entries (Keep a Changelog + SemVer) — use in the same commit as any user-facing change (flag, env var, API route/field, web UI control, default, model/quant support, behaviour, perf, fix, security, deprecation), and when preparing a release.
+description: Add or curate davros CHANGELOG.md entries (Keep a Changelog + SemVer) — use in the same commit as any user-facing change (flag, env var, API route/field, web UI control, default, model/quant support, behaviour, perf, fix, security, deprecation), and when preparing a release.
 ---
 
 # Update the changelog

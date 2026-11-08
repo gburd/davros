@@ -10,11 +10,11 @@
  * changes with the hardware, so it is cached keyed by a host fingerprint
  * (CPU model, cores, L3, total RAM) and re-probed when the fingerprint
  * changes, the entry is older than TN_BW_CACHE_MAX_AGE_S, `--calibrate` runs,
- * or PZ_BW_REPROBE=1 is set.
+ * or DAVROS_BW_REPROBE=1 is set.
  *
- * Location follows the update-check cache: $PZ_CACHE_DIR/membw,
- * $XDG_CACHE_HOME/project-zero/membw, ~/.cache/project-zero/membw.
- * File format (one line, text): "pz-membw 1\t<key>\t<gbps>\t<unix time>".
+ * Location follows the update-check cache: $DAVROS_CACHE_DIR/membw,
+ * $XDG_CACHE_HOME/davros/membw, ~/.cache/davros/membw.
+ * File format (one line, text): "davros-membw 1\t<key>\t<gbps>\t<unix time>".
  */
 
 #include <stddef.h>

@@ -7,7 +7,7 @@ O=benchmark_results/sweep_h2h_2026-10-19
 L=${LLAMA_COMPLETION:-/home/user/ext/llama.cpp/build/bin/llama-completion}
 B=${BITNET_COMPLETION:-/home/user/ext/BitNet/build/bin/llama-completion}
 if [ "${1:-}" = "postfix" ]; then
-  # Project Zero again after the startup fixes (bw cache, BPE merge lookup,
+  # davros again after the startup fixes (bw cache, BPE merge lookup,
   # lazy calloc, I2_S repack) — same host, same method; decode should match,
   # wall time and RSS should not.
   exec python3 tools/bench_sweep_seq.py --out "$O" --threads 1-4 --runs 3 --tokens 500 --cooldown 10 \

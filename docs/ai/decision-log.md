@@ -1,7 +1,34 @@
-# Decision Log — project-zero
+# Decision Log — davros
 
 > Timestamped architectural / tooling / workflow / process decisions. Newest first.
-> Read at session start. Last updated: 2026-10-23.
+> Read at session start. Last updated: 2026-11-08. Entries before 2026-11-08 were written for
+> Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
+
+### 2026-11-08 — Fork Project Zero as davros; rename everything, no compatibility shims
+
+- Owner's decision: fork Project Zero v0.2.0+8 (`79f0f91`) as **davros**
+  (codeberg.org/gregburd/davros), to be moved onto libxtc, grow GPU/NPU backends and more model
+  families, and run on Linux, macOS, Windows, FreeBSD and Solnix (illumos).
+- Names: binary `davros`; prose "davros"; C/env prefix `DAVROS_` / `davros_` (was `PZ_` / `pz_`,
+  types `Pz*` → `Davros*`); `PROJECT_ZERO_AGENT_AUTO_APPROVE` → `DAVROS_AGENT_AUTO_APPROVE`;
+  `/metrics` `project_zero_*` → `davros_*`; directories `~/.config/davros`, `~/.cache/davros`,
+  `~/.local/share/davros`, `~/.davros`; release asset `davros-<ver>-<triple>.tar.gz`; banner and web
+  UI wordmark "DAVROS" (glyphs D, A, V, S added to `brand/block_font.c`). `tn_`/`TN_` stays (it
+  means "ternary", not the old name).
+- No transition shims: the `adaptive_ai_engine` alias (due for removal in 0.3.0 anyway) and
+  `cli/program_name` are deleted; `PZ_*` env vars and the old directories are not read. A fork has
+  no installed base to migrate; the CHANGELOG `[Unreleased]` and `docs/INSTALL.md` say how to copy
+  old settings.
+- Update notices and `install.sh` default to Codeberg: Forgejo's `/api/v1/repos/<o>/<n>/releases`
+  returns the same JSON as GitHub's (verified against gregburd/libxtc's releases, 2026-11-08), so the
+  checker only needed a new default base (`UPDATE_DEFAULT_API_BASE`); `release_links` learned the
+  Forgejo web layout (`/src/tag/<t>/`, `/src/HEAD/`).
+- History is not rewritten: `benchmark_results/**`, dated reports, `docs/ai/{decision-log,mistakes,
+  change-trace}.md` entries before this one, `IMPLEMENTATION_PLAN.md` and `.github/ROADMAP.md` keep
+  the Project Zero names (the last two carry a note at the top). LICENSE keeps the Project Zero
+  copyright line and adds davros contributors; CITATION.cff references Project Zero.
+- Dropped upstream-owner files: `.github/CODEOWNERS`, `.github/FUNDING.yml`, the upstream CI badge
+  and sponsor link. Security reports go to greg@burd.me (as for libxtc).
 
 ### 2026-10-23 — v0.1.0 security triage for the v0.2.0 release: advisories, CVEs, release notes
 

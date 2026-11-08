@@ -5,7 +5,7 @@ To build a from-scratch, "go binary" LLM that runs purely on a CPU without bloat
 Here is your detailed, four-phase implementation plan to build this from the ground up.
 
 > [!IMPORTANT]
-> **DEVELOPER ONBOARDING**: All contributors must read [DEVELOPER_ONBOARDING.md](file:///home/<USER>/Documents/project-zero/DEVELOPER_ONBOARDING.md) before starting work on Phase 11+. This includes mandatory architecture assessments and security testing protocols.
+> **DEVELOPER ONBOARDING**: All contributors must read [DEVELOPER_ONBOARDING.md](file:///home/<USER>/Documents/davros/DEVELOPER_ONBOARDING.md) before starting work on Phase 11+. This includes mandatory architecture assessments and security testing protocols.
 
 ## Phase 1: Write the Bare-Metal Engine (The Code)
 
@@ -763,7 +763,7 @@ When the engine detects low RAM, load a **Stable Diffusion 1.5 LCM** instead:
 ## Compiling the Engine
 
 ```bash
-gcc -O3 -march=native -pthread src/main.c src/math.c src/memory.c -lm -o pz
+gcc -O3 -march=native -pthread src/main.c src/math.c src/memory.c -lm -o davros
 ```
 
 Flag breakdown:
@@ -772,7 +772,7 @@ Flag breakdown:
 * **`-march=native`** (The Hardware Probe): Unlocks every hidden hardware instruction (AVX2, AVX-512, NEON) available on the compiling CPU.
 * **`-pthread`**: Links the POSIX threading library for dynamic multi-core dispatching.
 * **`-lm`**: Links the C Math library for `roundf()` and `fabsf()`.
-* **`-o pz`**: Outputs the final, hyper-optimized standalone executable.
+* **`-o davros`**: Outputs the final, hyper-optimized standalone executable.
 
 ---
 
@@ -870,7 +870,7 @@ If we write our C engine's config loader (Phase 1 of our plan) to understand the
 * **Compatibility:** 100% compatible.
 * **The Workflow:**
   1. Download the `.gguf` file.
-  2. Point your C engine at it: `./pz -m llama.gguf`
+  2. Point your C engine at it: `./davros -m llama.gguf`
   3. The engine reads the header, maps the memory, and runs. No tweaks required.
 
 ### Category 2: Native Ternary Models (Require "Packing" Tweaks)
@@ -907,7 +907,7 @@ If you want to run a model that can see images (like LLaVA or a Vision-BitNet), 
 * **The Workflow:**
   1. Write a Python extraction script.
   2. The script physically slices the Hugging Face model into three separate files: `vision.bin`, `projector.bin`, and `text.bin`.
-  3. You boot your C engine by pointing it at all three: `./pz --text text.bin --vision vision.bin --proj projector.bin`
+  3. You boot your C engine by pointing it at all three: `./davros --text text.bin --vision vision.bin --proj projector.bin`
 
 ### The Ultimate "One-Click" Workflow
 
@@ -1508,7 +1508,7 @@ CFLAGS_OPTIMIZED = $(CFLAGS_COMMON) -O3 -march=native -fprofile-use -flto=thin
 Usage:
 ```bash
 make CFLAGS="$(CFLAGS_PROFILE)"              # Build with profiling
-./pz --prompt "..." --max-tokens 50  # Run to generate profile
+./davros --prompt "..." --max-tokens 50  # Run to generate profile
 make CFLAGS="$(CFLAGS_OPTIMIZED)"            # Rebuild with profile data
 ```
 
@@ -1889,11 +1889,11 @@ true_dot = dpbusds(w_enc_u8, q_x_i8) - 128 * sum(q_x_i8)
 
 ## Phase K-6: 5-Trit LUT Kernel *(Next Perf Phase)*
 
-**Source:** tommyyliu/lut_mm, validated against PZ in BitNet #569 (2026-06-25).
+**Source:** tommyyliu/lut_mm, validated against davros in BitNet #569 (2026-06-25).
 
 ### The idea in one paragraph
 
-Current PZ packs 4 ternary weights per byte (2 bits each). The 5-trit approach packs 5 per
+Current davros packs 4 ternary weights per byte (2 bits each). The 5-trit approach packs 5 per
 byte using balanced ternary encoding, then resolves each byte as a table lookup using
 `vpermt2w` register shuffles rather than `vpdpbusd` dot-product accumulation. The 122
 non-negative table magnitudes fit in 4 zmm registers (122 <= 128 = two-register `vpermt2w`
@@ -1904,7 +1904,7 @@ index space), so the lookup is entirely register-resident with no memory round-t
 **Win 1: 25% denser weights (the bigger lever)**
 
 5 trits/byte vs 4 trits/byte. Weight reads are ~80% of per-token DRAM traffic at T=1.
-PZ is at 95% of measured DRAM ceiling (Addendum T, 36.25 tok/s Xeon). A 20% reduction
+davros is at 95% of measured DRAM ceiling (Addendum T, 36.25 tok/s Xeon). A 20% reduction
 in bytes read per token → ~20% more tok/s before any compute change.
 
 **Win 2: Kernel beats VNNI (1.16-1.27x)**
@@ -2306,7 +2306,7 @@ Point the engine directly at it — that is the entire workflow.
 
 ```bash
 # No conversion. No Python. No setup. Just run.
-./pz --model deepseek-v2-lite-chat-Q4_K_S.gguf --tokenizer ...
+./davros --model deepseek-v2-lite-chat-Q4_K_S.gguf --tokenizer ...
 ```
 
 ### What GGUF Actually Is

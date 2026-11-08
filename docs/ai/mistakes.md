@@ -1,4 +1,4 @@
-# Mistake Log — project-zero
+# Mistake Log — davros
 
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable

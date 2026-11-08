@@ -15,7 +15,7 @@
  *                                            ranges and feature flags (drives
  *                                            every web UI control)
  *   POST /v1/config/defaults              → Phase 40.3 save one default to the
- *                                            `pz config` file (next start)
+ *                                            `davros config` file (next start)
  *   POST /v1/watermark/detect             → Phase 33 watermark z-score for text
  *   GET  /v1/prompt_cache                 → Phase 26 prompt-cache stats
  *   POST /v1/prompt_cache/clear           → drop all cached prompt snapshots
@@ -386,18 +386,18 @@ static void handle_get_metrics(int fd, ApiContext *ctx, const char *extra_header
     batch_scheduler_stats(ctx->sched, &bst);
     if (n < sizeof(buf))
         snprintf(buf + n, sizeof(buf) - n,
-            "# HELP project_zero_generation_slots Requests the server generates at once (--parallel).\n"
-            "# TYPE project_zero_generation_slots gauge\n"
-            "project_zero_generation_slots %d\n"
-            "# HELP project_zero_generation_slots_busy Generation slots in use.\n"
-            "# TYPE project_zero_generation_slots_busy gauge\n"
-            "project_zero_generation_slots_busy %d\n"
-            "# HELP project_zero_queue_waiting Chat requests waiting for a slot.\n"
-            "# TYPE project_zero_queue_waiting gauge\n"
-            "project_zero_queue_waiting %d\n"
-            "# HELP project_zero_parallel_kv_tokens KV-cache positions held by parallel slots.\n"
-            "# TYPE project_zero_parallel_kv_tokens gauge\n"
-            "project_zero_parallel_kv_tokens %lld\n",
+            "# HELP davros_generation_slots Requests the server generates at once (--parallel).\n"
+            "# TYPE davros_generation_slots gauge\n"
+            "davros_generation_slots %d\n"
+            "# HELP davros_generation_slots_busy Generation slots in use.\n"
+            "# TYPE davros_generation_slots_busy gauge\n"
+            "davros_generation_slots_busy %d\n"
+            "# HELP davros_queue_waiting Chat requests waiting for a slot.\n"
+            "# TYPE davros_queue_waiting gauge\n"
+            "davros_queue_waiting %d\n"
+            "# HELP davros_parallel_kv_tokens KV-cache positions held by parallel slots.\n"
+            "# TYPE davros_parallel_kv_tokens gauge\n"
+            "davros_parallel_kv_tokens %lld\n",
             ctx->parallel_slots > 0 ? ctx->parallel_slots : 1,
             gen_queue_in_use(&ctx->gen_queue), gen_queue_waiting(&ctx->gen_queue),
             bst.kv_committed_tokens);
@@ -589,7 +589,7 @@ static void handle_chat_completions(int fd, const char *body_start, size_t body_
             break;
         }
 
-        char tmp_path[] = "/tmp/pz-vision-upload-XXXXXX";
+        char tmp_path[] = "/tmp/davros-vision-upload-XXXXXX";
         int tmp_fd = mkstemp(tmp_path);
         if (tmp_fd < 0) {
             fprintf(stderr, "[vision] failed to create temp file for uploaded image\n");

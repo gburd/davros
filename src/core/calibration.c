@@ -77,11 +77,11 @@ static void get_cache_path(char *buf, size_t buflen) {
         if (pw) home = pw->pw_dir;
     }
     if (home) {
-        snprintf(buf, buflen, "%s/.project-zero", home);
+        snprintf(buf, buflen, "%s/.davros", home);
         mkdir(buf, 0755);
-        snprintf(buf, buflen, "%s/.project-zero/calibration.bin", home);
+        snprintf(buf, buflen, "%s/.davros/calibration.bin", home);
     } else {
-        snprintf(buf, buflen, "/tmp/pz_calibration.bin");
+        snprintf(buf, buflen, "/tmp/davros_calibration.bin");
     }
 #else
     snprintf(buf, buflen, "calibration.bin");

@@ -1,4 +1,4 @@
-# Ceiling Calculation — how project-zero derives its tok/s ceiling
+# Ceiling Calculation — how davros derives its tok/s ceiling
 
 > Spec + audit of every place the engine computes "Data/token" and "Ceiling (at 100% BW)".
 > Written 2026-07-17 during the Qwen throughput RCA, after the pre-load ceiling was found to

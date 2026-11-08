@@ -17,7 +17,7 @@ assignees: ''
 ## Model & Config Used
 ```bash
 # Exact command
-./pz --model ... --threads ... --classifier ... --prompt "..."
+./davros --model ... --threads ... --classifier ... --prompt "..."
 ```
 
 ## Environment

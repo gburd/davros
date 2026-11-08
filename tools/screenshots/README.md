@@ -8,11 +8,11 @@ screenshots graded against `docs/design/ui-ux-principles.md`.
 1. Build the engine and start a server with the web UI on and a model loaded:
    ```bash
    make release
-   ./pz --model models/smollm2.gguf --server --port 8080 --threads 2 &
+   ./davros --model models/smollm2.gguf --server --port 8080 --threads 2 &
    ```
 2. Run the capture script (uses the `playwright` package):
    ```bash
-   PZ_PORT=8080 node tools/screenshots/webui/chat.spec.mjs docs/design/screenshots
+   DAVROS_PORT=8080 node tools/screenshots/webui/chat.spec.mjs docs/design/screenshots
    ```
 3. Stop the server (`kill %1` or similar).
 
@@ -30,7 +30,7 @@ screenshots graded against `docs/design/ui-ux-principles.md`.
    ```bash
    node tools/screenshots/cli/capture.mjs \
      docs/design/screenshots/cli-repl.png "REPL: --color always" \
-     -- ./pz --model models/smollm2.gguf --color always --threads 2
+     -- ./davros --model models/smollm2.gguf --color always --threads 2
    ```
 
 ## After capturing

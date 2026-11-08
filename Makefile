@@ -20,19 +20,19 @@ CXXFLAGS_COMMON = -std=c++17 -Wall -Wextra -Iinclude -D_POSIX_C_SOURCE=200809L $
 # Version string baked into the binary (overridable; derived from git by default).
 # Used by --version and the startup banner; a #ifndef fallback in main.c covers
 # builds where it is not passed (e.g. plain `make debug`).
-# Passed unquoted; main.c stringifies it (PZ_STRINGIFY). This avoids embedding
+# Passed unquoted; main.c stringifies it (DAVROS_STRINGIFY). This avoids embedding
 # quotes that get mangled through the recursive-make CFLAGS="..." layer.
-PZ_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-PZ_VERSION_DEF = -DPZ_VERSION=$(PZ_VERSION)
+DAVROS_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+DAVROS_VERSION_DEF = -DDAVROS_VERSION=$(DAVROS_VERSION)
 # Phase 38: forks/packagers point update notifications at their own releases
-# (make PZ_UPDATE_REPO=owner/name); default is the upstream repo (update_check.c).
-ifdef PZ_UPDATE_REPO
-PZ_VERSION_DEF += -DPZ_UPDATE_REPO=$(PZ_UPDATE_REPO)
+# (make DAVROS_UPDATE_REPO=owner/name); default is the upstream repo (update_check.c).
+ifdef DAVROS_UPDATE_REPO
+DAVROS_VERSION_DEF += -DDAVROS_UPDATE_REPO=$(DAVROS_UPDATE_REPO)
 endif
 
-CFLAGS_RELEASE   = $(CFLAGS_COMMON)   -O3 -march=native -DNDEBUG $(PZ_VERSION_DEF)
+CFLAGS_RELEASE   = $(CFLAGS_COMMON)   -O3 -march=native -DNDEBUG $(DAVROS_VERSION_DEF)
 CFLAGS_DEBUG     = $(CFLAGS_COMMON)   -g -O0 -march=native -fsanitize=address -fsanitize=undefined
-CXXFLAGS_RELEASE = $(CXXFLAGS_COMMON) -O3 -march=native -DNDEBUG $(PZ_VERSION_DEF)
+CXXFLAGS_RELEASE = $(CXXFLAGS_COMMON) -O3 -march=native -DNDEBUG $(DAVROS_VERSION_DEF)
 CXXFLAGS_DEBUG   = $(CXXFLAGS_COMMON) -g -O0 -march=native -fsanitize=address -fsanitize=undefined
 # TSan is incompatible with ASan/UBSan in the same binary, so it gets its own
 # variant (-O1: TSan docs recommend >-O0 for usable performance under load).
@@ -62,8 +62,8 @@ LDFLAGS = -pthread -lm
 # emitting SIMD in the always-run startup path. Override DIST_MARCH to raise
 # the floor (e.g. -march=x86-64-v3 to require AVX2 everywhere).
 DIST_MARCH   ?= -march=x86-64-v2 -mtune=generic
-CFLAGS_DIST   = $(CFLAGS_COMMON)   -O3 $(DIST_MARCH) -DNDEBUG $(PZ_VERSION_DEF)
-CXXFLAGS_DIST = $(CXXFLAGS_COMMON) -O3 $(DIST_MARCH) -DNDEBUG $(PZ_VERSION_DEF)
+CFLAGS_DIST   = $(CFLAGS_COMMON)   -O3 $(DIST_MARCH) -DNDEBUG $(DAVROS_VERSION_DEF)
+CXXFLAGS_DIST = $(CXXFLAGS_COMMON) -O3 $(DIST_MARCH) -DNDEBUG $(DAVROS_VERSION_DEF)
 LDFLAGS_DIST  = $(LDFLAGS) -static-libstdc++ -static-libgcc
 
 # Per-TU ISA flag groups (additive: harmless under -march=native, required at
@@ -96,11 +96,7 @@ LIB_OBJS := $(filter-out build/cli/main.o, $(OBJS))
 TEST_SRCS := $(shell find tests -name '*.c' 2>/dev/null)
 TEST_BINS := $(patsubst tests/%.c, build/tests/%, $(TEST_SRCS))
 
-TARGET = pz
-# Phase 39 (2026-10-21): the binary was renamed from adaptive_ai_engine. For one
-# release a symlink with the old name is kept (the program prints a deprecation
-# notice when run through it); drop LEGACY_TARGET the release after.
-LEGACY_TARGET = adaptive_ai_engine
+TARGET = davros
 
 .PHONY: all clean debug release dist test run-tests test-tsan coverage objs demo webui-bundle screenshots
 
@@ -128,7 +124,7 @@ define ensure_variant
 	@mkdir -p build
 	@if [ -f $(BUILD_STAMP) ] && [ "$$(cat $(BUILD_STAMP))" != "$(call VARIANT_ID,$(1))" ]; then \
 		echo "Build configuration changed ($$(cat $(BUILD_STAMP)) -> $(call VARIANT_ID,$(1))); removing stale objects..."; \
-		rm -rf build $(TARGET) $(LEGACY_TARGET); \
+		rm -rf build $(TARGET); \
 		mkdir -p build; \
 	fi
 	@echo "$(call VARIANT_ID,$(1))" > $(BUILD_STAMP)
@@ -157,7 +153,7 @@ objs: $(OBJS)
 # Skip building engine executable if main.c is missing
 $(TARGET): $(OBJS)
 	@if [ -f src/cli/main.c ]; then \
-		$(CXX) -o $@ $^ $(LDFLAGS) && ln -sf $(TARGET) $(LEGACY_TARGET); \
+		$(CXX) -o $@ $^ $(LDFLAGS); \
 	else \
 		echo "Skipping $(TARGET) build (src/cli/main.c not found)"; \
 	fi
@@ -462,7 +458,7 @@ bench-q2: $(LIB_OBJS) tools/bench_q2_0.c
 	@build/tools/bench_q2_0
 
 clean:
-	rm -rf build $(TARGET) $(LEGACY_TARGET)
+	rm -rf build $(TARGET)
 
 # ── K-2 R-1: LTO + PGO build pipeline ─────────────────────────────────────
 #

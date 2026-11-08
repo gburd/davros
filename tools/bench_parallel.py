@@ -3,7 +3,7 @@
 bench_parallel.py — Phase 23 stage 2b: aggregate throughput of the API server
 with --parallel N versus one-at-a-time serving, for C concurrent clients.
 
-For each (parallel, clients) pair it starts `pz --server`, sends one warm-up
+For each (parallel, clients) pair it starts `davros --server`, sends one warm-up
 request, then has C client threads each send one chat request at the same
 moment (temperature 0, ignore_eos, fixed max_tokens, distinct prompts), and
 reports:
@@ -121,7 +121,7 @@ def run_config(a, parallel, clients, port):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
-    ap.add_argument("--bin", default="./pz")
+    ap.add_argument("--bin", default="./davros")
     ap.add_argument("--parallel", type=int, nargs="+", default=[1, 4])
     ap.add_argument("--clients", type=int, nargs="+", default=[1, 2, 4])
     ap.add_argument("--max-tokens", type=int, default=128)

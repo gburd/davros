@@ -1,6 +1,6 @@
 ---
 mode: agent
-description: Implement a project-zero change in small, verified, documented sub-steps.
+description: Implement a davros change in small, verified, documented sub-steps.
 ---
 Implement per `docs/ai/engineering-rules.md`:
 1. Make the smallest coherent edit; reuse existing patterns; no hardcoding; honor memory-safety

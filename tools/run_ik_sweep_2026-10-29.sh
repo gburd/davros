@@ -3,7 +3,7 @@
 # ik_llama.cpp runs with -rtr (run-time repack, its recommended CPU setting) on quantized
 # models; BitNet is converted from the same official I2_S GGUF to its IQ2_BN format
 # (llama-quantize --allow-requantize ... iq2_bn, as its maintainer documents).
-# DeepSeek-V2-Lite: Project Zero vs llama.cpp vs ik_llama.cpp, 4 threads only; the references get
+# DeepSeek-V2-Lite: davros vs llama.cpp vs ik_llama.cpp, 4 threads only; the references get
 # -c 1024 (their default is the model's full 160K context, whose KV cache does not fit in 15 GB).
 set -euo pipefail
 cd "$(dirname "$0")/.."

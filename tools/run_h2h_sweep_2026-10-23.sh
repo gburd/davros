@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Head-to-head sweep of 2026-10-23 on the 4-vCPU Xeon (model 207) — same method as
-# run_h2h_sweep_2026-10-19.sh, plus BitNet with Project Zero's INT4 output layer
+# run_h2h_sweep_2026-10-19.sh, plus BitNet with davros's INT4 output layer
 # (the configuration behind the i5-11300H headline). Resumable: re-run after a restart.
 set -euo pipefail
 cd "$(dirname "$0")/.."

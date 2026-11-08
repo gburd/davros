@@ -4,12 +4,12 @@
 # list), then checks install, version discovery, checksum refusal, platform
 # refusal, upgrade and uninstall -- under dash and bash.
 #
-# Usage: sh tools/test_install.sh [path/to/pz]   (default ./pz; needs curl)
+# Usage: sh tools/test_install.sh [path/to/davros]   (default ./davros; needs curl)
 # shellcheck disable=SC2015  # "cond && ok || bad": ok() always succeeds
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${1:-$ROOT/pz}"
+BIN="${1:-$ROOT/davros}"
 [ -x "$BIN" ] || { echo "no binary at $BIN (run make release)"; exit 1; }
 command -v curl >/dev/null 2>&1 || { echo "curl is required (file:// mirror)"; exit 1; }
 
@@ -22,11 +22,10 @@ ok()  { pass=$((pass + 1)); echo "  ok   $*"; }
 bad() { fail=$((fail + 1)); echo "  FAIL $*"; }
 
 package() {   # package <version> [corrupt]
-    v="$1"; name="project-zero-$v-$TARGET"
+    v="$1"; name="davros-$v-$TARGET"
     d="$W/mirror/v$v"
     mkdir -p "$d" "$W/pkg/$name"
-    cp "$BIN" "$W/pkg/$name/pz"
-    ln -sf pz "$W/pkg/$name/adaptive_ai_engine"
+    cp "$BIN" "$W/pkg/$name/davros"
     cp "$ROOT/LICENSE" "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$W/pkg/$name/"
     tar -C "$W/pkg" -czf "$d/$name.tar.gz" "$name"
     (cd "$d" && sha256sum "$name.tar.gz" > SHA256SUMS)
@@ -38,9 +37,9 @@ mkdir -p "$W/api/repos/o/r"
 printf '[{"tag_name": "v0.0.2-test", "prerelease": true},\n {"tag_name": "v0.0.1-test"}]\n' \
     > "$W/api/repos/o/r/releases"
 
-export PZ_INSTALL_BASE_URL="file://$W/mirror"
-export PZ_INSTALL_API="file://$W/api"
-export PZ_INSTALL_REPO=o/r
+export DAVROS_INSTALL_BASE_URL="file://$W/mirror"
+export DAVROS_INSTALL_API="file://$W/api"
+export DAVROS_INSTALL_REPO=o/r
 
 for SH in dash bash; do
     command -v "$SH" >/dev/null 2>&1 || { echo "($SH not installed, skipped)"; continue; }
@@ -48,36 +47,36 @@ for SH in dash bash; do
     P="$W/prefix-$SH"
 
     if "$SH" "$ROOT/install.sh" --version 0.0.1-test --prefix "$P" --yes > "$W/out" 2>&1 &&
-       [ -x "$P/bin/pz" ] && "$P/bin/pz" --version > /dev/null 2>&1; then
+       [ -x "$P/bin/davros" ] && "$P/bin/davros" --version > /dev/null 2>&1; then
         ok "install a given version"
     else bad "install a given version"; cat "$W/out"; fi
-    [ -f "$P/share/doc/project-zero/LICENSE" ] && [ -f "$P/share/project-zero/install-manifest" ] &&
+    [ -f "$P/share/doc/davros/LICENSE" ] && [ -f "$P/share/davros/install-manifest" ] &&
         ok "docs + manifest installed" || bad "docs + manifest installed"
     grep -q "Checksum verified" "$W/out" && ok "checksum reported" || bad "checksum reported"
 
     if "$SH" "$ROOT/install.sh" --prefix "$P" --yes > "$W/out" 2>&1 &&
-       grep -q "Installing Project Zero 0.0.2-test" "$W/out"; then
+       grep -q "Installing davros 0.0.2-test" "$W/out"; then
         ok "newest release (prerelease) discovered and upgraded in place"
     else bad "version discovery / upgrade"; cat "$W/out"; fi
 
     # tampered archive: the checksum no longer matches
     T="$W/tamper-$SH"; cp -r "$W/mirror" "$T"
-    printf 'x' >> "$T/v0.0.1-test/project-zero-0.0.1-test-$TARGET.tar.gz"
-    if PZ_INSTALL_BASE_URL="file://$T" "$SH" "$ROOT/install.sh" --version 0.0.1-test \
+    printf 'x' >> "$T/v0.0.1-test/davros-0.0.1-test-$TARGET.tar.gz"
+    if DAVROS_INSTALL_BASE_URL="file://$T" "$SH" "$ROOT/install.sh" --version 0.0.1-test \
          --prefix "$W/bad-$SH" --yes > "$W/out" 2>&1; then
         bad "tampered archive refused"
     else
-        grep -q "checksum mismatch" "$W/out" && [ ! -e "$W/bad-$SH/bin/pz" ] &&
+        grep -q "checksum mismatch" "$W/out" && [ ! -e "$W/bad-$SH/bin/davros" ] &&
             ok "tampered archive refused, nothing installed" || { bad "tampered archive message"; cat "$W/out"; }
     fi
     # SHA256SUMS without an entry for the archive
     : > "$T/v0.0.2-test/SHA256SUMS"
-    if PZ_INSTALL_BASE_URL="file://$T" "$SH" "$ROOT/install.sh" --version 0.0.2-test \
+    if DAVROS_INSTALL_BASE_URL="file://$T" "$SH" "$ROOT/install.sh" --version 0.0.2-test \
          --prefix "$W/bad-$SH" --yes > "$W/out" 2>&1; then
         bad "missing checksum entry refused"
     else grep -q "no entry" "$W/out" && ok "missing checksum entry refused" || bad "missing entry message"; fi
 
-    if PZ_INSTALL_ARCH=aarch64 "$SH" "$ROOT/install.sh" --prefix "$W/arm-$SH" --yes > "$W/out" 2>&1; then
+    if DAVROS_INSTALL_ARCH=aarch64 "$SH" "$ROOT/install.sh" --prefix "$W/arm-$SH" --yes > "$W/out" 2>&1; then
         bad "unsupported platform refused"
     else
         [ $? -eq 2 ] && grep -q "Build from source" "$W/out" && ok "unsupported platform: exit 2 + source hint" ||
@@ -94,7 +93,7 @@ for SH in dash bash; do
 
     touch "$P/bin/other-tool"
     if "$SH" "$ROOT/install.sh" --uninstall --prefix "$P" > "$W/out" 2>&1 &&
-       [ ! -e "$P/bin/pz" ] && [ ! -e "$P/share/doc/project-zero/LICENSE" ] && [ -e "$P/bin/other-tool" ]; then
+       [ ! -e "$P/bin/davros" ] && [ ! -e "$P/share/doc/davros/LICENSE" ] && [ -e "$P/bin/other-tool" ]; then
         ok "uninstall removes only what it installed"
     else bad "uninstall"; cat "$W/out"; fi
     if "$SH" "$ROOT/install.sh" --uninstall --prefix "$P" > "$W/out" 2>&1; then

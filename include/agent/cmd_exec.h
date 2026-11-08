@@ -24,7 +24,7 @@ int exec_policy_allows(const char *cmd_name);
  * list (exec_policy_allows) is not enough on its own -- `cat`/`ls` can read
  * *any* file the process has permission to read (.env files, SSH keys,
  * /etc/shadow, anything else on the host), and a deployment with
- * PROJECT_ZERO_AGENT_AUTO_APPROVE=1 set gets zero human review of that
+ * DAVROS_AGENT_AUTO_APPROVE=1 set gets zero human review of that
  * before it runs. This additionally confines `cat`/`ls` path arguments to
  * relative paths with no ".." traversal (i.e. the current working
  * directory's subtree only, no absolute paths, no escaping upward) and

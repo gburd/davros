@@ -9,28 +9,28 @@
 // Usage:
 //   node tools/screenshots/cli/capture.mjs <output.png> [caption] -- <command...>
 //
-// For interactive input (e.g. the REPL), set PZ_CAPTURE_STDIN to the lines
+// For interactive input (e.g. the REPL), set DAVROS_CAPTURE_STDIN to the lines
 // to feed in (newline-separated) — without it, stdin is closed immediately
 // (fine for one-shot --prompt runs, but an interactive REPL would just see
 // EOF and exit before generating anything).
 //
 // The captured command has a 60s default wall-clock budget; set
-// PZ_CAPTURE_TIMEOUT_MS to raise it for slow real-model runs (e.g. a large
+// DAVROS_CAPTURE_TIMEOUT_MS to raise it for slow real-model runs (e.g. a large
 // model at a few hundred ms/token easily needs several minutes).
 //
 // The terminal defaults to 70 rows; output longer than that scrolls earlier
 // content (including the startup banner) out of view before the screenshot
-// is taken. Set PZ_CAPTURE_ROWS to a larger value for runs with a lot of
+// is taken. Set DAVROS_CAPTURE_ROWS to a larger value for runs with a lot of
 // startup output (calibration + hardware profile + long model config), so
 // nothing scrolls off before the final screenshot.
 //
 // Example (one-shot):
 //   node tools/screenshots/cli/capture.mjs docs/design/screenshots/cli-repl.png \
-//     -- ./pz --model models/smollm2.gguf --color always --threads 2
+//     -- ./davros --model models/smollm2.gguf --color always --threads 2
 //
 // Example (REPL):
-//   PZ_CAPTURE_STDIN=$'Explain **bold** briefly\n/quit' \
-//     node tools/screenshots/cli/capture.mjs out.png -- ./pz --model models/smollm2.gguf
+//   DAVROS_CAPTURE_STDIN=$'Explain **bold** briefly\n/quit' \
+//     node tools/screenshots/cli/capture.mjs out.png -- ./davros --model models/smollm2.gguf
 //
 // Requires: `script` (util-linux, present on this Linux environment),
 // the `playwright` package (global at /opt/node22/lib/node_modules/playwright
@@ -73,15 +73,15 @@ async function main() {
   const { outputPath, caption, command } = parseArgs(process.argv.slice(2));
   mkdirSync(dirname(outputPath), { recursive: true });
 
-  const workDir = mkdtempSync(join(tmpdir(), 'pz-cli-capture-'));
+  const workDir = mkdtempSync(join(tmpdir(), 'davros-cli-capture-'));
   const rawLogPath = join(workDir, 'raw.log');
 
   const commandStr = command.map((s) => `'${s.replace(/'/g, `'\\''`)}'`).join(' ');
-  const stdinText = process.env.PZ_CAPTURE_STDIN;
+  const stdinText = process.env.DAVROS_CAPTURE_STDIN;
   execFileSync('script', ['-qec', commandStr, rawLogPath], {
     input: stdinText !== undefined ? stdinText + '\n' : undefined,
     stdio: stdinText !== undefined ? ['pipe', 'ignore', 'ignore'] : 'ignore',
-    timeout: process.env.PZ_CAPTURE_TIMEOUT_MS ? Number(process.env.PZ_CAPTURE_TIMEOUT_MS) : 60000,
+    timeout: process.env.DAVROS_CAPTURE_TIMEOUT_MS ? Number(process.env.DAVROS_CAPTURE_TIMEOUT_MS) : 60000,
   });
 
   const raw = readFileSync(rawLogPath);
@@ -90,16 +90,16 @@ async function main() {
   // benchmark sweeps can extract numbers ([gen] tok/s, hardware profile)
   // from the exact bytes the screenshot renders, instead of re-running the
   // command outside a TTY (which would suppress banner/color and change
-  // what the screenshot shows). Set PZ_CAPTURE_RAW_OUT to a file path.
+  // what the screenshot shows). Set DAVROS_CAPTURE_RAW_OUT to a file path.
   // (2026-07-17, added for the 3-axis comparison sweep.)
-  if (process.env.PZ_CAPTURE_RAW_OUT) {
+  if (process.env.DAVROS_CAPTURE_RAW_OUT) {
     const { copyFileSync } = await import('fs');
-    copyFileSync(rawLogPath, process.env.PZ_CAPTURE_RAW_OUT);
+    copyFileSync(rawLogPath, process.env.DAVROS_CAPTURE_RAW_OUT);
   }
 
   const browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: 900, height: 1200 } });
-  const rowsOverride = process.env.PZ_CAPTURE_ROWS;
+  const rowsOverride = process.env.DAVROS_CAPTURE_ROWS;
   const captureUrl = pathToFileURL(join(__dirname, 'capture.html'));
   if (rowsOverride) captureUrl.searchParams.set('rows', rowsOverride);
   await page.goto(captureUrl.href);
@@ -115,7 +115,7 @@ async function main() {
   await page.waitForTimeout(300); // let xterm.js finish its render pass
 
   // Trim the terminal down to however many rows the captured session
-  // actually used. `rows` (default 70, override via PZ_CAPTURE_ROWS) is
+  // actually used. `rows` (default 70, override via DAVROS_CAPTURE_ROWS) is
   // sized generously so long startup output doesn't scroll the banner out
   // of view, but most runs use far fewer rows than that — without this,
   // fullPage:true screenshots a mostly-empty terminal padded with a wall of

@@ -1,19 +1,19 @@
 /*
  * tests/test_config_endpoint.c — Phase 40.3: per-setting sources (default /
  * file / env / cli) published in GET /v1/config, the cross-site guard and
- * POST /v1/config/defaults writing the `pz config` file.
+ * POST /v1/config/defaults writing the `davros config` file.
  */
 #include "test_harness.h"
 #include "api/api_info.h"
 #include "api/config_endpoint.h"
 #include "api/json_fields.h"
-#include "config/pz_config.h"
+#include "config/davros_config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>   /* mkdtemp on macOS */
 
-static char g_dir[] = "/tmp/pz_cfgep_XXXXXX";
+static char g_dir[] = "/tmp/davros_cfgep_XXXXXX";
 static char g_path[300];
 
 static char *slurp(const char *path) {
@@ -27,23 +27,23 @@ static char *slurp(const char *path) {
 }
 
 static void test_sources(void) {
-    PzConfig c;
-    pz_config_init(&c);
+    DavrosConfig c;
+    davros_config_init(&c);
     char err[256];
-    pz_config_parse(&c, "temperature = 0.5\ntop-p = 0.8\n", NULL);
-    setenv("PZ_TOP_K", "7", 1);
-    pz_config_apply_env(&c, NULL);
-    unsetenv("PZ_TOP_K");
-    char *argv[] = { "pz", "--seed", "3", "--prompt", "x", "--top-p", "0.9", NULL };
-    TEST_ASSERT_EQ(pz_config_mark_cli(&c, 7, argv), 2, "two schema flags marked (prompt is not a setting)");
-    pz_config_publish(&c, g_path, 1);
-    TEST_ASSERT(strcmp(pz_config_active_source("temperature"), "file") == 0, "file value");
-    TEST_ASSERT(strcmp(pz_config_active_source("top-k"), "env") == 0, "env value");
-    TEST_ASSERT(strcmp(pz_config_active_source("top-p"), "cli") == 0, "flag beats file");
-    TEST_ASSERT(strcmp(pz_config_active_source("seed"), "cli") == 0, "flag-only key");
-    TEST_ASSERT(strcmp(pz_config_active_source("min-p"), "default") == 0, "untouched key");
-    TEST_ASSERT(strcmp(pz_config_active_source("nope"), "default") == 0, "unknown key");
-    TEST_ASSERT(pz_config_validate(pz_config_find_key("repeat-last-n"), "-1", err, sizeof(err)) == 0,
+    davros_config_parse(&c, "temperature = 0.5\ntop-p = 0.8\n", NULL);
+    setenv("DAVROS_TOP_K", "7", 1);
+    davros_config_apply_env(&c, NULL);
+    unsetenv("DAVROS_TOP_K");
+    char *argv[] = { "davros", "--seed", "3", "--prompt", "x", "--top-p", "0.9", NULL };
+    TEST_ASSERT_EQ(davros_config_mark_cli(&c, 7, argv), 2, "two schema flags marked (prompt is not a setting)");
+    davros_config_publish(&c, g_path, 1);
+    TEST_ASSERT(strcmp(davros_config_active_source("temperature"), "file") == 0, "file value");
+    TEST_ASSERT(strcmp(davros_config_active_source("top-k"), "env") == 0, "env value");
+    TEST_ASSERT(strcmp(davros_config_active_source("top-p"), "cli") == 0, "flag beats file");
+    TEST_ASSERT(strcmp(davros_config_active_source("seed"), "cli") == 0, "flag-only key");
+    TEST_ASSERT(strcmp(davros_config_active_source("min-p"), "default") == 0, "untouched key");
+    TEST_ASSERT(strcmp(davros_config_active_source("nope"), "default") == 0, "unknown key");
+    TEST_ASSERT(davros_config_validate(davros_config_find_key("repeat-last-n"), "-1", err, sizeof(err)) == 0,
                 "repeat-last-n accepts -1 (all tokens), as --repeat-last-n does");
 
     char *json = api_config_json(NULL);
@@ -52,8 +52,8 @@ static void test_sources(void) {
     TEST_ASSERT(json && strstr(json, "\"penalty_last_n\":\"repeat-last-n\"") != NULL, "JSON name -> config key map");
     TEST_ASSERT(json && strstr(json, "\"writable\":false") != NULL, "no context: not writable");
     free(json);
-    pz_config_publish(NULL, NULL, 0);
-    pz_config_free(&c);
+    davros_config_publish(NULL, NULL, 0);
+    davros_config_free(&c);
 }
 
 static void test_write_guard(void) {
@@ -87,9 +87,9 @@ static void test_save(void) {
     ApiContext *ctx = (ApiContext *)calloc(1, sizeof(ApiContext));
     TEST_ASSERT(ctx != NULL, "context");
     if (!ctx) return;
-    PzConfig c;
-    pz_config_init(&c);
-    pz_config_publish(&c, g_path, 1);
+    DavrosConfig c;
+    davros_config_init(&c);
+    davros_config_publish(&c, g_path, 1);
     char *r = NULL;
 
     TEST_ASSERT_EQ(save(ctx, "{\"key\":\"temperature\",\"value\":0.7}", &r), 403, "--no-config-write refuses");
@@ -128,8 +128,8 @@ static void test_save(void) {
                 "unset removes only that key");
 
     /* A flag given at startup still wins after the save. */
-    char *argv[] = { "pz", "--top-p", "0.9", NULL };
-    pz_config_mark_cli(&c, 3, argv);
+    char *argv[] = { "davros", "--top-p", "0.9", NULL };
+    davros_config_mark_cli(&c, 3, argv);
     TEST_ASSERT_EQ(save(ctx, "{\"key\":\"top_p\",\"value\":0.95}", &r), 200, "saved under a flag");
     TEST_ASSERT(r && strstr(r, "\"overridden_by\":\"cli\""), "response warns the flag overrides it");
     free(r);
@@ -138,10 +138,10 @@ static void test_save(void) {
     TEST_ASSERT(json && strstr(json, "\"writable\":true"), "writable with a path and no --no-config-write");
     free(json);
 
-    pz_config_publish(NULL, NULL, 0);
+    davros_config_publish(NULL, NULL, 0);
     TEST_ASSERT_EQ(save(ctx, "{\"key\":\"top_p\",\"value\":0.5}", &r), 403, "no config location");
     free(r);
-    pz_config_free(&c);
+    davros_config_free(&c);
     free(ctx);
 }
 

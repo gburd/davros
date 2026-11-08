@@ -3,19 +3,19 @@
 PTY-based non-interactive test runner for Phase 14 agentic capabilities.
 
 Usage:
-    PROJECT_ZERO_AGENT_AUTO_APPROVE=1 python3 tests/agent_pty_runner.py
+    DAVROS_AGENT_AUTO_APPROVE=1 python3 tests/agent_pty_runner.py
 
 What it does:
-    - Launches pz under a pseudo-TTY (required: engine reads
+    - Launches davros under a pseudo-TTY (required: engine reads
       from TTY for approval prompts).
     - Sends an /agent prompt that asks the model to emit an <exec> tag.
-    - With PROJECT_ZERO_AGENT_AUTO_APPROVE=1 the approval is automatic.
+    - With DAVROS_AGENT_AUTO_APPROVE=1 the approval is automatic.
     - Prints full engine output to stdout and saves to /tmp/agent_pty_run.log.
     - Exits 0 on success (AGENT-TEST found in output), 1 on failure.
 
 Expected output excerpt:
     [AGENT] <exec> detected: echo AGENT-TEST
-    [AGENT] Auto-approving (env PROJECT_ZERO_AGENT_AUTO_APPROVE=1) echo AGENT-TEST
+    [AGENT] Auto-approving (env DAVROS_AGENT_AUTO_APPROVE=1) echo AGENT-TEST
     [AGENT] Command exit=0 timed_out=0
     [AGENT] Output:
     AGENT-TEST
@@ -26,7 +26,7 @@ import select
 import sys
 import time
 
-ENGINE = "./pz"
+ENGINE = "./davros"
 MODEL  = "models/bitnet-b1.58-2B-4T.bin"
 TOKENIZER = "models/bitnet-b1.58-2B-4T_tokenizer_proper.bin"
 LOG_PATH = "/tmp/agent_pty_run.log"
@@ -46,9 +46,9 @@ CMD = [ENGINE,
 
 
 def main():
-    auto = os.environ.get("PROJECT_ZERO_AGENT_AUTO_APPROVE", "")
+    auto = os.environ.get("DAVROS_AGENT_AUTO_APPROVE", "")
     if not auto:
-        print("WARNING: PROJECT_ZERO_AGENT_AUTO_APPROVE not set — "
+        print("WARNING: DAVROS_AGENT_AUTO_APPROVE not set — "
               "you will need to type y manually.", file=sys.stderr)
 
     pid, fd = pty.fork()

@@ -1,4 +1,4 @@
-# GitNexus Codebase Intelligence Index — project-zero
+# GitNexus Codebase Intelligence Index — davros
 
 > **Master index for AI agents.** Read this to understand the entire codebase before making any change.
 > All information is derived from actual source code, not inferred.
@@ -7,9 +7,9 @@
 
 ## Project Overview
 
-**project-zero** is a high-performance, portable LLM inference engine written in C (+ one C++ file for
+**davros** is a high-performance, portable LLM inference engine written in C (+ one C++ file for
 Jinja2 chat templates). It supports BitNet ternary models, GGUF float models (F16, Q4_K, Q5_K, Q6_K,
-Q8_0, F32), and DeepSeek-V2-style MoE/MLA models. The primary binary is `pz`.
+Q8_0, F32), and DeepSeek-V2-style MoE/MLA models. The primary binary is `davros`.
 
 **Core design principles:**
 - Zero external dependencies for core inference (no BLAS, no ONNX, no Python)
@@ -42,7 +42,7 @@ Q8_0, F32), and DeepSeek-V2-style MoE/MLA models. The primary binary is `pz`.
 | `src/core/moe_weights.c` | `moe_weights_alloc`, `moe_weights_map`, `moe_weights_free` for expert pointer arrays |
 | `src/core/run_state.c` | `run_state_alloc`/`run_state_free` — allocates all scratch/KV cache buffers |
 | `src/core/mla_run_state.c` | `mla_run_state_alloc`/`mla_run_state_free` — per-layer k_rope_cache for MLA |
-| `src/core/calibration.c` | Hardware benchmarking and optimal thread/SIMD selection; result cached at `~/.project-zero/calibration.bin` |
+| `src/core/calibration.c` | Hardware benchmarking and optimal thread/SIMD selection; result cached at `~/.davros/calibration.bin` |
 | `src/core/hardware_profile.c` | CPU feature detection, RAM probing, classifier format selection |
 | `src/core/unpack.c` | Scalar ternary unpack (2-bit packed → int8) |
 | `src/core/unpack_avx2.c` | AVX2 ternary unpack |

@@ -478,11 +478,11 @@ static float dot_q4k_row_q8k_vnni(const uint8_t *row_q4k,
 int tn_q4k_vnni_ok(void) {
 #if Q4K_HAS_VNNI
     /* runtime-verified flag: some hypervisors advertise VNNI in CPUID
-     * without executing it (mistakes.md 2026-09-24). PZ_Q4K_VNNI=0 forces
+     * without executing it (mistakes.md 2026-09-24). DAVROS_Q4K_VNNI=0 forces
      * the AVX2 kernel (A/B aid). Evaluated on the dispatching thread. */
     static int env = -1;
     if (env < 0) {
-        const char *e = getenv("PZ_Q4K_VNNI");
+        const char *e = getenv("DAVROS_Q4K_VNNI");
         env = (e && e[0] == '0') ? 0 : 1;
     }
     return (env && tn_cpu_features_detect()->avx512vnni) ? 1 : 0;

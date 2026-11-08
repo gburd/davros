@@ -25,7 +25,7 @@
  *     the thread pool is actually exercised for the thread-count sweep.
  *   - Live progress dots printed to stdout so the terminal doesn't look stuck.
  *
- * Results are cached to ~/.project-zero/calibration.bin with a hardware
+ * Results are cached to ~/.davros/calibration.bin with a hardware
  * fingerprint (CPU model string + core count + cache sizes). If the
  * fingerprint changes, calibration re-runs automatically.
  *
@@ -88,14 +88,14 @@ typedef struct {
 void tn_calibrate(TnCalibrationResult *result, const TnHardwareProfile *hw);
 
 /*
- * Try to load cached calibration from ~/.project-zero/calibration.bin.
+ * Try to load cached calibration from ~/.davros/calibration.bin.
  * Returns true if loaded AND hardware fingerprint matches current system.
  * Returns false if no cache, stale cache, or fingerprint mismatch.
  */
 bool tn_calibration_load(TnCalibrationResult *result, const TnHardwareProfile *hw);
 
 /*
- * Save calibration results to ~/.project-zero/calibration.bin.
+ * Save calibration results to ~/.davros/calibration.bin.
  */
 void tn_calibration_save(const TnCalibrationResult *result);
 

@@ -22,7 +22,7 @@
   }
 
   // Phase 40.3: save this browser's changes as the server's own defaults
-  // (written to the `pz config` file; the server applies them at its next start).
+  // (written to the `davros config` file; the server applies them at its next start).
   const SOURCE_LABEL = { file: 'config file', env: 'environment', cli: 'command line' };
   $: cfgInfo = config?.config ?? null;
   $: changes = config && settings ? serverDefaultChanges(settings, config) : [];
@@ -226,7 +226,7 @@
         </div>
       {:else}
         <span class="dim">{cfgInfo.path ? 'Saving is disabled on this server (--no-config-write).' : 'This server has no config file location.'}
-          Use <code>pz config set</code> on the server instead.</span>
+          Use <code>davros config set</code> on the server instead.</span>
       {/if}
       {#if saveMsg}<span class="ok">{saveMsg}</span>{/if}
       {#if saveErr}<span class="err" role="alert">Error: {saveErr}</span>{/if}

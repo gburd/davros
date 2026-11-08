@@ -1,6 +1,7 @@
 # Changelog
 
-All notable changes to Project Zero are documented in this file.
+All notable changes to davros are documented in this file. davros is a fork of Project Zero;
+releases 0.1.0 and 0.2.0 below were published as Project Zero.
 
 The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the major
@@ -8,7 +9,7 @@ version is 0, a minor bump (0.x.0) may carry breaking changes; they are always l
 **Changed**, **Deprecated** or **Removed**.
 
 Every user-facing change adds a line under **[Unreleased]** in the same commit; at release time the
-section becomes the version's entry and is published as its GitHub release notes. Writing rules:
+section becomes the version's entry and is published as its release notes. Writing rules:
 [`docs/ai/changelog-guidance.md`](docs/ai/changelog-guidance.md); release steps:
 [`docs/RELEASING.md`](docs/RELEASING.md).
 
@@ -16,7 +17,17 @@ section becomes the version's entry and is published as its GitHub release notes
 
 ### Changed
 
+- **Breaking:** Rename the project to davros. The binary is `davros` (was `pz`), `davros --version` prints `davros <version>`, and release downloads are `davros-<version>-<target>.tar.gz`. Update scripts that call `pz`.
+- **Breaking:** Rename environment variables from `PZ_*` to `DAVROS_*` (for example `DAVROS_THREADS`, `DAVROS_CONFIG`, `DAVROS_NO_UPDATE_CHECK`) and `PROJECT_ZERO_AGENT_AUTO_APPROVE` to `DAVROS_AGENT_AUTO_APPROVE`; the old names are ignored.
+- **Breaking:** Move settings, caches and downloaded models to `davros` directories: `~/.config/davros/config.toml`, `~/.cache/davros/`, `~/.local/share/davros/models`, `~/.davros/calibration.bin`. Copy `~/.config/project-zero/config.toml` to keep saved settings; the first run re-measures memory bandwidth and re-calibrates.
+- **Breaking:** Rename the `/metrics` series from `project_zero_*` to `davros_*`, the `/v1/models` `owned_by` value and the default `--ui-title` to `davros`. The web UI's saved settings (browser storage) start fresh.
+- Check for updates against the Codeberg releases of `gregburd/davros` (`--update-api` default `https://codeberg.org/api/v1`); `--update-api https://api.github.com` still works for GitHub-hosted forks.
+- `install.sh` installs from `codeberg.org/gregburd/davros` releases; `DAVROS_INSTALL_WEB` sets another forge.
 - Label the web UI's per-reply usage line in tokens ("7 reply tokens · 37 prompt tokens" instead of "7 tokens · 37 prompt"); hovering it explains that the prompt count includes the chat template and any system message.
+
+### Removed
+
+- Remove the `adaptive_ai_engine` alias (deprecated in 0.2.0).
 
 ### Fixed
 
@@ -130,6 +141,6 @@ _First release with a prebuilt, portable x86-64 Linux binary (`adaptive_ai_engin
 - Fix wrong value-cache indexing in attention.
 - Fix the sampling RNG being re-seeded on every call.
 
-[Unreleased]: https://github.com/shifulegend/project-zero/compare/v0.2.0...HEAD
+[Unreleased]: https://codeberg.org/gregburd/davros/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/shifulegend/project-zero/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/shifulegend/project-zero/releases/tag/v0.1.0

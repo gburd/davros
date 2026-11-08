@@ -8,7 +8,7 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT="/home/<USER>/Documents/project-zero"
+PROJECT="/home/<USER>/Documents/davros"
 LLAMA="/home/ubuntu/llama.cpp"
 MODEL="${PROJECT}/models/deepseek-v2-lite-chat-Q4_K_S.gguf"
 TOKENIZER="${PROJECT}/models/deepseek-tokenizer-gguf.bin"
@@ -68,7 +68,7 @@ echo ""
 echo "━━━ [2/3] Our engine forward pass ━━━━━━━━━━━━━━━━━━━━"
 echo "    RAM before: $(ram_mb) MB"
 
-"${PROJECT}/pz" \
+"${PROJECT}/davros" \
     --model         "${MODEL}" \
     --tokenizer     "${TOKENIZER}" \
     --threads       4 \

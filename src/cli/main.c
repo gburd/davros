@@ -21,7 +21,6 @@
 #include "threading/cpu_probe.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
-#include "cli/program_name.h"
 #include "cli/config_cmd.h"
 #include "cli/args.h"
 #include "transformer/attn_tiled.h"
@@ -61,15 +60,15 @@
 /* Phase 21: OpenAI-compatible API server */
 #include "api/api_server.h"
 
-/* Version is injected unquoted by the build (-DPZ_VERSION, see Makefile) and
+/* Version is injected unquoted by the build (-DDAVROS_VERSION, see Makefile) and
  * stringified here; falls back to "dev" for builds that don't pass it
  * (e.g. plain `make debug`). Two-level macro so the token is expanded first. */
-#ifndef PZ_VERSION
-#define PZ_VERSION dev
+#ifndef DAVROS_VERSION
+#define DAVROS_VERSION dev
 #endif
-#define PZ_STRINGIFY2(x) #x
-#define PZ_STRINGIFY(x) PZ_STRINGIFY2(x)
-#define PZ_VERSION_STR PZ_STRINGIFY(PZ_VERSION)
+#define DAVROS_STRINGIFY2(x) #x
+#define DAVROS_STRINGIFY(x) DAVROS_STRINGIFY2(x)
+#define DAVROS_VERSION_STR DAVROS_STRINGIFY(DAVROS_VERSION)
 
 /* --server mode graceful shutdown: set only by handle_shutdown_signal (the
  * only async-signal-safe thing to do in a handler is set a sig_atomic_t
@@ -133,12 +132,11 @@ static void run_perplexity(const CliArgs *args, const Config *p, const Transform
 }
 
 int main(int argc, char **argv) {
-    pz_warn_if_legacy_invocation(argc > 0 ? argv[0] : NULL);
-    /* Phase 40: `pz config ...` manages the settings file; every other run
-     * reads it (and PZ_* env) as defaults placed before the user's flags. */
+    /* Phase 40: `davros config ...` manages the settings file; every other run
+     * reads it (and DAVROS_* env) as defaults placed before the user's flags. */
     if (argc > 1 && strcmp(argv[1], "config") == 0)
-        return pz_config_command(argc - 1, argv + 1);
-    argc = pz_config_prepare_argv(argc, argv, &argv);
+        return davros_config_command(argc - 1, argv + 1);
+    argc = davros_config_prepare_argv(argc, argv, &argv);
     CliArgs args;
     if (parse_args(&args, argc, argv) != TN_OK) {
         return 1;
@@ -153,7 +151,7 @@ int main(int argc, char **argv) {
     /* --version: print version + the SIMD backend selected for this CPU, then
      * exit 0. tn_simd_init() only probes CPUID, so no model is required. */
     if (args.show_version) {
-        printf("Project Zero %s\n", PZ_VERSION_STR);
+        printf("davros %s\n", DAVROS_VERSION_STR);
         printf("SIMD backend (this CPU): %s\n", tn_simd_init());
         return 0;
     }
@@ -163,8 +161,8 @@ int main(int argc, char **argv) {
         UpdateOptions uo;
         UpdateInfo ui;
         args_fill_update_options(&args, &uo);
-        update_check(&uo, PZ_VERSION_STR, 1, &ui);
-        printf("current : %s\n", PZ_VERSION_STR);
+        update_check(&uo, DAVROS_VERSION_STR, 1, &ui);
+        printf("current : %s\n", DAVROS_VERSION_STR);
         printf("latest  : %s%s\n", ui.latest[0] ? ui.latest : "(none found)",
                ui.latest_prerelease ? " (pre-release)" : "");
         printf("channel : %s   repo: %s\n", update_channel_name(uo.channel), uo.repo);
@@ -206,7 +204,7 @@ int main(int argc, char **argv) {
     int color_enabled_early = tn_color_resolve(args.color_mode, stdout_is_tty, getenv("NO_COLOR"));
     tn_banner_print(stdout_is_tty, color_enabled_early);
 
-    printf("Project Zero Engine %s — Auto-Tuned Hardware\n", PZ_VERSION_STR);
+    printf("davros Engine %s — Auto-Tuned Hardware\n", DAVROS_VERSION_STR);
 
     /* Detect model format by reading the 4-byte magic number, without a
      * full mmap (load_gguf_model() below does its own mapped_file_open() for
@@ -240,7 +238,7 @@ int main(int argc, char **argv) {
     /* Hardware Profile: auto-detect cores, cache, bandwidth, classifier format.
      * The DRAM bandwidth comes from a per-host cache (core/bw_cache.h);
      * --calibrate re-measures it along with everything else. */
-    if (args.calibrate) setenv("PZ_BW_REPROBE", "1", 1);
+    if (args.calibrate) setenv("DAVROS_BW_REPROBE", "1", 1);
     const TnHardwareProfile *hw = tn_hardware_profile_init();
 
     /* ── Calibration ────────────────────────────────────────────────────── */
@@ -839,7 +837,7 @@ int main(int argc, char **argv) {
         (args.server_mode || isatty(fileno(stderr)))) {
         UpdateOptions uo;
         args_fill_update_options(&args, &uo);
-        update_service_init(&uo, PZ_VERSION_STR);
+        update_service_init(&uo, DAVROS_VERSION_STR);
         update_service_poll(0);
         update_notice = !args.server_mode;
     }

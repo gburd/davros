@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #endif
 
-#define BW_CACHE_TAG "pz-membw 1"
+#define BW_CACHE_TAG "davros-membw 1"
 
 int tn_bw_cache_key(char *buf, size_t n, const char *cpu_model, int physical_cores,
                     int logical_cores, size_t l3_bytes, size_t total_ram_bytes) {
@@ -49,11 +49,11 @@ void tn_bw_cache_cpu_model(char *buf, size_t n) {
 }
 
 int tn_bw_cache_path(char *buf, size_t n) {
-    const char *d = getenv("PZ_CACHE_DIR");
+    const char *d = getenv("DAVROS_CACHE_DIR");
     int w;
     if (d && *d) w = snprintf(buf, n, "%s/membw", d);
-    else if ((d = getenv("XDG_CACHE_HOME")) && *d) w = snprintf(buf, n, "%s/project-zero/membw", d);
-    else if ((d = getenv("HOME")) && *d) w = snprintf(buf, n, "%s/.cache/project-zero/membw", d);
+    else if ((d = getenv("XDG_CACHE_HOME")) && *d) w = snprintf(buf, n, "%s/davros/membw", d);
+    else if ((d = getenv("HOME")) && *d) w = snprintf(buf, n, "%s/.cache/davros/membw", d);
     else return -1;
     return (w < 0 || (size_t)w >= n) ? -1 : 0;
 }

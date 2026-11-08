@@ -365,7 +365,7 @@ static size_t total_ram_bytes(void) {
 }
 
 /* Probe result from the per-host cache when the fingerprint matches and the
- * entry is fresh; otherwise probe and store. PZ_BW_REPROBE=1 (set by
+ * entry is fresh; otherwise probe and store. DAVROS_BW_REPROBE=1 (set by
  * --calibrate) forces a new measurement. */
 static double cached_dram_bandwidth(int physical_cores, int logical_cores, size_t l3_bytes,
                                     bool *from_cache) {
@@ -375,7 +375,7 @@ static double cached_dram_bandwidth(int physical_cores, int logical_cores, size_
     int have_key = tn_bw_cache_key(key, sizeof(key), model, physical_cores, logical_cores,
                                    l3_bytes, total_ram_bytes()) == 0;
     int have_path = have_key && tn_bw_cache_path(path, sizeof(path)) == 0;
-    const char *re = getenv("PZ_BW_REPROBE");
+    const char *re = getenv("DAVROS_BW_REPROBE");
     int reprobe = re && *re && strcmp(re, "0") != 0;
     long long now = (long long)time(NULL);
     double gbps = 0.0;

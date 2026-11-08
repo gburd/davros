@@ -66,10 +66,10 @@ static inline float q8a_f16(const uint8_t *p) {
 
 int tn_q8_0_act_vnni_ok(void) {
 #if Q8A_HAS_VNNI
-    /* PZ_Q8A_VNNI=0 forces the AVX2 path (A/B aid); main thread only */
+    /* DAVROS_Q8A_VNNI=0 forces the AVX2 path (A/B aid); main thread only */
     static int env = -1;
     if (env < 0) {
-        const char *e = getenv("PZ_Q8A_VNNI");
+        const char *e = getenv("DAVROS_Q8A_VNNI");
         env = (e && e[0] == '0') ? 0 : 1;
     }
     return (env && tn_cpu_features_detect()->avx512vnni) ? 1 : 0;

@@ -1,4 +1,4 @@
-# AGENTS.md — project-zero (Antigravity / portability adapter)
+# AGENTS.md — davros (Antigravity / portability adapter)
 
 > Portability mirror of `gemini/GEMINI.md`; keep the two synchronized on durable repo-wide rules.
 > **Read first, every session** (`docs/ai/session-start-checklist.md`):
@@ -18,7 +18,7 @@
 - Definition of done: `make release/test/debug` green for **gcc and clang**, golden output
   correct, no kernel perf regression (A/B), docs+adapters synced, user-facing changes logged
   under `[Unreleased]` in `CHANGELOG.md` per `docs/ai/changelog-guidance.md`, installer +
-  `pz config` schema updated for any new/changed setting (DoD #6), small commit checkpoints.
+  `davros config` schema updated for any new/changed setting (DoD #6), small commit checkpoints.
 - Public repo: never commit secrets. Keep ASan/UBSan green.
 - Published releases are immutable — fixes ship as a new version; old notes only gain a dated
   notice. See `docs/RELEASING.md` § Maintaining published releases.
@@ -32,13 +32,13 @@
 ## Build / run (verified)
 ```bash
 make release CC=gcc && make test CC=gcc && make debug CC=gcc   # repeat CC=clang
-./pz --model models/<m>.gguf --prompt "..." --max-tokens 16 --temperature 0 --threads 4
+./davros --model models/<m>.gguf --prompt "..." --max-tokens 16 --temperature 0 --threads 4
 ```
 
 <!-- gitnexus:start -->
 # GitNexus MCP
 
-This project is indexed by GitNexus as **project-zero** — a CPU-first LLM inference engine in C/C++ with BitNet/DeepSeek ternary weight support, MoE routing, MLA attention, and an HTTP API layer.
+This project is indexed by GitNexus as **davros** — a CPU-first LLM inference engine in C/C++ with BitNet/DeepSeek ternary weight support, MoE routing, MLA attention, and an HTTP API layer.
 
 > **Index not yet built.** Run `npx gitnexus analyze` in the project root to generate the live knowledge graph (`.gitnexus/`), populate symbol counts, and enable all MCP tools below.
 
@@ -69,10 +69,10 @@ Skills live at `.claude/skills/gitnexus/*/SKILL.md`.
 | Resource | What you get |
 |----------|-------------|
 | `gitnexus://repos` | All indexed repos |
-| `gitnexus://repo/project-zero/context` | Stats + staleness check |
-| `gitnexus://repo/project-zero/clusters` | Functional areas with cohesion scores |
-| `gitnexus://repo/project-zero/processes` | All execution flows |
-| `gitnexus://repo/project-zero/process/{name}` | Step-by-step execution trace |
+| `gitnexus://repo/davros/context` | Stats + staleness check |
+| `gitnexus://repo/davros/clusters` | Functional areas with cohesion scores |
+| `gitnexus://repo/davros/processes` | All execution flows |
+| `gitnexus://repo/davros/process/{name}` | Step-by-step execution trace |
 
 ## Graph Schema
 
@@ -94,7 +94,7 @@ npx gitnexus mcp
 <!-- gitnexus:end -->
 
 ## Project Overview
-**project-zero** is a from-scratch, CPU-optimized LLM inference engine targeting BitNet b1.58
+**davros** is a from-scratch, CPU-optimized LLM inference engine targeting BitNet b1.58
 ternary weights and DeepSeek-V2 (MoE + MLA), with an OpenAI-compatible HTTP API.
 Full architecture, directory map, terminology, and build/test/run details are canonical in
 **`docs/ai/project-overview.md`** — keep that file (not this section) authoritative.

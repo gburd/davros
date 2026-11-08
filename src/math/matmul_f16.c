@@ -19,7 +19,7 @@
  * and hide that latency; confirmed by reading its source
  * (GGML_F16_STEP=32/GGML_F16_EPR=8 on AVX2 => 4 accumulators) after a
  * reproducible ~13% single-thread (T=1, no thread-pool overhead) tok/s gap
- * against project-zero on SmolLM2-135M-Instruct F16 did not close under
+ * against davros on SmolLM2-135M-Instruct F16 did not close under
  * repeated measurement -- see docs/ai/decision-log.md. This file now uses
  * the same 4-accumulator structure.
  *

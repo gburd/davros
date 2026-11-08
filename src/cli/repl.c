@@ -64,7 +64,7 @@ void run_repl(Config *p, TransformerWeights *w,
     (void)vc; (void)vw; (void)vp; /* multimodal stubs — unused */
 
     char line[MAX_REPL_LINE];
-    printf("\n--- Project Zero Interactive REPL ---\n");
+    printf("\n--- davros Interactive REPL ---\n");
     if (rag && rag->enabled) {
         printf("[Memory] RAG enabled — %d memories loaded from '%s'\n",
                rag->db.num_entries, rag->db.path);

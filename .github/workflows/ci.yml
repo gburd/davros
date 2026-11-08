@@ -34,7 +34,7 @@ jobs:
       - name: Build (release)
         run: make release CC=gcc
       - name: Install / upgrade / refuse tampered / uninstall (dash + bash)
-        run: sh tools/test_install.sh ./pz
+        run: sh tools/test_install.sh ./davros
 
   build-and-test:
     name: Build & Test (${{ matrix.os }})
@@ -67,14 +67,12 @@ jobs:
         run: |
           make clean
           make dist CC=${{ matrix.compiler }}
-          file pz
+          file davros
           # Portable build must not dynamically link libstdc++/libgcc.
-          if ldd pz | grep -Eq 'libstdc\+\+|libgcc_s'; then
+          if ldd davros | grep -Eq 'libstdc\+\+|libgcc_s'; then
             echo "ERROR: dist binary dynamically links libstdc++/libgcc"; exit 1
           fi
-          ./pz --version
-          # Phase 39 transition alias (one release): must still run.
-          ./adaptive_ai_engine --version
+          ./davros --version
 
   build-macos:
     name: Build & Test (macOS)
@@ -101,7 +99,7 @@ jobs:
         run: cmake -B build_cmake -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
-        run: cmake --build build_cmake -j$(nproc) --target pz
+        run: cmake --build build_cmake -j$(nproc) --target davros
 
   golden-output-regression:
     name: Golden-output regression (TS-5.1)
@@ -143,7 +141,7 @@ jobs:
       - name: Prompt injection (message text never becomes chat markup)
         run: |
           make build/tests/test_prompt_injection CC=gcc
-          PZ_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_prompt_injection
+          DAVROS_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_prompt_injection
 
   coverage:
     name: Coverage (TS-5.5)

@@ -282,7 +282,7 @@ w(f"|-----------|-------|")
 w(f"| CPU | {cpu_line or 'See system_info.txt'} |")
 w(f"| RAM | {ram_line or 'See system_info.txt'} |")
 w(f"| Model | DeepSeek-V2-Lite-Chat Q4_K_S GGUF |")
-w(f"| Engine | Project Zero (F32 dequant path) |")
+w(f"| Engine | davros (F32 dequant path) |")
 w(f"| Reference | llama.cpp (Q4_K on-the-fly) |")
 w()
 
@@ -291,7 +291,7 @@ sweep = read_csv(os.path.join(OUT_DIR, "engine_sweep.csv"))
 if sweep:
     w("## Section 1: Full Matrix — Threads × SIMD × Classifier")
     w()
-    w("Project Zero engine, all combinations of T={1,2,4,8} × SIMD × Classifier.")
+    w("davros engine, all combinations of T={1,2,4,8} × SIMD × Classifier.")
     w("Metric: **tok/s** (higher = better). Model load time excluded.")
     w()
 
@@ -397,11 +397,11 @@ if llama:
     w()
 
 # ── Engine vs llama comparison ────────────────────────────────────────
-w("## Section 4: Project Zero vs llama.cpp — Head-to-Head")
+w("## Section 4: davros vs llama.cpp — Head-to-Head")
 w()
 w("Comparison at matching thread counts. llama.cpp TG (token generation) vs our tok/s.")
 w()
-w("| Threads | PZ tok/s | llama TG tok/s | llama is faster by |")
+w("| Threads | DAVROS tok/s | llama TG tok/s | llama is faster by |")
 w("|---------|----------|----------------|---------------------|")
 
 # Map our best tps per thread
@@ -429,7 +429,7 @@ if not matched_ts:
 w()
 
 w("**Why llama.cpp is faster**: llama.cpp uses Q4_K quantized matmuls natively (GGML kernels),")
-w("while Project Zero dequantizes all Q4_K weights to F32 at load time and runs F32 matmuls.")
+w("while davros dequantizes all Q4_K weights to F32 at load time and runs F32 matmuls.")
 w("This adds 50× memory bandwidth penalty per matmul. The fix is on-the-fly Q4_K matmul kernels.")
 w()
 
@@ -456,15 +456,15 @@ if perf:
 
     w("### IPC Analysis")
     w()
-    pz_rows = [r for r in perf if 'project' in r.get('engine', '').lower()]
+    davros_rows = [r for r in perf if 'project' in r.get('engine', '').lower()]
     ll_rows = [r for r in perf if 'llama' in r.get('engine', '').lower()]
 
-    if pz_rows and ll_rows:
-        pz_ipc = [safe_float(r['ipc']) for r in pz_rows if safe_float(r['ipc']) > 0]
+    if davros_rows and ll_rows:
+        davros_ipc = [safe_float(r['ipc']) for r in davros_rows if safe_float(r['ipc']) > 0]
         ll_ipc = [safe_float(r['ipc']) for r in ll_rows if safe_float(r['ipc']) > 0]
-        if pz_ipc:
-            w(f"- **Project Zero avg IPC**: {sum(pz_ipc)/len(pz_ipc):.2f} "
-              f"(range {min(pz_ipc):.2f}–{max(pz_ipc):.2f})")
+        if davros_ipc:
+            w(f"- **davros avg IPC**: {sum(davros_ipc)/len(davros_ipc):.2f} "
+              f"(range {min(davros_ipc):.2f}–{max(davros_ipc):.2f})")
         if ll_ipc:
             w(f"- **llama.cpp avg IPC**: {sum(ll_ipc)/len(ll_ipc):.2f} "
               f"(range {min(ll_ipc):.2f}–{max(ll_ipc):.2f})")
@@ -477,7 +477,7 @@ if perf:
 # ── Analysis & Observations ───────────────────────────────────────────
 w("## Section 6: Analysis & Observations")
 w()
-w("### 6.1 SIMD Impact on Project Zero")
+w("### 6.1 SIMD Impact on davros")
 w()
 w("| SIMD backend | Characteristic | Expected impact |")
 w("|-------------|---------------|-----------------|")

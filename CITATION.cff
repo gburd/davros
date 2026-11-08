@@ -1,18 +1,22 @@
 cff-version: 1.2.0
-message: "If you use Project Zero in academic work, please cite it as below."
-title: "Project Zero — CPU LLM Inference Engine"
+message: "If you use davros in academic work, please cite it as below."
+title: "davros — LLM Inference Engine"
 abstract: >-
-  A from-scratch, single-binary LLM inference engine written in C, built to run
-  Microsoft's BitNet b1.58-2B-4T ternary weights at maximum speed on commodity
-  CPUs. Also runs DeepSeek-V2-Lite-Chat (MoE + MLA) from GGUF, with SIMD-dispatched
-  kernels (AVX-512/AVX2/NEON), an mmap weight loader, a vision pipeline, agentic
-  tools, and RAG persistent memory. No GPU and no ML framework.
+  A from-scratch, single-binary LLM inference engine written in C. Runs BitNet
+  b1.58 ternary weights, mixture-of-experts models (DeepSeek-V2, Qwen3-MoE) and
+  dense GGUF models with SIMD-dispatched kernels (AVX-512/AVX2/NEON) and an
+  OpenAI-compatible HTTP API. Forked from Project Zero.
 type: software
 authors:
+  - name: "davros contributors"
   - alias: shifulegend
-    name: "Project Zero Contributors"
+    name: "Project Zero contributors"
 license: MIT
-repository-code: "https://github.com/shifulegend/project-zero"
+repository-code: "https://codeberg.org/gregburd/davros"
+references:
+  - type: software
+    title: "Project Zero — CPU LLM Inference Engine"
+    repository-code: "https://github.com/shifulegend/project-zero"
 keywords:
   - llm
   - inference

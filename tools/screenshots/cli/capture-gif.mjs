@@ -10,7 +10,7 @@
 // Usage:
 //   node tools/screenshots/cli/capture-gif.mjs <output.gif> [marker] -- <command...>
 //
-// `marker` (default "Project Zero Engine") is the literal text that marks
+// `marker` (default "davros Engine") is the literal text that marks
 // the end of the animation to capture — the script replays real-timed
 // writes up through the chunk containing that marker, then stops (any
 // bytes after the marker within that same chunk are trimmed so the GIF
@@ -18,11 +18,11 @@
 // (matches capture.mjs's non-interactive default) — fine for capturing
 // startup animation, which happens before the REPL ever reads a line.
 //
-// PZ_GIF_FULL=1 records the whole session instead (2026-10-29, for the README demo): the
-// terminal is PZ_CAPTURE_ROWS rows (default 40) and scrolls as a normal terminal does, every
-// frame shows the full screen, writes closer together than PZ_GIF_MIN_FRAME_MS (default 100)
+// DAVROS_GIF_FULL=1 records the whole session instead (2026-10-29, for the README demo): the
+// terminal is DAVROS_CAPTURE_ROWS rows (default 40) and scrolls as a normal terminal does, every
+// frame shows the full screen, writes closer together than DAVROS_GIF_MIN_FRAME_MS (default 100)
 // are merged into one frame, and with no marker it runs to the end of the output.
-// PZ_CAPTURE_TIMEOUT_MS raises the 60 s budget for the captured command.
+// DAVROS_CAPTURE_TIMEOUT_MS raises the 60 s budget for the captured command.
 //
 // Requires everything capture.mjs requires, plus the `gifenc` and `pngjs`
 // dev dependencies (see package.json) — opt-in dev tooling, not part of
@@ -56,7 +56,7 @@ function parseArgs(argv) {
   const before = argv.slice(0, sepIndex);
   const command = argv.slice(sepIndex + 1);
   const outputPath = before[0];
-  const marker = before[1] || (process.env.PZ_GIF_FULL ? '' : 'Project Zero Engine');
+  const marker = before[1] || (process.env.DAVROS_GIF_FULL ? '' : 'davros Engine');
   return { outputPath, marker, command };
 }
 
@@ -77,7 +77,7 @@ async function main() {
   const { outputPath, marker, command } = parseArgs(process.argv.slice(2));
   mkdirSync(dirname(outputPath), { recursive: true });
 
-  const workDir = mkdtempSync(join(tmpdir(), 'pz-cli-gif-'));
+  const workDir = mkdtempSync(join(tmpdir(), 'davros-cli-gif-'));
   const rawLogPath = join(workDir, 'raw.log');
   const timingPath = join(workDir, 'timing.log');
 
@@ -85,7 +85,7 @@ async function main() {
   execFileSync(
     'script',
     ['-q', '-e', '-c', commandStr, '-T', timingPath, '-O', rawLogPath],
-    { stdio: 'ignore', timeout: parseInt(process.env.PZ_CAPTURE_TIMEOUT_MS || '60000', 10) },
+    { stdio: 'ignore', timeout: parseInt(process.env.DAVROS_CAPTURE_TIMEOUT_MS || '60000', 10) },
   );
 
   // script(1) writes a "Script started on ..." header line into the -O log that the -T timing
@@ -95,7 +95,7 @@ async function main() {
   if (raw.subarray(0, 14).toString() === 'Script started') raw = raw.subarray(raw.indexOf(10) + 1);
   const chunks = parseTiming(readFileSync(timingPath, 'utf8'));
 
-  const full = !!process.env.PZ_GIF_FULL;
+  const full = !!process.env.DAVROS_GIF_FULL;
   const markerOffset = marker ? raw.indexOf(marker) + (full ? marker.length : 0) : raw.length;
   if (marker && markerOffset < (full ? marker.length : 0)) {
     console.error(`Marker "${marker}" not found in captured output — nothing to trim to.`);
@@ -103,7 +103,7 @@ async function main() {
   }
 
   const browser = await chromium.launch();
-  const ROWS = full ? parseInt(process.env.PZ_CAPTURE_ROWS || '40', 10) : 70, COLS = 100;
+  const ROWS = full ? parseInt(process.env.DAVROS_CAPTURE_ROWS || '40', 10) : 70, COLS = 100;
   const termUrl = new URL(pathToFileURL(join(__dirname, 'capture.html')).href);
   termUrl.searchParams.set('rows', String(ROWS));
 
@@ -155,7 +155,7 @@ async function main() {
     width: colW * 80,          // banner text is ~71 cols; 80 leaves a little margin
     height: rowH * 6,          // 5 reserved banner rows + 1 trailing blank line
   };
-  const minFrameMs = full ? parseInt(process.env.PZ_GIF_MIN_FRAME_MS || '100', 10) : 0;
+  const minFrameMs = full ? parseInt(process.env.DAVROS_GIF_MIN_FRAME_MS || '100', 10) : 0;
   let pendingMs = 0;
 
   const frames = []; // { png: Buffer, delayMs: number }

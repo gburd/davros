@@ -35,7 +35,7 @@ TernaryError file_backed_alloc(FileBacked *fb, const char *dir, size_t bytes) {
     if ((off_t)bytes < 0) return TN_ERR_OOM;
 
     char path[4096];
-    int n = snprintf(path, sizeof(path), "%s/pz-kv-XXXXXX", dir);
+    int n = snprintf(path, sizeof(path), "%s/davros-kv-XXXXXX", dir);
     if (n <= 0 || (size_t)n >= sizeof(path)) return TN_ERR_INVALID_ARGS;
     int fd = mkstemp(path);
     if (fd < 0) return TN_ERR_FILE_OPEN;

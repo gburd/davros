@@ -34,7 +34,7 @@ PADDING = 28
 LINE_H  = 21
 WIDTH   = 1000
 
-PROJECT = "/home/ubuntu/project-zero"
+PROJECT = "/home/ubuntu/davros"
 SWEEP   = f"{PROJECT}/benchmark_results/sweep_2026-06-21"
 SS_DIR  = f"{SWEEP}/screenshots"
 
@@ -106,7 +106,7 @@ def shorten_cmd(cmd, max_len=90):
     if len(cmd) <= max_len:
         return cmd
     # shorten model paths
-    cmd = re.sub(r'/home/ubuntu/project-zero/', '', cmd)
+    cmd = re.sub(r'/home/ubuntu/davros/', '', cmd)
     cmd = re.sub(r'/home/ubuntu/bitnet-cpp/', '[bitnet-cpp]/', cmd)
     cmd = re.sub(r'/home/ubuntu/llama\.cpp/build/bin/', '[llama.cpp]/', cmd)
     cmd = re.sub(r'models/', 'm/', cmd)
@@ -127,7 +127,7 @@ def make_screenshot(suite_name, t, run_text, out_path, run_num=None):
 
     if is_pz:
         gen_speed = extract_gen_toks(run_text)
-        pmt_speed = "N/A (not reported by PZ)"
+        pmt_speed = "N/A (not reported by DAVROS)"
     elif is_msft:
         pmt_speed = extract_prompt_toks_msft(run_text)
         gen_speed = extract_eval_toks_msft(run_text)
@@ -157,7 +157,7 @@ def make_screenshot(suite_name, t, run_text, out_path, run_num=None):
         # engine start-up chatter (profile box, loader steps) is not model output
         if is_pz and (line[:1] in "│┌├└#" or line.startswith(("[", "Active:", "KV cache", "SIMD", "Classifier",
                                                                  "Attention:", "Hardware", "Calibration",
-                                                                 "Project Zero Engine", "Model format",
+                                                                 "davros Engine", "Project Zero Engine", "Model format",
                                                                  "Model Configuration"))
                       or re.match(r'^  [a-z_]+:\s', line)):
             continue
@@ -172,10 +172,10 @@ def make_screenshot(suite_name, t, run_text, out_path, run_num=None):
 
     # ── build rows ────────────────────────────────────────────────────────────
     engine_label = {
-        "bitnet_pz_bf16": "Project Zero  BF16  (ternary BitNet b1.58-2B-4T)",
-        "bitnet_pz_int4": "Project Zero  INT4  (ternary BitNet b1.58-2B-4T)",
+        "bitnet_pz_bf16": "davros  BF16  (ternary BitNet b1.58-2B-4T)",
+        "bitnet_pz_int4": "davros  INT4  (ternary BitNet b1.58-2B-4T)",
         "bitnet_msft":    "Microsoft bitnet.cpp  i2_s  (BitNet b1.58-2B-4T)",
-        "smollm2_pz":     "Project Zero  BF16  (SmolLM2-135M-Instruct F16)",
+        "smollm2_pz":     "davros  BF16  (SmolLM2-135M-Instruct F16)",
         "smollm2_llama":  "llama.cpp  (SmolLM2-135M-Instruct F16)",
     }.get(suite_name, suite_name)
 
@@ -187,7 +187,7 @@ def make_screenshot(suite_name, t, run_text, out_path, run_num=None):
         ("engine",  "Engine",           engine_label,           GREEN),
         ("threads", "Threads",          str(t),                 YELLOW),
         ("tokens",  "Max tokens",       str(MAX_TOKENS),        FG),
-        ("prompt",  "Prompt tok/s",     pmt_speed,              BLUE if pmt_speed != "N/A (not reported by PZ)" else DIM),
+        ("prompt",  "Prompt tok/s",     pmt_speed,              BLUE if pmt_speed != "N/A (not reported by DAVROS)" else DIM),
         ("gen",     "Generation tok/s", gen_speed + " tok/s",   YELLOW),
     ]
     if perf:
@@ -249,7 +249,7 @@ def make_screenshot(suite_name, t, run_text, out_path, run_num=None):
     draw.line([(PADDING, y), (WIDTH-PADDING, y)], fill=DIM, width=1)
     y += 8
     speed_text = f"Generation: {gen_speed} tok/s"
-    if pmt_speed not in ("N/A", "N/A (not reported by PZ)"):
+    if pmt_speed not in ("N/A", "N/A (not reported by DAVROS)"):
         speed_text += f"   |   Prompt: {pmt_speed} tok/s"
     draw.text((PADDING, y), speed_text, fill=YELLOW, font=FONT_BOLD)
 

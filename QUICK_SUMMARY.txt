@@ -2,7 +2,7 @@
 WEIGHT LOADING ANALYSIS - QUICK SUMMARY
 ================================================================================
 
-PROJECT: /home/<USER>/Documents/project-zero
+PROJECT: /home/<USER>/Documents/davros
 MAIN FILE: src/core/weights.c (141 lines)
 FUNCTION: weights_map(TransformerWeights *w, const Config *cfg, tn_i8 *data, size_t data_size)
 

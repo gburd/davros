@@ -3,7 +3,7 @@
 
 /*
  * config_endpoint.h — Phase 40.3 (2026-10-22): where each server default
- * comes from, and saving defaults from the web UI to the `pz config` file.
+ * comes from, and saving defaults from the web UI to the `davros config` file.
  *
  * GET /v1/config gains
  *   "config": {"path": str|null, "file_used": bool, "writable": bool,
@@ -16,7 +16,7 @@
  *   {"key": "temperature", "value": 0.7}        number, string or (stop) array
  *   {"key": "temperature", "unset": true}       back to the built-in default
  * The value is validated by the config schema and written to the file (the
- * same one `pz config set` writes). It applies from the next start; the
+ * same one `davros config set` writes). It applies from the next start; the
  * response says so, and names a flag or environment variable that would
  * still override it:
  *   {"saved": true, "key": ..., "config_key": ..., "path": ..., "applies": "restart",

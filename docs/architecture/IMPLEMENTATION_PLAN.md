@@ -1,5 +1,7 @@
 # CPU LLM Ternary Engine — Granular Implementation Plan
 
+> **davros fork (2026-11-08):** this file predates the fork of Project Zero as davros and keeps the old names (`pz`, `PZ_*`, `project-zero`). Today they are `davros`, `DAVROS_*` and `davros`.
+
 > Every module is broken down to the smallest compilable/testable unit.
 > Dependencies between modules are explicitly marked.
 > Each task produces exactly one file or one function.
@@ -3590,7 +3592,7 @@ update-check implementations, The Update Framework threat model):
   of a false "update available". Channels: `auto` (pre-releases while on 0.x — all current
   releases are pre-releases), `stable`, `prerelease`. Drafts ignored; non-https URLs dropped.
 - **No hardcoding:** source repo `--update-repo` (build default `make PZ_UPDATE_REPO=owner/name`
-  / `cmake -DPZ_UPDATE_REPO=`), `--update-api` for GitHub Enterprise or mirrors.
+  / `cmake -DDAVROS_UPDATE_REPO=`), `--update-api` for GitHub Enterprise or mirrors.
 
 **As built:**
 - `include/update/semver.h` / `src/update/semver.c` — parse/compare/format.

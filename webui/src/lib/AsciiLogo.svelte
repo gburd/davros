@@ -1,5 +1,5 @@
 <script>
-  // The Project Zero block wordmark — the same glyphs as the terminal banner
+  // The davros block wordmark — the same glyphs as the terminal banner
   // (brand/block_font.c), rendered by the server from the configurable title
   // (GET /v1/config ui.logo_ascii). Plain text on a transparent background,
   // tinted with the accent, so it follows light/dark themes.

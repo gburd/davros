@@ -6,8 +6,8 @@ Usage:
     python3 tools/make_screenshot.py \
         --input benchmark_results/pz_bf16_t4.txt \
         --output benchmark_results/screenshots/pz_bf16_t4.png \
-        --title "Project Zero · BF16 · 4 threads" \
-        --command "./pz --model models/bitnet-b1.58-2B-4T.bin ..."
+        --title "davros · BF16 · 4 threads" \
+        --command "./davros --model models/bitnet-b1.58-2B-4T.bin ..."
 """
 
 import argparse
@@ -54,7 +54,7 @@ def colour_line(line: str):
         return CYAN, line
     if line.startswith('  Response:') or line.startswith(' ') and len(line) > 5 and not line.strip().startswith('│'):
         return WHITE, line
-    if line.startswith('Project Zero Engine') or line.startswith('Model format'):
+    if line.startswith(('davros Engine', 'Project Zero Engine', 'Model format')):  # logs before the fork say Project Zero
         return GREEN, line
     if line.startswith('Model Configuration'):
         return DIM, line

@@ -1,8 +1,8 @@
-# BitNet.cpp Performance Analysis vs Project Zero
+# BitNet.cpp Performance Analysis vs davros
 
 ## Executive Summary
-BitNet.cpp achieves **24.67 tok/s** vs Project Zero's **19-21 tok/s** on i5-11300H (Tiger Lake, AVX-512 VNNI).
-The **2.5x instruction gap** (PZ: 2.27B vs BC: 0.90B instr/token) is bridged through three key optimizations:
+BitNet.cpp achieves **24.67 tok/s** vs davros's **19-21 tok/s** on i5-11300H (Tiger Lake, AVX-512 VNNI).
+The **2.5x instruction gap** (davros: 2.27B vs BC: 0.90B instr/token) is bridged through three key optimizations:
 1. LUT-based activation quantization (eliminates per-token quantization)
 2. Adaptive parallelism (weight vs activation parallel modes)
 3. Optimized weight unpacking with sign handling
@@ -114,7 +114,7 @@ inline int32_t three_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_t
 
 **Time Complexity:** 
 - Construction: `O(K/24)` for K activations
-- vs PZ's `O(K)` element-wise quantization
+- vs davros's `O(K)` element-wise quantization
 
 ### 3. GEMM Kernel: three_tbl_impl (Shuffle-Based)
 
@@ -257,11 +257,11 @@ For x86 + AVX2:
 
 ---
 
-## Comparison: BitNet.cpp vs Project Zero
+## Comparison: BitNet.cpp vs davros
 
 ### Activation Quantization
 
-| Aspect | Project Zero | BitNet.cpp |
+| Aspect | davros | BitNet.cpp |
 |--------|--------------|-----------|
 | **Approach** | Per-token `quantize_row_to_i8` | LUT-based `three_lut_ctor` |
 | **Call Frequency** | Once per worker thread per token | Once per thread per token |
@@ -270,14 +270,14 @@ For x86 + AVX2:
 | **Cache Impact** | Touches full activation vector | Scalar output only |
 | **Function** | `quantize_row_to_i8()` | `per_tensor_quant()` + `three_lut_ctor()` |
 
-**PZ Bottleneck:** Multiple calls to `quantize_row_to_i8` (once per layer, per worker thread)
+**davros Bottleneck:** Multiple calls to `quantize_row_to_i8` (once per layer, per worker thread)
 **BC Advantage:** Single-pass max reduction + vectorized LUT construction
 
 ### Weight Unpacking
 
-| Aspect | Project Zero | BitNet.cpp |
+| Aspect | davros | BitNet.cpp |
 |--------|--------------|-----------|
-| **Current PZ** | 128-bit shifts (4× per 64 wts) | 256-bit shuffles |
+| **Current davros** | 128-bit shifts (4× per 64 wts) | 256-bit shuffles |
 | **Weight Decode** | Variable shifts per 16-wt group | Precomputed LUT (no decode) |
 | **Key Difference** | Decode on-the-fly | Amortized over multiple MatVecs |
 | **Format** | I2_S (2-bit + sign bit) | I2_S (same format) |
@@ -289,7 +289,7 @@ For x86 + AVX2:
 
 ### Thread Pooling & Dispatcher
 
-| Aspect | Project Zero | BitNet.cpp |
+| Aspect | davros | BitNet.cpp |
 |--------|--------------|-----------|
 | **Model** | Per-worker quantization | Single global LUT prep |
 | **Synchronization** | Barrier per token | None (LUT reused) |
@@ -319,7 +319,7 @@ BitNet.cpp supports **embedding quantization** (Q6_K for token embeddings):
 - Decodes on-the-fly using llama.cpp's Q6_K kernels
 - Not a special optimization, just integrates existing llama.cpp infrastructure
 
-**Project Zero Implication:** If PZ doesn't quantize token embeddings, this adds 4B×vocab_size bytes (512MB for typical vocab).
+**davros Implication:** If davros doesn't quantize token embeddings, this adds 4B×vocab_size bytes (512MB for typical vocab).
 
 ---
 
@@ -327,7 +327,7 @@ BitNet.cpp supports **embedding quantization** (Q6_K for token embeddings):
 
 ### Estimated Instruction Breakdown (per token, single-threaded)
 
-**Project Zero (2.27B instr/token):**
+**davros (2.27B instr/token):**
 - Activation quantization: ~500M instr (multiple passes over K=2B)
 - Weight unpacking: ~400M instr (decode + index extraction)
 - GEMM compute: ~900M instr (maddubs+add pipeline)
@@ -344,7 +344,7 @@ BitNet.cpp supports **embedding quantization** (Q6_K for token embeddings):
 
 ### DRAM Access Pattern
 
-**Project Zero (93% LLC miss):**
+**davros (93% LLC miss):**
 - Weights: 2.27B × 2.5 bytes = 5.7 GB (multiple cache misses per weight chunk)
 - Activations: 2B × 4 bytes quantization output = 8 GB
 - Total: ~13.7 GB/token (vs 300 MB measured ≠ model miss? Cache thrashing?)
@@ -412,7 +412,7 @@ Generates optimized three_tbl_impl kernels with:
 
 ---
 
-## Recommended Optimizations for Project Zero
+## Recommended Optimizations for davros
 
 ### 1. **Implement LUT-Based Activation Quantization** (Priority: CRITICAL)
 

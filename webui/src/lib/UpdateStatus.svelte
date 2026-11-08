@@ -37,7 +37,7 @@
       {#if s?.enabled}
         every {s.interval_hours} h · {s.channel} channel · {s.repo} · last {when}
       {:else}
-        disabled on the server (--no-update-check, --update-interval 0, PZ_NO_UPDATE_CHECK or CI)
+        disabled on the server (--no-update-check, --update-interval 0, DAVROS_NO_UPDATE_CHECK or CI)
       {/if}
     </div>
     {#if info.release_notes_url || info.changelog_url}
@@ -58,7 +58,7 @@
         <span>Show update banner</span>
       </label>
       <button class="small" on:click={check} disabled={busy || !s?.enabled}
-              title="Ask the server to check GitHub Releases now (at most once a minute)">
+              title="Ask the server to check for a new release now (at most once a minute)">
         {busy ? 'Checking…' : 'Check now'}
       </button>
     </div>

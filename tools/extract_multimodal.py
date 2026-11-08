@@ -3,7 +3,7 @@
 extract_multimodal.py — Phase 34.3: Multimodal Model Weight Extractor
 
 Extracts vision encoder and MLP projector weights from a HuggingFace
-multimodal model and writes them in the Project Zero binary format so
+multimodal model and writes them in the davros binary format so
 the C engine can load them with vision_weights_load.c.
 
 Supported models (auto-detected from config.json):
@@ -458,7 +458,7 @@ def main():
     print(f'\nSummary:')
     print(f'  Vision encoder: {n_layers}L × {embed_dim}d × {n_heads}h, patch={patch_size}px')
     print(f'  Run with:')
-    print(f'    ./pz \\')
+    print(f'    ./davros \\')
     print(f'        --model  models/bitnet-b1.58-2B-4T.bin \\')
     print(f'        --tokenizer models/bitnet-b1.58-2B-4T_tokenizer_proper.bin \\')
     print(f'        --vision {vision_out} \\')

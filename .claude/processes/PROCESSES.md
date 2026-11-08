@@ -1,4 +1,4 @@
-# GitNexus Execution Flow Traces — project-zero
+# GitNexus Execution Flow Traces — davros
 
 > Step-by-step execution traces for all major code paths.
 > Use these to understand exactly what happens during any operation.
@@ -8,7 +8,7 @@
 ## Flow 1: TokenGenerationFlow — CLI Invocation to First Output Token
 
 ```
-./pz --model foo.gguf --prompt "Hello" --threads 4
+./davros --model foo.gguf --prompt "Hello" --threads 4
 
 main()
   parse_args()                         ← --model, --prompt, --threads extracted
@@ -469,11 +469,11 @@ tn_calibrate(&calib, hw)
   calib.physical_cores = hw.physical_cores
 
 tn_calibration_save(&calib)
-  → write to ~/.project-zero/calibration.bin
+  → write to ~/.davros/calibration.bin
   // binary format: TnCalibrationResult struct
 
 tn_calibration_load(&calib, hw)
-  → read from ~/.project-zero/calibration.bin
+  → read from ~/.davros/calibration.bin
   fingerprint_matches(cached, hw):
     compare cpu_model string, physical_cores, logical_cores, L2/L3 cache
   → if mismatch: return false → re-calibrate

@@ -1,5 +1,5 @@
 """
-convert_lora.py — HuggingFace PEFT LoRA adapter -> project-zero .lora.bin converter
+convert_lora.py — HuggingFace PEFT LoRA adapter -> davros .lora.bin converter
 
 Reads a standard PEFT LoRA adapter directory (adapter_config.json +
 adapter_model.safetensors) and writes the .lora.bin format consumed by
@@ -15,7 +15,7 @@ Usage:
         --dim 576 --kv-dim 192 --hidden-dim 1536 --n-layers 30
 
 --dim/--kv-dim/--hidden-dim/--n-layers must match the *base model's* Config
-exactly (they're printed in project-zero's own "Model Configuration:"
+exactly (they're printed in davros's own "Model Configuration:"
 startup banner for any GGUF model — kv_dim is printed there directly) —
 lora_load() rejects a mismatch rather than silently producing garbage
 output (see lora_load()'s header-vs-base-model shape check in
@@ -90,7 +90,7 @@ def write_f16_block(f, arr: np.ndarray):
 
 def main():
     parser = ArgumentParser(
-        description="Convert a HuggingFace PEFT LoRA adapter to project-zero's .lora.bin format"
+        description="Convert a HuggingFace PEFT LoRA adapter to davros's .lora.bin format"
     )
     parser.add_argument("--adapter", type=str, required=True,
                          help="HF PEFT adapter directory (adapter_config.json + adapter_model.safetensors)")

@@ -13,12 +13,12 @@ import re
 import subprocess
 import sys
 
-PROJECT       = "/home/ubuntu/project-zero"
-PZ            = f"{PROJECT}/pz"
-PZ_BITNET     = f"{PROJECT}/models/bitnet-b1.58-2B-4T.bin"
-PZ_BITNET_TOK = f"{PROJECT}/models/bitnet-b1.58-2B-4T_tokenizer_proper.bin"
-PZ_SMOL       = f"{PROJECT}/models/SmolLM2-135M-Instruct-f16.gguf"
-PZ_SMOL_TOK   = f"{PROJECT}/models/smollm2-135m-tokenizer.bin"
+PROJECT       = "/home/ubuntu/davros"
+DAVROS            = f"{PROJECT}/davros"
+DAVROS_BITNET     = f"{PROJECT}/models/bitnet-b1.58-2B-4T.bin"
+DAVROS_BITNET_TOK = f"{PROJECT}/models/bitnet-b1.58-2B-4T_tokenizer_proper.bin"
+DAVROS_SMOL       = f"{PROJECT}/models/SmolLM2-135M-Instruct-f16.gguf"
+DAVROS_SMOL_TOK   = f"{PROJECT}/models/smollm2-135m-tokenizer.bin"
 MSFT_DIR      = "/home/ubuntu/bitnet-cpp"
 MSFT_GGUF     = f"{MSFT_DIR}/models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf"
 LLAMA         = "/home/ubuntu/llama.cpp/build/bin/llama-cli"
@@ -50,12 +50,12 @@ def read_best_thread(suite_name):
 
 def build_cmd(suite_name, t):
     if suite_name == "bitnet_pz_bf16":
-        return ([PZ, "--model", PZ_BITNET, "--tokenizer", PZ_BITNET_TOK,
+        return ([DAVROS, "--model", DAVROS_BITNET, "--tokenizer", DAVROS_BITNET_TOK,
                  "--prompt", PROMPT, "--threads", str(t),
                  "--max-tokens", str(MAX_TOKENS), "--temperature", "0",
                  "--classifier", "bf16"], PROJECT)
     elif suite_name == "bitnet_pz_int4":
-        return ([PZ, "--model", PZ_BITNET, "--tokenizer", PZ_BITNET_TOK,
+        return ([DAVROS, "--model", DAVROS_BITNET, "--tokenizer", DAVROS_BITNET_TOK,
                  "--prompt", PROMPT, "--threads", str(t),
                  "--max-tokens", str(MAX_TOKENS), "--temperature", "0",
                  "--classifier", "int4"], PROJECT)
@@ -63,11 +63,11 @@ def build_cmd(suite_name, t):
         return (["python3", "run_inference.py", "-m", MSFT_GGUF,
                  "-p", PROMPT, "-n", str(MAX_TOKENS), "-t", str(t)], MSFT_DIR)
     elif suite_name == "smollm2_pz":
-        return ([PZ, "--model", PZ_SMOL, "--tokenizer", PZ_SMOL_TOK,
+        return ([DAVROS, "--model", DAVROS_SMOL, "--tokenizer", DAVROS_SMOL_TOK,
                  "--prompt", PROMPT, "--threads", str(t),
                  "--max-tokens", str(MAX_TOKENS), "--temperature", "0"], PROJECT)
     elif suite_name == "smollm2_llama":
-        return ([LLAMA, "--model", PZ_SMOL, "--prompt", PROMPT,
+        return ([LLAMA, "--model", DAVROS_SMOL, "--prompt", PROMPT,
                  "--threads", str(t), "--n-predict", str(MAX_TOKENS),
                  "--temp", "0", "--single-turn", "--simple-io"], PROJECT)
     return None, None

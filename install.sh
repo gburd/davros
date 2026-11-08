@@ -1,34 +1,36 @@
 #!/bin/sh
-# Project Zero installer (Phase 40.4, 2026-10-22).
+# davros installer (Phase 40.4, 2026-10-22).
 #
-#   curl -fsSL https://raw.githubusercontent.com/shifulegend/project-zero/master/install.sh | sh
+#   curl -fsSL https://codeberg.org/gregburd/davros/raw/branch/master/install.sh | sh
 #   sh install.sh [--version X.Y.Z] [--prefix DIR] [--yes] [--no-wizard] [--uninstall]
 #
 # Downloads the release archive for this machine, verifies it against the
 # release's SHA256SUMS (refuses to install on a mismatch or a missing entry),
-# and installs `pz` for the current user -- no root needed. Nothing is
-# configured here: Project Zero detects the hardware itself. Afterwards it
-# offers `pz config` (the optional setup wizard) when run from a terminal.
+# and installs `davros` for the current user -- no root needed. Nothing is
+# configured here: davros detects the hardware itself. Afterwards it
+# offers `davros config` (the optional setup wizard) when run from a terminal.
 #
 # Options:
 #   --version X.Y.Z   install this release (default: the newest, prereleases included)
-#   --prefix DIR      install under DIR (default: $HOME/.local; pz goes to DIR/bin)
-#   --repo OWNER/NAME release repository (default: shifulegend/project-zero)
+#   --prefix DIR      install under DIR (default: $HOME/.local; davros goes to DIR/bin)
+#   --repo OWNER/NAME release repository (default: gregburd/davros)
 #   --yes, -y         no questions (skips the setup wizard offer)
 #   --no-wizard       do not offer the setup wizard
 #   --uninstall       remove what a previous install put under --prefix
 #   --help, -h
-# Environment: PZ_INSTALL_PREFIX, PZ_INSTALL_VERSION, PZ_INSTALL_REPO,
-#   PZ_INSTALL_BASE_URL (download mirror: <base>/v<version>/<asset>),
-#   PZ_INSTALL_API (release-list API base, default https://api.github.com).
-# Your settings (~/.config/project-zero/config.toml) are never touched.
+# Environment: DAVROS_INSTALL_PREFIX, DAVROS_INSTALL_VERSION, DAVROS_INSTALL_REPO,
+#   DAVROS_INSTALL_BASE_URL (download mirror: <base>/v<version>/<asset>),
+#   DAVROS_INSTALL_API (release-list API base, default https://codeberg.org/api/v1),
+#   DAVROS_INSTALL_WEB (forge web base for downloads, default https://codeberg.org).
+# Your settings (~/.config/davros/config.toml) are never touched.
 set -eu
 
-REPO="${PZ_INSTALL_REPO:-shifulegend/project-zero}"
-PREFIX="${PZ_INSTALL_PREFIX:-${HOME:-}/.local}"
-VERSION="${PZ_INSTALL_VERSION:-}"
-API="${PZ_INSTALL_API:-https://api.github.com}"
-BASE_URL="${PZ_INSTALL_BASE_URL:-}"
+REPO="${DAVROS_INSTALL_REPO:-gregburd/davros}"
+PREFIX="${DAVROS_INSTALL_PREFIX:-${HOME:-}/.local}"
+VERSION="${DAVROS_INSTALL_VERSION:-}"
+API="${DAVROS_INSTALL_API:-https://codeberg.org/api/v1}"
+WEB="${DAVROS_INSTALL_WEB:-https://codeberg.org}"
+BASE_URL="${DAVROS_INSTALL_BASE_URL:-}"
 ASSUME_YES=0
 WIZARD=1
 UNINSTALL=0
@@ -41,9 +43,10 @@ usage() {
     cat <<'EOF_USAGE'
 Usage: install.sh [--version X.Y.Z] [--prefix DIR] [--repo OWNER/NAME] [--yes] [--no-wizard]
        install.sh --uninstall [--prefix DIR]
-Installs the Project Zero release for this machine (checksum-verified) into
-DIR/bin (default ~/.local/bin). Environment: PZ_INSTALL_PREFIX, PZ_INSTALL_VERSION,
-PZ_INSTALL_REPO, PZ_INSTALL_BASE_URL (download mirror), PZ_INSTALL_API.
+Installs the davros release for this machine (checksum-verified) into
+DIR/bin (default ~/.local/bin). Environment: DAVROS_INSTALL_PREFIX, DAVROS_INSTALL_VERSION,
+DAVROS_INSTALL_REPO, DAVROS_INSTALL_BASE_URL (download mirror), DAVROS_INSTALL_API,
+DAVROS_INSTALL_WEB.
 EOF_USAGE
 }
 
@@ -69,8 +72,8 @@ PREFIX_ARG=""
 [ "$PREFIX" = "${HOME:-}/.local" ] || PREFIX_ARG=" --prefix $PREFIX"
 VERSION="${VERSION#v}"
 BIN_DIR="$PREFIX/bin"
-DOC_DIR="$PREFIX/share/doc/project-zero"
-MANIFEST="$PREFIX/share/project-zero/install-manifest"
+DOC_DIR="$PREFIX/share/doc/davros"
+MANIFEST="$PREFIX/share/davros/install-manifest"
 
 # ── uninstall ────────────────────────────────────────────────────────────
 if [ "$UNINSTALL" -eq 1 ]; then
@@ -79,21 +82,21 @@ if [ "$UNINSTALL" -eq 1 ]; then
         case "$f" in "$PREFIX"/*) rm -f "$f" ;; esac   # only ever inside the prefix
     done < "$MANIFEST"
     rm -f "$MANIFEST"
-    rmdir "$DOC_DIR" "$PREFIX/share/project-zero" 2>/dev/null || true
-    say "Removed Project Zero from $PREFIX."
-    say "Your settings and models were left in place (see: pz config path)."
+    rmdir "$DOC_DIR" "$PREFIX/share/davros" 2>/dev/null || true
+    say "Removed davros from $PREFIX."
+    say "Your settings and models were left in place (see: davros config path)."
     exit 0
 fi
 
 # ── platform → release target triple ─────────────────────────────────────
-OS="${PZ_INSTALL_OS:-$(uname -s)}"
-ARCH="${PZ_INSTALL_ARCH:-$(uname -m)}"
+OS="${DAVROS_INSTALL_OS:-$(uname -s)}"
+ARCH="${DAVROS_INSTALL_ARCH:-$(uname -m)}"
 case "$OS/$ARCH" in
     Linux/x86_64|Linux/amd64) TARGET="x86_64-unknown-linux-gnu" ;;
     *)
         err "no pre-built release for $OS/$ARCH yet (Linux x86-64 only)."
         err "Build from source instead (needs a C compiler and make):"
-        err "  git clone https://github.com/$REPO.git && cd project-zero && make release"
+        err "  git clone $WEB/$REPO.git && cd davros && make release"
         exit 2 ;;
 esac
 
@@ -114,13 +117,13 @@ else
 fi
 command -v tar >/dev/null 2>&1 || die "need tar"
 
-TMP="$(mktemp -d 2>/dev/null || mktemp -d -t pz-install)"
+TMP="$(mktemp -d 2>/dev/null || mktemp -d -t davros-install)"
 trap 'rm -rf "$TMP"' EXIT
 trap 'exit 130' INT TERM
 
 # ── version ──────────────────────────────────────────────────────────────
-# Every release so far is marked "prerelease", which GitHub's /releases/latest
-# skips, so take the newest entry of the release list instead.
+# Every release so far is marked "prerelease", which /releases/latest skips,
+# so take the newest entry of the release list instead.
 if [ -z "$VERSION" ]; then
     fetch "$API/repos/$REPO/releases" "$TMP/releases.json" ||
         die "cannot list releases of $REPO (offline? pass --version X.Y.Z)"
@@ -131,18 +134,18 @@ case "$VERSION" in
     *[!A-Za-z0-9._+-]*) die "invalid version \"$VERSION\"" ;;
 esac
 
-NAME="project-zero-$VERSION-$TARGET"
-URL_BASE="${BASE_URL:-https://github.com/$REPO/releases/download}/v$VERSION"
+NAME="davros-$VERSION-$TARGET"
+URL_BASE="${BASE_URL:-$WEB/$REPO/releases/download}/v$VERSION"
 
 # ── download + verify ────────────────────────────────────────────────────
-say "Installing Project Zero $VERSION ($TARGET) into $PREFIX"
+say "Installing davros $VERSION ($TARGET) into $PREFIX"
 if ! fetch "$URL_BASE/$NAME.tar.gz" "$TMP/$NAME.tar.gz"; then
     err "download failed: $URL_BASE/$NAME.tar.gz"
-    # Releases before the Phase 39 rename (0.1.x) ship adaptive_ai_engine-<v>-x86_64-linux.tar.gz.
+    # 0.2.0 and earlier were released as Project Zero (github.com/shifulegend/project-zero).
     case "$VERSION" in
-        0.0.*|0.1.*) err "v$VERSION predates this installer (old archive name); install 0.2.0 or later," \
-                         "or download it by hand from https://github.com/$REPO/releases" ;;
-        *) err "check that release v$VERSION exists: https://github.com/$REPO/releases" ;;
+        0.0.*|0.1.*|0.2.*) err "v$VERSION predates davros (it was released as Project Zero); install a davros release," \
+                         "see $WEB/$REPO/releases" ;;
+        *) err "check that release v$VERSION exists: $WEB/$REPO/releases" ;;
     esac
     exit 1
 fi
@@ -157,14 +160,14 @@ say "Checksum verified."
 mkdir "$TMP/x"
 tar -xzf "$TMP/$NAME.tar.gz" -C "$TMP/x"
 SRC="$TMP/x/$NAME"
-if [ ! -f "$SRC/pz" ] || [ -L "$SRC/pz" ]; then die "archive does not contain $NAME/pz"; fi
+if [ ! -f "$SRC/davros" ] || [ -L "$SRC/davros" ]; then die "archive does not contain $NAME/davros"; fi
 
 # ── install ──────────────────────────────────────────────────────────────
 mkdir -p "$BIN_DIR" "$DOC_DIR" "$(dirname "$MANIFEST")"
-cp "$SRC/pz" "$BIN_DIR/.pz.new"
-chmod 0755 "$BIN_DIR/.pz.new"
-mv -f "$BIN_DIR/.pz.new" "$BIN_DIR/pz"          # atomic: a running pz keeps its old file
-printf '%s\n' "$BIN_DIR/pz" > "$MANIFEST.new"
+cp "$SRC/davros" "$BIN_DIR/.davros.new"
+chmod 0755 "$BIN_DIR/.davros.new"
+mv -f "$BIN_DIR/.davros.new" "$BIN_DIR/davros"          # atomic: a running davros keeps its old file
+printf '%s\n' "$BIN_DIR/davros" > "$MANIFEST.new"
 for f in LICENSE README.md CHANGELOG.md; do
     if [ -f "$SRC/$f" ]; then
         cp "$SRC/$f" "$DOC_DIR/$f"
@@ -173,8 +176,8 @@ for f in LICENSE README.md CHANGELOG.md; do
 done
 mv -f "$MANIFEST.new" "$MANIFEST"
 
-"$BIN_DIR/pz" --version >/dev/null 2>&1 || die "installed $BIN_DIR/pz does not run on this machine"
-say "Installed $("$BIN_DIR/pz" --version 2>/dev/null | head -n 1) to $BIN_DIR/pz"
+"$BIN_DIR/davros" --version >/dev/null 2>&1 || die "installed $BIN_DIR/davros does not run on this machine"
+say "Installed $("$BIN_DIR/davros" --version 2>/dev/null | head -n 1) to $BIN_DIR/davros"
 
 case ":${PATH:-}:" in
     *":$BIN_DIR:"*) ;;
@@ -185,7 +188,7 @@ esac
 
 say ""
 say "Next: get a model (any GGUF file, e.g. from huggingface.co) and run"
-say "  pz --model <file.gguf> --prompt \"Hello\"      or      pz --model <file.gguf> --server"
+say "  davros --model <file.gguf> --prompt \"Hello\"      or      davros --model <file.gguf> --server"
 say "Uninstall: sh install.sh --uninstall$PREFIX_ARG"
 
 # ── optional setup wizard (needs a terminal; works under `curl | sh` too) ─
@@ -195,7 +198,7 @@ if [ "$WIZARD" -eq 1 ] && [ "$ASSUME_YES" -eq 0 ] && [ -r /dev/tty ] && [ -w /de
     printf 'a starter model for you and open the chat page. (About a minute.) [Y/n] ' > /dev/tty
     read -r ans < /dev/tty || ans=n
     case "$ans" in
-        ''|y|Y|yes|YES) "$BIN_DIR/pz" config < /dev/tty > /dev/tty 2>&1 || true ;;
-        *) say "Skipped. Run \`pz config\` any time." ;;
+        ''|y|Y|yes|YES) "$BIN_DIR/davros" config < /dev/tty > /dev/tty 2>&1 || true ;;
+        *) say "Skipped. Run \`davros config\` any time." ;;
     esac
 fi

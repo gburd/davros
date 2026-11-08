@@ -1,5 +1,5 @@
-#ifndef PROJECT_ZERO_REPL_H
-#define PROJECT_ZERO_REPL_H
+#ifndef DAVROS_REPL_H
+#define DAVROS_REPL_H
 
 #include "core/config.h"
 #include "core/moe_config.h"
@@ -28,4 +28,4 @@ void run_repl(Config *p, TransformerWeights *w,
               RunState *s, Tokenizer *t, ThreadPool *tp,
               CliArgs *args, RagContext *rag, DraftModel *draft);
 
-#endif // PROJECT_ZERO_REPL_H
+#endif // DAVROS_REPL_H

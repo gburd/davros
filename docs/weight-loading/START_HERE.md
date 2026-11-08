@@ -4,7 +4,7 @@
 
 ## What You Need to Know (TL;DR)
 
-This is the **complete weight loading specification** for BitNet-2B models in Project Zero.
+This is the **complete weight loading specification** for BitNet-2B models in davros.
 
 **Main Function**: `weights_map()` in `src/core/weights.c` (lines 52-140)
 
@@ -290,7 +290,7 @@ After reading this, check:
 ---
 
 **Last Updated**: March 15, 2025
-**Analysis Scope**: Project Zero, src/core/weights.c
+**Analysis Scope**: davros, src/core/weights.c
 **Implementation**: BitNet-2B (Microsoft b1.58-2B-4T)
 **Format**: 2-bit ternary, 64-byte aligned, mmap-based
 

@@ -19,9 +19,9 @@
  * across output rows), not just independent accumulator chains.
  *
  * block_q4_K and block_q8_K (llama.cpp's own structs) are byte-identical to
- * pz's own Q4_K row layout (144B: d/dmin fp16 + scales[12] + qs[128]) and
+ * davros's own Q4_K row layout (144B: d/dmin fp16 + scales[12] + qs[128]) and
  * TnQ8KActBlock (float d + qs[256] + bsums[16]) respectively — confirmed by
- * reading ggml-common.h directly — so this port reads pz's existing raw
+ * reading ggml-common.h directly — so this port reads davros's existing raw
  * bytes/structs with no conversion needed.
  */
 

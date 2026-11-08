@@ -14,6 +14,10 @@ static const Glyph GLYPH_E = { { "#####", "#....", "###..", "#....", "#####" }, 
 static const Glyph GLYPH_C = { { ".####", "#....", "#....", "#....", ".####" }, 5 };
 static const Glyph GLYPH_T = { { "#####", "..#..", "..#..", "..#..", "..#.." }, 5 };
 static const Glyph GLYPH_Z = { { "#####", "...#.", "..#..", ".#...", "#####" }, 5 };
+static const Glyph GLYPH_D = { { "####.", "#...#", "#...#", "#...#", "####." }, 5 };
+static const Glyph GLYPH_A = { { ".###.", "#...#", "#####", "#...#", "#...#" }, 5 };
+static const Glyph GLYPH_V = { { "#...#", "#...#", "#...#", ".#.#.", "..#.." }, 5 };
+static const Glyph GLYPH_S = { { ".####", "#....", ".###.", "....#", "####." }, 5 };
 static const Glyph GLYPH_SPACE = { { "...", "...", "...", "...", "..." }, 3 };
 
 static const Glyph *glyph_for(char c) {
@@ -26,6 +30,10 @@ static const Glyph *glyph_for(char c) {
         case 'C': return &GLYPH_C;
         case 'T': return &GLYPH_T;
         case 'Z': return &GLYPH_Z;
+        case 'D': return &GLYPH_D;
+        case 'A': return &GLYPH_A;
+        case 'V': return &GLYPH_V;
+        case 'S': return &GLYPH_S;
         case ' ': case '-': case '_': return &GLYPH_SPACE;
         default:  return NULL;
     }

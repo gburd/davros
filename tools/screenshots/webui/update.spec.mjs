@@ -1,8 +1,8 @@
 // Phase 38 — captures the update banner and Settings → Updates section for
 // design QA. Needs a server whose build is older than the latest release
-// (e.g. `make release PZ_VERSION=v0.0.9`) so the banner has something to show.
+// (e.g. `make release DAVROS_VERSION=v0.0.9`) so the banner has something to show.
 //
-// Usage: PZ_PORT=8099 node tools/screenshots/webui/update.spec.mjs [outDir]
+// Usage: DAVROS_PORT=8099 node tools/screenshots/webui/update.spec.mjs [outDir]
 
 import { createRequire } from 'module';
 import { mkdirSync } from 'fs';
@@ -15,7 +15,7 @@ try {
   ({ chromium } = require('/opt/node22/lib/node_modules/playwright'));
 }
 
-const port = process.env.PZ_PORT || '8080';
+const port = process.env.DAVROS_PORT || '8080';
 const outDir = process.argv[2] || 'docs/design/screenshots';
 mkdirSync(outDir, { recursive: true });
 

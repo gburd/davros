@@ -6,7 +6,7 @@
 set -e
 cd "$(dirname "$0")/.."
 
-ENGINE=./pz
+ENGINE=./davros
 MODEL=models/bitnet-b1.58-2B-4T.bin
 TOKENIZER=models/bitnet-b1.58-2B-4T_tokenizer_proper.bin
 PROMPT="The speed of light is approximately"
@@ -25,7 +25,7 @@ done
 # ── Header ──
 {
 echo "============================================================"
-echo "  Project Zero — T=1..8 Thread Sweep"
+echo "  davros — T=1..8 Thread Sweep"
 echo "  $(date '+%Y-%m-%d %H:%M:%S')"
 echo "  Prompt : \"$PROMPT\""
 echo "  Tokens : $MAX_TOKENS  Temperature: $TEMP  (greedy/deterministic)"

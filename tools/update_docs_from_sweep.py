@@ -10,7 +10,7 @@ import os
 import re
 import sys
 
-PROJECT = "/home/ubuntu/project-zero"
+PROJECT = "/home/ubuntu/davros"
 SWEEP   = f"{PROJECT}/benchmark_results/sweep_2026-06-21"
 
 # ── load summaries ────────────────────────────────────────────────────────────
@@ -48,13 +48,13 @@ def load_perf(suite_name):
     return result
 
 # ── table builders ────────────────────────────────────────────────────────────
-def make_bitnet_table(pz_bf16, pz_int4, msft):
+def make_bitnet_table(davros_bf16, davros_int4, msft):
     """BitNet 3-engine comparison table."""
-    rows = ["| Threads | PZ BF16 (tok/s) | PZ INT4 (tok/s) | MSFT bitnet.cpp | BF16 Gain | INT4 Gain |",
+    rows = ["| Threads | DAVROS BF16 (tok/s) | DAVROS INT4 (tok/s) | MSFT bitnet.cpp | BF16 Gain | INT4 Gain |",
             "|---|---|---|---|---|---|"]
     for t in range(1, 9):
-        b16   = pz_bf16.get(t, {}).get("best_gen")
-        i4    = pz_int4.get(t, {}).get("best_gen")
+        b16   = davros_bf16.get(t, {}).get("best_gen")
+        i4    = davros_int4.get(t, {}).get("best_gen")
         ms    = msft.get(t, {}).get("best_gen")
         b16s  = f"{b16:.2f}" if b16 else "N/A"
         i4s   = f"**{i4:.2f}**" if i4 else "N/A"
@@ -64,12 +64,12 @@ def make_bitnet_table(pz_bf16, pz_int4, msft):
         rows.append(f"| {t} | {b16s} | {i4s} | {mss} | {b16g} | {i4g} |")
     return "\n".join(rows)
 
-def make_smollm2_table(pz, llama):
-    """SmolLM2 PZ vs llama.cpp table."""
-    rows = ["| Threads | Project Zero BF16 (tok/s) | llama.cpp (tok/s) | PZ Gain |",
+def make_smollm2_table(davros, llama):
+    """SmolLM2 DAVROS vs llama.cpp table."""
+    rows = ["| Threads | davros BF16 (tok/s) | llama.cpp (tok/s) | DAVROS Gain |",
             "|---|---|---|---|"]
     for t in range(1, 9):
-        pzv  = pz.get(t, {}).get("best_gen")
+        pzv  = davros.get(t, {}).get("best_gen")
         lcv  = llama.get(t, {}).get("best_gen")
         pzs  = f"{pzv:.2f}" if pzv else "N/A"
         lcs  = f"{lcv:.2f}" if lcv else "N/A"
@@ -81,7 +81,7 @@ def make_smollm2_table(pz, llama):
         rows.append(f"| {t} | {pzs} | {lcs} | {gs} |")
     return "\n".join(rows)
 
-def make_prompt_speed_table(pz_bf16, pz_int4, msft, pz_smol, llama):
+def make_prompt_speed_table(davros_bf16, davros_int4, msft, davros_smol, llama):
     """Prompt tok/s table for engines that report it."""
     rows = ["| Engine | Model | t=best | Prompt tok/s | Gen tok/s |",
             "|---|---|---|---|---|"]
@@ -97,10 +97,10 @@ def make_prompt_speed_table(pz_bf16, pz_int4, msft, pz_smol, llama):
         return f"| {label} | {model} | {t} | {ps} | {gs} |"
 
     for row in [
-        best_row(pz_bf16, "PZ BF16",          "BitNet b1.58-2B-4T"),
-        best_row(pz_int4, "PZ INT4",           "BitNet b1.58-2B-4T"),
+        best_row(davros_bf16, "DAVROS BF16",          "BitNet b1.58-2B-4T"),
+        best_row(davros_int4, "DAVROS INT4",           "BitNet b1.58-2B-4T"),
         best_row(msft,    "MSFT bitnet.cpp",   "BitNet b1.58-2B-4T"),
-        best_row(pz_smol, "PZ BF16",           "SmolLM2-135M F16"),
+        best_row(davros_smol, "DAVROS BF16",           "SmolLM2-135M F16"),
         best_row(llama,   "llama.cpp",         "SmolLM2-135M F16"),
     ]:
         if row:
@@ -110,10 +110,10 @@ def make_prompt_speed_table(pz_bf16, pz_int4, msft, pz_smol, llama):
 # ── main ──────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     print("Loading sweep summaries ...")
-    pz_bf16  = load_summary("bitnet_pz_bf16")
-    pz_int4  = load_summary("bitnet_pz_int4")
+    davros_bf16  = load_summary("bitnet_pz_bf16")
+    davros_int4  = load_summary("bitnet_pz_int4")
     msft     = load_summary("bitnet_msft")
-    pz_smol  = load_summary("smollm2_pz")
+    davros_smol  = load_summary("smollm2_pz")
     llama    = load_summary("smollm2_llama")
 
     perf_pz_bf16 = load_perf("bitnet_pz_bf16")
@@ -127,17 +127,17 @@ if __name__ == "__main__":
         t = max(data, key=lambda x: data[x].get("best_gen") or 0)
         return t, data[t].get("best_gen")
 
-    pk_bf16_t,  pk_bf16  = peak(pz_bf16)
-    pk_int4_t,  pk_int4  = peak(pz_int4)
+    pk_bf16_t,  pk_bf16  = peak(davros_bf16)
+    pk_int4_t,  pk_int4  = peak(davros_int4)
     pk_msft_t,  pk_msft  = peak(msft)
-    pk_smol_t,  pk_smol  = peak(pz_smol)
+    pk_smol_t,  pk_smol  = peak(davros_smol)
     pk_llama_t, pk_llama = peak(llama)
 
     print("\n=== PEAKS ===")
-    print(f"  PZ BF16 (BitNet):   {pk_bf16:.2f} tok/s @ t={pk_bf16_t}")
-    print(f"  PZ INT4 (BitNet):   {pk_int4:.2f} tok/s @ t={pk_int4_t}")
+    print(f"  DAVROS BF16 (BitNet):   {pk_bf16:.2f} tok/s @ t={pk_bf16_t}")
+    print(f"  DAVROS INT4 (BitNet):   {pk_int4:.2f} tok/s @ t={pk_int4_t}")
     print(f"  MSFT bitnet.cpp:    {pk_msft:.2f} tok/s @ t={pk_msft_t}")
-    print(f"  PZ BF16 (SmolLM2):  {pk_smol:.2f} tok/s @ t={pk_smol_t}")
+    print(f"  DAVROS BF16 (SmolLM2):  {pk_smol:.2f} tok/s @ t={pk_smol_t}")
     print(f"  llama.cpp (SmolLM2):{pk_llama:.2f} tok/s @ t={pk_llama_t}")
 
     if pk_msft and pk_int4:
@@ -146,20 +146,20 @@ if __name__ == "__main__":
         print(f"  BF16 vs MSFT speedup: {pk_bf16/pk_msft:.2f}x")
 
     print("\n=== BITNET TABLE ===")
-    print(make_bitnet_table(pz_bf16, pz_int4, msft))
+    print(make_bitnet_table(davros_bf16, davros_int4, msft))
 
     print("\n=== SMOLLM2 TABLE ===")
-    print(make_smollm2_table(pz_smol, llama))
+    print(make_smollm2_table(davros_smol, llama))
 
     print("\n=== PROMPT SPEED TABLE ===")
-    print(make_prompt_speed_table(pz_bf16, pz_int4, msft, pz_smol, llama))
+    print(make_prompt_speed_table(davros_bf16, davros_int4, msft, davros_smol, llama))
 
     print("\n=== PERF STATS ===")
     for name, perf in [
-        ("PZ BF16 BitNet",      perf_pz_bf16),
-        ("PZ INT4 BitNet",      perf_pz_int4),
+        ("DAVROS BF16 BitNet",      perf_pz_bf16),
+        ("DAVROS INT4 BitNet",      perf_pz_int4),
         ("MSFT bitnet.cpp",     perf_msft),
-        ("PZ BF16 SmolLM2",     perf_smol),
+        ("DAVROS BF16 SmolLM2",     perf_smol),
         ("llama.cpp SmolLM2",   perf_llama),
     ]:
         if perf:

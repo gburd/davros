@@ -21,7 +21,7 @@ static void test_render_shape(void) {
     if (n == 0) { FAIL("render_shape", "expected non-empty output"); return; }
     if (!strstr(buf, "# HELP")) { FAIL("render_shape", "missing HELP line"); return; }
     if (!strstr(buf, "# TYPE")) { FAIL("render_shape", "missing TYPE line"); return; }
-    if (!strstr(buf, "project_zero_requests_total")) { FAIL("render_shape", "missing requests_total metric"); return; }
+    if (!strstr(buf, "davros_requests_total")) { FAIL("render_shape", "missing requests_total metric"); return; }
     PASS("render_shape");
 }
 

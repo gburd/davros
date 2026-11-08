@@ -13,13 +13,13 @@ def create_fuzzed_model(filename, vocab_size, dim):
         f.write(header)
         f.write(b"\x00" * 4096)
 
-# Overridable via PZ_ENGINE_BIN for CI jobs that build via CMake (which
-# outputs build_dir/pz, same name as the Makefile build).
-ENGINE_BIN = os.environ.get("PZ_ENGINE_BIN", "./pz")
+# Overridable via DAVROS_ENGINE_BIN for CI jobs that build via CMake (which
+# outputs build_dir/davros, same name as the Makefile build).
+ENGINE_BIN = os.environ.get("DAVROS_ENGINE_BIN", "./davros")
 
 # Generous: an ASan build on a cold CI runner may spend seconds probing the
 # host before it reads the model. A corrupt file must be rejected well within it.
-TIMEOUT_S = int(os.environ.get("PZ_FUZZ_TIMEOUT", "60"))
+TIMEOUT_S = int(os.environ.get("DAVROS_FUZZ_TIMEOUT", "60"))
 
 def run_fuzz_test(vocab_size, dim):
     filename = f"fuzz_{vocab_size}_{dim}.bin"

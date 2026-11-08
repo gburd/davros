@@ -1,8 +1,8 @@
 {
-  "name": "project-zero-webui",
+  "name": "davros-webui",
   "private": true,
   "version": "1.0.0",
-  "description": "Web chat UI for project-zero's embedded HTTP API server (Phase 22.2). Built with Vite+Svelte at contributor time; the built dist/ is embedded into the C binary and committed, so end users never need Node.",
+  "description": "Web chat UI for davros's embedded HTTP API server (Phase 22.2). Built with Vite+Svelte at contributor time; the built dist/ is embedded into the C binary and committed, so end users never need Node.",
   "type": "module",
   "scripts": {
     "dev": "vite",

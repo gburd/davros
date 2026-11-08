@@ -14,9 +14,9 @@ releases).
 
 ## Reporting a Vulnerability
 
-**Please do NOT open a public GitHub issue for security vulnerabilities.**
+**Please do NOT open a public issue for security vulnerabilities.**
 
-To report a security vulnerability, please open a **[GitHub Security Advisory](https://github.com/shifulegend/project-zero/security/advisories/new)** (private disclosure).
+Email **greg@burd.me** with a subject line starting `[davros security]`.
 
 Include:
 - Description of the vulnerability
@@ -40,7 +40,7 @@ Security issues relevant to this project include:
 
 - The `<exec>` agentic tool is **allow-listed** to: `echo`, `ls`, `cat`, `pwd`, `uname`, `date`, `id`. All other commands are refused. See [`WALKTHROUGH_PHASE14.md`](docs/phases/WALKTHROUGH_PHASE14.md) for design rationale.
 - Model files are loaded via `mmap` with `PROT_READ` — weights are never written to.
-- The engine does not make network requests at runtime.
+- The engine makes no network requests at runtime except the opt-out update check (`--no-update-check`), which asks the release API for the latest version.
 
 ## Security Audit
 

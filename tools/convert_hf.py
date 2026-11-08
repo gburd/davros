@@ -1,5 +1,5 @@
 """
-convert_hf.py — HuggingFace → project-zero .bin converter
+convert_hf.py — HuggingFace → davros .bin converter
 Supports:
   • Dense FP32 models (original)
   • Ternary-quantized MoE models with --moe flag (DeepSeek-V2-Lite, Mixtral)
@@ -404,7 +404,7 @@ def convert_moe(args):
 # ──────────────────────────────────────────────────────────────────────────────
 
 def main():
-    parser = ArgumentParser(description="Convert HuggingFace model to project-zero .bin format")
+    parser = ArgumentParser(description="Convert HuggingFace model to davros .bin format")
     parser.add_argument("--model",  type=str, required=True, help="HF model directory")
     parser.add_argument("--output", type=str, required=True, help="Output .bin file path")
     parser.add_argument("--moe",    action="store_true",

@@ -9,7 +9,7 @@
  *     cmd_exec.c resolves allow-listed commands against a fixed {/bin,
  *     /usr/bin} list via execv(), never the process's own $PATH via
  *     execvp(). Verified below with a live PATH-hijacking attempt.
- *   - PROJECT_ZERO_AGENT_AUTO_APPROVE: verified below that it does not
+ *   - DAVROS_AGENT_AUTO_APPROVE: verified below that it does not
  *     weaken execute_command()'s own policy check -- it only lives in
  *     user_approval.c, a layer entirely upstream of and independent from
  *     cmd_exec.c.
@@ -81,13 +81,13 @@ static void test_path_hijacking_prevented(void) {
     rmdir(evil_dir);
 }
 
-/* ── PROJECT_ZERO_AGENT_AUTO_APPROVE must not weaken execute_command()'s own
+/* ── DAVROS_AGENT_AUTO_APPROVE must not weaken execute_command()'s own
  * policy check -- that env var only affects the separate human-approval
  * gate in user_approval.c, never reached by these tests since they call
  * execute_command() directly. This test proves the policy layer itself is
  * structurally independent of it. ──────────────────────────────────────── */
 static void test_auto_approve_does_not_weaken_policy(void) {
-    setenv("PROJECT_ZERO_AGENT_AUTO_APPROVE", "1", 1);
+    setenv("DAVROS_AGENT_AUTO_APPROVE", "1", 1);
 
     char *bad_argv[] = {"cat", "/etc/passwd", NULL};
     char out[256] = {0};
@@ -98,7 +98,7 @@ static void test_auto_approve_does_not_weaken_policy(void) {
     ExecResult r2 = execute_command(good_argv, 2, out, sizeof(out));
     TEST_ASSERT(r2.exit_code == 0, "an allow-listed command still runs normally with AUTO_APPROVE=1 set");
 
-    unsetenv("PROJECT_ZERO_AGENT_AUTO_APPROVE");
+    unsetenv("DAVROS_AGENT_AUTO_APPROVE");
 }
 
 /*

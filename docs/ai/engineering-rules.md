@@ -1,4 +1,4 @@
-# Engineering Rules — project-zero
+# Engineering Rules — davros
 
 > Canonical source of truth. Adapters reference this. Last updated: 2026-10-18.
 
@@ -64,16 +64,16 @@ A change is done only when:
    **`docs/ai/changelog-guidance.md`**; release procedure: `docs/RELEASING.md` (added 2026-10-21).
 6. **Installer and configuration stay in sync** (added 2026-10-21): a change that adds, renames or
    removes a user-facing flag, env var, default, config/file location, release asset or runtime
-   dependency updates, in the same commit, the `pz config` schema (key, default, range, help, wizard
+   dependency updates, in the same commit, the `davros config` schema (key, default, range, help, wizard
    step where relevant), the install script, `/v1/config` + web UI if user-facing, and the docs.
-   Concretely: a persistable flag gets an entry in `g_schema` (`src/config/pz_config.c`); the
+   Concretely: a persistable flag gets an entry in `g_schema` (`src/config/davros_config.c`); the
    install script (`install.sh`, Phase 40.4) is updated when release assets or dependencies change,
    and `tools/test_install.sh` (CI job `installer`) must pass.
 7. **README reviewed before every major commit** (added 2026-10-22): a commit that adds or
    changes a feature, flag, command, default, supported model/platform, install step, release
    asset or a published number (benchmark, speed, memory) re-reads `README.md` and corrects
    every statement it makes stale -- in the same commit. Check: each flag/command README shows
-   exists (`./pz --help`), each relative link resolves, numbers match the source report, and
+   exists (`./davros --help`), each relative link resolves, numbers match the source report, and
    "coming soon"/phase-status lines match `IMPLEMENTATION_PLAN.md`. A "major commit" is any
    commit with a `CHANGELOG.md` `[Unreleased]` entry; pure refactors/tests/internal docs are exempt.
    **Reader-facing docs style** (2026-10-29, owner's rule) for `README.md`, `docs/BENCHMARK.md`,
@@ -86,7 +86,7 @@ A change is done only when:
 - Never claim completion without stating what was verified and what remains UNVERIFIED.
 - `make test` runs **every** `tests/*.c` and aborts on the first failure — a green full run is
   the bar. It builds the library as the `debug` variant (ASan/UBSan on engine code too, since
-  2026-10-21) and so replaces a release `./pz`; rebuild `make release` before benchmarking. CI historically died early, masking downstream failures; expect a cascade when you
+  2026-10-21) and so replaces a release `./davros`; rebuild `make release` before benchmarking. CI historically died early, masking downstream failures; expect a cascade when you
   unblock the first failing test, and keep going until the whole suite passes on all platforms.
 - **Model support is verified against a reference engine**, not by "the output looks fluent":
   token ids vs `llama-tokenize`, and `--perplexity` vs `llama-perplexity` on the same text
@@ -145,7 +145,7 @@ A change is done only when:
 - Hot path is memory-bandwidth bound; prefer fused kernels and avoiding redundant
   quantize/dequant passes. Measure before/after with the `tools/*bench*.sh` harness.
 - **Benchmark screenshots are real sessions** (2026-10-22): capture each run with
-  `tools/screenshots/cli/capture.mjs` so the image shows the Project Zero banner, the command, the
+  `tools/screenshots/cli/capture.mjs` so the image shows the davros banner, the command, the
   output and the tok/s of that run (server benchmarks: `tools/bench_parallel.py --show-server`).
   Never publish images rendered from log text; quote the captured runs' own numbers.
 - **Startup is part of performance** (2026-10-19): benchmark wall time and max RSS next to the

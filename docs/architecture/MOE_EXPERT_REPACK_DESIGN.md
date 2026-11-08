@@ -8,7 +8,7 @@
 > 1 / 2 / 4 threads; our plain Q4_K path reaches 13–18 GB/s at 4 threads). The gap had other
 > causes — a broken VNNI self-test, float activations on Q5_0/Q5_1/Q8_0 experts, a widened
 > LM head and dense layer, six thread-pool dispatches per MoE layer, and page-cache eviction
-> under a memory cap. With those fixed, Project Zero decodes DeepSeek-V2-Lite Q4_K_S faster
+> under a memory cap. With those fixed, davros decodes DeepSeek-V2-Lite Q4_K_S faster
 > than llama.cpp on the same host (11.7–12.6 vs 9.4–10.5 tok/s at 4 threads). See
 > `docs/ai/decision-log.md` and `CHANGELOG.md`. The prefetcher/stream analysis below remains a
 > useful model of scattered-weight bandwidth.
@@ -71,7 +71,7 @@ at compute time on `tensor->type`; for CPU MoE it depends on per-tensor layout p
 cache/prefetch handling, and on some backends a CPU **repack** step produces a
 blocked copy. The transferable principle (GOLDEN_RULES Rule 7) is the important
 part: **never dequantize upfront — pass the raw quantized pointer and dispatch the
-kernel at compute time.** PZ's remaining MoE bottleneck is exactly an F32-dequant
+kernel at compute time.** davros's remaining MoE bottleneck is exactly an F32-dequant
 path that violates this; the repack (this doc) and the native Q4_K kernel (Q2 of the
 discussion) are the two halves.
 

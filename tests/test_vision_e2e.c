@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
     const char *img_path = (argc > 1) ? argv[1] : "strawberry.jpg";
 
     printf("=======================================================\n");
-    printf("  Project Zero — Phase 11 Vision Pipeline Benchmark\n");
+    printf("  davros — Phase 11 Vision Pipeline Benchmark\n");
     printf("=======================================================\n");
     printf("Image: %s\n\n", img_path);
 

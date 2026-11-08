@@ -1,10 +1,10 @@
 # Weight Loading Function Analysis
 
 ## File Locations
-- **Primary Implementation**: `/home/<USER>/Documents/project-zero/src/core/weights.c`
-- **Header Definition**: `/home/<USER>/Documents/project-zero/include/core/weights.h`
-- **Unpacking Logic**: `/home/<USER>/Documents/project-zero/include/core/unpack.h`
-- **File Mapping**: `/home/<USER>/Documents/project-zero/src/memory/mapped_file.c`
+- **Primary Implementation**: `/home/<USER>/Documents/davros/src/core/weights.c`
+- **Header Definition**: `/home/<USER>/Documents/davros/include/core/weights.h`
+- **Unpacking Logic**: `/home/<USER>/Documents/davros/include/core/unpack.h`
+- **File Mapping**: `/home/<USER>/Documents/davros/src/memory/mapped_file.c`
 
 ## Key Function: `weights_map()`
 

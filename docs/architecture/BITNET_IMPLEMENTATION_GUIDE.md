@@ -1,7 +1,7 @@
-# BitNet.cpp Implementation Guide for Project Zero
+# BitNet.cpp Implementation Guide for davros
 
 ## Overview
-This document provides implementation-ready details for closing the 2.5x instruction gap between Project Zero (2.27B instr/token) and BitNet.cpp (0.90B instr/token).
+This document provides implementation-ready details for closing the 2.5x instruction gap between davros (2.27B instr/token) and BitNet.cpp (0.90B instr/token).
 
 **Target:** Achieve 24.67+ tok/s on i5-11300H (same as BitNet.cpp)
 
@@ -9,9 +9,9 @@ This document provides implementation-ready details for closing the 2.5x instruc
 
 ## Issue 1: Per-Token Activation Quantization (Biggest Bottleneck)
 
-### Current Problem (Project Zero)
+### Current Problem (davros)
 
-Project Zero calls `quantize_row_to_i8()` once per worker thread per token:
+davros calls `quantize_row_to_i8()` once per worker thread per token:
 
 ```c
 // Per-worker quantization (EXPENSIVE, called every token)
@@ -93,7 +93,7 @@ for (int layer = 0; layer < num_layers; layer++) {
 **Cost:** ~50M instructions instead of 150-300M
 **Savings:** 100-250M instr/token (10-25% improvement)
 
-**Implementation in Project Zero:**
+**Implementation in davros:**
 
 1. Move `quantize_row_to_i8` call to **token inference start** (not per-layer)
 2. Store result as **single float** (not vector)
@@ -118,9 +118,9 @@ ctx.quant_scale = compute_quant_scale_simd(ctx.activations, ctx.hidden_dim);
 
 ## Issue 2: Weight Unpacking in Hot Loop
 
-### Current Problem (Project Zero)
+### Current Problem (davros)
 
-PZ unpacks 2-bit weights **inside the accumulation loop**:
+davros unpacks 2-bit weights **inside the accumulation loop**:
 
 ```c
 // From ggml_vec_dot_i2_i8_s_1x1()
@@ -277,7 +277,7 @@ inline void gemm_with_lut(
 - LUT entries are **small** (256 bytes per K/24 activations = fits in L1)
 - PSHUFB lookup is **1 cycle** vs shift+mask sequence (~3-4 cycles)
 
-### Integration into Project Zero
+### Integration into davros
 
 1. **Create LUT preparation step** (called once per token):
 ```c
@@ -313,7 +313,7 @@ __m256i lookup = _mm256_shuffle_epi8(
 ## Issue 3: Single-Threaded Execution of Quantization
 
 ### Current Problem
-PZ's architecture likely has **implicit barrier** after quantization phase:
+davros's architecture likely has **implicit barrier** after quantization phase:
 ```
 Token inference:
   [BARRIER] Compute quant_scale (sequential)
@@ -337,7 +337,7 @@ Token inference:
 
 ---
 
-## Integration Checklist for Project Zero
+## Integration Checklist for davros
 
 ### Phase 1: LUT Activation Quantization (Est. 10-15% speedup)
 - [ ] Replace multi-pass `quantize_row_to_i8` with SIMD max reduction
@@ -370,7 +370,7 @@ Use Intel VTune or `perf` to measure:
 ```bash
 # Measure instructions per token
 perf stat -e cycles,instructions,cache-references,cache-misses \
-  ./project_zero_benchmark --model bitnet-b158-2b.gguf \
+  ./davros_benchmark --model bitnet-b158-2b.gguf \
                             --tokens 128 \
                             --threads 4
 

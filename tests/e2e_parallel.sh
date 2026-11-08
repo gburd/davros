@@ -13,7 +13,7 @@ set -u
 
 MODEL="${1:?usage: e2e_parallel.sh <dense-model.gguf> [recurrent-model.gguf]}"
 FALLBACK_MODEL="${2:-}"
-BIN="./pz"
+BIN="./davros"
 PORT="${E2E_PORT:-8099}"
 N=4
 
@@ -64,8 +64,8 @@ stop_server
 start_server "$MODEL" --parallel $N --queue-size 8 || exit 1
 slots=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["slots"])')
 [ "$slots" = "$N" ] && pass "/v1/config features.parallel.slots = $N" || fail "/v1/config parallel slots = $slots, want $N"
-curl -s "http://127.0.0.1:$PORT/metrics" | grep -q "^project_zero_generation_slots $N$" \
-    && pass "/metrics project_zero_generation_slots $N" || fail "/metrics does not report $N slots"
+curl -s "http://127.0.0.1:$PORT/metrics" | grep -q "^davros_generation_slots $N$" \
+    && pass "/metrics davros_generation_slots $N" || fail "/metrics does not report $N slots"
 
 for i in $(seq 1 $N); do
     curl -s -o "$TMP/par$i.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \

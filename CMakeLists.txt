@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.12)
-project(project_zero C CXX)
+project(davros C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -31,26 +31,26 @@ option(ENABLE_AVX512 "Enable AVX-512 SIMD kernels"  ${DEFAULT_AVX512})
 # simd_dispatch, plus static libstdc++/libgcc. The Makefile remains canonical
 # for releases; this keeps CMake in sync (config rule). OFF by default so the
 # security-audit CI (plain cmake) is unaffected.
-option(PZ_DIST "Portable x86-64 distribution build (static libstdc++, runtime SIMD dispatch)" OFF)
+option(DAVROS_DIST "Portable x86-64 distribution build (static libstdc++, runtime SIMD dispatch)" OFF)
 
 # Version string baked into the binary (parity with the Makefile). main.c
 # stringifies it; falls back to "dev" when git is unavailable.
 execute_process(COMMAND git describe --tags --always --dirty
                 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-                OUTPUT_VARIABLE PZ_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-if(NOT PZ_VERSION)
-    set(PZ_VERSION "dev")
+                OUTPUT_VARIABLE DAVROS_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT DAVROS_VERSION)
+    set(DAVROS_VERSION "dev")
 endif()
-add_compile_definitions(PZ_VERSION=${PZ_VERSION})
+add_compile_definitions(DAVROS_VERSION=${DAVROS_VERSION})
 # Phase 38: forks/packagers point update notifications at their own releases.
-set(PZ_UPDATE_REPO "" CACHE STRING "owner/name whose GitHub Releases drive update notices (empty = upstream)")
-if(PZ_UPDATE_REPO)
-    add_compile_definitions(PZ_UPDATE_REPO=${PZ_UPDATE_REPO})
+set(DAVROS_UPDATE_REPO "" CACHE STRING "owner/name whose GitHub Releases drive update notices (empty = upstream)")
+if(DAVROS_UPDATE_REPO)
+    add_compile_definitions(DAVROS_UPDATE_REPO=${DAVROS_UPDATE_REPO})
 endif()
 
 # In the portable build the SIMD kernels carry their own ISA per-file, so keep
 # the GLOBAL flags at the baseline (no project-wide -mavx2/-mavx512).
-if(PZ_DIST)
+if(DAVROS_DIST)
     set(ENABLE_AVX2 OFF)
     set(ENABLE_AVX512 OFF)
 endif()
@@ -109,7 +109,7 @@ else()
     if(ENABLE_NEON)
         set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mfpu=neon")
     endif()
-    if(PZ_DIST)
+    if(DAVROS_DIST)
         set(CMAKE_C_FLAGS_RELEASE "-O3 -march=x86-64-v2 -mtune=generic -DNDEBUG -D_FORTIFY_SOURCE=2")
     endif()
 endif()
@@ -289,10 +289,9 @@ set(REASONING_SOURCES
 
 set(CLI_SOURCES
     src/cli/args.c
-    src/cli/program_name.c
     src/cli/config_cmd.c
     src/cli/model_catalog.c
-    src/config/pz_config.c
+    src/config/davros_config.c
     src/cli/timer.c
     src/cli/repl.c
     src/cli/color.c
@@ -388,15 +387,15 @@ set(SOURCES
 # ---------------------------------------------------------------------------
 # Main target
 # ---------------------------------------------------------------------------
-add_executable(pz src/cli/main.c ${SOURCES})
-target_link_libraries(pz PRIVATE Threads::Threads m)
+add_executable(davros src/cli/main.c ${SOURCES})
+target_link_libraries(davros PRIVATE Threads::Threads m)
 
 # Portable multiversioning (mirrors the Makefile `dist` per-file ISA rules):
 # each SIMD kernel TU carries its own ISA; simd_dispatch.c stays at the baseline
 # but forces all runtime branches present; the binary statically links the C++
 # runtime so only libc/libm are needed at run time.
-if(PZ_DIST AND NOT MSVC)
-    set(PZ_AVX2_SRCS
+if(DAVROS_DIST AND NOT MSVC)
+    set(DAVROS_AVX2_SRCS
         src/math/ternary_matmul_avx2.c src/math/ternary_matmul_packed_avx2.c
         src/math/elementwise_avx2.c src/math/rmsnorm_avx2.c src/math/softmax_avx2.c
         src/core/unpack_avx2.c
@@ -404,13 +403,13 @@ if(PZ_DIST AND NOT MSVC)
         src/math/matmul_q5_0.c src/math/matmul_q5_1.c src/math/matmul_q5k.c src/math/matmul_q6k.c
         src/math/matmul_f16.c src/math/quantize_i8.c src/math/parallel_matmul.c
         src/math/q8_0_act.c src/math/kvq4_avx2.c)
-    set(PZ_AVX512_SRCS
+    set(DAVROS_AVX512_SRCS
         src/math/ternary_matmul_packed_avx512.c src/math/ternary_matmul_lut_avx512bw.c
         src/math/elementwise_avx512.c
         src/math/rmsnorm_avx512.c src/math/softmax_avx512.c src/math/kvq4_avx512.c)
-    set_source_files_properties(${PZ_AVX2_SRCS} PROPERTIES
+    set_source_files_properties(${DAVROS_AVX2_SRCS} PROPERTIES
         COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    set_source_files_properties(${PZ_AVX512_SRCS} PROPERTIES
+    set_source_files_properties(${DAVROS_AVX512_SRCS} PROPERTIES
         COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq")
     # -mf16c on matmul_q2_0_vnni.c: _mm_cvtph_ps in the optimized row dot
     # (mirrors the Makefile per-file rule, 2026-07-17)
@@ -423,7 +422,7 @@ if(PZ_DIST AND NOT MSVC)
         COMPILE_OPTIONS "-mavxvnni")
     set_source_files_properties(src/math/simd_dispatch.c src/core/calibration.c PROPERTIES
         COMPILE_DEFINITIONS "TN_FORCE_DISPATCH_ALL")
-    target_link_options(pz PRIVATE -static-libstdc++ -static-libgcc)
+    target_link_options(davros PRIVATE -static-libstdc++ -static-libgcc)
 endif()
 
 # ---------------------------------------------------------------------------

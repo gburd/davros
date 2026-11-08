@@ -1,4 +1,4 @@
-# Tool Sync Policy — project-zero
+# Tool Sync Policy — davros
 
 > Defines canonical vs adapter files and how they stay synchronized.
 > Last updated: 2026-10-21.

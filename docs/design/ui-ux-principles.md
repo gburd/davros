@@ -1,4 +1,4 @@
-# UI/UX Design Principles — project-zero
+# UI/UX Design Principles — davros
 
 > Working reference for Phase 22 (web chat UI + CLI polish). Every screenshot captured in
 > Phase 22.4 is graded against this checklist. Lives alongside `docs/ai/**` rather than inside
@@ -84,7 +84,7 @@ should degrade to a single clean line off-TTY, never leak raw escape codes into 
 
 ## Wordmark (2026-10-18)
 
-- The `PROJECT ZERO` block wordmark (`docs/design/brand/`) is the brand's primary mark in the
+- The `DAVROS` block wordmark (`docs/design/brand/`) is the brand's primary mark in the
   terminal and the web UI. It is always **text in a monospace face on a transparent background**,
   tinted with the accent — never a raster image with a baked-in background, never a gradient.
 - One font, two renderers: `src/brand/block_font.c` feeds both the CLI banner and the web UI

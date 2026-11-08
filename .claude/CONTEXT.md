@@ -1,4 +1,4 @@
-# GitNexus Codebase Context — project-zero
+# GitNexus Codebase Context — davros
 
 > **For AI agents.** Provides the architectural understanding needed to navigate, modify, and debug this codebase without reading every file.
 >
@@ -45,8 +45,8 @@
 ## Complete File Tree with Roles
 
 ```
-project-zero/
-├── pz          ← compiled binary
+davros/
+├── davros          ← compiled binary
 ├── Makefile / CMakeLists.txt
 ├── include/
 │   ├── core/
@@ -118,7 +118,7 @@ project-zero/
 | MoE FFN | `ffn_forward()` → `moe_ffn_forward()` → `moe_router_forward()` → top-k expert SwiGLU → accumulate |
 | GGUF load | `gguf_read_header()` → `config_from_gguf()` → `weights_from_gguf()` → lm_head quantise |
 | SIMD init | `tn_simd_init()` → `tn_cpu_features_detect()` → set global fn pointers |
-| Calibration | `tn_calibrate()` → thread/SIMD sweep → save to `~/.project-zero/calibration.bin` |
+| Calibration | `tn_calibrate()` → thread/SIMD sweep → save to `~/.davros/calibration.bin` |
 | API request | `http_server.c` → `json_parse.c` → `generate_with_callback(SSE callback)` → SSE stream |
 | Agent tool | `agent_loop.c` → `tool_interceptor.c` → `cmd_exec.c` → `output_inject.c` |
 | RAG memory | `embedder_generate()` → `vector_db_store()` / `memory_search()` → `rag_context.c` |
@@ -230,17 +230,17 @@ generate_with_callback(prompt, ...)
 **System:** Intel i5-5250U, 2C/4T, 8GB DDR3, macOS, AVX2 (no AVX-512)
 **Model:** SmolLM2-135M-Instruct-f16.gguf (271 MB, F16 dense)
 
-| T | project-zero | bitnet.cpp | llama.cpp |
+| T | davros | bitnet.cpp | llama.cpp |
 |---|-------------|------------|-----------|
 | 1 | 27.74 tok/s | 28.91 tok/s | 30.71 tok/s |
 | 2 | **41.75 tok/s** | 42.05 tok/s | 39.37 tok/s |
 | 3 | **27.06 tok/s** | 22.11 tok/s | 21.40 tok/s |
 | 4 | **33.73 tok/s** | 22.19 tok/s | 22.48 tok/s |
 
-**T=1 gap root cause:** llama.cpp/bitnet.cpp compiled with Apple Accelerate BLAS. PZ uses pure AVX2 FMA.
-At T=1, PZ is operating at DDR3 bandwidth ceiling (~5.66 GB/s vs 5.3 GB/s ceiling). Not fixable without BLAS linkage.
+**T=1 gap root cause:** llama.cpp/bitnet.cpp compiled with Apple Accelerate BLAS. davros uses pure AVX2 FMA.
+At T=1, davros is operating at DDR3 bandwidth ceiling (~5.66 GB/s vs 5.3 GB/s ceiling). Not fixable without BLAS linkage.
 
-**T=3..4 advantage root cause:** PZ's `(N-1) OS worker + 1 caller` thread pool avoids ggml work-stealing
+**T=3..4 advantage root cause:** davros's `(N-1) OS worker + 1 caller` thread pool avoids ggml work-stealing
 overhead and OS scheduling oversubscription on 2-physical-core Broadwell.
 
 ---

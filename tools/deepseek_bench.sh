@@ -18,7 +18,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-ENGINE="$REPO_DIR/pz"
+ENGINE="$REPO_DIR/davros"
 MODEL="$REPO_DIR/models/deepseek-v2-lite-chat-Q4_K_S.gguf"
 LLAMA_BENCH="/home/ubuntu/llama.cpp/build/bin/llama-bench"
 LLAMA_CLI="/home/ubuntu/llama.cpp/build/bin/llama-cli"
@@ -144,7 +144,7 @@ row_get() {
 
 # ─── Phase 0: System info ────────────────────────────────────────────
 echo "╔══════════════════════════════════════════════════════════════════╗"
-echo "║       DeepSeek-V2-Lite Inference Benchmark — Project Zero        ║"
+echo "║       DeepSeek-V2-Lite Inference Benchmark — davros        ║"
 echo "║                   $(date -u '+%Y-%m-%d %H:%M UTC')                   ║"
 echo "╚══════════════════════════════════════════════════════════════════╝"
 echo
@@ -183,7 +183,7 @@ for T in "${THREADS_MATRIX[@]}"; do
       RSS_MB=$(( RSS / 1024 ))
 
       printf "%8s  %8s  %8s  %8s\n" "$TPS" "$LOAD" "$WALL" "$RSS_MB"
-      echo "$BENCH_DATE,project-zero,$T,$SIMD,$CLS,$TPS,$NTOKS,$LOAD,$WALL,$RSS" >> "$ENGINE_CSV"
+      echo "$BENCH_DATE,davros,$T,$SIMD,$CLS,$TPS,$NTOKS,$LOAD,$WALL,$RSS" >> "$ENGINE_CSV"
     done
   done
 done
@@ -210,7 +210,7 @@ for T in "${THREADS_SWEEP[@]}"; do
   RSS=$(row_get "$ROW" RSS)
   RSS_MB=$(( RSS / 1024 ))
   printf "%8s  %8s  %8s\n" "$TPS" "$LOAD" "$RSS_MB"
-  echo "$BENCH_DATE,project-zero,$T,$BEST_SIMD,$BEST_CLS,$TPS,$NTOKS,$LOAD,$WALL,$RSS" >> "$THREAD_CSV"
+  echo "$BENCH_DATE,davros,$T,$BEST_SIMD,$BEST_CLS,$TPS,$NTOKS,$LOAD,$WALL,$RSS" >> "$THREAD_CSV"
 done
 
 echo "      Saved → $THREAD_CSV"

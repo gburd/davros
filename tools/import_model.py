@@ -4,7 +4,7 @@ import_model.py — Phase 34.1: Universal Model Importer
 
 Auto-detects the model type from a HuggingFace repo or local directory,
 then routes to the appropriate converter to produce .bin files for the
-Project Zero C engine.
+davros C engine.
 
 Detection pipeline:
   1. Reads config.json → model_type
@@ -107,7 +107,7 @@ def hf_download(repo_id, cache_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Universal model importer for Project Zero')
+    parser = argparse.ArgumentParser(description='Universal model importer for davros')
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--repo',  help='HuggingFace repo ID')
     group.add_argument('--local', help='Local model directory')

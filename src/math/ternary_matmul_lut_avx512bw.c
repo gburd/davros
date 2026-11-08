@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later
  *
  * This file, and only this file, is licensed under LGPL-3.0-or-later rather
- * than the MIT license covering the rest of Project Zero. See NOTICE at the
+ * than the MIT license covering the rest of davros. See NOTICE at the
  * repo root for the reason and full attribution.
  */
 /*

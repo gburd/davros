@@ -8,6 +8,14 @@
 #include <stdio.h>
 #include <string.h>
 
+/* GitHub-style forges link /blob/<ref>/ and /releases/tag/<tag>; Forgejo/Gitea
+ * use /src/tag/<tag>/ (or /src/branch/<b>/) and the same /releases/tag/<tag>. */
+static int forge_style(const char *api_base) {
+    if (!api_base || strncmp(api_base, "https://", 8) != 0) return 0;
+    const char *path = api_base + 8 + strcspn(api_base + 8, "/");
+    return strncmp(path, "/api/v1", 7) == 0 && (path[7] == '\0' || path[7] == '/');
+}
+
 int release_web_base(const char *api_base, char *out, size_t n) {
     if (!out || n == 0) return -1;
     out[0] = '\0';
@@ -19,8 +27,9 @@ int release_web_base(const char *api_base, char *out, size_t n) {
     int w;
     if (hlen > 4 && strncmp(host, "api.", 4) == 0 && (*path == '\0' || strcmp(path, "/") == 0))
         w = snprintf(out, n, "https://%.*s", (int)(hlen - 4), host + 4);     /* api.github.com */
-    else if (strncmp(path, "/api/v3", 7) == 0 && (path[7] == '\0' || path[7] == '/'))
-        w = snprintf(out, n, "https://%.*s", (int)hlen, host);               /* GHE */
+    else if ((strncmp(path, "/api/v3", 7) == 0 || strncmp(path, "/api/v1", 7) == 0) &&
+             (path[7] == '\0' || path[7] == '/'))
+        w = snprintf(out, n, "https://%.*s", (int)hlen, host);               /* GHE, Forgejo/Gitea */
     else
         return -1;
     if (w < 0 || (size_t)w >= n) { out[0] = '\0'; return -1; }
@@ -60,6 +69,9 @@ int release_notes_url(const char *api_base, const char *repo, const char *versio
 int release_changelog_url(const char *api_base, const char *repo, const char *version,
                           char *out, size_t n) {
     char tag[80];
-    const char *ref = exact_tag(version, tag, sizeof(tag)) == 0 ? tag : "HEAD";
-    return build(api_base, repo, "%s/%s/blob/%s/CHANGELOG.md", ref, out, n);
+    int is_tag = exact_tag(version, tag, sizeof(tag)) == 0;
+    if (forge_style(api_base))
+        return build(api_base, repo, is_tag ? "%s/%s/src/tag/%s/CHANGELOG.md" : "%s/%s/src/%s/CHANGELOG.md",
+                     is_tag ? tag : "HEAD", out, n);
+    return build(api_base, repo, "%s/%s/blob/%s/CHANGELOG.md", is_tag ? tag : "HEAD", out, n);
 }

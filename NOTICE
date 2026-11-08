@@ -1,4 +1,5 @@
-Project Zero is licensed under the MIT License (see LICENSE), with one exception:
+davros (a fork of Project Zero) is licensed under the MIT License (see LICENSE),
+with one exception:
 
 src/math/ternary_matmul_lut_avx512bw.c is licensed under LGPL-3.0-or-later.
 
@@ -32,7 +33,7 @@ on GitHub or the issue thread remaining available or unedited:
   his confirmation, content verified to include both quotes above):
   https://web.archive.org/web/20260721030946/https://github.com/tommyyliu/lut_mm/issues/1
 
-Because Project Zero's complete source, including this file, is public in
+Because davros's complete source, including this file, is public in
 this repository, the LGPL-3.0 static-linking requirement to make the
 licensed portion's source available for inspection and modification is
 already satisfied.

@@ -1,6 +1,6 @@
-# Contributing to Project Zero
+# Contributing to davros
 
-Thank you for your interest in contributing! Project Zero is a from-scratch CPU-only LLM inference engine in C, and community help is genuinely needed — especially on the MoE performance bottleneck.
+Thank you for your interest in contributing! davros is a from-scratch CPU-only LLM inference engine in C, and community help is genuinely needed — especially on the MoE performance bottleneck.
 
 ---
 
@@ -8,7 +8,7 @@ Thank you for your interest in contributing! Project Zero is a from-scratch CPU-
 
 1. **Read [`GOLDEN_RULES.md`](GOLDEN_RULES.md)** — mandatory for all contributors and AI agents. No hardcoding, test after every change, document every step.
 2. **Read [`DEVELOPER_ONBOARDING.md`](DEVELOPER_ONBOARDING.md)** — architecture overview, testing protocol, branching strategy.
-3. **Check open Discussions** — especially [Discussion #1](https://github.com/shifulegend/project-zero/discussions/1) (MoE help wanted) and [Discussion #2](https://github.com/shifulegend/project-zero/discussions/2) (phase roadmap).
+3. **Check open issues** on [Codeberg](https://codeberg.org/gregburd/davros/issues). Upstream background: Project Zero [Discussion #1](https://github.com/shifulegend/project-zero/discussions/1) (MoE) and [Discussion #2](https://github.com/shifulegend/project-zero/discussions/2) (phase roadmap).
 
 ---
 
@@ -41,7 +41,7 @@ Use the **Feature Request** issue template. For performance ideas, include:
 
 ## 🏗️ Architecture Primer
 
-Project Zero is a ternary weight ({−1, 0, +1}) LLM inference engine. Key design choices:
+davros is a ternary weight ({−1, 0, +1}) LLM inference engine. Key design choices:
 - Weights packed 4-per-byte → 13× smaller than FP16
 - `mmap` instead of `malloc+fread` → never OOM, auto-scales to available RAM
 - Runtime CPUID dispatch → AVX-512 VNNI / AVX2 / NEON / Scalar
@@ -112,8 +112,8 @@ These phases are completely spec'd in [`IMPLEMENTATION_PLAN.md`](docs/architectu
 
 ## 💬 Questions?
 
-Open a [Discussion](https://github.com/shifulegend/project-zero/discussions) — we prefer discussions over issues for questions.
+Open an [issue](https://codeberg.org/gregburd/davros/issues).
 
 ---
 
-*Project Zero is maintained by the community. All contributions, however small, are welcome.*
+*davros is maintained by the community. All contributions, however small, are welcome.*

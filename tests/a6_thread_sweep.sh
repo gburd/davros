@@ -14,7 +14,7 @@
 set -e
 cd "$(dirname "$0")/.."
 
-ENGINE=./pz
+ENGINE=./davros
 MODEL=models/bitnet-b1.58-2B-4T.bin
 TOKENIZER=models/bitnet-b1.58-2B-4T_tokenizer_proper.bin
 MAX_TOKENS=50
@@ -40,7 +40,7 @@ A6_REF=(14.76 14.75 15.72 15.86 15.60 16.09)
 
 {
 echo "================================================================"
-echo "  Project Zero — A6 Conditions  T=1..8 Thread Sweep"
+echo "  davros — A6 Conditions  T=1..8 Thread Sweep"
 echo "  $(date '+%Y-%m-%d %H:%M:%S')"
 echo "================================================================"
 echo "  CPU    : $(grep 'model name' /proc/cpuinfo | head -1 | cut -d: -f2 | xargs)"
@@ -66,7 +66,7 @@ echo "================================================================"
 # Warmup
 echo "" | tee -a "$OUT"
 echo "=== Warming page cache ===" | tee -a "$OUT"
-./pz --model "$MODEL" --tokenizer "$TOKENIZER" \
+./davros --model "$MODEL" --tokenizer "$TOKENIZER" \
   --prompt "The capital of France is" --max-tokens "$MAX_TOKENS" --threads 4 2>&1 | \
   grep -E "KV Strategy|KV cache:|tok/s" | tee -a "$OUT"
 echo "" | tee -a "$OUT"

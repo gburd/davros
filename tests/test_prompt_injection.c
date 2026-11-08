@@ -4,7 +4,7 @@
  * has to tokenize as plain text, so it cannot close its own turn or forge a
  * system turn; the chat template's own control tokens still work.
  *
- * Needs a real ChatML GGUF (SmolLM2): $PZ_TEST_MODEL, else the first of
+ * Needs a real ChatML GGUF (SmolLM2): $DAVROS_TEST_MODEL, else the first of
  * models/smollm2-q8_0.gguf, models/SmolLM2-135M-Instruct-f16.gguf. Skips
  * (passes) when none is present; CI's golden job runs it with the model.
  */
@@ -122,14 +122,14 @@ static void test_user_defined_tokens_stay_matchable(void) {
 
 int main(void) {
     printf("=== prompt injection: message text never becomes chat markup ===\n");
-    const char *cands[] = { getenv("PZ_TEST_MODEL"), "models/smollm2-q8_0.gguf",
+    const char *cands[] = { getenv("DAVROS_TEST_MODEL"), "models/smollm2-q8_0.gguf",
                             "models/SmolLM2-135M-Instruct-f16.gguf" };
     const char *path = NULL;
     for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]) && !path; i++) {
         FILE *f = cands[i] && cands[i][0] ? fopen(cands[i], "rb") : NULL;
         if (f) { fclose(f); path = cands[i]; }
     }
-    if (!path) { printf("  (no SmolLM2 GGUF found; set PZ_TEST_MODEL) skipped\n"); return 0; }
+    if (!path) { printf("  (no SmolLM2 GGUF found; set DAVROS_TEST_MODEL) skipped\n"); return 0; }
 
     MappedFile mf;
     GGUFHeader hdr;

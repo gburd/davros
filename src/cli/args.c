@@ -12,8 +12,8 @@
 
 void print_usage(const char *prog_name) {
     printf("Usage: %s [options]\n", prog_name);
-    printf("       %s config        set up defaults interactively (pz config --help)\n", prog_name);
-    printf("Saved settings (pz config) and PZ_<KEY> environment variables act as defaults;\n"
+    printf("       %s config        set up defaults interactively (davros config --help)\n", prog_name);
+    printf("Saved settings (davros config) and DAVROS_<KEY> environment variables act as defaults;\n"
            "flags given here override them. --no-config ignores both.\n");
 
     printf("\nModel & Generation:\n");
@@ -100,7 +100,7 @@ void print_usage(const char *prog_name) {
     printf("                      Default: auto (highest tier). Use avx2 on Tiger Lake\n");
     printf("                      to avoid AVX-512 frequency throttle.\n");
     printf("  --calibrate         Run micro-benchmarks to find optimal settings for\n");
-    printf("                      this hardware. Results cached in ~/.project-zero/\n");
+    printf("                      this hardware. Results cached in ~/.davros/\n");
     printf("                      Runs automatically on first use or hardware change.\n");
 
     printf("\nServer (OpenAI-compatible HTTP API):\n");
@@ -121,10 +121,10 @@ void print_usage(const char *prog_name) {
     printf("  --queue-timeout <s> Seconds a queued request waits before giving up (120)\n");
     printf("  --parallel <N>      Serve up to N chat requests at once, batched into one\n");
     printf("                      forward pass per token (default: 1 = one at a time;\n");
-    printf("                      max %d). Dense models only; others stay sequential.\n", PZ_PARALLEL_MAX);
+    printf("                      max %d). Dense models only; others stay sequential.\n", DAVROS_PARALLEL_MAX);
     printf("  --parallel-batch <N> Tokens per batched pass: every active reply's next\n");
-    printf("                      token plus a chunk of waiting prompts (default: %d)\n", PZ_PARALLEL_BATCH_DEFAULT);
-    printf("  --ui-title <name>   Brand name shown in the web UI (default: project-zero)\n");
+    printf("                      token plus a chunk of waiting prompts (default: %d)\n", DAVROS_PARALLEL_BATCH_DEFAULT);
+    printf("  --ui-title <name>   Brand name shown in the web UI (default: davros)\n");
     printf("  --ui-logo <m>       ascii (default: the block wordmark of --ui-title, as in the\n");
     printf("                      terminal banner; falls back to text for other letters) | text\n");
     printf("  --chat-format <f>   Prompt format for models without an embedded chat\n");
@@ -192,16 +192,17 @@ void print_usage(const char *prog_name) {
     printf("  --help, -h          Print this help and exit.\n");
 
     printf("\nUpdates (notify only -- nothing is downloaded or installed):\n");
-    printf("  --check-update      Check GitHub Releases now, print the result, exit\n");
+    printf("  --check-update      Check for a newer release now, print the result, exit\n");
     printf("                      (0 up to date/unknown, 3 update available, 1 error).\n");
-    printf("  --no-update-check   Never check. Also: PZ_NO_UPDATE_CHECK=1, DO_NOT_TRACK=1;\n");
+    printf("  --no-update-check   Never check. Also: DAVROS_NO_UPDATE_CHECK=1, DO_NOT_TRACK=1;\n");
     printf("                      always off when CI is set. Otherwise interactive runs and\n");
     printf("                      --server check in the background at most once per\n");
     printf("                      --update-interval (sends only a User-Agent with the version).\n");
     printf("  --update-interval <h> Hours between checks (default %d, 0 = off).\n", UPDATE_DEFAULT_INTERVAL_H);
     printf("  --update-channel <c> auto (default: pre-releases while on 0.x) | stable | prerelease\n");
     printf("  --update-repo <o/n> Releases source (default: upstream; forks set their own).\n");
-    printf("  --update-api <url>  API base, e.g. GitHub Enterprise (default https://api.github.com).\n");
+    printf("  --update-api <url>  Releases API base (default %s;\n"
+           "                      GitHub: https://api.github.com).\n", UPDATE_DEFAULT_API_BASE);
 
     printf("\nExamples:\n");
     printf("  %s --model models/smollm2.gguf --prompt \"What is the capital of France?\"\n", prog_name);
@@ -291,7 +292,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->plan_layers = NULL;
     args->queue_timeout_s = 120;
     args->parallel = 1;
-    args->parallel_batch = PZ_PARALLEL_BATCH_DEFAULT;
+    args->parallel_batch = DAVROS_PARALLEL_BATCH_DEFAULT;
     args->best_of_max = BEST_OF_MAX_DEFAULT;
     memset(&args->mcts, 0, sizeof(args->mcts));
     args->mcts_max = 64;
@@ -477,14 +478,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--parallel") == 0 && i + 1 < argc) {
             args->parallel = atoi(argv[++i]);
-            if (args->parallel < 1 || args->parallel > PZ_PARALLEL_MAX) {
-                fprintf(stderr, "Error: --parallel must be 1..%d\n", PZ_PARALLEL_MAX);
+            if (args->parallel < 1 || args->parallel > DAVROS_PARALLEL_MAX) {
+                fprintf(stderr, "Error: --parallel must be 1..%d\n", DAVROS_PARALLEL_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--parallel-batch") == 0 && i + 1 < argc) {
             args->parallel_batch = atoi(argv[++i]);
-            if (args->parallel_batch < 1 || args->parallel_batch > PZ_PARALLEL_BATCH_MAX) {
-                fprintf(stderr, "Error: --parallel-batch must be 1..%d\n", PZ_PARALLEL_BATCH_MAX);
+            if (args->parallel_batch < 1 || args->parallel_batch > DAVROS_PARALLEL_BATCH_MAX) {
+                fprintf(stderr, "Error: --parallel-batch must be 1..%d\n", DAVROS_PARALLEL_BATCH_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--best-of") == 0 && i + 1 < argc) {

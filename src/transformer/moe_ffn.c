@@ -182,12 +182,12 @@ void moe_expert_tracking_free(void) {
  * integer row-dot kernels, and runs them all in two thread-pool dispatches.
  * Sets *routed_done / *shared_done for the parts it handled; anything it
  * cannot handle (ternary .bin experts, Q2_K/Q3_K/IQ*, F32-dequantized shared
- * tensors) stays on the legacy path below. PZ_MOE_FUSED=0 forces the legacy
+ * tensors) stays on the legacy path below. DAVROS_MOE_FUSED=0 forces the legacy
  * path (A/B and bisecting aid). */
 static int moe_fused_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
-        const char *e = getenv("PZ_MOE_FUSED");
+        const char *e = getenv("DAVROS_MOE_FUSED");
         cached = (e && e[0] == '0') ? 0 : 1;
     }
     return cached;

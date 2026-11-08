@@ -89,7 +89,7 @@ static void test_pick_latest(void) {
 }
 
 static void test_validation_and_env(void) {
-    TEST_ASSERT(update_repo_valid("shifulegend/project-zero"), "repo ok");
+    TEST_ASSERT(update_repo_valid("gregburd/davros"), "repo ok");
     TEST_ASSERT(!update_repo_valid("a/b/c"), "extra slash");
     TEST_ASSERT(!update_repo_valid("/b"), "empty owner");
     TEST_ASSERT(!update_repo_valid("a/b;rm -rf"), "shell chars");
@@ -100,16 +100,16 @@ static void test_validation_and_env(void) {
     TEST_ASSERT_EQ(update_channel_parse("stable"), UPDATE_CHANNEL_STABLE, "channel parse");
     TEST_ASSERT_EQ(update_channel_parse("nope"), -1, "bad channel");
 
-    unsetenv("PZ_NO_UPDATE_CHECK"); unsetenv("DO_NOT_TRACK"); unsetenv("CI");
+    unsetenv("DAVROS_NO_UPDATE_CHECK"); unsetenv("DO_NOT_TRACK"); unsetenv("CI");
     TEST_ASSERT(update_env_opt_out() == NULL, "no opt-out env");
     setenv("CI", "true", 1);
     TEST_ASSERT(update_env_opt_out() && strcmp(update_env_opt_out(), "CI") == 0, "CI disables");
     setenv("CI", "0", 1);
     TEST_ASSERT(update_env_opt_out() == NULL, "CI=0 does not");
     unsetenv("CI");
-    setenv("PZ_NO_UPDATE_CHECK", "1", 1);
-    TEST_ASSERT(update_env_opt_out() != NULL, "PZ_NO_UPDATE_CHECK disables");
-    unsetenv("PZ_NO_UPDATE_CHECK");
+    setenv("DAVROS_NO_UPDATE_CHECK", "1", 1);
+    TEST_ASSERT(update_env_opt_out() != NULL, "DAVROS_NO_UPDATE_CHECK disables");
+    unsetenv("DAVROS_NO_UPDATE_CHECK");
 
     /* Pre-existing JSON parser bug found here: trailing backslash read past the NUL. */
     char *v = json_field_string("{\"a\":\"x\\", "a");
@@ -149,8 +149,8 @@ static void test_check_and_cache(void) {
 
     TEST_ASSERT_EQ(update_check(&o, "v0.1.0", 0, &u), 0, "first check");
     TEST_ASSERT_EQ(g_fetches, 1, "fetched once");
-    TEST_ASSERT(strstr(g_seen_url, "https://api.github.com/repos/o/r/releases") == g_seen_url, "releases URL");
-    TEST_ASSERT(strcmp(g_seen_ua, "project-zero/v0.1.0") == 0, "UA carries only the version");
+    TEST_ASSERT(strstr(g_seen_url, UPDATE_DEFAULT_API_BASE "/repos/o/r/releases") == g_seen_url, "releases URL");
+    TEST_ASSERT(strcmp(g_seen_ua, "davros/v0.1.0") == 0, "UA carries only the version");
     TEST_ASSERT_EQ(u.status, UPDATE_STATUS_AVAILABLE, "available");
     TEST_ASSERT(access(o.cache_path, R_OK) == 0, "cache written (parent dirs created)");
 
@@ -231,7 +231,7 @@ static void test_service(void) {
 int main(void) {
     printf("=== Update Check (Phase 38) Tests ===\n");
     const char *t = getenv("TMPDIR");
-    snprintf(g_dir, sizeof(g_dir), "%s/pz-upd-%d", (t && *t) ? t : "/tmp", (int)getpid());
+    snprintf(g_dir, sizeof(g_dir), "%s/davros-upd-%d", (t && *t) ? t : "/tmp", (int)getpid());
     RUN_TEST(test_semver);
     RUN_TEST(test_pick_latest);
     RUN_TEST(test_validation_and_env);

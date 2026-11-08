@@ -5,7 +5,7 @@
  * requests queue, a tight KV budget makes requests wait / evicts idle slots,
  * and a callback that stops early cancels only its own request.
  *
- * Needs a real dense GGUF (SmolLM2): $PZ_TEST_MODEL, else
+ * Needs a real dense GGUF (SmolLM2): $DAVROS_TEST_MODEL, else
  * models/smollm2-q8_0.gguf; skipped when absent.
  */
 #include "test_harness.h"
@@ -164,10 +164,10 @@ static void test_queue_budget_cancel(void) {
 
 int main(void) {
     printf("=== parallel batch scheduler ===\n");
-    const char *path = getenv("PZ_TEST_MODEL");
+    const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path || !*path) path = "models/smollm2-q8_0.gguf";
     FILE *f = fopen(path, "rb");
-    if (!f) { printf("  (no model at %s; set PZ_TEST_MODEL) skipped\n", path); return 0; }
+    if (!f) { printf("  (no model at %s; set DAVROS_TEST_MODEL) skipped\n", path); return 0; }
     fclose(f);
     tn_simd_init();
     TP = threadpool_create(4);

@@ -74,9 +74,9 @@ static void test_config_reflects_defaults_and_limits(void) {
                 "parallel fallback: requested vs actual slots and the reason");
     free(jp);
     free(ctx.server_config.ui_title);
-    ctx.server_config.ui_title = strdup("project-zero");
+    ctx.server_config.ui_title = strdup("davros");
     char *jl = api_config_json(&ctx);
-    TEST_ASSERT(jl && strstr(jl, "\"logo\":\"ascii\"") && strstr(jl, "\"logo_ascii\":\"####  ####"),
+    TEST_ASSERT(jl && strstr(jl, "\"logo\":\"ascii\"") && strstr(jl, "\"logo_ascii\":\"####   ###  #   #"),
                 "default title -> ascii wordmark");
     free(jl);
     ctx.server_config.ui_logo = 1;

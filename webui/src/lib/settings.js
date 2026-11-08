@@ -5,7 +5,7 @@
 // and the viewer's own overrides are layered on top and remembered in
 // localStorage (a per-browser convenience — the server stays authoritative).
 
-const STORAGE_KEY = 'pz.settings.v1';
+const STORAGE_KEY = 'davros.settings.v1';
 
 /** Settings object derived purely from /v1/config. */
 export function defaultsFromConfig(cfg) {

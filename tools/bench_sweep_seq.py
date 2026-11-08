@@ -12,12 +12,12 @@ Usage:
       --suite smollm2_pz_bf16:models/SmolLM2-135M-Instruct-f16.gguf:--classifier,bf16 \\
       [--suite ...] [--threads 1-4] [--runs 3] [--tokens 500] [--cooldown 10]
 
-A suite is NAME:MODEL[:extra,args,comma,separated] (Project Zero). Reference engines:
+A suite is NAME:MODEL[:extra,args,comma,separated] (davros). Reference engines:
   --ref-suite NAME:path/to/llama-completion:MODEL[:extra]   (llama.cpp / bitnet.cpp)
   --cli-suite NAME:path/to/llama-cli:MODEL[:extra]          (ik_llama.cpp: non-interactive by
                                                              default, has no -no-cnv flag)
 --fixed-length makes every engine do the same work: raw prompt, EOS ignored, exactly
---tokens generated (PZ: --raw-prompt --ignore-eos; llama.cpp: -no-cnv --ignore-eos).
+--tokens generated (DAVROS: --raw-prompt --ignore-eos; llama.cpp: -no-cnv --ignore-eos).
 """
 import argparse
 import csv
@@ -31,7 +31,7 @@ import time
 
 PROMPT = ("Explain what machine learning is and how neural networks work. Discuss supervised "
           "learning, unsupervised learning, and reinforcement learning with real-world examples of each.")
-ENGINE = "./pz"
+ENGINE = "./davros"
 
 
 def host_cpu():
@@ -90,13 +90,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--suite", action="append", default=[],
-                    help="Project Zero suite NAME:MODEL[:extra,args]")
+                    help="davros suite NAME:MODEL[:extra,args]")
     ap.add_argument("--ref-suite", action="append", default=[],
                     help="llama.cpp-family suite NAME:BINARY:MODEL[:extra,args] (llama-completion)")
     ap.add_argument("--cli-suite", action="append", default=[],
                     help="llama-cli suite without -no-cnv (ik_llama.cpp) NAME:BINARY:MODEL[:extra,args]")
     ap.add_argument("--fixed-length", action="store_true",
-                    help="same work for every engine: raw prompt + ignore EOS (PZ --raw-prompt --ignore-eos)")
+                    help="same work for every engine: raw prompt + ignore EOS (DAVROS --raw-prompt --ignore-eos)")
     ap.add_argument("--threads", default="1-4")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--tokens", type=int, default=500)
@@ -128,7 +128,7 @@ def main():
     for spec in a.suite:
         parts = spec.split(":", 2)
         extra = parts[2].split(",") if len(parts) > 2 and parts[2] else []
-        jobs.append((parts[0], "pz", ENGINE, parts[1], extra))
+        jobs.append((parts[0], "davros", ENGINE, parts[1], extra))
     for kind, specs in (("ref", a.ref_suite), ("cli", a.cli_suite)):
         for spec in specs:
             parts = spec.split(":", 3)
@@ -149,7 +149,7 @@ def main():
                     print(f"  t={t} run {r}: already recorded (resume)", flush=True)
                     best = max(best or 0.0, done[(name, t, r)])
                     continue
-                if kind == "pz":
+                if kind == "davros":
                     cmd = [binary, "--model", model, "--prompt", a.prompt, "--max-tokens", str(a.tokens),
                            "--temperature", "0", "--threads", str(t), "--no-update-check"] + extra
                     if a.fixed_length:

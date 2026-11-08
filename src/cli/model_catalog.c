@@ -19,11 +19,11 @@ extern char **environ;
 
 /* Default list (2026-10-22): sizes and SHA-256 from the Hugging Face file
  * listings. Ordered small to large; descriptions are for non-specialists. */
-static const PzStarterModel g_builtin[] = {
+static const DavrosStarterModel g_builtin[] = {
     { "tiny", "SmolLM2 135M (tiny)", 144811360LL, 0.5,
       "5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83",
       "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf",
-      "Very fast, simple answers. Good for trying Project Zero on any computer.", "" },
+      "Very fast, simple answers. Good for trying davros on any computer.", "" },
     { "balanced", "SmolLM2 1.7B (balanced)", 1055609824LL, 2.0,
       "77665ea4815999596525c636fbeb56ba8b080b46ae85efef4f0d986a139834d7",
       "https://huggingface.co/bartowski/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q4_K_M.gguf",
@@ -31,10 +31,10 @@ static const PzStarterModel g_builtin[] = {
     { "ternary", "Falcon3 3B 1.58-bit (best)", 2221465632LL, 3.0,
       "2ee9723dc1abcc53f231ef1637bdd7c1ec1dbaf132c2c59873100cfb48b41455",
       "https://huggingface.co/tiiuae/Falcon3-3B-Instruct-1.58bit-GGUF/resolve/main/ggml-model-i2_s.gguf",
-      "The best answers of the three. A 1.58-bit (\"ternary\") model, the kind Project Zero is built to run fast.", "" },
+      "The best answers of the three. A 1.58-bit (\"ternary\") model, the kind davros is built to run fast.", "" },
 };
 
-static void set_file(PzStarterModel *m) {
+static void set_file(DavrosStarterModel *m) {
     const char *b = strrchr(m->url, '/');
     b = b ? b + 1 : m->url;
     /* Several repos name their file generically (ggml-model-i2_s.gguf): prefix the id. */
@@ -48,7 +48,7 @@ static char *trim(char *s) {
     return s;
 }
 
-static int valid(const PzStarterModel *m) {
+static int valid(const DavrosStarterModel *m) {
     if (!m->id[0] || !m->name[0] || m->bytes <= 0 || strncmp(m->url, "https://", 8) != 0) return 0;
     if (strlen(m->sha256) != 64) return 0;
     for (int i = 0; i < 64; i++) if (!isxdigit((unsigned char)m->sha256[i])) return 0;
@@ -57,8 +57,8 @@ static int valid(const PzStarterModel *m) {
     return 1;
 }
 
-int pz_model_catalog(PzStarterModel *out, int max, const char **source) {
-    const char *path = getenv("PZ_MODEL_CATALOG");
+int davros_model_catalog(DavrosStarterModel *out, int max, const char **source) {
+    const char *path = getenv("DAVROS_MODEL_CATALOG");
     if (source) *source = "built-in";
     int n = 0;
     if (path && *path) {
@@ -80,7 +80,7 @@ int pz_model_catalog(PzStarterModel *out, int max, const char **source) {
                     p = bar + 1;
                 }
                 if (k < 7) continue;
-                PzStarterModel m;
+                DavrosStarterModel m;
                 memset(&m, 0, sizeof(m));
                 snprintf(m.id, sizeof(m.id), "%s", trim(field[0]));
                 snprintf(m.name, sizeof(m.name), "%s", trim(field[1]));
@@ -106,7 +106,7 @@ int pz_model_catalog(PzStarterModel *out, int max, const char **source) {
     return n;
 }
 
-int pz_model_recommend(const PzStarterModel *m, int n, double free_gb) {
+int davros_model_recommend(const DavrosStarterModel *m, int n, double free_gb) {
     if (n <= 0) return -1;
     int best = -1, smallest = 0;
     for (int i = 0; i < n; i++) {
@@ -116,11 +116,11 @@ int pz_model_recommend(const PzStarterModel *m, int n, double free_gb) {
     return best >= 0 ? best : smallest;
 }
 
-int pz_models_dir(char *buf, size_t n) {
+int davros_models_dir(char *buf, size_t n) {
     const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
     int w;
-    if (x && *x) w = snprintf(buf, n, "%s/project-zero/models", x);
-    else if (h && *h) w = snprintf(buf, n, "%s/.local/share/project-zero/models", h);
+    if (x && *x) w = snprintf(buf, n, "%s/davros/models", x);
+    else if (h && *h) w = snprintf(buf, n, "%s/.local/share/davros/models", h);
     else return -1;
     return (w < 0 || (size_t)w >= n) ? -1 : 0;
 }
@@ -148,7 +148,7 @@ static int run(char *const argv[]) {
 }
 #endif
 
-int pz_model_download(const PzStarterModel *m, const char *dir, char *path, size_t pathn, FILE *out) {
+int davros_model_download(const DavrosStarterModel *m, const char *dir, char *path, size_t pathn, FILE *out) {
 #if TN_POSIX
     char hex[65];
     if (!m || !dir || mkdirs(dir) != 0) {

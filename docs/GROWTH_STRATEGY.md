@@ -1,4 +1,4 @@
-# Project Zero — GitHub Growth Strategy (star-conversion playbook)
+# davros — GitHub Growth Strategy (star-conversion playbook)
 
 > Distribution plan for an **infrastructure** project (a CPU LLM engine), not a
 > consumer app. The thesis: people star *claims backed by proof*, so every growth
@@ -23,13 +23,13 @@ with **benchmark-driven** threads (the empty Discussions tab is a missed signal)
 > available GitHub tooling exposes Issues/PRs, not the Discussions GraphQL API).
 > Create them manually — copy-paste-ready bodies below.
 
-### Discussion 1 — "Project Zero vs llama.cpp — post your CPU results" (category: Show and tell / Polls)
+### Discussion 1 — "davros vs llama.cpp — post your CPU results" (category: Show and tell / Polls)
 ```
-Project Zero is a pure-C CPU LLM engine. On an Intel Xeon (2.10 GHz, AVX-512 VNNI)
+davros is a pure-C CPU LLM engine. On an Intel Xeon (2.10 GHz, AVX-512 VNNI)
 the same binary hits 40.4 tok/s on BitNet b1.58-2B-4T and 142 tok/s on SmolLM2-135M.
 
 Run it on YOUR CPU and drop your numbers here:
-    git clone https://github.com/shifulegend/project-zero && cd project-zero && make demo
+    git clone https://codeberg.org/gregburd/davros && cd davros && make demo
 
 Please include: CPU model, core/thread count, RAM type, the `[gen] … tok/s` line,
 and the auto-detected SIMD backend. I'll keep a leaderboard table in this thread.
@@ -37,7 +37,7 @@ and the auto-detected SIMD backend. I'll keep a leaderboard table in this thread
 
 ### Discussion 2 — "Can we beat ARM Mac performance?" (category: Ideas)
 ```
-project-zero auto-dispatches to NEON/dotprod on Apple Silicon but has only been
+davros auto-dispatches to NEON/dotprod on Apple Silicon but has only been
 tuned on x86 (AVX2..VNNI). Looking for M1/M2/M3/M4 numbers + perf-counter traces.
 Where's the bottleneck on ARM — memory bandwidth, the ternary unpack, or thread
 scheduling? Post `make demo` output + `sysctl -n machdep.cpu.brand_string`.
@@ -45,7 +45,7 @@ scheduling? Post `make demo` output + `sysctl -n machdep.cpu.brand_string`.
 
 ### Discussion 3 — "Worst-case / performance-regression thread" (category: General)
 ```
-Honesty thread. Where does project-zero LOSE today?
+Honesty thread. Where does davros LOSE today?
 Known: DeepSeek-V2 MoE is ~7× behind llama.cpp (expert-scatter penalty), and dense
 models lose at T=1–2 (BLAS edge). Post the configs where it underperforms on your
 hardware so we can prioritize — regressions and ugly numbers welcome here.
@@ -64,7 +64,7 @@ drive-by issue):
 ```
 Title: Benchmarked a from-scratch pure-C CPU engine vs llama.cpp on the same box
 
-I tested project-zero (single C binary, no BLAS) against llama.cpp on an Intel
+I tested davros (single C binary, no BLAS) against llama.cpp on an Intel
 Xeon / i5. Methodology + raw numbers: <link to BENCHMARK_REPORT.md>. Headline: it's
 +50% at T=4 on SmolLM2-135M dense and 1.8× over bitnet.cpp on BitNet, but ~7× behind
 llama.cpp on DeepSeek MoE (expert scatter). Sharing the ternary-kernel approach in

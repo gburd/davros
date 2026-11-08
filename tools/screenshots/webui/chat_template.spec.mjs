@@ -1,7 +1,7 @@
 // Settings → Chat template (2026-10-19): the model's template as published by
 // /v1/config, and the "edited · sent per request" state after editing it.
 //
-// Usage: PZ_PORT=8099 node tools/screenshots/webui/chat_template.spec.mjs [outDir]
+// Usage: DAVROS_PORT=8099 node tools/screenshots/webui/chat_template.spec.mjs [outDir]
 
 import { createRequire } from 'module';
 import { mkdirSync } from 'fs';
@@ -14,7 +14,7 @@ try {
   ({ chromium } = require('/opt/node22/lib/node_modules/playwright'));
 }
 
-const port = process.env.PZ_PORT || '8080';
+const port = process.env.DAVROS_PORT || '8080';
 const outDir = process.argv[2] || 'docs/design/screenshots';
 mkdirSync(outDir, { recursive: true });
 

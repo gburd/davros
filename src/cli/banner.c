@@ -15,7 +15,7 @@
 
 #define GLYPH_ROWS TN_BLOCK_FONT_ROWS
 
-#define BANNER_TEXT   "PROJECT ZERO"
+#define BANNER_TEXT   "DAVROS"
 #define BANNER_BUF_CAP 128
 
 /* Composes GLYPH_ROWS output strings (one per font row) from the shared

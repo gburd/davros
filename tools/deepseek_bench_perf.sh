@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# deepseek_bench_perf.sh — Hardware counter profiling for Project Zero vs llama.cpp
+# deepseek_bench_perf.sh — Hardware counter profiling for davros vs llama.cpp
 #
 # Captures: IPC, cache-miss%, branch-miss%, context-switches, page-faults,
 #           per-core utilization (mpstat), RAM (vmstat), I/O (iostat), RSS peak
@@ -11,7 +11,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-ENGINE="$REPO_DIR/pz"
+ENGINE="$REPO_DIR/davros"
 MODEL="$REPO_DIR/models/deepseek-v2-lite-chat-Q4_K_S.gguf"
 LLAMA_CLI="/home/ubuntu/llama.cpp/build/bin/llama-cli"
 LLAMA_BENCH="/home/ubuntu/llama.cpp/build/bin/llama-bench"
@@ -23,9 +23,9 @@ PROMPT="List the first 10 prime numbers:"
 MAX_TOKENS=5
 BENCH_DATE=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 PERF_EVENTS="cycles,instructions,cache-references,cache-misses,branches,branch-misses,task-clock,context-switches,page-faults"
-PZ_THREADS=(${DEEPSEEK_PERF_PZ_THREADS:-1 2 3 4 5 6 7 8})
-PZ_SIMDS=(${DEEPSEEK_PERF_PZ_SIMDS:-scalar avx2 avx512f vnni})
-PZ_CLASSIFIERS=(${DEEPSEEK_PERF_PZ_CLASSIFIERS:-bf16 int8 int4})
+ENGINE_THREADS=(${DEEPSEEK_PERF_DAVROS_THREADS:-1 2 3 4 5 6 7 8})
+ENGINE_SIMDS=(${DEEPSEEK_PERF_DAVROS_SIMDS:-scalar avx2 avx512f vnni})
+ENGINE_CLASSIFIERS=(${DEEPSEEK_PERF_DAVROS_CLASSIFIERS:-bf16 int8 int4})
 LLAMA_THREADS=(${DEEPSEEK_PERF_LLAMA_THREADS:-1 2 3 4 5 6 7 8})
 
 PERF_CSV="$OUT_DIR/perf_results.csv"
@@ -153,11 +153,11 @@ echo "Monitoring: cycles, instructions, IPC, cache-miss, branch-miss, ctx-sw, pa
 echo "Background: mpstat (per-core), vmstat (memory), iostat (disk I/O)"
 echo
 
-echo "══ [A] Project Zero engine (T={${PZ_THREADS[*]}} × SIMD={${PZ_SIMDS[*]}} × CLS={${PZ_CLASSIFIERS[*]}}) ══"
-for T in "${PZ_THREADS[@]}"; do
-  for SIMD in "${PZ_SIMDS[@]}"; do
-    for CLS in "${PZ_CLASSIFIERS[@]}"; do
-      run_perf_monitored "project-zero" "$T" "$SIMD" "$CLS" \
+echo "══ [A] davros engine (T={${ENGINE_THREADS[*]}} × SIMD={${ENGINE_SIMDS[*]}} × CLS={${ENGINE_CLASSIFIERS[*]}}) ══"
+for T in "${ENGINE_THREADS[@]}"; do
+  for SIMD in "${ENGINE_SIMDS[@]}"; do
+    for CLS in "${ENGINE_CLASSIFIERS[@]}"; do
+      run_perf_monitored "davros" "$T" "$SIMD" "$CLS" \
         "$ENGINE" --model "$MODEL" --prompt "$PROMPT" \
         --max-tokens "$MAX_TOKENS" --threads "$T" \
         --simd "$SIMD" --classifier "$CLS" --temperature 0.0
@@ -174,8 +174,8 @@ done
 
 echo
 echo "══ [C] Per-core CPU utilization samples ══"
-for ENG in "project-zero" "llama.cpp"; do
-  if [[ "$ENG" == "project-zero" ]]; then
+for ENG in "davros" "llama.cpp"; do
+  if [[ "$ENG" == "davros" ]]; then
     TAG="${ENG//\//_}_T4_Sauto_Cbf16"
     [[ -f "$RAW_DIR/${TAG}_mpstat.txt" ]] || TAG="${ENG//\//_}_T4_Savx512f_Cbf16"
   else
@@ -191,8 +191,8 @@ for ENG in "project-zero" "llama.cpp"; do
 done
 
 echo "══ [D] Memory pressure (vmstat sample) ══"
-for ENG in "project-zero" "llama.cpp"; do
-  if [[ "$ENG" == "project-zero" ]]; then
+for ENG in "davros" "llama.cpp"; do
+  if [[ "$ENG" == "davros" ]]; then
     TAG="${ENG//\//_}_T4_Sauto_Cbf16"
     [[ -f "$RAW_DIR/${TAG}_vmstat.txt" ]] || TAG="${ENG//\//_}_T4_Savx512f_Cbf16"
   else
@@ -207,8 +207,8 @@ for ENG in "project-zero" "llama.cpp"; do
 done
 
 echo "══ [E] Disk I/O during inference (iostat) ══"
-for ENG in "project-zero" "llama.cpp"; do
-  if [[ "$ENG" == "project-zero" ]]; then
+for ENG in "davros" "llama.cpp"; do
+  if [[ "$ENG" == "davros" ]]; then
     TAG="${ENG//\//_}_T4_Sauto_Cbf16"
     [[ -f "$RAW_DIR/${TAG}_iostat.txt" ]] || TAG="${ENG//\//_}_T4_Savx512f_Cbf16"
   else

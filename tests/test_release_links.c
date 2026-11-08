@@ -1,6 +1,6 @@
 /*
  * tests/test_release_links.c — release-notes / changelog links derived from
- * the update settings (GitHub, GitHub Enterprise, invalid inputs, release vs
+ * the update settings (GitHub, GitHub Enterprise, Forgejo, invalid inputs, release vs
  * in-between builds).
  */
 #include "test_harness.h"
@@ -21,26 +21,38 @@ static void test_web_base(void) {
                 "unknown layout -> no link");
     TEST_ASSERT(release_web_base("https://api.github.com", b, 8) == -1 && b[0] == '\0',
                 "short buffer");
+    TEST_ASSERT(release_web_base("https://codeberg.org/api/v1", b, sizeof(b)) == 0 &&
+                strcmp(b, "https://codeberg.org") == 0, "Forgejo / Gitea");
 }
 
 static void test_links(void) {
-    const char *api = "https://api.github.com", *repo = "owner/project-zero";
+    const char *api = "https://api.github.com", *repo = "owner/davros";
     char u[256];
     TEST_ASSERT(release_notes_url(api, repo, "v0.2.0", u, sizeof(u)) == 0 &&
-                strcmp(u, "https://github.com/owner/project-zero/releases/tag/v0.2.0") == 0,
+                strcmp(u, "https://github.com/owner/davros/releases/tag/v0.2.0") == 0,
                 "release build -> its release page");
     TEST_ASSERT(release_notes_url(api, repo, "0.3.0-rc.1", u, sizeof(u)) == 0 &&
-                strcmp(u, "https://github.com/owner/project-zero/releases/tag/v0.3.0-rc.1") == 0,
+                strcmp(u, "https://github.com/owner/davros/releases/tag/v0.3.0-rc.1") == 0,
                 "pre-release tag, v added");
     TEST_ASSERT(release_notes_url(api, repo, "v0.2.0-5-gabc1234", u, sizeof(u)) == -1 && u[0] == '\0',
                 "between releases -> no release notes");
     TEST_ASSERT(release_notes_url(api, repo, "388ca86", u, sizeof(u)) == -1, "bare hash -> none");
     TEST_ASSERT(release_changelog_url(api, repo, "v0.2.0", u, sizeof(u)) == 0 &&
-                strcmp(u, "https://github.com/owner/project-zero/blob/v0.2.0/CHANGELOG.md") == 0,
+                strcmp(u, "https://github.com/owner/davros/blob/v0.2.0/CHANGELOG.md") == 0,
                 "release changelog pinned to the tag");
     TEST_ASSERT(release_changelog_url(api, repo, "dev", u, sizeof(u)) == 0 &&
-                strcmp(u, "https://github.com/owner/project-zero/blob/HEAD/CHANGELOG.md") == 0,
+                strcmp(u, "https://github.com/owner/davros/blob/HEAD/CHANGELOG.md") == 0,
                 "dev build -> default-branch changelog");
+    const char *fj = "https://codeberg.org/api/v1";
+    TEST_ASSERT(release_notes_url(fj, "o/davros", "v0.3.0", u, sizeof(u)) == 0 &&
+                strcmp(u, "https://codeberg.org/o/davros/releases/tag/v0.3.0") == 0,
+                "Forgejo release page");
+    TEST_ASSERT(release_changelog_url(fj, "o/davros", "v0.3.0", u, sizeof(u)) == 0 &&
+                strcmp(u, "https://codeberg.org/o/davros/src/tag/v0.3.0/CHANGELOG.md") == 0,
+                "Forgejo changelog pinned to the tag");
+    TEST_ASSERT(release_changelog_url(fj, "o/davros", "dev", u, sizeof(u)) == 0 &&
+                strcmp(u, "https://codeberg.org/o/davros/src/HEAD/CHANGELOG.md") == 0,
+                "Forgejo dev build -> default-branch changelog");
     TEST_ASSERT(release_changelog_url(api, "../evil", "dev", u, sizeof(u)) == -1 && u[0] == '\0',
                 "invalid repo refused");
     TEST_ASSERT(release_changelog_url(NULL, repo, "dev", u, sizeof(u)) == -1, "NULL api base");

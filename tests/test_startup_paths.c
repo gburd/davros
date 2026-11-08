@@ -2,7 +2,7 @@
  * tests/test_startup_paths.c — the startup-cost and stop-token fixes found by
  * the 2026-10-19 head-to-head sweep:
  *  - core/bw_cache: host key, save/load round trip, stale / other-host /
- *    future / malformed entries rejected, default path from PZ_CACHE_DIR;
+ *    future / malformed entries rejected, default path from DAVROS_CACHE_DIR;
  *  - core/text_file: size limit is inclusive, empty and missing files fail;
  *  - tn_aligned_calloc: large (lazily zeroed) buffers read back as zero even
  *    when the allocator hands back dirty memory, at odd sizes/alignments;
@@ -53,16 +53,16 @@ static void test_bw_cache(void) {
     TEST_ASSERT_EQ(tn_bw_cache_save(path, "a\tb", 1.0, 1000), -1, "tab in key refused");
 
     FILE *f = fopen(path, "w");
-    fputs("pz-membw 1\tgarbage\n", f);
+    fputs("davros-membw 1\tgarbage\n", f);
     fclose(f);
     TEST_ASSERT_EQ(tn_bw_cache_load(path, key, 1050, 100, &g), 0, "malformed -> miss");
 
     char def[256];
-    setenv("PZ_CACHE_DIR", g_dir, 1);
+    setenv("DAVROS_CACHE_DIR", g_dir, 1);
     TEST_ASSERT_EQ(tn_bw_cache_path(def, sizeof(def)), 0, "default path");
     path_in_dir(path, sizeof(path), "membw");
-    TEST_ASSERT(strcmp(def, path) == 0, "PZ_CACHE_DIR/membw");
-    unsetenv("PZ_CACHE_DIR");
+    TEST_ASSERT(strcmp(def, path) == 0, "DAVROS_CACHE_DIR/membw");
+    unsetenv("DAVROS_CACHE_DIR");
 }
 
 static void write_n(const char *path, size_t n) {
@@ -195,7 +195,7 @@ static void test_collect_eog(void) {
 
 int main(void) {
     printf("=== Startup paths (bw cache, text file, lazy calloc, EOG) ===\n");
-    snprintf(g_dir, sizeof(g_dir), "/tmp/pz_startup_test_XXXXXX");
+    snprintf(g_dir, sizeof(g_dir), "/tmp/davros_startup_test_XXXXXX");
     if (!mkdtemp(g_dir)) { printf("mkdtemp failed\n"); return 1; }
     RUN_TEST(test_bw_cache);
     RUN_TEST(test_text_file);

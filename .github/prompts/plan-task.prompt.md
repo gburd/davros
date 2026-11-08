@@ -1,6 +1,6 @@
 ---
 mode: agent
-description: Produce a tight, verifiable plan for a project-zero task.
+description: Produce a tight, verifiable plan for a davros task.
 ---
 Before coding, produce a short plan:
 - Restate the goal and explicit assumptions; keep scope tight (no speculative refactors).

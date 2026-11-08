@@ -134,7 +134,7 @@ extern int parallel_matmul_q2_0_vnni(float *out, const float *x, const uint8_t *
 
 /* 2026-10-21: single source of truth for which path parallel_matmul_q2_0()
  * takes. The VNNI call is compiled in only when THIS translation unit is
- * built with AVX-512 VNNI (Makefile -march=native, `dist`/PZ_DIST per-file
+ * built with AVX-512 VNNI (Makefile -march=native, `dist`/DAVROS_DIST per-file
  * flags); a baseline build (e.g. the CMake security-audit job) uses the float
  * path even on a VNNI CPU. test_q2_0_matmul used to infer the path from the
  * runtime flag alone and failed on VNNI runners for such builds. */

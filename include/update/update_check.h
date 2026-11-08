@@ -11,16 +11,21 @@
  *     on disk; failed checks back off for an hour;
  *   - the check runs off the main path (background thread) and fails silently;
  *   - opt-out by flag (--no-update-check / --update-interval 0) or env
- *     (PZ_NO_UPDATE_CHECK, DO_NOT_TRACK), and off automatically in CI;
- *   - the request carries nothing but "project-zero/<version>" as User-Agent;
+ *     (DAVROS_NO_UPDATE_CHECK, DO_NOT_TRACK), and off automatically in CI;
+ *   - the request carries nothing but "davros/<version>" as User-Agent;
  *   - HTTPS only, through the system `curl` (no TLS stack in the engine),
  *     argv passed directly (no shell), response size capped.
- * Source of truth: GitHub Releases of --update-repo (owner/name). Drafts are
+ * Source of truth: the releases of --update-repo (owner/name) on a forge with
+ * the GitHub-compatible /repos/<o>/<n>/releases API (Codeberg/Forgejo, Gitea,
+ * GitHub, GitHub Enterprise). Drafts are
  * ignored; pre-releases count on the prerelease channel ("auto" picks it
  * while the running build is itself 0.x or a pre-release).
  */
 
 #include <stddef.h>
+
+/* Codeberg runs Forgejo; its /api/v1 serves the same releases JSON as GitHub. */
+#define UPDATE_DEFAULT_API_BASE "https://codeberg.org/api/v1"
 
 typedef enum {
     UPDATE_CHANNEL_AUTO = 0,
@@ -39,12 +44,12 @@ typedef enum {
 typedef struct {
     int  enabled;             /* 0: --no-update-check */
     char repo[128];           /* "owner/name" */
-    char api_base[128];       /* "https://api.github.com" (GHE / mirror override) */
+    char api_base[128];       /* UPDATE_DEFAULT_API_BASE (or GitHub / GHE / mirror) */
     int  interval_hours;      /* between network checks; 0 disables (default 24) */
     int  channel;             /* UpdateChannel */
     int  timeout_s;           /* network timeout (default 5) */
     int  force_min_interval_s;/* spacing for forced checks, e.g. UI "check now" (60) */
-    char cache_path[512];     /* "" = $PZ_CACHE_DIR | $XDG_CACHE_HOME | ~/.cache /project-zero/update-check */
+    char cache_path[512];     /* "" = $DAVROS_CACHE_DIR | $XDG_CACHE_HOME | ~/.cache /davros/update-check */
 } UpdateOptions;
 
 typedef struct {
@@ -66,7 +71,7 @@ typedef struct {
 #define UPDATE_ERROR_RETRY_S      3600
 #define UPDATE_MAX_BODY           (2u * 1024u * 1024u)
 
-/* Defaults: enabled, PZ_UPDATE_REPO (build-time) or the upstream repo, 24 h. */
+/* Defaults: enabled, DAVROS_UPDATE_REPO (build-time) or the upstream repo, 24 h. */
 void update_options_default(UpdateOptions *o);
 
 /* "owner/name" with [A-Za-z0-9._-] only. */

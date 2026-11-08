@@ -4,7 +4,7 @@
 > No hardcoding. Test after every change. Document at every step. No exceptions.
 
 ## Overview
-This document ensures that all future development phases (Phase 11+) adhere to the exhaustive Quality Assurance and Security Strategy established for Project Zero.
+This document ensures that all future development phases (Phase 11+) adhere to the exhaustive Quality Assurance and Security Strategy established for davros.
 
 ## Testing Mandate
 Every new feature or performance optimization MUST include:
@@ -62,7 +62,7 @@ the engine intercepts, executes safely, and injects results back into the KV cac
 
 ```bash
 make release
-./pz \
+./davros \
   --model   models/bitnet-b1.58-2B-4T.bin \
   --tokenizer models/bitnet-b1.58-2B-4T_tokenizer_proper.bin \
   --verbose
@@ -90,7 +90,7 @@ Type `y` at `Allow? [y/N]`.
 
 ```bash
 # Requires a PTY; plain pipe will not work (getchar() reads from TTY)
-PROJECT_ZERO_AGENT_AUTO_APPROVE=1 python3 tests/agent_pty_runner.py
+DAVROS_AGENT_AUTO_APPROVE=1 python3 tests/agent_pty_runner.py
 ```
 
 See [WALKTHROUGH_PHASE14.md](docs/phases/WALKTHROUGH_PHASE14.md) for the complete PTY runner script
@@ -112,7 +112,7 @@ Any other command is silently blocked (no fork, no shell, no approval prompt).
 
 - `fork` + `execvp` only — no `/bin/sh` invocation, no shell expansion
 - 5-second timeout with `SIGKILL`
-- Human approval required by default (or `PROJECT_ZERO_AGENT_AUTO_APPROVE=1` for testing)
+- Human approval required by default (or `DAVROS_AGENT_AUTO_APPROVE=1` for testing)
 - `<save_memory>` / `<search_memory>` are no-ops until Phase 15 (RAG)
 
 ---
@@ -145,8 +145,8 @@ cd ~/llama.cpp
 ### Step 2: Run Our Engine with Tensor Dumps
 
 ```bash
-cd /home/<USER>/Documents/project-zero
-./pz \
+cd /home/<USER>/Documents/davros
+./davros \
   --model models/deepseek-v2-lite-chat-Q4_K_S.gguf \
   --prompt "What is the capital of France?" \
   --max-tokens 1 \
@@ -315,7 +315,7 @@ llama.cpp catch-up work began.
 
 Command:
 ```bash
-./pz \
+./davros \
   --model models/deepseek-v2-lite-chat-Q4_K_S.gguf \
   --prompt "What is the capital of France?" \
   --max-tokens 12 \
@@ -371,17 +371,17 @@ bash tools/deepseek_bench.sh
 
 `tools/deepseek_bench_perf.sh` now accepts:
 
-- `DEEPSEEK_PERF_PZ_THREADS`
-- `DEEPSEEK_PERF_PZ_SIMDS`
-- `DEEPSEEK_PERF_PZ_CLASSIFIERS`
+- `DEEPSEEK_PERF_DAVROS_THREADS`
+- `DEEPSEEK_PERF_DAVROS_SIMDS`
+- `DEEPSEEK_PERF_DAVROS_CLASSIFIERS`
 - `DEEPSEEK_PERF_LLAMA_THREADS`
 
 Example perf smoke run:
 
 ```bash
-DEEPSEEK_PERF_PZ_THREADS='1' \
-DEEPSEEK_PERF_PZ_SIMDS='avx512f' \
-DEEPSEEK_PERF_PZ_CLASSIFIERS='bf16' \
+DEEPSEEK_PERF_DAVROS_THREADS='1' \
+DEEPSEEK_PERF_DAVROS_SIMDS='avx512f' \
+DEEPSEEK_PERF_DAVROS_CLASSIFIERS='bf16' \
 DEEPSEEK_PERF_LLAMA_THREADS='1' \
 bash tools/deepseek_bench_perf.sh
 ```

@@ -10,10 +10,10 @@
 set -u
 
 MODEL="${1:?usage: e2e_prompt_cache.sh <model.gguf>}"
-BIN="./pz"
+BIN="./davros"
 PORT="${E2E_PORT:-8099}"
 
-"$BIN" --model "$MODEL" --server --port "$PORT" --threads 4 >/tmp/pz_e2e_cache.log 2>&1 &
+"$BIN" --model "$MODEL" --server --port "$PORT" --threads 4 >/tmp/davros_e2e_cache.log 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
 for _ in $(seq 1 120); do curl -s "localhost:$PORT/health" >/dev/null && break; sleep 1; done

@@ -1,15 +1,18 @@
-# Project Zero
+# davros
 
-[![CI](https://github.com/shifulegend/project-zero/actions/workflows/ci.yml/badge.svg)](https://github.com/shifulegend/project-zero/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-An LLM inference engine for CPUs, written from scratch in C. One binary (`pz`), no GPU, no Python,
+An LLM inference engine for CPUs, written from scratch in C. One binary (`davros`), no GPU, no Python,
 no third-party libraries. It runs ternary models (BitNet b1.58, Falcon3-1.58bit, Ternary-Bonsai),
 mixture-of-experts models (DeepSeek-V2, Qwen3-MoE) and ordinary GGUF models, and serves them over an
 OpenAI-compatible API with a built-in web chat.
 
+davros is a fork of [Project Zero](https://github.com/shifulegend/project-zero) (v0.2.0); the
+benchmarks and reports in this repository from before the fork were measured as Project Zero
+(binary `pz`).
+
 <p align="center">
-  <img src="docs/demo_bitnet.gif" width="720" alt="pz answering a question with BitNet b1.58-2B-4T on a 4-vCPU Xeon, 15 tok/s">
+  <img src="docs/demo_bitnet.gif" width="720" alt="davros answering a question with BitNet b1.58-2B-4T on a 4-vCPU Xeon, 15 tok/s">
 </p>
 
 ## Quick start
@@ -17,23 +20,23 @@ OpenAI-compatible API with a built-in web chat.
 Linux x86-64:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/shifulegend/project-zero/master/install.sh | sh
+curl -fsSL https://codeberg.org/gregburd/davros/raw/branch/master/install.sh | sh
 curl -fL -o SmolLM2-135M-Instruct-f16.gguf \
   https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-f16.gguf
-pz --model SmolLM2-135M-Instruct-f16.gguf --prompt "What is the capital of France?"
-pz --model SmolLM2-135M-Instruct-f16.gguf --server --port 8080   # web chat at http://localhost:8080
+davros --model SmolLM2-135M-Instruct-f16.gguf --prompt "What is the capital of France?"
+davros --model SmolLM2-135M-Instruct-f16.gguf --server --port 8080   # web chat at http://localhost:8080
 ```
 
 The installer checks the release checksum and needs no root. To build from source instead:
 
 ```bash
-git clone https://github.com/shifulegend/project-zero.git && cd project-zero
+git clone https://codeberg.org/gregburd/davros.git && cd davros
 make demo   # builds, downloads SmolLM2-135M, prints "The capital of France is Paris."
 ```
 
 You need GCC or Clang (with its C++ compiler, for the chat-template parser), make, pthreads and
 libm. GGUF models need a CPU with at least AVX2 on x86; BitNet runs on any x86-64-v2 CPU. Installer options, manual install and
-`pz config` (saved settings): [docs/INSTALL.md](docs/INSTALL.md).
+`davros config` (saved settings): [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Benchmarks
 
@@ -44,7 +47,7 @@ machine. Older runs, other machines and methods: [docs/BENCHMARK.md](docs/BENCHM
 
 500 tokens per run (DeepSeek: 200). Tok/s at 4 threads; the chart has 1–4 threads.
 
-| Model | Project Zero | llama.cpp | ik_llama.cpp | bitnet.cpp |
+| Model | davros | llama.cpp | ik_llama.cpp | bitnet.cpp |
 |---|---|---|---|---|
 | SmolLM2-135M F16 | 70.8 | 70.8 | **75.5** | – |
 | SmolLM2-1.7B Q4_K_M | 14.9 | 16.3 | **18.2** | – |
@@ -52,19 +55,17 @@ machine. Older runs, other machines and methods: [docs/BENCHMARK.md](docs/BENCHM
 | DeepSeek-V2-Lite-Chat Q4_K_S | 12.3 | 11.5 | **14.2** | – |
 
 <p align="center">
-  <img src="benchmark_results/sweep_h2h_2026-10-29/throughput_vs_threads.png" width="860" alt="Decode tok/s vs threads on the 2.80 GHz Xeon: Project Zero, llama.cpp, ik_llama.cpp and bitnet.cpp">
+  <img src="benchmark_results/sweep_h2h_2026-10-29/throughput_vs_threads.png" width="860" alt="Decode tok/s vs threads on the 2.80 GHz Xeon: davros, llama.cpp, ik_llama.cpp and bitnet.cpp">
 </p>
 
 Logs and screenshots: [sweep](benchmark_results/sweep_h2h_2026-10-29/) ·
 [DeepSeek](benchmark_results/deepseek_h2h_2026-10-29/).
 
-On a 2.10 GHz Xeon with AVX-512 BF16 (2026-10-23), Project Zero was 27–36% faster than bitnet.cpp
+On a 2.10 GHz Xeon with AVX-512 BF16 (2026-10-23), davros was 27–36% faster than bitnet.cpp
 on BitNet (54–60% with `--classifier int4`) and 18–34% faster than llama.cpp on SmolLM2-135M.
 
 Output quality: perplexity is within 0.7% of llama.cpp on SmolLM2-135M/1.7B, Qwen2.5-0.5B,
 Qwen3-0.6B and Mamba-130m ([report](docs/reports/ACCURACY_PARITY_2026-10-19.md)).
-
-Post your own numbers in [Discussion #3](https://github.com/shifulegend/project-zero/discussions/3).
 
 ## Models
 
@@ -98,7 +99,7 @@ yet. The official BitNet GGUF ships a broken chat template; pass
 - The fastest SIMD path picked at startup: AVX-512 VNNI, AVX-512, AVX-VNNI, AVX2, ARM NEON/dotprod
   or scalar
 
-Every flag: `pz --help`. Every web UI control and API route: [docs/WEBUI_GUIDE.md](docs/WEBUI_GUIDE.md).
+Every flag: `davros --help`. Every web UI control and API route: [docs/WEBUI_GUIDE.md](docs/WEBUI_GUIDE.md).
 
 | Web chat, light theme | Settings, dark theme |
 |---|---|
@@ -123,16 +124,13 @@ welcome:
 - **Q4_K on dense models.** Qwen3-8B Q4_K_M is 1.6–1.9× slower than llama.cpp on the same machine.
   Six attempts are written up in the
   [investigation](docs/BENCHMARK.md#qwen3-8b).
-- **INT8/INT4 output layer.** Since the fix for [issue #27](https://github.com/shifulegend/project-zero/issues/27)
+- **INT8/INT4 output layer.** Since the fix for [upstream issue #27](https://github.com/shifulegend/project-zero/issues/27)
   removed the VNNI fast path in [src/math/parallel_matmul.c](src/math/parallel_matmul.c),
   `--classifier int4` is slower than the default at 4 threads on the 2.80 GHz Xeon (12.3 vs 13.3 tok/s).
-- **Cascade Lake.** On the 2.80 GHz Xeon, which has no AVX-512 BF16, Project Zero trails
+- **Cascade Lake.** On the 2.80 GHz Xeon, which has no AVX-512 BF16, davros trails
   ik_llama.cpp on every model and bitnet.cpp on BitNet.
 
 Changes in each release: [CHANGELOG.md](CHANGELOG.md). Reporting a vulnerability: [SECURITY.md](SECURITY.md).
-
-> If you like my work or if it helped you, buy me a coffee or A100😉
-> [![Sponsor shifulegend](https://img.shields.io/badge/Sponsor-%E2%9D%A4-red)](https://github.com/sponsors/shifulegend)
 
 ## License
 

@@ -1,5 +1,5 @@
-#ifndef PZ_RELEASE_LINKS_H
-#define PZ_RELEASE_LINKS_H
+#ifndef DAVROS_RELEASE_LINKS_H
+#define DAVROS_RELEASE_LINKS_H
 
 /*
  * update/release_links — web links to the running version's release notes and
@@ -8,7 +8,8 @@
  * nothing is hardcoded in the web UI.
  *
  * API base -> web base: "https://api.github.com" -> "https://github.com";
- * GitHub Enterprise "https://host/api/v3" -> "https://host".
+ * GitHub Enterprise "https://host/api/v3" and Forgejo/Gitea (Codeberg)
+ * "https://host/api/v1" -> "https://host".
  */
 
 #include <stddef.h>
@@ -22,9 +23,11 @@ int release_web_base(const char *api_base, char *out, size_t n);
 int release_notes_url(const char *api_base, const char *repo, const char *version,
                       char *out, size_t n);
 
-/* <web>/<repo>/blob/<ref>/CHANGELOG.md, ref = the release tag for a release
- * build, else HEAD (default branch). Returns 0, or -1 with out = "". */
+/* <web>/<repo>/blob/<ref>/CHANGELOG.md (GitHub) or <web>/<repo>/src/tag/<tag>/
+ * CHANGELOG.md, <web>/<repo>/src/HEAD/CHANGELOG.md (Forgejo/Gitea); ref = the
+ * release tag for a release build, else HEAD (default branch). Returns 0, or
+ * -1 with out = "". */
 int release_changelog_url(const char *api_base, const char *repo, const char *version,
                           char *out, size_t n);
 
-#endif /* PZ_RELEASE_LINKS_H */
+#endif /* DAVROS_RELEASE_LINKS_H */

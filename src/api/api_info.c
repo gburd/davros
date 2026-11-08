@@ -34,7 +34,7 @@ static int vision_enabled(const ApiContext *ctx) {
 static void model_meta(JsonBuf *jb, const ApiContext *ctx) {
     jb_key(jb, "id");             jb_str(jb, model_id(ctx));
     jb_raw(jb, ",");  jb_key(jb, "object");   jb_str(jb, "model");
-    jb_raw(jb, ",");  jb_key(jb, "owned_by"); jb_str(jb, "project-zero");
+    jb_raw(jb, ",");  jb_key(jb, "owned_by"); jb_str(jb, "davros");
     jb_raw(jb, ",");  jb_key(jb, "vision");   jb_bool(jb, vision_enabled(ctx));
     if (ctx && ctx->cfg) {
         const Config *c = ctx->cfg;
@@ -84,7 +84,7 @@ char *api_config_json(const ApiContext *ctx) {
     int lim = api_max_tokens_limit(ctx);
     int vocab = (ctx && ctx->cfg) ? ctx->cfg->vocab_size : 0;
     const char *title = ctx && ctx->server_config.ui_title && ctx->server_config.ui_title[0]
-                        ? ctx->server_config.ui_title : "project-zero";
+                        ? ctx->server_config.ui_title : "davros";
 
     JsonBuf jb;
     jb_init(&jb);
@@ -221,10 +221,10 @@ char *api_config_json(const ApiContext *ctx) {
     jb_key(&jb, "slots"); jb_int(&jb, ctx && ctx->parallel_slots > 0 ? ctx->parallel_slots : 1);
     jb_raw(&jb, ","); jb_key(&jb, "requested"); jb_int(&jb, ctx ? ctx->server_config.parallel : 1);
     jb_raw(&jb, ","); jb_key(&jb, "batch_tokens");
-    jb_int(&jb, ctx ? ctx->server_config.parallel_batch : PZ_PARALLEL_BATCH_DEFAULT);
+    jb_int(&jb, ctx ? ctx->server_config.parallel_batch : DAVROS_PARALLEL_BATCH_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "kv_budget_tokens"); jb_int(&jb, ctx ? ctx->parallel_kv_budget : 0);
-    jb_raw(&jb, ","); jb_key(&jb, "max"); jb_int(&jb, PZ_PARALLEL_MAX);
-    jb_raw(&jb, ","); jb_key(&jb, "batch_tokens_max"); jb_int(&jb, PZ_PARALLEL_BATCH_MAX);
+    jb_raw(&jb, ","); jb_key(&jb, "max"); jb_int(&jb, DAVROS_PARALLEL_MAX);
+    jb_raw(&jb, ","); jb_key(&jb, "batch_tokens_max"); jb_int(&jb, DAVROS_PARALLEL_BATCH_MAX);
     jb_raw(&jb, ","); jb_key(&jb, "note"); jb_str(&jb, ctx ? ctx->parallel_note : NULL);
     jb_raw(&jb, "}");
     /* Recurrent linear-attention state cannot resume from a partial prefix. */

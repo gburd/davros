@@ -12,12 +12,12 @@
   function toggle() {
     theme = theme === 'dark' ? 'light' : theme === 'light' ? 'auto' : 'dark';
     apply(theme);
-    try { localStorage.setItem('pz-theme', theme); } catch { /* private mode */ }
+    try { localStorage.setItem('davros-theme', theme); } catch { /* private mode */ }
   }
 
   onMount(() => {
     try {
-      const saved = localStorage.getItem('pz-theme');
+      const saved = localStorage.getItem('davros-theme');
       if (saved) { theme = saved; apply(theme); }
     } catch { /* private mode */ }
   });

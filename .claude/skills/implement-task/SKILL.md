@@ -1,6 +1,6 @@
 ---
 name: implement-task
-description: Implement a project-zero change end-to-end with discipline — plan, state assumptions, make small modular edits reusing existing patterns, verify, and update project memory + commit in small checkpoints. Use for any non-trivial code change.
+description: Implement a davros change end-to-end with discipline — plan, state assumptions, make small modular edits reusing existing patterns, verify, and update project memory + commit in small checkpoints. Use for any non-trivial code change.
 ---
 
 # Implement Task

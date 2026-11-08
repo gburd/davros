@@ -1,4 +1,4 @@
-# Commit & Log Guidance — project-zero
+# Commit & Log Guidance — davros
 
 > How to make small, traceable commits. Last updated: 2026-06-07.
 

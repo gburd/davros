@@ -1,11 +1,11 @@
-# Project Overview — project-zero
+# Project Overview — davros
 
 > Canonical source of truth. Tool adapters (CLAUDE.md, AGENTS.md, gemini/GEMINI.md,
 > .github/copilot-instructions.md) summarize and link here. Keep this current.
 > Last updated: 2026-10-22.
 
 ## Purpose
-`project-zero` is a from-scratch, CPU-optimized LLM inference engine in C/C++ targeting
+`davros` is a from-scratch, CPU-optimized LLM inference engine in C/C++ targeting
 **BitNet b1.58 ternary weights**, **DeepSeek-V2** (MoE + MLA attention), **Qwen3.5/3.6**
 (hybrid Gated-DeltaNet + Gated-Attention), **Mamba-1** state-space models (GGUF arch `mamba`,
 `src/transformer/mamba.c`, verified against a numpy reference on mamba-130m), and **Qwen3-MoE** (e.g. Qwen3-30B-A3B — routed MoE
@@ -57,8 +57,8 @@ at runtime (`--simd`, `--classifier`, or auto/calibration).
 | `src/update/` | Phase 38 update notices: SemVer, GitHub Releases check, cache, background service (notify-only) |
 | `src/distributed/` | Phase 28 pipeline split: framed tensor RPC, layer plan, worker loop (`--rpc-worker`, `--remote-layers`) |
 | `src/multimodal/` | Vision encoder/projector/bridge, image load (optional/experimental) |
-| `src/config/` | Phase 40 persistent settings: schema, config file, `PZ_*` env, argv merge, per-key source (`pz config` lives in `src/cli/config_cmd.c`; web UI save in `src/api/config_endpoint.c`) |
-| `src/cli/` | Arg parsing, REPL, `main.c` (builds `pz`); color/progress/live-stats/markdown-render (Phase 22.3, REPL-only) |
+| `src/config/` | Phase 40 persistent settings: schema, config file, `DAVROS_*` env, argv merge, per-key source (`davros config` lives in `src/cli/config_cmd.c`; web UI save in `src/api/config_endpoint.c`) |
+| `src/cli/` | Arg parsing, REPL, `main.c` (builds `davros`); color/progress/live-stats/markdown-render (Phase 22.3, REPL-only) |
 | `include/` | Public headers mirroring `src/` |
 | `tests/` | Unit + audit + red/blackbox tests (every `tests/*.c` is auto-built & run) |
 | `tools/` | Model conversion + benchmark scripts, `changelog.py`, `test_install.sh` |
@@ -74,11 +74,10 @@ make test    CC=gcc            # builds & runs EVERY tests/*.c (ASan/UBSan), abo
 make debug   CC=gcc            # -O0 -g -march=native -fsanitize=address,undefined
 make dist    CC=gcc            # PORTABLE binary: -march=x86-64-v2 + per-TU SIMD ISA +
                                # static libstdc++/libgcc; runtime AVX2/AVX-512/VNNI dispatch
-cmake -B build && cmake --build build -j$(nproc)   # alternative build (cmake -DPZ_DIST=ON = dist)
-./pz --version  # version + detected SIMD backend (no model needed)
-# Binary renamed adaptive_ai_engine -> pz in Phase 39 (2026-10-21); `make` keeps an
-# adaptive_ai_engine -> pz symlink for one release (prints a deprecation notice; cli/program_name).
-./pz --model models/<m>.gguf --prompt "..." \
+cmake -B build && cmake --build build -j$(nproc)   # alternative build (cmake -DDAVROS_DIST=ON = dist)
+./davros --version  # version + detected SIMD backend (no model needed)
+# Binary: `davros` (2026-11-08 fork rename; was `pz` in Project Zero, `adaptive_ai_engine` before).
+./davros --model models/<m>.gguf --prompt "..." \
   --max-tokens 16 --temperature 0.0 --threads 4 [--simd auto] [--classifier auto]
 ```
 CI: `.github/workflows/ci.yml` (release/test/debug/dist × gcc,clang × ubuntu-latest,ubuntu-22.04 +

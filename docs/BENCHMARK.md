@@ -9,16 +9,16 @@ logs, the exact commands and the host's CPU details are in each linked folder.
 Tok/s at 1 / 2 / 3 / 4 threads. ik_llama.cpp runs with `-rtr`; for BitNet it runs the same
 official I2_S GGUF converted to its IQ2_BN format (`llama-quantize --allow-requantize ... iq2_bn`).
 
-| Model | Project Zero | llama.cpp | ik_llama.cpp | bitnet.cpp |
+| Model | davros | llama.cpp | ik_llama.cpp | bitnet.cpp |
 |---|---|---|---|---|
 | SmolLM2-135M F16 | 25.6 / 46.0 / 62.6 / 70.8 | 25.0 / 42.0 / 58.8 / 70.8 | **29.0 / 51.1 / 65.9 / 75.5** | – |
 | SmolLM2-1.7B Q4_K_M | 5.20 / 9.07 / 11.88 / 14.85 | 5.45 / 9.14 / **12.19** / 16.25 | **6.00 / 10.61** / 12.12 / **18.23** | – |
 | BitNet b1.58 2B-4T | 4.11 / 7.42 / 10.55 / 13.32 | – | **6.95 / 12.15 / 16.26 / 19.43** | 4.80 / 8.55 / 11.80 / 14.24 |
-| BitNet, Project Zero `--classifier int4` | 4.54 / 8.38 / 10.60 / 12.34 | – | – | – |
+| BitNet, davros `--classifier int4` | 4.54 / 8.38 / 10.60 / 12.34 | – | – | – |
 
 ![Decode tok/s vs threads, 2026-10-29](../benchmark_results/sweep_h2h_2026-10-29/throughput_vs_threads.png)
 
-DeepSeek-V2-Lite-Chat Q4_K_S, 4 threads, 200 tokens: Project Zero 12.26, llama.cpp 11.48,
+DeepSeek-V2-Lite-Chat Q4_K_S, 4 threads, 200 tokens: davros 12.26, llama.cpp 11.48,
 ik_llama.cpp **14.16**. llama.cpp and ik_llama.cpp run with `-c 1024`: their default is the
 model's full 160K context, whose KV cache does not fit in this machine's 15 GB.
 
@@ -28,7 +28,7 @@ Data and 4-thread screenshots: [sweep](../benchmark_results/sweep_h2h_2026-10-29
 
 ## Intel Xeon @ 2.10 GHz (model 207, AVX-512 BF16), 4 vCPU — 2026-10-23
 
-| Model | Project Zero, 1 / 2 / 3 / 4 threads | Compared with | Difference |
+| Model | davros, 1 / 2 / 3 / 4 threads | Compared with | Difference |
 |---|---|---|---|
 | SmolLM2-135M F16 | 29.4 / 59.0 / 81.2 / 106.3 | llama.cpp: 25.0 / 46.3 / 62.9 / 79.5 | 18–34% faster |
 | SmolLM2-1.7B Q4_K_M | 4.95 / 9.23 / 12.75 / 16.44 | llama.cpp: 5.01 / 9.27 / 13.40 / 17.65 | 0–7% slower |
@@ -48,10 +48,10 @@ Earlier on this machine:
 
 ## Intel Core i5-11300H laptop, 4 cores / 8 threads, 16 GB DDR4 — 2026-06-21
 
-BitNet b1.58 2B-4T: Project Zero runs weights converted from the Hugging Face release; bitnet.cpp
+BitNet b1.58 2B-4T: davros runs weights converted from the Hugging Face release; bitnet.cpp
 runs Microsoft's I2_S GGUF.
 
-| Threads | Project Zero, INT4 output layer | Project Zero, BF16 output layer | bitnet.cpp |
+| Threads | davros, INT4 output layer | davros, BF16 output layer | bitnet.cpp |
 |---|---|---|---|
 | 1 | **16.98** | 11.64 | 2.04 |
 | 2 | **27.99** | 20.23 | 3.76 |
@@ -62,11 +62,11 @@ runs Microsoft's I2_S GGUF.
 | 7 | **32.50** | 21.50 | 6.61 |
 | 8 | **32.03** | 21.28 | 6.04 |
 
-With the INT4 output layer Project Zero is 4.9–8.3× faster than bitnet.cpp; with BF16, 3.3–5.7×.
+With the INT4 output layer davros is 4.9–8.3× faster than bitnet.cpp; with BF16, 3.3–5.7×.
 
-| Project Zero INT4 · 4 threads · 35.79 tok/s | bitnet.cpp · 4 threads · 6.64 tok/s |
+| davros INT4 · 4 threads · 35.79 tok/s | bitnet.cpp · 4 threads · 6.64 tok/s |
 |---|---|
-| ![Project Zero INT4, 4 threads](../benchmark_results/sweep_2026-06-21/screenshots/bitnet_pz_int4_t4.png) | ![bitnet.cpp, 4 threads](../benchmark_results/sweep_2026-06-21/screenshots/bitnet_msft_t4.png) |
+| ![davros INT4, 4 threads](../benchmark_results/sweep_2026-06-21/screenshots/bitnet_pz_int4_t4.png) | ![bitnet.cpp, 4 threads](../benchmark_results/sweep_2026-06-21/screenshots/bitnet_msft_t4.png) |
 
 ![Tok/s vs threads on the i5-11300H](comparison_graph_i5.png)
 
@@ -74,7 +74,7 @@ SmolLM2-135M F16 against llama.cpp:
 
 | Threads | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---|---|---|---|---|---|---|---|
-| Project Zero | **58.00** | **86.03** | 100.44 | 98.28 | **95.93** | 89.63 | 90.57 | 83.32 |
+| davros | **58.00** | **86.03** | 100.44 | 98.28 | **95.93** | 89.63 | 90.57 | 83.32 |
 | llama.cpp | 53.50 | 84.20 | **106.20** | **102.10** | 93.90 | **94.90** | **95.30** | **86.30** |
 
 On 2026-07-24, after a fix to the F16 kernels, the two engines measured within 3% of each other at
@@ -91,13 +91,13 @@ Independent result on OpenBenchmarking.org: [i5-11300H vs llama.cpp](https://ope
 
 | Threads | 1 | 2 | 3 | 4 |
 |---|---|---|---|---|
-| Project Zero (2026-07-16) | **0.86** | **1.62** | **2.31** | **2.74** |
+| davros (2026-07-16) | **0.86** | **1.62** | **2.31** | **2.74** |
 | llama.cpp (2026-07-16) | 0.2 | 0.4 | 0.6 | 0.8 |
 
-Against PrismML's own llama.cpp fork on 2026-07-18, Project Zero was 4.2–4.8× faster at every thread
+Against PrismML's own llama.cpp fork on 2026-07-18, davros was 4.2–4.8× faster at every thread
 count (4 threads: 2.97 vs 0.70 tok/s).
 
-![Project Zero vs PrismML's llama.cpp fork on Ternary-Bonsai-27B](../benchmark_results/sweep3_2026-07-18/comparison_infographic.png)
+![davros vs PrismML's llama.cpp fork on Ternary-Bonsai-27B](../benchmark_results/sweep3_2026-07-18/comparison_infographic.png)
 
 On this VM the same command measured up to 3× apart between sessions, so only results from one
 session are compared with each other ([root cause](reports/RCA_QWEN_TOKS_DROP_2026-07.md)). Data:
@@ -112,7 +112,7 @@ Same file, same chat template, 4 threads.
 
 | Engine | Decode tok/s |
 |---|---|
-| Project Zero | 2.5–2.65 |
+| davros | 2.5–2.65 |
 | llama.cpp | **4.0–4.8** |
 
 llama.cpp is 1.6–1.9× faster. The Q4_K matrix multiply takes about 88% of each token's time and
@@ -137,4 +137,4 @@ Screenshots: [benchmark_results/qwen3_8b_dense_2026-07-31/screenshots/](../bench
 |---|---|---|---|
 | Intel i5-8350U (AVX2), 32 GB DDR4 | Ternary-Bonsai-27B Q2_0 | ~0.1 tok/s | [Reddit](https://old.reddit.com/r/LocalLLaMA/comments/1v3pn1w/built_a_fromscratch_bitnet_inference_engine_in/p0wktod/) |
 
-Add yours in [Discussion #3](https://github.com/shifulegend/project-zero/discussions/3).
+Add yours in a [Codeberg issue](https://codeberg.org/gregburd/davros/issues).

@@ -20,22 +20,22 @@ applyTo: "Makefile,CMakeLists.txt,**/*.cmake,**/*.mk,.github/workflows/**"
 - Context sizing: `--ctx-size`, `--kv-ram-fraction`, `--kv-type f32|i8|i4`, `--kv-offload <dir>`
   (`KVStrategyOptions`; with offload the cap budgets free disk, not RAM).
 - Update checks: `--no-update-check --update-interval --update-channel --update-repo
-  --update-api --check-update`, env `PZ_NO_UPDATE_CHECK`/`DO_NOT_TRACK`, off under `CI`; build
-  default repo `PZ_UPDATE_REPO` (Makefile + CMake).
+  --update-api --check-update`, env `DAVROS_NO_UPDATE_CHECK`/`DO_NOT_TRACK`, off under `CI`; build
+  default repo `DAVROS_UPDATE_REPO` (Makefile + CMake).
 - Phase 30 search: `--mcts N --mcts-expand --mcts-depth --mcts-step-tokens --mcts-c --mcts-temperature
   --mcts-delim --mcts-max`, judge `--prm <gguf> --prm-format --prm-good --prm-bad` (no hardcoded judge).
-- DRAM bandwidth is cached per host (`core/bw_cache`: `$PZ_CACHE_DIR|$XDG_CACHE_HOME/project-zero|~/.cache/project-zero/membw`, 30 days); `--calibrate` or `PZ_BW_REPROBE=1` re-measures.
+- DRAM bandwidth is cached per host (`core/bw_cache`: `$DAVROS_CACHE_DIR|$XDG_CACHE_HOME/davros|~/.cache/davros/membw`, 30 days); `--calibrate` or `DAVROS_BW_REPROBE=1` re-measures.
 - `--chat-template-file <f>` replaces a GGUF's `tokenizer.chat_template` (CLI + `--server`);
   `docs/templates/bitnet-b1.58.jinja` fixes the official BitNet GGUF's broken template.
-- Calibration (`~/.project-zero/calibration.bin`, v3) only overrides the auto SIMD tier when a
+- Calibration (`~/.davros/calibration.bin`, v3) only overrides the auto SIMD tier when a
   forced tier is clearly faster; bump `TN_CALIB_VERSION` whenever selection logic changes.
 - GGUF conventions follow llama.cpp: RoPE layout from the architecture (`--rope-layout` to
   override), BPE pre-tokenizer from `tokenizer.ggml.pre`. `--raw-prompt` skips the chat template
   (plain completion, for benchmarks vs llama-completion); `--perplexity <file>` (+`--ppl-ctx`,
   `--ppl-chunks`) reproduces llama-perplexity for accuracy checks.
 - **Installer + config in sync** (DoD #6): new/renamed/removed flag, env var, default, file location,
-  release asset or dependency → update `pz config` schema, install script, `/v1/config`/web UI and docs
-  in the same commit: a persistable flag gets a `g_schema` entry in `src/config/pz_config.c`
-  (`pz config` / `PZ_<KEY>` / config file), validated again by `parse_args`.
-  Release assets/dependencies → `install.sh` (asset name `project-zero-<v>-<triple>.tar.gz`,
+  release asset or dependency → update `davros config` schema, install script, `/v1/config`/web UI and docs
+  in the same commit: a persistable flag gets a `g_schema` entry in `src/config/davros_config.c`
+  (`davros config` / `DAVROS_<KEY>` / config file), validated again by `parse_args`.
+  Release assets/dependencies → `install.sh` (asset name `davros-<v>-<triple>.tar.gz`,
   `SHA256SUMS`), checked offline by `tools/test_install.sh` (CI job `installer`).

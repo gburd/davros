@@ -1,4 +1,4 @@
-# Changelog Guidance — project-zero
+# Changelog Guidance — davros
 
 > Canonical rules for `CHANGELOG.md` (the user-facing version history). Read before any change a
 > user could notice, and before cutting a release. Last updated: 2026-10-21.
@@ -9,7 +9,7 @@
 > numbers). Where they differ, the choice made for this repo is stated below.
 
 ## 1. Principles
-- **Written for people who run Project Zero, not for developers.** Say what changed for them and
+- **Written for people who run davros, not for developers.** Say what changed for them and
   which flag, API field or UI control it touches. Never paste `git log` output or a list of PRs;
   commits are raw input to review, merge and rewrite (Keep a Changelog: "commit log diffs" are a
   bad practice).
@@ -43,15 +43,15 @@
 ## [Unreleased]
 
 ### Changed
-- **Breaking:** Rename the binary to `pz` ...
+- **Breaking:** Rename the binary to `davros` ...
 
 ## [0.2.0] - 2026-11-01
 
 ### Added
 - Add `--kv-type i4` ...
 
-[Unreleased]: https://github.com/<owner>/project-zero/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/<owner>/project-zero/compare/v0.1.0...v0.2.0
+[Unreleased]: https://github.com/<owner>/davros/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/<owner>/davros/compare/v0.1.0...v0.2.0
 ```
 - Release heading: `## [X.Y.Z] - YYYY-MM-DD` — SemVer without the `v` (tags are `vX.Y.Z`); a
   pulled release keeps its entry with ` [YANKED]` appended plus a one-sentence emphasised notice
@@ -70,8 +70,7 @@
 - **Name the interface**: the flag, env var, API route/field or UI location in backticks. Give the
   default when it matters.
 - **Breaking changes** start with `**Breaking:**` and say what to do:
-  "**Breaking:** Rename the binary to `pz`; scripts calling `adaptive_ai_engine` keep working
-  for one release through an alias". Breaking entries come first in their section. While on 0.x
+  "**Breaking:** Rename the binary to `davros` (was `pz`); update scripts that call `pz`". Breaking entries come first in their section. While on 0.x
   a breaking change bumps MINOR; at ≥ 1.0 it bumps MAJOR.
 - **Deprecations** name the replacement and the release that removes it. A removal in a later
   release gets a `Removed` entry pointing back to the deprecation.
@@ -81,7 +80,7 @@
   exists. Do not describe an unpatched vulnerability before the fixed release is out
   (`SECURITY.md`).
 - **References** (optional here): link the PR or issue in parentheses after the text when one
-  exists — `([#32](https://github.com/<owner>/project-zero/issues/32))`. Most work lands as direct
+  exists — `([#32](https://github.com/<owner>/davros/issues/32))`. Most work lands as direct
   commits, so a reference is not required. No author names (single-maintainer project) and **no AI
   attribution**.
 - Merge related commits into one entry; keep wording consistent with the CLI/API names; detail

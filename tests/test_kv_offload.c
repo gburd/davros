@@ -42,8 +42,8 @@ static void test_file_backed(void) {
     TEST_ASSERT(fb.base == NULL && fb.bytes == 0, "free clears the handle");
 
     TEST_ASSERT(file_backed_free_space(tmp_dir()) > 0, "free space probe");
-    TEST_ASSERT(file_backed_free_space("/nonexistent/pz-dir") < 0, "missing dir -> -1");
-    TEST_ASSERT(file_backed_alloc(&fb, "/nonexistent/pz-dir", 4096) != TN_OK, "missing dir rejected");
+    TEST_ASSERT(file_backed_free_space("/nonexistent/davros-dir") < 0, "missing dir -> -1");
+    TEST_ASSERT(file_backed_alloc(&fb, "/nonexistent/davros-dir", 4096) != TN_OK, "missing dir rejected");
     TEST_ASSERT(file_backed_alloc(&fb, tmp_dir(), 0) != TN_OK, "zero size rejected");
 }
 

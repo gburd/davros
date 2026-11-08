@@ -4,7 +4,7 @@ plot_benchmark.py — Generate comparison graphs from benchmark results.
 
 Outputs:
   benchmark_results/comparison_graph.png  — tok/s vs threads, 3 series
-  benchmark_results/speedup_graph.png     — PZ speedup over MSFT
+  benchmark_results/speedup_graph.png     — DAVROS speedup over MSFT
   benchmark_results/bar_comparison.png    — bar chart at peak threads
 """
 
@@ -18,13 +18,13 @@ import numpy as np
 # ── Measured data (i5-11300H, AVX-512 VNNI, 2026-06-21) ──────────────────────
 threads   = [1, 2, 3, 4, 5, 6, 7, 8]
 
-pz_bf16   = [12.17, 23.27, 23.94, 25.12, 24.95, 25.00, 28.11, 22.16]
-pz_int4   = [20.15, 32.80, 39.89, 42.76, 37.57, 42.83, 35.05, 32.71]
+davros_bf16   = [12.17, 23.27, 23.94, 25.12, 24.95, 25.00, 28.11, 22.16]
+davros_int4   = [20.15, 32.80, 39.89, 42.76, 37.57, 42.83, 35.05, 32.71]
 msft      = [ 2.11,  3.83,  5.31,  6.73,  5.32,  6.29,  6.60,  6.10]
 
 # Peak values
-pk_bf16 = max(pz_bf16)
-pk_int4 = max(pz_int4)
+pk_bf16 = max(davros_bf16)
+pk_int4 = max(davros_int4)
 pk_msft = max(msft)
 
 # Colours
@@ -53,8 +53,8 @@ def apply_dark(ax, fig):
 fig, ax = plt.subplots(figsize=(10, 6))
 apply_dark(ax, fig)
 
-ax.plot(threads, pz_int4, 'o-', color=C_INT4, lw=2.5, ms=7, label='Project Zero INT4')
-ax.plot(threads, pz_bf16, 's-', color=C_BF16, lw=2.5, ms=7, label='Project Zero BF16')
+ax.plot(threads, davros_int4, 'o-', color=C_INT4, lw=2.5, ms=7, label='davros INT4')
+ax.plot(threads, davros_bf16, 's-', color=C_BF16, lw=2.5, ms=7, label='davros BF16')
 ax.plot(threads, msft,    '^-', color=C_MSFT, lw=2.5, ms=7, label='Microsoft bitnet.cpp (i2_s)')
 
 ax.set_xlabel('Threads', fontsize=13)
@@ -66,11 +66,11 @@ ax.legend(facecolor='#1A1A25', edgecolor=GRID, labelcolor=FG, fontsize=11)
 
 # Annotate peaks
 ax.annotate(f'{pk_int4:.1f} tok/s',
-            xy=(pz_int4.index(pk_int4)+1, pk_int4),
+            xy=(davros_int4.index(pk_int4)+1, pk_int4),
             xytext=(5, 8), textcoords='offset points',
             color=C_INT4, fontsize=10, fontweight='bold')
 ax.annotate(f'{pk_bf16:.2f} tok/s',
-            xy=(pz_bf16.index(pk_bf16)+1, pk_bf16),
+            xy=(davros_bf16.index(pk_bf16)+1, pk_bf16),
             xytext=(5, -18), textcoords='offset points',
             color=C_BF16, fontsize=10, fontweight='bold')
 ax.annotate(f'{pk_msft:.2f} tok/s',
@@ -87,19 +87,19 @@ print(f'Saved: {out}')
 
 
 # ── Graph 2: Speedup ratio ────────────────────────────────────────────────────
-speedup_bf16 = [b/m for b, m in zip(pz_bf16, msft)]
-speedup_int4 = [i/m for i, m in zip(pz_int4, msft)]
+speedup_bf16 = [b/m for b, m in zip(davros_bf16, msft)]
+speedup_int4 = [i/m for i, m in zip(davros_int4, msft)]
 
 fig, ax = plt.subplots(figsize=(10, 5))
 apply_dark(ax, fig)
 
-ax.plot(threads, speedup_int4, 'o-', color=C_INT4, lw=2.5, ms=7, label='PZ INT4 vs MSFT')
-ax.plot(threads, speedup_bf16, 's-', color=C_BF16, lw=2.5, ms=7, label='PZ BF16 vs MSFT')
+ax.plot(threads, speedup_int4, 'o-', color=C_INT4, lw=2.5, ms=7, label='DAVROS INT4 vs MSFT')
+ax.plot(threads, speedup_bf16, 's-', color=C_BF16, lw=2.5, ms=7, label='DAVROS BF16 vs MSFT')
 ax.axhline(1.0, color=C_MSFT, lw=1.5, linestyle='--', label='Microsoft baseline (1×)')
 
 ax.set_xlabel('Threads', fontsize=13)
 ax.set_ylabel('Speedup (×)', fontsize=13)
-ax.set_title('Project Zero Speedup over Microsoft bitnet.cpp\n'
+ax.set_title('davros Speedup over Microsoft bitnet.cpp\n'
              'i5-11300H · Same model (BitNet b1.58-2B-4T) · Same prompt · 40 tokens', fontsize=13)
 ax.set_xticks(threads)
 ax.legend(facecolor='#1A1A25', edgecolor=GRID, labelcolor=FG, fontsize=11)
@@ -119,11 +119,11 @@ print(f'Saved: {out}')
 # ── Graph 3: Bar chart at best thread count ───────────────────────────────────
 # Use t=4 (physical core count) for a clean, fair comparison
 t4_idx = threads.index(4)
-t_best_pz_int4 = pz_int4.index(pk_int4) + 1
-labels   = ['PZ INT4\n(best)', 'PZ BF16\n(best)', 'MSFT\nbitnet.cpp']
+t_best_pz_int4 = davros_int4.index(pk_int4) + 1
+labels   = ['DAVROS INT4\n(best)', 'DAVROS BF16\n(best)', 'MSFT\nbitnet.cpp']
 values   = [pk_int4,  pk_bf16,  pk_msft]
 colours  = [C_INT4, C_BF16, C_MSFT]
-t_labels = [f't={t_best_pz_int4}', f't={pz_bf16.index(pk_bf16)+1}', f't={msft.index(pk_msft)+1}']
+t_labels = [f't={t_best_pz_int4}', f't={davros_bf16.index(pk_bf16)+1}', f't={msft.index(pk_msft)+1}']
 
 fig, ax = plt.subplots(figsize=(8, 5))
 apply_dark(ax, fig)
@@ -135,7 +135,7 @@ for bar, val, tlabel in zip(bars, values, t_labels):
             ha='center', va='bottom', color=FG, fontsize=11, fontweight='bold')
 
 ax.set_ylabel('Tokens / second', fontsize=13)
-ax.set_title('Peak Throughput — Project Zero vs Microsoft bitnet.cpp\n'
+ax.set_title('Peak Throughput — davros vs Microsoft bitnet.cpp\n'
              'BitNet b1.58-2B-4T · i5-11300H @ 3.10 GHz · AVX-512 VNNI', fontsize=13)
 ax.set_ylim(0, pk_int4 * 1.25)
 
@@ -155,8 +155,8 @@ print(f'Saved: {out}')
 
 print('\nAll graphs generated successfully.')
 print(f'\nKey results (i5-11300H, 2026-06-21):')
-print(f'  PZ INT4 peak  : {pk_int4:.2f} tok/s')
-print(f'  PZ BF16 peak  : {pk_bf16:.2f} tok/s')
+print(f'  DAVROS INT4 peak  : {pk_int4:.2f} tok/s')
+print(f'  DAVROS BF16 peak  : {pk_bf16:.2f} tok/s')
 print(f'  MSFT peak     : {pk_msft:.2f} tok/s')
-print(f'  PZ INT4 / MSFT: {pk_int4/pk_msft:.2f}×')
-print(f'  PZ BF16 / MSFT: {pk_bf16/pk_msft:.2f}×')
+print(f'  DAVROS INT4 / MSFT: {pk_int4/pk_msft:.2f}×')
+print(f'  DAVROS BF16 / MSFT: {pk_bf16/pk_msft:.2f}×')

@@ -1,4 +1,4 @@
-# GitHub Copilot — project-zero (repo-wide instructions)
+# GitHub Copilot — davros (repo-wide instructions)
 
 **Read the canonical docs first, every session** (source of truth lives in `docs/ai/**`, not here):
 `docs/ai/project-overview.md`, `docs/ai/engineering-rules.md`, `docs/ai/mistakes.md`,
@@ -23,7 +23,7 @@ OpenAI-compatible HTTP API. Build: `Makefile` (primary) + `CMakeLists.txt`. See 
 - Definition of done: `make release/test/debug` green for **gcc and clang**, golden output
   correct, no kernel perf regression (A/B), docs+adapters synced, user-facing changes logged
   under `[Unreleased]` in `CHANGELOG.md` per `docs/ai/changelog-guidance.md`, installer +
-  `pz config` schema updated for any new/changed setting (DoD #6), small commit checkpoints.
+  `davros config` schema updated for any new/changed setting (DoD #6), small commit checkpoints.
 - Public repo: never commit secrets. Keep ASan/UBSan green.
 - Published releases are immutable — fixes ship as a new version; old notes only gain a dated
   notice. See `docs/RELEASING.md` § Maintaining published releases.

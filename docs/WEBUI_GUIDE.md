@@ -10,7 +10,7 @@ section](../README.md#ui-ux); for the design-QA writeup, see
 ### Starting it
 
 ```bash
-./pz --model models/smollm2.gguf --server --port 8080
+./davros --model models/smollm2.gguf --server --port 8080
 # open http://127.0.0.1:8080/ in a browser
 ```
 
@@ -51,12 +51,12 @@ after a change).
   Your changes are remembered in this browser; the badge on **Settings** counts how many differ
   from the server defaults, and **Reset to server defaults** discards them.
   - *Server defaults* (Phase 40.3): which server values are not at their built-in default and
-    where each comes from — the `pz config` file, a `PZ_*` environment variable or a command-line
+    where each comes from — the `davros config` file, a `DAVROS_*` environment variable or a command-line
     flag. **Save N as server defaults** writes the settings you changed here to the server's config
-    file (the same file `pz config set` writes), and **Save title** sets the web UI title and
+    file (the same file `davros config set` writes), and **Save title** sets the web UI title and
     wordmark. Saved values apply when the server restarts; a flag or environment variable given at
     startup still wins, and the message says so. The server can turn this off with
-    `--no-config-write` (or `pz config set no-config-write true`).
+    `--no-config-write` (or `davros config set no-config-write true`).
 - **New chat** — clears the conversation (the full history is otherwise sent with every turn,
   so the model remembers earlier messages).
 - **Watermark** — paste text to check whether it carries this server's watermark (z-score
@@ -72,8 +72,8 @@ after a change).
   server with both `--vision <path>` and `--proj <path>`.
 - **Model info panel** — shows the loaded model file, layer count, width and context size, plus
   vision/MoE tags (from `GET /v1/config`'s `model` object, same data as `GET /v1/models`).
-- **Branding** — the top-bar name comes from `--ui-title` (default `project-zero`). It is shown
-  as the block wordmark from the terminal banner (`PROJECT ZERO` in `#` glyphs, accent green on a
+- **Branding** — the top-bar name comes from `--ui-title` (default `davros`). It is shown
+  as the block wordmark from the terminal banner (`DAVROS` in `#` glyphs, accent green on a
   transparent background, no `>_` prefix) in the top bar and, large, on the empty chat screen. The
   server renders it from the title with the same font as the CLI (`GET /v1/config` →
   `ui.logo_ascii`); `--ui-logo text`, or a title with letters the font doesn't have, shows the
@@ -82,7 +82,7 @@ after a change).
 ### Enabling image upload
 
 ```bash
-./pz --model models/<vision-model>.gguf \
+./davros --model models/<vision-model>.gguf \
     --vision models/<vision-tower>.gguf --proj models/<projector>.gguf \
     --server --port 8080
 ```
@@ -95,11 +95,11 @@ the web UI only ever offers controls the running server can actually serve.
 ### Starting it
 
 ```bash
-./pz --model models/smollm2.gguf
+./davros --model models/smollm2.gguf
 ```
 
 With no `--prompt`, this drops into the interactive REPL. In a terminal you'll see,
-in order: the animated "PROJECT ZERO" ASCII banner (bottom-up reveal + a brief shimmer), the
+in order: the animated "DAVROS" ASCII banner (bottom-up reveal + a brief shimmer), the
 hardware profile table, then the `> ` prompt.
 
 ### What's on screen while generating
@@ -141,7 +141,7 @@ the CLI.
 | `POST /v1/chat/completions/cancel` | Cancel the in-flight generation |
 | `GET /v1/models` | Model metadata (file name, context length, layers, dims, vision/MoE flags) |
 | `GET /v1/config` | Server generation defaults, valid ranges, feature flags, UI title; `config` = where each default comes from (`sources`: default/file/env/cli), the config file `path` and whether the UI may save (`writable`) |
-| `POST /v1/config/defaults` | `{key, value}` or `{key, unset: true}` → save one default (a `/v1/config` defaults name, or `ui_title`) to the `pz config` file for the next start. Needs `Content-Type: application/json` from the server's own origin (or a CORS-allowed one); off with `--no-config-write` |
+| `POST /v1/config/defaults` | `{key, value}` or `{key, unset: true}` → save one default (a `/v1/config` defaults name, or `ui_title`) to the `davros config` file for the next start. Needs `Content-Type: application/json` from the server's own origin (or a CORS-allowed one); off with `--no-config-write` |
 | `GET /v1/prompt_cache`, `POST /v1/prompt_cache/clear` | Prompt-cache snapshot stats / drop all snapshots |
 | `POST /v1/watermark/detect` | `{text, key?, gamma?, z_threshold?}` → watermark z-score |
 | `GET /health` | Liveness check (JSON) |
@@ -168,7 +168,7 @@ batch) and saves both values for the next start. Requests that need the whole en
 `best_of`, tree search) wait for the others and run alone. When every slot is busy a request gets
 `429 Too Many Requests`; start the server with `--queue-size N` (and optionally
 `--queue-timeout S`) to let up to N requests wait their turn instead (the web UI shows the queue
-position). `/metrics` reports `project_zero_generation_slots`, `_slots_busy`, `queue_waiting` and
+position). `/metrics` reports `davros_generation_slots`, `_slots_busy`, `queue_waiting` and
 `parallel_kv_tokens`. A server started with `--remote-layers` (Phase 28) shows a
 `dist N nodes` tag in the header; hover it for each node's layer range. `--kv-offload <dir>` (Phase 31)
 shows a `KV on disk` tag.
@@ -179,6 +179,6 @@ newer release exists (dismissed per version). Settings → Updates shows the sta
 interval/channel/repo, a **Check now** button and a banner toggle. Nothing is ever downloaded or
 installed — verify the release's `SHA256SUMS`. Operators control it with `--no-update-check`,
 `--update-interval <h>`, `--update-channel auto|stable|prerelease`, `--update-repo owner/name`,
-`--update-api <url>` or `PZ_NO_UPDATE_CHECK=1`; it is always off when `CI` is set.
-`pz --check-update` checks once from the shell (exit 3 = update available). Either way, other routes (static assets, `/metrics`, `/docs`, `/health` are never blocked by an in-flight
+`--update-api <url>` or `DAVROS_NO_UPDATE_CHECK=1`; it is always off when `CI` is set.
+`davros --check-update` checks once from the shell (exit 3 = update available). Either way, other routes (static assets, `/metrics`, `/docs`, `/health` are never blocked by an in-flight
 generation).

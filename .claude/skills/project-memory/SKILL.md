@@ -1,6 +1,6 @@
 ---
 name: project-memory
-description: Maintain project-zero's durable memory and keep all cross-tool instruction files synchronized. Use whenever a durable lesson, new convention, decision, mistake, or architecture/workflow change occurs (proactively, without being asked) to update docs/ai/** and the Claude/Copilot/Antigravity adapters.
+description: Maintain davros's durable memory and keep all cross-tool instruction files synchronized. Use whenever a durable lesson, new convention, decision, mistake, or architecture/workflow change occurs (proactively, without being asked) to update docs/ai/** and the Claude/Copilot/Antigravity adapters.
 ---
 
 # Project Memory Maintenance

@@ -4,7 +4,7 @@
 #include <stddef.h> /* size_t */
 
 /*
- * Phase 22.5 — animated ASCII-art startup banner ("PROJECT ZERO"), the kind
+ * Phase 22.5 — animated ASCII-art startup banner ("DAVROS"), the kind
  * of splash seen in Claude Code and other modern CLI tools. Shown for every
  * invocation, TTY or not (branding must never depend on the CLI's invocation
  * path) — animated only in a real terminal; piped/redirected output gets the
@@ -13,7 +13,7 @@
 
 /* Pure formatter — no TTY/stream dependency, fully unit-testable. Renders
  * the plain (non-animated, no-ANSI) static banner block: the composed glyph
- * rows for "PROJECT ZERO", each row as '#'/' ' characters (matches
+ * rows for "DAVROS", each row as '#'/' ' characters (matches
  * print_glyph_row's non-color rendering) with a single trailing '\n' per
  * row and no leading/trailing blank lines. Writes into buf (caller-provided,
  * at least TN_BANNER_PLAIN_BUF_CAP bytes) and returns the number of bytes

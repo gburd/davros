@@ -9,7 +9,7 @@
 
 ## Overview
 
-Phase 15 gives Project Zero **persistent memory**.  Without it, every
+Phase 15 gives davros **persistent memory**.  Without it, every
 conversation starts with a blank slate — the model forgets everything the
 moment the process exits.  RAG solves this by storing text snippets as
 numerical embedding vectors in a compact binary file.  On every new prompt,
@@ -107,11 +107,11 @@ warnings remain (unrelated to Phase 15).
 **Engine smoke test**:
 
 ```
-$ ./pz --model /tmp/test_tiny_model.bin \
+$ ./davros --model /tmp/test_tiny_model.bin \
     --tokenizer /tmp/test_tiny_tokenizer.bin \
     --memory-db /tmp/test_memory.vrdb \
     --prompt "hello" --max-tokens 3
-Project Zero Engine (Phase 15 — RAG Memory)
+davros Engine (Phase 15 — RAG Memory)
 SIMD Backend: AVX-512
 [RAG] Memory enabled — 0 entries in '/tmp/test_memory.vrdb'
 ```
@@ -210,10 +210,10 @@ Key design decisions made at this stage:
 ### Enable memory
 
 ```bash
-./pz \
+./davros \
     --model bitnet.bin \
     --tokenizer tokenizer.bin \
-    --memory-db ~/.project_zero_memory.vrdb
+    --memory-db ~/.davros_memory.vrdb
 ```
 
 The `.vrdb` file is created automatically if it does not exist.

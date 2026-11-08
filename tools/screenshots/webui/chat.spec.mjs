@@ -1,12 +1,12 @@
 // Phase 22.4 — captures reference screenshots of the web chat UI for design
 // QA (graded against docs/design/ui-ux-principles.md).
 //
-// Requires: a running project-zero server (--server --web-ui on) and the
+// Requires: a running davros server (--server --web-ui on) and the
 // `playwright` package (pre-installed globally in this environment at
 // /opt/node22/lib/node_modules/playwright; add it as a devDependency of
 // webui/ if running elsewhere).
 //
-// Usage: PZ_PORT=8080 node tools/screenshots/webui/chat.spec.mjs [outDir]
+// Usage: DAVROS_PORT=8080 node tools/screenshots/webui/chat.spec.mjs [outDir]
 //
 // This is a standalone script, not part of `make test`/`make release`/CI —
 // screenshot capture is opt-in tooling (see `make screenshots`), matching
@@ -26,7 +26,7 @@ try {
   ({ chromium } = require('/opt/node22/lib/node_modules/playwright'));
 }
 
-const port = process.env.PZ_PORT || '8080';
+const port = process.env.DAVROS_PORT || '8080';
 const outDir = process.argv[2] || 'docs/design/screenshots';
 mkdirSync(outDir, { recursive: true });
 

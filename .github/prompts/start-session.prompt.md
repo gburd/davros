@@ -1,6 +1,6 @@
 ---
 mode: agent
-description: Start a project-zero session by loading canonical memory and summarizing context.
+description: Start a davros session by loading canonical memory and summarizing context.
 ---
 Run the session-start routine in `docs/ai/session-start-checklist.md`:
 1. Read `.github/copilot-instructions.md` + relevant `.github/instructions/*.instructions.md`.

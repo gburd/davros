@@ -4,7 +4,7 @@
 #include "api/config_endpoint.h"
 #include "api/cors.h"
 #include "api/json_fields.h"
-#include "config/pz_config.h"
+#include "config/davros_config.h"
 #include "transformer/gen_params.h"
 
 #include <pthread.h>
@@ -40,13 +40,13 @@ static const char *config_key_for(const char *json) {
 }
 
 static int writable(const ApiContext *ctx) {
-    return ctx && ctx->server_config.allow_config_write && pz_config_active_path() != NULL;
+    return ctx && ctx->server_config.allow_config_write && davros_config_active_path() != NULL;
 }
 
 void api_config_sources_json(JsonBuf *jb, const ApiContext *ctx) {
     jb_key(jb, "config"); jb_raw(jb, "{");
-    jb_key(jb, "path"); jb_str(jb, pz_config_active_path());
-    jb_raw(jb, ","); jb_key(jb, "file_used"); jb_bool(jb, pz_config_active_file_used());
+    jb_key(jb, "path"); jb_str(jb, davros_config_active_path());
+    jb_raw(jb, ","); jb_key(jb, "file_used"); jb_bool(jb, davros_config_active_file_used());
     jb_raw(jb, ","); jb_key(jb, "writable"); jb_bool(jb, writable(ctx));
     jb_raw(jb, ","); jb_key(jb, "keys"); jb_raw(jb, "{");
     for (int i = 0; i < N_MAP; i++) {
@@ -56,7 +56,7 @@ void api_config_sources_json(JsonBuf *jb, const ApiContext *ctx) {
     jb_raw(jb, "},"); jb_key(jb, "sources"); jb_raw(jb, "{");
     for (int i = 0; i < N_MAP; i++) {
         if (i) jb_raw(jb, ",");
-        jb_key(jb, g_map[i].json); jb_str(jb, pz_config_active_source(g_map[i].key));
+        jb_key(jb, g_map[i].json); jb_str(jb, davros_config_active_source(g_map[i].key));
     }
     jb_raw(jb, "}}");
 }
@@ -98,7 +98,7 @@ char *api_config_save(const ApiContext *ctx, const char *json_body, int *status)
     if (!writable(ctx))
         return error_body(ctx && !ctx->server_config.allow_config_write
                               ? "Saving defaults is disabled (--no-config-write)"
-                              : "No config file location (set PZ_CONFIG or HOME)", 403, status);
+                              : "No config file location (set DAVROS_CONFIG or HOME)", 403, status);
     char *name = json_field_string(json_body, "key");
     const char *key = config_key_for(name);
     if (!key) {
@@ -134,32 +134,32 @@ char *api_config_save(const ApiContext *ctx, const char *json_body, int *status)
 
     char err[256] = "";
     int rc = 0;
-    const char *path = pz_config_active_path();
-    PzConfig c;
+    const char *path = davros_config_active_path();
+    DavrosConfig c;
     pthread_mutex_lock(&g_save_lock);
-    if (pz_config_init(&c) != 0 || pz_config_load(&c, path, NULL) < 0) {
+    if (davros_config_init(&c) != 0 || davros_config_load(&c, path, NULL) < 0) {
         snprintf(err, sizeof(err), "cannot read %s", path);
         rc = 500;
     } else if (unset || (n_items == 0 && !scalar)) {
-        pz_config_unset(&c, key);
+        davros_config_unset(&c, key);
     } else if (scalar) {
-        if (pz_config_set(&c, key, scalar, err, sizeof(err)) != 0) rc = 400;
+        if (davros_config_set(&c, key, scalar, err, sizeof(err)) != 0) rc = 400;
     } else {
-        pz_config_unset(&c, key);
+        davros_config_unset(&c, key);
         for (int i = 0; i < n_items && !rc; i++)
-            if (pz_config_add(&c, key, items[i], err, sizeof(err)) != 0) rc = 400;
+            if (davros_config_add(&c, key, items[i], err, sizeof(err)) != 0) rc = 400;
     }
-    if (!rc && pz_config_save(&c, path) != 0) {
+    if (!rc && davros_config_save(&c, path) != 0) {
         snprintf(err, sizeof(err), "cannot write %s", path);
         rc = 500;
     }
     pthread_mutex_unlock(&g_save_lock);
-    pz_config_free(&c);
+    davros_config_free(&c);
     free(scalar);
     for (int i = 0; i < n_items; i++) free(items[i]);
     if (rc) { free(name); return error_body(err, rc, status); }
 
-    const char *src = pz_config_active_source(key);
+    const char *src = davros_config_active_source(key);
     int overridden = strcmp(src, "cli") == 0 || strcmp(src, "env") == 0;
     JsonBuf jb;
     jb_init(&jb);
@@ -170,7 +170,7 @@ char *api_config_save(const ApiContext *ctx, const char *json_body, int *status)
     jb_raw(&jb, ","); jb_key(&jb, "path"); jb_str(&jb, path);
     jb_raw(&jb, ","); jb_key(&jb, "applies"); jb_str(&jb, "restart");
     jb_raw(&jb, ","); jb_key(&jb, "overridden_by"); jb_str(&jb, overridden ? src : NULL);
-    jb_raw(&jb, ","); jb_key(&jb, "file_used"); jb_bool(&jb, pz_config_active_file_used());
+    jb_raw(&jb, ","); jb_key(&jb, "file_used"); jb_bool(&jb, davros_config_active_file_used());
     jb_raw(&jb, "}");
     free(name);
     *status = 200;

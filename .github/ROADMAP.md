@@ -1,4 +1,6 @@
-# Project Zero — Roadmap
+# davros — Roadmap
+
+> **davros fork (2026-11-08):** this file predates the fork of Project Zero as davros and keeps the old names (`pz`, `PZ_*`, `project-zero`). Today they are `davros`, `DAVROS_*` and `davros`.
 
 This document tracks all implementation phases against the original master plan in [`IMPLEMENTATION_PLAN.md`](../docs/architecture/IMPLEMENTATION_PLAN.md). The full architectural vision is in [`CPU_LLM_TERNARY_ENGINE.md`](../docs/architecture/CPU_LLM_TERNARY_ENGINE.md).
 

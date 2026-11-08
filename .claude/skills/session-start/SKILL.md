@@ -1,6 +1,6 @@
 ---
 name: session-start
-description: Run the mandatory project-zero session-start routine — read tool entrypoint + canonical docs/ai memory (overview, engineering-rules, mistakes, decision-log), then summarize rules, recent mistakes/decisions, open risks, and assumptions before planning or coding. Use at the very start of any work session.
+description: Run the mandatory davros session-start routine — read tool entrypoint + canonical docs/ai memory (overview, engineering-rules, mistakes, decision-log), then summarize rules, recent mistakes/decisions, open risks, and assumptions before planning or coding. Use at the very start of any work session.
 ---
 
 # Session Start

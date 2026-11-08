@@ -1,7 +1,7 @@
 // Settings → Tree search (Phase 30, 2026-10-19): controls rendered from
 // /v1/config (defaults.mcts, limits.mcts_*, features.mcts / features.prm).
 //
-// Usage: PZ_PORT=8099 node tools/screenshots/webui/mcts.spec.mjs [outDir]
+// Usage: DAVROS_PORT=8099 node tools/screenshots/webui/mcts.spec.mjs [outDir]
 
 import { createRequire } from 'module';
 import { mkdirSync } from 'fs';
@@ -14,7 +14,7 @@ try {
   ({ chromium } = require('/opt/node22/lib/node_modules/playwright'));
 }
 
-const port = process.env.PZ_PORT || '8080';
+const port = process.env.DAVROS_PORT || '8080';
 const outDir = process.argv[2] || 'docs/design/screenshots';
 mkdirSync(outDir, { recursive: true });
 

@@ -1,7 +1,21 @@
-# Change Trace — project-zero
+# Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-10-22.
+> Update after each meaningful sub-step. Last updated: 2026-11-08. Entries before 2026-11-08 use
+> the Project Zero names.
+
+### 2026-11-08 — Rename Project Zero → davros (fork)
+- Files: `src/config/pz_config.c` → `davros_config.c` (+ header, test), wordmark
+  `docs/design/brand/davros-wordmark.txt`; deleted `cli/program_name.{c,h}`,
+  `tests/test_program_name.c`, the green wordmark PNG, CODEOWNERS, FUNDING.yml. ~190 tracked text
+  files rewritten (identifiers, env vars, paths, metrics, prose); webui bundle regenerated.
+- Update/installer default to Codeberg (`UPDATE_DEFAULT_API_BASE`, `DAVROS_INSTALL_WEB`);
+  `release_links` Forgejo layout + tests.
+- Verified (werk, Xeon 8375C, gcc 14.4 + clang 21.1): `make release/test/debug` both compilers,
+  `make test-tsan` (under `setarch -R`), `make dist` (no dynamic libstdc++/libgcc), CMake build +
+  ctest 91/91, `tools/test_install.sh` 12/12, golden "Paris", `golden_regression.sh` 26/26,
+  `e2e_parallel`/`e2e_api_concurrency`/`e2e_json_mode`/`e2e_prompt_cache` pass. No tok/s A/B:
+  the host was at load 60–180 from other jobs; the rename touches no kernel.
 
 ### 2026-10-22 — Parallel serving: `--parallel N` (Phase 23 stage 2b, step 2)
 - New `api/batch_scheduler.{h,c}`; `transformer_forward_multi_ex` (logits row mask) +
@@ -1511,7 +1525,7 @@
   lights up the best tier on the host; `simd_dispatch.c` is compiled at the baseline with
   `-DTN_FORCE_DISPATCH_ALL` (new guard, no SIMD codegen there) so all branches are present;
   static `-static-libstdc++ -static-libgcc` leaves only libc/libm deps. Added a `--version`/`-v`
-  flag (works without `--model`) and a `-DPZ_VERSION` build stamp (banner no longer hardcodes
+  flag (works without `--model`) and a `-DDAVROS_VERSION` build stamp (banner no longer hardcodes
   "Phase 16"). CMake gains an off-by-default `PZ_DIST` option mirroring the Makefile.
 - Why: user asked for a prebuilt x86-64 binary on a GitHub Release, tested thoroughly; the
   existing `-march=native` release is not distributable on varied CPUs.

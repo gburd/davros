@@ -1,6 +1,6 @@
-# Releasing project-zero — Prebuilt x86-64 Linux Binary
+# Releasing davros — Prebuilt x86-64 Linux Binary
 
-How a portable, prebuilt `pz` binary is built, verified, and
+How a portable, prebuilt `davros` binary is built, verified, and
 published as a GitHub Release. The release pipeline lives in
 [`.github/workflows/release.yml`](../.github/workflows/release.yml); the build
 is driven by the Makefile `dist` target.
@@ -10,16 +10,16 @@ is driven by the Makefile `dist` target.
 ```bash
 # 1. Pick the version (SemVer, see below) and move the notes in CHANGELOG.md:
 #    "## [Unreleased]"  ->  keep an empty "## [Unreleased]" on top, then
-#    "## [0.2.0] - 2026-11-01" with the entries that were under Unreleased,
+#    "## [0.3.0] - 2026-11-01" with the entries that were under Unreleased,
 #    and update the link references at the bottom:
-#      [Unreleased]: https://github.com/<owner>/project-zero/compare/v0.2.0...HEAD
-#      [0.2.0]: https://github.com/<owner>/project-zero/compare/v0.1.0...v0.2.0
+#      [Unreleased]: https://codeberg.org/gregburd/davros/compare/v0.3.0...HEAD
+#      [0.3.0]: https://codeberg.org/gregburd/davros/compare/v0.2.0...v0.3.0
 python3 tools/changelog.py check            # format lint (also runs in CI)
-python3 tools/changelog.py notes v0.2.0     # preview the GitHub release notes
-git commit -am "Release v0.2.0"
+python3 tools/changelog.py notes v0.3.0     # preview the release notes
+git commit -am "Release v0.3.0"
 # 2. Tag that commit on the default branch and push the tag:
-git tag -a v0.2.0 -m "Project Zero v0.2.0"
-git push origin v0.2.0   # tag push triggers .github/workflows/release.yml
+git tag -a v0.3.0 -m "davros v0.3.0"
+git push origin v0.3.0   # tag push triggers .github/workflows/release.yml
 ```
 
 The workflow then: refuses the tag if `CHANGELOG.md` has no section for it, runs the full test suite (gcc + clang), builds the portable
@@ -36,7 +36,7 @@ runs on a `v*` tag push.
 - **Versions** follow [Semantic Versioning 2.0](https://semver.org/): `MAJOR.MINOR.PATCH`, tags
   `vX.Y.Z`. While on 0.x, a breaking change bumps MINOR (e.g. the Phase 39 rename → 0.2.0) and
   releases are published as prereleases. The binary embeds `git describe --tags`
-  (`pz --version` → `Project Zero v0.2.0`, or `v0.2.0-5-gabc1234` between releases), and the
+  (`davros --version` → `davros v0.2.0`, or `v0.2.0-5-gabc1234` between releases), and the
   update notifier compares it with the latest GitHub release.
 - **`CHANGELOG.md`** (repo root) follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/):
   newest first, one `## [Unreleased]` section on top, sections in the order `Changed / Deprecated /
@@ -53,8 +53,8 @@ runs on a `v*` tag push.
 
 | Asset | Contents |
 |-------|----------|
-| `project-zero-<version>-x86_64-unknown-linux-gnu.tar.gz` | unpacks to `project-zero-<version>-x86_64-unknown-linux-gnu/`: `pz` + `LICENSE` + `README.md` + `CHANGELOG.md` (+ the `adaptive_ai_engine → pz` alias symlink, first release after the rename only) |
-| `install.sh` | the installer (Phase 40.4): picks the asset for the machine, verifies it against `SHA256SUMS`, installs `pz` to `~/.local/bin` |
+| `davros-<version>-x86_64-unknown-linux-gnu.tar.gz` | unpacks to `davros-<version>-x86_64-unknown-linux-gnu/`: `davros` + `LICENSE` + `README.md` + `CHANGELOG.md` |
+| `install.sh` | the installer (Phase 40.4): picks the asset for the machine, verifies it against `SHA256SUMS`, installs `davros` to `~/.local/bin` |
 | `SHA256SUMS` | checksums of the tarball and `install.sh` (`sha256sum -c --ignore-missing SHA256SUMS` to verify what you downloaded) |
 
 `install.sh` finds the newest release through the release list (every release so far is a
@@ -65,10 +65,11 @@ commit** (engineering-rules DoD #6).
 **Naming (Phase 39, 2026-10-21):** `<project>-<version>-<target triple>` — the convention ripgrep
 and the Rust/LLVM toolchains use. The version drops the tag's leading `v`; the triple says arch,
 vendor and libc (`-gnu`: glibc, with libstdc++/libgcc linked statically), so future aarch64, musl
-or macOS builds get their own names without breaking download scripts. Releases up to the rename
-were named `adaptive_ai_engine-<version>-x86_64-linux.tar.gz`. **Release notes of the first
-release after the rename must call out the new binary and asset names**; remove the alias symlink
-(Makefile `LEGACY_TARGET`, release.yml `ln -s`) in the release after that.
+or macOS builds get their own names without breaking download scripts. Before the fork, Project
+Zero 0.1.0 shipped `adaptive_ai_engine-<version>-x86_64-linux.tar.gz` and 0.2.0 shipped
+`project-zero-<version>-x86_64-unknown-linux-gnu.tar.gz` (binary `pz`). **The notes of the first
+davros release must call out the new project, binary, asset, config-path and `DAVROS_*`
+environment names.**
 
 ## The portable build (`make dist`)
 
@@ -77,7 +78,7 @@ AVX-512-VNNI CI runner it would bake in AVX-512 and `SIGILL` on older CPUs. The
 distribution build is therefore separate:
 
 ```bash
-make dist CC=gcc      # -> ./pz (portable)
+make dist CC=gcc      # -> ./davros (portable)
 ```
 
 Design — **per-TU multiversioning** (leverages the existing `simd_dispatch`):
@@ -96,7 +97,7 @@ Design — **per-TU multiversioning** (leverages the existing `simd_dispatch`):
   `libc` / `libm` (verify with `ldd`). Built on `ubuntu-22.04` (glibc 2.35);
   runs on glibc ≥ 2.35.
 
-CMake parity: `cmake -DPZ_DIST=ON` produces the same portable binary (the
+CMake parity: `cmake -DDAVROS_DIST=ON` produces the same portable binary (the
 Makefile remains canonical for releases).
 
 ## Minimum-CPU envelope
@@ -126,15 +127,15 @@ Runtime variation flags: `--simd {auto,avx2,avx512f,vnni,scalar}`,
 ```bash
 make test CC=gcc && make test CC=clang        # every tests/*.c, ASan/UBSan, mock weights
 make dist CC=gcc
-file ./pz                      # ELF x86-64
-ldd  ./pz                      # only libc/libm/ld (no libstdc++/libgcc)
-./pz --version                 # prints version + detected backend, exit 0
-for b in scalar avx2 avx512f vnni; do TN_FORCE_BACKEND=$b ./pz --version; done
+file ./davros                      # ELF x86-64
+ldd  ./davros                      # only libc/libm/ld (no libstdc++/libgcc)
+./davros --version                 # prints version + detected backend, exit 0
+for b in scalar avx2 avx512f vnni; do TN_FORCE_BACKEND=$b ./davros --version; done
 
 # Real-model golden output (network permitting):
 curl -fsSL -o models/smollm2.gguf \
   https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-f16.gguf
-./pz --model models/smollm2.gguf \
+./davros --model models/smollm2.gguf \
   --prompt "What is the capital of France?" --max-tokens 30 --temperature 0 --threads 2 | grep -i paris
 ```
 
@@ -145,7 +146,7 @@ because the HuggingFace download is gated by the environment's network policy.
 
 - SemVer; stay on `0.MINOR.PATCH` while pre-1.0 and publish as **prerelease**.
 - The tag (`vX.Y.Z`) is the version embedded in the binary (`--version`), via
-  `git describe` → `-DPZ_VERSION` (Makefile / CMake).
+  `git describe` → `-DDAVROS_VERSION` (Makefile / CMake).
 
 ## Maintaining published releases (standing rules, 2026-10-22)
 
@@ -182,11 +183,11 @@ MUST NOT be modified; any modifications MUST be released as a new version"), Kee
    `CHANGELOG.md` section promoted and `tools/changelog.py check` clean; artifacts built only by
    `release.yml` from the tag.
 8. **After publishing**: download the live assets on a clean machine, verify `SHA256SUMS`, run
-   `install.sh --version <v>` and `pz --version`; then add the superseded notice (rule 2) to
+   `install.sh --version <v>` and `davros --version`; then add the superseded notice (rule 2) to
    the previous release when this one fixes something users of it should know about.
 9. **Deprecations** follow the changelog guidance: announce in release N, remove no earlier than
-   N+1 and name that release in the deprecation (the `adaptive_ai_engine` alias: deprecated in
-   0.2.0, removed in 0.3.0 per the Phase 39 decision), and say so in both releases' notes.
+   N+1 and name that release in the deprecation (Project Zero's `adaptive_ai_engine` alias was
+   deprecated in 0.2.0 and removed in 0.3.0), and say so in both releases' notes.
 
 ## Hardening note
 

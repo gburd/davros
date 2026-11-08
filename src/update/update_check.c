@@ -21,9 +21,9 @@ extern char **environ;
 #endif
 
 /* Upstream repository; packagers/forks override at build time
- * (make PZ_UPDATE_REPO=owner/name) or at run time (--update-repo). */
-#ifndef PZ_UPDATE_REPO
-#define PZ_UPDATE_REPO shifulegend/project-zero
+ * (make DAVROS_UPDATE_REPO=owner/name) or at run time (--update-repo). */
+#ifndef DAVROS_UPDATE_REPO
+#define DAVROS_UPDATE_REPO gregburd/davros
 #endif
 #define UPD_STR2(x) #x
 #define UPD_STR(x) UPD_STR2(x)
@@ -36,8 +36,8 @@ static void copy_str(char *dst, size_t n, const char *src) {
 void update_options_default(UpdateOptions *o) {
     memset(o, 0, sizeof(*o));
     o->enabled = 1;
-    copy_str(o->repo, sizeof(o->repo), UPD_STR(PZ_UPDATE_REPO));
-    copy_str(o->api_base, sizeof(o->api_base), "https://api.github.com");
+    copy_str(o->repo, sizeof(o->repo), UPD_STR(DAVROS_UPDATE_REPO));
+    copy_str(o->api_base, sizeof(o->api_base), UPDATE_DEFAULT_API_BASE);
     o->interval_hours = UPDATE_DEFAULT_INTERVAL_H;
     o->channel = UPDATE_CHANNEL_AUTO;
     o->timeout_s = UPDATE_DEFAULT_TIMEOUT_S;
@@ -63,7 +63,7 @@ int update_api_base_valid(const char *base) {
 }
 
 const char *update_env_opt_out(void) {
-    static const char *vars[] = { "PZ_NO_UPDATE_CHECK", "DO_NOT_TRACK", "CI" };
+    static const char *vars[] = { "DAVROS_NO_UPDATE_CHECK", "DO_NOT_TRACK", "CI" };
     for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) {
         const char *v = getenv(vars[i]);
         if (v && *v && strcmp(v, "0") != 0 && strcmp(v, "false") != 0) return vars[i];
@@ -191,12 +191,12 @@ int update_pick_latest(const char *json, const char *current, int channel, Updat
 
 int update_cache_path(const UpdateOptions *o, char *buf, size_t n) {
     if (o && o->cache_path[0]) { copy_str(buf, n, o->cache_path); return 0; }
-    const char *d = getenv("PZ_CACHE_DIR");
+    const char *d = getenv("DAVROS_CACHE_DIR");
     if (d && *d) { snprintf(buf, n, "%s/update-check", d); return 0; }
     d = getenv("XDG_CACHE_HOME");
-    if (d && *d) { snprintf(buf, n, "%s/project-zero/update-check", d); return 0; }
+    if (d && *d) { snprintf(buf, n, "%s/davros/update-check", d); return 0; }
     d = getenv("HOME");
-    if (d && *d) { snprintf(buf, n, "%s/.cache/project-zero/update-check", d); return 0; }
+    if (d && *d) { snprintf(buf, n, "%s/.cache/davros/update-check", d); return 0; }
     return -1;
 }
 
@@ -377,7 +377,7 @@ int update_check(const UpdateOptions *o, const char *current, int force, UpdateI
     }
     char url[320], ua[96];
     snprintf(url, sizeof(url), "%s/repos/%s/releases?per_page=20", o->api_base, o->repo);
-    snprintf(ua, sizeof(ua), "project-zero/%s", current && *current ? current : "unknown");
+    snprintf(ua, sizeof(ua), "davros/%s", current && *current ? current : "unknown");
     char *body = NULL;
     out->checked_at = now;
     if (g_fetch(url, o->timeout_s, ua, &body) != 0 || !body ||
@@ -522,7 +522,7 @@ void update_format_notice(const UpdateInfo *in, char *buf, size_t n) {
     if (!in || in->status != UPDATE_STATUS_AVAILABLE) return;
     snprintf(buf, n,
              ">_ update available: %s -> %s%s%s%s\n"
-             "   verify with SHA256SUMS from the release; silence with --no-update-check or PZ_NO_UPDATE_CHECK=1\n",
+             "   verify with SHA256SUMS from the release; silence with --no-update-check or DAVROS_NO_UPDATE_CHECK=1\n",
              in->current, in->latest, in->latest_prerelease ? " (pre-release)" : "",
              in->url[0] ? "  " : "", in->url);
 }

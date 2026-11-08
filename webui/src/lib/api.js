@@ -1,4 +1,4 @@
-// Phase 22.2 — API client for project-zero's HTTP server.
+// Phase 22.2 — API client for davros's HTTP server.
 //
 // Uses fetch() + a manual SSE line parser rather than EventSource, because
 // EventSource cannot send a POST body and /v1/chat/completions requires one
@@ -177,7 +177,7 @@ export async function checkUpdateNow() {
 }
 
 /**
- * POST /v1/config/defaults — save one server default to the `pz config` file
+ * POST /v1/config/defaults — save one server default to the `davros config` file
  * (applies when the server restarts). Pass value === undefined to unset.
  * @returns {Promise<{saved: boolean, applies: string, overridden_by: string|null, path: string}>}
  */

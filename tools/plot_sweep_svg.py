@@ -5,7 +5,7 @@ dependency-free SVG (small multiples: one panel per model, one line per engine).
 
 Usage:
   python3 tools/plot_sweep_svg.py --sweep benchmark_results/sweep_h2h_2026-10-19 \\
-      --panel "SmolLM2-135M F16=smollm2_135m_pz:Project Zero,smollm2_135m_llamacpp:llama.cpp" \\
+      --panel "SmolLM2-135M F16=smollm2_135m_pz:davros,smollm2_135m_llamacpp:llama.cpp" \\
       [--panel ...] --title "..." --subtitle "..." [--png]
 
 Best run per (suite, threads) from summary.csv; failed runs (exit != 0) are skipped.
@@ -19,7 +19,7 @@ import subprocess
 from collections import defaultdict
 
 BG, INK, MUTED, GRID = "#fcfcfb", "#1f1f1d", "#6b6a64", "#e7e6e1"
-# Engine colours: Project Zero first, references after (validated pair, CVD-safe).
+# Engine colours: davros first, references after (validated pair, CVD-safe).
 COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#8a5cd1", "#c4972b"]
 
 
@@ -51,7 +51,7 @@ def marker(i, x, y, c):
 
 def render(panels, best, title, subtitle):
     # One colour per engine name across every panel (2026-10-30: colours were per panel position,
-    # so the same colour meant different engines in different panels); Project Zero series are
+    # so the same colour meant different engines in different panels); davros series are
     # drawn as circles, references as squares.
     names = []
     for _, series in panels:
@@ -90,7 +90,7 @@ def render(panels, best, title, subtitle):
             if not pts:
                 continue
             c = colour[name]
-            si = 0 if name.startswith("Project Zero") else 1
+            si = 0 if name.startswith("davros") else 1
             out.append('<polyline points="' + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts) +
                        f'" fill="none" stroke="{c}" stroke-width="2" stroke-linejoin="round"/>')
             out += [marker(si, x, y, c) for x, y in pts]

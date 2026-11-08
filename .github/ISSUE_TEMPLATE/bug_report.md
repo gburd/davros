@@ -12,7 +12,7 @@ assignees: ''
 ## Steps to Reproduce
 ```bash
 # Exact command(s) you ran
-./pz --model ... --prompt "..." --max-tokens ...
+./davros --model ... --prompt "..." --max-tokens ...
 ```
 
 ## Expected Output

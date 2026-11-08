@@ -5,8 +5,8 @@
 import { writable } from 'svelte/store';
 import { fetchUpdate, checkUpdateNow } from './api.js';
 
-const BANNER_KEY = 'pz.update.banner';
-const DISMISSED_KEY = 'pz.update.dismissed';
+const BANNER_KEY = 'davros.update.banner';
+const DISMISSED_KEY = 'davros.update.dismissed';
 
 function read(key, fallback) {
   try { const v = localStorage.getItem(key); return v === null ? fallback : v; } catch { return fallback; }

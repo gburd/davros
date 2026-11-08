@@ -8,7 +8,7 @@
 static const char OPENAPI_JSON[] =
 "{"
   "\"openapi\":\"3.0.0\","
-  "\"info\":{\"title\":\"project-zero API\",\"version\":\"1.0.0\","
+  "\"info\":{\"title\":\"davros API\",\"version\":\"1.0.0\","
     "\"description\":\"OpenAI-compatible local inference API.\"},"
   "\"paths\":{"
     "\"/v1/models\":{\"get\":{\"summary\":\"List available models (with context length, layer/dim metadata and a vision flag)\","
@@ -31,7 +31,7 @@ static const char OPENAPI_JSON[] =
       "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
     "\"/v1/prompt_cache/clear\":{\"post\":{\"summary\":\"Drop all cached prompt snapshots\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"429\":{\"description\":\"A generation is in flight\"}}}},"
-    "\"/v1/config/defaults\":{\"post\":{\"summary\":\"Save one server default to the pz config file, applied at the next start. Body {key, value} or {key, unset:true}; key is a /v1/config defaults name (or ui_title). Needs Content-Type application/json; disabled by --no-config-write\","
+    "\"/v1/config/defaults\":{\"post\":{\"summary\":\"Save one server default to the davros config file, applied at the next start. Body {key, value} or {key, unset:true}; key is a /v1/config defaults name (or ui_title). Needs Content-Type application/json; disabled by --no-config-write\","
       "\"responses\":{\"200\":{\"description\":\"Saved (applies, overridden_by)\"},\"400\":{\"description\":\"Unknown key or invalid value\"},\"403\":{\"description\":\"Saving disabled, no config location, or cross-site request\"}}}},"
     "\"/v1/update\":{\"get\":{\"summary\":\"Update-check state (status, current, latest, url, release_notes_url, changelog_url, settings); notify only\","
       "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
@@ -50,7 +50,7 @@ static const char OPENAPI_JSON[] =
 
 static const char OPENAPI_DOCS_HTML[] =
 "<!doctype html><html><head><meta charset=\"utf-8\">"
-"<title>project-zero API docs</title>"
+"<title>davros API docs</title>"
 "<style>"
 "body{font-family:ui-monospace,Menlo,Consolas,monospace;max-width:760px;margin:2rem auto;padding:0 1rem;"
 "background:#0b0d12;color:#e6e8ee}"
@@ -60,7 +60,7 @@ static const char OPENAPI_DOCS_HTML[] =
 ".method{display:inline-block;font-weight:bold;padding:.1rem .5rem;border-radius:4px;margin-right:.5rem}"
 ".get{background:#173a2e;color:#7ee2a8}.post{background:#2e2417;color:#f0b869}"
 "</style></head><body>"
-"<h1>project-zero API</h1>"
+"<h1>davros API</h1>"
 "<p>OpenAPI description: <a href=\"/openapi.json\" style=\"color:#8fd0ff\">/openapi.json</a></p>"
 "<div id=\"routes\"></div>"
 "<script>"

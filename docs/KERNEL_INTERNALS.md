@@ -1,4 +1,4 @@
-# Kernel Internals — Project Zero
+# Kernel Internals — davros
 
 A technical reference for contributors who want to understand how the fast paths work before diving into the code. Reading this alongside `src/math/` will save you several hours of reverse-engineering.
 
@@ -16,7 +16,7 @@ Multiplication by ternary values is not multiplication at all: it's either a neg
 
 ### Packing
 
-Project Zero packs 4 ternary weights per byte using a 2-bit encoding:
+davros packs 4 ternary weights per byte using a 2-bit encoding:
 ```
 0b00 = −1
 0b01 =  0
@@ -141,7 +141,7 @@ Intel's hardware prefetcher tracks approximately 8–10 independent stream prefe
 
 ### Profiling data (perf stat, same Xeon as BitNet benchmark)
 
-| Metric | Project Zero | llama.cpp |
+| Metric | davros | llama.cpp |
 |---|---|---|
 | IPC | 0.94 | 1.61–1.85 |
 | L3 miss rate | 86% | ~52% |
@@ -194,7 +194,7 @@ Results are used to:
 - Choose classifier quantization level (INT4 if bandwidth-constrained, BF16 if compute-constrained)
 - Set KV cache strategy thresholds
 
-Results are cached to `~/.project_zero_calibration` and reused on subsequent runs unless `--recalibrate` is passed.
+Results are cached to `~/.davros_calibration` and reused on subsequent runs unless `--recalibrate` is passed.
 
 ---
 

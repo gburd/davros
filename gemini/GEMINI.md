@@ -1,4 +1,4 @@
-# GEMINI.md — project-zero (Google Antigravity entrypoint)
+# GEMINI.md — davros (Google Antigravity entrypoint)
 
 > **Read first, every session** (`docs/ai/session-start-checklist.md`):
 > `docs/ai/project-overview.md`, `docs/ai/engineering-rules.md`, `docs/ai/mistakes.md`,
@@ -25,7 +25,7 @@ See `docs/ai/project-overview.md`.
 - Definition of done: `make release/test/debug` green for **gcc and clang**, golden output
   correct, no kernel perf regression (A/B), docs+adapters synced, user-facing changes logged
   under `[Unreleased]` in `CHANGELOG.md` per `docs/ai/changelog-guidance.md`, installer +
-  `pz config` schema updated for any new/changed setting (DoD #6), small commit checkpoints.
+  `davros config` schema updated for any new/changed setting (DoD #6), small commit checkpoints.
 - Public repo: never commit secrets. Keep ASan/UBSan green.
 - No AI signature or attribution (commit trailers, code comments, etc.) unless the user
   explicitly asks for it that time — see `docs/ai/commit-log-guidance.md`.
@@ -34,5 +34,5 @@ See `docs/ai/project-overview.md`.
 ## Build / run (verified)
 ```bash
 make release CC=gcc && make test CC=gcc && make debug CC=gcc   # repeat CC=clang
-./pz --model models/<m>.gguf --prompt "..." --max-tokens 16 --temperature 0 --threads 4
+./davros --model models/<m>.gguf --prompt "..." --max-tokens 16 --temperature 0 --threads 4
 ```

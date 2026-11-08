@@ -2,13 +2,13 @@
 #define TN_BLOCK_FONT_H
 
 /*
- * block_font.h — the 5-row block font of the Project Zero wordmark, shared by
+ * block_font.h — the 5-row block font of the davros wordmark, shared by
  * the CLI startup banner (cli/banner.c) and the web UI logo (served through
  * /v1/config ui.logo_ascii) so both always render the same glyphs.
  *
  * Rows use '#' for ink and ' ' for blank; letters are joined by one blank
  * column. Letters are case-insensitive; '-' and '_' render as a word gap, so
- * the default brand "project-zero" yields the "PROJECT ZERO" wordmark.
+ * the default brand "davros" yields the "DAVROS" wordmark.
  */
 
 #include <stddef.h>
