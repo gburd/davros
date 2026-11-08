@@ -29,23 +29,40 @@
  *   [4]  AVX-VNNI  (256-bit VNNI without AVX-512 — Alder Lake+, Zen3+)
  *   [5]  AVX-512BF16
  */
+/* XCR0 via xgetbv (encoded as bytes: the mnemonic needs -mxsave). */
+static unsigned long long read_xcr0(void) {
+    unsigned int lo, hi;
+    __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(lo), "=d"(hi) : "c"(0));
+    return ((unsigned long long)hi << 32) | lo;
+}
+
 static void detect_x86(TnCpuFeatures *f) {
     unsigned int eax, ebx, ecx, edx;
 
+    /* CPUID reports what the CPU has; XCR0 reports which register state the
+     * OS saves on context switch. AVX needs XMM+YMM (bits 1-2), AVX-512 also
+     * opmask+ZMM (bits 5-7); without them the instructions fault. */
+    int os_avx = 0, os_avx512 = 0;
+    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) && ((ecx >> 27) & 1) && ((ecx >> 28) & 1)) {
+        unsigned long long xcr0 = read_xcr0();
+        os_avx    = (xcr0 & 0x06) == 0x06;
+        os_avx512 = os_avx && (xcr0 & 0xe0) == 0xe0;
+    }
+
     /* Leaf 7, sub-leaf 0 — extended features */
     if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
-        f->avx2        = (ebx >> 5)  & 1;
-        f->avx512f     = (ebx >> 16) & 1;
-        f->avx512bw    = (ebx >> 30) & 1;
-        f->avx512vnni  = (ecx >> 11) & 1;
-        f->avx512vbmi  = (ecx >> 1)  & 1;
-        f->avx512fp16  = (edx >> 23) & 1;
+        f->avx2        = os_avx    && ((ebx >> 5)  & 1);
+        f->avx512f     = os_avx512 && ((ebx >> 16) & 1);
+        f->avx512bw    = os_avx512 && ((ebx >> 30) & 1);
+        f->avx512vnni  = os_avx512 && ((ecx >> 11) & 1);
+        f->avx512vbmi  = os_avx512 && ((ecx >> 1)  & 1);
+        f->avx512fp16  = os_avx512 && ((edx >> 23) & 1);
     }
 
     /* Leaf 7, sub-leaf 1 — additional extended features */
     if (__get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx)) {
-        f->avx_vnni    = (eax >> 4) & 1;
-        f->avx512bf16  = (eax >> 5) & 1;
+        f->avx_vnni    = os_avx    && ((eax >> 4) & 1);
+        f->avx512bf16  = os_avx512 && ((eax >> 5) & 1);
     }
 }
 

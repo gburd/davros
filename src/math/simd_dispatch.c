@@ -287,7 +287,7 @@ const char *tn_simd_init(void) {
 #endif
 
 #if TN_HAS_ARM_DOTPROD
-    if (cpu->arm_dotprod) {
+    if (!force_scalar && cpu->arm_dotprod) {
         tn_ternary_matmul_packed = ternary_matmul_packed_dotprod;
         g_backend_name = "NEON+dotprod";
         return g_backend_name;

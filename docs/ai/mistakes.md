@@ -3,7 +3,21 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-10-30.
+> Last updated: 2026-11-08.
+
+### 2026-11-08 — ARM dotprod ignored forced scalar; AVX tiers trusted CPUID without XGETBV
+- Found by the portability audit (`docs/research/portability-audit.md` §3.4, Phase 0.1/0.2).
+- `simd_dispatch.c`: every tier tested `!force_scalar` except `TN_HAS_ARM_DOTPROD`, so on any ARM
+  CPU with dotprod `--simd scalar` still ran the int8 dotprod kernel and `test_forward_batch`
+  (which forced `avx2`, meaningless on ARM, to get a float32 reference) failed its 1e-3 tolerance.
+  Fix: `!force_scalar &&` on the dotprod tier; the test forces `scalar` off x86. Verified with an
+  aarch64 cross build under qemu (`-cpu max`): 32/32, `TN_FORCE_BACKEND=scalar` → Scalar.
+- `cpu_features.c` read AVX2/AVX-512 bits from CPUID leaf 7 only. CPUID says what the CPU has;
+  whether the OS saves YMM/ZMM state is in XCR0 (leaf 1 ECX OSXSAVE + `xgetbv`). A kernel or
+  hypervisor that disables AVX-512 state would SIGILL. Fix: gate AVX tiers on XCR0 bits 1-2 and
+  AVX-512 tiers on bits 5-7.
+- Prevention: a new tier in `tn_simd_init()` copies the `!force_scalar` guard; feature bits for a
+  register class are only trusted with the matching XCR0 bits.
 
 ### 2026-10-30 — A detached benchmark chain died with the container
 - What: the ik_llama.cpp comparison was queued as a `setsid nohup` chain so it would outlive the

@@ -31,6 +31,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- Fix `--simd scalar` / `TN_FORCE_BACKEND=scalar` being ignored on ARM CPUs with dotprod (Apple Silicon, Graviton 2+); the dotprod kernel was used anyway.
+- Fix AVX2/AVX-512 kernels being selected when the CPU has them but the OS has not enabled their register state (XGETBV check); such hosts now fall back to a supported tier instead of crashing with SIGILL.
 - Align the right border of the startup "Hardware Profile" box; rows were padded to different widths.
 
 ## [0.2.0] - 2026-10-22

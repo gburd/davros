@@ -666,7 +666,7 @@ int main(void) {
      * (transformer_forward(), which goes through the real SIMD dispatch)
      * must be pinned to a float32 tier too for a fair, tight-tolerance
      * comparison. */
-    setenv("TN_FORCE_BACKEND", "avx2", 1);
+    setenv("TN_FORCE_BACKEND", TN_ARCH_X86 ? "avx2" : "scalar", 1);
 
     RUN_TEST(test_dense_batch_matches_sequential);
     RUN_TEST(test_dense_batch_matches_sequential_with_lora);
