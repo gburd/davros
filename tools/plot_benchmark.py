@@ -119,11 +119,11 @@ print(f'Saved: {out}')
 # ── Graph 3: Bar chart at best thread count ───────────────────────────────────
 # Use t=4 (physical core count) for a clean, fair comparison
 t4_idx = threads.index(4)
-t_best_pz_int4 = davros_int4.index(pk_int4) + 1
+t_best_davros_int4 = davros_int4.index(pk_int4) + 1
 labels   = ['DAVROS INT4\n(best)', 'DAVROS BF16\n(best)', 'MSFT\nbitnet.cpp']
 values   = [pk_int4,  pk_bf16,  pk_msft]
 colours  = [C_INT4, C_BF16, C_MSFT]
-t_labels = [f't={t_best_pz_int4}', f't={davros_bf16.index(pk_bf16)+1}', f't={msft.index(pk_msft)+1}']
+t_labels = [f't={t_best_davros_int4}', f't={davros_bf16.index(pk_bf16)+1}', f't={msft.index(pk_msft)+1}']
 
 fig, ax = plt.subplots(figsize=(8, 5))
 apply_dark(ax, fig)

@@ -5,7 +5,7 @@
  * tensor_rpc.h — Phase 28.2: framed tensor transport over TCP.
  *
  * Frame = 16-byte little-endian header + payload:
- *   u32 magic 'PZT1' | u32 type | i32 arg | u32 count  then count floats.
+ *   u32 magic 'DVT1' | u32 type | i32 arg | u32 count  then count floats.
  * Types: INFO (handshake: worker answers its model geometry + layer range),
  * FORWARD (arg = position, payload = hidden state + 1 float holding the
  * coordinator's sliding-window pinned length; reply = hidden state after the
@@ -16,7 +16,7 @@
 #include <stdint.h>
 #include "core/error.h"
 
-#define RPC_MAGIC 0x31545A50u /* "PZT1" */
+#define RPC_MAGIC 0x31545644u /* "DVT1" as little-endian bytes */
 
 typedef enum {
     RPC_INFO    = 1,

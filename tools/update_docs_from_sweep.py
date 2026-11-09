@@ -69,16 +69,16 @@ def make_smollm2_table(davros, llama):
     rows = ["| Threads | davros BF16 (tok/s) | llama.cpp (tok/s) | DAVROS Gain |",
             "|---|---|---|---|"]
     for t in range(1, 9):
-        pzv  = davros.get(t, {}).get("best_gen")
+        dv  = davros.get(t, {}).get("best_gen")
         lcv  = llama.get(t, {}).get("best_gen")
-        pzs  = f"{pzv:.2f}" if pzv else "N/A"
+        dvs  = f"{dv:.2f}" if dv else "N/A"
         lcs  = f"{lcv:.2f}" if lcv else "N/A"
-        if pzv and lcv:
-            gain = (pzv/lcv - 1)*100
+        if dv and lcv:
+            gain = (dv/lcv - 1)*100
             gs   = f"+{gain:.1f}%" if gain >= 0 else f"{gain:.1f}%"
         else:
             gs = "N/A"
-        rows.append(f"| {t} | {pzs} | {lcs} | {gs} |")
+        rows.append(f"| {t} | {dvs} | {lcs} | {gs} |")
     return "\n".join(rows)
 
 def make_prompt_speed_table(davros_bf16, davros_int4, msft, davros_smol, llama):
@@ -116,8 +116,8 @@ if __name__ == "__main__":
     davros_smol  = load_summary("smollm2_pz")
     llama    = load_summary("smollm2_llama")
 
-    perf_pz_bf16 = load_perf("bitnet_pz_bf16")
-    perf_pz_int4 = load_perf("bitnet_pz_int4")
+    perf_davros_bf16 = load_perf("bitnet_pz_bf16")
+    perf_davros_int4 = load_perf("bitnet_pz_int4")
     perf_msft    = load_perf("bitnet_msft")
     perf_smol    = load_perf("smollm2_pz")
     perf_llama   = load_perf("smollm2_llama")
@@ -156,8 +156,8 @@ if __name__ == "__main__":
 
     print("\n=== PERF STATS ===")
     for name, perf in [
-        ("DAVROS BF16 BitNet",      perf_pz_bf16),
-        ("DAVROS INT4 BitNet",      perf_pz_int4),
+        ("DAVROS BF16 BitNet",      perf_davros_bf16),
+        ("DAVROS INT4 BitNet",      perf_davros_int4),
         ("MSFT bitnet.cpp",     perf_msft),
         ("DAVROS BF16 SmolLM2",     perf_smol),
         ("llama.cpp SmolLM2",   perf_llama),

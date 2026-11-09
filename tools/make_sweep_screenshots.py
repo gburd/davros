@@ -120,12 +120,12 @@ def make_screenshot(suite_name, t, run_text, out_path, run_num=None):
     is_ref   = REF_SUITES.get(suite_name, False)
     is_msft  = "msft"  in suite_name and not is_ref
     is_llama = "llama" in suite_name and not is_ref
-    is_pz    = not is_msft and not is_llama and not is_ref
+    is_davros    = not is_msft and not is_llama and not is_ref
 
     date_str = extract_date(run_text)
     cmd_str  = shorten_cmd(extract_cmd(run_text))
 
-    if is_pz:
+    if is_davros:
         gen_speed = extract_gen_toks(run_text)
         pmt_speed = "N/A (not reported by DAVROS)"
     elif is_msft:
@@ -155,7 +155,7 @@ def make_screenshot(suite_name, t, run_text, out_path, run_num=None):
             continue
         line = line.expandtabs(4)
         # engine start-up chatter (profile box, loader steps) is not model output
-        if is_pz and (line[:1] in "│┌├└#" or line.startswith(("[", "Active:", "KV cache", "SIMD", "Classifier",
+        if is_davros and (line[:1] in "│┌├└#" or line.startswith(("[", "Active:", "KV cache", "SIMD", "Classifier",
                                                                  "Attention:", "Hardware", "Calibration",
                                                                  "davros Engine", "Project Zero Engine", "Model format",
                                                                  "Model Configuration"))

@@ -120,14 +120,14 @@ async function main() {
   // left is *after* the banner, not before it.)
   const measurePage = await browser.newPage({ viewport: { width: 900, height: 1200 } });
   await measurePage.goto(termUrl.href);
-  await measurePage.waitForFunction(() => window.pzTerm !== undefined);
+  await measurePage.waitForFunction(() => window.davrosTerm !== undefined);
   await measurePage.evaluate((b64) => {
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-    window.pzTerm.write(bytes);
+    window.davrosTerm.write(bytes);
   }, raw.subarray(0, markerOffset).toString('base64'));
   await measurePage.waitForTimeout(200);
   const bannerStartRow = await measurePage.evaluate(() => {
-    const buf = window.pzTerm.buffer.active;
+    const buf = window.davrosTerm.buffer.active;
     for (let i = 0; i < buf.length; i++) {
       const line = buf.getLine(i);
       if (line && line.translateToString(true).includes('#')) return i;
@@ -138,7 +138,7 @@ async function main() {
 
   const page = await browser.newPage({ viewport: { width: 900, height: 1200 } });
   await page.goto(termUrl.href);
-  await page.waitForFunction(() => window.pzTerm !== undefined);
+  await page.waitForFunction(() => window.davrosTerm !== undefined);
 
   // xterm.js fills `.xterm-screen` with exactly rows/cols cells (unlike
   // `#term`, which also includes capture.html's own 16px CSS padding on
@@ -169,7 +169,7 @@ async function main() {
     // Wait for xterm.js to parse the write before screenshotting it.
     await page.evaluate((b64) => new Promise((resolve) => {
       const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-      window.pzTerm.write(bytes, resolve);
+      window.davrosTerm.write(bytes, resolve);
     }), slice.toString('base64'));
 
     // script(1) logs the delay *before* each write; a frame stays on screen until the next one.

@@ -5,7 +5,7 @@ dependency-free SVG (small multiples: one panel per model, one line per engine).
 
 Usage:
   python3 tools/plot_sweep_svg.py --sweep benchmark_results/sweep_h2h_2026-10-19 \\
-      --panel "SmolLM2-135M F16=smollm2_135m_pz:davros,smollm2_135m_llamacpp:llama.cpp" \\
+      --panel "SmolLM2-135M F16=smollm2_135m_davros:davros,smollm2_135m_llamacpp:llama.cpp" \\
       [--panel ...] --title "..." --subtitle "..." [--png]
 
 Best run per (suite, threads) from summary.csv; failed runs (exit != 0) are skipped.

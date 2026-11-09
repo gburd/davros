@@ -37,7 +37,7 @@ full copy resident in RAM.
 
 ### 1. Offline repack artifact — recommended
 A one-time pass (`tools/repack_experts.py`, run in the conversion pipeline) reads
-the GGUF and writes a side-car `*.pzrepack` file in which, for each MoE layer, the
+the GGUF and writes a side-car `*.dvrepack` file in which, for each MoE layer, the
 expert weight blocks are reordered so a token's top-k are **contiguous**. The
 engine `mmap`s the side-car read-only and points the 64 expert pointers at it.
 The original GGUF stays untouched, so `--model orig.gguf` keeps working.
@@ -147,7 +147,7 @@ The same run, with the repack in place, is the A/B baseline.
 
 ## next artifact
 
-The repack itself is `tools/repack_experts.py` (offline, writes the `*.pzrepack`
+The repack itself is `tools/repack_experts.py` (offline, writes the `*.dvrepack`
 side-car described above) plus the load-time pointer swap in `gguf_loader.c` —
 neither is in this docs PR; this doc is the design that gates them.
 

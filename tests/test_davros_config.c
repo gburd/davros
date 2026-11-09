@@ -1,5 +1,5 @@
 /*
- * tests/test_pz_config.c — Phase 40.1 persistent configuration: schema,
+ * tests/test_davros_config.c — Phase 40.1 persistent configuration: schema,
  * validation, TOML-subset parsing, save/load round trip, environment overlay
  * and argv merging (config tokens before the user's own flags).
  */

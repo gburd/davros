@@ -158,7 +158,7 @@ static void test_guided_setup(void) {
     davros_config_init(&c);
     DavrosWizardOpts o;
     memset(&o, 0, sizeof(o));
-    o.catalog = cat; o.n_catalog = 2; o.download_dir = "/tmp/pzmodels";
+    o.catalog = cat; o.n_catalog = 2; o.download_dir = "/tmp/davros-models";
     o.free_ram_gb = 1.0;          /* only the tiny one fits -> suggested */
     o.download = fake_download; o.offer_chat = 1;
     /* model: "?" (explain again), Enter (= suggested download), Enter (confirm);
@@ -170,7 +170,7 @@ static void test_guided_setup(void) {
     TEST_ASSERT_EQ(r, 1, "guided setup saves");
     TEST_ASSERT_EQ(g_downloads, 1, "Enter took the suggested starter model and downloaded it");
     const DavrosCfgEntry *e = davros_config_get(&c, "model");
-    TEST_ASSERT(e && strcmp(e->v[0], "/tmp/pzmodels/tiny-a.gguf") == 0, "suggestion fits the free memory");
+    TEST_ASSERT(e && strcmp(e->v[0], "/tmp/davros-models/tiny-a.gguf") == 0, "suggestion fits the free memory");
     TEST_ASSERT_EQ(o.want_chat, 1, "chat page offered after saving");
     char buf[16384] = "";
     rewind(out);

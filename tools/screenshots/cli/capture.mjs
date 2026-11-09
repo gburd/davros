@@ -103,13 +103,13 @@ async function main() {
   const captureUrl = pathToFileURL(join(__dirname, 'capture.html'));
   if (rowsOverride) captureUrl.searchParams.set('rows', rowsOverride);
   await page.goto(captureUrl.href);
-  await page.waitForFunction(() => window.pzTerm !== undefined);
+  await page.waitForFunction(() => window.davrosTerm !== undefined);
 
   // Feed raw bytes as a base64 string across the Node/browser boundary to
   // avoid encoding issues with binary/control bytes.
   await page.evaluate((b64) => {
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-    window.pzTerm.write(bytes);
+    window.davrosTerm.write(bytes);
   }, raw.toString('base64'));
 
   await page.waitForTimeout(300); // let xterm.js finish its render pass
@@ -121,7 +121,7 @@ async function main() {
   // fullPage:true screenshots a mostly-empty terminal padded with a wall of
   // unused blank rows below the real content.
   await page.evaluate(() => {
-    const term = window.pzTerm;
+    const term = window.davrosTerm;
     const buf = term.buffer.active;
     let lastUsedRow = 0;
     for (let y = 0; y < term.rows; y++) {

@@ -17,7 +17,7 @@
 <div id="term"></div>
 <script src="node_modules/@xterm/xterm/lib/xterm.js"></script>
 <script>
-  // Exposes window.pzTerm so capture.mjs can feed captured bytes in and
+  // Exposes window.davrosTerm so capture.mjs can feed captured bytes in and
   // know when rendering has settled.
   const rowsParam = parseInt(new URLSearchParams(location.search).get('rows'), 10);
   const term = new Terminal({
@@ -29,7 +29,7 @@
     convertEol: true,
   });
   term.open(document.getElementById('term'));
-  window.pzTerm = term;
+  window.davrosTerm = term;
 </script>
 </body>
 </html>

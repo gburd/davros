@@ -45,13 +45,13 @@ PROMPT = (
 )
 
 # ── command builders ──────────────────────────────────────────────────────────
-def cmd_pz_bitnet(t, classifier="bf16"):
+def cmd_davros_bitnet(t, classifier="bf16"):
     return [DAVROS, "--model", DAVROS_BITNET, "--tokenizer", DAVROS_BITNET_TOK,
             "--prompt", PROMPT, "--threads", str(t),
             "--max-tokens", str(MAX_TOKENS), "--temperature", "0",
             "--classifier", classifier]
 
-def cmd_pz_smol(t):
+def cmd_davros_smol(t):
     return [DAVROS, "--model", DAVROS_SMOL, "--tokenizer", DAVROS_SMOL_TOK,
             "--prompt", PROMPT, "--threads", str(t),
             "--max-tokens", str(MAX_TOKENS), "--temperature", "0"]
@@ -66,7 +66,7 @@ def cmd_llama_smol(t):
             "--temp", "0", "--single-turn", "--simple-io"]
 
 # ── parsers ───────────────────────────────────────────────────────────────────
-def parse_pz(text):
+def parse_davros(text):
     m = re.search(r'\[gen\]\s+([\d.]+)\s+tok/s', text)
     return (float(m.group(1)), None) if m else (None, None)
 
@@ -81,7 +81,7 @@ def parse_llama(text):
     return (float(m.group(2)), float(m.group(1))) if m else (None, None)
 
 # ── run one benchmark ─────────────────────────────────────────────────────────
-def run_one(label, cmd, t, r, cwd=None, parser=parse_pz):
+def run_one(label, cmd, t, r, cwd=None, parser=parse_davros):
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"\n[{now}]  {label}  t={t}  run {r}/{N_RUNS}")
     print(f"  CMD: {' '.join(cmd)}")
@@ -162,10 +162,10 @@ def run_suite(suite_name, cmd_fn, parser, t_list=THREADS, cwd=None):
 
 # ── suites ────────────────────────────────────────────────────────────────────
 SUITES = {
-    "bitnet_pz_bf16": (lambda t: cmd_pz_bitnet(t, "bf16"), parse_pz,    None),
-    "bitnet_pz_int4": (lambda t: cmd_pz_bitnet(t, "int4"), parse_pz,    None),
+    "bitnet_pz_bf16": (lambda t: cmd_davros_bitnet(t, "bf16"), parse_davros,    None),
+    "bitnet_pz_int4": (lambda t: cmd_davros_bitnet(t, "int4"), parse_davros,    None),
     "bitnet_msft":    (cmd_msft,                            parse_msft,  MSFT_DIR),
-    "smollm2_pz":     (cmd_pz_smol,                         parse_pz,    None),
+    "smollm2_pz":     (cmd_davros_smol,                         parse_davros,    None),
     "smollm2_llama":  (cmd_llama_smol,                      parse_llama, None),
 }
 

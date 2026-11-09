@@ -1,4 +1,6 @@
-# GitNexus Benchmark Summary — project-zero
+# GitNexus Benchmark Summary — Project Zero (pre-fork record)
+
+> **davros fork (2026-11-08):** these measurements were taken as Project Zero (`PZ` below = the engine now named davros); kept unchanged as a record.
 
 > Distilled from `BENCHMARK_REPORT.md` **Addendum AS** (latest, supersedes Addendum AR).
 > This is the canonical performance reference for AI agents and reviewers.

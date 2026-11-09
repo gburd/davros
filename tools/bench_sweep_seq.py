@@ -9,7 +9,7 @@ and CPU% measured with os.wait4 (no /usr/bin/time needed).
 
 Usage:
   python3 tools/bench_sweep_seq.py --out benchmark_results/sweep_YYYY-MM-DD \\
-      --suite smollm2_pz_bf16:models/SmolLM2-135M-Instruct-f16.gguf:--classifier,bf16 \\
+      --suite smollm2_davros_bf16:models/SmolLM2-135M-Instruct-f16.gguf:--classifier,bf16 \\
       [--suite ...] [--threads 1-4] [--runs 3] [--tokens 500] [--cooldown 10]
 
 A suite is NAME:MODEL[:extra,args,comma,separated] (davros). Reference engines:
