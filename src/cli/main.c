@@ -25,6 +25,7 @@
 #include "cli/args.h"
 #include "transformer/attn_tiled.h"
 #include "threading/cache_probe.h"
+#include "runtime/xtc_rt.h"
 #include "sampling/watermark_text.h"
 #include "reasoning/best_of.h"
 #include "reasoning/mcts.h"
@@ -153,6 +154,7 @@ int main(int argc, char **argv) {
     if (args.show_version) {
         printf("davros %s\n", DAVROS_VERSION_STR);
         printf("SIMD backend (this CPU): %s\n", tn_simd_init());
+        printf("libxtc %s\n", davros_rt_version());
         return 0;
     }
 
@@ -859,6 +861,11 @@ int main(int argc, char **argv) {
                    wr.z_score >= WATERMARK_DETECT_Z_THRESHOLD ? "WATERMARKED" : "not detected");
         }
     } else if (args.server_mode) {
+        /* libxtc runtime (design P0): process-wide settings before any app. */
+        int rt_err = davros_rt_init();
+        if (rt_err != 0)
+            fprintf(stderr, "Warning: libxtc runtime init failed (%d)\n", rt_err);
+
         /* Phase 21: Start OpenAI-compatible API server */
         ApiContext api_ctx;
         api_context_init(&api_ctx, &p, &w, s, &mc, &t, tp);
@@ -946,6 +953,7 @@ int main(int argc, char **argv) {
             printf("\nShutting down...\n");
             api_server_stop(&api_ctx);
         }
+        davros_rt_shutdown();
     } else if (args.prompt) {
         printf("\n");
         if (draft_active) {

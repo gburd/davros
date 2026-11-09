@@ -42,13 +42,15 @@ The installer is [`install.sh`](../install.sh); release assets and checksums are
 ## Build from source
 
 ```bash
-git clone https://codeberg.org/gregburd/davros.git
+git clone --recurse-submodules https://codeberg.org/gregburd/davros.git
 cd davros
 make demo   # builds engine + downloads SmolLM2-135M + runs a test prompt
 ```
 
 Expected output: `The capital of France is Paris.` Requirements: GCC or Clang (C and C++
-compilers), `make`, and `curl` or `wget`. Build targets are listed in the
+compilers), `make`, and `curl` or `wget`. The build compiles the libxtc runtime from the
+`third_party/libxtc` submodule; in a clone made without `--recurse-submodules`, run
+`git submodule update --init third_party/libxtc`. Build targets are listed in the
 [README](../README.md#build).
 
 ## Guided setup and persistent settings

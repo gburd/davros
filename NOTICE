@@ -40,5 +40,11 @@ already satisfied.
 
 Full license text: LICENSE-LGPL-3.0.txt
 
+---
+
+third_party/libxtc (the concurrency runtime, built and statically linked into
+davros) is licensed under the ISC License, Copyright (c) 2026, The XTC Project.
+Full text: third_party/libxtc/LICENSE.
+
 Credit: algorithm design and reference implementation by tommyyliu
 (lut_mm, ternary_mm_avx512.cpp). C99 port by Project Zero contributors.

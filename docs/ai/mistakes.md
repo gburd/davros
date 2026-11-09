@@ -3,7 +3,23 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-08.
+> Last updated: 2026-11-09.
+
+### 2026-11-09 — The libxtc conversion was asked for, but only designed; the report buried that
+- What: the owner's request listed "convert it to use libxtc". The 2026-11-08 session did the
+  rename, fixes and a design doc, and the summary said the conversion "exists only as designs so
+  far". The owner then found no libxtc in the code. The design was a means, not the deliverable.
+- Fix: P0 of the design landed (submodule, build, `src/runtime/xtc_rt.c`, test, server init).
+- Prevention: when a requested item is not implemented, say so first and plainly ("not started:
+  X"), separately from what was done, and start it unless told otherwise.
+
+### 2026-11-09 — e2e_api_concurrency assumed request A outlives a fixed 0.5 s sleep
+- On a fast host request A (150 tokens, but the model stops after ~31) finished in ~0.2 s, so
+  request B arrived at an idle server and got 200 instead of 429. It failed the same way on the
+  pre-libxtc build (5bd72e9), so it was the test, not the change.
+- Fix: A uses `ignore_eos` with 400 tokens, and B is sent once `/metrics` shows
+  `davros_generation_slots_busy 1`.
+- Prevention: concurrency tests wait for an observable state, never a fixed sleep.
 
 ### 2026-11-08 — Non-async-signal-safe calls after fork; racy lazy init of LUT tables
 - Found by the libxtc design review (§7.14 of `docs/design/libxtc-architecture.md`).

@@ -23,6 +23,7 @@ section becomes the version's entry and is published as its release notes. Writi
 - **Breaking:** Rename the `/metrics` series from `project_zero_*` to `davros_*`, the `/v1/models` `owned_by` value and the default `--ui-title` to `davros`. The web UI's saved settings (browser storage) start fresh.
 - Check for updates against the Codeberg releases of `gregburd/davros` (`--update-api` default `https://codeberg.org/api/v1`); `--update-api https://api.github.com` still works for GitHub-hosted forks.
 - `install.sh` installs from `codeberg.org/gregburd/davros` releases; `DAVROS_INSTALL_WEB` sets another forge.
+- Build with the libxtc concurrency runtime (git submodule `third_party/libxtc`, statically linked; clone with `--recurse-submodules` or run `git submodule update --init third_party/libxtc`). `davros --version` prints its version. The server initialises it; request handling is unchanged for now.
 - Label the web UI's per-reply usage line in tokens ("7 reply tokens · 37 prompt tokens" instead of "7 tokens · 37 prompt"); hovering it explains that the prompt count includes the chat template and any system message.
 
 ### Removed

@@ -34,6 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          submodules: true      # third_party/libxtc
           fetch-depth: 0           # tags needed for the embedded version string
 
       - name: Release notes present in CHANGELOG.md

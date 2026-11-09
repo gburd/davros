@@ -30,6 +30,13 @@ CPU throughput with SIMD-tuned kernels, no GPU.
 - **Build systems:** `Makefile` (primary, per-file SIMD flag control) and `CMakeLists.txt`
   (used by the security-audit workflow). Both are first-class — keep them in sync.
 - **Runtime deps:** POSIX threads (`-pthread`), libm, libstdc++ (C tests link C++ objects).
+- **libxtc** (concurrency runtime, ISC): git submodule `third_party/libxtc` pinned at `v2.1.2`,
+  built per variant by `dist/configure --with-tls=none --with-accel=no [--with-io-backend=epoll]`
+  into `build/xtc/libxtc.a` (Makefile) or an ExternalProject (CMake; an ASan copy for tests),
+  statically linked. davros-side settings live in `src/runtime/xtc_rt.c` (256 KiB fiber stacks,
+  4-thread blocking pool). P0 of `docs/design/libxtc-architecture.md`: the server initialises it;
+  HTTP, scheduling and supervision move onto it in P1–P3. Clang ASan via nixpkgs needs
+  compiler-rt's headers on `CPATH` (libxtc includes `<sanitizer/common_interface_defs.h>`).
 - **SIMD:** AVX2 / AVX-512F / AVX-512VNNI / AVX-VNNI(256) / ARM NEON+dotprod, runtime-dispatched.
 - **Model format:** GGUF (llama.cpp-compatible) + a native packed `.bin` for BitNet.
 - **No third-party ML libs** — kernels, GGUF reader, tokenizer, sampler are all in-tree.
@@ -54,6 +61,7 @@ at runtime (`--simd`, `--classifier`, or auto/calibration).
 | `src/kv_cache/` | KV cache strategy/compression, sliding window |
 | `src/sampling/` | RNG, temperature, top-k, top-p, argmax |
 | `src/memory/` | Aligned alloc, mmap |
+| `src/runtime/` | libxtc process settings (`xtc_rt`); from P1 the server's procs and supervision |
 | `src/update/` | Phase 38 update notices: SemVer, GitHub Releases check, cache, background service (notify-only) |
 | `src/distributed/` | Phase 28 pipeline split: framed tensor RPC, layer plan, worker loop (`--rpc-worker`, `--remote-layers`) |
 | `src/multimodal/` | Vision encoder/projector/bridge, image load (optional/experimental) |

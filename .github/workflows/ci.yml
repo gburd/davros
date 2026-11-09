@@ -48,6 +48,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          submodules: true    # third_party/libxtc
 
       - name: Install dependencies
         run: |
@@ -81,6 +83,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          submodules: true    # third_party/libxtc
 
       - name: Build (release)
         run: make release
@@ -94,6 +98,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          submodules: true    # third_party/libxtc
 
       - name: Configure
         run: cmake -B build_cmake -DCMAKE_BUILD_TYPE=Release
@@ -107,6 +113,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          submodules: true    # third_party/libxtc
 
       - name: Install dependencies
         run: |
@@ -149,6 +157,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          submodules: true    # third_party/libxtc
 
       - name: Install dependencies
         run: |

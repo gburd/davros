@@ -92,6 +92,33 @@ OBJS     := $(patsubst src/%.c,   build/%.o, $(SRCS)) \
 # Library objects (all sources except cli/main.c)
 LIB_OBJS := $(filter-out build/cli/main.o, $(OBJS))
 
+# ── libxtc (concurrency runtime, third_party/libxtc submodule) ──────────────────────
+# Built out of source per variant with libxtc's committed dist/configure. It
+# lives under build/, so ensure_variant's wipe rebuilds it with the new flags.
+# Its CFLAGS are davros's CFLAGS minus the dialect, warning, include, define
+# and depfile flags, so sanitizer/arch/optimisation settings match the engine.
+XTC_SRC   := third_party/libxtc
+XTC_BUILD := build/xtc
+XTC_LIB   := $(XTC_BUILD)/libxtc.a
+XTC_CONF  := --with-tls=none --with-accel=no $(if $(filter Linux,$(UNAME_S)),--with-io-backend=epoll)
+XTC_INC   := -isystem $(XTC_SRC)/src/inc -isystem $(XTC_BUILD)
+XTC_CFLAGS = $(filter-out -std=% -W% -I% -D% -MMD -MP -isystem $(XTC_SRC)/src/inc $(XTC_BUILD),$(CFLAGS))
+CFLAGS_COMMON += $(XTC_INC)
+LDFLAGS_XTC = $(XTC_LIB)
+
+$(XTC_SRC)/dist/configure:
+	@echo "libxtc sources missing: run  git submodule update --init third_party/libxtc" >&2; exit 1
+
+$(XTC_LIB): $(XTC_SRC)/dist/configure
+	@mkdir -p $(XTC_BUILD)
+	cd $(XTC_BUILD) && CC="$(CC)" CFLAGS="$(XTC_CFLAGS)" LDFLAGS="$(filter -fsanitize=%,$(XTC_CFLAGS))" \
+	    $(abspath $(XTC_SRC))/dist/configure $(XTC_CONF) > configure.log 2>&1 || \
+	    { tail -20 configure.log >&2; exit 1; }
+	$(MAKE) -C $(XTC_BUILD) libxtc.a > $(XTC_BUILD)/make.log 2>&1 || { tail -20 $(XTC_BUILD)/make.log >&2; exit 1; }
+
+# Every object may include libxtc headers, which need the generated xtc_config.h.
+$(OBJS): | $(XTC_LIB)
+
 # Test sources
 TEST_SRCS := $(shell find tests -name '*.c' 2>/dev/null)
 TEST_BINS := $(patsubst tests/%.c, build/tests/%, $(TEST_SRCS))
@@ -148,12 +175,12 @@ dist:
 	        _HAS_AVXVNNI=1 _HAS_AVX512VNNI=1 DISPATCH_DEFS=-DTN_FORCE_DISPATCH_ALL all
 
 # Build all object files without linking (useful when main.c doesn't exist yet)
-objs: $(OBJS)
+objs: $(OBJS) $(XTC_LIB)
 
 # Skip building engine executable if main.c is missing
-$(TARGET): $(OBJS)
+$(TARGET): $(OBJS) $(XTC_LIB)
 	@if [ -f src/cli/main.c ]; then \
-		$(CXX) -o $@ $^ $(LDFLAGS); \
+		$(CXX) -o $@ $(OBJS) $(LDFLAGS_XTC) $(LDFLAGS); \
 	else \
 		echo "Skipping $(TARGET) build (src/cli/main.c not found)"; \
 	fi
@@ -294,9 +321,9 @@ ifeq ($(_HAS_AVXVNNI),1)
 endif
 
 # This rule must appear BEFORE the generic pattern rule to take precedence.
-build/tests/test_simd_vnni: tests/test_simd_vnni.c $(LIB_OBJS)
+build/tests/test_simd_vnni: tests/test_simd_vnni.c $(LIB_OBJS) $(XTC_LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS_DEBUG) $(SIMD_TEST_FLAGS) -o $@ $< $(LIB_OBJS) $(LDFLAGS) -lstdc++
+	$(CC) $(CFLAGS_DEBUG) $(SIMD_TEST_FLAGS) -o $@ $< $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) -lstdc++
 
 # When the library objects are a sanitizer build (last variant was `debug`),
 # links that don't use CFLAGS_DEBUG still need the ASan/UBSan runtime.
@@ -307,20 +334,20 @@ SAN_LINK_FLAGS = $(if $(filter debug,$(shell cat $(BUILD_STAMP) 2>/dev/null)),-f
 
 # test_api_server links C++ objects (chat_template.o) so must use g++ as linker.
 # Compile the C test source with release flags to avoid sanitizer symbol mismatches.
-build/tests/test_api_server: tests/test_api_server.c $(LIB_OBJS)
+build/tests/test_api_server: tests/test_api_server.c $(LIB_OBJS) $(XTC_LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_RELEASE) -c -o build/tests/test_api_server.o tests/test_api_server.c
-	$(CXX) -o $@ build/tests/test_api_server.o $(LIB_OBJS) $(LDFLAGS) $(SAN_LINK_FLAGS)
+	$(CXX) -o $@ build/tests/test_api_server.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) $(SAN_LINK_FLAGS)
 
 # test_q2k_matvec: pure C test but links C++ chat_template.o; use CXX linker.
-build/tests/test_q2k_matvec: tests/test_q2k_matvec.c $(LIB_OBJS)
+build/tests/test_q2k_matvec: tests/test_q2k_matvec.c $(LIB_OBJS) $(XTC_LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_RELEASE) -c -o build/tests/test_q2k_matvec.o tests/test_q2k_matvec.c
-	$(CXX) -o $@ build/tests/test_q2k_matvec.o $(LIB_OBJS) $(LDFLAGS) $(SAN_LINK_FLAGS)
+	$(CXX) -o $@ build/tests/test_q2k_matvec.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) $(SAN_LINK_FLAGS)
 
-build/tests/%: tests/%.c $(LIB_OBJS)
+build/tests/%: tests/%.c $(LIB_OBJS) $(XTC_LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS_DEBUG) -MF $@.d -o $@ $< $(LIB_OBJS) $(LDFLAGS) -lstdc++
+	$(CC) $(CFLAGS_DEBUG) -MF $@.d -o $@ $< $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) -lstdc++
 
 # ── Convenience targets ────────────────────────────────────────────────────
 
@@ -386,7 +413,7 @@ test:
 	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" \
 	        LDFLAGS="$(LDFLAGS) -fsanitize=address -fsanitize=undefined" run-tests
 
-run-tests: $(LIB_OBJS) $(TEST_BINS)
+run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS)
 	@echo "=== Running tests ==="
 	@for t in $(TEST_BINS); do echo "--- $$t ---"; $$t || exit 1; done
 	@echo "=== All tests passed ==="
@@ -404,13 +431,13 @@ TSAN_TESTS = audit_threadpool_stress test_threading test_moe_experts test_api_se
 
 test-tsan:
 	$(call ensure_variant,tsan)
-	$(MAKE) CFLAGS="$(CFLAGS_TSAN)" CXXFLAGS="$(CXXFLAGS_TSAN)" objs
+	$(MAKE) CFLAGS="$(CFLAGS_TSAN)" CXXFLAGS="$(CXXFLAGS_TSAN)" objs $(XTC_LIB)
 	@mkdir -p build/tests
 	@status=0; \
 	for t in $(TSAN_TESTS); do \
 		echo "=== Building $$t under TSan ==="; \
 		$(CC) $(CFLAGS_TSAN) -c -o build/tests/$$t.tsan.o tests/$$t.c || exit 1; \
-		$(CXX) -o build/tests/$$t.tsan build/tests/$$t.tsan.o $(LIB_OBJS) $(LDFLAGS_TSAN) || exit 1; \
+		$(CXX) -o build/tests/$$t.tsan build/tests/$$t.tsan.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS_TSAN) || exit 1; \
 		echo "=== Running $$t under TSan ==="; \
 		TSAN_OPTIONS="halt_on_error=0 exitcode=1" ./build/tests/$$t.tsan || status=1; \
 	done; \
@@ -437,24 +464,24 @@ coverage:
 	lcov --summary build/coverage/coverage.info --rc lcov_branch_coverage=1
 	@echo "=== HTML report: build/coverage/html/index.html ==="
 
-bench: $(LIB_OBJS) tools/bench_simd.c
+bench: $(LIB_OBJS) $(XTC_LIB) tools/bench_simd.c
 	@mkdir -p build/tools
 	$(CC) $(CFLAGS_RELEASE) $(SIMD_TEST_FLAGS) -o build/tools/bench_simd \
-	    tools/bench_simd.c $(LIB_OBJS) $(LDFLAGS) -lstdc++
+	    tools/bench_simd.c $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) -lstdc++
 	@echo "=== Running Phase 16-S SIMD Microbenchmarks ==="
 	@build/tools/bench_simd
 
-build/tools/bench_full: $(LIB_OBJS) tools/bench_full.c
+build/tools/bench_full: $(LIB_OBJS) $(XTC_LIB) tools/bench_full.c
 	@mkdir -p build/tools
 	$(CC) $(CFLAGS_RELEASE) -mavx512vnni -mavxvnni -o $@ \
-	    tools/bench_full.c $(LIB_OBJS) $(LDFLAGS)
+	    tools/bench_full.c $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
 
 # Q2_0 VNNI kernel A/B micro-benchmark (ref vs optimized row dot in one
 # binary — see docs/architecture/CEILING_CALCULATION.md §7 option A)
-bench-q2: $(LIB_OBJS) tools/bench_q2_0.c
+bench-q2: $(LIB_OBJS) $(XTC_LIB) tools/bench_q2_0.c
 	@mkdir -p build/tools
 	$(CC) $(CFLAGS_RELEASE) -o build/tools/bench_q2_0 \
-	    tools/bench_q2_0.c $(LIB_OBJS) $(LDFLAGS) -lstdc++
+	    tools/bench_q2_0.c $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) -lstdc++
 	@build/tools/bench_q2_0
 
 clean:

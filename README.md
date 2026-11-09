@@ -30,7 +30,7 @@ davros --model SmolLM2-135M-Instruct-f16.gguf --server --port 8080   # web chat 
 The installer checks the release checksum and needs no root. To build from source instead:
 
 ```bash
-git clone https://codeberg.org/gregburd/davros.git && cd davros
+git clone --recurse-submodules https://codeberg.org/gregburd/davros.git && cd davros
 make demo   # builds, downloads SmolLM2-135M, prints "The capital of France is Paris."
 ```
 

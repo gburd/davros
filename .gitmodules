@@ -1,0 +1,3 @@
+[submodule "third_party/libxtc"]
+	path = third_party/libxtc
+	url = https://codeberg.org/gregburd/libxtc.git

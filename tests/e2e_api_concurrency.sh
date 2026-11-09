@@ -31,7 +31,7 @@ if [ ! -x "$BIN" ]; then
 fi
 
 SERVER_LOG=$(mktemp)
-$BIN --model "$MODEL" --port "$PORT" --server --web-ui off > "$SERVER_LOG" 2>&1 &
+$BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics > "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 trap 'kill -TERM $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null' EXIT
 
@@ -48,15 +48,21 @@ fi
 pass "server ready on port $PORT"
 
 # --- Concurrency: fire a slow generation in the background, then a second
-# request almost immediately -- the second must get 429, not block. ------
+# request while it runs -- the second must get 429, not block. ignore_eos
+# keeps A generating all its tokens (2026-11-09: on a fast host A finished in
+# ~0.2 s, before the old fixed 0.5 s sleep ended, so B saw an idle server).
+# B is sent once /metrics shows A holding the generation slot. ------------
 REQ_A_OUT=$(mktemp)
 (curl -s -o "$REQ_A_OUT" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
     -H "Content-Type: application/json" \
-    -d '{"model":"m","messages":[{"role":"user","content":"Count slowly from one to ten, one number per sentence, with a short explanation for each."}],"max_tokens":150,"temperature":0,"stream":false,"response_format":{"type":"json_object"}}' \
+    -d '{"model":"m","messages":[{"role":"user","content":"Count slowly from one to ten, one number per sentence, with a short explanation for each."}],"max_tokens":400,"ignore_eos":true,"temperature":0,"stream":false,"response_format":{"type":"json_object"}}' \
     > "${REQ_A_OUT}.code") &
 REQ_A_PID=$!
 
-sleep 0.5   # let request A actually acquire generation_mutex and start generating
+for _ in $(seq 1 200); do
+    curl -s "http://127.0.0.1:$PORT/metrics" | grep -q '^davros_generation_slots_busy 1$' && break
+    sleep 0.05
+done
 
 code_b=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
     -H "Content-Type: application/json" \

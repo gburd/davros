@@ -1,0 +1,30 @@
+#ifndef DAVROS_RUNTIME_XTC_RT_H
+#define DAVROS_RUNTIME_XTC_RT_H
+
+/*
+ * runtime/xtc_rt — davros's process-wide libxtc settings (2026-11-08, design
+ * docs/design/libxtc-architecture.md P0).
+ *
+ * Call davros_rt_init() once, before the first xtc_app/xtc_loop is created.
+ * It sets the fiber stack size and the blocking-pool size. Model compute,
+ * tokenization and template rendering never run on a fiber (they use device
+ * threads or the blocking pool), so 256 KiB covers the HTTP and engine procs
+ * with room to spare: one generation's peak was measured at 31 KB release,
+ * 127 KB under ASan+UBSan (design §2.3).
+ */
+
+#include <stddef.h>
+
+#define DAVROS_RT_STACK_BYTES   (256u * 1024u)
+#define DAVROS_RT_BLOCKING_POOL 4
+
+/* Returns 0, or a negative libxtc error code. Idempotent. */
+int davros_rt_init(void);
+
+/* Joins the blocking pool's threads; for orderly exit and leak-checked tests. */
+void davros_rt_shutdown(void);
+
+/* libxtc's version string, e.g. "2.1.2". */
+const char *davros_rt_version(void);
+
+#endif /* DAVROS_RUNTIME_XTC_RT_H */

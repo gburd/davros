@@ -4,6 +4,20 @@
 > Read at session start. Last updated: 2026-11-08. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-09 — libxtc P0: submodule at v2.1.2, built per variant, server initialises it
+
+- Owner asked why libxtc was not in the code yet; P0 of `docs/design/libxtc-architecture.md`
+  landed: submodule `third_party/libxtc` @ `v2.1.2`; Makefile builds `build/xtc/libxtc.a` with
+  libxtc's own `dist/configure` (`--with-tls=none --with-accel=no`, epoll on Linux) using the
+  variant's CFLAGS minus davros's dialect/warning/include/define flags, so ASan/UBSan/TSan/dist
+  flags match; it sits under `build/` so the variant stamp wipe rebuilds it. CMake mirrors it with
+  `ExternalProject` (plus an ASan copy for the test targets). Headers come in with `-isystem`
+  (davros stays `-std=c99 -Wpedantic`, zero warnings).
+- `src/runtime/xtc_rt.c`: 256 KiB fiber stacks, 4-thread blocking pool, `--version` line; the
+  server calls `davros_rt_init()` before starting. No request path uses libxtc yet; P1 (HTTP on
+  fibers) and P2 (engine proc) are next.
+- Dist binary's `ldd` is unchanged (libc, libm and glibc's libpthread stub, as before).
+
 ### 2026-11-08 — Owner decisions on the davros direction
 
 - Server runs one I/O loop; multi-loop only once measured as the bottleneck.

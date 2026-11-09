@@ -77,6 +77,43 @@ include_directories(${CMAKE_SOURCE_DIR}/include)
 find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------------------
+# libxtc (third_party/libxtc submodule), built with its own dist/configure,
+# out of source, like the Makefile. The ASan flavour backs the test targets,
+# which compile the library sources with -fsanitize=address,undefined.
+# ---------------------------------------------------------------------------
+include(ExternalProject)
+set(XTC_SRC ${CMAKE_SOURCE_DIR}/third_party/libxtc)
+if(NOT EXISTS ${XTC_SRC}/dist/configure)
+    message(FATAL_ERROR "libxtc sources missing: run  git submodule update --init third_party/libxtc")
+endif()
+set(XTC_CONF --with-tls=none --with-accel=no)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND XTC_CONF --with-io-backend=epoll)
+endif()
+function(davros_add_libxtc name cflags)
+    set(bin ${CMAKE_BINARY_DIR}/${name})
+    ExternalProject_Add(${name}_build
+        SOURCE_DIR ${XTC_SRC}
+        BINARY_DIR ${bin}
+        CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER} "CFLAGS=${cflags}" "LDFLAGS=${ARGN}"
+                          ${XTC_SRC}/dist/configure ${XTC_CONF}
+        BUILD_COMMAND make libxtc.a
+        INSTALL_COMMAND ""
+        BUILD_BYPRODUCTS ${bin}/libxtc.a)
+    file(MAKE_DIRECTORY ${bin})
+    add_library(${name} STATIC IMPORTED GLOBAL)
+    set_target_properties(${name} PROPERTIES IMPORTED_LOCATION ${bin}/libxtc.a
+        INTERFACE_INCLUDE_DIRECTORIES "${XTC_SRC}/src/inc;${bin}"
+        INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${XTC_SRC}/src/inc;${bin}")
+    add_dependencies(${name} ${name}_build)
+endfunction()
+if(DAVROS_DIST)
+    davros_add_libxtc(xtc "-O2 -march=x86-64-v2 -mtune=generic")
+else()
+    davros_add_libxtc(xtc "-O2 -g")
+endif()
+
+# ---------------------------------------------------------------------------
 # Compiler flags
 # ---------------------------------------------------------------------------
 if(MSVC)
@@ -214,6 +251,7 @@ set(THREADING_SOURCES
     src/threading/cpu_probe.c
     src/threading/thread_pool.c
     src/threading/cache_probe.c
+    src/runtime/xtc_rt.c
 )
 
 set(TOKENIZER_SOURCES
@@ -388,7 +426,7 @@ set(SOURCES
 # Main target
 # ---------------------------------------------------------------------------
 add_executable(davros src/cli/main.c ${SOURCES})
-target_link_libraries(davros PRIVATE Threads::Threads m)
+target_link_libraries(davros PRIVATE xtc Threads::Threads m)
 
 # Portable multiversioning (mirrors the Makefile `dist` per-file ISA rules):
 # each SIMD kernel TU carries its own ISA; simd_dispatch.c stays at the baseline
@@ -435,11 +473,15 @@ if(ENABLE_TESTS)
     set(LIB_SOURCES ${SOURCES})
     list(FILTER LIB_SOURCES EXCLUDE REGEX ".*cli/main\\.c$")
 
+    if(NOT MSVC)
+        davros_add_libxtc(xtc_asan "-g -O1 -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer"
+                          "-fsanitize=address -fsanitize=undefined")
+    endif()
     file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "tests/*.c")
     foreach(TEST_SRC ${TEST_SOURCES})
         get_filename_component(TEST_NAME ${TEST_SRC} NAME_WE)
         add_executable(${TEST_NAME} ${TEST_SRC} ${LIB_SOURCES})
-        target_link_libraries(${TEST_NAME} PRIVATE Threads::Threads m)
+        target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads m)
         # Always build tests with debug flags for sanitizer coverage
         target_compile_options(${TEST_NAME} PRIVATE
             $<$<NOT:$<C_COMPILER_ID:MSVC>>:-g -O0 -fsanitize=address -fsanitize=undefined>
