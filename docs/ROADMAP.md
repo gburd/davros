@@ -105,17 +105,23 @@ floki), safetensors loading, vision rewritten.
   Core ML, OpenVINO and ONNX Runtime do not; they use a waiter thread with `xtc_promise`, or on
   Linux a host callback writing an `eventfd`.
 
-## Decisions for the owner
+## Decisions
 
-1. Single I/O loop as the long-term server default? (design §7 q1)
-2. TLS in scope, and if so static OpenSSL in `make dist` or a separate asset? (q2)
-3. First GPU backend: the reports recommend Vulkan (widest hardware, pollable fence, CI via
-   lavapipe, runs on floki), then Metal, then CUDA. (models §5)
-4. Big-endian (sparcv9): refuse with a clear error, or byte-swap GGUF? The audit recommends
-   refusing. (portability §1.13)
-5. Backends as `dlopen` modules so the main binary stays MIT-only? (models §4.6)
-6. Fixes still open from the design review (design §7 q14): wall-clock queue deadlines, no
+Settled by the owner, 2026-11-08:
+
+| Question | Decision |
+|---|---|
+| I/O loops in the server | One loop. Add more only when measurement shows the loop is the bottleneck. |
+| TLS | Yes eventually, not in v1. |
+| First GPU backend | Vulkan (then Metal, then CUDA/HIP). |
+| Big-endian hosts | Not supported for now: refuse with a clear error. sparcv9 Solnix waits. |
+| Where davros lives | Codeberg, `gregburd/davros`, branch `master`. |
+
+Still open:
+
+1. Backends as `dlopen` modules so the main binary stays MIT-only? (models §4.6)
+2. Fixes still open from the design review (design §7 q14): wall-clock queue deadlines, no
    socket timeouts in tensor RPC, no HTTP read deadline, racy `ApiContext.running`, a thread
    join on the request path in the update checker. Fold into Stage 2 or ship separately?
-7. Push `rename-davros` to Codeberg `master` (the old project's GitHub CI workflows remain; the
-   Codeberg repo has Forgejo Actions enabled).
+3. CI: the workflows are GitHub Actions under `.github/workflows/`; Codeberg runs Forgejo
+   Actions, which needs a runner and possibly workflow changes.

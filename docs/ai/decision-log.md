@@ -4,11 +4,20 @@
 > Read at session start. Last updated: 2026-11-08. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-08 — Owner decisions on the davros direction
+
+- Server runs one I/O loop; multi-loop only once measured as the bottleneck.
+- TLS: wanted eventually, not in v1 (libxtc built `--with-tls=none` until then).
+- First GPU backend: Vulkan.
+- Big-endian hosts: unsupported for now; GGUF loading refuses them with a clear error.
+- davros is hosted at codeberg.org/gregburd/davros, `master`.
+- Still open: `dlopen` backend modules; when to land the design-review fixes; CI on Forgejo.
+
 ### 2026-11-08 — davros direction: libxtc in the server, own scheduler, Vulkan first (proposed)
 
 - Inputs: `docs/research/llm-engines-survey.md`, `docs/design/libxtc-architecture.md`,
   `docs/research/models-and-accelerators.md`, `docs/research/portability-audit.md`; order of work
-  in `docs/ROADMAP.md`. Status: proposed; the owner's open decisions are listed there.
+  in `docs/ROADMAP.md`. Status: accepted with the owner decisions in the entry above.
 - libxtc runs the `--server` path only at first: one `xtc_app`, one I/O loop, pinned procs, HTTP
   on fibers, one supervised `engine` proc replacing `generation_mutex`/`GenQueue`/`CancelState`.
 - The K-5 SIMD spin pool stays (bandwidth-bound tight loops must not migrate or yield); a

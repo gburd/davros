@@ -992,6 +992,9 @@ thread (below).
 
 ## 7. Open questions for the owner
 
+Answered 2026-11-08 (see `docs/ROADMAP.md` § Decisions): q1 one loop until measured as the
+bottleneck; q2 TLS later, not in v1; q8 Vulkan first; davros lives on Codeberg `master`.
+
 1. **One I/O loop by default.** Is a single loop acceptable as the long-term default?
    davros is a local, loopback-bound server, and a single loop avoids the whole migration
    bug class. Multi-loop would need migratable procs and measurement.
