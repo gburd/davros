@@ -5,7 +5,7 @@
  * gguf_reader.h — Phase 34.2: GGUF Format Reader
  *
  * Parses the GGUF binary format used by llama.cpp and the broader
- * open-source LLM ecosystem. Supports little-endian GGUF v1, v2, and v3.
+ * open-source LLM ecosystem. Supports little-endian GGUF v2 and v3.
  *
  * Scope: header parsing + tensor metadata only. Weight data is accessed
  * via the returned tensor descriptors (zero-copy pointer into the mmap).
@@ -120,14 +120,14 @@ typedef struct {
 
 /* ── Parsed GGUF header ─────────────────────────────────────────────────── */
 typedef struct {
-    uint32_t    version;           /* GGUF version (1, 2, or 3) */
+    uint32_t    version;           /* GGUF version (2 or 3) */
     uint64_t    n_tensors;
     uint64_t    n_meta;
 
     GGUFMeta    meta[GGUF_MAX_META_KEYS];
     GGUFTensor  tensors[GGUF_MAX_TENSORS];
 
-    size_t      alignment;         /* general.alignment (default 32; 1 for v1) */
+    size_t      alignment;         /* general.alignment (default 32) */
     const void *data_region;       /* pointer to start of tensor data */
     size_t      data_region_size;
 

@@ -1,7 +1,9 @@
 /*
  * test_gguf_header.c — GGUF header parsing: little-endian field reads,
  * general.alignment, and the refusal of big-endian files and hosts
- * (portability audit 1.13/1.14, Phase 0.3).
+ * (portability audit 1.13/1.14, Phase 0.3); refusal of crafted files
+ * (nested arrays, wrapping tensor sizes, more than 4 dims, GGUF v1,
+ * misaligned tensor data).
  *
  * The writer below emits every field byte by byte in little-endian order, so
  * the expected values hold whatever the host byte order is.
@@ -268,6 +270,141 @@ static void test_no_tensors_unpadded(void) {
     free(w.b);
 }
 
+/* One-tensor file: version, optional general.alignment (u32), a filler
+ * string of fill_len bytes (moves the end of the header), then tensor "t"
+ * with the given dims/type/offset, padding to `pad`, and data_bytes of 0x11. */
+static uint8_t *build_tensor_file(size_t *out_n, uint32_t version, uint32_t align,
+                                  size_t fill_len, uint32_t n_dims, const uint64_t *dims,
+                                  GGUFType type, uint64_t offset, size_t pad, size_t data_bytes) {
+    W w = {0};
+    char fill[64];
+    memset(fill, 'x', fill_len);
+    fill[fill_len] = '\0';
+    w_bytes(&w, "GGUF", 4);
+    w_uint(&w, version, 4);
+    w_uint(&w, 1, 8);
+    w_uint(&w, align ? 2 : 1, 8);
+    w_key(&w, "t.fill", GGUF_VAL_STRING); w_str(&w, fill);
+    if (align) { w_key(&w, "general.alignment", GGUF_VAL_UINT32); w_uint(&w, align, 4); }
+    w_str(&w, "t");
+    w_uint(&w, n_dims, 4);
+    for (uint32_t d = 0; d < n_dims; d++) w_uint(&w, dims[d], 8);
+    w_uint(&w, (uint32_t)type, 4);
+    w_uint(&w, offset, 8);
+    w_pad(&w, pad);
+    for (size_t i = 0; i < data_bytes; i++) { uint8_t v = 0x11; w_bytes(&w, &v, 1); }
+    *out_n = w.n;
+    return w.b;
+}
+
+static TernaryError parse_file(uint8_t *buf, size_t n, char *err, size_t err_sz) {
+    GGUFHeader *hdr = (GGUFHeader *)calloc(1, sizeof(*hdr));
+    TernaryError e = parse_capture(hdr, buf, n, err, err_sz);
+    gguf_header_free(hdr);
+    free(hdr);
+    return e;
+}
+
+/* An array whose elements are arrays: refused (llama.cpp does the same).
+ * 200k levels used to recurse once per level and overflow the stack. */
+static void test_nested_array_refused(void) {
+    static const uint64_t levels[] = { 1, 200000 };
+    for (size_t k = 0; k < 2; k++) {
+        W w = {0};
+        w_bytes(&w, "GGUF", 4);
+        w_uint(&w, 3, 4);
+        w_uint(&w, 0, 8);
+        w_uint(&w, 1, 8);
+        w_key(&w, "t.nested", GGUF_VAL_ARRAY);
+        for (uint64_t i = 0; i < levels[k]; i++) {   /* array of 1 array of 1 ... */
+            w_uint(&w, GGUF_VAL_ARRAY, 4);
+            w_uint(&w, 1, 8);
+        }
+        w_uint(&w, GGUF_VAL_UINT8, 4);                /* innermost: 1 u8 */
+        w_uint(&w, 1, 8);
+        w_uint(&w, 7, 1);
+        char err[256];
+        TernaryError e = parse_file(w.b, w.n, err, sizeof(err));
+        TEST_ASSERT(e == TN_ERR_INVALID_WEIGHTS && strstr(err, "arrays of arrays") != NULL,
+                    levels[k] == 1 ? "array of arrays refused" : "200k nested arrays refused");
+        free(w.b);
+    }
+}
+
+/* Dims whose product, or its size in bytes, does not fit in size_t: refused.
+ * 2^32 x 2^32 F32 wrapped to 0 bytes and passed the fits-in-file check. */
+static void test_tensor_size_overflow_refused(void) {
+    static const struct { uint32_t n; uint64_t d[2]; const char *what; } cases[] = {
+        { 2, { 1ull << 32, 1ull << 32 }, "2^32 x 2^32 elements refused" },
+        { 1, { 1ull << 62, 0 },          "2^62 F32 elements (2^64 bytes) refused" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t n;
+        uint8_t *buf = build_tensor_file(&n, 3, 0, 0, cases[i].n, cases[i].d,
+                                         GGUF_TYPE_F32, 0, 32, 16);
+        char err[256];
+        TernaryError e = parse_file(buf, n, err, sizeof(err));
+        TEST_ASSERT(e == TN_ERR_INVALID_WEIGHTS && strstr(err, "overflows") != NULL, cases[i].what);
+        free(buf);
+    }
+}
+
+/* n_dims > 4 was capped to 4 without reading the rest, misparsing the file. */
+static void test_more_than_4_dims_refused(void) {
+    static const uint64_t dims[5] = { 4, 1, 1, 1, 1 };
+    size_t n;
+    uint8_t *buf = build_tensor_file(&n, 3, 0, 0, 5, dims, GGUF_TYPE_F32, 0, 32, 16);
+    char err[256];
+    TernaryError e = parse_file(buf, n, err, sizeof(err));
+    TEST_ASSERT(e == TN_ERR_INVALID_WEIGHTS && strstr(err, "5 dimensions") != NULL,
+                "5-dim tensor refused");
+    free(buf);
+}
+
+/* GGUF v1 stores counts and string lengths as u32; refused as llama.cpp does. */
+static void test_v1_refused(void) {
+    static const uint64_t dims[1] = { 4 };
+    size_t n;
+    uint8_t *buf = build_tensor_file(&n, 1, 0, 0, 1, dims, GGUF_TYPE_F32, 0, 32, 16);
+    char err[256];
+    TernaryError e = parse_file(buf, n, err, sizeof(err));
+    TEST_ASSERT(e == TN_ERR_VERSION_MISMATCH && strstr(err, "v1") != NULL, "GGUF v1 refused");
+    free(buf);
+    buf = build_tensor_file(&n, 2, 0, 0, 1, dims, GGUF_TYPE_F32, 0, 32, 16);
+    TEST_ASSERT(parse_file(buf, n, err, sizeof(err)) == TN_OK, "GGUF v2 accepted");
+    free(buf);
+}
+
+/* Tensor data must be aligned to what its type is read as (F32: 4, F16: 2,
+ * I8: 1). general.alignment = 1 or an odd offset could place it anywhere. */
+static void test_misaligned_tensor_data_refused(void) {
+    static const uint64_t dims[1] = { 4 };
+    static const struct {
+        uint32_t align; size_t fill; GGUFType type; uint64_t off; int ok; const char *what;
+    } cases[] = {
+        { 1,  1, GGUF_TYPE_F32, 0, 0, "alignment 1, F32 at an odd address refused" },
+        { 1,  0, GGUF_TYPE_F32, 0, 1, "alignment 1, F32 at a 4-aligned address accepted" },
+        { 0,  0, GGUF_TYPE_F32, 2, 0, "F32 at offset 2 refused" },
+        { 0,  0, GGUF_TYPE_F16, 2, 1, "F16 at offset 2 accepted" },
+        { 0,  0, GGUF_TYPE_F16, 1, 0, "F16 at offset 1 refused" },
+        { 0,  0, GGUF_TYPE_I8,  1, 1, "I8 at offset 1 accepted" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t n;
+        uint8_t *buf = build_tensor_file(&n, 3, cases[i].align, cases[i].fill, 1, dims,
+                                         cases[i].type, cases[i].off,
+                                         cases[i].align ? cases[i].align : 32, 32);
+        char err[256];
+        TernaryError e = parse_file(buf, n, err, sizeof(err));
+        if (cases[i].ok)
+            TEST_ASSERT(e == TN_OK, cases[i].what);
+        else
+            TEST_ASSERT(e == TN_ERR_INVALID_WEIGHTS && strstr(err, "not aligned") != NULL,
+                        cases[i].what);
+        free(buf);
+    }
+}
+
 int main(void) {
     printf("=== GGUF header tests ===\n");
     if (tn_big_endian_host_error()) {
@@ -281,5 +418,10 @@ int main(void) {
     RUN_TEST(test_big_endian_file_refused);
     RUN_TEST(test_truncated_scalar);
     RUN_TEST(test_no_tensors_unpadded);
+    RUN_TEST(test_nested_array_refused);
+    RUN_TEST(test_tensor_size_overflow_refused);
+    RUN_TEST(test_more_than_4_dims_refused);
+    RUN_TEST(test_v1_refused);
+    RUN_TEST(test_misaligned_tensor_data_refused);
     TEST_SUMMARY();
 }

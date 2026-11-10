@@ -1,4 +1,5 @@
 #include "core/gguf_reader.h"
+#include "memory/aligned_alloc.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,7 +64,7 @@ static size_t scalar_size(GGUFValType vtype) {
     }
 }
 
-/* Skip a metadata value of any type (used to skip unknown/array entries). */
+/* Skip one array element: a scalar or a string. */
 static int skip_meta_value(const uint8_t **p, const uint8_t *end, GGUFValType vtype) {
     size_t n = scalar_size(vtype);
     if (n) {
@@ -80,16 +81,7 @@ static int skip_meta_value(const uint8_t **p, const uint8_t *end, GGUFValType vt
             *p += slen;
             break;
         }
-        case GGUF_VAL_ARRAY: {
-            if (!have(*p, end, 12)) return -1;
-            GGUFValType elem_type = (GGUFValType)read_u32(p);
-            uint64_t count = read_u64(p);
-            for (uint64_t i = 0; i < count; i++) {
-                if (skip_meta_value(p, end, elem_type)) return -1;
-            }
-            break;
-        }
-        default: return -1;
+        default: return -1;   /* arrays of arrays are refused by parse_meta_entry */
     }
     return 0;
 }
@@ -134,6 +126,13 @@ static int parse_meta_entry(const uint8_t **p, const uint8_t *end, GGUFMeta *m) 
             if (!have(*p, end, 12)) return -1;
             GGUFValType elem_type = (GGUFValType)read_u32(p);
             uint64_t count        = read_u64(p);
+            /* 2026-11-10: nested arrays recursed once per level, so a crafted
+             * file with ~200k levels overflowed the stack. GGUF readers
+             * (llama.cpp gguf.cpp) refuse them; no davros key uses them. */
+            if (elem_type == GGUF_VAL_ARRAY) {
+                fprintf(stderr, "[gguf] key '%s': arrays of arrays are not supported\n", m->key);
+                return -1;
+            }
             m->val.array.elem_type = elem_type;
             m->val.array.count     = count;
             m->val.array.data      = *p;   /* zero-copy pointer into mmap */
@@ -198,6 +197,26 @@ static size_t gguf_block_size(GGUFType t) {
     }
 }
 
+/* Alignment the data of type t needs: that of ggml's C struct for one
+ * element or block (ggml_half -> 2; ggml_half2, float -> 4; ggml-common.h).
+ * Every block size is a multiple of it, so an aligned start aligns all. */
+static size_t gguf_type_align(GGUFType t) {
+    switch (t) {
+        case GGUF_TYPE_I64:  case GGUF_TYPE_F64:  return 8;
+        case GGUF_TYPE_F32:  case GGUF_TYPE_I32:
+        case GGUF_TYPE_Q4_1: case GGUF_TYPE_Q5_1: case GGUF_TYPE_Q8_1:
+        case GGUF_TYPE_Q2_K: case GGUF_TYPE_Q4_K: case GGUF_TYPE_Q5_K:
+        case GGUF_TYPE_Q8_K: return 4;
+        case GGUF_TYPE_F16:  case GGUF_TYPE_BF16: case GGUF_TYPE_I16:
+        case GGUF_TYPE_Q4_0: case GGUF_TYPE_Q5_0: case GGUF_TYPE_Q8_0:
+        case GGUF_TYPE_Q2_0: case GGUF_TYPE_Q3_K: case GGUF_TYPE_Q6_K:
+        case GGUF_TYPE_IQ2_XXS: case GGUF_TYPE_IQ2_XS: case GGUF_TYPE_IQ2_S:
+        case GGUF_TYPE_IQ3_XXS: case GGUF_TYPE_IQ3_S:  case GGUF_TYPE_IQ1_S:
+        case GGUF_TYPE_IQ4_NL:  case GGUF_TYPE_IQ4_XS: return 2;
+        default:             return 1;   /* I8, IQ1_M (bytes only), I2_S, unknown */
+    }
+}
+
 static size_t gguf_block_elems(GGUFType t) {
     switch (t) {
         case GGUF_TYPE_Q4_0: case GGUF_TYPE_Q4_1:
@@ -216,16 +235,21 @@ static size_t gguf_block_elems(GGUFType t) {
     }
 }
 
-static size_t tensor_size_bytes(const GGUFTensor *t) {
-    uint64_t n_elems = 1;
-    for (uint32_t i = 0; i < t->n_dims; i++) n_elems *= t->dims[i];
+/* Byte size of t's data into *out; -1 if it does not fit in size_t.
+ * 2026-11-10: the product wrapped (2^32 x 2^32 F32 gave 0 bytes), so a
+ * tensor with a huge shape passed the fits-in-file check. */
+static int tensor_size_bytes(const GGUFTensor *t, size_t *out) {
+    size_t n_elems = 1;
+    for (uint32_t i = 0; i < t->n_dims; i++) {
+        if ((uint64_t)(size_t)t->dims[i] != t->dims[i] ||
+            tn_size_mul_overflow(n_elems, (size_t)t->dims[i], &n_elems)) return -1;
+    }
     /* I2_S is not block-structured: n/4 code bytes + F32 scale, padded to 32
      * (ggml_nbytes in bitnet.cpp's ggml.c). */
-    if (t->type == GGUF_TYPE_I2_S) return (size_t)(n_elems / 4) + 32;
-    size_t block_sz = gguf_block_size(t->type);
+    if (t->type == GGUF_TYPE_I2_S) { *out = n_elems / 4 + 32; return 0; }
     size_t block_el = gguf_block_elems(t->type);
-    size_t n_blocks = (size_t)((n_elems + block_el - 1) / block_el);
-    return n_blocks * block_sz;
+    size_t n_blocks = n_elems / block_el + (n_elems % block_el != 0);
+    return tn_size_mul_overflow(n_blocks, gguf_block_size(t->type), out) ? -1 : 0;
 }
 
 /* ── Vision tensor name patterns ────────────────────────────────────────── */
@@ -256,7 +280,8 @@ int gguf_magic_ok(const void *buf) {
 }
 
 TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t mapped_size) {
-    if (!hdr || !mapped_ptr || mapped_size < 24) return TN_ERR_INVALID_ARGS;
+    if (!hdr || !mapped_ptr) return TN_ERR_INVALID_ARGS;
+    if (mapped_size < 24) return TN_ERR_INVALID_WEIGHTS;
 
     memset(hdr, 0, sizeof(*hdr));
 
@@ -289,18 +314,25 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
                 "GGUF (convert it with llama.cpp's gguf_convert_endian.py <file> little)\n");
         return TN_ERR_UNSUPPORTED;
     }
-    if (hdr->version < 1 || hdr->version > 3) {
+    /* 2026-11-10: v1 was accepted, but v1 stores counts and string lengths
+     * as u32 and only the counts were read that way; refused as llama.cpp
+     * does. */
+    if (hdr->version == 1) {
+        fprintf(stderr, "[gguf] GGUF v1 is not supported; convert the file with a current llama.cpp\n");
+        return TN_ERR_VERSION_MISMATCH;
+    }
+    if (hdr->version < 2 || hdr->version > 3) {
         fprintf(stderr, "[gguf] unsupported version: %u\n", hdr->version);
         return TN_ERR_VERSION_MISMATCH;
     }
 
-    hdr->n_tensors = (hdr->version == 1) ? read_u32(&p) : read_u64(&p);
-    hdr->n_meta    = (hdr->version == 1) ? read_u32(&p) : read_u64(&p);
+    hdr->n_tensors = read_u64(&p);
+    hdr->n_meta    = read_u64(&p);
 
     if (hdr->n_tensors > GGUF_MAX_TENSORS || hdr->n_meta > GGUF_MAX_META_KEYS) {
         fprintf(stderr, "[gguf] tensor count %llu or meta count %llu exceeds limit\n",
                 (unsigned long long)hdr->n_tensors, (unsigned long long)hdr->n_meta);
-        return TN_ERR_INVALID_ARGS;
+        return TN_ERR_INVALID_WEIGHTS;
     }
 
     /* Parse metadata */
@@ -308,7 +340,7 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
         GGUFMeta *m = &hdr->meta[i];
         if (parse_meta_entry(&p, end, m) != 0) {
             fprintf(stderr, "[gguf] failed parsing meta entry %llu\n", (unsigned long long)i);
-            return TN_ERR_INVALID_ARGS;
+            return TN_ERR_INVALID_WEIGHTS;
         }
 
         /* Extract convenience fields */
@@ -325,16 +357,21 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
         GGUFTensor *t = &hdr->tensors[i];
         if (read_str(&p, end, t->name, sizeof(t->name))) {
             fprintf(stderr, "[gguf] failed reading tensor %llu name\n", (unsigned long long)i);
-            return TN_ERR_INVALID_ARGS;
+            return TN_ERR_INVALID_WEIGHTS;
         }
-        if (p + 4 > end) return TN_ERR_INVALID_ARGS;
+        if (p + 4 > end) return TN_ERR_INVALID_WEIGHTS;
         t->n_dims = read_u32(&p);
-        if (t->n_dims > 4) { t->n_dims = 4; }  /* cap at 4 for safety */
+        /* 2026-11-10: was capped to 4 without reading the extra dims, so the
+         * rest of the tensor table was parsed from the wrong position. */
+        if (t->n_dims > 4) {
+            fprintf(stderr, "[gguf] tensor '%s' has %u dimensions (at most 4)\n", t->name, t->n_dims);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
         for (uint32_t d = 0; d < t->n_dims; d++) {
-            if (p + 8 > end) return TN_ERR_INVALID_ARGS;
+            if (p + 8 > end) return TN_ERR_INVALID_WEIGHTS;
             t->dims[d] = read_u64(&p);
         }
-        if (p + 12 > end) return TN_ERR_INVALID_ARGS;
+        if (p + 12 > end) return TN_ERR_INVALID_WEIGHTS;
         t->type   = (GGUFType)read_u32(&p);
         t->offset = read_u64(&p);
 
@@ -342,28 +379,28 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
     }
 
     /* The data region starts at the next multiple of general.alignment
-     * (u32 power of two, default 32; GGUF v1 had no padding). 2026-11-10:
-     * the key was ignored and 32 assumed, so a file written with another
-     * alignment got every tensor pointer wrong. */
+     * (u32 power of two, default 32). 2026-11-10: the key was ignored and
+     * 32 assumed, so a file written with another alignment got every
+     * tensor pointer wrong. */
     size_t header_end = (size_t)(p - (const uint8_t *)mapped_ptr);
-    size_t alignment  = (hdr->version >= 2) ? GGUF_DEFAULT_ALIGNMENT : 1;
+    size_t alignment  = GGUF_DEFAULT_ALIGNMENT;
     const GGUFMeta *am = gguf_meta_find(hdr, "general.alignment");
     if (am) {
         if (am->val_type != GGUF_VAL_UINT32 || am->val.u32 == 0 ||
             (am->val.u32 & (am->val.u32 - 1)) != 0) {
             fprintf(stderr, "[gguf] general.alignment must be a u32 power of two\n");
-            return TN_ERR_INVALID_ARGS;
+            return TN_ERR_INVALID_WEIGHTS;
         }
         alignment = am->val.u32;
     }
     hdr->alignment = alignment;
-    if (header_end > (size_t)-1 - (alignment - 1)) return TN_ERR_INVALID_ARGS;
+    if (header_end > (size_t)-1 - (alignment - 1)) return TN_ERR_INVALID_WEIGHTS;
     size_t data_start = (header_end + alignment - 1) & ~(alignment - 1);
     /* No tensors: no data region, and writers do not pad (llama.cpp's
      * vocab-only GGUFs end right after the metadata). They were rejected. */
     if (hdr->n_tensors == 0) data_start = header_end;
 
-    if (data_start > mapped_size) return TN_ERR_INVALID_ARGS;
+    if (data_start > mapped_size) return TN_ERR_INVALID_WEIGHTS;
 
     hdr->data_region      = (const uint8_t *)mapped_ptr + data_start;
     hdr->data_region_size = mapped_size - data_start;
@@ -371,7 +408,11 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
     /* Resolve tensor data pointers */
     for (uint64_t i = 0; i < hdr->n_tensors; i++) {
         GGUFTensor *t = &hdr->tensors[i];
-        size_t sz = tensor_size_bytes(t);
+        size_t sz;
+        if (tensor_size_bytes(t, &sz) != 0) {
+            fprintf(stderr, "[gguf] tensor '%s': size in bytes overflows\n", t->name);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
         /* 2026-10-18: also require the whole tensor to fit. Only the start
          * offset was checked, so a truncated file handed kernels a pointer
          * whose tail ran past the mapping. Q2_0's size is informational
@@ -386,6 +427,15 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
         } else {
             t->data = (const uint8_t *)hdr->data_region + t->offset;
             t->size_bytes = sz;
+            /* 2026-11-10: data at any offset was accepted (general.alignment
+             * 1, or an odd offset), and the loader and kernels read F32/F16
+             * data through typed pointers: undefined behaviour, a fault on
+             * strict-alignment CPUs. */
+            size_t ta = gguf_type_align(t->type);
+            if ((uintptr_t)t->data % ta != 0) {
+                fprintf(stderr, "[gguf] tensor '%s' data is not aligned to %zu bytes\n", t->name, ta);
+                return TN_ERR_INVALID_WEIGHTS;
+            }
         }
     }
 

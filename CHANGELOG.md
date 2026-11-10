@@ -47,9 +47,11 @@ section becomes the version's entry and is published as its release notes. Writi
 - Refuse a big-endian GGUF file with a message saying how to convert it, and refuse to start on a big-endian host ("davros does not support big-endian hosts yet"), instead of failing with `bad magic` or producing wrong output.
 - Fix a GGUF file cut off inside a metadata value being read past its end; it is now rejected as malformed.
 - Fix tokenizer-only GGUF files (no tensors, such as llama.cpp's `models/ggml-vocab-*.gguf`) being rejected with "Failed to parse GGUF header" unless padded to 32 bytes.
+- Refuse GGUF v1 files ("GGUF v1 is not supported"); they were read with the v2 layout and failed later with unrelated errors.
 
 ### Security
 
+- Refuse crafted GGUF files that crashed or misled the loader: a metadata array nested in arrays (about 200,000 levels overflowed the stack), a tensor shape whose byte size wraps around (2^32 × 2^32 F32 was accepted as 0 bytes), a tensor with more than 4 dimensions (the rest of the file was then misread), and tensor data not aligned for its type (read through misaligned pointers; a fault on strict-alignment CPUs). Each is now refused with a message saying why.
 - Fix a server crash from one request: a `chat_template` with deeply nested parentheses (thousands of `(`) or a macro that calls itself overflowed the stack in the template parser and renderer. Nesting is now capped at 64 levels and such a template is refused with HTTP 400. Affects Project Zero 0.2.0 and earlier with `--server`, where per-request templates are allowed by default.
 
 ## [0.2.0] - 2026-10-22
