@@ -39,6 +39,7 @@ section becomes the version's entry and is published as its release notes. Writi
 - Add `--max-connections <N>` (default 256): client connections served at once; more wait in the listen backlog until one closes. Before, there was no limit.
 - Add the `davros_connections` gauge to `/metrics`.
 - Keep serving when the scheduler crashes: the server restarts it, answers the requests that were generating with `503`, `Retry-After: 1` and an error of type `engine_restarted` with `"retryable": true` (an SSE error event for streams), and keeps queued requests in order. More than five crashes in a minute stop the server with exit code 1. A crash in the code that serves one connection now ends only that connection. `/metrics` counts restarts in `davros_engine_restarts_total`.
+- Add `POST /v1/completions`: a text prompt is continued as it is, without the chat template, with the same sampling fields as chat requests; responses use the OpenAI `text_completion` shape, streamed or not, with a final usage chunk. `vllm bench serve --backend openai` runs against it.
 - Add `GET /ready`: `200` while the server accepts generation work, `503` while its scheduler restarts, after a hung step, or during shutdown. `/health` stays a liveness check.
 - Add `--step-timeout <s>` (default 300, `0` = off): when one generation step runs longer, the server logs the state of its processes and exits with code 70 so a service manager can restart it.
 - Add `davros_loop_stalls_total` to `/metrics`: times a server event-loop run took over 20 ms (a sign that blocking work ran on the loop).

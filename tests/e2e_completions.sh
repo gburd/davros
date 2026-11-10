@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# tests/e2e_completions.sh — POST /v1/completions (ROADMAP Stage 3.0,
+# 2026-11-10): the OpenAI text_completion shape that `vllm bench serve
+# --backend openai` and llama.cpp clients read.
+#   - non-streaming: object text_completion, choices[0].text, usage;
+#   - the prompt is fed as is (no chat template): a greedy continuation of
+#     "The capital of France is" contains "Paris";
+#   - streaming with stream_options.include_usage: text chunks, a chunk with
+#     finish_reason, a usage chunk with "choices": [], then [DONE];
+#   - prompt as a one-string array is accepted; token ids, several prompts,
+#     a missing prompt and echo=true get 400 naming the field.
+# Usage: tests/e2e_completions.sh <model.gguf>
+set -u
+MODEL="${1:?usage: e2e_completions.sh <model.gguf>}"
+BIN="./davros"
+PORT=$((24000 + $$ % 10000))
+TMP=$(mktemp -d)
+n_pass=0; n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+SERVER_PID=
+cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
+trap cleanup EXIT
+
+$BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check > "$TMP/server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 240); do
+    curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+    sleep 0.5
+done
+URL="http://127.0.0.1:$PORT/v1/completions"
+post() { curl -s -o "$TMP/$1.out" -w '%{http_code}' -X POST "$URL" -H "Content-Type: application/json" -d "$2"; }
+
+code=$(post plain '{"model":"m","prompt":"The capital of France is","max_tokens":8,"temperature":0}')
+python3 - "$TMP/plain.out" "$code" <<'PY' && pass "non-streaming text_completion with usage, continues the raw prompt (Paris)" || fail "non-streaming: $(cat "$TMP/plain.out")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert sys.argv[2] == "200"
+assert d["object"] == "text_completion" and d["id"].startswith("cmpl-")
+c = d["choices"][0]
+assert c["index"] == 0 and "Paris" in c["text"] and c["finish_reason"] in ("length", "stop")
+u = d["usage"]
+assert u["prompt_tokens"] > 0 and u["completion_tokens"] == 8 and u["total_tokens"] == u["prompt_tokens"] + 8
+PY
+
+code=$(post stream '{"prompt":["The capital of France is"],"max_tokens":4,"temperature":0,"stream":true,"stream_options":{"include_usage":true},"logprobs":null,"ignore_eos":true}')
+python3 - "$TMP/stream.out" "$code" <<'PY' && pass "streaming: text chunks, finish chunk, usage chunk with no choices, [DONE]" || fail "streaming: $(head -c 600 "$TMP/stream.out")"
+import json, sys
+assert sys.argv[2] == "200"
+events = [l[6:] for l in open(sys.argv[1]).read().split("\n") if l.startswith("data: ")]
+assert events[-1] == "[DONE]"
+chunks = [json.loads(e) for e in events[:-1]]
+text = [c for c in chunks if c["choices"] and c["choices"][0]["finish_reason"] is None]
+fin = [c for c in chunks if c["choices"] and c["choices"][0]["finish_reason"]]
+usage = [c for c in chunks if not c["choices"] and "usage" in c]
+assert len(text) == 4 and all(c["object"] == "text_completion" for c in chunks)
+assert len(fin) == 1 and fin[0]["choices"][0]["finish_reason"] == "length"
+assert len(usage) == 1 and usage[0]["usage"]["completion_tokens"] == 4
+assert chunks.index(usage[0]) == len(chunks) - 1
+PY
+
+for case in 'tokens:{"prompt":[1,2,3]}:prompt' 'many:{"prompt":["a","b"]}:prompt' 'none:{"max_tokens":3}:prompt' 'echo:{"prompt":"x","echo":true}:echo' 'n:{"prompt":"x","n":2}:n'; do
+    name=${case%%:*}; rest=${case#*:}; body=${rest%:*}; param=${rest##*:}
+    code=$(post "$name" "$body")
+    if [ "$code" = "400" ] && grep -q "\"param\":\"$param\"" "$TMP/$name.out"; then
+        pass "400 with param=$param for $name"
+    else
+        fail "$name: [$code] $(cat "$TMP/$name.out")"
+    fi
+done
+
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+echo
+echo "=== $n_pass passed, $n_fail failed ==="
+[ "$n_fail" = 0 ]

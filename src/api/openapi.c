@@ -30,6 +30,12 @@ static const char OPENAPI_JSON_1[] =
 "";   /* C99 caps one literal at 4095 characters; the document is two (joined below). */
 
 static const char OPENAPI_JSON_2[] =
+    "\"/v1/completions\":{\"post\":{\"summary\":\"Create a text completion\","
+      "\"description\":\"prompt (a string, or an array of one string) is fed as it is, without the chat template. "
+        "Same sampling fields and limits as /v1/chat/completions; stream and stream_options.include_usage give text_completion chunks, "
+        "a finish_reason chunk and a usage chunk with no choices. Not supported yet (400 naming the field): token-id prompts, several prompts, echo, suffix.\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid or unsupported field (error.param)\"},"
+        "\"429\":{\"description\":\"Busy\"},\"503\":{\"description\":\"Shutting down, or the engine restarted\"}}}},"
     "\"/v1/chat/completions/cancel\":{\"post\":{\"summary\":\"Cancel an in-flight generation\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"404\":{\"description\":\"No matching in-flight request\"}}}},"
     "\"/v1/watermark/detect\":{\"post\":{\"summary\":\"Score text for the output watermark\","

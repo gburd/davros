@@ -76,6 +76,7 @@
 #include "api/watermark_endpoint.h"
 #include "reasoning/best_of.h"
 #include "reasoning/mcts.h"
+#include "api/json_fields.h"
 #include "api/json_write.h"
 #include "engine/engine.h"
 #include "engine/batch_core.h"
@@ -519,6 +520,7 @@ typedef struct {
     ApiContext  *ctx;
     char        *prompt;            /* owned when free_prompt */
     int          free_prompt;
+    int          completions;       /* POST /v1/completions: raw prompt, text_completion output */
     const char  *roles[CHAT_MAX_MESSAGES];
     const char  *contents[CHAT_MAX_MESSAGES];
 } ChatJob;
@@ -675,7 +677,14 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     /* Per-request templates only when the operator allows them. */
     if (!ctx->server_config.allow_request_template) job->gp.chat_template = NULL;
 
-    if (ctx->tok->chat_template || job->gp.chat_template) {
+    if (cj->completions) {
+        /* /v1/completions: the prompt is fed as it is (BOS + text), no chat
+         * template and no chat turn stops; it was parsed into cj->prompt. */
+        job->gp.raw_prompt = true;
+        job->gp.chat_template = NULL;
+        job->gp.n_messages = 0;
+        job->prompt = cj->prompt;
+    } else if (ctx->tok->chat_template || job->gp.chat_template) {
         /* GGUF tokenizer: the model's own Jinja template renders the whole
          * conversation (system/user/assistant turns). 2026-10-18: this used
          * to forward only the last user message, silently dropping all
@@ -723,9 +732,9 @@ static int chat_job_build(ChatJob *cj, const char **why) {
                                                              : ctx->server_config.prompt_cache;
     char id[32];
     make_id(id, sizeof(id));
-    /* The client sees "chatcmpl-<id>" in the response and sends it back to
-     * POST /v1/chat/completions/cancel. */
-    snprintf(job->public_id, sizeof(job->public_id), "chatcmpl-%s", id);
+    /* The client sees "chatcmpl-<id>" ("cmpl-<id>" for /v1/completions) in
+     * the response and may send it back to POST /v1/chat/completions/cancel. */
+    snprintf(job->public_id, sizeof(job->public_id), "%s-%s", cj->completions ? "cmpl" : "chatcmpl", id);
     job->requester = xtc_self();
     job->free_fn = chat_job_free;
     return 0;
@@ -757,6 +766,45 @@ typedef struct {
     long long    tokens_emitted;
 } ChatOut;
 
+/* /v1/completions output (OpenAI text_completion shape, as vLLM and
+ * llama.cpp's server emit it; `vllm bench serve --backend openai` reads it). */
+static char *completion_json(const ChatJob *cj, const char *text, const char *finish_reason,
+                             int with_usage) {
+    const GenerationStats *gs = &cj->job.stats;
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"id\":"); jb_str(&jb, cj->job.public_id);
+    jb_raw(&jb, ",\"object\":\"text_completion\",\"created\":"); jb_int(&jb, (long long)time(NULL));
+    jb_raw(&jb, ",\"model\":"); jb_str(&jb, cj->ctx->server_config.model_id ? cj->ctx->server_config.model_id : "local");
+    jb_raw(&jb, ",\"choices\":[");
+    if (text) {
+        jb_raw(&jb, "{\"index\":0,\"text\":"); jb_str(&jb, text);
+        jb_raw(&jb, ",\"logprobs\":null,\"finish_reason\":");
+        if (finish_reason) jb_str(&jb, finish_reason); else jb_raw(&jb, "null");
+        jb_raw(&jb, "}");
+    }
+    jb_raw(&jb, "]");
+    if (with_usage) {
+        jb_raw(&jb, ",\"usage\":{\"prompt_tokens\":"); jb_int(&jb, gs->prompt_tokens);
+        jb_raw(&jb, ",\"completion_tokens\":"); jb_int(&jb, gs->completion_tokens);
+        jb_raw(&jb, ",\"total_tokens\":"); jb_int(&jb, gs->prompt_tokens + gs->completion_tokens);
+        jb_raw(&jb, ",\"prompt_tokens_details\":{\"cached_tokens\":"); jb_int(&jb, gs->cached_tokens);
+        jb_raw(&jb, "}}");
+    }
+    jb_raw(&jb, "}");
+    return jb_finish(&jb);
+}
+
+/* One SSE event "data: <json>\n\n". Returns 0, or -1 when the client left. */
+static int sse_event(Conn *c, char *json, int64_t dl) {
+    if (!json) return -1;
+    int rc = conn_write_all(c->fd, "data: ", 6, dl) == 0 &&
+             conn_write_all(c->fd, json, strlen(json), dl) == 0 &&
+             conn_write_all(c->fd, "\n\n", 2, dl) == 0 ? 0 : -1;
+    free(json);
+    return rc;
+}
+
 static void chat_out_headers(ChatOut *o) {
     if (o->headers_sent) return;
     send_response_ex(o->c, 200, "text/event-stream", NULL, 1, o->extra_headers);
@@ -775,7 +823,7 @@ static void cancel_own_job(ChatOut *o) {
 /* Delivers NUL-separated pieces to the client (or the accumulator). */
 static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
     const char *end = p + len;
-    const char *raw_id = o->cj->job.public_id + strlen("chatcmpl-");
+    const char *raw_id = o->cj->job.public_id + strlen(o->cj->completions ? "cmpl-" : "chatcmpl-");
     while (p < end) {
         size_t n = strnlen(p, (size_t)(end - p));
         o->tokens_emitted++;
@@ -784,7 +832,10 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
             chat_out_headers(o);
             /* 2026-10-22: a failed write means the client left — stop instead
              * of generating the rest of the reply for nobody. */
-            if (sse_write_token_dl(o->c->fd, raw_id, p, io_deadline(o->ctx)) < 0) {
+            int wrc = o->cj->completions
+                      ? sse_event(o->c, completion_json(o->cj, p, NULL, 0), io_deadline(o->ctx))
+                      : sse_write_token_dl(o->c->fd, raw_id, p, io_deadline(o->ctx));
+            if (wrc < 0) {
                 o->client_gone = 1;
                 cancel_own_job(o);
             }
@@ -809,7 +860,7 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
 static void chat_out_finish(ChatOut *o) {
     EngineJob *job = &o->cj->job;
     GenerationStats *gs = &job->stats;
-    const char *raw_id = job->public_id + strlen("chatcmpl-");
+    const char *raw_id = job->public_id + strlen(o->cj->completions ? "cmpl-" : "chatcmpl-");
     const char *finish_reason = gen_finish_reason_str(gs->finish_reason);
     metrics_add_tokens(&o->ctx->metrics, o->tokens_emitted);
     if (o->client_gone) return;
@@ -820,10 +871,22 @@ static void chat_out_finish(ChatOut *o) {
         send_error_ex(o->c, 400, "Prompt could not be tokenized for this model", o->extra_headers);
         return;
     }
-    if (o->stream) {
+    if (o->stream && o->cj->completions) {
+        /* finish_reason on its own chunk, then (always) a usage chunk with
+         * no choices, as vLLM sends for stream_options.include_usage. */
+        chat_out_headers(o);
+        int64_t dl = io_deadline(o->ctx);
+        if (sse_event(o->c, completion_json(o->cj, "", finish_reason, 0), dl) == 0 &&
+            sse_event(o->c, completion_json(o->cj, NULL, NULL, 1), dl) == 0)
+            (void)conn_write_all(o->c->fd, "data: [DONE]\n\n", 14, dl);
+    } else if (o->stream) {
         chat_out_headers(o);
         sse_write_done_dl(o->c->fd, raw_id, finish_reason, gs->prompt_tokens,
                           gs->completion_tokens, gs->cached_tokens, io_deadline(o->ctx));
+    } else if (o->cj->completions) {
+        char *json = completion_json(o->cj, o->accum ? o->accum : "", finish_reason, 1);
+        send_response_ex(o->c, 200, "application/json", json, 0, o->extra_headers);
+        free(json);
     } else {
         /* 2026-07-15: build the JSON body first so Content-Length is right. */
         char *json = sse_format_full_response_ex(raw_id, o->accum ? o->accum : "", finish_reason,
@@ -852,25 +915,70 @@ static void api_test_fault_arm_if_marked(const char *body) {
         atomic_store(&g_fault_armed, 1);
 }
 
+/* /v1/completions "prompt": a string, or an array of exactly one string.
+ * Token-id arrays and several prompts are refused (400 naming "prompt"). */
+static int completion_prompt(const char *body, ChatJob *cj, const char **why) {
+    char *s = json_field_string(body, "prompt");
+    if (!s) {
+        char *one[2] = { NULL, NULL };
+        int n = json_field_string_list(body, "prompt", one, 2);
+        if (n == 1) s = one[0];
+        else {
+            for (int i = 0; i < n; i++) free(one[i]);
+            *why = n > 1  ? "Only one prompt per request is supported"
+                 : n == 0 ? "prompt is empty"
+                 : json_field_number(body, "prompt", &(double){0}) || strstr(body, "\"prompt\"")
+                          ? "prompt must be a string (token-id prompts are not supported yet)"
+                          : "Missing 'prompt'";
+            return -1;
+        }
+    }
+    cj->prompt = s;
+    cj->free_prompt = 1;
+    return 0;
+}
+
 static void handle_chat_completions(Conn *c, const char *body_start, size_t body_len,
-                                    ApiContext *ctx, const char *extra_headers) {
+                                    ApiContext *ctx, const char *extra_headers, int completions) {
     char *body = copy_body(body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     ChatJob *cj = (ChatJob *)calloc(1, sizeof(*cj));
     if (!cj) { free(body); send_error_ex(c, 500, "OOM", extra_headers); return; }
     cj->ctx = ctx;
+    cj->completions = completions;
     chat_request_init(&cj->req);
     ParseCall pc = { cj, body, TN_OK };
     if (body_len > HTTP_PARSE_ON_POOL) run_on_pool(pool_parse, &pc);   /* image uploads */
     else pool_parse(&pc);
     api_test_fault_arm_if_marked(body);
+    const char *prompt_why = NULL;
+    int prompt_bad = completions && pc.rc == TN_OK && completion_prompt(body, cj, &prompt_why) != 0;
+    if (completions && !cj->req.unsupported) {
+        /* Completion-only fields davros does not implement. */
+        int b = 0;
+        if (json_field_bool(body, "echo", &b) && b)
+            cj->req.unsupported = "echo", cj->req.unsupported_why = "echo is not supported yet";
+        char *sfx = json_field_string(body, "suffix");
+        if (sfx && sfx[0])
+            cj->req.unsupported = "suffix", cj->req.unsupported_why = "suffix is not supported";
+        free(sfx);
+    }
     free(body);
     if (pc.rc != TN_OK) {
         chat_job_free(&cj->job);
         send_error_ex(c, 400, "Invalid JSON in request body", extra_headers);
         return;
     }
-    if (cj->req.num_messages == 0) {
+    if (prompt_bad) {
+        char eb[320];
+        snprintf(eb, sizeof(eb),
+                 "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\",\"param\":\"prompt\"}}",
+                 prompt_why);
+        chat_job_free(&cj->job);
+        send_response_ex(c, 400, "application/json", eb, 0, extra_headers);
+        return;
+    }
+    if (!completions && cj->req.num_messages == 0) {
         chat_job_free(&cj->job);
         send_error_ex(c, 400, "No messages in request", extra_headers);
         return;
@@ -1212,7 +1320,9 @@ static void handle_connection(Conn *c) {
     } else if (get && strcmp(req.path, "/openapi.json") == 0) {
         handle_get_openapi(c, extra_headers);
     } else if (post && strcmp(req.path, "/v1/chat/completions") == 0) {
-        handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers);
+        handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0);
+    } else if (post && strcmp(req.path, "/v1/completions") == 0) {
+        handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 1);
     } else if (post && strcmp(req.path, "/v1/chat/completions/cancel") == 0) {
         handle_cancel(c, req.body, req.body_len, ctx, extra_headers);
     } else if (get && ctx->server_config.web_ui != WEBUI_MODE_OFF) {

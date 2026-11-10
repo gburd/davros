@@ -159,6 +159,9 @@ jobs:
       - name: Server I/O (idle connections, client timeout, connection cap, drain)
         run: tests/e2e_server_io.sh models/smollm2-q8_0.gguf
 
+      - name: Text completions (/v1/completions shape for vllm bench serve)
+        run: tests/e2e_completions.sh models/smollm2-q8_0.gguf
+
       - name: Engine restart (scheduler crash mid-request; the server keeps serving)
         run: tests/e2e_engine_restart.sh models/smollm2-q8_0.gguf
 

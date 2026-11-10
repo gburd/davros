@@ -149,6 +149,12 @@ the CLI.
 | `GET /docs`, `GET /openapi.json` | Interactive API docs / OpenAPI 3.0 spec |
 | `GET /`, `GET /assets/*` | The web UI (see `--web-ui` above) |
 
+`POST /v1/completions` takes a `prompt` (a string, or an array of one string) and feeds it to the
+model as it is, without the chat template; it accepts the same sampling fields as chat requests
+and answers in the OpenAI `text_completion` shape (streamed with `"stream": true`, with a final
+usage chunk). Token-id prompts, several prompts per request, `echo` and `suffix` get `400` for
+now. This is the endpoint `vllm bench serve --backend openai` uses.
+
 Chat completion requests accept, besides `messages`/`stream`/`max_tokens`/`temperature`/`top_p`:
 `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`,
 `penalty_last_n`, `seed`, `stop` (string or array), `response_format: {"type":"json_object"}` (the reply is then one JSON object or array: it starts with `{` or `[` and ends at the matching bracket)

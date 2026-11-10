@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-10 — POST /v1/completions (ROADMAP Stage 3.0, first part)
+- `api/http_server.c`: `ChatJob.completions`; `completion_prompt` (string or one-string
+  array); `raw_prompt` generation (no template, no chat stops); `completion_json` /
+  `sse_event` for `text_completion` bodies and chunks (finish chunk + usage chunk with no
+  choices + `[DONE]`); `echo`/`suffix` refused; ids `cmpl-…`. OpenAPI entry; CI step.
+- Tests: `tests/e2e_completions.sh` (7 checks); vLLM's `endpoint_request_func.py` driven by
+  `/scratch/davros/benchclient/vllm_client_check.py`: openai and openai-chat 40/40 each at
+  concurrency 8 with `--parallel 4`.
+
 ### 2026-11-10 — Refuse unsupported chat request fields (ROADMAP Stage 1.6)
 - `api/json_parse.c` records the first known-but-unsupported field in
   `ChatRequest.unsupported` (`n` > 1, `logprobs`, `top_logprobs`, `tools`/`functions`,
