@@ -115,6 +115,9 @@ A change is done only when:
   planned work — a fix that isn't verified is just a different unverified change.
 
 ## Version control & branch hygiene
+- Before pushing a commit that adds files: `git ls-files --others --ignored --exclude-standard
+  src include tests tools` must list no source file (a global ignore rule once hid
+  `src/core/hist.c`, 2026-11-10), and a clean worktree of HEAD must build.
 - Integrate into `master` via small PRs (don't push directly); keep each PR's branch short-lived.
 - **Delete a feature/fix branch as soon as its PR is merged** — keep the remote to `master` plus
   only actively-developed branches. No stale or duplicate branches.

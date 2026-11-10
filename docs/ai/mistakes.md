@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — Two new source files never reached Codeberg; master did not build from a clone
+- The serving-metrics commit (63f6268) added `src/core/hist.c` and `include/core/hist.h`, but
+  a global gitignore rule `core` (for core dumps) on werk matches the `core/` source
+  directories, so `git add -A` skipped both and four later commits built only in the working
+  tree that had them. Found when the AWS bench host's fresh clone failed to build. Fixed in
+  b5d4900; the repo's `.gitignore` re-includes `src/core/`, `include/core/`, `tests/core/`.
+- Prevention: before pushing a commit that adds files, list ignored files under the source
+  directories (`git ls-files --others --ignored --exclude-standard src include tests tools`)
+  and build a clean worktree of HEAD. Added to the commit checklist in
+  `docs/ai/engineering-rules.md`.
+
 ### 2026-11-10 — The chat-template depth guard missed loop-parsed chains; no render budget
 - The 2026-11-08 fix bounded recursion in the parser, but `+`, `~`, `.attr`, `[i]`, `|filter`,
   `and`/`or` are parsed by loops, so `{{ x+1+1+... }}` built a left-deep tree of any height that
