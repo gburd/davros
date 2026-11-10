@@ -228,7 +228,9 @@ int main(int argc, char **argv) {
         unsigned char file_magic[4];
         size_t n = fread(file_magic, 1, sizeof(file_magic), magic_f);
         fclose(magic_f);
-        is_gguf = (n == sizeof(file_magic) && gguf_magic_ok(file_magic));
+        /* "FUGG" (big-endian GGUF) goes to the GGUF reader, which says so. */
+        is_gguf = (n == sizeof(file_magic) &&
+                   (gguf_magic_ok(file_magic) || memcmp(file_magic, "FUGG", 4) == 0));
     }
 
     /* ── SIMD backend selection ─────────────────────────────────────────── */

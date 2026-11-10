@@ -47,6 +47,7 @@ section becomes the version's entry and is published as its release notes. Writi
 - Refuse a big-endian GGUF file with a message saying how to convert it, and refuse to start on a big-endian host ("davros does not support big-endian hosts yet"), instead of failing with `bad magic` or producing wrong output.
 - Fix a GGUF file cut off inside a metadata value being read past its end; it is now rejected as malformed.
 - Fix tokenizer-only GGUF files (no tensors, such as llama.cpp's `models/ggml-vocab-*.gguf`) being rejected with "Failed to parse GGUF header" unless padded to 32 bytes.
+- Fix a model that fails to load reporting "Invalid arguments": the message now names the cause ("Unsupported file version", "Invalid or corrupted weights", ...), and a big-endian GGUF gets the GGUF reader's explanation instead of "Invalid model configuration."
 - Refuse GGUF v1 files ("GGUF v1 is not supported"); they were read with the v2 layout and failed later with unrelated errors.
 
 ### Security

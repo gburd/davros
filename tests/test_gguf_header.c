@@ -3,12 +3,13 @@
  * general.alignment, and the refusal of big-endian files and hosts
  * (portability audit 1.13/1.14, Phase 0.3); refusal of crafted files
  * (nested arrays, wrapping tensor sizes, more than 4 dims, GGUF v1,
- * misaligned tensor data).
+ * misaligned tensor data) and load_gguf_model passing the error through.
  *
  * The writer below emits every field byte by byte in little-endian order, so
  * the expected values hold whatever the host byte order is.
  */
 #include "core/gguf_reader.h"
+#include "cli/model_load.h"
 #include "test_harness.h"
 
 #include <stdint.h>
@@ -405,6 +406,43 @@ static void test_misaligned_tensor_data_refused(void) {
     }
 }
 
+/* load_gguf_model returns the reader's error, not TN_ERR_INVALID_ARGS
+ * (which the CLI printed as "Invalid arguments"). */
+static void test_load_passes_error_through(void) {
+    char dir[256];
+    const char *tmp = getenv("TMPDIR");
+    snprintf(dir, sizeof(dir), "%s/davros_gguf_hdr_XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) { TEST_ASSERT(0, "mkdtemp"); return; }
+    static const uint64_t dims[1] = { 4 };
+    static const struct { uint32_t version; size_t cut; TernaryError want; const char *what; } cases[] = {
+        { 1, 0,  TN_ERR_VERSION_MISMATCH, "v1 file -> TN_ERR_VERSION_MISMATCH" },
+        { 3, 20, TN_ERR_INVALID_WEIGHTS,  "truncated file -> TN_ERR_INVALID_WEIGHTS" },
+    };
+    LoadedModel *lm = (LoadedModel *)calloc(1, sizeof(*lm));
+    char path[300];
+    snprintf(path, sizeof(path), "%s/m.gguf", dir);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t n;
+        uint8_t *buf = build_tensor_file(&n, cases[i].version, 0, 0, 1, dims, GGUF_TYPE_F32, 0, 32, 16);
+        FILE *f = fopen(path, "wb");
+        if (f) { fwrite(buf, 1, cases[i].cut ? n - cases[i].cut : n, f); fclose(f); }
+        free(buf);
+        fflush(stderr);
+        int saved = dup(2);
+        FILE *devnull = fopen("/dev/null", "w");
+        if (devnull) dup2(fileno(devnull), 2);
+        TernaryError e = load_gguf_model(lm, path, false, 1, NULL, false);
+        fflush(stderr);
+        dup2(saved, 2);
+        close(saved);
+        if (devnull) fclose(devnull);
+        TEST_ASSERT(e == cases[i].want, cases[i].what);
+    }
+    free(lm);
+    unlink(path);
+    rmdir(dir);
+}
+
 int main(void) {
     printf("=== GGUF header tests ===\n");
     if (tn_big_endian_host_error()) {
@@ -423,5 +461,6 @@ int main(void) {
     RUN_TEST(test_more_than_4_dims_refused);
     RUN_TEST(test_v1_refused);
     RUN_TEST(test_misaligned_tensor_data_refused);
+    RUN_TEST(test_load_passes_error_through);
     TEST_SUMMARY();
 }

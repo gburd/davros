@@ -34,17 +34,21 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
 
     if (is_primary) printf("Model format: GGUF\n");
 
-    if (gguf_read_header(&out->gguf_hdr, out->mf.data, out->mf.size) != TN_OK) {
+    /* 2026-11-10: each failure below returned TN_ERR_INVALID_ARGS, so the
+     * user read "Invalid arguments" for a malformed or unsupported file. */
+    TernaryError err = gguf_read_header(&out->gguf_hdr, out->mf.data, out->mf.size);
+    if (err != TN_OK) {
         fprintf(stderr, "Failed to parse GGUF header.\n");
         gguf_header_free(&out->gguf_hdr);
         mapped_file_close(&out->mf);
-        return TN_ERR_INVALID_ARGS;
+        return err;
     }
-    if (config_from_gguf(&out->config, &out->gguf_hdr) != TN_OK) {
+    err = config_from_gguf(&out->config, &out->gguf_hdr);
+    if (err != TN_OK) {
         fprintf(stderr, "Failed to read config from GGUF metadata.\n");
         gguf_header_free(&out->gguf_hdr);
         mapped_file_close(&out->mf);
-        return TN_ERR_INVALID_ARGS;
+        return err;
     }
     if (is_primary) config_print(&out->config);
 
@@ -55,11 +59,12 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
      * newly supported architecture (mamba) silently ran as a dense
      * transformer with NULL attention weights. */
     {
-        if (moe_config_from_gguf(&out->moe_config, &out->gguf_hdr) != TN_OK) {
+        err = moe_config_from_gguf(&out->moe_config, &out->gguf_hdr);
+        if (err != TN_OK) {
             fprintf(stderr, "Failed to read MoE config from GGUF.\n");
             gguf_header_free(&out->gguf_hdr);
             mapped_file_close(&out->mf);
-            return TN_ERR_INVALID_ARGS;
+            return err;
         }
         if (is_primary && (out->moe_config.is_moe || out->moe_config.has_mla ||
                            out->moe_config.has_linear_attn || out->moe_config.has_qk_norm ||
@@ -84,13 +89,14 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
             return TN_ERR_OOM;
         }
     }
-    if (weights_from_gguf(&out->weights, &out->config, &out->gguf_hdr, &out->gguf_store) != TN_OK) {
+    err = weights_from_gguf(&out->weights, &out->config, &out->gguf_hdr, &out->gguf_store);
+    if (err != TN_OK) {
         fprintf(stderr, "Failed to load GGUF weights.\n");
         if (out->moe_config.is_moe) moe_weights_free(&out->weights, &out->moe_config);
         weights_free_pointers(&out->weights);
         gguf_header_free(&out->gguf_hdr);
         mapped_file_close(&out->mf);
-        return TN_ERR_INVALID_ARGS;
+        return err;
     }
 
     /* Correct the profiler's per-token traffic + ceiling with the real
