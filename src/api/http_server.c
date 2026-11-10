@@ -77,6 +77,7 @@
 #include "reasoning/best_of.h"
 #include "reasoning/mcts.h"
 #include "api/json_fields.h"
+#include "api/tokenize_endpoint.h"
 #include "sampling/rng.h"
 #include "api/json_write.h"
 #include "engine/engine.h"
@@ -252,6 +253,13 @@ static int pool_watermark(void *arg) {
     return 0;
 }
 
+static int pool_tokenize(void *arg) {
+    PoolCall *p = (PoolCall *)arg;
+    p->json = p->force ? api_detokenize(p->ctx, p->body, &p->status)
+                       : api_tokenize(p->ctx, p->body, &p->status);
+    return 0;
+}
+
 static int pool_update(void *arg) {
     PoolCall *p = (PoolCall *)arg;
     p->json = api_update_json(p->force);
@@ -329,6 +337,19 @@ static char *copy_body(const char *body_start, size_t body_len) {
     memcpy(body, body_start, body_len);
     body[body_len] = '\0';
     return body;
+}
+
+/* POST /tokenize (detok = 0) and /detokenize (detok = 1): tokenizer work on
+ * the blocking pool, like watermark detection. */
+static int handle_tokenize(Conn *c, const char *body_start, size_t body_len, ApiContext *ctx,
+                           const char *extra_headers, int detok) {
+    char *body = copy_body(body_start, body_len);
+    if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
+    PoolCall pc = { ctx, body, 500, NULL, detok };
+    run_on_pool(pool_tokenize, &pc);
+    free(body);
+    send_json_heap(c, pc.status, pc.json, extra_headers);
+    return pc.status;
 }
 
 static int handle_watermark_detect(Conn *c, const char *body_start, size_t body_len,
@@ -1394,6 +1415,10 @@ static void handle_connection(Conn *c) {
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0);
     } else if (post && strcmp(req.path, "/v1/completions") == 0) {
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 1);
+    } else if (post && strcmp(req.path, "/tokenize") == 0) {
+        status = handle_tokenize(c, req.body, req.body_len, ctx, extra_headers, 0);
+    } else if (post && strcmp(req.path, "/detokenize") == 0) {
+        status = handle_tokenize(c, req.body, req.body_len, ctx, extra_headers, 1);
     } else if (post && strcmp(req.path, "/v1/chat/completions/cancel") == 0) {
         handle_cancel(c, req.body, req.body_len, ctx, extra_headers);
     } else if (get && ctx->server_config.web_ui != WEBUI_MODE_OFF) {

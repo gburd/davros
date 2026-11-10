@@ -24,4 +24,9 @@ char *json_field_number_text(const char *json_body, const char *key);
  * count, or -1 if absent / not an array of strings (nothing allocated). */
 int json_field_string_list(const char *json_body, const char *key, char **out, int max);
 
+/* Top-level array of integers (exact, no fraction or exponent): up to max
+ * into out[]. Returns the count, -1 if absent / not such an array, -2 if it
+ * holds more than max. */
+int json_field_int_list(const char *json_body, const char *key, long long *out, int max);
+
 #endif /* TN_JSON_FIELDS_H */

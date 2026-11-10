@@ -153,7 +153,10 @@ the CLI.
 model as it is, without the chat template; it accepts the same sampling fields as chat requests
 and answers in the OpenAI `text_completion` shape (streamed with `"stream": true`, with a final
 usage chunk). Token-id prompts, several prompts per request, `echo` and `suffix` get `400` for
-now. This is the endpoint `vllm bench serve --backend openai` uses.
+now. This is the endpoint `vllm bench serve --backend openai` uses. `POST /tokenize` (`{"prompt",
+"add_special_tokens", "return_token_strs"}` → `{"count", "max_model_len", "tokens",
+"token_strs"}`) and `POST /detokenize` (`{"tokens"}` → `{"prompt"}`) use vLLM's shapes;
+`add_special_tokens` (default true) adds BOS when the model's tokenizer does.
 
 Chat completion requests accept, besides `messages`/`stream`/`max_tokens`/`temperature`/`top_p`:
 `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`,

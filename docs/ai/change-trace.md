@@ -4,6 +4,13 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-10 — POST /tokenize, /detokenize (ROADMAP Stage 3.0)
+- New `api/tokenize_endpoint.{h,c}` (vLLM shapes; BOS per `add_bos_token`; ids range-checked;
+  each piece decoded on its own so a mid-text BOS keeps its space); `json_field_int_list`;
+  routes run on the blocking pool; OpenAPI entries.
+- Tests: `tests/test_tokenize_endpoint.c` (round trips incl. UTF-8, control chars and a
+  special-token string; BOS rule; 400 cases).
+
 ### 2026-11-10 — Per-request seeds (ROADMAP Stage 1.7); exact integer parsing
 - `sampling/rng`: `rng_fresh_seed`, `rng_seed_from_string` (SplitMix64; seeds < 2^53).
   `gen_session`, `best_of`, `reasoning_generate` use `rng_fresh_seed` instead of `time(NULL)`.

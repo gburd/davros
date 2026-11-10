@@ -108,22 +108,34 @@ static void test_rlimit_cpu_actually_enforced(void) {
      * default) well before a generous wall-clock ceiling -- if RLIMIT_CPU
      * were silently not enforced, this would spin until the outer test
      * timeout, which is exactly the failure mode this test exists to catch. */
+    /* The ceiling is wall-clock but the limit is CPU time: on a loaded host
+     * (2026-11-10: load 61 on 48 cores) one CPU-second took more than 10 s
+     * of wall clock. Wait up to 120 s, and judge by the CPU time the child
+     * used, which RLIMIT_CPU bounds whatever the load. */
     int status = 0;
     time_t start = time(NULL);
     pid_t wp;
+    struct rusage before, ru;
+    getrusage(RUSAGE_CHILDREN, &before);
     do {
         wp = waitpid(pid, &status, WNOHANG);
         if (wp == pid) break;
         struct timespec ts = { 0, 50 * 1000 * 1000 };
         nanosleep(&ts, NULL);
-    } while (time(NULL) - start < 10);
+    } while (time(NULL) - start < 120);
 
     if (wp != pid) {
         kill(pid, SIGKILL);
         waitpid(pid, &status, 0);
-        TEST_ASSERT(0, "RLIMIT_CPU did NOT stop the child within 10s wall-clock (limit not enforced!)");
+        TEST_ASSERT(0, "RLIMIT_CPU did NOT stop the child within 120 s wall-clock (limit not enforced!)");
         return;
     }
+    getrusage(RUSAGE_CHILDREN, &ru);   /* reaped children only: this one's time is the delta */
+    double cpu = (double)(ru.ru_utime.tv_sec - before.ru_utime.tv_sec) +
+                 (ru.ru_utime.tv_usec - before.ru_utime.tv_usec) / 1e6 +
+                 (double)(ru.ru_stime.tv_sec - before.ru_stime.tv_sec) +
+                 (ru.ru_stime.tv_usec - before.ru_stime.tv_usec) / 1e6;
+    TEST_ASSERT(cpu < 3.0, "the child used about its 1 CPU-second limit, not more");
     TEST_ASSERT(WIFSIGNALED(status), "RLIMIT_CPU-limited child was killed by a signal, not a clean exit");
     if (WIFSIGNALED(status)) {
         TEST_ASSERT(WTERMSIG(status) == SIGXCPU || WTERMSIG(status) == SIGKILL,

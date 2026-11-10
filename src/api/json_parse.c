@@ -812,3 +812,22 @@ int json_field_string_list(const char *json_body, const char *key, char **out, i
     if (*p != ']') { while (n > 0) free(out[--n]); return -1; }
     return n;
 }
+
+int json_field_int_list(const char *json_body, const char *key, long long *out, int max) {
+    const char *p;
+    if (!find_top_level(json_body, key, &p) || !expect_char(&p, '[')) return -1;
+    int n = 0;
+    skip_ws(&p);
+    while (*p && *p != ']') {
+        char *end = NULL;
+        long long v = strtoll(p, &end, 10);
+        if (!end || end == p || *end == '.' || *end == 'e' || *end == 'E') return -1;
+        if (n >= max) return -2;
+        out[n++] = v;
+        p = end;
+        skip_ws(&p);
+        if (*p == ',') { p++; skip_ws(&p); }
+        else if (*p != ']') return -1;
+    }
+    return *p == ']' ? n : -1;
+}

@@ -359,6 +359,7 @@ set(API_SOURCES
     src/api/request_params.c
     src/api/api_info.c
     src/api/watermark_endpoint.c
+    src/api/tokenize_endpoint.c
     src/api/config_endpoint.c
     src/api/update_endpoint.c
     src/engine/engine.c

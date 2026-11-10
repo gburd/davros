@@ -30,6 +30,10 @@ static const char OPENAPI_JSON_1[] =
 "";   /* C99 caps one literal at 4095 characters; the document is two (joined below). */
 
 static const char OPENAPI_JSON_2[] =
+    "\"/tokenize\":{\"post\":{\"summary\":\"Tokenize text (vLLM shape): {prompt, add_special_tokens (default true: BOS when the model adds one), return_token_strs} -> {count, max_model_len, tokens, token_strs}\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Missing prompt\"}}}},"
+    "\"/detokenize\":{\"post\":{\"summary\":\"Turn token ids back into text (vLLM shape): {tokens} -> {prompt}\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Not an array of ids, or an id outside the vocabulary\"}}}},"
     "\"/v1/completions\":{\"post\":{\"summary\":\"Create a text completion\","
       "\"description\":\"prompt (a string, or an array of one string) is fed as it is, without the chat template. "
         "Same sampling fields and limits as /v1/chat/completions; stream and stream_options.include_usage give text_completion chunks, "

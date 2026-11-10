@@ -5,6 +5,14 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — test_cmd_exec_rlimits judged a CPU-time limit by wall clock
+- The RLIMIT_CPU case waited 10 s of wall clock for a child limited to 1 CPU-second. At load
+  61 on werk's 48 cores the child had not received one CPU-second in 10 s, and the test
+  reported "limit not enforced". Fix: wait up to 120 s and assert the child's CPU time
+  (`getrusage(RUSAGE_CHILDREN)` delta) is under 3 s.
+- Prevention: a test of a CPU-time limit measures CPU time; wall-clock bounds only catch
+  hangs and must be generous.
+
 ### 2026-11-10 — Unseeded requests in the same second sampled identically
 - `gen_session` seeded the RNG with `time(NULL)` when no seed was given, so four concurrent
   `--parallel` requests with the same prompt at temperature 1.2 returned the same text, and

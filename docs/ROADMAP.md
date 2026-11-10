@@ -109,8 +109,8 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    requests against davros with 0 failures. (S) — **2026-11-10: `/v1/completions` (text
    prompts) and `stream_options` done**; vLLM's own request functions
    (`vllm/benchmarks/lib/endpoint_request_func.py`, both backends) run 40/40 against it.
-   Open: token-id prompts, `logprobs`, `/tokenize`, `/detokenize`, and a run of the full
-   `vllm bench serve` CLI.
+   `/tokenize` and `/detokenize` done the same day. Open: token-id prompts, `logprobs`, and
+   a run of the full `vllm bench serve` CLI.
 0b. `tools/bench_serve.sh` and a first result set against `llama-server` on the same GGUF on a
    quiet metal host (AWS `melody`, scope §5.4), with the A/A noise floor recorded. (S)
 1. Batched forward for MoE, MLA, Qwen3, Qwen3.5 and Mamba (they run one request at a time).
