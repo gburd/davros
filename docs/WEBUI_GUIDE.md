@@ -161,7 +161,9 @@ Chat completion requests accept, besides `messages`/`stream`/`max_tokens`/`tempe
 `watermark: {"enabled", "key", "gamma", "delta"}`, `cache_prompt` (default from
 `--prompt-cache`, on) and `best_of` (default `--best-of`, capped by `--best-of-max`; the response
 then includes a `best_of` object with each candidate's score), and `stream_options:
-{"include_usage": true}`. Omitted fields use the server defaults (the CLI flags); unknown
+{"include_usage": true}`. A request without `seed` (and a server without `--seed`) samples
+with a seed of its own, reported in the `X-Davros-Seed` response header; send it back as
+`seed` to repeat the output. Omitted fields use the server defaults (the CLI flags); unknown
 fields are ignored. Fields davros does not support yet get `400` with `error.param` naming
 the field rather than being ignored: `n` > 1, `logprobs`/`top_logprobs`, `tools`/`functions`,
 `tool_choice` other than `none`/`auto`, `logit_bias`, and `response_format` types other than

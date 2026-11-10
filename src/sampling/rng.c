@@ -1,5 +1,39 @@
 #include "sampling/rng.h"
 
+#include <stdatomic.h>
+#include <time.h>
+#include <unistd.h>
+
+static unsigned long long splitmix64(unsigned long long x) {
+  x += 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31);
+}
+
+/* Seeds are reported as JSON integers and accepted back as "seed": keep them
+ * positive, non-zero and below 2^53 so a JavaScript client (numbers are
+ * doubles) can send one back unchanged. */
+static unsigned long long as_seed(unsigned long long x) {
+  x &= 0x1FFFFFFFFFFFFFULL;
+  return x ? x : 1;
+}
+
+unsigned long long rng_fresh_seed(void) {
+  static atomic_ullong counter;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  unsigned long long n = atomic_fetch_add(&counter, 1) + 1;
+  unsigned long long t = (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec;
+  return as_seed(splitmix64(t ^ splitmix64(n) ^ ((unsigned long long)getpid() << 40)));
+}
+
+unsigned long long rng_seed_from_string(const char *s) {
+  unsigned long long h = 0x6A09E667F3BCC908ULL;
+  for (; s && *s; s++) h = splitmix64(h ^ (unsigned char)*s);
+  return as_seed(h);
+}
+
 void rng_seed(unsigned long long *state, unsigned long long seed) {
   /* Ensure non-zero state */
   *state = (seed == 0) ? 1 : seed;

@@ -10,7 +10,9 @@
 #   - prompt as a one-string array is accepted; token ids, several prompts,
 #     a missing prompt and echo=true get 400 naming the field;
 #   - /metrics serving histograms counted the two generations (TTFT, e2e,
-#     token totals match the responses' usage).
+#     token totals match the responses' usage);
+#   - without a seed, each request samples with its own seed (X-Davros-Seed),
+#     and sending that seed back reproduces the text.
 # Usage: tests/e2e_completions.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_completions.sh <model.gguf>}"
@@ -71,7 +73,21 @@ for case in 'tokens:{"prompt":[1,2,3]}:prompt' 'many:{"prompt":["a","b"]}:prompt
     fi
 done
 
+# Seeds (after the metrics checks' requests, so their counts stay 2).
+seeded() {  # seeded <out> [seed]
+    curl -s -D "$TMP/$1.hdr" -o "$TMP/$1.out" -X POST "$URL" -H "Content-Type: application/json" \
+        -d "{\"prompt\":\"Once upon a time\",\"max_tokens\":12,\"temperature\":1.2${2:+,\"seed\":$2}}"
+    grep -i '^X-Davros-Seed:' "$TMP/$1.hdr" | awk '{print $2}' | tr -d '\r'
+}
+text() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["choices"][0]["text"])' "$TMP/$1.out"; }
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics.txt"
+s1=$(seeded r1); s2=$(seeded r2)
+s3=$(seeded r3 "$s1")
+if [ -n "$s1" ] && [ "$s1" != "$s2" ] && [ "$s3" = "$s1" ] && [ "$(text r1)" = "$(text r3)" ]; then
+    pass "unseeded requests get distinct seeds (X-Davros-Seed); sending one back repeats the text"
+else
+    fail "seeds: s1=$s1 s2=$s2 s3=$s3; r1='$(text r1)' r3='$(text r3)'"
+fi
 python3 - "$TMP/metrics.txt" <<'PY' && pass "/metrics histograms count both generations (TTFT, e2e, 12 generated tokens)" || { fail "metrics"; grep -E '_count|_sum|rejections' "$TMP/metrics.txt" | head -20; }
 import re, sys
 t = open(sys.argv[1]).read()

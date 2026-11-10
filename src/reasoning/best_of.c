@@ -1,4 +1,5 @@
 #include "reasoning/best_of.h"
+#include "sampling/rng.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -55,7 +56,7 @@ TernaryError generate_best_of(const Config *cfg, const TransformerWeights *w,
     double best_score = -1e300;
     int best_complete = 0;
     unsigned long long base = gp->seed >= 0 ? (unsigned long long)gp->seed
-                                            : (unsigned long long)time(NULL);
+                                            : rng_fresh_seed();
     for (int i = 0; i < n; i++) {
         GenerationParams cp = *gp;
         GenerationStats st;

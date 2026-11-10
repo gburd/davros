@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — Unseeded requests in the same second sampled identically
+- `gen_session` seeded the RNG with `time(NULL)` when no seed was given, so four concurrent
+  `--parallel` requests with the same prompt at temperature 1.2 returned the same text, and
+  best-of and the reasoning loop had the same one-second granularity. Found while adding
+  per-request seeds (ROADMAP 1.7). Fix: `rng_fresh_seed()` (counter + monotonic ns + pid,
+  SplitMix64); the server derives the seed from the request id and reports it.
+- Also: `"seed"` went through `atof`, so seeds above 2^53 were rounded and a reported seed
+  did not reproduce the run; and `(int)` of an out-of-range double (`"max_tokens": 1e30`) is
+  undefined behaviour (UBSan float-cast-overflow, which the default `-fsanitize=undefined`
+  does not include). Fix: integer fields parse with `strtoll` and clamp.
+- Prevention: randomness without an explicit seed comes from one helper, never `time()`.
+  Number parsing for integer fields never goes through `double`.
+
 ### 2026-11-10 — libxtc's fault guard replaced the loop thread's signal stack; ASan aborted at thread exit
 - `xtc_fault_guard_install` points the calling thread at a libxtc thread-local 64 KiB buffer
   with `sigaltstack`. When the app thread exited under ASan, ASan's thread teardown tried to

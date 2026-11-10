@@ -4,6 +4,13 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-10 — Per-request seeds (ROADMAP Stage 1.7); exact integer parsing
+- `sampling/rng`: `rng_fresh_seed`, `rng_seed_from_string` (SplitMix64; seeds < 2^53).
+  `gen_session`, `best_of`, `reasoning_generate` use `rng_fresh_seed` instead of `time(NULL)`.
+  Server: seed from the request id when none is given; `X-Davros-Seed` on 200 responses.
+  `json_parse`: `parse_integer` (strtoll) for `seed`, `parse_int` (clamped) for int fields.
+- Tests: `test_api_server json_parse_integers`; `e2e_completions.sh` seed check (9/9).
+
 ### 2026-11-10 — Serving metrics (ROADMAP Stage 2.4)
 - New `core/hist.{h,c}`: fixed-bucket atomic histogram with Prometheus rendering (vLLM's
   bucket bounds, extended down for CPU latencies). `api/metrics`: request histograms and

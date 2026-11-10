@@ -50,6 +50,8 @@ section becomes the version's entry and is published as its release notes. Writi
 - Fix `--simd scalar` / `TN_FORCE_BACKEND=scalar` being ignored on ARM CPUs with dotprod (Apple Silicon, Graviton 2+); the dotprod kernel was used anyway.
 - Fix AVX2/AVX-512 kernels being selected when the CPU has them but the OS has not enabled their register state (XGETBV check); such hosts now fall back to a supported tier instead of crashing with SIGILL.
 - Align the right border of the startup "Hardware Profile" box; rows were padded to different widths.
+- Fix requests without a `seed` that arrived in the same second sampling the same numbers (the seed came from the clock in seconds): concurrent requests with the same prompt returned identical text. Each request now gets its own seed, reported in the `X-Davros-Seed` response header; sending it back as `seed` repeats the output.
+- Fix a `seed` above 2^53 being rounded when read, and integer request fields far out of range (such as `"max_tokens": 1e30`) overflowing a conversion; they are clamped and then range-checked as before.
 - Accept `1`/`0`, `yes`/`no` and `on`/`off` for boolean `DAVROS_*` environment variables; the documented `DAVROS_NO_UPDATE_CHECK=1` was ignored with a warning.
 
 ### Security

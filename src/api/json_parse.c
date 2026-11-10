@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <limits.h>
 
 /* ── Internal helpers ────────────────────────────────────────────────────── */
 
@@ -166,6 +167,33 @@ static char *parse_string_heap(const char **p) {
 }
 
 /* Parse a JSON number and return its double value. Advances *p. */
+/* An integer field read exactly (strtoll), not through double: a "seed"
+ * above 2^53 used to come back rounded (2026-11-10). A fraction or exponent
+ * falls back to the double value, truncated. */
+static long long parse_integer(const char **p) {
+    skip_ws(p);
+    const char *start = *p;
+    char *end = NULL;
+    long long v = strtoll(start, &end, 10);
+    if (end && end != start && *end != '.' && *end != 'e' && *end != 'E') { *p = end; return v; }
+    *p = start;
+    double d;
+    {
+        char buf[64];
+        size_t i = 0;
+        while (**p && (isdigit((unsigned char)**p) || **p == '.' || **p == '-'
+                       || **p == '+' || **p == 'e' || **p == 'E')) {
+            if (i < sizeof(buf) - 1) buf[i++] = **p;
+            (*p)++;
+        }
+        buf[i] = '\0';
+        d = atof(buf);
+    }
+    if (d >= 9.2e18) return LLONG_MAX;
+    if (d <= -9.2e18) return LLONG_MIN;
+    return (long long)d;
+}
+
 static double parse_number(const char **p) {
     skip_ws(p);
     char buf[64];
@@ -178,6 +206,17 @@ static double parse_number(const char **p) {
     buf[i] = '\0';
     return atof(buf);
 }
+
+/* An int field from untrusted JSON, clamped to the int range: (int) of a
+ * double outside it is undefined behaviour (UBSan float-cast-overflow on
+ * "max_tokens": 1e30, found 2026-11-10). The callers range-check later. */
+static int parse_int(const char **p) {
+    long long v = parse_integer(p);
+    if (v > INT_MAX) return INT_MAX;
+    if (v < INT_MIN) return INT_MIN;
+    return (int)v;
+}
+
 
 /* Parse a JSON boolean (true/false). Returns -1 on error, 0/1 on success. */
 static int parse_bool(const char **p) {
@@ -530,10 +569,10 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
             req->top_p = (float)parse_number(&p);
             req->set_mask |= CHAT_SET_TOP_P;
         } else if (strcmp(key, "max_tokens") == 0 || strcmp(key, "max_completion_tokens") == 0) {
-            req->max_tokens = (int)parse_number(&p);
+            req->max_tokens = parse_int(&p);
             req->set_mask |= CHAT_SET_MAX_TOKENS;
         } else if (strcmp(key, "top_k") == 0) {
-            req->top_k = (int)parse_number(&p);
+            req->top_k = parse_int(&p);
             req->set_mask |= CHAT_SET_TOP_K;
         } else if (strcmp(key, "min_p") == 0) {
             req->min_p = (float)parse_number(&p);
@@ -548,10 +587,10 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
             req->frequency_penalty = (float)parse_number(&p);
             req->set_mask |= CHAT_SET_FREQ_PENALTY;
         } else if (strcmp(key, "penalty_last_n") == 0 || strcmp(key, "repeat_last_n") == 0) {
-            req->penalty_last_n = (int)parse_number(&p);
+            req->penalty_last_n = parse_int(&p);
             req->set_mask |= CHAT_SET_PENALTY_N;
         } else if (strcmp(key, "seed") == 0) {
-            req->seed = (long long)parse_number(&p);
+            req->seed = parse_integer(&p);
             req->set_mask |= CHAT_SET_SEED;
         } else if (strcmp(key, "stop") == 0) {
             TernaryError err = parse_stop(&p, req);
@@ -560,7 +599,7 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
             TernaryError err = parse_watermark(&p, req);
             if (err != TN_OK) return err;
         } else if (strcmp(key, "best_of") == 0) {
-            req->best_of = (int)parse_number(&p);
+            req->best_of = parse_int(&p);
             req->set_mask |= CHAT_SET_BEST_OF;
         } else if (strcmp(key, "mcts") == 0) {
             skip_ws(&p);
@@ -573,10 +612,10 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
                     if (!parse_string(&p, mk, sizeof(mk))) return TN_ERR_JSON_PARSE;
                     if (!expect_char(&p, ':')) return TN_ERR_JSON_PARSE;
                     skip_ws(&p);
-                    if (strcmp(mk, "simulations") == 0)      req->mcts.simulations = (int)parse_number(&p);
-                    else if (strcmp(mk, "expand") == 0)      req->mcts.expand = (int)parse_number(&p);
-                    else if (strcmp(mk, "max_depth") == 0)   req->mcts.max_depth = (int)parse_number(&p);
-                    else if (strcmp(mk, "step_tokens") == 0) req->mcts.step_tokens = (int)parse_number(&p);
+                    if (strcmp(mk, "simulations") == 0)      req->mcts.simulations = parse_int(&p);
+                    else if (strcmp(mk, "expand") == 0)      req->mcts.expand = parse_int(&p);
+                    else if (strcmp(mk, "max_depth") == 0)   req->mcts.max_depth = parse_int(&p);
+                    else if (strcmp(mk, "step_tokens") == 0) req->mcts.step_tokens = parse_int(&p);
                     else if (strcmp(mk, "c") == 0)           req->mcts.c_ucb = (float)parse_number(&p);
                     else if (strcmp(mk, "temperature") == 0) req->mcts.temperature = (float)parse_number(&p);
                     else skip_value(&p);
@@ -586,7 +625,7 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
                 if (*p != '}') return TN_ERR_JSON_PARSE;
                 p++;
             } else {
-                req->mcts.simulations = (int)parse_number(&p);
+                req->mcts.simulations = parse_int(&p);
             }
             req->set_mask |= CHAT_SET_MCTS;
         } else if (strcmp(key, "chat_template") == 0) {

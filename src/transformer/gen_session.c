@@ -235,9 +235,8 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
     }
 
     /* RNG: explicit seed (--seed / API "seed") for reproducible sampling,
-     * else time-based. */
-    rng_seed(&g->rng_state, gp->seed >= 0 ? (unsigned long long)gp->seed
-                                          : (unsigned long long)time(NULL));
+     * else a fresh one per session (the server always passes one). */
+    rng_seed(&g->rng_state, gp->seed >= 0 ? (unsigned long long)gp->seed : rng_fresh_seed());
 
     /* Phase 30: raw-logit copy for log-probabilities of sampled tokens. */
     g->raw_logits = (gp->compute_logprobs && gp->stats)

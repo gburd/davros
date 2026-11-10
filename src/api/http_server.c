@@ -77,6 +77,7 @@
 #include "reasoning/best_of.h"
 #include "reasoning/mcts.h"
 #include "api/json_fields.h"
+#include "sampling/rng.h"
 #include "api/json_write.h"
 #include "engine/engine.h"
 #include "engine/batch_core.h"
@@ -760,6 +761,11 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     /* The client sees "chatcmpl-<id>" ("cmpl-<id>" for /v1/completions) in
      * the response and may send it back to POST /v1/chat/completions/cancel. */
     snprintf(job->public_id, sizeof(job->public_id), "%s-%s", cj->completions ? "cmpl" : "chatcmpl", id);
+    /* ROADMAP Stage 1.7: a request without a seed (and no --seed default)
+     * samples from one derived from its id, so every request draws its own
+     * numbers and the run can be repeated by sending that seed back; the
+     * response reports it in X-Davros-Seed. */
+    if (job->gp.seed < 0) job->gp.seed = (long long)rng_seed_from_string(job->public_id);
     job->requester = xtc_self();
     job->free_fn = chat_job_free;
     return 0;
@@ -791,6 +797,7 @@ typedef struct {
     long long    tokens_emitted;
     /* Serving metrics (xtc_clock_mono ns): arrival, start, first and last token. */
     int64_t      t_arrival, t_started, t_first, t_last;
+    char         ok_headers[640];  /* extra_headers + X-Davros-Seed, for 200 responses */
 } ChatOut;
 
 /* /v1/completions output (OpenAI text_completion shape, as vLLM and
@@ -834,7 +841,7 @@ static int sse_event(Conn *c, char *json, int64_t dl) {
 
 static void chat_out_headers(ChatOut *o) {
     if (o->headers_sent) return;
-    send_response_ex(o->c, 200, "text/event-stream", NULL, 1, o->extra_headers);
+    send_response_ex(o->c, 200, "text/event-stream", NULL, 1, o->ok_headers);
     o->headers_sent = 1;
 }
 
@@ -943,7 +950,7 @@ static void chat_out_finish(ChatOut *o) {
                           gs->completion_tokens, gs->cached_tokens, io_deadline(o->ctx));
     } else if (o->cj->completions) {
         char *json = completion_json(o->cj, o->accum ? o->accum : "", finish_reason, 1);
-        send_response_ex(o->c, 200, "application/json", json, 0, o->extra_headers);
+        send_response_ex(o->c, 200, "application/json", json, 0, o->ok_headers);
         free(json);
     } else {
         /* 2026-07-15: build the JSON body first so Content-Length is right. */
@@ -952,7 +959,7 @@ static void chat_out_finish(ChatOut *o) {
                                                  gs->cached_tokens);
         if (json && job->mcts.simulations > 0) json = append_mcts_json(json, &job->mcts_result);
         else if (json && job->best_of > 1) json = append_best_of_json(json, &job->best_of_result);
-        send_response_ex(o->c, 200, "application/json", json, 0, o->extra_headers);
+        send_response_ex(o->c, 200, "application/json", json, 0, o->ok_headers);
         free(json);
     }
 }
@@ -1077,6 +1084,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     memset(&o, 0, sizeof(o));
     o.c = c; o.ctx = ctx; o.cj = cj; o.extra_headers = extra_headers;
     o.t_arrival = t_arrival;
+    snprintf(o.ok_headers, sizeof(o.ok_headers), "%sX-Davros-Seed: %lld\r\n",
+             extra_headers ? extra_headers : "", cj->job.gp.seed);
     o.stream = cj->req.stream;
     int owned = 0;                  /* the engine handed the job back */
     while (!owned) {

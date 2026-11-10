@@ -390,6 +390,20 @@ static void test_json_parse_unsupported_fields(void) {
     else PASS("json_parse_unsupported_fields");
 }
 
+/* 2026-11-10: a seed is read exactly (not through a double), and integer
+ * fields far out of range are clamped instead of overflowing the cast. */
+static void test_json_parse_integers(void) {
+    ChatRequest req;
+    chat_request_init(&req);
+    TernaryError err = chat_request_parse(
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"seed\":9007199254740993,"
+        "\"max_tokens\":1e30,\"top_k\":-1e30,\"penalty_last_n\":12.7}", &req);
+    int ok = err == TN_OK && req.seed == 9007199254740993LL && req.max_tokens == 2147483647 &&
+             req.top_k == -2147483647 - 1 && req.penalty_last_n == 12;
+    chat_request_free(&req);
+    if (ok) PASS("json_parse_integers"); else FAIL("json_parse_integers", "seed/clamp mismatch");
+}
+
 int main(void) {
     printf("=== Phase 21 API Server Tests ===\n");
 
@@ -399,6 +413,7 @@ int main(void) {
     test_json_parse_escapes();
     test_json_parse_unknown_keys();
     test_json_parse_unsupported_fields();
+    test_json_parse_integers();
     test_json_parse_malformed();
     test_json_parse_content_parts();
     test_json_parse_content_parts_text_only_message_still_plain_string();

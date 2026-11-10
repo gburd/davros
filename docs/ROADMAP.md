@@ -61,8 +61,9 @@ reference.
    `response_format.type = json_schema`, `logit_bias`, unknown `stream_options` keys) with 400
    naming the field; unknown keys stay ignored. Today `json_schema` silently falls back to free
    text. (scope §6 1.6; S)
-7. Deterministic seed: without a request `seed`, derive it from the request id instead of the
-   clock, and report the seed used. Prerequisite for simulation testing. (scope §6 1.7; S)
+7. (**done 2026-11-10**) Deterministic seed: without a request `seed`, derive it from the
+   request id instead of the clock, and report the seed used (`X-Davros-Seed`).
+   Prerequisite for simulation testing. (scope §6 1.7; S)
 
 Status 2026-11-10: items 1–4 are in progress on branches `s1-loader`, `s1-tokenizer`,
 `s1-jinja` and `s1-port0`.

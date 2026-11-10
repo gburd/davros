@@ -51,7 +51,7 @@ void generate_with_reasoning(Config *p, TransformerWeights *w, RunState *s,
   /* Initialize RNG once — PRE10-BUG-005: previously re-seeded inside
    * the loop with (step * 1337), breaking stochastic sampling. */
   unsigned long long rng_state;
-  rng_seed(&rng_state, (unsigned long long)time(NULL) ^ 0xDEADBEEFULL);
+  rng_seed(&rng_state, rng_fresh_seed());
 
   /* Initialize sliding window for generation */
   sw_init(&s->sw, s->max_seq_len, n_prompt);
