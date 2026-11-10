@@ -198,6 +198,63 @@ static void test_unused_tensors_counted(void) {
     unload(&L, h);
 }
 
+/* ── architecture allow-list ──────────────────────────────────────────── */
+
+static void test_supported_archs_load(void) {
+    const char *archs[] = { "llama", "qwen2", "bitnet-b1.58", "bitnet" };
+    for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); i++) {
+        GGUFHeader *h = build_llama(archs[i], 0);
+        Loaded L;
+        char msg[96];
+        snprintf(msg, sizeof(msg), "'%s' with llama tensors loads", archs[i]);
+        TEST_ASSERT(load(h, &L) == TN_OK, msg);
+        unload(&L, h);
+    }
+}
+
+static void test_unknown_arch_refused(void) {
+    const char *archs[] = { "foo", "gemma", "gemma2", "gemma3", "phi3", "phi2", "starcoder2" };
+    for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); i++) {
+        GGUFHeader *h = build_llama(archs[i], 0);
+        Config cfg;
+        char msg[96];
+        snprintf(msg, sizeof(msg), "'%s' is refused before any weight is read", archs[i]);
+        TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, msg);
+        free_bufs();
+        free(h);
+    }
+}
+
+static void test_llama_with_experts_refused(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    meta_arch_u32(h, "expert_count", 8);
+    Config cfg;
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "llama + expert_count (Mixtral) refused");
+    free_bufs();
+    free(h);
+
+    h = build_llama("llama", 0);
+    tensor_f32(h, "blk.0.ffn_gate_inp.weight", D, 8);
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "llama + ffn_gate_inp (Mixtral) refused");
+    free_bufs();
+    free(h);
+}
+
+static void test_deepseek2_split_layout_refused(void) {
+    GGUFHeader *h = build_llama("deepseek2", 0);
+    tensor_f32(h, "blk.0.attn_k_b.weight", D, 0);
+    Config cfg;
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "deepseek2 with attn_k_b refused");
+    free_bufs();
+    free(h);
+
+    h = build_llama("deepseek2", 0);
+    tensor_f32(h, "blk.0.attn_q_a.weight", D, 0);
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "deepseek2 with attn_q_a refused");
+    free_bufs();
+    free(h);
+}
+
 int main(void) {
     tn_simd_init();
     RUN_TEST(test_llama_fixture_loads);
@@ -207,5 +264,9 @@ int main(void) {
     RUN_TEST(test_wrong_embedding_shape_fails);
     RUN_TEST(test_missing_data_fails);
     RUN_TEST(test_unused_tensors_counted);
+    RUN_TEST(test_supported_archs_load);
+    RUN_TEST(test_unknown_arch_refused);
+    RUN_TEST(test_llama_with_experts_refused);
+    RUN_TEST(test_deepseek2_split_layout_refused);
     TEST_SUMMARY();
 }

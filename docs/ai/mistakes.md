@@ -5,6 +5,18 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — Any GGUF architecture string was accepted and run on the dense path
+- `config_from_gguf()` read `<arch>.*` keys for whatever `general.architecture` said and the
+  generic loader ran it as a llama-style transformer when the tensor names matched. Gemma (no
+  embedding scale, GELU, post-norms, soft-cap), Phi and anything unknown loaded and produced
+  wrong text; Mixtral (a `llama` file with experts) and current-layout DeepSeek files failed
+  later with a misleading "missing tensor".
+- Fix: `gguf_arch_check()` at the top of `config_from_gguf()`: an allow-list (`llama`, `qwen2`,
+  `qwen3`, `qwen3moe`, `qwen35`, `deepseek2`, `mamba`, `bitnet*`), named refusals with a reason
+  for `gemma*` and `phi*`, and structural refusals for experts outside deepseek2/qwen3moe and
+  for split-layout / query-LoRA DeepSeek. Tests in `tests/test_gguf_loader_checks.c`.
+- Prevention: support is opt-in per architecture; adding one adds it to the list with a test.
+
 ### 2026-11-10 — The GGUF loader never compared tensor shapes, and ignored unknown tensors silently
 - `LOAD_PROJ`, `load_proj_typed`, the norm/embedding paths and the expert stacks found tensors by
   name and read `rows * cols` elements from them without looking at `dims`. A tensor with the same

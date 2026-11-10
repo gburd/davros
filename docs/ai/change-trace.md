@@ -13,6 +13,8 @@
   every lookup goes through `loader_find_tensor()` (file-static bitmap during
   `weights_from_gguf()`); `weights_gguf_last_unused_count()` for tests. Test
   `test_gguf_loader_checks`.
+- Architecture allow-list: `gguf_arch_check()` (`k_supported_archs`, `k_refused_archs`) called
+  first in `config_from_gguf()`; returns `TN_ERR_UNSUPPORTED`.
 
 ### 2026-11-09 — libxtc P1/P2: server on fibers, engine proc, device worker
 - New: `api/conn_io.{h,c}` (fiber-aware read/write with deadlines), `engine/engine.{h,c}`

@@ -250,10 +250,91 @@ static float *norm_to_f32(const GGUFHeader *hdr, const char *name,
     return tensor_to_f32(t, n_elems, store);
 }
 
+/* ── Architecture allow-list (2026-11-10) ─────────────────────────────────
+ * Only architectures with a loader and a forward path that match the model
+ * are accepted; anything else used to run the generic dense path whenever
+ * the tensor names matched, and produced wrong text. Sources: the special
+ * loaders below (deepseek2, mamba, qwen35, qwen3moe), the generic path's
+ * Qwen2 biases and Qwen3 QK-norm, the BitNet ReLU² branch, and the README
+ * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
+static const char *const k_supported_archs[] = {
+    "llama", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "bitnet*", NULL
+};
+
+/* Families whose names the generic path would accept but whose models it
+ * runs wrong; refused with the reason (research report §1.1). */
+static const struct { const char *prefix; const char *why; } k_refused_archs[] = {
+    { "gemma", "needs the embedding scale, GELU FFN, post-norms and logit soft-capping, "
+               "which davros does not implement" },
+    { "phi3",  "fused attn_qkv and gate+up tensors are not split by the loader" },
+    { "phi",   "partial rotary embedding and fused QKV are not implemented" },
+    { NULL, NULL }
+};
+
+static int arch_supported(const char *arch) {
+    for (int i = 0; k_supported_archs[i]; i++) {
+        const char *a = k_supported_archs[i];
+        size_t n = strlen(a);
+        if (a[n - 1] == '*' ? strncmp(arch, a, n - 1) == 0 : strcmp(arch, a) == 0) return 1;
+    }
+    return 0;
+}
+
+static void print_supported_archs(void) {
+    fprintf(stderr, "[gguf_loader] supported architectures:");
+    for (int i = 0; k_supported_archs[i]; i++)
+        fprintf(stderr, "%s %s", i ? "," : "", k_supported_archs[i]);
+    fprintf(stderr, "\n");
+}
+
+static TernaryError arch_refuse(const char *arch, const char *why) {
+    fprintf(stderr, "[gguf_loader] unsupported model architecture '%s'%s%s\n",
+            arch, why ? ": " : "", why ? why : "");
+    print_supported_archs();
+    return TN_ERR_UNSUPPORTED;
+}
+
+static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
+    const char *arch = hdr->arch;
+    for (int i = 0; k_refused_archs[i].prefix; i++)
+        if (strncmp(arch, k_refused_archs[i].prefix, strlen(k_refused_archs[i].prefix)) == 0)
+            return arch_refuse(arch, k_refused_archs[i].why);
+    if (!arch_supported(arch)) return arch_refuse(arch, NULL);
+
+    /* Routed experts in a dense architecture (Mixtral and others are
+     * converted as "llama" plus *_exps tensors): only deepseek2 and qwen3moe
+     * have MoE loaders. */
+    if (strcmp(arch, "deepseek2") != 0 && strcmp(arch, "qwen3moe") != 0) {
+        char k[128];
+        snprintf(k, sizeof(k), "%s.expert_count", arch);
+        if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
+            gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
+            return arch_refuse(arch, "mixture-of-experts layers (e.g. Mixtral) are only "
+                                     "supported for deepseek2 and qwen3moe");
+    }
+    /* DeepSeek: only the legacy layout (one attn_q, unsplit attn_kv_b) is
+     * implemented (report §1.4). */
+    if (strcmp(arch, "deepseek2") == 0) {
+        if (gguf_find_tensor(hdr, "blk.0.attn_k_b.weight") ||
+            gguf_meta_find(hdr, "deepseek2.attention.key_length_mla"))
+            return arch_refuse(arch, "this file uses the split attn_k_b/attn_v_b layout of "
+                                     "current llama.cpp conversions; only the legacy layout "
+                                     "with attn_kv_b is supported");
+        if (gguf_find_tensor(hdr, "blk.0.attn_q_a.weight"))
+            return arch_refuse(arch, "query LoRA projections (attn_q_a/attn_q_b, DeepSeek-V2 "
+                                     "full / V3) are not supported; DeepSeek-V2-Lite is");
+    }
+    return TN_OK;
+}
+
 /* ── config_from_gguf() ───────────────────────────────────────────────────── */
 
 TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     memset(cfg, 0, sizeof(*cfg));
+    {
+        TernaryError ae = gguf_arch_check(hdr);
+        if (ae != TN_OK) return ae;
+    }
 
     /* Architecture prefix — "llama" for most models, "deepseek2" for DeepSeek */
     const char *arch = hdr->arch;

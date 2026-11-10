@@ -44,6 +44,7 @@ section becomes the version's entry and is published as its release notes. Writi
 - Fix `--simd scalar` / `TN_FORCE_BACKEND=scalar` being ignored on ARM CPUs with dotprod (Apple Silicon, Graviton 2+); the dotprod kernel was used anyway.
 - Fix AVX2/AVX-512 kernels being selected when the CPU has them but the OS has not enabled their register state (XGETBV check); such hosts now fall back to a supported tier instead of crashing with SIGILL.
 - Align the right border of the startup "Hardware Profile" box; rows were padded to different widths.
+- Refuse GGUF models whose architecture davros cannot run, instead of running them and producing wrong text: unknown architectures, Gemma, Phi, Mixtral-style experts in a `llama` file, and DeepSeek files in the current llama.cpp layout (split `attn_k_b`/`attn_v_b`) or with query LoRA (DeepSeek-V2 full, V3). The error lists the supported architectures: `llama`, `qwen2`, `qwen3`, `qwen3moe`, `qwen35`, `deepseek2` (V2-Lite legacy layout), `mamba`, `bitnet*`.
 - Fix GGUF files whose weight tensors have the wrong shape (for example a transposed projection, or an embedding with fewer rows than the vocabulary) loading and producing wrong text: the load now fails and names the tensor with its expected and actual dimensions.
 - Fix Q2_0 GGUF files from mainline llama.cpp (64-element blocks) being decoded as PrismML's 128-element Q2_0 and producing wrong text: the block size is now detected per tensor; Qwen3.5 models in that layout are refused with a message, and truncated Q2_0 tensors are refused like other types.
 
