@@ -79,9 +79,11 @@ Status 2026-11-10: items 1–4 are in progress on branches `s1-loader`, `s1-toke
    retryable 503, queued jobs keep their place, prefix caches reset, HTTP stays up), fault
    containment per connection, `/ready`, `--step-timeout` hang watchdog, stall watchdog. No
    surveyed engine restarts its core; vLLM's contract is "restart the process".
-4. Serving metrics (scope §3.4): TTFT, inter-token latency, end-to-end, queue time as
-   histograms; running/waiting, KV use, prefix hits, step time, rows per step, rejections,
-   engine mailbox depth. (scope 2.7; S)
+4. (**done 2026-11-10**) Serving metrics (scope §3.4): TTFT, inter-token latency,
+   end-to-end, queue time as histograms; running/waiting, KV use, prefix hits, step time,
+   rows per step, rejections, engine mailbox depth. (scope 2.7; S) Open: prefill time,
+   preemptions (needs Stage 3.3c), and the check that `vllm bench serve` percentiles match
+   the histograms within one bucket on a quiet host.
 5. Deterministic simulation of the engine (scope §4.4, 2.5): a simulation-safe fake device,
    fake request procs, buggify sites in `engine.c`, end-of-run invariants (one terminal message
    per admitted job, units back to 0, FIFO grants, no double free, deadlines honoured),

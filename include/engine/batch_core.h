@@ -84,6 +84,10 @@ void batch_core_reset_caches(BatchCore *bc);
  * caller owns those jobs and answers them. */
 void batch_core_reset(BatchCore *bc);
 
+/* Rows (tokens) the last batch_core_iterate ran through the forward pass;
+ * 0 when it ran none. Engine side, device idle. */
+int batch_core_last_rows(const BatchCore *bc);
+
 /* Positions held by all slots, and the budget. */
 long long batch_core_kv_committed(const BatchCore *bc);
 long long batch_core_kv_budget(const BatchCore *bc);

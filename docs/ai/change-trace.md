@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-10 — Serving metrics (ROADMAP Stage 2.4)
+- New `core/hist.{h,c}`: fixed-bucket atomic histogram with Prometheus rendering (vLLM's
+  bucket bounds, extended down for CPU latencies). `api/metrics`: request histograms and
+  counters (`metrics_record_generation/itl/rejection`, `metrics_render_serving`). Request
+  procs time arrival, start, first and last token (`chat_out_timing`). Engine:
+  `step_seconds`/`step_rows` per batched step (`batch_core_last_rows`). `/metrics` adds
+  engine mailbox depth/peak (`xtc_proc_mailbox_stats`); body on the heap (64 KiB).
+- Tests: `test_metrics` (bucket semantics, serving block, truncation); `e2e_completions.sh`
+  metric counts; 80 requests from vLLM's request functions: 80 TTFT/e2e samples, 2480 ITL
+  samples (= 80 x 31), queue/step/token histograms populated, prefix hits 1068/2300 tokens.
+
 ### 2026-11-10 — POST /v1/completions (ROADMAP Stage 3.0, first part)
 - `api/http_server.c`: `ChatJob.completions`; `completion_prompt` (string or one-string
   array); `raw_prompt` generation (no template, no chat stops); `completion_json` /

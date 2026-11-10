@@ -8,7 +8,9 @@
 #   - streaming with stream_options.include_usage: text chunks, a chunk with
 #     finish_reason, a usage chunk with "choices": [], then [DONE];
 #   - prompt as a one-string array is accepted; token ids, several prompts,
-#     a missing prompt and echo=true get 400 naming the field.
+#     a missing prompt and echo=true get 400 naming the field;
+#   - /metrics serving histograms counted the two generations (TTFT, e2e,
+#     token totals match the responses' usage).
 # Usage: tests/e2e_completions.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_completions.sh <model.gguf>}"
@@ -22,7 +24,7 @@ SERVER_PID=
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 
-$BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check > "$TMP/server.log" 2>&1 &
+$BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check > "$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 240); do
     curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
@@ -68,6 +70,23 @@ for case in 'tokens:{"prompt":[1,2,3]}:prompt' 'many:{"prompt":["a","b"]}:prompt
         fail "$name: [$code] $(cat "$TMP/$name.out")"
     fi
 done
+
+curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics.txt"
+python3 - "$TMP/metrics.txt" <<'PY' && pass "/metrics histograms count both generations (TTFT, e2e, 12 generated tokens)" || { fail "metrics"; grep -E '_count|_sum|rejections' "$TMP/metrics.txt" | head -20; }
+import re, sys
+t = open(sys.argv[1]).read()
+def val(name):
+    m = re.search(r"^" + re.escape(name) + r" ([0-9.e+]+)$", t, re.M)
+    return float(m.group(1)) if m else None
+assert val("davros_time_to_first_token_seconds_count") == 2
+assert val("davros_e2e_request_latency_seconds_count") == 2
+assert val("davros_request_generation_tokens_sum") == 12          # 8 + 4
+assert val('davros_time_to_first_token_seconds_bucket{le="+Inf"}') == 2
+assert 0 < val("davros_time_to_first_token_seconds_sum") <= val("davros_e2e_request_latency_seconds_sum")
+assert val("davros_inter_token_latency_seconds_count") == 10       # (8-1) + (4-1)
+b = [int(x) for x in re.findall(r'davros_e2e_request_latency_seconds_bucket[{]le="[^"]+"[}] (\d+)', t)]
+assert b == sorted(b)
+PY
 
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 echo

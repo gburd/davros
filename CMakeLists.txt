@@ -168,6 +168,7 @@ set(CORE_SOURCES
     src/core/bw_cache.c
     src/core/sha256.c
     src/core/text_file.c
+    src/core/hist.c
     src/core/calibration.c
     src/core/mla_run_state.c
     src/core/moe_config.c

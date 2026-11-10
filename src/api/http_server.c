@@ -385,11 +385,15 @@ static int handle_ready(Conn *c, ApiContext *ctx, const char *extra_headers) {
 }
 
 static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_headers) {
-    char buf[4096];
-    size_t n = metrics_render(&ctx->metrics, buf, sizeof(buf));
+    /* Heap, not the 256 KiB fiber stack, and not static: sending can park
+     * this proc on a slow client while another scrape runs. */
+    enum { METRICS_CAP = 65536 };
+    char *buf = (char *)malloc(METRICS_CAP);
+    if (!buf) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    size_t n = metrics_render(&ctx->metrics, buf, METRICS_CAP);
     /* Phase 23: generation slots (engine units) and the parallel KV. */
-    if (n < sizeof(buf))
-        snprintf(buf + n, sizeof(buf) - n,
+    if (n < METRICS_CAP)
+        snprintf(buf + n, METRICS_CAP - n,
             "# HELP davros_generation_slots Requests the server generates at once (--parallel).\n"
             "# TYPE davros_generation_slots gauge\n"
             "davros_generation_slots %d\n"
@@ -417,7 +421,28 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             atomic_load(&ctx->live_connections),
             atomic_load(&ctx->engine.restarts),
             (long long)atomic_load(&ctx->loop_stalls));
+    /* 2026-11-10 serving metrics and engine internals. */
+    size_t len = strlen(buf);
+    (void)metrics_render_serving(&ctx->metrics, buf, METRICS_CAP, &len);
+    (void)hist_render(&ctx->engine.step_seconds, "davros_step_seconds",
+                      "Seconds per batched engine step (one forward pass over every running request).",
+                      buf, METRICS_CAP, &len);
+    (void)hist_render(&ctx->engine.step_rows, "davros_iteration_tokens",
+                      "Tokens (rows) per batched engine step: decode rows plus prompt chunks.",
+                      buf, METRICS_CAP, &len);
+    xtc_mailbox_stats_t mb = XTC_MAILBOX_STATS_INIT;
+    if (len < METRICS_CAP &&
+        xtc_proc_mailbox_stats(xtc_atomic_pid_load(&ctx->engine.pid), &mb) == XTC_OK)
+        snprintf(buf + len, METRICS_CAP - len,
+            "# HELP davros_engine_mailbox_depth Messages waiting in the engine's mailbox.\n"
+            "# TYPE davros_engine_mailbox_depth gauge\n"
+            "davros_engine_mailbox_depth %zu\n"
+            "# HELP davros_engine_mailbox_peak Highest engine mailbox depth since the engine started.\n"
+            "# TYPE davros_engine_mailbox_peak gauge\n"
+            "davros_engine_mailbox_peak %zu\n",
+            mb.depth, mb.peak);
     send_response_ex(c, 200, "text/plain; version=0.0.4", buf, 0, extra_headers);
+    free(buf);
 }
 
 static void handle_get_docs(Conn *c, const char *extra_headers) {
@@ -764,6 +789,8 @@ typedef struct {
     char        *accum;            /* non-streaming text */
     size_t       accum_len, accum_cap;
     long long    tokens_emitted;
+    /* Serving metrics (xtc_clock_mono ns): arrival, start, first and last token. */
+    int64_t      t_arrival, t_started, t_first, t_last;
 } ChatOut;
 
 /* /v1/completions output (OpenAI text_completion shape, as vLLM and
@@ -821,7 +848,26 @@ static void cancel_own_job(ChatOut *o) {
 }
 
 /* Delivers NUL-separated pieces to the client (or the accumulator). */
+/* Counts the pieces in one ENGINE_PIECES message and records their timing:
+ * the gap since the previous message is shared evenly by its pieces (they
+ * left the engine together). */
+static void chat_out_timing(ChatOut *o, const char *p, size_t len) {
+    int k = 0;
+    for (const char *q = p, *e = p + len; q < e; q += strnlen(q, (size_t)(e - q)) + 1) k++;
+    if (k == 0) return;
+    int64_t now = xtc_clock_mono();
+    if (!o->t_first) {
+        o->t_first = now;
+        for (int i = 1; i < k; i++) metrics_record_itl(&o->ctx->metrics, 0.0);
+    } else {
+        double gap = (double)(now - o->t_last) / 1e9 / k;
+        for (int i = 0; i < k; i++) metrics_record_itl(&o->ctx->metrics, gap);
+    }
+    o->t_last = now;
+}
+
 static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
+    chat_out_timing(o, p, len);
     const char *end = p + len;
     const char *raw_id = o->cj->job.public_id + strlen(o->cj->completions ? "cmpl-" : "chatcmpl-");
     while (p < end) {
@@ -860,6 +906,18 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
 static void chat_out_finish(ChatOut *o) {
     EngineJob *job = &o->cj->job;
     GenerationStats *gs = &job->stats;
+    if (o->t_first && gs->finish_reason != GEN_FINISH_ERROR) {
+        MetricsRequest r;
+        memset(&r, 0, sizeof(r));
+        r.ttft = (double)(o->t_first - o->t_arrival) / 1e9;
+        r.e2e = (double)(o->t_last - o->t_arrival) / 1e9;
+        r.queue_time = o->t_started ? (double)(o->t_started - o->t_arrival) / 1e9 : 0.0;
+        r.prompt_tokens = gs->prompt_tokens;
+        r.completion_tokens = gs->completion_tokens;
+        r.cached_tokens = gs->cached_tokens;
+        r.cache_eligible = job->use_cache;
+        metrics_record_generation(&o->ctx->metrics, &r);
+    }
     const char *raw_id = job->public_id + strlen(o->cj->completions ? "cmpl-" : "chatcmpl-");
     const char *finish_reason = gen_finish_reason_str(gs->finish_reason);
     metrics_add_tokens(&o->ctx->metrics, o->tokens_emitted);
@@ -940,6 +998,7 @@ static int completion_prompt(const char *body, ChatJob *cj, const char **why) {
 
 static void handle_chat_completions(Conn *c, const char *body_start, size_t body_len,
                                     ApiContext *ctx, const char *extra_headers, int completions) {
+    int64_t t_arrival = xtc_clock_mono();   /* TTFT / e2e start: the body is read */
     char *body = copy_body(body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     ChatJob *cj = (ChatJob *)calloc(1, sizeof(*cj));
@@ -1017,6 +1076,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     ChatOut o;
     memset(&o, 0, sizeof(o));
     o.c = c; o.ctx = ctx; o.cj = cj; o.extra_headers = extra_headers;
+    o.t_arrival = t_arrival;
     o.stream = cj->req.stream;
     int owned = 0;                  /* the engine handed the job back */
     while (!owned) {
@@ -1074,11 +1134,13 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                     }
                 }
             } else if (kind == ENGINE_STARTED) {
+                o.t_started = xtc_clock_mono();
                 if (o.stream && !o.client_gone) chat_out_headers(&o);
             } else if (kind == ENGINE_DONE) {
                 owned = 1;
             } else if (kind == ENGINE_REJECTED) {
                 owned = 1;
+                metrics_record_rejection(&ctx->metrics, cj->job.reject_status);
                 if (!o.client_gone) {
                     if (o.headers_sent) send_sse_error(c, cj->job.reject_why);
                     else send_error_ex(c, cj->job.reject_status, cj->job.reject_why, extra_headers);

@@ -42,6 +42,7 @@ struct BatchCore {
     BatchCoreJob *staged;                  /* prepared, waiting for room */
     BatchCoreJob *done_head, *done_tail;
     int n_active;
+    int last_rows;                         /* rows of the last step, for metrics */
     unsigned long long seq;
 };
 
@@ -220,6 +221,7 @@ static void step(BatchCore *bc) {
             rows += n;
         }
     }
+    bc->last_rows = rows;
     if (rows == 0) return;
 
     /* One row (a lone job decoding): the single-sequence forward is ~5%
@@ -259,7 +261,10 @@ static void finish_done(BatchCore *bc) {
     }
 }
 
+int batch_core_last_rows(const BatchCore *bc) { return bc ? bc->last_rows : 0; }
+
 void batch_core_iterate(BatchCore *bc) {
+    bc->last_rows = 0;
     /* A job whose client stopped listening ends now, even mid-prompt. */
     for (int i = 0; i < bc->opt.n_slots; i++) {
         BatchCoreJob *j = bc->slots[i].job;

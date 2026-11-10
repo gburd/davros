@@ -8,6 +8,8 @@
  * exists and returns data).
  */
 
+#include "core/hist.h"
+
 #include <stdatomic.h>
 #include <stddef.h>
 #include <time.h>
@@ -21,7 +23,27 @@ typedef struct {
     atomic_int   active_connections;
     atomic_llong generations_cancelled_total;
     time_t       start_time;
+    /* 2026-11-10 serving metrics (ROADMAP Stage 2.4), vLLM's meanings:
+     * recorded by the request proc for every generation that ran. */
+    Hist         ttft;              /* request arrival -> first token sent */
+    Hist         itl;               /* between tokens sent to one client */
+    Hist         e2e;               /* request arrival -> last token */
+    Hist         queue_time;        /* waiting for an engine slot */
+    Hist         tpot;              /* (e2e - ttft) / (tokens - 1), per request */
+    Hist         prompt_tokens;     /* prompt length per request */
+    Hist         generation_tokens; /* completion length per request */
+    atomic_llong prompt_tokens_total;
+    atomic_llong prefix_cache_queries_total;   /* prompt tokens of cache-eligible requests */
+    atomic_llong prefix_cache_hits_total;      /* of those, read from the cache */
+    atomic_llong rejections_429;
+    atomic_llong rejections_503;
 } MetricsState;
+
+/* One finished generation, as the request proc saw it (seconds, tokens). */
+typedef struct {
+    double ttft, e2e, queue_time;
+    int    prompt_tokens, completion_tokens, cached_tokens, cache_eligible;
+} MetricsRequest;
 
 void metrics_init(MetricsState *m);
 void metrics_record_request(MetricsState *m, int status_code);
@@ -29,10 +51,17 @@ void metrics_add_tokens(MetricsState *m, long long n);
 void metrics_connection_opened(MetricsState *m);
 void metrics_connection_closed(MetricsState *m);
 void metrics_record_cancel(MetricsState *m);
+void metrics_record_generation(MetricsState *m, const MetricsRequest *r);
+void metrics_record_itl(MetricsState *m, double seconds);
+void metrics_record_rejection(MetricsState *m, int status);
 
 /* Renders Prometheus text-exposition format into buf (truncates safely,
  * always NUL-terminated if cap > 0). Returns the number of bytes written
  * (excluding the NUL terminator). */
 size_t metrics_render(const MetricsState *m, char *buf, size_t cap);
+
+/* Appends the serving histograms and counters (davros_time_to_first_token_
+ * seconds etc.) at *len; returns -1 if buf filled up. */
+int metrics_render_serving(const MetricsState *m, char *buf, size_t cap, size_t *len);
 
 #endif /* TN_METRICS_H */

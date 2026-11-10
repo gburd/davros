@@ -39,6 +39,7 @@
  * a fault there cannot be unwound safely, so it aborts the process.
  */
 
+#include "core/hist.h"
 #include "engine/batch_core.h"
 #include "engine/device_worker.h"
 #include "transformer/generate.h"
@@ -161,6 +162,10 @@ typedef struct EngineShared {
     atomic_int                restarts;      /* engine incarnations after the first */
     atomic_int                recovering;    /* 1 between a restart and the device going idle */
     atomic_int                hung;          /* a device job passed step_timeout_s */
+    /* Batched steps (one batch_core_iterate each): duration and rows (tokens
+     * through the forward pass). hist_init'd by engine_main on first start. */
+    Hist                      step_seconds;
+    Hist                      step_rows;
     atomic_int                shutdown;      /* sticky */
 } EngineShared;
 

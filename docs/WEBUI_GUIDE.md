@@ -180,7 +180,11 @@ batch) and saves both values for the next start. Requests that need the whole en
 `--queue-timeout S`) to let up to N requests wait their turn instead (the web UI shows the queue
 position). A request whose client disconnects, streaming or not, leaves the queue or stops
 generating. `/metrics` reports `davros_generation_slots`, `_slots_busy`, `queue_waiting`,
-`parallel_kv_tokens` and `connections`. Each connection is served on its own; up to
+`parallel_kv_tokens` and `connections`, and the serving histograms vLLM uses (same meanings
+and buckets): time to first token, inter-token latency, end-to-end latency, queue time, time
+per output token, prompt and generated tokens per request, batched step time and tokens per
+step; plus prefix-cache queries/hits (tokens), admission rejections by code, engine restarts,
+engine mailbox depth and loop stalls. Each connection is served on its own; up to
 `--max-connections` (default 256) are open at once and more wait until one closes. A connection
 whose client sends nothing, or reads nothing of a reply, for `--client-timeout` seconds (default
 30) is closed. On SIGINT/SIGTERM the server stops generating: running requests end with

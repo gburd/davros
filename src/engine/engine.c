@@ -338,6 +338,7 @@ static void finish_job(Engine *e, EngineJob *job) {
 static void finish_recovery(Engine *e);
 
 static void on_device_done(Engine *e) {
+    int64_t since = e->device_since;
     e->device_busy = 0;
     e->device_since = 0;
     XTC_INJECTION_POINT("davros.engine.device_done");   /* tests: fault here */
@@ -348,6 +349,11 @@ static void on_device_done(Engine *e) {
         e->exclusive = NULL;
         finish_job(e, job);
     } else if (e->sh->core) {
+        if (since) {
+            hist_observe(&e->sh->step_seconds, (double)(xtc_clock_mono() - since) / 1e9);
+            int rows = batch_core_last_rows(e->sh->core);
+            if (rows > 0) hist_observe(&e->sh->step_rows, rows);
+        }
         flush_core_pieces(e);
         for (;;) {
             CRIT_BEGIN();
@@ -633,6 +639,8 @@ void engine_main(void *arg) {
         sh->state = (Engine *)calloc(1, sizeof(Engine));
         if (!sh->state) { fprintf(stderr, "[engine] out of memory\n"); return; }
         sh->state->sh = sh;
+        hist_init(&sh->step_seconds, HIST_BOUNDS_STEP, HIST_N_STEP);
+        hist_init(&sh->step_rows, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
     }
     Engine *e = sh->state;
     xtc_atomic_pid_store(&sh->pid, xtc_self());
