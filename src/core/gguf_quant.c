@@ -274,6 +274,21 @@ void gguf_dequant_q2_0(float *out, const void *data, size_t n_elems) {
     for (size_t i = done; i < n_elems; i++) out[i] = 0.0f;
 }
 
+/* Mainline ggml block_q2_0 (llama.cpp ggml-common.h, QK2_0 = 64): the same
+ * code mapping in 18-byte blocks of 64 elements (2026-11-10). */
+void gguf_dequant_q2_0_g64(float *out, const void *data, size_t n_elems) {
+    const uint8_t *p = (const uint8_t *)data;
+    size_t n_blocks = n_elems / 64;
+    for (size_t b = 0; b < n_blocks; b++) {
+        const uint8_t *blk = p + b * 18;
+        uint16_t d_bits; memcpy(&d_bits, blk, 2);
+        float d = fp16_to_f32(d_bits);
+        for (int j = 0; j < 64; j++)
+            out[b * 64 + j] = (float)(((blk[2 + j / 4] >> ((j % 4) * 2)) & 0x3) - 1) * d;
+    }
+    for (size_t i = n_blocks * 64; i < n_elems; i++) out[i] = 0.0f;
+}
+
 /* ── Q5_1 ─────────────────────────────────────────────────────────────────── */
 /*
  * Block layout (24 bytes per 32 elements):

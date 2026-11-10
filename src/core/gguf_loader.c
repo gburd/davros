@@ -125,7 +125,8 @@ static float *tensor_to_f32(const GGUFTensor *t, size_t n_elems,
         gguf_dequant_iq4_nl(buf, t->data, n_elems);
         break;
     case GGUF_TYPE_Q2_0:
-        gguf_dequant_q2_0(buf, t->data, n_elems);
+        if (t->q2_0_group == 64) gguf_dequant_q2_0_g64(buf, t->data, n_elems);
+        else                     gguf_dequant_q2_0(buf, t->data, n_elems);
         break;
     case GGUF_TYPE_Q4_1:
         gguf_dequant_q4_1(buf, t->data, n_elems);
@@ -929,6 +930,12 @@ static TernaryError weights_from_gguf_deepseek2(
                 name_buf, (int)_t->type, gguf_type_name(_t->type));       \
         return TN_ERR_INVALID_WEIGHTS;                                     \
     }                                                                      \
+    if (_t->q2_0_group != 128) {                                           \
+        fprintf(stderr, "[gguf_loader] qwen35: '%s' uses mainline ggml's 64-element Q2_0 " \
+                "blocks; only PrismML's 128-element Q2_0 is supported for this architecture\n", \
+                name_buf);                                                 \
+        return TN_ERR_UNSUPPORTED;                                         \
+    }                                                                      \
     (field)[l] = (tn_i8 *)_t->data; /* zero-copy raw Q2_0 bytes */        \
 } while(0)
 
@@ -995,15 +1002,17 @@ static TernaryError weights_from_gguf_qwen35(
      * materialize the whole table regardless of classifier format. */
     {
         const GGUFTensor *temb = gguf_find_tensor(hdr, "token_embd.weight");
-        if (!temb || temb->type != GGUF_TYPE_Q2_0) {
-            fprintf(stderr, "[gguf_loader] qwen35: 'token_embd.weight' must be Q2_0\n");
+        if (!temb || temb->type != GGUF_TYPE_Q2_0 || temb->q2_0_group != 128) {
+            fprintf(stderr, "[gguf_loader] qwen35: 'token_embd.weight' must be PrismML Q2_0 "
+                            "(128-element blocks)\n");
             return TN_ERR_INVALID_WEIGHTS;
         }
         w->q35_token_embd_raw = temb->data;
 
         const GGUFTensor *tout = gguf_find_tensor(hdr, "output.weight");
-        if (!tout || tout->type != GGUF_TYPE_Q2_0) {
-            fprintf(stderr, "[gguf_loader] qwen35: 'output.weight' must be Q2_0\n");
+        if (!tout || tout->type != GGUF_TYPE_Q2_0 || tout->q2_0_group != 128) {
+            fprintf(stderr, "[gguf_loader] qwen35: 'output.weight' must be PrismML Q2_0 "
+                            "(128-element blocks)\n");
             return TN_ERR_INVALID_WEIGHTS;
         }
         w->q35_output_raw = tout->data;

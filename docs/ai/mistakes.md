@@ -3,7 +3,19 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-09.
+> Last updated: 2026-11-10.
+
+### 2026-11-10 — Q2_0 assumed PrismML's 128-element blocks; mainline's 64-element files decoded wrong
+- GGUF type 42 is used by two layouts: PrismML "Bonsai" (34 B per 128 elements) and mainline
+  ggml `block_q2_0` (18 B per 64). davros hardcoded 128 in `gguf_block_size` and the dequant, and
+  skipped the size check for Q2_0, so a mainline file loaded and produced wrong numbers without
+  an error, and a truncated Q2_0 tensor could hand kernels a pointer past the mapping.
+- Fix: `gguf_read_header` measures the bytes each Q2_0 tensor spans (offset to the next tensor)
+  and sets `GGUFTensor.q2_0_group` (64 or 128); the size check now applies to Q2_0. The F32
+  dequant decodes both layouts (`gguf_dequant_q2_0_g64`); the qwen35 loader, whose kernels are
+  128-only, refuses 64-layout tensors. Test: `tests/test_gguf_q2_0_layout.c`.
+- Prevention: a type id that more than one layout shares gets its layout detected and checked,
+  never assumed.
 
 ### 2026-11-09 — Destroying the xtc_app on its own thread while xtc_app_shutdown still read it
 - `app_thread_main` called `xtc_app_destroy` right after `xtc_app_run` returned. Shutdown is

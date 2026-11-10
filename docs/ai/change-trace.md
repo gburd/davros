@@ -1,8 +1,12 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-09. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-10 — Loader checks (branch s1-loader)
+- Q2_0 layout detection: `GGUFTensor.q2_0_group`, `q2_0_size()` in `core/gguf_reader.c`,
+  `gguf_dequant_q2_0_g64()`; qwen35 refuses the 64 layout. Test `test_gguf_q2_0_layout`.
 
 ### 2026-11-09 — libxtc P1/P2: server on fibers, engine proc, device worker
 - New: `api/conn_io.{h,c}` (fiber-aware read/write with deadlines), `engine/engine.{h,c}`
