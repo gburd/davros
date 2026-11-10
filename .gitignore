@@ -72,3 +72,9 @@ QUICK_SUMMARY 2.txt
 
 # File-sync temporaries (unison)
 .unison.*
+
+# The global gitignore of some machines ignores "core" (core dumps), which also
+# matches these source directories.
+!src/core/
+!include/core/
+!tests/core/
