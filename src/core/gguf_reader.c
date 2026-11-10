@@ -5,24 +5,27 @@
 
 /* ── Internal helpers ───────────────────────────────────────────────────── */
 
-/* Read a little-endian uint64 from a byte cursor, advancing it. */
+/* GGUF is little-endian: assemble each field from its bytes so the result
+ * does not depend on host byte order (portability audit 1.13). */
 static uint64_t read_u64(const uint8_t **p) {
-    uint64_t v;
-    memcpy(&v, *p, 8);
+    const uint8_t *b = *p;
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | b[i];
     *p += 8;
     return v;
 }
 
 static uint32_t read_u32(const uint8_t **p) {
-    uint32_t v;
-    memcpy(&v, *p, 4);
+    const uint8_t *b = *p;
+    uint32_t v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+                 ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
     *p += 4;
     return v;
 }
 
 static uint16_t read_u16(const uint8_t **p) {
-    uint16_t v;
-    memcpy(&v, *p, 2);
+    const uint8_t *b = *p;
+    uint16_t v = (uint16_t)(b[0] | (b[1] << 8));
     *p += 2;
     return v;
 }
@@ -31,12 +34,17 @@ static uint8_t read_u8(const uint8_t **p) {
     return *(*p)++;
 }
 
+/* 1 if at least n bytes remain before end. */
+static int have(const uint8_t *p, const uint8_t *end, uint64_t n) {
+    return p <= end && n <= (uint64_t)(end - p);
+}
+
 /* Read a GGUF string (uint64 len + bytes, no NUL in file).
  * Always advances *p by the full on-disk length even if truncating to out_sz. */
 static int read_str(const uint8_t **p, const uint8_t *end, char *out, size_t out_sz) {
-    if (*p + 8 > end) return -1;
+    if (!have(*p, end, 8)) return -1;
     uint64_t len = read_u64(p);
-    if (*p + len > end) return -1;
+    if (!have(*p, end, len)) return -1;
     size_t copy_len = (len < out_sz - 1) ? (size_t)len : out_sz - 1;
     memcpy(out, *p, copy_len);
     out[copy_len] = '\0';
@@ -44,26 +52,36 @@ static int read_str(const uint8_t **p, const uint8_t *end, char *out, size_t out
     return 0;
 }
 
-/* Skip a metadata value of any type (used to skip unknown/array entries). */
-static int skip_meta_value(const uint8_t **p, const uint8_t *end, GGUFValType vtype);
-
-static int skip_meta_value(const uint8_t **p, const uint8_t *end, GGUFValType vtype) {
-    if (*p >= end) return -1;
+/* Size of a scalar metadata value; 0 for strings, arrays and unknown types. */
+static size_t scalar_size(GGUFValType vtype) {
     switch (vtype) {
-        case GGUF_VAL_UINT8:  case GGUF_VAL_INT8:  case GGUF_VAL_BOOL: *p += 1; break;
-        case GGUF_VAL_UINT16: case GGUF_VAL_INT16:                      *p += 2; break;
-        case GGUF_VAL_UINT32: case GGUF_VAL_INT32: case GGUF_VAL_FLOAT32: *p += 4; break;
-        case GGUF_VAL_UINT64: case GGUF_VAL_INT64: case GGUF_VAL_FLOAT64: *p += 8; break;
+        case GGUF_VAL_UINT8:  case GGUF_VAL_INT8:  case GGUF_VAL_BOOL:    return 1;
+        case GGUF_VAL_UINT16: case GGUF_VAL_INT16:                         return 2;
+        case GGUF_VAL_UINT32: case GGUF_VAL_INT32: case GGUF_VAL_FLOAT32: return 4;
+        case GGUF_VAL_UINT64: case GGUF_VAL_INT64: case GGUF_VAL_FLOAT64: return 8;
+        default: return 0;
+    }
+}
+
+/* Skip a metadata value of any type (used to skip unknown/array entries). */
+static int skip_meta_value(const uint8_t **p, const uint8_t *end, GGUFValType vtype) {
+    size_t n = scalar_size(vtype);
+    if (n) {
+        if (!have(*p, end, n)) return -1;
+        *p += n;
+        return 0;
+    }
+    switch (vtype) {
         case GGUF_VAL_STRING: {
             /* Skip string bytes without copying — just advance past them. */
-            if (*p + 8 > end) return -1;
+            if (!have(*p, end, 8)) return -1;
             uint64_t slen = read_u64(p);
-            if (*p + slen > end) return -1;
+            if (!have(*p, end, slen)) return -1;
             *p += slen;
             break;
         }
         case GGUF_VAL_ARRAY: {
-            if (*p + 12 > end) return -1;
+            if (!have(*p, end, 12)) return -1;
             GGUFValType elem_type = (GGUFValType)read_u32(p);
             uint64_t count = read_u64(p);
             for (uint64_t i = 0; i < count; i++) {
@@ -79,8 +97,11 @@ static int skip_meta_value(const uint8_t **p, const uint8_t *end, GGUFValType vt
 /* Parse one metadata entry into *m. Returns 0 on success. */
 static int parse_meta_entry(const uint8_t **p, const uint8_t *end, GGUFMeta *m) {
     if (read_str(p, end, m->key, sizeof(m->key))) return -1;
-    if (*p + 4 > end) return -1;
+    if (!have(*p, end, 4)) return -1;
     m->val_type = (GGUFValType)read_u32(p);
+    /* 2026-11-10: scalar values were read without a bounds check, so a file
+     * cut inside its last metadata value read up to 8 bytes past the map. */
+    if (!have(*p, end, scalar_size(m->val_type))) return -1;
 
     switch (m->val_type) {
         case GGUF_VAL_UINT8:    m->val.u8  = read_u8(p);  break;
@@ -89,15 +110,15 @@ static int parse_meta_entry(const uint8_t **p, const uint8_t *end, GGUFMeta *m) 
         case GGUF_VAL_INT16:    m->val.i16 = (int16_t)read_u16(p); break;
         case GGUF_VAL_UINT32:   m->val.u32 = read_u32(p); break;
         case GGUF_VAL_INT32:    m->val.i32 = (int32_t)read_u32(p); break;
-        case GGUF_VAL_FLOAT32:  memcpy(&m->val.f32, *p, 4); *p += 4; break;
+        case GGUF_VAL_FLOAT32:  { uint32_t b = read_u32(p); memcpy(&m->val.f32, &b, 4); } break;
         case GGUF_VAL_BOOL:     m->val.boolean = read_u8(p); break;
         case GGUF_VAL_UINT64:   m->val.u64 = read_u64(p); break;
         case GGUF_VAL_INT64:    m->val.i64 = (int64_t)read_u64(p); break;
-        case GGUF_VAL_FLOAT64:  memcpy(&m->val.f64, *p, 8); *p += 8; break;
+        case GGUF_VAL_FLOAT64:  { uint64_t b = read_u64(p); memcpy(&m->val.f64, &b, 8); } break;
         case GGUF_VAL_STRING: {
-            if (*p + 8 > end) return -1;
+            if (!have(*p, end, 8)) return -1;
             uint64_t slen = read_u64(p);
-            if (*p + slen > end) return -1;
+            if (!have(*p, end, slen)) return -1;
             m->val.string.len = slen;
             /* Heap-allocate a NUL-terminated copy so callers can safely use
              * strcmp / printf / strdup without reading past the string end.
@@ -110,7 +131,7 @@ static int parse_meta_entry(const uint8_t **p, const uint8_t *end, GGUFMeta *m) 
             break;
         }
         case GGUF_VAL_ARRAY: {
-            if (*p + 12 > end) return -1;
+            if (!have(*p, end, 12)) return -1;
             GGUFValType elem_type = (GGUFValType)read_u32(p);
             uint64_t count        = read_u64(p);
             m->val.array.elem_type = elem_type;
@@ -223,6 +244,17 @@ static int looks_like_vision_tensor(const char *name) {
 
 /* ── Public API ─────────────────────────────────────────────────────────── */
 
+const char *tn_big_endian_host_error(void) {
+    const uint16_t one = 1;
+    unsigned char first;
+    memcpy(&first, &one, 1);
+    return first ? NULL : "davros does not support big-endian hosts yet";
+}
+
+int gguf_magic_ok(const void *buf) {
+    return memcmp(buf, "GGUF", 4) == 0;
+}
+
 TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t mapped_size) {
     if (!hdr || !mapped_ptr || mapped_size < 24) return TN_ERR_INVALID_ARGS;
 
@@ -231,17 +263,35 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
     const uint8_t *p   = (const uint8_t *)mapped_ptr;
     const uint8_t *end = p + mapped_size;
 
-    /* Magic */
-    uint32_t magic = read_u32(&p);
-    if (magic != GGUF_MAGIC) {
-        fprintf(stderr, "[gguf] bad magic: 0x%08X (expected 0x%08X)\n", magic, GGUF_MAGIC);
-        return TN_ERR_INVALID_ARGS;
+    const char *be = tn_big_endian_host_error();
+    if (be) {
+        fprintf(stderr, "[gguf] %s\n", be);
+        return TN_ERR_UNSUPPORTED;
     }
 
+    if (!gguf_magic_ok(p)) {
+        if (memcmp(p, "FUGG", 4) == 0)
+            fprintf(stderr, "[gguf] magic reads \"FUGG\": a GGUF written as big-endian; "
+                    "davros reads only little-endian GGUF\n");
+        else
+            fprintf(stderr, "[gguf] bad magic: %02X %02X %02X %02X (expected \"GGUF\")\n",
+                    p[0], p[1], p[2], p[3]);
+        return TN_ERR_INVALID_MAGIC;
+    }
+    p += 4;
+
     hdr->version = read_u32(&p);
+    /* A big-endian GGUF (llama.cpp gguf_convert_endian.py ... big) stores the
+     * version byte-swapped, e.g. 3 reads as 0x03000000; llama.cpp's own
+     * readers detect it by the zero low 16 bits (gguf.cpp, gguf_reader.py). */
+    if (hdr->version != 0 && (hdr->version & 0xFFFFu) == 0) {
+        fprintf(stderr, "[gguf] this GGUF file is big-endian; davros reads only little-endian "
+                "GGUF (convert it with llama.cpp's gguf_convert_endian.py <file> little)\n");
+        return TN_ERR_UNSUPPORTED;
+    }
     if (hdr->version < 1 || hdr->version > 3) {
         fprintf(stderr, "[gguf] unsupported version: %u\n", hdr->version);
-        return TN_ERR_INVALID_ARGS;
+        return TN_ERR_VERSION_MISMATCH;
     }
 
     hdr->n_tensors = (hdr->version == 1) ? read_u32(&p) : read_u64(&p);
@@ -291,9 +341,23 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
         if (looks_like_vision_tensor(t->name)) hdr->is_multimodal = 1;
     }
 
-    /* Align data region to 32 bytes (GGUF v2+ spec) */
+    /* The data region starts at the next multiple of general.alignment
+     * (u32 power of two, default 32; GGUF v1 had no padding). 2026-11-10:
+     * the key was ignored and 32 assumed, so a file written with another
+     * alignment got every tensor pointer wrong. */
     size_t header_end = (size_t)(p - (const uint8_t *)mapped_ptr);
-    size_t alignment  = (hdr->version >= 2) ? 32 : 1;
+    size_t alignment  = (hdr->version >= 2) ? GGUF_DEFAULT_ALIGNMENT : 1;
+    const GGUFMeta *am = gguf_meta_find(hdr, "general.alignment");
+    if (am) {
+        if (am->val_type != GGUF_VAL_UINT32 || am->val.u32 == 0 ||
+            (am->val.u32 & (am->val.u32 - 1)) != 0) {
+            fprintf(stderr, "[gguf] general.alignment must be a u32 power of two\n");
+            return TN_ERR_INVALID_ARGS;
+        }
+        alignment = am->val.u32;
+    }
+    hdr->alignment = alignment;
+    if (header_end > (size_t)-1 - (alignment - 1)) return TN_ERR_INVALID_ARGS;
     size_t data_start = (header_end + alignment - 1) & ~(alignment - 1);
 
     if (data_start > mapped_size) return TN_ERR_INVALID_ARGS;

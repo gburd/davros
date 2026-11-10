@@ -43,6 +43,9 @@ section becomes the version's entry and is published as its release notes. Writi
 - Fix `--simd scalar` / `TN_FORCE_BACKEND=scalar` being ignored on ARM CPUs with dotprod (Apple Silicon, Graviton 2+); the dotprod kernel was used anyway.
 - Fix AVX2/AVX-512 kernels being selected when the CPU has them but the OS has not enabled their register state (XGETBV check); such hosts now fall back to a supported tier instead of crashing with SIGILL.
 - Align the right border of the startup "Hardware Profile" box; rows were padded to different widths.
+- Fix GGUF files whose `general.alignment` is not 32 loading with every tensor read from the wrong offset; the key is now honoured, and a value that is not a power of two is refused.
+- Refuse a big-endian GGUF file with a message saying how to convert it, and refuse to start on a big-endian host ("davros does not support big-endian hosts yet"), instead of failing with `bad magic` or producing wrong output.
+- Fix a GGUF file cut off inside a metadata value being read past its end; it is now rejected as malformed.
 
 ### Security
 

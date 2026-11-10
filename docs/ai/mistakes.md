@@ -3,7 +3,32 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-09.
+> Last updated: 2026-11-10.
+
+### 2026-11-10 — GGUF reader: host-order fields, fixed 32-byte alignment, unchecked scalar reads
+- Found by the portability audit (`docs/research/portability-audit.md` §1.13, §1.14, Phase 0.3/0.4).
+- `gguf_reader.c` read every header field with a host-order `memcpy` and compared the magic as a
+  u32, so on a big-endian host every GGUF failed with `bad magic: 0x47475546`, and a big-endian
+  GGUF was not recognised as such anywhere. The data region was always aligned to 32 bytes:
+  `general.alignment` was ignored, so a file written with another alignment loaded with every
+  tensor pointer at the wrong offset. Scalar metadata values were read without a bounds check, so
+  a file cut inside its last value read up to 8 bytes past the mapping (ASan heap-buffer-overflow,
+  reproduced on master).
+- Fix: fields assembled from little-endian bytes; magic compared as the bytes `GGUF`; a
+  byte-swapped version (low 16 bits zero, llama.cpp's test) or a `FUGG` magic is refused as a
+  big-endian file; `main()` and `gguf_read_header` refuse big-endian hosts
+  (`tn_big_endian_host_error`); `general.alignment` must be a u32 power of two and sets the data
+  offset; every scalar read is bounds-checked. Test: `tests/test_gguf_header.c` (LE writer,
+  alignments 64/128/256, bad alignments, BE file, truncated value); on s390x under qemu it runs
+  the host-refusal case.
+- `gguf_dequant_iq2_xxs` read grid indices through a `uint8_t *` view of a `uint32_t[2]` copy:
+  byte-order dependent and a type-punned view. It now reads the bytes from `qs`. (IQ3_XXS and IQ1_S,
+  named by the audit, already read `qs` bytes directly; their s390x failures came from host-order
+  fp16/qh reads, which stay host-order because big-endian hosts are refused.) Test: bit-exact
+  comparison with llama.cpp's `dequantize_row_*` for two random blocks per type.
+- Prevention: on-disk formats are read with explicit little-endian helpers, never a host-order
+  `memcpy`; a format key that changes layout (alignment) is read, not assumed; every read from a
+  mapped file is preceded by a bounds check against the mapping end.
 
 ### 2026-11-09 — Destroying the xtc_app on its own thread while xtc_app_shutdown still read it
 - `app_thread_main` called `xtc_app_destroy` right after `xtc_app_run` returned. Shutdown is
