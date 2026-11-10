@@ -14,9 +14,25 @@
 
 #if TN_HAS_AVX512
 
-void lut_mm_avx512bw(const int8_t * restrict A, const int8_t * restrict P,
-                     int M, int K, int N, int32_t * restrict C);
+int lut_mm_avx512bw(const int8_t * restrict A, const int8_t * restrict P,
+                    int M, int K, int N, int32_t * restrict C);
 void lut_pack_weights(const int8_t *W, int K, int N, int8_t *P);
+
+#if defined(__SANITIZE_ADDRESS__)
+#define LUT_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define LUT_TEST_ASAN 1
+#endif
+#endif
+
+#ifdef LUT_TEST_ASAN
+/* Allocations above 16 MiB fail (return NULL) so the workspace-failure path
+ * can be exercised; every other allocation in this test is far smaller. */
+const char *__asan_default_options(void) {
+    return "allocator_may_return_null=1:max_allocation_size_mb=16";
+}
+#endif
 
 static void scalar_ref_matmul(const int8_t *A, const int8_t *W,
                                int M, int K, int N, int32_t *C) {
@@ -53,10 +69,10 @@ static int run_case(int M, int K, int N, unsigned int seed) {
 
     fill_case(A, W, M, K, N, seed);
     lut_pack_weights(W, K, N, P);
-    lut_mm_avx512bw(A, P, M, K, N, C_lut);
+    int rc = lut_mm_avx512bw(A, P, M, K, N, C_lut);
     scalar_ref_matmul(A, W, M, K, N, C_ref);
 
-    int mismatches = 0;
+    int mismatches = rc != 0;
     for (int i = 0; i < M * N; i++) {
         if (C_lut[i] != C_ref[i]) mismatches++;
     }
@@ -100,10 +116,26 @@ static void test_lut_extreme_activation_values(void) {
     int8_t P[1 * 33];
     lut_pack_weights(W, 5, 33, P);
     int32_t C[33];
-    lut_mm_avx512bw(A, P, 1, 5, 33, C);
+    TEST_ASSERT_EQ(lut_mm_avx512bw(A, P, 1, 5, 33, C), 0, "lut_mm_avx512bw returns 0");
 
     TEST_ASSERT_EQ(C[32], expect,
                    "lut_mm_avx512bw tail column, saturated weights/activations");
+}
+
+/* The int16 workspace for N = 2^24 columns is 32 MiB, above the 16 MiB
+ * allocation limit set above: the kernel must report the failure (it used to
+ * return void, leaving C unwritten with no sign of it). It fails before
+ * reading A or P or writing C, so those are small stand-ins. */
+static void test_lut_workspace_failure_reported(void) {
+#ifdef LUT_TEST_ASAN
+    int8_t A[5] = {0}, P[32] = {0};
+    int32_t C[4] = {7, 7, 7, 7};
+    int rc = lut_mm_avx512bw(A, P, 1, 5, 1 << 24, C);
+    TEST_ASSERT_EQ(rc, -1, "workspace allocation failure returns -1");
+    TEST_ASSERT(C[0] == 7 && C[3] == 7, "C left unwritten on failure");
+#else
+    printf("  (needs ASan's allocation limit; skipped)\n");
+#endif
 }
 
 int main(void) {
@@ -111,6 +143,7 @@ int main(void) {
     RUN_TEST(test_lut_matches_scalar_full_blocks);
     RUN_TEST(test_lut_matches_scalar_tail_columns);
     RUN_TEST(test_lut_extreme_activation_values);
+    RUN_TEST(test_lut_workspace_failure_reported);
     TEST_SUMMARY();
 }
 

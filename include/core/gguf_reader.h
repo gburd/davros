@@ -5,7 +5,7 @@
  * gguf_reader.h — Phase 34.2: GGUF Format Reader
  *
  * Parses the GGUF binary format used by llama.cpp and the broader
- * open-source LLM ecosystem. Supports GGUF v1, v2, and v3.
+ * open-source LLM ecosystem. Supports little-endian GGUF v2 and v3.
  *
  * Scope: header parsing + tensor metadata only. Weight data is accessed
  * via the returned tensor descriptors (zero-copy pointer into the mmap).
@@ -17,7 +17,9 @@
 #include <stdint.h>
 
 /* ── GGUF constants ─────────────────────────────────────────────────────── */
-#define GGUF_MAGIC         0x46554747u  /* "GGUF" LE */
+/* The file starts with the four bytes "GGUF"; compare bytes with
+ * gguf_magic_ok(), not a host-order u32. */
+#define GGUF_DEFAULT_ALIGNMENT 32
 #define GGUF_MAX_TENSORS   4096
 #define GGUF_MAX_KEY_LEN   256
 #define GGUF_MAX_META_KEYS 512
@@ -118,13 +120,14 @@ typedef struct {
 
 /* ── Parsed GGUF header ─────────────────────────────────────────────────── */
 typedef struct {
-    uint32_t    version;           /* GGUF version (1, 2, or 3) */
+    uint32_t    version;           /* GGUF version (2 or 3) */
     uint64_t    n_tensors;
     uint64_t    n_meta;
 
     GGUFMeta    meta[GGUF_MAX_META_KEYS];
     GGUFTensor  tensors[GGUF_MAX_TENSORS];
 
+    size_t      alignment;         /* general.alignment (default 32) */
     const void *data_region;       /* pointer to start of tensor data */
     size_t      data_region_size;
 
@@ -136,8 +139,21 @@ typedef struct {
 /* ── Public API ─────────────────────────────────────────────────────────── */
 
 /**
+ * NULL on a little-endian host; on a big-endian host, the message to print
+ * before refusing to run (tensor data is used in host order, so davros
+ * supports only little-endian hosts).
+ */
+const char *tn_big_endian_host_error(void);
+
+/** 1 if the 4 bytes at buf are the GGUF magic "GGUF". */
+int gguf_magic_ok(const void *buf);
+
+/**
  * Parse a GGUF file from a memory-mapped buffer.
  * hdr is populated in-place. O(n_tensors + n_meta).
+ * Every header field is read as little-endian. Fails with TN_ERR_UNSUPPORTED
+ * (and a message on stderr) on a big-endian host or for a big-endian GGUF,
+ * TN_ERR_INVALID_MAGIC if the file does not start with "GGUF".
  */
 TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t mapped_size);
 

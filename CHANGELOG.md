@@ -55,9 +55,16 @@ section becomes the version's entry and is published as its release notes. Writi
 - Fix requests without a `seed` that arrived in the same second sampling the same numbers (the seed came from the clock in seconds): concurrent requests with the same prompt returned identical text. Each request now gets its own seed, reported in the `X-Davros-Seed` response header; sending it back as `seed` repeats the output.
 - Fix a `seed` above 2^53 being rounded when read, and integer request fields far out of range (such as `"max_tokens": 1e30`) overflowing a conversion; they are clamped and then range-checked as before.
 - Accept `1`/`0`, `yes`/`no` and `on`/`off` for boolean `DAVROS_*` environment variables; the documented `DAVROS_NO_UPDATE_CHECK=1` was ignored with a warning.
+- Fix GGUF files whose `general.alignment` is not 32 loading with every tensor read from the wrong offset; the key is now honoured, and a value that is not a power of two is refused.
+- Refuse a big-endian GGUF file with a message saying how to convert it, and refuse to start on a big-endian host ("davros does not support big-endian hosts yet"), instead of failing with `bad magic` or producing wrong output.
+- Fix a GGUF file cut off inside a metadata value being read past its end; it is now rejected as malformed.
+- Fix tokenizer-only GGUF files (no tensors, such as llama.cpp's `models/ggml-vocab-*.gguf`) being rejected with "Failed to parse GGUF header" unless padded to 32 bytes.
+- Fix a model that fails to load reporting "Invalid arguments": the message now names the cause ("Unsupported file version", "Invalid or corrupted weights", ...), and a big-endian GGUF gets the GGUF reader's explanation instead of "Invalid model configuration."
+- Refuse GGUF v1 files ("GGUF v1 is not supported"); they were read with the v2 layout and failed later with unrelated errors.
 
 ### Security
 
+- Refuse crafted GGUF files that crashed or misled the loader: a metadata array nested in arrays (about 200,000 levels overflowed the stack), a tensor shape whose byte size wraps around (2^32 × 2^32 F32 was accepted as 0 bytes), a tensor with more than 4 dimensions (the rest of the file was then misread), and tensor data not aligned for its type (read through misaligned pointers; a fault on strict-alignment CPUs). Each is now refused with a message saying why.
 - Fix a server crash from one request: a `chat_template` with deeply nested parentheses (thousands of `(`) or a macro that calls itself overflowed the stack in the template parser and renderer. Nesting is now capped at 64 levels and such a template is refused with HTTP 400. Affects Project Zero 0.2.0 and earlier with `--server`, where per-request templates are allowed by default.
 - Fix more server crashes and hangs from one request's `chat_template`: a long chain such as `x+1+1+…`, `x.a.a…`, `x|trim|trim…` or `x[0][0]…` (about 30 000 links, under the 64 KiB template cap) overflowed the stack, `INT64_MIN / -1` killed the process with SIGFPE, and a huge slice step read out of bounds. Rendering now has CPU and memory limits too (steps, bytes built, `range()` length, value nesting), so loops and string doubling stop instead of running for minutes or allocating gigabytes. Such templates are refused with HTTP 400. Affects Project Zero 0.2.0 and earlier with `--server`.
 

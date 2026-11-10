@@ -133,6 +133,10 @@ static void run_perplexity(const CliArgs *args, const Config *p, const Transform
 }
 
 int main(int argc, char **argv) {
+    {   /* GGUF tensor data is used in host byte order. */
+        const char *be = tn_big_endian_host_error();
+        if (be) { fprintf(stderr, "%s\n", be); return 1; }
+    }
     int exit_code = 0;
     /* Phase 40: `davros config ...` manages the settings file; every other run
      * reads it (and DAVROS_* env) as defaults placed before the user's flags. */
@@ -222,10 +226,12 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Failed to open model file: %s\n", args.model_path);
             return 1;
         }
-        uint32_t file_magic = 0;
-        size_t n = fread(&file_magic, 1, sizeof(file_magic), magic_f);
+        unsigned char file_magic[4];
+        size_t n = fread(file_magic, 1, sizeof(file_magic), magic_f);
         fclose(magic_f);
-        is_gguf = (n == sizeof(file_magic) && file_magic == GGUF_MAGIC);
+        /* "FUGG" (big-endian GGUF) goes to the GGUF reader, which says so. */
+        is_gguf = (n == sizeof(file_magic) &&
+                   (gguf_magic_ok(file_magic) || memcmp(file_magic, "FUGG", 4) == 0));
     }
 
     /* ── SIMD backend selection ─────────────────────────────────────────── */

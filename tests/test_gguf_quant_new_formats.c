@@ -338,6 +338,56 @@ static void test_iq4_nl_single_block(void) {
     TEST_ASSERT_FLOAT_EQ(out[8],  0.5f * -10.0f, 1e-4f, "iq4_nl elem8 (low nibble=7, split-half)");
 }
 
+/* ── IQ2_XXS / IQ3_XXS / IQ1_S vs llama.cpp's reference dequant ─────────────
+ * Two pseudo-random blocks per type (d fixed at fp16 0x2E66 so it is finite).
+ * Expected values: llama.cpp 7d7f028's dequantize_row_{iq2_xxs,iq3_xxs,iq1_s}
+ * (ggml-quants.c, tables from ggml-common.h with GGML_COMMON_{DECL,IMPL}_C),
+ * compiled unchanged on x86-64 and fed the same ref_fill() bytes. The
+ * expected FNV-1a hash covers all 512 output floats bit for bit; the spot
+ * values make a failure readable. Little-endian hosts only, like the rest of
+ * the engine: d and the packed sign/qh words are tensor data, read in host
+ * order. Covers the IQ2_XXS grid-index byte reads (portability audit 0.4). */
+static void ref_fill(uint8_t *b, size_t n, uint32_t seed) {
+    uint32_t s = seed;
+    for (size_t i = 0; i < n; i++) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; b[i] = (uint8_t)(s >> 24); }
+}
+static uint64_t ref_fnv(const float *y, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t u; memcpy(&u, &y[i], 4);
+        for (int k = 0; k < 4; k++) { h ^= (u >> (8 * k)) & 0xff; h *= 1099511628211ull; }
+    }
+    return h;
+}
+static void test_iq_vs_llama_cpp_reference(void) {
+    static const int spots[8] = { 0, 1, 7, 8, 100, 255, 256 + 31, 511 };
+    static const struct {
+        const char *name; uint64_t hash; float y[8];
+        size_t bytes; uint32_t seed; void (*fn)(float *, const void *, size_t);
+    } cases[] = {
+        { "iq2_xxs", 0xa6e2353e12379eaeull, { -12.3594818f, -12.3594818f, -2.29943848f, -2.29943848f,
+          0.699829102f, -7.81059265f, -6.56089783f, 0.937271118f }, 66, 0x1234567u, gguf_dequant_iq2_xxs },
+        { "iq3_xxs", 0xf324e08656224048ull, { 3.49914551f, 6.29846191f, -4.89880371f, -10.8473511f,
+          -3.49914551f, 27.293335f, -6.29846191f, -2.0994873f }, 98, 0x89abcdeu, gguf_dequant_iq3_xxs },
+        { "iq1_s", 0x8ce3100201d60a52ull, { -0.187454224f, -1.68708801f, -0.187454224f, 1.31217957f,
+          -0.0624847412f, -0.0124969482f, 0.187454224f, -1.68708801f }, 50, 0x5eed1u, gguf_dequant_iq1_s },
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        uint8_t buf[2 * 98];
+        float y[512];
+        ref_fill(buf, 2 * cases[c].bytes, cases[c].seed);
+        for (int b = 0; b < 2; b++) { buf[b * cases[c].bytes] = 0x66; buf[b * cases[c].bytes + 1] = 0x2E; }
+        cases[c].fn(y, buf, 512);
+        char msg[96];
+        for (int i = 0; i < 8; i++) {
+            snprintf(msg, sizeof(msg), "%s out[%d] == llama.cpp", cases[c].name, spots[i]);
+            TEST_ASSERT(y[spots[i]] == cases[c].y[i], msg);
+        }
+        snprintf(msg, sizeof(msg), "%s: all 512 floats bit-identical to llama.cpp", cases[c].name);
+        TEST_ASSERT(ref_fnv(y, 512) == cases[c].hash, msg);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_bf16_dequant);
     RUN_TEST(test_iq4_nl_single_block);
@@ -353,5 +403,6 @@ int main(void) {
     RUN_TEST(test_iq3_s_single_block);
     RUN_TEST(test_iq1_s_single_block);
     RUN_TEST(test_iq1_m_single_block);
+    RUN_TEST(test_iq_vs_llama_cpp_reference);
     TEST_SUMMARY();
 }

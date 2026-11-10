@@ -86,6 +86,76 @@
   env overlay accepted only `true`/`false` for booleans and warned "ignored". The update
   checker's own opt-out still worked (it reads the variable directly), so only the warning
   showed. Fix: env booleans accept 1/0, yes/no, on/off.
+### 2026-11-10 — GGUF reader trusted crafted files; load errors collapsed to "Invalid arguments"
+- Found by review of the portability branch (GGUF files are downloaded, so the reader is a trust
+  boundary).
+- Nested metadata arrays recursed in `skip_meta_value` with no depth limit: a file with ~200k
+  levels was an ASan stack-overflow. Tensor sizes multiplied the dims in `uint64_t` without a
+  check, so 2^32 × 2^32 F32 wrapped to 0 bytes, passed the fits-in-file check and returned
+  `TN_OK`. `n_dims > 4` was capped to 4 without reading the extra dims, so the rest of the tensor
+  table was parsed from the wrong offset. GGUF v1 was accepted, but v1 also stores string
+  lengths and dims as u32 and only the counts were read that way. Tensor data at any address was
+  accepted (`general.alignment` 1, or an odd offset) and the loader reads F32/F16 through typed
+  pointers.
+- Fix: arrays of arrays refused (as llama.cpp); size via `tn_size_mul_overflow`, refused on
+  overflow; `n_dims > 4` refused; v1 refused; a tensor whose data address is not a multiple of its
+  ggml block struct's alignment (F32 4, F16/Q8_0/K-quants 2-4, I8 1) refused. llama.cpp accepts
+  `general.alignment` 1, so the rule is on the data address, not the key. Malformed-file errors
+  are `TN_ERR_INVALID_WEIGHTS` and `load_gguf_model` returns its callees' codes (it returned
+  `TN_ERR_INVALID_ARGS` for every failure). `main.c` sends a `FUGG` magic to the GGUF reader
+  instead of the native-format loader ("Invalid model configuration.").
+- `lut_mm_avx512bw` returned `void` and left `C` unwritten when its workspace allocation
+  failed; it now returns -1 (its only caller is its test).
+- `TN_THREAD_LOCAL` tested C11 before `_MSC_VER`, so MSVC in C11 mode took `_Thread_local`; MSVC
+  is tested first now.
+- Tests: `test_gguf_header.c` (6 new cases, each fails on the old reader; the nested-array one as
+  an ASan stack-overflow), `test_ternary_lut_avx512bw.c` (failure path, via ASan's
+  `max_allocation_size_mb`).
+- Prevention: a count or size read from a file is checked before it is used for recursion,
+  multiplication or a pointer cast; an unsupported layout is refused, not clamped.
+
+### 2026-11-10 — Thread-local that MinGW makes shared; private macOS madvise flag; mismatched aligned free
+- Found by the portability audit (§1.15, Phase 0.5/0.6/0.8).
+- `tokenizer_decode.c` chose `__declspec(thread)` when `TN_WIN32`. MinGW gcc ignores that
+  attribute (warning only), so the decode buffer would be one static shared by every thread: the
+  data race the thread-local was added to fix. Fix: `TN_THREAD_LOCAL` in `core/platform.h`
+  (`_Thread_local` under C11, `__declspec(thread)` only for MSVC, else `__thread`).
+- `mapped_file.c` called `madvise(MADV_ZERO_WIRED_PAGES)` on macOS as a "huge page equivalent".
+  It is a private XNU flag about zeroing wired pages when a mapping is torn down; it has nothing to
+  do with huge pages. Removed.
+- `ternary_matmul_lut_avx512bw.c` had its own `posix_memalign`/`aligned_alloc` wrapper freed with
+  `free()`; on Windows the matching free for an aligned allocation is `_aligned_free`. Fix:
+  `tn_aligned_alloc`/`tn_aligned_free`.
+- Prevention: platform keywords and allocators come from `core/platform.h` and
+  `memory/aligned_alloc.h`, never chosen per file.
+
+### 2026-11-10 — GGUF reader: host-order fields, fixed 32-byte alignment, unchecked scalar reads
+- Found by the portability audit (`docs/research/portability-audit.md` §1.13, §1.14, Phase 0.3/0.4).
+- `gguf_reader.c` read every header field with a host-order `memcpy` and compared the magic as a
+  u32, so on a big-endian host every GGUF failed with `bad magic: 0x47475546`, and a big-endian
+  GGUF was not recognised as such anywhere. The data region was always aligned to 32 bytes:
+  `general.alignment` was ignored, so a file written with another alignment loaded with every
+  tensor pointer at the wrong offset. Scalar metadata values were read without a bounds check, so
+  a file cut inside its last value read up to 8 bytes past the mapping (ASan heap-buffer-overflow,
+  reproduced on master).
+- Fix: fields assembled from little-endian bytes; magic compared as the bytes `GGUF`; a
+  byte-swapped version (low 16 bits zero, llama.cpp's test) or a `FUGG` magic is refused as a
+  big-endian file; `main()` and `gguf_read_header` refuse big-endian hosts
+  (`tn_big_endian_host_error`); `general.alignment` must be a u32 power of two and sets the data
+  offset; every scalar read is bounds-checked. Test: `tests/test_gguf_header.c` (LE writer,
+  alignments 64/128/256, bad alignments, BE file, truncated value); on s390x under qemu it runs
+  the host-refusal case.
+- `gguf_dequant_iq2_xxs` read grid indices through a `uint8_t *` view of a `uint32_t[2]` copy:
+  byte-order dependent and a type-punned view. It now reads the bytes from `qs`. (IQ3_XXS and IQ1_S,
+  named by the audit, already read `qs` bytes directly; their s390x failures came from host-order
+  fp16/qh reads, which stay host-order because big-endian hosts are refused.) Test: bit-exact
+  comparison with llama.cpp's `dequantize_row_*` for two random blocks per type.
+- Also: a GGUF with no tensors had to be padded to the alignment, or `data_start > mapped_size`
+  rejected it; llama.cpp writes no padding then, so all 19 `models/ggml-vocab-*.gguf` failed (the
+  old tokenizer probes used padded copies). With no tensors there is no data region now.
+- Prevention: on-disk formats are read with explicit little-endian helpers, never a host-order
+  `memcpy`; a format key that changes layout (alignment) is read, not assumed; every read from a
+  mapped file is preceded by a bounds check against the mapping end.
 
 ### 2026-11-09 — Destroying the xtc_app on its own thread while xtc_app_shutdown still read it
 - `app_thread_main` called `xtc_app_destroy` right after `xtc_app_run` returned. Shutdown is

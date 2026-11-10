@@ -167,7 +167,28 @@ typedef uint64_t tn_u64;
  * everywhere so the same code compiles on ARM (macOS M-series CI runners) and
  * any other target without dragging in x86 intrinsic headers outside AVX guards.
  *   __builtin_prefetch(addr, rw=0, locality=2)  ≈  _mm_prefetch(addr, _MM_HINT_T1) */
+#if defined(__GNUC__) || defined(__clang__)
 #define TN_PREFETCH_T1(addr) __builtin_prefetch((const void *)(addr), 0, 2)
+/* locality=1  ≈  _MM_HINT_T2 (the ARM ternary kernels' row prefetch). */
+#define TN_PREFETCH_T2(addr) __builtin_prefetch((const void *)(addr), 0, 1)
+#else  /* a hint only: compilers without the builtin skip it */
+#define TN_PREFETCH_T1(addr) ((void)(addr))
+#define TN_PREFETCH_T2(addr) ((void)(addr))
+#endif
+
+/* ── Thread-local storage ─────────────────────────────────────────────────── */
+/* MSVC __declspec(thread), tested first so an MSVC /std:c11 build (which
+ * defines __STDC_VERSION__) keeps the form every MSVC accepts; C11
+ * _Thread_local; else the GCC/Clang __thread keyword. MinGW gcc must not take
+ * the MSVC branch: it ignores __declspec(thread) (unknown attribute) and the
+ * variable becomes a plain static shared by all threads (audit 0.5). */
+#if defined(_MSC_VER)
+    #define TN_THREAD_LOCAL __declspec(thread)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+    #define TN_THREAD_LOCAL _Thread_local
+#else
+    #define TN_THREAD_LOCAL __thread
+#endif
 
 /* ── Binary file format constants ─────────────────────────────────────────── */
 #define TN_MAGIC       0x594E5254  /* "TNRY" in little-endian */

@@ -83,6 +83,40 @@
 - Tests: `tests/test_engine_restart.c` (kill, contained fault, request-proc fault, intensity,
   hang), `tests/e2e_engine_restart.sh` (in CI), `test_davros_config` env booleans,
   `test_openapi` `/ready`.
+### 2026-11-10 — GGUF reader: refuse crafted files; pass load errors through
+- `core/gguf_reader.c`: refuses arrays of arrays, tensor sizes that overflow `size_t`
+  (`tn_size_mul_overflow`), `n_dims > 4`, GGUF v1, and tensor data not aligned for its type
+  (`gguf_type_align`). Malformed-file returns are `TN_ERR_INVALID_WEIGHTS` (were
+  `TN_ERR_INVALID_ARGS`). `cli/model_load.c` returns its callees' error codes; `cli/main.c` routes a
+  `FUGG` magic to the GGUF reader. `core/platform.h`: `_MSC_VER` tested before C11 for
+  `TN_THREAD_LOCAL`. `lut_mm_avx512bw` returns `int` (-1 on workspace allocation failure).
+- Tests: `test_gguf_header.c` +6 cases, `test_ternary_lut_avx512bw.c` +1.
+- Verified: see the `fix(loader)` commit bodies (gcc and clang release/test/debug, golden,
+  `golden_regression` 26/26; 21/21 local GGUFs still parse).
+
+### 2026-11-10 — Portability audit Phase 0 leftovers (0.3–0.6, 0.8, 0.9)
+- `core/gguf_reader.{h,c}`: little-endian byte assembly for every header field; magic compared as
+  bytes (`gguf_magic_ok`, also `cli/main.c`'s format sniff); big-endian files ("FUGG" magic or a
+  byte-swapped version) and big-endian hosts (`tn_big_endian_host_error`, checked first in
+  `main()`) refused with a message; `general.alignment` honoured (`GGUFHeader.alignment`); scalar
+  metadata reads bounds-checked; a file with no tensors needs no padding (llama.cpp vocab
+  GGUFs: 0/19 → 19/19 parse). `GGUF_MAGIC` replaced by `GGUF_DEFAULT_ALIGNMENT`.
+  New `tests/test_gguf_header.c`.
+- `core/gguf_quant.c`: IQ2_XXS grid indices read as bytes (no `aux8` view of `aux32`); new
+  bit-exact test against llama.cpp's `dequantize_row_{iq2_xxs,iq3_xxs,iq1_s}`.
+- `core/platform.h`: `TN_THREAD_LOCAL`, `TN_PREFETCH_T2`; prefetch macros are no-ops without
+  GCC/Clang. `tokenizer_decode.c` uses `TN_THREAD_LOCAL`; ARM ternary kernels use
+  `TN_PREFETCH_T2` (same locality 1 as before); `__builtin_memcpy` → `memcpy`
+  (`parallel_matmul.c`), `__builtin_sqrtf` → `sqrtf` (vision). LUT AVX-512BW kernel allocates with
+  `tn_aligned_alloc`. `mapped_file.c` drops `MADV_ZERO_WIRED_PAGES`. Three unused-variable
+  warnings on non-x86 builds silenced (`calibration.c`, `simd_dispatch.c`, `parallel_matmul.c`).
+- Verified (werk, Xeon 8375C): gcc and clang `make release/test/debug`; golden "Paris";
+  `golden_regression` 26/26. x86 gcc objects of every kernel file disassemble identically to
+  `3bd65cd`; A/B tok/s (6 interleaved rounds, 128 tokens, 8 threads on CPUs 16–23): f16
+  225.4 → 222.0 (−1.5 %, sd 2.6/4.7), Q8_0 148.3 → 150.1 (+1.2 %, sd 2.8/1.6), i.e. noise.
+  aarch64 cross build (gcc 16.2, `-march=armv8.2-a+dotprod`, libxtc with `--host`) builds without
+  warnings; golden prompt under `qemu-aarch64 -cpu max` prints "Paris". s390x cross build
+  (gcc 15.3) exits 1 with "davros does not support big-endian hosts yet".
 
 ### 2026-11-09 — libxtc P1/P2: server on fibers, engine proc, device worker
 - New: `api/conn_io.{h,c}` (fiber-aware read/write with deadlines), `engine/engine.{h,c}`

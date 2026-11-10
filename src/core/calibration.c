@@ -278,6 +278,7 @@ void tn_calibrate(TnCalibrationResult *result, const TnHardwareProfile *hw) {
     fflush(stdout);
 
     const TnCpuFeatures *cpu = tn_cpu_features_detect();
+    (void)cpu; /* read only by the x86 tiers below */
 
     /* ── Phase 1/2: SIMD backend comparison at T=physical_cores ──────────── */
     printf("│  Phase 1/2  SIMD backends at T=%d  (thermal stabilisation)       │\n", phys);

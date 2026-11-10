@@ -19,6 +19,7 @@
 #include "memory/aligned_alloc.h"
 #include "transformer/forward.h"
 #include <stdio.h>
+#include <math.h>
 #include <string.h>
 
 TernaryError vision_pipeline_run(const char *image_path,
@@ -64,8 +65,8 @@ TernaryError vision_pipeline_run(const char *image_path,
         /* Load and normalize image */
         float *pixels = NULL;
         int img_w = 0, img_h = 0;
-        int target_res = (int)(0.5f + __builtin_sqrtf((float)vm.cfg.num_patches))
-                         * (int)(0.5f + __builtin_sqrtf((float)(vm.cfg.patch_dim / 3)));
+        int target_res = (int)(0.5f + sqrtf((float)vm.cfg.num_patches))
+                         * (int)(0.5f + sqrtf((float)(vm.cfg.patch_dim / 3)));
         if (target_res <= 0) target_res = 384;
 
         if (load_image(image_path, &pixels, &img_w, &img_h, target_res) != TN_OK) {
@@ -77,7 +78,7 @@ TernaryError vision_pipeline_run(const char *image_path,
 
         if (vm_ok) {
             /* Extract patches */
-            int patch_size = (int)(0.5f + __builtin_sqrtf((float)(vm.cfg.patch_dim / 3)));
+            int patch_size = (int)(0.5f + sqrtf((float)(vm.cfg.patch_dim / 3)));
             int max_patches = vm.cfg.num_patches;
             float *patches = (float *)tn_aligned_alloc(
                 (size_t)max_patches * vm.cfg.patch_dim * sizeof(float), 64);

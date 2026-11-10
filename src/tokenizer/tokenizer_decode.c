@@ -105,11 +105,7 @@ static void bpe_bytes_decode(const char *piece, char *out, size_t out_cap) {
 /* Thread-local buffer for decoded token output.
  * Sized to hold the longest possible token piece with BPE cleanup.
  * Made thread-local to prevent data races (QA-ISS-004). */
-#if TN_WIN32
-static __declspec(thread) char decode_buf[512];
-#else
-static __thread char decode_buf[512];
-#endif
+static TN_THREAD_LOCAL char decode_buf[512];
 
 const char *tokenizer_decode(Tokenizer *t, int prev_token, int token) {
   if (!t || !t->vocab || token < 0 || token >= t->vocab_size)
