@@ -5,16 +5,14 @@
  * file's metadata arrays. Eliminates dependency on an external .bin file.
  *
  * Supported tokenizer types (auto-detected from tokenizer.ggml.model):
- *   "gpt2"  → BPE: merges array gives rank ordering (lower index = higher priority)
- *   "llama" → SPM: scores array gives log-prob weights
- *   "bert"  → WPM: scores array; [UNK], [CLS], [SEP] handled as normal tokens
- *   "t5"    → UGM: scores array; same path as SPM
- *   "rwkv"  → RWKV trie: no scores; all 0.0f
- *   others  → treated as SPM with zero scores
+ *   "gpt2"   → BPE: merges array gives rank ordering (lower index = higher priority)
+ *   "gemma4" → BPE over raw UTF-8, spaces as U+2581, <0xHH> byte tokens
+ *   "llama"  → SPM: scores array gives log-prob weights
+ *   "bert"   → WPM: greedy longest match, BERT normalization
+ *   others   → ("t5", "rwkv", ...) not implemented: encoded as SPM, with a warning
  *
- * Merge scores for BPE: vocab_scores[merged_token_id] = -(float)merge_rank
- * so that lower merge ranks (higher priority merges) get higher (less negative) scores.
- * All tokens start at score 0.0f; only explicitly merged tokens get a non-zero score.
+ * BPE merges go into a (left, right) -> rank table (tokenizer_index.c); the
+ * encoders in tokenizer_encode.c follow llama.cpp's llama-vocab.cpp.
  *
  * GGUF string array format:
  *   Each element: [len: uint64_t][bytes: char[len]]   (no NUL in file)
@@ -25,6 +23,7 @@
 
 #include "tokenizer/tokenizer_gguf.h"
 #include "tokenizer/pretokenize.h"
+#include "tokenizer/tokenizer_index.h"
 #include "core/gguf_reader.h"
 #include <stdlib.h>
 #include <string.h>
@@ -104,30 +103,6 @@ static char *str_cursor_next(StrArrayCursor *c) {
     return s;
 }
 
-/* ── Find a vocab token by exact string match (sorted index) ────────────── */
-/* Used for BPE merge resolution. Was a linear O(vocab) scan per merge —
- * O(merges x vocab) overall: ~4 s at startup for SmolLM2 (49k x 49k) and
- * ~60 s for Llama-3-vocab models (280k merges x 128k tokens); found by the
- * 2026-10-19 head-to-head sweep. Binary search over the sorted index; among
- * duplicate strings the lowest id wins, as the linear scan returned. */
-static int find_vocab_token(const Tokenizer *t, const char *s) {
-    int lo = 0, hi = t->vocab_size - 1, hit = -1;
-    const int *ix = t->sorted_vocab_indices;
-    while (lo <= hi) {
-        int mid = lo + (hi - lo) / 2;
-        int c = strcmp(t->vocab[ix[mid]], s);
-        if (c == 0) { hit = mid; break; }
-        if (c < 0) lo = mid + 1; else hi = mid - 1;
-    }
-    if (hit < 0) return -1;
-    int best = ix[hit];
-    for (int k = hit - 1; k >= 0 && strcmp(t->vocab[ix[k]], s) == 0; k--)
-        if (ix[k] < best) best = ix[k];
-    for (int k = hit + 1; k < t->vocab_size && strcmp(t->vocab[ix[k]], s) == 0; k++)
-        if (ix[k] < best) best = ix[k];
-    return best;
-}
-
 /* ── Main loader ─────────────────────────────────────────────────────────── */
 
 TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
@@ -139,8 +114,21 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
     snprintf(tok_model_buf, sizeof(tok_model_buf), "%s", tok_model_meta ? tok_model_meta : "llama");
     const char *tok_model = tok_model_buf; /* "llama" = safe default */
 
-    int is_bpe = (strcmp(tok_model, "gpt2") == 0);
+    /* llama.cpp llama_vocab::impl::load: "gemma4" is BPE over raw UTF-8 with
+     * spaces as U+2581 (2026-11-10: davros took it for SentencePiece). */
+    int is_bpe = (strcmp(tok_model, "gpt2") == 0 || strcmp(tok_model, "gemma4") == 0);
     int is_spm = (!is_bpe);  /* SPM, WPM, UGM, RWKV — all use scores array */
+    if (is_bpe)                                t->vocab_type = TN_VOCAB_BPE;
+    else if (strcmp(tok_model, "bert") == 0)   t->vocab_type = TN_VOCAB_WPM;
+    else if (strcmp(tok_model, "llama") == 0)  t->vocab_type = TN_VOCAB_SPM;
+    else {
+        /* t5 (Unigram), rwkv, plamo2, ...: not implemented; SentencePiece
+         * merges are the closest algorithm davros has. */
+        t->vocab_type = TN_VOCAB_SPM;
+        fprintf(stderr, "[gguf-tok] WARN: tokenizer '%s' is not supported; encoding as "
+                "SentencePiece (token ids will differ from the model's tokenizer)\n", tok_model);
+    }
+    t->unk_token_id = -1;
 
     /* 2. Load vocab tokens array */
     GGUFValType elem_type = GGUF_VAL_STRING;
@@ -216,50 +204,26 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
 
     /* Sorted index for binary-search encode and merge resolution below */
     build_sorted(t);
+    /* Hash index for the encoders (tokenizer_index.c) */
+    if (tn_tables_build_tokens(t) != TN_OK) { tokenizer_free(t); return TN_ERR_OOM; }
 
-    /* 3b. BPE path: read merges array, compute scores from merge ranks */
+    /* 3b. BPE path: merge ranks into the (left, right) -> rank table. Until
+     * 2026-11-10 ranks became vocab scores of the merged token (-rank) and
+     * encoding merged by score, which is not llama.cpp's rule: a pair only
+     * merges when that exact pair is a listed merge. */
     if (is_bpe) {
         GGUFValType mtype = GGUF_VAL_STRING;
         const void *merges_data = gguf_meta_array_data(hdr, "tokenizer.ggml.merges", &mtype);
         uint64_t    merges_count = gguf_meta_array_count(hdr, "tokenizer.ggml.merges");
 
         if (merges_data && mtype == GGUF_VAL_STRING && merges_count > 0) {
-            /* scores start at 0.0f; merged tokens get -(float)rank so lower-rank
-             * merges (higher priority) sort before higher-rank merges in BPE. */
-            StrArrayCursor mc2;
-            str_cursor_init(&mc2, merges_data, merges_count);
-
-            for (uint64_t rank = 0; rank < merges_count; rank++) {
-                char *merge_str = str_cursor_next(&mc2);
-                if (!merge_str) break;
-
-                /* Merge format: "token_a token_b" separated by a single space */
-                char *space = strchr(merge_str, ' ');
-                if (!space) { free(merge_str); continue; }
-
-                /* Build merged token string by concatenating token_a + token_b */
-                size_t la = (size_t)(space - merge_str);
-                size_t lb = strlen(space + 1);
-                size_t lm = la + lb;
-                char *merged = (char *)malloc(lm + 1);
-                if (merged) {
-                    memcpy(merged, merge_str, la);
-                    memcpy(merged + la, space + 1, lb);
-                    merged[lm] = '\0';
-
-                    int id = find_vocab_token(t, merged);
-                    if (id >= 0) {
-                        /* Only update if not already set (keep highest-priority merge) */
-                        if (t->vocab_scores[id] == 0.0f)
-                            t->vocab_scores[id] = -(float)rank;
-                    }
-                    free(merged);
-                }
-                free(merge_str);
+            if (tn_tables_build_merges(t, merges_data, merges_count) != TN_OK) {
+                tokenizer_free(t);
+                return TN_ERR_OOM;
             }
         } else {
             fprintf(stderr, "[gguf-tok] WARN: BPE tokenizer but no tokenizer.ggml.merges "
-                    "array — BPE merge scores will be zero\n");
+                    "array — text will encode as single characters\n");
         }
     }
 
@@ -347,16 +311,65 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
         }
     }
 
-    /* 6. BPE pre-tokenizer from tokenizer.ggml.pre — absent means llama.cpp's
-     * "default" pipeline (what the reference runtimes use for such files). */
+    /* 6. Pre-tokenizer and per-type options, as llama.cpp's
+     * llama_vocab::impl::load. tokenizer.ggml.pre absent means llama.cpp's
+     * "default" pipeline; model "gemma4" implies pre "gemma4". */
+    int pre_flags = 0;
     if (is_bpe) {
+        char pre_buf[64];
         const char *pre = gguf_meta_str(hdr, "tokenizer.ggml.pre");
-        t->pretok_type = (int)pretok_type_from_name(pre);
+        snprintf(pre_buf, sizeof(pre_buf), "%s", strcmp(tok_model, "gemma4") == 0 ? "gemma4" : pre ? pre : "");
+        t->pretok_type = (int)pretok_lookup(pre_buf, &pre_flags);
+        if (pre_flags & PRETOK_F_UNKNOWN)
+            fprintf(stderr, "[gguf-tok] WARN: pre-tokenizer '%s' is not known to davros; using 'default' "
+                    "(token ids may differ from llama.cpp)\n", pre_buf);
+        else if (pre_flags & PRETOK_F_APPROX)
+            fprintf(stderr, "[gguf-tok] WARN: pre-tokenizer '%s' is approximated by '%s' "
+                    "(token ids may differ from llama.cpp)\n", pre_buf,
+                    pretok_type_name((PretokType)t->pretok_type));
+        t->byte_encode = !(pre_flags & PRETOK_F_SPM_STYLE);
+        t->escape_whitespace = (pre_flags & PRETOK_F_SPM_STYLE) != 0;
+        t->ignore_merges = (pre_flags & PRETOK_F_IGNORE_MERGES) != 0;
+        t->tables->newline_whole = (pre_flags & PRETOK_F_GEMMA4) != 0;
     }
-    /* Missing add_bos_token: llama.cpp adds BOS for SentencePiece and for
-     * Llama-3-style BPE, not for other BPE vocabularies (Qwen, SmolLM, ...). */
-    if (t->add_bos_token < 0)
-        t->add_bos_token = is_bpe ? (t->pretok_type == PRETOK_LLAMA3) : 1;
+    {
+        const GGUFMeta *m = gguf_meta_find(hdr, "tokenizer.ggml.add_space_prefix");
+        t->add_space_prefix = (m && m->val_type == GGUF_VAL_BOOL) ? m->val.boolean != 0
+                            : t->vocab_type == TN_VOCAB_SPM;
+        m = gguf_meta_find(hdr, "tokenizer.ggml.normalizer.lowercase");
+        t->wpm_lowercase = (m && m->val_type == GGUF_VAL_BOOL) ? m->val.boolean != 0 : 1;
+        m = gguf_meta_find(hdr, "tokenizer.ggml.normalizer.strip_accents");
+        t->wpm_strip_accents = (m && m->val_type == GGUF_VAL_BOOL) ? m->val.boolean != 0 : t->wpm_lowercase;
+        uint32_t unk = gguf_meta_u32(hdr, "tokenizer.ggml.unknown_token_id",
+                                     t->vocab_type == TN_VOCAB_WPM ? 100u : (uint32_t)-1);
+        t->unk_token_id = unk < (uint32_t)t->vocab_size ? (int)unk : -1;
+    }
+    /* Missing add_bos_token: llama.cpp adds BOS for SentencePiece/WordPiece
+     * and for the BPE pre-tokenizers it flags (Llama-3, tekken); Gemma 4
+     * always gets it. */
+    if (t->add_bos_token < 0 || (pre_flags & PRETOK_F_GEMMA4))
+        t->add_bos_token = is_bpe ? (pre_flags & PRETOK_F_ADD_BOS) != 0 : 1;
+
+    tn_tables_build_bytes(t);
+    if (t->n_special > 0 && tn_tables_build_specials(t) != TN_OK) { tokenizer_free(t); return TN_ERR_OOM; }
+    /* llama.cpp sets RSTRIP on Phi-3's added tokens (by general.name), so
+     * "<|user|>\nhi" encodes the newline away. */
+    {
+        char name[128];
+        const char *gn = gguf_meta_str(hdr, "general.name");
+        size_t k = 0;
+        for (; gn && gn[k] && k + 1 < sizeof(name); k++)
+            name[k] = (char)((gn[k] >= 'A' && gn[k] <= 'Z') ? gn[k] + 32 : gn[k]);
+        name[k] = '\0';
+        if (t->n_special > 0 && (strstr(name, "phi-3") || strstr(name, "phi3"))) {
+            t->tables->spec_rstrip = (unsigned char *)calloc((size_t)t->n_special, 1);
+            if (!t->tables->spec_rstrip) { tokenizer_free(t); return TN_ERR_OOM; }
+            for (int i = 0; i < t->n_special; i++) {
+                const char *st = t->special_tokens[i];
+                t->tables->spec_rstrip[i] = strcmp(st, "<unk>") && strcmp(st, "<s>") && strcmp(st, "<|endoftext|>");
+            }
+        }
+    }
 
     /* 7. End-of-generation set: declared EOS/EOT/EOM + end-of-turn control
      * tokens (a Llama-3-vocab model whose eos is <|end_of_text|> must still
@@ -373,7 +386,7 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
 
     /* 8. Log summary */
     fprintf(stderr, "[gguf-tok] Loaded %d tokens (%s, pre=%s), %d special — BOS=%d EOS=%d chat_template=%s\n",
-            t->vocab_size, tok_model, pretok_type_name((PretokType)t->pretok_type), t->n_special,
+            t->vocab_size, tok_model, is_bpe ? pretok_type_name((PretokType)t->pretok_type) : "none", t->n_special,
             t->bos_token_id, t->eos_token_id,
             t->chat_template ? "yes" : "no");
 

@@ -26,6 +26,8 @@ section becomes the version's entry and is published as its release notes. Writi
 - `install.sh` installs from `codeberg.org/gregburd/davros` releases; `DAVROS_INSTALL_WEB` sets another forge.
 - Build with the libxtc concurrency runtime (git submodule `third_party/libxtc`, statically linked; clone with `--recurse-submodules` or run `git submodule update --init third_party/libxtc`). `davros --version` prints its version.
 - Run the server on libxtc: each connection is served on its own lightweight process instead of an OS thread, and one supervised scheduler admits, queues and cancels requests. Responses are unchanged. A client that disconnects while its request waits in the queue now leaves the queue at once.
+- Encode prompts 5–30× faster with byte-level BPE vocabularies, with the same token ids: 100 KB of text takes 9.5 ms instead of 54 ms with SmolLM2, 5.7 ms instead of 176 ms with Llama 3 and 10 ms instead of 193 ms with Qwen2 (one core, Xeon 8375C). Loading the tokenizer is about 30 % faster.
+- Log a warning when a model's `tokenizer.ggml.pre` pre-tokenizer or `tokenizer.ggml.model` tokenizer is one davros does not implement, naming it; such models still load, with the `default` pre-tokenizer or SentencePiece encoding.
 - Label the web UI's per-reply usage line in tokens ("7 reply tokens · 37 prompt tokens" instead of "7 tokens · 37 prompt"); hovering it explains that the prompt count includes the chat template and any system message.
 
 ### Removed
@@ -40,6 +42,9 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- Fix prompt tokenization for SentencePiece models (Llama 2, Mistral, Phi-3, Gemma 1–3 and other `tokenizer.ggml.model = "llama"` GGUFs): text was split into the wrong tokens (1 of llama.cpp's 46 test strings matched), so these models got prompts they were not trained on. Ids now match llama.cpp on all 46.
+- Fix tokenization for BERT-style WordPiece vocabularies (`bert`) and Gemma 4 (`gemma4`), and for the `command-r`, `deepseek-llm`, `deepseek-coder`, `starcoder`, `refact`, `falcon` and `qwen35` pre-tokenizers; ids match llama.cpp on all of its test strings for these vocabularies.
+- Fix decoded text of SentencePiece-style models showing `▁` instead of spaces.
 - Fix `--simd scalar` / `TN_FORCE_BACKEND=scalar` being ignored on ARM CPUs with dotprod (Apple Silicon, Graviton 2+); the dotprod kernel was used anyway.
 - Fix AVX2/AVX-512 kernels being selected when the CPU has them but the OS has not enabled their register state (XGETBV check); such hosts now fall back to a supported tier instead of crashing with SIGILL.
 - Align the right border of the startup "Hardware Profile" box; rows were padded to different widths.

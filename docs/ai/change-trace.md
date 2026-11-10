@@ -1,8 +1,43 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-09. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-10 — Tokenizers match llama.cpp: SPM, WordPiece, Gemma 4, all test pre-tokenizers
+- New: `tokenizer/unicode.{h,c}` + generated `unicode_tables.inc` (`tools/gen_unicode_tables.py`;
+  category flags, simple lowercase and NFD first code point, equal table by table to
+  llama.cpp@7d7f028 `unicode-data.cpp`), `tokenizer/tokenizer_index.{h,c}` (open-addressing
+  token-text and merge-pair hash maps, byte-token ids, specials bucketed by first byte).
+- `tokenizer_encode.c`: GGUF vocabularies dispatch on `Tokenizer.vocab_type` to ports of
+  llama.cpp's SPM, BPE and WPM sessions (heap of bigrams, same tie order); legacy `.bin`
+  tokenizers keep the old path. Phi-3 added tokens strip following whitespace (llama.cpp's
+  RSTRIP by `general.name`).
+- `pretokenize.c`: llama.cpp's flag table instead of hand-picked ranges; pipelines for
+  falcon, qwen35, deepseek-llm, deepseek-coder and the newline split (gemma4); starcoder,
+  refact, command-r, mellum2 map to the smollm pipeline; a name table with llama.cpp's per-name
+  options (`ignore_merges`, default `add_bos`); `pretok_lookup()` flags unknown names, which the
+  loader logs.
+- `tokenizer_gguf.c`: vocab type from `tokenizer.ggml.model` (`gemma4` is BPE), merge-rank table
+  replaces merge scores, `add_space_prefix`, WordPiece normalizer keys, `unknown_token_id`;
+  Gemma 4 forces BOS as llama.cpp. `tokenizer_decode.c`: U+2581 → space for SentencePiece-style
+  vocabularies; `<0xHH>` only for exactly 6-byte pieces.
+- Tests: `test_tokenizer_vocab` (llama.cpp's 15 test vocabularies; skipped without
+  `DAVROS_VOCAB_DIR`), `test_tokenizer_types` (synthetic SPM/WPM/gemma4/gpt2 GGUFs, round trips),
+  `test_unicode`; `test_pretokenize` covers the new pipelines.
+- Scores, encode (decode): every vocab 46/46 (qwen35 50/50); decode 46/46 except bert-bge 3/46
+  (WordPiece detokenization is lossy; llama.cpp round-trips 4/46). Before: llama-spm, phi-3,
+  bert-bge 1/46, gemma-4 12/46, command-r/deepseek-*/starcoder/refact 41/46, falcon and
+  llama-bpe 45/46, qwen35 45/50. Also identical to `llama-tokenize` on a 100 KB English text and
+  a 54 KB random mixed-script text for all 18 test vocabularies with merges or scores, and for
+  SmolLM2.
+- Speed (102 KB text, one core, werk Xeon 8375C, 6 interleaved rounds, best of 5 each): SmolLM2
+  53.7 → 9.5 ms, Llama 3 176.0 → 5.7 ms, Qwen2 192.9 → 10.2 ms, GPT-2 46.5 → 9.2 ms; load
+  28 → 19 ms (SmolLM2), 123 → 84 ms (Llama 3).
+- Verified: `make release/test/debug` gcc 14.4 and clang 21.1, no warnings, 93 test binaries;
+  `test_tokenizer_vocab` with fixtures under ASan (gcc and clang); a 36k-string random-byte fuzz
+  over 12 vocabularies under ASan/UBSan; golden "Paris" (f16 and Q8_0); `golden_regression`
+  26/26.
 
 ### 2026-11-09 — libxtc P1/P2: server on fibers, engine proc, device worker
 - New: `api/conn_io.{h,c}` (fiber-aware read/write with deadlines), `engine/engine.{h,c}`

@@ -1,0 +1,279 @@
+/*
+ * tests/test_tokenizer_types.c — the GGUF vocabulary types on synthetic
+ * vocabularies built in memory (no fixtures): SentencePiece ("llama"),
+ * WordPiece ("bert"), SentencePiece-style BPE ("gemma4") and byte-level BPE
+ * ("gpt2"). Checks merge order, the U+2581 space handling, <0xHH> byte
+ * fallback, WordPiece normalization and [UNK], special tokens, and that
+ * decode(encode(x)) == x for each type (llama.cpp's detokenize rules).
+ * llama.cpp's own test vectors run in test_tokenizer_vocab.c.
+ */
+#include "test_harness.h"
+#include "core/gguf_reader.h"
+#include "tokenizer/tokenizer.h"
+#include "tokenizer/tokenizer_gguf.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ── In-memory GGUF writer (v3, metadata only) ─────────────────────────── */
+
+typedef struct { uint8_t *b; size_t n, cap; int n_kv; } Buf;
+
+static void put(Buf *g, const void *p, size_t n) {
+    if (g->n + n > g->cap) {
+        g->cap = (g->n + n) * 2 + 1024;
+        g->b = (uint8_t *)realloc(g->b, g->cap);
+    }
+    memcpy(g->b + g->n, p, n);
+    g->n += n;
+}
+static void put_u32(Buf *g, uint32_t v) { put(g, &v, 4); }
+static void put_u64(Buf *g, uint64_t v) { put(g, &v, 8); }
+static void put_str(Buf *g, const char *s) { put_u64(g, strlen(s)); put(g, s, strlen(s)); }
+static void key(Buf *g, const char *k, uint32_t type) { put_str(g, k); put_u32(g, type); g->n_kv++; }
+static void kv_str(Buf *g, const char *k, const char *v) { key(g, k, 8); put_str(g, v); }
+static void kv_u32(Buf *g, const char *k, uint32_t v) { key(g, k, 4); put_u32(g, v); }
+static void kv_bool(Buf *g, const char *k, int v) { uint8_t b = (uint8_t)v; key(g, k, 7); put(g, &b, 1); }
+static void kv_strs(Buf *g, const char *k, const char *const *v, int n) {
+    key(g, k, 9); put_u32(g, 8); put_u64(g, (uint64_t)n);
+    for (int i = 0; i < n; i++) put_str(g, v[i]);
+}
+static void kv_f32s(Buf *g, const char *k, const float *v, int n) {
+    key(g, k, 9); put_u32(g, 6); put_u64(g, (uint64_t)n); put(g, v, (size_t)n * 4);
+}
+static void kv_i32s(Buf *g, const char *k, const int32_t *v, int n) {
+    key(g, k, 9); put_u32(g, 5); put_u64(g, (uint64_t)n); put(g, v, (size_t)n * 4);
+}
+
+static GGUFHeader g_hdr;
+
+/* Builds the header bytes around the metadata in body and loads a tokenizer. */
+static int load(Tokenizer *t, Buf *body) {
+    Buf g = { 0 };
+    put_u32(&g, 0x46554747u);   /* "GGUF" */
+    put_u32(&g, 3);
+    put_u64(&g, 0);
+    put_u64(&g, (uint64_t)body->n_kv);
+    put(&g, body->b, body->n);
+    uint8_t pad[64] = { 0 };    /* data region (none): see test_tokenizer_vocab.c */
+    put(&g, pad, sizeof(pad));
+    memset(&g_hdr, 0, sizeof(g_hdr));
+    memset(t, 0, sizeof(*t));
+    int ok = gguf_read_header(&g_hdr, g.b, g.n) == TN_OK && tokenizer_load_from_gguf(t, &g_hdr) == TN_OK;
+    gguf_header_free(&g_hdr);
+    free(g.b);
+    free(body->b);
+    return ok;
+}
+
+static int encode(Tokenizer *t, const char *s, int *ids) { return tokenizer_encode(t, s, strlen(s), ids, 256); }
+
+static int same(const int *a, int na, const int *b, int nb) {
+    return na == nb && (na == 0 || memcmp(a, b, (size_t)na * sizeof(int)) == 0);
+}
+
+/* llama.cpp detokenize: concatenated pieces; the leading space an
+ * add_space_prefix put in front is dropped. */
+static const char *decode(Tokenizer *t, const int *ids, int n) {
+    static char out[1024];
+    size_t k = 0;
+    for (int i = 0; i < n; i++) {
+        const char *p = tokenizer_decode(t, i ? ids[i - 1] : -1, ids[i]);
+        if (i == 0 && t->add_space_prefix && p[0] == ' ') p++;
+        size_t l = strlen(p);
+        memcpy(out + k, p, l);
+        k += l;
+    }
+    out[k] = '\0';
+    return out;
+}
+
+#define EXPECT_IDS(t, s, ...) do { \
+    int _w[] = { __VA_ARGS__ }, _g[256]; \
+    int _n = encode(t, s, _g); \
+    int _ok = same(_g, _n, _w, (int)(sizeof(_w) / sizeof(_w[0]))); \
+    TEST_ASSERT(_ok, "encode " #s); \
+    if (!_ok) { printf("    got:"); for (int _i = 0; _i < _n; _i++) printf(" %d", _g[_i]); printf("\n"); } \
+} while (0)
+
+#define EXPECT_ROUNDTRIP(t, s) do { \
+    int _g[256]; int _n = encode(t, s, _g); \
+    const char *_d = decode(t, _g, _n); \
+    TEST_ASSERT(_n > 0 && strcmp(_d, s) == 0, "round trip " #s); \
+    if (strcmp(_d, s) != 0) printf("    decoded [%s]\n", _d); \
+} while (0)
+
+/* ── SentencePiece ─────────────────────────────────────────────────────── */
+
+#define SP "\xE2\x96\x81"   /* U+2581 */
+
+enum { S_UNK, S_BOS, S_EOS, S_B00 };   /* then 256 byte tokens, then pieces */
+/* merge path: ▁h -> ▁he, ll -> llo, ▁he+llo -> ▁hello; ▁w, or -> ▁wor, ld -> ▁world */
+static const char *const SPM_PIECES[] = { SP, "h", "e", "l", "o", SP "h", "he", "ll", "llo", SP "hello",
+                                          "w", "r", "d", SP "w", "or", "ld", SP "world", "x",
+                                          SP "he", SP "wor" };
+static const float SPM_SCORES[] = { -1, -2, -2, -2, -2, -3, -4, -5, -6, -1, -2, -2, -2, -3, -4, -5, -1, -2,
+                                    -3.5f, -3.6f };
+enum { N_SPM_PIECES = (int)(sizeof(SPM_PIECES) / sizeof(SPM_PIECES[0])) };
+#define SPM_ID(i) (S_B00 + 256 + (i))
+
+static int load_spm(Tokenizer *t, int add_space_prefix) {
+    static char hex[256][7];
+    const char *toks[3 + 256 + N_SPM_PIECES];
+    float sc[3 + 256 + N_SPM_PIECES];
+    int32_t ty[3 + 256 + N_SPM_PIECES];
+    int n = 0;
+    toks[n] = "<unk>"; sc[n] = 0; ty[n++] = 2;
+    toks[n] = "<s>"; sc[n] = 0; ty[n++] = 3;
+    toks[n] = "</s>"; sc[n] = 0; ty[n++] = 3;
+    for (int b = 0; b < 256; b++) {
+        snprintf(hex[b], sizeof(hex[b]), "<0x%02X>", b);
+        toks[n] = hex[b]; sc[n] = 0; ty[n++] = 6;
+    }
+    for (int i = 0; i < N_SPM_PIECES; i++) { toks[n] = SPM_PIECES[i]; sc[n] = SPM_SCORES[i]; ty[n++] = 1; }
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", "llama");
+    kv_strs(&b, "tokenizer.ggml.tokens", toks, n);
+    kv_f32s(&b, "tokenizer.ggml.scores", sc, n);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, n);
+    kv_u32(&b, "tokenizer.ggml.bos_token_id", S_BOS);
+    kv_u32(&b, "tokenizer.ggml.eos_token_id", S_EOS);
+    if (add_space_prefix >= 0) kv_bool(&b, "tokenizer.ggml.add_space_prefix", add_space_prefix);
+    return load(t, &b);
+}
+
+static void test_spm(void) {
+    Tokenizer t;
+    TEST_ASSERT(load_spm(&t, -1), "load SPM vocab");
+    TEST_ASSERT(t.vocab_type == TN_VOCAB_SPM && t.add_space_prefix == 1 && t.add_bos_token == 1,
+                "llama model: SentencePiece, space prefix and BOS by default");
+    /* "▁hello" (-1) beats every other pair once its parts exist */
+    EXPECT_IDS(&t, "hello world", SPM_ID(9), SPM_ID(16));
+    /* the space prefix applies again after a special token */
+    EXPECT_IDS(&t, "hello</s>world", SPM_ID(9), S_EOS, SPM_ID(16));
+    /* characters without a piece fall back to <0xHH> bytes: "é" = C3 A9 */
+    EXPECT_IDS(&t, "x\xC3\xA9", SPM_ID(0), SPM_ID(17), S_B00 + 0xC3, S_B00 + 0xA9);
+    int none[4];
+    TEST_ASSERT(encode(&t, "", none) == 0, "empty text: no tokens");
+    EXPECT_ROUNDTRIP(&t, "hello world");
+    EXPECT_ROUNDTRIP(&t, "hello  world\n");
+    EXPECT_ROUNDTRIP(&t, "x\xC3\xA9 \xF0\x9F\x9A\x80!");   /* bytes back to UTF-8 */
+    TEST_ASSERT(strcmp(tokenizer_decode(&t, S_BOS, SPM_ID(9)), "hello") == 0, "after BOS the prefix space is dropped");
+    TEST_ASSERT(strcmp(tokenizer_decode(&t, SPM_ID(9), SPM_ID(16)), " world") == 0, "U+2581 decodes to a space");
+    tokenizer_free(&t);
+
+    TEST_ASSERT(load_spm(&t, 0), "load SPM vocab, add_space_prefix=false");
+    EXPECT_IDS(&t, "hello world", SPM_ID(6), SPM_ID(8), SPM_ID(16));
+    tokenizer_free(&t);
+}
+
+/* ── WordPiece ─────────────────────────────────────────────────────────── */
+
+enum { W_PAD, W_UNK, W_CLS, W_SEP, W_HELLO, W_WOR, W_LD, W_BANG, W_CAFE, W_X, W_CH };
+static const char *const WPM_TOKS[] = { "[PAD]", "[UNK]", "[CLS]", "[SEP]", SP "hello", SP "wor", "ld",
+                                        SP "!", SP "cafe", SP "x", SP "\xE4\xB8\xAD" };
+
+static void test_wpm(void) {
+    int32_t ty[] = { 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1 };
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", "bert");
+    kv_strs(&b, "tokenizer.ggml.tokens", WPM_TOKS, 11);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, 11);
+    kv_u32(&b, "tokenizer.ggml.unknown_token_id", W_UNK);
+    Tokenizer t;
+    TEST_ASSERT(load(&t, &b), "load WPM vocab");
+    TEST_ASSERT(t.vocab_type == TN_VOCAB_WPM, "bert model: WordPiece");
+    /* lowercase, punctuation split off, longest match first */
+    EXPECT_IDS(&t, "Hello World!", W_HELLO, W_WOR, W_LD, W_BANG);
+    /* accents stripped (NFD), CJK characters are words of their own */
+    EXPECT_IDS(&t, "Caf\xC3\xA9 x\xE4\xB8\xAD", W_CAFE, W_X, W_CH);
+    /* a word that cannot be matched completely becomes [UNK] */
+    EXPECT_IDS(&t, "hello zzz x", W_HELLO, W_UNK, W_X);
+    int none[4];
+    TEST_ASSERT(encode(&t, " \t\n", none) == 0, "whitespace only: no tokens");
+    /* WordPiece pieces carry their own space: decode gives " hello world !" */
+    int ids[256];
+    int n = encode(&t, "Hello World!", ids);
+    TEST_ASSERT(strcmp(decode(&t, ids, n), " hello world !") == 0, "WPM decode: U+2581 -> space");
+    tokenizer_free(&t);
+}
+
+/* ── BPE: SentencePiece style (gemma4) and byte level (gpt2) ───────────── */
+
+static void test_bpe_gemma4(void) {
+    static char hex[256][7];
+    const char *toks[2 + 256 + 8];
+    int32_t ty[2 + 256 + 8];
+    int n = 0;
+    toks[n] = "<pad>"; ty[n++] = 3;
+    toks[n] = "<bos>"; ty[n++] = 3;
+    for (int c = 0; c < 256; c++) { snprintf(hex[c], sizeof(hex[c]), "<0x%02X>", c); toks[n] = hex[c]; ty[n++] = 6; }
+    const int P = n;
+    const char *pieces[] = { "a", "b", SP, "ab", SP "ab", "\n", "\n\n", "c" };
+    for (int i = 0; i < 8; i++) { toks[n] = pieces[i]; ty[n++] = 1; }
+    const char *merges[] = { "a b", SP " ab", "\n \n" };
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", "gemma4");
+    kv_strs(&b, "tokenizer.ggml.tokens", toks, n);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, n);
+    kv_strs(&b, "tokenizer.ggml.merges", merges, 3);
+    kv_u32(&b, "tokenizer.ggml.bos_token_id", 1);
+    kv_bool(&b, "tokenizer.ggml.add_bos_token", 0);
+    Tokenizer t;
+    TEST_ASSERT(load(&t, &b), "load gemma4 vocab");
+    TEST_ASSERT(t.vocab_type == TN_VOCAB_BPE && !t.byte_encode && t.escape_whitespace,
+                "gemma4 model: BPE over raw UTF-8 with U+2581 spaces");
+    TEST_ASSERT(t.add_bos_token == 1, "gemma4: BOS forced on, as llama.cpp");
+    EXPECT_IDS(&t, "ab ab", P + 3, P + 4);
+    /* newline runs are their own pre-tokens; "\n\n\n" has no merge to 3 */
+    EXPECT_IDS(&t, "ab\n\n\nc", P + 3, P + 6, P + 5, P + 7);
+    /* unknown bytes: <0xHH> */
+    EXPECT_IDS(&t, "c\xC3\xA9", P + 7, 2 + 0xC3, 2 + 0xA9);
+    EXPECT_ROUNDTRIP(&t, "ab ab\n\nc \xC3\xA9");
+    tokenizer_free(&t);
+}
+
+static void test_bpe_byte_level(void) {
+    /* GPT-2 byte-level vocabulary: "Ġ" is the space byte */
+    const char *toks[] = { "<|endoftext|>", "h", "i", "\xC4\xA0", "hi", "\xC4\xA0hi", "!", "\xC3\xA2" };
+    int32_t ty[] = { 3, 1, 1, 1, 1, 1, 1, 1 };
+    const char *merges[] = { "h i", "\xC4\xA0 hi" };
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", "gpt2");
+    kv_str(&b, "tokenizer.ggml.pre", "gpt-2");
+    kv_strs(&b, "tokenizer.ggml.tokens", toks, 8);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, 8);
+    kv_strs(&b, "tokenizer.ggml.merges", merges, 2);
+    Tokenizer t;
+    TEST_ASSERT(load(&t, &b), "load gpt2 vocab");
+    TEST_ASSERT(t.vocab_type == TN_VOCAB_BPE && t.byte_encode && t.add_bos_token == 0, "gpt2 model: byte-level BPE");
+    EXPECT_IDS(&t, "hi hi!", 4, 5, 6);
+    EXPECT_IDS(&t, "hi<|endoftext|>hi", 4, 0, 4);
+    EXPECT_ROUNDTRIP(&t, "hi hi!");
+    tokenizer_free(&t);
+}
+
+static void test_unknown_pre_tokenizer(void) {
+    const char *toks[] = { "a", "b" };
+    const char *merges[] = { "a b" };
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", "gpt2");
+    kv_str(&b, "tokenizer.ggml.pre", "brand-new-pre");
+    kv_strs(&b, "tokenizer.ggml.tokens", toks, 2);
+    kv_strs(&b, "tokenizer.ggml.merges", merges, 1);
+    Tokenizer t;
+    TEST_ASSERT(load(&t, &b), "unknown pre-tokenizer still loads (default pipeline, warning)");
+    EXPECT_IDS(&t, "ab", 0, 1);   /* "ab" is no vocab entry: the merge has no result */
+    tokenizer_free(&t);
+}
+
+int main(void) {
+    printf("=== GGUF tokenizer types (synthetic vocabularies) ===\n");
+    RUN_TEST(test_spm);
+    RUN_TEST(test_wpm);
+    RUN_TEST(test_bpe_gemma4);
+    RUN_TEST(test_bpe_byte_level);
+    RUN_TEST(test_unknown_pre_tokenizer);
+    TEST_SUMMARY();
+}

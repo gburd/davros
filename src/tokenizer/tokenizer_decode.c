@@ -118,8 +118,9 @@ const char *tokenizer_decode(Tokenizer *t, int prev_token, int token) {
   const char *piece = t->vocab[token];
   if (piece == NULL) return "";
 
-  /* Handle raw byte tokens: <0xHH> pattern */
-  if (strlen(piece) >= 6 && piece[0] == '<' &&
+  /* Handle raw byte tokens: <0xHH> pattern (exactly 6 bytes; 2026-11-10:
+   * any longer piece starting "<0xHH>" was cut to one byte) */
+  if (strlen(piece) == 6 && piece[0] == '<' &&
       piece[1] == '0' && piece[2] == 'x' && piece[5] == '>') {
     unsigned int byte_val = 0;
     /* Parse two hex digits */
@@ -138,20 +139,38 @@ const char *tokenizer_decode(Tokenizer *t, int prev_token, int token) {
     return decode_buf;
   }
 
-  /* Strip leading space marker when the previous token was BOS. Two vocab
+  /* Strip leading space marker when the previous token was BOS. Three vocab
    * formats reach this function: this project's native binary tokenizer
    * (tokenizer_load, tested by test_tokenizer.c) stores pieces as literal
    * text with a real ' ' byte; GGUF byte-level-BPE vocabs (tokenizer_gguf.c)
    * store the same leading space as the 2-byte Ġ marker (UTF-8 0xC4 0xA0)
    * instead — checking only literal ' ' never matched real byte-level-BPE
-   * pieces, so that marker was never stripped for GGUF-loaded models. */
+   * pieces, so that marker was never stripped for GGUF-loaded models.
+   * SentencePiece-style vocabularies (SPM, WordPiece, gemma4 BPE) store
+   * spaces as U+2581 and raw UTF-8 otherwise (2026-11-10: they went through
+   * the GPT-2 byte map, which left U+2581 in the text); only the U+2581 an
+   * add_space_prefix put there is stripped, as llama.cpp's detokenize. */
+  int metaspace = t->vocab_type == TN_VOCAB_SPM || t->vocab_type == TN_VOCAB_WPM ||
+                  (t->vocab_type == TN_VOCAB_BPE && !t->byte_encode);
   if (t->bos_token_id >= 0 && prev_token == t->bos_token_id) {
-    if ((unsigned char)piece[0] == 0xC4 && (unsigned char)piece[1] == 0xA0)
+    if (metaspace && strncmp(piece, "\xE2\x96\x81", 3) == 0) {
+      if (t->add_space_prefix) piece = piece + 3;
+    } else if (!metaspace && (unsigned char)piece[0] == 0xC4 && (unsigned char)piece[1] == 0xA0) {
       piece = piece + 2;
-    else if (piece[0] == ' ')
+    } else if (piece[0] == ' ') {
       piece = piece + 1;
+    }
   }
 
+  if (metaspace) {
+    size_t o = 0;
+    for (const char *p = piece; *p && o + 1 < sizeof(decode_buf);) {
+      if (strncmp(p, "\xE2\x96\x81", 3) == 0) { decode_buf[o++] = ' '; p += 3; }
+      else decode_buf[o++] = *p++;
+    }
+    decode_buf[o] = '\0';
+    return decode_buf;
+  }
   bpe_bytes_decode(piece, decode_buf, sizeof(decode_buf));
   return decode_buf;
 }

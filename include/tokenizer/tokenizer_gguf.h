@@ -8,12 +8,12 @@
  * for an external .bin tokenizer file.
  *
  * Supported types (auto-detected from tokenizer.ggml.model):
- *   "gpt2"  → BPE (byte-pair encoding), uses tokenizer.ggml.merges for scores
- *   "llama" → SPM (SentencePiece), uses tokenizer.ggml.scores
- *   "bert"  → WPM (WordPiece), uses tokenizer.ggml.scores
- *   "t5"    → UGM (Unigram), uses tokenizer.ggml.scores
- *   "rwkv"  → RWKV trie, scores=0
- *   others  → treat as SPM with zero scores
+ *   "gpt2"   → BPE (byte-pair encoding), ranks from tokenizer.ggml.merges
+ *   "gemma4" → BPE over raw UTF-8 with U+2581 spaces (SentencePiece style)
+ *   "llama"  → SPM (SentencePiece), uses tokenizer.ggml.scores
+ *   "bert"   → WPM (WordPiece)
+ *   others   → "t5" (Unigram), "rwkv", ...: not implemented, encoded as SPM
+ *              with a warning
  */
 
 #include "core/error.h"
@@ -24,7 +24,9 @@
  * Load a tokenizer from the GGUF header metadata.
  *
  * Reads tokenizer.ggml.tokens (vocab strings), tokenizer.ggml.scores (SPM),
- * tokenizer.ggml.merges (BPE), and special token IDs.
+ * tokenizer.ggml.merges (BPE), tokenizer.ggml.pre, the normalizer and space
+ * options, and special token IDs. Encoding matches llama.cpp's tokenize()
+ * with add_special = false, parse_special = true.
  *
  * Returns TN_OK on success. On failure, t may be partially initialized —
  * caller should call tokenizer_free() if this function returns non-TN_OK

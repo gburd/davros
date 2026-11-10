@@ -26,23 +26,25 @@ typedef struct {
     int min_decode;   /* strings whose expected ids must decode back to the input */
 } VocabCase;
 
-/* Floors: the scores reached on this branch. Raise them, never lower them. */
+/* Floors: the scores reached on this branch; raise them, never lower them.
+ * bert-bge decode: WordPiece detokenization is lossy (lowercase, accents,
+ * spaces around punctuation); llama.cpp itself round-trips only 4 of 46. */
 static const VocabCase CASES[] = {
-    { "bert-bge",       1, 1 },
-    { "command-r",      41, 46 },
-    { "deepseek-coder", 41, 46 },
-    { "deepseek-llm",   41, 46 },
-    { "falcon",         45, 46 },
-    { "gemma-4",        12, 18 },
+    { "bert-bge",       46, 3 },
+    { "command-r",      46, 46 },
+    { "deepseek-coder", 46, 46 },
+    { "deepseek-llm",   46, 46 },
+    { "falcon",         46, 46 },
+    { "gemma-4",        46, 46 },
     { "gpt-2",          46, 46 },
-    { "llama-bpe",      45, 46 },
-    { "llama-spm",      1, 1 },
+    { "llama-bpe",      46, 46 },
+    { "llama-spm",      46, 46 },
     { "mpt",            46, 46 },
-    { "phi-3",          1, 1 },
+    { "phi-3",          46, 46 },
     { "qwen2",          46, 46 },
-    { "qwen35",         45, 50 },
-    { "refact",         41, 46 },
-    { "starcoder",      41, 46 },
+    { "qwen35",         50, 50 },
+    { "refact",         46, 46 },
+    { "starcoder",      46, 46 },
 };
 /* Vocab files llama.cpp ships without .inp/.out: only loading is checked. */
 static const char *const LOAD_ONLY[] = { "aquila", "baichuan", "gpt-neox", "nomic-bert-moe" };
@@ -162,7 +164,7 @@ static void run_case(const char *dir, const VocabCase *vc) {
         ip[len] = '\0';
         int ng = tokenizer_encode(&t, ip, len, got, MAX_IDS);
         int same = ng == nw && (nw == 0 || memcmp(got, want, (size_t)nw * sizeof(int)) == 0);
-        decode_all(&t, want, nw, 0, dec, sizeof(dec));
+        decode_all(&t, want, nw, t.add_space_prefix, dec, sizeof(dec));
         int dsame = strcmp(dec, ip) == 0;
         total++;
         enc_ok += same;
