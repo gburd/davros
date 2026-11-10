@@ -857,13 +857,14 @@ void gguf_dequant_iq2_xxs(float *out, const void *data, size_t n_elems) {
 
         float *dst = out + b * IQ2_XXS_SUPER;
         for (int ib32 = 0; ib32 < IQ2_XXS_SUPER / 32; ib32++) {
-            uint32_t aux32[2];
-            memcpy(aux32, qs + 8 * ib32, 8);
-            const uint8_t *aux8 = (const uint8_t *)aux32;
-            float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
+            /* Grid indices are the first 4 bytes of the group, read as bytes
+             * (not through a u32 copy: that view is byte-order dependent). */
+            const uint8_t *idx = qs + 8 * ib32;
+            uint32_t sgn; memcpy(&sgn, idx + 4, 4);
+            float db = d * (0.5f + (float)(sgn >> 28)) * 0.25f;
             for (int l = 0; l < 4; l++) {
-                const uint8_t *grid = (const uint8_t *)(iq2xxs_grid + aux8[l]);
-                uint8_t signs = ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127];
+                const uint8_t *grid = (const uint8_t *)(iq2xxs_grid + idx[l]);
+                uint8_t signs = ksigns_iq2xs[(sgn >> (7 * l)) & 127];
                 for (int j = 0; j < 8; j++)
                     dst[j] = db * (float)grid[j] * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
                 dst += 8;
