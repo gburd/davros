@@ -123,6 +123,9 @@ void print_usage(const char *prog_name) {
     printf("                      for this many seconds (default: %d)\n", DAVROS_CLIENT_TIMEOUT_DEFAULT);
     printf("  --max-connections <N> Client connections served at once; more wait to be\n");
     printf("                      accepted (default: %d)\n", DAVROS_MAX_CONNECTIONS_DEFAULT);
+    printf("  --step-timeout <s>  Exit with an error when one generation step runs longer\n");
+    printf("                      than this (a hung kernel); a supervisor restarts the\n");
+    printf("                      process (default: %d; 0 = never)\n", DAVROS_STEP_TIMEOUT_DEFAULT);
     printf("  --parallel <N>      Serve up to N chat requests at once, batched into one\n");
     printf("                      forward pass per token (default: 1 = one at a time;\n");
     printf("                      max %d). Dense models only; others stay sequential.\n", DAVROS_PARALLEL_MAX);
@@ -297,6 +300,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->queue_timeout_s = 120;
     args->client_timeout_s = DAVROS_CLIENT_TIMEOUT_DEFAULT;
     args->max_connections = DAVROS_MAX_CONNECTIONS_DEFAULT;
+    args->step_timeout_s = DAVROS_STEP_TIMEOUT_DEFAULT;
     args->parallel = 1;
     args->parallel_batch = DAVROS_PARALLEL_BATCH_DEFAULT;
     args->best_of_max = BEST_OF_MAX_DEFAULT;
@@ -492,6 +496,12 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->max_connections = atoi(argv[++i]);
             if (args->max_connections < 1 || args->max_connections > DAVROS_MAX_CONNECTIONS_MAX) {
                 fprintf(stderr, "Error: --max-connections must be 1..%d\n", DAVROS_MAX_CONNECTIONS_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--step-timeout") == 0 && i + 1 < argc) {
+            args->step_timeout_s = atoi(argv[++i]);
+            if (args->step_timeout_s < 0 || args->step_timeout_s > DAVROS_STEP_TIMEOUT_MAX) {
+                fprintf(stderr, "Error: --step-timeout must be 0..%d seconds\n", DAVROS_STEP_TIMEOUT_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--parallel") == 0 && i + 1 < argc) {

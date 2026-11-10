@@ -133,6 +133,7 @@ static void run_perplexity(const CliArgs *args, const Config *p, const Transform
 }
 
 int main(int argc, char **argv) {
+    int exit_code = 0;
     /* Phase 40: `davros config ...` manages the settings file; every other run
      * reads it (and DAVROS_* env) as defaults placed before the user's flags. */
     if (argc > 1 && strcmp(argv[1], "config") == 0)
@@ -908,6 +909,7 @@ int main(int argc, char **argv) {
         api_ctx.server_config.parallel_batch = args.parallel_batch;
         api_ctx.server_config.client_timeout_s = args.client_timeout_s;
         api_ctx.server_config.max_connections = args.max_connections;
+        api_ctx.server_config.step_timeout_s = args.step_timeout_s;
         api_ctx.server_config.best_of_max = args.best_of_max;
         api_ctx.server_config.prompt_cache_mb = args.prompt_cache_mb;
         api_ctx.server_config.prompt_cache_min_tokens = args.prompt_cache_min_tokens;
@@ -952,6 +954,7 @@ int main(int argc, char **argv) {
                 pause();
             }
             printf("\nShutting down...\n");
+            if (atomic_load(&api_ctx.app_failed)) exit_code = 1;   /* not a requested stop */
             api_server_stop(&api_ctx);
         }
         davros_rt_shutdown();
@@ -1039,5 +1042,5 @@ cleanup_after_run:
     mapped_file_close(&mf);
     threadpool_destroy(tp);
 
-    return 0;
+    return exit_code;
 }

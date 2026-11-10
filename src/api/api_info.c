@@ -219,6 +219,8 @@ char *api_config_json(const ApiContext *ctx) {
     jb_int(&jb, ctx ? ctx->server_config.client_timeout_s : DAVROS_CLIENT_TIMEOUT_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "max_connections");
     jb_int(&jb, ctx ? ctx->server_config.max_connections : DAVROS_MAX_CONNECTIONS_DEFAULT);
+    jb_raw(&jb, ","); jb_key(&jb, "step_timeout_s");
+    jb_int(&jb, ctx ? ctx->server_config.step_timeout_s : DAVROS_STEP_TIMEOUT_DEFAULT);
     /* Phase 23 stage 2b: requests served at once, what was asked for, and
      * why fewer when the model or memory cannot do it. */
     jb_raw(&jb, ","); jb_key(&jb, "parallel"); jb_raw(&jb, "{");

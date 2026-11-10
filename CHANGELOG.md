@@ -37,12 +37,17 @@ section becomes the version's entry and is published as its release notes. Writi
 - Add `--client-timeout <s>` (default 30): the server closes a connection whose client sends nothing, or reads nothing of a reply, for that long. Before, an idle client held its connection forever.
 - Add `--max-connections <N>` (default 256): client connections served at once; more wait in the listen backlog until one closes. Before, there was no limit.
 - Add the `davros_connections` gauge to `/metrics`.
+- Keep serving when the scheduler crashes: the server restarts it, answers the requests that were generating with `503`, `Retry-After: 1` and an error of type `engine_restarted` with `"retryable": true` (an SSE error event for streams), and keeps queued requests in order. More than five crashes in a minute stop the server with exit code 1. A crash in the code that serves one connection now ends only that connection. `/metrics` counts restarts in `davros_engine_restarts_total`.
+- Add `GET /ready`: `200` while the server accepts generation work, `503` while its scheduler restarts, after a hung step, or during shutdown. `/health` stays a liveness check.
+- Add `--step-timeout <s>` (default 300, `0` = off): when one generation step runs longer, the server logs the state of its processes and exits with code 70 so a service manager can restart it.
+- Add `davros_loop_stalls_total` to `/metrics`: times a server event-loop run took over 20 ms (a sign that blocking work ran on the loop).
 
 ### Fixed
 
 - Fix `--simd scalar` / `TN_FORCE_BACKEND=scalar` being ignored on ARM CPUs with dotprod (Apple Silicon, Graviton 2+); the dotprod kernel was used anyway.
 - Fix AVX2/AVX-512 kernels being selected when the CPU has them but the OS has not enabled their register state (XGETBV check); such hosts now fall back to a supported tier instead of crashing with SIGILL.
 - Align the right border of the startup "Hardware Profile" box; rows were padded to different widths.
+- Accept `1`/`0`, `yes`/`no` and `on`/`off` for boolean `DAVROS_*` environment variables; the documented `DAVROS_NO_UPDATE_CHECK=1` was ignored with a warning.
 
 ### Security
 

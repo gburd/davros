@@ -36,9 +36,15 @@ DeviceWorker *device_worker_start(const char *name);
 
 /* Hands fn(arg) to the thread. Returns 0, or -1 when a job is still running
  * (one at a time) or the worker is stopping. When fn returns, the worker sends
- * DeviceDone{tag} to reply_to. */
+ * DeviceDone{tag} to the current owner (see device_worker_set_owner), which
+ * the submit sets to reply_to. */
 int device_worker_submit(DeviceWorker *dw, void (*fn)(void *arg), void *arg,
                          xtc_pid_t reply_to, uint64_t tag);
+
+/* Redirects the completion of the running job (if any) to pid. A restarted
+ * engine calls it first, so the DONE of a job its predecessor submitted
+ * reaches it instead of a dead pid (P3, design §3.3(h)). */
+void device_worker_set_owner(DeviceWorker *dw, xtc_pid_t pid);
 
 /* 1 when no job is running or queued. */
 int device_worker_idle(DeviceWorker *dw);

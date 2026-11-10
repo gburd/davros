@@ -4,6 +4,46 @@
 > Read at session start. Last updated: 2026-11-09. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-10 — libxtc P3: restart semantics, fault containment, hang watchdog
+
+- The engine's tables (`Engine`) moved from the proc's stack into `EngineShared.state`, so a
+  restarted engine finds its predecessor's jobs (design §3.3(h)). Recovery: redirect the
+  device's completion to the new pid (`device_worker_set_owner`; the device retries a dead
+  owner), re-monitor requesters, cancel running jobs, wait for device idle (DONE or a 5 ms
+  poll), then reset the batch core (`batch_core_reset`, sessions end without prompt-store
+  snapshots), every prefix cache and the prompt store, and answer running jobs 503. **Queued
+  jobs keep their place** (they never touched shared state), a step beyond the design, which
+  said fail all in-flight jobs.
+- Children TRANSIENT (restart only on abnormal exit; PERMANENT restarted the engine after its
+  clean drain return). Root supervisor 5 restarts / 60 s; beyond that `xtc_app_run` returns,
+  the app thread signals the thread that started the server, `main` exits 1.
+- Job list / queue / core hand-off mutations inside `xtc_proc_critical_enter/leave`: a fault
+  while a list is half-linked aborts the process instead of letting the next incarnation walk
+  a torn list. Recovery also walks both lists with a bound and aborts on a cycle.
+- Fault guard: installed by a first proc on the loop thread in normal builds; off under ASan/
+  TSan (they report through their own SIGSEGV handler) unless `DAVROS_FAULT_GUARD=1`. Request
+  procs track their fd (`xtc_proc_recovery_track_fd`) and keep `live_connections` with an
+  at-exit hook, so a contained fault leaks neither and a restarted listener counts right.
+- Errors: 503 for a restart says `type: engine_restarted, retryable: true` and every 503 sends
+  `Retry-After: 1`. `GET /ready` (engine up, not recovering, not hung, not draining).
+- Hang watchdog: `--step-timeout` (default 300 s, the value vLLM/SGLang/TRT-LLM use) on each
+  device job; on expiry `xtc_dump` + `_exit(70)` (a hung kernel cannot be cancelled; the
+  service manager restarts the process). `on_hang` hook for tests.
+- Stall watchdog (deferred from P2): `xtc_loop_set_stall_budget(20 ms)` → `davros_loop_stalls_total`.
+- Test seams: libxtc injection point `davros.engine.device_done`; `DAVROS_TEST_FAULT=engine` +
+  a request marker fault the engine in a live server (e2e only).
+- Not done from the design's P3 list: the update-service and config-writer procs (`xtc_svr`):
+  the blocking pool already keeps that work off the loop, so they buy nothing user-visible now.
+
+### 2026-11-10 — Fold the vLLM / nano-vllm scope review into the roadmap
+
+- `docs/research/vllm-nano-vllm-scope.md` (2026-11-10) reviewed `~/src/vllm` (current tree,
+  incl. its Rust frontend) and nano-vllm. Its §6 plan delta is adopted into `docs/ROADMAP.md`
+  with the owner's goal stated there: davros as a showcase of libxtc. Order of the next work
+  follows its "first 10" list (reject unimplemented fields; `/v1/completions` +
+  `stream_options` so `vllm bench serve` runs; serving histograms; baseline benchmarks; P3;
+  deterministic simulation of the engine before the paged-KV/preemption rewrite).
+
 ### 2026-11-09 — libxtc P1/P2: HTTP on fibers, engine proc, one device thread
 
 - The server is one `xtc_app` (n_loops 1) on an app thread. Its supervisor (5 restarts / 60 s)

@@ -78,6 +78,12 @@ BatchCoreJob *batch_core_take_done(BatchCore *bc);
 /* Forget every slot's cached prefix. Only while the core is empty. */
 void batch_core_reset_caches(BatchCore *bc);
 
+/* After an engine restart, device idle: ends every session in the core
+ * (without saving prompt snapshots), drops all queued, staged, running and
+ * done jobs from it, and resets every slot's prefix cache and position. The
+ * caller owns those jobs and answers them. */
+void batch_core_reset(BatchCore *bc);
+
 /* Positions held by all slots, and the budget. */
 long long batch_core_kv_committed(const BatchCore *bc);
 long long batch_core_kv_budget(const BatchCore *bc);

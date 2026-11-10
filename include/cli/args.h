@@ -110,6 +110,7 @@ typedef struct {
     int    queue_timeout_s;    /* --queue-timeout <s>: max wait (120)           */
     int    client_timeout_s;   /* --client-timeout <s>: idle client limit (30)  */
     int    max_connections;    /* --max-connections <N>: open connections (256) */
+    int    step_timeout_s;     /* --step-timeout <s>: hung device job limit (300; 0 = off) */
     int    parallel;           /* --parallel <N>: chat requests served at once (1) */
     int    parallel_batch;     /* --parallel-batch <N>: rows per batched pass (128) */
     int    best_of;            /* --best-of <N>: candidates, keep most likely (1) */

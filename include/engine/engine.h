@@ -21,6 +21,22 @@
  * Requests talk to the engine only through messages (EngineMsg kinds below)
  * and own their EngineJob except between ENGINE_ADMIT and ENGINE_DONE /
  * ENGINE_REJECTED, when it belongs to the engine.
+ *
+ * Restarts (P3, design §3.3(h)). The engine's tables live in EngineShared,
+ * not on the proc's stack, so when the engine is killed or faults and the
+ * supervisor restarts it, the new incarnation finds its predecessor's jobs:
+ *   1. it takes over the device's completion (device_worker_set_owner) and
+ *      cancels every job that was running, then waits for the device to go
+ *      idle, serving the mailbox meanwhile (new requests queue);
+ *   2. jobs that were running are handed back as ENGINE_REJECTED 503
+ *      ("engine restarted", retryable); jobs still queued keep their place;
+ *      finished jobs not yet delivered are delivered;
+ *   3. every prefix cache and the prompt store are reset (they may have
+ *      been mid-update) and the batch core is emptied;
+ *   4. then it serves. Requests waiting on a job re-monitor the new engine
+ *      when they see the old one DOWN (engine_wait_restart).
+ * Mutations of the job list and queue run inside libxtc critical sections:
+ * a fault there cannot be unwound safely, so it aborts the process.
  */
 
 #include "engine/batch_core.h"
@@ -125,8 +141,16 @@ typedef struct EngineShared {
     int                       capacity;      /* units: --parallel slots, >= 1 */
     int                       max_waiting;   /* --queue-size (0 = 429 when busy) */
     int                       queue_timeout_s;
+    int                       step_timeout_s;  /* hung device job limit; 0 = off */
+    /* Called on the engine proc when a device job exceeds step_timeout_s;
+     * NULL = log, dump the procs and _exit(70). Tests substitute their own. */
+    void                    (*on_hang)(struct EngineShared *sh, int64_t ran_ns);
     EngineExclusiveFn         run_exclusive;
     void                     *run_exclusive_ud;
+
+    /* Engine-owned tables (jobs, queue, device state). Allocated by the first
+     * engine_main, kept across restarts, freed by engine_shared_fini. */
+    struct EngineState       *state;
 
     /* Published by the engine (read anywhere). */
     xtc_atomic_pid_t          pid;
@@ -134,12 +158,24 @@ typedef struct EngineShared {
     atomic_int                waiting;       /* requests in the queue */
     atomic_llong              kv_committed;  /* batch core KV positions */
     atomic_int                cancelled_total;
+    atomic_int                restarts;      /* engine incarnations after the first */
+    atomic_int                recovering;    /* 1 between a restart and the device going idle */
+    atomic_int                hung;          /* a device job passed step_timeout_s */
     atomic_int                shutdown;      /* sticky */
 } EngineShared;
 
-/* The engine proc body (an xtc_child_spec fn); arg is the EngineShared. It
- * returns after XTC_APP_SHUTDOWN_MSG once every admitted job has finished. */
+/* The engine proc body (an xtc_child_spec fn, TRANSIENT); arg is the
+ * EngineShared. It returns after XTC_APP_SHUTDOWN_MSG once every admitted job
+ * has finished. Started again after an abnormal exit, it recovers (above). */
 void engine_main(void *arg);
+
+/* Frees the engine's tables. After the app has stopped. */
+void engine_shared_fini(EngineShared *sh);
+
+/* Request side: the engine `old` went DOWN while it held our job. Waits (on
+ * the calling proc, up to timeout_ns) for a different engine pid, monitors it
+ * and returns it; XTC_PID_NONE when none came (the app is stopping). */
+xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_ns);
 
 /* Device thread, inside run_exclusive: queue a piece for the requester (sent
  * at once when its mailbox has room). Returns non-zero when the job should

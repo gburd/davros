@@ -1,8 +1,24 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-09. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-10 — libxtc P3: engine restart, fault containment, hang and stall watchdogs
+- `engine/engine.c`: tables in `EngineShared.state`; `begin_recovery`/`finish_recovery`;
+  critical sections; injection point `davros.engine.device_done`; hang watchdog
+  (`step_timeout_s`, `on_hang`); `engine_wait_restart`, `engine_shared_fini`.
+  `engine/device_worker.c`: atomic owner + `device_worker_set_owner`. `engine/batch_core.c`:
+  `batch_core_reset`.
+- `api/http_server.c`: TRANSIENT children, fault guard proc (+ signal-stack restore), stall
+  budget + `davros_loop_stalls_total`, `davros_engine_restarts_total`, app-failure exit,
+  request procs track fd + at-exit connection count, listener counts via the atomic,
+  `engine_restarted`/`retryable` errors, `Retry-After` on 503, `GET /ready`,
+  `DAVROS_TEST_FAULT`; `api_server_stop` frees caches and settings. `--step-timeout` (args,
+  schema, `/v1/config`). Env booleans accept 1/0. `main` exits 1 when the app failed.
+- Tests: `tests/test_engine_restart.c` (kill, contained fault, request-proc fault, intensity,
+  hang), `tests/e2e_engine_restart.sh` (in CI), `test_davros_config` env booleans,
+  `test_openapi` `/ready`.
 
 ### 2026-11-09 — libxtc P1/P2: server on fibers, engine proc, device worker
 - New: `api/conn_io.{h,c}` (fiber-aware read/write with deadlines), `engine/engine.{h,c}`

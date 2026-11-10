@@ -1,7 +1,8 @@
 # davros on libxtc: concurrency architecture and migration plan
 
-Status: P0, P1 and P2 implemented (2026-11-09; see "As built" under each phase in §6). P3–P6
-not started. Written 2026-11-08 against davros branch `rename-davros`
+Status: P0, P1 and P2 implemented (2026-11-09), P3 implemented (2026-11-10); see "As built"
+under each phase in §6. P4–P6 not started. The order of later work is in `docs/ROADMAP.md`,
+which also folds in `docs/research/vllm-nano-vllm-scope.md` §6. Written 2026-11-08 against davros branch `rename-davros`
 at `b088753` (worktree `/scratch/davros/rename-wt`) and libxtc `main` at `v2.1.1-48-g89462402`,
 with tag `v2.1.2` as the proposed pin. Unless a path says otherwise, every `file:line` below
 points into the `rename-davros` tree.
@@ -948,6 +949,21 @@ of the base binary showed ±1.3%. Tests: `tests/test_engine.c`, `tests/e2e_serve
   vision job holds the device for seconds — quiesce waits; covered by a test with a slow
   stub device.
 - **Rollback:** revert. P2 runs without restart semantics.
+
+**As built (P3, 2026-11-10).** Implemented: the restart steps of §3.3(h) with the tables in
+`EngineShared.state` (not a separate `EngineResources`); the device's completion goes to an
+atomic owner pid (`device_worker_set_owner`) instead of a generation counter; queued jobs
+survive a restart (only running jobs get the 503); TRANSIENT children; fault guard from a
+first proc on the loop (off under the sanitizers unless `DAVROS_FAULT_GUARD=1`; the thread's
+signal stack is restored before it exits, which ASan needs); critical sections around list
+mutations; `engine_wait_restart` on the request side; hang watchdog (`--step-timeout`,
+`xtc_dump` + exit 70); stall watchdog (20 ms, `davros_loop_stalls_total`); `GET /ready`;
+the injection point `davros.engine.device_done`. Tests: `tests/test_engine_restart.c` (kill,
+contained engine fault, contained request-proc fault, restart intensity, hang) and
+`tests/e2e_engine_restart.sh` (fault in a live server; no ASan/LSan report at exit under the
+debug build). Not done: the update-service and config-writer procs (no user-visible gain
+while the blocking pool already keeps that work off the loop). The P3 note about removing a
+deliberate leak at `http_server.c:1302-1309` no longer applies: the P1/P2 rewrite removed it.
 
 ### P4 — Device-worker abstraction beyond CPU
 

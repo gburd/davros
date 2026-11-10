@@ -18,7 +18,7 @@ struct DeviceWorker {
     /* One-slot hand-off, guarded by mu. */
     void          (*fn)(void *);
     void           *arg;
-    xtc_pid_t       reply_to;
+    xtc_atomic_pid_t owner;    /* gets DeviceDone; set_owner may move it mid-job */
     uint64_t        tag;
     int             busy;      /* a job is queued or running */
     int             stopping;
@@ -37,7 +37,6 @@ static void *device_main(void *arg) {
         if (!dw->fn) break;                    /* stopping, nothing queued */
         void (*fn)(void *) = dw->fn;
         void *a = dw->arg;
-        xtc_pid_t to = dw->reply_to;
         DeviceDone done = { DEVICE_MSG_DONE, dw->tag };
         dw->fn = NULL;
         pthread_mutex_unlock(&dw->mu);
@@ -49,10 +48,13 @@ static void *device_main(void *arg) {
         int stopping = dw->stopping;
         pthread_mutex_unlock(&dw->mu);
         /* The engine's mailbox is large; a full one only means it is behind.
-         * Give up only once the app is gone (the pid no longer exists). */
+         * A dead owner (engine restarting) is retried until the new engine
+         * has taken over (set_owner) or the worker stops. */
         for (int tries = 0; !stopping; tries++) {
+            xtc_pid_t to = xtc_atomic_pid_load(&dw->owner);
             int rc = xtc_send(to, &done, sizeof(done));
-            if (rc != XTC_E_AGAIN) break;
+            if (rc == XTC_OK) break;
+            if (rc != XTC_E_AGAIN && tries >= 10000) break;   /* about 100 s: nobody will take it */
             sleep_ms(tries < 100 ? 1 : 10);
             pthread_mutex_lock(&dw->mu);
             stopping = dw->stopping;
@@ -95,13 +97,17 @@ int device_worker_submit(DeviceWorker *dw, void (*fn)(void *), void *arg,
     if (ok) {
         dw->fn = fn;
         dw->arg = arg;
-        dw->reply_to = reply_to;
+        xtc_atomic_pid_store(&dw->owner, reply_to);
         dw->tag = tag;
         dw->busy = 1;
         pthread_cond_broadcast(&dw->cv);
     }
     pthread_mutex_unlock(&dw->mu);
     return ok ? 0 : -1;
+}
+
+void device_worker_set_owner(DeviceWorker *dw, xtc_pid_t pid) {
+    if (dw) xtc_atomic_pid_store(&dw->owner, pid);
 }
 
 int device_worker_idle(DeviceWorker *dw) {

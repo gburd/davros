@@ -10,6 +10,12 @@
   slot 0). No free unit → `429` (or FIFO wait with `--queue-size`). Model compute runs only on the
   `device_worker` thread, never on a fiber; blocking file/network work goes through
   `xtc_blocking_run`. Other routes never send to the engine.
+- Restarts (P3): `engine`/`listener` are TRANSIENT (5 restarts / 60 s, then exit 1). The
+  engine's tables live in `EngineShared.state`; a restarted engine answers running jobs 503
+  `engine_restarted` (`retryable`), keeps queued ones, resets caches after the device is idle.
+  List/queue edits run in `xtc_proc_critical_*`. Fault guard off under sanitizers unless
+  `DAVROS_FAULT_GUARD=1`. `--step-timeout` exits 70 on a hung device; `GET /ready` = engine
+  state. Tests: `test_engine_restart.c`, `e2e_engine_restart.sh` (`DAVROS_TEST_FAULT=engine`).
 - `src/api/webui_bundle_generated.c` is generated/committed — edit `webui/src` + `make
   webui-bundle` instead of the generated file.
 - A component documented as "untested" is not verified — smoke-test real socket/HTTP code with

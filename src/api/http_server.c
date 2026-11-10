@@ -88,6 +88,7 @@
 #include <xtc.h>
 #include <xtc_app.h>
 #include <xtc_blocking.h>
+#include <xtc_inject.h>
 #include <xtc_net.h>
 #include <xtc_proc.h>
 
@@ -110,6 +111,8 @@
 #define HTTP_MAX_PROMPT_BYTES (65536)   /* compiled prompt size cap       */
 #define HTTP_PARSE_ON_POOL   (256*1024) /* parse larger chat bodies off the loop */
 #define SHUTDOWN_DRAIN_NS    (30LL * 1000 * 1000 * 1000)
+/* A request whose engine went DOWN waits this long for the restarted one. */
+#define ENGINE_RESTART_WAIT_NS (10LL * 1000 * 1000 * 1000)
 #define SHUTDOWN_FORCE_NS    (2LL * 1000 * 1000 * 1000)
 
 /* Per-connection I/O context: the fd and the deadline for the current
@@ -168,10 +171,20 @@ static void send_response_ex(Conn *c, int status, const char *content_type,
     if (body && !streaming) (void)conn_write_all(c->fd, body, body_len, c->dl);
 }
 
+/* Error type for a message: a restart of the engine is retryable, and says
+ * so in a field clients can test instead of parsing the text (P3). */
+static const char *error_type(const char *msg, int *retryable) {
+    *retryable = msg && strstr(msg, "retry the request") != NULL;
+    return *retryable ? "engine_restarted" : "server_error";
+}
+
 static void send_error_ex(Conn *c, int status, const char *msg, const char *extra_headers) {
-    char body[256];
+    char body[320];
+    int retryable;
+    const char *type = error_type(msg, &retryable);
     snprintf(body, sizeof(body),
-             "{\"error\":{\"message\":\"%s\",\"type\":\"server_error\"}}", msg);
+             "{\"error\":{\"message\":\"%s\",\"type\":\"%s\"%s}}", msg, type,
+             retryable ? ",\"retryable\":true" : "");
     const char *extra = extra_headers ? extra_headers : "";
     char hdr[1024];
     int n = snprintf(hdr, sizeof(hdr),
@@ -179,8 +192,10 @@ static void send_error_ex(Conn *c, int status, const char *msg, const char *extr
         "Content-Type: application/json\r\n"
         "Content-Length: %zu\r\n"
         "Connection: close\r\n"
-        "%s"
-        "\r\n", status, strlen(body), extra);
+        "%s%s"
+        "\r\n", status, strlen(body),
+        status == 503 ? "Retry-After: 1\r\n" : "",   /* restart / shutdown: retryable */
+        extra);
     c->dl = io_deadline(c->ctx);
     if (n > 0) {
         (void)conn_write_all(c->fd, hdr, (size_t)n, c->dl);
@@ -210,9 +225,12 @@ static void send_json_heap(Conn *c, int status, char *body, const char *extra_he
 
 /* An SSE error event, for failures after the event-stream headers went out. */
 static void send_sse_error(Conn *c, const char *why) {
-    char ev[256];
+    char ev[320];
+    int retryable;
+    const char *type = error_type(why, &retryable);
     int n = snprintf(ev, sizeof(ev),
-                     "data: {\"error\":{\"message\":\"%s\",\"type\":\"server_error\"}}\n\n", why);
+                     "data: {\"error\":{\"message\":\"%s\",\"type\":\"%s\"%s}}\n\n", why, type,
+                     retryable ? ",\"retryable\":true" : "");
     if (n > 0) (void)conn_write_all(c->fd, ev, (size_t)n, io_deadline(c->ctx));
 }
 
@@ -350,6 +368,21 @@ static void handle_health(Conn *c, const char *extra_headers) {
     send_response_ex(c, 200, "application/json", "{\"status\":\"ok\"}", 0, extra_headers);
 }
 
+/* GET /ready — 200 while the engine accepts work; 503 while it restarts or
+ * the server drains (P3). /health stays the liveness check. */
+static int handle_ready(Conn *c, ApiContext *ctx, const char *extra_headers) {
+    int up = atomic_load(&ctx->running) && !atomic_load(&ctx->engine.shutdown) &&
+             !atomic_load(&ctx->engine.hung) &&
+             !xtc_pid_is_none(xtc_atomic_pid_load(&ctx->engine.pid)) &&
+             !atomic_load(&ctx->engine.recovering);
+    if (up) {
+        send_response_ex(c, 200, "application/json", "{\"status\":\"ready\"}", 0, extra_headers);
+        return 200;
+    }
+    send_error_ex(c, 503, "Engine not ready", extra_headers);
+    return 503;
+}
+
 static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_headers) {
     char buf[4096];
     size_t n = metrics_render(&ctx->metrics, buf, sizeof(buf));
@@ -370,11 +403,19 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "davros_parallel_kv_tokens %lld\n"
             "# HELP davros_connections Client connections open (--max-connections caps it).\n"
             "# TYPE davros_connections gauge\n"
-            "davros_connections %d\n",
+            "davros_connections %d\n"
+            "# HELP davros_engine_restarts_total Times the scheduler was restarted after a crash.\n"
+            "# TYPE davros_engine_restarts_total counter\n"
+            "davros_engine_restarts_total %d\n"
+            "# HELP davros_loop_stalls_total Server event-loop runs over the 20 ms budget.\n"
+            "# TYPE davros_loop_stalls_total counter\n"
+            "davros_loop_stalls_total %lld\n",
             ctx->parallel_slots > 0 ? ctx->parallel_slots : 1,
             atomic_load(&ctx->engine.in_use), atomic_load(&ctx->engine.waiting),
             (long long)atomic_load(&ctx->engine.kv_committed),
-            atomic_load(&ctx->live_connections));
+            atomic_load(&ctx->live_connections),
+            atomic_load(&ctx->engine.restarts),
+            (long long)atomic_load(&ctx->loop_stalls));
     send_response_ex(c, 200, "text/plain; version=0.0.4", buf, 0, extra_headers);
 }
 
@@ -795,6 +836,22 @@ static void chat_out_finish(ChatOut *o) {
     }
 }
 
+/* DAVROS_TEST_FAULT=engine: the engine faults (SIGSEGV) at its next device
+ * completion whenever a chat request contains "@@davros-crash-engine@@".
+ * For tests/e2e_engine_restart.sh only; unset, nothing is attached. */
+static ApiContext *g_fault_ctx;
+static atomic_int g_fault_armed;
+
+static void test_fault_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    if (atomic_exchange(&g_fault_armed, 0)) raise(SIGSEGV);
+}
+
+static void api_test_fault_arm_if_marked(const char *body) {
+    if (g_fault_ctx && body && strstr(body, "@@davros-crash-engine@@"))
+        atomic_store(&g_fault_armed, 1);
+}
+
 static void handle_chat_completions(Conn *c, const char *body_start, size_t body_len,
                                     ApiContext *ctx, const char *extra_headers) {
     char *body = copy_body(body_start, body_len);
@@ -806,6 +863,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     ParseCall pc = { cj, body, TN_OK };
     if (body_len > HTTP_PARSE_ON_POOL) run_on_pool(pool_parse, &pc);   /* image uploads */
     else pool_parse(&pc);
+    api_test_fault_arm_if_marked(body);
     free(body);
     if (pc.rc != TN_OK) {
         chat_job_free(&cj->job);
@@ -860,16 +918,22 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
             uint8_t kind = sz ? ((uint8_t *)msg)[0] : 0;
             if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) {
                 xtc_free(msg);
-                if (xtc_pid_eq(di.pid, eng)) {     /* engine gone: the job is lost */
-                    /* shortcut: cj is leaked, not freed: after an engine crash the device
-                     * thread may still be running it. P3 restart semantics (the new engine
-                     * reclaims the old engine's jobs once the device is idle) fixes this. */
-                    if (!o.client_gone) {
-                        if (o.headers_sent) send_sse_error(c, "Engine restarted");
-                        else send_error_ex(c, 503, "Engine restarted", extra_headers);
+                if (xtc_pid_eq(di.pid, eng)) {
+                    /* The engine went down holding our job. Its successor
+                     * finds the job in the shared tables and hands it back
+                     * (P3), so follow the restart. */
+                    eng = engine_wait_restart(&ctx->engine, eng, ENGINE_RESTART_WAIT_NS);
+                    if (xtc_pid_is_none(eng)) {
+                        /* shortcut: cj is leaked: no engine came back (the app is stopping
+                         * or gave up restarting), and the device may still hold the job;
+                         * the process is about to exit. */
+                        if (!o.client_gone) {
+                            if (o.headers_sent) send_sse_error(c, "Engine unavailable");
+                            else send_error_ex(c, 503, "Engine unavailable", extra_headers);
+                        }
+                        free(o.accum);
+                        return;
                     }
-                    free(o.accum);
-                    return;
                 }
                 continue;
             }
@@ -1083,12 +1147,13 @@ static void handle_connection(Conn *c) {
                             extra_headers, sizeof(extra_headers));
     }
     int is_health = (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/health") == 0);
+    int is_ready = (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/ready") == 0);
     if (strcmp(req.method, "OPTIONS") == 0) {
         send_response_ex(c, 204, "text/plain", NULL, 0, extra_headers);
         free(recv_buf);
         return;
     }
-    if (!is_health &&
+    if (!is_health && !is_ready &&
         !auth_check_request(&ctx->server_config.auth,
                             req.has_authorization ? req.authorization : NULL)) {
         metrics_record_request(&ctx->metrics, 401);
@@ -1120,6 +1185,8 @@ static void handle_connection(Conn *c) {
     } else if (is_health) {
         /* Always available, regardless of --web-ui — distinct from "/". */
         handle_health(c, extra_headers);
+    } else if (is_ready) {
+        status = handle_ready(c, ctx, extra_headers);
     } else if (get && strcmp(req.path, "/metrics") == 0) {
         if (ctx->server_config.metrics.enabled) {
             handle_get_metrics(c, ctx, extra_headers);
@@ -1157,13 +1224,25 @@ static void handle_connection(Conn *c) {
 
 typedef struct { int fd; ApiContext *ctx; } ConnArgs;
 
+/* At-exit hook of a request proc: runs on a normal return and after a
+ * contained fault, so the count stays right either way. */
+static void request_exited(void *arg) {
+    ApiContext *ctx = (ApiContext *)arg;
+    atomic_fetch_sub(&ctx->live_connections, 1);
+    metrics_connection_closed(&ctx->metrics);
+}
+
 static void request_main(void *arg) {
     ConnArgs *ca = (ConnArgs *)arg;
     Conn c = { ca->fd, ca->ctx, 0 };
     free(ca);
+    /* A fault in this proc unwinds only it (fault guard): libxtc closes the
+     * tracked fd and runs the hook; the engine sees DOWN and cancels its job. */
+    if (xtc_proc_at_exit(request_exited, c.ctx) != XTC_OK) request_exited(c.ctx);
+    (void)xtc_proc_recovery_track_fd(c.fd);
     metrics_connection_opened(&c.ctx->metrics);
     handle_connection(&c);
-    metrics_connection_closed(&c.ctx->metrics);
+    (void)xtc_proc_recovery_untrack_fd(c.fd);
     xtc_net_close(c.fd);
 }
 
@@ -1171,29 +1250,29 @@ static void request_main(void *arg) {
 
 /* Accepts connections and spawns one monitored request proc each, up to
  * --max-connections at once (beyond that, connections wait in the kernel
- * backlog until a request proc exits). Returns on XTC_APP_SHUTDOWN_MSG. */
+ * backlog until a request proc exits). The count is ctx->live_connections,
+ * kept by the request procs themselves, so a restarted listener sees the
+ * connections its predecessor accepted. Returns on XTC_APP_SHUTDOWN_MSG. */
 static void listener_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
     xtc_loop_t *loop = xtc_app_loop(ctx->app);
-    int live = 0, max_live = ctx->server_config.max_connections > 0
-                             ? ctx->server_config.max_connections : DAVROS_MAX_CONNECTIONS_DEFAULT;
+    int max_live = ctx->server_config.max_connections > 0
+                   ? ctx->server_config.max_connections : DAVROS_MAX_CONNECTIONS_DEFAULT;
     for (;;) {
-        /* Drain the mailbox: DOWNs of finished request procs, shutdown. */
+        /* Drain the mailbox: DOWNs of finished request procs (wake-ups only),
+         * shutdown. */
         void *msg = NULL;
         size_t sz = 0;
         while (xtc_recv(&msg, &sz, 0) == XTC_OK) {
-            xtc_down_info_t di = XTC_DOWN_INFO_INIT;
             int stop = xtc_app_is_shutdown_msg(msg, sz);
-            if (!stop && xtc_down_decode_ex(msg, sz, &di) == XTC_OK && live > 0) live--;
             xtc_free(msg);
             if (stop) return;   /* request procs in flight finish on their own */
         }
-        atomic_store(&ctx->live_connections, live);
-        if (live >= max_live) {   /* at the cap: wait for a request proc to end */
-            if (xtc_recv(&msg, &sz, -1) == XTC_OK) {
-                xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        if (atomic_load(&ctx->live_connections) >= max_live) {
+            /* At the cap: a DOWN wakes us; the timeout covers request procs a
+             * previous listener spawned, whose DOWNs went to it. */
+            if (xtc_recv(&msg, &sz, 50LL * 1000 * 1000) == XTC_OK) {
                 int stop = xtc_app_is_shutdown_msg(msg, sz);
-                if (!stop && xtc_down_decode_ex(msg, sz, &di) == XTC_OK && live > 0) live--;
                 xtc_free(msg);
                 if (stop) return;
             }
@@ -1218,12 +1297,13 @@ static void listener_main(void *arg) {
         if (!ca) { xtc_net_close(fd); continue; }
         ca->fd = fd;
         ca->ctx = ctx;
+        atomic_fetch_add(&ctx->live_connections, 1);   /* the proc's at-exit hook takes it back */
         if (xtc_proc_spawn_monitor(loop, request_main, ca, &po, &pid, &ref) != XTC_OK) {
+            atomic_fetch_sub(&ctx->live_connections, 1);
             free(ca);
             xtc_net_close(fd);
             continue;
         }
-        live++;
     }
 }
 
@@ -1236,6 +1316,64 @@ typedef struct {
     int             ready;    /* 1 = running, -1 = failed */
 } AppStart;
 
+/* Stall watchdog (design §3.3(e)): a fiber that runs past the budget means
+ * compute or a blocking call leaked onto the loop. Counted for /metrics. */
+#define LOOP_STALL_BUDGET_NS (20LL * 1000 * 1000)
+
+static void on_loop_stall(xtc_loop_t *loop, xtc_task_t *task, int64_t ran_ns, int64_t budget_ns,
+                          void *user) {
+    (void)loop; (void)task;
+    ApiContext *ctx = (ApiContext *)user;
+    long long n = atomic_fetch_add(&ctx->loop_stalls, 1) + 1;
+    if (n <= 10 || (n & (n - 1)) == 0)    /* the first ten, then powers of two */
+        fprintf(stderr, "[API] loop stall: a proc ran %.1f ms (budget %.1f ms), %lld so far\n",
+                (double)ran_ns / 1e6, (double)budget_ns / 1e6, n);
+}
+
+/* Whether a fault in a server proc is contained (the proc unwinds, the rest
+ * keeps serving) or kills the process. On by default; off under the
+ * sanitizers, which need their own SIGSEGV handler to report, unless
+ * DAVROS_FAULT_GUARD=1 (tests of the containment path). */
+static int fault_guard_wanted(void) {
+    const char *v = getenv("DAVROS_FAULT_GUARD");
+    if (v && *v) return strcmp(v, "0") != 0;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    return 0;
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    return 0;
+#  else
+    return 1;
+#  endif
+#else
+    return 1;
+#endif
+}
+
+/* The loop thread's signal stack before the guard replaced it. The guard
+ * points the thread at a libxtc thread-local buffer; restoring the original
+ * before the thread exits matters under ASan, which unmaps the stack it
+ * believes it installed when a thread ends (and aborts if that fails). */
+static stack_t g_prev_altstack;
+static int g_altstack_saved;
+
+/* First proc on the loop: installs the fault guard on the loop thread (the
+ * handler's alternate stack is per thread), then exits. */
+static void guard_main(void *arg) {
+    ApiContext *ctx = (ApiContext *)arg;
+    if (fault_guard_wanted()) {
+        g_altstack_saved = sigaltstack(NULL, &g_prev_altstack) == 0;
+        if (xtc_fault_guard_install() != XTC_OK)
+            fprintf(stderr, "[API] could not install the fault guard; a crash in a request ends the server\n");
+    }
+    const char *tf = getenv("DAVROS_TEST_FAULT");
+    if (tf && strcmp(tf, "engine") == 0 &&
+        xtc_inject_attach("davros.engine.device_done", test_fault_cb, NULL) == XTC_OK) {
+        g_fault_ctx = ctx;
+        fprintf(stderr, "[API] DAVROS_TEST_FAULT=engine: test fault armed by marked requests\n");
+    }
+}
+
 static void *app_thread_main(void *arg) {
     AppStart *as = (AppStart *)arg;
     ApiContext *ctx = as->ctx;
@@ -1246,25 +1384,48 @@ static void *app_thread_main(void *arg) {
     so.max_restarts = 5;
     so.period_ns = 60LL * 1000 * 1000 * 1000;
     ao.sup = &so;
+    /* TRANSIENT: restarted after a crash or kill, not after the clean return
+     * that ends a drain. Five restarts a minute, then the app gives up. */
     xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
     kids[0].name = "engine";
     kids[0].fn = engine_main;
     kids[0].arg = &ctx->engine;
-    kids[0].policy = XTC_RESTART_PERMANENT;
+    kids[0].policy = XTC_RESTART_TRANSIENT;
     kids[0].mailbox_cap = 65536;
     kids[1].name = "listener";
     kids[1].fn = listener_main;
     kids[1].arg = ctx;
-    kids[1].policy = XTC_RESTART_PERMANENT;
+    kids[1].policy = XTC_RESTART_TRANSIENT;
     xtc_app_t *app = NULL;
     int ok = xtc_app_create(&ao, &app) == XTC_OK;
     ctx->app = app;
+    if (ok) {
+        xtc_loop_t *loop = xtc_app_loop(app);
+        xtc_pid_t gp;
+        xtc_loop_set_stall_budget(loop, LOOP_STALL_BUDGET_NS);
+        xtc_loop_set_stall_cb(loop, on_loop_stall, ctx);
+        ok = xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
+    }
     if (ok) ok = xtc_app_start(app, kids, 2) == XTC_OK;
     pthread_mutex_lock(&as->mu);
     as->ready = ok ? 1 : -1;
     pthread_cond_broadcast(&as->cv);
     pthread_mutex_unlock(&as->mu);
-    if (ok) (void)xtc_app_run(app);   /* until api_server_stop drains it */
+    if (ok) {
+        (void)xtc_app_run(app);   /* until api_server_stop drains it */
+        if (g_altstack_saved) {   /* see g_prev_altstack */
+            g_prev_altstack.ss_flags &= ~SS_ONSTACK;
+            (void)sigaltstack(&g_prev_altstack, NULL);
+            g_altstack_saved = 0;
+        }
+        if (atomic_load(&ctx->running)) {
+            /* Not a drain: the supervisor gave up (too many restarts). Wake
+             * main's pause() loop so the process shuts down and exits 1. */
+            fprintf(stderr, "[API] the server's supervisor gave up after repeated crashes; stopping\n");
+            atomic_store(&ctx->app_failed, 1);
+            pthread_kill(ctx->owner_thread, SIGTERM);
+        }
+    }
     /* Not destroyed here: xtc_app_shutdown (api_server_stop, another thread)
      * may still be reading the app after the loop stops. The app is freed
      * once that call returned and this thread was joined. */
@@ -1332,6 +1493,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     sh->pstore = &ctx->prompt_store;
     sh->max_waiting = ctx->server_config.queue_size;
     sh->queue_timeout_s = ctx->server_config.queue_timeout_s;
+    sh->step_timeout_s = ctx->server_config.step_timeout_s;
     if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
     start_parallel(ctx);
     sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
@@ -1348,7 +1510,14 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     as.ctx = ctx;
     pthread_mutex_init(&as.mu, NULL);
     pthread_cond_init(&as.cv, NULL);
+    ctx->owner_thread = pthread_self();
+    /* The app thread blocks every signal (inherited mask): SIGINT/SIGTERM
+     * belong to the thread that waits for them (main.c). */
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
     int ok = pthread_create(&ctx->app_thread, NULL, app_thread_main, &as) == 0;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
     if (ok) {
         pthread_mutex_lock(&as.mu);
         while (as.ready == 0) pthread_cond_wait(&as.cv, &as.mu);
@@ -1446,6 +1615,15 @@ void api_server_stop(ApiContext *ctx) {
     ctx->engine.device = NULL;
     batch_core_destroy(ctx->engine.core);
     ctx->engine.core = NULL;
+    engine_shared_fini(&ctx->engine);
     xtc_net_close(ctx->server_fd);
     ctx->server_fd = -1;
+    /* Server-lifetime state from api_server_start and main's strdup'd
+     * settings (LSan found these after a full server run, 2026-11-10). */
+    prefix_cache_free(&ctx->prefix_cache);
+    if (ctx->prompt_store_ready) {
+        prompt_store_free(&ctx->prompt_store);
+        ctx->prompt_store_ready = 0;
+    }
+    server_config_free(&ctx->server_config);
 }

@@ -39,6 +39,8 @@ static const char OPENAPI_JSON[] =
       "\"responses\":{\"200\":{\"description\":\"Current state; checking=true when a check started — poll GET /v1/update\"}}}},"
     "\"/health\":{\"get\":{\"summary\":\"Liveness check\","
       "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
+    "\"/ready\":{\"get\":{\"summary\":\"Readiness: the generation engine accepts work\","
+      "\"responses\":{\"200\":{\"description\":\"Ready\"},\"503\":{\"description\":\"Engine restarting or server draining\"}}}},"
     "\"/metrics\":{\"get\":{\"summary\":\"Prometheus text-exposition metrics\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"404\":{\"description\":\"Disabled (no --metrics)\"}}}},"
     "\"/docs\":{\"get\":{\"summary\":\"This documentation page\","

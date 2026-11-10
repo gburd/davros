@@ -12,6 +12,20 @@ Adapter for the API-layer decisions in `docs/ai/decision-log.md` (Phase 22) and
   `--max-connections`; reads have a `--client-timeout` deadline (`api/conn_io`). No model compute
   and no blocking file/network call on a fiber: generation runs on the `device_worker` thread,
   config save / update check / watermark / `--static-dir` reads go through `xtc_blocking_run`.
+- Restarts (P3): `engine` and `listener` are TRANSIENT children (5 restarts / 60 s, then the app
+  ends and `main` exits 1). The engine's tables live in `EngineShared.state`, so a restarted
+  engine finds its predecessor's jobs, redirects the device's completion
+  (`device_worker_set_owner`), waits for the device to go idle, answers running jobs 503
+  "retry the request" (type `engine_restarted`, `retryable`), keeps queued ones, and resets
+  every prefix cache and the prompt store. Request procs follow a restart with
+  `engine_wait_restart`. Job-list and queue mutations run inside `xtc_proc_critical_*` (a
+  fault there aborts). The fault guard is installed on the loop thread except under the
+  sanitizers (`DAVROS_FAULT_GUARD=1` forces it); its signal stack is restored before the app
+  thread exits (ASan aborts otherwise). Request procs track their fd for recovery and count
+  `live_connections` from an at-exit hook. `--step-timeout` (default 300 s) exits 70 on a hung
+  device job; `GET /ready` reflects engine state. Tests: `tests/test_engine_restart.c`,
+  `tests/e2e_engine_restart.sh` (`DAVROS_TEST_FAULT=engine` + the request marker
+  `@@davros-crash-engine@@` fault the engine on purpose — test-only, never set it in service).
 - Generation admission is owned by the `engine` proc (`engine/engine.c`): a strict-FIFO queue of
   units (capacity = `--parallel` slots, default 1). A plain chat request takes 1 unit and runs in
   `engine/batch_core` (per-slot RunState/prefix cache, one batched forward per step); image

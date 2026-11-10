@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# tests/e2e_engine_restart.sh — the server survives a crash of its scheduler
+# (libxtc migration P3, 2026-11-10). With DAVROS_TEST_FAULT=engine, a chat
+# request containing "@@davros-crash-engine@@" makes the engine proc fault
+# (SIGSEGV) at its next device completion. Checks:
+#   - that request gets an answer: 503 with Retry-After (it was running), or
+#     200 if it finished before the fault fired; never a dropped connection;
+#   - a request queued behind it is still served (200);
+#   - the server keeps serving new requests, the right answer included;
+#   - its error body says type "engine_restarted", retryable true;
+#   - a streamed request that is running when the engine faults ends with an
+#     SSE error event of that type;
+#   - /health and /ready answer 200 afterwards;
+#   - /metrics davros_engine_restarts_total is 2;
+#   - SIGTERM still drains and the process exits 0.
+# Usage: tests/e2e_engine_restart.sh <model.gguf>
+set -u
+MODEL="${1:?usage: e2e_engine_restart.sh <model.gguf>}"
+BIN="./davros"
+PORT=$((22000 + $$ % 10000))
+TMP=$(mktemp -d)
+n_pass=0; n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+SERVER_PID=
+# KEEP_LOG=<path>: copy the server log there on exit (debugging).
+cleanup() { [ -n "${KEEP_LOG:-}" ] && cp "$TMP/server.log" "$KEEP_LOG"; [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
+trap cleanup EXIT
+
+# The fault guard is off by default under the sanitizers; force it on here.
+DAVROS_TEST_FAULT=engine DAVROS_FAULT_GUARD=1 \
+    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check \
+    --queue-size 4 > "$TMP/server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 240); do
+    curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+    sleep 0.5
+done
+grep -q 'test fault armed' "$TMP/server.log" || { fail "server did not arm the test fault"; cat "$TMP/server.log"; exit 1; }
+
+chat() {  # chat <content> <max_tokens> <out-prefix> [extra json]
+    curl -s -D "$3.hdr" -o "$3.json" -w '%{http_code}' -X POST \
+        "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}],\"max_tokens\":$2,\"temperature\":0${4:-}}" \
+        > "$3.code"
+}
+
+# A: the marked request (runs, and the engine faults at the next completion).
+chat 'Tell a long story. @@davros-crash-engine@@' 200 "$TMP/a" ',"ignore_eos":true' &
+A=$!
+for _ in $(seq 1 100); do
+    curl -s "http://127.0.0.1:$PORT/metrics" | grep -q '^davros_generation_slots_busy 1$' && break
+    sleep 0.05
+done
+# B: queued behind A.
+chat 'What is the capital of France?' 16 "$TMP/b" &
+B=$!
+wait $A $B
+a_code=$(cat "$TMP/a.code"); b_code=$(cat "$TMP/b.code")
+if [ "$a_code" = "503" ] && grep -qi '^Retry-After: 1' "$TMP/a.hdr"; then
+    pass "the running request got 503 with Retry-After"
+    grep -q '"type":"engine_restarted","retryable":true' "$TMP/a.json" \
+        && pass "the 503 body says engine_restarted, retryable" || { fail "503 body"; cat "$TMP/a.json"; }
+elif [ "$a_code" = "200" ]; then
+    pass "the running request finished before the fault (200)"
+else
+    fail "running request: code '$a_code'"; cat "$TMP/a.hdr" "$TMP/a.json" 2>/dev/null
+fi
+[ "$b_code" = "200" ] && grep -q 'Paris' "$TMP/b.json" && pass "the queued request was served after the restart" \
+    || { fail "queued request: code '$b_code'"; cat "$TMP/b.json"; }
+
+chat 'What is the capital of France?' 16 "$TMP/c"
+[ "$(cat "$TMP/c.code")" = "200" ] && grep -q 'Paris' "$TMP/c.json" && pass "a new request is answered (Paris)" \
+    || { fail "new request: $(cat "$TMP/c.code")"; cat "$TMP/c.json"; }
+
+# A streamed request running when the engine faults: an SSE error event.
+curl -s -N -o "$TMP/s.sse" -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+    -d '{"messages":[{"role":"user","content":"Tell a long story. @@davros-crash-engine@@"}],"max_tokens":200,"temperature":0,"ignore_eos":true,"stream":true}'
+grep -q '"type":"engine_restarted","retryable":true' "$TMP/s.sse" \
+    && pass "a streamed request ends with a retryable engine_restarted event" \
+    || { if grep -q '\[DONE\]' "$TMP/s.sse"; then pass "the streamed request finished before the fault"; \
+         else fail "stream after the fault"; tail -c 400 "$TMP/s.sse"; fi; }
+
+h=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")
+r=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
+[ "$h" = "200" ] && [ "$r" = "200" ] && pass "/health and /ready are 200 after the restarts" || fail "health $h ready $r"
+
+restarts=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_engine_restarts_total/{print $2}')
+[ "$restarts" = "2" ] && pass "davros_engine_restarts_total is 2" || fail "restarts metric: '$restarts'"
+grep -q 'restarted (incarnation 2)' "$TMP/server.log" && pass "the server logged the restart" \
+    || fail "no restart line in the server log"
+
+kill -TERM "$SERVER_PID"
+for _ in $(seq 1 120); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+if kill -0 "$SERVER_PID" 2>/dev/null; then fail "server still running 30 s after SIGTERM"
+else
+    wait "$SERVER_PID"; rc=$?; SERVER_PID=
+    [ "$rc" = "0" ] && pass "SIGTERM after a restart: exit 0" || fail "SIGTERM: exit code $rc"
+fi
+if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server.log"; then
+    fail "sanitizer report in the server log"; grep -A5 'ERROR:\|runtime error' "$TMP/server.log" | head -20
+fi
+
+echo
+echo "=== $n_pass passed, $n_fail failed ==="
+[ "$n_fail" = 0 ]

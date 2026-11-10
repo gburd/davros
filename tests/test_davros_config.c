@@ -124,6 +124,21 @@ static void test_env_and_path(void) {
     TEST_ASSERT(strcmp(davros_config_get(&c, "threads")->v[0], "3") == 0, "DAVROS_THREADS");
     unsetenv("DAVROS_THREADS");
     unsetenv("DAVROS_KV_TYPE");
+    /* 2026-11-10: the documented DAVROS_NO_UPDATE_CHECK=1 was warned about and
+     * ignored here ("expected true or false"). */
+    setenv("DAVROS_NO_UPDATE_CHECK", "1", 1);
+    setenv("DAVROS_METRICS", "off", 1);
+    g_warnings = 0;
+    TEST_ASSERT_EQ(davros_config_apply_env(&c, count_warn), 2, "1 / off accepted for booleans");
+    TEST_ASSERT_EQ(g_warnings, 0, "no warning for 1 / off");
+    TEST_ASSERT(strcmp(davros_config_get(&c, "no-update-check")->v[0], "true") == 0, "1 -> true");
+    TEST_ASSERT(strcmp(davros_config_get(&c, "metrics")->v[0], "false") == 0, "off -> false");
+    setenv("DAVROS_METRICS", "maybe", 1);
+    unsetenv("DAVROS_NO_UPDATE_CHECK");
+    g_warnings = 0;
+    (void)davros_config_apply_env(&c, count_warn);
+    TEST_ASSERT_EQ(g_warnings, 1, "other words still warned");
+    unsetenv("DAVROS_METRICS");
     char p[512];
     setenv("DAVROS_CONFIG", "/x/y.toml", 1);
     TEST_ASSERT(davros_config_path(p, sizeof(p)) == 0 && strcmp(p, "/x/y.toml") == 0, "DAVROS_CONFIG wins");

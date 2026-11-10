@@ -418,6 +418,7 @@ int main(void) {
     g_phase_rc = 0;
     run_app();
     device_worker_stop_join(SH.device);
+    engine_shared_fini(&SH);
 
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path || !*path) path = "models/smollm2-q8_0.gguf";
@@ -452,6 +453,7 @@ int main(void) {
             TEST_ASSERT(SH.core != NULL, "batch core with 2 slots, 8-row steps, 64-token budget");
             if (SH.core) { g_phase_rc = 1; run_app(); }
             device_worker_stop_join(SH.device);
+            engine_shared_fini(&SH);
             batch_core_destroy(SH.core);
             prefix_cache_free(&pc);
         }

@@ -4,7 +4,13 @@ davros is a fork of Project Zero (v0.2.0+8) with five goals: the rename (done), 
 concurrency runtime, the serving features the fastest engines have, more model families plus
 GPU/NPU backends, and Linux, macOS, Windows, FreeBSD and Solnix (illumos) as platforms.
 
-This page sets the order of work. The detail is in four reports, all from 2026-11-08:
+The aim behind them (owner, 2026-11-10): a first-rank LLM engine that is useful on its own and
+shows what libxtc can do. So the order below favours, after correctness, the work that
+benchmarks fairly against vLLM and llama.cpp, and the features that use libxtc in ways users
+can see: the server survives a crash of its scheduler, a slow client cannot hurt the others,
+and the scheduler is tested under deterministic simulation.
+
+This page sets the order of work. The detail is in five reports:
 
 | Report | Covers |
 |---|---|
@@ -12,8 +18,9 @@ This page sets the order of work. The detail is in four reports, all from 2026-1
 | [docs/design/libxtc-architecture.md](design/libxtc-architecture.md) | davros's threads and locks today; which libxtc primitives apply; target supervision tree, messages, request lifecycle; build integration; phases P0–P6; open questions (§7) |
 | [docs/research/models-and-accelerators.md](research/models-and-accelerators.md) | model support verified from code and against llama.cpp; building blocks per model family; GPU/NPU APIs and how their completions reach an event loop; backend vtable; roadmap (§5) |
 | [docs/research/portability-audit.md](research/portability-audit.md) | every non-portable construct, per platform; libxtc coverage; SIMD matrix; build and CI plan; porting phases (§5) |
+| [docs/research/vllm-nano-vllm-scope.md](research/vllm-nano-vllm-scope.md) (2026-11-10) | nano-vllm's minimal throughput core and davros against it; vLLM's full scope today (incl. its Rust frontend); Must/Should/Could/Won't tiering; where libxtc lets davros do more (§4); benchmarks (§5); plan delta (§6), folded in below |
 
-## Done on this branch
+## Done
 
 | Commit | Change |
 |---|---|
@@ -21,6 +28,9 @@ This page sets the order of work. The detail is in four reports, all from 2026-1
 | `18e05b8` | ARM dotprod tier ignored `--simd scalar`; AVX/AVX-512 used without checking that the OS enabled them (XGETBV) |
 | `b088753` | Security: one request with a deeply nested `chat_template` crashed the server (stack overflow) |
 | `310bd71` | Non-async-signal-safe calls in the forked agent-command child; racy lazy init of the LUT tables |
+| `9bb2ec2` | libxtc P0: submodule, per-variant build, runtime settings |
+| `3bd65cd` | libxtc P1+P2: HTTP on fibers, supervised engine proc, device worker; `--client-timeout`, `--max-connections` |
+| (P3 commit) | libxtc P3: engine restart with HTTP up, fault containment, `--step-timeout`, `/ready`, stall watchdog |
 
 ## Order of work
 
@@ -47,6 +57,15 @@ reference.
    `__builtin_*` cleanup. (portability §5 Phase 0)
 5. Reentrancy: forward-pass scratch buffers are `static`; make them per-RunState. Prerequisite
    for two devices or two engines in one process. (models §1.12)
+6. Reject request fields davros knows but does not implement (`n` > 1, `logprobs`, `tools`,
+   `response_format.type = json_schema`, `logit_bias`, unknown `stream_options` keys) with 400
+   naming the field; unknown keys stay ignored. Today `json_schema` silently falls back to free
+   text. (scope §6 1.6; S)
+7. Deterministic seed: without a request `seed`, derive it from the request id instead of the
+   clock, and report the seed used. Prerequisite for simulation testing. (scope §6 1.7; S)
+
+Status 2026-11-10: items 1–4 are in progress on branches `s1-loader`, `s1-tokenizer`,
+`s1-jinja` and `s1-port0`.
 
 ### Stage 2 — libxtc in the server (design P0–P3)
 
@@ -56,23 +75,63 @@ reference.
    connection cap; one supervised `engine` proc that replaces `generation_mutex`, `GenQueue`,
    `CancelState` and the scheduler lock; the SIMD pool stays a pinned spin pool driven by a
    device thread.
-3. P3: supervision with defined restart semantics (fail in-flight jobs with a retryable status,
-   reset prefix caches, keep HTTP and the queue alive). No surveyed engine restarts its core;
-   davros would.
+3. P3 (**done 2026-11-10**): supervision with defined restart semantics (running jobs get a
+   retryable 503, queued jobs keep their place, prefix caches reset, HTTP stays up), fault
+   containment per connection, `/ready`, `--step-timeout` hang watchdog, stall watchdog. No
+   surveyed engine restarts its core; vLLM's contract is "restart the process".
+4. Serving metrics (scope §3.4): TTFT, inter-token latency, end-to-end, queue time as
+   histograms; running/waiting, KV use, prefix hits, step time, rows per step, rejections,
+   engine mailbox depth. (scope 2.7; S)
+5. Deterministic simulation of the engine (scope §4.4, 2.5): a simulation-safe fake device,
+   fake request procs, buggify sites in `engine.c`, end-of-run invariants (one terminal message
+   per admitted job, units back to 0, FIFO grants, no double free, deadlines honoured),
+   planted bugs each caught within 200 seeds, `make check-dst`. Lands before the Stage 3
+   scheduler rewrite (paged KV, preemption) it protects. (M)
+6. Injection points at the engine's decision sites (`engine.admit`, `engine.deliver`,
+   `engine.restart.quiesce`, `device.before_run`) for race tests without sleeps. (S)
+7. `GET /debug/procs` (loopback + API key): live procs, park reasons, mailbox depths, engine
+   stats; crash dump on abort. Then `--trace-requests`: one request's path through the procs.
+   (S each; the trace needs libxtc items U3–U5 below)
 
-### Stage 3 — Serving features (survey §8)
+### Stage 3 — Serving features (survey §8, scope §6)
 
-In this order, because each one unblocks fair benchmarks against llama.cpp and vLLM's CPU path:
+API compatibility comes first, because it is small and lets every later change be measured
+with the same client (`vllm bench serve`) against llama.cpp and vLLM's CPU backend. Then the
+three mechanisms nano-vllm shows carry throughput that davros lacks: paged KV with on-demand
+growth, a block prefix cache keyed by chained hashes, and preemption by recompute.
 
+0. Benchmark-client compatibility: `POST /v1/completions` (text or token ids, streamed or
+   not), `stream_options.include_usage`, `logprobs`/`top_logprobs`, `/tokenize` and
+   `/detokenize`. Done when `vllm bench serve` (`openai` and `openai-chat` backends) runs 200
+   requests against davros with 0 failures. (S)
+0b. `tools/bench_serve.sh` and a first result set against `llama-server` on the same GGUF on a
+   quiet metal host (AWS `melody`, scope §5.4), with the A/A noise floor recorded. (S)
 1. Batched forward for MoE, MLA, Qwen3, Qwen3.5 and Mamba (they run one request at a time).
-2. Batched GEMM kernels for every weight format and for prefill.
-3. A shared paged KV pool with refcounted prefix blocks and LRU eviction.
-4. `/v1/completions`, `logprobs`, `n`, `stream_options.include_usage`, tools, `json_schema`,
-   `/v1/embeddings`.
-5. Token-budget scheduler with admit-on-estimate and preempt-by-recompute (default stays
-   reserve-up-front).
-6. P1 items: tokenization off the step loop, precomputed grammar masks, n-gram speculative
-   decoding in the server, multi-LoRA, NUMA-aware engines, priorities, TTFT/ITL histograms.
+   Needs Stage 1.5. (L)
+2. Batched GEMM kernels for every weight format and for prefill. (L)
+3. a. Paged KV pool: fixed-size blocks, per-sequence block table, on-demand growth, attention
+   kernels reading through the table (dense, GQA, MLA, int8/int4 KV). Greedy text identical to
+   contiguous KV. (L)
+   b. Prefix cache over full blocks: chained hash (parent, tokens, LoRA id, salt), freed blocks
+   kept in LRU order and revived on a hit; replaces `PrefixCache` and the F32-only
+   `PromptStore`. (M)
+   c. Preemption by recompute when no block is free; the simulation invariant "every admitted
+   job finishes" holds with a pool sized for 3 of 8 jobs. (S)
+4. API: `n`, `tools`/`tool_choice` with parsers per family, `response_format.json_schema`,
+   `stop_token_ids`, `min_tokens`, `logit_bias`, `/v1/embeddings`, `priority`. (M each)
+5. Grammar engine: JSON schema, regex, choice, GBNF to token masks with a per-state cache
+   (XGrammar method), compiled on the blocking pool before admission. (M)
+6. Token-budget scheduler: `--max-batched-tokens`, `--max-seqs`, `--admission
+   reserve|estimate` (reserve stays the default), token-based 503 with `Retry-After`. (M)
+7. n-gram/suffix speculative decoding in the server, then a draft model. (M)
+8. Multi-LoRA per request, adapter id in the block hash. (M)
+9. NUMA: `--engines N`, one engine proc + device thread + pool per node, a router proc by
+   prefix hash; each engine restarts on its own. (M)
+10. Reasoning-content parsing for thinking models. (S)
+
+First ten, in order (scope §6): Stage 1.6; Stage 3.0; Stage 2.4 metrics; Stage 3.0b
+baseline; P3 (done); Stage 1.7 + Stage 2.5 simulation; 3.3a; 3.3b + 3.3c; 3.1 (in parallel
+with 3.3, different files); 3.5 then 3.4.
 
 ### Stage 4 — Platforms (portability §5)
 
@@ -87,7 +146,25 @@ the big-endian decision.
 CPU-first model families (Llama 3.x, Mixtral, Gemma 2/3, Phi-3/4, GPT-OSS, OLMo2, Granite,
 Command-R, embedding models), then the backend vtable (unit of work: a layer range for a batch of
 rows), then Vulkan, Metal, DeepSeek-V3/R1, CUDA/HIP, Intel NPU via OpenVINO (experimental, on
-floki), safetensors loading, vision rewritten.
+floki), safetensors loading, vision rewritten. Later (Could): `--isolate-engine`, the device
+worker in a child process, so a driver crash fails only one step (needs libxtc U2).
+
+### Requests to libxtc (scope §4.11)
+
+Small upstream changes that make the libxtc-facing work cleaner; file them alongside the work
+that needs them.
+
+| # | Request | Needed by |
+|---|---|---|
+| U1 | mailbox watermark and scheduling class in `xtc_child_spec_t` | engine as a supervised child |
+| U2 | child-to-parent messages for `xtc_xproc` | `--isolate-engine` |
+| U3 | trace identity for messages sent from non-libxtc threads | device-thread hops in traces |
+| U4 | public `xtc_tail` application event | step boundaries in the timeline |
+| U5 | keep `xtc_proc_opts_t.name` and expose it in proc info | named procs in `/debug/procs` |
+| U6 | NUMA topology to cpuset query | `--engines N` |
+| U7 | simulation seam for completions from foreign threads | device workers under simulation |
+| U8 | `xtc_batch_create` after the loop starts | revisit `xtc_batch` for GPU groups |
+| U9 | `xtc_fault_guard_install` keeps an existing signal stack, or can be undone | davros restores it by hand (mistakes 2026-11-10) |
 
 ## Points where the reports changed the brief
 

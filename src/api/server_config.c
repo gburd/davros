@@ -26,6 +26,7 @@ void server_config_init(ServerConfig *sc) {
     sc->queue_timeout_s = 120;
     sc->client_timeout_s = DAVROS_CLIENT_TIMEOUT_DEFAULT;
     sc->max_connections = DAVROS_MAX_CONNECTIONS_DEFAULT;
+    sc->step_timeout_s = DAVROS_STEP_TIMEOUT_DEFAULT;
     sc->parallel = 1;
     sc->parallel_batch = DAVROS_PARALLEL_BATCH_DEFAULT;
     sc->best_of_max = BEST_OF_MAX_DEFAULT;

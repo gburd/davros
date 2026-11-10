@@ -174,7 +174,17 @@ generating. `/metrics` reports `davros_generation_slots`, `_slots_busy`, `queue_
 `--max-connections` (default 256) are open at once and more wait until one closes. A connection
 whose client sends nothing, or reads nothing of a reply, for `--client-timeout` seconds (default
 30) is closed. On SIGINT/SIGTERM the server stops generating: running requests end with
-`finish_reason: cancelled` and the text so far, and queued ones get `503`. A server started with `--remote-layers` (Phase 28) shows a
+`finish_reason: cancelled` and the text so far, and queued ones get `503`.
+
+If the scheduler crashes, the server restarts it without dropping connections: requests that
+were generating get `503` with `Retry-After: 1` and an error of type `engine_restarted`
+(`"retryable": true`; streams get it as an SSE error event), queued requests keep their place,
+and `davros_engine_restarts_total` goes up. After five crashes in a minute the server exits
+with code 1. `GET /ready` answers `200` while generation requests are accepted and `503` while
+the scheduler restarts or the server shuts down; `GET /health` only says the process is up. A
+generation step that runs longer than `--step-timeout` seconds (default 300) means the device
+is hung: the server logs its process state and exits with code 70 for the service manager to
+restart it. A server started with `--remote-layers` (Phase 28) shows a
 `dist N nodes` tag in the header; hover it for each node's layer range. `--kv-offload <dir>` (Phase 31)
 shows a `KV on disk` tag.
 

@@ -67,6 +67,7 @@ static const DavrosCfgKey g_schema[] = {
     { "queue-timeout",   DAVROS_CFG_INT,    "server", "Seconds a queued request waits", NULL, 0, 86400, 0 },
     { "client-timeout",  DAVROS_CFG_INT,    "server", "Seconds a client may send or accept nothing", NULL, 1, DAVROS_CLIENT_TIMEOUT_MAX, 0 },
     { "max-connections", DAVROS_CFG_INT,    "server", "Client connections served at once", NULL, 1, DAVROS_MAX_CONNECTIONS_MAX, 0 },
+    { "step-timeout",    DAVROS_CFG_INT,    "server", "Seconds one generation step may run before the server exits (0 = never)", NULL, 0, DAVROS_STEP_TIMEOUT_MAX, 0 },
     { "parallel",        DAVROS_CFG_INT,    "server", "Chat requests served at once (1 = one at a time)", NULL, 1, DAVROS_PARALLEL_MAX, 0 },
     { "parallel-batch",  DAVROS_CFG_INT,    "server", "Tokens per batched forward pass with --parallel", NULL, 1, DAVROS_PARALLEL_BATCH_MAX, 0 },
     { "max-tokens-limit", DAVROS_CFG_INT,   "server", "Per-request max_tokens cap (0 = context)", NULL, 0, 16777216, 0 },
@@ -470,6 +471,19 @@ static void env_name(const char *key, char *out, size_t n) {
     out[o < n ? o : n - 1] = '\0';
 }
 
+/* Environment booleans also take the shell conventions 1/0, yes/no, on/off
+ * (DAVROS_NO_UPDATE_CHECK=1 is documented); the file and argv keep
+ * true/false. */
+static const char *env_bool(const char *v) {
+    static const char *const yes[] = { "1", "yes", "on", "TRUE", "True", "YES", "ON" };
+    static const char *const no[] = { "0", "no", "off", "FALSE", "False", "NO", "OFF" };
+    for (size_t i = 0; i < sizeof(yes) / sizeof(yes[0]); i++)
+        if (strcmp(v, yes[i]) == 0) return "true";
+    for (size_t i = 0; i < sizeof(no) / sizeof(no[0]); i++)
+        if (strcmp(v, no[i]) == 0) return "false";
+    return v;
+}
+
 int davros_config_apply_env(DavrosConfig *c, void (*warn)(const char *)) {
     int applied = 0;
     for (int i = 0; c && i < c->n; i++) {
@@ -477,6 +491,7 @@ int davros_config_apply_env(DavrosConfig *c, void (*warn)(const char *)) {
         env_name(c->entries[i].key->key, name, sizeof(name));
         const char *v = getenv(name);
         if (!v || !*v) continue;
+        if (c->entries[i].key->type == DAVROS_CFG_BOOL) v = env_bool(v);
         char err[256];
         if (davros_config_set(c, c->entries[i].key->key, v, err, sizeof(err)) == 0) {
             c->entries[i].src = DAVROS_SRC_ENV;

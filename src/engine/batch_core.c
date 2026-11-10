@@ -308,6 +308,31 @@ void batch_core_reset_caches(BatchCore *bc) {
     for (int i = 0; bc && i < bc->opt.n_slots; i++) prefix_cache_reset(bc->slots[i].pc);
 }
 
+void batch_core_reset(BatchCore *bc) {
+    if (!bc) return;
+    /* Pending jobs were never prepared; the staged one and the active ones
+     * hold sessions. A session ended here would snapshot into the prompt
+     * store, so drop the store link first: the caches are being discarded. */
+    if (bc->staged) {
+        bc->staged->g.pstore = NULL;
+        gen_session_end(&bc->staged->g);
+        bc->staged = NULL;
+    }
+    for (int i = 0; i < bc->opt.n_slots; i++) {
+        Slot *sl = &bc->slots[i];
+        if (sl->job) {
+            sl->job->g.pstore = NULL;
+            gen_session_end(&sl->job->g);
+            sl->job = NULL;
+        }
+        prefix_cache_reset(sl->pc);
+        sl->s->current_pos = 0;
+    }
+    bc->pend_head = bc->pend_tail = NULL;
+    bc->done_head = bc->done_tail = NULL;
+    bc->n_active = 0;
+}
+
 /* ── Lifetime ─────────────────────────────────────────────────────────── */
 
 static void free_all(BatchCore *bc) {

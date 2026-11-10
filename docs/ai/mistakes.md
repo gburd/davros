@@ -3,7 +3,36 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-09.
+> Last updated: 2026-11-10.
+
+### 2026-11-10 — libxtc's fault guard replaced the loop thread's signal stack; ASan aborted at thread exit
+- `xtc_fault_guard_install` points the calling thread at a libxtc thread-local 64 KiB buffer
+  with `sigaltstack`. When the app thread exited under ASan, ASan's thread teardown tried to
+  `munmap` "its" alternate stack, got EINVAL and aborted the process (exit 1 after a clean
+  drain). Seen only with the guard forced on in the ASan build (`e2e_engine_restart.sh`).
+- Fix: save the thread's signal stack before installing the guard, restore it after
+  `xtc_app_run` returns. Upstream note for libxtc: the guard could keep an existing stack that
+  is large enough, or offer an uninstall.
+- Prevention: anything that changes per-thread state (signal stack, mask) is undone by the
+  same code before the thread ends.
+
+### 2026-11-10 — The server leaked its prefix cache, prompt store and settings strings at exit
+- LSan, on a full server run under the debug build: `api_server_stop` never freed the prefix
+  cache and prompt store `api_server_start` created, nor `server_config`'s strdup'd strings
+  (`model_id`, `ui_title`). Pre-existing; found because the restart e2e ran a server under
+  ASan for the first time. Fix: `api_server_stop` frees all three.
+- Prevention: e2e scripts can run against the debug build (`make debug`, same `./davros`).
+
+### 2026-11-10 — A message being handled when the engine faulted leaked
+- `xtc_recv` hands the proc a heap message; a contained fault unwinds past the `xtc_free`.
+  Fix: the engine keeps the in-flight message in its persistent state, the next incarnation
+  frees it.
+
+### 2026-11-10 — The documented DAVROS_NO_UPDATE_CHECK=1 was rejected
+- `--help`, the update notice and WEBUI_GUIDE say `DAVROS_NO_UPDATE_CHECK=1`; the Phase 40
+  env overlay accepted only `true`/`false` for booleans and warned "ignored". The update
+  checker's own opt-out still worked (it reads the variable directly), so only the warning
+  showed. Fix: env booleans accept 1/0, yes/no, on/off.
 
 ### 2026-11-09 — Destroying the xtc_app on its own thread while xtc_app_shutdown still read it
 - `app_thread_main` called `xtc_app_destroy` right after `xtc_app_run` returned. Shutdown is

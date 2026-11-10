@@ -1,0 +1,350 @@
+/*
+ * tests/test_engine_restart.c — engine restart semantics (libxtc migration P3,
+ * docs/design/libxtc-architecture.md §3.3(h)), 2026-11-10.
+ *
+ * The engine proc runs under a supervisor (TRANSIENT, as in the server) with
+ * a fake exclusive runner on a real device worker, so no model is needed:
+ *   - killed while a job runs: that job comes back REJECTED 503 (retryable),
+ *     a queued job keeps its place and runs on the new engine, a new request
+ *     is served, the restart counter moves, and the requests follow the
+ *     restart (engine_wait_restart);
+ *   - a contained fault inside the engine (SIGSEGV raised at the libxtc
+ *     injection point "davros.engine.device_done"; the test installs the
+ *     fault guard itself) restarts it the same way;
+ *   - restart intensity: more crashes than the supervisor allows end the app
+ *     (xtc_app_run returns without anyone stopping it);
+ *   - a fault in one request proc unwinds only that proc; the engine and the
+ *     other procs keep running;
+ *   - hang watchdog: a device job longer than step_timeout_s calls on_hang
+ *     once (the server's default exits the process), and /ready's flag is set.
+ */
+#include "test_harness.h"
+#include "engine/engine.h"
+#include "runtime/xtc_rt.h"
+
+#include <xtc.h>
+#include <xtc_app.h>
+#include <xtc_inject.h>
+#include <xtc_orc.h>
+#include <xtc_proc.h>
+
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static EngineShared SH;
+static xtc_app_t *APP;
+
+typedef struct {
+    EngineJob job;          /* first: EngineJob* == TestJob* */
+    int       pieces;
+    int       stop_after;
+    int       done;         /* 1 DONE, 2 REJECTED */
+    int       started;
+} TestJob;
+
+static void sleep_ms(int ms) {
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+/* Device thread: stop_after pieces, 2 ms apart, early stop on cancel. */
+static void fake_exclusive(EngineJob *job, void *ud) {
+    (void)ud;
+    TestJob *t = (TestJob *)job;
+    job->stats.finish_reason = GEN_FINISH_LENGTH;
+    for (int i = 0; i < t->stop_after; i++) {
+        if (engine_job_piece(job, "x ")) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
+        job->stats.completion_tokens++;
+        sleep_ms(2);
+    }
+}
+
+static void tj_init(TestJob *t, const char *id, int pieces) {
+    memset(t, 0, sizeof(*t));
+    t->job.kind = ENGINE_JOB_EXCLUSIVE;
+    t->job.requester = xtc_self();
+    snprintf(t->job.public_id, sizeof(t->job.public_id), "%s", id);
+    gen_params_default(&t->job.gp);
+    t->stop_after = pieces;
+}
+
+/* Admits t and monitors the engine, like the server's request procs. */
+static xtc_pid_t admit(TestJob *t) {
+    xtc_pid_t eng = xtc_atomic_pid_load(&SH.pid);
+    uint64_t ref;
+    (void)xtc_monitor(eng, &ref);
+    EngineAdmitMsg m = { ENGINE_ADMIT, &t->job };
+    (void)xtc_send(eng, &m, sizeof(m));
+    return eng;
+}
+
+/* Handles one message for this driver; follows an engine restart like
+ * chat_completion does. */
+static void pump(xtc_pid_t *eng, int64_t timeout_ns) {
+    void *msg = NULL;
+    size_t sz = 0;
+    if (xtc_recv(&msg, &sz, timeout_ns) != XTC_OK) return;
+    xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+    if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) {
+        if (xtc_pid_eq(di.pid, *eng)) *eng = engine_wait_restart(&SH, *eng, 5LL * 1000000000LL);
+    } else if (sz >= sizeof(EngineJobMsg)) {
+        uint8_t kind = ((uint8_t *)msg)[0];
+        TestJob *t = (TestJob *)((EngineJobMsg *)msg)->job;
+        if (kind == ENGINE_STARTED) t->started = 1;
+        else if (kind == ENGINE_DONE) t->done = 1;
+        else if (kind == ENGINE_REJECTED) t->done = 2;
+    }
+    xtc_free(msg);
+}
+
+static void wait_all(xtc_pid_t *eng, TestJob **ts, int n, int64_t budget_ms) {
+    int64_t end = xtc_clock_mono() + budget_ms * 1000000LL;
+    for (;;) {
+        int all = 1;
+        for (int i = 0; i < n; i++) if (!ts[i]->done) all = 0;
+        if (all || xtc_clock_mono() > end) return;
+        pump(eng, 20LL * 1000000LL);
+    }
+}
+
+static void wait_started(xtc_pid_t *eng, TestJob *t) {
+    for (int i = 0; i < 200 && !t->started; i++) pump(eng, 10LL * 1000000LL);
+}
+
+/* ── Kill the engine mid-job ─────────────────────────────────────────── */
+
+typedef enum { CRASH_KILL, CRASH_FAULT } CrashHow;
+
+static void segv_at_point(const char *name, void *user) {
+    (void)name; (void)user;
+    xtc_inject_detach("davros.engine.device_done");   /* fire once */
+    raise(SIGSEGV);
+}
+
+static void restart_case(CrashHow how) {
+    TestJob a, b, c;
+    TestJob *all[3] = { &a, &b, &c };
+    int restarts0 = atomic_load(&SH.restarts);
+    SH.max_waiting = 4;
+
+    tj_init(&a, "running", 2000);      /* ~4 s: still running when the engine dies */
+    tj_init(&b, "queued", 3);
+    xtc_pid_t eng = admit(&a);
+    wait_started(&eng, &a);
+    TEST_ASSERT(a.started, "first job started");
+    (void)admit(&b);
+    for (int i = 0; i < 10; i++) pump(&eng, 5LL * 1000000LL);   /* b is queued */
+
+    xtc_pid_t old = eng;
+    if (how == CRASH_KILL) {
+        TEST_ASSERT(xtc_exit_pid(old, 99) == XTC_OK, "kill the engine");
+    } else {
+        /* The point fires on the next device completion; cancel the running
+         * job by id so the device finishes soon and the engine faults. */
+        TEST_ASSERT(xtc_inject_attach("davros.engine.device_done", segv_at_point, NULL) == XTC_OK,
+                    "attach the fault");
+        EngineCancelMsg m;
+        memset(&m, 0, sizeof(m));
+        m.kind = ENGINE_CANCEL;
+        snprintf(m.public_id, sizeof(m.public_id), "running");
+        (void)xtc_send(old, &m, sizeof(m));
+    }
+    wait_all(&eng, all, 2, 10000);
+    TEST_ASSERT(!xtc_pid_is_none(eng) && !xtc_pid_eq(eng, old), "a new engine took over");
+    TEST_ASSERT_EQ(atomic_load(&SH.restarts), restarts0 + 1, "restart counted once");
+    if (how == CRASH_KILL) {
+        TEST_ASSERT(a.done == 2 && a.job.reject_status == 503 &&
+                    strstr(a.job.reject_why, "retry") != NULL,
+                    "the running job is handed back as 503 retryable");
+    } else {
+        /* The cancel may finish it before the fault fires: either answer is
+         * a handed-back job, never a lost one. */
+        TEST_ASSERT(a.done == 1 || (a.done == 2 && a.job.reject_status == 503),
+                    "the running job is handed back (done or 503)");
+    }
+    TEST_ASSERT(b.done == 1 && b.job.stats.completion_tokens == 3,
+                "the queued job kept its place and ran on the new engine");
+
+    tj_init(&c, "after", 2);
+    (void)admit(&c);
+    wait_all(&eng, &all[2], 1, 5000);
+    TEST_ASSERT(c.done == 1 && c.job.stats.completion_tokens == 2, "a new request is served");
+    TEST_ASSERT(atomic_load(&SH.in_use) == 0 && atomic_load(&SH.waiting) == 0,
+                "engine idle afterwards");
+}
+
+/* ── Hang watchdog ───────────────────────────────────────────────────── */
+
+static atomic_int g_hangs;
+static atomic_llong g_hang_ns;
+static void count_hang(EngineShared *sh, int64_t ran_ns) {
+    (void)sh;
+    atomic_fetch_add(&g_hangs, 1);
+    atomic_store(&g_hang_ns, ran_ns);
+}
+
+static void hang_test(void) {
+    TestJob t;
+    SH.step_timeout_s = 1;
+    SH.on_hang = count_hang;
+    atomic_store(&g_hangs, 0);
+    tj_init(&t, "slow", 1100);          /* about 2.2 s on the device */
+    xtc_pid_t eng = admit(&t);
+    TestJob *one[1] = { &t };
+    wait_all(&eng, one, 1, 10000);
+    TEST_ASSERT(t.done == 1, "the slow job still finishes (the test hook does not exit)");
+    TEST_ASSERT_EQ(atomic_load(&g_hangs), 1, "on_hang called once");
+    long long ns = (long long)atomic_load(&g_hang_ns);
+    TEST_ASSERT(ns >= 1000000000LL && ns < 1600000000LL, "called about step_timeout_s after submit");
+    TEST_ASSERT(atomic_load(&SH.hung) == 1, "the engine reports itself hung (/ready answers 503)");
+    SH.step_timeout_s = 0;
+    SH.on_hang = NULL;
+    atomic_store(&SH.hung, 0);
+}
+
+static void kill_test(void) { restart_case(CRASH_KILL); }
+static void fault_test(void) { restart_case(CRASH_FAULT); }
+
+/* ── A fault in one request proc ─────────────────────────────────────── */
+
+static atomic_int g_bystander_ran;
+
+static void faulting_request(void *arg) {
+    (void)arg;
+    raise(SIGSEGV);                         /* contained: only this proc unwinds */
+}
+
+static void bystander(void *arg) {
+    (void)arg;
+    (void)xtc_proc_sleep(50LL * 1000000LL);
+    atomic_store(&g_bystander_ran, 1);
+}
+
+static void request_fault_test(void) {
+    xtc_pid_t fp, bp;
+    uint64_t ref;
+    atomic_store(&g_bystander_ran, 0);
+    TEST_ASSERT(xtc_proc_spawn(xtc_app_loop(APP), bystander, NULL, NULL, &bp) == XTC_OK, "bystander");
+    TEST_ASSERT(xtc_proc_spawn_monitor(xtc_app_loop(APP), faulting_request, NULL, NULL, &fp, &ref) == XTC_OK,
+                "faulting proc");
+    int down = 0, reason = 0;
+    for (int i = 0; i < 100 && !down; i++) {
+        void *msg = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&msg, &sz, 20LL * 1000000LL) != XTC_OK) continue;
+        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, fp)) {
+            down = 1;
+            reason = di.reason;
+        }
+        xtc_free(msg);
+    }
+    TEST_ASSERT(down && reason == SIGSEGV, "the faulting proc went DOWN with SIGSEGV");
+    for (int i = 0; i < 100 && !atomic_load(&g_bystander_ran); i++) xtc_proc_sleep(5LL * 1000000LL);
+    TEST_ASSERT(atomic_load(&g_bystander_ran), "another proc on the loop kept running");
+    TestJob t;
+    tj_init(&t, "still-serving", 2);
+    xtc_pid_t eng = admit(&t);
+    TestJob *one[1] = { &t };
+    wait_all(&eng, one, 1, 5000);
+    TEST_ASSERT(t.done == 1, "the engine still serves");
+}
+
+/* ── Harness ──────────────────────────────────────────────────────────── */
+
+static int g_phase;
+
+static void guard(void *arg) {
+    (void)arg;
+    (void)xtc_fault_guard_install();
+}
+
+static void driver(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 200 && xtc_pid_is_none(xtc_atomic_pid_load(&SH.pid)); i++)
+        xtc_proc_sleep(5LL * 1000000LL);
+    if (g_phase == 0) {
+        RUN_TEST(kill_test);
+        RUN_TEST(fault_test);
+        RUN_TEST(request_fault_test);
+        RUN_TEST(hang_test);
+        xtc_app_stop(APP);
+    } else {
+        /* Intensity: kill the engine until the supervisor gives up. */
+        for (int i = 0; i < 8; i++) {
+            xtc_pid_t p = xtc_atomic_pid_load(&SH.pid);
+            for (int k = 0; k < 200 && (xtc_pid_is_none(p)); k++) {
+                xtc_proc_sleep(2LL * 1000000LL);
+                p = xtc_atomic_pid_load(&SH.pid);
+            }
+            if (xtc_pid_is_none(p)) break;
+            (void)xtc_exit_pid(p, 99);
+            xtc_proc_sleep(20LL * 1000000LL);
+        }
+        /* The supervisor has exited; this driver is killed with it or
+         * returns here. Nothing stops the app explicitly. */
+    }
+}
+
+static int run_app(int max_restarts) {
+    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    xtc_sup_opts_t so = XTC_SUP_OPTS_DEFAULT;
+    ao.no_tuning_check = 1;
+    so.max_restarts = max_restarts;
+    so.period_ns = 60LL * 1000000000LL;
+    ao.sup = &so;
+    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    kids[0].name = "engine"; kids[0].fn = engine_main; kids[0].arg = &SH;
+    kids[0].policy = XTC_RESTART_TRANSIENT; kids[0].mailbox_cap = 65536;
+    kids[1].name = "driver"; kids[1].fn = driver; kids[1].arg = NULL;
+    kids[1].policy = XTC_RESTART_TEMPORARY;
+    TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
+    /* This test installs the guard even under ASan (the server does not:
+     * ASan needs SIGSEGV to report); it replaces ASan's handler here only. */
+    xtc_pid_t gp;
+    TEST_ASSERT(xtc_proc_spawn(xtc_app_loop(APP), guard, NULL, NULL, &gp) == XTC_OK, "guard");
+    TEST_ASSERT(xtc_app_start(APP, kids, 2) == XTC_OK, "start");
+    int rc = xtc_app_run(APP);
+    xtc_app_destroy(APP);
+    APP = NULL;
+    return rc;
+}
+
+static void setup(void) {
+    memset(&SH, 0, sizeof(SH));
+    SH.capacity = 1;
+    SH.queue_timeout_s = 120;
+    SH.run_exclusive = fake_exclusive;
+    SH.device = device_worker_start("test");
+}
+
+static void teardown(void) {
+    device_worker_stop_join(SH.device);
+    engine_shared_fini(&SH);
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("=== engine restart (libxtc P3) ===\n");
+    davros_rt_init();
+
+    setup();
+    g_phase = 0;
+    (void)run_app(5);
+    teardown();
+
+    setup();
+    g_phase = 1;
+    int64_t t0 = xtc_clock_mono();
+    (void)run_app(3);
+    int64_t ms = (xtc_clock_mono() - t0) / 1000000LL;
+    TEST_ASSERT(atomic_load(&SH.restarts) == 3, "exactly max_restarts restarts before giving up");
+    TEST_ASSERT(ms < 10000, "the app ended on its own once the limit was passed");
+    teardown();
+
+    davros_rt_shutdown();
+    TEST_SUMMARY();
+}

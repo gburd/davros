@@ -68,3 +68,6 @@ QUICK_SUMMARY 2.txt
 
 # Agent worktrees (local only)
 .claude/worktrees/
+
+# File-sync temporaries (unison)
+.unison.*

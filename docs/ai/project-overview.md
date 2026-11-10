@@ -113,10 +113,16 @@ see `docs/RELEASING.md`).
   (P1/P2, 2026-11-09) the server is one `xtc_app` on an app thread: a supervised `listener` proc
   spawns one request fiber per connection (`--max-connections`, `--client-timeout` read
   deadline), and a supervised `engine` proc owns admission and cancellation. Model compute runs
-  on one `device_worker` thread that reports back by `xtc_send`. Binds loopback-only by default.
+  on one `device_worker` thread that reports back by `xtc_send`. Since P3 (2026-11-10) a crash
+  of the engine or listener restarts it with HTTP up (running requests get a retryable 503,
+  queued ones keep their place), a fault in one request proc ends only that connection,
+  `GET /ready` reports engine state, and `--step-timeout` exits on a hung device job.
+  Binds loopback-only by default.
   Tests: `tests/test_api_server.c`, `test_cors.c`/`test_auth.c`/`test_metrics.c`/`test_openapi.c`,
-  `tests/test_engine.c` (queue/cancel/orphan; batched == sequential with a model) and
-  `tests/e2e_server_io.sh` (idle connections, read timeout, connection cap, drain on SIGTERM).
+  `tests/test_engine.c` (queue/cancel/orphan; batched == sequential with a model),
+  `tests/test_engine_restart.c` + `tests/e2e_engine_restart.sh` (restart, fault containment,
+  hang watchdog) and `tests/e2e_server_io.sh` (idle connections, read timeout, connection cap,
+  drain on SIGTERM).
 - **Parallel serving** (Phase 23 stage 2b, 2026-10-22; on libxtc since P2): `--parallel N` runs
   plain chat requests through `src/engine/batch_core.c` — N slots (RunState + prefix cache each),
   one `transformer_forward_multi_ex()` pass per step across all of them on the device thread,

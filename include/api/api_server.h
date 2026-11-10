@@ -18,7 +18,8 @@
  *   ctx.server_config = ...;             // optional, set before api_server_start
  *   api_server_start(port, &ctx);        // binds, starts the app on its thread
  *   // ... main thread blocks or runs REPL ...
- *   api_server_stop(&ctx);               // drains the app, joins its thread
+ *   api_server_stop(&ctx);               // drains the app, joins its thread,
+ *                                        // frees caches and server_config strings
  */
 
 #include "core/error.h"
@@ -72,9 +73,12 @@ typedef struct {
     int   server_fd;            /* listening socket fd, -1 when stopped */
     struct xtc_app *app;        /* the server's xtc_app (on app_thread) */
     pthread_t app_thread;
+    pthread_t owner_thread;     /* called api_server_start; woken if the app fails */
     int   app_thread_started;
     atomic_int running;         /* 1 = serving, 0 = stopped / stop requested */
-    atomic_int live_connections;
+    atomic_int live_connections; /* request procs alive (each decrements its own) */
+    atomic_int app_failed;      /* the app ended without api_server_stop (P3) */
+    atomic_llong loop_stalls;   /* fiber runs over the stall budget (a bug) */
 } ApiContext;
 
 /* Initialise an ApiContext with all inference state.

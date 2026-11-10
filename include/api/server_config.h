@@ -22,6 +22,11 @@
 #define DAVROS_CLIENT_TIMEOUT_MAX      86400
 #define DAVROS_MAX_CONNECTIONS_DEFAULT 256
 #define DAVROS_MAX_CONNECTIONS_MAX     65536
+/* --step-timeout: a device job (one batched step, or a whole exclusive
+ * request) running longer than this is treated as a hung kernel (P3). The
+ * default is the 300 s vLLM, SGLang and TensorRT-LLM use for the same check. */
+#define DAVROS_STEP_TIMEOUT_DEFAULT    300
+#define DAVROS_STEP_TIMEOUT_MAX        86400
 
 typedef struct {
     int   enabled;                          /* --cors */
@@ -72,6 +77,7 @@ typedef struct {
     int              queue_timeout_s; /* --queue-timeout: seconds a queued request waits */
     int              client_timeout_s; /* --client-timeout: seconds a client may stall a read or write */
     int              max_connections;  /* --max-connections: open client connections at once */
+    int              step_timeout_s;   /* --step-timeout: hung-device limit, 0 = off */
     int              parallel;        /* --parallel: chat requests served at once (1 = sequential) */
     int              parallel_batch;  /* --parallel-batch: rows per batched forward pass */
     int              best_of;     /* --best-of: default candidates per request (1 = off) */

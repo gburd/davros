@@ -13,6 +13,10 @@
 #include "engine/engine.h"
 
 #include <xtc_app.h>
+#include <xtc_dump.h>
+#include <xtc_inject.h>
+
+#include <unistd.h>
 
 #include <stddef.h>
 #include <stdio.h>
@@ -22,8 +26,12 @@
 /* An unsent backlog above this cancels the job: the client is not reading. */
 #define ENGINE_SLOW_CLIENT_BYTES (1u << 20)
 
-typedef struct {
+/* Lives in EngineShared.state, so it survives an engine restart. */
+typedef struct EngineState {
     EngineShared *sh;
+    int           incarnation;     /* engine_main runs so far */
+    int           recovering;      /* restarted; waiting for the device to go idle */
+    void         *cur_msg;         /* being handled; freed by the next incarnation if we die */
     EngineJob    *jobs;            /* every admitted job (queued, running, finishing) */
     EngineJob    *q_head, *q_tail; /* FIFO of queued jobs */
     int           n_waiting;
@@ -31,12 +39,20 @@ typedef struct {
     EngineJob    *exclusive;       /* granted exclusive job, NULL if none */
     EngineJob    *running_exclusive;
     int           device_busy;
+    int64_t       device_since;    /* xtc_clock_mono at submit (hang watchdog) */
+    int           hang_reported;
     uint64_t      device_tag;
     int           core_jobs;       /* batched jobs handed to the core, not done */
     EngineJob    *core_pending;    /* granted batched jobs not yet added to the core */
     int           n_undelivered;   /* finished jobs whose DONE/REJECTED is not delivered */
     int           shutdown;
 } Engine;
+
+/* A fault while the job list or queue is half-linked cannot be unwound: the
+ * next incarnation would walk a torn list. Inside these sections libxtc's
+ * fault guard aborts the process instead of containing the fault. */
+#define CRIT_BEGIN() xtc_proc_critical_enter()
+#define CRIT_END()   xtc_proc_critical_leave()
 
 /* ── Sending to requests ──────────────────────────────────────────────── */
 
@@ -90,12 +106,22 @@ int engine_job_cancelled(EngineJob *job) { return atomic_load(&job->cancel) != 0
 
 /* ── Job list and queue ───────────────────────────────────────────────── */
 
+static void list_push(Engine *e, EngineJob *job) {
+    CRIT_BEGIN();
+    job->next = e->jobs;
+    e->jobs = job;
+    CRIT_END();
+}
+
 static void list_remove(Engine *e, EngineJob *job) {
+    CRIT_BEGIN();
     for (EngineJob **pp = &e->jobs; *pp; pp = &(*pp)->next)
-        if (*pp == job) { *pp = job->next; job->next = NULL; return; }
+        if (*pp == job) { *pp = job->next; job->next = NULL; break; }
+    CRIT_END();
 }
 
 static void queue_remove(Engine *e, EngineJob *job) {
+    CRIT_BEGIN();
     EngineJob *prev = NULL;
     for (EngineJob *it = e->q_head; it; prev = it, it = it->qnext) {
         if (it != job) continue;
@@ -104,11 +130,23 @@ static void queue_remove(Engine *e, EngineJob *job) {
         job->qnext = NULL;
         job->queued = 0;
         e->n_waiting--;
-        return;
+        break;
     }
+    CRIT_END();
+}
+
+static void queue_push(Engine *e, EngineJob *job) {
+    CRIT_BEGIN();
+    job->queued = 1;
+    job->qnext = NULL;
+    if (e->q_tail) e->q_tail->qnext = job; else e->q_head = job;
+    e->q_tail = job;
+    e->n_waiting++;
+    CRIT_END();
 }
 
 static void publish(Engine *e) {
+    atomic_store(&e->sh->recovering, e->recovering);
     atomic_store(&e->sh->in_use, e->in_use);
     atomic_store(&e->sh->waiting, e->n_waiting);
     if (e->sh->core && !e->device_busy)
@@ -148,8 +186,7 @@ static int deliver(Engine *e, EngineJob *job) {
         if (rc == XTC_OK) { free(keep); free(keep_core); return 1; }
         job->ex_out = keep; job->ex_cap = kcap;
         job->core.out = keep_core; job->core.out_cap = kcc;
-        job->next = e->jobs;              /* not delivered: keep it */
-        e->jobs = job;
+        list_push(e, job);                /* not delivered: keep it */
     }
     if (rc == XTC_E_AGAIN || rc == XTC_E_NOMEM) return 0;
     /* fallthrough: the requester is gone */
@@ -196,14 +233,17 @@ static void start_job(Engine *e, EngineJob *job) {
     if (job->kind == ENGINE_JOB_EXCLUSIVE) {
         e->exclusive = job;
     } else {
+        CRIT_BEGIN();
         job->core.next = NULL;
         job->qnext = e->core_pending;            /* reuse qnext: not queued any more */
         e->core_pending = job;
+        CRIT_END();
     }
 }
 
 /* Grants units from the head of the queue, in order, while they fit. */
 static void grant(Engine *e) {
+    if (e->recovering) return;          /* the device still runs the old engine's work */
     int changed = 0;
     while (e->q_head && e->in_use + e->q_head->units <= e->sh->capacity) {
         EngineJob *job = e->q_head;
@@ -235,11 +275,13 @@ static void kick_device(Engine *e) {
         if (device_worker_submit(sh->device, device_run_exclusive, job, self, ++e->device_tag) == 0) {
             e->running_exclusive = job;
             e->device_busy = 1;
+            e->device_since = xtc_clock_mono();
         }
         return;
     }
     if (!sh->core) return;
     /* Granted batched jobs join the core in grant order (the list is LIFO). */
+    CRIT_BEGIN();
     EngineJob *rev = NULL;
     while (e->core_pending) {
         EngineJob *j = e->core_pending;
@@ -258,9 +300,12 @@ static void kick_device(Engine *e) {
         e->core_jobs++;
         j = nx;
     }
+    CRIT_END();
     if (!batch_core_busy(sh->core)) return;
-    if (device_worker_submit(sh->device, device_run_core, sh->core, self, ++e->device_tag) == 0)
+    if (device_worker_submit(sh->device, device_run_core, sh->core, self, ++e->device_tag) == 0) {
         e->device_busy = 1;
+        e->device_since = xtc_clock_mono();
+    }
 }
 
 static EngineJob *job_of_core(BatchCoreJob *cj) {
@@ -290,8 +335,13 @@ static void finish_job(Engine *e, EngineJob *job) {
     hand_back(e, job, ENGINE_DONE);
 }
 
+static void finish_recovery(Engine *e);
+
 static void on_device_done(Engine *e) {
     e->device_busy = 0;
+    e->device_since = 0;
+    XTC_INJECTION_POINT("davros.engine.device_done");   /* tests: fault here */
+    if (e->recovering) { finish_recovery(e); return; }
     if (e->running_exclusive) {
         EngineJob *job = e->running_exclusive;
         e->running_exclusive = NULL;
@@ -299,9 +349,12 @@ static void on_device_done(Engine *e) {
         finish_job(e, job);
     } else if (e->sh->core) {
         flush_core_pieces(e);
-        BatchCoreJob *cj;
-        while ((cj = batch_core_take_done(e->sh->core)) != NULL) {
-            e->core_jobs--;
+        for (;;) {
+            CRIT_BEGIN();
+            BatchCoreJob *cj = batch_core_take_done(e->sh->core);
+            if (cj) e->core_jobs--;
+            CRIT_END();
+            if (!cj) break;
             finish_job(e, job_of_core(cj));
         }
     }
@@ -326,25 +379,24 @@ static void on_admit(Engine *e, EngineJob *job) {
     job->gp.stats = &job->stats;
     job->units = job->kind == ENGINE_JOB_BATCHED && sh->core ? 1 : sh->capacity;
     if (job->kind == ENGINE_JOB_BATCHED && !sh->core) job->kind = ENGINE_JOB_EXCLUSIVE;
-    job->next = e->jobs;
-    e->jobs = job;
+    list_push(e, job);
     if (e->shutdown) { reject(e, job, 503, "Server is shutting down"); return; }
     uint64_t ref;
     (void)xtc_monitor(job->requester, &ref);   /* DOWN: the request proc died */
 
-    if (!e->q_head && e->in_use + job->units <= sh->capacity) { start_job(e, job); return; }
-    if (sh->max_waiting <= 0 || e->n_waiting >= sh->max_waiting) {
-        reject(e, job, 429, sh->max_waiting > 0 ? "Generation queue is full"
-                                               : "Another generation is already in flight");
+    if (!e->recovering && !e->q_head && e->in_use + job->units <= sh->capacity) {
+        start_job(e, job);
         return;
     }
-    job->queued = 1;
-    job->qnext = NULL;
+    if (sh->max_waiting <= 0 || e->n_waiting >= sh->max_waiting) {
+        if (e->recovering) reject(e, job, 503, "The engine is restarting; retry the request");
+        else reject(e, job, 429, sh->max_waiting > 0 ? "Generation queue is full"
+                                                    : "Another generation is already in flight");
+        return;
+    }
     job->deadline_ns = sh->queue_timeout_s > 0
                        ? xtc_clock_mono() + (int64_t)sh->queue_timeout_s * 1000000000LL : 0;
-    if (e->q_tail) e->q_tail->qnext = job; else e->q_head = job;
-    e->q_tail = job;
-    e->n_waiting++;
+    queue_push(e, job);
     report_positions(e);
 }
 
@@ -461,33 +513,168 @@ static void handle(Engine *e, void *msg, size_t sz) {
     }
 }
 
-void engine_main(void *arg) {
-    Engine e;
-    memset(&e, 0, sizeof(e));
-    e.sh = (EngineShared *)arg;
-    xtc_atomic_pid_store(&e.sh->pid, xtc_self());
-    publish(&e);
+/* ── Hang watchdog (P3) ───────────────────────────────────────────────── */
+
+/* A device job that never returns cannot be cancelled (it is a kernel or a
+ * driver call), so the only recovery is a new process: say why, dump the
+ * procs for the post-mortem, and exit so the service manager restarts us. */
+static void default_on_hang(EngineShared *sh, int64_t ran_ns) {
+    fprintf(stderr, "[engine] a device job has run %.0f s (--step-timeout %d): the device is hung; "
+            "exiting so the service manager can restart the server\n",
+            (double)ran_ns / 1e9, sh->step_timeout_s);
+    xtc_dump(STDERR_FILENO);
+    _exit(70);   /* EX_SOFTWARE; atexit handlers could block on the hung device */
+}
+
+static int64_t hang_deadline(const Engine *e) {
+    if (!e->device_busy || e->hang_reported || e->sh->step_timeout_s <= 0 || !e->device_since) return 0;
+    return e->device_since + (int64_t)e->sh->step_timeout_s * 1000000000LL;
+}
+
+static void check_hang(Engine *e) {
+    int64_t d = hang_deadline(e), now = xtc_clock_mono();
+    if (!d || now < d) return;
+    e->hang_reported = 1;
+    atomic_store(&e->sh->hung, 1);
+    if (e->sh->on_hang) e->sh->on_hang(e->sh, now - e->device_since);
+    else default_on_hang(e->sh, now - e->device_since);
+}
+
+/* ── Restart (P3) ─────────────────────────────────────────────────────── */
+
+/* The tables are walked only after a restart; a cycle or a runaway list means
+ * memory was corrupted, which no restart can repair. */
+static void check_tables(Engine *e) {
+    long n = 0;
+    for (EngineJob *j = e->jobs; j; j = j->next)
+        if (++n > (1L << 22)) { fprintf(stderr, "[engine] job list corrupt; aborting\n"); abort(); }
+    n = 0;
+    for (EngineJob *j = e->q_head; j; j = j->qnext)
+        if (++n > (1L << 22)) { fprintf(stderr, "[engine] queue corrupt; aborting\n"); abort(); }
+}
+
+/* A new incarnation found its predecessor's tables: take over the device,
+ * re-monitor every requester, cancel what was running, and wait for the
+ * device to go idle before touching any shared model state. */
+static void begin_recovery(Engine *e) {
+    EngineShared *sh = e->sh;
+    check_tables(e);
+    if (e->cur_msg) { xtc_free(e->cur_msg); e->cur_msg = NULL; }   /* the one we died handling */
+    atomic_fetch_add(&sh->restarts, 1);
+    device_worker_set_owner(sh->device, xtc_self());
+    int running = 0, queued = 0;
+    for (EngineJob *j = e->jobs; j; j = j->next) {
+        uint64_t ref;
+        (void)xtc_monitor(j->requester, &ref);   /* the old engine's monitors died with it */
+        if (j->started && !j->finishing) { atomic_store(&j->cancel, 1); running++; }
+        if (j->queued) queued++;
+    }
+    fprintf(stderr, "[engine] restarted (incarnation %d): %d running request%s failed, "
+            "%d queued kept\n", e->incarnation, running, running == 1 ? "" : "s", queued);
+    e->recovering = 1;
+    e->device_busy = 1;            /* nothing new goes to the device until it is idle */
+    if (!e->device_since) e->device_since = xtc_clock_mono();
+    if (device_worker_idle(sh->device)) finish_recovery(e);
+}
+
+/* The device is idle: nothing runs on the shared state any more. */
+static void finish_recovery(Engine *e) {
+    EngineShared *sh = e->sh;
+    e->recovering = 0;
+    e->device_busy = 0;
+    e->device_since = 0;
+    e->exclusive = e->running_exclusive = NULL;
+    CRIT_BEGIN();
+    e->core_pending = NULL;
+    e->core_jobs = 0;
+    batch_core_reset(sh->core);    /* ends every session, empties the slots */
+    CRIT_END();
+    /* Caches may hold a half-written prefix or snapshot. */
+    prefix_cache_reset(sh->slot0_cache);
+    prompt_store_clear(sh->pstore);
+    if (sh->slot0) sh->slot0->current_pos = 0;
+    e->in_use = 0;
+    for (EngineJob *j = e->jobs; j; ) {
+        EngineJob *nx = j->next;
+        if (j->started && !j->finishing) {
+            j->started = 0;
+            release_out(j);
+            reject(e, j, 503, "The engine restarted; retry the request");
+        }
+        j = nx;
+    }
+    grant(e);
+    report_positions(e);
+    publish(e);
+}
+
+void engine_shared_fini(EngineShared *sh) {
+    if (!sh) return;
+    free(sh->state);
+    sh->state = NULL;
+}
+
+xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_ns) {
+    int64_t end = xtc_clock_mono() + timeout_ns;
     for (;;) {
-        if (e.shutdown && !e.jobs && !e.device_busy) break;
-        retry_deliveries(&e);
-        kick_device(&e);
-        publish(&e);
-        int64_t d = next_deadline(&e), timeout = -1;
+        xtc_pid_t p = xtc_atomic_pid_load(&sh->pid);
+        if (!xtc_pid_is_none(p) && !xtc_pid_eq(p, old)) {
+            uint64_t ref;
+            if (xtc_monitor(p, &ref) == XTC_OK) return p;
+        }
+        if (atomic_load(&sh->shutdown) || xtc_clock_mono() >= end) return XTC_PID_NONE;
+        (void)xtc_proc_sleep(2LL * 1000 * 1000);
+    }
+}
+
+void engine_main(void *arg) {
+    EngineShared *sh = (EngineShared *)arg;
+    if (!sh->state) {
+        sh->state = (Engine *)calloc(1, sizeof(Engine));
+        if (!sh->state) { fprintf(stderr, "[engine] out of memory\n"); return; }
+        sh->state->sh = sh;
+    }
+    Engine *e = sh->state;
+    xtc_atomic_pid_store(&sh->pid, xtc_self());
+    if (e->incarnation++ > 0) begin_recovery(e);
+    publish(e);
+    for (;;) {
+        if (e->shutdown && !e->jobs && !e->device_busy) break;
+        retry_deliveries(e);
+        kick_device(e);
+        publish(e);
+        int64_t d = next_deadline(e), timeout = -1;
         if (d) {
             timeout = d - xtc_clock_mono();
             if (timeout < 0) timeout = 0;
         }
-        if (e.n_undelivered > 0 && (timeout < 0 || timeout > 2000000LL))
+        if (e->n_undelivered > 0 && (timeout < 0 || timeout > 2000000LL))
             timeout = 2000000LL;              /* a request's mailbox was full: retry soon */
+        /* Recovering: the device's DONE may have gone to the dead engine just
+         * before set_owner, so also poll for idle. */
+        if (e->recovering && (timeout < 0 || timeout > 5000000LL)) timeout = 5000000LL;
+        int64_t hd = hang_deadline(e);
+        if (hd) {
+            int64_t ht = hd - xtc_clock_mono();
+            if (ht < 0) ht = 0;
+            if (timeout < 0 || ht < timeout) timeout = ht;
+        }
         void *msg = NULL;
         size_t sz = 0;
         int rc = xtc_recv(&msg, &sz, timeout);
         if (rc == XTC_OK) {
-            handle(&e, msg, sz);
+            e->cur_msg = msg;
+            handle(e, msg, sz);
+            e->cur_msg = NULL;
             xtc_free(msg);
         }
-        if (d && xtc_clock_mono() >= d) expire_queue(&e);
+        if (e->recovering && device_worker_idle(sh->device)) finish_recovery(e);
+        check_hang(e);
+        if (d && xtc_clock_mono() >= d) expire_queue(e);
     }
-    xtc_atomic_pid_store(&e.sh->pid, XTC_PID_NONE);
-    publish(&e);
+    xtc_atomic_pid_store(&sh->pid, XTC_PID_NONE);
+    publish(e);
 }
+
+/* A killed or faulted engine never reaches the line above: its pid stays
+ * published until the successor stores its own. */
