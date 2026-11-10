@@ -359,6 +359,9 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
     hdr->alignment = alignment;
     if (header_end > (size_t)-1 - (alignment - 1)) return TN_ERR_INVALID_ARGS;
     size_t data_start = (header_end + alignment - 1) & ~(alignment - 1);
+    /* No tensors: no data region, and writers do not pad (llama.cpp's
+     * vocab-only GGUFs end right after the metadata). They were rejected. */
+    if (hdr->n_tensors == 0) data_start = header_end;
 
     if (data_start > mapped_size) return TN_ERR_INVALID_ARGS;
 

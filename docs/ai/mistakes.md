@@ -41,6 +41,9 @@
   named by the audit, already read `qs` bytes directly; their s390x failures came from host-order
   fp16/qh reads, which stay host-order because big-endian hosts are refused.) Test: bit-exact
   comparison with llama.cpp's `dequantize_row_*` for two random blocks per type.
+- Also: a GGUF with no tensors had to be padded to the alignment, or `data_start > mapped_size`
+  rejected it; llama.cpp writes no padding then, so all 19 `models/ggml-vocab-*.gguf` failed (the
+  old tokenizer probes used padded copies). With no tensors there is no data region now.
 - Prevention: on-disk formats are read with explicit little-endian helpers, never a host-order
   `memcpy`; a format key that changes layout (alignment) is read, not assumed; every read from a
   mapped file is preceded by a bounds check against the mapping end.

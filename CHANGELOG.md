@@ -46,6 +46,7 @@ section becomes the version's entry and is published as its release notes. Writi
 - Fix GGUF files whose `general.alignment` is not 32 loading with every tensor read from the wrong offset; the key is now honoured, and a value that is not a power of two is refused.
 - Refuse a big-endian GGUF file with a message saying how to convert it, and refuse to start on a big-endian host ("davros does not support big-endian hosts yet"), instead of failing with `bad magic` or producing wrong output.
 - Fix a GGUF file cut off inside a metadata value being read past its end; it is now rejected as malformed.
+- Fix tokenizer-only GGUF files (no tensors, such as llama.cpp's `models/ggml-vocab-*.gguf`) being rejected with "Failed to parse GGUF header" unless padded to 32 bytes.
 
 ### Security
 

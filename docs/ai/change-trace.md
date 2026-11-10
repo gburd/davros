@@ -9,7 +9,8 @@
   bytes (`gguf_magic_ok`, also `cli/main.c`'s format sniff); big-endian files ("FUGG" magic or a
   byte-swapped version) and big-endian hosts (`tn_big_endian_host_error`, checked first in
   `main()`) refused with a message; `general.alignment` honoured (`GGUFHeader.alignment`); scalar
-  metadata reads bounds-checked. `GGUF_MAGIC` replaced by `GGUF_DEFAULT_ALIGNMENT`.
+  metadata reads bounds-checked; a file with no tensors needs no padding (llama.cpp vocab
+  GGUFs: 0/19 → 19/19 parse). `GGUF_MAGIC` replaced by `GGUF_DEFAULT_ALIGNMENT`.
   New `tests/test_gguf_header.c`.
 - `core/gguf_quant.c`: IQ2_XXS grid indices read as bytes (no `aux8` view of `aux32`); new
   bit-exact test against llama.cpp's `dequantize_row_{iq2_xxs,iq3_xxs,iq1_s}`.

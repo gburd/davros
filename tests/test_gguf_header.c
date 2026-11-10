@@ -248,6 +248,26 @@ static void test_big_endian_host_refused(void) {
     free(buf);
 }
 
+/* A tokenizer-only GGUF (no tensors) ends right after its metadata, with no
+ * padding: llama.cpp's models/ggml-vocab-*.gguf are written this way. */
+static void test_no_tensors_unpadded(void) {
+    W w = {0};
+    w_bytes(&w, "GGUF", 4);
+    w_uint(&w, 3, 4);
+    w_uint(&w, 0, 8);
+    w_uint(&w, 1, 8);
+    w_key(&w, "general.architecture", GGUF_VAL_STRING); w_str(&w, "llama");
+    TEST_ASSERT(w.n % 32 != 0, "fixture is not 32-aligned");
+    uint8_t *buf = exact(w.b, w.n);
+    GGUFHeader *hdr = (GGUFHeader *)calloc(1, sizeof(*hdr));
+    TEST_ASSERT(gguf_read_header(hdr, buf, w.n) == TN_OK, "0-tensor unpadded file parses");
+    TEST_ASSERT(strcmp(hdr->arch, "llama") == 0 && hdr->data_region_size == 0, "metadata read, empty data");
+    gguf_header_free(hdr);
+    free(hdr);
+    free(buf);
+    free(w.b);
+}
+
 int main(void) {
     printf("=== GGUF header tests ===\n");
     if (tn_big_endian_host_error()) {
@@ -260,5 +280,6 @@ int main(void) {
     RUN_TEST(test_bad_alignment_refused);
     RUN_TEST(test_big_endian_file_refused);
     RUN_TEST(test_truncated_scalar);
+    RUN_TEST(test_no_tensors_unpadded);
     TEST_SUMMARY();
 }
