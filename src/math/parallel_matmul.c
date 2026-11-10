@@ -337,7 +337,7 @@ static void matmul_bf16_task(void *arg, int thread_id, int start, int end) {
         }
         for (; j < a->n; j++) {
             tn_u32 bits = (tn_u32)row[j] << 16;
-            float wval; __builtin_memcpy(&wval, &bits, sizeof(wval));
+            float wval; memcpy(&wval, &bits, sizeof(wval));
             val += wval * a->x[j];
         }
         a->out[i] = val;
@@ -382,7 +382,7 @@ static void matmul_bf16_task(void *arg, int thread_id, int start, int end) {
         float  val  = _mm_cvtss_f32(_mm_add_ss(sum2, _mm_movehl_ps(sum2, sum2)));
         for (; j < a->n; j++) {
             tn_u32 bits = (tn_u32)row[j] << 16;
-            float wval; __builtin_memcpy(&wval, &bits, sizeof(wval));
+            float wval; memcpy(&wval, &bits, sizeof(wval));
             val += wval * a->x[j];
         }
         a->out[i] = val;
@@ -394,7 +394,7 @@ static void matmul_bf16_task(void *arg, int thread_id, int start, int end) {
         float acc = 0.0f;
         for (int j = 0; j < a->n; j++) {
             tn_u32 bits = (tn_u32)row[j] << 16;
-            float wval; __builtin_memcpy(&wval, &bits, sizeof(wval));
+            float wval; memcpy(&wval, &bits, sizeof(wval));
             acc += wval * a->x[j];
         }
         a->out[i] = acc;
@@ -432,7 +432,7 @@ typedef struct {
 
 static inline float bf16_to_f32(tn_u16 h) {
     tn_u32 bits = (tn_u32)h << 16;
-    float f; __builtin_memcpy(&f, &bits, sizeof(f));
+    float f; memcpy(&f, &bits, sizeof(f));
     return f;
 }
 
@@ -617,6 +617,7 @@ static void matmul_i4_task(void *arg, int thread_id, int start, int end) {
             /* blk_start is always even (TN_CLS_QUANT_BLOCK=32), so
              * blk_start/2 lands exactly on a packed-byte boundary. */
             const tn_u8 *brow = row + blk_start / 2;
+            (void)bx; (void)brow; /* read only by the SIMD paths */
             int j = 0;
             float val;
 

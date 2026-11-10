@@ -43,24 +43,12 @@
 
 #if TN_HAS_AVX512
 
+#include "memory/aligned_alloc.h"
 #include <immintrin.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
-
-/* aligned_alloc needs C11 or _ISOC11_SOURCE; fall back to posix_memalign */
-#if !defined(_ISOC11_SOURCE) && defined(_POSIX_C_SOURCE) && (_POSIX_C_SOURCE >= 200112L)
-static void *tn_lut_aligned_alloc(size_t align, size_t size) {
-    void *ptr = NULL;
-    if (posix_memalign(&ptr, align, size) != 0) return NULL;
-    return ptr;
-}
-#else
-static void *tn_lut_aligned_alloc(size_t align, size_t size) {
-    return aligned_alloc(align, size);
-}
-#endif
 
 /* ──────────────────────────────────────────────────────────────────────────
  * Public API declarations
@@ -377,12 +365,11 @@ void lut_mm_avx512bw(const int8_t * restrict A, const int8_t * restrict P,
     int n_blocks = n_full / 32;
 
     /* Allocate workspace ONCE for all M rows */
-    int16_t *acc16_ws = (int16_t*)tn_lut_aligned_alloc(64,
-                            (size_t)n_full * sizeof(int16_t) + 64);
+    int16_t *acc16_ws = (int16_t*)tn_aligned_alloc(
+                            (size_t)n_full * sizeof(int16_t) + 64, TN_SIMD_ALIGN);
     int *flush_ws = (int*)malloc((size_t)(n_blocks + 1) * sizeof(int));
     if (!acc16_ws || !flush_ws) {
-        /* Fallback: allocate per-row (slow but correct) */
-        free(acc16_ws);
+        tn_aligned_free(acc16_ws);
         free(flush_ws);
         return;
     }
@@ -393,7 +380,7 @@ void lut_mm_avx512bw(const int8_t * restrict A, const int8_t * restrict P,
                     acc16_ws, flush_ws);
     }
 
-    free(acc16_ws);
+    tn_aligned_free(acc16_ws);
     free(flush_ws);
 }
 

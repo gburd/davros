@@ -81,15 +81,13 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
      * Linux: MADV_HUGEPAGE asks the kernel THP daemon to back this mapping
      *   with 2 MB pages when they become available.  No-op if THP is disabled
      *   (transparent — never fails the open).
-     * macOS: VM_FLAGS_SUPERPAGE_SIZE_2MB requires MAP_ALIGNED_SUPER at mmap
-     *   time; we use madvise(MADV_ZERO_WIRED_PAGES) as the nearest equivalent
-     *   to reduce wired page pressure (best-effort, safe to ignore on failure).
+     * macOS: no madvise hint for this (superpages need VM_FLAGS_SUPERPAGE_SIZE_2MB
+     *   at mmap time). 2026-11-10: MADV_ZERO_WIRED_PAGES was used here; it is a
+     *   private flag about zeroing wired pages on unmap, not huge pages.
      * Windows: Handled separately in the Win32 branch below.
      */
 #if defined(__linux__)
     madvise(data, file_size, MADV_HUGEPAGE);
-#elif defined(__APPLE__)
-    madvise(data, file_size, MADV_ZERO_WIRED_PAGES);
 #endif
 
     mf->data = data;

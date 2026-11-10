@@ -87,7 +87,7 @@ void ternary_matmul_packed_dotprod(float *out, const float *x, const tn_u8 *pack
 
             /* ARM prefetch */
             if (i + TN_PREFETCH_ROWS < d) {
-                __builtin_prefetch(packed_w + (size_t)(i + TN_PREFETCH_ROWS) * row_bytes, 0, 1);
+                TN_PREFETCH_T2(packed_w + (size_t)(i + TN_PREFETCH_ROWS) * row_bytes);
             }
 
             int32x4_t acc = vdupq_n_s32(0);
@@ -119,7 +119,7 @@ void ternary_matmul_packed_dotprod(float *out, const float *x, const tn_u8 *pack
             const tn_u8 *row = packed_w + (size_t)i * row_bytes;
 
             if (i + TN_PREFETCH_ROWS < d) {
-                __builtin_prefetch(packed_w + (size_t)(i + TN_PREFETCH_ROWS) * row_bytes, 0, 1);
+                TN_PREFETCH_T2(packed_w + (size_t)(i + TN_PREFETCH_ROWS) * row_bytes);
             }
 
             float total = 0.0f;

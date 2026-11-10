@@ -71,7 +71,7 @@ void ternary_matmul_packed_neon(float *out, const float *x, const tn_u8 *packed_
         const tn_u8 *row = packed_w + (size_t)i * row_bytes;
 
         if (i + TN_PREFETCH_ROWS < d) {
-            __builtin_prefetch(packed_w + (size_t)(i + TN_PREFETCH_ROWS) * row_bytes, 0, 1);
+            TN_PREFETCH_T2(packed_w + (size_t)(i + TN_PREFETCH_ROWS) * row_bytes);
         }
 
         if (group_size <= 0) {

@@ -5,6 +5,21 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — Thread-local that MinGW makes shared; private macOS madvise flag; mismatched aligned free
+- Found by the portability audit (§1.15, Phase 0.5/0.6/0.8).
+- `tokenizer_decode.c` chose `__declspec(thread)` when `TN_WIN32`. MinGW gcc ignores that
+  attribute (warning only), so the decode buffer would be one static shared by every thread: the
+  data race the thread-local was added to fix. Fix: `TN_THREAD_LOCAL` in `core/platform.h`
+  (`_Thread_local` under C11, `__declspec(thread)` only for MSVC, else `__thread`).
+- `mapped_file.c` called `madvise(MADV_ZERO_WIRED_PAGES)` on macOS as a "huge page equivalent".
+  It is a private XNU flag about zeroing wired pages when a mapping is torn down; it has nothing to
+  do with huge pages. Removed.
+- `ternary_matmul_lut_avx512bw.c` had its own `posix_memalign`/`aligned_alloc` wrapper freed with
+  `free()`; on Windows the matching free for an aligned allocation is `_aligned_free`. Fix:
+  `tn_aligned_alloc`/`tn_aligned_free`.
+- Prevention: platform keywords and allocators come from `core/platform.h` and
+  `memory/aligned_alloc.h`, never chosen per file.
+
 ### 2026-11-10 — GGUF reader: host-order fields, fixed 32-byte alignment, unchecked scalar reads
 - Found by the portability audit (`docs/research/portability-audit.md` §1.13, §1.14, Phase 0.3/0.4).
 - `gguf_reader.c` read every header field with a host-order `memcpy` and compared the magic as a

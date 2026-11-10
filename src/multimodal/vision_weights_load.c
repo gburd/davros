@@ -1,4 +1,5 @@
 #include "multimodal/vision_weights_load.h"
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -224,7 +225,7 @@ void vision_model_print_info(const VisionModel *vm) {
                vm->cfg.n_heads, vm->cfg.num_patches);
         printf("  Patch dim: %d  (patch_size=%d px)\n",
                vm->cfg.patch_dim,
-               (int)(0.5f + __builtin_sqrtf((float)(vm->cfg.patch_dim / 3))));
+               (int)(0.5f + sqrtf((float)(vm->cfg.patch_dim / 3))));
     } else {
         printf("  Encoder: not loaded\n");
     }

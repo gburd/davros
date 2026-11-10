@@ -168,9 +168,10 @@ const char *tn_simd_init(void) {
     /* force_vnni is the default; listed for clarity */
     /* int force_vnni = force && strcmp(force, "vnni") == 0; */
     /* Unused when the build has no SIMD tiers (e.g. CMake without -m flags). */
-    (void)force_avx2; (void)force_avx512f; (void)force_vnni256;
+    (void)force_scalar; (void)force_avx2; (void)force_avx512f; (void)force_vnni256;
 
     const TnCpuFeatures *cpu = tn_cpu_features_detect();
+    (void)cpu;
 
     /* ── Utility ops: best float SIMD available ── */
 #if TN_HAS_AVX512
