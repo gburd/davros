@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — attention.key_length was honoured for qwen3 only
+- The generic path takes `head_dim = dim / n_heads` (`config_head_dim`). The 2026-10-19 fix
+  routed `qwen3` files with another `key_length` to the independent-head-width attention, but
+  `llama` files such as Mistral-Nemo (dim 5120, 32 heads, key_length 128) still ran with 160.
+  `value_length` and `rope.dimension_count` were never compared with it.
+- Fix: `moe_config_from_gguf()` applies the `key_length` routing to every generic-path arch
+  (`llama`, `qwen2`, `qwen3`, `bitnet*`); `qwen3moe_attention.c` skips QK-norm when the file has
+  none; value width, rotary dimension, Q/K/V biases or attn_sub_norm that the wide-head path
+  cannot run are refused. Test: `test_key_length_head_matches_reference` (scalar reference
+  forward, 3 positions) and `test_head_mismatches_refused` in `tests/test_gguf_loader_checks.c`.
+- Prevention: per-arch special cases for a generic GGUF key are a smell; read it for every arch
+  and refuse what the kernels cannot do.
+
 ### 2026-11-10 — MoE expert weights of most types were read as raw F32
 - `dequant_expert_weight()` (`moe_ffn.c`) had cases for Q2_K..Q6_K, Q5_0/1, Q8_0 and IQ4_NL;
   its `default:` copied the raw bytes as floats. F16, BF16, Q4_0, Q4_1, Q8_1, Q8_K and IQ* except

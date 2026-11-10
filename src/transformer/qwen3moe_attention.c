@@ -93,12 +93,13 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
         lora_apply(v_buf, s->xb, lora_mod(s->active_lora->v, layer), dim, kv_width, tp);
     }
 
-    /* Step 3: per-head QK-norm, before RoPE */
-    for (int h = 0; h < n_heads; h++) {
+    /* Step 3: per-head QK-norm, before RoPE (absent in dense files whose
+     * only reason for this path is key_length != dim/n_heads) */
+    for (int h = 0; w->qwen3moe_attn_q_norm[layer] && h < n_heads; h++) {
         float *qh = q_buf + (size_t)h * head_dim;
         tn_rmsnorm(qh, qh, w->qwen3moe_attn_q_norm[layer], head_dim, cfg->rms_norm_eps);
     }
-    for (int kh = 0; kh < n_kv_h; kh++) {
+    for (int kh = 0; w->qwen3moe_attn_k_norm[layer] && kh < n_kv_h; kh++) {
         float *khp = k_buf + (size_t)kh * head_dim;
         tn_rmsnorm(khp, khp, w->qwen3moe_attn_k_norm[layer], head_dim, cfg->rms_norm_eps);
     }
@@ -288,11 +289,11 @@ TernaryError qwen3moe_attention_forward_batch(RunState *s, SpecBatchScratch *sb,
         float *k_k = k_buf_all + (size_t)k * kv_width;
 
         /* Step 3: per-head QK-norm, before RoPE */
-        for (int h = 0; h < n_heads; h++) {
+        for (int h = 0; w->qwen3moe_attn_q_norm[layer] && h < n_heads; h++) {
             float *qh = q_k + (size_t)h * head_dim;
             tn_rmsnorm(qh, qh, w->qwen3moe_attn_q_norm[layer], head_dim, cfg->rms_norm_eps);
         }
-        for (int kh = 0; kh < n_kv_h; kh++) {
+        for (int kh = 0; w->qwen3moe_attn_k_norm[layer] && kh < n_kv_h; kh++) {
             float *khp = k_k + (size_t)kh * head_dim;
             tn_rmsnorm(khp, khp, w->qwen3moe_attn_k_norm[layer], head_dim, cfg->rms_norm_eps);
         }

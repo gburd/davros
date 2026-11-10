@@ -271,6 +271,12 @@ static const struct { const char *prefix; const char *why; } k_refused_archs[] =
     { NULL, NULL }
 };
 
+/* Architectures loaded by the generic dense path of weights_from_gguf(). */
+static int arch_uses_generic_loader(const char *arch) {
+    return strcmp(arch, "llama") == 0 || strcmp(arch, "qwen2") == 0 ||
+           strcmp(arch, "qwen3") == 0 || strncmp(arch, "bitnet", 6) == 0;
+}
+
 static int arch_supported(const char *arch) {
     for (int i = 0; k_supported_archs[i]; i++) {
         const char *a = k_supported_archs[i];
@@ -545,15 +551,36 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
         return TN_OK;
     }
 
-    /* Dense Qwen3 whose head width is not dim/n_heads (e.g. Qwen3-0.6B:
-     * key_length 128, 1024/16 = 64). The generic path derives head_dim from
-     * dim/n_heads, so these run on the independent-head_dim attention of the
-     * Qwen3-MoE path (QK-norm, q_rows-wide wq/wo) with a dense FFN.
-     * 2026-10-19: previously silent garbage. */
-    if (strcmp(hdr->arch, "qwen3") == 0) {
-        uint32_t kl    = gguf_meta_u32(hdr, "qwen3.attention.key_length", 0);
-        uint32_t emb   = gguf_meta_u32(hdr, "qwen3.embedding_length", 0);
-        uint32_t heads = gguf_meta_u32(hdr, "qwen3.attention.head_count", 0);
+    /* Generic-path architectures whose head width is not dim/n_heads (e.g.
+     * Qwen3-0.6B: key_length 128, 1024/16 = 64; Mistral-Nemo: 128 vs
+     * 5120/32 = 160). attention.c derives head_dim from dim/n_heads, so these
+     * run on the independent-head_dim attention of the Qwen3-MoE path
+     * (q_rows-wide wq/wo, own KV cache; QK-norm only when the file has it)
+     * with a dense FFN. 2026-10-19: qwen3 only, before that silent garbage;
+     * 2026-11-10: every generic-path arch, and head widths the attention
+     * cannot run are refused. */
+    if (arch_uses_generic_loader(hdr->arch)) {
+        char k[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+        uint32_t emb   = gguf_meta_u32(hdr, MK("embedding_length"), 0);
+        uint32_t heads = gguf_meta_u32(hdr, MK("attention.head_count"), 0);
+        uint32_t kl    = gguf_meta_u32(hdr, MK("attention.key_length"), 0);
+        uint32_t vl    = gguf_meta_u32(hdr, MK("attention.value_length"), 0);
+        uint32_t rd    = gguf_meta_u32(hdr, MK("rope.dimension_count"), 0);
+#undef MK
+        uint32_t head  = kl ? kl : (heads ? emb / heads : 0);
+        if (vl && vl != head) {
+            fprintf(stderr, "[gguf_loader] %s: attention.value_length %u differs from the key "
+                            "head width %u; separate K and V head widths are not supported\n",
+                    hdr->arch, vl, head);
+            return TN_ERR_UNSUPPORTED;
+        }
+        if (rd && rd != head) {
+            fprintf(stderr, "[gguf_loader] %s: rope.dimension_count %u differs from the head "
+                            "width %u; partial rotary embedding is not supported for this "
+                            "architecture\n", hdr->arch, rd, head);
+            return TN_ERR_UNSUPPORTED;
+        }
         if (kl > 0 && heads > 0 && kl != emb / heads) {
             mc->attn_head_dim = (int)kl;
             mc->has_qk_norm   = 1;
@@ -1782,6 +1809,13 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         if (gguf_find_tensor(hdr, name_buf)) {
             w->rms_ffn_sub_norm[l] = norm_to_f32(hdr, name_buf, (size_t)hidden_dim, store);
             if (!w->rms_ffn_sub_norm[l]) return TN_ERR_INVALID_WEIGHTS;
+        }
+        /* The independent-head-width attention applies neither Q/K/V biases
+         * nor the attention sub-norm. */
+        if (wide_heads && (w->bq[l] || w->bk[l] || w->bv[l] || w->rms_attn_sub_norm[l])) {
+            fprintf(stderr, "[gguf_loader] %s: Q/K/V biases or attn_sub_norm with a head width "
+                            "(%d) other than dim/n_heads are not supported\n", hdr->arch, head_dim);
+            return TN_ERR_UNSUPPORTED;
         }
 
 #undef LOAD_PROJ

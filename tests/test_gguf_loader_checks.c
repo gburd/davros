@@ -10,6 +10,9 @@
 #include "core/moe_weights.h"
 #include "core/weights.h"
 #include "math/simd_dispatch.h"
+#include "core/run_state.h"
+#include "transformer/forward.h"
+#include <math.h>
 #include "test_harness.h"
 
 #include <stdint.h>
@@ -255,6 +258,146 @@ static void test_deepseek2_split_layout_refused(void) {
     free(h);
 }
 
+/* ── head width from attention.key_length ────────────────────────────── */
+
+static const float *tdata(GGUFHeader *h, const char *name) { return (const float *)find_mut(h, name)->data; }
+
+static void ref_rmsnorm(float *o, const float *x, const float *w, int n) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    ss = 1.0f / sqrtf(ss / (float)n + 1e-5f);
+    for (int i = 0; i < n; i++) o[i] = x[i] * ss * w[i];
+}
+
+static void ref_matvec(float *o, const float *x, const float *w, int n, int d) {
+    for (int r = 0; r < d; r++) {
+        float acc = 0.0f;
+        for (int i = 0; i < n; i++) acc += w[(size_t)r * n + i] * x[i];
+        o[r] = acc;
+    }
+}
+
+static float bf16_trunc(float f) {
+    uint32_t u; memcpy(&u, &f, 4); u &= 0xFFFF0000u; memcpy(&f, &u, 4); return f;
+}
+
+/* Scalar llama forward (NORM rope, theta 10000, no output.weight -> tied
+ * BF16 head) for a 1-layer model with head width hd; returns logits of the
+ * last of n_pos tokens 1, 2, ... */
+static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
+    enum { MAXP = 4 };
+    const int qw = H * hd, kw = KVH * hd;
+    float kc[MAXP][KVH * 16], vc[MAXP][KVH * 16];
+    float x[D], xb[D], q[H * 16], o[H * 16], ffa[FF], ffb[FF], tmp[D];
+    for (int pos = 0; pos < n_pos; pos++) {
+        int tok = pos + 1;
+        for (int i = 0; i < D; i++) x[i] = bf16_trunc(tdata(h, "token_embd.weight")[tok * D + i]);
+        ref_rmsnorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), D);
+        ref_matvec(q, xb, tdata(h, "blk.0.attn_q.weight"), D, qw);
+        ref_matvec(kc[pos], xb, tdata(h, "blk.0.attn_k.weight"), D, kw);
+        ref_matvec(vc[pos], xb, tdata(h, "blk.0.attn_v.weight"), D, kw);
+        for (int hh = 0; hh < H + KVH; hh++) {     /* NORM rope: adjacent pairs */
+            float *v = hh < H ? q + hh * hd : kc[pos] + (hh - H) * hd;
+            for (int i = 0; i < hd / 2; i++) {
+                float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)hd);
+                float c = cosf(th), sn = sinf(th), a = v[2 * i], b = v[2 * i + 1];
+                v[2 * i] = a * c - b * sn;
+                v[2 * i + 1] = a * sn + b * c;
+            }
+        }
+        for (int hh = 0; hh < H; hh++) {
+            int kh = hh / (H / KVH);
+            float att[MAXP], mx = -1e30f, sum = 0.0f;
+            for (int t = 0; t <= pos; t++) {
+                float sc = 0.0f;
+                for (int i = 0; i < hd; i++) sc += q[hh * hd + i] * kc[t][kh * hd + i];
+                att[t] = sc / sqrtf((float)hd);
+                if (att[t] > mx) mx = att[t];
+            }
+            for (int t = 0; t <= pos; t++) { att[t] = expf(att[t] - mx); sum += att[t]; }
+            for (int i = 0; i < hd; i++) {
+                float acc = 0.0f;
+                for (int t = 0; t <= pos; t++) acc += att[t] / sum * vc[t][kh * hd + i];
+                o[hh * hd + i] = acc;
+            }
+        }
+        ref_matvec(tmp, o, tdata(h, "blk.0.attn_output.weight"), qw, D);
+        for (int i = 0; i < D; i++) x[i] += tmp[i];
+        ref_rmsnorm(xb, x, tdata(h, "blk.0.ffn_norm.weight"), D);
+        ref_matvec(ffa, xb, tdata(h, "blk.0.ffn_gate.weight"), D, FF);
+        ref_matvec(ffb, xb, tdata(h, "blk.0.ffn_up.weight"), D, FF);
+        for (int i = 0; i < FF; i++) ffa[i] = ffa[i] / (1.0f + expf(-ffa[i])) * ffb[i];
+        ref_matvec(tmp, ffa, tdata(h, "blk.0.ffn_down.weight"), FF, D);
+        for (int i = 0; i < D; i++) x[i] += tmp[i];
+    }
+    ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), D);
+    for (int v = 0; v < V; v++) {
+        float acc = 0.0f;
+        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+        logits[v] = acc;
+    }
+}
+
+/* Loads the fixture, runs n_pos tokens, compares the last logits with the
+ * scalar reference. */
+static float forward_vs_ref(GGUFHeader *h, int hd, int n_pos, int *ran) {
+    Loaded L;
+    RunState s;
+    float ref[V], maxd = 0.0f;
+    *ran = 0;
+    if (load(h, &L) != TN_OK) { unload(&L, h); return INFINITY; }
+    L.cfg.seq_len = 8;
+    if (run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, L.mc.has_qk_norm) == TN_OK) {
+        if (qwen3moe_run_state_alloc(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
+            float *lg = NULL;
+            for (int pos = 0; pos < n_pos; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            ref_forward(h, hd, n_pos, ref);
+            for (int v = 0; lg && v < V; v++) {
+                float d = fabsf(lg[v] - ref[v]);
+                if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+            }
+            *ran = lg != NULL;
+            qwen3moe_run_state_free(&s, &L.cfg);
+        }
+        run_state_free(&s);
+    }
+    unload(&L, h);
+    return maxd;
+}
+
+static void test_default_head_matches_reference(void) {
+    int ran;
+    float d = forward_vs_ref(build_llama("llama", 0), D / H, 3, &ran);
+    TEST_ASSERT(ran && d < 1e-4f, "dim/n_heads llama matches the scalar reference");
+}
+
+static void test_key_length_head_matches_reference(void) {
+    /* Mistral-Nemo shape in miniature: head width 8, dim/n_heads 4. */
+    int ran;
+    float d = forward_vs_ref(build_llama("llama", 8), 8, 3, &ran);
+    TEST_ASSERT(ran && d < 1e-4f, "key_length head width (8 != 8/2) matches the scalar reference");
+}
+
+static void test_head_mismatches_refused(void) {
+    GGUFHeader *h = build_llama("llama", 8);
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strcmp(h->meta[i].key, "llama.attention.value_length") == 0) { h->meta[i].val.u32 = 4; }
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "value_length != key_length refused");
+    unload(&L, h);
+
+    h = build_llama("llama", 8);
+    meta_arch_u32(h, "rope.dimension_count", 4);
+    TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "partial rotary (rope dims 4 of 8) refused");
+    unload(&L, h);
+
+    h = build_llama("qwen2", 8);
+    tensor_f32(h, "blk.0.attn_q.bias", (uint64_t)H * 8, 0);
+    TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "Q bias with a key_length head width refused");
+    unload(&L, h);
+}
+
 int main(void) {
     tn_simd_init();
     RUN_TEST(test_llama_fixture_loads);
@@ -268,5 +411,8 @@ int main(void) {
     RUN_TEST(test_unknown_arch_refused);
     RUN_TEST(test_llama_with_experts_refused);
     RUN_TEST(test_deepseek2_split_layout_refused);
+    RUN_TEST(test_default_head_matches_reference);
+    RUN_TEST(test_key_length_head_matches_reference);
+    RUN_TEST(test_head_mismatches_refused);
     TEST_SUMMARY();
 }

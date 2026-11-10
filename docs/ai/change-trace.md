@@ -17,6 +17,9 @@
   first in `config_from_gguf()`; returns `TN_ERR_UNSUPPORTED`.
 - MoE expert dequant: `gguf_dequant()` type dispatch (`core/gguf_quant.c`) used by
   `dequant_expert_weight()`; expert stacks of a type without a size are refused at load.
+- Head width: `moe_config_from_gguf()` reads `key_length`/`value_length`/`rope.dimension_count`
+  for every generic-path arch (`arch_uses_generic_loader()`); wide heads use the qwen3moe
+  attention (QK-norm now optional there).
 
 ### 2026-11-09 — libxtc P1/P2: server on fibers, engine proc, device worker
 - New: `api/conn_io.{h,c}` (fiber-aware read/write with deadlines), `engine/engine.{h,c}`
