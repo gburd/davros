@@ -14,6 +14,64 @@
 #include <stdio.h>
 #include <math.h>
 
+/* ── Consumed-tensor tracking (2026-11-10) ─────────────────────────────────
+ * Every tensor lookup in this file goes through loader_find_tensor(), which
+ * marks the tensor as used while weights_from_gguf() runs; afterwards the
+ * tensors nobody looked up are reported. shortcut: file-static state, so two
+ * loads must not run concurrently (they run one after the other today:
+ * primary, then draft / PRM model); move it into a load context if that
+ * changes. */
+static unsigned char   *g_used;
+static const GGUFHeader *g_used_hdr;
+
+static const GGUFTensor *loader_find_tensor(const GGUFHeader *hdr, const char *name) {
+    const GGUFTensor *t = gguf_find_tensor(hdr, name);
+    if (t && g_used && hdr == g_used_hdr) g_used[t - hdr->tensors] = 1;
+    return t;
+}
+#define gguf_find_tensor(hdr, name) loader_find_tensor((hdr), (name))
+
+static uint64_t tensor_elems(const GGUFTensor *t) {
+    uint64_t n = 1;
+    for (uint32_t i = 0; i < t->n_dims; i++) n *= t->dims[i];
+    return n;
+}
+
+static int tensor_has_data(const GGUFTensor *t) {
+    if (t->data) return 1;
+    fprintf(stderr, "[gguf_loader] tensor '%s' has no data in the file (truncated?)\n", t->name);
+    return 0;
+}
+
+/* Shape check: ne0 is the innermost (input) dimension, ne1 the row count
+ * (0 for a 1-D tensor). Dimensions past n_dims count as 1, as in ggml. */
+static int tensor_shape_ok(const GGUFTensor *t, uint64_t ne0, uint64_t ne1) {
+    if (!tensor_has_data(t)) return 0;
+    const uint64_t want[4] = { ne0, ne1 ? ne1 : 1, 1, 1 };
+    int ok = 1;
+    for (int i = 0; i < 4; i++)
+        if ((i < (int)t->n_dims ? t->dims[i] : 1) != want[i]) ok = 0;
+    if (!ok) {
+        fprintf(stderr, "[gguf_loader] tensor '%s' has shape [", t->name);
+        for (uint32_t i = 0; i < t->n_dims; i++)
+            fprintf(stderr, "%s%llu", i ? ", " : "", (unsigned long long)t->dims[i]);
+        if (ne1) fprintf(stderr, "], expected [%llu, %llu]\n",
+                         (unsigned long long)ne0, (unsigned long long)ne1);
+        else     fprintf(stderr, "], expected [%llu]\n", (unsigned long long)ne0);
+    }
+    return ok;
+}
+
+/* Element-count check for tensors whose dimension split varies between
+ * converters (norm vectors, conv kernels, stacked experts). */
+static int tensor_elems_ok(const GGUFTensor *t, size_t n_elems) {
+    if (!tensor_has_data(t)) return 0;
+    if (tensor_elems(t) == (uint64_t)n_elems) return 1;
+    fprintf(stderr, "[gguf_loader] tensor '%s' has %llu elements, expected %zu\n",
+            t->name, (unsigned long long)tensor_elems(t), n_elems);
+    return 0;
+}
+
 /* Round-to-nearest-even float32 -> bf16 (truncate the low 16 mantissa bits
  * after rounding, not a plain truncation — avoids a small but real one-sided
  * bias across the whole classifier tensor). */
@@ -79,6 +137,7 @@ static float f16_to_f32(uint16_t h) {
  * Returns NULL and prints a message for unsupported types. */
 static float *tensor_to_f32(const GGUFTensor *t, size_t n_elems,
                               GGUFWeightStore *store) {
+    if (!tensor_elems_ok(t, n_elems)) return NULL;
     float *buf = (float *)malloc(n_elems * sizeof(float));
     if (!buf) return NULL;
 
@@ -184,6 +243,7 @@ static float *norm_to_f32(const GGUFHeader *hdr, const char *name,
         fprintf(stderr, "[gguf_loader] missing norm tensor '%s'\n", name);
         return NULL;
     }
+    if (!tensor_elems_ok(t, n_elems)) return NULL;
     if (t->type == GGUF_TYPE_F32) {
         return (float *)t->data; /* zero-copy from mmap */
     }
@@ -553,6 +613,8 @@ static TernaryError load_bf16_embedding_and_output(
         fprintf(stderr, "[gguf_loader] missing 'token_embd.weight'\n");
         return TN_ERR_INVALID_WEIGHTS;
     }
+    if (!tensor_shape_ok(temb, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
+        return TN_ERR_INVALID_WEIGHTS;
     size_t n_emb = (size_t)cfg->vocab_size * (size_t)cfg->dim;
     float *ftmp = tensor_to_f32(temb, n_emb, store);
     if (!ftmp) return TN_ERR_INVALID_WEIGHTS;
@@ -566,6 +628,8 @@ static TernaryError load_bf16_embedding_and_output(
     w->token_embedding_table = ebuf;
 
     const GGUFTensor *toutw = gguf_find_tensor(hdr, "output.weight");
+    if (toutw && !tensor_shape_ok(toutw, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
+        return TN_ERR_INVALID_WEIGHTS;
     if (toutw && classifier_keep_raw(w, cfg, toutw)) {
         w->wcls = NULL;   /* forward.c dispatches on wcls_raw */
     } else if (toutw) {
@@ -601,6 +665,7 @@ static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *stor
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name);
         return TN_ERR_INVALID_WEIGHTS;
     }
+    if (!tensor_shape_ok(t, (uint64_t)n_inner, (uint64_t)d_rows)) return TN_ERR_INVALID_WEIGHTS;
     size_t n = (size_t)d_rows * (size_t)n_inner;
     const int k_ok = n_inner % 256 == 0, l_ok = n_inner % 32 == 0;
     if (t->type == GGUF_TYPE_F16) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_F16; }
@@ -666,6 +731,7 @@ static TernaryError weights_from_gguf_deepseek2(
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
     if (_t->type == GGUF_TYPE_Q4_K) {                                      \
         (field)[l] = (tn_i8 *)_t->data; /* zero-copy raw Q4_K bytes */     \
         w->has_mla_quant = true;                                            \
@@ -688,6 +754,7 @@ static TernaryError weights_from_gguf_deepseek2(
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
     (type_arr)[l] = (int)_t->type;                                         \
     if (_t->type == GGUF_TYPE_Q4_K) {                                      \
         size_t _q4k_bytes = ((size_t)(n_elems) / 256) * 144;               \
@@ -713,6 +780,7 @@ static TernaryError weights_from_gguf_deepseek2(
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
     if (_t->type == GGUF_TYPE_Q4_K) {                                      \
         size_t _q4k_bytes = ((size_t)(n_elems) / 256) * 144;               \
         uint8_t *_heap = (uint8_t *)malloc(_q4k_bytes);                    \
@@ -742,6 +810,7 @@ static TernaryError weights_from_gguf_deepseek2(
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
     if (_t->type == GGUF_TYPE_Q4_K) {                                      \
         size_t _q4k_bytes = ((size_t)(n_elems) / 256) * 144;               \
         uint8_t *_heap = (uint8_t *)malloc(_q4k_bytes);                    \
@@ -845,6 +914,10 @@ static TernaryError weights_from_gguf_deepseek2(
                     "[gguf_loader] missing expert tensors for layer %d\n", l);
                 return TN_ERR_INVALID_WEIGHTS;
             }
+            if (!tensor_elems_ok(tg_exps, expert_elems * (size_t)num_experts) ||
+                !tensor_elems_ok(tu_exps, expert_elems * (size_t)num_experts) ||
+                !tensor_elems_ok(td_exps, expert_elems * (size_t)num_experts))
+                return TN_ERR_INVALID_WEIGHTS;
 
             size_t g_stride = quant_bytes_for_elems(tg_exps->type, expert_elems);
             size_t u_stride = quant_bytes_for_elems(tu_exps->type, expert_elems);
@@ -936,6 +1009,7 @@ static TernaryError weights_from_gguf_deepseek2(
                 name_buf);                                                 \
         return TN_ERR_UNSUPPORTED;                                         \
     }                                                                      \
+    if (!tensor_has_data(_t)) return TN_ERR_INVALID_WEIGHTS;               \
     (field)[l] = (tn_i8 *)_t->data; /* zero-copy raw Q2_0 bytes */        \
 } while(0)
 
@@ -1097,6 +1171,7 @@ static TernaryError weights_from_gguf_qwen35(
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
     if (_t->type == GGUF_TYPE_F16) {                                       \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_F16;                                   \
@@ -1190,6 +1265,10 @@ static TernaryError weights_from_gguf_qwen3moe(
                 "[gguf_loader] missing expert tensors for layer %d\n", l);
             return TN_ERR_INVALID_WEIGHTS;
         }
+        if (!tensor_elems_ok(tg_exps, expert_elems * (size_t)num_experts) ||
+            !tensor_elems_ok(tu_exps, expert_elems * (size_t)num_experts) ||
+            !tensor_elems_ok(td_exps, expert_elems * (size_t)num_experts))
+            return TN_ERR_INVALID_WEIGHTS;
 
         size_t g_stride = quant_bytes_for_elems(tg_exps->type, expert_elems);
         size_t u_stride = quant_bytes_for_elems(tu_exps->type, expert_elems);
@@ -1296,8 +1375,8 @@ static TernaryError weights_from_gguf_mamba(TransformerWeights *w, const Config 
 }
 
 /* ── weights_from_gguf() ── */
-TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
-                                const GGUFHeader *hdr, GGUFWeightStore **store_out) {
+static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *cfg,
+                                           const GGUFHeader *hdr, GGUFWeightStore **store_out) {
     GGUFWeightStore *store = store_alloc();
     if (!store) return TN_ERR_OOM;
     *store_out = store;
@@ -1392,6 +1471,8 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
             fprintf(stderr, "[gguf_loader] missing 'token_embd.weight'\n");
             return TN_ERR_INVALID_WEIGHTS;
         }
+        if (!tensor_shape_ok(t, (uint64_t)dim, (uint64_t)cfg->vocab_size))
+            return TN_ERR_INVALID_WEIGHTS;
         size_t n = (size_t)cfg->vocab_size * (size_t)dim;
         if (t->type == GGUF_TYPE_BF16) {
             /* Zero-copy: BF16 is already uint16 layout, identical to tn_u16 */
@@ -1513,6 +1594,8 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_shape_ok(_t, (uint64_t)(n_inner), (uint64_t)(d_rows)))     \
+        return TN_ERR_INVALID_WEIGHTS;                                      \
     size_t _n_elems = (size_t)(d_rows) * (size_t)(n_inner);                \
     if (_t->type == GGUF_TYPE_I2_S) {                                       \
         /* BitNet I2_S: lossless repack into the engine's packed ternary   \
@@ -1626,6 +1709,8 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
     /* 4. Output classifier — use output.weight if present; else weight-tie. */
     {
         const GGUFTensor *t = gguf_find_tensor(hdr, "output.weight");
+        if (t && !tensor_shape_ok(t, (uint64_t)dim, (uint64_t)cfg->vocab_size))
+            return TN_ERR_INVALID_WEIGHTS;
         if (t) {
             size_t n = (size_t)cfg->vocab_size * (size_t)dim;
             if (classifier_keep_raw(w, cfg, t)) {
@@ -1702,4 +1787,52 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
 
     printf("[GGUF] Weights loaded (%d layers, arch=%s)\n", nl, hdr->arch);
     return TN_OK;
+}
+
+/* ── Unused-tensor report (2026-11-10) ───────────────────────────────────
+ * A tensor the loader never looked up is a part of the model davros does
+ * not run (e.g. Llama 3.1's rope_freqs.weight, MTP layers, expert biases).
+ * Not a failure: some are harmless; say which, so wrong output is not a
+ * mystery. */
+#define UNUSED_REPORT_MAX 8
+static int g_last_unused;
+
+int weights_gguf_last_unused_count(void) { return g_last_unused; }
+
+static void report_unused_tensors(const GGUFHeader *hdr, const unsigned char *used) {
+    int n = 0;
+    for (uint64_t i = 0; i < hdr->n_tensors; i++) n += !used[i];
+    g_last_unused = n;
+    if (n == 0) return;
+    fprintf(stderr, "[gguf_loader] warning: %d tensor(s) in this '%s' file are not used by davros:",
+            n, hdr->arch);
+    int shown = 0, rope_freqs = 0;
+    for (uint64_t i = 0; i < hdr->n_tensors; i++) {
+        if (used[i]) continue;
+        if (strcmp(hdr->tensors[i].name, "rope_freqs.weight") == 0) rope_freqs = 1;
+        if (shown < UNUSED_REPORT_MAX)
+            fprintf(stderr, "%s %s", shown ? "," : "", hdr->tensors[i].name);
+        shown++;
+    }
+    if (shown > UNUSED_REPORT_MAX) fprintf(stderr, " (and %d more)", shown - UNUSED_REPORT_MAX);
+    fprintf(stderr, "\n");
+    if (rope_freqs)
+        fprintf(stderr, "[gguf_loader] warning: rope_freqs.weight (RoPE frequency factors, "
+                        "e.g. Llama 3.1+) is not applied; output can differ from the reference, "
+                        "most at long context\n");
+}
+
+TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
+                                const GGUFHeader *hdr, GGUFWeightStore **store_out) {
+    g_last_unused = 0;
+    unsigned char *used = (unsigned char *)calloc(hdr->n_tensors ? hdr->n_tensors : 1, 1);
+    if (!used) return TN_ERR_OOM;
+    g_used = used;
+    g_used_hdr = hdr;
+    TernaryError e = weights_from_gguf_impl(w, cfg, hdr, store_out);
+    g_used = NULL;
+    g_used_hdr = NULL;
+    if (e == TN_OK) report_unused_tensors(hdr, used);
+    free(used);
+    return e;
 }

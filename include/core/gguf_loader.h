@@ -26,6 +26,10 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr);
 TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
                                 const GGUFHeader *hdr, GGUFWeightStore **store);
 
+/* Number of tensors the last successful weights_from_gguf() call did not
+ * use (they are also listed on stderr as a warning). */
+int weights_gguf_last_unused_count(void);
+
 /* Free all dequantized buffers allocated by weights_from_gguf(). */
 void weights_free_gguf(GGUFWeightStore *store);
 

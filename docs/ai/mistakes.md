@@ -5,6 +5,20 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — The GGUF loader never compared tensor shapes, and ignored unknown tensors silently
+- `LOAD_PROJ`, `load_proj_typed`, the norm/embedding paths and the expert stacks found tensors by
+  name and read `rows * cols` elements from them without looking at `dims`. A tensor with the same
+  name but another shape (transposed, or a model whose head width differs from what the loader
+  assumed) was read as if it were right; a smaller one was read past its end. Tensors the loader
+  never asked for (e.g. Llama 3.1's `rope_freqs.weight`) were dropped without a word.
+- Fix: projections and embeddings check `dims` against [inner, rows]; norms, conv kernels and
+  expert stacks check the element count; a tensor without data (truncated file) is refused. Every
+  lookup in `gguf_loader.c` marks the tensor used; after a successful load the unused ones are
+  listed on stderr (first 8), with a note for `rope_freqs.weight`. Test:
+  `tests/test_gguf_loader_checks.c`.
+- Prevention: a loader that reads a tensor checks its shape first; what it does not read, it
+  reports.
+
 ### 2026-11-10 — Q2_0 assumed PrismML's 128-element blocks; mainline's 64-element files decoded wrong
 - GGUF type 42 is used by two layouts: PrismML "Bonsai" (34 B per 128 elements) and mainline
   ggml `block_q2_0` (18 B per 64). davros hardcoded 128 in `gguf_block_size` and the dequant, and

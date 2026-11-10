@@ -7,6 +7,12 @@
 ### 2026-11-10 — Loader checks (branch s1-loader)
 - Q2_0 layout detection: `GGUFTensor.q2_0_group`, `q2_0_size()` in `core/gguf_reader.c`,
   `gguf_dequant_q2_0_g64()`; qwen35 refuses the 64 layout. Test `test_gguf_q2_0_layout`.
+- Shape checks: `tensor_shape_ok()` / `tensor_elems_ok()` / `tensor_has_data()` in
+  `core/gguf_loader.c`, applied in `LOAD_PROJ`, `load_proj_typed`, `norm_to_f32`, `tensor_to_f32`,
+  the DS2/Q3MOE projection macros, embeddings/output and expert stacks. Unused-tensor report:
+  every lookup goes through `loader_find_tensor()` (file-static bitmap during
+  `weights_from_gguf()`); `weights_gguf_last_unused_count()` for tests. Test
+  `test_gguf_loader_checks`.
 
 ### 2026-11-09 — libxtc P1/P2: server on fibers, engine proc, device worker
 - New: `api/conn_io.{h,c}` (fiber-aware read/write with deadlines), `engine/engine.{h,c}`
