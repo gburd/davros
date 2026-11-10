@@ -13,6 +13,7 @@
  */
 
 #include "api/server_config.h"
+#include <stdint.h>
 #include "api/webui_bundle.h"
 
 /* Testable core: looks up `path` within the given manifest (exact match),
@@ -38,5 +39,9 @@ int static_assets_path_is_safe(const char *path);
  * caller can record it in /metrics. */
 int static_assets_serve(int fd, const char *path, const ServerConfig *cfg,
                          const char *extra_headers);
+
+/* The same with an absolute write deadline (xtc_clock_mono ns, 0 = none). */
+int static_assets_serve_dl(int fd, const char *path, const ServerConfig *cfg,
+                           const char *extra_headers, int64_t deadline_ns);
 
 #endif /* TN_STATIC_ASSETS_H */

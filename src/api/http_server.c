@@ -1,15 +1,11 @@
 /*
  * Phase 21 — OpenAI-Compatible API Layer
- * Phase 22 — CORS/auth/metrics/OpenAPI/cancel hardening + concurrency
- *            rearchitecture
+ * Phase 22 — CORS/auth/metrics/OpenAPI/cancel hardening
+ * 2026-11-09 — on libxtc (migration P1/P2, docs/design/libxtc-architecture.md)
  * src/api/http_server.c
  *
- * Minimal POSIX HTTP/1.1 server using only standard system calls (socket,
- * bind, listen, accept, read, write).  No external dependencies beyond
- * what the rest of the engine already uses.
- *
- * Supported routes
- * ────────────────
+ * Minimal HTTP/1.1 server. Supported routes
+ * ─────────────────────────────────────────
  *   GET  /v1/models                       → JSON model list (+ model metadata)
  *   GET  /v1/config                       → Server generation defaults, valid
  *                                            ranges and feature flags (drives
@@ -24,7 +20,7 @@
  *   POST /v1/chat/completions             → Chat completion (streaming + non-streaming;
  *                                            image_url content parts run the vision
  *                                            pipeline when --vision/--proj are set)
- *   POST /v1/chat/completions/cancel      → Cancel the in-flight generation
+ *   POST /v1/chat/completions/cancel      → Cancel an in-flight generation
  *   GET  /health                          → {"status":"ok"} (never gated by auth)
  *   GET  /metrics                         → Prometheus text exposition (if --metrics)
  *   GET  /docs                            → Hand-rolled API docs page
@@ -32,21 +28,26 @@
  *   GET  / and files under /assets/        → Web chat UI (Phase 22.2, unless --web-ui off)
  *   OPTIONS *                             → CORS preflight (if --cors)
  *
- * Threading model (Phase 22)
- * ───────────────────────────
- * The listener thread calls accept() in a loop and spawns a detached
- * per-connection thread for each accepted socket, so static/metrics/docs/
- * cancel requests are never blocked behind an in-flight generation. Only
- * one generate_with_callback() call may run at a time — routes that
- * generate take the slot through ctx->gen_queue (Phase 23 stage 1): 429
- * immediately when busy by default, or wait in FIFO order with
- * --queue-size N; generation_mutex is then locked uncontended.
+ * Concurrency (libxtc, 2026-11-09)
+ * ────────────────────────────────
+ * api_server_start binds the socket and runs one xtc_app on a server thread.
+ * Its root supervisor has two children: the `engine` proc (engine/engine.c:
+ * admission FIFO, cancellation, --parallel batch core, device worker) and the
+ * `listener` proc, which accepts connections and spawns one request proc (a
+ * fiber) per connection, up to --max-connections. A request proc reads and
+ * answers its connection with deadline-bounded non-blocking I/O
+ * (api/conn_io), so a slow client parks only its own fiber. Chat requests go
+ * to the engine as ENGINE_ADMIT; the request then streams the pieces the
+ * engine (or the device thread) sends it. Model compute, prompt rendering and
+ * tokenization never run on a fiber; file and network side work (static
+ * files from disk, config saves, update checks, watermark scoring) runs on
+ * libxtc's blocking pool.
  *
  * Security notes
  * ──────────────
  *   • Listens only on 127.0.0.1 (loopback) by default — not exposed to LAN.
  *   • Request body size is capped at HTTP_MAX_BODY_BYTES.
- *   • Buffer overflows are guarded with explicit size checks.
+ *   • Reads and writes give up after --client-timeout seconds of silence.
  *   • CORS and API-key auth are both OFF by default (opt-in via --cors /
  *     --api-key) so existing loopback workflows are unaffected.
  */
@@ -62,11 +63,11 @@
 #include "api/chat_request.h"
 #include "api/chat_compile.h"
 #include "api/sse_stream.h"
+#include "api/conn_io.h"
 #include "api/cors.h"
 #include "api/auth.h"
 #include "api/metrics.h"
 #include "api/openapi.h"
-#include "api/cancel.h"
 #include "api/static_assets.h"
 #include "api/data_url.h"
 #include "api/api_info.h"
@@ -76,16 +77,21 @@
 #include "reasoning/best_of.h"
 #include "reasoning/mcts.h"
 #include "api/json_write.h"
-#include "api/gen_queue.h"
-#include "api/batch_scheduler.h"
+#include "engine/engine.h"
+#include "engine/batch_core.h"
+#include "engine/device_worker.h"
 #include "kv_cache/kv_strategy.h"
 #include "multimodal/vision_pipeline.h"
 #include "transformer/generate.h"
 #include "core/debug.h"
 
+#include <xtc.h>
+#include <xtc_app.h>
+#include <xtc_blocking.h>
+#include <xtc_net.h>
+#include <xtc_proc.h>
+
 #include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <string.h>
@@ -102,15 +108,26 @@
                                              * 512 KiB (Phase 21) to fit base64
                                              * image uploads (Phase 22.2). */
 #define HTTP_MAX_PROMPT_BYTES (65536)   /* compiled prompt size cap       */
-#define HTTP_BACKLOG         16
+#define HTTP_PARSE_ON_POOL   (256*1024) /* parse larger chat bodies off the loop */
+#define SHUTDOWN_DRAIN_NS    (30LL * 1000 * 1000 * 1000)
+#define SHUTDOWN_FORCE_NS    (2LL * 1000 * 1000 * 1000)
+
+/* Per-connection I/O context: the fd and the deadline for the current
+ * read or write (refreshed before each one). */
+typedef struct {
+    int         fd;
+    ApiContext *ctx;
+    int64_t     dl;
+} Conn;
+
+static int64_t io_deadline(const ApiContext *ctx) {
+    return conn_deadline(ctx->server_config.client_timeout_s);
+}
 
 /* ── Simple unique ID generator ─────────────────────────────────────────── */
 static void make_id(char *buf, size_t cap) {
-    static pthread_mutex_t id_lock = PTHREAD_MUTEX_INITIALIZER;
-    static unsigned long counter = 0;
-    pthread_mutex_lock(&id_lock);
-    unsigned long n = ++counter;
-    pthread_mutex_unlock(&id_lock);
+    static atomic_ulong counter;
+    unsigned long n = atomic_fetch_add(&counter, 1) + 1;
     snprintf(buf, cap, "%lx-%lx", (unsigned long)time(NULL), n);
 }
 
@@ -119,21 +136,17 @@ static void make_id(char *buf, size_t cap) {
 /* extra_headers, if non-NULL, must already be "\r\n"-terminated per line
  * (e.g. from cors_format_headers()) and is spliced in ahead of the blank
  * line that ends the header block. */
-static void send_response_ex(int fd, int status, const char *content_type,
-                              const char *body, int streaming,
-                              const char *extra_headers) {
+static void send_response_ex(Conn *c, int status, const char *content_type,
+                             const char *body, int streaming,
+                             const char *extra_headers) {
     char hdr[1024];
     size_t body_len = body ? strlen(body) : 0;
     const char *extra = extra_headers ? extra_headers : "";
     int n;
     if (streaming) {
-        /* 2026-07-15: pre-existing bug — this claimed "Transfer-Encoding:
-         * chunked" but the SSE writers (sse_write_token/done) write raw
-         * unframed bytes, not HTTP chunk-size-prefixed framing. A strict
-         * client (browser fetch/EventSource; curl --raw) sees a protocol
-         * violation. Since the response always closes the connection when
-         * done, RFC 7230 §3.3.3 case 7 already lets EOF delimit the body —
-         * no Transfer-Encoding header is needed at all. */
+        /* 2026-07-15: no Transfer-Encoding: the SSE writers send raw bytes
+         * and the connection closes when done, so EOF delimits the body
+         * (RFC 7230 §3.3.3 case 7). */
         n = snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 %d OK\r\n"
             "Content-Type: %s\r\n"
@@ -150,11 +163,12 @@ static void send_response_ex(int fd, int status, const char *content_type,
             "%s"
             "\r\n", status, content_type, body_len, extra);
     }
-    if (n > 0) { ssize_t r = write(fd, hdr, (size_t)n); (void)r; }
-    if (body && !streaming) { ssize_t r = write(fd, body, body_len); (void)r; }
+    c->dl = io_deadline(c->ctx);
+    if (n > 0) (void)conn_write_all(c->fd, hdr, (size_t)n, c->dl);
+    if (body && !streaming) (void)conn_write_all(c->fd, body, body_len, c->dl);
 }
 
-static void send_error_ex(int fd, int status, const char *msg, const char *extra_headers) {
+static void send_error_ex(Conn *c, int status, const char *msg, const char *extra_headers) {
     char body[256];
     snprintf(body, sizeof(body),
              "{\"error\":{\"message\":\"%s\",\"type\":\"server_error\"}}", msg);
@@ -167,36 +181,252 @@ static void send_error_ex(int fd, int status, const char *msg, const char *extra
         "Connection: close\r\n"
         "%s"
         "\r\n", status, strlen(body), extra);
+    c->dl = io_deadline(c->ctx);
     if (n > 0) {
-        ssize_t r;
-        r = write(fd, hdr, (size_t)n); (void)r;
-        r = write(fd, body, strlen(body)); (void)r;
+        (void)conn_write_all(c->fd, hdr, (size_t)n, c->dl);
+        (void)conn_write_all(c->fd, body, strlen(body), c->dl);
     }
 }
 
-static void send_error(int fd, int status, const char *msg) {
-    send_error_ex(fd, status, msg, NULL);
+static void send_error(Conn *c, int status, const char *msg) {
+    send_error_ex(c, status, msg, NULL);
 }
 
-/* ── Token streaming callback ────────────────────────────────────────────── */
+static void send_json_heap(Conn *c, int status, char *body, const char *extra_headers) {
+    if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    if (status == 200) send_response_ex(c, 200, "application/json", body, 0, extra_headers);
+    else {
+        char hdr[1024];
+        int n = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 %d Error\r\nContent-Type: application/json\r\n"
+            "Content-Length: %zu\r\nConnection: close\r\n%s\r\n",
+            status, strlen(body), extra_headers ? extra_headers : "");
+        c->dl = io_deadline(c->ctx);
+        if (n > 0) (void)conn_write_all(c->fd, hdr, (size_t)n, c->dl);
+        (void)conn_write_all(c->fd, body, strlen(body), c->dl);
+    }
+    free(body);
+}
 
-typedef struct {
-    int   conn_fd;       /* accepted socket */
-    char  id[32];        /* raw request ID — passed to sse_write_* (which
-                           * itself prepends "chatcmpl-") */
-    char  public_id[48]; /* "chatcmpl-"+id — what the client actually sees
-                           * in the streamed JSON "id" field, and therefore
-                           * what a client will send back to the cancel
-                           * endpoint. Must match cancel_registry_begin(). */
-    int   is_streaming;  /* SSE mode flag   */
-    /* For non-streaming mode, accumulate full text */
-    char *accum_buf;
-    size_t accum_len;
-    size_t accum_cap;
-    long long tokens_emitted;
-    /* Cancellation */
-    CancelState *cancel;
-} StreamState;
+/* An SSE error event, for failures after the event-stream headers went out. */
+static void send_sse_error(Conn *c, const char *why) {
+    char ev[256];
+    int n = snprintf(ev, sizeof(ev),
+                     "data: {\"error\":{\"message\":\"%s\",\"type\":\"server_error\"}}\n\n", why);
+    if (n > 0) (void)conn_write_all(c->fd, ev, (size_t)n, io_deadline(c->ctx));
+}
+
+/* ── Blocking-pool helpers (file / network side work off the loop) ──────── */
+
+typedef struct { const ApiContext *ctx; const char *body; int status; char *json; int force; } PoolCall;
+
+static int pool_config_save(void *arg) {
+    PoolCall *p = (PoolCall *)arg;
+    p->json = api_config_save(p->ctx, p->body, &p->status);
+    return 0;
+}
+
+static int pool_watermark(void *arg) {
+    PoolCall *p = (PoolCall *)arg;
+    p->json = api_watermark_detect(p->ctx, p->body, &p->status);
+    return 0;
+}
+
+static int pool_update(void *arg) {
+    PoolCall *p = (PoolCall *)arg;
+    p->json = api_update_json(p->force);
+    return 0;
+}
+
+/* Runs fn on the blocking pool (falls back to running it here when the pool
+ * cannot take it, which is still correct, only not yielding). */
+static void run_on_pool(int (*fn)(void *), void *arg) {
+    int r = 0;
+    if (xtc_blocking_run(fn, arg, &r) != XTC_OK) fn(arg);
+}
+
+/* ── Route handlers ──────────────────────────────────────────────────────── */
+
+/* 2026-10-18: previously a hardcoded {"id":"local-adaptive-engine"} with no
+ * "vision" flag, so the web UI's image-upload control (gated on
+ * modelInfo.vision) could never appear even with --vision/--proj set. */
+static void handle_get_models(Conn *c, ApiContext *ctx, const char *extra_headers) {
+    send_json_heap(c, 200, api_models_json(ctx), extra_headers);
+}
+
+static void handle_get_config(Conn *c, ApiContext *ctx, const char *extra_headers) {
+    send_json_heap(c, 200, api_config_json(ctx), extra_headers);
+}
+
+/* GET /v1/prompt_cache — Phase 26 store stats (informational counters). */
+static void handle_prompt_cache_stats(Conn *c, ApiContext *ctx, const char *extra_headers) {
+    send_json_heap(c, 200, api_prompt_cache_json(ctx), extra_headers);
+}
+
+static xtc_pid_t engine_pid(ApiContext *ctx) {
+    return xtc_atomic_pid_load(&ctx->engine.pid);
+}
+
+static int match_reply(const void *data, size_t size, void *ud) {
+    (void)ud;
+    return size >= sizeof(EngineReplyMsg) && ((const uint8_t *)data)[0] == ENGINE_REPLY;
+}
+
+/* Sends kind{reply_to=self, id} to the engine and waits for its
+ * ENGINE_REPLY. Returns ok (0/1), or -1 when the engine did not answer. */
+static int engine_call(ApiContext *ctx, uint8_t kind, const char *id) {
+    EngineCancelMsg m;
+    memset(&m, 0, sizeof(m));
+    m.kind = kind;
+    m.reply_to = xtc_self();
+    if (id) snprintf(m.public_id, sizeof(m.public_id), "%s", id);
+    if (xtc_send(engine_pid(ctx), &m, sizeof(m)) != XTC_OK) return -1;
+    void *r = NULL;
+    size_t rs = 0;
+    if (xtc_recv_match(match_reply, NULL, &r, &rs, 5LL * 1000 * 1000 * 1000) != XTC_OK) return -1;
+    int ok = ((EngineReplyMsg *)r)->ok;
+    xtc_free(r);
+    return ok;
+}
+
+/* POST /v1/prompt_cache/clear — drops every snapshot and the live prefix
+ * record. The engine does it only when no generation holds or waits for it
+ * (429 otherwise, same as a second chat request). */
+static int handle_prompt_cache_clear(Conn *c, ApiContext *ctx, const char *extra_headers) {
+    int ok = engine_call(ctx, ENGINE_CLEAR_CACHES, NULL);
+    if (ok != 1) {
+        send_error_ex(c, ok < 0 ? 503 : 429, ok < 0 ? "Engine unavailable" : "A generation is in flight",
+                      extra_headers);
+        return ok < 0 ? 503 : 429;
+    }
+    send_json_heap(c, 200, api_prompt_cache_json(ctx), extra_headers);
+    return 200;
+}
+
+static char *copy_body(const char *body_start, size_t body_len) {
+    char *body = (char *)malloc(body_len + 1);
+    if (!body) return NULL;
+    memcpy(body, body_start, body_len);
+    body[body_len] = '\0';
+    return body;
+}
+
+static int handle_watermark_detect(Conn *c, const char *body_start, size_t body_len,
+                                   ApiContext *ctx, const char *extra_headers) {
+    char *body = copy_body(body_start, body_len);
+    if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
+    PoolCall pc = { ctx, body, 500, NULL, 0 };
+    run_on_pool(pool_watermark, &pc);   /* tokenizes the text: CPU work off the loop */
+    free(body);
+    send_json_heap(c, pc.status, pc.json, extra_headers);
+    return pc.status;
+}
+
+/* Phase 40.3: save a server default to the config file (file I/O on the pool). */
+static int handle_config_save(Conn *c, const char *body_start, size_t body_len,
+                              const char *content_type, const char *origin, const char *host,
+                              ApiContext *ctx, const char *extra_headers) {
+    if (!api_config_write_allowed(content_type, origin, host, &ctx->server_config.cors)) {
+        send_error_ex(c, 403, "Cross-site request refused (send Content-Type: application/json "
+                              "from the server's own origin)", extra_headers);
+        return 403;
+    }
+    char *body = copy_body(body_start, body_len);
+    if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
+    PoolCall pc = { ctx, body, 500, NULL, 0 };
+    run_on_pool(pool_config_save, &pc);
+    free(body);
+    send_json_heap(c, pc.status, pc.json, extra_headers);
+    return pc.status;
+}
+
+static void handle_update(Conn *c, int force, const char *extra_headers) {
+    PoolCall pc = { NULL, NULL, 200, NULL, force };
+    run_on_pool(pool_update, &pc);   /* may join the previous check's thread */
+    send_json_heap(c, 200, pc.json, extra_headers);
+}
+
+static void handle_health(Conn *c, const char *extra_headers) {
+    send_response_ex(c, 200, "application/json", "{\"status\":\"ok\"}", 0, extra_headers);
+}
+
+static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_headers) {
+    char buf[4096];
+    size_t n = metrics_render(&ctx->metrics, buf, sizeof(buf));
+    /* Phase 23: generation slots (engine units) and the parallel KV. */
+    if (n < sizeof(buf))
+        snprintf(buf + n, sizeof(buf) - n,
+            "# HELP davros_generation_slots Requests the server generates at once (--parallel).\n"
+            "# TYPE davros_generation_slots gauge\n"
+            "davros_generation_slots %d\n"
+            "# HELP davros_generation_slots_busy Generation slots in use.\n"
+            "# TYPE davros_generation_slots_busy gauge\n"
+            "davros_generation_slots_busy %d\n"
+            "# HELP davros_queue_waiting Chat requests waiting for a slot.\n"
+            "# TYPE davros_queue_waiting gauge\n"
+            "davros_queue_waiting %d\n"
+            "# HELP davros_parallel_kv_tokens KV-cache positions held by parallel slots.\n"
+            "# TYPE davros_parallel_kv_tokens gauge\n"
+            "davros_parallel_kv_tokens %lld\n"
+            "# HELP davros_connections Client connections open (--max-connections caps it).\n"
+            "# TYPE davros_connections gauge\n"
+            "davros_connections %d\n",
+            ctx->parallel_slots > 0 ? ctx->parallel_slots : 1,
+            atomic_load(&ctx->engine.in_use), atomic_load(&ctx->engine.waiting),
+            (long long)atomic_load(&ctx->engine.kv_committed),
+            atomic_load(&ctx->live_connections));
+    send_response_ex(c, 200, "text/plain; version=0.0.4", buf, 0, extra_headers);
+}
+
+static void handle_get_docs(Conn *c, const char *extra_headers) {
+    send_response_ex(c, 200, "text/html", openapi_docs_html(), 0, extra_headers);
+}
+
+static void handle_get_openapi(Conn *c, const char *extra_headers) {
+    send_response_ex(c, 200, "application/json", openapi_json(), 0, extra_headers);
+}
+
+/* Minimal extraction of {"id":"..."} — the cancel endpoint's only field.
+ * Deliberately not routed through json_parse.c (whose helpers are file-
+ * static and scoped to the fuller ChatRequest grammar); this mirrors the
+ * lightweight hand-rolled scanning style already used by http_parse(). */
+static int extract_id_field(const char *json_body, char *out, size_t out_cap) {
+    if (!json_body || !out || out_cap == 0) return 0;
+    const char *key = strstr(json_body, "\"id\"");
+    if (!key) return 0;
+    const char *colon = strchr(key, ':');
+    if (!colon) return 0;
+    const char *p = colon + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return 0;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"' && i < out_cap - 1) out[i++] = *p++;
+    out[i] = '\0';
+    return i > 0;
+}
+
+static void handle_cancel(Conn *c, const char *body_start, size_t body_len,
+                          ApiContext *ctx, const char *extra_headers) {
+    char *body = copy_body(body_start, body_len);
+    if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    char id[48];
+    if (!extract_id_field(body, id, sizeof(id))) {
+        free(body);
+        send_error_ex(c, 400, "Missing 'id' field", extra_headers);
+        return;
+    }
+    free(body);
+    int matched = engine_call(ctx, ENGINE_CANCEL_BY_ID, id);
+    if (matched == 1) {
+        metrics_record_cancel(&ctx->metrics);
+        send_response_ex(c, 200, "application/json", "{\"cancelled\":true}", 0, extra_headers);
+    } else {
+        send_error_ex(c, 404, "No matching in-flight request", extra_headers);
+    }
+}
+
+/* ── Chat completions ────────────────────────────────────────────────────── */
 
 /* Phase 30: adds "best_of": {"n", "chosen", "scores": [...], "completion_tokens_total"}
  * to a finished response object (consumes and returns the heap string). */
@@ -241,326 +471,40 @@ static char *append_mcts_json(char *json, const MctsResult *r) {
     return out;
 }
 
-/* Phase 30: lets best-of-N abandon its candidates when the client cancels. */
-static int best_of_abort_check(void *userdata) {
-    StreamState *st = (StreamState *)userdata;
-    return cancel_registry_check(st->cancel, st->public_id);
-}
-
-static int streaming_token_callback(const char *piece, void *userdata) {
-    StreamState *st = (StreamState *)userdata;
-    if (!piece) return 0;
-
-    if (st->is_streaming) {
-        /* 2026-10-22: a failed write means the client left — stop instead of
-         * generating the rest of the reply for nobody (and holding a slot). */
-        if (sse_write_token(st->conn_fd, st->id, piece) < 0) return 1;
-    } else {
-        /* Accumulate into dynamic buffer */
-        size_t plen = strlen(piece);
-        if (st->accum_len + plen + 1 > st->accum_cap) {
-            size_t new_cap = (st->accum_cap == 0) ? 4096 : st->accum_cap * 2;
-            while (new_cap < st->accum_len + plen + 1) new_cap *= 2;
-            char *new_buf = (char *)realloc(st->accum_buf, new_cap);
-            if (!new_buf) return 1; /* OOM — stop generating */
-            st->accum_buf = new_buf;
-            st->accum_cap = new_cap;
-        }
-        memcpy(st->accum_buf + st->accum_len, piece, plen);
-        st->accum_len += plen;
-        st->accum_buf[st->accum_len] = '\0';
-    }
-    st->tokens_emitted++;
-
-    return cancel_registry_check(st->cancel, st->public_id);
-}
-
-/* ── Route handlers ──────────────────────────────────────────────────────── */
-
-static void send_json_heap(int fd, int status, char *body, const char *extra_headers) {
-    if (!body) { send_error_ex(fd, 500, "OOM", extra_headers); return; }
-    if (status == 200) send_response_ex(fd, 200, "application/json", body, 0, extra_headers);
-    else {
-        char hdr[1024];
-        int n = snprintf(hdr, sizeof(hdr),
-            "HTTP/1.1 %d Error\r\nContent-Type: application/json\r\n"
-            "Content-Length: %zu\r\nConnection: close\r\n%s\r\n",
-            status, strlen(body), extra_headers ? extra_headers : "");
-        if (n > 0) { ssize_t r = write(fd, hdr, (size_t)n); (void)r; }
-        ssize_t r = write(fd, body, strlen(body)); (void)r;
-    }
-    free(body);
-}
-
-/* 2026-10-18: previously a hardcoded {"id":"local-adaptive-engine"} with no
- * "vision" flag, so the web UI's image-upload control (gated on
- * modelInfo.vision) could never appear even with --vision/--proj set. */
-static void handle_get_models(int fd, ApiContext *ctx, const char *extra_headers) {
-    send_json_heap(fd, 200, api_models_json(ctx), extra_headers);
-}
-
-static void handle_get_config(int fd, ApiContext *ctx, const char *extra_headers) {
-    send_json_heap(fd, 200, api_config_json(ctx), extra_headers);
-}
-
-/* Phase 23 stage 2b: a batched chat request holds one gen_queue unit (one
- * scheduler slot); anything that needs the whole engine — the sequential
- * generation path, image input, best-of, tree search, cache reset — holds
- * all of them plus generation_mutex, so the scheduler is idle meanwhile. */
-static int engine_units(ApiContext *ctx) { return gen_queue_capacity(&ctx->gen_queue); }
-
-/* Releases what handle_chat_completions() / prompt-cache clear took:
- * `units` gen_queue units, and generation_mutex when it held the engine. */
-static void release_generation_slot(ApiContext *ctx, int units, int exclusive) {
-    if (exclusive) pthread_mutex_unlock(&ctx->generation_mutex);
-    gen_queue_release_n(&ctx->gen_queue, units);
-}
-
-/* GET /v1/prompt_cache — Phase 26 store stats. Reads counters without the
- * generation mutex (word-sized, informational only). */
-static void handle_prompt_cache_stats(int fd, ApiContext *ctx, const char *extra_headers) {
-    send_json_heap(fd, 200, api_prompt_cache_json(ctx), extra_headers);
-}
-
-/* POST /v1/prompt_cache/clear — drops every snapshot and the live prefix
- * record. Mutates generation state, so it takes generation_mutex (429 while
- * a generation is running, same as a second chat request). */
-static int handle_prompt_cache_clear(int fd, ApiContext *ctx, const char *extra_headers) {
-    int units = engine_units(ctx);
-    if (gen_queue_try_acquire_n(&ctx->gen_queue, units) != GEN_QUEUE_OK) {
-        send_error_ex(fd, 429, "A generation is in flight", extra_headers);
-        return 429;
-    }
-    pthread_mutex_lock(&ctx->generation_mutex);
-    prompt_store_clear(&ctx->prompt_store);
-    prefix_cache_reset(&ctx->prefix_cache);
-    batch_scheduler_reset_caches(ctx->sched);   /* every parallel slot's prefix too */
-    release_generation_slot(ctx, units, 1);
-    send_json_heap(fd, 200, api_prompt_cache_json(ctx), extra_headers);
-    return 200;
-}
-
-static int handle_watermark_detect(int fd, const char *body_start, size_t body_len,
-                                   ApiContext *ctx, const char *extra_headers) {
-    char *body = (char *)malloc(body_len + 1);
-    if (!body) { send_error_ex(fd, 500, "OOM", extra_headers); return 500; }
-    memcpy(body, body_start, body_len);
-    body[body_len] = '\0';
-    int status = 500;
-    char *json = api_watermark_detect(ctx, body, &status);
-    free(body);
-    send_json_heap(fd, status, json, extra_headers);
-    return status;
-}
-
-/* Phase 40.3: save a server default to the config file (never takes the
- * generation mutex). */
-static int handle_config_save(int fd, const char *body_start, size_t body_len,
-                              const char *content_type, const char *origin, const char *host,
-                              ApiContext *ctx, const char *extra_headers) {
-    if (!api_config_write_allowed(content_type, origin, host, &ctx->server_config.cors)) {
-        send_error_ex(fd, 403, "Cross-site request refused (send Content-Type: application/json "
-                               "from the server's own origin)", extra_headers);
-        return 403;
-    }
-    char *body = (char *)malloc(body_len + 1);
-    if (!body) { send_error_ex(fd, 500, "OOM", extra_headers); return 500; }
-    memcpy(body, body_start, body_len);
-    body[body_len] = '\0';
-    int status = 500;
-    char *json = api_config_save(ctx, body, &status);
-    free(body);
-    send_json_heap(fd, status, json, extra_headers);
-    return status;
-}
-
-static void handle_health(int fd, const char *extra_headers) {
-    send_response_ex(fd, 200, "application/json", "{\"status\":\"ok\"}", 0, extra_headers);
-}
-
-static void handle_get_metrics(int fd, ApiContext *ctx, const char *extra_headers) {
-    char buf[4096];
-    size_t n = metrics_render(&ctx->metrics, buf, sizeof(buf));
-    /* Phase 23: generation slots (gen_queue units) and the parallel scheduler. */
-    BatchSchedulerStats bst;
-    batch_scheduler_stats(ctx->sched, &bst);
-    if (n < sizeof(buf))
-        snprintf(buf + n, sizeof(buf) - n,
-            "# HELP davros_generation_slots Requests the server generates at once (--parallel).\n"
-            "# TYPE davros_generation_slots gauge\n"
-            "davros_generation_slots %d\n"
-            "# HELP davros_generation_slots_busy Generation slots in use.\n"
-            "# TYPE davros_generation_slots_busy gauge\n"
-            "davros_generation_slots_busy %d\n"
-            "# HELP davros_queue_waiting Chat requests waiting for a slot.\n"
-            "# TYPE davros_queue_waiting gauge\n"
-            "davros_queue_waiting %d\n"
-            "# HELP davros_parallel_kv_tokens KV-cache positions held by parallel slots.\n"
-            "# TYPE davros_parallel_kv_tokens gauge\n"
-            "davros_parallel_kv_tokens %lld\n",
-            ctx->parallel_slots > 0 ? ctx->parallel_slots : 1,
-            gen_queue_in_use(&ctx->gen_queue), gen_queue_waiting(&ctx->gen_queue),
-            bst.kv_committed_tokens);
-    send_response_ex(fd, 200, "text/plain; version=0.0.4", buf, 0, extra_headers);
-}
-
-static void handle_get_docs(int fd, const char *extra_headers) {
-    send_response_ex(fd, 200, "text/html", openapi_docs_html(), 0, extra_headers);
-}
-
-static void handle_get_openapi(int fd, const char *extra_headers) {
-    send_response_ex(fd, 200, "application/json", openapi_json(), 0, extra_headers);
-}
-
-/* Minimal extraction of {"id":"..."} — the cancel endpoint's only field.
- * Deliberately not routed through json_parse.c (whose helpers are file-
- * static and scoped to the fuller ChatRequest grammar); this mirrors the
- * lightweight hand-rolled scanning style already used by http_parse(). */
-static int extract_id_field(const char *json_body, char *out, size_t out_cap) {
-    if (!json_body || !out || out_cap == 0) return 0;
-    const char *key = strstr(json_body, "\"id\"");
-    if (!key) return 0;
-    const char *colon = strchr(key, ':');
-    if (!colon) return 0;
-    const char *p = colon + 1;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '"') return 0;
-    p++;
-    size_t i = 0;
-    while (*p && *p != '"' && i < out_cap - 1) out[i++] = *p++;
-    out[i] = '\0';
-    return i > 0;
-}
-
-static void handle_cancel(int fd, const char *body_start, size_t body_len,
-                           ApiContext *ctx, const char *extra_headers) {
-    char *body = (char *)malloc(body_len + 1);
-    if (!body) { send_error_ex(fd, 500, "OOM", extra_headers); return; }
-    memcpy(body, body_start, body_len);
-    body[body_len] = '\0';
-
-    char id[32];
-    if (!extract_id_field(body, id, sizeof(id))) {
-        free(body);
-        send_error_ex(fd, 400, "Missing 'id' field", extra_headers);
-        return;
-    }
-    free(body);
-
-    int matched = cancel_registry_request(&ctx->cancel, id);
-    if (matched) {
-        metrics_record_cancel(&ctx->metrics);
-        send_response_ex(fd, 200, "application/json",
-                          "{\"cancelled\":true}", 0, extra_headers);
-    } else {
-        send_error_ex(fd, 404, "No matching in-flight request", extra_headers);
-    }
-}
-
-/* Phase 23 stage 1: while a streaming request waits for the generation slot,
- * send the SSE headers once and then ": queued <position>" comments (also a
- * keep-alive). A failed write means the client left — abandon the wait. */
+/* What a chat request keeps alive while the engine holds its job. */
 typedef struct {
-    int fd;
-    int stream;
-    int headers_sent;
-    const char *extra_headers;
-} QueueWaitCtx;
+    EngineJob    job;
+    ChatRequest  req;
+    ApiContext  *ctx;
+    char        *prompt;            /* owned when free_prompt */
+    int          free_prompt;
+    const char  *roles[CHAT_MAX_MESSAGES];
+    const char  *contents[CHAT_MAX_MESSAGES];
+} ChatJob;
 
-static int queue_wait_notify(int position, void *userdata) {
-    QueueWaitCtx *w = (QueueWaitCtx *)userdata;
-    if (!w->stream) return 0;
-    if (!w->headers_sent) {
-        send_response_ex(w->fd, 200, "text/event-stream", NULL, 1, w->extra_headers);
-        w->headers_sent = 1;
-    }
-    char line[64];
-    int n = snprintf(line, sizeof(line), ": queued %d\n\n", position);
-    return write(w->fd, line, (size_t)n) != n;
+static void chat_job_free(EngineJob *job) {
+    ChatJob *cj = (ChatJob *)job;
+    if (cj->free_prompt) free(cj->prompt);
+    chat_request_free(&cj->req);
+    free(cj);
 }
 
-static void handle_chat_completions(int fd, const char *body_start, size_t body_len,
-                                    ApiContext *ctx, const char *extra_headers) {
-    /* Parse first — no shared state is touched — so the request's own
-     * settings (stream) are known while it waits for the slot. */
-    char *body = (char *)malloc(body_len + 1);
-    if (!body) { send_error_ex(fd, 500, "OOM", extra_headers); return; }
-    memcpy(body, body_start, body_len);
-    body[body_len] = '\0';
+/* Device thread: one exclusive generation — the sequential path, best-of,
+ * tree search, image input — exactly as the pre-libxtc handler ran it while
+ * holding the whole engine. */
+static int exclusive_piece(const char *piece, void *ud) {
+    return engine_job_piece((EngineJob *)ud, piece);
+}
 
-    ChatRequest req;
-    chat_request_init(&req);
+static int exclusive_abort(void *ud) {
+    return engine_job_cancelled((EngineJob *)ud);
+}
 
-    if (chat_request_parse(body, &req) != TN_OK) {
-        free(body);
-        chat_request_free(&req);
-        send_error_ex(fd, 400, "Invalid JSON in request body", extra_headers);
-        return;
-    }
-    free(body);
-
-    if (req.num_messages == 0) {
-        chat_request_free(&req);
-        send_error_ex(fd, 400, "No messages in request", extra_headers);
-        return;
-    }
-
-    /* Phase 30: best-of-N (server default --best-of, capped by --best-of-max)
-     * and step-level tree search (server --mcts*, request "mcts"). */
-    int best_of = (req.set_mask & CHAT_SET_BEST_OF) ? req.best_of : ctx->server_config.best_of;
-    if (best_of < 1) best_of = 1;
-    if (best_of > ctx->server_config.best_of_max) best_of = ctx->server_config.best_of_max;
-    MctsOptions mopt;
-    request_mcts_resolve(&req, &ctx->server_config.mcts, ctx->server_config.mcts_max, &mopt);
-    int wants_image = 0;
-    if (ctx->server_config.vision_path && ctx->server_config.proj_path)
-        for (int i = 0; i < req.num_messages; i++)
-            if (strcmp(req.messages[i].role, "user") == 0 && req.messages[i].image_data_url)
-                wants_image = 1;
-    /* Phase 23 stage 2b: plain chat requests share the engine through the
-     * parallel scheduler (one unit each); the rest need all of it. */
-    int batched = ctx->sched && best_of <= 1 && mopt.simulations <= 0 && !wants_image;
-    int units = batched ? 1 : engine_units(ctx);
-
-    /* With --parallel N, N batched requests run at once; otherwise one
-     * generation at a time. With --queue-size N, up to N requests wait their
-     * turn in arrival order (Phase 23 stage 1); otherwise (the default) a
-     * busy server answers 429 immediately. Unrelated routes
-     * (metrics/docs/static/cancel) never touch the queue. */
-    QueueWaitCtx qw = { fd, req.stream ? 1 : 0, 0, extra_headers };
-    GenQueueResult qr = gen_queue_acquire_n(&ctx->gen_queue, units,
-                                            ctx->server_config.queue_timeout_s * 1000,
-                                            queue_wait_notify, &qw);
-    if (qr == GEN_QUEUE_OK && !ctx->running) {   /* shutting down: don't start */
-        gen_queue_release_n(&ctx->gen_queue, units);
-        chat_request_free(&req);
-        if (!qw.headers_sent) send_error_ex(fd, 503, "Server is shutting down", extra_headers);
-        return;
-    }
-    if (qr != GEN_QUEUE_OK) {
-        chat_request_free(&req);
-        if (qr == GEN_QUEUE_ABORTED) return; /* client already gone */
-        const char *why = qr == GEN_QUEUE_TIMEOUT ? "Timed out waiting for the generation queue"
-                        : ctx->server_config.queue_size > 0 ? "Generation queue is full"
-                        : "Another generation is already in flight";
-        if (qw.headers_sent) {
-            char ev[160];
-            int n = snprintf(ev, sizeof(ev), "data: {\"error\":{\"message\":\"%s\",\"type\":\"server_error\"}}\n\n", why);
-            ssize_t wr = write(fd, ev, (size_t)n); (void)wr;
-        } else {
-            send_error_ex(fd, 429, why, extra_headers);
-        }
-        return;
-    }
-    int had_image = 0;
-    if (batched && !(ctx->server_config.vision_path && ctx->server_config.proj_path))
-        for (int i = 0; i < req.num_messages; i++)
-            if (strcmp(req.messages[i].role, "user") == 0 && req.messages[i].image_data_url) {
-                fprintf(stderr, "[vision] image_url provided but server has no --vision/--proj configured; ignoring image\n");
-                break;
-            }
-    if (!batched) {
-    pthread_mutex_lock(&ctx->generation_mutex); /* uncontended: the queue granted the engine */
+static void run_exclusive(EngineJob *job, void *ud) {
+    ChatJob *cj = (ChatJob *)job;
+    ApiContext *ctx = (ApiContext *)ud;
+    ChatRequest *req = &cj->req;
+    GenerationParams *gp = &job->gp;
 
     /* Every request is a fresh conversation rendered from its full message
      * history, so start from KV position 0. (2026-10-18: current_pos was
@@ -569,27 +513,25 @@ static void handle_chat_completions(int fd, const char *body_start, size_t body_
     ctx->run_state->current_pos = 0;
 
     /* Phase 22.2: image upload via the web UI's image_url content parts —
-     * inject the vision pipeline into the KV cache before compiling/
-     * generating the prompt, mirroring the CLI's --image handling.
-     * Best-effort: an image sent to a server with no --vision/--proj
-     * configured is logged and skipped (text-only fallback), matching the
-     * CLI's own behavior when --image is given without --vision/--proj. */
-    for (int i = req.num_messages - 1; i >= 0; i--) {
-        if (strcmp(req.messages[i].role, "user") != 0 || !req.messages[i].image_data_url) continue;
-
+     * inject the vision pipeline into the KV cache before generating. An image
+     * sent to a server with no --vision/--proj is skipped (text only). */
+    int had_image = 0;
+    for (int i = req->num_messages - 1; i >= 0; i--) {
+        if (strcmp(req->messages[i].role, "user") != 0 || !req->messages[i].image_data_url) continue;
         if (!ctx->server_config.vision_path || !ctx->server_config.proj_path) {
             fprintf(stderr, "[vision] image_url provided but server has no --vision/--proj configured; ignoring image\n");
             break;
         }
-
         unsigned char *img_bytes = NULL;
         size_t img_len = 0;
-        if (data_url_decode(req.messages[i].image_data_url, &img_bytes, &img_len) != TN_OK) {
+        if (data_url_decode(req->messages[i].image_data_url, &img_bytes, &img_len) != TN_OK) {
             fprintf(stderr, "[vision] failed to decode image_url data\n");
             break;
         }
-
-        char tmp_path[] = "/tmp/davros-vision-upload-XXXXXX";
+        const char *tmpdir = getenv("TMPDIR");
+        char tmp_path[512];
+        snprintf(tmp_path, sizeof(tmp_path), "%s/davros-vision-upload-XXXXXX",
+                 tmpdir && *tmpdir ? tmpdir : "/tmp");
         int tmp_fd = mkstemp(tmp_path);
         if (tmp_fd < 0) {
             fprintf(stderr, "[vision] failed to create temp file for uploaded image\n");
@@ -604,214 +546,370 @@ static void handle_chat_completions(int fd, const char *body_start, size_t body_
             unlink(tmp_path);
             break;
         }
-
-        /* static: safe because only one generation runs at a time
-         * (generation_mutex, held for the whole of this function). */
-        static char stripped_prompt_buf[8192];
-        const char *stripped_prompt = req.messages[i].content;
-        /* cfg/weights are declared const in ApiContext (text generation
-         * never mutates them); the vision pipeline's KV-cache injection
-         * needs non-const pointers even though it doesn't rewrite either —
-         * same underlying objects main.c's CLI path passes non-const. */
+        char stripped_buf[8192];
+        const char *stripped_prompt = req->messages[i].content;
+        /* cfg/weights are const in ApiContext (text generation never mutates
+         * them); the vision pipeline's KV injection takes non-const pointers
+         * to the same objects main.c's CLI path passes. */
         had_image = 1;
         vision_pipeline_run(tmp_path, ctx->server_config.vision_path, ctx->server_config.proj_path,
                             (Config *)ctx->cfg, (TransformerWeights *)ctx->weights, ctx->run_state,
                             ctx->moe_cfg, ctx->tok, ctx->tp,
-                            req.messages[i].content, stripped_prompt_buf, sizeof(stripped_prompt_buf),
+                            req->messages[i].content, stripped_buf, sizeof(stripped_buf),
                             &stripped_prompt);
         unlink(tmp_path);
-
-        if (stripped_prompt != req.messages[i].content) {
-            char *new_content = strdup(stripped_prompt);
-            if (new_content) {
-                free(req.messages[i].content);
-                req.messages[i].content = new_content;
+        if (stripped_prompt != req->messages[i].content) {
+            char *nc = strdup(stripped_prompt);
+            if (nc) {
+                for (int k = 0; k < gp->n_messages; k++)
+                    if (cj->contents[k] == req->messages[i].content) cj->contents[k] = nc;
+                if (job->prompt == req->messages[i].content) job->prompt = nc;
+                free(req->messages[i].content);
+                req->messages[i].content = nc;
             }
         }
         break;
     }
-    } /* !batched */
 
-    /* Compile messages into a single prompt.
-     * If the tokenizer has an embedded chat template (GGUF), generate()
-     * handles template application internally.  For legacy tokenizers without
-     * a built-in template, we apply a template here. */
-    char *prompt = NULL;
-    int free_prompt = 0;
+    /* Phase 21.5: reuse the KV prefix shared with the previous request. */
+    if (had_image) prefix_cache_reset(&ctx->prefix_cache);   /* vision prefill rewrote KV */
+    if (job->use_cache && ctx->prefix_cache.tokens) {
+        gp->prefix_cache = &ctx->prefix_cache;
+        gp->prompt_store = &ctx->prompt_store;
+    } else {
+        prefix_cache_reset(&ctx->prefix_cache);   /* KV is about to be overwritten */
+    }
 
-    /* Resolve generation settings: server defaults (CLI flags) overlaid
-     * with whatever the client sent, clamped to valid ranges. */
-    GenerationParams gp;
-    request_params_resolve(&req, &ctx->server_config.gen_defaults,
-                           api_max_tokens_limit(ctx), &gp);
+    if (job->mcts.simulations > 0) {
+        const char *question = "";
+        for (int i = req->num_messages - 1; i >= 0; i--)
+            if (req->messages[i].content && strcmp(req->messages[i].role, "user") == 0) {
+                question = req->messages[i].content;
+                break;
+            }
+        if (generate_mcts(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg, ctx->tok, ctx->tp,
+                          job->prompt, question, gp, &job->mcts, ctx->prm, exclusive_piece, job,
+                          exclusive_abort, &job->mcts_result) != TN_OK &&
+            job->stats.completion_tokens == 0)
+            job->stats.finish_reason = GEN_FINISH_ERROR;
+    } else if (job->best_of > 1) {
+        generate_best_of(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg,
+                         ctx->tok, ctx->tp, job->prompt, gp, job->best_of, BEST_OF_SCORE_MEAN_LOGPROB,
+                         exclusive_piece, job, exclusive_abort, &job->best_of_result);
+    } else {
+        generate_ex(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg,
+                    ctx->tok, ctx->tp, job->prompt, gp, exclusive_piece, job);
+    }
+}
 
-    const char *roles[CHAT_MAX_MESSAGES];
-    const char *contents[CHAT_MAX_MESSAGES];
+/* Builds the engine job from a parsed request: generation settings, prompt
+ * (or the message list for the model's own template), batching. Returns 0,
+ * or an HTTP status with *why set. */
+static int chat_job_build(ChatJob *cj, const char **why) {
+    ApiContext *ctx = cj->ctx;
+    ChatRequest *req = &cj->req;
+    EngineJob *job = &cj->job;
 
+    /* Phase 30: best-of-N (server default --best-of, capped by --best-of-max)
+     * and step-level tree search (server --mcts*, request "mcts"). */
+    int best_of = (req->set_mask & CHAT_SET_BEST_OF) ? req->best_of : ctx->server_config.best_of;
+    if (best_of < 1) best_of = 1;
+    if (best_of > ctx->server_config.best_of_max) best_of = ctx->server_config.best_of_max;
+    job->best_of = best_of;
+    request_mcts_resolve(req, &ctx->server_config.mcts, ctx->server_config.mcts_max, &job->mcts);
+    int has_image = 0;
+    for (int i = 0; i < req->num_messages; i++)
+        if (strcmp(req->messages[i].role, "user") == 0 && req->messages[i].image_data_url) has_image = 1;
+    int vision = ctx->server_config.vision_path && ctx->server_config.proj_path;
+    if (has_image && !vision)
+        fprintf(stderr, "[vision] image_url provided but server has no --vision/--proj configured; ignoring image\n");
+    /* Phase 23 stage 2b: plain chat requests share the engine through the
+     * batch core (one unit each); the rest need all of it. */
+    job->kind = (ctx->engine.core && best_of <= 1 && job->mcts.simulations <= 0 && !(has_image && vision))
+                ? ENGINE_JOB_BATCHED : ENGINE_JOB_EXCLUSIVE;
+
+    /* Resolve generation settings: server defaults (CLI flags) overlaid with
+     * whatever the client sent, clamped to valid ranges. */
+    request_params_resolve(req, &ctx->server_config.gen_defaults, api_max_tokens_limit(ctx), &job->gp);
     /* Per-request templates only when the operator allows them. */
-    if (!ctx->server_config.allow_request_template) gp.chat_template = NULL;
+    if (!ctx->server_config.allow_request_template) job->gp.chat_template = NULL;
 
-    if (ctx->tok->chat_template || gp.chat_template) {
+    if (ctx->tok->chat_template || job->gp.chat_template) {
         /* GGUF tokenizer: the model's own Jinja template renders the whole
          * conversation (system/user/assistant turns). 2026-10-18: this used
          * to forward only the last user message, silently dropping all
-         * earlier turns and any system message — multi-turn chat in the web
-         * UI had no memory. */
+         * earlier turns and any system message. */
         int n = 0;
-        for (int i = 0; i < req.num_messages && n < CHAT_MAX_MESSAGES; i++) {
-            if (!req.messages[i].content) continue;
-            roles[n] = req.messages[i].role[0] ? req.messages[i].role : "user";
-            contents[n++] = req.messages[i].content;
+        for (int i = 0; i < req->num_messages && n < CHAT_MAX_MESSAGES; i++) {
+            if (!req->messages[i].content) continue;
+            cj->roles[n] = req->messages[i].role[0] ? req->messages[i].role : "user";
+            cj->contents[n++] = req->messages[i].content;
         }
-        gp.roles = roles;
-        gp.contents = contents;
-        gp.n_messages = n;
-        prompt = (char *)(n > 0 ? contents[n - 1] : "");
+        job->gp.roles = cj->roles;
+        job->gp.contents = cj->contents;
+        job->gp.n_messages = n;
+        job->prompt = n > 0 ? cj->contents[n - 1] : "";
     } else {
-        /* Legacy tokenizer: compile all messages into a formatted prompt */
+        /* Legacy tokenizer: compile all messages into a formatted prompt. */
         char *compiled = (char *)malloc(HTTP_MAX_PROMPT_BYTES);
-        if (!compiled) { chat_request_free(&req); release_generation_slot(ctx, units, !batched); send_error_ex(fd, 500, "OOM", extra_headers); return; }
+        if (!compiled) { *why = "OOM"; return 500; }
         ChatTemplateType tmpl = ctx->server_config.chat_format >= 0
                                 ? (ChatTemplateType)ctx->server_config.chat_format
                                 : chat_template_detect_vocab(ctx->tok);
         /* Message text is content, never chat markup (prompt-injection
          * defence, 2026-10-22): neutralise control tokens before the
-         * built-in formats wrap it in their own. */
-        int neutral_ok = 1;
-        for (int i = 0; i < req.num_messages && neutral_ok; i++) {
-            if (!req.messages[i].content) continue;
-            char *safe = tokenizer_neutralize_control(ctx->tok, req.messages[i].content);
-            if (!safe) { neutral_ok = 0; break; }   /* fail closed */
-            free(req.messages[i].content);
-            req.messages[i].content = safe;
+         * built-in formats wrap it in their own. Fails closed. */
+        for (int i = 0; i < req->num_messages; i++) {
+            if (!req->messages[i].content) continue;
+            char *safe = tokenizer_neutralize_control(ctx->tok, req->messages[i].content);
+            if (!safe) { free(compiled); *why = "OOM"; return 500; }
+            free(req->messages[i].content);
+            req->messages[i].content = safe;
         }
-        if (!neutral_ok) {
+        if (chat_compile_prompt(req, tmpl, compiled, HTTP_MAX_PROMPT_BYTES) != TN_OK) {
             free(compiled);
-            chat_request_free(&req);
-            release_generation_slot(ctx, units, !batched);
-            send_error_ex(fd, 500, "OOM", extra_headers);
-            return;
+            *why = "Prompt compilation failed";
+            return 500;
         }
-        if (chat_compile_prompt(&req, tmpl, compiled, HTTP_MAX_PROMPT_BYTES) != TN_OK) {
-            free(compiled);
-            chat_request_free(&req);
-            release_generation_slot(ctx, units, !batched);
-            send_error_ex(fd, 500, "Prompt compilation failed", extra_headers);
-            return;
-        }
-        prompt     = compiled;
-        free_prompt = 1;
+        cj->prompt = compiled;
+        cj->free_prompt = 1;
+        job->prompt = compiled;
     }
 
-    /* Generate a request ID */
+    /* Phase 21.5: reuse the KV prefix unless disabled server-wide
+     * (--prompt-cache off) or for this request. */
+    job->use_cache = (req->set_mask & CHAT_SET_CACHE_PROMPT) ? req->cache_prompt
+                                                             : ctx->server_config.prompt_cache;
     char id[32];
     make_id(id, sizeof(id));
-
-    /* Set up streaming state */
-    StreamState st;
-    memset(&st, 0, sizeof(st));
-    st.conn_fd      = fd;
-    st.is_streaming = req.stream;
-    st.cancel       = &ctx->cancel;
-    snprintf(st.id, sizeof(st.id), "%s", id);
-    snprintf(st.public_id, sizeof(st.public_id), "chatcmpl-%s", id);
-
-    if (req.stream && !qw.headers_sent) {
-        /* Send SSE headers before starting generation */
-        send_response_ex(fd, 200, "text/event-stream", NULL, 1, extra_headers);
-    }
-
-    /* Register under public_id — the same "chatcmpl-<id>" string the client
-     * observes in the stream, and therefore what it will send back to
+    /* The client sees "chatcmpl-<id>" in the response and sends it back to
      * POST /v1/chat/completions/cancel. */
-    cancel_registry_begin(&ctx->cancel, st.public_id);
+    snprintf(job->public_id, sizeof(job->public_id), "chatcmpl-%s", id);
+    job->requester = xtc_self();
+    job->free_fn = chat_job_free;
+    return 0;
+}
 
-    /* Run inference */
-    /* Phase 21.5: reuse the KV prefix shared with the previous request unless
-     * disabled server-wide (--prompt-cache off) or for this request. */
-    int use_cache = (req.set_mask & CHAT_SET_CACHE_PROMPT) ? req.cache_prompt
-                                                           : ctx->server_config.prompt_cache;
-    if (!batched) {
-        if (had_image) prefix_cache_reset(&ctx->prefix_cache); /* vision prefill rewrote KV */
-        if (use_cache && ctx->prefix_cache.tokens) {
-            gp.prefix_cache = &ctx->prefix_cache;
-            gp.prompt_store = &ctx->prompt_store;
-        }
-        else prefix_cache_reset(&ctx->prefix_cache); /* KV is about to be overwritten */
-    }
+typedef struct {
+    ChatJob *cj;
+    const char *body;
+    int rc;
+} ParseCall;
 
-    GenerationStats gstats;
-    memset(&gstats, 0, sizeof(gstats));
-    gp.stats = &gstats;
-    BestOfResult bres;
-    memset(&bres, 0, sizeof(bres));
-    MctsResult mres;
-    memset(&mres, 0, sizeof(mres));
-    if (batched) {
-        batch_scheduler_generate(ctx->sched, prompt, &gp, use_cache,
-                                 streaming_token_callback, &st);
-    } else if (mopt.simulations > 0) {
-        const char *question = "";
-        for (int i = req.num_messages - 1; i >= 0; i--)
-            if (req.messages[i].content && strcmp(req.messages[i].role, "user") == 0) {
-                question = req.messages[i].content;
-                break;
+static int pool_parse(void *arg) {
+    ParseCall *p = (ParseCall *)arg;
+    p->rc = chat_request_parse(p->body, &p->cj->req);
+    return 0;
+}
+
+/* Output side of one chat request, on the request proc. */
+typedef struct {
+    Conn        *c;
+    ApiContext  *ctx;
+    ChatJob     *cj;
+    const char  *extra_headers;
+    int          stream;
+    int          headers_sent;
+    int          client_gone;
+    char        *accum;            /* non-streaming text */
+    size_t       accum_len, accum_cap;
+    long long    tokens_emitted;
+} ChatOut;
+
+static void chat_out_headers(ChatOut *o) {
+    if (o->headers_sent) return;
+    send_response_ex(o->c, 200, "text/event-stream", NULL, 1, o->extra_headers);
+    o->headers_sent = 1;
+}
+
+static void cancel_own_job(ChatOut *o) {
+    EngineCancelMsg m;
+    memset(&m, 0, sizeof(m));
+    m.kind = ENGINE_CANCEL;
+    m.reply_to = xtc_self();
+    snprintf(m.public_id, sizeof(m.public_id), "%s", o->cj->job.public_id);
+    (void)xtc_send(engine_pid(o->ctx), &m, sizeof(m));
+}
+
+/* Delivers NUL-separated pieces to the client (or the accumulator). */
+static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
+    const char *end = p + len;
+    const char *raw_id = o->cj->job.public_id + strlen("chatcmpl-");
+    while (p < end) {
+        size_t n = strnlen(p, (size_t)(end - p));
+        o->tokens_emitted++;
+        if (o->client_gone) { /* drop */ }
+        else if (o->stream) {
+            chat_out_headers(o);
+            /* 2026-10-22: a failed write means the client left — stop instead
+             * of generating the rest of the reply for nobody. */
+            if (sse_write_token_dl(o->c->fd, raw_id, p, io_deadline(o->ctx)) < 0) {
+                o->client_gone = 1;
+                cancel_own_job(o);
             }
-        if (generate_mcts(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg, ctx->tok, ctx->tp,
-                          prompt, question, &gp, &mopt, ctx->prm, streaming_token_callback, &st,
-                          best_of_abort_check, &mres) != TN_OK && gstats.completion_tokens == 0)
-            gstats.finish_reason = GEN_FINISH_ERROR;
-    } else if (best_of > 1) {
-        generate_best_of(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg,
-                         ctx->tok, ctx->tp, prompt, &gp, best_of, BEST_OF_SCORE_MEAN_LOGPROB,
-                         streaming_token_callback, &st, best_of_abort_check, &bres);
-    } else {
-        generate_ex(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg,
-                    ctx->tok, ctx->tp, prompt, &gp,
-                    streaming_token_callback, &st);
+        } else {
+            if (o->accum_len + n + 1 > o->accum_cap) {
+                size_t cap = o->accum_cap ? o->accum_cap * 2 : 4096;
+                while (cap < o->accum_len + n + 1) cap *= 2;
+                char *nb = (char *)realloc(o->accum, cap);
+                if (!nb) { o->client_gone = 1; cancel_own_job(o); }
+                else { o->accum = nb; o->accum_cap = cap; }
+            }
+            if (!o->client_gone) {
+                memcpy(o->accum + o->accum_len, p, n);
+                o->accum_len += n;
+                o->accum[o->accum_len] = '\0';
+            }
+        }
+        p += n + 1;
     }
-    const char *finish_reason = gen_finish_reason_str(gstats.finish_reason);
+}
 
-    cancel_registry_end(&ctx->cancel, st.public_id);
-    metrics_add_tokens(&ctx->metrics, st.tokens_emitted);
-
-    if (gstats.finish_reason == GEN_FINISH_ERROR && !req.stream) {
+static void chat_out_finish(ChatOut *o) {
+    EngineJob *job = &o->cj->job;
+    GenerationStats *gs = &job->stats;
+    const char *raw_id = job->public_id + strlen("chatcmpl-");
+    const char *finish_reason = gen_finish_reason_str(gs->finish_reason);
+    metrics_add_tokens(&o->ctx->metrics, o->tokens_emitted);
+    if (o->client_gone) return;
+    if (gs->finish_reason == GEN_FINISH_ERROR && !o->stream) {
         /* Nothing was generated because the prompt could not be prepared
-         * (template render or tokenization failed) — report it instead of an
-         * empty 200 completion. */
-        free(st.accum_buf);
-        if (free_prompt) free(prompt);
-        chat_request_free(&req);
-        release_generation_slot(ctx, units, !batched);
-        send_error_ex(fd, 400, "Prompt could not be tokenized for this model", extra_headers);
+         * (template render or tokenization failed) — report it instead of
+         * an empty 200 completion. */
+        send_error_ex(o->c, 400, "Prompt could not be tokenized for this model", o->extra_headers);
+        return;
+    }
+    if (o->stream) {
+        chat_out_headers(o);
+        sse_write_done_dl(o->c->fd, raw_id, finish_reason, gs->prompt_tokens,
+                          gs->completion_tokens, gs->cached_tokens, io_deadline(o->ctx));
+    } else {
+        /* 2026-07-15: build the JSON body first so Content-Length is right. */
+        char *json = sse_format_full_response_ex(raw_id, o->accum ? o->accum : "", finish_reason,
+                                                 gs->prompt_tokens, gs->completion_tokens,
+                                                 gs->cached_tokens);
+        if (json && job->mcts.simulations > 0) json = append_mcts_json(json, &job->mcts_result);
+        else if (json && job->best_of > 1) json = append_best_of_json(json, &job->best_of_result);
+        send_response_ex(o->c, 200, "application/json", json, 0, o->extra_headers);
+        free(json);
+    }
+}
+
+static void handle_chat_completions(Conn *c, const char *body_start, size_t body_len,
+                                    ApiContext *ctx, const char *extra_headers) {
+    char *body = copy_body(body_start, body_len);
+    if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    ChatJob *cj = (ChatJob *)calloc(1, sizeof(*cj));
+    if (!cj) { free(body); send_error_ex(c, 500, "OOM", extra_headers); return; }
+    cj->ctx = ctx;
+    chat_request_init(&cj->req);
+    ParseCall pc = { cj, body, TN_OK };
+    if (body_len > HTTP_PARSE_ON_POOL) run_on_pool(pool_parse, &pc);   /* image uploads */
+    else pool_parse(&pc);
+    free(body);
+    if (pc.rc != TN_OK) {
+        chat_job_free(&cj->job);
+        send_error_ex(c, 400, "Invalid JSON in request body", extra_headers);
+        return;
+    }
+    if (cj->req.num_messages == 0) {
+        chat_job_free(&cj->job);
+        send_error_ex(c, 400, "No messages in request", extra_headers);
+        return;
+    }
+    const char *why = NULL;
+    int st = chat_job_build(cj, &why);
+    if (st != 0) {
+        chat_job_free(&cj->job);
+        send_error_ex(c, st, why, extra_headers);
         return;
     }
 
-    if (req.stream) {
-        sse_write_done_ex(fd, id, finish_reason,
-                          gstats.prompt_tokens, gstats.completion_tokens,
-                          gstats.cached_tokens);
-    } else {
-        /* 2026-07-15: build the JSON body FIRST so Content-Length reflects
-         * its real size. The previous code sent "Content-Length: 0" (NULL
-         * body) and only then wrote the actual JSON via a second write() —
-         * conformant HTTP clients stop reading at 0 bytes and never see it. */
-        const char *text = st.accum_buf ? st.accum_buf : "";
-        char *json = sse_format_full_response_ex(id, text, finish_reason,
-                                                 gstats.prompt_tokens,
-                                                 gstats.completion_tokens,
-                                                 gstats.cached_tokens);
-        if (json && mopt.simulations > 0) json = append_mcts_json(json, &mres);
-        else if (json && best_of > 1) json = append_best_of_json(json, &bres);
-        send_response_ex(fd, 200, "application/json", json, 0, extra_headers);
-        free(json);
+    xtc_pid_t eng = engine_pid(ctx);
+    uint64_t eref = 0;
+    EngineAdmitMsg am = { ENGINE_ADMIT, &cj->job };
+    if (!atomic_load(&ctx->running) || xtc_pid_is_none(eng) ||
+        xtc_monitor(eng, &eref) != XTC_OK || xtc_send(eng, &am, sizeof(am)) != XTC_OK) {
+        chat_job_free(&cj->job);
+        send_error_ex(c, 503, "Server is shutting down", extra_headers);
+        return;
     }
 
-    free(st.accum_buf);
-    if (free_prompt) free(prompt);
-    chat_request_free(&req);
-    release_generation_slot(ctx, units, !batched);
+    ChatOut o;
+    memset(&o, 0, sizeof(o));
+    o.c = c; o.ctx = ctx; o.cj = cj; o.extra_headers = extra_headers;
+    o.stream = cj->req.stream;
+    int owned = 0;                  /* the engine handed the job back */
+    while (!owned) {
+        /* Wait for engine messages; also notice the client hanging up. */
+        uint32_t rev = 0;
+        int rc = o.client_gone ? XTC_E_INVAL
+                               : xtc_proc_wait_fd(c->fd, XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR, -1, &rev);
+        if (rc == XTC_OK && (rev & (XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR))) {
+            char tmp[256];
+            long n = conn_read_some(c->fd, tmp, sizeof(tmp), conn_deadline(1));
+            if (n <= 0 || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {   /* EOF: the client left */
+                o.client_gone = 1;
+                cancel_own_job(&o);
+            }
+        }
+        void *msg = NULL;
+        size_t sz = 0;
+        while (xtc_recv(&msg, &sz, o.client_gone ? -1 : 0) == XTC_OK) {
+            xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+            uint8_t kind = sz ? ((uint8_t *)msg)[0] : 0;
+            if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) {
+                xtc_free(msg);
+                if (xtc_pid_eq(di.pid, eng)) {     /* engine gone: the job is lost */
+                    /* shortcut: cj is leaked, not freed: after an engine crash the device
+                     * thread may still be running it. P3 restart semantics (the new engine
+                     * reclaims the old engine's jobs once the device is idle) fixes this. */
+                    if (!o.client_gone) {
+                        if (o.headers_sent) send_sse_error(c, "Engine restarted");
+                        else send_error_ex(c, 503, "Engine restarted", extra_headers);
+                    }
+                    free(o.accum);
+                    return;
+                }
+                continue;
+            }
+            if (kind == ENGINE_PIECES) {
+                chat_out_pieces(&o, (const char *)msg + 1, sz - 1);
+            } else if (kind == ENGINE_QUEUED && sz >= sizeof(EngineQueuedMsg)) {
+                /* Phase 23 stage 1: streaming clients see their position
+                 * (also a keep-alive). A failed write means they left. */
+                if (o.stream && !o.client_gone) {
+                    chat_out_headers(&o);
+                    char line[64];
+                    int ln = snprintf(line, sizeof(line), ": queued %d\n\n",
+                                      ((EngineQueuedMsg *)msg)->position);
+                    if (conn_write_all(c->fd, line, (size_t)ln, io_deadline(ctx)) != 0) {
+                        o.client_gone = 1;
+                        cancel_own_job(&o);
+                    }
+                }
+            } else if (kind == ENGINE_STARTED) {
+                if (o.stream && !o.client_gone) chat_out_headers(&o);
+            } else if (kind == ENGINE_DONE) {
+                owned = 1;
+            } else if (kind == ENGINE_REJECTED) {
+                owned = 1;
+                if (!o.client_gone) {
+                    if (o.headers_sent) send_sse_error(c, cj->job.reject_why);
+                    else send_error_ex(c, cj->job.reject_status, cj->job.reject_why, extra_headers);
+                }
+                o.client_gone = 1;   /* nothing more to send */
+            }
+            xtc_free(msg);
+            if (owned) break;
+        }
+    }
+    if (cj->job.reject_status == 0) chat_out_finish(&o);
+    free(o.accum);
+    chat_job_free(&cj->job);
 }
+
+/* ── Per-connection request proc ─────────────────────────────────────────── */
 
 /* ── HTTP request parser ─────────────────────────────────────────────────── */
 
@@ -898,79 +996,81 @@ static int http_parse(const char *buf, size_t buf_len, HttpRequest *req) {
     return 1;
 }
 
-/* ── Per-connection handler ──────────────────────────────────────────────── */
-
-static void handle_connection(int fd, ApiContext *ctx) {
-    /* Receive the full request (including body) */
-    char   *recv_buf = (char *)malloc(HTTP_RECV_BUF);
-    if (!recv_buf) { close(fd); return; }
-    size_t  total    = 0;
-    size_t  cap      = HTTP_RECV_BUF;
-
-    /* Read until we have headers + full body */
+/* Reads the whole request (headers + body). Returns the buffer (NUL-terminated,
+ * *total bytes) or NULL after answering 413 or giving up (EOF, deadline). */
+static char *read_request(Conn *c, size_t *total_out) {
+    size_t cap = HTTP_RECV_BUF, total = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return NULL;
     int headers_done = 0;
-    int content_length = -1;
+    long content_length = -1;
     size_t header_end = 0;
-
+    int64_t dl = io_deadline(c->ctx);
     while (total < HTTP_MAX_BODY_BYTES + 4096) {
-        ssize_t n = recv(fd, recv_buf + total, cap - total - 1, 0);
+        long n = conn_read_some(c->fd, buf + total, cap - total - 1, dl);
         if (n <= 0) break;
         total += (size_t)n;
-        recv_buf[total] = '\0';
-
+        buf[total] = '\0';
         if (!headers_done) {
-            char *hdrs_end = strstr(recv_buf, "\r\n\r\n");
-            if (!hdrs_end) hdrs_end = strstr(recv_buf, "\n\n");
+            char *hdrs_end = strstr(buf, "\r\n\r\n");
+            size_t sep = 4;
+            if (!hdrs_end) { hdrs_end = strstr(buf, "\n\n"); sep = 2; }
             if (hdrs_end) {
                 headers_done = 1;
-                header_end = (size_t)(hdrs_end - recv_buf)
-                             + (strstr(recv_buf, "\r\n\r\n") ? 4 : 2);
-
-                /* Extract Content-Length from headers */
-                char *cl = strcasestr(recv_buf, "content-length:");
-                if (cl) content_length = atoi(cl + 15);
-
-                /* 2026-07-15: pre-existing bug — a request with no
-                 * Content-Length (the normal case for GET/HEAD/OPTIONS, and
-                 * any bodyless POST) has content_length == -1 forever, so
-                 * the old "stop once we have the full body" check below
-                 * never fired and recv() blocked indefinitely waiting for
-                 * bytes that were never coming (client already sent its
-                 * full request and is waiting on OUR response). No
-                 * Content-Length means no body is expected — stop reading
-                 * as soon as headers are complete. */
+                header_end = (size_t)(hdrs_end - buf) + sep;
+                char *cl = strcasestr(buf, "content-length:");
+                if (cl && cl < hdrs_end) content_length = atol(cl + 15);
+                /* No Content-Length: no body expected (GET/HEAD/OPTIONS and
+                 * bodyless POST) — stop at the end of the headers.
+                 * (2026-07-15: reading on blocked forever.) */
                 if (content_length < 0) break;
-
-                /* If we already have the full body, stop reading */
+                if (content_length > HTTP_MAX_BODY_BYTES) {
+                    send_error(c, 413, "Request body too large");
+                    free(buf);
+                    return NULL;
+                }
                 if (total >= header_end + (size_t)content_length) break;
             }
-        } else {
-            if (content_length >= 0 &&
-                total >= header_end + (size_t)content_length) break;
+        } else if (content_length >= 0 && total >= header_end + (size_t)content_length) {
+            break;
         }
-
-        /* Grow buffer if needed */
         if (cap - total < 1024) {
             size_t new_cap = cap * 2;
             if (new_cap > HTTP_MAX_BODY_BYTES + 8192) {
-                send_error(fd, 413, "Request body too large");
-                free(recv_buf);
-                close(fd);
-                return;
+                send_error(c, 413, "Request body too large");
+                free(buf);
+                return NULL;
             }
-            char *new_buf = (char *)realloc(recv_buf, new_cap);
-            if (!new_buf) break;
-            recv_buf = new_buf;
+            char *nb = (char *)realloc(buf, new_cap);
+            if (!nb) break;
+            buf = nb;
             cap = new_cap;
         }
     }
-    recv_buf[total] = '\0';
+    if (total == 0 || !headers_done) { free(buf); return NULL; }
+    buf[total] = '\0';
+    *total_out = total;
+    return buf;
+}
+
+static int pool_static(void *arg) {
+    void **a = (void **)arg;
+    Conn *c = (Conn *)a[0];
+    *(int *)a[3] = static_assets_serve_dl(c->fd, (const char *)a[1], &c->ctx->server_config,
+                                          (const char *)a[2], io_deadline(c->ctx));
+    return 0;
+}
+
+static void handle_connection(Conn *c) {
+    ApiContext *ctx = c->ctx;
+    size_t total = 0;
+    char *recv_buf = read_request(c, &total);
+    if (!recv_buf) return;
 
     HttpRequest req;
     if (!http_parse(recv_buf, total, &req)) {
-        send_error(fd, 400, "Malformed HTTP request");
+        send_error(c, 400, "Malformed HTTP request");
         free(recv_buf);
-        close(fd);
         return;
     }
 
@@ -979,140 +1079,197 @@ static void handle_connection(int fd, ApiContext *ctx) {
     extra_headers[0] = '\0';
     if (ctx->server_config.cors.enabled) {
         cors_format_headers(&ctx->server_config.cors,
-                             req.has_origin ? req.origin : NULL,
-                             extra_headers, sizeof(extra_headers));
+                            req.has_origin ? req.origin : NULL,
+                            extra_headers, sizeof(extra_headers));
     }
-
     int is_health = (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/health") == 0);
-    int is_preflight = (strcmp(req.method, "OPTIONS") == 0);
-
-    if (is_preflight) {
-        send_response_ex(fd, 204, "text/plain", NULL, 0, extra_headers);
+    if (strcmp(req.method, "OPTIONS") == 0) {
+        send_response_ex(c, 204, "text/plain", NULL, 0, extra_headers);
         free(recv_buf);
-        close(fd);
         return;
     }
-
     if (!is_health &&
         !auth_check_request(&ctx->server_config.auth,
-                             req.has_authorization ? req.authorization : NULL)) {
+                            req.has_authorization ? req.authorization : NULL)) {
         metrics_record_request(&ctx->metrics, 401);
-        send_error_ex(fd, 401, "Unauthorized", extra_headers);
+        send_error_ex(c, 401, "Unauthorized", extra_headers);
         free(recv_buf);
-        close(fd);
         return;
     }
 
     /* ── Route dispatch ──────────────────────────────────────────────────── */
     int status = 200;
-    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/v1/models") == 0) {
-        handle_get_models(fd, ctx, extra_headers);
-    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/v1/config") == 0) {
-        handle_get_config(fd, ctx, extra_headers);
-    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/config/defaults") == 0) {
-        status = handle_config_save(fd, req.body, req.body_len, req.content_type,
+    int get = strcmp(req.method, "GET") == 0, post = strcmp(req.method, "POST") == 0;
+    if (get && strcmp(req.path, "/v1/models") == 0) {
+        handle_get_models(c, ctx, extra_headers);
+    } else if (get && strcmp(req.path, "/v1/config") == 0) {
+        handle_get_config(c, ctx, extra_headers);
+    } else if (post && strcmp(req.path, "/v1/config/defaults") == 0) {
+        status = handle_config_save(c, req.body, req.body_len, req.content_type,
                                     req.has_origin ? req.origin : NULL, req.host, ctx, extra_headers);
-    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/v1/update") == 0) {
-        send_json_heap(fd, 200, api_update_json(0), extra_headers);
-    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/update/check") == 0) {
-        send_json_heap(fd, 200, api_update_json(1), extra_headers);
-    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/v1/prompt_cache") == 0) {
-        handle_prompt_cache_stats(fd, ctx, extra_headers);
-    } else if (strcmp(req.method, "POST") == 0 &&
-               strcmp(req.path, "/v1/prompt_cache/clear") == 0) {
-        status = handle_prompt_cache_clear(fd, ctx, extra_headers);
-    } else if (strcmp(req.method, "POST") == 0 &&
-               strcmp(req.path, "/v1/watermark/detect") == 0) {
-        status = handle_watermark_detect(fd, req.body, req.body_len, ctx, extra_headers);
-    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/health") == 0) {
-        /* Always available, regardless of --web-ui — distinct from "/",
-         * which now serves the web UI (Phase 22.2). */
-        handle_health(fd, extra_headers);
-    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/metrics") == 0) {
+    } else if (get && strcmp(req.path, "/v1/update") == 0) {
+        handle_update(c, 0, extra_headers);
+    } else if (post && strcmp(req.path, "/v1/update/check") == 0) {
+        handle_update(c, 1, extra_headers);
+    } else if (get && strcmp(req.path, "/v1/prompt_cache") == 0) {
+        handle_prompt_cache_stats(c, ctx, extra_headers);
+    } else if (post && strcmp(req.path, "/v1/prompt_cache/clear") == 0) {
+        status = handle_prompt_cache_clear(c, ctx, extra_headers);
+    } else if (post && strcmp(req.path, "/v1/watermark/detect") == 0) {
+        status = handle_watermark_detect(c, req.body, req.body_len, ctx, extra_headers);
+    } else if (is_health) {
+        /* Always available, regardless of --web-ui — distinct from "/". */
+        handle_health(c, extra_headers);
+    } else if (get && strcmp(req.path, "/metrics") == 0) {
         if (ctx->server_config.metrics.enabled) {
-            handle_get_metrics(fd, ctx, extra_headers);
+            handle_get_metrics(c, ctx, extra_headers);
         } else {
             status = 404;
-            send_error_ex(fd, 404, "Metrics disabled (start with --metrics)", extra_headers);
+            send_error_ex(c, 404, "Metrics disabled (start with --metrics)", extra_headers);
         }
-    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/docs") == 0) {
-        handle_get_docs(fd, extra_headers);
-    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/openapi.json") == 0) {
-        handle_get_openapi(fd, extra_headers);
-    } else if (strcmp(req.method, "POST") == 0 &&
-               strcmp(req.path, "/v1/chat/completions") == 0) {
-        handle_chat_completions(fd, req.body, req.body_len, ctx, extra_headers);
-    } else if (strcmp(req.method, "POST") == 0 &&
-               strcmp(req.path, "/v1/chat/completions/cancel") == 0) {
-        handle_cancel(fd, req.body, req.body_len, ctx, extra_headers);
-    } else if (strcmp(req.method, "GET") == 0 &&
-               ctx->server_config.web_ui != WEBUI_MODE_OFF) {
-        /* Web UI (Phase 22.2): "/" and files under "/assets/", placed after
-         * every API route so nothing above is ever shadowed. Any other
-         * unmatched GET also falls through here for client-side SPA routing. */
-        status = static_assets_serve(fd, req.path, &ctx->server_config, extra_headers);
+    } else if (get && strcmp(req.path, "/docs") == 0) {
+        handle_get_docs(c, extra_headers);
+    } else if (get && strcmp(req.path, "/openapi.json") == 0) {
+        handle_get_openapi(c, extra_headers);
+    } else if (post && strcmp(req.path, "/v1/chat/completions") == 0) {
+        handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers);
+    } else if (post && strcmp(req.path, "/v1/chat/completions/cancel") == 0) {
+        handle_cancel(c, req.body, req.body_len, ctx, extra_headers);
+    } else if (get && ctx->server_config.web_ui != WEBUI_MODE_OFF) {
+        /* Web UI (Phase 22.2): "/" and files under "/assets/", after every
+         * API route so nothing above is shadowed. Other unmatched GETs fall
+         * through here for client-side SPA routing. Files from --static-dir
+         * are read on the blocking pool. */
+        if (ctx->server_config.static_dir) {
+            void *a[4] = { c, req.path, extra_headers, &status };
+            run_on_pool(pool_static, a);
+        } else {
+            status = static_assets_serve_dl(c->fd, req.path, &ctx->server_config, extra_headers,
+                                            io_deadline(ctx));
+        }
     } else {
         status = 404;
-        send_error_ex(fd, 404, "Not found", extra_headers);
+        send_error_ex(c, 404, "Not found", extra_headers);
     }
     metrics_record_request(&ctx->metrics, status);
-
     free(recv_buf);
-    close(fd);
 }
 
-/* ── Per-connection thread trampoline (Phase 22 concurrency rearchitecture) ── */
+typedef struct { int fd; ApiContext *ctx; } ConnArgs;
+
+static void request_main(void *arg) {
+    ConnArgs *ca = (ConnArgs *)arg;
+    Conn c = { ca->fd, ca->ctx, 0 };
+    free(ca);
+    metrics_connection_opened(&c.ctx->metrics);
+    handle_connection(&c);
+    metrics_connection_closed(&c.ctx->metrics);
+    xtc_net_close(c.fd);
+}
+
+/* ── Listener proc ───────────────────────────────────────────────────────── */
+
+/* Accepts connections and spawns one monitored request proc each, up to
+ * --max-connections at once (beyond that, connections wait in the kernel
+ * backlog until a request proc exits). Returns on XTC_APP_SHUTDOWN_MSG. */
+static void listener_main(void *arg) {
+    ApiContext *ctx = (ApiContext *)arg;
+    xtc_loop_t *loop = xtc_app_loop(ctx->app);
+    int live = 0, max_live = ctx->server_config.max_connections > 0
+                             ? ctx->server_config.max_connections : DAVROS_MAX_CONNECTIONS_DEFAULT;
+    for (;;) {
+        /* Drain the mailbox: DOWNs of finished request procs, shutdown. */
+        void *msg = NULL;
+        size_t sz = 0;
+        while (xtc_recv(&msg, &sz, 0) == XTC_OK) {
+            xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+            int stop = xtc_app_is_shutdown_msg(msg, sz);
+            if (!stop && xtc_down_decode_ex(msg, sz, &di) == XTC_OK && live > 0) live--;
+            xtc_free(msg);
+            if (stop) return;   /* request procs in flight finish on their own */
+        }
+        atomic_store(&ctx->live_connections, live);
+        if (live >= max_live) {   /* at the cap: wait for a request proc to end */
+            if (xtc_recv(&msg, &sz, -1) == XTC_OK) {
+                xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+                int stop = xtc_app_is_shutdown_msg(msg, sz);
+                if (!stop && xtc_down_decode_ex(msg, sz, &di) == XTC_OK && live > 0) live--;
+                xtc_free(msg);
+                if (stop) return;
+            }
+            continue;
+        }
+        int fd = -1;
+        int rc = xtc_net_accept(ctx->server_fd, &fd);
+        if (rc == XTC_E_AGAIN) {
+            uint32_t rev = 0;
+            (void)xtc_proc_wait_fd(ctx->server_fd, XTC_IO_READABLE, -1, &rev);
+            continue;
+        }
+        if (rc != XTC_OK) {               /* EMFILE and friends: back off */
+            (void)xtc_proc_sleep(10LL * 1000 * 1000);
+            continue;
+        }
+        ConnArgs *ca = (ConnArgs *)malloc(sizeof(*ca));
+        xtc_pid_t pid;
+        uint64_t ref;
+        xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
+        po.name = "request";
+        if (!ca) { xtc_net_close(fd); continue; }
+        ca->fd = fd;
+        ca->ctx = ctx;
+        if (xtc_proc_spawn_monitor(loop, request_main, ca, &po, &pid, &ref) != XTC_OK) {
+            free(ca);
+            xtc_net_close(fd);
+            continue;
+        }
+        live++;
+    }
+}
+
+/* ── App thread and lifecycle ────────────────────────────────────────────── */
 
 typedef struct {
-    int         conn_fd;
-    ApiContext *ctx;
-} ConnArgs;
+    ApiContext     *ctx;
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             ready;    /* 1 = running, -1 = failed */
+} AppStart;
 
-static void *connection_thread_fn(void *arg) {
-    ConnArgs *ca = (ConnArgs *)arg;
-    metrics_connection_opened(&ca->ctx->metrics);
-    handle_connection(ca->conn_fd, ca->ctx);
-    metrics_connection_closed(&ca->ctx->metrics);
-    free(ca);
+static void *app_thread_main(void *arg) {
+    AppStart *as = (AppStart *)arg;
+    ApiContext *ctx = as->ctx;
+    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    xtc_sup_opts_t so = XTC_SUP_OPTS_DEFAULT;
+    ao.name = "davros";
+    ao.no_tuning_check = 1;
+    so.max_restarts = 5;
+    so.period_ns = 60LL * 1000 * 1000 * 1000;
+    ao.sup = &so;
+    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    kids[0].name = "engine";
+    kids[0].fn = engine_main;
+    kids[0].arg = &ctx->engine;
+    kids[0].policy = XTC_RESTART_PERMANENT;
+    kids[0].mailbox_cap = 65536;
+    kids[1].name = "listener";
+    kids[1].fn = listener_main;
+    kids[1].arg = ctx;
+    kids[1].policy = XTC_RESTART_PERMANENT;
+    xtc_app_t *app = NULL;
+    int ok = xtc_app_create(&ao, &app) == XTC_OK;
+    ctx->app = app;
+    if (ok) ok = xtc_app_start(app, kids, 2) == XTC_OK;
+    pthread_mutex_lock(&as->mu);
+    as->ready = ok ? 1 : -1;
+    pthread_cond_broadcast(&as->cv);
+    pthread_mutex_unlock(&as->mu);
+    if (ok) (void)xtc_app_run(app);   /* until api_server_stop drains it */
+    /* Not destroyed here: xtc_app_shutdown (api_server_stop, another thread)
+     * may still be reading the app after the loop stops. The app is freed
+     * once that call returned and this thread was joined. */
     return NULL;
 }
-
-/* ── Listener thread ─────────────────────────────────────────────────────── */
-
-static void *listener_thread_fn(void *arg) {
-    ApiContext *ctx = (ApiContext *)arg;
-
-    while (ctx->running) {
-        struct sockaddr_in client_addr;
-        socklen_t addr_len = sizeof(client_addr);
-        int conn_fd = accept(ctx->server_fd,
-                             (struct sockaddr *)&client_addr, &addr_len);
-        if (conn_fd < 0) {
-            if (!ctx->running) break;
-            continue;
-        }
-
-        if (g_tn_verbose)
-            fprintf(stderr, "[API] Connection from %s\n",
-                    inet_ntoa(client_addr.sin_addr));
-
-        ConnArgs *ca = (ConnArgs *)malloc(sizeof(ConnArgs));
-        if (!ca) { close(conn_fd); continue; }
-        ca->conn_fd = conn_fd;
-        ca->ctx     = ctx;
-
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, connection_thread_fn, ca) != 0) {
-            close(conn_fd);
-            free(ca);
-            continue;
-        }
-        pthread_detach(tid);
-    }
-    return NULL;
-}
-
-/* ── Public API ──────────────────────────────────────────────────────────── */
 
 void api_context_init(ApiContext *ctx,
                       const Config *cfg,
@@ -1130,12 +1287,9 @@ void api_context_init(ApiContext *ctx,
     ctx->tok        = tok;
     ctx->tp         = tp;
     ctx->server_fd  = -1;
-    ctx->running    = 0;
+    atomic_init(&ctx->running, 0);
     server_config_init(&ctx->server_config);
     metrics_init(&ctx->metrics);
-    cancel_state_init(&ctx->cancel);
-    pthread_mutex_init(&ctx->generation_mutex, NULL);
-    gen_queue_init(&ctx->gen_queue, 0);
 }
 
 static void start_parallel(ApiContext *ctx);
@@ -1143,42 +1297,20 @@ static void start_parallel(ApiContext *ctx);
 TernaryError api_server_start(int port, ApiContext *ctx) {
     if (!ctx) return TN_ERR_INVALID_ARGS;
 
-    /* 2026-07-15: without this, any client that disconnects mid-response
-     * (e.g. a short curl --max-time, or a browser navigating away during
-     * streaming) delivers SIGPIPE to write()/send() on that socket, whose
-     * default disposition kills the WHOLE process — not just the one
-     * connection. Standard for any long-running socket server. */
+    /* 2026-07-15: a client that disconnects mid-response would otherwise
+     * deliver SIGPIPE to the whole process. Sends also use MSG_NOSIGNAL. */
     signal(SIGPIPE, SIG_IGN);
 
-    /* Create TCP socket */
-    ctx->server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (ctx->server_fd < 0) return TN_ERR_SOCKET_CREATE;
-
-    /* Allow immediate reuse of the port after restart */
-    int opt = 1;
-    setsockopt(ctx->server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    /* Bind to loopback only — not exposed to the network */
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family      = AF_INET;
-    addr.sin_port        = htons((uint16_t)port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* 127.0.0.1 */
-
-    if (bind(ctx->server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(ctx->server_fd);
-        ctx->server_fd = -1;
-        return TN_ERR_SOCKET_BIND;
-    }
-
-    if (listen(ctx->server_fd, HTTP_BACKLOG) < 0) {
-        close(ctx->server_fd);
-        ctx->server_fd = -1;
-        return TN_ERR_SOCKET_LISTEN;
-    }
+    /* Bind to loopback only — not exposed to the network. Bound here, on the
+     * caller's thread, so a busy port is reported synchronously. */
+    xtc_tcp_opts_t to = XTC_TCP_OPTS_DEFAULT;
+    int fd = -1;
+    int rc = xtc_net_listen(XTC_NET_INET, "127.0.0.1", port, &to, &fd);
+    if (rc != XTC_OK) return rc == XTC_E_INVAL ? TN_ERR_SOCKET_BIND : TN_ERR_SOCKET_CREATE;
+    ctx->server_fd = fd;
 
     /* Phase 21.5 / 26: the live prefix record and snapshot store exist for
-     * the server's lifetime (the parallel scheduler's slot 0 shares them). */
+     * the server's lifetime (the batch core's slot 0 shares them). */
     if (!ctx->prefix_cache.tokens && ctx->run_state)
         prefix_cache_init(&ctx->prefix_cache, ctx->run_state->max_seq_len);
     if (!ctx->prompt_store_ready) {
@@ -1188,26 +1320,57 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
                           ctx->server_config.prompt_cache_min_tokens);
         ctx->prompt_store_ready = 1;
     }
+
+    EngineShared *sh = &ctx->engine;
+    sh->cfg = ctx->cfg;
+    sh->w = ctx->weights;
+    sh->mc = ctx->moe_cfg;
+    sh->tok = ctx->tok;
+    sh->tp = ctx->tp;
+    sh->slot0 = ctx->run_state;
+    sh->slot0_cache = &ctx->prefix_cache;
+    sh->pstore = &ctx->prompt_store;
+    sh->max_waiting = ctx->server_config.queue_size;
+    sh->queue_timeout_s = ctx->server_config.queue_timeout_s;
+    if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
     start_parallel(ctx);
-
-    ctx->running = 1;
-
-    /* Spawn listener thread */
-    pthread_t *tid = (pthread_t *)malloc(sizeof(pthread_t));
-    if (!tid) {
-        close(ctx->server_fd);
+    sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
+    sh->device = device_worker_start("cpu0");
+    if (!sh->device) {
+        xtc_net_close(ctx->server_fd);
         ctx->server_fd = -1;
-        ctx->running = 0;
         return TN_ERR_THREAD_CREATE;
     }
-    if (pthread_create(tid, NULL, listener_thread_fn, ctx) != 0) {
-        free(tid);
-        close(ctx->server_fd);
+
+    atomic_store(&ctx->running, 1);
+    AppStart as;
+    memset(&as, 0, sizeof(as));
+    as.ctx = ctx;
+    pthread_mutex_init(&as.mu, NULL);
+    pthread_cond_init(&as.cv, NULL);
+    int ok = pthread_create(&ctx->app_thread, NULL, app_thread_main, &as) == 0;
+    if (ok) {
+        pthread_mutex_lock(&as.mu);
+        while (as.ready == 0) pthread_cond_wait(&as.cv, &as.mu);
+        ok = as.ready == 1;
+        pthread_mutex_unlock(&as.mu);
+        if (!ok) {
+            pthread_join(ctx->app_thread, NULL);
+            if (ctx->app) xtc_app_destroy(ctx->app);
+            ctx->app = NULL;
+        }
+    }
+    pthread_cond_destroy(&as.cv);
+    pthread_mutex_destroy(&as.mu);
+    if (!ok) {
+        atomic_store(&ctx->running, 0);
+        device_worker_stop_join(sh->device);
+        sh->device = NULL;
+        xtc_net_close(ctx->server_fd);
         ctx->server_fd = -1;
-        ctx->running = 0;
         return TN_ERR_THREAD_CREATE;
     }
-    ctx->listener_thread = tid;
+    ctx->app_thread_started = 1;
 
     printf("[API] Server listening on http://127.0.0.1:%d\n", port);
     printf("[API] Endpoints:\n");
@@ -1229,35 +1392,34 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     return TN_OK;
 }
 
-/* Phase 23 stage 2b: --parallel N > 1 starts the batch scheduler when the
- * model can run batched; otherwise (or if it cannot be set up) the server
- * stays sequential and /v1/config says why. */
+/* Phase 23 stage 2b: --parallel N > 1 builds the batch core when the model
+ * can run batched; otherwise (or if it cannot be set up) the server stays
+ * sequential and /v1/config says why. */
 static void start_parallel(ApiContext *ctx) {
     int want = ctx->server_config.parallel;
     ctx->parallel_slots = 1;
     ctx->parallel_note = NULL;
-    if (want > 1 && !batch_scheduler_supported(ctx->weights, ctx->moe_cfg)) {
+    if (want > 1 && !batch_core_supported(ctx->weights, ctx->moe_cfg)) {
         ctx->parallel_note = "this model architecture runs one request at a time "
                              "(batched serving covers dense attention models)";
     } else if (want > 1) {
         int rows = ctx->server_config.parallel_batch;
         if (rows < want) rows = want;    /* every slot needs a row per step */
-        /* All slots share the KV budget one context was sized from, or
-         * the larger pool --kv-ram-fraction of free memory holds. */
+        /* All slots share the KV budget one context was sized from, or the
+         * larger pool --kv-ram-fraction of free memory holds. */
         long long budget = kv_strategy_budget_tokens(ctx->cfg, ctx->moe_cfg, tn_get_free_ram());
         if (budget < ctx->run_state->max_seq_len) budget = ctx->run_state->max_seq_len;
-        BatchSchedulerOptions o = { want, rows, budget };
-        ctx->sched = batch_scheduler_create(ctx->cfg, ctx->weights, ctx->run_state,
-                                            &ctx->prefix_cache, &ctx->prompt_store,
-                                            ctx->moe_cfg, ctx->tok, ctx->tp, &o);
-        if (ctx->sched) {
+        BatchCoreOptions o = { want, rows, budget };
+        ctx->engine.core = batch_core_create(ctx->cfg, ctx->weights, ctx->run_state,
+                                             &ctx->prefix_cache, &ctx->prompt_store,
+                                             ctx->moe_cfg, ctx->tok, ctx->tp, &o);
+        if (ctx->engine.core) {
             ctx->parallel_slots = want;
             ctx->parallel_kv_budget = budget;
         } else {
             ctx->parallel_note = "could not allocate the parallel slots (out of memory?)";
         }
     }
-    gen_queue_set_capacity(&ctx->gen_queue, ctx->parallel_slots);
     if (want > 1)
         printf("[API] Parallel: %d request%s at once%s%s%s\n", ctx->parallel_slots,
                ctx->parallel_slots == 1 ? "" : "s", ctx->parallel_note ? " — " : "",
@@ -1266,44 +1428,24 @@ static void start_parallel(ApiContext *ctx) {
 }
 
 void api_server_stop(ApiContext *ctx) {
-    if (!ctx || ctx->server_fd < 0) return;
-    ctx->running = 0;
-    /* Wake the blocking accept() in listener_thread_fn. close() alone is
-     * *not* reliable here: POSIX explicitly leaves "another thread blocked
-     * in accept() on an fd this thread closes" unspecified, and in practice
-     * on Linux a bare close() from a different thread frequently does not
-     * unblock a concurrent accept() at all — confirmed by this exact hang
-     * the first time api_server_stop() became reachable (previously dead
-     * code, since main()'s pause() had no signal handler installed and so
-     * never returned). shutdown(SHUT_RDWR) first reliably makes the
-     * blocked accept() return (ECONNABORTED/EINVAL, both handled by the
-     * `if (!ctx->running) break;` check below) before the fd is closed. */
-    shutdown(ctx->server_fd, SHUT_RDWR);
-    close(ctx->server_fd);
+    if (!ctx || !ctx->app_thread_started) return;
+    atomic_store(&ctx->running, 0);
+    /* Drain: the listener stops accepting; the engine rejects queued
+     * requests (503), cancels running ones and returns once each has been
+     * handed back; then the app's loop stops. Called from a plain thread. */
+    xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
+    if (ctx->app) (void)xtc_app_shutdown(ctx->app, SHUTDOWN_DRAIN_NS, SHUTDOWN_FORCE_NS, &rep);
+    pthread_join(ctx->app_thread, NULL);
+    ctx->app_thread_started = 0;
+    if (ctx->app) xtc_app_destroy(ctx->app);
+    ctx->app = NULL;
+    /* No fiber is left, so the device thread finishes its job (if any) and
+     * stops before main frees the model: the 2026-10-22 shutdown
+     * use-after-free cannot happen. */
+    device_worker_stop_join(ctx->engine.device);
+    ctx->engine.device = NULL;
+    batch_core_destroy(ctx->engine.core);
+    ctx->engine.core = NULL;
+    xtc_net_close(ctx->server_fd);
     ctx->server_fd = -1;
-    if (ctx->listener_thread) {
-        pthread_join(*(pthread_t *)ctx->listener_thread, NULL);
-        free(ctx->listener_thread);
-        ctx->listener_thread = NULL;
-    }
-    /* Generations still running would read the model main() frees next:
-     * cancel them all (also any that start from here on) and wait until the
-     * queue is empty, then stop the scheduler thread. 2026-10-22: before,
-     * an in-flight request kept generating on freed weights at exit. */
-    cancel_registry_shutdown(&ctx->cancel);
-    for (int waited_ms = 0; gen_queue_in_use(&ctx->gen_queue) > 0 || gen_queue_waiting(&ctx->gen_queue) > 0;
-         waited_ms += 10) {
-        if (waited_ms == 2000) fprintf(stderr, "[API] waiting for in-flight generations to stop...\n");
-        struct timespec ts = { 0, 10 * 1000000L };
-        nanosleep(&ts, NULL);
-    }
-    batch_scheduler_stop(ctx->sched);
-
-    /* Deliberately NOT freeing server_config/cancel/generation_mutex here:
-     * detached per-connection threads spawned before the stop request may
-     * still be running and reference them. There is no drain/barrier to
-     * wait for them (this is a local single-operator dev server, not a
-     * service that needs clean reload), so these small, process-lifetime
-     * resources are left for the OS to reclaim at exit rather than risking
-     * a use-after-free race. */
 }

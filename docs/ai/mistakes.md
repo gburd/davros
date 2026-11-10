@@ -5,6 +5,21 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-09.
 
+### 2026-11-09 — Destroying the xtc_app on its own thread while xtc_app_shutdown still read it
+- `app_thread_main` called `xtc_app_destroy` right after `xtc_app_run` returned. Shutdown is
+  driven from another thread (`api_server_stop` → `xtc_app_shutdown`), which still polls the
+  app's supervisor pid after the run loop exits, so it spun forever on freed memory.
+- Fix: the app thread only runs the app; `api_server_stop` destroys it after `pthread_join`.
+- Prevention: an object that two threads use is freed by the one that joins the other.
+
+### 2026-11-09 — A test let a request proc give up while its job was still in the engine
+- `test_engine`'s batched request proc used a 2 s receive timeout. Under ASan a queued request
+  waited longer, the proc returned, and the next round reused the same static `EngineJob`, which
+  was still linked in the engine's job list: a cycle, and the engine spun in
+  `flush_core_pieces`. Fix: the test waits for DONE (the engine always answers), and
+  `on_admit` refuses a job pointer that is already in its list.
+- Prevention: memory handed to another proc is not reused until that proc hands it back.
+
 ### 2026-11-09 — The libxtc conversion was asked for, but only designed; the report buried that
 - What: the owner's request listed "convert it to use libxtc". The 2026-11-08 session did the
   rename, fixes and a design doc, and the summary said the conversion "exists only as designs so

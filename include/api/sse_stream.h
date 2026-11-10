@@ -19,6 +19,7 @@
  */
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* Write a streaming token chunk to a file descriptor.
  * token_text: decoded token string (may contain JSON-unsafe characters —
@@ -58,5 +59,13 @@ char *sse_format_full_response_ex(const char *id, const char *full_text,
                                   const char *finish_reason,
                                   int prompt_tokens, int completion_tokens,
                                   int cached_tokens);
+
+/* The writers above with an absolute write deadline (xtc_clock_mono ns, 0 =
+ * none); the plain forms pass 0. Writes park the calling libxtc fiber while
+ * the socket is full (api/conn_io). */
+int sse_write_token_dl(int fd, const char *id, const char *token_text, int64_t deadline_ns);
+int sse_write_done_dl(int fd, const char *id, const char *finish_reason,
+                      int prompt_tokens, int completion_tokens, int cached_tokens,
+                      int64_t deadline_ns);
 
 #endif /* TN_SSE_STREAM_H */

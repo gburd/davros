@@ -4,6 +4,7 @@
  */
 
 #include "api/static_assets.h"
+#include "api/conn_io.h"
 #include "api/webui_bundle.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,7 +49,7 @@ int static_assets_path_is_safe(const char *path) {
 }
 
 static void write_headers(int fd, int status, const char *mime_type, size_t body_len,
-                           const char *extra_headers) {
+                           const char *extra_headers, int64_t dl) {
     char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
@@ -59,22 +60,22 @@ static void write_headers(int fd, int status, const char *mime_type, size_t body
         "\r\n",
         status, status == 200 ? "OK" : "Not Found", mime_type, body_len,
         extra_headers ? extra_headers : "");
-    if (n > 0) { ssize_t r = write(fd, hdr, (size_t)n); (void)r; }
+    if (n > 0) (void)conn_write_all(fd, hdr, (size_t)n, dl);
 }
 
-static void serve_404(int fd, const char *extra_headers) {
+static void serve_404(int fd, const char *extra_headers, int64_t dl) {
     const char *body = "Not found";
-    write_headers(fd, 404, "text/plain", strlen(body), extra_headers);
-    ssize_t r = write(fd, body, strlen(body)); (void)r;
+    write_headers(fd, 404, "text/plain", strlen(body), extra_headers, dl);
+    (void)conn_write_all(fd, body, strlen(body), dl);
 }
 
 /* ── Disk mode (--static-dir) ─────────────────────────────────────────────── */
 
 static int serve_from_disk(int fd, const char *static_dir, const char *path,
-                            const char *extra_headers) {
+                            const char *extra_headers, int64_t dl) {
     char fs_path[1024];
     if (!static_assets_path_is_safe(path)) {
-        serve_404(fd, extra_headers);
+        serve_404(fd, extra_headers, dl);
         return 404;
     }
     if (strcmp(path, "/") == 0) {
@@ -90,22 +91,22 @@ static int serve_from_disk(int fd, const char *static_dir, const char *path,
         f = fopen(fs_path, "rb");
     }
     if (!f) {
-        serve_404(fd, extra_headers);
+        serve_404(fd, extra_headers, dl);
         return 404;
     }
 
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (size < 0) { fclose(f); serve_404(fd, extra_headers); return 404; }
+    if (size < 0) { fclose(f); serve_404(fd, extra_headers, dl); return 404; }
 
     char *buf = (char *)malloc((size_t)size);
-    if (!buf) { fclose(f); serve_404(fd, extra_headers); return 404; }
+    if (!buf) { fclose(f); serve_404(fd, extra_headers, dl); return 404; }
     size_t nread = fread(buf, 1, (size_t)size, f);
     fclose(f);
 
-    write_headers(fd, 200, mime_for_path(fs_path), nread, extra_headers);
-    ssize_t r = write(fd, buf, nread); (void)r;
+    write_headers(fd, 200, mime_for_path(fs_path), nread, extra_headers, dl);
+    (void)conn_write_all(fd, buf, nread, dl);
     free(buf);
     return 200;
 }
@@ -127,14 +128,14 @@ const WebuiAsset *static_assets_find_in(const WebuiAsset *assets, size_t count, 
     return asset;
 }
 
-static int serve_from_bundle(int fd, const char *path, const char *extra_headers) {
+static int serve_from_bundle(int fd, const char *path, const char *extra_headers, int64_t dl) {
     const WebuiAsset *asset = static_assets_find_in(g_webui_assets, g_webui_assets_count, path);
     if (!asset) {
-        serve_404(fd, extra_headers);
+        serve_404(fd, extra_headers, dl);
         return 404;
     }
-    write_headers(fd, 200, asset->mime_type, asset->len, extra_headers);
-    ssize_t r = write(fd, asset->data, asset->len); (void)r;
+    write_headers(fd, 200, asset->mime_type, asset->len, extra_headers, dl);
+    (void)conn_write_all(fd, asset->data, asset->len, dl);
     return 200;
 }
 
@@ -142,8 +143,13 @@ static int serve_from_bundle(int fd, const char *path, const char *extra_headers
 
 int static_assets_serve(int fd, const char *path, const ServerConfig *cfg,
                          const char *extra_headers) {
+    return static_assets_serve_dl(fd, path, cfg, extra_headers, 0);
+}
+
+int static_assets_serve_dl(int fd, const char *path, const ServerConfig *cfg,
+                           const char *extra_headers, int64_t deadline_ns) {
     if (cfg && cfg->static_dir) {
-        return serve_from_disk(fd, cfg->static_dir, path, extra_headers);
+        return serve_from_disk(fd, cfg->static_dir, path, extra_headers, deadline_ns);
     }
-    return serve_from_bundle(fd, path, extra_headers);
+    return serve_from_bundle(fd, path, extra_headers, deadline_ns);
 }

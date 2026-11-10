@@ -1,8 +1,39 @@
 # Decision Log — davros
 
 > Timestamped architectural / tooling / workflow / process decisions. Newest first.
-> Read at session start. Last updated: 2026-11-08. Entries before 2026-11-08 were written for
+> Read at session start. Last updated: 2026-11-09. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
+
+### 2026-11-09 — libxtc P1/P2: HTTP on fibers, engine proc, one device thread
+
+- The server is one `xtc_app` (n_loops 1) on an app thread. Its supervisor (5 restarts / 60 s)
+  has two PERMANENT children: `engine` (mailbox 65536) and `listener`. The listener spawns one
+  monitored request proc per connection, capped by `--max-connections` (default 256; at the cap
+  it stops accepting, so the kernel backlog holds the rest). Reads and writes go through
+  `api/conn_io`: non-blocking I/O plus `xtc_proc_wait_fd` with a per-call deadline
+  (`--client-timeout`, default 30 s). The deadline is passed explicitly, not thread-local,
+  because all fibers share the loop thread.
+- `engine/engine.c` replaces `GenQueue`, `CancelState`, `generation_mutex` and the scheduler
+  lock: strict-FIFO units, queue deadlines, cancel by id, DOWN of a request proc → its job is
+  cancelled and freed. Request procs own their job memory; the engine frees a job only when its
+  requester is gone. Pieces go back as `ENGINE_PIECES` messages; a requester whose mailbox is
+  full is retried (2 ms), and a backlog over 1 MiB cancels the job (slow-client policy).
+- All model compute runs on one `device_worker` thread (the "cpu0" device of design §5): one
+  job at a time, reports `DEVICE_MSG_DONE` by `xtc_send`. Prompt preparation and tokenizer use
+  stay on that thread, as before. Exclusive jobs (vision, best-of, MCTS, prefix-cache reuse on
+  slot 0) and batched steps (`engine/batch_core.c`, the threadless port of `batch_scheduler.c`)
+  both run there, so no lock guards the model state.
+- Blocking work off the loop via `xtc_blocking_run`: config save, watermark detect, update
+  check, `--static-dir` reads, chat bodies over 256 KiB.
+- Listener binds on the caller's thread (`xtc_net_listen` in `api_server_start`), so a busy port
+  fails start synchronously. `api_server_stop` calls `xtc_app_shutdown`, joins the app thread and
+  only then destroys the app.
+- Kept: main.c's SIGINT/SIGTERM handler and `pause()` loop (not `xtc_app_drain_on_signal`):
+  the CLI owns signals and calls `api_server_stop`, which already drains.
+- Deferred: stall watchdog (P3), restart semantics for an engine crash (P3; today a restart
+  starts empty and in-flight requests see the engine DOWN and answer 503), TSan coverage of the
+  fiber code (gcc TSan does not understand libxtc's context switches; needs clang TSan with
+  fiber annotations), keep-alive.
 
 ### 2026-11-09 — libxtc P0: submodule at v2.1.2, built per variant, server initialises it
 

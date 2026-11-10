@@ -50,11 +50,12 @@ reference.
 
 ### Stage 2 — libxtc in the server (design P0–P3)
 
-1. P0: libxtc as a submodule pinned to `v2.1.2`, built per variant; `xtc_app` skeleton; no
-   behaviour change.
-2. P1+P2 (one release): HTTP on fibers with read deadlines and a connection cap; one supervised
-   `engine` proc that replaces `generation_mutex`, `GenQueue`, `CancelState` and the scheduler
-   lock; the SIMD pool stays a pinned spin pool driven by a device thread.
+1. P0 (**done 2026-11-09**): libxtc as a submodule pinned to `v2.1.2`, built per variant;
+   `xtc_app` skeleton; no behaviour change.
+2. P1+P2 (one release, **done 2026-11-09**): HTTP on fibers with read deadlines and a
+   connection cap; one supervised `engine` proc that replaces `generation_mutex`, `GenQueue`,
+   `CancelState` and the scheduler lock; the SIMD pool stays a pinned spin pool driven by a
+   device thread.
 3. P3: supervision with defined restart semantics (fail in-flight jobs with a retryable status,
    reset prefix caches, keep HTTP and the queue alive). No surveyed engine restarts its core;
    davros would.

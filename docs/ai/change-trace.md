@@ -1,8 +1,27 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-08. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-09. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-09 — libxtc P1/P2: server on fibers, engine proc, device worker
+- New: `api/conn_io.{h,c}` (fiber-aware read/write with deadlines), `engine/engine.{h,c}`
+  (admission, cancel, delivery), `engine/batch_core.{h,c}` (threadless port of
+  `api/batch_scheduler.c`), `engine/device_worker.{h,c}` (compute thread),
+  `tests/test_engine.c` (from `test_batch_scheduler.c`, `test_gen_queue.c`, `test_cancel.c`),
+  `tests/e2e_server_io.sh`. Removed: `api/gen_queue`, `api/cancel`, `api/batch_scheduler`.
+- `api/http_server.c` rewritten around a `Conn` (fd + deadline): listener proc, one request proc
+  per connection, chat via engine messages, blocking work on `xtc_blocking_run`.
+  `sse_stream`/`static_assets` gained `_dl` writers. `ApiContext.running` is atomic.
+- Flags `--client-timeout`, `--max-connections` (args, schema, `/v1/config`, help, docs);
+  `/metrics` gains `davros_connections`. CI runs `test_engine` with the Q8_0 model and
+  `e2e_server_io.sh`.
+- Verified (werk, gcc 14.4 + clang 21.1): `make release/test/debug` both compilers, no
+  warnings; `make test-tsan` (non-fiber tests); `make dist` (ldd unchanged); CMake + ctest
+  90/90; installer 12/12; golden "Paris"; `golden_regression` 26/26; `e2e_parallel`,
+  `e2e_api_concurrency`, `e2e_json_mode`, `e2e_prompt_cache`, `e2e_server_io` pass;
+  `test_engine` 30/30 with f16 and Q8_0 (gcc and clang ASan). Throughput A/B vs `e312a93`
+  at `--parallel 4`: +0.4% ± 1.5% (noise); device hand-off 0.27% of busy time.
 
 ### 2026-11-08 — Rename Project Zero → davros (fork)
 - Files: `src/config/pz_config.c` → `davros_config.c` (+ header, test), wordmark

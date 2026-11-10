@@ -7,6 +7,7 @@
  */
 
 #include "api/sse_stream.h"
+#include "api/conn_io.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,20 +42,19 @@ static char *json_escape(char *dst, const char *src) {
     return dst;
 }
 
-/* ── write() wrapper that retries on EINTR ──────────────────────────────── */
-static ssize_t write_all(int fd, const char *buf, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = write(fd, buf + sent, len - sent);
-        if (n < 0) return -1;
-        sent += (size_t)n;
-    }
-    return (ssize_t)sent;
+/* Writes everything (conn_io: parks the fiber on a full socket); returns
+ * the byte count or -1. */
+static int write_all(int fd, const char *buf, size_t len, int64_t deadline_ns) {
+    return conn_write_all(fd, buf, len, deadline_ns) == 0 ? (int)len : -1;
 }
 
 /* ── Public API ──────────────────────────────────────────────────────────── */
 
 int sse_write_token(int fd, const char *id, const char *token_text) {
+    return sse_write_token_dl(fd, id, token_text, 0);
+}
+
+int sse_write_token_dl(int fd, const char *id, const char *token_text, int64_t deadline_ns) {
     if (!token_text || !id) return -1;
 
     /* Worst case every byte is a control char -> \uXXXX (6x). Pieces are
@@ -78,13 +78,20 @@ int sse_write_token(int fd, const char *id, const char *token_text) {
     memcpy(end, tail, sizeof(tail) - 1);
     end += sizeof(tail) - 1;
 
-    int rc = (int)write_all(fd, buf, (size_t)(end - buf));
+    int rc = write_all(fd, buf, (size_t)(end - buf), deadline_ns);
     if (buf != stack_buf) free(buf);
     return rc;
 }
 
 int sse_write_done_ex(int fd, const char *id, const char *finish_reason,
                       int prompt_tokens, int completion_tokens, int cached_tokens) {
+    return sse_write_done_dl(fd, id, finish_reason, prompt_tokens, completion_tokens,
+                             cached_tokens, 0);
+}
+
+int sse_write_done_dl(int fd, const char *id, const char *finish_reason,
+                      int prompt_tokens, int completion_tokens, int cached_tokens,
+                      int64_t deadline_ns) {
     if (!id) return -1;
     if (!finish_reason) finish_reason = "stop";
 
@@ -103,7 +110,7 @@ int sse_write_done_ex(int fd, const char *id, const char *finish_reason,
         id, finish_reason, prompt_tokens, completion_tokens,
         prompt_tokens + completion_tokens, cached_tokens);
     if (n < 0 || (size_t)n >= sizeof(buf)) return -1;
-    return (int)write_all(fd, buf, (size_t)n);
+    return write_all(fd, buf, (size_t)n, deadline_ns);
 }
 
 int sse_write_done(int fd, const char *id) {
@@ -162,7 +169,7 @@ char *sse_format_full_response(const char *id, const char *full_text) {
 int sse_write_full_response(int fd, const char *id, const char *full_text) {
     char *json = sse_format_full_response(id, full_text);
     if (!json) return -1;
-    int written = (int)write_all(fd, json, strlen(json));
+    int written = write_all(fd, json, strlen(json), 0);
     free(json);
     return written;
 }

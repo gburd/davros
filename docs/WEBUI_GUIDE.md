@@ -168,8 +168,13 @@ batch) and saves both values for the next start. Requests that need the whole en
 `best_of`, tree search) wait for the others and run alone. When every slot is busy a request gets
 `429 Too Many Requests`; start the server with `--queue-size N` (and optionally
 `--queue-timeout S`) to let up to N requests wait their turn instead (the web UI shows the queue
-position). `/metrics` reports `davros_generation_slots`, `_slots_busy`, `queue_waiting` and
-`parallel_kv_tokens`. A server started with `--remote-layers` (Phase 28) shows a
+position). A request whose client disconnects, streaming or not, leaves the queue or stops
+generating. `/metrics` reports `davros_generation_slots`, `_slots_busy`, `queue_waiting`,
+`parallel_kv_tokens` and `connections`. Each connection is served on its own; up to
+`--max-connections` (default 256) are open at once and more wait until one closes. A connection
+whose client sends nothing, or reads nothing of a reply, for `--client-timeout` seconds (default
+30) is closed. On SIGINT/SIGTERM the server stops generating: running requests end with
+`finish_reason: cancelled` and the text so far, and queued ones get `503`. A server started with `--remote-layers` (Phase 28) shows a
 `dist N nodes` tag in the header; hover it for each node's layer range. `--kv-offload <dir>` (Phase 31)
 shows a `KV on disk` tag.
 

@@ -3,8 +3,12 @@
 
 /*
  * Phase 21 — OpenAI-Compatible API Layer
- * Phase 22 — CORS/auth/metrics/OpenAPI/cancel hardening + concurrency
- *            rearchitecture (per-connection threads + a generation mutex).
+ * Phase 22 — CORS/auth/metrics/OpenAPI/cancel hardening
+ * 2026-11-09 — libxtc (migration P1/P2): one xtc_app on a server thread;
+ *            a listener proc, one request proc (fiber) per connection, and
+ *            the supervised engine proc (engine/engine.h) that owns
+ *            admission, cancellation and the --parallel batch core. Model
+ *            compute runs on a device worker thread, never on a fiber.
  *
  * Public interface for the embedded HTTP API server.
  *
@@ -12,9 +16,9 @@
  *   ApiContext ctx;
  *   api_context_init(&ctx, cfg, weights, run_state, moe_cfg, tok, tp);
  *   ctx.server_config = ...;             // optional, set before api_server_start
- *   api_server_start(port, &ctx);        // launches listener thread
+ *   api_server_start(port, &ctx);        // binds, starts the app on its thread
  *   // ... main thread blocks or runs REPL ...
- *   api_server_stop(&ctx);
+ *   api_server_stop(&ctx);               // drains the app, joins its thread
  */
 
 #include "core/error.h"
@@ -26,11 +30,11 @@
 #include "tokenizer/tokenizer.h"
 #include "api/server_config.h"
 #include "api/metrics.h"
-#include "api/cancel.h"
+#include "engine/engine.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
-#include "api/gen_queue.h"
 #include <pthread.h>
+#include <stdatomic.h>
 
 /* ── Inference context passed from main to API handler ──────────────────── */
 typedef struct {
@@ -47,30 +51,30 @@ typedef struct {
      * initialised internally by api_context_init(). */
     ServerConfig    server_config;
     MetricsState    metrics;
-    CancelState     cancel;
-    pthread_mutex_t generation_mutex; /* serializes generate_with_callback calls */
-    /* Phase 23 stage 1: FIFO admission to the generation slot (max_waiting =
-     * --queue-size; 0 keeps the 429-when-busy behaviour). */
-    GenQueue        gen_queue;
+    /* The engine proc's state: admission queue counters, the device worker,
+     * the batch core (--parallel). Set up by api_server_start. */
+    EngineShared    engine;
     /* Phase 21.5: which tokens currently sit in run_state's KV cache, so the
-     * next request can skip its shared prefix. Allocated lazily by the chat
-     * handler (under generation_mutex); process-lifetime like the rest. */
+     * next request can skip its shared prefix. Used by exclusive jobs on the
+     * device thread; process-lifetime like the rest. */
     PrefixCache     prefix_cache;
     /* Phase 26: snapshots of several sequences (LRU, byte budget from
      * --prompt-cache-mb). Lazily initialised with prefix_cache. */
     PromptStore     prompt_store;
     int             prompt_store_ready;
-    /* Phase 23 stage 2b: the --parallel scheduler (NULL = sequential) and
-     * what it ended up running: slots, and why fewer than requested. */
-    struct BatchScheduler *sched;
+    /* Phase 23 stage 2b: --parallel, what it ended up running: slots, and
+     * why fewer than requested. */
     int             parallel_slots;
     const char     *parallel_note;
     long long       parallel_kv_budget;
 
     /* Server state (filled by api_server_start) */
     int   server_fd;            /* listening socket fd, -1 when stopped */
-    void *listener_thread;      /* pthread_t, opaque */
-    volatile int running;       /* 1 = running, 0 = stop requested */
+    struct xtc_app *app;        /* the server's xtc_app (on app_thread) */
+    pthread_t app_thread;
+    int   app_thread_started;
+    atomic_int running;         /* 1 = serving, 0 = stopped / stop requested */
+    atomic_int live_connections;
 } ApiContext;
 
 /* Initialise an ApiContext with all inference state.

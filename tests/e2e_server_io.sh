@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# tests/e2e_server_io.sh — the libxtc HTTP layer (2026-11-09, migration P1):
+#   - many idle connections do not block other requests (one fiber each);
+#   - a client that sends nothing is closed after --client-timeout;
+#   - at --max-connections, more connections wait and are served later;
+#   - a streaming client that disconnects while queued leaves the queue;
+#   - SIGTERM drains: an in-flight request finishes, the process exits 0.
+# Usage: tests/e2e_server_io.sh <model.gguf>
+set -u
+MODEL="${1:?usage: e2e_server_io.sh <model.gguf>}"
+BIN="./davros"
+PORT=$((20000 + $$ % 10000))
+TMP=$(mktemp -d)
+n_pass=0; n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+SERVER_PID=
+cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
+trap cleanup EXIT
+
+start_server() {
+    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check "$@" \
+        > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 240); do
+        curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
+        sleep 0.5
+    done
+    fail "server did not start"; return 1
+}
+
+body() { printf '{"messages":[{"role":"user","content":"%s"}],"max_tokens":%s,"temperature":0%s}' "$1" "$2" "${3:-}"; }
+
+start_server --client-timeout 2 --max-connections 40 --queue-size 4 || exit 1
+
+# 1. 30 idle connections (opened, nothing sent); /health still answers fast.
+python3 - "$PORT" > "$TMP/idle.out" 2>&1 <<'PY' &
+import socket, sys, time
+port = int(sys.argv[1])
+socks = [socket.create_connection(("127.0.0.1", port)) for _ in range(30)]
+time.sleep(4)
+closed = 0
+for s in socks:
+    s.settimeout(0.5)
+    try:
+        if s.recv(1) == b"": closed += 1
+    except Exception:
+        pass
+print(closed)
+PY
+IDLE=$!
+sleep 0.5
+t=$(curl -s -o /dev/null -w '%{http_code} %{time_total}' "http://127.0.0.1:$PORT/health")
+code=${t% *}; secs=${t#* }
+[ "$code" = "200" ] && python3 -c "import sys; sys.exit(0 if float('$secs') < 1.0 else 1)" \
+    && pass "/health answers in ${secs}s beside 30 idle connections" || fail "/health with idle connections: $t"
+
+# 2. The idle connections are closed by the server after --client-timeout (2 s).
+wait $IDLE
+closed=$(cat "$TMP/idle.out")
+[ "$closed" = "30" ] && pass "idle connections closed after --client-timeout" || fail "closed $closed of 30 idle connections"
+
+# 3. A client that disconnects while queued leaves the queue (position 1 frees).
+curl -s -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+    -d "$(body 'Tell a long story about a lighthouse.' 300 ',"ignore_eos":true')" &
+A=$!
+for _ in $(seq 1 100); do
+    curl -s "http://127.0.0.1:$PORT/metrics" | grep -q '^davros_generation_slots_busy 1$' && break
+    sleep 0.05
+done
+timeout 1 curl -s -N -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+    -H "Content-Type: application/json" -d "$(body 'Hi' 8 ',"stream":true')"
+sleep 0.5
+waiting=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_queue_waiting/{print $2}')
+[ "$waiting" = "0" ] && pass "a disconnected streaming client leaves the queue" || fail "queue_waiting=$waiting after the client left"
+
+# 4. SIGTERM while a request runs: it finishes (200), the server exits 0.
+curl -s -o "$TMP/b.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+    -H "Content-Type: application/json" -d "$(body 'What is the capital of France?' 16)" > "$TMP/b.code" &
+B=$!
+sleep 0.2
+kill -TERM "$SERVER_PID"
+for _ in $(seq 1 120); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+if kill -0 "$SERVER_PID" 2>/dev/null; then fail "server still running 30 s after SIGTERM"
+else
+    wait "$SERVER_PID"; rc=$?; SERVER_PID=
+    [ "$rc" = "0" ] && pass "SIGTERM: server exits 0" || fail "SIGTERM: exit code $rc"
+fi
+wait $A $B 2>/dev/null
+code=$(cat "$TMP/b.code" 2>/dev/null)
+case "$code" in 200|503) pass "request in flight at SIGTERM answered ($code)";;
+                *) fail "request in flight at SIGTERM got '$code'";; esac
+
+# 5. --max-connections 2: a third connection waits in the backlog, then is served.
+start_server --client-timeout 5 --max-connections 2 || exit 1
+python3 - "$PORT" > "$TMP/cap.out" 2>&1 <<'PY'
+import socket, sys, time, urllib.request
+port = int(sys.argv[1])
+hold = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]
+time.sleep(0.3)
+t0 = time.time()
+try:
+    urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=15).read()
+    ok = True
+except Exception:
+    ok = False
+print("ok" if ok else "fail", round(time.time() - t0, 1))
+PY
+read res secs < "$TMP/cap.out"
+[ "$res" = "ok" ] && python3 -c "import sys; sys.exit(0 if float('$secs') >= 3 else 1)" \
+    && pass "at --max-connections a new connection waits (${secs}s) and is then served" \
+    || fail "connection cap: $res after ${secs}s"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+
+echo
+echo "=== $n_pass passed, $n_fail failed ==="
+[ "$n_fail" = 0 ]

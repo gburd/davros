@@ -24,12 +24,19 @@ section becomes the version's entry and is published as its release notes. Writi
 - **Breaking:** The calibration cache and the `--rpc-worker` wire format carry davros magic numbers (`DVCA`, `DVT1`); a cache written by Project Zero is ignored (davros re-calibrates once), and Project Zero and davros processes cannot be mixed in one `--remote-layers` pipeline.
 - Check for updates against the Codeberg releases of `gregburd/davros` (`--update-api` default `https://codeberg.org/api/v1`); `--update-api https://api.github.com` still works for GitHub-hosted forks.
 - `install.sh` installs from `codeberg.org/gregburd/davros` releases; `DAVROS_INSTALL_WEB` sets another forge.
-- Build with the libxtc concurrency runtime (git submodule `third_party/libxtc`, statically linked; clone with `--recurse-submodules` or run `git submodule update --init third_party/libxtc`). `davros --version` prints its version. The server initialises it; request handling is unchanged for now.
+- Build with the libxtc concurrency runtime (git submodule `third_party/libxtc`, statically linked; clone with `--recurse-submodules` or run `git submodule update --init third_party/libxtc`). `davros --version` prints its version.
+- Run the server on libxtc: each connection is served on its own lightweight process instead of an OS thread, and one supervised scheduler admits, queues and cancels requests. Responses are unchanged. A client that disconnects while its request waits in the queue now leaves the queue at once.
 - Label the web UI's per-reply usage line in tokens ("7 reply tokens · 37 prompt tokens" instead of "7 tokens · 37 prompt"); hovering it explains that the prompt count includes the chat template and any system message.
 
 ### Removed
 
 - Remove the `adaptive_ai_engine` alias (deprecated in 0.2.0).
+
+### Added
+
+- Add `--client-timeout <s>` (default 30): the server closes a connection whose client sends nothing, or reads nothing of a reply, for that long. Before, an idle client held its connection forever.
+- Add `--max-connections <N>` (default 256): client connections served at once; more wait in the listen backlog until one closes. Before, there was no limit.
+- Add the `davros_connections` gauge to `/metrics`.
 
 ### Fixed
 

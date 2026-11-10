@@ -1,0 +1,464 @@
+/*
+ * tests/test_engine.c — the libxtc engine proc (engine/engine.c, migration
+ * P2, 2026-11-09). Ported from test_gen_queue.c, test_cancel.c and
+ * test_batch_scheduler.c:
+ *   - admission: strict FIFO by units, 429 when busy without a queue, a full
+ *     queue, queue timeouts, whole-engine requests not starved, positions;
+ *   - cancellation by id (queued and running), on the request proc dying,
+ *     and the sticky shutdown;
+ *   - with a model (DAVROS_TEST_MODEL or models/smollm2-q8_0.gguf, skipped
+ *     when absent): batched requests give the same text as generate_ex, in
+ *     greedy and seeded sampling, with a slot/KV budget smaller than the
+ *     load, and a cancel stops only its own request.
+ *
+ * The engine and the "request" procs run on one xtc_app loop; exclusive jobs
+ * use a fake runner (pieces on a timer) so the queue tests need no model.
+ */
+#include "test_harness.h"
+#include "engine/engine.h"
+#include "runtime/xtc_rt.h"
+#include "cli/model_load.h"
+#include "threading/thread_pool.h"
+#include "math/simd_dispatch.h"
+#include "tokenizer/tokenizer_gguf.h"
+
+#include <xtc.h>
+#include <xtc_app.h>
+#include <xtc_proc.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* ── Harness: an app with the engine proc and one driver proc ───────────── */
+
+static EngineShared SH;
+static xtc_app_t *APP;
+
+typedef struct {
+    EngineJob job;          /* first: EngineJob* == TestJob* */
+    char      text[4096];
+    size_t    len;
+    int       pieces;
+    int       done;         /* 1 DONE, 2 REJECTED */
+    int       positions[8];
+    int       n_positions;
+    int       started;
+    int       stop_after;   /* fake runner: pieces to emit */
+} TestJob;
+
+static void sleep_ms(int ms) {
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+/* Fake exclusive runner: emits job->stop_after pieces ("p0 p1 ...") 2 ms
+ * apart, stopping early when cancelled. */
+static void fake_exclusive(EngineJob *job, void *ud) {
+    (void)ud;
+    TestJob *t = (TestJob *)job;
+    job->stats.finish_reason = GEN_FINISH_LENGTH;
+    for (int i = 0; i < t->stop_after; i++) {
+        char piece[16];
+        snprintf(piece, sizeof(piece), "p%d ", i);
+        if (engine_job_piece(job, piece)) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
+        job->stats.completion_tokens++;
+        sleep_ms(2);
+    }
+}
+
+static void tj_init(TestJob *t, EngineJobKind kind, const char *id, int pieces) {
+    memset(t, 0, sizeof(*t));
+    t->job.kind = kind;
+    t->job.requester = xtc_self();
+    snprintf(t->job.public_id, sizeof(t->job.public_id), "%s", id);
+    gen_params_default(&t->job.gp);
+    t->stop_after = pieces;
+}
+
+static int admit(TestJob *t) {
+    EngineAdmitMsg m = { ENGINE_ADMIT, &t->job };
+    return xtc_send(xtc_atomic_pid_load(&SH.pid), &m, sizeof(m));
+}
+
+/* Processes one engine message for whichever TestJob it names. */
+static void pump_one(int64_t timeout_ns) {
+    void *msg = NULL;
+    size_t sz = 0;
+    if (xtc_recv(&msg, &sz, timeout_ns) != XTC_OK) return;
+    uint8_t kind = sz ? ((uint8_t *)msg)[0] : 0;
+    if (kind == ENGINE_PIECES) {
+        /* pieces carry no job pointer: the driver uses one job per proc
+         * when it needs text, see collect_proc. */
+    } else if (kind == ENGINE_QUEUED || kind == ENGINE_STARTED || kind == ENGINE_DONE ||
+               kind == ENGINE_REJECTED) {
+        TestJob *t = (TestJob *)((EngineJobMsg *)msg)->job;
+        if (kind == ENGINE_QUEUED && t->n_positions < 8)
+            t->positions[t->n_positions++] = ((EngineQueuedMsg *)msg)->position;
+        if (kind == ENGINE_STARTED) t->started = 1;
+        if (kind == ENGINE_DONE) t->done = 1;
+        if (kind == ENGINE_REJECTED) t->done = 2;
+    }
+    xtc_free(msg);
+}
+
+static void wait_done(TestJob **ts, int n, int64_t budget_ms) {
+    int64_t end = xtc_clock_mono() + budget_ms * 1000000LL;
+    for (;;) {
+        int all = 1;
+        for (int i = 0; i < n; i++) if (!ts[i]->done) all = 0;
+        if (all || xtc_clock_mono() > end) return;
+        pump_one(20LL * 1000000LL);
+    }
+}
+
+static int cancel_by_id(const char *id) {
+    EngineCancelMsg m;
+    memset(&m, 0, sizeof(m));
+    m.kind = ENGINE_CANCEL_BY_ID;
+    m.reply_to = xtc_self();
+    snprintf(m.public_id, sizeof(m.public_id), "%s", id);
+    if (xtc_send(xtc_atomic_pid_load(&SH.pid), &m, sizeof(m)) != XTC_OK) return -1;
+    for (int i = 0; i < 500; i++) {
+        void *msg = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&msg, &sz, 20LL * 1000000LL) != XTC_OK) continue;
+        if (sz >= sizeof(EngineReplyMsg) && ((uint8_t *)msg)[0] == ENGINE_REPLY) {
+            int ok = ((EngineReplyMsg *)msg)->ok;
+            xtc_free(msg);
+            return ok;
+        }
+        /* other traffic for jobs of this driver */
+        uint8_t kind = ((uint8_t *)msg)[0];
+        if (kind == ENGINE_DONE || kind == ENGINE_REJECTED || kind == ENGINE_STARTED || kind == ENGINE_QUEUED) {
+            TestJob *t = (TestJob *)((EngineJobMsg *)msg)->job;
+            if (kind == ENGINE_DONE) t->done = 1;
+            if (kind == ENGINE_REJECTED) t->done = 2;
+            if (kind == ENGINE_STARTED) t->started = 1;
+        }
+        xtc_free(msg);
+    }
+    return -1;
+}
+
+/* ── Admission and cancellation (no model) ──────────────────────────────── */
+
+static void queue_tests(void) {
+    TestJob a, b, c, d;
+    TestJob *all[4] = { &a, &b, &c, &d };
+
+    /* Capacity 1, no queue: the second request is rejected 429. */
+    SH.max_waiting = 0;
+    tj_init(&a, ENGINE_JOB_EXCLUSIVE, "a", 40);
+    tj_init(&b, ENGINE_JOB_EXCLUSIVE, "b", 1);
+    admit(&a);
+    for (int i = 0; i < 50 && !a.started; i++) pump_one(10LL * 1000000LL);
+    admit(&b);
+    wait_done(all, 2, 5000);
+    TEST_ASSERT(a.done == 1, "first request runs");
+    TEST_ASSERT(b.done == 2 && b.job.reject_status == 429, "busy + no queue -> 429");
+
+    /* Queue of 2: FIFO order, positions reported, a third waiter is full. */
+    SH.max_waiting = 2;
+    tj_init(&a, ENGINE_JOB_EXCLUSIVE, "a", 30);
+    tj_init(&b, ENGINE_JOB_EXCLUSIVE, "b", 1);
+    tj_init(&c, ENGINE_JOB_EXCLUSIVE, "c", 1);
+    tj_init(&d, ENGINE_JOB_EXCLUSIVE, "d", 1);
+    admit(&a);
+    for (int i = 0; i < 50 && !a.started; i++) pump_one(10LL * 1000000LL);
+    admit(&b);
+    admit(&c);
+    admit(&d);
+    wait_done(all, 4, 5000);
+    TEST_ASSERT(a.done == 1 && b.done == 1 && c.done == 1, "queued requests all run");
+    TEST_ASSERT(d.done == 2 && d.job.reject_status == 429 &&
+                strstr(d.job.reject_why, "full") != NULL, "a full queue rejects with 429");
+    TEST_ASSERT(b.n_positions >= 1 && b.positions[0] == 1, "first waiter told position 1");
+    TEST_ASSERT(c.n_positions >= 1 && c.positions[0] == 2, "second waiter told position 2");
+
+    /* Cancel by id: a queued request leaves at once; a running one stops. */
+    tj_init(&a, ENGINE_JOB_EXCLUSIVE, "run-1", 400);
+    tj_init(&b, ENGINE_JOB_EXCLUSIVE, "wait-1", 1);
+    admit(&a);
+    for (int i = 0; i < 50 && !a.started; i++) pump_one(10LL * 1000000LL);
+    admit(&b);
+    pump_one(20LL * 1000000LL);
+    TEST_ASSERT_EQ(cancel_by_id("wait-1"), 1, "queued request matched by id");
+    TEST_ASSERT_EQ(cancel_by_id("nope"), 0, "unknown id -> not matched");
+    TEST_ASSERT_EQ(cancel_by_id("run-1"), 1, "running request matched by id");
+    wait_done(all, 2, 5000);
+    TEST_ASSERT(b.done == 1 && b.job.stats.finish_reason == GEN_FINISH_CANCELLED,
+                "cancelled waiter is handed back as cancelled");
+    TEST_ASSERT(a.done == 1 && a.job.stats.finish_reason == GEN_FINISH_CANCELLED &&
+                a.job.stats.completion_tokens < 400, "running request stopped early");
+    TEST_ASSERT_EQ(cancel_by_id("run-1"), 0, "finished id no longer matches");
+
+    /* Queue timeout (1 s). */
+    SH.queue_timeout_s = 1;
+    tj_init(&a, ENGINE_JOB_EXCLUSIVE, "long", 1000);
+    tj_init(&b, ENGINE_JOB_EXCLUSIVE, "late", 1);
+    admit(&a);
+    for (int i = 0; i < 50 && !a.started; i++) pump_one(10LL * 1000000LL);
+    admit(&b);
+    wait_done(&all[1], 1, 4000);
+    TEST_ASSERT(b.done == 2 && b.job.reject_status == 429 &&
+                strstr(b.job.reject_why, "Timed out") != NULL, "queue timeout -> 429");
+    cancel_by_id("long");
+    wait_done(all, 1, 5000);
+    SH.queue_timeout_s = 120;
+    TEST_ASSERT(atomic_load(&SH.in_use) == 0 && atomic_load(&SH.waiting) == 0, "engine idle afterwards");
+}
+
+/* A request proc that dies while its job runs: the engine cancels and frees
+ * the job (free_fn) without anyone to hand it back to. */
+static atomic_int g_freed;
+static void free_counting(EngineJob *job) { (void)job; atomic_fetch_add(&g_freed, 1); }
+static TestJob g_orphan;
+
+static void dying_request(void *arg) {
+    (void)arg;
+    tj_init(&g_orphan, ENGINE_JOB_EXCLUSIVE, "orphan", 1000);
+    g_orphan.job.free_fn = free_counting;
+    admit(&g_orphan);
+    xtc_proc_sleep(30LL * 1000000LL);   /* job is running; now exit without waiting */
+}
+
+static void orphan_test(void) {
+    xtc_pid_t pid;
+    uint64_t ref;
+    atomic_store(&g_freed, 0);
+    TEST_ASSERT(xtc_proc_spawn_monitor(xtc_app_loop(APP), dying_request, NULL, NULL, &pid, &ref) == XTC_OK,
+                "spawn a request that will die");
+    for (int i = 0; i < 300 && atomic_load(&g_freed) == 0; i++) pump_one(10LL * 1000000LL);
+    TEST_ASSERT_EQ(atomic_load(&g_freed), 1, "engine freed the dead request's job");
+    TEST_ASSERT(atomic_load(&SH.in_use) == 0, "its unit came back");
+}
+
+/* ── Batched equivalence (needs a model) ────────────────────────────────── */
+
+#define N_REQ 4
+#define MAX_TOK 20
+static LoadedModel M;
+static Tokenizer T;
+static ThreadPool *TP;
+static int have_model;
+static const char *PROMPTS[N_REQ] = {
+    "What is the capital of France?",
+    "Write one sentence about the sea.",
+    "List three colours.",
+    "Explain gravity to a child in one sentence.",
+};
+
+typedef struct { char text[4096]; size_t len; int pieces; int stop_after; } Out;
+
+static int collect(const char *piece, void *ud) {
+    Out *o = (Out *)ud;
+    size_t n = strlen(piece);
+    if (o->len + n < sizeof(o->text)) { memcpy(o->text + o->len, piece, n + 1); o->len += n; }
+    o->pieces++;
+    return 0;
+}
+
+static void params(GenerationParams *gp, int i, float temp) {
+    gen_params_default(gp);
+    gp->max_tokens = MAX_TOK;
+    gp->sampler.temperature = temp;
+    gp->seed = 100 + i;
+}
+
+static void sequential(float temp, Out *out) {
+    for (int i = 0; i < N_REQ; i++) {
+        GenerationParams gp;
+        params(&gp, i, temp);
+        memset(&out[i], 0, sizeof(out[i]));
+        M.state->current_pos = 0;
+        generate_ex(&M.config, &M.weights, M.state, &M.moe_config, &T, TP, PROMPTS[i], &gp,
+                    collect, &out[i]);
+    }
+}
+
+/* One batched request per proc, so pieces map to their job. */
+typedef struct {
+    int i; float temp; int use_cache; int cancel_after;
+    TestJob t; Out out; atomic_int finished;
+} BatchReq;
+
+static void batch_request(void *arg) {
+    BatchReq *r = (BatchReq *)arg;
+    char id[16];
+    snprintf(id, sizeof(id), "b%d", r->i);
+    tj_init(&r->t, ENGINE_JOB_BATCHED, id, 0);
+    params(&r->t.job.gp, r->i, r->temp);
+    r->t.job.prompt = PROMPTS[r->i];
+    r->t.job.use_cache = r->use_cache;
+    admit(&r->t);
+    int sent_cancel = 0;
+    while (!r->t.done) {
+        void *msg = NULL;
+        size_t sz = 0;
+        /* The engine always answers; a queued request may wait a long time. */
+        if (xtc_recv(&msg, &sz, -1) != XTC_OK) break;
+        uint8_t kind = ((uint8_t *)msg)[0];
+        if (kind == ENGINE_PIECES) {
+            const char *p = (const char *)msg + 1, *end = (const char *)msg + sz;
+            while (p < end) { collect(p, &r->out); p += strlen(p) + 1; }
+            if (r->cancel_after && r->out.pieces >= r->cancel_after && !sent_cancel) {
+                EngineCancelMsg m;
+                memset(&m, 0, sizeof(m));
+                m.kind = ENGINE_CANCEL;
+                snprintf(m.public_id, sizeof(m.public_id), "%s", id);
+                xtc_send(xtc_atomic_pid_load(&SH.pid), &m, sizeof(m));
+                sent_cancel = 1;
+            }
+        } else if (kind == ENGINE_DONE) r->t.done = 1;
+        else if (kind == ENGINE_REJECTED) r->t.done = 2;
+        xtc_free(msg);
+    }
+    atomic_store(&r->finished, 1);
+}
+
+static void run_batched(BatchReq *req, float temp, int use_cache, int cancel_req, int cancel_after) {
+    for (int i = 0; i < N_REQ; i++) {
+        memset(&req[i], 0, sizeof(req[i]));
+        req[i].i = i; req[i].temp = temp; req[i].use_cache = use_cache;
+        if (i == cancel_req) req[i].cancel_after = cancel_after;
+        xtc_pid_t pid;
+        xtc_proc_spawn(xtc_app_loop(APP), batch_request, &req[i], NULL, &pid);
+    }
+    for (int k = 0; k < 6000; k++) {
+        int all = 1;
+        for (int i = 0; i < N_REQ; i++) if (!atomic_load(&req[i].finished)) all = 0;
+        if (all) break;
+        xtc_proc_sleep(10LL * 1000000LL);
+    }
+}
+
+static int same(const Out *seq, const BatchReq *par, const char *what) {
+    int ok = 1;
+    for (int i = 0; i < N_REQ; i++)
+        if (strcmp(seq[i].text, par[i].out.text) != 0) {
+            printf("  %s: request %d differs\n    seq: %s\n    par: %s\n", what, i, seq[i].text, par[i].out.text);
+            ok = 0;
+        }
+    return ok;
+}
+
+static void batched_tests(void) {
+    static Out seq[N_REQ];
+    static BatchReq par[N_REQ];
+    for (int t = 0; t < 2; t++) {
+        float temp = t == 0 ? 0.0f : 0.8f;
+        sequential(temp, seq);
+        run_batched(par, temp, 0, -1, 0);
+        TEST_ASSERT(same(seq, par, temp == 0.0f ? "greedy" : "seeded"),
+                    temp == 0.0f ? "greedy: batched text == sequential text"
+                                 : "seeded sampling: batched text == sequential text");
+        int stats_ok = 1;
+        for (int i = 0; i < N_REQ; i++)
+            if (par[i].t.job.stats.completion_tokens <= 0 || par[i].t.job.stats.prompt_tokens <= 0) stats_ok = 0;
+        TEST_ASSERT(stats_ok, "every request reports prompt/completion token counts");
+    }
+    run_batched(par, 0.0f, 1, -1, 0);
+    run_batched(par, 0.0f, 1, -1, 0);
+    int cached = 0;
+    for (int i = 0; i < N_REQ; i++) cached += par[i].t.job.stats.cached_tokens > 0;
+    sequential(0.0f, seq);
+    TEST_ASSERT(same(seq, par, "cached"), "with prefix cache: text unchanged");
+    TEST_ASSERT(cached == N_REQ, "repeated prompts reuse their slot's cached prefix");
+
+    run_batched(par, 0.0f, 0, 1, 3);
+    TEST_ASSERT(par[1].t.job.stats.finish_reason == GEN_FINISH_CANCELLED && par[1].out.pieces < MAX_TOK,
+                "a cancel stops its request early");
+    TEST_ASSERT(strcmp(par[0].out.text, seq[0].text) == 0 && strcmp(par[2].out.text, seq[2].text) == 0,
+                "other requests unaffected by the cancel");
+}
+
+/* ── Driver ─────────────────────────────────────────────────────────────── */
+
+static int g_phase_rc;
+
+static void driver(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 200 && xtc_pid_is_none(xtc_atomic_pid_load(&SH.pid)); i++)
+        xtc_proc_sleep(5LL * 1000000LL);
+    if (g_phase_rc == 0) {
+        RUN_TEST(queue_tests);
+        RUN_TEST(orphan_test);
+    } else {
+        RUN_TEST(batched_tests);
+    }
+    xtc_app_stop(APP);
+}
+
+static void run_app(void) {
+    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    ao.no_tuning_check = 1;
+    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    kids[0].name = "engine"; kids[0].fn = engine_main; kids[0].arg = &SH;
+    kids[0].policy = XTC_RESTART_TEMPORARY; kids[0].mailbox_cap = 65536;
+    kids[1].name = "driver"; kids[1].fn = driver; kids[1].arg = NULL;
+    kids[1].policy = XTC_RESTART_TEMPORARY;
+    TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
+    TEST_ASSERT(xtc_app_start(APP, kids, 2) == XTC_OK, "start");
+    xtc_app_run(APP);
+    xtc_app_destroy(APP);
+    APP = NULL;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("=== engine (libxtc) ===\n");
+    davros_rt_init();
+    memset(&SH, 0, sizeof(SH));
+    SH.capacity = 1;
+    SH.queue_timeout_s = 120;
+    SH.run_exclusive = fake_exclusive;
+    SH.device = device_worker_start("test");
+    g_phase_rc = 0;
+    run_app();
+    device_worker_stop_join(SH.device);
+
+    const char *path = getenv("DAVROS_TEST_MODEL");
+    if (!path || !*path) path = "models/smollm2-q8_0.gguf";
+    FILE *f = fopen(path, "rb");
+    if (!f) printf("  (no model at %s; set DAVROS_TEST_MODEL) batched tests skipped\n", path);
+    else {
+        fclose(f);
+        tn_simd_init();
+        TP = threadpool_create(4);
+        memset(&M, 0, sizeof(M));
+        memset(&T, 0, sizeof(T));
+        have_model = load_gguf_model(&M, path, true, 0, TP, false) == TN_OK &&
+                     batch_core_supported(&M.weights, &M.moe_config) &&
+                     tokenizer_load_from_gguf(&T, &M.gguf_hdr) == TN_OK;
+        if (!have_model) printf("  (model %s not usable for batching) skipped\n", path);
+        else {
+            static PrefixCache pc;
+            memset(&pc, 0, sizeof(pc));
+            prefix_cache_init(&pc, M.state->max_seq_len);
+            /* Two slots for four requests, small rows and a budget that
+             * fits about one request: requests wait, idle slots give KV back. */
+            BatchCoreOptions o = { 2, 8, 64 };
+            memset(&SH, 0, sizeof(SH));
+            SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
+            SH.slot0 = M.state; SH.slot0_cache = &pc;
+            SH.core = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
+            SH.capacity = 2;
+            SH.max_waiting = 16;
+            SH.queue_timeout_s = 120;
+            SH.run_exclusive = fake_exclusive;
+            SH.device = device_worker_start("cpu0");
+            TEST_ASSERT(SH.core != NULL, "batch core with 2 slots, 8-row steps, 64-token budget");
+            if (SH.core) { g_phase_rc = 1; run_app(); }
+            device_worker_stop_join(SH.device);
+            batch_core_destroy(SH.core);
+            prefix_cache_free(&pc);
+        }
+        if (T.vocab_size) tokenizer_free(&T);
+        loaded_model_free(&M);
+        threadpool_destroy(TP);
+    }
+    davros_rt_shutdown();
+    TEST_SUMMARY();
+}

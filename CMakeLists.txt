@@ -350,7 +350,7 @@ set(API_SOURCES
     src/api/auth.c
     src/api/metrics.c
     src/api/openapi.c
-    src/api/cancel.c
+    src/api/conn_io.c
     src/api/static_assets.c
     src/api/webui_bundle_generated.c
     src/api/data_url.c
@@ -360,8 +360,9 @@ set(API_SOURCES
     src/api/watermark_endpoint.c
     src/api/config_endpoint.c
     src/api/update_endpoint.c
-    src/api/gen_queue.c
-    src/api/batch_scheduler.c
+    src/engine/engine.c
+    src/engine/batch_core.c
+    src/engine/device_worker.c
 )
 
 set(RAG_SOURCES

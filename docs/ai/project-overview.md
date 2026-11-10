@@ -34,8 +34,9 @@ CPU throughput with SIMD-tuned kernels, no GPU.
   built per variant by `dist/configure --with-tls=none --with-accel=no [--with-io-backend=epoll]`
   into `build/xtc/libxtc.a` (Makefile) or an ExternalProject (CMake; an ASan copy for tests),
   statically linked. davros-side settings live in `src/runtime/xtc_rt.c` (256 KiB fiber stacks,
-  4-thread blocking pool). P0 of `docs/design/libxtc-architecture.md`: the server initialises it;
-  HTTP, scheduling and supervision move onto it in P1–P3. Clang ASan via nixpkgs needs
+  4-thread blocking pool). `docs/design/libxtc-architecture.md`: P0 links it, P1/P2 (2026-11-09)
+  run the HTTP server and the generation scheduler on it; P3+ add restart semantics, more devices
+  and observability. Clang ASan via nixpkgs needs
   compiler-rt's headers on `CPATH` (libxtc includes `<sanitizer/common_interface_defs.h>`).
 - **SIMD:** AVX2 / AVX-512F / AVX-512VNNI / AVX-VNNI(256) / ARM NEON+dotprod, runtime-dispatched.
 - **Model format:** GGUF (llama.cpp-compatible) + a native packed `.bin` for BitNet.
@@ -57,11 +58,12 @@ at runtime (`--simd`, `--classifier`, or auto/calibration).
 | `src/math/` | SIMD matmul/elementwise kernels (F16, Q4K, Q5_0/1, Q5K, Q2K, Q8_0, ternary VNNI) |
 | `src/transformer/` | Attention (MHA/GQA), MLA attention, MoE routing/FFN, FFN, generation loop |
 | `src/tokenizer/` | GGUF tokenizer (encode/decode/load), chat template (C++) |
-| `src/api/` | HTTP server, SSE streaming, JSON parse, chat compilation |
+| `src/api/` | HTTP server (libxtc listener + per-connection fibers), connection I/O with deadlines (`conn_io`), SSE streaming, JSON parse, chat compilation |
+| `src/engine/` | Generation scheduling on libxtc: `engine` proc (admission, cancel, delivery), `batch_core` (multi-slot batched decoding), `device_worker` (the thread that runs model compute) |
 | `src/kv_cache/` | KV cache strategy/compression, sliding window |
 | `src/sampling/` | RNG, temperature, top-k, top-p, argmax |
 | `src/memory/` | Aligned alloc, mmap |
-| `src/runtime/` | libxtc process settings (`xtc_rt`); from P1 the server's procs and supervision |
+| `src/runtime/` | libxtc process settings (`xtc_rt`: stack size, blocking pool) |
 | `src/update/` | Phase 38 update notices: SemVer, GitHub Releases check, cache, background service (notify-only) |
 | `src/distributed/` | Phase 28 pipeline split: framed tensor RPC, layer plan, worker loop (`--rpc-worker`, `--remote-layers`) |
 | `src/multimodal/` | Vision encoder/projector/bridge, image load (optional/experimental) |
@@ -107,16 +109,20 @@ see `docs/RELEASING.md`).
 - **HTTP API** (`src/api/`) exposes the engine; mirrors OpenAI chat schema. **Phase 21** shipped
   `POST /v1/chat/completions` (streaming + non-streaming SSE), `GET /v1/models`, `GET /health`.
   **Phase 22.1** hardened this into a real server: CORS, optional API-key auth, `/metrics`
-  (Prometheus), `/docs`+`/openapi.json`, a cancel endpoint, and a concurrency rearchitecture
-  (per-connection threads + a `generation_mutex`, replacing the old serial-inline-accept-loop
-  model) so static asset/UI serving isn't blocked behind an in-flight generation. Still binds
-  loopback-only by default. Logic-level tests in `tests/test_api_server.c` plus
-  `tests/test_cors.c`/`test_auth.c`/`test_metrics.c`/`test_cancel.c`/`test_openapi.c`.
-- **Parallel serving** (Phase 23 stage 2b, 2026-10-22): `--parallel N` runs plain chat requests
-  through `src/api/batch_scheduler.c` — one thread, N slots (RunState + prefix cache each), one
-  `transformer_forward_multi_ex()` pass per step across all of them, each request driven by the
-  same `transformer/gen_session` state machine `generate_ex()` uses. `GenQueue` units (capacity N)
-  admit requests; whole-engine requests (image, best-of, MCTS, cache reset) take all units.
+  (Prometheus), `/docs`+`/openapi.json` and a cancel endpoint. Since the libxtc migration
+  (P1/P2, 2026-11-09) the server is one `xtc_app` on an app thread: a supervised `listener` proc
+  spawns one request fiber per connection (`--max-connections`, `--client-timeout` read
+  deadline), and a supervised `engine` proc owns admission and cancellation. Model compute runs
+  on one `device_worker` thread that reports back by `xtc_send`. Binds loopback-only by default.
+  Tests: `tests/test_api_server.c`, `test_cors.c`/`test_auth.c`/`test_metrics.c`/`test_openapi.c`,
+  `tests/test_engine.c` (queue/cancel/orphan; batched == sequential with a model) and
+  `tests/e2e_server_io.sh` (idle connections, read timeout, connection cap, drain on SIGTERM).
+- **Parallel serving** (Phase 23 stage 2b, 2026-10-22; on libxtc since P2): `--parallel N` runs
+  plain chat requests through `src/engine/batch_core.c` — N slots (RunState + prefix cache each),
+  one `transformer_forward_multi_ex()` pass per step across all of them on the device thread,
+  each request driven by the same `transformer/gen_session` state machine `generate_ex()` uses.
+  The engine's strict-FIFO unit queue (capacity N) admits requests; whole-engine requests (image,
+  best-of, MCTS, cache reset) take all units and run as exclusive jobs on slot 0.
 - **Generation settings** (Phase 22-UI, 2026-10-18): one `GenerationParams` value
   (`include/transformer/gen_params.h`) drives `generate_ex()` — sampler chain
   (`sampling/sampler_chain.h`: penalties, top-k, min-p, temperature, top-p), seed, JSON mode,

@@ -119,6 +119,10 @@ void print_usage(const char *prog_name) {
     printf("  --queue-size <N>    Let up to N chat requests wait (in order) while one is\n");
     printf("                      generating, instead of answering 429 (default: 0)\n");
     printf("  --queue-timeout <s> Seconds a queued request waits before giving up (120)\n");
+    printf("  --client-timeout <s> Close a connection whose client sends or accepts nothing\n");
+    printf("                      for this many seconds (default: %d)\n", DAVROS_CLIENT_TIMEOUT_DEFAULT);
+    printf("  --max-connections <N> Client connections served at once; more wait to be\n");
+    printf("                      accepted (default: %d)\n", DAVROS_MAX_CONNECTIONS_DEFAULT);
     printf("  --parallel <N>      Serve up to N chat requests at once, batched into one\n");
     printf("                      forward pass per token (default: 1 = one at a time;\n");
     printf("                      max %d). Dense models only; others stay sequential.\n", DAVROS_PARALLEL_MAX);
@@ -291,6 +295,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->remote_layers = NULL;
     args->plan_layers = NULL;
     args->queue_timeout_s = 120;
+    args->client_timeout_s = DAVROS_CLIENT_TIMEOUT_DEFAULT;
+    args->max_connections = DAVROS_MAX_CONNECTIONS_DEFAULT;
     args->parallel = 1;
     args->parallel_batch = DAVROS_PARALLEL_BATCH_DEFAULT;
     args->best_of_max = BEST_OF_MAX_DEFAULT;
@@ -474,6 +480,18 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->queue_timeout_s = atoi(argv[++i]);
             if (args->queue_timeout_s < 1) {
                 fprintf(stderr, "Error: --queue-timeout must be >= 1 second\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--client-timeout") == 0 && i + 1 < argc) {
+            args->client_timeout_s = atoi(argv[++i]);
+            if (args->client_timeout_s < 1 || args->client_timeout_s > DAVROS_CLIENT_TIMEOUT_MAX) {
+                fprintf(stderr, "Error: --client-timeout must be 1..%d seconds\n", DAVROS_CLIENT_TIMEOUT_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--max-connections") == 0 && i + 1 < argc) {
+            args->max_connections = atoi(argv[++i]);
+            if (args->max_connections < 1 || args->max_connections > DAVROS_MAX_CONNECTIONS_MAX) {
+                fprintf(stderr, "Error: --max-connections must be 1..%d\n", DAVROS_MAX_CONNECTIONS_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--parallel") == 0 && i + 1 < argc) {

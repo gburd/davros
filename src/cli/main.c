@@ -906,7 +906,8 @@ int main(int argc, char **argv) {
         api_ctx.server_config.queue_timeout_s = args.queue_timeout_s;
         api_ctx.server_config.parallel = args.parallel;
         api_ctx.server_config.parallel_batch = args.parallel_batch;
-        gen_queue_set_max_waiting(&api_ctx.gen_queue, args.queue_size);
+        api_ctx.server_config.client_timeout_s = args.client_timeout_s;
+        api_ctx.server_config.max_connections = args.max_connections;
         api_ctx.server_config.best_of_max = args.best_of_max;
         api_ctx.server_config.prompt_cache_mb = args.prompt_cache_mb;
         api_ctx.server_config.prompt_cache_min_tokens = args.prompt_cache_min_tokens;

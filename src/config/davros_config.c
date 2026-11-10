@@ -65,6 +65,8 @@ static const DavrosCfgKey g_schema[] = {
     { "metrics",         DAVROS_CFG_BOOL,   "server", "Expose /metrics", NULL, 0, 0, 0 },
     { "queue-size",      DAVROS_CFG_INT,    "server", "Requests that may wait for the generation slot", NULL, 0, 1048576, 0 },
     { "queue-timeout",   DAVROS_CFG_INT,    "server", "Seconds a queued request waits", NULL, 0, 86400, 0 },
+    { "client-timeout",  DAVROS_CFG_INT,    "server", "Seconds a client may send or accept nothing", NULL, 1, DAVROS_CLIENT_TIMEOUT_MAX, 0 },
+    { "max-connections", DAVROS_CFG_INT,    "server", "Client connections served at once", NULL, 1, DAVROS_MAX_CONNECTIONS_MAX, 0 },
     { "parallel",        DAVROS_CFG_INT,    "server", "Chat requests served at once (1 = one at a time)", NULL, 1, DAVROS_PARALLEL_MAX, 0 },
     { "parallel-batch",  DAVROS_CFG_INT,    "server", "Tokens per batched forward pass with --parallel", NULL, 1, DAVROS_PARALLEL_BATCH_MAX, 0 },
     { "max-tokens-limit", DAVROS_CFG_INT,   "server", "Per-request max_tokens cap (0 = context)", NULL, 0, 16777216, 0 },

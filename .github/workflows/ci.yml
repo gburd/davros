@@ -151,6 +151,14 @@ jobs:
           make build/tests/test_prompt_injection CC=gcc
           DAVROS_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_prompt_injection
 
+      - name: Engine proc (batched text == sequential, queue, cancel)
+        run: |
+          make build/tests/test_engine CC=gcc
+          DAVROS_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_engine
+
+      - name: Server I/O (idle connections, client timeout, connection cap, drain)
+        run: tests/e2e_server_io.sh models/smollm2-q8_0.gguf
+
   coverage:
     name: Coverage (TS-5.5)
     runs-on: ubuntu-latest

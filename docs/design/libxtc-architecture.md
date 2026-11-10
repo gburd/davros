@@ -1,6 +1,7 @@
 # davros on libxtc: concurrency architecture and migration plan
 
-Status: design, not implemented. Written 2026-11-08 against davros branch `rename-davros`
+Status: P0, P1 and P2 implemented (2026-11-09; see "As built" under each phase in §6). P3–P6
+not started. Written 2026-11-08 against davros branch `rename-davros`
 at `b088753` (worktree `/scratch/davros/rename-wt`) and libxtc `main` at `v2.1.1-48-g89462402`,
 with tag `v2.1.2` as the proposed pin. Unless a path says otherwise, every `file:line` below
 points into the `rename-davros` tree.
@@ -867,6 +868,19 @@ thread (below).
   - blocking calls left on the loop: the stall watchdog is armed in tests with a callback
     that fails the test.
 - **Rollback:** revert. The old listener is gone, so this is one PR.
+
+**As built (P1+P2 together, 2026-11-09).** The chat path did not stay on a legacy thread: P1
+and P2 landed as one change. Differences from the plan above and below:
+`--client-timeout` (one deadline for reads and writes, default 30 s) instead of
+`--read-timeout`; the connection cap is a counter in the listener (it stops accepting at
+`--max-connections`), not `xtc_res` metering; `main.c` keeps its own signal handler and calls
+`api_server_stop`, which runs `xtc_app_shutdown` (30 s drain, 2 s force); no keep-alive.
+Request procs own their `EngineJob`; the engine frees one only when its requester is DOWN.
+Device hand-off overhead, measured on werk (8 pinned cores, SmolLM2-135M f16, 4 threads):
+mean gap between device jobs 45 µs, 0.27% of device busy time at `--parallel 4`; 0.07% at
+`--parallel 1` (one exclusive job per request). Server throughput A/B against `e312a93`, 16
+interleaved rounds at `--parallel 4`: 249.1 vs 248.0 tok/s (+0.4% ± 1.5%, 1 SE); an A/A run
+of the base binary showed ±1.3%. Tests: `tests/test_engine.c`, `tests/e2e_server_io.sh`.
 
 ### P2 — Engine proc and CPU device worker (replaces scheduler, queue, cancel, mutex)
 
