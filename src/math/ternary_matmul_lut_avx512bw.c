@@ -61,10 +61,11 @@
  *   P : (K/5) x N, int8 balanced-ternary packed weights (row-major)
  *   C : M x N,     int32 output (overwritten, caller must zero if adding)
  *
- * K must be a multiple of 5.
+ * K must be a multiple of 5. Returns 0, or -1 if its workspace could not be
+ * allocated; C is then left unwritten.
  */
-void lut_mm_avx512bw(const int8_t * restrict A, const int8_t * restrict P,
-                     int M, int K, int N, int32_t * restrict C);
+int lut_mm_avx512bw(const int8_t * restrict A, const int8_t * restrict P,
+                    int M, int K, int N, int32_t * restrict C);
 
 /*
  * lut_pack_weights: pack unpacked {-1,0,1} weights to 5-trit balanced ternary.
@@ -355,8 +356,8 @@ static void process_row(const int8_t *a_row, const int8_t *P,
  * Public functions
  * ────────────────────────────────────────────────────────────────────────── */
 
-void lut_mm_avx512bw(const int8_t * restrict A, const int8_t * restrict P,
-                     int M, int K, int N, int32_t * restrict C) {
+int lut_mm_avx512bw(const int8_t * restrict A, const int8_t * restrict P,
+                    int M, int K, int N, int32_t * restrict C) {
     assert(K % 5 == 0 && "K must be a multiple of 5 for 5-trit LUT kernel");
 
 
@@ -368,10 +369,12 @@ void lut_mm_avx512bw(const int8_t * restrict A, const int8_t * restrict P,
     int16_t *acc16_ws = (int16_t*)tn_aligned_alloc(
                             (size_t)n_full * sizeof(int16_t) + 64, TN_SIMD_ALIGN);
     int *flush_ws = (int*)malloc((size_t)(n_blocks + 1) * sizeof(int));
+    /* 2026-11-10: this returned nothing, so the caller could not tell that
+     * C had not been written. */
     if (!acc16_ws || !flush_ws) {
         tn_aligned_free(acc16_ws);
         free(flush_ws);
-        return;
+        return -1;
     }
 
     int m;
@@ -382,6 +385,7 @@ void lut_mm_avx512bw(const int8_t * restrict A, const int8_t * restrict P,
 
     tn_aligned_free(acc16_ws);
     free(flush_ws);
+    return 0;
 }
 
 void lut_pack_weights(const int8_t *W, int K, int N, int8_t *P) {

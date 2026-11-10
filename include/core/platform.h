@@ -177,14 +177,15 @@ typedef uint64_t tn_u64;
 #endif
 
 /* ── Thread-local storage ─────────────────────────────────────────────────── */
-/* C11 _Thread_local where the dialect has it; MSVC __declspec(thread); else the
- * GCC/Clang __thread keyword. MinGW gcc must take the __thread branch: it
- * ignores __declspec(thread) (unknown attribute) and the variable becomes a
- * plain static shared by all threads (portability audit 0.5). */
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-    #define TN_THREAD_LOCAL _Thread_local
-#elif defined(_MSC_VER)
+/* MSVC __declspec(thread), tested first so an MSVC /std:c11 build (which
+ * defines __STDC_VERSION__) keeps the form every MSVC accepts; C11
+ * _Thread_local; else the GCC/Clang __thread keyword. MinGW gcc must not take
+ * the MSVC branch: it ignores __declspec(thread) (unknown attribute) and the
+ * variable becomes a plain static shared by all threads (audit 0.5). */
+#if defined(_MSC_VER)
     #define TN_THREAD_LOCAL __declspec(thread)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+    #define TN_THREAD_LOCAL _Thread_local
 #else
     #define TN_THREAD_LOCAL __thread
 #endif

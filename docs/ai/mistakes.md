@@ -5,6 +5,34 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — GGUF reader trusted crafted files; load errors collapsed to "Invalid arguments"
+- Found by review of the portability branch (GGUF files are downloaded, so the reader is a trust
+  boundary).
+- Nested metadata arrays recursed in `skip_meta_value` with no depth limit: a file with ~200k
+  levels was an ASan stack-overflow. Tensor sizes multiplied the dims in `uint64_t` without a
+  check, so 2^32 × 2^32 F32 wrapped to 0 bytes, passed the fits-in-file check and returned
+  `TN_OK`. `n_dims > 4` was capped to 4 without reading the extra dims, so the rest of the tensor
+  table was parsed from the wrong offset. GGUF v1 was accepted, but v1 also stores string
+  lengths and dims as u32 and only the counts were read that way. Tensor data at any address was
+  accepted (`general.alignment` 1, or an odd offset) and the loader reads F32/F16 through typed
+  pointers.
+- Fix: arrays of arrays refused (as llama.cpp); size via `tn_size_mul_overflow`, refused on
+  overflow; `n_dims > 4` refused; v1 refused; a tensor whose data address is not a multiple of its
+  ggml block struct's alignment (F32 4, F16/Q8_0/K-quants 2-4, I8 1) refused. llama.cpp accepts
+  `general.alignment` 1, so the rule is on the data address, not the key. Malformed-file errors
+  are `TN_ERR_INVALID_WEIGHTS` and `load_gguf_model` returns its callees' codes (it returned
+  `TN_ERR_INVALID_ARGS` for every failure). `main.c` sends a `FUGG` magic to the GGUF reader
+  instead of the native-format loader ("Invalid model configuration.").
+- `lut_mm_avx512bw` returned `void` and left `C` unwritten when its workspace allocation
+  failed; it now returns -1 (its only caller is its test).
+- `TN_THREAD_LOCAL` tested C11 before `_MSC_VER`, so MSVC in C11 mode took `_Thread_local`; MSVC
+  is tested first now.
+- Tests: `test_gguf_header.c` (6 new cases, each fails on the old reader; the nested-array one as
+  an ASan stack-overflow), `test_ternary_lut_avx512bw.c` (failure path, via ASan's
+  `max_allocation_size_mb`).
+- Prevention: a count or size read from a file is checked before it is used for recursion,
+  multiplication or a pointer cast; an unsupported layout is refused, not clamped.
+
 ### 2026-11-10 — Thread-local that MinGW makes shared; private macOS madvise flag; mismatched aligned free
 - Found by the portability audit (§1.15, Phase 0.5/0.6/0.8).
 - `tokenizer_decode.c` chose `__declspec(thread)` when `TN_WIN32`. MinGW gcc ignores that

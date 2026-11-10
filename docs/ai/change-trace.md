@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-10 — GGUF reader: refuse crafted files; pass load errors through
+- `core/gguf_reader.c`: refuses arrays of arrays, tensor sizes that overflow `size_t`
+  (`tn_size_mul_overflow`), `n_dims > 4`, GGUF v1, and tensor data not aligned for its type
+  (`gguf_type_align`). Malformed-file returns are `TN_ERR_INVALID_WEIGHTS` (were
+  `TN_ERR_INVALID_ARGS`). `cli/model_load.c` returns its callees' error codes; `cli/main.c` routes a
+  `FUGG` magic to the GGUF reader. `core/platform.h`: `_MSC_VER` tested before C11 for
+  `TN_THREAD_LOCAL`. `lut_mm_avx512bw` returns `int` (-1 on workspace allocation failure).
+- Tests: `test_gguf_header.c` +6 cases, `test_ternary_lut_avx512bw.c` +1.
+- Verified: see the `fix(loader)` commit bodies (gcc and clang release/test/debug, golden,
+  `golden_regression` 26/26; 21/21 local GGUFs still parse).
+
 ### 2026-11-10 — Portability audit Phase 0 leftovers (0.3–0.6, 0.8, 0.9)
 - `core/gguf_reader.{h,c}`: little-endian byte assembly for every header field; magic compared as
   bytes (`gguf_magic_ok`, also `cli/main.c`'s format sniff); big-endian files ("FUGG" magic or a
