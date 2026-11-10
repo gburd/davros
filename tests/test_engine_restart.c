@@ -76,8 +76,7 @@ static xtc_pid_t admit(TestJob *t) {
     xtc_pid_t eng = xtc_atomic_pid_load(&SH.pid);
     uint64_t ref;
     (void)xtc_monitor(eng, &ref);
-    EngineAdmitMsg m = { ENGINE_ADMIT, &t->job };
-    (void)xtc_send(eng, &m, sizeof(m));
+    (void)engine_admit(&SH, &t->job);
     return eng;
 }
 

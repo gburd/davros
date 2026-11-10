@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — An admission in a killed engine's mailbox was lost (found by DST)
+- Requests handed their job to the engine with an `ENGINE_ADMIT` message. When the engine was
+  killed with that message still in its mailbox, the message died with the proc; the
+  restarted engine never knew the job, and the request (after following the restart) waited
+  forever. The new deterministic-simulation test (`tests/dst/engine.c`) found it within 2000
+  seeds once chaos kills could land right after the requests started.
+- Fix: `engine_admit()` pushes the job on `EngineShared.inbox` (a lock-free stack in state
+  that outlives a restart) and sends `ENGINE_ADMIT` only as a wake-up; every engine
+  incarnation drains the inbox each iteration.
+- Prevention: state a successor must see lives in shared state, never only in a mailbox.
+  Cancel messages can still be lost the same way; that only costs work (the job runs to its
+  end), and the request also sets the job's cancel flag.
+
 ### 2026-11-10 — test_cmd_exec_rlimits judged a CPU-time limit by wall clock
 - The RLIMIT_CPU case waited 10 s of wall clock for a child limited to 1 CPU-second. At load
   61 on werk's 48 cores the child had not received one CPU-second in 10 s, and the test

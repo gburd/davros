@@ -78,8 +78,7 @@ static void tj_init(TestJob *t, EngineJobKind kind, const char *id, int pieces) 
 }
 
 static int admit(TestJob *t) {
-    EngineAdmitMsg m = { ENGINE_ADMIT, &t->job };
-    return xtc_send(xtc_atomic_pid_load(&SH.pid), &m, sizeof(m));
+    return engine_admit(&SH, &t->job) == 0 ? XTC_OK : XTC_E_INVAL;
 }
 
 /* Processes one engine message for whichever TestJob it names. */

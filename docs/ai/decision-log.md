@@ -35,6 +35,17 @@
 - Not done from the design's P3 list: the update-service and config-writer procs (`xtc_svr`):
   the blocking pool already keeps that work off the loop, so they buy nothing user-visible now.
 
+### 2026-11-10 — Deterministic simulation of the engine, in CI
+
+- The engine's scheduling logic (`engine.c`) runs unmodified under libxtc's simulator; only
+  the device (an `EngineDeviceOps` seam, default `device_worker_*`) and the requests are
+  simulated. Planted bugs use davros's own `DAVROS_DST_BUG(n)` (zero outside a DST build),
+  following libxtc's `XTC_DST_BUG`. CI runs 1000 seeds and requires each planted bug to be
+  caught in 200. Exclusive jobs only for now: the batched path needs a model-free batch core
+  (next: a `BatchCoreOps` seam with a fake core), and the device thread's real hand-off is
+  not simulated (libxtc U7).
+- Admission moved from a message to a shared inbox (the sweep's first finding).
+
 ### 2026-11-10 — Fold the vLLM / nano-vllm scope review into the roadmap
 
 - `docs/research/vllm-nano-vllm-scope.md` (2026-11-10) reviewed `~/src/vllm` (current tree,

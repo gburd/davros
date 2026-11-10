@@ -85,7 +85,9 @@ Status 2026-11-10: items 1–4 are in progress on branches `s1-loader`, `s1-toke
    rows per step, rejections, engine mailbox depth. (scope 2.7; S) Open: prefill time,
    preemptions (needs Stage 3.3c), and the check that `vllm bench serve` percentiles match
    the histograms within one bucket on a quiet host.
-5. Deterministic simulation of the engine (scope §4.4, 2.5): a simulation-safe fake device,
+5. (**done 2026-11-10**: `make check-dst`, `make check-dst-bugs`, ctest `dst_engine` with
+   `-DDAVROS_DST=ON`, in CI; the first sweep found a lost-admission bug in P3) Deterministic
+   simulation of the engine (scope §4.4, 2.5): a simulation-safe fake device,
    fake request procs, buggify sites in `engine.c`, end-of-run invariants (one terminal message
    per admitted job, units back to 0, FIFO grants, no double free, deadlines honoured),
    planted bugs each caught within 200 seeds, `make check-dst`. Lands before the Stage 3

@@ -37,7 +37,7 @@
  * fiber) per connection, up to --max-connections. A request proc reads and
  * answers its connection with deadline-bounded non-blocking I/O
  * (api/conn_io), so a slow client parks only its own fiber. Chat requests go
- * to the engine as ENGINE_ADMIT; the request then streams the pieces the
+ * to the engine with engine_admit(); the request then streams the pieces the
  * engine (or the device thread) sends it. Model compute, prompt rendering and
  * tokenization never run on a fiber; file and network side work (static
  * files from disk, config saves, update checks, watermark scoring) runs on
@@ -867,6 +867,10 @@ static void chat_out_headers(ChatOut *o) {
 }
 
 static void cancel_own_job(ChatOut *o) {
+    /* The flag first: the device polls it, so a running job stops even if
+     * the message below is lost with a dying engine. The message lets the
+     * engine take a queued job out of the queue at once. */
+    atomic_store(&o->cj->job.cancel, 1);
     EngineCancelMsg m;
     memset(&m, 0, sizeof(m));
     m.kind = ENGINE_CANCEL;
@@ -1093,9 +1097,10 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
 
     xtc_pid_t eng = engine_pid(ctx);
     uint64_t eref = 0;
-    EngineAdmitMsg am = { ENGINE_ADMIT, &cj->job };
+    /* Monitor first: a DOWN of this engine then reaches us even if it dies
+     * right after taking the job (its successor answers; see the DOWN case). */
     if (!atomic_load(&ctx->running) || xtc_pid_is_none(eng) ||
-        xtc_monitor(eng, &eref) != XTC_OK || xtc_send(eng, &am, sizeof(am)) != XTC_OK) {
+        xtc_monitor(eng, &eref) != XTC_OK || engine_admit(&ctx->engine, &cj->job) != 0) {
         chat_job_free(&cj->job);
         send_error_ex(c, 503, "Server is shutting down", extra_headers);
         return;

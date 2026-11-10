@@ -62,6 +62,11 @@ jobs:
       - name: Run tests
         run: make test CC=${{ matrix.compiler }}
 
+      - name: Engine under deterministic simulation (1000 seeds; each planted bug caught)
+        run: |
+          make check-dst CC=${{ matrix.compiler }} DST_SEEDS=1000
+          make check-dst-bugs CC=${{ matrix.compiler }} DST_SEEDS=200
+
       - name: Build (debug + sanitizers)
         run: make debug CC=${{ matrix.compiler }}
 

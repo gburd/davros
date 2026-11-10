@@ -26,6 +26,10 @@ Adapter for the API-layer decisions in `docs/ai/decision-log.md` (Phase 22) and
   device job; `GET /ready` reflects engine state. Tests: `tests/test_engine_restart.c`,
   `tests/e2e_engine_restart.sh` (`DAVROS_TEST_FAULT=engine` + the request marker
   `@@davros-crash-engine@@` fault the engine on purpose — test-only, never set it in service).
+- Requests hand jobs to the engine with `engine_admit()` (shared inbox that survives a restart;
+  `ENGINE_ADMIT` is only a wake-up). Any engine change runs `make check-dst` (deterministic
+  simulation, `tests/dst/engine.c`); a new failure mode of the engine gets a planted bug
+  (`DAVROS_DST_BUG(n)`) and `make check-dst-bugs` must still catch every one.
 - Generation admission is owned by the `engine` proc (`engine/engine.c`): a strict-FIFO queue of
   units (capacity = `--parallel` slots, default 1). A plain chat request takes 1 unit and runs in
   `engine/batch_core` (per-slot RunState/prefix cache, one batched forward per step); image

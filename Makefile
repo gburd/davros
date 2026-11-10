@@ -120,7 +120,9 @@ $(XTC_LIB): $(XTC_SRC)/dist/configure
 $(OBJS): | $(XTC_LIB)
 
 # Test sources
-TEST_SRCS := $(shell find tests -name '*.c' 2>/dev/null)
+# tests/dst/ holds the deterministic-simulation tests: they link a libxtc
+# built --with-io-backend=sim and run under `make check-dst`, not `make test`.
+TEST_SRCS := $(shell find tests -name '*.c' -not -path 'tests/dst/*' 2>/dev/null)
 TEST_BINS := $(patsubst tests/%.c, build/tests/%, $(TEST_SRCS))
 
 TARGET = davros
@@ -427,6 +429,62 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS)
 # driver file directly with CFLAGS_TSAN/LDFLAGS_TSAN -- the generic
 # build/tests/% rule hardcodes CFLAGS_DEBUG (ASan/UBSan) for the driver file,
 # which cannot be linked into a TSan binary.
+# ── Deterministic simulation (ROADMAP Stage 2.5) ─────────────────────────────
+# `make check-dst [DST_SEEDS=200]`: the engine proc (src/engine/engine.c,
+# compiled again against a libxtc built --with-io-backend=sim) runs under
+# libxtc's single-thread deterministic scheduler with a simulated device and
+# seeded requests, kills and cancels; tests/dst/engine.c checks its
+# invariants per seed. `make check-dst-bugs` builds each planted engine bug
+# (DAVROS_DST_INJECT_BUG=n) and requires the sweep to catch it.
+DST_SEEDS   ?= 200
+# Outside build/: ensure_variant wipes build/ on a variant switch, and the
+# sim libxtc does not depend on the variant.
+DST_BUILD   := build-dst
+XTC_SIM_BUILD := $(DST_BUILD)/xtc
+XTC_SIM_LIB := $(XTC_SIM_BUILD)/libxtc.a
+DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200809L -g -O1 \
+               -fsanitize=address -fsanitize=undefined \
+               -isystem $(XTC_SRC)/src/inc -isystem $(XTC_SIM_BUILD)
+# The objects that include libxtc headers are rebuilt against the sim build
+# (engine) or left out (server, runtime): the rest never see xtc_config.h.
+DST_OBJS    := $(filter-out build/engine/engine.o build/engine/device_worker.o build/api/http_server.o \
+               build/api/conn_io.o build/runtime/xtc_rt.o,$(LIB_OBJS))
+
+$(XTC_SIM_LIB): $(XTC_SRC)/dist/configure
+	@mkdir -p $(XTC_SIM_BUILD)
+	cd $(XTC_SIM_BUILD) && CC="$(CC)" CFLAGS="-g -O1 -fsanitize=address -fsanitize=undefined" \
+	    LDFLAGS="-fsanitize=address -fsanitize=undefined" \
+	    $(abspath $(XTC_SRC))/dist/configure --with-tls=none --with-accel=no --with-io-backend=sim \
+	    > configure.log 2>&1 || { tail -20 configure.log >&2; exit 1; }
+	$(MAKE) -C $(XTC_SIM_BUILD) libxtc.a > $(XTC_SIM_BUILD)/make.log 2>&1 || { tail -20 $(XTC_SIM_BUILD)/make.log >&2; exit 1; }
+
+DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c
+
+$(DST_BUILD)/engine_bug%: tests/dst/engine.c $(DST_XTC_SRCS) $(XTC_SIM_LIB) FORCE_DST_OBJS
+	$(CC) $(DST_CFLAGS) $(if $(filter-out 0,$*),-DDAVROS_DST_INJECT_BUG=$*) -o $@ tests/dst/engine.c \
+	    $(DST_XTC_SRCS) $(DST_OBJS) $(XTC_SIM_LIB) \
+	    -pthread -lm -fsanitize=address -fsanitize=undefined -lstdc++
+
+.PHONY: FORCE_DST_OBJS check-dst check-dst-bugs
+FORCE_DST_OBJS:
+	@$(MAKE) --no-print-directory test-objs >/dev/null
+
+test-objs:
+	$(call ensure_variant,debug)
+	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" $(LIB_OBJS)
+
+check-dst: $(DST_BUILD)/engine_bug0
+	$(DST_BUILD)/engine_bug0 $(DST_SEEDS)
+
+DST_BUGS := 1 2 3 4
+check-dst-bugs: $(XTC_SIM_LIB)
+	@for b in $(DST_BUGS); do \
+	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \
+	    if $(DST_BUILD)/engine_bug$$b $(DST_SEEDS) > $(DST_BUILD)/bug$$b.log 2>&1; then \
+	        echo "planted bug $$b: NOT caught in $(DST_SEEDS) seeds"; exit 1; \
+	    else echo "planted bug $$b: caught -- $$(grep -m1 FAIL $(DST_BUILD)/bug$$b.log)"; fi; \
+	done
+
 TSAN_TESTS = audit_threadpool_stress test_threading test_moe_experts test_api_server test_q4k_x8_matmul test_q2_0_matmul test_forward test_tensor_rpc test_update_check
 
 test-tsan:
@@ -485,7 +543,7 @@ bench-q2: $(LIB_OBJS) $(XTC_LIB) tools/bench_q2_0.c
 	@build/tools/bench_q2_0
 
 clean:
-	rm -rf build $(TARGET)
+	rm -rf build build-dst $(TARGET)
 
 # ── K-2 R-1: LTO + PGO build pipeline ─────────────────────────────────────
 #

@@ -92,11 +92,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 function(davros_add_libxtc name cflags)
     set(bin ${CMAKE_BINARY_DIR}/${name})
+    if(NOT DEFINED XTC_CONF_OVERRIDE)
+        set(conf ${XTC_CONF})
+    else()
+        set(conf ${XTC_CONF_OVERRIDE})
+    endif()
     ExternalProject_Add(${name}_build
         SOURCE_DIR ${XTC_SRC}
         BINARY_DIR ${bin}
         CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER} "CFLAGS=${cflags}" "LDFLAGS=${ARGN}"
-                          ${XTC_SRC}/dist/configure ${XTC_CONF}
+                          ${XTC_SRC}/dist/configure ${conf}
         BUILD_COMMAND make libxtc.a
         INSTALL_COMMAND ""
         BUILD_BYPRODUCTS ${bin}/libxtc.a)
@@ -496,4 +501,22 @@ if(ENABLE_TESTS)
         # `make test`, which runs from the source root.
         add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME} WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     endforeach()
+
+    # Deterministic simulation of the engine (ROADMAP 2.5; `make check-dst` in
+    # the Makefile). The engine sources are compiled against a libxtc built
+    # --with-io-backend=sim; the rest of the library never includes libxtc.
+    option(DAVROS_DST "Build tests/dst/engine.c against a simulation libxtc (ctest dst_engine)" OFF)
+    if(DAVROS_DST AND NOT MSVC)
+        set(XTC_CONF_OVERRIDE --with-tls=none --with-accel=no --with-io-backend=sim)
+        davros_add_libxtc(xtc_sim "-g -O1 -fsanitize=address -fsanitize=undefined"
+                          "-fsanitize=address -fsanitize=undefined")
+        unset(XTC_CONF_OVERRIDE)
+        set(DST_LIB_SOURCES ${LIB_SOURCES})
+        list(FILTER DST_LIB_SOURCES EXCLUDE REGEX ".*/(api/http_server|runtime/xtc_rt)\\.c$")
+        add_executable(dst_engine tests/dst/engine.c ${DST_LIB_SOURCES})
+        target_link_libraries(dst_engine PRIVATE xtc_sim Threads::Threads m)
+        target_compile_options(dst_engine PRIVATE -g -O1 -fsanitize=address -fsanitize=undefined)
+        target_link_options(dst_engine PRIVATE -fsanitize=address -fsanitize=undefined)
+        add_test(NAME dst_engine COMMAND dst_engine 200 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    endif()
 endif()

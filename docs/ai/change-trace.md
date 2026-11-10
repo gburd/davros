@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-10 — The engine under deterministic simulation (ROADMAP Stage 2.5)
+- `tests/dst/engine.c`: the real `engine.c` under libxtc's single-thread deterministic
+  scheduler (`xtc_sim_exec_run`, 3 loops) with a simulated device proc (`EngineDeviceOps`),
+  seeded request scripts (wait, cancel, exit early, read late with a 4-message mailbox),
+  seeded engine kills; invariants I1-I6 (one answer per live request; early leavers freed
+  once; units/queue back to 0; FIFO starts; restarts == kills; nothing runs after its
+  answer); replay check on a sample of seeds.
+- `engine.c`: `EngineDeviceOps` seam; planted bugs `DAVROS_DST_BUG(1..4)` (0 outside a DST
+  build); `engine_admit()` + `EngineShared.inbox` (the bug the sweep found).
+- Build: `make check-dst [DST_SEEDS=n]`, `make check-dst-bugs` (each planted bug must fail
+  the sweep), sim libxtc in `build-dst/`; CMake `-DDAVROS_DST=ON` → ctest `dst_engine`; CI.
+- Measured: 3000 seeds, 3000 distinct schedules, about 1 s per 1000 seeds; planted bugs 1-4
+  caught at seeds 2, 1, 1 and 3.
+
 ### 2026-11-10 — POST /tokenize, /detokenize (ROADMAP Stage 3.0)
 - New `api/tokenize_endpoint.{h,c}` (vLLM shapes; BOS per `add_bos_token`; ids range-checked;
   each piece decoded on its own so a mid-text BOS keeps its space); `json_field_int_list`;

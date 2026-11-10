@@ -18,9 +18,9 @@
  *     batch_core_iterate() per device job; the engine forwards each job's
  *     pieces after every iteration.
  *
- * Requests talk to the engine only through messages (EngineMsg kinds below)
- * and own their EngineJob except between ENGINE_ADMIT and ENGINE_DONE /
- * ENGINE_REJECTED, when it belongs to the engine.
+ * Requests talk to the engine through engine_admit() and messages (EngineMsg
+ * kinds below) and own their EngineJob except between engine_admit() and
+ * ENGINE_DONE / ENGINE_REJECTED, when it belongs to the engine.
  *
  * Restarts (P3, design §3.3(h)). The engine's tables live in EngineShared,
  * not on the proc's stack, so when the engine is killed or faults and the
@@ -54,7 +54,7 @@
 /* Message kinds (first byte). Distinct from libxtc's DOWN 'D' / EXIT 'E',
  * the app shutdown message '$' and DEVICE_MSG_DONE. */
 enum {
-    ENGINE_ADMIT = 0x10,      /* request -> engine: EngineAdmitMsg */
+    ENGINE_ADMIT = 0x10,      /* request -> engine: wake-up after engine_admit() (no payload needed) */
     ENGINE_CANCEL,            /* request -> engine: EngineCancelMsg (client left) */
     ENGINE_CANCEL_BY_ID,      /* request -> engine: EngineCancelMsg, replies ENGINE_REPLY */
     ENGINE_CLEAR_CACHES,      /* request -> engine: EngineCancelMsg (reply_to only), replies ENGINE_REPLY */
@@ -116,15 +116,26 @@ struct EngineJob {
     int               finishing;         /* finished; DONE/REJECTED not delivered yet */
     uint8_t           hb_kind;           /* ENGINE_DONE or ENGINE_REJECTED, once finishing */
     int               started;           /* granted (holds units) */
+    EngineJob        *inbox_next;        /* EngineShared.inbox link (engine_admit) */
     EngineJob        *next;              /* engine's job list */
     EngineJob        *qnext;             /* FIFO queue */
 };
 
-typedef struct { uint8_t kind; EngineJob *job; } EngineAdmitMsg;
 typedef struct { uint8_t kind; EngineJob *job; } EngineJobMsg;
 typedef struct { uint8_t kind; EngineJob *job; int position; } EngineQueuedMsg;
 typedef struct { uint8_t kind; xtc_pid_t reply_to; char public_id[48]; } EngineCancelMsg;
 typedef struct { uint8_t kind; int ok; } EngineReplyMsg;
+
+/* How the engine reaches its device: the DeviceWorker by default (ops NULL).
+ * Tests substitute a device that runs as a libxtc proc on the virtual clock,
+ * so the engine can be driven under deterministic simulation
+ * (tests/dst_engine.c). Same contract as device_worker.h: one job at a time,
+ * DeviceDone{tag} to the current owner when fn returns. */
+typedef struct {
+    int  (*submit)(void *dev, void (*fn)(void *), void *arg, xtc_pid_t reply_to, uint64_t tag);
+    int  (*idle)(void *dev);
+    void (*set_owner)(void *dev, xtc_pid_t pid);
+} EngineDeviceOps;
 
 /* Everything the engine needs, created by the server before the app runs. It
  * outlives engine restarts. */
@@ -139,6 +150,8 @@ typedef struct EngineShared {
     PromptStore              *pstore;
     BatchCore                *core;          /* NULL = sequential (every job exclusive) */
     DeviceWorker             *device;
+    const EngineDeviceOps    *device_ops;    /* NULL = device_worker_* on `device` */
+    void                     *device_ctx;    /* the ops' device, when device_ops is set */
     int                       capacity;      /* units: --parallel slots, >= 1 */
     int                       max_waiting;   /* --queue-size (0 = 429 when busy) */
     int                       queue_timeout_s;
@@ -152,6 +165,11 @@ typedef struct EngineShared {
     /* Engine-owned tables (jobs, queue, device state). Allocated by the first
      * engine_main, kept across restarts, freed by engine_shared_fini. */
     struct EngineState       *state;
+    /* Admissions not yet taken by the engine: a lock-free stack that
+     * survives an engine restart. (2026-11-10, found by tests/dst: an
+     * ENGINE_ADMIT message in the mailbox of an engine that was killed was
+     * lost, and its request waited forever.) */
+    atomic_uintptr_t          inbox;   /* EngineJob * (the -std=c99 build has no _Atomic(T *)) */
 
     /* Published by the engine (read anywhere). */
     xtc_atomic_pid_t          pid;
@@ -176,6 +194,13 @@ void engine_main(void *arg);
 
 /* Frees the engine's tables. After the app has stopped. */
 void engine_shared_fini(EngineShared *sh);
+
+/* Request side: hands job to the engine (job->requester set). The job joins
+ * EngineShared.inbox, where whichever engine incarnation is alive takes it,
+ * and an ENGINE_ADMIT message wakes the engine. From here until DONE /
+ * REJECTED the job is the engine's. Returns 0, or -1 when no engine pid is
+ * published (the server is not running; the job is not queued). */
+int engine_admit(EngineShared *sh, EngineJob *job);
 
 /* Request side: the engine `old` went DOWN while it held our job. Waits (on
  * the calling proc, up to timeout_ns) for a different engine pid, monitors it

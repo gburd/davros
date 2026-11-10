@@ -23,6 +23,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Planted bugs for the deterministic-simulation test (tests/dst_engine.c,
+ * `make check-dst`): a build with -DDAVROS_DST_INJECT_BUG=n turns on bug n,
+ * and the simulation must catch it within a bounded number of seeds. In
+ * every other build each test below is the constant 0. */
+#if defined(DAVROS_DST_INJECT_BUG)
+#  define DAVROS_DST_BUG(n) ((DAVROS_DST_INJECT_BUG) == (n))
+#else
+#  define DAVROS_DST_BUG(n) 0
+#endif
+#define DST_BUG_GRANT_SKIPS_HEAD   1   /* grant() starts the second queued job before the first */
+#define DST_BUG_CANCEL_NO_ANSWER   2   /* a cancelled queued job is never handed back */
+#define DST_BUG_RESTART_DROPS_RUN  3   /* a restart forgets to answer running jobs */
+#define DST_BUG_UNITS_LEAK         4   /* finishing a job does not return its units */
+
 /* An unsent backlog above this cancels the job: the client is not reading. */
 #define ENGINE_SLOW_CLIENT_BYTES (1u << 20)
 
@@ -247,6 +261,9 @@ static void grant(Engine *e) {
     int changed = 0;
     while (e->q_head && e->in_use + e->q_head->units <= e->sh->capacity) {
         EngineJob *job = e->q_head;
+        if (DAVROS_DST_BUG(DST_BUG_GRANT_SKIPS_HEAD) && job->qnext &&
+            e->in_use + job->qnext->units <= e->sh->capacity)
+            job = job->qnext;
         queue_remove(e, job);
         start_job(e, job);
         changed = 1;
@@ -255,6 +272,20 @@ static void grant(Engine *e) {
 }
 
 /* ── Device jobs ──────────────────────────────────────────────────────── */
+
+static int dev_submit(EngineShared *sh, void (*fn)(void *), void *arg, xtc_pid_t to, uint64_t tag) {
+    return sh->device_ops ? sh->device_ops->submit(sh->device_ctx, fn, arg, to, tag)
+                          : device_worker_submit(sh->device, fn, arg, to, tag);
+}
+
+static int dev_idle(EngineShared *sh) {
+    return sh->device_ops ? sh->device_ops->idle(sh->device_ctx) : device_worker_idle(sh->device);
+}
+
+static void dev_set_owner(EngineShared *sh, xtc_pid_t pid) {
+    if (sh->device_ops) sh->device_ops->set_owner(sh->device_ctx, pid);
+    else device_worker_set_owner(sh->device, pid);
+}
 
 static void device_run_exclusive(void *arg) {
     EngineJob *job = (EngineJob *)arg;
@@ -272,7 +303,7 @@ static void kick_device(Engine *e) {
     xtc_pid_t self = xtc_self();
     if (e->exclusive && !e->running_exclusive) {
         EngineJob *job = e->exclusive;
-        if (device_worker_submit(sh->device, device_run_exclusive, job, self, ++e->device_tag) == 0) {
+        if (dev_submit(sh, device_run_exclusive, job, self, ++e->device_tag) == 0) {
             e->running_exclusive = job;
             e->device_busy = 1;
             e->device_since = xtc_clock_mono();
@@ -302,7 +333,7 @@ static void kick_device(Engine *e) {
     }
     CRIT_END();
     if (!batch_core_busy(sh->core)) return;
-    if (device_worker_submit(sh->device, device_run_core, sh->core, self, ++e->device_tag) == 0) {
+    if (dev_submit(sh, device_run_core, sh->core, self, ++e->device_tag) == 0) {
         e->device_busy = 1;
         e->device_since = xtc_clock_mono();
     }
@@ -330,7 +361,7 @@ static void flush_core_pieces(Engine *e) {
 }
 
 static void finish_job(Engine *e, EngineJob *job) {
-    e->in_use -= job->units;
+    if (!DAVROS_DST_BUG(DST_BUG_UNITS_LEAK) || job->units <= 1) e->in_use -= job->units;
     if (e->in_use < 0) e->in_use = 0;
     hand_back(e, job, ENGINE_DONE);
 }
@@ -378,7 +409,8 @@ static void on_admit(Engine *e, EngineJob *job) {
             return;
         }
     job->eng = sh;
-    atomic_store(&job->cancel, 0);
+    /* job->cancel is left as the request set it (zeroed with the job): a
+     * cancel that arrived before this admission still counts. */
     job->queued = job->started = job->finishing = job->orphaned = 0;
     job->last_position = 0;
     job->ex_len = 0;
@@ -420,6 +452,7 @@ static int cancel_job(Engine *e, EngineJob *job) {
     if (job->queued) {
         queue_remove(e, job);
         job->stats.finish_reason = GEN_FINISH_CANCELLED;
+        if (DAVROS_DST_BUG(DST_BUG_CANCEL_NO_ANSWER)) return 1;
         hand_back(e, job, ENGINE_DONE);
         grant(e);                 /* it may have held back smaller requests */
         report_positions(e);
@@ -482,8 +515,7 @@ static void handle(Engine *e, void *msg, size_t sz) {
             on_device_done(e);
         break;
     case ENGINE_ADMIT:
-        if (sz >= sizeof(EngineAdmitMsg)) on_admit(e, ((const EngineAdmitMsg *)msg)->job);
-        break;
+        break;   /* a wake-up: the jobs are in sh->inbox, drained every iteration */
     case ENGINE_CANCEL:
     case ENGINE_CANCEL_BY_ID: {
         if (sz < sizeof(EngineCancelMsg)) break;
@@ -567,7 +599,7 @@ static void begin_recovery(Engine *e) {
     check_tables(e);
     if (e->cur_msg) { xtc_free(e->cur_msg); e->cur_msg = NULL; }   /* the one we died handling */
     atomic_fetch_add(&sh->restarts, 1);
-    device_worker_set_owner(sh->device, xtc_self());
+    dev_set_owner(sh, xtc_self());
     int running = 0, queued = 0;
     for (EngineJob *j = e->jobs; j; j = j->next) {
         uint64_t ref;
@@ -580,7 +612,7 @@ static void begin_recovery(Engine *e) {
     e->recovering = 1;
     e->device_busy = 1;            /* nothing new goes to the device until it is idle */
     if (!e->device_since) e->device_since = xtc_clock_mono();
-    if (device_worker_idle(sh->device)) finish_recovery(e);
+    if (dev_idle(sh)) finish_recovery(e);
 }
 
 /* The device is idle: nothing runs on the shared state any more. */
@@ -602,7 +634,7 @@ static void finish_recovery(Engine *e) {
     e->in_use = 0;
     for (EngineJob *j = e->jobs; j; ) {
         EngineJob *nx = j->next;
-        if (j->started && !j->finishing) {
+        if (j->started && !j->finishing && !DAVROS_DST_BUG(DST_BUG_RESTART_DROPS_RUN)) {
             j->started = 0;
             release_out(j);
             reject(e, j, 503, "The engine restarted; retry the request");
@@ -612,6 +644,35 @@ static void finish_recovery(Engine *e) {
     grant(e);
     report_positions(e);
     publish(e);
+}
+
+int engine_admit(EngineShared *sh, EngineJob *job) {
+    xtc_pid_t eng = xtc_atomic_pid_load(&sh->pid);
+    if (xtc_pid_is_none(eng)) return -1;
+    uintptr_t head = atomic_load(&sh->inbox);
+    do job->inbox_next = (EngineJob *)head;
+    while (!atomic_compare_exchange_weak(&sh->inbox, &head, (uintptr_t)job));
+    uint8_t wake = ENGINE_ADMIT;
+    (void)xtc_send(eng, &wake, 1);   /* lost if this engine dies: its successor drains the inbox */
+    return 0;
+}
+
+/* Takes every job pushed since the last call and admits them in push order. */
+static void drain_inbox(Engine *e) {
+    EngineJob *lifo = (EngineJob *)atomic_exchange(&e->sh->inbox, (uintptr_t)0);
+    EngineJob *fifo = NULL;
+    while (lifo) {
+        EngineJob *nx = lifo->inbox_next;
+        lifo->inbox_next = fifo;
+        fifo = lifo;
+        lifo = nx;
+    }
+    while (fifo) {
+        EngineJob *nx = fifo->inbox_next;
+        fifo->inbox_next = NULL;
+        on_admit(e, fifo);
+        fifo = nx;
+    }
 }
 
 void engine_shared_fini(EngineShared *sh) {
@@ -647,7 +708,8 @@ void engine_main(void *arg) {
     if (e->incarnation++ > 0) begin_recovery(e);
     publish(e);
     for (;;) {
-        if (e->shutdown && !e->jobs && !e->device_busy) break;
+        drain_inbox(e);
+        if (e->shutdown && !e->jobs && !e->device_busy && !atomic_load(&sh->inbox)) break;
         retry_deliveries(e);
         kick_device(e);
         publish(e);
@@ -675,8 +737,9 @@ void engine_main(void *arg) {
             handle(e, msg, sz);
             e->cur_msg = NULL;
             xtc_free(msg);
+            drain_inbox(e);   /* an ENGINE_ADMIT wake-up: admit before the next wait */
         }
-        if (e->recovering && device_worker_idle(sh->device)) finish_recovery(e);
+        if (e->recovering && dev_idle(sh)) finish_recovery(e);
         check_hang(e);
         if (d && xtc_clock_mono() >= d) expire_queue(e);
     }
