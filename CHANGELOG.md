@@ -26,6 +26,7 @@ section becomes the version's entry and is published as its release notes. Writi
 - `install.sh` installs from `codeberg.org/gregburd/davros` releases; `DAVROS_INSTALL_WEB` sets another forge.
 - Build with the libxtc concurrency runtime (git submodule `third_party/libxtc`, statically linked; clone with `--recurse-submodules` or run `git submodule update --init third_party/libxtc`). `davros --version` prints its version.
 - Run the server on libxtc: each connection is served on its own lightweight process instead of an OS thread, and one supervised scheduler admits, queues and cancels requests. Responses are unchanged. A client that disconnects while its request waits in the queue now leaves the queue at once.
+- Run Q8_0, Q5_0 and Q5_1 weights of dense GGUF models (Llama, Qwen2/3, SmolLM2, ...) on the integer kernels without expanding them to F32: SmolLM2-135M Q8_0 runs at 272 tok/s instead of 140 (8 threads, `--max-tokens 128`) and uses 308 MiB instead of 696. Greedy output can differ after a few dozen tokens, since activations are now quantized to 8 bits as in llama.cpp.
 - Label the web UI's per-reply usage line in tokens ("7 reply tokens · 37 prompt tokens" instead of "7 tokens · 37 prompt"); hovering it explains that the prompt count includes the chat template and any system message.
 
 ### Removed

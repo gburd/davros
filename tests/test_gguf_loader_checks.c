@@ -20,8 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Tiny llama: dim 8, 2 heads (head 4), 1 kv head, ffn 16, vocab 6, 1 layer. */
-#define D   8
+/* Tiny llama: dim D (8), 2 heads (head 4), 1 kv head, ffn 16, vocab 6, 1 layer. */
+static int D = 8;   /* 32 for the Q8_0 test (32-element blocks) */
 #define H   2
 #define KVH 1
 #define FF  16
@@ -398,6 +398,88 @@ static void test_head_mismatches_refused(void) {
     unload(&L, h);
 }
 
+/* ── Q8_0 projections stay zero-copy ──────────────────────────────────── */
+
+static uint16_t f32_to_f16(float f) {   /* round to nearest, normal range only */
+    uint32_t u; memcpy(&u, &f, 4);
+    uint32_t sign = (u >> 16) & 0x8000u, e = (u >> 23) & 0xFFu, m = u & 0x7FFFFFu;
+    if (e < 113) return (uint16_t)sign;
+    uint32_t h = sign | ((e - 112) << 10) | (m >> 13);
+    if (m & 0x1000u) h++;
+    return (uint16_t)h;
+}
+
+/* Re-encode an F32 tensor as Q8_0 and store the decoded values back into
+ * its F32 buffer (the reference then uses exactly the quantized weights). */
+static void to_q8_0(GGUFHeader *h, const char *name) {
+    GGUFTensor *t = find_mut(h, name);
+    float *f = (float *)t->data;
+    size_t n = t->dims[0] * t->dims[1], nb = n / 32;
+    uint8_t *q = (uint8_t *)malloc(nb * 34);
+    g_bufs[g_nbufs++] = q;
+    for (size_t b = 0; b < nb; b++) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; i++) if (fabsf(f[b * 32 + i]) > amax) amax = fabsf(f[b * 32 + i]);
+        uint16_t dh = f32_to_f16(amax / 127.0f);
+        memcpy(q + b * 34, &dh, 2);
+        float d = 0.0f;
+        {   /* decode the stored half */
+            uint32_t e = (dh >> 10) & 0x1F, m = dh & 0x3FF, u = e ? (((e + 112) << 23) | (m << 13)) : 0;
+            memcpy(&d, &u, 4);
+        }
+        for (int i = 0; i < 32; i++) {
+            int v = d > 0.0f ? (int)lroundf(f[b * 32 + i] / d) : 0;
+            if (v > 127) v = 127;
+            if (v < -127) v = -127;
+            q[b * 34 + 2 + i] = (uint8_t)(int8_t)v;
+            f[b * 32 + i] = (float)v * d;
+        }
+    }
+    /* the F32 copy stays in g_bufs for the reference; point the tensor at Q8_0 */
+    t->type = GGUF_TYPE_Q8_0;
+    t->data = q;
+    t->size_bytes = nb * 34;
+}
+
+static void test_q8_0_projections_zero_copy(void) {
+    D = 32;
+    GGUFHeader *h = build_llama("llama", 0);
+    static const char *const proj[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                                         "blk.0.attn_v.weight", "blk.0.attn_output.weight",
+                                         "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight" };
+    const float *f32[6];
+    for (int i = 0; i < 6; i++) { f32[i] = (const float *)find_mut(h, proj[i])->data; to_q8_0(h, proj[i]); }
+
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK, "Q8_0 fixture loads");
+    TEST_ASSERT(L.w.wq_type[0] == WEIGHT_TYPE_Q8_0 && L.w.w1_type[0] == WEIGHT_TYPE_Q8_0 &&
+                L.w.wo_type[0] == WEIGHT_TYPE_Q8_0, "Q8_0 projections are kept as Q8_0");
+    TEST_ASSERT(L.w.wq[0] == (const tn_i8 *)find_mut(h, proj[0])->data, "attn_q points into the file (zero-copy)");
+    TEST_ASSERT(L.w.w2_type[0] == WEIGHT_TYPE_F32, "ffn_down (F32 in the file) stays F32");
+
+    RunState s;
+    float ref[32];
+    float *lg = NULL;
+    L.cfg.seq_len = 8;
+    if (run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, 0) == TN_OK) {
+        for (int pos = 0; pos < 3; pos++) lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        /* reference reads F32 data: point the tensors back at the decoded copies */
+        for (int i = 0; i < 6; i++) find_mut(h, proj[i])->data = f32[i];
+        ref_forward(h, D / H, 3, ref);
+        float maxd = 0.0f, maxr = 0.0f;
+        for (int v = 0; lg && v < V; v++) {
+            float d = fabsf(lg[v] - ref[v]);
+            if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+            if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
+        }
+        /* integer kernels quantize the activations to Q8_0 too (~0.4 % per element) */
+        TEST_ASSERT(lg && maxd < 0.02f * maxr + 1e-3f, "Q8_0 forward matches the decoded-weight reference");
+        run_state_free(&s);
+    }
+    unload(&L, h);
+    D = 8;
+}
+
 int main(void) {
     tn_simd_init();
     RUN_TEST(test_llama_fixture_loads);
@@ -414,5 +496,6 @@ int main(void) {
     RUN_TEST(test_default_head_matches_reference);
     RUN_TEST(test_key_length_head_matches_reference);
     RUN_TEST(test_head_mismatches_refused);
+    RUN_TEST(test_q8_0_projections_zero_copy);
     TEST_SUMMARY();
 }

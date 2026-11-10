@@ -20,6 +20,10 @@
 - Head width: `moe_config_from_gguf()` reads `key_length`/`value_length`/`rope.dimension_count`
   for every generic-path arch (`arch_uses_generic_loader()`); wide heads use the qwen3moe
   attention (QK-norm now optional there).
+- Q8_0/Q5_0/Q5_1 zero-copy in `LOAD_PROJ` (`WEIGHT_TYPE_Q8_0/Q5_0/Q5_1`, n_inner % 32 == 0).
+  A/B on werk, SmolLM2-135M Q8_0, `taskset -c 16-23 --threads 8 --max-tokens 128 --ignore-eos`,
+  8 interleaved rounds each vs master 3bd65cd: 140.0 ± 2.5 -> 272.3 ± 6.5 tok/s; max RSS
+  696 -> 308 MiB. Greedy text identical for ~45 tokens, then diverges (Q8_0 activations).
 
 ### 2026-11-09 — libxtc P1/P2: server on fibers, engine proc, device worker
 - New: `api/conn_io.{h,c}` (fiber-aware read/write with deadlines), `engine/engine.{h,c}`

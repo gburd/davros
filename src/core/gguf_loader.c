@@ -1766,6 +1766,14 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         /* Zero-copy Q6_K, fused kernel (matmul_q6k.c) — 2026-10-18 */      \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_Q6K;                                    \
+    } else if ((_t->type == GGUF_TYPE_Q8_0 || _t->type == GGUF_TYPE_Q5_0 || \
+                _t->type == GGUF_TYPE_Q5_1) && (size_t)(n_inner) % 32 == 0) { \
+        /* Zero-copy, Q8_0-activation integer kernels (math/q8_0_act.c) —  \
+         * 2026-11-10; these were dequantized to F32 (4-8x the RAM). */     \
+        (field)[l] = (tn_i8 *)_t->data;                                    \
+        (type_out)[l] = _t->type == GGUF_TYPE_Q8_0 ? WEIGHT_TYPE_Q8_0       \
+                      : _t->type == GGUF_TYPE_Q5_0 ? WEIGHT_TYPE_Q5_0       \
+                      : WEIGHT_TYPE_Q5_1;                                   \
     } else {                                                                \
         float *_f = tensor_to_f32(_t, _n_elems, store);                    \
         if (!_f) return TN_ERR_INVALID_WEIGHTS;                             \
