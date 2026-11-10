@@ -115,6 +115,10 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    a run of the full `vllm bench serve` CLI.
 0b. `tools/bench_serve.sh` and a first result set against `llama-server` on the same GGUF on a
    quiet metal host (AWS `melody`, scope §5.4), with the A/A noise floor recorded. (S)
+   Tools (2026-11-10): `tools/bench_serve.py` (vLLM's request functions against davros and
+   `llama-server` on one GGUF, interleaved rounds, `results.json`/`summary.md`/`meta.json`)
+   and `tools/bench_host_setup.sh` (fresh Ubuntu host: OS tuning, builds at fixed revisions,
+   the B1/B2 runs).
 1. Batched forward for MoE, MLA, Qwen3, Qwen3.5 and Mamba (they run one request at a time).
    Needs Stage 1.5. (L)
 2. Batched GEMM kernels for every weight format and for prefill. (L)
@@ -137,6 +141,13 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
 9. NUMA: `--engines N`, one engine proc + device thread + pool per node, a router proc by
    prefix hash; each engine restarts on its own. (M)
 10. Reasoning-content parsing for thinking models. (S)
+11. Degrade gracefully when a core is shared. Measured on werk 2026-11-10 (SmolLM2-135M
+    Q8_0, 8 threads pinned to 8 cores): one busy loop on one of the 8 cores drops davros from
+    147 to 7 tok/s and llama.cpp from 297 to 3 tok/s, because every step waits at a barrier
+    for the thread that lost its core. Bounded spinning then parking, and work split into
+    more chunks than threads (or stolen), should keep most of the throughput. A visible edge
+    over llama.cpp on shared machines and VMs. Done when the same test keeps >= 70% of quiet
+    throughput. (M)
 
 First ten, in order (scope §6): Stage 1.6; Stage 3.0; Stage 2.4 metrics; Stage 3.0b
 baseline; P3 (done); Stage 1.7 + Stage 2.5 simulation; 3.3a; 3.3b + 3.3c; 3.1 (in parallel
