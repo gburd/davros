@@ -17,6 +17,7 @@
 #include "tokenizer/chat_template.h"
 
 #include <algorithm>
+#include <climits>
 #include <cassert>
 #include <cctype>
 #include <cstdio>
@@ -27,6 +28,108 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+/* ======================================================================== *
+ *  SECTION 0 — LIMITS (2026-11-10)
+ *
+ *  A template can come from a request (allow_request_template is on by
+ *  default), so parsing and rendering are a trust boundary. Each limit makes
+ *  a hostile template fail closed (chat_template_apply returns NULL → HTTP
+ *  400) instead of exhausting the stack, the CPU or memory:
+ *    - TN_JINJA_MAX_DEPTH: parser recursion and macro-call nesting.
+ *    - TN_JINJA_MAX_AST_HEIGHT: height of any parsed tree. `x+1+1+...`,
+ *      `x.a.a...`, `x|f|f...` are parsed by loops, not recursion, but
+ *      evaluating or freeing them recurses once per level.
+ *    - TN_JINJA_MAX_FRAMES: nested eval/exec calls at render time.
+ *    - TN_JINJA_MAX_STEPS: total eval/exec calls (nested loops, range()).
+ *    - TN_JINJA_MAX_WORK_BYTES: bytes copied or created while rendering;
+ *      bounds memory and the CPU spent on string and list work.
+ *    - TN_JINJA_MAX_STRING_BYTES: size of any one string value.
+ *    - TN_JINJA_MAX_VALUE_DEPTH: nesting of lists/objects in one value
+ *      (copying and freeing a value recurse once per level).
+ *    - TN_JINJA_MAX_RANGE: elements one range() call may create.
+ *  Substring search is linear (tn_find) and charged, so no string operation
+ *  costs more than the bytes it is charged for.
+ *  Measured on llama.cpp's 75 reference templates with 64 messages of
+ *  64 KiB each: at most 29 frames, 6.4k steps and 116 MiB of work bytes.
+ *  At the frame and height caps a release build needs about 192 KiB of
+ *  stack (ASan builds about 2 MiB); renders run on the device thread.
+ * ======================================================================== */
+
+#define TN_JINJA_MAX_AST_HEIGHT 128
+#define TN_JINJA_MAX_FRAMES     128
+#define TN_JINJA_MAX_STEPS      500000LL
+#define TN_JINJA_MAX_WORK_BYTES ((size_t)256 << 20)
+#define TN_JINJA_MAX_STRING_BYTES ((size_t)64 << 20)
+#define TN_JINJA_MAX_VALUE_DEPTH 64
+#define TN_JINJA_MAX_RANGE      65536
+
+/* Usage of one render; set for the duration of chat_template_apply() on the
+ * calling thread (a render never yields, so thread-local is per render). */
+struct RenderBudget {
+    long long steps = 0;
+    size_t    bytes = 0;
+    int       frames = 0;
+};
+static thread_local RenderBudget* g_rb = nullptr;
+
+static void tn_charge(size_t n) {
+    RenderBudget* b = g_rb;
+    if (!b) return;
+    if (n > TN_JINJA_MAX_STRING_BYTES)
+        throw std::runtime_error("chat template built an oversized string");
+    if (n > TN_JINJA_MAX_WORK_BYTES - b->bytes)
+        throw std::runtime_error("chat template used too much memory or time");
+    b->bytes += n;
+}
+
+/* Overflow-checked int64 arithmetic: templates are untrusted, and signed
+ * overflow (or INT64_MIN / -1, which traps) must not be reachable. */
+[[noreturn]] static void tn_int_overflow() { throw std::runtime_error("chat template integer overflow"); }
+static long long tn_sub(long long a, long long b) {
+    if ((b < 0 && a > LLONG_MAX + b) || (b > 0 && a < LLONG_MIN + b)) tn_int_overflow();
+    return a - b;
+}
+static long long tn_mul(long long a, long long b) {
+    if (a > 0 ? (b > 0 ? a > LLONG_MAX / b : b < LLONG_MIN / a)
+              : (b > 0 ? a < LLONG_MIN / b : (a != 0 && b < LLONG_MAX / a)))
+        tn_int_overflow();
+    return a * b;
+}
+
+/* Linear-time substring search (Knuth-Morris-Pratt), charged to the render
+ * budget. std::string::find is O(len(hay) * len(needle)) in the worst case,
+ * and both strings may come from a request. */
+static size_t tn_find(const std::string& hay, const std::string& nee, size_t from = 0) {
+    tn_charge(hay.size() + 2 * nee.size());
+    size_t m = nee.size();
+    if (m == 0) return from <= hay.size() ? from : std::string::npos;
+    if (from >= hay.size() || hay.size() - from < m) return std::string::npos;
+    if (m == 1) return hay.find(nee[0], from);
+    std::vector<size_t> fail(m, 0);
+    for (size_t i = 1, k = 0; i < m; i++) {
+        while (k && nee[i] != nee[k]) k = fail[k - 1];
+        if (nee[i] == nee[k]) k++;
+        fail[i] = k;
+    }
+    for (size_t i = from, k = 0; i < hay.size(); i++) {
+        while (k && hay[i] != nee[k]) k = fail[k - 1];
+        if (hay[i] == nee[k]) k++;
+        if (k == m) return i + 1 - m;
+    }
+    return std::string::npos;
+}
+
+/* Python str.strip/lstrip/rstrip with a byte set; linear in both inputs. */
+static std::string tn_strip(const std::string& s, const std::string& chars, bool left, bool right) {
+    tn_charge(s.size() + chars.size());
+    bool in[256] = {false};
+    for (unsigned char c : chars) in[c] = true;
+    size_t a = 0, b = s.size();
+    if (left)  while (a < b && in[(unsigned char)s[a]]) a++;
+    if (right) while (b > a && in[(unsigned char)s[b - 1]]) b--;
+    return s.substr(a, b - a);
+}
 
 /* ======================================================================== *
  *  SECTION 1 — RUNTIME VALUE
@@ -42,15 +145,33 @@ struct Value {
     std::string s;
     std::vector<Value> arr;
     std::map<std::string, Value> obj;
+    int depth = 0;   /* list/object nesting below this value (TN_JINJA_MAX_VALUE_DEPTH) */
 
     Value() = default;
     explicit Value(VType t)          : type(t)                {}
     explicit Value(bool b_)          : type(VType::Bool),  b(b_)      {}
     explicit Value(long long i_)     : type(VType::Int),   i(i_)      {}
     explicit Value(double f_)        : type(VType::Float), f(f_)      {}
-    Value(const std::string& s_)     : type(VType::Str),   s(s_)      {} // NOLINT
-    Value(std::string&& s_)          : type(VType::Str),   s(std::move(s_)) {} // NOLINT
-    Value(const char* s_)            : type(VType::Str),   s(s_ ? s_ : "") {} // NOLINT
+    Value(const std::string& s_)     : type(VType::Str),   s((tn_charge(s_.size()), s_)) {} // NOLINT
+    Value(std::string&& s_)          : type(VType::Str),   s((tn_charge(s_.size()), std::move(s_))) {} // NOLINT
+    Value(const char* s_)            : type(VType::Str),   s(s_ ? s_ : "") { tn_charge(s.size()); } // NOLINT
+    /* Copies are deep (vector/map members), so each one is charged to the
+     * render budget; moves are free. */
+    Value(const Value& o) : type(o.type), b(o.b), i(o.i), f(o.f),
+                            s((tn_charge(sizeof(Value) + o.s.size()), o.s)), arr(o.arr), obj(o.obj),
+                            depth(o.depth) {}
+    Value(Value&&) noexcept = default;
+    Value& operator=(const Value& o) { if (this != &o) { Value t(o); *this = std::move(t); } return *this; }
+    Value& operator=(Value&&) noexcept = default;
+
+    /* Records that `child` now lives inside this list/object. */
+    void nest(const Value& child) {
+        if (child.depth + 1 > depth) {
+            if (child.depth + 1 > TN_JINJA_MAX_VALUE_DEPTH)
+                throw std::runtime_error("chat template value nested too deeply");
+            depth = child.depth + 1;
+        }
+    }
 
     bool truthy() const {
         switch (type) {
@@ -75,7 +196,7 @@ struct Value {
             case VType::Float: {
                 char buf[64]; snprintf(buf, sizeof(buf), "%g", f); return buf;
             }
-            case VType::Str:    return s;
+            case VType::Str:    tn_charge(s.size()); return s;
             case VType::Array:  return "";
             case VType::Object: return "";
         }
@@ -231,7 +352,11 @@ static std::vector<Token> lex(const std::string& tmpl) {
             /* Integer */
             if (std::isdigit((unsigned char)*p)) {
                 long long v = 0;
-                while (p < end && std::isdigit((unsigned char)*p)) v = v*10 + (*p++ - '0');
+                while (p < end && std::isdigit((unsigned char)*p)) {
+                    int d = *p++ - '0';
+                    if (v > (LLONG_MAX - d) / 10) tn_int_overflow();
+                    v = v*10 + d;
+                }
                 Token t; t.type = TK::Int; t.ival = v;
                 toks.push_back(std::move(t));
                 continue;
@@ -312,10 +437,22 @@ struct Node {
     std::string sval;          /* string literal / ident name / op / filter / var */
     long long   ival = 0;      /* integer literal */
     bool        bval = false;  /* bool literal; also "negated" flag in IsDef */
+    int         height = 1;    /* 1 + tallest child; capped by TN_JINJA_MAX_AST_HEIGHT */
     std::vector<std::unique_ptr<Node>> ch;
 
     explicit Node(NT t) : type(t) {}
 };
+
+/* Every child is attached through here, after it is complete (the parser
+ * builds bottom-up), so `height` is exact and checked at each level. */
+static void add_child(Node& par, std::unique_ptr<Node> c) {
+    if (c && c->height >= par.height) {
+        par.height = c->height + 1;
+        if (par.height > TN_JINJA_MAX_AST_HEIGHT)
+            throw std::runtime_error("chat template expression nested too deeply");
+    }
+    par.ch.push_back(std::move(c));
+}
 
 using NodePtr = std::unique_ptr<Node>;
 
@@ -456,7 +593,7 @@ static NodePtr parse_call_arg(Parser& p) {
         auto kw = std::make_unique<Node>(NT::Kwarg);
         kw->sval = p.next().sval;
         p.next(); /* consume '=' */
-        kw->ch.push_back(parse_expr(p));
+        add_child(*kw, parse_expr(p));
         return kw;
     }
     return parse_expr(p);
@@ -527,16 +664,16 @@ static NodePtr parse_primary(Parser& p) {
                 }
                 if (p.is(TK::Rbracket)) p.next();
                 auto gs = std::make_unique<Node>(NT::Getslice);
-                gs->ch.push_back(std::move(n));
-                gs->ch.push_back(std::move(start));
-                gs->ch.push_back(std::move(stop));
-                gs->ch.push_back(std::move(step));
+                add_child(*gs, std::move(n));
+                add_child(*gs, std::move(start));
+                add_child(*gs, std::move(stop));
+                add_child(*gs, std::move(step));
                 n = std::move(gs);
             } else {
                 if (p.is(TK::Rbracket)) p.next();
                 auto gi = std::make_unique<Node>(NT::Getitem);
-                gi->ch.push_back(std::move(n));
-                gi->ch.push_back(std::move(start));
+                add_child(*gi, std::move(n));
+                add_child(*gi, std::move(start));
                 n = std::move(gi);
             }
         } else if (p.is(TK::Dot)) {
@@ -546,15 +683,15 @@ static NodePtr parse_primary(Parser& p) {
                              : "";
             auto ga = std::make_unique<Node>(NT::Getattr);
             ga->sval = attr;
-            ga->ch.push_back(std::move(n));
+            add_child(*ga, std::move(n));
             n = std::move(ga);
         } else if (p.is(TK::Lparen)) {
             p.next();
             auto call = std::make_unique<Node>(NT::Call);
-            call->ch.push_back(std::move(n));
+            add_child(*call, std::move(n));
             while (!p.is(TK::Rparen) && !p.is(TK::Eof)) {
                 size_t before = p.pos;
-                call->ch.push_back(parse_call_arg(p));
+                add_child(*call, parse_call_arg(p));
                 if (p.is(TK::Comma)) p.next();
                 if (p.pos == before) throw std::runtime_error("chat_template: call-arg parse stalled (no forward progress)");
             }
@@ -573,12 +710,12 @@ static NodePtr parse_filter(Parser& p) {
         std::string fname = p.is(TK::Ident) ? p.next().sval : "";
         auto f = std::make_unique<Node>(NT::Filter);
         f->sval = fname;
-        f->ch.push_back(std::move(n));
+        add_child(*f, std::move(n));
         if (p.is(TK::Lparen)) {
             p.next();
             while (!p.is(TK::Rparen) && !p.is(TK::Eof)) {
                 size_t before = p.pos;
-                f->ch.push_back(parse_call_arg(p));
+                add_child(*f, parse_call_arg(p));
                 if (p.is(TK::Comma)) p.next();
                 if (p.pos == before) throw std::runtime_error("chat_template: filter-arg parse stalled (no forward progress)");
             }
@@ -596,7 +733,7 @@ static NodePtr parse_unary(Parser& p) {
         p.next();
         auto u = std::make_unique<Node>(NT::Unop);
         u->sval = "-";
-        u->ch.push_back(parse_filter(p));
+        add_child(*u, parse_filter(p));
         return u;
     }
     return parse_filter(p);
@@ -609,7 +746,7 @@ static NodePtr parse_mul(Parser& p) {
         std::string op = p.is(TK::Star)?  "*" : p.is(TK::Slash)? "/" : "%";
         p.next();
         auto b = std::make_unique<Node>(NT::Binop); b->sval=op;
-        b->ch.push_back(std::move(n)); b->ch.push_back(parse_unary(p));
+        add_child(*b, std::move(n)); add_child(*b, parse_unary(p));
         n = std::move(b);
     }
     return n;
@@ -622,7 +759,7 @@ static NodePtr parse_add(Parser& p) {
         std::string op = p.is(TK::Plus)?"+": p.is(TK::Minus)?"-":"~";
         p.next();
         auto b = std::make_unique<Node>(NT::Binop); b->sval=op;
-        b->ch.push_back(std::move(n)); b->ch.push_back(parse_mul(p));
+        add_child(*b, std::move(n)); add_child(*b, parse_mul(p));
         n = std::move(b);
     }
     return n;
@@ -644,7 +781,7 @@ static NodePtr parse_compare(Parser& p) {
         }
         p.next();
         auto b = std::make_unique<Node>(NT::Binop); b->sval=op;
-        b->ch.push_back(std::move(n)); b->ch.push_back(parse_add(p));
+        add_child(*b, std::move(n)); add_child(*b, parse_add(p));
         n = std::move(b);
     }
 
@@ -656,7 +793,7 @@ static NodePtr parse_compare(Parser& p) {
         std::string test = p.is(TK::Ident) ? p.next().sval : "";
         auto t = std::make_unique<Node>(NT::IsDef);
         t->sval = test; t->bval = neg;
-        t->ch.push_back(std::move(n));
+        add_child(*t, std::move(n));
         return t;
     }
 
@@ -664,13 +801,13 @@ static NodePtr parse_compare(Parser& p) {
     if (p.kw("not") && p.kw("in",1)) {
         p.next(); p.next();
         auto b = std::make_unique<Node>(NT::Binop); b->sval="not_in";
-        b->ch.push_back(std::move(n)); b->ch.push_back(parse_add(p));
+        add_child(*b, std::move(n)); add_child(*b, parse_add(p));
         return b;
     }
     if (p.kw("in")) {
         p.next();
         auto b = std::make_unique<Node>(NT::Binop); b->sval="in";
-        b->ch.push_back(std::move(n)); b->ch.push_back(parse_add(p));
+        add_child(*b, std::move(n)); add_child(*b, parse_add(p));
         return b;
     }
 
@@ -683,7 +820,7 @@ static NodePtr parse_not(Parser& p) {
     if (p.kw("not")) {
         p.next();
         auto u = std::make_unique<Node>(NT::Unop); u->sval="not";
-        u->ch.push_back(parse_not(p));
+        add_child(*u, parse_not(p));
         return u;
     }
     return parse_compare(p);
@@ -695,7 +832,7 @@ static NodePtr parse_and(Parser& p) {
     while (p.kw("and")) {
         p.next();
         auto b = std::make_unique<Node>(NT::Binop); b->sval="and";
-        b->ch.push_back(std::move(n)); b->ch.push_back(parse_not(p));
+        add_child(*b, std::move(n)); add_child(*b, parse_not(p));
         n = std::move(b);
     }
     return n;
@@ -707,7 +844,7 @@ static NodePtr parse_or(Parser& p) {
     while (p.kw("or")) {
         p.next();
         auto b = std::make_unique<Node>(NT::Binop); b->sval="or";
-        b->ch.push_back(std::move(n)); b->ch.push_back(parse_and(p));
+        add_child(*b, std::move(n)); add_child(*b, parse_and(p));
         n = std::move(b);
     }
     return n;
@@ -721,12 +858,12 @@ static NodePtr parse_expr(Parser& p) {
         p.next();
         auto cond = parse_or(p);
         auto t = std::make_unique<Node>(NT::Ternary);
-        t->ch.push_back(std::move(n));
-        t->ch.push_back(std::move(cond));
+        add_child(*t, std::move(n));
+        add_child(*t, std::move(cond));
         if (p.kw("else")) {
-            p.next(); t->ch.push_back(parse_or(p));
+            p.next(); add_child(*t, parse_or(p));
         } else {
-            t->ch.push_back(std::make_unique<Node>(NT::LitStr)); /* "" */
+            add_child(*t, std::make_unique<Node>(NT::LitStr)); /* "" */
         }
         return t;
     }
@@ -753,8 +890,8 @@ static NodePtr parse_for(Parser& p) {
     auto body = parse_block(p);
     if (p.is(TK::StmtOpen)) { p.next(); if (p.kw("endfor")) p.next(); p.skip_to_stmt_close(); }
     auto n = std::make_unique<Node>(NT::For); n->sval = var;
-    n->ch.push_back(std::move(iter));
-    n->ch.push_back(std::move(body));
+    add_child(*n, std::move(iter));
+    add_child(*n, std::move(body));
     return n;
 }
 
@@ -762,21 +899,21 @@ static NodePtr parse_if(Parser& p) {
     p.next(); /* consume "if" */
     auto n = std::make_unique<Node>(NT::IfChain);
     /* if branch */
-    n->ch.push_back(parse_expr(p));
+    add_child(*n, parse_expr(p));
     p.skip_to_stmt_close();
-    n->ch.push_back(parse_block(p));
+    add_child(*n, parse_block(p));
     /* elif / else */
     while (p.is(TK::StmtOpen)) {
         if (p.kw("elif",1)) {
             p.next(); p.next();
-            n->ch.push_back(parse_expr(p));
+            add_child(*n, parse_expr(p));
             p.skip_to_stmt_close();
-            n->ch.push_back(parse_block(p));
+            add_child(*n, parse_block(p));
         } else if (p.kw("else",1)) {
             p.next(); p.next();
             p.skip_to_stmt_close();
-            n->ch.push_back(nullptr); /* null cond = else */
-            n->ch.push_back(parse_block(p));
+            add_child(*n, nullptr); /* null cond = else */
+            add_child(*n, parse_block(p));
         } else { break; }
     }
     if (p.is(TK::StmtOpen)) { p.next(); if (p.kw("endif")) p.next(); p.skip_to_stmt_close(); }
@@ -801,7 +938,7 @@ static NodePtr parse_set(Parser& p) {
     auto val = parse_expr(p);
     p.skip_to_stmt_close();
     auto n = std::make_unique<Node>(NT::Set); n->sval = var;
-    n->ch.push_back(std::move(val));
+    add_child(*n, std::move(val));
     return n;
 }
 
@@ -811,7 +948,7 @@ static NodePtr parse_macro(Parser& p) {
     p.next(); /* consume "macro" */
     auto def = std::make_unique<Node>(NT::MacroDef);
     def->sval = p.is(TK::Ident) ? p.next().sval : "";
-    def->ch.push_back(nullptr); /* body placeholder, filled in below */
+    add_child(*def, nullptr); /* body placeholder, filled in below */
     if (p.is(TK::Lparen)) {
         p.next();
         while (!p.is(TK::Rparen) && !p.is(TK::Eof)) {
@@ -819,8 +956,8 @@ static NodePtr parse_macro(Parser& p) {
             if (p.is(TK::Ident)) {
                 auto param = std::make_unique<Node>(NT::Param);
                 param->sval = p.next().sval;
-                if (p.is(TK::Eq)) { p.next(); param->ch.push_back(parse_expr(p)); }
-                def->ch.push_back(std::move(param));
+                if (p.is(TK::Eq)) { p.next(); add_child(*param, parse_expr(p)); }
+                add_child(*def, std::move(param));
             }
             if (p.is(TK::Comma)) p.next();
             if (p.pos == before) throw std::runtime_error("chat_template: macro-param parse stalled (no forward progress)");
@@ -828,7 +965,7 @@ static NodePtr parse_macro(Parser& p) {
         if (p.is(TK::Rparen)) p.next();
     }
     p.skip_to_stmt_close();
-    def->ch[0] = parse_block(p); /* stops at {% endmacro %} via at_block_end() */
+    { auto body = parse_block(p); if (body->height >= def->height) def->height = body->height + 1; def->ch[0] = std::move(body); } /* stops at {% endmacro %} via at_block_end() */
     if (p.is(TK::StmtOpen)) { p.next(); if (p.kw("endmacro")) p.next(); p.skip_to_stmt_close(); }
     return def;
 }
@@ -847,7 +984,7 @@ static NodePtr parse_stmt(Parser& p) {
         auto expr = parse_expr(p);
         if (p.is(TK::ExprClose)) p.next();
         auto n = std::make_unique<Node>(NT::ExprOut);
-        n->ch.push_back(std::move(expr));
+        add_child(*n, std::move(expr));
         return n;
     }
 
@@ -900,7 +1037,7 @@ static NodePtr parse_block(Parser& p) {
             throw std::runtime_error("chat template parser exceeded iteration bound");
         auto s = parse_stmt(p);
         if (!s) break;
-        if (s->type != NT::Noop) blk->ch.push_back(std::move(s));
+        if (s->type != NT::Noop) add_child(*blk, std::move(s));
     }
     return blk;
 }
@@ -961,6 +1098,7 @@ private:
 };
 
 static Value eval(const Node* n, Scope& sc);
+static const Value* eval_ref(const Node* n, Scope& sc, Value& tmp);
 static void  exec(const Node* n, Scope& sc, std::string& out);
 
 /* Deterministic runaway guard: a well-formed chat template's rendered
@@ -978,7 +1116,75 @@ static void tn_jinja_check_output_bound(const std::string& out) {
         throw std::runtime_error("chat template output exceeded sanity bound");
 }
 
+/* One eval/exec call: counts a step and a nesting frame (TN_JINJA_MAX_STEPS,
+ * TN_JINJA_MAX_FRAMES). */
+struct FrameGuard {
+    RenderBudget* b;
+    FrameGuard() : b(g_rb) {
+        if (!b) return;
+        if (++b->steps > TN_JINJA_MAX_STEPS) throw std::runtime_error("chat template took too many steps");
+        if (++b->frames > TN_JINJA_MAX_FRAMES) { --b->frames; throw std::runtime_error("chat template nested too deeply"); }
+    }
+    ~FrameGuard() { if (b) --b->frames; }
+    FrameGuard(const FrameGuard&) = delete;
+    FrameGuard& operator=(const FrameGuard&) = delete;
+};
+
+/* Member `n` (Getattr or Getitem) of `obj`: a pointer into obj, or the
+ * computed value stored in *tmp (array .length), or nullptr if absent. */
+static const Value* member_of(const Value& obj, const Node* n, Scope& sc, Value& tmp) {
+    if (n->type == NT::Getattr) {
+        if (obj.type == VType::Object) {
+            auto it = obj.obj.find(n->sval);
+            if (it != obj.obj.end()) return &it->second;
+        }
+        if (obj.type == VType::Array && (n->sval=="length"||n->sval=="size")) {
+            tmp = Value((long long)obj.arr.size());
+            return &tmp;
+        }
+        return nullptr;
+    }
+    Value key = eval(n->ch[1].get(), sc);
+    if (obj.type == VType::Object) {
+        auto it = obj.obj.find(key.to_str());
+        return it != obj.obj.end() ? &it->second : nullptr;
+    }
+    if (obj.type == VType::Array && key.type == VType::Int) {
+        long long idx = key.i;
+        if (idx < 0) idx += (long long)obj.arr.size();
+        if (idx >= 0 && (size_t)idx < obj.arr.size()) return &obj.arr[(size_t)idx];
+    }
+    return nullptr;
+}
+
+/* Evaluates `n` without copying when it names stored data (a variable, or
+ * an attribute/index path into one): returns a pointer into the scope.
+ * Otherwise the value is computed into `tmp` and &tmp is returned. A
+ * template reads `messages` many times; copying it on each read made long
+ * conversations cost hundreds of MiB of the render budget. */
+static const Value* eval_ref(const Node* n, Scope& sc, Value& tmp) {
+    FrameGuard fg;
+    if (n && n->type == NT::Ident) {
+        if (const Value* v = sc.get_ref(n->sval)) return v;
+        tmp = Value();
+        return &tmp;
+    }
+    if (n && (n->type == NT::Getattr || n->type == NT::Getitem)) {
+        Value base_tmp;
+        const Value* base = eval_ref(n->ch[0].get(), sc, base_tmp);
+        Value mtmp;
+        const Value* m = member_of(*base, n, sc, mtmp);
+        if (!m) { tmp = Value(); return &tmp; }
+        if (m == &mtmp) { tmp = std::move(mtmp); return &tmp; }
+        if (base == &base_tmp) { tmp = std::move(*const_cast<Value*>(m)); return &tmp; }
+        return m;
+    }
+    tmp = eval(n, sc);
+    return &tmp;
+}
+
 static Value eval(const Node* n, Scope& sc) {
+    FrameGuard fg;
     if (!n) return Value();
     switch (n->type) {
         case NT::LitStr:  return Value(n->sval);
@@ -988,19 +1194,11 @@ static Value eval(const Node* n, Scope& sc) {
 
         case NT::Ident:   return sc.get(n->sval);
 
-        case NT::Getitem: {
-            Value obj = eval(n->ch[0].get(), sc);
-            Value key = eval(n->ch[1].get(), sc);
-            if (obj.type == VType::Object) {
-                auto it = obj.obj.find(key.to_str());
-                return (it != obj.obj.end()) ? it->second : Value();
-            }
-            if (obj.type == VType::Array && key.type == VType::Int) {
-                long long idx = key.i;
-                if (idx < 0) idx += (long long)obj.arr.size();
-                if (idx >= 0 && (size_t)idx < obj.arr.size()) return obj.arr[(size_t)idx];
-            }
-            return Value();
+        case NT::Getitem:
+        case NT::Getattr: {
+            Value tmp;
+            const Value* r = eval_ref(n, sc, tmp);
+            return r == &tmp ? std::move(tmp) : *r;
         }
 
         case NT::Getslice: {
@@ -1025,22 +1223,15 @@ static Value eval(const Node* n, Scope& sc) {
                 start = (start < 0) ? std::max<long long>(-1, start + len) : std::min(start, len - 1);
                 if (n->ch[2]) stop = (stop < 0) ? std::max<long long>(-1, stop + len) : std::min(stop, len - 1);
             }
-            Value out; out.type = VType::Array;
-            for (long long i = start; step > 0 ? (i < stop) : (i > stop); i += step)
+            Value out; out.type = VType::Array; out.depth = obj.depth;
+            for (long long i = start; step > 0 ? (i < stop) : (i > stop); ) {
                 out.arr.push_back(obj.arr[(size_t)i]);
+                /* i stays within [-1, len] while in range; stop before an
+                 * oversized step overflows it. */
+                if (step > 0 ? (step >= stop - i) : (step <= stop - i)) break;
+                i += step;
+            }
             return out;
-        }
-
-        case NT::Getattr: {
-            Value obj = eval(n->ch[0].get(), sc);
-            if (obj.type == VType::Object) {
-                auto it = obj.obj.find(n->sval);
-                if (it != obj.obj.end()) return it->second;
-            }
-            if (obj.type == VType::Array) {
-                if (n->sval=="length"||n->sval=="size") return Value((long long)obj.arr.size());
-            }
-            return Value();
         }
 
         case NT::Binop: {
@@ -1049,14 +1240,16 @@ static Value eval(const Node* n, Scope& sc) {
             if (op=="and") { Value l=eval(n->ch[0].get(),sc); return l.truthy()?eval(n->ch[1].get(),sc):l; }
             if (op=="or")  { Value l=eval(n->ch[0].get(),sc); return l.truthy()?l:eval(n->ch[1].get(),sc); }
 
-            Value l = eval(n->ch[0].get(), sc);
-            Value r = eval(n->ch[1].get(), sc);
+            Value lt, rt;
+            const Value& l = *eval_ref(n->ch[0].get(), sc, lt);
+            const Value& r = *eval_ref(n->ch[1].get(), sc, rt);
 
             if (op=="+"||op=="~") return Value(l.to_str() + r.to_str());
-            if (op=="-") { if(l.type==VType::Int&&r.type==VType::Int) return Value(l.i-r.i); return Value(); }
-            if (op=="*") { if(l.type==VType::Int&&r.type==VType::Int) return Value(l.i*r.i); return Value(); }
-            if (op=="/") { if(l.type==VType::Int&&r.type==VType::Int&&r.i) return Value(l.i/r.i); return Value(); }
-            if (op=="%") { if(l.type==VType::Int&&r.type==VType::Int&&r.i) return Value(l.i%r.i); return Value(); }
+            if (op=="-") { if(l.type==VType::Int&&r.type==VType::Int) return Value(tn_sub(l.i, r.i)); return Value(); }
+            if (op=="*") { if(l.type==VType::Int&&r.type==VType::Int) return Value(tn_mul(l.i, r.i)); return Value(); }
+            /* r == -1 is handled apart: LLONG_MIN / -1 traps (SIGFPE). */
+            if (op=="/") { if(l.type==VType::Int&&r.type==VType::Int&&r.i) return Value(r.i == -1 ? tn_sub(0, l.i) : l.i/r.i); return Value(); }
+            if (op=="%") { if(l.type==VType::Int&&r.type==VType::Int&&r.i) return Value(r.i == -1 ? 0LL : l.i%r.i); return Value(); }
             if (op=="==") return Value(l.equals(r));
             if (op=="!=") return Value(!l.equals(r));
             if (op=="<")  return Value(l.cmp(r)<0);
@@ -1065,7 +1258,7 @@ static Value eval(const Node* n, Scope& sc) {
             if (op==">=") return Value(l.cmp(r)>=0);
             if (op=="in") {
                 std::string ls = l.to_str();
-                if (r.type==VType::Str)    return Value(r.s.find(ls)!=std::string::npos);
+                if (r.type==VType::Str)    return Value(tn_find(r.s, ls)!=std::string::npos);
                 if (r.type==VType::Array)  { for(auto& x:r.arr) if(x.equals(l)) return Value(true); return Value(false); }
                 if (r.type==VType::Object) return Value(r.obj.count(ls)>0);
                 return Value(false);
@@ -1073,7 +1266,7 @@ static Value eval(const Node* n, Scope& sc) {
             if (op=="not_in") {
                 std::string ls = l.to_str();
                 bool found = false;
-                if (r.type==VType::Str)   found = r.s.find(ls)!=std::string::npos;
+                if (r.type==VType::Str)   found = tn_find(r.s, ls)!=std::string::npos;
                 if (r.type==VType::Array) { for(auto& x:r.arr) if(x.equals(l)) { found=true; break; } }
                 return Value(!found);
             }
@@ -1083,40 +1276,38 @@ static Value eval(const Node* n, Scope& sc) {
         case NT::Unop: {
             Value v = eval(n->ch[0].get(), sc);
             if (n->sval=="not") return Value(!v.truthy());
-            if (n->sval=="-" && v.type==VType::Int) return Value(-v.i);
+            if (n->sval=="-" && v.type==VType::Int) return Value(tn_sub(0, v.i));
             return Value();
         }
 
         case NT::IsDef: {
             bool result = false;
             const std::string& test = n->sval;
+            Value vt;
+            const Value& v = n->ch.empty() ? vt : *eval_ref(n->ch[0].get(), sc, vt);
             if (test=="defined") {
-                if (!n->ch.empty() && n->ch[0]->type==NT::Ident)
-                    result = sc.has(n->ch[0]->sval);
-                else if (!n->ch.empty())
-                    result = (eval(n->ch[0].get(),sc).type != VType::Undef);
+                result = (v.type != VType::Undef);
             } else if (test=="none"||test=="None") {
-                result = !n->ch.empty() && eval(n->ch[0].get(),sc).type==VType::None;
+                result = v.type==VType::None;
             } else if (test=="string") {
-                result = !n->ch.empty() && eval(n->ch[0].get(),sc).type==VType::Str;
+                result = v.type==VType::Str;
             } else if (test=="integer"||test=="number") {
-                VType t = n->ch.empty() ? VType::Undef : eval(n->ch[0].get(),sc).type;
-                result = (t==VType::Int||t==VType::Float);
+                result = (v.type==VType::Int||v.type==VType::Float);
             } else if (test=="iterable") {
-                VType t = n->ch.empty() ? VType::Undef : eval(n->ch[0].get(),sc).type;
-                result = (t==VType::Array||t==VType::Str);
+                result = (v.type==VType::Array||v.type==VType::Str);
             } else if (test=="mapping") {
-                result = !n->ch.empty() && eval(n->ch[0].get(),sc).type==VType::Object;
+                result = v.type==VType::Object;
             } else if (test=="odd") {
-                result = !n->ch.empty() && (eval(n->ch[0].get(),sc).to_int()%2!=0);
+                result = !n->ch.empty() && (v.to_int()%2!=0);
             } else if (test=="even") {
-                result = !n->ch.empty() && (eval(n->ch[0].get(),sc).to_int()%2==0);
+                result = !n->ch.empty() && (v.to_int()%2==0);
             }
             return Value(n->bval ? !result : result);
         }
 
         case NT::Filter: {
-            Value v = eval(n->ch[0].get(), sc);
+            Value vt;
+            const Value& v = *eval_ref(n->ch[0].get(), sc, vt);
             const std::string& fn = n->sval;
             auto arg = [&](int i) -> Value {
                 return (i+1 < (int)n->ch.size()) ? eval(n->ch[i+1].get(),sc) : Value();
@@ -1143,18 +1334,22 @@ static Value eval(const Node* n, Scope& sc) {
             }
             if (fn=="replace") {
                 std::string s=v.to_str(), from=arg(0).to_str(), to=arg(1).to_str();
-                if (!from.empty()) {
-                    size_t pos=0;
-                    while((pos=s.find(from,pos))!=std::string::npos)
-                        { s.replace(pos,from.size(),to); pos+=to.size(); }
+                if (from.empty()) return Value(s);
+                std::string r;
+                size_t pos = 0;
+                for (size_t hit; (hit = tn_find(s, from, pos)) != std::string::npos; pos = hit + from.size()) {
+                    tn_charge(hit - pos + to.size());
+                    r.append(s, pos, hit - pos);
+                    r += to;
                 }
-                return Value(s);
+                r.append(s, pos, std::string::npos);
+                return Value(std::move(r));
             }
             if (fn=="join") {
                 std::string sep = arg(0).to_str();
                 if (v.type==VType::Array) {
                     std::string r;
-                    for (size_t i=0;i<v.arr.size();i++) { if(i) r+=sep; r+=v.arr[i].to_str(); }
+                    for (size_t i=0;i<v.arr.size();i++) { if(i) { tn_charge(sep.size()); r+=sep; } r+=v.arr[i].to_str(); }
                     return Value(r);
                 }
                 return v;
@@ -1175,7 +1370,9 @@ static Value eval(const Node* n, Scope& sc) {
                     for (auto& kv : v.obj) {
                         Value pair; pair.type = VType::Array;
                         pair.arr.push_back(Value(kv.first));
+                        pair.nest(kv.second);
                         pair.arr.push_back(kv.second);
+                        out_arr.nest(pair);
                         out_arr.arr.push_back(std::move(pair));
                     }
                 }
@@ -1183,9 +1380,10 @@ static Value eval(const Node* n, Scope& sc) {
             }
             if (fn=="indent") {
                 /* indent(width, first=false) */
-                int width = (int)arg(0).to_int(); if (width<=0) width=4;
-                std::string s=v.to_str(), pad(width,' '), r;
-                for (char c:s) { r+=c; if(c=='\n') r+=pad; }
+                long long width = arg(0).to_int(); if (width<=0) width=4;
+                tn_charge((size_t)std::min<long long>(width, (long long)TN_JINJA_MAX_WORK_BYTES));
+                std::string s=v.to_str(), pad((size_t)width,' '), r;
+                for (char c:s) { r+=c; if(c=='\n') { tn_charge(pad.size()); r+=pad; } }
                 return Value(r);
             }
             /* Unknown filter — pass through */
@@ -1204,9 +1402,10 @@ static Value eval(const Node* n, Scope& sc) {
              * Python str semantics, not a filter). */
             if (!n->ch.empty() && n->ch[0]->type==NT::Getattr) {
                 const Node* ga = n->ch[0].get();
-                Value recv = eval(ga->ch[0].get(), sc);
+                Value rt;
+                const Value& recv = *eval_ref(ga->ch[0].get(), sc, rt);
                 const std::string& method = ga->sval;
-                std::string s = recv.to_str();
+                const std::string& s = recv.type == VType::Str ? recv.s : (rt = Value(recv.to_str()), rt.s);
                 auto marg = [&](int i) -> Value { return (i+1 < (int)n->ch.size()) ? eval(n->ch[i+1].get(),sc) : Value(); };
                 if (method=="split") {
                     std::string sep = marg(0).to_str();
@@ -1214,8 +1413,9 @@ static Value eval(const Node* n, Scope& sc) {
                     if (sep.empty()) { out.arr.push_back(Value(s)); return out; }
                     size_t pos = 0;
                     for (;;) {
-                        size_t next = s.find(sep, pos);
+                        size_t next = tn_find(s, sep, pos);
                         if (next == std::string::npos) { out.arr.push_back(Value(s.substr(pos))); break; }
+                        tn_charge(sizeof(Value));
                         out.arr.push_back(Value(s.substr(pos, next-pos)));
                         pos = next + sep.size();
                     }
@@ -1223,16 +1423,7 @@ static Value eval(const Node* n, Scope& sc) {
                 }
                 if (method=="strip"||method=="rstrip"||method=="lstrip") {
                     std::string chars = (n->ch.size()>1) ? marg(0).to_str() : std::string(" \t\r\n");
-                    if (method=="rstrip") {
-                        size_t b = s.find_last_not_of(chars);
-                        return Value(b==std::string::npos ? std::string("") : s.substr(0,b+1));
-                    }
-                    if (method=="lstrip") {
-                        size_t a = s.find_first_not_of(chars);
-                        return Value(a==std::string::npos ? std::string("") : s.substr(a));
-                    }
-                    size_t a = s.find_first_not_of(chars), b = s.find_last_not_of(chars);
-                    return Value((a==std::string::npos) ? std::string("") : s.substr(a,b-a+1));
+                    return Value(tn_strip(s, chars, method != "rstrip", method != "lstrip"));
                 }
                 if (method=="startswith") { std::string pre=marg(0).to_str(); return Value(s.size()>=pre.size() && s.compare(0,pre.size(),pre)==0); }
                 if (method=="endswith")   { std::string suf=marg(0).to_str(); return Value(s.size()>=suf.size() && s.compare(s.size()-suf.size(),suf.size(),suf)==0); }
@@ -1252,7 +1443,11 @@ static Value eval(const Node* n, Scope& sc) {
                  * Jinja, so only Kwarg children are consulted. */
                 Value o; o.type=VType::Object;
                 for (size_t i = 1; i < n->ch.size(); i++)
-                    if (n->ch[i]->type == NT::Kwarg) o.obj[n->ch[i]->sval] = eval(n->ch[i]->ch[0].get(), sc);
+                    if (n->ch[i]->type == NT::Kwarg) {
+                        Value v = eval(n->ch[i]->ch[0].get(), sc);
+                        o.nest(v);
+                        o.obj[n->ch[i]->sval] = std::move(v);
+                    }
                 return o;
             }
             if (fname=="range") {
@@ -1263,7 +1458,13 @@ static Value eval(const Node* n, Scope& sc) {
                 if (nargs>=3) step=eval(n->ch[3].get(),sc).to_int();
                 if (step==0) return Value();
                 Value a; a.type=VType::Array;
-                for (long long i=start; step>0?(i<end_v):(i>end_v); i+=step) a.arr.push_back(Value(i));
+                for (long long i=start; step>0?(i<end_v):(i>end_v); ) {
+                    if (a.arr.size() >= TN_JINJA_MAX_RANGE) throw std::runtime_error("chat template range() too long");
+                    tn_charge(sizeof(Value));
+                    a.arr.push_back(Value(i));
+                    if (step > 0 ? (i > LLONG_MAX - step) : (i < LLONG_MIN - step)) break;
+                    i += step;
+                }
                 return a;
             }
             if (fname=="dict") { Value o; o.type=VType::Object; return o; }
@@ -1323,6 +1524,7 @@ static Value eval(const Node* n, Scope& sc) {
 }
 
 static void exec(const Node* n, Scope& sc, std::string& out) {
+    FrameGuard fg;
     if (!n) return;
     switch (n->type) {
 
@@ -1331,6 +1533,7 @@ static void exec(const Node* n, Scope& sc, std::string& out) {
             break;
 
         case NT::Text:
+            tn_charge(n->sval.size());
             out += n->sval;
             tn_jinja_check_output_bound(out);
             break;
@@ -1351,6 +1554,7 @@ static void exec(const Node* n, Scope& sc, std::string& out) {
                 std::string var2 = (comma == std::string::npos) ? "" : n->sval.substr(comma + 1);
 
                 for (size_t i = 0; i < sz; i++) {
+                    tn_charge(16 * sizeof(Value));   /* scope + loop object */
                     Scope child(&sc);
                     if (var2.empty()) {
                         child.set(var1, iter.arr[i]);
@@ -1372,6 +1576,7 @@ static void exec(const Node* n, Scope& sc, std::string& out) {
                     lv.obj["length"]    = Value((long long)sz);
                     lv.obj["revindex"]  = Value((long long)(sz-i));
                     lv.obj["revindex0"] = Value((long long)(sz-i-1));
+                    lv.depth = iter.depth;
                     if (i > 0)      lv.obj["previtem"] = iter.arr[i-1];
                     if (i+1 < sz)   lv.obj["nextitem"] = iter.arr[i+1];
                     child.set("loop", std::move(lv));
@@ -1414,11 +1619,24 @@ static void exec(const Node* n, Scope& sc, std::string& out) {
                  * base var doesn't exist, no-op (matches this engine's
                  * undefined-tolerant behavior elsewhere). */
                 Value* target = sc.get_ref(n->sval.substr(0, dot));
+                std::vector<Value*> chain;
                 size_t start = dot + 1;
                 while (target) {
+                    chain.push_back(target);
                     size_t next_dot = n->sval.find('.', start);
                     std::string attr = n->sval.substr(start, next_dot == std::string::npos ? std::string::npos : next_dot - start);
-                    if (next_dot == std::string::npos) { target->obj[attr] = std::move(v); break; }
+                    if (next_dot == std::string::npos) {
+                        /* Re-derive depths bottom-up along the path. */
+                        int d = v.depth;
+                        for (size_t k = chain.size(); k-- > 0; ) {
+                            if (d + 1 > TN_JINJA_MAX_VALUE_DEPTH)
+                                throw std::runtime_error("chat template value nested too deeply");
+                            if (chain[k]->depth < d + 1) chain[k]->depth = d + 1;
+                            d = chain[k]->depth;
+                        }
+                        target->obj[attr] = std::move(v);
+                        break;
+                    }
                     target = &target->obj[attr];
                     start = next_dot + 1;
                 }
@@ -1450,6 +1668,12 @@ char *chat_template_apply(const char *tmpl_cstr,
 {
     if (!tmpl_cstr) return nullptr;
 
+    RenderBudget budget;
+    struct Install {
+        RenderBudget* prev;
+        explicit Install(RenderBudget* b) : prev(g_rb) { g_rb = b; }
+        ~Install() { g_rb = prev; }
+    } install(&budget);
     try {
         auto toks = lex(std::string(tmpl_cstr));
         Parser p{toks, 0};

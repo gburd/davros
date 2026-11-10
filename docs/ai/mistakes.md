@@ -5,6 +5,25 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — The chat-template depth guard missed loop-parsed chains; no render budget
+- The 2026-11-08 fix bounded recursion in the parser, but `+`, `~`, `.attr`, `[i]`, `|filter`,
+  `and`/`or` are parsed by loops, so `{{ x+1+1+... }}` built a left-deep tree of any height that
+  `eval` (and the tree destructor) then walked recursively: 32 500 links (65 KB, under the
+  64 KiB request cap) SIGSEGV'd on an 8 MiB stack. `INT64_MIN / -1` raised SIGFPE; a slice step
+  near INT64_MAX overflowed the index and read out of bounds; `range(10**8)`, nested loops and
+  string doubling had no CPU or memory bound at all. Found while measuring stack use for the
+  corpus work.
+- Fix (`chat_template.cpp` SECTION 0): tree height cap at node creation (`add_child`), a frame
+  and step guard on every `eval`/`exec`, a byte budget charged on every string/list/value copy,
+  a per-string cap, a value-nesting cap, `range()` length cap, overflow-checked integer ops and
+  literals, linear substring search and strip. Reads of variables and attribute paths go by
+  reference (`eval_ref`), which cut the worst corpus render from 421 MiB of copies to 116 MiB.
+  Tests: `test_long_chains_fail_closed`, `test_render_budget_fails_closed`,
+  `test_integer_edges`, `test_nested_values_fail_closed`; 12 000 mutated corpus templates under
+  ASan+UBSan on a 2 MiB stack ran clean.
+- Prevention: a depth bound has to cover every way the tree can grow, not only the recursive
+  descent; bound the tree, not the parser. Any interpreter fed from a request gets a step and a
+  memory budget, sized from measurements of real inputs.
 ### 2026-11-10 — An admission in a killed engine's mailbox was lost (found by DST)
 - Requests handed their job to the engine with an `ENGINE_ADMIT` message. When the engine was
   killed with that message still in its mailbox, the message died with the proc; the

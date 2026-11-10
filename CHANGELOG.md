@@ -59,6 +59,7 @@ section becomes the version's entry and is published as its release notes. Writi
 ### Security
 
 - Fix a server crash from one request: a `chat_template` with deeply nested parentheses (thousands of `(`) or a macro that calls itself overflowed the stack in the template parser and renderer. Nesting is now capped at 64 levels and such a template is refused with HTTP 400. Affects Project Zero 0.2.0 and earlier with `--server`, where per-request templates are allowed by default.
+- Fix more server crashes and hangs from one request's `chat_template`: a long chain such as `x+1+1+…`, `x.a.a…`, `x|trim|trim…` or `x[0][0]…` (about 30 000 links, under the 64 KiB template cap) overflowed the stack, `INT64_MIN / -1` killed the process with SIGFPE, and a huge slice step read out of bounds. Rendering now has CPU and memory limits too (steps, bytes built, `range()` length, value nesting), so loops and string doubling stop instead of running for minutes or allocating gigabytes. Such templates are refused with HTTP 400. Affects Project Zero 0.2.0 and earlier with `--server`.
 
 ## [0.2.0] - 2026-10-22
 

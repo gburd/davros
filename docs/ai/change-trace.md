@@ -4,6 +4,13 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-10 — Chat-template render limits (security)
+- `src/tokenizer/chat_template.cpp`: SECTION 0 limits (AST height 128, eval/exec frames 128,
+  500k steps, 256 MiB work bytes, 64 MiB per string, value nesting 64, `range()` 65 536 items),
+  overflow-checked integer arithmetic, KMP substring search, table-based strip, by-reference
+  reads (`eval_ref`). Corpus output byte-identical before/after (75 templates, 4 messages and
+  64×64 KiB messages).
+- Tests: four new cases in `tests/test_chat_template.c`.
 ### 2026-11-10 — The engine under deterministic simulation (ROADMAP Stage 2.5)
 - `tests/dst/engine.c`: the real `engine.c` under libxtc's single-thread deterministic
   scheduler (`xtc_sim_exec_run`, 3 loops) with a simulated device proc (`EngineDeviceOps`),

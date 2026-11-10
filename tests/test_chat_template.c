@@ -345,9 +345,117 @@ static void test_recursive_macro_fails_closed(void) {
     free(out);
 }
 
+/* Left-deep chains (`x+1+1...`, `x.a.a...`, `x|trim|trim...`, `x[0][0]...`)
+ * are parsed by loops, so the parser depth guard never saw them, but eval
+ * and the AST destructor recurse once per link: one 65 KB template crashed
+ * the server (2026-11-10). They must fail closed; short chains still work. */
+static char *repeat_expr(const char *head, const char *unit, int n) {
+    size_t ul = strlen(unit);
+    char *t = malloc(strlen(head) + (size_t)n * ul + 8);
+    if (!t) return NULL;
+    char *p = t + sprintf(t, "{{ %s", head);
+    for (int i = 0; i < n; i++) { memcpy(p, unit, ul); p += ul; }
+    strcpy(p, " }}");
+    return t;
+}
+
+static void test_long_chains_fail_closed(void) {
+    static const char *units[] = { "+1", "~1", ".a", "|trim", "[0]", " and 1", " or 1", "*1" };
+    const char *roles[1] = {"user"};
+    const char *contents[1] = {"hi"};
+    for (size_t u = 0; u < sizeof(units) / sizeof(units[0]); u++) {
+        char *t = repeat_expr("1", units[u], 30000);
+        TEST_ASSERT(t != NULL, "alloc");
+        if (!t) continue;
+        char *out = chat_template_apply(t, roles, contents, 1, "", "", 0);
+        TEST_ASSERT(out == NULL, "30000-link chain -> NULL, no stack overflow");
+        free(out);
+        free(t);
+        t = repeat_expr("1", units[u], 20);
+        out = t ? chat_template_apply(t, roles, contents, 1, "", "", 0) : NULL;
+        TEST_ASSERT(out != NULL, "20-link chain still renders");
+        free(out);
+        free(t);
+    }
+}
+
+/* Render-time CPU and memory are bounded: loops, range() and string
+ * doubling stop with NULL instead of running for minutes or allocating
+ * gigabytes (2026-11-10). */
+static void test_render_budget_fails_closed(void) {
+    const char *roles[1] = {"user"};
+    const char *contents[1] = {"hi"};
+    static const char *hostile[] = {
+        "{% for i in range(100000000) %}{% endfor %}x",
+        "{% for a in range(5000) %}{% for b in range(5000) %}{{ b }}{% endfor %}{% endfor %}x",
+        "{% set ns = namespace(s='xxxxxxxxxxxxxxxx') %}{% for i in range(40) %}"
+            "{% set ns.s = ns.s ~ ns.s %}{% endfor %}{{ ns.s|length }}",
+        "{% set ns = namespace(s='ab') %}{% for i in range(30) %}"
+            "{% set ns.s = ns.s|replace('a', 'aa') ~ ns.s %}{% endfor %}x",
+    };
+    for (size_t i = 0; i < sizeof(hostile) / sizeof(hostile[0]); i++) {
+        char *out = chat_template_apply(hostile[i], roles, contents, 1, "", "", 0);
+        TEST_ASSERT(out == NULL, "unbounded render -> NULL");
+        free(out);
+    }
+    char *out = chat_template_apply("{% for i in range(1000) %}{% endfor %}{{ range(3)|length }}",
+                                    roles, contents, 1, "", "", 0);
+    TEST_ASSERT(out && strcmp(out, "3") == 0, "bounded loops still render");
+    free(out);
+}
+
+/* Integer edge cases from a template must not trap or overflow (UBSan):
+ * INT64_MIN / -1 raised SIGFPE, and a huge slice step overflowed the index
+ * and read out of bounds (2026-11-10). */
+static void test_integer_edges(void) {
+    const char *roles[3] = {"user", "assistant", "user"};
+    const char *contents[3] = {"a", "b", "c"};
+    char *out = chat_template_apply("{{ (0 - 9223372036854775807 - 1) / -1 }}", roles, contents, 3, "", "", 0);
+    TEST_ASSERT(out == NULL, "INT64_MIN / -1 -> NULL, no SIGFPE");
+    free(out);
+    out = chat_template_apply("{{ 99999999999999999999 }}", roles, contents, 3, "", "", 0);
+    TEST_ASSERT(out == NULL, "integer literal overflow -> NULL");
+    free(out);
+    out = chat_template_apply("{{ 9223372036854775807 * 2 }}", roles, contents, 3, "", "", 0);
+    TEST_ASSERT(out == NULL, "multiplication overflow -> NULL");
+    free(out);
+    out = chat_template_apply("{% for m in messages[1::9223372036854775807] %}{{ m.content }}{% endfor %}",
+                              roles, contents, 3, "", "", 0);
+    TEST_ASSERT(out && strcmp(out, "b") == 0, "huge slice step stops after one element");
+    free(out);
+    out = chat_template_apply("{% for i in range(0, 9223372036854775807, 4611686018427387904) %}{{ i }},{% endfor %}",
+                              roles, contents, 3, "", "", 0);
+    TEST_ASSERT(out && strcmp(out, "0,4611686018427387904,") == 0, "range() near INT64_MAX does not overflow");
+    free(out);
+    out = chat_template_apply("{{ 7 // 2 if false else 7 / 2 }}|{{ -7 % -1 }}", roles, contents, 3, "", "", 0);
+    TEST_ASSERT(out != NULL, "ordinary division still renders");
+    free(out);
+}
+
+/* Deeply nested values (lists/objects) are bounded: copying and freeing a
+ * value recurse once per level. */
+static void test_nested_values_fail_closed(void) {
+    const char *roles[1] = {"user"};
+    const char *contents[1] = {"hi"};
+    const char *tmpl = "{% set ns = namespace(v=namespace()) %}{% for i in range(5000) %}"
+                       "{% set ns.v = namespace(v=ns.v) %}{% endfor %}x";
+    char *out = chat_template_apply(tmpl, roles, contents, 1, "", "", 0);
+    TEST_ASSERT(out == NULL, "5000-deep nested namespace -> NULL");
+    free(out);
+    tmpl = "{% set ns = namespace(v=namespace()) %}{% for i in range(10) %}"
+           "{% set ns.v = namespace(v=ns.v) %}{% endfor %}x";
+    out = chat_template_apply(tmpl, roles, contents, 1, "", "", 0);
+    TEST_ASSERT(out && strcmp(out, "x") == 0, "10-deep nested namespace still renders");
+    free(out);
+}
+
 int main(void) {
     RUN_TEST(test_deep_nesting_fails_closed);
     RUN_TEST(test_recursive_macro_fails_closed);
+    RUN_TEST(test_long_chains_fail_closed);
+    RUN_TEST(test_render_budget_fails_closed);
+    RUN_TEST(test_integer_edges);
+    RUN_TEST(test_nested_values_fail_closed);
     RUN_TEST(test_kwarg_call_does_not_stall);
     RUN_TEST(test_dotted_set_mutates_namespace);
     RUN_TEST(test_macro_positional_and_default_args);
