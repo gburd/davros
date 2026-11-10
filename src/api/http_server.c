@@ -875,6 +875,19 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         send_error_ex(c, 400, "No messages in request", extra_headers);
         return;
     }
+    if (cj->req.unsupported) {
+        /* A known field set to something this server cannot do: refuse it
+         * (OpenAI error shape, "param" names the field) rather than return
+         * output that silently ignores it. */
+        char body[384];
+        snprintf(body, sizeof(body),
+                 "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\","
+                 "\"param\":\"%s\",\"code\":\"unsupported_parameter\"}}",
+                 cj->req.unsupported_why, cj->req.unsupported);
+        chat_job_free(&cj->job);
+        send_response_ex(c, 400, "application/json", body, 0, extra_headers);
+        return;
+    }
     const char *why = NULL;
     int st = chat_job_build(cj, &why);
     if (st != 0) {

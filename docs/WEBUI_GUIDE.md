@@ -154,8 +154,12 @@ Chat completion requests accept, besides `messages`/`stream`/`max_tokens`/`tempe
 `penalty_last_n`, `seed`, `stop` (string or array), `response_format: {"type":"json_object"}` (the reply is then one JSON object or array: it starts with `{` or `[` and ends at the matching bracket)
 `watermark: {"enabled", "key", "gamma", "delta"}`, `cache_prompt` (default from
 `--prompt-cache`, on) and `best_of` (default `--best-of`, capped by `--best-of-max`; the response
-then includes a `best_of` object with each candidate's score). Omitted fields use the server defaults
-(the CLI flags). Responses carry `usage` token counts and `finish_reason`
+then includes a `best_of` object with each candidate's score), and `stream_options:
+{"include_usage": true}`. Omitted fields use the server defaults (the CLI flags); unknown
+fields are ignored. Fields davros does not support yet get `400` with `error.param` naming
+the field rather than being ignored: `n` > 1, `logprobs`/`top_logprobs`, `tools`/`functions`,
+`tool_choice` other than `none`/`auto`, `logit_bias`, and `response_format` types other than
+`text` and `json_object` (`json_schema` included). Responses carry `usage` token counts and `finish_reason`
 (`stop` | `length` | `cancelled`); the final streaming chunk includes `usage` too.
 
 CORS (`--cors`, `--cors-origin <origin>`, repeatable or `*`) and API-key auth (`--api-key

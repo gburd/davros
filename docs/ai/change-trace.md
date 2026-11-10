@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-10 — Refuse unsupported chat request fields (ROADMAP Stage 1.6)
+- `api/json_parse.c` records the first known-but-unsupported field in
+  `ChatRequest.unsupported` (`n` > 1, `logprobs`, `top_logprobs`, `tools`/`functions`,
+  `tool_choice`/`function_call` other than none/auto, `logit_bias`, `response_format` not
+  text/json_object, `stream_options` keys other than `include_usage`); `http_server.c`
+  answers 400 `invalid_request_error`/`unsupported_parameter` with `param`. OpenAPI and
+  WEBUI_GUIDE list them. Test: `test_api_server` `json_parse_unsupported_fields` (11 refused,
+  13 accepted forms).
+
 ### 2026-11-10 — libxtc P3: engine restart, fault containment, hang and stall watchdogs
 - `engine/engine.c`: tables in `EngineShared.state`; `begin_recovery`/`finish_recovery`;
   critical sections; injection point `davros.engine.device_done`; hang watchdog

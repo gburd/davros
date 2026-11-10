@@ -100,6 +100,16 @@ typedef struct {
     /* Phase 30: "mcts": N (simulations) or {"simulations", "expand",
      * "max_depth", "step_tokens", "c", "temperature"}; 0 fields = server's. */
     MctsOptions   mcts;
+    /* "stream_options": {"include_usage": bool}. The final chunk carries
+     * usage either way; recorded for completeness. */
+    bool          include_usage;
+    /* 2026-11-10: the first OpenAI field the request sets to something this
+     * server cannot honour (n > 1, logprobs, tools, logit_bias,
+     * response_format json_schema, unknown stream_options keys), or NULL.
+     * The server answers 400 naming it instead of ignoring it. Unknown keys
+     * are not recorded here: they stay ignored. Static strings. */
+    const char   *unsupported;      /* the field ("param" in the error) */
+    const char   *unsupported_why;  /* the message */
 } ChatRequest;
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */

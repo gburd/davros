@@ -30,7 +30,7 @@ This page sets the order of work. The detail is in five reports:
 | `310bd71` | Non-async-signal-safe calls in the forked agent-command child; racy lazy init of the LUT tables |
 | `9bb2ec2` | libxtc P0: submodule, per-variant build, runtime settings |
 | `3bd65cd` | libxtc P1+P2: HTTP on fibers, supervised engine proc, device worker; `--client-timeout`, `--max-connections` |
-| (P3 commit) | libxtc P3: engine restart with HTTP up, fault containment, `--step-timeout`, `/ready`, stall watchdog |
+| `ab33a33` | libxtc P3: engine restart with HTTP up, fault containment, `--step-timeout`, `/ready`, stall watchdog |
 
 ## Order of work
 
@@ -57,7 +57,7 @@ reference.
    `__builtin_*` cleanup. (portability §5 Phase 0)
 5. Reentrancy: forward-pass scratch buffers are `static`; make them per-RunState. Prerequisite
    for two devices or two engines in one process. (models §1.12)
-6. Reject request fields davros knows but does not implement (`n` > 1, `logprobs`, `tools`,
+6. (**done 2026-11-10**) Reject request fields davros knows but does not implement (`n` > 1, `logprobs`, `tools`,
    `response_format.type = json_schema`, `logit_bias`, unknown `stream_options` keys) with 400
    naming the field; unknown keys stay ignored. Today `json_schema` silently falls back to free
    text. (scope §6 1.6; S)

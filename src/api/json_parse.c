@@ -20,6 +20,10 @@
  *   .penalty_last_n .seed .stop .watermark .response_format
  *                   optional; presence recorded in .set_mask so the server's
  *                   own defaults apply to anything the client omits
+ *   .n .logprobs .top_logprobs .tools .functions .tool_choice .logit_bias
+ *   .stream_options
+ *                   accepted at their default values; anything else is
+ *                   recorded in .unsupported (the server answers 400)
  */
 
 #include "api/chat_request.h"
@@ -449,6 +453,47 @@ static TernaryError parse_watermark(const char **p, ChatRequest *req) {
     return TN_OK;
 }
 
+/* Records the first unsupported field; later ones keep the first. */
+static void unsupported(ChatRequest *req, const char *field, const char *why) {
+    if (!req->unsupported) { req->unsupported = field; req->unsupported_why = why; }
+}
+
+/* 1 when the value at *p is an empty array or object ([] / {}); does not
+ * consume it. */
+static int value_is_empty(const char *p) {
+    char open = *p;
+    if (open != '[' && open != '{') return 0;
+    p++;
+    while (*p && (unsigned char)*p <= ' ') p++;
+    return *p == (open == '[' ? ']' : '}');
+}
+
+/* "stream_options": {"include_usage": bool}; any other key is unsupported. */
+static TernaryError parse_stream_options(const char **p, ChatRequest *req) {
+    if (**p != '{') { skip_value(p); return TN_OK; }
+    (*p)++;
+    while (**p && **p != '}') {
+        skip_ws(p);
+        if (**p == '}') break;
+        char k[64];
+        if (!parse_string(p, k, sizeof(k))) return TN_ERR_JSON_PARSE;
+        if (!expect_char(p, ':')) return TN_ERR_JSON_PARSE;
+        skip_ws(p);
+        if (strcmp(k, "include_usage") == 0) {
+            int b = parse_bool(p);
+            if (b < 0) skip_value(p);
+            else req->include_usage = (b == 1);
+        } else {
+            unsupported(req, "stream_options", "Only stream_options.include_usage is supported");
+            skip_value(p);
+        }
+        skip_ws(p);
+        if (**p == ',') (*p)++;
+    }
+    if (!expect_char(p, '}')) return TN_ERR_JSON_PARSE;
+    return TN_OK;
+}
+
 /*
  * Parse a raw JSON request body into *req.
  * req must have been initialised with chat_request_init() first.
@@ -571,10 +616,43 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
             int b = parse_bool(&p);
             if (b < 0) return TN_ERR_JSON_PARSE;
             req->stream = (b == 1);
+        } else if (strcmp(key, "n") == 0) {
+            if (parse_number(&p) != 1.0)
+                unsupported(req, "n", "Only n = 1 is supported (one choice per request)");
+        } else if (strcmp(key, "logprobs") == 0) {
+            int b = parse_bool(&p);
+            if (b < 0) skip_value(&p);
+            else if (b == 1) unsupported(req, "logprobs", "logprobs are not supported yet");
+        } else if (strcmp(key, "top_logprobs") == 0) {
+            if (parse_number(&p) > 0.0)
+                unsupported(req, "top_logprobs", "top_logprobs are not supported yet");
+        } else if (strcmp(key, "tools") == 0 || strcmp(key, "functions") == 0) {
+            if (!value_is_empty(p))
+                unsupported(req, key[0] == 't' ? "tools" : "functions",
+                            "Tool and function calling are not supported yet");
+            skip_value(&p);
+        } else if (strcmp(key, "tool_choice") == 0 || strcmp(key, "function_call") == 0) {
+            int plain = 0;
+            if (*p == '"') {
+                char v[16];
+                if (!parse_string(&p, v, sizeof(v))) return TN_ERR_JSON_PARSE;
+                plain = strcmp(v, "none") == 0 || strcmp(v, "auto") == 0;
+            } else {
+                skip_value(&p);
+            }
+            if (!plain)
+                unsupported(req, key[0] == 't' ? "tool_choice" : "function_call",
+                            "Tool and function calling are not supported yet");
+        } else if (strcmp(key, "logit_bias") == 0) {
+            if (!value_is_empty(p)) unsupported(req, "logit_bias", "logit_bias is not supported yet");
+            skip_value(&p);
+        } else if (strcmp(key, "stream_options") == 0) {
+            TernaryError err = parse_stream_options(&p, req);
+            if (err != TN_OK) return err;
         } else if (strcmp(key, "response_format") == 0) {
-            /* {"type": "json_object"} -- only key this project's grammar
-             * engine can honor; any other response_format value (or the
-             * default absence of one) leaves json_mode false. */
+            /* {"type": "json_object"} -- the only structured type the grammar
+             * engine can honor; "text" is the default. json_schema used to
+             * fall back to free text silently; it is now refused. */
             skip_ws(&p);
             if (*p == '{') {
                 p++;
@@ -590,6 +668,11 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
                         if (!parse_string(&p, type_val, sizeof(type_val))) return TN_ERR_JSON_PARSE;
                         req->json_mode = (strcmp(type_val, "json_object") == 0);
                         req->set_mask |= CHAT_SET_JSON_MODE;
+                        if (!req->json_mode && strcmp(type_val, "text") != 0)
+                            unsupported(req, "response_format",
+                                        strcmp(type_val, "json_schema") == 0
+                                            ? "response_format json_schema is not supported yet; use json_object"
+                                            : "Unknown response_format type; use text or json_object");
                     } else {
                         skip_value(&p);
                     }

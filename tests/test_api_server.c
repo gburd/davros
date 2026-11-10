@@ -331,6 +331,65 @@ static void test_compile_tiny_buffer(void) {
 }
 
 /* ── main ────────────────────────────────────────────────────────────────── */
+/* 2026-11-10 (ROADMAP Stage 1.6): known-but-unimplemented fields are refused
+ * (the server answers 400 naming .unsupported); their default values and
+ * unknown keys are accepted. */
+static void test_json_parse_unsupported_fields(void) {
+    static const struct { const char *extra; const char *field; } cases[] = {
+        { "\"n\":2", "n" },
+        { "\"logprobs\":true", "logprobs" },
+        { "\"top_logprobs\":3", "top_logprobs" },
+        { "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]", "tools" },
+        { "\"functions\":[{\"name\":\"f\"}]", "functions" },
+        { "\"tool_choice\":\"required\"", "tool_choice" },
+        { "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}", "tool_choice" },
+        { "\"logit_bias\":{\"50256\":-100}", "logit_bias" },
+        { "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{}}}", "response_format" },
+        { "\"response_format\":{\"type\":\"yaml\"}", "response_format" },
+        { "\"stream_options\":{\"include_usage\":true,\"continuous_usage_stats\":true}", "stream_options" },
+    };
+    static const char *ok_extras[] = {
+        "\"n\":1", "\"logprobs\":false", "\"top_logprobs\":0", "\"tools\":[]",
+        "\"tool_choice\":\"none\"", "\"tool_choice\":\"auto\"", "\"logit_bias\":{}",
+        "\"response_format\":{\"type\":\"text\"}", "\"response_format\":{\"type\":\"json_object\"}",
+        "\"stream_options\":{\"include_usage\":true}", "\"some_future_key\":{\"a\":[1,2]}",
+        "\"n\":null", "\"tools\":null",
+    };
+    char json[512];
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        snprintf(json, sizeof(json),
+                 "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],%s,\"max_tokens\":5}",
+                 cases[i].extra);
+        ChatRequest req;
+        chat_request_init(&req);
+        TernaryError err = chat_request_parse(json, &req);
+        if (err != TN_OK || !req.unsupported || strcmp(req.unsupported, cases[i].field) != 0 ||
+            req.max_tokens != 5) {
+            printf("    case %s: err=%d unsupported=%s\n", cases[i].extra, (int)err,
+                   req.unsupported ? req.unsupported : "(none)");
+            bad++;
+        }
+        chat_request_free(&req);
+    }
+    for (size_t i = 0; i < sizeof(ok_extras) / sizeof(ok_extras[0]); i++) {
+        snprintf(json, sizeof(json),
+                 "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],%s,\"max_tokens\":5}",
+                 ok_extras[i]);
+        ChatRequest req;
+        chat_request_init(&req);
+        TernaryError err = chat_request_parse(json, &req);
+        if (err != TN_OK || req.unsupported || req.max_tokens != 5) {
+            printf("    accepted case %s: err=%d unsupported=%s\n", ok_extras[i], (int)err,
+                   req.unsupported ? req.unsupported : "(none)");
+            bad++;
+        }
+        chat_request_free(&req);
+    }
+    if (bad) FAIL("json_parse_unsupported_fields", "see cases above");
+    else PASS("json_parse_unsupported_fields");
+}
+
 int main(void) {
     printf("=== Phase 21 API Server Tests ===\n");
 
@@ -339,6 +398,7 @@ int main(void) {
     test_json_parse_multiturn();
     test_json_parse_escapes();
     test_json_parse_unknown_keys();
+    test_json_parse_unsupported_fields();
     test_json_parse_malformed();
     test_json_parse_content_parts();
     test_json_parse_content_parts_text_only_message_still_plain_string();

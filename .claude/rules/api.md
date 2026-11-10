@@ -52,6 +52,9 @@ Adapter for the API-layer decisions in `docs/ai/decision-log.md` (Phase 22) and
   (!g_shutdown_requested) pause();` loop, not a bare `pause()`) is what makes this path reachable
   at all — don't revert to a bare `pause()`, it silently makes all of `api_server_stop()` and
   `main()`'s later cleanup dead code again.
+- Unsupported request fields are refused, not ignored (2026-11-10): `json_parse.c` sets
+  `ChatRequest.unsupported` and the chat handler answers 400 with `param`. When a field gains
+  support, remove it from that list in the same change; unknown keys stay ignored.
 - Chat template: `--chat-template-file` sets the server's; requests may override it with
   `"chat_template"` (≤ 64 KiB, `CHAT_SET_CHAT_TEMPLATE`) unless `--no-request-template`;
   `/v1/config chat_template {source,text,request_override,max_bytes}` feeds the web UI editor.

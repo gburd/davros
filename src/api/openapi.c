@@ -5,7 +5,11 @@
 
 #include "api/openapi.h"
 
-static const char OPENAPI_JSON[] =
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char OPENAPI_JSON_1[] =
 "{"
   "\"openapi\":\"3.0.0\","
   "\"info\":{\"title\":\"davros API\",\"version\":\"1.0.0\","
@@ -19,9 +23,13 @@ static const char OPENAPI_JSON[] =
       "\"description\":\"Supports streaming (SSE) and non-streaming modes. Optional fields (server defaults apply when omitted): "
         "temperature, top_p, top_k, min_p, max_tokens, repetition_penalty, presence_penalty, frequency_penalty, "
         "penalty_last_n, seed, stop (string or array), response_format {type: json_object}, "
-        "watermark {enabled, key, gamma, delta}, cache_prompt (reuse the KV prefix shared with the previous request; default on), best_of (N candidates, the most likely is returned; scores in the best_of response object), ignore_eos, mcts (N simulations or {simulations, expand, max_depth, step_tokens, c, temperature}: step-level tree search, capped by --mcts-max; stats in the mcts response object), chat_template (Jinja template replacing the model's for this request, max 64 KiB; GET /v1/config chat_template shows the active one; ignored with --no-request-template). Responses report usage (incl. prompt_tokens_details.cached_tokens) and finish_reason (stop|length|cancelled).\","
-      "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request\"},"
-        "\"401\":{\"description\":\"Unauthorized\"},\"429\":{\"description\":\"Another generation is in flight\"}}}},"
+        "watermark {enabled, key, gamma, delta}, cache_prompt (reuse the KV prefix shared with the previous request; default on), best_of (N candidates, the most likely is returned; scores in the best_of response object), ignore_eos, mcts (N simulations or {simulations, expand, max_depth, step_tokens, c, temperature}: step-level tree search, capped by --mcts-max; stats in the mcts response object), chat_template (Jinja template replacing the model's for this request, max 64 KiB; GET /v1/config chat_template shows the active one; ignored with --no-request-template), stream_options {include_usage}. Not supported yet, answered 400 with param naming the field: n > 1, logprobs, top_logprobs, tools/functions, tool_choice other than none/auto, logit_bias, response_format json_schema; unknown fields are ignored. Responses report usage (incl. prompt_tokens_details.cached_tokens) and finish_reason (stop|length|cancelled).\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request, or a field this server does not support (error.param)\"},"
+        "\"401\":{\"description\":\"Unauthorized\"},\"429\":{\"description\":\"Another generation is in flight\"},"
+        "\"503\":{\"description\":\"Shutting down, or the engine restarted (error.retryable)\"}}}},"
+"";   /* C99 caps one literal at 4095 characters; the document is two (joined below). */
+
+static const char OPENAPI_JSON_2[] =
     "\"/v1/chat/completions/cancel\":{\"post\":{\"summary\":\"Cancel an in-flight generation\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"404\":{\"description\":\"No matching in-flight request\"}}}},"
     "\"/v1/watermark/detect\":{\"post\":{\"summary\":\"Score text for the output watermark\","
@@ -80,5 +88,20 @@ static const char OPENAPI_DOCS_HTML[] =
 "</script>"
 "</body></html>";
 
-const char *openapi_json(void) { return OPENAPI_JSON; }
+static char *g_openapi;
+static pthread_once_t g_openapi_once = PTHREAD_ONCE_INIT;
+
+static void openapi_join(void) {
+    size_t a = strlen(OPENAPI_JSON_1), b = strlen(OPENAPI_JSON_2);
+    g_openapi = (char *)malloc(a + b + 1);
+    if (!g_openapi) return;
+    memcpy(g_openapi, OPENAPI_JSON_1, a);
+    memcpy(g_openapi + a, OPENAPI_JSON_2, b + 1);
+}
+
+/* Built once, kept for the process lifetime. NULL only if out of memory. */
+const char *openapi_json(void) {
+    pthread_once(&g_openapi_once, openapi_join);
+    return g_openapi;
+}
 const char *openapi_docs_html(void) { return OPENAPI_DOCS_HTML; }
