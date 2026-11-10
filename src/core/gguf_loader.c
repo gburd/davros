@@ -1005,9 +1005,11 @@ static TernaryError weights_from_gguf_deepseek2(
             size_t d_stride = quant_bytes_for_elems(td_exps->type, expert_elems);
 
             if (g_stride == 0 || u_stride == 0 || d_stride == 0) {
+                const GGUFTensor *bad = !g_stride ? tg_exps : !u_stride ? tu_exps : td_exps;
                 fprintf(stderr,
-                    "[gguf_loader] unknown quant type for expert tensors layer %d\n", l);
-                return TN_ERR_INVALID_WEIGHTS;
+                    "[gguf_loader] expert tensor '%s' has type %s, which the MoE path cannot "
+                    "decode\n", bad->name, gguf_type_name(bad->type));
+                return TN_ERR_UNSUPPORTED;
             }
 
             for (int e = 0; e < num_experts; e++) {
@@ -1356,9 +1358,11 @@ static TernaryError weights_from_gguf_qwen3moe(
         size_t d_stride = quant_bytes_for_elems(td_exps->type, expert_elems);
 
         if (g_stride == 0 || u_stride == 0 || d_stride == 0) {
+            const GGUFTensor *bad = !g_stride ? tg_exps : !u_stride ? tu_exps : td_exps;
             fprintf(stderr,
-                "[gguf_loader] unknown quant type for expert tensors layer %d\n", l);
-            return TN_ERR_INVALID_WEIGHTS;
+                "[gguf_loader] expert tensor '%s' has type %s, which the MoE path cannot "
+                "decode\n", bad->name, gguf_type_name(bad->type));
+            return TN_ERR_UNSUPPORTED;
         }
 
         for (int e = 0; e < num_experts; e++) {

@@ -12,6 +12,7 @@
  * Block layout references: llama.cpp ggml-quants.h (public domain / MIT).
  */
 #include "core/gguf_quant.h"
+#include "core/gguf_reader.h"
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -2248,5 +2249,40 @@ void gguf_dequant_bf16(float *out, const void *data, size_t n_elems) {
     for (size_t i = 0; i < n_elems; i++) {
         uint32_t bits = (uint32_t)s[i] << 16;
         memcpy(&out[i], &bits, 4);
+    }
+}
+
+/* ── Type dispatch (2026-11-10) ─────────────────────────────────────────── */
+int gguf_dequant(float *out, const void *data, int type, size_t n_elems) {
+    switch (type) {
+    case GGUF_TYPE_F32:     memcpy(out, data, n_elems * sizeof(float)); return 0;
+    case GGUF_TYPE_F16: {
+        const uint16_t *h = (const uint16_t *)data;
+        for (size_t i = 0; i < n_elems; i++) out[i] = fp16_to_f32(h[i]);
+        return 0;
+    }
+    case GGUF_TYPE_BF16:    gguf_dequant_bf16(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q4_0:    gguf_dequant_q4_0(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q4_1:    gguf_dequant_q4_1(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q5_0:    gguf_dequant_q5_0(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q5_1:    gguf_dequant_q5_1(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q8_0:    gguf_dequant_q8_0(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q8_1:    gguf_dequant_q8_1(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q2_K:    gguf_dequant_q2_k(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q3_K:    gguf_dequant_q3_k(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q4_K:    gguf_dequant_q4_k(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q5_K:    gguf_dequant_q5_k(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q6_K:    gguf_dequant_q6_k(out, data, n_elems); return 0;
+    case GGUF_TYPE_Q8_K:    gguf_dequant_q8_k(out, data, n_elems); return 0;
+    case GGUF_TYPE_IQ2_XXS: gguf_dequant_iq2_xxs(out, data, n_elems); return 0;
+    case GGUF_TYPE_IQ2_XS:  gguf_dequant_iq2_xs(out, data, n_elems); return 0;
+    case GGUF_TYPE_IQ2_S:   gguf_dequant_iq2_s(out, data, n_elems); return 0;
+    case GGUF_TYPE_IQ3_XXS: gguf_dequant_iq3_xxs(out, data, n_elems); return 0;
+    case GGUF_TYPE_IQ3_S:   gguf_dequant_iq3_s(out, data, n_elems); return 0;
+    case GGUF_TYPE_IQ1_S:   gguf_dequant_iq1_s(out, data, n_elems); return 0;
+    case GGUF_TYPE_IQ1_M:   gguf_dequant_iq1_m(out, data, n_elems); return 0;
+    case GGUF_TYPE_IQ4_NL:  gguf_dequant_iq4_nl(out, data, n_elems); return 0;
+    case GGUF_TYPE_IQ4_XS:  gguf_dequant_iq4_xs(out, data, n_elems); return 0;
+    default:                return -1;
     }
 }

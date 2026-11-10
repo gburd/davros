@@ -55,40 +55,18 @@ static float *dequant_expert_weight(
         s_dequant_buf_elems = s_dequant_buf ? n_elems : 0;
         if (!s_dequant_buf) return NULL;
     }
-    switch (quant_type) {
-        case 10: gguf_dequant_q2_k(s_dequant_buf, raw, n_elems); break; /* Q2_K */
-        case 11: gguf_dequant_q3_k(s_dequant_buf, raw, n_elems); break; /* Q3_K */
-        case 12: gguf_dequant_q4_k(s_dequant_buf, raw, n_elems); break; /* Q4_K */
-        case  6: gguf_dequant_q5_0(s_dequant_buf, raw, n_elems); break; /* Q5_0 */
-        case  7: gguf_dequant_q5_1(s_dequant_buf, raw, n_elems); break; /* Q5_1 */
-        case 13: gguf_dequant_q5_k(s_dequant_buf, raw, n_elems); break; /* Q5_K */
-        case 14: gguf_dequant_q6_k(s_dequant_buf, raw, n_elems); break; /* Q6_K */
-        case  8: gguf_dequant_q8_0(s_dequant_buf, raw, n_elems); break; /* Q8_0 */
-        case 20: gguf_dequant_iq4_nl(s_dequant_buf, raw, n_elems); break; /* IQ4_NL */
-        default: /* F32 already decoded (ternary / other) */
-            for (size_t i = 0; i < n_elems; i++) {
-                ((float *)s_dequant_buf)[i] = ((const float *)raw)[i];
-            }
-            break;
-    }
+    /* 2026-11-10: every expert type the loader accepts (quant_bytes_for_elems
+     * in gguf_loader.c) has a decoder; F16, BF16, Q4_0, Q4_1, Q8_1, Q8_K and
+     * IQ* except IQ4_NL used to be read as if they were F32. */
+    if (gguf_dequant(s_dequant_buf, raw, quant_type, n_elems) != 0) return NULL;
     return s_dequant_buf;
 }
 
 /* P4: Compute raw byte size of a quantized weight tensor.
  * Used to pass the correct length to madvise(MADV_WILLNEED). */
 static size_t quant_tensor_bytes(int quant_type, size_t n_elems) {
-    switch (quant_type) {
-        case 10: return (n_elems / 256) * 84;   /* Q2_K: 84 bytes/block */
-        case 11: return (n_elems / 256) * 110;  /* Q3_K: 110 bytes/block */
-        case 12: return (n_elems / 256) * 144;  /* Q4_K: 144 bytes/block */
-        case 13: return (n_elems / 256) * 176;  /* Q5_K: 176 bytes/block */
-        case 14: return (n_elems / 256) * 210;  /* Q6_K: 210 bytes/block */
-        case  6: return (n_elems / 32)  * 22;   /* Q5_0: 22 bytes/block */
-        case  7: return (n_elems / 32)  * 24;   /* Q5_1: 24 bytes/block */
-        case  8: return (n_elems / 32)  * 34;   /* Q8_0: 34 bytes/block */
-        case 20: return (n_elems / 32)  * 18;   /* IQ4_NL: 18 bytes/block */
-        default: return n_elems * 4;             /* F32 fallback */
-    }
+    float bpe = gguf_type_bpe((GGUFType)quant_type);   /* block bytes / block elems */
+    return (size_t)((double)n_elems * (bpe > 0.0f ? bpe : 4.0f));
 }
 
 /* P4: Issue MADV_WILLNEED for all selected expert weight pages right after

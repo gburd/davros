@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — MoE expert weights of most types were read as raw F32
+- `dequant_expert_weight()` (`moe_ffn.c`) had cases for Q2_K..Q6_K, Q5_0/1, Q8_0 and IQ4_NL;
+  its `default:` copied the raw bytes as floats. F16, BF16, Q4_0, Q4_1, Q8_1, Q8_K and IQ* except
+  IQ4_NL experts therefore ran on garbage (and read 2-8x past the expert's data), while the
+  loader accepted them because `quant_bytes_for_elems()` knew their sizes.
+- Fix: `gguf_dequant()` in `core/gguf_quant.c` dispatches every decodable type; the expert path
+  uses it and returns NULL for anything else; the loader refuses expert types it has no size
+  for. The madvise size uses `gguf_type_bpe()`. Test: `test_q4_1_experts_match_f32` in
+  `tests/test_gguf_loader_qwen3moe.c` (fails on the old code), plus a refusal test.
+- Prevention: a type switch has no "treat it as F32" default; unknown types fail.
+
 ### 2026-11-10 — Any GGUF architecture string was accepted and run on the dense path
 - `config_from_gguf()` read `<arch>.*` keys for whatever `general.architecture` said and the
   generic loader ran it as a llama-style transformer when the tensor names matched. Gemma (no
