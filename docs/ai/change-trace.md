@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-10 — Loader review fixes (branch s1-loader)
+- Buffer bounds exported: `QWEN3MOE_MAX_*` (`include/transformer/qwen3moe_attention.h`),
+  `Q35_MAX_*` (`include/transformer/qwen35_attention.h`), `MOE_MAX_EXPERTS`
+  (`include/core/moe_config.h`, used by `moe_router.c`, `moe_ffn.c`, `moe_config.c`).
+- `moe_config_from_gguf()`: `wide_head_shape_check()` (generic wide-head path and qwen3moe),
+  `qwen35_shape_check()`, `moe_shape_check()` (expert count/top-k/widths, MLA widths vs
+  `hidden_dim`, `dim`, `dim/n_heads`). `config_from_gguf()` refuses `head_count_kv` that is 0 or
+  does not divide `head_count`. `weights_from_gguf()` returns `moe_config_from_gguf` errors.
+- MoE: gate/up expert type mismatch refused (`expert_gate_up_types_ok()`); `moe_ffn.c`
+  `expert_w13_type()` per layer for the batched Q4_K branch, pre-quantize and prefetch.
+- `q2_0_size(hdr, t, align, &out)` (`core/gguf_reader.c`): overflow-checked; returns -1, which
+  `gguf_read_header` reports as a size overflow.
+- Tests: `test_gguf_loader_checks.c` (wide-head, qwen35, MoE/MLA limits; bad KV head count;
+  V2-Lite legacy header accepted), `test_gguf_loader_qwen3moe.c` (gate/up mismatch, per-layer
+  type, down type), `test_gguf_q2_0_layout.c` (overflow).
+
 ### 2026-11-10 — Loader checks (branch s1-loader)
 - Q2_0 layout detection: `GGUFTensor.q2_0_group`, `q2_0_size()` in `core/gguf_reader.c`,
   `gguf_dequant_q2_0_g64()`; qwen35 refuses the 64 layout. Test `test_gguf_q2_0_layout`.

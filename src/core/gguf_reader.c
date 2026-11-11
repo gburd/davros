@@ -1,4 +1,5 @@
 #include "core/gguf_reader.h"
+#include "memory/aligned_alloc.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -212,15 +213,19 @@ static size_t tensor_size_bytes(const GGUFTensor *t) {
  * 128-element blocks n/128*34. Tensors are packed with less than `align`
  * bytes of padding, so the larger size is chosen only when it fits and the
  * two differ by at least `align`; a tensor whose count is not a multiple of
- * 128 can only be the 64 layout. Sets t->q2_0_group, returns the byte size.
- * shortcut: tensors under 2048 elements are ambiguous and taken as group 128
- * (the only Q2_0 models known to run are PrismML's); a file mixing layouts
- * per tensor that small would decode wrong. */
-static size_t q2_0_size(const GGUFHeader *hdr, GGUFTensor *t, size_t align) {
-    uint64_t n = 1;
-    for (uint32_t i = 0; i < t->n_dims; i++) n *= t->dims[i];
-    size_t s128 = (size_t)((n + 127) / 128) * 34;
-    size_t s64  = (size_t)((n + 63) / 64) * 18;
+ * 128 can only be the 64 layout. `align` must be the file's tensor alignment
+ * (general.alignment). Sets t->q2_0_group and *out (bytes); -1 when the
+ * element count or byte size overflows size_t.
+ * shortcut: tensors under 64 * align elements are ambiguous and taken as
+ * group 128 (the only Q2_0 models known to run are PrismML's); a file mixing
+ * layouts per tensor that small would decode wrong. */
+static int q2_0_size(const GGUFHeader *hdr, GGUFTensor *t, size_t align, size_t *out) {
+    size_t n = 1, s128, s64;
+    for (uint32_t i = 0; i < t->n_dims; i++)
+        if ((uint64_t)(size_t)t->dims[i] != t->dims[i] ||
+            tn_size_mul_overflow(n, (size_t)t->dims[i], &n)) return -1;
+    if (tn_size_mul_overflow(n / 128 + (n % 128 != 0), 34, &s128) ||
+        tn_size_mul_overflow(n / 64 + (n % 64 != 0), 18, &s64)) return -1;
     uint64_t end = hdr->data_region_size;
     for (uint64_t j = 0; j < hdr->n_tensors; j++) {
         uint64_t o = hdr->tensors[j].offset;
@@ -229,7 +234,8 @@ static size_t q2_0_size(const GGUFHeader *hdr, GGUFTensor *t, size_t align) {
     uint64_t span = t->offset <= end ? end - t->offset : 0;
     int g64 = (n % 128 != 0) || (s64 - s128 >= align && span >= s64);
     t->q2_0_group = g64 ? 64 : 128;
-    return g64 ? s64 : s128;
+    *out = g64 ? s64 : s128;
+    return 0;
 }
 
 /* ── Vision tensor name patterns ────────────────────────────────────────── */
@@ -329,8 +335,12 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
     /* Resolve tensor data pointers */
     for (uint64_t i = 0; i < hdr->n_tensors; i++) {
         GGUFTensor *t = &hdr->tensors[i];
-        size_t sz = t->type == GGUF_TYPE_Q2_0 ? q2_0_size(hdr, t, alignment)
-                                              : tensor_size_bytes(t);
+        size_t sz = 0;
+        if (t->type != GGUF_TYPE_Q2_0) sz = tensor_size_bytes(t);
+        else if (q2_0_size(hdr, t, alignment, &sz) != 0) {
+            fprintf(stderr, "[gguf] tensor '%s': size in bytes overflows\n", t->name);
+            return TN_ERR_INVALID_ARGS;
+        }
         /* 2026-10-18: also require the whole tensor to fit. Only the start
          * offset was checked, so a truncated file handed kernels a pointer
          * whose tail ran past the mapping. */

@@ -9,6 +9,8 @@
 #include "memory/mapped_file.h"
 #include "math/rope.h"
 #include "core/unpack.h"
+#include "transformer/qwen3moe_attention.h"
+#include "transformer/qwen35_attention.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -381,6 +383,15 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     }
 
     cfg->n_kv_heads = (int)gguf_meta_u32(hdr, kv_head_key, (uint32_t)cfg->n_heads);
+    if (strcmp(arch, "mamba") == 0 && cfg->n_kv_heads <= 0) cfg->n_kv_heads = cfg->n_heads;
+    /* 2026-11-10: attention divides n_heads by n_kv_heads and maps head h to
+     * KV head h / (n_heads / n_kv_heads); 0 raised SIGFPE and a count that
+     * does not divide n_heads indexed past the KV cache. */
+    if (cfg->n_kv_heads <= 0 || cfg->n_heads % cfg->n_kv_heads != 0) {
+        fprintf(stderr, "[gguf_loader] %s: attention.head_count_kv %d must divide "
+                        "attention.head_count %d\n", arch, cfg->n_kv_heads, cfg->n_heads);
+        return TN_ERR_INVALID_CONFIG;
+    }
     cfg->seq_len    = (int)gguf_meta_u32(hdr, ctx_key,     4096);
     cfg->vocab_size = (int)gguf_meta_u32(hdr, vocab_key,   0);
 
@@ -499,6 +510,102 @@ static void moe_config_read_gating(MoEConfig *mc, const GGUFHeader *hdr,
     mc->expert_weights_scale = gguf_meta_f32(hdr, k, 0.0f);
 }
 
+/* ── Independent-head-width attention limits (2026-11-10) ─────────────────
+ * qwen3moe_attention_forward() works in fixed static buffers
+ * (QWEN3MOE_MAX_*). A file whose head count or attention.key_length went
+ * past them overflowed those buffers: any llama/qwen2/qwen3/bitnet file with
+ * a key_length other than dim/n_heads runs that attention, so the check
+ * covers it as well as qwen3moe. */
+static TernaryError wide_head_shape_check(const GGUFHeader *hdr, uint32_t heads,
+                                          uint32_t head_dim) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.attention.head_count_kv", hdr->arch);
+    uint64_t kv = gguf_meta_u32(hdr, k, heads);
+    if (heads <= QWEN3MOE_MAX_HEADS && head_dim <= QWEN3MOE_MAX_HEAD_DIM &&
+        (uint64_t)heads * head_dim <= QWEN3MOE_MAX_Q_WIDTH &&
+        kv * head_dim <= QWEN3MOE_MAX_KV_WIDTH)
+        return TN_OK;
+    fprintf(stderr, "[gguf_loader] %s: attention shape (%u heads, %llu KV heads, head width %u) "
+                    "is larger than supported: at most %d heads, head width %d, "
+                    "heads x width %d, KV heads x width %d\n",
+            hdr->arch, heads, (unsigned long long)kv, head_dim, QWEN3MOE_MAX_HEADS,
+            QWEN3MOE_MAX_HEAD_DIM, QWEN3MOE_MAX_Q_WIDTH, QWEN3MOE_MAX_KV_WIDTH);
+    return TN_ERR_UNSUPPORTED;
+}
+
+/* Same for qwen35_attention.c's static buffers (Q35_MAX_*). */
+static TernaryError qwen35_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.attention.head_count", hdr->arch);
+    uint64_t heads = gguf_meta_u32(hdr, k, 0);
+    snprintf(k, sizeof(k), "%s.attention.head_count_kv", hdr->arch);
+    uint64_t kv = gguf_meta_u32(hdr, k, (uint32_t)heads);
+    uint64_t hd = (uint64_t)mc->attn_head_dim, st = (uint64_t)mc->ssm_state_size;
+    uint64_t inner = (uint64_t)mc->ssm_inner_size;
+    uint64_t conv = 2 * (uint64_t)mc->ssm_group_count * st + inner;
+    if (heads <= Q35_MAX_HEADS && hd <= Q35_MAX_HEAD_DIM && 2 * heads * hd <= Q35_MAX_Q_WIDTH &&
+        kv * hd <= Q35_MAX_KV_WIDTH && st <= Q35_MAX_HEAD_DIM && inner <= Q35_MAX_KV_WIDTH &&
+        conv <= Q35_MAX_CONV_DIM && (uint64_t)mc->ssm_time_step_rank <= Q35_MAX_HEADS &&
+        (uint64_t)mc->ssm_time_step_rank * st == inner)   /* value heads x state = inner */
+        return TN_OK;
+    fprintf(stderr, "[gguf_loader] qwen35: attention/ssm shape is larger than supported "
+                    "(%llu heads, %llu KV heads, head width %llu, ssm state %llu, inner %llu, "
+                    "groups %d, time_step_rank %d): at most %d heads, head width %d, "
+                    "2 x heads x width %d, KV heads x width %d, ssm state %d, inner %d, "
+                    "conv width %d, time_step_rank %d; time_step_rank x state = inner\n",
+            (unsigned long long)heads, (unsigned long long)kv, (unsigned long long)hd,
+            (unsigned long long)st, (unsigned long long)inner, mc->ssm_group_count,
+            mc->ssm_time_step_rank, Q35_MAX_HEADS, Q35_MAX_HEAD_DIM, Q35_MAX_Q_WIDTH,
+            Q35_MAX_KV_WIDTH, Q35_MAX_HEAD_DIM, Q35_MAX_KV_WIDTH, Q35_MAX_CONV_DIM, Q35_MAX_HEADS);
+    return TN_ERR_UNSUPPORTED;
+}
+
+/* MoE and MLA widths the forward pass assumes (2026-11-10; unchecked before,
+ * so crafted metadata overflowed buffers): per-expert scores and picks live
+ * in MOE_MAX_EXPERTS arrays (moe_router.c, moe_ffn.c); routed and shared
+ * expert outputs, the MLA KV-compress / KV-expand / Q rows go into
+ * RunState's hidden_dim-wide hb/hb2; the MLA value concat into the
+ * dim-wide xb2; K-nope and V into a KV cache with dim/n_heads per head. */
+static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) {
+    char k[128];
+#define MV(suffix, def) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), \
+                         (uint64_t)gguf_meta_u32(hdr, k, (def)))
+    const uint64_t dim = MV("embedding_length", 0), hid = MV("feed_forward_length", 0);
+    const uint64_t heads = MV("attention.head_count", 0);
+    const uint64_t kv = MV("attention.head_count_kv", (uint32_t)heads);
+#undef MV
+    const uint64_t eh = (uint64_t)(mc->expert_hidden_dim > 0 ? mc->expert_hidden_dim : 0);
+    const uint64_t sh = (uint64_t)(mc->n_shared_experts > 0 ? mc->n_shared_experts : 0) * eh;
+    const char *bad = NULL;
+    if (mc->num_experts <= 0 || mc->num_experts > MOE_MAX_EXPERTS) {
+        fprintf(stderr, "[gguf_loader] %s: expert_count %d must be between 1 and %d\n",
+                hdr->arch, mc->num_experts, MOE_MAX_EXPERTS);
+        return TN_ERR_UNSUPPORTED;
+    }
+    if (mc->num_experts_per_tok <= 0 || mc->num_experts_per_tok > mc->num_experts)
+        bad = "expert_used_count must be between 1 and expert_count";
+    else if (eh == 0 || eh > hid)
+        bad = "expert_feed_forward_length must be between 1 and feed_forward_length";
+    else if (mc->n_shared_experts < 0 || sh > hid)
+        bad = "expert_shared_count x expert_feed_forward_length exceeds feed_forward_length";
+    else if (mc->has_mla) {
+        const uint64_t nope = (uint64_t)mc->qk_nope_head_dim, rope = (uint64_t)mc->qk_rope_head_dim;
+        const uint64_t v = (uint64_t)mc->v_head_dim, lora = (uint64_t)mc->kv_lora_rank;
+        const uint64_t head = heads ? dim / heads : 0;
+        if (mc->qk_nope_head_dim <= 0 || mc->qk_rope_head_dim <= 0 || mc->v_head_dim <= 0 ||
+            mc->kv_lora_rank <= 0)
+            bad = "MLA key/value/rope widths and kv_lora_rank must be positive";
+        else if (lora + rope > hid || kv * (nope + v) > hid || heads * (nope + rope) > hid)
+            bad = "MLA kv_lora_rank + rope, KV heads x (key + value) or heads x key width "
+                  "exceeds feed_forward_length";
+        else if (heads * v > dim || nope > head || v > head)
+            bad = "MLA value or key width exceeds embedding_length / head_count";
+    }
+    if (!bad) return TN_OK;
+    fprintf(stderr, "[gguf_loader] %s: %s\n", hdr->arch, bad);
+    return TN_ERR_UNSUPPORTED;
+}
+
 /* ── moe_config_from_gguf() ───────────────────────────────────────────────── */
 
 TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
@@ -547,6 +654,8 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
                             "attention.key_length metadata\n");
             return TN_ERR_INVALID_CONFIG;
         }
+        TernaryError se = qwen35_shape_check(hdr, mc);
+        if (se != TN_OK) return se;
         mc->has_linear_attn = 1;
         return TN_OK;
     }
@@ -582,6 +691,8 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
             return TN_ERR_UNSUPPORTED;
         }
         if (kl > 0 && heads > 0 && kl != emb / heads) {
+            TernaryError se = wide_head_shape_check(hdr, heads, kl);
+            if (se != TN_OK) return se;
             mc->attn_head_dim = (int)kl;
             mc->has_qk_norm   = 1;
             mc->is_moe        = false;
@@ -619,10 +730,16 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
                             "attention.key_length metadata\n");
             return TN_ERR_INVALID_CONFIG;
         }
+        {
+            snprintf(k, sizeof(k), "%s.attention.head_count", hdr->arch);
+            TernaryError se = wide_head_shape_check(hdr, gguf_meta_u32(hdr, k, 0),
+                                                    (uint32_t)mc->attn_head_dim);
+            if (se != TN_OK) return se;
+        }
         mc->is_moe      = true;
         mc->has_mla     = 0;
         mc->has_qk_norm = 1;
-        return TN_OK;
+        return moe_shape_check(hdr, mc);
     }
 
     if (strcmp(hdr->arch, "deepseek2") != 0) return TN_OK;
@@ -656,7 +773,7 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
 
     mc->is_moe  = true;
     mc->has_mla = 1;
-    return TN_OK;
+    return moe_shape_check(hdr, mc);
 }
 
 /* ── Byte-count helper for quantised blocks ──────────────────────────────── */
@@ -689,6 +806,18 @@ static size_t quant_bytes_for_elems(GGUFType type, size_t n_elems) {
     case GGUF_TYPE_IQ1_M: return (n_elems / 256) * 56;
     default: return 0;
     }
+}
+
+/* The MoE forward pass decodes a layer's up experts with the gate experts'
+ * type (expert_w13_quant_per_layer); down has its own. A file whose up type
+ * differs from gate decoded up wrongly, and could read the last expert past
+ * the end of its tensor (strides come from each tensor's own type). */
+static int expert_gate_up_types_ok(const GGUFTensor *tg, const GGUFTensor *tu) {
+    if (tg->type == tu->type) return 1;
+    fprintf(stderr, "[gguf_loader] expert tensors '%s' (%s) and '%s' (%s) have different types; "
+                    "gate and up experts of a layer must have the same type\n",
+            tg->name, gguf_type_name(tg->type), tu->name, gguf_type_name(tu->type));
+    return 0;
 }
 
 /* ── Raw quantized LM head (2026-10-21) ──────────────────────────────────
@@ -1026,6 +1155,7 @@ static TernaryError weights_from_gguf_deepseek2(
                 !tensor_elems_ok(tu_exps, expert_elems * (size_t)num_experts) ||
                 !tensor_elems_ok(td_exps, expert_elems * (size_t)num_experts))
                 return TN_ERR_INVALID_WEIGHTS;
+            if (!expert_gate_up_types_ok(tg_exps, tu_exps)) return TN_ERR_UNSUPPORTED;
 
             size_t g_stride = quant_bytes_for_elems(tg_exps->type, expert_elems);
             size_t u_stride = quant_bytes_for_elems(tu_exps->type, expert_elems);
@@ -1379,6 +1509,7 @@ static TernaryError weights_from_gguf_qwen3moe(
             !tensor_elems_ok(tu_exps, expert_elems * (size_t)num_experts) ||
             !tensor_elems_ok(td_exps, expert_elems * (size_t)num_experts))
             return TN_ERR_INVALID_WEIGHTS;
+        if (!expert_gate_up_types_ok(tg_exps, tu_exps)) return TN_ERR_UNSUPPORTED;
 
         size_t g_stride = quant_bytes_for_elems(tg_exps->type, expert_elems);
         size_t u_stride = quant_bytes_for_elems(tu_exps->type, expert_elems);
@@ -1558,8 +1689,9 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     {
         MoEConfig gmc;
         memset(&gmc, 0, sizeof(gmc));
-        if (moe_config_from_gguf(&gmc, hdr) == TN_OK && gmc.has_qk_norm && !gmc.is_moe &&
-            gmc.attn_head_dim > 0) {
+        TernaryError me = moe_config_from_gguf(&gmc, hdr);
+        if (me != TN_OK) return me;   /* e.g. a head shape past the attention's buffers */
+        if (gmc.has_qk_norm && !gmc.is_moe && gmc.attn_head_dim > 0) {
             wide_heads = 1;
             head_dim = gmc.attn_head_dim;
             q_rows = cfg->n_heads * head_dim;

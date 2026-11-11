@@ -20,7 +20,7 @@
 #include <sys/mman.h>
 
 /* Maximum experts supported without heap allocation (stack-allocated buffers) */
-#define MOE_MAX_EXPERTS_STACK 512
+#define MOE_MAX_EXPERTS_STACK MOE_MAX_EXPERTS
 
 /* Maximum expert hidden dim supported on stack (for score & index buffers only,
  * not for the FFN output — that uses RunState's hb/hb2 which are heap-allocated) */
@@ -226,6 +226,13 @@ static void moe_fused_try(RunState *s, const TransformerWeights *w,
     *routed_done = routed;
     *shared_done = shared;
 }
+/* Gate/up expert type of one layer. 2026-11-10: the batched Q4_K branch,
+ * the Q8K pre-quantize and the prefetch used the model-wide type (first MoE
+ * layer's), so a layer of another type was decoded as Q4_K. */
+static int expert_w13_type(const TransformerWeights *w, int layer) {
+    return (w->expert_w13_quant_per_layer && w->expert_w13_quant_per_layer[layer])
+           ? w->expert_w13_quant_per_layer[layer] : w->expert_w13_quant_type;
+}
 /* -------------------------------------------------------------------------- */
 
 void moe_ffn_forward(RunState              *s,
@@ -303,7 +310,7 @@ void moe_ffn_forward(RunState              *s,
                         w->expert_w2_quant_per_layer[layer])
                        ? w->expert_w2_quant_per_layer[layer]
                        : w->expert_w2_quant_type;
-        size_t w13_bytes = quant_tensor_bytes(w->expert_w13_quant_type,
+        size_t w13_bytes = quant_tensor_bytes(expert_w13_type(w, layer),
                                               (size_t)dim * expert_hdim);
         size_t w2_bytes  = quant_tensor_bytes(w2_qtype,
                                               (size_t)expert_hdim * dim);
@@ -336,7 +343,7 @@ void moe_ffn_forward(RunState              *s,
         s_xb_q8k_blocks = s_xb_q8k ? xb_n_blocks : 0;
     }
     if (s_xb_q8k && !(routed_done && shared_done) && w->has_expert_quant &&
-        (w->expert_w13_quant_type == GGUF_TYPE_Q4_K ||
+        (expert_w13_type(w, layer) == GGUF_TYPE_Q4_K ||
          (w->shared_w1_type_per_layer &&
           w->shared_w1_type_per_layer[layer] == GGUF_TYPE_Q4_K)))
         tn_quantize_q8k(s_xb_q8k, s->xb, xb_n_blocks);
@@ -353,7 +360,7 @@ void moe_ffn_forward(RunState              *s,
     if (routed_done) {
         /* handled by moe_fused_try() above */
     } else if (w->has_expert_quant &&
-        w->expert_w13_quant_type == GGUF_TYPE_Q4_K) {
+        expert_w13_type(w, layer) == GGUF_TYPE_Q4_K) {
 
         int w2_qtype = (w->expert_w2_quant_per_layer &&
                         w->expert_w2_quant_per_layer[layer])

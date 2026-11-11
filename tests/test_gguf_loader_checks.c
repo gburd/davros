@@ -12,6 +12,8 @@
 #include "math/simd_dispatch.h"
 #include "core/run_state.h"
 #include "transformer/forward.h"
+#include "transformer/qwen3moe_attention.h"
+#include "transformer/qwen35_attention.h"
 #include <math.h>
 #include "test_harness.h"
 
@@ -74,15 +76,15 @@ static void tensor_f32(GGUFHeader *h, const char *name, uint64_t ne0, uint64_t n
 }
 
 /* head: per-head width; 0 = dim/heads (no key_length key written). */
-static GGUFHeader *build_llama(const char *arch, int head) {
+static GGUFHeader *build_llama_heads(const char *arch, int heads, int kv_heads, int head) {
     GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
     h->version = 3;
     snprintf(h->arch, sizeof(h->arch), "%s", arch);
-    int hd = head ? head : D / H;
+    int hd = head ? head : D / heads;
     meta_arch_u32(h, "embedding_length", D);
     meta_arch_u32(h, "block_count", 1);
-    meta_arch_u32(h, "attention.head_count", H);
-    meta_arch_u32(h, "attention.head_count_kv", KVH);
+    meta_arch_u32(h, "attention.head_count", (uint32_t)heads);
+    meta_arch_u32(h, "attention.head_count_kv", (uint32_t)kv_heads);
     meta_arch_u32(h, "feed_forward_length", FF);
     if (head) {
         meta_arch_u32(h, "attention.key_length", (uint32_t)head);
@@ -92,14 +94,18 @@ static GGUFHeader *build_llama(const char *arch, int head) {
     tensor_f32(h, "output_norm.weight", D, 0);
     tensor_f32(h, "blk.0.attn_norm.weight", D, 0);
     tensor_f32(h, "blk.0.ffn_norm.weight", D, 0);
-    tensor_f32(h, "blk.0.attn_q.weight", D, (uint64_t)H * hd);
-    tensor_f32(h, "blk.0.attn_k.weight", D, (uint64_t)KVH * hd);
-    tensor_f32(h, "blk.0.attn_v.weight", D, (uint64_t)KVH * hd);
-    tensor_f32(h, "blk.0.attn_output.weight", (uint64_t)H * hd, D);
+    tensor_f32(h, "blk.0.attn_q.weight", D, (uint64_t)heads * hd);
+    tensor_f32(h, "blk.0.attn_k.weight", D, (uint64_t)kv_heads * hd);
+    tensor_f32(h, "blk.0.attn_v.weight", D, (uint64_t)kv_heads * hd);
+    tensor_f32(h, "blk.0.attn_output.weight", (uint64_t)heads * hd, D);
     tensor_f32(h, "blk.0.ffn_gate.weight", D, FF);
     tensor_f32(h, "blk.0.ffn_up.weight", D, FF);
     tensor_f32(h, "blk.0.ffn_down.weight", FF, D);
     return h;
+}
+
+static GGUFHeader *build_llama(const char *arch, int head) {
+    return build_llama_heads(arch, H, KVH, head);
 }
 
 typedef struct {
@@ -134,6 +140,8 @@ static void unload(Loaded *L, GGUFHeader *h) {
     free_bufs();
     free(h);
 }
+
+static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits);
 
 /* ── shape checks ─────────────────────────────────────────────────────── */
 
@@ -256,6 +264,109 @@ static void test_deepseek2_split_layout_refused(void) {
     TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "deepseek2 with attn_q_a refused");
     free_bufs();
     free(h);
+}
+
+/* Metadata-only header (tensor entries without data) for checks that read
+ * no weights: real model shapes without allocating them. */
+static GGUFHeader *build_meta(const char *arch, int dim, int heads, int kv, int ff) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "%s", arch);
+    meta_arch_u32(h, "embedding_length", (uint32_t)dim);
+    meta_arch_u32(h, "block_count", 1);
+    meta_arch_u32(h, "attention.head_count", (uint32_t)heads);
+    meta_arch_u32(h, "attention.head_count_kv", (uint32_t)kv);
+    meta_arch_u32(h, "feed_forward_length", (uint32_t)ff);
+    meta_arch_u32(h, "vocab_size", V);
+    return h;
+}
+
+static void tensor_stub(GGUFHeader *h, const char *name, uint64_t ne0, uint64_t ne1) {
+    GGUFTensor *t = &h->tensors[h->n_tensors++];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->type = GGUF_TYPE_F16;
+    t->n_dims = 2;
+    t->dims[0] = ne0;
+    t->dims[1] = ne1;
+}
+
+/* DeepSeek-V2-Lite (config.json: hidden 2048, intermediate 10944, 16 heads
+ * and KV heads, kv_lora_rank 512, qk_nope/rope/v 128/64/128, 64 routed
+ * experts of 1408, 2 shared, top-6) in the legacy layout: attn_q, unsplit
+ * attn_kv_b, no key_length_mla. */
+static GGUFHeader *build_v2_lite(void) {
+    GGUFHeader *h = build_meta("deepseek2", 2048, 16, 16, 10944);
+    meta_arch_u32(h, "expert_count", 64);
+    meta_arch_u32(h, "expert_used_count", 6);
+    meta_arch_u32(h, "expert_feed_forward_length", 1408);
+    meta_arch_u32(h, "expert_shared_count", 2);
+    meta_arch_u32(h, "leading_dense_block_count", 1);
+    meta_arch_u32(h, "attention.kv_lora_rank", 512);
+    meta_arch_u32(h, "attention.key_length", 192);
+    meta_arch_u32(h, "attention.value_length", 128);
+    meta_arch_u32(h, "rope.dimension_count", 64);
+    tensor_stub(h, "blk.0.attn_q.weight", 2048, 16 * 192);
+    tensor_stub(h, "blk.0.attn_kv_a_mqa.weight", 2048, 512 + 64);
+    tensor_stub(h, "blk.0.attn_kv_b.weight", 512, 16 * (128 + 128));
+    return h;
+}
+
+static void set_meta(GGUFHeader *h, const char *suffix, uint32_t v) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.%s", h->arch, suffix);
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strcmp(h->meta[i].key, k) == 0) { h->meta[i].val.u32 = v; return; }
+    meta_u32(h, k, v);
+}
+
+/* The split-layout and query-LoRA refusals, and the MoE/MLA width checks,
+ * must not catch a V2-Lite file. */
+static void test_deepseek2_legacy_accepted(void) {
+    GGUFHeader *h = build_v2_lite();
+    Config cfg;
+    MoEConfig mc;
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_OK, "legacy deepseek2 (V2-Lite) header passes config_from_gguf");
+    TEST_ASSERT(moe_config_from_gguf(&mc, h) == TN_OK && mc.has_mla && mc.is_moe &&
+                mc.qk_nope_head_dim == 128 && mc.num_experts == 64,
+                "V2-Lite header reads as MLA + MoE");
+    free(h);
+}
+
+/* Expert and MLA widths past the buffers the forward pass writes into. */
+static void test_moe_shape_limits(void) {
+    static const struct { const char *key; uint32_t v; const char *what; } bad[] = {
+        { "expert_count", MOE_MAX_EXPERTS + 1, "deepseek2: expert_count past MOE_MAX_EXPERTS refused" },
+        { "expert_used_count", 65, "deepseek2: expert_used_count > expert_count refused" },
+        { "expert_feed_forward_length", 10945, "deepseek2: expert width > feed_forward_length refused" },
+        { "expert_shared_count", 8, "deepseek2: shared experts wider than feed_forward_length refused" },
+        { "attention.kv_lora_rank", 10944, "deepseek2: kv_lora_rank + rope > feed_forward_length refused" },
+        { "attention.value_length", 129, "deepseek2: value width > dim / heads refused" },
+        { "attention.key_length", 64 + 129, "deepseek2: key width > dim / heads refused" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        GGUFHeader *h = build_v2_lite();
+        set_meta(h, bad[i].key, bad[i].v);
+        MoEConfig mc;
+        TEST_ASSERT(moe_config_from_gguf(&mc, h) == TN_ERR_UNSUPPORTED, bad[i].what);
+        free(h);
+    }
+
+    /* Qwen3-30B-A3B: hidden 2048, intermediate 6144, 32 heads, 4 KV heads,
+     * head_dim 128, 128 experts of 768, top-8. */
+    for (int i = 0; i < 3; i++) {
+        GGUFHeader *h = build_meta("qwen3moe", 2048, 32, 4, 6144);
+        meta_arch_u32(h, "expert_count", i == 1 ? 1024 : 128);
+        meta_arch_u32(h, "expert_used_count", 8);
+        meta_arch_u32(h, "expert_feed_forward_length", i == 2 ? 6145 : 768);
+        meta_arch_u32(h, "attention.key_length", 128);
+        MoEConfig mc;
+        TernaryError e = moe_config_from_gguf(&mc, h);
+        if (i == 0) TEST_ASSERT(e == TN_OK, "Qwen3-30B-A3B shape accepted");
+        if (i == 1) TEST_ASSERT(e == TN_ERR_UNSUPPORTED, "qwen3moe: 1024 experts refused");
+        if (i == 2) TEST_ASSERT(e == TN_ERR_UNSUPPORTED, "qwen3moe: expert width > feed_forward_length refused");
+        free(h);
+    }
 }
 
 /* ── head width from attention.key_length ────────────────────────────── */
@@ -398,6 +509,128 @@ static void test_head_mismatches_refused(void) {
     unload(&L, h);
 }
 
+/* A KV head count of 0 divided by zero in the attention; one that does not
+ * divide the head count mapped heads past the KV cache. */
+static void test_bad_kv_head_count_refused(void) {
+    static const int kv[2] = { 0, 3 };
+    for (int i = 0; i < 2; i++) {
+        GGUFHeader *h = build_llama_heads("llama", 4, kv[i], 0);
+        Config cfg;
+        TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_INVALID_CONFIG,
+                    kv[i] ? "head_count_kv 3 with 4 heads refused" : "head_count_kv 0 refused");
+        free_bufs();
+        free(h);
+    }
+}
+
+/* ── head shapes past the wide-head attention's buffers ───────────────── */
+
+/* The independent-head-width attention (qwen3moe_attention.c) runs in fixed
+ * static buffers; a file past QWEN3MOE_MAX_* overflowed them. */
+static void test_wide_head_limits(void) {
+    static const struct { int heads, kv, hd; const char *what; } over[] = {
+        { 2, 1, QWEN3MOE_MAX_HEAD_DIM + 1, "head width past QWEN3MOE_MAX_HEAD_DIM" },
+        { QWEN3MOE_MAX_HEADS + 1, 1, 8, "head count past QWEN3MOE_MAX_HEADS" },
+        { QWEN3MOE_MAX_HEADS, 1, 2 * QWEN3MOE_MAX_Q_WIDTH / QWEN3MOE_MAX_HEADS,
+          "heads x width past QWEN3MOE_MAX_Q_WIDTH" },
+        { 32, 32, QWEN3MOE_MAX_KV_WIDTH / 16, "KV heads x width past QWEN3MOE_MAX_KV_WIDTH" },
+    };
+    static const char *const archs[] = { "llama", "qwen3" };
+    for (size_t a = 0; a < 2; a++) {
+        for (size_t i = 0; i < sizeof(over) / sizeof(over[0]); i++) {
+            GGUFHeader *h = build_llama_heads(archs[a], over[i].heads, over[i].kv, over[i].hd);
+            Loaded L;
+            char msg[128];
+            snprintf(msg, sizeof(msg), "%s: %s refused", archs[a], over[i].what);
+            TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, msg);
+            unload(&L, h);
+        }
+    }
+
+    /* At every limit at once: loads, and a forward pass stays inside the
+     * buffers (ASan). dim >= n_heads, as in real models (RunState sizes its
+     * generic buffers with dim / n_heads). */
+    D = 2 * QWEN3MOE_MAX_HEADS;
+    static const struct { int heads, kv, hd; } at[] = {
+        { QWEN3MOE_MAX_Q_WIDTH / QWEN3MOE_MAX_HEAD_DIM,
+          QWEN3MOE_MAX_KV_WIDTH / QWEN3MOE_MAX_HEAD_DIM, QWEN3MOE_MAX_HEAD_DIM },
+        { QWEN3MOE_MAX_HEADS, QWEN3MOE_MAX_KV_WIDTH / (QWEN3MOE_MAX_Q_WIDTH / QWEN3MOE_MAX_HEADS),
+          QWEN3MOE_MAX_Q_WIDTH / QWEN3MOE_MAX_HEADS },
+    };
+    for (size_t i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+        GGUFHeader *h = build_llama_heads("llama", at[i].heads, at[i].kv, at[i].hd);
+        Loaded L;
+        RunState s;
+        int ran = 0;
+        int loaded = load(h, &L) == TN_OK;
+        TEST_ASSERT(loaded, "head shape at the buffer limits loads");
+        L.cfg.seq_len = 4;
+        if (loaded && L.mc.has_qk_norm &&
+            run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, 1) == TN_OK) {
+            if (qwen3moe_run_state_alloc(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
+                float *lg = NULL;
+                for (int pos = 0; pos < 2; pos++)
+                    lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+                ran = lg && isfinite(lg[0]);
+                qwen3moe_run_state_free(&s, &L.cfg);
+            }
+            run_state_free(&s);
+        }
+        TEST_ASSERT(ran, "forward pass at the buffer limits runs");
+        unload(&L, h);
+    }
+    D = 8;
+}
+
+/* qwen3moe files run the same attention; the check applies to them too. */
+static void test_qwen3moe_head_limits(void) {
+    static const int hd[2] = { QWEN3MOE_MAX_HEAD_DIM + 1, QWEN3MOE_MAX_HEAD_DIM };
+    for (int i = 0; i < 2; i++) {
+        GGUFHeader *h = build_llama_heads("qwen3moe", 2, 1, hd[i]);
+        meta_arch_u32(h, "expert_count", 2);
+        meta_arch_u32(h, "expert_used_count", 1);
+        meta_arch_u32(h, "expert_feed_forward_length", 4);
+        Config cfg;
+        MoEConfig mc;
+        TEST_ASSERT(config_from_gguf(&cfg, h) == TN_OK, "qwen3moe config reads");
+        TernaryError e = moe_config_from_gguf(&mc, h);
+        if (i == 0) TEST_ASSERT(e == TN_ERR_UNSUPPORTED, "qwen3moe head width past the limit refused");
+        else        TEST_ASSERT(e == TN_OK, "qwen3moe head width at the limit accepted");
+        free_bufs();
+        free(h);
+    }
+}
+
+/* qwen35_attention.c has fixed static buffers too (Q35_MAX_*). The
+ * Bonsai-27B shape is accepted; a shape past each bound is refused. */
+static void test_qwen35_shape_limits(void) {
+    /* heads, kv, key_length, groups, state, time_step_rank, inner, want_ok */
+    static const struct { int h, kv, kl, g, st, tsr, inner, ok; const char *what; } c[] = {
+        { 24, 4, 256, 16, 128, 48, 6144, 1, "Bonsai-27B shape accepted" },
+        { 24, 4, 512, 16, 128, 48, 6144, 0, "2 x heads x width past Q35_MAX_Q_WIDTH refused" },
+        { 24, 4, 256, 64, 128, 48, 6144, 0, "conv width past Q35_MAX_CONV_DIM refused" },
+        { 24, 4, 256, 16, 128, 65, 8320, 0, "inner size past Q35_MAX_KV_WIDTH refused" },
+        { 24, 4, 256, 16, Q35_MAX_HEAD_DIM + 1, 4, 4 * (Q35_MAX_HEAD_DIM + 1), 0,
+          "ssm state past Q35_MAX_HEAD_DIM refused" },
+        { 24, 4, 256, 16, 128, 47, 6144, 0, "time_step_rank x state != inner refused" },
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        GGUFHeader *h = build_llama_heads("qwen35", c[i].h, c[i].kv, 0);
+        meta_arch_u32(h, "attention.key_length", (uint32_t)c[i].kl);
+        meta_arch_u32(h, "ssm.group_count", (uint32_t)c[i].g);
+        meta_arch_u32(h, "ssm.state_size", (uint32_t)c[i].st);
+        meta_arch_u32(h, "ssm.time_step_rank", (uint32_t)c[i].tsr);
+        meta_arch_u32(h, "ssm.inner_size", (uint32_t)c[i].inner);
+        Config cfg;
+        MoEConfig mc;
+        TEST_ASSERT(config_from_gguf(&cfg, h) == TN_OK, "qwen35 config reads");
+        TernaryError e = moe_config_from_gguf(&mc, h);
+        TEST_ASSERT(c[i].ok ? e == TN_OK : e == TN_ERR_UNSUPPORTED, c[i].what);
+        free_bufs();
+        free(h);
+    }
+}
+
 /* ── Q8_0 projections stay zero-copy ──────────────────────────────────── */
 
 static uint16_t f32_to_f16(float f) {   /* round to nearest, normal range only */
@@ -493,9 +726,15 @@ int main(void) {
     RUN_TEST(test_unknown_arch_refused);
     RUN_TEST(test_llama_with_experts_refused);
     RUN_TEST(test_deepseek2_split_layout_refused);
+    RUN_TEST(test_deepseek2_legacy_accepted);
+    RUN_TEST(test_moe_shape_limits);
     RUN_TEST(test_default_head_matches_reference);
     RUN_TEST(test_key_length_head_matches_reference);
     RUN_TEST(test_head_mismatches_refused);
+    RUN_TEST(test_bad_kv_head_count_refused);
+    RUN_TEST(test_wide_head_limits);
+    RUN_TEST(test_qwen3moe_head_limits);
+    RUN_TEST(test_qwen35_shape_limits);
     RUN_TEST(test_q8_0_projections_zero_copy);
     TEST_SUMMARY();
 }

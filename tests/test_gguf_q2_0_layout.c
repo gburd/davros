@@ -13,13 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { const char *name; uint64_t n; size_t bytes; } TDesc;
+typedef struct { const char *name; uint64_t n; size_t bytes; uint64_t n2; } TDesc;  /* n2: 0 = 1-D */
 
 /* GGUF v3 buffer, no metadata, tensors packed back to back with 32-byte
  * alignment; tensor data is filled from `fill` (may be NULL). */
 static uint8_t *build(const TDesc *td, int nt, const uint8_t *const *fill, size_t *out_size) {
     size_t hdr = 24;
-    for (int i = 0; i < nt; i++) hdr += 8 + strlen(td[i].name) + 4 + 8 + 4 + 8;
+    for (int i = 0; i < nt; i++) hdr += 8 + strlen(td[i].name) + 4 + 8 * (td[i].n2 ? 2 : 1) + 4 + 8;
     size_t data_start = (hdr + 31) & ~(size_t)31;
     size_t offs[8], off = 0;
     for (int i = 0; i < nt; i++) { offs[i] = off; off = (off + td[i].bytes + 31) & ~(size_t)31; }
@@ -33,8 +33,9 @@ static uint8_t *build(const TDesc *td, int nt, const uint8_t *const *fill, size_
     for (int i = 0; i < nt; i++) {
         u64 = strlen(td[i].name); memcpy(p, &u64, 8); p += 8;
         memcpy(p, td[i].name, u64); p += u64;
-        u32 = 1; memcpy(p, &u32, 4); p += 4;
+        u32 = td[i].n2 ? 2 : 1; memcpy(p, &u32, 4); p += 4;
         memcpy(p, &td[i].n, 8); p += 8;
+        if (td[i].n2) { memcpy(p, &td[i].n2, 8); p += 8; }
         u32 = GGUF_TYPE_Q2_0; memcpy(p, &u32, 4); p += 4;
         u64 = offs[i]; memcpy(p, &u64, 8); p += 8;
         if (fill && fill[i]) memcpy(buf + data_start + offs[i], fill[i], td[i].bytes);
@@ -45,7 +46,7 @@ static uint8_t *build(const TDesc *td, int nt, const uint8_t *const *fill, size_
 
 static void test_detects_both_layouts(void) {
     /* 4096 elements: 64 layout = 1152 B, 128 layout = 1088 B (64 B apart). */
-    const TDesc td[3] = { { "a.g64", 4096, 1152 }, { "b.g128", 4096, 1088 }, { "c.g64", 4096, 1152 } };
+    const TDesc td[3] = { { "a.g64", 4096, 1152, 0 }, { "b.g128", 4096, 1088, 0 }, { "c.g64", 4096, 1152, 0 } };
     size_t sz;
     uint8_t *buf = build(td, 3, NULL, &sz);
     GGUFHeader *h = (GGUFHeader *)malloc(sizeof(*h));
@@ -62,7 +63,7 @@ static void test_detects_both_layouts(void) {
 }
 
 static void test_count_not_multiple_of_128_is_g64(void) {
-    const TDesc td[1] = { { "t", 192, 54 } };
+    const TDesc td[1] = { { "t", 192, 54, 0 } };
     size_t sz;
     uint8_t *buf = build(td, 1, NULL, &sz);
     GGUFHeader *h = (GGUFHeader *)malloc(sizeof(*h));
@@ -76,13 +77,26 @@ static void test_count_not_multiple_of_128_is_g64(void) {
 
 static void test_truncated_q2_0_is_rejected(void) {
     /* Declares 4096 elements of the 128 layout but the file holds 512 B. */
-    const TDesc td[1] = { { "t", 4096, 512 } };
+    const TDesc td[1] = { { "t", 4096, 512, 0 } };
     size_t sz;
     uint8_t *buf = build(td, 1, NULL, &sz);
     GGUFHeader *h = (GGUFHeader *)malloc(sizeof(*h));
     TEST_ASSERT(gguf_read_header(h, buf, sz) == TN_OK, "header parses");
     const GGUFTensor *t = gguf_find_tensor(h, "t");
     TEST_ASSERT(t && t->data == NULL, "Q2_0 tensor past the end of the file gets no data pointer");
+    gguf_header_free(h);
+    free(h);
+    free(buf);
+}
+
+static void test_element_count_overflow_is_rejected(void) {
+    /* 2^33 x 2^33 elements: the product wraps size_t; it used to wrap to 0
+     * and the tensor "fit" in no bytes. */
+    const TDesc td[1] = { { "t", (uint64_t)1 << 33, 64, (uint64_t)1 << 33 } };
+    size_t sz;
+    uint8_t *buf = build(td, 1, NULL, &sz);
+    GGUFHeader *h = (GGUFHeader *)malloc(sizeof(*h));
+    TEST_ASSERT(gguf_read_header(h, buf, sz) != TN_OK, "Q2_0 tensor whose element count overflows is refused");
     gguf_header_free(h);
     free(h);
     free(buf);
@@ -119,6 +133,7 @@ int main(void) {
     RUN_TEST(test_detects_both_layouts);
     RUN_TEST(test_count_not_multiple_of_128_is_g64);
     RUN_TEST(test_truncated_q2_0_is_rejected);
+    RUN_TEST(test_element_count_overflow_is_rejected);
     RUN_TEST(test_g64_dequant);
     TEST_SUMMARY();
 }

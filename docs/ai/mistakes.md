@@ -5,6 +5,44 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-10 — Crafted GGUF shapes overflowed fixed attention, MoE and MLA buffers
+- `qwen3moe_attention_forward()` and `qwen35_attention.c` work in static buffers
+  (`QWEN3MOE_MAX_*`, `Q35_MAX_*`); `moe_router.c`/`moe_ffn.c` keep per-expert scores in
+  512-entry arrays; the MLA path writes KV-compress/expand and Q rows into the `hidden_dim`-wide
+  `s->hb`/`s->hb2`. The GGUF loader checked none of these against the file's metadata, and the
+  key_length fix above made every llama/qwen2/bitnet file with another head width run the
+  qwen3moe attention. A 64-head, key_length-512 llama file wrote past `q_buf` (ASan
+  global-buffer-overflow, reproduced). `head_count_kv` 0 raised SIGFPE (`n_heads / n_kv_heads`);
+  one that does not divide `head_count` mapped heads past the KV cache. The `.bin` reader
+  checked expert counts; the GGUF path did not.
+- Fix: the bounds moved to `include/transformer/{qwen3moe,qwen35}_attention.h` and
+  `MOE_MAX_EXPERTS` (`core/moe_config.h`); `moe_config_from_gguf()` refuses shapes past them
+  (`wide_head_shape_check`, `qwen35_shape_check`, `moe_shape_check`) and `config_from_gguf()`
+  refuses a bad `head_count_kv`. `weights_from_gguf()` no longer ignores a `moe_config_from_gguf`
+  error. Tests in `tests/test_gguf_loader_checks.c`: one case over each limit, the limits
+  themselves (and Bonsai-27B, Qwen3-30B-A3B, DeepSeek-V2-Lite shapes) accepted, a forward pass at
+  the qwen3moe limits under ASan.
+- Prevention: a kernel with a fixed buffer exports its bound in a header, and the loader that
+  reads the shape from the file checks it there.
+
+### 2026-11-10 — MoE up experts decoded with the gate experts' type
+- The loader computes each expert stack's stride from its own type, but `moe_ffn.c` and
+  `moe_fused_try` decode up (`moe_w3`) with the gate type (`expert_w13_quant_per_layer`). A file
+  whose up type differs decoded up wrongly and read past the end of its tensor (ASan
+  heap-buffer-overflow in the fixture). Separately, the batched Q4_K branch, the Q8K
+  pre-quantize and the prefetch used the model-wide type (first MoE layer's), so a later layer of
+  another type ran the Q4_K kernel on it. Down has its own type everywhere.
+- Fix: the loader refuses a layer whose gate and up types differ; `moe_ffn.c` takes the
+  per-layer type everywhere (`expert_w13_type()`). Tests `gate_up_type_mismatch_refused`,
+  `expert_type_per_layer`, `down_type_differs_ok` in `tests/test_gguf_loader_qwen3moe.c`.
+- Prevention: one type field for two tensors is a check the loader owes the kernels.
+
+### 2026-11-10 — q2_0_size() multiplied dims without an overflow check
+- The Q2_0 layout detection multiplied the tensor's dims in `uint64_t` and could wrap, so a
+  crafted tensor "fit" in a few bytes. Fix: `tn_size_mul_overflow` for the element count and both
+  byte sizes; overflow refuses the file. `q2_0_size()` takes the alignment as a parameter (it
+  must be the file's `general.alignment`). Test `test_element_count_overflow_is_rejected`.
+
 ### 2026-11-10 — attention.key_length was honoured for qwen3 only
 - The generic path takes `head_dim = dim / n_heads` (`config_head_dim`). The 2026-10-19 fix
   routed `qwen3` files with another `key_length` to the independent-head-width attention, but

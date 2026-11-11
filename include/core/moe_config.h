@@ -6,6 +6,11 @@
 #include <stddef.h>   /* size_t */
 #include <stdint.h>   /* int32_t */
 
+/* Routed experts per layer the forward pass supports: moe_ffn.c and
+ * moe_router.c keep per-expert scores and picks in arrays of this size.
+ * Both model readers refuse more. */
+#define MOE_MAX_EXPERTS 512
+
 /**
  * MoEConfig — Mixture of Experts routing configuration.
  *

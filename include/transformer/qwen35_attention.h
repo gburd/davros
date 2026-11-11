@@ -7,6 +7,15 @@
 #include "core/weights.h"
 #include "threading/thread_pool.h"
 
+/* Bounds of qwen35_attention.c's fixed static buffers (Bonsai-27B's largest
+ * is q_full = 12288, conv_dim = 10240). gguf_loader.c refuses files whose
+ * shape exceeds them (2026-11-10). */
+#define Q35_MAX_Q_WIDTH   16384   /* 2 * n_heads * head_dim ([Q | gate]) */
+#define Q35_MAX_KV_WIDTH   8192   /* n_kv_heads * head_dim; ssm.inner_size */
+#define Q35_MAX_CONV_DIM  16384   /* 2 * group_count * state_size + inner_size */
+#define Q35_MAX_HEADS       128   /* ssm.time_step_rank (value heads) */
+#define Q35_MAX_HEAD_DIM    512   /* ssm.state_size */
+
 /**
  * Qwen3.5/3.6 hybrid attention forward pass — dispatches per-layer to either
  * the full-attention (GQA + QK-norm + partial-rotary + sigmoid output gate)

@@ -542,6 +542,10 @@ static void encode_q4_1(uint8_t *dst, const float *x, size_t n) {
     }
 }
 
+/* >0: after loading, set the model-wide gate/up expert type to this value
+ * (what a file whose first MoE layer has another type produces). */
+static int g_force_w13_model_type = 0;
+
 static float *run_logits(GGUFHeader *hdr, float *out, int *ok) {
     Config cfg; MoEConfig mc; TransformerWeights w; GGUFWeightStore *store = NULL; RunState s;
     *ok = 0;
@@ -550,6 +554,7 @@ static float *run_logits(GGUFHeader *hdr, float *out, int *ok) {
     if (weights_alloc_pointers(&w, &cfg) != TN_OK) return NULL;
     if (moe_weights_alloc(&w, &cfg, &mc) == TN_OK &&
         weights_from_gguf(&w, &cfg, hdr, &store) == TN_OK) {
+        if (g_force_w13_model_type) w.expert_w13_quant_type = g_force_w13_model_type;
         cfg.seq_len = 8;
         if (run_state_alloc_ex(&s, &cfg, cfg.seq_len, mc.has_qk_norm) == TN_OK) {
             if (qwen3moe_run_state_alloc(&s, &cfg, &mc, cfg.seq_len) == TN_OK) {
@@ -605,6 +610,21 @@ static void test_q4_1_experts_match_f32(void) {
     if (!ok_ref || !ok_got) FAIL("q4_1_experts_match_f32", "forward pass did not run");
     else if (maxd > 1e-4f) FAIL("q4_1_experts_match_f32", "Q4_1 experts give different logits than their F32 decode");
     else PASS("q4_1_experts_match_f32");
+
+    /* Same layer, but the model-wide type says Q4_K (a file whose first MoE
+     * layer is Q4_K): the layer must still decode as Q4_1. moe_ffn.c's
+     * batched branch used the model-wide type and ran the Q4_K kernel. */
+    g_force_w13_model_type = GGUF_TYPE_Q4_K;
+    run_logits(hdr, got, &ok_got);
+    g_force_w13_model_type = 0;
+    maxd = 0.0f;
+    for (int i = 0; i < T_VOCAB; i++) {
+        float d = fabsf(ref[i] - got[i]);
+        if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+    }
+    if (!ok_got || maxd > 1e-4f)
+        FAIL("expert_type_per_layer", "a Q4_1 layer was decoded with the model-wide Q4_K type");
+    else PASS("expert_type_per_layer");
     for (int k = 0; k < 3; k++) free(q[k]);
     free_tracked_bufs();
     free(hdr);
@@ -625,6 +645,78 @@ static void test_undecodable_expert_type_refused(void) {
     free(hdr);
 }
 
+/* Re-encodes one expert tensor of the fixture as Q4_1 and writes the decoded
+ * values back into its F32 buffer; returns the Q4_1 bytes (caller frees). */
+static uint8_t *expert_to_q4_1(GGUFHeader *hdr, const char *name, float *f32_twin_out[1]) {
+    const size_t n = (size_t)T_EXPERTS * T_EXP_HID * T_DIM;
+    GGUFTensor *t = NULL;
+    for (uint64_t i = 0; i < hdr->n_tensors; i++)
+        if (strcmp(hdr->tensors[i].name, name) == 0) t = &hdr->tensors[i];
+    float *f = (float *)t->data;
+    for (size_t i = 0; i < n; i++) f[i] = 0.3f * sinf((float)i * 0.3f);
+    uint8_t *q = (uint8_t *)malloc(n / 32 * 20);
+    encode_q4_1(q, f, n);
+    gguf_dequant_q4_1(f, q, n);
+    f32_twin_out[0] = f;
+    return q;
+}
+
+static void point_at(GGUFHeader *hdr, const char *name, int type, const void *data, size_t bytes) {
+    for (uint64_t i = 0; i < hdr->n_tensors; i++) {
+        GGUFTensor *t = &hdr->tensors[i];
+        if (strcmp(t->name, name) != 0) continue;
+        t->type = (GGUFType)type;
+        t->data = data;
+        t->size_bytes = bytes;
+    }
+}
+
+/* moe_ffn.c decodes a layer's up experts with the gate experts' type. A file
+ * with gate F32 and up Q4_1 decoded up as F32 (wrong values, and the last
+ * expert read 4/0.625 = 6.4x past its slice): refused at load. */
+static void test_gate_up_type_mismatch_refused(void) {
+    const size_t n = (size_t)T_EXPERTS * T_EXP_HID * T_DIM;
+    GGUFHeader *hdr = (GGUFHeader *)malloc(sizeof(GGUFHeader));
+    build_synthetic_header(hdr);
+    float *twin[1];
+    uint8_t *q = expert_to_q4_1(hdr, "blk.0.ffn_up_exps.weight", twin);
+    point_at(hdr, "blk.0.ffn_up_exps.weight", GGUF_TYPE_Q4_1, q, n / 32 * 20);
+    float out[T_VOCAB];
+    int ok;
+    run_logits(hdr, out, &ok);
+    if (ok) FAIL("gate_up_type_mismatch_refused", "gate F32 + up Q4_1 experts were accepted");
+    else PASS("gate_up_type_mismatch_refused");
+    free(q);
+    free_tracked_bufs();
+    free(hdr);
+}
+
+/* Down experts carry their own type everywhere: gate/up F32 with down Q4_1
+ * loads and matches the F32 decode. */
+static void test_down_type_differs_ok(void) {
+    const size_t n = (size_t)T_EXPERTS * T_EXP_HID * T_DIM;
+    GGUFHeader *hdr = (GGUFHeader *)malloc(sizeof(GGUFHeader));
+    build_synthetic_header(hdr);
+    float *twin[1];
+    uint8_t *q = expert_to_q4_1(hdr, "blk.0.ffn_down_exps.weight", twin);
+    float ref[T_VOCAB], got[T_VOCAB];
+    int ok_ref, ok_got;
+    run_logits(hdr, ref, &ok_ref);
+    point_at(hdr, "blk.0.ffn_down_exps.weight", GGUF_TYPE_Q4_1, q, n / 32 * 20);
+    run_logits(hdr, got, &ok_got);
+    float maxd = 0.0f;
+    for (int i = 0; i < T_VOCAB; i++) {
+        float d = fabsf(ref[i] - got[i]);
+        if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+    }
+    if (!ok_ref || !ok_got) FAIL("down_type_differs_ok", "forward pass did not run");
+    else if (maxd > 1e-4f) FAIL("down_type_differs_ok", "Q4_1 down experts give different logits");
+    else PASS("down_type_differs_ok");
+    free(q);
+    free_tracked_bufs();
+    free(hdr);
+}
+
 int main(void) {
     tn_simd_init(); /* tn_rmsnorm/tn_vec_dot/etc. are NULL function pointers
                       * until this runs — every real entrypoint (main.c) calls
@@ -636,6 +728,8 @@ int main(void) {
     test_moe_ffn_q4k_batched_path();
     test_q4_1_experts_match_f32();
     test_undecodable_expert_type_refused();
+    test_gate_up_type_mismatch_refused();
+    test_down_type_differs_ok();
 
     printf("\n");
     if (g_failures == 0) { printf("=== All qwen3moe loader tests passed ===\n"); return 0; }

@@ -38,16 +38,8 @@
 #include <math.h>
 #include <string.h>
 
-/* Generous fixed stack-buffer bounds for this arch's projection widths.
- * Validated (>0) at config-parse time in moe_config_from_gguf(); these
- * ceilings only need to exceed any real model's dims (Bonsai-27B's largest
- * is q_full=12288, conv_dim=10240) — mirrors ATTN_PREQ_BUF_SIZE's existing
- * "fixed generous buffer, no runtime malloc" convention in attention.c. */
-#define Q35_MAX_Q_WIDTH   16384
-#define Q35_MAX_KV_WIDTH   8192
-#define Q35_MAX_CONV_DIM  16384
-#define Q35_MAX_HEADS       128
-#define Q35_MAX_HEAD_DIM    512
+/* Q35_MAX_* (fixed buffer bounds) are in the header; moe_config_from_gguf()
+ * refuses shapes past them. */
 
 /* ── Partial-rotary RoPE, NEOX/rotate-half pairing ───────────────────────
  * Pairs dimension i with i+rope_dim/2 (NOT this file's sibling rope.c /

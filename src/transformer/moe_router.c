@@ -44,9 +44,8 @@ static void softmax_inplace(float *x, int n) {
 static void top_k_select(const float *scores, int n, int k,
                           int *out_indices) {
     /* Track which indices have been selected already */
-    /* Use a tiny stack-allocated visited array; n ≤ 512 */
-    /* Safe: num_experts is validated ≤ 512 in moe_config_read */
-    static int visited[512];
+    /* n <= MOE_MAX_EXPERTS: checked by moe_config_read and moe_config_from_gguf */
+    static int visited[MOE_MAX_EXPERTS];
     memset(visited, 0, n * sizeof(int));
 
     for (int pick = 0; pick < k; pick++) {

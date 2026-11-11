@@ -35,14 +35,7 @@
 #include <string.h>
 #include <stdlib.h>
 
-/* Generous fixed stack-buffer bounds, mirroring qwen35_attention.c's
- * Q35_MAX_* convention (fixed generous buffer, no runtime malloc). Sized
- * well beyond real Qwen3-MoE shapes (e.g. Qwen3-30B-A3B: q_width=32*128=
- * 4096, kv_width=4*128=512) with headroom for larger variants. */
-#define QWEN3MOE_MAX_Q_WIDTH   16384
-#define QWEN3MOE_MAX_KV_WIDTH   8192
-#define QWEN3MOE_MAX_HEADS       128
-#define QWEN3MOE_MAX_HEAD_DIM    512
+/* QWEN3MOE_MAX_* (buffer bounds) are in the header; the loader checks them. */
 #define QWEN3MOE_PREQ_BUF_SIZE 16384
 
 void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
