@@ -4,6 +4,29 @@
 > Read at session start. Last updated: 2026-11-09. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-11 — Use libxtc to the fullest; file its gaps upstream, never work around them
+
+- Owner direction: davros is libxtc's showcase. Every libxtc facility that fits a davros job is
+  used; where libxtc is missing something or has a bug, the gap is written up for the libxtc
+  team (`/tmp/libxtc-reports/NN-*.md`, with a runnable reproducer under `probes/` when it is a
+  defect) and davros does not grow its own replacement. Existing davros workarounds are listed
+  in those reports so they can be deleted when libxtc fixes land.
+- Adopted (2026-11-11): `xtc_inspect`/`xtc_tail`/`xtc_trace`/`xtc_dump`/`xtc_runtime_info`
+  behind `--debug-endpoints`; `xtc_res_attach_net` for `--max-connections`; `xtc_inject`
+  points plus `xtc_sim` buggify at the engine's decision sites (the simulation enables
+  buggify and parks the engine at those sites, which found four liveness bugs);
+  `xtc_exec_class` scheduling classes; `xtc_net_apply_tcp_opts` keepalive and
+  `TCP_USER_TIMEOUT`; `XTC_ASSERT_F`; `xtc_loop_stall_count` instead of davros's own counter.
+- Not adopted, with the reason recorded in the catalogue
+  (`/scratch/davros/libxtc-review/catalog.md`): `xtc_log` (its ring hands the drainer
+  unwritten slots: report 09), `xtc_crash_handler_install` (replaces the fault guard's
+  handlers: report 02), `xtc_stack_reclaim_enable` (measured no RSS change: a parked
+  connection's 69 KiB is heap buffers, not stack), `xtc_tnt`, `xtc_batch`, `xtc_fsm`,
+  `xtc_stream`, `xtc_svr` for the engine (the engine waits on its mailbox and the device
+  completion in one loop and its state must survive restarts).
+- The submodule stays on v2.1.2: libxtc main is the unreleased 2.2 line; lts/2.1 carries the
+  fixes davros needs.
+
 ### 2026-11-10 — libxtc P3: restart semantics, fault containment, hang watchdog
 
 - The engine's tables (`Engine`) moved from the proc's stack into `EngineShared.state`, so a

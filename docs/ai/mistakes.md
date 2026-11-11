@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-10.
 
+### 2026-11-11 — Restart recovery assumed the engine only dies at its receive
+- The P3 recovery code handled jobs that were queued or started, and the simulation's chaos
+  kills only landed while the engine waited in `xtc_recv`. A kill inside `on_admit` (or
+  between `hand_back` setting `finishing` and counting it) left jobs in states recovery did
+  not look at: taken from the inbox into a local list and dropped; linked but neither queued
+  nor started; undelivered but not counted. Each request waited forever.
+- Found once the engine's decision sites became `xtc_inject` points the simulation attaches
+  to (parking the engine there for a seeded time) and `xtc_sim` buggify sites.
+- Prevention: every engine data structure that holds a job between messages lives in
+  `Engine` (which survives restarts), recovery checks each job state the code can produce, and
+  every new step in the engine's hot path gets a decision site so the simulation can kill
+  there.
+
 ### 2026-11-10 — Two new source files never reached Codeberg; master did not build from a clone
 - The serving-metrics commit (63f6268) added `src/core/hist.c` and `include/core/hist.h`, but
   a global gitignore rule `core` (for core dumps) on werk matches the `core/` source
