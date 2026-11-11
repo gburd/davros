@@ -168,6 +168,27 @@ done:
     chat_request_free(&req);
 }
 
+/* Several text parts reach the model joined with "\n" (vLLM's rule); only the
+ * last one did. */
+static void test_json_parse_content_parts_joined(void) {
+    const char *json =
+        "{\"messages\":[{\"role\":\"user\",\"content\":["
+            "{\"type\":\"text\",\"text\":\"first\"},"
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUJD\"}},"
+            "{\"type\":\"text\",\"text\":\"second\"},"
+            "{\"type\":\"text\",\"text\":\"\"}"
+        "]}]}";
+    ChatRequest req;
+    chat_request_init(&req);
+    TernaryError err = chat_request_parse(json, &req);
+    if (err != TN_OK || req.num_messages != 1 || !req.messages[0].content ||
+        strcmp(req.messages[0].content, "first\nsecond\n") != 0)
+        FAIL("json_parse_content_parts_joined", req.num_messages == 1 && req.messages[0].content
+                                                ? req.messages[0].content : "parse error");
+    else PASS("json_parse_content_parts_joined");
+    chat_request_free(&req);
+}
+
 /* ── 6c. JSON parse: plain string content still works alongside content-parts */
 static void test_json_parse_content_parts_text_only_message_still_plain_string(void) {
     const char *json =
@@ -416,6 +437,7 @@ int main(void) {
     test_json_parse_integers();
     test_json_parse_malformed();
     test_json_parse_content_parts();
+    test_json_parse_content_parts_joined();
     test_json_parse_content_parts_text_only_message_still_plain_string();
     test_template_detect();
     test_compile_chatml();

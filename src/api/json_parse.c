@@ -263,9 +263,11 @@ static void skip_value(const char **p) {
  *     {"type": "text", "text": "..."},
  *     {"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}}
  *   ]
- * Populates msg->content (from the text part) and msg->image_data_url (from
- * the image_url part's nested "url" field). Assumes *p already points past
- * the "content": key, at the opening '['.
+ * Populates msg->content (the text parts joined with "\n", as vLLM does) and
+ * msg->image_data_url (from the image_url part's nested "url" field). Assumes
+ * *p already points past the "content": key, at the opening '['.
+ * 2026-11-10: each text part replaced the one before, so only the last part
+ * reached the model.
  */
 static TernaryError parse_content_parts(const char **p, ChatMessage *msg) {
     if (!expect_char(p, '[')) return TN_ERR_JSON_PARSE;
@@ -286,8 +288,18 @@ static TernaryError parse_content_parts(const char **p, ChatMessage *msg) {
             if (strcmp(key, "text") == 0) {
                 char *text = parse_string_heap(p);
                 if (!text) return TN_ERR_JSON_PARSE;
-                free(msg->content);
-                msg->content = text;
+                if (!msg->content) { msg->content = text; }
+                else {
+                    /* both strings come from one request body, so a + b + 2
+                     * cannot wrap */
+                    size_t a = strlen(msg->content), b = strlen(text);
+                    char *joined = (char *)realloc(msg->content, a + b + 2);
+                    if (!joined) { free(text); return TN_ERR_OOM; }
+                    joined[a] = '\n';
+                    memcpy(joined + a + 1, text, b + 1);
+                    msg->content = joined;
+                    free(text);
+                }
             } else if (strcmp(key, "image_url") == 0 && **p == '{') {
                 (*p)++; /* enter the nested {"url": "..."} object */
                 while (**p && **p != '}') {

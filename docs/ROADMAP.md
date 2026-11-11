@@ -54,10 +54,10 @@ reference.
 3. (**done 2026-11-10**: 72 of 72 templates Jinja2 itself renders are byte-identical; the
    corpus and Jinja2's renderings are vendored as `tests/test_chat_template_corpus.c`)
    Jinja: davros rendered 46 of llama.cpp's 75 reference templates correctly (gpt-oss, Gemma 4
-   and Kimi-K2 failed); use the corpus as tests. (models §1.7, step 0c) Open: the server passes
-   `tools`, `tool_calls` and content parts to the template through `chat_template_render()`
-   (today `chat_template_apply()` gets roles and text only), and `json_parse.c` keeps only the
-   last text part of a multi-part message.
+   and Kimi-K2 failed); use the corpus as tests. (models §1.7, step 0c) Passing `tools` and
+   `tool_calls` to the template through `chat_template_render()` belongs to item 3.4 (tools
+   need an output parser too; until then `tools` gets 400). Content parts: all text parts
+   reach the model, joined with "\n" as vLLM does (2026-11-10).
 4. (**done 2026-11-10**, merge `d4d0de8`, plus crafted-file refusals from its review)
    Portability Phase 0 leftovers: GGUF magic/fields read as little-endian with a clear refusal on
    big-endian hosts, IQ byte aliasing, MinGW thread-local, aligned alloc in the LUT kernel,
