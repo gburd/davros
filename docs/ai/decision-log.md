@@ -35,6 +35,22 @@
 - Not done from the design's P3 list: the update-service and config-writer procs (`xtc_svr`):
   the blocking pool already keeps that work off the loop, so they buy nothing user-visible now.
 
+### 2026-11-10 — Stage 1 by parallel worker branches, each reviewed before merge
+
+- Stage 1 items 1-4 ran as four worker sub-agents on branches `s1-loader`, `s1-tokenizer`,
+  `s1-jinja`, `s1-port0` (worktrees under `/scratch/davros/wt/`, briefs and a shared rule set
+  under `/scratch/davros/briefs/`), while the lead worked on master. Each branch got an
+  independent review sub-agent; every review found real problems the worker's own evidence did
+  not cover (hostile-GGUF recursion and size overflow; fixed-buffer overflows reachable from
+  `key_length`; invalid UTF-8 silently dropped; left-deep template chains), and a fixer
+  sub-agent addressed them on the branch before the merge. Security fixes found mid-way ship
+  as their own commits ahead of the rest of a branch (`aeaf20a`).
+- Workers never edit README, ROADMAP, decision-log or adapters; the lead applies those at
+  merge, so parallel branches conflict only in CHANGELOG/change-trace/mistakes, resolved by
+  keeping both sides.
+- Workers must not pin CPUs on werk: a pinned spin pool collapses 20x when another job shares
+  one of its cores (ROADMAP 3.11), which made early serve measurements on werk meaningless.
+
 ### 2026-11-10 — Deterministic simulation of the engine, in CI
 
 - The engine's scheduling logic (`engine.c`) runs unmodified under libxtc's simulator; only

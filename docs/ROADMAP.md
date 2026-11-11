@@ -43,7 +43,8 @@ quiet host.
 Wrong output without an error comes first; it also gives every later backend a trustworthy CPU
 reference.
 
-1. Loader checks: refuse unknown architectures and tensors, check shapes, honour `key_length`
+1. (**done 2026-11-10**, merge `c26eb67`; Q8_0 decode 151 → 286 tok/s on SmolLM2-135M)
+   Loader checks: refuse unknown architectures and tensors, check shapes, honour `key_length`
    (head size ≠ dim/heads), detect Q2_0 group-64 vs group-128 from tensor sizes instead of
    assuming PrismML's layout, fix the MoE dequant fallback that reads IQ bytes as floats, use
    the Q8_0/Q5 integer kernels in the generic loader. (models §5 step 0a)
@@ -52,7 +53,8 @@ reference.
    today. (models §1.6, step 0b)
 3. Jinja: davros renders 46 of llama.cpp's 75 reference templates correctly (gpt-oss, Gemma 4
    and Kimi-K2 fail); use the corpus as tests. (models §1.7, step 0c)
-4. Portability Phase 0 leftovers: GGUF magic/fields read as little-endian with a clear refusal on
+4. (**done 2026-11-10**, merge `d4d0de8`, plus crafted-file refusals from its review)
+   Portability Phase 0 leftovers: GGUF magic/fields read as little-endian with a clear refusal on
    big-endian hosts, IQ byte aliasing, MinGW thread-local, aligned alloc in the LUT kernel,
    `__builtin_*` cleanup. (portability §5 Phase 0)
 5. Reentrancy: forward-pass scratch buffers are `static`; make them per-RunState. Prerequisite
@@ -65,8 +67,11 @@ reference.
    request id instead of the clock, and report the seed used (`X-Davros-Seed`).
    Prerequisite for simulation testing. (scope §6 1.7; S)
 
-Status 2026-11-10: items 1–4 are in progress on branches `s1-loader`, `s1-tokenizer`,
-`s1-jinja` and `s1-port0`.
+Status 2026-11-10: items 1, 4, 6, 7 merged. Item 2 (branch `s1-tokenizer`: all 15 llama.cpp
+test vocabularies encode exactly, 5-30x faster) is in review fixes (invalid UTF-8 handling,
+early overflow exit). Item 3 (branch `s1-jinja`: 72/72 reference templates byte-identical to
+Jinja2, `chat_template_render()` with tools and content parts) is in review; its render-limit
+part merged as `aeaf20a`. Item 5 not started.
 
 ### Stage 2 — libxtc in the server (design P0–P3)
 
