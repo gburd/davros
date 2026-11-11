@@ -37,7 +37,7 @@ typedef struct {
      * Any token with type != 1 (NORMAL) is matched verbatim before BPE. */
     char **special_tokens;     /* malloc'd array of token strings (owned) */
     int   *special_token_ids;  /* corresponding token IDs */
-    unsigned char *special_is_control; /* 1 = GGUF CONTROL type (e.g. <|im_start|>), 0 = USER_DEFINED */
+    unsigned char *special_is_control; /* 1 = GGUF CONTROL or UNKNOWN type (<|im_start|>, <unk>), 0 = USER_DEFINED */
     int    n_special;          /* count */
 
     /* End-of-generation token IDs (tokenizer_collect_eog): the declared

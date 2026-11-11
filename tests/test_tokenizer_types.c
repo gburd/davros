@@ -156,6 +156,16 @@ static void test_spm(void) {
     EXPECT_IDS(&t, "x\xC3\xA9", SPM_ID(0), SPM_ID(17), S_B00 + 0xC3, S_B00 + 0xA9);
     int none[4];
     TEST_ASSERT(encode(&t, "", none) == 0, "empty text: no tokens");
+    /* <unk> (token type UNKNOWN) is a special, as llama.cpp's cache, and
+     * control: neutralised text keeps it as characters */
+    EXPECT_IDS(&t, "hello<unk>", SPM_ID(9), S_UNK);
+    {
+        char *safe = tokenizer_neutralize_control(&t, "<unk>");
+        int ids[16], n = safe ? encode(&t, safe, ids) : -1, leak = 0;
+        for (int i = 0; i < n; i++) leak |= ids[i] == S_UNK;
+        TEST_ASSERT(n > 0 && !leak, "neutralised <unk> is plain text");
+        free(safe);
+    }
     EXPECT_ROUNDTRIP(&t, "hello world");
     EXPECT_ROUNDTRIP(&t, "hello  world\n");
     EXPECT_ROUNDTRIP(&t, "x\xC3\xA9 \xF0\x9F\x9A\x80!");   /* bytes back to UTF-8 */

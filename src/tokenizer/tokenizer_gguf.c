@@ -281,9 +281,10 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
                 for (int i = 0; i < t->vocab_size && (uint64_t)i < tt_count; i++) {
                     int32_t ttype;
                     memcpy(&ttype, tt_bytes + (size_t)i * sizeof(int32_t), sizeof(int32_t));
-                    /* Include: CONTROL(3), USER_DEFINED(4) — the "added tokens".
-                     * Exclude: NORMAL(1), BYTE(6, handled by BPE), UNUSED(5). */
-                    if ((ttype == 3 || ttype == 4) && t->vocab[i] && t->vocab[i][0]) {
+                    /* Include: UNKNOWN(2), CONTROL(3), USER_DEFINED(4), as
+                     * llama.cpp's special-token cache (<unk> in text is id 0
+                     * for Llama 2). Exclude: NORMAL(1), BYTE(6), UNUSED(5). */
+                    if ((ttype == 2 || ttype == 3 || ttype == 4) && t->vocab[i] && t->vocab[i][0]) {
                         if (t->n_special >= cap) {
                             /* Grow each array separately; on failure keep what
                              * was collected (2026-10-22: assigning realloc's
@@ -303,7 +304,9 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
                         if (!dup) break;   /* match_special_token strlen()s every entry */
                         t->special_tokens[t->n_special]    = dup;
                         t->special_token_ids[t->n_special] = i;
-                        t->special_is_control[t->n_special] = (unsigned char)(ttype == 3);
+                        /* UNKNOWN counts as control: llama.cpp leaves both
+                         * unparsed in untrusted text (parse_special off) */
+                        t->special_is_control[t->n_special] = (unsigned char)(ttype == 2 || ttype == 3);
                         t->n_special++;
                     }
                 }
