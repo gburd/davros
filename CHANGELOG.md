@@ -36,6 +36,7 @@ section becomes the version's entry and is published as its release notes. Writi
 - Render chat templates the way Hugging Face transformers does (Jinja2 with `trim_blocks` and `lstrip_blocks`): a newline after a `{% ... %}` tag and the indentation before it are no longer copied into the prompt. All 72 of llama.cpp's reference templates that Jinja2 renders now give byte-identical prompts (was 19 of 75). SmolLM2's prompt is unchanged.
 - `raise_exception()` in a chat template now fails the render (HTTP 400 in the server) instead of being ignored. When a template rejects a system message, the system text is merged into the first user turn and the template is rendered again, as llama.cpp does.
 - The `--max-connections` cap is enforced by libxtc's resource accountant (`XTC_RES_FDS` on every server socket, `xtc_net_accept` defers at the cap) instead of a counter of davros's own; `davros_loop_stalls_total` is libxtc's `xtc_loop_stall_count`.
+- The server's event loop uses libxtc scheduling classes: token streaming and the scheduler get 4 shares and a 1 ms latency bound, requests being read and parsed 2, the listener 1 (`/debug/loops` lists them with their run counts). Measured with 16 streams beside 200 clients uploading 200 KB bodies, inter-token latency p99 was unchanged (66 vs 72 ms over 3 rounds, within noise): the loop is not the bottleneck at that load.
 
 ### Removed
 

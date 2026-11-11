@@ -1222,6 +1222,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                 }
             } else if (kind == ENGINE_STARTED) {
                 o.t_started = xtc_clock_mono();
+                (void)xtc_proc_set_class(ctx->cls_stream);   /* tokens follow: latency class */
                 if (o.stream && !o.client_gone) chat_out_headers(&o);
             } else if (kind == ENGINE_DONE) {
                 owned = 1;
@@ -1537,6 +1538,7 @@ static void listener_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
     xtc_loop_t *loop = xtc_app_loop(ctx->app);
     xtc_atomic_pid_store(&ctx->listener_pid, xtc_self());
+    (void)xtc_proc_set_class(ctx->cls_background);   /* supervised: set on each start */
     for (;;) {
         /* Drain the mailbox: DOWNs of finished request procs (wake-ups only),
          * shutdown. */
@@ -1571,6 +1573,7 @@ static void listener_main(void *arg) {
         uint64_t ref;
         xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
         po.name = "request";
+        po.sched_class = ctx->cls_request;
         if (!ca) { xtc_net_close(fd); continue; }
         ca->fd = fd;
         ca->ctx = ctx;
@@ -1679,7 +1682,11 @@ static void *app_thread_main(void *arg) {
         xtc_pid_t gp;
         xtc_loop_set_stall_budget(loop, LOOP_STALL_BUDGET_NS);
         xtc_loop_set_stall_cb(loop, on_loop_stall, ctx);
-        ok = xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
+        ok = xtc_exec_class_create(loop, 4, 1000LL * 1000, &ctx->cls_stream) == XTC_OK &&
+             xtc_exec_class_create(loop, 2, 0, &ctx->cls_request) == XTC_OK &&
+             xtc_exec_class_create(loop, 1, 0, &ctx->cls_background) == XTC_OK;
+        ctx->engine.sched_class = ctx->cls_stream;
+        ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
         if (ctx->server_config.debug_endpoints) debug_tail_start();
     }
     if (ok) ok = xtc_app_start(app, kids, 2) == XTC_OK;

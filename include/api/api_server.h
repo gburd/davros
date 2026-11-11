@@ -81,6 +81,10 @@ typedef struct {
     xtc_res_t  net_res;         /* XTC_RES_FDS: listen socket + client connections (--max-connections) */
     atomic_int app_failed;      /* the app ended without api_server_stop (P3) */
     xtc_atomic_pid_t listener_pid; /* the listener proc (for /debug/procs) */
+    /* libxtc scheduling classes on the server loop (design §3.3(e)): token
+     * streaming and the engine get 4 shares and a 1 ms latency bound, request
+     * procs reading and parsing 2, the listener 1. */
+    xtc_exec_class_t cls_stream, cls_request, cls_background;
 } ApiContext;
 
 /* Initialise an ApiContext with all inference state.

@@ -10,7 +10,8 @@
  *                     reason, mailbox depth/peak/drops, kill and mask state;
  *                     the engine and listener are labelled
  *   GET /debug/loops  every scheduler loop (xtc_inspect_loops), stall count,
- *                     I/O backend, CPU topology (xtc_runtime_info)
+ *                     I/O backend, CPU topology (xtc_runtime_info), the
+ *                     scheduling classes with their shares and run counts
  *   GET /debug/tail   the xtc_tail scheduler ring as a dial9 trace (opens in
  *                     the dial9 viewer); recording starts with the server
  *                     when --debug-endpoints is set (XTC_TAIL_ENABLE also works)

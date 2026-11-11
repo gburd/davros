@@ -161,6 +161,10 @@ typedef struct EngineShared {
     void                    (*on_hang)(struct EngineShared *sh, int64_t ran_ns);
     EngineExclusiveFn         run_exclusive;
     void                     *run_exclusive_ud;
+    /* libxtc scheduling class the engine runs in (each incarnation sets it
+     * on itself: a supervised child spec cannot carry one yet,
+     * /tmp/libxtc-reports/05). NULL = the loop's plain FIFO class. */
+    xtc_exec_class_t          sched_class;
 
     /* Engine-owned tables (jobs, queue, device state). Allocated by the first
      * engine_main, kept across restarts, freed by engine_shared_fini. */

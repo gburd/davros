@@ -751,6 +751,7 @@ void engine_main(void *arg) {
         hist_init(&sh->step_rows, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
     }
     Engine *e = sh->state;
+    if (sh->sched_class) (void)xtc_proc_set_class(sh->sched_class);
     xtc_atomic_pid_store(&sh->pid, xtc_self());
     if (e->incarnation++ > 0) begin_recovery(e);
     publish(e);

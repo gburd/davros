@@ -121,6 +121,20 @@ char *debug_loops_json(const ApiContext *ctx) {
         jb_raw(&jb, ","); jb_key(&jb, "numa_nodes"); jb_int(&jb, ri.numa_nodes);
         jb_raw(&jb, "}");
     }
+    if (ctx && ctx->cls_stream) {
+        const xtc_exec_class_t cls[3] = { ctx->cls_stream, ctx->cls_request, ctx->cls_background };
+        static const char *const names[3] = { "stream", "request", "background" };
+        jb_raw(&jb, ","); jb_key(&jb, "classes"); jb_raw(&jb, "[");
+        for (int i = 0; i < 3; i++) {
+            if (i) jb_raw(&jb, ",");
+            jb_raw(&jb, "{"); jb_key(&jb, "name"); jb_str(&jb, names[i]);
+            jb_raw(&jb, ","); jb_key(&jb, "shares"); jb_int(&jb, xtc_exec_class_shares(cls[i]));
+            jb_raw(&jb, ","); jb_key(&jb, "latency_ns"); jb_int(&jb, (long long)xtc_exec_class_latency(cls[i]));
+            jb_raw(&jb, ","); jb_key(&jb, "runs"); jb_int(&jb, (long long)xtc_exec_class_runs(cls[i]));
+            jb_raw(&jb, "}");
+        }
+        jb_raw(&jb, "]");
+    }
     jb_raw(&jb, ","); jb_key(&jb, "tail"); jb_raw(&jb, "{");
     jb_key(&jb, "records"); jb_int(&jb, (long long)xtc_tail_count());
     jb_raw(&jb, ","); jb_key(&jb, "overwritten"); jb_int(&jb, (long long)xtc_tail_dropped());
