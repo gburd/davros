@@ -1,4 +1,5 @@
 #include "tokenizer/pretokenize.h"
+#include "tokenizer/unicode.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,29 +9,23 @@
 #define OUT_OF_RANGE 0xFFFFFFFFu
 
 typedef struct {
-    uint32_t *cp;      /* code points */
+    uint32_t *cp;      /* code points (malformed UTF-8 bytes: U+FFFD, as llama.cpp) */
+    uint16_t *fl;      /* tn_uni_flags of each code point */
     size_t   *off;     /* byte offset of each code point (n + 1 entries) */
     size_t    n;
 } Cpts;
 
 static int cpts_decode(Cpts *c, const char *s, size_t len) {
     c->cp = (uint32_t *)malloc((len + 1) * sizeof(uint32_t));
+    c->fl = (uint16_t *)malloc((len + 1) * sizeof(uint16_t));
     c->off = (size_t *)malloc((len + 1) * sizeof(size_t));
     c->n = 0;
-    if (!c->cp || !c->off) { free(c->cp); free(c->off); return -1; }
-    const unsigned char *u = (const unsigned char *)s;
-    size_t i = 0;
-    while (i < len) {
-        uint32_t v = u[i];
-        size_t k = 1;
-        if (v >= 0xF0 && i + 3 < len + 0 && (u[i+1] & 0xC0) == 0x80 && (u[i+2] & 0xC0) == 0x80 && (u[i+3] & 0xC0) == 0x80) {
-            v = ((v & 0x07u) << 18) | ((u[i+1] & 0x3Fu) << 12) | ((u[i+2] & 0x3Fu) << 6) | (u[i+3] & 0x3Fu); k = 4;
-        } else if (v >= 0xE0 && i + 2 < len && (u[i+1] & 0xC0) == 0x80 && (u[i+2] & 0xC0) == 0x80) {
-            v = ((v & 0x0Fu) << 12) | ((u[i+1] & 0x3Fu) << 6) | (u[i+2] & 0x3Fu); k = 3;
-        } else if (v >= 0xC0 && i + 1 < len && (u[i+1] & 0xC0) == 0x80) {
-            v = ((v & 0x1Fu) << 6) | (u[i+1] & 0x3Fu); k = 2;
-        } /* else: ASCII or a stray byte, taken as one unit */
+    if (!c->cp || !c->fl || !c->off) { free(c->cp); free(c->fl); free(c->off); return -1; }
+    for (size_t i = 0; i < len;) {
+        size_t k;
+        uint32_t v = tn_utf8_decode(s + i, len - i, &k);
         c->off[c->n] = i;
+        c->fl[c->n] = (uint16_t)tn_uni_flags(v);
         c->cp[c->n++] = v;
         i += k;
     }
@@ -38,50 +33,14 @@ static int cpts_decode(Cpts *c, const char *s, size_t len) {
     return 0;
 }
 
-static void cpts_free(Cpts *c) { free(c->cp); free(c->off); }
+static void cpts_free(Cpts *c) { free(c->cp); free(c->fl); free(c->off); }
 
-/* ── Character classes ─────────────────────────────────────────────────── */
+/* ── Character classes (llama.cpp unicode_cpt_flags) ───────────────────── */
 
-enum { F_LETTER = 1, F_NUMBER = 2, F_SPACE = 4, F_PUNCT = 8, F_SYMBOL = 16, F_OTHER = 32 };
-
-static int in(uint32_t c, uint32_t a, uint32_t b) { return c >= a && c <= b; }
-
-static int cp_flags(uint32_t c) {
-    if (c == OUT_OF_RANGE) return 0;
-    if (c < 0x80) {
-        if (c >= '0' && c <= '9') return F_NUMBER;
-        if ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') return F_LETTER;
-        if (c == ' ' || (c >= 0x09 && c <= 0x0D)) return F_SPACE;
-        if (strchr("$+<=>^`|~", (int)c)) return F_SYMBOL;
-        if (c >= 0x21 && c <= 0x7E) return F_PUNCT;   /* remaining ASCII punctuation */
-        return F_OTHER;                               /* control characters */
-    }
-    /* whitespace */
-    if (c == 0x85 || c == 0xA0 || c == 0x1680 || in(c, 0x2000, 0x200A) || c == 0x2028 ||
-        c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000) return F_SPACE;
-    if (in(c, 0x80, 0x9F) || in(c, 0x200B, 0x200F) || c == 0xFEFF) return F_OTHER;
-    /* numbers (Nd / Nl / No in common blocks) */
-    if (c == 0xB2 || c == 0xB3 || c == 0xB9 || in(c, 0xBC, 0xBE) || in(c, 0x660, 0x669) ||
-        in(c, 0x6F0, 0x6F9) || in(c, 0x966, 0x96F) || in(c, 0x2070, 0x2079) || in(c, 0x2080, 0x2089) ||
-        in(c, 0x2150, 0x2189) || in(c, 0x2460, 0x249B) || in(c, 0x2776, 0x2793) || c == 0x3007 ||
-        in(c, 0x3021, 0x3029) || in(c, 0xFF10, 0xFF19)) return F_NUMBER;
-    /* punctuation */
-    if (c == 0xA1 || c == 0xA7 || c == 0xAB || c == 0xB6 || c == 0xB7 || c == 0xBB || c == 0xBF ||
-        c == 0x37E || c == 0x387 || in(c, 0x55A, 0x55F) || in(c, 0x589, 0x58A) || in(c, 0x60C, 0x60D) ||
-        c == 0x61B || c == 0x61F || c == 0x6D4 || in(c, 0x964, 0x965) || in(c, 0x2010, 0x2027) ||
-        in(c, 0x2030, 0x2043) || in(c, 0x2045, 0x2051) || in(c, 0x2053, 0x205E) ||
-        in(c, 0x3001, 0x3003) || in(c, 0x3008, 0x3011) || in(c, 0x3014, 0x301F) || c == 0x30FB ||
-        in(c, 0xFF01, 0xFF03) || in(c, 0xFF05, 0xFF0A) || in(c, 0xFF0C, 0xFF0F) || in(c, 0xFF1A, 0xFF1B) ||
-        in(c, 0xFF1F, 0xFF20) || in(c, 0xFF3B, 0xFF3D) || c == 0xFF3F || c == 0xFF5B || c == 0xFF5D)
-        return F_PUNCT;
-    /* symbols and marks: [^\s\p{L}\p{N}] in every pattern below */
-    if (in(c, 0xA2, 0xA6) || c == 0xA8 || c == 0xA9 || c == 0xAC || in(c, 0xAE, 0xB1) || c == 0xB4 ||
-        c == 0xB8 || c == 0xD7 || c == 0xF7 || in(c, 0x2C2, 0x2C5) || in(c, 0x2D2, 0x2DF) ||
-        in(c, 0x300, 0x36F) || in(c, 0x20A0, 0x20CF) || in(c, 0x2190, 0x23FF) || in(c, 0x2500, 0x27BF) ||
-        in(c, 0x2900, 0x2BFF) || in(c, 0x1F000, 0x1FAFF) || in(c, 0xFE00, 0xFE0F) || in(c, 0xFFE0, 0xFFEE))
-        return F_SYMBOL;
-    return F_LETTER;
-}
+enum {
+    F_LETTER = TN_UNI_LETTER, F_NUMBER = TN_UNI_NUMBER, F_SPACE = TN_UNI_WHITESPACE,
+    F_PUNCT = TN_UNI_PUNCT, F_MARK = TN_UNI_MARK
+};
 
 /* ── Splitter state ────────────────────────────────────────────────────── */
 
@@ -96,7 +55,10 @@ typedef struct {
 static uint32_t get_cp(const Split *s, size_t pos) {
     return (pos >= s->ini && pos < s->end) ? s->c->cp[pos] : OUT_OF_RANGE;
 }
-static int get_fl(const Split *s, size_t pos) { return cp_flags(get_cp(s, pos)); }
+/* 0 outside the fragment, as llama.cpp's unicode_cpt_flags{} */
+static int get_fl(const Split *s, size_t pos) {
+    return (pos >= s->ini && pos < s->end) ? s->c->fl[pos] : 0;
+}
 
 static size_t add_tok(Split *s, size_t end) {
     size_t len = end - s->prev;
@@ -108,16 +70,16 @@ static size_t add_tok(Split *s, size_t end) {
     return len;
 }
 
-static int lower(uint32_t c) { return (c >= 'A' && c <= 'Z') ? (int)(c | 0x20) : (int)c; }
+static uint32_t lower(uint32_t c) { return tn_uni_tolower(c); }
 
 /* Contractions 's 't 're 've 'm 'll 'd (case-insensitive when ci). Returns the
  * match length or 0. */
 static size_t contraction(const Split *s, size_t pos, int ci) {
     if (get_cp(s, pos) != '\'' || pos + 1 >= s->end) return 0;
-    int a = ci ? lower(get_cp(s, pos + 1)) : (int)get_cp(s, pos + 1);
+    uint32_t a = ci ? lower(get_cp(s, pos + 1)) : get_cp(s, pos + 1);
     if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
     if (pos + 2 < s->end) {
-        int b = ci ? lower(get_cp(s, pos + 2)) : (int)get_cp(s, pos + 2);
+        uint32_t b = ci ? lower(get_cp(s, pos + 2)) : get_cp(s, pos + 2);
         if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return 3;
     }
     return 0;
@@ -158,20 +120,21 @@ static void split_gpt2(Split *s) {
     }
 }
 
-/* llama.cpp unicode_regex_split_custom_llama3 (max_digits = 3) and _qwen2
- * (max_digits = 1):
+/* llama.cpp unicode_regex_split_custom_llama3 (max_digits = 3), _qwen2
+ * (max_digits = 1) and _qwen35 (marks join letter runs):
  *   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,max}|
  *   ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+ */
-static void split_llama3(Split *s, int max_digits) {
+static void split_llama3(Split *s, int max_digits, int marks) {
+    const int word = marks ? (F_LETTER | F_MARK) : F_LETTER;
     for (size_t pos = s->ini; pos < s->end;) {
         uint32_t cpt = get_cp(s, pos);
         int fl = get_fl(s, pos);
         size_t k = contraction(s, pos, 1);
         if (k) { pos += add_tok(s, pos + k); continue; }
         if (!(cpt == '\r' || cpt == '\n' || (fl & F_NUMBER))) {
-            if ((fl & F_LETTER) || (get_fl(s, pos + 1) & F_LETTER)) {
+            if ((fl & word) || (get_fl(s, pos + 1) & word)) {
                 pos++;
-                while (get_fl(s, pos) & F_LETTER) pos++;
+                while (get_fl(s, pos) & word) pos++;
                 add_tok(s, pos);
                 continue;
             }
@@ -185,9 +148,9 @@ static void split_llama3(Split *s, int max_digits) {
             continue;
         }
         int fl2 = (cpt == ' ') ? get_fl(s, pos + 1) : fl;
-        if (!(fl2 & (F_SPACE | F_LETTER | F_NUMBER)) && fl) {
+        if (!(fl2 & (F_SPACE | word | F_NUMBER)) && fl) {
             pos += (cpt == ' ');
-            while (!(fl2 & (F_SPACE | F_LETTER | F_NUMBER)) && fl2) fl2 = get_fl(s, ++pos);
+            while (!(fl2 & (F_SPACE | word | F_NUMBER)) && fl2) fl2 = get_fl(s, ++pos);
             uint32_t c2 = get_cp(s, pos);
             while (c2 == '\r' || c2 == '\n') c2 = get_cp(s, ++pos);
             add_tok(s, pos);
@@ -206,45 +169,141 @@ static void split_llama3(Split *s, int max_digits) {
     }
 }
 
-/* Character-class patterns, matched like std::regex_search: matches become
- * pieces, the text between them stays as its own pieces. */
-typedef enum { CLS_NUMBER_ONE, CLS_NUMBER_RUN, CLS_PUNCT_RUN, CLS_DIGIT3 } ClassPat;
-
-static int cls_match(const Split *s, size_t pos, ClassPat p) {
-    uint32_t c = get_cp(s, pos);
-    int fl = cp_flags(c);
-    switch (p) {
-    case CLS_NUMBER_ONE: return (fl & F_NUMBER) ? 1 : 0;
-    case CLS_NUMBER_RUN: { size_t q = pos; while (get_fl(s, q) & F_NUMBER) q++; return (int)(q - pos); }
-    case CLS_PUNCT_RUN: {
-        /* [\p{P}\$\+<=>\^~\|]+ */
-        size_t q = pos;
-        for (;;) {
-            uint32_t d = get_cp(s, q);
-            int f = cp_flags(d);
-            if ((f & F_PUNCT) || d == '$' || d == '+' || d == '<' || d == '=' || d == '>' ||
-                d == '^' || d == '~' || d == '|') q++;
-            else break;
-        }
-        return (int)(q - pos);
+/* llama.cpp unicode_regex_split_custom_newlines: [^\n]+|[\n]+ */
+static void split_newlines(Split *s) {
+    for (size_t pos = s->ini; pos < s->end;) {
+        int nl = get_cp(s, pos) == '\n';
+        while (pos < s->end && (get_cp(s, pos) == '\n') == nl) pos++;
+        add_tok(s, pos);
     }
-    case CLS_DIGIT3: {
+}
+
+/* ── Single-alternative patterns, matched like std::regex_search ──────────
+ * llama.cpp runs these through std::regex: each match becomes a piece and
+ * the text between matches stays as its own pieces. The \p{..} classes
+ * there use the collapsed text, where a non-ASCII code point only keeps its
+ * category, so \p{P}+ there equals the flag test here. */
+
+/* DeepSeek-LLM letter class (llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_LLM):
+ * explicit ranges, not \p{L}. */
+static const uint32_t DS_LETTERS[][2] = {
+    {0x0041,0x005A},{0x0061,0x007A},{0x00B5,0x00B5},{0x00C0,0x00D6},{0x00D8,0x00F6},{0x00F8,0x01BA},
+    {0x01BC,0x01BF},{0x01C4,0x0293},{0x0295,0x02AF},{0x0370,0x0373},{0x0376,0x0377},{0x037B,0x037D},
+    {0x037F,0x037F},{0x0386,0x0386},{0x0388,0x038A},{0x038C,0x038C},{0x038E,0x03A1},{0x03A3,0x03F5},
+    {0x03F7,0x0481},{0x048A,0x052F},{0x0531,0x0556},{0x10A0,0x10C5},{0x13A0,0x13F5},{0x13F8,0x13FD},
+    {0x1C90,0x1CBA},{0x1CBD,0x1CBF},{0x1D00,0x1D2B},{0x1D6B,0x1D77},{0x1D79,0x1D9A},{0x1E00,0x1F15},
+    {0x1F18,0x1F1D},{0x1F20,0x1F45},{0x1F48,0x1F4D},{0x1F50,0x1F57},{0x1F59,0x1F59},{0x1F5B,0x1F5B},
+    {0x1F5D,0x1F5D},{0x1F5F,0x1F7D},{0x1F80,0x1FB4},{0x1FB6,0x1FBC},{0x1FBE,0x1FBE},{0x1FC2,0x1FC4},
+    {0x1FC6,0x1FCC},{0x1FD0,0x1FD3},{0x1FD6,0x1FDB},{0x1FE0,0x1FEC},{0x1FF2,0x1FF4},{0x1FF6,0x1FFC},
+    {0x2102,0x2102},{0x2107,0x2107},{0x210A,0x2113},{0x2115,0x2115},{0x2119,0x211D},{0x2124,0x2124},
+    {0x2126,0x2126},{0x2128,0x2128},{0x212A,0x212D},{0x212F,0x2134},{0x2139,0x2139},{0x213C,0x213F},
+    {0x2145,0x2149},{0x214E,0x214E},{0x2183,0x2184},{0x2C00,0x2C7B},{0x2C7E,0x2CE4},{0x2CEB,0x2CEE},
+    {0x2CF2,0x2CF3},{0xA640,0xA66D},{0xA680,0xA69B},{0xA722,0xA76F},{0xA771,0xA787},{0xA78B,0xA78E},
+    {0xAB70,0xABBF},{0xFB00,0xFB06},{0xFB13,0xFB17},{0xFF21,0xFF3A},{0xFF41,0xFF5A},{0x10400,0x1044F},
+    {0x104B0,0x104D3},{0x104D8,0x104FB},{0x10C80,0x10CB2},{0x10CC0,0x10CF2},{0x118A0,0x118DF},
+    {0x1E900,0x1E943},
+};
+
+static int ds_letter(uint32_t c) {
+    for (size_t i = 0; i < sizeof(DS_LETTERS) / sizeof(DS_LETTERS[0]); i++)
+        if (c >= DS_LETTERS[i][0] && c <= DS_LETTERS[i][1]) return 1;
+    return 0;
+}
+
+/* [!-/:-~！-／：-～‘-‟　-。] */
+static int ds_punct(uint32_t c) {
+    return (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x7E) || (c >= 0xFF01 && c <= 0xFF0F) ||
+           (c >= 0xFF1A && c <= 0xFF5E) || (c >= 0x2018 && c <= 0x201F) || (c >= 0x3000 && c <= 0x3002);
+}
+
+/* [一-龥ࠀ-一가-퟿] */
+static int ds_cjk(uint32_t c) {
+    return (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x0800 && c <= 0x4E00) || (c >= 0xAC00 && c <= 0xD7FF);
+}
+
+/* std::regex \s: ASCII whitespace; llama.cpp maps other Unicode whitespace
+ * to \v before matching, so it counts too, and never matches an explicit
+ * code-point range. */
+static int re_space(const Split *s, size_t pos) { return (get_fl(s, pos) & F_SPACE) != 0; }
+
+typedef enum {
+    CLS_NUMBER_ONE,   /* \p{N} */
+    CLS_NUMBER_RUN,   /* \p{N}+ */
+    CLS_PUNCT_RUN,    /* [\p{P}\$\+<=>\^~\|]+ (default) */
+    CLS_PUNCT_RUN_BQ, /* [\p{P}\$\+<=>\^~\|`]+ (falcon) */
+    CLS_DIGIT3,       /* [0-9][0-9][0-9] */
+    CLS_CR_LF,        /* [\r\n] */
+    CLS_DS_LETTERS,   /* \s?[A-Za-zµÀ-Ö...]+ */
+    CLS_DS_PUNCT,     /* \s?[!-/:-~！-／：-～‘-‟　-。]+ */
+    CLS_TRAIL_SPACE,  /* \s+$ */
+    CLS_DS_CJK,       /* [一-龥ࠀ-一가-퟿]+ */
+    CLS_SP_LETTERS,   /* \s?\p{L}+ */
+    CLS_SP_PUNCT      /* \s?\p{P}+ */
+} ClassPat;
+
+static int punct_ext(uint32_t d, int f, int backquote) {
+    return (f & F_PUNCT) || d == '$' || d == '+' || d == '<' || d == '=' || d == '>' ||
+           d == '^' || d == '~' || d == '|' || (backquote && d == '`');
+}
+
+/* Length of the match of p at pos (0 = none). */
+static size_t cls_match(const Split *s, size_t pos, ClassPat p) {
+    size_t q = pos;
+    switch (p) {
+    case CLS_NUMBER_ONE: return (get_fl(s, pos) & F_NUMBER) ? 1 : 0;
+    case CLS_NUMBER_RUN: while (get_fl(s, q) & F_NUMBER) q++; return q - pos;
+    case CLS_PUNCT_RUN:
+    case CLS_PUNCT_RUN_BQ:
+        while (q < s->end && punct_ext(get_cp(s, q), get_fl(s, q), p == CLS_PUNCT_RUN_BQ)) q++;
+        return q - pos;
+    case CLS_DIGIT3:
         for (int i = 0; i < 3; i++) {
             uint32_t d = get_cp(s, pos + (size_t)i);
             if (d < '0' || d > '9') return 0;
         }
         return 3;
+    case CLS_CR_LF: { uint32_t c = get_cp(s, pos); return (c == '\r' || c == '\n') ? 1 : 0; }
+    case CLS_DS_LETTERS:
+    case CLS_DS_PUNCT:
+    case CLS_SP_LETTERS:
+    case CLS_SP_PUNCT: {
+        /* \s? then one or more class members; the optional space backtracks
+         * when no member follows it */
+        if (q < s->end && re_space(s, q)) q++;
+        size_t body = q;
+        for (; q < s->end; q++) {
+            uint32_t c = get_cp(s, q);
+            int f = get_fl(s, q);
+            int m = p == CLS_DS_LETTERS ? ds_letter(c) : p == CLS_DS_PUNCT ? ds_punct(c)
+                  : p == CLS_SP_LETTERS ? (f & F_LETTER) != 0 : (f & F_PUNCT) != 0;
+            if (!m || (f & F_SPACE)) break;
+        }
+        /* With no member after it, \s? backtracks to empty, and a space is
+         * never a member: no match at pos. */
+        return q > body ? q - pos : 0;
     }
+    case CLS_DS_CJK:
+        while (q < s->end && ds_cjk(get_cp(s, q)) && !re_space(s, q)) q++;
+        return q - pos;
+    case CLS_TRAIL_SPACE: break;   /* split_class handles it */
     }
     return 0;
 }
 
 static void split_class(Split *s, ClassPat p) {
+    if (p == CLS_TRAIL_SPACE) {
+        /* \s+$: only the final whitespace run can match */
+        size_t q = s->end;
+        while (q > s->ini && re_space(s, q - 1)) q--;
+        add_tok(s, q);
+        add_tok(s, s->end);
+        return;
+    }
     for (size_t pos = s->ini; pos < s->end;) {
-        int m = cls_match(s, pos, p);
+        size_t m = cls_match(s, pos, p);
         if (m > 0) {
             add_tok(s, pos);                 /* unmatched text before the match */
-            pos += (size_t)m;
+            pos += m;
             add_tok(s, pos);
         } else {
             pos++;
@@ -255,7 +314,8 @@ static void split_class(Split *s, ClassPat p) {
 
 /* ── Pipeline ──────────────────────────────────────────────────────────── */
 
-typedef enum { STEP_GPT2, STEP_LLAMA3, STEP_QWEN2, STEP_NUM1, STEP_NUMRUN, STEP_PUNCT, STEP_DIG3 } Step;
+typedef enum { STEP_GPT2, STEP_LLAMA3, STEP_QWEN2, STEP_QWEN35, STEP_NEWLINES, STEP_CLASS } StepKind;
+typedef struct { StepKind kind; ClassPat cls; } Step;
 
 /* Runs one step over the current piece list (lengths in code points). */
 static int run_step(const Cpts *c, Step st, size_t **pieces, int *n_pieces) {
@@ -266,14 +326,13 @@ static int run_step(const Cpts *c, Step st, size_t **pieces, int *n_pieces) {
     size_t start = 0;
     for (int i = 0; i < *n_pieces; i++) {
         Split s = { c, start, start + (*pieces)[i], start, out + n_out, 0, (int)(cap - (size_t)n_out), 0 };
-        switch (st) {
-        case STEP_GPT2:   split_gpt2(&s); break;
-        case STEP_LLAMA3: split_llama3(&s, 3); break;
-        case STEP_QWEN2:  split_llama3(&s, 1); break;
-        case STEP_NUM1:   split_class(&s, CLS_NUMBER_ONE); break;
-        case STEP_NUMRUN: split_class(&s, CLS_NUMBER_RUN); break;
-        case STEP_PUNCT:  split_class(&s, CLS_PUNCT_RUN); break;
-        case STEP_DIG3:   split_class(&s, CLS_DIGIT3); break;
+        switch (st.kind) {
+        case STEP_GPT2:     split_gpt2(&s); break;
+        case STEP_LLAMA3:   split_llama3(&s, 3, 0); break;
+        case STEP_QWEN2:    split_llama3(&s, 1, 0); break;
+        case STEP_QWEN35:   split_llama3(&s, 1, 1); break;
+        case STEP_NEWLINES: split_newlines(&s); break;
+        case STEP_CLASS:    split_class(&s, st.cls); break;
         }
         if (s.overflow) { free(out); return -1; }
         n_out += s.n;
@@ -285,11 +344,48 @@ static int run_step(const Cpts *c, Step st, size_t **pieces, int *n_pieces) {
     return 0;
 }
 
+#define CLS(x) { STEP_CLASS, x }
+#define RUN(x) { x, CLS_NUMBER_ONE }
+
+/* Regex lists of llama-vocab.cpp llm_tokenizer_bpe, in order. */
+static const Step P_DEFAULT[] = { CLS(CLS_PUNCT_RUN), RUN(STEP_GPT2), CLS(CLS_NUMBER_RUN), CLS(CLS_DIGIT3) };
+static const Step P_GPT2[]    = { RUN(STEP_GPT2) };
+static const Step P_LLAMA3[]  = { RUN(STEP_LLAMA3) };
+static const Step P_QWEN2[]   = { RUN(STEP_QWEN2) };
+static const Step P_QWEN35[]  = { RUN(STEP_QWEN35) };
+static const Step P_SMOLLM[]  = { CLS(CLS_NUMBER_ONE), RUN(STEP_GPT2) };
+static const Step P_FALCON[]  = { CLS(CLS_PUNCT_RUN_BQ), RUN(STEP_GPT2), CLS(CLS_DIGIT3) };
+static const Step P_DS_LLM[]  = { CLS(CLS_CR_LF), CLS(CLS_DS_LETTERS), CLS(CLS_DS_PUNCT),
+                                  CLS(CLS_TRAIL_SPACE), CLS(CLS_DS_CJK), CLS(CLS_NUMBER_RUN) };
+static const Step P_DS_CODER[] = { CLS(CLS_CR_LF), CLS(CLS_SP_LETTERS), CLS(CLS_SP_PUNCT),
+                                   CLS(CLS_DS_CJK), CLS(CLS_NUMBER_ONE) };
+static const Step P_NEWLINES[] = { RUN(STEP_NEWLINES) };
+
+#define PIPE(a) a, (int)(sizeof(a) / sizeof(a[0]))
+
+static const struct { PretokType type; const char *name; const Step *steps; int n; } PIPES[] = {
+    { PRETOK_DEFAULT,        "default",        PIPE(P_DEFAULT) },
+    { PRETOK_GPT2,           "gpt2",           PIPE(P_GPT2) },
+    { PRETOK_LLAMA3,         "llama3",         PIPE(P_LLAMA3) },
+    { PRETOK_QWEN2,          "qwen2",          PIPE(P_QWEN2) },
+    { PRETOK_SMOLLM,         "smollm",         PIPE(P_SMOLLM) },
+    { PRETOK_QWEN35,         "qwen35",         PIPE(P_QWEN35) },
+    { PRETOK_FALCON,         "falcon",         PIPE(P_FALCON) },
+    { PRETOK_DEEPSEEK_LLM,   "deepseek-llm",   PIPE(P_DS_LLM) },
+    { PRETOK_DEEPSEEK_CODER, "deepseek-coder", PIPE(P_DS_CODER) },
+    { PRETOK_NEWLINES,       "newlines",       PIPE(P_NEWLINES) },
+};
+
 int pretokenize(PretokType type, const char *text, size_t len,
                 size_t *starts, size_t *lens, int max_frags) {
     if (!text || !starts || !lens || max_frags <= 0) return -1;
     if (len == 0) return 0;
     if (type == PRETOK_NONE) { starts[0] = 0; lens[0] = len; return 1; }
+
+    const Step *steps = P_DEFAULT;
+    int n_steps = (int)(sizeof(P_DEFAULT) / sizeof(P_DEFAULT[0]));
+    for (size_t i = 0; i < sizeof(PIPES) / sizeof(PIPES[0]); i++)
+        if (PIPES[i].type == type) { steps = PIPES[i].steps; n_steps = PIPES[i].n; }
 
     Cpts c;
     if (cpts_decode(&c, text, len) != 0) return -1;
@@ -297,21 +393,6 @@ int pretokenize(PretokType type, const char *text, size_t len,
     if (!pieces) { cpts_free(&c); return -1; }
     pieces[0] = c.n;
     int n = 1;
-
-    static const Step DEFAULT_STEPS[] = { STEP_PUNCT, STEP_GPT2, STEP_NUMRUN, STEP_DIG3 };
-    static const Step GPT2_STEPS[]    = { STEP_GPT2 };
-    static const Step LLAMA3_STEPS[]  = { STEP_LLAMA3 };
-    static const Step QWEN2_STEPS[]   = { STEP_QWEN2 };
-    static const Step SMOLLM_STEPS[]  = { STEP_NUM1, STEP_GPT2 };
-    const Step *steps = DEFAULT_STEPS;
-    int n_steps = 4;
-    switch (type) {
-    case PRETOK_GPT2:   steps = GPT2_STEPS;   n_steps = 1; break;
-    case PRETOK_LLAMA3: steps = LLAMA3_STEPS; n_steps = 1; break;
-    case PRETOK_QWEN2:  steps = QWEN2_STEPS;  n_steps = 1; break;
-    case PRETOK_SMOLLM: steps = SMOLLM_STEPS; n_steps = 2; break;
-    default: break;
-    }
     int rc = 0;
     for (int i = 0; i < n_steps && rc == 0; i++) rc = run_step(&c, steps[i], &pieces, &n);
 
@@ -330,27 +411,73 @@ int pretokenize(PretokType type, const char *text, size_t len,
     return out;
 }
 
-PretokType pretok_type_from_name(const char *pre) {
-    if (!pre || !*pre || strcmp(pre, "default") == 0) return PRETOK_DEFAULT;
-    static const char *const gpt2[]   = { "gpt-2", "gpt2", "olmo", "mpt", "jais", "trillion", "granite-docling", NULL };
-    static const char *const llama3[] = { "llama3", "llama-v3", "llama-bpe", "smaug-bpe", "falcon3",
-                                          "falcon-h1", "pixtral", "midm-2.0", "lfm2", NULL };
-    static const char *const qwen2[]  = { "qwen2", "stablelm2", "hunyuan", "deepseek-r1-qwen", NULL };
-    static const char *const smollm[] = { "smollm", "codeshell", "exaone", "minerva-7b", NULL };
-    for (int i = 0; gpt2[i]; i++)   if (strcmp(pre, gpt2[i]) == 0)   return PRETOK_GPT2;
-    for (int i = 0; llama3[i]; i++) if (strcmp(pre, llama3[i]) == 0) return PRETOK_LLAMA3;
-    for (int i = 0; qwen2[i]; i++)  if (strcmp(pre, qwen2[i]) == 0)  return PRETOK_QWEN2;
-    for (int i = 0; smollm[i]; i++) if (strcmp(pre, smollm[i]) == 0) return PRETOK_SMOLLM;
-    return PRETOK_DEFAULT;
+/* tokenizer.ggml.pre names (llama-vocab.cpp llama_vocab::impl::load) whose
+ * regex list one of the pipelines above reproduces, with llama.cpp's per-name
+ * options. */
+static const struct { const char *name; PretokType type; int flags; } NAMES[] = {
+    { "default", PRETOK_DEFAULT, 0 },
+    /* LLAMA3 (ignore_merges, add_bos) */
+    { "llama3", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
+    { "llama-v3", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
+    { "llama-bpe", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
+    { "falcon3", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
+    { "falcon-h1", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
+    { "midm-2.0", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
+    { "jina-v5-nano", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
+    { "lfm2", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
+    /* same regex as LLAMA3 (DBRX, SMAUG, CHATGLM4) */
+    { "dbrx", PRETOK_LLAMA3, 0 },
+    { "smaug-bpe", PRETOK_LLAMA3, 0 },
+    { "chatglm-bpe", PRETOK_LLAMA3, 0 },
+    { "glm4", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES },
+    { "glm5", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES },
+    /* llama.cpp's TEKKEN regex (case-aware letter runs, single digits) is
+     * not implemented; "pixtral" keeps its earlier LLAMA3 mapping, flagged. */
+    { "pixtral", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS | PRETOK_F_APPROX },
+    /* GPT2, MPT, OLMO, JAIS, TRILLION, GRANITE_DOCLING */
+    { "gpt-2", PRETOK_GPT2, 0 }, { "gpt2", PRETOK_GPT2, 0 }, { "phi-2", PRETOK_GPT2, 0 },
+    { "jina-es", PRETOK_GPT2, 0 }, { "jina-de", PRETOK_GPT2, 0 }, { "gigachat", PRETOK_GPT2, 0 },
+    { "jina-v2-es", PRETOK_GPT2, 0 }, { "jina-v2-de", PRETOK_GPT2, 0 }, { "a.x-4.0", PRETOK_GPT2, 0 },
+    { "mellum", PRETOK_GPT2, 0 }, { "modern-bert", PRETOK_GPT2, 0 }, { "jina-v1-en", PRETOK_GPT2, 0 },
+    { "jina-v2-code", PRETOK_GPT2, 0 }, { "roberta-bpe", PRETOK_GPT2, 0 }, { "exaone4", PRETOK_GPT2, 0 },
+    { "mpt", PRETOK_GPT2, 0 }, { "olmo", PRETOK_GPT2, 0 }, { "jais", PRETOK_GPT2, 0 },
+    { "trillion", PRETOK_GPT2, 0 }, { "granite-docling", PRETOK_GPT2, 0 },
+    /* QWEN2, STABLELM2, HUNYUAN, SOLAR_OPEN, GROK_2 */
+    { "qwen2", PRETOK_QWEN2, 0 }, { "deepseek-r1-qwen", PRETOK_QWEN2, 0 }, { "kormo", PRETOK_QWEN2, 0 },
+    { "f2llmv2", PRETOK_QWEN2, 0 }, { "megrez", PRETOK_QWEN2, 0 }, { "stablelm2", PRETOK_QWEN2, 0 },
+    { "hunyuan", PRETOK_QWEN2, 0 }, { "solar-open", PRETOK_QWEN2, 0 }, { "grok-2", PRETOK_QWEN2, 0 },
+    { "qwen35", PRETOK_QWEN35, 0 },
+    /* STARCODER, REFACT, COMMAND_R, SMOLLM, CODESHELL, EXAONE, MINERVA, MELLUM2 */
+    { "smollm", PRETOK_SMOLLM, 0 }, { "starcoder", PRETOK_SMOLLM, 0 }, { "refact", PRETOK_SMOLLM, 0 },
+    { "command-r", PRETOK_SMOLLM, 0 }, { "codeshell", PRETOK_SMOLLM, 0 }, { "exaone", PRETOK_SMOLLM, 0 },
+    { "minerva-7b", PRETOK_SMOLLM, 0 }, { "mellum2", PRETOK_SMOLLM, 0 },
+    { "falcon", PRETOK_FALCON, 0 },
+    { "deepseek-llm", PRETOK_DEEPSEEK_LLM, 0 },
+    { "deepseek-coder", PRETOK_DEEPSEEK_CODER, 0 },
+    /* SentencePiece-style BPE: newline split, spaces as U+2581, raw UTF-8 */
+    { "gemma4", PRETOK_NEWLINES, PRETOK_F_SPM_STYLE | PRETOK_F_GEMMA4 | PRETOK_F_ADD_BOS },
+    { "granite-embed-multi-311m", PRETOK_NEWLINES, PRETOK_F_SPM_STYLE | PRETOK_F_GEMMA4 | PRETOK_F_ADD_BOS },
+    { "sarvam-moe", PRETOK_NEWLINES, PRETOK_F_SPM_STYLE },
+    { "domyn-small", PRETOK_NEWLINES, PRETOK_F_SPM_STYLE },
+};
+
+PretokType pretok_lookup(const char *pre, int *flags) {
+    int f = 0;
+    PretokType t = PRETOK_DEFAULT;
+    if (pre && *pre) {
+        f = PRETOK_F_UNKNOWN;
+        for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++)
+            if (strcmp(pre, NAMES[i].name) == 0) { t = NAMES[i].type; f = NAMES[i].flags; break; }
+    }
+    if (flags) *flags = f;
+    return t;
 }
 
+PretokType pretok_type_from_name(const char *pre) { return pretok_lookup(pre, NULL); }
+
 const char *pretok_type_name(PretokType t) {
-    switch (t) {
-    case PRETOK_NONE:   return "none";
-    case PRETOK_GPT2:   return "gpt2";
-    case PRETOK_LLAMA3: return "llama3";
-    case PRETOK_QWEN2:  return "qwen2";
-    case PRETOK_SMOLLM: return "smollm";
-    default:            return "default";
-    }
+    if (t == PRETOK_NONE) return "none";
+    for (size_t i = 0; i < sizeof(PIPES) / sizeof(PIPES[0]); i++)
+        if (PIPES[i].type == t) return PIPES[i].name;
+    return "default";
 }

@@ -6,6 +6,16 @@
 
 #define TN_TOKENIZER_MAX_EOG 16
 
+/* Encoding algorithm, from GGUF tokenizer.ggml.model (llama.cpp's vocab types). */
+typedef enum {
+    TN_VOCAB_LEGACY = 0, /* .bin tokenizers: byte-level merges by score (zeroed struct) */
+    TN_VOCAB_SPM,        /* "llama": SentencePiece BPE by score, <0xHH> byte fallback */
+    TN_VOCAB_BPE,        /* "gpt2", "gemma4": pre-tokenizer + merges by rank */
+    TN_VOCAB_WPM         /* "bert": WordPiece, greedy longest match */
+} TnVocabType;
+
+struct TnTokTables;      /* lookup tables (tokenizer_index.c) */
+
 typedef struct {
     /* Core vocabulary (BPE) */
     char **vocab;              /* Array of token strings */
@@ -27,7 +37,7 @@ typedef struct {
      * Any token with type != 1 (NORMAL) is matched verbatim before BPE. */
     char **special_tokens;     /* malloc'd array of token strings (owned) */
     int   *special_token_ids;  /* corresponding token IDs */
-    unsigned char *special_is_control; /* 1 = GGUF CONTROL type (e.g. <|im_start|>), 0 = USER_DEFINED */
+    unsigned char *special_is_control; /* 1 = GGUF CONTROL or UNKNOWN type (<|im_start|>, <unk>), 0 = USER_DEFINED */
     int    n_special;          /* count */
 
     /* End-of-generation token IDs (tokenizer_collect_eog): the declared
@@ -39,6 +49,17 @@ typedef struct {
     /* BPE pre-tokenization (tokenizer/pretokenize.h PretokType), from GGUF
      * tokenizer.ggml.pre; 0 = none (SentencePiece, legacy .bin tokenizers). */
     int pretok_type;
+
+    /* Vocabulary type and its options, as llama.cpp's llama_vocab (2026-11-10). */
+    int vocab_type;            /* TnVocabType */
+    int add_space_prefix;      /* SPM: a space before text at the start or after a special token */
+    int byte_encode;           /* BPE: 1 = GPT-2 byte-to-unicode pieces, 0 = raw UTF-8 (gemma4) */
+    int escape_whitespace;     /* BPE: spaces become U+2581 before merging (gemma4) */
+    int ignore_merges;         /* BPE: a pre-token that is itself a vocab entry is emitted whole */
+    int wpm_lowercase;         /* WPM normalizer */
+    int wpm_strip_accents;
+    int unk_token_id;          /* -1 if none */
+    struct TnTokTables *tables; /* NULL for .bin tokenizers; owned, freed by tokenizer_free */
 } Tokenizer;
 
 /**

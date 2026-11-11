@@ -291,6 +291,47 @@
   128-only, refuses 64-layout tensors. Test: `tests/test_gguf_q2_0_layout.c`.
 - Prevention: a type id that more than one layout shares gets its layout detected and checked,
   never assumed.
+### 2026-11-10 — Tokenizer review: malformed UTF-8, late overflow, `<unk>` not special
+- Malformed UTF-8 (byte-level BPE, Gemma 4): the raw bytes of a pre-token went through the GPT-2
+  byte map. llama.cpp decodes each pre-token to code points first, so a malformed byte becomes
+  U+FFFD; davros gave `"\xff"` -> [] on SmolLM2 (llama.cpp [24211]) and differed on 2,362 of
+  3,000 fuzzed invalid-UTF-8 strings for SmolLM2, llama-bpe and gemma-4. Fix: `put_pretoken`
+  re-encodes through `tn_utf8_decode`. Prevention: fuzz invalid UTF-8 against llama.cpp, not
+  only valid text; a port follows the reference's data flow (decode, then map), not its output
+  on clean input.
+- Running out of `max_tokens` was noticed only after a whole fragment was encoded, and
+  SentencePiece's fragment is the whole text: 8 MiB with cap 4096 took 2.5-3.4 s and 450-740 MB
+  before returning -1 (master: 0.1-0.9 s). Fix: `encode_fragment` refuses a fragment whose
+  bytes that always produce a token, divided by `max_token_len`, exceed the room left; BPE and
+  WordPiece stop at the first overflowing word, except that a WordPiece word whose later
+  position can fail still finishes (it may shrink to `[UNK]`). Prevention: a function with an
+  output cap checks it inside its loops, and a test runs a large input against a small cap.
+- Token type UNKNOWN (2, `<unk>`) was not collected as a special token, so `<unk>` in trusted
+  text became 4 text tokens; llama.cpp parses it (all 712 llama-spm diffs on the reviewer's valid
+  UTF-8 fuzz). Fix: collect it, marked control so `tokenizer_neutralize_control` covers it.
+- `grow()` multiplied capacity by element size unchecked; now `tn_size_mul_overflow`.
+
+### 2026-11-10 — Every GGUF vocabulary was encoded as byte-level BPE by vocab score
+- What: `tokenizer_encode()` ran one algorithm for all GGUF tokenizers: GPT-2 byte-to-unicode
+  mapping, then repeatedly merge the adjacent pair whose concatenation has the best
+  `vocab_scores` entry (for BPE: `-rank` of the merge that produced it). SentencePiece
+  (`llama`), WordPiece (`bert`) and Gemma 4 (`gemma4`, SentencePiece-style BPE) vocabularies
+  got wrong ids for almost every string (llama.cpp's test vectors: llama-spm, phi-3, bert-bge
+  1/46, gemma-4 12/46), and decode left `▁` in the text. BPE itself was only close: merging by
+  the *result's* rank lets a pair merge that is not a listed merge but happens to spell a vocab
+  entry, and five pre-tokenizer names (`command-r`, `deepseek-*`, `starcoder`, `refact`) fell
+  back to `default` without a word (41/46). Hand-picked Unicode ranges for `\p{L}`/`\p{N}`/`\p{P}`
+  cost falcon, llama-bpe and qwen35 a string each.
+- Root cause: the GGUF loader (Phase 34.5) added vocab types by reading their arrays, not their
+  algorithms; only BPE tokens were ever compared with `llama-tokenize`.
+- Fix: per-type encoders ported from llama.cpp's `llama-vocab.cpp` (SPM score merges with
+  `<0xHH>` fallback and `add_space_prefix`; BPE by merge rank on (left, right) pairs; WordPiece
+  with BERT normalization), llama.cpp's Unicode tables (`tools/gen_unicode_tables.py`), the
+  missing pre-tokenizer pipelines, a warning for unknown pre-tokenizer and tokenizer names, and
+  U+2581 decode. All 15 llama.cpp test vocabularies now match on every string
+  (`tests/test_tokenizer_vocab.c`, `DAVROS_VOCAB_DIR`).
+- Prevention: a tokenizer type is supported when llama.cpp's test vectors for it pass in
+  `test_tokenizer_vocab`, not when it loads.
 
 ### 2026-11-09 — Destroying the xtc_app on its own thread while xtc_app_shutdown still read it
 - `app_thread_main` called `xtc_app_destroy` right after `xtc_app_run` returned. Shutdown is

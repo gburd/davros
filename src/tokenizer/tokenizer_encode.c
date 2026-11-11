@@ -1,6 +1,9 @@
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/pretokenize.h"
+#include "tokenizer/tokenizer_index.h"
+#include "tokenizer/unicode.h"
 #include "core/platform.h"
+#include "memory/aligned_alloc.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -297,6 +300,8 @@ static int tokenizer_lookup(const Tokenizer *t, const char *str) {
 /* Encode a plain (non-special-token) text segment using byte-level BPE. */
 static int tokenizer_encode_segment(Tokenizer *t, const char *text, size_t len,
                                     int *tokens, int max_tokens);
+static int tokenizer_encode_pretokenized(Tokenizer *t, const char *text, size_t len,
+                                         int *tokens, int max_tokens);
 
 /* Static fallback special tokens for legacy .bin tokenizers (no token_type array). */
 static const struct { const char *str; int slen; } FALLBACK_SPECIALS[] = {
@@ -318,12 +323,27 @@ enum { N_FALLBACK_SPECIALS = 10 };
  * Returns 0 if no match. */
 static size_t match_special_token(const Tokenizer *t,
                                    const char *text, size_t pos, size_t text_len,
-                                   int *out_id)
+                                   int *out_id, int *out_index)
 {
+    if (out_index) *out_index = -1;
     size_t best_len = 0;
     int    best_id  = -1;
 
-    if (t->n_special > 0) {
+    if (t->n_special > 0 && t->tables && t->tables->spec_idx) {
+        /* GGUF: specials bucketed by first byte, longest first */
+        const struct TnTokTables *tb = t->tables;
+        unsigned char b = (unsigned char)text[pos];
+        for (int k = tb->spec_start[b]; k < tb->spec_start[b + 1]; k++) {
+            int i = tb->spec_idx[k];
+            size_t slen = tb->spec_len[i];
+            if (pos + slen <= text_len && memcmp(text + pos, t->special_tokens[i], slen) == 0) {
+                if (out_id) *out_id = t->special_token_ids[i];
+                if (out_index) *out_index = i;
+                return slen;
+            }
+        }
+        return 0;
+    } else if (t->n_special > 0) {
         /* Dynamic list from GGUF token_type — covers all model-specific specials */
         for (int i = 0; i < t->n_special; i++) {
             size_t slen = strlen(t->special_tokens[i]);
@@ -420,10 +440,418 @@ char *tokenizer_neutralize_control(const Tokenizer *t, const char *text) {
     return out;
 }
 
+/* ── GGUF vocabularies: llama.cpp's encoders (2026-11-10) ────────────────
+ * One plain-text fragment (no special tokens in it) at a time, as
+ * llama.cpp's tokenize() after tokenizer_st_partition. */
+
+typedef struct {
+    int prev, next;        /* neighbours in the symbol chain, -1 = none */
+    size_t off, n;         /* byte range in the work text; n == 0 once merged away */
+    int id;                /* vocab id of the range, -1 if none (BPE) */
+} Sym;
+
+typedef struct {
+    float score;           /* SPM: vocab score of the merged text (higher first) */
+    int rank;              /* BPE: merge rank (lower first) */
+    int left, right;       /* symbol indices */
+    size_t size;           /* merged byte length, to spot stale entries */
+} Bigram;
+
+/* Binary heap of bigrams; better() is llama.cpp's comparator, so ties pop in
+ * the same order (leftmost first). */
+typedef struct { Bigram *a; size_t n, cap; int spm; } Heap;
+
+static int better(const Heap *h, const Bigram *x, const Bigram *y) {
+    if (h->spm) return x->score > y->score || (x->score == y->score && x->left < y->left);
+    return x->rank < y->rank || (x->rank == y->rank && x->left < y->left);
+}
+
+static int grow(void **p, size_t *cap, size_t need, size_t elem) {
+    if (need <= *cap) return 0;
+    size_t nc = *cap ? *cap : 64, bytes;
+    while (nc < need) nc = nc > (size_t)-1 / 2 ? need : nc * 2;
+    if (tn_size_mul_overflow(nc, elem, &bytes)) return -1;
+    void *np = realloc(*p, bytes);
+    if (!np) return -1;
+    *p = np;
+    *cap = nc;
+    return 0;
+}
+
+static int heap_push(Heap *h, Bigram b) {
+    if (grow((void **)&h->a, &h->cap, h->n + 1, sizeof(Bigram))) return -1;
+    size_t i = h->n++;
+    while (i > 0) {
+        size_t p = (i - 1) / 2;
+        if (!better(h, &b, &h->a[p])) break;
+        h->a[i] = h->a[p];
+        i = p;
+    }
+    h->a[i] = b;
+    return 0;
+}
+
+static Bigram heap_pop(Heap *h) {
+    Bigram top = h->a[0], last = h->a[--h->n];
+    size_t i = 0;
+    for (;;) {
+        size_t c = 2 * i + 1;
+        if (c >= h->n) break;
+        if (c + 1 < h->n && better(h, &h->a[c + 1], &h->a[c])) c++;
+        if (!better(h, &h->a[c], &last)) break;
+        h->a[i] = h->a[c];
+        i = c;
+    }
+    if (h->n) h->a[i] = last;
+    return top;
+}
+
+/* Per-fragment working memory, reused across the fragments of one call. */
+typedef struct {
+    Sym *sym;     size_t sym_cap;
+    Heap heap;
+    char *buf;    size_t buf_cap;    /* escaped / byte-mapped text */
+    size_t *st;   size_t st_cap;     /* pre-token starts */
+    size_t *ln;   size_t ln_cap;     /* pre-token lengths */
+    uint32_t *cp; size_t cp_cap;     /* WPM code points */
+} Work;
+
+static void work_free(Work *w) {
+    free(w->sym); free(w->heap.a); free(w->buf); free(w->st); free(w->ln); free(w->cp);
+}
+
+typedef struct { int *ids; int n, max, overflow; } Out;
+
+static void out_push(Out *o, int id) {
+    if (o->n < o->max) o->ids[o->n++] = id;
+    else o->overflow = 1;
+}
+
+/* Appends s[0..n) to w->buf at *len. */
+static int buf_put(Work *w, size_t *len, const char *s, size_t n) {
+    if (grow((void **)&w->buf, &w->buf_cap, *len + n + 1, 1)) return -1;
+    memcpy(w->buf + *len, s, n);
+    *len += n;
+    return 0;
+}
+
+/* Copies text into w->buf with ' ' -> U+2581, after an optional leading one. */
+static int escape_spaces(Work *w, const char *text, size_t len, int prefix, size_t *out_len) {
+    static const char SP[] = "\xE2\x96\x81";
+    size_t n = 0;
+    if (prefix && buf_put(w, &n, SP, 3)) return -1;
+    for (size_t i = 0; i < len; i++)
+        if (text[i] == ' ' ? buf_put(w, &n, SP, 3) : buf_put(w, &n, text + i, 1)) return -1;
+    *out_len = n;
+    return 0;
+}
+
+/* Splits text[0..len) into UTF-8 symbols, lengths from the lead byte only
+ * and clamped to the text (llama.cpp unicode_len_utf8). */
+static size_t split_symbols(Work *w, size_t len) {
+    size_t n = 0;
+    for (size_t off = 0; off < len;) {
+        size_t l = tn_utf8_len((unsigned char)w->buf[off]);
+        if (l > len - off) l = len - off;
+        w->sym[n].off = off;
+        w->sym[n].n = l;
+        w->sym[n].prev = (int)n - 1;
+        off += l;
+        w->sym[n].next = off == len ? -1 : (int)n + 1;
+        n++;
+    }
+    return n;
+}
+
+/* Emits a final symbol: its token, else one byte token per byte. */
+static void emit_symbol(const Tokenizer *t, const char *text, const Sym *sm, int id, Out *o) {
+    if (id >= 0) { out_push(o, id); return; }
+    for (size_t j = 0; j < sm->n; j++) {
+        int b = t->tables->byte_ids[(unsigned char)text[sm->off + j]];
+        if (b >= 0) out_push(o, b);
+    }
+}
+
+/* ── SentencePiece (llama.cpp llm_tokenizer_spm_session) ───────────────────
+ * Symbols are UTF-8 characters; the adjacent pair whose concatenation is the
+ * highest-scoring vocab entry merges first. A final symbol is either a vocab
+ * entry or an unmerged character, which falls back to <0xHH> byte tokens. */
+
+static int spm_add(const Tokenizer *t, Work *w, int l, int r) {
+    if (l < 0 || r < 0) return 0;
+    size_t sz = w->sym[l].n + w->sym[r].n;
+    int id = tn_token_lookup(t->tables, t, w->buf + w->sym[l].off, sz);
+    if (id < 0) return 0;
+    Bigram b = { t->vocab_scores[id], 0, l, r, sz };
+    return heap_push(&w->heap, b);
+}
+
+static int encode_spm(const Tokenizer *t, Work *w, const char *text, size_t len, int prefix, Out *o) {
+    size_t n;
+    if (escape_spaces(w, text, len, prefix, &n)) return -1;
+    if (n == 0) return 0;
+    if (grow((void **)&w->sym, &w->sym_cap, n, sizeof(Sym))) return -1;
+    size_t ns = split_symbols(w, n);
+    w->heap.n = 0;
+    w->heap.spm = 1;
+    for (size_t i = 1; i < ns; i++) if (spm_add(t, w, (int)i - 1, (int)i)) return -1;
+    while (w->heap.n > 0) {
+        Bigram b = heap_pop(&w->heap);
+        Sym *l = &w->sym[b.left], *r = &w->sym[b.right];
+        if (l->n == 0 || r->n == 0 || l->n + r->n != b.size) continue;   /* stale */
+        l->n += r->n;
+        r->n = 0;
+        l->next = r->next;
+        if (r->next >= 0) w->sym[r->next].prev = b.left;
+        if (spm_add(t, w, l->prev, b.left) || spm_add(t, w, b.left, l->next)) return -1;
+    }
+    for (int i = 0; i != -1; i = w->sym[i].next)
+        emit_symbol(t, w->buf, &w->sym[i], tn_token_lookup(t->tables, t, w->buf + w->sym[i].off, w->sym[i].n), o);
+    return 0;
+}
+
+/* ── BPE (llama.cpp llm_tokenizer_bpe_session) ─────────────────────────────
+ * Pre-tokenize, map each pre-token's bytes through GPT-2's byte-to-unicode
+ * table (byte_encode), then merge the adjacent pair with the lowest merge
+ * rank first. */
+
+static int bpe_add(const Tokenizer *t, Work *w, int l, int r) {
+    if (l < 0 || r < 0) return 0;
+    int res;
+    int rank = tn_merge_rank(t->tables, w->sym[l].id, w->sym[r].id, &res);
+    if (rank < 0) return 0;
+    Bigram b = { 0.0f, rank, l, r, w->sym[l].n + w->sym[r].n };
+    return heap_push(&w->heap, b);
+}
+
+static int all_newlines(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) if (s[i] != '\n') return 0;
+    return 1;
+}
+
+/* One pre-token, already in w->buf[0..n). */
+static int bpe_word(const Tokenizer *t, Work *w, size_t n, Out *o) {
+    const struct TnTokTables *tb = t->tables;
+    if (grow((void **)&w->sym, &w->sym_cap, n, sizeof(Sym))) return -1;
+    int whole = (t->ignore_merges || (tb->newline_whole && all_newlines(w->buf, n)))
+                ? tn_token_lookup(tb, t, w->buf, n) : -1;
+    if (whole >= 0) { out_push(o, whole); return 0; }
+    size_t ns = split_symbols(w, n);
+    for (size_t i = 0; i < ns; i++) w->sym[i].id = tn_token_lookup(tb, t, w->buf + w->sym[i].off, w->sym[i].n);
+    w->heap.n = 0;
+    w->heap.spm = 0;
+    for (size_t i = 1; i < ns; i++) if (bpe_add(t, w, (int)i - 1, (int)i)) return -1;
+    while (w->heap.n > 0) {
+        Bigram b = heap_pop(&w->heap);
+        Sym *l = &w->sym[b.left], *r = &w->sym[b.right];
+        if (l->n == 0 || r->n == 0 || l->n + r->n != b.size) continue;   /* stale */
+        int res;
+        tn_merge_rank(tb, l->id, r->id, &res);
+        l->n += r->n;
+        l->id = res;
+        r->n = 0;
+        l->next = r->next;
+        if (r->next >= 0) w->sym[r->next].prev = b.left;
+        if (bpe_add(t, w, l->prev, b.left) || bpe_add(t, w, b.left, l->next)) return -1;
+    }
+    for (int i = 0; i != -1; i = w->sym[i].next) emit_symbol(t, w->buf, &w->sym[i], w->sym[i].id, o);
+    return 0;
+}
+
+/* One pre-token into w->buf as llama.cpp's unicode_regex_split returns it:
+ * its code points re-encoded (a malformed byte becomes U+FFFD), then for
+ * byte-level BPE each byte through the GPT-2 table. */
+static int put_pretoken(const Tokenizer *t, Work *w, const char *p, size_t len, size_t *n) {
+    size_t k = 0;
+    for (size_t i = 0; i < len;) {
+        /* at most 8 bytes per character: 4 UTF-8 bytes, each mapped to 2
+         * (2026-11-10: 7 were reserved; "!" then emoji wrote past the end) */
+        if (grow((void **)&w->buf, &w->buf_cap, k + 8, 1)) return -1;
+        char u[4];
+        size_t adv = 1;
+        int ul = 1;
+        u[0] = p[i];
+        if ((unsigned char)p[i] >= 0x80) ul = tn_utf8_encode(tn_utf8_decode(p + i, len - i, &adv), u);
+        i += adv;
+        for (int j = 0; j < ul; j++) {
+            unsigned char c = (unsigned char)u[j];
+            if (!t->byte_encode) { w->buf[k++] = (char)c; continue; }
+            w->buf[k++] = (char)g_byte_unicode[c].u0;
+            if (g_byte_unicode[c].len == 2) w->buf[k++] = (char)g_byte_unicode[c].u1;
+        }
+    }
+    *n = k;
+    return 0;
+}
+
+static int encode_bpe(const Tokenizer *t, Work *w, const char *text, size_t len, Out *o) {
+    char *esc = NULL;
+    if (t->escape_whitespace) {   /* gemma4: escape first, split the escaped text */
+        size_t n;
+        if (escape_spaces(w, text, len, 0, &n)) return -1;
+        esc = (char *)malloc(n + 1);
+        if (!esc) return -1;
+        memcpy(esc, w->buf, n);
+        text = esc;
+        len = n;
+    }
+    int rc = -1;
+    if (grow((void **)&w->st, &w->st_cap, len + 1, sizeof(size_t)) ||
+        grow((void **)&w->ln, &w->ln_cap, len + 1, sizeof(size_t))) goto done;
+    int nf = pretokenize((PretokType)t->pretok_type, text, len, w->st, w->ln, (int)(len + 1));
+    if (nf < 0) goto done;
+    for (int f = 0; f < nf && !o->overflow; f++) {
+        size_t n;
+        if (put_pretoken(t, w, text + w->st[f], w->ln[f], &n)) goto done;
+        if (n > 0 && bpe_word(t, w, n, o)) goto done;
+    }
+    rc = 0;
+done:
+    free(esc);
+    return rc;
+}
+
+/* ── WordPiece (llama.cpp llm_tokenizer_wpm_session) ───────────────────── */
+
+static int wpm_chinese(uint32_t c) {
+    return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x20000 && c <= 0x2A6DF) ||
+           (c >= 0x2A700 && c <= 0x2B73F) || (c >= 0x2B740 && c <= 0x2B81F) ||
+           (c >= 0x2B920 && c <= 0x2CEAF) ||   /* 0x2B820 in Unicode; 0x2B920 in HF and llama.cpp */
+           (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x2F800 && c <= 0x2FA1F);
+}
+
+/* 1 if every character of s[0..n) is a token: then no greedy position in it
+ * can fail (a match of a well-formed vocab entry ends on a character
+ * boundary, so every position is one). */
+static int wpm_chars_are_tokens(const Tokenizer *t, const char *s, size_t n) {
+    for (size_t i = 0, l; i < n; i += l) {
+        l = tn_utf8_len((unsigned char)s[i]);
+        if (l > n - i || tn_token_lookup(t->tables, t, s + i, l) < 0) return 0;
+    }
+    return 1;
+}
+
+/* Greedy longest match of "▁" + word (w->buf[0..n)); [UNK] if any position fails. */
+static void wpm_word(const Tokenizer *t, Work *w, size_t n, Out *o) {
+    int start = o->n, overflow = o->overflow, checked = 0;
+    for (size_t i = 0; i < n;) {
+        /* Out of room: the word still shrinks to [UNK] if a later position
+         * fails. If none can, the overflow is final: stop. */
+        if (o->overflow && !checked) {
+            checked = 1;
+            if (wpm_chars_are_tokens(t, w->buf + i, n - i)) return;
+        }
+        size_t j = i + (size_t)t->max_token_len + 1 < n ? i + (size_t)t->max_token_len + 1 : n;
+        int id = -1;
+        for (; j > i; j--)
+            if ((id = tn_token_lookup(t->tables, t, w->buf + i, j - i)) >= 0) break;
+        if (id < 0) { o->n = start; o->overflow = overflow; break; }   /* discard the word, overflow included */
+        out_push(o, id);
+        i = j;
+    }
+    if (o->n == start && t->unk_token_id >= 0) out_push(o, t->unk_token_id);
+}
+
+static int encode_wpm(const Tokenizer *t, Work *w, const char *text, size_t len, Out *o) {
+    static const char SP[] = "\xE2\x96\x81";
+    size_t n = 0;
+    int in_word = 0;
+    for (size_t i = 0; i < len && !o->overflow;) {
+        size_t adv;
+        uint32_t c = tn_utf8_decode(text + i, len - i, &adv);
+        i += adv;
+        if (t->wpm_strip_accents) c = tn_uni_nfd_first(c);
+        unsigned fl = tn_uni_flags(c);
+        if (fl & TN_UNI_WHITESPACE) {
+            if (in_word) { wpm_word(t, w, n, o); in_word = 0; }
+            continue;
+        }
+        if (c == 0 || c == TN_UNI_REPLACEMENT || (fl & TN_UNI_CONTROL)) continue;
+        if (t->wpm_strip_accents && (fl & TN_UNI_MARK)) continue;
+        char u[4];
+        int ul = tn_utf8_encode(t->wpm_lowercase ? tn_uni_tolower(c) : c, u);
+        int alone = (fl & TN_UNI_PUNCT) || (c < 0x7F && (fl & TN_UNI_SYMBOL)) || wpm_chinese(c);
+        if (alone && in_word) { wpm_word(t, w, n, o); in_word = 0; }
+        if (!in_word) { n = 0; if (buf_put(w, &n, SP, 3)) return -1; in_word = 1; }
+        if (buf_put(w, &n, u, (size_t)ul)) return -1;
+        if (alone) { wpm_word(t, w, n, o); in_word = 0; }
+    }
+    if (in_word) wpm_word(t, w, n, o);
+    return 0;
+}
+
+/* 1 if the character s[0..n) of the BPE working text ends up in some
+ * token: it is one, or one of its bytes has a byte token (emit_symbol). */
+static int char_has_token(const Tokenizer *t, const char *s, size_t n) {
+    if (tn_token_lookup(t->tables, t, s, n) >= 0) return 1;
+    for (size_t i = 0; i < n; i++)
+        if (t->tables->byte_ids[(unsigned char)s[i]] >= 0) return 1;
+    return 0;
+}
+
+/* Count of input bytes that each end up in a token (llama.cpp drops a
+ * character with neither a token nor byte tokens: 0x04 in SmolLM2). A token
+ * covers at most max_token_len of them, so the fragment needs at least
+ * count / max_token_len tokens. Undercounting only weakens that bound, so
+ * WordPiece (drops whitespace, lowercases) and vocabularies with a merge
+ * whose result is no token count nothing. */
+static size_t kept_bytes(const Tokenizer *t, const char *text, size_t len) {
+    static const char SP[] = "\xE2\x96\x81", FFFD[] = "\xEF\xBF\xBD";
+    const struct TnTokTables *tb = t->tables;
+    if (t->vocab_type == TN_VOCAB_WPM || tb->merge_partial) return 0;
+    int spm = t->vocab_type == TN_VOCAB_SPM, bytelevel = !spm && t->byte_encode;
+    unsigned char keep[256];
+    for (int b = 0; b < 256; b++) {
+        char c = (char)b, m[2] = { (char)g_byte_unicode[b].u0, (char)g_byte_unicode[b].u1 };
+        if (bytelevel) keep[b] = (unsigned char)char_has_token(t, m, (size_t)g_byte_unicode[b].len);
+        else if (spm) keep[b] = tb->byte_ids[b] >= 0;   /* a symbol may span a malformed lead and this byte */
+        else keep[b] = tb->byte_ids[b] >= 0 || (b < 0x80 && tn_token_lookup(tb, t, &c, 1) >= 0);
+    }
+    if (spm) keep[' '] = keep[0xE2] | keep[0x96] | keep[0x81];   /* U+2581 */
+    else if (t->escape_whitespace) keep[' '] = (unsigned char)char_has_token(t, SP, 3);
+    if (!spm) {   /* BPE: a malformed byte becomes U+FFFD; C0, C1, F5-FF always are */
+        int fffd = keep[0xEF] | keep[0xBF] | keep[0xBD] | (!bytelevel && tn_token_lookup(tb, t, FFFD, 3) >= 0);
+        for (int b = 0x80; b < 0x100; b++)
+            keep[b] = (unsigned char)(fffd && (keep[b] || b == 0xC0 || b == 0xC1 || b >= 0xF5));
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < len; i++) k += keep[(unsigned char)text[i]];
+    return k;
+}
+
+/* One fragment of plain text; *prev_special tracks llama.cpp's
+ * is_prev_special (SentencePiece adds its space prefix after a special). */
+static int encode_fragment(Tokenizer *t, Work *w, const char *text, size_t len, int *prev_special, Out *o) {
+    int rc;
+    if (!t->tables) {
+        int k = tokenizer_encode_pretokenized(t, text, len, o->ids + o->n, o->max - o->n);
+        if (k < 0) return -1;
+        o->n += k;
+        return 0;
+    }
+    /* Refuse a fragment whose tokens cannot fit before encoding it:
+     * SentencePiece encodes the whole text as one fragment, and its work
+     * memory grows with the text, not with max_tokens. */
+    size_t room = (size_t)(o->max - o->n), mt = t->max_token_len > 0 ? (size_t)t->max_token_len : 1;
+    if (len / mt > room && kept_bytes(t, text, len) / mt > room) {
+        o->overflow = 1;
+        return -1;
+    }
+    switch (t->vocab_type) {
+    case TN_VOCAB_SPM: rc = encode_spm(t, w, text, len, t->add_space_prefix && *prev_special, o); break;
+    case TN_VOCAB_WPM: rc = encode_wpm(t, w, text, len, o); break;
+    default:           rc = encode_bpe(t, w, text, len, o); break;
+    }
+    *prev_special = 0;
+    return (rc < 0 || o->overflow) ? -1 : 0;
+}
+
 /* Pre-tokenize (GGUF tokenizer.ggml.pre — see tokenizer/pretokenize.h), then
  * run BPE inside each fragment, as llama.cpp does. 2026-10-18: segments used
  * to be merged whole, so BPE crossed word/digit/punctuation boundaries the
- * model never saw ("?\n\n" as one token instead of "?", "\n", "\n"). */
+ * model never saw ("?\n\n" as one token instead of "?", "\n", "\n").
+ * Legacy .bin tokenizers only since 2026-11-10 (GGUF vocabularies use the
+ * encoders above). */
 static int tokenizer_encode_pretokenized(Tokenizer *t, const char *text, size_t len,
                                          int *tokens, int max_tokens) {
     if (t->pretok_type == PRETOK_NONE)
@@ -443,6 +871,8 @@ static int tokenizer_encode_pretokenized(Tokenizer *t, const char *text, size_t 
     return nf < 0 ? -1 : n;
 }
 
+static int is_ascii_space(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+
 int tokenizer_encode(Tokenizer *t, const char *text, size_t prompt_len, int *tokens, int max_tokens) {
     if (!text || !tokens || max_tokens <= 0) return -1;
     if (!t || !t->vocab) return -1;
@@ -453,27 +883,32 @@ int tokenizer_encode(Tokenizer *t, const char *text, size_t prompt_len, int *tok
      * strings arrive here as placeholders that can only become plain text.
      * Text reaching here unneutralised is trusted (chat template, operator
      * prompt); an unknown "<|...|>" in it is ordinary text. */
-    int n_tokens = 0;
+    Work w;
+    memset(&w, 0, sizeof(w));
+    Out o = { tokens, 0, max_tokens, 0 };
+    int prev_special = 1;   /* the text start counts as after a special (llama.cpp) */
+    int rc = 0;
     size_t pos = 0;
-    while (pos < prompt_len) {
+    while (pos < prompt_len && rc == 0) {
         /* A neutralised control token: its characters, as plain text. */
         int ph = placeholder_at(t, text, pos, prompt_len);
         if (ph >= 0) {
             const char *lit = special_literal(t, ph);
-            int n = tokenizer_encode_pretokenized(t, lit, strlen(lit),
-                                                  tokens + n_tokens, max_tokens - n_tokens);
-            if (n < 0) return -1;
-            n_tokens += n;
+            rc = encode_fragment(t, &w, lit, strlen(lit), &prev_special, &o);
             pos += 4;
             continue;
         }
         /* Try to match a special token at current position */
-        int sp_id = -1;
-        size_t sp_len = match_special_token(t, text, pos, prompt_len, &sp_id);
+        int sp_id = -1, sp_i = -1;
+        size_t sp_len = match_special_token(t, text, pos, prompt_len, &sp_id, &sp_i);
         if (sp_len > 0 && sp_id >= 0) {
-            if (n_tokens >= max_tokens) return -1;
-            tokens[n_tokens++] = sp_id;
+            out_push(&o, sp_id);
+            if (o.overflow) rc = -1;
             pos += sp_len;
+            prev_special = 1;
+            /* RSTRIP specials (phi-3) swallow the whitespace after them */
+            if (sp_i >= 0 && t->tables && t->tables->spec_rstrip && t->tables->spec_rstrip[sp_i])
+                while (pos < prompt_len && is_ascii_space(text[pos])) pos++;
             continue;
         }
         /* Accumulate plain text until the next special token boundary */
@@ -481,17 +916,14 @@ int tokenizer_encode(Tokenizer *t, const char *text, size_t prompt_len, int *tok
         while (pos < prompt_len) {
             int dummy;
             if (placeholder_at(t, text, pos, prompt_len) >= 0) break;
-            if (match_special_token(t, text, pos, prompt_len, &dummy) > 0) break;
+            if (match_special_token(t, text, pos, prompt_len, &dummy, NULL) > 0) break;
             pos++;
         }
-        if (pos > seg_start) {
-            int n = tokenizer_encode_pretokenized(t, text + seg_start, pos - seg_start,
-                                                  tokens + n_tokens, max_tokens - n_tokens);
-            if (n < 0) return -1;
-            n_tokens += n;
-        }
+        if (pos > seg_start)
+            rc = encode_fragment(t, &w, text + seg_start, pos - seg_start, &prev_special, &o);
     }
-    return n_tokens;
+    work_free(&w);
+    return rc < 0 ? -1 : o.n;
 }
 
 /* Byte-level BPE encoder for a plain text segment (no special tokens). */

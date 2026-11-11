@@ -48,7 +48,9 @@ reference.
    (head size ≠ dim/heads), detect Q2_0 group-64 vs group-128 from tensor sizes instead of
    assuming PrismML's layout, fix the MoE dequant fallback that reads IQ bytes as floats, use
    the Q8_0/Q5 integer kernels in the generic loader. (models §5 step 0a)
-2. Tokenizers: SentencePiece and WordPiece paths, unknown pre-tokenizer names; llama.cpp's vocab
+2. (**done 2026-11-10**: all 15 llama.cpp test vocabularies encode its 46 strings exactly, 5-30x
+   faster; `tests/test_tokenizer_vocab.c`)
+   Tokenizers: SentencePiece and WordPiece paths, unknown pre-tokenizer names; llama.cpp's vocab
    tests as unit tests. Llama-2/Mistral/Gemma/Phi-3/BERT match llama.cpp on 1 of 46 strings
    today. (models §1.6, step 0b)
 3. (**done 2026-11-10**: 72 of 72 templates Jinja2 itself renders are byte-identical; the
@@ -72,9 +74,7 @@ reference.
    request id instead of the clock, and report the seed used (`X-Davros-Seed`).
    Prerequisite for simulation testing. (scope §6 1.7; S)
 
-Status 2026-11-10: items 1, 4, 6, 7 merged. Item 2 (branch `s1-tokenizer`: all 15 llama.cpp
-test vocabularies encode exactly, 5-30x faster) is in review fixes (invalid UTF-8 handling,
-early overflow exit). Item 3 merged (render limits `aeaf20a`, Jinja2 behaviour and the
+Status 2026-11-10: items 1-4, 6, 7 merged. Item 3 merged (render limits `aeaf20a`, Jinja2 behaviour and the
 corpus test next to it). Item 5 not started.
 
 ### Stage 2 — libxtc in the server (design P0–P3)

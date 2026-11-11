@@ -9,27 +9,44 @@
  * "?\n\n" as one token where llama.cpp — and the model's training data —
  * have "?", "\n", "\n"), shifting outputs away from the reference engine.
  *
- * The GPT-2 / Llama-3 / Qwen2 patterns are ports of llama.cpp's hand-written
- * splitters (unicode.cpp unicode_regex_split_custom_*); the extra patterns of
- * the "default" and "smollm" pipelines are simple character-class splits.
- * Character classes (letter / number / whitespace / punctuation) cover ASCII
- * exactly and the common Unicode blocks by range; other code points count as
- * letters, which matches their category for the scripts LLM vocabularies use.
+ * The GPT-2 / Llama-3 / Qwen2 / Qwen3.5 / newline splitters are ports of
+ * llama.cpp's hand-written ones (unicode.cpp unicode_regex_split_custom_*);
+ * the other patterns of each pipeline (digits, punctuation runs, DeepSeek's
+ * explicit ranges) are matched the way llama.cpp's std::regex fallback
+ * matches them. Character classes come from the same Unicode tables as
+ * llama.cpp (tokenizer/unicode.h).
  */
 
 #include <stddef.h>
 
 typedef enum {
-    PRETOK_NONE = 0,  /* no split (SentencePiece models, legacy .bin tokenizers) */
-    PRETOK_DEFAULT,   /* GGUF without tokenizer.ggml.pre (llama.cpp "default") */
-    PRETOK_GPT2,      /* "gpt2", "olmo", "mpt", ... */
-    PRETOK_LLAMA3,    /* "llama3", "llama-bpe", "smaug-bpe", "falcon3", ... */
-    PRETOK_QWEN2,     /* "qwen2", "stablelm2", "hunyuan" */
-    PRETOK_SMOLLM     /* "smollm", "codeshell", "exaone", "minerva" */
+    PRETOK_NONE = 0,       /* no split (SentencePiece models, legacy .bin tokenizers) */
+    PRETOK_DEFAULT,        /* GGUF without tokenizer.ggml.pre (llama.cpp "default") */
+    PRETOK_GPT2,           /* "gpt2", "olmo", "mpt", ... */
+    PRETOK_LLAMA3,         /* "llama3", "llama-bpe", "smaug-bpe", "falcon3", ... */
+    PRETOK_QWEN2,          /* "qwen2", "stablelm2", "hunyuan" */
+    PRETOK_SMOLLM,         /* "smollm", "starcoder", "refact", "command-r", ... */
+    PRETOK_QWEN35,         /* "qwen35": Qwen2 with combining marks in letter runs */
+    PRETOK_FALCON,         /* "falcon" */
+    PRETOK_DEEPSEEK_LLM,   /* "deepseek-llm" */
+    PRETOK_DEEPSEEK_CODER, /* "deepseek-coder" */
+    PRETOK_NEWLINES        /* "gemma4", "sarvam-moe": [^\n]+|[\n]+ only */
 } PretokType;
 
-/* tokenizer.ggml.pre value (NULL = key absent) -> type. Unknown names map to
- * DEFAULT, as llama.cpp would refuse/warn; the caller may log it. */
+/* Per-name options llama.cpp sets alongside the pre-tokenizer type. */
+enum {
+    PRETOK_F_IGNORE_MERGES = 1, /* a pre-token that is a vocab entry is emitted whole */
+    PRETOK_F_ADD_BOS       = 2, /* default add_bos_token when the GGUF has none */
+    PRETOK_F_SPM_STYLE     = 4, /* spaces -> U+2581, raw UTF-8 pieces, <0xHH> bytes */
+    PRETOK_F_UNKNOWN       = 8, /* name not known to davros: DEFAULT used */
+    PRETOK_F_APPROX        = 16,/* known name, pipeline only approximated */
+    PRETOK_F_GEMMA4        = 32 /* llama.cpp GEMMA4 quirks: newline runs whole, BOS forced on */
+};
+
+/* tokenizer.ggml.pre value (NULL or "" = key absent) -> type and PRETOK_F_*
+ * options (flags may be NULL). Unknown names give DEFAULT with
+ * PRETOK_F_UNKNOWN set; the caller logs it. */
+PretokType pretok_lookup(const char *pre, int *flags);
 PretokType pretok_type_from_name(const char *pre);
 const char *pretok_type_name(PretokType t);
 

@@ -267,6 +267,8 @@ set(TOKENIZER_SOURCES
     src/tokenizer/pretokenize.c
     src/tokenizer/tokenizer_decode.c
     src/tokenizer/tokenizer_gguf.c
+    src/tokenizer/tokenizer_index.c
+    src/tokenizer/unicode.c
 )
 
 set(TRANSFORMER_SOURCES

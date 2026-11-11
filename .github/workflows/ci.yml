@@ -156,6 +156,11 @@ jobs:
           make build/tests/test_prompt_injection CC=gcc
           DAVROS_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_prompt_injection
 
+      - name: Tokenizer vs llama.cpp on the CI model (SmolLM2 vectors)
+        run: |
+          make build/tests/test_tokenizer_vocab CC=gcc
+          DAVROS_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_tokenizer_vocab
+
       - name: Engine proc (batched text == sequential, queue, cancel)
         run: |
           make build/tests/test_engine CC=gcc

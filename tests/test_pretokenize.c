@@ -69,6 +69,21 @@ static void test_utf8(void) {
     TEST_ASSERT(n > 0 && total == 3, "fragments cover malformed UTF-8 exactly");
 }
 
+/* Pipelines added 2026-11-10 (llama-vocab.cpp regex lists); each split was
+ * checked against llama-tokenize on the matching ggml-vocab file. */
+static void test_more_pipelines(void) {
+    EXPECT(PRETOK_SMOLLM, "x 12 y", "x| |1|2| y");          /* starcoder, refact, command-r */
+    EXPECT(PRETOK_FALCON, "a`b 1234", "a|`|b| |123|4");      /* backquote is a punctuation run; then [0-9]{3} */
+    EXPECT(PRETOK_FALCON, "x 123456", "x| |123|456");
+    EXPECT(PRETOK_QWEN35, "e\xCC\x81x 12", "e\xCC\x81x| |1|2"); /* combining mark joins the letters */
+    EXPECT(PRETOK_QWEN2, "e\xCC\x81x", "e|\xCC\x81x");         /* the mark is the optional lead of "x" */
+    EXPECT(PRETOK_NEWLINES, "a b\n\nc", "a b|\n\n|c");
+    EXPECT(PRETOK_DEEPSEEK_LLM, "Hi there\n12", "Hi| there|\n|12");
+    EXPECT(PRETOK_DEEPSEEK_LLM, "a  ", "a|  ");               /* \s+$ */
+    EXPECT(PRETOK_DEEPSEEK_CODER, "if (x) 12", "if| (|x|)| |1|2");
+    EXPECT(PRETOK_DEEPSEEK_CODER, "\xE4\xB8\xAD\xE6\x96\x87" "ab", "\xE4\xB8\xAD\xE6\x96\x87|ab");
+}
+
 static void test_api(void) {
     TEST_ASSERT_EQ(pretok_type_from_name(NULL), PRETOK_DEFAULT, "absent key -> default");
     TEST_ASSERT_EQ(pretok_type_from_name("smollm"), PRETOK_SMOLLM, "smollm");
@@ -76,6 +91,14 @@ static void test_api(void) {
     TEST_ASSERT_EQ(pretok_type_from_name("llama-bpe"), PRETOK_LLAMA3, "llama-bpe");
     TEST_ASSERT_EQ(pretok_type_from_name("olmo"), PRETOK_GPT2, "olmo");
     TEST_ASSERT_EQ(pretok_type_from_name("brand-new"), PRETOK_DEFAULT, "unknown -> default");
+    int fl = 0;
+    TEST_ASSERT(pretok_lookup("brand-new", &fl) == PRETOK_DEFAULT && (fl & PRETOK_F_UNKNOWN), "unknown is flagged");
+    TEST_ASSERT(pretok_lookup("command-r", &fl) == PRETOK_SMOLLM && fl == 0, "command-r");
+    TEST_ASSERT(pretok_lookup("deepseek-coder", &fl) == PRETOK_DEEPSEEK_CODER, "deepseek-coder");
+    TEST_ASSERT(pretok_lookup("llama-bpe", &fl) == PRETOK_LLAMA3 &&
+                (fl & PRETOK_F_IGNORE_MERGES) && (fl & PRETOK_F_ADD_BOS), "llama-bpe options");
+    TEST_ASSERT(pretok_lookup("gemma4", &fl) == PRETOK_NEWLINES && (fl & PRETOK_F_SPM_STYLE), "gemma4");
+    TEST_ASSERT(pretok_lookup(NULL, &fl) == PRETOK_DEFAULT && fl == 0, "absent key: default, no warning");
     size_t st[2], ln[2];
     TEST_ASSERT_EQ(pretokenize(PRETOK_GPT2, "a b c d", 7, st, ln, 2), -1, "too few slots -> -1");
     TEST_ASSERT_EQ(pretokenize(PRETOK_NONE, "a b", 3, st, ln, 2), 1, "none = one fragment");
@@ -88,6 +111,7 @@ int main(void) {
     RUN_TEST(test_llama3);
     RUN_TEST(test_qwen2_smollm_default);
     RUN_TEST(test_utf8);
+    RUN_TEST(test_more_pipelines);
     RUN_TEST(test_api);
     TEST_SUMMARY();
 }
