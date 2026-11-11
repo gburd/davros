@@ -305,6 +305,13 @@ static void test_bpe_malformed_utf8(void) {
     EXPECT_IDS(&t, "a\xC3", M_A, M_FFFD);           /* truncated sequence */
     EXPECT_IDS(&t, "\xE2\x96", M_FFFD, M_FFFD);     /* one U+FFFD per bad byte */
     EXPECT_IDS(&t, "\xC0\xAF" "a", M_FFFD, M_FFFD, M_A);   /* overlong */
+    /* 4-byte characters map to 8 bytes; after an odd prefix the last one
+     * ended one byte past the work buffer (ASan catches it here) */
+    char s[1 + 4 * 40 + 1] = "!";
+    for (int i = 0; i < 40; i++) memcpy(s + 1 + 4 * i, "\xF0\x9F\xA7\xBF", 4);
+    s[sizeof s - 1] = '\0';
+    int ids[256];
+    TEST_ASSERT(tokenizer_encode(&t, s, strlen(s), ids, 256) >= 0, "odd prefix + 4-byte characters");
     tokenizer_free(&t);
 }
 

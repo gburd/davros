@@ -664,8 +664,9 @@ static int bpe_word(const Tokenizer *t, Work *w, size_t n, Out *o) {
 static int put_pretoken(const Tokenizer *t, Work *w, const char *p, size_t len, size_t *n) {
     size_t k = 0;
     for (size_t i = 0; i < len;) {
-        /* at most 6 bytes per character: U+FFFD's 3 bytes, each mapped to 2 */
-        if (grow((void **)&w->buf, &w->buf_cap, k + 7, 1)) return -1;
+        /* at most 8 bytes per character: 4 UTF-8 bytes, each mapped to 2
+         * (2026-11-10: 7 were reserved; "!" then emoji wrote past the end) */
+        if (grow((void **)&w->buf, &w->buf_cap, k + 8, 1)) return -1;
         char u[4];
         size_t adv = 1;
         int ul = 1;
