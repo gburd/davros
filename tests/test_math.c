@@ -7,6 +7,9 @@
 #include "memory/aligned_alloc.h"
 #include "core/platform.h"
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
 
 /* ---- Ternary MatMul ---- */
 
@@ -167,6 +170,103 @@ static void test_rope_position_zero(void) {
 
 /* ---- Main ---- */
 
+
+/* Reference: the per-head RoPE before 2026-11-11 (angles recomputed for
+ * every head), verbatim. apply_rope_ex now computes the angles once per
+ * token; the results must be the same bits. */
+static float ref_ramp(float low, float high, int i0) {
+    float y = ((float)(i0 / 2) - low) / (high - low > 0.001f ? high - low : 0.001f);
+    if (y < 0.0f) y = 0.0f;
+    if (y > 1.0f) y = 1.0f;
+    return 1.0f - y;
+}
+
+/* Apply NORMAL-type RoPE with full YaRN blending to a single vector `v` of size d.
+ * freq must have d/2 entries. pos is the token position. */
+static void ref_head(float *v, const float *freq, int d, int pos,
+                                  float freq_scale, float ext_factor, float attn_factor,
+                                  const float corr[2]) {
+    int half = d / 2;
+    for (int i = 0; i < half; i++) {
+        float theta_extrap = (float)pos * freq[i];
+        float theta_interp = freq_scale * theta_extrap;
+
+        float theta;
+        float mscale = attn_factor;
+        if (ext_factor != 0.0f) {
+            float ramp = ref_ramp(corr[0], corr[1], 2 * i) * ext_factor;
+            theta  = theta_interp * (1.0f - ramp) + theta_extrap * ramp;
+            mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+        } else {
+            theta = theta_interp;
+        }
+
+        float c = cosf(theta) * mscale;
+        float s = sinf(theta) * mscale;
+        float v0 = v[2 * i];
+        float v1 = v[2 * i + 1];
+        v[2 * i]     = v0 * c - v1 * s;
+        v[2 * i + 1] = v0 * s + v1 * c;
+    }
+}
+
+/* NEOX ("rotate half") variant of ref_head: dimension i pairs with
+ * i + d/2. Same frequencies and YaRN blending; only the pairing differs. */
+static void ref_head_neox(float *v, const float *freq, int d, int pos,
+                                       float freq_scale, float ext_factor, float attn_factor,
+                                       const float corr[2]) {
+    int half = d / 2;
+    for (int i = 0; i < half; i++) {
+        float theta_extrap = (float)pos * freq[i];
+        float theta_interp = freq_scale * theta_extrap;
+        float theta;
+        float mscale = attn_factor;
+        if (ext_factor != 0.0f) {
+            float ramp = ref_ramp(corr[0], corr[1], 2 * i) * ext_factor;
+            theta  = theta_interp * (1.0f - ramp) + theta_extrap * ramp;
+            mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+        } else {
+            theta = theta_interp;
+        }
+        float c = cosf(theta) * mscale;
+        float s = sinf(theta) * mscale;
+        float v0 = v[i];
+        float v1 = v[i + half];
+        v[i]        = v0 * c - v1 * s;
+        v[i + half] = v0 * s + v1 * c;
+    }
+}
+
+
+static void test_rope_matches_per_head(void) {
+    static const int dims[] = { 64, 128, 6, 1024 };   /* 1024: more than one angle pass */
+    static const float exts[] = { 0.0f, 1.0f };
+    int bad = 0;
+    for (size_t di = 0; di < sizeof dims / sizeof *dims; di++)
+    for (size_t ei = 0; ei < 2; ei++)
+    for (int layout = 0; layout < 2; layout++)
+    for (int pos = 0; pos < 3000; pos += 977) {
+        int hd = dims[di], nh = 5, nkv = 3;
+        float freq[512], corr[2] = { 3.0f, (float)(hd / 2 - 4) };
+        rope_precompute_freqs(freq, hd, 10000.0f);
+        float *q = (float *)malloc(sizeof(float) * (size_t)(nh * hd)), *k = (float *)malloc(sizeof(float) * (size_t)(nkv * hd));
+        float *qr = (float *)malloc(sizeof(float) * (size_t)(nh * hd)), *kr = (float *)malloc(sizeof(float) * (size_t)(nkv * hd));
+        for (int i = 0; i < nh * hd; i++) q[i] = qr[i] = sinf((float)i * 0.37f) * 2.0f;
+        for (int i = 0; i < nkv * hd; i++) k[i] = kr[i] = cosf((float)i * 0.29f) * 1.5f;
+        float fs = exts[ei] != 0.0f ? 0.25f : 1.0f, af = exts[ei] != 0.0f ? 1.1f : 1.0f;
+        apply_rope_ex(q, k, freq, hd, pos, nh, nkv, fs, exts[ei], af, corr, layout);
+        for (int h = 0; h < nh; h++)
+            (layout ? ref_head_neox : ref_head)(qr + h * hd, freq, hd, pos, fs, exts[ei], af, corr);
+        for (int h = 0; h < nkv; h++)
+            (layout ? ref_head_neox : ref_head)(kr + h * hd, freq, hd, pos, fs, exts[ei], af, corr);
+        if (memcmp(q, qr, sizeof(float) * (size_t)(nh * hd)) || memcmp(k, kr, sizeof(float) * (size_t)(nkv * hd))) {
+            if (bad++ < 3) printf("    RoPE differs: head_dim %d ext %g layout %d pos %d\n", hd, exts[ei], layout, pos);
+        }
+        free(q); free(k); free(qr); free(kr);
+    }
+    TEST_ASSERT(bad == 0, "apply_rope_ex == per-head reference, bit for bit (NORM/NEOX, YaRN, wide heads)");
+}
+
 int main(void) {
     RUN_TEST(test_ternary_matmul_basic);
     RUN_TEST(test_ternary_matmul_scale);
@@ -179,6 +279,7 @@ int main(void) {
     RUN_TEST(test_vec_dot);
     RUN_TEST(test_aligned_alloc);
     RUN_TEST(test_rope_position_zero);
+    RUN_TEST(test_rope_matches_per_head);
 
     TEST_SUMMARY();
 }

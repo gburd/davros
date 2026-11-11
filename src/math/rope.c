@@ -18,13 +18,17 @@ static float rope_yarn_ramp_r(float low, float high, int i0) {
     return 1.0f - y;
 }
 
-/* Apply NORMAL-type RoPE with full YaRN blending to a single vector `v` of size d.
- * freq must have d/2 entries. pos is the token position. */
-static void rope_apply_head_yarn(float *v, const float *freq, int d, int pos,
-                                  float freq_scale, float ext_factor, float attn_factor,
-                                  const float corr[2]) {
-    int half = d / 2;
-    for (int i = 0; i < half; i++) {
+/* cos and sin (amplitude-scaled) of rotation angles i0..i0+n-1 at pos,
+ * into cs[2*j], cs[2*j+1] for angle i0+j. Every head of a token rotates by
+ * the same angles, so they are computed once per token: the per-head
+ * cosf/sinf calls were 8% of a batched decode step (2026-11-11). Same float
+ * operations in the same order as the per-head code, so results are
+ * bit-identical. */
+static void rope_angles(float *cs, const float *freq, int i0, int n, int pos,
+                        float freq_scale, float ext_factor, float attn_factor,
+                        const float corr[2]) {
+    for (int j = 0; j < n; j++) {
+        int i = i0 + j;
         float theta_extrap = (float)pos * freq[i];
         float theta_interp = freq_scale * theta_extrap;
 
@@ -37,58 +41,43 @@ static void rope_apply_head_yarn(float *v, const float *freq, int d, int pos,
         } else {
             theta = theta_interp;
         }
-
-        float c = cosf(theta) * mscale;
-        float s = sinf(theta) * mscale;
-        float v0 = v[2 * i];
-        float v1 = v[2 * i + 1];
-        v[2 * i]     = v0 * c - v1 * s;
-        v[2 * i + 1] = v0 * s + v1 * c;
+        cs[2 * j]     = cosf(theta) * mscale;
+        cs[2 * j + 1] = sinf(theta) * mscale;
     }
 }
 
-/* NEOX ("rotate half") variant of rope_apply_head_yarn: dimension i pairs with
- * i + d/2. Same frequencies and YaRN blending; only the pairing differs. */
-static void rope_apply_head_yarn_neox(float *v, const float *freq, int d, int pos,
-                                       float freq_scale, float ext_factor, float attn_factor,
-                                       const float corr[2]) {
-    int half = d / 2;
-    for (int i = 0; i < half; i++) {
-        float theta_extrap = (float)pos * freq[i];
-        float theta_interp = freq_scale * theta_extrap;
-        float theta;
-        float mscale = attn_factor;
-        if (ext_factor != 0.0f) {
-            float ramp = rope_yarn_ramp_r(corr[0], corr[1], 2 * i) * ext_factor;
-            theta  = theta_interp * (1.0f - ramp) + theta_extrap * ramp;
-            mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
-        } else {
-            theta = theta_interp;
-        }
-        float c = cosf(theta) * mscale;
-        float s = sinf(theta) * mscale;
-        float v0 = v[i];
-        float v1 = v[i + half];
-        v[i]        = v0 * c - v1 * s;
-        v[i + half] = v0 * s + v1 * c;
+/* Rotate pairs i0..i0+n-1 of one head of width d. NORM pairs (v[2i], v[2i+1]);
+ * NEOX ("rotate half") pairs (v[i], v[i+d/2]). */
+static void rope_rotate(float *v, const float *cs, int i0, int n, int d, int layout) {
+    int neox = layout == ROPE_LAYOUT_NEOX, half = d / 2;
+    for (int j = 0; j < n; j++) {
+        int i = i0 + j;
+        float c = cs[2 * j], s = cs[2 * j + 1];
+        float *p0 = neox ? v + i : v + 2 * i;
+        float *p1 = neox ? v + i + half : v + 2 * i + 1;
+        float v0 = *p0, v1 = *p1;
+        *p0 = v0 * c - v1 * s;
+        *p1 = v0 * s + v1 * c;
     }
 }
+
+/* Angles per pass; heads wider than 2 * ROPE_CHUNK take more than one pass. */
+#define ROPE_CHUNK 256
 
 void apply_rope_ex(float *q, float *k, const float *freq,
                    int head_dim, int pos, int n_heads, int n_kv_heads,
                    float freq_scale, float ext_factor, float attn_factor,
                    const float corr[2], int layout) {
-    if (layout != ROPE_LAYOUT_NEOX) {
-        apply_rope(q, k, freq, head_dim, pos, n_heads, n_kv_heads,
-                   freq_scale, ext_factor, attn_factor, corr);
-        return;
+    float cs[2 * ROPE_CHUNK];
+    int half = head_dim / 2;
+    for (int i0 = 0; i0 < half; i0 += ROPE_CHUNK) {
+        int n = half - i0 < ROPE_CHUNK ? half - i0 : ROPE_CHUNK;
+        rope_angles(cs, freq, i0, n, pos, freq_scale, ext_factor, attn_factor, corr);
+        for (int h = 0; h < n_heads; h++)
+            rope_rotate(q + (size_t)h * head_dim, cs, i0, n, head_dim, layout);
+        for (int h = 0; h < n_kv_heads; h++)
+            rope_rotate(k + (size_t)h * head_dim, cs, i0, n, head_dim, layout);
     }
-    for (int h = 0; h < n_heads; h++)
-        rope_apply_head_yarn_neox(q + h * head_dim, freq, head_dim, pos,
-                                  freq_scale, ext_factor, attn_factor, corr);
-    for (int h = 0; h < n_kv_heads; h++)
-        rope_apply_head_yarn_neox(k + h * head_dim, freq, head_dim, pos,
-                                  freq_scale, ext_factor, attn_factor, corr);
 }
 
 int rope_layout_for_arch(const char *arch) {
@@ -120,10 +109,6 @@ void apply_rope(float *q, float *k, const float *freq,
                 int head_dim, int pos, int n_heads, int n_kv_heads,
                 float freq_scale, float ext_factor, float attn_factor,
                 const float corr[2]) {
-    for (int h = 0; h < n_heads; h++)
-        rope_apply_head_yarn(q + h * head_dim, freq, head_dim, pos,
-                             freq_scale, ext_factor, attn_factor, corr);
-    for (int h = 0; h < n_kv_heads; h++)
-        rope_apply_head_yarn(k + h * head_dim, freq, head_dim, pos,
-                             freq_scale, ext_factor, attn_factor, corr);
+    apply_rope_ex(q, k, freq, head_dim, pos, n_heads, n_kv_heads,
+                  freq_scale, ext_factor, attn_factor, corr, ROPE_LAYOUT_NORM);
 }
