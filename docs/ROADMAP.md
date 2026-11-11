@@ -202,6 +202,25 @@ that needs them.
 | U8 | `xtc_batch_create` after the loop starts | revisit `xtc_batch` for GPU groups |
 | U9 | `xtc_fault_guard_install` keeps an existing signal stack, or can be undone | davros restores it by hand (mistakes 2026-11-10) |
 
+Written up for the libxtc team on 2026-11-11 (`/tmp/libxtc-reports/`, each with evidence and,
+for defects, a reproducer): 01 a contained fault leaks an `XTC_RES_FDS` unit; 02 fault guard
+and crash handler overwrite each other, the guard replaces the signal stack (U9); 03 proc
+names dropped, no labels, no critical-section depth, no application tail events, no trace
+identity for foreign threads (U3-U5); 04 `xtc_metrics_dump_prometheus` is not valid
+Prometheus, `xtc_hist` has no sum or buckets; 05 child spec lacks watermark and class (U1),
+no root-supervisor accessor; 06 simulation API not installed, `__xtc_sim_rng`, no foreign-
+thread completion seam (U7); 07 `xtc_proc_wait_fd` cannot ignore mail; 08 no wait-for-name,
+no blocking send from threads, no mailbox-room notification; 09 `xtc_log` reads unwritten
+slots; 10 no `xtc_demonitor`.
+
+libxtc facilities planned for later stages (catalogue in
+`/scratch/davros/libxtc-review/catalog.md`): `xtc_rcu` for model and LoRA hot-swap (readers
+on the device and pool threads), `xtc_slab` `SHARED_MEMORY` and `xtc_osproc_isolated_spawn`
+for `--isolate-engine`, `xtc_slab_pressure_listen` to shrink the prompt store under memory
+pressure, `xtc_reg` names for `--engines N` (needs report 08), `xtc_accel_wait_fence` for the
+Vulkan device worker, `xtc_tls` for HTTPS when TLS is in scope, `xtc_prob` Bloom filter for
+"admit on second hit" in the block prefix cache.
+
 ## Points where the reports changed the brief
 
 - **`xtc_batch` is not used for the scheduler.** A batch group cannot be created after its loop
