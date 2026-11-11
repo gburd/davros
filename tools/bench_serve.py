@@ -83,11 +83,17 @@ def wait_health(port, timeout=600):
     return False
 
 
-def make_prompts(n, input_len, seed):
-    rng = random.Random(seed)
+def make_prompts(n, input_len, seed, tag=""):
+    """n prompts of about input_len tokens. Each (level, round) gets its own
+    tag, so no prompt repeats within a run: a repeated prompt measures the
+    server's prompt cache (llama-server keeps 16 slots plus --cache-ram of
+    old prompts; up to half its prefills were cache hits when one prompt set
+    was replayed at every level), not prefill and decode. vllm bench serve's
+    random dataset draws fresh prompts the same way."""
+    rng = random.Random(f"{seed}/{tag}")
     words = ("the of and to in is that for it as with was on be by at this from or an are not have "
              "lighthouse keeper storm harbour lantern ship wave rock night tide fog bell rope island").split()
-    return [f"Request {i}: " + " ".join(rng.choice(words) for _ in range(input_len)) for i in range(n)]
+    return [f"Request {tag}{i}: " + " ".join(rng.choice(words) for _ in range(input_len)) for i in range(n)]
 
 
 def pct(xs, p):
@@ -183,7 +189,6 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     erf = load_erf(a.vllm)
     levels = [int(x) for x in a.concurrency.split(",")]
-    prompts = make_prompts(a.requests, a.input_len, a.seed)
     servers = [s.split(":", 1) for s in a.server]
 
     meta = {
@@ -222,8 +227,11 @@ def main():
                 if not wait_health(port):
                     raise SystemExit(f"{kind} did not become healthy; see {kind}.log")
                 base = f"http://127.0.0.1:{port}"
-                asyncio.run(run_level(erf, kind, base, prompts[:4], 1, 8))   # warm-up
+                warm = make_prompts(4, a.input_len, a.seed, "warm")
+                asyncio.run(run_level(erf, kind, base, warm, 1, 8))   # warm-up
                 for conc in levels:
+                    # same prompts for every server in a round, new ones per level and round
+                    prompts = make_prompts(a.requests, a.input_len, a.seed, f"r{rnd}c{conc}-")
                     r = asyncio.run(run_level(erf, kind, base, prompts, conc, a.output_len))
                     r.update({"server": kind, "round": rnd})
                     results.append(r)

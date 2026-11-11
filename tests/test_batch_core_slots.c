@@ -1,0 +1,133 @@
+/*
+ * tests/test_batch_core_slots.c — which slot batch_core gives a request
+ * (2026-11-11). Needs a model: DAVROS_TEST_MODEL or models/smollm2-q8_0.gguf
+ * (skipped when absent).
+ *
+ * The case that broke: prompts that share only a short head ("Request 1: ..."
+ * vs "Request 2: ..."). The slot whose cache matched the most tokens always
+ * won, so every request after the first went to the same slot (2 tokens in
+ * common), overwrote its long prefix, and the other slots kept theirs unused:
+ * repeating a prompt reused 2 tokens instead of all but the last.
+ *
+ * Checked: with as many slots as prompts, the second pass over the same
+ * prompts reuses each one's whole prefix (all but the last token), and the
+ * text is identical to the first pass.
+ */
+#include "test_harness.h"
+#include "cli/model_load.h"
+#include "engine/batch_core.h"
+#include "math/simd_dispatch.h"
+#include "threading/thread_pool.h"
+#include "tokenizer/tokenizer_gguf.h"
+#include "transformer/gen_params.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define N 4
+#define MAX_TOK 24   /* the cache then holds prompt + reply: a repeat matches only the prompt part */
+
+static LoadedModel M;
+static Tokenizer T;
+static ThreadPool *TP;
+
+static void run_pass(BatchCore *bc, char prompts[N][2048], GenerationParams *gp, GenerationStats *st,
+                     BatchCoreJob *jobs, atomic_int *ab, char text[N][1024], int one_at_a_time) {
+    for (int i = 0; i < N; i++) {
+        memset(&jobs[i], 0, sizeof(jobs[i]));
+        gen_params_default(&gp[i]);
+        gp[i].max_tokens = MAX_TOK;
+        gp[i].sampler.temperature = 0.0f;
+        memset(&st[i], 0, sizeof(st[i]));
+        gp[i].stats = &st[i];
+        atomic_store(&ab[i], 0);
+        jobs[i].prompt = prompts[i];
+        jobs[i].gp = &gp[i];
+        jobs[i].use_cache = 1;
+        jobs[i].abort = &ab[i];
+        text[i][0] = '\0';
+    }
+    int added = 0, finished = 0;
+    while (finished < N) {
+        /* one_at_a_time: each request starts after the previous one is done,
+         * so every slot is free when it picks (the case that broke). */
+        if (added < N && (!one_at_a_time || !batch_core_busy(bc))) batch_core_add(bc, &jobs[added++]);
+        batch_core_iterate(bc);
+        for (int i = 0; i < N; i++) {
+            BatchCoreJob *j = &jobs[i];
+            if (j->out_len) {
+                size_t used = strlen(text[i]);
+                for (size_t p = 0; p < j->out_len; p += strlen(j->out + p) + 1) {
+                    size_t n = strlen(j->out + p);
+                    if (used + n < 1024) { memcpy(text[i] + used, j->out + p, n + 1); used += n; }
+                }
+                j->out_len = 0;
+                j->out_pieces = 0;
+            }
+        }
+        while (batch_core_take_done(bc)) finished++;
+    }
+    for (int i = 0; i < N; i++) free(jobs[i].out);
+}
+
+int main(void) {
+    tn_simd_init();
+    const char *path = getenv("DAVROS_TEST_MODEL");
+    if (!path) path = "models/smollm2-q8_0.gguf";
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("  (no model at %s; set DAVROS_TEST_MODEL) skipped\n", path); TEST_SUMMARY(); }
+    fclose(f);
+    TP = threadpool_create(4);
+    memset(&M, 0, sizeof(M));
+    if (load_gguf_model(&M, path, true, 0, TP, false) != TN_OK ||
+        tokenizer_load_from_gguf(&T, &M.gguf_hdr) != TN_OK ||
+        !batch_core_supported(&M.weights, &M.moe_config)) {
+        printf("  (model %s not usable for batching) skipped\n", path);
+        threadpool_destroy(TP);
+        TEST_SUMMARY();
+    }
+
+    static char prompts[N][2048];
+    static const char *const words[] = { "lighthouse", "keeper", "storm", "harbour", "lantern",
+                                         "ship", "wave", "rock", "night", "tide", "fog", "bell" };
+    unsigned seed = 7;
+    for (int i = 0; i < N; i++) {
+        int n = snprintf(prompts[i], sizeof(prompts[i]), "Request %d:", i);
+        for (int w = 0; w < 120; w++) {
+            seed = seed * 1103515245u + 12345u;
+            n += snprintf(prompts[i] + n, sizeof(prompts[i]) - (size_t)n, " %s", words[(seed >> 16) % 12]);
+        }
+    }
+
+    static PrefixCache pc;
+    prefix_cache_init(&pc, M.state->max_seq_len);
+    BatchCoreOptions o = { N, 64, 0 };
+    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
+    TEST_ASSERT(bc != NULL, "batch core with one slot per prompt");
+    if (bc) {
+        static GenerationParams gp[N];
+        static GenerationStats st1[N], st2[N];
+        static BatchCoreJob jobs[N];
+        static atomic_int ab[N];
+        static char t1[N][1024], t2[N][1024];
+        run_pass(bc, prompts, gp, st1, jobs, ab, t1, 1);
+        run_pass(bc, prompts, gp, st2, jobs, ab, t2, 1);
+        int reused = 1, same = 1;
+        for (int i = 0; i < N; i++) {
+            if (st2[i].cached_tokens < st2[i].prompt_tokens - 1) {
+                printf("    request %d: %d of %d prompt tokens reused\n", i, st2[i].cached_tokens, st2[i].prompt_tokens);
+                reused = 0;
+            }
+            if (strcmp(t1[i], t2[i]) != 0) { printf("    request %d text differs\n", i); same = 0; }
+        }
+        TEST_ASSERT(reused, "a repeated prompt reuses its whole prefix when prompts share only a short head");
+        TEST_ASSERT(same, "text from cached prefixes == text computed fresh");
+        batch_core_destroy(bc);
+    }
+    prefix_cache_free(&pc);
+    tokenizer_free(&T);
+    loaded_model_free(&M);
+    threadpool_destroy(TP);
+    TEST_SUMMARY();
+}

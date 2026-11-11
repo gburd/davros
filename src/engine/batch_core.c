@@ -99,21 +99,44 @@ static void slot_release_kv(BatchCore *bc, Slot *sl) {
     run_state_kv_release(sl->s, bc->cfg);
 }
 
-/* Free slot best suited to the job: the longest reusable prefix, else the
- * least memory already committed (keeps other slots' caches warm). */
+/* KV positions all slots would hold if job started on slot idx. */
+static long long kv_after(const BatchCore *bc, int idx, const BatchCoreJob *job) {
+    long long own = bc->slots[idx].s->kv_committed, need = kv_need(&job->g, bc->cfg);
+    return batch_core_kv_committed(bc) - own + (own > need ? own : need);
+}
+
+/* Free slot for job (2026-11-11). Taking a slot keeps the part of its cache
+ * this prompt shares and discards the rest, so:
+ *  1. the slot sharing the most with the prompt, when that is at least half
+ *     of what the slot holds (llama.cpp keeps a slot when f_keep >= 0.5,
+ *     server-context.cpp); a repeated prompt matches its old slot's prompt
+ *     but not the reply tokens after it;
+ *  2. else an empty slot, if the job fits there without evicting another
+ *     slot's KV (an eviction would lose that prefix anyway);
+ *  3. else the slot sharing the most, the least recently used on a tie.
+ * Before, the longest match always won: prompts sharing only the chat
+ * template and "Request " (26 tokens) all went to one slot, each overwrote
+ * the last one's prefix, and repeating a prompt reused 26 of 516 tokens
+ * while the other slots sat empty. */
 static int pick_slot(BatchCore *bc, const BatchCoreJob *job, int *match_out) {
-    int best = -1, best_match = -1;
-    long long best_commit = 0;
+    int empty = -1, keep = -1, keep_m = 0, any = -1, any_m = -1;
+    long long budget = bc->opt.kv_budget_tokens;
     for (int i = 0; i < bc->opt.n_slots; i++) {
         Slot *sl = &bc->slots[i];
         if (sl->job) continue;
+        int held = sl->pc ? sl->pc->n : 0;
         int m = job->use_cache ? prefix_cache_match(sl->pc, job->g.prompt_tokens, job->g.n_prompt) : 0;
-        long long c = sl->s->kv_committed;
-        if (best < 0 || m > best_match || (m == best_match && c < best_commit)) {
-            best = i; best_match = m; best_commit = c;
+        if (m > any_m || (m == any_m && sl->admit_seq < bc->slots[any].admit_seq)) { any = i; any_m = m; }
+        if (held == 0) {
+            if (empty < 0 && (budget <= 0 || kv_after(bc, i, job) <= budget)) empty = i;
+            continue;
         }
+        if (2 * m >= held && m > keep_m) { keep = i; keep_m = m; }
     }
-    *match_out = best_match;
+    int best = keep >= 0 ? keep : empty >= 0 ? empty : any;
+    *match_out = best == any ? any_m
+               : best >= 0 && job->use_cache
+               ? prefix_cache_match(bc->slots[best].pc, job->g.prompt_tokens, job->g.n_prompt) : 0;
     return best;
 }
 
@@ -125,8 +148,7 @@ static int kv_make_room(BatchCore *bc, int idx, int match, const BatchCoreJob *j
     for (;;) {
         Slot *own = &bc->slots[idx];
         long long own_c = own->s->kv_committed;
-        long long after = batch_core_kv_committed(bc) - own_c + (own_c > need ? own_c : need);
-        if (after <= budget) return 1;
+        if (kv_after(bc, idx, job) <= budget) return 1;
         /* Release the idle slot holding the most memory. */
         int victim = -1;
         for (int i = 0; i < bc->opt.n_slots; i++) {
