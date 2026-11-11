@@ -35,14 +35,7 @@
 #include <string.h>
 #include <stdlib.h>
 
-/* Generous fixed stack-buffer bounds, mirroring qwen35_attention.c's
- * Q35_MAX_* convention (fixed generous buffer, no runtime malloc). Sized
- * well beyond real Qwen3-MoE shapes (e.g. Qwen3-30B-A3B: q_width=32*128=
- * 4096, kv_width=4*128=512) with headroom for larger variants. */
-#define QWEN3MOE_MAX_Q_WIDTH   16384
-#define QWEN3MOE_MAX_KV_WIDTH   8192
-#define QWEN3MOE_MAX_HEADS       128
-#define QWEN3MOE_MAX_HEAD_DIM    512
+/* QWEN3MOE_MAX_* (buffer bounds) are in the header; the loader checks them. */
 #define QWEN3MOE_PREQ_BUF_SIZE 16384
 
 void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
@@ -93,12 +86,13 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
         lora_apply(v_buf, s->xb, lora_mod(s->active_lora->v, layer), dim, kv_width, tp);
     }
 
-    /* Step 3: per-head QK-norm, before RoPE */
-    for (int h = 0; h < n_heads; h++) {
+    /* Step 3: per-head QK-norm, before RoPE (absent in dense files whose
+     * only reason for this path is key_length != dim/n_heads) */
+    for (int h = 0; w->qwen3moe_attn_q_norm[layer] && h < n_heads; h++) {
         float *qh = q_buf + (size_t)h * head_dim;
         tn_rmsnorm(qh, qh, w->qwen3moe_attn_q_norm[layer], head_dim, cfg->rms_norm_eps);
     }
-    for (int kh = 0; kh < n_kv_h; kh++) {
+    for (int kh = 0; w->qwen3moe_attn_k_norm[layer] && kh < n_kv_h; kh++) {
         float *khp = k_buf + (size_t)kh * head_dim;
         tn_rmsnorm(khp, khp, w->qwen3moe_attn_k_norm[layer], head_dim, cfg->rms_norm_eps);
     }
@@ -288,11 +282,11 @@ TernaryError qwen3moe_attention_forward_batch(RunState *s, SpecBatchScratch *sb,
         float *k_k = k_buf_all + (size_t)k * kv_width;
 
         /* Step 3: per-head QK-norm, before RoPE */
-        for (int h = 0; h < n_heads; h++) {
+        for (int h = 0; w->qwen3moe_attn_q_norm[layer] && h < n_heads; h++) {
             float *qh = q_k + (size_t)h * head_dim;
             tn_rmsnorm(qh, qh, w->qwen3moe_attn_q_norm[layer], head_dim, cfg->rms_norm_eps);
         }
-        for (int kh = 0; kh < n_kv_h; kh++) {
+        for (int kh = 0; w->qwen3moe_attn_k_norm[layer] && kh < n_kv_h; kh++) {
             float *khp = k_k + (size_t)kh * head_dim;
             tn_rmsnorm(khp, khp, w->qwen3moe_attn_k_norm[layer], head_dim, cfg->rms_norm_eps);
         }

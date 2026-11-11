@@ -46,7 +46,7 @@ TernaryError moe_config_read(MoEConfig *mc, const void *data,
         memcpy(&v_head_dim,        p + 44, 4);
     }
 
-    if (num_experts <= 0 || num_experts > 512)       return TN_ERR_INVALID_WEIGHTS;
+    if (num_experts <= 0 || num_experts > MOE_MAX_EXPERTS) return TN_ERR_INVALID_WEIGHTS;
     if (num_experts_per_tok <= 0)                    return TN_ERR_INVALID_WEIGHTS;
     if (num_experts_per_tok > num_experts)           return TN_ERR_INVALID_WEIGHTS;
     if (expert_hidden_dim <= 0)                      return TN_ERR_INVALID_WEIGHTS;

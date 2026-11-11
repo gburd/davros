@@ -21,6 +21,7 @@
 #include <math.h>
 #include "core/gguf_reader.h"
 #include "core/gguf_loader.h"
+#include "core/gguf_quant.h"
 #include "core/moe_config.h"
 #include "core/moe_weights.h"
 #include "core/weights.h"
@@ -516,6 +517,237 @@ cleanup:
     free(hdr);
 }
 
+/* ── Non-fused expert types (2026-11-10) ─────────────────────────────────
+ * Expert types without a fused kernel go through dequant_expert_weight(),
+ * which read Q4_1, Q8_1, Q8_K and most IQ types as raw F32. Build the F32
+ * fixture, re-encode its expert tensors as Q4_1, write the decoded values
+ * back into an F32 twin, and require identical logits from both. */
+static void encode_q4_1(uint8_t *dst, const float *x, size_t n) {
+    for (size_t b = 0; b < n / 32; b++) {
+        const float *v = x + b * 32;
+        float lo = v[0], hi = v[0];
+        for (int i = 1; i < 32; i++) { if (v[i] < lo) lo = v[i]; if (v[i] > hi) hi = v[i]; }
+        float d = (hi - lo) / 15.0f;
+        uint16_t dh = tq4k_f32_to_fp16(d), mh = tq4k_f32_to_fp16(lo);
+        uint8_t *blk = dst + b * 20;
+        memcpy(blk, &dh, 2);
+        memcpy(blk + 2, &mh, 2);
+        for (int i = 0; i < 16; i++) {
+            int q0 = d > 0 ? (int)((v[i] - lo) / d + 0.5f) : 0;
+            int q1 = d > 0 ? (int)((v[i + 16] - lo) / d + 0.5f) : 0;
+            if (q0 > 15) q0 = 15;
+            if (q1 > 15) q1 = 15;
+            blk[4 + i] = (uint8_t)(q0 | (q1 << 4));
+        }
+    }
+}
+
+/* >0: after loading, set the model-wide gate/up expert type to this value
+ * (what a file whose first MoE layer has another type produces). */
+static int g_force_w13_model_type = 0;
+
+static float *run_logits(GGUFHeader *hdr, float *out, int *ok) {
+    Config cfg; MoEConfig mc; TransformerWeights w; GGUFWeightStore *store = NULL; RunState s;
+    *ok = 0;
+    memset(&w, 0, sizeof(w));
+    if (config_from_gguf(&cfg, hdr) != TN_OK || moe_config_from_gguf(&mc, hdr) != TN_OK) return NULL;
+    if (weights_alloc_pointers(&w, &cfg) != TN_OK) return NULL;
+    if (moe_weights_alloc(&w, &cfg, &mc) == TN_OK &&
+        weights_from_gguf(&w, &cfg, hdr, &store) == TN_OK) {
+        if (g_force_w13_model_type) w.expert_w13_quant_type = g_force_w13_model_type;
+        cfg.seq_len = 8;
+        if (run_state_alloc_ex(&s, &cfg, cfg.seq_len, mc.has_qk_norm) == TN_OK) {
+            if (qwen3moe_run_state_alloc(&s, &cfg, &mc, cfg.seq_len) == TN_OK) {
+                float *lg = NULL;
+                for (int pos = 0; pos < 3; pos++) lg = transformer_forward(pos + 1, pos, &cfg, &w, &s, &mc, NULL);
+                if (lg) { memcpy(out, lg, sizeof(float) * T_VOCAB); *ok = 1; }
+                qwen3moe_run_state_free(&s, &cfg);
+            }
+            run_state_free(&s);
+        }
+    }
+    if (store) weights_free_gguf(store);
+    moe_weights_free(&w, &mc);
+    weights_free_pointers(&w);
+    return out;
+}
+
+static void test_q4_1_experts_match_f32(void) {
+    static const char *const names[3] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
+                                          "blk.0.ffn_down_exps.weight" };
+    const size_t n = (size_t)T_EXPERTS * T_EXP_HID * T_DIM;
+    GGUFHeader *hdr = (GGUFHeader *)malloc(sizeof(GGUFHeader));
+    build_synthetic_header(hdr);
+    uint8_t *q[3];
+    for (int k = 0; k < 3; k++) {
+        GGUFTensor *t = NULL;
+        for (uint64_t i = 0; i < hdr->n_tensors; i++)
+            if (strcmp(hdr->tensors[i].name, names[k]) == 0) t = &hdr->tensors[i];
+        float *f = (float *)t->data;
+        for (size_t i = 0; i < n; i++) f[i] = 0.3f * sinf((float)i * 0.7f + (float)k); /* varied values */
+        q[k] = (uint8_t *)malloc(n / 32 * 20);
+        encode_q4_1(q[k], f, n);
+        gguf_dequant_q4_1(f, q[k], n);   /* the F32 twin holds exactly what Q4_1 decodes to */
+    }
+    float ref[T_VOCAB], got[T_VOCAB];
+    int ok_ref, ok_got;
+    run_logits(hdr, ref, &ok_ref);
+    for (int k = 0; k < 3; k++) {
+        for (uint64_t i = 0; i < hdr->n_tensors; i++) {
+            GGUFTensor *t = &hdr->tensors[i];
+            if (strcmp(t->name, names[k]) != 0) continue;
+            t->type = GGUF_TYPE_Q4_1;
+            t->data = q[k];
+            t->size_bytes = n / 32 * 20;
+        }
+    }
+    run_logits(hdr, got, &ok_got);
+    float maxd = 0.0f;
+    for (int i = 0; i < T_VOCAB; i++) {   /* !(d <= maxd): a NaN counts as a mismatch */
+        float d = fabsf(ref[i] - got[i]);
+        if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+    }
+    if (!ok_ref || !ok_got) FAIL("q4_1_experts_match_f32", "forward pass did not run");
+    else if (maxd > 1e-4f) FAIL("q4_1_experts_match_f32", "Q4_1 experts give different logits than their F32 decode");
+    else PASS("q4_1_experts_match_f32");
+
+    /* Same layer, but the model-wide type says Q4_K (a file whose first MoE
+     * layer is Q4_K): the layer must still decode as Q4_1. moe_ffn.c's
+     * batched branch used the model-wide type and ran the Q4_K kernel. */
+    g_force_w13_model_type = GGUF_TYPE_Q4_K;
+    run_logits(hdr, got, &ok_got);
+    g_force_w13_model_type = 0;
+    maxd = 0.0f;
+    for (int i = 0; i < T_VOCAB; i++) {
+        float d = fabsf(ref[i] - got[i]);
+        if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+    }
+    if (!ok_got || maxd > 1e-4f)
+        FAIL("expert_type_per_layer", "a Q4_1 layer was decoded with the model-wide Q4_K type");
+    else PASS("expert_type_per_layer");
+    for (int k = 0; k < 3; k++) free(q[k]);
+    free_tracked_bufs();
+    free(hdr);
+}
+
+static void test_undecodable_expert_type_refused(void) {
+    GGUFHeader *hdr = (GGUFHeader *)malloc(sizeof(GGUFHeader));
+    build_synthetic_header(hdr);
+    for (uint64_t i = 0; i < hdr->n_tensors; i++)
+        if (strcmp(hdr->tensors[i].name, "blk.0.ffn_up_exps.weight") == 0)
+            hdr->tensors[i].type = GGUF_TYPE_I2_S;   /* no expert decoder for I2_S */
+    float out[T_VOCAB];
+    int ok;
+    run_logits(hdr, out, &ok);
+    if (ok) FAIL("undecodable_expert_type_refused", "I2_S expert tensor was accepted");
+    else PASS("undecodable_expert_type_refused");
+    free_tracked_bufs();
+    free(hdr);
+}
+
+/* Re-encodes one expert tensor of the fixture as Q4_1 and writes the decoded
+ * values back into its F32 buffer; returns the Q4_1 bytes (caller frees). */
+static uint8_t *expert_to_q4_1(GGUFHeader *hdr, const char *name, float *f32_twin_out[1]) {
+    const size_t n = (size_t)T_EXPERTS * T_EXP_HID * T_DIM;
+    GGUFTensor *t = NULL;
+    for (uint64_t i = 0; i < hdr->n_tensors; i++)
+        if (strcmp(hdr->tensors[i].name, name) == 0) t = &hdr->tensors[i];
+    float *f = (float *)t->data;
+    for (size_t i = 0; i < n; i++) f[i] = 0.3f * sinf((float)i * 0.3f);
+    uint8_t *q = (uint8_t *)malloc(n / 32 * 20);
+    encode_q4_1(q, f, n);
+    gguf_dequant_q4_1(f, q, n);
+    f32_twin_out[0] = f;
+    return q;
+}
+
+static void point_at(GGUFHeader *hdr, const char *name, int type, const void *data, size_t bytes) {
+    for (uint64_t i = 0; i < hdr->n_tensors; i++) {
+        GGUFTensor *t = &hdr->tensors[i];
+        if (strcmp(t->name, name) != 0) continue;
+        t->type = (GGUFType)type;
+        t->data = data;
+        t->size_bytes = bytes;
+    }
+}
+
+/* moe_ffn.c decodes a layer's up experts with the gate experts' type. A file
+ * with gate F32 and up Q4_1 decoded up as F32 (wrong values, and the last
+ * expert read 4/0.625 = 6.4x past its slice): refused at load. */
+static void test_gate_up_type_mismatch_refused(void) {
+    const size_t n = (size_t)T_EXPERTS * T_EXP_HID * T_DIM;
+    GGUFHeader *hdr = (GGUFHeader *)malloc(sizeof(GGUFHeader));
+    build_synthetic_header(hdr);
+    float *twin[1];
+    uint8_t *q = expert_to_q4_1(hdr, "blk.0.ffn_up_exps.weight", twin);
+    point_at(hdr, "blk.0.ffn_up_exps.weight", GGUF_TYPE_Q4_1, q, n / 32 * 20);
+    float out[T_VOCAB];
+    int ok;
+    run_logits(hdr, out, &ok);
+    if (ok) FAIL("gate_up_type_mismatch_refused", "gate F32 + up Q4_1 experts were accepted");
+    else PASS("gate_up_type_mismatch_refused");
+    free(q);
+    free_tracked_bufs();
+    free(hdr);
+}
+
+/* Down experts carry their own type everywhere: gate/up F32 with down Q4_1
+ * loads and matches the F32 decode. */
+static void test_down_type_differs_ok(void) {
+    const size_t n = (size_t)T_EXPERTS * T_EXP_HID * T_DIM;
+    GGUFHeader *hdr = (GGUFHeader *)malloc(sizeof(GGUFHeader));
+    build_synthetic_header(hdr);
+    float *twin[1];
+    uint8_t *q = expert_to_q4_1(hdr, "blk.0.ffn_down_exps.weight", twin);
+    float ref[T_VOCAB], got[T_VOCAB];
+    int ok_ref, ok_got;
+    run_logits(hdr, ref, &ok_ref);
+    point_at(hdr, "blk.0.ffn_down_exps.weight", GGUF_TYPE_Q4_1, q, n / 32 * 20);
+    run_logits(hdr, got, &ok_got);
+    float maxd = 0.0f;
+    for (int i = 0; i < T_VOCAB; i++) {
+        float d = fabsf(ref[i] - got[i]);
+        if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+    }
+    if (!ok_ref || !ok_got) FAIL("down_type_differs_ok", "forward pass did not run");
+    else if (maxd > 1e-4f) FAIL("down_type_differs_ok", "Q4_1 down experts give different logits");
+    else PASS("down_type_differs_ok");
+    free(q);
+    free_tracked_bufs();
+    free(hdr);
+}
+
+/* load_bf16_embedding_and_output() (qwen3moe, deepseek2, mamba): token_embd
+ * and output.weight with more rows than vocab_size load; the first
+ * vocab_size rows are used. */
+static void test_tables_past_vocab_load(void) {
+    GGUFHeader *hdr = (GGUFHeader *)malloc(sizeof(GGUFHeader));
+    build_synthetic_header(hdr);
+    add_meta_u32(hdr, "qwen3moe.vocab_size", T_VOCAB - 2);
+    Config cfg; MoEConfig mc; TransformerWeights w; GGUFWeightStore *store = NULL;
+    memset(&w, 0, sizeof(w));
+    int ok = config_from_gguf(&cfg, hdr) == TN_OK && moe_config_from_gguf(&mc, hdr) == TN_OK &&
+             cfg.vocab_size == T_VOCAB - 2 && weights_alloc_pointers(&w, &cfg) == TN_OK;
+    int alloc_ok = ok;
+    ok = ok && moe_weights_alloc(&w, &cfg, &mc) == TN_OK;
+    int moe_ok = ok;
+    ok = ok && weights_from_gguf(&w, &cfg, hdr, &store) == TN_OK;
+    /* row 1, element 0 of token_embd is 0.1 + 8 * 0.01 (fill base + i * 0.01), in BF16 */
+    float e = 0.0f;
+    if (ok && w.token_embedding_table) {
+        uint32_t u = (uint32_t)w.token_embedding_table[T_DIM] << 16;
+        memcpy(&e, &u, 4);
+    }
+    if (!ok) FAIL("tables_past_vocab_load", "token_embd/output.weight with rows > vocab_size refused");
+    else if (fabsf(e - 0.18f) > 1e-3f) FAIL("tables_past_vocab_load", "embedding row 1 has the wrong values");
+    else PASS("tables_past_vocab_load");
+    if (store) weights_free_gguf(store);
+    if (moe_ok) moe_weights_free(&w, &mc);
+    if (alloc_ok) weights_free_pointers(&w);
+    free_tracked_bufs();
+    free(hdr);
+}
+
 int main(void) {
     tn_simd_init(); /* tn_rmsnorm/tn_vec_dot/etc. are NULL function pointers
                       * until this runs — every real entrypoint (main.c) calls
@@ -525,6 +757,11 @@ int main(void) {
     test_weights_from_gguf_and_expert_stride();
     test_end_to_end_forward_pass();
     test_moe_ffn_q4k_batched_path();
+    test_q4_1_experts_match_f32();
+    test_undecodable_expert_type_refused();
+    test_gate_up_type_mismatch_refused();
+    test_down_type_differs_ok();
+    test_tables_past_vocab_load();
 
     printf("\n");
     if (g_failures == 0) { printf("=== All qwen3moe loader tests passed ===\n"); return 0; }

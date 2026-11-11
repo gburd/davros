@@ -27,6 +27,8 @@ void gguf_dequant_q2_k(float *out, const void *data, size_t n_elems);
 void gguf_dequant_q3_k(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq4_nl(float *out, const void *data, size_t n_elems);
 void gguf_dequant_q2_0(float *out, const void *data, size_t n_elems);
+/* Mainline ggml Q2_0 (64-element blocks); gguf_dequant_q2_0 is PrismML's 128. */
+void gguf_dequant_q2_0_g64(float *out, const void *data, size_t n_elems);
 void gguf_dequant_q4_1(float *out, const void *data, size_t n_elems);
 void gguf_dequant_q8_1(float *out, const void *data, size_t n_elems);
 void gguf_dequant_q8_k(float *out, const void *data, size_t n_elems);
@@ -39,3 +41,8 @@ void gguf_dequant_iq3_s(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq1_s(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq1_m(float *out, const void *data, size_t n_elems);
 void gguf_dequant_bf16(float *out, const void *data, size_t n_elems);
+
+/* Dequantize n_elems of GGUF type `type` (a GGUFType) to F32. Returns 0, or -1
+ * for a type with no decoder here (Q2_0 needs its layout: use the
+ * gguf_dequant_q2_0* functions; I2_S is repacked, not dequantized). */
+int gguf_dequant(float *out, const void *data, int type, size_t n_elems);

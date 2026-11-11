@@ -167,6 +167,114 @@
 - Prevention: on-disk formats are read with explicit little-endian helpers, never a host-order
   `memcpy`; a format key that changes layout (alignment) is read, not assumed; every read from a
   mapped file is preceded by a bounds check against the mapping end.
+### 2026-11-10 — Crafted GGUF shapes overflowed fixed attention, MoE and MLA buffers
+- `qwen3moe_attention_forward()` and `qwen35_attention.c` work in static buffers
+  (`QWEN3MOE_MAX_*`, `Q35_MAX_*`); `moe_router.c`/`moe_ffn.c` keep per-expert scores in
+  512-entry arrays; the MLA path writes KV-compress/expand and Q rows into the `hidden_dim`-wide
+  `s->hb`/`s->hb2`. The GGUF loader checked none of these against the file's metadata, and the
+  key_length fix above made every llama/qwen2/bitnet file with another head width run the
+  qwen3moe attention. A 64-head, key_length-512 llama file wrote past `q_buf` (ASan
+  global-buffer-overflow, reproduced). `head_count_kv` 0 raised SIGFPE (`n_heads / n_kv_heads`);
+  one that does not divide `head_count` mapped heads past the KV cache. The `.bin` reader
+  checked expert counts; the GGUF path did not.
+- Fix: the bounds moved to `include/transformer/{qwen3moe,qwen35}_attention.h` and
+  `MOE_MAX_EXPERTS` (`core/moe_config.h`); `moe_config_from_gguf()` refuses shapes past them
+  (`wide_head_shape_check`, `qwen35_shape_check`, `moe_shape_check`) and `config_from_gguf()`
+  refuses a bad `head_count_kv`. `weights_from_gguf()` no longer ignores a `moe_config_from_gguf`
+  error. Tests in `tests/test_gguf_loader_checks.c`: one case over each limit, the limits
+  themselves (and Bonsai-27B, Qwen3-30B-A3B, DeepSeek-V2-Lite shapes) accepted, a forward pass at
+  the qwen3moe limits under ASan.
+- Prevention: a kernel with a fixed buffer exports its bound in a header, and the loader that
+  reads the shape from the file checks it there.
+
+### 2026-11-10 — MoE up experts decoded with the gate experts' type
+- The loader computes each expert stack's stride from its own type, but `moe_ffn.c` and
+  `moe_fused_try` decode up (`moe_w3`) with the gate type (`expert_w13_quant_per_layer`). A file
+  whose up type differs decoded up wrongly and read past the end of its tensor (ASan
+  heap-buffer-overflow in the fixture). Separately, the batched Q4_K branch, the Q8K
+  pre-quantize and the prefetch used the model-wide type (first MoE layer's), so a later layer of
+  another type ran the Q4_K kernel on it. Down has its own type everywhere.
+- Fix: the loader refuses a layer whose gate and up types differ; `moe_ffn.c` takes the
+  per-layer type everywhere (`expert_w13_type()`). Tests `gate_up_type_mismatch_refused`,
+  `expert_type_per_layer`, `down_type_differs_ok` in `tests/test_gguf_loader_qwen3moe.c`.
+- Prevention: one type field for two tensors is a check the loader owes the kernels.
+
+### 2026-11-10 — The new shape check refused embeddings padded past the vocabulary
+- The shape checks below required `token_embd`/`output` to have exactly `vocab_size` rows. Files
+  whose table has more rows than `<arch>.vocab_size` loaded before and read the first rows, which
+  is right.
+- Fix: `tensor_table_ok()` accepts `rows >= vocab_size`; those tables decode only the first
+  `vocab_size` rows (`tensor_decode_f32`). Tests `test_embedding_rows_past_vocab_load`
+  (`test_gguf_loader_checks.c`) and `tables_past_vocab_load` (`test_gguf_loader_qwen3moe.c`).
+- Prevention: a new check on an old path has a test that the files it used to accept still load.
+
+### 2026-11-10 — q2_0_size() multiplied dims without an overflow check
+- The Q2_0 layout detection multiplied the tensor's dims in `uint64_t` and could wrap, so a
+  crafted tensor "fit" in a few bytes. Fix: `tn_size_mul_overflow` for the element count and both
+  byte sizes; overflow refuses the file. `q2_0_size()` takes the alignment as a parameter (it
+  must be the file's `general.alignment`). Test `test_element_count_overflow_is_rejected`.
+
+### 2026-11-10 — attention.key_length was honoured for qwen3 only
+- The generic path takes `head_dim = dim / n_heads` (`config_head_dim`). The 2026-10-19 fix
+  routed `qwen3` files with another `key_length` to the independent-head-width attention, but
+  `llama` files such as Mistral-Nemo (dim 5120, 32 heads, key_length 128) still ran with 160.
+  `value_length` and `rope.dimension_count` were never compared with it.
+- Fix: `moe_config_from_gguf()` applies the `key_length` routing to every generic-path arch
+  (`llama`, `qwen2`, `qwen3`, `bitnet*`); `qwen3moe_attention.c` skips QK-norm when the file has
+  none; value width, rotary dimension, Q/K/V biases or attn_sub_norm that the wide-head path
+  cannot run are refused. Test: `test_key_length_head_matches_reference` (scalar reference
+  forward, 3 positions) and `test_head_mismatches_refused` in `tests/test_gguf_loader_checks.c`.
+- Prevention: per-arch special cases for a generic GGUF key are a smell; read it for every arch
+  and refuse what the kernels cannot do.
+
+### 2026-11-10 — MoE expert weights of most types were read as raw F32
+- `dequant_expert_weight()` (`moe_ffn.c`) had cases for Q2_K..Q6_K, Q5_0/1, Q8_0 and IQ4_NL;
+  its `default:` copied the raw bytes as floats. F16, BF16, Q4_0, Q4_1, Q8_1, Q8_K and IQ* except
+  IQ4_NL experts therefore ran on garbage (and read 2-8x past the expert's data), while the
+  loader accepted them because `quant_bytes_for_elems()` knew their sizes.
+- Fix: `gguf_dequant()` in `core/gguf_quant.c` dispatches every decodable type; the expert path
+  uses it and returns NULL for anything else; the loader refuses expert types it has no size
+  for. The madvise size uses `gguf_type_bpe()`. Test: `test_q4_1_experts_match_f32` in
+  `tests/test_gguf_loader_qwen3moe.c` (fails on the old code), plus a refusal test.
+- Prevention: a type switch has no "treat it as F32" default; unknown types fail.
+
+### 2026-11-10 — Any GGUF architecture string was accepted and run on the dense path
+- `config_from_gguf()` read `<arch>.*` keys for whatever `general.architecture` said and the
+  generic loader ran it as a llama-style transformer when the tensor names matched. Gemma (no
+  embedding scale, GELU, post-norms, soft-cap), Phi and anything unknown loaded and produced
+  wrong text; Mixtral (a `llama` file with experts) and current-layout DeepSeek files failed
+  later with a misleading "missing tensor".
+- Fix: `gguf_arch_check()` at the top of `config_from_gguf()`: an allow-list (`llama`, `qwen2`,
+  `qwen3`, `qwen3moe`, `qwen35`, `deepseek2`, `mamba`, `bitnet*`), named refusals with a reason
+  for `gemma*` and `phi*`, and structural refusals for experts outside deepseek2/qwen3moe and
+  for split-layout / query-LoRA DeepSeek. Tests in `tests/test_gguf_loader_checks.c`.
+- Prevention: support is opt-in per architecture; adding one adds it to the list with a test.
+
+### 2026-11-10 — The GGUF loader never compared tensor shapes, and ignored unknown tensors silently
+- `LOAD_PROJ`, `load_proj_typed`, the norm/embedding paths and the expert stacks found tensors by
+  name and read `rows * cols` elements from them without looking at `dims`. A tensor with the same
+  name but another shape (transposed, or a model whose head width differs from what the loader
+  assumed) was read as if it were right; a smaller one was read past its end. Tensors the loader
+  never asked for (e.g. Llama 3.1's `rope_freqs.weight`) were dropped without a word.
+- Fix: projections and embeddings check `dims` against [inner, rows]; norms, conv kernels and
+  expert stacks check the element count; a tensor without data (truncated file) is refused. Every
+  lookup in `gguf_loader.c` marks the tensor used; after a successful load the unused ones are
+  listed on stderr (first 8), with a note for `rope_freqs.weight`. Test:
+  `tests/test_gguf_loader_checks.c`.
+- Prevention: a loader that reads a tensor checks its shape first; what it does not read, it
+  reports.
+
+### 2026-11-10 — Q2_0 assumed PrismML's 128-element blocks; mainline's 64-element files decoded wrong
+- GGUF type 42 is used by two layouts: PrismML "Bonsai" (34 B per 128 elements) and mainline
+  ggml `block_q2_0` (18 B per 64). davros hardcoded 128 in `gguf_block_size` and the dequant, and
+  skipped the size check for Q2_0, so a mainline file loaded and produced wrong numbers without
+  an error, and a truncated Q2_0 tensor could hand kernels a pointer past the mapping.
+- Fix: `gguf_read_header` measures the bytes each Q2_0 tensor spans (offset to the next tensor)
+  and sets `GGUFTensor.q2_0_group` (64 or 128); the size check now applies to Q2_0. The F32
+  dequant decodes both layouts (`gguf_dequant_q2_0_g64`); the qwen35 loader, whose kernels are
+  128-only, refuses 64-layout tensors. Test: `tests/test_gguf_q2_0_layout.c`.
+- Prevention: a type id that more than one layout shares gets its layout detected and checked,
+  never assumed.
 
 ### 2026-11-09 — Destroying the xtc_app on its own thread while xtc_app_shutdown still read it
 - `app_thread_main` called `xtc_app_destroy` right after `xtc_app_run` returned. Shutdown is

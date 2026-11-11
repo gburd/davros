@@ -126,6 +126,44 @@
   aarch64 cross build (gcc 16.2, `-march=armv8.2-a+dotprod`, libxtc with `--host`) builds without
   warnings; golden prompt under `qemu-aarch64 -cpu max` prints "Paris". s390x cross build
   (gcc 15.3) exits 1 with "davros does not support big-endian hosts yet".
+### 2026-11-10 — Loader review fixes (branch s1-loader)
+- Buffer bounds exported: `QWEN3MOE_MAX_*` (`include/transformer/qwen3moe_attention.h`),
+  `Q35_MAX_*` (`include/transformer/qwen35_attention.h`), `MOE_MAX_EXPERTS`
+  (`include/core/moe_config.h`, used by `moe_router.c`, `moe_ffn.c`, `moe_config.c`).
+- `moe_config_from_gguf()`: `wide_head_shape_check()` (generic wide-head path and qwen3moe),
+  `qwen35_shape_check()`, `moe_shape_check()` (expert count/top-k/widths, MLA widths vs
+  `hidden_dim`, `dim`, `dim/n_heads`). `config_from_gguf()` refuses `head_count_kv` that is 0 or
+  does not divide `head_count`. `weights_from_gguf()` returns `moe_config_from_gguf` errors.
+- MoE: gate/up expert type mismatch refused (`expert_gate_up_types_ok()`); `moe_ffn.c`
+  `expert_w13_type()` per layer for the batched Q4_K branch, pre-quantize and prefetch.
+- Tables: `tensor_table_ok()` / `tensor_decode_f32()` accept `token_embd`/`output` with rows >=
+  `vocab_size` in the generic loader and `load_bf16_embedding_and_output()`.
+- `q2_0_size(hdr, t, align, &out)` (`core/gguf_reader.c`): overflow-checked; returns -1, which
+  `gguf_read_header` reports as a size overflow.
+- Tests: `test_gguf_loader_checks.c` (wide-head, qwen35, MoE/MLA limits; bad KV head count;
+  padded tables; V2-Lite legacy header accepted), `test_gguf_loader_qwen3moe.c` (gate/up
+  mismatch, per-layer type, down type, padded tables), `test_gguf_q2_0_layout.c` (overflow).
+
+### 2026-11-10 — Loader checks (branch s1-loader)
+- Q2_0 layout detection: `GGUFTensor.q2_0_group`, `q2_0_size()` in `core/gguf_reader.c`,
+  `gguf_dequant_q2_0_g64()`; qwen35 refuses the 64 layout. Test `test_gguf_q2_0_layout`.
+- Shape checks: `tensor_shape_ok()` / `tensor_elems_ok()` / `tensor_has_data()` in
+  `core/gguf_loader.c`, applied in `LOAD_PROJ`, `load_proj_typed`, `norm_to_f32`, `tensor_to_f32`,
+  the DS2/Q3MOE projection macros, embeddings/output and expert stacks. Unused-tensor report:
+  every lookup goes through `loader_find_tensor()` (file-static bitmap during
+  `weights_from_gguf()`); `weights_gguf_last_unused_count()` for tests. Test
+  `test_gguf_loader_checks`.
+- Architecture allow-list: `gguf_arch_check()` (`k_supported_archs`, `k_refused_archs`) called
+  first in `config_from_gguf()`; returns `TN_ERR_UNSUPPORTED`.
+- MoE expert dequant: `gguf_dequant()` type dispatch (`core/gguf_quant.c`) used by
+  `dequant_expert_weight()`; expert stacks of a type without a size are refused at load.
+- Head width: `moe_config_from_gguf()` reads `key_length`/`value_length`/`rope.dimension_count`
+  for every generic-path arch (`arch_uses_generic_loader()`); wide heads use the qwen3moe
+  attention (QK-norm now optional there).
+- Q8_0/Q5_0/Q5_1 zero-copy in `LOAD_PROJ` (`WEIGHT_TYPE_Q8_0/Q5_0/Q5_1`, n_inner % 32 == 0).
+  A/B on werk, SmolLM2-135M Q8_0, `taskset -c 16-23 --threads 8 --max-tokens 128 --ignore-eos`,
+  8 interleaved rounds each vs master 3bd65cd: 140.0 ± 2.5 -> 272.3 ± 6.5 tok/s; max RSS
+  696 -> 308 MiB. Greedy text identical for ~45 tokens, then diverges (Q8_0 activations).
 
 ### 2026-11-09 — libxtc P1/P2: server on fibers, engine proc, device worker
 - New: `api/conn_io.{h,c}` (fiber-aware read/write with deadlines), `engine/engine.{h,c}`

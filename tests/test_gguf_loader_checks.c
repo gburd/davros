@@ -1,0 +1,774 @@
+/*
+ * test_gguf_loader_checks.c — loader refusals and warnings on synthetic,
+ * in-memory GGUF headers (no file, no mmap): tensor shape checks, the
+ * unused-tensor report, the architecture allow-list, head width from
+ * attention.key_length, and Q8_0/Q5 zero-copy projections.
+ */
+#include "core/gguf_reader.h"
+#include "core/gguf_loader.h"
+#include "core/moe_config.h"
+#include "core/moe_weights.h"
+#include "core/weights.h"
+#include "math/simd_dispatch.h"
+#include "core/run_state.h"
+#include "transformer/forward.h"
+#include "transformer/qwen3moe_attention.h"
+#include "transformer/qwen35_attention.h"
+#include <math.h>
+#include "test_harness.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Tiny llama: dim D (8), 2 heads (head 4), 1 kv head, ffn 16, vocab 6, 1 layer. */
+static int D = 8;   /* 32 for the Q8_0 test (32-element blocks) */
+#define H   2
+#define KVH 1
+#define FF  16
+#define V   6
+
+#define MAX_BUFS 64
+static void *g_bufs[MAX_BUFS];
+static int   g_nbufs;
+
+static void free_bufs(void) {
+    for (int i = 0; i < g_nbufs; i++) free(g_bufs[i]);
+    g_nbufs = 0;
+}
+
+static void meta_u32(GGUFHeader *h, const char *key, uint32_t v) {
+    GGUFMeta *m = &h->meta[h->n_meta++];
+    memset(m, 0, sizeof(*m));
+    snprintf(m->key, sizeof(m->key), "%s", key);
+    m->val_type = GGUF_VAL_UINT32;
+    m->val.u32 = v;
+}
+
+static void meta_arch_u32(GGUFHeader *h, const char *suffix, uint32_t v) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.%s", h->arch, suffix);
+    meta_u32(h, k, v);
+}
+
+static GGUFTensor *find_mut(GGUFHeader *h, const char *name) {
+    for (uint64_t i = 0; i < h->n_tensors; i++)
+        if (strcmp(h->tensors[i].name, name) == 0) return &h->tensors[i];
+    return NULL;
+}
+
+/* F32 tensor, dims[0] = ne0 (innermost), dims[1] = ne1 (0 = 1-D). */
+static void tensor_f32(GGUFHeader *h, const char *name, uint64_t ne0, uint64_t ne1) {
+    uint64_t n = ne0 * (ne1 ? ne1 : 1);
+    float *buf = (float *)malloc(n * sizeof(float));
+    for (uint64_t i = 0; i < n; i++) buf[i] = 0.02f * (float)((i * 7) % 11) - 0.1f;
+    g_bufs[g_nbufs++] = buf;
+    GGUFTensor *t = &h->tensors[h->n_tensors++];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->type = GGUF_TYPE_F32;
+    t->data = buf;
+    t->size_bytes = n * sizeof(float);
+    t->n_dims = ne1 ? 2 : 1;
+    t->dims[0] = ne0;
+    t->dims[1] = ne1;
+}
+
+/* head: per-head width; 0 = dim/heads (no key_length key written). */
+static GGUFHeader *build_llama_heads(const char *arch, int heads, int kv_heads, int head) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "%s", arch);
+    int hd = head ? head : D / heads;
+    meta_arch_u32(h, "embedding_length", D);
+    meta_arch_u32(h, "block_count", 1);
+    meta_arch_u32(h, "attention.head_count", (uint32_t)heads);
+    meta_arch_u32(h, "attention.head_count_kv", (uint32_t)kv_heads);
+    meta_arch_u32(h, "feed_forward_length", FF);
+    if (head) {
+        meta_arch_u32(h, "attention.key_length", (uint32_t)head);
+        meta_arch_u32(h, "attention.value_length", (uint32_t)head);
+    }
+    tensor_f32(h, "token_embd.weight", D, V);
+    tensor_f32(h, "output_norm.weight", D, 0);
+    tensor_f32(h, "blk.0.attn_norm.weight", D, 0);
+    tensor_f32(h, "blk.0.ffn_norm.weight", D, 0);
+    tensor_f32(h, "blk.0.attn_q.weight", D, (uint64_t)heads * hd);
+    tensor_f32(h, "blk.0.attn_k.weight", D, (uint64_t)kv_heads * hd);
+    tensor_f32(h, "blk.0.attn_v.weight", D, (uint64_t)kv_heads * hd);
+    tensor_f32(h, "blk.0.attn_output.weight", (uint64_t)heads * hd, D);
+    tensor_f32(h, "blk.0.ffn_gate.weight", D, FF);
+    tensor_f32(h, "blk.0.ffn_up.weight", D, FF);
+    tensor_f32(h, "blk.0.ffn_down.weight", FF, D);
+    return h;
+}
+
+static GGUFHeader *build_llama(const char *arch, int head) {
+    return build_llama_heads(arch, H, KVH, head);
+}
+
+typedef struct {
+    Config cfg;
+    MoEConfig mc;
+    TransformerWeights w;
+    GGUFWeightStore *store;
+    int w_ok, moe_ok;
+} Loaded;
+
+/* Runs the same sequence as load_gguf_model(): config, MoE config, weights.
+ * Returns the first error. */
+static TernaryError load(GGUFHeader *h, Loaded *L) {
+    memset(L, 0, sizeof(*L));
+    TernaryError e = config_from_gguf(&L->cfg, h);
+    if (e != TN_OK) return e;
+    e = moe_config_from_gguf(&L->mc, h);
+    if (e != TN_OK) return e;
+    if (weights_alloc_pointers(&L->w, &L->cfg) != TN_OK) return TN_ERR_OOM;
+    L->w_ok = 1;
+    if (L->mc.is_moe) {
+        if (moe_weights_alloc(&L->w, &L->cfg, &L->mc) != TN_OK) return TN_ERR_OOM;
+        L->moe_ok = 1;
+    }
+    return weights_from_gguf(&L->w, &L->cfg, h, &L->store);
+}
+
+static void unload(Loaded *L, GGUFHeader *h) {
+    if (L->store) weights_free_gguf(L->store);
+    if (L->moe_ok) moe_weights_free(&L->w, &L->mc);
+    if (L->w_ok) weights_free_pointers(&L->w);
+    free_bufs();
+    free(h);
+}
+
+static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits);
+
+/* ── shape checks ─────────────────────────────────────────────────────── */
+
+static void test_llama_fixture_loads(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK, "well-formed llama fixture loads");
+    TEST_ASSERT(weights_gguf_last_unused_count() == 0, "every tensor is used");
+    unload(&L, h);
+}
+
+static void test_wrong_projection_shape_fails(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    /* Same element count as [8, 8], wrong split: no size check would catch it. */
+    GGUFTensor *t = find_mut(h, "blk.0.attn_q.weight");
+    t->dims[0] = 4; t->dims[1] = 16;
+    Loaded L;
+    TEST_ASSERT(load(h, &L) != TN_OK, "attn_q [4,16] instead of [8,8] is refused");
+    unload(&L, h);
+}
+
+static void test_wrong_ffn_shape_fails(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    GGUFTensor *t = find_mut(h, "blk.0.ffn_down.weight");
+    t->dims[0] = D; t->dims[1] = FF;   /* transposed */
+    Loaded L;
+    TEST_ASSERT(load(h, &L) != TN_OK, "transposed ffn_down is refused");
+    unload(&L, h);
+}
+
+static void test_wrong_norm_size_fails(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    GGUFTensor *t = find_mut(h, "blk.0.attn_norm.weight");
+    t->dims[0] = D / 2;
+    Loaded L;
+    TEST_ASSERT(load(h, &L) != TN_OK, "attn_norm with half the elements is refused");
+    unload(&L, h);
+}
+
+static void test_wrong_embedding_shape_fails(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    meta_arch_u32(h, "vocab_size", V + 2);  /* metadata says 8 rows, tensor has 6 */
+    Loaded L;
+    TEST_ASSERT(load(h, &L) != TN_OK, "token_embd with fewer rows than vocab_size is refused");
+    unload(&L, h);
+}
+
+/* A table padded past the vocabulary (rows > vocab_size) loads, and the
+ * first vocab_size rows are used, as before the shape checks. */
+static void test_embedding_rows_past_vocab_load(void) {
+    for (int with_output = 0; with_output < 2; with_output++) {
+        GGUFHeader *h = build_llama("llama", 0);
+        meta_arch_u32(h, "vocab_size", V - 2);
+        /* same fill as token_embd: the tied-head reference below still holds */
+        if (with_output) tensor_f32(h, "output.weight", D, V);
+        Loaded L;
+        RunState s;
+        float ref[V], maxd = INFINITY;
+        int loaded = load(h, &L) == TN_OK;
+        TEST_ASSERT(loaded, with_output ? "token_embd and output.weight with rows > vocab_size load"
+                                        : "token_embd with rows > vocab_size loads");
+        L.cfg.seq_len = 8;
+        if (loaded && L.cfg.vocab_size == V - 2 &&
+            run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, 0) == TN_OK) {
+            float *lg = NULL;
+            for (int pos = 0; pos < 3; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            ref_forward(h, D / H, 3, ref);
+            maxd = 0.0f;
+            for (int v = 0; lg && v < V - 2; v++) {
+                float d = fabsf(lg[v] - ref[v]);
+                if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+            }
+            run_state_free(&s);
+        }
+        TEST_ASSERT(maxd < 1e-4f, "the first vocab_size rows are used");
+        unload(&L, h);
+    }
+}
+
+static void test_missing_data_fails(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    find_mut(h, "blk.0.ffn_up.weight")->data = NULL;  /* what the reader leaves for a truncated tensor */
+    Loaded L;
+    TEST_ASSERT(load(h, &L) != TN_OK, "tensor without data is refused");
+    unload(&L, h);
+}
+
+/* ── unused tensors ───────────────────────────────────────────────────── */
+
+static void test_unused_tensors_counted(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    tensor_f32(h, "rope_freqs.weight", 2, 0);
+    tensor_f32(h, "blk.0.something_new.weight", D, 0);
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK, "extra tensors do not fail the load");
+    TEST_ASSERT(weights_gguf_last_unused_count() == 2, "two unused tensors reported");
+    unload(&L, h);
+}
+
+/* ── architecture allow-list ──────────────────────────────────────────── */
+
+static void test_supported_archs_load(void) {
+    const char *archs[] = { "llama", "qwen2", "bitnet-b1.58", "bitnet" };
+    for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); i++) {
+        GGUFHeader *h = build_llama(archs[i], 0);
+        Loaded L;
+        char msg[96];
+        snprintf(msg, sizeof(msg), "'%s' with llama tensors loads", archs[i]);
+        TEST_ASSERT(load(h, &L) == TN_OK, msg);
+        unload(&L, h);
+    }
+}
+
+static void test_unknown_arch_refused(void) {
+    const char *archs[] = { "foo", "gemma", "gemma2", "gemma3", "phi3", "phi2", "starcoder2" };
+    for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); i++) {
+        GGUFHeader *h = build_llama(archs[i], 0);
+        Config cfg;
+        char msg[96];
+        snprintf(msg, sizeof(msg), "'%s' is refused before any weight is read", archs[i]);
+        TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, msg);
+        free_bufs();
+        free(h);
+    }
+}
+
+static void test_llama_with_experts_refused(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    meta_arch_u32(h, "expert_count", 8);
+    Config cfg;
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "llama + expert_count (Mixtral) refused");
+    free_bufs();
+    free(h);
+
+    h = build_llama("llama", 0);
+    tensor_f32(h, "blk.0.ffn_gate_inp.weight", D, 8);
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "llama + ffn_gate_inp (Mixtral) refused");
+    free_bufs();
+    free(h);
+}
+
+static void test_deepseek2_split_layout_refused(void) {
+    GGUFHeader *h = build_llama("deepseek2", 0);
+    tensor_f32(h, "blk.0.attn_k_b.weight", D, 0);
+    Config cfg;
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "deepseek2 with attn_k_b refused");
+    free_bufs();
+    free(h);
+
+    h = build_llama("deepseek2", 0);
+    tensor_f32(h, "blk.0.attn_q_a.weight", D, 0);
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "deepseek2 with attn_q_a refused");
+    free_bufs();
+    free(h);
+}
+
+/* Metadata-only header (tensor entries without data) for checks that read
+ * no weights: real model shapes without allocating them. */
+static GGUFHeader *build_meta(const char *arch, int dim, int heads, int kv, int ff) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "%s", arch);
+    meta_arch_u32(h, "embedding_length", (uint32_t)dim);
+    meta_arch_u32(h, "block_count", 1);
+    meta_arch_u32(h, "attention.head_count", (uint32_t)heads);
+    meta_arch_u32(h, "attention.head_count_kv", (uint32_t)kv);
+    meta_arch_u32(h, "feed_forward_length", (uint32_t)ff);
+    meta_arch_u32(h, "vocab_size", V);
+    return h;
+}
+
+static void tensor_stub(GGUFHeader *h, const char *name, uint64_t ne0, uint64_t ne1) {
+    GGUFTensor *t = &h->tensors[h->n_tensors++];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->type = GGUF_TYPE_F16;
+    t->n_dims = 2;
+    t->dims[0] = ne0;
+    t->dims[1] = ne1;
+}
+
+/* DeepSeek-V2-Lite (config.json: hidden 2048, intermediate 10944, 16 heads
+ * and KV heads, kv_lora_rank 512, qk_nope/rope/v 128/64/128, 64 routed
+ * experts of 1408, 2 shared, top-6) in the legacy layout: attn_q, unsplit
+ * attn_kv_b, no key_length_mla. */
+static GGUFHeader *build_v2_lite(void) {
+    GGUFHeader *h = build_meta("deepseek2", 2048, 16, 16, 10944);
+    meta_arch_u32(h, "expert_count", 64);
+    meta_arch_u32(h, "expert_used_count", 6);
+    meta_arch_u32(h, "expert_feed_forward_length", 1408);
+    meta_arch_u32(h, "expert_shared_count", 2);
+    meta_arch_u32(h, "leading_dense_block_count", 1);
+    meta_arch_u32(h, "attention.kv_lora_rank", 512);
+    meta_arch_u32(h, "attention.key_length", 192);
+    meta_arch_u32(h, "attention.value_length", 128);
+    meta_arch_u32(h, "rope.dimension_count", 64);
+    tensor_stub(h, "blk.0.attn_q.weight", 2048, 16 * 192);
+    tensor_stub(h, "blk.0.attn_kv_a_mqa.weight", 2048, 512 + 64);
+    tensor_stub(h, "blk.0.attn_kv_b.weight", 512, 16 * (128 + 128));
+    return h;
+}
+
+static void set_meta(GGUFHeader *h, const char *suffix, uint32_t v) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.%s", h->arch, suffix);
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strcmp(h->meta[i].key, k) == 0) { h->meta[i].val.u32 = v; return; }
+    meta_u32(h, k, v);
+}
+
+/* The split-layout and query-LoRA refusals, and the MoE/MLA width checks,
+ * must not catch a V2-Lite file. */
+static void test_deepseek2_legacy_accepted(void) {
+    GGUFHeader *h = build_v2_lite();
+    Config cfg;
+    MoEConfig mc;
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_OK, "legacy deepseek2 (V2-Lite) header passes config_from_gguf");
+    TEST_ASSERT(moe_config_from_gguf(&mc, h) == TN_OK && mc.has_mla && mc.is_moe &&
+                mc.qk_nope_head_dim == 128 && mc.num_experts == 64,
+                "V2-Lite header reads as MLA + MoE");
+    free(h);
+}
+
+/* Expert and MLA widths past the buffers the forward pass writes into. */
+static void test_moe_shape_limits(void) {
+    static const struct { const char *key; uint32_t v; const char *what; } bad[] = {
+        { "expert_count", MOE_MAX_EXPERTS + 1, "deepseek2: expert_count past MOE_MAX_EXPERTS refused" },
+        { "expert_used_count", 65, "deepseek2: expert_used_count > expert_count refused" },
+        { "expert_feed_forward_length", 10945, "deepseek2: expert width > feed_forward_length refused" },
+        { "expert_shared_count", 8, "deepseek2: shared experts wider than feed_forward_length refused" },
+        { "attention.kv_lora_rank", 10944, "deepseek2: kv_lora_rank + rope > feed_forward_length refused" },
+        { "attention.value_length", 129, "deepseek2: value width > dim / heads refused" },
+        { "attention.key_length", 64 + 129, "deepseek2: key width > dim / heads refused" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        GGUFHeader *h = build_v2_lite();
+        set_meta(h, bad[i].key, bad[i].v);
+        MoEConfig mc;
+        TEST_ASSERT(moe_config_from_gguf(&mc, h) == TN_ERR_UNSUPPORTED, bad[i].what);
+        free(h);
+    }
+
+    /* Qwen3-30B-A3B: hidden 2048, intermediate 6144, 32 heads, 4 KV heads,
+     * head_dim 128, 128 experts of 768, top-8. */
+    for (int i = 0; i < 3; i++) {
+        GGUFHeader *h = build_meta("qwen3moe", 2048, 32, 4, 6144);
+        meta_arch_u32(h, "expert_count", i == 1 ? 1024 : 128);
+        meta_arch_u32(h, "expert_used_count", 8);
+        meta_arch_u32(h, "expert_feed_forward_length", i == 2 ? 6145 : 768);
+        meta_arch_u32(h, "attention.key_length", 128);
+        MoEConfig mc;
+        TernaryError e = moe_config_from_gguf(&mc, h);
+        if (i == 0) TEST_ASSERT(e == TN_OK, "Qwen3-30B-A3B shape accepted");
+        if (i == 1) TEST_ASSERT(e == TN_ERR_UNSUPPORTED, "qwen3moe: 1024 experts refused");
+        if (i == 2) TEST_ASSERT(e == TN_ERR_UNSUPPORTED, "qwen3moe: expert width > feed_forward_length refused");
+        free(h);
+    }
+}
+
+/* ── head width from attention.key_length ────────────────────────────── */
+
+static const float *tdata(GGUFHeader *h, const char *name) { return (const float *)find_mut(h, name)->data; }
+
+static void ref_rmsnorm(float *o, const float *x, const float *w, int n) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    ss = 1.0f / sqrtf(ss / (float)n + 1e-5f);
+    for (int i = 0; i < n; i++) o[i] = x[i] * ss * w[i];
+}
+
+static void ref_matvec(float *o, const float *x, const float *w, int n, int d) {
+    for (int r = 0; r < d; r++) {
+        float acc = 0.0f;
+        for (int i = 0; i < n; i++) acc += w[(size_t)r * n + i] * x[i];
+        o[r] = acc;
+    }
+}
+
+static float bf16_trunc(float f) {
+    uint32_t u; memcpy(&u, &f, 4); u &= 0xFFFF0000u; memcpy(&f, &u, 4); return f;
+}
+
+/* Scalar llama forward (NORM rope, theta 10000, no output.weight -> tied
+ * BF16 head) for a 1-layer model with head width hd; returns logits of the
+ * last of n_pos tokens 1, 2, ... */
+static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
+    enum { MAXP = 4 };
+    const int qw = H * hd, kw = KVH * hd;
+    float kc[MAXP][KVH * 16], vc[MAXP][KVH * 16];
+    float x[D], xb[D], q[H * 16], o[H * 16], ffa[FF], ffb[FF], tmp[D];
+    for (int pos = 0; pos < n_pos; pos++) {
+        int tok = pos + 1;
+        for (int i = 0; i < D; i++) x[i] = bf16_trunc(tdata(h, "token_embd.weight")[tok * D + i]);
+        ref_rmsnorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), D);
+        ref_matvec(q, xb, tdata(h, "blk.0.attn_q.weight"), D, qw);
+        ref_matvec(kc[pos], xb, tdata(h, "blk.0.attn_k.weight"), D, kw);
+        ref_matvec(vc[pos], xb, tdata(h, "blk.0.attn_v.weight"), D, kw);
+        for (int hh = 0; hh < H + KVH; hh++) {     /* NORM rope: adjacent pairs */
+            float *v = hh < H ? q + hh * hd : kc[pos] + (hh - H) * hd;
+            for (int i = 0; i < hd / 2; i++) {
+                float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)hd);
+                float c = cosf(th), sn = sinf(th), a = v[2 * i], b = v[2 * i + 1];
+                v[2 * i] = a * c - b * sn;
+                v[2 * i + 1] = a * sn + b * c;
+            }
+        }
+        for (int hh = 0; hh < H; hh++) {
+            int kh = hh / (H / KVH);
+            float att[MAXP], mx = -1e30f, sum = 0.0f;
+            for (int t = 0; t <= pos; t++) {
+                float sc = 0.0f;
+                for (int i = 0; i < hd; i++) sc += q[hh * hd + i] * kc[t][kh * hd + i];
+                att[t] = sc / sqrtf((float)hd);
+                if (att[t] > mx) mx = att[t];
+            }
+            for (int t = 0; t <= pos; t++) { att[t] = expf(att[t] - mx); sum += att[t]; }
+            for (int i = 0; i < hd; i++) {
+                float acc = 0.0f;
+                for (int t = 0; t <= pos; t++) acc += att[t] / sum * vc[t][kh * hd + i];
+                o[hh * hd + i] = acc;
+            }
+        }
+        ref_matvec(tmp, o, tdata(h, "blk.0.attn_output.weight"), qw, D);
+        for (int i = 0; i < D; i++) x[i] += tmp[i];
+        ref_rmsnorm(xb, x, tdata(h, "blk.0.ffn_norm.weight"), D);
+        ref_matvec(ffa, xb, tdata(h, "blk.0.ffn_gate.weight"), D, FF);
+        ref_matvec(ffb, xb, tdata(h, "blk.0.ffn_up.weight"), D, FF);
+        for (int i = 0; i < FF; i++) ffa[i] = ffa[i] / (1.0f + expf(-ffa[i])) * ffb[i];
+        ref_matvec(tmp, ffa, tdata(h, "blk.0.ffn_down.weight"), FF, D);
+        for (int i = 0; i < D; i++) x[i] += tmp[i];
+    }
+    ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), D);
+    for (int v = 0; v < V; v++) {
+        float acc = 0.0f;
+        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+        logits[v] = acc;
+    }
+}
+
+/* Loads the fixture, runs n_pos tokens, compares the last logits with the
+ * scalar reference. */
+static float forward_vs_ref(GGUFHeader *h, int hd, int n_pos, int *ran) {
+    Loaded L;
+    RunState s;
+    float ref[V], maxd = 0.0f;
+    *ran = 0;
+    if (load(h, &L) != TN_OK) { unload(&L, h); return INFINITY; }
+    L.cfg.seq_len = 8;
+    if (run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, L.mc.has_qk_norm) == TN_OK) {
+        if (qwen3moe_run_state_alloc(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
+            float *lg = NULL;
+            for (int pos = 0; pos < n_pos; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            ref_forward(h, hd, n_pos, ref);
+            for (int v = 0; lg && v < V; v++) {
+                float d = fabsf(lg[v] - ref[v]);
+                if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+            }
+            *ran = lg != NULL;
+            qwen3moe_run_state_free(&s, &L.cfg);
+        }
+        run_state_free(&s);
+    }
+    unload(&L, h);
+    return maxd;
+}
+
+static void test_default_head_matches_reference(void) {
+    int ran;
+    float d = forward_vs_ref(build_llama("llama", 0), D / H, 3, &ran);
+    TEST_ASSERT(ran && d < 1e-4f, "dim/n_heads llama matches the scalar reference");
+}
+
+static void test_key_length_head_matches_reference(void) {
+    /* Mistral-Nemo shape in miniature: head width 8, dim/n_heads 4. */
+    int ran;
+    float d = forward_vs_ref(build_llama("llama", 8), 8, 3, &ran);
+    TEST_ASSERT(ran && d < 1e-4f, "key_length head width (8 != 8/2) matches the scalar reference");
+}
+
+static void test_head_mismatches_refused(void) {
+    GGUFHeader *h = build_llama("llama", 8);
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strcmp(h->meta[i].key, "llama.attention.value_length") == 0) { h->meta[i].val.u32 = 4; }
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "value_length != key_length refused");
+    unload(&L, h);
+
+    h = build_llama("llama", 8);
+    meta_arch_u32(h, "rope.dimension_count", 4);
+    TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "partial rotary (rope dims 4 of 8) refused");
+    unload(&L, h);
+
+    h = build_llama("qwen2", 8);
+    tensor_f32(h, "blk.0.attn_q.bias", (uint64_t)H * 8, 0);
+    TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "Q bias with a key_length head width refused");
+    unload(&L, h);
+}
+
+/* A KV head count of 0 divided by zero in the attention; one that does not
+ * divide the head count mapped heads past the KV cache. */
+static void test_bad_kv_head_count_refused(void) {
+    static const int kv[2] = { 0, 3 };
+    for (int i = 0; i < 2; i++) {
+        GGUFHeader *h = build_llama_heads("llama", 4, kv[i], 0);
+        Config cfg;
+        TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_INVALID_CONFIG,
+                    kv[i] ? "head_count_kv 3 with 4 heads refused" : "head_count_kv 0 refused");
+        free_bufs();
+        free(h);
+    }
+}
+
+/* ── head shapes past the wide-head attention's buffers ───────────────── */
+
+/* The independent-head-width attention (qwen3moe_attention.c) runs in fixed
+ * static buffers; a file past QWEN3MOE_MAX_* overflowed them. */
+static void test_wide_head_limits(void) {
+    static const struct { int heads, kv, hd; const char *what; } over[] = {
+        { 2, 1, QWEN3MOE_MAX_HEAD_DIM + 1, "head width past QWEN3MOE_MAX_HEAD_DIM" },
+        { QWEN3MOE_MAX_HEADS + 1, 1, 8, "head count past QWEN3MOE_MAX_HEADS" },
+        { QWEN3MOE_MAX_HEADS, 1, 2 * QWEN3MOE_MAX_Q_WIDTH / QWEN3MOE_MAX_HEADS,
+          "heads x width past QWEN3MOE_MAX_Q_WIDTH" },
+        { 32, 32, QWEN3MOE_MAX_KV_WIDTH / 16, "KV heads x width past QWEN3MOE_MAX_KV_WIDTH" },
+    };
+    static const char *const archs[] = { "llama", "qwen3" };
+    for (size_t a = 0; a < 2; a++) {
+        for (size_t i = 0; i < sizeof(over) / sizeof(over[0]); i++) {
+            GGUFHeader *h = build_llama_heads(archs[a], over[i].heads, over[i].kv, over[i].hd);
+            Loaded L;
+            char msg[128];
+            snprintf(msg, sizeof(msg), "%s: %s refused", archs[a], over[i].what);
+            TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, msg);
+            unload(&L, h);
+        }
+    }
+
+    /* At every limit at once: loads, and a forward pass stays inside the
+     * buffers (ASan). dim >= n_heads, as in real models (RunState sizes its
+     * generic buffers with dim / n_heads). */
+    D = 2 * QWEN3MOE_MAX_HEADS;
+    static const struct { int heads, kv, hd; } at[] = {
+        { QWEN3MOE_MAX_Q_WIDTH / QWEN3MOE_MAX_HEAD_DIM,
+          QWEN3MOE_MAX_KV_WIDTH / QWEN3MOE_MAX_HEAD_DIM, QWEN3MOE_MAX_HEAD_DIM },
+        { QWEN3MOE_MAX_HEADS, QWEN3MOE_MAX_KV_WIDTH / (QWEN3MOE_MAX_Q_WIDTH / QWEN3MOE_MAX_HEADS),
+          QWEN3MOE_MAX_Q_WIDTH / QWEN3MOE_MAX_HEADS },
+    };
+    for (size_t i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+        GGUFHeader *h = build_llama_heads("llama", at[i].heads, at[i].kv, at[i].hd);
+        Loaded L;
+        RunState s;
+        int ran = 0;
+        int loaded = load(h, &L) == TN_OK;
+        TEST_ASSERT(loaded, "head shape at the buffer limits loads");
+        L.cfg.seq_len = 4;
+        if (loaded && L.mc.has_qk_norm &&
+            run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, 1) == TN_OK) {
+            if (qwen3moe_run_state_alloc(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
+                float *lg = NULL;
+                for (int pos = 0; pos < 2; pos++)
+                    lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+                ran = lg && isfinite(lg[0]);
+                qwen3moe_run_state_free(&s, &L.cfg);
+            }
+            run_state_free(&s);
+        }
+        TEST_ASSERT(ran, "forward pass at the buffer limits runs");
+        unload(&L, h);
+    }
+    D = 8;
+}
+
+/* qwen3moe files run the same attention; the check applies to them too. */
+static void test_qwen3moe_head_limits(void) {
+    static const int hd[2] = { QWEN3MOE_MAX_HEAD_DIM + 1, QWEN3MOE_MAX_HEAD_DIM };
+    for (int i = 0; i < 2; i++) {
+        GGUFHeader *h = build_llama_heads("qwen3moe", 2, 1, hd[i]);
+        meta_arch_u32(h, "expert_count", 2);
+        meta_arch_u32(h, "expert_used_count", 1);
+        meta_arch_u32(h, "expert_feed_forward_length", 4);
+        Config cfg;
+        MoEConfig mc;
+        TEST_ASSERT(config_from_gguf(&cfg, h) == TN_OK, "qwen3moe config reads");
+        TernaryError e = moe_config_from_gguf(&mc, h);
+        if (i == 0) TEST_ASSERT(e == TN_ERR_UNSUPPORTED, "qwen3moe head width past the limit refused");
+        else        TEST_ASSERT(e == TN_OK, "qwen3moe head width at the limit accepted");
+        free_bufs();
+        free(h);
+    }
+}
+
+/* qwen35_attention.c has fixed static buffers too (Q35_MAX_*). The
+ * Bonsai-27B shape is accepted; a shape past each bound is refused. */
+static void test_qwen35_shape_limits(void) {
+    /* heads, kv, key_length, groups, state, time_step_rank, inner, want_ok */
+    static const struct { int h, kv, kl, g, st, tsr, inner, ok; const char *what; } c[] = {
+        { 24, 4, 256, 16, 128, 48, 6144, 1, "Bonsai-27B shape accepted" },
+        { 24, 4, 512, 16, 128, 48, 6144, 0, "2 x heads x width past Q35_MAX_Q_WIDTH refused" },
+        { 24, 4, 256, 64, 128, 48, 6144, 0, "conv width past Q35_MAX_CONV_DIM refused" },
+        { 24, 4, 256, 16, 128, 65, 8320, 0, "inner size past Q35_MAX_KV_WIDTH refused" },
+        { 24, 4, 256, 16, Q35_MAX_HEAD_DIM + 1, 4, 4 * (Q35_MAX_HEAD_DIM + 1), 0,
+          "ssm state past Q35_MAX_HEAD_DIM refused" },
+        { 24, 4, 256, 16, 128, 47, 6144, 0, "time_step_rank x state != inner refused" },
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        GGUFHeader *h = build_llama_heads("qwen35", c[i].h, c[i].kv, 0);
+        meta_arch_u32(h, "attention.key_length", (uint32_t)c[i].kl);
+        meta_arch_u32(h, "ssm.group_count", (uint32_t)c[i].g);
+        meta_arch_u32(h, "ssm.state_size", (uint32_t)c[i].st);
+        meta_arch_u32(h, "ssm.time_step_rank", (uint32_t)c[i].tsr);
+        meta_arch_u32(h, "ssm.inner_size", (uint32_t)c[i].inner);
+        Config cfg;
+        MoEConfig mc;
+        TEST_ASSERT(config_from_gguf(&cfg, h) == TN_OK, "qwen35 config reads");
+        TernaryError e = moe_config_from_gguf(&mc, h);
+        TEST_ASSERT(c[i].ok ? e == TN_OK : e == TN_ERR_UNSUPPORTED, c[i].what);
+        free_bufs();
+        free(h);
+    }
+}
+
+/* ── Q8_0 projections stay zero-copy ──────────────────────────────────── */
+
+static uint16_t f32_to_f16(float f) {   /* round to nearest, normal range only */
+    uint32_t u; memcpy(&u, &f, 4);
+    uint32_t sign = (u >> 16) & 0x8000u, e = (u >> 23) & 0xFFu, m = u & 0x7FFFFFu;
+    if (e < 113) return (uint16_t)sign;
+    uint32_t h = sign | ((e - 112) << 10) | (m >> 13);
+    if (m & 0x1000u) h++;
+    return (uint16_t)h;
+}
+
+/* Re-encode an F32 tensor as Q8_0 and store the decoded values back into
+ * its F32 buffer (the reference then uses exactly the quantized weights). */
+static void to_q8_0(GGUFHeader *h, const char *name) {
+    GGUFTensor *t = find_mut(h, name);
+    float *f = (float *)t->data;
+    size_t n = t->dims[0] * t->dims[1], nb = n / 32;
+    uint8_t *q = (uint8_t *)malloc(nb * 34);
+    g_bufs[g_nbufs++] = q;
+    for (size_t b = 0; b < nb; b++) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; i++) if (fabsf(f[b * 32 + i]) > amax) amax = fabsf(f[b * 32 + i]);
+        uint16_t dh = f32_to_f16(amax / 127.0f);
+        memcpy(q + b * 34, &dh, 2);
+        float d = 0.0f;
+        {   /* decode the stored half */
+            uint32_t e = (dh >> 10) & 0x1F, m = dh & 0x3FF, u = e ? (((e + 112) << 23) | (m << 13)) : 0;
+            memcpy(&d, &u, 4);
+        }
+        for (int i = 0; i < 32; i++) {
+            int v = d > 0.0f ? (int)lroundf(f[b * 32 + i] / d) : 0;
+            if (v > 127) v = 127;
+            if (v < -127) v = -127;
+            q[b * 34 + 2 + i] = (uint8_t)(int8_t)v;
+            f[b * 32 + i] = (float)v * d;
+        }
+    }
+    /* the F32 copy stays in g_bufs for the reference; point the tensor at Q8_0 */
+    t->type = GGUF_TYPE_Q8_0;
+    t->data = q;
+    t->size_bytes = nb * 34;
+}
+
+static void test_q8_0_projections_zero_copy(void) {
+    D = 32;
+    GGUFHeader *h = build_llama("llama", 0);
+    static const char *const proj[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                                         "blk.0.attn_v.weight", "blk.0.attn_output.weight",
+                                         "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight" };
+    const float *f32[6];
+    for (int i = 0; i < 6; i++) { f32[i] = (const float *)find_mut(h, proj[i])->data; to_q8_0(h, proj[i]); }
+
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK, "Q8_0 fixture loads");
+    TEST_ASSERT(L.w.wq_type[0] == WEIGHT_TYPE_Q8_0 && L.w.w1_type[0] == WEIGHT_TYPE_Q8_0 &&
+                L.w.wo_type[0] == WEIGHT_TYPE_Q8_0, "Q8_0 projections are kept as Q8_0");
+    TEST_ASSERT(L.w.wq[0] == (const tn_i8 *)find_mut(h, proj[0])->data, "attn_q points into the file (zero-copy)");
+    TEST_ASSERT(L.w.w2_type[0] == WEIGHT_TYPE_F32, "ffn_down (F32 in the file) stays F32");
+
+    RunState s;
+    float ref[32];
+    float *lg = NULL;
+    L.cfg.seq_len = 8;
+    if (run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, 0) == TN_OK) {
+        for (int pos = 0; pos < 3; pos++) lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        /* reference reads F32 data: point the tensors back at the decoded copies */
+        for (int i = 0; i < 6; i++) find_mut(h, proj[i])->data = f32[i];
+        ref_forward(h, D / H, 3, ref);
+        float maxd = 0.0f, maxr = 0.0f;
+        for (int v = 0; lg && v < V; v++) {
+            float d = fabsf(lg[v] - ref[v]);
+            if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+            if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
+        }
+        /* integer kernels quantize the activations to Q8_0 too (~0.4 % per element) */
+        TEST_ASSERT(lg && maxd < 0.02f * maxr + 1e-3f, "Q8_0 forward matches the decoded-weight reference");
+        run_state_free(&s);
+    }
+    unload(&L, h);
+    D = 8;
+}
+
+int main(void) {
+    tn_simd_init();
+    RUN_TEST(test_llama_fixture_loads);
+    RUN_TEST(test_wrong_projection_shape_fails);
+    RUN_TEST(test_wrong_ffn_shape_fails);
+    RUN_TEST(test_wrong_norm_size_fails);
+    RUN_TEST(test_wrong_embedding_shape_fails);
+    RUN_TEST(test_embedding_rows_past_vocab_load);
+    RUN_TEST(test_missing_data_fails);
+    RUN_TEST(test_unused_tensors_counted);
+    RUN_TEST(test_supported_archs_load);
+    RUN_TEST(test_unknown_arch_refused);
+    RUN_TEST(test_llama_with_experts_refused);
+    RUN_TEST(test_deepseek2_split_layout_refused);
+    RUN_TEST(test_deepseek2_legacy_accepted);
+    RUN_TEST(test_moe_shape_limits);
+    RUN_TEST(test_default_head_matches_reference);
+    RUN_TEST(test_key_length_head_matches_reference);
+    RUN_TEST(test_head_mismatches_refused);
+    RUN_TEST(test_bad_kv_head_count_refused);
+    RUN_TEST(test_wide_head_limits);
+    RUN_TEST(test_qwen3moe_head_limits);
+    RUN_TEST(test_qwen35_shape_limits);
+    RUN_TEST(test_q8_0_projections_zero_copy);
+    TEST_SUMMARY();
+}

@@ -184,9 +184,8 @@ static size_t gguf_block_size(GGUFType t) {
         case GGUF_TYPE_IQ1_M:   return 56;  /* qs[32] + qh[16] + scales[8], no top-level d */
         case GGUF_TYPE_IQ4_XS:  return 136; /* d(2) + scales_h(2) + scales_l[4] + qs[128] */
         /* PrismML's group-128 packing (see gguf_quant.c's gguf_dequant_q2_0
-         * comment) — NOT mainline ggml's canonical group-64 block_q2_0.
-         * size_bytes computed here is informational only (t->data is
-         * located via the offset stored in the file, not via this table). */
+         * comment). Mainline ggml's group-64 layout is detected per tensor
+         * by q2_0_size() below. */
         case GGUF_TYPE_Q2_0: return 2 + 32;  /* scale(f16) + 32 bytes (2 bits × 128) = 128 weights */
         case GGUF_TYPE_I8:   return 1;
         case GGUF_TYPE_I16:  return 2;
@@ -250,6 +249,37 @@ static int tensor_size_bytes(const GGUFTensor *t, size_t *out) {
     size_t block_el = gguf_block_elems(t->type);
     size_t n_blocks = n_elems / block_el + (n_elems % block_el != 0);
     return tn_size_mul_overflow(n_blocks, gguf_block_size(t->type), out) ? -1 : 0;
+}
+
+/* Q2_0 layout (2026-11-10): both layouts carry type id 42 and the file does
+ * not say which one it uses. The bytes from the tensor's offset to the next
+ * tensor (or the end of the data) do: 64-element blocks take n/64*18 bytes,
+ * 128-element blocks n/128*34. Tensors are packed with less than `align`
+ * bytes of padding, so the larger size is chosen only when it fits and the
+ * two differ by at least `align`; a tensor whose count is not a multiple of
+ * 128 can only be the 64 layout. `align` must be the file's tensor alignment
+ * (general.alignment). Sets t->q2_0_group and *out (bytes); -1 when the
+ * element count or byte size overflows size_t.
+ * shortcut: tensors under 64 * align elements are ambiguous and taken as
+ * group 128 (the only Q2_0 models known to run are PrismML's); a file mixing
+ * layouts per tensor that small would decode wrong. */
+static int q2_0_size(const GGUFHeader *hdr, GGUFTensor *t, size_t align, size_t *out) {
+    size_t n = 1, s128, s64;
+    for (uint32_t i = 0; i < t->n_dims; i++)
+        if ((uint64_t)(size_t)t->dims[i] != t->dims[i] ||
+            tn_size_mul_overflow(n, (size_t)t->dims[i], &n)) return -1;
+    if (tn_size_mul_overflow(n / 128 + (n % 128 != 0), 34, &s128) ||
+        tn_size_mul_overflow(n / 64 + (n % 64 != 0), 18, &s64)) return -1;
+    uint64_t end = hdr->data_region_size;
+    for (uint64_t j = 0; j < hdr->n_tensors; j++) {
+        uint64_t o = hdr->tensors[j].offset;
+        if (o > t->offset && o < end) end = o;
+    }
+    uint64_t span = t->offset <= end ? end - t->offset : 0;
+    int g64 = (n % 128 != 0) || (s64 - s128 >= align && span >= s64);
+    t->q2_0_group = g64 ? 64 : 128;
+    *out = g64 ? s64 : s128;
+    return 0;
 }
 
 /* ── Vision tensor name patterns ────────────────────────────────────────── */
@@ -408,17 +438,20 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
     /* Resolve tensor data pointers */
     for (uint64_t i = 0; i < hdr->n_tensors; i++) {
         GGUFTensor *t = &hdr->tensors[i];
-        size_t sz;
-        if (tensor_size_bytes(t, &sz) != 0) {
+        size_t sz = 0;
+        /* Q2_0's byte size depends on its block layout (q2_0_size, which
+         * needs the file's alignment); every other type has one size. */
+        int bad = t->type == GGUF_TYPE_Q2_0 ? q2_0_size(hdr, t, alignment, &sz) != 0
+                                             : tensor_size_bytes(t, &sz) != 0;
+        if (bad) {
             fprintf(stderr, "[gguf] tensor '%s': size in bytes overflows\n", t->name);
             return TN_ERR_INVALID_WEIGHTS;
         }
         /* 2026-10-18: also require the whole tensor to fit. Only the start
          * offset was checked, so a truncated file handed kernels a pointer
-         * whose tail ran past the mapping. Q2_0's size is informational
-         * (PrismML packing, see gguf_block_size), so it keeps the old rule. */
+         * whose tail ran past the mapping. */
         int fits = t->offset <= hdr->data_region_size &&
-                   (t->type == GGUF_TYPE_Q2_0 || sz <= hdr->data_region_size - t->offset);
+                   sz <= hdr->data_region_size - t->offset;
         if (!fits) {
             if (t->offset <= hdr->data_region_size)
                 fprintf(stderr, "[gguf] tensor '%s' extends past the end of the file (truncated?)\n", t->name);

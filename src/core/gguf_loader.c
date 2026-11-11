@@ -9,10 +9,78 @@
 #include "memory/mapped_file.h"
 #include "math/rope.h"
 #include "core/unpack.h"
+#include "transformer/qwen3moe_attention.h"
+#include "transformer/qwen35_attention.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+
+/* ── Consumed-tensor tracking (2026-11-10) ─────────────────────────────────
+ * Every tensor lookup in this file goes through loader_find_tensor(), which
+ * marks the tensor as used while weights_from_gguf() runs; afterwards the
+ * tensors nobody looked up are reported. shortcut: file-static state, so two
+ * loads must not run concurrently (they run one after the other today:
+ * primary, then draft / PRM model); move it into a load context if that
+ * changes. */
+static unsigned char   *g_used;
+static const GGUFHeader *g_used_hdr;
+
+static const GGUFTensor *loader_find_tensor(const GGUFHeader *hdr, const char *name) {
+    const GGUFTensor *t = gguf_find_tensor(hdr, name);
+    if (t && g_used && hdr == g_used_hdr) g_used[t - hdr->tensors] = 1;
+    return t;
+}
+#define gguf_find_tensor(hdr, name) loader_find_tensor((hdr), (name))
+
+static uint64_t tensor_elems(const GGUFTensor *t) {
+    uint64_t n = 1;
+    for (uint32_t i = 0; i < t->n_dims; i++) n *= t->dims[i];
+    return n;
+}
+
+static int tensor_has_data(const GGUFTensor *t) {
+    if (t->data) return 1;
+    fprintf(stderr, "[gguf_loader] tensor '%s' has no data in the file (truncated?)\n", t->name);
+    return 0;
+}
+
+/* Shape check: ne0 is the innermost (input) dimension, ne1 the row count
+ * (0 for a 1-D tensor). Dimensions past n_dims count as 1, as in ggml. */
+static int tensor_shape_ok(const GGUFTensor *t, uint64_t ne0, uint64_t ne1) {
+    if (!tensor_has_data(t)) return 0;
+    const uint64_t want[4] = { ne0, ne1 ? ne1 : 1, 1, 1 };
+    int ok = 1;
+    for (int i = 0; i < 4; i++)
+        if ((i < (int)t->n_dims ? t->dims[i] : 1) != want[i]) ok = 0;
+    if (!ok) {
+        fprintf(stderr, "[gguf_loader] tensor '%s' has shape [", t->name);
+        for (uint32_t i = 0; i < t->n_dims; i++)
+            fprintf(stderr, "%s%llu", i ? ", " : "", (unsigned long long)t->dims[i]);
+        if (ne1) fprintf(stderr, "], expected [%llu, %llu]\n",
+                         (unsigned long long)ne0, (unsigned long long)ne1);
+        else     fprintf(stderr, "], expected [%llu]\n", (unsigned long long)ne0);
+    }
+    return ok;
+}
+
+/* Embedding / output tables: [dim, rows] with at least `rows` rows. The
+ * loader reads the first `rows` (vocab_size) rows; files whose table is
+ * padded past the vocabulary loaded that way before the shape checks. */
+static int tensor_table_ok(const GGUFTensor *t, uint64_t dim, uint64_t rows) {
+    if (t->n_dims == 2 && t->dims[0] == dim && t->dims[1] > rows) return tensor_has_data(t);
+    return tensor_shape_ok(t, dim, rows);
+}
+
+/* Element-count check for tensors whose dimension split varies between
+ * converters (norm vectors, conv kernels, stacked experts). */
+static int tensor_elems_ok(const GGUFTensor *t, size_t n_elems) {
+    if (!tensor_has_data(t)) return 0;
+    if (tensor_elems(t) == (uint64_t)n_elems) return 1;
+    fprintf(stderr, "[gguf_loader] tensor '%s' has %llu elements, expected %zu\n",
+            t->name, (unsigned long long)tensor_elems(t), n_elems);
+    return 0;
+}
 
 /* Round-to-nearest-even float32 -> bf16 (truncate the low 16 mantissa bits
  * after rounding, not a plain truncation — avoids a small but real one-sided
@@ -75,10 +143,12 @@ static float f16_to_f32(uint16_t h) {
     float f; memcpy(&f, &bits, 4); return f;
 }
 
-/* Allocate a float32 buffer (n_elems floats), fill from tensor data, add to store.
- * Returns NULL and prints a message for unsupported types. */
-static float *tensor_to_f32(const GGUFTensor *t, size_t n_elems,
-                              GGUFWeightStore *store) {
+/* Allocate a float32 buffer (n_elems floats), fill it from the first n_elems
+ * elements of the tensor, add to store. The caller has checked the tensor
+ * holds at least that many. Returns NULL and prints a message for
+ * unsupported types. */
+static float *tensor_decode_f32(const GGUFTensor *t, size_t n_elems,
+                                GGUFWeightStore *store) {
     float *buf = (float *)malloc(n_elems * sizeof(float));
     if (!buf) return NULL;
 
@@ -125,7 +195,8 @@ static float *tensor_to_f32(const GGUFTensor *t, size_t n_elems,
         gguf_dequant_iq4_nl(buf, t->data, n_elems);
         break;
     case GGUF_TYPE_Q2_0:
-        gguf_dequant_q2_0(buf, t->data, n_elems);
+        if (t->q2_0_group == 64) gguf_dequant_q2_0_g64(buf, t->data, n_elems);
+        else                     gguf_dequant_q2_0(buf, t->data, n_elems);
         break;
     case GGUF_TYPE_Q4_1:
         gguf_dequant_q4_1(buf, t->data, n_elems);
@@ -174,6 +245,13 @@ static float *tensor_to_f32(const GGUFTensor *t, size_t n_elems,
     return buf;
 }
 
+/* tensor_decode_f32() of a tensor that has exactly n_elems elements. */
+static float *tensor_to_f32(const GGUFTensor *t, size_t n_elems,
+                              GGUFWeightStore *store) {
+    if (!tensor_elems_ok(t, n_elems)) return NULL;
+    return tensor_decode_f32(t, n_elems, store);
+}
+
 /* ── Norm-weight helper: F32 → zero-copy; F16/BF16 → dequant into store ─── */
 
 static float *norm_to_f32(const GGUFHeader *hdr, const char *name,
@@ -183,16 +261,104 @@ static float *norm_to_f32(const GGUFHeader *hdr, const char *name,
         fprintf(stderr, "[gguf_loader] missing norm tensor '%s'\n", name);
         return NULL;
     }
+    if (!tensor_elems_ok(t, n_elems)) return NULL;
     if (t->type == GGUF_TYPE_F32) {
         return (float *)t->data; /* zero-copy from mmap */
     }
     return tensor_to_f32(t, n_elems, store);
 }
 
+/* ── Architecture allow-list (2026-11-10) ─────────────────────────────────
+ * Only architectures with a loader and a forward path that match the model
+ * are accepted; anything else used to run the generic dense path whenever
+ * the tensor names matched, and produced wrong text. Sources: the special
+ * loaders below (deepseek2, mamba, qwen35, qwen3moe), the generic path's
+ * Qwen2 biases and Qwen3 QK-norm, the BitNet ReLU² branch, and the README
+ * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
+static const char *const k_supported_archs[] = {
+    "llama", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "bitnet*", NULL
+};
+
+/* Families whose names the generic path would accept but whose models it
+ * runs wrong; refused with the reason (research report §1.1). */
+static const struct { const char *prefix; const char *why; } k_refused_archs[] = {
+    { "gemma", "needs the embedding scale, GELU FFN, post-norms and logit soft-capping, "
+               "which davros does not implement" },
+    { "phi3",  "fused attn_qkv and gate+up tensors are not split by the loader" },
+    { "phi",   "partial rotary embedding and fused QKV are not implemented" },
+    { NULL, NULL }
+};
+
+/* Architectures loaded by the generic dense path of weights_from_gguf(). */
+static int arch_uses_generic_loader(const char *arch) {
+    return strcmp(arch, "llama") == 0 || strcmp(arch, "qwen2") == 0 ||
+           strcmp(arch, "qwen3") == 0 || strncmp(arch, "bitnet", 6) == 0;
+}
+
+static int arch_supported(const char *arch) {
+    for (int i = 0; k_supported_archs[i]; i++) {
+        const char *a = k_supported_archs[i];
+        size_t n = strlen(a);
+        if (a[n - 1] == '*' ? strncmp(arch, a, n - 1) == 0 : strcmp(arch, a) == 0) return 1;
+    }
+    return 0;
+}
+
+static void print_supported_archs(void) {
+    fprintf(stderr, "[gguf_loader] supported architectures:");
+    for (int i = 0; k_supported_archs[i]; i++)
+        fprintf(stderr, "%s %s", i ? "," : "", k_supported_archs[i]);
+    fprintf(stderr, "\n");
+}
+
+static TernaryError arch_refuse(const char *arch, const char *why) {
+    fprintf(stderr, "[gguf_loader] unsupported model architecture '%s'%s%s\n",
+            arch, why ? ": " : "", why ? why : "");
+    print_supported_archs();
+    return TN_ERR_UNSUPPORTED;
+}
+
+static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
+    const char *arch = hdr->arch;
+    for (int i = 0; k_refused_archs[i].prefix; i++)
+        if (strncmp(arch, k_refused_archs[i].prefix, strlen(k_refused_archs[i].prefix)) == 0)
+            return arch_refuse(arch, k_refused_archs[i].why);
+    if (!arch_supported(arch)) return arch_refuse(arch, NULL);
+
+    /* Routed experts in a dense architecture (Mixtral and others are
+     * converted as "llama" plus *_exps tensors): only deepseek2 and qwen3moe
+     * have MoE loaders. */
+    if (strcmp(arch, "deepseek2") != 0 && strcmp(arch, "qwen3moe") != 0) {
+        char k[128];
+        snprintf(k, sizeof(k), "%s.expert_count", arch);
+        if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
+            gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
+            return arch_refuse(arch, "mixture-of-experts layers (e.g. Mixtral) are only "
+                                     "supported for deepseek2 and qwen3moe");
+    }
+    /* DeepSeek: only the legacy layout (one attn_q, unsplit attn_kv_b) is
+     * implemented (report §1.4). */
+    if (strcmp(arch, "deepseek2") == 0) {
+        if (gguf_find_tensor(hdr, "blk.0.attn_k_b.weight") ||
+            gguf_meta_find(hdr, "deepseek2.attention.key_length_mla"))
+            return arch_refuse(arch, "this file uses the split attn_k_b/attn_v_b layout of "
+                                     "current llama.cpp conversions; only the legacy layout "
+                                     "with attn_kv_b is supported");
+        if (gguf_find_tensor(hdr, "blk.0.attn_q_a.weight"))
+            return arch_refuse(arch, "query LoRA projections (attn_q_a/attn_q_b, DeepSeek-V2 "
+                                     "full / V3) are not supported; DeepSeek-V2-Lite is");
+    }
+    return TN_OK;
+}
+
 /* ── config_from_gguf() ───────────────────────────────────────────────────── */
 
 TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     memset(cfg, 0, sizeof(*cfg));
+    {
+        TernaryError ae = gguf_arch_check(hdr);
+        if (ae != TN_OK) return ae;
+    }
 
     /* Architecture prefix — "llama" for most models, "deepseek2" for DeepSeek */
     const char *arch = hdr->arch;
@@ -233,6 +399,15 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     }
 
     cfg->n_kv_heads = (int)gguf_meta_u32(hdr, kv_head_key, (uint32_t)cfg->n_heads);
+    if (strcmp(arch, "mamba") == 0 && cfg->n_kv_heads <= 0) cfg->n_kv_heads = cfg->n_heads;
+    /* 2026-11-10: attention divides n_heads by n_kv_heads and maps head h to
+     * KV head h / (n_heads / n_kv_heads); 0 raised SIGFPE and a count that
+     * does not divide n_heads indexed past the KV cache. */
+    if (cfg->n_kv_heads <= 0 || cfg->n_heads % cfg->n_kv_heads != 0) {
+        fprintf(stderr, "[gguf_loader] %s: attention.head_count_kv %d must divide "
+                        "attention.head_count %d\n", arch, cfg->n_kv_heads, cfg->n_heads);
+        return TN_ERR_INVALID_CONFIG;
+    }
     cfg->seq_len    = (int)gguf_meta_u32(hdr, ctx_key,     4096);
     cfg->vocab_size = (int)gguf_meta_u32(hdr, vocab_key,   0);
 
@@ -351,6 +526,102 @@ static void moe_config_read_gating(MoEConfig *mc, const GGUFHeader *hdr,
     mc->expert_weights_scale = gguf_meta_f32(hdr, k, 0.0f);
 }
 
+/* ── Independent-head-width attention limits (2026-11-10) ─────────────────
+ * qwen3moe_attention_forward() works in fixed static buffers
+ * (QWEN3MOE_MAX_*). A file whose head count or attention.key_length went
+ * past them overflowed those buffers: any llama/qwen2/qwen3/bitnet file with
+ * a key_length other than dim/n_heads runs that attention, so the check
+ * covers it as well as qwen3moe. */
+static TernaryError wide_head_shape_check(const GGUFHeader *hdr, uint32_t heads,
+                                          uint32_t head_dim) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.attention.head_count_kv", hdr->arch);
+    uint64_t kv = gguf_meta_u32(hdr, k, heads);
+    if (heads <= QWEN3MOE_MAX_HEADS && head_dim <= QWEN3MOE_MAX_HEAD_DIM &&
+        (uint64_t)heads * head_dim <= QWEN3MOE_MAX_Q_WIDTH &&
+        kv * head_dim <= QWEN3MOE_MAX_KV_WIDTH)
+        return TN_OK;
+    fprintf(stderr, "[gguf_loader] %s: attention shape (%u heads, %llu KV heads, head width %u) "
+                    "is larger than supported: at most %d heads, head width %d, "
+                    "heads x width %d, KV heads x width %d\n",
+            hdr->arch, heads, (unsigned long long)kv, head_dim, QWEN3MOE_MAX_HEADS,
+            QWEN3MOE_MAX_HEAD_DIM, QWEN3MOE_MAX_Q_WIDTH, QWEN3MOE_MAX_KV_WIDTH);
+    return TN_ERR_UNSUPPORTED;
+}
+
+/* Same for qwen35_attention.c's static buffers (Q35_MAX_*). */
+static TernaryError qwen35_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.attention.head_count", hdr->arch);
+    uint64_t heads = gguf_meta_u32(hdr, k, 0);
+    snprintf(k, sizeof(k), "%s.attention.head_count_kv", hdr->arch);
+    uint64_t kv = gguf_meta_u32(hdr, k, (uint32_t)heads);
+    uint64_t hd = (uint64_t)mc->attn_head_dim, st = (uint64_t)mc->ssm_state_size;
+    uint64_t inner = (uint64_t)mc->ssm_inner_size;
+    uint64_t conv = 2 * (uint64_t)mc->ssm_group_count * st + inner;
+    if (heads <= Q35_MAX_HEADS && hd <= Q35_MAX_HEAD_DIM && 2 * heads * hd <= Q35_MAX_Q_WIDTH &&
+        kv * hd <= Q35_MAX_KV_WIDTH && st <= Q35_MAX_HEAD_DIM && inner <= Q35_MAX_KV_WIDTH &&
+        conv <= Q35_MAX_CONV_DIM && (uint64_t)mc->ssm_time_step_rank <= Q35_MAX_HEADS &&
+        (uint64_t)mc->ssm_time_step_rank * st == inner)   /* value heads x state = inner */
+        return TN_OK;
+    fprintf(stderr, "[gguf_loader] qwen35: attention/ssm shape is larger than supported "
+                    "(%llu heads, %llu KV heads, head width %llu, ssm state %llu, inner %llu, "
+                    "groups %d, time_step_rank %d): at most %d heads, head width %d, "
+                    "2 x heads x width %d, KV heads x width %d, ssm state %d, inner %d, "
+                    "conv width %d, time_step_rank %d; time_step_rank x state = inner\n",
+            (unsigned long long)heads, (unsigned long long)kv, (unsigned long long)hd,
+            (unsigned long long)st, (unsigned long long)inner, mc->ssm_group_count,
+            mc->ssm_time_step_rank, Q35_MAX_HEADS, Q35_MAX_HEAD_DIM, Q35_MAX_Q_WIDTH,
+            Q35_MAX_KV_WIDTH, Q35_MAX_HEAD_DIM, Q35_MAX_KV_WIDTH, Q35_MAX_CONV_DIM, Q35_MAX_HEADS);
+    return TN_ERR_UNSUPPORTED;
+}
+
+/* MoE and MLA widths the forward pass assumes (2026-11-10; unchecked before,
+ * so crafted metadata overflowed buffers): per-expert scores and picks live
+ * in MOE_MAX_EXPERTS arrays (moe_router.c, moe_ffn.c); routed and shared
+ * expert outputs, the MLA KV-compress / KV-expand / Q rows go into
+ * RunState's hidden_dim-wide hb/hb2; the MLA value concat into the
+ * dim-wide xb2; K-nope and V into a KV cache with dim/n_heads per head. */
+static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) {
+    char k[128];
+#define MV(suffix, def) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), \
+                         (uint64_t)gguf_meta_u32(hdr, k, (def)))
+    const uint64_t dim = MV("embedding_length", 0), hid = MV("feed_forward_length", 0);
+    const uint64_t heads = MV("attention.head_count", 0);
+    const uint64_t kv = MV("attention.head_count_kv", (uint32_t)heads);
+#undef MV
+    const uint64_t eh = (uint64_t)(mc->expert_hidden_dim > 0 ? mc->expert_hidden_dim : 0);
+    const uint64_t sh = (uint64_t)(mc->n_shared_experts > 0 ? mc->n_shared_experts : 0) * eh;
+    const char *bad = NULL;
+    if (mc->num_experts <= 0 || mc->num_experts > MOE_MAX_EXPERTS) {
+        fprintf(stderr, "[gguf_loader] %s: expert_count %d must be between 1 and %d\n",
+                hdr->arch, mc->num_experts, MOE_MAX_EXPERTS);
+        return TN_ERR_UNSUPPORTED;
+    }
+    if (mc->num_experts_per_tok <= 0 || mc->num_experts_per_tok > mc->num_experts)
+        bad = "expert_used_count must be between 1 and expert_count";
+    else if (eh == 0 || eh > hid)
+        bad = "expert_feed_forward_length must be between 1 and feed_forward_length";
+    else if (mc->n_shared_experts < 0 || sh > hid)
+        bad = "expert_shared_count x expert_feed_forward_length exceeds feed_forward_length";
+    else if (mc->has_mla) {
+        const uint64_t nope = (uint64_t)mc->qk_nope_head_dim, rope = (uint64_t)mc->qk_rope_head_dim;
+        const uint64_t v = (uint64_t)mc->v_head_dim, lora = (uint64_t)mc->kv_lora_rank;
+        const uint64_t head = heads ? dim / heads : 0;
+        if (mc->qk_nope_head_dim <= 0 || mc->qk_rope_head_dim <= 0 || mc->v_head_dim <= 0 ||
+            mc->kv_lora_rank <= 0)
+            bad = "MLA key/value/rope widths and kv_lora_rank must be positive";
+        else if (lora + rope > hid || kv * (nope + v) > hid || heads * (nope + rope) > hid)
+            bad = "MLA kv_lora_rank + rope, KV heads x (key + value) or heads x key width "
+                  "exceeds feed_forward_length";
+        else if (heads * v > dim || nope > head || v > head)
+            bad = "MLA value or key width exceeds embedding_length / head_count";
+    }
+    if (!bad) return TN_OK;
+    fprintf(stderr, "[gguf_loader] %s: %s\n", hdr->arch, bad);
+    return TN_ERR_UNSUPPORTED;
+}
+
 /* ── moe_config_from_gguf() ───────────────────────────────────────────────── */
 
 TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
@@ -399,20 +670,45 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
                             "attention.key_length metadata\n");
             return TN_ERR_INVALID_CONFIG;
         }
+        TernaryError se = qwen35_shape_check(hdr, mc);
+        if (se != TN_OK) return se;
         mc->has_linear_attn = 1;
         return TN_OK;
     }
 
-    /* Dense Qwen3 whose head width is not dim/n_heads (e.g. Qwen3-0.6B:
-     * key_length 128, 1024/16 = 64). The generic path derives head_dim from
-     * dim/n_heads, so these run on the independent-head_dim attention of the
-     * Qwen3-MoE path (QK-norm, q_rows-wide wq/wo) with a dense FFN.
-     * 2026-10-19: previously silent garbage. */
-    if (strcmp(hdr->arch, "qwen3") == 0) {
-        uint32_t kl    = gguf_meta_u32(hdr, "qwen3.attention.key_length", 0);
-        uint32_t emb   = gguf_meta_u32(hdr, "qwen3.embedding_length", 0);
-        uint32_t heads = gguf_meta_u32(hdr, "qwen3.attention.head_count", 0);
+    /* Generic-path architectures whose head width is not dim/n_heads (e.g.
+     * Qwen3-0.6B: key_length 128, 1024/16 = 64; Mistral-Nemo: 128 vs
+     * 5120/32 = 160). attention.c derives head_dim from dim/n_heads, so these
+     * run on the independent-head_dim attention of the Qwen3-MoE path
+     * (q_rows-wide wq/wo, own KV cache; QK-norm only when the file has it)
+     * with a dense FFN. 2026-10-19: qwen3 only, before that silent garbage;
+     * 2026-11-10: every generic-path arch, and head widths the attention
+     * cannot run are refused. */
+    if (arch_uses_generic_loader(hdr->arch)) {
+        char k[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+        uint32_t emb   = gguf_meta_u32(hdr, MK("embedding_length"), 0);
+        uint32_t heads = gguf_meta_u32(hdr, MK("attention.head_count"), 0);
+        uint32_t kl    = gguf_meta_u32(hdr, MK("attention.key_length"), 0);
+        uint32_t vl    = gguf_meta_u32(hdr, MK("attention.value_length"), 0);
+        uint32_t rd    = gguf_meta_u32(hdr, MK("rope.dimension_count"), 0);
+#undef MK
+        uint32_t head  = kl ? kl : (heads ? emb / heads : 0);
+        if (vl && vl != head) {
+            fprintf(stderr, "[gguf_loader] %s: attention.value_length %u differs from the key "
+                            "head width %u; separate K and V head widths are not supported\n",
+                    hdr->arch, vl, head);
+            return TN_ERR_UNSUPPORTED;
+        }
+        if (rd && rd != head) {
+            fprintf(stderr, "[gguf_loader] %s: rope.dimension_count %u differs from the head "
+                            "width %u; partial rotary embedding is not supported for this "
+                            "architecture\n", hdr->arch, rd, head);
+            return TN_ERR_UNSUPPORTED;
+        }
         if (kl > 0 && heads > 0 && kl != emb / heads) {
+            TernaryError se = wide_head_shape_check(hdr, heads, kl);
+            if (se != TN_OK) return se;
             mc->attn_head_dim = (int)kl;
             mc->has_qk_norm   = 1;
             mc->is_moe        = false;
@@ -450,10 +746,16 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
                             "attention.key_length metadata\n");
             return TN_ERR_INVALID_CONFIG;
         }
+        {
+            snprintf(k, sizeof(k), "%s.attention.head_count", hdr->arch);
+            TernaryError se = wide_head_shape_check(hdr, gguf_meta_u32(hdr, k, 0),
+                                                    (uint32_t)mc->attn_head_dim);
+            if (se != TN_OK) return se;
+        }
         mc->is_moe      = true;
         mc->has_mla     = 0;
         mc->has_qk_norm = 1;
-        return TN_OK;
+        return moe_shape_check(hdr, mc);
     }
 
     if (strcmp(hdr->arch, "deepseek2") != 0) return TN_OK;
@@ -487,7 +789,7 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
 
     mc->is_moe  = true;
     mc->has_mla = 1;
-    return TN_OK;
+    return moe_shape_check(hdr, mc);
 }
 
 /* ── Byte-count helper for quantised blocks ──────────────────────────────── */
@@ -522,6 +824,18 @@ static size_t quant_bytes_for_elems(GGUFType type, size_t n_elems) {
     }
 }
 
+/* The MoE forward pass decodes a layer's up experts with the gate experts'
+ * type (expert_w13_quant_per_layer); down has its own. A file whose up type
+ * differs from gate decoded up wrongly, and could read the last expert past
+ * the end of its tensor (strides come from each tensor's own type). */
+static int expert_gate_up_types_ok(const GGUFTensor *tg, const GGUFTensor *tu) {
+    if (tg->type == tu->type) return 1;
+    fprintf(stderr, "[gguf_loader] expert tensors '%s' (%s) and '%s' (%s) have different types; "
+                    "gate and up experts of a layer must have the same type\n",
+            tg->name, gguf_type_name(tg->type), tu->name, gguf_type_name(tu->type));
+    return 0;
+}
+
 /* ── Raw quantized LM head (2026-10-21) ──────────────────────────────────
  * Keep output.weight zero-copy in its own Q4_K/Q6_K format when a fused
  * kernel exists and the user did not explicitly ask for a --classifier
@@ -552,8 +866,10 @@ static TernaryError load_bf16_embedding_and_output(
         fprintf(stderr, "[gguf_loader] missing 'token_embd.weight'\n");
         return TN_ERR_INVALID_WEIGHTS;
     }
+    if (!tensor_table_ok(temb, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
+        return TN_ERR_INVALID_WEIGHTS;
     size_t n_emb = (size_t)cfg->vocab_size * (size_t)cfg->dim;
-    float *ftmp = tensor_to_f32(temb, n_emb, store);
+    float *ftmp = tensor_decode_f32(temb, n_emb, store);
     if (!ftmp) return TN_ERR_INVALID_WEIGHTS;
     tn_u16 *ebuf = (tn_u16 *)malloc(n_emb * sizeof(tn_u16));
     if (!ebuf) return TN_ERR_OOM;
@@ -565,10 +881,12 @@ static TernaryError load_bf16_embedding_and_output(
     w->token_embedding_table = ebuf;
 
     const GGUFTensor *toutw = gguf_find_tensor(hdr, "output.weight");
+    if (toutw && !tensor_table_ok(toutw, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
+        return TN_ERR_INVALID_WEIGHTS;
     if (toutw && classifier_keep_raw(w, cfg, toutw)) {
         w->wcls = NULL;   /* forward.c dispatches on wcls_raw */
     } else if (toutw) {
-        float *fout = tensor_to_f32(toutw, n_emb, store);
+        float *fout = tensor_decode_f32(toutw, n_emb, store);
         if (!fout) return TN_ERR_INVALID_WEIGHTS;
         tn_u16 *obuf = (tn_u16 *)malloc(n_emb * sizeof(tn_u16));
         if (!obuf) return TN_ERR_OOM;
@@ -600,6 +918,7 @@ static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *stor
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name);
         return TN_ERR_INVALID_WEIGHTS;
     }
+    if (!tensor_shape_ok(t, (uint64_t)n_inner, (uint64_t)d_rows)) return TN_ERR_INVALID_WEIGHTS;
     size_t n = (size_t)d_rows * (size_t)n_inner;
     const int k_ok = n_inner % 256 == 0, l_ok = n_inner % 32 == 0;
     if (t->type == GGUF_TYPE_F16) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_F16; }
@@ -665,6 +984,7 @@ static TernaryError weights_from_gguf_deepseek2(
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
     if (_t->type == GGUF_TYPE_Q4_K) {                                      \
         (field)[l] = (tn_i8 *)_t->data; /* zero-copy raw Q4_K bytes */     \
         w->has_mla_quant = true;                                            \
@@ -687,6 +1007,7 @@ static TernaryError weights_from_gguf_deepseek2(
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
     (type_arr)[l] = (int)_t->type;                                         \
     if (_t->type == GGUF_TYPE_Q4_K) {                                      \
         size_t _q4k_bytes = ((size_t)(n_elems) / 256) * 144;               \
@@ -712,6 +1033,7 @@ static TernaryError weights_from_gguf_deepseek2(
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
     if (_t->type == GGUF_TYPE_Q4_K) {                                      \
         size_t _q4k_bytes = ((size_t)(n_elems) / 256) * 144;               \
         uint8_t *_heap = (uint8_t *)malloc(_q4k_bytes);                    \
@@ -741,6 +1063,7 @@ static TernaryError weights_from_gguf_deepseek2(
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
     if (_t->type == GGUF_TYPE_Q4_K) {                                      \
         size_t _q4k_bytes = ((size_t)(n_elems) / 256) * 144;               \
         uint8_t *_heap = (uint8_t *)malloc(_q4k_bytes);                    \
@@ -844,15 +1167,22 @@ static TernaryError weights_from_gguf_deepseek2(
                     "[gguf_loader] missing expert tensors for layer %d\n", l);
                 return TN_ERR_INVALID_WEIGHTS;
             }
+            if (!tensor_elems_ok(tg_exps, expert_elems * (size_t)num_experts) ||
+                !tensor_elems_ok(tu_exps, expert_elems * (size_t)num_experts) ||
+                !tensor_elems_ok(td_exps, expert_elems * (size_t)num_experts))
+                return TN_ERR_INVALID_WEIGHTS;
+            if (!expert_gate_up_types_ok(tg_exps, tu_exps)) return TN_ERR_UNSUPPORTED;
 
             size_t g_stride = quant_bytes_for_elems(tg_exps->type, expert_elems);
             size_t u_stride = quant_bytes_for_elems(tu_exps->type, expert_elems);
             size_t d_stride = quant_bytes_for_elems(td_exps->type, expert_elems);
 
             if (g_stride == 0 || u_stride == 0 || d_stride == 0) {
+                const GGUFTensor *bad = !g_stride ? tg_exps : !u_stride ? tu_exps : td_exps;
                 fprintf(stderr,
-                    "[gguf_loader] unknown quant type for expert tensors layer %d\n", l);
-                return TN_ERR_INVALID_WEIGHTS;
+                    "[gguf_loader] expert tensor '%s' has type %s, which the MoE path cannot "
+                    "decode\n", bad->name, gguf_type_name(bad->type));
+                return TN_ERR_UNSUPPORTED;
             }
 
             for (int e = 0; e < num_experts; e++) {
@@ -929,6 +1259,13 @@ static TernaryError weights_from_gguf_deepseek2(
                 name_buf, (int)_t->type, gguf_type_name(_t->type));       \
         return TN_ERR_INVALID_WEIGHTS;                                     \
     }                                                                      \
+    if (_t->q2_0_group != 128) {                                           \
+        fprintf(stderr, "[gguf_loader] qwen35: '%s' uses mainline ggml's 64-element Q2_0 " \
+                "blocks; only PrismML's 128-element Q2_0 is supported for this architecture\n", \
+                name_buf);                                                 \
+        return TN_ERR_UNSUPPORTED;                                         \
+    }                                                                      \
+    if (!tensor_has_data(_t)) return TN_ERR_INVALID_WEIGHTS;               \
     (field)[l] = (tn_i8 *)_t->data; /* zero-copy raw Q2_0 bytes */        \
 } while(0)
 
@@ -995,15 +1332,17 @@ static TernaryError weights_from_gguf_qwen35(
      * materialize the whole table regardless of classifier format. */
     {
         const GGUFTensor *temb = gguf_find_tensor(hdr, "token_embd.weight");
-        if (!temb || temb->type != GGUF_TYPE_Q2_0) {
-            fprintf(stderr, "[gguf_loader] qwen35: 'token_embd.weight' must be Q2_0\n");
+        if (!temb || temb->type != GGUF_TYPE_Q2_0 || temb->q2_0_group != 128) {
+            fprintf(stderr, "[gguf_loader] qwen35: 'token_embd.weight' must be PrismML Q2_0 "
+                            "(128-element blocks)\n");
             return TN_ERR_INVALID_WEIGHTS;
         }
         w->q35_token_embd_raw = temb->data;
 
         const GGUFTensor *tout = gguf_find_tensor(hdr, "output.weight");
-        if (!tout || tout->type != GGUF_TYPE_Q2_0) {
-            fprintf(stderr, "[gguf_loader] qwen35: 'output.weight' must be Q2_0\n");
+        if (!tout || tout->type != GGUF_TYPE_Q2_0 || tout->q2_0_group != 128) {
+            fprintf(stderr, "[gguf_loader] qwen35: 'output.weight' must be PrismML Q2_0 "
+                            "(128-element blocks)\n");
             return TN_ERR_INVALID_WEIGHTS;
         }
         w->q35_output_raw = tout->data;
@@ -1088,6 +1427,7 @@ static TernaryError weights_from_gguf_qwen35(
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
     if (_t->type == GGUF_TYPE_F16) {                                       \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_F16;                                   \
@@ -1181,15 +1521,22 @@ static TernaryError weights_from_gguf_qwen3moe(
                 "[gguf_loader] missing expert tensors for layer %d\n", l);
             return TN_ERR_INVALID_WEIGHTS;
         }
+        if (!tensor_elems_ok(tg_exps, expert_elems * (size_t)num_experts) ||
+            !tensor_elems_ok(tu_exps, expert_elems * (size_t)num_experts) ||
+            !tensor_elems_ok(td_exps, expert_elems * (size_t)num_experts))
+            return TN_ERR_INVALID_WEIGHTS;
+        if (!expert_gate_up_types_ok(tg_exps, tu_exps)) return TN_ERR_UNSUPPORTED;
 
         size_t g_stride = quant_bytes_for_elems(tg_exps->type, expert_elems);
         size_t u_stride = quant_bytes_for_elems(tu_exps->type, expert_elems);
         size_t d_stride = quant_bytes_for_elems(td_exps->type, expert_elems);
 
         if (g_stride == 0 || u_stride == 0 || d_stride == 0) {
+            const GGUFTensor *bad = !g_stride ? tg_exps : !u_stride ? tu_exps : td_exps;
             fprintf(stderr,
-                "[gguf_loader] unknown quant type for expert tensors layer %d\n", l);
-            return TN_ERR_INVALID_WEIGHTS;
+                "[gguf_loader] expert tensor '%s' has type %s, which the MoE path cannot "
+                "decode\n", bad->name, gguf_type_name(bad->type));
+            return TN_ERR_UNSUPPORTED;
         }
 
         for (int e = 0; e < num_experts; e++) {
@@ -1287,8 +1634,8 @@ static TernaryError weights_from_gguf_mamba(TransformerWeights *w, const Config 
 }
 
 /* ── weights_from_gguf() ── */
-TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
-                                const GGUFHeader *hdr, GGUFWeightStore **store_out) {
+static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *cfg,
+                                           const GGUFHeader *hdr, GGUFWeightStore **store_out) {
     GGUFWeightStore *store = store_alloc();
     if (!store) return TN_ERR_OOM;
     *store_out = store;
@@ -1358,8 +1705,9 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
     {
         MoEConfig gmc;
         memset(&gmc, 0, sizeof(gmc));
-        if (moe_config_from_gguf(&gmc, hdr) == TN_OK && gmc.has_qk_norm && !gmc.is_moe &&
-            gmc.attn_head_dim > 0) {
+        TernaryError me = moe_config_from_gguf(&gmc, hdr);
+        if (me != TN_OK) return me;   /* e.g. a head shape past the attention's buffers */
+        if (gmc.has_qk_norm && !gmc.is_moe && gmc.attn_head_dim > 0) {
             wide_heads = 1;
             head_dim = gmc.attn_head_dim;
             q_rows = cfg->n_heads * head_dim;
@@ -1383,6 +1731,8 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
             fprintf(stderr, "[gguf_loader] missing 'token_embd.weight'\n");
             return TN_ERR_INVALID_WEIGHTS;
         }
+        if (!tensor_table_ok(t, (uint64_t)dim, (uint64_t)cfg->vocab_size))
+            return TN_ERR_INVALID_WEIGHTS;
         size_t n = (size_t)cfg->vocab_size * (size_t)dim;
         if (t->type == GGUF_TYPE_BF16) {
             /* Zero-copy: BF16 is already uint16 layout, identical to tn_u16 */
@@ -1504,6 +1854,8 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
+    if (!tensor_shape_ok(_t, (uint64_t)(n_inner), (uint64_t)(d_rows)))     \
+        return TN_ERR_INVALID_WEIGHTS;                                      \
     size_t _n_elems = (size_t)(d_rows) * (size_t)(n_inner);                \
     if (_t->type == GGUF_TYPE_I2_S) {                                       \
         /* BitNet I2_S: lossless repack into the engine's packed ternary   \
@@ -1562,6 +1914,14 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
         /* Zero-copy Q6_K, fused kernel (matmul_q6k.c) — 2026-10-18 */      \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_Q6K;                                    \
+    } else if ((_t->type == GGUF_TYPE_Q8_0 || _t->type == GGUF_TYPE_Q5_0 || \
+                _t->type == GGUF_TYPE_Q5_1) && (size_t)(n_inner) % 32 == 0) { \
+        /* Zero-copy, Q8_0-activation integer kernels (math/q8_0_act.c) —  \
+         * 2026-11-10; these were dequantized to F32 (4-8x the RAM). */     \
+        (field)[l] = (tn_i8 *)_t->data;                                    \
+        (type_out)[l] = _t->type == GGUF_TYPE_Q8_0 ? WEIGHT_TYPE_Q8_0       \
+                      : _t->type == GGUF_TYPE_Q5_0 ? WEIGHT_TYPE_Q5_0       \
+                      : WEIGHT_TYPE_Q5_1;                                   \
     } else {                                                                \
         float *_f = tensor_to_f32(_t, _n_elems, store);                    \
         if (!_f) return TN_ERR_INVALID_WEIGHTS;                             \
@@ -1606,6 +1966,13 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
             w->rms_ffn_sub_norm[l] = norm_to_f32(hdr, name_buf, (size_t)hidden_dim, store);
             if (!w->rms_ffn_sub_norm[l]) return TN_ERR_INVALID_WEIGHTS;
         }
+        /* The independent-head-width attention applies neither Q/K/V biases
+         * nor the attention sub-norm. */
+        if (wide_heads && (w->bq[l] || w->bk[l] || w->bv[l] || w->rms_attn_sub_norm[l])) {
+            fprintf(stderr, "[gguf_loader] %s: Q/K/V biases or attn_sub_norm with a head width "
+                            "(%d) other than dim/n_heads are not supported\n", hdr->arch, head_dim);
+            return TN_ERR_UNSUPPORTED;
+        }
 
 #undef LOAD_PROJ
     }
@@ -1617,6 +1984,8 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
     /* 4. Output classifier — use output.weight if present; else weight-tie. */
     {
         const GGUFTensor *t = gguf_find_tensor(hdr, "output.weight");
+        if (t && !tensor_table_ok(t, (uint64_t)dim, (uint64_t)cfg->vocab_size))
+            return TN_ERR_INVALID_WEIGHTS;
         if (t) {
             size_t n = (size_t)cfg->vocab_size * (size_t)dim;
             if (classifier_keep_raw(w, cfg, t)) {
@@ -1648,7 +2017,7 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
                 mapped_file_release(t->data, t->size_bytes);
             } else {
                 /* Quantized types → F32 → BF16 */
-                float *ftmp = tensor_to_f32(t, n, store);
+                float *ftmp = tensor_decode_f32(t, n, store);
                 if (!ftmp) { w->wcls = w->token_embedding_table; goto wcls_done; }
                 tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
                 if (!buf) return TN_ERR_OOM;
@@ -1693,4 +2062,52 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
 
     printf("[GGUF] Weights loaded (%d layers, arch=%s)\n", nl, hdr->arch);
     return TN_OK;
+}
+
+/* ── Unused-tensor report (2026-11-10) ───────────────────────────────────
+ * A tensor the loader never looked up is a part of the model davros does
+ * not run (e.g. Llama 3.1's rope_freqs.weight, MTP layers, expert biases).
+ * Not a failure: some are harmless; say which, so wrong output is not a
+ * mystery. */
+#define UNUSED_REPORT_MAX 8
+static int g_last_unused;
+
+int weights_gguf_last_unused_count(void) { return g_last_unused; }
+
+static void report_unused_tensors(const GGUFHeader *hdr, const unsigned char *used) {
+    int n = 0;
+    for (uint64_t i = 0; i < hdr->n_tensors; i++) n += !used[i];
+    g_last_unused = n;
+    if (n == 0) return;
+    fprintf(stderr, "[gguf_loader] warning: %d tensor(s) in this '%s' file are not used by davros:",
+            n, hdr->arch);
+    int shown = 0, rope_freqs = 0;
+    for (uint64_t i = 0; i < hdr->n_tensors; i++) {
+        if (used[i]) continue;
+        if (strcmp(hdr->tensors[i].name, "rope_freqs.weight") == 0) rope_freqs = 1;
+        if (shown < UNUSED_REPORT_MAX)
+            fprintf(stderr, "%s %s", shown ? "," : "", hdr->tensors[i].name);
+        shown++;
+    }
+    if (shown > UNUSED_REPORT_MAX) fprintf(stderr, " (and %d more)", shown - UNUSED_REPORT_MAX);
+    fprintf(stderr, "\n");
+    if (rope_freqs)
+        fprintf(stderr, "[gguf_loader] warning: rope_freqs.weight (RoPE frequency factors, "
+                        "e.g. Llama 3.1+) is not applied; output can differ from the reference, "
+                        "most at long context\n");
+}
+
+TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
+                                const GGUFHeader *hdr, GGUFWeightStore **store_out) {
+    g_last_unused = 0;
+    unsigned char *used = (unsigned char *)calloc(hdr->n_tensors ? hdr->n_tensors : 1, 1);
+    if (!used) return TN_ERR_OOM;
+    g_used = used;
+    g_used_hdr = hdr;
+    TernaryError e = weights_from_gguf_impl(w, cfg, hdr, store_out);
+    g_used = NULL;
+    g_used_hdr = NULL;
+    if (e == TN_OK) report_unused_tensors(hdr, used);
+    free(used);
+    return e;
 }

@@ -57,8 +57,9 @@ typedef enum {
     GGUF_TYPE_BF16   = 30,
     GGUF_TYPE_I2_S   = 36, /* Microsoft BitNet (bitnet.cpp) ternary: 4 weights/byte, 128-weight
                                interleaved blocks, one F32 scale per tensor after the codes */
-    GGUF_TYPE_Q2_0   = 42, /* legacy 2-bit block quant (ggml block_q2_0, block=64) —
-                               used by PrismML's Qwen3.6-based "Bonsai" ternary GGUF releases */
+    GGUF_TYPE_Q2_0   = 42, /* 2-bit block quant. Two layouts share this id: PrismML's
+                               "Bonsai" releases use 128-element blocks (34 B), mainline ggml's
+                               block_q2_0 uses 64-element blocks (18 B); see q2_0_group */
     GGUF_TYPE_COUNT
 } GGUFType;
 
@@ -88,6 +89,8 @@ typedef struct {
     uint64_t offset;           /* byte offset from data region start */
     const void *data;          /* pointer into mmap — valid while file mapped */
     size_t   size_bytes;       /* total bytes including padding */
+    int      q2_0_group;       /* Q2_0 only: 128 (PrismML) or 64 (mainline ggml), detected
+                                  from the bytes the tensor spans in the file; 0 otherwise */
 } GGUFTensor;
 
 /* ── Metadata key-value entry ───────────────────────────────────────────── */
