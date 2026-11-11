@@ -77,6 +77,7 @@ typedef struct EngineState {
     int           hang_reported;
     unsigned      bug_flip[4];     /* decision_site alternation (simulation only) */
     int           grant_skipped;   /* a decision site deferred grant(): retry at once */
+    EngineJob    *admitting;       /* taken from sh->inbox, not yet admitted (drain_inbox) */
     int           submit_failed;   /* the device refused work (busy, or a full queue): retry */
     uint64_t      device_tag;
     int           core_jobs;       /* batched jobs handed to the core, not done */
@@ -686,6 +687,15 @@ static void finish_recovery(Engine *e) {
             j->started = 0;
             release_out(j);
             reject(e, j, 503, "The engine restarted; retry the request");
+        } else if (!j->started && !j->queued && !j->finishing) {
+            /* 2026-11-11 (test_engine_restart call_dies_test, an injection
+             * point holding the engine inside on_admit): the old engine died
+             * after linking the job and before queueing or starting it.
+             * Nothing would ever answer it. Admit it again, or free it if its
+             * request is gone (tests/dst, yields at the decision sites). */
+            list_remove(e, j);
+            if (j->orphaned) free_job(j);
+            else on_admit(e, j);
         }
         j = nx;
     }
@@ -705,21 +715,36 @@ int engine_admit(EngineShared *sh, EngineJob *job) {
     return 0;
 }
 
-/* Takes every job pushed since the last call and admits them in push order. */
+/* Takes every job pushed since the last call and admits them in push order.
+ * The jobs taken but not yet admitted live in e->admitting (engine state,
+ * which survives a restart), so a kill while one of them is being admitted
+ * loses none: the next incarnation admits the rest. 2026-11-11, found by
+ * tests/dst once the decision sites could park the engine: the list was a
+ * local variable, and a kill inside on_admit dropped every job after the
+ * current one; their requests waited forever. */
 static void drain_inbox(Engine *e) {
     EngineJob *lifo = (EngineJob *)atomic_exchange(&e->sh->inbox, (uintptr_t)0);
-    EngineJob *fifo = NULL;
-    while (lifo) {
-        EngineJob *nx = lifo->inbox_next;
-        lifo->inbox_next = fifo;
-        fifo = lifo;
-        lifo = nx;
+    if (lifo) {
+        EngineJob *fifo = NULL;
+        while (lifo) {
+            EngineJob *nx = lifo->inbox_next;
+            lifo->inbox_next = fifo;
+            fifo = lifo;
+            lifo = nx;
+        }
+        CRIT_BEGIN();
+        EngineJob **tail = &e->admitting;    /* append after any left by a dead incarnation */
+        while (*tail) tail = &(*tail)->inbox_next;
+        *tail = fifo;
+        CRIT_END();
     }
-    while (fifo) {
-        EngineJob *nx = fifo->inbox_next;
-        fifo->inbox_next = NULL;
-        on_admit(e, fifo);
-        fifo = nx;
+    while (e->admitting) {
+        EngineJob *job = e->admitting;
+        CRIT_BEGIN();
+        e->admitting = job->inbox_next;
+        job->inbox_next = NULL;
+        CRIT_END();
+        on_admit(e, job);
     }
 }
 
@@ -727,6 +752,36 @@ void engine_shared_fini(EngineShared *sh) {
     if (!sh) return;
     free(sh->state);
     sh->state = NULL;
+}
+
+typedef struct { uint64_t ref; } CallMatch;
+
+static int match_call(const void *data, size_t size, void *ud) {
+    const CallMatch *cm = (const CallMatch *)ud;
+    if (size >= sizeof(EngineReplyMsg) && ((const uint8_t *)data)[0] == ENGINE_REPLY) return 1;
+    xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+    return xtc_down_decode_ex(data, size, &di) == XTC_OK && di.ref == cm->ref;
+}
+
+/* 2026-11-11: the server's copy waited the full 5 s for a dead engine. The
+ * monitor stays registered after a reply (libxtc has no demonitor,
+ * /tmp/libxtc-reports/10): fine for request procs, which exit soon. */
+int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_ns) {
+    EngineCancelMsg m;
+    memset(&m, 0, sizeof(m));
+    m.kind = kind;
+    m.reply_to = xtc_self();
+    if (id) snprintf(m.public_id, sizeof(m.public_id), "%s", id);
+    xtc_pid_t eng = xtc_atomic_pid_load(&sh->pid);
+    CallMatch cm = { 0 };
+    if (xtc_pid_is_none(eng) || xtc_monitor(eng, &cm.ref) != XTC_OK) return -1;
+    if (xtc_send(eng, &m, sizeof(m)) != XTC_OK) return -1;
+    void *r = NULL;
+    size_t rs = 0;
+    if (xtc_recv_match(match_call, &cm, &r, &rs, timeout_ns) != XTC_OK) return -1;
+    int ok = rs >= sizeof(EngineReplyMsg) && ((uint8_t *)r)[0] == ENGINE_REPLY ? ((EngineReplyMsg *)r)->ok : -1;
+    xtc_free(r);
+    return ok;
 }
 
 xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_ns) {
@@ -758,7 +813,7 @@ void engine_main(void *arg) {
     publish(e);
     for (;;) {
         drain_inbox(e);
-        if (e->shutdown && !e->jobs && !e->device_busy && !atomic_load(&sh->inbox)) break;
+        if (e->shutdown && !e->jobs && !e->admitting && !e->device_busy && !atomic_load(&sh->inbox)) break;
         retry_deliveries(e);
         if (e->grant_skipped) { grant(e); report_positions(e); }
         kick_device(e);

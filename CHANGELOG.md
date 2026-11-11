@@ -62,6 +62,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- Fix requests lost when the scheduler crashed while admitting them: a request taken from the admission inbox but not yet queued or started was never answered by the restarted scheduler, and every request admitted in the same batch after it was dropped. The restarted scheduler now admits them. Cancelling by id and clearing the prompt cache fail at once when the scheduler dies mid-call instead of after 5 s.
 - Close client connections whose peer vanished without closing (no FIN, no ACKs): accepted sockets get TCP keepalive and `TCP_USER_TIMEOUT` set to `--client-timeout`, so a reply stuck in the kernel send buffer no longer holds a connection slot until the OS gives up (minutes).
 - When the server's blocking pool is full (65 536 queued calls) or has no thread, `/tokenize`, `/detokenize`, watermark detection, saving a default, the update check, large request bodies and `--static-dir` files get `503 Server busy; retry the request` instead of running on the event loop.
 - Fix a request that could wait forever: when the device refused a job (a full queue under load), the scheduler retried only when its next message arrived, so with nothing else in flight the granted request never ran. It now retries within 1 ms. Found by the deterministic simulation with libxtc's buggify turned on.

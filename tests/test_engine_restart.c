@@ -252,6 +252,50 @@ static void request_fault_test(void) {
     TEST_ASSERT(t.done == 1, "the engine still serves");
 }
 
+/* engine_call against an engine that dies before replying: the caller
+ * monitors the engine, so the call fails at once instead of after its
+ * timeout. The engine is suspended in a fault-injection point (a callback
+ * that parks it) when the call arrives, then killed. */
+static atomic_int g_call_rc = 99;
+static atomic_llong g_call_ns;
+static atomic_int g_hold;
+
+static void hold_engine(const char *name, void *user) {
+    (void)name; (void)user;
+    while (atomic_load(&g_hold)) xtc_proc_sleep(1000000LL);   /* the engine parks here */
+}
+
+static void caller(void *arg) {
+    (void)arg;
+    int64_t t0 = xtc_clock_mono();
+    int rc = engine_call(&SH, ENGINE_CLEAR_CACHES, NULL, 10LL * 1000 * 1000 * 1000);
+    atomic_store(&g_call_ns, xtc_clock_mono() - t0);
+    atomic_store(&g_call_rc, rc);
+}
+
+static void call_dies_test(void) {
+    xtc_pid_t eng = xtc_atomic_pid_load(&SH.pid);
+    TestJob t;
+    tj_init(&t, "held", 1);
+    atomic_store(&g_hold, 1);
+    TEST_ASSERT(xtc_inject_attach("davros.engine.admit", hold_engine, NULL) == XTC_OK, "attach the hold");
+    (void)admit(&t);                       /* the engine parks in davros.engine.admit */
+    xtc_proc_sleep(50LL * 1000000LL);
+    xtc_pid_t cp;
+    TEST_ASSERT(xtc_proc_spawn(xtc_app_loop(APP), caller, NULL, NULL, &cp) == XTC_OK, "caller");
+    xtc_proc_sleep(50LL * 1000000LL);      /* the call is in the held engine's mailbox */
+    TEST_ASSERT(xtc_exit_pid(eng, 99) == XTC_OK, "kill the engine before it replies");
+    for (int i = 0; i < 400 && atomic_load(&g_call_rc) == 99; i++) xtc_proc_sleep(5LL * 1000000LL);
+    TEST_ASSERT(atomic_load(&g_call_rc) == -1, "engine_call fails when the engine dies");
+    TEST_ASSERT(atomic_load(&g_call_ns) < 1000LL * 1000000LL,
+                "and fails at once (the DOWN), not at its 10 s timeout");
+    atomic_store(&g_hold, 0);
+    (void)xtc_inject_detach("davros.engine.admit");
+    TestJob *all[1] = { &t };
+    wait_all(&eng, all, 1, 10000);
+    TEST_ASSERT(t.done != 0, "the held job is answered by the restarted engine");
+}
+
 /* ── Harness ──────────────────────────────────────────────────────────── */
 
 static int g_phase;
@@ -270,6 +314,7 @@ static void driver(void *arg) {
         RUN_TEST(fault_test);
         RUN_TEST(request_fault_test);
         RUN_TEST(hang_test);
+        RUN_TEST(call_dies_test);
         xtc_app_stop(APP);
     } else {
         /* Intensity: kill the engine until the supervisor gives up. */

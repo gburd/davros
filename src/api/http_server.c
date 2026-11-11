@@ -306,33 +306,11 @@ static xtc_pid_t engine_pid(ApiContext *ctx) {
     return xtc_atomic_pid_load(&ctx->engine.pid);
 }
 
-static int match_reply(const void *data, size_t size, void *ud) {
-    (void)ud;
-    return size >= sizeof(EngineReplyMsg) && ((const uint8_t *)data)[0] == ENGINE_REPLY;
-}
-
-/* Sends kind{reply_to=self, id} to the engine and waits for its
- * ENGINE_REPLY. Returns ok (0/1), or -1 when the engine did not answer. */
-static int engine_call(ApiContext *ctx, uint8_t kind, const char *id) {
-    EngineCancelMsg m;
-    memset(&m, 0, sizeof(m));
-    m.kind = kind;
-    m.reply_to = xtc_self();
-    if (id) snprintf(m.public_id, sizeof(m.public_id), "%s", id);
-    if (xtc_send(engine_pid(ctx), &m, sizeof(m)) != XTC_OK) return -1;
-    void *r = NULL;
-    size_t rs = 0;
-    if (xtc_recv_match(match_reply, NULL, &r, &rs, 5LL * 1000 * 1000 * 1000) != XTC_OK) return -1;
-    int ok = ((EngineReplyMsg *)r)->ok;
-    xtc_free(r);
-    return ok;
-}
-
 /* POST /v1/prompt_cache/clear — drops every snapshot and the live prefix
  * record. The engine does it only when no generation holds or waits for it
  * (429 otherwise, same as a second chat request). */
 static int handle_prompt_cache_clear(Conn *c, ApiContext *ctx, const char *extra_headers) {
-    int ok = engine_call(ctx, ENGINE_CLEAR_CACHES, NULL);
+    int ok = engine_call(&ctx->engine, ENGINE_CLEAR_CACHES, NULL, 5LL * 1000 * 1000 * 1000);
     if (ok != 1) {
         send_error_ex(c, ok < 0 ? 503 : 429, ok < 0 ? "Engine unavailable" : "A generation is in flight",
                       extra_headers);
@@ -570,7 +548,7 @@ static void handle_cancel(Conn *c, const char *body_start, size_t body_len,
         return;
     }
     free(body);
-    int matched = engine_call(ctx, ENGINE_CANCEL_BY_ID, id);
+    int matched = engine_call(&ctx->engine, ENGINE_CANCEL_BY_ID, id, 5LL * 1000 * 1000 * 1000);
     if (matched == 1) {
         metrics_record_cancel(&ctx->metrics);
         send_response_ex(c, 200, "application/json", "{\"cancelled\":true}", 0, extra_headers);

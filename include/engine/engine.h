@@ -206,6 +206,13 @@ void engine_shared_fini(EngineShared *sh);
  * published (the server is not running; the job is not queued). */
 int engine_admit(EngineShared *sh, EngineJob *job);
 
+/* Request side: sends kind (ENGINE_CANCEL_BY_ID or ENGINE_CLEAR_CACHES; id
+ * may be NULL) to the engine and waits up to timeout_ns for its ENGINE_REPLY.
+ * Returns the reply's ok (0/1), or -1 when the engine did not answer. The
+ * engine is monitored for the call, so its death ends the wait at once.
+ * Messages other than the reply stay in the caller's mailbox. */
+int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_ns);
+
 /* Request side: the engine `old` went DOWN while it held our job. Waits (on
  * the calling proc, up to timeout_ns) for a different engine pid, monitors it
  * and returns it; XTC_PID_NONE when none came (the app is stopping). */

@@ -37,6 +37,7 @@
 #include <xtc_orc.h>
 #include <xtc_proc.h>
 #include <xtc_sim.h>
+#include <xtc_inject.h>
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -52,12 +53,22 @@ static const char *const SITES[] = { "davros.engine.admit", "davros.engine.grant
                                      "davros.engine.deliver", "davros.engine.recover" };
 #define N_SITES 4
 static int g_site_reached[N_SITES], g_site_taken[N_SITES];
+
 #define MAX_REQ     24
 #define MS          (1000LL * 1000LL)
 
 /* ── Seeded draws (the APP stream: independent of scheduling) ───────────── */
 
 static uint64_t draw(uint64_t bound) { return __xtc_sim_rng_range(XTC_SIM_RNG_APP, bound); }
+
+/* Attached to every decision site: sometimes park the engine there for a
+ * seeded while, so a chaos kill can land in the middle of admit, grant,
+ * deliver or recovery (the engine otherwise yields only at its receive).
+ * Drawn from the APP stream, so it replays. */
+static void site_yield(const char *name, void *user) {
+    (void)name; (void)user;
+    if (draw(4) == 0) (void)xtc_proc_sleep((int64_t)(1 + draw(5)) * MS);
+}
 
 /* ── Event log: the run's fingerprint ───────────────────────────────────── */
 
@@ -307,6 +318,7 @@ static RunResult run_one(uint64_t seed) {
      * pessimal branch in about half the runs (a seeded coin per site). */
     xtc_sim_activate(seed);
     xtc_sim_buggify_enable(500);
+    for (int k = 0; k < N_SITES; k++) (void)xtc_inject_attach(SITES[k], site_yield, NULL);
     memset(&SH, 0, sizeof(SH));
     SH.capacity = 1 + (int)draw(3);                 /* units */
     SH.max_waiting = (int)draw(6);                  /* 0 = 429 when busy */
@@ -365,6 +377,7 @@ static RunResult run_one(uint64_t seed) {
             if (strcmp(name, SITES[k]) == 0) { g_site_reached[k]++; g_site_taken[k] += on != 0; }
     }
     xtc_sim_buggify_disable();
+    for (int k = 0; k < N_SITES; k++) (void)xtc_inject_detach(SITES[k]);
     xtc_sim_deactivate();
 
     /* ── Invariants ── */
@@ -381,8 +394,8 @@ static RunResult run_one(uint64_t seed) {
         }
         if (r->alive && f != 0) { snprintf(res.why, sizeof(res.why), "I2: live r%d freed by the engine", i); goto out; }
         if (!r->alive && t == 0 && f + (r->delivered_unread > 0) != 1) {
-            snprintf(res.why, sizeof(res.why), "I2: r%d left early: freed %d times, %d answers unread",
-                     i, f, r->delivered_unread);
+            snprintf(res.why, sizeof(res.why), "I2: r%d left early: freed %d times, %d answers unread (queued %d started %d finishing %d orphaned %d)",
+                     i, f, r->delivered_unread, r->job.queued, r->job.started, r->job.finishing, r->job.orphaned);
             goto out;
         }
         if (atomic_load(&r->ran_after_answer)) { snprintf(res.why, sizeof(res.why), "I6: r%d ran after its answer", i); goto out; }
