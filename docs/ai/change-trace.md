@@ -14,11 +14,13 @@
   does not divide `head_count`. `weights_from_gguf()` returns `moe_config_from_gguf` errors.
 - MoE: gate/up expert type mismatch refused (`expert_gate_up_types_ok()`); `moe_ffn.c`
   `expert_w13_type()` per layer for the batched Q4_K branch, pre-quantize and prefetch.
+- Tables: `tensor_table_ok()` / `tensor_decode_f32()` accept `token_embd`/`output` with rows >=
+  `vocab_size` in the generic loader and `load_bf16_embedding_and_output()`.
 - `q2_0_size(hdr, t, align, &out)` (`core/gguf_reader.c`): overflow-checked; returns -1, which
   `gguf_read_header` reports as a size overflow.
 - Tests: `test_gguf_loader_checks.c` (wide-head, qwen35, MoE/MLA limits; bad KV head count;
-  V2-Lite legacy header accepted), `test_gguf_loader_qwen3moe.c` (gate/up mismatch, per-layer
-  type, down type), `test_gguf_q2_0_layout.c` (overflow).
+  padded tables; V2-Lite legacy header accepted), `test_gguf_loader_qwen3moe.c` (gate/up
+  mismatch, per-layer type, down type, padded tables), `test_gguf_q2_0_layout.c` (overflow).
 
 ### 2026-11-10 — Loader checks (branch s1-loader)
 - Q2_0 layout detection: `GGUFTensor.q2_0_group`, `q2_0_size()` in `core/gguf_reader.c`,

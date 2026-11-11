@@ -717,6 +717,37 @@ static void test_down_type_differs_ok(void) {
     free(hdr);
 }
 
+/* load_bf16_embedding_and_output() (qwen3moe, deepseek2, mamba): token_embd
+ * and output.weight with more rows than vocab_size load; the first
+ * vocab_size rows are used. */
+static void test_tables_past_vocab_load(void) {
+    GGUFHeader *hdr = (GGUFHeader *)malloc(sizeof(GGUFHeader));
+    build_synthetic_header(hdr);
+    add_meta_u32(hdr, "qwen3moe.vocab_size", T_VOCAB - 2);
+    Config cfg; MoEConfig mc; TransformerWeights w; GGUFWeightStore *store = NULL;
+    memset(&w, 0, sizeof(w));
+    int ok = config_from_gguf(&cfg, hdr) == TN_OK && moe_config_from_gguf(&mc, hdr) == TN_OK &&
+             cfg.vocab_size == T_VOCAB - 2 && weights_alloc_pointers(&w, &cfg) == TN_OK;
+    int alloc_ok = ok;
+    ok = ok && moe_weights_alloc(&w, &cfg, &mc) == TN_OK;
+    int moe_ok = ok;
+    ok = ok && weights_from_gguf(&w, &cfg, hdr, &store) == TN_OK;
+    /* row 1, element 0 of token_embd is 0.1 + 8 * 0.01 (fill base + i * 0.01), in BF16 */
+    float e = 0.0f;
+    if (ok && w.token_embedding_table) {
+        uint32_t u = (uint32_t)w.token_embedding_table[T_DIM] << 16;
+        memcpy(&e, &u, 4);
+    }
+    if (!ok) FAIL("tables_past_vocab_load", "token_embd/output.weight with rows > vocab_size refused");
+    else if (fabsf(e - 0.18f) > 1e-3f) FAIL("tables_past_vocab_load", "embedding row 1 has the wrong values");
+    else PASS("tables_past_vocab_load");
+    if (store) weights_free_gguf(store);
+    if (moe_ok) moe_weights_free(&w, &mc);
+    if (alloc_ok) weights_free_pointers(&w);
+    free_tracked_bufs();
+    free(hdr);
+}
+
 int main(void) {
     tn_simd_init(); /* tn_rmsnorm/tn_vec_dot/etc. are NULL function pointers
                       * until this runs — every real entrypoint (main.c) calls
@@ -730,6 +761,7 @@ int main(void) {
     test_undecodable_expert_type_refused();
     test_gate_up_type_mismatch_refused();
     test_down_type_differs_ok();
+    test_tables_past_vocab_load();
 
     printf("\n");
     if (g_failures == 0) { printf("=== All qwen3moe loader tests passed ===\n"); return 0; }

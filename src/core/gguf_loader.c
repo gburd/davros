@@ -64,6 +64,14 @@ static int tensor_shape_ok(const GGUFTensor *t, uint64_t ne0, uint64_t ne1) {
     return ok;
 }
 
+/* Embedding / output tables: [dim, rows] with at least `rows` rows. The
+ * loader reads the first `rows` (vocab_size) rows; files whose table is
+ * padded past the vocabulary loaded that way before the shape checks. */
+static int tensor_table_ok(const GGUFTensor *t, uint64_t dim, uint64_t rows) {
+    if (t->n_dims == 2 && t->dims[0] == dim && t->dims[1] > rows) return tensor_has_data(t);
+    return tensor_shape_ok(t, dim, rows);
+}
+
 /* Element-count check for tensors whose dimension split varies between
  * converters (norm vectors, conv kernels, stacked experts). */
 static int tensor_elems_ok(const GGUFTensor *t, size_t n_elems) {
@@ -135,11 +143,12 @@ static float f16_to_f32(uint16_t h) {
     float f; memcpy(&f, &bits, 4); return f;
 }
 
-/* Allocate a float32 buffer (n_elems floats), fill from tensor data, add to store.
- * Returns NULL and prints a message for unsupported types. */
-static float *tensor_to_f32(const GGUFTensor *t, size_t n_elems,
-                              GGUFWeightStore *store) {
-    if (!tensor_elems_ok(t, n_elems)) return NULL;
+/* Allocate a float32 buffer (n_elems floats), fill it from the first n_elems
+ * elements of the tensor, add to store. The caller has checked the tensor
+ * holds at least that many. Returns NULL and prints a message for
+ * unsupported types. */
+static float *tensor_decode_f32(const GGUFTensor *t, size_t n_elems,
+                                GGUFWeightStore *store) {
     float *buf = (float *)malloc(n_elems * sizeof(float));
     if (!buf) return NULL;
 
@@ -234,6 +243,13 @@ static float *tensor_to_f32(const GGUFTensor *t, size_t n_elems,
 
     if (store_add(store, buf) != 0) { free(buf); return NULL; }
     return buf;
+}
+
+/* tensor_decode_f32() of a tensor that has exactly n_elems elements. */
+static float *tensor_to_f32(const GGUFTensor *t, size_t n_elems,
+                              GGUFWeightStore *store) {
+    if (!tensor_elems_ok(t, n_elems)) return NULL;
+    return tensor_decode_f32(t, n_elems, store);
 }
 
 /* ── Norm-weight helper: F32 → zero-copy; F16/BF16 → dequant into store ─── */
@@ -850,10 +866,10 @@ static TernaryError load_bf16_embedding_and_output(
         fprintf(stderr, "[gguf_loader] missing 'token_embd.weight'\n");
         return TN_ERR_INVALID_WEIGHTS;
     }
-    if (!tensor_shape_ok(temb, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
+    if (!tensor_table_ok(temb, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
         return TN_ERR_INVALID_WEIGHTS;
     size_t n_emb = (size_t)cfg->vocab_size * (size_t)cfg->dim;
-    float *ftmp = tensor_to_f32(temb, n_emb, store);
+    float *ftmp = tensor_decode_f32(temb, n_emb, store);
     if (!ftmp) return TN_ERR_INVALID_WEIGHTS;
     tn_u16 *ebuf = (tn_u16 *)malloc(n_emb * sizeof(tn_u16));
     if (!ebuf) return TN_ERR_OOM;
@@ -865,12 +881,12 @@ static TernaryError load_bf16_embedding_and_output(
     w->token_embedding_table = ebuf;
 
     const GGUFTensor *toutw = gguf_find_tensor(hdr, "output.weight");
-    if (toutw && !tensor_shape_ok(toutw, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
+    if (toutw && !tensor_table_ok(toutw, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
         return TN_ERR_INVALID_WEIGHTS;
     if (toutw && classifier_keep_raw(w, cfg, toutw)) {
         w->wcls = NULL;   /* forward.c dispatches on wcls_raw */
     } else if (toutw) {
-        float *fout = tensor_to_f32(toutw, n_emb, store);
+        float *fout = tensor_decode_f32(toutw, n_emb, store);
         if (!fout) return TN_ERR_INVALID_WEIGHTS;
         tn_u16 *obuf = (tn_u16 *)malloc(n_emb * sizeof(tn_u16));
         if (!obuf) return TN_ERR_OOM;
@@ -1715,7 +1731,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             fprintf(stderr, "[gguf_loader] missing 'token_embd.weight'\n");
             return TN_ERR_INVALID_WEIGHTS;
         }
-        if (!tensor_shape_ok(t, (uint64_t)dim, (uint64_t)cfg->vocab_size))
+        if (!tensor_table_ok(t, (uint64_t)dim, (uint64_t)cfg->vocab_size))
             return TN_ERR_INVALID_WEIGHTS;
         size_t n = (size_t)cfg->vocab_size * (size_t)dim;
         if (t->type == GGUF_TYPE_BF16) {
@@ -1968,7 +1984,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     /* 4. Output classifier — use output.weight if present; else weight-tie. */
     {
         const GGUFTensor *t = gguf_find_tensor(hdr, "output.weight");
-        if (t && !tensor_shape_ok(t, (uint64_t)dim, (uint64_t)cfg->vocab_size))
+        if (t && !tensor_table_ok(t, (uint64_t)dim, (uint64_t)cfg->vocab_size))
             return TN_ERR_INVALID_WEIGHTS;
         if (t) {
             size_t n = (size_t)cfg->vocab_size * (size_t)dim;
@@ -2001,7 +2017,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 mapped_file_release(t->data, t->size_bytes);
             } else {
                 /* Quantized types → F32 → BF16 */
-                float *ftmp = tensor_to_f32(t, n, store);
+                float *ftmp = tensor_decode_f32(t, n, store);
                 if (!ftmp) { w->wcls = w->token_embedding_table; goto wcls_done; }
                 tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
                 if (!buf) return TN_ERR_OOM;

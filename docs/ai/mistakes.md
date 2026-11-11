@@ -37,6 +37,15 @@
   `expert_type_per_layer`, `down_type_differs_ok` in `tests/test_gguf_loader_qwen3moe.c`.
 - Prevention: one type field for two tensors is a check the loader owes the kernels.
 
+### 2026-11-10 — The new shape check refused embeddings padded past the vocabulary
+- The shape checks below required `token_embd`/`output` to have exactly `vocab_size` rows. Files
+  whose table has more rows than `<arch>.vocab_size` loaded before and read the first rows, which
+  is right.
+- Fix: `tensor_table_ok()` accepts `rows >= vocab_size`; those tables decode only the first
+  `vocab_size` rows (`tensor_decode_f32`). Tests `test_embedding_rows_past_vocab_load`
+  (`test_gguf_loader_checks.c`) and `tables_past_vocab_load` (`test_gguf_loader_qwen3moe.c`).
+- Prevention: a new check on an old path has a test that the files it used to accept still load.
+
 ### 2026-11-10 — q2_0_size() multiplied dims without an overflow check
 - The Q2_0 layout detection multiplied the tensor's dims in `uint64_t` and could wrap, so a
   crafted tensor "fit" in a few bytes. Fix: `tn_size_mul_overflow` for the element count and both

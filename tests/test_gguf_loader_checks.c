@@ -189,6 +189,39 @@ static void test_wrong_embedding_shape_fails(void) {
     unload(&L, h);
 }
 
+/* A table padded past the vocabulary (rows > vocab_size) loads, and the
+ * first vocab_size rows are used, as before the shape checks. */
+static void test_embedding_rows_past_vocab_load(void) {
+    for (int with_output = 0; with_output < 2; with_output++) {
+        GGUFHeader *h = build_llama("llama", 0);
+        meta_arch_u32(h, "vocab_size", V - 2);
+        /* same fill as token_embd: the tied-head reference below still holds */
+        if (with_output) tensor_f32(h, "output.weight", D, V);
+        Loaded L;
+        RunState s;
+        float ref[V], maxd = INFINITY;
+        int loaded = load(h, &L) == TN_OK;
+        TEST_ASSERT(loaded, with_output ? "token_embd and output.weight with rows > vocab_size load"
+                                        : "token_embd with rows > vocab_size loads");
+        L.cfg.seq_len = 8;
+        if (loaded && L.cfg.vocab_size == V - 2 &&
+            run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, 0) == TN_OK) {
+            float *lg = NULL;
+            for (int pos = 0; pos < 3; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            ref_forward(h, D / H, 3, ref);
+            maxd = 0.0f;
+            for (int v = 0; lg && v < V - 2; v++) {
+                float d = fabsf(lg[v] - ref[v]);
+                if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+            }
+            run_state_free(&s);
+        }
+        TEST_ASSERT(maxd < 1e-4f, "the first vocab_size rows are used");
+        unload(&L, h);
+    }
+}
+
 static void test_missing_data_fails(void) {
     GGUFHeader *h = build_llama("llama", 0);
     find_mut(h, "blk.0.ffn_up.weight")->data = NULL;  /* what the reader leaves for a truncated tensor */
@@ -720,6 +753,7 @@ int main(void) {
     RUN_TEST(test_wrong_ffn_shape_fails);
     RUN_TEST(test_wrong_norm_size_fails);
     RUN_TEST(test_wrong_embedding_shape_fails);
+    RUN_TEST(test_embedding_rows_past_vocab_load);
     RUN_TEST(test_missing_data_fails);
     RUN_TEST(test_unused_tensors_counted);
     RUN_TEST(test_supported_archs_load);
