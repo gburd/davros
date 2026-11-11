@@ -1,0 +1,9 @@
+<s>System: You are helpful.
+
+User: Hi
+
+Assistant: Hello!
+
+User: What is 2+2?
+
+Assistant:

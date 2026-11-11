@@ -1,0 +1,10 @@
+]~!b[]~b]system
+You are helpful.[e~[
+]~b]user
+Hi[e~[
+]~b]ai
+Hello![e~[
+]~b]user
+What is 2+2?[e~[
+]~b]ai
+<think>

@@ -1,0 +1,5 @@
+<s><|start|>system<|message|>You are helpful.
+
+Reasoning strength: high.
+
+# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant to=user<|message|>Hello!<|eot|><|start|>user<|message|>What is 2+2?<|eot|><|start|>assistant

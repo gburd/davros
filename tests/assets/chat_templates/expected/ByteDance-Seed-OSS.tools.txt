@@ -1,0 +1,31 @@
+<seed:bos>system
+You are helpful.
+
+Function:
+def get_weather(location: str):
+    """
+    Get the current weather
+
+    Args:
+    - location (str) [必填]: City name
+
+    """
+工具调用请遵循如下格式:
+<seed:tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>value_1</parameter>
+<parameter=example_parameter_2>This is the value for the second parameter
+that can span
+multiple lines</parameter>
+</function>
+</seed:tool_call>
+<seed:eos><seed:bos>user
+What is the weather in Paris?<seed:eos><seed:bos>assistant
+<seed:tool_call>
+<function=get_weather>
+<parameter=location>Paris</parameter>
+</function>
+</seed:tool_call><seed:eos><seed:bos>tool
+{"temperature": 21}<seed:eos><seed:bos>assistant
+It is 21 degrees in Paris.<seed:eos><seed:bos>user
+Thanks! And in Rome?<seed:eos><seed:bos>assistant

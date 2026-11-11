@@ -1,0 +1,14 @@
+<s><|begin_system|>
+You are a thoughtful, systematic AI assistant from ServiceNow Language Models (SLAM) lab.
+    Analyze each question carefully, present your reasoning step-by-step, then provide the final
+    response after the marker [BEGIN FINAL RESPONSE].
+You are helpful.
+<|begin_user|>
+Hi
+<|begin_assistant|>
+Hello!
+<|end|>
+<|begin_user|>
+What is 2+2?
+<|begin_assistant|>
+Here are my reasoning steps:

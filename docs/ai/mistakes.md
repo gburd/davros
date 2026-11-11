@@ -15,6 +15,22 @@
   directories (`git ls-files --others --ignored --exclude-standard src include tests tools`)
   and build a clean worktree of HEAD. Added to the commit checklist in
   `docs/ai/engineering-rules.md`.
+### 2026-11-10 — The Jinja subset dropped text silently and ignored whitespace control
+- 20 of llama.cpp's 75 reference templates returned NULL (the parser stalled on `{`, `[`, `**`,
+  `//`, `{% set x %}` and more, and the exception was swallowed) and many more rendered text
+  that no model was trained on: no `trim_blocks`/`lstrip_blocks`, so every `{% ... %}` line
+  left its newline and indentation in the prompt; unknown filters, methods and operators
+  returned empty strings (`'ab' * 3`, `7 // 2`, `2 ** 10` rendered as nothing, `7 / 2` as 3);
+  `raise_exception` was a no-op, so templates went on with invalid state; `{% filter %}` and
+  `{% generation %}` bodies were skipped; dicts iterated sorted, not in insertion order.
+  Measured against Jinja2 itself: 19/75 byte-identical before.
+- Fix: a full rewrite of `chat_template.cpp` against Jinja2 semantics (lexer with HF
+  whitespace rules, Jinja2 precedence parser with positions, Python values with shared
+  lists/dicts and ordered dicts), errors with line numbers on stderr, and
+  `chat_template_render()` for structured messages/tools. 72/72 of the templates Jinja2
+  renders now match byte for byte (`tests/test_chat_template_corpus.c`).
+- Prevention: test a template engine against the reference implementation's output, not
+  "contains the message text"; anything unsupported fails loudly instead of rendering empty.
 
 ### 2026-11-10 — The chat-template depth guard missed loop-parsed chains; no render budget
 - The 2026-11-08 fix bounded recursion in the parser, but `+`, `~`, `.attr`, `[i]`, `|filter`,

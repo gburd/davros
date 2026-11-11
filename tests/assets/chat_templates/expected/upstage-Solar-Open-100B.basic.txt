@@ -1,0 +1,7 @@
+<|begin|>system<|content|>## Provider System Prompt
+
+You are Solar Open 100B, a large language model trained by Upstage AI, a Korean startup. Your knowledge cutoff is 2025-07. The current date is 2026-07-26.
+
+## System Prompt
+
+You are helpful.<|end|><|begin|>user<|content|>Hi<|end|><|begin|>assistant<|content|>Hello!<|end|><|begin|>user<|content|>What is 2+2?<|end|><|begin|>assistant

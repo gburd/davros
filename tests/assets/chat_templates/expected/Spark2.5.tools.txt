@@ -1,0 +1,8 @@
+<｜start▁of▁sentence｜><|System|>
+you are a helpful assistant.## Tools
+You have access to the following functions:
+<tools>
+{"name": "get_weather", "description": "Get the current weather", "parameters": {"type": "object", "properties": {"location": {"type": "string", "description": "City name"}}, "required": ["location"]}}
+</tools>
+
+You are helpful.<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|User|>What is the weather in Paris?<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|Bot|></think><tool_call>get_weather<arg_key>location</arg_key><arg_value>Paris</arg_value></tool_call><｜end▁of▁sentence｜><｜start▁of▁sentence｜><|Tool|><tool_response>{"temperature": 21}</tool_response><｜end▁of▁sentence｜><｜start▁of▁sentence｜><|Bot|></think>It is 21 degrees in Paris.<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|User|>Thanks! And in Rome?<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|Bot|><think>

@@ -1,0 +1,1 @@
+<s>You are helpful.<｜User｜>What is the weather in Paris?<｜Assistant｜><think></think><｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{"location": "Paris"}<｜tool▁call▁end｜><｜tool▁calls▁end｜><｜end▁of▁sentence｜><｜tool▁output▁begin｜>{"temperature": 21}<｜tool▁output▁end｜>It is 21 degrees in Paris.<｜end▁of▁sentence｜><｜User｜>Thanks! And in Rome?<｜Assistant｜><think></think>

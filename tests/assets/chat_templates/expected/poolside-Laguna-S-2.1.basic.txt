@@ -1,0 +1,5 @@
+〈|EOS|〉<system>You are helpful.</system>
+<user>Hi</user>
+<assistant><think></think>Hello!</assistant>
+<user>What is 2+2?</user>
+<assistant><think>

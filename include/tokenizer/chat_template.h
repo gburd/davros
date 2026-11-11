@@ -8,51 +8,56 @@
  * extern "C" so the rest of the C99 engine calls it as a plain C function.
  *
  * The template string is read from the GGUF file at tokenizer.chat_template
- * and rendered dynamically — nothing is hardcoded per model.
+ * (or comes from --chat-template-file / a request) and is rendered the way
+ * Hugging Face transformers renders it: Jinja2 with trim_blocks and
+ * lstrip_blocks on, one trailing newline of the template dropped,
+ * raise_exception() and strftime_now() available, and a tojson filter that
+ * does not escape non-ASCII. Measured against llama.cpp's reference
+ * templates (tests/test_chat_template_corpus.c).
  *
- * Supported Jinja2 subset (covers DeepSeek, ChatML, Llama-3, Mistral,
- * Qwen 3.6's hybrid-attention chat_template.jinja):
- *   {{ expr }}                 — output expression
- *   {% for var in iterable %}  — loop; sets loop.{first,last,index,index0,
- *                                 previtem,nextitem,length,revindex,revindex0}
- *   {% if / elif / else %}     — conditional chain
- *   {% set var = expr %}       — variable assignment
- *   {% set ns.attr = expr %}   — namespace-object field mutation (in place)
- *   {% macro name(a,b=1) %}    — macro definition + {{ name(...) }} call,
- *                                 positional/default/keyword param binding
- *   expr + expr  / expr ~ expr — string concatenation
- *   message['key'] / message.key — object subscript / attribute
- *   arr[start:stop:step]       — Python slice (array only)
- *   expr is [not] defined/string/none/iterable/mapping/integer/odd/even
- *   str.split/strip/rstrip/lstrip/startswith/endswith(...) — string methods
- *     (receiver must be a variable/expression, e.g. `content.split(...)`;
- *     a method called directly on a literal, `'x'.upper()`, parses but
- *     isn't specially dispatched — see eval()'s NT::Call case)
- *   namespace(k=v, ...)        — object literal, seeded from keyword args
- *   range/dict/list(...)       — builtins
- *   {% for k, v in dict|items %} — dict iteration, tuple-unpacking for-loop
- *   expr | filter              — filters: trim, upper, lower, length, default,
- *                                 replace, join, int, string, tojson/safe/e,
- *                                 indent, items
- *   raise_exception(...)       — no-op (ignored)
- *   {%- / -%}  {{- / -}}       — whitespace control
+ * Supported Jinja2:
+ *   {{ }} {% %} {# #} with -/+ whitespace control
+ *   if/elif/else, for (tuple targets, `if` filter, else, loop.*), break,
+ *   continue, set (also ns.attr and {% set x %}...{% endset %}), macro
+ *   (positional, keyword and default parameters), {% filter %},
+ *   {% generation %}
+ *   literals: strings, ints, floats, lists, tuples, dicts, true/false/none
+ *   operators: + - * / // % ** ~, comparisons (chained), in, not in, and,
+ *     or, not, x if c else y, attribute/item access, slices
+ *   globals: namespace, range, dict, raise_exception, strftime_now
+ *   filters: abs capitalize count d default dictsort e escape first float
+ *     from_json indent int items join last length list lower map max min
+ *     reject rejectattr replace reverse round safe select selectattr sort
+ *     string sum title tojson trim unique upper
+ *   tests: boolean callable defined divisibleby eq equalto even false
+ *     float ge gt in integer iterable le lower lt mapping ne none number
+ *     odd sameas sequence string true undefined upper
+ *   str methods: split rsplit strip lstrip rstrip startswith endswith
+ *     replace lower upper title capitalize find rfind count format join
+ *     splitlines isdigit isalpha isalnum isspace islower isupper
+ *   list methods: append pop extend index count; dict: get items keys values
+ * Not supported (fail with an error): the call, block, extends, include,
+ *   import, raw and with tags; star arguments (*args, **kwargs); string % formatting, integers outside
+ *   int64 (an overflow is an error, not a big integer).
  *
- * NOT supported: {% block/call/filter/raw %} — definitions are parsed and
- * skipped (see skip_matching_block()), rendering as nothing rather than
- * erroring. Deliberately left unimplemented: no real chat template
- * encountered so far uses these (they're Jinja's template-inheritance/
- * macro-body-wrapping features, without an analogous need in a
- * render-one-flat-prompt context) — revisit if a real template needs one.
+ * Limits (a template may come from a request; see SECTION 0 of the .cpp):
+ * parser nesting 64, tree height 128, render frames 128, 100 000 render
+ * steps (about 50 ms), 128 MiB of values built, 64 MiB per string, value
+ * nesting 64 (no cycles), range() 65 536 items. Exceeding one fails the
+ * render (NULL). Every reference template renders within them at the API
+ * maximum of 64 messages of 64 KiB.
  */
+
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /*
- * Render a Jinja2 chat template.
+ * Render a chat template over plain string messages.
  *
- *   tmpl                  — Jinja2 template string from GGUF (NUL-terminated)
+ *   tmpl                  — template string (NUL-terminated)
  *   roles[]               — role strings: "user", "assistant", "system", …
  *   contents[]            — message content strings (parallel to roles)
  *   n_messages            — number of messages
@@ -60,7 +65,8 @@ extern "C" {
  *   eos_token_str         — EOS special-token string
  *   add_generation_prompt — 1 = append assistant generation prefix, 0 = don't
  *
- * Returns malloc'd NUL-terminated rendered string, or NULL on error.
+ * Returns a malloc'd NUL-terminated string, or NULL on error; the error
+ * ("line N: what") is printed to stderr as "[chat-template] ...".
  * Caller must free() the result.
  */
 char *chat_template_apply(const char *tmpl,
@@ -70,6 +76,45 @@ char *chat_template_apply(const char *tmpl,
                           const char *bos_token_str,
                           const char *eos_token_str,
                           int add_generation_prompt);
+
+/* Maps one string from the request (message text, tool definitions) to the
+ * text the template sees, e.g. tokenizer_neutralize_control(). Returns a
+ * malloc'd string, or NULL on out-of-memory. */
+typedef char *(*chat_template_text_fn)(const char *text, void *ud);
+
+typedef struct {
+    /* JSON array of OpenAI-style messages: role, content (a string, null,
+     * or a list of {"type": "text", "text": ...} parts), and optionally
+     * tool_calls, tool_call_id, name, reasoning_content. Required. A message
+     * with tool_calls and no (or null) content gets content "". */
+    const char *messages_json;
+    const char *tools_json;     /* JSON array of tools, or NULL: `tools` undefined */
+    const char *extra_json;     /* JSON object of more variables (e.g.
+                                   {"enable_thinking": false}), or NULL; it
+                                   cannot replace the variables below */
+    const char *bos_token;      /* NULL = "" */
+    const char *eos_token;      /* NULL = "" */
+    int add_generation_prompt;
+    long long now;              /* strftime_now() time, Unix seconds UTC; 0 = current local time */
+    chat_template_text_fn sanitize;   /* applied to every JSON string in messages
+                                         and tools (keys too), or NULL */
+    void *sanitize_ud;
+} ChatTemplateInput;
+
+/*
+ * Render a chat template over structured messages and tools.
+ *
+ * If the template raises (raise_exception) and the conversation opens with
+ * a system message, it is rendered once more with that message merged into
+ * the next one ("system\nuser"), or dropped when it is the only message —
+ * the fallback llama.cpp uses for templates without a system role.
+ *
+ * Returns a malloc'd NUL-terminated string, or NULL on error with the
+ * reason ("line N: what", at most 255 bytes, control characters replaced)
+ * written to err when err_size > 0. Nothing is printed. Caller must free().
+ */
+char *chat_template_render(const char *tmpl, const ChatTemplateInput *in,
+                           char *err, size_t err_size);
 
 #ifdef __cplusplus
 }

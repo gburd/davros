@@ -1,0 +1,12 @@
+<SPECIAL_10>System
+You are helpful.
+
+<SPECIAL_11>User
+Hi
+<SPECIAL_11>Assistant
+Hello!
+<SPECIAL_12>
+<SPECIAL_11>User
+What is 2+2?
+<SPECIAL_11>Assistant
+<think>

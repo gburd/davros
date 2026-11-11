@@ -1,0 +1,5 @@
+<seed:bos>system
+You are helpful.<seed:eos><seed:bos>user
+Hi<seed:eos><seed:bos>assistant
+Hello!<seed:eos><seed:bos>user
+What is 2+2?<seed:eos><seed:bos>assistant

@@ -1,0 +1,11 @@
+<s>System: You are helpful.
+
+User: What is the weather in Paris?
+
+Assistant: 
+
+Assistant: It is 21 degrees in Paris.
+
+User: Thanks! And in Rome?
+
+Assistant:

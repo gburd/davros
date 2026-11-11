@@ -1,0 +1,24 @@
+<s><|system|>
+You are a thoughtful and systematic AI assistant built by ServiceNow Language Models (SLAM) lab. Before providing an answer, analyze the problem carefully and present your reasoning step by step. After explaining your thought process, provide the final solution in the following format: [BEGIN FINAL RESPONSE] ... [END FINAL RESPONSE].You are helpful.
+You are provided with function signatures within <available_tools></available_tools> XML tags. You may call one or more functions to assist with the user query. Don't make assumptions about the arguments. You should infer the argument values from previous user responses and the system message. Here are the available tools:
+<available_tools>
+{'type': 'function', 'function': {'name': 'get_weather', 'description': 'Get the current weather', 'parameters': {'type': 'object', 'properties': {'location': {'type': 'string', 'description': 'City name'}}, 'required': ['location']}}}
+</available_tools>
+<|end|>
+<|user|>
+What is the weather in Paris?
+<|end|>
+<|assistant|>
+
+<tool_calls>[{"name": "get_weather", "arguments": {"location": "Paris"}, "id": "call00001"}]</tool_calls>
+<|end|>
+</s><|tool_result|>
+{"temperature": 21}
+<|end|>
+<|assistant|>
+It is 21 degrees in Paris.
+<|end|>
+</s><|user|>
+Thanks! And in Rome?
+<|end|>
+<|assistant|>

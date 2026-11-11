@@ -220,14 +220,18 @@ static void test_basic_chatml_still_works(void) {
     }
 }
 
+/* raise_exception() raises (Jinja2/HF semantics, 2026-11-10): the render
+ * fails, it is not a no-op. Zero messages must not crash. */
 static void test_zero_messages_does_not_crash(void) {
     const char *tmpl = "{%- if not messages -%}{{- raise_exception('no messages') -}}{%- endif -%}ok";
     char *out = chat_template_apply(tmpl, NULL, NULL, 0, "<bos>", "<eos>", 0);
-    TEST_ASSERT(out != NULL, "0-message render does not crash (raise_exception is a no-op)");
-    if (out) {
-        TEST_ASSERT(strcmp(out, "ok") == 0, "raise_exception no-op still lets rendering continue");
-        free(out);
-    }
+    TEST_ASSERT(out == NULL, "raise_exception fails the render");
+    free(out);
+    const char *roles[1] = {"user"};
+    const char *contents[1] = {"hi"};
+    out = chat_template_apply(tmpl, roles, contents, 1, "<bos>", "<eos>", 0);
+    TEST_ASSERT(out && strcmp(out, "ok") == 0, "untaken raise_exception branch renders");
+    free(out);
 }
 
 /* ================================================================
@@ -360,7 +364,7 @@ static char *repeat_expr(const char *head, const char *unit, int n) {
 }
 
 static void test_long_chains_fail_closed(void) {
-    static const char *units[] = { "+1", "~1", ".a", "|trim", "[0]", " and 1", " or 1", "*1" };
+    static const char *units[] = { "+1", "-1", ".a", "|trim", "[0]", " and 1", " or 1", "*1" };
     const char *roles[1] = {"user"};
     const char *contents[1] = {"hi"};
     for (size_t u = 0; u < sizeof(units) / sizeof(units[0]); u++) {
@@ -377,6 +381,18 @@ static void test_long_chains_fail_closed(void) {
         free(out);
         free(t);
     }
+    /* `a ~ b ~ c` and `a < b < c` are flat nodes (as in Jinja2), so a long
+     * chain is fine. */
+    char *t = repeat_expr("1", "~1", 30000);
+    char *out = t ? chat_template_apply(t, roles, contents, 1, "", "", 0) : NULL;
+    TEST_ASSERT(out && strlen(out) == 30001, "30000-link ~ chain renders flat");
+    free(out);
+    free(t);
+    t = repeat_expr("1", "+1", 40);
+    out = t ? chat_template_apply(t, roles, contents, 1, "", "", 0) : NULL;
+    TEST_ASSERT(out && strcmp(out, "41") == 0, "40-term sum renders its value");
+    free(out);
+    free(t);
 }
 
 /* Render-time CPU and memory are bounded: loops, range() and string
@@ -410,8 +426,11 @@ static void test_render_budget_fails_closed(void) {
 static void test_integer_edges(void) {
     const char *roles[3] = {"user", "assistant", "user"};
     const char *contents[3] = {"a", "b", "c"};
-    char *out = chat_template_apply("{{ (0 - 9223372036854775807 - 1) / -1 }}", roles, contents, 3, "", "", 0);
-    TEST_ASSERT(out == NULL, "INT64_MIN / -1 -> NULL, no SIGFPE");
+    char *out = chat_template_apply("{{ (0 - 9223372036854775807 - 1) // -1 }}", roles, contents, 3, "", "", 0);
+    TEST_ASSERT(out == NULL, "INT64_MIN // -1 -> NULL, no SIGFPE");
+    free(out);
+    out = chat_template_apply("{{ (0 - 9223372036854775807 - 1) % -1 }}|{{ -(0 - 9223372036854775807) }}", roles, contents, 3, "", "", 0);
+    TEST_ASSERT(out && strcmp(out, "0|9223372036854775807") == 0, "INT64_MIN % -1 is 0");
     free(out);
     out = chat_template_apply("{{ 99999999999999999999 }}", roles, contents, 3, "", "", 0);
     TEST_ASSERT(out == NULL, "integer literal overflow -> NULL");

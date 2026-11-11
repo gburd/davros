@@ -1,0 +1,1 @@
+<s>You are helpful.<｜User｜>Hi<｜Assistant｜></think>Hello!<｜end▁of▁sentence｜><｜User｜>What is 2+2?<｜Assistant｜><think></think>

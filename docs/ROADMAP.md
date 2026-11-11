@@ -51,8 +51,13 @@ reference.
 2. Tokenizers: SentencePiece and WordPiece paths, unknown pre-tokenizer names; llama.cpp's vocab
    tests as unit tests. Llama-2/Mistral/Gemma/Phi-3/BERT match llama.cpp on 1 of 46 strings
    today. (models §1.6, step 0b)
-3. Jinja: davros renders 46 of llama.cpp's 75 reference templates correctly (gpt-oss, Gemma 4
-   and Kimi-K2 fail); use the corpus as tests. (models §1.7, step 0c)
+3. (**done 2026-11-10**: 72 of 72 templates Jinja2 itself renders are byte-identical; the
+   corpus and Jinja2's renderings are vendored as `tests/test_chat_template_corpus.c`)
+   Jinja: davros rendered 46 of llama.cpp's 75 reference templates correctly (gpt-oss, Gemma 4
+   and Kimi-K2 failed); use the corpus as tests. (models §1.7, step 0c) Open: the server passes
+   `tools`, `tool_calls` and content parts to the template through `chat_template_render()`
+   (today `chat_template_apply()` gets roles and text only), and `json_parse.c` keeps only the
+   last text part of a multi-part message.
 4. (**done 2026-11-10**, merge `d4d0de8`, plus crafted-file refusals from its review)
    Portability Phase 0 leftovers: GGUF magic/fields read as little-endian with a clear refusal on
    big-endian hosts, IQ byte aliasing, MinGW thread-local, aligned alloc in the LUT kernel,
@@ -69,9 +74,8 @@ reference.
 
 Status 2026-11-10: items 1, 4, 6, 7 merged. Item 2 (branch `s1-tokenizer`: all 15 llama.cpp
 test vocabularies encode exactly, 5-30x faster) is in review fixes (invalid UTF-8 handling,
-early overflow exit). Item 3 (branch `s1-jinja`: 72/72 reference templates byte-identical to
-Jinja2, `chat_template_render()` with tools and content parts) is in review; its render-limit
-part merged as `aeaf20a`. Item 5 not started.
+early overflow exit). Item 3 merged (render limits `aeaf20a`, Jinja2 behaviour and the
+corpus test next to it). Item 5 not started.
 
 ### Stage 2 — libxtc in the server (design P0–P3)
 

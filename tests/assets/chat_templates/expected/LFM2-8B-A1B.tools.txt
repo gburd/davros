@@ -1,0 +1,14 @@
+<s><|im_start|>system
+You are helpful.
+List of tools: <|tool_list_start|>[{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather", "parameters": {"type": "object", "properties": {"location": {"type": "string", "description": "City name"}}, "required": ["location"]}}}]<|tool_list_end|><|im_end|>
+<|im_start|>user
+What is the weather in Paris?<|im_end|>
+<|im_start|>assistant
+<|im_end|>
+<|im_start|>tool
+<|tool_response_start|>{"temperature": 21}<|tool_response_end|><|im_end|>
+<|im_start|>assistant
+It is 21 degrees in Paris.<|im_end|>
+<|im_start|>user
+Thanks! And in Rome?<|im_end|>
+<|im_start|>assistant

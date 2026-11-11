@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-10 — Jinja engine rewritten against Jinja2; corpus test; chat_template_render()
+- `src/tokenizer/chat_template.cpp` rewritten (limits from SECTION 0 kept and extended:
+  steps 100k, work bytes 128 MiB, nested-value limit that also forbids cycles, scope arena
+  released per loop iteration). `include/tokenizer/chat_template.h`: supported-syntax list,
+  `ChatTemplateInput` and `chat_template_render()` (messages/tools/extra as JSON, sanitizer
+  hook, fixed clock, error buffer). `chat_template_apply()` keeps its signature and prints
+  `[chat-template] line N: ...` on failure.
+- Corpus: `tests/assets/chat_templates/` (75 templates from llama.cpp 7d7f028, MIT, plus
+  Jinja2 3.1.6 expected output), `tools/chat_template_reference.py`,
+  `tests/test_chat_template_corpus.c`. Score: 72/72 basic, 72/72 content parts, 69/69 tools
+  (of 75; the rest raise in Jinja2 too). Before: 19/75 identical, 46/75 kept the text.
+- SmolLM2 f16/Q8_0: rendered prompt and token ids byte-identical before/after.
+
 ### 2026-11-10 — Chat-template render limits (security)
 - `src/tokenizer/chat_template.cpp`: SECTION 0 limits (AST height 128, eval/exec frames 128,
   500k steps, 256 MiB work bytes, 64 MiB per string, value nesting 64, `range()` 65 536 items),

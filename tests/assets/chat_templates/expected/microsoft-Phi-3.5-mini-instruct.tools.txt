@@ -1,0 +1,11 @@
+<|system|>
+You are helpful.<|end|>
+<|user|>
+What is the weather in Paris?<|end|>
+<|assistant|>
+<|end|>
+<|assistant|>
+It is 21 degrees in Paris.<|end|>
+<|user|>
+Thanks! And in Rome?<|end|>
+<|assistant|>

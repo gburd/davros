@@ -1,0 +1,23 @@
+<s><|im_start|>system
+You are helpful.
+
+Masz dostęp do następujących narzędzi. Definicje narzędzi znajdują się poniżej wewnątrz znaczników <|function_list|>:
+<|function_list|>
+[{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather", "parameters": {"type": "object", "properties": {"location": {"type": "string", "description": "City name"}}, "required": ["location"]}}}]
+<|function_list|>
+
+Aby wywołać narzędzie, użyj formatu <tool_call>{"name": "nazwa_narzędzia", "arguments": {"argument": "wartość"}}</tool_call>. Wyniki działania narzędzi zostaną przekazane z markerem <|function_output|>.
+<|im_end|>
+<|im_start|>user
+What is the weather in Paris?<|im_end|>
+<|im_start|>assistant
+
+<tool_call>
+{"name": "get_weather", "arguments": {"location": "Paris"}}
+</tool_call><|im_end|>
+<|im_start|>user
+<|function_output|>{"temperature": 21}<|im_start|>assistant
+It is 21 degrees in Paris.<|im_end|>
+<|im_start|>user
+Thanks! And in Rome?<|im_end|>
+<|im_start|>assistant

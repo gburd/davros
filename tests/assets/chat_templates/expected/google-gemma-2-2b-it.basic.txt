@@ -1,0 +1,8 @@
+<s><start_of_turn>user
+You are helpful.
+Hi<end_of_turn>
+<start_of_turn>model
+Hello!<end_of_turn>
+<start_of_turn>user
+What is 2+2?<end_of_turn>
+<start_of_turn>model

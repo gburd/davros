@@ -1,0 +1,15 @@
+〈|EOS|〉<system>You are helpful.
+
+### Tools
+
+You may call functions to assist with the user query.
+All available function signatures are listed below:
+<available_tools>
+{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather", "parameters": {"type": "object", "properties": {"location": {"type": "string", "description": "City name"}}, "required": ["location"]}}}
+</available_tools></system>
+<user>What is the weather in Paris?</user>
+<assistant><think></think><tool_call>get_weather<arg_key>location</arg_key><arg_value>Paris</arg_value></tool_call></assistant>
+<tool_response>{"temperature": 21}</tool_response>
+<assistant><think></think>It is 21 degrees in Paris.</assistant>
+<user>Thanks! And in Rome?</user>
+<assistant><think>

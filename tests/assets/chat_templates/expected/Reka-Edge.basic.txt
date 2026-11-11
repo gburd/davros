@@ -1,0 +1,5 @@
+system: You are helpful.
+
+<sep>human: Hi<sep>assistant: Hello!
+
+<sep>human: What is 2+2?<sep>assistant:

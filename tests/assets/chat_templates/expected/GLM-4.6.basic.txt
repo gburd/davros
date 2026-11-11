@@ -1,0 +1,6 @@
+[gMASK]<sop><|system|>
+You are helpful.<|user|>
+Hi<|assistant|>
+<think></think>
+Hello!<|user|>
+What is 2+2?<|assistant|>
