@@ -146,6 +146,7 @@ the CLI.
 | `POST /v1/watermark/detect` | `{text, key?, gamma?, z_threshold?}` → watermark z-score |
 | `GET /health` | Liveness check (JSON) |
 | `GET /metrics` | Prometheus text exposition (needs `--metrics`) |
+| `GET /debug/procs`, `/debug/loops`, `/debug/tail`, `/debug/dump` | The server's libxtc runtime (needs `--debug-endpoints`): every proc with run state, what it waits on and mailbox counters; scheduler loops, I/O backend, CPU topology; the scheduler event ring as a [dial9](https://github.com/dial9-rs/dial9) trace; an `xtc_dump` of loops and procs |
 | `GET /docs`, `GET /openapi.json` | Interactive API docs / OpenAPI 3.0 spec |
 | `GET /`, `GET /assets/*` | The web UI (see `--web-ui` above) |
 
@@ -189,7 +190,9 @@ generating. `/metrics` reports `davros_generation_slots`, `_slots_busy`, `queue_
 and buckets): time to first token, inter-token latency, end-to-end latency, queue time, time
 per output token, prompt and generated tokens per request, batched step time and tokens per
 step; plus prefix-cache queries/hits (tokens), admission rejections by code, engine restarts,
-engine mailbox depth and loop stalls. Each connection is served on its own; up to
+engine mailbox depth and loop stalls; the most connections open at once
+(`davros_connections_peak`) and accepts deferred at the cap (`davros_connections_deferred_total`),
+both from libxtc's socket accountant. Each connection is served on its own; up to
 `--max-connections` (default 256) are open at once and more wait until one closes. A connection
 whose client sends nothing, or reads nothing of a reply, for `--client-timeout` seconds (default
 30) is closed. On SIGINT/SIGTERM the server stops generating: running requests end with

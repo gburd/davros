@@ -87,13 +87,16 @@
 #include "multimodal/vision_pipeline.h"
 #include "transformer/generate.h"
 #include "core/debug.h"
+#include "api/debug_endpoints.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
 #include <xtc_blocking.h>
+#include <xtc_exec.h>
 #include <xtc_inject.h>
 #include <xtc_net.h>
 #include <xtc_proc.h>
+#include <xtc_res.h>
 
 #include <sys/socket.h>
 #include <unistd.h>
@@ -440,9 +443,9 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             ctx->parallel_slots > 0 ? ctx->parallel_slots : 1,
             atomic_load(&ctx->engine.in_use), atomic_load(&ctx->engine.waiting),
             (long long)atomic_load(&ctx->engine.kv_committed),
-            atomic_load(&ctx->live_connections),
+            (int)(xtc_res_used(&ctx->net_res, XTC_RES_FDS) > 0 ? xtc_res_used(&ctx->net_res, XTC_RES_FDS) - 1 : 0),
             atomic_load(&ctx->engine.restarts),
-            (long long)atomic_load(&ctx->loop_stalls));
+            ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL);
     /* 2026-11-10 serving metrics and engine internals. */
     size_t len = strlen(buf);
     (void)metrics_render_serving(&ctx->metrics, buf, METRICS_CAP, &len);
@@ -463,8 +466,57 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# TYPE davros_engine_mailbox_peak gauge\n"
             "davros_engine_mailbox_peak %zu\n",
             mb.depth, mb.peak);
+    /* libxtc's resource accountant for sockets: the listener is one unit. */
+    len = strlen(buf);
+    long long fd_high = (long long)xtc_res_high(&ctx->net_res, XTC_RES_FDS);
+    if (len < METRICS_CAP)
+        snprintf(buf + len, METRICS_CAP - len,
+            "# HELP davros_connections_peak Most client connections open at once (libxtc XTC_RES_FDS high-water).\n"
+            "# TYPE davros_connections_peak gauge\n"
+            "davros_connections_peak %lld\n"
+            "# HELP davros_connections_deferred_total Accepts deferred at --max-connections (libxtc XTC_RES_FDS rejects).\n"
+            "# TYPE davros_connections_deferred_total counter\n"
+            "davros_connections_deferred_total %lld\n",
+            fd_high > 0 ? fd_high - 1 : 0, (long long)xtc_res_rejects(&ctx->net_res, XTC_RES_FDS));
     send_response_ex(c, 200, "text/plain; version=0.0.4", buf, 0, extra_headers);
     free(buf);
+}
+
+/* GET /debug/<what> (--debug-endpoints): libxtc's view of this server. The
+ * dumps write to a file descriptor, so they run on the blocking pool. */
+typedef struct { int dial9; char *buf; size_t len; int rc; } DebugCapture;
+
+static int pool_debug_capture(void *arg) {
+    DebugCapture *d = (DebugCapture *)arg;
+    d->rc = d->dial9 ? debug_tail_dial9(&d->buf, &d->len) : debug_dump_text(&d->buf, &d->len);
+    return 0;
+}
+
+static int handle_debug(Conn *c, ApiContext *ctx, const char *what, const char *extra_headers) {
+    if (!ctx->server_config.debug_endpoints) {
+        send_error_ex(c, 404, "Debug endpoints disabled (start with --debug-endpoints)", extra_headers);
+        return 404;
+    }
+    if (strcmp(what, "procs") == 0) { send_json_heap(c, 200, debug_procs_json(ctx), extra_headers); return 200; }
+    if (strcmp(what, "loops") == 0) { send_json_heap(c, 200, debug_loops_json(ctx), extra_headers); return 200; }
+    int dial9 = strcmp(what, "tail") == 0;
+    if (!dial9 && strcmp(what, "dump") != 0) {
+        send_error_ex(c, 404, "Not found (procs, loops, tail, dump)", extra_headers);
+        return 404;
+    }
+    DebugCapture d = { dial9, NULL, 0, -1 };
+    run_on_pool(pool_debug_capture, &d);
+    if (d.rc != 0) { send_error_ex(c, 500, "Could not capture the runtime state", extra_headers); return 500; }
+    char hdr[512];
+    int n = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%sConnection: close\r\n%s\r\n",
+        dial9 ? "application/octet-stream" : "text/plain; charset=utf-8", d.len,
+        dial9 ? "Content-Disposition: attachment; filename=\"davros.d9\"\r\n" : "", extra_headers);
+    c->dl = io_deadline(ctx);
+    if (n > 0 && (size_t)n < sizeof(hdr)) (void)conn_write_all(c->fd, hdr, (size_t)n, c->dl);
+    (void)conn_write_all(c->fd, d.buf, d.len, c->dl);
+    free(d.buf);
+    return 200;
 }
 
 static void handle_get_docs(Conn *c, const char *extra_headers) {
@@ -1412,6 +1464,8 @@ static void handle_connection(Conn *c) {
             status = 404;
             send_error_ex(c, 404, "Metrics disabled (start with --metrics)", extra_headers);
         }
+    } else if (get && strncmp(req.path, "/debug/", 7) == 0) {
+        status = handle_debug(c, ctx, req.path + 7, extra_headers);
     } else if (get && strcmp(req.path, "/docs") == 0) {
         handle_get_docs(c, extra_headers);
     } else if (get && strcmp(req.path, "/openapi.json") == 0) {
@@ -1452,7 +1506,6 @@ typedef struct { int fd; ApiContext *ctx; } ConnArgs;
  * contained fault, so the count stays right either way. */
 static void request_exited(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
-    atomic_fetch_sub(&ctx->live_connections, 1);
     metrics_connection_closed(&ctx->metrics);
 }
 
@@ -1472,16 +1525,18 @@ static void request_main(void *arg) {
 
 /* ── Listener proc ───────────────────────────────────────────────────────── */
 
-/* Accepts connections and spawns one monitored request proc each, up to
- * --max-connections at once (beyond that, connections wait in the kernel
- * backlog until a request proc exits). The count is ctx->live_connections,
- * kept by the request procs themselves, so a restarted listener sees the
- * connections its predecessor accepted. Returns on XTC_APP_SHUTDOWN_MSG. */
+/* Accepts connections and spawns one monitored request proc each. The
+ * connection cap is libxtc's: the listen socket and every accepted socket
+ * are charged to ctx->net_res (XTC_RES_FDS, xtc_res_attach_net), capped at
+ * --max-connections + 1, so at the cap xtc_net_accept returns XTC_E_RESOURCE
+ * and the connection waits in the kernel backlog; xtc_net_close gives the
+ * unit back. A request proc's DOWN (it is monitored) wakes the listener to
+ * try again; the timeout covers request procs a previous listener spawned,
+ * whose DOWNs went to it. Returns on XTC_APP_SHUTDOWN_MSG. */
 static void listener_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
     xtc_loop_t *loop = xtc_app_loop(ctx->app);
-    int max_live = ctx->server_config.max_connections > 0
-                   ? ctx->server_config.max_connections : DAVROS_MAX_CONNECTIONS_DEFAULT;
+    xtc_atomic_pid_store(&ctx->listener_pid, xtc_self());
     for (;;) {
         /* Drain the mailbox: DOWNs of finished request procs (wake-ups only),
          * shutdown. */
@@ -1492,21 +1547,19 @@ static void listener_main(void *arg) {
             xtc_free(msg);
             if (stop) return;   /* request procs in flight finish on their own */
         }
-        if (atomic_load(&ctx->live_connections) >= max_live) {
-            /* At the cap: a DOWN wakes us; the timeout covers request procs a
-             * previous listener spawned, whose DOWNs went to it. */
-            if (xtc_recv(&msg, &sz, 50LL * 1000 * 1000) == XTC_OK) {
-                int stop = xtc_app_is_shutdown_msg(msg, sz);
-                xtc_free(msg);
-                if (stop) return;
-            }
-            continue;
-        }
         int fd = -1;
         int rc = xtc_net_accept(ctx->server_fd, &fd);
         if (rc == XTC_E_AGAIN) {
             uint32_t rev = 0;
             (void)xtc_proc_wait_fd(ctx->server_fd, XTC_IO_READABLE, -1, &rev);
+            continue;
+        }
+        if (rc == XTC_E_RESOURCE) {      /* at --max-connections */
+            if (xtc_recv(&msg, &sz, 50LL * 1000 * 1000) == XTC_OK) {
+                int stop = xtc_app_is_shutdown_msg(msg, sz);
+                xtc_free(msg);
+                if (stop) return;
+            }
             continue;
         }
         if (rc != XTC_OK) {               /* EMFILE and friends: back off */
@@ -1521,9 +1574,7 @@ static void listener_main(void *arg) {
         if (!ca) { xtc_net_close(fd); continue; }
         ca->fd = fd;
         ca->ctx = ctx;
-        atomic_fetch_add(&ctx->live_connections, 1);   /* the proc's at-exit hook takes it back */
         if (xtc_proc_spawn_monitor(loop, request_main, ca, &po, &pid, &ref) != XTC_OK) {
-            atomic_fetch_sub(&ctx->live_connections, 1);
             free(ca);
             xtc_net_close(fd);
             continue;
@@ -1546,9 +1597,9 @@ typedef struct {
 
 static void on_loop_stall(xtc_loop_t *loop, xtc_task_t *task, int64_t ran_ns, int64_t budget_ns,
                           void *user) {
-    (void)loop; (void)task;
-    ApiContext *ctx = (ApiContext *)user;
-    long long n = atomic_fetch_add(&ctx->loop_stalls, 1) + 1;
+    (void)task;
+    (void)user;
+    long long n = (long long)xtc_loop_stall_count(loop);   /* this one included */
     if (n <= 10 || (n & (n - 1)) == 0)    /* the first ten, then powers of two */
         fprintf(stderr, "[API] loop stall: a proc ran %.1f ms (budget %.1f ms), %lld so far\n",
                 (double)ran_ns / 1e6, (double)budget_ns / 1e6, n);
@@ -1629,6 +1680,7 @@ static void *app_thread_main(void *arg) {
         xtc_loop_set_stall_budget(loop, LOOP_STALL_BUDGET_NS);
         xtc_loop_set_stall_cb(loop, on_loop_stall, ctx);
         ok = xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
+        if (ctx->server_config.debug_endpoints) debug_tail_start();
     }
     if (ok) ok = xtc_app_start(app, kids, 2) == XTC_OK;
     pthread_mutex_lock(&as->mu);
@@ -1686,12 +1738,24 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
      * deliver SIGPIPE to the whole process. Sends also use MSG_NOSIGNAL. */
     signal(SIGPIPE, SIG_IGN);
 
+    /* Connection cap (--max-connections): every xtc_net socket is charged
+     * one XTC_RES_FDS unit; the listen socket below is one of them. */
+    int max_conn = ctx->server_config.max_connections > 0
+                   ? ctx->server_config.max_connections : DAVROS_MAX_CONNECTIONS_DEFAULT;
+    xtc_res_caps_t caps = XTC_RES_CAPS_DEFAULT;
+    caps.fds = max_conn + 1;
+    if (xtc_res_init(&ctx->net_res, &caps) != XTC_OK || xtc_res_attach_net(&ctx->net_res) != XTC_OK)
+        return TN_ERR_INVALID_CONFIG;
+
     /* Bind to loopback only — not exposed to the network. Bound here, on the
      * caller's thread, so a busy port is reported synchronously. */
     xtc_tcp_opts_t to = XTC_TCP_OPTS_DEFAULT;
     int fd = -1;
     int rc = xtc_net_listen(XTC_NET_INET, "127.0.0.1", port, &to, &fd);
-    if (rc != XTC_OK) return rc == XTC_E_INVAL ? TN_ERR_SOCKET_BIND : TN_ERR_SOCKET_CREATE;
+    if (rc != XTC_OK) {
+        (void)xtc_res_attach_net(NULL);
+        return rc == XTC_E_INVAL ? TN_ERR_SOCKET_BIND : TN_ERR_SOCKET_CREATE;
+    }
     ctx->server_fd = fd;
 
     /* Phase 21.5 / 26: the live prefix record and snapshot store exist for
@@ -1725,6 +1789,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     if (!sh->device) {
         xtc_net_close(ctx->server_fd);
         ctx->server_fd = -1;
+        (void)xtc_res_attach_net(NULL);
         return TN_ERR_THREAD_CREATE;
     }
 
@@ -1761,6 +1826,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
         sh->device = NULL;
         xtc_net_close(ctx->server_fd);
         ctx->server_fd = -1;
+        (void)xtc_res_attach_net(NULL);
         return TN_ERR_THREAD_CREATE;
     }
     ctx->app_thread_started = 1;
@@ -1842,6 +1908,7 @@ void api_server_stop(ApiContext *ctx) {
     engine_shared_fini(&ctx->engine);
     xtc_net_close(ctx->server_fd);
     ctx->server_fd = -1;
+    (void)xtc_res_attach_net(NULL);   /* net_res lives in ctx; stop charging to it */
     /* Server-lifetime state from api_server_start and main's strdup'd
      * settings (LSan found these after a full server run, 2026-11-10). */
     prefix_cache_free(&ctx->prefix_cache);

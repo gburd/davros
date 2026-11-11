@@ -57,6 +57,7 @@ typedef struct {
     int   num_cors_origins;
     char *api_key;             /* --api-key <key>: require Authorization: Bearer <key> */
     bool  metrics_enabled;     /* --metrics: enable GET /metrics                       */
+    bool  debug_endpoints;     /* --debug-endpoints: GET /debug/{procs,loops,tail,dump} */
     /* Phase 22.2: web UI */
     char     *static_dir;      /* --static-dir <path>: serve UI from disk (dev mode)   */
     WebUiMode web_ui_mode;     /* --web-ui <auto|on|off>: default auto                 */

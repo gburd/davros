@@ -41,6 +41,7 @@ typedef struct {
 typedef struct {
     int enabled; /* --metrics */
 } MetricsConfig;
+/* --debug-endpoints: GET /debug/{procs,loops,tail,dump} (libxtc runtime state). */
 
 typedef enum {
     WEBUI_MODE_AUTO = 0, /* serve the UI whenever server_mode is set */
@@ -52,6 +53,7 @@ typedef struct {
     CorsConfig    cors;
     AuthConfig    auth;
     MetricsConfig metrics;
+    int           debug_endpoints;
     WebUiMode     web_ui;
     char         *static_dir;  /* --static-dir: serve UI from disk instead of the embedded bundle */
     /* Phase 22.2: image uploads via the web UI's image_url content parts.

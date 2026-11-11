@@ -1,0 +1,167 @@
+/*
+ * api/debug_endpoints.c — see api/debug_endpoints.h.
+ */
+#include "api/debug_endpoints.h"
+#include "api/json_write.h"
+
+#include <xtc.h>
+#include <xtc_app.h>
+#include <xtc_dump.h>
+#include <xtc_exec.h>
+#include <xtc_inspect.h>
+#include <xtc_io.h>
+#include <xtc_runtime.h>
+#include <xtc_tail.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static const char *run_state_name(int s) {
+    switch (s) {
+    case XTC_PROC_SCHEDULED: return "scheduled";
+    case XTC_PROC_RUNNING:   return "running";
+    case XTC_PROC_PARKED:    return "parked";
+    case XTC_PROC_DONE:      return "done";
+    default:                 return "unknown";
+    }
+}
+
+static const char *park_name(int p) {
+    switch (p) {
+    case XTC_PARK_FD:      return "fd";
+    case XTC_PARK_TIMER:   return "timer";
+    case XTC_PARK_MAILBOX: return "mailbox";
+    default:               return "none";
+    }
+}
+
+static void pid_str(xtc_pid_t p, char *buf, size_t cap) {
+    snprintf(buf, cap, "<%u.%u.%llu>", (unsigned)p.loop_id, (unsigned)p.local_id,
+             (unsigned long long)p.gen);
+}
+
+typedef struct { JsonBuf *jb; const ApiContext *ctx; int n; } ProcWalk;
+
+static int proc_cb(const xtc_proc_info_t *in, void *user) {
+    ProcWalk *w = (ProcWalk *)user;
+    char id[64];
+    pid_str(in->pid, id, sizeof(id));
+    xtc_pid_t engine = xtc_atomic_pid_load(&w->ctx->engine.pid);
+    xtc_pid_t listener = xtc_atomic_pid_load(&w->ctx->listener_pid);
+    const char *role = xtc_pid_eq(in->pid, engine) ? "engine"
+                     : xtc_pid_eq(in->pid, listener) ? "listener" : NULL;
+    if (w->n++) jb_raw(w->jb, ",");
+    jb_raw(w->jb, "{"); jb_key(w->jb, "pid"); jb_str(w->jb, id);
+    jb_raw(w->jb, ","); jb_key(w->jb, "role"); jb_str(w->jb, role);
+    jb_raw(w->jb, ","); jb_key(w->jb, "state"); jb_str(w->jb, run_state_name(in->run_state));
+    jb_raw(w->jb, ","); jb_key(w->jb, "parked_on");
+    jb_str(w->jb, in->run_state == XTC_PROC_PARKED ? park_name(in->park_reason) : NULL);
+    jb_raw(w->jb, ","); jb_key(w->jb, "kill_pending"); jb_bool(w->jb, in->kill_pending);
+    if (XTC_FIELD_OK(in, mask_deferred)) {
+        jb_raw(w->jb, ","); jb_key(w->jb, "mask_depth"); jb_int(w->jb, in->mask_depth);
+        jb_raw(w->jb, ","); jb_key(w->jb, "kill_deferred"); jb_bool(w->jb, in->mask_deferred);
+    }
+    jb_raw(w->jb, ","); jb_key(w->jb, "mailbox"); jb_raw(w->jb, "{");
+    jb_key(w->jb, "depth"); jb_int(w->jb, (long long)in->mbox_len);
+    jb_raw(w->jb, ","); jb_key(w->jb, "peak"); jb_int(w->jb, (long long)in->mbox_peak);
+    jb_raw(w->jb, ","); jb_key(w->jb, "cap"); jb_int(w->jb, (long long)in->mbox_cap);
+    jb_raw(w->jb, ","); jb_key(w->jb, "saved"); jb_int(w->jb, (long long)in->mbox_saved);
+    jb_raw(w->jb, ","); jb_key(w->jb, "received"); jb_int(w->jb, (long long)in->mbox_recv_total);
+    jb_raw(w->jb, ","); jb_key(w->jb, "dropped"); jb_int(w->jb, (long long)in->mbox_drop_total);
+    jb_raw(w->jb, "}}");
+    return 0;
+}
+
+char *debug_procs_json(const ApiContext *ctx) {
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"procs\":[");
+    ProcWalk w = { &jb, ctx, 0 };
+    int n = xtc_inspect_procs(proc_cb, &w);
+    jb_raw(&jb, "],"); jb_key(&jb, "count"); jb_int(&jb, n < 0 ? 0 : n);
+    jb_raw(&jb, ","); jb_key(&jb, "note");
+    jb_str(&jb, "request procs carry no name: libxtc does not keep xtc_proc_opts_t.name yet");
+    jb_raw(&jb, "}");
+    return jb_finish(&jb);
+}
+
+typedef struct { JsonBuf *jb; int n; } LoopWalk;
+
+static int loop_cb(const xtc_loop_info_t *in, void *user) {
+    LoopWalk *w = (LoopWalk *)user;
+    if (w->n++) jb_raw(w->jb, ",");
+    jb_raw(w->jb, "{"); jb_key(w->jb, "loop_id"); jb_int(w->jb, in->loop_id);
+    jb_raw(w->jb, ","); jb_key(w->jb, "procs"); jb_int(w->jb, in->n_procs);
+    jb_raw(w->jb, ","); jb_key(w->jb, "tasks"); jb_int(w->jb, in->n_alive);
+    jb_raw(w->jb, ","); jb_key(w->jb, "tasks_run"); jb_int(w->jb, (long long)in->tasks_run);
+    jb_raw(w->jb, ","); jb_key(w->jb, "steals"); jb_int(w->jb, (long long)in->steals);
+    jb_raw(w->jb, "}");
+    return 0;
+}
+
+char *debug_loops_json(const ApiContext *ctx) {
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"loops\":[");
+    LoopWalk w = { &jb, 0 };
+    (void)xtc_inspect_loops(loop_cb, &w);
+    jb_raw(&jb, "],");
+    jb_key(&jb, "libxtc"); jb_str(&jb, xtc_version_string());
+    jb_raw(&jb, ","); jb_key(&jb, "io_backend"); jb_str(&jb, xtc_io_backend_name());
+    jb_raw(&jb, ","); jb_key(&jb, "loop_stalls");
+    jb_int(&jb, ctx && ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0);
+    xtc_runtime_info_t ri = XTC_RUNTIME_INFO_INIT;
+    if (xtc_runtime_info(&ri) == XTC_OK) {
+        jb_raw(&jb, ","); jb_key(&jb, "cpus"); jb_raw(&jb, "{");
+        jb_key(&jb, "online"); jb_int(&jb, ri.n_cpus_online);
+        jb_raw(&jb, ","); jb_key(&jb, "performance"); jb_int(&jb, ri.n_cpus_perf);
+        jb_raw(&jb, ","); jb_key(&jb, "efficiency"); jb_int(&jb, ri.n_cpus_effic);
+        jb_raw(&jb, ","); jb_key(&jb, "numa_nodes"); jb_int(&jb, ri.numa_nodes);
+        jb_raw(&jb, "}");
+    }
+    jb_raw(&jb, ","); jb_key(&jb, "tail"); jb_raw(&jb, "{");
+    jb_key(&jb, "records"); jb_int(&jb, (long long)xtc_tail_count());
+    jb_raw(&jb, ","); jb_key(&jb, "overwritten"); jb_int(&jb, (long long)xtc_tail_dropped());
+    jb_raw(&jb, "}}");
+    return jb_finish(&jb);
+}
+
+/* Runs writer(fd) into an unlinked temporary file and reads it back: both
+ * libxtc dumps write to a file descriptor. Blocking I/O: pool only. */
+static int capture(int (*writer)(int fd), char **out, size_t *len) {
+    const char *dir = getenv("TMPDIR");
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/davros-debug-XXXXXX", dir && *dir ? dir : "/tmp");
+    int fd = mkstemp(path);
+    if (fd < 0) return -1;
+    (void)unlink(path);
+    int rc = writer(fd);
+    off_t end = lseek(fd, 0, SEEK_END);
+    char *buf = (rc == 0 && end >= 0) ? (char *)malloc((size_t)end + 1) : NULL;
+    size_t got = 0;
+    if (buf && lseek(fd, 0, SEEK_SET) == 0) {
+        while (got < (size_t)end) {
+            ssize_t r = read(fd, buf + got, (size_t)end - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+    }
+    close(fd);
+    if (!buf || got != (size_t)end) { free(buf); return -1; }
+    buf[got] = '\0';
+    *out = buf;
+    *len = got;
+    return 0;
+}
+
+static int write_dial9(int fd) { return xtc_tail_dump_dial9(fd) == XTC_OK ? 0 : -1; }
+static int write_dump(int fd) { xtc_dump(fd); return 0; }
+
+int debug_tail_dial9(char **out, size_t *len) { return capture(write_dial9, out, len); }
+int debug_dump_text(char **out, size_t *len) { return capture(write_dump, out, len); }
+
+void debug_tail_start(void) {
+    if (xtc_tail_from_env() == 0) (void)xtc_tail_enable(XTC_TAIL_SCHED | XTC_TAIL_MSG);
+}

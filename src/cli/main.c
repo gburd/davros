@@ -884,6 +884,7 @@ int main(int argc, char **argv) {
         }
         if (args.api_key) api_ctx.server_config.auth.api_key = strdup(args.api_key);
         api_ctx.server_config.metrics.enabled = args.metrics_enabled;
+        api_ctx.server_config.debug_endpoints = args.debug_endpoints;
         api_ctx.server_config.web_ui = args.web_ui_mode;
         /* Generation flags become the server-side defaults every request
          * (and the web UI, via GET /v1/config) starts from. */

@@ -217,6 +217,8 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "queue_size"); jb_int(&jb, ctx ? ctx->server_config.queue_size : 0);
     jb_raw(&jb, ","); jb_key(&jb, "client_timeout_s");
     jb_int(&jb, ctx ? ctx->server_config.client_timeout_s : DAVROS_CLIENT_TIMEOUT_DEFAULT);
+    jb_raw(&jb, ","); jb_key(&jb, "debug_endpoints");
+    jb_bool(&jb, ctx && ctx->server_config.debug_endpoints);
     jb_raw(&jb, ","); jb_key(&jb, "max_connections");
     jb_int(&jb, ctx ? ctx->server_config.max_connections : DAVROS_MAX_CONNECTIONS_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "step_timeout_s");

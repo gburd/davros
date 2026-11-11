@@ -112,6 +112,9 @@ void print_usage(const char *prog_name) {
     printf("  --api-key <key>     Require 'Authorization: Bearer <key>' on API requests\n");
     printf("                      (off by default — loopback experimentation is open).\n");
     printf("  --metrics           Enable GET /metrics (Prometheus text exposition).\n");
+    printf("  --debug-endpoints   Enable GET /debug/procs, /debug/loops, /debug/tail (a dial9\n");
+    printf("                      trace of the scheduler) and /debug/dump: the server's\n");
+    printf("                      libxtc runtime state. Off by default; behind --api-key.\n");
     printf("  --web-ui <mode>     Web chat UI: auto (default, on with --server), on, off.\n");
     printf("  --max-tokens-limit <N> Per-request max_tokens cap (default: 0 = model\n");
     printf("                      context length). Generation flags above become the\n");
@@ -259,6 +262,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->num_cors_origins = 0;
     args->api_key = NULL;
     args->metrics_enabled = false;
+    args->debug_endpoints = false;
     args->static_dir = NULL;
     args->web_ui_mode = WEBUI_MODE_AUTO;
     args->color_mode = TN_COLOR_AUTO;
@@ -668,6 +672,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->api_key = argv[++i];
         } else if (strcmp(argv[i], "--metrics") == 0) {
             args->metrics_enabled = true;
+        } else if (strcmp(argv[i], "--debug-endpoints") == 0) {
+            args->debug_endpoints = true;
         } else if (strcmp(argv[i], "--static-dir") == 0 && i + 1 < argc) {
             args->static_dir = argv[++i];
         } else if (strcmp(argv[i], "--web-ui") == 0 && i + 1 < argc) {

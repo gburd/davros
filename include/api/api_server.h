@@ -34,6 +34,8 @@
 #include "engine/engine.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
+#include <xtc_proc.h>
+#include <xtc_res.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -76,9 +78,9 @@ typedef struct {
     pthread_t owner_thread;     /* called api_server_start; woken if the app fails */
     int   app_thread_started;
     atomic_int running;         /* 1 = serving, 0 = stopped / stop requested */
-    atomic_int live_connections; /* request procs alive (each decrements its own) */
+    xtc_res_t  net_res;         /* XTC_RES_FDS: listen socket + client connections (--max-connections) */
     atomic_int app_failed;      /* the app ended without api_server_stop (P3) */
-    atomic_llong loop_stalls;   /* fiber runs over the stall budget (a bug) */
+    xtc_atomic_pid_t listener_pid; /* the listener proc (for /debug/procs) */
 } ApiContext;
 
 /* Initialise an ApiContext with all inference state.

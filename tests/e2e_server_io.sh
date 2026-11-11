@@ -4,7 +4,8 @@
 #   - a client that sends nothing is closed after --client-timeout;
 #   - at --max-connections, more connections wait and are served later;
 #   - a streaming client that disconnects while queued leaves the queue;
-#   - SIGTERM drains: an in-flight request finishes, the process exits 0.
+#   - SIGTERM drains: an in-flight request finishes, the process exits 0;
+#   - --debug-endpoints shows libxtc's procs, loops, dial9 tail and dump.
 # Usage: tests/e2e_server_io.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_server_io.sh <model.gguf>}"
@@ -110,6 +111,33 @@ read res secs < "$TMP/cap.out"
 [ "$res" = "ok" ] && python3 -c "import sys; sys.exit(0 if float('$secs') >= 3 else 1)" \
     && pass "at --max-connections a new connection waits (${secs}s) and is then served" \
     || fail "connection cap: $res after ${secs}s"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+
+# 6. --debug-endpoints: libxtc's view of the running server.
+start_server --debug-endpoints || exit 1
+curl -s -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+    -d "$(body 'Hi' 4)"
+curl -s "http://127.0.0.1:$PORT/debug/procs" > "$TMP/procs.json"
+python3 - "$TMP/procs.json" <<'PY' && pass "/debug/procs lists the engine and listener procs with mailbox counters" \
+    || fail "/debug/procs: $(head -c 300 "$TMP/procs.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+roles = {p["role"] for p in d["procs"]}
+eng = [p for p in d["procs"] if p["role"] == "engine"][0]
+sys.exit(0 if {"engine", "listener"} <= roles and eng["mailbox"]["received"] > 0 and d["count"] >= 3 else 1)
+PY
+curl -s "http://127.0.0.1:$PORT/debug/loops" | python3 -c \
+    'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["loops"] and d["io_backend"] and d["tail"]["records"] > 0 else 1)' \
+    && pass "/debug/loops: scheduler loops, I/O backend, tail recording" || fail "/debug/loops"
+curl -s -o "$TMP/t.d9" "http://127.0.0.1:$PORT/debug/tail"
+[ "$(head -c 3 "$TMP/t.d9")" = "TRC" ] && [ "$(wc -c < "$TMP/t.d9")" -gt 100 ] \
+    && pass "/debug/tail returns a dial9 trace" || fail "/debug/tail: $(wc -c < "$TMP/t.d9") bytes"
+curl -s "http://127.0.0.1:$PORT/debug/dump" | grep -q '=== end dump ===' \
+    && pass "/debug/dump returns xtc_dump output" || fail "/debug/dump"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+start_server || exit 1
+[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/debug/procs")" = "404" ] \
+    && pass "debug endpoints are off by default (404)" || fail "debug endpoints answer without --debug-endpoints"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 
 echo

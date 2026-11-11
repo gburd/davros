@@ -1,0 +1,40 @@
+#ifndef DAVROS_API_DEBUG_ENDPOINTS_H
+#define DAVROS_API_DEBUG_ENDPOINTS_H
+
+/*
+ * api/debug_endpoints — the server's libxtc runtime, live (2026-11-11).
+ *
+ * Behind --debug-endpoints (off by default: they show internals) and the
+ * API key when one is set:
+ *   GET /debug/procs  every libxtc proc (xtc_inspect_procs): run state, park
+ *                     reason, mailbox depth/peak/drops, kill and mask state;
+ *                     the engine and listener are labelled
+ *   GET /debug/loops  every scheduler loop (xtc_inspect_loops), stall count,
+ *                     I/O backend, CPU topology (xtc_runtime_info)
+ *   GET /debug/tail   the xtc_tail scheduler ring as a dial9 trace (opens in
+ *                     the dial9 viewer); recording starts with the server
+ *                     when --debug-endpoints is set (XTC_TAIL_ENABLE also works)
+ *   GET /debug/dump   xtc_dump text: loops, procs, the calling thread's stack
+ *
+ * Request procs are not named yet: libxtc drops xtc_proc_opts_t.name
+ * (/tmp/libxtc-reports/03). The page labels the pids davros knows.
+ */
+
+#include "api/api_server.h"
+#include <stddef.h>
+
+/* JSON for /debug/procs and /debug/loops; heap strings (caller frees) or NULL. */
+char *debug_procs_json(const ApiContext *ctx);
+char *debug_loops_json(const ApiContext *ctx);
+
+/* Writes a dial9 trace (/debug/tail) or the xtc_dump text (/debug/dump) to
+ * a heap buffer: *out (caller frees), *len. Returns 0, or -1. Run on the
+ * blocking pool: both write to a file descriptor. */
+int debug_tail_dial9(char **out, size_t *len);
+int debug_dump_text(char **out, size_t *len);
+
+/* Starts xtc_tail recording (SCHED and MSG sources) for --debug-endpoints;
+ * a no-op when XTC_TAIL_ENABLE already chose the sources. */
+void debug_tail_start(void);
+
+#endif /* DAVROS_API_DEBUG_ENDPOINTS_H */

@@ -35,6 +35,7 @@ section becomes the version's entry and is published as its release notes. Writi
 - Label the web UI's per-reply usage line in tokens ("7 reply tokens · 37 prompt tokens" instead of "7 tokens · 37 prompt"); hovering it explains that the prompt count includes the chat template and any system message.
 - Render chat templates the way Hugging Face transformers does (Jinja2 with `trim_blocks` and `lstrip_blocks`): a newline after a `{% ... %}` tag and the indentation before it are no longer copied into the prompt. All 72 of llama.cpp's reference templates that Jinja2 renders now give byte-identical prompts (was 19 of 75). SmolLM2's prompt is unchanged.
 - `raise_exception()` in a chat template now fails the render (HTTP 400 in the server) instead of being ignored. When a template rejects a system message, the system text is merged into the first user turn and the template is rendered again, as llama.cpp does.
+- The `--max-connections` cap is enforced by libxtc's resource accountant (`XTC_RES_FDS` on every server socket, `xtc_net_accept` defers at the cap) instead of a counter of davros's own; `davros_loop_stalls_total` is libxtc's `xtc_loop_stall_count`.
 
 ### Removed
 
@@ -42,6 +43,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Added
 
+- Add `--debug-endpoints` (off by default; behind `--api-key`): `GET /debug/procs` lists the server's libxtc procs (run state, what each waits on, mailbox depth, peak, drops; the engine and listener labelled), `/debug/loops` the scheduler loops, I/O backend and CPU topology, `/debug/tail` returns the scheduler event ring as a dial9 trace, `/debug/dump` an `xtc_dump`.
+- `/metrics`: `davros_connections_peak` and `davros_connections_deferred_total` (accepts deferred at `--max-connections`).
 - Add `--client-timeout <s>` (default 30): the server closes a connection whose client sends nothing, or reads nothing of a reply, for that long. Before, an idle client held its connection forever.
 - Add `--max-connections <N>` (default 256): client connections served at once; more wait in the listen backlog until one closes. Before, there was no limit.
 - Add the `davros_connections` gauge to `/metrics`.
