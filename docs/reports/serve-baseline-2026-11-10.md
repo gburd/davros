@@ -96,6 +96,35 @@ Batched serving improved less (1.6–1.7x on 1.7B) and is now the largest gap: 3
 concurrency 16. That is the batched GEMM work (ROADMAP 3.2), which also covers prefill (TTFT
 still 4.5x).
 
+## Correction (2026-11-11): the baseline replayed one prompt set
+
+`tools/bench_serve.py` sent the same 48 prompts at every concurrency level and round.
+llama-server keeps each slot's prompt and has a prompt cache (`--cache-ram`), so after the
+first level up to half of its prefills were cache hits (its log: 144 of 435 prompt
+evaluations were full 516-token prefills, the rest 1 token). davros, because of a slot-choice
+bug fixed in `b72f681`, reused 2 tokens of each. The tables above therefore compare llama.cpp
+with most prefills cached against davros computing every prefill, and overstate the gap at
+concurrency 4 and 16.
+
+Since `b72f681` every (round, level) gets fresh prompts. Rerun on werk (Xeon 8375C, 24
+threads, unpinned, load 4-18 during the run, so treat as indicative), SmolLM2-1.7B Q8_0,
+davros `b72f681` against llama.cpp `7d7f028`, 32 requests per level, 512-token prompts, 128
+output tokens, 2 rounds; data in
+[`serve_2026-11-11-werk/`](../../benchmark_results/serve_2026-11-11-werk/):
+
+| server | concurrency | output tok/s | TTFT p50 / p99 ms | TPOT p50 ms |
+|---|---|---|---|---|
+| davros | 1 | 22.7 | 2413 / 2490 | 25.4 |
+| llama.cpp | 1 | 28.4 | 1747 / 1777 | 21.9 |
+| davros | 16 | 33.9 | 6825 / 43175 | 398.3 |
+| llama.cpp | 16 | 50.3 | 13476 / 27401 | 209.9 |
+
+With every prompt new, the run is mostly prefill (16.5k prompt tokens against 4k output
+tokens). davros prefills at about 200 tok/s against llama.cpp's 310, and its p99 TTFT is long
+because a request waits for its slot while earlier prompts are prefilled 128 rows at a time
+(ROADMAP 3.6, step budget). Decode at concurrency 16 with short prompts is 180 tok/s for
+davros against 154 for llama.cpp's `llama-batched-bench` on the same host.
+
 ## Caveats
 
 - One host, one model family, one quantization; no vLLM CPU baseline yet (it loads HF
