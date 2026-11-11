@@ -234,6 +234,42 @@ static void orphan_test(void) {
     TEST_ASSERT(atomic_load(&SH.in_use) == 0, "its unit came back");
 }
 
+/* ENGINE_MEM_PRESSURE (what libxtc's PSI listener sends): the engine drops
+ * its prompt-snapshot store, and only while the device is idle. */
+static PromptStore g_ps;
+
+static void pressure_test(void) {
+    static Config cfg;
+    static RunState rs;
+    static float k[2 * 2 * 8 * 4], v[2 * 2 * 8 * 4];
+    static PrefixCache pc;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.n_layers = 2; cfg.n_heads = 2; cfg.n_kv_heads = 2; cfg.dim = 8;
+    memset(&rs, 0, sizeof(rs));
+    rs.key_cache = k; rs.value_cache = v; rs.max_seq_len = 8;
+    prefix_cache_init(&pc, 8);
+    for (int p = 0; p < 4; p++) prefix_cache_set(&pc, p, 10 + p);
+    prompt_store_save(&g_ps, &cfg, &rs, &pc);
+    TEST_ASSERT_EQ(g_ps.n, 1, "a snapshot is stored");
+
+    /* Busy device: the drop waits for the job to finish. */
+    TestJob t;
+    tj_init(&t, ENGINE_JOB_EXCLUSIVE, "busy", 30);
+    admit(&t);
+    for (int i = 0; i < 50 && !t.started; i++) pump_one(5LL * 1000000LL);
+    uint8_t m = ENGINE_MEM_PRESSURE;
+    TEST_ASSERT(xtc_send(xtc_atomic_pid_load(&SH.pid), &m, 1) == XTC_OK, "send pressure");
+    pump_one(5LL * 1000000LL);
+    /* 30 pieces x 2 ms: still running 5 ms after the message. */
+    TEST_ASSERT(!t.done && g_ps.n == 1, "not dropped while the device runs a job");
+    TestJob *ts[1] = { &t };
+    wait_done(ts, 1, 5000);
+    for (int i = 0; i < 50 && g_ps.n > 0; i++) pump_one(5LL * 1000000LL);
+    TEST_ASSERT_EQ(g_ps.n, 0, "dropped once the device is idle");
+    TEST_ASSERT_EQ(atomic_load(&SH.pressure_drops), 1, "counted once");
+    prefix_cache_free(&pc);
+}
+
 /* ── Batched equivalence (needs a model) ────────────────────────────────── */
 
 #define N_REQ 4
@@ -384,6 +420,7 @@ static void driver(void *arg) {
     if (g_phase_rc == 0) {
         RUN_TEST(queue_tests);
         RUN_TEST(orphan_test);
+        RUN_TEST(pressure_test);
     } else {
         RUN_TEST(batched_tests);
     }
@@ -413,6 +450,8 @@ int main(void) {
     SH.capacity = 1;
     SH.queue_timeout_s = 120;
     SH.run_exclusive = fake_exclusive;
+    prompt_store_init(&g_ps, 1 << 20, 2);
+    SH.pstore = &g_ps;
     SH.device = device_worker_start("test");
     g_phase_rc = 0;
     run_app();

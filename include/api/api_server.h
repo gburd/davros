@@ -85,6 +85,7 @@ typedef struct {
      * streaming and the engine get 4 shares and a 1 ms latency bound, request
      * procs reading and parsing 2, the listener 1. */
     xtc_exec_class_t cls_stream, cls_request, cls_background;
+    struct psi_listener *pressure;  /* libxtc PSI listener (xtc_slab_pressure_listen_ex), or NULL */
 } ApiContext;
 
 /* Initialise an ApiContext with all inference state.

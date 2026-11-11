@@ -97,6 +97,7 @@
 #include <xtc_net.h>
 #include <xtc_proc.h>
 #include <xtc_res.h>
+#include <xtc_slab.h>
 
 #include <sys/socket.h>
 #include <unistd.h>
@@ -423,6 +424,9 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_connections Client connections open (--max-connections caps it).\n"
             "# TYPE davros_connections gauge\n"
             "davros_connections %d\n"
+            "# HELP davros_prompt_cache_pressure_drops_total Prompt-snapshot stores dropped for host memory pressure (Linux PSI).\n"
+            "# TYPE davros_prompt_cache_pressure_drops_total counter\n"
+            "davros_prompt_cache_pressure_drops_total %d\n"
             "# HELP davros_engine_restarts_total Times the scheduler was restarted after a crash.\n"
             "# TYPE davros_engine_restarts_total counter\n"
             "davros_engine_restarts_total %d\n"
@@ -433,6 +437,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             atomic_load(&ctx->engine.in_use), atomic_load(&ctx->engine.waiting),
             (long long)atomic_load(&ctx->engine.kv_committed),
             (int)(xtc_res_used(&ctx->net_res, XTC_RES_FDS) > 0 ? xtc_res_used(&ctx->net_res, XTC_RES_FDS) - 1 : 0),
+            atomic_load(&ctx->engine.pressure_drops),
             atomic_load(&ctx->engine.restarts),
             ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL);
     /* 2026-11-10 serving metrics and engine internals. */
@@ -1593,6 +1598,15 @@ static void listener_main(void *arg) {
     }
 }
 
+/* Memory pressure (Linux PSI, libxtc's listener thread): tell the engine,
+ * which drops its prompt snapshots when the device is idle. */
+static void on_mem_pressure(int level, void *user) {
+    (void)level;
+    ApiContext *ctx = (ApiContext *)user;
+    uint8_t m = ENGINE_MEM_PRESSURE;
+    (void)xtc_send(xtc_atomic_pid_load(&ctx->engine.pid), &m, 1);   /* a full mailbox: the next event retries */
+}
+
 /* ── App thread and lifecycle ────────────────────────────────────────────── */
 
 typedef struct {
@@ -1698,6 +1712,13 @@ static void *app_thread_main(void *arg) {
         if (ctx->server_config.debug_endpoints) debug_tail_start();
     }
     if (ok) ok = xtc_app_start(app, kids, 2) == XTC_OK;
+    /* Off where the OS has no PSI, and today for every non-root process:
+     * libxtc writes a /proc/pressure trigger only root may set
+     * (/tmp/libxtc-reports/11). */
+    if (ok && ctx->prompt_store.budget_bytes > 0 &&
+        xtc_slab_pressure_listen_ex(NULL, on_mem_pressure, ctx, &ctx->pressure) != XTC_OK)
+        fprintf(stderr, "[API] memory-pressure listener unavailable (libxtc PSI); the prompt "
+                        "cache is not shrunk under host memory pressure\n");
     pthread_mutex_lock(&as->mu);
     as->ready = ok ? 1 : -1;
     pthread_cond_broadcast(&as->cv);
@@ -1909,6 +1930,7 @@ void api_server_stop(ApiContext *ctx) {
      * handed back; then the app's loop stops. Called from a plain thread. */
     xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
     if (ctx->app) (void)xtc_app_shutdown(ctx->app, SHUTDOWN_DRAIN_NS, SHUTDOWN_FORCE_NS, &rep);
+    if (ctx->pressure) { (void)xtc_slab_pressure_stop(ctx->pressure); ctx->pressure = NULL; }
     pthread_join(ctx->app_thread, NULL);
     ctx->app_thread_started = 0;
     if (ctx->app) xtc_app_destroy(ctx->app);

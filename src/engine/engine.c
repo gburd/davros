@@ -78,6 +78,7 @@ typedef struct EngineState {
     unsigned      bug_flip[4];     /* decision_site alternation (simulation only) */
     int           grant_skipped;   /* a decision site deferred grant(): retry at once */
     EngineJob    *admitting;       /* taken from sh->inbox, not yet admitted (drain_inbox) */
+    int           pressure;        /* ENGINE_MEM_PRESSURE seen: drop the prompt store when idle */
     int           submit_failed;   /* the device refused work (busy, or a full queue): retry */
     uint64_t      device_tag;
     int           core_jobs;       /* batched jobs handed to the core, not done */
@@ -587,6 +588,14 @@ static void handle(Engine *e, void *msg, size_t sz) {
         (void)xtc_send(m->reply_to, &r, sizeof(r));
         break;
     }
+    case ENGINE_MEM_PRESSURE:
+        /* The host is stalling on memory (Linux PSI, via libxtc's
+         * xtc_slab_pressure_listen): give back the prompt snapshots, the
+         * largest memory the server can drop without failing a request.
+         * The device thread writes the store, so it is cleared only while
+         * the device is idle: now, or after the current step. */
+        e->pressure = 1;
+        break;
     default:
         break;
     }
@@ -816,6 +825,15 @@ void engine_main(void *arg) {
         if (e->shutdown && !e->jobs && !e->admitting && !e->device_busy && !atomic_load(&sh->inbox)) break;
         retry_deliveries(e);
         if (e->grant_skipped) { grant(e); report_positions(e); }
+        if (e->pressure && !e->device_busy) {
+            e->pressure = 0;
+            if (sh->pstore && sh->pstore->n > 0) {
+                fprintf(stderr, "[engine] memory pressure: dropping %d prompt snapshots (%zu MB)\n",
+                        sh->pstore->n, sh->pstore->bytes_used >> 20);
+                prompt_store_clear(sh->pstore);
+                atomic_fetch_add(&sh->pressure_drops, 1);
+            }
+        }
         kick_device(e);
         publish(e);
         int64_t d = next_deadline(e), timeout = -1;

@@ -58,6 +58,7 @@ enum {
     ENGINE_CANCEL,            /* request -> engine: EngineCancelMsg (client left) */
     ENGINE_CANCEL_BY_ID,      /* request -> engine: EngineCancelMsg, replies ENGINE_REPLY */
     ENGINE_CLEAR_CACHES,      /* request -> engine: EngineCancelMsg (reply_to only), replies ENGINE_REPLY */
+    ENGINE_MEM_PRESSURE,      /* libxtc PSI listener -> engine: drop the prompt-snapshot store (no reply) */
     ENGINE_QUEUED = 0x20,     /* engine -> request: EngineQueuedMsg */
     ENGINE_STARTED,           /* engine -> request: EngineJobMsg */
     ENGINE_PIECES,            /* engine/device -> request: kind byte, then NUL-separated pieces */
@@ -184,6 +185,7 @@ typedef struct EngineShared {
     atomic_int                restarts;      /* engine incarnations after the first */
     atomic_int                recovering;    /* 1 between a restart and the device going idle */
     atomic_int                hung;          /* a device job passed step_timeout_s */
+    atomic_int                pressure_drops; /* prompt stores dropped for memory pressure */
     /* Batched steps (one batch_core_iterate each): duration and rows (tokens
      * through the forward pass). hist_init'd by engine_main on first start. */
     Hist                      step_seconds;

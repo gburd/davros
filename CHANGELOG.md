@@ -44,6 +44,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Added
 
+- The server drops its prompt-snapshot store (`--prompt-cache-mb`) when the host stalls on memory, through libxtc's Linux PSI listener; `/metrics` counts it in `davros_prompt_cache_pressure_drops_total`. Today the listener only starts for root: libxtc registers a system-wide trigger the kernel refuses to other users, and the server logs that it is unavailable.
 - Add `--debug-endpoints` (off by default; behind `--api-key`): `GET /debug/procs` lists the server's libxtc procs (run state, what each waits on, mailbox depth, peak, drops; the engine and listener labelled), `/debug/loops` the scheduler loops, scheduling classes, I/O backend and CPU topology, `/debug/trace` the causal message trace (`xtc_trace`), `/debug/tail` the scheduler event ring as a dial9 trace, `/debug/dump` an `xtc_dump` with each proc's recent park sites.
 - `/metrics`: `davros_connections_peak` and `davros_connections_deferred_total` (accepts deferred at `--max-connections`).
 - Add `--client-timeout <s>` (default 30): the server closes a connection whose client sends nothing, or reads nothing of a reply, for that long. Before, an idle client held its connection forever.
