@@ -269,11 +269,19 @@ static int pool_update(void *arg) {
     return 0;
 }
 
-/* Runs fn on the blocking pool (falls back to running it here when the pool
- * cannot take it, which is still correct, only not yielding). */
-static void run_on_pool(int (*fn)(void *), void *arg) {
+/* Runs fn on the blocking pool. Returns 0, or -1 when the pool refused it
+ * (XTC_E_AGAIN: 65 536 calls queued; XTC_E_RESOURCE: no thread) and fn did
+ * not run: the caller answers 503. 2026-11-11: fn ran on the fiber instead,
+ * which put tokenization and file I/O on the loop exactly when it was most
+ * loaded. */
+static int run_on_pool(int (*fn)(void *), void *arg) {
     int r = 0;
-    if (xtc_blocking_run(fn, arg, &r) != XTC_OK) fn(arg);
+    return xtc_blocking_run(fn, arg, &r) == XTC_OK ? 0 : -1;
+}
+
+static int pool_busy(Conn *c, const char *extra_headers) {
+    send_error_ex(c, 503, "Server busy; retry the request", extra_headers);
+    return 503;
 }
 
 /* ── Route handlers ──────────────────────────────────────────────────────── */
@@ -349,8 +357,9 @@ static int handle_tokenize(Conn *c, const char *body_start, size_t body_len, Api
     char *body = copy_body(body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
     PoolCall pc = { ctx, body, 500, NULL, detok };
-    run_on_pool(pool_tokenize, &pc);
+    int busy = run_on_pool(pool_tokenize, &pc);
     free(body);
+    if (busy) return pool_busy(c, extra_headers);
     send_json_heap(c, pc.status, pc.json, extra_headers);
     return pc.status;
 }
@@ -360,8 +369,9 @@ static int handle_watermark_detect(Conn *c, const char *body_start, size_t body_
     char *body = copy_body(body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
     PoolCall pc = { ctx, body, 500, NULL, 0 };
-    run_on_pool(pool_watermark, &pc);   /* tokenizes the text: CPU work off the loop */
+    int busy = run_on_pool(pool_watermark, &pc);   /* tokenizes the text: CPU work off the loop */
     free(body);
+    if (busy) return pool_busy(c, extra_headers);
     send_json_heap(c, pc.status, pc.json, extra_headers);
     return pc.status;
 }
@@ -378,15 +388,16 @@ static int handle_config_save(Conn *c, const char *body_start, size_t body_len,
     char *body = copy_body(body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
     PoolCall pc = { ctx, body, 500, NULL, 0 };
-    run_on_pool(pool_config_save, &pc);
+    int busy = run_on_pool(pool_config_save, &pc);
     free(body);
+    if (busy) return pool_busy(c, extra_headers);
     send_json_heap(c, pc.status, pc.json, extra_headers);
     return pc.status;
 }
 
 static void handle_update(Conn *c, int force, const char *extra_headers) {
     PoolCall pc = { NULL, NULL, 200, NULL, force };
-    run_on_pool(pool_update, &pc);   /* may join the previous check's thread */
+    if (run_on_pool(pool_update, &pc) != 0) { (void)pool_busy(c, extra_headers); return; }   /* may join the previous check's thread */
     send_json_heap(c, 200, pc.json, extra_headers);
 }
 
@@ -499,13 +510,14 @@ static int handle_debug(Conn *c, ApiContext *ctx, const char *what, const char *
     }
     if (strcmp(what, "procs") == 0) { send_json_heap(c, 200, debug_procs_json(ctx), extra_headers); return 200; }
     if (strcmp(what, "loops") == 0) { send_json_heap(c, 200, debug_loops_json(ctx), extra_headers); return 200; }
+    if (strcmp(what, "trace") == 0) { send_json_heap(c, 200, debug_trace_json(ctx), extra_headers); return 200; }
     int dial9 = strcmp(what, "tail") == 0;
     if (!dial9 && strcmp(what, "dump") != 0) {
-        send_error_ex(c, 404, "Not found (procs, loops, tail, dump)", extra_headers);
+        send_error_ex(c, 404, "Not found (procs, loops, trace, tail, dump)", extra_headers);
         return 404;
     }
     DebugCapture d = { dial9, NULL, 0, -1 };
-    run_on_pool(pool_debug_capture, &d);
+    if (run_on_pool(pool_debug_capture, &d) != 0) return pool_busy(c, extra_headers);
     if (d.rc != 0) { send_error_ex(c, 500, "Could not capture the runtime state", extra_headers); return 500; }
     char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
@@ -1091,8 +1103,14 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     cj->completions = completions;
     chat_request_init(&cj->req);
     ParseCall pc = { cj, body, TN_OK };
-    if (body_len > HTTP_PARSE_ON_POOL) run_on_pool(pool_parse, &pc);   /* image uploads */
-    else pool_parse(&pc);
+    if (body_len > HTTP_PARSE_ON_POOL && run_on_pool(pool_parse, &pc) != 0) {   /* image uploads */
+        chat_request_free(&cj->req);
+        free(cj);
+        free(body);
+        (void)pool_busy(c, extra_headers);
+        return;
+    }
+    if (body_len <= HTTP_PARSE_ON_POOL) pool_parse(&pc);
     api_test_fault_arm_if_marked(body);
     const char *prompt_why = NULL;
     int prompt_bad = completions && pc.rc == TN_OK && completion_prompt(body, cj, &prompt_why) != 0;
@@ -1488,7 +1506,7 @@ static void handle_connection(Conn *c) {
          * are read on the blocking pool. */
         if (ctx->server_config.static_dir) {
             void *a[4] = { c, req.path, extra_headers, &status };
-            run_on_pool(pool_static, a);
+            if (run_on_pool(pool_static, a) != 0) status = pool_busy(c, extra_headers);
         } else {
             status = static_assets_serve_dl(c->fd, req.path, &ctx->server_config, extra_headers,
                                             io_deadline(ctx));

@@ -12,6 +12,7 @@
 #include <xtc_io.h>
 #include <xtc_runtime.h>
 #include <xtc_tail.h>
+#include <xtc_trace.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -178,4 +179,56 @@ int debug_dump_text(char **out, size_t *len) { return capture(write_dump, out, l
 
 void debug_tail_start(void) {
     if (xtc_tail_from_env() == 0) (void)xtc_tail_enable(XTC_TAIL_SCHED | XTC_TAIL_MSG);
+    (void)xtc_trace_enable(1);          /* causal message trace, /debug/trace */
+    (void)xtc_trace_causal_enable(1);   /* each fiber's recent park sites, in /debug/dump */
+}
+
+static const char *trace_kind(int k) {
+    switch (k) {
+    case XTC_TRACE_SEND:  return "send";
+    case XTC_TRACE_RECV:  return "recv";
+    case XTC_TRACE_SPAWN: return "spawn";
+    case XTC_TRACE_EXIT:  return "exit";
+    default:              return "unknown";
+    }
+}
+
+typedef struct { JsonBuf *jb; const ApiContext *ctx; int n; } TraceWalk;
+
+static void role_of(const ApiContext *ctx, xtc_pid_t p, JsonBuf *jb) {
+    if (xtc_pid_is_none(p)) { jb_str(jb, "thread"); return; }   /* not a proc: the device worker */
+    if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->engine.pid))) { jb_str(jb, "engine"); return; }
+    if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->listener_pid))) { jb_str(jb, "listener"); return; }
+    jb_raw(jb, "null");
+}
+
+static int trace_cb(const xtc_trace_rec_t *r, void *user) {
+    TraceWalk *w = (TraceWalk *)user;
+    char a[64], b[64];
+    pid_str(r->self, a, sizeof(a));
+    pid_str(r->peer, b, sizeof(b));
+    if (w->n++) jb_raw(w->jb, ",");
+    jb_raw(w->jb, "{"); jb_key(w->jb, "hlc"); jb_int(w->jb, (long long)r->hlc);
+    if (r->kind == XTC_TRACE_RECV) { jb_raw(w->jb, ","); jb_key(w->jb, "cause"); jb_int(w->jb, (long long)r->cause); }
+    jb_raw(w->jb, ","); jb_key(w->jb, "kind"); jb_str(w->jb, trace_kind(r->kind));
+    jb_raw(w->jb, ","); jb_key(w->jb, "self"); jb_str(w->jb, a);
+    jb_raw(w->jb, ","); jb_key(w->jb, "self_role"); role_of(w->ctx, r->self, w->jb);
+    jb_raw(w->jb, ","); jb_key(w->jb, "peer"); jb_str(w->jb, xtc_pid_is_none(r->peer) ? NULL : b);
+    jb_raw(w->jb, ","); jb_key(w->jb, "peer_role"); role_of(w->ctx, r->peer, w->jb);
+    jb_raw(w->jb, ","); jb_key(w->jb, "detail"); jb_int(w->jb, r->detail);
+    jb_raw(w->jb, "}");
+    return 0;
+}
+
+char *debug_trace_json(const ApiContext *ctx) {
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"events\":[");
+    TraceWalk w = { &jb, ctx, 0 };
+    (void)xtc_trace_dump(trace_cb, &w);
+    jb_raw(&jb, "],"); jb_key(&jb, "note");
+    jb_str(&jb, "HLC order. Sends from the device worker thread carry no sender (peer null, "
+                "role thread): libxtc gives non-proc threads no trace identity yet");
+    jb_raw(&jb, "}");
+    return jb_finish(&jb);
 }

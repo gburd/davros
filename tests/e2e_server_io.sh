@@ -134,6 +134,9 @@ curl -s -o "$TMP/t.d9" "http://127.0.0.1:$PORT/debug/tail"
     && pass "/debug/tail returns a dial9 trace" || fail "/debug/tail: $(wc -c < "$TMP/t.d9") bytes"
 curl -s "http://127.0.0.1:$PORT/debug/dump" | grep -q '=== end dump ===' \
     && pass "/debug/dump returns xtc_dump output" || fail "/debug/dump"
+curl -s "http://127.0.0.1:$PORT/debug/trace" | python3 -c \
+    'import json,sys; e=json.load(sys.stdin)["events"]; sys.exit(0 if any(x["kind"]=="recv" and x.get("cause") for x in e) and any(x["self_role"]=="engine" for x in e) else 1)' \
+    && pass "/debug/trace: causal send/recv chain through the engine" || fail "/debug/trace"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 start_server || exit 1
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/debug/procs")" = "404" ] \

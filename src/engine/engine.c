@@ -624,11 +624,12 @@ static void check_hang(Engine *e) {
  * memory was corrupted, which no restart can repair. */
 static void check_tables(Engine *e) {
     long n = 0;
+    /* XTC_PANIC writes xtc_dump (loops, procs, mailboxes) before abort(). */
     for (EngineJob *j = e->jobs; j; j = j->next)
-        if (++n > (1L << 22)) { fprintf(stderr, "[engine] job list corrupt; aborting\n"); abort(); }
+        XTC_ASSERT_F(++n <= (1L << 22), "[engine] job list corrupt (a cycle?)");
     n = 0;
     for (EngineJob *j = e->q_head; j; j = j->qnext)
-        if (++n > (1L << 22)) { fprintf(stderr, "[engine] queue corrupt; aborting\n"); abort(); }
+        XTC_ASSERT_F(++n <= (1L << 22), "[engine] queue corrupt (a cycle?)");
 }
 
 /* A new incarnation found its predecessor's tables: take over the device,

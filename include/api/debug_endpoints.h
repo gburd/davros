@@ -15,6 +15,7 @@
  *   GET /debug/tail   the xtc_tail scheduler ring as a dial9 trace (opens in
  *                     the dial9 viewer); recording starts with the server
  *                     when --debug-endpoints is set (XTC_TAIL_ENABLE also works)
+ *   GET /debug/trace  xtc_trace's causal message ring in HLC order
  *   GET /debug/dump   xtc_dump text: loops, procs, the calling thread's stack
  *
  * Request procs are not named yet: libxtc drops xtc_proc_opts_t.name
@@ -27,6 +28,9 @@
 /* JSON for /debug/procs and /debug/loops; heap strings (caller frees) or NULL. */
 char *debug_procs_json(const ApiContext *ctx);
 char *debug_loops_json(const ApiContext *ctx);
+/* /debug/trace: xtc_trace's causal message ring (send/recv/spawn/exit with
+ * hybrid-logical-clock stamps; a recv names the send that caused it). */
+char *debug_trace_json(const ApiContext *ctx);
 
 /* Writes a dial9 trace (/debug/tail) or the xtc_dump text (/debug/dump) to
  * a heap buffer: *out (caller frees), *len. Returns 0, or -1. Run on the
@@ -34,8 +38,9 @@ char *debug_loops_json(const ApiContext *ctx);
 int debug_tail_dial9(char **out, size_t *len);
 int debug_dump_text(char **out, size_t *len);
 
-/* Starts xtc_tail recording (SCHED and MSG sources) for --debug-endpoints;
- * a no-op when XTC_TAIL_ENABLE already chose the sources. */
+/* Starts recording for --debug-endpoints: xtc_tail (SCHED and MSG sources,
+ * unless XTC_TAIL_ENABLE chose others), xtc_trace and the per-fiber causal
+ * ring. Debug cost: xtc_trace serializes its ring writes under a lock. */
 void debug_tail_start(void);
 
 #endif /* DAVROS_API_DEBUG_ENDPOINTS_H */
