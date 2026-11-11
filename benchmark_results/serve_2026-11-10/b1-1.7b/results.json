@@ -1,0 +1,233 @@
+{
+ "meta": {
+  "date_utc": "2026-11-11T01:19:32Z",
+  "host": "ip-172-31-7-186",
+  "kernel": "7.0.0-1014-aws",
+  "python": "3.12.3",
+  "model": "/home/ubuntu/bench/models/smollm2-1.7b-q8_0.gguf",
+  "model_sha256_first16MiB": "fc43a8255412714c06b5f814f8fa855d3154d2e970fe644dd586ae25c61c1e23",
+  "args": {
+   "vllm": "vllm",
+   "model": "models/smollm2-1.7b-q8_0.gguf",
+   "out": "out/b1-1.7b",
+   "server": [
+    "davros:davros/davros",
+    "llama:llama.cpp/build/bin/llama-server"
+   ],
+   "cpus": "0-23",
+   "threads": 24,
+   "parallel": 1,
+   "ctx": 2048,
+   "concurrency": "1",
+   "requests": 8,
+   "input_len": 512,
+   "output_len": 256,
+   "rounds": 3,
+   "seed": 7
+  },
+  "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+  "servers": {
+   "davros": {
+    "binary": "/home/ubuntu/bench/davros/davros",
+    "version": [
+     "davros v0.2.0-27-gb5d4900",
+     "SIMD backend (this CPU): AVX-512 VNNI",
+     "libxtc 2.1.2"
+    ]
+   },
+   "llama": {
+    "binary": "/home/ubuntu/bench/llama.cpp/build/bin/llama-server",
+    "version": [
+     "version: 0.9.0-dev (build 12211, commit 7d7f02875)",
+     "built with GNU 13.3.0 for Linux x86_64"
+    ]
+   }
+  },
+  "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 57 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  96\nOn-line CPU(s) list:                     0-95\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) Platinum 8488C\nCPU family:                              6\nModel:                                   143\nThread(s) per core:                      2\nCore(s) per socket:                      48\nSocket(s):                               1\nStepping:                                8\nCPU(s) scaling MHz:                      26%\nCPU max MHz:                             3800.0000\nCPU min MHz:                             800.0000\nBogoMIPS:                                4800.00\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid dca sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb cat_l3 cat_l2 cdp_l3 intel_ppin cdp_l2 ssbd mba ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb intel_pt avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves cqm_llc cqm_occup_llc cqm_mbm_total cqm_mbm_local split_lock_detect user_shstk avx_vnni avx512_bf16 wbnoinvd dtherm ida arat pln pts hwp hwp_act_window hwp_epp hwp_pkg_req hfi vnmi avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq la57 rdpid bus_lock_detect cldemote movdiri movdir64b enqcmd fsrm md_clear serialize tsxldtrk pconfig arch_lbr ibt amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities\nVirtualization:                          VT-x\nL1d cache:                               2.3 MiB (48 instances)\nL1i cache:                               1.5 MiB (48 instances)\nL2 cache:                                96 MiB (48 instances)\nL3 cache:                                105 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-95\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI BHI_DIS_S\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Mitigation; IBPB before exit to userspace\n",
+  "loadavg_start": "21.61 20.22 17.60 1/1010 26217",
+  "loadavg_end": "24.08 23.71 21.56 1/1011 26714"
+ },
+ "results": [
+  {
+   "concurrency": 1,
+   "requests": 8,
+   "completed": 8,
+   "wall_s": 203.0054879039999,
+   "output_tok_s": 10.088397220909059,
+   "request_s": 0.03940780164417601,
+   "ttft_ms": {
+    "mean": 15659.324635374333,
+    "median": 17882.396314999824,
+    "p99": 17898.518273999798
+   },
+   "tpot_ms": {
+    "mean": 38.10236575392242,
+    "median": 38.075241576470766,
+    "p99": 39.97698075294394
+   },
+   "itl_ms": {
+    "mean": 37.95352838769617,
+    "median": 36.910245500621386,
+    "p99": 54.880325000340235
+   },
+   "output_tokens": [
+    256
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 0
+  },
+  {
+   "concurrency": 1,
+   "requests": 8,
+   "completed": 8,
+   "wall_s": 32.576833917999465,
+   "output_tok_s": 62.774670035386386,
+   "request_s": 0.245573281312025,
+   "ttft_ms": {
+    "mean": 337.2309198748553,
+    "median": 374.8830620006629,
+    "p99": 546.1975180005538
+   },
+   "tpot_ms": {
+    "mean": 14.667889291533399,
+    "median": 14.648025298044434,
+    "p99": 14.820891908728964
+   },
+   "itl_ms": {
+    "mean": 14.58888255810642,
+    "median": 14.605983499677677,
+    "p99": 15.675601998736965
+   },
+   "output_tokens": [
+    253,
+    256
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "server": "llama",
+   "round": 0
+  },
+  {
+   "concurrency": 1,
+   "requests": 8,
+   "completed": 8,
+   "wall_s": 32.99141171200063,
+   "output_tok_s": 62.076761609296035,
+   "request_s": 0.24248735003631264,
+   "ttft_ms": {
+    "mean": 359.3641487498189,
+    "median": 469.5313680003892,
+    "p99": 542.0300609985134
+   },
+   "tpot_ms": {
+    "mean": 14.762534624510497,
+    "median": 14.760663523531333,
+    "p99": 14.76991376470787
+   },
+   "itl_ms": {
+    "mean": 14.704868473633503,
+    "median": 14.728046000527684,
+    "p99": 15.865854000367108
+   },
+   "output_tokens": [
+    256
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "server": "llama",
+   "round": 1
+  },
+  {
+   "concurrency": 1,
+   "requests": 8,
+   "completed": 8,
+   "wall_s": 204.89829520199964,
+   "output_tok_s": 9.99520273207238,
+   "request_s": 0.039043760672157736,
+   "ttft_ms": {
+    "mean": 15651.776152750472,
+    "median": 17876.937331499903,
+    "p99": 17886.288916999547
+   },
+   "tpot_ms": {
+    "mean": 39.05982825980323,
+    "median": 39.588924305879864,
+    "p99": 41.135001176471455
+   },
+   "itl_ms": {
+    "mean": 38.907250805663374,
+    "median": 37.26317549990199,
+    "p99": 58.27050800144207
+   },
+   "output_tokens": [
+    256
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 1
+  },
+  {
+   "concurrency": 1,
+   "requests": 8,
+   "completed": 8,
+   "wall_s": 208.06345083899942,
+   "output_tok_s": 9.843151172114093,
+   "request_s": 0.038449809266070674,
+   "ttft_ms": {
+    "mean": 15678.641091749796,
+    "median": 17906.668446000367,
+    "p99": 17924.937617999603
+   },
+   "tpot_ms": {
+    "mean": 40.506056043139715,
+    "median": 40.249824315690724,
+    "p99": 43.32485357647552
+   },
+   "itl_ms": {
+    "mean": 40.3478292617212,
+    "median": 38.2661414996619,
+    "p99": 65.98482899971714
+   },
+   "output_tokens": [
+    256
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 2
+  },
+  {
+   "concurrency": 1,
+   "requests": 8,
+   "completed": 8,
+   "wall_s": 32.50447124399943,
+   "output_tok_s": 63.006716356848166,
+   "request_s": 0.24611998576893815,
+   "ttft_ms": {
+    "mean": 320.26160049986174,
+    "median": 322.7984764998837,
+    "p99": 543.9400899995235
+   },
+   "tpot_ms": {
+    "mean": 14.677185261764272,
+    "median": 14.676439305880836,
+    "p99": 14.686074239216396
+   },
+   "itl_ms": {
+    "mean": 14.619852506835507,
+    "median": 14.649696500782738,
+    "p99": 16.133328001160407
+   },
+   "output_tokens": [
+    256
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "server": "llama",
+   "round": 2
+  }
+ ]
+}

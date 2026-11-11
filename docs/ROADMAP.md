@@ -115,6 +115,9 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    a run of the full `vllm bench serve` CLI.
 0b. `tools/bench_serve.sh` and a first result set against `llama-server` on the same GGUF on a
    quiet metal host (AWS `melody`, scope §5.4), with the A/A noise floor recorded. (S)
+   **First baseline 2026-11-10:** [docs/reports/serve-baseline-2026-11-10.md](reports/serve-baseline-2026-11-10.md)
+   (c7i.metal-24xl, SmolLM2 135M/1.7B Q8_0): davros 2–6x behind llama.cpp; prefill is the
+   largest gap (fixed in part since), then Q8_0 decode (branch `s1-loader`), then batched GEMM.
    Tools (2026-11-10): `tools/bench_serve.py` (vLLM's request functions against davros and
    `llama-server` on one GGUF, interleaved rounds, `results.json`/`summary.md`/`meta.json`)
    and `tools/bench_host_setup.sh` (fresh Ubuntu host: OS tuning, builds at fixed revisions,

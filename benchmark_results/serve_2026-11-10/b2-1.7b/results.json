@@ -1,0 +1,618 @@
+{
+ "meta": {
+  "date_utc": "2026-11-11T01:35:23Z",
+  "host": "ip-172-31-7-186",
+  "kernel": "7.0.0-1014-aws",
+  "python": "3.12.3",
+  "model": "/home/ubuntu/bench/models/smollm2-1.7b-q8_0.gguf",
+  "model_sha256_first16MiB": "fc43a8255412714c06b5f814f8fa855d3154d2e970fe644dd586ae25c61c1e23",
+  "args": {
+   "vllm": "vllm",
+   "model": "models/smollm2-1.7b-q8_0.gguf",
+   "out": "out/b2-1.7b",
+   "server": [
+    "davros:davros/davros",
+    "llama:llama.cpp/build/bin/llama-server"
+   ],
+   "cpus": "0-23",
+   "threads": 24,
+   "parallel": 16,
+   "ctx": 2048,
+   "concurrency": "1,4,16",
+   "requests": 48,
+   "input_len": 512,
+   "output_len": 128,
+   "rounds": 3,
+   "seed": 7
+  },
+  "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+  "servers": {
+   "davros": {
+    "binary": "/home/ubuntu/bench/davros/davros",
+    "version": [
+     "davros v0.2.0-27-gb5d4900",
+     "SIMD backend (this CPU): AVX-512 VNNI",
+     "libxtc 2.1.2"
+    ]
+   },
+   "llama": {
+    "binary": "/home/ubuntu/bench/llama.cpp/build/bin/llama-server",
+    "version": [
+     "version: 0.9.0-dev (build 12211, commit 7d7f02875)",
+     "built with GNU 13.3.0 for Linux x86_64"
+    ]
+   }
+  },
+  "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 57 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  96\nOn-line CPU(s) list:                     0-95\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) Platinum 8488C\nCPU family:                              6\nModel:                                   143\nThread(s) per core:                      2\nCore(s) per socket:                      48\nSocket(s):                               1\nStepping:                                8\nCPU(s) scaling MHz:                      26%\nCPU max MHz:                             3800.0000\nCPU min MHz:                             800.0000\nBogoMIPS:                                4800.00\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid dca sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb cat_l3 cat_l2 cdp_l3 intel_ppin cdp_l2 ssbd mba ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb intel_pt avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves cqm_llc cqm_occup_llc cqm_mbm_total cqm_mbm_local split_lock_detect user_shstk avx_vnni avx512_bf16 wbnoinvd dtherm ida arat pln pts hwp hwp_act_window hwp_epp hwp_pkg_req hfi vnmi avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq la57 rdpid bus_lock_detect cldemote movdiri movdir64b enqcmd fsrm md_clear serialize tsxldtrk pconfig arch_lbr ibt amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities\nVirtualization:                          VT-x\nL1d cache:                               2.3 MiB (48 instances)\nL1i cache:                               1.5 MiB (48 instances)\nL2 cache:                                96 MiB (48 instances)\nL3 cache:                                105 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-95\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI BHI_DIS_S\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Mitigation; IBPB before exit to userspace\n",
+  "loadavg_start": "22.24 23.33 21.45 1/1011 26721",
+  "loadavg_end": "22.32 21.11 21.25 1/1013 27651"
+ },
+ "results": [
+  {
+   "concurrency": 1,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 403.9785370699992,
+   "output_tok_s": 15.208728771982758,
+   "request_s": 0.1188181935311153,
+   "ttft_ms": {
+    "mean": 3139.2236235000914,
+    "median": 3138.8846420004484,
+    "p99": 3157.1740830004273
+   },
+   "tpot_ms": {
+    "mean": 41.5492276569883,
+    "median": 41.55289863385807,
+    "p99": 45.424846314967084
+   },
+   "itl_ms": {
+    "mean": 41.22462431591808,
+    "median": 38.517270500960876,
+    "p99": 78.95115800056374
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 0
+  },
+  {
+   "concurrency": 4,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 245.43183237300036,
+   "output_tok_s": 25.033427573740813,
+   "request_s": 0.1955736529198501,
+   "ttft_ms": {
+    "mean": 4840.962136353899,
+    "median": 4830.790621500455,
+    "p99": 12818.512214000293
+   },
+   "tpot_ms": {
+    "mean": 122.62171791453595,
+    "median": 124.21685321654031,
+    "p99": 130.2851084881867
+   },
+   "itl_ms": {
+    "mean": 121.66373574332863,
+    "median": 60.79973299983976,
+    "p99": 909.9789009997039
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 0
+  },
+  {
+   "concurrency": 16,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 216.39692470999944,
+   "output_tok_s": 28.392270399562168,
+   "request_s": 0.22181461249657944,
+   "ttft_ms": {
+    "mean": 14053.853035229318,
+    "median": 7675.8489374997225,
+    "p99": 55623.00451699957
+   },
+   "tpot_ms": {
+    "mean": 448.6143664032147,
+    "median": 494.96731998819246,
+    "p99": 531.3995040629867
+   },
+   "itl_ms": {
+    "mean": 445.1095666656896,
+    "median": 160.89618150090246,
+    "p99": 960.9514949988807
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 0
+  },
+  {
+   "concurrency": 1,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 107.26645039800133,
+   "output_tok_s": 57.22199231190714,
+   "request_s": 0.44748381084580363,
+   "ttft_ms": {
+    "mean": 383.5205655209393,
+    "median": 411.7653569992399,
+    "p99": 416.35679000137316
+   },
+   "tpot_ms": {
+    "mean": 14.59051963599734,
+    "median": 14.575339559058651,
+    "p99": 15.301248173543646
+   },
+   "itl_ms": {
+    "mean": 14.461588576171636,
+    "median": 14.566933499736479,
+    "p99": 14.840648998870165
+   },
+   "output_tokens": [
+    122,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "server": "llama",
+   "round": 0
+  },
+  {
+   "concurrency": 4,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 50.26157961199897,
+   "output_tok_s": 122.24048761358945,
+   "request_s": 0.9550038094811676,
+   "ttft_ms": {
+    "mean": 329.3680743124317,
+    "median": 345.2241699997103,
+    "p99": 347.27639699849533
+   },
+   "tpot_ms": {
+    "mean": 30.384361286088623,
+    "median": 30.38719874803064,
+    "p99": 30.430157700785337
+   },
+   "itl_ms": {
+    "mean": 30.146983463541055,
+    "median": 30.336577499838313,
+    "p99": 32.33103800084791
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "server": "llama",
+   "round": 0
+  },
+  {
+   "concurrency": 16,
+   "requests": 48,
+   "completed": 43,
+   "wall_s": 35.565188640001,
+   "output_tok_s": 154.02701938262084,
+   "request_s": 1.2090474321746434,
+   "ttft_ms": {
+    "mean": 1049.0002144184516,
+    "median": 1197.546923000118,
+    "p99": 1326.013341998987
+   },
+   "tpot_ms": {
+    "mean": 88.3213794750063,
+    "median": 91.19098737795953,
+    "p99": 104.23559111810091
+   },
+   "itl_ms": {
+    "mean": 87.22687165334264,
+    "median": 80.43707449996873,
+    "p99": 369.2944120011816
+   },
+   "output_tokens": [
+    123,
+    124,
+    126,
+    127,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [
+    "    await self._waiter\naiohttp.client_exceptions.ServerDisconnectedError: Server disconnected"
+   ],
+   "server": "llama",
+   "round": 0
+  },
+  {
+   "concurrency": 1,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 107.3675154090015,
+   "output_tok_s": 57.17744307125242,
+   "request_s": 0.4470625944649155,
+   "ttft_ms": {
+    "mean": 378.0708974376618,
+    "median": 405.8548180009893,
+    "p99": 410.3276059995551
+   },
+   "tpot_ms": {
+    "mean": 14.647024665556396,
+    "median": 14.636790244095016,
+    "p99": 14.868899208013318
+   },
+   "itl_ms": {
+    "mean": 14.520548325683317,
+    "median": 14.627599000050395,
+    "p99": 14.873303000058513
+   },
+   "output_tokens": [
+    126,
+    127,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "server": "llama",
+   "round": 1
+  },
+  {
+   "concurrency": 4,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 50.101807445000304,
+   "output_tok_s": 122.43071283872646,
+   "request_s": 0.9580492690347033,
+   "ttft_ms": {
+    "mean": 325.2430488957619,
+    "median": 339.4565424996472,
+    "p99": 344.3067380012508
+   },
+   "tpot_ms": {
+    "mean": 30.363954587662136,
+    "median": 30.30599896457114,
+    "p99": 31.80624388429456
+   },
+   "itl_ms": {
+    "mean": 30.075287469728096,
+    "median": 30.26944699922751,
+    "p99": 32.22676500081434
+   },
+   "output_tokens": [
+    122,
+    124,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "server": "llama",
+   "round": 1
+  },
+  {
+   "concurrency": 16,
+   "requests": 48,
+   "completed": 47,
+   "wall_s": 36.22829993200139,
+   "output_tok_s": 165.61638308343709,
+   "request_s": 1.2973283341535904,
+   "ttft_ms": {
+    "mean": 1080.876713553075,
+    "median": 1289.2988109997532,
+    "p99": 1310.3596990004007
+   },
+   "tpot_ms": {
+    "mean": 86.80545130699116,
+    "median": 86.06321518898652,
+    "p99": 94.1872620086898
+   },
+   "itl_ms": {
+    "mean": 85.88031679837114,
+    "median": 80.9547164990363,
+    "p99": 264.11200300026394
+   },
+   "output_tokens": [
+    116,
+    124,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [
+    "    await self._waiter\naiohttp.client_exceptions.ServerDisconnectedError: Server disconnected"
+   ],
+   "server": "llama",
+   "round": 1
+  },
+  {
+   "concurrency": 1,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 402.22509288199944,
+   "output_tok_s": 15.27502910367271,
+   "request_s": 0.11933616487244304,
+   "ttft_ms": {
+    "mean": 3144.996310270661,
+    "median": 3144.248607998634,
+    "p99": 3159.296739000638
+   },
+   "tpot_ms": {
+    "mean": 41.21612367732944,
+    "median": 41.26827084251914,
+    "p99": 44.88457624410237
+   },
+   "itl_ms": {
+    "mean": 40.8941227111003,
+    "median": 38.30198549985653,
+    "p99": 85.59185700141825
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 1
+  },
+  {
+   "concurrency": 4,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 245.35209017000125,
+   "output_tok_s": 25.041563720704,
+   "request_s": 0.195637216568,
+   "ttft_ms": {
+    "mean": 4846.435184604047,
+    "median": 4831.882575000236,
+    "p99": 12847.343520001232
+   },
+   "tpot_ms": {
+    "mean": 122.54660108644991,
+    "median": 123.45403701968416,
+    "p99": 129.51054499211835
+   },
+   "itl_ms": {
+    "mean": 121.58920576546203,
+    "median": 60.93602350028959,
+    "p99": 908.3158899993578
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 1
+  },
+  {
+   "concurrency": 16,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 216.87025370999982,
+   "output_tok_s": 28.330303003268458,
+   "request_s": 0.22133049221303483,
+   "ttft_ms": {
+    "mean": 14089.621862958287,
+    "median": 7678.441813999598,
+    "p99": 55794.455850000304
+   },
+   "tpot_ms": {
+    "mean": 449.398411457513,
+    "median": 495.49481270866283,
+    "p99": 532.243440480312
+   },
+   "itl_ms": {
+    "mean": 445.8874863680012,
+    "median": 160.55999799937126,
+    "p99": 959.7263380001095
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 1
+  },
+  {
+   "concurrency": 1,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 398.6022711610003,
+   "output_tok_s": 15.4138609950829,
+   "request_s": 0.12042078902408515,
+   "ttft_ms": {
+    "mean": 3147.2574098123687,
+    "median": 3147.0351039997695,
+    "p99": 3163.935966000281
+   },
+   "tpot_ms": {
+    "mean": 40.6040398005249,
+    "median": 40.77968488583406,
+    "p99": 42.14652508661549
+   },
+   "itl_ms": {
+    "mean": 40.286820739583305,
+    "median": 38.24092249942623,
+    "p99": 70.49551300042367
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 2
+  },
+  {
+   "concurrency": 4,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 246.3879418559991,
+   "output_tok_s": 24.936285248857057,
+   "request_s": 0.19481472850669576,
+   "ttft_ms": {
+    "mean": 4855.451390541551,
+    "median": 4843.61559449917,
+    "p99": 12841.301381000449
+   },
+   "tpot_ms": {
+    "mean": 123.15905756250069,
+    "median": 124.17163426378852,
+    "p99": 130.20024370078633
+   },
+   "itl_ms": {
+    "mean": 122.19687742529365,
+    "median": 61.193657500552945,
+    "p99": 911.6267089993926
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 2
+  },
+  {
+   "concurrency": 16,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 217.2949051780015,
+   "output_tok_s": 28.2749381305881,
+   "request_s": 0.22089795414521954,
+   "ttft_ms": {
+    "mean": 14123.29739356259,
+    "median": 7725.745710500632,
+    "p99": 55869.53865699979
+   },
+   "tpot_ms": {
+    "mean": 450.41590950016354,
+    "median": 498.01820439763367,
+    "p99": 532.0141452283585
+   },
+   "itl_ms": {
+    "mean": 446.8970352071935,
+    "median": 161.98681949936145,
+    "p99": 963.1544290004967
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "server": "davros",
+   "round": 2
+  },
+  {
+   "concurrency": 1,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 107.69019881399981,
+   "output_tok_s": 56.91325735767167,
+   "request_s": 0.44572301405910264,
+   "ttft_ms": {
+    "mean": 377.59299737501806,
+    "median": 405.26741400026367,
+    "p99": 410.3868530000909
+   },
+   "tpot_ms": {
+    "mean": 14.730463220102605,
+    "median": 14.691900389768458,
+    "p99": 16.083265301717642
+   },
+   "itl_ms": {
+    "mean": 14.57683663704401,
+    "median": 14.689765000184707,
+    "p99": 14.979420999225113
+   },
+   "output_tokens": [
+    117,
+    125,
+    127,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "server": "llama",
+   "round": 2
+  },
+  {
+   "concurrency": 4,
+   "requests": 48,
+   "completed": 48,
+   "wall_s": 50.15918921900084,
+   "output_tok_s": 122.31058945578005,
+   "request_s": 0.9569532671356874,
+   "ttft_ms": {
+    "mean": 328.71688749992245,
+    "median": 343.1995235005161,
+    "p99": 348.14652600107365
+   },
+   "tpot_ms": {
+    "mean": 30.36854675837882,
+    "median": 30.33067800787126,
+    "p99": 31.272158373989132
+   },
+   "itl_ms": {
+    "mean": 30.08571339550888,
+    "median": 30.297421501018107,
+    "p99": 32.217793001109385
+   },
+   "output_tokens": [
+    124,
+    125,
+    126,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "server": "llama",
+   "round": 2
+  },
+  {
+   "concurrency": 16,
+   "requests": 48,
+   "completed": 45,
+   "wall_s": 35.5946722789995,
+   "output_tok_s": 161.54102936894978,
+   "request_s": 1.264234142887433,
+   "ttft_ms": {
+    "mean": 1068.4082172000572,
+    "median": 1252.6316839994251,
+    "p99": 1327.5563219995092
+   },
+   "tpot_ms": {
+    "mean": 86.01250290338103,
+    "median": 88.63763867715691,
+    "p99": 97.61156115322476
+   },
+   "itl_ms": {
+    "mean": 85.18053298992987,
+    "median": 79.44221049910993,
+    "p99": 287.4394080008642
+   },
+   "output_tokens": [
+    123,
+    125,
+    127,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [
+    "    await self._waiter\naiohttp.client_exceptions.ServerDisconnectedError: Server disconnected"
+   ],
+   "server": "llama",
+   "round": 2
+  }
+ ]
+}
