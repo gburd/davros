@@ -3,6 +3,7 @@
 #include "tokenizer/tokenizer_index.h"
 #include "tokenizer/unicode.h"
 #include "core/platform.h"
+#include "memory/aligned_alloc.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -465,14 +466,20 @@ static int better(const Heap *h, const Bigram *x, const Bigram *y) {
     return x->rank < y->rank || (x->rank == y->rank && x->left < y->left);
 }
 
+static int grow(void **p, size_t *cap, size_t need, size_t elem) {
+    if (need <= *cap) return 0;
+    size_t nc = *cap ? *cap : 64, bytes;
+    while (nc < need) nc = nc > (size_t)-1 / 2 ? need : nc * 2;
+    if (tn_size_mul_overflow(nc, elem, &bytes)) return -1;
+    void *np = realloc(*p, bytes);
+    if (!np) return -1;
+    *p = np;
+    *cap = nc;
+    return 0;
+}
+
 static int heap_push(Heap *h, Bigram b) {
-    if (h->n == h->cap) {
-        size_t nc = h->cap ? h->cap * 2 : 64;
-        Bigram *na = (Bigram *)realloc(h->a, nc * sizeof(Bigram));
-        if (!na) return -1;
-        h->a = na;
-        h->cap = nc;
-    }
+    if (grow((void **)&h->a, &h->cap, h->n + 1, sizeof(Bigram))) return -1;
     size_t i = h->n++;
     while (i > 0) {
         size_t p = (i - 1) / 2;
@@ -508,17 +515,6 @@ typedef struct {
     size_t *ln;   size_t ln_cap;     /* pre-token lengths */
     uint32_t *cp; size_t cp_cap;     /* WPM code points */
 } Work;
-
-static int grow(void **p, size_t *cap, size_t need, size_t elem) {
-    if (need <= *cap) return 0;
-    size_t nc = *cap ? *cap : 64;
-    while (nc < need) nc *= 2;
-    void *np = realloc(*p, nc * elem);
-    if (!np) return -1;
-    *p = np;
-    *cap = nc;
-    return 0;
-}
 
 static void work_free(Work *w) {
     free(w->sym); free(w->heap.a); free(w->buf); free(w->st); free(w->ln); free(w->cp);
