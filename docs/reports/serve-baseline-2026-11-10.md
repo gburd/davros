@@ -3,7 +3,8 @@
 First run of `tools/bench_serve.py` on a quiet bare-metal host (ROADMAP Stage 3.0b). Its
 purpose is a reference point for the work that follows, so it reports where davros stands, not
 a comparison it wins. Raw data: [`benchmark_results/serve_2026-11-10/`](../../benchmark_results/serve_2026-11-10/)
-(`<run>/results.json` per request level and round, `<run>/meta.json`, `<run>/*.log`).
+(`<run>/results.json` per request level and round, `<run>/meta.json`, `<run>/summary.md`;
+server logs are not committed).
 
 ## Setup
 
