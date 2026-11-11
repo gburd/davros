@@ -11,6 +11,15 @@
   reads (`eval_ref`). Corpus output byte-identical before/after (75 templates, 4 messages and
   64×64 KiB messages).
 - Tests: four new cases in `tests/test_chat_template.c`.
+### 2026-11-10 — Chunked prefill in generate_ex
+- `transformer/generate.c`: `prefill_chunked` feeds prompt rows 128 at a time to
+  `transformer_forward_multi_ex` (logits only for the last prompt row) when the model supports
+  the batched forward; falls back to token by token otherwise or on any error. Found by the
+  AWS baseline (TTFT 17.9 s for 512 tokens on SmolLM2-1.7B with `--parallel 1`, 3.1 s with the
+  batch core). `tests/test_prefill_chunked.c`: text equal to the token-by-token path (short,
+  one chunk boundary, several chunks; greedy and seeded; f16 and Q8_0). Measured on werk:
+  500-token prompt 3.1 s → 0.5 s (8 threads, Q8_0, wall clock minus load).
+
 ### 2026-11-10 — The engine under deterministic simulation (ROADMAP Stage 2.5)
 - `tests/dst/engine.c`: the real `engine.c` under libxtc's single-thread deterministic
   scheduler (`xtc_sim_exec_run`, 3 loops) with a simulated device proc (`EngineDeviceOps`),

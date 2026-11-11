@@ -1,7 +1,9 @@
 #include "transformer/generate.h"
 #include "transformer/gen_session.h"
 #include "transformer/forward.h"
+#include "speculative/spec_scratch.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ── stdout callback used by the public generate() wrapper ─────────────── */
@@ -16,6 +18,56 @@ static int stdout_token_callback(const char *piece, void *userdata) {
 /* 2026-10-22: the per-request state and logic live in transformer/gen_session
  * so the API server's parallel scheduler runs the same code; this is the
  * single-sequence driver. */
+/* Rows per prefill pass: the batch core's default chunk (--parallel-batch). */
+#define PREFILL_CHUNK 128
+
+/* Feeds the prompt rows still to compute, PREFILL_CHUNK at a time, through
+ * the batched forward (one weight read per chunk instead of per token).
+ * Only the last prompt row's logits are computed. Returns 0, or -1 when the
+ * model or the allocation does not allow it (the caller then goes token by
+ * token, which gives the same result). (2026-11-10: generate_ex prefilled
+ * one token per forward pass, so a 512-token prompt took 18 s on a 1.7B
+ * model where the batch core needed 3 s; ROADMAP 3.2.) */
+static int prefill_chunked(GenSession *g, const Config *cfg, const TransformerWeights *w,
+                           RunState *s, const MoEConfig *mc, ThreadPool *tp) {
+    if (g->n_prompt - g->step < 2 || !transformer_forward_multi_supported(w, mc)) return -1;
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    int *tok = (int *)malloc(PREFILL_CHUNK * sizeof(int));
+    int *pos = (int *)malloc(PREFILL_CHUNK * sizeof(int));
+    RunState **st = (RunState **)malloc(PREFILL_CHUNK * sizeof(RunState *));
+    unsigned char *want = (unsigned char *)malloc(PREFILL_CHUNK);
+    float *logits = (float *)malloc((size_t)cfg->vocab_size * sizeof(float));
+    int rc = -1;
+    if (!tok || !pos || !st || !want || !logits || spec_batch_scratch_alloc(&sb, cfg, PREFILL_CHUNK) != TN_OK)
+        goto out;
+    for (int k = 0; k < PREFILL_CHUNK; k++) st[k] = s;
+    rc = 0;
+    while (!g->done && g->step < g->n_prompt) {
+        int n = gen_session_input_rows(g, tok, pos, PREFILL_CHUNK);
+        if (n <= 1 && g->step >= g->n_prompt - 1) break;   /* only the last row: the normal loop does it */
+        int has_last = 0;
+        for (int k = 0; k < n; k++) {
+            want[k] = (g->step + k == g->n_prompt - 1);
+            has_last |= want[k];
+        }
+        if (transformer_forward_multi_ex(tok, pos, st, n, want, cfg, w, &sb, mc, tp, logits) != TN_OK) {
+            rc = -1;   /* nothing consumed for this chunk: the caller resumes token by token */
+            break;
+        }
+        for (int k = 0; k < n; k++)
+            gen_session_consume(g, want[k] ? logits : NULL);
+        if (has_last) break;
+    }
+    /* transformer_forward() leaves its logits in s->logits; the batched path
+     * does not, and the first generated token is sampled by consume() from
+     * the buffer above. */
+out:
+    spec_batch_scratch_free(&sb);
+    free(tok); free(pos); free(st); free(want); free(logits);
+    return rc;
+}
+
 void generate_ex(const Config *cfg, const TransformerWeights *w,
                  RunState *s, const MoEConfig *mc,
                  Tokenizer *tok, ThreadPool *tp, const char *prompt,
@@ -23,6 +75,7 @@ void generate_ex(const Config *cfg, const TransformerWeights *w,
                  TokenCallback callback, void *userdata) {
     GenSession g;
     if (gen_session_begin(&g, cfg, w, s, mc, tok, tp, prompt, gp, callback, userdata) == 0) {
+        (void)prefill_chunked(&g, cfg, w, s, mc, tp);
         int token, pos;
         while (gen_session_input(&g, &token, &pos))
             gen_session_consume(&g, transformer_forward(token, pos, cfg, w, s, mc, tp));

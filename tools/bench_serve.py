@@ -112,8 +112,15 @@ async def run_level(erf, kind, base, prompts, conc, output_len):
     import aiohttp
     fn = erf.async_request_openai_completions
     sem = asyncio.Semaphore(conc)
-    timeout = aiohttp.ClientTimeout(total=3600)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    # The session vllm bench serve makes (vllm/benchmarks/serve.py make_session):
+    # keep-alive with the pool sized to the concurrency. With aiohttp's default
+    # pool, reused connections that llama-server had already closed failed with
+    # ServerDisconnectedError on 15-25% of requests at concurrency >= 4.
+    connector = aiohttp.TCPConnector(limit=conc, limit_per_host=conc, ttl_dns_cache=300,
+                                     use_dns_cache=True, keepalive_timeout=60,
+                                     enable_cleanup_closed=True, force_close=False)
+    timeout = aiohttp.ClientTimeout(total=6 * 60 * 60)
+    async with aiohttp.ClientSession(connector=connector, trust_env=True, timeout=timeout) as session:
         async def one(p):
             async with sem:
                 inp = erf.RequestFuncInput(prompt=p, api_url=base + "/v1/completions", prompt_len=0,
@@ -142,7 +149,9 @@ async def run_level(erf, kind, base, prompts, conc, output_len):
                    "median": 1e3 * statistics.median(itl) if itl else 0, "p99": 1e3 * pct(itl, 99)},
         "output_tokens": sorted({o.output_tokens for o in ok}),
         "output_tokens_from": "tokenize" if any(getattr(o, "counted", False) for o in ok) else "usage",
-        "errors": sorted({(o.error or "")[:160] for o in outs if not o.success}),
+        # The last lines of a traceback name the exception; the first only say where.
+        "errors": sorted({"\n".join((o.error or "").strip().splitlines()[-2:])[:300]
+                          for o in outs if not o.success}),
     }
 
 
