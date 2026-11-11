@@ -20,6 +20,7 @@ struct TnTokTables {
     int32_t  *merge_rank;
     int32_t  *merge_result; /* id of left+right, -1 if not a vocab entry */
     size_t    merge_mask;
+    int       merge_partial;/* some merge's result is no vocab entry */
     int       newline_whole;/* PRETOK_F_GEMMA4: a run of newlines that is a token is kept whole */
     int       byte_ids[256];/* per raw byte: GPT-2 mapped-char token (byte-encoded BPE)
                                or <0xHH> token (SentencePiece styles); -1 if none */

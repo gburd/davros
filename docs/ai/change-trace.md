@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-10 — Tokenizer review fixes: malformed UTF-8, early overflow, `<unk>`
+- `tokenizer_encode.c`: BPE pre-tokens are decoded and re-encoded (U+FFFD per malformed byte)
+  before the byte map (`put_pretoken`); `encode_fragment` refuses a fragment that cannot fit
+  (`kept_bytes` / `max_token_len` > room left), BPE/WPM loops stop at the first overflow, a
+  discarded WordPiece word drops its overflow too; `grow()` uses `tn_size_mul_overflow`.
+  `tokenizer_index`: `merge_partial` (a merge whose result is no token disables the bound).
+- `tokenizer_gguf.c`: token type UNKNOWN is a special, marked control.
+- Tests: `test_tokenizer_types` (malformed UTF-8, every cap on SPM and BPE texts, 4 MiB with
+  cap 16 under 1 s, `<unk>`, WordPiece cap with `[UNK]`), `test_tokenizer_vocab` (malformed
+  strings with llama.cpp ids for SmolLM2, llama-bpe, gemma-4).
+- Measured (werk, one core): reviewer's fuzz vs llama.cpp, 0 diffs on 3,000 invalid-UTF-8
+  strings each for SmolLM2, llama-bpe, gemma-4, llama-spm, phi-3, bert-bge and on 3,000 valid
+  strings for 13 vocabs (llama-spm was 712). 8 MiB, cap 4096: 0.04 s, +8 MB for SPM, BPE and
+  gemma-4 (branch head 2.5-3.4 s, 450-740 MB; master 0.1-0.9 s); bert-bge 0.27 s (master 0.21 s).
+  100 KB encode speed unchanged within 3 % (SmolLM2 9.3 ms, Llama 3 5.5 ms, Llama 2 26.4 ms,
+  Gemma 4 17.6 ms), same ids.
+
 ### 2026-11-10 — Tokenizers match llama.cpp: SPM, WordPiece, Gemma 4, all test pre-tokenizers
 - New: `tokenizer/unicode.{h,c}` + generated `unicode_tables.inc` (`tools/gen_unicode_tables.py`;
   category flags, simple lowercase and NFD first code point, equal table by table to

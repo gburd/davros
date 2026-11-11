@@ -699,7 +699,7 @@ static int encode_bpe(const Tokenizer *t, Work *w, const char *text, size_t len,
         grow((void **)&w->ln, &w->ln_cap, len + 1, sizeof(size_t))) goto done;
     int nf = pretokenize((PretokType)t->pretok_type, text, len, w->st, w->ln, (int)(len + 1));
     if (nf < 0) goto done;
-    for (int f = 0; f < nf; f++) {
+    for (int f = 0; f < nf && !o->overflow; f++) {
         size_t n;
         if (put_pretoken(t, w, text + w->st[f], w->ln[f], &n)) goto done;
         if (n > 0 && bpe_word(t, w, n, o)) goto done;
@@ -719,15 +719,32 @@ static int wpm_chinese(uint32_t c) {
            (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x2F800 && c <= 0x2FA1F);
 }
 
+/* 1 if every character of s[0..n) is a token: then no greedy position in it
+ * can fail (a match of a well-formed vocab entry ends on a character
+ * boundary, so every position is one). */
+static int wpm_chars_are_tokens(const Tokenizer *t, const char *s, size_t n) {
+    for (size_t i = 0, l; i < n; i += l) {
+        l = tn_utf8_len((unsigned char)s[i]);
+        if (l > n - i || tn_token_lookup(t->tables, t, s + i, l) < 0) return 0;
+    }
+    return 1;
+}
+
 /* Greedy longest match of "▁" + word (w->buf[0..n)); [UNK] if any position fails. */
 static void wpm_word(const Tokenizer *t, Work *w, size_t n, Out *o) {
-    int start = o->n;
+    int start = o->n, overflow = o->overflow, checked = 0;
     for (size_t i = 0; i < n;) {
+        /* Out of room: the word still shrinks to [UNK] if a later position
+         * fails. If none can, the overflow is final: stop. */
+        if (o->overflow && !checked) {
+            checked = 1;
+            if (wpm_chars_are_tokens(t, w->buf + i, n - i)) return;
+        }
         size_t j = i + (size_t)t->max_token_len + 1 < n ? i + (size_t)t->max_token_len + 1 : n;
         int id = -1;
         for (; j > i; j--)
             if ((id = tn_token_lookup(t->tables, t, w->buf + i, j - i)) >= 0) break;
-        if (id < 0) { o->n = start; break; }   /* discard the word */
+        if (id < 0) { o->n = start; o->overflow = overflow; break; }   /* discard the word, overflow included */
         out_push(o, id);
         i = j;
     }
@@ -738,7 +755,7 @@ static int encode_wpm(const Tokenizer *t, Work *w, const char *text, size_t len,
     static const char SP[] = "\xE2\x96\x81";
     size_t n = 0;
     int in_word = 0;
-    for (size_t i = 0; i < len;) {
+    for (size_t i = 0; i < len && !o->overflow;) {
         size_t adv;
         uint32_t c = tn_utf8_decode(text + i, len - i, &adv);
         i += adv;
@@ -762,6 +779,45 @@ static int encode_wpm(const Tokenizer *t, Work *w, const char *text, size_t len,
     return 0;
 }
 
+/* 1 if the character s[0..n) of the BPE working text ends up in some
+ * token: it is one, or one of its bytes has a byte token (emit_symbol). */
+static int char_has_token(const Tokenizer *t, const char *s, size_t n) {
+    if (tn_token_lookup(t->tables, t, s, n) >= 0) return 1;
+    for (size_t i = 0; i < n; i++)
+        if (t->tables->byte_ids[(unsigned char)s[i]] >= 0) return 1;
+    return 0;
+}
+
+/* Count of input bytes that each end up in a token (llama.cpp drops a
+ * character with neither a token nor byte tokens: 0x04 in SmolLM2). A token
+ * covers at most max_token_len of them, so the fragment needs at least
+ * count / max_token_len tokens. Undercounting only weakens that bound, so
+ * WordPiece (drops whitespace, lowercases) and vocabularies with a merge
+ * whose result is no token count nothing. */
+static size_t kept_bytes(const Tokenizer *t, const char *text, size_t len) {
+    static const char SP[] = "\xE2\x96\x81", FFFD[] = "\xEF\xBF\xBD";
+    const struct TnTokTables *tb = t->tables;
+    if (t->vocab_type == TN_VOCAB_WPM || tb->merge_partial) return 0;
+    int spm = t->vocab_type == TN_VOCAB_SPM, bytelevel = !spm && t->byte_encode;
+    unsigned char keep[256];
+    for (int b = 0; b < 256; b++) {
+        char c = (char)b, m[2] = { (char)g_byte_unicode[b].u0, (char)g_byte_unicode[b].u1 };
+        if (bytelevel) keep[b] = (unsigned char)char_has_token(t, m, (size_t)g_byte_unicode[b].len);
+        else if (spm) keep[b] = tb->byte_ids[b] >= 0;   /* a symbol may span a malformed lead and this byte */
+        else keep[b] = tb->byte_ids[b] >= 0 || (b < 0x80 && tn_token_lookup(tb, t, &c, 1) >= 0);
+    }
+    if (spm) keep[' '] = keep[0xE2] | keep[0x96] | keep[0x81];   /* U+2581 */
+    else if (t->escape_whitespace) keep[' '] = (unsigned char)char_has_token(t, SP, 3);
+    if (!spm) {   /* BPE: a malformed byte becomes U+FFFD; C0, C1, F5-FF always are */
+        int fffd = keep[0xEF] | keep[0xBF] | keep[0xBD] | (!bytelevel && tn_token_lookup(tb, t, FFFD, 3) >= 0);
+        for (int b = 0x80; b < 0x100; b++)
+            keep[b] = (unsigned char)(fffd && (keep[b] || b == 0xC0 || b == 0xC1 || b >= 0xF5));
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < len; i++) k += keep[(unsigned char)text[i]];
+    return k;
+}
+
 /* One fragment of plain text; *prev_special tracks llama.cpp's
  * is_prev_special (SentencePiece adds its space prefix after a special). */
 static int encode_fragment(Tokenizer *t, Work *w, const char *text, size_t len, int *prev_special, Out *o) {
@@ -771,6 +827,14 @@ static int encode_fragment(Tokenizer *t, Work *w, const char *text, size_t len, 
         if (k < 0) return -1;
         o->n += k;
         return 0;
+    }
+    /* Refuse a fragment whose tokens cannot fit before encoding it:
+     * SentencePiece encodes the whole text as one fragment, and its work
+     * memory grows with the text, not with max_tokens. */
+    size_t room = (size_t)(o->max - o->n), mt = t->max_token_len > 0 ? (size_t)t->max_token_len : 1;
+    if (len / mt > room && kept_bytes(t, text, len) / mt > room) {
+        o->overflow = 1;
+        return -1;
     }
     switch (t->vocab_type) {
     case TN_VOCAB_SPM: rc = encode_spm(t, w, text, len, t->add_space_prefix && *prev_special, o); break;

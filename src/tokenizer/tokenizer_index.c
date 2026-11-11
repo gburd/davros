@@ -96,6 +96,7 @@ TernaryError tn_tables_build_merges(Tokenizer *t, const void *merges, uint64_t n
             tb->merge_key[h] = key;
             tb->merge_rank[h] = (int32_t)rank;
             tb->merge_result[h] = res;
+            if (res < 0) tb->merge_partial = 1;
         }
     }
     free(cat);

@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ── In-memory GGUF writer (v3, metadata only) ─────────────────────────── */
 
@@ -206,6 +207,10 @@ static void test_wpm(void) {
     int ids[256];
     int n = encode(&t, "Hello World!", ids);
     TEST_ASSERT(strcmp(decode(&t, ids, n), " hello world !") == 0, "WPM decode: U+2581 -> space");
+    /* "worldz" matches "▁wor" "ld" past a cap of 2, then fails at "z": the
+     * word becomes [UNK] and the result fits the cap */
+    TEST_ASSERT(tokenizer_encode(&t, "hello worldz", 12, ids, 2) == 2 && ids[0] == W_HELLO && ids[1] == W_UNK,
+                "WPM: a discarded word's overflow is discarded with it");
     tokenizer_free(&t);
 }
 
@@ -303,6 +308,61 @@ static void test_bpe_malformed_utf8(void) {
     tokenizer_free(&t);
 }
 
+/* ── max_tokens: -1 below the token count, exactly the tokens otherwise ── */
+
+static void check_caps(Tokenizer *t, const char *s, const char *what) {
+    int full[256], ids[256 + 8];
+    int n = encode(t, s, full), bad = 0;
+    for (int cap = 1; cap <= n + 1; cap++) {
+        for (int i = 0; i < 256 + 8; i++) ids[i] = -7;
+        int k = tokenizer_encode(t, s, strlen(s), ids, cap);
+        int clobber = ids[cap] != -7;
+        if (clobber || (cap < n ? k != -1 : (k != n || memcmp(ids, full, (size_t)n * sizeof(int)) != 0))) bad++;
+    }
+    TEST_ASSERT(n > 0 && bad == 0, what);
+}
+
+/* SentencePiece encodes the whole text as one fragment; running out of room
+ * used to be noticed only after encoding all of it (8 MiB: seconds and
+ * hundreds of MB). Text that needs more tokens than fit fails at once. */
+static void check_fails_early(Tokenizer *t, const char *unit, const char *what) {
+    size_t len = (size_t)4 << 20, ul = strlen(unit);
+    char *s = (char *)malloc(len + 1);
+    int ids[16];
+    TEST_ASSERT(s != NULL, "alloc 4 MiB");
+    if (!s) return;
+    for (size_t i = 0; i < len; i++) s[i] = unit[i % ul];
+    s[len] = '\0';
+    clock_t c0 = clock();
+    int k = tokenizer_encode(t, s, len, ids, 16);
+    double sec = (double)(clock() - c0) / CLOCKS_PER_SEC;
+    printf("    %s: 4 MiB, cap 16 -> %d in %.3f s CPU\n", what, k, sec);
+    TEST_ASSERT(k == -1 && sec < 1.0, what);
+    free(s);
+}
+
+static void test_max_tokens(void) {
+    Tokenizer t;
+    TEST_ASSERT(load_spm(&t, -1), "load SPM vocab");
+    check_caps(&t, "hello world x\xC3\xA9 hello</s>world \xF0\x9F\x9A\x80!", "SPM: every cap");
+    check_fails_early(&t, "hello world ", "SPM: a text that cannot fit fails at once");
+    tokenizer_free(&t);
+
+    const char *toks[] = { "<|endoftext|>", "h", "i", "\xC4\xA0", "hi", "\xC4\xA0hi", "!", "\xC3\xA2" };
+    int32_t ty[] = { 3, 1, 1, 1, 1, 1, 1, 1 };
+    const char *merges[] = { "h i", "\xC4\xA0 hi" };
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", "gpt2");
+    kv_str(&b, "tokenizer.ggml.pre", "gpt-2");
+    kv_strs(&b, "tokenizer.ggml.tokens", toks, 8);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, 8);
+    kv_strs(&b, "tokenizer.ggml.merges", merges, 2);
+    TEST_ASSERT(load(&t, &b), "load gpt2 vocab");
+    check_caps(&t, "hi hi! hi<|endoftext|>hi \xFF hi", "byte-level BPE: every cap");
+    check_fails_early(&t, "hi hi ", "byte-level BPE: a text that cannot fit fails at once");
+    tokenizer_free(&t);
+}
+
 int main(void) {
     printf("=== GGUF tokenizer types (synthetic vocabularies) ===\n");
     RUN_TEST(test_spm);
@@ -311,5 +371,6 @@ int main(void) {
     RUN_TEST(test_bpe_byte_level);
     RUN_TEST(test_unknown_pre_tokenizer);
     RUN_TEST(test_bpe_malformed_utf8);
+    RUN_TEST(test_max_tokens);
     TEST_SUMMARY();
 }
