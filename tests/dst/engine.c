@@ -45,6 +45,13 @@
 #include <string.h>
 
 #define N_LOOPS     3
+
+/* engine.c's decision sites: how many runs reached each, and took its
+ * pessimal branch. */
+static const char *const SITES[] = { "davros.engine.admit", "davros.engine.grant",
+                                     "davros.engine.deliver", "davros.engine.recover" };
+#define N_SITES 4
+static int g_site_reached[N_SITES], g_site_taken[N_SITES];
 #define MAX_REQ     24
 #define MS          (1000LL * 1000LL)
 
@@ -295,8 +302,11 @@ static RunResult run_one(uint64_t seed) {
     atomic_store(&g_stopping, 0);
     g_fp = seed;
 
-    /* The workload is drawn after activation, from the APP stream. */
+    /* The workload is drawn after activation, from the APP stream. Buggify:
+     * each of the engine's decision sites (engine.c decision_site) takes its
+     * pessimal branch in about half the runs (a seeded coin per site). */
     xtc_sim_activate(seed);
+    xtc_sim_buggify_enable(500);
     memset(&SH, 0, sizeof(SH));
     SH.capacity = 1 + (int)draw(3);                 /* units */
     SH.max_waiting = (int)draw(6);                  /* 0 = 429 when busy */
@@ -347,6 +357,14 @@ static RunResult run_one(uint64_t seed) {
     int rc = xtc_sim_exec_run(xtc_app_exec(g_app), seed, 20000000);
     xtc_app_destroy(g_app);
     g_app = NULL;
+    for (int i = 0; i < xtc_sim_buggify_reached_count(); i++) {
+        char name[64];
+        int on = 0;
+        if (xtc_sim_buggify_site(i, name, sizeof(name), &on) != XTC_OK) continue;
+        for (int k = 0; k < N_SITES; k++)
+            if (strcmp(name, SITES[k]) == 0) { g_site_reached[k]++; g_site_taken[k] += on != 0; }
+    }
+    xtc_sim_buggify_disable();
     xtc_sim_deactivate();
 
     /* ── Invariants ── */
@@ -355,7 +373,12 @@ static RunResult run_one(uint64_t seed) {
     for (int i = 0; i < g_n_req; i++) {
         Req *r = &g_req[i];
         int t = atomic_load(&r->terminals), f = atomic_load(&r->freed);
-        if (r->alive && t != 1) { snprintf(res.why, sizeof(res.why), "I1: r%d got %d answers", i, t); goto out; }
+        if (r->alive && t != 1) {
+            snprintf(res.why, sizeof(res.why), "I1: r%d got %d answers (script %d, queued %d started %d finishing %d, reqs_done %d/%d, kills %d)",
+                     i, t, r->script, r->job.queued, r->job.started, r->job.finishing,
+                     atomic_load(&g_reqs_done), g_n_req, atomic_load(&g_kills_hit));
+            goto out;
+        }
         if (r->alive && f != 0) { snprintf(res.why, sizeof(res.why), "I2: live r%d freed by the engine", i); goto out; }
         if (!r->alive && t == 0 && f + (r->delivered_unread > 0) != 1) {
             snprintf(res.why, sizeof(res.why), "I2: r%d left early: freed %d times, %d answers unread",
@@ -423,5 +446,7 @@ int main(int argc, char **argv) {
         last = a.fp;
     }
     printf("=== %d seeds passed (I1-I6 hold, replays identical), %d distinct schedules ===\n", n, distinct);
+    for (int k = 0; k < N_SITES; k++)
+        printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);
     return 0;
 }

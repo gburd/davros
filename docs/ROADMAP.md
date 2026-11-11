@@ -101,11 +101,15 @@ corpus test next to it). Item 5 not started.
    per admitted job, units back to 0, FIFO grants, no double free, deadlines honoured),
    planted bugs each caught within 200 seeds, `make check-dst`. Lands before the Stage 3
    scheduler rewrite (paged KV, preemption) it protects. (M)
-6. Injection points at the engine's decision sites (`engine.admit`, `engine.deliver`,
-   `engine.restart.quiesce`, `device.before_run`) for race tests without sleeps. (S)
-7. `GET /debug/procs` (loopback + API key): live procs, park reasons, mailbox depths, engine
-   stats; crash dump on abort. Then `--trace-requests`: one request's path through the procs.
-   (S each; the trace needs libxtc items U3–U5 below)
+6. (**done 2026-11-11**) Injection points at the engine's decision sites
+   (`davros.engine.admit`, `.grant`, `.deliver`, `.recover`), each also an `xtc_sim` buggify
+   site the simulation turns on in about half its runs; with them on it found two liveness
+   bugs (a refused device submit was retried only on the next message; an undelivered-job
+   count could be stale after a restart). `device.before_run` is still open. (S)
+7. (**done 2026-11-11**, `--debug-endpoints`) `GET /debug/procs`, `/debug/loops`,
+   `/debug/tail` (dial9 trace), `/debug/dump`. Open: crash dump on abort (needs libxtc to
+   combine its crash handler with the fault guard, `/tmp/libxtc-reports/02`), names for
+   request procs (`/tmp/libxtc-reports/03`), `--trace-requests` (U3–U5).
 
 ### Stage 3 — Serving features (survey §8, scope §6)
 

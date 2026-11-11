@@ -15,6 +15,7 @@
 #include <xtc_app.h>
 #include <xtc_dump.h>
 #include <xtc_inject.h>
+#include <xtc_sim.h>
 
 #include <unistd.h>
 
@@ -37,6 +38,25 @@
 #define DST_BUG_RESTART_DROPS_RUN  3   /* a restart forgets to answer running jobs */
 #define DST_BUG_UNITS_LEAK         4   /* finishing a job does not return its units */
 
+/* Decision sites (ROADMAP Stage 2.6, 2026-11-11). Each is an xtc_inject
+ * point (tests attach a callback: a fault, a delay, a kill of this proc) and
+ * an xtc_sim buggify site: under the deterministic simulation, a seeded
+ * coin per run takes the pessimal branch, which is always legal here:
+ *   davros.engine.admit    a request that could start now is queued instead
+ *   davros.engine.grant    the queue is not granted on this pass (the next
+ *                          message or deadline grants it)
+ *   davros.engine.deliver  a finished job's hand-back is treated as a full
+ *                          mailbox and retried
+ *   davros.engine.recover  a restart waits one more device-idle poll
+ * A buggify decision holds for the whole run, so a site takes the pessimal
+ * branch on every other reach (the engine must still make progress).
+ * Outside simulation xtc_sim_buggify is 0 and the points cost one atomic
+ * load each. */
+static int decision_site(const char *name, unsigned *flip) {
+    XTC_INJECTION_POINT(name);
+    return XTC_SIM_BUGGIFY(name) && ((*flip)++ & 1u) == 0;
+}
+
 /* An unsent backlog above this cancels the job: the client is not reading. */
 #define ENGINE_SLOW_CLIENT_BYTES (1u << 20)
 
@@ -55,6 +75,9 @@ typedef struct EngineState {
     int           device_busy;
     int64_t       device_since;    /* xtc_clock_mono at submit (hang watchdog) */
     int           hang_reported;
+    unsigned      bug_flip[4];     /* decision_site alternation (simulation only) */
+    int           grant_skipped;   /* a decision site deferred grant(): retry at once */
+    int           submit_failed;   /* the device refused work (busy, or a full queue): retry */
     uint64_t      device_tag;
     int           core_jobs;       /* batched jobs handed to the core, not done */
     EngineJob    *core_pending;    /* granted batched jobs not yet added to the core */
@@ -188,6 +211,7 @@ static void free_job(EngineJob *job) {
  * Returns 1 when the job left the engine. */
 static int deliver(Engine *e, EngineJob *job) {
     if (job->orphaned) { list_remove(e, job); free_job(job); return 1; }
+    if (decision_site("davros.engine.deliver", &e->bug_flip[0])) return 0;   /* as if its mailbox were full */
     int rc = flush_pieces(job->requester, &job->ex_out, &job->ex_len);
     if (rc == XTC_OK) {
         list_remove(e, job);
@@ -258,6 +282,11 @@ static void start_job(Engine *e, EngineJob *job) {
 /* Grants units from the head of the queue, in order, while they fit. */
 static void grant(Engine *e) {
     if (e->recovering) return;          /* the device still runs the old engine's work */
+    if (e->q_head && decision_site("davros.engine.grant", &e->bug_flip[1])) {
+        e->grant_skipped = 1;           /* the main loop grants on its next pass */
+        return;
+    }
+    e->grant_skipped = 0;
     int changed = 0;
     while (e->q_head && e->in_use + e->q_head->units <= e->sh->capacity) {
         EngineJob *job = e->q_head;
@@ -298,6 +327,7 @@ static void device_run_core(void *arg) {
 
 /* Starts the next device job when the device is idle. */
 static void kick_device(Engine *e) {
+    e->submit_failed = 0;
     if (e->device_busy) return;
     EngineShared *sh = e->sh;
     xtc_pid_t self = xtc_self();
@@ -307,6 +337,8 @@ static void kick_device(Engine *e) {
             e->running_exclusive = job;
             e->device_busy = 1;
             e->device_since = xtc_clock_mono();
+        } else {
+            e->submit_failed = 1;   /* retried by the main loop's timeout */
         }
         return;
     }
@@ -336,6 +368,8 @@ static void kick_device(Engine *e) {
     if (dev_submit(sh, device_run_core, sh->core, self, ++e->device_tag) == 0) {
         e->device_busy = 1;
         e->device_since = xtc_clock_mono();
+    } else {
+        e->submit_failed = 1;
     }
 }
 
@@ -422,7 +456,12 @@ static void on_admit(Engine *e, EngineJob *job) {
     uint64_t ref;
     (void)xtc_monitor(job->requester, &ref);   /* DOWN: the request proc died */
 
-    if (!e->recovering && !e->q_head && e->in_use + job->units <= sh->capacity) {
+    int fits = !e->recovering && !e->q_head && e->in_use + job->units <= sh->capacity;
+    /* A request that could start may be queued instead (it has room in the
+     * queue); the grant after this message starts it. */
+    int queue_it = fits && sh->max_waiting > e->n_waiting &&
+                   decision_site("davros.engine.admit", &e->bug_flip[2]);
+    if (fits && !queue_it) {
         start_job(e, job);
         return;
     }
@@ -435,6 +474,7 @@ static void on_admit(Engine *e, EngineJob *job) {
     job->deadline_ns = sh->queue_timeout_s > 0
                        ? xtc_clock_mono() + (int64_t)sh->queue_timeout_s * 1000000000LL : 0;
     queue_push(e, job);
+    if (queue_it) e->grant_skipped = 1;   /* grant it on the next pass */
     report_positions(e);
 }
 
@@ -601,18 +641,25 @@ static void begin_recovery(Engine *e) {
     atomic_fetch_add(&sh->restarts, 1);
     dev_set_owner(sh, xtc_self());
     int running = 0, queued = 0;
+    /* Recount undelivered jobs from the table: a kill between hand_back's
+     * finishing = 1 and its counter update left the count one short, and
+     * retry_deliveries stops at the count, so that job was never delivered
+     * (2026-11-11, found by tests/dst with the davros.engine.deliver and
+     * grant buggify sites on). */
+    e->n_undelivered = 0;
     for (EngineJob *j = e->jobs; j; j = j->next) {
         uint64_t ref;
         (void)xtc_monitor(j->requester, &ref);   /* the old engine's monitors died with it */
         if (j->started && !j->finishing) { atomic_store(&j->cancel, 1); running++; }
         if (j->queued) queued++;
+        if (j->finishing) e->n_undelivered++;
     }
     fprintf(stderr, "[engine] restarted (incarnation %d): %d running request%s failed, "
             "%d queued kept\n", e->incarnation, running, running == 1 ? "" : "s", queued);
     e->recovering = 1;
     e->device_busy = 1;            /* nothing new goes to the device until it is idle */
     if (!e->device_since) e->device_since = xtc_clock_mono();
-    if (dev_idle(sh)) finish_recovery(e);
+    if (dev_idle(sh) && !decision_site("davros.engine.recover", &e->bug_flip[3])) finish_recovery(e);
 }
 
 /* The device is idle: nothing runs on the shared state any more. */
@@ -711,6 +758,7 @@ void engine_main(void *arg) {
         drain_inbox(e);
         if (e->shutdown && !e->jobs && !e->device_busy && !atomic_load(&sh->inbox)) break;
         retry_deliveries(e);
+        if (e->grant_skipped) { grant(e); report_positions(e); }
         kick_device(e);
         publish(e);
         int64_t d = next_deadline(e), timeout = -1;
@@ -720,6 +768,11 @@ void engine_main(void *arg) {
         }
         if (e->n_undelivered > 0 && (timeout < 0 || timeout > 2000000LL))
             timeout = 2000000LL;              /* a request's mailbox was full: retry soon */
+        if (e->grant_skipped && (timeout < 0 || timeout > 1000000LL)) timeout = 1000000LL;
+        /* 2026-11-11 (tests/dst, libxtc's proc.mbox.spurious_full buggify): a
+         * refused submit was retried only when the next message arrived, so a
+         * granted job with nothing else in flight waited forever. */
+        if (e->submit_failed && (timeout < 0 || timeout > 1000000LL)) timeout = 1000000LL;
         /* Recovering: the device's DONE may have gone to the dead engine just
          * before set_owner, so also poll for idle. */
         if (e->recovering && (timeout < 0 || timeout > 5000000LL)) timeout = 5000000LL;

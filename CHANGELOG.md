@@ -61,6 +61,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- Fix a request that could wait forever: when the device refused a job (a full queue under load), the scheduler retried only when its next message arrived, so with nothing else in flight the granted request never ran. It now retries within 1 ms. Found by the deterministic simulation with libxtc's buggify turned on.
 - Fix `--parallel` servers forgetting cached prompts: a request went to the free slot whose cache shared the most tokens with it, so prompts sharing only a short head (the chat template, "Request ") all used one slot, each overwrote the previous prefix, and repeating a 516-token prompt reused 2 tokens (2.6 s) instead of 515 (0.15 s). A request now keeps a slot whose cache it shares at least half of, else takes an empty slot, else the least recently used one.
 - Fix chat messages whose `content` is a list of parts: only the last text part reached the model; all text parts are now sent, joined with a newline (as vLLM does).
 - Fix prompt tokenization for SentencePiece models (Llama 2, Mistral, Phi-3, Gemma 1–3 and other `tokenizer.ggml.model = "llama"` GGUFs): text was split into the wrong tokens (1 of llama.cpp's 46 test strings matched), so these models got prompts they were not trained on. Ids now match llama.cpp on all 46.
