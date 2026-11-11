@@ -74,6 +74,28 @@ percentiles are per request (TTFT, time per output token).
   `Connection: close` and is not exposed to that race. With aiohttp's default connection pool
   (a first run, discarded) llama-server lost 15–25% at concurrency 4 and above.
 
+## Rerun after the first fixes (davros `c26eb67`)
+
+Same host, same settings and client, davros only (llama.cpp numbers above are unchanged code),
+after chunked prefill (`6f40f70`) and the Q8_0 zero-copy loader (merge `c26eb67`). Data:
+[`after-c26eb67/`](../../benchmark_results/serve_2026-11-10/after-c26eb67/).
+
+| model | scenario | concurrency | output tok/s before → after | TTFT p50 before → after | TPOT p50 before → after | llama.cpp tok/s |
+|---|---|---|---|---|---|---|
+| 135M | B1 | 1 | 83.4 → 175.9 | 1915 → 245 ms | 6.3 → 4.8 ms | 288.3 |
+| 135M | B2 | 1 | 129.1 → 157.7 | 272 → 243 ms | 5.8 → 4.6 ms | 268.7 |
+| 135M | B2 | 4 | 173.5 → 198.3 | 431 → 389 ms | 19.9 → 17.3 ms | 592.4 |
+| 135M | B2 | 16 | 200.7 → 215.3 | 716 → 666 ms | 73.5 → 68.7 ms | 515.1 |
+| 1.7B | B1 | 1 | 10.0 → 40.6 | 17889 → 1746 ms | 39.3 → 18.6 ms | 62.6 |
+| 1.7B | B2 | 1 | 15.3 → 29.8 | 3143 → 1737 ms | 41.2 → 20.2 ms | 57.1 |
+| 1.7B | B2 | 4 | 25.0 → 42.6 | 4835 → 2752 ms | 123.9 → 73.5 ms | 122.3 |
+| 1.7B | B2 | 16 | 28.3 → 45.8 | 7693 → 4590 ms | 496.2 → 306.5 ms | 160.4 |
+
+Single-stream on 1.7B moved from 6.3x to 1.5x behind llama.cpp, and its TTFT from 46x to 4.5x.
+Batched serving improved less (1.6–1.7x on 1.7B) and is now the largest gap: 3.5x at
+concurrency 16. That is the batched GEMM work (ROADMAP 3.2), which also covers prefill (TTFT
+still 4.5x).
+
 ## Caveats
 
 - One host, one model family, one quantization; no vLLM CPU baseline yet (it loads HF
