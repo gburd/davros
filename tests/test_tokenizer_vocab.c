@@ -46,6 +46,42 @@ static const VocabCase CASES[] = {
     { "refact",         46, 46 },
     { "starcoder",      46, 46 },
 };
+/* Malformed UTF-8 and the ids llama.cpp@7d7f028 gives for it (llama_tokenize,
+ * no BOS): each malformed byte is U+FFFD before the byte-level map. "smollm"
+ * is SmolLM2-135M-Instruct (f16 and Q8_0 give the same ids). */
+static const struct { const char *vocab; const char *text; int n; int ids[6]; } MALFORMED[] = {
+    { "smollm", "\xFF", 1, { 24211 } },
+    { "smollm", "a\xC0" "b", 3, { 81, 24211, 82 } },
+    { "smollm", "\xE2\x96", 2, { 24211, 24211 } },
+    { "smollm", "Hello \xF0\x9F world", 5, { 19556, 216, 24211, 24211, 905 } },
+    { "smollm", "caf\xC3", 3, { 83, 1939, 24211 } },
+    { "smollm", " \xFE\xFF!", 4, { 216, 24211, 24211, 17 } },
+    { "smollm", "\xED\xA0\x80", 3, { 184, 250, 218 } },   /* surrogate: decoded, not replaced */
+    { "llama-bpe", "\xFF", 1, { 5809 } },
+    { "llama-bpe", "Hello \xF0\x9F world", 4, { 9906, 220, 10178, 1917 } },
+    { "llama-bpe", "\x80\x80 x", 2, { 10178, 865 } },
+    { "gemma-4", "\xFF", 1, { 238479 } },
+    { "gemma-4", "a\xC0" "b", 3, { 236746, 238479, 236763 } },
+    { "gemma-4", "Hello \xF0\x9F world", 4, { 9259, 236743, 38914, 1902 } },
+};
+
+static void print_ids(const char *label, const int *ids, int n);
+
+static void run_malformed(Tokenizer *t, const char *vocab) {
+    int got[16], total = 0, ok = 0;
+    for (size_t i = 0; i < sizeof(MALFORMED) / sizeof(MALFORMED[0]); i++) {
+        if (strcmp(MALFORMED[i].vocab, vocab) != 0) continue;
+        int n = tokenizer_encode(t, MALFORMED[i].text, strlen(MALFORMED[i].text), got, 16);
+        int same = n == MALFORMED[i].n && memcmp(got, MALFORMED[i].ids, (size_t)n * sizeof(int)) == 0;
+        total++;
+        ok += same;
+        if (!same) { printf("    [%s] malformed #%zu\n", vocab, i); print_ids("want", MALFORMED[i].ids, MALFORMED[i].n); print_ids("got ", got, n); }
+    }
+    if (total == 0) return;
+    printf("  %-15s malformed UTF-8 %d/%d\n", vocab, ok, total);
+    TEST_ASSERT(ok == total, "malformed UTF-8 ids as llama.cpp");
+}
+
 /* Vocab files llama.cpp ships without .inp/.out: only loading is checked. */
 static const char *const LOAD_ONLY[] = { "aquila", "baichuan", "gpt-neox", "nomic-bert-moe" };
 
@@ -179,6 +215,7 @@ static void run_case(const char *dir, const VocabCase *vc) {
         ip = e + seplen;
     }
     printf("  %-15s encode %2d/%-2d  decode %2d/%-2d\n", vc->name, enc_ok, total, dec_ok, total);
+    run_malformed(&t, vc->name);
     TEST_ASSERT(enc_ok >= vc->min_encode, vc->name);
     TEST_ASSERT(dec_ok >= vc->min_decode, vc->name);
     free(inp);
@@ -186,11 +223,34 @@ static void run_case(const char *dir, const VocabCase *vc) {
     tokenizer_free(&t);
 }
 
+/* SmolLM2 (byte-level BPE): DAVROS_TEST_MODEL or the repo's models/ links. */
+static void run_smollm(void) {
+    const char *cands[] = { getenv("DAVROS_TEST_MODEL"), "models/smollm2-q8_0.gguf", "models/smollm2.gguf" };
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        if (!cands[i] || !cands[i][0]) continue;
+        size_t n = 0;
+        char *buf = slurp(cands[i], 64, &n);
+        if (!buf) continue;
+        Tokenizer t;
+        memset(&g_hdr, 0, sizeof(g_hdr));
+        memset(&t, 0, sizeof(t));
+        int ok = gguf_read_header(&g_hdr, buf, n + 64) == TN_OK && tokenizer_load_from_gguf(&t, &g_hdr) == TN_OK;
+        gguf_header_free(&g_hdr);
+        free(buf);
+        if (ok && t.vocab_size == 49152) run_malformed(&t, "smollm");
+        else printf("  (%s is not SmolLM2) malformed UTF-8 check skipped\n", cands[i]);
+        if (ok) tokenizer_free(&t);
+        return;
+    }
+    printf("  (no SmolLM2 GGUF; set DAVROS_TEST_MODEL) malformed UTF-8 check skipped\n");
+}
+
 int main(void) {
+    run_smollm();
     const char *dir = getenv("DAVROS_VOCAB_DIR");
     if (!dir || !dir[0]) {
         printf("  (DAVROS_VOCAB_DIR not set: point it at llama.cpp/models) skipped\n");
-        return 0;
+        TEST_SUMMARY();
     }
     printf("llama.cpp vocab tests from %s\n", dir);
     for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) run_case(dir, &CASES[i]);

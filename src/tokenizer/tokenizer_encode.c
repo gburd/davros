@@ -658,6 +658,31 @@ static int bpe_word(const Tokenizer *t, Work *w, size_t n, Out *o) {
     return 0;
 }
 
+/* One pre-token into w->buf as llama.cpp's unicode_regex_split returns it:
+ * its code points re-encoded (a malformed byte becomes U+FFFD), then for
+ * byte-level BPE each byte through the GPT-2 table. */
+static int put_pretoken(const Tokenizer *t, Work *w, const char *p, size_t len, size_t *n) {
+    size_t k = 0;
+    for (size_t i = 0; i < len;) {
+        /* at most 6 bytes per character: U+FFFD's 3 bytes, each mapped to 2 */
+        if (grow((void **)&w->buf, &w->buf_cap, k + 7, 1)) return -1;
+        char u[4];
+        size_t adv = 1;
+        int ul = 1;
+        u[0] = p[i];
+        if ((unsigned char)p[i] >= 0x80) ul = tn_utf8_encode(tn_utf8_decode(p + i, len - i, &adv), u);
+        i += adv;
+        for (int j = 0; j < ul; j++) {
+            unsigned char c = (unsigned char)u[j];
+            if (!t->byte_encode) { w->buf[k++] = (char)c; continue; }
+            w->buf[k++] = (char)g_byte_unicode[c].u0;
+            if (g_byte_unicode[c].len == 2) w->buf[k++] = (char)g_byte_unicode[c].u1;
+        }
+    }
+    *n = k;
+    return 0;
+}
+
 static int encode_bpe(const Tokenizer *t, Work *w, const char *text, size_t len, Out *o) {
     char *esc = NULL;
     if (t->escape_whitespace) {   /* gemma4: escape first, split the escaped text */
@@ -675,18 +700,8 @@ static int encode_bpe(const Tokenizer *t, Work *w, const char *text, size_t len,
     int nf = pretokenize((PretokType)t->pretok_type, text, len, w->st, w->ln, (int)(len + 1));
     if (nf < 0) goto done;
     for (int f = 0; f < nf; f++) {
-        const char *p = text + w->st[f];
-        size_t n = 0;
-        if (t->byte_encode) {
-            for (size_t i = 0; i < w->ln[f]; i++) {
-                unsigned char c = (unsigned char)p[i];
-                char m[4] = { (char)g_byte_unicode[c].u0, (char)g_byte_unicode[c].u1,
-                              (char)g_byte_unicode[c].u2, (char)g_byte_unicode[c].u3 };
-                if (buf_put(w, &n, m, (size_t)g_byte_unicode[c].len)) goto done;
-            }
-        } else if (buf_put(w, &n, p, w->ln[f])) {
-            goto done;
-        }
+        size_t n;
+        if (put_pretoken(t, w, text + w->st[f], w->ln[f], &n)) goto done;
         if (n > 0 && bpe_word(t, w, n, o)) goto done;
     }
     rc = 0;

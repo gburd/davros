@@ -278,6 +278,31 @@ static void test_unknown_pre_tokenizer(void) {
     tokenizer_free(&t);
 }
 
+/* ── Malformed UTF-8 (byte-level BPE) ──────────────────────────────────
+ * llama.cpp decodes each pre-token to code points first, so every malformed
+ * byte becomes U+FFFD (EF BF BD, byte-mapped "ï¿½") before the GPT-2 byte
+ * map. 2026-11-10: the raw byte went through the map (0xFF -> "ÿ"). */
+
+static void test_bpe_malformed_utf8(void) {
+    enum { M_A, M_B, M_I, M_Q, M_H, M_IQ, M_FFFD, M_Y };
+    const char *toks[] = { "a", "b", "\xC3\xAF", "\xC2\xBF", "\xC2\xBD", "\xC3\xAF\xC2\xBF",
+                           "\xC3\xAF\xC2\xBF\xC2\xBD", "\xC3\xBF" };
+    const char *merges[] = { "\xC3\xAF \xC2\xBF", "\xC3\xAF\xC2\xBF \xC2\xBD" };
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", "gpt2");
+    kv_str(&b, "tokenizer.ggml.pre", "gpt-2");
+    kv_strs(&b, "tokenizer.ggml.tokens", toks, 8);
+    kv_strs(&b, "tokenizer.ggml.merges", merges, 2);
+    Tokenizer t;
+    TEST_ASSERT(load(&t, &b), "load byte-level vocab with U+FFFD");
+    EXPECT_IDS(&t, "\xFF", M_FFFD);                 /* not "ÿ" */
+    EXPECT_IDS(&t, "a\xFF" "b", M_A, M_FFFD, M_B);
+    EXPECT_IDS(&t, "a\xC3", M_A, M_FFFD);           /* truncated sequence */
+    EXPECT_IDS(&t, "\xE2\x96", M_FFFD, M_FFFD);     /* one U+FFFD per bad byte */
+    EXPECT_IDS(&t, "\xC0\xAF" "a", M_FFFD, M_FFFD, M_A);   /* overlong */
+    tokenizer_free(&t);
+}
+
 int main(void) {
     printf("=== GGUF tokenizer types (synthetic vocabularies) ===\n");
     RUN_TEST(test_spm);
@@ -285,5 +310,6 @@ int main(void) {
     RUN_TEST(test_bpe_gemma4);
     RUN_TEST(test_bpe_byte_level);
     RUN_TEST(test_unknown_pre_tokenizer);
+    RUN_TEST(test_bpe_malformed_utf8);
     TEST_SUMMARY();
 }

@@ -45,6 +45,7 @@ section becomes the version's entry and is published as its release notes. Writi
 - Fix prompt tokenization for SentencePiece models (Llama 2, Mistral, Phi-3, Gemma 1–3 and other `tokenizer.ggml.model = "llama"` GGUFs): text was split into the wrong tokens (1 of llama.cpp's 46 test strings matched), so these models got prompts they were not trained on. Ids now match llama.cpp on all 46.
 - Fix tokenization for BERT-style WordPiece vocabularies (`bert`) and Gemma 4 (`gemma4`), and for the `command-r`, `deepseek-llm`, `deepseek-coder`, `starcoder`, `refact`, `falcon` and `qwen35` pre-tokenizers; ids match llama.cpp on all of its test strings for these vocabularies.
 - Fix decoded text of SentencePiece-style models showing `▁` instead of spaces.
+- Fix prompts with invalid UTF-8 for byte-level BPE models (SmolLM2, Llama 3, Qwen, Gemma 4): each invalid byte now becomes the `�` token as in llama.cpp. Before, some bytes (`0xFF`, `0xC0`, ...) were dropped without a token and others got a different token.
 - Fix `<unk>` in a prompt not becoming the unknown token for SentencePiece models (Llama 2, Mistral, Phi-3), as llama.cpp does; in chat messages it stays plain text, like other control tokens.
 - Fix `--simd scalar` / `TN_FORCE_BACKEND=scalar` being ignored on ARM CPUs with dotprod (Apple Silicon, Graviton 2+); the dotprod kernel was used anyway.
 - Fix AVX2/AVX-512 kernels being selected when the CPU has them but the OS has not enabled their register state (XGETBV check); such hosts now fall back to a supported tier instead of crashing with SIGILL.
