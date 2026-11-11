@@ -62,6 +62,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- Close client connections whose peer vanished without closing (no FIN, no ACKs): accepted sockets get TCP keepalive and `TCP_USER_TIMEOUT` set to `--client-timeout`, so a reply stuck in the kernel send buffer no longer holds a connection slot until the OS gives up (minutes).
 - When the server's blocking pool is full (65 536 queued calls) or has no thread, `/tokenize`, `/detokenize`, watermark detection, saving a default, the update check, large request bodies and `--static-dir` files get `503 Server busy; retry the request` instead of running on the event loop.
 - Fix a request that could wait forever: when the device refused a job (a full queue under load), the scheduler retried only when its next message arrived, so with nothing else in flight the granted request never ran. It now retries within 1 ms. Found by the deterministic simulation with libxtc's buggify turned on.
 - Fix `--parallel` servers forgetting cached prompts: a request went to the free slot whose cache shared the most tokens with it, so prompts sharing only a short head (the chat template, "Request ") all used one slot, each overwrote the previous prefix, and repeating a 516-token prompt reused 2 tokens (2.6 s) instead of 515 (0.15 s). A request now keeps a slot whose cache it shares at least half of, else takes an empty slot, else the least recently used one.

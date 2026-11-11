@@ -1586,6 +1586,18 @@ static void listener_main(void *arg) {
             (void)xtc_proc_sleep(10LL * 1000 * 1000);
             continue;
         }
+        /* A peer that vanishes (no FIN, no ACKs) while a reply is in the
+         * kernel's send buffer: TCP_USER_TIMEOUT drops it after
+         * --client-timeout, as conn_io's deadlines do for reads and writes
+         * that block. Keepalive finds one that went away while idle. */
+        xtc_tcp_opts_t co = XTC_TCP_OPTS_DEFAULT;
+        co.reuseaddr = 0;
+        co.keepalive = 1;
+        co.keepidle_s = ctx->server_config.client_timeout_s > 0 ? ctx->server_config.client_timeout_s : 30;
+        co.keepintvl_s = 5;
+        co.keepcnt = 3;
+        co.user_timeout_ms = (ctx->server_config.client_timeout_s > 0 ? ctx->server_config.client_timeout_s : 30) * 1000;
+        (void)xtc_net_apply_tcp_opts(fd, &co);
         ConnArgs *ca = (ConnArgs *)malloc(sizeof(*ca));
         xtc_pid_t pid;
         uint64_t ref;
