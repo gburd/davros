@@ -211,7 +211,8 @@ Prometheus, `xtc_hist` has no sum or buckets; 05 child spec lacks watermark and 
 no root-supervisor accessor; 06 simulation API not installed, `__xtc_sim_rng`, no foreign-
 thread completion seam (U7); 07 `xtc_proc_wait_fd` cannot ignore mail; 08 no wait-for-name,
 no blocking send from threads, no mailbox-room notification; 09 `xtc_log` reads unwritten
-slots; 10 no `xtc_demonitor`.
+slots; 10 no `xtc_demonitor`; 11 the PSI memory-pressure listener cannot start without root.
+An index is in `/tmp/libxtc-reports/README.md`.
 
 libxtc facilities planned for later stages (catalogue in
 `/scratch/davros/libxtc-review/catalog.md`): `xtc_rcu` for model and LoRA hot-swap (readers
