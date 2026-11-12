@@ -15,6 +15,7 @@
 #include "test_harness.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ================================================================
@@ -188,6 +189,65 @@ static void test_top_p_full_distribution(void) {
               "top_p=1.0 explores most of uniform distribution");
 }
 
+/* 2026-11-11: sample_top_p sorts only a prefix that holds the nucleus. It
+ * must pick exactly the token a full sort would: a reference that sorts
+ * every candidate (same filter, normalisation, order and rng draw) is run
+ * on peaked, flat and tied distributions of many sizes. */
+typedef struct { float p; int i; } RefPI;
+static int ref_cmp(const void *a, const void *b) {
+  float x = ((const RefPI *)a)->p, y = ((const RefPI *)b)->p;
+  if (x > y) return -1;
+  if (x < y) return 1;
+  int i = ((const RefPI *)a)->i, j = ((const RefPI *)b)->i;
+  return (i > j) - (i < j);
+}
+static int ref_top_p(const float *l, int V, float top_p, unsigned long long *rng) {
+  static RefPI c[70000];
+  float mx = l[0];
+  for (int i = 1; i < V; i++) if (l[i] > mx) mx = l[i];
+  int n = 0; float sum = 0.0f;
+  for (int i = 0; i < V; i++)
+    if (l[i] >= mx - 20.0f) { c[n].p = expf(l[i] - mx); c[n].i = i; sum += c[n].p; n++; }
+  float inv = 1.0f / sum;
+  for (int i = 0; i < n; i++) c[i].p *= inv;
+  qsort(c, n, sizeof(RefPI), ref_cmp);
+  float cum = 0.0f; int cut = n;
+  for (int i = 0; i < n; i++) { cum += c[i].p; if (cum >= top_p) { cut = i + 1; break; } }
+  float ts = 0.0f;
+  for (int i = 0; i < cut; i++) ts += c[i].p;
+  float r = rng_float(rng) * ts, cdf = 0.0f;
+  for (int i = 0; i < cut; i++) { cdf += c[i].p; if (r < cdf) return c[i].i; }
+  return c[0].i;
+}
+
+static void test_top_p_matches_full_sort(void) {
+  static float base[70000], a[70000];
+  unsigned long long g;
+  rng_seed(&g, 2026);
+  int bad = 0, trials = 0;
+  for (int t = 0; t < 600; t++) {
+    int kind = t % 5;
+    int V = 2 + (int)(rng_float(&g) * (kind < 2 ? 400.0f : 60000.0f));
+    float spread = kind == 0 ? 0.01f : kind == 1 ? 1.0f : kind == 2 ? 3.0f : kind == 3 ? 8.0f : 25.0f;
+    for (int i = 0; i < V; i++) base[i] = spread * (2.0f * rng_float(&g) - 1.0f);
+    if (kind >= 3)
+      for (int k = 0; k < 1 + (int)(rng_float(&g) * 20.0f); k++)
+        base[(int)(rng_float(&g) * (float)V)] += 15.0f * rng_float(&g);
+    if (t % 7 == 0) for (int i = 1; i < V; i += 2) base[i] = base[i - 1];   /* ties */
+    float tp = t % 11 == 0 ? 0.999f : t % 13 == 0 ? 0.05f : 0.5f + 0.49f * rng_float(&g);
+    for (int rep = 0; rep < 2; rep++) {
+      unsigned long long r1, r2;
+      rng_seed(&r1, (unsigned long long)(t * 3 + rep)); r2 = r1;
+      memcpy(a, base, (size_t)V * sizeof(float));
+      int want = ref_top_p(base, V, tp, &r1), got = sample_top_p(a, V, tp, &r2);
+      trials++;
+      if (want != got) bad++;
+    }
+  }
+  TEST_ASSERT(trials == 1200, "1200 top-p draws");
+  TEST_ASSERT_EQ(bad, 0, "sample_top_p picks the token a full sort picks");
+}
+
 /* ================================================================
  * TEST: Top-k Sampling (Phase 7.4)
  * ================================================================ */
@@ -265,6 +325,7 @@ int main(void) {
 
   RUN_TEST(test_top_p_deterministic_peak);
   RUN_TEST(test_top_p_full_distribution);
+  RUN_TEST(test_top_p_matches_full_sort);
 
   RUN_TEST(test_top_k_deterministic);
   RUN_TEST(test_top_k_range);

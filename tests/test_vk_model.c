@@ -68,7 +68,7 @@ int main(void) {
         loaded_model_free(&M); threadpool_destroy(tp); vk_close(vk);
         TEST_SUMMARY();
     }
-    int max_seq = 128, V = M.config.vocab_size;
+    int max_seq = 320, V = M.config.vocab_size;
     VkModel *gm = vk_model_create(vk, &M.config, &M.weights, 2, max_seq, 32, err, sizeof(err));
     TEST_ASSERT(gm != NULL, "upload the model");
     if (!gm) {
@@ -144,6 +144,27 @@ int main(void) {
                vk_has_coopmat(vk) ? "cooperative matrices, f16 inputs" : "f32", e24);
         TEST_ASSERT(e24 < bound && argmax(gl + (size_t)23 * V, V) == argmax(M.state->logits, V),
                     "24-row step (tiled matmul) matches the CPU");
+    }
+
+    /* 5. A long context: slot 0 continues from position 24 to 299 in
+     * 32-row steps (attention over three 128-position tiles); its last
+     * logits against the CPU fed the same tokens one at a time. */
+    if (same) {
+        int tk[32], ps[32], s0[32];
+        unsigned char wt[32];
+        const float *cl5 = NULL;
+        for (int p0 = 24; p0 < 300; p0 += 32) {
+            int n = 300 - p0 < 32 ? 300 - p0 : 32;
+            for (int i = 0; i < n; i++) {
+                tk[i] = 100 + (p0 + i) % 500; ps[i] = p0 + i; s0[i] = 0; wt[i] = i == n - 1;
+                cl5 = transformer_forward(tk[i], p0 + i, &M.config, &M.weights, M.state, &M.moe_config, tp);
+            }
+            TEST_ASSERT(vk_model_forward(gm, tk, ps, s0, wt, n, gl) == 0, "gpu long-context step");
+        }
+        double e5 = rel_l2(gl, cl5, V);
+        printf("  position 299 (three attention tiles): relative L2 %.2e vs the CPU\n", e5);
+        TEST_ASSERT(e5 < (vk_has_coopmat(vk) ? 1e-2 : 1e-3) && argmax(gl, V) == argmax(cl5, V),
+                    "long context (multi-tile attention) matches the CPU");
     }
 
     free(gl);

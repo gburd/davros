@@ -9,6 +9,9 @@ typedef struct {
   int index;
 } ProbIndex;
 
+/* Descending probability, ties by ascending token id: a total order, so the
+ * result does not depend on the C library's qsort (glibc's merge sort is
+ * stable, musl's and the BSDs' are not). */
 static int compare_prob_desc(const void *a, const void *b) {
   float pa = ((const ProbIndex *)a)->prob;
   float pb = ((const ProbIndex *)b)->prob;
@@ -16,7 +19,19 @@ static int compare_prob_desc(const void *a, const void *b) {
     return -1;
   if (pa < pb)
     return 1;
-  return 0;
+  int ia = ((const ProbIndex *)a)->index, ib = ((const ProbIndex *)b)->index;
+  return (ia > ib) - (ia < ib);
+}
+
+/* Moves the candidates with prob >= tau to the front; returns their count. */
+static int partition_ge(ProbIndex *c, int n, float tau) {
+  int k = 0;
+  for (int i = 0; i < n; i++)
+    if (c[i].prob >= tau) {
+      ProbIndex t = c[k]; c[k] = c[i]; c[i] = t;
+      k++;
+    }
+  return k;
 }
 
 /*
@@ -73,19 +88,48 @@ int sample_top_p(float *logits, int vocab_size, float top_p,
   for (int i = 0; i < n; i++)
     static_candidates[i].prob *= inv_sum;
 
-  /* Step 3: Sort only the filtered candidates (n << vocab_size typically) */
-  qsort(static_candidates, n, sizeof(ProbIndex), compare_prob_desc);
+  /* Step 3: sort only a prefix that holds the nucleus. Real logits leave
+   * thousands of candidates within 20 nats (40k of SmolLM2's 49k) while the
+   * nucleus is a few dozen tokens, and sorting them all cost 2.5 ms per
+   * token (2026-11-11). Halve a probability threshold from the top until the
+   * candidates at or above it hold top_p (plus a margin for float
+   * rounding); they are exactly the first m of the full sorted order, so
+   * sorting and walking them gives the same cutoff and token as sorting
+   * everything. If their float running sum still falls short of top_p,
+   * sort everything (the old path). */
+  float pmax = 0.0f;
+  for (int i = 0; i < n; i++)
+    if (static_candidates[i].prob > pmax) pmax = static_candidates[i].prob;
+  int m = n;
+  for (float tau = pmax * 0.5f; tau > 0.0f && n > 64; tau *= 0.5f) {
+    double held = 0.0;
+    int cnt = 0;
+    for (int i = 0; i < n; i++)
+      if (static_candidates[i].prob >= tau) { held += static_candidates[i].prob; cnt++; }
+    if (cnt > n / 4) break;                       /* flat distribution: sort it all */
+    if (held >= (double)top_p + 1e-3) { m = partition_ge(static_candidates, n, tau); break; }
+  }
+  qsort(static_candidates, m, sizeof(ProbIndex), compare_prob_desc);
 
   /* Step 4: Accumulate until cumulative >= top_p, find cutoff */
   float cumulative = 0.0f;
-  int cutoff = n;
-  for (int i = 0; i < n; i++) {
+  int cutoff = -1;
+  for (int i = 0; i < m; i++) {
     cumulative += static_candidates[i].prob;
     if (cumulative >= top_p) {
       cutoff = i + 1;
       break;
     }
   }
+  if (cutoff < 0 && m < n) {                      /* rounding: fall back to the full sort */
+    qsort(static_candidates, n, sizeof(ProbIndex), compare_prob_desc);
+    cumulative = 0.0f;
+    for (int i = 0; i < n; i++) {
+      cumulative += static_candidates[i].prob;
+      if (cumulative >= top_p) { cutoff = i + 1; break; }
+    }
+  }
+  if (cutoff < 0) cutoff = n;
 
   /* Step 5: Re-normalize the truncated distribution */
   float trunc_sum = 0.0f;

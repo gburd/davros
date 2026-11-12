@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-11 — Top-p sorts only the nucleus prefix
+- `sampling/top_p.c`: halve a probability threshold from the max until the candidates at or
+  above it hold top_p + 1e-3; partition them to the front and sort only those (the first m
+  of the full order); fall back to the full sort if the float running sum misses top_p, or
+  when more than a quarter of the candidates pass (flat distributions). Comparator ties break
+  on token id (a total order; glibc's qsort was stable, musl's and the BSDs' are not).
+- Real logits (SmolLM2-1.7B, T=0.7): 40k of 49k candidates within 20 nats, nucleus 2-84.
+- `tests/test_sampling.c` `test_top_p_matches_full_sort` (1200 draws vs an independent full
+  sort); `/scratch/davros/prof/topp_prop.c` 12000 draws old vs new, 0 mismatches.
+- `tests/test_vk_model.c` part 5: 300 positions in 32-row steps (three attention tiles).
+- Tried and reverted: GQA-grouped attention (one workgroup per KV head, K/V loaded once per
+  group): fewer workgroups per row (nk = 4 on Qwen2.5-7B) made it 4x slower at one sequence.
+
 ### 2026-11-11 — Vulkan decode: matvec occupancy, logits readback
 - `matvec.comp`: RPW (8) weight rows per 256-thread workgroup, LOCAL/RPW threads per row,
   partials meet in shared memory (was: one subgroup per two rows). `vk_model_forward`: the

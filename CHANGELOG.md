@@ -17,6 +17,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- Top-p sampling sorts only the tokens that can be in the nucleus instead of every candidate: 2.5 to 0.34 ms per token on a 49k vocabulary and 8.0 to 1.0 ms on 152k, at the default temperature 0.7 and top_p 0.9. The sampled token is the same for the same seed. Ties between equally likely tokens now go to the lower token id on every platform (before, it depended on the C library's sort).
+
 - **Breaking:** Rename the project to davros. The binary is `davros` (was `pz`), `davros --version` prints `davros <version>`, and release downloads are `davros-<version>-<target>.tar.gz`. Update scripts that call `pz`.
 - **Breaking:** Rename environment variables from `PZ_*` to `DAVROS_*` (for example `DAVROS_THREADS`, `DAVROS_CONFIG`, `DAVROS_NO_UPDATE_CHECK`) and `PROJECT_ZERO_AGENT_AUTO_APPROVE` to `DAVROS_AGENT_AUTO_APPROVE`; the old names are ignored.
 - **Breaking:** Move settings, caches and downloaded models to `davros` directories: `~/.config/davros/config.toml`, `~/.cache/davros/`, `~/.local/share/davros/models`, `~/.davros/calibration.bin`. Copy `~/.config/project-zero/config.toml` to keep saved settings; the first run re-measures memory bandwidth and re-calibrates.
