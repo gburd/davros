@@ -269,7 +269,7 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
                                       VK_QUERY_TYPE_TIMESTAMP, 2 * VK_PROF_MAX, 0 };
         if (vkCreateQueryPool(c->dev, &qpi, NULL, &c->qp) != VK_SUCCESS) c->qp = VK_NULL_HANDLE;
     }
-    c->staging = vk_buf_new(c, STAGING_BYTES, 1);
+    c->staging = vk_buf_new(c, STAGING_BYTES, VK_BUF_READBACK);   /* uploads and downloads */
     if (!c->staging) { set_err(err, err_cap, "staging buffer", VK_ERROR_OUT_OF_DEVICE_MEMORY); vk_close(c); return NULL; }
     return c;
 }
@@ -307,7 +307,13 @@ VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible) {
     VkMemoryPropertyFlags want = host_visible
         ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    int mt = find_mem(c, req.memoryTypeBits, want);
+    int mt = -1;
+    /* Readback: host-cached memory. Uncached (write-combined) memory reads
+     * at a small fraction of RAM speed: copying 10 MB of logits out of it
+     * took 56 ms on an A10G. */
+    if (host_visible == VK_BUF_READBACK)
+        mt = find_mem(c, req.memoryTypeBits, want | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (mt < 0) mt = find_mem(c, req.memoryTypeBits, want);
     if (mt < 0 && !host_visible) mt = find_mem(c, req.memoryTypeBits, 0);
     if (mt < 0) { vkDestroyBuffer(c->dev, b->buf, NULL); free(b); return NULL; }
     VkMemoryAllocateFlagsInfo fl = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL,

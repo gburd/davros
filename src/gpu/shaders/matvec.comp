@@ -1,15 +1,16 @@
 #version 450
 // out[r * d + j] (+)= sum_k W[j][k] * x[r * n + k] for small row counts
-// (decode). Each subgroup owns RW weight rows; its lanes take 16-element
-// slices along k, so every x slice loaded serves RW weight rows, and the
-// subgroup adds its lanes at the end. Input rows go NC at a time (rows > NC
-// loop; the workgroup's weight rows are then re-read from cache). RPW =
-// weight rows per workgroup = RW x subgroups, set by the host.
+// (decode). A workgroup of LOCAL threads owns RPW weight rows; TPR = LOCAL /
+// RPW threads share a row, each taking 16-element slices along k, and the
+// row's partial sums meet in shared memory. Few rows per workgroup keeps
+// thousands of subgroups in flight (occupancy hides the load latency of a
+// bandwidth-bound kernel); RPW is a spec constant. Input rows go NC at a
+// time (more loop, re-reading the workgroup's weight rows from cache).
 // Weights as uploaded by vk_model.c: Q8_0 repacked into [d][n] int8 quants
 // followed by [d][n/32] f16 scales; F16 and F32 row-major. n % 32 == 0.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
-layout(constant_id = 1) const uint RPW = 16;
+layout(constant_id = 1) const uint RPW = 4;
 
 layout(push_constant, scalar) uniform P {
     uint64_t w, x, out_;
@@ -17,8 +18,8 @@ layout(push_constant, scalar) uniform P {
     uint accumulate;          // 1: out += result (residual add fused)
 } p;
 
-#define RW 2
 #define NC 8
+shared float part[NC][LOCAL / 4];      // per (input row, subgroup) partials; subgroups >= 4 lanes
 
 // Weights j, elements 16c .. 16c+15, as four vec4 (scale applied).
 void load_w(uint j, uint c, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w3) {
@@ -38,43 +39,40 @@ void load_w(uint j, uint c, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w3) 
 }
 
 void main() {
-    uint lane = gl_SubgroupInvocationID, S = gl_SubgroupSize;
-    uint nsg = RPW / RW;                         // subgroup slots per workgroup
+    uint lid = gl_LocalInvocationID.x;
+    uint TPR = LOCAL / RPW;
+    uint rl = lid / TPR, t = lid % TPR;          // row within the workgroup, thread within the row
+    uint j = gl_WorkGroupID.x * RPW + rl;
+    bool live = j < p.d;
+    uint jj = live ? j : p.d - 1;
+    uint S = gl_SubgroupSize, spr = TPR / S;     // subgroups per row (TPR is a multiple of S)
     F32Buf O = F32Buf(p.out_);
-    for (uint sg = gl_SubgroupID; sg < nsg; sg += gl_NumSubgroups) {
-        uint jb = gl_WorkGroupID.x * RPW + sg * RW;
-        if (jb >= p.d) break;                    // uniform in the subgroup
-        for (uint r0 = 0; r0 < p.rows; r0 += NC) {
-            uint nr = min(NC, p.rows - r0);
-            float acc[RW][NC];
-            [[unroll]] for (uint a = 0; a < RW; a++)
-                [[unroll]] for (uint r = 0; r < NC; r++) acc[a][r] = 0.0;
-            for (uint c = lane; c < p.n / 16u; c += S) {
-                vec4 w[RW][4];
-                [[unroll]] for (uint a = 0; a < RW; a++) {
-                    uint j = min(jb + a, p.d - 1);
-                    load_w(j, c, w[a][0], w[a][1], w[a][2], w[a][3]);
-                }
-                [[unroll]] for (uint r = 0; r < NC; r++) {
-                    if (r < nr) {
-                        V4Buf X = V4Buf(p.x + (uint64_t(r0 + r) * p.n + uint64_t(c) * 16u) * 4u);
-                        vec4 x0 = X.v[0], x1 = X.v[1], x2 = X.v[2], x3 = X.v[3];
-                        [[unroll]] for (uint a = 0; a < RW; a++)
-                            acc[a][r] += dot(w[a][0], x0) + dot(w[a][1], x1) + dot(w[a][2], x2) + dot(w[a][3], x3);
-                    }
-                }
-            }
-            [[unroll]] for (uint a = 0; a < RW; a++) {
-                [[unroll]] for (uint r = 0; r < NC; r++) {
-                    if (r < nr) {
-                        float t = subgroupAdd(acc[a][r]);
-                        if (subgroupElect() && jb + a < p.d) {
-                            uint o = (r0 + r) * p.d + jb + a;
-                            O.v[o] = p.accumulate != 0 ? O.v[o] + t : t;
-                        }
-                    }
+    for (uint r0 = 0; r0 < p.rows; r0 += NC) {
+        uint nr = min(NC, p.rows - r0);
+        float acc[NC];
+        [[unroll]] for (uint r = 0; r < NC; r++) acc[r] = 0.0;
+        for (uint c = t; c < p.n / 16u; c += TPR) {
+            vec4 w0, w1, w2, w3;
+            load_w(jj, c, w0, w1, w2, w3);
+            [[unroll]] for (uint r = 0; r < NC; r++) {
+                if (r < nr) {
+                    V4Buf X = V4Buf(p.x + (uint64_t(r0 + r) * p.n + uint64_t(c) * 16u) * 4u);
+                    acc[r] += dot(w0, X.v[0]) + dot(w1, X.v[1]) + dot(w2, X.v[2]) + dot(w3, X.v[3]);
                 }
             }
         }
+        [[unroll]] for (uint r = 0; r < NC; r++) {
+            float s = subgroupAdd(acc[r]);
+            if (subgroupElect()) part[r][gl_SubgroupID] = s;
+        }
+        barrier();
+        if (t < nr && live) {                    // thread t of the row finishes input row t
+            float s = 0.0;
+            uint sg0 = rl * spr;
+            for (uint i = 0; i < spr; i++) s += part[t][sg0 + i];
+            uint o = (r0 + t) * p.d + j;
+            O.v[o] = p.accumulate != 0 ? O.v[o] + s : s;
+        }
+        barrier();
     }
 }

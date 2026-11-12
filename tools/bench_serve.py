@@ -59,14 +59,16 @@ def load_erf(vllm_dir):
     return mod
 
 
-def server_cmd(kind, binary, model, port, threads, parallel, ctx):
+def server_cmd(kind, binary, model, port, threads, parallel, ctx, gpu=False):
+    # gpu: the whole model on the GPU for both (davros --device vulkan,
+    # llama-server -ngl 99), so they compare like for like.
     if kind == "davros":
         return [binary, "--model", model, "--server", "--port", str(port), "--threads", str(threads),
                 "--parallel", str(parallel), "--queue-size", "1024", "--web-ui", "off", "--metrics",
-                "--no-update-check"]
+                "--no-update-check", "--ctx-size", str(ctx)] + (["--device", "vulkan"] if gpu else [])
     if kind == "llama":
         return [binary, "-m", model, "--port", str(port), "-t", str(threads), "-np", str(parallel),
-                "-c", str(ctx * parallel), "--host", "127.0.0.1", "--no-webui"]
+                "-c", str(ctx * parallel), "--host", "127.0.0.1", "--no-webui"] + (["-ngl", "99"] if gpu else [])
     raise SystemExit(f"unknown server kind {kind}")
 
 
@@ -184,6 +186,7 @@ def main():
     ap.add_argument("--output-len", type=int, default=128)
     ap.add_argument("--rounds", type=int, default=1, help="repeat the whole sweep, servers interleaved")
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--gpu", action="store_true", help="model on the GPU for every server (davros --device vulkan, llama -ngl 99)")
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
@@ -210,13 +213,19 @@ def main():
         meta["loadavg_start"] = open("/proc/loadavg").read().strip()
     except Exception:
         pass
+    if a.gpu:
+        try:
+            meta["gpu"] = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version,memory.total,clocks.max.sm",
+                                          "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
+        except Exception:
+            meta["gpu"] = "unknown (no nvidia-smi)"
 
     results = []
     for rnd in range(a.rounds):
         order = servers if rnd % 2 == 0 else list(reversed(servers))
         for kind, binary in order:
             port = free_port()
-            cmd = server_cmd(kind, binary, a.model, port, a.threads, a.parallel, a.ctx)
+            cmd = server_cmd(kind, binary, a.model, port, a.threads, a.parallel, a.ctx, a.gpu)
             if a.cpus:
                 cmd = ["taskset", "-c", a.cpus] + cmd
             log = open(os.path.join(a.out, f"{kind}.log"), "a")

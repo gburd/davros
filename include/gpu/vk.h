@@ -40,8 +40,12 @@ size_t vk_device_local_bytes(const VkCtx *c);
 /* Lists devices on stderr-style lines into buf: "i: name (type)". */
 int    vk_list_devices(char *buf, size_t cap);
 
-/* Device-local buffer of `bytes`; host_visible = also mappable (for uploads
- * and readback of small buffers). */
+/* A buffer of `bytes`. host_visible 0: device-local. VK_BUF_UPLOAD (1):
+ * mappable, for data the host writes and the device reads (may be
+ * write-combined: slow for the host to read). VK_BUF_READBACK (2): mappable
+ * and host-cached where the device offers it, for results the host reads. */
+#define VK_BUF_UPLOAD   1
+#define VK_BUF_READBACK 2
 VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible);
 void   vk_buf_free(VkCtx *c, VkBuf *b);
 uint64_t vk_buf_addr(const VkBuf *b);

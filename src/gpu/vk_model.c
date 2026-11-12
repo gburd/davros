@@ -40,6 +40,7 @@ struct VkModel {
     int tcls;
     VkBuf *kc, *vc;                       /* [slot][layer][kv_head][pos][hd] */
     VkBuf *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits;   /* scratch [max_rows x ...] */
+    VkBuf *logits_host;                   /* host-visible copy target for logits */
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
     VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_silu, *p_add;
     uint32_t rpw;                         /* weight rows per matvec workgroup */
@@ -169,7 +170,7 @@ void vk_model_free(VkModel *m) {
     }
     free(m->L);
     VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
-                    m->att, m->hb, m->hb2, m->logits, m->meta };
+                    m->att, m->hb, m->hb2, m->logits, m->logits_host, m->meta };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_silu, m->p_add };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
@@ -193,8 +194,12 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     const uint32_t local[1] = { LOCAL };
     if (getenv("DAVROS_VK_MV_ROWS")) MV_ROWS_CM = atoi(getenv("DAVROS_VK_MV_ROWS"));
     if (getenv("DAVROS_VK_CM_SMALL")) CM_SMALL_ROWS = atoi(getenv("DAVROS_VK_CM_SMALL"));
+    /* matvec rows per workgroup: LOCAL / rpw threads per row must be a
+     * multiple of the subgroup size and at least NC (8). */
     uint32_t sg = vk_subgroup_size(vk);
-    m->rpw = 2 * (sg >= 4 && sg <= LOCAL ? LOCAL / sg : 8);   /* RW = 2 in matvec.comp */
+    m->rpw = 8;   /* A10G sweep: 8 best at 4 rows, within 2% of 4 at 1 row */
+    if (getenv("DAVROS_VK_MV_RPW")) m->rpw = (uint32_t)atoi(getenv("DAVROS_VK_MV_RPW"));
+    while (m->rpw > 1 && ((LOCAL / m->rpw) % (sg ? sg : 1) != 0 || LOCAL / m->rpw < 8)) m->rpw /= 2;
     const uint32_t mv[2] = { LOCAL, m->rpw };
     m->p_matvec = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, 48, mv, 2);
     m->p_matmul = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, 48, NULL, 0);
@@ -259,12 +264,17 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     m->x = scratch(m, R * dim * 4); m->xb = scratch(m, R * dim * 4); m->q = scratch(m, R * dim * 4);
     m->k = scratch(m, R * kvd * 4); m->v = scratch(m, R * kvd * 4); m->att = scratch(m, R * dim * 4);
     m->hb = scratch(m, R * hid * 4); m->hb2 = scratch(m, R * hid * 4);
-    m->logits = vk_buf_new(vk, R * (size_t)m->vocab * 4, 1);
-    m->meta = vk_buf_new(vk, R * (size_t)dim * 4 + 2 * R * 4, 1);
+    /* Logits are written to device memory and copied out in one transfer:
+     * a shader writing straight to host-visible memory goes over PCIe
+     * element by element (3.7 ms per step for Qwen2.5's 152k vocabulary on
+     * an A10G). */
+    m->logits = scratch(m, R * (size_t)m->vocab * 4);
+    m->logits_host = vk_buf_new(vk, R * (size_t)m->vocab * 4, VK_BUF_READBACK);
+    m->meta = vk_buf_new(vk, R * (size_t)dim * 4 + 2 * R * 4, VK_BUF_UPLOAD);
     if (!m->rms_final || !m->wcls || !m->freq || !m->kc || !m->vc || !m->x || !m->xb || !m->q || !m->k ||
-        !m->v || !m->att || !m->hb || !m->hb2 || !m->logits || !m->meta)
+        !m->v || !m->att || !m->hb || !m->hb2 || !m->logits || !m->logits_host || !m->meta)
         FAIL("out of device memory (KV cache or scratch)");
-    m->device_bytes += vk_buf_size(m->logits) + vk_buf_size(m->meta);
+    m->device_bytes += vk_buf_size(m->logits_host) + vk_buf_size(m->meta);
     return m;
 }
 
@@ -379,9 +389,11 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
         vk_dispatch(m->vk, m->p_rms, &pz, (uint32_t)nw, 1, 1);
         vk_barrier(m->vk);
         mm(m, m->wcls, m->tcls, m->xb, m->logits, dim, m->vocab, nw, 0);
+        vk_barrier(m->vk);
+        vk_copy(m->vk, m->logits, 0, m->logits_host, 0, (size_t)nw * m->vocab * 4);
     }
     if (vk_submit_wait(m->vk) != 0) return -1;
-    if (nw > 0) memcpy(logits, vk_buf_map(m->logits), (size_t)nw * m->vocab * sizeof(float));
+    if (nw > 0) memcpy(logits, vk_buf_map(m->logits_host), (size_t)nw * m->vocab * sizeof(float));
     return 0;
 }
 

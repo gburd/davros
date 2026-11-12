@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-11 — Vulkan decode: matvec occupancy, logits readback
+- `matvec.comp`: RPW (8) weight rows per 256-thread workgroup, LOCAL/RPW threads per row,
+  partials meet in shared memory (was: one subgroup per two rows). `vk_model_forward`: the
+  classifier writes device memory, one copy to a host-cached buffer (`VK_BUF_READBACK`); the
+  staging buffer is host-cached too. Before, the classifier wrote host-visible uncached memory
+  over PCIe and the host read it back write-combined (Qwen2.5 152k vocab: 3.7 ms GPU + 56 ms
+  host per 16-row step).
+- A10G, ctx 512, decode tok/s at 1/4/16 sequences: SmolLM2-1.7B Q8_0 115/211/315 ->
+  139/317/493; Qwen2.5-7B Q8_0 39/69/123 -> 43/104/216. llama.cpp Vulkan (7d7f028, same GPU,
+  llama-batched-bench S_TG at npp 512): 162/536/711 and 60/192/230.
+- `tools/bench_serve.py --gpu`: davros `--device vulkan`, llama-server `-ngl 99`; davros now
+  gets `--ctx-size` = `--ctx` like llama-server's per-slot context.
+
 ### 2026-11-11 — One exact F16 converter (`core/f16.h`)
 - `include/core/f16.h` `tn_f16_to_f32`; the private converters in `core/gguf_loader.c`,
   `core/lora_load.c`, `math/{matmul_f16,batched_matmul_f16,matmul_q8_0,matmul_q5_0,
