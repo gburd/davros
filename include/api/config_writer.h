@@ -10,7 +10,8 @@
  * file, change one key, write a temp file, rename) on the blocking pool, so
  * concurrent saves are serialised by the server's mailbox instead of a lock,
  * and the loop never does file I/O. A supervised child keeps it
- * (runtime/svr_child.h); PERMANENT: it has nothing to drain.
+ * (runtime/svr_child.h), TRANSIENT: restarted after a crash, not after the
+ * clean return that ends a drain.
  */
 
 #include "runtime/svr_child.h"
@@ -27,7 +28,7 @@ typedef struct {
 void config_writer_init(ConfigWriter *w, const void *ctx);
 
 /* In the app thread before xtc_app_start; then add a child
- * { "config", svr_child_main, &w->child, XTC_RESTART_PERMANENT }. */
+ * { "config", svr_child_main, &w->child, XTC_RESTART_TRANSIENT }. */
 void config_writer_prepare(ConfigWriter *w, xtc_loop_t *loop, xtc_exec_class_t cls);
 
 /* From a proc: one save (body is the request's JSON). Returns the heap JSON
