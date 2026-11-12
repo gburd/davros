@@ -1918,8 +1918,14 @@ static void guard_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
     if (!fault_guard_wanted() && getenv("DAVROS_TEST_FAULT"))
         fprintf(stderr, "[API] fault guard is off in this build (sanitizers); no crash dump\n");
+    /* Once per process: the guard sets its handlers only on its first install
+     * (libxtc proc.c, __fault_guard_installed), the crash handler on every
+     * one, so a second server start in one process (tests) would hand
+     * SIGSEGV back to the crash handler and stop containing faults
+     * (/tmp/libxtc-reports/02, update 2026-11-12). */
+    static int crash_handler_done;
     if (fault_guard_wanted()) {
-        if (xtc_crash_handler_install() != XTC_OK)
+        if (!crash_handler_done++ && xtc_crash_handler_install() != XTC_OK)
             fprintf(stderr, "[API] libxtc crash handler unavailable; an abort leaves no dump\n");
         g_altstack_saved = sigaltstack(NULL, &g_prev_altstack) == 0;
         if (xtc_fault_guard_install() != XTC_OK)

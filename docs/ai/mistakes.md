@@ -29,6 +29,16 @@
   C++ driver links. Fix: compile tests as C, link with `$(CXX)`. Prevention: run the matrix on
   a stock distribution toolchain, not only the nix one (the EC2 dev host now does).
 
+### 2026-11-12 — A second server start in one process stopped containing faults
+- `guard_main` installs libxtc's crash handler, then the fault guard, on every server start.
+  The guard sets its signal handlers on its first call only; the crash handler sets its own on
+  every call. From the second start on (tests that start several servers), SIGSEGV went to the
+  crash handler: a fault in a request proc ended the process instead of being contained.
+  Found by `test_server_procs` after master gained the crash handler.
+- Fix: the crash handler is installed once per process. Reported to libxtc (report 02 update).
+- Prevention: a process-wide install (signal handlers) is done once per process, not once per
+  object that wants it; a test that starts the server twice catches it.
+
 ### 2026-11-12 — A faulted or killed request proc leaked its request and reply buffers
 - The fault guard contains a crash in one request proc and libxtc closes its tracked fd, but
   the request buffer, the body copy, the `ChatJob` and the reply accumulator were freed only on
