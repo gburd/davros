@@ -194,12 +194,12 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     const uint32_t local[1] = { LOCAL };
     if (getenv("DAVROS_VK_MV_ROWS")) MV_ROWS_CM = atoi(getenv("DAVROS_VK_MV_ROWS"));
     if (getenv("DAVROS_VK_CM_SMALL")) CM_SMALL_ROWS = atoi(getenv("DAVROS_VK_CM_SMALL"));
-    /* matvec rows per workgroup: LOCAL / rpw threads per row must be a
-     * multiple of the subgroup size and at least NC (8). */
-    uint32_t sg = vk_subgroup_size(vk);
+    /* matvec rows per workgroup (a power of two); LOCAL / rpw threads per
+     * row, at least NC (8) so each input row of a chunk has a thread to
+     * finish it. */
     m->rpw = 8;   /* A10G sweep: 8 best at 4 rows, within 2% of 4 at 1 row */
     if (getenv("DAVROS_VK_MV_RPW")) m->rpw = (uint32_t)atoi(getenv("DAVROS_VK_MV_RPW"));
-    while (m->rpw > 1 && ((LOCAL / m->rpw) % (sg ? sg : 1) != 0 || LOCAL / m->rpw < 8)) m->rpw /= 2;
+    if (m->rpw < 1 || m->rpw > LOCAL / 8 || (m->rpw & (m->rpw - 1))) m->rpw = 8;
     const uint32_t mv[2] = { LOCAL, m->rpw };
     m->p_matvec = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, 48, mv, 2);
     m->p_matmul = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, 48, NULL, 0);

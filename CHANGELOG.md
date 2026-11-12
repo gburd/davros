@@ -67,6 +67,9 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- `--device vulkan` gave wrong output on Intel GPUs with Mesa (seen on a UHD 630): the decode matmul summed with subgroup operations, assuming each subgroup is a run of consecutive threads inside one weight row, which Vulkan does not promise. It now sums through shared memory.
+- `davros --version` named whichever commit last rebuilt `main.c`; it now names the commit that was built.
+
 - Fix half-precision values below 6.1e-5 (subnormals) being read as about 10^-34 of their value by ten of the engine's F16 converters: F16 weights and embeddings, LoRA adapters, Q8_0 block scales in mixture-of-experts layers, and Q5_0, Q5_1, Q5_K and Q2_0 block scales. Qwen2.5 Q8_0 files have thousands of such scales; the default dense Q8_0 path was already exact (Qwen2.5-0.5B Q8_0 perplexity unchanged).
 
 - Fix requests lost when the scheduler crashed while admitting them: a request taken from the admission inbox but not yet queued or started was never answered by the restarted scheduler, and every request admitted in the same batch after it was dropped. The restarted scheduler now admits them. Cancelling by id and clearing the prompt cache fail at once when the scheduler dies mid-call instead of after 5 s.

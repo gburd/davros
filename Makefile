@@ -218,6 +218,16 @@ $(TARGET): $(OBJS) $(XTC_LIB)
 		echo "Skipping $(TARGET) build (src/cli/main.c not found)"; \
 	fi
 
+# main.c carries the version (git describe): rebuild it when that changes,
+# or `davros --version` names whichever commit last touched main.c.
+VERSION_STAMP := build/.version
+$(VERSION_STAMP): FORCE
+	@mkdir -p build
+	@[ "$$(cat $@ 2>/dev/null)" = "$(DAVROS_VERSION)" ] || echo "$(DAVROS_VERSION)" > $@
+build/cli/main.o: $(VERSION_STAMP)
+.PHONY: FORCE
+FORCE:
+
 # ── C source pattern rule ──────────────────────────────────────────────────
 build/%.o: src/%.c
 	@mkdir -p $(dir $@)

@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — A10G serving report; matvec reduces through shared memory; version stamp
+- `docs/reports/serve-gpu-a10g-2026-11-12.md`, data in
+  `benchmark_results/serve_2026-11-12-a10g/` (g5.2xlarge, terminated with its key pair and
+  security group the same day).
+- `matvec.comp`: per-thread partials in shared memory, summed by one thread per (weight row,
+  input row); `vk_model.c` rows-per-workgroup no longer depends on the subgroup size.
+  `test_vk_ops` 49/49 and `test_vk_model` 43/43 on arnold's UHD 630 (was 31/49 and 12/16)
+  and GTX 1050 Ti (NVK).
+- Makefile: `build/.version` (rewritten when `git describe` changes) is a prerequisite of
+  `build/cli/main.o`.
+
 ### 2026-11-11 — Top-p sorts only the nucleus prefix
 - `sampling/top_p.c`: halve a probability threshold from the max until the candidates at or
   above it hold top_p + 1e-3; partition them to the front and sort only those (the first m

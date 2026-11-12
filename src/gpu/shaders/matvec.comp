@@ -2,7 +2,9 @@
 // out[r * d + j] (+)= sum_k W[j][k] * x[r * n + k] for small row counts
 // (decode). A workgroup of LOCAL threads owns RPW weight rows; TPR = LOCAL /
 // RPW threads share a row, each taking 16-element slices along k, and the
-// row's partial sums meet in shared memory. Few rows per workgroup keeps
+// row's partial sums meet in shared memory (not subgroup operations: Vulkan
+// promises neither the subgroup size nor which threads share a subgroup;
+// summing rows with subgroupAdd was wrong on Intel's UHD 630 under Mesa). Few rows per workgroup keeps
 // thousands of subgroups in flight (occupancy hides the load latency of a
 // bandwidth-bound kernel); RPW is a spec constant. Input rows go NC at a
 // time (more loop, re-reading the workgroup's weight rows from cache).
@@ -19,7 +21,7 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 #define NC 8
-shared float part[NC][LOCAL / 4];      // per (input row, subgroup) partials; subgroups >= 4 lanes
+shared float part[NC][LOCAL];          // every thread's partial, per input row
 
 // Weights j, elements 16c .. 16c+15, as four vec4 (scale applied).
 void load_w(uint j, uint c, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w3) {
@@ -45,7 +47,6 @@ void main() {
     uint j = gl_WorkGroupID.x * RPW + rl;
     bool live = j < p.d;
     uint jj = live ? j : p.d - 1;
-    uint S = gl_SubgroupSize, spr = TPR / S;     // subgroups per row (TPR is a multiple of S)
     F32Buf O = F32Buf(p.out_);
     for (uint r0 = 0; r0 < p.rows; r0 += NC) {
         uint nr = min(NC, p.rows - r0);
@@ -61,15 +62,12 @@ void main() {
                 }
             }
         }
-        [[unroll]] for (uint r = 0; r < NC; r++) {
-            float s = subgroupAdd(acc[r]);
-            if (subgroupElect()) part[r][gl_SubgroupID] = s;
-        }
+        [[unroll]] for (uint r = 0; r < NC; r++) part[r][lid] = acc[r];
         barrier();
         if (t < nr && live) {                    // thread t of the row finishes input row t
             float s = 0.0;
-            uint sg0 = rl * spr;
-            for (uint i = 0; i < spr; i++) s += part[t][sg0 + i];
+            uint t0 = rl * TPR;
+            for (uint i = 0; i < TPR; i++) s += part[t][t0 + i];
             uint o = (r0 + t) * p.d + j;
             O.v[o] = p.accumulate != 0 ? O.v[o] + s : s;
         }

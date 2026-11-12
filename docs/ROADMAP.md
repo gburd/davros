@@ -185,15 +185,21 @@ rows), then Vulkan, Metal, DeepSeek-V3/R1, CUDA/HIP, Intel NPU via OpenVINO (exp
 floki), safetensors loading, vision rewritten.
 
 Vulkan, first cut (2026-11-11, `--device vulkan`): dense attention models with F32/F16/Q8_0
-weights, the whole forward pass on the device behind the batch core, one KV region per slot.
-RTX 3070 Ti, SmolLM2-1.7B Q8_0: decode 110 tok/s at one sequence (llama.cpp Vulkan 145), 270 at
-16 (llama.cpp 651), prefill 900 tok/s (llama.cpp 6554). Next, in order of measured gain:
-cooperative-matrix (`VK_KHR_cooperative_matrix`) matmul for prefill and batched decode;
-attention that shares K/V loads across a GQA group and splits long contexts; F16 KV on the
+weights, the whole forward pass on the device behind the batch core, one KV region per slot;
+cooperative-matrix matmul where the device has it. Serving on an A10G (2026-11-12):
+[docs/reports/serve-gpu-a10g-2026-11-12.md](reports/serve-gpu-a10g-2026-11-12.md) — SmolLM2-1.7B
+Q8_0 output tok/s 124 / 237 / 341 at concurrency 1 / 4 / 16 (llama.cpp Vulkan 157 / 310 / 365),
+Qwen2.5-7B Q8_0 38 / 79 / 133 (llama.cpp 52 / 126 / 136); davros completed every request,
+llama.cpp dropped up to 6 of 64. Next, in order of measured gap: the matvec at 2-8 rows (its
+time nearly doubles from 1 to 4 rows); matvec bandwidth at one row (68% of the A10G's peak on
+7B, llama.cpp 79%); prefill matmul (half llama.cpp's on 7B: integer-dot Q8_0, larger tiles);
+TTFT under load (the 3.6 step budget); attention that splits long contexts; F16 KV on the
 device; fused norm + matvec; the fence as a pollable fd (`xtc_accel_wait_fence`) so the device
-worker can overlap the next step's host work; paged KV shared with 3.3; Q4_K/Q6_K weights;
-QK-norms, YaRN, MoE. Hosts: floki (RTX 3070 Ti, Iris Xe), arnold (GTX 1050 Ti on NVK, UHD 630),
-EC2 g6/g6e (L4, L40S). Later (Could): `--isolate-engine`, the device
+worker overlaps the next step's host work; paged KV shared with 3.3; Q4_K/Q6_K weights;
+QK-norms, YaRN, MoE. Tried and dropped: attention with one workgroup per KV head (K/V loaded
+once per GQA group) was 4x slower at one sequence (too few workgroups). Hosts: floki (RTX 3070
+Ti, Iris Xe), arnold (GTX 1050 Ti on NVK, UHD 630), EC2 g5 (A10G; g6/g6e had no capacity in
+us-east-2 on 2026-11-12). Later (Could): `--isolate-engine`, the device
 worker in a child process, so a driver crash fails only one step (needs libxtc U2).
 
 ### Requests to libxtc (scope §4.11)

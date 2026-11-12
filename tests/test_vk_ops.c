@@ -125,8 +125,7 @@ int main(void) {
     if (!vk) { printf("  (no Vulkan device: %s) skipped\n", err); TEST_SUMMARY(); }
     printf("  device: %s (subgroup %u, cooperative matrices %s)\n", vk_device_name(vk), vk_subgroup_size(vk),
            vk_has_coopmat(vk) ? "yes" : "no");
-    uint32_t sg = vk_subgroup_size(vk), rpw = 8;   /* as vk_model.c picks it */
-    while (rpw > 1 && ((256 / rpw) % (sg ? sg : 1) != 0 || 256 / rpw < 8)) rpw /= 2;
+    uint32_t rpw = 8;   /* as vk_model.c */
     const uint32_t mv[2] = { 256, rpw };
     VkPipe *pv = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, sizeof(PMatmul), mv, 2);
     VkPipe *pm = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, sizeof(PMatmul), NULL, 0);

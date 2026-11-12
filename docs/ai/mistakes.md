@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-11.
 
+### 2026-11-12 — A shader assumed the subgroup layout; a benchmark recorded a stale version
+- `matvec.comp` split a 256-thread workgroup into rows of 32 threads and summed each row with
+  `subgroupAdd`, assuming each subgroup is a run of consecutive invocations inside one row.
+  Vulkan promises neither the subgroup size of a pipeline (Intel/Mesa compiles 8, 16 or 32
+  wide; `subgroupSize` reports one value) nor which invocations share a subgroup, unless
+  `VK_EXT_subgroup_size_control` pins them. On a UHD 630 every matvec was wrong (cause not
+  narrowed further); NVIDIA, NVK and llvmpipe passed. Prevention: reduce across thread groups
+  smaller than a workgroup through shared memory (or require full subgroups of a fixed size),
+  and run `test_vk_ops` on an Intel GPU too.
+- The A10G benchmark's `meta.json` names `5344f4c` for a binary built from `fa5ad6c`:
+  `DAVROS_VERSION` reaches only `main.c`, which `make` did not rebuild after a checkout.
+  `build/.version` now forces it. Prevention: the bench records `--version`; it must be true.
+
 ### 2026-11-11 — Ten copies of a half-to-float converter, all wrong on subnormals
 - Ten files had their own `static` F16 -> F32 converter; all ten put a subnormal half's
   mantissa into a float with exponent 0, which reads it as about 2^-112 of its value. The GPU
