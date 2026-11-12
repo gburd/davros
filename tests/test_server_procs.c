@@ -22,6 +22,7 @@
  *   4. The same fault after the job was handed back: the scope frees the job
  *      and the reply text too. LSan (at exit) and ASan (a double free) check
  *      both; the connection count returns to 0 (the at-exit hook ran).
+ * The faulting proc's xtc_proc_userdata names its request (case 3).
  */
 #include "test_harness.h"
 #include "api/api_server.h"
@@ -30,6 +31,7 @@
 #include <xtc.h>
 #include <xtc_app.h>
 #include <xtc_inject.h>
+#include <xtc_proc.h>
 #include <xtc_reg.h>
 #include <xtc_sync.h>
 
@@ -208,10 +210,14 @@ static void drain_deadline_kills(void) {
 /* ── Contained faults in a request proc ─────────────────────────────── */
 
 static atomic_int g_armed;
+static char g_seen_id[64];     /* xtc_proc_userdata of the proc that faulted */
 
 static void segv_if_armed(const char *name, void *user) {
     (void)name; (void)user;
-    if (atomic_exchange(&g_armed, 0)) raise(SIGSEGV);   /* contained: this request proc unwinds */
+    if (!atomic_exchange(&g_armed, 0)) return;
+    const char *id = (const char *)xtc_proc_userdata();   /* the request id on the proc */
+    snprintf(g_seen_id, sizeof(g_seen_id), "%s", id ? id : "(none)");
+    raise(SIGSEGV);                                       /* contained: this request proc unwinds */
 }
 
 static int connections(void) { return atomic_load(&CTX.metrics.active_connections); }
@@ -243,6 +249,11 @@ static void fault_while_engine_holds_job(void) {
     int eof = read_until(s, buf, sizeof(buf), &len, NULL, 5000);
     TEST_ASSERT(eof && atomic_load(&g_armed) == 0, "the proc faulted and its connection closed");
     TEST_ASSERT(strstr(buf, "[DONE]") == NULL, "without [DONE]");
+    char want[80];
+    const char *idp = strstr(buf, "\"id\":\"cmpl-");
+    snprintf(want, sizeof(want), "%.*s", idp ? (int)strcspn(idp + 6, "\"") : 0, idp ? idp + 6 : "");
+    TEST_ASSERT(want[0] && strcmp(g_seen_id, want) == 0,
+                "the faulting proc's xtc_proc_userdata is its request id (as in the stream)");
     close(s);
     wait_connections(0);
     TEST_ASSERT_EQ(connections(), 0, "the faulted proc's at-exit hook ran");

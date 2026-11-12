@@ -112,6 +112,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <time.h>
 #include <signal.h>
 
@@ -151,11 +152,27 @@ typedef struct {
     ApiContext *ctx;
     int64_t     dl;
     int         in_gate;        /* entered ctx->req_gate (the at-exit hook leaves it) */
+    int         finished;       /* handle_connection returned (not unwound) */
+    /* The request's public id ("chatcmpl-...", "cmpl-...") once known, ""
+     * before. xtc_proc_userdata() of the request proc points here, so any
+     * code on the proc can name the request (req_log). */
+    char        id[48];
     char       *recv_buf;       /* the request as read */
     char       *body;           /* a NUL-terminated copy of its body (copy_body) */
     char       *out;            /* a response being written (send_owned) */
     struct ChatOut *chat;       /* a chat request's output state and job */
 } Conn;
+
+/* A log line about the request the calling proc serves: "[API] <id>: ...". */
+static void req_log(const char *fmt, ...) {
+    const char *id = (const char *)xtc_proc_userdata();
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "[API] %s: %s\n", id && id[0] ? id : "request", line);
+}
 
 static int64_t io_deadline(const ApiContext *ctx) {
     return conn_deadline(ctx->server_config.client_timeout_s);
@@ -1210,6 +1227,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         send_error_ex(c, st, why, extra_headers);
         return;
     }
+    snprintf(c->id, sizeof(c->id), "%s", cj->job.public_id);   /* xtc_proc_userdata */
 
     xtc_pid_t eng = engine_pid(ctx);
     uint64_t eref = 0;
@@ -1265,6 +1283,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                          * engine holds): no engine came back (the app is stopping or
                          * gave up restarting), and the device may still hold the job;
                          * the process is about to exit. */
+                        req_log("the engine went down and none came back; answering 503");
                         if (!o->client_gone) {
                             if (o->headers_sent) send_sse_error(c, "Engine unavailable");
                             else send_error_ex(c, 503, "Engine unavailable", extra_headers);
@@ -1619,8 +1638,12 @@ static void request_exited(void *arg) {
     Conn *c = (Conn *)arg;
     ApiContext *ctx = c->ctx;
     xtc_reg_t *reg = xtc_app_registry(ctx->app);
+    if (!c->finished && c->id[0])
+        req_log("ended before its reply was complete (a contained fault or a kill); "
+                "its buffers were released");
     (void)xtc_pg_leave(reg, REQ_GROUP_READING, xtc_self());
     (void)xtc_pg_leave(reg, REQ_GROUP, xtc_self());
+    (void)xtc_proc_set_userdata(NULL);   /* c->id is freed below */
     metrics_connection_closed(&ctx->metrics);
     if (c->in_gate) (void)xtc_gate_leave(ctx->req_gate);
     free(c);
@@ -1632,6 +1655,7 @@ static void request_main(void *arg) {
     /* First thing: count this proc in the shutdown drain, unless the drain
      * has begun (the gate is closed), when the answer is 503. */
     c->in_gate = xtc_gate_enter(ctx->req_gate) == XTC_OK;
+    (void)xtc_proc_set_userdata(c->id);
     metrics_connection_opened(&ctx->metrics);
     /* A fault in this proc unwinds only it (fault guard): libxtc closes the
      * tracked fd and runs the hook; the engine sees DOWN and cancels its job. */
@@ -1647,6 +1671,7 @@ static void request_main(void *arg) {
         xtc_scope_t *sc = xtc_scope_open();
         if (sc && xtc_scope_defer(sc, request_release, c) != XTC_OK) { xtc_scope_close(sc); sc = NULL; }
         handle_connection(c);
+        c->finished = 1;
         if (sc) xtc_scope_close(sc);
         else request_release(c);    /* no scope (registry full): the normal path still frees */
     }

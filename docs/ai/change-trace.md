@@ -74,6 +74,19 @@
   (`/tmp/libxtc-reports/16`, probe `reclaim_asan.c`). The test checks the count only when no
   fake stack is in use.
 
+### 2026-11-12 — Request id on the request proc (`xtc_proc_set_userdata`)
+- `Conn.id` holds the request's public id (`chatcmpl-…` / `cmpl-…`) once `chat_job_build` made
+  it; `request_main` points `xtc_proc_set_userdata` at it first thing (cleared in the at-exit
+  hook before the Conn is freed). `req_log()` prefixes a line with the id of the proc it runs
+  on; used for "the engine went down and none came back" and "ended before its reply was
+  complete (a contained fault or a kill)". `test_server_procs` reads `xtc_proc_userdata` in the
+  faulting proc and checks it against the id in the stream.
+- Chosen over `xtc_pdict_put`: one pointer, no allocation, survives migration.
+- Not in `/debug/procs`: `xtc_proc_info_t` has no userdata (or name or label) field and
+  `xtc_inspect_procs` runs off the proc, where `xtc_proc_userdata` reads NULL
+  (`src/ptc/proc.c:2085`). Added to report 03's list (a label in `xtc_proc_info_t` would cover
+  it).
+
 ### 2026-11-12 — Request-proc heap released by an `xtc_scope`
 - `request_main` opens an `xtc_scope` around `handle_connection` and defers `request_release`.
   The scope's recovery marker runs it on a contained fault or a kill, before the fd close and
