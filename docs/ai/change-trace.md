@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — libxtc crash handler next to the fault guard
+- `http_server.c` `guard_main`: `xtc_crash_handler_install()` first, then
+  `xtc_fault_guard_install()`. The guard's later `sigaction` takes SIGSEGV/SIGBUS/SIGFPE/SIGILL
+  (containment in procs); the crash handler keeps SIGABRT, so aborts write the dump
+  (backtrace, loops, procs) and still core. A segfault outside a proc still dies without a
+  dump: the guard escalates with SIG_DFL instead of chaining (report 02, unchanged). Verified
+  with a probe first (`/scratch/davros/aws/crashprobe.c`): proc fault contained with either
+  order; thread SIGSEGV dies silently with either; SIGABRT dumps only with the crash handler.
+- `davros.device.before_run` injection point (device thread, before each job; the Stage 2
+  leftover); `DAVROS_TEST_FAULT=abort` aborts there; `tests/e2e_crash_dump.sh` (status 134,
+  banner, backtrace, loops/procs; skips where the guard is off, i.e. sanitizer builds).
+- `-rdynamic` (Makefile, CMake `ENABLE_EXPORTS`) so the backtrace names extern functions.
+
 ### 2026-11-12 — Stack reclamation on; blocking pool sizes itself
 - `runtime/xtc_rt.c`: `xtc_stack_reclaim_enable(0)` (one-page live margin) unless
   `DAVROS_STACK_RECLAIM=0`; the fixed 4-thread blocking pool is gone: libxtc's default is

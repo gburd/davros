@@ -52,6 +52,12 @@ LDFLAGS_TSAN     = -pthread -lm -fsanitize=thread
 CFLAGS_COVERAGE   = $(CFLAGS_COMMON)   -g -O0 -march=native --coverage -fprofile-update=atomic
 CXXFLAGS_COVERAGE = $(CXXFLAGS_COMMON) -g -O0 -march=native --coverage -fprofile-update=atomic
 LDFLAGS = -pthread -lm
+# Function names in libxtc's crash-dump backtrace (backtrace_symbols names
+# only symbols in the dynamic table: extern functions; static ones stay
+# offsets for addr2line). ELF only; macOS's linker exports them already.
+ifneq ($(UNAME_S),Darwin)
+LDFLAGS += -rdynamic
+endif
 
 # ── Portable distribution build (`make dist`) ──────────────────────────────
 # One binary that runs on any x86-64-v2 (~2009+) CPU yet lights up AVX2 /

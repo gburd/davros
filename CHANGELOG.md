@@ -50,6 +50,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Added
 
+- When the server aborts (an internal assertion, a heap-corruption check, an `abort()` in a driver), it now writes libxtc's crash dump to stderr before the core file: the signal, a backtrace with function names, and every scheduler loop and server process with what it was waiting on.
+
 - Add `--gpu-attention head|gqa` (with `--device vulkan`; default `head`): `gqa` runs attention with one GPU workgroup per KV head, reading each key and value once for all the query heads that share it. It is slower than `head` today (2.1x at one request on an RTX 3070 Ti) and is there to be improved; `/v1/config` reports the kernel in `features.device.attention`.
 
 - Add `--device vulkan[:N]` (with `--server`, in builds made with `make VULKAN=1` or CMake `-DDAVROS_VULKAN=ON`): the model runs on a Vulkan GPU. Every request goes through the batched scheduler, with one KV cache per `--parallel` slot on the device; the context is shortened when the device cannot hold the KV cache for every slot. Dense attention models with F32, F16 or Q8_0 weights are supported (Llama, Qwen2, SmolLM and similar). On GPUs with cooperative matrices (`VK_KHR_cooperative_matrix`: NVIDIA RTX, recent AMD and Intel) batched steps run on the matrix units. On an RTX 3070 Ti Laptop GPU, SmolLM2-1.7B Q8_0 decodes 110 tokens/s for one request and 377 tokens/s for 16. `--list-devices` prints the Vulkan devices; `/v1/config` reports the device in `features.device`.

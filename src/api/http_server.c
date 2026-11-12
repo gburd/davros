@@ -93,6 +93,7 @@
 #include <xtc_app.h>
 #include <xtc_blocking.h>
 #include <xtc_exec.h>
+#include <xtc_dump.h>
 #include <xtc_inject.h>
 #include <xtc_net.h>
 #include <xtc_proc.h>
@@ -1051,6 +1052,14 @@ static void test_fault_cb(const char *name, void *user) {
     if (atomic_exchange(&g_fault_armed, 0)) raise(SIGSEGV);
 }
 
+/* DAVROS_TEST_FAULT=abort: a marked request makes the device thread call
+ * abort() in its next step (not containable: the process ends with
+ * libxtc's crash dump). For tests/e2e_crash_dump.sh only. */
+static void test_abort_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    if (atomic_exchange(&g_fault_armed, 0)) abort();
+}
+
 static void api_test_fault_arm_if_marked(const char *body) {
     if (g_fault_ctx && body && strstr(body, "@@davros-crash-engine@@"))
         atomic_store(&g_fault_armed, 1);
@@ -1662,10 +1671,22 @@ static stack_t g_prev_altstack;
 static int g_altstack_saved;
 
 /* First proc on the loop: installs the fault guard on the loop thread (the
- * handler's alternate stack is per thread), then exits. */
+ * handler's alternate stack is per thread), then exits.
+ *
+ * Crash dumps (2026-11-12): libxtc's crash handler goes in first, then the
+ * guard. The guard takes SIGSEGV/SIGBUS/SIGFPE/SIGILL (later sigaction
+ * wins) and contains faults in procs; the crash handler keeps SIGABRT, so
+ * an abort() anywhere (an XTC_ASSERT_F, glibc's heap checks, an assert in
+ * a driver) writes libxtc's dump (backtrace, loops, procs) before the core.
+ * A segfault outside a proc still dies without a dump: the guard escalates
+ * with SIG_DFL instead of chaining (/tmp/libxtc-reports/02). */
 static void guard_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
+    if (!fault_guard_wanted() && getenv("DAVROS_TEST_FAULT"))
+        fprintf(stderr, "[API] fault guard is off in this build (sanitizers); no crash dump\n");
     if (fault_guard_wanted()) {
+        if (xtc_crash_handler_install() != XTC_OK)
+            fprintf(stderr, "[API] libxtc crash handler unavailable; an abort leaves no dump\n");
         g_altstack_saved = sigaltstack(NULL, &g_prev_altstack) == 0;
         if (xtc_fault_guard_install() != XTC_OK)
             fprintf(stderr, "[API] could not install the fault guard; a crash in a request ends the server\n");
@@ -1673,7 +1694,11 @@ static void guard_main(void *arg) {
     /* engine: the fault fires at a device completion; fence: right after a
      * GPU step's fence went to the waiter (the step still in flight). */
     const char *tf = getenv("DAVROS_TEST_FAULT");
-    if (tf && (strcmp(tf, "engine") == 0 || strcmp(tf, "fence") == 0) &&
+    if (tf && strcmp(tf, "abort") == 0 &&
+        xtc_inject_attach("davros.device.before_run", test_abort_cb, NULL) == XTC_OK) {
+        g_fault_ctx = ctx;
+        fprintf(stderr, "[API] DAVROS_TEST_FAULT=abort: test fault armed by marked requests\n");
+    } else if (tf && (strcmp(tf, "engine") == 0 || strcmp(tf, "fence") == 0) &&
         xtc_inject_attach(strcmp(tf, "fence") == 0 ? "davros.engine.fence_sent" : "davros.engine.device_done",
                           test_fault_cb, NULL) == XTC_OK) {
         g_fault_ctx = ctx;

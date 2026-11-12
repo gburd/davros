@@ -21,7 +21,8 @@
   machines, not on werk (`/scratch/davros/aws/ec2run.sh`, README there).
 - Adopted under this rule: `xtc_stack_reclaim_enable` (no measurable RSS change: parked request
   procs touch about 8 kB of stack; kept on), libxtc's self-sizing blocking pool instead of a
-  fixed 4 threads.
+  fixed 4 threads, `xtc_crash_handler_install` (installed before the fault guard, so it keeps
+  SIGABRT; report 02 still stands for SIGSEGV outside procs).
 
 ### 2026-11-11 — Vulkan backend: device addresses, no descriptor sets, one submit per step
 
@@ -62,8 +63,7 @@
   `TCP_USER_TIMEOUT`; `XTC_ASSERT_F`; `xtc_loop_stall_count` instead of davros's own counter.
 - Not adopted, with the reason recorded in the catalogue
   (`/scratch/davros/libxtc-review/catalog.md`): `xtc_log` (its ring hands the drainer
-  unwritten slots: report 09), `xtc_crash_handler_install` (replaces the fault guard's
-  handlers: report 02), `xtc_tnt`, `xtc_batch`, `xtc_fsm`,
+  unwritten slots: report 09), `xtc_tnt`, `xtc_batch`, `xtc_fsm`,
   `xtc_stream`, `xtc_svr` for the engine (the engine waits on its mailbox and the device
   completion in one loop and its state must survive restarts).
 - The submodule stays on v2.1.2: libxtc main is the unreleased 2.2 line; lts/2.1 carries the

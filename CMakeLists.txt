@@ -481,6 +481,8 @@ endif()
 # ---------------------------------------------------------------------------
 add_executable(davros src/cli/main.c ${SOURCES})
 target_link_libraries(davros PRIVATE xtc Threads::Threads m)
+# Function names in libxtc's crash-dump backtrace (see the Makefile).
+set_target_properties(davros PROPERTIES ENABLE_EXPORTS ON)
 
 # Portable multiversioning (mirrors the Makefile `dist` per-file ISA rules):
 # each SIMD kernel TU carries its own ISA; simd_dispatch.c stays at the baseline

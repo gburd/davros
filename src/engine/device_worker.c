@@ -3,6 +3,8 @@
  */
 #include "engine/device_worker.h"
 
+#include <xtc_inject.h>
+
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -41,6 +43,8 @@ static void *device_main(void *arg) {
         dw->fn = NULL;
         pthread_mutex_unlock(&dw->mu);
 
+        /* tests and fault injection: a step about to run on the device */
+        XTC_INJECTION_POINT("davros.device.before_run");
         fn(a);
 
         pthread_mutex_lock(&dw->mu);
