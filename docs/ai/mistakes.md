@@ -29,6 +29,17 @@
   C++ driver links. Fix: compile tests as C, link with `$(CXX)`. Prevention: run the matrix on
   a stock distribution toolchain, not only the nix one (the EC2 dev host now does).
 
+### 2026-11-12 — A faulted or killed request proc leaked its request and reply buffers
+- The fault guard contains a crash in one request proc and libxtc closes its tracked fd, but
+  the request buffer, the body copy, the `ChatJob` and the reply accumulator were freed only on
+  the normal path. Each contained fault leaked them; so did each kill (the shutdown drain now
+  kills request procs). Measured with the scope removed: 47 KB in 11 allocations for two faults.
+- Fix: one `xtc_scope` finalizer per request proc frees everything reachable from its `Conn`;
+  the job only while the request owns it (before `engine_admit`, after DONE/REJECTED, or with
+  that message already in the mailbox).
+- Prevention: a proc that can be unwound keeps its heap reachable from one place a scope
+  finalizer frees; no heap pointer lives only in a local across a park.
+
 ### 2026-11-12 — Shutdown stopped the loop under request procs still writing
 - The listener returned on the shutdown message ("request procs in flight finish on their
   own"), and `xtc_app_shutdown` waits only for its static children (engine, listener). Once the

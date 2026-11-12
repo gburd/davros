@@ -74,6 +74,30 @@
   (`/tmp/libxtc-reports/16`, probe `reclaim_asan.c`). The test checks the count only when no
   fake stack is in use.
 
+### 2026-11-12 — Request-proc heap released by an `xtc_scope`
+- `request_main` opens an `xtc_scope` around `handle_connection` and defers `request_release`.
+  The scope's recovery marker runs it on a contained fault or a kill, before the fd close and
+  the at-exit hook (LIFO). What it frees hangs off the heap `Conn`: `recv_buf`, `body` (the
+  NUL-terminated copy every handler makes, `copy_body`), `out` (a response being written:
+  `send_json_heap`, `/metrics`, `/debug/*`, the final completion JSON, each SSE event), `chat`
+  (the `ChatOut`, heap now instead of the stack, with the reply accumulator, the engine message
+  being handled and the `ChatJob`). Code that frees one early sets its slot to NULL. The chat
+  handler's ten hand-ordered frees on early returns are gone.
+- Ownership (engine.h, design §3.4 rows 2/4/8): `ChatOut.job_state` is `CJ_OURS` until
+  `engine_admit`, then `CJ_ENGINE` until DONE/REJECTED. `request_release` frees the job only
+  when it is ours, or when its DONE/REJECTED is already in the mailbox
+  (`xtc_recv_match(match_handback)`, the engine's send succeeded, so it will not free it).
+  Otherwise the engine frees it: on the proc's DOWN (`orphaned`), or when the hand-back send
+  fails.
+- Tests (`tests/test_server_drain.c` renamed `tests/test_server_procs.c`, fault guard on via
+  `DAVROS_FAULT_GUARD=1` under ASan): SIGSEGV at the new injection point
+  `davros.request.pieces` (the engine holds the job) and at `davros.request.done` (handed back,
+  reply text accumulated). Both are LSan-clean; with the scope removed, LSan reports 47 KB in
+  11 allocations (the request buffer, ChatJob, ChatOut). The engine lets go of the job
+  (`in_use` 0) and the server keeps serving.
+- Not used: `xtc_proc_recovery_track` (one scope finalizer covers it), `xtc_bracket` (the
+  handler is not one acquire/use/release).
+
 ### 2026-11-12 — Engine, listener and fence waiter named in the app registry
 - `EngineShared.reg` = `xtc_app_registry(app)`. The engine registers itself as "engine" on every
   start, the fence waiter as "gpu-fence" when it is spawned, the listener as "listener", all with
@@ -91,7 +115,7 @@
   single-loop app's loop running after the supervisor gave up (the restart-intensity test hung).
   It does not return on the shutdown message; the listener kills it after its drain.
 - `test_engine_restart` checks that "engine" names the new pid after a kill and after a fault;
-  `test_server_drain` checks "engine" and "listener".
+  `test_server_procs` checks "engine" and "listener".
 
 ### 2026-11-12 — Request procs drained at shutdown with an `xtc_gate`
 - `ApiContext.req_gate` (`xtc_gate_create` in `api_server_start`). `request_main` enters it
@@ -110,7 +134,7 @@
   plain thread (condvar path, `src/ptc/sync.c:1915-1972`), but the drain has to begin after the
   engine has its shutdown message and end before `xtc_app_shutdown`'s drain deadline, and the
   listener is the static child that sees both.
-- `tests/test_server_drain.c` runs the server with no model (fake exclusive runner,
+- `tests/test_server_drain.c` (now `test_server_procs.c`) runs the server with no model (fake exclusive runner,
   `/v1/completions`): a stream parked mid-generation finishes with `[DONE]`, a queued request
   gets 503, an idle connection is closed, `xtc_gate_count` reaches 0; a generation that ignores
   the cancel is killed at a 1 s test deadline (`ApiContext.request_drain_ns`). libxtc gap:

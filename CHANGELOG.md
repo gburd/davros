@@ -78,6 +78,7 @@ section becomes the version's entry and is published as its release notes. Writi
 ### Fixed
 
 - With `--device vulkan`, a scheduler crash right after a GPU step was submitted could leave that step running unowned; the restarted scheduler then reused the GPU's command buffer too early and the next requests failed. The restarted scheduler now waits for the step to finish first.
+- A request that crashed and was contained by the server (the rest keeps serving) no longer leaks its request and reply buffers.
 - On shutdown (SIGTERM or Ctrl-C) the server waits up to 28 s for responses being written: a streamed reply that was cut off before now ends with its last tokens, its finish reason and `[DONE]`. Connections that have not sent a request yet are closed, and a reply still running at the deadline is stopped so the server always exits.
 - `--device vulkan` gave wrong output on Intel GPUs with Mesa (seen on a UHD 630): the decode matmul summed with subgroup operations, assuming each subgroup is a run of consecutive threads inside one weight row, which Vulkan does not promise. It now sums through shared memory.
 - `davros --version` named whichever commit last rebuilt `main.c`; it now names the commit that was built.

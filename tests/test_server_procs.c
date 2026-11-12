@@ -1,5 +1,5 @@
 /*
- * tests/test_server_drain.c — request procs at server shutdown (2026-11-12).
+ * tests/test_server_procs.c — request procs of the HTTP server (2026-11-12).
  *
  * Runs the HTTP server (api_server_start, the real listener, request procs
  * and engine) with no model: the engine's exclusive runner is a fake that
@@ -14,6 +14,14 @@
  *      the drain deadline: it is killed, its connection closes without
  *      [DONE], the count reaches 0, and the engine frees the job it held
  *      (LSan: no leak).
+ *   3. A contained fault (SIGSEGV, fault guard on as DAVROS_FAULT_GUARD=1
+ *      forces under ASan) in a request proc while the engine holds its job:
+ *      the proc's xtc_scope frees the request buffers and output state but
+ *      not the job, which the engine frees when the generation stops; the
+ *      connection closes and the server keeps serving.
+ *   4. The same fault after the job was handed back: the scope frees the job
+ *      and the reply text too. LSan (at exit) and ASan (a double free) check
+ *      both; the connection count returns to 0 (the at-exit hook ran).
  */
 #include "test_harness.h"
 #include "api/api_server.h"
@@ -21,12 +29,14 @@
 
 #include <xtc.h>
 #include <xtc_app.h>
+#include <xtc_inject.h>
 #include <xtc_reg.h>
 #include <xtc_sync.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,12 +53,14 @@ static void sleep_ms(int ms) {
     nanosleep(&ts, NULL);
 }
 
-/* Device thread. "stubborn" in the prompt: ignore the cancel for 2.5 s. */
+/* Device thread. "stubborn" in the prompt: ignore the cancel for 2.5 s;
+ * "short": three pieces. */
 static void fake_exclusive(EngineJob *job, void *ud) {
     (void)ud;
     int stubborn = job->prompt && strstr(job->prompt, "stubborn") != NULL;
+    int n = stubborn ? 500 : job->prompt && strstr(job->prompt, "short") ? 3 : 4000;
     job->stats.finish_reason = GEN_FINISH_LENGTH;
-    for (int i = 0; i < (stubborn ? 500 : 4000); i++) {
+    for (int i = 0; i < n; i++) {
         if (engine_job_piece(job, " x") && !stubborn) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
         job->stats.completion_tokens++;
         sleep_ms(5);
@@ -81,17 +93,20 @@ static int dial(void) {
     return fd;
 }
 
-static int post_completion(const char *prompt) {
+static int post_completion_ex(const char *prompt, int stream) {
     int fd = dial();
     if (fd < 0) return -1;
     char body[256], req[512];
-    int bl = snprintf(body, sizeof(body), "{\"prompt\":\"%s\",\"max_tokens\":4000,\"stream\":true}", prompt);
+    int bl = snprintf(body, sizeof(body), "{\"prompt\":\"%s\",\"max_tokens\":4000,\"stream\":%s}", prompt,
+                      stream ? "true" : "false");
     int rl = snprintf(req, sizeof(req),
                       "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
                       "Content-Length: %d\r\n\r\n%s", bl, body);
     if (write(fd, req, (size_t)rl) != rl) { close(fd); return -1; }
     return fd;
 }
+
+static int post_completion(const char *prompt) { return post_completion_ex(prompt, 1); }
 
 /* Reads into buf (NUL-terminated) until `want` appears, EOF, or timeout_ms.
  * Returns 1 at EOF, 0 otherwise. */
@@ -190,12 +205,85 @@ static void drain_deadline_kills(void) {
     close(s);
 }
 
+/* ── Contained faults in a request proc ─────────────────────────────── */
+
+static atomic_int g_armed;
+
+static void segv_if_armed(const char *name, void *user) {
+    (void)name; (void)user;
+    if (atomic_exchange(&g_armed, 0)) raise(SIGSEGV);   /* contained: this request proc unwinds */
+}
+
+static int connections(void) { return atomic_load(&CTX.metrics.active_connections); }
+
+static void wait_connections(int n) {
+    for (int i = 0; i < 400 && connections() != n; i++) sleep_ms(5);
+}
+
+/* A short request answers 200 (the server still serves). */
+static int short_request_ok(void) {
+    static char buf[1 << 16];
+    size_t len = 0;
+    int fd = post_completion_ex("short", 0);
+    if (fd < 0) return 0;
+    int eof = read_until(fd, buf, sizeof(buf), &len, NULL, 5000);
+    close(fd);
+    return eof && strstr(buf, "HTTP/1.1 200") && strstr(buf, "\"text\":\" x x x\"");
+}
+
+static void fault_while_engine_holds_job(void) {
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    TEST_ASSERT(xtc_inject_attach("davros.request.pieces", segv_if_armed, NULL) == XTC_OK, "attach");
+    static char buf[1 << 20];
+    size_t len = 0;
+    int s = post_completion("running");
+    (void)read_until(s, buf, sizeof(buf), &len, "\"text\":\" x\"", 5000);
+    TEST_ASSERT(strstr(buf, "\"text\":\" x\"") != NULL, "the request streams");
+    atomic_store(&g_armed, 1);       /* the next pieces message faults the proc */
+    int eof = read_until(s, buf, sizeof(buf), &len, NULL, 5000);
+    TEST_ASSERT(eof && atomic_load(&g_armed) == 0, "the proc faulted and its connection closed");
+    TEST_ASSERT(strstr(buf, "[DONE]") == NULL, "without [DONE]");
+    close(s);
+    wait_connections(0);
+    TEST_ASSERT_EQ(connections(), 0, "the faulted proc's at-exit hook ran");
+    /* The engine saw the DOWN, cancelled the generation and freed the job:
+     * the slot is free again for the next request. */
+    for (int i = 0; i < 400 && atomic_load(&CTX.engine.in_use) != 0; i++) sleep_ms(5);
+    TEST_ASSERT_EQ(atomic_load(&CTX.engine.in_use), 0, "the engine let go of the job");
+    TEST_ASSERT(short_request_ok(), "the server still serves");
+    (void)xtc_inject_detach("davros.request.pieces");
+    api_server_stop(&CTX);
+}
+
+static void fault_after_handback(void) {
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    TEST_ASSERT(xtc_inject_attach("davros.request.done", segv_if_armed, NULL) == XTC_OK, "attach");
+    static char buf[1 << 16];
+    size_t len = 0;
+    atomic_store(&g_armed, 1);
+    int s = post_completion_ex("short", 0);  /* not streamed: the reply text accumulates */
+    int eof = read_until(s, buf, sizeof(buf), &len, NULL, 5000);
+    TEST_ASSERT(eof && atomic_load(&g_armed) == 0, "the proc faulted once the job was its own");
+    TEST_ASSERT(len == 0, "nothing was sent");
+    close(s);
+    wait_connections(0);
+    TEST_ASSERT_EQ(connections(), 0, "the faulted proc's at-exit hook ran");
+    TEST_ASSERT(short_request_ok(), "the server still serves");
+    (void)xtc_inject_detach("davros.request.done");
+    api_server_stop(&CTX);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    printf("=== server shutdown drain (xtc_gate) ===\n");
+    printf("=== server request procs (xtc_gate, xtc_scope) ===\n");
+    /* Contain faults in procs even under ASan (the server turns the guard
+     * off there by default); the fault cases below need it. */
+    setenv("DAVROS_FAULT_GUARD", "1", 1);
     davros_rt_init();
     RUN_TEST(drain_finishes_streams);
     RUN_TEST(drain_deadline_kills);
+    RUN_TEST(fault_while_engine_holds_job);
+    RUN_TEST(fault_after_handback);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }

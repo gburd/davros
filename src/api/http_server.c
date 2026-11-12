@@ -138,16 +138,23 @@
 #define REQ_GROUP            "davros.requests"
 #define REQ_GROUP_READING    "davros.requests.reading"
 
+struct ChatOut;
+
 /* One connection, owned by its request proc (heap: the listener allocates
- * it; the proc's at-exit hook frees it): the fd, the deadline for the
- * current read or write (refreshed before each one), and the request as
- * read (freed with the Conn, so a proc killed while reading leaks nothing). */
+ * it; the proc's at-exit hook frees it): the fd and the deadline for the
+ * current read or write (refreshed before each one), then the heap objects
+ * the proc holds across parks. Those are released by one xtc_scope finalizer
+ * (request_release), on the normal return and after a contained fault or a
+ * kill; the code that frees one early sets its slot to NULL. */
 typedef struct {
     int         fd;
     ApiContext *ctx;
     int64_t     dl;
-    char       *recv_buf;
     int         in_gate;        /* entered ctx->req_gate (the at-exit hook leaves it) */
+    char       *recv_buf;       /* the request as read */
+    char       *body;           /* a NUL-terminated copy of its body (copy_body) */
+    char       *out;            /* a response being written (send_owned) */
+    struct ChatOut *chat;       /* a chat request's output state and job */
 } Conn;
 
 static int64_t io_deadline(const ApiContext *ctx) {
@@ -236,6 +243,7 @@ static void send_error(Conn *c, int status, const char *msg) {
 
 static void send_json_heap(Conn *c, int status, char *body, const char *extra_headers) {
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    c->out = body;                  /* the writes below park; see Conn */
     if (status == 200) send_response_ex(c, 200, "application/json", body, 0, extra_headers);
     else {
         char hdr[1024];
@@ -247,6 +255,7 @@ static void send_json_heap(Conn *c, int status, char *body, const char *extra_he
         if (n > 0) (void)conn_write_all(c->fd, hdr, (size_t)n, c->dl);
         (void)conn_write_all(c->fd, body, strlen(body), c->dl);
     }
+    c->out = NULL;
     free(body);
 }
 
@@ -342,23 +351,31 @@ static int handle_prompt_cache_clear(Conn *c, ApiContext *ctx, const char *extra
     return 200;
 }
 
-static char *copy_body(const char *body_start, size_t body_len) {
+/* The copy is c->body until free_body (or the request proc's exit). */
+static char *copy_body(Conn *c, const char *body_start, size_t body_len) {
     char *body = (char *)malloc(body_len + 1);
     if (!body) return NULL;
     memcpy(body, body_start, body_len);
     body[body_len] = '\0';
+    free(c->body);
+    c->body = body;
     return body;
+}
+
+static void free_body(Conn *c) {
+    free(c->body);
+    c->body = NULL;
 }
 
 /* POST /tokenize (detok = 0) and /detokenize (detok = 1): tokenizer work on
  * the blocking pool, like watermark detection. */
 static int handle_tokenize(Conn *c, const char *body_start, size_t body_len, ApiContext *ctx,
                            const char *extra_headers, int detok) {
-    char *body = copy_body(body_start, body_len);
+    char *body = copy_body(c, body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
     PoolCall pc = { ctx, body, 500, NULL, detok };
     int busy = run_on_pool(pool_tokenize, &pc);
-    free(body);
+    free_body(c);
     if (busy) return pool_busy(c, extra_headers);
     send_json_heap(c, pc.status, pc.json, extra_headers);
     return pc.status;
@@ -366,11 +383,11 @@ static int handle_tokenize(Conn *c, const char *body_start, size_t body_len, Api
 
 static int handle_watermark_detect(Conn *c, const char *body_start, size_t body_len,
                                    ApiContext *ctx, const char *extra_headers) {
-    char *body = copy_body(body_start, body_len);
+    char *body = copy_body(c, body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
     PoolCall pc = { ctx, body, 500, NULL, 0 };
     int busy = run_on_pool(pool_watermark, &pc);   /* tokenizes the text: CPU work off the loop */
-    free(body);
+    free_body(c);
     if (busy) return pool_busy(c, extra_headers);
     send_json_heap(c, pc.status, pc.json, extra_headers);
     return pc.status;
@@ -385,11 +402,11 @@ static int handle_config_save(Conn *c, const char *body_start, size_t body_len,
                               "from the server's own origin)", extra_headers);
         return 403;
     }
-    char *body = copy_body(body_start, body_len);
+    char *body = copy_body(c, body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
     PoolCall pc = { ctx, body, 500, NULL, 0 };
     int busy = run_on_pool(pool_config_save, &pc);
-    free(body);
+    free_body(c);
     if (busy) return pool_busy(c, extra_headers);
     send_json_heap(c, pc.status, pc.json, extra_headers);
     return pc.status;
@@ -424,7 +441,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
     /* Heap, not the 256 KiB fiber stack, and not static: sending can park
      * this proc on a slow client while another scrape runs. */
     enum { METRICS_CAP = 65536 };
-    char *buf = (char *)malloc(METRICS_CAP);
+    char *buf = c->out = (char *)malloc(METRICS_CAP);
     if (!buf) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     size_t n = metrics_render(&ctx->metrics, buf, METRICS_CAP);
     /* Phase 23: generation slots (engine units) and the parallel KV. */
@@ -498,6 +515,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "davros_connections_deferred_total %lld\n",
             fd_high > 0 ? fd_high - 1 : 0, (long long)xtc_res_rejects(&ctx->net_res, XTC_RES_FDS));
     send_response_ex(c, 200, "text/plain; version=0.0.4", buf, 0, extra_headers);
+    c->out = NULL;
     free(buf);
 }
 
@@ -526,6 +544,7 @@ static int handle_debug(Conn *c, ApiContext *ctx, const char *what, const char *
     }
     DebugCapture d = { dial9, NULL, 0, -1 };
     if (run_on_pool(pool_debug_capture, &d) != 0) return pool_busy(c, extra_headers);
+    c->out = d.buf;
     if (d.rc != 0) { send_error_ex(c, 500, "Could not capture the runtime state", extra_headers); return 500; }
     char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
@@ -535,6 +554,7 @@ static int handle_debug(Conn *c, ApiContext *ctx, const char *what, const char *
     c->dl = io_deadline(ctx);
     if (n > 0 && (size_t)n < sizeof(hdr)) (void)conn_write_all(c->fd, hdr, (size_t)n, c->dl);
     (void)conn_write_all(c->fd, d.buf, d.len, c->dl);
+    c->out = NULL;
     free(d.buf);
     return 200;
 }
@@ -569,15 +589,15 @@ static int extract_id_field(const char *json_body, char *out, size_t out_cap) {
 
 static void handle_cancel(Conn *c, const char *body_start, size_t body_len,
                           ApiContext *ctx, const char *extra_headers) {
-    char *body = copy_body(body_start, body_len);
+    char *body = copy_body(c, body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     char id[48];
     if (!extract_id_field(body, id, sizeof(id))) {
-        free(body);
+        free_body(c);
         send_error_ex(c, 400, "Missing 'id' field", extra_headers);
         return;
     }
-    free(body);
+    free_body(c);
     int matched = engine_call(&ctx->engine, ENGINE_CANCEL_BY_ID, id, 5LL * 1000 * 1000 * 1000);
     if (matched == 1) {
         metrics_record_cancel(&ctx->metrics);
@@ -876,11 +896,17 @@ static int pool_parse(void *arg) {
     return 0;
 }
 
-/* Output side of one chat request, on the request proc. */
-typedef struct {
+/* Who owns ChatOut.cj (engine.h: the engine from engine_admit until it
+ * hands the job back with DONE or REJECTED). */
+enum { CJ_NONE = 0, CJ_OURS, CJ_ENGINE };
+
+/* Output side of one chat request, on the request proc (heap: Conn.chat). */
+typedef struct ChatOut {
     Conn        *c;
     ApiContext  *ctx;
     ChatJob     *cj;
+    int          job_state;        /* CJ_*: who owns cj */
+    void        *msg;              /* the engine message being handled (xtc_free'd by its handler) */
     const char  *extra_headers;
     int          stream;
     int          headers_sent;
@@ -925,9 +951,11 @@ static char *completion_json(const ChatJob *cj, const char *text, const char *fi
 /* One SSE event "data: <json>\n\n". Returns 0, or -1 when the client left. */
 static int sse_event(Conn *c, char *json, int64_t dl) {
     if (!json) return -1;
+    c->out = json;
     int rc = conn_write_all(c->fd, "data: ", 6, dl) == 0 &&
              conn_write_all(c->fd, json, strlen(json), dl) == 0 &&
              conn_write_all(c->fd, "\n\n", 2, dl) == 0 ? 0 : -1;
+    c->out = NULL;
     free(json);
     return rc;
 }
@@ -1046,8 +1074,9 @@ static void chat_out_finish(ChatOut *o) {
         sse_write_done_dl(o->c->fd, raw_id, finish_reason, gs->prompt_tokens,
                           gs->completion_tokens, gs->cached_tokens, io_deadline(o->ctx));
     } else if (o->cj->completions) {
-        char *json = completion_json(o->cj, o->accum ? o->accum : "", finish_reason, 1);
+        char *json = o->c->out = completion_json(o->cj, o->accum ? o->accum : "", finish_reason, 1);
         send_response_ex(o->c, 200, "application/json", json, 0, o->ok_headers);
+        o->c->out = NULL;
         free(json);
     } else {
         /* 2026-07-15: build the JSON body first so Content-Length is right. */
@@ -1056,7 +1085,9 @@ static void chat_out_finish(ChatOut *o) {
                                                  gs->cached_tokens);
         if (json && job->mcts.simulations > 0) json = append_mcts_json(json, &job->mcts_result);
         else if (json && job->best_of > 1) json = append_best_of_json(json, &job->best_of_result);
+        o->c->out = json;
         send_response_ex(o->c, 200, "application/json", json, 0, o->ok_headers);
+        o->c->out = NULL;
         free(json);
     }
 }
@@ -1111,18 +1142,22 @@ static int completion_prompt(const char *body, ChatJob *cj, const char **why) {
 static void handle_chat_completions(Conn *c, const char *body_start, size_t body_len,
                                     ApiContext *ctx, const char *extra_headers, int completions) {
     int64_t t_arrival = xtc_clock_mono();   /* TTFT / e2e start: the body is read */
-    char *body = copy_body(body_start, body_len);
+    /* Everything below that the proc holds across a park hangs off c (body,
+     * c->chat with the job and the reply text, c->out): request_release
+     * frees it on every exit, so the early returns free nothing here. */
+    char *body = copy_body(c, body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return; }
-    ChatJob *cj = (ChatJob *)calloc(1, sizeof(*cj));
-    if (!cj) { free(body); send_error_ex(c, 500, "OOM", extra_headers); return; }
+    ChatOut *o = c->chat = (ChatOut *)calloc(1, sizeof(*o));
+    ChatJob *cj = o ? (ChatJob *)calloc(1, sizeof(*cj)) : NULL;
+    if (!cj) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    o->c = c; o->ctx = ctx; o->extra_headers = extra_headers;
+    o->cj = cj;
+    o->job_state = CJ_OURS;
     cj->ctx = ctx;
     cj->completions = completions;
     chat_request_init(&cj->req);
     ParseCall pc = { cj, body, TN_OK };
     if (body_len > HTTP_PARSE_ON_POOL && run_on_pool(pool_parse, &pc) != 0) {   /* image uploads */
-        chat_request_free(&cj->req);
-        free(cj);
-        free(body);
         (void)pool_busy(c, extra_headers);
         return;
     }
@@ -1140,9 +1175,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
             cj->req.unsupported = "suffix", cj->req.unsupported_why = "suffix is not supported";
         free(sfx);
     }
-    free(body);
+    free_body(c);
     if (pc.rc != TN_OK) {
-        chat_job_free(&cj->job);
         send_error_ex(c, 400, "Invalid JSON in request body", extra_headers);
         return;
     }
@@ -1151,12 +1185,10 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         snprintf(eb, sizeof(eb),
                  "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\",\"param\":\"prompt\"}}",
                  prompt_why);
-        chat_job_free(&cj->job);
         send_response_ex(c, 400, "application/json", eb, 0, extra_headers);
         return;
     }
     if (!completions && cj->req.num_messages == 0) {
-        chat_job_free(&cj->job);
         send_error_ex(c, 400, "No messages in request", extra_headers);
         return;
     }
@@ -1169,14 +1201,12 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                  "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\","
                  "\"param\":\"%s\",\"code\":\"unsupported_parameter\"}}",
                  cj->req.unsupported_why, cj->req.unsupported);
-        chat_job_free(&cj->job);
         send_response_ex(c, 400, "application/json", body, 0, extra_headers);
         return;
     }
     const char *why = NULL;
     int st = chat_job_build(cj, &why);
     if (st != 0) {
-        chat_job_free(&cj->job);
         send_error_ex(c, st, why, extra_headers);
         return;
     }
@@ -1193,38 +1223,37 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
      * right after taking the job (its successor answers; see the DOWN case). */
     if (!atomic_load(&ctx->running) || xtc_pid_is_none(eng) ||
         engine_admit(&ctx->engine, &cj->job) != 0) {
-        chat_job_free(&cj->job);
         send_error_ex(c, 503, "Server is shutting down", extra_headers);
         return;
     }
+    o->job_state = CJ_ENGINE;       /* until DONE / REJECTED hands it back */
 
-    ChatOut o;
-    memset(&o, 0, sizeof(o));
-    o.c = c; o.ctx = ctx; o.cj = cj; o.extra_headers = extra_headers;
-    o.t_arrival = t_arrival;
-    snprintf(o.ok_headers, sizeof(o.ok_headers), "%sX-Davros-Seed: %lld\r\n",
+    o->t_arrival = t_arrival;
+    snprintf(o->ok_headers, sizeof(o->ok_headers), "%sX-Davros-Seed: %lld\r\n",
              extra_headers ? extra_headers : "", cj->job.gp.seed);
-    o.stream = cj->req.stream;
+    o->stream = cj->req.stream;
     int owned = 0;                  /* the engine handed the job back */
     while (!owned) {
         /* Wait for engine messages; also notice the client hanging up. */
         uint32_t rev = 0;
-        int rc = o.client_gone ? XTC_E_INVAL
+        int rc = o->client_gone ? XTC_E_INVAL
                                : xtc_proc_wait_fd(c->fd, XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR, -1, &rev);
         if (rc == XTC_OK && (rev & (XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR))) {
             char tmp[256];
             long n = conn_read_some(c->fd, tmp, sizeof(tmp), conn_deadline(1));
             if (n <= 0 || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {   /* EOF: the client left */
-                o.client_gone = 1;
-                cancel_own_job(&o);
+                o->client_gone = 1;
+                cancel_own_job(o);
             }
         }
         void *msg = NULL;
         size_t sz = 0;
-        while (xtc_recv(&msg, &sz, o.client_gone ? -1 : 0) == XTC_OK) {
+        while (xtc_recv(&msg, &sz, o->client_gone ? -1 : 0) == XTC_OK) {
             xtc_down_info_t di = XTC_DOWN_INFO_INIT;
             uint8_t kind = sz ? ((uint8_t *)msg)[0] : 0;
+            o->msg = msg;
             if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) {
+                o->msg = NULL;
                 xtc_free(msg);
                 if (xtc_pid_eq(di.pid, eng)) {
                     /* The engine went down holding our job. Its successor
@@ -1232,56 +1261,59 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                      * (P3), so follow the restart. */
                     eng = engine_wait_restart(&ctx->engine, eng, ENGINE_RESTART_WAIT_NS);
                     if (xtc_pid_is_none(eng)) {
-                        /* shortcut: cj is leaked: no engine came back (the app is stopping
-                         * or gave up restarting), and the device may still hold the job;
+                        /* shortcut: cj is leaked (request_release leaves a job the
+                         * engine holds): no engine came back (the app is stopping or
+                         * gave up restarting), and the device may still hold the job;
                          * the process is about to exit. */
-                        if (!o.client_gone) {
-                            if (o.headers_sent) send_sse_error(c, "Engine unavailable");
+                        if (!o->client_gone) {
+                            if (o->headers_sent) send_sse_error(c, "Engine unavailable");
                             else send_error_ex(c, 503, "Engine unavailable", extra_headers);
                         }
-                        free(o.accum);
                         return;
                     }
                 }
                 continue;
             }
             if (kind == ENGINE_PIECES) {
-                chat_out_pieces(&o, (const char *)msg + 1, sz - 1);
+                chat_out_pieces(o, (const char *)msg + 1, sz - 1);
+                XTC_INJECTION_POINT("davros.request.pieces");   /* tests: fault while the engine holds the job */
             } else if (kind == ENGINE_QUEUED && sz >= sizeof(EngineQueuedMsg)) {
                 /* Phase 23 stage 1: streaming clients see their position
                  * (also a keep-alive). A failed write means they left. */
-                if (o.stream && !o.client_gone) {
-                    chat_out_headers(&o);
+                if (o->stream && !o->client_gone) {
+                    chat_out_headers(o);
                     char line[64];
                     int ln = snprintf(line, sizeof(line), ": queued %d\n\n",
                                       ((EngineQueuedMsg *)msg)->position);
                     if (conn_write_all(c->fd, line, (size_t)ln, io_deadline(ctx)) != 0) {
-                        o.client_gone = 1;
-                        cancel_own_job(&o);
+                        o->client_gone = 1;
+                        cancel_own_job(o);
                     }
                 }
             } else if (kind == ENGINE_STARTED) {
-                o.t_started = xtc_clock_mono();
+                o->t_started = xtc_clock_mono();
                 (void)xtc_proc_set_class(ctx->cls_stream);   /* tokens follow: latency class */
-                if (o.stream && !o.client_gone) chat_out_headers(&o);
+                if (o->stream && !o->client_gone) chat_out_headers(o);
             } else if (kind == ENGINE_DONE) {
                 owned = 1;
+                o->job_state = CJ_OURS;
             } else if (kind == ENGINE_REJECTED) {
                 owned = 1;
+                o->job_state = CJ_OURS;
                 metrics_record_rejection(&ctx->metrics, cj->job.reject_status);
-                if (!o.client_gone) {
-                    if (o.headers_sent) send_sse_error(c, cj->job.reject_why);
+                if (!o->client_gone) {
+                    if (o->headers_sent) send_sse_error(c, cj->job.reject_why);
                     else send_error_ex(c, cj->job.reject_status, cj->job.reject_why, extra_headers);
                 }
-                o.client_gone = 1;   /* nothing more to send */
+                o->client_gone = 1;   /* nothing more to send */
             }
+            o->msg = NULL;
             xtc_free(msg);
             if (owned) break;
         }
     }
-    if (cj->job.reject_status == 0) chat_out_finish(&o);
-    free(o.accum);
-    chat_job_free(&cj->job);
+    XTC_INJECTION_POINT("davros.request.done");   /* tests: fault once the job is ours again */
+    if (cj->job.reject_status == 0) chat_out_finish(o);
 }
 
 /* ── Per-connection request proc ─────────────────────────────────────────── */
@@ -1538,10 +1570,51 @@ static void handle_connection(Conn *c) {
     metrics_record_request(&ctx->metrics, status);
 }
 
+static int match_handback(const void *data, size_t size, void *ud) {
+    if (size < sizeof(EngineJobMsg)) return 0;
+    EngineJobMsg m;
+    memcpy(&m, data, sizeof(m));
+    return (m.kind == ENGINE_DONE || m.kind == ENGINE_REJECTED) && m.job == (EngineJob *)ud;
+}
+
+/* xtc_scope finalizer of a request proc (2026-11-12): frees what the proc
+ * holds across parks, on xtc_scope_close and when a contained fault or a kill
+ * unwinds it. Before, these were freed on the normal path only; a fault or a
+ * kill mid-request leaked them. The chat job is freed only while it is the
+ * request's (engine.h ownership): one the engine holds is the engine's to
+ * free (its DONE send fails, or it sees this proc's DOWN), unless its
+ * DONE / REJECTED already reached this mailbox, which makes it ours again. */
+static void request_release(void *arg) {
+    Conn *c = (Conn *)arg;
+    ChatOut *o = c->chat;
+    if (o) {
+        if (o->msg) xtc_free(o->msg);
+        void *m = NULL;
+        size_t sz = 0;
+        if (o->job_state == CJ_ENGINE &&
+            xtc_recv_match(match_handback, &o->cj->job, &m, &sz, 0) == XTC_OK) {
+            xtc_free(m);
+            o->job_state = CJ_OURS;
+        }
+        if (o->job_state == CJ_OURS) chat_job_free(&o->cj->job);
+        free(o->accum);
+        free(o);
+        c->chat = NULL;
+    }
+    free(c->out);
+    c->out = NULL;
+    free(c->body);
+    c->body = NULL;
+    free(c->recv_buf);
+    c->recv_buf = NULL;
+}
+
 /* At-exit hook of a request proc: runs on a normal return, after a contained
  * fault and after a kill (the shutdown drain kills request procs that are
  * still reading, and any left at its deadline), so the connection count, the
- * groups and the gate stay right and the Conn is freed on every path. */
+ * groups and the gate stay right and the Conn is freed on every path. Runs
+ * after the scope's request_release (libxtc releases tracked resources and
+ * scopes before the at-exit hooks). */
 static void request_exited(void *arg) {
     Conn *c = (Conn *)arg;
     ApiContext *ctx = c->ctx;
@@ -1549,7 +1622,6 @@ static void request_exited(void *arg) {
     (void)xtc_pg_leave(reg, REQ_GROUP_READING, xtc_self());
     (void)xtc_pg_leave(reg, REQ_GROUP, xtc_self());
     metrics_connection_closed(&ctx->metrics);
-    free(c->recv_buf);
     if (c->in_gate) (void)xtc_gate_leave(ctx->req_gate);
     free(c);
 }
@@ -1571,7 +1643,12 @@ static void request_main(void *arg) {
         xtc_reg_t *reg = xtc_app_registry(ctx->app);
         (void)xtc_pg_join(reg, REQ_GROUP, xtc_self());
         (void)xtc_pg_join(reg, REQ_GROUP_READING, xtc_self());   /* left once the request is read */
+        /* Recovery runs LIFO: this scope's finalizer before the fd close. */
+        xtc_scope_t *sc = xtc_scope_open();
+        if (sc && xtc_scope_defer(sc, request_release, c) != XTC_OK) { xtc_scope_close(sc); sc = NULL; }
         handle_connection(c);
+        if (sc) xtc_scope_close(sc);
+        else request_release(c);    /* no scope (registry full): the normal path still frees */
     }
     (void)xtc_proc_recovery_untrack_fd(c->fd);
     xtc_net_close(c->fd);
