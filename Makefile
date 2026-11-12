@@ -131,7 +131,10 @@ LIB_OBJS := $(filter-out build/cli/main.o, $(OBJS))
 XTC_SRC   := third_party/libxtc
 XTC_BUILD := build/xtc
 XTC_LIB   := $(XTC_BUILD)/libxtc.a
-XTC_CONF  := --with-tls=none --with-accel=no $(if $(filter Linux,$(UNAME_S)),--with-io-backend=epoll)
+# --with-accel=auto (Linux): xtc_accel_wait_fence parks the engine's
+# fence-waiter proc on the GPU step's sync_file. Without it (other OSes) the
+# call is XTC_E_NOSYS and the device thread waits for the GPU itself.
+XTC_CONF  := --with-tls=none $(if $(filter Linux,$(UNAME_S)),--with-accel=auto --with-io-backend=epoll,--with-accel=no)
 XTC_INC   := -isystem $(XTC_SRC)/src/inc -isystem $(XTC_BUILD)
 XTC_CFLAGS = $(filter-out -std=% -W% -I% -D% -MMD -MP -isystem $(XTC_SRC)/src/inc $(XTC_BUILD),$(CFLAGS))
 CFLAGS_COMMON += $(XTC_INC)
@@ -366,7 +369,8 @@ endif
 # This rule must appear BEFORE the generic pattern rule to take precedence.
 build/tests/test_simd_vnni: tests/test_simd_vnni.c $(LIB_OBJS) $(XTC_LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS_DEBUG) $(SIMD_TEST_FLAGS) -o $@ $< $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) -lstdc++
+	$(CC) $(CFLAGS_DEBUG) $(SIMD_TEST_FLAGS) -MF $@.d -c -o $@.o $<
+	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS_DEBUG)) $(SIMD_TEST_FLAGS) -o $@ $@.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
 
 # When the library objects are a sanitizer build (last variant was `debug`),
 # links that don't use CFLAGS_DEBUG still need the ASan/UBSan runtime.
@@ -388,9 +392,13 @@ build/tests/test_q2k_matvec: tests/test_q2k_matvec.c $(LIB_OBJS) $(XTC_LIB)
 	$(CC) $(CFLAGS_RELEASE) -c -o build/tests/test_q2k_matvec.o tests/test_q2k_matvec.c
 	$(CXX) -o $@ build/tests/test_q2k_matvec.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) $(SAN_LINK_FLAGS)
 
+# Compiled as C, linked by the C++ driver: chat_template.o is C++, and clang's
+# UBSan needs its C++ runtime (vptr checks) linked, which `clang -lstdc++`
+# does not do (Ubuntu clang 18; 2026-11-12).
 build/tests/%: tests/%.c $(LIB_OBJS) $(XTC_LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS_DEBUG) -MF $@.d -o $@ $< $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) -lstdc++
+	$(CC) $(CFLAGS_DEBUG) -MF $@.d -c -o $@.o $<
+	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS_DEBUG)) -o $@ $@.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
 
 # ── Convenience targets ────────────────────────────────────────────────────
 

@@ -5,6 +5,14 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-11.
 
+### 2026-11-12 — clang test linking only worked with nix's clang
+- `make test CC=clang` passed on werk, where clang came from `nix shell nixpkgs#clang`, and
+  failed to link 16 test binaries on the Ubuntu 24.04 EC2 dev host (clang 18): the tests are
+  linked with `clang ... -lstdc++`, and chat_template.o (C++, built with
+  `-fsanitize=undefined`) needs UBSan's C++ runtime (`__ubsan_vptr_type_cache`), which only the
+  C++ driver links. Fix: compile tests as C, link with `$(CXX)`. Prevention: run the matrix on
+  a stock distribution toolchain, not only the nix one (the EC2 dev host now does).
+
 ### 2026-11-12 — A shader assumed the subgroup layout; a benchmark recorded a stale version
 - `matvec.comp` split a 256-thread workgroup into rows of 32 threads and summed each row with
   `subgroupAdd`, assuming each subgroup is a run of consecutive invocations inside one row.

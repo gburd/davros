@@ -59,6 +59,8 @@ enum {
     ENGINE_CANCEL_BY_ID,      /* request -> engine: EngineCancelMsg, replies ENGINE_REPLY */
     ENGINE_CLEAR_CACHES,      /* request -> engine: EngineCancelMsg (reply_to only), replies ENGINE_REPLY */
     ENGINE_MEM_PRESSURE,      /* libxtc PSI listener -> engine: drop the prompt-snapshot store (no reply) */
+    ENGINE_FENCE_WAIT,        /* engine -> fence waiter: EngineFenceMsg (wait on fd) */
+    ENGINE_FENCE_DONE,        /* fence waiter -> engine: EngineFenceMsg (fd signalled; rc) */
     ENGINE_QUEUED = 0x20,     /* engine -> request: EngineQueuedMsg */
     ENGINE_STARTED,           /* engine -> request: EngineJobMsg */
     ENGINE_PIECES,            /* engine/device -> request: kind byte, then NUL-separated pieces */
@@ -126,6 +128,7 @@ typedef struct { uint8_t kind; EngineJob *job; } EngineJobMsg;
 typedef struct { uint8_t kind; EngineJob *job; int position; } EngineQueuedMsg;
 typedef struct { uint8_t kind; xtc_pid_t reply_to; char public_id[48]; } EngineCancelMsg;
 typedef struct { uint8_t kind; int ok; } EngineReplyMsg;
+typedef struct { uint8_t kind; int fd; uint64_t tag; int rc; } EngineFenceMsg;
 
 /* How the engine reaches its device: the DeviceWorker by default (ops NULL).
  * Tests substitute a device that runs as a libxtc proc on the virtual clock,
@@ -153,6 +156,12 @@ typedef struct EngineShared {
     DeviceWorker             *device;
     const EngineDeviceOps    *device_ops;    /* NULL = device_worker_* on `device` */
     void                     *device_ctx;    /* the ops' device, when device_ops is set */
+    /* GPU steps (2026-11-12): the device thread submits and returns; a
+     * fence-waiter proc on this loop parks on the step's sync_file with
+     * xtc_accel_wait_fence (no OS thread held while the GPU runs) and tells
+     * the engine; the device thread then collects the logits. NULL loop, or
+     * a libxtc built without accel support: the device thread waits. */
+    xtc_loop_t               *loop;
     int                       capacity;      /* units: --parallel slots, >= 1 */
     int                       max_waiting;   /* --queue-size (0 = 429 when busy) */
     int                       queue_timeout_s;
@@ -183,6 +192,8 @@ typedef struct EngineShared {
     atomic_llong              kv_committed;  /* batch core KV positions */
     atomic_int                cancelled_total;
     atomic_int                restarts;      /* engine incarnations after the first */
+    xtc_atomic_pid_t          fence_waiter;  /* the GPU fence-waiter proc, or none (/debug/procs) */
+    atomic_ullong             fence_waits;   /* GPU steps completed through a fence wait */
     atomic_int                recovering;    /* 1 between a restart and the device going idle */
     atomic_int                hung;          /* a device job passed step_timeout_s */
     atomic_int                pressure_drops; /* prompt stores dropped for memory pressure */

@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(DAVROS_HAS_VULKAN)
 static int argmax(const float *x, int n) {
     int b = 0;
     for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i;
@@ -36,6 +37,7 @@ static double rel_l2(const float *a, const float *b, int n) {
     for (int i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
     return sqrt(num / (den > 0 ? den : 1));
 }
+#endif
 
 int main(void) {
     tn_simd_init();

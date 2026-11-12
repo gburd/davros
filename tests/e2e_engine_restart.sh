@@ -14,6 +14,14 @@
 #   - /metrics davros_engine_restarts_total is 2;
 #   - SIGTERM still drains and the process exits 0.
 # Usage: tests/e2e_engine_restart.sh <model.gguf>
+# E2E_SERVER_ARGS: extra server flags ("--device vulkan"); with
+# E2E_TEST_FAULT=fence the fault fires while a GPU step is in flight, after
+# its fence went to the fence-waiter proc (default: engine). That needs a
+# GPU whose steps are still running when their fence is exported (NVIDIA,
+# Intel, AMD); on llvmpipe every step is done by then (the fence comes back
+# as -1), the point is never reached, and the script says so and exits 0.
+# The "queued request" check needs one generation slot (B must wait behind
+# A): do not pass --parallel N > 1 in E2E_SERVER_ARGS.
 set -u
 MODEL="${1:?usage: e2e_engine_restart.sh <model.gguf>}"
 BIN="./davros"
@@ -28,15 +36,27 @@ cleanup() { [ -n "${KEEP_LOG:-}" ] && cp "$TMP/server.log" "$KEEP_LOG"; [ -n "$S
 trap cleanup EXIT
 
 # The fault guard is off by default under the sanitizers; force it on here.
-DAVROS_TEST_FAULT=engine DAVROS_FAULT_GUARD=1 \
+# shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
+DAVROS_TEST_FAULT=${E2E_TEST_FAULT:-engine} DAVROS_FAULT_GUARD=1 \
     $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check \
-    --queue-size 4 > "$TMP/server.log" 2>&1 &
+    --queue-size 4 ${E2E_SERVER_ARGS:-} > "$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 240); do
     curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
     sleep 0.5
 done
 grep -q 'test fault armed' "$TMP/server.log" || { fail "server did not arm the test fault"; cat "$TMP/server.log"; exit 1; }
+if [ "${E2E_TEST_FAULT:-engine}" = fence ]; then
+    # The fence point exists only where a step's fence is exported while the
+    # step still runs: one short GPU request, then davros_gpu_fence_waits_total.
+    curl -s -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/completions" -H "Content-Type: application/json" \
+        -d '{"prompt":"Hello","max_tokens":4,"temperature":0}'
+    fw=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_gpu_fence_waits_total/{print $2}')
+    if [ "${fw:-0}" = 0 ]; then
+        echo "  (skipped: this device finishes each step before its fence is exported; no fence waits)"
+        exit 0
+    fi
+fi
 
 chat() {  # chat <content> <max_tokens> <out-prefix> [extra json]
     curl -s -D "$3.hdr" -o "$3.json" -w '%{http_code}' -X POST \

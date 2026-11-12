@@ -43,6 +43,17 @@ void vk_model_free(VkModel *m);
 int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *slot,
                      const unsigned char *want, int n, float *logits);
 
+/* vk_model_forward in two halves (2026-11-12), so the wait for the device
+ * can happen elsewhere: begin records and submits the step and returns its
+ * completion as a sync_file fd in *fence_fd (-1: already complete, or the
+ * device cannot export one). After the fd signalled (or at once for -1),
+ * end copies the logits out (logits NULL: discards them). The caller
+ * closes the fd. One step in flight
+ * at a time; the next begin needs the previous end. */
+int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const int *slot,
+                           const unsigned char *want, int n, int *fence_fd);
+int vk_model_forward_end(VkModel *m, float *logits);
+
 /* Bytes of device memory the model holds (weights + KV + scratch). */
 size_t vk_model_device_bytes(const VkModel *m);
 

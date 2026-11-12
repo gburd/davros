@@ -28,6 +28,11 @@ struct VkCtx {
     VkCommandPool    pool;
     VkCommandBuffer  cmd;
     VkFence          fence;
+    /* VK_KHR_external_fence_fd with SYNC_FD export: vk_submit_async hands
+     * the step's completion out as a pollable sync_file fd (libxtc parks a
+     * fiber on it: xtc_accel_wait_fence). */
+    int              fence_fd_ok;
+    PFN_vkGetFenceFdKHR get_fence_fd;
     VkPhysicalDeviceMemoryProperties mem;
     VkPhysicalDeviceProperties props;
     uint32_t         subgroup;
@@ -249,9 +254,24 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         set_err(err, err_cap, "device lacks 8/16-bit storage or int64", VK_ERROR_FEATURE_NOT_PRESENT);
         vkDestroyInstance(c->inst, NULL); free(c); return NULL;
     }
-    const char *exts[1] = { VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME };
+    /* SYNC_FD fence export (Linux drivers: NVIDIA, Mesa); off elsewhere and
+     * with DAVROS_VK_NO_FENCE_FD=1 (the step then waits on the device thread). */
+    {
+        VkPhysicalDeviceExternalFenceInfo fi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO, NULL,
+                                                 VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+        VkExternalFenceProperties fp = { VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES, NULL, 0, 0, 0 };
+        vkGetPhysicalDeviceExternalFenceProperties(c->phys, &fi, &fp);
+        const char *nf = getenv("DAVROS_VK_NO_FENCE_FD");
+        c->fence_fd_ok = has_device_ext(c->phys, VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME) &&
+                         (fp.externalFenceFeatures & VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT) &&
+                         !(nf && nf[0] == '1');
+    }
+    const char *exts[2];
+    uint32_t n_ext = 0;
+    if (c->coopmat) exts[n_ext++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+    if (c->fence_fd_ok) exts[n_ext++] = VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2, 0, 1, &qci, 0, NULL,
-                               c->coopmat ? 1u : 0u, c->coopmat ? exts : NULL, NULL };
+                               n_ext, n_ext ? exts : NULL, NULL };
     r = vkCreateDevice(c->phys, &dci, NULL, &c->dev);
     if (r != VK_SUCCESS) { set_err(err, err_cap, "vkCreateDevice failed", r); vkDestroyInstance(c->inst, NULL); free(c); return NULL; }
     vkGetDeviceQueue(c->dev, c->qfam, 0, &c->queue);
@@ -261,8 +281,14 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, c->pool,
                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
     vkAllocateCommandBuffers(c->dev, &cai, &c->cmd);
-    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
+    VkExportFenceCreateInfo efi = { VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO, NULL,
+                                    VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, c->fence_fd_ok ? &efi : NULL, 0 };
     vkCreateFence(c->dev, &fci, NULL, &c->fence);
+    if (c->fence_fd_ok) {
+        c->get_fence_fd = (PFN_vkGetFenceFdKHR)vkGetDeviceProcAddr(c->dev, "vkGetFenceFdKHR");
+        if (!c->get_fence_fd) c->fence_fd_ok = 0;
+    }
     const char *prof = getenv("DAVROS_VK_PROFILE");
     if (prof && prof[0] == '1' && c->props.limits.timestampComputeAndGraphics) {
         VkQueryPoolCreateInfo qpi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0,
@@ -365,14 +391,17 @@ void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_
     vkCmdCopyBuffer(c->cmd, src->buf, dst->buf, 1, &rg);
 }
 
-int vk_submit_wait(VkCtx *c) {
+static int submit(VkCtx *c) {
     if (vkEndCommandBuffer(c->cmd) != VK_SUCCESS) return -1;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &c->cmd, 0, NULL };
     vkResetFences(c->dev, 1, &c->fence);
-    if (vkQueueSubmit(c->queue, 1, &si, c->fence) != VK_SUCCESS) return -1;
-    VkResult r = vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+    return vkQueueSubmit(c->queue, 1, &si, c->fence) == VK_SUCCESS ? 0 : -1;
+}
+
+/* After the submit completed: GPU timestamps into the per-pipe totals. */
+static void collect_profile(VkCtx *c) {
     c->prof_host_ns += now_ns();
-    if (r == VK_SUCCESS && c->qp && c->nq > 0) {
+    if (c->qp && c->nq > 0) {
         static uint64_t ts[2 * VK_PROF_MAX];
         if (vkGetQueryPoolResults(c->dev, c->qp, 0, 2 * c->nq, sizeof(uint64_t) * 2 * c->nq, ts,
                                   sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
@@ -385,8 +414,39 @@ int vk_submit_wait(VkCtx *c) {
         }
         c->prof_submits++;
     }
+}
+
+int vk_submit_wait(VkCtx *c) {
+    if (submit(c) != 0) return -1;
+    VkResult r = vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+    if (r == VK_SUCCESS) collect_profile(c);
     return r == VK_SUCCESS ? 0 : -1;
 }
+
+int vk_has_fence_fd(const VkCtx *c) { return c && c->fence_fd_ok; }
+
+int vk_submit_async(VkCtx *c, int *fence_fd) {
+    *fence_fd = -1;
+    if (!c->fence_fd_ok) return vk_submit_wait(c);
+    if (submit(c) != 0) return -1;
+    /* SYNC_FD export has copy transference: the VkFence is reset by the
+     * export, and the completion lives in the fd from here on. -1 with
+     * VK_SUCCESS means the work had already finished. */
+    VkFenceGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, NULL, c->fence,
+                               VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+    int fd = -1;
+    if (c->get_fence_fd(c->dev, &gi, &fd) != VK_SUCCESS) {
+        /* Export failed: fall back to waiting here. The fence is still armed. */
+        VkResult r = vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+        if (r == VK_SUCCESS) collect_profile(c);
+        return r == VK_SUCCESS ? 0 : -1;
+    }
+    *fence_fd = fd;
+    if (fd < 0) collect_profile(c);
+    return 0;
+}
+
+void vk_submit_collect(VkCtx *c) { collect_profile(c); }
 
 int vk_upload(VkCtx *c, VkBuf *dst, size_t dst_off, const void *src, size_t bytes) {
     const char *p = (const char *)src;
@@ -520,5 +580,8 @@ int vk_profiling(const VkCtx *c) { (void)c; return 0; }
 void vk_pipe_set_name(VkPipe *p, const char *name) { (void)p; (void)name; }
 void vk_profile_report(VkCtx *c, VkPipe *const *pipes, int n, FILE *f) { (void)c; (void)pipes; (void)n; (void)f; }
 int vk_submit_wait(VkCtx *c) { (void)c; return -1; }
+int vk_has_fence_fd(const VkCtx *c) { (void)c; return 0; }
+int vk_submit_async(VkCtx *c, int *fence_fd) { (void)c; *fence_fd = -1; return -1; }
+void vk_submit_collect(VkCtx *c) { (void)c; }
 
 #endif

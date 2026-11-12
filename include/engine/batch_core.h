@@ -76,6 +76,17 @@ void batch_core_add(BatchCore *bc, BatchCoreJob *job);
 /* One iteration (device thread). */
 void batch_core_iterate(BatchCore *bc);
 
+/* The same iteration, stopping after the GPU step is submitted (2026-11-12).
+ * Returns 1 with the step in flight: *fence_fd is a sync_file that becomes
+ * readable when the GPU is done, owned by the caller, and the caller then
+ * calls batch_core_complete (device thread) before anything else touches the
+ * core. Returns 0 when the iteration completed (no GPU, no step, or the step
+ * already finished); *fence_fd is -1. */
+int  batch_core_iterate_async(BatchCore *bc, int *fence_fd);
+void batch_core_complete(BatchCore *bc);
+int  batch_core_pending(const BatchCore *bc);   /* a step awaits batch_core_complete */
+int  batch_core_gpu(const BatchCore *bc);       /* the core steps on a GPU */
+
 /* 1 while any job is queued, staged or running. */
 int batch_core_busy(const BatchCore *bc);
 

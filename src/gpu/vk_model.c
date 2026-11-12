@@ -9,7 +9,10 @@
 #include "transformer/forward.h"
 #include "math/rope.h"
 
+#include <errno.h>
 #include <math.h>
+#include <poll.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +48,8 @@ struct VkModel {
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
     VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_silu, *p_add;
     int attn_kind;                        /* VK_ATTN_HEAD or VK_ATTN_GQA */
+    int pending_nw;                       /* logits rows of the submitted step */
+    int pending_fd;                       /* the step's completion went out as an fd */
     uint32_t rpw;                         /* weight rows per matvec workgroup */
     size_t device_bytes;
 };
@@ -337,7 +342,25 @@ static void add_bias(VkModel *m, VkBuf *x, VkBuf *b, int rows, int width) {
 
 int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *slot,
                      const unsigned char *want, int n, float *logits) {
+    int fd = -1;
+    if (vk_model_forward_begin(m, tokens, pos, slot, want, n, &fd) != 0) return -1;
+    if (fd >= 0) {
+        /* The caller wants a synchronous step: wait on the sync_file here. */
+        struct pollfd pf = { fd, POLLIN, 0 };
+        int r;
+        do r = poll(&pf, 1, 60 * 1000);
+        while (r < 0 && errno == EINTR);
+        close(fd);
+        if (r <= 0) return -1;
+    }
+    return vk_model_forward_end(m, logits);
+}
+
+int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const int *slot,
+                           const unsigned char *want, int n, int *fence_fd) {
+    *fence_fd = -1;
     if (!m || n <= 0 || n > m->max_rows) return -1;
+    m->pending_nw = 0;
     const Config *cfg = m->cfg;
     int dim = m->dim, kvd = m->kv_dim, hid = m->hidden;
     /* Host side: embeddings, positions, slots into the mapped meta buffer. */
@@ -417,8 +440,19 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
         vk_barrier(m->vk);
         vk_copy(m->vk, m->logits, 0, m->logits_host, 0, (size_t)nw * m->vocab * 4);
     }
-    if (vk_submit_wait(m->vk) != 0) return -1;
-    if (nw > 0) memcpy(logits, vk_buf_map(m->logits_host), (size_t)nw * m->vocab * sizeof(float));
+    if (vk_submit_async(m->vk, fence_fd) != 0) return -1;
+    m->pending_nw = nw;
+    m->pending_fd = *fence_fd >= 0;
+    return 0;
+}
+
+int vk_model_forward_end(VkModel *m, float *logits) {
+    if (!m) return -1;
+    if (m->pending_fd) vk_submit_collect(m->vk);
+    m->pending_fd = 0;
+    if (m->pending_nw > 0 && logits)
+        memcpy(logits, vk_buf_map(m->logits_host), (size_t)m->pending_nw * m->vocab * sizeof(float));
+    m->pending_nw = 0;
     return 0;
 }
 
@@ -440,6 +474,11 @@ int vk_model_forward(VkModel *m, const int *t, const int *p, const int *s, const
     (void)m; (void)t; (void)p; (void)s; (void)w; (void)n; (void)l;
     return -1;
 }
+int vk_model_forward_begin(VkModel *m, const int *t, const int *p, const int *s, const unsigned char *w, int n, int *fd) {
+    (void)m; (void)t; (void)p; (void)s; (void)w; (void)n; *fd = -1;
+    return -1;
+}
+int vk_model_forward_end(VkModel *m, float *l) { (void)m; (void)l; return -1; }
 size_t vk_model_device_bytes(const VkModel *m) { (void)m; return 0; }
 int vk_model_set_attention(VkModel *m, int kind) { (void)m; (void)kind; return -1; }
 int vk_model_attention(const VkModel *m) { (void)m; return VK_ATTN_HEAD; }

@@ -52,7 +52,8 @@ static int proc_cb(const xtc_proc_info_t *in, void *user) {
     xtc_pid_t engine = xtc_atomic_pid_load(&w->ctx->engine.pid);
     xtc_pid_t listener = xtc_atomic_pid_load(&w->ctx->listener_pid);
     const char *role = xtc_pid_eq(in->pid, engine) ? "engine"
-                     : xtc_pid_eq(in->pid, listener) ? "listener" : NULL;
+                     : xtc_pid_eq(in->pid, listener) ? "listener"
+                     : xtc_pid_eq(in->pid, xtc_atomic_pid_load(&w->ctx->engine.fence_waiter)) ? "gpu-fence" : NULL;
     if (w->n++) jb_raw(w->jb, ",");
     jb_raw(w->jb, "{"); jb_key(w->jb, "pid"); jb_str(w->jb, id);
     jb_raw(w->jb, ","); jb_key(w->jb, "role"); jb_str(w->jb, role);
@@ -199,6 +200,7 @@ static void role_of(const ApiContext *ctx, xtc_pid_t p, JsonBuf *jb) {
     if (xtc_pid_is_none(p)) { jb_str(jb, "thread"); return; }   /* not a proc: the device worker */
     if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->engine.pid))) { jb_str(jb, "engine"); return; }
     if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->listener_pid))) { jb_str(jb, "listener"); return; }
+    if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->engine.fence_waiter))) { jb_str(jb, "gpu-fence"); return; }
     jb_raw(jb, "null");
 }
 

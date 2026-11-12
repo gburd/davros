@@ -12,6 +12,7 @@
  */
 #include "engine/engine.h"
 
+#include <xtc_accel.h>
 #include <xtc_app.h>
 #include <xtc_dump.h>
 #include <xtc_inject.h>
@@ -85,6 +86,17 @@ typedef struct EngineState {
     EngineJob    *core_pending;    /* granted batched jobs not yet added to the core */
     int           n_undelivered;   /* finished jobs whose DONE/REJECTED is not delivered */
     int           shutdown;
+    /* GPU fence path (EngineShared.loop): after the device thread submits a
+     * step it reports DONE with the core pending; the engine hands the fence
+     * fd to the waiter proc and the step continues with a collect job once
+     * the waiter reports ENGINE_FENCE_DONE. */
+    int           fence_pending;   /* the core's step is in flight; fence_fd valid */
+    int           fence_fd;        /* owned here: closed after the waiter is done with it */
+    int           fence_sent;      /* the waiter has the fd */
+    int           collecting;      /* the device runs (or will run) batch_core_complete */
+    int           collect_due;     /* collect not submitted yet (device thread busy) */
+    xtc_pid_t     waiter;          /* fence waiter proc (this incarnation's), or none */
+    uint64_t      fence_waits;     /* GPU steps whose completion came through a fence */
 } Engine;
 
 /* A fault while the job list or queue is half-linked cannot be unwound: the
@@ -310,6 +322,10 @@ static int dev_submit(EngineShared *sh, void (*fn)(void *), void *arg, xtc_pid_t
 }
 
 static int dev_idle(EngineShared *sh) {
+    /* A GPU step in flight (fence pending, collect due) is not idle: the
+     * device still writes the core's buffers. */
+    const Engine *e = sh->state;
+    if (e && (e->fence_pending || e->collect_due)) return 0;
     return sh->device_ops ? sh->device_ops->idle(sh->device_ctx) : device_worker_idle(sh->device);
 }
 
@@ -323,13 +339,132 @@ static void device_run_exclusive(void *arg) {
     job->eng->run_exclusive(job, job->eng->run_exclusive_ud);
 }
 
+/* GPU core iteration (device thread): submits the step and returns, with
+ * the fence fd left for the engine (fence_out). */
+typedef struct { BatchCore *core; int fd; int in_flight; int64_t t_done; } CoreSubmit;
+static CoreSubmit g_core_submit;   /* one device job at a time; read by the engine after DONE */
+
 static void device_run_core(void *arg) {
     batch_core_iterate((BatchCore *)arg);
+}
+
+static void device_run_core_async(void *arg) {
+    CoreSubmit *cs = (CoreSubmit *)arg;
+    cs->in_flight = batch_core_iterate_async(cs->core, &cs->fd);
+    cs->t_done = xtc_clock_mono();
+}
+
+static int64_t g_collect_run_ns;   /* fence trace: time inside batch_core_complete */
+static int64_t g_collect_start_ns; /* fence trace: submit -> the device thread started it */
+static int64_t g_collect_sub_t;
+static void device_run_core_complete(void *arg) {
+    int64_t t0 = xtc_clock_mono();
+    if (g_collect_sub_t) { g_collect_start_ns += t0 - g_collect_sub_t; g_collect_sub_t = 0; }
+    batch_core_complete((BatchCore *)arg);
+    g_collect_run_ns += xtc_clock_mono() - t0;
+}
+
+/* DAVROS_FENCE_TRACE=1: per-step hop latencies of the fence path, summed
+ * and printed every 256 steps (where the extra time goes). */
+static struct {
+    int on;                     /* -1 unknown */
+    int64_t t_submit_done;      /* device thread finished the submit half */
+    int64_t t_engine_got_done;  /* engine handled that DONE */
+    int64_t t_waiter_woke;      /* xtc_accel_wait_fence returned */
+    int64_t t_engine_got_fence; /* engine handled FENCE_DONE */
+    int64_t t_collect_sub;      /* collect submitted */
+    int64_t sum[5], n;
+} g_ft = { -1, 0, 0, 0, 0, 0, { 0 }, 0 };
+
+static void ft_report(void) {
+    if (++g_ft.n % 256) return;
+    double k = 1e3 * (double)g_ft.n;
+    fprintf(stderr, "[fence-trace] %lld steps, us per step: dev->engine %.1f, engine->waiter wake (GPU time) %.1f, "
+            "waiter->engine %.1f, engine->collect submit %.1f, collect run+DONE->engine %.1f (thread wake %.1f, run %.1f)\n",
+            (long long)g_ft.n, g_ft.sum[0] / k, g_ft.sum[1] / k, g_ft.sum[2] / k, g_ft.sum[3] / k, g_ft.sum[4] / k,
+            (double)g_collect_start_ns / k, (double)g_collect_run_ns / k);
+}
+
+/* ── Fence waiter proc ────────────────────────────────────────────────── */
+
+/* Parks on one fence at a time with xtc_accel_wait_fence: a fiber waiting
+ * on the GPU's sync_file through the loop's poller, no OS thread held, and
+ * visible in /debug/procs as parked on an fd. Reports to the engine's
+ * current pid (EngineShared.pid), so a restarted engine gets it. Exits on a
+ * non-fence message (the engine's shutdown). */
+static void fence_waiter_main(void *arg) {
+    EngineShared *sh = (EngineShared *)arg;
+    if (sh->sched_class) (void)xtc_proc_set_class(sh->sched_class);
+    for (;;) {
+        void *msg = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&msg, &sz, -1) != XTC_OK) return;
+        EngineFenceMsg m;
+        int ok = sz >= sizeof(m) && ((const uint8_t *)msg)[0] == ENGINE_FENCE_WAIT;
+        if (ok) memcpy(&m, msg, sizeof(m));
+        xtc_free(msg);
+        if (!ok) return;
+        m.kind = ENGINE_FENCE_DONE;   /* tag echoed */
+        m.rc = xtc_accel_wait_fence(m.fd, sh->step_timeout_s > 0 ? (int64_t)sh->step_timeout_s * 1000000000LL : -1);
+        if (g_ft.on > 0) g_ft.t_waiter_woke = xtc_clock_mono();
+        for (int tries = 0; tries < 100000; tries++) {
+            int rc = xtc_send(xtc_atomic_pid_load(&sh->pid), &m, sizeof(m));
+            if (rc == XTC_OK) break;
+            (void)xtc_proc_sleep(1000000LL);   /* engine restarting, or its mailbox is full */
+        }
+    }
+}
+
+/* -1 unknown, 0 no, 1 yes: libxtc was built with accel support (fence waits
+ * are XTC_E_NOSYS otherwise). Probed once with an invalid fd. */
+static int g_accel_waits = -1;
+
+static int fence_path(const EngineShared *sh) {
+    if (!sh->loop || !sh->core || !batch_core_gpu(sh->core) || sh->device_ops) return 0;
+    if (g_accel_waits < 0) g_accel_waits = xtc_accel_wait_fence(-1, 0) != XTC_E_NOSYS;
+    return g_accel_waits;
+}
+
+/* Hands the pending fence to the waiter (spawned on first use and after it
+ * died). Returns 0, or -1 when no waiter could be started: the caller then
+ * waits for the fence on this proc (xtc_accel_wait_fence parks the engine,
+ * which stops serving its mailbox until the GPU is done). */
+static int send_fence(Engine *e) {
+    EngineShared *sh = e->sh;
+    if (xtc_pid_is_none(e->waiter)) {
+        xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
+        po.name = "gpu-fence";
+        po.sched_class = sh->sched_class;
+        uint64_t ref;
+        if (xtc_proc_spawn_monitor(sh->loop, fence_waiter_main, sh, &po, &e->waiter, &ref) != XTC_OK) {
+            e->waiter = XTC_PID_NONE;
+            return -1;
+        }
+        xtc_atomic_pid_store(&sh->fence_waiter, e->waiter);
+    }
+    EngineFenceMsg m = { ENGINE_FENCE_WAIT, e->fence_fd, e->device_tag, 0 };
+    if (xtc_send(e->waiter, &m, sizeof(m)) != XTC_OK) return -1;
+    e->fence_sent = 1;
+    return 0;
+}
+
+static void close_fence(Engine *e) {
+    if (e->fence_pending && e->fence_fd >= 0) close(e->fence_fd);
+    e->fence_pending = 0;
+    e->fence_sent = 0;
+    e->fence_fd = -1;
 }
 
 /* Starts the next device job when the device is idle. */
 static void kick_device(Engine *e) {
     e->submit_failed = 0;
+    if (e->collect_due) {      /* the fence signalled; the device was not free yet */
+        if (dev_submit(e->sh, device_run_core_complete, e->sh->core, xtc_self(), ++e->device_tag) == 0)
+            e->collect_due = 0;
+        else
+            e->submit_failed = 1;
+        return;
+    }
     if (e->device_busy) return;
     EngineShared *sh = e->sh;
     xtc_pid_t self = xtc_self();
@@ -367,7 +502,16 @@ static void kick_device(Engine *e) {
     }
     CRIT_END();
     if (!batch_core_busy(sh->core)) return;
-    if (dev_submit(sh, device_run_core, sh->core, self, ++e->device_tag) == 0) {
+    void (*fn)(void *) = device_run_core;
+    void *arg = sh->core;
+    if (fence_path(sh)) {
+        g_core_submit.core = sh->core;
+        g_core_submit.fd = -1;
+        g_core_submit.in_flight = 0;
+        fn = device_run_core_async;
+        arg = &g_core_submit;
+    }
+    if (dev_submit(sh, fn, arg, self, ++e->device_tag) == 0) {
         e->device_busy = 1;
         e->device_since = xtc_clock_mono();
     } else {
@@ -406,6 +550,40 @@ static void finish_recovery(Engine *e);
 
 static void on_device_done(Engine *e) {
     int64_t since = e->device_since;
+    /* GPU fence path: the submit half is done and the step is in flight.
+     * The device stays busy (for the engine) until the collect half. */
+    if (g_ft.on < 0) { const char *v = getenv("DAVROS_FENCE_TRACE"); g_ft.on = v && v[0] == '1'; }
+    if (g_ft.on > 0 && e->collecting && g_ft.t_collect_sub) {
+        g_ft.sum[4] += xtc_clock_mono() - g_ft.t_collect_sub;
+        g_ft.t_collect_sub = 0;
+        ft_report();
+    }
+    if (!e->running_exclusive && !e->collecting && fence_path(e->sh) && g_core_submit.in_flight) {
+        if (g_ft.on > 0) {
+            g_ft.t_submit_done = g_core_submit.t_done;
+            g_ft.t_engine_got_done = xtc_clock_mono();
+            g_ft.sum[0] += g_ft.t_engine_got_done - g_ft.t_submit_done;
+        }
+        g_core_submit.in_flight = 0;
+        e->fence_pending = 1;
+        e->fence_fd = g_core_submit.fd;
+        g_core_submit.fd = -1;
+        int sent = send_fence(e);
+        /* tests: fault here, with the GPU step in flight and the fence held */
+        XTC_INJECTION_POINT("davros.engine.fence_sent");
+        if (sent != 0) {
+            /* No waiter: park the engine on the fence itself. */
+            (void)xtc_accel_wait_fence(e->fence_fd, -1);
+            e->fence_waits++;
+            atomic_fetch_add(&e->sh->fence_waits, 1);
+            close_fence(e);
+            e->collecting = 1;
+            e->collect_due = 1;
+            kick_device(e);
+        }
+        return;
+    }
+    e->collecting = 0;
     e->device_busy = 0;
     e->device_since = 0;
     XTC_INJECTION_POINT("davros.engine.device_done");   /* tests: fault here */
@@ -433,6 +611,36 @@ static void on_device_done(Engine *e) {
     }
     grant(e);
     publish(e);
+}
+
+/* The waiter saw the step's fence signal (or time out: rc AGAIN, which the
+ * hang watchdog then reports): collect the step on the device thread. */
+static void on_fence_done(Engine *e, int rc) {
+    if (g_ft.on > 0 && g_ft.t_waiter_woke) {
+        g_ft.t_engine_got_fence = xtc_clock_mono();
+        g_ft.sum[1] += g_ft.t_waiter_woke - g_ft.t_engine_got_done;
+        g_ft.sum[2] += g_ft.t_engine_got_fence - g_ft.t_waiter_woke;
+    }
+    if (rc != XTC_OK)
+        fprintf(stderr, "[engine] waiting for the GPU fence failed (%d); collecting anyway\n", rc);
+    e->fence_waits++;
+    atomic_fetch_add(&e->sh->fence_waits, 1);
+    close_fence(e);
+    if (e->recovering) {
+        /* The GPU is done with the step; the restart drops its rows. */
+        e->device_busy = 0;
+        e->device_since = 0;
+        if (dev_idle(e->sh)) finish_recovery(e);
+        return;
+    }
+    e->collecting = 1;
+    e->collect_due = 1;
+    if (g_ft.on > 0) g_collect_sub_t = xtc_clock_mono();
+    kick_device(e);   /* the device thread may still be sending the submit's DONE: retried */
+    if (g_ft.on > 0 && g_ft.t_engine_got_fence) {
+        g_ft.t_collect_sub = xtc_clock_mono();
+        g_ft.sum[3] += g_ft.t_collect_sub - g_ft.t_engine_got_fence;
+    }
 }
 
 /* ── Messages ─────────────────────────────────────────────────────────── */
@@ -503,6 +711,20 @@ static int cancel_job(Engine *e, EngineJob *job) {
 }
 
 static void on_down(Engine *e, xtc_pid_t pid) {
+    if (!xtc_pid_is_none(e->waiter) && xtc_pid_eq(pid, e->waiter)) {
+        /* The fence waiter died (killed, or a contained fault). The fd is
+         * still ours: start a new waiter and hand it the same fence. */
+        e->waiter = XTC_PID_NONE;
+        xtc_atomic_pid_store(&e->sh->fence_waiter, XTC_PID_NONE);
+        if (e->fence_pending && e->fence_sent) {
+            e->fence_sent = 0;
+            if (send_fence(e) != 0) {
+                (void)xtc_accel_wait_fence(e->fence_fd, -1);
+                on_fence_done(e, XTC_OK);
+            }
+        }
+        return;
+    }
     for (EngineJob *j = e->jobs; j; ) {
         EngineJob *nx = j->next;
         if (xtc_pid_eq(j->requester, pid)) {
@@ -555,6 +777,10 @@ static void handle(Engine *e, void *msg, size_t sz) {
     case DEVICE_MSG_DONE:
         if (sz >= sizeof(DeviceDone) && ((const DeviceDone *)msg)->tag == e->device_tag)
             on_device_done(e);
+        break;
+    case ENGINE_FENCE_DONE:
+        if (sz >= sizeof(EngineFenceMsg) && e->fence_pending && ((const EngineFenceMsg *)msg)->tag == e->device_tag)
+            on_fence_done(e, ((const EngineFenceMsg *)msg)->rc);
         break;
     case ENGINE_ADMIT:
         break;   /* a wake-up: the jobs are in sh->inbox, drained every iteration */
@@ -669,6 +895,22 @@ static void begin_recovery(Engine *e) {
             "%d queued kept\n", e->incarnation, running, running == 1 ? "" : "s", queued);
     e->recovering = 1;
     e->device_busy = 1;            /* nothing new goes to the device until it is idle */
+    /* A GPU step was in flight. The waiter is not linked to the engine: it
+     * still parks on the fence and reports to sh->pid, now ours. Monitor it
+     * again (the old engine's monitor died with it); a dead waiter answers
+     * with an immediate DOWN, and on_down starts a new one on the same fd.
+     * Not sent yet: send it now. A collect that was due is moot:
+     * finish_recovery drops the rows. */
+    e->collect_due = 0;
+    e->collecting = 0;
+    if (e->fence_pending) {
+        uint64_t ref;
+        if (!xtc_pid_is_none(e->waiter)) (void)xtc_monitor(e->waiter, &ref);
+        if (!e->fence_sent && send_fence(e) != 0) {
+            (void)xtc_accel_wait_fence(e->fence_fd, -1);
+            close_fence(e);
+        }
+    }
     if (!e->device_since) e->device_since = xtc_clock_mono();
     if (dev_idle(sh) && !decision_site("davros.engine.recover", &e->bug_flip[3])) finish_recovery(e);
 }
@@ -759,6 +1001,7 @@ static void drain_inbox(Engine *e) {
 
 void engine_shared_fini(EngineShared *sh) {
     if (!sh) return;
+    if (sh->state && sh->state->fence_fd >= 0) close(sh->state->fence_fd);
     free(sh->state);
     sh->state = NULL;
 }
@@ -812,6 +1055,8 @@ void engine_main(void *arg) {
         sh->state = (Engine *)calloc(1, sizeof(Engine));
         if (!sh->state) { fprintf(stderr, "[engine] out of memory\n"); return; }
         sh->state->sh = sh;
+        sh->state->fence_fd = -1;
+        sh->state->waiter = XTC_PID_NONE;
         hist_init(&sh->step_seconds, HIST_BOUNDS_STEP, HIST_N_STEP);
         hist_init(&sh->step_rows, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
     }
@@ -870,6 +1115,12 @@ void engine_main(void *arg) {
         if (e->recovering && dev_idle(sh)) finish_recovery(e);
         check_hang(e);
         if (d && xtc_clock_mono() >= d) expire_queue(e);
+    }
+    if (!xtc_pid_is_none(e->waiter)) {
+        uint8_t stop = ENGINE_ADMIT;            /* any non-fence message ends the waiter */
+        (void)xtc_send(e->waiter, &stop, 1);
+        e->waiter = XTC_PID_NONE;
+        xtc_atomic_pid_store(&sh->fence_waiter, XTC_PID_NONE);
     }
     xtc_atomic_pid_store(&sh->pid, XTC_PID_NONE);
     publish(e);

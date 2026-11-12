@@ -9,9 +9,12 @@
 #include "core/run_state.h"
 #include "gpu/vk_model.h"
 
+#include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct {
     RunState    *s;
@@ -45,6 +48,9 @@ struct BatchCore {
     BatchCoreJob *done_head, *done_tail;
     int n_active;
     int last_rows;                         /* rows of the last step, for metrics */
+    /* A GPU step submitted by batch_core_iterate_async, waiting for
+     * batch_core_complete (rows planned in row_*, order/count). */
+    int pending, pending_order;
     unsigned long long seq;
 };
 
@@ -215,7 +221,23 @@ static void admit(BatchCore *bc) {
 }
 
 /* One batched forward pass over every active job. */
-static void step(BatchCore *bc) {
+/* Hands each row's logits to its session (or ends the session on err). */
+static void consume(BatchCore *bc, int n_order, TernaryError err, float *single) {
+    int *order = bc->order, *count = bc->count;
+    int r = 0, out = 0;
+    for (int o = 0; o < n_order; o++) {
+        GenSession *g = &bc->slots[order[o]].job->g;
+        for (int k = 0; k < count[order[o]]; k++, r++) {
+            float *lg = !bc->row_want[r] ? NULL
+                      : single ? single : bc->logits + (size_t)(out++) * bc->cfg->vocab_size;
+            if (err != TN_OK) { g->finish = GEN_FINISH_ERROR; g->done = 1; }
+            else if (!g->done) gen_session_consume(g, lg);
+        }
+    }
+}
+
+/* Plans the step's rows. Returns the number of slots in order[] (0: no rows). */
+static int plan(BatchCore *bc) {
     int n_slots = bc->opt.n_slots, cap = bc->opt.max_batch_rows;
     int *order = bc->order, *count = bc->count;
     int n_order = 0, rows = 0;
@@ -247,17 +269,61 @@ static void step(BatchCore *bc) {
         }
     }
     bc->last_rows = rows;
-    if (rows == 0) return;
+    return rows ? n_order : 0;
+}
+
+/* GPU: plans and submits the step. Returns 1 with the step in flight (its
+ * completion in *fence_fd), 0 when there were no rows, -1 when the submit
+ * failed (the rows' sessions were ended with an error). */
+static int step_submit(BatchCore *bc, int *fence_fd) {
+    *fence_fd = -1;
+    int n_order = plan(bc);
+    if (n_order == 0) return 0;
+    if (vk_model_forward_begin(bc->opt.gpu, bc->row_tok, bc->row_pos, bc->row_slot, bc->row_want,
+                               bc->last_rows, fence_fd) != 0) {
+        fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(TN_ERR_UNSUPPORTED));
+        consume(bc, n_order, TN_ERR_UNSUPPORTED, NULL);
+        return -1;
+    }
+    bc->pending = 1;
+    bc->pending_order = n_order;
+    return 1;
+}
+
+static void step_finish(BatchCore *bc) {
+    TernaryError err = vk_model_forward_end(bc->opt.gpu, bc->logits) == 0 ? TN_OK : TN_ERR_UNSUPPORTED;
+    if (err != TN_OK) fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(err));
+    int n_order = bc->pending_order;
+    bc->pending = 0;
+    bc->pending_order = 0;
+    consume(bc, n_order, err, NULL);
+}
+
+static void step(BatchCore *bc) {
+    int rows, n_order;
+    if (bc->opt.gpu) {
+        int fd;
+        if (step_submit(bc, &fd) == 1) {
+            if (fd >= 0) {   /* synchronous caller: wait here */
+                struct pollfd pf = { fd, POLLIN, 0 };
+                int r;
+                do r = poll(&pf, 1, 60 * 1000);
+                while (r < 0 && errno == EINTR);
+                close(fd);
+            }
+            step_finish(bc);
+        }
+        return;
+    }
+    n_order = plan(bc);
+    rows = bc->last_rows;
+    if (n_order == 0) return;
 
     /* One row (a lone job decoding): the single-sequence forward is ~5%
      * faster than a one-row batch and is exactly what generate_ex runs. */
     TernaryError err = TN_OK;
     float *single = NULL;
-    if (bc->opt.gpu) {
-        if (vk_model_forward(bc->opt.gpu, bc->row_tok, bc->row_pos, bc->row_slot, bc->row_want, rows,
-                             bc->logits) != 0)
-            err = TN_ERR_UNSUPPORTED;
-    } else if (rows == 1)
+    if (rows == 1)
         single = transformer_forward(bc->row_tok[0], bc->row_pos[0], bc->cfg, bc->w,
                                      bc->row_state[0], bc->mc, bc->tp);
     else
@@ -266,16 +332,7 @@ static void step(BatchCore *bc) {
                                            bc->tp, bc->logits);
     if (err != TN_OK)
         fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(err));
-    int r = 0, out = 0;
-    for (int o = 0; o < n_order; o++) {
-        GenSession *g = &bc->slots[order[o]].job->g;
-        for (int k = 0; k < count[order[o]]; k++, r++) {
-            float *lg = !bc->row_want[r] ? NULL
-                      : single ? single : bc->logits + (size_t)(out++) * bc->cfg->vocab_size;
-            if (err != TN_OK) { g->finish = GEN_FINISH_ERROR; g->done = 1; }
-            else if (!g->done) gen_session_consume(g, lg);
-        }
-    }
+    consume(bc, n_order, err, single);
 }
 
 static void finish_done(BatchCore *bc) {
@@ -292,7 +349,8 @@ static void finish_done(BatchCore *bc) {
 
 int batch_core_last_rows(const BatchCore *bc) { return bc ? bc->last_rows : 0; }
 
-void batch_core_iterate(BatchCore *bc) {
+/* Everything an iteration does before the step. Returns 1 if it should step. */
+static int iterate_begin(BatchCore *bc) {
     bc->last_rows = 0;
     /* A job whose client stopped listening ends now, even mid-prompt. */
     for (int i = 0; i < bc->opt.n_slots; i++) {
@@ -310,9 +368,34 @@ void batch_core_iterate(BatchCore *bc) {
     int any_done = 0;
     for (int i = 0; i < bc->opt.n_slots; i++)
         if (bc->slots[i].job && bc->slots[i].job->g.done) any_done = 1;
-    if (bc->n_active > 0 && !any_done) step(bc);
+    return bc->n_active > 0 && !any_done;
+}
+
+void batch_core_iterate(BatchCore *bc) {
+    if (iterate_begin(bc)) step(bc);
     finish_done(bc);
 }
+
+int batch_core_iterate_async(BatchCore *bc, int *fence_fd) {
+    *fence_fd = -1;
+    if (!bc->opt.gpu) { batch_core_iterate(bc); return 0; }
+    if (iterate_begin(bc) && step_submit(bc, fence_fd) == 1) {
+        if (*fence_fd >= 0) return 1;   /* in flight: batch_core_complete after the fd signals */
+        step_finish(bc);                /* already complete */
+    }
+    finish_done(bc);
+    return 0;
+}
+
+void batch_core_complete(BatchCore *bc) {
+    if (!bc->pending) return;
+    step_finish(bc);
+    finish_done(bc);
+}
+
+int batch_core_pending(const BatchCore *bc) { return bc && bc->pending; }
+
+int batch_core_gpu(const BatchCore *bc) { return bc && bc->opt.gpu != NULL; }
 
 void batch_core_add(BatchCore *bc, BatchCoreJob *job) {
     job->next = NULL;
@@ -365,6 +448,12 @@ void batch_core_reset(BatchCore *bc) {
     bc->pend_head = bc->pend_tail = NULL;
     bc->done_head = bc->done_tail = NULL;
     bc->n_active = 0;
+    /* A step whose fence the caller saw signal but never completed: its
+     * rows belonged to the sessions just ended. The GPU is done with it
+     * (the caller waited), so only the bookkeeping goes. */
+    if (bc->pending && bc->opt.gpu) (void)vk_model_forward_end(bc->opt.gpu, NULL);
+    bc->pending = 0;
+    bc->pending_order = 0;
 }
 
 /* ── Lifetime ─────────────────────────────────────────────────────────── */

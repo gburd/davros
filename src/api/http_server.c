@@ -432,14 +432,18 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "davros_engine_restarts_total %d\n"
             "# HELP davros_loop_stalls_total Server event-loop runs over the 20 ms budget.\n"
             "# TYPE davros_loop_stalls_total counter\n"
-            "davros_loop_stalls_total %lld\n",
+            "davros_loop_stalls_total %lld\n"
+            "# HELP davros_gpu_fence_waits_total GPU steps whose completion a proc waited for on the step's fence (libxtc xtc_accel_wait_fence).\n"
+            "# TYPE davros_gpu_fence_waits_total counter\n"
+            "davros_gpu_fence_waits_total %llu\n",
             ctx->parallel_slots > 0 ? ctx->parallel_slots : 1,
             atomic_load(&ctx->engine.in_use), atomic_load(&ctx->engine.waiting),
             (long long)atomic_load(&ctx->engine.kv_committed),
             (int)(xtc_res_used(&ctx->net_res, XTC_RES_FDS) > 0 ? xtc_res_used(&ctx->net_res, XTC_RES_FDS) - 1 : 0),
             atomic_load(&ctx->engine.pressure_drops),
             atomic_load(&ctx->engine.restarts),
-            ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL);
+            ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL,
+            (unsigned long long)atomic_load(&ctx->engine.fence_waits));
     /* 2026-11-10 serving metrics and engine internals. */
     size_t len = strlen(buf);
     (void)metrics_render_serving(&ctx->metrics, buf, METRICS_CAP, &len);
@@ -1666,11 +1670,14 @@ static void guard_main(void *arg) {
         if (xtc_fault_guard_install() != XTC_OK)
             fprintf(stderr, "[API] could not install the fault guard; a crash in a request ends the server\n");
     }
+    /* engine: the fault fires at a device completion; fence: right after a
+     * GPU step's fence went to the waiter (the step still in flight). */
     const char *tf = getenv("DAVROS_TEST_FAULT");
-    if (tf && strcmp(tf, "engine") == 0 &&
-        xtc_inject_attach("davros.engine.device_done", test_fault_cb, NULL) == XTC_OK) {
+    if (tf && (strcmp(tf, "engine") == 0 || strcmp(tf, "fence") == 0) &&
+        xtc_inject_attach(strcmp(tf, "fence") == 0 ? "davros.engine.fence_sent" : "davros.engine.device_done",
+                          test_fault_cb, NULL) == XTC_OK) {
         g_fault_ctx = ctx;
-        fprintf(stderr, "[API] DAVROS_TEST_FAULT=engine: test fault armed by marked requests\n");
+        fprintf(stderr, "[API] DAVROS_TEST_FAULT=%s: test fault armed by marked requests\n", tf);
     }
 }
 
@@ -1708,6 +1715,7 @@ static void *app_thread_main(void *arg) {
              xtc_exec_class_create(loop, 2, 0, &ctx->cls_request) == XTC_OK &&
              xtc_exec_class_create(loop, 1, 0, &ctx->cls_background) == XTC_OK;
         ctx->engine.sched_class = ctx->cls_stream;
+        ctx->engine.loop = loop;   /* the engine spawns its GPU fence waiter here */
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
         if (ctx->server_config.debug_endpoints) debug_tail_start();
     }

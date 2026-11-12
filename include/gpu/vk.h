@@ -71,6 +71,17 @@ void vk_barrier(VkCtx *c);                  /* compute writes -> compute reads *
 void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_off, size_t bytes);
 int  vk_submit_wait(VkCtx *c);              /* returns 0, or -1 on device loss / timeout */
 
+/* Submit without waiting (2026-11-12). With SYNC_FD fence export
+ * (vk_has_fence_fd) *fence_fd is a sync_file that becomes readable when the
+ * work is done; the caller owns it (close it after the wait) and calls
+ * vk_submit_collect after it signalled and before the next vk_begin.
+ * *fence_fd == -1 means the work is already done (no export, or it
+ * finished before the export): collect was done here. Returns 0, or -1 on
+ * a submit failure (no fd). */
+int  vk_has_fence_fd(const VkCtx *c);
+int  vk_submit_async(VkCtx *c, int *fence_fd);
+void vk_submit_collect(VkCtx *c);
+
 /* DAVROS_VK_PROFILE=1 at vk_open: every dispatch is timed with GPU
  * timestamps. vk_profile_report prints per-pipeline time per submit (and the
  * host's begin-to-fence time) for the named pipes, then resets the totals. */

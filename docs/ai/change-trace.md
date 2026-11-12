@@ -4,6 +4,37 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — GPU step completion through `xtc_accel_wait_fence`
+- libxtc built `--with-accel=auto` on Linux (Makefile `XTC_CONF`, CMake). `gpu/vk`: exportable
+  SYNC_FD fence (`VK_KHR_external_fence_fd`), `vk_submit_async` / `vk_submit_collect`;
+  `vk_model_forward_begin` / `_end`; `batch_core_iterate_async` / `batch_core_complete` /
+  `batch_core_pending` / `batch_core_gpu`. Engine: the device thread submits the step and
+  returns; `on_device_done` hands the fd to a `gpu-fence` proc (spawned per incarnation,
+  monitored, scheduling class of the engine) that parks in `xtc_accel_wait_fence` and sends
+  `ENGINE_FENCE_DONE`; the engine then submits `batch_core_complete` to the device thread.
+  The engine owns the fd. Restart: the waiter is not linked to the engine, reports to
+  `sh->pid`; a new engine re-monitors it (dead -> immediate DOWN -> a new waiter on the same
+  fd), `dev_idle` is false while a fence is pending; a due collect is dropped and
+  `batch_core_reset` discards the step. Fallbacks: no accel in libxtc (NOSYS probe), no fence
+  export, `DAVROS_VK_NO_FENCE_FD=1`, or no waiter: the old synchronous wait.
+- `/debug/procs` role `gpu-fence`; `/metrics` `davros_gpu_fence_waits_total`; injection point
+  `davros.engine.fence_sent` (`DAVROS_TEST_FAULT=fence`); `tests/e2e_engine_restart.sh` takes
+  `E2E_SERVER_ARGS` and `E2E_TEST_FAULT`. `DAVROS_FENCE_TRACE=1` prints per-hop latencies.
+- RTX 3070 Ti, SmolLM2-1.7B Q8_0, 3 interleaved rounds of 256 tokens: c1 fence 102.7 / 100.6 /
+  102.7 vs device-thread wait 104.9 / 102.6 / 107.0 tok/s (-2.6%); c4 186.6 / 200.5 / 199.8 vs
+  198.3 / 193.6 / 195.0 (same within noise). Where the c1 time goes (DAVROS_FENCE_TRACE, 512
+  steps): GPU 8.75 ms per step; device-thread DONE -> engine 29 us; fence signal -> waiter ->
+  engine 4 us; engine -> collect submitted 4 us; collect on the device thread 142 us (43 us to
+  wake the device thread from its condition variable, 76 us copying logits and sampling, the
+  rest the DONE back). Before, the collect work ran right after the device thread's own wait
+  with no second hand-off. Next: do the collect on the waiter's side of the step (copy the
+  logits on the waiter proc and keep only sampling on the device thread), or submit the next
+  step before collecting this one (pipelining), which the split now allows.
+- Makefile: test binaries are compiled as C and linked with `$(CXX)`; Ubuntu clang 18 did not
+  link clang's UBSan C++ runtime with `clang -lstdc++` (16 tests failed to link on the EC2
+  dev host). `tests/test_vk_model.c`: helpers inside the Vulkan guard (unused-function
+  warnings without VULKAN=1). Two `BatchCoreOptions` initialisers name the new field.
+
 ### 2026-11-12 — GQA-grouped attention kernel kept as `--gpu-attention gqa`
 - Owner direction: keep the GQA-grouped kernel that was reverted on 2026-11-11 for being slower,
   so it can be improved. `src/gpu/shaders/attn_gqa.comp` (one workgroup per (row, KV head); G =
