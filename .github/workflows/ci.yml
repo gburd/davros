@@ -209,7 +209,8 @@ jobs:
       - name: GPU forward vs CPU forward (llvmpipe)
         run: |
           ./davros --list-devices
-          make build/tests/test_vk_model CC=gcc VULKAN=1
+          make build/tests/test_vk_ops build/tests/test_vk_model CC=gcc VULKAN=1
+          build/tests/test_vk_ops
           DAVROS_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_vk_model
 
   coverage:

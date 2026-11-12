@@ -93,6 +93,8 @@ OBJS     := $(patsubst src/%.c,   build/%.o, $(SRCS)) \
 # Shaders (src/gpu/shaders/*.comp) are compiled with glslc to SPIR-V and
 # embedded by tools/spv_to_c.py; libvulkan is linked. VK_HEADERS / VK_LOADER
 # may point at a vulkan-headers / vulkan-loader prefix (nix), GLSLC at glslc.
+# Cooperative-matrix shaders (*_cm.comp) skip spirv-opt, which has miscompiled
+# them (llama.cpp issue 10734).
 comma     := ,
 VULKAN    ?= 0
 GLSLC     ?= glslc
@@ -105,7 +107,7 @@ endif
 
 build/gpu/%.spv: src/gpu/shaders/%.comp src/gpu/shaders/common.glsl
 	@mkdir -p $(dir $@)
-	$(GLSLC) --target-env=vulkan1.2 -O -Isrc/gpu/shaders -o $@ $<
+	$(GLSLC) --target-env=vulkan1.2 $(if $(findstring _cm,$*),,-O) -Isrc/gpu/shaders -o $@ $<
 
 build/gpu/vk_shaders.c build/gpu/gpu/vk_shaders.h: $(patsubst src/gpu/shaders/%.comp,build/gpu/%.spv,$(SHADERS)) tools/spv_to_c.py
 	@mkdir -p build/gpu/gpu

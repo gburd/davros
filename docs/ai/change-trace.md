@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-11 — Vulkan: cooperative-matrix matmul
+- `src/gpu/shaders/matmul_cm.comp` (16x16x16 f16 -> f32 subgroup matrices; shapes by spec
+  constants: 64x128 tiles for prefill, 16x64 for decode batches of 5..64 rows), enabled by
+  `vk_open` when the device lists that configuration with subgroups of 32
+  (`vk_has_coopmat`, `DAVROS_VK_NO_COOPMAT=1` turns it off). Built without spirv-opt
+  (llama.cpp issue 10734). `vk_pipe_new` takes up to 8 spec constants.
+- `tests/test_vk_ops.c`: matvec, tiled matmul and both coopmat shapes against a CPU reference
+  for F32/F16/Q8_0 weights, partial tiles, plain and accumulating (49 on llvmpipe, 109 on
+  the RTX 3070 Ti).
+- RTX 3070 Ti, SmolLM2-1.7B Q8_0: 16-sequence decode 270 -> 377 tok/s, 128-row prefill
+  900 -> 2250 tok/s.
+
 ### 2026-11-11 — Vulkan backend (`--device vulkan`)
 - New: `include/gpu/{vk,vk_model}.h`, `src/gpu/{vk,vk_model}.c`, `src/gpu/shaders/*.comp`
   (matvec, matmul, rmsnorm, rope, kv_store, attn, silu_mul, add; `common.glsl`),

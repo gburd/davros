@@ -31,6 +31,7 @@ struct VkCtx {
     VkPhysicalDeviceMemoryProperties mem;
     VkPhysicalDeviceProperties props;
     uint32_t         subgroup;
+    int              coopmat;       /* 16x16x16 f16 x f16 -> f32 subgroup matrices, subgroups of 32 */
     size_t           local_bytes;
     VkBuf           *staging;       /* reused for uploads/downloads */
     /* DAVROS_VK_PROFILE=1: a timestamp before and after every dispatch. */
@@ -117,6 +118,17 @@ int vk_list_devices(char *buf, size_t cap) {
     return (int)n;
 }
 
+static int has_device_ext(VkPhysicalDevice phys, const char *name) {
+    uint32_t n = 0;
+    if (vkEnumerateDeviceExtensionProperties(phys, NULL, &n, NULL) != VK_SUCCESS || n == 0) return 0;
+    VkExtensionProperties *e = (VkExtensionProperties *)calloc(n, sizeof(*e));
+    int found = 0;
+    if (e && vkEnumerateDeviceExtensionProperties(phys, NULL, &n, e) == VK_SUCCESS)
+        for (uint32_t i = 0; i < n && !found; i++) found = strcmp(e[i].extensionName, name) == 0;
+    free(e);
+    return found;
+}
+
 static int find_mem(const VkCtx *c, uint32_t type_bits, VkMemoryPropertyFlags want) {
     for (uint32_t i = 0; i < c->mem.memoryTypeCount; i++)
         if ((type_bits & (1u << i)) && (c->mem.memoryTypes[i].propertyFlags & want) == want) return (int)i;
@@ -171,11 +183,38 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     memset(&f11, 0, sizeof(f11));
     f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     f11.pNext = &f12;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm;
+    memset(&fcm, 0, sizeof(fcm));
+    fcm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+    int has_cm_ext = has_device_ext(c->phys, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    if (has_cm_ext) f12.pNext = &fcm;
     VkPhysicalDeviceFeatures2 f2;
     memset(&f2, 0, sizeof(f2));
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f11;
     vkGetPhysicalDeviceFeatures2(c->phys, &f2);   /* what the device has */
+    /* Cooperative matrices: used when the device lists 16x16x16 f16 x f16 ->
+     * f32 at subgroup scope, has the memory model and f16 arithmetic, and
+     * runs subgroups of 32 (matmul_cm.comp assumes 8 subgroups of 32). */
+    if (has_cm_ext && fcm.cooperativeMatrix && f12.vulkanMemoryModel && f12.shaderFloat16 && c->subgroup == 32) {
+        PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR fp = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+            vkGetInstanceProcAddr(c->inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+        uint32_t ncm = 0;
+        if (fp && fp(c->phys, &ncm, NULL) == VK_SUCCESS && ncm > 0) {
+            VkCooperativeMatrixPropertiesKHR *cm = (VkCooperativeMatrixPropertiesKHR *)calloc(ncm, sizeof(*cm));
+            for (uint32_t i = 0; cm && i < ncm; i++) cm[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+            if (cm && fp(c->phys, &ncm, cm) == VK_SUCCESS)
+                for (uint32_t i = 0; i < ncm; i++)
+                    if (cm[i].MSize == 16 && cm[i].NSize == 16 && cm[i].KSize == 16 &&
+                        cm[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR && cm[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                        cm[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR && cm[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                        cm[i].scope == VK_SCOPE_SUBGROUP_KHR)
+                        c->coopmat = 1;
+            free(cm);
+        }
+    }
+    const char *nocm = getenv("DAVROS_VK_NO_COOPMAT");
+    if (nocm && nocm[0] == '1') c->coopmat = 0;
     if (!f12.bufferDeviceAddress) {
         set_err(err, err_cap, "device lacks bufferDeviceAddress", VK_ERROR_FEATURE_NOT_PRESENT);
         vkDestroyInstance(c->inst, NULL); free(c); return NULL;
@@ -189,6 +228,12 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     e12.shaderInt8 = f12.shaderInt8;
     e12.storageBuffer8BitAccess = f12.storageBuffer8BitAccess;
     e12.scalarBlockLayout = f12.scalarBlockLayout;
+    e12.vulkanMemoryModel = c->coopmat ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR ecm;
+    memset(&ecm, 0, sizeof(ecm));
+    ecm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+    ecm.cooperativeMatrix = VK_TRUE;
+    if (c->coopmat) e12.pNext = &ecm;
     VkPhysicalDeviceVulkan11Features e11;
     memset(&e11, 0, sizeof(e11));
     e11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -204,7 +249,9 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         set_err(err, err_cap, "device lacks 8/16-bit storage or int64", VK_ERROR_FEATURE_NOT_PRESENT);
         vkDestroyInstance(c->inst, NULL); free(c); return NULL;
     }
-    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2, 0, 1, &qci, 0, NULL, 0, NULL, NULL };
+    const char *exts[1] = { VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME };
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2, 0, 1, &qci, 0, NULL,
+                               c->coopmat ? 1u : 0u, c->coopmat ? exts : NULL, NULL };
     r = vkCreateDevice(c->phys, &dci, NULL, &c->dev);
     if (r != VK_SUCCESS) { set_err(err, err_cap, "vkCreateDevice failed", r); vkDestroyInstance(c->inst, NULL); free(c); return NULL; }
     vkGetDeviceQueue(c->dev, c->qfam, 0, &c->queue);
@@ -242,6 +289,7 @@ void vk_close(VkCtx *c) {
 const char *vk_device_name(const VkCtx *c) { return c ? c->props.deviceName : ""; }
 int vk_is_cpu_device(const VkCtx *c) { return c && c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; }
 uint32_t vk_subgroup_size(const VkCtx *c) { return c ? c->subgroup : 0; }
+int vk_has_coopmat(const VkCtx *c) { return c && c->coopmat; }
 size_t vk_device_local_bytes(const VkCtx *c) { return c ? c->local_bytes : 0; }
 
 VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible) {
@@ -446,6 +494,7 @@ void vk_close(VkCtx *c) { (void)c; }
 const char *vk_device_name(const VkCtx *c) { (void)c; return ""; }
 int vk_is_cpu_device(const VkCtx *c) { (void)c; return 0; }
 uint32_t vk_subgroup_size(const VkCtx *c) { (void)c; return 0; }
+int vk_has_coopmat(const VkCtx *c) { (void)c; return 0; }
 size_t vk_device_local_bytes(const VkCtx *c) { (void)c; return 0; }
 int vk_list_devices(char *buf, size_t cap) { if (buf && cap) buf[0] = '\0'; return -1; }
 VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible) { (void)c; (void)bytes; (void)host_visible; return NULL; }

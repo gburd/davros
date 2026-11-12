@@ -31,6 +31,10 @@ void   vk_close(VkCtx *c);
 const char *vk_device_name(const VkCtx *c);
 int    vk_is_cpu_device(const VkCtx *c);   /* llvmpipe / SwiftShader */
 uint32_t vk_subgroup_size(const VkCtx *c);
+/* 1 when matmul_cm.comp can run: VK_KHR_cooperative_matrix with 16x16x16
+ * f16 x f16 -> f32 at subgroup scope, subgroups of 32. DAVROS_VK_NO_COOPMAT=1
+ * turns it off. */
+int    vk_has_coopmat(const VkCtx *c);
 size_t vk_device_local_bytes(const VkCtx *c);
 
 /* Lists devices on stderr-style lines into buf: "i: name (type)". */

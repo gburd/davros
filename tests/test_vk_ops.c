@@ -1,0 +1,166 @@
+/*
+ * tests/test_vk_ops.c — the Vulkan matmul kernels against a CPU reference
+ * (2026-11-11). Needs a Vulkan build (make VULKAN=1); skipped otherwise. Any
+ * device works (llvmpipe in CI). DAVROS_VK_DEVICE=n picks a device.
+ *
+ * matvec (rows <= 16), the tiled matmul and, where the device has
+ * cooperative matrices, matmul_cm, for F32, F16 and repacked Q8_0 weights,
+ * with sizes that leave partial tiles at every edge, plain and
+ * accumulating. matmul_cm rounds its inputs to f16, so its reference rounds
+ * them too; with that the kernels must agree to float accumulation error.
+ */
+#include "test_harness.h"
+#include "gpu/vk.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(DAVROS_HAS_VULKAN)
+#include "gpu/vk_shaders.h"
+
+typedef struct { uint64_t w, x, out; uint32_t n, d, rows, wtype, accumulate; uint32_t pad; } PMatmul;
+
+static uint32_t rng = 12345;
+static float frand(void) { rng = rng * 1664525u + 1013904223u; return (float)((rng >> 8) & 0xffff) / 32768.0f - 1.0f; }
+
+/* float -> f16 bits, round to nearest even (normal range only: test data is small). */
+static uint16_t to_f16(float f) {
+    uint32_t u; memcpy(&u, &f, 4);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int e = (int)((u >> 23) & 0xff) - 127 + 15;
+    if (e <= 0) return (uint16_t)sign;             /* tiny -> 0 */
+    uint32_t m = u & 0x7fffffu, hm = m >> 13, rem = m & 0x1fffu;
+    uint32_t h = sign | ((uint32_t)e << 10) | hm;
+    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) h++;
+    return (uint16_t)h;
+}
+static float from_f16(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ffu, u;
+    if (e == 0) u = sign;                           /* zeros (no subnormals in test data) */
+    else u = sign | ((e - 15 + 127) << 23) | (m << 13);
+    float f; memcpy(&f, &u, 4);
+    return f;
+}
+static float r16(float f) { return from_f16(to_f16(f)); }
+
+/* Weight j, element k as the kernels see it. */
+static float wval(int wt, const void *w, int n, int d, int j, int k) {
+    if (wt == 0) return ((const float *)w)[(size_t)j * n + k];
+    if (wt == 1) return from_f16(((const uint16_t *)w)[(size_t)j * n + k]);
+    const int8_t *q = (const int8_t *)w;
+    const uint16_t *sc = (const uint16_t *)((const char *)w + (size_t)n * d);
+    return from_f16(sc[(size_t)j * (n / 32) + k / 32]) * (float)q[(size_t)j * n + k];
+}
+
+static size_t wbytes(int wt, int n, int d) {
+    size_t e = (size_t)n * d;
+    return wt == 0 ? e * 4 : wt == 1 ? e * 2 : e + (size_t)d * (n / 32) * 2;
+}
+
+static void *make_w(int wt, int n, int d) {
+    void *w = malloc(wbytes(wt, n, d));
+    for (size_t i = 0; i < (size_t)n * d; i++) {
+        if (wt == 0) ((float *)w)[i] = frand();
+        else if (wt == 1) ((uint16_t *)w)[i] = to_f16(frand());
+        else ((int8_t *)w)[i] = (int8_t)((int)(frand() * 127.0f));
+    }
+    if (wt == 2) {
+        uint16_t *sc = (uint16_t *)((char *)w + (size_t)n * d);
+        for (int i = 0; i < d * (n / 32); i++) sc[i] = to_f16(0.01f + 0.02f * (frand() + 1.0f));
+    }
+    return w;
+}
+
+/* Runs pipe on (w, x) -> out, compares with the reference. Returns relative L2 error. */
+static double run(VkCtx *vk, VkPipe *pipe, int kind, int wt, int n, int d, int rows, int acc, uint32_t rpw) {
+    void *w = make_w(wt, n, d);
+    float *x = (float *)malloc((size_t)rows * n * 4), *o = (float *)malloc((size_t)rows * d * 4);
+    float *o0 = (float *)malloc((size_t)rows * d * 4);
+    for (int i = 0; i < rows * n; i++) x[i] = frand();
+    for (int i = 0; i < rows * d; i++) o0[i] = frand();
+    VkBuf *bw = vk_buf_new(vk, wbytes(wt, n, d), 0), *bx = vk_buf_new(vk, (size_t)rows * n * 4, 0);
+    VkBuf *bo = vk_buf_new(vk, (size_t)rows * d * 4, 0);
+    vk_upload(vk, bw, 0, w, wbytes(wt, n, d));
+    vk_upload(vk, bx, 0, x, (size_t)rows * n * 4);
+    vk_upload(vk, bo, 0, o0, (size_t)rows * d * 4);
+    PMatmul p = { vk_buf_addr(bw), vk_buf_addr(bx), vk_buf_addr(bo), (uint32_t)n, (uint32_t)d,
+                  (uint32_t)rows, (uint32_t)wt, (uint32_t)acc, 0 };
+    vk_begin(vk);
+    if (kind == 0) vk_dispatch(vk, pipe, &p, ((uint32_t)d + rpw - 1) / rpw, 1, 1);
+    else if (kind == 1) vk_dispatch(vk, pipe, &p, ((uint32_t)d + 63) / 64, ((uint32_t)rows + 63) / 64, 1);
+    else if (kind == 2) vk_dispatch(vk, pipe, &p, ((uint32_t)d + 127) / 128, ((uint32_t)rows + 63) / 64, 1);
+    else vk_dispatch(vk, pipe, &p, ((uint32_t)d + 63) / 64, ((uint32_t)rows + 15) / 16, 1);
+    vk_submit_wait(vk);
+    vk_download(vk, bo, 0, o, (size_t)rows * d * 4);
+    double num = 0, den = 0;
+    for (int r = 0; r < rows; r++)
+        for (int j = 0; j < d; j++) {
+            double s = 0;
+            for (int k = 0; k < n; k++) {
+                float a = x[(size_t)r * n + k], b = wval(wt, w, n, d, j, k);
+                if (kind >= 2) { a = r16(a); b = r16(b); }
+                s += (double)a * b;
+            }
+            if (acc) s += o0[(size_t)r * d + j];
+            double e = o[(size_t)r * d + j] - s;
+            num += e * e; den += s * s;
+        }
+    vk_buf_free(vk, bw); vk_buf_free(vk, bx); vk_buf_free(vk, bo);
+    free(w); free(x); free(o); free(o0);
+    return sqrt(num / (den > 0 ? den : 1));
+}
+#endif
+
+int main(void) {
+#if !defined(DAVROS_HAS_VULKAN)
+    printf("  (built without Vulkan: make VULKAN=1) skipped\n");
+    TEST_SUMMARY();
+#else
+    char err[256] = "";
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    if (!vk) { printf("  (no Vulkan device: %s) skipped\n", err); TEST_SUMMARY(); }
+    printf("  device: %s (subgroup %u, cooperative matrices %s)\n", vk_device_name(vk), vk_subgroup_size(vk),
+           vk_has_coopmat(vk) ? "yes" : "no");
+    uint32_t sg = vk_subgroup_size(vk), rpw = 2 * (sg >= 4 && sg <= 256 ? 256 / sg : 8);
+    const uint32_t mv[2] = { 256, rpw };
+    VkPipe *pv = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, sizeof(PMatmul), mv, 2);
+    VkPipe *pm = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, sizeof(PMatmul), NULL, 0);
+    const uint32_t big[5] = { 256, 2, 4, 2, 2 }, small[5] = { 128, 1, 4, 1, 1 };   /* as in vk_model.c */
+    VkPipe *pc = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), big, 5) : NULL;
+    VkPipe *ps = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), small, 5) : NULL;
+    TEST_ASSERT(pv && pm && ((pc && ps) || !vk_has_coopmat(vk)), "pipelines");
+    static const char *wn[3] = { "f32", "f16", "q8_0" };
+    /* n multiple of 32; d and rows leave partial tiles (64/128-wide, 16-row matvec groups). */
+    static const int shapes[][3] = { { 96, 70, 1 }, { 64, 200, 5 }, { 160, 33, 16 }, { 128, 130, 17 }, { 96, 257, 70 } };
+    for (int wt = 0; wt < 3; wt++)
+        for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
+            int n = shapes[s][0], d = shapes[s][1], rows = shapes[s][2];
+            for (int acc = 0; acc < 2; acc++) {
+                char what[96];
+                if (rows <= 16) {
+                    double e = run(vk, pv, 0, wt, n, d, rows, acc, rpw);
+                    snprintf(what, sizeof(what), "matvec %s n=%d d=%d rows=%d%s: rel L2 %.1e", wn[wt], n, d, rows, acc ? " acc" : "", e);
+                    TEST_ASSERT(e < 1e-5, what);
+                }
+                double e = run(vk, pm, 1, wt, n, d, rows, acc, rpw);
+                snprintf(what, sizeof(what), "matmul %s n=%d d=%d rows=%d%s: rel L2 %.1e", wn[wt], n, d, rows, acc ? " acc" : "", e);
+                TEST_ASSERT(e < 1e-5, what);
+                if (pc) {
+                    e = run(vk, pc, 2, wt, n, d, rows, acc, rpw);
+                    snprintf(what, sizeof(what), "matmul_cm %s n=%d d=%d rows=%d%s: rel L2 %.1e", wn[wt], n, d, rows, acc ? " acc" : "", e);
+                    TEST_ASSERT(e < 1e-5, what);
+                    e = run(vk, ps, 3, wt, n, d, rows, acc, rpw);
+                    snprintf(what, sizeof(what), "matmul_cm small %s n=%d d=%d rows=%d%s: rel L2 %.1e", wn[wt], n, d, rows, acc ? " acc" : "", e);
+                    TEST_ASSERT(e < 1e-5, what);
+                }
+            }
+        }
+    vk_pipe_free(vk, pv); vk_pipe_free(vk, pm); vk_pipe_free(vk, pc); vk_pipe_free(vk, ps);
+    vk_close(vk);
+    TEST_SUMMARY();
+#endif
+}

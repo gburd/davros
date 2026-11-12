@@ -1,0 +1,108 @@
+#version 450
+// The batched matmul on cooperative-matrix units (VK_KHR_cooperative_matrix,
+// 16x16x16, f16 inputs, f32 accumulation): out[r * d + j] (+)= sum_k
+// x[r][k] * W[j][k]. A workgroup of WM x WN subgroups (of 32) computes a
+// BM x BN tile (input rows x weight rows), BM = WM*TM*16, BN = WN*TN*16,
+// from BK-wide slices staged in shared memory as f16; each subgroup owns
+// TM x TN matrices. The host picks the shape by row count: small tiles for
+// decode-sized batches (more workgroups), large ones for prefill. Used only
+// when the device has that configuration and subgroups of 32. Weight
+// layouts as in matvec.comp; n % 32 == 0. Inputs are rounded to f16 (as
+// llama.cpp's coopmat path does).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+layout(local_size_x_id = 0) in;          // LOCAL = WM * WN * 32
+layout(constant_id = 1) const uint WM = 2;
+layout(constant_id = 2) const uint WN = 4;
+layout(constant_id = 3) const uint TM = 2;
+layout(constant_id = 4) const uint TN = 2;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, out_;
+    uint n, d, rows, wtype;
+    uint accumulate;
+} p;
+
+#define BK 32
+#define SK (BK + 8)      // shared row stride in f16 (padding against bank conflicts)
+const uint BM = WM * TM * 16u, BN = WN * TN * 16u;
+shared float16_t As[64 * SK];     // BM <= 64
+shared float16_t Bs[128 * SK];    // BN <= 128
+shared float Cs[8 * 256];         // one 16x16 staging matrix per subgroup (<= 8)
+
+void main() {
+    uint lid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint r0 = gl_WorkGroupID.y * BM, j0 = gl_WorkGroupID.x * BN;
+    uint wm = sg % WM, wn = sg / WM;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[TM][TN];
+    [[unroll]] for (uint a = 0; a < TM; a++)
+        [[unroll]] for (uint b = 0; b < TN; b++)
+            acc[a][b] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    for (uint k0 = 0; k0 < p.n; k0 += BK) {
+        for (uint i = lid; i < BM * (BK / 8u); i += LOCAL) {          // x: 8 elements per item
+            uint xr = i / (BK / 8u), xk = (i % (BK / 8u)) * 8u;
+            vec4 x0 = vec4(0.0), x1 = vec4(0.0);
+            if (r0 + xr < p.rows) {
+                V4Buf X = V4Buf(p.x + (uint64_t(r0 + xr) * p.n + k0 + xk) * 4u);
+                x0 = X.v[0]; x1 = X.v[1];
+            }
+            [[unroll]] for (uint e = 0; e < 4; e++) {
+                As[xr * SK + xk + e] = float16_t(x0[e]);
+                As[xr * SK + xk + 4 + e] = float16_t(x1[e]);
+            }
+        }
+        for (uint i = lid; i < BN * (BK / 16u); i += LOCAL) {         // W: 16 elements per item
+            uint wr = i / (BK / 16u), wk = (i % (BK / 16u)) * 16u;
+            vec4 w[4];
+            [[unroll]] for (uint e = 0; e < 4; e++) w[e] = vec4(0.0);
+            uint j = j0 + wr;
+            if (j < p.d) {
+                if (p.wtype == 2) {
+                    uvec4 q = U4Buf(p.w + uint64_t(j) * p.n + k0 + wk).v[0];
+                    float s = float(F16Buf(p.w + uint64_t(p.d) * p.n + (uint64_t(j) * (p.n / 32u) + k0 / 32u) * 2u).v[0]);
+                    w[0] = s * i8x4(q.x); w[1] = s * i8x4(q.y); w[2] = s * i8x4(q.z); w[3] = s * i8x4(q.w);
+                } else if (p.wtype == 1) {
+                    U4Buf W = U4Buf(p.w + (uint64_t(j) * p.n + k0 + wk) * 2u);
+                    uvec4 a = W.v[0], b = W.v[1];
+                    w[0] = vec4(unpackHalf2x16(a.x), unpackHalf2x16(a.y)); w[1] = vec4(unpackHalf2x16(a.z), unpackHalf2x16(a.w));
+                    w[2] = vec4(unpackHalf2x16(b.x), unpackHalf2x16(b.y)); w[3] = vec4(unpackHalf2x16(b.z), unpackHalf2x16(b.w));
+                } else {
+                    V4Buf W = V4Buf(p.w + (uint64_t(j) * p.n + k0 + wk) * 4u);
+                    w[0] = W.v[0]; w[1] = W.v[1]; w[2] = W.v[2]; w[3] = W.v[3];
+                }
+            }
+            [[unroll]] for (uint c = 0; c < 4; c++)
+                [[unroll]] for (uint e = 0; e < 4; e++) Bs[wr * SK + wk + c * 4 + e] = float16_t(w[c][e]);
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0; kk < BK; kk += 16) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[TM];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[TN];
+            [[unroll]] for (uint a = 0; a < TM; a++)
+                coopMatLoad(ma[a], As, (wm * TM * 16u + a * 16u) * SK + kk, SK, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint b = 0; b < TN; b++)   // B = W^T: W rows are B's columns
+                coopMatLoad(mb[b], Bs, (wn * TN * 16u + b * 16u) * SK + kk, SK, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint a = 0; a < TM; a++)
+                [[unroll]] for (uint b = 0; b < TN; b++) acc[a][b] = coopMatMulAdd(ma[a], mb[b], acc[a][b]);
+        }
+        barrier();
+    }
+    F32Buf O = F32Buf(p.out_);
+    [[unroll]] for (uint a = 0; a < TM; a++) {
+        [[unroll]] for (uint b = 0; b < TN; b++) {
+            coopMatStore(acc[a][b], Cs, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = lane; e < 256u; e += gl_SubgroupSize) {
+                uint r = r0 + (wm * TM + a) * 16u + e / 16u, jj = j0 + (wn * TN + b) * 16u + e % 16u;
+                if (r < p.rows && jj < p.d) {
+                    uint o = r * p.d + jj;
+                    float v = Cs[sg * 256u + e];
+                    O.v[o] = p.accumulate != 0 ? O.v[o] + v : v;
+                }
+            }
+            subgroupBarrier();
+        }
+    }
+}

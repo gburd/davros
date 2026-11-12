@@ -126,15 +126,20 @@ int main(void) {
 
     /* 4. 24 rows in one step (the tiled matmul, more than 16 rows) with
      * logits on every row: slot 1 replays the 24 tokens; the last row equals
-     * the CPU's position-23 logits. */
+     * the CPU's position-23 logits. With cooperative matrices the matmul
+     * rounds activations to f16 (as llama.cpp's does), so the bound is looser
+     * there; tests/test_vk_ops.c checks that kernel exactly against an
+     * f16-rounded reference. */
     if (same) {
         int pos24[24], slot24[24];
         unsigned char want24[24];
         for (int i = 0; i < 24; i++) { pos24[i] = i; slot24[i] = 1; want24[i] = 1; }
         TEST_ASSERT(vk_model_forward(gm, seq, pos24, slot24, want24, 24, gl) == 0, "gpu 24-row step");
         double e24 = rel_l2(gl + (size_t)23 * V, M.state->logits, V);
-        printf("  24-row step: relative L2 %.2e vs the CPU\n", e24);
-        TEST_ASSERT(e24 < 1e-3 && argmax(gl + (size_t)23 * V, V) == argmax(M.state->logits, V),
+        double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
+        printf("  24-row step (%s): relative L2 %.2e vs the CPU\n",
+               vk_has_coopmat(vk) ? "cooperative matrices, f16 inputs" : "f32", e24);
+        TEST_ASSERT(e24 < bound && argmax(gl + (size_t)23 * V, V) == argmax(M.state->logits, V),
                     "24-row step (tiled matmul) matches the CPU");
     }
 

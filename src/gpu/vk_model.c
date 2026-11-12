@@ -15,6 +15,10 @@
 #include <string.h>
 
 #define LOCAL 256
+/* With cooperative matrices: matvec up to MV_ROWS_CM rows, the small
+ * matmul_cm tile up to CM_SMALL_ROWS (DAVROS_VK_MV_ROWS / _CM_SMALL override,
+ * for tuning). */
+static int MV_ROWS_CM = 4, CM_SMALL_ROWS = 64;
 
 enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2 };
 
@@ -37,7 +41,7 @@ struct VkModel {
     VkBuf *kc, *vc;                       /* [slot][layer][kv_head][pos][hd] */
     VkBuf *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits;   /* scratch [max_rows x ...] */
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
-    VkPipe *p_matvec, *p_matmul, *p_rms, *p_rope, *p_kv, *p_attn, *p_silu, *p_add;
+    VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_silu, *p_add;
     uint32_t rpw;                         /* weight rows per matvec workgroup */
     size_t device_bytes;
 };
@@ -167,7 +171,7 @@ void vk_model_free(VkModel *m) {
     VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
                     m->att, m->hb, m->hb2, m->logits, m->meta };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_silu, m->p_add };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_silu, m->p_add };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     free(m);
 }
@@ -187,11 +191,24 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     if (!m->L) FAIL("out of memory");
 
     const uint32_t local[1] = { LOCAL };
+    if (getenv("DAVROS_VK_MV_ROWS")) MV_ROWS_CM = atoi(getenv("DAVROS_VK_MV_ROWS"));
+    if (getenv("DAVROS_VK_CM_SMALL")) CM_SMALL_ROWS = atoi(getenv("DAVROS_VK_CM_SMALL"));
     uint32_t sg = vk_subgroup_size(vk);
     m->rpw = 2 * (sg >= 4 && sg <= LOCAL ? LOCAL / sg : 8);   /* RW = 2 in matvec.comp */
     const uint32_t mv[2] = { LOCAL, m->rpw };
     m->p_matvec = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, 48, mv, 2);
     m->p_matmul = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, 48, NULL, 0);
+    if (vk_has_coopmat(vk)) {
+        /* matmul_cm.comp shapes: {LOCAL, WM, WN, TM, TN}. Large: 64 x 128
+         * tiles (prefill). Small: 16 x 64 tiles in 4 subgroups, for batches
+         * of up to CM_SMALL_ROWS rows (more workgroups, less padding). */
+        const uint32_t big[5] = { 256, 2, 4, 2, 2 }, small[5] = { 128, 1, 4, 1, 1 };
+        m->p_matmul_cm = vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, 48, big, 5);
+        m->p_matmul_cm_s = vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, 48, small, 5);
+        vk_pipe_set_name(m->p_matmul_cm, "matmul_cm");
+        vk_pipe_set_name(m->p_matmul_cm_s, "matmul_cm_s");
+        if (!m->p_matmul_cm || !m->p_matmul_cm_s) FAIL("could not create the cooperative-matrix pipelines");
+    }
     m->p_rms    = vk_pipe_new(vk, VKS_RMSNORM, VKS_RMSNORM_LEN, 36, local, 1);
     m->p_rope   = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, 56, local, 1);
     m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, 72, local, 1);
@@ -255,7 +272,7 @@ size_t vk_model_device_bytes(const VkModel *m) { return m ? m->device_bytes : 0;
 
 void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_silu, m->p_add };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_silu, m->p_add };
     vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
 }
 
@@ -271,8 +288,12 @@ typedef struct { uint64_t x, y; uint32_t n, m; } PAdd;
 static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d, int rows, int acc) {
     PMatmul p = { vk_buf_addr(w), vk_buf_addr(x), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
                   (uint32_t)rows, (uint32_t)wt, (uint32_t)acc, 0 };
-    if (rows <= 16)
+    if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16))
         vk_dispatch(m->vk, m->p_matvec, &p, (d + m->rpw - 1) / m->rpw, 1, 1);
+    else if (m->p_matmul_cm && rows <= CM_SMALL_ROWS)
+        vk_dispatch(m->vk, m->p_matmul_cm_s, &p, (uint32_t)(d + 63) / 64, (uint32_t)(rows + 15) / 16, 1);
+    else if (m->p_matmul_cm)
+        vk_dispatch(m->vk, m->p_matmul_cm, &p, (uint32_t)(d + 127) / 128, (uint32_t)(rows + 63) / 64, 1);
     else
         vk_dispatch(m->vk, m->p_matmul, &p, (uint32_t)(d + 63) / 64, (uint32_t)(rows + 63) / 64, 1);
 }

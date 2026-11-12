@@ -452,9 +452,13 @@ if(DAVROS_VULKAN)
     foreach(SH ${DAVROS_SHADERS})
         get_filename_component(SH_NAME ${SH} NAME_WE)
         set(SPV ${CMAKE_BINARY_DIR}/gpu/${SH_NAME}.spv)
+        set(SH_OPT -O)
+        if(SH_NAME MATCHES "_cm$")
+            set(SH_OPT)   # cooperative-matrix shaders skip spirv-opt (llama.cpp issue 10734)
+        endif()
         add_custom_command(OUTPUT ${SPV}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/gpu
-            COMMAND ${GLSLC} --target-env=vulkan1.2 -O -I${CMAKE_SOURCE_DIR}/src/gpu/shaders -o ${SPV} ${SH}
+            COMMAND ${GLSLC} --target-env=vulkan1.2 ${SH_OPT} -I${CMAKE_SOURCE_DIR}/src/gpu/shaders -o ${SPV} ${SH}
             DEPENDS ${SH} ${CMAKE_SOURCE_DIR}/src/gpu/shaders/common.glsl)
         list(APPEND DAVROS_SPVS ${SPV})
     endforeach()
