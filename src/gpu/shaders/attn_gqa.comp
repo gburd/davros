@@ -14,9 +14,10 @@
 // constant; RTX 3070 Ti, SmolLM2-135M (G = 3), after: 2.1x at one sequence
 // and 1.4x at 16, context 512 to 2048. Why: nk workgroups per row instead
 // of nq (3 vs 9 here: the GPU is mostly idle at one sequence), and 2G
-// workgroup reductions per tile run one after another. Next: split each
-// row's context across workgroups (flash-decoding) and reduce, so the K/V
-// reuse comes with full parallelism.
+// workgroup reductions per tile run one after another. 2026-11-12: split-K
+// (flash-decoding): with n_split > 0 each row's context is cut into chunks,
+// one workgroup per (row, KV head, chunk), and attn_reduce.comp combines
+// the chunks, so the K/V reuse comes with enough workgroups to fill the GPU.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
 // Query heads per KV head, fixed per model at pipeline creation so the
@@ -28,6 +29,13 @@ layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
     uint rows, nq, nk, hd, max_seq, layer, n_layers;
     float scale;
+    // Split-K (flash-decoding, 2026-11-12): workgroup z = chunk of the row's
+    // context, chunk positions each. 0 = one chunk (out_ is the output).
+    // Otherwise out_ is a partials buffer [row][q head][split]: per chunk
+    // the max m, the sum l and the unnormalised accumulator (hd floats),
+    // which attn_reduce.comp combines.
+    uint chunk, n_split;
+    uint64_t part_;
 } p;
 #define TILE 128
 #define MAXHD 256
@@ -51,8 +59,13 @@ void main() {
     vec4 acc[G];
     float m[G], l[G];
     [[unroll]] for (uint g = 0; g < G; g++) { acc[g] = vec4(0.0); m[g] = -3.402823e38; l[g] = 0.0; }
-    for (uint t0 = 0; t0 < n_ctx; t0 += TILE) {
-        uint nt = min(TILE, n_ctx - t0);
+    uint c_lo = 0, c_hi = n_ctx;
+    if (p.n_split > 0) {
+        c_lo = gl_WorkGroupID.z * p.chunk;
+        c_hi = min(n_ctx, c_lo + p.chunk);
+    }
+    for (uint t0 = c_lo; t0 < c_hi; t0 += TILE) {
+        uint nt = min(TILE, c_hi - t0);
         for (uint i = lid; i < nt * G; i += LOCAL) {
             uint t = i / G, g = i % G;
             uint ko = (t0 + t) * h4;
@@ -89,7 +102,17 @@ void main() {
         if (team == 0) {
             vec4 s = vec4(0.0);
             for (uint i = 0; i < nteam; i++) s += part[i * h4 + dl];
-            O.v[g * h4 + dl] = s / l[g];
+            if (p.n_split == 0) {
+                O.v[g * h4 + dl] = s / l[g];
+            } else {
+                // partial record: m, l, then hd floats (record stride hd + 2)
+                uint qh = kvh * G + g;
+                uint64_t rec = (uint64_t(r) * p.nq + qh) * p.n_split + gl_WorkGroupID.z;
+                F32Buf PR = F32Buf(p.part_ + rec * uint64_t(p.hd + 2u) * 4ul);
+                if (dl == 0) { PR.v[0] = c_lo < c_hi ? m[g] : -3.402823e38; PR.v[1] = c_lo < c_hi ? l[g] : 0.0; }
+                PR.v[2u + dl * 4u] = s.x; PR.v[3u + dl * 4u] = s.y;
+                PR.v[4u + dl * 4u] = s.z; PR.v[5u + dl * 4u] = s.w;
+            }
         }
         barrier();
     }

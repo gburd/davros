@@ -1,0 +1,28 @@
+#version 450
+// Combines attn_gqa.comp's split-K partials (flash-decoding): for each
+// (row, query head), out = sum_c exp(m_c - M) acc_c / sum_c exp(m_c - M) l_c
+// over the n_split chunks, M = max_c m_c. One workgroup per (row, head);
+// thread d does output element d (hd <= LOCAL). Chunks past the row's
+// context wrote m = -inf, l = 0 and contribute nothing.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t part_, out_;
+    uint rows, nq, hd, n_split;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y, d = gl_LocalInvocationID.x;
+    if (r >= p.rows || h >= p.nq) return;
+    uint stride = p.hd + 2u;
+    uint64_t base = (uint64_t(r) * p.nq + h) * p.n_split;
+    F32Buf PR = F32Buf(p.part_ + base * uint64_t(stride) * 4ul);
+    float M = -3.402823e38;
+    for (uint c = 0; c < p.n_split; c++) M = max(M, PR.v[c * stride]);
+    float L = 0.0, a = 0.0;
+    for (uint c = 0; c < p.n_split; c++) {
+        float w = exp(PR.v[c * stride] - M);
+        L += w * PR.v[c * stride + 1u];
+        if (d < p.hd) a += w * PR.v[c * stride + 2u + d];
+    }
+    if (d < p.hd) F32Buf(p.out_).v[(r * p.nq + h) * p.hd + d] = a / L;
+}

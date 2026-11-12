@@ -19,6 +19,19 @@
 
 #define LOCAL 256
 #define ATTN_GQA_MAXG 8   /* MAXG in attn_gqa.comp */
+#define ATTN_MAX_SPLIT 32 /* split-K chunks per row (partials buffer size) */
+
+/* Push-constant blocks; layouts match the shaders (scalar layout). */
+typedef struct { uint64_t w, x, out; uint32_t n, d, rows, wtype, accumulate; uint32_t pad; } PMatmul;
+typedef struct { uint64_t x, w, out; uint32_t n, rows; float eps; } PRms;
+typedef struct { uint64_t q, k, pos, freq; uint32_t rows, nq, nk, hd, layout; float freq_scale; } PRope;
+typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, layer, n_layers; } PKv;
+typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, hd, max_seq, layer, n_layers; float scale;
+                 uint32_t chunk, n_split; uint64_t part; } PAttn;
+typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; } PAttnReduce;
+typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
+typedef struct { uint64_t x, y; uint32_t n, m; } PAdd;
+
 /* With cooperative matrices: matvec up to MV_ROWS_CM rows, the small
  * matmul_cm tile up to CM_SMALL_ROWS (DAVROS_VK_MV_ROWS / _CM_SMALL override,
  * for tuning). */
@@ -46,7 +59,9 @@ struct VkModel {
     VkBuf *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits;   /* scratch [max_rows x ...] */
     VkBuf *logits_host;                   /* host-visible copy target for logits */
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
-    VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_silu, *p_add;
+    VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_attn_reduce, *p_silu, *p_add;
+    VkBuf *attn_part;                     /* split-K partials [max_rows][nq][ATTN_MAX_SPLIT][hd + 2] */
+    int attn_split;                       /* chunks per row for the GQA kernel (0 = no split) */
     int attn_kind;                        /* VK_ATTN_HEAD or VK_ATTN_GQA */
     int pending_nw;                       /* logits rows of the submitted step */
     int pending_fd;                       /* the step's completion went out as an fd */
@@ -177,9 +192,9 @@ void vk_model_free(VkModel *m) {
     }
     free(m->L);
     VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
-                    m->att, m->hb, m->hb2, m->logits, m->logits_host, m->meta };
+                    m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->meta };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_silu, m->p_add };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     free(m);
 }
@@ -224,12 +239,16 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     m->p_rms    = vk_pipe_new(vk, VKS_RMSNORM, VKS_RMSNORM_LEN, 36, local, 1);
     m->p_rope   = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, 56, local, 1);
     m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, 72, local, 1);
-    m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, 80, local, 1);
+    m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), local, 1);
     /* G as a spec constant sizes shared arrays: groups above 8 get no GQA
      * pipeline (vk_model_set_attention refuses them). */
     const uint32_t gqa_g = m->nq / m->nk <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / m->nk) : 1u;
     const uint32_t gqa_spec[2] = { LOCAL, gqa_g };
-    m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, 80, gqa_spec, 2);
+    m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn), gqa_spec, 2);
+    m->p_attn_reduce = vk_pipe_new(vk, VKS_ATTN_REDUCE, VKS_ATTN_REDUCE_LEN, (uint32_t)sizeof(PAttnReduce), local, 1);
+    vk_pipe_set_name(m->p_attn_reduce, "attn_reduce");
+    m->attn_split = -1;   /* auto */
+    if (getenv("DAVROS_VK_ATTN_SPLIT")) m->attn_split = atoi(getenv("DAVROS_VK_ATTN_SPLIT"));
     vk_pipe_set_name(m->p_attn_gqa, "attn_gqa");
     m->attn_kind = VK_ATTN_HEAD;
     {
@@ -243,7 +262,7 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     vk_pipe_set_name(m->p_rope, "rope"); vk_pipe_set_name(m->p_kv, "kv_store");
     vk_pipe_set_name(m->p_attn, "attn"); vk_pipe_set_name(m->p_silu, "silu_mul");
     vk_pipe_set_name(m->p_add, "add");
-    if (!m->p_matvec || !m->p_matmul || !m->p_rms || !m->p_rope || !m->p_kv || !m->p_attn || !m->p_attn_gqa || !m->p_silu || !m->p_add)
+    if (!m->p_matvec || !m->p_matmul || !m->p_rms || !m->p_rope || !m->p_kv || !m->p_attn || !m->p_attn_gqa || !m->p_attn_reduce || !m->p_silu || !m->p_add)
         FAIL("could not create the compute pipelines");
 
     int dim = m->dim, hid = m->hidden, kvd = m->kv_dim;
@@ -281,6 +300,7 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     size_t R = (size_t)max_rows;
     m->x = scratch(m, R * dim * 4); m->xb = scratch(m, R * dim * 4); m->q = scratch(m, R * dim * 4);
     m->k = scratch(m, R * kvd * 4); m->v = scratch(m, R * kvd * 4); m->att = scratch(m, R * dim * 4);
+    m->attn_part = scratch(m, R * (size_t)m->nq * ATTN_MAX_SPLIT * (size_t)(m->hd + 2) * 4);
     m->hb = scratch(m, R * hid * 4); m->hb2 = scratch(m, R * hid * 4);
     /* Logits are written to device memory and copied out in one transfer:
      * a shader writing straight to host-visible memory goes over PCIe
@@ -290,7 +310,7 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     m->logits_host = vk_buf_new(vk, R * (size_t)m->vocab * 4, VK_BUF_READBACK);
     m->meta = vk_buf_new(vk, R * (size_t)dim * 4 + 2 * R * 4, VK_BUF_UPLOAD);
     if (!m->rms_final || !m->wcls || !m->freq || !m->kc || !m->vc || !m->x || !m->xb || !m->q || !m->k ||
-        !m->v || !m->att || !m->hb || !m->hb2 || !m->logits || !m->logits_host || !m->meta)
+        !m->v || !m->att || !m->attn_part || !m->hb || !m->hb2 || !m->logits || !m->logits_host || !m->meta)
         FAIL("out of device memory (KV cache or scratch)");
     m->device_bytes += vk_buf_size(m->logits_host) + vk_buf_size(m->meta);
     return m;
@@ -309,18 +329,9 @@ int vk_model_attention(const VkModel *m) { return m ? m->attn_kind : VK_ATTN_HEA
 
 void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_silu, m->p_add };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add };
     vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
 }
-
-/* Push-constant blocks; layouts match the shaders (scalar layout). */
-typedef struct { uint64_t w, x, out; uint32_t n, d, rows, wtype, accumulate; uint32_t pad; } PMatmul;
-typedef struct { uint64_t x, w, out; uint32_t n, rows; float eps; } PRms;
-typedef struct { uint64_t q, k, pos, freq; uint32_t rows, nq, nk, hd, layout; float freq_scale; } PRope;
-typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, layer, n_layers; } PKv;
-typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, hd, max_seq, layer, n_layers; float scale; } PAttn;
-typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
-typedef struct { uint64_t x, y; uint32_t n, m; } PAdd;
 
 static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d, int rows, int acc) {
     PMatmul p = { vk_buf_addr(w), vk_buf_addr(x), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
@@ -382,6 +393,19 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
     vk_copy(m->vk, m->meta, 0, m->x, 0, (size_t)n * dim * 4);
     vk_barrier(m->vk);
     float scale = 1.0f / sqrtf((float)m->hd);
+    /* GQA split-K: enough (row, KV head, chunk) workgroups to cover the GPU
+     * (about 4 x 32 = 128 workgroups), chunks of at least 128 positions
+     * (one tile), at most ATTN_MAX_SPLIT. Sized by the longest row. */
+    int split = 0, chunk = 0;
+    if (m->attn_kind == VK_ATTN_GQA) {
+        int max_ctx = 0;
+        for (int r = 0; r < n; r++) if (pos[r] + 1 > max_ctx) max_ctx = pos[r] + 1;
+        int want = m->attn_split >= 0 ? m->attn_split : (128 + n * m->nk - 1) / (n * m->nk);
+        int by_len = (max_ctx + 127) / 128;
+        split = want < by_len ? want : by_len;
+        if (split > ATTN_MAX_SPLIT) split = ATTN_MAX_SPLIT;
+        if (split > 1) chunk = (max_ctx + split - 1) / split;
+    }
     for (int l = 0; l < m->n_layers; l++) {
         Layer *y = &m->L[l];
         PRms pr = { vk_buf_addr(m->x), vk_buf_addr(y->rms_att), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
@@ -403,8 +427,17 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
         vk_barrier(m->vk);
         PAttn pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr, vk_buf_addr(m->att),
                      (uint32_t)n, (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)m->max_seq, (uint32_t)l,
-                     (uint32_t)m->n_layers, scale };
-        if (m->attn_kind == VK_ATTN_GQA)   /* one workgroup per KV head, K/V read once per group */
+                     (uint32_t)m->n_layers, scale, 0, 0, vk_buf_addr(m->attn_part) };
+        if (m->attn_kind == VK_ATTN_GQA && split > 1) {
+            /* split-K: (row, KV head, chunk) workgroups, then combine */
+            pa.n_split = (uint32_t)split;
+            pa.chunk = (uint32_t)chunk;
+            vk_dispatch(m->vk, m->p_attn_gqa, &pa, (uint32_t)n, (uint32_t)m->nk, (uint32_t)split);
+            vk_barrier(m->vk);
+            PAttnReduce pr2 = { vk_buf_addr(m->attn_part), vk_buf_addr(m->att), (uint32_t)n, (uint32_t)m->nq,
+                                (uint32_t)m->hd, (uint32_t)split };
+            vk_dispatch(m->vk, m->p_attn_reduce, &pr2, (uint32_t)n, (uint32_t)m->nq, 1);
+        } else if (m->attn_kind == VK_ATTN_GQA)   /* one workgroup per KV head, K/V read once per group */
             vk_dispatch(m->vk, m->p_attn_gqa, &pa, (uint32_t)n, (uint32_t)m->nk, 1);
         else
             vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);

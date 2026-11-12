@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — GQA attention: split-K (flash-decoding)
+- `attn_gqa.comp`: push constants `chunk`, `n_split`, `part_`; with `n_split > 0` the grid is
+  (row, KV head, chunk) and each workgroup writes a partial (max m, sum l, unnormalised
+  accumulator) per query head; new `attn_reduce.comp` combines them per (row, head).
+  `vk_model.c`: partials buffer `[max_rows][nq][32][hd + 2]`; the split targets about 128
+  workgroups per dispatch, chunks of at least one 128-position tile, at most 32
+  (`DAVROS_VK_ATTN_SPLIT` overrides, 0 = off). `test_vk_model` part 6 runs it (auto split).
+- RTX 3070 Ti, SmolLM2-135M Q8_0 (G = 3), attention ms per step, 2 rounds, head / gqa no split
+  / gqa split: 1 row ctx 512 1.41-1.54 / 3.18-3.23 / 1.21-1.23; 1 row ctx 2048 4.76-5.02 /
+  10.6-11.2 / 1.57; 16 rows ctx 512 2.36-2.46 / 3.48-3.53 / 2.49; 16 rows ctx 2048 7.84-9.66 /
+  12.4-12.5 / 7.69-7.95. Correct for splits -1, 0, 2, 3, 7, 8 on SmolLM2-135M F16/Q8_0 and
+  1.7B Q8_0 (relative L2 < 1e-3 at position 299).
+- Default stays `head` until the A10G/Qwen2.5-7B (G = 7) and serving numbers are in.
+
 ### 2026-11-12 — libxtc crash handler next to the fault guard
 - `http_server.c` `guard_main`: `xtc_crash_handler_install()` first, then
   `xtc_fault_guard_install()`. The guard's later `sigaction` takes SIGSEGV/SIGBUS/SIGFPE/SIGILL

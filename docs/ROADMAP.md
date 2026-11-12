@@ -200,9 +200,9 @@ device; fused norm + matvec; overlap the next step's host work (sampling) with t
 the step's fence goes through a libxtc proc (`xtc_accel_wait_fence`, 2026-11-12); paged KV
 shared with 3.3; Q4_K/Q6_K weights;
 QK-norms, YaRN, MoE. Attention with one workgroup per KV head (`--gpu-attention gqa`, K/V read
-once per GQA group) is kept but slower (2.1x at one sequence: nk workgroups per row instead of
-nq, and the G softmax reductions run in sequence); next for it: split each row's context across
-workgroups (flash-decoding). Hosts: floki (RTX 3070
+once per GQA group) with split-K over the context (2026-11-12): 3x faster than the default
+kernel at one sequence and 2048 tokens on the RTX 3070 Ti, equal at 16 sequences; make it the
+default once measured on a G = 7 model (Qwen2.5-7B) and in serving. Hosts: floki (RTX 3070
 Ti, Iris Xe), arnold (GTX 1050 Ti on NVK, UHD 630), EC2 g5 (A10G; g6/g6e had no capacity in
 us-east-2 on 2026-11-12). Later (Could): `--isolate-engine`, the device
 worker in a child process, so a driver crash fails only one step (needs libxtc U2).
