@@ -33,6 +33,7 @@
 #include <xtc_inject.h>
 #include <xtc_proc.h>
 #include <xtc_reg.h>
+#include <xtc_res.h>
 #include <xtc_sync.h>
 
 #include <arpa/inet.h>
@@ -222,6 +223,10 @@ static void segv_if_armed(const char *name, void *user) {
 
 static int connections(void) { return atomic_load(&CTX.metrics.active_connections); }
 
+/* Request-buffer bytes in the request procs' memory contexts (xtc_mctx,
+ * metered by xtc_res_attach_mctx). */
+static long long req_bytes(void) { return (long long)xtc_res_used(&CTX.req_mem, XTC_RES_MEM_BYTES); }
+
 static void wait_connections(int n) {
     for (int i = 0; i < 400 && connections() != n; i++) sleep_ms(5);
 }
@@ -257,6 +262,9 @@ static void fault_while_engine_holds_job(void) {
     close(s);
     wait_connections(0);
     TEST_ASSERT_EQ(connections(), 0, "the faulted proc's at-exit hook ran");
+    TEST_ASSERT(xtc_res_high(&CTX.req_mem, XTC_RES_MEM_BYTES) >= 8192,
+                "the request buffer was in the proc's metered memory context");
+    TEST_ASSERT_EQ(req_bytes(), 0, "a faulted proc's memory context was given back");
     /* The engine saw the DOWN, cancelled the generation and freed the job:
      * the slot is free again for the next request. */
     for (int i = 0; i < 400 && atomic_load(&CTX.engine.in_use) != 0; i++) sleep_ms(5);
@@ -280,6 +288,8 @@ static void fault_after_handback(void) {
     wait_connections(0);
     TEST_ASSERT_EQ(connections(), 0, "the faulted proc's at-exit hook ran");
     TEST_ASSERT(short_request_ok(), "the server still serves");
+    wait_connections(0);
+    TEST_ASSERT_EQ(req_bytes(), 0, "request buffers given back after normal and faulted requests");
     (void)xtc_inject_detach("davros.request.done");
     api_server_stop(&CTX);
 }

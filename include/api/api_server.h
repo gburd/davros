@@ -80,6 +80,7 @@ typedef struct {
     int   app_thread_started;
     atomic_int running;         /* 1 = serving, 0 = stopped / stop requested */
     xtc_res_t  net_res;         /* XTC_RES_FDS: listen socket + client connections (--max-connections) */
+    xtc_res_t  req_mem;         /* XTC_RES_MEM_BYTES: request buffers in the request procs' memory contexts */
     atomic_int app_failed;      /* the app ended without api_server_stop (P3) */
     xtc_atomic_pid_t listener_pid; /* the listener proc (for /debug/procs) */
     xtc_atomic_pid_t reaper_pid;   /* the app registry's reaper (killed at shutdown) */

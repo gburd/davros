@@ -97,6 +97,7 @@
 #include <xtc_exec.h>
 #include <xtc_dump.h>
 #include <xtc_inject.h>
+#include <xtc_mctx.h>
 #include <xtc_net.h>
 #include <xtc_pg.h>
 #include <xtc_proc.h>
@@ -157,11 +158,26 @@ typedef struct {
      * before. xtc_proc_userdata() of the request proc points here, so any
      * code on the proc can name the request (req_log). */
     char        id[48];
-    char       *recv_buf;       /* the request as read */
-    char       *body;           /* a NUL-terminated copy of its body (copy_body) */
+    struct xtc_mctx *mem;       /* xtc_proc_mctx: the request buffers below (req_alloc) */
+    char       *recv_buf;       /* the request as read (mem) */
+    char       *body;           /* a NUL-terminated copy of its body (copy_body, mem) */
     char       *out;            /* a response being written (send_owned) */
     struct ChatOut *chat;       /* a chat request's output state and job */
 } Conn;
+
+/* Request buffers (the request as read, its body copy) live in the request
+ * proc's memory context (xtc_proc_mctx), which libxtc meters in
+ * ApiContext.req_mem (XTC_RES_MEM_BYTES), resets on recovery and destroys
+ * when the proc exits. Without a context they are plain heap. */
+static void *req_alloc(Conn *c, size_t n) {
+    return c->mem ? xtc_mctx_alloc(c->mem, n) : malloc(n);
+}
+
+static void req_free(Conn *c, void *p) {
+    if (!p) return;
+    if (c->mem) xtc_mctx_free(c->mem, p);
+    else free(p);
+}
 
 /* A log line about the request the calling proc serves: "[API] <id>: ...". */
 static void req_log(const char *fmt, ...) {
@@ -370,17 +386,17 @@ static int handle_prompt_cache_clear(Conn *c, ApiContext *ctx, const char *extra
 
 /* The copy is c->body until free_body (or the request proc's exit). */
 static char *copy_body(Conn *c, const char *body_start, size_t body_len) {
-    char *body = (char *)malloc(body_len + 1);
+    char *body = (char *)req_alloc(c, body_len + 1);
     if (!body) return NULL;
     memcpy(body, body_start, body_len);
     body[body_len] = '\0';
-    free(c->body);
+    req_free(c, c->body);
     c->body = body;
     return body;
 }
 
 static void free_body(Conn *c) {
-    free(c->body);
+    req_free(c, c->body);
     c->body = NULL;
 }
 
@@ -529,8 +545,16 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "davros_connections_peak %lld\n"
             "# HELP davros_connections_deferred_total Accepts deferred at --max-connections (libxtc XTC_RES_FDS rejects).\n"
             "# TYPE davros_connections_deferred_total counter\n"
-            "davros_connections_deferred_total %lld\n",
-            fd_high > 0 ? fd_high - 1 : 0, (long long)xtc_res_rejects(&ctx->net_res, XTC_RES_FDS));
+            "davros_connections_deferred_total %lld\n"
+            "# HELP davros_request_buffer_bytes Bytes of request buffers held by connections (libxtc XTC_RES_MEM_BYTES of the request procs' memory contexts).\n"
+            "# TYPE davros_request_buffer_bytes gauge\n"
+            "davros_request_buffer_bytes %lld\n"
+            "# HELP davros_request_buffer_bytes_peak Most request-buffer bytes held at once.\n"
+            "# TYPE davros_request_buffer_bytes_peak gauge\n"
+            "davros_request_buffer_bytes_peak %lld\n",
+            fd_high > 0 ? fd_high - 1 : 0, (long long)xtc_res_rejects(&ctx->net_res, XTC_RES_FDS),
+            (long long)xtc_res_used(&ctx->req_mem, XTC_RES_MEM_BYTES),
+            (long long)xtc_res_high(&ctx->req_mem, XTC_RES_MEM_BYTES));
     send_response_ex(c, 200, "text/plain; version=0.0.4", buf, 0, extra_headers);
     c->out = NULL;
     free(buf);
@@ -1426,7 +1450,7 @@ static int http_parse(const char *buf, size_t buf_len, HttpRequest *req) {
  * *total bytes) or NULL after answering 413 or giving up (EOF, deadline). */
 static char *read_request(Conn *c, size_t *total_out) {
     size_t cap = HTTP_RECV_BUF, total = 0;
-    char *buf = (char *)malloc(cap);
+    char *buf = (char *)req_alloc(c, cap);
     c->recv_buf = buf;                   /* the Conn owns it from here */
     if (!buf) return NULL;
     int headers_done = 0;
@@ -1466,8 +1490,10 @@ static char *read_request(Conn *c, size_t *total_out) {
                 send_error(c, 413, "Request body too large");
                 return NULL;
             }
-            char *nb = (char *)realloc(buf, new_cap);
+            char *nb = (char *)req_alloc(c, new_cap);   /* an mctx has no realloc */
             if (!nb) break;
+            memcpy(nb, buf, total + 1);
+            req_free(c, buf);
             buf = c->recv_buf = nb;
             cap = new_cap;
         }
@@ -1622,9 +1648,8 @@ static void request_release(void *arg) {
     }
     free(c->out);
     c->out = NULL;
-    free(c->body);
-    c->body = NULL;
-    free(c->recv_buf);
+    free_body(c);
+    req_free(c, c->recv_buf);
     c->recv_buf = NULL;
 }
 
@@ -1656,6 +1681,12 @@ static void request_main(void *arg) {
      * has begun (the gate is closed), when the answer is 503. */
     c->in_gate = xtc_gate_enter(ctx->req_gate) == XTC_OK;
     (void)xtc_proc_set_userdata(c->id);
+    /* Request buffers: this proc's memory context, metered server-wide and
+     * reset by recovery (and destroyed by libxtc when the proc exits). */
+    c->mem = xtc_proc_mctx();
+    if (c->mem && (xtc_res_attach_mctx(&ctx->req_mem, c->mem) != XTC_OK ||
+                   xtc_proc_recovery_track_mctx(c->mem) != XTC_OK))
+        c->mem = NULL;
     metrics_connection_opened(&ctx->metrics);
     /* A fault in this proc unwinds only it (fault guard): libxtc closes the
      * tracked fd and runs the hook; the engine sees DOWN and cancels its job. */
@@ -2039,6 +2070,12 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     caps.fds = max_conn + 1;
     if (xtc_res_init(&ctx->net_res, &caps) != XTC_OK || xtc_res_attach_net(&ctx->net_res) != XTC_OK)
         return TN_ERR_INVALID_CONFIG;
+    /* Request-buffer bytes of every request proc's memory context: counted
+     * (used, high-water) for /metrics, not capped (the body limit bounds
+     * each request; a server-wide cap is not a setting yet). */
+    xtc_res_caps_t mcaps = XTC_RES_CAPS_DEFAULT;
+    mcaps.mem_bytes = 0;
+    (void)xtc_res_init(&ctx->req_mem, &mcaps);
 
     /* Bind to loopback only — not exposed to the network. Bound here, on the
      * caller's thread, so a busy port is reported synchronously. */

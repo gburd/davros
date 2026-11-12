@@ -74,6 +74,22 @@
   (`/tmp/libxtc-reports/16`, probe `reclaim_asan.c`). The test checks the count only when no
   fake stack is in use.
 
+### 2026-11-12 — Request buffers in the request proc's `xtc_mctx`, metered
+- `request_main` takes `xtc_proc_mctx()`, attaches it to `ApiContext.req_mem` with
+  `xtc_res_attach_mctx` (no cap: `mem_bytes = 0`; the body limit bounds each request) and
+  registers it with `xtc_proc_recovery_track_mctx`. `req_alloc`/`req_free` put the request
+  buffer (`read_request`; grown by alloc + copy, an mctx has no realloc) and the body copy
+  (`copy_body`) there. New `/metrics` gauges `davros_request_buffer_bytes` and `_peak`
+  (`xtc_res_used`/`xtc_res_high`). libxtc destroys the context at proc exit, so the scope's
+  `req_free` calls are the normal path and the context is the backstop.
+- `xtc_res_attach_mctx` is per context, but a context attached to a shared accountant counts
+  every request proc together: the cap a server could set is server-wide, not per request.
+- Kept on `malloc`: `ChatJob` and its `ChatRequest` (the engine frees an orphaned job with
+  `free_fn` on the engine proc, after the request proc and its context are gone), the reply
+  accumulator and response JSON (built by `jb_*`/`sse_*`, which `realloc`/`free` themselves).
+- `test_server_procs`: the faulted request's buffer was charged (high-water >= 8 KiB) and
+  `XTC_RES_MEM_BYTES` used is 0 after the faults and after normal requests.
+
 ### 2026-11-12 — Request id on the request proc (`xtc_proc_set_userdata`)
 - `Conn.id` holds the request's public id (`chatcmpl-…` / `cmpl-…`) once `chat_job_build` made
   it; `request_main` points `xtc_proc_set_userdata` at it first thing (cleared in the at-exit
