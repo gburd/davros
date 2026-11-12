@@ -34,6 +34,7 @@
 #include "engine/engine.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
+#include "update/update_svr.h"
 #include <xtc_proc.h>
 #include <xtc_res.h>
 #include <xtc_sync.h>
@@ -102,6 +103,9 @@ typedef struct {
      * server starts, slots = --parallel); NULL = CPU. */
     struct VkModel  *gpu_model;
     const char      *gpu_name;
+    /* The "update" xtc_svr (GET /v1/update), a supervised child of the app;
+     * main sets it up with update_svr_init. Zero = no update checker. */
+    UpdateSvr        update;
 } ApiContext;
 
 /* Initialise an ApiContext with all inference state.

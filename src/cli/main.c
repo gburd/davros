@@ -35,6 +35,7 @@
 #include "reasoning/prm.h"
 #include "distributed/dist_plan.h"
 #include "update/update_check.h"
+#include "update/update_svr.h"
 #include "math/rope.h"
 #include "eval/perplexity.h"
 #include "cli/model_load.h"
@@ -859,16 +860,17 @@ int main(int argc, char **argv) {
         dist_active = 1;
     }
 
-    /* Phase 38: background update check — server always (the web UI shows
-     * it), CLI only when a person is watching stderr. Never blocks. */
+    /* Phase 38: background update check — CLI only when a person is watching
+     * stderr (the server's is an xtc_svr, below). Never blocks. */
     int update_notice = 0;
-    if (!args.watermark_detect && !args.perplexity_file &&
-        (args.server_mode || isatty(fileno(stderr)))) {
+    if (!args.watermark_detect && !args.perplexity_file && !args.server_mode &&
+        isatty(fileno(stderr))) {
+        /* The server runs its check in the "update" xtc_svr (api_server_start). */
         UpdateOptions uo;
         args_fill_update_options(&args, &uo);
         update_service_init(&uo, DAVROS_VERSION_STR);
         update_service_poll(0);
-        update_notice = !args.server_mode;
+        update_notice = 1;
     }
 
     /* Execution Mode */
@@ -896,6 +898,11 @@ int main(int argc, char **argv) {
         /* Phase 21: Start OpenAI-compatible API server */
         ApiContext api_ctx;
         api_context_init(&api_ctx, &p, &w, s, &mc, &t, tp);
+        {
+            UpdateOptions uo;   /* the "update" xtc_svr's settings; it reads the cache file now */
+            args_fill_update_options(&args, &uo);
+            update_svr_init(&api_ctx.update, &uo, DAVROS_VERSION_STR);
+        }
 
         /* Phase 22: API hardening knobs, off by default */
         api_ctx.server_config.cors.enabled = args.cors_enabled;

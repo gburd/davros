@@ -91,6 +91,10 @@ int         update_channel_parse(const char *s); /* -1 on error */
  * Returns 0, or -1 if the JSON holds no array. */
 int update_pick_latest(const char *json, const char *current, int channel, UpdateInfo *out);
 
+/* 1 when c answers for o's repo and channel and is younger than the interval
+ * (an error: younger than UPDATE_ERROR_RETRY_S), at epoch seconds now. */
+int update_info_fresh(const UpdateOptions *o, const UpdateInfo *c, long long now);
+
 /* Recompute out->status from out->latest vs current. */
 void update_compute_status(UpdateInfo *out, const char *current);
 
@@ -106,7 +110,20 @@ void update_set_fetcher(UpdateFetchFn fn); /* NULL restores curl */
  * enabled=0 only via the caller — --check-update is an explicit request). */
 int update_check(const UpdateOptions *o, const char *current, int force, UpdateInfo *out);
 
-/* ---- background service (server + interactive CLI) -------------------- */
+/* 1 when checks are off: --no-update-check, --update-interval 0, or an
+ * opt-out environment variable. */
+int update_checks_disabled(const UpdateOptions *o);
+/* The state before any network check: status DISABLED or UNKNOWN, or the
+ * cached answer for o's repo and channel (reads the cache file). */
+void update_info_initial(const UpdateOptions *o, const char *current, UpdateInfo *out);
+/* Whether a check should start now (epoch seconds): never when disabled; a
+ * forced one ("check now") at most every force_min_interval_s; otherwise
+ * when info is not fresh. */
+int update_should_start(const UpdateOptions *o, const UpdateInfo *info, int force, long long now);
+
+/* ---- background service (interactive CLI) --------------------------------
+ * A pthread per check: the CLI path has no libxtc runtime. The server uses
+ * the "update" xtc_svr instead (update/update_svr.h). */
 void update_service_init(const UpdateOptions *o, const char *current);
 /* Starts a background check when stale (or forced and the last attempt is
  * older than force_min_interval_s). Returns 1 if a check was started. */

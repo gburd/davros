@@ -3,12 +3,15 @@
 #include "update/update_check.h"
 #include "update/release_links.h"
 
-char *api_update_json(int force) {
-    int started = update_service_poll(force);
-    UpdateInfo ui;
+#include <string.h>
+
+char *api_update_render(const UpdateInfo *info, const UpdateOptions *opts, int checking) {
+    UpdateInfo ui = *info;
     UpdateOptions uo;
-    update_service_get(&ui);
-    int have_opts = update_service_options(&uo);
+    int have_opts = opts != NULL;
+    if (have_opts) uo = *opts;
+    else memset(&uo, 0, sizeof(uo));
+    int started = checking;
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{"); jb_key(&jb, "status");     jb_str(&jb, update_status_name(ui.status));

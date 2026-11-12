@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — Update checker as a supervised `xtc_svr`
+- `update/update_svr` (state `UpdateSvr` in `ApiContext.update`, survives restarts): handle_call
+  `G`+force answers `{UpdateInfo, UpdateOptions, checking}` from memory and may start a check;
+  a check is a worker proc (`update-check`, monitored) that runs `update_check()` through
+  `xtc_blocking_run` and casts the result to the current server; `init` arms a continuation
+  that runs the startup check after init returned; a loop timer (`xtc_timer_set`, no handle)
+  self-casts a tick at the next due time (interval, or the error back-off; at most hourly).
+  The route is an `xtc_svr_call` with a 2 s timeout (503 when the server is restarting).
+- `runtime/svr_child`: the supervised child is a keeper proc that starts the server, links
+  to it with exits trapped, exits with the server's reason when it dies (TRANSIENT restart)
+  and stops/joins it on `XTC_APP_SHUTDOWN_MSG`. libxtc has no svr child spec
+  (`/tmp/libxtc-reports/15`). `on_stop` waits for a check still on the pool (up to the fetch
+  timeout + 5 s) before the loop goes away: a SIGTERM during a hung check exits 0 in 5.06 s.
+- The pthread service (`update_service_*`) stays for the interactive CLI notice (no libxtc
+  outside `--server`); `--server` no longer starts it. `update_check.c` gained the shared
+  pieces both use: `update_info_initial`, `update_should_start`, `update_checks_disabled`,
+  `update_info_fresh`. `api_update_json` (pthread service) is gone; `api_update_render`
+  renders a given state.
+- Tests: `tests/test_update_svr.c` (2 s fetch stub: first and concurrent GET answer in under
+  100 ms; rate limit; the timer re-checks a stale answer; kill the server -> new one with the
+  old state; drain), `e2e_server_io.sh` (unroutable `--update-api`: GET answers in 0.3 ms
+  with `checking`, `/debug/procs` role `update`, SIGTERM exits 0); TSan clean.
+
 ### 2026-11-12 — libxtc `xtc_stats` in `/metrics`; `/debug/runtime`
 - New `runtime/rt_stats` (`include/runtime/rt_stats.h`): three per-CPU `xtc_hist` created by
   `davros_rt_init` and freed by `davros_rt_shutdown` after the pool threads are joined:

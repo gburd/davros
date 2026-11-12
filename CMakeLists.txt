@@ -262,6 +262,7 @@ set(THREADING_SOURCES
     src/threading/cache_probe.c
     src/runtime/xtc_rt.c
     src/runtime/rt_stats.c
+    src/runtime/svr_child.c
 )
 
 set(TOKENIZER_SOURCES
@@ -411,6 +412,7 @@ set(UPDATE_SOURCES
     src/update/release_links.c
     src/update/semver.c
     src/update/update_check.c
+    src/update/update_svr.c
 )
 
 set(AGENT_SOURCES

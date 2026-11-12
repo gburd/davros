@@ -341,7 +341,7 @@ void update_set_fetcher(UpdateFetchFn fn) { g_fetch = fn ? fn : curl_fetch; }
 
 /* ---- synchronous check ----------------------------------------------------- */
 
-static int cache_fresh(const UpdateOptions *o, const UpdateInfo *c, long long now) {
+int update_info_fresh(const UpdateOptions *o, const UpdateInfo *c, long long now) {
     if (c->checked_at <= 0 || c->channel != o->channel || strcmp(c->repo, o->repo) != 0) return 0;
     long long age = now - c->checked_at;
     if (age < 0) return 0; /* clock went backwards: re-check */
@@ -369,7 +369,7 @@ int update_check(const UpdateOptions *o, const char *current, int force, UpdateI
     long long now = (long long)time(NULL);
     UpdateInfo cached;
     memset(&cached, 0, sizeof(cached));
-    if (have_path && update_cache_load(path, &cached) == 0 && !force && cache_fresh(o, &cached, now)) {
+    if (have_path && update_cache_load(path, &cached) == 0 && !force && update_info_fresh(o, &cached, now)) {
         *out = cached;
         out->from_cache = 1;
         update_compute_status(out, current);
@@ -429,29 +429,41 @@ static void *service_thread(void *arg) {
     return NULL;
 }
 
+int update_checks_disabled(const UpdateOptions *o) {
+    return !o->enabled || o->interval_hours <= 0 || update_env_opt_out();
+}
+
+void update_info_initial(const UpdateOptions *o, const char *current, UpdateInfo *out) {
+    memset(out, 0, sizeof(*out));
+    copy_str(out->current, sizeof(out->current), current);
+    out->channel = o->channel;
+    copy_str(out->repo, sizeof(out->repo), o->repo);
+    out->status = update_checks_disabled(o) ? UPDATE_STATUS_DISABLED : UPDATE_STATUS_UNKNOWN;
+    if (out->status == UPDATE_STATUS_DISABLED) return;
+    /* Show the last cached answer immediately (no network). */
+    char path[512];
+    UpdateInfo c;
+    memset(&c, 0, sizeof(c));
+    if (update_cache_path(o, path, sizeof(path)) == 0 && update_cache_load(path, &c) == 0 &&
+        c.channel == o->channel && strcmp(c.repo, o->repo) == 0) {
+        *out = c;
+        out->from_cache = 1;
+        update_compute_status(out, current);
+    }
+}
+
+int update_should_start(const UpdateOptions *o, const UpdateInfo *info, int force, long long now) {
+    if (update_checks_disabled(o)) return 0;   /* the operator's opt-out also wins over a UI "check now" */
+    if (force) return info->checked_at <= 0 || now - info->checked_at >= o->force_min_interval_s;
+    return !update_info_fresh(o, info, now);
+}
+
 void update_service_init(const UpdateOptions *o, const char *current) {
     update_service_wait();
     pthread_mutex_lock(&g_mu);
     g_opts = *o;
     copy_str(g_current, sizeof(g_current), current);
-    memset(&g_info, 0, sizeof(g_info));
-    copy_str(g_info.current, sizeof(g_info.current), current);
-    g_info.channel = o->channel;
-    copy_str(g_info.repo, sizeof(g_info.repo), o->repo);
-    g_info.status = (!o->enabled || o->interval_hours <= 0 || update_env_opt_out())
-                    ? UPDATE_STATUS_DISABLED : UPDATE_STATUS_UNKNOWN;
-    /* Show the last cached answer immediately (no network). */
-    if (g_info.status != UPDATE_STATUS_DISABLED) {
-        char path[512];
-        UpdateInfo c;
-        memset(&c, 0, sizeof(c));
-        if (update_cache_path(o, path, sizeof(path)) == 0 && update_cache_load(path, &c) == 0 &&
-            c.channel == o->channel && strcmp(c.repo, o->repo) == 0) {
-            g_info = c;
-            g_info.from_cache = 1;
-            update_compute_status(&g_info, current);
-        }
-    }
+    update_info_initial(o, current, &g_info);
     g_init = 1;
     pthread_mutex_unlock(&g_mu);
 }
@@ -459,17 +471,10 @@ void update_service_init(const UpdateOptions *o, const char *current) {
 int update_service_poll(int force) {
     pthread_mutex_lock(&g_mu);
     if (!g_init || g_in_flight) { pthread_mutex_unlock(&g_mu); return 0; }
-    long long now = (long long)time(NULL);
-    int disabled = !g_opts.enabled || g_opts.interval_hours <= 0 || update_env_opt_out();
-    int start;
-    if (disabled) {
-        start = 0; /* the operator's opt-out also wins over a UI "check now" */
-    } else if (force) {
-        start = g_info.checked_at <= 0 || now - g_info.checked_at >= g_opts.force_min_interval_s;
-    } else {
-        start = !cache_fresh(&g_opts, &g_info, now);
+    if (!update_should_start(&g_opts, &g_info, force, (long long)time(NULL))) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
     }
-    if (!start) { pthread_mutex_unlock(&g_mu); return 0; }
     /* Reap the previous, finished thread before starting another. */
     if (g_thread_valid) {
         pthread_t old = g_thread;

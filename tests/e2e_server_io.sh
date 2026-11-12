@@ -113,6 +113,34 @@ read res secs < "$TMP/cap.out"
     || fail "connection cap: $res after ${secs}s"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 
+# 5b. The update checker is an xtc_svr: a check that hangs on the network
+# (an unroutable --update-api; curl gives up after 5 s) does not hold GET
+# /v1/update, which answers from the server's copy.
+start_server_upd() {
+    XDG_CACHE_HOME="$TMP/cache" CI= DO_NOT_TRACK= DAVROS_NO_UPDATE_CHECK= \
+        $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --debug-endpoints \
+        --update-api https://10.255.255.1 > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 240); do
+        curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
+        sleep 0.5
+    done
+    fail "server did not start"; return 1
+}
+start_server_upd || exit 1
+t=$(curl -s -o "$TMP/u.json" -w '%{time_total}' "http://127.0.0.1:$PORT/v1/update")
+python3 - "$TMP/u.json" "$t" <<'PY' && pass "GET /v1/update answers in ${t}s while the check hangs (checking=true)" \
+    || fail "/v1/update during a check: $(head -c 200 "$TMP/u.json") in ${t}s"
+import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if d["checking"] and float(sys.argv[2]) < 0.5 else 1)
+PY
+curl -s "http://127.0.0.1:$PORT/debug/procs" | python3 -c \
+    'import json,sys; sys.exit(0 if "update" in {p["role"] for p in json.load(sys.stdin)["procs"]} else 1)' \
+    && pass "/debug/procs labels the update server" || fail "/debug/procs: no update server"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID"; rc=$?; SERVER_PID=
+[ "$rc" = 0 ] && pass "SIGTERM during a hung update check: exits 0" || fail "exit $rc during an update check"
+
 # 6. --debug-endpoints: libxtc's view of the running server.
 start_server --debug-endpoints || exit 1
 curl -s -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \

@@ -140,6 +140,9 @@
  * once (nothing in flight); the rest are killed if the drain runs out. */
 #define REQ_GROUP            "davros.requests"
 #define REQ_GROUP_READING    "davros.requests.reading"
+/* GET /v1/update waits this long for the "update" server (it answers from
+ * memory; the wait covers a restart). */
+#define UPDATE_CALL_NS       (2LL * 1000 * 1000 * 1000)
 
 struct ChatOut;
 
@@ -326,12 +329,6 @@ static int pool_tokenize(void *arg) {
     return 0;
 }
 
-static int pool_update(void *arg) {
-    PoolCall *p = (PoolCall *)arg;
-    p->json = api_update_json(p->force);
-    return 0;
-}
-
 /* Runs fn on the blocking pool. Returns 0, or -1 when the pool refused it
  * (XTC_E_AGAIN: 65 536 calls queued; XTC_E_RESOURCE: no thread) and fn did
  * not run: the caller answers 503. 2026-11-11: fn ran on the fiber instead,
@@ -445,10 +442,17 @@ static int handle_config_save(Conn *c, const char *body_start, size_t body_len,
     return pc.status;
 }
 
-static void handle_update(Conn *c, int force, const char *extra_headers) {
-    PoolCall pc = { NULL, NULL, 200, NULL, force };
-    if (run_on_pool(pool_update, &pc) != 0) { (void)pool_busy(c, extra_headers); return; }   /* may join the previous check's thread */
-    send_json_heap(c, 200, pc.json, extra_headers);
+/* GET /v1/update, POST /v1/update/check: an xtc_svr_call to the "update"
+ * server, which answers from its last result; a check runs off the loop. */
+static void handle_update(Conn *c, ApiContext *ctx, int force, const char *extra_headers) {
+    UpdateInfo ui;
+    UpdateOptions uo;
+    int checking = 0;
+    if (update_svr_get(&ctx->update, force, UPDATE_CALL_NS, &ui, &uo, &checking) != 0) {
+        send_error_ex(c, 503, "Update checker unavailable; retry the request", extra_headers);
+        return;
+    }
+    send_json_heap(c, 200, api_update_render(&ui, &uo, checking), extra_headers);
 }
 
 static void handle_health(Conn *c, const char *extra_headers) {
@@ -1572,9 +1576,9 @@ static void handle_connection(Conn *c) {
         status = handle_config_save(c, req.body, req.body_len, req.content_type,
                                     req.has_origin ? req.origin : NULL, req.host, ctx, extra_headers);
     } else if (get && strcmp(req.path, "/v1/update") == 0) {
-        handle_update(c, 0, extra_headers);
+        handle_update(c, ctx, 0, extra_headers);
     } else if (post && strcmp(req.path, "/v1/update/check") == 0) {
-        handle_update(c, 1, extra_headers);
+        handle_update(c, ctx, 1, extra_headers);
     } else if (get && strcmp(req.path, "/v1/prompt_cache") == 0) {
         handle_prompt_cache_stats(c, ctx, extra_headers);
     } else if (post && strcmp(req.path, "/v1/prompt_cache/clear") == 0) {
@@ -1984,7 +1988,9 @@ static void *app_thread_main(void *arg) {
      * registry reaper first, so it is running before the others register;
      * if it dies, names stop being dropped on DOWN and engine_register_name
      * takes a dead holder's name over instead. */
-    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    xtc_child_spec_t kids[5] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT,
+                                 XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    int n_kids = 3;
     kids[0].name = "reg-reaper";
     kids[0].fn = reaper_main;
     kids[0].arg = ctx;
@@ -2015,8 +2021,16 @@ static void *app_thread_main(void *arg) {
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
         ctx->engine.reg = xtc_app_registry(app);
         if (ctx->server_config.debug_endpoints) debug_tail_start();
+        if (ctx->update.child.state) {   /* the update checker: an xtc_svr kept by a supervised child */
+            update_svr_prepare(&ctx->update, loop, ctx->cls_background);
+            kids[n_kids].name = "update";
+            kids[n_kids].fn = svr_child_main;
+            kids[n_kids].arg = &ctx->update.child;
+            kids[n_kids].policy = XTC_RESTART_TRANSIENT;
+            n_kids++;
+        }
     }
-    if (ok) ok = xtc_app_start(app, kids, 3) == XTC_OK;
+    if (ok) ok = xtc_app_start(app, kids, n_kids) == XTC_OK;
     /* Off where the OS has no PSI, and today for every non-root process:
      * libxtc writes a /proc/pressure trigger only root may set
      * (/tmp/libxtc-reports/11). */
@@ -2289,4 +2303,5 @@ void api_server_stop(ApiContext *ctx) {
     }
     server_config_free(&ctx->server_config);
     metrics_fini(&ctx->metrics);
+    update_svr_fini(&ctx->update);
 }
