@@ -19,33 +19,51 @@ static int is_exit_of(const void *msg, size_t sz, xtc_pid_t pid, int *reason) {
 }
 
 /* Frees the previous incarnation's server: it is dead (its EXIT came, or it
- * died with the keeper the link killed), so the join returns at once. */
+ * died with the keeper the link killed), so the join usually returns at
+ * once. A server killed while parked in xtc_blocking_run lives on until the
+ * call returns (kills are masked there): the handle is kept, and the keeper
+ * does not start a second server beside it. */
 static void reap_previous(SvrChild *sc) {
     if (!sc->svr) return;
-    if (xtc_svr_join(sc->svr, 2LL * 1000 * 1000 * 1000) != XTC_OK)
-        fprintf(stderr, "[%s] previous server did not stop; leaking its handle\n", sc->name);
-    sc->svr = NULL;
+    if (xtc_svr_join(sc->svr, 2LL * 1000 * 1000 * 1000) == XTC_OK) sc->svr = NULL;
+    else fprintf(stderr, "[%s] previous server is still finishing a call; waiting\n", sc->name);
 }
 
-void svr_child_main(void *arg) {
-    SvrChild *sc = (SvrChild *)arg;
-    xtc_loop_t *loop = sc->loop;
-    reap_previous(sc);
-    (void)xtc_proc_trap_exit(1);   /* the server's exit arrives as a message, not a kill */
+/* Waits before the next start: 0.1 s after the first failure in a row,
+ * doubling up to SVR_CHILD_BACKOFF_MAX_NS. Returns 1 if a drain message
+ * arrived meanwhile (the keeper then stops), else 0. */
+static int backoff(SvrChild *sc) {
+    int n = sc->failures++;
+    int64_t delay = (100LL * 1000 * 1000) << (n < 7 ? n : 7);
+    if (delay > SVR_CHILD_BACKOFF_MAX_NS) delay = SVR_CHILD_BACKOFF_MAX_NS;
+    int64_t end = xtc_clock_mono() + delay;
+    for (int64_t left = delay; left > 0; left = end - xtc_clock_mono()) {
+        void *msg = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&msg, &sz, left) != XTC_OK) continue;
+        int stop = xtc_app_is_shutdown_msg(msg, sz);
+        xtc_free(msg);
+        if (stop) return 1;
+    }
+    return 0;
+}
+
+/* Runs one server until it exits (returns 0: start the next one) or a
+ * drain stops it (returns 1). */
+static int run_one(SvrChild *sc) {
     xtc_svr_opts_t so = XTC_SVR_OPTS_INIT;
     so.name = sc->name;
     xtc_svr_t *svr = NULL;
-    if (xtc_svr_start(loop, sc->cb, sc->state, &so, &svr) != XTC_OK) {
+    if (xtc_svr_start(sc->loop, sc->cb, sc->state, &so, &svr) != XTC_OK) {
         fprintf(stderr, "[%s] could not start the server\n", sc->name);
-        xtc_exit_self(2);   /* abnormal: the supervisor retries */
+        return 0;
     }
     xtc_pid_t pid = xtc_svr_pid(svr);
     sc->svr = svr;
-    if (xtc_link(pid) != XTC_OK) {   /* gone already (init failed) */
-        xtc_exit_self(3);
-    }
+    if (xtc_link(pid) != XTC_OK) return 0;   /* gone already (init failed); reaped next round */
     if (sc->starts++ > 0) atomic_fetch_add(&sc->restarts, 1);
     xtc_atomic_pid_store(&sc->pid, pid);
+    const int64_t started = xtc_clock_mono();
     for (;;) {
         void *msg = NULL;
         size_t sz = 0;
@@ -58,17 +76,36 @@ void svr_child_main(void *arg) {
             (void)xtc_unlink(pid);
             (void)xtc_svr_stop(svr);
             if (xtc_svr_join(svr, 5LL * 1000 * 1000 * 1000) == XTC_OK) sc->svr = NULL;
-            if (sc->on_stop) sc->on_stop(sc->state);
-            return;
+            return 1;
         }
         if (is_exit_of(msg, sz, pid, &reason)) {
             xtc_free(msg);
             xtc_atomic_pid_store(&sc->pid, XTC_PID_NONE);
+            /* A server that ran a while starts a fresh run of backoff. */
+            if (xtc_clock_mono() - started > SVR_CHILD_HEALTHY_NS) sc->failures = 0;
             fprintf(stderr, "[%s] server exited (reason %d); restarting it\n", sc->name, reason);
-            xtc_exit_self(reason != 0 ? reason : 4);   /* abnormal either way: restart */
+            return 0;
         }
         xtc_free(msg);
     }
+}
+
+/* The keeper restarts its own server, so a server that crashes or cannot
+ * start never counts against the app's root supervisor: that budget (5
+ * restarts in 60 s, then the whole server stops) belongs to the engine and
+ * the listener. libxtc has no child spec for a nested supervisor with its
+ * own budget (/tmp/libxtc-reports/15); the keeper is that supervisor. */
+void svr_child_main(void *arg) {
+    SvrChild *sc = (SvrChild *)arg;
+    (void)xtc_proc_trap_exit(1);   /* the server's exit arrives as a message, not a kill */
+    for (;;) {
+        reap_previous(sc);
+        /* A previous server still inside a call (kills are masked there)
+         * must finish before a second one may start beside it. */
+        if (!sc->svr && run_one(sc)) break;
+        if (backoff(sc)) { atomic_store(&sc->stopping, 1); break; }
+    }
+    if (sc->on_stop) sc->on_stop(sc->state);
 }
 
 void svr_child_fini(SvrChild *sc) {

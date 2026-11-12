@@ -435,7 +435,10 @@ static int handle_config_save(Conn *c, const char *body_start, size_t body_len,
     int status = 500;
     char *json = config_writer_save(&ctx->config_writer, body, CONFIG_CALL_NS, &status);
     free_body(c);
-    if (!json) return pool_busy(c, extra_headers);
+    if (!json) {
+        send_error_ex(c, 503, "Config writer unavailable; retry the request", extra_headers);
+        return 503;
+    }
     send_json_heap(c, status, json, extra_headers);
     return status;
 }
@@ -2294,6 +2297,11 @@ void api_server_stop(ApiContext *ctx) {
     pthread_join(ctx->app_thread, NULL);
     (void)debug_tail_spill("shutdown");   /* the scheduler trace up to the drain */
     ctx->app_thread_started = 0;
+    /* A proc the drain does not cover (an xtc_svr, a request proc) can be
+     * parked in xtc_blocking_run: let every offload finish while its fiber
+     * still exists, or the pool thread completes into freed memory when
+     * xtc_app_destroy has freed the loop (/tmp/libxtc-reports/17). */
+    xtc_blocking_shutdown();
     if (ctx->app) xtc_app_destroy(ctx->app);   /* and its registry */
     ctx->app = NULL;
     ctx->engine.reg = NULL;

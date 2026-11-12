@@ -5,6 +5,23 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-12.
 
+### 2026-11-12 — Auxiliary services shared the engine's restart budget; a pool call outlived its loop
+- The update checker and config writer became supervised children of the app's root
+  supervisor, whose budget (5 restarts a minute) ends the whole server when used up; a keeper
+  that could not start its server exited at once and was restarted at once. A crash loop in a
+  non-essential service would have stopped serving. Found in review. Fix: the keeper restarts
+  its own server with backoff and never exits abnormally.
+- `xtc_blocking_run` holds a kill until the call returns, which the design missed twice: a
+  restarted config writer could run beside a predecessor still inside its save (the lock that
+  serialised saves had been removed as redundant), and at shutdown `xtc_app_destroy` freed a
+  proc parked on the pool, so the pool thread wrote into freed memory (ASan, probe in libxtc
+  report 17). Fix: the lock is back, a keeper waits for its predecessor, and the pool is
+  joined before the app is destroyed.
+- Prevention: a service that is not essential gets its own restart budget; before relying on
+  a kill ending a proc, check whether the proc can be in a masked wait (`xtc_blocking_run`,
+  `xtc_uncancelable`); keep a lock that a design makes "uncontended" unless the design proves
+  only one holder can exist across restarts too.
+
 ### 2026-11-12 — A GPU step nobody owned across an engine restart
 - With the pipelined fence path, the device job submits step N+1 and leaves its fence fd in a
   static (`g_core_submit`) for the engine to take on the DONE. The engine took it after the

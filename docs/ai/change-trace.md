@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — Service keepers restart their own servers; pool joined before app destroy
+- From review of the service branch. `runtime/svr_child.c`: the keeper no longer exits when
+  its server dies or cannot start; it restarts the server itself after 0.1 s, doubling with
+  each failure in a row up to 10 s (reset after 30 s of service). The root supervisor's budget
+  (5 restarts in 60 s, then the server stops with exit 1) stays the engine's and the
+  listener's: a crash-looping update checker or config writer no longer ends the server.
+  libxtc has no child spec for a nested supervisor (report 15), so the keeper is one.
+- A keeper does not start a second server while the previous one is still inside a call (a
+  kill is held while a proc waits in `xtc_blocking_run`); `api_config_save` takes a
+  process-wide lock again, so two saves can never interleave.
+- `api_server_stop` calls `xtc_blocking_shutdown()` before `xtc_app_destroy`: a proc the drain
+  does not cover, parked on the pool, made the pool thread write into the freed fiber (ASan
+  heap-use-after-free, reproduced with a probe; libxtc report 17).
+- Config writer: the reply built on the pool is freed by an `xtc_scope` when a kill ends the
+  server at the end of the call; `POST /v1/config/defaults` answers "Config writer
+  unavailable" (503) while it restarts.
+- Trace segments: set to 0600 after each spill (libxtc creates them 0644) and only the newest
+  8 are kept.
+- Tests: `test_config_writer` kills the server during a 3 s save (no second server for 2.9 s,
+  both saves land), drains with a save on the pool, checks the file mode; `test_update_svr`
+  kills the server 6 times in a row (12.6 s with backoff, same keeper throughout, still
+  answers); `e2e_server_io` checks 8 kept segments, all 0600.
+
 ### 2026-11-12 — Scheduler trace spill; causal chains in `/debug/trace`
 - `debug_tail_spill(why)`: `xtc_tail_spill_dial9(<state dir>/traces)` (`debug_traces_dir`:
   `$DAVROS_STATE_DIR`, `$XDG_DATA_HOME/davros`, `~/.local/share/davros`; directories made

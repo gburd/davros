@@ -190,11 +190,21 @@ curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/m.txt"
 grep -q '^davros_device_step_seconds_p99 [0-9]' "$TMP/m.txt" && grep -q '^davros_device_handoff_seconds_samples_total [1-9]' "$TMP/m.txt" \
     && grep -q '^davros_blocking_pool_wait_seconds_p50 ' "$TMP/m.txt" && ! grep -q '_seconds_p50 histogram' "$TMP/m.txt" \
     && pass "/metrics: libxtc xtc_hist step, hand-off and pool-wait quantiles" || fail "/metrics libxtc stats: $(grep -c davros_device "$TMP/m.txt")"
+# Ten old segments from earlier runs: the spill keeps the newest eight.
+mkdir -p "$TMP/state/traces"
+for i in 0 1 2 3 4 5 6 7 8 9; do
+    printf TRC > "$TMP/state/traces/xtc-tail-1-$i.d9"
+    touch -d "2026-01-0$((i % 9 + 1)) 00:00:0$i" "$TMP/state/traces/xtc-tail-1-$i.d9"
+done
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
-seg=$(ls "$TMP/state/traces"/xtc-tail-*.d9 2>/dev/null | head -1)
+seg=$(ls -t "$TMP/state/traces"/xtc-tail-*.d9 2>/dev/null | head -1)
 [ -n "$seg" ] && [ "$(head -c 3 "$seg")" = "TRC" ] && grep -q "scheduler trace" "$TMP/server.log" \
     && pass "shutdown spills the scheduler trace to <state dir>/traces ($(wc -c < "$seg") bytes)" \
     || fail "no trace spilled at shutdown: $(ls "$TMP/state" 2>&1)"
+n_seg=$(ls "$TMP/state/traces"/xtc-tail-*.d9 | wc -l)
+modes=$(stat -c %a "$TMP/state/traces"/xtc-tail-*.d9 | sort -u | tr '\n' ' ')
+[ "$n_seg" = 8 ] && [ "$modes" = "600 " ] && [ -e "$seg" ] \
+    && pass "trace segments: newest 8 kept, mode 0600" || fail "trace segments: $n_seg kept, modes $modes"
 # The hang watchdog spills it too: one request is one device job without
 # --parallel, so a long one passes --step-timeout 1; the server exits 70.
 export DAVROS_STATE_DIR="$TMP/state-hang"

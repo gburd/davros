@@ -6,6 +6,7 @@
 
 #include <xtc.h>
 #include <xtc_blocking.h>
+#include <xtc_inject.h>
 #include <xtc_proc.h>
 
 #include <stdlib.h>
@@ -18,6 +19,7 @@ typedef struct { const ApiContext *ctx; const char *body; int status; char *json
 
 static int run_save(void *arg) {
     SaveJob *j = (SaveJob *)arg;
+    XTC_INJECTION_POINT("davros.config.save");   /* tests: a slow save */
     j->json = api_config_save(j->ctx, j->body, &j->status);   /* file read, temp write, rename */
     return 0;
 }
@@ -28,31 +30,53 @@ static int on_init(void *state) {
     return XTC_OK;
 }
 
+static void free_save_job(void *arg) {
+    SaveJob *j = (SaveJob *)arg;
+    free(j->json);
+    free(j);
+}
+
 /* One save at a time: the server parks in xtc_blocking_run, so the next
- * SAVE waits in the mailbox until this one has renamed its file. */
+ * SAVE waits in the mailbox until this one has renamed its file. A kill
+ * during the save is held until the call returns and then unwinds the
+ * server from there; the job (and the reply the pool thread built) is on
+ * the heap and freed by a scope, since a finalizer runs after this frame
+ * is gone. */
 static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call) {
     ConfigWriter *w = (ConfigWriter *)state;
     const char *r = (const char *)req;
     if (sz < 2 || r[0] != 'S' || r[sz - 1] != '\0') { (void)xtc_svr_reply(call, NULL, 0); return XTC_SVR_CONTINUE; }
-    SaveJob j = { (const ApiContext *)w->ctx, r + 1, 500, NULL };
+    SaveJob *j = (SaveJob *)calloc(1, sizeof(*j));
+    if (!j) { (void)xtc_svr_reply(call, NULL, 0); return XTC_SVR_CONTINUE; }
+    j->ctx = (const ApiContext *)w->ctx;
+    j->body = r + 1;
+    j->status = 500;
+    xtc_scope_t *sc = xtc_scope_open();
+    if (sc && xtc_scope_defer(sc, free_save_job, j) != XTC_OK) { xtc_scope_close(sc); sc = NULL; }
     int res = 0;
-    if (xtc_blocking_run(run_save, &j, &res) != XTC_OK || !j.json) {
-        free(j.json);
+    int rc = xtc_blocking_run(run_save, j, &res);
+    char *json = j->json;
+    int status = j->status;
+    j->json = NULL;   /* ours from here */
+    if (sc) xtc_scope_close(sc);   /* frees j */
+    else free_save_job(j);
+    if (rc != XTC_OK || !json) {
+        free(json);
         (void)xtc_svr_reply(call, NULL, 0);   /* the pool refused it, or OOM: the route answers 503 */
         return XTC_SVR_CONTINUE;
     }
     w->saves++;
-    size_t n = strlen(j.json) + 1;
+    size_t n = strlen(json) + 1;
     char *rep = (char *)malloc(sizeof(int) + n);
     if (rep) {
-        memcpy(rep, &j.status, sizeof(int));
-        memcpy(rep + sizeof(int), j.json, n);
+        memcpy(rep, &status, sizeof(int));
+        memcpy(rep + sizeof(int), json, n);
         (void)xtc_svr_reply(call, rep, sizeof(int) + n);
     } else {
         (void)xtc_svr_reply(call, NULL, 0);
     }
     free(rep);
-    free(j.json);
+    free(json);
     return XTC_SVR_CONTINUE;
 }
 

@@ -9,8 +9,11 @@
  *   - the result lands; "check now" is rate-limited (no second fetch);
  *   - the periodic timer ticks (tick_ns override) and starts a check when
  *     the answer went stale;
- *   - killing the server: the keeper exits abnormally, the app's supervisor
- *     restarts it, the new server answers with the old state (restarts = 1);
+ *   - killing the server: the keeper starts a new one, which answers with
+ *     the old state (restarts = 1);
+ *   - killing it 6 times in a row (more than the app's 5 restarts a minute):
+ *     the keeper restarts it with growing pauses, the app's supervisor never
+ *     sees a restart, and the server keeps answering;
  *   - the app drains: the keeper stops the server and returns.
  */
 #include "test_harness.h"
@@ -52,6 +55,12 @@ static xtc_app_t *APP;
 static char g_dir[256];
 
 static atomic_int g_driver_done;
+static xtc_pid_t g_keeper;   /* the keeper proc: svr_child_main wrapped to note its pid */
+
+static void keeper_main(void *arg) {
+    g_keeper = xtc_self();
+    svr_child_main(arg);
+}
 
 static int64_t ms_since(int64_t t0) { return (xtc_clock_mono() - t0) / 1000000LL; }
 
@@ -131,13 +140,36 @@ static void driver(void *arg) {
     TEST_ASSERT_EQ(get(0, &ui, &checking, &took), 0, "the new server answers");
     TEST_ASSERT(ui.status == UPDATE_STATUS_AVAILABLE && strcmp(ui.latest, "v0.2.0") == 0,
                 "state survived the restart");
+
+    /* A crash loop: six kills, each as soon as the new server is up (the
+     * backoff after the earlier kill: 0.2 + 0.4 + ... + 6.4 s). */
+    xtc_pid_t keeper_before = g_keeper;
+    int killed = 0;
+    t0 = xtc_clock_mono();
+    for (int k = 0; k < 6 && ms_since(t0) < 60000; k++) {
+        old = xtc_atomic_pid_load(&U.child.pid);
+        if (xtc_pid_is_none(old) || xtc_exit_pid(old, 9) != XTC_OK) break;
+        killed++;
+        while (ms_since(t0) < 60000) {
+            now = xtc_atomic_pid_load(&U.child.pid);
+            if (!xtc_pid_is_none(now) && !xtc_pid_eq(now, old)) break;
+            (void)xtc_proc_sleep(5LL * 1000000LL);
+        }
+    }
+    double took_s = (double)ms_since(t0) / 1000.0;
+    printf("  6 kills in a row took %.1f s (backoff)\n", took_s);
+    TEST_ASSERT_EQ(killed, 6, "the server was killed 6 times in a row");
+    TEST_ASSERT_EQ(atomic_load(&U.child.restarts), 7, "the keeper restarted it each time");
+    TEST_ASSERT(took_s > 10.0, "restarts were paced (backoff), not immediate");
+    TEST_ASSERT(xtc_pid_eq(g_keeper, keeper_before), "the same keeper ran throughout (the app's supervisor restarted nothing)");
+    TEST_ASSERT_EQ(get(0, &ui, &checking, &took), 0, "the server answers after the crash loop");
     atomic_store(&g_driver_done, 1);
 }
 
 static void *stopper(void *arg) {
     (void)arg;
     /* Wait for the driver to finish, then drain like api_server_stop. */
-    for (int i = 0; i < 600 && !atomic_load(&g_driver_done); i++) {
+    for (int i = 0; i < 1800 && !atomic_load(&g_driver_done); i++) {
         struct timespec ts = { 0, 50L * 1000000L };
         nanosleep(&ts, NULL);
     }
@@ -172,7 +204,7 @@ int main(void) {
     TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
     update_svr_prepare(&U, xtc_app_loop(APP), NULL);
     xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
-    kids[0].name = "update"; kids[0].fn = svr_child_main; kids[0].arg = &U.child;
+    kids[0].name = "update"; kids[0].fn = keeper_main; kids[0].arg = &U.child;
     kids[0].policy = XTC_RESTART_TRANSIENT;
     kids[1].name = "driver"; kids[1].fn = driver; kids[1].arg = NULL;
     kids[1].policy = XTC_RESTART_TEMPORARY;

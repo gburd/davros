@@ -16,11 +16,13 @@
 #include <xtc_tail.h>
 #include <xtc_trace.h>
 
+#include <dirent.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *run_state_name(int s) {
@@ -210,12 +212,56 @@ static void mkdirs(const char *dir) {
     (void)mkdir(tmp, 0700);
 }
 
+/* Trace segments kept in the traces directory: the newest DEBUG_TRACES_KEEP
+ * (each up to about 1 MB). libxtc leaves rotation to the caller
+ * (xtc_tail.h). */
+#define DEBUG_TRACES_KEEP 8
+
+static int is_segment(const char *name) {
+    size_t n = strlen(name);
+    return strncmp(name, "xtc-tail-", 9) == 0 && n > 12 && strcmp(name + n - 3, ".d9") == 0;
+}
+
+/* Sets every segment to 0600 (libxtc creates them 0644: the umask decides
+ * whether others can read scheduler events next to a 0600 config) and
+ * removes all but the newest DEBUG_TRACES_KEEP by modification time. */
+static void tidy_traces(const char *dir) {
+    struct Seg { char name[96]; time_t mtime; } segs[64];
+    int n = 0;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    char path[1024 + 256 + 2];
+    while ((e = readdir(d)) != NULL) {
+        if (!is_segment(e->d_name) || strlen(e->d_name) >= sizeof(segs[0].name)) continue;
+        struct stat st;
+        int w = snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+        if (w < 0 || (size_t)w >= sizeof(path) || stat(path, &st) != 0) continue;
+        (void)chmod(path, 0600);
+        if (n < 64) {
+            memcpy(segs[n].name, e->d_name, strlen(e->d_name) + 1);   /* length checked above */
+            segs[n++].mtime = st.st_mtime;
+        }
+    }
+    closedir(d);
+    /* Oldest first: at most 64 entries, so a plain insertion sort. */
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && segs[j].mtime < segs[j - 1].mtime; j--) {
+            struct Seg t = segs[j]; segs[j] = segs[j - 1]; segs[j - 1] = t;
+        }
+    for (int i = 0; i + DEBUG_TRACES_KEEP < n; i++) {
+        int w = snprintf(path, sizeof(path), "%s/%s", dir, segs[i].name);
+        if (w > 0 && (size_t)w < sizeof(path)) (void)unlink(path);
+    }
+}
+
 int debug_tail_spill(const char *why) {
     if (!g_tail_on || xtc_tail_count() == 0) return 0;
     char dir[1024];
     if (debug_traces_dir(dir, sizeof(dir)) != 0) return -1;
     mkdirs(dir);
     int rc = xtc_tail_spill_dial9(dir);
+    tidy_traces(dir);
     if (rc == XTC_OK)
         fprintf(stderr, "[API] %s: scheduler trace (%zu events, dial9) written to %s/xtc-tail-%ld-*.d9\n",
                 why, xtc_tail_count(), dir, (long)getpid());
