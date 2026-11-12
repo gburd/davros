@@ -1,4 +1,5 @@
 #include "math/batched_matmul.h"
+#include "core/f16.h"
 #include "math/simd_dispatch.h"
 #include "core/platform.h"
 #include <stdint.h>
@@ -37,16 +38,7 @@
 /* Mirrors matmul_f16.c's own static f16_to_f32_scalar() -- this codebase's
  * established convention is a small static copy per matmul kernel TU
  * (see matmul_q4k.c/matmul_q8_0.c/matmul_q5_1.c/etc.), not a shared header. */
-static inline float f16_to_f32_scalar(uint16_t h) {
-    uint32_t sign = (uint32_t)(h >> 15) << 31;
-    uint32_t exp  = (h >> 10) & 0x1f;
-    uint32_t mant = (uint32_t)(h & 0x3ff) << 13;
-    uint32_t bits;
-    if      (exp == 0)  bits = sign | mant;
-    else if (exp == 31) bits = sign | 0x7f800000u | mant;
-    else                bits = sign | ((exp + 112) << 23) | mant;
-    float f; memcpy(&f, &bits, 4); return f;
-}
+static inline float f16_to_f32_scalar(uint16_t h) { return tn_f16_to_f32(h); }   /* core/f16.h */
 
 /* Decode `count` contiguous F16 values to F32, SIMD-accelerated where
  * available (hardware cvtph_ps, matching matmul_f16.c's own conversion

@@ -14,6 +14,7 @@
  */
 
 #include "math/matmul_q5_1.h"
+#include "core/f16.h"
 #include "threading/thread_pool.h"
 #include "core/platform.h"
 #include <stdint.h>
@@ -27,16 +28,7 @@
 #define Q5_1_BLOCK   32
 #define Q5_1_BYTES   24   /* bytes per 32-element block */
 
-static inline float q5_1_f16_to_f32(uint16_t h) {
-    uint32_t sign = (uint32_t)(h >> 15) << 31;
-    uint32_t exp  = (h >> 10) & 0x1f;
-    uint32_t mant = (uint32_t)(h & 0x3ff) << 13;
-    uint32_t bits;
-    if      (exp == 0)  bits = sign | mant;
-    else if (exp == 31) bits = sign | 0x7f800000u | mant;
-    else                bits = sign | ((exp + 112) << 23) | mant;
-    float f; memcpy(&f, &bits, 4); return f;
-}
+static inline float q5_1_f16_to_f32(uint16_t h) { return tn_f16_to_f32(h); }   /* core/f16.h */
 
 /*
  * dot_q5_1_row: fused dot product of one Q5_1-encoded row with float32 x.

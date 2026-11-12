@@ -105,8 +105,11 @@ int main(void) {
     TEST_ASSERT(vk_model_forward(gm, toks, pos8, slot8, want8, 8, gl + V) == 0, "gpu prefill step");
     const float *cl = M.state->logits;   /* CPU position 7 from part 1 */
     double eb = rel_l2(gl + V, cl, V);
+    /* 8 rows run on the cooperative-matrix matmul where the device has it
+     * (f16 inputs: bound 1e-2, see part 4). */
     printf("  batched prefill: relative L2 %.2e vs the CPU\n", eb);
-    TEST_ASSERT(eb < 1e-3 && argmax(gl + V, V) == argmax(cl, V), "batched prefill matches one-row steps");
+    TEST_ASSERT(eb < (vk_has_coopmat(vk) ? 1e-2 : 1e-3) && argmax(gl + V, V) == argmax(cl, V),
+                "batched prefill matches one-row steps");
 
     /* 3. Greedy 16 tokens: GPU (slot 0, continuing at 8) vs CPU. */
     int gt = argmax(cl, V), ct = gt, same = 1;

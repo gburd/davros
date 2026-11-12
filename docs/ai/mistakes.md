@@ -5,6 +5,16 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-11.
 
+### 2026-11-11 — Ten copies of a half-to-float converter, all wrong on subnormals
+- Ten files had their own `static` F16 -> F32 converter; all ten put a subnormal half's
+  mantissa into a float with exponent 0, which reads it as about 2^-112 of its value. The GPU
+  test found it: on Qwen2.5 Q8_0 the CPU reference (F32-activation Q8_0 kernel) disagreed with
+  the GPU's `unpackHalf2x16` by 1e-2 relative L2 on one layer's `attn_output`, whose block
+  scales include subnormals (4263 in Qwen2.5-0.5B, 3.3 M in 7B).
+- Fixed once in `include/core/f16.h` (`tn_f16_to_f32`, exact for all 65536 inputs:
+  `tests/test_f16.c`); the ten copies call it. Prevention: one shared converter per format;
+  a numeric helper copied into a second file is a bug waiting in both.
+
 ### 2026-11-11 — Workgroup reduction dropped partials; a global defined inside an ISA #if
 - The shaders' `wg_sum`/`wg_max` stored one partial per subgroup and then read only partial
   `[gl_SubgroupInvocationID]`, which assumes at most as many subgroups as lanes. llvmpipe has

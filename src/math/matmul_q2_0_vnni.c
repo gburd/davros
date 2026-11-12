@@ -29,6 +29,7 @@
  */
 
 #include "core/platform.h"
+#include "core/f16.h"
 
 #if TN_HAS_AVX512VNNI
 
@@ -77,16 +78,7 @@
             _mm_prefetch(_p + _off, (hint));                               \
     } while (0)
 
-static inline float q2_0v_f16_to_f32(uint16_t h) {
-    uint32_t sign = (uint32_t)(h >> 15) << 31;
-    uint32_t exp  = (h >> 10) & 0x1f;
-    uint32_t mant = (uint32_t)(h & 0x3ff) << 13;
-    uint32_t bits;
-    if      (exp == 0)  bits = sign | mant;
-    else if (exp == 31) bits = sign | 0x7f800000u | mant;
-    else                bits = sign | ((exp + 112) << 23) | mant;
-    float f; memcpy(&f, &bits, 4); return f;
-}
+static inline float q2_0v_f16_to_f32(uint16_t h) { return tn_f16_to_f32(h); }   /* core/f16.h */
 
 /*
  * Dot product of one Q2_0 row (n_blocks * 34 bytes) against pre-quantised

@@ -65,6 +65,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- Fix half-precision values below 6.1e-5 (subnormals) being read as about 10^-34 of their value by ten of the engine's F16 converters: F16 weights and embeddings, LoRA adapters, Q8_0 block scales in mixture-of-experts layers, and Q5_0, Q5_1, Q5_K and Q2_0 block scales. Qwen2.5 Q8_0 files have thousands of such scales; the default dense Q8_0 path was already exact (Qwen2.5-0.5B Q8_0 perplexity unchanged).
+
 - Fix requests lost when the scheduler crashed while admitting them: a request taken from the admission inbox but not yet queued or started was never answered by the restarted scheduler, and every request admitted in the same batch after it was dropped. The restarted scheduler now admits them. Cancelling by id and clearing the prompt cache fail at once when the scheduler dies mid-call instead of after 5 s.
 - Close client connections whose peer vanished without closing (no FIN, no ACKs): accepted sockets get TCP keepalive and `TCP_USER_TIMEOUT` set to `--client-timeout`, so a reply stuck in the kernel send buffer no longer holds a connection slot until the OS gives up (minutes).
 - When the server's blocking pool is full (65 536 queued calls) or has no thread, `/tokenize`, `/detokenize`, watermark detection, saving a default, the update check, large request bodies and `--static-dir` files get `503 Server busy; retry the request` instead of running on the event loop.

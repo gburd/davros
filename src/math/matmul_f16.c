@@ -32,6 +32,7 @@
  */
 
 #include "math/matmul_f16.h"
+#include "core/f16.h"
 #include "threading/thread_pool.h"
 #include "core/platform.h"
 #include <stdint.h>
@@ -44,16 +45,7 @@
 #endif
 
 /* Scalar F16→F32 helper (mirrors f16_to_f32 in gguf_loader.c). */
-static inline float f16_to_f32_scalar(uint16_t h) {
-    uint32_t sign = (uint32_t)(h >> 15) << 31;
-    uint32_t exp  = (h >> 10) & 0x1f;
-    uint32_t mant = (uint32_t)(h & 0x3ff) << 13;
-    uint32_t bits;
-    if      (exp == 0)  bits = sign | mant;
-    else if (exp == 31) bits = sign | 0x7f800000u | mant;
-    else                bits = sign | ((exp + 112) << 23) | mant;
-    float f; memcpy(&f, &bits, 4); return f;
-}
+static inline float f16_to_f32_scalar(uint16_t h) { return tn_f16_to_f32(h); }   /* core/f16.h */
 
 typedef struct {
     float       *out;

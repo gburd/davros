@@ -17,6 +17,7 @@
  */
 
 #include "math/matmul_q8_0.h"
+#include "core/f16.h"
 #include "threading/thread_pool.h"
 #include "core/platform.h"
 #include <stdint.h>
@@ -30,16 +31,7 @@
 #define Q8_0_BLOCK   32
 #define Q8_0_BYTES   34   /* 2B scale + 32B int8 weights */
 
-static inline float q8_0_f16_to_f32(uint16_t h) {
-    uint32_t sign = (uint32_t)(h >> 15) << 31;
-    uint32_t exp  = (h >> 10) & 0x1f;
-    uint32_t mant = (uint32_t)(h & 0x3ff) << 13;
-    uint32_t bits;
-    if      (exp == 0)  bits = sign | mant;
-    else if (exp == 31) bits = sign | 0x7f800000u | mant;
-    else                bits = sign | ((exp + 112u) << 23) | mant;
-    float f; memcpy(&f, &bits, 4); return f;
-}
+static inline float q8_0_f16_to_f32(uint16_t h) { return tn_f16_to_f32(h); }   /* core/f16.h */
 
 /*
  * dot_q8_0_row: fused dot product of one Q8_0-encoded row with float32 x.

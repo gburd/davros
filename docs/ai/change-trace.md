@@ -4,6 +4,13 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-11 — One exact F16 converter (`core/f16.h`)
+- `include/core/f16.h` `tn_f16_to_f32`; the private converters in `core/gguf_loader.c`,
+  `core/lora_load.c`, `math/{matmul_f16,batched_matmul_f16,matmul_q8_0,matmul_q5_0,
+  matmul_q5_1,matmul_q5k,matmul_q2_0,matmul_q2_0_vnni}.c` call it. `tests/test_f16.c`.
+- Verified: GPU vs CPU logits on Qwen2.5-0.5B Q8_0 1.5e-2 -> 6e-6 relative L2 (A10G);
+  Qwen2.5-0.5B Q8_0 CPU perplexity 19.8971 before and after (default path was exact).
+
 ### 2026-11-11 — Vulkan: cooperative-matrix matmul
 - `src/gpu/shaders/matmul_cm.comp` (16x16x16 f16 -> f32 subgroup matrices; shapes by spec
   constants: 64x128 tiles for prefill, 16x64 for decode batches of 5..64 rows), enabled by
