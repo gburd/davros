@@ -153,6 +153,10 @@ static void restart_case(CrashHow how) {
     }
     wait_all(&eng, all, 2, 10000);
     TEST_ASSERT(!xtc_pid_is_none(eng) && !xtc_pid_eq(eng, old), "a new engine took over");
+    xtc_pid_t named = XTC_PID_NONE;
+    TEST_ASSERT(xtc_reg_whereis(SH.reg, "engine", &named) == XTC_OK && !xtc_pid_eq(named, old) &&
+                xtc_pid_eq(named, xtc_atomic_pid_load(&SH.pid)),
+                "\"engine\" in the app registry names the new engine, not the dead one");
     TEST_ASSERT_EQ(atomic_load(&SH.restarts), restarts0 + 1, "restart counted once");
     if (how == CRASH_KILL) {
         TEST_ASSERT(a.done == 2 && a.job.reject_status == 503 &&
@@ -340,7 +344,7 @@ static int run_app(int max_restarts) {
     so.max_restarts = max_restarts;
     so.period_ns = 60LL * 1000000000LL;
     ao.sup = &so;
-    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
     kids[0].name = "engine"; kids[0].fn = engine_main; kids[0].arg = &SH;
     kids[0].policy = XTC_RESTART_TRANSIENT; kids[0].mailbox_cap = 65536;
     kids[1].name = "driver"; kids[1].fn = driver; kids[1].arg = NULL;
@@ -350,10 +354,18 @@ static int run_app(int max_restarts) {
      * ASan needs SIGSEGV to report); it replaces ASan's handler here only. */
     xtc_pid_t gp;
     TEST_ASSERT(xtc_proc_spawn(xtc_app_loop(APP), guard, NULL, NULL, &gp) == XTC_OK, "guard");
-    TEST_ASSERT(xtc_app_start(APP, kids, 2) == XTC_OK, "start");
+    /* As the server: the engine registers as "engine"; the registry reaper
+     * (a supervised child first, so the app still ends when the supervisor
+     * stops) drops the name of a dead one. */
+    SH.reg = xtc_app_registry(APP);
+    kids[2].name = "reg-reaper"; kids[2].fn = xtc_reg_reaper; kids[2].arg = SH.reg;
+    kids[2].policy = XTC_RESTART_TEMPORARY; kids[2].mailbox_cap = 65536;
+    xtc_child_spec_t order[3] = { kids[2], kids[0], kids[1] };
+    TEST_ASSERT(xtc_app_start(APP, order, 3) == XTC_OK, "start");
     int rc = xtc_app_run(APP);
     xtc_app_destroy(APP);
     APP = NULL;
+    SH.reg = NULL;
     return rc;
 }
 

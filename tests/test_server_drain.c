@@ -20,6 +20,8 @@
 #include "runtime/xtc_rt.h"
 
 #include <xtc.h>
+#include <xtc_app.h>
+#include <xtc_reg.h>
 #include <xtc_sync.h>
 
 #include <arpa/inet.h>
@@ -130,6 +132,13 @@ static void drain_finishes_streams(void) {
     TEST_ASSERT(idle >= 0, "an idle connection");
     wait_gate(3);
     TEST_ASSERT_EQ(gate_count(), 3, "three request procs inside the gate");
+    /* The app registry names the server's long-lived procs. */
+    xtc_reg_t *reg = xtc_app_registry(CTX.app);
+    xtc_pid_t p = XTC_PID_NONE;
+    TEST_ASSERT(xtc_reg_whereis(reg, "engine", &p) == XTC_OK &&
+                xtc_pid_eq(p, xtc_atomic_pid_load(&CTX.engine.pid)), "\"engine\" is registered");
+    TEST_ASSERT(xtc_reg_whereis(reg, "listener", &p) == XTC_OK &&
+                xtc_pid_eq(p, xtc_atomic_pid_load(&CTX.listener_pid)), "\"listener\" is registered");
 
     int64_t t0 = xtc_clock_mono();
     api_server_stop(&CTX);

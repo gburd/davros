@@ -323,8 +323,9 @@ static void handle_prompt_cache_stats(Conn *c, ApiContext *ctx, const char *extr
     send_json_heap(c, 200, api_prompt_cache_json(ctx), extra_headers);
 }
 
+/* "engine" in the app registry (engine_lookup). */
 static xtc_pid_t engine_pid(ApiContext *ctx) {
-    return xtc_atomic_pid_load(&ctx->engine.pid);
+    return engine_lookup(&ctx->engine);
 }
 
 /* POST /v1/prompt_cache/clear — drops every snapshot and the live prefix
@@ -409,7 +410,7 @@ static void handle_health(Conn *c, const char *extra_headers) {
 static int handle_ready(Conn *c, ApiContext *ctx, const char *extra_headers) {
     int up = atomic_load(&ctx->running) && !atomic_load(&ctx->engine.shutdown) &&
              !atomic_load(&ctx->engine.hung) &&
-             !xtc_pid_is_none(xtc_atomic_pid_load(&ctx->engine.pid)) &&
+             !xtc_pid_is_none(engine_pid(ctx)) &&
              !atomic_load(&ctx->engine.recovering);
     if (up) {
         send_response_ex(c, 200, "application/json", "{\"status\":\"ready\"}", 0, extra_headers);
@@ -475,7 +476,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                       buf, METRICS_CAP, &len);
     xtc_mailbox_stats_t mb = XTC_MAILBOX_STATS_INIT;
     if (len < METRICS_CAP &&
-        xtc_proc_mailbox_stats(xtc_atomic_pid_load(&ctx->engine.pid), &mb) == XTC_OK)
+        xtc_proc_mailbox_stats(engine_pid(ctx), &mb) == XTC_OK)
         snprintf(buf + len, METRICS_CAP - len,
             "# HELP davros_engine_mailbox_depth Messages waiting in the engine's mailbox.\n"
             "# TYPE davros_engine_mailbox_depth gauge\n"
@@ -1182,10 +1183,16 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
 
     xtc_pid_t eng = engine_pid(ctx);
     uint64_t eref = 0;
-    /* Monitor first: a DOWN of this engine then reaches us even if it dies
+    /* No engine registered: it is restarting (the reaper dropped the dead
+     * one's name). Wait for the new one, which comes back monitored. */
+    if (xtc_pid_is_none(eng) && atomic_load(&ctx->running))
+        eng = engine_wait_restart(&ctx->engine, XTC_PID_NONE, ENGINE_RESTART_WAIT_NS);
+    else if (!xtc_pid_is_none(eng) && xtc_monitor(eng, &eref) != XTC_OK)
+        eng = XTC_PID_NONE;
+    /* Monitored first: a DOWN of this engine then reaches us even if it dies
      * right after taking the job (its successor answers; see the DOWN case). */
     if (!atomic_load(&ctx->running) || xtc_pid_is_none(eng) ||
-        xtc_monitor(eng, &eref) != XTC_OK || engine_admit(&ctx->engine, &cj->job) != 0) {
+        engine_admit(&ctx->engine, &cj->job) != 0) {
         chat_job_free(&cj->job);
         send_error_ex(c, 503, "Server is shutting down", extra_headers);
         return;
@@ -1625,6 +1632,13 @@ static void drain_requests(ApiContext *ctx) {
                 atomic_load(&ctx->requests_left));
 }
 
+static void listener_stop(ApiContext *ctx) {
+    drain_requests(ctx);
+    (void)xtc_reg_unregister_pid(xtc_app_registry(ctx->app), "listener", xtc_self());
+    xtc_pid_t rp = xtc_atomic_pid_load(&ctx->reaper_pid);
+    if (!xtc_pid_is_none(rp)) (void)xtc_exit_pid(rp, XTC_APP_SHUTDOWN_REASON);   /* see reaper_main */
+}
+
 /* Accepts connections and spawns one monitored request proc each. The
  * connection cap is libxtc's: the listen socket and every accepted socket
  * are charged to ctx->net_res (XTC_RES_FDS, xtc_res_attach_net), capped at
@@ -1638,6 +1652,7 @@ static void listener_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
     xtc_loop_t *loop = xtc_app_loop(ctx->app);
     xtc_atomic_pid_store(&ctx->listener_pid, xtc_self());
+    (void)engine_register_name(xtc_app_registry(ctx->app), "listener", xtc_self());
     (void)xtc_proc_set_class(ctx->cls_background);   /* supervised: set on each start */
     for (;;) {
         /* Drain the mailbox: DOWNs of finished request procs (wake-ups only),
@@ -1647,7 +1662,7 @@ static void listener_main(void *arg) {
         while (xtc_recv(&msg, &sz, 0) == XTC_OK) {
             int stop = xtc_app_is_shutdown_msg(msg, sz);
             xtc_free(msg);
-            if (stop) { drain_requests(ctx); return; }
+            if (stop) { listener_stop(ctx); return; }
         }
         int fd = -1;
         int rc = xtc_net_accept(ctx->server_fd, &fd);
@@ -1660,7 +1675,7 @@ static void listener_main(void *arg) {
             if (xtc_recv(&msg, &sz, 50LL * 1000 * 1000) == XTC_OK) {
                 int stop = xtc_app_is_shutdown_msg(msg, sz);
                 xtc_free(msg);
-                if (stop) { drain_requests(ctx); return; }
+                if (stop) { listener_stop(ctx); return; }
             }
             continue;
         }
@@ -1703,7 +1718,7 @@ static void on_mem_pressure(int level, void *user) {
     (void)level;
     ApiContext *ctx = (ApiContext *)user;
     uint8_t m = ENGINE_MEM_PRESSURE;
-    (void)xtc_send(xtc_atomic_pid_load(&ctx->engine.pid), &m, 1);   /* a full mailbox: the next event retries */
+    (void)xtc_send(engine_pid(ctx), &m, 1);   /* a full mailbox: the next event retries; any thread may look up */
 }
 
 /* ── App thread and lifecycle ────────────────────────────────────────────── */
@@ -1792,6 +1807,18 @@ static void guard_main(void *arg) {
     }
 }
 
+/* The app registry's reaper (xtc_reg_reaper): drops the names of procs
+ * registered with xtc_reg_register_mon (engine, listener, gpu-fence) when they
+ * go DOWN. A supervised child, not a plain proc: a proc that never returns
+ * would keep the single-loop app's loop running after the supervisor gave up.
+ * It does not return on the shutdown message, so the listener kills it once
+ * the drain has begun (its replacement then skips its body). */
+static void reaper_main(void *arg) {
+    ApiContext *ctx = (ApiContext *)arg;
+    xtc_atomic_pid_store(&ctx->reaper_pid, xtc_self());
+    xtc_reg_reaper(xtc_app_registry(ctx->app));
+}
+
 static void *app_thread_main(void *arg) {
     AppStart *as = (AppStart *)arg;
     ApiContext *ctx = as->ctx;
@@ -1803,17 +1830,25 @@ static void *app_thread_main(void *arg) {
     so.period_ns = 60LL * 1000 * 1000 * 1000;
     ao.sup = &so;
     /* TRANSIENT: restarted after a crash or kill, not after the clean return
-     * that ends a drain. Five restarts a minute, then the app gives up. */
-    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
-    kids[0].name = "engine";
-    kids[0].fn = engine_main;
-    kids[0].arg = &ctx->engine;
-    kids[0].policy = XTC_RESTART_TRANSIENT;
+     * that ends a drain. Five restarts a minute, then the app gives up. The
+     * registry reaper first, so it is running before the others register;
+     * if it dies, names stop being dropped on DOWN and engine_register_name
+     * takes a dead holder's name over instead. */
+    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    kids[0].name = "reg-reaper";
+    kids[0].fn = reaper_main;
+    kids[0].arg = ctx;
+    kids[0].policy = XTC_RESTART_TEMPORARY;   /* killed at shutdown: a restart would cost intensity */
     kids[0].mailbox_cap = 65536;
-    kids[1].name = "listener";
-    kids[1].fn = listener_main;
-    kids[1].arg = ctx;
+    kids[1].name = "engine";
+    kids[1].fn = engine_main;
+    kids[1].arg = &ctx->engine;
     kids[1].policy = XTC_RESTART_TRANSIENT;
+    kids[1].mailbox_cap = 65536;
+    kids[2].name = "listener";
+    kids[2].fn = listener_main;
+    kids[2].arg = ctx;
+    kids[2].policy = XTC_RESTART_TRANSIENT;
     xtc_app_t *app = NULL;
     int ok = xtc_app_create(&ao, &app) == XTC_OK;
     ctx->app = app;
@@ -1828,9 +1863,10 @@ static void *app_thread_main(void *arg) {
         ctx->engine.sched_class = ctx->cls_stream;
         ctx->engine.loop = loop;   /* the engine spawns its GPU fence waiter here */
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
+        ctx->engine.reg = xtc_app_registry(app);
         if (ctx->server_config.debug_endpoints) debug_tail_start();
     }
-    if (ok) ok = xtc_app_start(app, kids, 2) == XTC_OK;
+    if (ok) ok = xtc_app_start(app, kids, 3) == XTC_OK;
     /* Off where the OS has no PSI, and today for every non-root process:
      * libxtc writes a /proc/pressure trigger only root may set
      * (/tmp/libxtc-reports/11). */
@@ -1979,6 +2015,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
             pthread_join(ctx->app_thread, NULL);
             if (ctx->app) xtc_app_destroy(ctx->app);
             ctx->app = NULL;
+            ctx->engine.reg = NULL;
         }
     }
     pthread_cond_destroy(&as.cv);
@@ -2070,8 +2107,9 @@ void api_server_stop(ApiContext *ctx) {
     if (ctx->pressure) { (void)xtc_slab_pressure_stop(ctx->pressure); ctx->pressure = NULL; }
     pthread_join(ctx->app_thread, NULL);
     ctx->app_thread_started = 0;
-    if (ctx->app) xtc_app_destroy(ctx->app);
+    if (ctx->app) xtc_app_destroy(ctx->app);   /* and its registry */
     ctx->app = NULL;
+    ctx->engine.reg = NULL;
     /* No proc is left to enter or leave it. */
     xtc_gate_destroy(ctx->req_gate);
     ctx->req_gate = NULL;

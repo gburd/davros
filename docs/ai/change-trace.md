@@ -73,6 +73,26 @@
   fires, because the park takes the stack pointer from a local's address
   (`/tmp/libxtc-reports/16`, probe `reclaim_asan.c`). The test checks the count only when no
   fake stack is in use.
+
+### 2026-11-12 — Engine, listener and fence waiter named in the app registry
+- `EngineShared.reg` = `xtc_app_registry(app)`. The engine registers itself as "engine" on every
+  start, the fence waiter as "gpu-fence" when it is spawned, the listener as "listener", all with
+  `xtc_reg_register_mon`; an `xtc_reg_reaper` (static child "reg-reaper", TEMPORARY, first in
+  the spec array so it runs before the others register) drops a name when its proc goes DOWN.
+  `engine_register_name` takes over a name still held by a dead predecessor: the supervisor's
+  restart and the reaper's drop both react to the same DOWN, unordered.
+- `engine_lookup` (`xtc_reg_whereis`, any thread) replaces `EngineShared.pid` reads in
+  `engine_admit`, `engine_call`, `engine_wait_restart` (still a 2 ms poll: no wait-for-name,
+  report 08), the fence waiter's DONE, the request path, `/ready`, `/metrics` mailbox depth and
+  the PSI callback. `EngineShared.pid` stays for `/debug/procs` labels (x2-svc's file) and
+  tests. A request that arrives while no engine is registered (between a crash and the restart)
+  waits for the new one instead of answering 503.
+- The reaper is a supervised child, not a plain proc: a proc that never returns kept the
+  single-loop app's loop running after the supervisor gave up (the restart-intensity test hung).
+  It does not return on the shutdown message; the listener kills it after its drain.
+- `test_engine_restart` checks that "engine" names the new pid after a kill and after a fault;
+  `test_server_drain` checks "engine" and "listener".
+
 ### 2026-11-12 — Request procs drained at shutdown with an `xtc_gate`
 - `ApiContext.req_gate` (`xtc_gate_create` in `api_server_start`). `request_main` enters it
   first thing (closed: 503 and close) and the at-exit hook `request_exited` leaves it, so a

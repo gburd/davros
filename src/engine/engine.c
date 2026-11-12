@@ -399,7 +399,7 @@ static void fence_waiter_main(void *arg) {
         m.rc = xtc_accel_wait_fence(m.fd, sh->step_timeout_s > 0 ? (int64_t)sh->step_timeout_s * 1000000000LL : -1);
         if (g_ft.on > 0) g_ft.t_waiter_woke = xtc_clock_mono();
         for (int tries = 0; tries < 100000; tries++) {
-            int rc = xtc_send(xtc_atomic_pid_load(&sh->pid), &m, sizeof(m));
+            int rc = xtc_send(engine_lookup(sh), &m, sizeof(m));
             if (rc == XTC_OK) break;
             (void)xtc_proc_sleep(1000000LL);   /* engine restarting, or its mailbox is full */
         }
@@ -432,6 +432,7 @@ static int send_fence(Engine *e) {
             return -1;
         }
         xtc_atomic_pid_store(&sh->fence_waiter, e->waiter);
+        (void)engine_register_name(sh->reg, "gpu-fence", e->waiter);
     }
     EngineFenceMsg m = { ENGINE_FENCE_WAIT, e->fence_fd, e->device_tag, 0 };
     if (xtc_send(e->waiter, &m, sizeof(m)) != XTC_OK) return -1;
@@ -987,14 +988,43 @@ static void finish_recovery(Engine *e) {
     publish(e);
 }
 
+xtc_pid_t engine_lookup(EngineShared *sh) {
+    if (!sh->reg) return xtc_atomic_pid_load(&sh->pid);
+    xtc_pid_t p = XTC_PID_NONE;
+    return xtc_reg_whereis(sh->reg, "engine", &p) == XTC_OK ? p : XTC_PID_NONE;
+}
+
+/* 2026-11-12. The supervisor restarts the engine on its DOWN and the reaper
+ * drops the name on its own copy of that DOWN; nothing orders the two, so the
+ * new incarnation can find its predecessor's name still there. libxtc's
+ * supervisor does not register child names itself (/tmp/libxtc-reports/08). */
+int engine_register_name(xtc_reg_t *reg, const char *name, xtc_pid_t pid) {
+    if (!reg) return 0;
+    for (int tries = 0; tries < 4; tries++) {
+        xtc_pid_t cur = XTC_PID_NONE;
+        int rc = xtc_reg_register_mon(reg, name, pid);
+        if (rc == XTC_OK) return 0;
+        if (rc != XTC_E_INVAL)   /* the reaper is gone (shutdown) or its mailbox is full */
+            return xtc_reg_register(reg, name, pid) == XTC_OK ? 0 : -1;
+        if (xtc_reg_whereis(reg, name, &cur) != XTC_OK) continue;   /* dropped meanwhile */
+        if (xtc_pid_eq(cur, pid)) return 0;
+        (void)xtc_reg_unregister_pid(reg, name, cur);   /* the dead predecessor */
+    }
+    fprintf(stderr, "[engine] could not register \"%s\" in the app registry\n", name);
+    return -1;
+}
+
 int engine_admit(EngineShared *sh, EngineJob *job) {
-    xtc_pid_t eng = xtc_atomic_pid_load(&sh->pid);
-    if (xtc_pid_is_none(eng)) return -1;
+    /* Refused only once the engine shut down (or never started in a server
+     * without a registry). With no name registered the engine is between
+     * incarnations: the successor drains the inbox when it starts. */
+    if (atomic_load(&sh->shutdown) || (!sh->reg && xtc_pid_is_none(xtc_atomic_pid_load(&sh->pid))))
+        return -1;
     uintptr_t head = atomic_load(&sh->inbox);
     do job->inbox_next = (EngineJob *)head;
     while (!atomic_compare_exchange_weak(&sh->inbox, &head, (uintptr_t)job));
     uint8_t wake = ENGINE_ADMIT;
-    (void)xtc_send(eng, &wake, 1);   /* lost if this engine dies: its successor drains the inbox */
+    (void)xtc_send(engine_lookup(sh), &wake, 1);   /* lost if this engine dies: its successor drains the inbox */
     return 0;
 }
 
@@ -1056,7 +1086,7 @@ int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_
     m.kind = kind;
     m.reply_to = xtc_self();
     if (id) snprintf(m.public_id, sizeof(m.public_id), "%s", id);
-    xtc_pid_t eng = xtc_atomic_pid_load(&sh->pid);
+    xtc_pid_t eng = engine_lookup(sh);
     CallMatch cm = { 0 };
     if (xtc_pid_is_none(eng) || xtc_monitor(eng, &cm.ref) != XTC_OK) return -1;
     if (xtc_send(eng, &m, sizeof(m)) != XTC_OK) return -1;
@@ -1068,10 +1098,11 @@ int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_
     return ok;
 }
 
+/* A poll: libxtc has no wait-for-name (/tmp/libxtc-reports/08). */
 xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_ns) {
     int64_t end = xtc_clock_mono() + timeout_ns;
     for (;;) {
-        xtc_pid_t p = xtc_atomic_pid_load(&sh->pid);
+        xtc_pid_t p = engine_lookup(sh);
         if (!xtc_pid_is_none(p) && !xtc_pid_eq(p, old)) {
             uint64_t ref;
             if (xtc_monitor(p, &ref) == XTC_OK) return p;
@@ -1095,6 +1126,7 @@ void engine_main(void *arg) {
     Engine *e = sh->state;
     if (sh->sched_class) (void)xtc_proc_set_class(sh->sched_class);
     xtc_atomic_pid_store(&sh->pid, xtc_self());
+    (void)engine_register_name(sh->reg, "engine", xtc_self());
     if (e->incarnation++ > 0) begin_recovery(e);
     publish(e);
     for (;;) {
@@ -1154,6 +1186,7 @@ void engine_main(void *arg) {
         e->waiter = XTC_PID_NONE;
         xtc_atomic_pid_store(&sh->fence_waiter, XTC_PID_NONE);
     }
+    if (sh->reg) (void)xtc_reg_unregister_pid(sh->reg, "engine", xtc_self());
     xtc_atomic_pid_store(&sh->pid, XTC_PID_NONE);
     publish(e);
 }

@@ -48,6 +48,7 @@
 
 #include <xtc.h>
 #include <xtc_proc.h>
+#include <xtc_reg.h>
 #include <stdatomic.h>
 #include <stdint.h>
 
@@ -162,6 +163,12 @@ typedef struct EngineShared {
      * the engine; the device thread then collects the logits. NULL loop, or
      * a libxtc built without accel support: the device thread waits. */
     xtc_loop_t               *loop;
+    /* The app registry (xtc_app_registry), with an xtc_reg_reaper running:
+     * the engine registers itself as "engine" and its fence waiter as
+     * "gpu-fence" (xtc_reg_register_mon, so a dead one's name is dropped),
+     * and requests find the engine by name (engine_lookup). NULL (tests
+     * without an app registry): `pid` below is used instead. */
+    xtc_reg_t                *reg;
     int                       capacity;      /* units: --parallel slots, >= 1 */
     int                       max_waiting;   /* --queue-size (0 = 429 when busy) */
     int                       queue_timeout_s;
@@ -185,7 +192,9 @@ typedef struct EngineShared {
      * lost, and its request waited forever.) */
     atomic_uintptr_t          inbox;   /* EngineJob * (the -std=c99 build has no _Atomic(T *)) */
 
-    /* Published by the engine (read anywhere). */
+    /* Published by the engine (read anywhere). pid: the engine's, kept for
+     * readers without the registry (/debug/procs role labels, tests); a
+     * killed engine's stays here until its successor stores its own. */
     xtc_atomic_pid_t          pid;
     atomic_int                in_use;        /* units held */
     atomic_int                waiting;       /* requests in the queue */
@@ -215,8 +224,9 @@ void engine_shared_fini(EngineShared *sh);
 /* Request side: hands job to the engine (job->requester set). The job joins
  * EngineShared.inbox, where whichever engine incarnation is alive takes it,
  * and an ENGINE_ADMIT message wakes the engine. From here until DONE /
- * REJECTED the job is the engine's. Returns 0, or -1 when no engine pid is
- * published (the server is not running; the job is not queued). */
+ * REJECTED the job is the engine's. Returns 0, or -1 when the engine has
+ * shut down (or, without a registry, no engine pid is published); the job is
+ * then not queued. */
 int engine_admit(EngineShared *sh, EngineJob *job);
 
 /* Request side: sends kind (ENGINE_CANCEL_BY_ID or ENGINE_CLEAR_CACHES; id
@@ -226,10 +236,24 @@ int engine_admit(EngineShared *sh, EngineJob *job);
  * Messages other than the reply stay in the caller's mailbox. */
 int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_ns);
 
-/* Request side: the engine `old` went DOWN while it held our job. Waits (on
- * the calling proc, up to timeout_ns) for a different engine pid, monitors it
- * and returns it; XTC_PID_NONE when none came (the app is stopping). */
+/* Request side: the engine `old` went DOWN while it held our job (or, with
+ * old XTC_PID_NONE, no engine is registered: it is between incarnations).
+ * Waits (on the calling proc, up to timeout_ns) for "engine" to name a
+ * different pid, monitors it and returns it; XTC_PID_NONE when none came (the
+ * app is stopping). */
 xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_ns);
+
+/* The engine's pid: xtc_reg_whereis(sh->reg, "engine"), or sh->pid without a
+ * registry. XTC_PID_NONE between a crash and the restart (the reaper dropped
+ * the dead engine's name) and when the server is not running. Any thread. */
+xtc_pid_t engine_lookup(EngineShared *sh);
+
+/* Registers `name` -> pid in reg with xtc_reg_register_mon (a no-op for NULL
+ * reg). For procs of which one runs at a time (supervised children, the fence
+ * waiter): a name still held by a predecessor the reaper has not dropped yet
+ * is taken over. Without a reaper the name is registered unmonitored. Returns
+ * 0 or -1. */
+int engine_register_name(xtc_reg_t *reg, const char *name, xtc_pid_t pid);
 
 /* Device thread, inside run_exclusive: queue a piece for the requester (sent
  * at once when its mailbox has room). Returns non-zero when the job should
