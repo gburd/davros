@@ -19,6 +19,9 @@
   engine receives it.
 - Development, tests and benchmarks run on an EC2 dev host in the melody account or on tailnet
   machines, not on werk (`/scratch/davros/aws/ec2run.sh`, README there).
+- Adopted under this rule: `xtc_stack_reclaim_enable` (no measurable RSS change: parked request
+  procs touch about 8 kB of stack; kept on), libxtc's self-sizing blocking pool instead of a
+  fixed 4 threads.
 
 ### 2026-11-11 — Vulkan backend: device addresses, no descriptor sets, one submit per step
 
@@ -60,8 +63,7 @@
 - Not adopted, with the reason recorded in the catalogue
   (`/scratch/davros/libxtc-review/catalog.md`): `xtc_log` (its ring hands the drainer
   unwritten slots: report 09), `xtc_crash_handler_install` (replaces the fault guard's
-  handlers: report 02), `xtc_stack_reclaim_enable` (measured no RSS change: a parked
-  connection's 69 KiB is heap buffers, not stack), `xtc_tnt`, `xtc_batch`, `xtc_fsm`,
+  handlers: report 02), `xtc_tnt`, `xtc_batch`, `xtc_fsm`,
   `xtc_stream`, `xtc_svr` for the engine (the engine waits on its mailbox and the device
   completion in one loop and its state must survive restarts).
 - The submodule stays on v2.1.2: libxtc main is the unreleased 2.2 line; lts/2.1 carries the

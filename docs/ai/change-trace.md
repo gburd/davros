@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — Stack reclamation on; blocking pool sizes itself
+- `runtime/xtc_rt.c`: `xtc_stack_reclaim_enable(0)` (one-page live margin) unless
+  `DAVROS_STACK_RECLAIM=0`; the fixed 4-thread blocking pool is gone: libxtc's default is
+  max(4, CPUs) threads, growing to 64 when work queues (`DAVROS_BLOCKING_POOL=N` pins it).
+  `tests/test_xtc_runtime.c` checks reclaim is on and fires for a fiber that parks after a
+  deep call.
+- Measured on the EC2 dev host (SmolLM2-135M Q8_0, `--parallel 16`), reclaim on vs off, 3
+  rounds each: 200 connections parked mid-request-body 14.4 vs 14.4 kB each (fiber stacks 7.9
+  vs 8.0 kB of that); 48 streams parked writing to slow readers, fiber stack RSS 8.9-9.2 vs 9.2
+  kB each; c16 tok/s 1095 vs 1110 (within noise). Why no gain: request procs park at shallow
+  depth (about 8 kB of stack touched); the deep work (template rendering ~192 KiB, tokenizer)
+  runs on the blocking pool and the device thread, by design, so a parked fiber has almost
+  nothing above a page to return. Kept on: it bounds the cost of any future deep path on a
+  fiber, and it costs nothing measurable.
+- Found on the way: under ASan with fake stacks (the default at -O0) libxtc's reclaim never
+  fires, because the park takes the stack pointer from a local's address
+  (`/tmp/libxtc-reports/16`, probe `reclaim_asan.c`). The test checks the count only when no
+  fake stack is in use.
+
 ### 2026-11-12 — GPU step completion through `xtc_accel_wait_fence`
 - libxtc built `--with-accel=auto` on Linux (Makefile `XTC_CONF`, CMake). `gpu/vk`: exportable
   SYNC_FD fence (`VK_KHR_external_fence_fd`), `vk_submit_async` / `vk_submit_collect`;

@@ -17,6 +17,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- The server's pool for side work (prompt preparation, tokenization, file writes) now starts with one thread per CPU and grows under load, instead of a fixed four threads, so many requests arriving together no longer wait behind four preparations.
+
 - With `--device vulkan` on Linux, the wait for each GPU step no longer holds the compute thread: a small server process (shown as `gpu-fence` in `/debug/procs`) waits for the step on the GPU's completion fence through libxtc, and `/metrics` counts these waits in `davros_gpu_fence_waits_total`. `DAVROS_VK_NO_FENCE_FD=1` goes back to waiting on the compute thread. `--list-devices` and `/v1/config` (`features.accel`) also list the kernel's GPU and NPU device nodes. Decode speed is unchanged (RTX 3070 Ti, SmolLM2-1.7B: 108.9 vs 106.8 tokens/s for one request, 196.7 vs 198.1 for four).
 
 - Top-p sampling sorts only the tokens that can be in the nucleus instead of every candidate: 2.5 to 0.34 ms per token on a 49k vocabulary and 8.0 to 1.0 ms on 152k, at the default temperature 0.7 and top_p 0.9. The sampled token is the same for the same seed. Ties between equally likely tokens now go to the lower token id on every platform (before, it depended on the C library's sort).
