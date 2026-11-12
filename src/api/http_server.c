@@ -152,7 +152,7 @@ typedef struct {
     int         fd;
     ApiContext *ctx;
     int64_t     dl;
-    int         in_gate;        /* entered ctx->req_gate (the at-exit hook leaves it) */
+    int         in_gate;        /* the listener entered ctx->req_gate for it (the at-exit hook leaves it) */
     int         finished;       /* handle_connection returned (not unwound) */
     /* The request's public id ("chatcmpl-...", "cmpl-...") once known, ""
      * before. xtc_proc_userdata() of the request proc points here, so any
@@ -1677,9 +1677,8 @@ static void request_exited(void *arg) {
 static void request_main(void *arg) {
     Conn *c = (Conn *)arg;
     ApiContext *ctx = c->ctx;
-    /* First thing: count this proc in the shutdown drain, unless the drain
-     * has begun (the gate is closed), when the answer is 503. */
-    c->in_gate = xtc_gate_enter(ctx->req_gate) == XTC_OK;
+    /* The listener entered the shutdown drain's gate for this proc
+     * (c->in_gate), unless the drain had begun: then the answer is 503. */
     (void)xtc_proc_set_userdata(c->id);
     /* Request buffers: this proc's memory context, metered server-wide and
      * reset by recovery (and destroyed by libxtc when the proc exits). */
@@ -1733,10 +1732,6 @@ static int kill_request(xtc_pid_t pid, void *user) {
  * would also work, on a condition variable): the drain must start after the
  * engine has its shutdown message and end before xtc_app_shutdown's drain
  * deadline, and the listener is the static child that sees both. */
-/* shortcut: a request proc spawned just before the shutdown message that has
- * not run yet enters no gate (it answers 503); it runs while the app stops,
- * but the drain does not wait for it. Enter the gate in the listener on the
- * proc's behalf if that ever loses a reply. */
 static void drain_requests(ApiContext *ctx) {
     xtc_reg_t *reg = xtc_app_registry(ctx->app);
     const int64_t total = ctx->request_drain_ns > 0 ? ctx->request_drain_ns : REQUEST_DRAIN_NS;
@@ -1837,7 +1832,11 @@ static void listener_main(void *arg) {
         if (!c) { xtc_net_close(fd); continue; }
         c->fd = fd;
         c->ctx = ctx;
+        /* Counted in the drain from before it is spawned, so a proc that has
+         * not run when the shutdown message arrives is waited for too. */
+        c->in_gate = xtc_gate_enter(ctx->req_gate) == XTC_OK;
         if (xtc_proc_spawn_monitor(loop, request_main, c, &po, &pid, &ref) != XTC_OK) {
+            if (c->in_gate) (void)xtc_gate_leave(ctx->req_gate);
             free(c);
             xtc_net_close(fd);
             continue;

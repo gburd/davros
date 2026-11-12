@@ -989,9 +989,13 @@ static void finish_recovery(Engine *e) {
 }
 
 xtc_pid_t engine_lookup(EngineShared *sh) {
-    if (!sh->reg) return xtc_atomic_pid_load(&sh->pid);
     xtc_pid_t p = XTC_PID_NONE;
-    return xtc_reg_whereis(sh->reg, "engine", &p) == XTC_OK ? p : XTC_PID_NONE;
+    if (sh->reg && xtc_reg_whereis(sh->reg, "engine", &p) == XTC_OK) return p;
+    /* No name: between incarnations (the reaper dropped it), or this
+     * incarnation could not register. The last published pid covers the
+     * second; in the first it is the dead one, which callers already handle
+     * (a failed send, an immediate DOWN from xtc_monitor). */
+    return xtc_atomic_pid_load(&sh->pid);
 }
 
 /* 2026-11-12. The supervisor restarts the engine on its DOWN and the reaper

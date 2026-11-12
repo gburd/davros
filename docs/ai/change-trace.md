@@ -147,7 +147,9 @@
   the spec array so it runs before the others register) drops a name when its proc goes DOWN.
   `engine_register_name` takes over a name still held by a dead predecessor: the supervisor's
   restart and the reaper's drop both react to the same DOWN, unordered.
-- `engine_lookup` (`xtc_reg_whereis`, any thread) replaces `EngineShared.pid` reads in
+- `engine_lookup` (`xtc_reg_whereis`, any thread; `EngineShared.pid` when no name is
+  registered, so an incarnation whose registration failed is still reachable) replaces
+  `EngineShared.pid` reads in
   `engine_admit`, `engine_call`, `engine_wait_restart` (still a 2 ms poll: no wait-for-name,
   report 08), the fence waiter's DONE, the request path, `/ready`, `/metrics` mailbox depth and
   the PSI callback. `EngineShared.pid` stays for `/debug/procs` labels (x2-svc's file) and
@@ -162,9 +164,10 @@
   `test_server_procs` checks "engine" and "listener".
 
 ### 2026-11-12 — Request procs drained at shutdown with an `xtc_gate`
-- `ApiContext.req_gate` (`xtc_gate_create` in `api_server_start`). `request_main` enters it
-  first thing (closed: 503 and close) and the at-exit hook `request_exited` leaves it, so a
-  contained fault or a kill counts too. The hook now also frees the heap `Conn` (allocated by
+- `ApiContext.req_gate` (`xtc_gate_create` in `api_server_start`). The listener enters it for
+  each request proc before spawning it (`Conn.in_gate`; a proc spawned just before the shutdown
+  message is drained too; closed gate: the proc answers 503 and closes) and the at-exit hook
+  `request_exited` leaves it, so a contained fault or a kill counts too. The hook now also frees the heap `Conn` (allocated by
   the listener, replaces `ConnArgs`) and the request buffer, which `Conn.recv_buf` owns.
 - On `XTC_APP_SHUTDOWN_MSG` the listener runs `drain_requests`: `xtc_gate_close`, a 0.5 s
   grace, then `xtc_exit_pid` for the procs still reading a request (xtc_pg group
