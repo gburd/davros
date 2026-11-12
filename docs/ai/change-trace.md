@@ -1,7 +1,7 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-11. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
 ### 2026-11-12 — GPU step completion through `xtc_accel_wait_fence`

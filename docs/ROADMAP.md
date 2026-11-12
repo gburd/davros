@@ -194,8 +194,9 @@ llama.cpp dropped up to 6 of 64. Next, in order of measured gap: the matvec at 2
 time nearly doubles from 1 to 4 rows); matvec bandwidth at one row (68% of the A10G's peak on
 7B, llama.cpp 79%); prefill matmul (half llama.cpp's on 7B: integer-dot Q8_0, larger tiles);
 TTFT under load (the 3.6 step budget); attention that splits long contexts; F16 KV on the
-device; fused norm + matvec; the fence as a pollable fd (`xtc_accel_wait_fence`) so the device
-worker overlaps the next step's host work; paged KV shared with 3.3; Q4_K/Q6_K weights;
+device; fused norm + matvec; overlap the next step's host work (sampling) with the GPU now that
+the step's fence goes through a libxtc proc (`xtc_accel_wait_fence`, 2026-11-12); paged KV
+shared with 3.3; Q4_K/Q6_K weights;
 QK-norms, YaRN, MoE. Attention with one workgroup per KV head (`--gpu-attention gqa`, K/V read
 once per GQA group) is kept but slower (2.1x at one sequence: nk workgroups per row instead of
 nq, and the G softmax reductions run in sequence); next for it: split each row's context across

@@ -987,6 +987,15 @@ deliberate leak at `http_server.c:1302-1309` no longer applies: the P1/P2 rewrit
 - **Rollback:** revert. CPU worker unaffected.
 - A real GPU backend is a separate project. It depends on the runtime choice (§7 Q8).
 
+**As built (P4, partly, 2026-11-12).** Vulkan is the first backend (`src/gpu/`). The fence path
+of §3.3(b): `vk_submit_async` exports the step's fence as a SYNC_FD sync_file; the device thread
+returns; a `gpu-fence` proc (monitored by the engine, not linked) parks in
+`xtc_accel_wait_fence` and sends `ENGINE_FENCE_DONE`; the next device job collects the step and
+submits the next (`device_run_core_next`). libxtc is configured `--with-accel=auto` on Linux;
+`xtc_accel_probe` feeds `--list-devices` and `/v1/config` `features.accel`. Not done: the
+`DeviceOps` vtable (the engine's `EngineDeviceOps` seam serves the DST device), the per-RunState
+scratch reentrancy fixes, a router for two devices.
+
 ### P5 — Observability
 
 - **Files:**

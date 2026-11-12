@@ -1,8 +1,24 @@
 # Decision Log — davros
 
 > Timestamped architectural / tooling / workflow / process decisions. Newest first.
-> Read at session start. Last updated: 2026-11-11. Entries before 2026-11-08 were written for
+> Read at session start. Last updated: 2026-11-12. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
+
+### 2026-11-12 — Keep libxtc conversions even when slower; GPU steps wait on a libxtc fence waiter
+
+- Owner direction: a libxtc conversion stays even when it measures slower; the slowdown is
+  investigated (and fixed in davros or reported to libxtc), not answered with a revert. Same
+  for the GQA-grouped attention kernel, kept as `--gpu-attention gqa`.
+- GPU steps (design §3.3(b), the fence-fd shape): the device thread submits and returns with
+  the step's SYNC_FD fence; a `gpu-fence` proc parks in `xtc_accel_wait_fence` (libxtc built
+  `--with-accel=auto` on Linux); the next device job collects the step and submits the next one
+  (pipelined: one device hand-off per step, measured equal to the old synchronous wait). The
+  waiter is a separate monitored proc, not the engine: `xtc_accel_wait_fence` does not return
+  for mail, so an engine parked in it would stop serving admissions and cancels for the length
+  of a step. The engine owns the fd; the waiter reports to `EngineShared.pid`, so a restarted
+  engine receives it.
+- Development, tests and benchmarks run on an EC2 dev host in the melody account or on tailnet
+  machines, not on werk (`/scratch/davros/aws/ec2run.sh`, README there).
 
 ### 2026-11-11 — Vulkan backend: device addresses, no descriptor sets, one submit per step
 
@@ -25,8 +41,8 @@
   check the shaders without a GPU. The CPU's Q8_0 path rounds activations to 8 bits;
   `tn_q8_0_f32_activations` switches the test's CPU reference to F32 activations so any
   difference is the GPU's.
-- Not yet: cooperative-matrix matmul for prefill, the fence as an fd handed to libxtc
-  (`xtc_accel_wait_fence`), quantized KV on the device, YaRN, QK-norms, MoE.
+- Not yet: quantized KV on the device, YaRN, QK-norms, MoE. (Cooperative-matrix matmul landed
+  2026-11-11; the fence wait through `xtc_accel_wait_fence` 2026-11-12.)
 
 ### 2026-11-11 — Use libxtc to the fullest; file its gaps upstream, never work around them
 
