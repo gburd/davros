@@ -1,0 +1,192 @@
+/*
+ * tests/test_server_drain.c — request procs at server shutdown (2026-11-12).
+ *
+ * Runs the HTTP server (api_server_start, the real listener, request procs
+ * and engine) with no model: the engine's exclusive runner is a fake that
+ * streams pieces from the device thread, and requests use /v1/completions,
+ * which needs no tokenizer. Every request proc is inside ctx.req_gate
+ * (xtc_gate); at shutdown the listener closes and drains it.
+ *   1. A streamed request parked mid-stream finishes (the engine cancels it,
+ *      the proc writes its last event and [DONE]); a queued request gets its
+ *      503; a connection that never sent a request is closed; the gate count
+ *      reaches 0 and nothing is killed at the deadline.
+ *   2. A request whose generation ignores the cancel is still in the gate at
+ *      the drain deadline: it is killed, its connection closes without
+ *      [DONE], the count reaches 0, and the engine frees the job it held
+ *      (LSan: no leak).
+ */
+#include "test_harness.h"
+#include "api/api_server.h"
+#include "runtime/xtc_rt.h"
+
+#include <xtc.h>
+#include <xtc_sync.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+static ApiContext CTX;
+static int g_port;
+
+static void sleep_ms(int ms) {
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+/* Device thread. "stubborn" in the prompt: ignore the cancel for 2.5 s. */
+static void fake_exclusive(EngineJob *job, void *ud) {
+    (void)ud;
+    int stubborn = job->prompt && strstr(job->prompt, "stubborn") != NULL;
+    job->stats.finish_reason = GEN_FINISH_LENGTH;
+    for (int i = 0; i < (stubborn ? 500 : 4000); i++) {
+        if (engine_job_piece(job, " x") && !stubborn) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
+        job->stats.completion_tokens++;
+        sleep_ms(5);
+    }
+}
+
+static void server_up(int64_t drain_ns, int queue) {
+    api_context_init(&CTX, NULL, NULL, NULL, NULL, NULL, NULL);
+    CTX.server_config.web_ui = WEBUI_MODE_OFF;
+    CTX.server_config.queue_size = queue;
+    CTX.engine.run_exclusive = fake_exclusive;
+    CTX.request_drain_ns = drain_ns;
+    /* xtc_net_listen refuses port 0 (no kernel-chosen port): try a few. */
+    TernaryError rc = TN_ERR_SOCKET_BIND;
+    for (int i = 0; i < 50 && rc != TN_OK; i++) {
+        g_port = 30000 + (int)((getpid() * 7 + i * 131) % 20000);
+        rc = api_server_start(g_port, &CTX);
+    }
+    TEST_ASSERT(rc == TN_OK, "server starts");
+}
+
+static int dial(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)g_port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return -1; }
+    return fd;
+}
+
+static int post_completion(const char *prompt) {
+    int fd = dial();
+    if (fd < 0) return -1;
+    char body[256], req[512];
+    int bl = snprintf(body, sizeof(body), "{\"prompt\":\"%s\",\"max_tokens\":4000,\"stream\":true}", prompt);
+    int rl = snprintf(req, sizeof(req),
+                      "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                      "Content-Length: %d\r\n\r\n%s", bl, body);
+    if (write(fd, req, (size_t)rl) != rl) { close(fd); return -1; }
+    return fd;
+}
+
+/* Reads into buf (NUL-terminated) until `want` appears, EOF, or timeout_ms.
+ * Returns 1 at EOF, 0 otherwise. */
+static int read_until(int fd, char *buf, size_t cap, size_t *len, const char *want, int timeout_ms) {
+    int64_t end = xtc_clock_mono() + (int64_t)timeout_ms * 1000000LL;
+    for (;;) {
+        buf[*len] = '\0';
+        if (want && strstr(buf, want)) return 0;
+        int64_t left = (end - xtc_clock_mono()) / 1000000LL;
+        if (left <= 0) return 0;
+        struct pollfd p = { fd, POLLIN, 0 };
+        if (poll(&p, 1, (int)left) <= 0) return 0;
+        if (*len + 1 >= cap) *len = 0;               /* keep the tail only */
+        ssize_t n = read(fd, buf + *len, cap - 1 - *len);
+        if (n <= 0) return 1;
+        *len += (size_t)n;
+    }
+}
+
+static int gate_count(void) { return xtc_gate_count(CTX.req_gate); }
+
+static void wait_gate(int n) {
+    for (int i = 0; i < 400 && gate_count() != n; i++) sleep_ms(5);
+}
+
+static void drain_finishes_streams(void) {
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    static char a_buf[1 << 20], q_buf[1 << 16], b_buf[256];
+    size_t a_len = 0, q_len = 0, b_len = 0;
+    int a = post_completion("running");
+    TEST_ASSERT(a >= 0, "request A sent");
+    (void)read_until(a, a_buf, sizeof(a_buf), &a_len, "\"text\":\" x\"", 5000);
+    TEST_ASSERT(strstr(a_buf, "\"text\":\" x\"") != NULL, "A is streaming (parked mid-stream)");
+    int q = post_completion("queued");
+    (void)read_until(q, q_buf, sizeof(q_buf), &q_len, ": queued 1", 5000);
+    TEST_ASSERT(strstr(q_buf, ": queued 1") != NULL, "B is queued behind A");
+    int idle = dial();                            /* sends nothing */
+    TEST_ASSERT(idle >= 0, "an idle connection");
+    wait_gate(3);
+    TEST_ASSERT_EQ(gate_count(), 3, "three request procs inside the gate");
+
+    int64_t t0 = xtc_clock_mono();
+    api_server_stop(&CTX);
+    double secs = (double)(xtc_clock_mono() - t0) / 1e9;
+    TEST_ASSERT(secs < 4.0, "shutdown took less than the drain budget");
+    /* The engine gets the shutdown message first and may answer the queued
+     * request (503) before the listener closes the gate; the idle
+     * connection is always still inside. */
+    int drained = atomic_load(&CTX.requests_drained);
+    TEST_ASSERT(drained >= 1 && drained <= 3, "the drain found the procs still in the gate");
+    TEST_ASSERT_EQ(atomic_load(&CTX.requests_killed), 0, "none was still running at the deadline");
+    TEST_ASSERT_EQ(atomic_load(&CTX.requests_left), 0, "the gate count reached 0");
+
+    int eof = read_until(a, a_buf, sizeof(a_buf), &a_len, NULL, 2000);
+    TEST_ASSERT(strstr(a_buf, "data: [DONE]") != NULL, "A finished its stream ([DONE])");
+    TEST_ASSERT(strstr(a_buf, "\"finish_reason\":\"cancelled\"") != NULL, "A reports the shutdown cancel");
+    TEST_ASSERT(eof, "A's connection closed");
+    eof = read_until(q, q_buf, sizeof(q_buf), &q_len, NULL, 2000);
+    TEST_ASSERT(strstr(q_buf, "shutting down") != NULL, "the queued request got its 503");
+    TEST_ASSERT(eof, "its connection closed");
+    TEST_ASSERT(read_until(idle, b_buf, sizeof(b_buf), &b_len, NULL, 2000) && b_len == 0,
+                "the idle connection was closed without a reply");
+    close(a);
+    close(q);
+    close(idle);
+}
+
+static void drain_deadline_kills(void) {
+    server_up(1LL * 1000 * 1000 * 1000, 0);
+    static char buf[1 << 16];
+    size_t len = 0;
+    int s = post_completion("stubborn");
+    TEST_ASSERT(s >= 0, "request sent");
+    (void)read_until(s, buf, sizeof(buf), &len, "\"text\":\" x\"", 5000);
+    TEST_ASSERT(strstr(buf, "\"text\":\" x\"") != NULL, "the stubborn request streams");
+    wait_gate(1);
+
+    int64_t t0 = xtc_clock_mono();
+    api_server_stop(&CTX);
+    double secs = (double)(xtc_clock_mono() - t0) / 1e9;
+    TEST_ASSERT_EQ(atomic_load(&CTX.requests_drained), 1, "one request in the gate");
+    TEST_ASSERT_EQ(atomic_load(&CTX.requests_killed), 1, "it was still running at the deadline, so killed");
+    TEST_ASSERT_EQ(atomic_load(&CTX.requests_left), 0, "the gate count reached 0");
+    TEST_ASSERT(secs < 10.0, "the stop waited for the device, not the 30 s drain");
+
+    int eof = read_until(s, buf, sizeof(buf), &len, NULL, 2000);
+    TEST_ASSERT(eof, "its connection closed");
+    TEST_ASSERT(strstr(buf, "[DONE]") == NULL, "without [DONE]");
+    close(s);
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("=== server shutdown drain (xtc_gate) ===\n");
+    davros_rt_init();
+    RUN_TEST(drain_finishes_streams);
+    RUN_TEST(drain_deadline_kills);
+    davros_rt_shutdown();
+    TEST_SUMMARY();
+}

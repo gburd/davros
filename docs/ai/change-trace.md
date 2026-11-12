@@ -73,6 +73,28 @@
   fires, because the park takes the stack pointer from a local's address
   (`/tmp/libxtc-reports/16`, probe `reclaim_asan.c`). The test checks the count only when no
   fake stack is in use.
+### 2026-11-12 — Request procs drained at shutdown with an `xtc_gate`
+- `ApiContext.req_gate` (`xtc_gate_create` in `api_server_start`). `request_main` enters it
+  first thing (closed: 503 and close) and the at-exit hook `request_exited` leaves it, so a
+  contained fault or a kill counts too. The hook now also frees the heap `Conn` (allocated by
+  the listener, replaces `ConnArgs`) and the request buffer, which `Conn.recv_buf` owns.
+- On `XTC_APP_SHUTDOWN_MSG` the listener runs `drain_requests`: `xtc_gate_close`, a 0.5 s
+  grace, then `xtc_exit_pid` for the procs still reading a request (xtc_pg group
+  `davros.requests.reading` in the app registry; nothing in flight), `xtc_gate_drain` up to 28 s
+  (`SHUTDOWN_DRAIN_NS - SHUTDOWN_FORCE_NS`, inside `xtc_app_shutdown`'s drain phase so the
+  listener returns before it would be force-killed), then kills what is left (group
+  `davros.requests`) and waits 1 s more. Before, the listener returned at once and the loop
+  stopped when the engine returned; request procs still writing were frozen and freed by
+  `xtc_loop_fini` without their at-exit hooks.
+- The drain runs on the listener, not in `api_server_stop`: `xtc_gate_drain` also works on a
+  plain thread (condvar path, `src/ptc/sync.c:1915-1972`), but the drain has to begin after the
+  engine has its shutdown message and end before `xtc_app_shutdown`'s drain deadline, and the
+  listener is the static child that sees both.
+- `tests/test_server_drain.c` runs the server with no model (fake exclusive runner,
+  `/v1/completions`): a stream parked mid-generation finishes with `[DONE]`, a queued request
+  gets 503, an idle connection is closed, `xtc_gate_count` reaches 0; a generation that ignores
+  the cancel is killed at a 1 s test deadline (`ApiContext.request_drain_ns`). libxtc gap:
+  `xtc_net_listen` refuses port 0 (`src/io/io_net.c:448`), so the test tries fixed ports.
 
 ### 2026-11-12 — GPU step completion through `xtc_accel_wait_fence`
 - libxtc built `--with-accel=auto` on Linux (Makefile `XTC_CONF`, CMake). `gpu/vk`: exportable

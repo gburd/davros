@@ -29,6 +29,18 @@
   C++ driver links. Fix: compile tests as C, link with `$(CXX)`. Prevention: run the matrix on
   a stock distribution toolchain, not only the nix one (the EC2 dev host now does).
 
+### 2026-11-12 — Shutdown stopped the loop under request procs still writing
+- The listener returned on the shutdown message ("request procs in flight finish on their
+  own"), and `xtc_app_shutdown` waits only for its static children (engine, listener). Once the
+  engine handed back the last job and returned, the app stopped the loop; a request proc still
+  writing its last SSE events (or a 503 to a queued request) was frozen mid-write, then freed by
+  `xtc_loop_fini`, which runs no at-exit hooks. The client saw a cut-off stream.
+- Fix: every request proc is inside an `xtc_gate`; the listener closes and drains it before it
+  returns (`drain_requests`), killing procs that are still reading a request, and any still
+  running at the deadline.
+- Prevention: a proc that a static child spawns is not drained by `xtc_app_shutdown`; whoever
+  spawns procs that hold client state drains them (gate) before returning.
+
 ### 2026-11-12 — A shader assumed the subgroup layout; a benchmark recorded a stale version
 - `matvec.comp` split a 256-thread workgroup into rows of 32 threads and summed each row with
   `subgroupAdd`, assuming each subgroup is a run of consecutive invocations inside one row.

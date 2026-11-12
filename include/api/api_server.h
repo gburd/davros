@@ -36,6 +36,7 @@
 #include "kv_cache/prompt_store.h"
 #include <xtc_proc.h>
 #include <xtc_res.h>
+#include <xtc_sync.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -81,6 +82,15 @@ typedef struct {
     xtc_res_t  net_res;         /* XTC_RES_FDS: listen socket + client connections (--max-connections) */
     atomic_int app_failed;      /* the app ended without api_server_stop (P3) */
     xtc_atomic_pid_t listener_pid; /* the listener proc (for /debug/procs) */
+    /* Every request proc is inside this gate from its first instruction to
+     * its at-exit hook. At shutdown the listener closes it and drains it
+     * before it returns, so the app's loop runs the requests in flight to
+     * their end (http_server.c drain_requests). */
+    xtc_gate_t *req_gate;
+    long long   request_drain_ns;  /* drain budget; 0 = 28 s (tests set less) */
+    atomic_int  requests_drained;  /* in the gate when it closed (log, tests) */
+    atomic_int  requests_killed;   /* still running at the budget, so killed */
+    atomic_int  requests_left;     /* still in the gate when the drain ended */
     /* libxtc scheduling classes on the server loop (design §3.3(e)): token
      * streaming and the engine get 4 shares and a 1 ms latency bound, request
      * procs reading and parsing 2, the listener 1. */

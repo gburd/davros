@@ -41,7 +41,9 @@
  * engine (or the device thread) sends it. Model compute, prompt rendering and
  * tokenization never run on a fiber; file and network side work (static
  * files from disk, config saves, update checks, watermark scoring) runs on
- * libxtc's blocking pool.
+ * libxtc's blocking pool. Every request proc counts itself in an xtc_gate
+ * (ApiContext.req_gate); at shutdown the listener closes and drains it, so
+ * the requests in flight finish before the loop stops (drain_requests).
  *
  * Security notes
  * ──────────────
@@ -96,9 +98,11 @@
 #include <xtc_dump.h>
 #include <xtc_inject.h>
 #include <xtc_net.h>
+#include <xtc_pg.h>
 #include <xtc_proc.h>
 #include <xtc_res.h>
 #include <xtc_slab.h>
+#include <xtc_sync.h>
 
 #include <sys/socket.h>
 #include <unistd.h>
@@ -122,13 +126,28 @@
 /* A request whose engine went DOWN waits this long for the restarted one. */
 #define ENGINE_RESTART_WAIT_NS (10LL * 1000 * 1000 * 1000)
 #define SHUTDOWN_FORCE_NS    (2LL * 1000 * 1000 * 1000)
+/* The listener's drain of the request procs, then of the ones it had to
+ * kill, ends inside xtc_app_shutdown's drain phase, so the listener returns
+ * before it would be force-killed. */
+#define REQUEST_DRAIN_NS     (SHUTDOWN_DRAIN_NS - SHUTDOWN_FORCE_NS)
+#define REQUEST_KILL_WAIT_NS (1LL * 1000 * 1000 * 1000)
+#define REQUEST_READ_GRACE_NS (500LL * 1000 * 1000)
+/* xtc_pg groups (in the app registry) of the request procs: every one, and
+ * those still reading their request. At shutdown the readers are killed at
+ * once (nothing in flight); the rest are killed if the drain runs out. */
+#define REQ_GROUP            "davros.requests"
+#define REQ_GROUP_READING    "davros.requests.reading"
 
-/* Per-connection I/O context: the fd and the deadline for the current
- * read or write (refreshed before each one). */
+/* One connection, owned by its request proc (heap: the listener allocates
+ * it; the proc's at-exit hook frees it): the fd, the deadline for the
+ * current read or write (refreshed before each one), and the request as
+ * read (freed with the Conn, so a proc killed while reading leaks nothing). */
 typedef struct {
     int         fd;
     ApiContext *ctx;
     int64_t     dl;
+    char       *recv_buf;
+    int         in_gate;        /* entered ctx->req_gate (the at-exit hook leaves it) */
 } Conn;
 
 static int64_t io_deadline(const ApiContext *ctx) {
@@ -1350,6 +1369,7 @@ static int http_parse(const char *buf, size_t buf_len, HttpRequest *req) {
 static char *read_request(Conn *c, size_t *total_out) {
     size_t cap = HTTP_RECV_BUF, total = 0;
     char *buf = (char *)malloc(cap);
+    c->recv_buf = buf;                   /* the Conn owns it from here */
     if (!buf) return NULL;
     int headers_done = 0;
     long content_length = -1;
@@ -1375,7 +1395,6 @@ static char *read_request(Conn *c, size_t *total_out) {
                 if (content_length < 0) break;
                 if (content_length > HTTP_MAX_BODY_BYTES) {
                     send_error(c, 413, "Request body too large");
-                    free(buf);
                     return NULL;
                 }
                 if (total >= header_end + (size_t)content_length) break;
@@ -1387,16 +1406,15 @@ static char *read_request(Conn *c, size_t *total_out) {
             size_t new_cap = cap * 2;
             if (new_cap > HTTP_MAX_BODY_BYTES + 8192) {
                 send_error(c, 413, "Request body too large");
-                free(buf);
                 return NULL;
             }
             char *nb = (char *)realloc(buf, new_cap);
             if (!nb) break;
-            buf = nb;
+            buf = c->recv_buf = nb;
             cap = new_cap;
         }
     }
-    if (total == 0 || !headers_done) { free(buf); return NULL; }
+    if (total == 0 || !headers_done) return NULL;
     buf[total] = '\0';
     *total_out = total;
     return buf;
@@ -1413,13 +1431,14 @@ static int pool_static(void *arg) {
 static void handle_connection(Conn *c) {
     ApiContext *ctx = c->ctx;
     size_t total = 0;
-    char *recv_buf = read_request(c, &total);
+    char *recv_buf = read_request(c, &total);   /* owned by c (freed when the proc exits) */
     if (!recv_buf) return;
+    /* The request is in: from here the shutdown drain waits for this proc. */
+    (void)xtc_pg_leave(xtc_app_registry(ctx->app), REQ_GROUP_READING, xtc_self());
 
     HttpRequest req;
     if (!http_parse(recv_buf, total, &req)) {
         send_error(c, 400, "Malformed HTTP request");
-        free(recv_buf);
         return;
     }
 
@@ -1435,7 +1454,6 @@ static void handle_connection(Conn *c) {
     int is_ready = (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/ready") == 0);
     if (strcmp(req.method, "OPTIONS") == 0) {
         send_response_ex(c, 204, "text/plain", NULL, 0, extra_headers);
-        free(recv_buf);
         return;
     }
     if (!is_health && !is_ready &&
@@ -1443,7 +1461,6 @@ static void handle_connection(Conn *c) {
                             req.has_authorization ? req.authorization : NULL)) {
         metrics_record_request(&ctx->metrics, 401);
         send_error_ex(c, 401, "Unauthorized", extra_headers);
-        free(recv_buf);
         return;
     }
 
@@ -1512,33 +1529,101 @@ static void handle_connection(Conn *c) {
         send_error_ex(c, 404, "Not found", extra_headers);
     }
     metrics_record_request(&ctx->metrics, status);
-    free(recv_buf);
 }
 
-typedef struct { int fd; ApiContext *ctx; } ConnArgs;
-
-/* At-exit hook of a request proc: runs on a normal return and after a
- * contained fault, so the count stays right either way. */
+/* At-exit hook of a request proc: runs on a normal return, after a contained
+ * fault and after a kill (the shutdown drain kills request procs that are
+ * still reading, and any left at its deadline), so the connection count, the
+ * groups and the gate stay right and the Conn is freed on every path. */
 static void request_exited(void *arg) {
-    ApiContext *ctx = (ApiContext *)arg;
+    Conn *c = (Conn *)arg;
+    ApiContext *ctx = c->ctx;
+    xtc_reg_t *reg = xtc_app_registry(ctx->app);
+    (void)xtc_pg_leave(reg, REQ_GROUP_READING, xtc_self());
+    (void)xtc_pg_leave(reg, REQ_GROUP, xtc_self());
     metrics_connection_closed(&ctx->metrics);
+    free(c->recv_buf);
+    if (c->in_gate) (void)xtc_gate_leave(ctx->req_gate);
+    free(c);
 }
 
 static void request_main(void *arg) {
-    ConnArgs *ca = (ConnArgs *)arg;
-    Conn c = { ca->fd, ca->ctx, 0 };
-    free(ca);
+    Conn *c = (Conn *)arg;
+    ApiContext *ctx = c->ctx;
+    /* First thing: count this proc in the shutdown drain, unless the drain
+     * has begun (the gate is closed), when the answer is 503. */
+    c->in_gate = xtc_gate_enter(ctx->req_gate) == XTC_OK;
+    metrics_connection_opened(&ctx->metrics);
     /* A fault in this proc unwinds only it (fault guard): libxtc closes the
      * tracked fd and runs the hook; the engine sees DOWN and cancels its job. */
-    if (xtc_proc_at_exit(request_exited, c.ctx) != XTC_OK) request_exited(c.ctx);
-    (void)xtc_proc_recovery_track_fd(c.fd);
-    metrics_connection_opened(&c.ctx->metrics);
-    handle_connection(&c);
-    (void)xtc_proc_recovery_untrack_fd(c.fd);
-    xtc_net_close(c.fd);
+    int hooked = xtc_proc_at_exit(request_exited, c) == XTC_OK;
+    (void)xtc_proc_recovery_track_fd(c->fd);
+    if (!c->in_gate) {
+        send_error(c, 503, "Server is shutting down");
+    } else {
+        xtc_reg_t *reg = xtc_app_registry(ctx->app);
+        (void)xtc_pg_join(reg, REQ_GROUP, xtc_self());
+        (void)xtc_pg_join(reg, REQ_GROUP_READING, xtc_self());   /* left once the request is read */
+        handle_connection(c);
+    }
+    (void)xtc_proc_recovery_untrack_fd(c->fd);
+    xtc_net_close(c->fd);
+    if (!hooked) request_exited(c);
 }
 
 /* ── Listener proc ───────────────────────────────────────────────────────── */
+
+static int kill_request(xtc_pid_t pid, void *user) {
+    (void)user;
+    (void)xtc_exit_pid(pid, XTC_APP_SHUTDOWN_REASON);   /* its at-exit hook leaves the gate */
+    return 0;
+}
+
+/* Shutdown, on the listener (2026-11-12): wait for the request procs in
+ * flight. The engine got the same shutdown message, so it rejects queued
+ * requests (503) and cancels running ones, and each request proc writes its
+ * last bytes and leaves ctx->req_gate. Procs still reading a request after
+ * a 0.5 s grace (an idle keep-open connection) have nothing in flight and
+ * are killed; a proc still in the gate at the
+ * deadline (a client that stopped reading) is killed then. Before, the
+ * listener returned at once and the loop stopped as soon as the engine
+ * returned, freezing any request proc still writing: its fd, memory and
+ * at-exit hook were never run (xtc_loop_fini frees a fiber without them).
+ * Runs here, not in api_server_stop's plain thread (where xtc_gate_drain
+ * would also work, on a condition variable): the drain must start after the
+ * engine has its shutdown message and end before xtc_app_shutdown's drain
+ * deadline, and the listener is the static child that sees both. */
+/* shortcut: a request proc spawned just before the shutdown message that has
+ * not run yet enters no gate (it answers 503); it runs while the app stops,
+ * but the drain does not wait for it. Enter the gate in the listener on the
+ * proc's behalf if that ever loses a reply. */
+static void drain_requests(ApiContext *ctx) {
+    xtc_reg_t *reg = xtc_app_registry(ctx->app);
+    const int64_t total = ctx->request_drain_ns > 0 ? ctx->request_drain_ns : REQUEST_DRAIN_NS;
+    int64_t budget = total;
+    (void)xtc_gate_close(ctx->req_gate);   /* a request proc that starts now answers 503 */
+    int n = xtc_gate_count(ctx->req_gate);
+    atomic_store(&ctx->requests_drained, n);
+    /* A short grace first: a proc whose request is already in the socket
+     * buffer reads it and leaves the readers' group. */
+    int64_t grace = budget < REQUEST_READ_GRACE_NS ? budget : REQUEST_READ_GRACE_NS;
+    if (xtc_gate_drain(ctx->req_gate, grace) != XTC_OK) {
+        (void)xtc_pg_members(reg, REQ_GROUP_READING, kill_request, NULL);
+        budget -= grace;
+    }
+    if (xtc_gate_drain(ctx->req_gate, budget) != XTC_OK) {
+        int left = xtc_gate_count(ctx->req_gate);
+        atomic_store(&ctx->requests_killed, left);
+        fprintf(stderr, "[API] shutdown: %d request%s still running after %.1f s; stopping %s\n",
+                left, left == 1 ? "" : "s", (double)total / 1e9, left == 1 ? "it" : "them");
+        (void)xtc_pg_members(reg, REQ_GROUP, kill_request, NULL);
+        (void)xtc_gate_drain(ctx->req_gate, REQUEST_KILL_WAIT_NS);
+    }
+    atomic_store(&ctx->requests_left, xtc_gate_count(ctx->req_gate));
+    if (n > 0)
+        fprintf(stderr, "[API] shutdown: %d request%s in flight, %d left\n", n, n == 1 ? "" : "s",
+                atomic_load(&ctx->requests_left));
+}
 
 /* Accepts connections and spawns one monitored request proc each. The
  * connection cap is libxtc's: the listen socket and every accepted socket
@@ -1547,7 +1632,8 @@ static void request_main(void *arg) {
  * and the connection waits in the kernel backlog; xtc_net_close gives the
  * unit back. A request proc's DOWN (it is monitored) wakes the listener to
  * try again; the timeout covers request procs a previous listener spawned,
- * whose DOWNs went to it. Returns on XTC_APP_SHUTDOWN_MSG. */
+ * whose DOWNs went to it. On XTC_APP_SHUTDOWN_MSG it drains the request
+ * procs (drain_requests) and returns. */
 static void listener_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
     xtc_loop_t *loop = xtc_app_loop(ctx->app);
@@ -1561,7 +1647,7 @@ static void listener_main(void *arg) {
         while (xtc_recv(&msg, &sz, 0) == XTC_OK) {
             int stop = xtc_app_is_shutdown_msg(msg, sz);
             xtc_free(msg);
-            if (stop) return;   /* request procs in flight finish on their own */
+            if (stop) { drain_requests(ctx); return; }
         }
         int fd = -1;
         int rc = xtc_net_accept(ctx->server_fd, &fd);
@@ -1574,7 +1660,7 @@ static void listener_main(void *arg) {
             if (xtc_recv(&msg, &sz, 50LL * 1000 * 1000) == XTC_OK) {
                 int stop = xtc_app_is_shutdown_msg(msg, sz);
                 xtc_free(msg);
-                if (stop) return;
+                if (stop) { drain_requests(ctx); return; }
             }
             continue;
         }
@@ -1594,17 +1680,17 @@ static void listener_main(void *arg) {
         co.keepcnt = 3;
         co.user_timeout_ms = (ctx->server_config.client_timeout_s > 0 ? ctx->server_config.client_timeout_s : 30) * 1000;
         (void)xtc_net_apply_tcp_opts(fd, &co);
-        ConnArgs *ca = (ConnArgs *)malloc(sizeof(*ca));
+        Conn *c = (Conn *)calloc(1, sizeof(*c));   /* the request proc's from here */
         xtc_pid_t pid;
         uint64_t ref;
         xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
         po.name = "request";
         po.sched_class = ctx->cls_request;
-        if (!ca) { xtc_net_close(fd); continue; }
-        ca->fd = fd;
-        ca->ctx = ctx;
-        if (xtc_proc_spawn_monitor(loop, request_main, ca, &po, &pid, &ref) != XTC_OK) {
-            free(ca);
+        if (!c) { xtc_net_close(fd); continue; }
+        c->fd = fd;
+        c->ctx = ctx;
+        if (xtc_proc_spawn_monitor(loop, request_main, c, &po, &pid, &ref) != XTC_OK) {
+            free(c);
             xtc_net_close(fd);
             continue;
         }
@@ -1826,6 +1912,12 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
         return rc == XTC_E_INVAL ? TN_ERR_SOCKET_BIND : TN_ERR_SOCKET_CREATE;
     }
     ctx->server_fd = fd;
+    if (xtc_gate_create(&ctx->req_gate) != XTC_OK) {
+        xtc_net_close(ctx->server_fd);
+        ctx->server_fd = -1;
+        (void)xtc_res_attach_net(NULL);
+        return TN_ERR_OOM;
+    }
 
     /* Phase 21.5 / 26: the live prefix record and snapshot store exist for
      * the server's lifetime (the batch core's slot 0 shares them). */
@@ -1856,6 +1948,8 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
     sh->device = device_worker_start("cpu0");
     if (!sh->device) {
+        xtc_gate_destroy(ctx->req_gate);
+        ctx->req_gate = NULL;
         xtc_net_close(ctx->server_fd);
         ctx->server_fd = -1;
         (void)xtc_res_attach_net(NULL);
@@ -1893,6 +1987,8 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
         atomic_store(&ctx->running, 0);
         device_worker_stop_join(sh->device);
         sh->device = NULL;
+        xtc_gate_destroy(ctx->req_gate);
+        ctx->req_gate = NULL;
         xtc_net_close(ctx->server_fd);
         ctx->server_fd = -1;
         (void)xtc_res_attach_net(NULL);
@@ -1965,9 +2061,10 @@ static void start_parallel(ApiContext *ctx) {
 void api_server_stop(ApiContext *ctx) {
     if (!ctx || !ctx->app_thread_started) return;
     atomic_store(&ctx->running, 0);
-    /* Drain: the listener stops accepting; the engine rejects queued
-     * requests (503), cancels running ones and returns once each has been
-     * handed back; then the app's loop stops. Called from a plain thread. */
+    /* Drain: the listener stops accepting and waits for the request procs
+     * (drain_requests, ctx->req_gate); the engine rejects queued requests
+     * (503), cancels running ones and returns once each has been handed
+     * back; then the app's loop stops. Called from a plain thread. */
     xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
     if (ctx->app) (void)xtc_app_shutdown(ctx->app, SHUTDOWN_DRAIN_NS, SHUTDOWN_FORCE_NS, &rep);
     if (ctx->pressure) { (void)xtc_slab_pressure_stop(ctx->pressure); ctx->pressure = NULL; }
@@ -1975,6 +2072,9 @@ void api_server_stop(ApiContext *ctx) {
     ctx->app_thread_started = 0;
     if (ctx->app) xtc_app_destroy(ctx->app);
     ctx->app = NULL;
+    /* No proc is left to enter or leave it. */
+    xtc_gate_destroy(ctx->req_gate);
+    ctx->req_gate = NULL;
     /* No fiber is left, so the device thread finishes its job (if any) and
      * stops before main frees the model: the 2026-10-22 shutdown
      * use-after-free cannot happen. */
