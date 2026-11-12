@@ -17,6 +17,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- With `--device vulkan`, decode steps of up to 16 sequences on Q8_0 models round activations to 8 bits and use the GPU's integer dot products where the driver reports them as fast (NVIDIA, Intel, AMD), as llama.cpp does and as davros's CPU path already did. On an RTX 3070 Ti serving SmolLM2-1.7B Q8_0, output speed goes from about 101 to 113 tokens/s for one request and from 197 to 343 for four; wikitext-2 perplexity moves from 10.785 to 10.796. `DAVROS_VK_IDOT=0` turns it off.
+
 - The server's pool for side work (prompt preparation, tokenization, file writes) now starts with one thread per CPU and grows under load, instead of a fixed four threads, so many requests arriving together no longer wait behind four preparations.
 
 - With `--device vulkan` on Linux, the wait for each GPU step no longer holds the compute thread: a small server process (shown as `gpu-fence` in `/debug/procs`) waits for the step on the GPU's completion fence through libxtc, and `/metrics` counts these waits in `davros_gpu_fence_waits_total`. `DAVROS_VK_NO_FENCE_FD=1` goes back to waiting on the compute thread. `--list-devices` and `/v1/config` (`features.accel`) also list the kernel's GPU and NPU device nodes. Decode speed is unchanged (RTX 3070 Ti, SmolLM2-1.7B: 108.9 vs 106.8 tokens/s for one request, 196.7 vs 198.1 for four).

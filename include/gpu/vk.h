@@ -35,6 +35,10 @@ uint32_t vk_subgroup_size(const VkCtx *c);
  * f16 x f16 -> f32 at subgroup scope, subgroups of 32. DAVROS_VK_NO_COOPMAT=1
  * turns it off. */
 int    vk_has_coopmat(const VkCtx *c);
+/* 1 when matvec_q8.comp runs: VK_KHR_shader_integer_dot_product, and the
+ * driver reports 4x8-bit signed dots as accelerated (DAVROS_VK_IDOT=1: also
+ * where they are not; =0: off). */
+int    vk_has_idot(const VkCtx *c);
 size_t vk_device_local_bytes(const VkCtx *c);
 
 /* Lists devices on stderr-style lines into buf: "i: name (type)". */

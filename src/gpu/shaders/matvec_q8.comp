@@ -1,0 +1,81 @@
+#version 450
+// out[r * d + j] (+)= sum_k W[j][k] * x[r * n + k] for Q8_0 weights and
+// 8-bit activations (quant_q8.comp): each 32-element block is eight packed
+// 4 x int8 dot products (OpSDot), scaled by the weight block's and the
+// activation block's scales. The CPU's integer path does the same sum
+// (tn_dot_q8_0_q8_0), and so does llama.cpp's mul_mat_vecq.
+//
+// Workgroup shape and reduction as matvec.comp: RPW weight rows per
+// workgroup, TPR = LOCAL / RPW threads per row each taking whole blocks,
+// partials summed through shared memory; input rows NC at a time.
+// Weights as vk_model.c uploads Q8_0: [d][n] int8 quants, then [d][n / 32]
+// f16 scales. Activations at p.x: [rows][n] int8, then [rows][n / 32] f32.
+//
+// OpSDot is declared through GL_EXT_spirv_intrinsics because the glslc of
+// Ubuntu 24.04 (shaderc 2023.8) has no GL_EXT_integer_dot_product.
+#extension GL_EXT_spirv_intrinsics : require
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint RPW = 8;
+
+// OpSDot (4450) with PackedVectorFormat4x8Bit; capabilities DotProduct
+// (6019) and DotProductInput4x8BitPacked (6018).
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018], id = 4450)
+int sdot4x8(int a, int b, spirv_literal int packed_format);
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, out_;
+    uint n, d, rows, wtype;
+    uint accumulate;          // 1: out += result (residual add fused)
+} p;
+
+#define NC 8
+shared float part[NC][LOCAL];
+
+int dot32(uvec4 a0, uvec4 a1, uvec4 b0, uvec4 b1) {
+    return sdot4x8(int(a0.x), int(b0.x), 0) + sdot4x8(int(a0.y), int(b0.y), 0) +
+           sdot4x8(int(a0.z), int(b0.z), 0) + sdot4x8(int(a0.w), int(b0.w), 0) +
+           sdot4x8(int(a1.x), int(b1.x), 0) + sdot4x8(int(a1.y), int(b1.y), 0) +
+           sdot4x8(int(a1.z), int(b1.z), 0) + sdot4x8(int(a1.w), int(b1.w), 0);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint TPR = LOCAL / RPW;
+    uint rl = lid / TPR, t = lid % TPR;          // row within the workgroup, thread within the row
+    uint j = gl_WorkGroupID.x * RPW + rl;
+    bool live = j < p.d;
+    uint jj = live ? j : p.d - 1;
+    uint nb = p.n / 32u;
+    uint64_t wscale = p.w + uint64_t(p.d) * p.n;
+    uint64_t xscale = p.x + uint64_t(p.rows) * p.n;
+    F32Buf O = F32Buf(p.out_);
+    for (uint r0 = 0; r0 < p.rows; r0 += NC) {
+        uint nr = min(NC, p.rows - r0);
+        float acc[NC];
+        [[unroll]] for (uint r = 0; r < NC; r++) acc[r] = 0.0;
+        for (uint b = t; b < nb; b += TPR) {
+            U4Buf W = U4Buf(p.w + uint64_t(jj) * p.n + uint64_t(b) * 32u);
+            uvec4 w0 = W.v[0], w1 = W.v[1];
+            float sw = float(F16Buf(wscale + (uint64_t(jj) * nb + b) * 2u).v[0]);
+            [[unroll]] for (uint r = 0; r < NC; r++) {
+                if (r < nr) {
+                    uint row = r0 + r;
+                    U4Buf X = U4Buf(p.x + uint64_t(row) * p.n + uint64_t(b) * 32u);
+                    float sx = F32Buf(xscale + (uint64_t(row) * nb + b) * 4u).v[0];
+                    acc[r] += float(dot32(w0, w1, X.v[0], X.v[1])) * (sw * sx);
+                }
+            }
+        }
+        [[unroll]] for (uint r = 0; r < NC; r++) part[r][lid] = acc[r];
+        barrier();
+        if (t < nr && live) {                    // thread t of the row finishes input row t
+            float s = 0.0;
+            uint t0 = rl * TPR;
+            for (uint i = 0; i < TPR; i++) s += part[t][t0 + i];
+            uint o = (r0 + t) * p.d + j;
+            O.v[o] = p.accumulate != 0 ? O.v[o] + s : s;
+        }
+        barrier();
+    }
+}

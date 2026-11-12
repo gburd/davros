@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — Vulkan: Q8_0 decode on integer dot products (8-bit activations)
+- `quant_q8.comp` rounds activation rows to 32-element int8 blocks (d = amax / 127,
+  round-to-even, as `tn_quantize_q8_0_act`); `matvec_q8.comp` sums each block as eight packed
+  4 x int8 dots (OpSDot, declared with `GL_EXT_spirv_intrinsics` because Ubuntu 24.04's glslc
+  has no `GL_EXT_integer_dot_product`), same workgroup shape and shared-memory reduction as
+  `matvec.comp`. `vk_model.c` quantizes once per input (xb before q/k/v and before w1/w3, att
+  before wo, hb before w2) when the layer has Q8_0 weights and the step has at most
+  `MV_ROWS_Q8` = 16 rows (`DAVROS_VK_MV_Q8_ROWS`, 0 = off); the F16 classifier stays on f32.
+  `vk_open` enables `VK_KHR_shader_integer_dot_product` where the driver reports 4x8-bit signed
+  dots as accelerated (`vk_has_idot`; `DAVROS_VK_IDOT=0/1` forces).
+- RTX 3070 Ti, SmolLM2-1.7B Q8_0, ctx 512, ms per step f32 / int8 (2 rounds): 1 row 9.8-10.2 /
+  9.3; 2 rows 13.1-13.5 / 10.0-10.2; 4 rows 22.0-22.6 / 12.8-12.9; 8 rows 29.9-30.5 /
+  19.5-20.0 (the coopmat small tile); 16 rows 37.5-37.7 / 36.6-37.2. At 32 and 48 rows int8
+  loses to `matmul_cm_s` (577 vs 657 tok/s), hence the 16-row cut. Iris Xe (no coopmat),
+  SmolLM2-135M Q8_0: 1 row 20.6 / 13.0 ms, 4 rows 45.4 / 21.1, 16 rows 151 / 67 (54 at ctx 256).
+- Serving on the RTX (`--parallel 16`, 128 output tokens, 3 rounds interleaved, out tok/s):
+  c1 99.8-102.8 -> 110.5-115.4, c4 195-200 -> 335-351, c16 527-535 -> 548-562.
+- Accuracy: wikitext-2 perplexity (20 chunks of 512, GPU one row per step) f32 / int8:
+  SmolLM2-135M Q8_0 22.2702 / 22.3066 (CPU 22.2643), SmolLM2-1.7B Q8_0 10.7848 / 10.7960 (CPU
+  10.7812). `test_vk_ops`: quant_q8 + matvec_q8 against a reference that quantizes the same way
+  (rel L2 < 1e-4, 11 more checks); `test_vk_model` part 7: next-token KL divergence from the
+  CPU's f32-activation logits within 2x the CPU's own 8-bit path (135M: GPU 2.4e-3, CPU 2.6e-3
+  nats; 1.7B: 2.0e-2 / 1.4e-2). Parts 1-6 pin `DAVROS_VK_IDOT=0`.
+
 ### 2026-11-12 — GQA attention: split-K (flash-decoding)
 - `attn_gqa.comp`: push constants `chunk`, `n_split`, `part_`; with `n_split > 0` the grid is
   (row, KV head, chunk) and each workgroup writes a partial (max m, sum l, unnormalised

@@ -31,11 +31,18 @@ typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, hd, 
 typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; } PAttnReduce;
 typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
 typedef struct { uint64_t x, y; uint32_t n, m; } PAdd;
+typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
 
 /* With cooperative matrices: matvec up to MV_ROWS_CM rows, the small
  * matmul_cm tile up to CM_SMALL_ROWS (DAVROS_VK_MV_ROWS / _CM_SMALL override,
  * for tuning). */
 static int MV_ROWS_CM = 4, CM_SMALL_ROWS = 64;
+/* With integer dot products: Q8_0 weights take matvec_q8 (8-bit
+ * activations) up to MV_ROWS_Q8 rows (DAVROS_VK_MV_Q8_ROWS overrides). On
+ * an RTX 3070 Ti and an Iris Xe it beats the f32 matvec and the matmuls up
+ * to 16 rows (2.4x at 16 rows on the Iris Xe, 1.5x at 8 on the RTX) and
+ * loses from 32 (2026-11-12). */
+static int MV_ROWS_Q8 = 16;
 
 enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2 };
 
@@ -60,6 +67,9 @@ struct VkModel {
     VkBuf *logits_host;                   /* host-visible copy target for logits */
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
     VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_attn_reduce, *p_silu, *p_add;
+    VkPipe *p_matvec_q8, *p_quant;        /* NULL without integer dot products */
+    VkBuf *xq;                            /* 8-bit activations [rows][n] int8, then [rows][n/32] f32 scales */
+    const VkBuf *xq_of;                   /* the buffer xq holds, quantized in this step; NULL: none */
     VkBuf *attn_part;                     /* split-K partials [max_rows][nq][ATTN_MAX_SPLIT][hd + 2] */
     int attn_split;                       /* chunks per row for the GQA kernel (0 = no split) */
     int attn_kind;                        /* VK_ATTN_HEAD or VK_ATTN_GQA */
@@ -192,9 +202,9 @@ void vk_model_free(VkModel *m) {
     }
     free(m->L);
     VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
-                    m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->meta };
+                    m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->meta, m->xq };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_matvec_q8, m->p_quant };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     free(m);
 }
@@ -225,6 +235,14 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     const uint32_t mv[2] = { LOCAL, m->rpw };
     m->p_matvec = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, 48, mv, 2);
     m->p_matmul = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, 48, NULL, 0);
+    if (getenv("DAVROS_VK_MV_Q8_ROWS")) MV_ROWS_Q8 = atoi(getenv("DAVROS_VK_MV_Q8_ROWS"));
+    if (vk_has_idot(vk) && MV_ROWS_Q8 > 0) {
+        m->p_matvec_q8 = vk_pipe_new(vk, VKS_MATVEC_Q8, VKS_MATVEC_Q8_LEN, 48, mv, 2);
+        m->p_quant = vk_pipe_new(vk, VKS_QUANT_Q8, VKS_QUANT_Q8_LEN, (uint32_t)sizeof(PQuant), local, 1);
+        vk_pipe_set_name(m->p_matvec_q8, "matvec_q8");
+        vk_pipe_set_name(m->p_quant, "quant_q8");
+        if (!m->p_matvec_q8 || !m->p_quant) FAIL("could not create the integer-dot pipelines");
+    }
     if (vk_has_coopmat(vk)) {
         /* matmul_cm.comp shapes: {LOCAL, WM, WN, TM, TN}. Large: 64 x 128
          * tiles (prefill). Small: 16 x 64 tiles in 4 subgroups, for batches
@@ -302,6 +320,11 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     m->k = scratch(m, R * kvd * 4); m->v = scratch(m, R * kvd * 4); m->att = scratch(m, R * dim * 4);
     m->attn_part = scratch(m, R * (size_t)m->nq * ATTN_MAX_SPLIT * (size_t)(m->hd + 2) * 4);
     m->hb = scratch(m, R * hid * 4); m->hb2 = scratch(m, R * hid * 4);
+    if (m->p_matvec_q8) {
+        size_t wide = (size_t)(hid > dim ? hid : dim), rq = R < (size_t)MV_ROWS_Q8 ? R : (size_t)MV_ROWS_Q8;
+        m->xq = scratch(m, rq * wide + rq * (wide / 32) * 4);
+        if (!m->xq) FAIL("out of device memory (KV cache or scratch)");
+    }
     /* Logits are written to device memory and copied out in one transfer:
      * a shader writing straight to host-visible memory goes over PCIe
      * element by element (3.7 ms per step for Qwen2.5's 152k vocabulary on
@@ -329,14 +352,32 @@ int vk_model_attention(const VkModel *m) { return m ? m->attn_kind : VK_ATTN_HEA
 
 void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_matvec_q8, m->p_quant };
     vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
+}
+
+/* Quantizes rows x n of x into xq for the matmuls that read x next, when
+ * one of them has Q8_0 weights (q8) and they will run on matvec_q8 (integer
+ * dots, few rows), then a barrier. Call it after x is written and before
+ * those matmuls; mm() uses xq only for the buffer quantized last
+ * (m->xq_of). */
+static void quant_x(VkModel *m, const VkBuf *x, int n, int rows, int q8) {
+    m->xq_of = NULL;
+    if (!m->p_quant || !q8 || rows > MV_ROWS_Q8) return;
+    PQuant p = { vk_buf_addr(x), vk_buf_addr(m->xq), (uint32_t)n, (uint32_t)rows };
+    uint32_t blocks = (uint32_t)rows * (uint32_t)(n / 32);
+    vk_dispatch(m->vk, m->p_quant, &p, (blocks + LOCAL - 1) / LOCAL, 1, 1);
+    vk_barrier(m->vk);
+    m->xq_of = x;
 }
 
 static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d, int rows, int acc) {
     PMatmul p = { vk_buf_addr(w), vk_buf_addr(x), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
                   (uint32_t)rows, (uint32_t)wt, (uint32_t)acc, 0 };
-    if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16))
+    if (wt == WT_Q8_0 && m->xq_of == x) {
+        p.x = vk_buf_addr(m->xq);
+        vk_dispatch(m->vk, m->p_matvec_q8, &p, (d + m->rpw - 1) / m->rpw, 1, 1);
+    } else if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16))
         vk_dispatch(m->vk, m->p_matvec, &p, (d + m->rpw - 1) / m->rpw, 1, 1);
     else if (m->p_matmul_cm && rows <= CM_SMALL_ROWS)
         vk_dispatch(m->vk, m->p_matmul_cm_s, &p, (uint32_t)(d + 63) / 64, (uint32_t)(rows + 15) / 16, 1);
@@ -411,6 +452,7 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
         PRms pr = { vk_buf_addr(m->x), vk_buf_addr(y->rms_att), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_rms, &pr, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
+        quant_x(m, m->xb, dim, n, y->tq == WT_Q8_0 || y->tk == WT_Q8_0 || y->tv == WT_Q8_0);
         mm(m, y->wq, y->tq, m->xb, m->q, dim, dim, n, 0);
         mm(m, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
         mm(m, y->wv, y->tv, m->xb, m->v, dim, kvd, n, 0);
@@ -442,17 +484,20 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
         else
             vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
         vk_barrier(m->vk);
+        quant_x(m, m->att, dim, n, y->to == WT_Q8_0);
         mm(m, y->wo, y->to, m->att, m->x, dim, dim, n, 1);           /* x += wo . att */
         vk_barrier(m->vk);
         PRms pf = { vk_buf_addr(m->x), vk_buf_addr(y->rms_ffn), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
+        quant_x(m, m->xb, dim, n, y->t1 == WT_Q8_0 || y->t3 == WT_Q8_0);
         mm(m, y->w1, y->t1, m->xb, m->hb, dim, hid, n, 0);
         mm(m, y->w3, y->t3, m->xb, m->hb2, dim, hid, n, 0);
         vk_barrier(m->vk);
         PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * hid), (uint32_t)cfg->act_type };
         vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * hid + LOCAL - 1) / LOCAL), 1, 1);
         vk_barrier(m->vk);
+        quant_x(m, m->hb, hid, n, y->t2 == WT_Q8_0);
         mm(m, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);            /* x += w2 . h */
         vk_barrier(m->vk);
     }
@@ -469,6 +514,7 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
         PRms pz = { vk_buf_addr(m->xb), vk_buf_addr(m->rms_final), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)nw, cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_rms, &pz, (uint32_t)nw, 1, 1);
         vk_barrier(m->vk);
+        m->xq_of = NULL;   /* xb was rewritten since its quantization */
         mm(m, m->wcls, m->tcls, m->xb, m->logits, dim, m->vocab, nw, 0);
         vk_barrier(m->vk);
         vk_copy(m->vk, m->logits, 0, m->logits_host, 0, (size_t)nw * m->vocab * 4);

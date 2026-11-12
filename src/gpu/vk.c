@@ -37,6 +37,7 @@ struct VkCtx {
     VkPhysicalDeviceProperties props;
     uint32_t         subgroup;
     int              coopmat;       /* 16x16x16 f16 x f16 -> f32 subgroup matrices, subgroups of 32 */
+    int              idot;          /* 4x8-bit packed integer dot products (matvec_q8.comp) */
     size_t           local_bytes;
     VkBuf           *staging;       /* reused for uploads/downloads */
     /* DAVROS_VK_PROFILE=1: a timestamp before and after every dispatch. */
@@ -193,6 +194,11 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     fcm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
     int has_cm_ext = has_device_ext(c->phys, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (has_cm_ext) f12.pNext = &fcm;
+    VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR fid;
+    memset(&fid, 0, sizeof(fid));
+    fid.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+    int has_idot_ext = has_device_ext(c->phys, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+    if (has_idot_ext) { fid.pNext = f12.pNext; f12.pNext = &fid; }
     VkPhysicalDeviceFeatures2 f2;
     memset(&f2, 0, sizeof(f2));
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -220,6 +226,20 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     }
     const char *nocm = getenv("DAVROS_VK_NO_COOPMAT");
     if (nocm && nocm[0] == '1') c->coopmat = 0;
+    /* Integer dot products: used where the driver says signed 4x8-bit packed
+     * dots are accelerated (NVIDIA since Pascal, Intel Xe, AMD RDNA).
+     * DAVROS_VK_IDOT=1 also uses them where they are only emulated
+     * (llvmpipe: the tests), =0 never. */
+    if (has_idot_ext && fid.shaderIntegerDotProduct) {
+        VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR pid;
+        memset(&pid, 0, sizeof(pid));
+        pid.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 pp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pid, { 0 } };
+        vkGetPhysicalDeviceProperties2(c->phys, &pp);
+        const char *ie = getenv("DAVROS_VK_IDOT");
+        c->idot = ie && ie[0] == '0' ? 0 : ie && ie[0] == '1' ? 1
+                : pid.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE;
+    }
     if (!f12.bufferDeviceAddress) {
         set_err(err, err_cap, "device lacks bufferDeviceAddress", VK_ERROR_FEATURE_NOT_PRESENT);
         vkDestroyInstance(c->inst, NULL); free(c); return NULL;
@@ -239,6 +259,11 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     ecm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
     ecm.cooperativeMatrix = VK_TRUE;
     if (c->coopmat) e12.pNext = &ecm;
+    VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR eid;
+    memset(&eid, 0, sizeof(eid));
+    eid.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+    eid.shaderIntegerDotProduct = VK_TRUE;
+    if (c->idot) { eid.pNext = e12.pNext; e12.pNext = &eid; }
     VkPhysicalDeviceVulkan11Features e11;
     memset(&e11, 0, sizeof(e11));
     e11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -266,9 +291,10 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
                          (fp.externalFenceFeatures & VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT) &&
                          !(nf && nf[0] == '1');
     }
-    const char *exts[2];
+    const char *exts[3];
     uint32_t n_ext = 0;
     if (c->coopmat) exts[n_ext++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+    if (c->idot) exts[n_ext++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
     if (c->fence_fd_ok) exts[n_ext++] = VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2, 0, 1, &qci, 0, NULL,
                                n_ext, n_ext ? exts : NULL, NULL };
@@ -316,6 +342,7 @@ const char *vk_device_name(const VkCtx *c) { return c ? c->props.deviceName : ""
 int vk_is_cpu_device(const VkCtx *c) { return c && c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; }
 uint32_t vk_subgroup_size(const VkCtx *c) { return c ? c->subgroup : 0; }
 int vk_has_coopmat(const VkCtx *c) { return c && c->coopmat; }
+int vk_has_idot(const VkCtx *c) { return c && c->idot; }
 size_t vk_device_local_bytes(const VkCtx *c) { return c ? c->local_bytes : 0; }
 
 VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible) {
@@ -561,6 +588,7 @@ const char *vk_device_name(const VkCtx *c) { (void)c; return ""; }
 int vk_is_cpu_device(const VkCtx *c) { (void)c; return 0; }
 uint32_t vk_subgroup_size(const VkCtx *c) { (void)c; return 0; }
 int vk_has_coopmat(const VkCtx *c) { (void)c; return 0; }
+int vk_has_idot(const VkCtx *c) { (void)c; return 0; }
 size_t vk_device_local_bytes(const VkCtx *c) { (void)c; return 0; }
 int vk_list_devices(char *buf, size_t cap) { if (buf && cap) buf[0] = '\0'; return -1; }
 VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible) { (void)c; (void)bytes; (void)host_visible; return NULL; }

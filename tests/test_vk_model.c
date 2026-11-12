@@ -9,6 +9,10 @@
  *   - logits agree with transformer_forward / transformer_forward_multi_ex
  *     (relative L2 error and the same argmax);
  *   - greedy generation of 16 tokens gives the same token ids.
+ * Parts 1-6 run the f32-activation kernels (DAVROS_VK_IDOT=0). Part 7 runs
+ * Q8_0 decode on 8-bit activations (matvec_q8, forced on with
+ * DAVROS_VK_IDOT=1 so llvmpipe runs it too) and bounds how far its next-token
+ * distributions move from the CPU's f32-activation ones (KL divergence).
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -30,6 +34,18 @@ static int argmax(const float *x, int n) {
     int b = 0;
     for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i;
     return b;
+}
+
+/* KL(p || q) in nats for the softmax distributions of logits p and q. */
+static double kl_div(const float *p, const float *q, int n) {
+    double mp = p[0], mq = q[0], zp = 0, zq = 0, s = 0;
+    for (int i = 1; i < n; i++) { if (p[i] > mp) mp = p[i]; if (q[i] > mq) mq = q[i]; }
+    for (int i = 0; i < n; i++) { zp += exp(p[i] - mp); zq += exp(q[i] - mq); }
+    for (int i = 0; i < n; i++) {
+        double lp = p[i] - mp - log(zp), lq = q[i] - mq - log(zq);
+        s += exp(lp) * (lp - lq);
+    }
+    return s;
 }
 
 static double rel_l2(const float *a, const float *b, int n) {
@@ -56,6 +72,7 @@ int main(void) {
     fclose(f);
     char err[256] = "";
     const char *dv = getenv("DAVROS_VK_DEVICE");
+    setenv("DAVROS_VK_IDOT", "0", 1);
     VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
     if (!vk) { printf("  (no Vulkan device: %s) skipped\n", err); TEST_SUMMARY(); }
     printf("  device: %s\n", vk_device_name(vk));
@@ -188,6 +205,53 @@ int main(void) {
         } else {
             printf("  (GQA-grouped attention: more than 8 query heads per KV head) skipped\n");
         }
+    }
+
+    /* 7. 8-bit activations: a second context with integer dots runs the 24
+     * tokens of part 3 one row at a time. Rounding activations to 8 bits
+     * moves logits by a few percent, so the reference is the CPU's own
+     * 8-bit path (its default for Q8_0): both are scored against the CPU's
+     * f32-activation logits, and the GPU must be no further off (mean KL
+     * divergence of the next-token distributions, and argmax agreement). */
+    if (same) {
+        setenv("DAVROS_VK_IDOT", "1", 1);
+        VkCtx *vk8 = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+        VkModel *g8 = vk8 && vk_has_idot(vk8) ? vk_model_create(vk8, &M.config, &M.weights, 1, max_seq, 32, err, sizeof(err)) : NULL;
+        float *ref = (float *)malloc((size_t)24 * V * sizeof(float));
+        if (g8 && ref) {
+            M.state->current_pos = 0;
+            for (int p = 0; p < 24; p++)
+                memcpy(ref + (size_t)p * V, transformer_forward(seq[p], p, &M.config, &M.weights, M.state, &M.moe_config, tp),
+                       (size_t)V * sizeof(float));
+            double kl_cpu = 0, kl_gpu = 0;
+            int agree_cpu = 0, agree_gpu = 0;
+            tn_q8_0_f32_activations = 0;
+            M.state->current_pos = 0;
+            for (int p = 0; p < 24; p++) {
+                const float *c7 = transformer_forward(seq[p], p, &M.config, &M.weights, M.state, &M.moe_config, tp);
+                kl_cpu += kl_div(ref + (size_t)p * V, c7, V) / 24;
+                agree_cpu += argmax(c7, V) == argmax(ref + (size_t)p * V, V);
+            }
+            tn_q8_0_f32_activations = 1;
+            for (int p = 0; p < 24; p++) {
+                int slot = 0;
+                unsigned char want = 1;
+                TEST_ASSERT(vk_model_forward(g8, &seq[p], &p, &slot, &want, 1, gl) == 0, "gpu 8-bit step");
+                kl_gpu += kl_div(ref + (size_t)p * V, gl, V) / 24;
+                agree_gpu += argmax(gl, V) == argmax(ref + (size_t)p * V, V);
+            }
+            printf("  8-bit activations vs f32: GPU mean KL %.2e nats, argmax %d/24; CPU 8-bit %.2e, %d/24\n",
+                   kl_gpu, agree_gpu, kl_cpu, agree_cpu);
+            TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4, "8-bit activations: GPU within 2x the CPU 8-bit path's KL divergence");
+            /* Near-tie positions flip either way (SmolLM2-1.7B: 21/24 on an RTX, 22 on an Iris Xe, 23
+             * on the CPU); a wrong scale or layout flips most of them. */
+            TEST_ASSERT(agree_gpu >= 18, "8-bit activations: GPU argmax matches f32 at 18 of 24 positions or more");
+        } else {
+            printf("  (no integer dot products on this device) 8-bit activations skipped\n");
+        }
+        free(ref);
+        vk_model_free(g8);
+        vk_close(vk8);
     }
 
     free(gl);

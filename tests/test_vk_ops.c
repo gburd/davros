@@ -8,6 +8,9 @@
  * with sizes that leave partial tiles at every edge, plain and
  * accumulating. matmul_cm rounds its inputs to f16, so its reference rounds
  * them too; with that the kernels must agree to float accumulation error.
+ * Where the device has integer dot products (forced on with DAVROS_VK_IDOT=1
+ * so llvmpipe runs it too): quant_q8 + matvec_q8 for Q8_0 weights against a
+ * reference that quantizes the activations the same way.
  */
 #include "test_harness.h"
 #include "gpu/vk.h"
@@ -112,6 +115,50 @@ static double run(VkCtx *vk, VkPipe *pipe, int kind, int wt, int n, int d, int r
     free(w); free(x); free(o); free(o0);
     return sqrt(num / (den > 0 ? den : 1));
 }
+
+typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
+
+/* quant_q8 then matvec_q8 on Q8_0 weights; the reference quantizes x per
+ * 32-block as tn_quantize_q8_0_act does. Returns relative L2 error. */
+static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, int n, int d, int rows, int acc, uint32_t rpw) {
+    void *w = make_w(2, n, d);
+    float *x = (float *)malloc((size_t)rows * n * 4), *o = (float *)malloc((size_t)rows * d * 4);
+    float *o0 = (float *)malloc((size_t)rows * d * 4), *xr = (float *)malloc((size_t)rows * n * 4);
+    for (int i = 0; i < rows * n; i++) x[i] = frand() * (i % 7 == 0 ? 4.0f : 1.0f);
+    for (int i = 0; i < rows * d; i++) o0[i] = frand();
+    for (int b = 0; b < rows * n / 32; b++) {        /* x as the kernel sees it after quantization */
+        float amax = 0;
+        for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(x[b * 32 + i]));
+        float id = amax > 0 ? 127.0f / amax : 0.0f, sc = amax / 127.0f;
+        for (int i = 0; i < 32; i++) xr[b * 32 + i] = sc * nearbyintf(x[b * 32 + i] * id);
+    }
+    size_t xq_bytes = (size_t)rows * n + (size_t)rows * (n / 32) * 4;
+    VkBuf *bw = vk_buf_new(vk, wbytes(2, n, d), 0), *bx = vk_buf_new(vk, (size_t)rows * n * 4, 0);
+    VkBuf *bq = vk_buf_new(vk, xq_bytes, 0), *bo = vk_buf_new(vk, (size_t)rows * d * 4, 0);
+    vk_upload(vk, bw, 0, w, wbytes(2, n, d));
+    vk_upload(vk, bx, 0, x, (size_t)rows * n * 4);
+    vk_upload(vk, bo, 0, o0, (size_t)rows * d * 4);
+    PQuant pqc = { vk_buf_addr(bx), vk_buf_addr(bq), (uint32_t)n, (uint32_t)rows };
+    PMatmul p = { vk_buf_addr(bw), vk_buf_addr(bq), vk_buf_addr(bo), (uint32_t)n, (uint32_t)d,
+                  (uint32_t)rows, 2, (uint32_t)acc, 0 };
+    vk_begin(vk);
+    vk_dispatch(vk, pq, &pqc, ((uint32_t)(rows * n / 32) + 255) / 256, 1, 1);
+    vk_barrier(vk);
+    vk_dispatch(vk, pv, &p, ((uint32_t)d + rpw - 1) / rpw, 1, 1);
+    vk_submit_wait(vk);
+    vk_download(vk, bo, 0, o, (size_t)rows * d * 4);
+    double num = 0, den = 0;
+    for (int r = 0; r < rows; r++)
+        for (int j = 0; j < d; j++) {
+            double s = acc ? o0[(size_t)r * d + j] : 0;
+            for (int k = 0; k < n; k++) s += (double)xr[(size_t)r * n + k] * wval(2, w, n, d, j, k);
+            double e = o[(size_t)r * d + j] - s;
+            num += e * e; den += s * s;
+        }
+    vk_buf_free(vk, bw); vk_buf_free(vk, bx); vk_buf_free(vk, bq); vk_buf_free(vk, bo);
+    free(w); free(x); free(o); free(o0); free(xr);
+    return sqrt(num / (den > 0 ? den : 1));
+}
 #endif
 
 int main(void) {
@@ -121,10 +168,11 @@ int main(void) {
 #else
     char err[256] = "";
     const char *dv = getenv("DAVROS_VK_DEVICE");
+    setenv("DAVROS_VK_IDOT", "1", 0);   /* the integer-dot kernels wherever the device has them */
     VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
     if (!vk) { printf("  (no Vulkan device: %s) skipped\n", err); TEST_SUMMARY(); }
-    printf("  device: %s (subgroup %u, cooperative matrices %s)\n", vk_device_name(vk), vk_subgroup_size(vk),
-           vk_has_coopmat(vk) ? "yes" : "no");
+    printf("  device: %s (subgroup %u, cooperative matrices %s, integer dots %s)\n", vk_device_name(vk),
+           vk_subgroup_size(vk), vk_has_coopmat(vk) ? "yes" : "no", vk_has_idot(vk) ? "yes" : "no");
     uint32_t rpw = 8;   /* as vk_model.c */
     const uint32_t mv[2] = { 256, rpw };
     VkPipe *pv = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, sizeof(PMatmul), mv, 2);
@@ -159,6 +207,24 @@ int main(void) {
                 }
             }
         }
+    if (vk_has_idot(vk)) {
+        const uint32_t loc[1] = { 256 };
+        VkPipe *pq = vk_pipe_new(vk, VKS_QUANT_Q8, VKS_QUANT_Q8_LEN, sizeof(PQuant), loc, 1);
+        VkPipe *pv8 = vk_pipe_new(vk, VKS_MATVEC_Q8, VKS_MATVEC_Q8_LEN, sizeof(PMatmul), mv, 2);
+        TEST_ASSERT(pq && pv8, "integer-dot pipelines");
+        static const int q8s[][3] = { { 96, 70, 1 }, { 64, 200, 5 }, { 160, 33, 8 }, { 128, 130, 11 }, { 2048, 64, 3 } };
+        for (size_t s = 0; pq && pv8 && s < sizeof(q8s) / sizeof(q8s[0]); s++)
+            for (int acc = 0; acc < 2; acc++) {
+                char what[96];
+                double e = run_q8(vk, pq, pv8, q8s[s][0], q8s[s][1], q8s[s][2], acc, rpw);
+                snprintf(what, sizeof(what), "matvec_q8 n=%d d=%d rows=%d%s: rel L2 %.1e", q8s[s][0], q8s[s][1],
+                         q8s[s][2], acc ? " acc" : "", e);
+                TEST_ASSERT(e < 1e-4, what);
+            }
+        vk_pipe_free(vk, pq); vk_pipe_free(vk, pv8);
+    } else {
+        printf("  (no integer dot products on this device) matvec_q8 skipped\n");
+    }
     vk_pipe_free(vk, pv); vk_pipe_free(vk, pm); vk_pipe_free(vk, pc); vk_pipe_free(vk, ps);
     vk_close(vk);
     TEST_SUMMARY();
