@@ -75,6 +75,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- With `--device vulkan`, a scheduler crash right after a GPU step was submitted could leave that step running unowned; the restarted scheduler then reused the GPU's command buffer too early and the next requests failed. The restarted scheduler now waits for the step to finish first.
+
 - `--device vulkan` gave wrong output on Intel GPUs with Mesa (seen on a UHD 630): the decode matmul summed with subgroup operations, assuming each subgroup is a run of consecutive threads inside one weight row, which Vulkan does not promise. It now sums through shared memory.
 - `davros --version` named whichever commit last rebuilt `main.c`; it now names the commit that was built.
 

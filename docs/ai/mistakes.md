@@ -5,6 +5,22 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-12.
 
+### 2026-11-12 — A GPU step nobody owned across an engine restart
+- With the pipelined fence path, the device job submits step N+1 and leaves its fence fd in a
+  static (`g_core_submit`) for the engine to take on the DONE. The engine took it after the
+  `davros.engine.device_done` injection point, so a crash there (the e2e fault) left the step
+  running on the GPU with no owner: recovery saw no pending fence, called `batch_core_reset`,
+  and the next request's `vkBeginCommandBuffer` met a command buffer still pending ("batched
+  forward failed", an empty 200, then a 400). About 1 run in 4 on the RTX 3070 Ti; never on
+  llvmpipe, which finishes each step before the export.
+- Fix: `adopt_submitted_step` moves the fd into `Engine` state (which survives restarts) as
+  the first thing on the DONE, and a restarted engine adopts a step its predecessor left;
+  recovery then waits for that fence before resetting the core. 10/10 passes after.
+- Prevention: when ownership of a device resource passes between the device thread and a
+  proc, the hand-over must be the first thing the proc does, before any point it can die
+  (injection points, sends, allocations); and run the restart e2e on a real GPU, not only on
+  a software rasterizer that completes synchronously.
+
 ### 2026-11-12 — clang test linking only worked with nix's clang
 - `make test CC=clang` passed on werk, where clang came from `nix shell nixpkgs#clang`, and
   failed to link 16 test binaries on the Ubuntu 24.04 EC2 dev host (clang 18): the tests are

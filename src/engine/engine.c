@@ -439,6 +439,27 @@ static int send_fence(Engine *e) {
     return 0;
 }
 
+/* The device job left a submitted step in g_core_submit (fd, in_flight).
+ * Take it into Engine state, which survives a restart. Called first thing
+ * on the job's DONE, and by a restarted engine for a DONE its predecessor
+ * died before handling: until then nobody owns the fence and the GPU may
+ * still be running the step (2026-11-12, e2e_engine_restart on the RTX
+ * 3070 Ti: recovery reset the core under a running step and the next
+ * vkBeginCommandBuffer met a pending command buffer). Returns 1 if a step
+ * was adopted. */
+static int adopt_submitted_step(Engine *e) {
+    if (!g_core_submit.in_flight) return 0;
+    CRIT_BEGIN();
+    e->fence_pending = 1;
+    e->fence_sent = 0;
+    e->fence_fd = g_core_submit.fd;
+    e->step_rows = batch_core_last_rows(e->sh->core);
+    g_core_submit.fd = -1;
+    g_core_submit.in_flight = 0;
+    CRIT_END();
+    return 1;
+}
+
 static void close_fence(Engine *e) {
     if (e->fence_pending && e->fence_fd >= 0) close(e->fence_fd);
     e->fence_pending = 0;
@@ -554,7 +575,7 @@ static void on_fence_done(Engine *e, int rc);
 static void on_device_done(Engine *e) {
     int64_t since = e->device_since;
     int pipelined = !e->running_exclusive && fence_path(e->sh);
-    int in_flight = pipelined && g_core_submit.in_flight;
+    int in_flight = pipelined && adopt_submitted_step(e);
     if (g_ft.on < 0) { const char *v = getenv("DAVROS_FENCE_TRACE"); g_ft.on = v && v[0] == '1'; }
     if (g_ft.on > 0 && pipelined && g_ft.t_next_sub) {
         g_ft.t_engine_got_done = xtc_clock_mono();
@@ -568,9 +589,6 @@ static void on_device_done(Engine *e) {
     XTC_INJECTION_POINT("davros.engine.device_done");   /* tests: fault here */
     if (e->recovering) {
         if (in_flight) {            /* a step went out after all: wait it out, then recover */
-            g_core_submit.in_flight = 0;
-            e->fence_pending = 1;
-            e->fence_fd = g_core_submit.fd;
             (void)xtc_accel_wait_fence(e->fence_fd, -1);
             close_fence(e);
             e->device_busy = 0;
@@ -603,13 +621,9 @@ static void on_device_done(Engine *e) {
         }
     }
     if (in_flight) {
-        /* The next step is on the GPU: hand its fence to the waiter. The
-         * device stays busy until on_fence_done submits the next job. */
-        g_core_submit.in_flight = 0;
-        e->fence_pending = 1;
-        e->fence_fd = g_core_submit.fd;
-        e->step_rows = batch_core_last_rows(e->sh->core);
-        g_core_submit.fd = -1;
+        /* The next step is on the GPU (adopted above): hand its fence to the
+         * waiter. The device stays busy until on_fence_done submits the next
+         * job. */
         int sent = send_fence(e);
         /* tests: fault here, with the GPU step in flight and the fence held */
         XTC_INJECTION_POINT("davros.engine.fence_sent");
@@ -917,6 +931,10 @@ static void begin_recovery(Engine *e) {
      * Not sent yet: send it now. A next job that was due is moot:
      * finish_recovery drops the rows. */
     e->next_due = 0;
+    /* The predecessor died between the device job's DONE and adopting the
+     * step it submitted: adopt it here (the device thread is done with the
+     * job, so g_core_submit is stable). */
+    if (dev_idle(sh)) (void)adopt_submitted_step(e);
     if (e->fence_pending) {
         uint64_t ref;
         if (!xtc_pid_is_none(e->waiter)) (void)xtc_monitor(e->waiter, &ref);
