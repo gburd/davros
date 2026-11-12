@@ -2,6 +2,7 @@
  * runtime/xtc_rt.c — see runtime/xtc_rt.h.
  */
 #include "runtime/xtc_rt.h"
+#include "runtime/rt_stats.h"
 
 #include <xtc.h>
 #include <xtc_async.h>
@@ -26,12 +27,15 @@ int davros_rt_init(void) {
      * DAVROS_STACK_RECLAIM=0 turns it off (for measurements). */
     const char *sr = getenv("DAVROS_STACK_RECLAIM");
     if (!(sr && sr[0] == '0') && (rc = xtc_stack_reclaim_enable(0)) != XTC_OK) return rc;
+    rc = davros_stats_init();
+    if (rc != XTC_OK) return rc;
     g_rt_ready = 1;
     return 0;
 }
 
 void davros_rt_shutdown(void) {
     xtc_blocking_shutdown();
+    davros_stats_fini();   /* after the pool threads, the last recorders, are joined */
     g_rt_ready = 0;
 }
 

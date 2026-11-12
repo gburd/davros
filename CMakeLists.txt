@@ -261,6 +261,7 @@ set(THREADING_SOURCES
     src/threading/thread_pool.c
     src/threading/cache_probe.c
     src/runtime/xtc_rt.c
+    src/runtime/rt_stats.c
 )
 
 set(TOKENIZER_SOURCES

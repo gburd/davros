@@ -10,18 +10,21 @@
 
 #include "core/hist.h"
 
-#include <stdatomic.h>
 #include <stddef.h>
 #include <time.h>
+#include <xtc_stats.h>
 
+/* Counters and the connection gauge are libxtc xtc_counter / xtc_gauge
+ * (per-CPU sharded adds; summed when /metrics reads them), 2026-11-12. A
+ * NULL handle (allocation failed) counts nothing and reads 0. */
 typedef struct {
-    atomic_llong requests_total;
-    atomic_llong requests_2xx;
-    atomic_llong requests_4xx;
-    atomic_llong requests_5xx;
-    atomic_llong tokens_generated_total;
-    atomic_int   active_connections;
-    atomic_llong generations_cancelled_total;
+    xtc_counter_t *requests_total;
+    xtc_counter_t *requests_2xx;
+    xtc_counter_t *requests_4xx;
+    xtc_counter_t *requests_5xx;
+    xtc_counter_t *tokens_generated_total;
+    xtc_gauge_t   *active_connections;
+    xtc_counter_t *generations_cancelled_total;
     time_t       start_time;
     /* 2026-11-10 serving metrics (ROADMAP Stage 2.4), vLLM's meanings:
      * recorded by the request proc for every generation that ran. */
@@ -32,11 +35,11 @@ typedef struct {
     Hist         tpot;              /* (e2e - ttft) / (tokens - 1), per request */
     Hist         prompt_tokens;     /* prompt length per request */
     Hist         generation_tokens; /* completion length per request */
-    atomic_llong prompt_tokens_total;
-    atomic_llong prefix_cache_queries_total;   /* prompt tokens of cache-eligible requests */
-    atomic_llong prefix_cache_hits_total;      /* of those, read from the cache */
-    atomic_llong rejections_429;
-    atomic_llong rejections_503;
+    xtc_counter_t *prompt_tokens_total;
+    xtc_counter_t *prefix_cache_queries_total;   /* prompt tokens of cache-eligible requests */
+    xtc_counter_t *prefix_cache_hits_total;      /* of those, read from the cache */
+    xtc_counter_t *rejections_429;
+    xtc_counter_t *rejections_503;
 } MetricsState;
 
 /* One finished generation, as the request proc saw it (seconds, tokens). */
@@ -46,6 +49,7 @@ typedef struct {
 } MetricsRequest;
 
 void metrics_init(MetricsState *m);
+void metrics_fini(MetricsState *m);   /* frees the libxtc counters */
 void metrics_record_request(MetricsState *m, int status_code);
 void metrics_add_tokens(MetricsState *m, long long n);
 void metrics_connection_opened(MetricsState *m);

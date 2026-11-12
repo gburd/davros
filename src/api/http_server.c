@@ -69,6 +69,7 @@
 #include "api/cors.h"
 #include "api/auth.h"
 #include "api/metrics.h"
+#include "runtime/rt_stats.h"
 #include "api/openapi.h"
 #include "api/static_assets.h"
 #include "api/data_url.h"
@@ -338,7 +339,7 @@ static int pool_update(void *arg) {
  * loaded. */
 static int run_on_pool(int (*fn)(void *), void *arg) {
     int r = 0;
-    return xtc_blocking_run(fn, arg, &r) == XTC_OK ? 0 : -1;
+    return davros_blocking_run(fn, arg, &r) == XTC_OK ? 0 : -1;   /* records the queue wait */
 }
 
 static int pool_busy(Conn *c, const char *extra_headers) {
@@ -554,6 +555,8 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             fd_high > 0 ? fd_high - 1 : 0, (long long)xtc_res_rejects(&ctx->net_res, XTC_RES_FDS),
             (long long)xtc_res_used(&ctx->req_mem, XTC_RES_MEM_BYTES),
             (long long)xtc_res_high(&ctx->req_mem, XTC_RES_MEM_BYTES));
+    len = strlen(buf);
+    (void)davros_stats_render(buf, METRICS_CAP, &len);   /* libxtc xtc_hist quantiles */
     send_response_ex(c, 200, "text/plain; version=0.0.4", buf, 0, extra_headers);
     c->out = NULL;
     free(buf);
@@ -569,6 +572,11 @@ static int pool_debug_capture(void *arg) {
     return 0;
 }
 
+static int pool_debug_runtime(void *arg) {
+    *(char **)arg = debug_runtime_json();   /* reads /proc and /sys */
+    return 0;
+}
+
 static int handle_debug(Conn *c, ApiContext *ctx, const char *what, const char *extra_headers) {
     if (!ctx->server_config.debug_endpoints) {
         send_error_ex(c, 404, "Debug endpoints disabled (start with --debug-endpoints)", extra_headers);
@@ -577,9 +585,15 @@ static int handle_debug(Conn *c, ApiContext *ctx, const char *what, const char *
     if (strcmp(what, "procs") == 0) { send_json_heap(c, 200, debug_procs_json(ctx), extra_headers); return 200; }
     if (strcmp(what, "loops") == 0) { send_json_heap(c, 200, debug_loops_json(ctx), extra_headers); return 200; }
     if (strcmp(what, "trace") == 0) { send_json_heap(c, 200, debug_trace_json(ctx), extra_headers); return 200; }
+    if (strcmp(what, "runtime") == 0) {
+        char *json = NULL;
+        if (run_on_pool(pool_debug_runtime, &json) != 0) return pool_busy(c, extra_headers);
+        send_json_heap(c, 200, json, extra_headers);
+        return 200;
+    }
     int dial9 = strcmp(what, "tail") == 0;
     if (!dial9 && strcmp(what, "dump") != 0) {
-        send_error_ex(c, 404, "Not found (procs, loops, trace, tail, dump)", extra_headers);
+        send_error_ex(c, 404, "Not found (procs, loops, trace, runtime, tail, dump)", extra_headers);
         return 404;
     }
     DebugCapture d = { dial9, NULL, 0, -1 };
@@ -2274,4 +2288,5 @@ void api_server_stop(ApiContext *ctx) {
         ctx->prompt_store_ready = 0;
     }
     server_config_free(&ctx->server_config);
+    metrics_fini(&ctx->metrics);
 }

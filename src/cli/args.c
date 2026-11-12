@@ -120,7 +120,8 @@ void print_usage(const char *prog_name) {
     printf("  --api-key <key>     Require 'Authorization: Bearer <key>' on API requests\n");
     printf("                      (off by default — loopback experimentation is open).\n");
     printf("  --metrics           Enable GET /metrics (Prometheus text exposition).\n");
-    printf("  --debug-endpoints   Enable GET /debug/procs, /debug/loops, /debug/tail (a dial9\n");
+    printf("  --debug-endpoints   Enable GET /debug/procs, /debug/loops, /debug/trace,\n");
+    printf("                      /debug/runtime (host tuning advice), /debug/tail (a dial9\n");
     printf("                      trace of the scheduler) and /debug/dump: the server's\n");
     printf("                      libxtc runtime state. Off by default; behind --api-key.\n");
     printf("  --web-ui <mode>     Web chat UI: auto (default, on with --server), on, off.\n");

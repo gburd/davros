@@ -10,10 +10,13 @@
 #include <xtc_exec.h>
 #include <xtc_inspect.h>
 #include <xtc_io.h>
+#include <xtc_log.h>
 #include <xtc_runtime.h>
+#include <xtc_stats.h>
 #include <xtc_tail.h>
 #include <xtc_trace.h>
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -231,6 +234,73 @@ char *debug_trace_json(const ApiContext *ctx) {
     jb_raw(&jb, "],"); jb_key(&jb, "note");
     jb_str(&jb, "HLC order. Sends from the device worker thread carry no sender (peer null, "
                 "role thread): libxtc gives non-proc threads no trace identity yet");
+    jb_raw(&jb, "}");
+    return jb_finish(&jb);
+}
+
+/* /debug/runtime. xtc_tuning_check() returns nothing: each finding is one
+ * XTC_LOG_INFO line to the process-wide default xtc_log (davros sets none,
+ * so libxtc's lines are normally dropped). The capture points the default at
+ * a logger whose sink collects the lines, runs the check, puts the previous
+ * default back and drains (/tmp/libxtc-reports/14). The logger is created
+ * once and never freed: a thread that loaded the default pointer during the
+ * window may still be writing to it after the swap back. Lines such a thread
+ * logs land here and are dropped by the "[tuning]" filter. */
+static pthread_mutex_t g_tuning_mu = PTHREAD_MUTEX_INITIALIZER;
+static xtc_log_t *g_tuning_log;
+
+typedef struct { JsonBuf *jb; int n; } TuningOut;
+static TuningOut *g_tuning_out;   /* under g_tuning_mu */
+
+static int tuning_sink(void *user, xtc_log_level_t lvl, const char *buf, size_t len) {
+    (void)user;
+    (void)lvl;
+    TuningOut *t = g_tuning_out;
+    char line[1024];
+    snprintf(line, sizeof(line), "%.*s", (int)len, buf);
+    char *msg = strstr(line, "[tuning] ");
+    if (!t || !msg) return 0;
+    msg += 9;
+    msg[strcspn(msg, "\n")] = '\0';
+    if (t->n++) jb_raw(t->jb, ",");
+    jb_str(t->jb, msg);
+    return 0;
+}
+
+char *debug_runtime_json(void) {
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"tuning\":[");
+    TuningOut t = { &jb, 0 };
+    int captured = 0;
+    pthread_mutex_lock(&g_tuning_mu);
+    if (!g_tuning_log) {
+        xtc_log_opts_t lo = XTC_LOG_OPTS_DEFAULT;
+        lo.ring_size = 64;
+        lo.record_max = 512;   /* the longest finding is about 240 bytes */
+        lo.sink = tuning_sink;
+        (void)xtc_log_create(&lo, &g_tuning_log);
+    }
+    if (g_tuning_log) {
+        g_tuning_out = NULL;
+        (void)xtc_log_drain(g_tuning_log);   /* strays from an earlier window */
+        g_tuning_out = &t;
+        xtc_log_t *prev = xtc_log_default();   /* xtc_log_set_default returns XTC_OK, not the old one */
+        (void)xtc_log_set_default(g_tuning_log);
+        xtc_tuning_check();
+        (void)xtc_log_set_default(prev);
+        (void)xtc_log_drain(g_tuning_log);
+        g_tuning_out = NULL;
+        captured = 1;
+    }
+    pthread_mutex_unlock(&g_tuning_mu);
+    jb_raw(&jb, "],"); jb_key(&jb, "count"); jb_int(&jb, t.n);
+    jb_raw(&jb, ","); jb_key(&jb, "checked"); jb_bool(&jb, captured);
+    jb_raw(&jb, ","); jb_key(&jb, "source");
+    jb_str(&jb, "libxtc xtc_tuning_check(): read-only host probes (CPU governor, intel_pstate, "
+                "transparent hugepages, vm.swappiness, sched autogroup, io_uring under seccomp); "
+                "an empty list means the host is tuned or the probes do not apply");
+    jb_raw(&jb, ","); jb_key(&jb, "libxtc"); jb_str(&jb, xtc_version_string());
     jb_raw(&jb, "}");
     return jb_finish(&jb);
 }

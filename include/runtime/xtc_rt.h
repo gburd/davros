@@ -6,8 +6,9 @@
  * docs/design/libxtc-architecture.md P0).
  *
  * Call davros_rt_init() once, before the first xtc_app/xtc_loop is created.
- * It sets the fiber stack size, leaves the blocking pool to size itself, and
- * turns on stack reclamation for parked fibers (2026-11-12). Model compute,
+ * It sets the fiber stack size, leaves the blocking pool to size itself,
+ * turns on stack reclamation for parked fibers (2026-11-12), and creates the
+ * xtc_stats histograms of runtime/rt_stats.h. Model compute,
  * tokenization and template rendering never run on a fiber (they use device
  * threads or the blocking pool), so 256 KiB covers the HTTP and engine procs
  * with room to spare: one generation's peak was measured at 31 KB release,

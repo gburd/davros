@@ -11,6 +11,7 @@
  * completion) orders the two sides.
  */
 #include "engine/engine.h"
+#include "runtime/rt_stats.h"
 
 #include <xtc_accel.h>
 #include <xtc_app.h>
@@ -608,6 +609,7 @@ static void on_device_done(Engine *e) {
          * submit; the GPU time lands in on_fence_done's observation. */
         if (since && !pipelined) {
             hist_observe(&e->sh->step_seconds, (double)(xtc_clock_mono() - since) / 1e9);
+            xtc_hist_record(davros_stats.step, xtc_clock_mono() - since);
             int rows = batch_core_last_rows(e->sh->core);
             if (rows > 0) hist_observe(&e->sh->step_rows, rows);
         }
@@ -664,6 +666,7 @@ static void on_fence_done(Engine *e, int rc) {
     /* A step = its device job (collect of the previous + submit) and the GPU time. */
     if (e->device_since) {
         hist_observe(&e->sh->step_seconds, (double)(now - e->device_since) / 1e9);
+        xtc_hist_record(davros_stats.step, now - e->device_since);
         if (e->step_rows > 0) hist_observe(&e->sh->step_rows, e->step_rows);
     }
     submit_next(e);

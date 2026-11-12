@@ -2,6 +2,7 @@
  * engine/device_worker.c — see engine/device_worker.h.
  */
 #include "engine/device_worker.h"
+#include "runtime/rt_stats.h"
 
 #include <xtc_inject.h>
 
@@ -22,6 +23,7 @@ struct DeviceWorker {
     void           *arg;
     xtc_atomic_pid_t owner;    /* gets DeviceDone; set_owner may move it mid-job */
     uint64_t        tag;
+    int64_t         t_submit;  /* xtc_clock_mono at submit: davros_device_handoff_seconds */
     int             busy;      /* a job is queued or running */
     int             stopping;
 };
@@ -40,8 +42,10 @@ static void *device_main(void *arg) {
         void (*fn)(void *) = dw->fn;
         void *a = dw->arg;
         DeviceDone done = { DEVICE_MSG_DONE, dw->tag };
+        int64_t t_submit = dw->t_submit;
         dw->fn = NULL;
         pthread_mutex_unlock(&dw->mu);
+        xtc_hist_record(davros_stats.handoff, xtc_clock_mono() - t_submit);
 
         /* tests and fault injection: a step about to run on the device */
         XTC_INJECTION_POINT("davros.device.before_run");
@@ -103,6 +107,7 @@ int device_worker_submit(DeviceWorker *dw, void (*fn)(void *), void *arg,
         dw->arg = arg;
         xtc_atomic_pid_store(&dw->owner, reply_to);
         dw->tag = tag;
+        dw->t_submit = xtc_clock_mono();
         dw->busy = 1;
         pthread_cond_broadcast(&dw->cv);
     }

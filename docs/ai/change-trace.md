@@ -4,6 +4,34 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — libxtc `xtc_stats` in `/metrics`; `/debug/runtime`
+- New `runtime/rt_stats` (`include/runtime/rt_stats.h`): three per-CPU `xtc_hist` created by
+  `davros_rt_init` and freed by `davros_rt_shutdown` after the pool threads are joined:
+  `davros_device_step_seconds` (engine submit to step completion; recorded in `engine.c` next
+  to the existing `hist_observe(step_seconds)`, both the synchronous and the fence path),
+  `davros_device_handoff_seconds` (`device_worker_submit` stamps `t_submit`; the device thread
+  records when it picks the job up) and `davros_blocking_pool_wait_seconds`
+  (`davros_blocking_run` wraps fn and records the time to a pool thread starting it;
+  `http_server.c` `run_on_pool` uses it). `davros_stats_render` walks `xtc_metrics_iterate`
+  and prints, per `davros_` hist, gauges `_p50`/`_p99`/`_max` (seconds) and a
+  `_samples_total` counter; not histogram families (report 04).
+- `MetricsState` counters are `xtc_counter_t *`, the connection count an `xtc_gauge_t *`,
+  registered under their Prometheus names; output text unchanged. `metrics_fini` (called from
+  `api_server_stop`) unregisters them. The vLLM histograms stay `core/hist`.
+- `GET /debug/runtime` (`debug_runtime_json`, on the blocking pool): `xtc_tuning_check`'s
+  findings, captured by swapping a collecting `xtc_log` in as the process default for the
+  call (no result API: `/tmp/libxtc-reports/14`).
+- Measured on EC2 c7i.8xlarge, SmolLM2-135M Q8_0, `--parallel 16 --threads 8`, base
+  `0fa63f9` vs this: `/metrics` scrape on an idle server, 200 scrapes x 3 interleaved rounds,
+  0.150 -> 0.248 ms mean (page 14.9 -> 17.7 KB). The extra 0.1 ms is `davros_stats_render`
+  itself, timed alone at 104.6 us per call: per histogram, `xtc_hist_quantile` (x2) and
+  `xtc_hist_count` each sum 640 buckets over 32 per-CPU shards (each quantile counts first,
+  then walks), about 120 k relaxed loads. Kept: a scrape runs every 10-60 s. A libxtc
+  `xtc_hist_snapshot` (merge the shards once, then answer several quantiles) would cut it to
+  one pass; folded into the ask of report 04. c16 serving (load2.py,
+  192 requests x 64 tokens, 6 interleaved rounds): 897.4 (844.9-918.5) vs 907.3
+  (884.2-922.5) tok/s, no difference.
+
 ### 2026-11-12 — Vulkan: Q8_0 decode on integer dot products (8-bit activations)
 - `quant_q8.comp` rounds activation rows to 32-element int8 blocks (d = amax / 127,
   round-to-even, as `tn_quantize_q8_0_act`); `matvec_q8.comp` sums each block as eight packed

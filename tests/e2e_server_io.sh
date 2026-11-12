@@ -137,6 +137,13 @@ curl -s "http://127.0.0.1:$PORT/debug/dump" | grep -q '=== end dump ===' \
 curl -s "http://127.0.0.1:$PORT/debug/trace" | python3 -c \
     'import json,sys; e=json.load(sys.stdin)["events"]; sys.exit(0 if any(x["kind"]=="recv" and x.get("cause") for x in e) and any(x["self_role"]=="engine" for x in e) else 1)' \
     && pass "/debug/trace: causal send/recv chain through the engine" || fail "/debug/trace"
+curl -s "http://127.0.0.1:$PORT/debug/runtime" | python3 -c \
+    'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["checked"] and isinstance(d["tuning"], list) and d["count"] == len(d["tuning"]) else 1)' \
+    && pass "/debug/runtime: libxtc host-tuning findings" || fail "/debug/runtime"
+curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/m.txt"
+grep -q '^davros_device_step_seconds_p99 [0-9]' "$TMP/m.txt" && grep -q '^davros_device_handoff_seconds_samples_total [1-9]' "$TMP/m.txt" \
+    && grep -q '^davros_blocking_pool_wait_seconds_p50 ' "$TMP/m.txt" && ! grep -q '_seconds_p50 histogram' "$TMP/m.txt" \
+    && pass "/metrics: libxtc xtc_hist step, hand-off and pool-wait quantiles" || fail "/metrics libxtc stats: $(grep -c davros_device "$TMP/m.txt")"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 start_server || exit 1
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/debug/procs")" = "404" ] \

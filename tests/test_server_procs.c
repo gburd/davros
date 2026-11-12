@@ -236,7 +236,7 @@ static void segv_after_done_queued(const char *name, void *user) {
     raise(SIGSEGV);
 }
 
-static int connections(void) { return atomic_load(&CTX.metrics.active_connections); }
+static int connections(void) { return (int)xtc_gauge_read(CTX.metrics.active_connections); }
 
 /* Request-buffer bytes in the request procs' memory contexts (xtc_mctx,
  * metered by xtc_res_attach_mctx). */

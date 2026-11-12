@@ -7,15 +7,20 @@
 #include <stdio.h>
 #include <string.h>
 
+/* xtc_counter_read sums the shards as uint64; the counters only grow. */
+static long long rd(const xtc_counter_t *c) { return (long long)xtc_counter_read(c); }
+
 void metrics_init(MetricsState *m) {
     if (!m) return;
-    atomic_init(&m->requests_total, 0);
-    atomic_init(&m->requests_2xx, 0);
-    atomic_init(&m->requests_4xx, 0);
-    atomic_init(&m->requests_5xx, 0);
-    atomic_init(&m->tokens_generated_total, 0);
-    atomic_init(&m->active_connections, 0);
-    atomic_init(&m->generations_cancelled_total, 0);
+    memset(m, 0, sizeof(*m));
+    /* Registered in libxtc's metric registry under their Prometheus names. */
+    (void)xtc_counter_create("davros_requests_total", &m->requests_total);
+    (void)xtc_counter_create("davros_requests_2xx", &m->requests_2xx);
+    (void)xtc_counter_create("davros_requests_4xx", &m->requests_4xx);
+    (void)xtc_counter_create("davros_requests_5xx", &m->requests_5xx);
+    (void)xtc_counter_create("davros_tokens_generated_total", &m->tokens_generated_total);
+    (void)xtc_gauge_create("davros_active_connections", &m->active_connections);
+    (void)xtc_counter_create("davros_generations_cancelled_total", &m->generations_cancelled_total);
     m->start_time = time(NULL);
     hist_init(&m->ttft, HIST_BOUNDS_TTFT, HIST_N_TTFT);
     hist_init(&m->itl, HIST_BOUNDS_ITL, HIST_N_ITL);
@@ -24,39 +29,54 @@ void metrics_init(MetricsState *m) {
     hist_init(&m->tpot, HIST_BOUNDS_ITL, HIST_N_ITL);
     hist_init(&m->prompt_tokens, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
     hist_init(&m->generation_tokens, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
-    atomic_init(&m->prompt_tokens_total, 0);
-    atomic_init(&m->prefix_cache_queries_total, 0);
-    atomic_init(&m->prefix_cache_hits_total, 0);
-    atomic_init(&m->rejections_429, 0);
-    atomic_init(&m->rejections_503, 0);
+    (void)xtc_counter_create("davros_prompt_tokens_total", &m->prompt_tokens_total);
+    (void)xtc_counter_create("davros_prefix_cache_queries_total", &m->prefix_cache_queries_total);
+    (void)xtc_counter_create("davros_prefix_cache_hits_total", &m->prefix_cache_hits_total);
+    (void)xtc_counter_create("davros_admission_rejections_429", &m->rejections_429);
+    (void)xtc_counter_create("davros_admission_rejections_503", &m->rejections_503);
+}
+
+void metrics_fini(MetricsState *m) {
+    if (!m) return;
+    xtc_counter_t *cs[] = { m->requests_total, m->requests_2xx, m->requests_4xx, m->requests_5xx,
+                            m->tokens_generated_total, m->generations_cancelled_total,
+                            m->prompt_tokens_total, m->prefix_cache_queries_total,
+                            m->prefix_cache_hits_total, m->rejections_429, m->rejections_503 };
+    for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) xtc_counter_destroy(cs[i]);
+    xtc_gauge_destroy(m->active_connections);
+    m->requests_total = m->requests_2xx = m->requests_4xx = m->requests_5xx = NULL;
+    m->tokens_generated_total = m->generations_cancelled_total = m->prompt_tokens_total = NULL;
+    m->prefix_cache_queries_total = m->prefix_cache_hits_total = NULL;
+    m->rejections_429 = m->rejections_503 = NULL;
+    m->active_connections = NULL;
 }
 
 void metrics_record_request(MetricsState *m, int status_code) {
     if (!m) return;
-    atomic_fetch_add(&m->requests_total, 1);
-    if (status_code >= 200 && status_code < 300) atomic_fetch_add(&m->requests_2xx, 1);
-    else if (status_code >= 400 && status_code < 500) atomic_fetch_add(&m->requests_4xx, 1);
-    else if (status_code >= 500) atomic_fetch_add(&m->requests_5xx, 1);
+    xtc_counter_inc(m->requests_total);
+    if (status_code >= 200 && status_code < 300) xtc_counter_inc(m->requests_2xx);
+    else if (status_code >= 400 && status_code < 500) xtc_counter_inc(m->requests_4xx);
+    else if (status_code >= 500) xtc_counter_inc(m->requests_5xx);
 }
 
 void metrics_add_tokens(MetricsState *m, long long n) {
     if (!m) return;
-    atomic_fetch_add(&m->tokens_generated_total, n);
+    xtc_counter_add(m->tokens_generated_total, n);
 }
 
 void metrics_connection_opened(MetricsState *m) {
     if (!m) return;
-    atomic_fetch_add(&m->active_connections, 1);
+    xtc_gauge_add(m->active_connections, 1);
 }
 
 void metrics_connection_closed(MetricsState *m) {
     if (!m) return;
-    atomic_fetch_sub(&m->active_connections, 1);
+    xtc_gauge_add(m->active_connections, -1);
 }
 
 void metrics_record_cancel(MetricsState *m) {
     if (!m) return;
-    atomic_fetch_add(&m->generations_cancelled_total, 1);
+    xtc_counter_inc(m->generations_cancelled_total);
 }
 
 void metrics_record_generation(MetricsState *m, const MetricsRequest *r) {
@@ -67,10 +87,10 @@ void metrics_record_generation(MetricsState *m, const MetricsRequest *r) {
     if (r->completion_tokens > 1) hist_observe(&m->tpot, (r->e2e - r->ttft) / (r->completion_tokens - 1));
     hist_observe(&m->prompt_tokens, r->prompt_tokens);
     hist_observe(&m->generation_tokens, r->completion_tokens);
-    atomic_fetch_add(&m->prompt_tokens_total, r->prompt_tokens);
+    xtc_counter_add(m->prompt_tokens_total, r->prompt_tokens);
     if (r->cache_eligible) {
-        atomic_fetch_add(&m->prefix_cache_queries_total, r->prompt_tokens);
-        atomic_fetch_add(&m->prefix_cache_hits_total, r->cached_tokens);
+        xtc_counter_add(m->prefix_cache_queries_total, r->prompt_tokens);
+        xtc_counter_add(m->prefix_cache_hits_total, r->cached_tokens);
     }
 }
 
@@ -80,8 +100,8 @@ void metrics_record_itl(MetricsState *m, double seconds) {
 
 void metrics_record_rejection(MetricsState *m, int status) {
     if (!m) return;
-    if (status == 429) atomic_fetch_add(&m->rejections_429, 1);
-    else if (status == 503) atomic_fetch_add(&m->rejections_503, 1);
+    if (status == 429) xtc_counter_inc(m->rejections_429);
+    else if (status == 503) xtc_counter_inc(m->rejections_503);
 }
 
 int metrics_render_serving(const MetricsState *m, char *buf, size_t cap, size_t *len) {
@@ -116,11 +136,8 @@ int metrics_render_serving(const MetricsState *m, char *buf, size_t cap, size_t 
         "# TYPE davros_admission_rejections_total counter\n"
         "davros_admission_rejections_total{code=\"429\"} %lld\n"
         "davros_admission_rejections_total{code=\"503\"} %lld\n",
-        (long long)atomic_load(&m->prompt_tokens_total),
-        (long long)atomic_load(&m->prefix_cache_queries_total),
-        (long long)atomic_load(&m->prefix_cache_hits_total),
-        (long long)atomic_load(&m->rejections_429),
-        (long long)atomic_load(&m->rejections_503));
+        rd(m->prompt_tokens_total), rd(m->prefix_cache_queries_total),
+        rd(m->prefix_cache_hits_total), rd(m->rejections_429), rd(m->rejections_503));
     if (n < 0 || (size_t)n >= cap - *len) { buf[*len] = '\0'; *len = cap; return -1; }
     *len += (size_t)n;
     return rc ? -1 : 0;
@@ -151,12 +168,9 @@ size_t metrics_render(const MetricsState *m, char *buf, size_t cap) {
         "# TYPE davros_generations_cancelled_total counter\n"
         "davros_generations_cancelled_total %lld\n",
         uptime,
-        (long long)atomic_load(&m->requests_2xx),
-        (long long)atomic_load(&m->requests_4xx),
-        (long long)atomic_load(&m->requests_5xx),
-        (long long)atomic_load(&m->tokens_generated_total),
-        atomic_load(&m->active_connections),
-        (long long)atomic_load(&m->generations_cancelled_total));
+        rd(m->requests_2xx), rd(m->requests_4xx), rd(m->requests_5xx),
+        rd(m->tokens_generated_total), (int)xtc_gauge_read(m->active_connections),
+        rd(m->generations_cancelled_total));
     if (n < 0) { buf[0] = '\0'; return 0; }
     if ((size_t)n >= cap) return cap - 1; /* truncated but still NUL-terminated by snprintf */
     return (size_t)n;

@@ -15,11 +15,24 @@
 
 static int g_failures = 0;
 
+/* Metrics states the tests made; freed at the end (metrics_fini). */
+static MetricsState g_ms[8];
+static int g_n_ms;
+
+static MetricsState *new_metrics(void) {
+    MetricsState *m = &g_ms[g_n_ms++];
+    metrics_init(m);
+    return m;
+}
+
+static void fini_all(void) {
+    for (int i = 0; i < g_n_ms; i++) metrics_fini(&g_ms[i]);
+}
+
 static void test_render_shape(void) {
-    MetricsState m;
-    metrics_init(&m);
+    MetricsState *m = new_metrics();
     char buf[2048];
-    size_t n = metrics_render(&m, buf, sizeof(buf));
+    size_t n = metrics_render(m, buf, sizeof(buf));
     if (n == 0) { FAIL("render_shape", "expected non-empty output"); return; }
     if (!strstr(buf, "# HELP")) { FAIL("render_shape", "missing HELP line"); return; }
     if (!strstr(buf, "# TYPE")) { FAIL("render_shape", "missing TYPE line"); return; }
@@ -28,20 +41,19 @@ static void test_render_shape(void) {
 }
 
 static void test_counters_reflect_increments(void) {
-    MetricsState m;
-    metrics_init(&m);
-    metrics_record_request(&m, 200);
-    metrics_record_request(&m, 200);
-    metrics_record_request(&m, 404);
-    metrics_record_request(&m, 500);
-    metrics_add_tokens(&m, 42);
-    metrics_connection_opened(&m);
-    metrics_connection_opened(&m);
-    metrics_connection_closed(&m);
-    metrics_record_cancel(&m);
+    MetricsState *m = new_metrics();
+    metrics_record_request(m, 200);
+    metrics_record_request(m, 200);
+    metrics_record_request(m, 404);
+    metrics_record_request(m, 500);
+    metrics_add_tokens(m, 42);
+    metrics_connection_opened(m);
+    metrics_connection_opened(m);
+    metrics_connection_closed(m);
+    metrics_record_cancel(m);
 
     char buf[2048];
-    metrics_render(&m, buf, sizeof(buf));
+    metrics_render(m, buf, sizeof(buf));
     if (!strstr(buf, "status=\"2xx\"} 2")) { FAIL("counters_reflect_increments", "2xx count wrong"); return; }
     if (!strstr(buf, "status=\"4xx\"} 1")) { FAIL("counters_reflect_increments", "4xx count wrong"); return; }
     if (!strstr(buf, "status=\"5xx\"} 1")) { FAIL("counters_reflect_increments", "5xx count wrong"); return; }
@@ -52,20 +64,18 @@ static void test_counters_reflect_increments(void) {
 }
 
 static void test_many_increments_no_overflow(void) {
-    MetricsState m;
-    metrics_init(&m);
-    for (int i = 0; i < 100000; i++) metrics_record_request(&m, 200);
+    MetricsState *m = new_metrics();
+    for (int i = 0; i < 100000; i++) metrics_record_request(m, 200);
     char buf[2048];
-    metrics_render(&m, buf, sizeof(buf));
+    metrics_render(m, buf, sizeof(buf));
     if (!strstr(buf, "status=\"2xx\"} 100000")) { FAIL("many_increments_no_overflow", "expected 100000"); return; }
     PASS("many_increments_no_overflow");
 }
 
 static void test_tiny_buffer_stays_terminated(void) {
-    MetricsState m;
-    metrics_init(&m);
+    MetricsState *m = new_metrics();
     char buf[8];
-    size_t n = metrics_render(&m, buf, sizeof(buf));
+    size_t n = metrics_render(m, buf, sizeof(buf));
     if (n >= sizeof(buf)) { FAIL("tiny_buffer_stays_terminated", "return value exceeds cap"); return; }
     if (buf[sizeof(buf)-1] != '\0' && strlen(buf) >= sizeof(buf)) {
         FAIL("tiny_buffer_stays_terminated", "not NUL-terminated within cap"); return;
@@ -96,15 +106,14 @@ static void test_hist_semantics(void) {
 /* The serving block renders every histogram and stays terminated when the
  * buffer is too small. */
 static void test_serving_render(void) {
-    MetricsState m;
-    metrics_init(&m);
+    MetricsState *m = new_metrics();
     MetricsRequest r = { 0.2, 1.4, 0.05, 37, 7, 30, 1 };
-    metrics_record_generation(&m, &r);
-    metrics_record_itl(&m, 0.2);
-    metrics_record_rejection(&m, 429);
+    metrics_record_generation(m, &r);
+    metrics_record_itl(m, 0.2);
+    metrics_record_rejection(m, 429);
     char *buf = (char *)malloc(32768);
     size_t len = 0;
-    int rc = metrics_render_serving(&m, buf, 32768, &len);
+    int rc = metrics_render_serving(m, buf, 32768, &len);
     const char *want[] = { "davros_time_to_first_token_seconds_count 1", "davros_e2e_request_latency_seconds_bucket{le=\"1.5\"} 1",
                            "davros_request_time_per_output_token_seconds_count 1", "davros_inter_token_latency_seconds_count 1",
                            "davros_prefix_cache_hits_total 30", "davros_prefix_cache_queries_total 37",
@@ -114,10 +123,55 @@ static void test_serving_render(void) {
         if (!strstr(buf, want[i])) { printf("missing: %s\n", want[i]); ok = 0; }
     char small[300];
     len = 0;
-    int trc = metrics_render_serving(&m, small, sizeof(small), &len);
+    int trc = metrics_render_serving(m, small, sizeof(small), &len);
     if (trc != -1 || strlen(small) >= sizeof(small)) ok = 0;
     free(buf);
     if (ok) PASS("serving_render"); else FAIL("serving_render", "see above");
+}
+
+/* 2026-11-12: the counters are libxtc xtc_counter/xtc_gauge in libxtc's
+ * registry under their Prometheus names; output is unchanged and
+ * metrics_fini takes them out of the registry. */
+typedef struct { const MetricsState *m; int n_davros; long long requests; } RegWalk;
+
+/* Counts only this MetricsState's entries: the earlier tests' are still registered. */
+static int reg_cb(const char *name, xtc_metric_kind_t kind, const void *h, void *user) {
+    RegWalk *w = (RegWalk *)user;
+    const MetricsState *m = w->m;
+    const void *mine[] = { m->requests_total, m->requests_2xx, m->requests_4xx, m->requests_5xx,
+                           m->tokens_generated_total, m->active_connections,
+                           m->generations_cancelled_total, m->prompt_tokens_total,
+                           m->prefix_cache_queries_total, m->prefix_cache_hits_total,
+                           m->rejections_429, m->rejections_503 };
+    for (size_t i = 0; i < sizeof(mine) / sizeof(mine[0]); i++)
+        if (h == mine[i] && strncmp(name, "davros_", 7) == 0) w->n_davros++;
+    if (h == m->requests_total && kind == XTC_METRIC_COUNTER)
+        w->requests = (long long)xtc_counter_read((const xtc_counter_t *)h);
+    return 0;
+}
+
+static void test_libxtc_registry(void) {
+    MetricsState m;
+    metrics_init(&m);
+    metrics_record_request(&m, 200);
+    metrics_record_request(&m, 503);
+    metrics_connection_opened(&m);
+    metrics_connection_closed(&m);
+    metrics_connection_closed(&m);   /* a gauge may go below zero; it renders as is */
+    RegWalk w = { &m, 0, -1 };
+    xtc_metrics_iterate(reg_cb, &w);
+    MetricsState before = m;   /* the handles, to look for after fini */
+    char buf[2048];
+    metrics_render(&m, buf, sizeof(buf));
+    int ok = w.n_davros == 12 && w.requests == 2 && strstr(buf, "davros_active_connections -1\n") &&
+             strstr(buf, "status=\"5xx\"} 1\n");
+    metrics_fini(&m);
+    RegWalk after = { &before, 0, -1 };
+    xtc_metrics_iterate(reg_cb, &after);
+    metrics_fini(&m);   /* twice: no-op */
+    if (ok && after.n_davros == 0) PASS("libxtc_registry");
+    else { printf("davros metrics in registry %d (want 12), after fini %d\n", w.n_davros, after.n_davros);
+           FAIL("libxtc_registry", "see above"); }
 }
 
 int main(void) {
@@ -128,7 +182,9 @@ int main(void) {
     test_counters_reflect_increments();
     test_many_increments_no_overflow();
     test_tiny_buffer_stays_terminated();
+    test_libxtc_registry();
 
+    fini_all();
     printf("\n");
     if (g_failures == 0) { printf("=== All metrics tests passed ===\n"); return 0; }
     printf("=== %d test(s) FAILED ===\n", g_failures);
