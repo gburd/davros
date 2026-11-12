@@ -175,6 +175,43 @@ jobs:
       - name: Engine restart (scheduler crash mid-request; the server keeps serving)
         run: tests/e2e_engine_restart.sh models/smollm2-q8_0.gguf
 
+  vulkan-llvmpipe:
+    name: Vulkan backend on llvmpipe (shaders vs the CPU forward)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: true    # third_party/libxtc
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q || { echo "apt-get update failed; dropping the runner's third-party Microsoft repo (unused) and retrying"; sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/*microsoft*; sudo apt-get update -q; }
+          sudo apt-get install -y -q gcc make python3 glslc libvulkan-dev mesa-vulkan-drivers
+
+      - name: Cache test model
+        id: model-cache
+        uses: actions/cache@v6
+        with:
+          path: models/smollm2-q8_0.gguf
+          key: smollm2-135m-instruct-q8_0-gguf  # gitleaks:allow (cache key, the model file name)
+
+      - name: Download test model
+        if: steps.model-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p models
+          curl -fL --retry 3 -o models/smollm2-q8_0.gguf \
+            "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf"
+
+      - name: Build (release, VULKAN=1)
+        run: make release CC=gcc VULKAN=1
+
+      - name: GPU forward vs CPU forward (llvmpipe)
+        run: |
+          ./davros --list-devices
+          make build/tests/test_vk_model CC=gcc VULKAN=1
+          DAVROS_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_vk_model
+
   coverage:
     name: Coverage (TS-5.5)
     runs-on: ubuntu-latest

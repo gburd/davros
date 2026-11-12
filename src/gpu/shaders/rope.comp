@@ -1,0 +1,33 @@
+#version 450
+// Rotary embedding in place on q [rows x nq*hd] and k [rows x nk*hd] at each
+// row's position. layout 0 = NORM (pairs 2i, 2i+1), 1 = NEOX (i, i + hd/2).
+// freq[i] = theta^(-2i/hd) is precomputed on the host. Plain RoPE only
+// (no YaRN): the host refuses models that need YaRN on this path.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P { uint64_t q, k, pos, freq; uint rows, nq, nk, hd, layout_; float freq_scale; } p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= p.rows) return;
+    F32Buf Q = F32Buf(p.q), K = F32Buf(p.k), F = F32Buf(p.freq);
+    I32Buf POS = I32Buf(p.pos);
+    float fpos = float(POS.v[r]);
+    uint half_ = p.hd / 2;
+    uint total = (p.nq + p.nk) * half_;
+    for (uint t = gl_LocalInvocationID.x; t < total; t += LOCAL) {
+        uint h = t / half_, i = t % half_;
+        float th = p.freq_scale * fpos * F.v[i];
+        float c = cos(th), s = sin(th);
+        uint a, b;
+        if (p.layout_ == 1) { a = i; b = i + half_; } else { a = 2 * i; b = 2 * i + 1; }
+        if (h < p.nq) {
+            uint base = r * p.nq * p.hd + h * p.hd;
+            float v0 = Q.v[base + a], v1 = Q.v[base + b];
+            Q.v[base + a] = v0 * c - v1 * s; Q.v[base + b] = v0 * s + v1 * c;
+        } else {
+            uint base = r * p.nk * p.hd + (h - p.nq) * p.hd;
+            float v0 = K.v[base + a], v1 = K.v[base + b];
+            K.v[base + a] = v0 * c - v1 * s; K.v[base + b] = v0 * s + v1 * c;
+        }
+    }
+}

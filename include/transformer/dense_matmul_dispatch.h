@@ -16,6 +16,7 @@
 #include "math/matmul_q4k_x8.h"
 #include "math/matmul_q6k.h"
 #include "math/q8_0_act.h"
+#include "math/matmul_q8_0.h"
 #include "core/gguf_reader.h"
 #include "math/batched_matmul.h"
 #include "threading/thread_pool.h"
@@ -25,6 +26,12 @@
  * ATTN_PREQ_BUF_SIZE/FFN_PREQ_BUF_SIZE's 16384-element cap (attention.c,
  * ffn.c) expressed in 256-element Q8K blocks. */
 #define TN_DENSE_DISPATCH_MAX_Q8K_BLOCKS 64
+
+/* Tests only: 1 = Q8_0 projections use F32 activations (matmul_q8_0.c) on
+ * the single-row path instead of the 8-bit-activation integer dots, so a
+ * reference without activation rounding can be compared bit-close with the
+ * GPU (tests/test_vk_model.c). Defined in parallel_matmul.c. */
+extern int tn_q8_0_f32_activations;
 
 static inline void tn_dense_matmul_dispatch(float *out, const float *x,
                                              const tn_i8 *w, int wtype,
@@ -56,7 +63,8 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
         parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q5_1, n, d, tp);
         break;
     case WEIGHT_TYPE_Q8_0:
-        parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q8_0, n, d, tp);
+        if (tn_q8_0_f32_activations) parallel_matmul_q8_0(out, x, (const uint8_t *)w, n, d, tp);
+        else parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q8_0, n, d, tp);
         break;
     default: /* WEIGHT_TYPE_F32 */
         parallel_matmul_float32(out, x, (const float *)w, n, d, tp);

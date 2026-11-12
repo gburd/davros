@@ -235,6 +235,11 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "batch_tokens_max"); jb_int(&jb, DAVROS_PARALLEL_BATCH_MAX);
     jb_raw(&jb, ","); jb_key(&jb, "note"); jb_str(&jb, ctx ? ctx->parallel_note : NULL);
     jb_raw(&jb, "}");
+    /* --device: "cpu", or the GPU's name with the model on it. */
+    jb_raw(&jb, ","); jb_key(&jb, "device"); jb_raw(&jb, "{");
+    jb_key(&jb, "kind"); jb_str(&jb, ctx && ctx->gpu_model ? "vulkan" : "cpu");
+    jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, ctx && ctx->gpu_model ? ctx->gpu_name : NULL);
+    jb_raw(&jb, "}");
     /* Recurrent linear-attention state cannot resume from a partial prefix. */
     jb_raw(&jb, ","); jb_key(&jb, "prompt_cache");
     jb_bool(&jb, !(ctx && moe_is_recurrent(ctx->moe_cfg)));

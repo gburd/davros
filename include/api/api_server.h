@@ -86,6 +86,10 @@ typedef struct {
      * procs reading and parsing 2, the listener 1. */
     xtc_exec_class_t cls_stream, cls_request, cls_background;
     struct psi_listener *pressure;  /* libxtc PSI listener (xtc_slab_pressure_listen_ex), or NULL */
+    /* --device vulkan: the model on the GPU (created by main before the
+     * server starts, slots = --parallel); NULL = CPU. */
+    struct VkModel  *gpu_model;
+    const char      *gpu_name;
 } ApiContext;
 
 /* Initialise an ApiContext with all inference state.

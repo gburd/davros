@@ -1894,17 +1894,24 @@ static void start_parallel(ApiContext *ctx) {
     int want = ctx->server_config.parallel;
     ctx->parallel_slots = 1;
     ctx->parallel_note = NULL;
+    /* On a GPU every request goes through the batch core (the device's
+     * forward pass), even one at a time. */
+    if (ctx->gpu_model && want < 1) want = 1;
     if (want > 1 && !batch_core_supported(ctx->weights, ctx->moe_cfg)) {
         ctx->parallel_note = "this model architecture runs one request at a time "
                              "(batched serving covers dense attention models)";
-    } else if (want > 1) {
+    } else if (want > 1 || ctx->gpu_model) {
         int rows = ctx->server_config.parallel_batch;
         if (rows < want) rows = want;    /* every slot needs a row per step */
         /* All slots share the KV budget one context was sized from, or the
          * larger pool --kv-ram-fraction of free memory holds. */
         long long budget = kv_strategy_budget_tokens(ctx->cfg, ctx->moe_cfg, tn_get_free_ram());
         if (budget < ctx->run_state->max_seq_len) budget = ctx->run_state->max_seq_len;
-        BatchCoreOptions o = { want, rows, budget };
+        BatchCoreOptions o = { want, rows, budget, NULL };
+        if (ctx->gpu_model) {
+            o.gpu = ctx->gpu_model;
+            o.kv_budget_tokens = 0;          /* KV is on the device, sized when the model was uploaded */
+        }
         ctx->engine.core = batch_core_create(ctx->cfg, ctx->weights, ctx->run_state,
                                              &ctx->prefix_cache, &ctx->prompt_store,
                                              ctx->moe_cfg, ctx->tok, ctx->tp, &o);

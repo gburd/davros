@@ -1,0 +1,76 @@
+#version 450
+// out[r * d + j] (+)= sum_k W[j][k] * x[r * n + k]: the batched matmul
+// (prefill chunks, large decode batches). Each workgroup computes a
+// BM x BN tile (weight rows x input rows) from BK-wide slices staged in
+// shared memory; each of the 256 threads keeps a 4 x 4 block of outputs.
+// Weight layouts as in matvec.comp; n % 32 == 0.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, out_;
+    uint n, d, rows, wtype;
+    uint accumulate;
+} p;
+
+#define BM 64
+#define BN 64
+#define BK 32
+shared float Ws[BK][BM + 4];
+shared float Xs[BK][BN + 4];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint j0 = gl_WorkGroupID.x * BM, r0 = gl_WorkGroupID.y * BN;
+    uint tx = lid % 16u, ty = lid / 16u;        // outputs: rows r0+tx*4.., weights j0+ty*4..
+    uint lr = lid / 4u, lp = lid % 4u;          // loader: tile row lr, elements lp*8..lp*8+7
+    uint jl = j0 + lr, rl = r0 + lr;
+    vec4 acc[4];
+    [[unroll]] for (uint c = 0; c < 4; c++) acc[c] = vec4(0.0);
+    for (uint k0 = 0; k0 < p.n; k0 += BK) {
+        vec4 wa = vec4(0.0), wb = vec4(0.0);
+        if (jl < p.d) {
+            if (p.wtype == 2) {
+                uvec2 q = U2Buf(p.w + uint64_t(jl) * p.n + k0 + lp * 8u).v[0];
+                float s = float(F16Buf(p.w + uint64_t(p.d) * p.n + (uint64_t(jl) * (p.n / 32u) + k0 / 32u) * 2u).v[0]);
+                wa = s * i8x4(q.x); wb = s * i8x4(q.y);
+            } else if (p.wtype == 1) {
+                uvec4 q = U4Buf(p.w + (uint64_t(jl) * p.n + k0 + lp * 8u) * 2u).v[0];
+                wa = vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y));
+                wb = vec4(unpackHalf2x16(q.z), unpackHalf2x16(q.w));
+            } else {
+                V4Buf W = V4Buf(p.w + (uint64_t(jl) * p.n + k0 + lp * 8u) * 4u);
+                wa = W.v[0]; wb = W.v[1];
+            }
+        }
+        vec4 xa = vec4(0.0), xb = vec4(0.0);
+        if (rl < p.rows) {
+            V4Buf X = V4Buf(p.x + (uint64_t(rl) * p.n + k0 + lp * 8u) * 4u);
+            xa = X.v[0]; xb = X.v[1];
+        }
+        uint k = lp * 8u;
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            Ws[k + i][lr] = wa[i]; Ws[k + 4 + i][lr] = wb[i];
+            Xs[k + i][lr] = xa[i]; Xs[k + 4 + i][lr] = xb[i];
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0; kk < BK; kk++) {
+            vec4 a = vec4(Ws[kk][ty * 4], Ws[kk][ty * 4 + 1], Ws[kk][ty * 4 + 2], Ws[kk][ty * 4 + 3]);
+            vec4 b = vec4(Xs[kk][tx * 4], Xs[kk][tx * 4 + 1], Xs[kk][tx * 4 + 2], Xs[kk][tx * 4 + 3]);
+            acc[0] += a * b.x; acc[1] += a * b.y; acc[2] += a * b.z; acc[3] += a * b.w;
+        }
+        barrier();
+    }
+    F32Buf O = F32Buf(p.out_);
+    [[unroll]] for (uint c = 0; c < 4; c++) {
+        uint r = r0 + tx * 4u + c;
+        if (r >= p.rows) break;
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            uint j = j0 + ty * 4u + i;
+            if (j < p.d) {
+                uint o = r * p.d + j;
+                O.v[o] = p.accumulate != 0 ? O.v[o] + acc[c][i] : acc[c][i];
+            }
+        }
+    }
+}

@@ -89,6 +89,35 @@ CXX_SRCS := $(shell find src -name '*.cpp' 2>/dev/null)
 OBJS     := $(patsubst src/%.c,   build/%.o, $(SRCS)) \
             $(patsubst src/%.cpp, build/%.o, $(CXX_SRCS))
 
+# ── Vulkan backend (2026-11-11): `make VULKAN=1` ─────────────────────────────
+# Shaders (src/gpu/shaders/*.comp) are compiled with glslc to SPIR-V and
+# embedded by tools/spv_to_c.py; libvulkan is linked. VK_HEADERS / VK_LOADER
+# may point at a vulkan-headers / vulkan-loader prefix (nix), GLSLC at glslc.
+comma     := ,
+VULKAN    ?= 0
+GLSLC     ?= glslc
+SHADERS   := $(wildcard src/gpu/shaders/*.comp)
+ifeq ($(VULKAN),1)
+  CFLAGS_COMMON += -DDAVROS_HAS_VULKAN -Ibuild/gpu $(if $(VK_HEADERS),-I$(VK_HEADERS)/include)
+  LDFLAGS       += $(if $(VK_LOADER),-L$(VK_LOADER)/lib -Wl$(comma)-rpath$(comma)$(VK_LOADER)/lib) -lvulkan
+  OBJS          += build/gpu/vk_shaders.o
+endif
+
+build/gpu/%.spv: src/gpu/shaders/%.comp src/gpu/shaders/common.glsl
+	@mkdir -p $(dir $@)
+	$(GLSLC) --target-env=vulkan1.2 -O -Isrc/gpu/shaders -o $@ $<
+
+build/gpu/vk_shaders.c build/gpu/gpu/vk_shaders.h: $(patsubst src/gpu/shaders/%.comp,build/gpu/%.spv,$(SHADERS)) tools/spv_to_c.py
+	@mkdir -p build/gpu/gpu
+	python3 tools/spv_to_c.py build/gpu/vk_shaders.c build/gpu/gpu/vk_shaders.h $(filter %.spv,$^)
+
+build/gpu/vk_shaders.o: build/gpu/vk_shaders.c
+	$(CC) $(CFLAGS) -Iinclude -Ibuild/gpu -c -o $@ $<
+
+ifeq ($(VULKAN),1)
+build/gpu/vk_model.o: build/gpu/gpu/vk_shaders.h
+endif
+
 # Library objects (all sources except cli/main.c)
 LIB_OBJS := $(filter-out build/cli/main.o, $(OBJS))
 
@@ -148,7 +177,7 @@ all: $(TARGET)
 BUILD_STAMP := build/.variant
 HOST_ISA := $(shell $(CC) -march=native -dM -E - </dev/null 2>/dev/null | \
 	grep -E '__(AVX|SSE|FMA|F16C|BMI|AMX|ARM_FEATURE)' | sort | cksum | cut -d' ' -f1)
-VARIANT_ID = $(1) cc=$(notdir $(CC)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI)
+VARIANT_ID = $(1) cc=$(notdir $(CC)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN)
 define ensure_variant
 	@mkdir -p build
 	@if [ -f $(BUILD_STAMP) ] && [ "$$(cat $(BUILD_STAMP))" != "$(call VARIANT_ID,$(1))" ]; then \

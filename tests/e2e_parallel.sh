@@ -9,6 +9,10 @@
 #
 # Usage: tests/e2e_parallel.sh <dense-model.gguf> [recurrent-model.gguf]
 # Requires real downloaded models; not part of `make test`.
+# E2E_PARALLEL_ARGS: extra flags for the parallel server only, e.g.
+# "--device vulkan" (the sequential reference stays on the CPU, so the GPU
+# must give the same text; use an F16 model, whose CPU path has no 8-bit
+# activation rounding).
 set -u
 
 MODEL="${1:?usage: e2e_parallel.sh <dense-model.gguf> [recurrent-model.gguf]}"
@@ -61,7 +65,8 @@ done
 stop_server
 
 # --- Parallel server. -----------------------------------------------------
-start_server "$MODEL" --parallel $N --queue-size 8 || exit 1
+# shellcheck disable=SC2086  # E2E_PARALLEL_ARGS is a flag list
+start_server "$MODEL" --parallel $N --queue-size 8 ${E2E_PARALLEL_ARGS:-} || exit 1
 slots=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["slots"])')
 [ "$slots" = "$N" ] && pass "/v1/config features.parallel.slots = $N" || fail "/v1/config parallel slots = $slots, want $N"
 curl -s "http://127.0.0.1:$PORT/metrics" | grep -q "^davros_generation_slots $N$" \

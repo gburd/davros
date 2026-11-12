@@ -40,6 +40,7 @@ typedef struct {
     char *simd_override;      /* NULL = auto, or "avx2", "avx512f", "vnni", "scalar" */
     bool calibrate;           /* --calibrate: force re-calibration of optimal settings */
     bool show_version;        /* --version/-v: print version + detected SIMD backend, exit 0 */
+    bool list_devices;        /* --list-devices: print the Vulkan devices, exit 0 */
     /* Phase 38: update notifications (update/update_check.h) */
     bool check_update;        /* --check-update: check now, print, exit (no --model needed) */
     bool no_update_check;     /* --no-update-check */
@@ -130,6 +131,7 @@ typedef struct {
     int    attn_parallel_min_ctx; /* --attn-parallel-min-ctx <N> (256, 0=off)  */
     int    ctx_size;           /* --ctx-size <N>: context length (0 = auto)     */
     int    kv_type;            /* --kv-type f32|i8|i4 (KVCacheType, default f32) */
+    const char *device;        /* --device cpu|vulkan[:N] (default cpu) */
     char  *kv_offload_dir;     /* --kv-offload <dir>: disk-backed KV (Phase 31) */
     float  kv_ram_fraction;    /* --kv-ram-fraction <f>: KV RAM budget (0=0.60) */
     int    prompt_cache_mb;    /* --prompt-cache-mb <N>: Phase 26 store (256)   */

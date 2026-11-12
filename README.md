@@ -2,8 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-An LLM inference engine for CPUs, written from scratch in C. One binary (`davros`), no GPU, no Python,
-no third-party libraries. It runs ternary models (BitNet b1.58, Falcon3-1.58bit, Ternary-Bonsai),
+An LLM inference engine for CPUs, written from scratch in C. One binary (`davros`), no Python,
+no third-party libraries; an optional Vulkan backend runs dense models on a GPU. It runs ternary models (BitNet b1.58, Falcon3-1.58bit, Ternary-Bonsai),
 mixture-of-experts models (DeepSeek-V2, Qwen3-MoE) and ordinary GGUF models, and serves them over an
 OpenAI-compatible API with a built-in web chat.
 
@@ -98,6 +98,8 @@ yet. The official BitNet GGUF ships a broken chat template; pass
 - A model's layers split across machines (`--remote-layers`)
 - The fastest SIMD path picked at startup: AVX-512 VNNI, AVX-512, AVX-VNNI, AVX2, ARM NEON/dotprod
   or scalar
+- A Vulkan GPU backend for the server (`--device vulkan`, built with `make VULKAN=1`): dense models
+  with F32, F16 or Q8_0 weights; `--list-devices` shows the GPUs
 
 Every flag: `davros --help`. Every web UI control and API route: [docs/WEBUI_GUIDE.md](docs/WEBUI_GUIDE.md).
 
@@ -111,6 +113,7 @@ Every flag: `davros --help`. Every web UI control and API route: [docs/WEBUI_GUI
 make release   # optimised build for this CPU
 make test      # all tests, under AddressSanitizer and UBSan
 make dist      # portable x86-64 binary, as shipped in releases
+make release VULKAN=1   # with the Vulkan backend (needs glslc and the Vulkan loader)
 ```
 
 Kernels are in [src/math/](src/math/), model loading in [src/core/](src/core/), the forward pass

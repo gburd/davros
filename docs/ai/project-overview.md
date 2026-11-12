@@ -63,6 +63,7 @@ at runtime (`--simd`, `--classifier`, or auto/calibration).
 | `src/tokenizer/` | GGUF tokenizer (encode/decode/load), chat template (C++) |
 | `src/api/` | HTTP server (libxtc listener + per-connection fibers), connection I/O with deadlines (`conn_io`), SSE streaming, JSON parse, chat compilation |
 | `src/engine/` | Generation scheduling on libxtc: `engine` proc (admission, cancel, delivery), `batch_core` (multi-slot batched decoding), `device_worker` (the thread that runs model compute) |
+| `src/gpu/` | Vulkan backend (`--device vulkan`, `make VULKAN=1`): `vk` (device, buffers by device address, pipelines, submit), `vk_model` (the forward pass on the device), `shaders/*.comp` (GLSL, embedded as SPIR-V) |
 | `src/kv_cache/` | KV cache strategy/compression, sliding window |
 | `src/sampling/` | RNG, temperature, top-k, top-p, argmax |
 | `src/memory/` | Aligned alloc, mmap |
@@ -88,6 +89,8 @@ make debug   CC=gcc            # -O0 -g -march=native -fsanitize=address,undefin
 make dist    CC=gcc            # PORTABLE binary: -march=x86-64-v2 + per-TU SIMD ISA +
                                # static libstdc++/libgcc; runtime AVX2/AVX-512/VNNI dispatch
 cmake -B build && cmake --build build -j$(nproc)   # alternative build (cmake -DDAVROS_DIST=ON = dist)
+make release VULKAN=1 [GLSLC=..] [VK_HEADERS=..] [VK_LOADER=..]   # + Vulkan backend (cmake -DDAVROS_VULKAN=ON)
+./davros --list-devices; ./davros --server --device vulkan --parallel 16 --model m.gguf
 ./davros --version  # version + detected SIMD backend (no model needed)
 # Binary: `davros` (2026-11-08 fork rename; was `pz` in Project Zero, `adaptive_ai_engine` before).
 ./davros --model models/<m>.gguf --prompt "..." \

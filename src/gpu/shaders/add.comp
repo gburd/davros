@@ -1,0 +1,11 @@
+#version 450
+// x += y, n elements; or x = y + bias[i % m] when bias is set (bias != 0).
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P { uint64_t x, y; uint n, m; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    F32Buf X = F32Buf(p.x), Y = F32Buf(p.y);
+    X.v[i] += p.m != 0 ? Y.v[i % p.m] : Y.v[i];
+}

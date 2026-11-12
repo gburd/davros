@@ -1,8 +1,32 @@
 # Decision Log — davros
 
 > Timestamped architectural / tooling / workflow / process decisions. Newest first.
-> Read at session start. Last updated: 2026-11-09. Entries before 2026-11-08 were written for
+> Read at session start. Last updated: 2026-11-11. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
+
+### 2026-11-11 — Vulkan backend: device addresses, no descriptor sets, one submit per step
+
+- Vulkan is the first GPU backend (owner order: Vulkan, Metal, CUDA/HIP). `src/gpu/vk.c` is a
+  small runtime: one device and compute queue, buffers reached by 64-bit device address
+  (Vulkan 1.2 `bufferDeviceAddress`) passed in push constants, so there are no descriptor
+  sets; one command buffer per forward step, waited with a fence on the device worker thread
+  (never a fiber). Shaders are GLSL compiled with glslc and embedded as C arrays
+  (`tools/spv_to_c.py`), so the binary carries them.
+- `src/gpu/vk_model.c` is the whole forward pass on the device (`vk_model_forward`, the same
+  contract as `transformer_forward_multi_ex` plus a slot per row). The batch core calls it
+  instead of the CPU forward when `BatchCoreOptions.gpu` is set; everything above the batch
+  core (engine, restart, scheduling, sampling) is unchanged. The KV cache is F32 on the device,
+  one region per slot; prompt snapshots (`PromptStore`) are off on the GPU because they copy
+  host KV.
+- Q8_0 weights are repacked at upload into all quants then all scales, so the shaders load
+  16 aligned bytes at a time; decode uses a subgroup-per-row matvec (2 weight rows per subgroup),
+  more than 16 rows use a 64x64 shared-memory tiled matmul.
+- The test (`tests/test_vk_model.c`) compares GPU logits with the CPU's on llvmpipe, so CI can
+  check the shaders without a GPU. The CPU's Q8_0 path rounds activations to 8 bits;
+  `tn_q8_0_f32_activations` switches the test's CPU reference to F32 activations so any
+  difference is the GPU's.
+- Not yet: cooperative-matrix matmul for prefill, the fence as an fd handed to libxtc
+  (`xtc_accel_wait_fence`), quantized KV on the device, YaRN, QK-norms, MoE.
 
 ### 2026-11-11 — Use libxtc to the fullest; file its gaps upstream, never work around them
 

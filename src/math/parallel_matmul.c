@@ -11,6 +11,8 @@
 #include <immintrin.h>
 #endif
 
+int tn_q8_0_f32_activations = 0;   /* see transformer/dense_matmul_dispatch.h */
+
 /* K-4 R-3: Pre-quantised dispatch path for VNNI backend */
 #if TN_HAS_AVX512VNNI
 #include "math/quantize_i8.h"

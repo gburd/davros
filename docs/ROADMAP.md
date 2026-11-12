@@ -182,7 +182,18 @@ the big-endian decision.
 CPU-first model families (Llama 3.x, Mixtral, Gemma 2/3, Phi-3/4, GPT-OSS, OLMo2, Granite,
 Command-R, embedding models), then the backend vtable (unit of work: a layer range for a batch of
 rows), then Vulkan, Metal, DeepSeek-V3/R1, CUDA/HIP, Intel NPU via OpenVINO (experimental, on
-floki), safetensors loading, vision rewritten. Later (Could): `--isolate-engine`, the device
+floki), safetensors loading, vision rewritten.
+
+Vulkan, first cut (2026-11-11, `--device vulkan`): dense attention models with F32/F16/Q8_0
+weights, the whole forward pass on the device behind the batch core, one KV region per slot.
+RTX 3070 Ti, SmolLM2-1.7B Q8_0: decode 110 tok/s at one sequence (llama.cpp Vulkan 145), 270 at
+16 (llama.cpp 651), prefill 900 tok/s (llama.cpp 6554). Next, in order of measured gain:
+cooperative-matrix (`VK_KHR_cooperative_matrix`) matmul for prefill and batched decode;
+attention that shares K/V loads across a GQA group and splits long contexts; F16 KV on the
+device; fused norm + matvec; the fence as a pollable fd (`xtc_accel_wait_fence`) so the device
+worker can overlap the next step's host work; paged KV shared with 3.3; Q4_K/Q6_K weights;
+QK-norms, YaRN, MoE. Hosts: floki (RTX 3070 Ti, Iris Xe), arnold (GTX 1050 Ti on NVK, UHD 630),
+EC2 g6/g6e (L4, L40S). Later (Could): `--isolate-engine`, the device
 worker in a child process, so a driver crash fails only one step (needs libxtc U2).
 
 ### Requests to libxtc (scope §4.11)

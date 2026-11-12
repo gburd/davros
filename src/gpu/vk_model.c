@@ -1,0 +1,388 @@
+/*
+ * gpu/vk_model.c — see gpu/vk_model.h.
+ */
+#include "gpu/vk_model.h"
+
+#if defined(DAVROS_HAS_VULKAN)
+#include "gpu/vk_shaders.h"
+#include "transformer/embedding.h"
+#include "transformer/forward.h"
+#include "math/rope.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LOCAL 256
+
+enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2 };
+
+typedef struct {
+    VkBuf *wq, *wk, *wv, *wo, *w1, *w2, *w3;
+    int    tq, tk, tv, to, t1, t2, t3;
+    VkBuf *rms_att, *rms_ffn;
+    VkBuf *bq, *bk, *bv;      /* NULL when the model has no bias */
+} Layer;
+
+struct VkModel {
+    VkCtx *vk;
+    const Config *cfg;
+    const TransformerWeights *w;
+    int n_slots, max_seq, max_rows;
+    int dim, hidden, nq, nk, hd, kv_dim, vocab, n_layers;
+    Layer *L;
+    VkBuf *rms_final, *wcls, *freq;
+    int tcls;
+    VkBuf *kc, *vc;                       /* [slot][layer][kv_head][pos][hd] */
+    VkBuf *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits;   /* scratch [max_rows x ...] */
+    VkBuf *meta;                          /* host-visible: pos, slot, x rows */
+    VkPipe *p_matvec, *p_matmul, *p_rms, *p_rope, *p_kv, *p_attn, *p_silu, *p_add;
+    uint32_t rpw;                         /* weight rows per matvec workgroup */
+    size_t device_bytes;
+};
+
+const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
+    if (!cfg || !w) return "no model";
+    if (!transformer_forward_multi_supported(w, mc)) return "only dense attention models run on the GPU";
+    if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
+    if (mc && mc->attn_head_dim > 0 && mc->attn_head_dim != cfg->dim / cfg->n_heads)
+        return "head width differs from dim/heads";
+    if (cfg->rope_yarn_ext_factor != 0.0f) return "YaRN RoPE is not on the GPU path yet";
+    for (int l = 0; l < cfg->n_layers; l++)
+        if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]) ||
+            (w->q35_attn_q_norm && w->q35_attn_q_norm[l]))
+            return "sub-norms and QK-norms are not on the GPU path yet";
+    if (cfg->dim / cfg->n_heads > 256) return "head width above 256";
+    if ((cfg->dim / cfg->n_heads) % 4) return "head width not a multiple of 4";
+    if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
+    if (cfg->n_heads % cfg->n_kv_heads) return "heads not a multiple of KV heads";
+    for (int l = 0; l < cfg->n_layers; l++) {
+        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                           w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+        for (int i = 0; i < 7; i++)
+            if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_Q8_0)
+                return "only F32, F16 and Q8_0 projection weights run on the GPU so far";
+    }
+    if (!w->embd_f32 && !w->token_embedding_table) return "no embedding table";
+    return NULL;
+}
+
+static int map_type(int t) { return t == WEIGHT_TYPE_F16 ? WT_F16 : t == WEIGHT_TYPE_Q8_0 ? WT_Q8_0 : WT_F32; }
+
+static size_t weight_bytes(int wt, int n, int d) {
+    size_t e = (size_t)n * (size_t)d;
+    return wt == WT_F16 ? e * 2 : wt == WT_Q8_0 ? (e / 32) * 34 : e * 4;
+}
+
+/* Q8_0 [d rows][n/32 blocks of (f16 scale, 32 int8)] -> [d][n] int8 quants,
+ * then [d][n/32] f16 scales: 16-byte aligned quant loads in the shaders. */
+static VkBuf *upload_q8_0(VkModel *m, const void *src, int n, int d) {
+    size_t nb = (size_t)n / 32, q = (size_t)n * d, bytes = q + (size_t)d * nb * 2;
+    unsigned char *h = (unsigned char *)malloc(bytes);
+    if (!h) return NULL;
+    const unsigned char *s = (const unsigned char *)src;
+    for (size_t j = 0; j < (size_t)d; j++)
+        for (size_t b = 0; b < nb; b++) {
+            const unsigned char *blk = s + (j * nb + b) * 34;
+            memcpy(h + q + (j * nb + b) * 2, blk, 2);
+            memcpy(h + j * (size_t)n + b * 32, blk + 2, 32);
+        }
+    VkBuf *buf = vk_buf_new(m->vk, bytes, 0);
+    if (buf && vk_upload(m->vk, buf, 0, h, bytes) != 0) { vk_buf_free(m->vk, buf); buf = NULL; }
+    if (buf) m->device_bytes += bytes;
+    free(h);
+    return buf;
+}
+
+static VkBuf *upload(VkModel *m, const void *src, size_t bytes) {
+    VkBuf *b = vk_buf_new(m->vk, bytes, 0);
+    if (!b) return NULL;
+    if (vk_upload(m->vk, b, 0, src, bytes) != 0) { vk_buf_free(m->vk, b); return NULL; }
+    m->device_bytes += bytes;
+    return b;
+}
+
+static VkBuf *upload_w(VkModel *m, const void *src, int wt, int n, int d) {
+    return wt == WT_Q8_0 ? upload_q8_0(m, src, n, d) : upload(m, src, weight_bytes(wt, n, d));
+}
+
+static VkBuf *scratch(VkModel *m, size_t bytes) {
+    VkBuf *b = vk_buf_new(m->vk, bytes, 0);
+    if (b) m->device_bytes += bytes;
+    return b;
+}
+
+/* Classifier as F16 (vocab x dim), from whichever host form the loader kept. */
+static VkBuf *upload_cls(VkModel *m) {
+    const TransformerWeights *w = m->w;
+    size_t n = (size_t)m->vocab * (size_t)m->dim;
+    uint16_t *h = (uint16_t *)malloc(n * sizeof(uint16_t));
+    if (!h) return NULL;
+    const uint16_t *bf = w->wcls ? w->wcls : w->token_embedding_table;
+    for (size_t i = 0; i < n; i++) {
+        float f;
+        if (bf) { uint32_t u = (uint32_t)bf[i] << 16; memcpy(&f, &u, 4); }
+        else f = w->embd_f32[i];
+        /* float -> f16, round to nearest even */
+        uint32_t u; memcpy(&u, &f, 4);
+        uint32_t sign = (u >> 16) & 0x8000u, ex = (u >> 23) & 0xff, mant = u & 0x7fffffu;
+        uint16_t o;
+        if (ex == 0xff) o = (uint16_t)(sign | 0x7c00u | (mant ? 0x200u : 0));
+        else {
+            int e = (int)ex - 127 + 15;
+            if (e >= 31) o = (uint16_t)(sign | 0x7c00u);
+            else if (e <= 0) {
+                if (e < -10) o = (uint16_t)sign;
+                else {
+                    mant |= 0x800000u;
+                    uint32_t shift = (uint32_t)(14 - e);
+                    uint32_t hm = mant >> shift, rem = mant & ((1u << shift) - 1), halfway = 1u << (shift - 1);
+                    if (rem > halfway || (rem == halfway && (hm & 1))) hm++;
+                    o = (uint16_t)(sign | hm);
+                }
+            } else {
+                uint32_t hm = mant >> 13, rem = mant & 0x1fffu;
+                uint16_t v = (uint16_t)(sign | ((uint32_t)e << 10) | hm);
+                if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) v++;
+                o = v;
+            }
+        }
+        h[i] = o;
+    }
+    VkBuf *b = upload(m, h, n * sizeof(uint16_t));
+    free(h);
+    return b;
+}
+
+void vk_model_free(VkModel *m) {
+    if (!m) return;
+    VkCtx *c = m->vk;
+    for (int l = 0; m->L && l < m->n_layers; l++) {
+        Layer *y = &m->L[l];
+        VkBuf *bs[] = { y->wq, y->wk, y->wv, y->wo, y->w1, y->w2, y->w3, y->rms_att, y->rms_ffn, y->bq, y->bk, y->bv };
+        for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
+    }
+    free(m->L);
+    VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
+                    m->att, m->hb, m->hb2, m->logits, m->meta };
+    for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_silu, m->p_add };
+    for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
+    free(m);
+}
+
+#define FAIL(msg) do { if (err && err_cap) snprintf(err, err_cap, "%s", msg); vk_model_free(m); return NULL; } while (0)
+
+VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
+                         int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
+    VkModel *m = (VkModel *)calloc(1, sizeof(*m));
+    if (!m) return NULL;
+    m->vk = vk; m->cfg = cfg; m->w = w;
+    m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
+    m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
+    m->hd = cfg->dim / cfg->n_heads; m->kv_dim = m->hd * m->nk; m->vocab = cfg->vocab_size;
+    m->n_layers = cfg->n_layers;
+    m->L = (Layer *)calloc((size_t)m->n_layers, sizeof(Layer));
+    if (!m->L) FAIL("out of memory");
+
+    const uint32_t local[1] = { LOCAL };
+    uint32_t sg = vk_subgroup_size(vk);
+    m->rpw = 2 * (sg >= 4 && sg <= LOCAL ? LOCAL / sg : 8);   /* RW = 2 in matvec.comp */
+    const uint32_t mv[2] = { LOCAL, m->rpw };
+    m->p_matvec = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, 48, mv, 2);
+    m->p_matmul = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, 48, NULL, 0);
+    m->p_rms    = vk_pipe_new(vk, VKS_RMSNORM, VKS_RMSNORM_LEN, 36, local, 1);
+    m->p_rope   = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, 56, local, 1);
+    m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, 72, local, 1);
+    m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, 80, local, 1);
+    m->p_silu   = vk_pipe_new(vk, VKS_SILU_MUL, VKS_SILU_MUL_LEN, 24, local, 1);
+    m->p_add    = vk_pipe_new(vk, VKS_ADD, VKS_ADD_LEN, 24, local, 1);
+    vk_pipe_set_name(m->p_matvec, "matvec");
+    vk_pipe_set_name(m->p_matmul, "matmul"); vk_pipe_set_name(m->p_rms, "rmsnorm");
+    vk_pipe_set_name(m->p_rope, "rope"); vk_pipe_set_name(m->p_kv, "kv_store");
+    vk_pipe_set_name(m->p_attn, "attn"); vk_pipe_set_name(m->p_silu, "silu_mul");
+    vk_pipe_set_name(m->p_add, "add");
+    if (!m->p_matvec || !m->p_matmul || !m->p_rms || !m->p_rope || !m->p_kv || !m->p_attn || !m->p_silu || !m->p_add)
+        FAIL("could not create the compute pipelines");
+
+    int dim = m->dim, hid = m->hidden, kvd = m->kv_dim;
+    for (int l = 0; l < m->n_layers; l++) {
+        Layer *y = &m->L[l];
+        y->tq = map_type(w->wq_type[l]); y->tk = map_type(w->wk_type[l]); y->tv = map_type(w->wv_type[l]);
+        y->to = map_type(w->wo_type[l]); y->t1 = map_type(w->w1_type[l]); y->t2 = map_type(w->w2_type[l]);
+        y->t3 = map_type(w->w3_type[l]);
+        y->wq = upload_w(m, w->wq[l], y->tq, dim, dim);
+        y->wk = upload_w(m, w->wk[l], y->tk, dim, kvd);
+        y->wv = upload_w(m, w->wv[l], y->tv, dim, kvd);
+        y->wo = upload_w(m, w->wo[l], y->to, dim, dim);
+        y->w1 = upload_w(m, w->w1[l], y->t1, dim, hid);
+        y->w2 = upload_w(m, w->w2[l], y->t2, hid, dim);
+        y->w3 = upload_w(m, w->w3[l], y->t3, dim, hid);
+        y->rms_att = upload(m, w->rms_att_weight[l], (size_t)dim * 4);
+        y->rms_ffn = upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
+        if (w->bq && w->bq[l]) y->bq = upload(m, w->bq[l], (size_t)dim * 4);
+        if (w->bk && w->bk[l]) y->bk = upload(m, w->bk[l], (size_t)kvd * 4);
+        if (w->bv && w->bv[l]) y->bv = upload(m, w->bv[l], (size_t)kvd * 4);
+        if (!y->wq || !y->wk || !y->wv || !y->wo || !y->w1 || !y->w2 || !y->w3 || !y->rms_att || !y->rms_ffn)
+            FAIL("out of device memory uploading the weights");
+    }
+    m->rms_final = upload(m, w->rms_final_weight, (size_t)dim * 4);
+    m->wcls = upload_cls(m);
+    m->tcls = WT_F16;
+    float *fr = (float *)malloc((size_t)(m->hd / 2) * sizeof(float));
+    if (!fr) FAIL("out of memory");
+    rope_precompute_freqs(fr, m->hd, cfg->rope_theta);
+    m->freq = upload(m, fr, (size_t)(m->hd / 2) * 4);
+    free(fr);
+    size_t kv = (size_t)n_slots * (size_t)m->n_layers * (size_t)m->nk * (size_t)max_seq * (size_t)m->hd * 4;
+    m->kc = scratch(m, kv);
+    m->vc = scratch(m, kv);
+    size_t R = (size_t)max_rows;
+    m->x = scratch(m, R * dim * 4); m->xb = scratch(m, R * dim * 4); m->q = scratch(m, R * dim * 4);
+    m->k = scratch(m, R * kvd * 4); m->v = scratch(m, R * kvd * 4); m->att = scratch(m, R * dim * 4);
+    m->hb = scratch(m, R * hid * 4); m->hb2 = scratch(m, R * hid * 4);
+    m->logits = vk_buf_new(vk, R * (size_t)m->vocab * 4, 1);
+    m->meta = vk_buf_new(vk, R * (size_t)dim * 4 + 2 * R * 4, 1);
+    if (!m->rms_final || !m->wcls || !m->freq || !m->kc || !m->vc || !m->x || !m->xb || !m->q || !m->k ||
+        !m->v || !m->att || !m->hb || !m->hb2 || !m->logits || !m->meta)
+        FAIL("out of device memory (KV cache or scratch)");
+    m->device_bytes += vk_buf_size(m->logits) + vk_buf_size(m->meta);
+    return m;
+}
+
+size_t vk_model_device_bytes(const VkModel *m) { return m ? m->device_bytes : 0; }
+
+void vk_model_profile_report(VkModel *m, FILE *f) {
+    if (!m) return;
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_silu, m->p_add };
+    vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
+}
+
+/* Push-constant blocks; layouts match the shaders (scalar layout). */
+typedef struct { uint64_t w, x, out; uint32_t n, d, rows, wtype, accumulate; uint32_t pad; } PMatmul;
+typedef struct { uint64_t x, w, out; uint32_t n, rows; float eps; } PRms;
+typedef struct { uint64_t q, k, pos, freq; uint32_t rows, nq, nk, hd, layout; float freq_scale; } PRope;
+typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, layer, n_layers; } PKv;
+typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, hd, max_seq, layer, n_layers; float scale; } PAttn;
+typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
+typedef struct { uint64_t x, y; uint32_t n, m; } PAdd;
+
+static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d, int rows, int acc) {
+    PMatmul p = { vk_buf_addr(w), vk_buf_addr(x), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
+                  (uint32_t)rows, (uint32_t)wt, (uint32_t)acc, 0 };
+    if (rows <= 16)
+        vk_dispatch(m->vk, m->p_matvec, &p, (d + m->rpw - 1) / m->rpw, 1, 1);
+    else
+        vk_dispatch(m->vk, m->p_matmul, &p, (uint32_t)(d + 63) / 64, (uint32_t)(rows + 63) / 64, 1);
+}
+
+static void add_bias(VkModel *m, VkBuf *x, VkBuf *b, int rows, int width) {
+    PAdd p = { vk_buf_addr(x), vk_buf_addr(b), (uint32_t)(rows * width), (uint32_t)width };
+    vk_dispatch(m->vk, m->p_add, &p, (uint32_t)((rows * width + LOCAL - 1) / LOCAL), 1, 1);
+}
+
+int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *slot,
+                     const unsigned char *want, int n, float *logits) {
+    if (!m || n <= 0 || n > m->max_rows) return -1;
+    const Config *cfg = m->cfg;
+    int dim = m->dim, kvd = m->kv_dim, hid = m->hidden;
+    /* Host side: embeddings, positions, slots into the mapped meta buffer. */
+    char *meta = (char *)vk_buf_map(m->meta);
+    float *xh = (float *)meta;
+    int *posb = (int *)(meta + (size_t)m->max_rows * dim * 4);
+    int *slotb = posb + m->max_rows;
+    for (int r = 0; r < n; r++) {
+        int t = tokens[r];
+        if (t < 0 || t >= m->vocab) memset(xh + (size_t)r * dim, 0, (size_t)dim * 4);
+        else embed_token(xh + (size_t)r * dim, t, m->w->embd_f32, m->w->token_embedding_table, dim);
+        posb[r] = pos[r];
+        slotb[r] = slot[r];
+    }
+    uint64_t pos_addr = vk_buf_addr(m->meta) + (uint64_t)m->max_rows * dim * 4;
+    uint64_t slot_addr = pos_addr + (uint64_t)m->max_rows * 4;
+
+    if (vk_begin(m->vk) != 0) return -1;
+    vk_copy(m->vk, m->meta, 0, m->x, 0, (size_t)n * dim * 4);
+    vk_barrier(m->vk);
+    float scale = 1.0f / sqrtf((float)m->hd);
+    for (int l = 0; l < m->n_layers; l++) {
+        Layer *y = &m->L[l];
+        PRms pr = { vk_buf_addr(m->x), vk_buf_addr(y->rms_att), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
+        vk_dispatch(m->vk, m->p_rms, &pr, (uint32_t)n, 1, 1);
+        vk_barrier(m->vk);
+        mm(m, y->wq, y->tq, m->xb, m->q, dim, dim, n, 0);
+        mm(m, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
+        mm(m, y->wv, y->tv, m->xb, m->v, dim, kvd, n, 0);
+        vk_barrier(m->vk);
+        if (y->bq) { add_bias(m, m->q, y->bq, n, dim); add_bias(m, m->k, y->bk, n, kvd); add_bias(m, m->v, y->bv, n, kvd); vk_barrier(m->vk); }
+        PRope ro = { vk_buf_addr(m->q), vk_buf_addr(m->k), pos_addr, vk_buf_addr(m->freq), (uint32_t)n,
+                     (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)cfg->rope_layout,
+                     cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f };
+        vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
+        vk_barrier(m->vk);
+        PKv pk = { vk_buf_addr(m->k), vk_buf_addr(m->v), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr,
+                   (uint32_t)n, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)m->max_seq, (uint32_t)l, (uint32_t)m->n_layers };
+        vk_dispatch(m->vk, m->p_kv, &pk, (uint32_t)n, 1, 1);
+        vk_barrier(m->vk);
+        PAttn pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr, vk_buf_addr(m->att),
+                     (uint32_t)n, (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)m->max_seq, (uint32_t)l,
+                     (uint32_t)m->n_layers, scale };
+        vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
+        vk_barrier(m->vk);
+        mm(m, y->wo, y->to, m->att, m->x, dim, dim, n, 1);           /* x += wo . att */
+        vk_barrier(m->vk);
+        PRms pf = { vk_buf_addr(m->x), vk_buf_addr(y->rms_ffn), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
+        vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);
+        vk_barrier(m->vk);
+        mm(m, y->w1, y->t1, m->xb, m->hb, dim, hid, n, 0);
+        mm(m, y->w3, y->t3, m->xb, m->hb2, dim, hid, n, 0);
+        vk_barrier(m->vk);
+        PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * hid), (uint32_t)cfg->act_type };
+        vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * hid + LOCAL - 1) / LOCAL), 1, 1);
+        vk_barrier(m->vk);
+        mm(m, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);            /* x += w2 . h */
+        vk_barrier(m->vk);
+    }
+    /* Final norm and classifier for the rows that want logits: gather them
+     * to the front of xb (row copies), then one matmul. */
+    int nw = 0;
+    for (int r = 0; r < n; r++) {
+        if (want && !want[r]) continue;
+        vk_copy(m->vk, m->x, (size_t)r * dim * 4, m->xb, (size_t)nw * dim * 4, (size_t)dim * 4);
+        nw++;
+    }
+    if (nw > 0) {
+        vk_barrier(m->vk);
+        PRms pz = { vk_buf_addr(m->xb), vk_buf_addr(m->rms_final), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)nw, cfg->rms_norm_eps };
+        vk_dispatch(m->vk, m->p_rms, &pz, (uint32_t)nw, 1, 1);
+        vk_barrier(m->vk);
+        mm(m, m->wcls, m->tcls, m->xb, m->logits, dim, m->vocab, nw, 0);
+    }
+    if (vk_submit_wait(m->vk) != 0) return -1;
+    if (nw > 0) memcpy(logits, vk_buf_map(m->logits), (size_t)nw * m->vocab * sizeof(float));
+    return 0;
+}
+
+#else /* no Vulkan in this build */
+
+#include <stdio.h>
+const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
+    (void)cfg; (void)w; (void)mc;
+    return "this davros was built without Vulkan (make VULKAN=1)";
+}
+VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
+                         int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
+    (void)vk; (void)cfg; (void)w; (void)n_slots; (void)max_seq; (void)max_rows;
+    if (err && err_cap) snprintf(err, err_cap, "this davros was built without Vulkan (make VULKAN=1)");
+    return NULL;
+}
+void vk_model_free(VkModel *m) { (void)m; }
+int vk_model_forward(VkModel *m, const int *t, const int *p, const int *s, const unsigned char *w, int n, float *l) {
+    (void)m; (void)t; (void)p; (void)s; (void)w; (void)n; (void)l;
+    return -1;
+}
+size_t vk_model_device_bytes(const VkModel *m) { (void)m; return 0; }
+void vk_model_profile_report(VkModel *m, FILE *f) { (void)m; (void)f; }
+
+#endif

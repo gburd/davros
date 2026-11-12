@@ -24,10 +24,17 @@
 #include "kv_cache/prompt_store.h"
 #include <stdatomic.h>
 
+struct VkModel;
+
 typedef struct {
     int       n_slots;           /* concurrent requests (>= 2 to be useful) */
     int       max_batch_rows;    /* rows per forward pass (decode + prefill chunk) */
     long long kv_budget_tokens;  /* positions all slots may hold together; 0 = no limit */
+    /* GPU (gpu/vk_model): when set, every step runs on the device; its KV
+     * cache holds one sequence per slot (the model was created with n_slots
+     * slots and max_batch_rows rows). Prompt snapshots (PromptStore) are not
+     * used: they copy host KV. */
+    struct VkModel *gpu;
 } BatchCoreOptions;
 
 typedef struct BatchCoreJob {

@@ -7,6 +7,7 @@
 #include "transformer/forward.h"
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
+#include "gpu/vk_model.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,7 @@ struct BatchCore {
     SpecBatchScratch sb;
     int       *row_tok, *row_pos;
     RunState **row_state;
+    int       *row_slot;
     unsigned char *row_want;
     int       *order, *count;
     float     *logits;
@@ -96,7 +98,7 @@ long long batch_core_kv_budget(const BatchCore *bc) { return bc ? bc->opt.kv_bud
 
 static void slot_release_kv(BatchCore *bc, Slot *sl) {
     prefix_cache_reset(sl->pc);   /* the cached prefix is about to vanish */
-    run_state_kv_release(sl->s, bc->cfg);
+    if (!bc->opt.gpu) run_state_kv_release(sl->s, bc->cfg);
 }
 
 /* KV positions all slots would hold if job started on slot idx. */
@@ -157,7 +159,7 @@ static int kv_make_room(BatchCore *bc, int idx, int match, const BatchCoreJob *j
             if (victim < 0 || sl->s->kv_committed > bc->slots[victim].s->kv_committed) victim = i;
         }
         if (victim >= 0) { slot_release_kv(bc, &bc->slots[victim]); continue; }
-        if (own_c > need && match == 0 && run_state_kv_release(own->s, bc->cfg) > 0) {
+        if (own_c > need && match == 0 && !bc->opt.gpu && run_state_kv_release(own->s, bc->cfg) > 0) {
             prefix_cache_reset(own->pc);
             continue;
         }
@@ -236,6 +238,7 @@ static void step(BatchCore *bc) {
             if (n <= 0) { count[pick] = -1; continue; }
             for (int k = 0; k < n; k++) {
                 bc->row_state[rows + k] = bc->slots[pick].s;
+                bc->row_slot[rows + k] = pick;
                 bc->row_want[rows + k] = (g->step + k >= g->n_prompt - 1);
             }
             count[pick] = n;
@@ -250,7 +253,11 @@ static void step(BatchCore *bc) {
      * faster than a one-row batch and is exactly what generate_ex runs. */
     TernaryError err = TN_OK;
     float *single = NULL;
-    if (rows == 1)
+    if (bc->opt.gpu) {
+        if (vk_model_forward(bc->opt.gpu, bc->row_tok, bc->row_pos, bc->row_slot, bc->row_want, rows,
+                             bc->logits) != 0)
+            err = TN_ERR_UNSUPPORTED;
+    } else if (rows == 1)
         single = transformer_forward(bc->row_tok[0], bc->row_pos[0], bc->cfg, bc->w,
                                      bc->row_state[0], bc->mc, bc->tp);
     else
@@ -373,7 +380,7 @@ static void free_all(BatchCore *bc) {
         free(bc->slots);
     }
     spec_batch_scratch_free(&bc->sb);
-    free(bc->row_tok); free(bc->row_pos); free(bc->row_state); free(bc->row_want);
+    free(bc->row_tok); free(bc->row_pos); free(bc->row_state); free(bc->row_slot); free(bc->row_want);
     free(bc->order); free(bc->count); free(bc->logits);
     free(bc);
 }
@@ -394,11 +401,13 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->row_tok = (int *)malloc((size_t)rows * sizeof(int));
     bc->row_pos = (int *)malloc((size_t)rows * sizeof(int));
     bc->row_state = (RunState **)malloc((size_t)rows * sizeof(RunState *));
+    bc->row_slot = (int *)malloc((size_t)rows * sizeof(int));
     bc->row_want = (unsigned char *)malloc((size_t)rows);
     bc->order = (int *)malloc((size_t)n * sizeof(int));
     bc->count = (int *)malloc((size_t)n * sizeof(int));
     bc->logits = (float *)malloc((size_t)n * (size_t)cfg->vocab_size * sizeof(float));
-    int ok = bc->slots && bc->row_tok && bc->row_pos && bc->row_state && bc->row_want &&
+    if (opt->gpu) bc->pstore = NULL;   /* snapshots copy host KV; the GPU's is on the device */
+    int ok = bc->slots && bc->row_tok && bc->row_pos && bc->row_state && bc->row_slot && bc->row_want &&
              bc->order && bc->count && bc->logits &&
              spec_batch_scratch_alloc(&bc->sb, cfg, rows) == TN_OK;
     if (ok && !slot0_cache->tokens) prefix_cache_init(slot0_cache, slot0->max_seq_len);
@@ -416,6 +425,9 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         prefix_cache_init(&sl->own_pc, sl->s->max_seq_len);
         sl->pc = &sl->own_pc;
     }
+    /* On the GPU the KV lives on the device: mark the host KV resident so
+     * gen_session_start never commits pages nothing reads. */
+    for (int i = 0; ok && opt->gpu && i < n; i++) bc->slots[i].s->kv_committed = bc->slots[i].s->max_seq_len;
     if (!ok) {
         fprintf(stderr, "[parallel] could not set up %d slots (out of memory?)\n", n);
         free_all(bc);

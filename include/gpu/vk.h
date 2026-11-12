@@ -1,0 +1,73 @@
+#ifndef DAVROS_GPU_VK_H
+#define DAVROS_GPU_VK_H
+
+/*
+ * gpu/vk — a small Vulkan compute runtime for davros (2026-11-11, ROADMAP
+ * Stage 5: Vulkan is the first GPU backend).
+ *
+ * Deliberately narrow: one physical device, one compute queue, device-local
+ * buffers addressed by 64-bit device addresses (VK_KHR_buffer_device_address,
+ * core in 1.2), so a dispatch is "pipeline + push constants holding buffer
+ * addresses and sizes" and there are no descriptor sets to manage. Work is
+ * recorded into a command buffer, submitted, and waited on with a fence, on
+ * the calling thread (the engine's device worker; never a libxtc fiber).
+ *
+ * Built only with `make VULKAN=1` (CMake -DDAVROS_VULKAN=ON): DAVROS_HAS_VULKAN.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct VkCtx VkCtx;
+typedef struct VkBuf VkBuf;
+typedef struct VkPipe VkPipe;
+
+/* Opens the Vulkan instance and device. index -1 picks the first discrete
+ * GPU, else the first integrated GPU, else any device (llvmpipe in tests).
+ * Returns NULL with a reason in err (may be NULL). */
+VkCtx *vk_open(int index, char *err, size_t err_cap);
+void   vk_close(VkCtx *c);
+const char *vk_device_name(const VkCtx *c);
+int    vk_is_cpu_device(const VkCtx *c);   /* llvmpipe / SwiftShader */
+uint32_t vk_subgroup_size(const VkCtx *c);
+size_t vk_device_local_bytes(const VkCtx *c);
+
+/* Lists devices on stderr-style lines into buf: "i: name (type)". */
+int    vk_list_devices(char *buf, size_t cap);
+
+/* Device-local buffer of `bytes`; host_visible = also mappable (for uploads
+ * and readback of small buffers). */
+VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible);
+void   vk_buf_free(VkCtx *c, VkBuf *b);
+uint64_t vk_buf_addr(const VkBuf *b);
+size_t vk_buf_size(const VkBuf *b);
+void  *vk_buf_map(VkBuf *b);               /* host_visible buffers only */
+
+/* Copies through a staging buffer (blocking; for weights and tests). */
+int vk_upload(VkCtx *c, VkBuf *dst, size_t dst_off, const void *src, size_t bytes);
+int vk_download(VkCtx *c, const VkBuf *src, size_t src_off, void *dst, size_t bytes);
+
+/* A compute pipeline from SPIR-V words; push_bytes is the push-constant size
+ * (<= 128); spec[i] is the value of specialization constant id i (n_spec <=
+ * 8; by convention id 0 is the workgroup width). */
+VkPipe *vk_pipe_new(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint32_t push_bytes,
+                    const uint32_t *spec, uint32_t n_spec);
+void    vk_pipe_free(VkCtx *c, VkPipe *p);
+
+/* Command recording on the context's one command buffer. begin -> dispatch /
+ * barrier ... -> submit_wait. Not thread-safe; one recorder at a time. */
+int  vk_begin(VkCtx *c);
+void vk_dispatch(VkCtx *c, const VkPipe *p, const void *push, uint32_t gx, uint32_t gy, uint32_t gz);
+void vk_barrier(VkCtx *c);                  /* compute writes -> compute reads */
+void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_off, size_t bytes);
+int  vk_submit_wait(VkCtx *c);              /* returns 0, or -1 on device loss / timeout */
+
+/* DAVROS_VK_PROFILE=1 at vk_open: every dispatch is timed with GPU
+ * timestamps. vk_profile_report prints per-pipeline time per submit (and the
+ * host's begin-to-fence time) for the named pipes, then resets the totals. */
+int  vk_profiling(const VkCtx *c);
+void vk_pipe_set_name(VkPipe *p, const char *name);
+void vk_profile_report(VkCtx *c, VkPipe *const *pipes, int n, FILE *f);
+
+#endif /* DAVROS_GPU_VK_H */

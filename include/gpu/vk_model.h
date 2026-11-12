@@ -1,0 +1,51 @@
+#ifndef DAVROS_GPU_VK_MODEL_H
+#define DAVROS_GPU_VK_MODEL_H
+
+/*
+ * gpu/vk_model — a dense transformer's forward pass on a Vulkan device
+ * (2026-11-11, ROADMAP Stage 5, first slice).
+ *
+ * Supported: the generic dense path (Llama, SmolLM2, Qwen2/3-dense, Mistral)
+ * with F32, F16 or Q8_0 projection weights, plain RoPE (NORM or NEOX, no
+ * YaRN), optional Q/K/V bias, SiLU or ReLU^2 gate. Everything else stays on
+ * the CPU (vk_model_supported says why).
+ *
+ * Weights are uploaded once. Each slot (a concurrent sequence, the batch
+ * core's slots) owns an F32 KV cache on the device, [layer][kv_head][pos][hd].
+ * vk_model_forward runs one batched step: n rows (token, position, slot),
+ * every layer, and returns logits for the rows that want them. Embedding
+ * rows are gathered on the host (the table stays in host memory).
+ *
+ * Threading: one caller at a time, on the device worker thread.
+ */
+
+#include "core/config.h"
+#include "core/moe_config.h"
+#include "core/weights.h"
+#include "gpu/vk.h"
+#include <stddef.h>
+
+typedef struct VkModel VkModel;
+
+/* NULL when the model can be run on the device, else the reason. */
+const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc);
+
+/* Uploads the weights and allocates KV for n_slots sequences of max_seq
+ * positions and scratch for max_rows rows per step. Returns NULL (reason in
+ * err) on failure. The context must outlive the model. */
+VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
+                         int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
+void vk_model_free(VkModel *m);
+
+/* One step. tokens/pos/slot have n entries; want[i] != 0 for rows whose
+ * logits are returned, packed in order into logits [n_want x vocab].
+ * Returns 0, or -1 on a device error. */
+int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *slot,
+                     const unsigned char *want, int n, float *logits);
+
+/* Bytes of device memory the model holds (weights + KV + scratch). */
+size_t vk_model_device_bytes(const VkModel *m);
+/* With DAVROS_VK_PROFILE=1: per-kernel GPU time since the last report. */
+void vk_model_profile_report(VkModel *m, FILE *f);
+
+#endif /* DAVROS_GPU_VK_MODEL_H */

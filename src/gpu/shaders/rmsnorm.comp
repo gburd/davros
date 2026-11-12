@@ -1,0 +1,15 @@
+#version 450
+// out[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w, one workgroup per row.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P { uint64_t x, w, out_; uint n, rows; float eps; } p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= p.rows) return;
+    F32Buf X = F32Buf(p.x), W = F32Buf(p.w), O = F32Buf(p.out_);
+    float ss = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL) { float v = X.v[r * p.n + i]; ss += v * v; }
+    ss = wg_sum(ss);
+    float sc = 1.0 / sqrt(ss / float(p.n) + p.eps);
+    for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL) O.v[r * p.n + i] = X.v[r * p.n + i] * sc * W.v[i];
+}

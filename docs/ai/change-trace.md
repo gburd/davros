@@ -1,8 +1,28 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-10. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-11. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-11 — Vulkan backend (`--device vulkan`)
+- New: `include/gpu/{vk,vk_model}.h`, `src/gpu/{vk,vk_model}.c`, `src/gpu/shaders/*.comp`
+  (matvec, matmul, rmsnorm, rope, kv_store, attn, silu_mul, add; `common.glsl`),
+  `tools/spv_to_c.py`, `tests/test_vk_model.c`. Makefile `VULKAN=1` (`GLSLC`, `VK_HEADERS`,
+  `VK_LOADER`), CMake `-DDAVROS_VULKAN=ON`; without them the gpu sources compile as stubs.
+- `engine/batch_core`: `BatchCoreOptions.gpu`, a slot index per row, the GPU forward in
+  `step()`, no host KV commits and no prompt store on the GPU. `api/http_server`
+  `start_parallel` builds the batch core even at `--parallel 1` on a GPU. `cli/main.c` opens
+  the device, sizes the per-slot context to device memory, uploads the model, frees it after
+  the server stops. `--device`, `--list-devices` (args, help, `davros_config.c`),
+  `/v1/config` `features.device`. `tests/e2e_parallel.sh` takes `E2E_PARALLEL_ARGS`.
+- `DAVROS_VK_PROFILE=1`: GPU timestamps per dispatch (`vk_model_profile_report`).
+- Verified: `test_vk_model` 33/33 on llvmpipe (werk, floki), Intel Iris Xe and RTX 3070 Ti
+  (floki) for SmolLM2-135M Q8_0/F16 and 1.7B Q8_0 (relative L2 < 3e-5, same argmax, 16 greedy
+  tokens identical); `E2E_PARALLEL_ARGS="--device vulkan" tests/e2e_parallel.sh
+  models/smollm2.gguf` 6/6 on llvmpipe (GPU text identical to the CPU server's).
+- RTX 3070 Ti, SmolLM2-1.7B Q8_0, ctx 512: decode 110 tok/s (1 sequence), 270 tok/s (16);
+  llama.cpp Vulkan (7d7f028) on the same GPU: tg128 145 tok/s, 16 sequences 651 tok/s, pp512
+  6554 tok/s against davros's 900.
 
 ### 2026-11-10 — Jinja engine rewritten against Jinja2; corpus test; chat_template_render()
 - `src/tokenizer/chat_template.cpp` rewritten (limits from SECTION 0 kept and extended:

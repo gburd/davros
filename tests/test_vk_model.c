@@ -1,0 +1,148 @@
+/*
+ * tests/test_vk_model.c — the Vulkan forward pass against the CPU one
+ * (2026-11-11). Needs a Vulkan build (make VULKAN=1) and a model
+ * (DAVROS_TEST_MODEL or models/smollm2-q8_0.gguf); skipped otherwise. Any
+ * Vulkan device works, llvmpipe included, so CI checks the shaders without a
+ * GPU. DAVROS_VK_DEVICE=n picks a device.
+ *
+ * Checked, for single rows and batches mixing two slots and positions:
+ *   - logits agree with transformer_forward / transformer_forward_multi_ex
+ *     (relative L2 error and the same argmax);
+ *   - greedy generation of 16 tokens gives the same token ids.
+ */
+#include "test_harness.h"
+#include "cli/model_load.h"
+#include "gpu/vk.h"
+#include "gpu/vk_model.h"
+#include "math/simd_dispatch.h"
+#include "threading/thread_pool.h"
+#include "tokenizer/tokenizer_gguf.h"
+#include "transformer/forward.h"
+#include "transformer/dense_matmul_dispatch.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int argmax(const float *x, int n) {
+    int b = 0;
+    for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i;
+    return b;
+}
+
+static double rel_l2(const float *a, const float *b, int n) {
+    double num = 0, den = 0;
+    for (int i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
+    return sqrt(num / (den > 0 ? den : 1));
+}
+
+int main(void) {
+    tn_simd_init();
+    /* The CPU's Q8_0 integer dots round activations to 8 bits (as llama.cpp
+     * does); the GPU uses F32 activations. Compare against the CPU's
+     * F32-activation Q8_0 kernel, so any difference is the GPU's. */
+    tn_q8_0_f32_activations = 1;
+#if !defined(DAVROS_HAS_VULKAN)
+    printf("  (built without Vulkan: make VULKAN=1) skipped\n");
+    TEST_SUMMARY();
+#else
+    const char *path = getenv("DAVROS_TEST_MODEL");
+    if (!path) path = "models/smollm2-q8_0.gguf";
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("  (no model at %s) skipped\n", path); TEST_SUMMARY(); }
+    fclose(f);
+    char err[256] = "";
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    if (!vk) { printf("  (no Vulkan device: %s) skipped\n", err); TEST_SUMMARY(); }
+    printf("  device: %s\n", vk_device_name(vk));
+
+    ThreadPool *tp = threadpool_create(4);
+    static LoadedModel M;
+    memset(&M, 0, sizeof(M));
+    TEST_ASSERT(load_gguf_model(&M, path, true, 0, tp, false) == TN_OK, "load model");
+    const char *why = vk_model_supported(&M.config, &M.weights, &M.moe_config);
+    if (why) {
+        printf("  (model not supported on the GPU: %s) skipped\n", why);
+        loaded_model_free(&M); threadpool_destroy(tp); vk_close(vk);
+        TEST_SUMMARY();
+    }
+    int max_seq = 128, V = M.config.vocab_size;
+    VkModel *gm = vk_model_create(vk, &M.config, &M.weights, 2, max_seq, 32, err, sizeof(err));
+    TEST_ASSERT(gm != NULL, "upload the model");
+    if (!gm) {
+        printf("  %s\n", err);
+        loaded_model_free(&M); threadpool_destroy(tp); vk_close(vk);
+        TEST_SUMMARY();
+    }
+    printf("  device memory: %.1f MB\n", (double)vk_model_device_bytes(gm) / 1e6);
+
+    /* 1. One row at a time, slot 0, positions 0..7: logits vs the CPU. */
+    static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
+    float *gl = (float *)malloc((size_t)24 * V * sizeof(float));
+    double worst = 0;
+    int same_top = 1;
+    M.state->current_pos = 0;
+    for (int p = 0; p < 8; p++) {
+        int slot = 0;
+        unsigned char want = 1;
+        TEST_ASSERT(vk_model_forward(gm, &toks[p], &p, &slot, &want, 1, gl) == 0, "gpu step");
+        const float *cl = transformer_forward(toks[p], p, &M.config, &M.weights, M.state, &M.moe_config, tp);
+        double e = rel_l2(gl, cl, V);
+        if (e > worst) worst = e;
+        if (argmax(gl, V) != argmax(cl, V)) same_top = 0;
+    }
+    printf("  single rows: worst relative L2 %.2e, argmax %s\n", worst, same_top ? "same" : "differs");
+    TEST_ASSERT(worst < 1e-3, "single-row logits match the CPU (relative L2 < 1e-3)");
+    TEST_ASSERT(same_top, "single-row argmax matches the CPU at every position");
+
+    /* 2. A batch: slot 1 prefills the same 8 tokens in one step; its last
+     * row's logits equal slot 0's position-7 logits (same history). */
+    int pos8[8], slot8[8];
+    unsigned char want8[8];
+    for (int i = 0; i < 8; i++) { pos8[i] = i; slot8[i] = 1; want8[i] = i == 7; }
+    TEST_ASSERT(vk_model_forward(gm, toks, pos8, slot8, want8, 8, gl + V) == 0, "gpu prefill step");
+    const float *cl = M.state->logits;   /* CPU position 7 from part 1 */
+    double eb = rel_l2(gl + V, cl, V);
+    printf("  batched prefill: relative L2 %.2e vs the CPU\n", eb);
+    TEST_ASSERT(eb < 1e-3 && argmax(gl + V, V) == argmax(cl, V), "batched prefill matches one-row steps");
+
+    /* 3. Greedy 16 tokens: GPU (slot 0, continuing at 8) vs CPU. */
+    int gt = argmax(cl, V), ct = gt, same = 1;
+    int seq[24];
+    memcpy(seq, toks, sizeof(toks));
+    for (int p = 8; p < 24; p++) {
+        int slot = 0;
+        unsigned char want = 1;
+        seq[p] = gt;
+        TEST_ASSERT(vk_model_forward(gm, &gt, &p, &slot, &want, 1, gl) == 0, "gpu decode");
+        const float *c2 = transformer_forward(ct, p, &M.config, &M.weights, M.state, &M.moe_config, tp);
+        gt = argmax(gl, V);
+        ct = argmax(c2, V);
+        if (gt != ct) { same = 0; printf("  diverged at position %d: gpu %d cpu %d\n", p, gt, ct); break; }
+    }
+    TEST_ASSERT(same, "greedy decode: same 16 tokens on the GPU and the CPU");
+
+    /* 4. 24 rows in one step (the tiled matmul, more than 16 rows) with
+     * logits on every row: slot 1 replays the 24 tokens; the last row equals
+     * the CPU's position-23 logits. */
+    if (same) {
+        int pos24[24], slot24[24];
+        unsigned char want24[24];
+        for (int i = 0; i < 24; i++) { pos24[i] = i; slot24[i] = 1; want24[i] = 1; }
+        TEST_ASSERT(vk_model_forward(gm, seq, pos24, slot24, want24, 24, gl) == 0, "gpu 24-row step");
+        double e24 = rel_l2(gl + (size_t)23 * V, M.state->logits, V);
+        printf("  24-row step: relative L2 %.2e vs the CPU\n", e24);
+        TEST_ASSERT(e24 < 1e-3 && argmax(gl + (size_t)23 * V, V) == argmax(M.state->logits, V),
+                    "24-row step (tiled matmul) matches the CPU");
+    }
+
+    free(gl);
+    vk_model_free(gm);
+    loaded_model_free(&M);
+    threadpool_destroy(tp);
+    vk_close(vk);
+    TEST_SUMMARY();
+#endif
+}

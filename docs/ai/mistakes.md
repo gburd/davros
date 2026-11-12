@@ -3,7 +3,18 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-10.
+> Last updated: 2026-11-11.
+
+### 2026-11-11 — Workgroup reduction dropped partials; a global defined inside an ISA #if
+- The shaders' `wg_sum`/`wg_max` stored one partial per subgroup and then read only partial
+  `[gl_SubgroupInvocationID]`, which assumes at most as many subgroups as lanes. llvmpipe has
+  subgroups of 8 (32 partials for a 256-wide group), so results were wrong there and right on
+  the NVIDIA GPU. Every invocation now adds all `gl_NumSubgroups` partials. Prevention: run the
+  GPU test on llvmpipe as well as a real GPU; subgroup size differs (8, 16, 32, 64).
+- `tn_q8_0_f32_activations` was first defined below the last `#include` of
+  `parallel_matmul.c`, inside `#if TN_HAS_AVX512VNNI`: the build linked on werk (AVX-512) and
+  failed on floki (Alder Lake, no AVX-512). Prevention: define globals at file scope, outside
+  ISA blocks, and build on a host without AVX-512 before committing.
 
 ### 2026-11-11 — Restart recovery assumed the engine only dies at its receive
 - The P3 recovery code handled jobs that were queued or started, and the simulation's chaos

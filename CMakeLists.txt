@@ -375,6 +375,12 @@ set(API_SOURCES
     src/engine/device_worker.c
 )
 
+# Vulkan backend (--device vulkan): compiled as stubs unless DAVROS_VULKAN=ON.
+set(GPU_SOURCES
+    src/gpu/vk.c
+    src/gpu/vk_model.c
+)
+
 set(RAG_SOURCES
     src/rag/auto_retrieve.c
     src/rag/auto_save.c
@@ -431,7 +437,37 @@ set(SOURCES
     ${UPDATE_SOURCES}
     ${BRAND_SOURCES}
     ${EVAL_SOURCES}
+    ${GPU_SOURCES}
 )
+
+# `-DDAVROS_VULKAN=ON` (Makefile: VULKAN=1): shaders compiled with glslc and
+# embedded as C arrays, libvulkan linked.
+option(DAVROS_VULKAN "Build the Vulkan GPU backend (--device vulkan)" OFF)
+if(DAVROS_VULKAN)
+    find_package(Vulkan REQUIRED)
+    find_program(GLSLC glslc REQUIRED)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    file(GLOB DAVROS_SHADERS CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/gpu/shaders/*.comp")
+    set(DAVROS_SPVS)
+    foreach(SH ${DAVROS_SHADERS})
+        get_filename_component(SH_NAME ${SH} NAME_WE)
+        set(SPV ${CMAKE_BINARY_DIR}/gpu/${SH_NAME}.spv)
+        add_custom_command(OUTPUT ${SPV}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/gpu
+            COMMAND ${GLSLC} --target-env=vulkan1.2 -O -I${CMAKE_SOURCE_DIR}/src/gpu/shaders -o ${SPV} ${SH}
+            DEPENDS ${SH} ${CMAKE_SOURCE_DIR}/src/gpu/shaders/common.glsl)
+        list(APPEND DAVROS_SPVS ${SPV})
+    endforeach()
+    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c ${CMAKE_BINARY_DIR}/gpu/gpu/vk_shaders.h
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/gpu/gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/spv_to_c.py
+                ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c ${CMAKE_BINARY_DIR}/gpu/gpu/vk_shaders.h ${DAVROS_SPVS}
+        DEPENDS ${DAVROS_SPVS} ${CMAKE_SOURCE_DIR}/tools/spv_to_c.py)
+    list(APPEND SOURCES ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c)
+    add_compile_definitions(DAVROS_HAS_VULKAN)
+    include_directories(${CMAKE_BINARY_DIR}/gpu ${Vulkan_INCLUDE_DIRS})
+    link_libraries(Vulkan::Vulkan)
+endif()
 
 # ---------------------------------------------------------------------------
 # Main target

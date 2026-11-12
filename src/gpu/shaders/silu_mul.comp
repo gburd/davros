@@ -1,0 +1,13 @@
+#version 450
+// g = silu(g) * u (act 0) or relu(g)^2 * u (act 1), n elements.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P { uint64_t g, u; uint n, act; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    F32Buf G = F32Buf(p.g), U = F32Buf(p.u);
+    float x = G.v[i];
+    float a = p.act == 1 ? (x > 0.0 ? x * x : 0.0) : x / (1.0 + exp(-x));
+    G.v[i] = a * U.v[i];
+}

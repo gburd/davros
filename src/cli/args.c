@@ -68,6 +68,11 @@ void print_usage(const char *prog_name) {
     printf("  --ctx-size <int>    Context length to allocate (default: auto from free RAM;\n");
     printf("                      capped at the model's own context and the RAM budget)\n");
     printf("  --kv-ram-fraction <f> Share of free RAM the KV cache may use (default 0.60)\n");
+    printf("  --device <d>        Where the model runs: cpu (default), vulkan (the first\n");
+    printf("                      discrete GPU, else integrated), vulkan:N (device N; see\n");
+    printf("                      --list-devices). With --server; dense models with\n");
+    printf("                      F32/F16/Q8_0 weights. Needs a build with VULKAN=1.\n");
+    printf("  --list-devices      List the Vulkan devices and exit.\n");
     printf("  --kv-type <t>       KV cache storage: f32 (default) | i8 (4x smaller, per-row\n");
     printf("                      absmax scale) | i4 (~7x smaller, 32-value groups; needs\n");
     printf("                      head_dim %% 32 == 0, else i8). Dense/GQA attention path\n");
@@ -424,6 +429,12 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 fprintf(stderr, "Error: --attn-parallel-min-ctx must be >= 0\n");
                 return TN_ERR_INVALID_CONFIG;
             }
+        } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+            args->device = argv[++i];
+            if (strcmp(args->device, "cpu") != 0 && strncmp(args->device, "vulkan", 6) != 0) {
+                fprintf(stderr, "Error: --device must be cpu, vulkan or vulkan:N\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
         } else if (strcmp(argv[i], "--kv-type") == 0 && i + 1 < argc) {
             args->kv_type = kv_type_parse(argv[++i]);
             if (args->kv_type < 0) {
@@ -730,6 +741,9 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 fprintf(stderr, "Error: --update-channel must be auto, stable or prerelease\n");
                 return TN_ERR_INVALID_CONFIG;
             }
+        } else if (strcmp(argv[i], "--list-devices") == 0) {
+            args->list_devices = true;   /* like --version: no --model needed */
+            return TN_OK;
         } else if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
             /* Short-circuit: --version must work without --model so the release
              * binary is smoke-testable on a clean machine with no model file.
@@ -751,6 +765,10 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     if (!args->model_path) {
         fprintf(stderr, "Error: --model <path> is required.\n");
         print_usage(argv[0]);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (args->device && strcmp(args->device, "cpu") != 0 && !args->server_mode) {
+        fprintf(stderr, "Error: --device %s runs with --server only so far\n", args->device);
         return TN_ERR_INVALID_CONFIG;
     }
 
