@@ -341,7 +341,7 @@ A second device worker in the same process (§6, P4) needs these fixed first.
 | Main = libxtc loop 0 | 1 | Runs `xtc_app_run`. Every proc lives here: root supervisor, listener, request procs, engine, update checker, config writer. |
 | CPU device thread | 1 | Persistent. Runs one step at a time and is the K-5 caller of `threadpool_dispatch`. |
 | K-5 pool workers | T−1 | Unchanged. |
-| libxtc blocking pool | 4 (`xtc_blocking_pool_size(4)`) | Prompt preparation (template + tokenization), large-body JSON parse, image decode, `--static-dir` reads, config save, update check. |
+| libxtc blocking pool | libxtc's default since 2026-11-12: max(4, CPUs), growing to 64 (was `xtc_blocking_pool_size(4)`) | Prompt preparation (template + tokenization), large-body JSON parse, image decode, `--static-dir` reads, config save, update check. |
 
 Total: T compute threads, as today. T7's role moves to the device thread. T5/T6 become
 fibers on loop 0, and T8 becomes a proc plus a pool call. There are no detached threads.

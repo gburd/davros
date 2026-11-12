@@ -37,7 +37,7 @@ CPU throughput with SIMD-tuned kernels, no GPU.
   built per variant by `dist/configure --with-tls=none --with-accel=no [--with-io-backend=epoll]`
   into `build/xtc/libxtc.a` (Makefile) or an ExternalProject (CMake; an ASan copy for tests),
   statically linked. davros-side settings live in `src/runtime/xtc_rt.c` (256 KiB fiber stacks,
-  4-thread blocking pool). `docs/design/libxtc-architecture.md`: P0 links it, P1/P2 (2026-11-09)
+  self-sizing blocking pool, max(4, CPUs) growing to 64, since 2026-11-12). `docs/design/libxtc-architecture.md`: P0 links it, P1/P2 (2026-11-09)
   run the HTTP server and the generation scheduler on it; P3+ add restart semantics, more devices
   and observability. Clang ASan via nixpkgs needs
   compiler-rt's headers on `CPATH` (libxtc includes `<sanitizer/common_interface_defs.h>`).
