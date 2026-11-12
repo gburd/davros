@@ -9,6 +9,7 @@
 #include "threading/cache_probe.h"
 #include "transformer/attn_tiled.h"
 #include "gpu/vk_model.h"
+#include <xtc_accel.h>
 #include "kv_cache/kv_quant_ops.h"
 #include "brand/block_font.h"
 #include "math/rope.h"
@@ -237,6 +238,22 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "note"); jb_str(&jb, ctx ? ctx->parallel_note : NULL);
     jb_raw(&jb, "}");
     /* --device: "cpu", or the GPU's name with the model on it. */
+    /* Accelerator nodes the kernel exposes (libxtc xtc_accel_probe). */
+    {
+        xtc_accel_dev_t ad[16];
+        int na = 0;
+        (void)xtc_accel_probe(ad, 16, &na);
+        jb_raw(&jb, ","); jb_key(&jb, "accel"); jb_raw(&jb, "[");
+        for (int i = 0; i < na && i < 16; i++) {
+            if (i) jb_raw(&jb, ",");
+            jb_raw(&jb, "{"); jb_key(&jb, "kind"); jb_str(&jb, ad[i].kind == XTC_ACCEL_KIND_NPU ? "npu" : "gpu");
+            jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, ad[i].name);
+            jb_raw(&jb, ","); jb_key(&jb, "node"); jb_str(&jb, ad[i].node);
+            jb_raw(&jb, ","); jb_key(&jb, "driver"); jb_str(&jb, ad[i].driver);
+            jb_raw(&jb, "}");
+        }
+        jb_raw(&jb, "]");
+    }
     jb_raw(&jb, ","); jb_key(&jb, "device"); jb_raw(&jb, "{");
     jb_key(&jb, "kind"); jb_str(&jb, ctx && ctx->gpu_model ? "vulkan" : "cpu");
     jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, ctx && ctx->gpu_model ? ctx->gpu_name : NULL);

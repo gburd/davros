@@ -28,6 +28,7 @@
 #include "runtime/xtc_rt.h"
 #include "gpu/vk.h"
 #include "gpu/vk_model.h"
+#include <xtc_accel.h>
 #include "sampling/watermark_text.h"
 #include "reasoning/best_of.h"
 #include "reasoning/mcts.h"
@@ -161,6 +162,16 @@ int main(int argc, char **argv) {
     if (args.list_devices) {
         char buf[4096];
         int n = vk_list_devices(buf, sizeof(buf));
+        /* The kernel's view (libxtc xtc_accel_probe): DRM render nodes and
+         * accel-subsystem NPUs, whose completion fences libxtc can wait on. */
+        xtc_accel_dev_t ad[16];
+        int na = 0;
+        (void)xtc_accel_probe(ad, 16, &na);
+        printf("%d accelerator node%s (libxtc)%s\n", na, na == 1 ? "" : "s",
+               na == 0 ? ": none, or libxtc built without accel support" : "");
+        for (int i = 0; i < na && i < 16; i++)
+            printf("  %s %s %s%s%s\n", ad[i].kind == XTC_ACCEL_KIND_NPU ? "npu" : "gpu", ad[i].name, ad[i].node,
+                   ad[i].driver[0] ? " driver " : "", ad[i].driver);
         if (n < 0) { printf("No Vulkan: %s\n", "built without Vulkan (make VULKAN=1), or no Vulkan loader"); return 1; }
         printf("%d Vulkan device%s\n%s", n, n == 1 ? "" : "s", buf);
         return 0;
