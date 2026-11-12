@@ -865,7 +865,7 @@ static void handle(Engine *e, void *msg, size_t sz) {
 /* A device job that never returns cannot be cancelled (it is a kernel or a
  * driver call), so the only recovery is a new process: say why, dump the
  * procs for the post-mortem, and exit so the service manager restarts us. */
-static void default_on_hang(EngineShared *sh, int64_t ran_ns) {
+void engine_default_on_hang(EngineShared *sh, int64_t ran_ns) {
     fprintf(stderr, "[engine] a device job has run %.0f s (--step-timeout %d): the device is hung; "
             "exiting so the service manager can restart the server\n",
             (double)ran_ns / 1e9, sh->step_timeout_s);
@@ -884,7 +884,7 @@ static void check_hang(Engine *e) {
     e->hang_reported = 1;
     atomic_store(&e->sh->hung, 1);
     if (e->sh->on_hang) e->sh->on_hang(e->sh, now - e->device_since);
-    else default_on_hang(e->sh, now - e->device_since);
+    else engine_default_on_hang(e->sh, now - e->device_since);
 }
 
 /* ── Restart (P3) ─────────────────────────────────────────────────────── */

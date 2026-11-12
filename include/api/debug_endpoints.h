@@ -15,7 +15,8 @@
  *   GET /debug/tail   the xtc_tail scheduler ring as a dial9 trace (opens in
  *                     the dial9 viewer); recording starts with the server
  *                     when --debug-endpoints is set (XTC_TAIL_ENABLE also works)
- *   GET /debug/trace  xtc_trace's causal message ring in HLC order
+ *   GET /debug/trace  xtc_trace's causal message ring in HLC order, and each
+ *                     proc's recent park/resume sites (xtc_trace_causal_dump)
  *   GET /debug/dump   xtc_dump text: loops, procs, the calling thread's stack
  *   GET /debug/runtime  libxtc's host-tuning advisor (xtc_tuning_check): one
  *                     string per setting that is not in the state libxtc
@@ -49,5 +50,21 @@ int debug_dump_text(char **out, size_t *len);
  * unless XTC_TAIL_ENABLE chose others), xtc_trace and the per-fiber causal
  * ring. Debug cost: xtc_trace serializes its ring writes under a lock. */
 void debug_tail_start(void);
+
+/* Without --debug-endpoints: XTC_TAIL_ENABLE=1|sched|all turns recording on
+ * (zero-code), so the spill below has something to write. Returns 1 if on. */
+int debug_tail_from_env(void);
+
+/* The scheduler trace on the way out: xtc_tail_spill_dial9 into
+ * <state dir>/traces (debug_traces_dir), when recording is on (--debug-
+ * endpoints, or XTC_TAIL_ENABLE) and the ring holds events. `why` names the
+ * occasion in the log line. Returns 1 written, 0 nothing to write, -1 error.
+ * Blocking file I/O: call from a plain thread, or where the process is about
+ * to exit anyway (the hang watchdog). */
+int debug_tail_spill(const char *why);
+
+/* $DAVROS_STATE_DIR/traces, else $XDG_DATA_HOME/davros/traces, else
+ * ~/.local/share/davros/traces. 0, or -1 when none can be derived. */
+int debug_traces_dir(char *buf, size_t cap);
 
 #endif /* DAVROS_API_DEBUG_ENDPOINTS_H */

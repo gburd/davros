@@ -156,6 +156,7 @@ kill -TERM "$SERVER_PID"; wait "$SERVER_PID"; rc=$?; SERVER_PID=
 [ "$rc" = 0 ] && pass "SIGTERM during a hung update check: exits 0" || fail "exit $rc during an update check"
 
 # 6. --debug-endpoints: libxtc's view of the running server.
+export DAVROS_STATE_DIR="$TMP/state"   # the scheduler trace is spilled here at shutdown
 start_server --debug-endpoints || exit 1
 curl -s -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
     -d "$(body 'Hi' 4)"
@@ -179,6 +180,9 @@ curl -s "http://127.0.0.1:$PORT/debug/dump" | grep -q '=== end dump ===' \
 curl -s "http://127.0.0.1:$PORT/debug/trace" | python3 -c \
     'import json,sys; e=json.load(sys.stdin)["events"]; sys.exit(0 if any(x["kind"]=="recv" and x.get("cause") for x in e) and any(x["self_role"]=="engine" for x in e) else 1)' \
     && pass "/debug/trace: causal send/recv chain through the engine" || fail "/debug/trace"
+curl -s "http://127.0.0.1:$PORT/debug/trace" | python3 -c \
+    'import json,sys; c=json.load(sys.stdin)["causal"]; e=[p for p in c if p["role"]=="engine"]; sys.exit(0 if e and any(x["kind"].startswith("park") for x in e[0]["chain"]) else 1)' \
+    && pass "/debug/trace: per-proc park/resume chain (xtc_trace_causal_dump)" || fail "/debug/trace causal"
 curl -s "http://127.0.0.1:$PORT/debug/runtime" | python3 -c \
     'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["checked"] and isinstance(d["tuning"], list) and d["count"] == len(d["tuning"]) else 1)' \
     && pass "/debug/runtime: libxtc host-tuning findings" || fail "/debug/runtime"
@@ -187,6 +191,21 @@ grep -q '^davros_device_step_seconds_p99 [0-9]' "$TMP/m.txt" && grep -q '^davros
     && grep -q '^davros_blocking_pool_wait_seconds_p50 ' "$TMP/m.txt" && ! grep -q '_seconds_p50 histogram' "$TMP/m.txt" \
     && pass "/metrics: libxtc xtc_hist step, hand-off and pool-wait quantiles" || fail "/metrics libxtc stats: $(grep -c davros_device "$TMP/m.txt")"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+seg=$(ls "$TMP/state/traces"/xtc-tail-*.d9 2>/dev/null | head -1)
+[ -n "$seg" ] && [ "$(head -c 3 "$seg")" = "TRC" ] && grep -q "scheduler trace" "$TMP/server.log" \
+    && pass "shutdown spills the scheduler trace to <state dir>/traces ($(wc -c < "$seg") bytes)" \
+    || fail "no trace spilled at shutdown: $(ls "$TMP/state" 2>&1)"
+# The hang watchdog spills it too: one request is one device job without
+# --parallel, so a long one passes --step-timeout 1; the server exits 70.
+export DAVROS_STATE_DIR="$TMP/state-hang"
+start_server --debug-endpoints --step-timeout 1 || exit 1
+curl -s -m 30 -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/completions" -H "Content-Type: application/json" \
+    -d '{"prompt":"Once upon a time","max_tokens":1500,"ignore_eos":true}'
+wait "$SERVER_PID"; rc=$?; SERVER_PID=
+seg=$(ls "$TMP/state-hang/traces"/xtc-tail-*.d9 2>/dev/null | head -1)
+[ "$rc" = 70 ] && [ -n "$seg" ] && grep -q "hung device job: scheduler trace" "$TMP/server.log" \
+    && pass "--step-timeout exit 70 spills the scheduler trace first" || fail "hang: exit $rc, trace '$seg'"
+unset DAVROS_STATE_DIR
 start_server || exit 1
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/debug/procs")" = "404" ] \
     && pass "debug endpoints are off by default (404)" || fail "debug endpoints answer without --debug-endpoints"

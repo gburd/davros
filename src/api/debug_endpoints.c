@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static const char *run_state_name(int s) {
@@ -183,7 +184,54 @@ static int write_dump(int fd) { xtc_dump(fd); return 0; }
 int debug_tail_dial9(char **out, size_t *len) { return capture(write_dial9, out, len); }
 int debug_dump_text(char **out, size_t *len) { return capture(write_dump, out, len); }
 
+/* <state dir>/traces: $DAVROS_STATE_DIR, else $XDG_DATA_HOME/davros, else
+ * ~/.local/share/davros (where davros keeps downloaded models). */
+int debug_traces_dir(char *buf, size_t cap) {
+    const char *d = getenv("DAVROS_STATE_DIR"), *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
+    int n;
+    if (d && *d) n = snprintf(buf, cap, "%s/traces", d);
+    else if (x && *x) n = snprintf(buf, cap, "%s/davros/traces", x);
+    else if (h && *h) n = snprintf(buf, cap, "%s/.local/share/davros/traces", h);
+    else return -1;
+    return (n < 0 || (size_t)n >= cap) ? -1 : 0;
+}
+
+static int g_tail_on;   /* set before the app runs; read at shutdown or on a hang */
+
+static void mkdirs(const char *dir) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        (void)mkdir(tmp, 0700);
+        *p = '/';
+    }
+    (void)mkdir(tmp, 0700);
+}
+
+int debug_tail_spill(const char *why) {
+    if (!g_tail_on || xtc_tail_count() == 0) return 0;
+    char dir[1024];
+    if (debug_traces_dir(dir, sizeof(dir)) != 0) return -1;
+    mkdirs(dir);
+    int rc = xtc_tail_spill_dial9(dir);
+    if (rc == XTC_OK)
+        fprintf(stderr, "[API] %s: scheduler trace (%zu events, dial9) written to %s/xtc-tail-%ld-*.d9\n",
+                why, xtc_tail_count(), dir, (long)getpid());
+    else
+        fprintf(stderr, "[API] %s: could not write the scheduler trace to %s (%d)\n", why, dir, rc);
+    return rc == XTC_OK ? 1 : -1;
+}
+
+int debug_tail_from_env(void) {
+    if (xtc_tail_from_env() == 0) return 0;
+    g_tail_on = 1;
+    return 1;
+}
+
 void debug_tail_start(void) {
+    g_tail_on = 1;
     if (xtc_tail_from_env() == 0) (void)xtc_tail_enable(XTC_TAIL_SCHED | XTC_TAIL_MSG);
     (void)xtc_trace_enable(1);          /* causal message trace, /debug/trace */
     (void)xtc_trace_causal_enable(1);   /* each fiber's recent park sites, in /debug/dump */
@@ -229,12 +277,54 @@ static int trace_cb(const xtc_trace_rec_t *r, void *user) {
     return 0;
 }
 
+static const char *causal_kind(int k) {
+    switch (k) {
+    case XTC_CAUSAL_PARK_MAILBOX: return "park_mailbox";
+    case XTC_CAUSAL_PARK_TIMER:   return "park_timer";
+    case XTC_CAUSAL_PARK_FD:      return "park_fd";
+    case XTC_CAUSAL_RESUME:       return "resume";
+    default:                      return "unknown";
+    }
+}
+
+typedef struct { JsonBuf *jb; int n; } CausalWalk;
+
+static int causal_cb(const xtc_causal_rec_t *r, void *user) {
+    CausalWalk *w = (CausalWalk *)user;
+    if (w->n++) jb_raw(w->jb, ",");
+    jb_raw(w->jb, "{"); jb_key(w->jb, "kind"); jb_str(w->jb, causal_kind(r->kind));
+    jb_raw(w->jb, ","); jb_key(w->jb, "site"); jb_str(w->jb, r->site);
+    jb_raw(w->jb, "}");
+    return 0;
+}
+
+/* The per-fiber park/resume ring (xtc_trace_causal_dump) of every live proc,
+ * labelled where davros knows the role. */
+typedef struct { JsonBuf *jb; const ApiContext *ctx; int n; } CausalProcs;
+
+static int causal_proc_cb(const xtc_proc_info_t *in, void *user) {
+    CausalProcs *c = (CausalProcs *)user;
+    char id[64];
+    pid_str(in->pid, id, sizeof(id));
+    if (c->n++) jb_raw(c->jb, ",");
+    jb_raw(c->jb, "{"); jb_key(c->jb, "pid"); jb_str(c->jb, id);
+    jb_raw(c->jb, ","); jb_key(c->jb, "role"); role_of(c->ctx, in->pid, c->jb);
+    jb_raw(c->jb, ","); jb_key(c->jb, "chain"); jb_raw(c->jb, "[");
+    CausalWalk w = { c->jb, 0 };
+    (void)xtc_trace_causal_dump(in->pid, causal_cb, &w);   /* NOTFOUND if it just exited: empty */
+    jb_raw(c->jb, "]}");
+    return 0;
+}
+
 char *debug_trace_json(const ApiContext *ctx) {
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{\"events\":[");
     TraceWalk w = { &jb, ctx, 0 };
     (void)xtc_trace_dump(trace_cb, &w);
+    jb_raw(&jb, "],"); jb_key(&jb, "causal"); jb_raw(&jb, "[");
+    CausalProcs cp = { &jb, ctx, 0 };
+    (void)xtc_inspect_procs(causal_proc_cb, &cp);
     jb_raw(&jb, "],"); jb_key(&jb, "note");
     jb_str(&jb, "HLC order. Sends from the device worker thread carry no sender (peer null, "
                 "role thread): libxtc gives non-proc threads no trace identity yet");

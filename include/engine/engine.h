@@ -174,7 +174,8 @@ typedef struct EngineShared {
     int                       queue_timeout_s;
     int                       step_timeout_s;  /* hung device job limit; 0 = off */
     /* Called on the engine proc when a device job exceeds step_timeout_s;
-     * NULL = log, dump the procs and _exit(70). Tests substitute their own. */
+     * NULL = engine_default_on_hang. The server spills its xtc_tail ring
+     * first; tests substitute their own. */
     void                    (*on_hang)(struct EngineShared *sh, int64_t ran_ns);
     EngineExclusiveFn         run_exclusive;
     void                     *run_exclusive_ud;
@@ -263,5 +264,8 @@ int engine_job_piece(EngineJob *job, const char *piece);
 
 /* 1 when the job was cancelled (poll from long-running exclusive work). */
 int engine_job_cancelled(EngineJob *job);
+
+/* The hang watchdog's default: log, xtc_dump to stderr, _exit(70). */
+void engine_default_on_hang(EngineShared *sh, int64_t ran_ns);
 
 #endif /* DAVROS_ENGINE_ENGINE_H */

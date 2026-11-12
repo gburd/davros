@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — Scheduler trace spill; causal chains in `/debug/trace`
+- `debug_tail_spill(why)`: `xtc_tail_spill_dial9(<state dir>/traces)` (`debug_traces_dir`:
+  `$DAVROS_STATE_DIR`, `$XDG_DATA_HOME/davros`, `~/.local/share/davros`; directories made
+  0700) when recording is on (`debug_tail_start` for `--debug-endpoints`, or
+  `debug_tail_from_env` = `XTC_TAIL_ENABLE` without it) and the ring is not empty. Called
+  from `api_server_stop` after the app thread is joined, and from the server's `on_hang`
+  (`on_engine_hang` -> spill -> `engine_default_on_hang`, made public in engine.c/.h:
+  `_exit(70)` as before).
+- `/debug/trace` gains `"causal"`: for every proc (`xtc_inspect_procs`, callback runs with no
+  locks held) its `xtc_trace_causal_dump` chain of park/resume sites, with the davros role.
+- Tests: `test_rt_stats` (off: nothing; on: one `TRC` segment in `<state dir>/traces`),
+  `e2e_server_io.sh` (SIGTERM spill; `--step-timeout 1` with a 1500-token request: exit 70
+  and the "hung device job" spill line; causal chain of the engine has park records).
+
 ### 2026-11-12 — Config writer as a supervised `xtc_svr`; per-save temp files
 - `api/config_writer`: a "config" xtc_svr (kept by `runtime/svr_child`, TRANSIENT) takes
   `'S' + body` calls one at a time and runs `api_config_save` through `xtc_blocking_run`; the

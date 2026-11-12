@@ -17,10 +17,15 @@
 #include <xtc.h>
 #include <xtc_app.h>
 #include <xtc_proc.h>
+#include <xtc_tail.h>
+#include <xtc_trace.h>
+
+#include <dirent.h>
 
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct { xtc_app_t *app; int rc, result, device_done; } St;
 
@@ -125,9 +130,67 @@ static void test_debug_runtime(void) {
     free(b);
 }
 
+/* Tail spill (xtc_tail_spill_dial9) into <state dir>/traces: nothing while
+ * recording is off; a dial9 segment once on and the ring holds events. */
+static void events_child(void *arg) {
+    xtc_app_t *app = (xtc_app_t *)arg;
+    for (int i = 0; i < 5; i++) (void)xtc_proc_sleep(1000000LL);   /* park/wake events */
+    xtc_app_stop(app);
+}
+
+static void test_tail_spill(void) {
+    char dir[256], traces[300], got[300];
+    const char *t = getenv("TMPDIR");
+    snprintf(dir, sizeof(dir), "%s/davros-spill-%d", (t && *t) ? t : "/tmp", (int)getpid());
+    setenv("DAVROS_STATE_DIR", dir, 1);
+    snprintf(traces, sizeof(traces), "%s/traces", dir);
+    TEST_ASSERT(debug_traces_dir(got, sizeof(got)) == 0 && strcmp(got, traces) == 0, "state dir from DAVROS_STATE_DIR");
+    TEST_ASSERT_EQ(debug_tail_spill("test"), 0, "recording off: nothing written");
+    unsetenv("XTC_TAIL_ENABLE");
+    TEST_ASSERT_EQ(debug_tail_from_env(), 0, "XTC_TAIL_ENABLE unset: off");
+
+    debug_tail_start();   /* as --debug-endpoints does */
+    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    ao.no_tuning_check = 1;
+    xtc_app_t *app = NULL;
+    TEST_ASSERT_EQ(xtc_app_create(&ao, &app), XTC_OK, "app");
+    if (!app) return;
+    xtc_child_spec_t k = XTC_CHILD_SPEC_INIT;
+    k.name = "events"; k.fn = events_child; k.arg = app; k.policy = XTC_RESTART_TEMPORARY;
+    TEST_ASSERT_EQ(xtc_app_start(app, &k, 1), XTC_OK, "start");
+    (void)xtc_app_run(app);
+    xtc_app_destroy(app);
+
+    TEST_ASSERT(xtc_tail_count() > 0, "the ring has events");
+    TEST_ASSERT_EQ(debug_tail_spill("test"), 1, "spilled");
+    DIR *d = opendir(traces);
+    int files = 0;
+    struct dirent *e;
+    char path[600] = "";
+    while (d && (e = readdir(d)))
+        if (strncmp(e->d_name, "xtc-tail-", 9) == 0) {
+            files++;
+            snprintf(path, sizeof(path), "%s/%s", traces, e->d_name);
+        }
+    if (d) closedir(d);
+    TEST_ASSERT_EQ(files, 1, "one dial9 segment in <state dir>/traces");
+    FILE *f = path[0] ? fopen(path, "rb") : NULL;
+    char magic[4] = { 0 };
+    if (f) { if (fread(magic, 1, 4, f) != 4) magic[0] = 0; fclose(f); }
+    TEST_ASSERT(memcmp(magic, "TRC", 3) == 0, "dial9 magic");
+    xtc_tail_disable();
+    (void)xtc_trace_enable(0);
+    (void)xtc_trace_causal_enable(0);
+    if (path[0]) remove(path);
+    rmdir(traces);
+    rmdir(dir);
+    unsetenv("DAVROS_STATE_DIR");
+}
+
 int main(void) {
     printf("=== libxtc stats (runtime/rt_stats) ===\n");
     RUN_TEST(test_records_and_render);
     RUN_TEST(test_debug_runtime);
+    RUN_TEST(test_tail_spill);
     TEST_SUMMARY();
 }

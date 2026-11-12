@@ -1867,6 +1867,13 @@ static void on_mem_pressure(int level, void *user) {
     (void)xtc_send(engine_pid(ctx), &m, 1);   /* a full mailbox: the next event retries; any thread may look up */
 }
 
+/* --step-timeout: spill the scheduler trace, then the engine's default
+ * (log, xtc_dump, _exit 70). On the engine proc; the process ends. */
+static void on_engine_hang(EngineShared *sh, int64_t ran_ns) {
+    (void)debug_tail_spill("hung device job");
+    engine_default_on_hang(sh, ran_ns);
+}
+
 /* ── App thread and lifecycle ────────────────────────────────────────────── */
 
 typedef struct {
@@ -2019,6 +2026,7 @@ static void *app_thread_main(void *arg) {
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
         ctx->engine.reg = xtc_app_registry(app);
         if (ctx->server_config.debug_endpoints) debug_tail_start();
+        else (void)debug_tail_from_env();   /* XTC_TAIL_ENABLE: spilled at exit */
         if (ctx->update.child.state) {   /* the update checker: an xtc_svr kept by a supervised child */
             update_svr_prepare(&ctx->update, loop, ctx->cls_background);
             kids[n_kids].name = "update";
@@ -2157,6 +2165,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     sh->queue_timeout_s = ctx->server_config.queue_timeout_s;
     sh->step_timeout_s = ctx->server_config.step_timeout_s;
     if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
+    if (!sh->on_hang) sh->on_hang = on_engine_hang;
     start_parallel(ctx);
     sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
     sh->device = device_worker_start("cpu0");
@@ -2283,6 +2292,7 @@ void api_server_stop(ApiContext *ctx) {
     if (ctx->app) (void)xtc_app_shutdown(ctx->app, SHUTDOWN_DRAIN_NS, SHUTDOWN_FORCE_NS, &rep);
     if (ctx->pressure) { (void)xtc_slab_pressure_stop(ctx->pressure); ctx->pressure = NULL; }
     pthread_join(ctx->app_thread, NULL);
+    (void)debug_tail_spill("shutdown");   /* the scheduler trace up to the drain */
     ctx->app_thread_started = 0;
     if (ctx->app) xtc_app_destroy(ctx->app);   /* and its registry */
     ctx->app = NULL;
