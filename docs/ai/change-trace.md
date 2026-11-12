@@ -74,6 +74,19 @@
   (`/tmp/libxtc-reports/16`, probe `reclaim_asan.c`). The test checks the count only when no
   fake stack is in use.
 
+### 2026-11-12 — Serving cost of the request-proc changes (gate, registry, scope, userdata, mctx)
+- ec2 c7i.8xlarge, SmolLM2-135M Q8_0, `--parallel 16 --threads 8` (server on CPUs 0-15,
+  client on 16-23), `/scratch/davros/prof/load2.py` (64 output tokens, ~32-word prompts; c1: 12
+  requests, c16: 64), base = master 0fa63f9 and new interleaved, 3 rounds each, two sets (another
+  worker shared the host):
+  - items 1, 2, 4, 5 (0ea93ef): c1 253.3 -> 254.6 out tok/s (+0.5 %), c16 866.5 -> 859.7 (-0.8 %);
+  - all items (a9ac658): c1 258.7 -> 254.8 (-1.5 %), c16 912.4 -> 909.5 (-0.3 %).
+  Round-to-round spread is 2-5 % at c1 and up to 13 % at c16, so no change is measurable. Per
+  request the new work is a gate enter/leave (one mutex each), two `xtc_pg` joins/leaves (registry
+  mutex), a scope open/close, one `xtc_reg_whereis` per engine lookup (about three per chat
+  request) and two `xtc_mctx` allocations instead of `malloc`. That is microseconds against a
+  250 ms generation.
+
 ### 2026-11-12 — Request buffers in the request proc's `xtc_mctx`, metered
 - `request_main` takes `xtc_proc_mctx()`, attaches it to `ApiContext.req_mem` with
   `xtc_res_attach_mctx` (no cap: `mem_bytes = 0`; the body limit bounds each request) and
@@ -138,8 +151,10 @@
   `engine_admit`, `engine_call`, `engine_wait_restart` (still a 2 ms poll: no wait-for-name,
   report 08), the fence waiter's DONE, the request path, `/ready`, `/metrics` mailbox depth and
   the PSI callback. `EngineShared.pid` stays for `/debug/procs` labels (x2-svc's file) and
-  tests. A request that arrives while no engine is registered (between a crash and the restart)
-  waits for the new one instead of answering 503.
+  tests. A request that arrives while no engine is registered (between a crash and the restart,
+  the reaper having dropped the name) waits for the new one with `engine_wait_restart`: before,
+  the dead pid stayed published, and the request followed the restart through the DOWN its
+  monitor got at once, so the behaviour is the same.
 - The reaper is a supervised child, not a plain proc: a proc that never returns kept the
   single-loop app's loop running after the supervisor gave up (the restart-intensity test hung).
   It does not return on the shutdown message; the listener kills it after its drain.
