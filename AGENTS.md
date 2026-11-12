@@ -30,6 +30,8 @@
 - Third-party skill plugins **superpowers** and **mattpocock-skills** are used (per-tool install commands in `docs/ai/tool-sync-policy.md`); repo rules override them — see `docs/ai/tool-sync-policy.md` § Third-party skill plugins.
 
 ## Build / run (verified)
+Run these on the dev host (EC2 melody or a tailnet machine), not on werk:
+`/scratch/davros/aws/ec2run.sh <worktree> '<cmd>'` (see `docs/ai/engineering-rules.md`).
 ```bash
 make release CC=gcc && make test CC=gcc && make debug CC=gcc   # repeat CC=clang
 ./davros --model models/<m>.gguf --prompt "..." --max-tokens 16 --temperature 0 --threads 4

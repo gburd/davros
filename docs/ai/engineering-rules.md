@@ -1,6 +1,6 @@
 # Engineering Rules — davros
 
-> Canonical source of truth. Adapters reference this. Last updated: 2026-10-18.
+> Canonical source of truth. Adapters reference this. Last updated: 2026-11-12.
 
 ## Modularity
 - Smallest sensible units: small functions, single responsibility, explicit interfaces.
@@ -46,6 +46,11 @@
   Portable prefetch via `TN_PREFETCH_T1`; never raw `_mm_prefetch` outside x86 guards.
 
 ## Verification (definition of done)
+
+Where it runs (owner, 2026-11-12): builds, tests and benchmarks run on a dev host (the EC2 host
+in the melody account, or a tailnet machine), not on werk; `/scratch/davros/aws/ec2run.sh
+<worktree> '<cmd>'` mirrors a worktree there. The EC2 host's stock Ubuntu gcc and clang are
+the reference toolchains (nix's clang hid a test-link failure, mistakes 2026-11-12).
 A change is done only when:
 1. `make release CC=gcc && make test CC=gcc && make debug CC=gcc` pass, **and** the same for
    `CC=clang` (clang ASan is stricter — e.g. 256-bit VNNI needs `-mavx512vl`). For a change

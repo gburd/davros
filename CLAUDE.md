@@ -32,6 +32,8 @@
 - Third-party skill plugins **superpowers** and **mattpocock-skills** are enabled (`.claude/settings.json`); repo rules override them — see `docs/ai/tool-sync-policy.md` § Third-party skill plugins.
 
 ## Build / run (verified)
+Run these on the dev host (EC2 melody or a tailnet machine), not on werk:
+`/scratch/davros/aws/ec2run.sh <worktree> '<cmd>'` (see `docs/ai/engineering-rules.md`).
 ```bash
 make release CC=gcc && make test CC=gcc && make debug CC=gcc   # repeat CC=clang
 make test-tsan CC=gcc     # concurrency changes only (thread pool / parallel matmul / API mutex)

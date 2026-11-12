@@ -3,7 +3,7 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-11.
+> Last updated: 2026-11-12.
 
 ### 2026-11-12 — clang test linking only worked with nix's clang
 - `make test CC=clang` passed on werk, where clang came from `nix shell nixpkgs#clang`, and
