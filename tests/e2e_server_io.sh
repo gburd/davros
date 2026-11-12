@@ -117,7 +117,7 @@ kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 # (an unroutable --update-api; curl gives up after 5 s) does not hold GET
 # /v1/update, which answers from the server's copy.
 start_server_upd() {
-    XDG_CACHE_HOME="$TMP/cache" CI= DO_NOT_TRACK= DAVROS_NO_UPDATE_CHECK= \
+    XDG_CACHE_HOME="$TMP/cache" CI= DO_NOT_TRACK= DAVROS_NO_UPDATE_CHECK= DAVROS_CONFIG="$TMP/davros.toml" \
         $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --debug-endpoints \
         --update-api https://10.255.255.1 > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
@@ -138,6 +138,20 @@ PY
 curl -s "http://127.0.0.1:$PORT/debug/procs" | python3 -c \
     'import json,sys; sys.exit(0 if "update" in {p["role"] for p in json.load(sys.stdin)["procs"]} else 1)' \
     && pass "/debug/procs labels the update server" || fail "/debug/procs: no update server"
+# 5c. POST /v1/config/defaults through the "config" xtc_svr: 8 saves at once
+# all land in the file (DAVROS_CONFIG points the server at a scratch file).
+for i in 0 1 2 3 4 5 6 7; do
+    curl -s -o "$TMP/cfg$i.json" -w '%{http_code}\n' -X POST "http://127.0.0.1:$PORT/v1/config/defaults" \
+        -H "Content-Type: application/json" -d "{\"key\":\"seed\",\"value\":$((100 + i))}" > "$TMP/cfg$i.code" &
+done
+wait $(jobs -p | grep -v "^$SERVER_PID$")
+codes=$(cat "$TMP"/cfg?.code | sort | uniq -c | tr -s ' ')
+seed=$(awk -F' = ' '/^seed/{print $2}' "$TMP/davros.toml" 2>/dev/null)
+[ "$codes" = " 8 200" ] && [ -n "$seed" ] && [ "$seed" -ge 100 ] && [ "$seed" -le 107 ] \
+    && pass "8 concurrent config saves: all 200, file has seed = $seed" || fail "config saves: $codes, seed '$seed'"
+curl -s "http://127.0.0.1:$PORT/debug/procs" | python3 -c \
+    'import json,sys; sys.exit(0 if "config" in {p["role"] for p in json.load(sys.stdin)["procs"]} else 1)' \
+    && pass "/debug/procs labels the config server" || fail "/debug/procs: no config server"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID"; rc=$?; SERVER_PID=
 [ "$rc" = 0 ] && pass "SIGTERM during a hung update check: exits 0" || fail "exit $rc during an update check"
 

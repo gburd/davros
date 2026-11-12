@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — Config writer as a supervised `xtc_svr`; per-save temp files
+- `api/config_writer`: a "config" xtc_svr (kept by `runtime/svr_child`, TRANSIENT) takes
+  `'S' + body` calls one at a time and runs `api_config_save` through `xtc_blocking_run`; the
+  reply is `int status` + JSON. `POST /v1/config/defaults` is `config_writer_save`
+  (`xtc_svr_call`, 10 s) instead of `run_on_pool(pool_config_save)`; 503 if no answer.
+  `config_endpoint.c`'s `g_save_lock` is gone (the server's mailbox serialises saves).
+- `davros_config_save` and `update_cache_save` write a `mkstemp` temp file instead of a
+  fixed `<path>.tmp` (mistakes.md 2026-11-12).
+- Measured (EC2 c7i, idle server, 200 sequential saves x 3 interleaved rounds): 0.724 ->
+  0.752 ms mean per save; the xtc_svr hop adds about 0.03 ms. Kept.
+- Tests: `tests/test_config_writer.c` (16 concurrent saves -> 16 x 200, every key in the file;
+  2 procs x 20 saves of a 4 KB value with a reader thread: 0 torn of about 3000 reads; kill ->
+  restart -> save works; drain), `e2e_server_io.sh` (8 concurrent POSTs all 200; role
+  `config`); TSan clean.
+
 ### 2026-11-12 — Update checker as a supervised `xtc_svr`
 - `update/update_svr` (state `UpdateSvr` in `ApiContext.update`, survives restarts): handle_call
   `G`+force answers `{UpdateInfo, UpdateOptions, checking}` from memory and may start a check;

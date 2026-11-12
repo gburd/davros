@@ -57,6 +57,7 @@ static int proc_cb(const xtc_proc_info_t *in, void *user) {
     const char *role = xtc_pid_eq(in->pid, engine) ? "engine"
                      : xtc_pid_eq(in->pid, listener) ? "listener"
                      : xtc_pid_eq(in->pid, xtc_atomic_pid_load(&w->ctx->update.child.pid)) ? "update"
+                     : xtc_pid_eq(in->pid, xtc_atomic_pid_load(&w->ctx->config_writer.child.pid)) ? "config"
                      : xtc_pid_eq(in->pid, xtc_atomic_pid_load(&w->ctx->engine.fence_waiter)) ? "gpu-fence" : NULL;
     if (w->n++) jb_raw(w->jb, ",");
     jb_raw(w->jb, "{"); jb_key(w->jb, "pid"); jb_str(w->jb, id);
@@ -205,6 +206,7 @@ static void role_of(const ApiContext *ctx, xtc_pid_t p, JsonBuf *jb) {
     if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->engine.pid))) { jb_str(jb, "engine"); return; }
     if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->listener_pid))) { jb_str(jb, "listener"); return; }
     if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->update.child.pid))) { jb_str(jb, "update"); return; }
+    if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->config_writer.child.pid))) { jb_str(jb, "config"); return; }
     if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->engine.fence_waiter))) { jb_str(jb, "gpu-fence"); return; }
     jb_raw(jb, "null");
 }

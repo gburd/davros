@@ -143,6 +143,9 @@
 /* GET /v1/update waits this long for the "update" server (it answers from
  * memory; the wait covers a restart). */
 #define UPDATE_CALL_NS       (2LL * 1000 * 1000 * 1000)
+/* POST /v1/config/defaults: saves queue behind each other in the "config"
+ * server; one is a few file operations. */
+#define CONFIG_CALL_NS       (10LL * 1000 * 1000 * 1000)
 
 struct ChatOut;
 
@@ -310,12 +313,6 @@ static void send_sse_error(Conn *c, const char *why) {
 
 typedef struct { const ApiContext *ctx; const char *body; int status; char *json; int force; } PoolCall;
 
-static int pool_config_save(void *arg) {
-    PoolCall *p = (PoolCall *)arg;
-    p->json = api_config_save(p->ctx, p->body, &p->status);
-    return 0;
-}
-
 static int pool_watermark(void *arg) {
     PoolCall *p = (PoolCall *)arg;
     p->json = api_watermark_detect(p->ctx, p->body, &p->status);
@@ -423,7 +420,8 @@ static int handle_watermark_detect(Conn *c, const char *body_start, size_t body_
     return pc.status;
 }
 
-/* Phase 40.3: save a server default to the config file (file I/O on the pool). */
+/* Phase 40.3: save a server default to the config file: an xtc_svr_call to
+ * the "config" server, which runs the file I/O on the pool, one save at a time. */
 static int handle_config_save(Conn *c, const char *body_start, size_t body_len,
                               const char *content_type, const char *origin, const char *host,
                               ApiContext *ctx, const char *extra_headers) {
@@ -434,12 +432,12 @@ static int handle_config_save(Conn *c, const char *body_start, size_t body_len,
     }
     char *body = copy_body(c, body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
-    PoolCall pc = { ctx, body, 500, NULL, 0 };
-    int busy = run_on_pool(pool_config_save, &pc);
+    int status = 500;
+    char *json = config_writer_save(&ctx->config_writer, body, CONFIG_CALL_NS, &status);
     free_body(c);
-    if (busy) return pool_busy(c, extra_headers);
-    send_json_heap(c, pc.status, pc.json, extra_headers);
-    return pc.status;
+    if (!json) return pool_busy(c, extra_headers);
+    send_json_heap(c, status, json, extra_headers);
+    return status;
 }
 
 /* GET /v1/update, POST /v1/update/check: an xtc_svr_call to the "update"
@@ -2029,6 +2027,13 @@ static void *app_thread_main(void *arg) {
             kids[n_kids].policy = XTC_RESTART_TRANSIENT;
             n_kids++;
         }
+        /* The config writer: an xtc_svr that owns the config file's writes. */
+        config_writer_prepare(&ctx->config_writer, loop, ctx->cls_background);
+        kids[n_kids].name = "config";
+        kids[n_kids].fn = svr_child_main;
+        kids[n_kids].arg = &ctx->config_writer.child;
+        kids[n_kids].policy = XTC_RESTART_TRANSIENT;
+        n_kids++;
     }
     if (ok) ok = xtc_app_start(app, kids, n_kids) == XTC_OK;
     /* Off where the OS has no PSI, and today for every non-root process:
@@ -2136,6 +2141,8 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
                           ctx->server_config.prompt_cache_min_tokens);
         ctx->prompt_store_ready = 1;
     }
+
+    config_writer_init(&ctx->config_writer, ctx);
 
     EngineShared *sh = &ctx->engine;
     sh->cfg = ctx->cfg;
@@ -2304,4 +2311,5 @@ void api_server_stop(ApiContext *ctx) {
     server_config_free(&ctx->server_config);
     metrics_fini(&ctx->metrics);
     update_svr_fini(&ctx->update);
+    config_writer_fini(&ctx->config_writer);
 }

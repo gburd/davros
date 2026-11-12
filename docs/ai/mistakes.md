@@ -29,6 +29,19 @@
   C++ driver links. Fix: compile tests as C, link with `$(CXX)`. Prevention: run the matrix on
   a stock distribution toolchain, not only the nix one (the EC2 dev host now does).
 
+### 2026-11-12 — Two config writers shared one temp file name
+- `davros_config_save` wrote `<path>.tmp` and renamed it over the config file; the update
+  cache did the same with `<path>.tmp`. The server serialised its own saves with a mutex,
+  but `davros config set` (another process) or a second server on the same file wrote the
+  same `.tmp`: one writer could truncate the other's file mid-write and rename it into place.
+  An old-scheme reproducer (two threads saving 8 KB versions, a reader comparing) saw 14-21 k
+  torn reads in about 150 k and about 800 failed saves per run (EC2 c7i).
+- Fixed: `mkstemp("<path>.XXXXXX")` per save (0600 as before), then rename. In the server the
+  saves also go through the `config` xtc_svr one at a time. `tests/test_config_writer.c`:
+  0 torn reads in about 3000, no temp file left.
+- Prevention: an atomic tmp+rename needs a temp name no other writer can pick; use
+  `mkstemp` in the target directory, never a fixed suffix.
+
 ### 2026-11-12 — A second server start in one process stopped containing faults
 - `guard_main` installs libxtc's crash handler, then the fault guard, on every server start.
   The guard sets its signal handlers on its first call only; the crash handler sets its own on

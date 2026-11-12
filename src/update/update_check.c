@@ -249,9 +249,18 @@ int update_cache_save(const char *path, const UpdateInfo *in) {
 #if TN_POSIX
     mkdir_parents(path);
 #endif
+    /* A temp file of its own, not "<path>.tmp": the CLI and a server can
+     * save the cache at once (see davros_config_save, 2026-11-12). */
     char tmp[600];
+    FILE *f = NULL;
+#if TN_POSIX
+    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    if (fd >= 0 && !(f = fdopen(fd, "w"))) { close(fd); remove(tmp); }
+#else
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
+    f = fopen(tmp, "w");
+#endif
     if (!f) return -1;
     char latest[64], url[256], pub[32], err[96], repo[128];
     sanitize_line(latest, sizeof(latest), in->latest);

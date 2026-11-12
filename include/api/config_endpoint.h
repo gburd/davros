@@ -40,7 +40,9 @@ void api_config_sources_json(JsonBuf *jb, const ApiContext *ctx);
 int api_config_write_allowed(const char *content_type, const char *origin,
                              const char *host, const CorsConfig *cors);
 
-/* Returns a heap JSON body (caller frees) and sets *status (200/400/403/500). */
+/* Returns a heap JSON body (caller frees) and sets *status (200/400/403/500).
+ * Reads, changes and writes the file: not reentrant for one file. The
+ * server calls it only from the "config" xtc_svr (api/config_writer.h). */
 char *api_config_save(const ApiContext *ctx, const char *json_body, int *status);
 
 #endif /* TN_CONFIG_ENDPOINT_H */

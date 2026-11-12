@@ -35,6 +35,7 @@
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
 #include "update/update_svr.h"
+#include "api/config_writer.h"
 #include <xtc_proc.h>
 #include <xtc_res.h>
 #include <xtc_sync.h>
@@ -106,6 +107,9 @@ typedef struct {
     /* The "update" xtc_svr (GET /v1/update), a supervised child of the app;
      * main sets it up with update_svr_init. Zero = no update checker. */
     UpdateSvr        update;
+    /* The "config" xtc_svr: POST /v1/config/defaults, one save at a time.
+     * Set up by api_server_start. */
+    ConfigWriter     config_writer;
 } ApiContext;
 
 /* Initialise an ApiContext with all inference state.

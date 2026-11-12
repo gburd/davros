@@ -451,13 +451,21 @@ int davros_config_save(const DavrosConfig *c, const char *path) {
 #if TN_POSIX
     mkdir_parents(path);
 #endif
+    /* A temp file of its own: with a fixed "<path>.tmp", two writers (the
+     * server and `davros config set`, or two servers on one file) wrote the
+     * same temp file and one could rename the other's half-written one into
+     * place (2026-11-12). mkstemp creates it 0600 (it may hold an API key). */
     char tmp[1100];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) { free(text); return -1; }
+    FILE *f = NULL;
 #if TN_POSIX
-    chmod(tmp, 0600);   /* may hold an API key */
+    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    if (fd >= 0 && !(f = fdopen(fd, "wb"))) { close(fd); remove(tmp); }
+#else
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    f = fopen(tmp, "wb");
 #endif
+    if (!f) { free(text); return -1; }
     int ok = fputs(text, f) >= 0;
     ok = (fclose(f) == 0) && ok;
     free(text);

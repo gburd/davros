@@ -374,6 +374,7 @@ set(API_SOURCES
     src/api/tokenize_endpoint.c
     src/api/debug_endpoints.c
     src/api/config_endpoint.c
+    src/api/config_writer.c
     src/api/update_endpoint.c
     src/engine/engine.c
     src/engine/batch_core.c

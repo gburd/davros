@@ -1,0 +1,226 @@
+/*
+ * tests/test_config_writer.c — POST /v1/config/defaults through the "config"
+ * xtc_svr (api/config_writer.h), 2026-11-12.
+ *
+ *   - 16 request procs save at once: every save succeeds (200), the server
+ *     ran 16 saves one after another, and the file holds every key with one
+ *     of the values written for it;
+ *   - two procs save the same key with long values while a plain thread keeps
+ *     reading the file: every read is one complete version (the rename is
+ *     atomic and no writer shares a temp file), and no temp file is left;
+ *   - killing the server: the supervisor restarts it and the next save works.
+ */
+#include "test_harness.h"
+#include "api/api_server.h"
+#include "api/config_writer.h"
+#include "config/davros_config.h"
+#include "runtime/xtc_rt.h"
+
+#include <xtc.h>
+#include <xtc_app.h>
+#include <xtc_orc.h>
+#include <xtc_proc.h>
+
+#include <dirent.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static char g_dir[] = "/tmp/davros_cfgw_XXXXXX";
+static char g_path[300];
+static ApiContext *CTX;
+static xtc_app_t *APP;
+static atomic_int g_done, g_ok, g_stop_reader, g_torn, g_reads, g_long_seen, g_driver_done;
+
+/* The defaults a save may name, and a value each can take. */
+static const char *const KEYS[] = { "temperature", "top_p", "top_k", "min_p", "seed",
+                                    "max_tokens", "repetition_penalty", "presence_penalty" };
+
+typedef struct { int i; } Saver;
+
+static void saver(void *arg) {
+    int i = ((Saver *)arg)->i;
+    char body[200];
+    const char *key = KEYS[i % 8];
+    if (i % 8 == 1 || i % 8 == 3) snprintf(body, sizeof(body), "{\"key\":\"%s\",\"value\":0.%d}", key, 1 + i % 8);
+    else if (i % 8 == 0 || i % 8 >= 6) snprintf(body, sizeof(body), "{\"key\":\"%s\",\"value\":%d.5}", key, i % 2);
+    else snprintf(body, sizeof(body), "{\"key\":\"%s\",\"value\":%d}", key, 10 + i);
+    int status = 0;
+    char *json = config_writer_save(&CTX->config_writer, body, 10LL * 1000000000LL, &status);
+    if (json && status == 200) atomic_fetch_add(&g_ok, 1);
+    else printf("  save %d: status %d %s\n", i, status, json ? json : "(no reply)");
+    free(json);
+    atomic_fetch_add(&g_done, 1);
+}
+
+/* Two writers of one long string key: each version is "A...A" or "B...B". */
+static char g_long[2][4096];
+
+static void long_saver(void *arg) {
+    int w = *(int *)arg;
+    char *body = (char *)malloc(5000);
+    snprintf(body, 5000, "{\"key\":\"system_prompt\",\"value\":\"%s\"}", g_long[w]);
+    for (int k = 0; k < 20; k++) {
+        int status = 0;
+        char *json = config_writer_save(&CTX->config_writer, body, 10LL * 1000000000LL, &status);
+        if (json && status == 200) atomic_fetch_add(&g_ok, 1);
+        free(json);
+    }
+    free(body);
+    atomic_fetch_add(&g_done, 1);
+}
+
+static void *reader(void *arg) {
+    (void)arg;
+    char *buf = (char *)malloc(65536);
+    while (!atomic_load(&g_stop_reader)) {
+        FILE *f = fopen(g_path, "rb");
+        if (!f) continue;
+        size_t n = fread(buf, 1, 65535, f);
+        fclose(f);
+        buf[n] = '\0';
+        atomic_fetch_add(&g_reads, 1);
+        char *p = strstr(buf, "system-prompt = \"");
+        if (!p) continue;   /* before the first long save */
+        p += strlen("system-prompt = \"");
+        int complete = (strncmp(p, g_long[0], 4000) == 0 || strncmp(p, g_long[1], 4000) == 0) &&
+                       p[4000] == '"';
+        if (!complete) atomic_fetch_add(&g_torn, 1);
+        else atomic_fetch_add(&g_long_seen, 1);
+    }
+    free(buf);
+    return NULL;
+}
+
+static void wait_done(int n) {
+    for (int i = 0; i < 2000 && atomic_load(&g_done) < n; i++) (void)xtc_proc_sleep(5LL * 1000000LL);
+}
+
+static int temp_files_left(void) {
+    DIR *d = opendir(g_dir);
+    int n = 0;
+    struct dirent *e;
+    while (d && (e = readdir(d)))
+        if (strncmp(e->d_name, "config.toml.", 12) == 0) n++;
+    if (d) closedir(d);
+    return n;
+}
+
+static void driver(void *arg) {
+    (void)arg;
+    xtc_loop_t *loop = xtc_app_loop(APP);
+    Saver s[16];
+    xtc_pid_t p;
+    for (int i = 0; i < 16; i++) {
+        s[i].i = i;
+        (void)xtc_proc_spawn(loop, saver, &s[i], NULL, &p);
+    }
+    wait_done(16);
+    TEST_ASSERT_EQ(atomic_load(&g_ok), 16, "16 concurrent saves all succeed");
+    TEST_ASSERT_EQ(CTX->config_writer.saves, 16, "the server ran 16 saves");
+    DavrosConfig c;
+    davros_config_init(&c);
+    int loaded = davros_config_load(&c, g_path, NULL);
+    int all = loaded >= 8;
+    for (int i = 0; i < 8; i++) {
+        static const char *const ck[] = { "temperature", "top-p", "top-k", "min-p", "seed",
+                                          "max-tokens", "repeat-penalty", "presence-penalty" };
+        if (!davros_config_get(&c, ck[i])) all = 0;
+    }
+    davros_config_free(&c);
+    TEST_ASSERT(all, "the file holds every key saved (no save lost another's change)");
+
+    atomic_store(&g_done, 0);
+    atomic_store(&g_ok, 0);
+    pthread_t rt;
+    pthread_create(&rt, NULL, reader, NULL);
+    int w0 = 0, w1 = 1;
+    (void)xtc_proc_spawn(loop, long_saver, &w0, NULL, &p);
+    (void)xtc_proc_spawn(loop, long_saver, &w1, NULL, &p);
+    wait_done(2);
+    atomic_store(&g_stop_reader, 1);
+    pthread_join(rt, NULL);
+    TEST_ASSERT_EQ(atomic_load(&g_ok), 40, "40 saves of one key from two procs succeed");
+    TEST_ASSERT(atomic_load(&g_reads) > 0, "the reader read the file");
+    TEST_ASSERT_EQ(atomic_load(&g_torn), 0, "every read saw one complete version");
+    TEST_ASSERT(atomic_load(&g_long_seen) > 0, "the reader saw the long versions");
+    printf("  %d reads, %d of them with a long version, %d torn\n", atomic_load(&g_reads),
+           atomic_load(&g_long_seen), atomic_load(&g_torn));
+    TEST_ASSERT_EQ(temp_files_left(), 0, "no temp file left behind");
+
+    xtc_pid_t old = xtc_atomic_pid_load(&CTX->config_writer.child.pid);
+    TEST_ASSERT(xtc_exit_pid(old, 9) == XTC_OK, "kill the config server");
+    atomic_store(&g_done, 0);
+    atomic_store(&g_ok, 0);
+    for (int i = 0; i < 200; i++) {
+        xtc_pid_t now = xtc_atomic_pid_load(&CTX->config_writer.child.pid);
+        if (!xtc_pid_is_none(now) && !xtc_pid_eq(now, old)) break;
+        (void)xtc_proc_sleep(5LL * 1000000LL);
+    }
+    Saver one = { 0 };
+    saver(&one);
+    TEST_ASSERT_EQ(atomic_load(&g_ok), 1, "a save after the restart works");
+    TEST_ASSERT_EQ(atomic_load(&CTX->config_writer.child.restarts), 1, "restart counted");
+    atomic_store(&g_driver_done, 1);
+}
+
+/* Drains the app like api_server_stop once the driver is done. */
+static void *stopper(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 1200 && !atomic_load(&g_driver_done); i++) {
+        struct timespec ts = { 0, 50L * 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
+    int rc = xtc_app_shutdown(APP, 5LL * 1000000000LL, 2LL * 1000000000LL, &rep);
+    TEST_ASSERT(rc == XTC_OK && rep.n_survivors == 0, "drain: every child left");
+    return NULL;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("=== config writer as an xtc_svr ===\n");
+    if (!mkdtemp(g_dir)) { printf("cannot create temp dir\n"); return 1; }
+    snprintf(g_path, sizeof(g_path), "%s/config.toml", g_dir);
+    memset(g_long[0], 'A', 4000);
+    memset(g_long[1], 'B', 4000);
+    davros_rt_init();
+    DavrosConfig active;
+    davros_config_init(&active);
+    davros_config_publish(&active, g_path, 1);
+    CTX = (ApiContext *)calloc(1, sizeof(ApiContext));
+    CTX->server_config.allow_config_write = 1;
+    config_writer_init(&CTX->config_writer, CTX);
+
+    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    xtc_sup_opts_t so = XTC_SUP_OPTS_DEFAULT;
+    ao.no_tuning_check = 1;
+    so.max_restarts = 5;
+    so.period_ns = 60LL * 1000000000LL;
+    ao.sup = &so;
+    TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
+    config_writer_prepare(&CTX->config_writer, xtc_app_loop(APP), NULL);
+    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    kids[0].name = "config"; kids[0].fn = svr_child_main; kids[0].arg = &CTX->config_writer.child;
+    kids[0].policy = XTC_RESTART_TRANSIENT;
+    kids[1].name = "driver"; kids[1].fn = driver; kids[1].policy = XTC_RESTART_TEMPORARY;
+    TEST_ASSERT(xtc_app_start(APP, kids, 2) == XTC_OK, "start");
+    pthread_t st;
+    pthread_create(&st, NULL, stopper, NULL);
+    (void)xtc_app_run(APP);
+    pthread_join(st, NULL);
+    xtc_app_destroy(APP);
+    config_writer_fini(&CTX->config_writer);
+    TEST_ASSERT(CTX->config_writer.child.svr == NULL, "the server was stopped and freed");
+    free(CTX);
+    davros_config_publish(NULL, NULL, 0);
+    davros_config_free(&active);
+    davros_rt_shutdown();
+    remove(g_path);
+    rmdir(g_dir);
+    TEST_SUMMARY();
+}

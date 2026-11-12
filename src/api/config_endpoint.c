@@ -7,7 +7,6 @@
 #include "config/davros_config.h"
 #include "transformer/gen_params.h"
 
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,9 +90,8 @@ static char *error_body(const char *msg, int status, int *out_status) {
     return jb_finish(&jb);
 }
 
-/* Serialises load → change → save between concurrent requests. */
-static pthread_mutex_t g_save_lock = PTHREAD_MUTEX_INITIALIZER;
-
+/* Callers serialise load -> change -> save: in the server, the "config"
+ * xtc_svr runs one save at a time (api/config_writer.h). */
 char *api_config_save(const ApiContext *ctx, const char *json_body, int *status) {
     if (!writable(ctx))
         return error_body(ctx && !ctx->server_config.allow_config_write
@@ -136,7 +134,6 @@ char *api_config_save(const ApiContext *ctx, const char *json_body, int *status)
     int rc = 0;
     const char *path = davros_config_active_path();
     DavrosConfig c;
-    pthread_mutex_lock(&g_save_lock);
     if (davros_config_init(&c) != 0 || davros_config_load(&c, path, NULL) < 0) {
         snprintf(err, sizeof(err), "cannot read %s", path);
         rc = 500;
@@ -153,7 +150,6 @@ char *api_config_save(const ApiContext *ctx, const char *json_body, int *status)
         snprintf(err, sizeof(err), "cannot write %s", path);
         rc = 500;
     }
-    pthread_mutex_unlock(&g_save_lock);
     davros_config_free(&c);
     free(scalar);
     for (int i = 0; i < n_items; i++) free(items[i]);
