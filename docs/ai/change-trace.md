@@ -27,9 +27,13 @@
   engine 4 us; engine -> collect submitted 4 us; collect on the device thread 142 us (43 us to
   wake the device thread from its condition variable, 76 us copying logits and sampling, the
   rest the DONE back). Before, the collect work ran right after the device thread's own wait
-  with no second hand-off. Next: do the collect on the waiter's side of the step (copy the
-  logits on the waiter proc and keep only sampling on the device thread), or submit the next
-  step before collecting this one (pipelining), which the split now allows.
+  with no second hand-off.
+- Then pipelined (same day, `device_run_core_next`): one device job per step collects the
+  step whose fence signalled and submits the next, so there is one hand-off to the device
+  thread per step again. `add_pending_to_core`, `submit_next`; `step_seconds` observed at the
+  fence (device job + GPU time). Interleaved, 6 rounds each (two runs of 3): c1 fence 108.9
+  (104.0-111.6) vs device-thread wait 106.8 (102.0-110.5) tok/s; c4 196.7 (190.6-205.6) vs
+  198.1 (191.6-203.9). Same within noise.
 - Makefile: test binaries are compiled as C and linked with `$(CXX)`; Ubuntu clang 18 did not
   link clang's UBSan C++ runtime with `clang -lstdc++` (16 tests failed to link on the EC2
   dev host). `tests/test_vk_model.c`: helpers inside the Vulkan guard (unused-function
