@@ -65,7 +65,7 @@ static void test_config_reflects_defaults_and_limits(void) {
     TEST_ASSERT_EQ(api_max_tokens_limit(&ctx), 1000, "explicit limit");
     TEST_ASSERT(strstr(j, "\"parallel\":{\"slots\":1,\"requested\":1,\"batch_tokens\":128") != NULL,
                 "parallel: sequential by default, batch size published");
-    TEST_ASSERT(strstr(j, "\"device\":{\"kind\":\"cpu\",\"name\":null}") != NULL, "device: cpu by default");
+    TEST_ASSERT(strstr(j, "\"device\":{\"kind\":\"cpu\",\"name\":null,\"attention\":null}") != NULL, "device: cpu by default");
     ctx.server_config.parallel = 4;
     ctx.parallel_slots = 1;
     ctx.parallel_note = "this model architecture runs one request at a time";

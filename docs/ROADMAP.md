@@ -196,8 +196,10 @@ time nearly doubles from 1 to 4 rows); matvec bandwidth at one row (68% of the A
 TTFT under load (the 3.6 step budget); attention that splits long contexts; F16 KV on the
 device; fused norm + matvec; the fence as a pollable fd (`xtc_accel_wait_fence`) so the device
 worker overlaps the next step's host work; paged KV shared with 3.3; Q4_K/Q6_K weights;
-QK-norms, YaRN, MoE. Tried and dropped: attention with one workgroup per KV head (K/V loaded
-once per GQA group) was 4x slower at one sequence (too few workgroups). Hosts: floki (RTX 3070
+QK-norms, YaRN, MoE. Attention with one workgroup per KV head (`--gpu-attention gqa`, K/V read
+once per GQA group) is kept but slower (2.1x at one sequence: nk workgroups per row instead of
+nq, and the G softmax reductions run in sequence); next for it: split each row's context across
+workgroups (flash-decoding). Hosts: floki (RTX 3070
 Ti, Iris Xe), arnold (GTX 1050 Ti on NVK, UHD 630), EC2 g5 (A10G; g6/g6e had no capacity in
 us-east-2 on 2026-11-12). Later (Could): `--isolate-engine`, the device
 worker in a child process, so a driver crash fails only one step (needs libxtc U2).

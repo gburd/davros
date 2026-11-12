@@ -73,6 +73,9 @@ void print_usage(const char *prog_name) {
     printf("                      --list-devices). With --server; dense models with\n");
     printf("                      F32/F16/Q8_0 weights. Needs a build with VULKAN=1.\n");
     printf("  --list-devices      List the Vulkan devices and exit.\n");
+    printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
+    printf("                      query head) | gqa (one per KV head: K/V read once per\n");
+    printf("                      group; slower today, see docs/ROADMAP.md Stage 5).\n");
     printf("  --kv-type <t>       KV cache storage: f32 (default) | i8 (4x smaller, per-row\n");
     printf("                      absmax scale) | i4 (~7x smaller, 32-value groups; needs\n");
     printf("                      head_dim %% 32 == 0, else i8). Dense/GQA attention path\n");
@@ -433,6 +436,12 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->device = argv[++i];
             if (strcmp(args->device, "cpu") != 0 && strncmp(args->device, "vulkan", 6) != 0) {
                 fprintf(stderr, "Error: --device must be cpu, vulkan or vulkan:N\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--gpu-attention") == 0 && i + 1 < argc) {
+            args->gpu_attention = argv[++i];
+            if (strcmp(args->gpu_attention, "head") != 0 && strcmp(args->gpu_attention, "gqa") != 0) {
+                fprintf(stderr, "Error: --gpu-attention must be head or gqa\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--kv-type") == 0 && i + 1 < argc) {

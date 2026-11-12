@@ -983,6 +983,9 @@ int main(int argc, char **argv) {
                 return 1;
             }
             api_ctx.gpu_name = vk_device_name(vk);
+            if (args.gpu_attention && strcmp(args.gpu_attention, "gqa") == 0 &&
+                vk_model_set_attention(api_ctx.gpu_model, VK_ATTN_GQA) != 0)
+                fprintf(stderr, "Warning: --gpu-attention gqa needs at most 8 query heads per KV head; using head\n");
             printf("[GPU] %s: model on the device (%.2f GB)\n", vk_device_name(vk),
                    (double)vk_model_device_bytes(api_ctx.gpu_model) / 1e9);
         }

@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — GQA-grouped attention kernel kept as `--gpu-attention gqa`
+- Owner direction: keep the GQA-grouped kernel that was reverted on 2026-11-11 for being slower,
+  so it can be improved. `src/gpu/shaders/attn_gqa.comp` (one workgroup per (row, KV head); G =
+  nq/nk as spec constant 1, at most 8), `vk_model_set_attention`/`vk_model_attention`,
+  `DAVROS_VK_ATTN=gqa`, `--gpu-attention`, `/v1/config` `features.device.attention`.
+  `test_vk_model` part 6 checks it against the CPU over 300 positions.
+- RTX 3070 Ti, SmolLM2-135M Q8_0 (G = 3), attention ms per step, head vs gqa: 1 row ctx 512
+  0.89 vs 1.84, ctx 2048 2.94 vs 6.44; 16 rows ctx 512 1.54 vs 2.27, ctx 2048 5.39 vs 7.50.
+  With a run-time G (before the spec constant) gqa was 2.45 / 8.21 / 2.91 / 9.85.
+
 ### 2026-11-12 — A10G serving report; matvec reduces through shared memory; version stamp
 - `docs/reports/serve-gpu-a10g-2026-11-12.md`, data in
   `benchmark_results/serve_2026-11-12-a10g/` (g5.2xlarge, terminated with its key pair and

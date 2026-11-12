@@ -36,6 +36,7 @@ static const DavrosCfgKey g_schema[] = {
     { "simd",            DAVROS_CFG_STRING, "hardware", "SIMD backend", "auto|avx2|avx512f|vnni|scalar", 0, 0, 0 },
     { "classifier",      DAVROS_CFG_STRING, "hardware", "LM-head precision", "auto|bf16|int8|int4|auto-fast", 0, 0, 0 },
     { "device",          DAVROS_CFG_STRING, "hardware", "Where the model runs: cpu, vulkan or vulkan:N", NULL, 0, 0, 0 },
+    { "gpu-attention",   DAVROS_CFG_STRING, "hardware", "GPU attention kernel", "head|gqa", 0, 0, 0 },
     /* memory / context */
     { "ctx-size",        DAVROS_CFG_INT,    "memory", "Context length in tokens (0 = sized from RAM)", NULL, 0, 16777216, 0 },
     { "kv-type",         DAVROS_CFG_STRING, "memory", "KV cache storage", "f32|i8|i4", 0, 0, 0 },

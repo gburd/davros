@@ -45,6 +45,14 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
 
 /* Bytes of device memory the model holds (weights + KV + scratch). */
 size_t vk_model_device_bytes(const VkModel *m);
+
+/* Attention kernel. VK_ATTN_HEAD (default): one workgroup per (row, query
+ * head). VK_ATTN_GQA: one workgroup per (row, KV head) doing that head's
+ * whole query group, so K and V are read once per group. Also chosen at
+ * create time by DAVROS_VK_ATTN=gqa. Returns 0, or -1 for an unknown kind. */
+enum { VK_ATTN_HEAD = 0, VK_ATTN_GQA = 1 };
+int vk_model_set_attention(VkModel *m, int kind);
+int vk_model_attention(const VkModel *m);
 /* With DAVROS_VK_PROFILE=1: per-kernel GPU time since the last report. */
 void vk_model_profile_report(VkModel *m, FILE *f);
 

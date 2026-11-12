@@ -15,6 +15,7 @@
 #include <string.h>
 
 #define LOCAL 256
+#define ATTN_GQA_MAXG 8   /* MAXG in attn_gqa.comp */
 /* With cooperative matrices: matvec up to MV_ROWS_CM rows, the small
  * matmul_cm tile up to CM_SMALL_ROWS (DAVROS_VK_MV_ROWS / _CM_SMALL override,
  * for tuning). */
@@ -42,7 +43,8 @@ struct VkModel {
     VkBuf *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits;   /* scratch [max_rows x ...] */
     VkBuf *logits_host;                   /* host-visible copy target for logits */
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
-    VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_silu, *p_add;
+    VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_silu, *p_add;
+    int attn_kind;                        /* VK_ATTN_HEAD or VK_ATTN_GQA */
     uint32_t rpw;                         /* weight rows per matvec workgroup */
     size_t device_bytes;
 };
@@ -172,7 +174,7 @@ void vk_model_free(VkModel *m) {
     VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
                     m->att, m->hb, m->hb2, m->logits, m->logits_host, m->meta };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_silu, m->p_add };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_silu, m->p_add };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     free(m);
 }
@@ -218,6 +220,17 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     m->p_rope   = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, 56, local, 1);
     m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, 72, local, 1);
     m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, 80, local, 1);
+    /* G as a spec constant sizes shared arrays: groups above 8 get no GQA
+     * pipeline (vk_model_set_attention refuses them). */
+    const uint32_t gqa_g = m->nq / m->nk <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / m->nk) : 1u;
+    const uint32_t gqa_spec[2] = { LOCAL, gqa_g };
+    m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, 80, gqa_spec, 2);
+    vk_pipe_set_name(m->p_attn_gqa, "attn_gqa");
+    m->attn_kind = VK_ATTN_HEAD;
+    {
+        const char *ak = getenv("DAVROS_VK_ATTN");
+        if (ak && strcmp(ak, "gqa") == 0 && m->nq / m->nk <= ATTN_GQA_MAXG) m->attn_kind = VK_ATTN_GQA;
+    }
     m->p_silu   = vk_pipe_new(vk, VKS_SILU_MUL, VKS_SILU_MUL_LEN, 24, local, 1);
     m->p_add    = vk_pipe_new(vk, VKS_ADD, VKS_ADD_LEN, 24, local, 1);
     vk_pipe_set_name(m->p_matvec, "matvec");
@@ -225,7 +238,7 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     vk_pipe_set_name(m->p_rope, "rope"); vk_pipe_set_name(m->p_kv, "kv_store");
     vk_pipe_set_name(m->p_attn, "attn"); vk_pipe_set_name(m->p_silu, "silu_mul");
     vk_pipe_set_name(m->p_add, "add");
-    if (!m->p_matvec || !m->p_matmul || !m->p_rms || !m->p_rope || !m->p_kv || !m->p_attn || !m->p_silu || !m->p_add)
+    if (!m->p_matvec || !m->p_matmul || !m->p_rms || !m->p_rope || !m->p_kv || !m->p_attn || !m->p_attn_gqa || !m->p_silu || !m->p_add)
         FAIL("could not create the compute pipelines");
 
     int dim = m->dim, hid = m->hidden, kvd = m->kv_dim;
@@ -280,9 +293,18 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
 
 size_t vk_model_device_bytes(const VkModel *m) { return m ? m->device_bytes : 0; }
 
+int vk_model_set_attention(VkModel *m, int kind) {
+    if (!m || (kind != VK_ATTN_HEAD && kind != VK_ATTN_GQA)) return -1;
+    if (kind == VK_ATTN_GQA && m->nq / m->nk > ATTN_GQA_MAXG) return -1;
+    m->attn_kind = kind;
+    return 0;
+}
+
+int vk_model_attention(const VkModel *m) { return m ? m->attn_kind : VK_ATTN_HEAD; }
+
 void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_silu, m->p_add };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_silu, m->p_add };
     vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
 }
 
@@ -359,7 +381,10 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
         PAttn pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr, vk_buf_addr(m->att),
                      (uint32_t)n, (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)m->max_seq, (uint32_t)l,
                      (uint32_t)m->n_layers, scale };
-        vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
+        if (m->attn_kind == VK_ATTN_GQA)   /* one workgroup per KV head, K/V read once per group */
+            vk_dispatch(m->vk, m->p_attn_gqa, &pa, (uint32_t)n, (uint32_t)m->nk, 1);
+        else
+            vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
         vk_barrier(m->vk);
         mm(m, y->wo, y->to, m->att, m->x, dim, dim, n, 1);           /* x += wo . att */
         vk_barrier(m->vk);
@@ -416,6 +441,8 @@ int vk_model_forward(VkModel *m, const int *t, const int *p, const int *s, const
     return -1;
 }
 size_t vk_model_device_bytes(const VkModel *m) { (void)m; return 0; }
+int vk_model_set_attention(VkModel *m, int kind) { (void)m; (void)kind; return -1; }
+int vk_model_attention(const VkModel *m) { (void)m; return VK_ATTN_HEAD; }
 void vk_model_profile_report(VkModel *m, FILE *f) { (void)m; (void)f; }
 
 #endif

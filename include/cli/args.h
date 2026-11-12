@@ -132,6 +132,7 @@ typedef struct {
     int    ctx_size;           /* --ctx-size <N>: context length (0 = auto)     */
     int    kv_type;            /* --kv-type f32|i8|i4 (KVCacheType, default f32) */
     const char *device;        /* --device cpu|vulkan[:N] (default cpu) */
+    const char *gpu_attention; /* --gpu-attention head|gqa (default head) */
     char  *kv_offload_dir;     /* --kv-offload <dir>: disk-backed KV (Phase 31) */
     float  kv_ram_fraction;    /* --kv-ram-fraction <f>: KV RAM budget (0=0.60) */
     int    prompt_cache_mb;    /* --prompt-cache-mb <N>: Phase 26 store (256)   */

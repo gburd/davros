@@ -165,6 +165,27 @@ int main(void) {
         printf("  position 299 (three attention tiles): relative L2 %.2e vs the CPU\n", e5);
         TEST_ASSERT(e5 < (vk_has_coopmat(vk) ? 1e-2 : 1e-3) && argmax(gl, V) == argmax(cl5, V),
                     "long context (multi-tile attention) matches the CPU");
+
+        /* 6. The GQA-grouped attention kernel (one workgroup per KV head):
+         * slot 1 replays all 300 tokens in 32-row steps; its last logits
+         * must equal the CPU's at position 299 (cl5, the same history). */
+        if (vk_model_set_attention(gm, VK_ATTN_GQA) == 0) {
+            int seq300[300];
+            for (int i = 0; i < 24; i++) seq300[i] = seq[i];
+            for (int i = 24; i < 300; i++) seq300[i] = 100 + i % 500;
+            for (int p0 = 0; p0 < 300; p0 += 32) {
+                int n = 300 - p0 < 32 ? 300 - p0 : 32;
+                for (int i = 0; i < n; i++) { tk[i] = seq300[p0 + i]; ps[i] = p0 + i; s0[i] = 1; wt[i] = i == n - 1; }
+                TEST_ASSERT(vk_model_forward(gm, tk, ps, s0, wt, n, gl) == 0, "gpu GQA attention step");
+            }
+            double e6 = rel_l2(gl, cl5, V);
+            printf("  GQA-grouped attention, position 299: relative L2 %.2e vs the CPU\n", e6);
+            TEST_ASSERT(e6 < (vk_has_coopmat(vk) ? 1e-2 : 1e-3) && argmax(gl, V) == argmax(cl5, V),
+                        "GQA-grouped attention matches the CPU");
+            vk_model_set_attention(gm, VK_ATTN_HEAD);
+        } else {
+            printf("  (GQA-grouped attention: more than 8 query heads per KV head) skipped\n");
+        }
     }
 
     free(gl);
