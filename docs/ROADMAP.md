@@ -105,11 +105,13 @@ corpus test next to it). Item 5 not started.
    (`davros.engine.admit`, `.grant`, `.deliver`, `.recover`), each also an `xtc_sim` buggify
    site the simulation turns on in about half its runs; with them on it found two liveness
    bugs (a refused device submit was retried only on the next message; an undelivered-job
-   count could be stale after a restart). `device.before_run` is still open. (S)
+   count could be stale after a restart). `davros.device.before_run` on the device thread
+   (2026-11-12). (S)
 7. (**done 2026-11-11**, `--debug-endpoints`) `GET /debug/procs`, `/debug/loops`,
-   `/debug/tail` (dial9 trace), `/debug/dump`. Open: crash dump on abort (needs libxtc to
-   combine its crash handler with the fault guard, `/tmp/libxtc-reports/02`), names for
-   request procs (`/tmp/libxtc-reports/03`), `--trace-requests` (U3–U5).
+   `/debug/tail` (dial9 trace), `/debug/dump`; `/debug/runtime` and the gpu-fence proc
+   (2026-11-12). libxtc's crash dump on abort (2026-11-12: the crash handler keeps SIGABRT
+   next to the fault guard; a SIGSEGV outside a proc still dies without one, report 02).
+   Open: names for request procs (`/tmp/libxtc-reports/03`), `--trace-requests` (U3–U5).
 
 ### Stage 3 — Serving features (survey §8, scope §6)
 
