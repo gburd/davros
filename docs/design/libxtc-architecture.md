@@ -381,7 +381,14 @@ flowchart TD
 | `http_listener` | PERMANENT | listen fd; the count and pids of live request procs, through monitors | Restart re-listens. On shutdown it closes the fd and waits a bounded time for its request procs. |
 | request proc (one per connection) | TEMPORARY, spawned with `xtc_proc_spawn_monitor` by the listener | conn fd (`xtc_proc_recovery_track_fd`), parsed request; the job struct until ADMIT succeeds | A fault while parsing a request takes down only that connection. |
 | `update_checker` | TRANSIENT | `UpdateInfo`, next-check timer, rate limit for "check now" | Replaces `g_mu` + `g_thread` + join on the request path. |
-| `config_writer` | PERMANENT (`xtc_svr`) | serializes load→change→save of the config file | Replaces `g_save_lock`. File I/O runs through `xtc_blocking_run`. |
+| `config_writer` | TRANSIENT (`xtc_svr`) | serializes load→change→save of the config file | File I/O runs through `xtc_blocking_run`. |
+
+As built (2026-11-12): both services are `xtc_svr`s, each kept by a supervised keeper child
+(`runtime/svr_child.c`; libxtc has no child spec for a server, report 15) that restarts its
+server with backoff itself, so a crashing service never uses the root supervisor's budget.
+`g_save_lock` stays: a server killed mid-save holds the kill until its blocking call returns,
+and its successor must not save beside it. The registry reaper is a TEMPORARY child started
+first; the listener counts request procs in an `xtc_gate`.
 
 Considered and rejected:
 

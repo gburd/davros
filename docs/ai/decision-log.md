@@ -4,6 +4,31 @@
 > Read at session start. Last updated: 2026-11-12. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-12 — Phase 2 adoption: request-proc lifetime, registry names, services, stats
+
+- Request procs (x2-procs): the listener counts each in an `xtc_gate` before spawning it and
+  drains the gate at shutdown (readers killed after 0.5 s, the rest after 28 s); an
+  `xtc_scope` frees a proc's buffers on a fault or kill, and frees its chat job only while the
+  job is the request's (the engine frees one it holds); request buffers live in the proc's
+  `xtc_mctx`, metered server-wide (`davros_request_buffer_bytes`); the request id is the proc's
+  userdata. `engine`, `listener` and `gpu-fence` are names in the app registry
+  (`xtc_reg_register_mon` plus a supervised reaper); `engine_lookup` falls back to the last
+  published pid when no name is registered.
+- Services (x2-svc): the update checker and the config writer are `xtc_svr`s, each kept by a
+  supervised keeper proc (libxtc has no child spec for a server, report 15). A keeper
+  restarts its own server with backoff and never exits abnormally, so the root supervisor's
+  budget (5 restarts a minute, then the server stops) stays the engine's and the listener's.
+  `api_config_save` keeps its lock: a server killed during a save holds the kill until the
+  blocking call returns, so a successor could otherwise save beside it.
+- `api_server_stop` joins the blocking pool before `xtc_app_destroy` (report 17: the pool
+  otherwise completes into a freed fiber). `xtc_hist`/`xtc_counter`/`xtc_gauge` in `/metrics`
+  through `xtc_metrics_iterate` (kept although a scrape costs 0.1 ms more, report 04), the
+  `xtc_tail` ring spilled at shutdown and on a hang, `/debug/runtime` from
+  `xtc_tuning_check`.
+- GPU: Q8_0 decode of up to 16 rows on integer dot products with 8-bit activations, as the CPU
+  path and llama.cpp do (`vk_has_idot`; perplexity +0.01 on SmolLM2-1.7B, c4 serving 197 ->
+  343 tok/s on the RTX 3070 Ti).
+
 ### 2026-11-12 — Keep libxtc conversions even when slower; GPU steps wait on a libxtc fence waiter
 
 - Owner direction: a libxtc conversion stays even when it measures slower; the slowdown is
@@ -97,8 +122,8 @@
 - Stall watchdog (deferred from P2): `xtc_loop_set_stall_budget(20 ms)` → `davros_loop_stalls_total`.
 - Test seams: libxtc injection point `davros.engine.device_done`; `DAVROS_TEST_FAULT=engine` +
   a request marker fault the engine in a live server (e2e only).
-- Not done from the design's P3 list: the update-service and config-writer procs (`xtc_svr`):
-  the blocking pool already keeps that work off the loop, so they buy nothing user-visible now.
+- Not done from the design's P3 list then: the update-service and config-writer procs
+  (`xtc_svr`); done on 2026-11-12 under the keep-conversions rule (entry above).
 
 ### 2026-11-10 — Chat templates render as Jinja2 does
 

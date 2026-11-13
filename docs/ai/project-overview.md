@@ -34,7 +34,7 @@ CPU throughput with SIMD-tuned kernels, no GPU.
   (used by the security-audit workflow). Both are first-class — keep them in sync.
 - **Runtime deps:** POSIX threads (`-pthread`), libm, libstdc++ (C tests link C++ objects).
 - **libxtc** (concurrency runtime, ISC): git submodule `third_party/libxtc` pinned at `v2.1.2`,
-  built per variant by `dist/configure --with-tls=none --with-accel=no [--with-io-backend=epoll]`
+  built per variant by `dist/configure --with-tls=none --with-accel=auto|no [--with-io-backend=epoll]`
   into `build/xtc/libxtc.a` (Makefile) or an ExternalProject (CMake; an ASan copy for tests),
   statically linked. davros-side settings live in `src/runtime/xtc_rt.c` (256 KiB fiber stacks,
   self-sizing blocking pool, max(4, CPUs) growing to 64, since 2026-11-12). `docs/design/libxtc-architecture.md`: P0 links it, P1/P2 (2026-11-09)
@@ -67,7 +67,7 @@ at runtime (`--simd`, `--classifier`, or auto/calibration).
 | `src/kv_cache/` | KV cache strategy/compression, sliding window |
 | `src/sampling/` | RNG, temperature, top-k, top-p, argmax |
 | `src/memory/` | Aligned alloc, mmap |
-| `src/runtime/` | libxtc process settings (`xtc_rt`: stack size, blocking pool) |
+| `src/runtime/` | libxtc process settings (`xtc_rt`: stack size, blocking pool), `rt_stats` (`xtc_hist` for `/metrics`), `svr_child` (an `xtc_svr` kept by a supervised keeper that restarts it) |
 | `src/update/` | Phase 38 update notices: SemVer, GitHub Releases check, cache, background service (notify-only) |
 | `src/distributed/` | Phase 28 pipeline split: framed tensor RPC, layer plan, worker loop (`--rpc-worker`, `--remote-layers`) |
 | `src/multimodal/` | Vision encoder/projector/bridge, image load (optional/experimental) |
