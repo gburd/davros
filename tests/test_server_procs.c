@@ -211,6 +211,7 @@ static void drain_deadline_kills(void) {
 /* ── Contained faults in a request proc ─────────────────────────────── */
 
 static atomic_int g_armed;
+static atomic_int g_done_queued;   /* mailbox depth when segv_after_done_queued faulted */
 static char g_seen_id[64];     /* xtc_proc_userdata of the proc that faulted */
 
 static void segv_if_armed(const char *name, void *user) {
@@ -219,6 +220,20 @@ static void segv_if_armed(const char *name, void *user) {
     const char *id = (const char *)xtc_proc_userdata();   /* the request id on the proc */
     snprintf(g_seen_id, sizeof(g_seen_id), "%s", id ? id : "(none)");
     raise(SIGSEGV);                                       /* contained: this request proc unwinds */
+}
+
+/* On the third pieces message of a "short" (3-piece) job: wait until the
+ * engine's DONE is in this proc's mailbox, then fault. */
+static atomic_int g_pieces_seen;
+static void segv_after_done_queued(const char *name, void *user) {
+    (void)name; (void)user;
+    if (!atomic_load(&g_armed) || atomic_fetch_add(&g_pieces_seen, 1) != 2) return;
+    atomic_store(&g_armed, 0);
+    (void)xtc_proc_sleep(100LL * 1000 * 1000);   /* the device finishes; the engine sends DONE */
+    xtc_mailbox_stats_t st = XTC_MAILBOX_STATS_INIT;
+    (void)xtc_proc_mailbox_stats(xtc_self(), &st);
+    atomic_store(&g_done_queued, (int)st.depth);
+    raise(SIGSEGV);
 }
 
 static int connections(void) { return atomic_load(&CTX.metrics.active_connections); }
@@ -294,6 +309,30 @@ static void fault_after_handback(void) {
     api_server_stop(&CTX);
 }
 
+/* The proc faults with the engine's DONE unread in its mailbox: the job is
+ * the request's again (match_handback in request_release), so the scope
+ * frees it once and the engine does not (LSan: no leak; ASan: no double
+ * free). */
+static void fault_with_done_unread(void) {
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    TEST_ASSERT(xtc_inject_attach("davros.request.pieces", segv_after_done_queued, NULL) == XTC_OK, "attach");
+    static char buf[1 << 16];
+    size_t len = 0;
+    atomic_store(&g_pieces_seen, 0);
+    atomic_store(&g_armed, 1);
+    int s = post_completion_ex("short", 0);
+    int eof = read_until(s, buf, sizeof(buf), &len, NULL, 5000);
+    TEST_ASSERT(eof && atomic_load(&g_armed) == 0, "the proc faulted at its last piece");
+    TEST_ASSERT(atomic_load(&g_done_queued) >= 1, "the engine's DONE was waiting in its mailbox");
+    close(s);
+    wait_connections(0);
+    for (int i = 0; i < 400 && atomic_load(&CTX.engine.in_use) != 0; i++) sleep_ms(5);
+    TEST_ASSERT_EQ(atomic_load(&CTX.engine.in_use), 0, "the engine let go of the job");
+    TEST_ASSERT(short_request_ok(), "the server still serves");
+    (void)xtc_inject_detach("davros.request.pieces");
+    api_server_stop(&CTX);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== server request procs (xtc_gate, xtc_scope) ===\n");
@@ -305,6 +344,7 @@ int main(void) {
     RUN_TEST(drain_deadline_kills);
     RUN_TEST(fault_while_engine_holds_job);
     RUN_TEST(fault_after_handback);
+    RUN_TEST(fault_with_done_unread);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }

@@ -243,9 +243,10 @@ int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_
  * app is stopping). */
 xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_ns);
 
-/* The engine's pid: xtc_reg_whereis(sh->reg, "engine"), or sh->pid without a
- * registry. XTC_PID_NONE between a crash and the restart (the reaper dropped
- * the dead engine's name) and when the server is not running. Any thread. */
+/* The engine's pid: xtc_reg_whereis(sh->reg, "engine"), else the last pid
+ * the engine published (sh->pid): between a crash and the restart that is
+ * the dead engine's, which a send or xtc_monitor reports at once.
+ * XTC_PID_NONE only before the first engine started. Any thread. */
 xtc_pid_t engine_lookup(EngineShared *sh);
 
 /* Registers `name` -> pid in reg with xtc_reg_register_mon (a no-op for NULL

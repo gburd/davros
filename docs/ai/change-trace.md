@@ -134,7 +134,8 @@
 - Tests (`tests/test_server_drain.c` renamed `tests/test_server_procs.c`, fault guard on via
   `DAVROS_FAULT_GUARD=1` under ASan): SIGSEGV at the new injection point
   `davros.request.pieces` (the engine holds the job) and at `davros.request.done` (handed back,
-  reply text accumulated). Both are LSan-clean; with the scope removed, LSan reports 47 KB in
+  reply text accumulated), and at the last piece with the engine's DONE already unread in the
+  mailbox (`match_handback`: the job is the request's again, freed once). All are LSan-clean; with the scope removed, LSan reports 47 KB in
   11 allocations (the request buffer, ChatJob, ChatOut). The engine lets go of the job
   (`in_use` 0) and the server keeps serving.
 - Not used: `xtc_proc_recovery_track` (one scope finalizer covers it), `xtc_bracket` (the
@@ -165,9 +166,9 @@
 
 ### 2026-11-12 — Request procs drained at shutdown with an `xtc_gate`
 - `ApiContext.req_gate` (`xtc_gate_create` in `api_server_start`). The listener enters it for
-  each request proc before spawning it (`Conn.in_gate`; a proc spawned just before the shutdown
-  message is drained too; closed gate: the proc answers 503 and closes) and the at-exit hook
-  `request_exited` leaves it, so a contained fault or a kill counts too. The hook now also frees the heap `Conn` (allocated by
+  each request proc before spawning it (so a proc spawned just before the shutdown message is
+  drained too) and the at-exit hook `request_exited` leaves it, so a contained fault or a kill
+  counts too. The hook now also frees the heap `Conn` (allocated by
   the listener, replaces `ConnArgs`) and the request buffer, which `Conn.recv_buf` owns.
 - On `XTC_APP_SHUTDOWN_MSG` the listener runs `drain_requests`: `xtc_gate_close`, a 0.5 s
   grace, then `xtc_exit_pid` for the procs still reading a request (xtc_pg group

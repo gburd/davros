@@ -41,8 +41,8 @@
  * engine (or the device thread) sends it. Model compute, prompt rendering and
  * tokenization never run on a fiber; file and network side work (static
  * files from disk, config saves, update checks, watermark scoring) runs on
- * libxtc's blocking pool. Every request proc counts itself in an xtc_gate
- * (ApiContext.req_gate); at shutdown the listener closes and drains it, so
+ * libxtc's blocking pool. The listener counts every request proc in an
+ * xtc_gate (ApiContext.req_gate); at shutdown the listener closes and drains it, so
  * the requests in flight finish before the loop stops (drain_requests).
  *
  * Security notes
@@ -152,7 +152,6 @@ typedef struct {
     int         fd;
     ApiContext *ctx;
     int64_t     dl;
-    int         in_gate;        /* the listener entered ctx->req_gate for it (the at-exit hook leaves it) */
     int         finished;       /* handle_connection returned (not unwound) */
     /* The request's public id ("chatcmpl-...", "cmpl-...") once known, ""
      * before. xtc_proc_userdata() of the request proc points here, so any
@@ -1255,8 +1254,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
 
     xtc_pid_t eng = engine_pid(ctx);
     uint64_t eref = 0;
-    /* No engine registered: it is restarting (the reaper dropped the dead
-     * one's name). Wait for the new one, which comes back monitored. */
+    /* No engine yet (it has not started), or a dead one (it is restarting:
+     * the monitor's immediate DOWN sends us after the new one below). */
     if (xtc_pid_is_none(eng) && atomic_load(&ctx->running))
         eng = engine_wait_restart(&ctx->engine, XTC_PID_NONE, ENGINE_RESTART_WAIT_NS);
     else if (!xtc_pid_is_none(eng) && xtc_monitor(eng, &eref) != XTC_OK)
@@ -1670,15 +1669,13 @@ static void request_exited(void *arg) {
     (void)xtc_pg_leave(reg, REQ_GROUP, xtc_self());
     (void)xtc_proc_set_userdata(NULL);   /* c->id is freed below */
     metrics_connection_closed(&ctx->metrics);
-    if (c->in_gate) (void)xtc_gate_leave(ctx->req_gate);
+    (void)xtc_gate_leave(ctx->req_gate);   /* the listener entered it for this proc */
     free(c);
 }
 
 static void request_main(void *arg) {
     Conn *c = (Conn *)arg;
     ApiContext *ctx = c->ctx;
-    /* The listener entered the shutdown drain's gate for this proc
-     * (c->in_gate), unless the drain had begun: then the answer is 503. */
     (void)xtc_proc_set_userdata(c->id);
     /* Request buffers: this proc's memory context, metered server-wide and
      * reset by recovery (and destroyed by libxtc when the proc exits). */
@@ -1691,20 +1688,16 @@ static void request_main(void *arg) {
      * tracked fd and runs the hook; the engine sees DOWN and cancels its job. */
     int hooked = xtc_proc_at_exit(request_exited, c) == XTC_OK;
     (void)xtc_proc_recovery_track_fd(c->fd);
-    if (!c->in_gate) {
-        send_error(c, 503, "Server is shutting down");
-    } else {
-        xtc_reg_t *reg = xtc_app_registry(ctx->app);
-        (void)xtc_pg_join(reg, REQ_GROUP, xtc_self());
-        (void)xtc_pg_join(reg, REQ_GROUP_READING, xtc_self());   /* left once the request is read */
-        /* Recovery runs LIFO: this scope's finalizer before the fd close. */
-        xtc_scope_t *sc = xtc_scope_open();
-        if (sc && xtc_scope_defer(sc, request_release, c) != XTC_OK) { xtc_scope_close(sc); sc = NULL; }
-        handle_connection(c);
-        c->finished = 1;
-        if (sc) xtc_scope_close(sc);
-        else request_release(c);    /* no scope (registry full): the normal path still frees */
-    }
+    xtc_reg_t *reg = xtc_app_registry(ctx->app);
+    (void)xtc_pg_join(reg, REQ_GROUP, xtc_self());
+    (void)xtc_pg_join(reg, REQ_GROUP_READING, xtc_self());   /* left once the request is read */
+    /* Recovery runs LIFO: this scope's finalizer before the fd close. */
+    xtc_scope_t *sc = xtc_scope_open();
+    if (sc && xtc_scope_defer(sc, request_release, c) != XTC_OK) { xtc_scope_close(sc); sc = NULL; }
+    handle_connection(c);
+    c->finished = 1;
+    if (sc) xtc_scope_close(sc);
+    else request_release(c);    /* no scope (registry full): the normal path still frees */
     (void)xtc_proc_recovery_untrack_fd(c->fd);
     xtc_net_close(c->fd);
     if (!hooked) request_exited(c);
@@ -1736,7 +1729,7 @@ static void drain_requests(ApiContext *ctx) {
     xtc_reg_t *reg = xtc_app_registry(ctx->app);
     const int64_t total = ctx->request_drain_ns > 0 ? ctx->request_drain_ns : REQUEST_DRAIN_NS;
     int64_t budget = total;
-    (void)xtc_gate_close(ctx->req_gate);   /* a request proc that starts now answers 503 */
+    (void)xtc_gate_close(ctx->req_gate);   /* the listener accepts no more */
     int n = xtc_gate_count(ctx->req_gate);
     atomic_store(&ctx->requests_drained, n);
     /* A short grace first: a proc whose request is already in the socket
@@ -1761,7 +1754,7 @@ static void drain_requests(ApiContext *ctx) {
 }
 
 static void listener_stop(ApiContext *ctx) {
-    drain_requests(ctx);
+    drain_requests(ctx);   /* NB: a fault in here skips the reaper kill below; the app's force phase ends it */
     (void)xtc_reg_unregister_pid(xtc_app_registry(ctx->app), "listener", xtc_self());
     xtc_pid_t rp = xtc_atomic_pid_load(&ctx->reaper_pid);
     if (!xtc_pid_is_none(rp)) (void)xtc_exit_pid(rp, XTC_APP_SHUTDOWN_REASON);   /* see reaper_main */
@@ -1833,10 +1826,15 @@ static void listener_main(void *arg) {
         c->fd = fd;
         c->ctx = ctx;
         /* Counted in the drain from before it is spawned, so a proc that has
-         * not run when the shutdown message arrives is waited for too. */
-        c->in_gate = xtc_gate_enter(ctx->req_gate) == XTC_OK;
+         * not run when the shutdown message arrives is waited for too. The
+         * listener closes the gate itself, after it stops accepting. */
+        if (xtc_gate_enter(ctx->req_gate) != XTC_OK) {
+            free(c);
+            xtc_net_close(fd);
+            continue;
+        }
         if (xtc_proc_spawn_monitor(loop, request_main, c, &po, &pid, &ref) != XTC_OK) {
-            if (c->in_gate) (void)xtc_gate_leave(ctx->req_gate);
+            (void)xtc_gate_leave(ctx->req_gate);
             free(c);
             xtc_net_close(fd);
             continue;
