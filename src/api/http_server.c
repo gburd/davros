@@ -326,11 +326,12 @@ static int pool_tokenize(void *arg) {
     return 0;
 }
 
-/* Runs fn on the blocking pool. Returns 0, or -1 when the pool refused it
- * (XTC_E_AGAIN: 65 536 calls queued; XTC_E_RESOURCE: no thread) and fn did
- * not run: the caller answers 503. 2026-11-11: fn ran on the fiber instead,
- * which put tokenization and file I/O on the loop exactly when it was most
- * loaded. */
+/* Runs fn on the blocking pool inside the request window (rt_stats.h:
+ * at most DAVROS_POOL_WINDOW in flight). Returns 0, or -1 when fn did not
+ * run: no credit within 10 s, or the pool refused it (65 536 calls queued,
+ * no thread); the caller answers 503. 2026-11-11: fn ran on the fiber
+ * instead, which put tokenization and file I/O on the loop exactly when it
+ * was most loaded. */
 static int run_on_pool(int (*fn)(void *), void *arg) {
     int r = 0;
     return davros_blocking_run(fn, arg, &r) == XTC_OK ? 0 : -1;   /* records the queue wait */
@@ -560,6 +561,21 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             fd_high > 0 ? fd_high - 1 : 0, (long long)xtc_res_rejects(&ctx->net_res, XTC_RES_FDS),
             (long long)xtc_res_used(&ctx->req_mem, XTC_RES_MEM_BYTES),
             (long long)xtc_res_high(&ctx->req_mem, XTC_RES_MEM_BYTES));
+    len = strlen(buf);
+    unsigned pc_now = 0, pc_peak = 0, pc_win = 0;
+    davros_pool_credit(&pc_now, &pc_peak, &pc_win);
+    if (len < METRICS_CAP)
+        snprintf(buf + len, METRICS_CAP - len,
+            "# HELP davros_blocking_pool_calls_in_flight Request blocking-pool calls holding a credit (libxtc xtc_credit).\n"
+            "# TYPE davros_blocking_pool_calls_in_flight gauge\n"
+            "davros_blocking_pool_calls_in_flight %u\n"
+            "# HELP davros_blocking_pool_calls_peak Most request blocking-pool calls in flight at once.\n"
+            "# TYPE davros_blocking_pool_calls_peak gauge\n"
+            "davros_blocking_pool_calls_peak %u\n"
+            "# HELP davros_blocking_pool_window Request blocking-pool calls allowed in flight (DAVROS_POOL_WINDOW).\n"
+            "# TYPE davros_blocking_pool_window gauge\n"
+            "davros_blocking_pool_window %u\n",
+            pc_now, pc_peak, pc_win);
     len = strlen(buf);
     (void)davros_stats_render(buf, METRICS_CAP, &len);   /* libxtc xtc_hist quantiles */
     send_response_ex(c, 200, "text/plain; version=0.0.4", buf, 0, extra_headers);

@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-12 — `xtc_credit` window on request blocking-pool calls
+- `davros_blocking_run` (every request-proc pool call: tokenize, watermark, large-body parse,
+  static files, debug captures) takes an `xtc_credit` first, inside `xtc_bracket`, so the
+  credit is released on every exit, a kill of the proc included. Window 48
+  (`DAVROS_POOL_WINDOW`), 10 s wait, then `XTC_E_AGAIN` and the route's 503. The services
+  (update, config, trace capture) call `xtc_blocking_run` directly and are not limited.
+  `/metrics`: `davros_blocking_pool_calls_in_flight`, `_peak`, `_window` (`xtc_credit_peak`).
+- `test_rt_stats` window case: 8 procs x 50 ms at window 2 run 2 at a time, all complete; a
+  proc killed during its call gives its credit back (without the bracket: 1 credit leaked,
+  the test fails).
+- EC2 c7i.8xlarge, SmolLM2-135M Q8_0, `--parallel 16 --threads 8`, 3 interleaved rounds vs
+  master: c16 serving 848-897 vs 893-898 out tok/s; `/tokenize` c64 x 4000 1898-2081 vs
+  1908-2007 calls/s, no errors; peak in flight 9 of 48. At window 2 the peak is 2 and the
+  burst still completes without errors.
+
 ### 2026-11-12 — Service keepers restart their own servers; pool joined before app destroy
 - From review of the service branch. `runtime/svr_child.c`: the keeper no longer exits when
   its server dies or cannot start; it restarts the server itself after 0.1 s, doubling with

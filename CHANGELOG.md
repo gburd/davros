@@ -52,6 +52,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Added
 
+- The server lets at most 48 request calls into its side-work pool at once (`DAVROS_POOL_WINDOW` changes it); more wait their turn, and one that waits over 10 s gets `503`. A burst of uploads or `/tokenize` calls no longer queues ahead of the update check and config saves. `/metrics` adds `davros_blocking_pool_calls_in_flight`, `davros_blocking_pool_calls_peak` and `davros_blocking_pool_window`.
+
 - When the server aborts (an internal assertion, a heap-corruption check, an `abort()` in a driver), it now writes libxtc's crash dump to stderr before the core file: the signal, a backtrace with function names, and every scheduler loop and server process with what it was waiting on.
 
 - Add `--gpu-attention head|gqa` (with `--device vulkan`; default `head`): `gqa` runs attention with one GPU workgroup per KV head, reading each key and value once for all the query heads that share it, and splits each request's context across workgroups so the GPU stays busy. On an RTX 3070 Ti with SmolLM2-135M it takes 1.6 ms per step against 4.8 for `head` at one request and a 2048-token context, and the same at 16 requests and 512 tokens; `/v1/config` reports the kernel in `features.device.attention`.

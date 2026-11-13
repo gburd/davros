@@ -21,6 +21,7 @@
 #include <xtc_trace.h>
 
 #include <dirent.h>
+#include <stdatomic.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -187,9 +188,75 @@ static void test_tail_spill(void) {
     unsetenv("DAVROS_STATE_DIR");
 }
 
+/* The request window: with DAVROS_POOL_WINDOW=2, eight procs that each
+ * hold the pool for 50 ms run at most two at a time, all eight complete,
+ * and every credit comes back, including the one a proc held when it was
+ * killed in its call (xtc_bracket releases it on the unwind). */
+static atomic_int g_running, g_max_running, g_done;
+
+static int hold_50ms(void *arg) {
+    (void)arg;
+    int now = atomic_fetch_add(&g_running, 1) + 1;
+    int m = atomic_load(&g_max_running);
+    while (now > m && !atomic_compare_exchange_weak(&g_max_running, &m, now)) {}
+    struct timespec ts = { 0, 50L * 1000000L };
+    nanosleep(&ts, NULL);
+    atomic_fetch_sub(&g_running, 1);
+    return 0;
+}
+
+static void window_user(void *arg) {
+    (void)arg;
+    int r = 0;
+    if (davros_blocking_run(hold_50ms, NULL, &r) == XTC_OK) atomic_fetch_add(&g_done, 1);
+}
+
+typedef struct { xtc_app_t *app; unsigned peak, after, window; int killed_ok; } Win;
+
+static void window_driver(void *arg) {
+    Win *w = (Win *)arg;
+    xtc_loop_t *loop = xtc_app_loop(w->app);
+    xtc_pid_t p, victim = XTC_PID_NONE;
+    for (int i = 0; i < 8; i++) (void)xtc_proc_spawn(loop, window_user, NULL, NULL, &p);
+    for (int i = 0; i < 400 && atomic_load(&g_done) < 8; i++) (void)xtc_proc_sleep(5LL * 1000000LL);
+    unsigned now;
+    davros_pool_credit(&now, &w->peak, &w->window);
+    /* A proc killed while it waits on the pool: the kill is held until the
+     * call returns, then the bracket's release runs on the unwind. */
+    (void)xtc_proc_spawn(loop, window_user, NULL, NULL, &victim);
+    (void)xtc_proc_sleep(10LL * 1000000LL);
+    w->killed_ok = xtc_exit_pid(victim, 9) == XTC_OK;
+    (void)xtc_proc_sleep(150LL * 1000000LL);
+    davros_pool_credit(&w->after, &w->peak, &w->window);
+    xtc_app_stop(w->app);
+}
+
+static void test_pool_window(void) {
+    setenv("DAVROS_POOL_WINDOW", "2", 1);
+    TEST_ASSERT_EQ(davros_rt_init(), 0, "init with a window of 2");
+    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    ao.no_tuning_check = 1;
+    Win w = { 0 };
+    TEST_ASSERT_EQ(xtc_app_create(&ao, &w.app), XTC_OK, "app");
+    xtc_child_spec_t k = XTC_CHILD_SPEC_INIT;
+    k.name = "driver"; k.fn = window_driver; k.arg = &w; k.policy = XTC_RESTART_TEMPORARY;
+    TEST_ASSERT_EQ(xtc_app_start(w.app, &k, 1), XTC_OK, "start");
+    (void)xtc_app_run(w.app);
+    xtc_app_destroy(w.app);
+    TEST_ASSERT_EQ(atomic_load(&g_done), 8, "all eight calls ran");
+    TEST_ASSERT(atomic_load(&g_max_running) <= 2, "never more than the window on the pool at once");
+    TEST_ASSERT_EQ(w.window, 2, "window size");
+    TEST_ASSERT_EQ(w.peak, 2, "peak in flight is the window");
+    TEST_ASSERT(w.killed_ok, "killed a proc during its call");
+    TEST_ASSERT_EQ(w.after, 0, "every credit came back, the killed proc's too");
+    davros_rt_shutdown();
+    unsetenv("DAVROS_POOL_WINDOW");
+}
+
 int main(void) {
     printf("=== libxtc stats (runtime/rt_stats) ===\n");
     RUN_TEST(test_records_and_render);
+    RUN_TEST(test_pool_window);
     RUN_TEST(test_debug_runtime);
     RUN_TEST(test_tail_spill);
     TEST_SUMMARY();

@@ -9,6 +9,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 DavrosStats davros_stats;
@@ -25,6 +26,11 @@ int davros_stats_init(void) {
     int rc = xtc_hist_create(g_help[0][0], &davros_stats.step);
     if (rc == XTC_OK) rc = xtc_hist_create(g_help[1][0], &davros_stats.handoff);
     if (rc == XTC_OK) rc = xtc_hist_create(g_help[2][0], &davros_stats.pool_wait);
+    if (rc == XTC_OK) {
+        const char *w = getenv("DAVROS_POOL_WINDOW");
+        int n = w && atoi(w) > 0 ? atoi(w) : DAVROS_POOL_WINDOW_DEFAULT;
+        rc = xtc_credit_create((unsigned)n, &davros_stats.pool_credit);
+    }
     if (rc != XTC_OK) davros_stats_fini();
     return rc;
 }
@@ -33,10 +39,11 @@ void davros_stats_fini(void) {
     xtc_hist_destroy(davros_stats.step);
     xtc_hist_destroy(davros_stats.handoff);
     xtc_hist_destroy(davros_stats.pool_wait);
+    if (davros_stats.pool_credit) xtc_credit_destroy(davros_stats.pool_credit);
     memset(&davros_stats, 0, sizeof(davros_stats));
 }
 
-typedef struct { int (*fn)(void *); void *arg; int64_t t0; } PoolHop;
+typedef struct { int (*fn)(void *); void *arg; int64_t t0; int *out; int rc; } PoolHop;
 
 static int pool_hop(void *p) {
     PoolHop *h = (PoolHop *)p;
@@ -44,11 +51,45 @@ static int pool_hop(void *p) {
     return h->fn(h->arg);
 }
 
+/* xtc_bracket's three steps: the credit is taken masked and given back on
+ * every exit of the call, including a kill of the proc (its scope runs the
+ * release), so the window cannot leak credits. */
+static int credit_take(void **res, void *ud) {
+    (void)ud;
+    int rc = xtc_credit_acquire(davros_stats.pool_credit, DAVROS_POOL_CREDIT_WAIT_NS);
+    *res = davros_stats.pool_credit;
+    return rc;
+}
+
+static int credit_use(void *res, void *ud) {
+    (void)res;
+    PoolHop *h = (PoolHop *)ud;
+    h->t0 = xtc_clock_mono();
+    h->rc = xtc_blocking_run(pool_hop, h, h->out);
+    return h->rc;
+}
+
+static void credit_give(void *res, void *ud) {
+    (void)ud;
+    (void)xtc_credit_release((xtc_credit_t *)res);
+}
+
 int davros_blocking_run(int (*fn)(void *), void *arg, int *out_result) {
     if (!fn || xtc_pid_is_none(xtc_self()))   /* runs inline: nothing waits */
         return xtc_blocking_run(fn, arg, out_result);
-    PoolHop h = { fn, arg, xtc_clock_mono() };
-    return xtc_blocking_run(pool_hop, &h, out_result);
+    PoolHop h = { fn, arg, 0, out_result, XTC_OK };
+    if (!davros_stats.pool_credit) {          /* no window (the simulation build) */
+        h.t0 = xtc_clock_mono();
+        return xtc_blocking_run(pool_hop, &h, out_result);
+    }
+    return xtc_bracket(credit_take, credit_use, credit_give, &h);
+}
+
+void davros_pool_credit(unsigned *in_flight, unsigned *peak, unsigned *window) {
+    xtc_credit_t *c = davros_stats.pool_credit;
+    *in_flight = c ? xtc_credit_in_flight(c) : 0;
+    *peak = c ? xtc_credit_peak(c) : 0;
+    *window = c ? xtc_credit_window(c) : 0;
 }
 
 typedef struct { char *buf; size_t cap; size_t *len; int full; } Out;
