@@ -76,7 +76,19 @@ typedef struct {
      * tp->mutex (2026-09-18 TSan finding — was a plain bool, a real data
      * race with threadpool_destroy's mutex-protected write; see mistakes.md). */
     atomic_bool shutdown;
+
+    /* Load accounting (2026-11-13, /metrics davros_simd_pool_*): wall time
+     * inside threadpool_dispatch, the part of it the caller spent waiting
+     * for workers after its own slice (barrier imbalance), and dispatches.
+     * Written by the caller thread only; read from any thread. */
+    atomic_llong dispatch_ns;
+    atomic_llong barrier_ns;
+    atomic_llong dispatches;
 } ThreadPool;
+
+/* Totals since create (any thread; NULL tp gives zeros). */
+void threadpool_load(const ThreadPool *tp, long long *dispatch_ns, long long *barrier_ns,
+                     long long *dispatches);
 
 /**
  * Create a thread pool with n worker threads.

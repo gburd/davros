@@ -21,6 +21,10 @@ const int    HIST_N_E2E = (int)(sizeof(HIST_BOUNDS_E2E) / sizeof(HIST_BOUNDS_E2E
 const double HIST_BOUNDS_STEP[] = { 0.0005, 0.001, 0.0025, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.075, 0.1,
                                     0.25, 0.5, 1.0, 2.5, 5.0, 10.0 };
 const int    HIST_N_STEP = (int)(sizeof(HIST_BOUNDS_STEP) / sizeof(HIST_BOUNDS_STEP[0]));
+/* The device's idle gap between steps (engine overhead): 10 us .. 100 ms. */
+const double HIST_BOUNDS_GAP[] = { 0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001,
+                                   0.0025, 0.005, 0.01, 0.025, 0.05, 0.1 };
+const int    HIST_N_GAP = (int)(sizeof(HIST_BOUNDS_GAP) / sizeof(HIST_BOUNDS_GAP[0]));
 const double HIST_BOUNDS_TOKENS[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192 };
 const int    HIST_N_TOKENS = (int)(sizeof(HIST_BOUNDS_TOKENS) / sizeof(HIST_BOUNDS_TOKENS[0]));
 

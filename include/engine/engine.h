@@ -211,6 +211,11 @@ typedef struct EngineShared {
      * through the forward pass). hist_init'd by engine_main on first start. */
     Hist                      step_seconds;
     Hist                      step_rows;
+    /* Device idle while the engine had work for it, from a step's
+     * completion to the next submit (davros_device_idle_with_work_*):
+     * per-gap histogram and running total. */
+    Hist                      idle_gap;
+    atomic_llong              idle_with_work_ns;
     atomic_int                shutdown;      /* sticky */
 } EngineShared;
 

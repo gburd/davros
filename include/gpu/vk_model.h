@@ -56,6 +56,8 @@ int vk_model_forward_end(VkModel *m, float *logits);
 
 /* Bytes of device memory the model holds (weights + KV + scratch). */
 size_t vk_model_device_bytes(const VkModel *m);
+/* The context the model runs on (for vk_busy and the device name). */
+VkCtx *vk_model_ctx(const VkModel *m);
 
 /* Attention kernel. VK_ATTN_HEAD (default): one workgroup per (row, query
  * head). VK_ATTN_GQA: one workgroup per (row, KV head) doing that head's

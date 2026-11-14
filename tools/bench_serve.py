@@ -35,10 +35,10 @@ import json
 import os
 import platform
 import random
+import shutil
 import socket
 import statistics
 import subprocess
-import sys
 import time
 import urllib.request
 
@@ -163,11 +163,109 @@ async def run_level(erf, kind, base, prompts, conc, output_len):
     }
 
 
+class UtilSampler:
+    """Samples device and process utilisation while a level runs, the same way for
+    every server, so "how busy did each engine keep the hardware" is compared by one
+    external tool rather than by each server's own counters:
+      - GPU: `nvidia-smi --query-gpu=utilization.gpu,utilization.memory --format=csv`
+        every 100 ms when nvidia-smi exists (NVIDIA only; the share of time a kernel
+        ran, as the driver reports it);
+      - CPU: the server process's user+system CPU time from /proc/<pid>/stat before and
+        after, as cores used over the wall time.
+    """
+
+    def __init__(self, pid, gpu):
+        self.pid, self.gpu = pid, gpu
+        self.samples, self._stop = [], False
+
+    def _cpu_ticks(self):
+        try:
+            with open(f"/proc/{self.pid}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            return int(fields[11]) + int(fields[12])   # utime + stime
+        except (OSError, IndexError, ValueError):
+            return None
+
+    def _gpu_loop(self):
+        while not self._stop:
+            try:
+                out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,utilization.memory",
+                                      "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                                     timeout=5).stdout.strip().splitlines()
+                if out:
+                    g, m = (float(x) for x in out[0].split(","))
+                    self.samples.append((g, m))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return
+            time.sleep(0.1)
+
+    def __enter__(self):
+        import threading
+        self.t0, self.c0 = time.perf_counter(), self._cpu_ticks()
+        self.thread = None
+        if self.gpu and shutil.which("nvidia-smi"):
+            self.thread = threading.Thread(target=self._gpu_loop, daemon=True)
+            self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop = True
+        if self.thread:
+            self.thread.join(timeout=10)
+        self.wall, c1 = time.perf_counter() - self.t0, self._cpu_ticks()
+        hz = os.sysconf("SC_CLK_TCK")
+        self.cpu_cores = ((c1 - self.c0) / hz / self.wall) if (self.c0 is not None and c1 is not None
+                                                             and self.wall > 0) else None
+
+    def result(self):
+        r = {"cpu_cores_used": round(self.cpu_cores, 2) if self.cpu_cores is not None else None}
+        if self.samples:
+            r["gpu_util_pct_mean"] = round(statistics.mean(s[0] for s in self.samples), 1)
+            r["gpu_mem_util_pct_mean"] = round(statistics.mean(s[1] for s in self.samples), 1)
+            r["gpu_samples"] = len(self.samples)
+        return r
+
+
+def scrape_davros(base):
+    """davros's own device counters (/metrics), for the before/after difference of a
+    level: device busy seconds, idle-with-work seconds, GPU busy seconds."""
+    import urllib.request
+    want = ("davros_device_busy_seconds_total", "davros_device_idle_with_work_seconds_total",
+            "davros_gpu_busy_seconds_total", "davros_simd_pool_dispatch_seconds_total",
+            "davros_simd_pool_barrier_seconds_total", "davros_gpu_step_gap_seconds_sum",
+            "davros_gpu_step_gap_seconds_count")
+    out = {}
+    try:
+        with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
+            for line in r.read().decode().splitlines():
+                name = line.split("{", 1)[0].split(" ", 1)[0]
+                if name in want:
+                    out[name] = float(line.rsplit(" ", 1)[1])
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 def sha256_head(path, n=1 << 24):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         h.update(f.read(n))
     return h.hexdigest()
+
+
+def util_cell(rs):
+    """Mean of each utilisation figure over the rounds, as a short cell."""
+    keys = [("gpu_util_pct_mean", "gpu %.0f%%", 1), ("cpu_cores_used", "cpu %.1f cores", 1),
+            ("davros_gpu_busy_frac", "gpu-busy %.0f%%", 100), ("davros_device_busy_frac", "dev-busy %.0f%%", 100),
+            ("davros_idle_with_work_frac", "idle-w/work %.1f%%", 100), ("davros_gpu_step_gap_ms_mean", "gap %.2f ms", 1),
+            ("davros_simd_barrier_frac", "barrier %.0f%%", 100)]
+    parts = []
+    for k, fmt, scale in keys:
+        vals = [r.get("util", {}).get(k) for r in rs]
+        vals = [v for v in vals if v is not None]
+        if vals:
+            parts.append(fmt % (statistics.mean(vals) * scale))
+    return ", ".join(parts)
 
 
 def main():
@@ -241,7 +339,27 @@ def main():
                 for conc in levels:
                     # same prompts for every server in a round, new ones per level and round
                     prompts = make_prompts(a.requests, a.input_len, a.seed, f"r{rnd}c{conc}-")
-                    r = asyncio.run(run_level(erf, kind, base, prompts, conc, a.output_len))
+                    m0 = scrape_davros(base) if kind == "davros" else {}
+                    with UtilSampler(proc.pid, a.gpu) as us:
+                        r = asyncio.run(run_level(erf, kind, base, prompts, conc, a.output_len))
+                    r["util"] = us.result()
+                    if kind == "davros":
+                        m1 = scrape_davros(base)
+                        d = {k: m1[k] - m0.get(k, 0.0) for k in m1}
+                        w = us.wall
+                        if "davros_device_busy_seconds_total" in d:
+                            r["util"]["davros_device_busy_frac"] = round(d["davros_device_busy_seconds_total"] / w, 3)
+                        if "davros_gpu_busy_seconds_total" in d:
+                            r["util"]["davros_gpu_busy_frac"] = round(d["davros_gpu_busy_seconds_total"] / w, 3)
+                        if "davros_device_idle_with_work_seconds_total" in d:
+                            r["util"]["davros_idle_with_work_frac"] = round(
+                                d["davros_device_idle_with_work_seconds_total"] / w, 4)
+                        if d.get("davros_gpu_step_gap_seconds_count"):
+                            r["util"]["davros_gpu_step_gap_ms_mean"] = round(
+                                1e3 * d["davros_gpu_step_gap_seconds_sum"] / d["davros_gpu_step_gap_seconds_count"], 3)
+                        if d.get("davros_simd_pool_dispatch_seconds_total"):
+                            r["util"]["davros_simd_barrier_frac"] = round(
+                                d["davros_simd_pool_barrier_seconds_total"] / d["davros_simd_pool_dispatch_seconds_total"], 3)
                     r.update({"server": kind, "round": rnd})
                     results.append(r)
                     print(f"[{kind} r{rnd} c{conc}] {r['completed']}/{r['requests']} ok, "
@@ -263,20 +381,21 @@ def main():
         json.dump({"meta": meta, "results": results}, f, indent=1)
     with open(os.path.join(a.out, "meta.json"), "w") as f:
         json.dump(meta, f, indent=1)
-    lines = ["| server | concurrency | ok | output tok/s | req/s | TTFT p50 / p99 ms | TPOT p50 / p99 ms | ITL p50 / p99 ms |",
-             "|---|---|---|---|---|---|---|---|"]
+    lines = ["| server | concurrency | ok | output tok/s | req/s | TTFT p50 / p99 ms | TPOT p50 / p99 ms | ITL p50 / p99 ms | util |",
+             "|---|---|---|---|---|---|---|---|---|"]
     for kind, _ in servers:
         for conc in levels:
             rs = [r for r in results if r["server"] == kind and r["concurrency"] == conc]
             if not rs:
                 continue
-            m = lambda key, sub=None: statistics.mean([(r[key][sub] if sub else r[key]) for r in rs])
+            def m(key, sub=None, rs=rs):
+                return statistics.mean([(r[key][sub] if sub else r[key]) for r in rs])
             sd = statistics.stdev([r["output_tok_s"] for r in rs]) if len(rs) > 1 else 0.0
             lines.append(f"| {kind} | {conc} | {sum(r['completed'] for r in rs)}/{sum(r['requests'] for r in rs)} | "
                          f"{m('output_tok_s'):.1f}{' ± %.1f' % sd if len(rs) > 1 else ''} | {m('request_s'):.2f} | "
                          f"{m('ttft_ms', 'median'):.0f} / {m('ttft_ms', 'p99'):.0f} | "
                          f"{m('tpot_ms', 'median'):.1f} / {m('tpot_ms', 'p99'):.1f} | "
-                         f"{m('itl_ms', 'median'):.1f} / {m('itl_ms', 'p99'):.1f} |")
+                         f"{m('itl_ms', 'median'):.1f} / {m('itl_ms', 'p99'):.1f} | {util_cell(rs)} |")
     with open(os.path.join(a.out, "summary.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))

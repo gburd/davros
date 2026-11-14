@@ -15,6 +15,8 @@
  * Built only with `make VULKAN=1` (CMake -DDAVROS_VULKAN=ON): DAVROS_HAS_VULKAN.
  */
 
+#include "core/hist.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -90,6 +92,18 @@ void vk_submit_collect(VkCtx *c);
  * timestamps. vk_profile_report prints per-pipeline time per submit (and the
  * host's begin-to-fence time) for the named pipes, then resets the totals. */
 int  vk_profiling(const VkCtx *c);
+/* GPU time of every submit since the last vk_busy_reset (timestamps at its
+ * start and end, always on where the queue supports them) and the number
+ * of submits measured. Any thread. */
+void vk_busy(const VkCtx *c, unsigned long long *busy_ns, unsigned long long *steps);
+/* Zeroes the busy totals and the gap histogram (vk_model_create calls it
+ * after the weight upload, so uploads do not count). Device thread. */
+void vk_busy_reset(VkCtx *c);
+/* Per chained step (submitted in the device job that collected the one
+ * before, i.e. with a SYNC_FD fence): seconds the GPU sat idle between the
+ * previous step's end and this step's start, on the GPU's clock. NULL
+ * without Vulkan. Read from any thread (relaxed counters). */
+const Hist *vk_step_gaps(const VkCtx *c);
 void vk_pipe_set_name(VkPipe *p, const char *name);
 void vk_profile_report(VkCtx *c, VkPipe *const *pipes, int n, FILE *f);
 

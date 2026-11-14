@@ -54,6 +54,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Added
 
+- `/metrics` shows how busy the server kept its device: `davros_device_busy_seconds_total` (time the compute thread ran steps), `davros_device_idle_with_work_seconds_total` and the `davros_device_idle_gap_seconds` histogram (time the device sat idle between steps while requests waited or ran), `davros_gpu_busy_seconds_total` and the `davros_gpu_step_gap_seconds` histogram (GPU time per command buffer and the GPU-clock gap between consecutive steps, with `--device vulkan`), and `davros_simd_pool_dispatch_seconds_total` / `davros_simd_pool_barrier_seconds_total` (CPU kernel time, and the part spent waiting for the slowest thread). `tools/bench_serve.py` reports these per level, plus GPU utilisation from `nvidia-smi` and the CPU cores each server used, measured the same way for every server.
+
 - The server lets at most 48 request calls into its side-work pool at once (`DAVROS_POOL_WINDOW` changes it); more wait their turn, and one that waits over 10 s gets `503`. A burst of uploads or `/tokenize` calls no longer queues ahead of the update check and config saves. `/metrics` adds `davros_blocking_pool_calls_in_flight`, `davros_blocking_pool_calls_peak` and `davros_blocking_pool_window`.
 
 - When the server aborts (an internal assertion, a heap-corruption check, an `abort()` in a driver), it now writes libxtc's crash dump to stderr before the core file: the signal, a backtrace with function names, and every scheduler loop and server process with what it was waiting on.

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>  /* sysconf(_SC_NPROCESSORS_ONLN) */
 
 #if TN_POSIX
@@ -260,11 +261,25 @@ ThreadPool *threadpool_create(int n) {
     return tp;
 }
 
+static long long tp_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+void threadpool_load(const ThreadPool *tp, long long *dispatch_ns, long long *barrier_ns,
+                     long long *dispatches) {
+    *dispatch_ns = tp ? atomic_load(&((ThreadPool *)tp)->dispatch_ns) : 0;
+    *barrier_ns = tp ? atomic_load(&((ThreadPool *)tp)->barrier_ns) : 0;
+    *dispatches = tp ? atomic_load(&((ThreadPool *)tp)->dispatches) : 0;
+}
+
 void threadpool_dispatch(ThreadPool *tp, tn_task_fn fn, void *arg, int total) {
     if (!tp || !fn || total <= 0) return;
 
     int n         = tp->num_threads;
     int n_workers = tp->num_workers; /* n - 1 */
+    long long t_begin = tp_now_ns();
 
     /*
      * Write task parameters BEFORE incrementing spin_epoch.
@@ -308,6 +323,7 @@ void threadpool_dispatch(ThreadPool *tp, tn_task_fn fn, void *arg, int total) {
             fn(arg, idx, start, end);
         }
     }
+    long long t_own = tp_now_ns();
 
     /* Wait for N-1 workers to finish */
     if (n_workers > 0) {
@@ -339,6 +355,10 @@ void threadpool_dispatch(ThreadPool *tp, tn_task_fn fn, void *arg, int total) {
             }
         }
     }
+    long long t_end = tp_now_ns();
+    atomic_fetch_add_explicit(&tp->dispatch_ns, t_end - t_begin, memory_order_relaxed);
+    atomic_fetch_add_explicit(&tp->barrier_ns, t_end - t_own, memory_order_relaxed);
+    atomic_fetch_add_explicit(&tp->dispatches, 1, memory_order_relaxed);
 }
 
 /* ── Dynamic chunked dispatch (2026-10-21) ────────────────────────────────── */
@@ -409,6 +429,12 @@ ThreadPool *threadpool_create(int n) {
 
 void threadpool_dispatch(ThreadPool *tp, tn_task_fn fn, void *arg, int total) {
     (void)tp; (void)fn; (void)arg; (void)total;
+}
+
+void threadpool_load(const ThreadPool *tp, long long *dispatch_ns, long long *barrier_ns,
+                     long long *dispatches) {
+    (void)tp;
+    *dispatch_ns = *barrier_ns = *dispatches = 0;
 }
 
 void threadpool_destroy(ThreadPool *tp) {

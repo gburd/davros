@@ -98,6 +98,10 @@ typedef struct EngineState {
     int           step_rows;       /* rows of the step in flight (davros_iteration_tokens) */
     xtc_pid_t     waiter;          /* fence waiter proc (this incarnation's), or none */
     uint64_t      fence_waits;     /* GPU steps whose completion came through a fence */
+    /* Device idle with work waiting (davros_device_idle_with_work_*): set
+     * when the engine finds the device idle while it has work for it, read
+     * when it next submits. */
+    int64_t       idle_since;      /* xtc_clock_mono, or 0 */
 } Engine;
 
 /* A fault while the job list or queue is half-linked cannot be unwound: the
@@ -318,8 +322,27 @@ static void grant(Engine *e) {
 /* ── Device jobs ──────────────────────────────────────────────────────── */
 
 static int dev_submit(EngineShared *sh, void (*fn)(void *), void *arg, xtc_pid_t to, uint64_t tag) {
-    return sh->device_ops ? sh->device_ops->submit(sh->device_ctx, fn, arg, to, tag)
-                          : device_worker_submit(sh->device, fn, arg, to, tag);
+    int rc = sh->device_ops ? sh->device_ops->submit(sh->device_ctx, fn, arg, to, tag)
+                            : device_worker_submit(sh->device, fn, arg, to, tag);
+    Engine *e = sh->state;
+    if (rc == 0 && e && e->idle_since) {
+        /* The device sat idle with work waiting from idle_since to now: the
+         * engine's own latency between a step's completion and the next
+         * submit (message hops, collect, planning). */
+        int64_t gap = xtc_clock_mono() - e->idle_since;
+        hist_observe(&sh->idle_gap, (double)gap / 1e9);
+        atomic_fetch_add(&sh->idle_with_work_ns, gap);
+        e->idle_since = 0;
+    }
+    return rc;
+}
+
+/* Called when a device step's completion reaches the engine: the device is
+ * idle from `done_at` until the next submit, if there is work for it (a
+ * queued or running request). The gap is recorded by dev_submit. */
+static void note_device_done(Engine *e, int64_t done_at) {
+    int work = e->q_head || e->exclusive || e->core_pending || e->core_jobs > 0;
+    e->idle_since = work ? done_at : 0;
 }
 
 static int dev_idle(EngineShared *sh) {
@@ -578,6 +601,7 @@ static void on_device_done(Engine *e) {
     int64_t since = e->device_since;
     int pipelined = !e->running_exclusive && fence_path(e->sh);
     int in_flight = pipelined && adopt_submitted_step(e);
+    int64_t done_at = xtc_clock_mono();
     if (g_ft.on < 0) { const char *v = getenv("DAVROS_FENCE_TRACE"); g_ft.on = v && v[0] == '1'; }
     if (g_ft.on > 0 && pipelined && g_ft.t_next_sub) {
         g_ft.t_engine_got_done = xtc_clock_mono();
@@ -623,6 +647,8 @@ static void on_device_done(Engine *e) {
             finish_job(e, job_of_core(cj));
         }
     }
+    /* Pipelined with a step on the GPU, the device is not idle. */
+    if (!in_flight) note_device_done(e, done_at);
     if (in_flight) {
         /* The next step is on the GPU (adopted above): hand its fence to the
          * waiter. The device stays busy until on_fence_done submits the next
@@ -663,6 +689,7 @@ static void on_fence_done(Engine *e, int rc) {
         if (dev_idle(e->sh)) finish_recovery(e);
         return;
     }
+    note_device_done(e, now);   /* the GPU is done; idle until submit_next's job */
     /* A step = its device job (collect of the previous + submit) and the GPU time. */
     if (e->device_since) {
         hist_observe(&e->sh->step_seconds, (double)(now - e->device_since) / 1e9);
@@ -1128,6 +1155,7 @@ void engine_main(void *arg) {
         sh->state->fence_fd = -1;
         sh->state->waiter = XTC_PID_NONE;
         hist_init(&sh->step_seconds, HIST_BOUNDS_STEP, HIST_N_STEP);
+        hist_init(&sh->idle_gap, HIST_BOUNDS_GAP, HIST_N_GAP);
         hist_init(&sh->step_rows, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
     }
     Engine *e = sh->state;

@@ -6,6 +6,7 @@
 #if defined(DAVROS_HAS_VULKAN)
 
 #include <vulkan/vulkan.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,24 @@ struct VkCtx {
     struct VkPipe   *qpipe[VK_PROF_MAX];
     double           prof_gpu_ns, prof_host_ns;
     uint64_t         prof_submits;
+    /* Always on (2026-11-13): one timestamp at the start and one at the end
+     * of every submit, for the device's busy time in /metrics. NULL where
+     * the queue has no timestamps. Read and written on the device thread;
+     * gpu_busy_ns and gpu_steps are read from any thread. */
+    VkQueryPool      busy_qp;
+    int              busy_open;     /* the command buffer being recorded has the start stamp */
+    int              busy_pending;  /* a submitted step's stamps are not read yet */
+    _Atomic unsigned long long gpu_busy_ns, gpu_steps;
+    /* The GPU's idle gap between chained steps: a step submitted in the
+     * same device job that collected the previous one (the fence path)
+     * follows it directly, so the time from the previous step's end stamp
+     * to this one's start stamp is the pipeline bubble: fence wake,
+     * collect, sampling, planning, recording, submit. */
+    int              collected;     /* vk_submit_collect ran since the last vk_begin */
+    int              rec_chained;   /* the command buffer being recorded follows a collect */
+    int              pend_chained;  /* the submitted, unread step was chained */
+    uint64_t         last_end_ts;   /* previous step's end stamp, 0 = none */
+    Hist             gap;           /* seconds, chained steps only */
 };
 
 struct VkBuf {
@@ -315,6 +334,11 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         c->get_fence_fd = (PFN_vkGetFenceFdKHR)vkGetDeviceProcAddr(c->dev, "vkGetFenceFdKHR");
         if (!c->get_fence_fd) c->fence_fd_ok = 0;
     }
+    if (c->props.limits.timestampComputeAndGraphics) {
+        VkQueryPoolCreateInfo bqi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0,
+                                      VK_QUERY_TYPE_TIMESTAMP, 2, 0 };
+        if (vkCreateQueryPool(c->dev, &bqi, NULL, &c->busy_qp) != VK_SUCCESS) c->busy_qp = VK_NULL_HANDLE;
+    }
     const char *prof = getenv("DAVROS_VK_PROFILE");
     if (prof && prof[0] == '1' && c->props.limits.timestampComputeAndGraphics) {
         VkQueryPoolCreateInfo qpi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0,
@@ -332,6 +356,7 @@ void vk_close(VkCtx *c) {
     if (c->staging) vk_buf_free(c, c->staging);
     if (c->fence) vkDestroyFence(c->dev, c->fence, NULL);
     if (c->qp) vkDestroyQueryPool(c->dev, c->qp, NULL);
+    if (c->busy_qp) vkDestroyQueryPool(c->dev, c->busy_qp, NULL);
     if (c->pool) vkDestroyCommandPool(c->dev, c->pool, NULL);
     if (c->dev) vkDestroyDevice(c->dev, NULL);
     if (c->inst) vkDestroyInstance(c->inst, NULL);
@@ -400,6 +425,13 @@ int vk_begin(VkCtx *c) {
                                     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
     if (vkBeginCommandBuffer(c->cmd, &bi) != VK_SUCCESS) return -1;
     if (c->qp) { vkCmdResetQueryPool(c->cmd, c->qp, 0, 2 * VK_PROF_MAX); c->nq = 0; }
+    c->rec_chained = c->collected;
+    c->collected = 0;
+    if (c->busy_qp) {
+        vkCmdResetQueryPool(c->cmd, c->busy_qp, 0, 2);
+        vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->busy_qp, 0);
+        c->busy_open = 1;
+    }
     c->prof_host_ns -= now_ns();
     return 0;
 }
@@ -419,14 +451,34 @@ void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_
 }
 
 static int submit(VkCtx *c) {
+    if (c->busy_open) {
+        vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->busy_qp, 1);
+        c->busy_open = 0;
+        c->busy_pending = 1;
+        c->pend_chained = c->rec_chained;
+    }
     if (vkEndCommandBuffer(c->cmd) != VK_SUCCESS) return -1;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &c->cmd, 0, NULL };
     vkResetFences(c->dev, 1, &c->fence);
     return vkQueueSubmit(c->queue, 1, &si, c->fence) == VK_SUCCESS ? 0 : -1;
 }
 
-/* After the submit completed: GPU timestamps into the per-pipe totals. */
+/* After the submit completed: GPU timestamps into the per-pipe totals, and
+ * the step's start-to-end time into the device's busy total. */
 static void collect_profile(VkCtx *c) {
+    if (c->busy_pending) {
+        uint64_t ts[2];
+        c->busy_pending = 0;
+        if (vkGetQueryPoolResults(c->dev, c->busy_qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] >= ts[0]) {
+            double per = (double)c->props.limits.timestampPeriod;
+            atomic_fetch_add(&c->gpu_busy_ns, (unsigned long long)((double)(ts[1] - ts[0]) * per));
+            atomic_fetch_add(&c->gpu_steps, 1);
+            if (c->pend_chained && c->last_end_ts && ts[0] >= c->last_end_ts)
+                hist_observe(&c->gap, (double)(ts[0] - c->last_end_ts) * per / 1e9);
+            c->last_end_ts = ts[1];
+        }
+    }
     c->prof_host_ns += now_ns();
     if (c->qp && c->nq > 0) {
         static uint64_t ts[2 * VK_PROF_MAX];
@@ -473,7 +525,10 @@ int vk_submit_async(VkCtx *c, int *fence_fd) {
     return 0;
 }
 
-void vk_submit_collect(VkCtx *c) { collect_profile(c); }
+void vk_submit_collect(VkCtx *c) {
+    collect_profile(c);
+    c->collected = 1;
+}
 
 int vk_upload(VkCtx *c, VkBuf *dst, size_t dst_off, const void *src, size_t bytes) {
     const char *p = (const char *)src;
@@ -556,6 +611,21 @@ void vk_dispatch(VkCtx *c, const VkPipe *p, const void *push, uint32_t gx, uint3
 
 int vk_profiling(const VkCtx *c) { return c && c->qp; }
 
+void vk_busy(const VkCtx *c, unsigned long long *busy_ns, unsigned long long *steps) {
+    *busy_ns = c ? atomic_load(&((VkCtx *)c)->gpu_busy_ns) : 0;
+    *steps = c ? atomic_load(&((VkCtx *)c)->gpu_steps) : 0;
+}
+
+void vk_busy_reset(VkCtx *c) {
+    if (!c) return;
+    atomic_store(&c->gpu_busy_ns, 0);
+    atomic_store(&c->gpu_steps, 0);
+    c->last_end_ts = 0;
+    hist_init(&c->gap, HIST_BOUNDS_GAP, HIST_N_GAP);
+}
+
+const Hist *vk_step_gaps(const VkCtx *c) { return c ? &c->gap : NULL; }
+
 void vk_pipe_set_name(VkPipe *p, const char *name) {
     if (p) snprintf(p->name, sizeof(p->name), "%s", name);
 }
@@ -605,6 +675,9 @@ void vk_dispatch(VkCtx *c, const VkPipe *p, const void *push, uint32_t gx, uint3
 void vk_barrier(VkCtx *c) { (void)c; }
 void vk_copy(VkCtx *c, const VkBuf *s, size_t so, VkBuf *d, size_t dof, size_t n) { (void)c; (void)s; (void)so; (void)d; (void)dof; (void)n; }
 int vk_profiling(const VkCtx *c) { (void)c; return 0; }
+void vk_busy(const VkCtx *c, unsigned long long *busy_ns, unsigned long long *steps) { (void)c; *busy_ns = 0; *steps = 0; }
+void vk_busy_reset(VkCtx *c) { (void)c; }
+const Hist *vk_step_gaps(const VkCtx *c) { (void)c; return NULL; }
 void vk_pipe_set_name(VkPipe *p, const char *name) { (void)p; (void)name; }
 void vk_profile_report(VkCtx *c, VkPipe *const *pipes, int n, FILE *f) { (void)c; (void)pipes; (void)n; (void)f; }
 int vk_submit_wait(VkCtx *c) { (void)c; return -1; }

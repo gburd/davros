@@ -50,6 +50,8 @@ extern const double HIST_BOUNDS_E2E[];
 extern const int    HIST_N_E2E;
 extern const double HIST_BOUNDS_STEP[];
 extern const int    HIST_N_STEP;
+extern const double HIST_BOUNDS_GAP[];
+extern const int    HIST_N_GAP;
 extern const double HIST_BOUNDS_TOKENS[];
 extern const int    HIST_N_TOKENS;
 

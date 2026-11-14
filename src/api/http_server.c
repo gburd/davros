@@ -86,6 +86,8 @@
 #include "engine/engine.h"
 #include "engine/batch_core.h"
 #include "engine/device_worker.h"
+#include "gpu/vk.h"
+#include "gpu/vk_model.h"
 #include "kv_cache/kv_strategy.h"
 #include "multimodal/vision_pipeline.h"
 #include "transformer/generate.h"
@@ -521,8 +523,57 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             atomic_load(&ctx->engine.restarts),
             ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL,
             (unsigned long long)atomic_load(&ctx->engine.fence_waits));
-    /* 2026-11-10 serving metrics and engine internals. */
+    /* The compute thread's busy time (device_worker_busy): divided by
+     * wall time, the share of time the device ran a job. */
     size_t len = strlen(buf);
+    {
+        int64_t busy_ns = 0, jobs = 0;
+        device_worker_busy(ctx->engine.device, &busy_ns, &jobs);
+        if (len < METRICS_CAP)
+            snprintf(buf + len, METRICS_CAP - len,
+                "# HELP davros_device_busy_seconds_total Seconds the compute thread spent running device jobs (a GPU step's submit and collect, or a CPU forward pass).\n"
+                "# TYPE davros_device_busy_seconds_total counter\n"
+                "davros_device_busy_seconds_total{device=\"%s\"} %.6f\n"
+                "# HELP davros_device_jobs_total Device jobs the compute thread ran.\n"
+                "# TYPE davros_device_jobs_total counter\n"
+                "davros_device_jobs_total{device=\"%s\"} %lld\n"
+                "# HELP davros_device_idle_with_work_seconds_total Seconds the device was idle while requests waited or ran: from a step's completion to the next submit.\n"
+                "# TYPE davros_device_idle_with_work_seconds_total counter\n"
+                "davros_device_idle_with_work_seconds_total{device=\"%s\"} %.6f\n",
+                ctx->gpu_model ? "gpu0" : "cpu0", (double)busy_ns / 1e9,
+                ctx->gpu_model ? "gpu0" : "cpu0", (long long)jobs,
+                ctx->gpu_model ? "gpu0" : "cpu0",
+                (double)atomic_load(&ctx->engine.idle_with_work_ns) / 1e9);
+        len = strlen(buf);
+        long long pool_ns = 0, pool_barrier_ns = 0, pool_n = 0;
+        threadpool_load(ctx->engine.tp, &pool_ns, &pool_barrier_ns, &pool_n);
+        if (!ctx->gpu_model && pool_n > 0 && len < METRICS_CAP)
+            snprintf(buf + len, METRICS_CAP - len,
+                "# HELP davros_simd_pool_dispatch_seconds_total Seconds inside SIMD-pool dispatches (matmuls and other parallel kernels on the CPU).\n"
+                "# TYPE davros_simd_pool_dispatch_seconds_total counter\n"
+                "davros_simd_pool_dispatch_seconds_total %.6f\n"
+                "# HELP davros_simd_pool_barrier_seconds_total Of those, seconds the dispatching thread waited for the other workers after its own slice (load imbalance, a preempted worker).\n"
+                "# TYPE davros_simd_pool_barrier_seconds_total counter\n"
+                "davros_simd_pool_barrier_seconds_total %.6f\n"
+                "# HELP davros_simd_pool_dispatches_total SIMD-pool dispatches.\n"
+                "# TYPE davros_simd_pool_dispatches_total counter\n"
+                "davros_simd_pool_dispatches_total %lld\n",
+                (double)pool_ns / 1e9, (double)pool_barrier_ns / 1e9, pool_n);
+        len = strlen(buf);
+        unsigned long long gpu_ns = 0, gpu_steps = 0;
+        if (ctx->gpu_model) vk_busy(vk_model_ctx(ctx->gpu_model), &gpu_ns, &gpu_steps);
+        if (ctx->gpu_model && gpu_steps > 0 && len < METRICS_CAP)
+            snprintf(buf + len, METRICS_CAP - len,
+                "# HELP davros_gpu_busy_seconds_total GPU time of the device's command buffers (timestamps at each submit's start and end).\n"
+                "# TYPE davros_gpu_busy_seconds_total counter\n"
+                "davros_gpu_busy_seconds_total{device=\"gpu0\",name=\"%s\"} %.6f\n"
+                "# HELP davros_gpu_submits_total GPU command buffers timed.\n"
+                "# TYPE davros_gpu_submits_total counter\n"
+                "davros_gpu_submits_total{device=\"gpu0\"} %llu\n",
+                ctx->gpu_name ? ctx->gpu_name : "", (double)gpu_ns / 1e9, gpu_steps);
+        len = strlen(buf);
+    }
+    /* 2026-11-10 serving metrics and engine internals. */
     (void)metrics_render_serving(&ctx->metrics, buf, METRICS_CAP, &len);
     (void)hist_render(&ctx->engine.step_seconds, "davros_step_seconds",
                       "Seconds per batched engine step (one forward pass over every running request).",
@@ -530,6 +581,13 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
     (void)hist_render(&ctx->engine.step_rows, "davros_iteration_tokens",
                       "Tokens (rows) per batched engine step: decode rows plus prompt chunks.",
                       buf, METRICS_CAP, &len);
+    (void)hist_render(&ctx->engine.idle_gap, "davros_device_idle_gap_seconds",
+                      "Per gap: seconds the device sat idle between a step's completion and the next submit, while requests waited or ran.",
+                      buf, METRICS_CAP, &len);
+    if (ctx->gpu_model && vk_step_gaps(vk_model_ctx(ctx->gpu_model)))
+        (void)hist_render(vk_step_gaps(vk_model_ctx(ctx->gpu_model)), "davros_gpu_step_gap_seconds",
+                          "Per GPU step that followed another: seconds the GPU sat idle from the previous step's end to this one's start (GPU clock): fence wake-up, collect, sampling, planning, submit.",
+                          buf, METRICS_CAP, &len);
     xtc_mailbox_stats_t mb = XTC_MAILBOX_STATS_INIT;
     if (len < METRICS_CAP &&
         xtc_proc_mailbox_stats(engine_pid(ctx), &mb) == XTC_OK)

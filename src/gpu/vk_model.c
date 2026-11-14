@@ -336,10 +336,12 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
         !m->v || !m->att || !m->attn_part || !m->hb || !m->hb2 || !m->logits || !m->logits_host || !m->meta)
         FAIL("out of device memory (KV cache or scratch)");
     m->device_bytes += vk_buf_size(m->logits_host) + vk_buf_size(m->meta);
+    vk_busy_reset(vk);   /* /metrics counts steps, not the weight upload */
     return m;
 }
 
 size_t vk_model_device_bytes(const VkModel *m) { return m ? m->device_bytes : 0; }
+VkCtx *vk_model_ctx(const VkModel *m) { return m ? m->vk : NULL; }
 
 int vk_model_set_attention(VkModel *m, int kind) {
     if (!m || (kind != VK_ATTN_HEAD && kind != VK_ATTN_GQA)) return -1;
@@ -559,6 +561,7 @@ int vk_model_forward_begin(VkModel *m, const int *t, const int *p, const int *s,
 }
 int vk_model_forward_end(VkModel *m, float *l) { (void)m; (void)l; return -1; }
 size_t vk_model_device_bytes(const VkModel *m) { (void)m; return 0; }
+VkCtx *vk_model_ctx(const VkModel *m) { (void)m; return NULL; }
 int vk_model_set_attention(VkModel *m, int kind) { (void)m; (void)kind; return -1; }
 int vk_model_attention(const VkModel *m) { (void)m; return VK_ATTN_HEAD; }
 void vk_model_profile_report(VkModel *m, FILE *f) { (void)m; (void)f; }

@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-13 — Device-utilisation metrics (`/metrics`, `bench_serve.py`)
+- `davros_device_busy_seconds_total`, `davros_device_jobs_total` (device worker);
+  `davros_device_idle_with_work_seconds_total` and `davros_device_idle_gap_seconds` (engine:
+  from a step's completion reaching it to the next submit, when it had work; `dev_submit`
+  records it); `davros_gpu_busy_seconds_total` / `davros_gpu_submits_total` (two always-on
+  timestamps per command buffer, `vk_busy`; reset after the weight upload),
+  `davros_gpu_step_gap_seconds` (GPU clock, previous step's end to this one's start, chained
+  steps only); `davros_simd_pool_dispatch_seconds_total` / `_barrier_seconds_total` /
+  `_dispatches_total` (`threadpool_load`).
+- RTX 3070 Ti, SmolLM2-1.7B Q8_0: c1 GPU busy 3.6 s of 4.3 s wall, mean GPU gap 1.4 ms
+  between steps (fence wake, collect, sampling, planning, record, submit); c8 5.8 of 7.1 s,
+  gap 2.5 ms. EC2 CPU, 135M Q8_0, c4: device busy 3.22 s of 3.49 s wall, idle-with-work 5.4 ms
+  over 519 gaps (10 us each), SIMD barrier 12% of dispatch time. So on the GPU the host side
+  between steps is 15-20% of the wall time; on the CPU the engine's own gap is negligible and
+  the loss is barrier imbalance.
+- `tools/bench_serve.py`: `UtilSampler` (nvidia-smi every 100 ms, the server's CPU time from
+  /proc) for every server; davros's counters scraped before and after each level; a `util`
+  column in summary.md.
+
 ### 2026-11-13 — Compute thread on libxtc (`xtc_notify` hand-off, `xtc_dispatch` completion)
 - `engine/device_worker.c`: the submit hands the job over through an `xtc_notify` (lock-free
   slot + notify; the device thread waits on it as a plain thread: brief spin, then a condvar);
