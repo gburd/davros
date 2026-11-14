@@ -362,7 +362,9 @@ static int run_app(int max_restarts) {
     kids[2].policy = XTC_RESTART_TEMPORARY; kids[2].mailbox_cap = 65536;
     xtc_child_spec_t order[3] = { kids[2], kids[0], kids[1] };
     TEST_ASSERT(xtc_app_start(APP, order, 3) == XTC_OK, "start");
+    device_worker_set_loop(SH.device, xtc_app_loop(APP));
     int rc = xtc_app_run(APP);
+    device_worker_set_loop(SH.device, NULL);
     xtc_app_destroy(APP);
     APP = NULL;
     SH.reg = NULL;

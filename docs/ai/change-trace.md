@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-13 — Compute thread on libxtc (`xtc_notify` hand-off, `xtc_dispatch` completion)
+- `engine/device_worker.c`: the submit hands the job over through an `xtc_notify` (lock-free
+  slot + notify; the device thread waits on it as a plain thread: brief spin, then a condvar);
+  after the job the device thread `xtc_dispatch`es a completion fiber onto the engine's loop
+  (`device_worker_set_loop`) that sends `DeviceDone`, retrying a full mailbox or a dead owner
+  with `xtc_proc_sleep`, so the device thread is free at once. `busy` clears in the fiber
+  before its send; `stop_join` waits for the last fiber's future before freeing the worker.
+  Measured round trip (probe `/scratch/davros/dispatch_probe.c`, 20 000 ops): send 7.7 us,
+  promise 7.4-7.9, dispatch 8.9-9.4.
+- Serving A/B vs master, 3 interleaved rounds, `--parallel 16 --threads 8`, out tok/s:
+  floki RTX 3070 Ti, SmolLM2-1.7B Q8_0 `--device vulkan`: c1 103.7-108.0 -> 106.3-117.6, c4
+  327-344 -> 347-365, c16 557-582 -> 573-581; EC2 c7i.8xlarge CPU, 135M Q8_0: c1 244-255 ->
+  236-253, c4 576-601 -> 586-599, c16 921-936 -> 924-926 (no change). Hand-off p50 78 -> 74 us.
+- Stack reclaim off under ASan's fake stack (`__asan_option_detect_stack_use_after_return`):
+  under clang the reclaim's `&probe` heap address zeroed another fiber's stack (gdb: one
+  `madvise` of 9 MB covering a parked fiber's SP); libxtc report 16 updated. Found because
+  this change shifted heap layout and `test_engine` began to crash under clang ASan.
+
 ### 2026-11-12 — `xtc_credit` window on request blocking-pool calls
 - `davros_blocking_run` (every request-proc pool call: tokenize, watermark, large-body parse,
   static files, debug captures) takes an `xtc_credit` first, inside `xtc_bracket`, so the

@@ -42,6 +42,7 @@ static void child(void *arg) {
     int seven = 7;
     st->rc = davros_blocking_run(square, &seven, &st->result);
     DeviceWorker *dw = device_worker_start("t");
+    device_worker_set_loop(dw, xtc_app_loop(st->app));
     if (dw && device_worker_submit(dw, nop_job, NULL, xtc_self(), 42) == 0) {
         void *m = NULL;
         size_t sz = 0;
@@ -50,6 +51,8 @@ static void child(void *arg) {
             xtc_free(m);
         }
     }
+    for (int i = 0; i < 200 && !device_worker_idle(dw); i++) (void)xtc_proc_sleep(1000000LL);
+    device_worker_set_loop(dw, NULL);
     device_worker_stop_join(dw);
     xtc_app_stop(st->app);
 }

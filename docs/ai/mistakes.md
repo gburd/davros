@@ -5,6 +5,14 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-12.
 
+### 2026-11-13 — libxtc stack reclaim plus ASan fake stacks corrupted a parked fiber
+- `test_engine` crashed under clang ASan (jump to address 0, all-zero stack) only after an
+  unrelated change shifted heap layout. Cause: libxtc's reclaim bounds the madvise by `&probe`,
+  a heap address under the fake stack; when that address lies above the fiber stack, the
+  range covers other fibers' stacks (libxtc report 16 update, with the gdb evidence).
+- Prevention: bisect a sanitizer-only crash by toggling runtime features one at a time
+  (`ASAN_OPTIONS`, `DAVROS_STACK_RECLAIM`) before suspecting the change itself.
+
 ### 2026-11-12 — Auxiliary services shared the engine's restart budget; a pool call outlived its loop
 - The update checker and config writer became supervised children of the app's root
   supervisor, whose budget (5 restarts a minute) ends the whole server when used up; a keeper

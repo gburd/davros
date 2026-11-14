@@ -2042,6 +2042,7 @@ static void *app_thread_main(void *arg) {
              xtc_exec_class_create(loop, 1, 0, &ctx->cls_background) == XTC_OK;
         ctx->engine.sched_class = ctx->cls_stream;
         ctx->engine.loop = loop;   /* the engine spawns its GPU fence waiter here */
+        device_worker_set_loop(ctx->engine.device, loop);   /* completion fibers run here */
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
         ctx->engine.reg = xtc_app_registry(app);
         if (ctx->server_config.debug_endpoints) debug_tail_start();
@@ -2218,6 +2219,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
         pthread_mutex_unlock(&as.mu);
         if (!ok) {
             pthread_join(ctx->app_thread, NULL);
+            device_worker_set_loop(sh->device, NULL);
             if (ctx->app) xtc_app_destroy(ctx->app);
             ctx->app = NULL;
             ctx->engine.reg = NULL;
@@ -2318,6 +2320,10 @@ void api_server_stop(ApiContext *ctx) {
      * still exists, or the pool thread completes into freed memory when
      * xtc_app_destroy has freed the loop (/tmp/libxtc-reports/17). */
     xtc_blocking_shutdown();
+    /* The loop is stopped: a device job finishing from here reports on its
+     * own thread (and nobody takes it), not through a fiber on a loop
+     * about to be freed. */
+    device_worker_set_loop(ctx->engine.device, NULL);
     if (ctx->app) xtc_app_destroy(ctx->app);   /* and its registry */
     ctx->app = NULL;
     ctx->engine.reg = NULL;

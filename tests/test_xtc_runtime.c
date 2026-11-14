@@ -116,7 +116,8 @@ static void test_app_child_runs_with_davros_settings(void) {
     TEST_ASSERT(st.echo_ok, "mailbox round trip");
     TEST_ASSERT_EQ(st.blocking_rc, XTC_OK, "xtc_blocking_run");
     TEST_ASSERT_EQ(st.blocking_result, 49, "blocking pool ran the call");
-    TEST_ASSERT(st.reclaim_on, "stack reclamation is on (davros_rt_init)");
+    /* davros_rt_init leaves reclaim off under ASan's fake stack (report 16). */
+    TEST_ASSERT(st.reclaim_on || st.fake_stack, "stack reclamation is on (davros_rt_init)");
     printf("  stack touched by deep(): %ld bytes; reclaims %llu -> %llu\n", st.depth_used,
            (unsigned long long)st.reclaims_before, (unsigned long long)st.reclaims_after);
     /* Under ASan's fake stack (detect_stack_use_after_return) libxtc takes the

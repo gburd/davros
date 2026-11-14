@@ -4,74 +4,109 @@
 #include "engine/device_worker.h"
 #include "runtime/rt_stats.h"
 
+#include <xtc_dispatch.h>
+#include <xtc_future.h>
 #include <xtc_inject.h>
+#include <xtc_sync.h>
 
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+
+/* One job in flight. Written by the submitter before it signals `go`, read
+ * by the device thread after its wait returns (the notify's lock orders
+ * the two), and freed by the completion fiber. */
+typedef struct {
+    struct DeviceWorker *dw;
+    void              (*fn)(void *);
+    void               *arg;
+    uint64_t            tag;
+    int64_t             t_submit;   /* xtc_clock_mono at submit: davros_device_handoff_seconds */
+} DeviceJob;
 
 struct DeviceWorker {
-    pthread_t       thread;
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    char            name[16];
-    /* One-slot hand-off, guarded by mu. */
-    void          (*fn)(void *);
-    void           *arg;
-    xtc_atomic_pid_t owner;    /* gets DeviceDone; set_owner may move it mid-job */
-    uint64_t        tag;
-    int64_t         t_submit;  /* xtc_clock_mono at submit: davros_device_handoff_seconds */
-    int             busy;      /* a job is queued or running */
-    int             stopping;
+    pthread_t        thread;
+    char             name[16];
+    atomic_uintptr_t loop;          /* xtc_loop_t *: where the completion fiber runs (the engine's loop) */
+    xtc_notify_t    *go;            /* submit -> device thread: a job is in `job` */
+    atomic_uintptr_t job;           /* DeviceJob *: the job handed over, 0 while none (-std=c99: no _Atomic(T *)) */
+    xtc_atomic_pid_t owner;         /* gets DeviceDone; set_owner may move it mid-job */
+    atomic_int       busy;          /* a job is queued, running or being reported */
+    atomic_int       stopping;
+    atomic_int       dispatching;   /* the device thread is inside xtc_dispatch on `loop` */
+    /* Device-busy accounting for /metrics (runtime/rt_stats.h): the time
+     * fn ran, and the number of jobs. */
+    atomic_llong     busy_ns;
+    atomic_llong     jobs;
+    /* The last completion fiber's future (device thread only). libxtc has
+     * no public way to drop a future unread, so it is consumed with
+     * xtc_future_wait before the next dispatch, or at stop: by then that
+     * fiber has finished (busy went back to 0 before the next submit). */
+    xtc_future_t    *last_done;
 };
 
-static void sleep_ms(int ms) {
-    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
-    nanosleep(&ts, NULL);
+/* The completion fiber, on the owner's loop: deliver DeviceDone to the
+ * current owner. A full mailbox (the engine is behind) or a dead owner (it
+ * is restarting; the new engine calls set_owner) is retried with a fiber
+ * sleep, so the device thread is free for the next job as soon as fn
+ * returns. Gives up when the worker stops, or after about 100 s with
+ * nobody taking it (no engine came back).
+ * `busy` clears before the send: the engine submits its next job as soon as
+ * it reads the DONE, and that submit must find the worker free. stop_join
+ * waits for this fiber's future (dw->last_done) before freeing dw. */
+static int report_done(void *arg) {
+    DeviceJob *j = (DeviceJob *)arg;
+    DeviceWorker *dw = j->dw;
+    DeviceDone done = { DEVICE_MSG_DONE, j->tag };
+    free(j);
+    atomic_store(&dw->busy, 0);
+    for (int tries = 0; !atomic_load(&dw->stopping); tries++) {
+        int rc = xtc_send(xtc_atomic_pid_load(&dw->owner), &done, sizeof(done));
+        if (rc == XTC_OK) break;
+        if (rc != XTC_E_AGAIN && tries >= 10000) break;
+        (void)xtc_proc_sleep((tries < 100 ? 1 : 10) * 1000000LL);
+    }
+    return 0;
 }
 
 static void *device_main(void *arg) {
     DeviceWorker *dw = (DeviceWorker *)arg;
-    pthread_mutex_lock(&dw->mu);
     for (;;) {
-        while (!dw->fn && !dw->stopping) pthread_cond_wait(&dw->cv, &dw->mu);
-        if (!dw->fn) break;                    /* stopping, nothing queued */
-        void (*fn)(void *) = dw->fn;
-        void *a = dw->arg;
-        DeviceDone done = { DEVICE_MSG_DONE, dw->tag };
-        int64_t t_submit = dw->t_submit;
-        dw->fn = NULL;
-        pthread_mutex_unlock(&dw->mu);
-        xtc_hist_record(davros_stats.handoff, xtc_clock_mono() - t_submit);
-
+        (void)xtc_notify_wait(dw->go, -1);   /* a plain thread: spins briefly, then a condvar */
+        DeviceJob *j = (DeviceJob *)atomic_exchange(&dw->job, (uintptr_t)0);
+        if (!j) {
+            if (atomic_load(&dw->stopping)) break;
+            continue;
+        }
+        int64_t t0 = xtc_clock_mono();
+        xtc_hist_record(davros_stats.handoff, t0 - j->t_submit);
         /* tests and fault injection: a step about to run on the device */
         XTC_INJECTION_POINT("davros.device.before_run");
-        fn(a);
-
-        pthread_mutex_lock(&dw->mu);
-        dw->busy = 0;
-        int stopping = dw->stopping;
-        pthread_mutex_unlock(&dw->mu);
-        /* The engine's mailbox is large; a full one only means it is behind.
-         * A dead owner (engine restarting) is retried until the new engine
-         * has taken over (set_owner) or the worker stops. */
-        for (int tries = 0; !stopping; tries++) {
-            xtc_pid_t to = xtc_atomic_pid_load(&dw->owner);
-            int rc = xtc_send(to, &done, sizeof(done));
-            if (rc == XTC_OK) break;
-            if (rc != XTC_E_AGAIN && tries >= 10000) break;   /* about 100 s: nobody will take it */
-            sleep_ms(tries < 100 ? 1 : 10);
-            pthread_mutex_lock(&dw->mu);
-            stopping = dw->stopping;
-            pthread_mutex_unlock(&dw->mu);
+        j->fn(j->arg);
+        atomic_fetch_add(&dw->busy_ns, xtc_clock_mono() - t0);
+        atomic_fetch_add(&dw->jobs, 1);
+        /* The completion goes to the loop as a fiber (xtc_dispatch): the
+         * device thread never sleeps on a full mailbox. No loop (the
+         * worker was started without one): report here. */
+        if (dw->last_done) { (void)xtc_future_wait(dw->last_done, NULL, -1); dw->last_done = NULL; }
+        atomic_store(&dw->dispatching, 1);
+        xtc_loop_t *loop = (xtc_loop_t *)atomic_load(&dw->loop);
+        int sent = loop && !atomic_load(&dw->stopping) &&
+                   xtc_dispatch(loop, report_done, j, &dw->last_done, NULL) == XTC_OK;
+        atomic_store(&dw->dispatching, 0);
+        if (!sent) {
+            DeviceDone done = { DEVICE_MSG_DONE, j->tag };
+            free(j);
+            atomic_store(&dw->busy, 0);
+            if (!atomic_load(&dw->stopping))
+                (void)xtc_send(xtc_atomic_pid_load(&dw->owner), &done, sizeof(done));
+            continue;
         }
-        pthread_mutex_lock(&dw->mu);
-        pthread_cond_broadcast(&dw->cv);       /* idle waiters in stop_join */
     }
-    pthread_mutex_unlock(&dw->mu);
     return NULL;
 }
 
@@ -79,8 +114,10 @@ DeviceWorker *device_worker_start(const char *name) {
     DeviceWorker *dw = (DeviceWorker *)calloc(1, sizeof(*dw));
     if (!dw) return NULL;
     snprintf(dw->name, sizeof(dw->name), "%s", name ? name : "dev");
-    pthread_mutex_init(&dw->mu, NULL);
-    pthread_cond_init(&dw->cv, NULL);
+    if (xtc_notify_create(&dw->go) != XTC_OK) {
+        free(dw);
+        return NULL;
+    }
     /* Created with every signal blocked (inherited mask), so process-directed
      * signals such as SIGINT/SIGTERM never land on the compute thread. */
     sigset_t all, old;
@@ -89,8 +126,7 @@ DeviceWorker *device_worker_start(const char *name) {
     int rc = pthread_create(&dw->thread, NULL, device_main, dw);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     if (rc != 0) {
-        pthread_cond_destroy(&dw->cv);
-        pthread_mutex_destroy(&dw->mu);
+        xtc_notify_destroy(dw->go);
         free(dw);
         return NULL;
     }
@@ -99,20 +135,28 @@ DeviceWorker *device_worker_start(const char *name) {
 
 int device_worker_submit(DeviceWorker *dw, void (*fn)(void *), void *arg,
                          xtc_pid_t reply_to, uint64_t tag) {
-    if (!dw || !fn) return -1;
-    pthread_mutex_lock(&dw->mu);
-    int ok = !dw->busy && !dw->stopping;
-    if (ok) {
-        dw->fn = fn;
-        dw->arg = arg;
-        xtc_atomic_pid_store(&dw->owner, reply_to);
-        dw->tag = tag;
-        dw->t_submit = xtc_clock_mono();
-        dw->busy = 1;
-        pthread_cond_broadcast(&dw->cv);
-    }
-    pthread_mutex_unlock(&dw->mu);
-    return ok ? 0 : -1;
+    if (!dw || !fn || atomic_load(&dw->stopping)) return -1;
+    int expect = 0;
+    if (!atomic_compare_exchange_strong(&dw->busy, &expect, 1)) return -1;   /* one at a time */
+    DeviceJob *j = (DeviceJob *)malloc(sizeof(*j));
+    if (!j) { atomic_store(&dw->busy, 0); return -1; }
+    j->dw = dw;
+    j->fn = fn;
+    j->arg = arg;
+    j->tag = tag;
+    j->t_submit = xtc_clock_mono();
+    xtc_atomic_pid_store(&dw->owner, reply_to);
+    atomic_store(&dw->job, (uintptr_t)j);
+    (void)xtc_notify_signal(dw->go);
+    return 0;
+}
+
+void device_worker_set_loop(DeviceWorker *dw, xtc_loop_t *loop) {
+    if (!dw) return;
+    atomic_store(&dw->loop, (uintptr_t)loop);
+    /* Detaching (loop NULL, before the loop is destroyed): wait out a
+     * dispatch that read the old loop, so none reaches a freed one. */
+    if (!loop) while (atomic_load(&dw->dispatching)) sched_yield();
 }
 
 void device_worker_set_owner(DeviceWorker *dw, xtc_pid_t pid) {
@@ -120,21 +164,35 @@ void device_worker_set_owner(DeviceWorker *dw, xtc_pid_t pid) {
 }
 
 int device_worker_idle(DeviceWorker *dw) {
-    if (!dw) return 1;
-    pthread_mutex_lock(&dw->mu);
-    int idle = !dw->busy;
-    pthread_mutex_unlock(&dw->mu);
-    return idle;
+    return !dw || !atomic_load(&dw->busy);
+}
+
+void device_worker_busy(DeviceWorker *dw, int64_t *busy_ns, int64_t *jobs) {
+    *busy_ns = dw ? atomic_load(&dw->busy_ns) : 0;
+    *jobs = dw ? atomic_load(&dw->jobs) : 0;
 }
 
 void device_worker_stop_join(DeviceWorker *dw) {
     if (!dw) return;
-    pthread_mutex_lock(&dw->mu);
-    dw->stopping = 1;
-    pthread_cond_broadcast(&dw->cv);
-    pthread_mutex_unlock(&dw->mu);
+    /* Called after the app stopped: no fiber may be dispatched any more.
+     * A job still running finishes (fn cannot be interrupted); the thread
+     * then sees `stopping`, drops the completion and exits. */
+    atomic_store(&dw->loop, (uintptr_t)0);
+    atomic_store(&dw->stopping, 1);
+    (void)xtc_notify_signal(dw->go);
     pthread_join(dw->thread, NULL);
-    pthread_cond_destroy(&dw->cv);
-    pthread_mutex_destroy(&dw->mu);
+    /* The last completion fiber may still run on the loop (its send, or
+     * the return after `busy` went to 0): wait for its future, which
+     * resolves when it returns, or when the loop is finalized with it
+     * unrun (the dispatch's finalizer drops the promise). A bounded wait:
+     * a loop that is stopped but not finalized would never run it. */
+    if (dw->last_done && xtc_future_wait(dw->last_done, NULL, 5LL * 1000 * 1000 * 1000) != XTC_E_AGAIN)
+        dw->last_done = NULL;
+    if (dw->last_done) {
+        fprintf(stderr, "[device %s] completion fiber did not finish; leaking the worker\n", dw->name);
+        return;
+    }
+    free((DeviceJob *)atomic_exchange(&dw->job, (uintptr_t)0));   /* submitted, never started */
+    xtc_notify_destroy(dw->go);
     free(dw);
 }

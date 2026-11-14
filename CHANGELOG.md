@@ -17,6 +17,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- The compute thread now takes its work from libxtc and hands each finished step back to the server's event loop as a libxtc process, instead of a mutex and condition variable and a retry loop that slept on the compute thread when the scheduler was busy. The compute thread starts its next step without waiting for the scheduler to read the last one. Serving SmolLM2-1.7B Q8_0 on an RTX 3070 Ti, four concurrent requests go from about 335 to 357 tokens/s; on the CPU throughput is unchanged.
+
 - With `--device vulkan`, decode steps of up to 16 sequences on Q8_0 models round activations to 8 bits and use the GPU's integer dot products where the driver reports them as fast (NVIDIA, Intel, AMD), as llama.cpp does and as davros's CPU path already did. On an RTX 3070 Ti serving SmolLM2-1.7B Q8_0, output speed goes from about 101 to 113 tokens/s for one request and from 197 to 343 for four; wikitext-2 perplexity moves from 10.785 to 10.796. `DAVROS_VK_IDOT=0` turns it off.
 
 - The server's pool for side work (prompt preparation, tokenization, file writes) now starts with one thread per CPU and grows under load, instead of a fixed four threads, so many requests arriving together no longer wait behind four preparations.
@@ -83,6 +85,8 @@ section becomes the version's entry and is published as its release notes. Writi
 - Warn at load time about tensors in a GGUF file that davros does not use (up to 8 names, plus a note when `rope_freqs.weight` is among them, whose RoPE frequency factors are not applied).
 
 ### Fixed
+
+- Debug builds under clang's AddressSanitizer could crash with a jump to address 0: libxtc's stack reclamation took a fake-stack heap address for a fiber's stack pointer and discarded other fibers' live stack pages. Stack reclamation is now off when ASan's fake stack is on (libxtc report 16).
 
 - With `--device vulkan`, a scheduler crash right after a GPU step was submitted could leave that step running unowned; the restarted scheduler then reused the GPU's command buffer too early and the next requests failed. The restarted scheduler now waits for the step to finish first.
 - A request that crashed and was contained by the server (the rest keeps serving) no longer leaks its request and reply buffers.

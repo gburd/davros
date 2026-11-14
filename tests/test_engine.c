@@ -437,7 +437,9 @@ static void run_app(void) {
     kids[1].policy = XTC_RESTART_TEMPORARY;
     TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
     TEST_ASSERT(xtc_app_start(APP, kids, 2) == XTC_OK, "start");
+    device_worker_set_loop(SH.device, xtc_app_loop(APP));
     xtc_app_run(APP);
+    device_worker_set_loop(SH.device, NULL);
     xtc_app_destroy(APP);
     APP = NULL;
 }
