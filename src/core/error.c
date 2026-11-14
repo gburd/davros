@@ -21,6 +21,10 @@ static const char *error_strings[] = {
     [TN_ERR_DB_OPEN]          = "Failed to open vector database",
     [TN_ERR_DB_WRITE]         = "Failed to write to vector database",
     [TN_ERR_INVALID_ARGS]     = "Invalid arguments",
+    [TN_ERR_SOCKET_CREATE]    = "Socket or network I/O failed",
+    [TN_ERR_SOCKET_BIND]      = "Could not bind the port",
+    [TN_ERR_SOCKET_LISTEN]    = "Could not listen on the port",
+    [TN_ERR_JSON_PARSE]       = "Malformed JSON",
     [TN_ERR_UNSUPPORTED]      = "Operation not supported for this model configuration",
 };
 
@@ -28,5 +32,5 @@ const char *tn_error_str(TernaryError err) {
     if (err < 0 || err >= TN_ERR_COUNT) {
         return "Unknown error";
     }
-    return error_strings[err];
+    return error_strings[err] ? error_strings[err] : "Unknown error";
 }

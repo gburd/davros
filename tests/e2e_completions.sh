@@ -12,7 +12,9 @@
 #   - /metrics serving histograms counted the two generations (TTFT, e2e,
 #     token totals match the responses' usage);
 #   - without a seed, each request samples with its own seed (X-Davros-Seed),
-#     and sending that seed back reproduces the text.
+#     and sending that seed back reproduces the text;
+#   - a prompt longer than the context gets 400 invalid_request_error, streamed
+#     or not (2026-11-13: a streamed one got a 200 with no tokens).
 # Usage: tests/e2e_completions.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_completions.sh <model.gguf>}"
@@ -104,6 +106,24 @@ b = [int(x) for x in re.findall(r'davros_e2e_request_latency_seconds_bucket[{]le
 assert b == sorted(b)
 PY
 
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+
+# A prompt that does not fit: a server with a 256-token context.
+$BIN --model "$MODEL" --port "$PORT" --server --web-ui off --ctx-size 256 --no-update-check > "$TMP/server2.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 240); do
+    curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+    sleep 0.5
+done
+long=$(python3 -c 'print(" ".join(["word"] * 400))')
+for s in false true; do
+    code=$(post "long_$s" "{\"prompt\":\"$long\",\"max_tokens\":8,\"stream\":$s}")
+    if [ "$code" = 400 ] && grep -q '"invalid_request_error"' "$TMP/long_$s.out" && grep -q 'context' "$TMP/long_$s.out"; then
+        pass "a prompt longer than the context: 400 invalid_request_error (stream=$s)"
+    else
+        fail "too-long prompt, stream=$s: [$code] $(head -c 300 "$TMP/long_$s.out")"
+    fi
+done
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 echo
 echo "=== $n_pass passed, $n_fail failed ==="

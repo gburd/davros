@@ -2,6 +2,7 @@
 #include "sampling/logprob.h"
 #include "transformer/forward.h"
 #include "kv_cache/sliding_window.h"
+#include "distributed/dist_plan.h"
 #include <math.h>
 #include <string.h>
 #include <time.h>
@@ -51,6 +52,8 @@ TernaryError perplexity_eval(const int *tokens, int n_tokens, const PplOptions *
             int tok = (j == 0 && opt->bos_token >= 0) ? opt->bos_token : chunk[j];
             const float *logits = transformer_forward(tok, j, cfg, w, s, mc, tp);
             if (!logits) return TN_ERR_INVALID_ARGS;
+            /* A failed remote layer range leaves the previous logits. */
+            if (dist_plan_active() && dist_plan_active()->failed) return TN_ERR_SOCKET_CREATE;
             if (j >= first) {
                 double nll = ppl_token_nll(logits, cfg->vocab_size, chunk[j + 1]);
                 if (!isfinite(nll)) return TN_ERR_INVALID_ARGS;

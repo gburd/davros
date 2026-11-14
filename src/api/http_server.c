@@ -257,6 +257,8 @@ static void send_error_ex(Conn *c, int status, const char *msg, const char *extr
     char body[320];
     int retryable;
     const char *type = error_type(msg, &retryable);
+    /* OpenAI's and vLLM's type for a request the client must change. */
+    if (status >= 400 && status < 500 && status != 429 && !retryable) type = "invalid_request_error";
     snprintf(body, sizeof(body),
              "{\"error\":{\"message\":\"%s\",\"type\":\"%s\"%s}}", msg, type,
              retryable ? ",\"retryable\":true" : "");
@@ -1187,11 +1189,19 @@ static void chat_out_finish(ChatOut *o) {
     const char *finish_reason = gen_finish_reason_str(gs->finish_reason);
     metrics_add_tokens(&o->ctx->metrics, o->tokens_emitted);
     if (o->client_gone) return;
-    if (gs->finish_reason == GEN_FINISH_ERROR && !o->stream) {
-        /* Nothing was generated because the prompt could not be prepared
-         * (template render or tokenization failed) — report it instead of
-         * an empty 200 completion. */
-        send_error_ex(o->c, 400, "Prompt could not be tokenized for this model", o->extra_headers);
+    if (gs->finish_reason == GEN_FINISH_ERROR && (!o->headers_sent || o->stream)) {
+        /* Nothing was generated: a session that never started (prompt_tokens
+         * still 0) could not render or tokenize its prompt, which happens
+         * only when it does not fit the context; one that started failed in
+         * a forward pass. Either way an error, not an empty 200, streamed or
+         * not; a stream whose headers already went out (a queue-position
+         * comment) gets it as its final event. */
+        int bad_prompt = gs->prompt_tokens == 0;
+        const char *why = bad_prompt ? "The prompt does not fit in the model's context; "
+                                       "shorten it or raise --ctx-size"
+                                     : "Generation failed on the server (see its log)";
+        if (o->headers_sent) send_sse_error(o->c, why);
+        else send_error_ex(o->c, bad_prompt ? 400 : 500, why, o->extra_headers);
         return;
     }
     if (o->stream && o->cj->completions) {
@@ -1428,7 +1438,9 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
             } else if (kind == ENGINE_STARTED) {
                 o->t_started = xtc_clock_mono();
                 (void)xtc_proc_set_class(ctx->cls_stream);   /* tokens follow: latency class */
-                if (o->stream && !o->client_gone) chat_out_headers(o);
+                /* The stream's 200 waits for the first token (chat_out_pieces)
+                 * or the end: the prompt is rendered and tokenized after
+                 * STARTED, and one that does not fit must still get its 400. */
             } else if (kind == ENGINE_DONE) {
                 owned = 1;
                 o->job_state = CJ_OURS;

@@ -141,6 +141,13 @@ async def run_level(erf, kind, base, prompts, conc, output_len):
             if o.success and not o.output_tokens:
                 o.output_tokens = await count_tokens(session, kind, base, o.generated_text)
                 o.counted = True
+    # A request that streamed nothing is not a success, whatever the status
+    # (2026-11-13: davros answered streamed requests whose prompt did not fit
+    # its context with a 200 and zero tokens).
+    for o in outs:
+        if o.success and not o.output_tokens:
+            o.success = False
+            o.error = (o.error or "") + "\nno output tokens"
     ok = [o for o in outs if o.success]
     tpot = [(o.latency - o.ttft) / (o.output_tokens - 1) for o in ok if o.output_tokens and o.output_tokens > 1]
     itl = [x for o in ok for x in o.itl]

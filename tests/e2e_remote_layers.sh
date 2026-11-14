@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# tests/e2e_remote_layers.sh — Phase 28 layer split over the tensor RPC: a
+# --rpc-worker serves the upper half of the layers and a --remote-layers
+# coordinator runs the rest.
+#   - the split answers the golden prompt ("Paris");
+#   - the worker killed with SIGKILL mid-run: --perplexity prints no result
+#     and exits 1, a generation exits 1, and the transport error has a
+#     message (2026-11-13: both exited 0, the PPL came from stale logits, and
+#     the error printed as "(null)"; found by the libcmc evaluation);
+#   - a server whose worker died answers 500, not 400 "prompt does not fit".
+# Usage: tests/e2e_remote_layers.sh <model.gguf>
+set -u
+MODEL="${1:?usage: e2e_remote_layers.sh <model.gguf>}"
+BIN="./davros"
+PORT=$((25000 + $$ % 10000))
+TMP=$(mktemp -d)
+n_pass=0; n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+WORKER_PID=; SERVER_PID=
+cleanup() { [ -n "$WORKER_PID" ] && kill -9 "$WORKER_PID" 2>/dev/null
+            [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
+trap cleanup EXIT
+
+n_layers=$($BIN --model "$MODEL" --plan-layers 1,1 --no-update-check 2>/dev/null |
+           sed -n 's/^Layer plan for \([0-9]*\) layers.*/\1/p')
+[ -n "$n_layers" ] || { echo "cannot read the layer count"; exit 1; }
+half=$((n_layers / 2))
+COMMON=(--model "$MODEL" --threads 2 --no-update-check)
+REMOTE=(--remote-layers "127.0.0.1:$PORT@$half-$n_layers")
+
+start_worker() {
+    $BIN "${COMMON[@]}" --rpc-worker "$PORT" --layers "$half-$n_layers" > "$TMP/worker.log" 2>&1 &
+    WORKER_PID=$!
+    for _ in $(seq 1 240); do
+        grep -q 'serving layers' "$TMP/worker.log" && return 0
+        sleep 0.25
+    done
+    return 1
+}
+kill_worker() { kill -9 "$WORKER_PID" 2>/dev/null; wait "$WORKER_PID" 2>/dev/null; WORKER_PID=; }
+
+# Kills the worker once $1 has grown past $2 bytes, while the coordinator runs.
+kill_worker_after() {
+    for _ in $(seq 1 600); do
+        [ "$(wc -c < "$1")" -gt "$2" ] && break
+        sleep 0.1
+    done
+    kill_worker
+}
+
+start_worker || { echo "worker did not start: $(cat "$TMP/worker.log")"; exit 1; }
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "What is the capital of France?" \
+    --max-tokens 16 --temperature 0 > "$TMP/golden.out" 2>&1
+rc=$?
+if [ "$rc" = 0 ] && grep -q Paris "$TMP/golden.out"; then
+    pass "layers $half-$n_layers on a worker: the golden prompt answers Paris"
+else
+    fail "split golden prompt: rc=$rc $(tail -c 300 "$TMP/golden.out")"
+fi
+
+# Perplexity: kill the worker after the second chunk.
+python3 -c 'print(" ".join(["The quick brown fox jumps over the lazy dog."] * 400))' > "$TMP/text.txt"
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --perplexity "$TMP/text.txt" --ppl-ctx 64 --ppl-chunks 200 \
+    > "$TMP/ppl.out" 2> "$TMP/ppl.err" &
+ppl_pid=$!
+for _ in $(seq 1 600); do grep -q '\[2\]' "$TMP/ppl.out" && break; sleep 0.1; done
+kill_worker
+wait "$ppl_pid"; rc=$?
+if [ "$rc" = 1 ] && ! grep -q 'Final estimate' "$TMP/ppl.out" && grep -q 'worker failed' "$TMP/ppl.err"; then
+    pass "worker killed during --perplexity: no result, exit 1"
+else
+    fail "perplexity after a worker failure: rc=$rc $(tail -c 300 "$TMP/ppl.out") $(tail -c 300 "$TMP/ppl.err")"
+fi
+if grep -q '(null)' "$TMP/ppl.err"; then
+    fail "the transport error prints as (null): $(grep -m1 '(null)' "$TMP/ppl.err")"
+else
+    pass "the transport error has a message: $(grep -m1 '\[dist\]' "$TMP/ppl.err")"
+fi
+
+# Generation: kill the worker once some text is out.
+start_worker || { echo "worker did not restart"; exit 1; }
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "Tell me a long story." --max-tokens 400 \
+    --ignore-eos --temperature 0 > "$TMP/gen.out" 2> "$TMP/gen.err" &
+gen_pid=$!
+kill_worker_after "$TMP/gen.out" 60
+wait "$gen_pid"; rc=$?
+if [ "$rc" = 1 ] && grep -q 'generation failed' "$TMP/gen.err"; then
+    pass "worker killed during a generation: exit 1"
+else
+    fail "generation after a worker failure: rc=$rc $(tail -c 300 "$TMP/gen.err")"
+fi
+
+# Server: the worker dies before the request.
+start_worker || { echo "worker did not restart"; exit 1; }
+SPORT=$((PORT + 1))
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --server --port "$SPORT" --web-ui off > "$TMP/server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 240); do
+    curl -s -o /dev/null "http://127.0.0.1:$SPORT/health" 2>/dev/null && break
+    sleep 0.5
+done
+kill_worker
+for s in false true; do
+    code=$(curl -s -o "$TMP/srv_$s.out" -w '%{http_code}' -X POST "http://127.0.0.1:$SPORT/v1/completions" \
+           -H "Content-Type: application/json" -d "{\"prompt\":\"Hello\",\"max_tokens\":8,\"stream\":$s}")
+    if [ "$code" = 500 ] && grep -q 'Generation failed' "$TMP/srv_$s.out"; then
+        pass "server with a dead worker: 500 (stream=$s)"
+    else
+        fail "server with a dead worker, stream=$s: [$code] $(head -c 300 "$TMP/srv_$s.out")"
+    fi
+done
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+echo
+echo "=== $n_pass passed, $n_fail failed ==="
+[ "$n_fail" = 0 ]

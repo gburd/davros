@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-13 — Errors that looked like success: streamed 400, `--remote-layers` failures
+- Streamed requests whose prompt does not fit: `400 invalid_request_error` instead of a `200`
+  stream with `finish_reason: "error"` (the stream's headers now wait for the first piece);
+  `chat_out_finish` tells the two GEN_FINISH_ERROR causes apart by `stats.prompt_tokens`
+  (0: never started, the prompt did not fit; else a forward pass failed: 500 "Generation
+  failed on the server"). `send_error_ex` types every 4xx except 429 `invalid_request_error`.
+  `e2e_completions.sh` checks both (fails on master: 400 server_error / 200 empty stream).
+- `--remote-layers` (found by the libcmc evaluation, `/tmp/libcmc-reports/davros-evaluation.md`
+  D1-D3): `perplexity_eval` stops on `dist_plan_active()->failed` (forward() returns the
+  previous logits when the remote range fails) and `run_perplexity` prints "a --remote-layers
+  worker failed" and returns 1; `generate_params` in the CLI passes a GenerationStats and exits
+  1 on GEN_FINISH_ERROR; worker listen failure, bad `--layers`, connect failure and the
+  draft-model conflict exit 1. `tn_error_str` had NULL for TN_ERR_SOCKET_*/JSON_PARSE
+  (`printf("%s", NULL)`); it now has strings and never returns NULL.
+- `tests/e2e_remote_layers.sh` (new; in CI and the EC2 matrix): split golden prompt, worker
+  SIGKILLed during --perplexity and during a generation, a server with a dead worker
+  answering 500 streamed or not. 6/6 on the branch; master fails 3 of its first 4.
+
 ### 2026-11-13 — Device-utilisation metrics (`/metrics`, `bench_serve.py`)
 - `davros_device_busy_seconds_total`, `davros_device_jobs_total` (device worker);
   `davros_device_idle_with_work_seconds_total` and `davros_device_idle_gap_seconds` (engine:

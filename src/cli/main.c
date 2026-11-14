@@ -104,13 +104,15 @@ static void ppl_progress(int chunk, const PplResult *r, void *user) {
     fflush(stdout);
 }
 
-static void run_perplexity(const CliArgs *args, const Config *p, const TransformerWeights *w,
-                           RunState *s, const MoEConfig *mc, Tokenizer *t, ThreadPool *tp) {
+/* Returns 0 when a result was printed, 1 otherwise (the exit code). */
+static int run_perplexity(const CliArgs *args, const Config *p, const TransformerWeights *w,
+                          RunState *s, const MoEConfig *mc, Tokenizer *t, ThreadPool *tp) {
     size_t rd = 0;
     char *text = tn_read_text_file(args->perplexity_file, (size_t)64 << 20, &rd);
-    if (!text) { fprintf(stderr, "Error: cannot read %s (must be 1 B..64 MiB)\n", args->perplexity_file); return; }
+    if (!text) { fprintf(stderr, "Error: cannot read %s (must be 1 B..64 MiB)\n", args->perplexity_file); return 1; }
     int *toks = (int *)malloc((rd + 2) * sizeof(int));
-    if (!toks) { free(text); return; }
+    if (!toks) { free(text); return 1; }
+    int rc = 1;
     int bos = !t->add_bos_token ? -1 : (p->bos_token_id >= 0 ? p->bos_token_id : t->bos_token_id);
     int n = 0;
     if (bos >= 0) toks[n++] = bos;
@@ -125,15 +127,20 @@ static void run_perplexity(const CliArgs *args, const Config *p, const Transform
                opt.n_ctx < s->max_seq_len ? opt.n_ctx : s->max_seq_len,
                args->ppl_chunks > 0 && args->ppl_chunks < n / opt.n_ctx ? args->ppl_chunks : n / opt.n_ctx);
         TernaryError e = perplexity_eval(toks, n, &opt, p, w, s, mc, tp, ppl_progress, NULL, &r);
-        if (e != TN_OK) {
+        if (e == TN_ERR_SOCKET_CREATE) {
+            fprintf(stderr, "\nError: a --remote-layers worker failed after %d chunk(s); no result\n",
+                    r.n_chunks);
+        } else if (e != TN_OK) {
             fprintf(stderr, "\nError: perplexity needs at least --ppl-ctx (%d) tokens\n", opt.n_ctx);
         } else {
             printf("\nFinal estimate: PPL = %.4f +/- %.5f  (%d tokens scored, %d chunks, %.1f s)\n",
                    r.ppl, r.ppl_err, r.n_scored, r.n_chunks, r.seconds);
+            rc = 0;
         }
     }
     free(text);
     free(toks);
+    return rc;
 }
 
 int main(int argc, char **argv) {
@@ -834,8 +841,10 @@ int main(int argc, char **argv) {
         if (!args.worker_layers || sscanf(args.worker_layers, "%d-%d", &a, &b) != 2 ||
             a < 0 || b > p.n_layers || a >= b) {
             fprintf(stderr, "Error: --rpc-worker needs --layers A-B within 0-%d\n", p.n_layers);
-        } else {
-            dist_worker_serve(args.rpc_worker_port, !args.rpc_bind_all, a, b, &p, &w, s, &mc, tp);
+            exit_code = 1;
+        } else if (dist_worker_serve(args.rpc_worker_port, !args.rpc_bind_all, a, b,
+                                     &p, &w, s, &mc, tp) != TN_OK) {
+            exit_code = 1;
         }
         args.prompt = NULL;
         args.server_mode = 0;
@@ -848,12 +857,14 @@ int main(int argc, char **argv) {
     if (args.remote_layers) {
         if (draft_active) {
             fprintf(stderr, "Error: --draft-model cannot be combined with --remote-layers\n");
+            exit_code = 1;
             goto cleanup_after_run;
         }
         if (dist_plan_parse(&dist_plan, args.remote_layers, p.n_layers) != 0 ||
             dist_plan_connect(&dist_plan, &p, &mc) != TN_OK) {
             fprintf(stderr, "Error: could not set up --remote-layers\n");
             dist_plan_close(&dist_plan);
+            exit_code = 1;
             goto cleanup_after_run;
         }
         dist_plan_set_active(&dist_plan);
@@ -875,7 +886,7 @@ int main(int argc, char **argv) {
 
     /* Execution Mode */
     if (args.perplexity_file) {
-        run_perplexity(&args, &p, &w, s, &mc, &t, tp);
+        exit_code = run_perplexity(&args, &p, &w, s, &mc, &t, tp);
     } else if (args.watermark_detect) {
         /* Phase 33: offline watermark detection — tokenize the text with this
          * model's tokenizer and score it with the configured key/gamma. */
@@ -1073,7 +1084,15 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[best-of] %d candidates, chose #%d (mean log-prob %.3f)\n",
                         br.n, br.chosen, br.chosen >= 0 ? br.scores[br.chosen] : 0.0);
             } else {
+                GenerationStats st;
+                memset(&st, 0, sizeof(st));
+                gp.stats = &st;
                 generate_params(&p, &w, s, &mc, &t, tp, args.prompt, &gp);
+                if (st.finish_reason == GEN_FINISH_ERROR) {
+                    fprintf(stderr, "Error: generation failed after %d token(s)%s\n",
+                            st.completion_tokens, dist_active ? " (a --remote-layers worker failed)" : "");
+                    exit_code = 1;
+                }
             }
         }
         printf("\n");

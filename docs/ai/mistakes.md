@@ -5,6 +5,20 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-12.
 
+### 2026-11-13 — Failures reported as success: an empty 200 stream, a stale PPL, exit 0
+- Three paths turned an error into a normal-looking result. The server sent a stream's 200
+  on ENGINE_STARTED, before the prompt was tokenized, so a prompt that did not fit got a 200
+  with no tokens. `transformer_forward` returns the previous logits when a remote layer
+  range fails; generation checked `dp->failed` but `perplexity_eval` did not, and printed a
+  PPL from stale logits. The CLI ignored GEN_FINISH_ERROR and returned 0. `bench_serve.py`
+  counted the empty streams as completed: most of one GPU run at `--parallel 16` was empty
+  streams, and we read its throughput.
+- Fix: the stream's headers wait for the first piece; perplexity and the CLI check the
+  failure flag and exit 1. Found by the libcmc evaluation's 20-line kill test, not by libcmc.
+- Prevention: commit to a status code only after the work that can fail has run; a client
+  counts success by content, not status; every forward() caller that can run with
+  `--remote-layers` checks `dp->failed`; an e2e test kills each peer process once.
+
 ### 2026-11-13 — libxtc stack reclaim plus ASan fake stacks corrupted a parked fiber
 - `test_engine` crashed under clang ASan (jump to address 0, all-zero stack) only after an
   unrelated change shifted heap layout. Cause: libxtc's reclaim bounds the madvise by `&probe`,

@@ -88,6 +88,9 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- A streamed request whose prompt does not fit in the context got `200` with no tokens and `finish_reason: "error"`; it now gets `400` as a non-streamed one does, with `"type": "invalid_request_error"` (all 4xx errors except 429 now use that type, as OpenAI and vLLM do). A generation that fails in the server after the prompt was accepted (a `--remote-layers` worker that went away) gets `500` instead of the `400` that blamed the prompt. `tools/bench_serve.py` no longer counts a request that streamed no tokens as completed.
+- With `--remote-layers`, a worker that dies mid-run no longer goes unnoticed: `--perplexity` printed a final PPL computed from stale logits, and a cut-short generation, a worker that could not listen and a coordinator that could not connect all exited 0. They now print an error and exit 1. The worker's error printed as `(null)`; socket and JSON errors now have messages.
+
 - Debug builds under clang's AddressSanitizer could crash with a jump to address 0: libxtc's stack reclamation took a fake-stack heap address for a fiber's stack pointer and discarded other fibers' live stack pages. Stack reclamation is now off when ASan's fake stack is on (libxtc report 16).
 
 - With `--device vulkan`, a scheduler crash right after a GPU step was submitted could leave that step running unowned; the restarted scheduler then reused the GPU's command buffer too early and the next requests failed. The restarted scheduler now waits for the step to finish first.
