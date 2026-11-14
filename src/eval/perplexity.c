@@ -53,7 +53,7 @@ TernaryError perplexity_eval(const int *tokens, int n_tokens, const PplOptions *
             const float *logits = transformer_forward(tok, j, cfg, w, s, mc, tp);
             if (!logits) return TN_ERR_INVALID_ARGS;
             /* A failed remote layer range leaves the previous logits. */
-            if (dist_plan_active() && dist_plan_active()->failed) return TN_ERR_SOCKET_CREATE;
+            if (dist_plan_failed()) return TN_ERR_SOCKET_CREATE;
             if (j >= first) {
                 double nll = ppl_token_nll(logits, cfg->vocab_size, chunk[j + 1]);
                 if (!isfinite(nll)) return TN_ERR_INVALID_ARGS;

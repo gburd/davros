@@ -38,7 +38,7 @@
   frame; any feature that saves/restores KV for all layers (prompt snapshots) must be bypassed
   when `dist_plan_active()` — it would silently mix two prompts' caches. A failed remote range
   makes `transformer_forward` return the previous logits: every caller that can run under
-  `--remote-layers` checks `dist_plan_active()->failed` (`tests/e2e_remote_layers.sh`).
+  `--remote-layers` checks `dist_plan_failed()` (`tests/e2e_remote_layers.sh`).
 
 ## Code organization
 - C99 for engine; C++17 only where already used (chat template). Match existing style

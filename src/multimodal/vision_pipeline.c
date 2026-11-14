@@ -18,6 +18,7 @@
 #include "multimodal/vision_weights_load.h"
 #include "memory/aligned_alloc.h"
 #include "transformer/forward.h"
+#include "distributed/dist_plan.h"
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
@@ -153,7 +154,7 @@ TernaryError vision_pipeline_run(const char *image_path,
                                 int n_pre = tokenizer_encode(tok, vis_prefix, strlen(vis_prefix),
                                                              prefix_toks, 32);
                                 if (n_pre > 0) {
-                                    for (int pi = 0; pi < n_pre; pi++) {
+                                    for (int pi = 0; pi < n_pre && !dist_plan_failed(); pi++) {
                                         transformer_forward(prefix_toks[pi], s->current_pos,
                                                             cfg, w, s, mc, tp);
                                         s->current_pos++;
@@ -173,10 +174,14 @@ TernaryError vision_pipeline_run(const char *image_path,
                             vctx.patch_embeddings = projected;
                             vctx.num_patches      = out_tokens;
                             vctx.embed_dim        = cfg->dim;
-                            inject_vision_into_kv_cache(s, cfg, w, &vctx, tp);
-                            printf("  Vision context injected (%d KV tokens)\n\n",
-                                   out_tokens);
-                            result = TN_OK;
+                            if (dist_plan_failed() ||
+                                inject_vision_into_kv_cache(s, cfg, w, &vctx, tp) != 0) {
+                                result = TN_ERR_SOCKET_CREATE;
+                            } else {
+                                printf("  Vision context injected (%d KV tokens)\n\n",
+                                       out_tokens);
+                                result = TN_OK;
+                            }
                         }
                         tn_aligned_free(projected);
                     }

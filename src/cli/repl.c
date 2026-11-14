@@ -10,6 +10,7 @@
 #include "rag/auto_save.h"
 #include "rag/memory_search.h"
 #include "rag/vector_db.h"
+#include "distributed/dist_plan.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,6 +73,10 @@ void run_repl(Config *p, TransformerWeights *w,
     printf("Type /quit to exit, /help for commands.\n");
 
     while (1) {
+        if (dist_plan_failed()) {   /* every later forward pass would fail too */
+            fprintf(stderr, "\nError: a --remote-layers worker failed; leaving the REPL\n");
+            break;
+        }
         printf("\n> ");
         if (!fgets(line, sizeof(line), stdin)) {
             break;

@@ -864,6 +864,16 @@ int main(int argc, char **argv) {
             exit_code = 1;
             goto cleanup_after_run;
         }
+        /* The embedder runs its own sequence from position 0 through every
+         * layer, and a worker keeps one KV cache: memory search would
+         * overwrite the conversation's remote KV. The CLI's image is read
+         * above, before the workers are connected, into local layers only. */
+        if (rag_ok || args.image_path) {
+            fprintf(stderr, "Error: --%s cannot be combined with --remote-layers\n",
+                    rag_ok ? "memory-db" : "image");
+            exit_code = 1;
+            goto cleanup_after_run;
+        }
         if (dist_plan_parse(&dist_plan, args.remote_layers, p.n_layers) != 0 ||
             dist_plan_connect(&dist_plan, &p, &mc) != TN_OK) {
             fprintf(stderr, "Error: could not set up --remote-layers\n");
@@ -1101,6 +1111,7 @@ int main(int argc, char **argv) {
     } else {
         run_repl(&p, &w, &mc, NULL, NULL, NULL, s, &t, tp, &args, rag_ok ? &rag : NULL,
                  draft_active ? &draft_model : NULL);
+        if (dist_plan_failed()) exit_code = 1;
     }
 
     if (dist_active) dist_plan_close(&dist_plan);

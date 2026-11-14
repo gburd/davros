@@ -4,6 +4,7 @@
 #include "agent/output_inject.h"
 
 #include "transformer/forward.h"
+#include "distributed/dist_plan.h"
 #include "math/simd_dispatch.h"
 #include "sampling/sampling.h"
 #include "sampling/rng.h"
@@ -163,6 +164,11 @@ int run_agent_loop(const char *prompt,
     for (int pos = 0; pos < max_tokens && pos < cfg->seq_len; pos++) {
         int token = (pos < n_prompt) ? prompt_tokens[pos] : next;
         float *logits = transformer_forward(token, pos, cfg, w, s, NULL, tp);
+        if (dist_plan_failed()) {   /* the previous logits: stop, do not sample them */
+            fprintf(stderr, "\n[AGENT] a --remote-layers worker failed; stopping\n");
+            free(prompt_tokens);
+            return -1;
+        }
 
         if (pos < n_prompt - 1) {
             next = prompt_tokens[pos + 1];

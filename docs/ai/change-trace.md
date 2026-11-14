@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-15 — The remaining `transformer_forward` callers check for a failed remote range
+- `dist_plan_failed()` (new, dist_plan.h) replaces `dist_plan_active() && ...->failed`.
+  Checked after every `transformer_forward` in `inject_text_into_kv` (returns -1),
+  `inject_vision_into_kv_cache` (now returns int) and the vision prefix loop, and the agent
+  loop (stops, returns -1); the REPL leaves at the next prompt and main exits 1.
+- Refused with `--remote-layers`: `--memory-db` (the embedder's own RunState runs from
+  position 0 through every layer, and the worker's single KV would take it) and `--image`
+  (the CLI reads the image before `dist_plan_connect`, into the local layers only). Server
+  image uploads do not combine with a coordinator in practice (`--vision/--proj` are CLI
+  paths of the same process); left as is.
+- `e2e_remote_layers.sh` 12 checks: REPL "Hi" then the worker is killed, then `/agent ...`
+  must exit 1 with "worker failed"; `--memory-db` refused. Master fails both (rc 0).
+
 ### 2026-11-14 — Q8_0 on Intel AMX; block-exact Q8_0 kernels
 - `src/math/q8_0_amx.c` (new): `tn_q8_0_amx_16x16` = 16 weight rows x 16 tokens, TDPBSSD per
   32-block (A = the GGUF rows in place, stride row_bytes, skipping the fp16 scale; B = the

@@ -350,7 +350,7 @@ int gen_session_consume(GenSession *g, float *logits) {
     int abs_pos = step + g->pos_offset;
     int token = (step < n_prompt) ? g->prompt_tokens[step] : g->next;
 
-    if ((!logits && step >= n_prompt - 1) || (dist_plan_active() && dist_plan_active()->failed)) {
+    if ((!logits && step >= n_prompt - 1) || dist_plan_failed()) {
         g->finish = GEN_FINISH_ERROR;   /* a remote layer range is unreachable */
         g->done = 1;
         return 0;

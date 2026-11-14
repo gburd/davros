@@ -55,6 +55,9 @@ void         dist_plan_close(DistPlan *dp);
 /* Process-wide plan used by transformer_forward() (NULL = all layers local). */
 void      dist_plan_set_active(DistPlan *dp);
 DistPlan *dist_plan_active(void);
+/* 1 when the active plan lost a worker. transformer_forward() then returns
+ * the previous logits, so every caller that loops over it checks this. */
+int       dist_plan_failed(void);
 
 /* Node whose range starts at `layer`, else NULL. */
 RemoteNode *dist_plan_node_starting_at(DistPlan *dp, int layer);

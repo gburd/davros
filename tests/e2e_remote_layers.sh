@@ -11,7 +11,10 @@
 #   - the libxtc worker (2026-11-14): serves a second run after the first
 #     disconnected; refuses a second coordinator while one is served; drops a
 #     coordinator that went silent past --client-timeout and serves the next;
-#     SIGTERM drains it and it exits 0.
+#     SIGTERM drains it and it exits 0;
+#   - the REPL and its /agent loop stop on a dead worker and exit 1, and
+#     --memory-db is refused with --remote-layers (2026-11-15: they kept
+#     sampling the last good logits).
 # Usage: tests/e2e_remote_layers.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_remote_layers.sh <model.gguf>}"
@@ -140,6 +143,36 @@ if [ "$rc" = 1 ] && grep -q 'generation failed' "$TMP/gen.err"; then
 else
     fail "generation after a worker failure: rc=$rc $(tail -c 300 "$TMP/gen.err")"
 fi
+
+# REPL: the worker dies between two lines; the /agent line must not run on stale logits.
+start_worker || { echo "worker did not restart"; exit 1; }
+mkfifo "$TMP/repl.in"
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --max-tokens 8 --temperature 0 < "$TMP/repl.in" > "$TMP/repl.out" 2>&1 &
+repl_pid=$!
+exec 7> "$TMP/repl.in"
+echo "Hi" >&7
+for _ in $(seq 1 600); do grep -q 'tok/s' "$TMP/repl.out" && break; sleep 0.1; done
+kill_worker
+echo "/agent Count to five." >&7
+echo "/quit" >&7
+exec 7>&-
+wait "$repl_pid"; rc=$?
+if [ "$rc" = 1 ] && grep -q 'worker failed' "$TMP/repl.out"; then
+    pass "REPL /agent after a worker failure: stops, exit 1"
+else
+    fail "REPL after a worker failure: rc=$rc $(tail -c 300 "$TMP/repl.out")"
+fi
+
+start_worker || { echo "worker did not restart"; exit 1; }
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --memory-db "$TMP/mem.db" --prompt "Hi" --max-tokens 4 \
+    > "$TMP/rag.out" 2>&1
+rc=$?
+if [ "$rc" = 1 ] && grep -q -- '--memory-db cannot be combined with --remote-layers' "$TMP/rag.out"; then
+    pass "--memory-db with --remote-layers: refused"
+else
+    fail "--memory-db with --remote-layers: rc=$rc $(tail -c 300 "$TMP/rag.out")"
+fi
+kill_worker
 
 # Server: the worker dies before the request.
 start_worker || { echo "worker did not restart"; exit 1; }

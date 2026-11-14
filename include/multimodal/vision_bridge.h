@@ -24,7 +24,8 @@ typedef struct {
  * @param w LLM Weights
  * @param v Vision Context containing projected embeddings
  * @param tp Thread Pool
+ * @return 0, or -1 (embed_dim mismatch, or a --remote-layers worker failed)
  */
-void inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w, const VisionContext *v, ThreadPool *tp);
+int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w, const VisionContext *v, ThreadPool *tp);
 
 #endif /* TN_VISION_BRIDGE_H */

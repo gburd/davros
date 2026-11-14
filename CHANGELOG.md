@@ -94,6 +94,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- With `--remote-layers`, the interactive REPL and its `/agent` loop kept generating from the last good logits after a worker died; they now stop with an error and exit 1. Text injected into the cache (tool output, retrieved memories) and an image's tokens stop at the failure too. `--memory-db` and `--image` are refused with `--remote-layers`: memory search runs its own sequence through every layer, which would overwrite the worker's cache, and the CLI's image is read before the workers are connected.
+
 - A streamed request whose prompt does not fit in the context got `200` with no tokens and `finish_reason: "error"`; it now gets `400` as a non-streamed one does, with `"type": "invalid_request_error"` (all 4xx errors except 429 now use that type, as OpenAI and vLLM do). A generation that fails in the server after the prompt was accepted (a `--remote-layers` worker that went away) gets `500` instead of the `400` that blamed the prompt. `tools/bench_serve.py` no longer counts a request that streamed no tokens as completed.
 - With `--remote-layers`, a worker that dies mid-run no longer goes unnoticed: `--perplexity` printed a final PPL computed from stale logits, and a cut-short generation, a worker that could not listen and a coordinator that could not connect all exited 0. They now print an error and exit 1. The worker's error printed as `(null)`; socket and JSON errors now have messages.
 

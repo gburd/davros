@@ -1,12 +1,13 @@
 #include "multimodal/vision_bridge.h"
 #include "transformer/forward.h"
+#include "distributed/dist_plan.h"
 #include <stdio.h>
 #include <string.h>
 
-void inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w, const VisionContext *v, ThreadPool *tp) {
+int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w, const VisionContext *v, ThreadPool *tp) {
     if (v->embed_dim != p->dim) {
         fprintf(stderr, "Error: Vision embed_dim (%d) does not match LLM dim (%d)!\n", v->embed_dim, p->dim);
-        return;
+        return -1;
     }
 
     printf("Processing Image into Memory...\n");
@@ -35,10 +36,15 @@ void inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w, 
         // we might just need to modify transformer_forward or replicate the layers loop.
 
         transformer_forward(-1, s->current_pos, p, w, s, NULL, tp);
+        if (dist_plan_failed()) {
+            fprintf(stderr, "Error: a --remote-layers worker failed while the image was being read\n");
+            return -1;
+        }
 
         // Advance the memory treadmill
         s->current_pos++;
     }
 
     printf("Image successfully loaded into AI's short-term memory!\n");
+    return 0;
 }

@@ -10,6 +10,7 @@ static DistPlan *g_active;
 
 void dist_plan_set_active(DistPlan *dp) { g_active = dp; }
 DistPlan *dist_plan_active(void) { return g_active; }
+int dist_plan_failed(void) { return g_active && g_active->failed; }
 
 int dist_plan_parse(DistPlan *dp, const char *spec, int n_layers) {
     if (!dp || !spec) return -1;

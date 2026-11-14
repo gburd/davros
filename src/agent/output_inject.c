@@ -1,5 +1,6 @@
 #include "agent/output_inject.h"
 #include "transformer/forward.h"
+#include "distributed/dist_plan.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -31,6 +32,7 @@ int inject_text_into_kv(const char *text, const Config *cfg, const TransformerWe
         }
         /* Run forward pass for the token in the current_pos to populate KV */
         (void)transformer_forward(tokens[i], s->current_pos, cfg, w, s, NULL, tp);
+        if (dist_plan_failed()) { free(tokens); return -1; }   /* a --remote-layers worker is gone */
         s->current_pos++;
     }
 
