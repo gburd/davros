@@ -3,7 +3,6 @@
 #include "api/json_fields.h"
 #include "core/platform.h"
 #include <ctype.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -409,35 +408,6 @@ int update_check(const UpdateOptions *o, const char *current, int force, UpdateI
     return 0;
 }
 
-/* ---- background service ---------------------------------------------------- */
-
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static UpdateOptions   g_opts;
-static UpdateInfo      g_info;
-static char            g_current[64];
-static int             g_init, g_in_flight, g_thread_valid;
-static pthread_t       g_thread;
-static int             g_force_next;
-
-static void *service_thread(void *arg) {
-    (void)arg;
-    UpdateOptions o;
-    char cur[64];
-    int force;
-    pthread_mutex_lock(&g_mu);
-    o = g_opts;
-    copy_str(cur, sizeof(cur), g_current);
-    force = g_force_next;
-    pthread_mutex_unlock(&g_mu);
-    UpdateInfo r;
-    update_check(&o, cur, force, &r);
-    pthread_mutex_lock(&g_mu);
-    g_info = r;
-    g_in_flight = 0;
-    pthread_mutex_unlock(&g_mu);
-    return NULL;
-}
-
 int update_checks_disabled(const UpdateOptions *o) {
     return !o->enabled || o->interval_hours <= 0 || update_env_opt_out();
 }
@@ -465,69 +435,6 @@ int update_should_start(const UpdateOptions *o, const UpdateInfo *info, int forc
     if (update_checks_disabled(o)) return 0;   /* the operator's opt-out also wins over a UI "check now" */
     if (force) return info->checked_at <= 0 || now - info->checked_at >= o->force_min_interval_s;
     return !update_info_fresh(o, info, now);
-}
-
-void update_service_init(const UpdateOptions *o, const char *current) {
-    update_service_wait();
-    pthread_mutex_lock(&g_mu);
-    g_opts = *o;
-    copy_str(g_current, sizeof(g_current), current);
-    update_info_initial(o, current, &g_info);
-    g_init = 1;
-    pthread_mutex_unlock(&g_mu);
-}
-
-int update_service_poll(int force) {
-    pthread_mutex_lock(&g_mu);
-    if (!g_init || g_in_flight) { pthread_mutex_unlock(&g_mu); return 0; }
-    if (!update_should_start(&g_opts, &g_info, force, (long long)time(NULL))) {
-        pthread_mutex_unlock(&g_mu);
-        return 0;
-    }
-    /* Reap the previous, finished thread before starting another. */
-    if (g_thread_valid) {
-        pthread_t old = g_thread;
-        g_thread_valid = 0;
-        pthread_mutex_unlock(&g_mu);
-        pthread_join(old, NULL);
-        pthread_mutex_lock(&g_mu);
-        if (g_in_flight) { pthread_mutex_unlock(&g_mu); return 0; }
-    }
-    g_in_flight = 1;
-    g_force_next = force;
-    if (pthread_create(&g_thread, NULL, service_thread, NULL) != 0) {
-        g_in_flight = 0;
-        pthread_mutex_unlock(&g_mu);
-        return 0;
-    }
-    g_thread_valid = 1;
-    pthread_mutex_unlock(&g_mu);
-    return 1;
-}
-
-void update_service_get(UpdateInfo *out) {
-    pthread_mutex_lock(&g_mu);
-    *out = g_info;
-    int in_flight = g_in_flight;
-    pthread_mutex_unlock(&g_mu);
-    (void)in_flight;
-}
-
-int update_service_options(UpdateOptions *out) {
-    pthread_mutex_lock(&g_mu);
-    int ok = g_init;
-    if (ok) *out = g_opts;
-    pthread_mutex_unlock(&g_mu);
-    return ok;
-}
-
-void update_service_wait(void) {
-    pthread_mutex_lock(&g_mu);
-    int valid = g_thread_valid;
-    pthread_t t = g_thread;
-    g_thread_valid = 0;
-    pthread_mutex_unlock(&g_mu);
-    if (valid) pthread_join(t, NULL);
 }
 
 void update_format_notice(const UpdateInfo *in, char *buf, size_t n) {

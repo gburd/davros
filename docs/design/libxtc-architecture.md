@@ -390,6 +390,13 @@ server with backoff itself, so a crashing service never uses the root supervisor
 and its successor must not save beside it. The registry reaper is a TEMPORARY child started
 first; the listener counts request procs in an `xtc_gate`.
 
+As built (2026-11-14): an interactive CLI run's update check is the same `update` server,
+kept by the same keeper, as the one child of a one-loop app of its own
+(`update/update_cli.c`) whose loop runs on one thread beside the generation; the
+pthread-per-check service is gone. At the end of the run the CLI asks the server for its
+answer and drains the app, unless a check is still waiting on the network: that app is left
+running and ends with the process (its answer still reaches the cache file).
+
 Considered and rejected:
 
 - A metrics proc: counters are `xtc_stats` per-CPU atomics, readable from any proc.

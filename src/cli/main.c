@@ -36,6 +36,7 @@
 #include "distributed/dist_plan.h"
 #include "update/update_check.h"
 #include "update/update_svr.h"
+#include "update/update_cli.h"
 #include "math/rope.h"
 #include "eval/perplexity.h"
 #include "cli/model_load.h"
@@ -872,16 +873,14 @@ int main(int argc, char **argv) {
     }
 
     /* Phase 38: background update check — CLI only when a person is watching
-     * stderr (the server's is an xtc_svr, below). Never blocks. */
+     * stderr. The same "update" xtc_svr as the server's (api_server_start),
+     * on a small libxtc app of its own (update_cli.h). Never blocks. */
     int update_notice = 0;
     if (!args.watermark_detect && !args.perplexity_file && !args.server_mode &&
-        isatty(fileno(stderr))) {
-        /* The server runs its check in the "update" xtc_svr (api_server_start). */
+        isatty(fileno(stderr)) && davros_rt_init() == 0) {
         UpdateOptions uo;
         args_fill_update_options(&args, &uo);
-        update_service_init(&uo, DAVROS_VERSION_STR);
-        update_service_poll(0);
-        update_notice = 1;
+        update_notice = update_cli_start(&uo, DAVROS_VERSION_STR) == 0;
     }
 
     /* Execution Mode */
@@ -1104,13 +1103,15 @@ int main(int argc, char **argv) {
     if (dist_active) dist_plan_close(&dist_plan);
 
     /* Phase 38: one line after the output, from the cached/background result
-     * (an in-flight check is not waited for — it lands in the cache for next time). */
+     * (an in-flight check is not waited for — it lands in the cache for next
+     * time, and its thread ends with the process). */
     if (update_notice) {
         UpdateInfo ui;
         char notice[512];
-        update_service_get(&ui);
+        int stopped = update_cli_finish(&ui);
         update_format_notice(&ui, notice, sizeof(notice));
         if (notice[0]) fprintf(stderr, "\n%s", notice);
+        if (stopped) davros_rt_shutdown();
     }
 
 cleanup_after_run:

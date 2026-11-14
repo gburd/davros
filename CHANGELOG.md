@@ -17,6 +17,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- An interactive CLI run checks for updates with the same libxtc service as the server (the `update` server, on a small app of its own), instead of a thread per check. What it prints is unchanged: one notice after the output when an update is known, and a check still waiting on the network when the run ends is not waited for.
+
 - The compute thread now takes its work from libxtc and hands each finished step back to the server's event loop as a libxtc process, instead of a mutex and condition variable and a retry loop that slept on the compute thread when the scheduler was busy. The compute thread starts its next step without waiting for the scheduler to read the last one. Serving SmolLM2-1.7B Q8_0 on an RTX 3070 Ti, four concurrent requests go from about 335 to 357 tokens/s; on the CPU throughput is unchanged.
 
 - With `--device vulkan`, decode steps of up to 16 sequences on Q8_0 models round activations to 8 bits and use the GPU's integer dot products where the driver reports them as fast (NVIDIA, Intel, AMD), as llama.cpp does and as davros's CPU path already did. On an RTX 3070 Ti serving SmolLM2-1.7B Q8_0, output speed goes from about 101 to 113 tokens/s for one request and from 197 to 343 for four; wikitext-2 perplexity moves from 10.785 to 10.796. `DAVROS_VK_IDOT=0` turns it off.

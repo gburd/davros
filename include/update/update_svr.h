@@ -16,7 +16,7 @@
  *
  * The state lives in UpdateSvr (not in the server), so a restarted server
  * starts from the last answer. Requests reach the server with xtc_svr_call
- * (update_svr_get). The CLI keeps the pthread service in update_check.h.
+ * (update_svr_get). An interactive CLI run uses it too (update/update_cli.h).
  */
 
 #include "runtime/svr_child.h"

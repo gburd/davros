@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-14 — CLI update check on the "update" xtc_svr
+- `src/update/update_cli.c` (new): `update_cli_start` reads the cache (`update_svr_init`),
+  starts a thread that creates a one-loop app with the `svr_child_main` keeper of the same
+  `UpdateSvr` as its one child, and runs it; the start result comes back through an
+  `xtc_future`. `update_cli_finish` GETs the answer (`update_svr_get`), then drains the app
+  (`xtc_app_shutdown`), joins the pool (`xtc_blocking_shutdown`, report 17) and frees it,
+  unless a check is in flight (returns 0; the app ends with the process).
+  `update_service_*` (pthread per check, `g_mu`/`g_thread`) removed from update_check.c/.h.
+- `main.c`: `davros_rt_init()` before the CLI checker, `davros_rt_shutdown()` after a stop.
+- `test_update_check`: `test_cli_checker` replaces `test_service` (in-flight finish returns 0,
+  stops after the check, cached second run stops at once, disabled starts nothing); TSan
+  clean. Manual on EC2 with a tty: fresh cache prints the notice; stale cache + unreachable
+  API (`--update-api https://10.255.255.1`) prints the cached notice, run time 0.87 s (no wait).
+
 ### 2026-11-13 — Errors that looked like success: streamed 400, `--remote-layers` failures
 - Streamed requests whose prompt does not fit: `400 invalid_request_error` instead of a `200`
   stream with `finish_reason: "error"` (the stream's headers now wait for the first piece);

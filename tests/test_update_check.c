@@ -2,16 +2,20 @@
  * tests/test_update_check.c — Phase 38 update notifications: SemVer parsing
  * and precedence (incl. git-describe builds), release selection from a GitHub
  * /releases payload (drafts, channels), cache round trip + freshness, opt-outs,
- * error back-off keeping the last good answer, the background service, and
- * input validation. Network is replaced by a fake fetcher. Part of TSAN_TESTS.
+ * error back-off keeping the last good answer, the CLI's checker (the
+ * "update" xtc_svr on an app of its own, update_cli.h), and input validation.
+ * Network is replaced by a fake fetcher. Part of TSAN_TESTS.
  */
 #include "test_harness.h"
 #include "update/semver.h"
 #include "update/update_check.h"
+#include "update/update_cli.h"
 #include "api/json_fields.h"
+#include "runtime/xtc_rt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static void test_semver(void) {
@@ -120,10 +124,15 @@ static void test_validation_and_env(void) {
 /* ---- fake network ---- */
 static int g_fetches;
 static int g_fail;
+static int g_delay_ms;   /* the CLI checker's fetch, on a blocking-pool thread */
 static char g_seen_url[400], g_seen_ua[128];
 
 static int fake_fetch(const char *url, int timeout_s, const char *ua, char **body) {
     (void)timeout_s;
+    if (g_delay_ms > 0) {
+        struct timespec ts = { g_delay_ms / 1000, (long)(g_delay_ms % 1000) * 1000000L };
+        nanosleep(&ts, NULL);
+    }
     g_fetches++;
     snprintf(g_seen_url, sizeof(g_seen_url), "%s", url);
     snprintf(g_seen_ua, sizeof(g_seen_ua), "%s", ua);
@@ -194,37 +203,45 @@ static void test_check_and_cache(void) {
     TEST_ASSERT(notice[0] == '\0', "silent when up to date");
 }
 
-static void test_service(void) {
+static void test_cli_checker(void) {
     UpdateOptions o;
     UpdateInfo u;
     setup_opts(&o);
-    snprintf(o.cache_path, sizeof(o.cache_path), "%s/svc-cache", g_dir);
+    snprintf(o.cache_path, sizeof(o.cache_path), "%s/cli-cache", g_dir);
     unlink(o.cache_path);
     update_set_fetcher(fake_fetch);
-    g_fetches = 0; g_fail = 0;
+    g_fetches = 0; g_fail = 0; g_delay_ms = 300;
+    TEST_ASSERT_EQ(davros_rt_init(), 0, "runtime");
 
-    update_service_init(&o, "v0.1.0");
-    update_service_get(&u);
-    TEST_ASSERT_EQ(u.status, UPDATE_STATUS_UNKNOWN, "unknown before the first check");
-    TEST_ASSERT_EQ(update_service_poll(0), 1, "stale -> background check started");
-    TEST_ASSERT_EQ(update_service_poll(0), 0, "no second check while one is in flight");
-    update_service_wait();
-    update_service_get(&u);
-    TEST_ASSERT_EQ(u.status, UPDATE_STATUS_AVAILABLE, "result published");
-    TEST_ASSERT_EQ(update_service_poll(0), 0, "fresh -> no check");
-    TEST_ASSERT_EQ(update_service_poll(1), 0, "forced check rate-limited");
-    TEST_ASSERT_EQ(g_fetches, 1, "one fetch total");
+    /* Stale cache: the check starts at once; finishing while it waits on
+     * the network leaves the checker running and says nothing. */
+    TEST_ASSERT_EQ(update_cli_start(&o, "v0.1.0"), 0, "checker started");
+    TEST_ASSERT_EQ(update_cli_start(&o, "v0.1.0"), -1, "one per process");
+    TEST_ASSERT_EQ(update_cli_finish(&u), 0, "a check in flight is not waited for");
+    TEST_ASSERT_EQ(u.status, UPDATE_STATUS_UNKNOWN, "no answer yet");
+    int stopped = 0;
+    for (int i = 0; i < 100 && !stopped; i++) {
+        struct timespec ts = { 0, 50L * 1000000L };
+        nanosleep(&ts, NULL);
+        stopped = update_cli_finish(&u);
+    }
+    TEST_ASSERT(stopped, "stopped once the check finished");
+    TEST_ASSERT_EQ(u.status, UPDATE_STATUS_AVAILABLE, "the check's answer");
+    TEST_ASSERT_EQ(g_fetches, 1, "one fetch");
+    TEST_ASSERT_EQ(update_cli_finish(&u), 1, "finish after stop: nothing to do");
 
-    update_service_init(&o, "v0.1.0");
-    update_service_get(&u);
-    TEST_ASSERT(u.from_cache && u.status == UPDATE_STATUS_AVAILABLE, "restart shows cached answer without network");
+    /* Fresh cache: answered from it, no fetch, stopped at once. */
+    TEST_ASSERT_EQ(update_cli_start(&o, "v0.1.0"), 0, "second run");
+    TEST_ASSERT_EQ(update_cli_finish(&u), 1, "nothing in flight: stopped at once");
+    TEST_ASSERT(u.from_cache && u.status == UPDATE_STATUS_AVAILABLE, "cached answer without network");
+    TEST_ASSERT_EQ(g_fetches, 1, "still one fetch");
 
     o.enabled = 0;
-    update_service_init(&o, "v0.1.0");
-    TEST_ASSERT_EQ(update_service_poll(1), 0, "operator opt-out beats a UI check-now");
-    update_service_get(&u);
-    TEST_ASSERT_EQ(u.status, UPDATE_STATUS_DISABLED, "disabled state");
-    update_service_wait();
+    TEST_ASSERT_EQ(update_cli_start(&o, "v0.1.0"), -1, "--no-update-check: no checker");
+    TEST_ASSERT_EQ(update_cli_finish(&u), 1, "and nothing to stop");
+    TEST_ASSERT_EQ(g_fetches, 1, "disabled never fetches");
+    g_delay_ms = 0;
+    davros_rt_shutdown();
     update_set_fetcher(NULL);
 }
 
@@ -236,7 +253,7 @@ int main(void) {
     RUN_TEST(test_pick_latest);
     RUN_TEST(test_validation_and_env);
     RUN_TEST(test_check_and_cache);
-    RUN_TEST(test_service);
+    RUN_TEST(test_cli_checker);
     char cmd[300];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
     if (system(cmd) != 0) { /* best effort */ }

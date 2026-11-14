@@ -121,16 +121,8 @@ void update_info_initial(const UpdateOptions *o, const char *current, UpdateInfo
  * when info is not fresh. */
 int update_should_start(const UpdateOptions *o, const UpdateInfo *info, int force, long long now);
 
-/* ---- background service (interactive CLI) --------------------------------
- * A pthread per check: the CLI path has no libxtc runtime. The server uses
- * the "update" xtc_svr instead (update/update_svr.h). */
-void update_service_init(const UpdateOptions *o, const char *current);
-/* Starts a background check when stale (or forced and the last attempt is
- * older than force_min_interval_s). Returns 1 if a check was started. */
-int  update_service_poll(int force);
-void update_service_get(UpdateInfo *out);
-int  update_service_options(UpdateOptions *out); /* 0 if not initialised */
-void update_service_wait(void);   /* join an in-flight check (tests, exit) */
+/* Background checks run in the "update" xtc_svr (update/update_svr.h): the
+ * server's, and an interactive CLI run's (update/update_cli.h). */
 
 /* One-line notice for stderr, or "" when nothing to say. */
 void update_format_notice(const UpdateInfo *in, char *buf, size_t n);
