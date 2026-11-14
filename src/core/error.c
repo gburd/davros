@@ -26,6 +26,7 @@ static const char *error_strings[] = {
     [TN_ERR_SOCKET_LISTEN]    = "Could not listen on the port",
     [TN_ERR_JSON_PARSE]       = "Malformed JSON",
     [TN_ERR_UNSUPPORTED]      = "Operation not supported for this model configuration",
+    [TN_ERR_BUSY]             = "Busy serving another client",
 };
 
 const char *tn_error_str(TernaryError err) {

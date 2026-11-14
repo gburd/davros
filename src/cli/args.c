@@ -161,7 +161,8 @@ void print_usage(const char *prog_name) {
     printf("                      bundle (dev mode, for iterating on webui/dist/).\n");
 
     printf("\nDistributed layers (pipeline across processes/machines):\n");
-    printf("  --rpc-worker <port> Serve a layer range for a coordinator, then exit on error.\n");
+    printf("  --rpc-worker <port> Serve a layer range for one coordinator at a time, until\n");
+    printf("                      SIGINT/SIGTERM. --client-timeout drops a silent one.\n");
     printf("  --layers <A-B>      Layers [A, B) this worker runs (with --rpc-worker).\n");
     printf("  --rpc-bind-all      Worker listens on all interfaces (default: 127.0.0.1 only;\n");
     printf("                      the protocol has no authentication -- trusted LANs only).\n");

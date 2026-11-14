@@ -65,10 +65,6 @@ RemoteNode *dist_plan_node_starting_at(DistPlan *dp, int layer);
 TernaryError dist_forward_remote(DistPlan *dp, RemoteNode *node, float *x, int pos,
                                  int sw_pinned);
 
-/* Worker loop: serves FORWARD requests for layers [start, end) forever
- * (one coordinator connection at a time). Returns only on listen failure. */
-TernaryError dist_worker_serve(int port, int loopback_only, int start, int end,
-                               const Config *cfg, const TransformerWeights *w, RunState *s,
-                               const MoEConfig *mc, ThreadPool *tp);
+/* The worker side (--rpc-worker) is distributed/dist_worker.h. */
 
 #endif /* TN_DIST_PLAN_H */

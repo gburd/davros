@@ -26,7 +26,7 @@ Measurements quoted here were taken on the authoring host, a 48-CPU x86-64 Linux
 
 | Topic | Decision |
 |---|---|
-| Scope of libxtc | `--server` mode only. CLI, REPL, `--perplexity`, `--calibrate` and `--rpc-worker` keep their current single-process thread model. |
+| Scope of libxtc | `--server` mode only. CLI, REPL, `--perplexity`, `--calibrate` and `--rpc-worker` keep their current single-process thread model. (As built, 2026-11-14: `--rpc-worker` and the CLI's update check run on libxtc too; see the end of §3.2.) |
 | Loops | One I/O loop by default: `xtc_app` with `n_loops = 1`, running on the main thread. All procs are pinned (`migratable = 0`). Multi-loop is an opt-in flag, added only after it is measured. |
 | SIMD matmul pool | Stays the K-5 caller-participates spin pool of OS threads (`src/threading/thread_pool.c`), unchanged. Its caller is a dedicated **device thread**, never a libxtc loop thread. |
 | Device workers | Each device is a C object: one persistent OS thread with a one-slot job hand-off. It reports completion with `xtc_send` from that foreign thread. The CPU worker drives the matmul pool. A future GPU/NPU worker either uses the same thread as the event waiter (CUDA, OpenCL, Metal) or returns a fence fd that the engine parks on with `xtc_proc_wait_fd` / `xtc_accel_wait_fence`. |
@@ -396,6 +396,16 @@ kept by the same keeper, as the one child of a one-loop app of its own
 pthread-per-check service is gone. At the end of the run the CLI asks the server for its
 answer and drains the app, unless a check is still waiting on the network: that app is left
 running and ends with the process (its answer still reaches the cache file).
+
+As built (2026-11-14): `--rpc-worker` is a libxtc app (`distributed/dist_worker.c`). Its root
+supervisor keeps a `listener` (xtc_net accept, one monitored proc per coordinator connection)
+and a `compute` proc that owns the RunState and runs each FORWARD on a `device_worker` thread.
+A connection proc reads frames with `conn_io` deadlines (`--client-timeout`), so a silent
+coordinator is dropped instead of holding the worker; a second coordinator while one is served
+gets an ERROR frame `TN_ERR_BUSY`. The device thread writes the reply frame to the socket
+itself, right after the layers: routing the reply through the loop added a parked loop
+thread's wake (about 100 us on EC2) to every token. SIGINT/SIGTERM drain the app
+(`xtc_app_drain_on_signal`).
 
 Considered and rejected:
 

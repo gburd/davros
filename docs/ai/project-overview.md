@@ -69,7 +69,7 @@ at runtime (`--simd`, `--classifier`, or auto/calibration).
 | `src/memory/` | Aligned alloc, mmap |
 | `src/runtime/` | libxtc process settings (`xtc_rt`: stack size, blocking pool), `rt_stats` (`xtc_hist` for `/metrics`), `svr_child` (an `xtc_svr` kept by a supervised keeper that restarts it) |
 | `src/update/` | Phase 38 update notices: SemVer, GitHub Releases check, cache; the "update" `xtc_svr` (`update_svr.c`), run by the server and by an interactive CLI run on a small app of its own (`update_cli.c`) (notify-only) |
-| `src/distributed/` | Phase 28 pipeline split: framed tensor RPC, layer plan, worker loop (`--rpc-worker`, `--remote-layers`) |
+| `src/distributed/` | Phase 28 pipeline split: framed tensor RPC, layer plan (`--remote-layers`), the worker as a libxtc app (`dist_worker.c`, `--rpc-worker`) |
 | `src/multimodal/` | Vision encoder/projector/bridge, image load (optional/experimental) |
 | `src/config/` | Phase 40 persistent settings: schema, config file, `DAVROS_*` env, argv merge, per-key source (`davros config` lives in `src/cli/config_cmd.c`; web UI save in `src/api/config_endpoint.c`) |
 | `src/cli/` | Arg parsing, REPL, `main.c` (builds `davros`); color/progress/live-stats/markdown-render (Phase 22.3, REPL-only) |

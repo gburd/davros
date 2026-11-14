@@ -30,6 +30,7 @@ typedef enum {
     /* Phase 18: speculative decoding */
     TN_ERR_UNSUPPORTED,  /* operation not supported for this model configuration
                            * (e.g. batched forward pass on a linear-attention model) */
+    TN_ERR_BUSY,         /* serving another client (an --rpc-worker, one coordinator at a time) */
     TN_ERR_COUNT  /* sentinel — must be last */
 } TernaryError;
 

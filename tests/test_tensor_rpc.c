@@ -1,21 +1,35 @@
 /*
  * tests/test_tensor_rpc.c — Phase 28: framed tensor transport (round trip over
- * a loopback socket, oversized payload rejected, bad magic rejected) and the
- * layer-plan helpers (dist_plan_parse validation, dist_plan_layers_by_ram).
+ * a loopback socket, oversized payload rejected, bad magic rejected, a
+ * receive that gives up at its deadline) and the layer-plan helpers
+ * (dist_plan_parse validation, dist_plan_layers_by_ram). The worker side
+ * listens and accepts with xtc_net (distributed/dist_worker.c), as here.
  * Multi-threaded; part of TSAN_TESTS.
  */
 #include "test_harness.h"
 #include "distributed/tensor_rpc.h"
 #include "distributed/dist_plan.h"
+#include "api/conn_io.h"
+#include <xtc.h>
+#include <xtc_net.h>
+#include <poll.h>
 #include <pthread.h>
 #include <string.h>
 #include <unistd.h>
 
 /* Bind the first free port in a small range so parallel runs don't collide. */
 static int listen_any(int *server_fd) {
+    xtc_tcp_opts_t to = XTC_TCP_OPTS_DEFAULT;
     for (int port = 39100 + (int)(getpid() % 400); port < 39900; port++)
-        if (rpc_listen(port, 1, server_fd) == TN_OK) return port;
+        if (xtc_net_listen(XTC_NET_INET, "127.0.0.1", port, &to, server_fd) == XTC_OK) return port;
     return -1;
+}
+
+/* xtc_net's listen socket is non-blocking: wait for the connection. */
+static int accept_one(int server_fd, int *c) {
+    struct pollfd p = { server_fd, POLLIN, 0 };
+    if (poll(&p, 1, 5000) != 1) return -1;
+    return xtc_net_accept(server_fd, c) == XTC_OK ? 0 : -1;
 }
 
 typedef struct { int server_fd; int ok; } EchoArgs;
@@ -24,7 +38,7 @@ typedef struct { int server_fd; int ok; } EchoArgs;
 static void *echo_thread(void *arg) {
     EchoArgs *a = (EchoArgs *)arg;
     int c = -1;
-    if (rpc_accept(a->server_fd, &c) != TN_OK) return NULL;
+    if (accept_one(a->server_fd, &c) != 0) return NULL;
     float buf[64];
     for (;;) {
         RpcHeader h;
@@ -64,7 +78,7 @@ static void test_round_trip(void) {
     TEST_ASSERT(rpc_recv(fd, &h, y, 8) != TN_OK, "oversized payload rejected");
     rpc_close(fd);
     pthread_join(th, NULL);
-    rpc_close(a.server_fd);
+    xtc_net_close(a.server_fd);
 }
 
 typedef struct { int server_fd; } RawArgs;
@@ -73,7 +87,7 @@ typedef struct { int server_fd; } RawArgs;
 static void *bad_magic_thread(void *arg) {
     RawArgs *a = (RawArgs *)arg;
     int c = -1;
-    if (rpc_accept(a->server_fd, &c) != TN_OK) return NULL;
+    if (accept_one(a->server_fd, &c) != 0) return NULL;
     RpcHeader h = { 0xDEADBEEFu, RPC_FORWARD, 0, 0 };
     ssize_t n = write(c, &h, sizeof(h));
     (void)n;
@@ -95,7 +109,30 @@ static void test_bad_magic(void) {
     TEST_ASSERT(rpc_recv(fd, &h, buf, 4) != TN_OK, "bad magic rejected");
     rpc_close(fd);
     pthread_join(th, NULL);
-    rpc_close(a.server_fd);
+    xtc_net_close(a.server_fd);
+}
+
+/* A peer that connects and sends nothing: the worker's receive gives up at
+ * its deadline (--client-timeout) instead of holding the worker for good. */
+static void test_recv_deadline(void) {
+    int srv = -1;
+    int port = listen_any(&srv);
+    TEST_ASSERT(port > 0, "listen on a loopback port");
+    if (port <= 0) return;
+    int fd = -1;
+    TEST_ASSERT_EQ(rpc_connect("127.0.0.1", port, &fd), TN_OK, "connect");
+    int c = -1;
+    TEST_ASSERT_EQ(accept_one(srv, &c), 0, "accept");
+    RpcHeader h;
+    float buf[4];
+    int64_t t0 = xtc_clock_mono();
+    TernaryError e = rpc_recv_by(c, &h, buf, 4, t0 + 200LL * 1000 * 1000);
+    int64_t ms = (xtc_clock_mono() - t0) / 1000000;
+    TEST_ASSERT(e != TN_OK, "a silent peer: the receive fails");
+    TEST_ASSERT(ms >= 150 && ms < 2000, "at its deadline (200 ms)");
+    xtc_net_close(c);
+    rpc_close(fd);
+    xtc_net_close(srv);
 }
 
 static void test_plan_parse(void) {
@@ -158,6 +195,7 @@ int main(void) {
     printf("=== Tensor RPC / Distributed Plan (Phase 28) Tests ===\n");
     RUN_TEST(test_round_trip);
     RUN_TEST(test_bad_magic);
+    RUN_TEST(test_recv_deadline);
     RUN_TEST(test_plan_parse);
     RUN_TEST(test_layers_by_ram);
     TEST_SUMMARY();

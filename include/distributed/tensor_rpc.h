@@ -10,7 +10,9 @@
  * FORWARD (arg = position, payload = hidden state + 1 float holding the
  * coordinator's sliding-window pinned length; reply = hidden state after the
  * worker's layers), ERROR (arg = TernaryError, no payload), BYE.
- * One request is outstanding per connection; plain blocking sockets.
+ * One request is outstanding per connection. The coordinator uses blocking
+ * sockets (rpc_connect); the worker's are libxtc's non-blocking ones, read and
+ * written with a deadline on a fiber (distributed/dist_worker.c).
  */
 
 #include <stdint.h>
@@ -36,14 +38,16 @@ typedef struct {
     int32_t n_layers, dim, vocab_size, layer_start, layer_end, is_ssm, reserved0, reserved1;
 } RpcInfo;
 
-TernaryError rpc_listen(int port, int loopback_only, int *server_fd);
-TernaryError rpc_accept(int server_fd, int *conn_fd);
 TernaryError rpc_connect(const char *host, int port, int *sockfd);
 void         rpc_close(int fd);
 
 /* Whole-message send/recv. `data` may be NULL when count == 0. recv checks
- * the magic and that the payload fits `max_count`. */
+ * the magic and that the payload fits `max_count`. The _by forms give up at
+ * deadline_ns (xtc_clock_mono time, 0 = never; api/conn_io.h). */
 TernaryError rpc_send(int fd, RpcType type, int32_t arg, const void *data, uint32_t count);
 TernaryError rpc_recv(int fd, RpcHeader *hdr, void *data, uint32_t max_count);
+TernaryError rpc_send_by(int fd, RpcType type, int32_t arg, const void *data, uint32_t count,
+                         int64_t deadline_ns);
+TernaryError rpc_recv_by(int fd, RpcHeader *hdr, void *data, uint32_t max_count, int64_t deadline_ns);
 
 #endif /* TN_TENSOR_RPC_H */

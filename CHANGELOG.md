@@ -17,6 +17,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- `--rpc-worker` runs on libxtc: a coordinator that goes silent for `--client-timeout` seconds is dropped and the worker serves the next one (before, a stuck coordinator held the worker until it was restarted); a second coordinator while one is served is refused at once with "Busy serving another client" and exits 1 (before, it waited in the kernel's backlog); SIGINT/SIGTERM stop the worker cleanly with exit 0. Decode speed through a worker is unchanged.
+
 - An interactive CLI run checks for updates with the same libxtc service as the server (the `update` server, on a small app of its own), instead of a thread per check. What it prints is unchanged: one notice after the output when an update is known, and a check still waiting on the network when the run ends is not waited for.
 
 - The compute thread now takes its work from libxtc and hands each finished step back to the server's event loop as a libxtc process, instead of a mutex and condition variable and a retry loop that slept on the compute thread when the scheduler was busy. The compute thread starts its next step without waiting for the scheduler to read the last one. Serving SmolLM2-1.7B Q8_0 on an RTX 3070 Ti, four concurrent requests go from about 335 to 357 tokens/s; on the CPU throughput is unchanged.

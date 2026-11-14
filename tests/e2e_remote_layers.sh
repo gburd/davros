@@ -7,7 +7,11 @@
 #     and exits 1, a generation exits 1, and the transport error has a
 #     message (2026-11-13: both exited 0, the PPL came from stale logits, and
 #     the error printed as "(null)"; found by the libcmc evaluation);
-#   - a server whose worker died answers 500, not 400 "prompt does not fit".
+#   - a server whose worker died answers 500, not 400 "prompt does not fit";
+#   - the libxtc worker (2026-11-14): serves a second run after the first
+#     disconnected; refuses a second coordinator while one is served; drops a
+#     coordinator that went silent past --client-timeout and serves the next;
+#     SIGTERM drains it and it exits 0.
 # Usage: tests/e2e_remote_layers.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_remote_layers.sh <model.gguf>}"
@@ -30,7 +34,7 @@ COMMON=(--model "$MODEL" --threads 2 --no-update-check)
 REMOTE=(--remote-layers "127.0.0.1:$PORT@$half-$n_layers")
 
 start_worker() {
-    $BIN "${COMMON[@]}" --rpc-worker "$PORT" --layers "$half-$n_layers" > "$TMP/worker.log" 2>&1 &
+    $BIN "${COMMON[@]}" --rpc-worker "$PORT" --layers "$half-$n_layers" "$@" > "$TMP/worker.log" 2>&1 &
     WORKER_PID=$!
     for _ in $(seq 1 240); do
         grep -q 'serving layers' "$TMP/worker.log" && return 0
@@ -57,6 +61,52 @@ if [ "$rc" = 0 ] && grep -q Paris "$TMP/golden.out"; then
     pass "layers $half-$n_layers on a worker: the golden prompt answers Paris"
 else
     fail "split golden prompt: rc=$rc $(tail -c 300 "$TMP/golden.out")"
+fi
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "What is the capital of France?" \
+    --max-tokens 16 --temperature 0 > "$TMP/golden2.out" 2>&1
+rc=$?
+if [ "$rc" = 0 ] && grep -q Paris "$TMP/golden2.out"; then
+    pass "the same worker serves the next coordinator"
+else
+    fail "second coordinator: rc=$rc $(tail -c 300 "$TMP/golden2.out")"
+fi
+
+# A coordinator holds the worker (a long generation) while a second tries.
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "Tell me a long story." --max-tokens 200 \
+    --ignore-eos --temperature 0 > "$TMP/hold.out" 2>&1 &
+hold_pid=$!
+for _ in $(seq 1 600); do grep -q 'layers .* -> ' "$TMP/hold.out" && break; sleep 0.1; done
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "Hi" --max-tokens 4 > "$TMP/second.out" 2>&1
+rc=$?
+wait "$hold_pid"; hold_rc=$?
+if [ "$rc" = 1 ] && [ "$hold_rc" = 0 ] && grep -q 'refused the connection: Busy' "$TMP/second.out"; then
+    pass "a second coordinator is refused while one is served; the first finishes"
+else
+    fail "concurrent coordinator: second rc=$rc, first rc=$hold_rc $(tail -c 200 "$TMP/second.out")"
+fi
+
+# SIGTERM drains the worker: exit 0.
+kill -TERM "$WORKER_PID"
+wait "$WORKER_PID"; rc=$?; WORKER_PID=
+if [ "$rc" = 0 ]; then pass "SIGTERM: the worker drains and exits 0"; else fail "SIGTERM: rc=$rc"; fi
+
+# A coordinator that connects and goes silent is dropped after --client-timeout.
+start_worker --client-timeout 1 || { echo "worker did not restart"; exit 1; }
+python3 - "$PORT" <<'PY' &
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+time.sleep(30)
+PY
+silent_pid=$!
+sleep 2.5
+timeout 15 $BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "What is the capital of France?" \
+    --max-tokens 16 --temperature 0 > "$TMP/after_silent.out" 2>&1
+rc=$?
+kill "$silent_pid" 2>/dev/null; wait "$silent_pid" 2>/dev/null
+if [ "$rc" = 0 ] && grep -q Paris "$TMP/after_silent.out"; then
+    pass "a silent coordinator is dropped after --client-timeout; the next is served"
+else
+    fail "after a silent coordinator: rc=$rc $(tail -c 300 "$TMP/after_silent.out")"
 fi
 
 # Perplexity: kill the worker after the second chunk.

@@ -34,6 +34,7 @@
 #include "reasoning/mcts.h"
 #include "reasoning/prm.h"
 #include "distributed/dist_plan.h"
+#include "distributed/dist_worker.h"
 #include "update/update_check.h"
 #include "update/update_svr.h"
 #include "update/update_cli.h"
@@ -843,9 +844,11 @@ int main(int argc, char **argv) {
             a < 0 || b > p.n_layers || a >= b) {
             fprintf(stderr, "Error: --rpc-worker needs --layers A-B within 0-%d\n", p.n_layers);
             exit_code = 1;
-        } else if (dist_worker_serve(args.rpc_worker_port, !args.rpc_bind_all, a, b,
-                                     &p, &w, s, &mc, tp) != TN_OK) {
-            exit_code = 1;
+        } else {
+            DistWorkerOpts wo = { args.rpc_worker_port, !args.rpc_bind_all, a, b,
+                                  args.client_timeout_s, &p, &w, s, &mc, tp };
+            if (davros_rt_init() != 0 || dist_worker_run(&wo) != TN_OK) exit_code = 1;
+            davros_rt_shutdown();
         }
         args.prompt = NULL;
         args.server_mode = 0;

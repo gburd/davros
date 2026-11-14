@@ -1,0 +1,301 @@
+/*
+ * distributed/dist_worker.c — see distributed/dist_worker.h.
+ */
+#include "distributed/dist_worker.h"
+#include "distributed/tensor_rpc.h"
+#include "api/conn_io.h"
+#include "core/run_state.h"
+#include "engine/device_worker.h"
+#include "kv_cache/sliding_window.h"
+#include "transformer/forward.h"
+
+#include <xtc.h>
+#include <xtc_app.h>
+#include <xtc_blocking.h>
+#include <xtc_net.h>
+#include <xtc_proc.h>
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The drain at SIGINT/SIGTERM: a FORWARD in flight takes milliseconds. */
+#define WORKER_DRAIN_NS (3LL * 1000 * 1000 * 1000)
+#define WORKER_FORCE_NS (1LL * 1000 * 1000 * 1000)
+enum { MSG_FORWARD = 'F', MSG_FORWARDED = 'f' };
+
+/* One FORWARD, from a connection proc to the compute proc and back. The
+ * buffer and the socket are the connection's: it touches neither until the
+ * answer comes. The device thread writes the reply frame to the socket
+ * itself, right after the layers: the coordinator's next token does not
+ * wait for the completion's trip through the loop (a parked loop thread's
+ * wake, about 100 us on EC2), only the connection's next read does. */
+typedef struct {
+    uint8_t   kind;      /* MSG_FORWARD, then MSG_FORWARDED in the reply */
+    xtc_pid_t from;      /* the connection proc */
+    int32_t   pos;
+    int32_t   status;    /* reply: TernaryError of the reply frame's write */
+    int       fd;        /* the coordinator's socket */
+    int       timeout_s; /* --client-timeout, for that write */
+    float    *x;         /* dim + 1 floats: hidden state, pinned length */
+} ForwardMsg;
+
+typedef struct {
+    DistWorkerOpts  o;
+    xtc_app_t      *app;
+    int             listen_fd;
+    xtc_atomic_pid_t compute;      /* the compute proc, none while it restarts */
+    DeviceWorker   *device;        /* runs the layers; outlives compute restarts */
+    atomic_int      serving;       /* a coordinator holds the worker */
+    int             sw_pinned;     /* last pinned length (compute proc only) */
+    ForwardMsg      job;           /* the FORWARD on the device (compute proc only) */
+} Worker;
+
+/* ── Compute: the layer range, on the device thread ───────────────────── */
+
+static void run_layers(void *arg) {
+    Worker *wk = (Worker *)arg;
+    const DistWorkerOpts *o = &wk->o;
+    ForwardMsg *m = &wk->job;
+    int pinned = (int)m->x[o->cfg->dim];
+    if (m->pos == 0 || pinned != wk->sw_pinned) {
+        sw_init(&o->s->sw, o->s->max_seq_len, pinned);
+        wk->sw_pinned = pinned;
+    }
+    memcpy(o->s->x, m->x, (size_t)o->cfg->dim * sizeof(float));
+    for (int l = o->start; l < o->end; l++)
+        transformer_layer_forward(o->s, o->w, o->cfg, o->mc, l, m->pos, o->tp);
+    /* Off a fiber, conn_io waits with poll(2): the socket is non-blocking. */
+    m->status = rpc_send_by(m->fd, RPC_FORWARD, m->pos, o->s->x, (uint32_t)o->cfg->dim,
+                            conn_deadline(m->timeout_s));
+}
+
+/* Owns the RunState. Takes one FORWARD at a time (a coordinator sends one
+ * at a time, and only one coordinator is served), runs it on the device
+ * thread, and answers the connection proc. A shutdown message ends it once
+ * the step in flight (if any) has been answered. */
+static void compute_main(void *arg) {
+    Worker *wk = (Worker *)arg;
+    xtc_atomic_pid_store(&wk->compute, xtc_self());
+    int stopping = 0;
+    int running = 0;
+    while (!stopping || running) {
+        void *msg = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&msg, &sz, -1) != XTC_OK) continue;
+        const unsigned char *b = (const unsigned char *)msg;
+        if (xtc_app_is_shutdown_msg(msg, sz)) {
+            stopping = 1;
+        } else if (sz == sizeof(DeviceDone) && b[0] == DEVICE_MSG_DONE) {
+            running = 0;
+            wk->job.kind = MSG_FORWARDED;   /* status: run_layers' reply write */
+            (void)xtc_send(wk->job.from, &wk->job, sizeof(wk->job));
+        } else if (sz == sizeof(ForwardMsg) && b[0] == MSG_FORWARD && !running && !stopping) {
+            memcpy(&wk->job, msg, sizeof(wk->job));
+            if (device_worker_submit(wk->device, run_layers, wk, xtc_self(), 0) == 0) {
+                running = 1;
+            } else {
+                wk->job.kind = MSG_FORWARDED;
+                wk->job.status = TN_ERR_THREAD_CREATE;
+                (void)xtc_send(wk->job.from, &wk->job, sizeof(wk->job));
+            }
+        }
+        xtc_free(msg);
+    }
+    xtc_atomic_pid_store(&wk->compute, XTC_PID_NONE);
+}
+
+/* ── A coordinator connection ─────────────────────────────────────────── */
+
+typedef struct {
+    Worker *wk;
+    int     fd;
+    float  *x;
+} Conn;
+
+/* Sends a FORWARD to the compute proc and waits for its answer, the only
+ * message this proc gets. The wait has no timeout: the device thread may be
+ * writing to this socket until the answer comes, so the connection must
+ * not close it before. The answer always comes (a step cannot be stopped
+ * and the compute proc ends only after answering its step); a forward
+ * that reaches a compute proc already stopping is dropped, and the app's
+ * drain then stops the loop with this proc parked. */
+static TernaryError forward(Conn *c, int pos) {
+    xtc_pid_t to = xtc_atomic_pid_load(&c->wk->compute);
+    ForwardMsg m = { MSG_FORWARD, xtc_self(), pos, 0, c->fd, c->wk->o.client_timeout_s, c->x };
+    if (xtc_pid_is_none(to) || xtc_send(to, &m, sizeof(m)) != XTC_OK) return TN_ERR_THREAD_CREATE;
+    for (;;) {
+        void *msg = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&msg, &sz, -1) != XTC_OK) continue;
+        int ours = sz == sizeof(ForwardMsg) && ((const unsigned char *)msg)[0] == MSG_FORWARDED;
+        TernaryError e = ours ? (TernaryError)((const ForwardMsg *)msg)->status : TN_OK;
+        xtc_free(msg);
+        if (ours) return e;
+    }
+}
+
+/* One frame and its answer. Returns 0 to keep the connection, -1 to close it. */
+static int serve_frame(Conn *c) {
+    const DistWorkerOpts *o = &c->wk->o;
+    const Config *cfg = o->cfg;
+    int64_t dl = conn_deadline(o->client_timeout_s);
+    RpcHeader h;
+    if (rpc_recv_by(c->fd, &h, c->x, (uint32_t)cfg->dim + 1, dl) != TN_OK) return -1;
+    dl = conn_deadline(o->client_timeout_s);
+    if (h.type == RPC_INFO) {
+        RpcInfo info = { cfg->n_layers, cfg->dim, cfg->vocab_size, o->start, o->end,
+                         o->mc && o->mc->is_ssm ? 1 : 0, 0, 0 };
+        return rpc_send_by(c->fd, RPC_INFO, 0, &info, sizeof(info) / 4, dl) == TN_OK ? 0 : -1;
+    }
+    if (h.type != RPC_FORWARD) return -1;   /* BYE or unknown */
+    if (h.count != (uint32_t)cfg->dim + 1 || h.arg < 0 || h.arg >= cfg->seq_len)
+        return rpc_send_by(c->fd, RPC_ERROR, TN_ERR_DIMENSION_MISMATCH, NULL, 0, dl) == TN_OK ? 0 : -1;
+    TernaryError e = forward(c, h.arg);   /* the device thread sent the reply frame */
+    if (e == TN_ERR_THREAD_CREATE) {           /* never ran: no reply was written */
+        fprintf(stderr, "[dist-worker] forward at position %d failed: %s\n", h.arg, tn_error_str(e));
+        (void)rpc_send_by(c->fd, RPC_ERROR, e, NULL, 0, dl);
+    }
+    return e == TN_OK ? 0 : -1;
+}
+
+/* Releases the connection, after a normal return or a contained fault. */
+static void conn_exited(void *arg) {
+    Conn *c = (Conn *)arg;
+    xtc_net_close(c->fd);
+    free(c->x);
+    atomic_store(&c->wk->serving, 0);
+    free(c);
+}
+
+static void conn_main(void *arg) {
+    Conn *c = (Conn *)arg;
+    if (xtc_proc_at_exit(conn_exited, c) != XTC_OK) {
+        conn_exited(c);
+        return;
+    }
+    (void)xtc_proc_recovery_track_fd(c->fd);
+    while (serve_frame(c) == 0) {}
+    (void)xtc_proc_recovery_untrack_fd(c->fd);
+}
+
+/* ── Listener ─────────────────────────────────────────────────────────── */
+
+/* A second coordinator while one is served: tell it and close. The frame is
+ * 16 bytes into a fresh socket's empty send buffer, so it never waits. */
+static void refuse(int fd) {
+    (void)rpc_send_by(fd, RPC_ERROR, TN_ERR_BUSY, NULL, 0, conn_deadline(1));
+    fprintf(stderr, "[dist-worker] refused a second coordinator (one at a time)\n");
+    xtc_net_close(fd);
+}
+
+static void accept_one(Worker *wk, int fd) {
+    if (atomic_exchange(&wk->serving, 1)) { refuse(fd); return; }
+    Conn *c = (Conn *)calloc(1, sizeof(*c));
+    float *x = (float *)malloc(((size_t)wk->o.cfg->dim + 1) * sizeof(float));
+    xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
+    po.name = "coordinator";
+    xtc_pid_t pid;
+    uint64_t ref;
+    if (c && x) {
+        c->wk = wk;
+        c->fd = fd;
+        c->x = x;
+        if (xtc_proc_spawn_monitor(xtc_app_loop(wk->app), conn_main, c, &po, &pid, &ref) == XTC_OK) return;
+    }
+    free(c);
+    free(x);
+    xtc_net_close(fd);
+    atomic_store(&wk->serving, 0);
+}
+
+/* Accepts coordinators until the shutdown message. A connection proc's DOWN
+ * (it is monitored) only wakes the loop here. */
+static void listener_main(void *arg) {
+    Worker *wk = (Worker *)arg;
+    for (;;) {
+        void *msg = NULL;
+        size_t sz = 0;
+        while (xtc_recv(&msg, &sz, 0) == XTC_OK) {
+            int stop = xtc_app_is_shutdown_msg(msg, sz);
+            xtc_free(msg);
+            if (stop) return;
+        }
+        int fd = -1;
+        int rc = xtc_net_accept(wk->listen_fd, &fd);
+        if (rc == XTC_E_AGAIN) {
+            uint32_t rev = 0;
+            (void)xtc_proc_wait_fd(wk->listen_fd, XTC_IO_READABLE, -1, &rev);
+            continue;
+        }
+        if (rc != XTC_OK) {   /* EMFILE and friends: back off */
+            (void)xtc_proc_sleep(10LL * 1000 * 1000);
+            continue;
+        }
+        xtc_tcp_opts_t co = XTC_TCP_OPTS_DEFAULT;   /* nodelay: one small frame each way per token */
+        co.reuseaddr = 0;
+        (void)xtc_net_apply_tcp_opts(fd, &co);
+        accept_one(wk, fd);
+    }
+}
+
+/* ── The app ──────────────────────────────────────────────────────────── */
+
+static int start_app(Worker *wk) {
+    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    xtc_sup_opts_t so = XTC_SUP_OPTS_DEFAULT;
+    ao.name = "davros-worker";
+    ao.no_tuning_check = 1;
+    so.max_restarts = 5;
+    so.period_ns = 60LL * 1000 * 1000 * 1000;
+    ao.sup = &so;
+    if (xtc_app_create(&ao, &wk->app) != XTC_OK) return -1;
+    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    kids[0].name = "compute";
+    kids[0].fn = compute_main;
+    kids[0].arg = wk;
+    kids[0].policy = XTC_RESTART_TRANSIENT;
+    kids[1].name = "listener";
+    kids[1].fn = listener_main;
+    kids[1].arg = wk;
+    kids[1].policy = XTC_RESTART_TRANSIENT;
+    if (xtc_app_start(wk->app, kids, 2) != XTC_OK ||
+        xtc_app_drain_on_signal(wk->app, WORKER_DRAIN_NS, WORKER_FORCE_NS, NULL) != XTC_OK)
+        return -1;
+    device_worker_set_loop(wk->device, xtc_app_loop(wk->app));
+    return 0;
+}
+
+TernaryError dist_worker_run(const DistWorkerOpts *o) {
+    Worker wk;
+    memset(&wk, 0, sizeof(wk));
+    wk.o = *o;
+    wk.sw_pinned = -1;
+    xtc_tcp_opts_t to = XTC_TCP_OPTS_DEFAULT;
+    int rc = xtc_net_listen(XTC_NET_INET, o->loopback_only ? "127.0.0.1" : "0.0.0.0", o->port,
+                            &to, &wk.listen_fd);
+    if (rc != XTC_OK) {
+        fprintf(stderr, "[dist-worker] cannot listen on port %d: %s\n", o->port, xtc_strerror(rc));
+        return TN_ERR_SOCKET_BIND;
+    }
+    wk.device = device_worker_start("rpc0");
+    TernaryError e = TN_OK;
+    if (!wk.device || start_app(&wk) != 0) {
+        fprintf(stderr, "[dist-worker] could not start the worker's runtime\n");
+        e = TN_ERR_THREAD_CREATE;
+    } else {
+        printf("[dist-worker] serving layers %d-%d on %s:%d\n", o->start, o->end,
+               o->loopback_only ? "127.0.0.1" : "0.0.0.0", o->port);
+        fflush(stdout);
+        (void)xtc_app_run(wk.app);   /* until SIGINT/SIGTERM drains it */
+    }
+    /* Shutdown order as in api_server_stop: no completion fiber may reach
+     * a freed loop, and no offload may outlive its fiber (report 17). */
+    xtc_blocking_shutdown();
+    device_worker_set_loop(wk.device, NULL);
+    if (wk.app) xtc_app_destroy(wk.app);
+    device_worker_stop_join(wk.device);
+    xtc_net_close(wk.listen_fd);
+    return e;
+}

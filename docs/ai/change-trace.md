@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-14 — `--rpc-worker` on libxtc
+- `src/distributed/dist_worker.c` (new; `dist_worker_serve` removed from dist_plan.c): an app
+  with a TRANSIENT `compute` child (owns the RunState; one FORWARD at a time through a
+  `device_worker` "rpc0") and a TRANSIENT `listener` (xtc_net_accept, `xtc_proc_wait_fd`,
+  spawn_monitor of a "coordinator" proc per connection; `serving` flag, a second one gets
+  ERROR `TN_ERR_BUSY`, new). Frames are read with `rpc_recv_by` / written with
+  `rpc_send_by` (new, `conn_io` deadlines; `--client-timeout`). The device thread writes the
+  FORWARD reply frame itself (poll(2) path of conn_io); the compute proc then tells the
+  connection proc, which reads the next frame. `xtc_app_drain_on_signal` for SIGINT/SIGTERM.
+  `rpc_listen`/`rpc_accept` removed (xtc_net). `dist_plan_connect` reports a worker's ERROR
+  reply to INFO ("refused the connection: Busy serving another client").
+- Why the device thread writes the reply: with the reply routed back through the loop
+  (DeviceDone -> compute proc -> connection proc -> write), a FORWARD round trip with a 2 ms
+  coordinator gap took 1.63-1.67 ms p50 vs 1.42-1.45 ms on the old blocking worker (135M,
+  layers 15-30, EC2, `/scratch/davros/rpc_rtt.py`); running the layers inline on the
+  compute fiber gave 1.37-1.44 ms. A device-thread spin before parking did not help. With
+  the write on the device thread: 1.52-1.71 vs 1.43-1.69 (master), back to back 0.94-0.97 vs
+  1.02 ms. Interleaved decode A/B, coordinator = master binary, 12 runs each: 135M 221.7 vs
+  223.9 tok/s (within run-to-run spread 211-231), 1.7B 28.23 vs 28.03.
+- `tests/e2e_remote_layers.sh` 10 checks (new: a second run on the same worker; a second
+  coordinator refused while one generates; SIGTERM exits 0; a silent connection dropped
+  after `--client-timeout 1` and the next served). Master's worker fails the three new
+  behaviours (second coordinator waits and succeeds, SIGTERM rc 143, after a silent
+  connection the next coordinator hangs: rc 124). `test_tensor_rpc` 41/41 (adds a receive
+  that gives up at its deadline); TSan clean.
+
 ### 2026-11-14 — CLI update check on the "update" xtc_svr
 - `src/update/update_cli.c` (new): `update_cli_start` reads the cache (`update_svr_init`),
   starts a thread that creates a one-loop app with the `svr_child_main` keeper of the same

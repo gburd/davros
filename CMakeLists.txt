@@ -399,6 +399,7 @@ set(RAG_SOURCES
 set(DISTRIBUTED_SOURCES
     src/distributed/tensor_rpc.c
     src/distributed/dist_plan.c
+    src/distributed/dist_worker.c
 )
 
 set(EVAL_SOURCES
