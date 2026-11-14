@@ -53,6 +53,11 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
 int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const int *slot,
                            const unsigned char *want, int n, int *fence_fd);
 int vk_model_forward_end(VkModel *m, float *logits);
+/* end without the copy (2026-11-15): the step's logits rows in place, in the
+ * host-visible readback buffer, or NULL when it had none (or on error). The
+ * rows stay valid, and may be written (sampling masks them), until the next
+ * vk_model_forward_begin. */
+float *vk_model_forward_end_view(VkModel *m);
 
 /* Bytes of device memory the model holds (weights + KV + scratch). */
 size_t vk_model_device_bytes(const VkModel *m);

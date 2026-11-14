@@ -13,6 +13,9 @@
  * Q8_0 decode on 8-bit activations (matvec_q8, forced on with
  * DAVROS_VK_IDOT=1 so llvmpipe runs it too) and bounds how far its next-token
  * distributions move from the CPU's f32-activation ones (KL divergence).
+ * Part 3 also checks the command-buffer cache (2026-11-15): decode steps
+ * after the first replay a stored recording, and a replayed step gives the
+ * bits of a freshly recorded one.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -145,6 +148,38 @@ int main(void) {
         if (gt != ct) { same = 0; printf("  diverged at position %d: gpu %d cpu %d\n", p, gt, ct); break; }
     }
     TEST_ASSERT(same, "greedy decode: same 16 tokens on the GPU and the CPU");
+    {
+        /* The decode steps above replayed one stored recording. Step slot 0
+         * at position 23 again, replayed, then the same step with the cache
+         * off, which records it afresh: the logits must be identical (KV
+         * position 23 is rewritten with the same values both times). A new
+         * shape in between (2 rows) records; the 1-row step replays again. */
+        unsigned long long rep, rec;
+        vk_cmd_cache_stats(vk, &rep, &rec);
+        printf("  command-buffer cache: %llu replays, %llu recordings\n", rep, rec);
+        TEST_ASSERT(rep >= 10, "decode steps replay a stored recording");
+        int p = 23, slot = 0, tk = seq[23];
+        unsigned char want = 1;
+        float *a = (float *)malloc((size_t)V * sizeof(float)), *b = (float *)malloc((size_t)V * sizeof(float));
+        TEST_ASSERT(vk_model_forward(gm, &tk, &p, &slot, &want, 1, a) == 0, "replayed step");
+        unsigned long long rec0 = 0;
+        vk_cmd_cache_stats(vk, &rep, &rec0);
+        int tk2[2] = { tk, tk }, p2[2] = { 23, 23 }, s2[2] = { 0, 0 };
+        unsigned char w2[2] = { 1, 1 };
+        TEST_ASSERT(vk_model_forward(gm, tk2, p2, s2, w2, 2, gl) == 0, "two-row step");
+        vk_cmd_cache_stats(vk, &rep, &rec);
+        TEST_ASSERT(rec == rec0 + 1, "a new shape records once");
+        unsigned long long rep0 = rep;
+        TEST_ASSERT(vk_model_forward(gm, &tk, &p, &slot, &want, 1, b) == 0, "1-row step again");
+        vk_cmd_cache_stats(vk, &rep, &rec);
+        TEST_ASSERT(rep == rep0 + 1, "the 1-row shape replays after another shape");
+        TEST_ASSERT(memcmp(a, b, (size_t)V * sizeof(float)) == 0, "replay after another shape: same logits");
+        vk_cmd_cache_set(vk, 0);
+        TEST_ASSERT(vk_model_forward(gm, &tk, &p, &slot, &want, 1, b) == 0, "freshly recorded step");
+        vk_cmd_cache_set(vk, 1);
+        TEST_ASSERT(memcmp(a, b, (size_t)V * sizeof(float)) == 0, "replayed and recorded steps: same logits");
+        free(a); free(b);
+    }
 
     /* 4. 24 rows in one step (the tiled matmul, more than 16 rows) with
      * logits on every row: slot 1 replays the 24 tokens; the last row equals

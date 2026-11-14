@@ -4,6 +4,35 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-15 — GPU gap between steps: command-buffer replay, logits in place, argmax
+- Measured first (floki RTX 3070 Ti, SmolLM2-1.7B Q8_0, `/scratch/davros/ftrace.sh`, timers
+  around each phase of the device job): c1 gap 0.98 ms = collect 162 us (logits memcpy 46,
+  consume 116) + record 356 + submit/export 65 + engine hops ~30; c8 gap 1.75 ms = collect
+  1020 us (memcpy 271, consume 751: ~45 us per row, nearly all `sample_argmax`) + record 343
+  + submit 69. 409 dispatches and 339 barriers per step.
+- `vk.c`: `vk_begin_cached(key)`: 16 reusable command buffers, LRU, replayed when the key
+  was recorded before (`cur`, `cur_replay`; the busy timestamps are recorded inside, so
+  /metrics still sees every step). Not with `DAVROS_VK_PROFILE` (per-dispatch names) or
+  `DAVROS_VK_CMD_CACHE=0`; `vk_cmd_cache_set`, `vk_cmd_cache_stats`.
+- `vk_model.c`: the recording moved into `record_step`; `step_key` = (model generation, rows,
+  attention kind) when every row wants logits and no split-K (whose chunk length is a push constant that
+  follows the context). Everything else per step (embeddings, positions, slots) is in the
+  meta buffer the shaders read, so a replay is exact: `test_vk_model` part 3 checks that a
+  replayed and a freshly recorded step give the same logits bits (caught a planted push
+  constant that changed per step).
+- `vk_model_forward_end_view`: the batch core samples from the readback buffer (host-cached)
+  in place; `bc->logits` stays for the CPU path.
+- `sample_argmax`: 16 independent lanes (47 -> 23 us for 49k logits on floki, -march=native
+  and x86-64-v2 alike), the scalar result bit for bit: `test_sampling`
+  `test_argmax_matches_scalar` (ties, NaN at 0 and elsewhere, 10 lengths x 40 trials).
+- After: c1 gap 0.47-0.57 ms, c8 0.75-0.80 ms; GPU busy 89-91% -> 94-95%. Interleaved,
+  3 rounds, out tok/s (`ftrace2.sh`): c1 109.1/112.4/119.9 -> 114.7/120.3/125.1, c8
+  463.5/465.9/523.6 -> 487.1/496.9/575.3. The laptop's GPU clock and thermals (78-86 C,
+  210-1605 MHz) swing results by more than the change between rounds; the gap and busy
+  figures come from GPU timestamps and do not.
+- Left: the collect at c8 is still ~480 us (8 x 36 us sampling + engine work); record is
+  ~120 us at c8 for the shapes not yet cached (one recording per row count).
+
 ### 2026-11-15 — The remaining `transformer_forward` callers check for a failed remote range
 - `dist_plan_failed()` (new, dist_plan.h) replaces `dist_plan_active() && ...->failed`.
   Checked after every `transformer_forward` in `inject_text_into_kv` (returns -1),

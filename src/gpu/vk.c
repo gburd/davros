@@ -13,6 +13,7 @@
 #include <time.h>
 
 #define VK_PROF_MAX 4096
+#define VK_CMD_CACHE 16
 
 static double now_ns(void) {
     struct timespec ts;
@@ -27,7 +28,22 @@ struct VkCtx {
     VkQueue          queue;
     uint32_t         qfam;
     VkCommandPool    pool;
-    VkCommandBuffer  cmd;
+    VkCommandBuffer  cmd;           /* one-time recordings (vk_begin) */
+    /* Recorded command buffers kept for replay (vk_begin_cached,
+     * 2026-11-15): a step's 400 dispatches cost ~350 us to record on the
+     * host, and the same shape (rows, logits rows) recurs every decode step. */
+    struct {
+        VkCommandBuffer cmd;
+        uint64_t        key;        /* the caller's id; 0 = empty */
+        uint64_t        used;       /* LRU clock */
+    } cache[VK_CMD_CACHE];
+    uint64_t         cache_clock;
+    uint64_t         pending_key;   /* key of the entry being recorded */
+    VkCommandBuffer  cur;           /* the buffer being recorded or replayed */
+    int              cur_entry;     /* cache entry being recorded, -1 = none */
+    int              cur_replay;    /* cur is a finished recording: submit as is */
+    int              cache_off;     /* DAVROS_VK_CMD_CACHE=0 */
+    atomic_ullong    cmd_replays, cmd_records;
     VkFence          fence;
     /* VK_KHR_external_fence_fd with SYNC_FD export: vk_submit_async hands
      * the step's completion out as a pollable sync_file fd (libxtc parks a
@@ -54,7 +70,7 @@ struct VkCtx {
     VkQueryPool      busy_qp;
     int              busy_open;     /* the command buffer being recorded has the start stamp */
     int              busy_pending;  /* a submitted step's stamps are not read yet */
-    _Atomic unsigned long long gpu_busy_ns, gpu_steps;
+    atomic_ullong    gpu_busy_ns, gpu_steps;
     /* The GPU's idle gap between chained steps: a step submitted in the
      * same device job that collected the previous one (the fence path)
      * follows it directly, so the time from the previous step's end stamp
@@ -326,6 +342,11 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, c->pool,
                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
     vkAllocateCommandBuffers(c->dev, &cai, &c->cmd);
+    c->cur = c->cmd;
+    c->cur_entry = -1;
+    const char *cc = getenv("DAVROS_VK_CMD_CACHE");
+    c->cache_off = cc && cc[0] == '0';
+    for (int i = 0; i < VK_CMD_CACHE; i++) vkAllocateCommandBuffers(c->dev, &cai, &c->cache[i].cmd);
     VkExportFenceCreateInfo efi = { VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO, NULL,
                                     VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, c->fence_fd_ok ? &efi : NULL, 0 };
@@ -419,46 +440,100 @@ uint64_t vk_buf_addr(const VkBuf *b) { return b ? b->addr : 0; }
 size_t vk_buf_size(const VkBuf *b) { return b ? b->size : 0; }
 void *vk_buf_map(VkBuf *b) { return b ? b->map : NULL; }
 
-int vk_begin(VkCtx *c) {
-    vkResetCommandBuffer(c->cmd, 0);
-    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
-                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
-    if (vkBeginCommandBuffer(c->cmd, &bi) != VK_SUCCESS) return -1;
-    if (c->qp) { vkCmdResetQueryPool(c->cmd, c->qp, 0, 2 * VK_PROF_MAX); c->nq = 0; }
+/* Starts recording into cmd (flags: one-time or reusable). */
+static int begin_into(VkCtx *c, VkCommandBuffer cmd, VkCommandBufferUsageFlags flags) {
+    vkResetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, flags, NULL };
+    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return -1;
+    c->cur = cmd;
+    c->cur_replay = 0;
+    if (c->qp) { vkCmdResetQueryPool(cmd, c->qp, 0, 2 * VK_PROF_MAX); c->nq = 0; }
+    if (c->busy_qp) {
+        vkCmdResetQueryPool(cmd, c->busy_qp, 0, 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->busy_qp, 0);
+    }
+    return 0;
+}
+
+/* Host bookkeeping every submitted buffer needs, recorded or replayed. */
+static void begin_step(VkCtx *c) {
     c->rec_chained = c->collected;
     c->collected = 0;
-    if (c->busy_qp) {
-        vkCmdResetQueryPool(c->cmd, c->busy_qp, 0, 2);
-        vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->busy_qp, 0);
-        c->busy_open = 1;
-    }
+    c->busy_open = c->busy_qp != VK_NULL_HANDLE;
     c->prof_host_ns -= now_ns();
+}
+
+int vk_begin(VkCtx *c) {
+    c->cur_entry = -1;
+    if (begin_into(c, c->cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0) return -1;
+    begin_step(c);
     return 0;
+}
+
+int vk_begin_cached(VkCtx *c, uint64_t key) {
+    /* Per-dispatch profiling names each timestamp pair at record time:
+     * replays would mislabel them, so it records every time. */
+    if (key == 0 || c->qp || c->cache_off) return vk_begin(c) == 0 ? 0 : -1;
+    int victim = 0;
+    for (int i = 0; i < VK_CMD_CACHE; i++) {
+        if (c->cache[i].key == key) {
+            c->cache[i].used = ++c->cache_clock;
+            c->cur = c->cache[i].cmd;
+            c->cur_replay = 1;
+            c->cur_entry = -1;
+            begin_step(c);
+            atomic_fetch_add(&c->cmd_replays, 1);
+            return 1;
+        }
+        if (c->cache[i].used < c->cache[victim].used) victim = i;
+    }
+    c->cache[victim].key = 0;   /* valid again once its recording ends (submit) */
+    c->cache[victim].used = ++c->cache_clock;
+    if (begin_into(c, c->cache[victim].cmd, 0) != 0) return -1;
+    c->cur_entry = victim;
+    c->pending_key = key;
+    begin_step(c);
+    atomic_fetch_add(&c->cmd_records, 1);
+    return 0;
+}
+
+void vk_cmd_cache_stats(const VkCtx *c, unsigned long long *replays, unsigned long long *records) {
+    *replays = c ? atomic_load(&((VkCtx *)c)->cmd_replays) : 0;
+    *records = c ? atomic_load(&((VkCtx *)c)->cmd_records) : 0;
+}
+
+void vk_cmd_cache_set(VkCtx *c, int on) {
+    if (c) c->cache_off = !on;
 }
 
 void vk_barrier(VkCtx *c) {
     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT };
-    vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vkCmdPipelineBarrier(c->cur, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
 }
 
 void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_off, size_t bytes) {
     VkBufferCopy rg = { src_off, dst_off, bytes };
-    vkCmdCopyBuffer(c->cmd, src->buf, dst->buf, 1, &rg);
+    vkCmdCopyBuffer(c->cur, src->buf, dst->buf, 1, &rg);
 }
 
 static int submit(VkCtx *c) {
     if (c->busy_open) {
-        vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->busy_qp, 1);
+        if (!c->cur_replay) vkCmdWriteTimestamp(c->cur, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->busy_qp, 1);
         c->busy_open = 0;
         c->busy_pending = 1;
         c->pend_chained = c->rec_chained;
     }
-    if (vkEndCommandBuffer(c->cmd) != VK_SUCCESS) return -1;
-    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &c->cmd, 0, NULL };
+    if (!c->cur_replay) {
+        if (vkEndCommandBuffer(c->cur) != VK_SUCCESS) return -1;
+        /* A finished recording for vk_begin_cached: replayable from now on. */
+        if (c->cur_entry >= 0) c->cache[c->cur_entry].key = c->pending_key;
+        c->cur_entry = -1;
+    }
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &c->cur, 0, NULL };
     vkResetFences(c->dev, 1, &c->fence);
     return vkQueueSubmit(c->queue, 1, &si, c->fence) == VK_SUCCESS ? 0 : -1;
 }
@@ -598,13 +673,13 @@ void vk_pipe_free(VkCtx *c, VkPipe *p) {
 
 void vk_dispatch(VkCtx *c, const VkPipe *p, const void *push, uint32_t gx, uint32_t gy, uint32_t gz) {
     int q = c->qp && c->nq < VK_PROF_MAX;
-    if (q) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->qp, 2 * c->nq);
-    vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+    if (q) vkCmdWriteTimestamp(c->cur, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->qp, 2 * c->nq);
+    vkCmdBindPipeline(c->cur, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
     if (p->push_bytes && push)
-        vkCmdPushConstants(c->cmd, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p->push_bytes, push);
-    vkCmdDispatch(c->cmd, gx, gy, gz);
+        vkCmdPushConstants(c->cur, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p->push_bytes, push);
+    vkCmdDispatch(c->cur, gx, gy, gz);
     if (q) {
-        vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->qp, 2 * c->nq + 1);
+        vkCmdWriteTimestamp(c->cur, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->qp, 2 * c->nq + 1);
         c->qpipe[c->nq++] = (struct VkPipe *)p;
     }
 }
@@ -671,6 +746,11 @@ int vk_download(VkCtx *c, const VkBuf *s, size_t o, void *d, size_t n) { (void)c
 VkPipe *vk_pipe_new(VkCtx *c, const uint32_t *s, size_t n, uint32_t pb, const uint32_t *sp, uint32_t ns) { (void)c; (void)s; (void)n; (void)pb; (void)sp; (void)ns; return NULL; }
 void vk_pipe_free(VkCtx *c, VkPipe *p) { (void)c; (void)p; }
 int vk_begin(VkCtx *c) { (void)c; return -1; }
+int vk_begin_cached(VkCtx *c, uint64_t key) { (void)c; (void)key; return -1; }
+void vk_cmd_cache_stats(const VkCtx *c, unsigned long long *replays, unsigned long long *records) {
+    (void)c; *replays = 0; *records = 0;
+}
+void vk_cmd_cache_set(VkCtx *c, int on) { (void)c; (void)on; }
 void vk_dispatch(VkCtx *c, const VkPipe *p, const void *push, uint32_t gx, uint32_t gy, uint32_t gz) { (void)c; (void)p; (void)push; (void)gx; (void)gy; (void)gz; }
 void vk_barrier(VkCtx *c) { (void)c; }
 void vk_copy(VkCtx *c, const VkBuf *s, size_t so, VkBuf *d, size_t dof, size_t n) { (void)c; (void)s; (void)so; (void)d; (void)dof; (void)n; }

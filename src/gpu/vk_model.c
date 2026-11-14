@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #define LOCAL 256
@@ -76,6 +77,7 @@ struct VkModel {
     int pending_nw;                       /* logits rows of the submitted step */
     int pending_fd;                       /* the step's completion went out as an fd */
     uint32_t rpw;                         /* weight rows per matvec workgroup */
+    uint32_t gen;                         /* this model's number: part of its command-cache keys */
     size_t device_bytes;
 };
 
@@ -220,6 +222,10 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = cfg->dim / cfg->n_heads; m->kv_dim = m->hd * m->nk; m->vocab = cfg->vocab_size;
     m->n_layers = cfg->n_layers;
+    /* Recordings name this model's buffers: a key from another model (or a
+     * freed one at the same address) must never match. */
+    static atomic_uint gens;
+    m->gen = atomic_fetch_add(&gens, 1) + 1;
     m->L = (Layer *)calloc((size_t)m->n_layers, sizeof(Layer));
     if (!m->L) FAIL("out of memory");
 
@@ -410,45 +416,18 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
     return vk_model_forward_end(m, logits);
 }
 
-int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const int *slot,
-                           const unsigned char *want, int n, int *fence_fd) {
-    *fence_fd = -1;
-    if (!m || n <= 0 || n > m->max_rows) return -1;
-    m->pending_nw = 0;
+/* Records one step: the layers for n rows, then the final norm and the
+ * classifier for the rows that want logits (gathered to the front of xb),
+ * copied to logits_host. Returns the number of logits rows. Everything it
+ * records besides buffer contents is a function of (n, want, split, chunk,
+ * attn_kind): step_key names that set for the command-buffer cache. */
+static int record_step(VkModel *m, int n, const unsigned char *want, int split, int chunk,
+                       uint64_t pos_addr, uint64_t slot_addr) {
     const Config *cfg = m->cfg;
     int dim = m->dim, kvd = m->kv_dim, hid = m->hidden;
-    /* Host side: embeddings, positions, slots into the mapped meta buffer. */
-    char *meta = (char *)vk_buf_map(m->meta);
-    float *xh = (float *)meta;
-    int *posb = (int *)(meta + (size_t)m->max_rows * dim * 4);
-    int *slotb = posb + m->max_rows;
-    for (int r = 0; r < n; r++) {
-        int t = tokens[r];
-        if (t < 0 || t >= m->vocab) memset(xh + (size_t)r * dim, 0, (size_t)dim * 4);
-        else embed_token(xh + (size_t)r * dim, t, m->w->embd_f32, m->w->token_embedding_table, dim);
-        posb[r] = pos[r];
-        slotb[r] = slot[r];
-    }
-    uint64_t pos_addr = vk_buf_addr(m->meta) + (uint64_t)m->max_rows * dim * 4;
-    uint64_t slot_addr = pos_addr + (uint64_t)m->max_rows * 4;
-
-    if (vk_begin(m->vk) != 0) return -1;
+    float scale = 1.0f / sqrtf((float)m->hd);
     vk_copy(m->vk, m->meta, 0, m->x, 0, (size_t)n * dim * 4);
     vk_barrier(m->vk);
-    float scale = 1.0f / sqrtf((float)m->hd);
-    /* GQA split-K: enough (row, KV head, chunk) workgroups to cover the GPU
-     * (about 4 x 32 = 128 workgroups), chunks of at least 128 positions
-     * (one tile), at most ATTN_MAX_SPLIT. Sized by the longest row. */
-    int split = 0, chunk = 0;
-    if (m->attn_kind == VK_ATTN_GQA) {
-        int max_ctx = 0;
-        for (int r = 0; r < n; r++) if (pos[r] + 1 > max_ctx) max_ctx = pos[r] + 1;
-        int want = m->attn_split >= 0 ? m->attn_split : (128 + n * m->nk - 1) / (n * m->nk);
-        int by_len = (max_ctx + 127) / 128;
-        split = want < by_len ? want : by_len;
-        if (split > ATTN_MAX_SPLIT) split = ATTN_MAX_SPLIT;
-        if (split > 1) chunk = (max_ctx + split - 1) / split;
-    }
     for (int l = 0; l < m->n_layers; l++) {
         Layer *y = &m->L[l];
         PRms pr = { vk_buf_addr(m->x), vk_buf_addr(y->rms_att), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
@@ -521,10 +500,76 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
         vk_barrier(m->vk);
         vk_copy(m->vk, m->logits, 0, m->logits_host, 0, (size_t)nw * m->vocab * 4);
     }
+    return nw;
+}
+
+/* The command-buffer cache key of a step (vk_begin_cached): the model,
+ * rows, attention kind and split. 0 (record, do not keep) unless every row
+ * wants logits, since the logits gather depends on the want pattern, and
+ * with split-K attention, whose chunk length follows the context (push
+ * constant) and so changes every step. */
+static uint64_t step_key(const VkModel *m, int n, const unsigned char *want, int split, int chunk) {
+    if (n <= 0 || n > 0xffff || split > 1 || chunk != 0) return 0;
+    for (int r = 0; want && r < n; r++)
+        if (!want[r]) return 0;
+    return (1ull << 63) | ((uint64_t)(m->attn_kind == VK_ATTN_GQA) << 62) |
+           ((uint64_t)(m->gen & 0xffffffu) << 24) | ((uint64_t)split << 16) | (uint64_t)n;
+}
+
+int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const int *slot,
+                           const unsigned char *want, int n, int *fence_fd) {
+    *fence_fd = -1;
+    if (!m || n <= 0 || n > m->max_rows) return -1;
+    m->pending_nw = 0;
+    int dim = m->dim;
+    /* Host side: embeddings, positions, slots into the mapped meta buffer. */
+    char *meta = (char *)vk_buf_map(m->meta);
+    float *xh = (float *)meta;
+    int *posb = (int *)(meta + (size_t)m->max_rows * dim * 4);
+    int *slotb = posb + m->max_rows;
+    for (int r = 0; r < n; r++) {
+        int t = tokens[r];
+        if (t < 0 || t >= m->vocab) memset(xh + (size_t)r * dim, 0, (size_t)dim * 4);
+        else embed_token(xh + (size_t)r * dim, t, m->w->embd_f32, m->w->token_embedding_table, dim);
+        posb[r] = pos[r];
+        slotb[r] = slot[r];
+    }
+    uint64_t pos_addr = vk_buf_addr(m->meta) + (uint64_t)m->max_rows * dim * 4;
+    uint64_t slot_addr = pos_addr + (uint64_t)m->max_rows * 4;
+
+    /* GQA split-K: enough (row, KV head, chunk) workgroups to cover the GPU
+     * (about 4 x 32 = 128 workgroups), chunks of at least 128 positions
+     * (one tile), at most ATTN_MAX_SPLIT. Sized by the longest row. */
+    int split = 0, chunk = 0;
+    if (m->attn_kind == VK_ATTN_GQA) {
+        int max_ctx = 0;
+        for (int r = 0; r < n; r++) if (pos[r] + 1 > max_ctx) max_ctx = pos[r] + 1;
+        int want = m->attn_split >= 0 ? m->attn_split : (128 + n * m->nk - 1) / (n * m->nk);
+        int by_len = (max_ctx + 127) / 128;
+        split = want < by_len ? want : by_len;
+        if (split > ATTN_MAX_SPLIT) split = ATTN_MAX_SPLIT;
+        if (split > 1) chunk = (max_ctx + split - 1) / split;
+    }
+    /* Steps where every row wants logits (decode) recur with the same
+     * recording: replay it instead of recording 400 dispatches again. */
+    uint64_t key = step_key(m, n, want, split, chunk);
+    int rep = vk_begin_cached(m->vk, key);
+    if (rep < 0) return -1;
+    int nw = n;
+    if (rep == 0) nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr);
     if (vk_submit_async(m->vk, fence_fd) != 0) return -1;
     m->pending_nw = nw;
     m->pending_fd = *fence_fd >= 0;
     return 0;
+}
+
+float *vk_model_forward_end_view(VkModel *m) {
+    if (!m) return NULL;
+    if (m->pending_fd) vk_submit_collect(m->vk);
+    m->pending_fd = 0;
+    float *l = m->pending_nw > 0 ? (float *)vk_buf_map(m->logits_host) : NULL;
+    m->pending_nw = 0;
+    return l;
 }
 
 int vk_model_forward_end(VkModel *m, float *logits) {
@@ -560,6 +605,7 @@ int vk_model_forward_begin(VkModel *m, const int *t, const int *p, const int *s,
     return -1;
 }
 int vk_model_forward_end(VkModel *m, float *l) { (void)m; (void)l; return -1; }
+float *vk_model_forward_end_view(VkModel *m) { (void)m; return NULL; }
 size_t vk_model_device_bytes(const VkModel *m) { (void)m; return 0; }
 VkCtx *vk_model_ctx(const VkModel *m) { (void)m; return NULL; }
 int vk_model_set_attention(VkModel *m, int kind) { (void)m; (void)kind; return -1; }

@@ -221,15 +221,17 @@ static void admit(BatchCore *bc) {
 }
 
 /* One batched forward pass over every active job. */
-/* Hands each row's logits to its session (or ends the session on err). */
-static void consume(BatchCore *bc, int n_order, TernaryError err, float *single) {
+/* Hands each row's logits to its session (or ends the session on err).
+ * single: one row's logits; else rows: the packed wanted rows (bc->logits,
+ * or the GPU's readback buffer in place). */
+static void consume(BatchCore *bc, int n_order, TernaryError err, float *single, float *rows) {
     int *order = bc->order, *count = bc->count;
     int r = 0, out = 0;
     for (int o = 0; o < n_order; o++) {
         GenSession *g = &bc->slots[order[o]].job->g;
         for (int k = 0; k < count[order[o]]; k++, r++) {
             float *lg = !bc->row_want[r] ? NULL
-                      : single ? single : bc->logits + (size_t)(out++) * bc->cfg->vocab_size;
+                      : single ? single : rows + (size_t)(out++) * bc->cfg->vocab_size;
             if (err != TN_OK) { g->finish = GEN_FINISH_ERROR; g->done = 1; }
             else if (!g->done) gen_session_consume(g, lg);
         }
@@ -282,7 +284,7 @@ static int step_submit(BatchCore *bc, int *fence_fd) {
     if (vk_model_forward_begin(bc->opt.gpu, bc->row_tok, bc->row_pos, bc->row_slot, bc->row_want,
                                bc->last_rows, fence_fd) != 0) {
         fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(TN_ERR_UNSUPPORTED));
-        consume(bc, n_order, TN_ERR_UNSUPPORTED, NULL);
+        consume(bc, n_order, TN_ERR_UNSUPPORTED, NULL, bc->logits);
         return -1;
     }
     bc->pending = 1;
@@ -290,13 +292,16 @@ static int step_submit(BatchCore *bc, int *fence_fd) {
     return 1;
 }
 
+/* The sessions sample straight from the GPU's readback buffer (host-cached
+ * memory): copying 8 rows of a 49k vocabulary out first cost ~140 us a
+ * step on floki's laptop, more than the sampling. The buffer is not
+ * touched again until the next step's begin, after every row is consumed. */
 static void step_finish(BatchCore *bc) {
-    TernaryError err = vk_model_forward_end(bc->opt.gpu, bc->logits) == 0 ? TN_OK : TN_ERR_UNSUPPORTED;
-    if (err != TN_OK) fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(err));
+    float *rows = vk_model_forward_end_view(bc->opt.gpu);
     int n_order = bc->pending_order;
     bc->pending = 0;
     bc->pending_order = 0;
-    consume(bc, n_order, err, NULL);
+    consume(bc, n_order, TN_OK, NULL, rows);
 }
 
 static void step(BatchCore *bc) {
@@ -332,7 +337,7 @@ static void step(BatchCore *bc) {
                                            bc->tp, bc->logits);
     if (err != TN_OK)
         fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(err));
-    consume(bc, n_order, err, single);
+    consume(bc, n_order, err, single, bc->logits);
 }
 
 static void finish_done(BatchCore *bc) {

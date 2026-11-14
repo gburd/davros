@@ -92,6 +92,34 @@ static void test_argmax_last_element(void) {
   TEST_ASSERT_EQ(result, 3, "argmax finds last element");
 }
 
+/* The lane-parallel scan (2026-11-15) returns what the scalar loop did:
+ * the first maximum on ties, NaN never chosen past index 0, on lengths
+ * around and past the 16 lanes, with the maximum in every lane position. */
+static int argmax_ref(const float *l, int n) {
+  int b = 0;
+  for (int i = 1; i < n; i++) if (l[i] > l[b]) b = i;
+  return b;
+}
+
+static void test_argmax_matches_scalar(void) {
+  static float l[49157];
+  unsigned s = 7;
+  int bad = 0;
+  const int lens[] = { 31, 32, 33, 47, 48, 64, 100, 1000, 49152, 49157 };
+  for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+    int n = lens[li];
+    for (int trial = 0; trial < 40; trial++) {
+      for (int i = 0; i < n; i++) { s = s * 1103515245u + 12345u; l[i] = (float)((s >> 9) % 64) - 32.0f; }
+      if (trial % 4 == 1) l[(s >> 3) % n] = 1000.0f;                 /* one max, anywhere */
+      if (trial % 4 == 2) { l[n / 3] = 999.0f; l[n - 1] = 999.0f; }  /* ties: first wins */
+      if (trial % 4 == 3) { l[0] = 0.0f / 0.0f; }                    /* NaN at 0 */
+      if (trial % 5 == 0) l[(s >> 5) % n] = 0.0f / 0.0f;            /* NaN elsewhere */
+      if (sample_argmax(l, n) != argmax_ref(l, n)) bad++;
+    }
+  }
+  TEST_ASSERT_EQ(bad, 0, "lane-parallel argmax == scalar loop (ties, NaN, all lengths)");
+}
+
 static void test_argmax_negative(void) {
   float logits[] = {-5.0f, -1.0f, -3.0f, -2.0f};
   int result = sample_argmax(logits, 4);
@@ -315,6 +343,7 @@ int main(void) {
   RUN_TEST(test_argmax_basic);
   RUN_TEST(test_argmax_first_element);
   RUN_TEST(test_argmax_last_element);
+  RUN_TEST(test_argmax_matches_scalar);
   RUN_TEST(test_argmax_negative);
   RUN_TEST(test_argmax_single);
 

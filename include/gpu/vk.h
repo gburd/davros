@@ -72,6 +72,21 @@ void    vk_pipe_free(VkCtx *c, VkPipe *p);
 /* Command recording on the context's one command buffer. begin -> dispatch /
  * barrier ... -> submit_wait. Not thread-safe; one recorder at a time. */
 int  vk_begin(VkCtx *c);
+/* Like vk_begin, for a recording that recurs (2026-11-15): key (non-zero)
+ * names everything the recording depends on besides buffer contents. On a
+ * key seen before, returns 1: the stored recording is the one to submit,
+ * and the caller records nothing (no dispatch, barrier or copy) before
+ * vk_submit_*. Otherwise returns 0 and the caller records as after
+ * vk_begin; the submit keeps the recording under key (the 16 most recent
+ * keys are kept). -1 on failure. key 0, DAVROS_VK_PROFILE=1 and
+ * DAVROS_VK_CMD_CACHE=0 always record. NB: a recording replays the push
+ * constants and dispatch sizes it was made with: anything that varies per
+ * step must be in key or in a buffer the shaders read. */
+int  vk_begin_cached(VkCtx *c, uint64_t key);
+/* Replayed and recorded vk_begin_cached steps since vk_open. */
+void vk_cmd_cache_stats(const VkCtx *c, unsigned long long *replays, unsigned long long *records);
+/* on 0: vk_begin_cached records every time (as DAVROS_VK_CMD_CACHE=0). */
+void vk_cmd_cache_set(VkCtx *c, int on);
 void vk_dispatch(VkCtx *c, const VkPipe *p, const void *push, uint32_t gx, uint32_t gy, uint32_t gz);
 void vk_barrier(VkCtx *c);                  /* compute writes -> compute reads */
 void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_off, size_t bytes);

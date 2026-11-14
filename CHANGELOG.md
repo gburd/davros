@@ -17,6 +17,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- With `--device vulkan` the GPU waits about half as long between decode steps: each step's 400 GPU commands are recorded once per batch shape and then replayed, instead of being recorded again on every step (`DAVROS_VK_CMD_CACHE=0` turns that off), the sampler reads the logits where the GPU left them instead of copying them out first, and greedy sampling scans the vocabulary about twice as fast. On an RTX 3070 Ti laptop GPU serving SmolLM2-1.7B Q8_0, the gap went from 0.95 to 0.5 ms at one request and from 1.6 to 0.8 ms at eight, and the GPU is busy 94% of the time instead of 89%; output speed rises by 3 to 10% (the laptop's clocks move more than that between runs).
+
 - Prompt processing and batched decode on Q8_0 models use Intel AMX on CPUs that have it (Sapphire Rapids and later Xeons, Linux): a 561-token prompt on SmolLM2-1.7B Q8_0 with 16 threads (EC2 c7i.8xlarge) goes from 2.10 s to 1.01 s (268 to 553 tokens/s). `DAVROS_AMX=0` turns it off. Single-request decode is a little faster too (54.1 to 55.9 tokens/s), from a Q8_0 kernel that works on four weight rows at a time. Output is unchanged, and still the same whichever kernel or batch computes a token.
 
 - `--rpc-worker` runs on libxtc: a coordinator that goes silent for `--client-timeout` seconds is dropped and the worker serves the next one (before, a stuck coordinator held the worker until it was restarted); a second coordinator while one is served is refused at once with "Busy serving another client" and exits 1 (before, it waited in the kernel's backlog); SIGINT/SIGTERM stop the worker cleanly with exit 0. Decode speed through a worker is unchanged.
