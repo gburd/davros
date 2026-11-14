@@ -209,6 +209,7 @@ set(MATH_SOURCES
     src/math/matmul_q5k.c
     src/math/matmul_q6k.c
     src/math/q8_0_act.c
+    src/math/q8_0_amx.c
     src/math/matmul_q2_0.c
     src/math/matmul_q2_0_vnni.c
     src/math/parallel_matmul.c

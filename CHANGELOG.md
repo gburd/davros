@@ -17,6 +17,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- Prompt processing and batched decode on Q8_0 models use Intel AMX on CPUs that have it (Sapphire Rapids and later Xeons, Linux): a 561-token prompt on SmolLM2-1.7B Q8_0 with 16 threads (EC2 c7i.8xlarge) goes from 2.10 s to 1.01 s (268 to 553 tokens/s). `DAVROS_AMX=0` turns it off. Single-request decode is a little faster too (54.1 to 55.9 tokens/s), from a Q8_0 kernel that works on four weight rows at a time. Output is unchanged, and still the same whichever kernel or batch computes a token.
+
 - `--rpc-worker` runs on libxtc: a coordinator that goes silent for `--client-timeout` seconds is dropped and the worker serves the next one (before, a stuck coordinator held the worker until it was restarted); a second coordinator while one is served is refused at once with "Busy serving another client" and exits 1 (before, it waited in the kernel's backlog); SIGINT/SIGTERM stop the worker cleanly with exit 0. Decode speed through a worker is unchanged.
 
 - An interactive CLI run checks for updates with the same libxtc service as the server (the `update` server, on a small app of its own), instead of a thread per check. What it prints is unchanged: one notice after the output when an update is known, and a check still waiting on the network when the run ends is not waited for.

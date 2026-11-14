@@ -17,6 +17,8 @@
  */
 
 #include "math/q8_0_act.h"
+#include "math/q8_0_amx.h"
+#include "memory/aligned_alloc.h"
 #include "math/cpu_features.h"
 #include "core/gguf_reader.h"
 #include <math.h>
@@ -261,12 +263,26 @@ float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
 }
 
 /* ── Q8_0 ─────────────────────────────────────────────────────────────────── */
-float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
+/* Block-exact (2026-11-14): sum over blocks, in order, of
+ * fmaf(dw * da, (float)isum, acc), with isum the exact int32 dot of the
+ * block. The 4x4 tile, the AMX tile (q8_0_amx.c) and the scalar path give
+ * the same bits, so a token's result does not depend on the kernel or the
+ * batch that computed it. (The per-lane float accumulation before this is
+ * not reproducible by a tile kernel that reduces per block.) */
 #if TN_HAS_AVX2
-    __m256 acc = _mm256_setzero_ps();
+static inline int32_t q8a_hsum_i32(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    return _mm_cvtsi128_si32(s);
+}
+#endif
+
+float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
+    float acc = 0.0f;
+#if TN_HAS_AVX2
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * Q8_0_BYTES;
-        const float dw = q8a_f16(blk);
         const __m256i qw = _mm256_loadu_si256((const __m256i *)(blk + 2));
         const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
         const __m256i ax = _mm256_sign_epi8(qw, qw);
@@ -277,23 +293,19 @@ float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
         else
 #  endif
         p = q8a_dot_us(ax, sy);
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * a[b].d), _mm256_cvtepi32_ps(p), acc);
+        acc = fmaf(q8a_f16(blk) * a[b].d, (float)q8a_hsum_i32(p), acc);
     }
-    (void)vnni;
-    return q8a_hsum8(acc);
 #else
-    (void)vnni;
-    float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * Q8_0_BYTES;
-        const float dw = q8a_f16(blk);
         const int8_t *qw = (const int8_t *)(blk + 2);
         int32_t si = 0;
         for (int j = 0; j < TN_Q8_0_BLOCK; j++) si += qw[j] * a[b].qs[j];
-        sum += dw * a[b].d * (float)si;
+        acc = fmaf(q8a_f16(blk) * a[b].d, (float)si, acc);
     }
-    return sum;
 #endif
+    (void)vnni;
+    return acc;
 }
 
 /* ── Whole-matrix GEMV over the thread pool ──────────────────────────────── */
@@ -306,9 +318,52 @@ typedef struct {
     int n_blocks, type, vnni;
 } Q8AArgs;
 
+#if TN_HAS_AVX2
+/* Four rows of tn_dot_q8_0_q8_0 against one activation (2026-11-14): the
+ * activation block is loaded once for the four rows and the four int32
+ * block sums are reduced together (two hadds), then scaled with one fma
+ * per row and block, in tn_dot_q8_0_q8_0's order (bit-identical to it). */
+static void q8_0_rows4(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBlock *a,
+                       int nb, int vnni, float *out) {
+    __m128 acc = _mm_setzero_ps();
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *bk = row0 + (size_t)b * Q8_0_BYTES;
+        const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
+        __m256i p[4];
+#  if Q8A_HAS_VNNI
+        if (vnni) {
+            const __m256i off = _mm256_set1_epi8((char)0x80);
+            const __m256i nc = _mm256_sub_epi32(_mm256_setzero_si256(),
+                                                _mm256_dpbusd_epi32(_mm256_setzero_si256(), off, qa));
+            for (int r = 0; r < 4; r++)
+                p[r] = _mm256_dpbusd_epi32(nc, _mm256_xor_si256(
+                           _mm256_loadu_si256((const __m256i *)(bk + (size_t)r * row_bytes + 2)), off), qa);
+        } else
+#  endif
+        for (int r = 0; r < 4; r++) {
+            const __m256i qw = _mm256_loadu_si256((const __m256i *)(bk + (size_t)r * row_bytes + 2));
+            p[r] = q8a_dot_us(_mm256_sign_epi8(qw, qw), _mm256_sign_epi8(qa, qw));
+        }
+        const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
+        const __m128i s = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+        const __m128 dw = _mm_setr_ps(q8a_f16(bk), q8a_f16(bk + row_bytes),
+                                      q8a_f16(bk + 2 * row_bytes), q8a_f16(bk + 3 * row_bytes));
+        acc = _mm_fmadd_ps(_mm_mul_ps(dw, _mm_set1_ps(a[b].d)), _mm_cvtepi32_ps(s), acc);
+    }
+    (void)vnni;
+    _mm_storeu_ps(out, acc);
+}
+#endif
+
 static void q8a_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const Q8AArgs *a = (const Q8AArgs *)arg;
+#if TN_HAS_AVX2
+    if (a->type == GGUF_TYPE_Q8_0)
+        for (; start + 4 <= end; start += 4)
+            q8_0_rows4(a->w + (size_t)start * a->row_bytes, a->row_bytes, a->acts,
+                       a->n_blocks, a->vnni, a->out + start);
+#endif
     for (int r = start; r < end; r++) {
         const uint8_t *row = a->w + (size_t)r * a->row_bytes;
         float v;
@@ -363,31 +418,70 @@ typedef struct {
     const TnQ8_0ActBlock *acts;   /* [n_tokens][n_blocks] */
     size_t row_bytes;
     int n_blocks, type, vnni, n_tokens, d;
+    const uint8_t *amx;           /* AMX-packed token groups (q8_0_amx.h), or NULL */
+    size_t amx_group_bytes;
 } Q8ATokensArgs;
+
+/* Tokens from which a Q8_0 multi-token GEMM runs on AMX. At 4 tokens the
+ * 16x16 tile is a quarter used and still about 1.4x the VNNI 4x4 tile on a
+ * Sapphire Rapids core; at 16, 4x. */
+#define Q8_AMX_MIN_TOKENS 4
+#define Q8_AMX_ROWS 16
+
+/* One unit = 16 weight rows x every token, on the tile unit; a last unit
+ * of fewer rows runs the row dots. */
+static void q8a_amx_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const Q8ATokensArgs *a = (const Q8ATokensArgs *)arg;
+    tn_q8_0_amx_begin();
+    for (int u = start; u < end; u++) {
+        const int r0 = u * Q8_AMX_ROWS;
+        if (r0 + Q8_AMX_ROWS <= a->d) {
+            for (int k0 = 0; k0 < a->n_tokens; k0 += 16)
+                tn_q8_0_amx_16x16(a->w + (size_t)r0 * a->row_bytes, a->row_bytes, a->n_blocks,
+                                  a->amx + (size_t)(k0 / 16) * a->amx_group_bytes,
+                                  a->n_tokens - k0 < 16 ? a->n_tokens - k0 : 16,
+                                  a->out + (size_t)k0 * a->d + r0, (size_t)a->d);
+            continue;
+        }
+        for (int r = r0; r < a->d; r++)
+            for (int k = 0; k < a->n_tokens; k++)
+                a->out[(size_t)k * a->d + r] =
+                    tn_dot_q8_0_q8_0(a->w + (size_t)r * a->row_bytes,
+                                     a->acts + (size_t)k * a->n_blocks, a->n_blocks, a->vnni);
+    }
+    tn_q8_0_amx_end();
+}
 
 /* Rows x tokens of Q8_0 dots per register tile (Q8T_R x Q8T_T accumulators). */
 #define Q8T_R 4
 #define Q8T_T 4
 
 #if TN_HAS_AVX2
+/* 8 int32 vectors -> one vector of their 8 horizontal sums, in order. */
+static inline __m256i q8a_reduce8(const __m256i v[8]) {
+    const __m256i ab = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+    const __m256i cd = _mm256_hadd_epi32(_mm256_hadd_epi32(v[4], v[5]), _mm256_hadd_epi32(v[6], v[7]));
+    return _mm256_add_epi32(_mm256_permute2x128_si256(ab, cd, 0x20),
+                            _mm256_permute2x128_si256(ab, cd, 0x31));
+}
+
 /* Q8T_R weight rows x Q8T_T tokens of tn_dot_q8_0_q8_0 at once (2026-11-11):
  * each weight block is loaded, its scale converted and its sign/offset form
  * made once for Q8T_T tokens, and each activation block once for Q8T_R rows.
- * The one-pair kernel did all of that per pair and ran at ~10 GMAC/s per
- * core. Every lane's int32 sum and every float operation (scale product,
- * fma per block, final hsum) is the one-pair kernel's, so each result is
- * bit-identical to it. The VNNI form offsets the weights to unsigned
- * (w ^ 0x80 = w + 128) and starts each dpbusd at -128 * the activation lane
- * sums, which leaves the exact signed sum without the per-pair sign step. */
+ * Block-exact (2026-11-14): the 16 pairs' int32 block sums are reduced
+ * across lanes per block (two reduce8), then scaled with one fma per pair
+ * and block, in tn_dot_q8_0_q8_0's order, so each result is bit-identical
+ * to it. The VNNI form offsets the weights to unsigned (w ^ 0x80 = w + 128)
+ * and starts each dpbusd at -128 * the activation lane sums, which leaves
+ * the exact signed sum without the per-pair sign step. */
 static void q8_0_tile(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBlock *act0,
                       int nb, int vnni, float *out, size_t out_stride) {
-    __m256 acc[Q8T_R][Q8T_T];
-    for (int r = 0; r < Q8T_R; r++)
-        for (int t = 0; t < Q8T_T; t++) acc[r][t] = _mm256_setzero_ps();
+    /* Pair (r, t) is lane 4 * (r % 2) + t of acc[r / 2]. */
+    __m256 acc[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
     for (int b = 0; b < nb; b++) {
-        float dw[Q8T_R];
-        __m256i qw[Q8T_R], qa[Q8T_T];
-        float da[Q8T_T];
+        float dw[Q8T_R], da[Q8T_T];
+        __m256i qw[Q8T_R], qa[Q8T_T], p[Q8T_R * Q8T_T];
         for (int r = 0; r < Q8T_R; r++) {
             const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * Q8_0_BYTES;
             dw[r] = q8a_f16(blk);
@@ -407,27 +501,28 @@ static void q8_0_tile(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBloc
                                          _mm256_dpbusd_epi32(_mm256_setzero_si256(), off, qa[t]));
             for (int r = 0; r < Q8T_R; r++) {
                 const __m256i uw = _mm256_xor_si256(qw[r], off);
-                for (int t = 0; t < Q8T_T; t++) {
-                    const __m256i p = _mm256_dpbusd_epi32(nc[t], uw, qa[t]);
-                    acc[r][t] = _mm256_fmadd_ps(_mm256_set1_ps(dw[r] * da[t]),
-                                                _mm256_cvtepi32_ps(p), acc[r][t]);
-                }
+                for (int t = 0; t < Q8T_T; t++) p[r * Q8T_T + t] = _mm256_dpbusd_epi32(nc[t], uw, qa[t]);
             }
-            continue;
-        }
+        } else
 #  endif
         for (int r = 0; r < Q8T_R; r++) {
             const __m256i ax = _mm256_sign_epi8(qw[r], qw[r]);
-            for (int t = 0; t < Q8T_T; t++) {
-                const __m256i p = q8a_dot_us(ax, _mm256_sign_epi8(qa[t], qw[r]));
-                acc[r][t] = _mm256_fmadd_ps(_mm256_set1_ps(dw[r] * da[t]),
-                                            _mm256_cvtepi32_ps(p), acc[r][t]);
-            }
+            for (int t = 0; t < Q8T_T; t++) p[r * Q8T_T + t] = q8a_dot_us(ax, _mm256_sign_epi8(qa[t], qw[r]));
+        }
+        const __m256 dav = _mm256_setr_ps(da[0], da[1], da[2], da[3], da[0], da[1], da[2], da[3]);
+        for (int h = 0; h < 2; h++) {
+            const __m256 dwv = _mm256_setr_ps(dw[2 * h], dw[2 * h], dw[2 * h], dw[2 * h],
+                                              dw[2 * h + 1], dw[2 * h + 1], dw[2 * h + 1], dw[2 * h + 1]);
+            acc[h] = _mm256_fmadd_ps(_mm256_mul_ps(dwv, dav),
+                                     _mm256_cvtepi32_ps(q8a_reduce8(p + 8 * h)), acc[h]);
         }
     }
     (void)vnni;
+    float o[Q8T_R * Q8T_T];
+    _mm256_storeu_ps(o, acc[0]);
+    _mm256_storeu_ps(o + 8, acc[1]);
     for (int r = 0; r < Q8T_R; r++)
-        for (int t = 0; t < Q8T_T; t++) out[(size_t)t * out_stride + r] = q8a_hsum8(acc[r][t]);
+        for (int t = 0; t < Q8T_T; t++) out[(size_t)t * out_stride + r] = o[r * Q8T_T + t];
 }
 #endif
 
@@ -473,6 +568,31 @@ static void q8a_tokens_task(void *arg, int thread_id, int start, int end) {
 
 static TnQ8_0ActBlock *s_q8a_tok_buf = NULL;
 static size_t          s_q8a_tok_cap = 0;
+static uint8_t        *s_q8a_amx_buf = NULL;   /* 64-byte aligned (tile loads) */
+static size_t          s_q8a_amx_cap = 0;
+
+/* The AMX-packed copy of the quantized tokens, or NULL (no AMX, too few
+ * tokens, OOM: the VNNI tile runs). */
+static const uint8_t *amx_pack_tokens(const TnQ8_0ActBlock *acts, int nb, int n_tokens,
+                                      size_t *group_bytes) {
+    if (n_tokens < Q8_AMX_MIN_TOKENS || !tn_q8_0_amx_ok()) return NULL;
+    const size_t gb = tn_q8_0_amx_group_bytes(nb);
+    const int groups = (n_tokens + 15) / 16;
+    const size_t need = gb * (size_t)groups;
+    if (s_q8a_amx_cap < need) {
+        uint8_t *nbuf = (uint8_t *)tn_aligned_alloc(need, 64);
+        if (!nbuf) return NULL;
+        tn_aligned_free(s_q8a_amx_buf);
+        s_q8a_amx_buf = nbuf;
+        s_q8a_amx_cap = need;
+    }
+    for (int g = 0; g < groups; g++) {
+        int n = n_tokens - g * 16 < 16 ? n_tokens - g * 16 : 16;
+        tn_q8_0_amx_pack(s_q8a_amx_buf + (size_t)g * gb, acts + (size_t)g * 16 * nb, nb, n);
+    }
+    *group_bytes = gb;
+    return s_q8a_amx_buf;
+}
 
 int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
                                int gguf_type, int n, int d, int n_tokens, ThreadPool *tp) {
@@ -497,7 +617,17 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
     for (int k = 0; k < n_tokens; k++)
         tn_quantize_q8_0_act(s_q8a_tok_buf + (size_t)k * nb, x + (size_t)k * n, nb);
     Q8ATokensArgs a = { out, w, s_q8a_tok_buf, (size_t)nb * blk, nb, gguf_type,
-                        tn_q8_0_act_vnni_ok(), n_tokens, d };
+                        tn_q8_0_act_vnni_ok(), n_tokens, d, NULL, 0 };
+    if (gguf_type == GGUF_TYPE_Q8_0)
+        a.amx = amx_pack_tokens(s_q8a_tok_buf, nb, n_tokens, &a.amx_group_bytes);
+    if (a.amx) {
+        /* Chunks of one unit: 16-row units are few on a small model's
+         * matrices (36 for d = 576) and an even split leaves cores idle. */
+        int units = (d + Q8_AMX_ROWS - 1) / Q8_AMX_ROWS;
+        if (tp) threadpool_dispatch_chunked(tp, q8a_amx_task, &a, units, 1);
+        else    q8a_amx_task(&a, 0, 0, units);
+        return 0;
+    }
     int units = gguf_type == GGUF_TYPE_Q8_0 ? (d + Q8T_R - 1) / Q8T_R : d;
     if (tp) threadpool_dispatch(tp, q8a_tokens_task, &a, units);
     else    q8a_tokens_task(&a, 0, 0, units);

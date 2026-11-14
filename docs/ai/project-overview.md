@@ -58,7 +58,7 @@ at runtime (`--simd`, `--classifier`, or auto/calibration).
 | Path | Purpose |
 |------|---------|
 | `src/core/` | Weight/GGUF loading, quantization, MoE config, run-state, hardware profile |
-| `src/math/` | SIMD matmul/elementwise kernels (F16, Q4K, Q5_0/1, Q5K, Q2K, Q8_0, ternary VNNI) |
+| `src/math/` | SIMD matmul/elementwise kernels (F16, Q4K, Q5_0/1, Q5K, Q2K, Q8_0, ternary VNNI; Q8_0 on Intel AMX, `q8_0_amx.c`) |
 | `src/transformer/` | Attention (MHA/GQA), MLA attention, MoE routing/FFN, FFN, generation loop |
 | `src/tokenizer/` | GGUF tokenizer (encode/decode/load), chat template (C++) |
 | `src/api/` | HTTP server (libxtc listener + per-connection fibers), connection I/O with deadlines (`conn_io`), SSE streaming, JSON parse, chat compilation |

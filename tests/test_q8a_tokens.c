@@ -6,10 +6,14 @@
  *
  * Shapes cover full register tiles, a row count that is not a multiple of
  * the tile, token counts below, at and past a tile, and weight bytes of
- * -128 (the one value whose sign trick and unsigned offset differ).
+ * -128 (the one value whose sign trick and unsigned offset differ). On a
+ * CPU with AMX (q8_0_amx.h) Q8_0 runs of 4+ tokens go through the tile
+ * unit, so the same checks hold AMX to the GEMV's bits (2026-11-14); the
+ * 64 x 40 shape has two 16-row AMX units and 8 rows past them.
  */
 #include "test_harness.h"
 #include "math/q8_0_act.h"
+#include "math/q8_0_amx.h"
 #include "core/gguf_reader.h"
 #include "threading/thread_pool.h"
 
@@ -65,7 +69,7 @@ static int check(int type, int n, int d, int n_tokens, int with_min128, ThreadPo
 }
 
 static void run_shapes(int type, ThreadPool *tp, const char *what) {
-    static const int dims[][2] = { {64, 4}, {64, 7}, {256, 13}, {2048, 64}, {96, 3} };
+    static const int dims[][2] = { {64, 4}, {64, 7}, {256, 13}, {2048, 64}, {96, 3}, {64, 40} };
     static const int toks[] = { 2, 3, 4, 5, 8, 9, 16, 17 };
     int ok = 1;
     for (size_t i = 0; i < sizeof dims / sizeof *dims; i++)
@@ -75,6 +79,7 @@ static void run_shapes(int type, ThreadPool *tp, const char *what) {
 }
 
 static void test_q8_0_tokens_bit_identical(void) {
+    printf("    AMX tiles: %s\n", tn_q8_0_amx_ok() ? "yes" : "no (VNNI/AVX2 tile)");
     ThreadPool *tp = threadpool_create(4);
     run_shapes(GGUF_TYPE_Q8_0, NULL, "Q8_0 tokens == single token, bit for bit (no pool)");
     run_shapes(GGUF_TYPE_Q8_0, tp, "Q8_0 tokens == single token, bit for bit (4 threads)");

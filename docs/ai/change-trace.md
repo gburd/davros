@@ -4,6 +4,33 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-14 — Q8_0 on Intel AMX; block-exact Q8_0 kernels
+- `src/math/q8_0_amx.c` (new): `tn_q8_0_amx_16x16` = 16 weight rows x 16 tokens, TDPBSSD per
+  32-block (A = the GGUF rows in place, stride row_bytes, skipping the fp16 scale; B = the
+  tokens' int8 VNNI-packed, `tn_q8_0_amx_pack`), two tile sets alternating, scales by gather
+  + vcvtph2ps, one fma per (pair, block). `target()` attribute, so no per-file flags; x86-64
+  Linux gcc >= 11 / clang >= 12; `tn_q8_0_amx_ok` = CPUID AMX-TILE/INT8 + XCR0 bits 17-18 +
+  arch_prctl(ARCH_REQ_XCOMP_PERM, XTILEDATA); `DAVROS_AMX=0`.
+- `q8_0_act.c`: Q8_0 x Q8_0 results are now block-exact: `acc = fmaf(dw*da, (float)isum_b,
+  acc)` per block in order (`tn_dot_q8_0_q8_0`, the 4x4 tile via two `q8a_reduce8` per block,
+  the new 4-row GEMV `q8_0_rows4`, AMX). The old per-lane float accumulation cannot be
+  matched by a tile that reduces per block, and the batch-invariance contract
+  (`test_q8a_tokens`) needs every kernel to give the same bits. `parallel_matmul_q8a_tokens`
+  runs AMX from 4 tokens (`Q8_AMX_MIN_TOKENS`), 16-row units through
+  `threadpool_dispatch_chunked(..., 1)`.
+- Probe (`/scratch/davros/amx/be_probe.c`, one SPR core, 128 x 2048 x 2048): old 4x4 tile
+  44.8 GMAC/s, block-exact 4x4 54.9, AMX 294.6 (0 mismatches against a scalar block-exact
+  reference). GEMV 1 x 16384 x 2048: old 11.1, 4-row block-exact 21.4 GMAC/s.
+- End to end, SmolLM2-1.7B Q8_0, 16 threads, c7i.8xlarge: 561-token prefill 2.10 -> 1.01 s
+  (llama.cpp pp512 with its AMX repack: 884 tok/s; without the repack 378); decode 54.1 ->
+  55.9 tok/s. Generated text identical to master (md5 of 24 greedy tokens after the
+  561-token prompt, gcc and clang, AMX on and off, and the CMake DAVROS_DIST build).
+- Serving vs llama.cpp (bench_serve.py, 512 in / 128 out, 16 slots, 2 rounds, out tok/s;
+  `/scratch/davros/bench-results/bench-20261114-1932-amx`): c1 33.9 vs 42.8 (was 26.8 vs
+  39.1 on 2026-11-13), c4 58.7 vs 61.8 (40.9 vs 59.6), c16 79.4 vs 73.8 (44.9 vs 72.5). TTFT
+  p50 c1 881 vs 701 ms (1873 vs 711), c16 2720 vs 5969 ms. TPOT p50 c1 20.6 vs 17.9 ms: single-
+  stream decode is now the gap (davros 14.4 cores busy vs llama 15.7; SIMD barrier 13%).
+
 ### 2026-11-14 — `--rpc-worker` on libxtc
 - `src/distributed/dist_worker.c` (new; `dist_worker_serve` removed from dist_plan.c): an app
   with a TRANSIENT `compute` child (owns the RunState; one FORWARD at a time through a
