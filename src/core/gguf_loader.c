@@ -838,8 +838,17 @@ static int classifier_keep_raw(TransformerWeights *w, const Config *cfg,
                                const GGUFTensor *t) {
     const TnHardwareProfile *hw = tn_hardware_profile_get();
     if (!t || (hw && hw->classifier_explicit)) return 0;
-    if (cfg->dim % 256 != 0) return 0;
-    if (t->type != GGUF_TYPE_Q6_K && t->type != GGUF_TYPE_Q4_K) return 0;
+    /* Q8_0 (2026-11-15): the integer kernels of math/q8_0_act.c, AMX when
+     * several rows want logits. A tied Q8_0 embedding was widened to a BF16
+     * copy (201 MB per token on SmolLM2-1.7B, 1.5 ms of a 17.7 ms step);
+     * the raw table is 107 MB. */
+    if (t->type == GGUF_TYPE_Q8_0) {
+        if (cfg->dim % 32 != 0) return 0;
+    } else if (t->type != GGUF_TYPE_Q6_K && t->type != GGUF_TYPE_Q4_K) {
+        return 0;
+    } else if (cfg->dim % 256 != 0) {
+        return 0;
+    }
     w->wcls_raw      = t->data;
     w->wcls_raw_type = (int)t->type;
     return 1;
@@ -1775,16 +1784,21 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             if (store_add(store, ftmp) != 0) { free(ftmp); return TN_ERR_OOM; }
             w->embd_f32 = ftmp;
 
-            /* BF16 copy for classifier (wcls weight-tied) */
-            tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
-            if (!buf) return TN_ERR_OOM;
-            for (size_t i = 0; i < n; i++) {
-                uint32_t bits; memcpy(&bits, &ftmp[i], 4);
-                buf[i] = (tn_u16)(bits >> 16);
+            /* A tied Q8_0 table is the classifier as it is (classifier_keep_raw;
+             * the mmap stays): no BF16 copy, and step 4, seeing no
+             * output.weight, leaves wcls NULL. */
+            if (gguf_find_tensor(hdr, "output.weight") || !classifier_keep_raw(w, cfg, t)) {
+                /* BF16 copy for classifier (wcls weight-tied) */
+                tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
+                if (!buf) return TN_ERR_OOM;
+                for (size_t i = 0; i < n; i++) {
+                    uint32_t bits; memcpy(&bits, &ftmp[i], 4);
+                    buf[i] = (tn_u16)(bits >> 16);
+                }
+                if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
+                w->token_embedding_table = buf;
+                mapped_file_release(t->data, t->size_bytes);
             }
-            if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
-            w->token_embedding_table = buf;
-            mapped_file_release(t->data, t->size_bytes);
         } else {
             fprintf(stderr,
                 "[gguf_loader] unsupported embedding type %d ('%s')\n"
@@ -2022,7 +2036,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 mapped_file_release(t->data, t->size_bytes);
             }
             wcls_done:;
-        } else {
+        } else if (!w->wcls_raw) {
             w->wcls = w->token_embedding_table; /* weight-tied */
         }
     }

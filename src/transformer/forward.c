@@ -13,6 +13,7 @@
 #include "math/matmul_q2_0.h"
 #include "math/matmul_q4k.h"
 #include "math/matmul_q6k.h"
+#include "transformer/dense_matmul_dispatch.h"
 #include "core/gguf_reader.h"
 #include "math/simd_dispatch.h"
 #include "math/batched_matmul.h"
@@ -190,6 +191,10 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       /* zero-copy quantized head (2026-10-21, see weights.h) */
       parallel_matmul_q6k(s->logits, s->x, (const uint8_t *)w->wcls_raw,
                           dim, cfg->vocab_size, tp);
+    } else if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0) {
+      /* the projections' dispatch: 8-bit activations (tests: F32 ones) */
+      tn_dense_matmul_dispatch(s->logits, s->x, (const tn_i8 *)w->wcls_raw, WEIGHT_TYPE_Q8_0,
+                               dim, cfg->vocab_size, tp);
     } else if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q4_K) {
       parallel_matmul_q4k(s->logits, s->x, (const uint8_t *)w->wcls_raw,
                           dim, cfg->vocab_size, tp);
@@ -295,6 +300,9 @@ static void forward_rows_logits(SpecBatchScratch *sb, const TransformerWeights *
     if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q6_K) {
       parallel_matmul_q6k_tokens(logits_out, sb->x, (const uint8_t *)w->wcls_raw,
                                  dim, cfg->vocab_size, n_tokens, tp);
+    } else if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0) {
+      tn_dense_matmul_dispatch_batch(logits_out, sb->x, (const tn_i8 *)w->wcls_raw, WEIGHT_TYPE_Q8_0,
+                                     dim, cfg->vocab_size, n_tokens, tp);
     } else if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q4_K) {
       parallel_matmul_q4k_tokens(logits_out, sb->x, (const uint8_t *)w->wcls_raw,
                                  dim, cfg->vocab_size, n_tokens, tp);

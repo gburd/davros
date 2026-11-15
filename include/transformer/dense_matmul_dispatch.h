@@ -72,6 +72,14 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
     }
 }
 
+/* True when three projections over one input are all Q8_0 on the 8-bit
+ * activation path, so parallel_matmul_q8a_multi can run them in one
+ * dispatch (pass WEIGHT_TYPE_Q8_0 for an unused third). */
+static inline int tn_q8_0_shared_input(int t0, int t1, int t2) {
+    return !tn_q8_0_f32_activations &&
+           t0 == WEIGHT_TYPE_Q8_0 && t1 == WEIGHT_TYPE_Q8_0 && t2 == WEIGHT_TYPE_Q8_0;
+}
+
 /* True for weight types that consume pre-quantized Q8K activation blocks
  * (Q4K and its x8-repacked variant) — used by attention.c/ffn.c to decide
  * whether Q/K/V (or gate/up) share a single quantize-once Q8K buffer

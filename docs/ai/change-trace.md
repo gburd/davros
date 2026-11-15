@@ -4,6 +4,37 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-15 — CPU decode: Q8_0 classifier, fused Q/K/V and gate/up
+- Where the 17.7 ms per token went (SmolLM2-1.7B Q8_0, 16 threads, c7i.8xlarge,
+  TN_STEP_TIMING): FFN 10.9 ms, Q/K/V 3.1, O 1.08, attention 0.9, classifier 1.51.
+  llama.cpp: 13.6 ms. The tied Q8_0 `token_embd` was widened to a BF16 copy for the LM head
+  (201 MB per token, 133 GB/s); llama.cpp reads the Q8_0 table (107 MB). A probe of
+  `parallel_matmul_q8a` (`tools/.gemv_probe.c`, not committed) put the 2048 x 2048 GEMV at 17 us
+  with 23% of it in the pool barrier, i.e. small matrices pay one barrier each.
+- `classifier_keep_raw` takes Q8_0 (dim % 32), and the dense loader keeps a tied Q8_0
+  `token_embd` as `wcls_raw` without the BF16 copy (`embd_f32` stays for lookups). forward.c
+  runs it through `tn_dense_matmul_dispatch(_batch)` with WEIGHT_TYPE_Q8_0, so it uses the
+  projections' kernels (8-bit activations; F32 ones under `tn_q8_0_f32_activations`).
+  vk_model uploads `wcls_raw` Q8_0 as is (`upload_q8_0`, `tcls = WT_Q8_0`) and quantizes xb
+  before it, like the projections: the GPU and CPU heads stay the same weights (test_vk_model
+  errors back to master's 1.2e-5; uploading an f16 copy of the dequantized table instead put
+  the single-row error at 8.5e-4 against the CPU's Q8_0 head).
+- `parallel_matmul_q8a_multi`: up to 4 Q8_0 matrices over one input in one dispatch (units of 4
+  rows, per matrix), x quantized once; attention Q/K/V and FFN gate/up use it when all are Q8_0
+  (`tn_q8_0_shared_input`). `test_q8a_tokens` checks it against one GEMV per matrix bit for bit
+  (row counts not multiples of 4; a planted off-by-one in the unit split fails it).
+- Decode, 3 runs each, interleaved: master 56.65-56.92 tok/s, Q8_0 head 58.30-58.79, + fused
+  59.85-60.15 (llama.cpp tg128 73.75). LM head 1.51 -> 0.93 ms. Peak RSS 2.38 -> 2.21 GB.
+  Wikitext-2 (512 ctx, 20 chunks) PPL 10.7906 -> 10.8005. Greedy output text unchanged on the
+  golden prompt; RTX (floki) c1 136-139 -> 140-144 tok/s, c8 618-629 -> 621-642.
+- Serving vs llama.cpp (bench_serve, 512 in / 128 out, 16 slots, 2 rounds, out tok/s;
+  `/scratch/davros/bench-results/bench-20261115-0007-dec`): c1 39.8 vs 44.9 (33.9 on
+  2026-11-14), c4 66.0 vs 66.5 (58.7), c16 90.6 vs 80.9 (79.4). TTFT p50 c1 753 vs 609 ms,
+  c16 2358 vs 5073; TPOT c1 19.2 vs 17.6 ms.
+- The rest of the CPU gap is FFN bandwidth: 3 x 17.8 MB Q8_0 per layer in 0.45 ms = 118 GB/s,
+  where the same kernel reads a matrix from DRAM at 134-184 GB/s in isolation; the per-layer
+  barrier count (7 dispatches per layer) is the next thing to cut.
+
 ### 2026-11-15 — GPU gap between steps: command-buffer replay, logits in place, argmax
 - Measured first (floki RTX 3070 Ti, SmolLM2-1.7B Q8_0, `/scratch/davros/ftrace.sh`, timers
   around each phase of the device job): c1 gap 0.98 ms = collect 162 us (logits memcpy 46,

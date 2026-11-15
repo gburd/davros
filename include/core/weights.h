@@ -279,7 +279,7 @@ typedef struct {
      * whenever non-NULL and the user did not pass --classifier. Points into
      * the mmap; never freed. */
     const void *wcls_raw;
-    int         wcls_raw_type;   /* GGUF_TYPE_Q4_K or GGUF_TYPE_Q6_K */
+    int         wcls_raw_type;   /* GGUF_TYPE_Q4_K, GGUF_TYPE_Q6_K or GGUF_TYPE_Q8_0 */
 } TransformerWeights;
 
 /**

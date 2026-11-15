@@ -316,6 +316,7 @@ typedef struct {
     const TnQ8_0ActBlock *acts;
     size_t row_bytes;
     int n_blocks, type, vnni;
+    int d;                        /* rows (parallel_matmul_q8a_multi) */
 } Q8AArgs;
 
 #if TN_HAS_AVX2
@@ -398,9 +399,62 @@ int parallel_matmul_q8a(float *out, const float *x, const uint8_t *w,
         s_q8a_cap = nb;
     }
     tn_quantize_q8_0_act(s_q8a_buf, x, nb);
-    Q8AArgs a = { out, w, s_q8a_buf, (size_t)nb * blk, nb, gguf_type, tn_q8_0_act_vnni_ok() };
+    Q8AArgs a = { out, w, s_q8a_buf, (size_t)nb * blk, nb, gguf_type, tn_q8_0_act_vnni_ok(), d };
     if (tp) threadpool_dispatch(tp, q8a_task, &a, d);
     else    q8a_task(&a, 0, 0, d);
+    return 0;
+}
+
+/* Several Q8_0 matrices over the same input (2026-11-15): Q, K and V, or
+ * gate and up. The rows of all of them are one index space split once
+ * across the pool, so one dispatch and one barrier replace m, and the
+ * input is quantized once. Units of 4 rows (q8_0_rows4); a matrix whose
+ * row count is not a multiple of 4 keeps its last rows in its own unit. */
+typedef struct {
+    const Q8AArgs *mats;
+    const int *first_unit;   /* [m + 1]: unit index where matrix i starts */
+    int m;
+} Q8AMultiArgs;
+
+static void q8a_multi_task(void *arg, int thread_id, int start, int end) {
+    const Q8AMultiArgs *a = (const Q8AMultiArgs *)arg;
+    int i = 0;
+    while (i + 1 < a->m && a->first_unit[i + 1] <= start) i++;
+    for (int u = start; u < end; ) {
+        while (u >= a->first_unit[i + 1]) i++;
+        const Q8AArgs *ma = &a->mats[i];
+        int u_end = end < a->first_unit[i + 1] ? end : a->first_unit[i + 1];
+        int r0 = (u - a->first_unit[i]) * 4;
+        int r1 = (u_end - a->first_unit[i]) * 4;
+        q8a_task((void *)ma, thread_id, r0, r1 < ma->d ? r1 : ma->d);
+        u = u_end;
+    }
+}
+
+int parallel_matmul_q8a_multi(float *const *outs, const float *x, const uint8_t *const *ws,
+                              const int *ds, int m, int n, ThreadPool *tp) {
+    if (m <= 0 || m > 4 || n <= 0 || n % TN_Q8_0_BLOCK != 0) return -1;
+    const int nb = n / TN_Q8_0_BLOCK;
+    if (s_q8a_cap < nb) {
+        TnQ8_0ActBlock *nbuf = (TnQ8_0ActBlock *)malloc((size_t)nb * sizeof(TnQ8_0ActBlock));
+        if (!nbuf) return -1;
+        free(s_q8a_buf);
+        s_q8a_buf = nbuf;
+        s_q8a_cap = nb;
+    }
+    tn_quantize_q8_0_act(s_q8a_buf, x, nb);
+    Q8AArgs mats[4];
+    int first[5] = { 0 };
+    const int vnni = tn_q8_0_act_vnni_ok();
+    for (int i = 0; i < m; i++) {
+        if (ds[i] <= 0) return -1;
+        Q8AArgs a = { outs[i], ws[i], s_q8a_buf, (size_t)nb * Q8_0_BYTES, nb, GGUF_TYPE_Q8_0, vnni, ds[i] };
+        mats[i] = a;
+        first[i + 1] = first[i] + (ds[i] + 3) / 4;
+    }
+    Q8AMultiArgs ma = { mats, first, m };
+    if (tp) threadpool_dispatch(tp, q8a_multi_task, &ma, first[m]);
+    else    q8a_multi_task(&ma, 0, 0, first[m]);
     return 0;
 }
 

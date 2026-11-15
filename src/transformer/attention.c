@@ -237,6 +237,13 @@ void attention_forward(RunState *s, const TransformerWeights *w,
     tn_dense_matmul_dispatch_preq(s->q,  acts, w->wq[layer], w->wq_type[layer], dim, dim,    tp);
     tn_dense_matmul_dispatch_preq(k_buf, acts, w->wk[layer], w->wk_type[layer], dim, kv_dim, tp);
     tn_dense_matmul_dispatch_preq(v_buf, acts, w->wv[layer], w->wv_type[layer], dim, kv_dim, tp);
+  } else if (tn_q8_0_shared_input(w->wq_type[layer], w->wk_type[layer], w->wv_type[layer]) &&
+             parallel_matmul_q8a_multi((float *const[]){ s->q, k_buf, v_buf }, s->xb,
+                                       (const uint8_t *const[]){ (const uint8_t *)w->wq[layer],
+                                                                (const uint8_t *)w->wk[layer],
+                                                                (const uint8_t *)w->wv[layer] },
+                                       (const int[]){ dim, kv_dim, kv_dim }, 3, dim, tp) == 0) {
+    /* Q8_0 Q/K/V (2026-11-15): one dispatch, one quantization of s->xb */
   } else {
     tn_dense_matmul_dispatch(s->q,  s->xb, w->wq[layer], w->wq_type[layer], dim, dim,    tp);
     tn_dense_matmul_dispatch(k_buf, s->xb, w->wk[layer], w->wk_type[layer], dim, kv_dim, tp);

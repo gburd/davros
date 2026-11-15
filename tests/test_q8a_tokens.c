@@ -9,7 +9,8 @@
  * -128 (the one value whose sign trick and unsigned offset differ). On a
  * CPU with AMX (q8_0_amx.h) Q8_0 runs of 4+ tokens go through the tile
  * unit, so the same checks hold AMX to the GEMV's bits (2026-11-14); the
- * 64 x 40 shape has two 16-row AMX units and 8 rows past them.
+ * 64 x 40 shape has two 16-row AMX units and 8 rows past them. The
+ * multi-matrix GEMV (Q/K/V in one dispatch) holds to the same bits.
  */
 #include "test_harness.h"
 #include "math/q8_0_act.h"
@@ -93,8 +94,42 @@ static void test_q5_tokens_bit_identical(void) {
     threadpool_destroy(tp);
 }
 
+/* parallel_matmul_q8a_multi (Q/K/V, gate/up in one dispatch, 2026-11-15)
+ * gives each matrix exactly parallel_matmul_q8a's bits, row counts that are
+ * not multiples of 4 included (their units must not spill into the next
+ * matrix), with and without a pool. */
+static void test_q8_0_multi_bit_identical(void) {
+    ThreadPool *tp = threadpool_create(4);
+    static const int ds[][3] = { { 64, 16, 16 }, { 7, 13, 5 }, { 96, 3, 33 } };
+    const int n = 256;
+    int ok = 1;
+    for (size_t si = 0; si < sizeof ds / sizeof *ds; si++)
+        for (int pool = 0; pool < 2; pool++) {
+            size_t rb;
+            uint8_t *w[3];
+            float *got[3], *want[3];
+            for (int i = 0; i < 3; i++) {
+                w[i] = make_weights(GGUF_TYPE_Q8_0, n, ds[si][i], 1, &rb);
+                got[i] = (float *)malloc(sizeof(float) * (size_t)ds[si][i]);
+                want[i] = (float *)malloc(sizeof(float) * (size_t)ds[si][i]);
+            }
+            float x[256];
+            for (int i = 0; i < n; i++) x[i] = (float)((int)(rnd() % 2001) - 1000) / 250.0f;
+            ok &= parallel_matmul_q8a_multi(got, x, (const uint8_t *const *)w, ds[si], 3, n,
+                                            pool ? tp : NULL) == 0;
+            for (int i = 0; i < 3; i++) {
+                ok &= parallel_matmul_q8a(want[i], x, w[i], GGUF_TYPE_Q8_0, n, ds[si][i], tp) == 0;
+                ok &= memcmp(got[i], want[i], sizeof(float) * (size_t)ds[si][i]) == 0;
+                free(w[i]); free(got[i]); free(want[i]);
+            }
+        }
+    TEST_ASSERT(ok, "Q8_0 multi-matrix GEMV == one GEMV per matrix, bit for bit");
+    threadpool_destroy(tp);
+}
+
 int main(void) {
     RUN_TEST(test_q8_0_tokens_bit_identical);
+    RUN_TEST(test_q8_0_multi_bit_identical);
     RUN_TEST(test_q5_tokens_bit_identical);
     TEST_SUMMARY();
 }

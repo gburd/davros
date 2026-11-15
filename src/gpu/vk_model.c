@@ -5,6 +5,7 @@
 
 #if defined(DAVROS_HAS_VULKAN)
 #include "gpu/vk_shaders.h"
+#include "core/gguf_reader.h"
 #include "transformer/embedding.h"
 #include "transformer/forward.h"
 #include "math/rope.h"
@@ -311,8 +312,15 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
             FAIL("out of device memory uploading the weights");
     }
     m->rms_final = upload(m, w->rms_final_weight, (size_t)dim * 4);
-    m->wcls = upload_cls(m);
-    m->tcls = WT_F16;
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0) {
+        /* The CPU classifier is the Q8_0 table itself (2026-11-15): the
+         * same weights on the GPU, half the bytes of an F16 copy. */
+        m->wcls = upload_q8_0(m, w->wcls_raw, dim, m->vocab);
+        m->tcls = WT_Q8_0;
+    } else {
+        m->wcls = upload_cls(m);
+        m->tcls = WT_F16;
+    }
     float *fr = (float *)malloc((size_t)(m->hd / 2) * sizeof(float));
     if (!fr) FAIL("out of memory");
     rope_precompute_freqs(fr, m->hd, cfg->rope_theta);
@@ -495,7 +503,9 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         PRms pz = { vk_buf_addr(m->xb), vk_buf_addr(m->rms_final), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)nw, cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_rms, &pz, (uint32_t)nw, 1, 1);
         vk_barrier(m->vk);
-        m->xq_of = NULL;   /* xb was rewritten since its quantization */
+        /* xb was rewritten since its quantization; a Q8_0 classifier reads
+         * 8-bit activations like the projections (and the CPU's head). */
+        quant_x(m, m->xb, dim, nw, m->tcls == WT_Q8_0);
         mm(m, m->wcls, m->tcls, m->xb, m->logits, dim, m->vocab, nw, 0);
         vk_barrier(m->vk);
         vk_copy(m->vk, m->logits, 0, m->logits_host, 0, (size_t)nw * m->vocab * 4);

@@ -54,6 +54,12 @@ int tn_q8_0_act_vnni_ok(void);
 int parallel_matmul_q8a(float *out, const float *x, const uint8_t *w,
                         int gguf_type, int n, int d, ThreadPool *tp);
 
+/* Up to 4 Q8_0 matrices of n columns over the same x (Q/K/V, gate/up):
+ * outs[i][ds[i]] = W_i x, x quantized once, every matrix's rows split in
+ * one dispatch. Results equal parallel_matmul_q8a's per matrix, bit for
+ * bit. Main-thread only. Returns 0, or -1 (bad shape, OOM; outs untouched). */
+int parallel_matmul_q8a_multi(float *const *outs, const float *x, const uint8_t *const *ws,
+                              const int *ds, int m, int n, ThreadPool *tp);
 /* Multi-token form: x [n_tokens][n] -> out [n_tokens][d]. Each weight row is
  * read once for all tokens (same per-token results as parallel_matmul_q8a).
  * Returns -1 on unsupported type/shape or allocation failure. */
