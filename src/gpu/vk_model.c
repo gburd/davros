@@ -56,13 +56,16 @@ struct VkModel {
     const Config *cfg;
     const TransformerWeights *w;
     int n_slots, max_seq, max_rows;
-    int dim, hidden, nq, nk, hd, kv_dim, vocab, n_layers;
-    Layer *L;
+    int dim, hidden, nq, nk, hd, kv_dim, vocab;
+    int l0, n_layers;                     /* model layers [l0, l0 + n_layers) */
+    int first, last;                      /* embeds tokens (l0 == 0); runs the head (ends the model) */
+    Layer *L;                             /* [n_layers], layer l0 + i at i */
     VkBuf *rms_final, *wcls, *freq;
     int tcls;
     VkBuf *kc, *vc;                       /* [slot][layer][kv_head][pos][hd] */
     VkBuf *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits;   /* scratch [max_rows x ...] */
-    VkBuf *logits_host;                   /* host-visible copy target for logits */
+    VkBuf *logits_host;                   /* host-visible copy target for logits (last part) */
+    VkBuf *hidden_host;                   /* host-visible copy of x [rows][dim] (other parts) */
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
     VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_attn_reduce, *p_silu, *p_add;
     VkPipe *p_matvec_q8, *p_quant;        /* NULL without integer dot products */
@@ -71,7 +74,7 @@ struct VkModel {
     VkBuf *attn_part;                     /* split-K partials [max_rows][nq][ATTN_MAX_SPLIT][hd + 2] */
     int attn_split;                       /* chunks per row for the GQA kernel (0 = no split) */
     int attn_kind;                        /* VK_ATTN_HEAD or VK_ATTN_GQA */
-    int pending_nw;                       /* logits rows of the submitted step */
+    int pending_nw;                       /* logits rows (last part) or hidden rows of the submitted step */
     int pending_fd;                       /* the step's completion went out as an fd */
     uint32_t rpw;                         /* weight rows per matvec workgroup */
     uint32_t gen;                         /* this model's number: part of its command-cache keys */
@@ -210,7 +213,8 @@ void vk_model_free(VkModel *m) {
     }
     free(m->L);
     VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
-                    m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->meta, m->xq };
+                    m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->hidden_host,
+                    m->meta, m->xq };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_matvec_q8, m->p_quant };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
@@ -221,13 +225,26 @@ void vk_model_free(VkModel *m) {
 
 VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
                          int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
+    return vk_model_create_range(vk, cfg, w, 0, cfg ? cfg->n_layers : 0, n_slots, max_seq, max_rows,
+                                 err, err_cap);
+}
+
+VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, int l0, int l1,
+                               int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
+    if (!vk || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers) {
+        if (err && err_cap) snprintf(err, err_cap, "bad layer range %d-%d", l0, l1 - 1);
+        return NULL;
+    }
     VkModel *m = (VkModel *)calloc(1, sizeof(*m));
     if (!m) return NULL;
     m->vk = vk; m->cfg = cfg; m->w = w;
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = cfg->dim / cfg->n_heads; m->kv_dim = m->hd * m->nk; m->vocab = cfg->vocab_size;
-    m->n_layers = cfg->n_layers;
+    m->l0 = l0;
+    m->n_layers = l1 - l0;
+    m->first = l0 == 0;
+    m->last = l1 == cfg->n_layers;
     /* Recordings name this model's buffers: a key from another model (or a
      * freed one at the same address) must never match. */
     static atomic_uint gens;
@@ -296,8 +313,9 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
         FAIL("could not create the compute pipelines");
 
     int dim = m->dim, hid = m->hidden, kvd = m->kv_dim;
-    for (int l = 0; l < m->n_layers; l++) {
-        Layer *y = &m->L[l];
+    for (int i = 0; i < m->n_layers; i++) {
+        Layer *y = &m->L[i];
+        int l = l0 + i;   /* the model's layer */
         y->tq = map_type(w->wq_type[l]); y->tk = map_type(w->wk_type[l]); y->tv = map_type(w->wv_type[l]);
         y->to = map_type(w->wo_type[l]); y->t1 = map_type(w->w1_type[l]); y->t2 = map_type(w->w2_type[l]);
         y->t3 = map_type(w->w3_type[l]);
@@ -316,15 +334,18 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
         if (!y->wq || !y->wk || !y->wv || !y->wo || !y->w1 || !y->w2 || !y->w3 || !y->rms_att || !y->rms_ffn)
             FAIL("out of device memory uploading the weights");
     }
-    m->rms_final = upload(m, w->rms_final_weight, (size_t)dim * 4);
-    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0) {
-        /* The CPU classifier is the Q8_0 table itself (2026-11-15): the
-         * same weights on the GPU, half the bytes of an F16 copy. */
-        m->wcls = upload_q8_0(m, w->wcls_raw, dim, m->vocab);
-        m->tcls = WT_Q8_0;
-    } else {
-        m->wcls = upload_cls(m);
-        m->tcls = WT_F16;
+    if (m->last) {
+        m->rms_final = upload(m, w->rms_final_weight, (size_t)dim * 4);
+        if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0) {
+            /* The CPU classifier is the Q8_0 table itself (2026-11-15): the
+             * same weights on the GPU, half the bytes of an F16 copy. */
+            m->wcls = upload_q8_0(m, w->wcls_raw, dim, m->vocab);
+            m->tcls = WT_Q8_0;
+        } else {
+            m->wcls = upload_cls(m);
+            m->tcls = WT_F16;
+        }
+        if (!m->rms_final || !m->wcls) FAIL("out of device memory uploading the classifier");
     }
     float *fr = (float *)malloc((size_t)(m->hd / 2) * sizeof(float));
     if (!fr) FAIL("out of memory");
@@ -347,14 +368,20 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     /* Logits are written to device memory and copied out in one transfer:
      * a shader writing straight to host-visible memory goes over PCIe
      * element by element (3.7 ms per step for Qwen2.5's 152k vocabulary on
-     * an A10G). */
-    m->logits = scratch(m, R * (size_t)m->vocab * 4);
-    m->logits_host = vk_buf_new(vk, R * (size_t)m->vocab * 4, VK_BUF_READBACK);
+     * an A10G). A part that does not end the model hands on its hidden
+     * states the same way. */
+    if (m->last) {
+        m->logits = scratch(m, R * (size_t)m->vocab * 4);
+        m->logits_host = vk_buf_new(vk, R * (size_t)m->vocab * 4, VK_BUF_READBACK);
+    } else {
+        m->hidden_host = vk_buf_new(vk, R * (size_t)dim * 4, VK_BUF_READBACK);
+    }
     m->meta = vk_buf_new(vk, R * (size_t)dim * 4 + 2 * R * 4, VK_BUF_UPLOAD);
-    if (!m->rms_final || !m->wcls || !m->freq || !m->kc || !m->vc || !m->x || !m->xb || !m->q || !m->k ||
-        !m->v || !m->att || !m->attn_part || !m->hb || !m->hb2 || !m->logits || !m->logits_host || !m->meta)
+    if (!m->freq || !m->kc || !m->vc || !m->x || !m->xb || !m->q || !m->k || !m->v || !m->att ||
+        !m->attn_part || !m->hb || !m->hb2 || (m->last && (!m->logits || !m->logits_host)) ||
+        (!m->last && !m->hidden_host) || !m->meta)
         FAIL("out of device memory (KV cache or scratch)");
-    m->device_bytes += vk_buf_size(m->logits_host) + vk_buf_size(m->meta);
+    m->device_bytes += vk_buf_size(m->logits_host) + vk_buf_size(m->hidden_host) + vk_buf_size(m->meta);
     vk_busy_reset(vk);   /* /metrics counts steps, not the weight upload */
     return m;
 }
@@ -429,9 +456,10 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
     return vk_model_forward_end(m, logits);
 }
 
-/* Records one step: the layers for n rows, then the final norm and the
- * classifier for the rows that want logits (gathered to the front of xb),
- * copied to logits_host. Returns the number of logits rows. Everything it
+/* Records one step: the part's layers for n rows, then (last part) the
+ * final norm and the classifier for the rows that want logits (gathered to
+ * the front of xb), copied to logits_host, or (any other part) x copied to
+ * hidden_host. Returns the number of logits or hidden rows. Everything it
  * records besides buffer contents is a function of (n, want, split, chunk,
  * attn_kind): step_key names that set for the command-buffer cache. */
 static int record_step(VkModel *m, int n, const unsigned char *want, int split, int chunk,
@@ -495,6 +523,11 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         mm(m, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);            /* x += w2 . h */
         vk_barrier(m->vk);
     }
+    /* A part that does not end the model: its rows' hidden states out. */
+    if (!m->last) {
+        vk_copy(m->vk, m->x, 0, m->hidden_host, 0, (size_t)n * dim * 4);
+        return n;
+    }
     /* Final norm and classifier for the rows that want logits: gather them
      * to the front of xb (row copies), then one matmul. */
     int nw = 0;
@@ -525,7 +558,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
  * constant) and so changes every step. */
 static uint64_t step_key(const VkModel *m, int n, const unsigned char *want, int split, int chunk) {
     if (n <= 0 || n > 0xffff || split > 1 || chunk != 0) return 0;
-    for (int r = 0; want && r < n; r++)
+    for (int r = 0; m->last && want && r < n; r++)
         if (!want[r]) return 0;
     return (1ull << 63) | ((uint64_t)(m->attn_kind == VK_ATTN_GQA) << 62) |
            ((uint64_t)(m->gen & 0xffffffu) << 24) | ((uint64_t)split << 16) | (uint64_t)n;
@@ -533,19 +566,29 @@ static uint64_t step_key(const VkModel *m, int n, const unsigned char *want, int
 
 int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const int *slot,
                            const unsigned char *want, int n, int *fence_fd) {
+    return vk_model_forward_begin_x(m, tokens, NULL, pos, slot, want, n, fence_fd);
+}
+
+int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, const int *pos,
+                             const int *slot, const unsigned char *want, int n, int *fence_fd) {
     *fence_fd = -1;
-    if (!m || n <= 0 || n > m->max_rows) return -1;
+    if (!m || n <= 0 || n > m->max_rows || (m->first ? !tokens : !x)) return -1;
+    if (!m->last) want = NULL;
     m->pending_nw = 0;
     int dim = m->dim;
-    /* Host side: embeddings, positions, slots into the mapped meta buffer. */
+    /* Host side: embeddings (or the previous part's rows), positions, slots
+     * into the mapped meta buffer. */
     char *meta = (char *)vk_buf_map(m->meta);
     float *xh = (float *)meta;
     int *posb = (int *)(meta + (size_t)m->max_rows * dim * 4);
     int *slotb = posb + m->max_rows;
+    if (!m->first) memcpy(xh, x, (size_t)n * dim * 4);
     for (int r = 0; r < n; r++) {
-        int t = tokens[r];
-        if (t < 0 || t >= m->vocab) memset(xh + (size_t)r * dim, 0, (size_t)dim * 4);
-        else g_host->embed_token(xh + (size_t)r * dim, t, m->w->embd_f32, m->w->token_embedding_table, dim);
+        if (m->first) {
+            int t = tokens[r];
+            if (t < 0 || t >= m->vocab) memset(xh + (size_t)r * dim, 0, (size_t)dim * 4);
+            else g_host->embed_token(xh + (size_t)r * dim, t, m->w->embd_f32, m->w->token_embedding_table, dim);
+        }
         posb[r] = pos[r];
         slotb[r] = slot[r];
     }
@@ -582,7 +625,8 @@ float *vk_model_forward_end_view(VkModel *m) {
     if (!m) return NULL;
     if (m->pending_fd) vk_submit_collect(m->vk);
     m->pending_fd = 0;
-    float *l = m->pending_nw > 0 ? (float *)vk_buf_map(m->logits_host) : NULL;
+    float *l = m->pending_nw <= 0 ? NULL
+             : (float *)vk_buf_map(m->last ? m->logits_host : m->hidden_host);
     m->pending_nw = 0;
     return l;
 }
@@ -592,7 +636,8 @@ int vk_model_forward_end(VkModel *m, float *logits) {
     if (m->pending_fd) vk_submit_collect(m->vk);
     m->pending_fd = 0;
     if (m->pending_nw > 0 && logits)
-        memcpy(logits, vk_buf_map(m->logits_host), (size_t)m->pending_nw * m->vocab * sizeof(float));
+        memcpy(logits, vk_buf_map(m->last ? m->logits_host : m->hidden_host),
+               (size_t)m->pending_nw * (m->last ? m->vocab : m->dim) * sizeof(float));
     m->pending_nw = 0;
     return 0;
 }

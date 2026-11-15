@@ -41,6 +41,13 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
  * err) on failure. The context must outlive the model. */
 VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
                          int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
+/* The same for layers [l0, l1) of the model (2026-11-15): only those
+ * layers' weights are uploaded and only their KV allocated. l0 > 0: steps
+ * take hidden-state rows (vk_model_forward_begin_x) instead of embedding
+ * tokens. l1 < n_layers: no final norm or classifier; a step's output is
+ * its rows' hidden states, [n][dim]. */
+VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, int l0, int l1,
+                               int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
 void vk_model_free(VkModel *m);
 
 /* One step. tokens/pos/slot have n entries; want[i] != 0 for rows whose
@@ -59,10 +66,16 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
 int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const int *slot,
                            const unsigned char *want, int n, int *fence_fd);
 int vk_model_forward_end(VkModel *m, float *logits);
+/* begin for any part: tokens when the part starts at layer 0, else x
+ * ([n][dim] hidden states from the part before). want is used by the part
+ * that ends the model only. */
+int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, const int *pos,
+                             const int *slot, const unsigned char *want, int n, int *fence_fd);
 /* end without the copy (2026-11-15): the step's logits rows in place, in the
  * host-visible readback buffer, or NULL when it had none (or on error). The
  * rows stay valid, and may be written (sampling masks them), until the next
- * vk_model_forward_begin. */
+ * vk_model_forward_begin. A part that does not end the model: its hidden
+ * states, [n][dim]. */
 float *vk_model_forward_end_view(VkModel *m);
 
 /* Bytes of device memory the model holds (weights + KV + scratch). */

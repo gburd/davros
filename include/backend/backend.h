@@ -143,6 +143,16 @@ const DvBackendOps *dv_backend_load(const char *name, char *err, size_t err_cap)
 /* The built-in CPU backend. */
 const DvBackendOps *dv_backend_cpu(void);
 
+/* One step through parts 0 .. n-1 of a model, in layer order (2026-11-15):
+ * part 0 gets s's tokens, each later part the previous part's hidden
+ * states, and only the last part sees s->want. Every part but the last is
+ * run to its end here (its fence waited for on this thread); the last is
+ * begun and its fence returned in *fence_fd, as begin does: the caller
+ * waits on it and calls the last part's end. Returns 0, or -1 when a part
+ * failed. NB: the parts do not overlap yet (ROADMAP 5.4). */
+int dv_parts_begin(const DvBackendOps *const *ops, DvPart *const *part, int n, const DvStep *s,
+                   int *fence_fd);
+
 /* The host table dv_backend_load hands a module (for tests that link a
  * backend's objects instead of loading it). */
 const DvHost *dv_backend_host(void);

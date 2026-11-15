@@ -19,7 +19,9 @@
 #include "transformer/embedding.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -180,4 +182,40 @@ const DvBackendOps *dv_backend_load(const char *name, char *err, size_t err_cap)
     }
     pthread_mutex_unlock(&g_lock);
     return ops;
+}
+
+/* Waits for a part's fence (60 s at most) and closes it. Returns 0, or -1
+ * when it did not signal. */
+static int wait_fence(int fd) {
+    struct pollfd pf = { fd, POLLIN, 0 };
+    int r;
+    do r = poll(&pf, 1, 60 * 1000);
+    while (r < 0 && errno == EINTR);
+    close(fd);
+    return r > 0 ? 0 : -1;
+}
+
+int dv_parts_begin(const DvBackendOps *const *ops, DvPart *const *part, int n, const DvStep *s,
+                   int *fence_fd) {
+    *fence_fd = -1;
+    if (n < 1 || !s) return -1;
+    DvStep st = *s;
+    for (int i = 0; i < n; i++) {
+        int fd = -1;
+        st.want = i == n - 1 ? s->want : NULL;
+        if (ops[i]->begin(part[i], &st, &fd) != 0) return -1;
+        if (i == n - 1) {
+            *fence_fd = fd;
+            return 0;
+        }
+        if (fd >= 0 && wait_fence(fd) != 0) {
+            (void)ops[i]->end(part[i]);
+            return -1;
+        }
+        const float *h = ops[i]->end(part[i]);
+        if (!h) return -1;
+        st.tokens = NULL;
+        st.x = h;
+    }
+    return -1;
 }

@@ -282,26 +282,11 @@ static void wait_fence(int fd) {
     close(fd);
 }
 
-/* Runs the planned rows through parts 0 .. n-2 (a device part there is
- * waited for here), feeding each part's hidden states to the next, and
- * begins the last part. Returns 0 with the last part's fence in *fence_fd
- * (-1: already done), or -1 on a failure. */
+/* Runs the planned rows through the parts (backend/backend.h
+ * dv_parts_begin): the last part's fence in *fence_fd. */
 static int parts_begin(BatchCore *bc, int *fence_fd) {
-    int n = bc->opt.n_parts;
-    DvStep s = { bc->last_rows, bc->row_tok, NULL, bc->row_pos, bc->row_slot, NULL };
-    for (int i = 0; i < n; i++) {
-        const DvBackendOps *ops = bc->opt.ops[i];
-        int fd = -1;
-        s.want = i == n - 1 ? bc->row_want : NULL;
-        if (ops->begin(bc->opt.part[i], &s, &fd) != 0) return -1;
-        if (i == n - 1) { *fence_fd = fd; return 0; }
-        if (fd >= 0) wait_fence(fd);
-        const float *h = ops->end(bc->opt.part[i]);
-        if (!h) return -1;
-        s.tokens = NULL;
-        s.x = h;
-    }
-    return -1;
+    DvStep s = { bc->last_rows, bc->row_tok, NULL, bc->row_pos, bc->row_slot, bc->row_want };
+    return dv_parts_begin(bc->opt.ops, bc->opt.part, bc->opt.n_parts, &s, fence_fd);
 }
 
 /* Device parts: plans and begins the step. Returns 1 with the step in

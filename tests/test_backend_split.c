@@ -1,0 +1,304 @@
+/*
+ * tests/test_backend_split.c: a model split into two parts by layer range
+ * (backend/backend.h, 2026-11-15) against the model on one device.
+ *
+ * Model: DAVROS_TEST_MODEL or models/smollm2-q8_0.gguf (skipped when
+ * absent). The split point k is the middle layer (DAVROS_SPLIT_K
+ * overrides).
+ *
+ * Checked:
+ *   1. CPU [0, k) + CPU [k, n) vs one CPU part [0, n): the bits of the
+ *      logits are identical, for a prefill step mixing two slots and for
+ *      32 greedy decode steps (same tokens).
+ *   2. With a Vulkan device (davros-vulkan.so beside this binary, in build/
+ *      or in $DAVROS_BACKEND_PATH; skipped without one): CPU [0, k) + GPU
+ *      [k, n) vs the whole model on the GPU: logits within test_vk_model's
+ *      bounds (relative L2 1e-3, 1e-2 with cooperative matrices) and the
+ *      same greedy 32 tokens. DAVROS_VK_DEVICE=n picks the device.
+ *   3. DAVROS_SPLIT_BENCH=1: decode tok/s at 1 and 16 rows for the whole
+ *      model on the CPU, on the GPU, and split (printed, not checked).
+ *
+ * Parts 1 and 2 also check that a part's output is right when its rows'
+ * slots and positions differ (two sequences in one step).
+ */
+#include "test_harness.h"
+#include "backend/backend.h"
+#include "backend/cpu_backend.h"
+#include "cli/model_load.h"
+#include "math/simd_dispatch.h"
+#include "threading/thread_pool.h"
+#include "transformer/dense_matmul_dispatch.h"
+
+#include <errno.h>
+#include <math.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { SEQ = 128, ROWS = 16, DECODE = 32 };
+
+static LoadedModel M;
+static ThreadPool *TP;
+static int V;
+
+/* A model placed as parts, with the device each part was opened on. */
+typedef struct {
+    const DvBackendOps *ops[2];
+    DvDevice           *dev[2];
+    DvPart             *part[2];
+    int                 n;
+} Placement;
+
+static void placement_free(Placement *pl) {
+    for (int i = pl->n - 1; i >= 0; i--) {
+        pl->ops[i]->part_free(pl->part[i]);
+        pl->ops[i]->close(pl->dev[i]);
+    }
+    pl->n = 0;
+}
+
+/* Adds layers [l0, l1) on ops' device with `slots` KV regions. Returns 0,
+ * or -1 (reason printed). */
+static int place_n(Placement *pl, const DvBackendOps *ops, int l0, int l1, int slots) {
+    char err[256] = "";
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    int index = ops == dv_backend_cpu() || !dv ? -1 : atoi(dv);
+    DvDevice *d = ops->open(index, err, sizeof(err));
+    if (!d) { printf("  (%s: %s)\n", ops->name, err); return -1; }
+    const char *why = ops->supported(d, &M.config, &M.weights, &M.moe_config);
+    DvPartSpec spec = { l0, l1, slots, SEQ, ROWS };
+    DvPart *p = why ? NULL : ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
+    if (!p) {
+        printf("  (%s layers %d-%d: %s)\n", ops->name, l0, l1 - 1, why ? why : err);
+        ops->close(d);
+        return -1;
+    }
+    pl->ops[pl->n] = ops;
+    pl->dev[pl->n] = d;
+    pl->part[pl->n] = p;
+    pl->n++;
+    return 0;
+}
+
+static int place(Placement *pl, const DvBackendOps *ops, int l0, int l1) {
+    return place_n(pl, ops, l0, l1, 2);
+}
+
+/* One step through the placement; the last part's output (logits rows of
+ * the rows that want them). NULL on a failure. */
+static float *run(const Placement *pl, const DvStep *s) {
+    int fd = -1;
+    if (dv_parts_begin(pl->ops, pl->part, pl->n, s, &fd) != 0) return NULL;
+    if (fd >= 0) {
+        struct pollfd pf = { fd, POLLIN, 0 };
+        int r;
+        do r = poll(&pf, 1, 60 * 1000);
+        while (r < 0 && errno == EINTR);
+        close(fd);
+        if (r <= 0) return NULL;
+    }
+    return pl->ops[pl->n - 1]->end(pl->part[pl->n - 1]);
+}
+
+static int argmax(const float *x, int n) {
+    int b = 0;
+    for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i;
+    return b;
+}
+
+static double rel_l2(const float *a, const float *b, int n) {
+    double num = 0, den = 0;
+    for (int i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
+    return sqrt(num / (den > 0 ? den : 1));
+}
+
+/* The trace of a placement: the prefill step's two logits rows (slot 0's
+ * 6 tokens, slot 1's 3, mixed in one step) and DECODE greedy tokens of
+ * slot 0 after it, with their logits. */
+typedef struct {
+    float *prefill;            /* [2][V] */
+    float *decode;             /* [DECODE][V] */
+    int    tokens[DECODE];
+    int    ok;
+} Trace;
+
+static void trace_free(Trace *t) { free(t->prefill); free(t->decode); }
+
+static Trace trace(const Placement *pl) {
+    Trace t;
+    memset(&t, 0, sizeof(t));
+    t.prefill = (float *)malloc((size_t)2 * V * sizeof(float));
+    t.decode = (float *)malloc((size_t)DECODE * V * sizeof(float));
+    if (!t.prefill || !t.decode) return t;
+    static const int tk[9] = { 1, 504, 3458, 314, 260, 3575, 1, 9690, 314 };
+    static const int ps[9] = { 0, 1, 2, 3, 4, 5, 0, 1, 2 }, sl[9] = { 0, 0, 0, 0, 0, 0, 1, 1, 1 };
+    static const unsigned char wt[9] = { 0, 0, 0, 0, 0, 1, 0, 0, 1 };
+    DvStep s = { 9, tk, NULL, ps, sl, wt };
+    float *l = run(pl, &s);
+    if (!l) return t;
+    memcpy(t.prefill, l, (size_t)2 * V * sizeof(float));
+    int tok = argmax(l, V);
+    for (int i = 0; i < DECODE; i++) {
+        int pos = 6 + i, slot = 0;
+        DvStep d = { 1, &tok, NULL, &pos, &slot, NULL };
+        l = run(pl, &d);
+        if (!l) return t;
+        memcpy(t.decode + (size_t)i * V, l, (size_t)V * sizeof(float));
+        tok = argmax(l, V);
+        t.tokens[i] = tok;
+    }
+    t.ok = 1;
+    return t;
+}
+
+static void test_cpu_split(int k) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    Placement whole = { 0 }, split = { 0 };
+    int n = M.config.n_layers;
+    TEST_ASSERT(place(&whole, cpu, 0, n) == 0, "whole model on one CPU part");
+    TEST_ASSERT(place(&split, cpu, 0, k) == 0 && place(&split, cpu, k, n) == 0, "CPU split in two parts");
+    if (whole.n == 1 && split.n == 2) {
+        Trace a = trace(&whole), b = trace(&split);
+        TEST_ASSERT(a.ok && b.ok, "both placements ran");
+        if (a.ok && b.ok) {
+            TEST_ASSERT(memcmp(a.prefill, b.prefill, (size_t)2 * V * sizeof(float)) == 0,
+                        "CPU split: prefill logits bit-identical to one part");
+            TEST_ASSERT(memcmp(a.decode, b.decode, (size_t)DECODE * V * sizeof(float)) == 0,
+                        "CPU split: 32 decode steps' logits bit-identical to one part");
+            TEST_ASSERT(memcmp(a.tokens, b.tokens, sizeof(a.tokens)) == 0, "CPU split: same 32 tokens");
+        }
+        trace_free(&a);
+        trace_free(&b);
+    }
+    placement_free(&whole);
+    placement_free(&split);
+}
+
+static void test_gpu_split(const DvBackendOps *vk, int k) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    Placement whole = { 0 }, split = { 0 };
+    int n = M.config.n_layers;
+    if (place(&whole, vk, 0, n) != 0) { printf("  (no usable Vulkan device) GPU split skipped\n"); return; }
+    printf("  GPU: %s\n", vk->device_name(whole.dev[0]));
+    TEST_ASSERT(place(&split, cpu, 0, k) == 0 && place(&split, vk, k, n) == 0, "CPU + GPU split");
+    if (split.n == 2) {
+        size_t whole_b = vk->part_memory(whole.part[0]), split_b = vk->part_memory(split.part[1]);
+        printf("  GPU memory: whole model %.1f MB, layers %d-%d %.1f MB\n", whole_b / 1e6, k, n - 1, split_b / 1e6);
+        TEST_ASSERT(split_b < whole_b, "a GPU part holds less than the whole model");
+        Trace a = trace(&whole), b = trace(&split);
+        TEST_ASSERT(a.ok && b.ok, "both placements ran");
+        if (a.ok && b.ok) {
+            /* f16 inputs on cooperative-matrix devices (test_vk_model's bound). */
+            double bound = 1e-2, worst = 0;
+            for (int r = 0; r < 2; r++) {
+                double e = rel_l2(b.prefill + (size_t)r * V, a.prefill + (size_t)r * V, V);
+                if (e > worst) worst = e;
+            }
+            for (int i = 0; i < DECODE; i++) {
+                double e = rel_l2(b.decode + (size_t)i * V, a.decode + (size_t)i * V, V);
+                if (e > worst) worst = e;
+            }
+            printf("  CPU + GPU split vs GPU: worst relative L2 %.2e\n", worst);
+            TEST_ASSERT(worst < bound, "CPU + GPU split: logits within the GPU tests' bound");
+            int same = memcmp(a.tokens, b.tokens, sizeof(a.tokens)) == 0;
+            if (!same)
+                for (int i = 0; i < DECODE; i++)
+                    if (a.tokens[i] != b.tokens[i]) {
+                        printf("  diverged at decode step %d: gpu %d split %d\n", i, a.tokens[i], b.tokens[i]);
+                        break;
+                    }
+            TEST_ASSERT(same, "CPU + GPU split: same greedy 32 tokens as the whole model on the GPU");
+        }
+        trace_free(&a);
+        trace_free(&b);
+    }
+    placement_free(&whole);
+    placement_free(&split);
+}
+
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+/* Decode tok/s of a placement at `rows` rows (one per slot), after a
+ * prefill of 4 tokens per slot. */
+static double bench(const Placement *pl, int rows) {
+    int tk[ROWS], ps[ROWS], sl[ROWS];
+    for (int r = 0; r < rows; r++) { tk[r] = 504 + r; sl[r] = r; ps[r] = 0; }
+    for (int p = 0; p < 4; p++) {
+        for (int r = 0; r < rows; r++) ps[r] = p;
+        DvStep s = { rows, tk, NULL, ps, sl, NULL };
+        if (!run(pl, &s)) return 0;
+    }
+    int steps = 0;
+    double t0 = now_s();
+    while (now_s() - t0 < 3.0 && 4 + steps < SEQ) {
+        for (int r = 0; r < rows; r++) ps[r] = 4 + steps;
+        DvStep s = { rows, tk, NULL, ps, sl, NULL };
+        if (!run(pl, &s)) return 0;
+        steps++;
+    }
+    return (double)steps * rows / (now_s() - t0);
+}
+
+/* Decode tok/s at 1 and ROWS rows: the whole model on the CPU, on the GPU,
+ * and split at k (CPU first). */
+static void bench_all(const DvBackendOps *vk, int k) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    int n = M.config.n_layers;
+    struct { const char *name; const DvBackendOps *a, *b; } cases[3] = {
+        { "all CPU", cpu, NULL }, { "all GPU", vk, NULL }, { "CPU+GPU", cpu, vk } };
+    for (int c = 0; c < 3; c++) {
+        if (!cases[c].a || (c > 0 && !vk)) continue;
+        Placement pl = { 0 };
+        int ok = cases[c].b ? place_n(&pl, cases[c].a, 0, k, ROWS) == 0 && place_n(&pl, cases[c].b, k, n, ROWS) == 0
+                            : place_n(&pl, cases[c].a, 0, n, ROWS) == 0;
+        if (ok)
+            printf("  bench %-8s decode: 1 row %.1f tok/s, %d rows %.1f tok/s\n", cases[c].name,
+                   bench(&pl, 1), ROWS, bench(&pl, ROWS));
+        placement_free(&pl);
+    }
+}
+
+int main(void) {
+    tn_simd_init();
+    /* The GPU computes Q8_0 with f32 activations unless integer dots are on:
+     * compare against the same on the CPU (test_vk_model does the same). */
+    setenv("DAVROS_VK_IDOT", "0", 0);
+    setenv("DAVROS_BACKEND_PATH", "build", 0);   /* the module beside ./davros (tests run from the root) */
+    const char *path = getenv("DAVROS_TEST_MODEL");
+    if (!path) path = "models/smollm2-q8_0.gguf";
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("  (no model at %s) skipped\n", path); TEST_SUMMARY(); }
+    fclose(f);
+    TP = threadpool_create(4);
+    memset(&M, 0, sizeof(M));
+    TEST_ASSERT(load_gguf_model(&M, path, true, 0, TP, false) == TN_OK, "load model");
+    V = M.config.vocab_size;
+    cpu_backend_set_pool(TP);
+    int k = getenv("DAVROS_SPLIT_K") ? atoi(getenv("DAVROS_SPLIT_K")) : M.config.n_layers / 2;
+    printf("  split at layer %d of %d\n", k, M.config.n_layers);
+    if (dv_backend_cpu()->supported(NULL, &M.config, &M.weights, &M.moe_config)) {
+        printf("  (model not batchable) skipped\n");
+    } else {
+        test_cpu_split(k);
+        char err[512] = "";
+        const DvBackendOps *vk = dv_backend_load("vulkan", err, sizeof(err));
+        if (!vk) printf("  (%s) GPU split skipped\n", err);
+        else {
+            tn_q8_0_f32_activations = 1;
+            test_gpu_split(vk, k);
+            tn_q8_0_f32_activations = 0;
+        }
+        if (getenv("DAVROS_SPLIT_BENCH")) bench_all(vk, k);
+    }
+    cpu_backend_set_pool(NULL);
+    loaded_model_free(&M);
+    threadpool_destroy(TP);
+    TEST_SUMMARY();
+}

@@ -39,12 +39,12 @@ static const char *vb_supported(const DvDevice *d, const Config *cfg, const Tran
 
 static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerWeights *w,
                               const DvPartSpec *spec, char *err, size_t err_cap) {
-    if (!spec || spec->l0 != 0 || spec->l1 != cfg->n_layers) {
-        if (err && err_cap) snprintf(err, err_cap, "the Vulkan backend runs whole models only");
+    if (!spec) {
+        if (err && err_cap) snprintf(err, err_cap, "no part spec");
         return NULL;
     }
-    return (DvPart *)(void *)vk_model_create(ctx(d), cfg, w, spec->n_slots, spec->max_seq,
-                                             spec->max_rows, err, err_cap);
+    return (DvPart *)(void *)vk_model_create_range(ctx(d), cfg, w, spec->l0, spec->l1, spec->n_slots,
+                                                   spec->max_seq, spec->max_rows, err, err_cap);
 }
 
 static void vb_part_free(DvPart *p) { vk_model_free(model(p)); }
@@ -52,8 +52,8 @@ static size_t vb_part_memory(const DvPart *p) { return vk_model_device_bytes(mod
 
 static int vb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     *fence_fd = -1;
-    if (!s || !s->tokens) return -1;
-    return vk_model_forward_begin(model(p), s->tokens, s->pos, s->slot, s->want, s->n, fence_fd);
+    if (!s) return -1;
+    return vk_model_forward_begin_x(model(p), s->tokens, s->x, s->pos, s->slot, s->want, s->n, fence_fd);
 }
 
 static float *vb_end(DvPart *p) { return vk_model_forward_end_view(model(p)); }
