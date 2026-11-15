@@ -1,5 +1,6 @@
 #include "sampling/rng.h"
 #include "sampling/sampling.h"
+#include "memory/thread_buf.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -35,18 +36,20 @@ static int partition_ge(ProbIndex *c, int n, float tau) {
 }
 
 /*
- * Static candidate buffer: avoids per-call malloc/free (which cost ~1 ms at
- * 128K vocab).  Single-threaded only — generation is always called from one
- * thread, so this is safe.
+ * Candidate buffer kept between calls, one per thread (memory/thread_buf.h):
+ * avoids a per-call malloc/free (which cost ~1 ms at 128K vocab), and two
+ * threads sampling at once do not share it. Grown to the vocabulary, so
+ * no vocabulary size falls back to argmax (2026-11-15: a 200000-entry
+ * static did, for Qwen3.5's 248320).
  */
-#define MAX_VOCAB_SIZE 200000
-static ProbIndex static_candidates[MAX_VOCAB_SIZE];
+static TN_THREAD_LOCAL TnThreadBuf s_candidates;
 
 int sample_top_p(float *logits, int vocab_size, float top_p,
                  unsigned long long *rng_state) {
-  /* Guard: if vocab exceeds static buffer, fall back to argmax */
-  if (vocab_size > MAX_VOCAB_SIZE)
-    return sample_argmax(logits, vocab_size);
+  ProbIndex *cand =
+      (ProbIndex *)tn_thread_buf(&s_candidates, (size_t)vocab_size * sizeof(ProbIndex));
+  if (!cand)
+    return sample_argmax(logits, vocab_size);   /* out of memory (or vocab_size <= 0) */
 
   /* Step 1: Find max for numerical stability */
   float max_val = logits[0];
@@ -72,8 +75,8 @@ int sample_top_p(float *logits, int vocab_size, float top_p,
   for (int i = 0; i < vocab_size; i++) {
     if (logits[i] >= log_threshold) {
       float e = expf(logits[i] - max_val);
-      static_candidates[n].prob  = e;
-      static_candidates[n].index = i;
+      cand[n].prob  = e;
+      cand[n].index = i;
       sum += e;
       n++;
     }
@@ -86,7 +89,7 @@ int sample_top_p(float *logits, int vocab_size, float top_p,
   /* Normalize to probabilities */
   float inv_sum = 1.0f / sum;
   for (int i = 0; i < n; i++)
-    static_candidates[i].prob *= inv_sum;
+    cand[i].prob *= inv_sum;
 
   /* Step 3: sort only a prefix that holds the nucleus. Real logits leave
    * thousands of candidates within 20 nats (40k of SmolLM2's 49k) while the
@@ -99,33 +102,33 @@ int sample_top_p(float *logits, int vocab_size, float top_p,
    * sort everything (the old path). */
   float pmax = 0.0f;
   for (int i = 0; i < n; i++)
-    if (static_candidates[i].prob > pmax) pmax = static_candidates[i].prob;
+    if (cand[i].prob > pmax) pmax = cand[i].prob;
   int m = n;
   for (float tau = pmax * 0.5f; tau > 0.0f && n > 64; tau *= 0.5f) {
     double held = 0.0;
     int cnt = 0;
     for (int i = 0; i < n; i++)
-      if (static_candidates[i].prob >= tau) { held += static_candidates[i].prob; cnt++; }
+      if (cand[i].prob >= tau) { held += cand[i].prob; cnt++; }
     if (cnt > n / 4) break;                       /* flat distribution: sort it all */
-    if (held >= (double)top_p + 1e-3) { m = partition_ge(static_candidates, n, tau); break; }
+    if (held >= (double)top_p + 1e-3) { m = partition_ge(cand, n, tau); break; }
   }
-  qsort(static_candidates, m, sizeof(ProbIndex), compare_prob_desc);
+  qsort(cand, m, sizeof(ProbIndex), compare_prob_desc);
 
   /* Step 4: Accumulate until cumulative >= top_p, find cutoff */
   float cumulative = 0.0f;
   int cutoff = -1;
   for (int i = 0; i < m; i++) {
-    cumulative += static_candidates[i].prob;
+    cumulative += cand[i].prob;
     if (cumulative >= top_p) {
       cutoff = i + 1;
       break;
     }
   }
   if (cutoff < 0 && m < n) {                      /* rounding: fall back to the full sort */
-    qsort(static_candidates, n, sizeof(ProbIndex), compare_prob_desc);
+    qsort(cand, n, sizeof(ProbIndex), compare_prob_desc);
     cumulative = 0.0f;
     for (int i = 0; i < n; i++) {
-      cumulative += static_candidates[i].prob;
+      cumulative += cand[i].prob;
       if (cumulative >= top_p) { cutoff = i + 1; break; }
     }
   }
@@ -134,16 +137,16 @@ int sample_top_p(float *logits, int vocab_size, float top_p,
   /* Step 5: Re-normalize the truncated distribution */
   float trunc_sum = 0.0f;
   for (int i = 0; i < cutoff; i++)
-    trunc_sum += static_candidates[i].prob;
+    trunc_sum += cand[i].prob;
 
   /* Step 6: Sample from the truncated distribution */
   float r = rng_float(rng_state) * trunc_sum;
   float cdf = 0.0f;
-  int result = static_candidates[0].index; /* default to top */
+  int result = cand[0].index; /* default to top */
   for (int i = 0; i < cutoff; i++) {
-    cdf += static_candidates[i].prob;
+    cdf += cand[i].prob;
     if (r < cdf) {
-      result = static_candidates[i].index;
+      result = cand[i].index;
       break;
     }
   }

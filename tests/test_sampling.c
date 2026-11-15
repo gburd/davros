@@ -276,6 +276,26 @@ static void test_top_p_matches_full_sort(void) {
   TEST_ASSERT_EQ(bad, 0, "sample_top_p picks the token a full sort picks");
 }
 
+/* 2026-11-15: vocabularies past 200000 entries (Qwen3.5: 248320) sampled
+ * greedily under top-p, the size of the old static candidate buffer. Two
+ * equal top logits past that index: both must come up. */
+static void test_top_p_large_vocab_samples(void) {
+  enum { V = 248320 };
+  static float a[V];
+  unsigned long long rng;
+  rng_seed(&rng, 7);
+  int seen_lo = 0, seen_hi = 0;
+  for (int trial = 0; trial < 40; trial++) {
+    for (int i = 0; i < V; i++) a[i] = -30.0f;
+    a[210000] = 5.0f;
+    a[240000] = 5.0f;
+    int r = sample_top_p(a, V, 0.9f, &rng);
+    seen_lo |= r == 210000;
+    seen_hi |= r == 240000;
+  }
+  TEST_ASSERT(seen_lo && seen_hi, "top-p samples a 248320-entry vocabulary");
+}
+
 /* ================================================================
  * TEST: Top-k Sampling (Phase 7.4)
  * ================================================================ */
@@ -355,6 +375,7 @@ int main(void) {
   RUN_TEST(test_top_p_deterministic_peak);
   RUN_TEST(test_top_p_full_distribution);
   RUN_TEST(test_top_p_matches_full_sort);
+  RUN_TEST(test_top_p_large_vocab_samples);
 
   RUN_TEST(test_top_k_deterministic);
   RUN_TEST(test_top_k_range);
