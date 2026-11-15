@@ -8,6 +8,7 @@
 #include "distributed/dist_plan.h"
 #include "core/moe_config.h"
 #include "core/debug.h"
+#include "core/platform.h"
 #include "core/step_timing.h"
 #include "math/parallel_matmul.h"
 #include "math/matmul_q2_0.h"
@@ -25,13 +26,14 @@
 /*
  * Lightweight per-component profiling, activated by TN_PROFILE=1.
  * Accumulates time across all tokens, prints summary on every Nth token.
- * Zero cost when disabled (checked once at first call).
+ * Zero cost when disabled (checked once at first call). The sums are per
+ * thread: each thread running forward passes prints its own.
  */
 static int g_profile_enabled = -1; /* -1 = unchecked */
-static int64_t g_prof_embed_ns, g_prof_attn_ns;
-static int64_t g_prof_norm_ns, g_prof_cls_ns, g_prof_total_ns;
-static int64_t g_prof_attn_only_ns, g_prof_ffn_only_ns;
-static int g_prof_tokens;
+static TN_THREAD_LOCAL int64_t g_prof_embed_ns, g_prof_attn_ns;
+static TN_THREAD_LOCAL int64_t g_prof_norm_ns, g_prof_cls_ns, g_prof_total_ns;
+static TN_THREAD_LOCAL int64_t g_prof_attn_only_ns, g_prof_ffn_only_ns;
+static TN_THREAD_LOCAL int g_prof_tokens;
 
 static inline int64_t prof_now(void) {
     struct timespec ts;
