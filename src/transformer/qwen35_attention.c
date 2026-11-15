@@ -38,8 +38,9 @@
 #include <math.h>
 #include <string.h>
 
-/* Q35_MAX_* (fixed buffer bounds) are in the header; moe_config_from_gguf()
- * refuses shapes past them. */
+/* Q35_MAX_* (shape bounds) are in the header; moe_config_from_gguf()
+ * refuses shapes past them. v_pred/delta below are stack arrays of
+ * Q35_MAX_HEAD_DIM. */
 
 /* ── Partial-rotary RoPE, NEOX/rotate-half pairing ───────────────────────
  * Pairs dimension i with i+rope_dim/2 (NOT this file's sibling rope.c /
@@ -76,10 +77,11 @@ static void q35_full_attn_forward(RunState *s, const TransformerWeights *w,
     int kv_width  = n_kv_h * head_dim;
     int max_seq   = s->max_seq_len;
 
-    static float q_full[Q35_MAX_Q_WIDTH];
-    static float k_buf[Q35_MAX_KV_WIDTH];
-    static float v_buf[Q35_MAX_KV_WIDTH];
-    static float attn_concat[Q35_MAX_HEADS * Q35_MAX_HEAD_DIM];
+    /* this RunState's scratch, sized by q35_run_state_alloc() */
+    float *q_full = s->q35_q;
+    float *k_buf = s->q35_k;
+    float *v_buf = s->q35_v;
+    float *attn_concat = s->q35_attn_out;
 
     /* Step 1: RMSNorm */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
@@ -194,13 +196,14 @@ static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
     int conv_dim   = key_dim * 2 + value_dim;
     float eps      = cfg->rms_norm_eps;
 
-    static float qkv_mixed[Q35_MAX_CONV_DIM];
-    static float z[Q35_MAX_KV_WIDTH];
-    static float beta[Q35_MAX_HEADS];
-    static float alpha[Q35_MAX_HEADS];
-    static float g_exp[Q35_MAX_HEADS];
-    static float conv_out[Q35_MAX_CONV_DIM];
-    static float core_out[Q35_MAX_KV_WIDTH];
+    /* this RunState's scratch, sized by q35_run_state_alloc() */
+    float *qkv_mixed = s->q35_qkv;
+    float *z = s->q35_z;
+    float *beta = s->q35_beta;
+    float *alpha = s->q35_alpha;
+    float *g_exp = s->q35_g_exp;
+    float *conv_out = s->q35_conv_out;
+    float *core_out = s->q35_core_out;
 
     /* Step 1: RMSNorm */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;

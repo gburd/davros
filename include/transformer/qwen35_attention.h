@@ -7,9 +7,11 @@
 #include "core/weights.h"
 #include "threading/thread_pool.h"
 
-/* Bounds of qwen35_attention.c's fixed static buffers (Bonsai-27B's largest
- * is q_full = 12288, conv_dim = 10240). gguf_loader.c refuses files whose
- * shape exceeds them (2026-11-10). */
+/* Largest shape qwen35_attention.c accepts (Bonsai-27B's largest is
+ * q_full = 12288, conv_dim = 10240). gguf_loader.c refuses files whose
+ * shape exceeds them (2026-11-10). The per-token scratch is sized from the
+ * model (q35_run_state_alloc); Q35_MAX_HEAD_DIM also bounds two stack
+ * arrays of the recurrence. */
 #define Q35_MAX_Q_WIDTH   16384   /* 2 * n_heads * head_dim ([Q | gate]) */
 #define Q35_MAX_KV_WIDTH   8192   /* n_kv_heads * head_dim; ssm.inner_size */
 #define Q35_MAX_CONV_DIM  16384   /* 2 * group_count * state_size + inner_size */

@@ -78,6 +78,15 @@ typedef struct {
   float **q35_conv_state;   /* [n_layers] linear-attn: [conv_kernel-1][conv_dim] history */
   float **q35_recur_state;  /* [n_layers] linear-attn: [n_v_heads][state_size][state_size] */
   float  *q35_rope_freq;    /* [attn_rope_dim/2] shared partial-rotary freq table */
+  /* One token's scratch (qwen35_attention.c), sized from the MoEConfig.
+   * Full-attention layers: */
+  float  *q35_q;            /* [2 * n_heads * attn_head_dim] [Q | gate] per head */
+  float  *q35_k, *q35_v;    /* [n_kv_heads * attn_head_dim] */
+  float  *q35_attn_out;     /* [n_heads * attn_head_dim] */
+  /* linear-attention (Gated DeltaNet) layers: */
+  float  *q35_qkv, *q35_conv_out;   /* [conv_dim] before / after the conv1d */
+  float  *q35_z, *q35_core_out;     /* [ssm_inner_size] gate, recurrence output */
+  float  *q35_beta, *q35_alpha, *q35_g_exp;   /* [ssm_time_step_rank] */
 
   /* Qwen3-MoE attention state (see MoEConfig.has_qk_norm). NULL for all
    * other models. Same class of fix as q35_key_cache above: this arch's

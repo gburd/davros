@@ -142,6 +142,30 @@ TernaryError q35_run_state_alloc(RunState *s, const Config *cfg,
         }
     }
 
+    /* One token's scratch for qwen35_attention.c. */
+    {
+        size_t q_w   = 2 * (size_t)cfg->n_heads * (size_t)head_dim;
+        size_t kv_w  = (size_t)n_kv_h * (size_t)head_dim;
+        size_t out_w = (size_t)cfg->n_heads * (size_t)head_dim;
+        s->q35_q        = (float *)tn_aligned_calloc(q_w, sizeof(float), 64);
+        s->q35_k        = (float *)tn_aligned_calloc(kv_w, sizeof(float), 64);
+        s->q35_v        = (float *)tn_aligned_calloc(kv_w, sizeof(float), 64);
+        s->q35_attn_out = (float *)tn_aligned_calloc(out_w, sizeof(float), 64);
+        s->q35_qkv      = (float *)tn_aligned_calloc((size_t)conv_dim, sizeof(float), 64);
+        s->q35_conv_out = (float *)tn_aligned_calloc((size_t)conv_dim, sizeof(float), 64);
+        s->q35_z        = (float *)tn_aligned_calloc((size_t)value_dim, sizeof(float), 64);
+        s->q35_core_out = (float *)tn_aligned_calloc((size_t)value_dim, sizeof(float), 64);
+        s->q35_beta     = (float *)tn_aligned_calloc((size_t)n_v_heads, sizeof(float), 64);
+        s->q35_alpha    = (float *)tn_aligned_calloc((size_t)n_v_heads, sizeof(float), 64);
+        s->q35_g_exp    = (float *)tn_aligned_calloc((size_t)n_v_heads, sizeof(float), 64);
+        if (!s->q35_q || !s->q35_k || !s->q35_v || !s->q35_attn_out || !s->q35_qkv ||
+            !s->q35_conv_out || !s->q35_z || !s->q35_core_out || !s->q35_beta ||
+            !s->q35_alpha || !s->q35_g_exp) {
+            q35_run_state_free(s, cfg, mc);
+            return TN_ERR_OOM;
+        }
+    }
+
     /* Shared partial-rotary RoPE frequency table, sized for rope_dim (64),
      * NOT head_dim (256) — mirrors mla_rope_freq's fix for the same class
      * of bug (see mla_run_state.c header comment). */
@@ -176,6 +200,13 @@ void q35_run_state_free(RunState *s, const Config *cfg, const MoEConfig *mc) {
     if (s->q35_rope_freq) {
         tn_aligned_free(s->q35_rope_freq);
         s->q35_rope_freq = NULL;
+    }
+    float **scratch[] = { &s->q35_q, &s->q35_k, &s->q35_v, &s->q35_attn_out, &s->q35_qkv,
+                          &s->q35_conv_out, &s->q35_z, &s->q35_core_out, &s->q35_beta,
+                          &s->q35_alpha, &s->q35_g_exp };
+    for (size_t i = 0; i < sizeof(scratch) / sizeof(scratch[0]); i++) {
+        tn_aligned_free(*scratch[i]);
+        *scratch[i] = NULL;
     }
     (void)mc;
 }
