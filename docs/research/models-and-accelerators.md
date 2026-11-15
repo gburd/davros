@@ -80,10 +80,10 @@ Effort scale used below: **S** = under 1 engineer-week, **M** = 1 to 4 weeks, **
       today). S to M.
    2. Add the backend vtable and wrap the CPU path in it. M.
    3. **Vulkan** as the first GPU backend: portable, pollable fences on Mesa, CI on lavapipe, and
-      runs on floki's Arc iGPU. M to L.
+      runs on wixi's Arc iGPU (Lunar Lake). M to L.
    4. **Metal**. M to L.
    5. **CUDA**, with HIP built from the same sources. L.
-   6. Intel NPU through **OpenVINO** as an experimental prefill or small-model backend on floki.
+   6. Intel NPU through **OpenVINO** as an experimental prefill or small-model backend on wixi.
       M to L.
 
    Defer Core ML/ANE, Hexagon, XDNA, ONNX Runtime and IREE.
@@ -776,7 +776,11 @@ drivers is UNVERIFIED.
   Windows 11 Arm64 Snapdragon and Linux WSL2 Intel as supported hosts
   (docs/backend/OPENCL.md:35-39).
 
-#### Intel NPU (Lunar Lake "AI Boost", floki)
+#### Intel NPU (Lunar Lake "AI Boost", wixi)
+
+Correction 2026-11-15: earlier drafts put this NPU on floki. floki is an Alder Lake i7-12800H
+(Iris Xe and an RTX 3070 Ti) with no NPU; the Lunar Lake host is wixi (Core Ultra 7 258V),
+which runs WSL2 today, where `/dev/accel` does not exist.
 
 - **Stack:**
   - kernel `intel_vpu` (drivers/accel/ivpu) exposing `/dev/accel/accel*`;
@@ -802,7 +806,7 @@ drivers is UNVERIFIED.
 - **Memory:** UMA. The ivpu uapi has `BO_CREATE_FROM_USERPTR` (`ivpu_accel.h:28`).
 - **Licensing:** driver MIT, OpenVINO Apache-2.0.
 - **Platforms:** Linux and Windows.
-- **What already ran on floki:** libxtc-examples 14 ran only a Level Zero copy chain on the NPU,
+- **What already ran:** libxtc-examples 14 ran only a Level Zero copy chain on the NPU,
   not inference. Its README says this outright, and says the current backends were not re-run
   on hardware after their last change.
 
@@ -1081,7 +1085,7 @@ are loaded only where they are installed.
   - Vulkan on lavapipe on ubuntu runners (llama.cpp `build-vulkan.yml:99-112`);
   - Metal on the existing macOS job (`.github/workflows/ci.yml:79-81`); whether GitHub macOS
     runners expose a usable Metal device is UNVERIFIED;
-  - Level Zero and NPU as a manual gate on floki;
+  - Level Zero and NPU as a manual gate on wixi;
   - CUDA on a self-hosted or cloud runner when that backend exists.
 - **Concurrency:** extend 14_hetero_batching's self-test idea. A fake backend that completes
   through each `dv_wait` kind, run under libxtc's simulator where possible (FUTURE kind only).
@@ -1098,11 +1102,11 @@ are loaded only where they are installed.
 | 0d | Reentrancy (1.12) and KV-layout unification | M | Prerequisite for any concurrent device |
 | 1 | Models, CPU first: Llama 3.x (B11), Mixtral/Llama 4-light (B13), Gemma 2/3 (B6-B9), Phi-3/4-mini (B5, B11), GPT-OSS (B6, B9, B12, B13, B16), OLMo2/Granite/Command-R (B7, B8, B10), embeddings (B20) | M each, about L in total | Covers most of what users download; every block is a CPU reference for later backends |
 | 2 | Backend core: `dv_backend` vtable, CPU backend wrapper, layer-range submit, recipe for the dense family, xtc_batch async integration, parity harness, `dlopen` packaging | M | Needed before the first GPU backend |
-| 3 | **Vulkan** backend (dense family first: Q4_K, Q6_K, Q8_0, F16, I2_S; then MoE gather) | M-L | Portable across NVIDIA/AMD/Intel GPUs on Linux and Windows, and runs on floki's Arc iGPU (Xe2 support in Mesa ANV is UNVERIFIED); pollable SYNC_FD on Mesa matches libxtc's FENCE path; CI without GPU hardware via lavapipe |
+| 3 | **Vulkan** backend (dense family first: Q4_K, Q6_K, Q8_0, F16, I2_S; then MoE gather) | M-L | Portable across NVIDIA/AMD/Intel GPUs on Linux and Windows, and runs on wixi's Arc iGPU (Xe2 support in Mesa ANV is UNVERIFIED); pollable SYNC_FD on Mesa matches libxtc's FENCE path; CI without GPU hardware via lavapipe |
 | 4 | **Metal** backend | M-L | Apple users; UMA plus `bytesNoCopy` over the mmap avoids copies; first needs NEON kernels for k-quants (B23) so the CPU reference and fallback on Mac are usable |
 | 5 | DeepSeek-V3/R1/Kimi-K2: B14a/B14b/B15, split GGUF, MoE CPU offload with GPU attention | L | Depends on steps 2-4 to be practical; a strong use of davros's MoE CPU work |
 | 6 | **CUDA** backend (HIP from the same sources); cuBLAS for prefill | L | Servers; highest performance per device, but proprietary toolchain and no native fd |
-| 7 | **Intel NPU via OpenVINO** on floki: compile the recipe for a small dense model (Qwen3-0.6B / Llama-3.2-1B, Q4_0) or prefill chunks only; FUTURE completion | M-L, experimental | Hardware is available; llama.cpp shows these models pass on a Lunar Lake NPU; static-graph limits keep it as an offload device, not the main path |
+| 7 | **Intel NPU via OpenVINO** on wixi: compile the recipe for a small dense model (Qwen3-0.6B / Llama-3.2-1B, Q4_0) or prefill chunks only; FUTURE completion | M-L, experimental | Hardware is available; llama.cpp shows these models pass on a Lunar Lake NPU; static-graph limits keep it as an offload device, not the main path |
 | 8 | Safetensors + config.json loader; FP8 and MXFP4 import; AWQ/GPTQ repack | M + S-M | New releases ship in safetensors first |
 | 9 | Vision done properly (B21, mmproj GGUF), then Whisper (B22) | L each | The current vision code has to be rewritten first |
 | Deferred | Core ML/ANE (encoders only), Hexagon (Android is not a target), XDNA (watch it; it has a real fd path), ONNX Runtime and IREE (no GGUF quant support; need per-model graph export), RWKV, DeepSeek-V3.2/V4 sparse attention, Gemma 4 extras | — | Low value or high cost for current users |
@@ -1130,7 +1134,7 @@ ported kernel logic.
 - Root cause of the 29 Jinja failures, beyond the exception text.
 - Vulkan SYNC_FD export on NVIDIA and AMD proprietary drivers, on MoltenVK, and on Windows.
 - Which OpenCL drivers implement `cl_khr_external_semaphore_sync_fd`.
-- Whether floki's compute-runtime implements `zeCommandListAppendHostFunction`.
+- Whether wixi's compute-runtime implements `zeCommandListAppendHostFunction`.
 - The ivpu dma-buf → sync_file path; the XDNA syncobj point semantics and XRT exposure.
 - ANE operator and precision limits; Core ML performance for LLM decode.
 - Qualcomm QAIRT / Hexagon SDK license terms.

@@ -17,6 +17,8 @@
   engine code against davros's 86k).
 - README, project-overview and the adapters (AGENTS.md, CLAUDE.md, gemini/GEMINI.md,
   copilot-instructions) no longer call davros CPU-only or dependency-free.
+- Owner answers folded in: placement first in the priorities, a "Benchmark hosts" section, the
+  GPU order kept, `dlopen` backends (5.1). The models report's NPU host corrected to wixi.
 - Why: owner direction 2026-11-15 (decision log).
 
 ### 2026-11-15 — CPU decode: Q8_0 classifier, fused Q/K/V and gate/up

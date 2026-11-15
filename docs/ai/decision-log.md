@@ -37,6 +37,16 @@
   the compute (`vllm/config/offload.py:23-31`). No engine compared keeps CPU and GPU computing
   on one model at once.
 - Closed the open question on the design review's fixes (design §7 q14): all landed in P1-P3.
+- Owner answers to the plan's questions, the same day: (1) placement across CPU, GPU and NPU
+  (5.4) is the first priority, ahead of batched GPU decode and the scheduler core; (2) the
+  benchmark hosts are the ROADMAP's "Benchmark hosts" table (proposed by me, accepted as
+  proposed): one reference host per class, efficiency measured in every run (tokens per
+  second per device busy share, peak RSS and VRAM, joules per token from RAPL or
+  `nvidia-smi`); (3) the GPU backend order stays Vulkan, Metal, CUDA/HIP; (4) every GPU and
+  NPU backend is a `dlopen` module, Vulkan first, so the main binary links no vendor runtime.
+  The release binary links glibc dynamically, so `dlopen` works in it as built today.
+- Correction: the Lunar Lake NPU host is wixi (Core Ultra 7 258V, WSL2 today), not floki
+  (Alder Lake, no NPU), as the models report had said.
 
 ### 2026-11-12 — Phase 2 adoption: request-proc lifetime, registry names, services, stats
 

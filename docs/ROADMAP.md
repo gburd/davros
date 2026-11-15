@@ -155,18 +155,18 @@ same week, take the one that comes first in [Priorities](#priorities).
 
 ### Priorities
 
-The order below follows the measured gaps and the aim. Placing work across devices (5.4)
-comes early because it is the claim no competitor makes: on the hosts measured, every engine
-compared runs a model on one kind of device and leaves the others idle.
+Placing work across devices comes first (owner, 2026-11-15). It is the claim no competitor
+makes: every engine compared runs a model on one kind of device and leaves the others idle.
+After it, the order follows the measured gaps.
 
-1. **Batched GPU decode** (5.2). davros serves half of what the CUDA engines serve at 16
+1. **Placement across CPU, GPU and NPU** (5.4, 5.7), with what it needs first: reentrancy
+   (1.5), the backend vtable (5.1) and one device-worker protocol (2.9).
+2. **Batched GPU decode** (5.2). davros serves half of what the CUDA engines serve at 16
    requests on the L4.
-2. **The scheduler core** (3.3a–c, 3.6). Paged KV, block prefix cache and preemption, with a
+3. **The scheduler core** (3.3a–c, 3.6). Paged KV, block prefix cache and preemption, with a
    token-budget step. Every serving feature after this sits on it.
-3. **Batched forward for every architecture** (1.5, 3.1). MoE, MLA, QK-norm, hybrid and SSM
-   models serve one request at a time today.
-4. **Placement across CPU, GPU and NPU** (5.4, 5.7). It needs the backend vtable (5.1) and
-   reentrancy (1.5).
+4. **Batched forward for every architecture** (3.1). MoE, MLA, QK-norm, hybrid and SSM models
+   serve one request at a time today.
 5. **Model coverage** (5.9): Llama 3.1 RoPE factors first, then Mixtral, Gemma, Phi, GPT-OSS
    and embeddings, then DeepSeek-V3 and newer.
 6. **API surface** (3.4, 3.5, 3.10, 3.12): tools, JSON schema, `logprobs`, `n`, embeddings,
@@ -174,6 +174,27 @@ compared runs a model on one kind of device and leaves the others idle.
 7. **CPU kernels** (3.2): prefill toward llama.cpp's AMX repack, FFN bandwidth, ARM NEON for
    every quant.
 8. **Platforms** (Stage 4), starting with CI on Codeberg.
+
+### Benchmark hosts
+
+"Fastest" and "most resource-efficient" are claimed per host class, against the engines that
+run there, with the same client and workload (`tools/bench_serve.py`). Each class has a
+reference host that every comparison reruns on, so the numbers stay comparable over time.
+
+| Class | Reference host | Compared against | Why |
+|---|---|---|---|
+| Server CPU | EC2 c7i.8xlarge (Xeon 8488C, AMX); later c7a (AMD) and c8g (Graviton) of the same size | llama.cpp, vLLM CPU, SGLang CPU | the baseline already measured three times; AMD and ARM keep the kernels honest |
+| Datacenter GPU | EC2 g6.xlarge (L4 24 GB); g6e.xlarge (L40S 48 GB) for 7B+ | vLLM, SGLang, TensorRT-LLM, llama.cpp | the CUDA engines' home ground |
+| Several GPUs | EC2 g6e.12xlarge (4× L40S) | vLLM, SGLang and TensorRT-LLM with tensor parallel; ds4 | ds4's tested setup is four or eight L40S cards (`docs/CUDA_MULTI_GPU.md`), so this is the one place a ds4 comparison on its own models is possible without Apple hardware |
+| Mixed CPU + GPU, model larger than VRAM | floki (i7-12800H, 62 GB, RTX 3070 Ti 8 GB) | llama.cpp `-ngl` and `--n-cpu-moe`, vLLM `cpu_offload_gb` | the case placement (5.4) exists for: a consumer machine with a small GPU |
+| Laptop with an NPU | wixi (Core Ultra 7 258V: Arc 140V and NPU) | llama.cpp with its OpenVINO backend | all three kinds of processor in one machine; WSL2 today, needs native Linux for the NPU |
+| Apple Silicon | none yet; EC2 mac-m4pro.metal (48 GB) has too little memory for ds4's smallest model (42 GiB resident) | llama.cpp Metal, ds4, vLLM and SGLang on MLX | after Metal (5.3); a 64 GB or larger Mac is needed for ds4 |
+
+Rules for every run (from the 2026-11-12 lessons): interleave the engines, at least two rounds,
+fresh prompts per round, report mean and spread, record the host's governor and turbo state,
+and keep raw data under `benchmark_results/`. "Resource-efficient" is measured with each run:
+tokens per second per device busy share, peak RSS and VRAM, and joules per token where the
+host exposes energy counters (RAPL on the Intel hosts, `nvidia-smi` power on the GPUs).
 
 ### Stage 1: Correctness before features
 
@@ -433,7 +454,12 @@ and a placement planner decides which device runs which layers and which rows.
 
 1. **Backend vtable** (models §4.2) with the CPU path wrapped in it: `submit(layer range,
    rows)`, a completion per step, per-device KV, memory accounting. Needs reentrancy (1.5) and
-   one KV descriptor for the four KV layouts (models §1.2). Vulkan moves behind it. (M)
+   one KV descriptor for the four KV layouts (models §1.2). Each GPU and NPU backend is a
+   `dlopen` module behind it (decision 2026-11-15): one versioned entry point, the module
+   found next to the binary or on a search path, and a clear message when a device is asked
+   for and its module or runtime is missing. Vulkan moves out of the binary first, so `make
+   VULKAN=1` builds the module and the main binary no longer links `libvulkan`. The release
+   ships the modules beside the binary. (M)
 2. **Vulkan to full coverage.** In order of measured gap:
    - batched decode: per-token time grows from 9.8 to 44.8 ms going from 1 to 16 rows,
      against 14.6 to 23.5 for the CUDA engines (the Q8_0 matvec's time grows with the rows;
@@ -478,7 +504,7 @@ and a placement planner decides which device runs which layers and which rows.
    parallel inside pairs of GPUs with pipeline across pairs (ds4 §4.7, vLLM/SGLang TP). Later,
    tensor parallel between two hosts over RDMA with TCP fallback, the verbs library loaded with
    `dlopen` (ds4 §4.5). One device thread per GPU; the loop sees only step completions. (L)
-7. **NPUs.** Intel NPU through OpenVINO (floki and wixi, Lunar Lake): static graphs with a
+7. **NPUs.** Intel NPU through OpenVINO (wixi, Lunar Lake; floki has no NPU): static graphs with a
    fixed prefill chunk, Q4_0 (models §3.2). Used by the planner for prefill chunks and small
    models first. Then AMD XDNA (it has a pollable fence) and Apple's Neural Engine for
    encoders. (M–L, experimental)
@@ -590,14 +616,11 @@ Settled by the owner, 2026-11-15:
 |---|---|
 | What davros is for | The most capable, fastest and most resource-efficient engine of the ones compared, using every processor on the host for the model it serves (see [The aim](#the-aim)). |
 | Dependencies | libxtc is a required dependency. GPU and NPU runtimes are optional and loaded when the hardware is present. |
+| Backends | Each GPU and NPU backend is a `dlopen` module (`davros-vulkan.so`, later Metal, CUDA, HIP, OpenVINO), so the main binary carries no vendor runtime or licence and runs on a host without one. The CPU backend stays in the binary (5.1). |
+| GPU backend order | Kept: Vulkan, then Metal, then CUDA/HIP (5.2, 5.3, 5.5). |
+| Benchmark hosts | See [Benchmark hosts](#benchmark-hosts). |
 | Concurrency model | libxtc's, everywhere (Stage 2.8–2.15). |
 | Comparison set | vLLM, SGLang, TensorRT-LLM, LMDeploy, Ollama/llama.cpp, nano-vllm and ds4. |
-
-Still open:
-
-1. Backends as `dlopen` modules so the main binary stays MIT-only? (models §4.6)
-2. Which machines count for "fastest"? The measured comparisons so far use an EC2 Xeon and an
-   L4. ds4's models need 64 GB or more of unified memory, or several GPUs.
 
 Closed: the fixes from the design review (design §7 q14) all landed in P1–P3 (the engine's
 monotonic deadlines, `conn_io` deadlines in tensor RPC and HTTP, an atomic
