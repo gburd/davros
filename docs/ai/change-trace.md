@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-15. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-15 — Llama 3.1+ RoPE frequency factors
+- `config_from_gguf` reads `rope_freqs.weight` (F32, `rope.dimension_count / 2` or head
+  width / 2 values; anything else refused) into `Config.rope_freq_factors` (a pointer into the
+  mapped file) and `rope_n_freq_factors`; `rope_precompute_freqs_ff` divides the base
+  frequencies by them (llama.cpp `ggml_rope_cache_init` divides each pair's angle by its
+  factor). The generic RunState table and the Vulkan model's table use it; MLA, Qwen3.5 and
+  Qwen3-MoE tables are unchanged (their models carry no factors). The unused-tensor report no
+  longer names `rope_freqs.weight`.
+- Measured on the EC2 dev host, Llama-3.2-1B-Instruct Q8_0, wikitext-2, one chunk: ctx 12288
+  PPL 16.0522 (master) -> 9.5057 (llama.cpp 9.4967); ctx 2048 11.8736 (llama.cpp 11.8592).
+- Test: `test_gguf_loader_checks` checks the factors reach the config and divide the RunState
+  table, and that a wrong-size tensor is refused; with the factors dropped in `run_state.c` it
+  fails. A forward-pass comparison on the 1-layer fixture did not work as a test: its
+  attention is nearly uniform at 3 positions, so the angles changed the logits by 1e-6.
+
 ### 2026-11-15 — ROADMAP restated around the owner's aim; ds4 evaluated
 - `docs/ROADMAP.md`: new "The aim" and "Where davros stands" sections (measured numbers, a
   feature matrix against vLLM, SGLang, TensorRT-LLM, llama.cpp and ds4 with the closing plan

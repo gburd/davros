@@ -11,6 +11,7 @@
 #include "core/weights.h"
 #include "math/simd_dispatch.h"
 #include "core/run_state.h"
+#include "math/rope.h"
 #include "transformer/forward.h"
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
@@ -234,12 +235,52 @@ static void test_missing_data_fails(void) {
 
 static void test_unused_tensors_counted(void) {
     GGUFHeader *h = build_llama("llama", 0);
-    tensor_f32(h, "rope_freqs.weight", 2, 0);
+    tensor_f32(h, "rope_freqs.weight", 2, 0);   /* used since 2026-11-15 */
     tensor_f32(h, "blk.0.something_new.weight", D, 0);
     Loaded L;
     TEST_ASSERT(load(h, &L) == TN_OK, "extra tensors do not fail the load");
-    TEST_ASSERT(weights_gguf_last_unused_count() == 2, "two unused tensors reported");
+    TEST_ASSERT(weights_gguf_last_unused_count() == 1, "one unused tensor reported");
     unload(&L, h);
+}
+
+/* ── RoPE frequency factors (Llama 3.1+) ─────────────────────────────── */
+
+/* The loader keeps the factors in Config, and every RunState's RoPE table
+ * is the base table divided by them (what llama.cpp's freq_factors do to
+ * each pair's angle), so attention rotates by the factored angles. The
+ * forward pass itself is the same code with another table. */
+static void test_rope_freqs_applied(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    tensor_f32(h, "rope_freqs.weight", (D / H) / 2, 0);
+    float *f = (float *)find_mut(h, "rope_freqs.weight")->data;
+    f[0] = 1.0f;
+    f[1] = 8.0f;
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK, "a model with rope_freqs.weight loads");
+    TEST_ASSERT(L.cfg.rope_freq_factors == f && L.cfg.rope_n_freq_factors == 2,
+                "the factors are kept in the config");
+    RunState s;
+    L.cfg.seq_len = 8;
+    TEST_ASSERT(run_state_alloc(&s, &L.cfg, L.cfg.seq_len) == TN_OK, "run state");
+    float base[2];
+    rope_precompute_freqs(base, D / H, L.cfg.rope_theta);
+    TEST_ASSERT(s.rope_freq[0] == base[0] && fabsf(s.rope_freq[1] - base[1] / 8.0f) < 1e-9f,
+                "the RoPE table is divided by the factors");
+    run_state_free(&s);
+    unload(&L, h);
+
+    GGUFHeader *h2 = build_llama("llama", 0);
+    TEST_ASSERT(load(h2, &L) == TN_OK && !L.cfg.rope_freq_factors, "no factors without the tensor");
+    unload(&L, h2);
+}
+
+static void test_rope_freqs_wrong_size_refused(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    tensor_f32(h, "rope_freqs.weight", 3, 0);   /* head width 4: two pairs */
+    Config cfg;
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_INVALID_WEIGHTS, "a rope_freqs of the wrong size is refused");
+    free_bufs();
+    free(h);
 }
 
 /* ── architecture allow-list ──────────────────────────────────────────── */
@@ -756,6 +797,8 @@ int main(void) {
     RUN_TEST(test_embedding_rows_past_vocab_load);
     RUN_TEST(test_missing_data_fails);
     RUN_TEST(test_unused_tensors_counted);
+    RUN_TEST(test_rope_freqs_applied);
+    RUN_TEST(test_rope_freqs_wrong_size_refused);
     RUN_TEST(test_supported_archs_load);
     RUN_TEST(test_unknown_arch_refused);
     RUN_TEST(test_llama_with_experts_refused);

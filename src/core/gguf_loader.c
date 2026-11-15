@@ -432,6 +432,27 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * llama-family GGUFs have Q/K permuted for NORM; Qwen/Phi/Gemma/BitNet/...
      * keep NEOX. 2026-10-18: everything used NORM before — wrong for those. */
     cfg->rope_layout   = rope_layout_for_arch(hdr->arch);
+    /* Llama 3.1+ frequency factors (rope_freqs.weight, one F32 per rotary
+     * pair). Ignored before 2026-11-15, which changed long-context output;
+     * a tensor of another type or size is refused rather than misread. */
+    {
+        const GGUFTensor *rf = gguf_find_tensor(hdr, "rope_freqs.weight");
+        if (rf) {
+            uint64_t n = tensor_elems(rf), want = (uint64_t)(cfg->dim / (cfg->n_heads > 0 ? cfg->n_heads : 1)) / 2;
+            char kl[128];
+            snprintf(kl, sizeof(kl), "%s.rope.dimension_count", hdr->arch);
+            uint32_t rot = gguf_meta_u32(hdr, kl, 0);
+            if (rot > 0) want = rot / 2;
+            if (rf->type != GGUF_TYPE_F32 || n != want || !rf->data) {
+                fprintf(stderr, "[gguf_loader] rope_freqs.weight must be %llu F32 values "
+                                "(got %llu of type %d)\n", (unsigned long long)want,
+                        (unsigned long long)n, (int)rf->type);
+                return TN_ERR_INVALID_WEIGHTS;
+            }
+            cfg->rope_freq_factors = (const float *)rf->data;
+            cfg->rope_n_freq_factors = (int)n;
+        }
+    }
     /* BitNet b1.58 GGUF (arch "bitnet-b1.58", bitnet.cpp's I2_S release):
      * squared-ReLU FFN and matrix-scaled ternary projections. */
     if (strncmp(hdr->arch, "bitnet", 6) == 0) {
@@ -2072,7 +2093,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
 
 /* ── Unused-tensor report (2026-11-10) ───────────────────────────────────
  * A tensor the loader never looked up is a part of the model davros does
- * not run (e.g. Llama 3.1's rope_freqs.weight, MTP layers, expert biases).
+ * not run (e.g. MTP layers, expert biases).
  * Not a failure: some are harmless; say which, so wrong output is not a
  * mystery. */
 #define UNUSED_REPORT_MAX 8
@@ -2087,20 +2108,15 @@ static void report_unused_tensors(const GGUFHeader *hdr, const unsigned char *us
     if (n == 0) return;
     fprintf(stderr, "[gguf_loader] warning: %d tensor(s) in this '%s' file are not used by davros:",
             n, hdr->arch);
-    int shown = 0, rope_freqs = 0;
+    int shown = 0;
     for (uint64_t i = 0; i < hdr->n_tensors; i++) {
         if (used[i]) continue;
-        if (strcmp(hdr->tensors[i].name, "rope_freqs.weight") == 0) rope_freqs = 1;
         if (shown < UNUSED_REPORT_MAX)
             fprintf(stderr, "%s %s", shown ? "," : "", hdr->tensors[i].name);
         shown++;
     }
     if (shown > UNUSED_REPORT_MAX) fprintf(stderr, " (and %d more)", shown - UNUSED_REPORT_MAX);
     fprintf(stderr, "\n");
-    if (rope_freqs)
-        fprintf(stderr, "[gguf_loader] warning: rope_freqs.weight (RoPE frequency factors, "
-                        "e.g. Llama 3.1+) is not applied; output can differ from the reference, "
-                        "most at long context\n");
 }
 
 TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
@@ -2110,6 +2126,8 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
     if (!used) return TN_ERR_OOM;
     g_used = used;
     g_used_hdr = hdr;
+    /* Read by config_from_gguf (into Config), before tracking started. */
+    if (cfg->rope_freq_factors) (void)gguf_find_tensor(hdr, "rope_freqs.weight");
     TernaryError e = weights_from_gguf_impl(w, cfg, hdr, store_out);
     g_used = NULL;
     g_used_hdr = NULL;

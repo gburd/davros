@@ -31,6 +31,12 @@ typedef struct {
     int   eos_token_id;         /* EOS token ID (-1 = none) */
     int   rope_layout;          /* RopeLayout (math/rope.h): pair layout from the GGUF arch,
                                    overridable with --rope-layout; 0 (NORM) for .bin */
+    /* RoPE frequency factors (GGUF rope_freqs.weight, Llama 3.1+): base
+     * frequency i is divided by rope_freq_factors[i], i < rope_n_freq_factors
+     * (head_dim / 2). NULL when the model has none. Points into the mapped
+     * model file, which outlives every Config copy. */
+    const float *rope_freq_factors;
+    int          rope_n_freq_factors;
 } Config;
 
 /**

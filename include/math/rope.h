@@ -10,6 +10,12 @@
  */
 void rope_precompute_freqs(float *out, int head_dim, float theta);
 
+/* rope_precompute_freqs, then out[i] /= factors[i] for i < n_factors: the
+ * per-dimension frequency factors of Llama 3.1+ (llama.cpp ggml_rope_ext's
+ * freq_factors divide each pair's base angle). factors NULL: no change. */
+void rope_precompute_freqs_ff(float *out, int head_dim, float theta,
+                              const float *factors, int n_factors);
+
 /**
  * Apply Rotary Positional Embedding (RoPE) with full YaRN frequency interpolation.
  *

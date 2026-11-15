@@ -9,6 +9,13 @@ void rope_precompute_freqs(float *out, int head_dim, float theta) {
     }
 }
 
+void rope_precompute_freqs_ff(float *out, int head_dim, float theta,
+                              const float *factors, int n_factors) {
+    rope_precompute_freqs(out, head_dim, theta);
+    int half = head_dim / 2;
+    for (int i = 0; factors && i < half && i < n_factors; i++) out[i] /= factors[i];
+}
+
 /* YaRN ramp: 1 = extrapolate (use unscaled theta), 0 = interpolate (use scaled theta).
  * i0 is the raw dimension index; we use i0/2 as the half-index for comparison. */
 static float rope_yarn_ramp_r(float low, float high, int i0) {

@@ -179,7 +179,8 @@ TernaryError run_state_alloc_ex(RunState *s, const Config *cfg, int max_seq_len,
     return TN_ERR_OOM;
   }
   float theta = cfg->rope_theta > 0 ? cfg->rope_theta : 10000.0f;
-  rope_precompute_freqs(s->rope_freq, head_dim, theta);
+  rope_precompute_freqs_ff(s->rope_freq, head_dim, theta, cfg->rope_freq_factors,
+                           cfg->rope_n_freq_factors);
 
   (void)kv_dim; /* used implicitly via n_kv_heads * head_dim */
   return TN_OK;

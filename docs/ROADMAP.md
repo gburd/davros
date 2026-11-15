@@ -105,7 +105,7 @@ report §2.1) or plan item that adds it.
 
 | Model family | Today | Blocks |
 |---|---|---|
-| Llama 3.1–3.3 | loads; RoPE frequency factors (`rope_freqs.weight`) ignored, so output past the original context drifts | B11 |
+| Llama 3.1–3.3 | runs (RoPE frequency factors since 2026-11-15; wikitext PPL at 12288 tokens matches llama.cpp) | |
 | Llama 4 | refused (unknown arch) | B6 chunked attention, B11, B13 |
 | Mistral 7B v0.1 | loads; its sliding window is not applied | B6 |
 | Mixtral, Qwen2-MoE, OLMoE, Granite-MoE, MiniMax-M2 | refused (MoE in a dense arch) | B13 |
@@ -167,7 +167,7 @@ After it, the order follows the measured gaps.
    token-budget step. Every serving feature after this sits on it.
 4. **Batched forward for every architecture** (3.1). MoE, MLA, QK-norm, hybrid and SSM models
    serve one request at a time today.
-5. **Model coverage** (5.9): Llama 3.1 RoPE factors first, then Mixtral, Gemma, Phi, GPT-OSS
+5. **Model coverage** (5.9): Mixtral, Gemma, Phi, GPT-OSS
    and embeddings, then DeepSeek-V3 and newer.
 6. **API surface** (3.4, 3.5, 3.10, 3.12): tools, JSON schema, `logprobs`, `n`, embeddings,
    reasoning, Responses and Anthropic Messages.
@@ -515,7 +515,7 @@ and a placement planner decides which device runs which layers and which rows.
    because they must land inside the shared-expert compute window. Runs MoE models larger than
    RAM. Needs 3.1 and the MoE split of 5.4. (L)
 9. **Model families**, CPU first and each with its reference vectors (1.8):
-   - Llama 3.1–3.3 (B11), Mistral sliding window (B6), Mixtral and the generic MoE loader
+   - Llama 3.1–3.3 RoPE factors (done 2026-11-15), Mistral sliding window (B6), Mixtral and the generic MoE loader
      (B13), Gemma 2/3 (B6–B9), Phi-3/4 (B5, B11), OLMo2, Granite, Command-R, SmolLM3 (B7, B8,
      B10, B11);
    - embeddings and rerank (B20) with `/v1/embeddings` and `/v1/rerank`;

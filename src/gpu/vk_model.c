@@ -323,7 +323,7 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     }
     float *fr = (float *)malloc((size_t)(m->hd / 2) * sizeof(float));
     if (!fr) FAIL("out of memory");
-    rope_precompute_freqs(fr, m->hd, cfg->rope_theta);
+    rope_precompute_freqs_ff(fr, m->hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
     m->freq = upload(m, fr, (size_t)(m->hd / 2) * 4);
     free(fr);
     size_t kv = (size_t)n_slots * (size_t)m->n_layers * (size_t)m->nk * (size_t)max_seq * (size_t)m->hd * 4;
