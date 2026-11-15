@@ -12,7 +12,10 @@
 #include "core/gguf_reader.h"
 #include "core/debug.h"
 #include "core/step_timing.h"
+#include "memory/aligned_alloc.h"   /* tn_size_mul* */
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -26,40 +29,22 @@
  * not for the FFN output — that uses RunState's hb/hb2 which are heap-allocated) */
 #define MOE_SCORE_BUF_SIZE    MOE_MAX_EXPERTS_STACK
 
-/* Lazy-allocated dequantization scratch buffer — holds one expert weight matrix
- * (dim × expert_hdim floats).  Grown as needed; freed at process exit. */
-static float  *s_dequant_buf       = NULL;
-static size_t  s_dequant_buf_elems = 0;
+/* The scratch of one call (decoded expert weights, the batched path's
+ * per-expert outputs, xb as Q8K) lives in the RunState (s->moe_*), so
+ * forward passes on two RunStates can run at once. */
 
-/* Module-level scratch buffers for batched expert matmul outputs.
- * moe_ffn_forward is not re-entrant (one call at a time from the main thread;
- * internal parallelism is via tp only), so static buffers are safe. */
-static float *s_gate_buf   = NULL;  /* [top_k * expert_hdim] */
-static float *s_up_buf     = NULL;  /* [top_k * expert_hdim] */
-static float *s_down_buf   = NULL;  /* [top_k * dim] */
-static int    s_batch_top_k  = 0;
-static int    s_batch_ehdim  = 0;
-static int    s_batch_dim    = 0;
-
-/* P1: Pre-quantized Q8K activation buffer for s->xb.
- * Quantized once per MoE layer; reused for all Q4K matmuls sharing xb
- * (Q4K batched gate+up, shared expert w1+w3). */
-static TnQ8KActBlock *s_xb_q8k        = NULL;
-static int            s_xb_q8k_blocks = 0;
-
-static float *dequant_expert_weight(
+/* One expert weight matrix decoded to F32 into s->moe_dequant. */
+static float *dequant_expert_weight(RunState *s,
         const tn_i8 *raw, int quant_type, size_t n_elems) {
-    if (s_dequant_buf_elems < n_elems) {
-        free(s_dequant_buf);
-        s_dequant_buf = (float *)malloc(n_elems * sizeof(float));
-        s_dequant_buf_elems = s_dequant_buf ? n_elems : 0;
-        if (!s_dequant_buf) return NULL;
-    }
+    size_t bytes;
+    if (tn_size_mul_overflow(n_elems, sizeof(float), &bytes)) return NULL;
+    float *buf = (float *)run_state_scratch(&s->moe_dequant, bytes);
+    if (!buf) return NULL;
     /* 2026-11-10: every expert type the loader accepts (quant_bytes_for_elems
      * in gguf_loader.c) has a decoder; F16, BF16, Q4_0, Q4_1, Q8_1, Q8_K and
      * IQ* except IQ4_NL used to be read as if they were F32. */
-    if (gguf_dequant(s_dequant_buf, raw, quant_type, n_elems) != 0) return NULL;
-    return s_dequant_buf;
+    if (gguf_dequant(buf, raw, quant_type, n_elems) != 0) return NULL;
+    return buf;
 }
 
 /* P4: Compute raw byte size of a quantized weight tensor.
@@ -89,24 +74,57 @@ static void prefetch_expert_weights(
 }
 
 
-static int g_track_n_layers    = 0;
-static int g_track_n_experts   = 0;
-static uint32_t *g_expert_hits = NULL;  /* [n_layers * num_experts] */
+/* Expert hit counts, [n_layers][n_experts], shared by every thread that
+ * runs a MoE forward pass: relaxed atomic increments, so the summary sums
+ * them all. The table is published through an atomic pointer (-std=c99: no
+ * _Atomic(T *)); reset allocates it under g_track_mu. */
+typedef struct {
+    int n_layers, n_experts;
+    atomic_uint hits[];
+} ExpertHits;
+
+static atomic_uintptr_t g_track;   /* ExpertHits *, or 0 */
+static pthread_mutex_t  g_track_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static ExpertHits *expert_hits(void) {
+    return (ExpertHits *)atomic_load_explicit(&g_track, memory_order_acquire);
+}
+
+static void count_expert_hit(int layer, int e) {
+    ExpertHits *h = expert_hits();
+    if (h && layer < h->n_layers && e >= 0 && e < h->n_experts)
+        atomic_fetch_add_explicit(&h->hits[(size_t)layer * h->n_experts + e], 1u,
+                                  memory_order_relaxed);
+}
 
 void moe_expert_tracking_reset(int n_layers, int num_experts) {
-    int needed = n_layers * num_experts;
-    if (g_track_n_layers != n_layers || g_track_n_experts != num_experts) {
-        free(g_expert_hits);
-        g_expert_hits = (uint32_t *)calloc((size_t)needed, sizeof(uint32_t));
-        g_track_n_layers  = n_layers;
-        g_track_n_experts = num_experts;
-    } else if (g_expert_hits) {
-        memset(g_expert_hits, 0, (size_t)needed * sizeof(uint32_t));
+    if (n_layers <= 0 || num_experts <= 0) return;
+    size_t n = (size_t)n_layers * (size_t)num_experts;
+    pthread_mutex_lock(&g_track_mu);
+    ExpertHits *h = expert_hits();
+    if (!h || h->n_layers != n_layers || h->n_experts != num_experts) {
+        /* NB: a table of another shape is freed here, which is safe while one
+         * MoE model per process counts into it (a second model's reset would
+         * race that model's forward passes). */
+        ExpertHits *nh = (ExpertHits *)malloc(sizeof(ExpertHits) + n * sizeof(atomic_uint));
+        if (nh) {
+            nh->n_layers = n_layers;
+            nh->n_experts = num_experts;
+            for (size_t i = 0; i < n; i++) atomic_init(&nh->hits[i], 0u);
+        }
+        atomic_store_explicit(&g_track, (uintptr_t)nh, memory_order_release);
+        free(h);
+    } else {
+        for (size_t i = 0; i < n; i++) atomic_store_explicit(&h->hits[i], 0u, memory_order_relaxed);
     }
+    pthread_mutex_unlock(&g_track_mu);
 }
 
 void moe_expert_tracking_print(int n_layers, int num_experts) {
-    if (!g_expert_hits || n_layers <= 0 || num_experts <= 0) return;
+    ExpertHits *h = expert_hits();
+    if (!h || n_layers <= 0 || num_experts <= 0) return;
+    if (n_layers > h->n_layers) n_layers = h->n_layers;
+    if (num_experts > h->n_experts) num_experts = h->n_experts;
 
     printf("\n--- Expert Utilisation Summary (%d MoE layers × %d experts) ---\n",
            n_layers, num_experts);
@@ -115,21 +133,22 @@ void moe_expert_tracking_print(int n_layers, int num_experts) {
     uint32_t global_hits[MOE_MAX_EXPERTS_STACK] = {0};
 
     for (int l = 0; l < n_layers; l++) {
-        uint32_t *row = g_expert_hits + l * num_experts;
+        atomic_uint *row = h->hits + (size_t)l * h->n_experts;
         int unique = 0;
         uint32_t total = 0;
         int top5[5] = {-1,-1,-1,-1,-1};
         uint32_t top5v[5] = {0};
 
         for (int e = 0; e < num_experts; e++) {
-            if (row[e] > 0) { unique++; global_hits[e] += row[e]; }
-            total += row[e];
+            uint32_t c = atomic_load_explicit(&row[e], memory_order_relaxed);
+            if (c > 0) { unique++; global_hits[e] += c; }
+            total += c;
             /* maintain top-5 */
             for (int k = 0; k < 5; k++) {
-                if (row[e] > top5v[k]) {
+                if (c > top5v[k]) {
                     /* shift down */
                     for (int j = 4; j > k; j--) { top5[j]=top5[j-1]; top5v[j]=top5v[j-1]; }
-                    top5[k] = e; top5v[k] = row[e]; break;
+                    top5[k] = e; top5v[k] = c; break;
                 }
             }
         }
@@ -149,10 +168,10 @@ void moe_expert_tracking_print(int n_layers, int num_experts) {
 }
 
 void moe_expert_tracking_free(void) {
-    free(g_expert_hits);
-    g_expert_hits     = NULL;
-    g_track_n_layers  = 0;
-    g_track_n_experts = 0;
+    pthread_mutex_lock(&g_track_mu);
+    free(expert_hits());
+    atomic_store_explicit(&g_track, (uintptr_t)0, memory_order_release);
+    pthread_mutex_unlock(&g_track_mu);
 }
 
 /* 2026-10-21: fused two-dispatch expert path (moe_experts.c). Builds one job
@@ -216,12 +235,9 @@ static void moe_fused_try(RunState *s, const TransformerWeights *w,
     }
     if (nj == 0) return;
     if (moe_experts_forward(s->xb2, s->xb, jobs, nj, dim, cfg->act_type, tp) != 0) return;
-    if (routed && g_expert_hits && layer < g_track_n_layers) {
-        for (int i = 0; i < top_k; i++) {
-            int e = selected[i];
-            if (e >= 0 && e < mc->num_experts && e < g_track_n_experts)
-                g_expert_hits[layer * g_track_n_experts + e]++;
-        }
+    if (routed) {
+        for (int i = 0; i < top_k; i++)
+            if (selected[i] < mc->num_experts) count_expert_hit(layer, selected[i]);
     }
     *routed_done = routed;
     *shared_done = shared;
@@ -336,17 +352,13 @@ void moe_ffn_forward(RunState              *s,
     /* P1: Pre-quantize s->xb to Q8K once — reused by all Q4K dispatches
      * (batched gate+up for routed experts, shared expert w1+w3). */
     int xb_n_blocks = dim / TN_Q8K_BLOCK;
-    if (s_xb_q8k_blocks < xb_n_blocks) {
-        free(s_xb_q8k);
-        s_xb_q8k = (TnQ8KActBlock *)malloc(
-            (size_t)xb_n_blocks * sizeof(TnQ8KActBlock));
-        s_xb_q8k_blocks = s_xb_q8k ? xb_n_blocks : 0;
-    }
-    if (s_xb_q8k && !(routed_done && shared_done) && w->has_expert_quant &&
+    TnQ8KActBlock *xb_q8k = (TnQ8KActBlock *)run_state_scratch(
+        &s->moe_xb_q8k, (size_t)xb_n_blocks * sizeof(TnQ8KActBlock));
+    if (xb_q8k && !(routed_done && shared_done) && w->has_expert_quant &&
         (expert_w13_type(w, layer) == GGUF_TYPE_Q4_K ||
          (w->shared_w1_type_per_layer &&
           w->shared_w1_type_per_layer[layer] == GGUF_TYPE_Q4_K)))
-        tn_quantize_q8k(s_xb_q8k, s->xb, xb_n_blocks);
+        tn_quantize_q8k(xb_q8k, s->xb, xb_n_blocks);
 
     /* ----------------------------------------------------------------
      * Expert FFN — batched path for Q4K gate/up + Q5_1 down:
@@ -357,27 +369,26 @@ void moe_ffn_forward(RunState              *s,
      * Fallback: sequential per-expert loop for ternary / non-Q4K types.
      * ---------------------------------------------------------------- */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    /* The batched Q4_K path's per-expert outputs; without them (OOM) the
+     * sequential path below runs instead. */
+    float *gate_buf = NULL, *up_buf = NULL, *down_buf = NULL;
+    if (!routed_done && w->has_expert_quant && expert_w13_type(w, layer) == GGUF_TYPE_Q4_K) {
+        size_t hbytes, dbytes;
+        if (!tn_size_mul3((size_t)top_k, (size_t)expert_hdim, sizeof(float), &hbytes) &&
+            !tn_size_mul3((size_t)top_k, (size_t)dim, sizeof(float), &dbytes)) {
+            gate_buf = (float *)run_state_scratch(&s->moe_gate, hbytes);
+            up_buf   = (float *)run_state_scratch(&s->moe_up, hbytes);
+            down_buf = (float *)run_state_scratch(&s->moe_down, dbytes);
+        }
+    }
     if (routed_done) {
         /* handled by moe_fused_try() above */
-    } else if (w->has_expert_quant &&
-        expert_w13_type(w, layer) == GGUF_TYPE_Q4_K) {
+    } else if (gate_buf && up_buf && down_buf) {
 
         int w2_qtype = (w->expert_w2_quant_per_layer &&
                         w->expert_w2_quant_per_layer[layer])
                        ? w->expert_w2_quant_per_layer[layer]
                        : w->expert_w2_quant_type;
-
-        /* Grow module-level scratch buffers if dimensions increased */
-        if (s_batch_top_k < top_k || s_batch_ehdim < expert_hdim ||
-            s_batch_dim < dim) {
-            free(s_gate_buf); free(s_up_buf); free(s_down_buf);
-            s_gate_buf = (float *)malloc((size_t)top_k * expert_hdim * sizeof(float));
-            s_up_buf   = (float *)malloc((size_t)top_k * expert_hdim * sizeof(float));
-            s_down_buf = (float *)malloc((size_t)top_k * dim          * sizeof(float));
-            s_batch_top_k = top_k;
-            s_batch_ehdim = expert_hdim;
-            s_batch_dim   = dim;
-        }
 
         /* Build pointer arrays — one entry per valid selected expert */
         float         *gate_ptrs[MOE_SCORE_BUF_SIZE];
@@ -392,11 +403,10 @@ void moe_ffn_forward(RunState              *s,
         for (int i = 0; i < top_k; i++) {
             int e = selected_experts[i];
             if (e < 0 || e >= num_experts) continue;
-            if (g_expert_hits && layer < g_track_n_layers && e < g_track_n_experts)
-                g_expert_hits[layer * g_track_n_experts + e]++;
-            gate_ptrs[valid_k] = s_gate_buf + (size_t)valid_k * expert_hdim;
-            up_ptrs  [valid_k] = s_up_buf   + (size_t)valid_k * expert_hdim;
-            down_ptrs[valid_k] = s_down_buf + (size_t)valid_k * dim;
+            count_expert_hit(layer, e);
+            gate_ptrs[valid_k] = gate_buf + (size_t)valid_k * expert_hdim;
+            up_ptrs  [valid_k] = up_buf   + (size_t)valid_k * expert_hdim;
+            down_ptrs[valid_k] = down_buf + (size_t)valid_k * dim;
             w1_ptrs  [valid_k] = (const uint8_t *)w->moe_w1[layer][e];
             w3_ptrs  [valid_k] = (const uint8_t *)w->moe_w3[layer][e];
             w2_ptrs  [valid_k] = (const uint8_t *)w->moe_w2[layer][e];
@@ -409,9 +419,9 @@ void moe_ffn_forward(RunState              *s,
             if (tn_step_timing_enabled()) ts_gate = tn_step_timing_now_ns();
 
             /* Dispatch 1: all gate projections (Q4K, pre-quantized xb) */
-            if (s_xb_q8k)
+            if (xb_q8k)
                 parallel_matmul_q4k_batch_preq((float * const *)gate_ptrs,
-                                                s_xb_q8k,
+                                                xb_q8k,
                                                 (const uint8_t * const *)w1_ptrs,
                                                 dim, expert_hdim, valid_k, tp);
             else
@@ -421,9 +431,9 @@ void moe_ffn_forward(RunState              *s,
             if (tn_step_timing_enabled()) { ts_up = tn_step_timing_now_ns(); }
 
             /* Dispatch 2: all up projections (Q4K, pre-quantized xb — no re-quantise) */
-            if (s_xb_q8k)
+            if (xb_q8k)
                 parallel_matmul_q4k_batch_preq((float * const *)up_ptrs,
-                                                s_xb_q8k,
+                                                xb_q8k,
                                                 (const uint8_t * const *)w3_ptrs,
                                                 dim, expert_hdim, valid_k, tp);
             else
@@ -462,7 +472,7 @@ void moe_ffn_forward(RunState              *s,
                 /* Other types: dequant + F32 sequential */
                 for (int i = 0; i < valid_k; i++) {
                     size_t n_el = (size_t)expert_hdim * dim;
-                    float *fw = dequant_expert_weight(
+                    float *fw = dequant_expert_weight(s,
                         w->moe_w2[layer][selected_experts[i]], w2_qtype, n_el);
                     if (fw) parallel_matmul_float32(down_ptrs[i], gate_ptrs[i],
                                                     fw, expert_hdim, dim, tp);
@@ -476,13 +486,13 @@ void moe_ffn_forward(RunState              *s,
                 tn_vec_saxpy(s->xb2, sel_sc[i], down_ptrs[i], dim);
 
             /* Print sub-timing for first 3 MoE calls (diagnostic only) */
-            static int sub_timing_count = 0;
-            if (tn_step_timing_enabled() && sub_timing_count < 3) {
-                sub_timing_count++;
+            static atomic_int sub_timing_count;
+            int sub_n = tn_step_timing_enabled() ? atomic_fetch_add(&sub_timing_count, 1) + 1 : 4;
+            if (sub_n <= 3) {
                 int64_t t_end = tn_step_timing_now_ns();
                 fprintf(stderr,
                     "[sub-step16 #%d] gate=%.3fms up=%.3fms silu=%.3fms down=%.3fms acc=%.3fms\n",
-                    sub_timing_count,
+                    sub_n,
                     (ts_up   - ts_gate) * 1e-6,
                     (ts_silu - ts_up  ) * 1e-6,
                     (ts_down - ts_silu) * 1e-6,
@@ -498,8 +508,7 @@ void moe_ffn_forward(RunState              *s,
             float sc  = selected_scores[i];
             if (e < 0 || e >= num_experts) continue;
 
-            if (g_expert_hits && layer < g_track_n_layers && e < g_track_n_experts)
-                g_expert_hits[layer * g_track_n_experts + e]++;
+            count_expert_hit(layer, e);
 
             if (w->has_expert_quant) {
                 size_t w13_elems = (size_t)dim * (size_t)expert_hdim;
@@ -521,12 +530,12 @@ void moe_ffn_forward(RunState              *s,
                                         (const uint8_t *)w->moe_w3[layer][e],
                                         dim, expert_hdim, tp);
                 } else {
-                    float *fw1 = dequant_expert_weight(w->moe_w1[layer][e],
+                    float *fw1 = dequant_expert_weight(s, w->moe_w1[layer][e],
                                                        w13_qtype, w13_elems);
                     if (fw1)
                         parallel_matmul_float32(s->hb, s->xb, fw1, dim, expert_hdim, tp);
 
-                    float *fw3 = dequant_expert_weight(w->moe_w3[layer][e],
+                    float *fw3 = dequant_expert_weight(s, w->moe_w3[layer][e],
                                                        w13_qtype, w13_elems);
                     if (fw3)
                         parallel_matmul_float32(s->hb2, s->xb, fw3, dim, expert_hdim, tp);
@@ -554,7 +563,7 @@ void moe_ffn_forward(RunState              *s,
                                          (const uint8_t *)w->moe_w2[layer][e],
                                          expert_hdim, dim, tp);
                 } else {
-                    float *fw2 = dequant_expert_weight(w->moe_w2[layer][e],
+                    float *fw2 = dequant_expert_weight(s, w->moe_w2[layer][e],
                                                        w2_qtype, w2_elems);
                     if (fw2)
                         parallel_matmul_float32(s->q, s->hb, fw2,
@@ -611,18 +620,18 @@ void moe_ffn_forward(RunState              *s,
         /* P2: fuse shared expert gate (w1) + up (w3) into one batch dispatch
          * when both are Q4K and pre-quantized acts are available.
          * Saves 1 thread-pool dispatch per MoE layer (26 total per token). */
-        if (w1t == GGUF_TYPE_Q4_K && w3t == GGUF_TYPE_Q4_K && s_xb_q8k) {
+        if (w1t == GGUF_TYPE_Q4_K && w3t == GGUF_TYPE_Q4_K && xb_q8k) {
             float         *sh_outs[2] = { s->hb,  s->hb2 };
             const uint8_t *sh_ws[2]   = {
                 (const uint8_t *)w->moe_shared_w1[layer],
                 (const uint8_t *)w->moe_shared_w3[layer]
             };
-            parallel_matmul_q4k_batch_preq(sh_outs, s_xb_q8k,
+            parallel_matmul_q4k_batch_preq(sh_outs, xb_q8k,
                                             sh_ws, dim, shdim, 2, tp);
         } else {
             /* Gate projection (w1) */
-            if (w1t == GGUF_TYPE_Q4_K && s_xb_q8k)
-                parallel_matmul_q4k_preq(s->hb, s_xb_q8k,
+            if (w1t == GGUF_TYPE_Q4_K && xb_q8k)
+                parallel_matmul_q4k_preq(s->hb, xb_q8k,
                                          (const uint8_t *)w->moe_shared_w1[layer],
                                          dim, shdim, tp);
             else if (w1t == GGUF_TYPE_Q4_K)
@@ -635,8 +644,8 @@ void moe_ffn_forward(RunState              *s,
                                         dim, shdim, tp);
 
             /* Up projection (w3) */
-            if (w3t == GGUF_TYPE_Q4_K && s_xb_q8k)
-                parallel_matmul_q4k_preq(s->hb2, s_xb_q8k,
+            if (w3t == GGUF_TYPE_Q4_K && xb_q8k)
+                parallel_matmul_q4k_preq(s->hb2, xb_q8k,
                                          (const uint8_t *)w->moe_shared_w3[layer],
                                          dim, shdim, tp);
             else if (w3t == GGUF_TYPE_Q4_K)

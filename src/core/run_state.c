@@ -213,6 +213,11 @@ void run_state_free(RunState *s) {
   tn_aligned_free(s->value_cache);
   tn_aligned_free(s->rope_freq);
   tn_aligned_free(s->mla_rope_freq);
+  tn_aligned_free(s->moe_dequant.p);
+  tn_aligned_free(s->moe_gate.p);
+  tn_aligned_free(s->moe_up.p);
+  tn_aligned_free(s->moe_down.p);
+  tn_aligned_free(s->moe_xb_q8k.p);
   /* k_rope_cache is allocated per-layer by mla_run_state_alloc(); free if present */
   if (s->k_rope_cache) {
     /* number of layers is unknown here; mla_run_state_alloc stores layers in cache[0..n-1].
@@ -222,6 +227,17 @@ void run_state_free(RunState *s) {
     s->k_rope_cache = NULL;
   }
   memset(s, 0, sizeof(*s));
+}
+
+void *run_state_scratch(RunStateBuf *b, size_t bytes) {
+  if (bytes == 0) return NULL;
+  if (b->cap >= bytes) return b->p;
+  void *p = tn_aligned_alloc(bytes, TN_SIMD_ALIGN);
+  if (!p) return NULL;
+  tn_aligned_free(b->p);
+  b->p = p;
+  b->cap = bytes;
+  return p;
 }
 
 void run_state_kv_reserve(RunState *s, const Config *cfg, int n_pos) {

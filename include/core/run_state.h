@@ -22,6 +22,12 @@
 #define KV_SCALE_IDX(layer, head, pos, n_kv_heads, max_seq)                       \
   (((size_t)(layer) * (n_kv_heads) + (size_t)(head)) * (max_seq) + (size_t)(pos))
 
+/* A grow-only scratch buffer owned by a RunState (run_state_scratch()). */
+typedef struct {
+  void  *p;    /* TN_SIMD_ALIGN-aligned, or NULL */
+  size_t cap;  /* bytes at p */
+} RunStateBuf;
+
 typedef struct {
   /* Scratch vectors (dim) */
   float *x;   /* current activation */
@@ -122,6 +128,15 @@ typedef struct {
   /* Positions [0, kv_committed) of the generic KV cache are known resident
    * (run_state_kv_reserve); the buffers are committed lazily otherwise. */
   int    kv_committed;
+  /* MoE FFN scratch (moe_ffn.c), grown on first use rather than sized at
+   * allocation: run_state_alloc() has no MoEConfig, and the decoded-expert
+   * matrix (dim x expert_hidden_dim floats, 11.5 MB on DeepSeek-V2-Lite) is
+   * needed only for expert types without a fused kernel. Freed by
+   * run_state_free(). One set per RunState, so two forward passes on two
+   * RunStates never share them. */
+  RunStateBuf moe_dequant;   /* one expert weight matrix decoded to F32 */
+  RunStateBuf moe_gate, moe_up, moe_down;   /* [top_k][expert_hdim], [top_k][dim] */
+  RunStateBuf moe_xb_q8k;    /* xb as Q8K blocks */
 } RunState;
 
 /**
@@ -157,6 +172,11 @@ TernaryError run_state_alloc_ex(RunState *s, const Config *cfg, int max_seq_len,
  * Free all RunState buffers.
  */
 void run_state_free(RunState *s);
+
+/* At least `bytes` of b (a RunStateBuf of s), growing it if needed; the
+ * contents are not kept when it grows. NULL on allocation failure (b keeps
+ * its old buffer) or for bytes == 0. */
+void *run_state_scratch(RunStateBuf *b, size_t bytes);
 
 /* Commit the generic KV cache rows for positions [0, n_pos) of every layer
  * and KV head (no-op for rows already committed, disk-backed KV, or NULL
