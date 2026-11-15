@@ -293,6 +293,17 @@ TernaryError weights_alloc_pointers(TransformerWeights *w, const Config *cfg);
 void weights_free_pointers(TransformerWeights *w);
 
 /**
+ * A view of w for layers [l0, n_layers): *out is a copy of w whose per-layer
+ * arrays of the dense path (projections, their scales and types, norms,
+ * biases, QK-norms) start at layer l0, so layer l of the view is layer
+ * l0 + l of w. Nothing is allocated: never pass the view to
+ * weights_free_pointers. Used with a Config whose n_layers is the range's
+ * (backend/cpu_backend, 2026-11-15); MoE, MLA, SSM and hybrid arrays are
+ * not shifted (those models do not run per range).
+ */
+void weights_layer_view(TransformerWeights *out, const TransformerWeights *w, int l0);
+
+/**
  * Map weight pointers from mmap'd binary data.
  *
  * @param mc  MoE config — pass NULL or a zero-init struct for dense models.

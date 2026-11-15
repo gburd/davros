@@ -389,6 +389,12 @@ set(GPU_SOURCES
     src/gpu/vk_model.c
 )
 
+# Device interface (backend/backend.h): the module loader and the CPU device.
+set(BACKEND_SOURCES
+    src/backend/backend.c
+    src/backend/cpu_backend.c
+)
+
 set(RAG_SOURCES
     src/rag/auto_retrieve.c
     src/rag/auto_save.c
@@ -449,6 +455,7 @@ set(SOURCES
     ${BRAND_SOURCES}
     ${EVAL_SOURCES}
     ${GPU_SOURCES}
+    ${BACKEND_SOURCES}
 )
 
 # `-DDAVROS_VULKAN=ON` (Makefile: VULKAN=1): shaders compiled with glslc and
@@ -488,7 +495,7 @@ endif()
 # Main target
 # ---------------------------------------------------------------------------
 add_executable(davros src/cli/main.c ${SOURCES})
-target_link_libraries(davros PRIVATE xtc Threads::Threads m)
+target_link_libraries(davros PRIVATE xtc Threads::Threads m ${CMAKE_DL_LIBS})
 # Function names in libxtc's crash-dump backtrace (see the Makefile).
 set_target_properties(davros PROPERTIES ENABLE_EXPORTS ON)
 
@@ -545,7 +552,7 @@ if(ENABLE_TESTS)
     foreach(TEST_SRC ${TEST_SOURCES})
         get_filename_component(TEST_NAME ${TEST_SRC} NAME_WE)
         add_executable(${TEST_NAME} ${TEST_SRC} ${LIB_SOURCES})
-        target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads m)
+        target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads m ${CMAKE_DL_LIBS})
         # Always build tests with debug flags for sanitizer coverage
         target_compile_options(${TEST_NAME} PRIVATE
             $<$<NOT:$<C_COMPILER_ID:MSVC>>:-g -O0 -fsanitize=address -fsanitize=undefined>
@@ -557,6 +564,11 @@ if(ENABLE_TESTS)
         # `make test`, which runs from the source root.
         add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME} WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     endforeach()
+    # A backend module built for another ABI, beside the test that refuses it.
+    add_library(davros-fakeabi MODULE tests/modules/backend_fake_module.c)
+    set_target_properties(davros-fakeabi PROPERTIES PREFIX "" SUFFIX ".so"
+                          LIBRARY_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:test_backend_load>)
+    add_dependencies(test_backend_load davros-fakeabi)
 
     # Deterministic simulation of the engine (ROADMAP 2.5; `make check-dst` in
     # the Makefile). The engine sources are compiled against a libxtc built
@@ -570,7 +582,7 @@ if(ENABLE_TESTS)
         set(DST_LIB_SOURCES ${LIB_SOURCES})
         list(FILTER DST_LIB_SOURCES EXCLUDE REGEX ".*/(api/http_server|runtime/xtc_rt)\\.c$")
         add_executable(dst_engine tests/dst/engine.c ${DST_LIB_SOURCES})
-        target_link_libraries(dst_engine PRIVATE xtc_sim Threads::Threads m)
+        target_link_libraries(dst_engine PRIVATE xtc_sim Threads::Threads m ${CMAKE_DL_LIBS})
         target_compile_options(dst_engine PRIVATE -g -O1 -fsanitize=address -fsanitize=undefined)
         target_link_options(dst_engine PRIVATE -fsanitize=address -fsanitize=undefined)
         add_test(NAME dst_engine COMMAND dst_engine 200 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

@@ -38,7 +38,7 @@ CXXFLAGS_DEBUG   = $(CXXFLAGS_COMMON) -g -O0 -march=native -fsanitize=address -f
 # variant (-O1: TSan docs recommend >-O0 for usable performance under load).
 CFLAGS_TSAN      = $(CFLAGS_COMMON)   -g -O1 -march=native -fsanitize=thread
 CXXFLAGS_TSAN    = $(CXXFLAGS_COMMON) -g -O1 -march=native -fsanitize=thread
-LDFLAGS_TSAN     = -pthread -lm -fsanitize=thread
+LDFLAGS_TSAN     = -pthread -lm -fsanitize=thread $(LDL)
 # Coverage: instruments $(LIB_OBJS) only (via `test:`'s own default CFLAGS,
 # same trick as TSan) -- the individual tests/*.c driver files still compile
 # under CFLAGS_DEBUG (ASan/UBSan; gcov instrumentation and ASan/UBSan are not
@@ -58,6 +58,12 @@ LDFLAGS = -pthread -lm
 ifneq ($(UNAME_S),Darwin)
 LDFLAGS += -rdynamic
 endif
+# dlopen for backend modules (backend/backend.c): in libc from glibc 2.34,
+# in libdl before.
+ifeq ($(UNAME_S),Linux)
+LDL = -ldl
+endif
+LDFLAGS += $(LDL)
 
 # ── Portable distribution build (`make dist`) ──────────────────────────────
 # One binary that runs on any x86-64-v2 (~2009+) CPU yet lights up AVX2 /
@@ -162,7 +168,8 @@ $(OBJS): | $(XTC_LIB)
 # Test sources
 # tests/dst/ holds the deterministic-simulation tests: they link a libxtc
 # built --with-io-backend=sim and run under `make check-dst`, not `make test`.
-TEST_SRCS := $(shell find tests -name '*.c' -not -path 'tests/dst/*' 2>/dev/null)
+# tests/modules/ holds backend modules the tests dlopen, not tests.
+TEST_SRCS := $(shell find tests -name '*.c' -not -path 'tests/dst/*' -not -path 'tests/modules/*' 2>/dev/null)
 TEST_BINS := $(patsubst tests/%.c, build/tests/%, $(TEST_SRCS))
 
 TARGET = davros
@@ -398,6 +405,13 @@ build/tests/test_q2k_matvec: tests/test_q2k_matvec.c $(LIB_OBJS) $(XTC_LIB)
 	$(CC) $(CFLAGS_RELEASE) -c -o build/tests/test_q2k_matvec.o tests/test_q2k_matvec.c
 	$(CXX) -o $@ build/tests/test_q2k_matvec.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) $(SAN_LINK_FLAGS)
 
+# A backend module built for another ABI, next to the test binary that must
+# refuse it (dv_backend_load looks in the executable's directory first).
+build/tests/davros-fakeabi.so: tests/modules/backend_fake_module.c include/backend/backend.h
+	@mkdir -p $(dir $@)
+	$(CC) -std=c99 -Wall -Wextra -Iinclude -fPIC -shared -o $@ $<
+build/tests/test_backend_load: build/tests/davros-fakeabi.so
+
 # Compiled as C, linked by the C++ driver: chat_template.o is C++, and clang's
 # UBSan needs its C++ runtime (vptr checks) linked, which `clang -lstdc++`
 # does not do (Ubuntu clang 18; 2026-11-12).
@@ -518,7 +532,7 @@ DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c
 $(DST_BUILD)/engine_bug%: tests/dst/engine.c $(DST_XTC_SRCS) $(XTC_SIM_LIB) FORCE_DST_OBJS
 	$(CC) $(DST_CFLAGS) $(if $(filter-out 0,$*),-DDAVROS_DST_INJECT_BUG=$*) -o $@ tests/dst/engine.c \
 	    $(DST_XTC_SRCS) $(DST_OBJS) $(XTC_SIM_LIB) \
-	    -pthread -lm -fsanitize=address -fsanitize=undefined -lstdc++
+	    -pthread -lm $(LDL) -fsanitize=address -fsanitize=undefined -lstdc++
 
 .PHONY: FORCE_DST_OBJS check-dst check-dst-bugs
 FORCE_DST_OBJS:

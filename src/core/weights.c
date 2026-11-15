@@ -144,6 +144,22 @@ void weights_free_pointers(TransformerWeights *w) {
     memset(w, 0, sizeof(*w));
 }
 
+void weights_layer_view(TransformerWeights *out, const TransformerWeights *w, int l0) {
+    *out = *w;
+#define SHIFT(f) do { if (w->f) out->f = w->f + l0; } while (0)
+    SHIFT(wq); SHIFT(wk); SHIFT(wv); SHIFT(wo);
+    SHIFT(sq); SHIFT(sk); SHIFT(sv); SHIFT(so);
+    SHIFT(w1); SHIFT(w2); SHIFT(w3);
+    SHIFT(s1); SHIFT(s2); SHIFT(s3);
+    SHIFT(rms_att_weight); SHIFT(rms_ffn_weight);
+    SHIFT(rms_attn_sub_norm); SHIFT(rms_ffn_sub_norm);
+    SHIFT(wq_type); SHIFT(wk_type); SHIFT(wv_type); SHIFT(wo_type);
+    SHIFT(w1_type); SHIFT(w2_type); SHIFT(w3_type);
+    SHIFT(q35_attn_q_norm); SHIFT(q35_attn_k_norm);
+    SHIFT(bq); SHIFT(bk); SHIFT(bv);
+#undef SHIFT
+}
+
 TernaryError weights_map(TransformerWeights *w, const Config *cfg,
                          const MoEConfig *mc,
                          tn_i8 *data, size_t data_size) {

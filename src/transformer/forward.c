@@ -414,7 +414,20 @@ TernaryError transformer_forward_multi_ex(const int *tokens, const int *pos_arr,
                                           const Config *cfg, const TransformerWeights *w,
                                           SpecBatchScratch *sb, const MoEConfig *mc,
                                           ThreadPool *tp, float *logits_out) {
-  if (!tokens || !pos_arr || !states || n_tokens <= 0 || !sb || !logits_out)
+  if (!tokens) return TN_ERR_INVALID_ARGS;
+  return transformer_forward_multi_rows(tokens, NULL, pos_arr, states, n_tokens, 1, want_logits,
+                                        cfg, w, sb, mc, tp, logits_out);
+}
+
+TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in,
+                                            const int *pos_arr, RunState *const *states,
+                                            int n_tokens, int head,
+                                            const unsigned char *want_logits,
+                                            const Config *cfg, const TransformerWeights *w,
+                                            SpecBatchScratch *sb, const MoEConfig *mc,
+                                            ThreadPool *tp, float *logits_out) {
+  if ((!tokens) == (!x_in) || !pos_arr || !states || n_tokens <= 0 || !sb ||
+      (head && !logits_out))
     return TN_ERR_INVALID_ARGS;
   if (n_tokens > sb->n_tokens) return TN_ERR_INVALID_ARGS;
   if (!transformer_forward_multi_supported(w, mc)) return TN_ERR_UNSUPPORTED;
@@ -422,18 +435,21 @@ TernaryError transformer_forward_multi_ex(const int *tokens, const int *pos_arr,
   for (int k = 0; k < n_tokens; k++) {
     if (states[k]->sw.window_size == 0) sw_init(&states[k]->sw, states[k]->max_seq_len, 0);
     if (pos_arr[k] < 0 || pos_arr[k] >= states[k]->max_seq_len) return TN_ERR_INVALID_ARGS;
+    if (!tokens) continue;
     int token = tokens[k];
     if (token < 0 || token >= cfg->vocab_size)
       memset(sb->x + (size_t)k * dim, 0, (size_t)dim * sizeof(float));
     else
       embed_token(sb->x + (size_t)k * dim, token, w->embd_f32, w->token_embedding_table, dim);
   }
+  if (x_in && x_in != sb->x) memcpy(sb->x, x_in, (size_t)n_tokens * dim * sizeof(float));
   for (int l = 0; l < cfg->n_layers; l++) {
     TernaryError err = attention_forward_multi(states, pos_arr, sb, w, cfg, mc, l, n_tokens, tp);
     if (err != TN_OK) return err;
     err = ffn_forward_batch(states[0], sb, w, cfg, mc, l, n_tokens, tp);
     if (err != TN_OK) return err;
   }
+  if (!head) return TN_OK;
   /* 2026-10-22: rows that only feed the KV cache (all but the last row of a
    * prefill chunk) skip the final norm and classifier — move the wanted
    * rows' hidden states to the front, in order, and run the head on those. */

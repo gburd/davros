@@ -1,0 +1,187 @@
+/*
+ * backend/cpu_backend.c: the CPU device over the existing forward pass. See
+ * backend/cpu_backend.h.
+ */
+#include "backend/cpu_backend.h"
+
+#include "core/run_state.h"
+#include "memory/aligned_alloc.h"
+#include "speculative/spec_scratch.h"
+#include "transformer/forward.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+struct DvDevice {
+    ThreadPool        *tp;
+    atomic_ullong      busy_ns, steps;
+};
+
+struct DvPart {
+    DvDevice                 *d;
+    Config                    cfg;        /* the model's, with n_layers = l1 - l0 */
+    TransformerWeights        w;          /* weights_layer_view at l0 */
+    DvPartSpec                spec;
+    int                       last;       /* l1 == the model's n_layers: runs the head */
+    RunState                 *slots;      /* [n_slots], KV for the range's layers */
+    RunState                **row_state;  /* [max_rows] */
+    SpecBatchScratch          sb;
+    float                    *logits;     /* [max_rows][vocab], last part only */
+    float                    *out;        /* the step's output for end() */
+    size_t                    bytes;
+};
+
+static ThreadPool *g_next_pool;
+
+void cpu_backend_set_pool(ThreadPool *tp) { g_next_pool = tp; }
+
+static unsigned long long now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
+
+static void set_err(char *err, size_t cap, const char *msg) {
+    if (err && cap) snprintf(err, cap, "%s", msg);
+}
+
+/* ── Device ──────────────────────────────────────────────────────────── */
+
+static int cpu_list(char *buf, size_t cap) {
+    if (buf && cap) snprintf(buf, cap, "0: CPU (cpu)\n");
+    return 1;
+}
+
+static DvDevice *cpu_open(int index, char *err, size_t err_cap) {
+    if (index > 0) {
+        set_err(err, err_cap, "the CPU backend has one device, 0");
+        return NULL;
+    }
+    DvDevice *d = (DvDevice *)calloc(1, sizeof(*d));
+    if (!d) { set_err(err, err_cap, "out of memory"); return NULL; }
+    d->tp = g_next_pool;
+    return d;
+}
+
+static void cpu_close(DvDevice *d) { free(d); }
+static const char *cpu_device_name(const DvDevice *d) { (void)d; return "CPU"; }
+static size_t cpu_device_memory(const DvDevice *d) { (void)d; return 0; }
+
+static const char *cpu_supported(const DvDevice *d, const Config *cfg,
+                                 const TransformerWeights *w, const MoEConfig *mc) {
+    (void)d;
+    if (!cfg || !w) return "no model";
+    if (!transformer_forward_multi_supported(w, mc))
+        return "only dense attention models run batched on the CPU";
+    return NULL;
+}
+
+/* ── Parts ───────────────────────────────────────────────────────────── */
+
+static void cpu_part_free(DvPart *p) {
+    if (!p) return;
+    for (int i = 0; p->slots && i < p->spec.n_slots; i++) run_state_free(&p->slots[i]);
+    free(p->slots);
+    free(p->row_state);
+    spec_batch_scratch_free(&p->sb);
+    tn_aligned_free(p->logits);
+    free(p);
+}
+
+static DvPart *cpu_part_create(DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                               const DvPartSpec *spec, char *err, size_t err_cap) {
+    if (!d || !cfg || !w || !spec || spec->l0 < 0 || spec->l0 >= spec->l1 ||
+        spec->l1 > cfg->n_layers || spec->n_slots < 1 || spec->max_seq < 1 || spec->max_rows < 1) {
+        set_err(err, err_cap, "bad part spec");
+        return NULL;
+    }
+    DvPart *p = (DvPart *)calloc(1, sizeof(*p));
+    if (!p) { set_err(err, err_cap, "out of memory"); return NULL; }
+    p->d = d;
+    p->spec = *spec;
+    p->cfg = *cfg;
+    p->cfg.n_layers = spec->l1 - spec->l0;
+    p->last = spec->l1 == cfg->n_layers;
+    weights_layer_view(&p->w, w, spec->l0);
+
+    /* Step 1: one RunState per slot, sized for the range's layers. */
+    p->slots = (RunState *)calloc((size_t)spec->n_slots, sizeof(RunState));
+    p->row_state = (RunState **)calloc((size_t)spec->max_rows, sizeof(RunState *));
+    if (!p->slots || !p->row_state) goto oom;
+    for (int i = 0; i < spec->n_slots; i++)
+        if (run_state_alloc(&p->slots[i], &p->cfg, spec->max_seq) != TN_OK) goto oom;
+
+    /* Step 2: batch scratch, and the logits rows for the part with the head. */
+    if (spec_batch_scratch_alloc(&p->sb, &p->cfg, spec->max_rows) != TN_OK) goto oom;
+    if (p->last) {
+        size_t n;
+        if (tn_size_mul_overflow((size_t)spec->max_rows, (size_t)cfg->vocab_size, &n)) goto oom;
+        p->logits = (float *)tn_aligned_calloc(n, sizeof(float), TN_SIMD_ALIGN);
+        if (!p->logits) goto oom;
+        p->bytes += n * sizeof(float);
+    }
+    p->bytes += (size_t)spec->n_slots * (size_t)p->cfg.n_layers * (size_t)config_kv_dim(cfg) *
+                (size_t)spec->max_seq * 2 * sizeof(float);
+    return p;
+oom:
+    set_err(err, err_cap, "out of memory for the CPU part's KV cache or scratch");
+    cpu_part_free(p);
+    return NULL;
+}
+
+static size_t cpu_part_memory(const DvPart *p) { return p ? p->bytes : 0; }
+
+static int cpu_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    *fence_fd = -1;
+    p->out = NULL;
+    if (!s || s->n < 1 || s->n > p->spec.max_rows || (!s->tokens) == (!s->x) ||
+        (p->spec.l0 == 0) != (s->tokens != NULL))
+        return -1;
+    for (int r = 0; r < s->n; r++) {
+        if (s->slot[r] < 0 || s->slot[r] >= p->spec.n_slots) return -1;
+        p->row_state[r] = &p->slots[s->slot[r]];
+    }
+    unsigned long long t0 = now_ns();
+    TernaryError e = transformer_forward_multi_rows(s->tokens, s->x, s->pos, p->row_state, s->n,
+                                                    p->last, s->want, &p->cfg, &p->w, &p->sb,
+                                                    NULL, p->d->tp, p->logits);
+    atomic_fetch_add(&p->d->busy_ns, now_ns() - t0);
+    atomic_fetch_add(&p->d->steps, 1);
+    if (e != TN_OK) return -1;
+    if (!p->last) {
+        p->out = p->sb.x;
+        return 0;
+    }
+    int any = !s->want;
+    for (int r = 0; !any && r < s->n; r++) any = s->want[r] != 0;
+    p->out = any ? p->logits : NULL;
+    return 0;
+}
+
+static float *cpu_end(DvPart *p) { return p ? p->out : NULL; }
+
+static int cpu_set_attention(DvPart *p, DvAttention kind) {
+    (void)p;
+    return kind == DV_ATTN_HEAD ? 0 : -1;
+}
+
+static DvAttention cpu_attention(const DvPart *p) { (void)p; return DV_ATTN_HEAD; }
+
+static void cpu_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned long long *steps) {
+    *busy_ns = d ? atomic_load_explicit(&d->busy_ns, memory_order_relaxed) : 0;
+    *steps = d ? atomic_load_explicit(&d->steps, memory_order_relaxed) : 0;
+}
+
+static const Hist *cpu_step_gaps(const DvDevice *d) { (void)d; return NULL; }
+
+static const DvBackendOps g_cpu_ops = {
+    sizeof(DvBackendOps), DV_BACKEND_ABI, "cpu",
+    cpu_list, cpu_open, cpu_close, cpu_device_name, cpu_device_memory,
+    cpu_supported, cpu_part_create, cpu_part_free, cpu_part_memory,
+    cpu_begin, cpu_end, cpu_set_attention, cpu_attention, cpu_busy, cpu_step_gaps,
+};
+
+const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

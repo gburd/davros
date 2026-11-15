@@ -85,6 +85,21 @@ TernaryError transformer_forward_multi_ex(const int *tokens, const int *pos_arr,
                                           SpecBatchScratch *sb, const MoEConfig *mc,
                                           ThreadPool *tp, float *logits_out);
 
+/* The same step for a model's layer range (backend/cpu_backend, 2026-11-15).
+ * Rows enter as tokens (embedded here) or as hidden states x_in
+ * ([n_tokens][dim], from the part before); exactly one of the two is set.
+ * Every layer of cfg runs: a range is a Config with n_layers = l1 - l0 and
+ * weights_layer_view() weights starting at l0. head 1: the final norm and
+ * classifier, as transformer_forward_multi_ex. head 0: the hidden states are
+ * left in sb->x ([n_tokens][dim]) and want_logits and logits_out are unused. */
+TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in,
+                                            const int *pos_arr, RunState *const *states,
+                                            int n_tokens, int head,
+                                            const unsigned char *want_logits,
+                                            const Config *cfg, const TransformerWeights *w,
+                                            SpecBatchScratch *sb, const MoEConfig *mc,
+                                            ThreadPool *tp, float *logits_out);
+
 /* 1 when transformer_forward_multi() can run this model (generic dense/GQA,
  * local), 0 when callers must stay sequential. */
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc);
