@@ -43,10 +43,11 @@ static void softmax_inplace(float *x, int n) {
  */
 static void top_k_select(const float *scores, int n, int k,
                           int *out_indices) {
-    /* Track which indices have been selected already */
-    /* n <= MOE_MAX_EXPERTS: checked by moe_config_read and moe_config_from_gguf */
-    static int visited[MOE_MAX_EXPERTS];
-    memset(visited, 0, n * sizeof(int));
+    /* Track which indices have been selected already (on the stack: the
+     * router runs on every device thread). n <= MOE_MAX_EXPERTS: checked by
+     * moe_config_read and moe_config_from_gguf. */
+    unsigned char visited[MOE_MAX_EXPERTS];
+    memset(visited, 0, (size_t)n);
 
     for (int pick = 0; pick < k; pick++) {
         int   best_idx = -1;
