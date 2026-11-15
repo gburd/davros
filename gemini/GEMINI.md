@@ -10,9 +10,11 @@
 > (procedure in `docs/ai/tool-sync-policy.md`).
 
 ## What this project is
-LLM inference engine in C99/C++17 (a fork of Project Zero) — BitNet ternary, MoE/MLA and dense
-GGUF models — with an OpenAI-compatible HTTP API. Builds with `Makefile` (primary) and
-`CMakeLists.txt`. See `docs/ai/project-overview.md`; order of work: `docs/ROADMAP.md`.
+LLM inference engine in C99/C++17 (a fork of Project Zero) on libxtc — BitNet ternary, MoE/MLA
+and dense GGUF models — with an OpenAI-compatible HTTP API. Aim: the most capable, fastest and
+most resource-efficient engine of those compared, running each model across every CPU, GPU and
+NPU on the host. Builds with `Makefile` (primary) and `CMakeLists.txt`. See
+`docs/ai/project-overview.md`; order of work: `docs/ROADMAP.md`.
 
 ## Durable rules (summary — full text in `docs/ai/engineering-rules.md`)
 - Extreme modularity; reuse existing patterns (`simd_dispatch`, GGUF reader, `tn_aligned_*`,

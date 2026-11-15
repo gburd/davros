@@ -9,8 +9,10 @@ adapters** — update them proactively (no prompt needed) whenever a durable rul
 changes, after first updating the canonical docs (see `docs/ai/tool-sync-policy.md`).
 
 ## What this project is
-CPU-optimized LLM inference engine in C99/C++17 (BitNet ternary + DeepSeek-V2 MoE/MLA) with an
-OpenAI-compatible HTTP API. Build: `Makefile` (primary) + `CMakeLists.txt`. See project-overview.
+LLM inference engine in C99/C++17 on libxtc (BitNet ternary, MoE/MLA, dense GGUF) with an
+OpenAI-compatible HTTP API; CPU kernels plus a Vulkan backend, aiming to run each model across
+every CPU, GPU and NPU on the host (`docs/ROADMAP.md`). Build: `Makefile` (primary) +
+`CMakeLists.txt`. See project-overview.
 
 ## Durable rules (summary; full text in `docs/ai/engineering-rules.md`)
 - Extreme modularity; reuse existing patterns (`simd_dispatch`, GGUF reader, `tn_aligned_*`,

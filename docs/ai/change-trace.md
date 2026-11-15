@@ -1,8 +1,23 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-12. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-15. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-15 — ROADMAP restated around the owner's aim; ds4 evaluated
+- `docs/ROADMAP.md`: new "The aim" and "Where davros stands" sections (measured numbers, a
+  feature matrix against vLLM, SGLang, TensorRT-LLM, llama.cpp and ds4 with the closing plan
+  item per row, the model families davros cannot run and the block that adds each), a priority
+  order, and new items 1.8-1.9, 2.8-2.15, 3.12-3.19, 4.0, 4.4 and a rewritten Stage 5 (devices,
+  placement, models). Old item numbers kept; the stale "open fixes" question closed.
+- `docs/research/ds4-dwarfstar.md` (new): read-only review of ~/src/ds4 by a sub-agent, its
+  key claims re-checked against the source (`ds4.c` shape tables and refusal, server routes,
+  `DS4_SERVER_DECODE_COALESCE_US`, thread per connection, CPU-spill refusal at
+  `ds4.c:72822`); its size comparison corrected to one method for both trees (394k lines of
+  engine code against davros's 86k).
+- README, project-overview and the adapters (AGENTS.md, CLAUDE.md, gemini/GEMINI.md,
+  copilot-instructions) no longer call davros CPU-only or dependency-free.
+- Why: owner direction 2026-11-15 (decision log).
 
 ### 2026-11-15 — CPU decode: Q8_0 classifier, fused Q/K/V and gate/up
 - Where the 17.7 ms per token went (SmolLM2-1.7B Q8_0, 16 threads, c7i.8xlarge,

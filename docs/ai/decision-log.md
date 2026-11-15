@@ -1,8 +1,42 @@
 # Decision Log — davros
 
 > Timestamped architectural / tooling / workflow / process decisions. Newest first.
-> Read at session start. Last updated: 2026-11-12. Entries before 2026-11-08 were written for
+> Read at session start. Last updated: 2026-11-15. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
+
+### 2026-11-15 — The aim: most capable, fastest, most resource-efficient; every processor; libxtc throughout
+
+- Owner direction: davros should be the most capable, the fastest and the most
+  resource-efficient of the engines compared (vLLM, SGLang, TensorRT-LLM, LMDeploy,
+  Ollama/llama.cpp, nano-vllm, and now ds4). It is not "dependency-free": libxtc is required.
+  It is not CPU-only either: it runs each model across every processor on the host (CPU cores,
+  GPUs, NPUs), placing layers, experts, rows and prefill/decode where they finish soonest, and
+  keeps each device busy. Its concurrency is libxtc's model everywhere, not just in `--server`.
+- ROADMAP restructured around that aim: a feature matrix against all seven engines with the
+  plan item that closes each gap, the list of model families davros refuses or runs wrong, and
+  a priority order (batched GPU decode, the paged-KV scheduler, batched forward for every
+  architecture, placement across devices, model coverage, API surface, CPU kernels,
+  platforms). New items: 1.8 eval harness, 1.9 context sweep; 2.8-2.15 (every mode as an
+  `xtc_app`, one device-worker protocol, the SIMD pool on libxtc where it measures faster,
+  pinning, `xtc_aio`/`xtc_fs` I/O, `xtc_rcu` hot-swap, `--isolate-engine`, `xtc_logf`);
+  3.12-3.19 (Responses and Anthropic Messages with exact tool-call replay, pipeline recovery,
+  multi-model serving, disk KV checkpoints, steering, operations endpoints, batch invariance,
+  TLS); 4.0 CI on Codeberg, 4.4 riscv64; Stage 5 rewritten as devices, placement and models
+  (5.4 placement across CPU/GPU/NPU, 5.6 several GPUs, 5.8 SSD expert streaming, 5.9 every
+  family including ds4's). Existing item numbers are unchanged because code cites them.
+- ds4 evaluated (`docs/research/ds4-dwarfstar.md`): it runs only DeepSeek V4/V4.1, GLM 5.x and
+  Qwen3.8 in seven compiled-in shapes, all 42 GiB of resident weights or more, on Metal, CUDA
+  and ROCm; its CPU path is a reference only, it has no NPU path, and it never splits compute
+  between CPU and GPU. Taken from it: disk KV checkpoints with text-prefix matching, pipeline
+  reconnect with prompt replay, exact tool-call replay, an eval harness, a per-device layer
+  packer, SSD expert streaming, steering, and its model families. Not taken: compiled-in shapes,
+  thread-per-connection serving, CPU as reference only.
+- Checked while writing: llama.cpp pipelines a step only across several non-CPU devices
+  (`src/llama-context.cpp:580-603`), so `-ngl` runs CPU and GPU layers in turn; vLLM's
+  `cpu_offload_gb` keeps weights in host memory and streams them to the GPU, which still does
+  the compute (`vllm/config/offload.py:23-31`). No engine compared keeps CPU and GPU computing
+  on one model at once.
+- Closed the open question on the design review's fixes (design §7 q14): all landed in P1-P3.
 
 ### 2026-11-12 — Phase 2 adoption: request-proc lifetime, registry names, services, stats
 

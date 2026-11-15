@@ -2,8 +2,10 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-An LLM inference engine for CPUs, written from scratch in C. One binary (`davros`), no Python,
-no third-party libraries; an optional Vulkan backend runs dense models on a GPU. It runs ternary models (BitNet b1.58, Falcon3-1.58bit, Ternary-Bonsai),
+An LLM inference engine written from scratch in C, built on the [libxtc](https://codeberg.org/gregburd/libxtc)
+concurrency runtime. One binary (`davros`), no Python, no other third-party libraries. It runs on
+CPUs, and an optional Vulkan backend runs dense models on a GPU; the plan is to run each model
+across every CPU, GPU and NPU in the machine ([docs/ROADMAP.md](docs/ROADMAP.md)). It runs ternary models (BitNet b1.58, Falcon3-1.58bit, Ternary-Bonsai),
 mixture-of-experts models (DeepSeek-V2, Qwen3-MoE) and ordinary GGUF models, and serves them over an
 OpenAI-compatible API with a built-in web chat.
 

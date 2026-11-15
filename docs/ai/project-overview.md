@@ -2,7 +2,7 @@
 
 > Canonical source of truth. Tool adapters (CLAUDE.md, AGENTS.md, gemini/GEMINI.md,
 > .github/copilot-instructions.md) summarize and link here. Keep this current.
-> Last updated: 2026-11-08.
+> Last updated: 2026-11-15.
 
 ## Purpose
 `davros` is a from-scratch, CPU-optimized LLM inference engine in C/C++ targeting
@@ -23,8 +23,11 @@ fixture (`tests/test_gguf_loader_qwen3moe.c`, covers loader + a real forward-pas
 the new attention path) — real-model golden-output verification against
 Qwen3-30B-A3B-Q4_K_M.gguf is a separate follow-up (not run in this environment; see
 `docs/ai/decision-log.md`'s 2026-07-24 entry). There is also a
-**partial** OpenAI-compatible HTTP API layer (Phase 21 — see below). Goal: high single-machine
-CPU throughput with SIMD-tuned kernels, no GPU.
+**partial** OpenAI-compatible HTTP API layer (Phase 21 — see below). Goal (owner, 2026-11-15):
+the most capable, fastest and most resource-efficient engine of the ones compared (vLLM, SGLang,
+TensorRT-LLM, LMDeploy, Ollama/llama.cpp, nano-vllm, ds4), running each model across every
+processor on the host (CPU, GPUs, NPUs) and built on libxtc's concurrency model throughout; the
+plan is `docs/ROADMAP.md`. Today: CPU SIMD kernels plus a Vulkan backend for dense models.
 
 ## Stack & key dependencies
 - **Languages:** C99 (engine). One **temporary** C++17 translation unit
@@ -43,7 +46,8 @@ CPU throughput with SIMD-tuned kernels, no GPU.
   compiler-rt's headers on `CPATH` (libxtc includes `<sanitizer/common_interface_defs.h>`).
 - **SIMD:** AVX2 / AVX-512F / AVX-512VNNI / AVX-VNNI(256) / ARM NEON+dotprod, runtime-dispatched.
 - **Model format:** GGUF (llama.cpp-compatible) + a native packed `.bin` for BitNet.
-- **No third-party ML libs** — kernels, GGUF reader, tokenizer, sampler are all in-tree.
+- **No third-party ML libs** — kernels, GGUF reader, tokenizer, sampler are all in-tree. libxtc
+  is the one required runtime dependency; GPU/NPU runtimes (Vulkan today) are optional.
 - **Python (tools only, temporary):** conversion/dev/test scripts in `tools/` use
   `huggingface_hub`, `torch`, `transformers`, `safetensors` (not needed to build/run the
   engine). The final product targets **zero Python** — see `.github/ROADMAP.md`.
@@ -153,12 +157,15 @@ see `docs/RELEASING.md`).
   when the server is started with `--vision`/`--proj`).
 - **Conversion tools** (`tools/convert_*`, `import_model.py`) bridge HuggingFace → engine formats.
 
-## davros direction (2026-11-08)
+## davros direction (2026-11-08, aim restated 2026-11-15)
 Order of work and owner decisions: **`docs/ROADMAP.md`**. It draws on
 `docs/research/llm-engines-survey.md` (competitor engines, gap list),
 `docs/design/libxtc-architecture.md` (libxtc migration design, phases P0–P6),
-`docs/research/models-and-accelerators.md` (model coverage, GPU/NPU backends) and
-`docs/research/portability-audit.md` (Linux/macOS/Windows/FreeBSD/Solnix).
+`docs/research/models-and-accelerators.md` (model coverage, GPU/NPU backends),
+`docs/research/portability-audit.md` (Linux/macOS/Windows/FreeBSD/Solnix),
+`docs/research/vllm-nano-vllm-scope.md` (vLLM and nano-vllm scope) and
+`docs/research/ds4-dwarfstar.md` (ds4: SSD expert streaming, disk KV checkpoints, multi-host
+parallelism).
 
 ## Reference reports
 `docs/REGRESSION_VERIFICATION_2026-06-07.md`, `BENCHMARK_REPORT.md`,

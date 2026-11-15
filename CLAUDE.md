@@ -100,8 +100,9 @@ npx gitnexus mcp
 
 ## Project Overview
 **davros** is a from-scratch LLM inference engine in C (a fork of Project Zero) for BitNet
-b1.58 ternary, MoE/MLA and dense GGUF models, with an OpenAI-compatible HTTP API. It is moving
-onto libxtc and adding GPU/NPU backends, more model families and more platforms; the order of
-work is **`docs/ROADMAP.md`**.
+b1.58 ternary, MoE/MLA and dense GGUF models, with an OpenAI-compatible HTTP API, built on libxtc.
+The aim: the most capable, fastest and most resource-efficient engine of those compared, running
+each model across every CPU, GPU and NPU on the host, with libxtc's concurrency model throughout.
+The order of work is **`docs/ROADMAP.md`**.
 Full architecture, directory map, terminology, and build/test/run details are canonical in
 **`docs/ai/project-overview.md`** — keep that file (not this section) authoritative.

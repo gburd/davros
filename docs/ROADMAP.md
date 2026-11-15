@@ -1,24 +1,134 @@
 # davros roadmap
 
-davros is a fork of Project Zero (v0.2.0+8) with five goals: the rename (done), libxtc as the
-concurrency runtime, the serving features the fastest engines have, more model families plus
-GPU/NPU backends, and Linux, macOS, Windows, FreeBSD and Solnix (illumos) as platforms.
+davros is a fork of Project Zero (v0.2.0+8). It has five goals: the rename (done), libxtc as
+the concurrency runtime, the serving features the fastest engines have, more model families
+plus GPU/NPU backends, and Linux, macOS, Windows, FreeBSD and Solnix (illumos) as platforms.
 
-The aim behind them (owner, 2026-11-10): a first-rank LLM engine that is useful on its own and
-shows what libxtc can do. So the order below favours, after correctness, the work that
-benchmarks fairly against vLLM and llama.cpp, and the features that use libxtc in ways users
-can see: the server survives a crash of its scheduler, a slow client cannot hurt the others,
-and the scheduler is tested under deterministic simulation.
+## The aim
 
-This page sets the order of work. The detail is in five reports:
+Owner direction, 2026-11-10 and 2026-11-15:
+
+- **The most capable engine of the ones we compare against.** It should run any model the
+  others run, through the APIs their clients use, with the features those clients rely on.
+- **The fastest one.** Measured with the same client and workload against each competitor on
+  the same host, at one request and under load.
+- **The most resource-efficient one.** davros uses every processor on the machine for the
+  model it serves: CPU cores, every GPU, an NPU. It places work across all of them and keeps
+  each one busy, rather than running on one device and leaving the rest idle. It answers with
+  the least memory, energy and money per token.
+- **A full libxtc program.** davros is libxtc's showcase. Its concurrency is libxtc's model:
+  supervised processes that exchange messages, fibers for I/O, deadlines and back-pressure at
+  every boundary, crash containment, deterministic simulation, and tracing and introspection.
+  An OS thread exists only where a measurement shows libxtc cannot do the job yet, and each
+  one is a gap reported upstream (decision log 2026-11-11).
+
+davros depends on libxtc. It has no other third-party runtime library. Vulkan and the other
+GPU and NPU runtimes are optional and are loaded only when the hardware is present.
+
+The comparison set is vLLM, SGLang, TensorRT-LLM, LMDeploy, Ollama/llama.cpp, nano-vllm and
+ds4 (DwarfStar). Section [Where davros stands](#where-davros-stands-2026-11-15) holds the
+feature matrix, the measured numbers and the models davros cannot run yet.
+
+The detail is in six reports:
 
 | Report | Covers |
 |---|---|
 | [docs/research/llm-engines-survey.md](research/llm-engines-survey.md) | vLLM, SGLang, LMDeploy, TensorRT-LLM, Ollama/llama.cpp: features, process model, KV management, scheduling; feature matrix; gap list (§8); ideas for libxtc (§9) |
-| [docs/design/libxtc-architecture.md](design/libxtc-architecture.md) | davros's threads and locks today; which libxtc primitives apply; target supervision tree, messages, request lifecycle; build integration; phases P0–P6; open questions (§7) |
-| [docs/research/models-and-accelerators.md](research/models-and-accelerators.md) | model support verified from code and against llama.cpp; building blocks per model family; GPU/NPU APIs and how their completions reach an event loop; backend vtable; roadmap (§5) |
+| [docs/research/vllm-nano-vllm-scope.md](research/vllm-nano-vllm-scope.md) | nano-vllm's minimal throughput core and davros against it; vLLM's full scope today (incl. its Rust frontend); Must/Should/Could/Won't tiering; where libxtc lets davros do more (§4); benchmarks (§5) |
+| [docs/research/ds4-dwarfstar.md](research/ds4-dwarfstar.md) (2026-11-15) | ds4 (DwarfStar): the models it runs and the ones it cannot, backends, SSD expert streaming, disk KV checkpoints, tensor and pipeline parallel across hosts, speculative decoding, server model; what davros should take from it (§7) |
+| [docs/design/libxtc-architecture.md](design/libxtc-architecture.md) | davros's threads and locks; which libxtc primitives apply; supervision tree, messages, request lifecycle; build integration; phases P0–P6 |
+| [docs/research/models-and-accelerators.md](research/models-and-accelerators.md) | model support verified from code and against llama.cpp; building blocks B1–B23 per model family; GPU/NPU APIs and how their completions reach an event loop; backend vtable; placement policy (§4.3) |
 | [docs/research/portability-audit.md](research/portability-audit.md) | every non-portable construct, per platform; libxtc coverage; SIMD matrix; build and CI plan; porting phases (§5) |
-| [docs/research/vllm-nano-vllm-scope.md](research/vllm-nano-vllm-scope.md) (2026-11-10) | nano-vllm's minimal throughput core and davros against it; vLLM's full scope today (incl. its Rust frontend); Must/Should/Could/Won't tiering; where libxtc lets davros do more (§4); benchmarks (§5); plan delta (§6), folded in below |
+
+## Where davros stands (2026-11-15)
+
+### Measured
+
+The model is SmolLM2-1.7B, served to the same client (vLLM's request functions,
+`tools/bench_serve.py`) with 512-token prompts and 128 tokens out. Output tokens per second at
+concurrency 1 / 4 / 16.
+[docs/reports/serve-l4-2026-11-15.md](reports/serve-l4-2026-11-15.md).
+
+| Host | davros | llama.cpp | vLLM | SGLang | TensorRT-LLM |
+|---|---|---|---|---|---|
+| NVIDIA L4 (davros and llama.cpp Q8_0 on Vulkan; the CUDA engines BF16) | 90 / 209 / 300 | 99 / 217 / 288 | 67 / 229 / 595 | 67 / 228 / 588 | 67 / 230 / 607 |
+| Xeon 8488C, 16 threads (Q8_0) | 39.8 / 66.0 / 90.6 | 44.9 / 66.5 / 80.9 | | | |
+
+Other gaps measured on the CPU: prompt processing 553 tok/s against llama.cpp's 884 (561
+tokens), and single-stream decode 60.1 tok/s against 73.8. On the GPU, the time to first
+token is 172 ms against 44 ms for the CUDA engines. davros leads on time to first token under
+load (565 ms against llama.cpp's 1584 on the L4, 2358 against 5073 on the CPU) and completed
+every request in every run. Every current comparison uses one 1.7B model. The 7B numbers are
+older and behind llama.cpp. No comparison has run against ds4, which serves only models with
+42 GiB or more of resident weights.
+
+### Feature matrix
+
+Y = yes, P = partial, N = no. Competitor cells come from the survey §6, the scope report §2
+and the ds4 report §3–§5. For davros, a cell holds the plan item that closes the gap.
+
+| Feature | vLLM | SGLang | TRT-LLM | llama.cpp | ds4 | davros | Plan |
+|---|---|---|---|---|---|---|---|
+| Paged KV shared across requests | Y | Y | Y | P | N | N | 3.3a |
+| Block prefix cache, preemption | Y | Y | Y | P | N | per-slot only | 3.3b, 3.3c |
+| Disk KV checkpoints that survive restarts | P (connectors) | Y (HiCache) | P | P (`--slot-save-path`) | Y | N | 3.15 |
+| Continuous batching, chunked prefill | Y | Y | Y | Y | P (fixed slots) | Y (dense models) | 3.1 for the rest |
+| Batched forward for MoE, MLA, SSM, hybrids | Y | Y | Y | Y | Y (its models) | N | 3.1 |
+| Structured output (JSON schema, grammar) | Y | Y | Y | Y | N | `json_object` | 3.5 |
+| Tools, reasoning parsers | Y | Y | Y | Y | Y | N | 3.4, 3.10 |
+| `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | N | 3.4 |
+| `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | N | 3.12 |
+| Embeddings, rerank | Y | Y | Y | Y | N | N | 5.9 |
+| Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | CLI only | 3.7 |
+| Multi-LoRA per request | Y | Y | Y | P | N | one adapter | 3.8 |
+| Multi-model serving | N | N | N | Y (router) | N | N | 3.14 |
+| Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | N | 5.6 |
+| Pipeline parallel across hosts, with recovery | Y | Y | Y | P (RPC) | Y (replays the prompt) | P (no reconnect) | 3.13 |
+| Layers split across CPU and GPU, both busy | N | N | N | P (run in turn) | N | N | 5.4 |
+| MoE experts streamed from SSD | N | N | N | N (mmap) | Y | N | 5.8 |
+| NPU backends | P | Y (Ascend) | N | Y (CANN, OpenVINO, Hexagon) | N | N | 5.7 |
+| GPU backends | CUDA, ROCm, XPU, TPU | CUDA, ROCm, XPU, TPU, MPS | CUDA | CUDA, HIP, Metal, Vulkan, SYCL, … | Metal, CUDA, ROCm | Vulkan | 5.2, 5.5 |
+| Real CPU inference | P | P (AMX) | N | Y | N (reference only) | Y | 3.2, 4 |
+| Ternary / BitNet | N | N | N | Y (TQ1_0/TQ2_0) | N | Y | |
+| OS | Linux; macOS (CPU, experimental) | Linux; macOS (MLX) | Linux (Windows deprecated since 0.18) | Linux, macOS, Windows, BSD | macOS, Linux | Linux | 4 |
+| Engine restart with HTTP up | N | N | N | N | N | Y | |
+| Deterministic simulation, fault injection | N | N | N | N | N | Y | |
+| Bounded queue, connection cap, slow-client isolation | P | P | P | P | N | Y | |
+| Capability eval harness | P (lm-eval) | P | P | P (perplexity) | Y | P (perplexity, golden) | 1.8 |
+| Activation steering | N | N | N | Y (control vectors) | Y | N | 3.16 |
+
+### Models davros cannot run yet
+
+From the loader (`src/core/gguf_loader.c` `k_supported_archs`, `k_refused_archs`,
+`gguf_arch_check`) and the models report §1.1. Each row names the building block (models
+report §2.1) or plan item that adds it.
+
+| Model family | Today | Blocks |
+|---|---|---|
+| Llama 3.1–3.3 | loads; RoPE frequency factors (`rope_freqs.weight`) ignored, so output past the original context drifts | B11 |
+| Llama 4 | refused (unknown arch) | B6 chunked attention, B11, B13 |
+| Mistral 7B v0.1 | loads; its sliding window is not applied | B6 |
+| Mixtral, Qwen2-MoE, OLMoE, Granite-MoE, MiniMax-M2 | refused (MoE in a dense arch) | B13 |
+| Gemma 1/2/3, Gemma 3n/4 | refused | B6–B9; per-layer embeddings for 3n/4 |
+| Phi-2/3/3.5/4-mini | refused | B5, B11 (LongRoPE), B10 for Phi-2 |
+| Command-R, Cohere2, Granite, OLMo2/3, SmolLM3, Falcon, StarCoder2 | refused (unknown arch) | B7, B8, B10, B11 |
+| GPT-OSS 20B/120B | refused | B6, B9, B12, B13, B16 (MXFP4) |
+| DeepSeek-V2 (full), V3, R1, Kimi-K2, and any current conversion of V2-Lite | refused (split `k_b`/`v_b` or `q_lora`) | B14a, B14b, B15 |
+| DeepSeek-V3.2 and V4 Flash/PRO/V4.1 (sparse attention, hyper-connections, Engram) | refused | ds4 report §2; after B14 (5.9) |
+| GLM-4.5/4.6, GLM 5.x | refused | B11, B13, B14a; DSA and KDA layers for GLM 5 (5.9) |
+| Qwen3-Next, Qwen3.5/3.6 in any quant but PrismML Q2_0, Qwen3.8 | refused | B19; block-sparse attention and n-gram embeddings for 3.8 (5.9) |
+| Mamba-2, Falcon-H1, Nemotron-H, Granite-4 hybrid, Jamba, RWKV, LFM2 | refused | B17, B18, short-conv |
+| BERT, bge, nomic, ModernBERT and every embedding or rerank model | refused | B20 |
+| Vision-language (Qwen2.5/3-VL, Gemma 3, Pixtral, LLaVA via `mmproj`) | only the old vision path, which has to be rewritten | B21 |
+| Whisper and audio models | no | B22 |
+| Safetensors and Hugging Face checkpoints, FP8, AWQ, GPTQ, NVFP4 | no; GGUF only | 5.10 |
+| GGUF quants without a fused kernel (Q4_0, Q4_1, Q5_K, Q3_K, Q2_K, IQ*, BF16 weights) | load as F32 copies (4–8× the memory) | B23 |
+| Any model on ARM with k-quants or legacy quants | runs scalar kernels | B23 (NEON) |
+| Anything except dense F32/F16/Q8_0 attention models on the GPU | refused by `vk_model_supported` | 5.2 |
+
+ds4 runs four families in seven fixed shapes, all MoE models with 42 GiB or more of resident
+weights (ds4 report §2).
+It runs nothing davros runs today. davros, once 5.9 lands, should run ds4's models as well.
 
 ## Done
 
@@ -34,11 +144,38 @@ This page sets the order of work. The detail is in five reports:
 
 ## Order of work
 
-Each stage keeps the definition of done (`docs/ai/engineering-rules.md`): `make
+Each item keeps the definition of done (`docs/ai/engineering-rules.md`): `make
 release/test/debug` green with gcc and clang, golden "Paris", no tok/s regression measured on a
-quiet host.
+quiet host, and the e2e scripts and `make check-dst` passing. Stage and item numbers are stable
+references: code, tests and reports cite them (for example "ROADMAP Stage 1.7"). New items get
+new numbers rather than renumbering old ones.
 
-### Stage 1 — Correctness before features (S–M each)
+The stages run in parallel where they touch different files. When two items compete for the
+same week, take the one that comes first in [Priorities](#priorities).
+
+### Priorities
+
+The order below follows the measured gaps and the aim. Placing work across devices (5.4)
+comes early because it is the claim no competitor makes: on the hosts measured, every engine
+compared runs a model on one kind of device and leaves the others idle.
+
+1. **Batched GPU decode** (5.2). davros serves half of what the CUDA engines serve at 16
+   requests on the L4.
+2. **The scheduler core** (3.3a–c, 3.6). Paged KV, block prefix cache and preemption, with a
+   token-budget step. Every serving feature after this sits on it.
+3. **Batched forward for every architecture** (1.5, 3.1). MoE, MLA, QK-norm, hybrid and SSM
+   models serve one request at a time today.
+4. **Placement across CPU, GPU and NPU** (5.4, 5.7). It needs the backend vtable (5.1) and
+   reentrancy (1.5).
+5. **Model coverage** (5.9): Llama 3.1 RoPE factors first, then Mixtral, Gemma, Phi, GPT-OSS
+   and embeddings, then DeepSeek-V3 and newer.
+6. **API surface** (3.4, 3.5, 3.10, 3.12): tools, JSON schema, `logprobs`, `n`, embeddings,
+   reasoning, Responses and Anthropic Messages.
+7. **CPU kernels** (3.2): prefill toward llama.cpp's AMX repack, FFN bandwidth, ARM NEON for
+   every quant.
+8. **Platforms** (Stage 4), starting with CI on Codeberg.
+
+### Stage 1: Correctness before features
 
 Wrong output without an error comes first; it also gives every later backend a trustworthy CPU
 reference.
@@ -74,10 +211,24 @@ reference.
    request id instead of the clock, and report the seed used (`X-Davros-Seed`).
    Prerequisite for simulation testing. (scope §6 1.7; S)
 
-Status 2026-11-10: items 1-4, 6, 7 merged. Item 3 merged (render limits `aeaf20a`, Jinja2 behaviour and the
-corpus test next to it). Item 5 not started.
+8. Capability regression harness (from ds4 §4.14): `davros eval` with fixed subsets of
+   public question sets and graded traces, plus top-logprob vectors per model family compared
+   against llama.cpp or Hugging Face references. It catches tokenizer, template and kernel
+   drift that perplexity and the golden answer miss. Each new family in 5.9 lands with its
+   vectors. (M)
+9. Context-frontier speed sweep (ds4 §4.15): prefill per added interval and a fixed greedy
+   probe at each context length, written as CSV next to `tools/bench_serve.py` output, so
+   long-context decay is measured. (S)
 
-### Stage 2 — libxtc in the server (design P0–P3)
+Status 2026-11-15: items 1–4, 6 and 7 merged. Items 5, 8 and 9 not started.
+
+### Stage 2: libxtc everywhere (design P0–P6)
+
+davros is a libxtc program. Items 1–7 put the server on libxtc. Items 8–15 finish the job:
+every davros mode runs as a libxtc app, every remaining thread and lock is replaced or
+justified by a measurement, and every libxtc facility that fits a davros job is used. Where
+libxtc lacks something, the gap goes upstream as a report (`/tmp/libxtc-reports/`) and davros
+waits for the fix rather than building its own (decision log 2026-11-11).
 
 1. P0 (**done 2026-11-09**): libxtc as a submodule pinned to `v2.1.2`, built per variant;
    `xtc_app` skeleton; no behaviour change.
@@ -113,7 +264,58 @@ corpus test next to it). Item 5 not started.
    next to the fault guard; a SIGSEGV outside a proc still dies without one, report 02).
    Open: names for request procs (`/tmp/libxtc-reports/03`), `--trace-requests` (U3–U5).
 
-### Stage 3 — Serving features (survey §8, scope §6)
+8. **One runtime for every mode.** The CLI's one-shot generation, the REPL, `/agent`,
+   `--perplexity`, `--calibrate`, `--remote-layers` and the vision path run as an `xtc_app`
+   with a supervised engine, the same engine proc and device worker the server uses. Today
+   only `--server`, `--rpc-worker` and the CLI update check do. One code path removes the
+   duplicate generation loops and gives the CLI crash containment, deadlines and the
+   simulation. Done when `main.c` has a single generation path through the engine and the
+   golden and e2e tests pass in every mode. (M)
+9. **Every device thread behind one device-worker protocol.** The SIMD pool, the Vulkan device,
+   and later Metal, CUDA and the NPU are each a `device_worker` with the same hand-off
+   (`xtc_notify`) and completion (`xtc_dispatch` back to the engine loop, or a fence proc
+   where the device exports one). Fence-less runtimes (CUDA, HIP, Metal, Level Zero,
+   OpenVINO) complete through a waiter thread that resolves an `xtc_future`, as the models
+   report §3.1 describes. (M, with 5.1)
+10. **The SIMD pool on libxtc where measurement allows.** The pool's spin barrier takes 12–13%
+    of decode on the CPU and is the reason a shared core costs 95% of throughput (3.11). Try
+    libxtc's `xtc_barrier` and `xtc_notify` for the barrier and parking, and work split into
+    more chunks than threads; keep whichever is faster on the A/B, and report the gap if
+    libxtc's primitive loses. (M)
+11. **Pinning and NUMA through libxtc.** Device and pool threads placed with
+    `xtc_numa_node_of_cpu` and libxtc's thread affinity (`__os_thread_set_affinity` exists in
+    the uninstalled `os_thread.h`; ask for a public call alongside U6); one engine per node for
+    `--engines N` (3.9). (S once the public call exists)
+12. **Files and I/O through libxtc.** Static assets, config saves, prompt-cache snapshots, the
+    disk KV store (3.15) and SSD expert streaming (5.8) use `xtc_aio`, `xtc_fs` and
+    `xtc_bdev`, so reads park a fiber instead of holding a blocking-pool thread. The epoll
+    backend sends `xtc_aio` to the blocking pool; the io_uring backend (design P6) makes it
+    native, measured by A/B. (M)
+13. **Hot-swap through `xtc_rcu`.** Load, unload and swap models and LoRA adapters while
+    serving: readers on the device and pool threads hold the epoch for a step, and old weights
+    are unmapped after the last reader leaves (`POST /v1/models/load`, 3.14). (M)
+14. **Process isolation for drivers.** `--isolate-engine`: the device worker in a child
+    process (`xtc_osproc_isolated_spawn`, `xtc_xspawn` and `xtc_xmonitor`), so a GPU driver
+    crash fails one step and the supervisor restarts the child. Needs U2. (M)
+15. **Logging and tracing.** Adopt `xtc_logf()` across the roughly 1000 `fprintf(stderr)` call
+    sites once upstream ships it (report 09); request procs carry names and trace identity
+    from the HTTP fiber through the engine to the device thread (U3–U5); OTLP export of
+    `xtc_trace` spans. (M)
+
+Remaining OS threads and locks (2026-11-15), each kept for a measured reason or waiting on a
+libxtc fix:
+
+| Thread or lock | Where | Why it is still there | Item |
+|---|---|---|---|
+| SIMD pool workers | `src/threading/thread_pool.c` | a 5–40 ms forward pass trips the 20 ms stall budget on a fiber; the barrier spins | 10 |
+| Device thread | `src/engine/device_worker.c` | blocking kernel and driver calls; hand-off is already `xtc_notify` | 9 |
+| App thread for the server | `src/api/http_server.c` `AppStart` | `main` waits for signals; `xtc_app_drain_on_signal` replaces it | 8 |
+| Update-check loop thread | `src/update/update_cli.c` | the CLI is not a libxtc app yet | 8 |
+| `g_save_lock` | `src/api/config_endpoint.c` | a killed config server can hold a save the successor would race | report 15 |
+| `g_tuning_mu` | `src/api/debug_endpoints.c` | `xtc_tuning_check` reports only through the default logger | report 14 |
+| Bandwidth probe threads | `src/core/hardware_profile.c` | start-up measurement, before any app exists | 8 |
+
+### Stage 3: Serving features (survey §8, scope §6)
 
 API compatibility comes first, because it is small and lets every later change be measured
 with the same client (`vllm bench serve`) against llama.cpp and vLLM's CPU backend. Then the
@@ -166,50 +368,154 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     more chunks than threads (or stolen), should keep most of the throughput. A visible edge
     over llama.cpp on shared machines and VMs. Done when the same test keeps >= 70% of quiet
     throughput. (M)
+12. **More API surfaces:** OpenAI `/v1/responses` (with `previous_response_id`), Anthropic
+    `/v1/messages`, and exact tool-call replay. The server keeps the bytes it sampled for each
+    tool call behind an unguessable id and reuses them when a client replays that id, so the
+    prompt stays byte-identical and the prefix cache hits (ds4 §4.11). The map is bounded. (M)
+13. **Pipeline parallel that recovers** (`--remote-layers`, ds4 §4.6). Reconnect a lost
+    worker with backoff and replay the saved token prefix to rebuild its KV; today
+    `dp->failed` is sticky and the run stops. Also: several prefill chunks in flight across
+    stages, 16- or 8-bit activations on the wire, and support or a clear refusal for the
+    paths that still ignore a failed worker (RAG embedder). The reconnect is a supervised
+    `svr_child`-style keeper; the activation frames stay on the device thread (the 150–200 µs
+    per token measured when routed through the loop, change trace 2026-11-14). (S–M)
+14. **Multi-model serving.** Several models in one server, loaded on demand and unloaded after
+    a keep-alive (Ollama, llama.cpp router mode). The `model` field picks the engine. Each
+    model is a supervised engine with its own device placement (5.4), and memory is shared
+    between them by one budget. Swapping uses `xtc_rcu` (2.13). (M)
+15. **Disk KV checkpoints** (ds4 §4.3–§4.4). One file per checkpoint, keyed by a hash of the
+    rendered prefix, with a byte budget, hit counts that decay, and a payload ABI version;
+    checkpoints are written on cold prefill, eviction and shutdown. On a miss of the token
+    prefix, a rendered-text prefix match rebuilds the prompt as the checkpoint's tokens plus a
+    freshly tokenized suffix. A supervised `kvstore` proc owns the directory; after an engine
+    restart, slots reload from checkpoints instead of prefilling again. Extends 3.3b, and the
+    REPL and `/agent` gain session save and resume on the same store. (M)
+16. **Activation steering:** llama.cpp-style control vectors and ds4's per-layer direction
+    (`y -= scale * d * dot(d, y)`), per request, without rebuilding the KV. (S)
+17. **Operations:** per-request timing in the response, `/load` for load balancers, KV block
+    events for an external router, a `davros batch` CLI for offline batch files, request
+    `priority`, `cache_salt` and `session_id`. (S each)
+18. **Batch invariance as a contract:** output identical whatever else is in the batch, on
+    every kernel and device (the Q8_0 kernels are block-exact since 2026-11-14; Q5_0/Q5_1 and
+    the GPU are not yet). A test runs each request alone and mixed. (M)
+19. **TLS** with `xtc_tls`, when the owner puts it in scope (decision 2026-11-08). (S)
 
-First ten, in order (scope §6): Stage 1.6; Stage 3.0; Stage 2.4 metrics; Stage 3.0b
-baseline; P3 (done); Stage 1.7 + Stage 2.5 simulation; 3.3a; 3.3b + 3.3c; 3.1 (in parallel
-with 3.3, different files); 3.5 then 3.4.
+Not planned: prefill/decode disaggregation across machines (vLLM documents that it does not
+raise throughput; survey §1.1), expert parallel and elastic EP, TPU support. Splitting prefill
+and decode across the devices of one host is part of 5.4.
 
-### Stage 4 — Platforms (portability §5)
+### Stage 4: Platforms (portability §5)
 
-Linux musl and aarch64 and macOS first (CI jobs, ARM per-file dotprod flags, one topology
-module replacing the five `/proc/cpuinfo` parsers), then FreeBSD and Solnix x86-64 (feature
-macros, `gmake`, `-lsocket -lnsl`), then Windows (thread pool, sockets, process spawn; needs
-libxtc to export its thread/mutex/condvar API or a small davros wrapper). Solnix sparcv9 waits on
-the big-endian decision.
+Every platform is a first-class target: Linux (glibc and musl; x86-64, aarch64 and riscv64),
+macOS, Windows, FreeBSD, and Solnix (illumos). libxtc already builds on all five; davros has
+to follow.
 
-### Stage 5 — Models and backends (models §5)
+0. **CI on Codeberg.** A Forgejo runner, and the GitHub Actions workflows under
+   `.github/workflows/` ported to it. Until it exists, every check runs by hand
+   (`~/w/matrix.sh` on EC2). (S)
+1. Linux aarch64 and musl, then macOS: CI jobs, ARM per-file dotprod flags, one topology
+   module replacing the five `/proc/cpuinfo` parsers. NEON kernels for every GGUF quant (B23),
+   so ARM is not limited to ternary models. (M)
+2. FreeBSD and Solnix x86-64: feature macros, `gmake`, `-lsocket -lnsl`, the kqueue and event
+   ports backends of libxtc. Hosts: nuc (FreeBSD, Radeon Vega M) and lixi (illumos, i9-12900H). (M)
+3. Windows: the thread pool, sockets and process spawn through libxtc (it builds with MinGW
+   and MSVC), the console-control shutdown path, and a `CreateProcess` agent sandbox. Hosts:
+   wina and wini. (M–L)
+4. riscv64 with RVV kernels for the hot quants. Hosts: rv and lixr (SpacemiT X1/A100). (M)
 
-CPU-first model families (Llama 3.x, Mixtral, Gemma 2/3, Phi-3/4, GPT-OSS, OLMo2, Granite,
-Command-R, embedding models), then the backend vtable (unit of work: a layer range for a batch of
-rows), then Vulkan, Metal, DeepSeek-V3/R1, CUDA/HIP, Intel NPU via OpenVINO (experimental, on
-floki), safetensors loading, vision rewritten.
+Solnix sparcv9 waits on the big-endian decision.
 
-Vulkan, first cut (2026-11-11, `--device vulkan`): dense attention models with F32/F16/Q8_0
-weights, the whole forward pass on the device behind the batch core, one KV region per slot;
-cooperative-matrix matmul where the device has it. Serving on an A10G (2026-11-12):
-[docs/reports/serve-gpu-a10g-2026-11-12.md](reports/serve-gpu-a10g-2026-11-12.md) — SmolLM2-1.7B
-Q8_0 output tok/s 124 / 237 / 341 at concurrency 1 / 4 / 16 (llama.cpp Vulkan 157 / 310 / 365),
-Qwen2.5-7B Q8_0 38 / 79 / 133 (llama.cpp 52 / 126 / 136); davros completed every request,
-llama.cpp dropped up to 6 of 64. Q8_0 decode of up to 16 rows on integer dot products
-(2026-11-12; RTX 3070 Ti serving c4 197 -> 343 tok/s). Against the CUDA engines on an L4
-(2026-11-15, [docs/reports/serve-l4-2026-11-15.md](reports/serve-l4-2026-11-15.md)): davros
-Q8_0 90 / 209 / 300 tok/s at c1 / c4 / c16, vLLM, SGLang and TensorRT-LLM (BF16) 67 / 229 /
-595-607. Next, in order of measured gap: batched decode (TPOT 9.8 -> 44.8 ms from 1 to 16 rows,
-theirs 14.6 -> 23.5: the Q8_0 matvec's time grows with the rows, attention per (row, head));
-matvec bandwidth at one row (68% of the A10G's peak on 7B, llama.cpp 79%); prefill matmul (half llama.cpp's on 7B: integer-dot Q8_0, larger tiles; TTFT 172 ms vs 44 on the L4);
-TTFT under load (the 3.6 step budget); attention that splits long contexts; F16 KV on the
-device; fused norm + matvec; overlap the next step's host work (sampling) with the GPU now that
-the step's fence goes through a libxtc proc (`xtc_accel_wait_fence`, 2026-11-12); paged KV
-shared with 3.3; Q4_K/Q6_K weights;
-QK-norms, YaRN, MoE. Attention with one workgroup per KV head (`--gpu-attention gqa`, K/V read
-once per GQA group) with split-K over the context (2026-11-12): 3x faster than the default
-kernel at one sequence and 2048 tokens on the RTX 3070 Ti, equal at 16 sequences; make it the
-default once measured on a G = 7 model (Qwen2.5-7B) and in serving. Hosts: floki (RTX 3070
-Ti, Iris Xe), arnold (GTX 1050 Ti on NVK, UHD 630), EC2 g5 (A10G; g6/g6e had no capacity in
-us-east-2 on 2026-11-12). Later (Could): `--isolate-engine`, the device
-worker in a child process, so a driver crash fails only one step (needs libxtc U2).
+### Stage 5: Devices, placement and models (models §4–§5)
+
+davros runs one model across every processor on the machine. The engine sees devices only
+through the backend vtable (unit of work: a layer range for a batch of rows, models §4.1),
+and a placement planner decides which device runs which layers and which rows.
+
+1. **Backend vtable** (models §4.2) with the CPU path wrapped in it: `submit(layer range,
+   rows)`, a completion per step, per-device KV, memory accounting. Needs reentrancy (1.5) and
+   one KV descriptor for the four KV layouts (models §1.2). Vulkan moves behind it. (M)
+2. **Vulkan to full coverage.** In order of measured gap:
+   - batched decode: per-token time grows from 9.8 to 44.8 ms going from 1 to 16 rows,
+     against 14.6 to 23.5 for the CUDA engines (the Q8_0 matvec's time grows with the rows;
+     attention runs per (row, head));
+   - prefill matmul: integer-dot Q8_0 and larger tiles (TTFT 172 ms against 44 on the L4;
+     half of llama.cpp's speed on 7B);
+   - matvec bandwidth at one row (68% of the A10G's peak on 7B; llama.cpp 79%);
+   - TTFT under load (the 3.6 step budget); attention that splits long contexts; F16 KV;
+     fused norm and matvec; overlap of the next step's sampling with the GPU;
+   - Q4_K, Q6_K and every other GGUF quant; ternary I2_S; QK-norm, YaRN, sliding windows;
+     MoE with expert gather; the paged KV of 3.3;
+   - the CLI and REPL on the GPU (they refuse `--device` today);
+   - `--gpu-attention gqa` as the default once measured on a G = 7 model in serving.
+   (L)
+3. **Metal** (models §3.2). UMA: weights used in place from the mmap. Needs NEON kernels (4.1)
+   for the CPU half of a split. (L)
+4. **Placement across CPU, GPU and NPU.** One planner assigns every layer, the output head
+   and the KV of each sequence to a device, from each device's measured speed and free memory,
+   and keeps every device busy:
+   - **Layer split with both sides working.** Layers that do not fit on the GPU run on the
+     CPU. Batch N's CPU layers run while batch N+1's GPU layers run, so neither side waits.
+     llama.cpp's `-ngl` runs the two in turn: its scheduler pipelines only across several
+     non-CPU devices (`src/llama-context.cpp:580-603`).
+   - **MoE split.** Attention and shared experts on the GPU, routed experts on the CPU, and
+     a GPU cache of hot experts fed by davros's expert-hit counters (llama.cpp
+     `--cpu-moe`/`--n-cpu-moe`/`--moe-cache-mib`, models §4.3).
+   - **Prefill and decode on different devices of one host.** For example, the NPU or the
+     iGPU takes prefill chunks while the dGPU decodes (models §3.2, Intel NPU).
+   - **Rows by speed.** When two devices both hold a model, the scheduler sends each step's
+     rows to the device that finishes them first.
+   - A per-device layer packer with budgets net of scratch and workspace, refusing layouts
+     that do not fit (ds4 §4.16), plus `--n-gpu-layers N|auto` and a per-tensor override
+     (`-ot`).
+   - `/metrics` reports each device's busy share (the 2026-11-13 device-utilisation
+     metrics), and the planner moves work when one device idles.
+   Done when a model larger than VRAM serves faster on CPU+GPU than on either device alone,
+   on floki and on an EC2 GPU host, with both devices above 80% busy. (L)
+5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
+   that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
+   fence). (L)
+6. **Several GPUs:** layers placed over up to 16 devices from free memory, then tensor
+   parallel inside pairs of GPUs with pipeline across pairs (ds4 §4.7, vLLM/SGLang TP). Later,
+   tensor parallel between two hosts over RDMA with TCP fallback, the verbs library loaded with
+   `dlopen` (ds4 §4.5). One device thread per GPU; the loop sees only step completions. (L)
+7. **NPUs.** Intel NPU through OpenVINO (floki and wixi, Lunar Lake): static graphs with a
+   fixed prefill chunk, Q4_0 (models §3.2). Used by the planner for prefill chunks and small
+   models first. Then AMD XDNA (it has a pollable fence) and Apple's Neural Engine for
+   encoders. (M–L, experimental)
+8. **SSD expert streaming** (ds4 §4.1). Bounded cache of routed experts in RAM or VRAM;
+   misses read from the GGUF while the shared expert computes; layer N+1 prefetched while N
+   runs during prefill; a hotlist profile preloads the cache at start. Whole-layer prefetch is
+   an `xtc_aio` proc; decode-time misses go to a small read pool owned by the device thread,
+   because they must land inside the shared-expert compute window. Runs MoE models larger than
+   RAM. Needs 3.1 and the MoE split of 5.4. (L)
+9. **Model families**, CPU first and each with its reference vectors (1.8):
+   - Llama 3.1–3.3 (B11), Mistral sliding window (B6), Mixtral and the generic MoE loader
+     (B13), Gemma 2/3 (B6–B9), Phi-3/4 (B5, B11), OLMo2, Granite, Command-R, SmolLM3 (B7, B8,
+     B10, B11);
+   - embeddings and rerank (B20) with `/v1/embeddings` and `/v1/rerank`;
+   - GPT-OSS (B6, B9, B12, B13, B16 MXFP4);
+   - DeepSeek-V3/R1, Kimi-K2 (B14a, B14b, B15 FP8), MTP heads as a draft (B14c);
+   - Qwen3-Next and Qwen3.5/3.6 in every quant (B19), Mamba-2 and the hybrids (B17), LFM2,
+     RWKV (B18);
+   - the families only ds4 runs: DeepSeek V4 Flash/PRO and V4.1 (sparse attention with an
+     indexer, hyper-connections, compressed KV, Engram tables read from disk), GLM 5.x (DSA
+     and KDA layers), Qwen3.8 (block-sparse attention, n-gram embeddings);
+   - vision rewritten on llama.cpp's `mmproj` files (B21), then Whisper (B22).
+   (L overall; each family S–M)
+10. **Formats beyond GGUF:** safetensors and `config.json`, FP8 and MXFP4 import, AWQ and
+    GPTQ repacked at load (models §2.3). (M)
+11. **Quantization tooling:** importance-matrix collection and a quantizer for
+    mixed-precision recipes (ds4 §4.20, llama.cpp `llama-quantize`). (M, after 5.10)
+
+Done so far: Vulkan first cut (2026-11-11, `--device vulkan`): dense attention models with
+F32/F16/Q8_0 weights, the whole forward pass on the device behind the batch core, one KV
+region per slot, cooperative-matrix matmul where the device has it. Q8_0 decode on integer
+dot products (2026-11-12), split-K GQA attention (2026-11-12), steps pipelined on a libxtc
+fence proc (2026-11-12), command-buffer replay and logits read in place (2026-11-15). Serving
+reports: [A10G 2026-11-12](reports/serve-gpu-a10g-2026-11-12.md),
+[L4 2026-11-15](reports/serve-l4-2026-11-15.md). Hosts: floki (RTX 3070 Ti, Iris Xe), arnold
+(GTX 1050 Ti on NVK, UHD 630), nuc (Radeon Vega M), wixi (Lunar Lake Arc and NPU, under WSL),
+EC2 g5/g6.
 
 ### Requests to libxtc (scope §4.11)
 
@@ -257,7 +563,8 @@ Vulkan device worker, `xtc_tls` for HTTPS when TLS is in scope, `xtc_prob` Bloom
   KV growth. davros keeps its own scheduler inside a supervised proc. Revisit if libxtc lifts
   the restriction (design §7 q9).
 - **No isolates (`xtc_tnt`).** `GenSession` is already the per-request state machine.
-- **libxtc in `--server` only** at first; CLI, REPL and `--rpc-worker` keep their thread model.
+- **libxtc in `--server` first** (2026-11-08); `--rpc-worker` and the CLI update check followed
+  on 2026-11-14, and Stage 2.8 brings the remaining modes.
 - **No model compute on fibers.** Fiber stacks are 256 KiB; kernels and vendor runtime calls run
   on device threads (one persistent OS thread per device).
 - **Few accelerators give a pollable fence fd.** Vulkan (`SYNC_FD`), OpenCL with
@@ -277,11 +584,21 @@ Settled by the owner, 2026-11-08:
 | Big-endian hosts | Not supported for now: refuse with a clear error. sparcv9 Solnix waits. |
 | Where davros lives | Codeberg, `gregburd/davros`, branch `master`. |
 
+Settled by the owner, 2026-11-15:
+
+| Question | Decision |
+|---|---|
+| What davros is for | The most capable, fastest and most resource-efficient engine of the ones compared, using every processor on the host for the model it serves (see [The aim](#the-aim)). |
+| Dependencies | libxtc is a required dependency. GPU and NPU runtimes are optional and loaded when the hardware is present. |
+| Concurrency model | libxtc's, everywhere (Stage 2.8–2.15). |
+| Comparison set | vLLM, SGLang, TensorRT-LLM, LMDeploy, Ollama/llama.cpp, nano-vllm and ds4. |
+
 Still open:
 
 1. Backends as `dlopen` modules so the main binary stays MIT-only? (models §4.6)
-2. Fixes still open from the design review (design §7 q14): wall-clock queue deadlines, no
-   socket timeouts in tensor RPC, no HTTP read deadline, racy `ApiContext.running`, a thread
-   join on the request path in the update checker. Fold into Stage 2 or ship separately?
-3. CI: the workflows are GitHub Actions under `.github/workflows/`; Codeberg runs Forgejo
-   Actions, which needs a runner and possibly workflow changes.
+2. Which machines count for "fastest"? The measured comparisons so far use an EC2 Xeon and an
+   L4. ds4's models need 64 GB or more of unified memory, or several GPUs.
+
+Closed: the fixes from the design review (design §7 q14) all landed in P1–P3 (the engine's
+monotonic deadlines, `conn_io` deadlines in tensor RPC and HTTP, an atomic
+`ApiContext.running`, and the update checker on an `xtc_svr`). CI on Codeberg is Stage 4.0.
