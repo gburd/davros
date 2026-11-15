@@ -3,7 +3,26 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-12.
+> Last updated: 2026-11-15.
+
+### 2026-11-15 — Forward-pass scratch in statics; a static's size capped top-p sampling
+- The forward pass and the sampler kept scratch in file-scope and function-scope statics
+  (activation quantization in q8_0_act.c and matmul_q4k.c, the MoE FFN and fused-expert
+  buffers, the router's marks, Qwen3-MoE and Qwen3.5 attention scratch, top-p candidates),
+  under comments that said "not re-entrant, one call at a time from the main thread". Two
+  forward passes in one process (a CPU and a GPU device thread, two engines) overwrote each
+  other's input: a planted shared Q8_0 buffer changed every token of a concurrent SmolLM2-q8_0
+  decode, and TSan reported 100 races.
+- The top-p buffer's fixed 200000 entries also made `sample_top_p` return the argmax for any
+  larger vocabulary, so top-p on Qwen3.5/3.6 (248320) was greedy without a word.
+- Fix: model-shaped scratch is in the RunState (sized at allocation, or grown on use for the MoE
+  path); kernels without a RunState use `memory/thread_buf` (one buffer per thread, freed at
+  thread exit; LeakSanitizer reports a buffer held only in a thread-local pointer as leaked
+  once the thread is joined). Hit and timing counters are relaxed atomics.
+  `tests/test_forward_reentrant.c` runs two decodes at once and is in `TSAN_TESTS`.
+- Prevention: a hot-path buffer kept between calls goes in the state the caller owns or in a
+  thread_buf, never in a static; a fixed capacity on input-sized data needs a test at the
+  largest supported input (here, the biggest vocabulary).
 
 ### 2026-11-13 — Failures reported as success: an empty 200 stream, a stale PPL, exit 0
 - Three paths turned an error into a normal-looking result. The server sent a stream's 200

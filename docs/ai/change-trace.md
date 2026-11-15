@@ -19,6 +19,28 @@
   fails. A forward-pass comparison on the 1-layer fixture did not work as a test: its
   attention is nearly uniform at 3 positions, so the angles changed the logits by 1e-6.
 
+### 2026-11-15 — Forward pass safe on two threads at once (ROADMAP 1.5)
+- Every mutable static a forward pass or the sampler wrote is gone. Model-shaped scratch moved
+  into the RunState: Qwen3-MoE (`qwen3moe_q/k/v/attn_out`, qwen3moe_run_state_alloc) and
+  Qwen3.5 (`q35_*`, q35_run_state_alloc) attention, sized from the model instead of the
+  QWEN3MOE_MAX_ / Q35_MAX_ statics; the MoE FFN's decoded experts, batched outputs and Q8K input
+  (`RunStateBuf moe_*`, grown by `run_state_scratch()`, freed by run_state_free).
+- New `memory/thread_buf` (TnThreadBuf, `tn_thread_buf()`): grow-only per-thread buffers for
+  kernels that get no RunState (q8_0_act.c, matmul_q4k.c, moe_experts.c, top_p.c), freed by a
+  pthread key destructor at thread exit. Only the dispatching thread grows one, before
+  threadpool_dispatch; workers get the pointer in the task args (moe_experts' tasks used to
+  read the statics directly; they now get a MoEScratch). `moe_experts_free()` removed.
+- Router marks on the stack. Expert hit counts: an atomic-pointer table with relaxed atomic
+  increments (the summary sums all threads; reset/free under a mutex; one MoE model per process
+  assumed). TN_STEP_TIMING totals atomic, TN_PROFILE sums thread-local.
+- sample_top_p no longer caps the vocabulary at 200000 (it was greedy above that).
+- `tests/test_forward_reentrant.c` (in TSAN_TESTS): two threads, own RunState and pool, greedy
+  decode from different prompts, 3 rounds, equal to the decode alone; dense (DAVROS_TEST_MODEL),
+  synthetic Qwen3-MoE fused and F32-down paths, top-p on two threads.
+- Left as is (not mutated per pass): one-time env caches (`*_vnni_ok`, `moe_fused_enabled`),
+  startup config (attn_tiled, kv_strategy), debug globals (`g_dump_fp`, `g_tn_verbose`),
+  `tn_q8_0_f32_activations` (tests), the loader's `gguf_meta_str` buffer.
+
 ### 2026-11-15 — ROADMAP restated around the owner's aim; ds4 evaluated
 - `docs/ROADMAP.md`: new "The aim" and "Where davros stands" sections (measured numbers, a
   feature matrix against vLLM, SGLang, TensorRT-LLM, llama.cpp and ds4 with the closing plan
