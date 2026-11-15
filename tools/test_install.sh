@@ -27,6 +27,8 @@ package() {   # package <version> [corrupt]
     mkdir -p "$d" "$W/pkg/$name"
     cp "$BIN" "$W/pkg/$name/davros"
     cp "$ROOT/LICENSE" "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$W/pkg/$name/"
+    # A backend module beside the binary (any file: only the copy is checked).
+    printf 'module\n' > "$W/pkg/$name/davros-test.so"
     tar -C "$W/pkg" -czf "$d/$name.tar.gz" "$name"
     (cd "$d" && sha256sum "$name.tar.gz" > SHA256SUMS)
 }
@@ -52,6 +54,8 @@ for SH in dash bash; do
     else bad "install a given version"; cat "$W/out"; fi
     [ -f "$P/share/doc/davros/LICENSE" ] && [ -f "$P/share/davros/install-manifest" ] &&
         ok "docs + manifest installed" || bad "docs + manifest installed"
+    [ -f "$P/bin/davros-test.so" ] && grep -q "davros-test.so" "$P/share/davros/install-manifest" &&
+        ok "backend module installed beside the binary" || bad "backend module installed beside the binary"
     grep -q "Checksum verified" "$W/out" && ok "checksum reported" || bad "checksum reported"
 
     if "$SH" "$ROOT/install.sh" --prefix "$P" --yes > "$W/out" 2>&1 &&
@@ -93,7 +97,8 @@ for SH in dash bash; do
 
     touch "$P/bin/other-tool"
     if "$SH" "$ROOT/install.sh" --uninstall --prefix "$P" > "$W/out" 2>&1 &&
-       [ ! -e "$P/bin/davros" ] && [ ! -e "$P/share/doc/davros/LICENSE" ] && [ -e "$P/bin/other-tool" ]; then
+       [ ! -e "$P/bin/davros" ] && [ ! -e "$P/bin/davros-test.so" ] && [ ! -e "$P/share/doc/davros/LICENSE" ] &&
+       [ -e "$P/bin/other-tool" ]; then
         ok "uninstall removes only what it installed"
     else bad "uninstall"; cat "$W/out"; fi
     if "$SH" "$ROOT/install.sh" --uninstall --prefix "$P" > "$W/out" 2>&1; then

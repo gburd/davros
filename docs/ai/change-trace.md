@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-15. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-15 — Device interface; Vulkan as a module; --gpu-layers (ROADMAP 5.1)
+- `include/backend/backend.h`: the interface every device implements (devices, parts holding a
+  layer range `[l0, l1)`, `begin`/`end` with an optional pollable fence, `[n][dim]` hidden states
+  between parts, the last part returning packed logits). `src/backend/backend.c`:
+  `dv_backend_load` (built-in "cpu", else `dlopen` `davros-<name>.so` from the executable's dir,
+  `$DAVROS_BACKEND_PATH`, then `<exe dir>/build`; ABI and size checked; cached) and
+  `dv_parts_begin` (one step through a list of parts). `src/backend/cpu_backend.c`: the CPU
+  device over `transformer_forward_multi_rows` (split out of `transformer_forward_multi_ex`:
+  tokens or hidden states in, head optional) and `weights_layer_view`; pool from
+  `cpu_backend_set_pool` before `open`.
+- `make VULKAN=1` / `-DDAVROS_VULKAN=ON` build `build/davros-vulkan.so` (src/gpu/ + core/hist.c,
+  hidden visibility, one export, `-lvulkan` on the module only); the binary links no Vulkan.
+  `vk_model.c` gets `embed_token` and the RoPE table from `DvHost`. `vk_model_create_range`
+  uploads only a range's layers and KV; a non-first part takes hidden rows, a non-last part
+  returns hidden rows.
+- `batch_core` takes `ops[]/part[]/n_parts` instead of a `VkModel`; `cli/device_setup.c` builds
+  the parts (`--gpu-layers N|all`, the last N layers on the GPU); `/metrics`, `/v1/config` and
+  `http_server.c` use the ops (`features.device.gpu_layers` added). With no device the CPU path
+  is unchanged (not routed through the CPU backend).
+- Tests: `test_backend_load` (loader, wrong-ABI module, whole-model CPU part bit-identical to
+  `transformer_forward_multi_ex`), `test_backend_split` (CPU+CPU bit-identical, CPU+GPU within
+  the GPU bound, same 32 greedy tokens; a planted row shift fails 5 of 12), `e2e_gpu_split.sh`.
+  `test_vk_model`/`test_vk_ops` link the module's objects.
+
 ### 2026-11-15 — `--remote-layers` recovers from a lost worker (ROADMAP 3.13)
 - `dist_plan.c`: `DistPlan` keeps the model (cfg, weights, MoE config, pool, set by
   `dist_plan_connect`) and the token run at each position (`tokens[seq_len]`, -1 for an

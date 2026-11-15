@@ -114,9 +114,14 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     }
     int n_layers = cfg->n_layers;
     int gl = o->gpu_layers < 0 || o->gpu_layers > n_layers ? n_layers : o->gpu_layers;
+    if (gl == 0) {
+        /* Nothing on the accelerator: the server's own CPU path, no parts. */
+        printf("[GPU] --gpu-layers 0: the model runs on the CPU\n");
+        return 0;
+    }
 
     /* Step 1: open what the split needs and check each device can run the
-     * model (gpu_layers 0 serves on a CPU part alone). */
+     * model. */
     const DvBackendOps *cpu = dv_backend_cpu();
     DvDevice *cd = NULL, *gd = NULL;
     if (gl < n_layers) {
@@ -124,18 +129,16 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         cd = open_checked(cpu, 0, cfg, w, mc, o->device);
         if (!cd) return -1;
     }
-    if (gl > 0) {
-        gd = open_checked(ops, index, cfg, w, mc, o->device);
-        if (!gd) {
-            if (cd) cpu->close(cd);
-            return -1;
-        }
+    gd = open_checked(ops, index, cfg, w, mc, o->device);
+    if (!gd) {
+        if (cd) cpu->close(cd);
+        return -1;
     }
 
     /* Step 2: the accelerator part (the last gl layers) sizes the context;
      * the CPU part gets the same positions per slot. */
     int ctx_len = max_seq;
-    if (gd) {
+    {
         size_t dev = ops->device_memory(gd);
         size_t weights = file_bytes(o->model_path) / (size_t)n_layers * (size_t)gl;
         ctx_len = fit_context(dev, weights, gl, config_kv_dim(cfg), o->slots, max_seq);
@@ -154,7 +157,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
             return -1;
         }
     }
-    if (gd) {
+    {
         DvPartSpec gs = { n_layers - gl, n_layers, o->slots, ctx_len, o->rows };
         if (add_part(ctx, ops, gd, cfg, w, &gs, o->device) != 0) {
             device_teardown(ctx);

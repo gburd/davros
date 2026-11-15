@@ -168,6 +168,15 @@ cp "$SRC/davros" "$BIN_DIR/.davros.new"
 chmod 0755 "$BIN_DIR/.davros.new"
 mv -f "$BIN_DIR/.davros.new" "$BIN_DIR/davros"          # atomic: a running davros keeps its old file
 printf '%s\n' "$BIN_DIR/davros" > "$MANIFEST.new"
+# GPU backend modules (davros-<name>.so) load from the binary's directory.
+for m in "$SRC"/davros-*.so; do
+    [ -f "$m" ] && [ ! -L "$m" ] || continue
+    b="$(basename "$m")"
+    cp "$m" "$BIN_DIR/.$b.new"
+    chmod 0755 "$BIN_DIR/.$b.new"
+    mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"
+    printf '%s\n' "$BIN_DIR/$b" >> "$MANIFEST.new"
+done
 for f in LICENSE README.md CHANGELOG.md; do
     if [ -f "$SRC/$f" ]; then
         cp "$SRC/$f" "$DOC_DIR/$f"

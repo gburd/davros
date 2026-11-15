@@ -69,7 +69,22 @@ static void test_draft_model_missing_value_rejected(void) {
     TEST_ASSERT_EQ(err, TN_ERR_INVALID_CONFIG, "--draft-model with no value is rejected");
 }
 
+/* --gpu-layers (2026-11-15): a count, all, or an error; all by default. */
+static void test_gpu_layers(void) {
+    char *a1[] = {"prog", "--model", "m.gguf", "--gpu-layers", "12"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--gpu-layers", "all"};
+    char *a3[] = {"prog", "--model", "m.gguf", "--gpu-layers", "12x"};
+    char *a4[] = {"prog", "--model", "m.gguf"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 5, a1) == TN_OK && args.gpu_layers == 12, "--gpu-layers 12");
+    TEST_ASSERT(parse_args(&args, 5, a2) == TN_OK && args.gpu_layers == -1, "--gpu-layers all is -1");
+    TEST_ASSERT(parse_args(&args, 5, a3) != TN_OK, "--gpu-layers 12x is refused");
+    TEST_ASSERT(parse_args(&args, 3, a4) == TN_OK && args.gpu_layers == -1 && args.device == NULL,
+                "default: all layers, no device");
+}
+
 int main(void) {
+    RUN_TEST(test_gpu_layers);
     RUN_TEST(test_draft_model_flag_sets_path);
     RUN_TEST(test_draft_model_defaults_to_null);
     RUN_TEST(test_spec_length_flag_sets_value);

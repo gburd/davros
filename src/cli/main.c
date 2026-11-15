@@ -970,7 +970,7 @@ int main(int argc, char **argv) {
          * region per --parallel request on each. */
         if (args.device && strcmp(args.device, "cpu") != 0) {
             int slots = args.parallel > 1 ? args.parallel : 1;
-            DeviceSetupOptions dso = { args.device, -1, args.gpu_attention, args.model_path, slots,
+            DeviceSetupOptions dso = { args.device, args.gpu_layers, args.gpu_attention, args.model_path, slots,
                                        args.parallel_batch > slots ? args.parallel_batch : slots };
             if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
         }

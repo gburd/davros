@@ -72,7 +72,11 @@ void print_usage(const char *prog_name) {
     printf("  --device <d>        Where the model runs: cpu (default), vulkan (the first\n");
     printf("                      discrete GPU, else integrated), vulkan:N (device N; see\n");
     printf("                      --list-devices). With --server; dense models with\n");
-    printf("                      F32/F16/Q8_0 weights. Needs a build with VULKAN=1.\n");
+    printf("                      F32/F16/Q8_0 weights. Needs a build with VULKAN=1 and\n");
+    printf("                      davros-vulkan.so next to the binary.\n");
+    printf("  --gpu-layers <n>    With --device vulkan: put the last n layers (and the output\n");
+    printf("                      layer) on the GPU and the rest on the CPU; all (default)\n");
+    printf("                      puts the whole model on the GPU, 0 none (llama.cpp's -ngl).\n");
     printf("  --list-devices      List the Vulkan devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");
@@ -238,6 +242,10 @@ void print_usage(const char *prog_name) {
 TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     if (!args) return TN_ERR_INVALID_CONFIG;
 
+    /* Every field starts zeroed (NULL, false, 0): callers pass an
+     * uninitialised struct, and a field with no default line below would
+     * otherwise read whatever was on the stack. */
+    memset(args, 0, sizeof(*args));
     // Set defaults
     args->model_path = NULL;
     args->tokenizer_path = NULL;
@@ -337,6 +345,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->attn_tile = 0;
     args->attn_parallel_min_ctx = ATTN_PARALLEL_MIN_CTX_DEFAULT;
     args->kv_ram_fraction = 0.0f;
+    args->gpu_layers = -1;   /* all */
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -444,6 +453,16 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->device = argv[++i];
             if (strcmp(args->device, "cpu") != 0 && strncmp(args->device, "vulkan", 6) != 0) {
                 fprintf(stderr, "Error: --device must be cpu, vulkan or vulkan:N\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--gpu-layers") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            long n = strtol(v, &end, 10);
+            if (strcmp(v, "all") == 0) args->gpu_layers = -1;
+            else if (end != v && *end == '\0' && n >= 0 && n <= 1000000) args->gpu_layers = (int)n;
+            else {
+                fprintf(stderr, "Error: --gpu-layers must be a number of layers (0 or more) or all\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--gpu-attention") == 0 && i + 1 < argc) {
