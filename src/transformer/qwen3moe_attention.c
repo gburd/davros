@@ -16,9 +16,10 @@
  * would silently overflow them whenever n_heads*attn_head_dim > dim. Same
  * class of bug already fixed for MLA (mla_run_state.c) and Qwen3.5/3.6
  * (qwen35_run_state.c) — see docs/ai/mistakes.md. Mirrors
- * qwen35_attention.c's q35_full_attn_forward() pattern (fixed generous
- * static buffers, own correctly-sized KV cache) minus the gate-doubling,
- * partial-rotary, and Q2_0-only quant specifics that don't apply here.
+ * qwen35_attention.c's q35_full_attn_forward() pattern (scratch and KV
+ * cache of its own in the RunState, sized by qwen3moe_run_state_alloc())
+ * minus the gate-doubling, partial-rotary, and Q2_0-only quant specifics
+ * that don't apply here.
  */
 
 #include "transformer/qwen3moe_attention.h"
@@ -35,7 +36,6 @@
 #include <string.h>
 #include <stdlib.h>
 
-/* QWEN3MOE_MAX_* (buffer bounds) are in the header; the loader checks them. */
 #define QWEN3MOE_PREQ_BUF_SIZE 16384
 
 void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
@@ -50,10 +50,11 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     int kv_width = n_kv_h  * head_dim;
     int max_seq  = s->max_seq_len;
 
-    static float q_buf[QWEN3MOE_MAX_Q_WIDTH];
-    static float k_buf[QWEN3MOE_MAX_KV_WIDTH];
-    static float v_buf[QWEN3MOE_MAX_KV_WIDTH];
-    static float attn_concat[QWEN3MOE_MAX_HEADS * QWEN3MOE_MAX_HEAD_DIM];
+    /* this RunState's scratch, sized by qwen3moe_run_state_alloc() */
+    float *q_buf = s->qwen3moe_q;
+    float *k_buf = s->qwen3moe_k;
+    float *v_buf = s->qwen3moe_v;
+    float *attn_concat = s->qwen3moe_attn_out;
 
     /* Step 1: RMSNorm */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
@@ -206,8 +207,7 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
  * SpecBatchScratch's generic dim/hidden_dim-wide buffers the way the dense
  * and MLA batched paths do. Instead it heap-allocates its own N-wide Q/K/V/
  * attention-output scratch here, sized by this layer's *actual* q_width/
- * kv_width (not the QWEN3MOE_MAX_* stack-buffer bounds the single-token
- * path uses) -- freed at the end of this call. */
+ * kv_width -- freed at the end of this call. */
 TernaryError qwen3moe_attention_forward_batch(RunState *s, SpecBatchScratch *sb,
                                                const TransformerWeights *w, const Config *cfg,
                                                const MoEConfig *mc, int layer, int pos,

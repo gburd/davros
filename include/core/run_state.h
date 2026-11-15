@@ -86,6 +86,10 @@ typedef struct {
   float **qwen3moe_key_cache;    /* [n_layers] [n_kv_heads][max_seq][attn_head_dim] */
   float **qwen3moe_value_cache;  /* [n_layers] same shape */
   float  *qwen3moe_rope_freq;    /* [attn_head_dim/2] full-rotary freq table */
+  float  *qwen3moe_q;            /* [n_heads * attn_head_dim] one token's Q */
+  float  *qwen3moe_k;            /* [n_kv_heads * attn_head_dim] */
+  float  *qwen3moe_v;            /* [n_kv_heads * attn_head_dim] */
+  float  *qwen3moe_attn_out;     /* [n_heads * attn_head_dim] heads' outputs */
 
   /* State tracking */
   int current_pos;
@@ -246,7 +250,8 @@ TernaryError qwen3moe_run_state_alloc(RunState *s, const Config *cfg,
                                        const MoEConfig *mc, int max_seq_len);
 
 /**
- * Free qwen3moe_key_cache/qwen3moe_value_cache/qwen3moe_rope_freq.
+ * Free qwen3moe_key_cache/qwen3moe_value_cache/qwen3moe_rope_freq and the
+ * per-token Q/K/V/output scratch.
  * Call before run_state_free() when has_qk_norm was true at alloc time.
  */
 void qwen3moe_run_state_free(RunState *s, const Config *cfg);

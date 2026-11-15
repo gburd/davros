@@ -52,6 +52,18 @@ TernaryError qwen3moe_run_state_alloc(RunState *s, const Config *cfg,
         if (!kc[l] || !vc[l]) { qwen3moe_run_state_free(s, cfg); return TN_ERR_OOM; }
     }
 
+    /* One token's Q, K, V and head outputs (qwen3moe_attention_forward). */
+    size_t q_width  = (size_t)cfg->n_heads * (size_t)head_dim;
+    size_t kv_width = (size_t)n_kv_h * (size_t)head_dim;
+    s->qwen3moe_q        = (float *)tn_aligned_calloc(q_width,  sizeof(float), 64);
+    s->qwen3moe_k        = (float *)tn_aligned_calloc(kv_width, sizeof(float), 64);
+    s->qwen3moe_v        = (float *)tn_aligned_calloc(kv_width, sizeof(float), 64);
+    s->qwen3moe_attn_out = (float *)tn_aligned_calloc(q_width,  sizeof(float), 64);
+    if (!s->qwen3moe_q || !s->qwen3moe_k || !s->qwen3moe_v || !s->qwen3moe_attn_out) {
+        qwen3moe_run_state_free(s, cfg);
+        return TN_ERR_OOM;
+    }
+
     int freq_len = head_dim / 2;
     s->qwen3moe_rope_freq = (float *)tn_aligned_calloc((size_t)freq_len, sizeof(float), 64);
     if (!s->qwen3moe_rope_freq) { qwen3moe_run_state_free(s, cfg); return TN_ERR_OOM; }
@@ -76,4 +88,8 @@ void qwen3moe_run_state_free(RunState *s, const Config *cfg) {
         tn_aligned_free(s->qwen3moe_rope_freq);
         s->qwen3moe_rope_freq = NULL;
     }
+    tn_aligned_free(s->qwen3moe_q);        s->qwen3moe_q = NULL;
+    tn_aligned_free(s->qwen3moe_k);        s->qwen3moe_k = NULL;
+    tn_aligned_free(s->qwen3moe_v);        s->qwen3moe_v = NULL;
+    tn_aligned_free(s->qwen3moe_attn_out); s->qwen3moe_attn_out = NULL;
 }

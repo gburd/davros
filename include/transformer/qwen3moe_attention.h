@@ -9,11 +9,10 @@
 #include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
 
-/* Bounds of qwen3moe_attention_forward()'s fixed static buffers (generous
- * fixed buffers, no runtime malloc, as in qwen35_attention.c). Sized well
- * beyond real shapes (Qwen3-30B-A3B: q_width 32*128 = 4096, kv_width
- * 4*128 = 512). gguf_loader.c refuses files whose head shape exceeds them
- * (2026-11-10). */
+/* Largest attention shape this path accepts, well beyond real shapes
+ * (Qwen3-30B-A3B: q_width 32*128 = 4096, kv_width 4*128 = 512).
+ * gguf_loader.c refuses files whose head shape exceeds them (2026-11-10).
+ * The scratch itself is sized from the model (qwen3moe_run_state_alloc). */
 #define QWEN3MOE_MAX_Q_WIDTH   16384   /* n_heads    * head_dim */
 #define QWEN3MOE_MAX_KV_WIDTH   8192   /* n_kv_heads * head_dim */
 #define QWEN3MOE_MAX_HEADS       128
