@@ -50,13 +50,10 @@ int moe_experts_job_ok(const TnMoEExpertJob *job, int dim);
  * act_type: 0 = SiLU, 1 = ReLU² (Config.act_type). All jobs must satisfy
  * moe_experts_job_ok(). Returns 0, or -1 on allocation failure (out is then
  * unchanged and the caller should fall back to the legacy path).
- * Not re-entrant (module scratch), like moe_ffn_forward().
+ * Any thread may call it: the scratch is per calling thread.
  */
 int moe_experts_forward(float *out, const float *x,
                         const TnMoEExpertJob *jobs, int n_jobs,
                         int dim, int act_type, ThreadPool *tp);
-
-/* Release the module scratch (optional; called at model unload). */
-void moe_experts_free(void);
 
 #endif /* TN_MOE_EXPERTS_H */

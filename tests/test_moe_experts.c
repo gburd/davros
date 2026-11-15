@@ -229,7 +229,6 @@ static void test_fused_matches_legacy(void) {
     for (int i = 0; i < DIM; i++) if (fabsf(out_acc[i] - (out1[i] + 1.0f)) > 1e-4f * (1.0f + fabsf(out1[i]))) acc_ok = 0;
     TEST_ASSERT(acc_ok, "fused forward accumulates into out");
 
-    moe_experts_free();
     free(g); free(u); free(dn); free(sg); free(su); free(sd);
 }
 
