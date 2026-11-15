@@ -49,15 +49,16 @@ int tn_q8_0_act_vnni_ok(void);
 
 /* out[d] = W x for a d x n weight of GGUF type gguf_type (GGUF_TYPE_Q5_0,
  * GGUF_TYPE_Q5_1 or GGUF_TYPE_Q8_0; n % 32 == 0). x is quantized to Q8_0
- * once, then rows are split across the pool. Main-thread only (module
- * scratch). Returns 0, or -1 for an unsupported type / OOM (out untouched). */
+ * once, then rows are split across the pool. Any thread may call it (the
+ * scratch is per thread). Returns 0, or -1 for an unsupported type / OOM
+ * (out untouched). */
 int parallel_matmul_q8a(float *out, const float *x, const uint8_t *w,
                         int gguf_type, int n, int d, ThreadPool *tp);
 
 /* Up to 4 Q8_0 matrices of n columns over the same x (Q/K/V, gate/up):
  * outs[i][ds[i]] = W_i x, x quantized once, every matrix's rows split in
  * one dispatch. Results equal parallel_matmul_q8a's per matrix, bit for
- * bit. Main-thread only. Returns 0, or -1 (bad shape, OOM; outs untouched). */
+ * bit. Returns 0, or -1 (bad shape, OOM; outs untouched). */
 int parallel_matmul_q8a_multi(float *const *outs, const float *x, const uint8_t *const *ws,
                               const int *ds, int m, int n, ThreadPool *tp);
 /* Multi-token form: x [n_tokens][n] -> out [n_tokens][d]. Each weight row is

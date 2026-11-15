@@ -19,6 +19,7 @@
 #include "math/q8_0_act.h"
 #include "math/q8_0_amx.h"
 #include "memory/aligned_alloc.h"
+#include "memory/thread_buf.h"
 #include "math/cpu_features.h"
 #include "core/gguf_reader.h"
 #include <math.h>
@@ -377,8 +378,8 @@ static void q8a_task(void *arg, int thread_id, int start, int end) {
     }
 }
 
-static TnQ8_0ActBlock *s_q8a_buf = NULL;
-static int             s_q8a_cap = 0;
+/* x quantized, one buffer per dispatching thread (memory/thread_buf.h) */
+static TN_THREAD_LOCAL TnThreadBuf s_q8a;
 
 int parallel_matmul_q8a(float *out, const float *x, const uint8_t *w,
                         int gguf_type, int n, int d, ThreadPool *tp) {
@@ -391,15 +392,10 @@ int parallel_matmul_q8a(float *out, const float *x, const uint8_t *w,
     }
     if (n <= 0 || n % TN_Q8_0_BLOCK != 0 || d <= 0) return -1;
     const int nb = n / TN_Q8_0_BLOCK;
-    if (s_q8a_cap < nb) {
-        TnQ8_0ActBlock *nbuf = (TnQ8_0ActBlock *)malloc((size_t)nb * sizeof(TnQ8_0ActBlock));
-        if (!nbuf) return -1;
-        free(s_q8a_buf);
-        s_q8a_buf = nbuf;
-        s_q8a_cap = nb;
-    }
-    tn_quantize_q8_0_act(s_q8a_buf, x, nb);
-    Q8AArgs a = { out, w, s_q8a_buf, (size_t)nb * blk, nb, gguf_type, tn_q8_0_act_vnni_ok(), d };
+    TnQ8_0ActBlock *acts = (TnQ8_0ActBlock *)tn_thread_buf(&s_q8a, (size_t)nb * sizeof(TnQ8_0ActBlock));
+    if (!acts) return -1;
+    tn_quantize_q8_0_act(acts, x, nb);
+    Q8AArgs a = { out, w, acts, (size_t)nb * blk, nb, gguf_type, tn_q8_0_act_vnni_ok(), d };
     if (tp) threadpool_dispatch(tp, q8a_task, &a, d);
     else    q8a_task(&a, 0, 0, d);
     return 0;
@@ -435,20 +431,15 @@ int parallel_matmul_q8a_multi(float *const *outs, const float *x, const uint8_t 
                               const int *ds, int m, int n, ThreadPool *tp) {
     if (m <= 0 || m > 4 || n <= 0 || n % TN_Q8_0_BLOCK != 0) return -1;
     const int nb = n / TN_Q8_0_BLOCK;
-    if (s_q8a_cap < nb) {
-        TnQ8_0ActBlock *nbuf = (TnQ8_0ActBlock *)malloc((size_t)nb * sizeof(TnQ8_0ActBlock));
-        if (!nbuf) return -1;
-        free(s_q8a_buf);
-        s_q8a_buf = nbuf;
-        s_q8a_cap = nb;
-    }
-    tn_quantize_q8_0_act(s_q8a_buf, x, nb);
+    TnQ8_0ActBlock *acts = (TnQ8_0ActBlock *)tn_thread_buf(&s_q8a, (size_t)nb * sizeof(TnQ8_0ActBlock));
+    if (!acts) return -1;
+    tn_quantize_q8_0_act(acts, x, nb);
     Q8AArgs mats[4];
     int first[5] = { 0 };
     const int vnni = tn_q8_0_act_vnni_ok();
     for (int i = 0; i < m; i++) {
         if (ds[i] <= 0) return -1;
-        Q8AArgs a = { outs[i], ws[i], s_q8a_buf, (size_t)nb * Q8_0_BYTES, nb, GGUF_TYPE_Q8_0, vnni, ds[i] };
+        Q8AArgs a = { outs[i], ws[i], acts, (size_t)nb * Q8_0_BYTES, nb, GGUF_TYPE_Q8_0, vnni, ds[i] };
         mats[i] = a;
         first[i + 1] = first[i] + (ds[i] + 3) / 4;
     }
@@ -620,10 +611,10 @@ static void q8a_tokens_task(void *arg, int thread_id, int start, int end) {
     }
 }
 
-static TnQ8_0ActBlock *s_q8a_tok_buf = NULL;
-static size_t          s_q8a_tok_cap = 0;
-static uint8_t        *s_q8a_amx_buf = NULL;   /* 64-byte aligned (tile loads) */
-static size_t          s_q8a_amx_cap = 0;
+/* The tokens quantized, and their AMX-packed copy (64-byte aligned for
+ * the tile loads), per dispatching thread. */
+static TN_THREAD_LOCAL TnThreadBuf s_q8a_tok;
+static TN_THREAD_LOCAL TnThreadBuf s_q8a_amx;
 
 /* The AMX-packed copy of the quantized tokens, or NULL (no AMX, too few
  * tokens, OOM: the VNNI tile runs). */
@@ -632,20 +623,14 @@ static const uint8_t *amx_pack_tokens(const TnQ8_0ActBlock *acts, int nb, int n_
     if (n_tokens < Q8_AMX_MIN_TOKENS || !tn_q8_0_amx_ok()) return NULL;
     const size_t gb = tn_q8_0_amx_group_bytes(nb);
     const int groups = (n_tokens + 15) / 16;
-    const size_t need = gb * (size_t)groups;
-    if (s_q8a_amx_cap < need) {
-        uint8_t *nbuf = (uint8_t *)tn_aligned_alloc(need, 64);
-        if (!nbuf) return NULL;
-        tn_aligned_free(s_q8a_amx_buf);
-        s_q8a_amx_buf = nbuf;
-        s_q8a_amx_cap = need;
-    }
+    uint8_t *packed = (uint8_t *)tn_thread_buf(&s_q8a_amx, gb * (size_t)groups);
+    if (!packed) return NULL;
     for (int g = 0; g < groups; g++) {
         int n = n_tokens - g * 16 < 16 ? n_tokens - g * 16 : 16;
-        tn_q8_0_amx_pack(s_q8a_amx_buf + (size_t)g * gb, acts + (size_t)g * 16 * nb, nb, n);
+        tn_q8_0_amx_pack(packed + (size_t)g * gb, acts + (size_t)g * 16 * nb, nb, n);
     }
     *group_bytes = gb;
-    return s_q8a_amx_buf;
+    return packed;
 }
 
 int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
@@ -660,20 +645,16 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
     if (n <= 0 || n % TN_Q8_0_BLOCK != 0 || d <= 0 || n_tokens <= 0) return -1;
     if (n_tokens == 1) return parallel_matmul_q8a(out, x, w, gguf_type, n, d, tp);
     const int nb = n / TN_Q8_0_BLOCK;
-    size_t need = (size_t)nb * (size_t)n_tokens;
-    if (s_q8a_tok_cap < need) {
-        TnQ8_0ActBlock *nbuf = (TnQ8_0ActBlock *)malloc(need * sizeof(TnQ8_0ActBlock));
-        if (!nbuf) return -1;
-        free(s_q8a_tok_buf);
-        s_q8a_tok_buf = nbuf;
-        s_q8a_tok_cap = need;
-    }
+    size_t bytes;
+    if (tn_size_mul3((size_t)nb, (size_t)n_tokens, sizeof(TnQ8_0ActBlock), &bytes)) return -1;
+    TnQ8_0ActBlock *acts = (TnQ8_0ActBlock *)tn_thread_buf(&s_q8a_tok, bytes);
+    if (!acts) return -1;
     for (int k = 0; k < n_tokens; k++)
-        tn_quantize_q8_0_act(s_q8a_tok_buf + (size_t)k * nb, x + (size_t)k * n, nb);
-    Q8ATokensArgs a = { out, w, s_q8a_tok_buf, (size_t)nb * blk, nb, gguf_type,
+        tn_quantize_q8_0_act(acts + (size_t)k * nb, x + (size_t)k * n, nb);
+    Q8ATokensArgs a = { out, w, acts, (size_t)nb * blk, nb, gguf_type,
                         tn_q8_0_act_vnni_ok(), n_tokens, d, NULL, 0 };
     if (gguf_type == GGUF_TYPE_Q8_0)
-        a.amx = amx_pack_tokens(s_q8a_tok_buf, nb, n_tokens, &a.amx_group_bytes);
+        a.amx = amx_pack_tokens(acts, nb, n_tokens, &a.amx_group_bytes);
     if (a.amx) {
         /* Chunks of one unit: 16-row units are few on a small model's
          * matrices (36 for d = 576) and an even split leaves cores idle. */
