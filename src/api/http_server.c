@@ -86,8 +86,6 @@
 #include "engine/engine.h"
 #include "engine/batch_core.h"
 #include "engine/device_worker.h"
-#include "gpu/vk.h"
-#include "gpu/vk_model.h"
 #include "kv_cache/kv_strategy.h"
 #include "multimodal/vision_pipeline.h"
 #include "transformer/generate.h"
@@ -542,14 +540,14 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                 "# HELP davros_device_idle_with_work_seconds_total Seconds the device was idle while requests waited or ran: from a step's completion to the next submit.\n"
                 "# TYPE davros_device_idle_with_work_seconds_total counter\n"
                 "davros_device_idle_with_work_seconds_total{device=\"%s\"} %.6f\n",
-                ctx->gpu_model ? "gpu0" : "cpu0", (double)busy_ns / 1e9,
-                ctx->gpu_model ? "gpu0" : "cpu0", (long long)jobs,
-                ctx->gpu_model ? "gpu0" : "cpu0",
+                ctx->gpu_part ? "gpu0" : "cpu0", (double)busy_ns / 1e9,
+                ctx->gpu_part ? "gpu0" : "cpu0", (long long)jobs,
+                ctx->gpu_part ? "gpu0" : "cpu0",
                 (double)atomic_load(&ctx->engine.idle_with_work_ns) / 1e9);
         len = strlen(buf);
         long long pool_ns = 0, pool_barrier_ns = 0, pool_n = 0;
         threadpool_load(ctx->engine.tp, &pool_ns, &pool_barrier_ns, &pool_n);
-        if (!ctx->gpu_model && pool_n > 0 && len < METRICS_CAP)
+        if ((!ctx->gpu_part || ctx->n_parts > 1) && pool_n > 0 && len < METRICS_CAP)
             snprintf(buf + len, METRICS_CAP - len,
                 "# HELP davros_simd_pool_dispatch_seconds_total Seconds inside SIMD-pool dispatches (matmuls and other parallel kernels on the CPU).\n"
                 "# TYPE davros_simd_pool_dispatch_seconds_total counter\n"
@@ -563,8 +561,8 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                 (double)pool_ns / 1e9, (double)pool_barrier_ns / 1e9, pool_n);
         len = strlen(buf);
         unsigned long long gpu_ns = 0, gpu_steps = 0;
-        if (ctx->gpu_model) vk_busy(vk_model_ctx(ctx->gpu_model), &gpu_ns, &gpu_steps);
-        if (ctx->gpu_model && gpu_steps > 0 && len < METRICS_CAP)
+        if (ctx->gpu_part) ctx->gpu_ops->busy(ctx->gpu_dev, &gpu_ns, &gpu_steps);
+        if (ctx->gpu_part && gpu_steps > 0 && len < METRICS_CAP)
             snprintf(buf + len, METRICS_CAP - len,
                 "# HELP davros_gpu_busy_seconds_total GPU time of the device's command buffers (timestamps at each submit's start and end).\n"
                 "# TYPE davros_gpu_busy_seconds_total counter\n"
@@ -586,8 +584,8 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
     (void)hist_render(&ctx->engine.idle_gap, "davros_device_idle_gap_seconds",
                       "Per gap: seconds the device sat idle between a step's completion and the next submit, while requests waited or ran.",
                       buf, METRICS_CAP, &len);
-    if (ctx->gpu_model && vk_step_gaps(vk_model_ctx(ctx->gpu_model)))
-        (void)hist_render(vk_step_gaps(vk_model_ctx(ctx->gpu_model)), "davros_gpu_step_gap_seconds",
+    if (ctx->gpu_part && ctx->gpu_ops->step_gaps(ctx->gpu_dev))
+        (void)hist_render(ctx->gpu_ops->step_gaps(ctx->gpu_dev), "davros_gpu_step_gap_seconds",
                           "Per GPU step that followed another: seconds the GPU sat idle from the previous step's end to this one's start (GPU clock): fence wake-up, collect, sampling, planning, submit.",
                           buf, METRICS_CAP, &len);
     xtc_mailbox_stats_t mb = XTC_MAILBOX_STATS_INIT;
@@ -2337,23 +2335,25 @@ static void start_parallel(ApiContext *ctx) {
     int want = ctx->server_config.parallel;
     ctx->parallel_slots = 1;
     ctx->parallel_note = NULL;
-    /* On a GPU every request goes through the batch core (the device's
-     * forward pass), even one at a time. */
-    if (ctx->gpu_model && want < 1) want = 1;
+    /* With device parts every request goes through the batch core (the
+     * parts' forward pass), even one at a time. */
+    if (ctx->n_parts && want < 1) want = 1;
     if (want > 1 && !batch_core_supported(ctx->weights, ctx->moe_cfg)) {
         ctx->parallel_note = "this model architecture runs one request at a time "
                              "(batched serving covers dense attention models)";
-    } else if (want > 1 || ctx->gpu_model) {
+    } else if (want > 1 || ctx->n_parts) {
         int rows = ctx->server_config.parallel_batch;
         if (rows < want) rows = want;    /* every slot needs a row per step */
         /* All slots share the KV budget one context was sized from, or the
          * larger pool --kv-ram-fraction of free memory holds. */
         long long budget = kv_strategy_budget_tokens(ctx->cfg, ctx->moe_cfg, tn_get_free_ram());
         if (budget < ctx->run_state->max_seq_len) budget = ctx->run_state->max_seq_len;
-        BatchCoreOptions o = { want, rows, budget, NULL };
-        if (ctx->gpu_model) {
-            o.gpu = ctx->gpu_model;
-            o.kv_budget_tokens = 0;          /* KV is on the device, sized when the model was uploaded */
+        BatchCoreOptions o = { want, rows, budget, NULL, NULL, 0 };
+        if (ctx->n_parts) {
+            o.ops = ctx->part_ops;
+            o.part = ctx->parts;
+            o.n_parts = ctx->n_parts;
+            o.kv_budget_tokens = 0;          /* the parts' KV was sized when they were created */
         }
         ctx->engine.core = batch_core_create(ctx->cfg, ctx->weights, ctx->run_state,
                                              &ctx->prefix_cache, &ctx->prompt_store,

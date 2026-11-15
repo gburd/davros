@@ -19,6 +19,7 @@
  * Threading: one caller at a time, on the device worker thread.
  */
 
+#include "backend/backend.h"
 #include "core/config.h"
 #include "core/moe_config.h"
 #include "core/weights.h"
@@ -26,6 +27,11 @@
 #include <stddef.h>
 
 typedef struct VkModel VkModel;
+
+/* The host's helpers (embedding rows, RoPE frequencies), set once before
+ * the first vk_model_create: by the module's entry, or by a test that links
+ * the objects. host must outlive every model. */
+void vk_model_set_host(const DvHost *host);
 
 /* NULL when the model can be run on the device, else the reason. */
 const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc);

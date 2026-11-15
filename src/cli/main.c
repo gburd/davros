@@ -26,9 +26,7 @@
 #include "transformer/attn_tiled.h"
 #include "threading/cache_probe.h"
 #include "runtime/xtc_rt.h"
-#include "gpu/vk.h"
-#include "gpu/vk_model.h"
-#include <xtc_accel.h>
+#include "cli/device_setup.h"
 #include "sampling/watermark_text.h"
 #include "reasoning/best_of.h"
 #include "reasoning/mcts.h"
@@ -169,23 +167,7 @@ int main(int argc, char **argv) {
 
     /* --version: print version + the SIMD backend selected for this CPU, then
      * exit 0. tn_simd_init() only probes CPUID, so no model is required. */
-    if (args.list_devices) {
-        char buf[4096];
-        int n = vk_list_devices(buf, sizeof(buf));
-        /* The kernel's view (libxtc xtc_accel_probe): DRM render nodes and
-         * accel-subsystem NPUs, whose completion fences libxtc can wait on. */
-        xtc_accel_dev_t ad[16];
-        int na = 0;
-        (void)xtc_accel_probe(ad, 16, &na);
-        printf("%d accelerator node%s (libxtc)%s\n", na, na == 1 ? "" : "s",
-               na == 0 ? ": none, or libxtc built without accel support" : "");
-        for (int i = 0; i < na && i < 16; i++)
-            printf("  %s %s %s%s%s\n", ad[i].kind == XTC_ACCEL_KIND_NPU ? "npu" : "gpu", ad[i].name, ad[i].node,
-                   ad[i].driver[0] ? " driver " : "", ad[i].driver);
-        if (n < 0) { printf("No Vulkan: %s\n", "built without Vulkan (make VULKAN=1), or no Vulkan loader"); return 1; }
-        printf("%d Vulkan device%s\n%s", n, n == 1 ? "" : "s", buf);
-        return 0;
-    }
+    if (args.list_devices) return device_list();
     if (args.show_version) {
         printf("davros %s\n", DAVROS_VERSION_STR);
         printf("SIMD backend (this CPU): %s\n", tn_simd_init());
@@ -983,56 +965,14 @@ int main(int argc, char **argv) {
             api_ctx.server_config.proj_path   = strdup(args.proj_path);
         }
 
-        /* --device vulkan: upload the model and give the server's batch core
-         * one device KV slot per --parallel request. */
-        VkCtx *vk = NULL;
-        if (args.device && strncmp(args.device, "vulkan", 6) == 0) {
-            int idx = args.device[6] == ':' ? atoi(args.device + 7) : -1;
-            char err[256] = "";
-            const char *why = vk_model_supported(&p, &w, &mc);
-            if (why) {
-                fprintf(stderr, "Error: --device %s: %s\n", args.device, why);
-                return 1;
-            }
-            vk = vk_open(idx, err, sizeof(err));
-            if (!vk) { fprintf(stderr, "Error: --device %s: %s\n", args.device, err); return 1; }
+        /* --device vulkan: place the model's layers on the device (and the
+         * CPU, with --gpu-layers) and give the server's batch core one KV
+         * region per --parallel request on each. */
+        if (args.device && strcmp(args.device, "cpu") != 0) {
             int slots = args.parallel > 1 ? args.parallel : 1;
-            int rows = args.parallel_batch > slots ? args.parallel_batch : slots;
-            int ctx_len = s->max_seq_len;
-            /* F32 KV on the device: 2 x layers x kv_dim x 4 bytes per position
-             * per slot. Shorten the context until weights + KV fit in 85% of
-             * device memory. shortcut: weights are estimated by the model
-             * file's size (the GPU keeps Q8_0/F16 as stored, the classifier as
-             * F16); a model whose weights alone exceed the device fails in
-             * vk_model_create with a clear error. */
-            size_t per_pos = (size_t)2 * p.n_layers * config_kv_dim(&p) * 4;
-            size_t dev = vk_device_local_bytes(vk), weights = 0;
-            {
-                FILE *mf = fopen(args.model_path, "rb");
-                if (mf && fseek(mf, 0, SEEK_END) == 0) { long sz = ftell(mf); weights = sz > 0 ? (size_t)sz : 0; }
-                if (mf) fclose(mf);
-            }
-            size_t room = dev * 85 / 100 > weights ? dev * 85 / 100 - weights : 0;
-            while (ctx_len > 256 && (size_t)slots * ctx_len * per_pos > room) ctx_len /= 2;
-            if (ctx_len < s->max_seq_len) {
-                printf("[GPU] context per request %d tokens (device memory %.1f GB for %d request%s)\n",
-                       ctx_len, (double)dev / 1e9, slots, slots == 1 ? "" : "s");
-                p.seq_len = ctx_len < p.seq_len ? ctx_len : p.seq_len;
-                api_ctx.server_config.max_tokens_limit =
-                    api_ctx.server_config.max_tokens_limit < ctx_len ? api_ctx.server_config.max_tokens_limit : ctx_len;
-            }
-            api_ctx.gpu_model = vk_model_create(vk, &p, &w, slots, ctx_len, rows, err, sizeof(err));
-            if (!api_ctx.gpu_model) {
-                fprintf(stderr, "Error: --device %s (%s): %s\n", args.device, vk_device_name(vk), err);
-                vk_close(vk);
-                return 1;
-            }
-            api_ctx.gpu_name = vk_device_name(vk);
-            if (args.gpu_attention && strcmp(args.gpu_attention, "gqa") == 0 &&
-                vk_model_set_attention(api_ctx.gpu_model, VK_ATTN_GQA) != 0)
-                fprintf(stderr, "Warning: --gpu-attention gqa needs at most 8 query heads per KV head; using head\n");
-            printf("[GPU] %s: model on the device (%.2f GB)\n", vk_device_name(vk),
-                   (double)vk_model_device_bytes(api_ctx.gpu_model) / 1e9);
+            DeviceSetupOptions dso = { args.device, -1, args.gpu_attention, args.model_path, slots,
+                                       args.parallel_batch > slots ? args.parallel_batch : slots };
+            if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
         }
 
         TernaryError api_err = api_server_start(args.server_port, &api_ctx);
@@ -1070,8 +1010,7 @@ int main(int argc, char **argv) {
             if (atomic_load(&api_ctx.app_failed)) exit_code = 1;   /* not a requested stop */
             api_server_stop(&api_ctx);
         }
-        if (api_ctx.gpu_model) vk_model_free(api_ctx.gpu_model);   /* after the engine stopped */
-        if (vk) vk_close(vk);
+        device_teardown(&api_ctx);   /* after the engine stopped */
         davros_rt_shutdown();
     } else if (args.prompt) {
         printf("\n");

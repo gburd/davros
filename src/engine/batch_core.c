@@ -7,7 +7,6 @@
 #include "transformer/forward.h"
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
-#include "gpu/vk_model.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -104,7 +103,7 @@ long long batch_core_kv_budget(const BatchCore *bc) { return bc ? bc->opt.kv_bud
 
 static void slot_release_kv(BatchCore *bc, Slot *sl) {
     prefix_cache_reset(sl->pc);   /* the cached prefix is about to vanish */
-    if (!bc->opt.gpu) run_state_kv_release(sl->s, bc->cfg);
+    if (!bc->opt.n_parts) run_state_kv_release(sl->s, bc->cfg);
 }
 
 /* KV positions all slots would hold if job started on slot idx. */
@@ -165,7 +164,7 @@ static int kv_make_room(BatchCore *bc, int idx, int match, const BatchCoreJob *j
             if (victim < 0 || sl->s->kv_committed > bc->slots[victim].s->kv_committed) victim = i;
         }
         if (victim >= 0) { slot_release_kv(bc, &bc->slots[victim]); continue; }
-        if (own_c > need && match == 0 && !bc->opt.gpu && run_state_kv_release(own->s, bc->cfg) > 0) {
+        if (own_c > need && match == 0 && !bc->opt.n_parts && run_state_kv_release(own->s, bc->cfg) > 0) {
             prefix_cache_reset(own->pc);
             continue;
         }
@@ -274,15 +273,45 @@ static int plan(BatchCore *bc) {
     return rows ? n_order : 0;
 }
 
-/* GPU: plans and submits the step. Returns 1 with the step in flight (its
- * completion in *fence_fd), 0 when there were no rows, -1 when the submit
- * failed (the rows' sessions were ended with an error). */
+/* Waits for a part's fence fd and closes it. */
+static void wait_fence(int fd) {
+    struct pollfd pf = { fd, POLLIN, 0 };
+    int r;
+    do r = poll(&pf, 1, 60 * 1000);
+    while (r < 0 && errno == EINTR);
+    close(fd);
+}
+
+/* Runs the planned rows through parts 0 .. n-2 (a device part there is
+ * waited for here), feeding each part's hidden states to the next, and
+ * begins the last part. Returns 0 with the last part's fence in *fence_fd
+ * (-1: already done), or -1 on a failure. */
+static int parts_begin(BatchCore *bc, int *fence_fd) {
+    int n = bc->opt.n_parts;
+    DvStep s = { bc->last_rows, bc->row_tok, NULL, bc->row_pos, bc->row_slot, NULL };
+    for (int i = 0; i < n; i++) {
+        const DvBackendOps *ops = bc->opt.ops[i];
+        int fd = -1;
+        s.want = i == n - 1 ? bc->row_want : NULL;
+        if (ops->begin(bc->opt.part[i], &s, &fd) != 0) return -1;
+        if (i == n - 1) { *fence_fd = fd; return 0; }
+        if (fd >= 0) wait_fence(fd);
+        const float *h = ops->end(bc->opt.part[i]);
+        if (!h) return -1;
+        s.tokens = NULL;
+        s.x = h;
+    }
+    return -1;
+}
+
+/* Device parts: plans and begins the step. Returns 1 with the step in
+ * flight (its completion in *fence_fd), 0 when there were no rows, -1 when
+ * a part failed (the rows' sessions were ended with an error). */
 static int step_submit(BatchCore *bc, int *fence_fd) {
     *fence_fd = -1;
     int n_order = plan(bc);
     if (n_order == 0) return 0;
-    if (vk_model_forward_begin(bc->opt.gpu, bc->row_tok, bc->row_pos, bc->row_slot, bc->row_want,
-                               bc->last_rows, fence_fd) != 0) {
+    if (parts_begin(bc, fence_fd) != 0) {
         fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(TN_ERR_UNSUPPORTED));
         consume(bc, n_order, TN_ERR_UNSUPPORTED, NULL, bc->logits);
         return -1;
@@ -292,30 +321,29 @@ static int step_submit(BatchCore *bc, int *fence_fd) {
     return 1;
 }
 
-/* The sessions sample straight from the GPU's readback buffer (host-cached
- * memory): copying 8 rows of a 49k vocabulary out first cost ~140 us a
- * step on floki's laptop, more than the sampling. The buffer is not
- * touched again until the next step's begin, after every row is consumed. */
+/* The sessions sample straight from the last part's output (a GPU's
+ * readback buffer, host-cached memory): copying 8 rows of a 49k vocabulary
+ * out first cost ~140 us a step on floki's laptop, more than the sampling.
+ * The buffer is not touched again until the next step's begin, after every
+ * row is consumed. */
 static void step_finish(BatchCore *bc) {
-    float *rows = vk_model_forward_end_view(bc->opt.gpu);
-    int n_order = bc->pending_order;
+    int last = bc->opt.n_parts - 1;
+    float *rows = bc->opt.ops[last]->end(bc->opt.part[last]);
+    int n_order = bc->pending_order, any_want = 0;
     bc->pending = 0;
     bc->pending_order = 0;
-    consume(bc, n_order, TN_OK, NULL, rows);
+    for (int r = 0; r < bc->last_rows; r++) any_want |= bc->row_want[r];
+    TernaryError err = any_want && !rows ? TN_ERR_UNSUPPORTED : TN_OK;
+    if (err != TN_OK) fprintf(stderr, "[parallel] the device step failed\n");
+    consume(bc, n_order, err, NULL, rows);
 }
 
 static void step(BatchCore *bc) {
     int rows, n_order;
-    if (bc->opt.gpu) {
+    if (bc->opt.n_parts) {
         int fd;
         if (step_submit(bc, &fd) == 1) {
-            if (fd >= 0) {   /* synchronous caller: wait here */
-                struct pollfd pf = { fd, POLLIN, 0 };
-                int r;
-                do r = poll(&pf, 1, 60 * 1000);
-                while (r < 0 && errno == EINTR);
-                close(fd);
-            }
+            if (fd >= 0) wait_fence(fd);   /* synchronous caller: wait here */
             step_finish(bc);
         }
         return;
@@ -383,7 +411,7 @@ void batch_core_iterate(BatchCore *bc) {
 
 int batch_core_iterate_async(BatchCore *bc, int *fence_fd) {
     *fence_fd = -1;
-    if (!bc->opt.gpu) { batch_core_iterate(bc); return 0; }
+    if (!bc->opt.n_parts) { batch_core_iterate(bc); return 0; }
     if (iterate_begin(bc) && step_submit(bc, fence_fd) == 1) {
         if (*fence_fd >= 0) return 1;   /* in flight: batch_core_complete after the fd signals */
         step_finish(bc);                /* already complete */
@@ -400,7 +428,7 @@ void batch_core_complete(BatchCore *bc) {
 
 int batch_core_pending(const BatchCore *bc) { return bc && bc->pending; }
 
-int batch_core_gpu(const BatchCore *bc) { return bc && bc->opt.gpu != NULL; }
+int batch_core_gpu(const BatchCore *bc) { return bc && bc->opt.n_parts > 0; }
 
 void batch_core_add(BatchCore *bc, BatchCoreJob *job) {
     job->next = NULL;
@@ -456,7 +484,8 @@ void batch_core_reset(BatchCore *bc) {
     /* A step whose fence the caller saw signal but never completed: its
      * rows belonged to the sessions just ended. The GPU is done with it
      * (the caller waited), so only the bookkeeping goes. */
-    if (bc->pending && bc->opt.gpu) (void)vk_model_forward_end(bc->opt.gpu, NULL);
+    if (bc->pending && bc->opt.n_parts)
+        (void)bc->opt.ops[bc->opt.n_parts - 1]->end(bc->opt.part[bc->opt.n_parts - 1]);
     bc->pending = 0;
     bc->pending_order = 0;
 }
@@ -484,7 +513,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
                              PromptStore *pstore, const MoEConfig *mc,
                              Tokenizer *tok, ThreadPool *tp, const BatchCoreOptions *opt) {
     if (!cfg || !w || !slot0 || !slot0_cache || !tok || !opt || opt->n_slots < 1 ||
-        opt->max_batch_rows < opt->n_slots || !batch_core_supported(w, mc))
+        opt->max_batch_rows < opt->n_slots || !batch_core_supported(w, mc) ||
+        opt->n_parts < 0 || (opt->n_parts > 0 && (!opt->ops || !opt->part)))
         return NULL;
     BatchCore *bc = (BatchCore *)calloc(1, sizeof(*bc));
     if (!bc) return NULL;
@@ -500,7 +530,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->order = (int *)malloc((size_t)n * sizeof(int));
     bc->count = (int *)malloc((size_t)n * sizeof(int));
     bc->logits = (float *)malloc((size_t)n * (size_t)cfg->vocab_size * sizeof(float));
-    if (opt->gpu) bc->pstore = NULL;   /* snapshots copy host KV; the GPU's is on the device */
+    if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
     int ok = bc->slots && bc->row_tok && bc->row_pos && bc->row_state && bc->row_slot && bc->row_want &&
              bc->order && bc->count && bc->logits &&
              spec_batch_scratch_alloc(&bc->sb, cfg, rows) == TN_OK;
@@ -519,9 +549,9 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         prefix_cache_init(&sl->own_pc, sl->s->max_seq_len);
         sl->pc = &sl->own_pc;
     }
-    /* On the GPU the KV lives on the device: mark the host KV resident so
+    /* With parts the KV lives in the parts: mark the host KV resident so
      * gen_session_start never commits pages nothing reads. */
-    for (int i = 0; ok && opt->gpu && i < n; i++) bc->slots[i].s->kv_committed = bc->slots[i].s->max_seq_len;
+    for (int i = 0; ok && opt->n_parts && i < n; i++) bc->slots[i].s->kv_committed = bc->slots[i].s->max_seq_len;
     if (!ok) {
         fprintf(stderr, "[parallel] could not set up %d slots (out of memory?)\n", n);
         free_all(bc);

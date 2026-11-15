@@ -96,26 +96,33 @@ CFLAGS   ?= $(CFLAGS_RELEASE)
 CXXFLAGS ?= $(CXXFLAGS_RELEASE)
 
 # Source discovery
-SRCS     := $(shell find src -name '*.c'   2>/dev/null)
+# src/gpu/ is the Vulkan module (davros-vulkan.so), never part of the binary.
+SRCS     := $(filter-out src/gpu/%,$(shell find src -name '*.c' 2>/dev/null))
 CXX_SRCS := $(shell find src -name '*.cpp' 2>/dev/null)
 OBJS     := $(patsubst src/%.c,   build/%.o, $(SRCS)) \
             $(patsubst src/%.cpp, build/%.o, $(CXX_SRCS))
 
-# ── Vulkan backend (2026-11-11): `make VULKAN=1` ─────────────────────────────
+# ── Vulkan backend module (2026-11-11; a module since 2026-11-15) ────────────
+# `make VULKAN=1` builds build/davros-vulkan.so beside the binary: src/gpu/
+# plus core/hist.c, -fPIC, every symbol hidden but the entry, linked against
+# libvulkan; the binary links no Vulkan (dv_backend_load dlopens the module).
 # Shaders (src/gpu/shaders/*.comp) are compiled with glslc to SPIR-V and
-# embedded by tools/spv_to_c.py; libvulkan is linked. VK_HEADERS / VK_LOADER
-# may point at a vulkan-headers / vulkan-loader prefix (nix), GLSLC at glslc.
+# embedded by tools/spv_to_c.py. VK_HEADERS / VK_LOADER may point at a
+# vulkan-headers / vulkan-loader prefix (nix), GLSLC at glslc.
 # Cooperative-matrix shaders (*_cm.comp) skip spirv-opt, which has miscompiled
 # them (llama.cpp issue 10734).
 comma     := ,
 VULKAN    ?= 0
 GLSLC     ?= glslc
 SHADERS   := $(wildcard src/gpu/shaders/*.comp)
-ifeq ($(VULKAN),1)
-  CFLAGS_COMMON += -DDAVROS_HAS_VULKAN -Ibuild/gpu $(if $(VK_HEADERS),-I$(VK_HEADERS)/include)
-  LDFLAGS       += $(if $(VK_LOADER),-L$(VK_LOADER)/lib -Wl$(comma)-rpath$(comma)$(VK_LOADER)/lib) -lvulkan
-  OBJS          += build/gpu/vk_shaders.o
-endif
+VK_CFLAGS  = -DDAVROS_HAS_VULKAN -Ibuild/gpu $(if $(VK_HEADERS),-I$(VK_HEADERS)/include)
+VK_LIBS    = $(if $(VK_LOADER),-L$(VK_LOADER)/lib -Wl$(comma)-rpath$(comma)$(VK_LOADER)/lib) -lvulkan
+VK_MOD     := build/davros-vulkan.so
+VK_MOD_OBJS := $(patsubst src/%.c,build/vkmod/%.o,$(wildcard src/gpu/*.c) src/core/hist.c) \
+               build/vkmod/gpu/vk_shaders.o
+# What a test that drives vk_* directly links besides $(LIB_OBJS): the
+# module's objects without its copy of core/hist.o.
+VK_TEST_OBJS := $(filter-out build/vkmod/core/hist.o,$(VK_MOD_OBJS))
 
 build/gpu/%.spv: src/gpu/shaders/%.comp src/gpu/shaders/common.glsl
 	@mkdir -p $(dir $@)
@@ -125,12 +132,20 @@ build/gpu/vk_shaders.c build/gpu/gpu/vk_shaders.h: $(patsubst src/gpu/shaders/%.
 	@mkdir -p build/gpu/gpu
 	python3 tools/spv_to_c.py build/gpu/vk_shaders.c build/gpu/gpu/vk_shaders.h $(filter %.spv,$^)
 
-build/gpu/vk_shaders.o: build/gpu/vk_shaders.c
-	$(CC) $(CFLAGS) -Iinclude -Ibuild/gpu -c -o $@ $<
+build/vkmod/gpu/vk_shaders.o: build/gpu/vk_shaders.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fPIC -fvisibility=hidden $(VK_CFLAGS) -c -o $@ $<
 
-ifeq ($(VULKAN),1)
-build/gpu/vk_model.o: build/gpu/gpu/vk_shaders.h
-endif
+build/vkmod/gpu/vk_model.o build/vkmod/gpu/vk_backend.o: build/gpu/gpu/vk_shaders.h
+
+build/vkmod/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fPIC -fvisibility=hidden $(VK_CFLAGS) -c -o $@ $<
+
+# The sanitizer flags of a debug build go on the link too (the runtime is
+# the executable's).
+$(VK_MOD): $(VK_MOD_OBJS)
+	$(CC) -shared -o $@ $(VK_MOD_OBJS) $(filter -fsanitize=%,$(CFLAGS)) $(VK_LIBS) -lm
 
 # Library objects (all sources except cli/main.c)
 LIB_OBJS := $(filter-out build/cli/main.o, $(OBJS))
@@ -176,7 +191,7 @@ TARGET = davros
 
 .PHONY: all clean debug release dist test run-tests test-tsan coverage objs demo webui-bundle screenshots
 
-all: $(TARGET)
+all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD))
 
 # build/%.o is a shared path across release/debug/dist -- Make only tracks
 # file mtimes, not which CFLAGS produced an object, so switching variants
@@ -412,6 +427,17 @@ build/tests/davros-fakeabi.so: tests/modules/backend_fake_module.c include/backe
 	$(CC) -std=c99 -Wall -Wextra -Iinclude -fPIC -shared -o $@ $<
 build/tests/test_backend_load: build/tests/davros-fakeabi.so
 
+# The Vulkan tests drive vk/vk_model directly: with VULKAN=1 they link the
+# module's objects (and libvulkan) instead of loading the module; without
+# it they build from the generic rule and skip.
+ifeq ($(VULKAN),1)
+VK_DIRECT_TESTS := build/tests/test_vk_model build/tests/test_vk_ops
+$(VK_DIRECT_TESTS): build/tests/%: tests/%.c $(LIB_OBJS) $(XTC_LIB) $(VK_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_DEBUG) $(VK_CFLAGS) -MF $@.d -c -o $@.o $<
+	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS_DEBUG)) -o $@ $@.o $(LIB_OBJS) $(VK_TEST_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) $(VK_LIBS)
+endif
+
 # Compiled as C, linked by the C++ driver: chat_template.o is C++, and clang's
 # UBSan needs its C++ runtime (vptr checks) linked, which `clang -lstdc++`
 # does not do (Ubuntu clang 18; 2026-11-12).
@@ -484,7 +510,7 @@ test:
 	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" \
 	        LDFLAGS="$(LDFLAGS) -fsanitize=address -fsanitize=undefined" run-tests
 
-run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS)
+run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_MOD))
 	@echo "=== Running tests ==="
 	@for t in $(TEST_BINS); do echo "--- $$t ---"; $$t || exit 1; done
 	@echo "=== All tests passed ==="
@@ -672,4 +698,4 @@ pgo-clean:
 	rm -rf pgo_profiles
 
 # Header dependency files written by $(DEPFLAGS) (absent on a clean tree).
--include $(OBJS:.o=.d) $(TEST_BINS:=.d)
+-include $(OBJS:.o=.d) $(TEST_BINS:=.d) $(VK_MOD_OBJS:.o=.d)

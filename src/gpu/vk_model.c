@@ -3,12 +3,8 @@
  */
 #include "gpu/vk_model.h"
 
-#if defined(DAVROS_HAS_VULKAN)
 #include "gpu/vk_shaders.h"
 #include "core/gguf_reader.h"
-#include "transformer/embedding.h"
-#include "transformer/forward.h"
-#include "math/rope.h"
 
 #include <errno.h>
 #include <math.h>
@@ -82,9 +78,18 @@ struct VkModel {
     size_t device_bytes;
 };
 
+/* The host's model-format helpers (vk_model_set_host): the module links
+ * nothing of davros. */
+static const DvHost *g_host;
+
+void vk_model_set_host(const DvHost *host) { g_host = host; }
+
 const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
     if (!cfg || !w) return "no model";
-    if (!transformer_forward_multi_supported(w, mc)) return "only dense attention models run on the GPU";
+    if (!g_host) return "the Vulkan module was not given the host's helpers";
+    if (w->q35_is_q2_0_model || (mc && (moe_is_recurrent(mc) || mc->is_moe || mc->has_mla ||
+                                         mc->has_linear_attn || mc->has_qk_norm || mc->is_ssm)))
+        return "only dense attention models run on the GPU";
     if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
     if (mc && mc->attn_head_dim > 0 && mc->attn_head_dim != cfg->dim / cfg->n_heads)
         return "head width differs from dim/heads";
@@ -323,7 +328,7 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
     }
     float *fr = (float *)malloc((size_t)(m->hd / 2) * sizeof(float));
     if (!fr) FAIL("out of memory");
-    rope_precompute_freqs_ff(fr, m->hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
+    g_host->rope_freqs(fr, m->hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
     m->freq = upload(m, fr, (size_t)(m->hd / 2) * 4);
     free(fr);
     size_t kv = (size_t)n_slots * (size_t)m->n_layers * (size_t)m->nk * (size_t)max_seq * (size_t)m->hd * 4;
@@ -540,7 +545,7 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
     for (int r = 0; r < n; r++) {
         int t = tokens[r];
         if (t < 0 || t >= m->vocab) memset(xh + (size_t)r * dim, 0, (size_t)dim * 4);
-        else embed_token(xh + (size_t)r * dim, t, m->w->embd_f32, m->w->token_embedding_table, dim);
+        else g_host->embed_token(xh + (size_t)r * dim, t, m->w->embd_f32, m->w->token_embedding_table, dim);
         posb[r] = pos[r];
         slotb[r] = slot[r];
     }
@@ -591,35 +596,3 @@ int vk_model_forward_end(VkModel *m, float *logits) {
     m->pending_nw = 0;
     return 0;
 }
-
-#else /* no Vulkan in this build */
-
-#include <stdio.h>
-const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
-    (void)cfg; (void)w; (void)mc;
-    return "this davros was built without Vulkan (make VULKAN=1)";
-}
-VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
-                         int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
-    (void)vk; (void)cfg; (void)w; (void)n_slots; (void)max_seq; (void)max_rows;
-    if (err && err_cap) snprintf(err, err_cap, "this davros was built without Vulkan (make VULKAN=1)");
-    return NULL;
-}
-void vk_model_free(VkModel *m) { (void)m; }
-int vk_model_forward(VkModel *m, const int *t, const int *p, const int *s, const unsigned char *w, int n, float *l) {
-    (void)m; (void)t; (void)p; (void)s; (void)w; (void)n; (void)l;
-    return -1;
-}
-int vk_model_forward_begin(VkModel *m, const int *t, const int *p, const int *s, const unsigned char *w, int n, int *fd) {
-    (void)m; (void)t; (void)p; (void)s; (void)w; (void)n; *fd = -1;
-    return -1;
-}
-int vk_model_forward_end(VkModel *m, float *l) { (void)m; (void)l; return -1; }
-float *vk_model_forward_end_view(VkModel *m) { (void)m; return NULL; }
-size_t vk_model_device_bytes(const VkModel *m) { (void)m; return 0; }
-VkCtx *vk_model_ctx(const VkModel *m) { (void)m; return NULL; }
-int vk_model_set_attention(VkModel *m, int kind) { (void)m; (void)kind; return -1; }
-int vk_model_attention(const VkModel *m) { (void)m; return VK_ATTN_HEAD; }
-void vk_model_profile_report(VkModel *m, FILE *f) { (void)m; (void)f; }
-
-#endif

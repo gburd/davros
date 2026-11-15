@@ -8,7 +8,6 @@
 #include "sampling/watermark_text.h"
 #include "threading/cache_probe.h"
 #include "transformer/attn_tiled.h"
-#include "gpu/vk_model.h"
 #include <xtc_accel.h>
 #include "kv_cache/kv_quant_ops.h"
 #include "brand/block_font.h"
@@ -257,10 +256,12 @@ char *api_config_json(const ApiContext *ctx) {
         jb_raw(&jb, "]");
     }
     jb_raw(&jb, ","); jb_key(&jb, "device"); jb_raw(&jb, "{");
-    jb_key(&jb, "kind"); jb_str(&jb, ctx && ctx->gpu_model ? "vulkan" : "cpu");
-    jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, ctx && ctx->gpu_model ? ctx->gpu_name : NULL);
+    int gpu = ctx && ctx->gpu_part;
+    jb_key(&jb, "kind"); jb_str(&jb, gpu ? ctx->gpu_ops->name : "cpu");
+    jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, gpu ? ctx->gpu_name : NULL);
     jb_raw(&jb, ","); jb_key(&jb, "attention");
-    jb_str(&jb, !(ctx && ctx->gpu_model) ? NULL : vk_model_attention(ctx->gpu_model) == VK_ATTN_GQA ? "gqa" : "head");
+    jb_str(&jb, !gpu ? NULL : ctx->gpu_ops->attention(ctx->gpu_part) == DV_ATTN_GQA ? "gqa" : "head");
+    jb_raw(&jb, ","); jb_key(&jb, "gpu_layers"); jb_int(&jb, gpu ? ctx->gpu_layers : 0);
     jb_raw(&jb, "}");
     /* Recurrent linear-attention state cannot resume from a partial prefix. */
     jb_raw(&jb, ","); jb_key(&jb, "prompt_cache");

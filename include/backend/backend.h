@@ -143,4 +143,8 @@ const DvBackendOps *dv_backend_load(const char *name, char *err, size_t err_cap)
 /* The built-in CPU backend. */
 const DvBackendOps *dv_backend_cpu(void);
 
+/* The host table dv_backend_load hands a module (for tests that link a
+ * backend's objects instead of loading it). */
+const DvHost *dv_backend_host(void);
+
 #endif /* DAVROS_BACKEND_BACKEND_H */

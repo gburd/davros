@@ -1,0 +1,93 @@
+/*
+ * gpu/vk_backend.c: the Vulkan device as a backend module (2026-11-15,
+ * ROADMAP 5.1). Built only into davros-vulkan.so (make VULKAN=1, CMake
+ * -DDAVROS_VULKAN=ON); its one exported symbol is DV_BACKEND_ENTRY_SYMBOL.
+ * A device is a VkCtx, a part a VkModel. Everything else in the module is
+ * hidden (-fvisibility=hidden), so the module's code binds to itself and
+ * links only libc, libm and libvulkan.
+ */
+#include "backend/backend.h"
+#include "gpu/vk.h"
+#include "gpu/vk_model.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+/* DvDevice and DvPart are opaque to the engine; here they are the vk types. */
+static VkCtx *ctx(const DvDevice *d) { return (VkCtx *)(void *)(uintptr_t)d; }
+static VkModel *model(const DvPart *p) { return (VkModel *)(void *)(uintptr_t)p; }
+
+static int vb_list(char *buf, size_t cap) {
+    int n = vk_list_devices(buf, cap);
+    if (n < 0 && buf && cap) snprintf(buf, cap, "no Vulkan instance (no driver for this machine?)");
+    return n;
+}
+
+static DvDevice *vb_open(int index, char *err, size_t err_cap) {
+    return (DvDevice *)(void *)vk_open(index, err, err_cap);
+}
+
+static void vb_close(DvDevice *d) { vk_close(ctx(d)); }
+static const char *vb_device_name(const DvDevice *d) { return vk_device_name(ctx(d)); }
+static size_t vb_device_memory(const DvDevice *d) { return vk_device_local_bytes(ctx(d)); }
+
+static const char *vb_supported(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                                const MoEConfig *mc) {
+    (void)d;
+    return vk_model_supported(cfg, w, mc);
+}
+
+static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                              const DvPartSpec *spec, char *err, size_t err_cap) {
+    if (!spec || spec->l0 != 0 || spec->l1 != cfg->n_layers) {
+        if (err && err_cap) snprintf(err, err_cap, "the Vulkan backend runs whole models only");
+        return NULL;
+    }
+    return (DvPart *)(void *)vk_model_create(ctx(d), cfg, w, spec->n_slots, spec->max_seq,
+                                             spec->max_rows, err, err_cap);
+}
+
+static void vb_part_free(DvPart *p) { vk_model_free(model(p)); }
+static size_t vb_part_memory(const DvPart *p) { return vk_model_device_bytes(model(p)); }
+
+static int vb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    *fence_fd = -1;
+    if (!s || !s->tokens) return -1;
+    return vk_model_forward_begin(model(p), s->tokens, s->pos, s->slot, s->want, s->n, fence_fd);
+}
+
+static float *vb_end(DvPart *p) { return vk_model_forward_end_view(model(p)); }
+
+static int vb_set_attention(DvPart *p, DvAttention kind) {
+    return vk_model_set_attention(model(p), kind == DV_ATTN_GQA ? VK_ATTN_GQA : VK_ATTN_HEAD);
+}
+
+static DvAttention vb_attention(const DvPart *p) {
+    return vk_model_attention(model(p)) == VK_ATTN_GQA ? DV_ATTN_GQA : DV_ATTN_HEAD;
+}
+
+static void vb_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned long long *steps) {
+    vk_busy(ctx(d), busy_ns, steps);
+}
+
+static const Hist *vb_step_gaps(const DvDevice *d) { return vk_step_gaps(ctx(d)); }
+
+static const DvBackendOps g_ops = {
+    sizeof(DvBackendOps), DV_BACKEND_ABI, "vulkan",
+    vb_list, vb_open, vb_close, vb_device_name, vb_device_memory,
+    vb_supported, vb_part_create, vb_part_free, vb_part_memory,
+    vb_begin, vb_end, vb_set_attention, vb_attention, vb_busy, vb_step_gaps,
+};
+
+__attribute__((visibility("default")))
+const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi);
+
+/* Refuses a host of another ABI, or one whose table is smaller than the
+ * one this module was built against. */
+const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi) {
+    if (abi != DV_BACKEND_ABI || !host || host->abi != DV_BACKEND_ABI || host->size < sizeof(DvHost) ||
+        !host->embed_token || !host->rope_freqs)
+        return NULL;
+    vk_model_set_host(host);
+    return &g_ops;
+}

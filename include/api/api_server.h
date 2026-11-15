@@ -22,6 +22,7 @@
  *                                        // frees caches and server_config strings
  */
 
+#include "backend/backend.h"
 #include "core/error.h"
 #include "core/config.h"
 #include "core/moe_config.h"
@@ -100,10 +101,21 @@ typedef struct {
      * procs reading and parsing 2, the listener 1. */
     xtc_exec_class_t cls_stream, cls_request, cls_background;
     struct psi_listener *pressure;  /* libxtc PSI listener (xtc_slab_pressure_listen_ex), or NULL */
-    /* --device vulkan: the model on the GPU (created by main before the
-     * server starts, slots = --parallel); NULL = CPU. */
-    struct VkModel  *gpu_model;
+    /* --device (backend/backend.h, 2026-11-15): the model's parts in
+     * layer order, created by main before the server starts (slots =
+     * --parallel); n_parts 0 = the CPU forward pass. gpu_ops / gpu_dev /
+     * gpu_part are the accelerator part (the last one), which /metrics and
+     * /v1/config describe; NULL when everything runs on the CPU. */
+#define API_MAX_PARTS 4
+    const DvBackendOps *part_ops[API_MAX_PARTS];
+    DvDevice        *part_dev[API_MAX_PARTS];
+    DvPart          *parts[API_MAX_PARTS];
+    int              n_parts;
+    const DvBackendOps *gpu_ops;
+    DvDevice        *gpu_dev;
+    DvPart          *gpu_part;
     const char      *gpu_name;
+    int              gpu_layers;   /* layers on gpu_part (0 without one) */
     /* The "update" xtc_svr (GET /v1/update), a supervised child of the app;
      * main sets it up with update_svr_init. Zero = no update checker. */
     UpdateSvr        update;

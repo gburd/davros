@@ -12,7 +12,9 @@
  * recorded into a command buffer, submitted, and waited on with a fence, on
  * the calling thread (the engine's device worker; never a libxtc fiber).
  *
- * Built only with `make VULKAN=1` (CMake -DDAVROS_VULKAN=ON): DAVROS_HAS_VULKAN.
+ * Built only with `make VULKAN=1` (CMake -DDAVROS_VULKAN=ON), into the module
+ * davros-vulkan.so (gpu/vk_backend.c, 2026-11-15); nothing outside src/gpu/
+ * includes it but the Vulkan tests, which link the module's objects.
  */
 
 #include "core/hist.h"

@@ -353,6 +353,7 @@ set(CLI_SOURCES
     src/cli/md_render.c
     src/cli/banner.c
     src/cli/model_load.c
+    src/cli/device_setup.c
 )
 
 set(API_SOURCES
@@ -383,10 +384,12 @@ set(API_SOURCES
     src/engine/device_worker.c
 )
 
-# Vulkan backend (--device vulkan): compiled as stubs unless DAVROS_VULKAN=ON.
+# Vulkan backend (--device vulkan): the module davros-vulkan.so, built with
+# DAVROS_VULKAN=ON (below); never part of the binary.
 set(GPU_SOURCES
     src/gpu/vk.c
     src/gpu/vk_model.c
+    src/gpu/vk_backend.c
 )
 
 # Device interface (backend/backend.h): the module loader and the CPU device.
@@ -454,12 +457,12 @@ set(SOURCES
     ${UPDATE_SOURCES}
     ${BRAND_SOURCES}
     ${EVAL_SOURCES}
-    ${GPU_SOURCES}
     ${BACKEND_SOURCES}
 )
 
-# `-DDAVROS_VULKAN=ON` (Makefile: VULKAN=1): shaders compiled with glslc and
-# embedded as C arrays, libvulkan linked.
+# `-DDAVROS_VULKAN=ON` (Makefile: VULKAN=1): the module davros-vulkan.so
+# beside the binary, shaders compiled with glslc and embedded as C arrays,
+# libvulkan linked by the module only.
 option(DAVROS_VULKAN "Build the Vulkan GPU backend (--device vulkan)" OFF)
 if(DAVROS_VULKAN)
     find_package(Vulkan REQUIRED)
@@ -485,10 +488,14 @@ if(DAVROS_VULKAN)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/spv_to_c.py
                 ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c ${CMAKE_BINARY_DIR}/gpu/gpu/vk_shaders.h ${DAVROS_SPVS}
         DEPENDS ${DAVROS_SPVS} ${CMAKE_SOURCE_DIR}/tools/spv_to_c.py)
-    list(APPEND SOURCES ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c)
-    add_compile_definitions(DAVROS_HAS_VULKAN)
-    include_directories(${CMAKE_BINARY_DIR}/gpu ${Vulkan_INCLUDE_DIRS})
-    link_libraries(Vulkan::Vulkan)
+    set(VK_MODULE_SOURCES ${GPU_SOURCES} ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c)
+    add_library(davros-vulkan MODULE ${VK_MODULE_SOURCES} src/core/hist.c)
+    set_target_properties(davros-vulkan PROPERTIES PREFIX "" SUFFIX ".so"
+                          C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
+                          LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    target_compile_definitions(davros-vulkan PRIVATE DAVROS_HAS_VULKAN)
+    target_include_directories(davros-vulkan PRIVATE ${CMAKE_BINARY_DIR}/gpu)
+    target_link_libraries(davros-vulkan PRIVATE Vulkan::Vulkan m)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -498,6 +505,9 @@ add_executable(davros src/cli/main.c ${SOURCES})
 target_link_libraries(davros PRIVATE xtc Threads::Threads m ${CMAKE_DL_LIBS})
 # Function names in libxtc's crash-dump backtrace (see the Makefile).
 set_target_properties(davros PROPERTIES ENABLE_EXPORTS ON)
+if(DAVROS_VULKAN)
+    add_dependencies(davros davros-vulkan)   # the module beside the binary
+endif()
 
 # Portable multiversioning (mirrors the Makefile `dist` per-file ISA rules):
 # each SIMD kernel TU carries its own ISA; simd_dispatch.c stays at the baseline
@@ -569,6 +579,16 @@ if(ENABLE_TESTS)
     set_target_properties(davros-fakeabi PROPERTIES PREFIX "" SUFFIX ".so"
                           LIBRARY_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:test_backend_load>)
     add_dependencies(test_backend_load davros-fakeabi)
+    # The Vulkan tests drive vk/vk_model directly: they link the module's
+    # sources and libvulkan (without DAVROS_VULKAN they build and skip).
+    if(DAVROS_VULKAN)
+        foreach(VK_TEST test_vk_model test_vk_ops)
+            target_sources(${VK_TEST} PRIVATE ${VK_MODULE_SOURCES})
+            target_compile_definitions(${VK_TEST} PRIVATE DAVROS_HAS_VULKAN)
+            target_include_directories(${VK_TEST} PRIVATE ${CMAKE_BINARY_DIR}/gpu)
+            target_link_libraries(${VK_TEST} PRIVATE Vulkan::Vulkan)
+        endforeach()
+    endif()
 
     # Deterministic simulation of the engine (ROADMAP 2.5; `make check-dst` in
     # the Makefile). The engine sources are compiled against a libxtc built

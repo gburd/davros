@@ -19,22 +19,26 @@
  * jobs, reads pieces and done jobs, and may reset caches.
  */
 
+#include "backend/backend.h"
 #include "transformer/gen_session.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
 #include <stdatomic.h>
 
-struct VkModel;
-
 typedef struct {
     int       n_slots;           /* concurrent requests (>= 2 to be useful) */
     int       max_batch_rows;    /* rows per forward pass (decode + prefill chunk) */
     long long kv_budget_tokens;  /* positions all slots may hold together; 0 = no limit */
-    /* GPU (gpu/vk_model): when set, every step runs on the device; its KV
-     * cache holds one sequence per slot (the model was created with n_slots
-     * slots and max_batch_rows rows). Prompt snapshots (PromptStore) are not
-     * used: they copy host KV. */
-    struct VkModel *gpu;
+    /* Device parts (backend/backend.h, 2026-11-15), in layer order: when
+     * n_parts > 0 every step runs part 0 .. n_parts - 1, each feeding its
+     * hidden states to the next, and the last part's logits go to the
+     * sessions. Each part keeps the KV of its layers, one region per slot
+     * (created with n_slots slots and max_batch_rows rows). Prompt
+     * snapshots (PromptStore) are not used: they copy host KV. The arrays
+     * must outlive the core. n_parts 0: the CPU forward pass directly. */
+    const DvBackendOps *const *ops;
+    DvPart *const *part;
+    int       n_parts;
 } BatchCoreOptions;
 
 typedef struct BatchCoreJob {
@@ -76,16 +80,17 @@ void batch_core_add(BatchCore *bc, BatchCoreJob *job);
 /* One iteration (device thread). */
 void batch_core_iterate(BatchCore *bc);
 
-/* The same iteration, stopping after the GPU step is submitted (2026-11-12).
- * Returns 1 with the step in flight: *fence_fd is a sync_file that becomes
- * readable when the GPU is done, owned by the caller, and the caller then
- * calls batch_core_complete (device thread) before anything else touches the
- * core. Returns 0 when the iteration completed (no GPU, no step, or the step
- * already finished); *fence_fd is -1. */
+/* The same iteration, stopping after the last part's step is begun
+ * (2026-11-12). Returns 1 with the step in flight: *fence_fd is a pollable
+ * fd (a GPU's sync_file) that becomes readable when the device is done,
+ * owned by the caller, and the caller then calls batch_core_complete
+ * (device thread) before anything else touches the core. Returns 0 when
+ * the iteration completed (no parts, no step, or the step already
+ * finished); *fence_fd is -1. */
 int  batch_core_iterate_async(BatchCore *bc, int *fence_fd);
 void batch_core_complete(BatchCore *bc);
 int  batch_core_pending(const BatchCore *bc);   /* a step awaits batch_core_complete */
-int  batch_core_gpu(const BatchCore *bc);       /* the core steps on a GPU */
+int  batch_core_gpu(const BatchCore *bc);       /* the core steps on device parts */
 
 /* 1 while any job is queued, staged or running. */
 int batch_core_busy(const BatchCore *bc);

@@ -3,8 +3,6 @@
  */
 #include "gpu/vk.h"
 
-#if defined(DAVROS_HAS_VULKAN)
-
 #include <vulkan/vulkan.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -719,50 +717,3 @@ void vk_profile_report(VkCtx *c, VkPipe *const *pipes, int n, FILE *f) {
     }
     c->prof_gpu_ns = c->prof_host_ns = 0; c->prof_submits = 0;
 }
-
-#else /* no Vulkan in this build */
-
-#include <stdio.h>
-VkCtx *vk_open(int index, char *err, size_t err_cap) {
-    (void)index;
-    if (err && err_cap) snprintf(err, err_cap, "this davros was built without Vulkan (make VULKAN=1)");
-    return NULL;
-}
-void vk_close(VkCtx *c) { (void)c; }
-const char *vk_device_name(const VkCtx *c) { (void)c; return ""; }
-int vk_is_cpu_device(const VkCtx *c) { (void)c; return 0; }
-uint32_t vk_subgroup_size(const VkCtx *c) { (void)c; return 0; }
-int vk_has_coopmat(const VkCtx *c) { (void)c; return 0; }
-int vk_has_idot(const VkCtx *c) { (void)c; return 0; }
-size_t vk_device_local_bytes(const VkCtx *c) { (void)c; return 0; }
-int vk_list_devices(char *buf, size_t cap) { if (buf && cap) buf[0] = '\0'; return -1; }
-VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible) { (void)c; (void)bytes; (void)host_visible; return NULL; }
-void vk_buf_free(VkCtx *c, VkBuf *b) { (void)c; (void)b; }
-uint64_t vk_buf_addr(const VkBuf *b) { (void)b; return 0; }
-size_t vk_buf_size(const VkBuf *b) { (void)b; return 0; }
-void *vk_buf_map(VkBuf *b) { (void)b; return NULL; }
-int vk_upload(VkCtx *c, VkBuf *d, size_t o, const void *s, size_t n) { (void)c; (void)d; (void)o; (void)s; (void)n; return -1; }
-int vk_download(VkCtx *c, const VkBuf *s, size_t o, void *d, size_t n) { (void)c; (void)s; (void)o; (void)d; (void)n; return -1; }
-VkPipe *vk_pipe_new(VkCtx *c, const uint32_t *s, size_t n, uint32_t pb, const uint32_t *sp, uint32_t ns) { (void)c; (void)s; (void)n; (void)pb; (void)sp; (void)ns; return NULL; }
-void vk_pipe_free(VkCtx *c, VkPipe *p) { (void)c; (void)p; }
-int vk_begin(VkCtx *c) { (void)c; return -1; }
-int vk_begin_cached(VkCtx *c, uint64_t key) { (void)c; (void)key; return -1; }
-void vk_cmd_cache_stats(const VkCtx *c, unsigned long long *replays, unsigned long long *records) {
-    (void)c; *replays = 0; *records = 0;
-}
-void vk_cmd_cache_set(VkCtx *c, int on) { (void)c; (void)on; }
-void vk_dispatch(VkCtx *c, const VkPipe *p, const void *push, uint32_t gx, uint32_t gy, uint32_t gz) { (void)c; (void)p; (void)push; (void)gx; (void)gy; (void)gz; }
-void vk_barrier(VkCtx *c) { (void)c; }
-void vk_copy(VkCtx *c, const VkBuf *s, size_t so, VkBuf *d, size_t dof, size_t n) { (void)c; (void)s; (void)so; (void)d; (void)dof; (void)n; }
-int vk_profiling(const VkCtx *c) { (void)c; return 0; }
-void vk_busy(const VkCtx *c, unsigned long long *busy_ns, unsigned long long *steps) { (void)c; *busy_ns = 0; *steps = 0; }
-void vk_busy_reset(VkCtx *c) { (void)c; }
-const Hist *vk_step_gaps(const VkCtx *c) { (void)c; return NULL; }
-void vk_pipe_set_name(VkPipe *p, const char *name) { (void)p; (void)name; }
-void vk_profile_report(VkCtx *c, VkPipe *const *pipes, int n, FILE *f) { (void)c; (void)pipes; (void)n; (void)f; }
-int vk_submit_wait(VkCtx *c) { (void)c; return -1; }
-int vk_has_fence_fd(const VkCtx *c) { (void)c; return 0; }
-int vk_submit_async(VkCtx *c, int *fence_fd) { (void)c; *fence_fd = -1; return -1; }
-void vk_submit_collect(VkCtx *c) { (void)c; }
-
-#endif

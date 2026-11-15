@@ -13,11 +13,14 @@
  * Q8_0 decode on 8-bit activations (matvec_q8, forced on with
  * DAVROS_VK_IDOT=1 so llvmpipe runs it too) and bounds how far its next-token
  * distributions move from the CPU's f32-activation ones (KL divergence).
+ * The test links the Vulkan module's objects (make VULKAN=1) rather than
+ * loading davros-vulkan.so, so it can drive vk_model directly.
  * Part 3 also checks the command-buffer cache (2026-11-15): decode steps
  * after the first replay a stored recording, and a replayed step gives the
  * bits of a freshly recorded one.
  */
 #include "test_harness.h"
+#include "backend/backend.h"
 #include "cli/model_load.h"
 #include "gpu/vk.h"
 #include "gpu/vk_model.h"
@@ -79,6 +82,7 @@ int main(void) {
     VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
     if (!vk) { printf("  (no Vulkan device: %s) skipped\n", err); TEST_SUMMARY(); }
     printf("  device: %s\n", vk_device_name(vk));
+    vk_model_set_host(dv_backend_host());   /* the module's entry does this when loaded */
 
     ThreadPool *tp = threadpool_create(4);
     static LoadedModel M;

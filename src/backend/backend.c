@@ -3,8 +3,10 @@
  * backend/backend.h.
  *
  * A module is davros-<name>.so in the executable's directory, in a
- * $DAVROS_BACKEND_PATH directory, or in build/ (tests run from the source
- * root), searched in that order. It is opened RTLD_NOW | RTLD_LOCAL, its
+ * $DAVROS_BACKEND_PATH directory, or in build/ under the executable's
+ * directory (./davros in a source tree, whose module is build/), searched
+ * in that order. Nothing is looked up relative to the working directory: a
+ * davros started in someone else's directory must not load their code. It is opened RTLD_NOW | RTLD_LOCAL, its
  * entry symbol gets the host table, and the ops it returns are checked for
  * this binary's ABI. Results are cached per name for the process.
  */
@@ -40,6 +42,8 @@
 static const DvHost g_host = {
     sizeof(DvHost), DV_BACKEND_ABI, embed_token, rope_precompute_freqs_ff,
 };
+
+const DvHost *dv_backend_host(void) { return &g_host; }
 
 static struct {
     char                name[32];
@@ -103,9 +107,10 @@ static int try_open(const char *dir, const char *file, void **handle, char *err,
 static void *open_module(const char *name, char *err, size_t cap) {
     char file[64], dir[PATH_MAX];
     snprintf(file, sizeof(file), "davros-%s.so", name);
+    char exe[PATH_MAX];
     void *h = NULL;
-    int r = 1;
-    if (exe_dir(dir, sizeof(dir)) == 0) r = try_open(dir, file, &h, err, cap);
+    int r = 1, have_exe = exe_dir(exe, sizeof(exe)) == 0;
+    if (have_exe) r = try_open(exe, file, &h, err, cap);
     const char *env = getenv("DAVROS_BACKEND_PATH");
     while (r == 1 && env && *env) {
         const char *end = strchr(env, ':');
@@ -117,7 +122,8 @@ static void *open_module(const char *name, char *err, size_t cap) {
         }
         env = end ? end + 1 : NULL;
     }
-    if (r == 1) r = try_open("build", file, &h, err, cap);
+    if (r == 1 && have_exe && snprintf(dir, sizeof(dir), "%s/build", exe) < (int)sizeof(dir))
+        r = try_open(dir, file, &h, err, cap);
     if (r == 1 && err && cap)
         snprintf(err, cap, "%s not found next to the binary or in $DAVROS_BACKEND_PATH", file);
     return r == 0 ? h : NULL;

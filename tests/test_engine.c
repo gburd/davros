@@ -480,7 +480,7 @@ int main(void) {
             prefix_cache_init(&pc, M.state->max_seq_len);
             /* Two slots for four requests, small rows and a budget that
              * fits about one request: requests wait, idle slots give KV back. */
-            BatchCoreOptions o = { 2, 8, 64, NULL };
+            BatchCoreOptions o = { 2, 8, 64, NULL, NULL, 0 };
             memset(&SH, 0, sizeof(SH));
             SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
             SH.slot0 = M.state; SH.slot0_cache = &pc;
