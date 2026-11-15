@@ -16,7 +16,13 @@ serve` prints. Results go to <out>/results.json and <out>/summary.md, with
 <out>/meta.json describing host, binaries and model.
 
 Servers are started by this script (pinned with taskset) and stopped after
-their runs; their logs go to <out>/<name>.log.
+their runs; their logs go to <out>/<name>.log. Kinds: davros and llama run
+a binary on the GGUF model; vllm, sglang and trtllm run a Docker image
+(the BINARY part is the image) on the Hugging Face checkpoint given with
+--hf-model (a local directory, mounted read-only), since those engines do
+not take GGUF files. They serve it at its checkpoint precision (BF16 for
+SmolLM2), so next to a Q8_0 GGUF they read about twice the weight bytes:
+say so when comparing.
 
 Usage:
   bench_serve.py --vllm ~/src/vllm --model M.gguf --out DIR
@@ -59,9 +65,37 @@ def load_erf(vllm_dir):
     return mod
 
 
-def server_cmd(kind, binary, model, port, threads, parallel, ctx, gpu=False):
+DOCKER_KINDS = ("vllm", "sglang", "trtllm")
+
+
+def docker_cmd(kind, image, hf_model, port, parallel, ctx):
+    """A Docker server on the host network, the checkpoint mounted at /model.
+    Each engine gets the same slot count (--parallel) and context per slot."""
+    base = ["docker", "run", "--rm", "--gpus", "all", "--network", "host", "--ipc", "host",
+            "--name", f"bench-{kind}-{port}", "-v", f"{os.path.abspath(hf_model)}:/model:ro"]
+    if kind == "vllm":
+        return base + [image, "--model", "/model", "--served-model-name", "m", "--port", str(port),
+                       "--max-num-seqs", str(parallel), "--max-model-len", str(ctx),
+                       "--gpu-memory-utilization", "0.85", "--disable-log-requests"]
+    if kind == "sglang":
+        return base + [image, "python3", "-m", "sglang.launch_server", "--model-path", "/model",
+                       "--served-model-name", "m", "--host", "127.0.0.1", "--port", str(port),
+                       "--max-running-requests", str(parallel), "--context-length", str(ctx),
+                       "--mem-fraction-static", "0.85"]
+    if kind == "trtllm":   # 1.2.x: the PyTorch backend, no engine build step
+        return base + [image, "trtllm-serve", "serve", "/model", "--host", "127.0.0.1", "--port", str(port),
+                       "--backend", "pytorch", "--max_batch_size", str(parallel), "--max_seq_len", str(ctx),
+                       "--kv_cache_free_gpu_memory_fraction", "0.85"]
+    raise SystemExit(f"unknown server kind {kind}")
+
+
+def server_cmd(kind, binary, model, port, threads, parallel, ctx, gpu=False, hf_model=None):
     # gpu: the whole model on the GPU for both (davros --device vulkan,
     # llama-server -ngl 99), so they compare like for like.
+    if kind in DOCKER_KINDS:
+        if not hf_model:
+            raise SystemExit(f"--server {kind} needs --hf-model (a local Hugging Face checkpoint)")
+        return docker_cmd(kind, binary, hf_model, port, parallel, ctx)
     if kind == "davros":
         return [binary, "--model", model, "--server", "--port", str(port), "--threads", str(threads),
                 "--parallel", str(parallel), "--queue-size", "1024", "--web-ui", "off", "--metrics",
@@ -72,11 +106,11 @@ def server_cmd(kind, binary, model, port, threads, parallel, ctx, gpu=False):
     raise SystemExit(f"unknown server kind {kind}")
 
 
-def wait_health(port, timeout=600):
+def wait_health(port, timeout=600, path="/health"):
     end = time.time() + timeout
     while time.time() < end:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2) as r:
                 if r.status == 200:
                     return True
         except Exception:
@@ -109,8 +143,11 @@ def pct(xs, p):
 async def count_tokens(session, kind, base, text):
     """Output tokens when the stream reported no usage (llama-server puts usage on the
     finish chunk, which vLLM's client reads as text). vllm bench serve does the same
-    with the model's tokenizer; here the server's own /tokenize is used."""
-    body = {"prompt": text, "add_special_tokens": False} if kind == "davros" else {"content": text}
+    with the model's tokenizer; here the server's own /tokenize is used (davros and
+    vLLM take "prompt", llama-server "content")."""
+    body = {"content": text} if kind == "llama" else {"prompt": text, "add_special_tokens": False}
+    if kind in ("vllm", "sglang", "trtllm"):
+        body["model"] = "m"
     async with session.post(base + "/tokenize", json=body) as r:
         d = await r.json()
     return len(d.get("tokens", []))
@@ -292,6 +329,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=1, help="repeat the whole sweep, servers interleaved")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--gpu", action="store_true", help="model on the GPU for every server (davros --device vulkan, llama -ngl 99)")
+    ap.add_argument("--hf-model", default="", help="Hugging Face checkpoint directory for the vllm/sglang/trtllm kinds")
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
@@ -308,6 +346,12 @@ def main():
     }
     for kind, binary in servers:
         try:
+            if kind in DOCKER_KINDS:
+                v = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}} {{.Created}}", binary],
+                                   capture_output=True, text=True, timeout=30)
+                meta["servers"][kind] = {"image": binary, "version": v.stdout.strip().splitlines()[:1],
+                                         "hf_model": os.path.abspath(a.hf_model) if a.hf_model else ""}
+                continue
             v = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
             meta["servers"][kind] = {"binary": os.path.abspath(binary),
                                      "version": (v.stdout + v.stderr).strip().splitlines()[:3]}
@@ -330,15 +374,16 @@ def main():
         order = servers if rnd % 2 == 0 else list(reversed(servers))
         for kind, binary in order:
             port = free_port()
-            cmd = server_cmd(kind, binary, a.model, port, a.threads, a.parallel, a.ctx, a.gpu)
-            if a.cpus:
+            cmd = server_cmd(kind, binary, a.model, port, a.threads, a.parallel, a.ctx, a.gpu, a.hf_model)
+            if a.cpus and kind not in DOCKER_KINDS:
                 cmd = ["taskset", "-c", a.cpus] + cmd
             log = open(os.path.join(a.out, f"{kind}.log"), "a")
             log.write(f"\n=== round {rnd}: {' '.join(cmd)}\n")
             log.flush()
             proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
             try:
-                if not wait_health(port):
+                # Docker engines load, compile and capture CUDA graphs first.
+                if not wait_health(port, timeout=1800 if kind in DOCKER_KINDS else 600):
                     raise SystemExit(f"{kind} did not become healthy; see {kind}.log")
                 base = f"http://127.0.0.1:{port}"
                 warm = make_prompts(4, a.input_len, a.seed, "warm")
@@ -373,6 +418,9 @@ def main():
                           f"{r['output_tok_s']:.1f} tok/s, TTFT p50 {r['ttft_ms']['median']:.0f} ms, "
                           f"TPOT p50 {r['tpot_ms']['median']:.1f} ms", flush=True)
             finally:
+                if kind in DOCKER_KINDS:   # the client process does not own the container
+                    subprocess.run(["docker", "stop", "-t", "30", f"bench-{kind}-{port}"],
+                                   capture_output=True, timeout=120)
                 proc.terminate()
                 try:
                     proc.wait(timeout=60)

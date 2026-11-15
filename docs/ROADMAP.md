@@ -193,8 +193,12 @@ cooperative-matrix matmul where the device has it. Serving on an A10G (2026-11-1
 Q8_0 output tok/s 124 / 237 / 341 at concurrency 1 / 4 / 16 (llama.cpp Vulkan 157 / 310 / 365),
 Qwen2.5-7B Q8_0 38 / 79 / 133 (llama.cpp 52 / 126 / 136); davros completed every request,
 llama.cpp dropped up to 6 of 64. Q8_0 decode of up to 16 rows on integer dot products
-(2026-11-12; RTX 3070 Ti serving c4 197 -> 343 tok/s). Next, in order of measured gap:
-matvec bandwidth at one row (68% of the A10G's peak on 7B, llama.cpp 79%); prefill matmul (half llama.cpp's on 7B: integer-dot Q8_0, larger tiles);
+(2026-11-12; RTX 3070 Ti serving c4 197 -> 343 tok/s). Against the CUDA engines on an L4
+(2026-11-15, [docs/reports/serve-l4-2026-11-15.md](reports/serve-l4-2026-11-15.md)): davros
+Q8_0 90 / 209 / 300 tok/s at c1 / c4 / c16, vLLM, SGLang and TensorRT-LLM (BF16) 67 / 229 /
+595-607. Next, in order of measured gap: batched decode (TPOT 9.8 -> 44.8 ms from 1 to 16 rows,
+theirs 14.6 -> 23.5: the Q8_0 matvec's time grows with the rows, attention per (row, head));
+matvec bandwidth at one row (68% of the A10G's peak on 7B, llama.cpp 79%); prefill matmul (half llama.cpp's on 7B: integer-dot Q8_0, larger tiles; TTFT 172 ms vs 44 on the L4);
 TTFT under load (the 3.6 step budget); attention that splits long contexts; F16 KV on the
 device; fused norm + matvec; overlap the next step's host work (sampling) with the GPU now that
 the step's fence goes through a libxtc proc (`xtc_accel_wait_fence`, 2026-11-12); paged KV

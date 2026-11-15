@@ -1,0 +1,481 @@
+{
+ "meta": {
+  "date_utc": "2026-11-15T00:07:54Z",
+  "host": "ip-172-31-6-134",
+  "kernel": "7.0.0-1014-aws",
+  "python": "3.12.3",
+  "model": "/home/ubuntu/w/wt/gpu-gap/models/smollm2-1.7b-q8_0.gguf",
+  "model_sha256_first16MiB": "fc43a8255412714c06b5f814f8fa855d3154d2e970fe644dd586ae25c61c1e23",
+  "args": {
+   "vllm": "/home/ubuntu/w/vllm",
+   "model": "models/smollm2-1.7b-q8_0.gguf",
+   "out": "/home/ubuntu/w/bench-20261115-0007-dec",
+   "server": [
+    "davros:/home/ubuntu/w/davros-dec",
+    "llama:/home/ubuntu/w/llama.cpp/build/bin/llama-server"
+   ],
+   "cpus": "0-15",
+   "threads": 16,
+   "parallel": 16,
+   "ctx": 2048,
+   "concurrency": "1,4,16",
+   "requests": 32,
+   "input_len": 512,
+   "output_len": 128,
+   "rounds": 2,
+   "seed": 7,
+   "gpu": false
+  },
+  "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+  "servers": {
+   "davros": {
+    "binary": "/home/ubuntu/w/davros-dec",
+    "version": [
+     "davros dev",
+     "SIMD backend (this CPU): AVX-512 VNNI",
+     "libxtc 2.1.2"
+    ]
+   },
+   "llama": {
+    "binary": "/home/ubuntu/w/llama.cpp/build/bin/llama-server",
+    "version": [
+     "version: 0.9.0-dev (build 12211, commit 7d7f02875)",
+     "built with GNU 13.3.0 for Linux x86_64"
+    ]
+   }
+  },
+  "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  32\nOn-line CPU(s) list:                     0-31\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) Platinum 8488C\nCPU family:                              6\nModel:                                   143\nThread(s) per core:                      2\nCore(s) per socket:                      16\nSocket(s):                               1\nStepping:                                8\nBogoMIPS:                                4800.00\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq monitor ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 wbnoinvd ida arat avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq rdpid cldemote movdiri movdir64b md_clear serialize amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               768 KiB (16 instances)\nL1i cache:                               512 KiB (16 instances)\nL2 cache:                                32 MiB (16 instances)\nL3 cache:                                105 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-31\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI BHI_DIS_S\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected\n",
+  "loadavg_start": "2.95 6.46 7.50 1/459 1212370",
+  "loadavg_end": "13.33 13.48 11.55 1/459 1212631"
+ },
+ "results": [
+  {
+   "concurrency": 1,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 103.0858110570116,
+   "output_tok_s": 39.7338873119474,
+   "request_s": 0.31042099462458905,
+   "ttft_ms": {
+    "mean": 768.5705963094733,
+    "median": 752.1962019818602,
+    "p99": 812.3076299962122
+   },
+   "tpot_ms": {
+    "mean": 19.31187365798404,
+    "median": 19.247150519774774,
+    "p99": 19.87007029141908
+   },
+   "itl_ms": {
+    "mean": 19.16099964503104,
+    "median": 18.16422950651031,
+    "p99": 22.55625100224279
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 14.57,
+    "davros_device_busy_frac": 0.996,
+    "davros_idle_with_work_frac": 0.0001,
+    "davros_simd_barrier_frac": 0.044
+   },
+   "server": "davros",
+   "round": 0
+  },
+  {
+   "concurrency": 4,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 62.64509525100584,
+   "output_tok_s": 65.38420898855979,
+   "request_s": 0.5108141327231234,
+   "ttft_ms": {
+    "mean": 1277.254241562332,
+    "median": 1251.7214179970324,
+    "p99": 3036.299767001765
+   },
+   "tpot_ms": {
+    "mean": 51.2164404827622,
+    "median": 52.058196488188536,
+    "p99": 55.03035486606133
+   },
+   "itl_ms": {
+    "mean": 50.81631204149062,
+    "median": 34.32520899514202,
+    "p99": 326.5999949944671
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 13.35,
+    "davros_device_busy_frac": 0.996,
+    "davros_idle_with_work_frac": 0.0002,
+    "davros_simd_barrier_frac": 0.078
+   },
+   "server": "davros",
+   "round": 0
+  },
+  {
+   "concurrency": 16,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 45.43592393700965,
+   "output_tok_s": 90.14893161804112,
+   "request_s": 0.7042885282659462,
+   "ttft_ms": {
+    "mean": 4547.2416572529255,
+    "median": 2368.7940829840954,
+    "p99": 13657.400666998
+   },
+   "tpot_ms": {
+    "mean": 133.69560178886795,
+    "median": 142.04329700396198,
+    "p99": 162.27649696864276
+   },
+   "itl_ms": {
+    "mean": 132.6511048998924,
+    "median": 73.93284898716956,
+    "p99": 359.2493620235473
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 12.28,
+    "davros_device_busy_frac": 0.998,
+    "davros_idle_with_work_frac": 0.0001,
+    "davros_simd_barrier_frac": 0.061
+   },
+   "server": "davros",
+   "round": 0
+  },
+  {
+   "concurrency": 1,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 91.28546232602093,
+   "output_tok_s": 44.84832409982772,
+   "request_s": 0.3505486983865381,
+   "ttft_ms": {
+    "mean": 608.5108528122873,
+    "median": 606.6642155055888,
+    "p99": 623.8445339840837
+   },
+   "tpot_ms": {
+    "mean": 17.67839393968816,
+    "median": 17.667911515830593,
+    "p99": 18.107504992036326
+   },
+   "itl_ms": {
+    "mean": 17.53149907958118,
+    "median": 17.645330997765996,
+    "p99": 18.569728010334074
+   },
+   "output_tokens": [
+    126,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 15.69
+   },
+   "server": "llama",
+   "round": 0
+  },
+  {
+   "concurrency": 4,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 61.3517407150066,
+   "output_tok_s": 66.66477515281956,
+   "request_s": 0.5215825928826958,
+   "ttft_ms": {
+    "mean": 2426.5006468403953,
+    "median": 2429.3463429930853,
+    "p99": 2551.281210995512
+   },
+   "tpot_ms": {
+    "mean": 41.32589480359123,
+    "median": 41.40607544104569,
+    "p99": 42.64464825216673
+   },
+   "itl_ms": {
+    "mean": 40.94115966945111,
+    "median": 40.89526800089516,
+    "p99": 44.32710699620657
+   },
+   "output_tokens": [
+    124,
+    127,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 15.58
+   },
+   "server": "llama",
+   "round": 0
+  },
+  {
+   "concurrency": 16,
+   "requests": 32,
+   "completed": 31,
+   "wall_s": 48.728170538000995,
+   "output_tok_s": 81.00037322193135,
+   "request_s": 0.6361823080516523,
+   "ttft_ms": {
+    "mean": 5702.552803707565,
+    "median": 5092.4010790186,
+    "p99": 10066.64099599584
+   },
+   "tpot_ms": {
+    "mean": 149.28456350704414,
+    "median": 153.7811764409146,
+    "p99": 172.8193414309043
+   },
+   "itl_ms": {
+    "mean": 147.2659693288865,
+    "median": 109.91106450092047,
+    "p99": 2284.296934987651
+   },
+   "output_tokens": [
+    123,
+    124,
+    125,
+    126,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [
+    "    await self._waiter\naiohttp.client_exceptions.ServerDisconnectedError: Server disconnected"
+   ],
+   "util": {
+    "cpu_cores_used": 15.51
+   },
+   "server": "llama",
+   "round": 0
+  },
+  {
+   "concurrency": 1,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 90.95296150201466,
+   "output_tok_s": 45.03426751980221,
+   "request_s": 0.3518302149984548,
+   "ttft_ms": {
+    "mean": 613.1338525628962,
+    "median": 611.8200089986203,
+    "p99": 628.7138559855521
+   },
+   "tpot_ms": {
+    "mean": 17.551280321332722,
+    "median": 17.490188858272898,
+    "p99": 17.966049362164664
+   },
+   "itl_ms": {
+    "mean": 17.41416094382231,
+    "median": 17.49022549483925,
+    "p99": 18.64067098358646
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 15.68
+   },
+   "server": "llama",
+   "round": 1
+  },
+  {
+   "concurrency": 4,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 61.6452283099934,
+   "output_tok_s": 66.34738992988633,
+   "request_s": 0.5190993833145141,
+   "ttft_ms": {
+    "mean": 2447.263107062099,
+    "median": 2441.740333495545,
+    "p99": 2594.089232996339
+   },
+   "tpot_ms": {
+    "mean": 41.452386028300495,
+    "median": 41.456891374005274,
+    "p99": 43.173710163873544
+   },
+   "itl_ms": {
+    "mean": 41.06560562205175,
+    "median": 41.02769849123433,
+    "p99": 45.14911599108018
+   },
+   "output_tokens": [
+    123,
+    127,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 15.57
+   },
+   "server": "llama",
+   "round": 1
+  },
+  {
+   "concurrency": 16,
+   "requests": 32,
+   "completed": 31,
+   "wall_s": 49.0322594930185,
+   "output_tok_s": 80.86512922302836,
+   "request_s": 0.6322368236857199,
+   "ttft_ms": {
+    "mean": 5641.421865093552,
+    "median": 5054.290461994242,
+    "p99": 9919.996623008046
+   },
+   "tpot_ms": {
+    "mean": 150.2610096199512,
+    "median": 155.9366515354532,
+    "p99": 175.8294817874681
+   },
+   "itl_ms": {
+    "mean": 149.00027844782193,
+    "median": 109.65403051523026,
+    "p99": 2207.0378370117396
+   },
+   "output_tokens": [
+    125,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [
+    "    await self._waiter\naiohttp.client_exceptions.ServerDisconnectedError: Server disconnected"
+   ],
+   "util": {
+    "cpu_cores_used": 15.5
+   },
+   "server": "llama",
+   "round": 1
+  },
+  {
+   "concurrency": 1,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 102.82666186598362,
+   "output_tok_s": 39.834026756002366,
+   "request_s": 0.3112033340312685,
+   "ttft_ms": {
+    "mean": 768.1986221296029,
+    "median": 754.6747895103181,
+    "p99": 808.8873969973065
+   },
+   "tpot_ms": {
+    "mean": 19.25109974552928,
+    "median": 19.252754216436223,
+    "p99": 19.452758393741735
+   },
+   "itl_ms": {
+    "mean": 19.100700528767334,
+    "median": 18.170104493037798,
+    "p99": 19.256746978498995
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 14.58,
+    "davros_device_busy_frac": 0.996,
+    "davros_idle_with_work_frac": 0.0001,
+    "davros_simd_barrier_frac": 0.042
+   },
+   "server": "davros",
+   "round": 1
+  },
+  {
+   "concurrency": 4,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 61.499481742008356,
+   "output_tok_s": 66.60218727017583,
+   "request_s": 0.5203295880482487,
+   "ttft_ms": {
+    "mean": 1276.9063505320446,
+    "median": 1252.8638775111176,
+    "p99": 3071.7444909969345
+   },
+   "tpot_ms": {
+    "mean": 50.12227799113499,
+    "median": 50.47568596058936,
+    "p99": 52.29650234655059
+   },
+   "itl_ms": {
+    "mean": 49.73069769432925,
+    "median": 34.06954101228621,
+    "p99": 324.3877259956207
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 13.38,
+    "davros_device_busy_frac": 0.995,
+    "davros_idle_with_work_frac": 0.0002,
+    "davros_simd_barrier_frac": 0.059
+   },
+   "server": "davros",
+   "round": 1
+  },
+  {
+   "concurrency": 16,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 45.011020292004105,
+   "output_tok_s": 90.99993675832374,
+   "request_s": 0.7109370059244042,
+   "ttft_ms": {
+    "mean": 4493.187054344162,
+    "median": 2347.426591004478,
+    "p99": 13514.952390978578
+   },
+   "tpot_ms": {
+    "mean": 132.52051650467516,
+    "median": 140.77076429144137,
+    "p99": 160.47332744896926
+   },
+   "itl_ms": {
+    "mean": 131.48519996948238,
+    "median": 72.33945999178104,
+    "p99": 356.1201370030176
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 12.31,
+    "davros_device_busy_frac": 0.998,
+    "davros_idle_with_work_frac": 0.0001,
+    "davros_simd_barrier_frac": 0.06
+   },
+   "server": "davros",
+   "round": 1
+  }
+ ]
+}
