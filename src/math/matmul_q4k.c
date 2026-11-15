@@ -31,6 +31,7 @@
 #include "threading/thread_pool.h"
 #include "core/platform.h"
 #include "math/cpu_features.h"
+#include "memory/thread_buf.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -50,17 +51,11 @@
 /* Q8K_BLOCK mirrors TN_Q8K_BLOCK from the header — kept local for clarity */
 #define Q8K_BLOCK   256
 
-/* ── Module-level Q8K activation buffer (reallocated as needed) ─────────────── */
-static TnQ8KActBlock *s_q8k_buf       = NULL;
-static int            s_q8k_buf_blocks = 0;
+/* ── Q8K activation buffer, one per dispatching thread (memory/thread_buf.h) ── */
+static TN_THREAD_LOCAL TnThreadBuf s_q8k;
 
 static TnQ8KActBlock *q8k_buf_ensure(int n_blocks) {
-    if (s_q8k_buf_blocks < n_blocks) {
-        free(s_q8k_buf);
-        s_q8k_buf = (TnQ8KActBlock *)malloc((size_t)n_blocks * sizeof(TnQ8KActBlock));
-        s_q8k_buf_blocks = s_q8k_buf ? n_blocks : 0;
-    }
-    return s_q8k_buf;
+    return (TnQ8KActBlock *)tn_thread_buf(&s_q8k, (size_t)n_blocks * sizeof(TnQ8KActBlock));
 }
 
 /* ── Scalar F16→F32 helper ────────────────────────────────────────────────── */
