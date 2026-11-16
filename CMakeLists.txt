@@ -354,6 +354,7 @@ set(CLI_SOURCES
     src/cli/banner.c
     src/cli/model_load.c
     src/cli/device_setup.c
+    src/cli/placement.c
 )
 
 set(API_SOURCES

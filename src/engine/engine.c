@@ -39,6 +39,8 @@
 #define DST_BUG_CANCEL_NO_ANSWER   2   /* a cancelled queued job is never handed back */
 #define DST_BUG_RESTART_DROPS_RUN  3   /* a restart forgets to answer running jobs */
 #define DST_BUG_UNITS_LEAK         4   /* finishing a job does not return its units */
+#define DST_BUG_GROUP_TWICE        5   /* a group is submitted while a device job runs it */
+#define DST_BUG_FLUSH_RUNNING      6   /* pieces are taken from a group a device job runs */
 
 /* Decision sites (ROADMAP Stage 2.6, 2026-11-11). Each is an xtc_inject
  * point (tests attach a callback: a fault, a delay, a kill of this proc) and
@@ -596,7 +598,8 @@ static void kick_device(Engine *e) {
     int ng = batch_core_groups(sh->core);
     for (int pass = 0; pass < 2; pass++)
         for (int g = 0; g < ng; g++) {
-            if (e->grp_busy[g] || (e->fence_pending && e->fence_group == g)) continue;
+            if ((e->grp_busy[g] && !DAVROS_DST_BUG(DST_BUG_GROUP_TWICE)) ||
+                (e->fence_pending && e->fence_group == g)) continue;
             int collect = 0, d = batch_core_next(sh->core, g, &collect);
             if (d < 0 || e->dev[d].busy || collect != (pass == 0)) continue;
             CoreSubmit *cs = &g_core_submit[d];
@@ -634,7 +637,7 @@ static void flush_core_pieces(Engine *e) {
     for (EngineJob *j = e->jobs; j; j = j->next) {
         if (j->kind != ENGINE_JOB_BATCHED || !j->started || j->finishing) continue;
         int g = atomic_load(&j->core.group);
-        if (g < 0 || e->grp_busy[g]) continue;   /* not started (no pieces yet), or running */
+        if (g < 0 || (e->grp_busy[g] && !DAVROS_DST_BUG(DST_BUG_FLUSH_RUNNING))) continue;   /* not started, or running */
         flush_job_pieces(j);
     }
 }

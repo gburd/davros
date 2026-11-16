@@ -117,6 +117,27 @@
   the prompt text after prefill; with logprobs it sends a record per prompt row from the row
   before's logits, which `gen_session_needs_logits` asks for, so such jobs run exclusive with
   the prefix cache off and `prefill_chunked` keeps every row's logits (32-row chunks).
+### 2026-11-16 — The --placement auto planner (ROADMAP 5.4 step 4)
+- `cli/placement.c` (new, pure arithmetic, `tests/test_placement.c`): a cost line per device
+  through two measurements (`placement_cost_fit`), the GPU layer count with the smallest
+  pipeline step max(cpu(n - g), gpu(g)) under a VRAM cap (`placement_pick_split`), data mode's
+  best mix of CPU and GPU rows (`placement_mix_tps`) and the 2% rule (`placement_pick_data`).
+- `device_setup.c` (split into `choose_mode`, `plan_split`, `plan_data_or_single`,
+  `build_parts`): auto keeps the model on the GPU when it and 1024 positions per request fit
+  (the all-GPU path shrinks to what fits, as before); with `--parallel` > 1 it also makes the
+  CPU's whole-model part, probes each device (1 and 16 rows, best of 5 after 2 warm-ups) and
+  both running at once (two threads, 0.5 s), scales each device's line by its slow-down, and
+  keeps data only when the best mix beats the GPU alone by 2% (else frees the CPU part). A
+  model that does not fit: `gpu_layers_fit` at 1024 positions per request, then `plan_split`
+  probes two layer ranges ending at the last layer on each device (one slot, 64 positions) and
+  picks g. An explicit `--gpu-layers` split is kept. `/v1/config features.placement`.
+- DST: `tests/dst/fake_core.c` replaces batch_core.c in `make check-dst` (two parts on two
+  devices, two groups, stages as seeded sleeps, contract checks: a group or device run twice, a
+  stage on the wrong device, pieces taken from a running group, a reset under a device job);
+  `tests/dst/engine.c` runs two simulated devices and about half the requests batched; I7
+  (contract breaches) and I8 (a DONE batched request got all its pieces). Planted bugs 5 (a group
+  submitted twice) and 6 (pieces flushed from a running group) are caught.
+
 ### 2026-11-16 — Rows by speed: --placement data (ROADMAP 5.4 step 3)
 - `BatchCoreOptions.routes` (2): route r = parts `[route_part[r], route_part[r+1])` and slots
   `[route_slot[r], route_slot[r+1])`; each route is a group (`Group.p0/p1/s0/s1`), its parts see

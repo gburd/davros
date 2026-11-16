@@ -3,6 +3,7 @@
  * device interface. See cli/device_setup.h.
  */
 #include "cli/device_setup.h"
+#include "cli/placement.h"
 
 #include "backend/cpu_backend.h"
 #include "distributed/dist_plan.h"
@@ -10,6 +11,8 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -133,50 +136,320 @@ static double secs_now(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-/* One decode step of `rows` rows through part p (slots 0..rows-1, position
- * pos): seconds, the fence waited for here. */
-static double probe_step(ApiContext *ctx, int p, int rows, int pos, const Config *cfg) {
-    int tok[64], ps[64], sl[64];
+/* One decode step of `rows` rows through a part (slots 0 .. n_slots-1 in
+ * turn, position pos), its fence waited for here: seconds, or 0 when the
+ * part failed. */
+static double probe_step(const DvBackendOps *ops, DvPart *p, int n_slots, int rows, int pos,
+                         const Config *cfg, int first) {
+    int tok[64];
+    float *x = NULL;
+    int ps[64], sl[64];
+    if (rows > 64) rows = 64;
     for (int r = 0; r < rows; r++) {
         tok[r] = cfg->bos_token_id >= 0 ? cfg->bos_token_id : 1;
         ps[r] = pos;
-        sl[r] = r % ctx->parts_slots;
+        sl[r] = r % n_slots;
     }
-    DvStep st = { rows, tok, NULL, ps, sl, NULL };
+    if (!first) {   /* a later part: zero hidden states (the time does not depend on them) */
+        x = (float *)calloc((size_t)rows * (size_t)cfg->dim, sizeof(float));
+        if (!x) return 0;
+    }
+    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL };
     double t0 = secs_now();
-    int fd = -1;
-    if (ctx->part_ops[p]->begin(ctx->parts[p], &st, &fd) != 0) return 0;
-    if (fd >= 0) {
+    int fd = -1, ok = ops->begin(p, &st, &fd) == 0;
+    if (ok && fd >= 0) {
         struct pollfd pf = { fd, POLLIN, 0 };
         while (poll(&pf, 1, 60 * 1000) < 0 && errno == EINTR) {}
         close(fd);
     }
-    (void)ctx->part_ops[p]->end(ctx->parts[p]);
-    return secs_now() - t0;
+    if (ok) ok = ops->end(p) != NULL;
+    double t = secs_now() - t0;
+    free(x);
+    return ok ? t : 0;
 }
 
-/* Data mode's startup probe (ROADMAP 5.4): each part's decode step at 1
- * row and at `rows` rows, the best of 3 after a warm-up, into
- * ctx->probe_t1/tn. The probe writes KV at position 0..3 of the first
- * slots, which every request overwrites from position 0. */
+/* The best of 5 decode steps at `rows` rows, after two warm-ups. The
+ * probe writes KV at positions 0..5 of the first slots, which every
+ * request overwrites from position 0. */
+static double probe_best(const DvBackendOps *ops, DvPart *p, int n_slots, int rows,
+                         const Config *cfg, int first) {
+    double best = 0;
+    /* Two warm-ups: the first builds this row count's pipelines and
+     * buffers, the second lets an idle GPU clock up. */
+    for (int k = 0; k < 2; k++) (void)probe_step(ops, p, n_slots, rows, 0, cfg, first);
+    for (int k = 0; k < 5; k++) {
+        double t = probe_step(ops, p, n_slots, rows, 1 + k, cfg, first);
+        if (t > 0 && (best == 0 || t < best)) best = t;
+    }
+    return best;
+}
+
+/* Data mode's probe: each part's decode step at 1 row and at `rows` rows,
+ * into ctx->probe_t1/tn. */
 static void probe_parts(ApiContext *ctx, const Config *cfg, int rows) {
     if (rows > 64) rows = 64;
-    if (rows > ctx->parts_slots * 8) rows = ctx->parts_slots * 8;
     ctx->probe_rows = rows;
     for (int p = 0; p < ctx->n_parts; p++) {
-        double b1 = 1e9, bn = 1e9;
-        (void)probe_step(ctx, p, rows, 0, cfg);   /* warm-up: first-use allocations, pipelines */
-        for (int k = 0; k < 3; k++) {
-            double t1 = probe_step(ctx, p, 1, 1 + k, cfg), tn = probe_step(ctx, p, rows, 1 + k, cfg);
-            if (t1 > 0 && t1 < b1) b1 = t1;
-            if (tn > 0 && tn < bn) bn = tn;
-        }
-        ctx->probe_t1[p] = b1;
-        ctx->probe_tn[p] = bn;
+        double b1 = probe_best(ctx->part_ops[p], ctx->parts[p], ctx->parts_slots, 1, cfg, 1);
+        double bn = probe_best(ctx->part_ops[p], ctx->parts[p], ctx->parts_slots, rows, cfg, 1);
+        ctx->probe_t1[p] = b1 > 0 ? b1 : 1;
+        ctx->probe_tn[p] = bn > 0 ? bn : 1;
         printf("[placement] %s: decode step %.2f ms at 1 row (%.0f tok/s), %.2f ms at %d rows "
-               "(%.0f tok/s)\n", ctx->part_ops[p]->device_name(ctx->part_dev[p]), b1 * 1e3, 1 / b1,
-               bn * 1e3, rows, rows / bn);
+               "(%.0f tok/s)\n", ctx->part_ops[p]->device_name(ctx->part_dev[p]), b1 * 1e3,
+               b1 > 0 ? 1 / b1 : 0, bn * 1e3, rows, bn > 0 ? rows / bn : 0);
     }
+}
+
+/* Both parts of data mode stepping `rows` rows at the same time, each on a
+ * thread of its own, for about 0.5 s: each part's mean step seconds with
+ * the other busy, in t_both[0..1]. A GPU that shares the CPU's die (or its
+ * memory bandwidth), and the thread that feeds it, slow down here. */
+typedef struct {
+    const DvBackendOps *ops;
+    DvPart *p;
+    int n_slots, rows, steps;
+    const Config *cfg;
+    double secs;
+    atomic_int *stop;
+} ProbeRun;
+
+static void *probe_thread(void *arg) {
+    ProbeRun *r = (ProbeRun *)arg;
+    double t0 = secs_now();
+    while (!atomic_load(r->stop) && r->steps < 200) {
+        if (probe_step(r->ops, r->p, r->n_slots, r->rows, 1 + r->steps % 4, r->cfg, 1) <= 0) break;
+        r->steps++;
+        if (secs_now() - t0 > 0.5) atomic_store(r->stop, 1);
+    }
+    r->secs = secs_now() - t0;
+    return NULL;
+}
+
+static void probe_concurrent(ApiContext *ctx, const Config *cfg, int rows, double t_both[2]) {
+    atomic_int stop;
+    atomic_init(&stop, 0);
+    ProbeRun run[2];
+    pthread_t th[2];
+    for (int p = 0; p < 2; p++) {
+        ProbeRun r = { ctx->part_ops[p], ctx->parts[p], ctx->parts_slots, rows, 0, cfg, 0, &stop };
+        run[p] = r;
+    }
+    int started[2];
+    for (int p = 0; p < 2; p++) started[p] = pthread_create(&th[p], NULL, probe_thread, &run[p]) == 0;
+    for (int p = 0; p < 2; p++) if (started[p]) pthread_join(th[p], NULL);
+    for (int p = 0; p < 2; p++)
+        t_both[p] = started[p] && run[p].steps > 0 ? run[p].secs / run[p].steps : 0;
+}
+
+/* auto, a model that fits on the GPU, with data mode's two parts made:
+ * keeps data when the CPU's own requests beside the GPU's add more than 2%
+ * at --parallel requests, measured with both devices running at once;
+ * else frees the CPU part (single). Logs the numbers and the choice. */
+static void plan_data_or_single(ApiContext *ctx, const Config *cfg, int slots, int rows) {
+    probe_parts(ctx, cfg, rows);
+    double t_both[2] = { 0, 0 };
+    probe_concurrent(ctx, cfg, rows, t_both);
+    /* Each device's cost line, slowed by what running both at once did to
+     * its rows-row step. */
+    double sc = t_both[0] > 0 ? t_both[0] / ctx->probe_tn[0] : 1, sg = t_both[1] > 0 ? t_both[1] / ctx->probe_tn[1] : 1;
+    if (sc < 1) sc = 1;
+    if (sg < 1) sg = 1;
+    PlacementCost cpu = placement_cost_fit(1, ctx->probe_t1[0], rows, ctx->probe_tn[0]);
+    PlacementCost gpu = placement_cost_fit(1, ctx->probe_t1[1], rows, ctx->probe_tn[1]);
+    PlacementCost cpu_b = { cpu.per_layer * sc, cpu.fixed * sc }, gpu_b = { gpu.per_layer * sg, gpu.fixed * sg };
+    int n_cpu = 0;
+    double alone = (double)slots / (gpu.fixed + gpu.per_layer * slots);
+    double mix = placement_mix_tps(slots, gpu_b, cpu_b, &n_cpu);
+    int data = slots > 1 && placement_pick_data(alone, mix, 0.02);
+    printf("[placement] auto: both devices at once, %d rows each: CPU step %.1f ms (x%.2f), GPU %.1f ms "
+           "(x%.2f); at %d requests the GPU alone gives %.0f tok/s, %d on the CPU and %d on the GPU "
+           "%.0f: %s\n", rows, t_both[0] * 1e3, sc, t_both[1] * 1e3, sg, slots, alone, n_cpu,
+           slots - n_cpu, mix, data ? "data (each device serves its own requests)" : "single (the GPU alone)");
+    if (data) return;
+    /* Single: the CPU part goes; the GPU's becomes the only one. */
+    ctx->part_ops[0]->part_free(ctx->parts[0]);
+    ctx->part_ops[0]->close(ctx->part_dev[0]);
+    ctx->part_ops[0] = ctx->part_ops[1];
+    ctx->part_dev[0] = ctx->part_dev[1];
+    ctx->parts[0] = ctx->parts[1];
+    ctx->probe_t1[0] = ctx->probe_t1[1];
+    ctx->probe_tn[0] = ctx->probe_tn[1];
+    ctx->parts[1] = NULL;
+    ctx->part_dev[1] = NULL;
+    ctx->n_parts = 1;
+    ctx->placement = "single";
+}
+
+/* auto, a model that does not fit: the GPU layer count for the two-group
+ * pipeline. Places a probe part on each device (rows rows, one slot) for
+ * two layer ranges ending at the last layer, so each range includes the
+ * classifier the real split's GPU part runs, fits a cost line per device,
+ * and picks the split with the smallest pipeline step within g_max.
+ * Returns g_max when a probe part cannot be made. */
+static int plan_split(const DvBackendOps *ops, DvDevice *gd, const DvBackendOps *cpu, DvDevice *cd,
+                      const Config *cfg, const TransformerWeights *w, int g_max, int rows) {
+    int n = cfg->n_layers, a = g_max / 4 > 0 ? g_max / 4 : 1, b = g_max / 2 > a ? g_max / 2 : a + 1;
+    if (b > g_max) return g_max;
+    double tg[2] = { 0, 0 }, tc[2] = { 0, 0 };
+    int len[2] = { a, b };
+    char err[256] = "";
+    for (int i = 0; i < 2; i++) {
+        DvPartSpec gs = { n - len[i], n, 1, 64, rows }, cs = { 0, len[i], 1, 64, rows };
+        DvPart *gp = ops->part_create(gd, cfg, w, &gs, err, sizeof(err));
+        if (gp) { tg[i] = probe_best(ops, gp, 1, rows, cfg, 0); ops->part_free(gp); }
+        DvPart *cp = cpu->part_create(cd, cfg, w, &cs, err, sizeof(err));
+        if (cp) { tc[i] = probe_best(cpu, cp, 1, rows, cfg, 1); cpu->part_free(cp); }
+    }
+    if (!tg[0] || !tg[1] || !tc[0] || !tc[1]) {
+        printf("[placement] auto: could not probe the layer split (%s); %d layers on the GPU\n", err, g_max);
+        return g_max;
+    }
+    PlacementCost gc = placement_cost_fit(a, tg[0], b, tg[1]), cc = placement_cost_fit(a, tc[0], b, tc[1]);
+    double step = 0;
+    int g = placement_pick_split(n, 1, g_max, cc, gc, &step);
+    printf("[placement] auto: %d rows per step: CPU %.2f ms a layer + %.2f ms, GPU %.2f ms a layer + %.2f ms; "
+           "the GPU holds at most %d of %d layers; %d on the GPU (pipeline step %.1f ms): layers\n",
+           rows, cc.per_layer * 1e3, cc.fixed * 1e3, gc.per_layer * 1e3, gc.fixed * 1e3, g_max, n, g, step * 1e3);
+    return g;
+}
+
+/* The most layers (counting from the last) whose weights and the KV of
+ * `slots` x ctx_len positions fit the GPU, with the classifier on it
+ * (device_setup's estimate). */
+static int gpu_layers_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cfg, size_t file,
+                          int slots, int ctx_len) {
+    size_t dev = ops->device_memory(gd), room = dev * 85 / 100;
+    int n = cfg->n_layers;
+    for (int g = n; g > 0; g--) {
+        size_t weights = file / (size_t)n * (size_t)g;
+        if (g < n) weights += (size_t)cfg->vocab_size * (size_t)cfg->dim * 2;
+        size_t kv = (size_t)slots * (size_t)ctx_len * ops->kv_bytes_per_pos(gd, cfg, n - g, n);
+        if (weights + kv <= room) return g;
+    }
+    return 0;
+}
+
+/* The mode and GPU layer count for --placement p (NULL = auto) and
+ * --gpu-layers gl: "data", "single" (gl == n, or a split run one part
+ * after the other), "layers" (the split as a pipeline). auto keeps the
+ * whole model on the GPU when it fits with a 1024-position context (or
+ * the host context, if shorter) for every request, as the all-GPU server
+ * did (it shrinks the context to what fits), and decides data or single
+ * after the parts exist (plan_data_or_single); else it splits. */
+static const char *choose_mode(const char *p, int *gl, int n, const DvBackendOps *ops, DvDevice *gd,
+                               const Config *cfg, size_t file, int slots, int max_seq, int *auto_data) {
+    *auto_data = 0;
+    if (p && strcmp(p, "data") == 0) return "data";
+    if (p && strcmp(p, "single") == 0) return "single";
+    if (p && strcmp(p, "layers") == 0) return *gl < n ? "layers" : "single";
+    if (*gl < n) return "layers";            /* auto with an explicit --gpu-layers split */
+    int ctx_need = max_seq < 1024 ? max_seq : 1024;
+    int fit = gpu_layers_fit(ops, gd, cfg, file, slots, ctx_need);
+    if (fit >= n) {
+        *auto_data = slots > 1;
+        return *auto_data ? "data" : "single";
+    }
+    *gl = fit;
+    printf("[placement] auto: the model and %d x %d positions of KV do not fit %s (%.1f GB): "
+           "split by layers\n", slots, ctx_need, ops->device_name(gd), (double)ops->device_memory(gd) / 1e9);
+    return "layers";
+}
+
+/* Sizes the context and creates the parts for the chosen placement: the
+ * CPU part first (data: the whole model; a split: layers [0, n - gl)),
+ * then the GPU's (data or single: the whole model; a split: the last gl
+ * layers). The accelerator part's KV must fit device memory and the CPU
+ * part's the host's KV budget. auto_data: data was chosen because the
+ * model fits; probe both and keep data only when it pays
+ * (plan_data_or_single). Returns 0, or -1 with everything closed. */
+static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                       int max_seq, const DeviceSetupOptions *o, const DvBackendOps *ops, DvDevice *gd,
+                       DvDevice *cd, int gl, int data, int auto_data) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    int n_layers = cfg->n_layers;
+    /* Step 1: one context per slot for both parts. */
+    int ctx_len = max_seq;
+    {
+        size_t dev = ops->device_memory(gd);
+        size_t weights = file_bytes(o->model_path) / (size_t)n_layers * (size_t)gl;
+        /* The part with the last layer holds the whole classifier (F16, or
+         * Q8_0 at about half that), which the layer share covers only when
+         * gl is close to n_layers: a 150k vocabulary is 15% of a 1.5B file. */
+        if (gl < n_layers) weights += (size_t)cfg->vocab_size * (size_t)cfg->dim * 2;
+        size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, n_layers - gl, n_layers);
+        ctx_len = fit_context(dev, weights, per_pos, o->slots, max_seq);
+        if (ctx_len < max_seq)
+            printf("[GPU] context per request %d tokens (device memory %.1f GB for %d request%s)\n",
+                   ctx_len, (double)dev / 1e9, o->slots, o->slots == 1 ? "" : "s");
+    }
+    int cpu_layers = data ? n_layers : n_layers - gl;
+    if (cd) {
+        double budget = 0;
+        int fit = fit_cpu_context(cfg, mc, cpu_layers, o->slots, ctx_len, max_seq, &budget);
+        if (fit == 0 && auto_data) {
+            /* auto: the CPU cannot hold its own copy's KV; the GPU alone. */
+            cpu->close(cd);
+            cd = NULL;
+            data = auto_data = 0;
+            ctx->placement = "single";
+        } else if (fit == 0) {
+            fprintf(stderr, "Error: --device %s: the KV cache of the %d CPU layers for %d request%s "
+                    "does not fit in its budget, %.2f GB (--kv-ram-fraction); use a smaller "
+                    "--parallel, a larger --gpu-layers or --kv-ram-fraction\n",
+                    o->device, cpu_layers, o->slots, o->slots == 1 ? "" : "s", budget / 1e9);
+            cpu->close(cd);
+            ops->close(gd);
+            return -1;
+        } else if (fit < ctx_len) {
+            ctx_len = fit;
+            printf("[CPU] context per request %d tokens (KV budget %.2f GB for %d request%s)\n",
+                   ctx_len, budget / 1e9, o->slots, o->slots == 1 ? "" : "s");
+        }
+    }
+    if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
+    if (ctx->server_config.max_tokens_limit > ctx_len) ctx->server_config.max_tokens_limit = ctx_len;
+
+    /* Step 2: the parts, in layer order. */
+    if (cd) {
+        DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows };
+        if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) {
+            ops->close(gd);
+            return -1;
+        }
+    }
+    DvPartSpec gs = { n_layers - gl, n_layers, o->slots, ctx_len, o->rows };
+    if (add_part(ctx, ops, gd, cfg, w, &gs, o->device) != 0) {
+        device_teardown(ctx);
+        return -1;
+    }
+    /* Step 3: auto with a model that fits: data, or the GPU alone. */
+    int probe_rows = o->rows < 16 ? o->rows : 16;
+    if (auto_data) plan_data_or_single(ctx, cfg, o->slots, probe_rows);
+    else if (data) probe_parts(ctx, cfg, probe_rows);
+    data = strcmp(ctx->placement, "data") == 0;
+    int g = ctx->n_parts - 1;
+    ctx->gpu_ops = ops;
+    ctx->gpu_dev = gd;
+    ctx->gpu_part = ctx->parts[g];
+    ctx->gpu_name = ops->device_name(gd);
+    ctx->gpu_layers = gl;
+    if (o->gpu_attention && strcmp(o->gpu_attention, "gqa") == 0 &&
+        ops->set_attention(ctx->gpu_part, DV_ATTN_GQA) != 0)
+        fprintf(stderr, "Warning: --gpu-attention gqa needs at most 8 query heads per KV head; using head\n");
+    if (data)
+        printf("[GPU] %s: model on the device (%.2f GB) and on the CPU (%.2f GB), each serving "
+               "its own requests (--placement data)\n", ctx->gpu_name,
+               (double)ops->part_memory(ctx->gpu_part) / 1e9, (double)cpu->part_memory(ctx->parts[0]) / 1e9);
+    else if (gl == n_layers)
+        printf("[GPU] %s: model on the device (%.2f GB)\n", ctx->gpu_name,
+               (double)ops->part_memory(ctx->gpu_part) / 1e9);
+    else
+        printf("[GPU] %s: layers %d-%d on the device (%.2f GB), layers 0-%d on the CPU "
+               "(%.2f GB)%s\n", ctx->gpu_name, n_layers - gl, n_layers - 1,
+               (double)ops->part_memory(ctx->gpu_part) / 1e9, n_layers - gl - 1,
+               (double)cpu->part_memory(ctx->parts[0]) / 1e9,
+               strcmp(ctx->placement, "layers") == 0 ? ", run as a pipeline" : "");
+    return 0;
 }
 
 int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
@@ -201,113 +474,44 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     }
     int n_layers = cfg->n_layers;
     int gl = o->gpu_layers < 0 || o->gpu_layers > n_layers ? n_layers : o->gpu_layers;
-    int data = o->placement && strcmp(o->placement, "data") == 0;
-    if (data && gl < n_layers) {
+    if (o->placement && strcmp(o->placement, "data") == 0 && gl < n_layers) {
         fprintf(stderr, "Error: --placement data puts the whole model on each device; drop "
                 "--gpu-layers %d\n", gl);
         return -1;
     }
-    ctx->placement = data ? "data" : gl == n_layers ? "single"
-                   : o->placement && strcmp(o->placement, "single") == 0 ? "single" : "layers";
     if (gl == 0) {
         /* Nothing on the accelerator: the server's own CPU path, no parts. */
         printf("[GPU] --gpu-layers 0: the model runs on the CPU\n");
         return 0;
     }
 
-    /* Step 1: open what the split needs and check each device can run the
-     * model. */
+    /* Step 1: open the GPU and check it can run the model; choose the mode
+     * (auto may shrink gl to what fits); open the CPU when a mode needs it. */
     const DvBackendOps *cpu = dv_backend_cpu();
-    DvDevice *cd = NULL, *gd = NULL;
+    DvDevice *cd = NULL, *gd = open_checked(ops, index, cfg, w, mc, o->device);
+    if (!gd) return -1;
+    int auto_data = 0;
+    size_t file = file_bytes(o->model_path);
+    const char *mode = choose_mode(o->placement, &gl, n_layers, ops, gd, cfg, file, o->slots, max_seq,
+                                   &auto_data);
+    int data = strcmp(mode, "data") == 0;
+    if (gl == 0) {
+        printf("[placement] auto: no layer fits %s; the model runs on the CPU\n", ops->device_name(gd));
+        ops->close(gd);
+        return 0;
+    }
     if (gl < n_layers || data) {
         cpu_backend_set_pool(tp);
         cd = open_checked(cpu, 0, cfg, w, mc, o->device);
-        if (!cd) return -1;
-    }
-    gd = open_checked(ops, index, cfg, w, mc, o->device);
-    if (!gd) {
-        if (cd) cpu->close(cd);
-        return -1;
-    }
-
-    /* Step 2: one context per slot for both parts: the accelerator part's
-     * KV (the last gl layers) must fit device memory, and the CPU part's
-     * (the first n_layers - gl) the host's KV budget. */
-    int ctx_len = max_seq;
-    {
-        size_t dev = ops->device_memory(gd);
-        size_t weights = file_bytes(o->model_path) / (size_t)n_layers * (size_t)gl;
-        /* The part with the last layer holds the whole classifier (F16, or
-         * Q8_0 at about half that), which the layer share covers only when
-         * gl is close to n_layers: a 150k vocabulary is 15% of a 1.5B file. */
-        if (gl < n_layers) weights += (size_t)cfg->vocab_size * (size_t)cfg->dim * 2;
-        size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, n_layers - gl, n_layers);
-        ctx_len = fit_context(dev, weights, per_pos, o->slots, max_seq);
-        if (ctx_len < max_seq)
-            printf("[GPU] context per request %d tokens (device memory %.1f GB for %d request%s)\n",
-                   ctx_len, (double)dev / 1e9, o->slots, o->slots == 1 ? "" : "s");
-    }
-    int cpu_layers = data ? n_layers : n_layers - gl;
-    if (cd) {
-        double budget = 0;
-        int fit = fit_cpu_context(cfg, mc, cpu_layers, o->slots, ctx_len, max_seq, &budget);
-        if (fit == 0) {
-            fprintf(stderr, "Error: --device %s: the KV cache of the %d CPU layers for %d request%s "
-                    "does not fit in its budget, %.2f GB (--kv-ram-fraction); use a smaller "
-                    "--parallel, a larger --gpu-layers or --kv-ram-fraction\n",
-                    o->device, cpu_layers, o->slots, o->slots == 1 ? "" : "s", budget / 1e9);
-            cpu->close(cd);
+        if (!cd) {
             ops->close(gd);
             return -1;
         }
-        if (fit < ctx_len) {
-            ctx_len = fit;
-            printf("[CPU] context per request %d tokens (KV budget %.2f GB for %d request%s)\n",
-                   ctx_len, budget / 1e9, o->slots, o->slots == 1 ? "" : "s");
-        }
     }
-    if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
-    if (ctx->server_config.max_tokens_limit > ctx_len) ctx->server_config.max_tokens_limit = ctx_len;
-
-    /* Step 3: the parts, in layer order (data mode: the CPU's whole model,
-     * then the GPU's). */
-    if (cd) {
-        DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows };
-        if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) {
-            if (gd) ops->close(gd);
-            return -1;
-        }
-    }
-    {
-        DvPartSpec gs = { n_layers - gl, n_layers, o->slots, ctx_len, o->rows };
-        if (add_part(ctx, ops, gd, cfg, w, &gs, o->device) != 0) {
-            device_teardown(ctx);
-            return -1;
-        }
-        int g = ctx->n_parts - 1;
-        ctx->gpu_ops = ops;
-        ctx->gpu_dev = gd;
-        ctx->gpu_part = ctx->parts[g];
-        ctx->gpu_name = ops->device_name(gd);
-        ctx->gpu_layers = gl;
-        if (o->gpu_attention && strcmp(o->gpu_attention, "gqa") == 0 &&
-            ops->set_attention(ctx->gpu_part, DV_ATTN_GQA) != 0)
-            fprintf(stderr, "Warning: --gpu-attention gqa needs at most 8 query heads per KV head; using head\n");
-        if (data)
-            printf("[GPU] %s: model on the device (%.2f GB) and on the CPU (%.2f GB), each serving "
-                   "its own requests (--placement data)\n", ctx->gpu_name,
-                   (double)ops->part_memory(ctx->gpu_part) / 1e9, (double)cpu->part_memory(ctx->parts[0]) / 1e9);
-        else if (gl == n_layers)
-            printf("[GPU] %s: model on the device (%.2f GB)\n", ctx->gpu_name,
-                   (double)ops->part_memory(ctx->gpu_part) / 1e9);
-        else
-            printf("[GPU] %s: layers %d-%d on the device (%.2f GB), layers 0-%d on the CPU "
-                   "(%.2f GB)\n", ctx->gpu_name, n_layers - gl, n_layers - 1,
-                   (double)ops->part_memory(ctx->gpu_part) / 1e9, n_layers - gl - 1,
-                   (double)cpu->part_memory(ctx->parts[0]) / 1e9);
-    }
-    if (data) probe_parts(ctx, cfg, o->rows < 16 ? o->rows : 16);
-    return 0;
+    if (gl < n_layers && !(o->placement && strcmp(o->placement, "layers") == 0) && o->gpu_layers < 0)
+        gl = plan_split(ops, gd, cpu, cd, cfg, w, gl, o->rows < 16 ? o->rows : 16);
+    ctx->placement = mode;
+    return build_parts(ctx, cfg, w, mc, max_seq, o, ops, gd, cd, gl, data, auto_data);
 }
 
 int device_list(void) {

@@ -275,6 +275,20 @@ char *api_config_json(const ApiContext *ctx) {
     jb_str(&jb, !gpu ? NULL : ctx->gpu_ops->attention(ctx->gpu_part) == DV_ATTN_GQA ? "gqa" : "head");
     jb_raw(&jb, ","); jb_key(&jb, "gpu_layers"); jb_int(&jb, gpu ? ctx->gpu_layers : 0);
     jb_raw(&jb, "}");
+    /* --placement (ROADMAP 5.4): how the devices share the model. mode
+     * single (one device, or a split run one part after the other), layers
+     * (the split as a two-group pipeline) or data (each device a whole
+     * copy serving its own requests); devices in part order. */
+    jb_raw(&jb, ","); jb_key(&jb, "placement"); jb_raw(&jb, "{");
+    jb_key(&jb, "mode"); jb_str(&jb, gpu && ctx->placement ? ctx->placement : "single");
+    jb_raw(&jb, ","); jb_key(&jb, "gpu_layers"); jb_int(&jb, gpu ? ctx->gpu_layers : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "devices"); jb_raw(&jb, "[");
+    if (!gpu) jb_str(&jb, "cpu0");
+    for (int i = 0; gpu && i < ctx->n_parts; i++) {
+        if (i) jb_raw(&jb, ",");
+        jb_str(&jb, strcmp(ctx->part_ops[i]->name, "cpu") == 0 ? "cpu0" : "gpu0");
+    }
+    jb_raw(&jb, "]}");
     /* Recurrent linear-attention state cannot resume from a partial prefix. */
     jb_raw(&jb, ","); jb_key(&jb, "prompt_cache");
     jb_bool(&jb, !(ctx && moe_is_recurrent(ctx->moe_cfg)));

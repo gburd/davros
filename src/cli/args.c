@@ -79,10 +79,13 @@ void print_usage(const char *prog_name) {
     printf("                      layer) on the GPU and the rest on the CPU; all (default)\n");
     printf("                      puts the whole model on the GPU, 0 none (llama.cpp's -ngl).\n");
     printf("  --placement <p>     With --device vulkan, how the CPU and the GPU share the\n");
-    printf("                      model: single (the GPU alone, or the --gpu-layers split\n");
-    printf("                      run as a pipeline), data (each holds the whole model and\n");
-    printf("                      serves its own requests, split by measured speed), layers\n");
-    printf("                      (the --gpu-layers split as a two-group pipeline), auto.\n");
+    printf("                      model: auto (default: the GPU alone when the model fits,\n");
+    printf("                      plus the CPU serving its own requests when a startup probe\n");
+    printf("                      says that is faster; a layer split sized by memory and\n");
+    printf("                      measured speed when it does not fit), single (the GPU\n");
+    printf("                      alone, or the --gpu-layers split's parts in turn), data\n");
+    printf("                      (each device holds the whole model and serves its own\n");
+    printf("                      requests), layers (the split as a two-group pipeline).\n");
     printf("  --list-devices      List the Vulkan devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");

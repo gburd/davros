@@ -553,7 +553,7 @@ DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200
 # The objects that include libxtc headers are rebuilt against the sim build
 # (engine) or left out (server, runtime): the rest never see xtc_config.h.
 DST_OBJS    := $(filter-out build/engine/engine.o build/engine/device_worker.o build/api/http_server.o \
-               build/api/conn_io.o build/runtime/xtc_rt.o,$(LIB_OBJS))
+               build/api/conn_io.o build/runtime/xtc_rt.o build/engine/batch_core.o,$(LIB_OBJS))
 
 $(XTC_SIM_LIB): $(XTC_SRC)/dist/configure
 	@mkdir -p $(XTC_SIM_BUILD)
@@ -563,7 +563,9 @@ $(XTC_SIM_LIB): $(XTC_SRC)/dist/configure
 	    > configure.log 2>&1 || { tail -20 configure.log >&2; exit 1; }
 	$(MAKE) -C $(XTC_SIM_BUILD) libxtc.a > $(XTC_SIM_BUILD)/make.log 2>&1 || { tail -20 $(XTC_SIM_BUILD)/make.log >&2; exit 1; }
 
-DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c
+# tests/dst/fake_core.c stands in for the batch core: two parts on two
+# devices, two groups, no model.
+DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c tests/dst/fake_core.c
 
 $(DST_BUILD)/engine_bug%: tests/dst/engine.c $(DST_XTC_SRCS) $(XTC_SIM_LIB) FORCE_DST_OBJS
 	$(CC) $(DST_CFLAGS) $(if $(filter-out 0,$*),-DDAVROS_DST_INJECT_BUG=$*) -o $@ tests/dst/engine.c \
@@ -581,7 +583,7 @@ test-objs:
 check-dst: $(DST_BUILD)/engine_bug0
 	$(DST_BUILD)/engine_bug0 $(DST_SEEDS)
 
-DST_BUGS := 1 2 3 4
+DST_BUGS := 1 2 3 4 5 6
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \

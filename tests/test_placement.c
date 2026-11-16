@@ -1,0 +1,72 @@
+/*
+ * tests/test_placement.c: the --placement auto planner's arithmetic
+ * (cli/placement.h, ROADMAP 5.4).
+ */
+#include "test_harness.h"
+#include "cli/placement.h"
+
+#include <math.h>
+
+static void test_cost_fit(void) {
+    /* 4 layers 10 ms, 12 layers 26 ms: 2 ms a layer, 2 ms fixed. */
+    PlacementCost c = placement_cost_fit(4, 0.010, 12, 0.026);
+    TEST_ASSERT(fabs(c.per_layer - 0.002) < 1e-12 && fabs(c.fixed - 0.002) < 1e-12, "two points give the line");
+    c = placement_cost_fit(4, 0.012, 8, 0.011);
+    TEST_ASSERT(c.per_layer == 0 && c.fixed == 0.012, "an inverted pair is clamped at 0 per layer");
+}
+
+static void test_pick_split(void) {
+    /* 24 layers. CPU 3 ms a layer, GPU 0.5 ms a layer + 4 ms fixed: g = 20
+     * gives max(cpu 12 ms, gpu 14 ms); g = 19 max(15, 13.5), g = 21
+     * max(9, 14.5). */
+    PlacementCost cpu = { 0.003, 0.0 }, gpu = { 0.0005, 0.004 };
+    double step = 0;
+    int g = placement_pick_split(24, 1, 23, cpu, gpu, &step);
+    TEST_ASSERT_EQ(g, 20, "balanced split: the smallest max(cpu, gpu)");
+    TEST_ASSERT(fabs(step - 0.014) < 1e-9, "its predicted step");
+    g = placement_pick_split(24, 1, 12, cpu, gpu, &step);
+    TEST_ASSERT_EQ(g, 12, "VRAM caps the GPU at 12 layers: all 12 go there");
+    g = placement_pick_split(24, 5, 3, cpu, gpu, &step);
+    TEST_ASSERT_EQ(g, 3, "no room for the minimum: the cap");
+    /* A GPU slower per layer than the CPU still takes layers while its
+     * fixed cost leaves the CPU stage the longer one. */
+    PlacementCost slow = { 0.004, 0.0 };
+    g = placement_pick_split(10, 1, 9, cpu, slow, &step);
+    TEST_ASSERT_EQ(g, 4, "slow GPU: 4 layers (cpu 18 ms, gpu 16 ms)");
+}
+
+static void test_pick_data(void) {
+    TEST_ASSERT(placement_pick_data(779, 800, 0.02), "the CPU adds 2.7%: data");
+    TEST_ASSERT(!placement_pick_data(779, 783, 0.02), "the CPU adds 0.5%: single");
+    TEST_ASSERT(!placement_pick_data(72, 43, 0.02), "both at once slower than the GPU alone: single");
+    TEST_ASSERT(!placement_pick_data(0, 43, 0.02), "no GPU measurement: single");
+}
+
+static void test_mix(void) {
+    /* floki's RTX and CPU on SmolLM2-1.7B (probe): GPU 10.8 ms + 0.65 ms a
+     * row, CPU 34.7 ms at 1 row. At 16 requests, 15 GPU rows + 1 CPU row
+     * gain under 1% over 16 GPU rows: single. */
+    PlacementCost gpu = placement_cost_fit(1, 0.0108, 16, 0.0206), cpu = placement_cost_fit(1, 0.0347, 16, 0.2376);
+    int m = 0;
+    double mix = placement_mix_tps(16, gpu, cpu, &m), alone = 16 / (gpu.fixed + 16 * gpu.per_layer);
+    TEST_ASSERT_EQ(m, 1, "RTX: the best mix puts one request on the CPU");
+    TEST_ASSERT(!placement_pick_data(alone, mix, 0.02), "RTX: the CPU adds under 2%: single");
+    /* A slow GPU (Iris Xe probe: 51 ms at 1 row, 113 ms at 16) and the same
+     * CPU: the CPU adds when it does not slow the GPU... */
+    PlacementCost xe = placement_cost_fit(1, 0.0511, 16, 0.1135), cpu2 = placement_cost_fit(1, 0.0483, 16, 0.4335);
+    double xe_alone = 16 / (xe.fixed + 16 * xe.per_layer);
+    TEST_ASSERT(placement_pick_data(xe_alone, placement_mix_tps(16, xe, cpu2, &m), 0.02),
+                "Xe, devices independent: data");
+    /* ...and not when running both makes the GPU 40% slower (same die). */
+    PlacementCost xe_slow = { xe.per_layer * 1.4, xe.fixed * 1.4 };
+    TEST_ASSERT(!placement_pick_data(xe_alone, placement_mix_tps(16, xe_slow, cpu2, &m), 0.02),
+                "Xe slowed 40% by the CPU's load: single");
+}
+
+int main(void) {
+    RUN_TEST(test_mix);
+    RUN_TEST(test_cost_fit);
+    RUN_TEST(test_pick_split);
+    RUN_TEST(test_pick_data);
+    TEST_SUMMARY();
+}

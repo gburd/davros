@@ -7,8 +7,12 @@
  * engine.c under a supervisor (TRANSIENT, as in http_server.c), the real
  * admission queue, cancellation, delivery retries and restart recovery.
  * What is simulated:
- *   - the device: a proc on its own loop (EngineDeviceOps), so device work
- *     takes seeded virtual time instead of running on an OS thread;
+ *   - the devices: two procs on their own loops (EngineDeviceOps, cpu0 and
+ *     gpu0), so device work takes seeded virtual time instead of running
+ *     on OS threads;
+ *   - the batch core (tests/dst/fake_core.c, 2026-11-16): two parts on the
+ *     two devices and two groups, the layer pipeline (ROADMAP 5.4), each
+ *     stage a seeded sleep; about half the requests are batched;
  *   - the requests: N procs on other loops, each with a seeded script:
  *     wait for the answer; cancel itself by id after a delay; exit early
  *     (the engine must free its job); read its mailbox late;
@@ -24,7 +28,12 @@
  *   I4 jobs started in the order they were admitted (strict FIFO), except
  *      across an engine restart, which rejects what was running;
  *   I5 restarts counted == kills that hit a live engine;
- *   I6 a job never ran on the device after its answer was delivered.
+ *   I6 a job never ran on the device after its answer was delivered;
+ *   I7 the fake core saw no breach of its contract (a group or device run
+ *      by two jobs at once, a stage on the wrong device, pieces taken from
+ *      a running group, a reset under a running device job);
+ *   I8 a batched request answered DONE that ran to its length got all its
+ *      pieces (a REJECTED one, after a restart, may lose the last ones).
  *
  * Usage: dst_engine [n_seeds] [base_seed]   (exit 1 on the first failure,
  * printing the seed; rerun with that seed as base and n_seeds 1 to replay)
@@ -86,10 +95,12 @@ typedef struct {
     atomic_int       busy;
 } SimDevice;
 
+extern atomic_int fake_core_violations;   /* tests/dst/fake_core.c */
+
 typedef struct { uint8_t kind; void (*fn)(void *); void *arg; uint64_t tag; } SimSubmit;
 #define SIM_SUBMIT 0x7E
 
-static SimDevice g_dev;
+static SimDevice g_dev[2];
 
 static int sim_submit(void *dev, void (*fn)(void *), void *arg, xtc_pid_t reply_to, uint64_t tag) {
     SimDevice *d = (SimDevice *)dev;
@@ -107,12 +118,12 @@ static int sim_idle(void *dev) { return atomic_load(&((SimDevice *)dev)->busy) =
 static void sim_set_owner(void *dev, xtc_pid_t pid) { xtc_atomic_pid_store(&((SimDevice *)dev)->owner, pid); }
 static const EngineDeviceOps SIM_OPS = { sim_submit, sim_idle, sim_set_owner };
 
-/* The device proc: runs each submitted job "on the device" (a fiber here),
+/* A device proc: runs each submitted job "on the device" (a fiber here),
  * then reports DeviceDone to the current owner, retrying a dead owner the
  * way device_worker.c does (an engine restart is in progress). */
 static void device_main(void *arg) {
-    (void)arg;
-    xtc_atomic_pid_store(&g_dev.pid, xtc_self());
+    SimDevice *dev = (SimDevice *)arg;
+    xtc_atomic_pid_store(&dev->pid, xtc_self());
     for (;;) {
         void *msg = NULL;
         size_t sz = 0;
@@ -122,10 +133,10 @@ static void device_main(void *arg) {
         SimSubmit s = *(SimSubmit *)msg;
         xtc_free(msg);
         s.fn(s.arg);
-        atomic_store(&g_dev.busy, 0);
+        atomic_store(&dev->busy, 0);
         DeviceDone done = { DEVICE_MSG_DONE, s.tag };
         for (int tries = 0; tries < 2000; tries++) {
-            if (xtc_send(xtc_atomic_pid_load(&g_dev.owner), &done, sizeof(done)) == XTC_OK) break;
+            if (xtc_send(xtc_atomic_pid_load(&dev->owner), &done, sizeof(done)) == XTC_OK) break;
             (void)xtc_proc_sleep(1 * MS);
         }
     }
@@ -151,6 +162,8 @@ typedef struct {
     int        alive;              /* stayed until the answer */
     int        admit_order, start_order;
     int        rejected_restart;
+    int        got_pieces;         /* pieces received (batched: one per token) */
+    uint8_t    answer;             /* ENGINE_DONE or ENGINE_REJECTED, the first received */
 } Req;
 
 static Req g_req[MAX_REQ];
@@ -239,11 +252,14 @@ static void request_main(void *arg) {
             continue;
         }
         uint8_t kind = sz ? ((uint8_t *)msg)[0] : 0;
-        if (kind == ENGINE_STARTED) {
+        if (kind == ENGINE_PIECES) {
+            for (size_t k = 1; k < sz; k++) r->got_pieces += ((const char *)msg)[k] == '\0';
+        } else if (kind == ENGINE_STARTED) {
             r->start_order = atomic_fetch_add(&g_start_seq, 1);
             fp_add(2, (uint64_t)r->idx);
         } else if (kind == ENGINE_DONE || kind == ENGINE_REJECTED) {
             atomic_fetch_add(&r->terminals, 1);
+            if (!r->answer) r->answer = kind;
             if (kind == ENGINE_REJECTED && r->job.reject_status == 503 && r->job.reject_why &&
                 strstr(r->job.reject_why, "restarted"))
                 r->rejected_restart = 1;
@@ -305,7 +321,8 @@ static RunResult run_one(uint64_t seed) {
     RunResult res;
     memset(&res, 0, sizeof(res));
     memset(g_req, 0, sizeof(g_req));
-    memset(&g_dev, 0, sizeof(g_dev));
+    memset(g_dev, 0, sizeof(g_dev));
+    atomic_store(&fake_core_violations, 0);
     atomic_store(&g_admit_seq, 0);
     atomic_store(&g_start_seq, 0);
     atomic_store(&g_reqs_done, 0);
@@ -325,19 +342,28 @@ static RunResult run_one(uint64_t seed) {
     SH.queue_timeout_s = 1 + (int)draw(3);
     SH.run_exclusive = run_exclusive;
     SH.device_ops = &SIM_OPS;
-    SH.device_ctx[0] = &g_dev;
+    SH.device_ctx[0] = &g_dev[0];
+    SH.device_ctx[1] = &g_dev[1];
+    /* The fake batch core (tests/dst/fake_core.c): two parts, part p on
+     * device p, two groups. The engine's capacity is its slots. */
+    BatchCoreOptions bo;
+    memset(&bo, 0, sizeof(bo));
+    bo.n_slots = SH.capacity;
+    bo.groups = 2;
+    SH.core = batch_core_create(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &bo);
     g_n_req = 6 + (int)draw(MAX_REQ - 6);
     g_kills = (int)draw(3);
     for (int i = 0; i < g_n_req; i++) {
         Req *r = &g_req[i];
         r->idx = i;
-        r->job.kind = ENGINE_JOB_EXCLUSIVE;
+        r->job.kind = draw(2) ? ENGINE_JOB_BATCHED : ENGINE_JOB_EXCLUSIVE;
         snprintf(r->job.public_id, sizeof(r->job.public_id), "r%d", i);
         gen_params_default(&r->job.gp);
         r->job.free_fn = req_free;
         uint64_t s = draw(10);
         r->script = s < 5 ? SCRIPT_WAIT : s < 7 ? SCRIPT_CANCEL : s < 9 ? SCRIPT_EXIT : SCRIPT_LATE;
         r->pieces = 1 + (int)draw(30);
+        r->job.gp.max_tokens = r->pieces;   /* batched: the fake core's tokens */
         r->piece_ns = (int64_t)(1 + draw(8)) * MS;
         r->delay_ns = (int64_t)(1 + draw(200)) * MS;
     }
@@ -349,12 +375,14 @@ static RunResult run_one(uint64_t seed) {
     so.max_restarts = 100;
     so.period_ns = 60LL * 1000 * MS;
     ao.sup = &so;
-    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
     kids[0].name = "engine"; kids[0].fn = engine_main; kids[0].arg = &SH;
     kids[0].policy = XTC_RESTART_TRANSIENT; kids[0].mailbox_cap = 65536; kids[0].loop = 0;
-    kids[1].name = "device"; kids[1].fn = device_main; kids[1].arg = NULL;
+    kids[1].name = "cpu0"; kids[1].fn = device_main; kids[1].arg = &g_dev[0];
     kids[1].policy = XTC_RESTART_TEMPORARY; kids[1].loop = 1;
-    if (xtc_app_create(&ao, &g_app) != XTC_OK || xtc_app_start(g_app, kids, 2) != XTC_OK) {
+    kids[2].name = "gpu0"; kids[2].fn = device_main; kids[2].arg = &g_dev[1];
+    kids[2].policy = XTC_RESTART_TEMPORARY; kids[2].loop = 2;
+    if (xtc_app_create(&ao, &g_app) != XTC_OK || xtc_app_start(g_app, kids, 3) != XTC_OK) {
         snprintf(res.why, sizeof(res.why), "app start failed");
         return res;
     }
@@ -399,6 +427,16 @@ static RunResult run_one(uint64_t seed) {
             goto out;
         }
         if (atomic_load(&r->ran_after_answer)) { snprintf(res.why, sizeof(res.why), "I6: r%d ran after its answer", i); goto out; }
+        if (r->alive && r->answer == ENGINE_DONE && r->job.kind == ENGINE_JOB_BATCHED &&
+            r->job.stats.finish_reason == GEN_FINISH_LENGTH && r->got_pieces != r->pieces) {
+            snprintf(res.why, sizeof(res.why), "I8: batched r%d got %d of %d pieces", i, r->got_pieces, r->pieces);
+            goto out;
+        }
+    }
+    if (atomic_load(&fake_core_violations)) {
+        snprintf(res.why, sizeof(res.why), "I7: the fake core saw %d contract breaches",
+                 atomic_load(&fake_core_violations));
+        goto out;
     }
     if (atomic_load(&SH.in_use) != 0 || atomic_load(&SH.waiting) != 0) {
         snprintf(res.why, sizeof(res.why), "I3: in_use %d waiting %d at the end",
@@ -428,6 +466,7 @@ static RunResult run_one(uint64_t seed) {
     res.ok = 1;
 out:
     engine_shared_fini(&SH);
+    batch_core_destroy(SH.core);
     return res;
 }
 
@@ -458,7 +497,7 @@ int main(int argc, char **argv) {
         if (a.fp != last) distinct++;
         last = a.fp;
     }
-    printf("=== %d seeds passed (I1-I6 hold, replays identical), %d distinct schedules ===\n", n, distinct);
+    printf("=== %d seeds passed (I1-I8 hold, replays identical), %d distinct schedules ===\n", n, distinct);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);
     return 0;
