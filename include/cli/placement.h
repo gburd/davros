@@ -42,6 +42,22 @@ int placement_pick_split(int n, int g_min, int g_max, PlacementCost cpu, Placeme
  * 2%), else 0. */
 int placement_pick_data(double gpu_tps, double both_tps, double margin);
 
+/* A split's step at `rows` rows: the pipeline's two groups of rows / 2
+ * each run their CPU and GPU stages beside each other's, so a round of two
+ * steps takes 2 x max(cpu(rows / 2), gpu(rows / 2)) and does what one
+ * serial step, cpu(rows) + gpu(rows), does. Returns 1 when the pipeline
+ * is faster by more than margin, from the parts' measured step seconds at
+ * rows / 2 (c_half, g_half) and rows (c_full, g_full). A CPU-bound split
+ * loses: each half group reads the CPU's weights again. */
+int placement_pick_pipeline(double c_half, double g_half, double c_full, double g_full, double margin);
+
+/* The fewest active requests from which the pipeline pays: rows[0..n-1]
+ * are row counts in doubling order (1, 2, 4, ...), c[] and g[] the CPU and
+ * GPU parts' step seconds at each. Returns the smallest rows[k] (k >= 1)
+ * such that placement_pick_pipeline holds for it and every larger probed
+ * count, or 0 when it holds for none (the split runs serially). */
+int placement_pipe_min(const int *rows, const double *c, const double *g, int n, double margin);
+
 /* Data mode's best decode throughput with `slots` requests split between
  * the devices, at least one on the CPU: max over m in [1, slots] of
  * (slots - m) / gpu(slots - m) + m / cpu(m), where a PlacementCost here is

@@ -121,6 +121,7 @@ typedef struct {
     double           probe_t1[API_MAX_PARTS], probe_tn[API_MAX_PARTS];
     int              probe_rows;
     int              parts_slots;  /* KV slots each part was created with (--parallel) */
+    int              pipe_min_jobs;  /* layers: active requests from which the pipeline runs (0: from 2) */
     const DvBackendOps *gpu_ops;
     DvDevice        *gpu_dev;
     DvPart          *gpu_part;

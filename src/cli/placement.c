@@ -55,3 +55,17 @@ double placement_mix_tps(int slots, PlacementCost gpu, PlacementCost cpu, int *c
     if (cpu_rows) *cpu_rows = best_m;
     return best;
 }
+
+int placement_pick_pipeline(double c_half, double g_half, double c_full, double g_full, double margin) {
+    double round = 2.0 * (c_half > g_half ? c_half : g_half), serial = c_full + g_full;
+    return c_half > 0 && g_half > 0 && round * (1.0 + margin) < serial;
+}
+
+int placement_pipe_min(const int *rows, const double *c, const double *g, int n, double margin) {
+    int min = 0;
+    for (int k = n - 1; k >= 1; k--) {
+        if (!placement_pick_pipeline(c[k - 1], g[k - 1], c[k], g[k], margin)) break;
+        min = rows[k];
+    }
+    return min;
+}

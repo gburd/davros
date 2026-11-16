@@ -2809,6 +2809,7 @@ static void start_parallel(ApiContext *ctx) {
                 ctx->part_device[i] = (pipeline || data) && strcmp(ctx->part_ops[i]->name, "cpu") == 0 ? 0 : 1;
             o.device = ctx->part_device;
             o.groups = pipeline ? 2 : 1;
+            o.pipe_min_jobs = ctx->pipe_min_jobs;
             if (data) {
                 route_part[0] = 0; route_part[1] = 1; route_part[2] = 2;
                 route_slot[0] = 0; route_slot[1] = want; route_slot[2] = 2 * want;

@@ -57,6 +57,11 @@ typedef struct {
      * two devices). */
     const int *device;
     int       groups;
+    /* groups 2: a new job joins group 1 only once this many jobs are
+     * active (0: from the first); below it the pipeline does not pay, and
+     * a group whose partner has no jobs runs every stage on the last
+     * part's device thread, one part after the other. */
+    int       pipe_min_jobs;
     /* Rows by speed (2026-11-16, ROADMAP 5.4 data mode): routes > 1 splits
      * the parts into `routes` independent copies of the model, route r
      * being parts [route_part[r], route_part[r + 1]) (route_part[routes] =

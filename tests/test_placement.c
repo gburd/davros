@@ -63,7 +63,29 @@ static void test_mix(void) {
                 "Xe slowed 40% by the CPU's load: single");
 }
 
+static void test_pick_pipeline(void) {
+    /* Balanced and bandwidth-bound: half the rows take nearly the full
+     * time (decode reads every weight once a step), so overlap wins. */
+    TEST_ASSERT(placement_pick_pipeline(0.020, 0.018, 0.022, 0.020, 0.03), "balanced: the pipeline");
+    /* floki 7B, 9 CPU layers + 19 GPU layers at 16 rows: CPU-bound; the
+     * halves cost 2 x 70 ms against 80 + 14 ms serial. */
+    TEST_ASSERT(!placement_pick_pipeline(0.070, 0.010, 0.080, 0.014, 0.03), "CPU-bound: serial");
+    TEST_ASSERT(!placement_pick_pipeline(0, 0.010, 0.080, 0.014, 0.03), "no measurement: serial");
+    /* A 7B-like split (ms at 1..16 rows): bandwidth-bound up to 4 rows, so
+     * two half groups read the CPU weights twice for little (4 rows: a
+     * round of 2 x 72 ms against 76 + 17 serial); from 8 the CPU part's
+     * time grows with rows and overlap wins (2 x 76 against 141 + 22). */
+    static const int rows[5] = { 1, 2, 4, 8, 16 };
+    static const double c[5] = { 0.070, 0.072, 0.076, 0.141, 0.279 }, g[5] = { 0.014, 0.015, 0.017, 0.022, 0.030 };
+    TEST_ASSERT_EQ(placement_pipe_min(rows, c, g, 5, 0.03), 8, "7B-like: the pipeline from 8 requests");
+    static const double c2[5] = { 0.070, 0.140, 0.280, 0.560, 1.120 }, g2[5] = { 0.070, 0.140, 0.280, 0.560, 1.120 };
+    TEST_ASSERT_EQ(placement_pipe_min(rows, c2, g2, 5, 0.03), 2, "compute-bound and balanced: from 2");
+    static const double c3[5] = { 0.07, 0.07, 0.07, 0.07, 0.07 }, g3[5] = { 0.001, 0.001, 0.001, 0.001, 0.001 };
+    TEST_ASSERT_EQ(placement_pipe_min(rows, c3, g3, 5, 0.03), 0, "CPU-bound at every size: never");
+}
+
 int main(void) {
+    RUN_TEST(test_pick_pipeline);
     RUN_TEST(test_mix);
     RUN_TEST(test_cost_fit);
     RUN_TEST(test_pick_split);

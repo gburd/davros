@@ -117,6 +117,19 @@
   the prompt text after prefill; with logprobs it sends a record per prompt row from the row
   before's logits, which `gen_session_needs_logits` asks for, so such jobs run exclusive with
   the prefix cache off and `prefill_chunked` keeps every row's logits (32-row chunks).
+### 2026-11-16 — auto picks pipeline or serial for a split; a lone group stays on one thread
+- `placement_pick_pipeline` / `placement_pipe_min`: a pipeline round of two rows/2 groups,
+  2 x max(cpu(R/2), gpu(R/2)), against a serial step cpu(R) + gpu(R); the smallest probed request
+  count from which it wins by 3% (and keeps winning). `plan_pipeline` probes the real split parts
+  at 1, 2, 4, 8, 16 rows and sets `ctx->pipe_min_jobs`; never winning: single.
+- `BatchCoreOptions.pipe_min_jobs`: a job joins group 1 only once that many are active. A group
+  whose partner has no jobs (`lone_group`) runs every stage on the last part's device thread: no
+  cross-thread hop per stage (1.7B split c1: serial 43.2 tok/s, pipeline 38.7 before).
+- floki 7B (Qwen2.5-7B-Instruct Q8_0, 8.1 GB, does not fit the 8 GB RTX with KV), quiet host, tok/s
+  c1 / c4 / c16: CPU alone 5.4 / 2.7 / 9.5; auto (19 GPU layers, pipeline at every count) 14.0 /
+  15.9 / 31.4 (cpu0 72-100%, GPU 18-26%); serial 19 12.9 / 21.4 / 26.2. The CPU part (9 layers)
+  is the bottleneck at every count: the GPU cannot reach 80% busy on floki.
+
 ### 2026-11-16 — The --placement auto planner (ROADMAP 5.4 step 4)
 - `cli/placement.c` (new, pure arithmetic, `tests/test_placement.c`): a cost line per device
   through two measurements (`placement_cost_fit`), the GPU layer count with the smallest

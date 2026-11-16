@@ -461,6 +461,7 @@ static int g_phase_rc;
 #define PIPE_TOK 24
 static char g_pipe_text[3][N_PIPE][4096];
 static int g_pipe_run;              /* 0: one group, 1: the pipeline, 2: data mode */
+static int g_pipe_n = N_PIPE;       /* requests pipeline_tests sends */
 
 static void pipe_request(void *arg) {
     BatchReq *r = (BatchReq *)arg;
@@ -488,19 +489,19 @@ static void pipe_request(void *arg) {
 
 static void pipeline_tests(void) {
     static BatchReq req[N_PIPE];
-    for (int i = 0; i < N_PIPE; i++) {
+    for (int i = 0; i < g_pipe_n; i++) {
         memset(&req[i], 0, sizeof(req[i]));
         req[i].i = i;
         xtc_proc_spawn(xtc_app_loop(APP), pipe_request, &req[i], NULL, NULL);
     }
     for (int k = 0; k < 12000; k++) {
         int all = 1;
-        for (int i = 0; i < N_PIPE; i++) if (!atomic_load(&req[i].finished)) all = 0;
+        for (int i = 0; i < g_pipe_n; i++) if (!atomic_load(&req[i].finished)) all = 0;
         if (all) break;
         xtc_proc_sleep(10LL * 1000000LL);
     }
     int done = 1;
-    for (int i = 0; i < N_PIPE; i++) {
+    for (int i = 0; i < g_pipe_n; i++) {
         done &= req[i].t.done == 1 && req[i].out.pieces > 0;
         snprintf(g_pipe_text[g_pipe_run][i], sizeof(g_pipe_text[0][0]), "%s", req[i].out.text);
     }
@@ -584,6 +585,14 @@ static void pipeline_phase(PrefixCache *pc) {
             int64_t ns[2], jobs[2];
             for (int d = 0; d < 2; d++) device_worker_busy(SH.device[d], &ns[d], &jobs[d]);
             TEST_ASSERT(jobs[0] > 0 && jobs[1] > 0, "pipeline: both device threads ran steps");
+            /* One request: a lone group runs both parts on gpu0's thread. */
+            int64_t j0 = jobs[0];
+            g_pipe_n = 1;
+            run_app();
+            g_pipe_n = N_PIPE;
+            device_worker_busy(SH.device[0], &ns[0], &jobs[0]);
+            TEST_ASSERT(jobs[0] == j0, "pipeline, one request: no stage hops to cpu0's thread");
+            TEST_ASSERT(strcmp(g_pipe_text[1][0], g_pipe_text[0][0]) == 0, "pipeline, one request: same text");
         }
         for (int d = 0; d < 2; d++) device_worker_stop_join(SH.device[d]);
         engine_shared_fini(&SH);

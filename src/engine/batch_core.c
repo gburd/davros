@@ -238,7 +238,8 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
      * group mid-step waits for the next. */
     int g = slot_group(bc, idx);
     if (g < 0)
-        g = bc->n_groups > 1 && atomic_load(&bc->grp[1].n_jobs) < atomic_load(&bc->grp[0].n_jobs) ? 1 : 0;
+        g = bc->n_groups > 1 && atomic_load(&bc->n_active) + 1 >= bc->opt.pipe_min_jobs &&
+            atomic_load(&bc->grp[1].n_jobs) < atomic_load(&bc->grp[0].n_jobs) ? 1 : 0;
     atomic_fetch_add(&bc->grp[g].n_jobs, 1);
     atomic_fetch_add(&bc->grp[g].started, 1);
     atomic_store(&job->group, g);
@@ -495,6 +496,19 @@ static int stage_begin(BatchCore *bc, int gi, int *fd) {
     return 1;
 }
 
+/* The pipeline's lone group (its partner has no jobs, so no step of the
+ * partner is anywhere) runs every stage on the last part's device: one
+ * thread, no hand-off between stages. Only boundaries on that device add
+ * jobs to the partner, so the answer holds until this thread's run
+ * returns, and no other thread dispatches on the CPU's pool meanwhile. */
+static int lone_group(const BatchCore *bc, int gi) {
+    return bc->n_groups == 2 && bc->routes == 1 && atomic_load(&bc->grp[1 - gi].n_jobs) == 0;
+}
+
+static int stage_device(const BatchCore *bc, int gi, int p) {
+    return lone_group(bc, gi) ? part_device(bc, bc->grp[gi].p1 - 1) : part_device(bc, p);
+}
+
 /* 1 when part p has another group's step in flight. */
 static int part_held(const BatchCore *bc, int p, int gi) {
     int h = atomic_load(&bc->holder[p]);
@@ -623,7 +637,7 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
         }
         /* Step 3: begin the next stage if it is this device's and its part
          * is free. */
-        if (part_device(bc, gr->stage) != d || part_held(bc, gr->stage, gi)) return 0;
+        if (stage_device(bc, gi, gr->stage) != d || part_held(bc, gr->stage, gi)) return 0;
         int fd;
         if (!stage_begin(bc, gi, &fd)) continue;   /* failed: the boundary ends the rows */
         if (fd < 0) continue;                      /* finished on this thread: collect now */
@@ -641,7 +655,7 @@ int batch_core_next(const BatchCore *bc, int gi, int *collect) {
         *collect = 1;
         return part_device(bc, gr->stage - 1);
     }
-    if (gr->stage < gr->p1) return part_held(bc, gr->stage, gi) ? -1 : part_device(bc, gr->stage);
+    if (gr->stage < gr->p1) return part_held(bc, gr->stage, gi) ? -1 : stage_device(bc, gi, gr->stage);
     /* At the boundary: work if the group has jobs, or if jobs wait to start
      * and may land here (pipeline: group 0 admits them and the boundary
      * gives each to a group; data mode: any route, while its slots are not
