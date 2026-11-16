@@ -36,10 +36,11 @@ static void test_pick_split(void) {
 }
 
 static void test_pick_data(void) {
-    TEST_ASSERT(placement_pick_data(779, 800, 0.02), "the CPU adds 2.7%: data");
-    TEST_ASSERT(!placement_pick_data(779, 783, 0.02), "the CPU adds 0.5%: single");
-    TEST_ASSERT(!placement_pick_data(72, 43, 0.02), "both at once slower than the GPU alone: single");
-    TEST_ASSERT(!placement_pick_data(0, 43, 0.02), "no GPU measurement: single");
+    TEST_ASSERT(placement_pick_data(779, 870, PLACEMENT_DATA_MARGIN), "the CPU adds 11.7%: data");
+    TEST_ASSERT(!placement_pick_data(779, 849, PLACEMENT_DATA_MARGIN), "the CPU adds 9%: single");
+    TEST_ASSERT(!placement_pick_data(779, 800, PLACEMENT_DATA_MARGIN), "the CPU adds 2.7%: single");
+    TEST_ASSERT(!placement_pick_data(72, 43, PLACEMENT_DATA_MARGIN), "both at once slower than the GPU alone: single");
+    TEST_ASSERT(!placement_pick_data(0, 43, PLACEMENT_DATA_MARGIN), "no GPU measurement: single");
 }
 
 static void test_mix(void) {
@@ -50,16 +51,16 @@ static void test_mix(void) {
     int m = 0;
     double mix = placement_mix_tps(16, gpu, cpu, &m), alone = 16 / (gpu.fixed + 16 * gpu.per_layer);
     TEST_ASSERT_EQ(m, 1, "RTX: the best mix puts one request on the CPU");
-    TEST_ASSERT(!placement_pick_data(alone, mix, 0.02), "RTX: the CPU adds under 2%: single");
+    TEST_ASSERT(!placement_pick_data(alone, mix, PLACEMENT_DATA_MARGIN), "RTX: the CPU adds under 2%: single");
     /* A slow GPU (Iris Xe probe: 51 ms at 1 row, 113 ms at 16) and the same
      * CPU: the CPU adds when it does not slow the GPU... */
     PlacementCost xe = placement_cost_fit(1, 0.0511, 16, 0.1135), cpu2 = placement_cost_fit(1, 0.0483, 16, 0.4335);
     double xe_alone = 16 / (xe.fixed + 16 * xe.per_layer);
-    TEST_ASSERT(placement_pick_data(xe_alone, placement_mix_tps(16, xe, cpu2, &m), 0.02),
+    TEST_ASSERT(placement_pick_data(xe_alone, placement_mix_tps(16, xe, cpu2, &m), PLACEMENT_DATA_MARGIN),
                 "Xe, devices independent: data");
     /* ...and not when running both makes the GPU 40% slower (same die). */
     PlacementCost xe_slow = { xe.per_layer * 1.4, xe.fixed * 1.4 };
-    TEST_ASSERT(!placement_pick_data(xe_alone, placement_mix_tps(16, xe_slow, cpu2, &m), 0.02),
+    TEST_ASSERT(!placement_pick_data(xe_alone, placement_mix_tps(16, xe_slow, cpu2, &m), PLACEMENT_DATA_MARGIN),
                 "Xe slowed 40% by the CPU's load: single");
 }
 

@@ -38,8 +38,11 @@ int placement_pick_split(int n, int g_min, int g_max, PlacementCost cpu, Placeme
                          double *step);
 
 /* 1 when serving on both devices at once (tokens per second both_tps, the
- * two together) beats the GPU alone (gpu_tps) by more than margin (0.02:
- * 2%), else 0. */
+ * two together) beats the GPU alone (gpu_tps) by more than margin, else 0.
+ * auto uses PLACEMENT_DATA_MARGIN: data mode costs a second copy of the
+ * model in RAM and a CPU busy beside the GPU, and the probe's estimate
+ * is a model, so a small predicted gain is not taken. */
+#define PLACEMENT_DATA_MARGIN 0.10
 int placement_pick_data(double gpu_tps, double both_tps, double margin);
 
 /* A split's step at `rows` rows: the pipeline's two groups of rows / 2

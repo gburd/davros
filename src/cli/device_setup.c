@@ -244,7 +244,7 @@ static void probe_concurrent(ApiContext *ctx, const Config *cfg, int rows, doubl
 }
 
 /* auto, a model that fits on the GPU, with data mode's two parts made:
- * keeps data when the CPU's own requests beside the GPU's add more than 2%
+ * keeps data when the CPU's own requests beside the GPU's add more than 10%
  * at --parallel requests, measured with both devices running at once;
  * else frees the CPU part (single). Logs the numbers and the choice. */
 /* Data mode's drag (ctx->probe_drag): each part's step with the other
@@ -272,7 +272,7 @@ static void plan_data_or_single(ApiContext *ctx, const Config *cfg, int slots, i
     int n_cpu = 0;
     double alone = (double)slots / (gpu.fixed + gpu.per_layer * slots);
     double mix = placement_mix_tps(slots, gpu_b, cpu_b, &n_cpu);
-    int data = slots > 1 && placement_pick_data(alone, mix, 0.02);
+    int data = slots > 1 && placement_pick_data(alone, mix, PLACEMENT_DATA_MARGIN);
     printf("[placement] auto: at %d requests the GPU alone gives %.0f tok/s, %d on the CPU and %d on the "
            "GPU %.0f: %s\n", slots, alone, n_cpu, slots - n_cpu, mix,
            data ? "data (each device serves its own requests)" : "single (the GPU alone)");
