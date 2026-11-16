@@ -325,6 +325,19 @@ static void test_strategy_options(void) {
   TEST_ASSERT_EQ(select_kv_strategy(&cfg, ram, NULL).max_seq_len, 3000, "process-wide options apply");
   kv_strategy_set_options(NULL);
   TEST_ASSERT_EQ(select_kv_strategy(&cfg, ram, NULL).max_seq_len, 1024, "NULL restores automatic");
+
+  /* Qwen3's QK-norm cache stays F32 under --kv-type i8, so its budget is
+   * the F32 one: pricing it at i8 rows let --parallel slots overcommit. */
+  KVStrategyOptions i8 = {0, 0.0f, 1, NULL};
+  MoEConfig qk;
+  memset(&qk, 0, sizeof(qk));
+  qk.has_qk_norm = 1;
+  kv_strategy_set_options(NULL);
+  tn_i64 f32_tok = kv_strategy_budget_tokens(&cfg, NULL, ram);
+  kv_strategy_set_options(&i8);
+  TEST_ASSERT(kv_strategy_budget_tokens(&cfg, NULL, ram) > f32_tok, "i8 rows hold more positions");
+  TEST_ASSERT_EQ(kv_strategy_budget_tokens(&cfg, &qk, ram), f32_tok, "QK-norm KV is priced at F32");
+  kv_strategy_set_options(NULL);
 }
 
 static void test_strategy_full_f32(void) {

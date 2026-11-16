@@ -38,6 +38,7 @@
 - `transformer_forward_multi_supported()` accepts `has_qk_norm`; the CPU backend's parts
   (which run without a MoEConfig) still refuse it and MoE. `tests/e2e_parallel.sh` takes
   `E2E_PARALLEL_N`.
+
 ### 2026-11-16 — Placement review fixes (wip/placement)
 - F1: `batch_core_reset` frees every part's holder; a restart with the pipeline busy no longer
   wedges the server. `test_engine` reset case; `e2e_engine_restart.sh` `E2E_MODE=pipeline`.
@@ -88,6 +89,7 @@
   with every tensor used, a hand-made router picks the expected experts with renormalized
   weights, 3 tokens match a scalar reference, and the refusals hold. With the
   renormalization dropped, 4 checks fail.
+
 ### 2026-11-16 — Device context sized by the backend's KV element size
 - `backend.h`: `DvBackendOps.kv_bytes_per_pos(d, cfg, l0, l1)`, the KV bytes per position per
   slot that `part_create` will allocate for layers [l0, l1); `DV_BACKEND_ABI` 3. Vulkan:
@@ -167,6 +169,7 @@
   the prompt text after prefill; with logprobs it sends a record per prompt row from the row
   before's logits, which `gen_session_needs_logits` asks for, so such jobs run exclusive with
   the prefix cache off and `prefill_chunked` keeps every row's logits (32-row chunks).
+
 ### 2026-11-16 — Data-mode admission pays the CPU's drag; auto's data margin 10%; measured placement
 - `placement_pick_route` (engine/placement.c): an idle route pays the drag it would put on the
   busy one (measured live, the busy route's step scale with the other busy over idle), then needs
@@ -1048,6 +1051,7 @@
   reads (`eval_ref`). Corpus output byte-identical before/after (75 templates, 4 messages and
   64×64 KiB messages).
 - Tests: four new cases in `tests/test_chat_template.c`.
+
 ### 2026-11-10 — Chunked prefill in generate_ex
 - `transformer/generate.c`: `prefill_chunked` feeds prompt rows 128 at a time to
   `transformer_forward_multi_ex` (logits only for the last prompt row) when the model supports
@@ -1129,6 +1133,7 @@
 - Tests: `tests/test_engine_restart.c` (kill, contained fault, request-proc fault, intensity,
   hang), `tests/e2e_engine_restart.sh` (in CI), `test_davros_config` env booleans,
   `test_openapi` `/ready`.
+
 ### 2026-11-10 — GGUF reader: refuse crafted files; pass load errors through
 - `core/gguf_reader.c`: refuses arrays of arrays, tensor sizes that overflow `size_t`
   (`tn_size_mul_overflow`), `n_dims > 4`, GGUF v1, and tensor data not aligned for its type
@@ -1163,6 +1168,7 @@
   aarch64 cross build (gcc 16.2, `-march=armv8.2-a+dotprod`, libxtc with `--host`) builds without
   warnings; golden prompt under `qemu-aarch64 -cpu max` prints "Paris". s390x cross build
   (gcc 15.3) exits 1 with "davros does not support big-endian hosts yet".
+
 ### 2026-11-10 — Loader review fixes (branch s1-loader)
 - Buffer bounds exported: `QWEN3MOE_MAX_*` (`include/transformer/qwen3moe_attention.h`),
   `Q35_MAX_*` (`include/transformer/qwen35_attention.h`), `MOE_MAX_EXPERTS`
@@ -1201,6 +1207,7 @@
   A/B on werk, SmolLM2-135M Q8_0, `taskset -c 16-23 --threads 8 --max-tokens 128 --ignore-eos`,
   8 interleaved rounds each vs master 3bd65cd: 140.0 ± 2.5 -> 272.3 ± 6.5 tok/s; max RSS
   696 -> 308 MiB. Greedy text identical for ~45 tokens, then diverges (Q8_0 activations).
+
 ### 2026-11-10 — Tokenizer review fixes: malformed UTF-8, early overflow, `<unk>`
 - `tokenizer_encode.c`: BPE pre-tokens are decoded and re-encoded (U+FFFD per malformed byte)
   before the byte map (`put_pretoken`); `encode_fragment` refuses a fragment that cannot fit

@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — Qwen3 slots' KV budget priced at --kv-type, but their cache is F32
+- With `--kv-type i8 --parallel N`, the batch core's KV budget (`kv_strategy_budget_tokens`)
+  priced each position at the i8 row size, but Qwen3's QK-norm cache (`qwen3moe_key_cache`)
+  is F32 whatever `--kv-type` says. The budget admitted about 3.5x more positions than the RAM
+  fraction allows. It did not matter while Qwen3 served one request at a time (one state); it
+  does once `--parallel` allocates N of them. Found by review of wip/batch-arch.
+- Fix: `kv_bytes_per_token` prices `has_qk_norm` models at F32. `test_kv_cache`
+  `test_strategy_options` checks it (fails without the fix).
+- Prevention: a budget is computed from the storage the cache actually uses; when a model
+  family keeps its own cache, its budget must follow that cache, not the generic option.
+
 ### 2026-11-16 — Qwen3 decode ran its attention heads on one thread
 - `qwen3moe_attention_forward()` (dense Qwen3 and qwen3moe, one token) looped over the heads on
   the calling thread while the generic path spread them over the pool past
@@ -18,6 +29,7 @@
 - Prevention: an architecture's own attention copy gets the generic path's threading and
   allocation rules when it is added; compare a new arch's c1 decode with llama.cpp's on the same
   host before calling it supported.
+
 ### 2026-11-16 — A failed placement probe looked like a 1 tok/s device
 - wip/placement: `probe_parts` turned a failed probe step (0 s) into 1 s, so the device looked
   like 1 token per second and the log said "0.00 ms (0 tok/s)" with no warning; with
@@ -449,6 +461,7 @@
   directories (`git ls-files --others --ignored --exclude-standard src include tests tools`)
   and build a clean worktree of HEAD. Added to the commit checklist in
   `docs/ai/engineering-rules.md`.
+
 ### 2026-11-10 — The Jinja subset dropped text silently and ignored whitespace control
 - 20 of llama.cpp's 75 reference templates returned NULL (the parser stalled on `{`, `[`, `**`,
   `//`, `{% set x %}` and more, and the exception was swallowed) and many more rendered text
@@ -485,6 +498,7 @@
 - Prevention: a depth bound has to cover every way the tree can grow, not only the recursive
   descent; bound the tree, not the parser. Any interpreter fed from a request gets a step and a
   memory budget, sized from measurements of real inputs.
+
 ### 2026-11-10 — An admission in a killed engine's mailbox was lost (found by DST)
 - Requests handed their job to the engine with an `ENGINE_ADMIT` message. When the engine was
   killed with that message still in its mailbox, the message died with the proc; the
@@ -547,6 +561,7 @@
   env overlay accepted only `true`/`false` for booleans and warned "ignored". The update
   checker's own opt-out still worked (it reads the variable directly), so only the warning
   showed. Fix: env booleans accept 1/0, yes/no, on/off.
+
 ### 2026-11-10 — GGUF reader trusted crafted files; load errors collapsed to "Invalid arguments"
 - Found by review of the portability branch (GGUF files are downloaded, so the reader is a trust
   boundary).
@@ -617,6 +632,7 @@
 - Prevention: on-disk formats are read with explicit little-endian helpers, never a host-order
   `memcpy`; a format key that changes layout (alignment) is read, not assumed; every read from a
   mapped file is preceded by a bounds check against the mapping end.
+
 ### 2026-11-10 — Crafted GGUF shapes overflowed fixed attention, MoE and MLA buffers
 - `qwen3moe_attention_forward()` and `qwen35_attention.c` work in static buffers
   (`QWEN3MOE_MAX_*`, `Q35_MAX_*`); `moe_router.c`/`moe_ffn.c` keep per-expert scores in
@@ -725,6 +741,7 @@
   128-only, refuses 64-layout tensors. Test: `tests/test_gguf_q2_0_layout.c`.
 - Prevention: a type id that more than one layout shares gets its layout detected and checked,
   never assumed.
+
 ### 2026-11-10 — Tokenizer review: malformed UTF-8, late overflow, `<unk>` not special
 - Malformed UTF-8 (byte-level BPE, Gemma 4): the raw bytes of a pre-token went through the GPT-2
   byte map. llama.cpp decodes each pre-token to code points first, so a malformed byte becomes
@@ -3318,6 +3335,7 @@ Installing llama.cpp and bitnet.cpp for head-to-head runs exposed nine pre-exist
 
 ## Entry template (copy this)
 ```
+
 ### YYYY-MM-DD — <short title>
 - Summary: <what went wrong>
 - Root cause: <why>

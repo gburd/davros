@@ -125,11 +125,12 @@ const char *kv_strategy_offload_dir(void) { return g_kv_opts.offload_dir; }
 
 /* Bytes one position costs across all layers and KV heads (K + V).
  * Per head_dim row: F32 = 4/element; quantized (--kv-type i8|i4) = data
- * bytes + F32 scales (kvq_row_layout; i4 falls back to i8). */
+ * bytes + F32 scales (kvq_row_layout; i4 falls back to i8). Qwen3's
+ * QK-norm cache (qwen3moe_key_cache) is F32 whatever --kv-type says. */
 static tn_i64 kv_bytes_per_token(const Config *cfg, const MoEConfig *mc, int kv_type) {
   int head_dim = (mc && mc->attn_head_dim > 0) ? mc->attn_head_dim : config_head_dim(cfg);
   tn_i64 row_bytes = (tn_i64)head_dim * (tn_i64)sizeof(float);
-  if (kv_type != KV_TYPE_F32) {
+  if (kv_type != KV_TYPE_F32 && !(mc && mc->has_qk_norm)) {
     int rb = 0, rs = 0;
     if (kvq_row_layout((KVCacheType)kv_type, head_dim, &rb, &rs) != 0)
       kvq_row_layout(KV_TYPE_I8, head_dim, &rb, &rs);

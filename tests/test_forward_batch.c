@@ -669,6 +669,9 @@ static void test_qwen3moe_multi_matches_sequential(void) {
     for (int k = 0; k < 4; k++)
         for (int i = 0; i < Q3_VOCAB; i++)
             if (fabsf(want[k][i] - got[k][i]) > TOL) ok = 0;
+    /* A tolerance, not bits: the fixture's ternary projections take the
+     * batched kernel here and the single-token one in the reference, whose
+     * sums round differently. e2e_parallel checks the text on a real model. */
     TEST_ASSERT(ok, "each QK-norm row equals its own sequence's sequential forward");
     float w2[Q3_VOCAB], g2[Q3_VOCAB];
     memcpy(w2, transformer_forward(1, 4, &cfg, &w, &ref[0], &mc, NULL), sizeof(w2));
