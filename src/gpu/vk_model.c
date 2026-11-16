@@ -235,6 +235,14 @@ void vk_model_free(VkModel *m) {
 
 #define FAIL(msg) do { if (err && err_cap) snprintf(err, err_cap, "%s", msg); vk_model_free(m); return NULL; } while (0)
 
+/* The KV cache's element size: F16 (2026-11-15), since attention at 16
+ * rows reads all of it every step and F32 doubles those bytes;
+ * DAVROS_VK_KV=f32 keeps F32 (the CPU's precision). */
+static size_t kv_elem_bytes(void) {
+    const char *kt = getenv("DAVROS_VK_KV");
+    return kt && strcmp(kt, "f32") == 0 ? 4 : 2;
+}
+
 VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
                          int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
     return vk_model_create_range(vk, cfg, w, 0, cfg ? cfg->n_layers : 0, n_slots, max_seq, max_rows,
@@ -320,13 +328,7 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     }
     m->p_rms    = vk_pipe_new(vk, VKS_RMSNORM, VKS_RMSNORM_LEN, 36, local, 1);
     m->p_rope   = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, 56, local, 1);
-    /* The KV cache is F16 (2026-11-15): attention at 16 rows reads all of
-     * it every step, and F32 doubles those bytes. DAVROS_VK_KV=f32 keeps
-     * F32 (the CPU's precision). */
-    {
-        const char *kt = getenv("DAVROS_VK_KV");
-        m->kv16 = !(kt && strcmp(kt, "f32") == 0);
-    }
+    m->kv16 = kv_elem_bytes() == 2;
     const uint32_t kv_spec[3] = { LOCAL, (uint32_t)m->kv16, (uint32_t)m->hd };
     m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, 72, kv_spec, 2);
     m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), kv_spec, 3);
@@ -395,7 +397,7 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     g_host->rope_freqs(fr, m->hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
     m->freq = upload(m, fr, (size_t)(m->hd / 2) * 4);
     free(fr);
-    size_t kv = (size_t)n_slots * (size_t)m->n_layers * (size_t)m->nk * (size_t)max_seq * (size_t)m->hd * (m->kv16 ? 2 : 4);
+    size_t kv = (size_t)n_slots * (size_t)m->n_layers * (size_t)m->nk * (size_t)max_seq * (size_t)m->hd * kv_elem_bytes();
     m->kc = scratch(m, kv);
     m->vc = scratch(m, kv);
     size_t R = (size_t)max_rows;
@@ -430,6 +432,11 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
 }
 
 size_t vk_model_device_bytes(const VkModel *m) { return m ? m->device_bytes : 0; }
+
+size_t vk_model_kv_bytes_per_pos(const Config *cfg, int l0, int l1) {
+    if (!cfg || l0 < 0 || l1 <= l0) return 0;
+    return (size_t)2 * (size_t)(l1 - l0) * (size_t)config_kv_dim(cfg) * kv_elem_bytes();
+}
 VkCtx *vk_model_ctx(const VkModel *m) { return m ? m->vk : NULL; }
 
 int vk_model_set_attention(VkModel *m, int kind) {

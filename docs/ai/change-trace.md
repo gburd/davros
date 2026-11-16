@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-15. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — Device context sized by the backend's KV element size
+- `backend.h`: `DvBackendOps.kv_bytes_per_pos(d, cfg, l0, l1)`, the KV bytes per position per
+  slot that `part_create` will allocate for layers [l0, l1); `DV_BACKEND_ABI` 3. Vulkan:
+  `vk_model_kv_bytes_per_pos` (F16 by default, F32 with `DAVROS_VK_KV=f32`, one
+  `kv_elem_bytes()` shared with `vk_model_create_range`); CPU: `kv_strategy_bytes_per_token`
+  at `--kv-type` for the range's layers.
+- `cli/device_setup.c` `fit_context` takes that per-position size instead of assuming 4-byte
+  elements. SmolLM2-1.7B Q8_0 on the 8 GB RTX, `--parallel 8 --ctx-size 2048`: 2048 kept (F16),
+  1024 with F32.
+- `test_backend_split`: for the CPU and the GPU (F16 and F32), doubling a part's positions grows
+  `part_memory` by exactly 2 slots x positions x `kv_bytes_per_pos`.
+
 ### 2026-11-16 — Batched GPU decode (ROADMAP 5.2): matvec_q8 and F16 KV
 - `matvec_q8.comp` rewritten: a subgroup owns WR weight rows and splits k by lane, each lane
   holds WR x NC partials, the workgroup stages 32 activation blocks per row in shared memory,

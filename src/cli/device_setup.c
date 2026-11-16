@@ -34,15 +34,14 @@ static size_t file_bytes(const char *path) {
     return bytes;
 }
 
-/* Halves the context until the accelerator part's F32 KV (2 x layers x
- * kv_dim x 4 bytes per position per slot) and its share of the weights fit
- * in 85% of device memory. shortcut: the weights are estimated by the
- * model file's size times the part's share of the layers (the GPU keeps
+/* Halves the context until the accelerator part's KV (per_pos bytes per
+ * position per slot, as the backend reports it) and its share of the
+ * weights fit in 85% of device memory. shortcut: the weights are estimated
+ * by the model file's size times the part's share of the layers (the GPU keeps
  * Q8_0/F16 as stored), plus the whole classifier when the part does not
  * hold every layer; a part whose weights alone exceed the device fails in
  * part_create with a clear error. */
-static int fit_context(size_t dev, size_t weights, int layers, int kv_dim, int slots, int ctx_len) {
-    size_t per_pos = (size_t)2 * (size_t)layers * (size_t)kv_dim * 4;
+static int fit_context(size_t dev, size_t weights, size_t per_pos, int slots, int ctx_len) {
     size_t room = dev * 85 / 100 > weights ? dev * 85 / 100 - weights : 0;
     while (ctx_len > 256 && (size_t)slots * (size_t)ctx_len * per_pos > room) ctx_len /= 2;
     return ctx_len;
@@ -177,7 +176,8 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
          * Q8_0 at about half that), which the layer share covers only when
          * gl is close to n_layers: a 150k vocabulary is 15% of a 1.5B file. */
         if (gl < n_layers) weights += (size_t)cfg->vocab_size * (size_t)cfg->dim * 2;
-        ctx_len = fit_context(dev, weights, gl, config_kv_dim(cfg), o->slots, max_seq);
+        size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, n_layers - gl, n_layers);
+        ctx_len = fit_context(dev, weights, per_pos, o->slots, max_seq);
         if (ctx_len < max_seq)
             printf("[GPU] context per request %d tokens (device memory %.1f GB for %d request%s)\n",
                    ctx_len, (double)dev / 1e9, o->slots, o->slots == 1 ? "" : "s");

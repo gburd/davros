@@ -81,6 +81,9 @@ float *vk_model_forward_end_view(VkModel *m);
 
 /* Bytes of device memory the model holds (weights + KV + scratch). */
 size_t vk_model_device_bytes(const VkModel *m);
+/* Bytes the KV cache of layers [l0, l1) takes per position per slot, at the
+ * element size vk_model_create_range picks (DAVROS_VK_KV). */
+size_t vk_model_kv_bytes_per_pos(const Config *cfg, int l0, int l1);
 /* The context the model runs on (for vk_busy and the device name). */
 VkCtx *vk_model_ctx(const VkModel *m);
 

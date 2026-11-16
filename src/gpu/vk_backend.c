@@ -50,6 +50,11 @@ static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerW
 static void vb_part_free(DvPart *p) { vk_model_free(model(p)); }
 static size_t vb_part_memory(const DvPart *p) { return vk_model_device_bytes(model(p)); }
 
+static size_t vb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, int l0, int l1) {
+    (void)d;
+    return vk_model_kv_bytes_per_pos(cfg, l0, l1);
+}
+
 static int vb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     *fence_fd = -1;
     if (!s) return -1;
@@ -75,7 +80,7 @@ static const Hist *vb_step_gaps(const DvDevice *d) { return vk_step_gaps(ctx(d))
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "vulkan",
     vb_list, vb_open, vb_close, vb_device_name, vb_device_memory,
-    vb_supported, vb_part_create, vb_part_free, vb_part_memory,
+    vb_supported, vb_part_create, vb_part_free, vb_part_memory, vb_kv_bytes_per_pos,
     vb_begin, vb_end, vb_set_attention, vb_attention, vb_busy, vb_step_gaps,
 };
 

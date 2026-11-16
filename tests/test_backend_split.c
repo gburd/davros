@@ -16,7 +16,10 @@
  *      bounds (relative L2 1e-3, 1e-2 with cooperative matrices) and the
  *      same greedy 32 tokens; the GPU part's device counts a busy step for
  *      each of the split's steps. DAVROS_VK_DEVICE=n picks the device.
- *   3. DAVROS_SPLIT_BENCH=1: decode tok/s at 1 and 16 rows for the whole
+ *   3. Each backend's kv_bytes_per_pos (the CLI's context sizing) matches
+ *      the KV its part_create allocates: the CPU at --kv-type, the GPU with
+ *      F16 and with F32 (DAVROS_VK_KV=f32) elements.
+ *   4. DAVROS_SPLIT_BENCH=1: decode tok/s at 1 and 16 rows for the whole
  *      model on the CPU, on the GPU, and split (printed, not checked);
  *      DAVROS_SPLIT_THREADS sets the CPU pool (default 4).
  *
@@ -62,13 +65,17 @@ static void placement_free(Placement *pl) {
     pl->n = 0;
 }
 
+/* The device index to open on ops: DAVROS_VK_DEVICE for the GPU. */
+static int dev_index(const DvBackendOps *ops) {
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    return ops == dv_backend_cpu() || !dv ? -1 : atoi(dv);
+}
+
 /* Adds layers [l0, l1) on ops' device with `slots` KV regions. Returns 0,
  * or -1 (reason printed). */
 static int place_n(Placement *pl, const DvBackendOps *ops, int l0, int l1, int slots) {
     char err[256] = "";
-    const char *dv = getenv("DAVROS_VK_DEVICE");
-    int index = ops == dv_backend_cpu() || !dv ? -1 : atoi(dv);
-    DvDevice *d = ops->open(index, err, sizeof(err));
+    DvDevice *d = ops->open(dev_index(ops), err, sizeof(err));
     if (!d) { printf("  (%s: %s)\n", ops->name, err); return -1; }
     const char *why = ops->supported(d, &M.config, &M.weights, &M.moe_config);
     DvPartSpec spec = { l0, l1, slots, SEQ, ROWS };
@@ -230,6 +237,29 @@ static void test_gpu_split(const DvBackendOps *vk, int k) {
     placement_free(&split);
 }
 
+/* kv_bytes_per_pos is what the CLI sizes the context by: it must match
+ * what part_create allocates. Layers [l0, l1) are placed with SEQ and then
+ * 2 x SEQ positions for 2 slots; the part's memory must grow by exactly
+ * 2 x SEQ x kv_bytes_per_pos. */
+static void test_kv_bytes(const DvBackendOps *ops, int l0, int l1, const char *what) {
+    char err[256] = "";
+    DvDevice *d = ops->open(dev_index(ops), err, sizeof(err));
+    if (!d) { printf("  (%s: %s) KV size check skipped\n", ops->name, err); return; }
+    size_t mem[2] = { 0, 0 };
+    for (int i = 0; i < 2; i++) {
+        DvPartSpec spec = { l0, l1, 2, SEQ << i, ROWS };
+        DvPart *p = ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
+        if (p) mem[i] = ops->part_memory(p);
+        ops->part_free(p);
+    }
+    size_t per = ops->kv_bytes_per_pos(d, &M.config, l0, l1);
+    printf("  %s %s, layers %d-%d: %zu KV bytes per position, part %zu -> %zu bytes\n", ops->name, what,
+           l0, l1 - 1, per, mem[0], mem[1]);
+    TEST_ASSERT(per > 0 && mem[0] > 0 && mem[1] - mem[0] == (size_t)2 * SEQ * per,
+                "kv_bytes_per_pos matches the KV the part allocates");
+    ops->close(d);
+}
+
 static double now_s(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -310,6 +340,7 @@ int main(void) {
         printf("  (model not batchable) skipped\n");
     } else {
         test_cpu_split(k);
+        test_kv_bytes(dv_backend_cpu(), 0, k, "--kv-type");
         char err[512] = "";
         const DvBackendOps *vk = dv_backend_load("vulkan", err, sizeof(err));
         if (!vk) printf("  (%s) GPU split skipped\n", err);
@@ -317,6 +348,15 @@ int main(void) {
             tn_q8_0_f32_activations = 1;
             test_gpu_split(vk, k);
             tn_q8_0_f32_activations = 0;
+            /* F16 KV (the default) and DAVROS_VK_KV=f32. */
+            char kv_env[16] = "";
+            if (getenv("DAVROS_VK_KV")) snprintf(kv_env, sizeof(kv_env), "%s", getenv("DAVROS_VK_KV"));
+            unsetenv("DAVROS_VK_KV");
+            test_kv_bytes(vk, k, M.config.n_layers, "F16 KV");
+            setenv("DAVROS_VK_KV", "f32", 1);
+            test_kv_bytes(vk, k, M.config.n_layers, "F32 KV");
+            if (kv_env[0]) setenv("DAVROS_VK_KV", kv_env, 1);
+            else unsetenv("DAVROS_VK_KV");
         }
         if (getenv("DAVROS_SPLIT_BENCH")) {
             if (idot_set) setenv("DAVROS_VK_IDOT", idot_saved, 1);

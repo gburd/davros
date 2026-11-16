@@ -45,7 +45,7 @@
  * layout or meaning; a module built for another ABI is refused. The model
  * structs the ops read (Config, TransformerWeights, MoEConfig, Hist) change
  * far more often than anyone would bump this: DvBuild covers them. */
-#define DV_BACKEND_ABI 2
+#define DV_BACKEND_ABI 3
 #define DV_BACKEND_ENTRY_SYMBOL "davros_backend_entry"
 
 /* The build a binary or module comes from: the davros version string
@@ -140,6 +140,10 @@ typedef struct {
                                const DvPartSpec *spec, char *err, size_t err_cap);
     void        (*part_free)(DvPart *p);
     size_t      (*part_memory)(const DvPart *p);       /* device bytes it holds */
+    /* Device bytes the KV cache of layers [l0, l1) takes per position per
+     * slot, at the element size part_create will use: what a caller sizes
+     * the context by before it creates the part. */
+    size_t      (*kv_bytes_per_pos)(const DvDevice *d, const Config *cfg, int l0, int l1);
 
     /* Starts one step. Returns 0 with *fence_fd a pollable fd that becomes
      * readable when the step is done (the caller closes it), or -1 in

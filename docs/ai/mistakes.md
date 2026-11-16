@@ -43,6 +43,18 @@
 - Prevention: a field the parser accepts is either honoured or refused; test response shapes
   with the client library users run, not only with our own JSON checks.
 
+### 2026-11-16 — The device context was sized for F32 KV after the cache became F16
+- wip/gpu-batch made the Vulkan KV cache F16 by default inside `vk_model.c`, while the CLI's
+  context fit (`main.c`, later `cli/device_setup.c`) still computed 4 bytes per element. With
+  `--parallel 8 --ctx-size 2048` on an 8 GB GPU the context was cut to 1024 though the F16 cache
+  fits at 2048, and the changelog's "8 requests fit" held for the benchmark only. Found by
+  review.
+- Fix: the backend reports the size (`kv_bytes_per_pos`, from the same function that picks the
+  element size at part creation); `test_backend_split` checks it against the part's allocation.
+- Prevention: a sizing decision lives in one function that both the allocator and every caller
+  that budgets for it read; a default changed in one module means grepping for the consumers of
+  the old size.
+
 ### 2026-11-16 — A module ABI number that did not cover the structs the module reads
 - `DV_BACKEND_ABI` guarded `DvHost` and `DvBackendOps`, but the Vulkan module dereferences
   `Config`, `TransformerWeights` and `MoEConfig` directly (`w->wq_type[l]`, `w->wcls_raw`,

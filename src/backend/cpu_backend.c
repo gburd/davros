@@ -136,6 +136,14 @@ oom:
 
 static size_t cpu_part_memory(const DvPart *p) { return p ? p->bytes : 0; }
 
+/* As cpu_part_create counts the slots' KV: at --kv-type. */
+static size_t cpu_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, int l0, int l1) {
+    (void)d;
+    Config c = *cfg;
+    c.n_layers = l1 - l0;
+    return (size_t)kv_strategy_bytes_per_token(&c, NULL);
+}
+
 static int cpu_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     *fence_fd = -1;
     p->out = NULL;
@@ -182,7 +190,7 @@ static const Hist *cpu_step_gaps(const DvDevice *d) { (void)d; return NULL; }
 static const DvBackendOps g_cpu_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "cpu",
     cpu_list, cpu_open, cpu_close, cpu_device_name, cpu_device_memory,
-    cpu_supported, cpu_part_create, cpu_part_free, cpu_part_memory,
+    cpu_supported, cpu_part_create, cpu_part_free, cpu_part_memory, cpu_kv_bytes_per_pos,
     cpu_begin, cpu_end, cpu_set_attention, cpu_attention, cpu_busy, cpu_step_gaps,
 };
 
