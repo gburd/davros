@@ -5,9 +5,11 @@
 // of k). Values: teams of hd/4 threads, each thread one vec4 of output dims,
 // split the tile's positions; the teams' sums meet in shared memory at the
 // end. GQA: head h reads kv head h / (nq / nk). hd % 4 == 0, hd <= 256.
-// out [rows x nq*hd]. The head width is a specialization constant (HD ==
-// p.hd), so the per-position loops unroll and a thread's K loads are all
-// in flight at once; the cache holds F16 or F32 elements (KV16).
+// out [rows x nq*hd]. K is stored [hd / 4][pos][4] per head (kv_store.comp),
+// so the threads of the score loop read consecutive positions. The head
+// width is a specialization constant (HD == p.hd), so the per-position
+// loop unrolls and a thread's K loads are all in flight at once; the
+// cache holds F16 or F32 elements (KV16).
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const bool KV16 = false;
@@ -44,8 +46,7 @@ void main() {
         uint nt = min(TILE, n_ctx - t0);
         for (uint t = lid; t < nt; t += LOCAL) {
             float s = 0.0;
-            uint ko = (t0 + t) * h4;
-            [[unroll]] for (uint d = 0; d < h4; d++) s += dot(qv[d], kv_load4(kb, ko + d, KV16));
+            [[unroll]] for (uint d = 0; d < h4; d++) s += dot(qv[d], kv_load4(kb, d * p.max_seq + t0 + t, KV16));
             sc[t] = s * p.scale;
         }
         barrier();

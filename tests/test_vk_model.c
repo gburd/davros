@@ -81,17 +81,11 @@ static double rel_l2(const float *a, const float *b, int n) {
 #define KV16_MAX_DIFF 0.1
 
 /* Part 8: the default F16 KV cache with f32 activations against the CPU
- * (f32 KV). The 8 prompt tokens, then 32 greedy tokens, one row per step:
- * same argmax at every step, same token ids, and every logit within
- * KV16_MAX_DIFF of the CPU's. */
-static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
-    char err[256] = "";
+ * (f32 KV), on attention kernel kind. The 8 prompt tokens, then 32 greedy
+ * tokens, one row per step: same argmax at every step, same token ids, and
+ * every logit within KV16_MAX_DIFF of the CPU's. */
+static void part8_run(VkModel *g, LoadedModel *M, ThreadPool *tp, const int *toks, int kind) {
     int V = M->config.vocab_size;
-    unsetenv("DAVROS_VK_KV");
-    VkModel *g = vk_model_create(vk, &M->config, &M->weights, 1, 64, 1, err, sizeof(err));
-    setenv("DAVROS_VK_KV", "f32", 1);
-    TEST_ASSERT(g != NULL, "upload the model (F16 KV)");
-    if (!g) return;
     float *gl = (float *)malloc((size_t)V * sizeof(float));
     double worst = 0;
     int same_top = 1, same_tok = 1, gt = 0;
@@ -106,12 +100,25 @@ static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
         gt = argmax(gl, V);
         if (gt != argmax(cl, V)) { same_top = 0; if (p >= 8) same_tok = 0; }
     }
-    printf("  F16 KV cache, 8 + 32 greedy steps: max |logit diff| %.3f (bound %.2f), argmax %s\n", worst,
-           KV16_MAX_DIFF, same_top ? "same at every step" : "differs");
+    printf("  F16 KV cache, %s attention, 8 + 32 greedy steps: max |logit diff| %.3f (bound %.2f), argmax %s\n",
+           kind == VK_ATTN_GQA ? "GQA-grouped" : "per-head", worst, KV16_MAX_DIFF,
+           same_top ? "same at every step" : "differs");
     TEST_ASSERT(same_top, "F16 KV: argmax matches the CPU at every step");
     TEST_ASSERT(same_tok, "F16 KV: 32 greedy tokens match the CPU");
     TEST_ASSERT(worst <= KV16_MAX_DIFF, "F16 KV: every logit within KV16_MAX_DIFF of the CPU");
     free(gl);
+}
+
+static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
+    char err[256] = "";
+    unsetenv("DAVROS_VK_KV");
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, 1, 64, 1, err, sizeof(err));
+    setenv("DAVROS_VK_KV", "f32", 1);
+    TEST_ASSERT(g != NULL, "upload the model (F16 KV)");
+    if (!g) return;
+    part8_run(g, M, tp, toks, VK_ATTN_HEAD);
+    if (vk_model_set_attention(g, VK_ATTN_GQA) == 0)   /* no kernel for groups above 8 */
+        part8_run(g, M, tp, toks, VK_ATTN_GQA);
     vk_model_free(g);
 }
 

@@ -70,9 +70,8 @@ void main() {
         uint nt = min(TILE, c_hi - t0);
         for (uint i = lid; i < nt * G; i += LOCAL) {
             uint t = i / G, g = i % G;
-            uint ko = (t0 + t) * h4;
             float s = 0.0;
-            for (uint d = 0; d < h4; d++) s += dot(qv[g][d], kv_load4(kb, ko + d, KV16));
+            for (uint d = 0; d < h4; d++) s += dot(qv[g][d], kv_load4(kb, d * p.max_seq + t0 + t, KV16));
             sc[g][t] = s;
         }
         barrier();
