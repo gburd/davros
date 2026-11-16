@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — Data mode's step model went to zero and below past the probe's rows
+- wip/placement: a route's step time was the line through the startup probe's 1-row and
+  16-row times, extrapolated to --parallel rows. floki's RTX once probed 53 ms at 1 row (clock
+  still low) against 12 ms at 16; the line then hits 0 near 20 rows and goes negative past it,
+  so with `--parallel 32` admission saw infinite or negative tokens per second (review F3).
+  `placement_cost_fit` already clamped its slope at 0; the route model did not use it.
+- Fix: `placement_route_step` (engine/placement.c) takes t1 as tn when tn < t1, so a step never
+  gets faster with more rows; `test_placement` checks 1..64 rows for that probe.
+- Prevention: every extrapolation from two measurements clamps the slope it assumes, in one
+  tested function the callers share.
+
 ### 2026-11-16 — Data mode's step-time scales were plain doubles shared by three threads
 - wip/placement: a route's `scale`, `scale_shared` and `scale_alone` were written by that route's
   device thread after each step and read by the other route's thread (admission) and the engine

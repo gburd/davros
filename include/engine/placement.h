@@ -69,6 +69,14 @@ int placement_pipe_min(const int *rows, const double *c, const double *g, int n,
  * busy. *cpu_rows gets the best m (may be NULL). */
 double placement_mix_tps(int slots, PlacementCost gpu, PlacementCost cpu, int *cpu_rows);
 
+/* Data mode's step model: the seconds of a step at n rows, linear through
+ * the startup probe's t1 at 1 row and tn at probe_rows rows, extrapolated
+ * past probe_rows (--parallel may exceed it); 0 for n <= 0. A step never
+ * gets faster with more rows: when tn < t1 (an RTX probed at 1 row before
+ * its clock rose measured 53 ms against 12 ms at 16 rows), t1 is taken as
+ * tn, so the line never reaches zero or below. */
+double placement_route_step(double t1, double tn, int probe_rows, int n);
+
 /* Data mode's admission (2026-11-16): the route a new request goes to.
  * Route r has n[r] requests, gives tps[r] tokens per second now and
  * next[r] with one more (next[r] < 0: no free slot); drag[r] >= 1 is how

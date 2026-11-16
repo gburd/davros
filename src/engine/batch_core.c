@@ -287,12 +287,9 @@ static void scale_set(atomic_llong *a, double v) {
 }
 
 /* Data mode: predicted step seconds of group g at n rows, from the
- * startup probe (linear between 1 and probe_rows rows) and the measured
- * scale. */
+ * startup probe (placement_route_step) and the measured scale. */
 static double route_step(const Group *gr, int n) {
-    if (n <= 0) return 0;
-    double t = gr->probe_rows > 1 ? gr->t1 + (gr->tn - gr->t1) * (n - 1) / (gr->probe_rows - 1) : gr->t1;
-    return t * scale_get(&gr->scale);
+    return placement_route_step(gr->t1, gr->tn, gr->probe_rows, n) * scale_get(&gr->scale);
 }
 
 /* DAVROS_ROUTE_TRACE=1: each admission's choice on stderr. Read once, at

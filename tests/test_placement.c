@@ -120,7 +120,25 @@ static void test_pick_route(void) {
     TEST_ASSERT_EQ(placement_pick_route(2, b, bt, none, drag, 1.25), -1, "no free slot anywhere");
 }
 
+static void test_route_step(void) {
+    /* floki's RTX probe: 10.8 ms at 1 row, 20.6 ms at 16; past 16 rows
+     * the line goes on. */
+    TEST_ASSERT(fabs(placement_route_step(0.0108, 0.0206, 16, 1) - 0.0108) < 1e-12, "1 row: t1");
+    TEST_ASSERT(fabs(placement_route_step(0.0108, 0.0206, 16, 16) - 0.0206) < 1e-12, "probe_rows: tn");
+    TEST_ASSERT(fabs(placement_route_step(0.0108, 0.0206, 16, 31) - 0.0304) < 1e-12, "31 rows: extrapolated");
+    TEST_ASSERT(placement_route_step(0.0108, 0.0206, 16, 0) == 0, "no rows: 0");
+    TEST_ASSERT(placement_route_step(0.0108, 0.0206, 1, 8) == 0.0108, "one probe size: t1 at every size");
+    /* The RTX 1-row probe at a low clock: 53 ms against 12 ms at 16 rows.
+     * Through both points the line would reach 0 near 20 rows and go
+     * negative past it (admission at --parallel 32 then saw infinite or
+     * negative tokens per second). */
+    int ok = 1;
+    for (int n = 1; n <= 64; n++) ok &= placement_route_step(0.053, 0.012, 16, n) == 0.012;
+    TEST_ASSERT(ok, "t1 > tn: every size takes tn, never 0 or below");
+}
+
 int main(void) {
+    RUN_TEST(test_route_step);
     RUN_TEST(test_pick_route);
     RUN_TEST(test_pick_pipeline);
     RUN_TEST(test_mix);

@@ -70,6 +70,13 @@ int placement_pipe_min(const int *rows, const double *c, const double *g, int n,
     return min;
 }
 
+double placement_route_step(double t1, double tn, int probe_rows, int n) {
+    if (n <= 0) return 0;
+    if (tn < t1) t1 = tn;
+    if (probe_rows <= 1) return t1;
+    return t1 + (tn - t1) * (double)(n - 1) / (double)(probe_rows - 1);
+}
+
 int placement_pick_route(int routes, const int *n, const double *tps, const double *next,
                          const double *drag, double wake_margin) {
     double total = 0, best_busy = -1, best_idle = -1;
