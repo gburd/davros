@@ -137,8 +137,10 @@ for ch in d:
 assert toks == ref["tokens"] and offs == ref["text_offset"], (toks, offs)
 '
 # Greedy sampling reads the raw logits in place; temperature 1 with top_k 1
-# (the same tokens) samples from a copy: the same log-probabilities.
-req lpk chat/completions "{$CHAT,\"max_tokens\":8,\"temperature\":1,\"top_k\":1,\"logprobs\":true,\"top_logprobs\":5}"
+# (the same tokens) samples from a copy: the same log-probabilities. No
+# prefix cache, so the prompt is computed as for lp, the first request (an
+# F16 model's logits after a cached prefix differ in the last digits).
+req lpk chat/completions "{$CHAT,\"max_tokens\":8,\"temperature\":1,\"top_k\":1,\"logprobs\":true,\"top_logprobs\":5,\"cache_prompt\":false}"
 check lpk "logprobs from the in-place row (greedy) equal those from the copy (temperature 1, top_k 1)" '
 ref = json.load(open(sys.argv[1].replace("lpk.out", "lp.out")))["choices"][0]["logprobs"]["content"]
 got = d["choices"][0]["logprobs"]["content"]
