@@ -25,6 +25,7 @@ layout(local_size_x_id = 0) in;
 // registers (2026-11-12: with a run-time G they were indexed dynamically,
 // which puts them in local memory).
 layout(constant_id = 1) const uint G = 1;
+layout(constant_id = 2) const bool KV16 = false;   // KV cache in F16 (else F32)
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
     uint rows, nq, nk, hd, max_seq, layer, n_layers;
@@ -50,7 +51,8 @@ void main() {
     uint h4 = p.hd / 4u;
     uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * p.hd;
     uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * p.hd;
-    V4Buf KC = V4Buf(p.kc + base * 4ul), VC = V4Buf(p.vc + base * 4ul);
+    uint64_t esz = KV16 ? 2ul : 4ul;
+    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
     uint qo = r * p.nq * p.hd + kvh * G * p.hd;   // first query head of the group
     V4Buf Q = V4Buf(p.q + uint64_t(qo) * 4ul);
     for (uint i = lid; i < G * h4; i += LOCAL) qv[i / h4][i % h4] = Q.v[i] * p.scale;
@@ -70,7 +72,7 @@ void main() {
             uint t = i / G, g = i % G;
             uint ko = (t0 + t) * h4;
             float s = 0.0;
-            for (uint d = 0; d < h4; d++) s += dot(qv[g][d], KC.v[ko + d]);
+            for (uint d = 0; d < h4; d++) s += dot(qv[g][d], kv_load4(kb, ko + d, KV16));
             sc[g][t] = s;
         }
         barrier();
@@ -90,7 +92,7 @@ void main() {
         barrier();
         if (team < nteam)
             for (uint t = team; t < nt; t += nteam) {
-                vec4 vv = VC.v[(t0 + t) * h4 + dl];
+                vec4 vv = kv_load4(vb, (t0 + t) * h4 + dl, KV16);
                 [[unroll]] for (uint g = 0; g < G; g++) acc[g] += sc[g][t] * vv;
             }
         barrier();

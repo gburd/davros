@@ -11,7 +11,8 @@
  * the CPU (vk_model_supported says why).
  *
  * Weights are uploaded once. Each slot (a concurrent sequence, the batch
- * core's slots) owns an F32 KV cache on the device, [layer][kv_head][pos][hd].
+ * core's slots) owns an F16 KV cache on the device (F32 with DAVROS_VK_KV=f32),
+ * [layer][kv_head][pos][hd].
  * vk_model_forward runs one batched step: n rows (token, position, slot),
  * every layer, and returns logits for the rows that want them. Embedding
  * rows are gathered on the host (the table stays in host memory).

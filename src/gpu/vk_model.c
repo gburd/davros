@@ -71,6 +71,7 @@ struct VkModel {
     VkBuf *rms_final, *wcls, *freq;
     int tcls;
     VkBuf *kc, *vc;                       /* [slot][layer][kv_head][pos][hd] */
+    int kv16;                             /* their elements are F16 (else F32) */
     VkBuf *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits;   /* scratch [max_rows x ...] */
     VkBuf *logits_host;                   /* host-visible copy target for logits (last part) */
     VkBuf *hidden_host;                   /* host-visible copy of x [rows][dim] (other parts) */
@@ -319,13 +320,21 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     }
     m->p_rms    = vk_pipe_new(vk, VKS_RMSNORM, VKS_RMSNORM_LEN, 36, local, 1);
     m->p_rope   = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, 56, local, 1);
-    m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, 72, local, 1);
-    m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), local, 1);
+    /* The KV cache is F16 (2026-11-15): attention at 16 rows reads all of
+     * it every step, and F32 doubles those bytes. DAVROS_VK_KV=f32 keeps
+     * F32 (the CPU's precision). */
+    {
+        const char *kt = getenv("DAVROS_VK_KV");
+        m->kv16 = !(kt && strcmp(kt, "f32") == 0);
+    }
+    const uint32_t kv_spec[3] = { LOCAL, (uint32_t)m->kv16, (uint32_t)m->hd };
+    m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, 72, kv_spec, 2);
+    m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), kv_spec, 3);
     /* G as a spec constant sizes shared arrays: groups above 8 get no GQA
      * pipeline (vk_model_set_attention refuses them). */
     const uint32_t gqa_g = m->nq / m->nk <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / m->nk) : 1u;
-    const uint32_t gqa_spec[2] = { LOCAL, gqa_g };
-    m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn), gqa_spec, 2);
+    const uint32_t gqa_spec[3] = { LOCAL, gqa_g, (uint32_t)m->kv16 };
+    m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn), gqa_spec, 3);
     m->p_attn_reduce = vk_pipe_new(vk, VKS_ATTN_REDUCE, VKS_ATTN_REDUCE_LEN, (uint32_t)sizeof(PAttnReduce), local, 1);
     vk_pipe_set_name(m->p_attn_reduce, "attn_reduce");
     m->attn_split = -1;   /* auto */
@@ -386,7 +395,7 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     g_host->rope_freqs(fr, m->hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
     m->freq = upload(m, fr, (size_t)(m->hd / 2) * 4);
     free(fr);
-    size_t kv = (size_t)n_slots * (size_t)m->n_layers * (size_t)m->nk * (size_t)max_seq * (size_t)m->hd * 4;
+    size_t kv = (size_t)n_slots * (size_t)m->n_layers * (size_t)m->nk * (size_t)max_seq * (size_t)m->hd * (m->kv16 ? 2 : 4);
     m->kc = scratch(m, kv);
     m->vc = scratch(m, kv);
     size_t R = (size_t)max_rows;

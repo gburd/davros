@@ -1,8 +1,10 @@
 #version 450
 // Writes each row's k and v [nk*hd] into its slot's cache at its position.
-// Cache layout per slot: [layer][kv_head][pos][hd] (F32), slot stride given.
+// Cache layout per slot: [layer][kv_head][pos][hd], F16 or F32 elements
+// (KV16), slot stride given.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const bool KV16 = false;
 layout(push_constant, scalar) uniform P {
     uint64_t k, v, kc, vc, pos, slot;
     uint rows, nk, hd, max_seq, layer, n_layers;
@@ -15,12 +17,18 @@ void main() {
     uint pos = uint(POS.v[r]), sl = uint(SL.v[r]);
     uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * p.hd;
     uint64_t base = uint64_t(sl) * slot_elems + uint64_t(p.layer) * p.nk * p.max_seq * p.hd;
-    F32Buf KC = F32Buf(p.kc + base * 4ul), VC = F32Buf(p.vc + base * 4ul);
+    uint64_t esz = KV16 ? 2ul : 4ul;
     uint total = p.nk * p.hd;
     for (uint t = gl_LocalInvocationID.x; t < total; t += LOCAL) {
         uint h = t / p.hd, d = t % p.hd;
         uint o = (h * p.max_seq + pos) * p.hd + d;
-        KC.v[o] = K.v[r * total + t];
-        VC.v[o] = V.v[r * total + t];
+        float kv = K.v[r * total + t], vv = V.v[r * total + t];
+        if (KV16) {
+            F16Buf(p.kc + base * esz).v[o] = float16_t(kv);
+            F16Buf(p.vc + base * esz).v[o] = float16_t(vv);
+        } else {
+            F32Buf(p.kc + base * esz).v[o] = kv;
+            F32Buf(p.vc + base * esz).v[o] = vv;
+        }
     }
 }

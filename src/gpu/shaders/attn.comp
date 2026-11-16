@@ -5,9 +5,13 @@
 // of k). Values: teams of hd/4 threads, each thread one vec4 of output dims,
 // split the tile's positions; the teams' sums meet in shared memory at the
 // end. GQA: head h reads kv head h / (nq / nk). hd % 4 == 0, hd <= 256.
-// out [rows x nq*hd].
+// out [rows x nq*hd]. The head width is a specialization constant (HD ==
+// p.hd), so the per-position loops unroll and a thread's K loads are all
+// in flight at once; the cache holds F16 or F32 elements (KV16).
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const bool KV16 = false;
+layout(constant_id = 2) const uint HD = 64;
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
     uint rows, nq, nk, hd, max_seq, layer, n_layers;
@@ -24,11 +28,12 @@ void main() {
     I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
     uint n_ctx = uint(POS.v[r]) + 1, sl = uint(SL.v[r]);
     uint kvh = h / (p.nq / p.nk);
-    uint h4 = p.hd / 4u;
-    uint nteam = LOCAL / h4, team = lid / h4, dl = lid % h4;
+    const uint h4 = HD / 4u, nteam = LOCAL / h4;
+    uint team = lid / h4, dl = lid % h4;
     uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * p.hd;
     uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * p.hd;
-    V4Buf KC = V4Buf(p.kc + base * 4ul), VC = V4Buf(p.vc + base * 4ul);
+    uint64_t esz = KV16 ? 2ul : 4ul;
+    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
     uint qo = r * p.nq * p.hd + h * p.hd;
     V4Buf Q = V4Buf(p.q + uint64_t(qo) * 4ul);
     if (lid < h4) qv[lid] = Q.v[lid];
@@ -40,7 +45,7 @@ void main() {
         for (uint t = lid; t < nt; t += LOCAL) {
             float s = 0.0;
             uint ko = (t0 + t) * h4;
-            for (uint d = 0; d < h4; d++) s += dot(qv[d], KC.v[ko + d]);
+            [[unroll]] for (uint d = 0; d < h4; d++) s += dot(qv[d], kv_load4(kb, ko + d, KV16));
             sc[t] = s * p.scale;
         }
         barrier();
@@ -57,7 +62,7 @@ void main() {
         l += ls;
         m = mn;
         if (team < nteam)
-            for (uint t = team; t < nt; t += nteam) acc += sc[t] * VC.v[(t0 + t) * h4 + dl];
+            for (uint t = team; t < nt; t += nteam) acc += sc[t] * kv_load4(vb, (t0 + t) * h4 + dl, KV16);
         barrier();
     }
     part[lid] = acc;

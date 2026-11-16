@@ -20,6 +20,15 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer I32Buf { int
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U2Buf  { uvec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U4Buf { uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer V4Buf { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer H4Buf { f16vec4 v[]; };
+
+// The KV cache holds F16 or F32 elements (2026-11-15; f16 is a
+// specialization constant of the caller). base: byte address of element
+// 0; i: index of a group of four consecutive elements.
+vec4 kv_load4(uint64_t base, uint i, bool f16) {
+    if (f16) return vec4(H4Buf(base).v[i]);
+    return V4Buf(base).v[i];
+}
 
 // Four signed bytes of u as floats.
 vec4 i8x4(uint u) {

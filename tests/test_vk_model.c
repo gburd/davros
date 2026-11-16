@@ -18,6 +18,12 @@
  * Part 3 also checks the command-buffer cache (2026-11-15): decode steps
  * after the first replay a stored recording, and a replayed step gives the
  * bits of a freshly recorded one.
+ * Parts 1-7 keep the device KV cache in F32 (DAVROS_VK_KV=f32) so they
+ * compare kernels at the CPU's precision. Part 8 runs the default F16 KV
+ * cache: 32 greedy tokens and every step's argmax as the CPU's, and every
+ * logit within KV16_MAX_DIFF of the CPU's. Part 9 checks batch invariance
+ * on the default decode path (8-bit activations, F16 KV): a row's logits
+ * in 16-row steps are its logits in 1-row steps, within the same bound.
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -54,10 +60,104 @@ static double kl_div(const float *p, const float *q, int n) {
     return s;
 }
 
+/* Largest |a[i] - b[i]|. */
+static double max_diff(const float *a, const float *b, int n) {
+    double m = 0;
+    for (int i = 0; i < n; i++) { double d = fabs((double)a[i] - b[i]); if (d > m) m = d; }
+    return m;
+}
+
 static double rel_l2(const float *a, const float *b, int n) {
     double num = 0, den = 0;
     for (int i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
     return sqrt(num / (den > 0 ? den : 1));
+}
+
+/* Bound on max |GPU - CPU| over a step's logits with the F16 KV cache
+ * (parts 8 and 9). Measured 2026-11-15 on an RTX 3070 Ti, an Iris Xe and
+ * llvmpipe: 0.013 for SmolLM2-135M, 0.032 for SmolLM2-1.7B. Planted bugs
+ * it catches: K kept to 8 mantissa bits in kv_store (0.127 on 135M), and
+ * adjacent groups of four K/V elements swapped on load. */
+#define KV16_MAX_DIFF 0.1
+
+/* Part 8: the default F16 KV cache with f32 activations against the CPU
+ * (f32 KV). The 8 prompt tokens, then 32 greedy tokens, one row per step:
+ * same argmax at every step, same token ids, and every logit within
+ * KV16_MAX_DIFF of the CPU's. */
+static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
+    char err[256] = "";
+    int V = M->config.vocab_size;
+    unsetenv("DAVROS_VK_KV");
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, 1, 64, 1, err, sizeof(err));
+    setenv("DAVROS_VK_KV", "f32", 1);
+    TEST_ASSERT(g != NULL, "upload the model (F16 KV)");
+    if (!g) return;
+    float *gl = (float *)malloc((size_t)V * sizeof(float));
+    double worst = 0;
+    int same_top = 1, same_tok = 1, gt = 0;
+    M->state->current_pos = 0;
+    for (int p = 0; p < 40; p++) {
+        int t = p < 8 ? toks[p] : gt, slot = 0;
+        unsigned char want = 1;
+        TEST_ASSERT(vk_model_forward(g, &t, &p, &slot, &want, 1, gl) == 0, "gpu step (F16 KV)");
+        const float *cl = transformer_forward(t, p, &M->config, &M->weights, M->state, &M->moe_config, tp);
+        double e = max_diff(gl, cl, V);
+        if (e > worst) worst = e;
+        gt = argmax(gl, V);
+        if (gt != argmax(cl, V)) { same_top = 0; if (p >= 8) same_tok = 0; }
+    }
+    printf("  F16 KV cache, 8 + 32 greedy steps: max |logit diff| %.3f (bound %.2f), argmax %s\n", worst,
+           KV16_MAX_DIFF, same_top ? "same at every step" : "differs");
+    TEST_ASSERT(same_top, "F16 KV: argmax matches the CPU at every step");
+    TEST_ASSERT(same_tok, "F16 KV: 32 greedy tokens match the CPU");
+    TEST_ASSERT(worst <= KV16_MAX_DIFF, "F16 KV: every logit within KV16_MAX_DIFF of the CPU");
+    free(gl);
+    vk_model_free(g);
+}
+
+/* Part 9: batch invariance on the default decode path (8-bit activations
+ * where the device has integer dots, F16 KV). 16 slots each take P tokens
+ * of their own, first in 16-row steps (one row per slot), then each slot
+ * alone in 1-row steps: a row's logits must not depend on the other rows
+ * (within KV16_MAX_DIFF; the kernels are built to give the same bits). */
+static void part9_batch_invariance(const LoadedModel *M) {
+    enum { S = 16, P = 12 };
+    char err[256] = "";
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    int V = M->config.vocab_size;
+    setenv("DAVROS_VK_IDOT", "1", 1);
+    unsetenv("DAVROS_VK_KV");
+    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    VkModel *g = vk ? vk_model_create(vk, &M->config, &M->weights, S, P, S, err, sizeof(err)) : NULL;
+    setenv("DAVROS_VK_IDOT", "0", 1);
+    setenv("DAVROS_VK_KV", "f32", 1);
+    TEST_ASSERT(g != NULL, "upload the model (16 slots)");
+    float *all = (float *)malloc((size_t)S * P * V * sizeof(float)), *one = (float *)malloc((size_t)V * sizeof(float));
+    if (!g || !all || !one) { free(all); free(one); vk_model_free(g); vk_close(vk); return; }
+    int tk[S], ps[S], sl[S];
+    unsigned char wt[S];
+    for (int p = 0; p < P; p++) {
+        for (int s = 0; s < S; s++) { tk[s] = 1 + (37 * s + 11 * p) % 1000; ps[s] = p; sl[s] = s; wt[s] = 1; }
+        TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, S, all + (size_t)p * S * V) == 0, "gpu 16-row step");
+    }
+    double worst = 0;
+    int exact = 0;
+    for (int s = 0; s < S; s++)
+        for (int p = 0; p < P; p++) {
+            int t = 1 + (37 * s + 11 * p) % 1000;
+            unsigned char w1 = 1;
+            TEST_ASSERT(vk_model_forward(g, &t, &p, &s, &w1, 1, one) == 0, "gpu 1-row step");
+            const float *ref = all + ((size_t)p * S + s) * V;
+            double e = max_diff(one, ref, V);
+            if (e > worst) worst = e;
+            exact += memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
+        }
+    printf("  batch invariance (%s, F16 KV): 16-row vs 1-row steps, max |logit diff| %.3g, %d/%d steps bit-identical\n",
+           vk_has_idot(vk) ? "8-bit activations" : "f32 activations", worst, exact, S * P);
+    TEST_ASSERT(worst <= KV16_MAX_DIFF, "batch invariance: a row's logits in a 16-row step match its 1-row logits");
+    free(all); free(one);
+    vk_model_free(g);
+    vk_close(vk);
 }
 #endif
 
@@ -79,6 +179,7 @@ int main(void) {
     char err[256] = "";
     const char *dv = getenv("DAVROS_VK_DEVICE");
     setenv("DAVROS_VK_IDOT", "0", 1);
+    setenv("DAVROS_VK_KV", "f32", 1);
     VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
     if (!vk) { printf("  (no Vulkan device: %s) skipped\n", err); TEST_SUMMARY(); }
     printf("  device: %s\n", vk_device_name(vk));
@@ -286,15 +387,21 @@ int main(void) {
              * on the CPU); a wrong scale or layout flips most of them. */
             TEST_ASSERT(agree_gpu >= 18, "8-bit activations: GPU argmax matches f32 at 18 of 24 positions or more");
         } else {
-            printf("  (no integer dot products on this device) 8-bit activations skipped\n");
+            printf("  (%s) 8-bit activations skipped\n", vk8 && !vk_has_idot(vk8) ? "no integer dot products on this device" : err);
         }
         free(ref);
         vk_model_free(g8);
         vk_close(vk8);
     }
 
-    free(gl);
+    /* Parts 8 and 9 upload the model again: free this copy first. */
     vk_model_free(gm);
+    if (same) {
+        part8_kv16(vk, &M, tp, toks);
+        part9_batch_invariance(&M);
+    }
+
+    free(gl);
     loaded_model_free(&M);
     threadpool_destroy(tp);
     vk_close(vk);
