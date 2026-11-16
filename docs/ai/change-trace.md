@@ -27,9 +27,13 @@
 - Tests: `test_tensor_rpc` (a fake worker drops the connection at position 3: positions 0-3 are
   replayed in order from the recorded tokens and every output is unchanged; retry 0 fails at
   once and stays failed; a worker that never comes back fails after the window).
-  `e2e_remote_layers.sh` (14 checks): the worker killed after about 8 generated tokens of 48
-  and restarted 1 s later gives the uninterrupted run's text and exit 0; the old failure checks
-  run with `--remote-retry-s 0`; `/v1/config` lists `retry_s`.
+  `e2e_remote_layers.sh` (16 checks): the worker killed after about 8 generated tokens of 48
+  and restarted 1 s later gives the uninterrupted run's text and exit 0; `--perplexity` the
+  same PPL (1.2167, 6 chunks of 64); a worker that never comes back exits 1 after a 3 s
+  window; the old failure checks run with `--remote-retry-s 0`; `/v1/config` lists `retry_s`.
+- Replay cost measured on the EC2 dev host (SmolLM2-135M F16, layers 15-30 remote, 2 threads
+  each side): 45 positions in 0.43 s, about 9.5 ms each against 12 ms for a decode step
+  (no classifier). Reconnect after a SIGKILL and a 1 s restart delay: 1.5 s.
 
 ### 2026-11-15 — Llama 3.1+ RoPE frequency factors
 - `config_from_gguf` reads `rope_freqs.weight` (F32, `rope.dimension_count / 2` or head

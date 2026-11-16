@@ -17,8 +17,9 @@
 #     sampling the last good logits);
 #   - recovery (--remote-retry-s, 2026-11-15): a worker killed mid-run and
 #     started again 1 s later on the same port is reconnected and replayed;
-#     a greedy generation gives what an uninterrupted run gives. The failure
-#     checks above run with --remote-retry-s 0.
+#     a greedy generation and --perplexity give what an uninterrupted run
+#     gives; a worker that never comes back fails the run after the window.
+#     The failure checks above run with --remote-retry-s 0.
 # Usage: tests/e2e_remote_layers.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_remote_layers.sh <model.gguf>}"
@@ -211,8 +212,12 @@ kill_worker
 # Recovery: reference runs first, uninterrupted.
 start_worker || { echo "worker did not restart"; exit 1; }
 GEN=(--prompt "Tell me a long story." --max-tokens 48 --ignore-eos --temperature 0)
+PPL=(--perplexity "$TMP/text.txt" --ppl-ctx 64 --ppl-chunks 6)
 $BIN "${COMMON[@]}" "${REMOTE[@]}" "${GEN[@]}" > "$TMP/ref.out" 2> "$TMP/ref.err"
 ref_rc=$?
+$BIN "${COMMON[@]}" "${REMOTE[@]}" "${PPL[@]}" > "$TMP/pref.out" 2> "$TMP/pref.err"
+pref_rc=$?
+ref_ppl=$(grep -o 'PPL = [0-9.]*' "$TMP/pref.out")
 
 # Generation: the worker is killed after about 8 generated tokens.
 $BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 20 "${GEN[@]}" > "$TMP/rec.out" 2> "$TMP/rec.err" &
@@ -226,6 +231,39 @@ if [ "$ref_rc" = 0 ] && [ "$rc" = 0 ] && [ -n "$replayed" ] &&
     pass "worker restarted mid-generation: same greedy output, exit 0 ($replayed)"
 else
     fail "generation recovery: rc=$rc ref_rc=$ref_rc '$replayed' $(tail -c 400 "$TMP/rec.err") |$(gen_text "$TMP/rec.out" | tail -c 200)| vs |$(gen_text "$TMP/ref.out" | tail -c 200)|"
+fi
+grep -h 'reconnected to' "$TMP/rec.err"
+
+# Perplexity: the worker is killed after the second chunk.
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 20 "${PPL[@]}" > "$TMP/prec.out" 2> "$TMP/prec.err" &
+rec_pid=$!
+for _ in $(seq 1 600); do grep -q '\[2\]' "$TMP/prec.out" && break; sleep 0.05; done
+sleep 0.3   # into the third chunk (one takes about 0.8 s here), so the replay has work
+kill -STOP "$rec_pid"
+replace_worker "$rec_pid" || { echo "worker did not restart"; exit 1; }
+wait "$rec_pid"; rc=$?
+rec_ppl=$(grep -o 'PPL = [0-9.]*' "$TMP/prec.out")
+if [ "$pref_rc" = 0 ] && [ "$rc" = 0 ] && [ -n "$ref_ppl" ] && [ "$ref_ppl" = "$rec_ppl" ] &&
+   grep -q 'replayed [0-9]* positions' "$TMP/prec.err"; then
+    pass "worker restarted during --perplexity: $rec_ppl, as uninterrupted"
+else
+    fail "perplexity recovery: rc=$rc '$rec_ppl' vs '$ref_ppl' $(tail -c 300 "$TMP/prec.err")"
+fi
+grep -h 'reconnected to' "$TMP/prec.err"
+
+# A worker that never comes back: the run fails once the window has passed.
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 3 "${GEN[@]}" > "$TMP/gone.out" 2> "$TMP/gone.err" &
+rec_pid=$!
+stop_after_text "$TMP/gone.out" "$rec_pid" 33 || echo "  (the text did not appear)"
+t0=$(date +%s%N)
+replace_worker "$rec_pid" never
+wait "$rec_pid"; rc=$?
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+if [ "$rc" = 1 ] && grep -q 'did not come back within 3 s' "$TMP/gone.err" &&
+   grep -q 'generation failed' "$TMP/gone.err" && [ "$ms" -ge 3000 ]; then
+    pass "a worker that never comes back: exit 1 after the 3 s window ($ms ms)"
+else
+    fail "worker never back: rc=$rc after $ms ms $(tail -c 300 "$TMP/gone.err")"
 fi
 kill_worker
 
