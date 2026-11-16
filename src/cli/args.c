@@ -133,7 +133,8 @@ void print_usage(const char *prog_name) {
     printf("                      generating, instead of answering 429 (default: 0)\n");
     printf("  --queue-timeout <s> Seconds a queued request waits before giving up (120)\n");
     printf("  --client-timeout <s> Close a connection whose client sends or accepts nothing\n");
-    printf("                      for this many seconds (default: %d)\n", DAVROS_CLIENT_TIMEOUT_DEFAULT);
+    printf("                      for this many seconds (default: %d); with --remote-layers,\n", DAVROS_CLIENT_TIMEOUT_DEFAULT);
+    printf("                      also the wait for a worker's reply before it counts as lost\n");
     printf("  --max-connections <N> Client connections served at once; more wait to be\n");
     printf("                      accepted (default: %d)\n", DAVROS_MAX_CONNECTIONS_DEFAULT);
     printf("  --step-timeout <s>  Exit with an error when one generation step runs longer\n");

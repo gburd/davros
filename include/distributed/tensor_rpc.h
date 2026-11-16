@@ -48,6 +48,7 @@ TernaryError rpc_connect(const char *host, int port, int *sockfd);
 TernaryError rpc_connect_by(const char *host, int port, int64_t deadline_ns, int *sockfd);
 /* Clears O_NONBLOCK. Returns 0 or -1. */
 int          rpc_set_blocking(int fd);
+int          rpc_set_nonblocking(int fd);   /* for deadline-bounded rpc_*_by calls */
 void         rpc_close(int fd);
 
 /* Whole-message send/recv. `data` may be NULL when count == 0. recv checks

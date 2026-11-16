@@ -1,5 +1,6 @@
 #include "distributed/dist_plan.h"
 #include "distributed/tensor_rpc.h"
+#include "api/conn_io.h"
 #include "transformer/embedding.h"
 #include "transformer/forward.h"
 #include "kv_cache/sliding_window.h"
@@ -107,7 +108,9 @@ static TernaryError connect_node(DistPlan *dp, RemoteNode *nd, int64_t deadline_
                  info.layer_start, info.layer_end, nd->start, nd->end);
         e = TN_ERR_INVALID_CONFIG;
     }
-    if (e == TN_OK && rpc_set_blocking(nd->fd) != 0) {
+    /* Non-blocking when FORWARDs have a deadline (conn_io waits with
+     * poll(2) only after a read or write returns EAGAIN), else blocking. */
+    if (e == TN_OK && (dp->step_timeout_s > 0 ? rpc_set_nonblocking(nd->fd) : rpc_set_blocking(nd->fd)) != 0) {
         snprintf(why, why_n, "cannot configure the socket to %s:%d", nd->host, nd->port);
         e = TN_ERR_SOCKET_CREATE;
     }
@@ -177,10 +180,18 @@ static TernaryError send_forward(DistPlan *dp, RemoteNode *node, float *x, int p
     memcpy(msg, x, (size_t)dp->dim * sizeof(float));
     msg[dp->dim] = (float)sw_pinned;
     if (node->fd < 0) return TN_ERR_SOCKET_CREATE;
-    TernaryError e = rpc_send(node->fd, RPC_FORWARD, pos, msg, (uint32_t)dp->dim + 1);
-    if (e == TN_OK) e = rpc_recv(node->fd, &h, x, (uint32_t)dp->dim);
-    if (e == TN_OK && (h.type != RPC_FORWARD || h.count != (uint32_t)dp->dim))
-        e = h.type == RPC_ERROR ? (TernaryError)h.arg : TN_ERR_DIMENSION_MISMATCH;
+    /* A deadline per round trip: a worker that hangs (SIGSTOP, a host that
+     * lost power or the network) never closes the socket, and a receive
+     * without one blocked recovery forever (review 2026-11-15). */
+    int64_t dl = dp->step_timeout_s > 0 ? conn_deadline(dp->step_timeout_s) : 0;
+    TernaryError e = rpc_send_by(node->fd, RPC_FORWARD, pos, msg, (uint32_t)dp->dim + 1, dl);
+    if (e == TN_OK) e = rpc_recv_by(node->fd, &h, x, (uint32_t)dp->dim, dl);
+    if (e == TN_OK && h.type == RPC_ERROR) {
+        e = (TernaryError)h.arg;
+        if (e == TN_ERR_DIMENSION_MISMATCH) e = TN_ERR_INVALID_ARGS;   /* the worker refused the frame */
+    } else if (e == TN_OK && (h.type != RPC_FORWARD || h.count != (uint32_t)dp->dim)) {
+        e = TN_ERR_DIMENSION_MISMATCH;   /* a garbled reply: a reconnect may fix it */
+    }
     return e;
 }
 
@@ -304,9 +315,9 @@ TernaryError dist_forward_remote(DistPlan *dp, RemoteNode *node, RunState *s, in
     if (e == TN_OK) return TN_OK;
     fprintf(stderr, "[dist] layers %d-%d on %s:%d failed at position %d: %s\n",
             node->start, node->end, node->host, node->port, pos, tn_error_str(e));
-    /* An ERROR frame with DIMENSION_MISMATCH is the worker refusing the
-     * frame itself: a reconnect would get the same answer. */
-    int refused = e == TN_ERR_DIMENSION_MISMATCH;
+    /* An ERROR frame refusing the frame itself (send_forward maps it to
+     * INVALID_ARGS): a reconnect would get the same answer. */
+    int refused = e == TN_ERR_INVALID_ARGS;
     if (dp->retry_s > 0 && !refused) e = recover(dp, node, s, pos);
     if (e != TN_OK) dp->failed = 1;
     return e;

@@ -19,7 +19,8 @@
 #     started again 1 s later on the same port is reconnected and replayed;
 #     a greedy generation and --perplexity give what an uninterrupted run
 #     gives; a worker that never comes back fails the run after the window.
-#     The failure checks above run with --remote-retry-s 0.
+#     The failure checks above run with --remote-retry-s 0. A hung worker
+#     (SIGSTOP) is caught by the FORWARD deadline (--client-timeout).
 # Usage: tests/e2e_remote_layers.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_remote_layers.sh <model.gguf>}"
@@ -250,6 +251,31 @@ else
     fail "perplexity recovery: rc=$rc '$rec_ppl' vs '$ref_ppl' $(tail -c 300 "$TMP/prec.err")"
 fi
 grep -h 'reconnected to' "$TMP/prec.err"
+
+# A worker that hangs (SIGSTOP: alive, the connection open, no reply), as a
+# host that lost power or the network looks: the FORWARD's deadline
+# (--client-timeout) counts it as lost and the coordinator reconnects to a
+# fresh worker (2026-11-15 review: it waited forever).
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 20 --client-timeout 2 "${GEN[@]}" > "$TMP/hang.out" 2> "$TMP/hang.err" &
+rec_pid=$!
+for _ in $(seq 1 600); do [ "$(wc -c < "$TMP/hang.out")" -gt 33 ] && break; sleep 0.05; done
+HUNG_PID=$WORKER_PID
+kill -STOP "$HUNG_PID"
+t0=$(date +%s%N)
+# The coordinator gives up on it after 2 s; a new worker on another port
+# cannot take its place (the address is fixed), so free the port: the hung
+# process keeps its listening socket, so kill it once the deadline passed.
+for _ in $(seq 1 100); do grep -q 'failed at position' "$TMP/hang.err" && break; sleep 0.1; done
+kill -9 "$HUNG_PID" 2>/dev/null; wait "$HUNG_PID" 2>/dev/null; WORKER_PID=
+start_worker || { echo "worker did not restart"; exit 1; }
+wait "$rec_pid"; rc=$?
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+if [ "$rc" = 0 ] && grep -q 'replayed [0-9]* positions' "$TMP/hang.err" &&
+   [ "$(gen_text "$TMP/ref.out")" = "$(gen_text "$TMP/hang.out")" ]; then
+    pass "a hung worker: detected by the 2 s deadline, replaced, same output ($ms ms)"
+else
+    fail "hung worker: rc=$rc after $ms ms $(tail -c 300 "$TMP/hang.err")"
+fi
 
 # A worker that never comes back: the run fails once the window has passed.
 $BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 3 "${GEN[@]}" > "$TMP/gone.out" 2> "$TMP/gone.err" &

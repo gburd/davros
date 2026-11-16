@@ -79,6 +79,11 @@ int rpc_set_blocking(int fd) {
     return flags >= 0 && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0 ? 0 : -1;
 }
 
+int rpc_set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 ? 0 : -1;
+}
+
 void rpc_close(int fd) {
     if (fd >= 0) close(fd);
 }

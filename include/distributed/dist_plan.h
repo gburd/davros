@@ -43,6 +43,10 @@ typedef struct {
     RemoteNode nodes[DIST_MAX_NODES];
     int        dim;
     int        retry_s;   /* --remote-retry-s: reconnect window, 0 = fail at once */
+    /* --client-timeout: a FORWARD whose reply has not arrived after this
+     * many seconds counts as a lost worker (a hung or partitioned host
+     * never closes the connection). 0 = wait forever. */
+    int        step_timeout_s;
     int        failed;    /* a node did not come back: generation stops */
     /* Set by dist_plan_connect; replay recomputes layers with them. */
     const Config             *cfg;
