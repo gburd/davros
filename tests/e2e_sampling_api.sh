@@ -32,8 +32,11 @@ fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
 SERVER_PID=
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
-PY=python3
-[ -x "$HOME/w/venv/bin/python" ] && PY="$HOME/w/venv/bin/python"
+# PY: a python with the openai package, if one is at hand.
+if [ -z "${PY:-}" ]; then
+    PY=python3
+    [ -x "$HOME/w/venv/bin/python" ] && PY="$HOME/w/venv/bin/python"
+fi
 
 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --parallel 4 --no-update-check \
     > "$TMP/server.log" 2>&1 &
@@ -123,7 +126,9 @@ assert code == "200"
 ref = json.load(open(sys.argv[1].replace("lpcs.out", "lpcs.ref")))["choices"][0]["logprobs"]
 toks, offs = [], []
 for ch in d:
-    if ot: ot.Completion.model_validate(ch)
+    # openai.types.Completion wants a finish_reason; a streamed chunk has
+    # null until the last (vLLM too; the client does not validate chunks).
+    if ot and ch["choices"] and ch["choices"][0]["finish_reason"]: ot.Completion.model_validate(ch)
     for c in ch["choices"]:
         if c.get("logprobs"):
             toks += c["logprobs"]["tokens"]; offs += c["logprobs"]["text_offset"]
