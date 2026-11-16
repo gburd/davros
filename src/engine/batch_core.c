@@ -829,7 +829,7 @@ static void free_all(BatchCore *bc) {
         for (int i = 0; i < bc->opt.n_slots; i++) {
             Slot *sl = &bc->slots[i];
             if (!sl->owned) continue;
-            if (sl->s) { run_state_free(sl->s); free(sl->s); }
+            if (sl->s) { run_state_free_model(sl->s, bc->cfg, bc->mc); free(sl->s); }
             prefix_cache_free(&sl->own_pc);
         }
         free(bc->slots);
@@ -911,7 +911,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         sl->s = (RunState *)malloc(sizeof(RunState));
         if (!sl->s) { ok = 0; break; }
         memset(sl->s, 0, sizeof(*sl->s));
-        if (run_state_alloc(sl->s, cfg, slot0->max_seq_len) != TN_OK) {
+        if (run_state_alloc_model(sl->s, cfg, mc, slot0->max_seq_len) != TN_OK) {
             free(sl->s); sl->s = NULL; ok = 0; break;
         }
         sl->s->active_lora = slot0->active_lora;   /* one adapter for every sequence */

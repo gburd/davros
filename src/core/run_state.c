@@ -240,11 +240,38 @@ void *run_state_scratch(RunStateBuf *b, size_t bytes) {
   return p;
 }
 
+/* The Qwen3 wide-head cache: one [n_kv_heads][max_seq][head_dim] buffer
+ * per layer and for K and V (qwen3moe_run_state_alloc). */
+static void wide_kv_commit(RunState *s, const Config *cfg, int from, int n_pos) {
+  size_t hd = (size_t)s->qwen3moe_head_dim, cnt = (size_t)(n_pos - from);
+  for (int l = 0; l < cfg->n_layers; l++)
+    for (int h = 0; h < cfg->n_kv_heads; h++) {
+      size_t off = ((size_t)h * (size_t)s->max_seq_len + (size_t)from) * hd;
+      tn_mem_commit(s->qwen3moe_key_cache[l] + off, cnt * hd * sizeof(float));
+      tn_mem_commit(s->qwen3moe_value_cache[l] + off, cnt * hd * sizeof(float));
+    }
+}
+
+static int wide_kv_release(RunState *s, const Config *cfg) {
+  size_t bytes = (size_t)cfg->n_kv_heads * (size_t)s->max_seq_len *
+                 (size_t)s->qwen3moe_head_dim * sizeof(float);
+  int ok = 1;
+  for (int l = 0; l < cfg->n_layers; l++)
+    ok &= tn_mem_release(s->qwen3moe_key_cache[l], bytes) &
+          tn_mem_release(s->qwen3moe_value_cache[l], bytes);
+  return ok;
+}
+
 void run_state_kv_reserve(RunState *s, const Config *cfg, int n_pos) {
   if (!s || !cfg || s->kv_offload_base) return;
   if (n_pos > s->max_seq_len) n_pos = s->max_seq_len;
   int from = s->kv_committed;
   if (n_pos <= from) return;
+  if (s->qwen3moe_key_cache) {
+    wide_kv_commit(s, cfg, from, n_pos);
+    s->kv_committed = n_pos;
+    return;
+  }
   int hd = config_head_dim(cfg);
   size_t cnt = (size_t)(n_pos - from);
   for (int l = 0; l < cfg->n_layers; l++) {
@@ -272,7 +299,9 @@ int run_state_kv_release(RunState *s, const Config *cfg) {
   int n = s->kv_committed;
   size_t rows = (size_t)s->max_seq_len * (size_t)cfg->n_layers * (size_t)cfg->n_kv_heads;
   int ok;
-  if (s->kv_type != KV_TYPE_F32) {
+  if (s->qwen3moe_key_cache) {
+    ok = wide_kv_release(s, cfg);
+  } else if (s->kv_type != KV_TYPE_F32) {
     if (!s->key_cache_q || !s->value_cache_q || !s->key_scale || !s->value_scale) return 0;
     size_t rb = (size_t)s->kv_row_bytes, rs = (size_t)s->kv_row_scales;
     ok = tn_mem_release(s->key_cache_q, rows * rb) & tn_mem_release(s->value_cache_q, rows * rb) &

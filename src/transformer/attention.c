@@ -697,10 +697,6 @@ TernaryError attention_forward_batch(RunState *s, SpecBatchScratch *sb,
      * practice (see docs/architecture/IMPLEMENTATION_PLAN.md Phase 18). */
     return TN_ERR_UNSUPPORTED;
   }
-  if (mc && mc->has_qk_norm) {
-    return qwen3moe_attention_forward_batch(s, sb, w, cfg, mc, layer, pos, n_tokens, tp);
-  }
-
   enum { ROWS_ON_STACK = 64 };
   RunState *st_stack[ROWS_ON_STACK] = {0};
   int pos_stack[ROWS_ON_STACK] = {0};
@@ -712,7 +708,9 @@ TernaryError attention_forward_batch(RunState *s, SpecBatchScratch *sb,
     if (!st || !ps) { free(st); free(ps); return TN_ERR_OOM; }
   }
   for (int k = 0; k < n_tokens; k++) { st[k] = s; ps[k] = pos + k; }
-  TernaryError e = attention_forward_rows(st, ps, sb, w, cfg, layer, n_tokens, tp);
+  TernaryError e = (mc && mc->has_qk_norm)
+                 ? qwen3moe_attention_forward_rows(st, ps, sb, w, cfg, mc, layer, n_tokens, tp)
+                 : attention_forward_rows(st, ps, sb, w, cfg, layer, n_tokens, tp);
   if (st != st_stack) { free(st); free(ps); }
   return e;
 }
@@ -722,7 +720,9 @@ TernaryError attention_forward_multi(RunState *const *states, const int *pos_arr
                                      const Config *cfg, const MoEConfig *mc, int layer,
                                      int n_tokens, ThreadPool *tp) {
   if (!states || !pos_arr || n_tokens <= 0) return TN_ERR_INVALID_ARGS;
-  if (mc && (mc->has_mla || mc->has_linear_attn || mc->has_qk_norm || mc->is_ssm))
-    return TN_ERR_UNSUPPORTED;   /* generic dense/GQA path only (stage 2) */
+  if (mc && (mc->has_mla || mc->has_linear_attn || mc->is_ssm))
+    return TN_ERR_UNSUPPORTED;   /* generic dense/GQA and QK-norm paths only */
+  if (mc && mc->has_qk_norm)
+    return qwen3moe_attention_forward_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, tp);
   return attention_forward_rows(states, pos_arr, sb, w, cfg, layer, n_tokens, tp);
 }

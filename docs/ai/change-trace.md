@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — Qwen3 (QK-norm) through the multi-sequence batched forward (ROADMAP 3.1)
+- `qwen3moe_attention_forward_rows()` replaces `qwen3moe_attention_forward_batch()`: rows carry
+  their own RunState and position, as `attention_forward_rows()` does; each row reads and writes
+  its own state's `qwen3moe_key_cache` and RoPE table, and the read phase spreads heads over the
+  pool like the dense path (it was a serial loop). `attention_forward_batch()` and
+  `attention_forward_multi()` both route QK-norm models there.
+- `run_state_alloc_model()` / `run_state_free_model()`: the generic RunState or, for QK-norm
+  models, the wide-head state in place of the generic KV cache. The batch core's slots use it
+  (before, slots 1..N would have had no `qwen3moe_*` buffers). `run_state_kv_reserve()` and
+  `run_state_kv_release()` cover the wide-head cache, so idle slots give their KV back.
+- `transformer_forward_multi_supported()` accepts `has_qk_norm`; the CPU backend's parts
+  (which run without a MoEConfig) still refuse it and MoE. `tests/e2e_parallel.sh` takes
+  `E2E_PARALLEL_N`.
 ### 2026-11-16 — Placement review fixes (wip/placement)
 - F1: `batch_core_reset` frees every part's holder; a restart with the pipeline busy no longer
   wedges the server. `test_engine` reset case; `e2e_engine_restart.sh` `E2E_MODE=pipeline`.

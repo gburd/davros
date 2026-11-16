@@ -99,6 +99,7 @@ typedef struct {
   float  *qwen3moe_k;            /* [n_kv_heads * attn_head_dim] */
   float  *qwen3moe_v;            /* [n_kv_heads * attn_head_dim] */
   float  *qwen3moe_attn_out;     /* [n_heads * attn_head_dim] heads' outputs */
+  int     qwen3moe_head_dim;     /* attn_head_dim the caches above were sized with */
 
   /* State tracking */
   int current_pos;
@@ -191,17 +192,17 @@ void run_state_free(RunState *s);
  * its old buffer) or for bytes == 0. */
 void *run_state_scratch(RunStateBuf *b, size_t bytes);
 
-/* Commit the generic KV cache rows for positions [0, n_pos) of every layer
- * and KV head (no-op for rows already committed, disk-backed KV, or NULL
- * caches). Contents are preserved. generate_ex() calls it with prompt +
+/* Commit the generic KV cache rows (or the Qwen3 wide-head cache rows,
+ * qwen3moe_key_cache) for positions [0, n_pos) of every layer and KV head
+ * (no-op for rows already committed, disk-backed KV, or NULL caches). Contents are preserved. generate_ex() calls it with prompt +
  * max_tokens so decode never takes first-touch page faults (2026-10-19:
  * otherwise ~100 faults per token on SmolLM2-1.7B land in the decode loop;
  * the tok/s effect was within this VM's +-4% noise, but per-token latency
  * stays flat). RSS still only grows with the positions actually used. */
 void run_state_kv_reserve(RunState *s, const Config *cfg, int n_pos);
 
-/* Phase 23 (2026-10-22): give the generic KV cache's committed rows back to
- * the OS (they read back as zero) and reset kv_committed to 0 — an idle
+/* Phase 23 (2026-10-22): give the generic (or Qwen3 wide-head) KV cache's
+ * committed rows back to the OS (they read back as zero) and reset kv_committed to 0 — an idle
  * parallel-serving slot's KV memory is reclaimed this way. Returns the
  * number of positions released (0 for disk-backed or NULL caches, or where
  * the platform cannot release memory). Contents are lost: callers must
@@ -264,5 +265,14 @@ TernaryError qwen3moe_run_state_alloc(RunState *s, const Config *cfg,
  * Call before run_state_free() when has_qk_norm was true at alloc time.
  */
 void qwen3moe_run_state_free(RunState *s, const Config *cfg);
+
+/* A RunState for a model the batched forward runs
+ * (transformer_forward_multi_supported): run_state_alloc(), or, when
+ * mc->has_qk_norm, the wide-head Qwen3 attention state
+ * (qwen3moe_run_state_alloc) in place of the generic KV cache. Free with
+ * run_state_free_model() and the same mc. */
+TernaryError run_state_alloc_model(RunState *s, const Config *cfg, const MoEConfig *mc,
+                                   int max_seq_len);
+void run_state_free_model(RunState *s, const Config *cfg, const MoEConfig *mc);
 
 #endif /* TN_RUN_STATE_H */

@@ -100,8 +100,9 @@ TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in
                                             SpecBatchScratch *sb, const MoEConfig *mc,
                                             ThreadPool *tp, float *logits_out);
 
-/* 1 when transformer_forward_multi() can run this model (generic dense/GQA,
- * local), 0 when callers must stay sequential. */
+/* 1 when transformer_forward_multi() can run this model (generic dense/GQA
+ * and Qwen3 QK-norm attention, local), 0 when callers must stay sequential.
+ * The states of a QK-norm model come from run_state_alloc_model(). */
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc);
 
 /* One decoder layer in place on s->x (attention + FFN, or Mamba block). */

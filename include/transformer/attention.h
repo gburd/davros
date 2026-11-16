@@ -42,7 +42,7 @@ void attention_forward(RunState *s, const TransformerWeights *w,
  * property of causal transformers), but streams each weight matrix from
  * RAM once and reuses it across all n_tokens candidate activations.
  *
- * Dispatches to mla_attention_forward_batch()/qwen3moe_attention_forward_batch()
+ * Dispatches to mla_attention_forward_batch()/qwen3moe_attention_forward_rows()
  * exactly like attention_forward() dispatches to the single-token versions.
  * Returns TN_ERR_UNSUPPORTED (not a crash, not a silent slow fallback) when
  * mc->has_linear_attn is set — see attention.c's attention_forward_batch()
@@ -60,8 +60,8 @@ TernaryError attention_forward_batch(RunState *s, SpecBatchScratch *sb,
  * Phase 23 (2026-10-19): one attention step over rows from several sequences
  * — row k belongs to states[k] at position pos_arr[k] (its K/V are written to
  * and read from states[k]'s own cache). Weight matmuls are batched over all
- * rows. Generic dense/GQA models only (TN_ERR_UNSUPPORTED for MLA, Qwen3 QK-
- * norm, hybrid/recurrent); every state must share the same active_lora.
+ * rows. Generic dense/GQA and Qwen3 QK-norm models (TN_ERR_UNSUPPORTED for
+ * MLA and hybrid/recurrent); every state must share the same active_lora.
  */
 TernaryError attention_forward_multi(RunState *const *states, const int *pos_arr,
                                      SpecBatchScratch *sb, const TransformerWeights *w,

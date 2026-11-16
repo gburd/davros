@@ -12,14 +12,14 @@
 # E2E_PARALLEL_ARGS: extra flags for the parallel server only, e.g.
 # "--device vulkan" (the sequential reference stays on the CPU, so the GPU
 # must give the same text; use an F16 model, whose CPU path has no 8-bit
-# activation rounding).
+# activation rounding). E2E_PARALLEL_N: concurrent requests (default 4).
 set -u
 
 MODEL="${1:?usage: e2e_parallel.sh <dense-model.gguf> [recurrent-model.gguf]}"
 FALLBACK_MODEL="${2:-}"
 BIN="./davros"
 PORT="${E2E_PORT:-8099}"
-N=4
+N="${E2E_PARALLEL_N:-4}"
 
 n_pass=0
 n_fail=0

@@ -38,6 +38,7 @@ TernaryError qwen3moe_run_state_alloc(RunState *s, const Config *cfg,
 
     if (n_layers <= 0 || n_kv_h <= 0 || head_dim <= 0 || max_seq_len <= 0)
         return TN_ERR_INVALID_WEIGHTS;
+    s->qwen3moe_head_dim = head_dim;
 
     float **kc = (float **)calloc((size_t)n_layers, sizeof(float *));
     float **vc = (float **)calloc((size_t)n_layers, sizeof(float *));
@@ -92,4 +93,20 @@ void qwen3moe_run_state_free(RunState *s, const Config *cfg) {
     tn_aligned_free(s->qwen3moe_k);        s->qwen3moe_k = NULL;
     tn_aligned_free(s->qwen3moe_v);        s->qwen3moe_v = NULL;
     tn_aligned_free(s->qwen3moe_attn_out); s->qwen3moe_attn_out = NULL;
+    s->qwen3moe_head_dim = 0;
+}
+
+TernaryError run_state_alloc_model(RunState *s, const Config *cfg, const MoEConfig *mc,
+                                   int max_seq_len) {
+    int wide = mc && mc->has_qk_norm;
+    TernaryError e = run_state_alloc_ex(s, cfg, max_seq_len, wide);
+    if (e != TN_OK || !wide) return e;
+    e = qwen3moe_run_state_alloc(s, cfg, mc, max_seq_len);
+    if (e != TN_OK) run_state_free(s);
+    return e;
+}
+
+void run_state_free_model(RunState *s, const Config *cfg, const MoEConfig *mc) {
+    if (mc && mc->has_qk_norm) qwen3moe_run_state_free(s, cfg);
+    run_state_free(s);
 }

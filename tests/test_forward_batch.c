@@ -621,6 +621,67 @@ static void test_qwen3moe_batch_matches_sequential(void) {
     free_qwen3moe_ternary_model(&w);
 }
 
+/* Qwen3 QK-norm rows from several sequences in one step equal each
+ * sequence's own sequential forward (2026-11-16, ROADMAP 3.1): A and B decode
+ * one row each on their own histories while C prefills two tokens in the
+ * same step. Each row must read its own state's wide-head cache and RoPE
+ * table; a row reading states[0]'s cache, or C's second row not seeing its
+ * first, changes the logits. */
+static void test_qwen3moe_multi_matches_sequential(void) {
+    tn_simd_init();
+    Config cfg;
+    TransformerWeights w;
+    MoEConfig mc;
+    build_qwen3moe_ternary_model(&cfg, &w, &mc);
+    TEST_ASSERT(transformer_forward_multi_supported(&w, &mc), "QK-norm models run batched");
+    RunState ref[3], mul[3];
+    for (int i = 0; i < 3; i++) {
+        TEST_ASSERT(run_state_alloc_model(&ref[i], &cfg, &mc, cfg.seq_len) == TN_OK, "ref state");
+        TEST_ASSERT(run_state_alloc_model(&mul[i], &cfg, &mc, cfg.seq_len) == TN_OK, "multi state");
+        sw_init(&ref[i].sw, cfg.seq_len, 0);
+        sw_init(&mul[i].sw, cfg.seq_len, 0);
+    }
+    /* histories: A = {1, 4, 2}, B = {3}, C = {} */
+    const int ha[3] = {1, 4, 2};
+    for (int p = 0; p < 3; p++) {
+        transformer_forward(ha[p], p, &cfg, &w, &ref[0], &mc, NULL);
+        transformer_forward(ha[p], p, &cfg, &w, &mul[0], &mc, NULL);
+    }
+    transformer_forward(3, 0, &cfg, &w, &ref[1], &mc, NULL);
+    transformer_forward(3, 0, &cfg, &w, &mul[1], &mc, NULL);
+
+    float want[4][Q3_VOCAB];
+    memcpy(want[0], transformer_forward(5, 3, &cfg, &w, &ref[0], &mc, NULL), sizeof(want[0]));
+    memcpy(want[1], transformer_forward(0, 1, &cfg, &w, &ref[1], &mc, NULL), sizeof(want[1]));
+    memcpy(want[2], transformer_forward(2, 0, &cfg, &w, &ref[2], &mc, NULL), sizeof(want[2]));
+    memcpy(want[3], transformer_forward(4, 1, &cfg, &w, &ref[2], &mc, NULL), sizeof(want[3]));
+
+    int tokens[4] = {5, 0, 2, 4}, pos[4] = {3, 1, 0, 1};
+    RunState *st[4] = {&mul[0], &mul[1], &mul[2], &mul[2]};
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, 4) == TN_OK, "scratch for 4 rows");
+    float got[4][Q3_VOCAB];
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, st, 4, &cfg, &w, &sb, &mc, NULL,
+                                          (float *)got) == TN_OK, "QK-norm multi-sequence step");
+    int ok = 1;
+    for (int k = 0; k < 4; k++)
+        for (int i = 0; i < Q3_VOCAB; i++)
+            if (fabsf(want[k][i] - got[k][i]) > TOL) ok = 0;
+    TEST_ASSERT(ok, "each QK-norm row equals its own sequence's sequential forward");
+    float w2[Q3_VOCAB], g2[Q3_VOCAB];
+    memcpy(w2, transformer_forward(1, 4, &cfg, &w, &ref[0], &mc, NULL), sizeof(w2));
+    memcpy(g2, transformer_forward(1, 4, &cfg, &w, &mul[0], &mc, NULL), sizeof(g2));
+    int ok2 = 1;
+    for (int i = 0; i < Q3_VOCAB; i++) if (fabsf(w2[i] - g2[i]) > TOL) ok2 = 0;
+    TEST_ASSERT(ok2, "KV a multi step wrote is what a later single-row step reads");
+    spec_batch_scratch_free(&sb);
+    for (int i = 0; i < 3; i++) {
+        run_state_free_model(&ref[i], &cfg, &mc);
+        run_state_free_model(&mul[i], &cfg, &mc);
+    }
+    free_qwen3moe_ternary_model(&w);
+}
+
 /* ── Negative test: linear-attention (Qwen3.5/3.6 hybrid) refusal ──────── */
 
 static void test_linear_attn_returns_unsupported(void) {
@@ -673,6 +734,7 @@ int main(void) {
     RUN_TEST(test_forward_multi_matches_sequential);
     RUN_TEST(test_mla_batch_matches_sequential);
     RUN_TEST(test_qwen3moe_batch_matches_sequential);
+    RUN_TEST(test_qwen3moe_multi_matches_sequential);
     RUN_TEST(test_linear_attn_returns_unsupported);
     TEST_SUMMARY();
 }

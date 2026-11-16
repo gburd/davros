@@ -33,19 +33,21 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
                                  int layer, int pos, ThreadPool *tp);
 
 /**
- * Phase 18 (speculative decoding): batched multi-token Qwen3-MoE attention.
- * See attention_forward_batch() (attention.h) for the general contract.
- * QK-norm is a per-position in-place RMSNorm with no cross-position read,
- * so this arch batches the same write-phase/read-phase way as the generic
- * dense/GQA path -- it just needs its own N-wide Q/K/V scratch (allocated
- * locally, not from SpecBatchScratch) since this arch's q_width/kv_width
- * are independent of dim/hidden_dim and could overflow SpecBatchScratch's
- * generic buffers (same reason qwen3moe_attention_forward() cannot reuse
- * RunState's generic scratch — see this file's header comment).
+ * Batched Qwen3 / Qwen3-MoE attention over n_tokens rows: row k belongs to
+ * states[k] at position pos_arr[k] (its K/V are written to and read from
+ * states[k]'s own qwen3moe cache), the contract of attention_forward_multi()
+ * (attention.h). Rows may share a state (one sequence's consecutive tokens).
+ * QK-norm is a per-position in-place RMSNorm with no cross-position read, so
+ * this arch batches the same write-phase/read-phase way as the generic
+ * dense/GQA path. Its N-wide Q/K/V scratch is allocated per call, not taken
+ * from SpecBatchScratch, since q_width/kv_width are independent of
+ * dim/hidden_dim (see qwen3moe_attention_forward()). Every state must have
+ * qwen3moe_run_state_alloc() state and share one active_lora.
  */
-TernaryError qwen3moe_attention_forward_batch(RunState *s, SpecBatchScratch *sb,
-                                               const TransformerWeights *w, const Config *cfg,
-                                               const MoEConfig *mc, int layer, int pos,
-                                               int n_tokens, ThreadPool *tp);
+TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int *pos_arr,
+                                              SpecBatchScratch *sb,
+                                              const TransformerWeights *w, const Config *cfg,
+                                              const MoEConfig *mc, int layer, int n_tokens,
+                                              ThreadPool *tp);
 
 #endif /* TN_QWEN3MOE_ATTENTION_H */
