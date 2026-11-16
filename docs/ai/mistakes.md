@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — The MoE router tensor was checked for its type only
+- deepseek2 and qwen3moe pointed the router at `blk.N.ffn_gate_inp.weight` after checking it
+  was F32, never its size; the forward pass reads `expert_count x embedding_length` floats from
+  it, so a file with a smaller router read past the tensor (found while sharing the code with
+  the Mixtral path; not seen in a real file).
+- Fix: `load_routed_experts()` (one copy for deepseek2 and qwen3moe, and the generic llama
+  path that followed) checks the shape `[embedding_length, expert_count]`.
+  `test_gguf_loader_qwen3moe` refuses a router with one row fewer than the experts.
+- Prevention: every tensor the forward pass indexes is checked against the shape it indexes
+  with, including the small ones.
+
 ### 2026-11-16 — `seed + i` for n > 1 was signed overflow
 - Choice i of an n > 1 request sampled with `seed + i` in `long long`; `"seed":
   9223372036854775807, "n": 3` overflowed (UBSan in the debug build, found in review).

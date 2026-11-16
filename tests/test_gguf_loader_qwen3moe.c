@@ -645,6 +645,23 @@ static void test_undecodable_expert_type_refused(void) {
     free(hdr);
 }
 
+/* The forward pass reads expert_count x dim router floats; a router with
+ * fewer rows (only its type was checked) was read past its end. */
+static void test_short_router_refused(void) {
+    GGUFHeader *hdr = (GGUFHeader *)malloc(sizeof(GGUFHeader));
+    build_synthetic_header(hdr);
+    for (uint64_t i = 0; i < hdr->n_tensors; i++)
+        if (strcmp(hdr->tensors[i].name, "blk.0.ffn_gate_inp.weight") == 0)
+            hdr->tensors[i].dims[1] = T_EXPERTS - 1;
+    float out[T_VOCAB];
+    int ok;
+    run_logits(hdr, out, &ok);
+    if (ok) FAIL("short_router_refused", "a router with fewer rows than experts was accepted");
+    else PASS("short_router_refused");
+    free_tracked_bufs();
+    free(hdr);
+}
+
 /* Re-encodes one expert tensor of the fixture as Q4_1 and writes the decoded
  * values back into its F32 buffer; returns the Q4_1 bytes (caller frees). */
 static uint8_t *expert_to_q4_1(GGUFHeader *hdr, const char *name, float *f32_twin_out[1]) {
@@ -760,6 +777,7 @@ int main(void) {
     test_q4_1_experts_match_f32();
     test_undecodable_expert_type_refused();
     test_gate_up_type_mismatch_refused();
+    test_short_router_refused();
     test_down_type_differs_ok();
     test_tables_past_vocab_load();
 

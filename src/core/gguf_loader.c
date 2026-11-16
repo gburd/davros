@@ -849,6 +849,77 @@ static int expert_gate_up_types_ok(const GGUFTensor *tg, const GGUFTensor *tu) {
     return 0;
 }
 
+/* ── Routed experts of one layer (deepseek2, qwen3moe) ──────────────────
+ * Points w->moe_gate_w[l] at the F32 router blk.l.ffn_gate_inp.weight
+ * ([dim, num_experts]) and w->moe_w{1,3,2}[l][e] at expert e's slice of the
+ * stacked blk.l.ffn_{gate,up,down}_exps.weight tensors, which stay in the
+ * mapped file in their own type; records the layer's gate/up and down types
+ * in expert_w13/w2_quant_per_layer.
+ *
+ * NB: the caller has run moe_weights_alloc() and allocated the two
+ * per-layer type arrays. The stacked tensors are checked by element count
+ * (converters split their dimensions differently), the router by shape. */
+static TernaryError load_routed_experts(TransformerWeights *w, const GGUFHeader *hdr, int l,
+                                        int dim, int num_experts, int exp_hid) {
+    char name_buf[128];
+
+    /* Router: F32, zero-copy. A smaller tensor was read past its end before
+     * 2026-11-16 (only the type was checked). */
+    snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_gate_inp.weight", l);
+    const GGUFTensor *tgate = gguf_find_tensor(hdr, name_buf);
+    if (!tgate) {
+        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (tgate->type != GGUF_TYPE_F32) {
+        fprintf(stderr, "[gguf_loader] ffn_gate_inp.weight must be F32 (got %s)\n",
+                gguf_type_name(tgate->type));
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (!tensor_shape_ok(tgate, (uint64_t)dim, (uint64_t)num_experts))
+        return TN_ERR_INVALID_WEIGHTS;
+    w->moe_gate_w[l] = (tn_i8 *)tgate->data;
+    w->moe_gate_s[l] = 1.0f;
+
+    /* Stacked experts: expert e starts e x (one expert's bytes) in. */
+    size_t expert_elems = (size_t)exp_hid * (size_t)dim;
+    snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_gate_exps.weight", l);
+    const GGUFTensor *tg_exps = gguf_find_tensor(hdr, name_buf);
+    snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_up_exps.weight", l);
+    const GGUFTensor *tu_exps = gguf_find_tensor(hdr, name_buf);
+    snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_down_exps.weight", l);
+    const GGUFTensor *td_exps = gguf_find_tensor(hdr, name_buf);
+    if (!tg_exps || !tu_exps || !td_exps) {
+        fprintf(stderr, "[gguf_loader] missing expert tensors for layer %d\n", l);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (!tensor_elems_ok(tg_exps, expert_elems * (size_t)num_experts) ||
+        !tensor_elems_ok(tu_exps, expert_elems * (size_t)num_experts) ||
+        !tensor_elems_ok(td_exps, expert_elems * (size_t)num_experts))
+        return TN_ERR_INVALID_WEIGHTS;
+    if (!expert_gate_up_types_ok(tg_exps, tu_exps)) return TN_ERR_UNSUPPORTED;
+
+    size_t g_stride = quant_bytes_for_elems(tg_exps->type, expert_elems);
+    size_t u_stride = quant_bytes_for_elems(tu_exps->type, expert_elems);
+    size_t d_stride = quant_bytes_for_elems(td_exps->type, expert_elems);
+    if (g_stride == 0 || u_stride == 0 || d_stride == 0) {
+        const GGUFTensor *bad = !g_stride ? tg_exps : !u_stride ? tu_exps : td_exps;
+        fprintf(stderr, "[gguf_loader] expert tensor '%s' has type %s, which the MoE path "
+                        "cannot decode\n", bad->name, gguf_type_name(bad->type));
+        return TN_ERR_UNSUPPORTED;
+    }
+    for (int e = 0; e < num_experts; e++) {
+        w->moe_w1[l][e] = (tn_i8 *)tg_exps->data + (size_t)e * g_stride;
+        w->moe_w3[l][e] = (tn_i8 *)tu_exps->data + (size_t)e * u_stride;
+        w->moe_w2[l][e] = (tn_i8 *)td_exps->data + (size_t)e * d_stride;
+        /* moe_s{1,2,3} unused: has_expert_quant drives the decode path */
+        w->moe_s1[l][e] = w->moe_s2[l][e] = w->moe_s3[l][e] = 0.0f;
+    }
+    w->expert_w2_quant_per_layer[l]  = (int)td_exps->type;
+    w->expert_w13_quant_per_layer[l] = (int)tg_exps->type;
+    return TN_OK;
+}
+
 /* ── Raw quantized LM head (2026-10-21) ──────────────────────────────────
  * Keep output.weight zero-copy in its own Q4_K/Q6_K format when a fused
  * kernel exists and the user did not explicitly ask for a --classifier
@@ -1155,68 +1226,9 @@ static TernaryError weights_from_gguf_deepseek2(
             if (pe != TN_OK) return pe;
             w->s1[l] = w->s2[l] = w->s3[l] = 1.0f;
         } else {
-            /* MoE FFN layer */
-
-            /* Router gate matrix (F32, zero-copy from mmap) */
-            snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_gate_inp.weight", l);
-            const GGUFTensor *tgate = gguf_find_tensor(hdr, name_buf);
-            if (!tgate) {
-                fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);
-                return TN_ERR_INVALID_WEIGHTS;
-            }
-            if (tgate->type != GGUF_TYPE_F32) {
-                fprintf(stderr,
-                    "[gguf_loader] ffn_gate_inp.weight must be F32 (got %d)\n",
-                    (int)tgate->type);
-                return TN_ERR_INVALID_WEIGHTS;
-            }
-            w->moe_gate_w[l] = (tn_i8 *)tgate->data; /* zero-copy, F32 */
-            w->moe_gate_s[l] = 1.0f;
-
-            /* Stacked routed expert weights — kept quantized in mmap.
-             * Per-expert pointers computed from the stacked tensor's base. */
-            size_t expert_elems = (size_t)exp_hid * (size_t)dim;
-
-            snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_gate_exps.weight", l);
-            const GGUFTensor *tg_exps = gguf_find_tensor(hdr, name_buf);
-            snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_up_exps.weight", l);
-            const GGUFTensor *tu_exps = gguf_find_tensor(hdr, name_buf);
-            snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_down_exps.weight", l);
-            const GGUFTensor *td_exps = gguf_find_tensor(hdr, name_buf);
-
-            if (!tg_exps || !tu_exps || !td_exps) {
-                fprintf(stderr,
-                    "[gguf_loader] missing expert tensors for layer %d\n", l);
-                return TN_ERR_INVALID_WEIGHTS;
-            }
-            if (!tensor_elems_ok(tg_exps, expert_elems * (size_t)num_experts) ||
-                !tensor_elems_ok(tu_exps, expert_elems * (size_t)num_experts) ||
-                !tensor_elems_ok(td_exps, expert_elems * (size_t)num_experts))
-                return TN_ERR_INVALID_WEIGHTS;
-            if (!expert_gate_up_types_ok(tg_exps, tu_exps)) return TN_ERR_UNSUPPORTED;
-
-            size_t g_stride = quant_bytes_for_elems(tg_exps->type, expert_elems);
-            size_t u_stride = quant_bytes_for_elems(tu_exps->type, expert_elems);
-            size_t d_stride = quant_bytes_for_elems(td_exps->type, expert_elems);
-
-            if (g_stride == 0 || u_stride == 0 || d_stride == 0) {
-                const GGUFTensor *bad = !g_stride ? tg_exps : !u_stride ? tu_exps : td_exps;
-                fprintf(stderr,
-                    "[gguf_loader] expert tensor '%s' has type %s, which the MoE path cannot "
-                    "decode\n", bad->name, gguf_type_name(bad->type));
-                return TN_ERR_UNSUPPORTED;
-            }
-
-            for (int e = 0; e < num_experts; e++) {
-                w->moe_w1[l][e] = (tn_i8 *)tg_exps->data + (size_t)e * g_stride;
-                w->moe_w3[l][e] = (tn_i8 *)tu_exps->data + (size_t)e * u_stride;
-                w->moe_w2[l][e] = (tn_i8 *)td_exps->data + (size_t)e * d_stride;
-                /* moe_s{1,2,3} unused — has_expert_quant flag drives dequant path */
-                w->moe_s1[l][e] = w->moe_s2[l][e] = w->moe_s3[l][e] = 0.0f;
-            }
-            /* Record the actual quant type for this layer's down-proj AND gate/up experts */
-            w->expert_w2_quant_per_layer[l]  = (int)td_exps->type;
-            w->expert_w13_quant_per_layer[l] = (int)tg_exps->type;
+            /* MoE FFN layer: router and routed experts */
+            TernaryError re = load_routed_experts(w, hdr, l, dim, num_experts, exp_hid);
+            if (re != TN_OK) return re;
 
             /* Shared expert weights — heap-copy as Q4_K when available.
              * Uses DS_LOAD_SHEXP_HEAP which records per-layer type for correct dispatch.
@@ -1510,65 +1522,9 @@ static TernaryError weights_from_gguf_qwen3moe(
         Q3MOE_LOAD_PROJ(w->wo, "attn_output.weight", (size_t)dim * (size_t)q_rows,  w->wo_type);
         w->sq[l] = w->sk[l] = w->sv[l] = w->so[l] = 1.0f;
 
-        /* Router (F32, zero-copy) */
-        snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_gate_inp.weight", l);
-        const GGUFTensor *tgate = gguf_find_tensor(hdr, name_buf);
-        if (!tgate) {
-            fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);
-            return TN_ERR_INVALID_WEIGHTS;
-        }
-        if (tgate->type != GGUF_TYPE_F32) {
-            fprintf(stderr,
-                "[gguf_loader] ffn_gate_inp.weight must be F32 (got %d)\n",
-                (int)tgate->type);
-            return TN_ERR_INVALID_WEIGHTS;
-        }
-        w->moe_gate_w[l] = (tn_i8 *)tgate->data;
-        w->moe_gate_s[l] = 1.0f;
-
-        /* Stacked routed expert weights — kept quantized in mmap, same
-         * stride-slicing scheme as weights_from_gguf_deepseek2 (no shared
-         * experts for this arch). */
-        size_t expert_elems = (size_t)exp_hid * (size_t)dim;
-
-        snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_gate_exps.weight", l);
-        const GGUFTensor *tg_exps = gguf_find_tensor(hdr, name_buf);
-        snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_up_exps.weight", l);
-        const GGUFTensor *tu_exps = gguf_find_tensor(hdr, name_buf);
-        snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_down_exps.weight", l);
-        const GGUFTensor *td_exps = gguf_find_tensor(hdr, name_buf);
-
-        if (!tg_exps || !tu_exps || !td_exps) {
-            fprintf(stderr,
-                "[gguf_loader] missing expert tensors for layer %d\n", l);
-            return TN_ERR_INVALID_WEIGHTS;
-        }
-        if (!tensor_elems_ok(tg_exps, expert_elems * (size_t)num_experts) ||
-            !tensor_elems_ok(tu_exps, expert_elems * (size_t)num_experts) ||
-            !tensor_elems_ok(td_exps, expert_elems * (size_t)num_experts))
-            return TN_ERR_INVALID_WEIGHTS;
-        if (!expert_gate_up_types_ok(tg_exps, tu_exps)) return TN_ERR_UNSUPPORTED;
-
-        size_t g_stride = quant_bytes_for_elems(tg_exps->type, expert_elems);
-        size_t u_stride = quant_bytes_for_elems(tu_exps->type, expert_elems);
-        size_t d_stride = quant_bytes_for_elems(td_exps->type, expert_elems);
-
-        if (g_stride == 0 || u_stride == 0 || d_stride == 0) {
-            const GGUFTensor *bad = !g_stride ? tg_exps : !u_stride ? tu_exps : td_exps;
-            fprintf(stderr,
-                "[gguf_loader] expert tensor '%s' has type %s, which the MoE path cannot "
-                "decode\n", bad->name, gguf_type_name(bad->type));
-            return TN_ERR_UNSUPPORTED;
-        }
-
-        for (int e = 0; e < num_experts; e++) {
-            w->moe_w1[l][e] = (tn_i8 *)tg_exps->data + (size_t)e * g_stride;
-            w->moe_w3[l][e] = (tn_i8 *)tu_exps->data + (size_t)e * u_stride;
-            w->moe_w2[l][e] = (tn_i8 *)td_exps->data + (size_t)e * d_stride;
-            w->moe_s1[l][e] = w->moe_s2[l][e] = w->moe_s3[l][e] = 0.0f;
-        }
-        w->expert_w2_quant_per_layer[l]  = (int)td_exps->type;
-        w->expert_w13_quant_per_layer[l] = (int)tg_exps->type;
+        /* Router and routed experts (no shared experts for this arch) */
+        TernaryError re = load_routed_experts(w, hdr, l, dim, num_experts, exp_hid);
+        if (re != TN_OK) return re;
     }
 
     w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
