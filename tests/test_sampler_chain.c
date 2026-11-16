@@ -133,6 +133,19 @@ static void test_logsumexp(void) {
     TEST_ASSERT(isinf(logprob_logsumexp(l, 0)), "empty -> -inf");
 }
 
+/* Partial top-k: descending order, ties to the lower id, k clamped. */
+static void test_logprob_top_k(void) {
+    float l[8] = { 0.5f, 3.0f, -1.0f, 3.0f, 2.0f, -INFINITY, 0.5f, 9.0f };
+    int ids[LOGPROB_TOP_MAX];
+    int n = logprob_top_k(l, 8, 4, ids);
+    TEST_ASSERT(n == 4 && ids[0] == 7 && ids[1] == 1 && ids[2] == 3 && ids[3] == 4,
+                "top 4 in order, tie 1 before 3");
+    n = logprob_top_k(l, 8, 6, ids);
+    TEST_ASSERT(n == 6 && ids[4] == 0 && ids[5] == 6, "equal 0.5s keep vocabulary order");
+    TEST_ASSERT(logprob_top_k(l, 3, 20, ids) == 3, "k clamped to n");
+    TEST_ASSERT(logprob_top_k(l, 8, 0, ids) == 0, "k 0");
+}
+
 int main(void) {
     tn_simd_init();
     printf("=== Sampler Chain Tests ===\n");
@@ -145,5 +158,6 @@ int main(void) {
     RUN_TEST(test_penalties);
     RUN_TEST(test_seed_reproducible);
     RUN_TEST(test_logsumexp);
+    RUN_TEST(test_logprob_top_k);
     TEST_SUMMARY();
 }

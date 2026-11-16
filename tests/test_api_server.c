@@ -2,7 +2,7 @@
  * tests/test_api_server.c
  *
  * Phase 21 — OpenAI-Compatible API Layer
- * Unit tests for: JSON parser, chat template compiler, SSE formatter.
+ * Unit tests for: JSON parser, chat template compiler, response bodies.
  *
  * Does NOT test the HTTP server socket code (that requires a running process);
  * tests the pure-logic components that can be validated without a model.
@@ -12,11 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
-#include <unistd.h>   /* pipe(), read() */
 
 #include "api/chat_request.h"
 #include "api/chat_compile.h"
 #include "api/sse_stream.h"
+#include "tokenizer/tokenizer.h"
 
 /* ── Test helpers ────────────────────────────────────────────────────────── */
 #define PASS(name)  printf("[PASS] %s\n", name)
@@ -271,66 +271,102 @@ done:
     chat_request_free(&req);
 }
 
-/* ── 10. sse_write_token writes valid SSE data line ─────────────────────── */
-static void test_sse_write_token(void) {
-    /* Use a pipe to capture output without a real socket */
-    int pipefd[2];
-    if (pipe(pipefd) < 0) { FAIL("sse_write_token", "pipe failed"); return; }
-
-    int written = sse_write_token(pipefd[1], "req001", "Hello");
-    close(pipefd[1]);
-
-    if (written <= 0) { close(pipefd[0]); FAIL("sse_write_token", "write failed"); return; }
-
-    char buf[1024];
-    ssize_t n = read(pipefd[0], buf, sizeof(buf) - 1);
-    close(pipefd[0]);
-    if (n <= 0) { FAIL("sse_write_token", "read failed"); return; }
-    buf[n] = '\0';
-
-    if (!strstr(buf, "data: "))         { FAIL("sse_write_token", "missing 'data: '"); return; }
-    if (!strstr(buf, "chatcmpl-req001")) { FAIL("sse_write_token", "missing id"); return; }
-    if (!strstr(buf, "Hello"))           { FAIL("sse_write_token", "missing token"); return; }
-    if (!strstr(buf, "\n\n"))            { FAIL("sse_write_token", "missing \\n\\n"); return; }
-    PASS("sse_write_token");
+/* ── 10. resp_json: chat body, chunk and usage chunk shapes ─────────────── */
+static void test_resp_json_shapes(void) {
+    RespChoice ch;
+    memset(&ch, 0, sizeof(ch));
+    ch.text = "say \"hi\"";
+    ch.finish_reason = "length";
+    RespDesc d;
+    memset(&d, 0, sizeof(d));
+    d.id = "chatcmpl-x";
+    d.model = "m";
+    d.created = 7;
+    d.choices = &ch;
+    d.n_choices = 1;
+    d.with_usage = 1;
+    d.prompt_tokens = 3;
+    d.completion_tokens = 2;
+    char *whole = resp_json(&d);
+    d.chunk = d.sse = 1;
+    d.with_usage = 0;
+    ch.finish_reason = NULL;
+    char *chunk = resp_json(&d);
+    d.with_usage = 1;
+    d.n_choices = 0;
+    char *usage = resp_json(&d);
+    int ok = whole && chunk && usage &&
+             strcmp(whole, "{\"id\":\"chatcmpl-x\",\"object\":\"chat.completion\",\"created\":7,"
+                    "\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+                    "\"content\":\"say \\\"hi\\\"\"},\"logprobs\":null,\"finish_reason\":\"length\"}],"
+                    "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5,"
+                    "\"prompt_tokens_details\":{\"cached_tokens\":0}}}") == 0 &&
+             strncmp(chunk, "data: {", 7) == 0 && strstr(chunk, "\"chat.completion.chunk\"") &&
+             strstr(chunk, "\"delta\":{\"content\":\"say") && strstr(chunk, "\"finish_reason\":null}]}\n\n") &&
+             strstr(usage, "\"choices\":[],\"usage\":{\"prompt_tokens\":3");
+    if (!ok) printf("    whole=%s\n    chunk=%s    usage=%s", whole, chunk, usage);
+    free(whole); free(chunk); free(usage);
+    if (ok) PASS("resp_json_shapes"); else FAIL("resp_json_shapes", "see above");
 }
 
-/* ── 11. sse_write_done writes [DONE] terminator ────────────────────────── */
-static void test_sse_write_done(void) {
-    int pipefd[2];
-    if (pipe(pipefd) < 0) { FAIL("sse_write_done", "pipe failed"); return; }
-
-    sse_write_done(pipefd[1], "req002");
-    close(pipefd[1]);
-
-    char buf[1024];
-    ssize_t n = read(pipefd[0], buf, sizeof(buf) - 1);
-    close(pipefd[0]);
-    if (n <= 0) { FAIL("sse_write_done", "read failed"); return; }
-    buf[n] = '\0';
-
-    if (!strstr(buf, "[DONE]")) { FAIL("sse_write_done", "missing [DONE]"); return; }
-    if (!strstr(buf, "stop"))   { FAIL("sse_write_done", "missing stop reason"); return; }
-    PASS("sse_write_done");
+/* ── 11. logprob records: parse, both response shapes ─────────────────── */
+static void test_resp_json_logprobs(void) {
+    static char *vocab[] = { "a", "b", "\xE2\x82" /* half a character */ };
+    Tokenizer tok;
+    memset(&tok, 0, sizeof(tok));
+    tok.vocab = vocab;
+    tok.vocab_size = 3;
+    tok.bos_token_id = -1;
+    tok.vocab_type = TN_VOCAB_SPM;   /* pieces are raw UTF-8 */
+    LogprobList l;
+    memset(&l, 0, sizeof(l));
+    l.stride = 3;
+    int ok = lp_list_add_record(&l, "1 -0.5 1 -0.5 0 -1.25") == 0 &&
+             lp_list_add_record(&l, "2 -3 0 -0.1") == 0 &&
+             lp_list_add_record(&l, "x") != 0 && l.n == 2;
+    RespChoice ch;
+    memset(&ch, 0, sizeof(ch));
+    ch.text = "b";
+    ch.lp = &l;
+    ch.lp_to = 2;
+    long off = 0;
+    ch.text_offset = &off;
+    RespDesc d;
+    memset(&d, 0, sizeof(d));
+    d.id = "x";
+    d.tok = &tok;
+    d.choices = &ch;
+    d.n_choices = 1;
+    char *chat = resp_json(&d);
+    d.completions = 1;
+    char *cmpl = resp_json(&d);
+    ok = ok && chat && cmpl &&
+         strstr(chat, "\"logprobs\":{\"content\":[{\"token\":\"b\",\"logprob\":-0.5,\"bytes\":[98],"
+                      "\"top_logprobs\":[{\"token\":\"b\",\"logprob\":-0.5,\"bytes\":[98]},"
+                      "{\"token\":\"a\",\"logprob\":-1.25,\"bytes\":[97]}]},"
+                      "{\"token\":\"\xEF\xBF\xBD\",\"logprob\":-3,\"bytes\":[226,130],"
+                      "\"top_logprobs\":[{\"token\":\"a\",\"logprob\":-0.1,\"bytes\":[97]}]}]}") &&
+         strstr(cmpl, "\"logprobs\":{\"tokens\":[\"b\",\"\xEF\xBF\xBD\"],\"token_logprobs\":[-0.5,-3],"
+                      "\"top_logprobs\":[{\"b\":-0.5,\"a\":-1.25},{\"\xEF\xBF\xBD\":-3,\"a\":-0.1}],"
+                      "\"text_offset\":[0,1]}") && off == 2;
+    if (!ok) printf("    chat=%s\n    cmpl=%s\n", chat, cmpl);
+    free(chat); free(cmpl);
+    lp_list_free(&l);
+    if (ok) PASS("resp_json_logprobs"); else FAIL("resp_json_logprobs", "see above");
 }
 
-/* ── 12. sse JSON escaping of special chars ──────────────────────────────── */
-static void test_sse_json_escaping(void) {
-    int pipefd[2];
-    if (pipe(pipefd) < 0) { FAIL("sse_json_escaping", "pipe failed"); return; }
-
-    sse_write_token(pipefd[1], "r", "say \"hello\"");
-    close(pipefd[1]);
-
-    char buf[2048];
-    ssize_t n = read(pipefd[0], buf, sizeof(buf) - 1);
-    close(pipefd[0]);
-    if (n <= 0) { FAIL("sse_json_escaping", "read failed"); return; }
-    buf[n] = '\0';
-
-    /* The raw " must be escaped as \" in the JSON payload */
-    if (!strstr(buf, "\\\"hello\\\"")) { FAIL("sse_json_escaping", "quotes not escaped"); return; }
-    PASS("sse_json_escaping");
+/* ── 12. logprobs fields are recorded as sent ──────────────────────────── */
+static void test_json_parse_logprobs(void) {
+    ChatRequest a, b, c;
+    chat_request_init(&a); chat_request_init(&b); chat_request_init(&c);
+    chat_request_parse("{\"messages\":[],\"logprobs\":true,\"top_logprobs\":5}", &a);
+    chat_request_parse("{\"prompt\":\"x\",\"logprobs\":3}", &b);
+    chat_request_parse("{\"prompt\":\"x\",\"logprobs\":\"yes\"}", &c);
+    int ok = a.logprobs_kind == 1 && a.logprobs_value == 1 && a.top_logprobs == 5 && !a.invalid &&
+             b.logprobs_kind == 2 && b.logprobs_value == 3 && !b.invalid &&
+             c.invalid && strcmp(c.invalid, "logprobs") == 0;
+    chat_request_free(&a); chat_request_free(&b); chat_request_free(&c);
+    if (ok) PASS("json_parse_logprobs"); else FAIL("json_parse_logprobs", "fields not recorded");
 }
 
 /* ── 13. chat_compile_prompt: buffer exactly full returns TN_OK ─────────── */
@@ -358,8 +394,6 @@ static void test_compile_tiny_buffer(void) {
 static void test_json_parse_unsupported_fields(void) {
     static const struct { const char *extra; const char *field; } cases[] = {
         { "\"n\":2", "n" },
-        { "\"logprobs\":true", "logprobs" },
-        { "\"top_logprobs\":3", "top_logprobs" },
         { "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]", "tools" },
         { "\"functions\":[{\"name\":\"f\"}]", "functions" },
         { "\"tool_choice\":\"required\"", "tool_choice" },
@@ -442,9 +476,9 @@ int main(void) {
     test_template_detect();
     test_compile_chatml();
     test_compile_llama3();
-    test_sse_write_token();
-    test_sse_write_done();
-    test_sse_json_escaping();
+    test_resp_json_shapes();
+    test_resp_json_logprobs();
+    test_json_parse_logprobs();
     test_compile_tiny_buffer();
 
     printf("\n");

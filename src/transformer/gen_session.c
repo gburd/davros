@@ -238,9 +238,10 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
      * else a fresh one per session (the server always passes one). */
     rng_seed(&g->rng_state, gp->seed >= 0 ? (unsigned long long)gp->seed : rng_fresh_seed());
 
-    /* Phase 30: raw-logit copy for log-probabilities of sampled tokens. */
-    g->raw_logits = (gp->compute_logprobs && gp->stats)
-                    ? (float *)malloc((size_t)cfg->vocab_size * sizeof(float)) : NULL;
+    /* Phase 30: raw-logit copy for log-probabilities of sampled tokens (best-of
+     * scores, and the API's "logprobs", which need a tagged callback). */
+    int want_lp = (gp->compute_logprobs && gp->stats) || (gp->token_logprobs && gp->piece_tag);
+    g->raw_logits = want_lp ? (float *)malloc((size_t)cfg->vocab_size * sizeof(float)) : NULL;
     /* Generated-token history for repetition/presence/frequency penalties. */
     if (sampler_penalties_active(g->ss) && g->max_tokens > 0)
         g->gen_history = (int *)malloc((size_t)g->max_tokens * sizeof(int));
@@ -341,6 +342,42 @@ int gen_session_needs_logits(const GenSession *g) {
     return !g->done && g->step >= g->n_prompt - 1;
 }
 
+/* StopEmitFn for a tagged session (gp->piece_tag): "T<tag>" + text to the
+ * caller's callback. */
+static int tagged_emit(const char *text, void *ud) {
+    GenSession *g = (GenSession *)ud;
+    if (!g->callback) return 0;
+    char stack_buf[512];
+    size_t n = strlen(text);
+    char *buf = n + 3 <= sizeof(stack_buf) ? stack_buf : (char *)malloc(n + 3);
+    if (!buf) return 1;   /* out of memory: stop rather than drop text */
+    buf[0] = 'T';
+    buf[1] = (char)g->gp->piece_tag;
+    memcpy(buf + 2, text, n + 1);
+    int rc = g->callback(buf, g->userdata);
+    if (buf != stack_buf) free(buf);
+    return rc;
+}
+
+/* Sends the "L<tag>id lp[ id lp]..." record for the token just sampled
+ * (g->next), from the raw logits of this step (gen_params.h). */
+static int emit_logprob_record(GenSession *g) {
+    const GenerationParams *gp = g->gp;
+    int vocab = g->cfg->vocab_size;
+    int top[LOGPROB_TOP_MAX];
+    int k = gp->top_logprobs > 0 ? logprob_top_k(g->raw_logits, vocab, gp->top_logprobs, top) : 0;
+    char buf[2 + (LOGPROB_TOP_MAX + 1) * 40];
+    size_t o = 0;
+    buf[o++] = 'L';
+    buf[o++] = (char)gp->piece_tag;
+    for (int i = -1; i < k; i++) {
+        int id = i < 0 ? g->next : top[i];
+        double lp = (double)g->raw_logits[id] - g->step_lse;
+        o += (size_t)snprintf(buf + o, sizeof(buf) - o, "%s%d %.9g", i < 0 ? "" : " ", id, lp);
+    }
+    return g->callback ? g->callback(buf, g->userdata) : 0;
+}
+
 int gen_session_consume(GenSession *g, float *logits) {
     if (g->done) return 0;
     const Config *cfg = g->cfg;
@@ -431,9 +468,13 @@ int gen_session_consume(GenSession *g, float *logits) {
         }
         /* Non-EOS token: decode and deliver to callback */
         if (g->tokens_generated == 0) g->gen_start_us = timer_now_us();
-        const char *piece = tokenizer_decode(tok, g->prev_token, g->next);
+        int tagged = gp->piece_tag != 0;
         int stop_requested = 0;
-        if (piece) stop_requested = stop_matcher_feed(&g->stop, piece, g->callback, g->userdata);
+        if (tagged && gp->token_logprobs && g->raw_logits) stop_requested = emit_logprob_record(g);
+        const char *piece = tokenizer_decode(tok, g->prev_token, g->next);
+        if (piece && !stop_requested)
+            stop_requested = stop_matcher_feed(&g->stop, piece, tagged ? tagged_emit : g->callback,
+                                               tagged ? (void *)g : g->userdata);
         if (g->gen_history && g->n_history < g->max_tokens) g->gen_history[g->n_history++] = g->next;
         if (g->raw_logits) g->sum_logprob += (double)g->raw_logits[g->next] - g->step_lse;
         g->tokens_generated++;
@@ -457,7 +498,8 @@ int gen_session_consume(GenSession *g, float *logits) {
 void gen_session_end(GenSession *g) {
     const GenerationParams *gp = g->gp;
     if (g->started) {
-        stop_matcher_flush(&g->stop, g->callback, g->userdata);
+        if (gp && gp->piece_tag) stop_matcher_flush(&g->stop, tagged_emit, g);
+        else stop_matcher_flush(&g->stop, g->callback, g->userdata);
         if (g->pstore && g->cache_eligible) prompt_store_save(g->pstore, g->cfg, g->s, g->pcache);
     }
     stop_matcher_free(&g->stop);

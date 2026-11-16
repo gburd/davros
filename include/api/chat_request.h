@@ -104,12 +104,22 @@ typedef struct {
      * usage either way; recorded for completeness. */
     bool          include_usage;
     /* 2026-11-10: the first OpenAI field the request sets to something this
-     * server cannot honour (n > 1, logprobs, tools, logit_bias,
-     * response_format json_schema, unknown stream_options keys), or NULL.
+     * server cannot honour (n > 1, tools, logit_bias, response_format
+     * json_schema, unknown stream_options keys), or NULL.
      * The server answers 400 naming it instead of ignoring it. Unknown keys
      * are not recorded here: they stay ignored. Static strings. */
     const char   *unsupported;      /* the field ("param" in the error) */
     const char   *unsupported_why;  /* the message */
+    /* The first field whose value is out of range or of the wrong type
+     * (400 invalid_request_error naming it), or NULL. Static strings. */
+    const char   *invalid;
+    const char   *invalid_why;
+    /* "logprobs": chat sends a boolean, /v1/completions an integer N (top N
+     * alternatives); which one the endpoint accepts is checked by the
+     * server. logprobs_kind 0 = absent or null, 1 = boolean, 2 = number. */
+    int           logprobs_kind;
+    int           logprobs_value;
+    int           top_logprobs;     /* chat "top_logprobs" (0 when absent) */
 } ChatRequest;
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */

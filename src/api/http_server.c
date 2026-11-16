@@ -82,6 +82,7 @@
 #include "api/json_fields.h"
 #include "api/tokenize_endpoint.h"
 #include "sampling/rng.h"
+#include "sampling/logprob.h"
 #include "api/json_write.h"
 #include "engine/engine.h"
 #include "engine/batch_core.h"
@@ -832,6 +833,21 @@ static int exclusive_piece(const char *piece, void *ud) {
     return engine_job_piece((EngineJob *)ud, piece);
 }
 
+/* For best-of and tree search, which deliver plain text: frames it the way
+ * a tagged session does ("T<tag>" + text, gen_params.h piece_tag). */
+static int exclusive_plain_piece(const char *piece, void *ud) {
+    EngineJob *job = (EngineJob *)ud;
+    size_t n = strlen(piece);
+    char *buf = (char *)malloc(n + 3);
+    if (!buf) return 1;
+    buf[0] = 'T';
+    buf[1] = (char)job->gp.piece_tag;
+    memcpy(buf + 2, piece, n + 1);
+    int rc = engine_job_piece(job, buf);
+    free(buf);
+    return rc;
+}
+
 static int exclusive_abort(void *ud) {
     return engine_job_cancelled((EngineJob *)ud);
 }
@@ -916,6 +932,10 @@ static void run_exclusive(EngineJob *job, void *ud) {
         prefix_cache_reset(&ctx->prefix_cache);   /* KV is about to be overwritten */
     }
 
+    /* Best-of and tree search run sessions of their own and hand back
+     * plain text (they are never combined with logprobs: chat_job_build). */
+    GenerationParams plain = *gp;
+    plain.piece_tag = 0;
     if (job->mcts.simulations > 0) {
         const char *question = "";
         for (int i = req->num_messages - 1; i >= 0; i--)
@@ -924,14 +944,14 @@ static void run_exclusive(EngineJob *job, void *ud) {
                 break;
             }
         if (generate_mcts(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg, ctx->tok, ctx->tp,
-                          job->prompt, question, gp, &job->mcts, ctx->prm, exclusive_piece, job,
+                          job->prompt, question, &plain, &job->mcts, ctx->prm, exclusive_plain_piece, job,
                           exclusive_abort, &job->mcts_result) != TN_OK &&
             job->stats.completion_tokens == 0)
             job->stats.finish_reason = GEN_FINISH_ERROR;
     } else if (job->best_of > 1) {
         generate_best_of(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg,
-                         ctx->tok, ctx->tp, job->prompt, gp, job->best_of, BEST_OF_SCORE_MEAN_LOGPROB,
-                         exclusive_piece, job, exclusive_abort, &job->best_of_result);
+                         ctx->tok, ctx->tp, job->prompt, &plain, job->best_of, BEST_OF_SCORE_MEAN_LOGPROB,
+                         exclusive_plain_piece, job, exclusive_abort, &job->best_of_result);
     } else {
         generate_ex(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg,
                     ctx->tok, ctx->tp, job->prompt, gp, exclusive_piece, job);
@@ -969,6 +989,17 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     request_params_resolve(req, &ctx->server_config.gen_defaults, api_max_tokens_limit(ctx), &job->gp);
     /* Per-request templates only when the operator allows them. */
     if (!ctx->server_config.allow_request_template) job->gp.chat_template = NULL;
+    /* Every piece comes framed (chat_out_pieces); logprobs per endpoint:
+     * chat "logprobs": true + "top_logprobs" N, completions "logprobs": N. */
+    job->gp.piece_tag = 1;
+    if (cj->completions ? req->logprobs_kind == 2 : req->logprobs_value == 1) {
+        job->gp.token_logprobs = true;
+        job->gp.top_logprobs = cj->completions ? req->logprobs_value : req->top_logprobs;
+        if (best_of > 1 || job->mcts.simulations > 0) {
+            *why = "logprobs cannot be combined with best_of or mcts";
+            return 400;
+        }
+    }
 
     if (cj->completions) {
         /* /v1/completions: the prompt is fed as it is (BOS + text), no chat
@@ -1068,49 +1099,62 @@ typedef struct ChatOut {
     char        *accum;            /* non-streaming text */
     size_t       accum_len, accum_cap;
     long long    tokens_emitted;
+    /* "logprobs": rows received from the session (framed pieces, gen_params.h
+     * piece_tag); lp_sent rows already streamed, lp_offset the completions
+     * text_offset of the next one. */
+    int          want_lp;
+    LogprobList  lp;
+    int          lp_sent;
+    long         lp_offset;
     /* Serving metrics (xtc_clock_mono ns): arrival, start, first and last token. */
     int64_t      t_arrival, t_started, t_first, t_last;
     char         ok_headers[640];  /* extra_headers + X-Davros-Seed, for 200 responses */
 } ChatOut;
 
-/* /v1/completions output (OpenAI text_completion shape, as vLLM and
- * llama.cpp's server emit it; `vllm bench serve --backend openai` reads it). */
-static char *completion_json(const ChatJob *cj, const char *text, const char *finish_reason,
-                             int with_usage) {
+/* A response body or chunk for this request (api/sse_stream.h shapes). text
+ * NULL with !usage: a chunk without content (finish_reason only). */
+static char *chat_out_json(ChatOut *o, const char *text, const char *finish_reason,
+                           int usage, int chunk) {
+    const ChatJob *cj = o->cj;
     const GenerationStats *gs = &cj->job.stats;
-    JsonBuf jb;
-    jb_init(&jb);
-    jb_raw(&jb, "{\"id\":"); jb_str(&jb, cj->job.public_id);
-    jb_raw(&jb, ",\"object\":\"text_completion\",\"created\":"); jb_int(&jb, (long long)time(NULL));
-    jb_raw(&jb, ",\"model\":"); jb_str(&jb, cj->ctx->server_config.model_id ? cj->ctx->server_config.model_id : "local");
-    jb_raw(&jb, ",\"choices\":[");
-    if (text) {
-        jb_raw(&jb, "{\"index\":0,\"text\":"); jb_str(&jb, text);
-        jb_raw(&jb, ",\"logprobs\":null,\"finish_reason\":");
-        if (finish_reason) jb_str(&jb, finish_reason); else jb_raw(&jb, "null");
-        jb_raw(&jb, "}");
+    RespChoice ch;
+    memset(&ch, 0, sizeof(ch));
+    ch.text = text;
+    ch.finish_reason = finish_reason;
+    if (o->want_lp && (!chunk || o->lp.n > o->lp_sent)) {
+        ch.lp = &o->lp;
+        ch.lp_from = chunk ? o->lp_sent : 0;
+        ch.lp_to = o->lp.n;
+        ch.text_offset = &o->lp_offset;
+        if (chunk) o->lp_sent = o->lp.n;
     }
-    jb_raw(&jb, "]");
-    if (with_usage) {
-        jb_raw(&jb, ",\"usage\":{\"prompt_tokens\":"); jb_int(&jb, gs->prompt_tokens);
-        jb_raw(&jb, ",\"completion_tokens\":"); jb_int(&jb, gs->completion_tokens);
-        jb_raw(&jb, ",\"total_tokens\":"); jb_int(&jb, gs->prompt_tokens + gs->completion_tokens);
-        jb_raw(&jb, ",\"prompt_tokens_details\":{\"cached_tokens\":"); jb_int(&jb, gs->cached_tokens);
-        jb_raw(&jb, "}}");
-    }
-    jb_raw(&jb, "}");
-    return jb_finish(&jb);
+    RespDesc d;
+    memset(&d, 0, sizeof(d));
+    d.id = cj->job.public_id;
+    d.model = cj->ctx->server_config.model_id ? cj->ctx->server_config.model_id : "local";
+    d.created = (long long)time(NULL);
+    d.completions = cj->completions;
+    d.chunk = chunk;
+    d.sse = chunk;
+    d.tok = cj->ctx->tok;
+    /* The usage chunk of a stream has no choices (OpenAI's include_usage shape). */
+    d.choices = &ch;
+    d.n_choices = chunk && usage ? 0 : 1;
+    d.with_usage = usage;
+    d.prompt_tokens = gs->prompt_tokens;
+    d.completion_tokens = gs->completion_tokens;
+    d.cached_tokens = gs->cached_tokens;
+    return resp_json(&d);
 }
 
-/* One SSE event "data: <json>\n\n". Returns 0, or -1 when the client left. */
-static int sse_event(Conn *c, char *json, int64_t dl) {
-    if (!json) return -1;
-    c->out = json;
-    int rc = conn_write_all(c->fd, "data: ", 6, dl) == 0 &&
-             conn_write_all(c->fd, json, strlen(json), dl) == 0 &&
-             conn_write_all(c->fd, "\n\n", 2, dl) == 0 ? 0 : -1;
+/* Writes one SSE event built by chat_out_json (freed here). Returns 0, or -1
+ * when the client left. */
+static int sse_event(Conn *c, char *ev, int64_t dl) {
+    if (!ev) return -1;
+    c->out = ev;
+    int rc = conn_write_all(c->fd, ev, strlen(ev), dl);
     c->out = NULL;
-    free(json);
+    free(ev);
     return rc;
 }
 
@@ -1139,7 +1183,8 @@ static void cancel_own_job(ChatOut *o) {
  * left the engine together). */
 static void chat_out_timing(ChatOut *o, const char *p, size_t len) {
     int k = 0;
-    for (const char *q = p, *e = p + len; q < e; q += strnlen(q, (size_t)(e - q)) + 1) k++;
+    for (const char *q = p, *e = p + len; q < e; q += strnlen(q, (size_t)(e - q)) + 1)
+        k += q[0] == 'T';   /* text pieces, not logprob records */
     if (k == 0) return;
     int64_t now = xtc_clock_mono();
     if (!o->t_first) {
@@ -1152,40 +1197,53 @@ static void chat_out_timing(ChatOut *o, const char *p, size_t len) {
     o->t_last = now;
 }
 
+/* Appends generated text for a whole (non-streamed) response. */
+static void chat_out_accum(ChatOut *o, const char *p, size_t n) {
+    if (o->accum_len + n + 1 > o->accum_cap) {
+        size_t cap = o->accum_cap ? o->accum_cap * 2 : 4096;
+        while (cap < o->accum_len + n + 1) cap *= 2;
+        char *nb = (char *)realloc(o->accum, cap);
+        if (!nb) { o->client_gone = 1; cancel_own_job(o); return; }
+        o->accum = nb;
+        o->accum_cap = cap;
+    }
+    memcpy(o->accum + o->accum_len, p, n);
+    o->accum_len += n;
+    o->accum[o->accum_len] = '\0';
+}
+
+/* Delivers NUL-separated pieces to the client (or the accumulator). Every
+ * piece is framed (piece_tag, gen_params.h): "T<tag>" + text, or "L<tag>" +
+ * a logprob record, which is kept and goes out with the next text. */
 static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
     chat_out_timing(o, p, len);
     const char *end = p + len;
-    const char *raw_id = o->cj->job.public_id + strlen(o->cj->completions ? "cmpl-" : "chatcmpl-");
     while (p < end) {
         size_t n = strnlen(p, (size_t)(end - p));
+        const char *piece = p;
+        p += n + 1;
+        if (n < 2) continue;
+        if (piece[0] == 'L') {
+            if (o->want_lp && lp_list_add_record(&o->lp, piece + 2) != 0) {
+                o->client_gone = 1;   /* out of memory: give up on this reply */
+                cancel_own_job(o);
+            }
+            continue;
+        }
+        const char *text = piece + 2;
         o->tokens_emitted++;
         if (o->client_gone) { /* drop */ }
         else if (o->stream) {
             chat_out_headers(o);
             /* 2026-10-22: a failed write means the client left — stop instead
              * of generating the rest of the reply for nobody. */
-            int wrc = o->cj->completions
-                      ? sse_event(o->c, completion_json(o->cj, p, NULL, 0), io_deadline(o->ctx))
-                      : sse_write_token_dl(o->c->fd, raw_id, p, io_deadline(o->ctx));
-            if (wrc < 0) {
+            if (sse_event(o->c, chat_out_json(o, text, NULL, 0, 1), io_deadline(o->ctx)) < 0) {
                 o->client_gone = 1;
                 cancel_own_job(o);
             }
         } else {
-            if (o->accum_len + n + 1 > o->accum_cap) {
-                size_t cap = o->accum_cap ? o->accum_cap * 2 : 4096;
-                while (cap < o->accum_len + n + 1) cap *= 2;
-                char *nb = (char *)realloc(o->accum, cap);
-                if (!nb) { o->client_gone = 1; cancel_own_job(o); }
-                else { o->accum = nb; o->accum_cap = cap; }
-            }
-            if (!o->client_gone) {
-                memcpy(o->accum + o->accum_len, p, n);
-                o->accum_len += n;
-                o->accum[o->accum_len] = '\0';
-            }
+            chat_out_accum(o, text, n - 2);
         }
-        p += n + 1;
     }
 }
 
@@ -1204,7 +1262,6 @@ static void chat_out_finish(ChatOut *o) {
         r.cache_eligible = job->use_cache;
         metrics_record_generation(&o->ctx->metrics, &r);
     }
-    const char *raw_id = job->public_id + strlen(o->cj->completions ? "cmpl-" : "chatcmpl-");
     const char *finish_reason = gen_finish_reason_str(gs->finish_reason);
     metrics_add_tokens(&o->ctx->metrics, o->tokens_emitted);
     if (o->client_gone) return;
@@ -1223,28 +1280,18 @@ static void chat_out_finish(ChatOut *o) {
         else send_error_ex(o->c, bad_prompt ? 400 : 500, why, o->extra_headers);
         return;
     }
-    if (o->stream && o->cj->completions) {
-        /* finish_reason on its own chunk, then (always) a usage chunk with
-         * no choices, as vLLM sends for stream_options.include_usage. */
+    if (o->stream) {
+        /* finish_reason on its own chunk (with any log-probabilities still
+         * held), then (always) a usage chunk with no choices, as vLLM sends
+         * for stream_options.include_usage. */
         chat_out_headers(o);
         int64_t dl = io_deadline(o->ctx);
-        if (sse_event(o->c, completion_json(o->cj, "", finish_reason, 0), dl) == 0 &&
-            sse_event(o->c, completion_json(o->cj, NULL, NULL, 1), dl) == 0)
+        if (sse_event(o->c, chat_out_json(o, o->cj->completions ? "" : NULL, finish_reason, 0, 1), dl) == 0 &&
+            sse_event(o->c, chat_out_json(o, NULL, NULL, 1, 1), dl) == 0)
             (void)conn_write_all(o->c->fd, "data: [DONE]\n\n", 14, dl);
-    } else if (o->stream) {
-        chat_out_headers(o);
-        sse_write_done_dl(o->c->fd, raw_id, finish_reason, gs->prompt_tokens,
-                          gs->completion_tokens, gs->cached_tokens, io_deadline(o->ctx));
-    } else if (o->cj->completions) {
-        char *json = o->c->out = completion_json(o->cj, o->accum ? o->accum : "", finish_reason, 1);
-        send_response_ex(o->c, 200, "application/json", json, 0, o->ok_headers);
-        o->c->out = NULL;
-        free(json);
     } else {
         /* 2026-07-15: build the JSON body first so Content-Length is right. */
-        char *json = sse_format_full_response_ex(raw_id, o->accum ? o->accum : "", finish_reason,
-                                                 gs->prompt_tokens, gs->completion_tokens,
-                                                 gs->cached_tokens);
+        char *json = chat_out_json(o, o->accum ? o->accum : "", finish_reason, 1, 0);
         if (json && job->mcts.simulations > 0) json = append_mcts_json(json, &job->mcts_result);
         else if (json && job->best_of > 1) json = append_best_of_json(json, &job->best_of_result);
         o->c->out = json;
@@ -1301,6 +1348,24 @@ static int completion_prompt(const char *body, ChatJob *cj, const char **why) {
     return 0;
 }
 
+/* Range and type checks of the logprob fields, per endpoint (vLLM's
+ * check_logprobs): sets req->invalid. */
+static void logprobs_check(ChatRequest *req, int completions) {
+    if (completions) {
+        if (req->logprobs_kind == 1)
+            req->invalid = "logprobs", req->invalid_why = "logprobs must be an integer (0..20) on /v1/completions";
+        else if (req->logprobs_kind == 2 && (req->logprobs_value < 0 || req->logprobs_value > LOGPROB_TOP_MAX))
+            req->invalid = "logprobs", req->invalid_why = "logprobs must be between 0 and 20";
+        return;
+    }
+    if (req->logprobs_kind == 2)
+        req->invalid = "logprobs", req->invalid_why = "logprobs must be a boolean on /v1/chat/completions";
+    else if (req->top_logprobs < 0 || req->top_logprobs > LOGPROB_TOP_MAX)
+        req->invalid = "top_logprobs", req->invalid_why = "top_logprobs must be between 0 and 20";
+    else if (req->top_logprobs > 0 && req->logprobs_value != 1)
+        req->invalid = "top_logprobs", req->invalid_why = "top_logprobs requires logprobs: true";
+}
+
 static void handle_chat_completions(Conn *c, const char *body_start, size_t body_len,
                                     ApiContext *ctx, const char *extra_headers, int completions) {
     int64_t t_arrival = xtc_clock_mono();   /* TTFT / e2e start: the body is read */
@@ -1354,6 +1419,15 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         send_error_ex(c, 400, "No messages in request", extra_headers);
         return;
     }
+    if (!cj->req.invalid) logprobs_check(&cj->req, completions);
+    if (cj->req.invalid) {
+        char eb[384];
+        snprintf(eb, sizeof(eb),
+                 "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\",\"param\":\"%s\"}}",
+                 cj->req.invalid_why, cj->req.invalid);
+        send_response_ex(c, 400, "application/json", eb, 0, extra_headers);
+        return;
+    }
     if (cj->req.unsupported) {
         /* A known field set to something this server cannot do: refuse it
          * (OpenAI error shape, "param" names the field) rather than return
@@ -1395,6 +1469,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     snprintf(o->ok_headers, sizeof(o->ok_headers), "%sX-Davros-Seed: %lld\r\n",
              extra_headers ? extra_headers : "", cj->job.gp.seed);
     o->stream = cj->req.stream;
+    o->want_lp = cj->job.gp.token_logprobs;
+    o->lp.stride = 1 + cj->job.gp.top_logprobs;
     int owned = 0;                  /* the engine handed the job back */
     while (!owned) {
         /* Wait for engine messages; also notice the client hanging up. */
@@ -1766,6 +1842,7 @@ static void request_release(void *arg) {
         }
         if (o->job_state == CJ_OURS) chat_job_free(&o->cj->job);
         free(o->accum);
+        lp_list_free(&o->lp);
         free(o);
         c->chat = NULL;
     }

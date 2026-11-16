@@ -1,175 +1,211 @@
 /*
- * Phase 21 — OpenAI-Compatible API Layer
- * src/api/sse_stream.c
- *
- * Server-Sent Events (SSE) helpers — format and write OpenAI-compatible
- * streaming/non-streaming responses to a file descriptor.
+ * api/sse_stream.c — see api/sse_stream.h.
  */
 
 #include "api/sse_stream.h"
-#include "api/conn_io.h"
-#include <stdio.h>
+#include "api/json_write.h"
+#include "tokenizer/unicode.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
-/* ── JSON string escaping ────────────────────────────────────────────────── */
+/* vLLM's floor for a log-probability (-inf is not JSON). */
+#define LP_FLOOR -9999.0
 
-/*
- * Escape src into dst, adding JSON \-escapes for special characters.
- * dst must have at least (3*src_len + 3) bytes available in the worst case.
- * Returns pointer past end of written content in dst (does NOT NUL-terminate).
- */
-static char *json_escape(char *dst, const char *src) {
-    while (*src) {
-        unsigned char c = (unsigned char)*src++;
-        switch (c) {
-            case '"':  *dst++ = '\\'; *dst++ = '"';  break;
-            case '\\': *dst++ = '\\'; *dst++ = '\\'; break;
-            case '\n': *dst++ = '\\'; *dst++ = 'n';  break;
-            case '\r': *dst++ = '\\'; *dst++ = 'r';  break;
-            case '\t': *dst++ = '\\'; *dst++ = 't';  break;
-            default:
-                if (c < 0x20) {
-                    /* Control character: emit \uXXXX */
-                    dst += sprintf(dst, "\\u%04x", (unsigned)c);
-                } else {
-                    *dst++ = (char)c;
-                }
-                break;
-        }
+int lp_list_add_record(LogprobList *l, const char *rec) {
+    if (!l || !rec || l->stride < 1) return -1;
+    if (l->n == l->cap) {
+        int cap = l->cap ? l->cap * 2 : 64;
+        LpPair *nv = (LpPair *)realloc(l->v, (size_t)cap * (size_t)l->stride * sizeof(LpPair));
+        if (!nv) return -1;
+        l->v = nv;
+        l->cap = cap;
     }
-    return dst;
+    LpPair *row = l->v + (size_t)l->n * (size_t)l->stride;
+    for (int i = 0; i < l->stride; i++) { row[i].id = -1; row[i].lp = NAN; }
+    const char *p = rec;
+    for (int i = 0; i < l->stride && *p; i++) {
+        char *end = NULL;
+        long id = strtol(p, &end, 10);
+        if (end == p) return -1;
+        p = end;
+        float lp = strtof(p, &end);
+        if (end == p) return -1;
+        p = end;
+        row[i].id = (int)id;
+        row[i].lp = lp;
+        while (*p == ' ') p++;
+    }
+    if (row[0].id < 0) return -1;
+    l->n++;
+    return 0;
 }
 
-/* Writes everything (conn_io: parks the fiber on a full socket); returns
- * the byte count or -1. */
-static int write_all(int fd, const char *buf, size_t len, int64_t deadline_ns) {
-    return conn_write_all(fd, buf, len, deadline_ns) == 0 ? (int)len : -1;
+void lp_list_free(LogprobList *l) {
+    if (!l) return;
+    free(l->v);
+    memset(l, 0, sizeof(*l));
 }
 
-/* ── Public API ──────────────────────────────────────────────────────────── */
-
-int sse_write_token(int fd, const char *id, const char *token_text) {
-    return sse_write_token_dl(fd, id, token_text, 0);
+/* A token's text for logprobs: its piece decoded on its own, with invalid
+ * UTF-8 (a byte token, half a character) replaced by U+FFFD so the JSON
+ * stays valid; the exact bytes go in "bytes". Writes the raw bytes to raw
+ * (cap 512) and the cleaned text to text (cap 4 * 512). */
+static void token_text(const Tokenizer *tok, int id, char *raw, char *text) {
+    const char *piece = tokenizer_decode((Tokenizer *)tok, -1, id);
+    size_t n = strlen(piece);
+    if (n > 511) n = 511;
+    memcpy(raw, piece, n);
+    raw[n] = '\0';
+    size_t o = 0;
+    for (size_t i = 0; i < n;) {
+        size_t adv = 1;
+        uint32_t cp = tn_utf8_decode(raw + i, n - i, &adv);
+        /* A cut-off sequence is one U+FFFD with its continuation bytes, as
+         * Python's decode(errors="replace") gives it. */
+        if (cp == TN_UNI_REPLACEMENT && adv == 1)
+            for (size_t want = tn_utf8_len((unsigned char)raw[i]);
+                 adv < want && i + adv < n && ((unsigned char)raw[i + adv] & 0xC0) == 0x80; adv++) {}
+        o += (size_t)tn_utf8_encode(cp, text + o);
+        i += adv;
+    }
+    text[o] = '\0';
 }
 
-int sse_write_token_dl(int fd, const char *id, const char *token_text, int64_t deadline_ns) {
-    if (!token_text || !id) return -1;
-
-    /* Worst case every byte is a control char -> \uXXXX (6x). Pieces are
-     * usually a few bytes, but stop-sequence hold-back can release a longer
-     * chunk at once, so size from the input instead of a fixed buffer
-     * (2026-10-18: was a fixed char[1024] with an unchecked escape loop). */
-    size_t tl = strlen(token_text);
-    size_t cap = tl * 6 + 256 + strlen(id);
-    char stack_buf[2048];
-    char *buf = cap <= sizeof(stack_buf) ? stack_buf : (char *)malloc(cap);
-    if (!buf) return -1;
-
-    int head = snprintf(buf, cap,
-        "data: {\"id\":\"chatcmpl-%s\","
-             "\"object\":\"chat.completion.chunk\","
-             "\"choices\":[{\"index\":0,"
-                          "\"delta\":{\"content\":\"", id);
-    if (head < 0 || (size_t)head >= cap) { if (buf != stack_buf) free(buf); return -1; }
-    char *end = json_escape(buf + head, token_text);
-    static const char tail[] = "\"},\"finish_reason\":null}]}\n\n";
-    memcpy(end, tail, sizeof(tail) - 1);
-    end += sizeof(tail) - 1;
-
-    int rc = write_all(fd, buf, (size_t)(end - buf), deadline_ns);
-    if (buf != stack_buf) free(buf);
-    return rc;
+static long utf8_codepoints(const char *s) {
+    long n = 0;
+    for (; *s; s++) if (((unsigned char)*s & 0xC0) != 0x80) n++;
+    return n;
 }
 
-int sse_write_done_ex(int fd, const char *id, const char *finish_reason,
-                      int prompt_tokens, int completion_tokens, int cached_tokens) {
-    return sse_write_done_dl(fd, id, finish_reason, prompt_tokens, completion_tokens,
-                             cached_tokens, 0);
+static void jb_lp(JsonBuf *jb, float lp) {
+    double v = (double)lp;
+    jb_num(jb, isnan(v) ? LP_FLOOR : v < LP_FLOOR ? LP_FLOOR : v);
 }
 
-int sse_write_done_dl(int fd, const char *id, const char *finish_reason,
-                      int prompt_tokens, int completion_tokens, int cached_tokens,
-                      int64_t deadline_ns) {
-    if (!id) return -1;
-    if (!finish_reason) finish_reason = "stop";
-
-    char buf[768];
-    int n = snprintf(buf, sizeof(buf),
-        "data: {\"id\":\"chatcmpl-%s\","
-             "\"object\":\"chat.completion.chunk\","
-             "\"choices\":[{\"index\":0,"
-                          "\"delta\":{},"
-                          "\"finish_reason\":\"%s\"}],"
-             "\"usage\":{\"prompt_tokens\":%d,"
-                       "\"completion_tokens\":%d,"
-                       "\"total_tokens\":%d,"
-                       "\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n\n"
-        "data: [DONE]\n\n",
-        id, finish_reason, prompt_tokens, completion_tokens,
-        prompt_tokens + completion_tokens, cached_tokens);
-    if (n < 0 || (size_t)n >= sizeof(buf)) return -1;
-    return write_all(fd, buf, (size_t)n, deadline_ns);
+static void jb_bytes(JsonBuf *jb, const char *raw) {
+    jb_raw(jb, "[");
+    for (const unsigned char *p = (const unsigned char *)raw; *p; p++) {
+        if (p != (const unsigned char *)raw) jb_raw(jb, ",");
+        jb_int(jb, *p);
+    }
+    jb_raw(jb, "]");
 }
 
-int sse_write_done(int fd, const char *id) {
-    return sse_write_done_ex(fd, id, "stop", 0, 0, 0);
+/* Chat: {"content":[{"token","logprob","bytes","top_logprobs":[...]}, ...]} */
+static void chat_logprobs(JsonBuf *jb, const RespDesc *d, const RespChoice *c) {
+    char raw[512], text[2048];
+    jb_raw(jb, "{\"content\":[");
+    for (int r = c->lp_from; r < c->lp_to; r++) {
+        const LpPair *row = c->lp->v + (size_t)r * (size_t)c->lp->stride;
+        if (r > c->lp_from) jb_raw(jb, ",");
+        for (int i = 0; i < c->lp->stride; i++) {
+            if (row[i].id < 0) continue;
+            if (i == 1) jb_raw(jb, ",\"top_logprobs\":[");
+            else if (i > 1) jb_raw(jb, ",");
+            token_text(d->tok, row[i].id, raw, text);
+            jb_raw(jb, "{\"token\":"); jb_str(jb, text);
+            jb_raw(jb, ",\"logprob\":"); jb_lp(jb, row[i].lp);
+            jb_raw(jb, ",\"bytes\":"); jb_bytes(jb, raw);
+            if (i > 0) jb_raw(jb, "}");
+        }
+        if (c->lp->stride < 2 || row[1].id < 0) jb_raw(jb, ",\"top_logprobs\":[");
+        jb_raw(jb, "]}");
+    }
+    jb_raw(jb, "]}");
 }
 
-char *sse_format_full_response_ex(const char *id, const char *full_text,
-                                  const char *finish_reason,
-                                  int prompt_tokens, int completion_tokens,
-                                  int cached_tokens) {
-    if (!id || !full_text) return NULL;
-    if (!finish_reason) finish_reason = "stop";
-
-    /* Allocate escaped output buffer.  Upper bound: control characters (<0x20)
-     * expand to \uXXXX (6 bytes each); all other special chars need at most 2
-     * bytes (e.g. \" or \\).  6× src_len covers the worst-case scenario. */
-    size_t src_len = strlen(full_text);
-    size_t esc_cap = src_len * 6 + 4;
-    char  *escaped = (char *)malloc(esc_cap);
-    if (!escaped) return NULL;
-
-    char *end = json_escape(escaped, full_text);
-    *end = '\0';
-    size_t esc_len = (size_t)(end - escaped);
-
-    /* Build response JSON */
-    size_t buf_cap = esc_len + 640;
-    char  *buf     = (char *)malloc(buf_cap);
-    if (!buf) { free(escaped); return NULL; }
-
-    int n = snprintf(buf, buf_cap,
-        "{\"id\":\"chatcmpl-%s\","
-         "\"object\":\"chat.completion\","
-         "\"choices\":[{\"index\":0,"
-                      "\"message\":{\"role\":\"assistant\","
-                                   "\"content\":\"%.*s\"},"
-                      "\"finish_reason\":\"%s\"}],"
-         "\"usage\":{\"prompt_tokens\":%d,"
-                   "\"completion_tokens\":%d,"
-                   "\"total_tokens\":%d,"
-                   "\"prompt_tokens_details\":{\"cached_tokens\":%d}}}",
-        id,
-        (int)esc_len, escaped, finish_reason,
-        prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-        cached_tokens);
-
-    free(escaped);
-    if (n < 0 || (size_t)n >= buf_cap) { free(buf); return NULL; }
-    return buf;
+/* Completions: {"tokens","token_logprobs","top_logprobs","text_offset"};
+ * top_logprobs holds the token itself and the top N (OpenAI's N + 1),
+ * null for a token without a log-probability. */
+static void completion_logprobs(JsonBuf *jb, const RespDesc *d, const RespChoice *c) {
+    char raw[512], text[2048];
+    int stride = c->lp->stride;
+    jb_raw(jb, "{\"tokens\":[");
+    for (int r = c->lp_from; r < c->lp_to; r++) {
+        if (r > c->lp_from) jb_raw(jb, ",");
+        token_text(d->tok, c->lp->v[(size_t)r * (size_t)stride].id, raw, text);
+        jb_str(jb, text);
+    }
+    jb_raw(jb, "],\"token_logprobs\":[");
+    for (int r = c->lp_from; r < c->lp_to; r++) {
+        const LpPair *row = c->lp->v + (size_t)r * (size_t)stride;
+        if (r > c->lp_from) jb_raw(jb, ",");
+        if (isnan(row[0].lp)) jb_raw(jb, "null"); else jb_lp(jb, row[0].lp);
+    }
+    jb_raw(jb, "],\"top_logprobs\":[");
+    for (int r = c->lp_from; r < c->lp_to; r++) {
+        const LpPair *row = c->lp->v + (size_t)r * (size_t)stride;
+        if (r > c->lp_from) jb_raw(jb, ",");
+        if (isnan(row[0].lp)) { jb_raw(jb, "null"); continue; }
+        jb_raw(jb, "{");
+        int first = 1;
+        for (int i = 0; i < stride; i++) {
+            if (row[i].id < 0 || (i > 0 && row[i].id == row[0].id)) continue;
+            token_text(d->tok, row[i].id, raw, text);
+            if (!first) jb_raw(jb, ",");
+            first = 0;
+            jb_key(jb, text);
+            jb_lp(jb, row[i].lp);
+        }
+        jb_raw(jb, "}");
+    }
+    jb_raw(jb, "],\"text_offset\":[");
+    long off = c->text_offset ? *c->text_offset : 0;
+    for (int r = c->lp_from; r < c->lp_to; r++) {
+        if (r > c->lp_from) jb_raw(jb, ",");
+        jb_int(jb, off);
+        token_text(d->tok, c->lp->v[(size_t)r * (size_t)stride].id, raw, text);
+        off += utf8_codepoints(text);
+    }
+    if (c->text_offset) *c->text_offset = off;
+    jb_raw(jb, "]}");
 }
 
-char *sse_format_full_response(const char *id, const char *full_text) {
-    return sse_format_full_response_ex(id, full_text, "stop", 0, 0, 0);
+static void choice_json(JsonBuf *jb, const RespDesc *d, const RespChoice *c) {
+    jb_raw(jb, "{\"index\":"); jb_int(jb, c->index);
+    if (d->completions) {
+        jb_raw(jb, ",\"text\":"); jb_str(jb, c->text ? c->text : "");
+    } else if (d->chunk) {
+        jb_raw(jb, ",\"delta\":{");
+        if (c->text) { jb_key(jb, "content"); jb_str(jb, c->text); }
+        jb_raw(jb, "}");
+    } else {
+        jb_raw(jb, ",\"message\":{\"role\":\"assistant\",\"content\":");
+        jb_str(jb, c->text ? c->text : "");
+        jb_raw(jb, "}");
+    }
+    jb_raw(jb, ",\"logprobs\":");
+    if (!c->lp) jb_raw(jb, "null");
+    else if (d->completions) completion_logprobs(jb, d, c);
+    else chat_logprobs(jb, d, c);
+    jb_raw(jb, ",\"finish_reason\":");
+    if (c->finish_reason) jb_str(jb, c->finish_reason); else jb_raw(jb, "null");
+    jb_raw(jb, "}");
 }
 
-int sse_write_full_response(int fd, const char *id, const char *full_text) {
-    char *json = sse_format_full_response(id, full_text);
-    if (!json) return -1;
-    int written = write_all(fd, json, strlen(json), 0);
-    free(json);
-    return written;
+char *resp_json(const RespDesc *d) {
+    JsonBuf jb;
+    jb_init(&jb);
+    if (d->sse) jb_raw(&jb, "data: ");
+    jb_raw(&jb, "{\"id\":"); jb_str(&jb, d->id);
+    jb_raw(&jb, ",\"object\":");
+    jb_str(&jb, d->completions ? "text_completion" : d->chunk ? "chat.completion.chunk" : "chat.completion");
+    jb_raw(&jb, ",\"created\":"); jb_int(&jb, d->created);
+    jb_raw(&jb, ",\"model\":"); jb_str(&jb, d->model ? d->model : "local");
+    jb_raw(&jb, ",\"choices\":[");
+    for (int i = 0; i < d->n_choices; i++) {
+        if (i) jb_raw(&jb, ",");
+        choice_json(&jb, d, &d->choices[i]);
+    }
+    jb_raw(&jb, "]");
+    if (d->with_usage) {
+        jb_raw(&jb, ",\"usage\":{\"prompt_tokens\":"); jb_int(&jb, d->prompt_tokens);
+        jb_raw(&jb, ",\"completion_tokens\":"); jb_int(&jb, d->completion_tokens);
+        jb_raw(&jb, ",\"total_tokens\":"); jb_int(&jb, d->prompt_tokens + d->completion_tokens);
+        jb_raw(&jb, ",\"prompt_tokens_details\":{\"cached_tokens\":"); jb_int(&jb, d->cached_tokens);
+        jb_raw(&jb, "}}");
+    }
+    jb_raw(&jb, d->sse ? "}\n\n" : "}");
+    return jb_finish(&jb);
 }

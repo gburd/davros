@@ -4,10 +4,21 @@
 /*
  * logprob.h — log-probabilities of sampled tokens under the model's raw
  * (temperature-1, unpenalised) distribution. Used to score candidates for
- * Phase 30 best-of-N selection and reported in usage stats.
+ * Phase 30 best-of-N selection, reported in usage stats, and returned to API
+ * clients as "logprobs" (vLLM's default logprobs mode, raw_logprobs).
  */
+
+/* Most alternatives one position reports (OpenAI's top_logprobs limit). */
+#define LOGPROB_TOP_MAX 20
 
 /* log(sum_i exp(logits[i])), numerically stable. -INFINITY for n <= 0. */
 double logprob_logsumexp(const float *logits, int n);
+
+/* The k (<= LOGPROB_TOP_MAX) largest logits: their ids in ids[0..k) in
+ * descending logit order, ties broken by the lower id. One pass over the
+ * vocabulary with an insertion into a k-entry list, so O(n * k) worst case
+ * and close to O(n) on real logits; the vocabulary is never sorted. Returns
+ * the count written (min(k, n)). */
+int logprob_top_k(const float *logits, int n, int k, int *ids);
 
 #endif /* TN_LOGPROB_H */

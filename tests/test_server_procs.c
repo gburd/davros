@@ -57,14 +57,16 @@ static void sleep_ms(int ms) {
 }
 
 /* Device thread. "stubborn" in the prompt: ignore the cancel for 2.5 s;
- * "short": three pieces. */
+ * "short": three pieces. Pieces are framed as the server's sessions frame
+ * them (gen_params.h piece_tag): "T", the tag, the text. */
 static void fake_exclusive(EngineJob *job, void *ud) {
     (void)ud;
     int stubborn = job->prompt && strstr(job->prompt, "stubborn") != NULL;
     int n = stubborn ? 500 : job->prompt && strstr(job->prompt, "short") ? 3 : 4000;
     job->stats.finish_reason = GEN_FINISH_LENGTH;
     for (int i = 0; i < n; i++) {
-        if (engine_job_piece(job, " x") && !stubborn) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
+        char piece[] = { 'T', (char)job->gp.piece_tag, ' ', 'x', '\0' };
+        if (engine_job_piece(job, piece) && !stubborn) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
         job->stats.completion_tokens++;
         sleep_ms(5);
     }

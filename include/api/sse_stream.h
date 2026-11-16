@@ -2,70 +2,74 @@
 #define TN_SSE_STREAM_H
 
 /*
- * Phase 21 — OpenAI-Compatible API Layer
- * include/api/sse_stream.h
+ * api/sse_stream — the JSON bodies of POST /v1/chat/completions and
+ * POST /v1/completions, whole or as streamed chunks, in OpenAI's shapes
+ * (checked against vLLM's protocol models, vllm/entrypoints/openai/
+ * {chat_completion,completion}/protocol.py):
  *
- * Server-Sent Events (SSE) helpers for streaming chat completion tokens
- * over an HTTP connection using the OpenAI streaming response format.
+ *   chat, whole      {"id","object":"chat.completion","created","model",
+ *                     "choices":[{"index","message":{"role","content"},
+ *                                 "logprobs","finish_reason"}],"usage"}
+ *   chat, chunk      {"object":"chat.completion.chunk", ...
+ *                     "choices":[{"index","delta":{"content"},"logprobs","finish_reason"}]}
+ *   completion       {"object":"text_completion", ...
+ *                     "choices":[{"index","text","logprobs","finish_reason"}]}
  *
- * Wire format (each token):
- *   data: {"id":"chatcmpl-<id>","object":"chat.completion.chunk","choices":[
- *           {"index":0,"delta":{"content":"<token>"},"finish_reason":null}]}\n\n
- *
- * Final event:
- *   data: {"id":"chatcmpl-<id>","object":"chat.completion.chunk","choices":[
- *           {"index":0,"delta":{},"finish_reason":"stop"}]}\n\n
- *   data: [DONE]\n\n
+ * A chunk with no choices and a usage object is the stream's usage chunk.
+ * Log-probabilities come from the generation as LogprobList rows (below)
+ * and are written as chat's {"content":[{"token","logprob","bytes",
+ * "top_logprobs"}]} or the legacy completions {"tokens","token_logprobs",
+ * "top_logprobs","text_offset"}.
  */
 
+#include "tokenizer/tokenizer.h"
 #include <stddef.h>
-#include <stdint.h>
 
-/* Write a streaming token chunk to a file descriptor.
- * token_text: decoded token string (may contain JSON-unsafe characters —
- *             they are escaped before writing).
- * id:         request ID string (e.g. "chatcmpl-001").
- * fd:         open writable file descriptor (socket).
- * Returns bytes written, or -1 on error. */
-int sse_write_token(int fd, const char *id, const char *token_text);
+/* One (token id, log-probability) pair. lp is NAN for a token that has no
+ * log-probability (the first prompt token of an echo). */
+typedef struct { int id; float lp; } LpPair;
 
-/* Write the final [DONE] SSE event to fd.
- * Returns bytes written, or -1 on error. */
-int sse_write_done(int fd, const char *id);
+/* Log-probability rows, one per token: the token itself, then `stride - 1`
+ * alternatives, most likely first (id -1 pads a row with fewer). */
+typedef struct {
+    int     stride;
+    int     n, cap;
+    LpPair *v;
+} LogprobList;
 
-/* Write a non-streaming (buffered) chat completion JSON response.
- * full_text: complete generated text.
- * id:        request ID string.
- * fd:        open writable file descriptor.
- * Returns bytes written, or -1 on error. */
-int sse_write_full_response(int fd, const char *id, const char *full_text);
+/* Parses one GenSession logprob record "id lp[ id lp]..." (gen_params.h,
+ * without its 2-byte header) and appends it as a row. stride must be set.
+ * Returns 0, or -1 on a malformed record or out of memory. */
+int  lp_list_add_record(LogprobList *l, const char *rec);
+void lp_list_free(LogprobList *l);
 
-/* Phase 22: builds the same non-streaming chat completion JSON as
- * sse_write_full_response() but returns it as a heap-allocated,
- * NUL-terminated string instead of writing it directly — so the caller can
- * compute a correct Content-Length header before sending any bytes (writing
- * headers with Content-Length first, then the body via a separate write(),
- * requires knowing the length up front). Caller must free() the result.
- * Returns NULL on allocation failure or invalid arguments. */
-char *sse_format_full_response(const char *id, const char *full_text);
+/* One choice in a body. */
+typedef struct {
+    int                index;
+    const char        *text;          /* message content / delta / completion text; NULL = none */
+    const char        *finish_reason; /* NULL = null */
+    const LogprobList *lp;            /* NULL = "logprobs": null */
+    int                lp_from, lp_to; /* rows of lp in this body */
+    /* Completions: text_offset of row lp_from; advanced past the rows
+     * written, so a stream's offsets continue across chunks. */
+    long              *text_offset;
+} RespChoice;
 
-/* Variants carrying the real finish_reason ("stop" | "length" | "cancelled")
- * and token usage (cached_tokens = prompt tokens reused from the Phase 21.5
- * prefix cache, as usage.prompt_tokens_details.cached_tokens). The streaming done event also includes a "usage" object
- * (OpenAI's stream_options.include_usage shape). */
-int   sse_write_done_ex(int fd, const char *id, const char *finish_reason,
-                        int prompt_tokens, int completion_tokens, int cached_tokens);
-char *sse_format_full_response_ex(const char *id, const char *full_text,
-                                  const char *finish_reason,
-                                  int prompt_tokens, int completion_tokens,
-                                  int cached_tokens);
+typedef struct {
+    const char       *id;            /* "chatcmpl-..." / "cmpl-..." */
+    const char       *model;
+    long long         created;
+    int               completions;   /* text_completion shape */
+    int               chunk;         /* a streamed chunk (chat: delta, chunk object) */
+    const Tokenizer  *tok;           /* token text for logprobs */
+    const RespChoice *choices;
+    int               n_choices;
+    int               with_usage;
+    int               sse;           /* wrap as one SSE event: "data: " ... "\n\n" */
+    int               prompt_tokens, completion_tokens, cached_tokens;
+} RespDesc;
 
-/* The writers above with an absolute write deadline (xtc_clock_mono ns, 0 =
- * none); the plain forms pass 0. Writes park the calling libxtc fiber while
- * the socket is full (api/conn_io). */
-int sse_write_token_dl(int fd, const char *id, const char *token_text, int64_t deadline_ns);
-int sse_write_done_dl(int fd, const char *id, const char *finish_reason,
-                      int prompt_tokens, int completion_tokens, int cached_tokens,
-                      int64_t deadline_ns);
+/* The body as a heap string (caller frees), or NULL out of memory. */
+char *resp_json(const RespDesc *d);
 
 #endif /* TN_SSE_STREAM_H */

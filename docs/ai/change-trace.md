@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-15. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-15 — API sampling fields: logprobs (ROADMAP 3.4)
+- `GenerationParams.piece_tag`: a session's callback pieces are framed ("T<tag>" text,
+  "L<tag>" logprob record) so the server can tell text from per-token records and, later,
+  choices apart. The engine and batch core move the pieces as they are (no change there).
+- `gen_session.c` emits a logprob record per generated token from the raw logits it already
+  copies for best-of (`logprob_top_k`: one pass, never sorts the vocabulary). Off = no copy.
+- `api/sse_stream.c` is now the JSON builder for both endpoints (`resp_json`, OpenAI shapes,
+  checked against vLLM's protocol models); the fd writers it had are gone. Chat bodies gain
+  `created`/`model`; chat streams end with a no-choices usage chunk.
+- `ChatRequest.invalid`: range/type errors get 400 `invalid_request_error` naming the field.
 ### 2026-11-16 — Device interface review fixes (ROADMAP 5.1, before merge)
 - `cli/device_setup.c`: with `--gpu-layers`, `fit_cpu_context` bounds the CPU part's KV
   (slots x context x the CPU layers' bytes per position at `--kv-type`) by

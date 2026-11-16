@@ -20,8 +20,9 @@
  *   .penalty_last_n .seed .stop .watermark .response_format
  *                   optional; presence recorded in .set_mask so the server's
  *                   own defaults apply to anything the client omits
- *   .n .logprobs .top_logprobs .tools .functions .tool_choice .logit_bias
- *   .stream_options
+ *   .logprobs .top_logprobs
+ *                   recorded as sent; the server checks them per endpoint
+ *   .n .tools .functions .tool_choice .logit_bias .stream_options
  *                   accepted at their default values; anything else is
  *                   recorded in .unsupported (the server answers 400)
  */
@@ -509,6 +510,11 @@ static void unsupported(ChatRequest *req, const char *field, const char *why) {
     if (!req->unsupported) { req->unsupported = field; req->unsupported_why = why; }
 }
 
+/* Records the first invalid field; later ones keep the first. */
+static void invalid(ChatRequest *req, const char *field, const char *why) {
+    if (!req->invalid) { req->invalid = field; req->invalid_why = why; }
+}
+
 /* 1 when the value at *p is an empty array or object ([] / {}); does not
  * consume it. */
 static int value_is_empty(const char *p) {
@@ -672,11 +678,18 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
                 unsupported(req, "n", "Only n = 1 is supported (one choice per request)");
         } else if (strcmp(key, "logprobs") == 0) {
             int b = parse_bool(&p);
-            if (b < 0) skip_value(&p);
-            else if (b == 1) unsupported(req, "logprobs", "logprobs are not supported yet");
+            if (b >= 0) {
+                req->logprobs_kind = 1;
+                req->logprobs_value = b;
+            } else if (*p == '-' || isdigit((unsigned char)*p)) {
+                req->logprobs_kind = 2;
+                req->logprobs_value = parse_int(&p);
+            } else {
+                invalid(req, "logprobs", "logprobs must be a boolean (chat) or an integer (completions)");
+                skip_value(&p);
+            }
         } else if (strcmp(key, "top_logprobs") == 0) {
-            if (parse_number(&p) > 0.0)
-                unsupported(req, "top_logprobs", "top_logprobs are not supported yet");
+            req->top_logprobs = parse_int(&p);
         } else if (strcmp(key, "tools") == 0 || strcmp(key, "functions") == 0) {
             if (!value_is_empty(p))
                 unsupported(req, key[0] == 't' ? "tools" : "functions",

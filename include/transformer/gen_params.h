@@ -89,6 +89,19 @@ typedef struct {
      * copy + log-sum-exp per generated token; off by default). */
     bool compute_logprobs;
 
+    /* Callback framing for readers that multiplex streams (the API server).
+     * Non-zero: every piece the callback gets starts with a kind byte and
+     * this tag: "T<tag>" + text, or "L<tag>" + a logprob record (below).
+     * 0: plain text pieces, as always. */
+    unsigned char piece_tag;
+    /* OpenAI "logprobs" (needs piece_tag): before each generated token's
+     * text the callback gets "L<tag>id lp[ id lp]...": the token and its
+     * log-probability under the raw logits (before logit_bias, penalties and
+     * temperature: vLLM's raw_logprobs), then the top_logprobs (0..
+     * LOGPROB_TOP_MAX) most likely tokens, most likely first. */
+    bool token_logprobs;
+    int  top_logprobs;
+
     /* Optional out-param: token counts + why generation ended. */
     GenerationStats *stats;
 } GenerationParams;

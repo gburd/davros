@@ -169,9 +169,14 @@ then includes a `best_of` object with each candidate's score), and `stream_optio
 with a seed of its own, reported in the `X-Davros-Seed` response header; send it back as
 `seed` to repeat the output. Omitted fields use the server defaults (the CLI flags); unknown
 fields are ignored. Fields davros does not support yet get `400` with `error.param` naming
-the field rather than being ignored: `n` > 1, `logprobs`/`top_logprobs`, `tools`/`functions`,
+the field rather than being ignored: `n` > 1, `tools`/`functions`,
 `tool_choice` other than `none`/`auto`, `logit_bias`, and `response_format` types other than
-`text` and `json_object` (`json_schema` included). Responses carry `usage` token counts and `finish_reason`
+`text` and `json_object` (`json_schema` included). `"logprobs": true` with `"top_logprobs": N`
+(0..20) returns each generated token's log-probability and its N most likely alternatives in
+`choices[].logprobs.content` (on `/v1/completions`: `"logprobs": N` and the legacy `tokens`,
+`token_logprobs`, `top_logprobs`, `text_offset` lists); the values come from the model's raw
+output, before `logit_bias`, penalties and temperature (vLLM's default, `raw_logprobs`).
+Responses carry `usage` token counts and `finish_reason`
 (`stop` | `length` | `cancelled`); the final streaming chunk includes `usage` too.
 
 CORS (`--cors`, `--cors-origin <origin>`, repeatable or `*`) and API-key auth (`--api-key
