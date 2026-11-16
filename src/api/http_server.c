@@ -1149,6 +1149,8 @@ typedef struct ChatOut {
     int          headers_sent;
     int          client_gone;
     int          want_lp;
+    int          include_usage;    /* stream_options.include_usage */
+    int          last_done;        /* 1 + the choice whose finish chunk carries the usage, or 0 */
     long long    tokens_emitted;
     /* Serving metrics (xtc_clock_mono ns): arrival, start, first and last token. */
     int64_t      t_arrival, t_started, t_first, t_last;
@@ -1161,15 +1163,16 @@ static ChatJob *chat_head(const ChatOut *o) { return o->ch[0].cj; }
 
 /* A response body or chunk (api/sse_stream.h shapes). Choices: `only` >= 0
  * gives that one choice (a streamed chunk), else all of them (a whole body);
- * a usage chunk (chunk && usage) has none. text: the chunk's text (NULL = no
- * content), unused for a whole body, which takes each choice's accum. */
+ * a chunk with only < 0 (the include_usage chunk) has none. text: the
+ * chunk's text (NULL = no content), unused for a whole body, which takes
+ * each choice's accum. */
 static char *chat_out_json(ChatOut *o, int only, const char *text, const char *finish_reason,
                            int usage, int chunk) {
     const ChatJob *head = chat_head(o);
     RespChoice *rc = (RespChoice *)calloc((size_t)o->n, sizeof(RespChoice));   /* off the fiber stack */
     if (!rc) return NULL;
     int nc = 0;
-    for (int i = 0; i < o->n && !(chunk && usage); i++) {
+    for (int i = 0; i < o->n && !(chunk && only < 0); i++) {
         if (only >= 0 && i != only) continue;
         ChatChoice *ch = &o->ch[i];
         RespChoice *r = &rc[nc++];
@@ -1322,9 +1325,14 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
 }
 
 /* A streamed choice finished: its finish_reason chunk (with any
- * log-probabilities still held). */
+ * log-probabilities still held). Without stream_options.include_usage the
+ * last one also carries the usage, so chat_out_finish sends it: a chunk
+ * with no choices breaks the usual client loop that reads choices[0]. */
 static void chat_out_choice_done(ChatOut *o, int idx) {
     if (!o->stream || o->client_gone || o->ch[idx].failed) return;
+    int all = 1;
+    for (int i = 0; i < o->n; i++) all &= o->ch[i].finished;
+    if (all && !o->include_usage) { o->last_done = idx + 1; return; }
     chat_out_headers(o);
     const GenerationStats *gs = &o->ch[idx].cj->job.stats;
     if (sse_event(o->c, chat_out_json(o, idx, chat_head(o)->completions ? "" : NULL,
@@ -1373,12 +1381,15 @@ static void chat_out_finish(ChatOut *o) {
         return;
     }
     if (o->stream) {
-        /* Each choice sent its finish_reason chunk when it finished; then
-         * (always) a usage chunk with no choices, as vLLM sends for
-         * stream_options.include_usage. */
+        /* Each choice sent its finish_reason chunk when it finished, but the
+         * last; then the usage: with include_usage on a chunk with no
+         * choices (OpenAI, vLLM), else on that last finish chunk. */
         chat_out_headers(o);
         int64_t dl = io_deadline(o->ctx);
-        if (sse_event(o->c, chat_out_json(o, -1, NULL, NULL, 1, 1), dl) == 0)
+        int last = o->include_usage ? -1 : o->last_done - 1;
+        const char *fr = last >= 0 ? gen_finish_reason_str(o->ch[last].cj->job.stats.finish_reason) : NULL;
+        if (sse_event(o->c, chat_out_json(o, last, head->completions && last >= 0 ? "" : NULL, fr, 1, 1),
+                      dl) == 0)
             (void)conn_write_all(o->c->fd, "data: [DONE]\n\n", 14, dl);
     } else {
         /* 2026-07-15: build the JSON body first so Content-Length is right. */
@@ -1687,6 +1698,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     snprintf(o->ok_headers, sizeof(o->ok_headers), "%sX-Davros-Seed: %lld\r\n",
              extra_headers ? extra_headers : "", cj->job.gp.seed);
     o->stream = cj->req.stream;
+    o->include_usage = cj->req.include_usage;
     o->want_lp = cj->job.gp.token_logprobs;
     for (int i = 0; i < o->n; i++) o->ch[i].lp.stride = 1 + cj->job.gp.top_logprobs;
     /* stop: no more admissions (failed, cancelled, client gone). hold: a

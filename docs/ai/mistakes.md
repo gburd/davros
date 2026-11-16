@@ -3,7 +3,18 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-15.
+> Last updated: 2026-11-16.
+
+### 2026-11-16 — Streams ended with a chunk with no choices that nobody asked for
+- `/v1/completions` streams (and, on wip/api, chat streams too) always ended with
+  `{"choices":[],"usage":...}`. OpenAI and vLLM send that chunk only for
+  `stream_options.include_usage`; the usual client loop `for chunk in stream:
+  chunk.choices[0]` raised IndexError on it (openai 1.109.1, found in review). The parser
+  recorded `include_usage` and nothing read it.
+- Fix: the empty-choices chunk only with include_usage; otherwise the usage is on the last
+  finish_reason chunk. `e2e_sampling_api.sh` runs that loop through the openai client.
+- Prevention: a field the parser accepts is either honoured or refused; test response shapes
+  with the client library users run, not only with our own JSON checks.
 
 ### 2026-11-16 — A module ABI number that did not cover the structs the module reads
 - `DV_BACKEND_ABI` guarded `DvHost` and `DvBackendOps`, but the Vulkan module dereferences

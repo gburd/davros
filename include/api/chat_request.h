@@ -103,8 +103,9 @@ typedef struct {
     /* Phase 30: "mcts": N (simulations) or {"simulations", "expand",
      * "max_depth", "step_tokens", "c", "temperature"}; 0 fields = server's. */
     MctsOptions   mcts;
-    /* "stream_options": {"include_usage": bool}. The final chunk carries
-     * usage either way; recorded for completeness. */
+    /* "stream_options": {"include_usage": bool}. true: a stream ends with
+     * a usage chunk with no choices; false: the usage rides on the last
+     * finish_reason chunk. */
     bool          include_usage;
     /* 2026-11-10: the first OpenAI field the request sets to something this
      * server cannot honour (tools, response_format json_schema, unknown

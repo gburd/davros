@@ -154,7 +154,8 @@ the CLI.
 or an array of token-id arrays; each is a prompt of its own, at most 64 choices with `n`) and
 feeds it to the model as it is, without the chat template (token ids exactly as given, no BOS
 added); it accepts the same sampling fields as chat requests and answers in the OpenAI
-`text_completion` shape (streamed with `"stream": true`, with a final usage chunk). `echo`
+`text_completion` shape (streamed with `"stream": true`, usage on the last chunk, or with `stream_options:
+{"include_usage": true}` in a chunk of its own with no choices, as for chat). `echo`
 starts the text with the prompt; with `logprobs` the prompt's tokens get log-probabilities
 too (the first `null`), and `"max_tokens": 0` returns the prompt alone (lm-eval-harness's
 loglikelihood requests). Such a request runs alone, not batched. `suffix` gets `400`. This is the endpoint `vllm bench serve --backend openai` uses. `POST /tokenize` (`{"prompt",

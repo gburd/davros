@@ -230,8 +230,45 @@ for ch in d:
         if c.get("logprobs"): lps[c["index"]] += len(c["logprobs"]["content"])
         if c["finish_reason"]: fins[c["index"]] += 1
 assert texts == ref, (texts, ref)
-assert fins == [1, 1, 1] and d[-1]["choices"] == [] and d[-1]["usage"]["completion_tokens"] == sum(lps)
+assert fins == [1, 1, 1] and all(ch["choices"] for ch in d)   # no include_usage: no empty-choices chunk
+assert d[-1]["choices"][0]["finish_reason"] and d[-1]["usage"]["completion_tokens"] == sum(lps)
+assert sum("usage" in ch for ch in d) == 1
 '
+req nsu chat/completions "{$NBODY,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+check nsu "n=3 streamed with include_usage: three finish chunks, then one usage chunk with no choices" '
+fins = [c["index"] for ch in d for c in ch["choices"] if c["finish_reason"]]
+assert sorted(fins) == [0, 1, 2], fins
+assert d[-1]["choices"] == [] and d[-1]["usage"]["completion_tokens"] > 16
+assert sum("usage" in ch for ch in d) == 1
+'
+# The OpenAI quickstart loop reads chunk.choices[0] from every chunk: it
+# must not meet a chunk with no choices unless the client asked for one.
+cat > "$TMP/loop.py" <<'PY'
+import sys
+try:
+    import openai
+except ImportError:
+    print("SKIP openai not installed"); sys.exit(0)
+c = openai.OpenAI(base_url=sys.argv[1], api_key="x")
+text, n = "", 0
+for chunk in c.chat.completions.create(model="m", messages=[{"role": "user", "content": "Hi"}],
+                                       max_tokens=6, temperature=0, stream=True):
+    text += chunk.choices[0].delta.content or ""; n += 1
+for chunk in c.completions.create(model="m", prompt="Once upon a time", max_tokens=6, temperature=0,
+                                  stream=True):
+    text += chunk.choices[0].text; n += 1
+u = [ch.usage for ch in c.chat.completions.create(model="m", messages=[{"role": "user", "content": "Hi"}],
+                                                   max_tokens=4, stream=True,
+                                                   stream_options={"include_usage": True}) if not ch.choices]
+assert n > 4 and text and len(u) == 1 and u[0].completion_tokens == 4, (n, text, u)
+print("OK", n, "chunks")
+PY
+if out=$("$PY" "$TMP/loop.py" "$BASE" 2>&1); then
+    case $out in SKIP*) echo "  [SKIP] openai client stream loop: $out";;
+                 *) pass "openai client: for chunk in stream: chunk.choices[0] (chat and completions); include_usage gives one usage chunk";; esac
+else
+    fail "openai client stream loop: $(echo "$out" | tail -3)"
+fi
 req nc completions '{"prompt":"Once upon a time","max_tokens":8,"temperature":1,"seed":7,"n":2}'
 check nc "completions n=2: two text_completion choices" '
 assert code == "200" and [c["index"] for c in d["choices"]] == [0, 1]

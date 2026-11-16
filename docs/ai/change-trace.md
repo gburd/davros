@@ -12,7 +12,9 @@
   copies for best-of (`logprob_top_k`: one pass, never sorts the vocabulary). Off = no copy.
 - `api/sse_stream.c` is now the JSON builder for both endpoints (`resp_json`, OpenAI shapes,
   checked against vLLM's protocol models); the fd writers it had are gone. Chat bodies gain
-  `created`/`model`; chat streams end with a no-choices usage chunk.
+  `created`/`model`. A stream ends with a usage chunk with no choices only for
+  `stream_options.include_usage` (vLLM's `should_include_usage`); otherwise the usage rides on
+  the last finish_reason chunk (`ChatOut.last_done` holds that chunk back until the end).
 - `ChatRequest.invalid`: range/type errors get 400 `invalid_request_error` naming the field.
 - `logit_bias`, `stop_token_ids`, `min_tokens`: `GenerationParams` borrows the request's arrays;
   `gen_session_consume` adds the bias after the raw copy, masks EOS/EOG/stop ids below
