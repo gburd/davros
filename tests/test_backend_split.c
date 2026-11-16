@@ -14,7 +14,8 @@
  *      or in $DAVROS_BACKEND_PATH; skipped without one): CPU [0, k) + GPU
  *      [k, n) vs the whole model on the GPU: logits within test_vk_model's
  *      bounds (relative L2 1e-3, 1e-2 with cooperative matrices) and the
- *      same greedy 32 tokens. DAVROS_VK_DEVICE=n picks the device.
+ *      same greedy 32 tokens; the GPU part's device counts a busy step for
+ *      each of the split's steps. DAVROS_VK_DEVICE=n picks the device.
  *   3. DAVROS_SPLIT_BENCH=1: decode tok/s at 1 and 16 rows for the whole
  *      model on the CPU, on the GPU, and split (printed, not checked);
  *      DAVROS_SPLIT_THREADS sets the CPU pool (default 4).
@@ -189,7 +190,16 @@ static void test_gpu_split(const DvBackendOps *vk, int k) {
         size_t whole_b = vk->part_memory(whole.part[0]), split_b = vk->part_memory(split.part[1]);
         printf("  GPU memory: whole model %.1f MB, layers %d-%d %.1f MB\n", whole_b / 1e6, k, n - 1, split_b / 1e6);
         TEST_ASSERT(split_b < whole_b, "a GPU part holds less than the whole model");
-        Trace a = trace(&whole), b = trace(&split);
+        Trace a = trace(&whole);
+        /* The split's GPU part must run on the GPU: its device counts one
+         * timed step per prefill and decode step (vk_busy). */
+        unsigned long long ns0 = 0, st0 = 0, ns1 = 0, st1 = 0;
+        vk->busy(split.dev[1], &ns0, &st0);
+        Trace b = trace(&split);
+        vk->busy(split.dev[1], &ns1, &st1);
+        printf("  GPU part: %llu steps, %.1f ms on the device\n", st1 - st0, (double)(ns1 - ns0) / 1e6);
+        TEST_ASSERT(st1 - st0 == 1 + DECODE && ns1 > ns0,
+                    "the split's GPU part ran its steps on the GPU (busy steps advanced)");
         TEST_ASSERT(a.ok && b.ok, "both placements ran");
         if (a.ok && b.ok) {
             /* f16 inputs on cooperative-matrix devices (test_vk_model's bound). */
