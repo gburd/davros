@@ -53,8 +53,9 @@ struct VkCtx {
     uint32_t         subgroup;
     int              coopmat;       /* 16x16x16 f16 x f16 -> f32 subgroup matrices, subgroups of 32 */
     int              idot;          /* 4x8-bit packed integer dot products (matvec_q8.comp) */
-    /* VK_EXT_subgroup_size_control with full compute subgroups: the range
-     * a pipeline can require (vk_pipe_new_sg); 0, 0 without. */
+    /* VK_EXT_subgroup_size_control with full compute subgroups (and
+     * subgroup shuffles): the range a pipeline can require (vk_pipe_new_sg);
+     * 0, 0 without. */
     uint32_t         sg_min, sg_max;
     size_t           local_bytes;
     VkBuf           *staging;       /* reused for uploads/downloads */
@@ -288,9 +289,13 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     /* Subgroup size control (2026-11-15): without it a driver may run a
      * compute pipeline in subgroups narrower than gl_SubgroupSize says (ANV
      * on an Iris Xe: 16 live lanes of a reported 32), which breaks kernels
-     * that split work by lane (matvec_q8.comp). */
+     * that split work by lane (matvec_q8.comp). Those kernels combine the
+     * lanes' partials with subgroup shuffles, so a device without them in
+     * compute shaders gets no range either. */
     if (has_sgc_ext && fsg.subgroupSizeControl && fsg.computeFullSubgroups &&
-        (sgc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) && sgc.minSubgroupSize > 0) {
+        (sgc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) && sgc.minSubgroupSize > 0 &&
+        (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+        (sg.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT)) {
         c->sg_min = sgc.minSubgroupSize;
         c->sg_max = sgc.maxSubgroupSize;
     }

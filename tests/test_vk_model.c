@@ -23,7 +23,7 @@
  * cache: 32 greedy tokens and every step's argmax as the CPU's, and every
  * logit within KV16_MAX_DIFF of the CPU's. Part 9 checks batch invariance
  * on the default decode path (8-bit activations, F16 KV): a row's logits
- * in 16-row steps are its logits in 1-row steps, within the same bound.
+ * in 16-row steps have the bits of its logits in 1-row steps.
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -163,14 +163,16 @@ static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
 }
 
 /* Part 9: batch invariance on the default decode path of a Q8_0 model
- * (8-bit activations where the device has integer dots, F16 KV). 16 slots
- * each take P tokens of their own, first in 16-row steps (one row per
- * slot), then each slot alone in 1-row steps: a row's logits must not
- * depend on the other rows (within KV16_MAX_DIFF; the kernels are built to
- * give the same bits). NB: F16 and F32 weights are not batch invariant
- * where the device has cooperative matrices: steps of more than 4 rows
- * take matmul_cm, which rounds activations to f16, and fewer take matvec.
- * Skipped for models whose projections are not all Q8_0. */
+ * (8-bit activations, F16 KV). 16 slots each take P tokens of their own,
+ * first in 16-row steps (one row per slot), then each slot alone in 1-row
+ * steps: a row's logits must have the same bits whatever the other rows
+ * (every kernel on the path works per row, and matvec_q8 sums in the same
+ * order for every pass width). NB: F16 and F32 weights are not batch
+ * invariant where the device has cooperative matrices: steps of more than
+ * 4 rows take matmul_cm, which rounds activations to f16, and fewer take
+ * matvec. Skipped for models whose projections are not all Q8_0, and on
+ * devices without the 8-bit path (no integer dots or no subgroup size
+ * control). */
 static void part9_batch_invariance(const LoadedModel *M) {
     enum { S = 16, P = 12 };
     char err[256] = "";
@@ -189,6 +191,20 @@ static void part9_batch_invariance(const LoadedModel *M) {
     setenv("DAVROS_VK_IDOT", "1", 1);
     unsetenv("DAVROS_VK_KV");
     VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    /* The 8-bit path needs a required subgroup size too (vk_model.c), as
+     * test_vk_ops checks it. Without it Q8_0 takes the f32-activation
+     * kernels, which are not batch invariant with cooperative matrices
+     * (matvec up to 4 rows, matmul_cm_s at 16). */
+    uint32_t sg_lo = 0, sg_hi = 0;
+    if (vk) vk_subgroup_range(vk, &sg_lo, &sg_hi);
+    if (vk && !(vk_has_idot(vk) && sg_lo > 0)) {
+        printf("  (no integer dots or no subgroup size control: Q8_0 runs on f32 activations) "
+               "batch invariance skipped\n");
+        setenv("DAVROS_VK_IDOT", "0", 1);
+        setenv("DAVROS_VK_KV", "f32", 1);
+        vk_close(vk);
+        return;
+    }
     VkModel *g = vk ? vk_model_create(vk, &M->config, &M->weights, S, P, S, err, sizeof(err)) : NULL;
     setenv("DAVROS_VK_IDOT", "0", 1);
     setenv("DAVROS_VK_KV", "f32", 1);
@@ -213,9 +229,9 @@ static void part9_batch_invariance(const LoadedModel *M) {
             if (e > worst) worst = e;
             exact += memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
         }
-    printf("  batch invariance (%s, F16 KV): 16-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
-           vk_has_idot(vk) ? "8-bit activations" : "f32 activations", worst, exact, S * P);
-    TEST_ASSERT(worst <= KV16_MAX_DIFF, "batch invariance: a row's logits in a 16-row step match its 1-row logits");
+    printf("  batch invariance (8-bit activations, F16 KV): 16-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
+           worst, exact, S * P);
+    TEST_ASSERT(exact == S * P, "batch invariance: a row's logits in a 16-row step have the bits of its 1-row logits");
     free(all); free(one);
     vk_model_free(g);
     vk_close(vk);

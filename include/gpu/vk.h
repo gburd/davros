@@ -44,8 +44,9 @@ int    vk_has_coopmat(const VkCtx *c);
  * where they are not; =0: off). */
 int    vk_has_idot(const VkCtx *c);
 /* The subgroup sizes a pipeline can require with vk_pipe_new_sg
- * (VK_EXT_subgroup_size_control with full compute subgroups); 0, 0 where
- * the device cannot (2026-11-15). */
+ * (VK_EXT_subgroup_size_control with full compute subgroups, on a device
+ * with subgroup shuffles in compute shaders, which the kernels that split
+ * work by lane use); 0, 0 where the device cannot (2026-11-15). */
 void   vk_subgroup_range(const VkCtx *c, uint32_t *min, uint32_t *max);
 size_t vk_device_local_bytes(const VkCtx *c);
 
