@@ -77,6 +77,20 @@ typedef struct {
     const char *stop[GEN_MAX_STOP];
     int         n_stop;
 
+    /* "logit_bias": bias_vals[i] is added to token bias_ids[i]'s logit before
+     * sampling (after the raw copy logprobs read). Borrowed. */
+    const int   *bias_ids;
+    const float *bias_vals;
+    int          n_bias;
+    /* "stop_token_ids": generation ends on any of these, as on EOS (the token
+     * is not emitted). Borrowed. */
+    const int   *stop_token_ids;
+    int          n_stop_token_ids;
+    /* "min_tokens": until this many tokens are generated, end-of-generation
+     * tokens and stop_token_ids cannot be sampled and stop strings are not
+     * matched (they are searched for in the text after these tokens). */
+    int          min_tokens;
+
     /* Phase 21.5: KV prefix reuse across calls on the same RunState. NULL =
      * disabled (always recompute the whole prompt). Owned by the caller
      * (the API server keeps one per RunState). */

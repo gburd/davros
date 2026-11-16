@@ -404,9 +404,14 @@ int gen_session_consume(GenSession *g, float *logits) {
             memcpy(g->raw_logits, logits, (size_t)cfg->vocab_size * sizeof(float));
             g->step_lse = logprob_logsumexp(g->raw_logits, cfg->vocab_size);
         }
+        for (int bi = 0; bi < gp->n_bias; bi++)
+            if (gp->bias_ids[bi] >= 0 && gp->bias_ids[bi] < cfg->vocab_size)
+                logits[gp->bias_ids[bi]] += gp->bias_vals[bi];
         /* ignore_eos: never sample an end-of-sequence token (llama.cpp's
-         * --ignore-eos), so runs last exactly max_tokens. */
-        if (gp->ignore_eos) {
+         * --ignore-eos), so runs last exactly max_tokens; min_tokens does the
+         * same for its first tokens, stop_token_ids included. */
+        int below_min = g->tokens_generated < gp->min_tokens;
+        if (gp->ignore_eos || below_min) {
             if (cfg->eos_token_id >= 0 && cfg->eos_token_id < cfg->vocab_size)
                 logits[cfg->eos_token_id] = -INFINITY;
             for (int ei = 0; ei < tok->n_eos; ei++)
@@ -416,6 +421,9 @@ int gen_session_consume(GenSession *g, float *logits) {
                 for (int vi = 0; vi < cfg->vocab_size && vi < tok->vocab_size; vi++)
                     if (g->chat_stops[vi]) logits[vi] = -INFINITY;
         }
+        for (int si = 0; below_min && si < gp->n_stop_token_ids; si++)
+            if (gp->stop_token_ids[si] >= 0 && gp->stop_token_ids[si] < cfg->vocab_size)
+                logits[gp->stop_token_ids[si]] = -INFINITY;
         if (g->json_mode) {
             g->next = sample_constrained_chain(logits, cfg->vocab_size, &g->json_fsm,
                                                tok, g->prev_token, g->ss,
@@ -456,6 +464,8 @@ int gen_session_consume(GenSession *g, float *logits) {
         int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
         int is_eos = (cfg->eos_token_id > 0 && g->next == cfg->eos_token_id) ||
                      tokenizer_is_eog(tok, g->next, g->chat_stops);
+        for (int si = 0; !is_eos && si < gp->n_stop_token_ids; si++)
+            is_eos = g->next == gp->stop_token_ids[si];
         if (t_step) {
             tn_step_timing_add(TN_STEP_21_EOS_CHECK,
                                tn_step_timing_now_ns() - t_step);
@@ -472,9 +482,13 @@ int gen_session_consume(GenSession *g, float *logits) {
         int stop_requested = 0;
         if (tagged && gp->token_logprobs && g->raw_logits) stop_requested = emit_logprob_record(g);
         const char *piece = tokenizer_decode(tok, g->prev_token, g->next);
-        if (piece && !stop_requested)
-            stop_requested = stop_matcher_feed(&g->stop, piece, tagged ? tagged_emit : g->callback,
-                                               tagged ? (void *)g : g->userdata);
+        StopEmitFn emit = tagged ? tagged_emit : g->callback;
+        void *emit_ud = tagged ? (void *)g : g->userdata;
+        if (piece && !stop_requested) {
+            /* Stop strings are searched for only after min_tokens tokens. */
+            if (g->tokens_generated < gp->min_tokens) stop_requested = emit && emit(piece, emit_ud) != 0;
+            else stop_requested = stop_matcher_feed(&g->stop, piece, emit, emit_ud);
+        }
         if (g->gen_history && g->n_history < g->max_tokens) g->gen_history[g->n_history++] = g->next;
         if (g->raw_logits) g->sum_logprob += (double)g->raw_logits[g->next] - g->step_lse;
         g->tokens_generated++;

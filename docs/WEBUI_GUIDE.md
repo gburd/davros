@@ -170,12 +170,17 @@ with a seed of its own, reported in the `X-Davros-Seed` response header; send it
 `seed` to repeat the output. Omitted fields use the server defaults (the CLI flags); unknown
 fields are ignored. Fields davros does not support yet get `400` with `error.param` naming
 the field rather than being ignored: `n` > 1, `tools`/`functions`,
-`tool_choice` other than `none`/`auto`, `logit_bias`, and `response_format` types other than
+`tool_choice` other than `none`/`auto`, and `response_format` types other than
 `text` and `json_object` (`json_schema` included). `"logprobs": true` with `"top_logprobs": N`
 (0..20) returns each generated token's log-probability and its N most likely alternatives in
 `choices[].logprobs.content` (on `/v1/completions`: `"logprobs": N` and the legacy `tokens`,
 `token_logprobs`, `top_logprobs`, `text_offset` lists); the values come from the model's raw
 output, before `logit_bias`, penalties and temperature (vLLM's default, `raw_logprobs`).
+`logit_bias` (`{"<token id>": bias}`, bias clamped to -100..100, at most 300 entries) is added
+to the logits before penalties and sampling; `stop_token_ids` (at most 128) end the reply like
+the end-of-sequence token, without emitting it; `min_tokens` holds back end-of-sequence tokens,
+`stop_token_ids` and `stop` strings until that many tokens are generated. Token ids outside
+the vocabulary get `400`.
 Responses carry `usage` token counts and `finish_reason`
 (`stop` | `length` | `cancelled`); the final streaming chunk includes `usage` too.
 

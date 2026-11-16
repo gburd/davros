@@ -1348,9 +1348,24 @@ static int completion_prompt(const char *body, ChatJob *cj, const char **why) {
     return 0;
 }
 
-/* Range and type checks of the logprob fields, per endpoint (vLLM's
- * check_logprobs): sets req->invalid. */
-static void logprobs_check(ChatRequest *req, int completions) {
+/* 1 when every id is a token of the model's vocabulary. */
+static int ids_in_vocab(const int *ids, int n, int vocab) {
+    for (int i = 0; i < n; i++) if (ids[i] < 0 || ids[i] >= vocab) return 0;
+    return 1;
+}
+
+/* Range and type checks that need the model or the endpoint (vLLM's
+ * check_logprobs and SamplingParams validation): sets req->invalid. */
+static void request_check(ChatRequest *req, int completions, int vocab) {
+    if (!ids_in_vocab(req->bias_ids, req->n_bias, vocab))
+        req->invalid = "logit_bias", req->invalid_why = "logit_bias has a token id outside the vocabulary";
+    else if (!ids_in_vocab(req->stop_ids, req->n_stop_ids, vocab))
+        req->invalid = "stop_token_ids", req->invalid_why = "stop_token_ids has a token id outside the vocabulary";
+    else if (req->min_tokens < 0)
+        req->invalid = "min_tokens", req->invalid_why = "min_tokens must be >= 0";
+    else if ((req->set_mask & CHAT_SET_MAX_TOKENS) && req->min_tokens > req->max_tokens)
+        req->invalid = "min_tokens", req->invalid_why = "min_tokens must not exceed max_tokens";
+    if (req->invalid) return;
     if (completions) {
         if (req->logprobs_kind == 1)
             req->invalid = "logprobs", req->invalid_why = "logprobs must be an integer (0..20) on /v1/completions";
@@ -1419,7 +1434,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         send_error_ex(c, 400, "No messages in request", extra_headers);
         return;
     }
-    if (!cj->req.invalid) logprobs_check(&cj->req, completions);
+    if (!cj->req.invalid && pc.rc == TN_OK)
+        request_check(&cj->req, completions, ctx->cfg ? ctx->cfg->vocab_size : 0);
     if (cj->req.invalid) {
         char eb[384];
         snprintf(eb, sizeof(eb),

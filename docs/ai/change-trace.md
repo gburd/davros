@@ -14,6 +14,10 @@
   checked against vLLM's protocol models); the fd writers it had are gone. Chat bodies gain
   `created`/`model`; chat streams end with a no-choices usage chunk.
 - `ChatRequest.invalid`: range/type errors get 400 `invalid_request_error` naming the field.
+- `logit_bias`, `stop_token_ids`, `min_tokens`: `GenerationParams` borrows the request's arrays;
+  `gen_session_consume` adds the bias after the raw copy, masks EOS/EOG/stop ids below
+  `min_tokens` and bypasses the stop matcher for those tokens (vLLM's stop_check_offset);
+  stop ids end like EOS. Ids are checked against `cfg->vocab_size` in `request_check`.
 ### 2026-11-16 — Device interface review fixes (ROADMAP 5.1, before merge)
 - `cli/device_setup.c`: with `--gpu-layers`, `fit_cpu_context` bounds the CPU part's KV
   (slots x context x the CPU layers' bytes per position at `--kv-type`) by

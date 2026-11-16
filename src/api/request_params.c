@@ -33,6 +33,12 @@ void request_params_resolve(const ChatRequest *req, const GenerationParams *defa
             for (int i = 0; i < req->n_stop && out->n_stop < GEN_MAX_STOP; i++)
                 out->stop[out->n_stop++] = req->stop[i];
         }
+        out->bias_ids = req->bias_ids;
+        out->bias_vals = req->bias_vals;
+        out->n_bias = req->n_bias;
+        out->stop_token_ids = req->stop_ids;
+        out->n_stop_token_ids = req->n_stop_ids;
+        if (m & CHAT_SET_MIN_TOKENS) out->min_tokens = req->min_tokens < 0 ? 0 : req->min_tokens;
         if (m & CHAT_SET_WATERMARK) out->watermark.enabled = req->watermark_enabled;
         if (req->watermark_key)     out->watermark.key = watermark_key_from_string(req->watermark_key);
         if (m & CHAT_SET_WM_GAMMA)  out->watermark.gamma = req->watermark_gamma;

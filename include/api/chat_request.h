@@ -18,6 +18,8 @@
 #define CHAT_MAX_MODEL_LEN  128
 #define CHAT_MAX_STOP       8       /* == GEN_MAX_STOP */
 #define CHAT_MAX_TEMPLATE   65536   /* per-request "chat_template" cap (2026-10-19) */
+#define CHAT_MAX_LOGIT_BIAS 300     /* "logit_bias" entries (OpenAI's limit) */
+#define CHAT_MAX_STOP_IDS   128     /* "stop_token_ids" (vLLM's MAX_NUM_STOP_TOKEN_IDS) */
 
 /* ChatRequest.set_mask bits: which optional fields the client sent. */
 enum {
@@ -40,7 +42,8 @@ enum {
     CHAT_SET_BEST_OF       = 1u << 16,
     CHAT_SET_IGNORE_EOS    = 1u << 17,
     CHAT_SET_CHAT_TEMPLATE = 1u << 18,
-    CHAT_SET_MCTS          = 1u << 19
+    CHAT_SET_MCTS          = 1u << 19,
+    CHAT_SET_MIN_TOKENS    = 1u << 20
 };
 
 /* ── Single chat message ─────────────────────────────────────────────────── */
@@ -120,6 +123,15 @@ typedef struct {
     int           logprobs_kind;
     int           logprobs_value;
     int           top_logprobs;     /* chat "top_logprobs" (0 when absent) */
+    /* "logit_bias": {"<token id>": bias, ...}; biases clamped to [-100, 100].
+     * Ids are checked against the vocabulary by the server. Heap arrays. */
+    int          *bias_ids;
+    float        *bias_vals;
+    int           n_bias;
+    /* "stop_token_ids": [id, ...] (heap), checked like bias_ids. */
+    int          *stop_ids;
+    int           n_stop_ids;
+    int           min_tokens;       /* "min_tokens" (CHAT_SET_MIN_TOKENS) */
 } ChatRequest;
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */

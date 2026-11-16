@@ -22,7 +22,9 @@
  *                   own defaults apply to anything the client omits
  *   .logprobs .top_logprobs
  *                   recorded as sent; the server checks them per endpoint
- *   .n .tools .functions .tool_choice .logit_bias .stream_options
+ *   .logit_bias .stop_token_ids .min_tokens
+ *                   token ids are checked against the vocabulary by the server
+ *   .n .tools .functions .tool_choice .stream_options
  *                   accepted at their default values; anything else is
  *                   recorded in .unsupported (the server answers 400)
  */
@@ -433,6 +435,12 @@ void chat_request_free(ChatRequest *req) {
     req->watermark_key = NULL;
     free(req->chat_template);
     req->chat_template = NULL;
+    free(req->bias_ids);
+    free(req->bias_vals);
+    free(req->stop_ids);
+    req->bias_ids = req->stop_ids = NULL;
+    req->bias_vals = NULL;
+    req->n_bias = req->n_stop_ids = 0;
 }
 
 /* "stop": "x" | ["x", "y", ...] | null */
@@ -523,6 +531,85 @@ static int value_is_empty(const char *p) {
     p++;
     while (*p && (unsigned char)*p <= ' ') p++;
     return *p == (open == '[' ? ']' : '}');
+}
+
+/* An exact integer at *p (no fraction or exponent) in [0, INT_MAX]: returns 1
+ * and advances past it, else 0. */
+static int parse_token_id(const char **p, int *out) {
+    skip_ws(p);
+    char *end = NULL;
+    long long v = strtoll(*p, &end, 10);
+    if (!end || end == *p || *end == '.' || *end == 'e' || *end == 'E' || v < 0 || v > INT_MAX)
+        return 0;
+    *p = end;
+    *out = (int)v;
+    return 1;
+}
+
+/* "logit_bias": {"<token id>": bias, ...} | null. A key that is not a token
+ * id, a non-number bias or more than CHAT_MAX_LOGIT_BIAS entries makes the
+ * field invalid. */
+static TernaryError parse_logit_bias(const char **p, ChatRequest *req) {
+    if (**p != '{') { invalid(req, "logit_bias", "logit_bias must be an object of token id -> bias"); skip_value(p); return TN_OK; }
+    (*p)++;
+    while (**p && **p != '}') {
+        skip_ws(p);
+        if (**p == '}') break;
+        char k[32];
+        if (!parse_string(p, k, sizeof(k))) return TN_ERR_JSON_PARSE;
+        if (!expect_char(p, ':')) return TN_ERR_JSON_PARSE;
+        skip_ws(p);
+        const char *kp = k;
+        int id = -1;
+        int key_ok = parse_token_id(&kp, &id) && *kp == '\0';
+        int num_ok = **p == '-' || isdigit((unsigned char)**p);
+        double bias = num_ok ? parse_number(p) : 0.0;
+        if (!num_ok) skip_value(p);
+        if (!key_ok || !num_ok)
+            invalid(req, "logit_bias", "logit_bias keys must be token ids and values numbers");
+        else if (req->n_bias >= CHAT_MAX_LOGIT_BIAS)
+            invalid(req, "logit_bias", "logit_bias may have at most 300 entries");
+        else {
+            if (!req->bias_ids) {
+                req->bias_ids = (int *)malloc(CHAT_MAX_LOGIT_BIAS * sizeof(int));
+                req->bias_vals = (float *)malloc(CHAT_MAX_LOGIT_BIAS * sizeof(float));
+                if (!req->bias_ids || !req->bias_vals) return TN_ERR_OOM;
+            }
+            req->bias_ids[req->n_bias] = id;
+            req->bias_vals[req->n_bias++] = (float)(bias < -100.0 ? -100.0 : bias > 100.0 ? 100.0 : bias);
+        }
+        skip_ws(p);
+        if (**p == ',') (*p)++;
+    }
+    if (!expect_char(p, '}')) return TN_ERR_JSON_PARSE;
+    return TN_OK;
+}
+
+/* "stop_token_ids": [id, ...] | null. */
+static TernaryError parse_stop_ids(const char **p, ChatRequest *req) {
+    if (**p != '[') { invalid(req, "stop_token_ids", "stop_token_ids must be an array of token ids"); skip_value(p); return TN_OK; }
+    (*p)++;
+    skip_ws(p);
+    while (**p && **p != ']') {
+        int id;
+        if (!parse_token_id(p, &id)) {
+            invalid(req, "stop_token_ids", "stop_token_ids must be an array of token ids");
+            skip_value(p);
+        } else if (req->n_stop_ids >= CHAT_MAX_STOP_IDS) {
+            invalid(req, "stop_token_ids", "stop_token_ids may have at most 128 entries");
+        } else {
+            if (!req->stop_ids) {
+                req->stop_ids = (int *)malloc(CHAT_MAX_STOP_IDS * sizeof(int));
+                if (!req->stop_ids) return TN_ERR_OOM;
+            }
+            req->stop_ids[req->n_stop_ids++] = id;
+        }
+        skip_ws(p);
+        if (**p == ',') { (*p)++; skip_ws(p); }
+        else if (**p != ']') return TN_ERR_JSON_PARSE;
+    }
+    if (!expect_char(p, ']')) return TN_ERR_JSON_PARSE;
+    return TN_OK;
 }
 
 /* "stream_options": {"include_usage": bool}; any other key is unsupported. */
@@ -708,8 +795,14 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
                 unsupported(req, key[0] == 't' ? "tool_choice" : "function_call",
                             "Tool and function calling are not supported yet");
         } else if (strcmp(key, "logit_bias") == 0) {
-            if (!value_is_empty(p)) unsupported(req, "logit_bias", "logit_bias is not supported yet");
-            skip_value(&p);
+            TernaryError err = parse_logit_bias(&p, req);
+            if (err != TN_OK) return err;
+        } else if (strcmp(key, "stop_token_ids") == 0) {
+            TernaryError err = parse_stop_ids(&p, req);
+            if (err != TN_OK) return err;
+        } else if (strcmp(key, "min_tokens") == 0) {
+            req->min_tokens = parse_int(&p);
+            req->set_mask |= CHAT_SET_MIN_TOKENS;
         } else if (strcmp(key, "stream_options") == 0) {
             TernaryError err = parse_stream_options(&p, req);
             if (err != TN_OK) return err;

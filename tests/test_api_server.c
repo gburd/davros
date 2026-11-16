@@ -369,7 +369,30 @@ static void test_json_parse_logprobs(void) {
     if (ok) PASS("json_parse_logprobs"); else FAIL("json_parse_logprobs", "fields not recorded");
 }
 
-/* ── 13. chat_compile_prompt: buffer exactly full returns TN_OK ─────────── */
+/* ── 13. logit_bias, stop_token_ids, min_tokens ─────────────────────────── */
+static void test_json_parse_bias_stops(void) {
+    ChatRequest a, b, c, d;
+    chat_request_init(&a); chat_request_init(&b); chat_request_init(&c); chat_request_init(&d);
+    chat_request_parse("{\"logit_bias\":{\"7\":-100,\"12\":250.5},\"stop_token_ids\":[3, 4],"
+                       "\"min_tokens\":5}", &a);
+    chat_request_parse("{\"logit_bias\":{\"x\":1}}", &b);
+    chat_request_parse("{\"stop_token_ids\":[1.5]}", &c);
+    char big[8192];
+    int n = snprintf(big, sizeof(big), "{\"logit_bias\":{");
+    for (int i = 0; i < 301; i++) n += snprintf(big + n, sizeof(big) - (size_t)n, "%s\"%d\":1", i ? "," : "", i);
+    snprintf(big + n, sizeof(big) - (size_t)n, "}}");
+    chat_request_parse(big, &d);
+    int ok = !a.invalid && a.n_bias == 2 && a.bias_ids[0] == 7 && a.bias_vals[0] == -100.0f &&
+             a.bias_ids[1] == 12 && a.bias_vals[1] == 100.0f && a.n_stop_ids == 2 && a.stop_ids[1] == 4 &&
+             a.min_tokens == 5 && (a.set_mask & CHAT_SET_MIN_TOKENS) &&
+             b.invalid && strcmp(b.invalid, "logit_bias") == 0 &&
+             c.invalid && strcmp(c.invalid, "stop_token_ids") == 0 &&
+             d.invalid && d.n_bias == 300;
+    chat_request_free(&a); chat_request_free(&b); chat_request_free(&c); chat_request_free(&d);
+    if (ok) PASS("json_parse_bias_stops"); else FAIL("json_parse_bias_stops", "fields or limits wrong");
+}
+
+/* ── 14. chat_compile_prompt: buffer exactly full returns TN_OK ─────────── */
 static void test_compile_tiny_buffer(void) {
     ChatRequest req;
     chat_request_init(&req);
@@ -398,7 +421,6 @@ static void test_json_parse_unsupported_fields(void) {
         { "\"functions\":[{\"name\":\"f\"}]", "functions" },
         { "\"tool_choice\":\"required\"", "tool_choice" },
         { "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}", "tool_choice" },
-        { "\"logit_bias\":{\"50256\":-100}", "logit_bias" },
         { "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{}}}", "response_format" },
         { "\"response_format\":{\"type\":\"yaml\"}", "response_format" },
         { "\"stream_options\":{\"include_usage\":true,\"continuous_usage_stats\":true}", "stream_options" },
@@ -479,6 +501,7 @@ int main(void) {
     test_resp_json_shapes();
     test_resp_json_logprobs();
     test_json_parse_logprobs();
+    test_json_parse_bias_stops();
     test_compile_tiny_buffer();
 
     printf("\n");

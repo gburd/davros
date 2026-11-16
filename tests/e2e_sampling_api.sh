@@ -7,6 +7,10 @@
 #     streamed chunks carry the same values as the whole response; the
 #     completions shape has tokens/token_logprobs/top_logprobs/text_offset;
 #     out-of-range values get 400 naming the field;
+#   - logit_bias -100 on the greedy first token changes it (logprobs stay
+#     raw); min_tokens makes a reply the model ends early run longer;
+#     stop_token_ids ends a reply before that token with finish_reason stop;
+#     ids outside the vocabulary get 400;
 # Responses are validated with the openai package's models when it is
 # installed (pip install openai), else by the checks above only.
 # Usage: tests/e2e_sampling_api.sh <model.gguf>
@@ -125,6 +129,59 @@ for case in 'b1:chat/completions:{'"$CHAT"',"logprobs":true,"top_logprobs":21}:t
             'b5:completions:{"prompt":"x","logprobs":true}:logprobs'; do
     name=${case%%:*}; rest=${case#*:}; path=${rest%%:*}; rest=${rest#*:}; body=${rest%:*}; param=${rest##*:}
     code=$(post "$name" "$path" "$body")
+    if [ "$code" = 400 ] && grep -q "\"param\":\"$param\"" "$TMP/$name.out"; then
+        pass "400 param=$param for $name"
+    else
+        fail "$name: [$code] $(cat "$TMP/$name.out")"
+    fi
+done
+
+# ── logit_bias, min_tokens, stop_token_ids ────────────────────────────────
+# The greedy first token and its id (from the logprobs run above).
+first_id=$("$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["choices"][0]["logprobs"]["content"][0]["top_logprobs"][0]["token"])' "$TMP/lp.out")
+tid=$(curl -s -X POST "http://127.0.0.1:$PORT/tokenize" -H "Content-Type: application/json" \
+      -d "$("$PY" -c 'import json,sys; print(json.dumps({"prompt": sys.argv[1], "add_special_tokens": False}))' "$first_id")" |
+      "$PY" -c 'import json,sys; print(json.load(sys.stdin)["tokens"][0])')
+req bias chat/completions "{$CHAT,\"max_tokens\":4,\"temperature\":0,\"logprobs\":true,\"logit_bias\":{\"$tid\":-100}}"
+check bias "logit_bias -100 on the greedy first token ($tid) changes the first token; logprobs stay raw" '
+assert code == "200"
+lp = json.load(open(sys.argv[1].replace("bias.out", "lp.out")))["choices"][0]["logprobs"]["content"][0]
+got = d["choices"][0]["logprobs"]["content"][0]
+assert got["token"] != lp["token"], (got["token"], lp["token"])
+assert got["logprob"] < lp["logprob"]   # raw: the second most likely token
+'
+# EOS early: a greedy reply that ends before 24 tokens, then min_tokens 24.
+req short chat/completions '{"messages":[{"role":"user","content":"Say yes."}],"max_tokens":64,"temperature":0}'
+req mint chat/completions '{"messages":[{"role":"user","content":"Say yes."}],"max_tokens":64,"temperature":0,"min_tokens":24}'
+check mint "min_tokens 24 forces a reply the model ends sooner to 24+ tokens" '
+s = json.load(open(sys.argv[1].replace("mint.out", "short.out")))
+assert s["usage"]["completion_tokens"] < 24 and s["choices"][0]["finish_reason"] == "stop", s["usage"]
+assert code == "200" and d["usage"]["completion_tokens"] >= 24, d["usage"]
+'
+# stop_token_ids: the id of the 4th greedy token of the logprobs run.
+fourth=$("$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d["choices"][0]["logprobs"]["content"][3]["token"]))' "$TMP/lp.out")
+sid=$(curl -s -X POST "http://127.0.0.1:$PORT/tokenize" -H "Content-Type: application/json" \
+      -d "{\"prompt\":$fourth,\"add_special_tokens\":false}" | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["tokens"][0])')
+for s in false true; do
+    req "sti_$s" chat/completions "{$CHAT,\"max_tokens\":8,\"temperature\":0,\"stop_token_ids\":[$sid],\"stream\":$s}"
+    check "sti_$s" "stop_token_ids [$sid] ends the reply before that token, finish_reason stop (stream=$s)" '
+ref = json.load(open(sys.argv[1].rsplit("/", 1)[0] + "/lp.out"))["choices"][0]["logprobs"]["content"]
+want = "".join(t["token"] for t in ref[:3])
+if isinstance(d, list):
+    text = "".join(c["choices"][0]["delta"].get("content", "") for c in d if c["choices"])
+    fin = [c["choices"][0]["finish_reason"] for c in d if c["choices"] and c["choices"][0]["finish_reason"]]
+    usage = d[-1]["usage"]
+else:
+    text, fin, usage = d["choices"][0]["message"]["content"], [d["choices"][0]["finish_reason"]], d["usage"]
+assert code == "200" and text == want and fin == ["stop"] and usage["completion_tokens"] == 3, (text, want, fin, usage)
+'
+done
+for case in 'v1:{'"$CHAT"',"logit_bias":{"999999":5}}:logit_bias' \
+            'v2:{'"$CHAT"',"logit_bias":{"a":5}}:logit_bias' \
+            'v3:{'"$CHAT"',"stop_token_ids":[999999]}:stop_token_ids' \
+            'v4:{'"$CHAT"',"min_tokens":9,"max_tokens":4}:min_tokens'; do
+    name=${case%%:*}; rest=${case#*:}; body=${rest%:*}; param=${rest##*:}
+    code=$(post "$name" chat/completions "$body")
     if [ "$code" = 400 ] && grep -q "\"param\":\"$param\"" "$TMP/$name.out"; then
         pass "400 param=$param for $name"
     else
