@@ -16,7 +16,8 @@
  *      bounds (relative L2 1e-3, 1e-2 with cooperative matrices) and the
  *      same greedy 32 tokens. DAVROS_VK_DEVICE=n picks the device.
  *   3. DAVROS_SPLIT_BENCH=1: decode tok/s at 1 and 16 rows for the whole
- *      model on the CPU, on the GPU, and split (printed, not checked).
+ *      model on the CPU, on the GPU, and split (printed, not checked);
+ *      DAVROS_SPLIT_THREADS sets the CPU pool (default 4).
  *
  * Parts 1 and 2 also check that a part's output is right when its rows'
  * slots and positions differ (two sequences in one step).
@@ -267,16 +268,22 @@ static void bench_all(const DvBackendOps *vk, int k) {
 
 int main(void) {
     tn_simd_init();
-    /* The GPU computes Q8_0 with f32 activations unless integer dots are on:
-     * compare against the same on the CPU (test_vk_model does the same). */
-    setenv("DAVROS_VK_IDOT", "0", 0);
+    /* The checks compare f32 activations on both devices (integer dots off
+     * on the GPU, tn_q8_0_f32_activations on the CPU, as test_vk_model):
+     * 8-bit rounding on one side only flips near-tie tokens. The benchmark
+     * runs with the caller's DAVROS_VK_IDOT (the driver's default if unset). */
+    const char *idot_env = getenv("DAVROS_VK_IDOT");
+    int idot_set = idot_env != NULL;
+    char idot_saved[8] = "";
+    if (idot_set) snprintf(idot_saved, sizeof(idot_saved), "%s", idot_env);
+    setenv("DAVROS_VK_IDOT", "0", 1);
     setenv("DAVROS_BACKEND_PATH", "build", 0);   /* the module beside ./davros (tests run from the root) */
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";
     FILE *f = fopen(path, "rb");
     if (!f) { printf("  (no model at %s) skipped\n", path); TEST_SUMMARY(); }
     fclose(f);
-    TP = threadpool_create(4);
+    TP = threadpool_create(getenv("DAVROS_SPLIT_THREADS") ? atoi(getenv("DAVROS_SPLIT_THREADS")) : 4);
     memset(&M, 0, sizeof(M));
     TEST_ASSERT(load_gguf_model(&M, path, true, 0, TP, false) == TN_OK, "load model");
     V = M.config.vocab_size;
@@ -295,7 +302,11 @@ int main(void) {
             test_gpu_split(vk, k);
             tn_q8_0_f32_activations = 0;
         }
-        if (getenv("DAVROS_SPLIT_BENCH")) bench_all(vk, k);
+        if (getenv("DAVROS_SPLIT_BENCH")) {
+            if (idot_set) setenv("DAVROS_VK_IDOT", idot_saved, 1);
+            else unsetenv("DAVROS_VK_IDOT");
+            bench_all(vk, k);
+        }
     }
     cpu_backend_set_pool(NULL);
     loaded_model_free(&M);
