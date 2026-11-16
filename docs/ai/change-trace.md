@@ -117,6 +117,26 @@
   the prompt text after prefill; with logprobs it sends a record per prompt row from the row
   before's logits, which `gen_session_needs_logits` asks for, so such jobs run exclusive with
   the prefix cache off and `prefill_chunked` keeps every row's logits (32-row chunks).
+### 2026-11-16 — Data-mode admission pays the CPU's drag; auto's data margin 10%; measured placement
+- `placement_pick_route` (engine/placement.c): an idle route pays the drag it would put on the
+  busy one (measured live, the busy route's step scale with the other busy over idle), then needs
+  1.25x the busy route's marginal gain; an idle route wakes to admit only when picked. Probe: the
+  16-row step before the 1-row one. auto keeps data only above +10% (`PLACEMENT_DATA_MARGIN`).
+  The engine/batch core now uses the planner's arithmetic, so it lives in `engine/placement.c`.
+- floki RTX 3070 Ti, SmolLM2-1.7B Q8_0, interleaved with master 78689bd (3 rounds, `ab2.sh`),
+  tok/s c1 / c4 / c16: master 133.1 / 429.6 / 1072.8, `--placement single` 134.4 / 429.8 / 1064.1,
+  auto (chose single) 133.9 / 428.8 / 1061.8 (master's own c16 spread 1025-1099): within noise.
+  Data before the admission fix: c16 1002 / 860 / 1023, cpu0 99 / 88 / 0% (the CPU route's
+  forward pass slowed the GPU route's step 14.3 -> 20-21 ms); after: equal to single (c16 1130 /
+  860 vs data 826 / 1129, 0 of 72 requests on the CPU, the dips thermal).
+- Iris Xe as the GPU (loaded host): GPU alone 72.3 tok/s at c16; the probe predicts data +13.6%
+  when the devices are independent but measured both-at-once the iGPU slows (same die), and data
+  served 42.9 before the admission fix. Not re-measured after it (floki throttling).
+- 7B (Qwen2.5-7B-Instruct Q8_0, 8.1 GB; does not fit the RTX with KV): CPU alone c1 / c4 / c16
+  5.4 / 2.7 / 9.5 tok/s; auto chose 19 GPU layers and the pipeline from 8 requests:
+  14.0 / 15.9 / 31.4 (quiet host, earlier build: pipeline at every count); serial 19 layers
+  12.9 / 21.4 / 26.2. cpu0 (9 CPU layers) 72-100% busy, the GPU 18-26%.
+
 ### 2026-11-16 — auto picks pipeline or serial for a split; a lone group stays on one thread
 - `placement_pick_pipeline` / `placement_pipe_min`: a pipeline round of two rows/2 groups,
   2 x max(cpu(R/2), gpu(R/2)), against a serial step cpu(R) + gpu(R); the smallest probed request
