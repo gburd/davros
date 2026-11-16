@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-15. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — Batched GPU decode (ROADMAP 5.2): matvec_q8 and F16 KV
+- `matvec_q8.comp` rewritten: a subgroup owns WR weight rows and splits k by lane, each lane
+  holds WR x NC partials, the workgroup stages 32 activation blocks per row in shared memory,
+  a butterfly reduce-scatter (subgroup shuffles) finishes the sums. vk_model.c makes one
+  pipeline per pass width NC = 1, 2, 4, 8, 16 (MVQ_WR = 2, 1, 1, 4, 4; `DAVROS_VK_MVQ_WR`,
+  `DAVROS_VK_MVQ_SG` for tuning) and `mm()` takes the smallest NC >= rows. Same adds in the
+  same order for every NC: a row's projections are bit-identical across step shapes.
+- `vk.c`: VK_EXT_subgroup_size_control (`vk_subgroup_range`, `vk_pipe_new_sg`); matvec_q8
+  requires the smallest size the device allows (NVIDIA 32, Iris Xe 8). See mistakes.md.
+- KV cache on the device in F16 (`DAVROS_VK_KV=f32` keeps F32): `kv_store` converts, `attn`
+  / `attn_gqa` read through `kv_load4()` (common.glsl), both take the head width as a spec
+  constant. K per head is stored `[hd / 4][pos][4]` (score loop reads consecutive positions);
+  V stays `[pos][hd]`.
+- `test_vk_ops`: every matvec_q8 pass width at every requirable subgroup size, and bit-equality
+  of a row across widths. `test_vk_model`: parts 1-7 run with F32 KV; part 8 compares the F16
+  cache with both attention kernels against a CPU whose cache is rounded to F16 (max |diff|
+  <= 2e-3 of the logit range; clean <= 9.5e-4 on three models, planted bugs >= 3.6e-3); part 9
+  checks batch invariance for Q8_0 models (192/192 steps bit-identical on RTX, Iris Xe,
+  llvmpipe). F16/F32 weights are not batch invariant with cooperative matrices (matvec up to
+  4 rows, matmul_cm above; pre-existing).
+- Measured (floki, SmolLM2-1.7B Q8_0, vkbench interleaved, median): RTX ctx 512 1 row 9.25 ->
+  8.94 ms, 16 rows 36.3 -> 18.5 (min 16.7, 1.9x the 1-row step); ctx 2048 1 row 12.4 -> 10.2,
+  4 rows 21.7 -> 15.0, 8 rows 21.3 (OOM before). Iris Xe ctx 512 1 row 57 -> 42, 16 rows 314 ->
+  133; ctx 2048 1 row 61 -> 48, 16 rows 533 -> 182. Qwen2.5-1.5B (G = 6) RTX 16 rows 31 -> 21
+  (head) and 29 -> 18 (gqa).
+
 ### 2026-11-15 — API sampling fields: logprobs (ROADMAP 3.4)
 - `GenerationParams.piece_tag`: a session's callback pieces are framed ("T<tag>" text,
   "L<tag>" logprob record) so the server can tell text from per-token records and, later,

@@ -100,6 +100,19 @@
   thread_buf, never in a static; a fixed capacity on input-sized data needs a test at the
   largest supported input (here, the biggest vocabulary).
 
+### 2026-11-15 — A kernel split by subgroup lane read garbage on ANV (Iris Xe)
+- The first version of the batched matvec_q8 kernel gave each subgroup's lanes their own
+  blocks of k and summed them with subgroup shuffles. It passed on an RTX 3070 Ti and on
+  llvmpipe and gave garbage (relative error 1e31) on the Iris Xe: ANV reports
+  `gl_SubgroupSize` 32 and ran the 128-wide workgroup as 8 subgroups of 16 live lanes
+  (`subgroupAdd(1)` = 16). Without a required size, Vulkan allows partial subgroups.
+- Fix: VK_EXT_subgroup_size_control with full compute subgroups; `vk_pipe_new_sg()` creates
+  a pipeline with a required size and REQUIRE_FULL_SUBGROUPS; a device without it keeps Q8_0
+  on the f32-activation kernels. The size picked is the smallest the device allows: at 32
+  lanes the Iris Xe spilled registers (1.26 s a step against 56 ms at 8).
+- Prevention: a kernel that divides work by subgroup lane requires its subgroup size; run new
+  GPU kernels on an Intel GPU as well as NVIDIA and llvmpipe before calling them done.
+
 ### 2026-11-15 — A test switch covered one of two Q8_0 paths
 - `tn_q8_0_f32_activations` (tests only: Q8_0 with F32 activations, to compare with a GPU that
   does not round activations) switched the single-row dispatch but not the batched one.
