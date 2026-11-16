@@ -77,6 +77,11 @@ double placement_route_step(double t1, double tn, int probe_rows, int n) {
     return t1 + (tn - t1) * (double)(n - 1) / (double)(probe_rows - 1);
 }
 
+double placement_route_drag(double probe, double shared, double alone) {
+    double d = shared > 0 && alone > 0 ? shared / alone : probe;
+    return d > probe ? d : probe;
+}
+
 int placement_pick_route(int routes, const int *n, const double *tps, const double *next,
                          const double *drag, double wake_margin) {
     double total = 0, best_busy = -1, best_idle = -1;

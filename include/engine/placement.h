@@ -77,6 +77,12 @@ double placement_mix_tps(int slots, PlacementCost gpu, PlacementCost cpu, int *c
  * tn, so the line never reaches zero or below. */
 double placement_route_step(double t1, double tn, int probe_rows, int n);
 
+/* Data mode's live drag of a route on the other: the other route's
+ * step-time scale while this one was busy (shared) over while it was idle
+ * (alone), once both were measured (> 0); before that, or when the ratio
+ * comes out lower, the startup probe's drag. */
+double placement_route_drag(double probe, double shared, double alone);
+
 /* Data mode's admission (2026-11-16): the route a new request goes to.
  * Route r has n[r] requests, gives tps[r] tokens per second now and
  * next[r] with one more (next[r] < 0: no free slot); drag[r] >= 1 is how

@@ -307,15 +307,12 @@ static int route_jobs(const BatchCore *bc, int g, double *tps, int *free_slot) {
     return n;
 }
 
-/* Data mode: the drag route g puts on the other (2 routes): the other's
- * step-time scale while g was busy over while g was idle, once both were
- * seen; before that the startup probe's (route_drag). */
+/* Data mode: the drag route g puts on the other (2 routes), from the
+ * other's measured scales and the startup probe (placement_route_drag). */
 static double route_drag(const BatchCore *bc, int g) {
     const Group *o = &bc->grp[1 - g];
     double probe = bc->opt.route_drag ? bc->opt.route_drag[g] : 1.0;
-    double shared = scale_get(&o->scale_shared), alone = scale_get(&o->scale_alone);
-    double d = shared > 0 && alone > 0 ? shared / alone : probe;
-    return d > probe ? d : probe;
+    return placement_route_drag(probe, scale_get(&o->scale_shared), scale_get(&o->scale_alone));
 }
 
 /* Data mode: where a new request goes (engine/placement.h

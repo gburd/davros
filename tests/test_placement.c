@@ -100,6 +100,20 @@ static void test_pick_route(void) {
     next[1] = 962 + 20;
     TEST_ASSERT_EQ(placement_pick_route(2, n, tps, next, nodrag, 1.25), 0,
                    "no drag, 31 vs 20 tok/s (1.55x): the CPU route");
+    /* The same numbers with the CPU's 9% drag on the GPU route: waking the
+     * CPU costs 962 x (1 - 1 / 1.09) = 79 tok/s, so its gain is 31 - 79 =
+     * -48 and the GPU route keeps the request. Only the drag decides. */
+    TEST_ASSERT_EQ(placement_pick_route(2, n, tps, next, drag, 1.25), 1,
+                   "31 vs 20 tok/s, CPU drag 1.09: the GPU route");
+    /* The live drag: the probe said 1.0 (no drag), but the GPU route has
+     * since stepped 1.2x slower while the CPU ran than while it was idle. */
+    double live[2] = { placement_route_drag(1.0, 1.32, 1.10), 1.0 };
+    TEST_ASSERT(fabs(live[0] - 1.2) < 1e-12, "live drag: shared over alone");
+    TEST_ASSERT_EQ(placement_pick_route(2, n, tps, next, live, 1.25), 1,
+                   "31 vs 20 tok/s, live drag 1.2: the GPU route");
+    TEST_ASSERT(placement_route_drag(1.09, 0, 1.1) == 1.09, "live drag: shared not seen yet, the probe's");
+    TEST_ASSERT(placement_route_drag(1.09, 1.1, 0) == 1.09, "live drag: alone not seen yet, the probe's");
+    TEST_ASSERT(placement_route_drag(1.09, 1.0, 1.0) == 1.09, "live drag below the probe's: the probe's");
     /* The GPU route full (no slot): the CPU route even with drag. */
     next[1] = -1;
     TEST_ASSERT_EQ(placement_pick_route(2, n, tps, next, drag, 1.25), 0, "GPU route full: the CPU route");
