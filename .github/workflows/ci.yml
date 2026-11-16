@@ -221,6 +221,12 @@ jobs:
           build/tests/test_vk_ops
           DAVROS_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_vk_model
 
+      - name: Model split between the CPU and the GPU (--gpu-layers, llvmpipe)
+        run: |
+          make build/tests/test_backend_split CC=gcc VULKAN=1
+          DAVROS_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_backend_split
+          tests/e2e_gpu_split.sh models/smollm2-q8_0.gguf
+
   coverage:
     name: Coverage (TS-5.5)
     runs-on: ubuntu-latest

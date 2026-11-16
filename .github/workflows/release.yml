@@ -76,6 +76,8 @@ jobs:
           NAME="davros-${VER#v}-x86_64-unknown-linux-gnu"
           mkdir -p "dist/${NAME}"
           cp davros "dist/${NAME}/"
+          # GPU backend modules (make VULKAN=1) ship beside the binary; install.sh installs them.
+          if [ -f build/davros-vulkan.so ]; then cp build/davros-vulkan.so "dist/${NAME}/"; fi
           cp LICENSE README.md CHANGELOG.md "dist/${NAME}/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           # Phase 40.4: the installer ships beside the archive, in SHA256SUMS too.
