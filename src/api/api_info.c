@@ -194,7 +194,9 @@ char *api_config_json(const ApiContext *ctx) {
             jb_raw(&jb, ","); jb_key(&jb, "port"); jb_int(&jb, dp->nodes[i].port);
             jb_raw(&jb, ","); jb_key(&jb, "layers");
             char lr[32]; snprintf(lr, sizeof(lr), "%d-%d", dp->nodes[i].start, dp->nodes[i].end);
-            jb_str(&jb, lr); jb_raw(&jb, "}");
+            jb_str(&jb, lr);
+            jb_raw(&jb, ","); jb_key(&jb, "retry_s"); jb_int(&jb, dp->retry_s);
+            jb_raw(&jb, "}");
         }
         jb_raw(&jb, "]");
         jb_raw(&jb, ","); jb_key(&jb, "cache"); jb_raw(&jb, "{");

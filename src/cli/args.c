@@ -6,6 +6,7 @@
 #include "api/server_config.h"
 #include "update/update_check.h"
 #include "math/rope.h"
+#include "distributed/dist_plan.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -168,6 +169,9 @@ void print_usage(const char *prog_name) {
     printf("                      the protocol has no authentication -- trusted LANs only).\n");
     printf("  --remote-layers <s> Coordinator: host:port@A-B[,host:port@C-D...] — run those\n");
     printf("                      layers on workers started with the same model file.\n");
+    printf("  --remote-retry-s <s> When a worker is lost, reconnect for up to this many\n");
+    printf("                      seconds and replay the tokens so far to rebuild its\n");
+    printf("                      cache, then go on (default: %d; 0 = stop at once).\n", DIST_RETRY_S_DEFAULT);
     printf("  --plan-layers <s>   Print a layer split proportional to each node's RAM in GB\n");
     printf("                      (e.g. 16,8,8 — first entry is this coordinator), then exit.\n");
 
@@ -310,6 +314,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->worker_layers = NULL;
     args->rpc_bind_all = false;
     args->remote_layers = NULL;
+    args->remote_retry_s = DIST_RETRY_S_DEFAULT;
     args->plan_layers = NULL;
     args->queue_timeout_s = 120;
     args->client_timeout_s = DAVROS_CLIENT_TIMEOUT_DEFAULT;
@@ -498,6 +503,12 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->rpc_bind_all = true;
         } else if (strcmp(argv[i], "--remote-layers") == 0 && i + 1 < argc) {
             args->remote_layers = argv[++i];
+        } else if (strcmp(argv[i], "--remote-retry-s") == 0 && i + 1 < argc) {
+            args->remote_retry_s = atoi(argv[++i]);
+            if (args->remote_retry_s < 0 || args->remote_retry_s > DIST_RETRY_S_MAX) {
+                fprintf(stderr, "Error: --remote-retry-s must be 0..%d seconds\n", DIST_RETRY_S_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
         } else if (strcmp(argv[i], "--plan-layers") == 0 && i + 1 < argc) {
             args->plan_layers = argv[++i];
         } else if (strcmp(argv[i], "--queue-size") == 0 && i + 1 < argc) {

@@ -12,6 +12,13 @@
  * hidden state there and continues with the reply. Each worker keeps its own
  * KV/SSM state for its layers, keyed by position exactly like local layers,
  * so caching and resets stay consistent while one coordinator drives it.
+ *
+ * Recovery (ROADMAP 3.13, 2026-11-15): the coordinator records the token it
+ * ran at each position. When a FORWARD to a node fails it reconnects with
+ * backoff for up to --remote-retry-s seconds, checks the node serves the
+ * same model and range, and replays positions 0..pos (the failed step
+ * last) through the layers up to the node's end so the node rebuilds its KV. Only a node that does not come
+ * back in time (or a run that cannot be replayed) sets `failed`.
  */
 
 #include "core/config.h"
@@ -35,8 +42,19 @@ typedef struct {
     int        n;
     RemoteNode nodes[DIST_MAX_NODES];
     int        dim;
-    int        failed;  /* set on any transport error; generation stops */
+    int        retry_s;   /* --remote-retry-s: reconnect window, 0 = fail at once */
+    int        failed;    /* a node did not come back: generation stops */
+    /* Set by dist_plan_connect; replay recomputes layers with them. */
+    const Config             *cfg;
+    const TransformerWeights *w;
+    const MoEConfig          *mc;
+    ThreadPool               *tp;
+    int       *tokens;    /* [cfg->seq_len]: token run at each position, -1 = none */
 } DistPlan;
+
+/* Default --remote-retry-s. */
+#define DIST_RETRY_S_DEFAULT 30
+#define DIST_RETRY_S_MAX     86400
 
 /* "host:port@A-B,host:port@C-D". Ranges must be within [0, n_layers), non-empty,
  * non-overlapping. Returns 0 or -1 (message on stderr). */
@@ -48,8 +66,11 @@ int dist_plan_parse(DistPlan *dp, const char *spec, int n_layers);
 void dist_plan_layers_by_ram(int n_layers, const long long *ram, int n_nodes,
                              int *starts, int *ends);
 
-/* Connects to every node and validates its INFO handshake against cfg/mc. */
-TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const MoEConfig *mc);
+/* Connects to every node and validates its INFO handshake against cfg/mc.
+ * Keeps cfg, w, mc and tp for replay after a reconnect: the plan serves this
+ * one model (set dp->retry_s after dist_plan_parse, before this call). */
+TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const TransformerWeights *w,
+                               const MoEConfig *mc, ThreadPool *tp);
 void         dist_plan_close(DistPlan *dp);
 
 /* Process-wide plan used by transformer_forward() (NULL = all layers local). */
@@ -62,11 +83,13 @@ int       dist_plan_failed(void);
 /* Node whose range starts at `layer`, else NULL. */
 RemoteNode *dist_plan_node_starting_at(DistPlan *dp, int layer);
 
-/* Ships x[dim] through the node's layers at position pos (in place).
- * sw_pinned = the coordinator's sliding-window pinned length (s->sw), which
- * the worker mirrors so both sides map positions to the same KV slots. */
-TernaryError dist_forward_remote(DistPlan *dp, RemoteNode *node, float *x, int pos,
-                                 int sw_pinned);
+/* Ships s->x through the node's layers at position pos (in place). token is
+ * the token embedded at pos (-1 for an injected embedding, which cannot be
+ * replayed). The frame carries s->sw's pinned length, which the worker
+ * mirrors so both sides map positions to the same KV slots. On a failure
+ * it reconnects and replays (see above); an error return means the node is
+ * gone for good and dp->failed is set. */
+TernaryError dist_forward_remote(DistPlan *dp, RemoteNode *node, RunState *s, int token, int pos);
 
 /* The worker side (--rpc-worker) is distributed/dist_worker.h. */
 

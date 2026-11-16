@@ -874,8 +874,9 @@ int main(int argc, char **argv) {
             exit_code = 1;
             goto cleanup_after_run;
         }
-        if (dist_plan_parse(&dist_plan, args.remote_layers, p.n_layers) != 0 ||
-            dist_plan_connect(&dist_plan, &p, &mc) != TN_OK) {
+        int parsed = dist_plan_parse(&dist_plan, args.remote_layers, p.n_layers) == 0;
+        dist_plan.retry_s = args.remote_retry_s;
+        if (!parsed || dist_plan_connect(&dist_plan, &p, &w, &mc, tp) != TN_OK) {
             fprintf(stderr, "Error: could not set up --remote-layers\n");
             dist_plan_close(&dist_plan);
             exit_code = 1;

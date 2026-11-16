@@ -107,6 +107,7 @@ typedef struct {
     char  *worker_layers;      /* --layers A-B: range a worker serves           */
     bool   rpc_bind_all;       /* --rpc-bind-all: worker listens on 0.0.0.0     */
     char  *remote_layers;      /* --remote-layers host:port@A-B[,...]           */
+    int    remote_retry_s;     /* --remote-retry-s <s>: reconnect window (30; 0 = off) */
     char  *plan_layers;        /* --plan-layers GB,GB,...: print a RAM split    */
     int    queue_size;         /* --queue-size <N>: waiting chat requests (0)   */
     int    queue_timeout_s;    /* --queue-timeout <s>: max wait (120)           */

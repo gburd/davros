@@ -87,7 +87,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       /* Phase 28: a contiguous range assigned to a remote worker runs there. */
       RemoteNode *rn = dist ? dist_plan_node_starting_at(dist, l) : NULL;
       if (rn) {
-        if (dist_forward_remote(dist, rn, s->x, pos, s->sw.system_prompt_len) != TN_OK)
+        if (dist_forward_remote(dist, rn, s, token, pos) != TN_OK)
           return s->logits;
         l = rn->end - 1;
         continue;

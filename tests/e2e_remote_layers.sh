@@ -14,7 +14,11 @@
 #     SIGTERM drains it and it exits 0;
 #   - the REPL and its /agent loop stop on a dead worker and exit 1, and
 #     --memory-db is refused with --remote-layers (2026-11-15: they kept
-#     sampling the last good logits).
+#     sampling the last good logits);
+#   - recovery (--remote-retry-s, 2026-11-15): a worker killed mid-run and
+#     started again 1 s later on the same port is reconnected and replayed;
+#     a greedy generation gives what an uninterrupted run gives. The failure
+#     checks above run with --remote-retry-s 0.
 # Usage: tests/e2e_remote_layers.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_remote_layers.sh <model.gguf>}"
@@ -35,6 +39,7 @@ n_layers=$($BIN --model "$MODEL" --plan-layers 1,1 --no-update-check 2>/dev/null
 half=$((n_layers / 2))
 COMMON=(--model "$MODEL" --threads 2 --no-update-check)
 REMOTE=(--remote-layers "127.0.0.1:$PORT@$half-$n_layers")
+REMOTE0=("${REMOTE[@]}" --remote-retry-s 0)
 
 start_worker() {
     $BIN "${COMMON[@]}" --rpc-worker "$PORT" --layers "$half-$n_layers" "$@" > "$TMP/worker.log" 2>&1 &
@@ -54,6 +59,35 @@ kill_worker_after() {
         sleep 0.1
     done
     kill_worker
+}
+
+# What a run printed after its "[dist] layers" line: the generated text
+# (the banner before it shows free RAM, which differs between runs).
+gen_text() { sed -n '/^\[dist\] layers/,$p' "$1" | tail -n +2; }
+
+# SIGSTOPs process $2 once $1 holds $3 bytes of generated text. A 48-token
+# decode takes under a second here: stopping the coordinator makes the kill
+# land mid-run.
+stop_after_text() {
+    for _ in $(seq 1 3000); do
+        if [ "$(gen_text "$1" | wc -c)" -ge "$3" ]; then
+            kill -STOP "$2"
+            return 0
+        fi
+        sleep 0.01
+    done
+    return 1
+}
+
+# The coordinator $1 is stopped: kill its worker, let it run on (it finds the
+# worker gone and reconnects with backoff), and start a new worker 1 s later
+# unless $2 is "never".
+replace_worker() {
+    kill_worker
+    kill -CONT "$1"
+    [ "${2:-}" = never ] && return 0
+    sleep 1
+    start_worker
 }
 
 start_worker || { echo "worker did not start: $(cat "$TMP/worker.log")"; exit 1; }
@@ -114,7 +148,7 @@ fi
 
 # Perplexity: kill the worker after the second chunk.
 python3 -c 'print(" ".join(["The quick brown fox jumps over the lazy dog."] * 400))' > "$TMP/text.txt"
-$BIN "${COMMON[@]}" "${REMOTE[@]}" --perplexity "$TMP/text.txt" --ppl-ctx 64 --ppl-chunks 200 \
+$BIN "${COMMON[@]}" "${REMOTE0[@]}" --perplexity "$TMP/text.txt" --ppl-ctx 64 --ppl-chunks 200 \
     > "$TMP/ppl.out" 2> "$TMP/ppl.err" &
 ppl_pid=$!
 for _ in $(seq 1 600); do grep -q '\[2\]' "$TMP/ppl.out" && break; sleep 0.1; done
@@ -133,7 +167,7 @@ fi
 
 # Generation: kill the worker once some text is out.
 start_worker || { echo "worker did not restart"; exit 1; }
-$BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "Tell me a long story." --max-tokens 400 \
+$BIN "${COMMON[@]}" "${REMOTE0[@]}" --prompt "Tell me a long story." --max-tokens 400 \
     --ignore-eos --temperature 0 > "$TMP/gen.out" 2> "$TMP/gen.err" &
 gen_pid=$!
 kill_worker_after "$TMP/gen.out" 60
@@ -147,7 +181,7 @@ fi
 # REPL: the worker dies between two lines; the /agent line must not run on stale logits.
 start_worker || { echo "worker did not restart"; exit 1; }
 mkfifo "$TMP/repl.in"
-$BIN "${COMMON[@]}" "${REMOTE[@]}" --max-tokens 8 --temperature 0 < "$TMP/repl.in" > "$TMP/repl.out" 2>&1 &
+$BIN "${COMMON[@]}" "${REMOTE0[@]}" --max-tokens 8 --temperature 0 < "$TMP/repl.in" > "$TMP/repl.out" 2>&1 &
 repl_pid=$!
 exec 7> "$TMP/repl.in"
 echo "Hi" >&7
@@ -174,15 +208,41 @@ else
 fi
 kill_worker
 
+# Recovery: reference runs first, uninterrupted.
+start_worker || { echo "worker did not restart"; exit 1; }
+GEN=(--prompt "Tell me a long story." --max-tokens 48 --ignore-eos --temperature 0)
+$BIN "${COMMON[@]}" "${REMOTE[@]}" "${GEN[@]}" > "$TMP/ref.out" 2> "$TMP/ref.err"
+ref_rc=$?
+
+# Generation: the worker is killed after about 8 generated tokens.
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 20 "${GEN[@]}" > "$TMP/rec.out" 2> "$TMP/rec.err" &
+rec_pid=$!
+stop_after_text "$TMP/rec.out" "$rec_pid" 33 || echo "  (the text did not appear)"
+replace_worker "$rec_pid" || { echo "worker did not restart"; exit 1; }
+wait "$rec_pid"; rc=$?
+replayed=$(grep -o 'reconnected to .* replayed [0-9]* positions' "$TMP/rec.err")
+if [ "$ref_rc" = 0 ] && [ "$rc" = 0 ] && [ -n "$replayed" ] &&
+   [ "$(gen_text "$TMP/ref.out")" = "$(gen_text "$TMP/rec.out")" ]; then
+    pass "worker restarted mid-generation: same greedy output, exit 0 ($replayed)"
+else
+    fail "generation recovery: rc=$rc ref_rc=$ref_rc '$replayed' $(tail -c 400 "$TMP/rec.err") |$(gen_text "$TMP/rec.out" | tail -c 200)| vs |$(gen_text "$TMP/ref.out" | tail -c 200)|"
+fi
+kill_worker
+
 # Server: the worker dies before the request.
 start_worker || { echo "worker did not restart"; exit 1; }
 SPORT=$((PORT + 1))
-$BIN "${COMMON[@]}" "${REMOTE[@]}" --server --port "$SPORT" --web-ui off > "$TMP/server.log" 2>&1 &
+$BIN "${COMMON[@]}" "${REMOTE0[@]}" --server --port "$SPORT" --web-ui off > "$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 240); do
     curl -s -o /dev/null "http://127.0.0.1:$SPORT/health" 2>/dev/null && break
     sleep 0.5
 done
+if curl -s "http://127.0.0.1:$SPORT/v1/config" | grep -q '"retry_s":0'; then
+    pass "/v1/config shows the node's --remote-retry-s"
+else
+    fail "/v1/config: no retry_s: $(curl -s "http://127.0.0.1:$SPORT/v1/config" | head -c 300)"
+fi
 kill_worker
 for s in false true; do
     code=$(curl -s -o "$TMP/srv_$s.out" -w '%{http_code}' -X POST "http://127.0.0.1:$SPORT/v1/completions" \

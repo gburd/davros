@@ -1,7 +1,9 @@
 #include "distributed/dist_plan.h"
 #include "distributed/tensor_rpc.h"
+#include "transformer/embedding.h"
 #include "transformer/forward.h"
 #include "kv_cache/sliding_window.h"
+#include <xtc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,40 +71,72 @@ void dist_plan_layers_by_ram(int n_layers, const long long *ram, int n_nodes,
     }
 }
 
-TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const MoEConfig *mc) {
+/* Opens nd->fd and checks the worker's INFO answer against the plan's model.
+ * deadline_ns bounds the connect and the handshake (0 = none). On failure
+ * the socket is closed and `why` says what happened. TN_ERR_BUSY means the
+ * worker serves another coordinator; TN_ERR_DIMENSION_MISMATCH and
+ * TN_ERR_INVALID_CONFIG mean it serves another model or range. */
+static TernaryError connect_node(DistPlan *dp, RemoteNode *nd, int64_t deadline_ns,
+                                 char *why, size_t why_n) {
+    const Config *cfg = dp->cfg;
+    TernaryError e = rpc_connect_by(nd->host, nd->port, deadline_ns, &nd->fd);
+    if (e != TN_OK) {
+        nd->fd = -1;
+        snprintf(why, why_n, "cannot connect to %s:%d", nd->host, nd->port);
+        return e;
+    }
+    RpcInfo info;
+    RpcHeader h;
+    int ok = rpc_send_by(nd->fd, RPC_INFO, 0, NULL, 0, deadline_ns) == TN_OK &&
+             rpc_recv_by(nd->fd, &h, &info, sizeof(info) / 4, deadline_ns) == TN_OK;
+    if (ok && h.type == RPC_ERROR) {   /* e.g. TN_ERR_BUSY: it serves another coordinator */
+        snprintf(why, why_n, "%s:%d refused the connection: %s", nd->host, nd->port,
+                 tn_error_str((TernaryError)h.arg));
+        e = (TernaryError)h.arg;
+    } else if (!ok || h.type != RPC_INFO || h.count != sizeof(info) / 4) {
+        snprintf(why, why_n, "handshake with %s:%d failed", nd->host, nd->port);
+        e = TN_ERR_INVALID_MAGIC;
+    } else if (info.n_layers != cfg->n_layers || info.dim != cfg->dim ||
+               info.vocab_size != cfg->vocab_size ||
+               info.is_ssm != (dp->mc && dp->mc->is_ssm ? 1 : 0)) {
+        snprintf(why, why_n, "%s:%d serves a different model (%d layers, dim %d, vocab %d)",
+                 nd->host, nd->port, info.n_layers, info.dim, info.vocab_size);
+        e = TN_ERR_DIMENSION_MISMATCH;
+    } else if (info.layer_start != nd->start || info.layer_end != nd->end) {
+        snprintf(why, why_n, "%s:%d serves layers %d-%d, expected %d-%d", nd->host, nd->port,
+                 info.layer_start, info.layer_end, nd->start, nd->end);
+        e = TN_ERR_INVALID_CONFIG;
+    }
+    if (e == TN_OK && rpc_set_blocking(nd->fd) != 0) {
+        snprintf(why, why_n, "cannot configure the socket to %s:%d", nd->host, nd->port);
+        e = TN_ERR_SOCKET_CREATE;
+    }
+    if (e != TN_OK) {
+        rpc_close(nd->fd);
+        nd->fd = -1;
+    }
+    return e;
+}
+
+TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const TransformerWeights *w,
+                               const MoEConfig *mc, ThreadPool *tp) {
     dp->dim = cfg->dim;
+    dp->cfg = cfg;
+    dp->w = w;
+    dp->mc = mc;
+    dp->tp = tp;
+    dp->tokens = (int *)malloc((size_t)cfg->seq_len * sizeof(int));
+    if (!dp->tokens) return TN_ERR_OOM;
+    for (int i = 0; i < cfg->seq_len; i++) dp->tokens[i] = -1;
     for (int i = 0; i < dp->n; i++) {
         RemoteNode *nd = &dp->nodes[i];
         nd->scratch = (float *)malloc(((size_t)cfg->dim + 1) * sizeof(float));
         if (!nd->scratch) return TN_ERR_OOM;
-        TernaryError e = rpc_connect(nd->host, nd->port, &nd->fd);
+        char why[256];
+        TernaryError e = connect_node(dp, nd, 0, why, sizeof(why));
         if (e != TN_OK) {
-            fprintf(stderr, "[dist] cannot connect to %s:%d\n", nd->host, nd->port);
+            fprintf(stderr, "[dist] %s\n", why);
             return e;
-        }
-        RpcInfo info;
-        RpcHeader h;
-        int ok = rpc_send(nd->fd, RPC_INFO, 0, NULL, 0) == TN_OK &&
-                 rpc_recv(nd->fd, &h, &info, sizeof(info) / 4) == TN_OK;
-        if (ok && h.type == RPC_ERROR) {   /* e.g. TN_ERR_BUSY: it serves another coordinator */
-            fprintf(stderr, "[dist] %s:%d refused the connection: %s\n", nd->host, nd->port,
-                    tn_error_str((TernaryError)h.arg));
-            return (TernaryError)h.arg;
-        }
-        if (!ok || h.type != RPC_INFO || h.count != sizeof(info) / 4) {
-            fprintf(stderr, "[dist] handshake with %s:%d failed\n", nd->host, nd->port);
-            return TN_ERR_INVALID_MAGIC;
-        }
-        if (info.n_layers != cfg->n_layers || info.dim != cfg->dim ||
-            info.vocab_size != cfg->vocab_size || info.is_ssm != (mc && mc->is_ssm ? 1 : 0)) {
-            fprintf(stderr, "[dist] %s:%d serves a different model (%d layers, dim %d, vocab %d)\n",
-                    nd->host, nd->port, info.n_layers, info.dim, info.vocab_size);
-            return TN_ERR_DIMENSION_MISMATCH;
-        }
-        if (info.layer_start != nd->start || info.layer_end != nd->end) {
-            fprintf(stderr, "[dist] %s:%d serves layers %d-%d, expected %d-%d\n",
-                    nd->host, nd->port, info.layer_start, info.layer_end, nd->start, nd->end);
-            return TN_ERR_INVALID_CONFIG;
         }
         printf("[dist] layers %d-%d -> %s:%d\n", nd->start, nd->end, nd->host, nd->port);
     }
@@ -120,6 +154,8 @@ void dist_plan_close(DistPlan *dp) {
         free(dp->nodes[i].scratch);
         dp->nodes[i].scratch = NULL;
     }
+    free(dp->tokens);
+    dp->tokens = NULL;
     if (g_active == dp) g_active = NULL;
 }
 
@@ -129,7 +165,9 @@ RemoteNode *dist_plan_node_starting_at(DistPlan *dp, int layer) {
     return NULL;
 }
 
-TernaryError dist_forward_remote(DistPlan *dp, RemoteNode *node, float *x, int pos,
+/* One FORWARD round trip: x[dim] in, the node's output in place. On an
+ * error x may hold part of a reply. */
+static TernaryError send_forward(DistPlan *dp, RemoteNode *node, float *x, int pos,
                                  int sw_pinned) {
     RpcHeader h;
     /* Payload: hidden state + the coordinator's sliding-window pinned length,
@@ -138,14 +176,138 @@ TernaryError dist_forward_remote(DistPlan *dp, RemoteNode *node, float *x, int p
     float *msg = node->scratch;
     memcpy(msg, x, (size_t)dp->dim * sizeof(float));
     msg[dp->dim] = (float)sw_pinned;
+    if (node->fd < 0) return TN_ERR_SOCKET_CREATE;
     TernaryError e = rpc_send(node->fd, RPC_FORWARD, pos, msg, (uint32_t)dp->dim + 1);
     if (e == TN_OK) e = rpc_recv(node->fd, &h, x, (uint32_t)dp->dim);
     if (e == TN_OK && (h.type != RPC_FORWARD || h.count != (uint32_t)dp->dim))
         e = h.type == RPC_ERROR ? (TernaryError)h.arg : TN_ERR_DIMENSION_MISMATCH;
-    if (e != TN_OK && !dp->failed) {
-        fprintf(stderr, "[dist] layers %d-%d on %s:%d failed: %s\n",
-                node->start, node->end, node->host, node->port, tn_error_str(e));
-        dp->failed = 1;
+    return e;
+}
+
+/* Reconnects to `node` with backoff (100 ms doubling to 5 s) until it
+ * answers the handshake or deadline_ns passes. A worker that serves another
+ * model or range is final; one that is busy is retried (it may not have
+ * seen the old connection close yet). Returns TN_OK or the last error. */
+static TernaryError reconnect(DistPlan *dp, RemoteNode *node, int64_t deadline_ns,
+                              char *why, size_t why_n) {
+    const int64_t max_backoff = 5LL * 1000 * 1000 * 1000;
+    int64_t backoff = 100LL * 1000 * 1000;
+    rpc_close(node->fd);
+    node->fd = -1;
+    for (;;) {
+        TernaryError e = connect_node(dp, node, deadline_ns, why, why_n);
+        if (e == TN_OK || e == TN_ERR_DIMENSION_MISMATCH || e == TN_ERR_INVALID_CONFIG) return e;
+        int64_t left = deadline_ns - xtc_clock_mono();
+        if (left <= 0) return e;
+        (void)xtc_sleep_ns(backoff < left ? backoff : left);
+        backoff = backoff * 2 > max_backoff ? max_backoff : backoff * 2;
     }
+}
+
+/* Why positions 0..pos cannot be replayed, or NULL. */
+static const char *replay_blocker(const DistPlan *dp, const RunState *s, int pos) {
+    /* Linear-attention state (Qwen3.5) is never reset at position 0, on
+     * either side: recomputing local layers would advance it a second time,
+     * and a worker that is still running keeps its old state. Mamba layers
+     * reset at position 0 and replay exactly. */
+    if (dp->mc && dp->mc->has_linear_attn)
+        return "linear-attention state cannot be rebuilt by a replay";
+    /* Once the window wraps, later positions overwrite KV slots that earlier
+     * ones read, so a recomputed layer would not give its first output. */
+    if (pos >= s->sw.window_size || pos >= dp->cfg->seq_len) return "the context window has wrapped";
+    for (int q = 0; q <= pos; q++)
+        if (dp->tokens[q] < 0) return "an injected embedding (image) cannot be replayed";
+    return NULL;
+}
+
+/* Runs positions 0..pos through layers [0, node->end) and leaves the node's
+ * output at pos in s->x: the retried step. The layers before the range
+ * (local ones and earlier nodes) are recomputed from the recorded tokens:
+ * attention layers rewrite their KV with the values it already holds, and
+ * Mamba layers reset at position 0 and end in the state they had. The node
+ * rebuilds its KV; its outputs before pos are dropped. Costs one forward
+ * pass through layers [0, node->end) per position, on top of the node's
+ * own work. Returns TN_OK, or the error of the node that failed (*at). */
+static TernaryError replay(DistPlan *dp, RemoteNode *node, RunState *s, int pos,
+                           RemoteNode **at) {
+    const Config *cfg = dp->cfg;
+    const TransformerWeights *w = dp->w;
+    /* attention_forward advances the window's write head; nothing reads it
+     * back (sliding_window.c maps positions purely), but keep it as it was. */
+    SlidingWindow sw = s->sw;
+    int pinned = sw.system_prompt_len;
+    TernaryError e = TN_OK;
+    for (int q = 0; q <= pos && e == TN_OK; q++) {
+        if (w->q35_is_q2_0_model)
+            embed_token_q2_0(s->x, dp->tokens[q], w->q35_token_embd_raw, cfg->dim);
+        else
+            embed_token(s->x, dp->tokens[q], w->embd_f32, w->token_embedding_table, cfg->dim);
+        int l = 0;
+        while (l < node->start && e == TN_OK) {
+            RemoteNode *rn = dist_plan_node_starting_at(dp, l);
+            if (!rn) {
+                transformer_layer_forward(s, w, cfg, dp->mc, l, q, dp->tp);
+                l++;
+            } else if ((e = send_forward(dp, rn, s->x, q, pinned)) != TN_OK) {
+                *at = rn;
+            } else {
+                l = rn->end;
+            }
+        }
+        if (e == TN_OK && (e = send_forward(dp, node, s->x, q, pinned)) != TN_OK) *at = node;
+    }
+    s->sw = sw;
+    return e;
+}
+
+/* After a failed FORWARD at pos: reconnect and replay through pos, within
+ * --remote-retry-s seconds. A failure of the node itself during the replay
+ * starts over while time remains; another node failing is final. */
+static TernaryError recover(DistPlan *dp, RemoteNode *node, RunState *s, int pos) {
+    const char *blocker = replay_blocker(dp, s, pos);
+    if (blocker) {
+        fprintf(stderr, "[dist] cannot recover %s:%d: %s\n", node->host, node->port, blocker);
+        return TN_ERR_UNSUPPORTED;
+    }
+    fprintf(stderr, "[dist] reconnecting to %s:%d (up to %d s)\n", node->host, node->port,
+            dp->retry_s);
+    int64_t t0 = xtc_clock_mono();
+    int64_t deadline = t0 + (int64_t)dp->retry_s * 1000 * 1000 * 1000;
+    char why[256];
+    for (;;) {
+        TernaryError e = reconnect(dp, node, deadline, why, sizeof(why));
+        if (e != TN_OK) {
+            fprintf(stderr, "[dist] %s:%d did not come back within %d s: %s\n",
+                    node->host, node->port, dp->retry_s, why);
+            return e;
+        }
+        int64_t t1 = xtc_clock_mono();
+        RemoteNode *at = node;
+        e = replay(dp, node, s, pos, &at);
+        if (e == TN_OK) {
+            fprintf(stderr, "[dist] reconnected to %s:%d after %.1f s; replayed %d positions "
+                    "in %.2f s\n", node->host, node->port, (double)(t1 - t0) / 1e9, pos + 1,
+                    (double)(xtc_clock_mono() - t1) / 1e9);
+            return TN_OK;
+        }
+        fprintf(stderr, "[dist] layers %d-%d on %s:%d failed during the replay: %s\n",
+                at->start, at->end, at->host, at->port, tn_error_str(e));
+        if (at != node || xtc_clock_mono() >= deadline) return e;
+    }
+}
+
+TernaryError dist_forward_remote(DistPlan *dp, RemoteNode *node, RunState *s, int token,
+                                 int pos) {
+    if (dp->failed) return TN_ERR_SOCKET_CREATE;
+    if (pos >= 0 && pos < dp->cfg->seq_len) dp->tokens[pos] = token;
+    TernaryError e = send_forward(dp, node, s->x, pos, s->sw.system_prompt_len);
+    if (e == TN_OK) return TN_OK;
+    fprintf(stderr, "[dist] layers %d-%d on %s:%d failed at position %d: %s\n",
+            node->start, node->end, node->host, node->port, pos, tn_error_str(e));
+    /* An ERROR frame with DIMENSION_MISMATCH is the worker refusing the
+     * frame itself: a reconnect would get the same answer. */
+    int refused = e == TN_ERR_DIMENSION_MISMATCH;
+    if (dp->retry_s > 0 && !refused) e = recover(dp, node, s, pos);
+    if (e != TN_OK) dp->failed = 1;
     return e;
 }

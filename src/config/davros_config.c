@@ -5,6 +5,7 @@
 #include "core/platform.h"
 #include "reasoning/best_of.h"     /* BEST_OF_N_MAX, shared with parse_args */
 #include "api/server_config.h"   /* DAVROS_PARALLEL_* bounds shared with parse_args */
+#include "distributed/dist_plan.h" /* DIST_RETRY_S_MAX */
 
 #include <ctype.h>
 #include <errno.h>
@@ -77,6 +78,8 @@ static const DavrosCfgKey g_schema[] = {
     { "best-of-max",     DAVROS_CFG_INT,    "server", "Largest best_of a request may ask for", NULL, 1, BEST_OF_N_MAX, 0 },
     { "no-config-write", DAVROS_CFG_BOOL,   "server", "Web UI may not save server defaults to this file", NULL, 0, 0, 0 },
     { "mcts-max",        DAVROS_CFG_INT,    "server", "Largest tree-search budget a request may ask for", NULL, 0, 1048576, 0 },
+    /* distributed layers */
+    { "remote-retry-s",  DAVROS_CFG_INT,    "distributed", "Seconds a --remote-layers coordinator reconnects a lost worker (0 = stop at once)", NULL, 0, DIST_RETRY_S_MAX, 0 },
     /* updates */
     { "no-update-check", DAVROS_CFG_BOOL,   "updates", "Never check for new releases", NULL, 0, 0, 0 },
     { "update-channel",  DAVROS_CFG_STRING, "updates", "Release channel", "auto|stable|prerelease", 0, 0, 0 },

@@ -207,7 +207,8 @@ the scheduler restarts or the server shuts down; `GET /health` only says the pro
 generation step that runs longer than `--step-timeout` seconds (default 300) means the device
 is hung: the server logs its process state and exits with code 70 for the service manager to
 restart it. A server started with `--remote-layers` (Phase 28) shows a
-`dist N nodes` tag in the header; hover it for each node's layer range. `--kv-offload <dir>` (Phase 31)
+`dist N nodes` tag in the header; hover it for each node's layer range. `/v1/config` lists
+each node's `retry_s`, the seconds a lost worker is reconnected for (`--remote-retry-s`). `--kv-offload <dir>` (Phase 31)
 shows a `KV on disk` tag.
 
 **Update notices (Phase 38).** The server checks this project's GitHub Releases in the background

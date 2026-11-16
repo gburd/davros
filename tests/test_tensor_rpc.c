@@ -2,14 +2,18 @@
  * tests/test_tensor_rpc.c — Phase 28: framed tensor transport (round trip over
  * a loopback socket, oversized payload rejected, bad magic rejected, a
  * receive that gives up at its deadline) and the layer-plan helpers
- * (dist_plan_parse validation, dist_plan_layers_by_ram). The worker side
- * listens and accepts with xtc_net (distributed/dist_worker.c), as here.
+ * (dist_plan_parse validation, dist_plan_layers_by_ram), and the
+ * coordinator's recovery: a fake worker drops the connection mid-run and the
+ * coordinator reconnects and replays the recorded tokens, or (retry off, or
+ * the worker never comes back) fails. The worker side listens and accepts
+ * with xtc_net (distributed/dist_worker.c), as here.
  * Multi-threaded; part of TSAN_TESTS.
  */
 #include "test_harness.h"
 #include "distributed/tensor_rpc.h"
 #include "distributed/dist_plan.h"
 #include "api/conn_io.h"
+#include "core/weights.h"
 #include <xtc.h>
 #include <xtc_net.h>
 #include <poll.h>
@@ -191,6 +195,179 @@ static void test_layers_by_ram(void) {
     TEST_ASSERT(e[0] == 3 && e[1] == 6, "unknown RAM splits evenly");
 }
 
+/* ── Recovery ─────────────────────────────────────────────────────────── */
+
+enum { FW_DIM = 4, FW_VOCAB = 8, FW_SEQ = 16, FW_MAX_SEEN = 64 };
+
+/* A worker for layers 0-2 of a 2-layer model: answers INFO, and each FORWARD
+ * at pos with x * 2 + pos. On its first connection it drops the socket when
+ * the FORWARD at drop_at arrives, without answering. It then serves one more
+ * connection (recording the positions and first inputs it sees), or with
+ * never_back closes its listen socket and stops. */
+typedef struct {
+    int server_fd;
+    int drop_at;
+    int never_back;
+    int seen_pos[FW_MAX_SEEN];
+    float seen_x0[FW_MAX_SEEN];
+    int n_seen;
+} FakeWorker;
+
+/* Serves one connection. Returns 1 when it dropped the socket at drop_at. */
+static int fake_serve(FakeWorker *fw, int c, int drop_at) {
+    float buf[FW_DIM + 1];
+    for (;;) {
+        RpcHeader h;
+        if (rpc_recv(c, &h, buf, FW_DIM + 1) != TN_OK || h.type == RPC_BYE) return 0;
+        if (h.type == RPC_INFO) {
+            RpcInfo info = { 2, FW_DIM, FW_VOCAB, 0, 2, 0, 0, 0 };
+            if (rpc_send(c, RPC_INFO, 0, &info, sizeof(info) / 4) != TN_OK) return 0;
+            continue;
+        }
+        if (h.arg == drop_at) return 1;
+        if (fw->n_seen < FW_MAX_SEEN) {
+            fw->seen_pos[fw->n_seen] = h.arg;
+            fw->seen_x0[fw->n_seen] = buf[0];
+            fw->n_seen++;
+        }
+        for (int i = 0; i < FW_DIM; i++) buf[i] = buf[i] * 2.0f + (float)h.arg;
+        if (rpc_send(c, RPC_FORWARD, h.arg, buf, FW_DIM) != TN_OK) return 0;
+    }
+}
+
+static void *fake_worker_thread(void *arg) {
+    FakeWorker *fw = (FakeWorker *)arg;
+    int c = -1;
+    if (accept_one(fw->server_fd, &c) != 0) return NULL;
+    (void)fake_serve(fw, c, fw->drop_at);
+    rpc_close(c);
+    if (fw->never_back) {
+        xtc_net_close(fw->server_fd);
+        fw->server_fd = -1;
+        return NULL;
+    }
+    fw->n_seen = 0;   /* from here on: what the second connection sees */
+    if (accept_one(fw->server_fd, &c) != 0) return NULL;
+    (void)fake_serve(fw, c, -1);
+    rpc_close(c);
+    return NULL;
+}
+
+typedef struct {
+    Config cfg;
+    TransformerWeights w;
+    RunState s;
+    DistPlan dp;
+    float table[FW_VOCAB * FW_DIM];
+    float x[FW_DIM];
+} Coordinator;
+
+/* A coordinator for the fake worker: embedding row t is { 10t, 10t+1, ... }. */
+static int coordinator_setup(Coordinator *co, int port, int retry_s) {
+    memset(co, 0, sizeof(*co));
+    co->cfg.dim = FW_DIM;
+    co->cfg.n_layers = 2;
+    co->cfg.vocab_size = FW_VOCAB;
+    co->cfg.seq_len = FW_SEQ;
+    for (int i = 0; i < FW_VOCAB * FW_DIM; i++) co->table[i] = (float)(10 * (i / FW_DIM) + i % FW_DIM);
+    co->w.embd_f32 = co->table;
+    co->s.x = co->x;
+    co->s.max_seq_len = FW_SEQ;
+    sw_init(&co->s.sw, FW_SEQ, 0);
+    char spec[64];
+    snprintf(spec, sizeof(spec), "127.0.0.1:%d@0-2", port);
+    if (dist_plan_parse(&co->dp, spec, 2) != 0) return -1;
+    co->dp.retry_s = retry_s;
+    return dist_plan_connect(&co->dp, &co->cfg, &co->w, NULL, NULL) == TN_OK ? 0 : -1;
+}
+
+/* What forward.c does for one position: embed, then the remote range. */
+static TernaryError coordinator_step(Coordinator *co, int token, int pos) {
+    memcpy(co->x, co->table + token * FW_DIM, sizeof(co->x));
+    return dist_forward_remote(&co->dp, &co->dp.nodes[0], &co->s, token, pos);
+}
+
+static const int k_tokens[6] = { 3, 1, 4, 1, 5, 2 };
+
+/* The worker drops the connection at position 3: the coordinator reconnects,
+ * replays positions 0-3 with the recorded tokens, and every step's output is
+ * what an uninterrupted run gives. */
+static void test_recover_and_replay(void) {
+    FakeWorker fw;
+    memset(&fw, 0, sizeof(fw));
+    fw.drop_at = 3;
+    int port = listen_any(&fw.server_fd);
+    TEST_ASSERT(port > 0, "listen on a loopback port");
+    if (port <= 0) return;
+    pthread_t th;
+    pthread_create(&th, NULL, fake_worker_thread, &fw);
+    Coordinator co;
+    TEST_ASSERT_EQ(coordinator_setup(&co, port, 5), 0, "coordinator connects");
+    int outputs_ok = 1;
+    for (int pos = 0; pos < 6; pos++) {
+        if (coordinator_step(&co, k_tokens[pos], pos) != TN_OK) outputs_ok = 0;
+        for (int i = 0; i < FW_DIM; i++)
+            if (co.x[i] != (float)(10 * k_tokens[pos] + i) * 2.0f + (float)pos) outputs_ok = 0;
+    }
+    TEST_ASSERT(outputs_ok, "every step answers as without the drop");
+    TEST_ASSERT_EQ(co.dp.failed, 0, "the plan is not failed");
+    dist_plan_close(&co.dp);
+    pthread_join(th, NULL);
+    TEST_ASSERT_EQ(fw.n_seen, 6, "the new connection sees positions 0-3 replayed, then 4-5");
+    int replay_ok = fw.n_seen == 6;
+    for (int k = 0; k < fw.n_seen && k < 6; k++)
+        if (fw.seen_pos[k] != k || fw.seen_x0[k] != (float)(10 * k_tokens[k])) replay_ok = 0;
+    TEST_ASSERT(replay_ok, "replayed in order, from the recorded tokens' embeddings");
+    xtc_net_close(fw.server_fd);
+}
+
+/* --remote-retry-s 0: the first failure is final, as before recovery. */
+static void test_recover_off(void) {
+    FakeWorker fw;
+    memset(&fw, 0, sizeof(fw));
+    fw.drop_at = 1;
+    fw.never_back = 1;
+    int port = listen_any(&fw.server_fd);
+    TEST_ASSERT(port > 0, "listen on a loopback port");
+    if (port <= 0) return;
+    pthread_t th;
+    pthread_create(&th, NULL, fake_worker_thread, &fw);
+    Coordinator co;
+    TEST_ASSERT_EQ(coordinator_setup(&co, port, 0), 0, "coordinator connects");
+    TEST_ASSERT_EQ(coordinator_step(&co, 3, 0), TN_OK, "position 0 answered");
+    int64_t t0 = xtc_clock_mono();
+    TEST_ASSERT(coordinator_step(&co, 1, 1) != TN_OK, "position 1 fails");
+    TEST_ASSERT((xtc_clock_mono() - t0) / 1000000 < 500, "at once (no reconnect)");
+    TEST_ASSERT_EQ(co.dp.failed, 1, "the plan is failed");
+    TEST_ASSERT(coordinator_step(&co, 4, 2) != TN_OK, "and stays failed");
+    dist_plan_close(&co.dp);
+    pthread_join(th, NULL);
+}
+
+/* A worker that never comes back: the step fails after the retry window. */
+static void test_never_back(void) {
+    FakeWorker fw;
+    memset(&fw, 0, sizeof(fw));
+    fw.drop_at = 2;
+    fw.never_back = 1;
+    int port = listen_any(&fw.server_fd);
+    TEST_ASSERT(port > 0, "listen on a loopback port");
+    if (port <= 0) return;
+    pthread_t th;
+    pthread_create(&th, NULL, fake_worker_thread, &fw);
+    Coordinator co;
+    TEST_ASSERT_EQ(coordinator_setup(&co, port, 1), 0, "coordinator connects");
+    TEST_ASSERT_EQ(coordinator_step(&co, 3, 0), TN_OK, "position 0 answered");
+    TEST_ASSERT_EQ(coordinator_step(&co, 1, 1), TN_OK, "position 1 answered");
+    int64_t t0 = xtc_clock_mono();
+    TEST_ASSERT(coordinator_step(&co, 4, 2) != TN_OK, "position 2 fails");
+    int64_t ms = (xtc_clock_mono() - t0) / 1000000;
+    TEST_ASSERT(ms >= 900 && ms < 3000, "after the 1 s retry window");
+    TEST_ASSERT_EQ(co.dp.failed, 1, "the plan is failed");
+    dist_plan_close(&co.dp);
+    pthread_join(th, NULL);
+}
+
 int main(void) {
     printf("=== Tensor RPC / Distributed Plan (Phase 28) Tests ===\n");
     RUN_TEST(test_round_trip);
@@ -198,5 +375,8 @@ int main(void) {
     RUN_TEST(test_recv_deadline);
     RUN_TEST(test_plan_parse);
     RUN_TEST(test_layers_by_ram);
+    RUN_TEST(test_recover_and_replay);
+    RUN_TEST(test_recover_off);
+    RUN_TEST(test_never_back);
     TEST_SUMMARY();
 }

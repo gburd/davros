@@ -4,6 +4,33 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-15. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-15 — `--remote-layers` recovers from a lost worker (ROADMAP 3.13)
+- `dist_plan.c`: `DistPlan` keeps the model (cfg, weights, MoE config, pool, set by
+  `dist_plan_connect`) and the token run at each position (`tokens[seq_len]`, -1 for an
+  injected embedding). `dist_forward_remote(dp, node, s, token, pos)` records the token; on a
+  failed FORWARD (send, receive, or an ERROR frame other than the worker refusing the frame) it
+  reconnects with backoff (100 ms doubling to 5 s) within `--remote-retry-s` (default 30;
+  0 = fail at once), repeats the INFO checks (another model or range is final, BUSY is
+  retried), then replays positions 0..pos: embed the recorded token, recompute the layers
+  before the range (local ones and earlier nodes, whose KV gets the values it already holds),
+  send through the node, and keep the node's output at pos as the step's. An earlier node
+  failing during a replay is final. Refused, with a message: Qwen3.5 (linear-attention state
+  is never reset at position 0, on either side), a run with an image (injected embeddings
+  are not recorded), and positions past the KV window (overwritten slots).
+- `tensor_rpc.c`: `rpc_connect_by` (non-blocking connect with a deadline; a blocking connect
+  to a host that is down waits out the SYN retries) and `rpc_set_blocking`.
+- The per-token path is unchanged: the FORWARD stays on the calling thread, and the record is
+  one store per position. Recovery runs on the calling thread too (it only runs on failure);
+  the backoff uses `xtc_clock_mono`/`xtc_sleep_ns`. Once the CLI runs as an `xtc_app`
+  (ROADMAP 2.8), a supervised keeper per node (like the update `svr_child`) could own the
+  reconnect, and the FORWARD would still be written by the thread that runs the layers.
+- Tests: `test_tensor_rpc` (a fake worker drops the connection at position 3: positions 0-3 are
+  replayed in order from the recorded tokens and every output is unchanged; retry 0 fails at
+  once and stays failed; a worker that never comes back fails after the window).
+  `e2e_remote_layers.sh` (14 checks): the worker killed after about 8 generated tokens of 48
+  and restarted 1 s later gives the uninterrupted run's text and exit 0; the old failure checks
+  run with `--remote-retry-s 0`; `/v1/config` lists `retry_s`.
+
 ### 2026-11-15 — Llama 3.1+ RoPE frequency factors
 - `config_from_gguf` reads `rope_freqs.weight` (F32, `rope.dimension_count / 2` or head
   width / 2 values; anything else refused) into `Config.rope_freq_factors` (a pointer into the

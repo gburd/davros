@@ -2473,7 +2473,10 @@ Maximizes L1/L2 cache utilization by tiling matrix operations into cache-sized b
   host:port@A-B[,...]`) runs embedding, its local layers and the classifier, and ships the hidden
   state through `transformer_layer_forward()`'s hook whenever the layer loop reaches a remote
   range. Works in CLI, REPL and `--server`; `/v1/config runtime.distributed` lists the nodes and the
-  web UI header shows a `dist N nodes` tag. A transport failure stops generation with an error.
+  web UI header shows a `dist N nodes` tag. A transport failure reconnects the node for up to
+  `--remote-retry-s` seconds (default 30) and replays the recorded tokens through it so it
+  rebuilds its KV (2026-11-15, ROADMAP 3.13); a node that does not come back stops generation
+  with an error.
   Batched prefill and speculative decoding refuse to run distributed (single-token path only);
   prompt snapshots (`--prompt-cache-mb`) are bypassed (they restore only local KV), the live
   prefix cache still applies.
