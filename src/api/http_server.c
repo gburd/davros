@@ -572,6 +572,27 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                 "davros_gpu_submits_total{device=\"gpu0\"} %llu\n",
                 ctx->gpu_name ? ctx->gpu_name : "", (double)gpu_ns / 1e9, gpu_steps);
         len = strlen(buf);
+        /* A split model: each part's own time, so the CPU/GPU balance of
+         * --gpu-layers shows (the device thread's busy time above is both). */
+        if (ctx->n_parts > 1 && len < METRICS_CAP) {
+            snprintf(buf + len, METRICS_CAP - len,
+                "# HELP davros_part_busy_seconds_total Seconds each part of a split model (--gpu-layers) spent in its steps: the CPU part's forward pass, the GPU part's command buffers (GPU clock).\n"
+                "# TYPE davros_part_busy_seconds_total counter\n");
+            len = strlen(buf);
+            int n_cpu = 0, n_gpu = 0, l0 = 0;
+            for (int i = 0; i < ctx->n_parts && len < METRICS_CAP; i++) {
+                unsigned long long ns = 0, steps = 0;
+                ctx->part_ops[i]->busy(ctx->part_dev[i], &ns, &steps);
+                int cpu = strcmp(ctx->part_ops[i]->name, "cpu") == 0;
+                /* device_setup's split: the last part holds the last gpu_layers. */
+                int l1 = i == ctx->n_parts - 1 ? ctx->cfg->n_layers : ctx->cfg->n_layers - ctx->gpu_layers;
+                snprintf(buf + len, METRICS_CAP - len,
+                         "davros_part_busy_seconds_total{device=\"%s%d\",layers=\"%d-%d\"} %.6f\n",
+                         cpu ? "cpu" : "gpu", cpu ? n_cpu++ : n_gpu++, l0, l1 - 1, (double)ns / 1e9);
+                len = strlen(buf);
+                l0 = l1;
+            }
+        }
     }
     /* 2026-11-10 serving metrics and engine internals. */
     (void)metrics_render_serving(&ctx->metrics, buf, METRICS_CAP, &len);

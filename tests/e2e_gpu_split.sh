@@ -6,7 +6,8 @@
 #   - the reply equals a CPU-only server's, token for token (greedy; use an
 #     F16 model, whose CPU path has no 8-bit activation rounding);
 #   - /v1/config features.device says vulkan with gpu_layers N;
-#   - /metrics reports GPU busy time;
+#   - /metrics reports GPU busy time, and each part's busy time
+#     (davros_part_busy_seconds_total, device cpu0 and gpu0);
 #   - --gpu-layers 0 serves on the CPU (features.device.kind cpu);
 #   - the CPU part's KV obeys --kv-ram-fraction: with a tiny fraction the
 #     budget is one host context (512 positions, kv_strategy's floor), so
@@ -80,10 +81,18 @@ else
 fi
 if [ "$(device)" = "vulkan $GL" ]; then pass "/v1/config device: vulkan, gpu_layers $GL"
 else fail "/v1/config device: $(device)"; fi
-if curl -s "http://127.0.0.1:$PORT/metrics" | grep -q '^davros_gpu_busy_seconds_total{'; then
+curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics.txt"
+if grep -q '^davros_gpu_busy_seconds_total{' "$TMP/metrics.txt"; then
     pass "/metrics davros_gpu_busy_seconds_total present"
 else
     fail "no GPU busy metric"
+fi
+part_busy() { sed -n "s/^davros_part_busy_seconds_total{device=\"$1\",layers=\"[0-9-]*\"} //p" "$TMP/metrics.txt"; }
+if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) > 0 and float(sys.argv[2]) > 0 else 1)' \
+     "$(part_busy cpu0)" "$(part_busy gpu0)" 2>/dev/null; then
+    pass "/metrics part busy: $(grep '^davros_part_busy' "$TMP/metrics.txt" | tr '\n' ' ')"
+else
+    fail "/metrics part busy: $(grep davros_part_busy "$TMP/metrics.txt")"
 fi
 stop_server   # stdout reaches the log file when the server exits
 if grep -q "\[GPU\].*layers" "$TMP/server.log"; then
