@@ -75,7 +75,7 @@ struct VkModel {
     Layer *L;                             /* [n_layers], layer l0 + i at i */
     VkBuf *rms_final, *wcls, *freq;
     int tcls;
-    VkBuf *kc, *vc;                       /* [slot][layer][kv_head][pos][hd] */
+    VkBuf *kc, *vc;                       /* [slot][layer][kv_head]: V [pos][hd], K [hd / 4][pos][4] */
     int kv16;                             /* their elements are F16 (else F32) */
     VkBuf *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits;   /* scratch [max_rows x ...] */
     VkBuf *logits_host;                   /* host-visible copy target for logits (last part) */

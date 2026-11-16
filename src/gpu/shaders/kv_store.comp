@@ -27,8 +27,10 @@ void main() {
         uint ok = ((h * (p.hd / 4u) + d / 4u) * p.max_seq + pos) * 4u + d % 4u;
         float kv = K.v[r * total + t], vv = V.v[r * total + t];
         if (KV16) {
-            F16Buf(p.kc + base * esz).v[ok] = float16_t(kv);
-            F16Buf(p.vc + base * esz).v[ov] = float16_t(vv);
+            // Saturate: an element past the F16 range would store inf and
+            // turn the row's softmax into NaN for every later step.
+            F16Buf(p.kc + base * esz).v[ok] = float16_t(clamp(kv, -65504.0, 65504.0));
+            F16Buf(p.vc + base * esz).v[ov] = float16_t(clamp(vv, -65504.0, 65504.0));
         } else {
             F32Buf(p.kc + base * esz).v[ok] = kv;
             F32Buf(p.vc + base * esz).v[ov] = vv;
