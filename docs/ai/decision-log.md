@@ -1,8 +1,26 @@
 # Decision Log — davros
 
 > Timestamped architectural / tooling / workflow / process decisions. Newest first.
-> Read at session start. Last updated: 2026-11-15. Entries before 2026-11-08 were written for
+> Read at session start. Last updated: 2026-11-16. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
+
+### 2026-11-16 — Placement: the rules `--placement auto` follows
+
+- One device thread per device (`cpu0`, `gpu0`); the batch core's parts run on their own
+  device's thread, and sampling, admission and the slot table run only on the last part's
+  thread. A ThreadPool takes one dispatching thread, so only cpu0 runs CPU parts.
+- Auto keeps a model whose weights fit the GPU (with 256 positions per request) whole, and
+  splits it only when the probed split is more than 10% faster. Review F9 measured the
+  alternative: splitting a model that fits, because 32 x 1024 positions of KV did not, served
+  443 against 778 tok/s.
+- A split runs as a two-group pipeline only from the request count where the startup probe
+  shows it beats running the parts in turn (at one group, the cross-thread hop costs about 12%).
+- Data mode is kept only when the probe of both devices at once predicts more than +10%, and
+  admission wakes an idle route only when its gain, after its measured drag on the busy route,
+  beats the busy route's next-row gain by 1.25x. Without the margin, a 31 against 39 tok/s
+  coin flip sent requests to the CPU and slowed the GPU's step from 14 to 20 ms.
+- Rejected for now: rows of one step split across devices (needs both to hold the KV of every
+  row), and choosing the split point per request count (named as the next step).
 
 ### 2026-11-15 — The aim: most capable, fastest, most resource-efficient; every processor; libxtc throughout
 

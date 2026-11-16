@@ -107,7 +107,9 @@ yet. The official BitNet GGUF ships a broken chat template; pass
   with F32, F16 or Q8_0 weights; `--list-devices` shows the GPUs. It is a module,
   `davros-vulkan.so`, loaded from beside the binary (or an absolute directory in
   `DAVROS_BACKEND_PATH`), so `davros` itself needs no Vulkan library. `--gpu-layers N` runs the
-  last N layers on the GPU and the rest on the CPU, for a model that does not fit in GPU memory
+  last N layers on the GPU and the rest on the CPU, for a model that does not fit in GPU memory;
+  `--placement auto` (the default) measures both devices at startup and picks the split, a CPU
+  and GPU pipeline when that pays, or the whole model on the GPU
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts
 

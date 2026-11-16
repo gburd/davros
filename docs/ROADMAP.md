@@ -85,7 +85,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Multi-model serving | N | N | N | Y (router) | N | N | 3.14 |
 | Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | N | 5.6 |
 | Pipeline parallel across hosts, with recovery | Y | Y | Y | P (RPC) | Y (replays the prompt) | Y (reconnects and replays) | |
-| Layers split across CPU and GPU, both busy | N | N | N | P (run in turn) | N | P (`--gpu-layers`, run in turn) | 5.4 |
+| Layers split across CPU and GPU, both busy | N | N | N | P (run in turn) | N | P (`--placement`: pipeline or in turn, by a startup probe; the CPU part is the bottleneck on floki) | 5.4 |
 | MoE experts streamed from SSD | N | N | N | N (mmap) | Y | N | 5.8 |
 | NPU backends | P | Y (Ascend) | N | Y (CANN, OpenVINO, Hexagon) | N | N | 5.7 |
 | GPU backends | CUDA, ROCm, XPU, TPU | CUDA, ROCm, XPU, TPU, MPS | CUDA | CUDA, HIP, Metal, Vulkan, SYCL, … | Metal, CUDA, ROCm | Vulkan | 5.2, 5.5 |
@@ -162,7 +162,12 @@ makes: every engine compared runs a model on one kind of device and leaves the o
 After it, the order follows the measured gaps.
 
 1. **Placement across CPU, GPU and NPU** (5.4, 5.7), with what it needs first: reentrancy
-   (1.5), the backend vtable (5.1) and one device-worker protocol (2.9).
+   (1.5), the backend vtable (5.1) and one device-worker protocol (2.9). (**first pass
+   2026-11-16**: one device thread per device, a two-group CPU+GPU layer pipeline, data mode
+   and `--placement auto`. Qwen2.5-7B Q8_0 on floki serves 2.6-3.3x the CPU alone; the GPU is
+   18-26% busy because the CPU's layers bound the step. Data mode ties the GPU alone on the
+   RTX for SmolLM2-1.7B. Next: the MoE split, the split point per request count, overlap the
+   CPU's attention, and a host where the GPU is the slower side.)
 2. **Batched GPU decode** (5.2). (**first pass done 2026-11-16**, 4ce6864: on the RTX 3070 Ti,
    16 requests 36.3 -> 18.5 ms per step, serving c16 700 -> 1410 tok/s; to re-measure against
    the CUDA engines on the L4.) Before: davros served half of what the CUDA engines serve at 16
@@ -515,6 +520,19 @@ and a placement planner decides which device runs which layers and which rows.
      metrics), and the planner moves work when one device idles.
    Done when a model larger than VRAM serves faster on CPU+GPU than on either device alone,
    on floki and on an EC2 GPU host, with both devices above 80% busy. (L)
+   **2026-11-16, first pass** (a63d151 .. 3c6b82b): per-device threads (`cpu0`, `gpu0`, busy
+   time per device in `/metrics`); the two-group layer pipeline; rows by speed
+   (`--placement data`, an idle route is woken only when its gain after its measured drag on
+   the busy route beats the busy route's by 1.25x); `--placement auto` (keep a model that fits
+   whole; split from VRAM and per-layer probe times; pipeline only from the probed request
+   count; data only above +10%). Measured on floki: Qwen2.5-7B Q8_0 c1/c4/c16 5.4/2.7/9.5 tok/s
+   on the CPU alone against 14.0/15.9/31.4 split (19 GPU layers); `--placement single` equals
+   master. Not met: both devices above 80% busy (the 9 CPU layers bound the step, the GPU sits
+   at 18-26%), and data mode cannot beat the RTX alone for a 1.7B model (GPU 11.4 ms for 16
+   rows against the CPU's 32 ms for one). Open: the MoE split, prefill/decode on different
+   devices, the split point chosen per request count, data mode checking the other route's
+   prefix cache (review F7), rebalancing pipeline groups (F8), a 1-slot probe part to cut
+   auto's 2.8 s of startup (F10), and a run on an EC2 GPU host.
 5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
    fence). (L)
