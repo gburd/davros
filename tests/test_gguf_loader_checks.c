@@ -376,6 +376,8 @@ static void test_mixtral_loads_and_routes(void) {
                 L.mc.n_shared_experts == 0, "experts of feed_forward_length width, every layer");
     TEST_ASSERT(L.mc.expert_gating_func == MOE_GATING_SOFTMAX && L.mc.expert_weights_norm,
                 "softmax gating, renormalized top-k weights");
+    TEST_ASSERT(transformer_forward_multi_supported(&L.w, &L.mc),
+                "Mixtral runs in the batched forward (--parallel)");
     if (L.w.moe_gate_w && L.w.moe_gate_w[0]) {
         float x[8], scores[4], sel_sc[2];
         int sel[2];

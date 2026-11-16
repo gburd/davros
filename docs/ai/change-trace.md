@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — Routed-expert models in the batched forward; grouped expert FFN (ROADMAP 3.1)
+- `moe_experts_forward_rows()` (moe_experts.c): the fused two-dispatch expert FFN for many rows.
+  Uses (row, pick) are grouped by expert; phase 1 reads each active expert's gate/up row once
+  for all its rows, phase 2 each down row once, into a per-use dot scratch, then each row adds
+  weight x dot in pick order (the one-row order), so batched rows keep their solo bits.
+  `moe_experts_forward()` is the one-row case of it.
+- `moe_ffn_forward_rows()` (moe_ffn.c): RMSNorm, the router as one F32 matmul over the rows
+  plus `moe_router_select()` per row (split out of `moe_router_forward_opts`), the shared
+  expert as a pick every row makes. `ffn_forward_batch()` calls it and falls back to the row
+  loop for expert types without fused kernels.
+- `transformer_forward_multi_supported()` accepts `is_moe` (MLA, linear attention, SSM and
+  Q2_0 Qwen3.5 stay refused), so the batch core and the chunked prefill run Mixtral and
+  qwen3moe. The CPU backend's layer-range parts still refuse MoE (they get no MoEConfig).
+
 ### 2026-11-16 — Qwen3 (QK-norm) through the multi-sequence batched forward (ROADMAP 3.1)
 - `qwen3moe_attention_forward_rows()` replaces `qwen3moe_attention_forward_batch()`: rows carry
   their own RunState and position, as `attention_forward_rows()` does; each row reads and writes

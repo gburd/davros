@@ -101,7 +101,8 @@ TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in
                                             ThreadPool *tp, float *logits_out);
 
 /* 1 when transformer_forward_multi() can run this model (generic dense/GQA
- * and Qwen3 QK-norm attention, local), 0 when callers must stay sequential.
+ * and Qwen3 QK-norm attention, dense or routed-expert FFN, local), 0 when
+ * callers must stay sequential (MLA, linear attention, SSM, Q2_0 Qwen3.5).
  * The states of a QK-norm model come from run_state_alloc_model(). */
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc);
 

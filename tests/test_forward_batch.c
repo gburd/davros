@@ -469,6 +469,8 @@ static void test_mla_batch_matches_sequential(void) {
         }
     }
     TEST_ASSERT(all_match, "MLA batched forward matches N sequential forward calls");
+    TEST_ASSERT(!transformer_forward_multi_supported(&w, &mc),
+                "MLA stays out of the multi-sequence forward");
 
     spec_batch_scratch_free(&sb);
     mla_run_state_free(&s_ref, cfg.n_layers);
