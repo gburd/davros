@@ -333,8 +333,8 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     /* G as a spec constant sizes shared arrays: groups above 8 get no GQA
      * pipeline (vk_model_set_attention refuses them). */
     const uint32_t gqa_g = m->nq / m->nk <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / m->nk) : 1u;
-    const uint32_t gqa_spec[3] = { LOCAL, gqa_g, (uint32_t)m->kv16 };
-    m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn), gqa_spec, 3);
+    const uint32_t gqa_spec[4] = { LOCAL, gqa_g, (uint32_t)m->kv16, (uint32_t)m->hd };
+    m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn), gqa_spec, 4);
     m->p_attn_reduce = vk_pipe_new(vk, VKS_ATTN_REDUCE, VKS_ATTN_REDUCE_LEN, (uint32_t)sizeof(PAttnReduce), local, 1);
     vk_pipe_set_name(m->p_attn_reduce, "attn_reduce");
     m->attn_split = -1;   /* auto */

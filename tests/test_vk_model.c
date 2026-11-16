@@ -60,11 +60,17 @@ static double kl_div(const float *p, const float *q, int n) {
     return s;
 }
 
-/* Largest |a[i] - b[i]|. */
+/* Largest |a[i] - b[i]|, as a fraction of the range of b (the reference):
+ * logits of larger models spread wider, and so do their rounding errors. */
 static double max_diff(const float *a, const float *b, int n) {
-    double m = 0;
-    for (int i = 0; i < n; i++) { double d = fabs((double)a[i] - b[i]); if (d > m) m = d; }
-    return m;
+    double m = 0, lo = b[0], hi = b[0];
+    for (int i = 0; i < n; i++) {
+        double d = fabs((double)a[i] - b[i]);
+        if (d > m) m = d;
+        if (b[i] < lo) lo = b[i];
+        if (b[i] > hi) hi = b[i];
+    }
+    return m / (hi > lo ? hi - lo : 1);
 }
 
 static double rel_l2(const float *a, const float *b, int n) {
@@ -73,17 +79,46 @@ static double rel_l2(const float *a, const float *b, int n) {
     return sqrt(num / (den > 0 ? den : 1));
 }
 
-/* Bound on max |GPU - CPU| over a step's logits with the F16 KV cache
- * (parts 8 and 9). Measured 2026-11-15 on an RTX 3070 Ti, an Iris Xe and
- * llvmpipe: 0.013 for SmolLM2-135M, 0.032 for SmolLM2-1.7B. Planted bugs
- * it catches: K kept to 8 mantissa bits in kv_store (0.127 on 135M), and
- * adjacent groups of four K/V elements swapped on load. */
-#define KV16_MAX_DIFF 0.1
+/* Bound on max |GPU - CPU| over a step's logits, as a fraction of the
+ * CPU's logit range, with the F16 KV cache (parts 8 and 9). Part 8's CPU
+ * reference rounds its own cache to F16 the same way, so the bound covers
+ * accumulation order, not F16 rounding. Measured 2026-11-15 (RTX 3070 Ti,
+ * Iris Xe, llvmpipe): 3.5e-4 SmolLM2-135M, 4.9e-4 SmolLM2-1.7B, 9.5e-4
+ * Qwen2.5-1.5B. Planted bugs, lowest of the three models: K or V kept to 8
+ * mantissa bits in kv_store 4.1e-3 / 3.6e-3, groups of four swapped on
+ * load 0.83. */
+#define KV16_MAX_DIFF 2e-3
 
-/* Part 8: the default F16 KV cache with f32 activations against the CPU
- * (f32 KV), on attention kernel kind. The 8 prompt tokens, then 32 greedy
- * tokens, one row per step: same argmax at every step, same token ids, and
- * every logit within KV16_MAX_DIFF of the CPU's. */
+/* f to the nearest F16 value (ties to even), as a float. */
+static float round_f16(float f) {
+    int e;
+    if (f == 0.0f || !isfinite(f)) return f;
+    (void)frexpf(f, &e);                 /* |f| = m 2^e, m in [0.5, 1) */
+    if (e < -13) e = -13;                /* subnormal F16: quantum 2^-24 */
+    float r = ldexpf(nearbyintf(ldexpf(f, 11 - e)), e - 11);
+    return fabsf(r) > 65504.0f ? copysignf(INFINITY, f) : r;
+}
+
+/* Rounds the CPU's KV cache entries of position pos (every layer and KV
+ * head) to F16, as kv_store.comp stores them on the device. */
+static void cpu_kv_to_f16(RunState *s, const Config *cfg, int pos) {
+    int hd = cfg->dim / cfg->n_heads;
+    for (int l = 0; l < cfg->n_layers; l++)
+        for (int h = 0; h < cfg->n_kv_heads; h++) {
+            size_t o = KV_CACHE_IDX(l, h, pos, 0, cfg->n_kv_heads, s->max_seq_len, hd);
+            for (int d = 0; d < hd; d++) {
+                s->key_cache[o + d] = round_f16(s->key_cache[o + d]);
+                s->value_cache[o + d] = round_f16(s->value_cache[o + d]);
+            }
+        }
+}
+
+/* Part 8: the default F16 KV cache with f32 activations against the CPU,
+ * on attention kernel kind. After each step the CPU rounds the position it
+ * just stored to F16 (the step itself used the unrounded values, so the
+ * newest position differs by its rounding). The 8 prompt tokens, then 32
+ * greedy tokens, one row per step: same argmax at every step, same token
+ * ids, and every logit within KV16_MAX_DIFF of the CPU's. */
 static void part8_run(VkModel *g, LoadedModel *M, ThreadPool *tp, const int *toks, int kind) {
     int V = M->config.vocab_size;
     float *gl = (float *)malloc((size_t)V * sizeof(float));
@@ -95,12 +130,13 @@ static void part8_run(VkModel *g, LoadedModel *M, ThreadPool *tp, const int *tok
         unsigned char want = 1;
         TEST_ASSERT(vk_model_forward(g, &t, &p, &slot, &want, 1, gl) == 0, "gpu step (F16 KV)");
         const float *cl = transformer_forward(t, p, &M->config, &M->weights, M->state, &M->moe_config, tp);
+        cpu_kv_to_f16(M->state, &M->config, p);
         double e = max_diff(gl, cl, V);
         if (e > worst) worst = e;
         gt = argmax(gl, V);
         if (gt != argmax(cl, V)) { same_top = 0; if (p >= 8) same_tok = 0; }
     }
-    printf("  F16 KV cache, %s attention, 8 + 32 greedy steps: max |logit diff| %.3f (bound %.2f), argmax %s\n",
+    printf("  F16 KV cache, %s attention, 8 + 32 greedy steps: max |logit diff| %.2e of the logit range (bound %.0e), argmax %s\n",
            kind == VK_ATTN_GQA ? "GQA-grouped" : "per-head", worst, KV16_MAX_DIFF,
            same_top ? "same at every step" : "differs");
     TEST_ASSERT(same_top, "F16 KV: argmax matches the CPU at every step");
@@ -111,6 +147,10 @@ static void part8_run(VkModel *g, LoadedModel *M, ThreadPool *tp, const int *tok
 
 static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
     char err[256] = "";
+    if (!M->state->key_cache || !M->state->value_cache) {
+        printf("  (the CPU KV cache is not F32) F16 KV cache comparison skipped\n");
+        return;
+    }
     unsetenv("DAVROS_VK_KV");
     VkModel *g = vk_model_create(vk, &M->config, &M->weights, 1, 64, 1, err, sizeof(err));
     setenv("DAVROS_VK_KV", "f32", 1);
@@ -159,7 +199,7 @@ static void part9_batch_invariance(const LoadedModel *M) {
             if (e > worst) worst = e;
             exact += memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
         }
-    printf("  batch invariance (%s, F16 KV): 16-row vs 1-row steps, max |logit diff| %.3g, %d/%d steps bit-identical\n",
+    printf("  batch invariance (%s, F16 KV): 16-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
            vk_has_idot(vk) ? "8-bit activations" : "f32 activations", worst, exact, S * P);
     TEST_ASSERT(worst <= KV16_MAX_DIFF, "batch invariance: a row's logits in a 16-row step match its 1-row logits");
     free(all); free(one);
