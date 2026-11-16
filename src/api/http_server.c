@@ -1154,6 +1154,7 @@ typedef struct ChatOut {
     int          want_lp;
     int          include_usage;    /* stream_options.include_usage */
     int          last_done;        /* 1 + the choice whose finish chunk carries the usage, or 0 */
+    long long    created;          /* "created": one value for every chunk of a stream */
     long long    tokens_emitted;
     /* Serving metrics (xtc_clock_mono ns): arrival, start, first and last token. */
     int64_t      t_arrival, t_started, t_first, t_last;
@@ -1195,7 +1196,7 @@ static char *chat_out_json(ChatOut *o, int only, const char *text, const char *f
     memset(&d, 0, sizeof(d));
     d.id = head->job.public_id;
     d.model = head->ctx->server_config.model_id ? head->ctx->server_config.model_id : "local";
-    d.created = (long long)time(NULL);
+    d.created = o->created;
     d.completions = head->completions;
     d.chunk = chunk;
     d.sse = chunk;
@@ -1706,6 +1707,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     o->t_arrival = t_arrival;
     snprintf(o->ok_headers, sizeof(o->ok_headers), "%sX-Davros-Seed: %lld\r\n",
              extra_headers ? extra_headers : "", cj->job.gp.seed);
+    o->created = (long long)time(NULL);
     o->stream = cj->req.stream;
     o->include_usage = cj->req.include_usage;
     o->want_lp = cj->job.gp.token_logprobs;

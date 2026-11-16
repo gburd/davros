@@ -251,6 +251,7 @@ req nsu chat/completions "{$NBODY,\"stream\":true,\"stream_options\":{\"include_
 check nsu "n=3 streamed with include_usage: three finish chunks, then one usage chunk with no choices" '
 fins = [c["index"] for ch in d for c in ch["choices"] if c["finish_reason"]]
 assert sorted(fins) == [0, 1, 2], fins
+assert len({ch["created"] for ch in d}) == 1 and len({ch["id"] for ch in d}) == 1   # one per stream (OpenAI)
 assert d[-1]["choices"] == [] and d[-1]["usage"]["completion_tokens"] > 16
 assert sum("usage" in ch for ch in d) == 1
 '
