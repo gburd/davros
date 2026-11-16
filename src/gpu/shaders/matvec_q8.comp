@@ -18,10 +18,11 @@
 // The lanes' partials meet in a butterfly reduce-scatter (subgroup
 // shuffles): at stage s, lanes L and L ^ s swap halves of their values and
 // add, until each lane holds WR * NC / SS finished sums (or, with fewer
-// values than lanes, one sum shared by several lanes). Every output gets
-// the same additions in the same tree for every (WR, NC): a row's result
-// does not depend on how many rows share the step, as long as KC and the
-// subgroup size are the same in every pipeline. The partials are `precise`
+// values than lanes, one sum shared by several lanes); halving needs
+// WR * NC to be a power of two. Every output gets the same additions in
+// the same tree for every (WR, NC): a row's result does not depend on how
+// many rows share the step, as long as KC and the subgroup size are the
+// same in every pipeline. The partials are `precise`
 // so the fused multiply-adds do not depend on the pipeline's code
 // generation either.
 //
@@ -35,8 +36,8 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
-layout(constant_id = 1) const uint WR = 2;    // weight rows per subgroup
-layout(constant_id = 2) const uint NC = 1;    // input rows per pass
+layout(constant_id = 1) const uint WR = 2;    // weight rows per subgroup: 1, 2, 4 or 8
+layout(constant_id = 2) const uint NC = 1;    // input rows per pass: a power of two
 layout(constant_id = 3) const uint KC = 32;   // activation blocks staged per chunk
 const uint CNT = WR * NC;                     // partial sums per lane
 

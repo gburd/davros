@@ -47,7 +47,9 @@ static int MV_ROWS_Q8 = 16;
 /* matvec_q8 pipelines, one per input-row pass width NC = 1, 2, 4, 8, 16
  * (a step of n rows takes the smallest NC >= n), with WR weight rows per
  * subgroup. WR by an RTX 3070 Ti sweep (2026-11-15, SmolLM2-1.7B shapes);
- * DAVROS_VK_MVQ_WR="a,b,c,d,e" overrides, for tuning. */
+ * DAVROS_VK_MVQ_WR="a,b,c,d,e" overrides, for tuning, with 1, 2, 4 or 8
+ * (the shader's butterfly halves WR x NC values per stage, so other
+ * values would leave weight rows unwritten); others keep the default. */
 #define MVQ_N 5
 static const uint32_t MVQ_WR[MVQ_N] = { 2, 1, 1, 4, 4 };
 #define MVQ_LOCAL 128
@@ -305,7 +307,7 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
             m->mvq_wr[i] = MVQ_WR[i];
             if (ew && *ew) {
                 int v = atoi(ew);
-                if (v >= 1 && v <= 8) m->mvq_wr[i] = (uint32_t)v;
+                if (v == 1 || v == 2 || v == 4 || v == 8) m->mvq_wr[i] = (uint32_t)v;
                 ew = strchr(ew, ',');
                 ew = ew ? ew + 1 : "";
             }
