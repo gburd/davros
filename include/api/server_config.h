@@ -10,6 +10,9 @@
 #include "transformer/gen_params.h"
 #include "reasoning/mcts_options.h"
 
+#define CHAT_MAX_N_DEFAULT  8       /* --max-n default: choices ("n") one request may ask for */
+#define CHAT_MAX_N          64      /* --max-n upper bound */
+
 #define SERVER_CORS_MAX_ORIGINS 16
 
 /* Phase 23 stage 2b (2026-10-22): --parallel / --parallel-batch bounds and
@@ -84,6 +87,7 @@ typedef struct {
     int              parallel_batch;  /* --parallel-batch: rows per batched forward pass */
     int              best_of;     /* --best-of: default candidates per request (1 = off) */
     int              best_of_max; /* --best-of-max: per-request cap */
+    int              max_n;       /* --max-n: most choices ("n") per request */
     int              chat_format; /* --chat-format: -1 = auto (from vocabulary), else ChatTemplateType;
                                      only used when the model has no embedded chat template */
     int              allow_request_template; /* requests may send "chat_template" (1; --no-request-template = 0) */

@@ -65,7 +65,7 @@ assert len(usage) == 1 and usage[0]["usage"]["completion_tokens"] == 4
 assert chunks.index(usage[0]) == len(chunks) - 1
 PY
 
-for case in 'tokens:{"prompt":[1,2,3]}:prompt' 'many:{"prompt":["a","b"]}:prompt' 'none:{"max_tokens":3}:prompt' 'echo:{"prompt":"x","echo":true}:echo' 'n:{"prompt":"x","n":2}:n'; do
+for case in 'tokens:{"prompt":[1,2,3]}:prompt' 'many:{"prompt":["a","b"]}:prompt' 'none:{"max_tokens":3}:prompt' 'echo:{"prompt":"x","echo":true}:echo'; do
     name=${case%%:*}; rest=${case#*:}; body=${rest%:*}; param=${rest##*:}
     code=$(post "$name" "$body")
     if [ "$code" = "400" ] && grep -q "\"param\":\"$param\"" "$TMP/$name.out"; then

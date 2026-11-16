@@ -7,6 +7,19 @@
 #include "cli/args.h"
 #include <string.h>
 
+/* --max-n: default, a value, and the 1..CHAT_MAX_N range. */
+static void test_max_n(void) {
+    char *a0[] = {"prog", "--model", "m.gguf"};
+    char *a1[] = {"prog", "--model", "m.gguf", "--max-n", "16"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--max-n", "0"};
+    char *a3[] = {"prog", "--model", "m.gguf", "--max-n", "65"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && args.max_n == CHAT_MAX_N_DEFAULT, "--max-n default");
+    TEST_ASSERT(parse_args(&args, 5, a1) == TN_OK && args.max_n == 16, "--max-n 16");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--max-n 0 is rejected");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a3), TN_ERR_INVALID_CONFIG, "--max-n 65 is rejected");
+}
+
 static void test_draft_model_flag_sets_path(void) {
     char *argv[] = {"prog", "--model", "m.gguf", "--draft-model", "draft.gguf"};
     CliArgs args;
@@ -93,5 +106,6 @@ int main(void) {
     RUN_TEST(test_spec_length_negative_rejected);
     RUN_TEST(test_spec_length_missing_value_rejected);
     RUN_TEST(test_draft_model_missing_value_rejected);
+    RUN_TEST(test_max_n);
     TEST_SUMMARY();
 }

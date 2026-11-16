@@ -11,6 +11,9 @@
 #     raw); min_tokens makes a reply the model ends early run longer;
 #     stop_token_ids ends a reply before that token with finish_reason stop;
 #     ids outside the vocabulary get 400;
+#   - n=3 with a seed: 3 different choices, the same 3 on a repeat and on a
+#     sequential server, streamed chunks interleaved by index; n outside
+#     1..--max-n, or with best_of, gets 400;
 # Responses are validated with the openai package's models when it is
 # installed (pip install openai), else by the checks above only.
 # Usage: tests/e2e_sampling_api.sh <model.gguf>
@@ -189,6 +192,68 @@ for case in 'v1:{'"$CHAT"',"logit_bias":{"999999":5}}:logit_bias' \
     fi
 done
 
+# ── n > 1 ─────────────────────────────────────────────────────────────────
+NBODY='"messages":[{"role":"user","content":"Write a short poem about the sea."}],"max_tokens":16,"temperature":1,"seed":42,"n":3'
+req n1 chat/completions "{$NBODY}"
+req n2 chat/completions "{$NBODY}"
+check n1 "n=3 at temperature 1 with a seed: 3 different choices, indexes 0..2, usage sums them" '
+assert code == "200"
+ch = d["choices"]
+assert [c["index"] for c in ch] == [0, 1, 2]
+texts = [c["message"]["content"] for c in ch]
+assert len(set(texts)) == 3, texts
+assert d["usage"]["completion_tokens"] > 16 and d["usage"]["prompt_tokens"] > 0
+if oc: oc.ChatCompletion.model_validate(d)
+'
+check n2 "n=3 repeated with the same seed gives the same 3 choices" '
+a = json.load(open(sys.argv[1].replace("n2.out", "n1.out")))
+assert [c["message"]["content"] for c in a["choices"]] == [c["message"]["content"] for c in d["choices"]]
+'
+req ns chat/completions "{$NBODY,\"stream\":true,\"logprobs\":true}"
+cp "$TMP/n1.out" "$TMP/ns.ref"
+check ns "n=3 streamed: chunks interleave by index, each choice ends with one finish chunk, texts match" '
+ref = [c["message"]["content"] for c in json.load(open(sys.argv[1].replace("ns.out", "ns.ref")))["choices"]]
+texts, fins, lps = ["", "", ""], [0, 0, 0], [0, 0, 0]
+for ch in d:
+    if oc: oc.ChatCompletionChunk.model_validate(ch)
+    for c in ch["choices"]:
+        texts[c["index"]] += c["delta"].get("content") or ""
+        if c.get("logprobs"): lps[c["index"]] += len(c["logprobs"]["content"])
+        if c["finish_reason"]: fins[c["index"]] += 1
+assert texts == ref, (texts, ref)
+assert fins == [1, 1, 1] and d[-1]["choices"] == [] and d[-1]["usage"]["completion_tokens"] == sum(lps)
+'
+req nc completions '{"prompt":"Once upon a time","max_tokens":8,"temperature":1,"seed":7,"n":2}'
+check nc "completions n=2: two text_completion choices" '
+assert code == "200" and [c["index"] for c in d["choices"]] == [0, 1]
+assert d["choices"][0]["text"] != d["choices"][1]["text"]
+'
+for case in 'n0:{'"$CHAT"',"n":0}:n' 'n9:{'"$CHAT"',"n":9}:n' 'nb:{'"$CHAT"',"n":2,"best_of":2}:n'; do
+    name=${case%%:*}; rest=${case#*:}; body=${rest%:*}; param=${rest##*:}
+    code=$(post "$name" chat/completions "$body")
+    if [ "$code" = 400 ] && grep -q "\"param\":\"$param\"" "$TMP/$name.out"; then
+        pass "400 param=$param for $name"
+    else
+        fail "$name: [$code] $(cat "$TMP/$name.out")"
+    fi
+done
+
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+
+# The sequential engine (no --parallel) runs the choices one after another:
+# the same texts as the parallel server.
+$BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check > "$TMP/server2.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 240); do
+    curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+    sleep 0.5
+done
+req nseq chat/completions "{$NBODY}"
+check nseq "n=3 on a sequential server: the same 3 choices as with --parallel 4" '
+a = json.load(open(sys.argv[1].replace("nseq.out", "n1.out")))
+assert code == "200"
+assert [c["message"]["content"] for c in a["choices"]] == [c["message"]["content"] for c in d["choices"]]
+'
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 echo
 echo "=== $n_pass passed, $n_fail failed ==="

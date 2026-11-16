@@ -66,6 +66,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Added
 
+- `n` on `/v1/chat/completions` and `/v1/completions`: up to `--max-n` choices (default 8) for one prompt, each with its own `index`, streamed chunks interleaved by index, usage counting every choice's tokens. With `"seed": s` choice i samples with seed s + i, so a repeat gives the same choices. With `--parallel` the choices run together in the batch; each still computes its own prompt (choices on different slots do not share prompt work yet). `n` above 1 used to get `400`.
+
 - `logit_bias` (token id to a bias in -100..100, at most 300 entries), `min_tokens` (no end of generation or stop string before that many tokens) and `stop_token_ids` (end the reply on any of these token ids, like the end-of-sequence token) on `/v1/chat/completions` and `/v1/completions`. A token id outside the model's vocabulary, or `min_tokens` above `max_tokens`, gets `400` naming the field. `logit_bias` used to be refused with `400`.
 
 - `logprobs` on `/v1/chat/completions` (`"logprobs": true` with `"top_logprobs": 0..20`) and on `/v1/completions` (`"logprobs": N`, 0..20), streamed and not, in OpenAI's response shapes. The values are log-probabilities under the model's raw output (before `logit_bias`, penalties and temperature), as vLLM reports them by default. Chat responses now also carry `created` and `model`, and a chat stream ends with a usage chunk that has no choices, like a completions stream.

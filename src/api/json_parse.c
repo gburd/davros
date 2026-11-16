@@ -24,7 +24,8 @@
  *                   recorded as sent; the server checks them per endpoint
  *   .logit_bias .stop_token_ids .min_tokens
  *                   token ids are checked against the vocabulary by the server
- *   .n .tools .functions .tool_choice .stream_options
+ *   .n              choices; checked against --max-n by the server
+ *   .tools .functions .tool_choice .stream_options
  *                   accepted at their default values; anything else is
  *                   recorded in .unsupported (the server answers 400)
  */
@@ -413,6 +414,7 @@ void chat_request_init(ChatRequest *req) {
     req->temperature = 1.0f;
     req->top_p       = 1.0f;
     req->max_tokens  = 512;
+    req->n           = 1;
     req->stream      = 0;
     strncpy(req->model, "local", sizeof(req->model) - 1);
 }
@@ -761,8 +763,7 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
             if (b < 0) return TN_ERR_JSON_PARSE;
             req->stream = (b == 1);
         } else if (strcmp(key, "n") == 0) {
-            if (parse_number(&p) != 1.0)
-                unsupported(req, "n", "Only n = 1 is supported (one choice per request)");
+            req->n = parse_int(&p);
         } else if (strcmp(key, "logprobs") == 0) {
             int b = parse_bool(&p);
             if (b >= 0) {

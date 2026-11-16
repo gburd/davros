@@ -416,7 +416,6 @@ static void test_compile_tiny_buffer(void) {
  * unknown keys are accepted. */
 static void test_json_parse_unsupported_fields(void) {
     static const struct { const char *extra; const char *field; } cases[] = {
-        { "\"n\":2", "n" },
         { "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]", "tools" },
         { "\"functions\":[{\"name\":\"f\"}]", "functions" },
         { "\"tool_choice\":\"required\"", "tool_choice" },

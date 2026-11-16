@@ -41,6 +41,7 @@ void print_usage(const char *prog_name) {
     printf("  --best-of <N>       Generate N candidates, keep the one the model finds\n");
     printf("                      most likely (mean log-prob). Default 1 (off).\n");
     printf("  --best-of-max <N>   Server: largest best_of a request may ask for (default %d)\n", BEST_OF_MAX_DEFAULT);
+    printf("  --max-n <N>         Server: most choices (\"n\") one request may ask for (default %d)\n", CHAT_MAX_N_DEFAULT);
     printf("  --mcts <N>          Step-level tree search with N simulations (0 = off): sample\n");
     printf("                      --mcts-expand children per step, score each step, answer\n");
     printf("                      along the most visited path\n");
@@ -332,6 +333,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->parallel = 1;
     args->parallel_batch = DAVROS_PARALLEL_BATCH_DEFAULT;
     args->best_of_max = BEST_OF_MAX_DEFAULT;
+    args->max_n = CHAT_MAX_N_DEFAULT;
     memset(&args->mcts, 0, sizeof(args->mcts));
     args->mcts_max = 64;
     args->prm_path = args->prm_format = args->prm_good = args->prm_bad = NULL;
@@ -647,6 +649,12 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->best_of_max = atoi(argv[++i]);
             if (args->best_of_max < 1 || args->best_of_max > BEST_OF_N_MAX) {
                 fprintf(stderr, "Error: --best-of-max must be 1..%d\n", BEST_OF_N_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--max-n") == 0 && i + 1 < argc) {
+            args->max_n = atoi(argv[++i]);
+            if (args->max_n < 1 || args->max_n > CHAT_MAX_N) {
+                fprintf(stderr, "Error: --max-n must be 1..%d\n", CHAT_MAX_N);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--chat-format") == 0 && i + 1 < argc) {

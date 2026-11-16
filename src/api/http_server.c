@@ -1081,70 +1081,101 @@ static int pool_parse(void *arg) {
     return 0;
 }
 
-/* Who owns ChatOut.cj (engine.h: the engine from engine_admit until it
- * hands the job back with DONE or REJECTED). */
+/* Who owns a choice's ChatJob (engine.h: the engine from engine_admit until
+ * it hands the job back with DONE or REJECTED). */
 enum { CJ_NONE = 0, CJ_OURS, CJ_ENGINE };
+
+/* One choice of a request ("n" > 1 gives several): its job and its output.
+ * Choice i's pieces carry piece_tag i + 1 (gen_params.h). */
+typedef struct {
+    ChatJob     *cj;
+    int          job_state;        /* CJ_*: who owns cj */
+    int          admitted;         /* handed to the engine at least once */
+    int          finished;         /* its DONE came back; stats are final */
+    int          failed;           /* its DONE came back with GEN_FINISH_ERROR */
+    char        *accum;            /* non-streaming text */
+    size_t       accum_len, accum_cap;
+    /* "logprobs": rows received from the session; lp_sent rows already
+     * streamed, lp_offset the completions text_offset of the next one. */
+    LogprobList  lp;
+    int          lp_sent;
+    long         lp_offset;
+} ChatChoice;
 
 /* Output side of one chat request, on the request proc (heap: Conn.chat). */
 typedef struct ChatOut {
     Conn        *c;
     ApiContext  *ctx;
-    ChatJob     *cj;
-    int          job_state;        /* CJ_*: who owns cj */
+    ChatChoice  *ch;               /* n choices */
+    int          n;
+    int          in_flight;        /* choices the engine holds */
     void        *msg;              /* the engine message being handled (xtc_free'd by its handler) */
     const char  *extra_headers;
     int          stream;
     int          headers_sent;
     int          client_gone;
-    char        *accum;            /* non-streaming text */
-    size_t       accum_len, accum_cap;
-    long long    tokens_emitted;
-    /* "logprobs": rows received from the session (framed pieces, gen_params.h
-     * piece_tag); lp_sent rows already streamed, lp_offset the completions
-     * text_offset of the next one. */
     int          want_lp;
-    LogprobList  lp;
-    int          lp_sent;
-    long         lp_offset;
+    long long    tokens_emitted;
     /* Serving metrics (xtc_clock_mono ns): arrival, start, first and last token. */
     int64_t      t_arrival, t_started, t_first, t_last;
     char         ok_headers[640];  /* extra_headers + X-Davros-Seed, for 200 responses */
 } ChatOut;
 
-/* A response body or chunk for this request (api/sse_stream.h shapes). text
- * NULL with !usage: a chunk without content (finish_reason only). */
-static char *chat_out_json(ChatOut *o, const char *text, const char *finish_reason,
+/* The request's description (choice 0's job holds the id; every choice has
+ * the same settings apart from the seed). */
+static ChatJob *chat_head(const ChatOut *o) { return o->ch[0].cj; }
+
+/* A response body or chunk (api/sse_stream.h shapes). Choices: `only` >= 0
+ * gives that one choice (a streamed chunk), else all of them (a whole body);
+ * a usage chunk (chunk && usage) has none. text: the chunk's text (NULL = no
+ * content), unused for a whole body, which takes each choice's accum. */
+static char *chat_out_json(ChatOut *o, int only, const char *text, const char *finish_reason,
                            int usage, int chunk) {
-    const ChatJob *cj = o->cj;
-    const GenerationStats *gs = &cj->job.stats;
-    RespChoice ch;
-    memset(&ch, 0, sizeof(ch));
-    ch.text = text;
-    ch.finish_reason = finish_reason;
-    if (o->want_lp && (!chunk || o->lp.n > o->lp_sent)) {
-        ch.lp = &o->lp;
-        ch.lp_from = chunk ? o->lp_sent : 0;
-        ch.lp_to = o->lp.n;
-        ch.text_offset = &o->lp_offset;
-        if (chunk) o->lp_sent = o->lp.n;
+    const ChatJob *head = chat_head(o);
+    RespChoice *rc = (RespChoice *)calloc((size_t)o->n, sizeof(RespChoice));   /* off the fiber stack */
+    if (!rc) return NULL;
+    int nc = 0;
+    for (int i = 0; i < o->n && !(chunk && usage); i++) {
+        if (only >= 0 && i != only) continue;
+        ChatChoice *ch = &o->ch[i];
+        RespChoice *r = &rc[nc++];
+        r->index = i;
+        r->text = chunk ? text : ch->accum ? ch->accum : "";
+        r->finish_reason = chunk ? finish_reason
+                                 : gen_finish_reason_str(ch->cj->job.stats.finish_reason);
+        if (o->want_lp && (!chunk || ch->lp.n > ch->lp_sent)) {
+            r->lp = &ch->lp;
+            r->lp_from = chunk ? ch->lp_sent : 0;
+            r->lp_to = ch->lp.n;
+            r->text_offset = &ch->lp_offset;
+            if (chunk) ch->lp_sent = ch->lp.n;
+        }
     }
     RespDesc d;
     memset(&d, 0, sizeof(d));
-    d.id = cj->job.public_id;
-    d.model = cj->ctx->server_config.model_id ? cj->ctx->server_config.model_id : "local";
+    d.id = head->job.public_id;
+    d.model = head->ctx->server_config.model_id ? head->ctx->server_config.model_id : "local";
     d.created = (long long)time(NULL);
-    d.completions = cj->completions;
+    d.completions = head->completions;
     d.chunk = chunk;
     d.sse = chunk;
-    d.tok = cj->ctx->tok;
-    /* The usage chunk of a stream has no choices (OpenAI's include_usage shape). */
-    d.choices = &ch;
-    d.n_choices = chunk && usage ? 0 : 1;
+    d.tok = head->ctx->tok;
+    d.choices = rc;
+    d.n_choices = nc;
     d.with_usage = usage;
-    d.prompt_tokens = gs->prompt_tokens;
-    d.completion_tokens = gs->completion_tokens;
-    d.cached_tokens = gs->cached_tokens;
-    return resp_json(&d);
+    /* Usage counts the prompt once (from the first choice that ran it) and
+     * every choice's tokens (vLLM). */
+    for (int i = 0; i < o->n; i++) {
+        const GenerationStats *gs = &o->ch[i].cj->job.stats;
+        if (!d.prompt_tokens && gs->prompt_tokens) {
+            d.prompt_tokens = gs->prompt_tokens;
+            d.cached_tokens = gs->cached_tokens;
+        }
+        d.completion_tokens += gs->completion_tokens;
+    }
+    char *json = resp_json(&d);
+    free(rc);
+    return json;
 }
 
 /* Writes one SSE event built by chat_out_json (freed here). Returns 0, or -1
@@ -1164,23 +1195,27 @@ static void chat_out_headers(ChatOut *o) {
     o->headers_sent = 1;
 }
 
-static void cancel_own_job(ChatOut *o) {
-    /* The flag first: the device polls it, so a running job stops even if
-     * the message below is lost with a dying engine. The message lets the
-     * engine take a queued job out of the queue at once. */
-    atomic_store(&o->cj->job.cancel, 1);
-    EngineCancelMsg m;
-    memset(&m, 0, sizeof(m));
-    m.kind = ENGINE_CANCEL;
-    m.reply_to = xtc_self();
-    snprintf(m.public_id, sizeof(m.public_id), "%s", o->cj->job.public_id);
-    (void)xtc_send(engine_pid(o->ctx), &m, sizeof(m));
+/* Stops every choice the engine still holds (the client left, or one choice
+ * was cancelled through the cancel endpoint, which matches the shared id).
+ * The flags first: the device polls them, so a running job stops even if a
+ * message is lost with a dying engine. The message (one per held choice,
+ * since they share the id) lets the engine take queued jobs out at once. */
+static void cancel_own_jobs(ChatOut *o) {
+    for (int i = 0; i < o->n; i++) {
+        if (o->ch[i].job_state != CJ_ENGINE) continue;
+        atomic_store(&o->ch[i].cj->job.cancel, 1);
+        EngineCancelMsg m;
+        memset(&m, 0, sizeof(m));
+        m.kind = ENGINE_CANCEL;
+        m.reply_to = xtc_self();
+        snprintf(m.public_id, sizeof(m.public_id), "%s", o->ch[i].cj->job.public_id);
+        (void)xtc_send(engine_pid(o->ctx), &m, sizeof(m));
+    }
 }
 
-/* Delivers NUL-separated pieces to the client (or the accumulator). */
-/* Counts the pieces in one ENGINE_PIECES message and records their timing:
- * the gap since the previous message is shared evenly by its pieces (they
- * left the engine together). */
+/* Counts the text pieces in one ENGINE_PIECES message and records their
+ * timing: the gap since the previous message is shared evenly by its pieces
+ * (they left the engine together). */
 static void chat_out_timing(ChatOut *o, const char *p, size_t len) {
     int k = 0;
     for (const char *q = p, *e = p + len; q < e; q += strnlen(q, (size_t)(e - q)) + 1)
@@ -1198,23 +1233,24 @@ static void chat_out_timing(ChatOut *o, const char *p, size_t len) {
 }
 
 /* Appends generated text for a whole (non-streamed) response. */
-static void chat_out_accum(ChatOut *o, const char *p, size_t n) {
-    if (o->accum_len + n + 1 > o->accum_cap) {
-        size_t cap = o->accum_cap ? o->accum_cap * 2 : 4096;
-        while (cap < o->accum_len + n + 1) cap *= 2;
-        char *nb = (char *)realloc(o->accum, cap);
-        if (!nb) { o->client_gone = 1; cancel_own_job(o); return; }
-        o->accum = nb;
-        o->accum_cap = cap;
+static void chat_out_accum(ChatOut *o, ChatChoice *ch, const char *p, size_t n) {
+    if (ch->accum_len + n + 1 > ch->accum_cap) {
+        size_t cap = ch->accum_cap ? ch->accum_cap * 2 : 4096;
+        while (cap < ch->accum_len + n + 1) cap *= 2;
+        char *nb = (char *)realloc(ch->accum, cap);
+        if (!nb) { o->client_gone = 1; cancel_own_jobs(o); return; }
+        ch->accum = nb;
+        ch->accum_cap = cap;
     }
-    memcpy(o->accum + o->accum_len, p, n);
-    o->accum_len += n;
-    o->accum[o->accum_len] = '\0';
+    memcpy(ch->accum + ch->accum_len, p, n);
+    ch->accum_len += n;
+    ch->accum[ch->accum_len] = '\0';
 }
 
-/* Delivers NUL-separated pieces to the client (or the accumulator). Every
+/* Delivers NUL-separated pieces to the client (or the accumulators). Every
  * piece is framed (piece_tag, gen_params.h): "T<tag>" + text, or "L<tag>" +
- * a logprob record, which is kept and goes out with the next text. */
+ * a logprob record, which is kept and goes out with the next text; the tag
+ * names the choice. */
 static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
     chat_out_timing(o, p, len);
     const char *end = p + len;
@@ -1222,11 +1258,13 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
         size_t n = strnlen(p, (size_t)(end - p));
         const char *piece = p;
         p += n + 1;
-        if (n < 2) continue;
+        int idx = n >= 2 ? (unsigned char)piece[1] - 1 : -1;
+        if (idx < 0 || idx >= o->n) continue;
+        ChatChoice *ch = &o->ch[idx];
         if (piece[0] == 'L') {
-            if (o->want_lp && lp_list_add_record(&o->lp, piece + 2) != 0) {
+            if (o->want_lp && lp_list_add_record(&ch->lp, piece + 2) != 0) {
                 o->client_gone = 1;   /* out of memory: give up on this reply */
-                cancel_own_job(o);
+                cancel_own_jobs(o);
             }
             continue;
         }
@@ -1237,42 +1275,60 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
             chat_out_headers(o);
             /* 2026-10-22: a failed write means the client left — stop instead
              * of generating the rest of the reply for nobody. */
-            if (sse_event(o->c, chat_out_json(o, text, NULL, 0, 1), io_deadline(o->ctx)) < 0) {
+            if (sse_event(o->c, chat_out_json(o, idx, text, NULL, 0, 1), io_deadline(o->ctx)) < 0) {
                 o->client_gone = 1;
-                cancel_own_job(o);
+                cancel_own_jobs(o);
             }
         } else {
-            chat_out_accum(o, text, n - 2);
+            chat_out_accum(o, ch, text, n - 2);
         }
     }
 }
 
+/* A streamed choice finished: its finish_reason chunk (with any
+ * log-probabilities still held). */
+static void chat_out_choice_done(ChatOut *o, int idx) {
+    if (!o->stream || o->client_gone || o->ch[idx].failed) return;
+    chat_out_headers(o);
+    const GenerationStats *gs = &o->ch[idx].cj->job.stats;
+    if (sse_event(o->c, chat_out_json(o, idx, chat_head(o)->completions ? "" : NULL,
+                                      gen_finish_reason_str(gs->finish_reason), 0, 1),
+                  io_deadline(o->ctx)) < 0) {
+        o->client_gone = 1;
+        cancel_own_jobs(o);
+    }
+}
+
 static void chat_out_finish(ChatOut *o) {
-    EngineJob *job = &o->cj->job;
+    ChatJob *head = chat_head(o);
+    EngineJob *job = &head->job;
     GenerationStats *gs = &job->stats;
-    if (o->t_first && gs->finish_reason != GEN_FINISH_ERROR) {
+    int failed = 0;
+    for (int i = 0; i < o->n; i++) failed |= o->ch[i].failed;
+    if (o->t_first && !failed) {
         MetricsRequest r;
         memset(&r, 0, sizeof(r));
         r.ttft = (double)(o->t_first - o->t_arrival) / 1e9;
         r.e2e = (double)(o->t_last - o->t_arrival) / 1e9;
         r.queue_time = o->t_started ? (double)(o->t_started - o->t_arrival) / 1e9 : 0.0;
         r.prompt_tokens = gs->prompt_tokens;
-        r.completion_tokens = gs->completion_tokens;
+        for (int i = 0; i < o->n; i++) r.completion_tokens += o->ch[i].cj->job.stats.completion_tokens;
         r.cached_tokens = gs->cached_tokens;
         r.cache_eligible = job->use_cache;
         metrics_record_generation(&o->ctx->metrics, &r);
     }
-    const char *finish_reason = gen_finish_reason_str(gs->finish_reason);
     metrics_add_tokens(&o->ctx->metrics, o->tokens_emitted);
     if (o->client_gone) return;
-    if (gs->finish_reason == GEN_FINISH_ERROR && (!o->headers_sent || o->stream)) {
+    if (failed && (!o->headers_sent || o->stream)) {
         /* Nothing was generated: a session that never started (prompt_tokens
          * still 0) could not render or tokenize its prompt, which happens
          * only when it does not fit the context; one that started failed in
          * a forward pass. Either way an error, not an empty 200, streamed or
          * not; a stream whose headers already went out (a queue-position
-         * comment) gets it as its final event. */
-        int bad_prompt = gs->prompt_tokens == 0;
+         * comment, or another choice's tokens) gets it as its final event. */
+        int bad_prompt = 0;
+        for (int i = 0; i < o->n; i++)
+            bad_prompt |= o->ch[i].failed && o->ch[i].cj->job.stats.prompt_tokens == 0;
         const char *why = bad_prompt ? "The prompt does not fit in the model's context; "
                                        "shorten it or raise --ctx-size"
                                      : "Generation failed on the server (see its log)";
@@ -1281,17 +1337,16 @@ static void chat_out_finish(ChatOut *o) {
         return;
     }
     if (o->stream) {
-        /* finish_reason on its own chunk (with any log-probabilities still
-         * held), then (always) a usage chunk with no choices, as vLLM sends
-         * for stream_options.include_usage. */
+        /* Each choice sent its finish_reason chunk when it finished; then
+         * (always) a usage chunk with no choices, as vLLM sends for
+         * stream_options.include_usage. */
         chat_out_headers(o);
         int64_t dl = io_deadline(o->ctx);
-        if (sse_event(o->c, chat_out_json(o, o->cj->completions ? "" : NULL, finish_reason, 0, 1), dl) == 0 &&
-            sse_event(o->c, chat_out_json(o, NULL, NULL, 1, 1), dl) == 0)
+        if (sse_event(o->c, chat_out_json(o, -1, NULL, NULL, 1, 1), dl) == 0)
             (void)conn_write_all(o->c->fd, "data: [DONE]\n\n", 14, dl);
     } else {
         /* 2026-07-15: build the JSON body first so Content-Length is right. */
-        char *json = chat_out_json(o, o->accum ? o->accum : "", finish_reason, 1, 0);
+        char *json = chat_out_json(o, -1, NULL, NULL, 1, 0);
         if (json && job->mcts.simulations > 0) json = append_mcts_json(json, &job->mcts_result);
         else if (json && job->best_of > 1) json = append_best_of_json(json, &job->best_of_result);
         o->c->out = json;
@@ -1381,32 +1436,90 @@ static void request_check(ChatRequest *req, int completions, int vocab) {
         req->invalid = "top_logprobs", req->invalid_why = "top_logprobs requires logprobs: true";
 }
 
+/* A ChatJob for one choice of this request, its request not parsed yet. */
+static ChatJob *chat_job_new(ApiContext *ctx, int completions) {
+    ChatJob *cj = (ChatJob *)calloc(1, sizeof(*cj));
+    if (!cj) return NULL;
+    cj->ctx = ctx;
+    cj->completions = completions;
+    chat_request_init(&cj->req);
+    return cj;
+}
+
+/* Parses body into cj->req (large bodies on the blocking pool). Returns the
+ * parse result, or TN_ERR_BUSY when the pool is full (the caller answers). */
+static TernaryError chat_job_parse(ChatJob *cj, const char *body, size_t body_len) {
+    ParseCall pc = { cj, body, TN_OK };
+    if (body_len > HTTP_PARSE_ON_POOL) {   /* image uploads */
+        if (run_on_pool(pool_parse, &pc) != 0) return TN_ERR_BUSY;
+    } else {
+        pool_parse(&pc);
+    }
+    return (TernaryError)pc.rc;
+}
+
+static int choice_of(const ChatOut *o, const EngineJob *job) {
+    for (int i = 0; i < o->n; i++) if (&o->ch[i].cj->job == job) return i;
+    return -1;
+}
+
+/* Hands choices that have not run yet to the engine while fewer than cap are
+ * in flight. Returns 0, or -1 when the engine refused (it is shutting down). */
+static int admit_choices(ChatOut *o, int cap) {
+    for (int i = 0; i < o->n && o->in_flight < cap; i++) {
+        ChatChoice *ch = &o->ch[i];
+        if (ch->finished || ch->job_state == CJ_ENGINE) continue;
+        ch->cj->job.reject_status = 0;      /* a choice refused with 429 earlier goes again */
+        ch->cj->job.reject_why = NULL;
+        if (engine_admit(&o->ctx->engine, &ch->cj->job) != 0) return -1;
+        ch->job_state = CJ_ENGINE;          /* until DONE / REJECTED hands it back */
+        ch->admitted = 1;
+        o->in_flight++;
+    }
+    return 0;
+}
+
+/* Choices that will not run any more (the request failed or was cancelled)
+ * count as cancelled; a stream gets their finish chunks. */
+static void close_unrun_choices(ChatOut *o) {
+    for (int i = 0; i < o->n; i++) {
+        ChatChoice *ch = &o->ch[i];
+        if (ch->finished || ch->job_state == CJ_ENGINE) continue;
+        ch->finished = 1;
+        ch->cj->job.stats.finish_reason = GEN_FINISH_CANCELLED;
+        chat_out_choice_done(o, i);
+    }
+}
+
+static void send_invalid(Conn *c, const char *param, const char *why, const char *extra_headers) {
+    char eb[384];
+    snprintf(eb, sizeof(eb),
+             "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\",\"param\":\"%s\"}}",
+             why, param);
+    send_response_ex(c, 400, "application/json", eb, 0, extra_headers);
+}
+
 static void handle_chat_completions(Conn *c, const char *body_start, size_t body_len,
                                     ApiContext *ctx, const char *extra_headers, int completions) {
     int64_t t_arrival = xtc_clock_mono();   /* TTFT / e2e start: the body is read */
     /* Everything below that the proc holds across a park hangs off c (body,
-     * c->chat with the job and the reply text, c->out): request_release
+     * c->chat with the jobs and the reply text, c->out): request_release
      * frees it on every exit, so the early returns free nothing here. */
     char *body = copy_body(c, body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     ChatOut *o = c->chat = (ChatOut *)calloc(1, sizeof(*o));
-    ChatJob *cj = o ? (ChatJob *)calloc(1, sizeof(*cj)) : NULL;
+    if (o) o->ch = (ChatChoice *)calloc(CHAT_MAX_N, sizeof(ChatChoice));
+    ChatJob *cj = o && o->ch ? chat_job_new(ctx, completions) : NULL;
     if (!cj) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     o->c = c; o->ctx = ctx; o->extra_headers = extra_headers;
-    o->cj = cj;
-    o->job_state = CJ_OURS;
-    cj->ctx = ctx;
-    cj->completions = completions;
-    chat_request_init(&cj->req);
-    ParseCall pc = { cj, body, TN_OK };
-    if (body_len > HTTP_PARSE_ON_POOL && run_on_pool(pool_parse, &pc) != 0) {   /* image uploads */
-        (void)pool_busy(c, extra_headers);
-        return;
-    }
-    if (body_len <= HTTP_PARSE_ON_POOL) pool_parse(&pc);
+    o->ch[0].cj = cj;
+    o->ch[0].job_state = CJ_OURS;
+    o->n = 1;
+    TernaryError prc = chat_job_parse(cj, body, body_len);
+    if (prc == TN_ERR_BUSY) { (void)pool_busy(c, extra_headers); return; }
     api_test_fault_arm_if_marked(body);
     const char *prompt_why = NULL;
-    int prompt_bad = completions && pc.rc == TN_OK && completion_prompt(body, cj, &prompt_why) != 0;
+    int prompt_bad = completions && prc == TN_OK && completion_prompt(body, cj, &prompt_why) != 0;
     if (completions && !cj->req.unsupported) {
         /* Completion-only fields davros does not implement. */
         int b = 0;
@@ -1417,43 +1530,30 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
             cj->req.unsupported = "suffix", cj->req.unsupported_why = "suffix is not supported";
         free(sfx);
     }
-    free_body(c);
-    if (pc.rc != TN_OK) {
+    if (prc != TN_OK) {
         send_error_ex(c, 400, "Invalid JSON in request body", extra_headers);
         return;
     }
-    if (prompt_bad) {
-        char eb[320];
-        snprintf(eb, sizeof(eb),
-                 "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\",\"param\":\"prompt\"}}",
-                 prompt_why);
-        send_response_ex(c, 400, "application/json", eb, 0, extra_headers);
-        return;
-    }
+    if (prompt_bad) { send_invalid(c, "prompt", prompt_why, extra_headers); return; }
     if (!completions && cj->req.num_messages == 0) {
         send_error_ex(c, 400, "No messages in request", extra_headers);
         return;
     }
-    if (!cj->req.invalid && pc.rc == TN_OK)
+    if (!cj->req.invalid)
         request_check(&cj->req, completions, ctx->cfg ? ctx->cfg->vocab_size : 0);
-    if (cj->req.invalid) {
-        char eb[384];
-        snprintf(eb, sizeof(eb),
-                 "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\",\"param\":\"%s\"}}",
-                 cj->req.invalid_why, cj->req.invalid);
-        send_response_ex(c, 400, "application/json", eb, 0, extra_headers);
-        return;
-    }
+    if (!cj->req.invalid && (cj->req.n < 1 || cj->req.n > ctx->server_config.max_n))
+        cj->req.invalid = "n", cj->req.invalid_why = "n must be between 1 and the server's --max-n";
+    if (cj->req.invalid) { send_invalid(c, cj->req.invalid, cj->req.invalid_why, extra_headers); return; }
     if (cj->req.unsupported) {
         /* A known field set to something this server cannot do: refuse it
          * (OpenAI error shape, "param" names the field) rather than return
          * output that silently ignores it. */
-        char body[384];
-        snprintf(body, sizeof(body),
+        char eb[384];
+        snprintf(eb, sizeof(eb),
                  "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\","
                  "\"param\":\"%s\",\"code\":\"unsupported_parameter\"}}",
                  cj->req.unsupported_why, cj->req.unsupported);
-        send_response_ex(c, 400, "application/json", body, 0, extra_headers);
+        send_response_ex(c, 400, "application/json", eb, 0, extra_headers);
         return;
     }
     const char *why = NULL;
@@ -1462,6 +1562,33 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         send_error_ex(c, st, why, extra_headers);
         return;
     }
+    int n = cj->req.n;
+    if (n > 1 && (cj->job.best_of > 1 || cj->job.mcts.simulations > 0)) {
+        send_invalid(c, "n", "n > 1 cannot be combined with best_of or mcts", extra_headers);
+        return;
+    }
+    /* "n": choices 1..n-1 are jobs of their own, each with the request
+     * parsed again (so every job owns what it points at, engine.h), the
+     * same public id (the cancel endpoint and the response name the
+     * request), seed + i (vLLM's parallel sampling) and its own piece tag. */
+    for (int i = 1; i < n; i++) {
+        ChatJob *ci = chat_job_new(ctx, completions);
+        if (!ci) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+        o->ch[i].cj = ci;
+        o->ch[i].job_state = CJ_OURS;
+        o->n = i + 1;
+        prc = chat_job_parse(ci, body, body_len);
+        if (prc == TN_ERR_BUSY) { (void)pool_busy(c, extra_headers); return; }
+        if (prc != TN_OK || (completions && completion_prompt(body, ci, &prompt_why) != 0) ||
+            chat_job_build(ci, &why) != 0) {
+            send_error_ex(c, 500, "Could not set up the request's choices", extra_headers);
+            return;
+        }
+        snprintf(ci->job.public_id, sizeof(ci->job.public_id), "%s", cj->job.public_id);
+        ci->job.gp.seed = cj->job.gp.seed + i;
+        ci->job.gp.piece_tag = (unsigned char)(i + 1);
+    }
+    free_body(c);
     snprintf(c->id, sizeof(c->id), "%s", cj->job.public_id);   /* xtc_proc_userdata */
 
     xtc_pid_t eng = engine_pid(ctx);
@@ -1473,37 +1600,51 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     else if (!xtc_pid_is_none(eng) && xtc_monitor(eng, &eref) != XTC_OK)
         eng = XTC_PID_NONE;
     /* Monitored first: a DOWN of this engine then reaches us even if it dies
-     * right after taking the job (its successor answers; see the DOWN case). */
-    if (!atomic_load(&ctx->running) || xtc_pid_is_none(eng) ||
-        engine_admit(&ctx->engine, &cj->job) != 0) {
+     * right after taking a job (its successor answers; see the DOWN case).
+     * The jobs are admitted at the top of the loop below. */
+    if (!atomic_load(&ctx->running) || xtc_pid_is_none(eng)) {
         send_error_ex(c, 503, "Server is shutting down", extra_headers);
         return;
     }
-    o->job_state = CJ_ENGINE;       /* until DONE / REJECTED hands it back */
+    /* Choices in flight at once: a batched job takes one unit, so up to the
+     * engine's units run together; an exclusive one takes them all. */
+    int cap = cj->job.kind == ENGINE_JOB_BATCHED && ctx->engine.capacity > 1 ? ctx->engine.capacity : 1;
 
     o->t_arrival = t_arrival;
     snprintf(o->ok_headers, sizeof(o->ok_headers), "%sX-Davros-Seed: %lld\r\n",
              extra_headers ? extra_headers : "", cj->job.gp.seed);
     o->stream = cj->req.stream;
     o->want_lp = cj->job.gp.token_logprobs;
-    o->lp.stride = 1 + cj->job.gp.top_logprobs;
-    int owned = 0;                  /* the engine handed the job back */
-    while (!owned) {
+    for (int i = 0; i < o->n; i++) o->ch[i].lp.stride = 1 + cj->job.gp.top_logprobs;
+    /* stop: no more admissions (failed, cancelled, client gone). hold: a
+     * choice was refused for lack of room while siblings run; it goes again
+     * when one of them finishes. */
+    int stop = 0, hold = 0, fail_status = 0;
+    const char *fail_why = NULL;
+    for (;;) {
+        if (!stop && !hold && !o->client_gone && admit_choices(o, cap) != 0) {
+            stop = 1;
+            fail_status = 503;
+            fail_why = "Server is shutting down";
+            cancel_own_jobs(o);
+        }
+        if (o->in_flight == 0) break;
         /* Wait for engine messages; also notice the client hanging up. */
         uint32_t rev = 0;
         int rc = o->client_gone ? XTC_E_INVAL
                                : xtc_proc_wait_fd(c->fd, XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR, -1, &rev);
         if (rc == XTC_OK && (rev & (XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR))) {
             char tmp[256];
-            long n = conn_read_some(c->fd, tmp, sizeof(tmp), conn_deadline(1));
-            if (n <= 0 || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {   /* EOF: the client left */
+            long nr = conn_read_some(c->fd, tmp, sizeof(tmp), conn_deadline(1));
+            if (nr <= 0 || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {   /* EOF: the client left */
                 o->client_gone = 1;
-                cancel_own_job(o);
+                cancel_own_jobs(o);
             }
         }
         void *msg = NULL;
         size_t sz = 0;
-        while (xtc_recv(&msg, &sz, o->client_gone ? -1 : 0) == XTC_OK) {
+        int handed_back = 0;
+        while (!handed_back && xtc_recv(&msg, &sz, o->client_gone ? -1 : 0) == XTC_OK) {
             xtc_down_info_t di = XTC_DOWN_INFO_INIT;
             uint8_t kind = sz ? ((uint8_t *)msg)[0] : 0;
             o->msg = msg;
@@ -1511,15 +1652,16 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                 o->msg = NULL;
                 xtc_free(msg);
                 if (xtc_pid_eq(di.pid, eng)) {
-                    /* The engine went down holding our job. Its successor
-                     * finds the job in the shared tables and hands it back
+                    /* The engine went down holding our jobs. Its successor
+                     * finds them in the shared tables and hands them back
                      * (P3), so follow the restart. */
                     eng = engine_wait_restart(&ctx->engine, eng, ENGINE_RESTART_WAIT_NS);
                     if (xtc_pid_is_none(eng)) {
-                        /* shortcut: cj is leaked (request_release leaves a job the
-                         * engine holds): no engine came back (the app is stopping or
-                         * gave up restarting), and the device may still hold the job;
-                         * the process is about to exit. */
+                        /* shortcut: the jobs the engine holds are leaked
+                         * (request_release leaves them): no engine came back
+                         * (the app is stopping or gave up restarting), and the
+                         * device may still hold one; the process is about to
+                         * exit. */
                         req_log("the engine went down and none came back; answering 503");
                         if (!o->client_gone) {
                             if (o->headers_sent) send_sse_error(c, "Engine unavailable");
@@ -1530,6 +1672,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                 }
                 continue;
             }
+            int idx = kind != ENGINE_PIECES && sz >= sizeof(EngineJobMsg)
+                      ? choice_of(o, ((EngineJobMsg *)msg)->job) : -1;
             if (kind == ENGINE_PIECES) {
                 chat_out_pieces(o, (const char *)msg + 1, sz - 1);
                 XTC_INJECTION_POINT("davros.request.pieces");   /* tests: fault while the engine holds the job */
@@ -1543,35 +1687,58 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                                       ((EngineQueuedMsg *)msg)->position);
                     if (conn_write_all(c->fd, line, (size_t)ln, io_deadline(ctx)) != 0) {
                         o->client_gone = 1;
-                        cancel_own_job(o);
+                        cancel_own_jobs(o);
                     }
                 }
             } else if (kind == ENGINE_STARTED) {
-                o->t_started = xtc_clock_mono();
+                if (!o->t_started) o->t_started = xtc_clock_mono();
                 (void)xtc_proc_set_class(ctx->cls_stream);   /* tokens follow: latency class */
                 /* The stream's 200 waits for the first token (chat_out_pieces)
                  * or the end: the prompt is rendered and tokenized after
                  * STARTED, and one that does not fit must still get its 400. */
-            } else if (kind == ENGINE_DONE) {
-                owned = 1;
-                o->job_state = CJ_OURS;
-            } else if (kind == ENGINE_REJECTED) {
-                owned = 1;
-                o->job_state = CJ_OURS;
-                metrics_record_rejection(&ctx->metrics, cj->job.reject_status);
-                if (!o->client_gone) {
-                    if (o->headers_sent) send_sse_error(c, cj->job.reject_why);
-                    else send_error_ex(c, cj->job.reject_status, cj->job.reject_why, extra_headers);
+            } else if ((kind == ENGINE_DONE || kind == ENGINE_REJECTED) && idx >= 0) {
+                ChatChoice *ch = &o->ch[idx];
+                ch->job_state = CJ_OURS;
+                o->in_flight--;
+                handed_back = 1;
+                EngineJob *job = &ch->cj->job;
+                if (kind == ENGINE_DONE) {
+                    ch->finished = 1;
+                    hold = 0;
+                    GenFinishReason fr = job->stats.finish_reason;
+                    ch->failed = fr == GEN_FINISH_ERROR;
+                    if ((ch->failed || fr == GEN_FINISH_CANCELLED) && !stop) {
+                        /* One choice failed, or was cancelled through the
+                         * cancel endpoint (which names the shared id): the
+                         * request ends, its other choices too. */
+                        stop = 1;
+                        cancel_own_jobs(o);
+                    }
+                    chat_out_choice_done(o, idx);
+                } else if (job->reject_status == 429 && o->in_flight > 0 && !stop) {
+                    hold = 1;   /* no room now: again when a sibling finishes */
+                } else if (!stop || !fail_status) {
+                    stop = 1;
+                    fail_status = job->reject_status;
+                    fail_why = job->reject_why;
+                    metrics_record_rejection(&ctx->metrics, job->reject_status);
+                    cancel_own_jobs(o);
                 }
-                o->client_gone = 1;   /* nothing more to send */
             }
             o->msg = NULL;
             xtc_free(msg);
-            if (owned) break;
         }
     }
     XTC_INJECTION_POINT("davros.request.done");   /* tests: fault once the job is ours again */
-    if (cj->job.reject_status == 0) chat_out_finish(o);
+    if (fail_status) {
+        if (!o->client_gone) {
+            if (o->headers_sent) send_sse_error(c, fail_why);
+            else send_error_ex(c, fail_status, fail_why, extra_headers);
+        }
+        return;
+    }
+    close_unrun_choices(o);
+    chat_out_finish(o);
 }
 
 /* ── Per-connection request proc ─────────────────────────────────────────── */
@@ -1849,16 +2016,20 @@ static void request_release(void *arg) {
     ChatOut *o = c->chat;
     if (o) {
         if (o->msg) xtc_free(o->msg);
-        void *m = NULL;
-        size_t sz = 0;
-        if (o->job_state == CJ_ENGINE &&
-            xtc_recv_match(match_handback, &o->cj->job, &m, &sz, 0) == XTC_OK) {
-            xtc_free(m);
-            o->job_state = CJ_OURS;
+        for (int i = 0; o->ch && i < o->n; i++) {
+            ChatChoice *ch = &o->ch[i];
+            void *m = NULL;
+            size_t sz = 0;
+            if (ch->job_state == CJ_ENGINE &&
+                xtc_recv_match(match_handback, &ch->cj->job, &m, &sz, 0) == XTC_OK) {
+                xtc_free(m);
+                ch->job_state = CJ_OURS;
+            }
+            if (ch->job_state == CJ_OURS) chat_job_free(&ch->cj->job);
+            free(ch->accum);
+            lp_list_free(&ch->lp);
         }
-        if (o->job_state == CJ_OURS) chat_job_free(&o->cj->job);
-        free(o->accum);
-        lp_list_free(&o->lp);
+        free(o->ch);
         free(o);
         c->chat = NULL;
     }

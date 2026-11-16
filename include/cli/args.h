@@ -118,6 +118,7 @@ typedef struct {
     int    parallel_batch;     /* --parallel-batch <N>: rows per batched pass (128) */
     int    best_of;            /* --best-of <N>: candidates, keep most likely (1) */
     int    best_of_max;        /* --best-of-max <N>: per-request cap (server, 8) */
+    int    max_n;              /* --max-n <N>: largest "n" a request may ask for (server, 8) */
     /* Phase 30: step-level MCTS (reasoning/mcts.h) and an optional PRM judge. */
     MctsOptions mcts;          /* --mcts N (simulations; 0 = off) --mcts-expand --mcts-depth
                                   --mcts-step-tokens --mcts-c --mcts-temperature --mcts-delim */

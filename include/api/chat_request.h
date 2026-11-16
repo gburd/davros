@@ -107,8 +107,8 @@ typedef struct {
      * usage either way; recorded for completeness. */
     bool          include_usage;
     /* 2026-11-10: the first OpenAI field the request sets to something this
-     * server cannot honour (n > 1, tools, logit_bias, response_format
-     * json_schema, unknown stream_options keys), or NULL.
+     * server cannot honour (tools, response_format json_schema, unknown
+     * stream_options keys), or NULL.
      * The server answers 400 naming it instead of ignoring it. Unknown keys
      * are not recorded here: they stay ignored. Static strings. */
     const char   *unsupported;      /* the field ("param" in the error) */
@@ -132,6 +132,7 @@ typedef struct {
     int          *stop_ids;
     int           n_stop_ids;
     int           min_tokens;       /* "min_tokens" (CHAT_SET_MIN_TOKENS) */
+    int           n;                /* "n": choices (default 1; the server caps it at --max-n) */
 } ChatRequest;
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */

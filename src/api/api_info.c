@@ -5,6 +5,7 @@
 #include "api/chat_compile.h"
 #include "reasoning/best_of.h"
 #include "api/chat_request.h"
+#include "sampling/logprob.h"
 #include "sampling/watermark_text.h"
 #include "threading/cache_probe.h"
 #include "transformer/attn_tiled.h"
@@ -158,6 +159,10 @@ char *api_config_json(const ApiContext *ctx) {
     range(&jb, "watermark_gamma", 0.01, 0.99, 0.01);             jb_raw(&jb, ",");
     range(&jb, "watermark_delta", 0, 20, 0.1);                   jb_raw(&jb, ",");
     range(&jb, "best_of", 1, ctx ? ctx->server_config.best_of_max : BEST_OF_MAX_DEFAULT, 1); jb_raw(&jb, ",");
+    range(&jb, "n", 1, ctx ? ctx->server_config.max_n : CHAT_MAX_N_DEFAULT, 1); jb_raw(&jb, ",");
+    range(&jb, "top_logprobs", 0, LOGPROB_TOP_MAX, 1); jb_raw(&jb, ",");
+    jb_key(&jb, "max_logit_bias"); jb_int(&jb, CHAT_MAX_LOGIT_BIAS); jb_raw(&jb, ",");
+    jb_key(&jb, "max_stop_token_ids"); jb_int(&jb, CHAT_MAX_STOP_IDS); jb_raw(&jb, ",");
     range(&jb, "mcts_simulations", 0, ctx ? ctx->server_config.mcts_max : 0, 1); jb_raw(&jb, ",");
     range(&jb, "mcts_expand", 1, MCTS_MAX_EXPAND, 1); jb_raw(&jb, ",");
     range(&jb, "mcts_max_depth", 1, MCTS_MAX_DEPTH, 1); jb_raw(&jb, ",");
