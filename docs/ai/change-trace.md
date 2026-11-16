@@ -36,6 +36,11 @@
   checks batch invariance for Q8_0 models (192/192 steps bit-identical on RTX, Iris Xe,
   llvmpipe). F16/F32 weights are not batch invariant with cooperative matrices (matvec up to
   4 rows, matmul_cm above; pre-existing).
+- Batch invariance holds for steps of at most 16 rows with per-head attention. Above 16 rows
+  mm() takes the f32-activation kernels; GQA split-K sizes chunks from n and the longest row.
+  matvec_q8's 16-row pass at any row count (measured, RTX, 512-row prefill of SmolLM2-1.7B,
+  4 interleaved rounds) gave 1136-1187 tok/s against 1558-1635: not taken, the CHANGELOG
+  states the scope instead.
 - Measured (floki, SmolLM2-1.7B Q8_0, vkbench interleaved, median): RTX ctx 512 1 row 9.25 ->
   8.94 ms, 16 rows 36.3 -> 18.5 (min 16.7, 1.9x the 1-row step); ctx 2048 1 row 12.4 -> 10.2,
   4 rows 21.7 -> 15.0, 8 rows 21.3 (OOM before). Iris Xe ctx 512 1 row 57 -> 42, 16 rows 314 ->

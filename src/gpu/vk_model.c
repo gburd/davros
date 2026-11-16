@@ -39,7 +39,10 @@ static int MV_ROWS_CM = 4, CM_SMALL_ROWS = 64;
  * activations) up to MV_ROWS_Q8 rows (DAVROS_VK_MV_Q8_ROWS overrides). On
  * an RTX 3070 Ti and an Iris Xe it beats the f32 matvec and the matmuls up
  * to 16 rows (2.4x at 16 rows on the Iris Xe, 1.5x at 8 on the RTX) and
- * loses from 32 (2026-11-12). */
+ * loses from 32 (2026-11-12). So steps of more rows round activations
+ * differently and are not batch invariant: running the 16-row pass at any
+ * row count would make them so, at 27% of the RTX's prefill throughput at
+ * 512 rows (1590 -> 1160 tok/s, SmolLM2-1.7B, 2026-11-16). */
 static int MV_ROWS_Q8 = 16;
 /* matvec_q8 pipelines, one per input-row pass width NC = 1, 2, 4, 8, 16
  * (a step of n rows takes the smallest NC >= n), with WR weight rows per
