@@ -5,6 +5,18 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — Token ids checked against the embedding rows, then used to index the tokenizer
+- wip/api checked a token-id prompt, `logit_bias` and `stop_token_ids` against
+  `cfg->vocab_size` (embedding rows), but `echo` read `tok->vocab[id]` for each prompt id with
+  no bound. On a model whose embedding table is padded past the tokenizer's list, `"prompt":
+  [id], "echo": true` with an id between the two sizes read past `tok->vocab` (found in
+  review; no model on the dev hosts has the gap, so it was not reproduced on one).
+- Fix: `api_vocab_size()` (the smaller of the two) for every client id; `emit_echo` sizes its
+  buffer from `tokenizer_decode()`, which checks the id. `test_server_procs` runs the server
+  with 100 rows and 50 tokens and refuses id 60.
+- Prevention: one bound for "the vocabulary" in the API, the one that every later use can
+  index; /tokenize, /detokenize and the request paths agree on it.
+
 ### 2026-11-16 — Streams ended with a chunk with no choices that nobody asked for
 - `/v1/completions` streams (and, on wip/api, chat streams too) always ended with
   `{"choices":[],"usage":...}`. OpenAI and vLLM send that chunk only for

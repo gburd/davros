@@ -342,6 +342,10 @@ L = d["choices"][0]["logprobs"]
 assert code == "200" and L["tokens"][-1] == ref["tokens"][0], (L["tokens"], ref["tokens"][0])
 assert abs(L["token_logprobs"][-1] - ref["token_logprobs"][0]) < 2e-3, (L["token_logprobs"][-1], ref["token_logprobs"][0])
 '
+req echoid completions "{\"prompt\":$ids,\"max_tokens\":0,\"echo\":true}"
+check echoid "echo of a token-id prompt: the ids decoded piece by piece give the prompt text" '
+assert code == "200" and d["choices"][0]["text"].endswith("The capital of France is"), d["choices"][0]["text"]
+'
 req echos completions "{\"prompt\":\"$P\",\"max_tokens\":4,\"temperature\":0,\"echo\":true,\"stream\":true}"
 check echos "echo streamed: the first chunk is the prompt" '
 assert code == "200"

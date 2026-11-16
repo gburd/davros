@@ -23,4 +23,10 @@ char *api_prompt_cache_json(const ApiContext *ctx);
  * set, else the model context length. */
 int api_max_tokens_limit(const ApiContext *ctx);
 
+/* Token ids a request may name (prompt ids, logit_bias, stop_token_ids):
+ * below the tokenizer's vocabulary and the embedding rows both, so an id is
+ * one the model embeds and the tokenizer can turn into text (a padded
+ * embedding table has rows past the tokenizer's list). 0 without a model. */
+int api_vocab_size(const ApiContext *ctx);
+
 #endif /* TN_API_INFO_H */

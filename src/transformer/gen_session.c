@@ -418,8 +418,9 @@ static int emit_echo(GenSession *g) {
         free(buf);
         return rc;
     }
+    /* Sized from the decoded pieces (tokenizer_decode checks the id). */
     size_t cap = 3, len = 2;
-    for (int i = 0; i < g->n_prompt; i++) cap += strlen(g->tok->vocab[g->prompt_tokens[i]]) * 2 + 4;
+    for (int i = 0; i < g->n_prompt; i++) cap += strlen(tokenizer_decode(g->tok, -1, g->prompt_tokens[i]));
     char *buf = (char *)malloc(cap);
     if (!buf) return 1;
     buf[0] = 'E';
@@ -427,7 +428,7 @@ static int emit_echo(GenSession *g) {
     for (int i = 0; i < g->n_prompt; i++) {
         const char *piece = tokenizer_decode(g->tok, -1, g->prompt_tokens[i]);
         size_t n = strlen(piece);
-        if (len + n + 1 > cap) break;   /* decode never grows a piece past 2x + 4 */
+        if (len + n + 1 > cap) break;
         memcpy(buf + len, piece, n);
         len += n;
     }

@@ -23,6 +23,10 @@
  *      and the reply text too. LSan (at exit) and ASan (a double free) check
  *      both; the connection count returns to 0 (the at-exit hook ran).
  * The faulting proc's xtc_proc_userdata names its request (case 3).
+ *   5. Token ids from a client (a token-id prompt, stop_token_ids) are
+ *      checked against the smaller of the tokenizer's list and the
+ *      embedding rows: with 50 tokens and 100 rows, id 60 gets 400 naming
+ *      the field, id 10 runs.
  */
 #include "test_harness.h"
 #include "api/api_server.h"
@@ -50,6 +54,9 @@
 
 static ApiContext CTX;
 static int g_port;
+/* The model the next server_up hands the server (NULL: none). */
+static const Config *g_cfg;
+static Tokenizer *g_tok;
 
 static void sleep_ms(int ms) {
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
@@ -62,7 +69,7 @@ static void sleep_ms(int ms) {
 static void fake_exclusive(EngineJob *job, void *ud) {
     (void)ud;
     int stubborn = job->prompt && strstr(job->prompt, "stubborn") != NULL;
-    int n = stubborn ? 500 : job->prompt && strstr(job->prompt, "short") ? 3 : 4000;
+    int n = stubborn ? 500 : (job->prompt && strstr(job->prompt, "short")) || job->gp.prompt_ids ? 3 : 4000;
     job->stats.finish_reason = GEN_FINISH_LENGTH;
     for (int i = 0; i < n; i++) {
         char piece[] = { 'T', (char)job->gp.piece_tag, ' ', 'x', '\0' };
@@ -73,7 +80,7 @@ static void fake_exclusive(EngineJob *job, void *ud) {
 }
 
 static void server_up(int64_t drain_ns, int queue) {
-    api_context_init(&CTX, NULL, NULL, NULL, NULL, NULL, NULL);
+    api_context_init(&CTX, g_cfg, NULL, NULL, NULL, g_tok, NULL);
     CTX.server_config.web_ui = WEBUI_MODE_OFF;
     CTX.server_config.queue_size = queue;
     CTX.engine.run_exclusive = fake_exclusive;
@@ -335,6 +342,52 @@ static void fault_with_done_unread(void) {
     api_server_stop(&CTX);
 }
 
+/* POSTs body to path and reads the whole reply into buf (the server closes
+ * the connection after it). Returns 1 when the reply came. */
+static int post_read(const char *path, const char *body, char *buf, size_t cap) {
+    int fd = dial();
+    if (fd < 0) return 0;
+    char req[4096];
+    int rl = snprintf(req, sizeof(req),
+                      "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                      "Content-Length: %zu\r\n\r\n%s", path, strlen(body), body);
+    size_t len = 0;
+    int eof = write(fd, req, (size_t)rl) == rl && read_until(fd, buf, cap, &len, NULL, 5000);
+    close(fd);
+    return eof;
+}
+
+static int refused_naming(const char *buf, const char *param) {
+    char want[64];
+    snprintf(want, sizeof(want), "\"param\":\"%s\"", param);
+    return strstr(buf, "HTTP/1.1 400") && strstr(buf, want);
+}
+
+static void token_ids_within_both_vocabularies(void) {
+    static Config cfg;
+    static Tokenizer tok;
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&tok, 0, sizeof(tok));
+    cfg.vocab_size = 100;   /* embedding rows, padded past the tokenizer's list */
+    cfg.seq_len = 64;
+    tok.vocab_size = 50;
+    g_cfg = &cfg;
+    g_tok = &tok;
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    static char buf[1 << 16];
+    TEST_ASSERT(post_read("/v1/completions", "{\"prompt\":[1,60],\"echo\":true}", buf, sizeof(buf)) &&
+                refused_naming(buf, "prompt"), "a prompt id past the tokenizer's list: 400 param prompt");
+    TEST_ASSERT(post_read("/v1/completions", "{\"prompt\":\"x\",\"stop_token_ids\":[60]}", buf,
+                          sizeof(buf)) && refused_naming(buf, "stop_token_ids"),
+                "a stop id past the tokenizer's list: 400 param stop_token_ids");
+    TEST_ASSERT(post_read("/v1/completions", "{\"prompt\":[1,10],\"max_tokens\":3}", buf, sizeof(buf)) &&
+                strstr(buf, "HTTP/1.1 200") && strstr(buf, "\"text\":\" x x x\""),
+                "ids below both sizes run");
+    api_server_stop(&CTX);
+    g_cfg = NULL;
+    g_tok = NULL;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== server request procs (xtc_gate, xtc_scope) ===\n");
@@ -347,6 +400,7 @@ int main(void) {
     RUN_TEST(fault_while_engine_holds_job);
     RUN_TEST(fault_after_handback);
     RUN_TEST(fault_with_done_unread);
+    RUN_TEST(token_ids_within_both_vocabularies);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }

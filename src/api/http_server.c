@@ -1588,7 +1588,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     if (completions && prc == TN_OK) {
         o->prompts = (PromptList *)calloc(1, sizeof(PromptList));
         if (!o->prompts) { send_error_ex(c, 500, "OOM", extra_headers); return; }
-        prompt_bad = prompt_list_parse(body, ctx->cfg ? ctx->cfg->vocab_size : 0, o->prompts, &prompt_why) != 0;
+        prompt_bad = prompt_list_parse(body, api_vocab_size(ctx), o->prompts, &prompt_why) != 0;
         if (!prompt_bad) o->n_prompts = o->prompts->n;
         if (!prompt_bad && prompt_take(cj, o->prompts, 0) != 0) {
             send_error_ex(c, 500, "OOM", extra_headers);
@@ -1614,7 +1614,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         return;
     }
     if (!cj->req.invalid)
-        request_check(&cj->req, completions, ctx->cfg ? ctx->cfg->vocab_size : 0);
+        request_check(&cj->req, completions, api_vocab_size(ctx));
     if (!cj->req.invalid && (cj->req.n < 1 || cj->req.n > ctx->server_config.max_n))
         cj->req.invalid = "n", cj->req.invalid_why = "n must be between 1 and the server's --max-n";
     if (!cj->req.invalid && cj->req.n * o->n_prompts > CHAT_MAX_N)

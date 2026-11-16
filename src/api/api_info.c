@@ -24,6 +24,13 @@ int api_max_tokens_limit(const ApiContext *ctx) {
     return ctx_len > 0 ? ctx_len : 4096;
 }
 
+int api_vocab_size(const ApiContext *ctx) {
+    if (!ctx || !ctx->cfg) return 0;
+    int n = ctx->cfg->vocab_size;
+    if (ctx->tok && ctx->tok->vocab_size < n) n = ctx->tok->vocab_size;
+    return n;
+}
+
 static const char *model_id(const ApiContext *ctx) {
     const char *id = ctx ? ctx->server_config.model_id : NULL;
     return (id && id[0]) ? id : "local-model";

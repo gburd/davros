@@ -19,7 +19,9 @@
 - `logit_bias`, `stop_token_ids`, `min_tokens`: `GenerationParams` borrows the request's arrays;
   `gen_session_consume` adds the bias after the raw copy, masks EOS/EOG/stop ids below
   `min_tokens` and bypasses the stop matcher for those tokens (vLLM's stop_check_offset);
-  stop ids end like EOS. Ids are checked against `cfg->vocab_size` in `request_check`.
+  stop ids end like EOS. Client ids (prompt ids, bias, stop ids) are checked against
+  `api_vocab_size()`: the smaller of the tokenizer's list and `cfg->vocab_size` (padded
+  embeddings have rows the tokenizer cannot decode).
 - `n`: the chat handler keeps a `ChatChoice` per choice (job, ownership state, text, logprobs)
   and admits them as ordinary jobs, up to the engine's units at a time, re-admitting a 429'd
   choice when a sibling finishes. Choices share the public id; their pieces carry tag i + 1.
