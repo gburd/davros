@@ -39,6 +39,15 @@ typedef struct {
 } RpcInfo;
 
 TernaryError rpc_connect(const char *host, int port, int *sockfd);
+/* rpc_connect that gives up at deadline_ns (xtc_clock_mono time, 0 = never):
+ * a host that is down cannot hold a reconnect past its window (a blocking
+ * connect waits out the kernel's SYN retries, about two minutes on Linux).
+ * With a deadline the socket stays non-blocking, so the _by calls below
+ * keep to theirs (on a blocking socket a read waits regardless); clear it
+ * with rpc_set_blocking. */
+TernaryError rpc_connect_by(const char *host, int port, int64_t deadline_ns, int *sockfd);
+/* Clears O_NONBLOCK. Returns 0 or -1. */
+int          rpc_set_blocking(int fd);
 void         rpc_close(int fd);
 
 /* Whole-message send/recv. `data` may be NULL when count == 0. recv checks

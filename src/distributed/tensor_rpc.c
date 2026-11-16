@@ -1,9 +1,13 @@
 #include "distributed/tensor_rpc.h"
 #include "api/conn_io.h"
+#include <xtc.h>
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -25,7 +29,23 @@ static void set_nodelay(int fd) {
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
-TernaryError rpc_connect(const char *host, int port, int *sockfd) {
+/* Waits for a non-blocking connect to finish. Returns 0 once connected. */
+static int wait_connected(int fd, int64_t deadline_ns) {
+    for (;;) {
+        int64_t left = deadline_ns - xtc_clock_mono();
+        if (left <= 0) return -1;
+        struct pollfd p = { fd, POLLOUT, 0 };
+        int r = poll(&p, 1, (int)((left + 999999) / 1000000));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return -1;
+        int err = 0;
+        socklen_t len = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) return -1;
+        return 0;
+    }
+}
+
+TernaryError rpc_connect_by(const char *host, int port, int64_t deadline_ns, int *sockfd) {
     if (!host || !sockfd) return TN_ERR_INVALID_ARGS;
     char ps[16];
     snprintf(ps, sizeof(ps), "%d", port);
@@ -36,15 +56,27 @@ TernaryError rpc_connect(const char *host, int port, int *sockfd) {
     if (getaddrinfo(host, ps, &hints, &res) != 0 || !res) return TN_ERR_SOCKET_CREATE;
     int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd < 0) { freeaddrinfo(res); return TN_ERR_SOCKET_CREATE; }
-    if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+    int flags = fcntl(fd, F_GETFL);
+    int timed = deadline_ns > 0 && flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+    int rc = connect(fd, res->ai_addr, res->ai_addrlen);
+    if (rc != 0 && timed && errno == EINPROGRESS) rc = wait_connected(fd, deadline_ns);
+    freeaddrinfo(res);
+    if (rc != 0) {
         close(fd);
-        freeaddrinfo(res);
         return TN_ERR_SOCKET_CREATE;
     }
-    freeaddrinfo(res);
     set_nodelay(fd);
     *sockfd = fd;
     return TN_OK;
+}
+
+TernaryError rpc_connect(const char *host, int port, int *sockfd) {
+    return rpc_connect_by(host, port, 0, sockfd);
+}
+
+int rpc_set_blocking(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags >= 0 && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0 ? 0 : -1;
 }
 
 void rpc_close(int fd) {
