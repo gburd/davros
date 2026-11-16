@@ -5,6 +5,21 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — `--placement auto` split a model that fits the GPU, and its own probe said slower
+- wip/placement: auto split any model for which `--parallel` x 1024 positions of KV did not fit
+  beside the weights. SmolLM2-1.7B Q8_0 on floki's RTX at `--parallel 32`: 20 layers on the GPU,
+  4 on the CPU, pipeline; 443-469 tok/s against 778-816 with the whole model on the GPU and 512
+  positions per request (master's behaviour). The planner's probe (CPU 8.8 ms a layer, GPU 18.5
+  ms for all 24 layers at 16 rows) already said so; auto never compared the split with the whole
+  model (review F9).
+- Fix: when the whole model fits with 256 positions per request, `placement_pick_layers` keeps
+  it unless the split, run one part after the other, is more than 10% faster by the probe.
+  `test_placement` has the floki numbers; the review's c32 script now gives auto 805-826 tok/s,
+  single 793-837.
+- Prevention: a planner compares every option it could take, including the one the code took
+  before it existed, and never picks one its own measurement predicts slower; a default changes
+  behaviour only where it was measured to pay.
+
 ### 2026-11-16 — `--gpu-layers all` meant the same as not giving the flag
 - wip/placement: args.c stored `all` as -1, the default. `--placement auto` treats an unset
   count as "split if it does not fit", so a user who asked for the whole model on the GPU could

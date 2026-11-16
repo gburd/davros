@@ -14,7 +14,10 @@
  *   - a model that does not fit is split by layers: placement_pick_split
  *     takes per-layer step times on each device and the most layers the
  *     GPU holds, and returns the GPU layer count with the smallest
- *     max(cpu stage, gpu stage), the two-group pipeline's step.
+ *     max(cpu stage, gpu stage), the two-group pipeline's step;
+ *   - a model whose weights fit, but not with a full context for every
+ *     request, stays whole on the GPU with a shorter context unless the
+ *     split is clearly faster (placement_pick_layers).
  */
 
 /* A device's step time for a range of layers, from two measured ranges:
@@ -36,6 +39,30 @@ PlacementCost placement_cost_fit(int a, double t_a, int b, double t_b);
  * returns g_max. *step gets the predicted step seconds (may be NULL). */
 int placement_pick_split(int n, int g_min, int g_max, PlacementCost cpu, PlacementCost gpu,
                          double *step);
+
+/* auto's layer split from the probe's cost lines (2026-11-16, review F9):
+ * n layers; the GPU holds at most g_max of them with a full context per
+ * request; whole_fits: the whole model fits the GPU with a shorter
+ * context (what the server does without a split). */
+typedef struct {
+    int n, g_max, whole_fits;
+    PlacementCost cpu, gpu;
+} PlacementLayers;
+
+/* The GPU layer count auto runs: placement_pick_split's g, or n (the whole
+ * model on the GPU) when it fits and the split is not faster by more
+ * than margin even with its parts run one after the other, cpu(n - g) +
+ * gpu(g) against gpu(n): the pipeline only makes a split faster than
+ * that, and auto may run it serially (placement_pipe_min), so a split
+ * taken here is never slower than the whole model by the probe. A split
+ * that wins only as a pipeline (a CPU slower per layer than the GPU) is
+ * not taken for a model that fits: there it buys context, not speed, and
+ * data mode is how such a CPU adds throughput. step[0] gets the split's
+ * serial step, step[1] the whole model's (0 when it does not fit). auto
+ * uses PLACEMENT_SPLIT_MARGIN: the lines are fits through two short
+ * ranges, and a split keeps a CPU busy beside the GPU. */
+#define PLACEMENT_SPLIT_MARGIN 0.10
+int placement_pick_layers(const PlacementLayers *pl, double margin, double step[2]);
 
 /* 1 when serving on both devices at once (tokens per second both_tps, the
  * two together) beats the GPU alone (gpu_tps) by more than margin, else 0.

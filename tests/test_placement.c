@@ -35,6 +35,42 @@ static void test_pick_split(void) {
     TEST_ASSERT_EQ(g, 4, "slow GPU: 4 layers (cpu 18 ms, gpu 16 ms)");
 }
 
+static void test_pick_layers(void) {
+    double step[2];
+    /* floki, SmolLM2-1.7B Q8_0 at --parallel 32 (review F9): 32 x 1024
+     * positions do not fit the RTX with the whole model, but its weights
+     * do. Probe at 16 rows: CPU 8.84 ms a layer, GPU 0.37 ms a layer +
+     * 2.11 ms. The best split (20 on the GPU) takes 35.4 + 9.5 ms against
+     * 11.0 ms for all 24 layers on the GPU: the whole model. */
+    PlacementLayers rtx = { 24, 20, 1, { 0.00884, 0 }, { 0.00037, 0.00211 } };
+    TEST_ASSERT_EQ(placement_pick_layers(&rtx, PLACEMENT_SPLIT_MARGIN, step), 24,
+                   "RTX 1.7B c32: the whole model, its context cut");
+    TEST_ASSERT(fabs(step[0] - 0.04487) < 1e-6 && fabs(step[1] - 0.01099) < 1e-6, "its two predicted steps");
+    /* The same probe when the whole model does not fit (the 7B): split. */
+    rtx.whole_fits = 0;
+    TEST_ASSERT_EQ(placement_pick_layers(&rtx, PLACEMENT_SPLIT_MARGIN, step), 20,
+                   "whole model does not fit: the split");
+    TEST_ASSERT(step[1] == 0, "no whole-model step then");
+    /* A weak GPU (3 ms a layer + 2 ms) beside a CPU at 1 ms a layer: 5
+     * layers on the GPU (CPU 19 ms, GPU 17 ms) take 36 ms serially
+     * against 74 ms for the whole model: the split, even though it fits. */
+    PlacementLayers weak = { 24, 20, 1, { 0.001, 0 }, { 0.003, 0.002 } };
+    TEST_ASSERT_EQ(placement_pick_layers(&weak, PLACEMENT_SPLIT_MARGIN, step), 5, "weak GPU: the split");
+    /* CPU 2 ms a layer, GPU 1 ms: the pipeline's best (16 on the GPU, 16
+     * ms a stage) would beat 24 ms, but serially it takes 32: the whole
+     * model (only a pipeline could win, and that is data mode's place). */
+    PlacementLayers half = { 24, 20, 1, { 0.002, 0 }, { 0.001, 0 } };
+    TEST_ASSERT_EQ(placement_pick_layers(&half, PLACEMENT_SPLIT_MARGIN, step), 24,
+                   "a split that wins only as a pipeline: the whole model");
+    /* The margin, with that weak GPU (whole model 74 ms): a CPU at 2.8 ms
+     * a layer gives a split (11 on the GPU) of 71.4 ms, 3.5% faster: the
+     * whole model. At 2.2 ms (10 on the GPU) 62.8 ms, 15% faster: split. */
+    PlacementLayers m4 = { 24, 20, 1, { 0.0028, 0 }, { 0.003, 0.002 } };
+    TEST_ASSERT_EQ(placement_pick_layers(&m4, PLACEMENT_SPLIT_MARGIN, step), 24, "a split 3.5% faster: the whole model");
+    PlacementLayers m15 = { 24, 20, 1, { 0.0022, 0 }, { 0.003, 0.002 } };
+    TEST_ASSERT_EQ(placement_pick_layers(&m15, PLACEMENT_SPLIT_MARGIN, step), 10, "a split 15% faster: the split");
+}
+
 static void test_pick_data(void) {
     TEST_ASSERT(placement_pick_data(779, 870, PLACEMENT_DATA_MARGIN), "the CPU adds 11.7%: data");
     TEST_ASSERT(!placement_pick_data(779, 849, PLACEMENT_DATA_MARGIN), "the CPU adds 9%: single");
@@ -158,6 +194,7 @@ int main(void) {
     RUN_TEST(test_mix);
     RUN_TEST(test_cost_fit);
     RUN_TEST(test_pick_split);
+    RUN_TEST(test_pick_layers);
     RUN_TEST(test_pick_data);
     TEST_SUMMARY();
 }

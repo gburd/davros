@@ -37,6 +37,15 @@ int placement_pick_split(int n, int g_min, int g_max, PlacementCost cpu, Placeme
     return best;
 }
 
+int placement_pick_layers(const PlacementLayers *pl, double margin, double step[2]) {
+    double pipe = 0;
+    int n = pl->n, g = placement_pick_split(n, 1, pl->g_max, pl->cpu, pl->gpu, &pipe);
+    step[0] = cost_at(pl->cpu, n - g) + cost_at(pl->gpu, g);
+    step[1] = pl->whole_fits ? cost_at(pl->gpu, n) : 0;
+    if (!pl->whole_fits || g >= n) return g;
+    return step[0] > 0 && step[0] * (1.0 + margin) < step[1] ? g : n;
+}
+
 int placement_pick_data(double gpu_tps, double both_tps, double margin) {
     return gpu_tps > 0 && both_tps > gpu_tps * (1.0 + margin);
 }
