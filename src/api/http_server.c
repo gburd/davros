@@ -2467,7 +2467,7 @@ static void reaper_main(void *arg) {
 static int start_devices(ApiContext *ctx) {
     EngineShared *sh = &ctx->engine;
     sh->device[0] = device_worker_start("cpu0");
-    if (sh->device[0] && ctx->gpu_part && sh->core) {
+    if (sh->device[0] && ctx->gpu_part && sh->core && batch_core_gpu(sh->core)) {
         sh->device[1] = device_worker_start("gpu0");
         if (!sh->device[1]) {
             device_worker_stop_join(sh->device[0]);
@@ -2770,12 +2770,22 @@ static void start_parallel(ApiContext *ctx) {
          * larger pool --kv-ram-fraction of free memory holds. */
         long long budget = kv_strategy_budget_tokens(ctx->cfg, ctx->moe_cfg, tn_get_free_ram());
         if (budget < ctx->run_state->max_seq_len) budget = ctx->run_state->max_seq_len;
-        BatchCoreOptions o = { want, rows, budget, NULL, NULL, 0 };
+        BatchCoreOptions o = { want, rows, budget, NULL, NULL, 0, NULL, 1 };
         if (ctx->n_parts) {
             o.ops = ctx->part_ops;
             o.part = ctx->parts;
             o.n_parts = ctx->n_parts;
             o.kv_budget_tokens = 0;          /* the parts' KV was sized when they were created */
+            /* A CPU + GPU split runs as a two-group pipeline: each part on
+             * its device's thread (cpu0 / gpu0), the CPU stage of one group
+             * beside the GPU stage of the other. DAVROS_PIPELINE=0 runs the
+             * parts one after the other on gpu0's thread. */
+            const char *pv = getenv("DAVROS_PIPELINE");
+            int pipeline = ctx->n_parts > 1 && want > 1 && !(pv && strcmp(pv, "0") == 0);
+            for (int i = 0; i < ctx->n_parts; i++)
+                ctx->part_device[i] = pipeline && strcmp(ctx->part_ops[i]->name, "cpu") == 0 ? 0 : 1;
+            o.device = ctx->part_device;
+            o.groups = pipeline ? 2 : 1;
         }
         ctx->engine.core = batch_core_create(ctx->cfg, ctx->weights, ctx->run_state,
                                              &ctx->prefix_cache, &ctx->prompt_store,

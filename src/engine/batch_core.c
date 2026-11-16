@@ -13,7 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+#define API_MAX_PARTS_CORE 4   /* parts per model (api_server.h API_MAX_PARTS) */
 
 typedef struct {
     RunState    *s;
@@ -23,6 +26,29 @@ typedef struct {
     BatchCoreJob *job;         /* NULL when idle */
     unsigned long long admit_seq;
 } Slot;
+
+/* One group of active jobs (groups 2: the layer pipeline). Its step moves
+ * through the parts in order: `stage` is the next part to begin, or
+ * n_parts when the step is done (or none is planned) and the next
+ * iteration boundary comes. */
+typedef struct {
+    int       *row_tok, *row_pos;
+    RunState **row_state;
+    int       *row_slot;
+    unsigned char *row_want;
+    int       *order, *count;
+    int        n_order;
+    int        rows;                       /* rows of the step being run */
+    int        last_rows;                  /* rows of the last completed step, for metrics */
+    int        stage;
+    int        in_flight;                  /* part stage - 1 began and returned a fence */
+    float     *x;                          /* [max_rows][dim]: the hidden states between parts */
+    int        failed;                     /* a part failed: the boundary ends the step's rows */
+    unsigned   steps;                      /* steps completed (the last part collected) */
+    double     t_plan;                     /* when the step in flight was planned (seconds) */
+    double     last_secs;                  /* plan to collect of the last completed step */
+    atomic_int n_jobs;                     /* active jobs in the group */
+} Group;
 
 struct BatchCore {
     const Config *cfg;
@@ -35,21 +61,24 @@ struct BatchCore {
 
     Slot *slots;
     SpecBatchScratch sb;
-    int       *row_tok, *row_pos;
-    RunState **row_state;
-    int       *row_slot;
-    unsigned char *row_want;
-    int       *order, *count;
-    float     *logits;
+    Group grp[2];
+    int   n_groups;
+    float *logits;
 
+    /* Added by the engine (LIFO, lock-free; batch_core_add), taken in FIFO
+     * order into pend_* by the boundary. */
+    atomic_uintptr_t inbox;
     BatchCoreJob *pend_head, *pend_tail;   /* added, not prepared yet */
     BatchCoreJob *staged;                  /* prepared, waiting for room */
-    BatchCoreJob *done_head, *done_tail;
-    int n_active;
-    int last_rows;                         /* rows of the last step, for metrics */
-    /* A GPU step submitted by batch_core_iterate_async, waiting for
-     * batch_core_complete (rows planned in row_*, order/count). */
-    int pending, pending_order;
+    /* Finished, for the engine: a lock-free LIFO the boundary pushes to,
+     * and the FIFO batch_core_take_done serves from (engine only). */
+    atomic_uintptr_t done;
+    BatchCoreJob *done_head;
+    atomic_int n_active;
+    atomic_int n_waiting;                  /* added, not started or finished yet */
+    /* The group whose step is in flight on each part (begun, not yet
+     * collected), or -1: one step per part at a time. */
+    atomic_int holder[API_MAX_PARTS_CORE];
     unsigned long long seq;
 };
 
@@ -81,9 +110,9 @@ static int job_piece(const char *piece, void *userdata) {
 }
 
 static void push_done(BatchCore *bc, BatchCoreJob *j) {
-    j->next = NULL;
-    if (bc->done_tail) bc->done_tail->next = j; else bc->done_head = j;
-    bc->done_tail = j;
+    uintptr_t head = atomic_load(&bc->done);
+    do j->next = (BatchCoreJob *)head;
+    while (!atomic_compare_exchange_weak(&bc->done, &head, (uintptr_t)j));
 }
 
 /* ── Slots and KV budget ──────────────────────────────────────────────── */
@@ -170,7 +199,7 @@ static int kv_make_room(BatchCore *bc, int idx, int match, const BatchCoreJob *j
         }
         /* Active jobs hold the rest: wait for one to finish, unless none is
          * running (then nothing would ever free it). */
-        return bc->n_active == 0;
+        return atomic_load(&bc->n_active) == 0;
     }
 }
 
@@ -182,10 +211,33 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
                       job->use_cache ? bc->pstore : NULL);
     sl->job = job;
     sl->admit_seq = ++bc->seq;
-    bc->n_active++;
+    /* The group with fewer jobs. A group plans its rows at its own
+     * boundary, so a job that joins a group mid-step waits for the next. */
+    int g = bc->n_groups > 1 && atomic_load(&bc->grp[1].n_jobs) < atomic_load(&bc->grp[0].n_jobs) ? 1 : 0;
+    atomic_fetch_add(&bc->grp[g].n_jobs, 1);
+    atomic_store(&job->group, g);
+    atomic_fetch_add(&bc->n_active, 1);
+    atomic_fetch_sub(&bc->n_waiting, 1);
+}
+
+/* Moves jobs batch_core_add pushed since the last call to pend_*, oldest
+ * first. */
+static void take_inbox(BatchCore *bc) {
+    BatchCoreJob *lifo = (BatchCoreJob *)atomic_exchange(&bc->inbox, (uintptr_t)0), *fifo = NULL;
+    while (lifo) {
+        BatchCoreJob *nx = lifo->next;
+        lifo->next = fifo;
+        fifo = lifo;
+        lifo = nx;
+    }
+    if (!fifo) return;
+    if (bc->pend_tail) bc->pend_tail->next = fifo; else bc->pend_head = fifo;
+    while (fifo->next) fifo = fifo->next;
+    bc->pend_tail = fifo;
 }
 
 static void admit(BatchCore *bc) {
+    take_inbox(bc);
     for (;;) {
         int free_slots = 0;
         for (int i = 0; i < bc->opt.n_slots; i++) if (!bc->slots[i].job) free_slots++;
@@ -198,6 +250,7 @@ static void admit(BatchCore *bc) {
             j->next = NULL;
             if (atomic_load(j->abort)) {          /* gone before it started */
                 if (j->gp && j->gp->stats) j->gp->stats->finish_reason = GEN_FINISH_CANCELLED;
+                atomic_fetch_sub(&bc->n_waiting, 1);
                 push_done(bc, j);
                 continue;
             }
@@ -205,6 +258,7 @@ static void admit(BatchCore *bc) {
             if (gen_session_prepare(&j->g, bc->cfg, bc->w, bc->mc, bc->tok, bc->tp,
                                     j->prompt, j->gp, job_piece, j) != 0) {
                 gen_session_end(&j->g);
+                atomic_fetch_sub(&bc->n_waiting, 1);
                 push_done(bc, j);
                 continue;
             }
@@ -219,17 +273,16 @@ static void admit(BatchCore *bc) {
     }
 }
 
-/* One batched forward pass over every active job. */
 /* Hands each row's logits to its session (or ends the session on err).
  * single: one row's logits; else rows: the packed wanted rows (bc->logits,
  * or the GPU's readback buffer in place). */
-static void consume(BatchCore *bc, int n_order, TernaryError err, float *single, float *rows) {
-    int *order = bc->order, *count = bc->count;
+static void consume(BatchCore *bc, Group *gr, TernaryError err, float *single, float *rows) {
+    int *order = gr->order, *count = gr->count;
     int r = 0, out = 0;
-    for (int o = 0; o < n_order; o++) {
+    for (int o = 0; o < gr->n_order; o++) {
         GenSession *g = &bc->slots[order[o]].job->g;
         for (int k = 0; k < count[order[o]]; k++, r++) {
-            float *lg = !bc->row_want[r] ? NULL
+            float *lg = !gr->row_want[r] ? NULL
                       : single ? single : rows + (size_t)(out++) * bc->cfg->vocab_size;
             if (err != TN_OK) { g->finish = GEN_FINISH_ERROR; g->done = 1; }
             else if (!g->done) gen_session_consume(g, lg);
@@ -237,10 +290,12 @@ static void consume(BatchCore *bc, int n_order, TernaryError err, float *single,
     }
 }
 
-/* Plans the step's rows. Returns the number of slots in order[] (0: no rows). */
-static int plan(BatchCore *bc) {
+/* Plans group gi's rows. Returns the number of slots in its order[] (0: no
+ * rows). */
+static int plan(BatchCore *bc, int gi) {
+    Group *gr = &bc->grp[gi];
     int n_slots = bc->opt.n_slots, cap = bc->opt.max_batch_rows;
-    int *order = bc->order, *count = bc->count;
+    int *order = gr->order, *count = gr->count;
     int n_order = 0, rows = 0;
     memset(count, 0, (size_t)n_slots * sizeof(int));
 
@@ -251,26 +306,27 @@ static int plan(BatchCore *bc) {
             int pick = -1;
             for (int i = 0; i < n_slots; i++) {
                 Slot *sl = &bc->slots[i];
-                if (!sl->job || count[i] || sl->job->g.done) continue;
+                if (!sl->job || atomic_load(&sl->job->group) != gi || count[i] || sl->job->g.done) continue;
                 if (gen_session_needs_logits(&sl->job->g) != (pass == 0)) continue;
                 if (pick < 0 || sl->admit_seq < bc->slots[pick].admit_seq) pick = i;
             }
             if (pick < 0 || rows >= cap) break;
             const GenSession *g = &bc->slots[pick].job->g;
-            int n = gen_session_input_rows(g, bc->row_tok + rows, bc->row_pos + rows, cap - rows);
+            int n = gen_session_input_rows(g, gr->row_tok + rows, gr->row_pos + rows, cap - rows);
             if (n <= 0) { count[pick] = -1; continue; }
             for (int k = 0; k < n; k++) {
-                bc->row_state[rows + k] = bc->slots[pick].s;
-                bc->row_slot[rows + k] = pick;
-                bc->row_want[rows + k] = (g->step + k >= g->n_prompt - 1);
+                gr->row_state[rows + k] = bc->slots[pick].s;
+                gr->row_slot[rows + k] = pick;
+                gr->row_want[rows + k] = (g->step + k >= g->n_prompt - 1);
             }
             count[pick] = n;
             order[n_order++] = pick;
             rows += n;
         }
     }
-    bc->last_rows = rows;
-    return rows ? n_order : 0;
+    gr->rows = rows;
+    gr->n_order = rows ? n_order : 0;
+    return gr->n_order;
 }
 
 /* Waits for a part's fence fd and closes it. */
@@ -282,75 +338,99 @@ static void wait_fence(int fd) {
     close(fd);
 }
 
-/* Runs the planned rows through the parts (backend/backend.h
- * dv_parts_begin): the last part's fence in *fence_fd. */
-static int parts_begin(BatchCore *bc, int *fence_fd) {
-    DvStep s = { bc->last_rows, bc->row_tok, NULL, bc->row_pos, bc->row_slot, bc->row_want };
-    return dv_parts_begin(bc->opt.ops, bc->opt.part, bc->opt.n_parts, &s, fence_fd);
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-/* Device parts: plans and begins the step. Returns 1 with the step in
- * flight (its completion in *fence_fd), 0 when there were no rows, -1 when
- * a part failed (the rows' sessions were ended with an error). */
-static int step_submit(BatchCore *bc, int *fence_fd) {
-    *fence_fd = -1;
-    int n_order = plan(bc);
-    if (n_order == 0) return 0;
-    if (parts_begin(bc, fence_fd) != 0) {
-        fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(TN_ERR_UNSUPPORTED));
-        consume(bc, n_order, TN_ERR_UNSUPPORTED, NULL, bc->logits);
-        return -1;
-    }
-    bc->pending = 1;
-    bc->pending_order = n_order;
-    return 1;
+static int part_device(const BatchCore *bc, int p) {
+    return bc->opt.device ? bc->opt.device[p] : 0;
 }
 
-/* The sessions sample straight from the last part's output (a GPU's
- * readback buffer, host-cached memory): copying 8 rows of a 49k vocabulary
- * out first cost ~140 us a step on floki's laptop, more than the sampling.
- * The buffer is not touched again until the next step's begin, after every
- * row is consumed. */
-static void step_finish(BatchCore *bc) {
-    int last = bc->opt.n_parts - 1;
-    float *rows = bc->opt.ops[last]->end(bc->opt.part[last]);
-    int n_order = bc->pending_order, any_want = 0;
-    bc->pending = 0;
-    bc->pending_order = 0;
-    for (int r = 0; r < bc->last_rows; r++) any_want |= bc->row_want[r];
-    TernaryError err = any_want && !rows ? TN_ERR_UNSUPPORTED : TN_OK;
-    if (err != TN_OK) fprintf(stderr, "[parallel] the device step failed\n");
-    consume(bc, n_order, err, NULL, rows);
-}
-
-static void step(BatchCore *bc) {
-    int rows, n_order;
-    if (bc->opt.n_parts) {
-        int fd;
-        if (step_submit(bc, &fd) == 1) {
-            if (fd >= 0) wait_fence(fd);   /* synchronous caller: wait here */
-            step_finish(bc);
-        }
-        return;
-    }
-    n_order = plan(bc);
-    rows = bc->last_rows;
-    if (n_order == 0) return;
-
-    /* One row (a lone job decoding): the single-sequence forward is ~5%
-     * faster than a one-row batch and is exactly what generate_ex runs. */
+/* The CPU forward pass over every active job (no parts): one row (a lone
+ * job decoding) runs the single-sequence forward, ~5% faster than a
+ * one-row batch and exactly what generate_ex runs. */
+static void step_cpu(BatchCore *bc) {
+    Group *gr = &bc->grp[0];
+    if (plan(bc, 0) == 0) return;
+    double t0 = now_s();
     TernaryError err = TN_OK;
     float *single = NULL;
-    if (rows == 1)
-        single = transformer_forward(bc->row_tok[0], bc->row_pos[0], bc->cfg, bc->w,
-                                     bc->row_state[0], bc->mc, bc->tp);
+    if (gr->rows == 1)
+        single = transformer_forward(gr->row_tok[0], gr->row_pos[0], bc->cfg, bc->w,
+                                     gr->row_state[0], bc->mc, bc->tp);
     else
-        err = transformer_forward_multi_ex(bc->row_tok, bc->row_pos, bc->row_state, rows,
-                                           bc->row_want, bc->cfg, bc->w, &bc->sb, bc->mc,
+        err = transformer_forward_multi_ex(gr->row_tok, gr->row_pos, gr->row_state, gr->rows,
+                                           gr->row_want, bc->cfg, bc->w, &bc->sb, bc->mc,
                                            bc->tp, bc->logits);
     if (err != TN_OK)
         fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(err));
-    consume(bc, n_order, err, single, bc->logits);
+    consume(bc, gr, err, single, bc->logits);
+    gr->steps++;
+    gr->last_rows = gr->rows;
+    gr->last_secs = now_s() - t0;
+}
+
+/* A part failed for group gi: the step stops, and the group's boundary
+ * (on the last part's device, where sessions are touched) ends its rows. */
+static void stage_failed(BatchCore *bc, int gi) {
+    Group *gr = &bc->grp[gi];
+    fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(TN_ERR_UNSUPPORTED));
+    gr->failed = 1;
+    gr->stage = bc->opt.n_parts;
+}
+
+
+
+/* Collects the output of the part group gi began last (its fence
+ * signalled): the hidden states, copied into the group's own buffer (the
+ * part's output is only valid until its next begin, which may be the other
+ * group's), or, after the last part, the logits, sampled in place. */
+static void stage_collect(BatchCore *bc, int gi) {
+    Group *gr = &bc->grp[gi];
+    int p = gr->stage - 1, last = p == bc->opt.n_parts - 1;
+    gr->in_flight = 0;
+    float *out = bc->opt.ops[p]->end(bc->opt.part[p]);
+    if (!last && out) memcpy(gr->x, out, (size_t)gr->rows * (size_t)bc->cfg->dim * sizeof(float));
+    atomic_store(&bc->holder[p], -1);   /* the part's output is consumed or copied */
+    if (last) {
+        int any_want = 0;
+        for (int r = 0; r < gr->rows; r++) any_want |= gr->row_want[r];
+        TernaryError err = any_want && !out ? TN_ERR_UNSUPPORTED : TN_OK;
+        if (err != TN_OK) fprintf(stderr, "[parallel] the device step failed\n");
+        consume(bc, gr, err, NULL, out);
+        gr->steps++;
+        gr->last_rows = gr->rows;
+        gr->last_secs = now_s() - gr->t_plan;
+        return;
+    }
+    if (!out) stage_failed(bc, gi);
+}
+
+/* Begins part gr->stage for group gi. Returns 1 with the part's fence in
+ * *fd (or -1 when the step already finished: collect at once), 0 when the
+ * part failed (the rows' sessions were ended). */
+static int stage_begin(BatchCore *bc, int gi, int *fd) {
+    Group *gr = &bc->grp[gi];
+    int p = gr->stage;
+    DvStep st = { gr->rows, p == 0 ? gr->row_tok : NULL, p == 0 ? NULL : gr->x, gr->row_pos,
+                  gr->row_slot, p == bc->opt.n_parts - 1 ? gr->row_want : NULL };
+    *fd = -1;
+    if (bc->opt.ops[p]->begin(bc->opt.part[p], &st, fd) != 0) {
+        stage_failed(bc, gi);
+        return 0;
+    }
+    atomic_store(&bc->holder[p], gi);
+    gr->stage = p + 1;
+    gr->in_flight = 1;
+    return 1;
+}
+
+/* 1 when part p has another group's step in flight. */
+static int part_held(const BatchCore *bc, int p, int gi) {
+    int h = atomic_load(&bc->holder[p]);
+    return h >= 0 && h != gi;
 }
 
 static void finish_done(BatchCore *bc) {
@@ -360,81 +440,180 @@ static void finish_done(BatchCore *bc) {
         BatchCoreJob *j = sl->job;
         gen_session_end(&j->g);               /* flush, snapshot, stats */
         sl->job = NULL;
-        bc->n_active--;
+        int g = atomic_load(&j->group);
+        if (g >= 0) atomic_fetch_sub(&bc->grp[g].n_jobs, 1);
+        atomic_fetch_sub(&bc->n_active, 1);
         push_done(bc, j);
     }
 }
 
-int batch_core_last_rows(const BatchCore *bc) { return bc ? bc->last_rows : 0; }
+int batch_core_last_rows(const BatchCore *bc, int g) { return bc ? bc->grp[g].last_rows : 0; }
 
-/* Everything an iteration does before the step. Returns 1 if it should step. */
-static int iterate_begin(BatchCore *bc) {
-    bc->last_rows = 0;
+unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
+    *last_secs = bc ? bc->grp[g].last_secs : 0;
+    return bc ? bc->grp[g].steps : 0;
+}
+
+/* The iteration boundary (the last part's device, or the CPU without
+ * parts): ends cancelled jobs, finishes done ones, admits waiting ones.
+ * Returns 1 when group gi has active jobs to step. With two groups, a job
+ * that finished in the other group is finished at that group's boundary:
+ * its slot's session may still be mid-step. */
+static int boundary(BatchCore *bc, int gi) {
+    if (bc->grp[gi].failed) {
+        consume(bc, &bc->grp[gi], TN_ERR_UNSUPPORTED, NULL, NULL);
+        bc->grp[gi].failed = 0;
+    }
     /* A job whose client stopped listening ends now, even mid-prompt. */
     for (int i = 0; i < bc->opt.n_slots; i++) {
         BatchCoreJob *j = bc->slots[i].job;
-        if (j && atomic_load(j->abort) && !j->g.done) { j->g.finish = GEN_FINISH_CANCELLED; j->g.done = 1; }
+        if (j && atomic_load(&j->group) == gi && atomic_load(j->abort) && !j->g.done) {
+            j->g.finish = GEN_FINISH_CANCELLED;
+            j->g.done = 1;
+        }
     }
     if (bc->staged && atomic_load(bc->staged->abort)) {   /* prepared but never started */
         BatchCoreJob *j = bc->staged;
         bc->staged = NULL;
         gen_session_end(&j->g);
         if (j->gp && j->gp->stats) j->gp->stats->finish_reason = GEN_FINISH_CANCELLED;
+        atomic_fetch_sub(&bc->n_waiting, 1);
+        push_done(bc, j);
+    }
+    for (int i = 0; i < bc->opt.n_slots; i++) {
+        Slot *sl = &bc->slots[i];
+        if (!sl->job || !sl->job->g.done || atomic_load(&sl->job->group) != gi) continue;
+        BatchCoreJob *j = sl->job;
+        gen_session_end(&j->g);               /* flush, snapshot, stats */
+        sl->job = NULL;
+        atomic_fetch_sub(&bc->grp[gi].n_jobs, 1);
+        atomic_fetch_sub(&bc->n_active, 1);
         push_done(bc, j);
     }
     admit(bc);
-    int any_done = 0;
-    for (int i = 0; i < bc->opt.n_slots; i++)
-        if (bc->slots[i].job && bc->slots[i].job->g.done) any_done = 1;
-    return bc->n_active > 0 && !any_done;
+    return atomic_load(&bc->grp[gi].n_jobs) > 0;
 }
 
 void batch_core_iterate(BatchCore *bc) {
-    if (iterate_begin(bc)) step(bc);
-    finish_done(bc);
-}
-
-int batch_core_iterate_async(BatchCore *bc, int *fence_fd) {
-    *fence_fd = -1;
-    if (!bc->opt.n_parts) { batch_core_iterate(bc); return 0; }
-    if (iterate_begin(bc) && step_submit(bc, fence_fd) == 1) {
-        if (*fence_fd >= 0) return 1;   /* in flight: batch_core_complete after the fd signals */
-        step_finish(bc);                /* already complete */
+    if (!bc->opt.n_parts) {
+        if (boundary(bc, 0)) step_cpu(bc);
+        finish_done(bc);
+        return;
     }
-    finish_done(bc);
-    return 0;
+    /* Each group to its next boundary: stages run on this thread, whatever
+     * their device; a group stops once it reached a boundary after
+     * crossing one (one step each). */
+    for (int g = 0; g < bc->n_groups; g++) {
+        int crossed = 0;
+        for (;;) {
+            const Group *gr = &bc->grp[g];
+            int at_boundary = gr->stage == bc->opt.n_parts && !gr->in_flight, collect, fd;
+            if (at_boundary && crossed) break;
+            int d = batch_core_next(bc, g, &collect);
+            if (d < 0) break;
+            crossed |= at_boundary;
+            (void)batch_core_run(bc, g, d, 0, &fd);
+        }
+    }
 }
 
-void batch_core_complete(BatchCore *bc) {
-    if (!bc->pending) return;
-    step_finish(bc);
-    finish_done(bc);
+int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
+    Group *gr = &bc->grp[gi];
+    int n = bc->opt.n_parts, last_dev = part_device(bc, n - 1);
+    *fence_fd = -1;
+    if (!n) {   /* no parts: one CPU iteration */
+        if (boundary(bc, 0)) step_cpu(bc);
+        finish_done(bc);
+        return 0;
+    }
+    /* A run that collects a fenced stage may go on to plan and begin the
+     * next step (one device hand-off per step); any other run ends with
+     * the first step it completes. */
+    int resumed = gr->in_flight && may_fence;
+    for (;;) {
+        /* Step 1: the stage in flight (its fence signalled) is collected. */
+        int completed = 0;
+        if (gr->in_flight) {
+            stage_collect(bc, gi);
+            completed = gr->stage == n;
+        }
+        /* Step 2: at the end of a step (or with none planned), the
+         * boundary: the last part's device only, so the slot table and
+         * sampling stay on one thread. Then plan the next step. */
+        if (gr->stage == n) {
+            if (d != last_dev) return 0;
+            int more = boundary(bc, gi);
+            if (completed && !resumed) return 0;
+            resumed = 0;
+            if (!more || plan(bc, gi) == 0) return 0;
+            gr->stage = 0;
+            gr->t_plan = now_s();
+        }
+        /* Step 3: begin the next stage if it is this device's and its part
+         * is free. */
+        if (part_device(bc, gr->stage) != d || part_held(bc, gr->stage, gi)) return 0;
+        int fd;
+        if (!stage_begin(bc, gi, &fd)) continue;   /* failed: the boundary ends the rows */
+        if (fd < 0) continue;                      /* finished on this thread: collect now */
+        if (may_fence) { *fence_fd = fd; return 1; }
+        wait_fence(fd);
+    }
 }
 
-int batch_core_pending(const BatchCore *bc) { return bc && bc->pending; }
+int batch_core_next(const BatchCore *bc, int gi, int *collect) {
+    const Group *gr = &bc->grp[gi];
+    int n = bc->opt.n_parts;
+    *collect = 0;
+    if (!n) return gi == 0 && batch_core_busy(bc) ? 0 : -1;
+    if (gr->in_flight) {
+        *collect = 1;
+        return part_device(bc, gr->stage - 1);
+    }
+    if (gr->stage < n) return part_held(bc, gr->stage, gi) ? -1 : part_device(bc, gr->stage);
+    /* At the boundary: work if the group has jobs, or if jobs wait to start
+     * (group 0 admits them; the boundary gives each to a group). */
+    int admit = gi == 0 && atomic_load(&bc->n_waiting) > 0 &&
+                atomic_load(&bc->n_active) < bc->opt.n_slots;
+    if (atomic_load(&gr->n_jobs) > 0 || gr->failed || admit) return part_device(bc, n - 1);
+    return -1;
+}
+
+int batch_core_groups(const BatchCore *bc) { return bc ? bc->n_groups : 0; }
 
 int batch_core_gpu(const BatchCore *bc) { return bc && bc->opt.n_parts > 0; }
 
 void batch_core_add(BatchCore *bc, BatchCoreJob *job) {
-    job->next = NULL;
     job->prepared = 0;
+    atomic_store(&job->group, -1);
     if (job->gp && job->gp->stats) {
         memset(job->gp->stats, 0, sizeof(*job->gp->stats));
         job->gp->stats->finish_reason = GEN_FINISH_CANCELLED;  /* until the session reports */
     }
-    if (bc->pend_tail) bc->pend_tail->next = job; else bc->pend_head = job;
-    bc->pend_tail = job;
+    atomic_fetch_add(&bc->n_waiting, 1);
+    uintptr_t head = atomic_load(&bc->inbox);
+    do job->next = (BatchCoreJob *)head;
+    while (!atomic_compare_exchange_weak(&bc->inbox, &head, (uintptr_t)job));
 }
 
 int batch_core_busy(const BatchCore *bc) {
-    return bc && (bc->pend_head || bc->staged || bc->n_active > 0);
+    return bc && (atomic_load(&bc->n_waiting) > 0 || atomic_load(&bc->n_active) > 0);
 }
 
 BatchCoreJob *batch_core_take_done(BatchCore *bc) {
-    BatchCoreJob *j = bc ? bc->done_head : NULL;
+    if (!bc) return NULL;
+    if (!bc->done_head) {   /* refill in finish order from the stack */
+        BatchCoreJob *lifo = (BatchCoreJob *)atomic_exchange(&bc->done, (uintptr_t)0), *fifo = NULL;
+        while (lifo) {
+            BatchCoreJob *nx = lifo->next;
+            lifo->next = fifo;
+            fifo = lifo;
+            lifo = nx;
+        }
+        bc->done_head = fifo;
+    }
+    BatchCoreJob *j = bc->done_head;
     if (!j) return NULL;
     bc->done_head = j->next;
-    if (!bc->done_head) bc->done_tail = NULL;
     j->next = NULL;
     return j;
 }
@@ -463,16 +642,23 @@ void batch_core_reset(BatchCore *bc) {
         prefix_cache_reset(sl->pc);
         sl->s->current_pos = 0;
     }
+    atomic_store(&bc->inbox, (uintptr_t)0);
+    atomic_store(&bc->done, (uintptr_t)0);
     bc->pend_head = bc->pend_tail = NULL;
-    bc->done_head = bc->done_tail = NULL;
-    bc->n_active = 0;
-    /* A step whose fence the caller saw signal but never completed: its
-     * rows belonged to the sessions just ended. The GPU is done with it
+    bc->done_head = NULL;
+    atomic_store(&bc->n_active, 0);
+    atomic_store(&bc->n_waiting, 0);
+    /* A stage whose fence the caller saw signal but never collected: its
+     * rows belonged to the sessions just ended. The device is done with it
      * (the caller waited), so only the bookkeeping goes. */
-    if (bc->pending && bc->opt.n_parts)
-        (void)bc->opt.ops[bc->opt.n_parts - 1]->end(bc->opt.part[bc->opt.n_parts - 1]);
-    bc->pending = 0;
-    bc->pending_order = 0;
+    for (int g = 0; g < bc->n_groups; g++) {
+        Group *gr = &bc->grp[g];
+        if (gr->in_flight) (void)bc->opt.ops[gr->stage - 1]->end(bc->opt.part[gr->stage - 1]);
+        gr->in_flight = 0;
+        gr->stage = bc->opt.n_parts;
+        atomic_store(&gr->n_jobs, 0);
+        gr->n_order = gr->rows = 0;
+    }
 }
 
 /* ── Lifetime ─────────────────────────────────────────────────────────── */
@@ -488,9 +674,30 @@ static void free_all(BatchCore *bc) {
         free(bc->slots);
     }
     spec_batch_scratch_free(&bc->sb);
-    free(bc->row_tok); free(bc->row_pos); free(bc->row_state); free(bc->row_slot); free(bc->row_want);
-    free(bc->order); free(bc->count); free(bc->logits);
+    for (int g = 0; g < 2; g++) {
+        Group *gr = &bc->grp[g];
+        free(gr->row_tok); free(gr->row_pos); free(gr->row_state); free(gr->row_slot);
+        free(gr->row_want); free(gr->order); free(gr->count); free(gr->x);
+    }
+    free(bc->logits);
     free(bc);
+}
+
+/* Group gi's row arrays (rows per step, n slots) and hidden-state buffer. */
+static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
+    Group *gr = &bc->grp[gi];
+    gr->row_tok = (int *)malloc((size_t)rows * sizeof(int));
+    gr->row_pos = (int *)malloc((size_t)rows * sizeof(int));
+    gr->row_state = (RunState **)malloc((size_t)rows * sizeof(RunState *));
+    gr->row_slot = (int *)malloc((size_t)rows * sizeof(int));
+    gr->row_want = (unsigned char *)malloc((size_t)rows);
+    gr->order = (int *)malloc((size_t)n * sizeof(int));
+    gr->count = (int *)malloc((size_t)n * sizeof(int));
+    if (bc->opt.n_parts > 1)
+        gr->x = (float *)malloc((size_t)rows * (size_t)bc->cfg->dim * sizeof(float));
+    gr->stage = bc->opt.n_parts;
+    return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->row_want &&
+           gr->order && gr->count && (bc->opt.n_parts <= 1 || gr->x);
 }
 
 BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
@@ -499,26 +706,21 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
                              Tokenizer *tok, ThreadPool *tp, const BatchCoreOptions *opt) {
     if (!cfg || !w || !slot0 || !slot0_cache || !tok || !opt || opt->n_slots < 1 ||
         opt->max_batch_rows < opt->n_slots || !batch_core_supported(w, mc) ||
-        opt->n_parts < 0 || (opt->n_parts > 0 && (!opt->ops || !opt->part)))
+        opt->n_parts < 0 || opt->n_parts > API_MAX_PARTS_CORE || (opt->n_parts > 0 && (!opt->ops || !opt->part)) ||
+        opt->groups < 0 || opt->groups > 2 || (opt->groups == 2 && opt->n_parts < 2))
         return NULL;
     BatchCore *bc = (BatchCore *)calloc(1, sizeof(*bc));
     if (!bc) return NULL;
     bc->cfg = cfg; bc->w = w; bc->mc = mc; bc->tok = tok; bc->tp = tp; bc->pstore = pstore;
     bc->opt = *opt;
+    bc->n_groups = opt->groups == 2 ? 2 : 1;
     int n = opt->n_slots, rows = opt->max_batch_rows;
     bc->slots = (Slot *)calloc((size_t)n, sizeof(Slot));
-    bc->row_tok = (int *)malloc((size_t)rows * sizeof(int));
-    bc->row_pos = (int *)malloc((size_t)rows * sizeof(int));
-    bc->row_state = (RunState **)malloc((size_t)rows * sizeof(RunState *));
-    bc->row_slot = (int *)malloc((size_t)rows * sizeof(int));
-    bc->row_want = (unsigned char *)malloc((size_t)rows);
-    bc->order = (int *)malloc((size_t)n * sizeof(int));
-    bc->count = (int *)malloc((size_t)n * sizeof(int));
     bc->logits = (float *)malloc((size_t)n * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
-    int ok = bc->slots && bc->row_tok && bc->row_pos && bc->row_state && bc->row_slot && bc->row_want &&
-             bc->order && bc->count && bc->logits &&
-             spec_batch_scratch_alloc(&bc->sb, cfg, rows) == TN_OK;
+    int ok = bc->slots && bc->logits && spec_batch_scratch_alloc(&bc->sb, cfg, rows) == TN_OK;
+    for (int g = 0; ok && g < bc->n_groups; g++) ok = group_alloc(bc, g, rows, n);
+    for (int p = 0; p < API_MAX_PARTS_CORE; p++) atomic_store(&bc->holder[p], -1);
     if (ok && !slot0_cache->tokens) prefix_cache_init(slot0_cache, slot0->max_seq_len);
     for (int i = 0; ok && i < n; i++) {
         Slot *sl = &bc->slots[i];

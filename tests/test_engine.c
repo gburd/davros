@@ -10,12 +10,17 @@
  *   - with a model (DAVROS_TEST_MODEL or models/smollm2-q8_0.gguf, skipped
  *     when absent): batched requests give the same text as generate_ex, in
  *     greedy and seeded sampling, with a slot/KV budget smaller than the
- *     load, and a cancel stops only its own request.
+ *     load, and a cancel stops only its own request;
+ *   - the layer pipeline (ROADMAP 5.4): the model as two CPU parts, part 0
+ *     on device 0's thread and part 1 on device 1's, two groups: 8
+ *     concurrent greedy requests give the same text as with one group
+ *     (the parts one after the other), and both device threads ran steps.
  *
  * The engine and the "request" procs run on one xtc_app loop; exclusive jobs
  * use a fake runner (pieces on a timer) so the queue tests need no model.
  */
 #include "test_harness.h"
+#include "backend/cpu_backend.h"
 #include "engine/engine.h"
 #include "runtime/xtc_rt.h"
 #include "cli/model_load.h"
@@ -446,6 +451,58 @@ static void batched_tests(void) {
 
 static int g_phase_rc;
 
+/* ── Layer pipeline (needs a model) ─────────────────────────────────────── */
+
+#define N_PIPE 8
+#define PIPE_TOK 24
+static char g_pipe_text[2][N_PIPE][4096];
+static int g_pipe_run;              /* 0: one group, 1: the pipeline */
+
+static void pipe_request(void *arg) {
+    BatchReq *r = (BatchReq *)arg;
+    char id[16];
+    snprintf(id, sizeof(id), "p%d", r->i);
+    tj_init(&r->t, ENGINE_JOB_BATCHED, id, 0);
+    params(&r->t.job.gp, r->i, 0.0f);
+    r->t.job.gp.max_tokens = PIPE_TOK;
+    r->t.job.prompt = PROMPTS[r->i % N_REQ];
+    admit(&r->t);
+    while (!r->t.done) {
+        void *msg = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&msg, &sz, -1) != XTC_OK) break;
+        uint8_t kind = ((uint8_t *)msg)[0];
+        if (kind == ENGINE_PIECES) {
+            const char *p = (const char *)msg + 1, *end = (const char *)msg + sz;
+            while (p < end) { collect(p, &r->out); p += strlen(p) + 1; }
+        } else if (kind == ENGINE_DONE) r->t.done = 1;
+        else if (kind == ENGINE_REJECTED) r->t.done = 2;
+        xtc_free(msg);
+    }
+    atomic_store(&r->finished, 1);
+}
+
+static void pipeline_tests(void) {
+    static BatchReq req[N_PIPE];
+    for (int i = 0; i < N_PIPE; i++) {
+        memset(&req[i], 0, sizeof(req[i]));
+        req[i].i = i;
+        xtc_proc_spawn(xtc_app_loop(APP), pipe_request, &req[i], NULL, NULL);
+    }
+    for (int k = 0; k < 12000; k++) {
+        int all = 1;
+        for (int i = 0; i < N_PIPE; i++) if (!atomic_load(&req[i].finished)) all = 0;
+        if (all) break;
+        xtc_proc_sleep(10LL * 1000000LL);
+    }
+    int done = 1;
+    for (int i = 0; i < N_PIPE; i++) {
+        done &= req[i].t.done == 1 && req[i].out.pieces > 0;
+        snprintf(g_pipe_text[g_pipe_run][i], sizeof(g_pipe_text[0][0]), "%s", req[i].out.text);
+    }
+    TEST_ASSERT(done, g_pipe_run ? "pipeline: 8 concurrent requests finish" : "one group: 8 concurrent requests finish");
+}
+
 static void driver(void *arg) {
     (void)arg;
     for (int i = 0; i < 200 && xtc_pid_is_none(xtc_atomic_pid_load(&SH.pid)); i++)
@@ -454,8 +511,10 @@ static void driver(void *arg) {
         RUN_TEST(queue_tests);
         RUN_TEST(orphan_test);
         RUN_TEST(pressure_test);
-    } else {
+    } else if (g_phase_rc == 1) {
         RUN_TEST(batched_tests);
+    } else {
+        RUN_TEST(pipeline_tests);
     }
     xtc_app_stop(APP);
 }
@@ -470,11 +529,73 @@ static void run_app(void) {
     kids[1].policy = XTC_RESTART_TEMPORARY;
     TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
     TEST_ASSERT(xtc_app_start(APP, kids, 2) == XTC_OK, "start");
-    device_worker_set_loop(SH.device[0], xtc_app_loop(APP));
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
+        if (SH.device[d]) device_worker_set_loop(SH.device[d], xtc_app_loop(APP));
     xtc_app_run(APP);
-    device_worker_set_loop(SH.device[0], NULL);
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
+        if (SH.device[d]) device_worker_set_loop(SH.device[d], NULL);
     xtc_app_destroy(APP);
     APP = NULL;
+}
+
+/* The model as two CPU parts (layers [0, k) and [k, n)), each on its own
+ * device thread; run 0 with one group, run 1 with the pipeline's two. */
+static void pipeline_phase(PrefixCache *pc) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    const DvBackendOps *ops[2] = { cpu, cpu };
+    DvDevice *dev[2] = { NULL, NULL };
+    DvPart *part[2] = { NULL, NULL };
+    int device[2] = { 0, 1 }, n = M.config.n_layers, k = n / 2;
+    char err[256] = "";
+    /* A pool takes one dispatching thread at a time: part 1, on the other
+     * device thread, gets its own. */
+    ThreadPool *tp1 = threadpool_create(2);
+    for (int i = 0; i < 2; i++) {
+        DvPartSpec spec = { i == 0 ? 0 : k, i == 0 ? k : n, N_PIPE, 256, N_PIPE * 8 };
+        cpu_backend_set_pool(i == 0 ? TP : tp1);
+        dev[i] = cpu->open(0, err, sizeof(err));
+        part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
+    }
+    TEST_ASSERT(part[0] && part[1], "the model as two CPU parts");
+    for (g_pipe_run = 0; part[0] && part[1] && g_pipe_run < 2; g_pipe_run++) {
+        prefix_cache_init(pc, M.state->max_seq_len);
+        BatchCoreOptions o = { N_PIPE, N_PIPE * 8, 0, ops, part, 2, device, g_pipe_run ? 2 : 1 };
+        memset(&SH, 0, sizeof(SH));
+        SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
+        SH.slot0 = M.state; SH.slot0_cache = pc;
+        SH.core = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
+        SH.capacity = N_PIPE;
+        SH.max_waiting = 16;
+        SH.queue_timeout_s = 120;
+        SH.run_exclusive = fake_exclusive;
+        SH.device[0] = device_worker_start("cpu0");
+        SH.device[1] = device_worker_start("gpu0");
+        TEST_ASSERT(SH.core != NULL, g_pipe_run ? "batch core with two groups" : "batch core with one group");
+        if (SH.core) { g_phase_rc = 2; run_app(); }
+        if (g_pipe_run == 1) {
+            int64_t ns[2], jobs[2];
+            for (int d = 0; d < 2; d++) device_worker_busy(SH.device[d], &ns[d], &jobs[d]);
+            TEST_ASSERT(jobs[0] > 0 && jobs[1] > 0, "pipeline: both device threads ran steps");
+        }
+        for (int d = 0; d < 2; d++) device_worker_stop_join(SH.device[d]);
+        engine_shared_fini(&SH);
+        batch_core_destroy(SH.core);
+        prefix_cache_free(pc);
+    }
+    int same_text = 1;
+    for (int i = 0; i < N_PIPE; i++)
+        if (strcmp(g_pipe_text[0][i], g_pipe_text[1][i]) != 0) {
+            printf("  request %d differs\n    one group: %s\n    pipeline:  %s\n", i, g_pipe_text[0][i],
+                   g_pipe_text[1][i]);
+            same_text = 0;
+        }
+    TEST_ASSERT(same_text, "pipeline: greedy text == one group's, every request");
+    for (int i = 1; i >= 0; i--) {
+        if (part[i]) cpu->part_free(part[i]);
+        if (dev[i]) cpu->close(dev[i]);
+    }
+    cpu_backend_set_pool(NULL);
+    threadpool_destroy(tp1);
 }
 
 int main(void) {
@@ -513,7 +634,7 @@ int main(void) {
             prefix_cache_init(&pc, M.state->max_seq_len);
             /* Two slots for four requests, small rows and a budget that
              * fits about one request: requests wait, idle slots give KV back. */
-            BatchCoreOptions o = { 2, 8, 64, NULL, NULL, 0 };
+            BatchCoreOptions o = { 2, 8, 64, NULL, NULL, 0, NULL, 1 };
             memset(&SH, 0, sizeof(SH));
             SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
             SH.slot0 = M.state; SH.slot0_cache = &pc;
@@ -529,6 +650,7 @@ int main(void) {
             engine_shared_fini(&SH);
             batch_core_destroy(SH.core);
             prefix_cache_free(&pc);
+            pipeline_phase(&pc);
         }
         if (T.vocab_size) tokenizer_free(&T);
         loaded_model_free(&M);

@@ -110,6 +110,7 @@ typedef struct {
     const DvBackendOps *part_ops[API_MAX_PARTS];
     DvDevice        *part_dev[API_MAX_PARTS];
     DvPart          *parts[API_MAX_PARTS];
+    int              part_device[API_MAX_PARTS];   /* engine device (0 cpu0, 1 gpu0) per part */
     int              n_parts;
     const DvBackendOps *gpu_ops;
     DvDevice        *gpu_dev;

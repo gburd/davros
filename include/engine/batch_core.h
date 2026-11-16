@@ -6,17 +6,30 @@
  * stage 2b), without threads (2026-11-09, libxtc migration P2).
  *
  * N slots, each a RunState (own KV cache) plus its own prefix cache. Each
- * batch_core_iterate() admits waiting jobs that fit (prompt preparation,
- * slot pick by longest cached prefix, KV budget with idle-slot eviction),
- * runs one transformer_forward_multi_ex() pass over every active job (decode
- * rows first, then prompt chunks), and moves finished jobs to the done list.
- * Jobs run the same GenSession code as generate_ex(), so text is identical to
+ * iteration admits waiting jobs that fit (prompt preparation, slot pick by
+ * longest cached prefix, KV budget with idle-slot eviction), runs one
+ * forward pass over every active job of a group (decode rows first, then
+ * prompt chunks), and moves finished jobs to the done list. Jobs run the
+ * same GenSession code as generate_ex(), so text is identical to
  * sequential serving.
  *
- * Threading: the engine proc owns the core but never touches it while the
- * device worker runs an iteration; iterate runs only on the device thread.
- * Between iterations (device idle, ordered by the hand-off) the engine adds
- * jobs, reads pieces and done jobs, and may reset caches.
+ * Groups and devices (2026-11-16, ROADMAP 5.4). With device parts, the
+ * active jobs form one group, or two (opt.groups 2, the layer pipeline):
+ * each group has its own rows and hidden states, so while the GPU runs
+ * group 0's last layers the CPU runs group 1's first ones. A job joins the
+ * group with fewer jobs when it starts and stays there. Each part belongs
+ * to a device (opt.device[]); batch_core_run(g, d) runs group g's stages
+ * on device d's thread, and batch_core_next tells the engine which device
+ * group g needs next.
+ *
+ * Threading: the engine proc owns the core; device threads run
+ * batch_core_run, at most one per group and one per device at a time (the
+ * engine's hand-off orders them). The slot table, admission and sampling
+ * belong to the group's iteration boundary, which runs on the last part's
+ * device only, so with two groups they still run on one thread. The engine
+ * adds jobs (batch_core_add, a lock-free stack) and takes finished ones
+ * (batch_core_take_done) at any time; it reads a job's pieces and resets
+ * caches only while no device job runs.
  */
 
 #include "backend/backend.h"
@@ -39,6 +52,11 @@ typedef struct {
     const DvBackendOps *const *ops;
     DvPart *const *part;
     int       n_parts;
+    /* The engine device (0 cpu0, 1 gpu0) each part runs on (NULL: all on
+     * device 0), and the groups: 1, or 2 for the layer pipeline (parts on
+     * two devices). */
+    const int *device;
+    int       groups;
 } BatchCoreOptions;
 
 typedef struct BatchCoreJob {
@@ -56,6 +74,7 @@ typedef struct BatchCoreJob {
     /* Core-private. */
     GenSession g;
     int        prepared;
+    atomic_int group;            /* the group it runs in, -1 until it starts */
     struct BatchCoreJob *next;
 } BatchCoreJob;
 
@@ -74,28 +93,33 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
                              Tokenizer *tok, ThreadPool *tp, const BatchCoreOptions *opt);
 void batch_core_destroy(BatchCore *bc);
 
-/* Queues a job (FIFO). Engine side, device idle. */
+/* Queues a job (FIFO). Engine side, any time. */
 void batch_core_add(BatchCore *bc, BatchCoreJob *job);
 
-/* One iteration (device thread). */
+/* One iteration over every group, on the calling thread (device parts'
+ * fences waited for here). Tests and the all-CPU path. */
 void batch_core_iterate(BatchCore *bc);
 
-/* The same iteration, stopping after the last part's step is begun
- * (2026-11-12). Returns 1 with the step in flight: *fence_fd is a pollable
- * fd (a GPU's sync_file) that becomes readable when the device is done,
- * owned by the caller, and the caller then calls batch_core_complete
- * (device thread) before anything else touches the core. Returns 0 when
- * the iteration completed (no parts, no step, or the step already
- * finished); *fence_fd is -1. */
-int  batch_core_iterate_async(BatchCore *bc, int *fence_fd);
-void batch_core_complete(BatchCore *bc);
-int  batch_core_pending(const BatchCore *bc);   /* a step awaits batch_core_complete */
+/* Device thread d, for group g: runs g's stages while they are on device d.
+ * A stage whose part returned a fence is left in flight: returns 1 with
+ * *fence_fd a pollable fd, owned by the caller, and g's next run on d (once
+ * the fd is readable) collects it first. Returns 0 when g's work on d is
+ * done for now (batch_core_next says what comes next); *fence_fd is -1.
+ * may_fence 0: wait for the fence on this thread instead. */
+int  batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd);
+
+/* The device group g needs next, or -1 when it has nothing to run (no
+ * active jobs in it and nothing waiting to start). *collect is 1 when that
+ * device must collect g's step in flight (the fence signalled) before it
+ * begins anything else. Engine side, no job running for g. */
+int  batch_core_next(const BatchCore *bc, int g, int *collect);
+int  batch_core_groups(const BatchCore *bc);
 int  batch_core_gpu(const BatchCore *bc);       /* the core steps on device parts */
 
 /* 1 while any job is queued, staged or running. */
 int batch_core_busy(const BatchCore *bc);
 
-/* Next finished job (its stats are filled), or NULL. Engine side. */
+/* Next finished job (its stats are filled), or NULL. Engine side, any time. */
 BatchCoreJob *batch_core_take_done(BatchCore *bc);
 
 /* Forget every slot's cached prefix. Only while the core is empty. */
@@ -107,9 +131,13 @@ void batch_core_reset_caches(BatchCore *bc);
  * caller owns those jobs and answers them. */
 void batch_core_reset(BatchCore *bc);
 
-/* Rows (tokens) the last batch_core_iterate ran through the forward pass;
- * 0 when it ran none. Engine side, device idle. */
-int batch_core_last_rows(const BatchCore *bc);
+/* Rows (tokens) group g's last step ran through the forward pass; 0 when it
+ * ran none. Engine side, no job running for g. */
+int batch_core_last_rows(const BatchCore *bc, int g);
+
+/* Steps group g completed (its last part collected), and the seconds from
+ * planning to collecting the last one. Engine side, no job running for g. */
+unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs);
 
 /* Positions held by all slots, and the budget. */
 long long batch_core_kv_committed(const BatchCore *bc);

@@ -117,6 +117,28 @@
   the prompt text after prefill; with logprobs it sends a record per prompt row from the row
   before's logits, which `gen_session_needs_logits` asks for, so such jobs run exclusive with
   the prefix cache off and `prefill_chunked` keeps every row's logits (32-row chunks).
+### 2026-11-16 — Two-group layer pipeline for a CPU + GPU split (ROADMAP 5.4 step 2)
+- `batch_core.c`: active jobs form `opt.groups` groups (2 for the pipeline); each `Group` has its
+  own row arrays, `x` hidden-state buffer (a part's output is copied there on collect: the next
+  begin, maybe the other group's, overwrites it), `stage` (the next part to begin) and
+  `in_flight`. `batch_core_run(bc, g, d, may_fence, &fd)` runs g's stages while they are on device
+  d (`opt.device[part]`); the boundary (cancel, finish, admit, plan) runs only on the last part's
+  device, so sessions and the slot table stay on one thread. `holder[part]`: one group's step per
+  part. `batch_core_next(g, &collect)` tells the engine where g goes next. Jobs enter through a
+  lock-free stack (`batch_core_add` any time) and leave through one (`batch_core_take_done`);
+  `job->group` is atomic. A job joins the group with fewer jobs.
+- `engine.c`: per-device job state `dev[d]` (kind, group, since, tag) and `grp_busy[g]`;
+  `kick_device` submits every idle device that a group needs (collects first); one GPU fence at a
+  time (`fence_group`, `fence_dev`, `fence_tag`); the hang watchdog takes the oldest device job or
+  fence. An exclusive job waits until no device runs. Pieces are flushed only for groups no
+  device job runs. Recovery adopts or waits out each device's stage.
+- `http_server.c start_parallel`: with parts on two devices and `--parallel` >= 2, CPU parts on
+  cpu0 and the GPU part on gpu0, groups 2 (`DAVROS_PIPELINE=0`: groups 1, every part on gpu0).
+- A ThreadPool takes one dispatching thread at a time (ASan stack-use-after-return in
+  `q8a_amx_task` when two device threads shared one): in the server only cpu0's CPU part uses it.
+- floki SmolLM2-1.7B Q8_0, 10 threads, tok/s c1 / c16: all GPU 139 / 1209; split 12+12 serial
+  37.5 / 80.5, pipeline 37.2 / 94.3 (cpu0 100% busy, GPU 17%): the 12/12 split is CPU-bound.
+
 ### 2026-11-16 — One device thread per device (ROADMAP 5.4 step 1)
 - `engine.h`: `EngineShared.device[ENGINE_MAX_DEVICES]` (and `device_ctx[]` for simulated
   devices): `device[0]` = cpu0 (exclusive jobs, a CPU batch core), `device[1]` = gpu0 when the

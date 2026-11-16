@@ -74,29 +74,39 @@ typedef struct EngineState {
     int           in_use;
     EngineJob    *exclusive;       /* granted exclusive job, NULL if none */
     EngineJob    *running_exclusive;
-    int           device_busy;
-    int64_t       device_since;    /* xtc_clock_mono at submit (hang watchdog) */
+    /* Each device's job (EngineShared.device): one at a time per device. */
+    struct {
+        int       busy;            /* submitted; its DONE not handled yet */
+        int       kind;            /* DJ_* */
+        int       group;           /* DJ_CORE: the batch core group it runs */
+        int64_t   since;           /* xtc_clock_mono at submit (hang watchdog) */
+        uint64_t  tag;             /* ENGINE_TAG(seq, device) */
+    } dev[ENGINE_MAX_DEVICES];
+    int           grp_busy[2];     /* a device job runs the batch core group */
+    unsigned      grp_steps[2];    /* the group's steps already observed (metrics) */
     int           hang_reported;
     unsigned      bug_flip[4];     /* decision_site alternation (simulation only) */
     int           grant_skipped;   /* a decision site deferred grant(): retry at once */
     EngineJob    *admitting;       /* taken from sh->inbox, not yet admitted (drain_inbox) */
     int           pressure;        /* ENGINE_MEM_PRESSURE seen: drop the prompt store when idle */
     int           submit_failed;   /* the device refused work (busy, or a full queue): retry */
-    uint64_t      device_tag;      /* the job in flight: ENGINE_TAG(seq, device) */
     int           tag_seq;         /* sequence part of the last tag */
     int           core_jobs;       /* batched jobs handed to the core, not done */
     EngineJob    *core_pending;    /* granted batched jobs not yet added to the core */
     int           n_undelivered;   /* finished jobs whose DONE/REJECTED is not delivered */
     int           shutdown;
-    /* GPU fence path (EngineShared.loop): after the device thread submits a
-     * step it reports DONE with the core pending; the engine hands the fence
-     * fd to the waiter proc; on ENGINE_FENCE_DONE one device job collects the
-     * step and submits the next (device_run_core_next). */
-    int           fence_pending;   /* the core's step is in flight; fence_fd valid */
+    /* GPU fence path (EngineShared.loop): a device job that began a GPU
+     * stage reports DONE with the stage in flight; the engine hands the
+     * fence fd to the waiter proc; on ENGINE_FENCE_DONE the group's next
+     * device job collects the stage (batch_core_next says where). One
+     * fence at a time: the model has one GPU part. */
+    int           fence_pending;   /* a group's stage is in flight; fence_fd valid */
     int           fence_fd;        /* owned here: closed after the waiter is done with it */
     int           fence_sent;      /* the waiter has the fd */
-    int           next_due;        /* fence signalled; the next device job is not submitted yet */
-    int           step_rows;       /* rows of the step in flight (davros_iteration_tokens) */
+    int           fence_group;     /* the group whose stage it is */
+    int           fence_dev;       /* the device that began it */
+    uint64_t      fence_tag;       /* that device job's tag (EngineFenceMsg.tag) */
+    int64_t       fence_since;     /* that job's submit time (hang watchdog) */
     xtc_pid_t     waiter;          /* fence waiter proc (this incarnation's), or none */
     uint64_t      fence_waits;     /* GPU steps whose completion came through a fence */
     /* Device idle with work waiting (davros_device_idle_with_work_*): set
@@ -109,6 +119,9 @@ typedef struct EngineState {
  * DeviceDone says which device finished. */
 #define ENGINE_TAG(seq, dev)  (((uint64_t)(seq) << 2) | (uint64_t)(dev))
 #define ENGINE_TAG_DEVICE(t)  ((int)((t) & 3u))
+
+/* What a device job runs. */
+enum { DJ_NONE = 0, DJ_EXCLUSIVE, DJ_CORE };
 
 /* A fault while the job list or queue is half-linked cannot be unwound: the
  * next incarnation would walk a torn list. Inside these sections libxtc's
@@ -207,11 +220,18 @@ static void queue_push(Engine *e, EngineJob *job) {
     CRIT_END();
 }
 
+/* 1 when no device job runs and no GPU stage is in flight. */
+static int device_quiet(const Engine *e) {
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
+        if (e->dev[d].busy) return 0;
+    return !e->fence_pending;
+}
+
 static void publish(Engine *e) {
     atomic_store(&e->sh->recovering, e->recovering);
     atomic_store(&e->sh->in_use, e->in_use);
     atomic_store(&e->sh->waiting, e->n_waiting);
-    if (e->sh->core && !e->device_busy)
+    if (e->sh->core && device_quiet(e))
         atomic_store(&e->sh->kv_committed, batch_core_kv_committed(e->sh->core));
 }
 
@@ -332,85 +352,8 @@ static int dev_present(const EngineShared *sh, int d) {
     return sh->device_ops ? sh->device_ctx[d] != NULL : sh->device[d] != NULL;
 }
 
-/* The device the batch core's jobs run on: gpu0 when there is one (the
- * core's last part is its), else cpu0. */
-static int core_device(const EngineShared *sh) {
-    return dev_present(sh, 1) ? 1 : 0;
-}
-
-/* Hands fn(arg) to device d with the next tag (in e->device_tag on success). */
-static int dev_submit(EngineShared *sh, int d, void (*fn)(void *), void *arg, xtc_pid_t to) {
-    Engine *e = sh->state;
-    uint64_t tag = ENGINE_TAG(e->tag_seq + 1, d);
-    int rc = sh->device_ops ? sh->device_ops->submit(sh->device_ctx[d], fn, arg, to, tag)
-                            : device_worker_submit(sh->device[d], fn, arg, to, tag);
-    if (rc != 0) return rc;
-    e->tag_seq++;
-    e->device_tag = tag;
-    if (e->idle_since[d]) {
-        /* The device sat idle with work waiting from idle_since to now: the
-         * engine's own latency between a step's completion and the next
-         * submit (message hops, collect, planning). */
-        int64_t gap = xtc_clock_mono() - e->idle_since[d];
-        hist_observe(&sh->idle_gap, (double)gap / 1e9);
-        atomic_fetch_add(&sh->idle_with_work_ns[d], gap);
-        e->idle_since[d] = 0;
-    }
-    return 0;
-}
-
-/* Called when a step's completion on device d reaches the engine: the
- * device is idle from `done_at` until its next submit, if there is work for
- * it (a queued or running request). The gap is recorded by dev_submit. */
-static void note_device_done(Engine *e, int d, int64_t done_at) {
-    int work = e->q_head || e->exclusive || e->core_pending || e->core_jobs > 0;
-    e->idle_since[d] = work ? done_at : 0;
-}
-
-static int dev_idle(EngineShared *sh) {
-    /* A GPU step in flight (fence pending, next job due) is not idle: the
-     * device still writes the core's buffers, or the core holds its rows. */
-    const Engine *e = sh->state;
-    if (e && (e->fence_pending || e->next_due)) return 0;
-    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
-        if (!dev_present(sh, d)) continue;
-        int idle = sh->device_ops ? sh->device_ops->idle(sh->device_ctx[d])
-                                  : device_worker_idle(sh->device[d]);
-        if (!idle) return 0;
-    }
-    return 1;
-}
-
-static void dev_set_owner(EngineShared *sh, xtc_pid_t pid) {
-    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
-        if (!dev_present(sh, d)) continue;
-        if (sh->device_ops) sh->device_ops->set_owner(sh->device_ctx[d], pid);
-        else device_worker_set_owner(sh->device[d], pid);
-    }
-}
-
-static void device_run_exclusive(void *arg) {
-    EngineJob *job = (EngineJob *)arg;
-    job->eng->run_exclusive(job, job->eng->run_exclusive_ud);
-}
-
-/* GPU core iteration (device thread), pipelined with the fence wait: finish
- * the step whose fence signalled (copy logits, sample, finish jobs), then
- * plan and submit the next one and return with its fence fd in cs->fd. One
- * device hand-off per step. The engine reads cs after the DONE. */
-typedef struct { BatchCore *core; int fd; int in_flight; int64_t t_done; } CoreSubmit;
-static CoreSubmit g_core_submit;   /* one device job at a time */
-
-static void device_run_core(void *arg) {
-    batch_core_iterate((BatchCore *)arg);
-}
-
-static void device_run_core_next(void *arg) {
-    CoreSubmit *cs = (CoreSubmit *)arg;
-    batch_core_complete(cs->core);   /* no-op when no step is pending */
-    cs->fd = -1;
-    cs->in_flight = batch_core_iterate_async(cs->core, &cs->fd);
-    cs->t_done = xtc_clock_mono();
+static int dev_worker_idle(const EngineShared *sh, int d) {
+    return sh->device_ops ? sh->device_ops->idle(sh->device_ctx[d]) : device_worker_idle(sh->device[d]);
 }
 
 /* DAVROS_FENCE_TRACE=1: per-step hop latencies of the fence path, summed
@@ -429,6 +372,83 @@ static void ft_report(void) {
     fprintf(stderr, "[fence-trace] %lld steps, us per step: GPU wait %.1f, fence -> engine %.1f, "
             "engine -> next device job %.1f, device job (collect + submit) incl. DONE -> engine %.1f\n",
             (long long)g_ft.n, g_ft.sum[0] / k, g_ft.sum[1] / k, g_ft.sum[2] / k, g_ft.sum[3] / k);
+}
+
+/* Hands fn(arg) to device d as a job of `kind` (for DJ_CORE, of group g).
+ * Returns 0, or -1 when the device refused it (submit_failed: the main
+ * loop retries). */
+static int dev_submit(Engine *e, int d, int kind, int g, void (*fn)(void *), void *arg) {
+    EngineShared *sh = e->sh;
+    uint64_t tag = ENGINE_TAG(e->tag_seq + 1, d);
+    int rc = sh->device_ops ? sh->device_ops->submit(sh->device_ctx[d], fn, arg, xtc_self(), tag)
+                            : device_worker_submit(sh->device[d], fn, arg, xtc_self(), tag);
+    if (rc != 0) {
+        e->submit_failed = 1;
+        return -1;
+    }
+    int64_t now = xtc_clock_mono();
+    e->tag_seq++;
+    e->dev[d].busy = 1;
+    e->dev[d].kind = kind;
+    e->dev[d].group = g;
+    e->dev[d].since = now;
+    e->dev[d].tag = tag;
+    if (kind == DJ_CORE) e->grp_busy[g] = 1;
+    if (g_ft.on > 0 && kind == DJ_CORE && d > 0) g_ft.t_next_sub = now;
+    if (e->idle_since[d]) {
+        /* The device sat idle with work waiting from idle_since to now: the
+         * engine's own latency between a step's completion and the next
+         * submit (message hops, collect, planning). */
+        int64_t gap = now - e->idle_since[d];
+        hist_observe(&sh->idle_gap, (double)gap / 1e9);
+        atomic_fetch_add(&sh->idle_with_work_ns[d], gap);
+        e->idle_since[d] = 0;
+    }
+    return 0;
+}
+
+/* Called when a step's completion on device d reaches the engine: the
+ * device is idle from `done_at` until its next submit, if there is work for
+ * it (a queued or running request). The gap is recorded by dev_submit. */
+static void note_device_done(Engine *e, int d, int64_t done_at) {
+    int work = e->q_head || e->exclusive || e->core_pending || e->core_jobs > 0;
+    e->idle_since[d] = work ? done_at : 0;
+}
+
+/* 1 when no device thread runs a job and no GPU stage is in flight: nothing
+ * touches the model state. Asks the workers, not the engine's flags (a
+ * restarted engine's flags may be its predecessor's). */
+static int dev_idle(EngineShared *sh) {
+    const Engine *e = sh->state;
+    if (e && e->fence_pending) return 0;
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
+        if (dev_present(sh, d) && !dev_worker_idle(sh, d)) return 0;
+    return 1;
+}
+
+static void dev_set_owner(EngineShared *sh, xtc_pid_t pid) {
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
+        if (!dev_present(sh, d)) continue;
+        if (sh->device_ops) sh->device_ops->set_owner(sh->device_ctx[d], pid);
+        else device_worker_set_owner(sh->device[d], pid);
+    }
+}
+
+static void device_run_exclusive(void *arg) {
+    EngineJob *job = (EngineJob *)arg;
+    job->eng->run_exclusive(job, job->eng->run_exclusive_ud);
+}
+
+/* A batch core job (device thread d): batch_core_run for group g. With
+ * may_fence, a GPU stage it begins is left in flight and its fence fd comes
+ * back in fd (in_flight 1); the engine reads cs after the DONE. */
+typedef struct { BatchCore *core; int g, d, may_fence, fd, in_flight; } CoreSubmit;
+static CoreSubmit g_core_submit[ENGINE_MAX_DEVICES];   /* one job per device at a time */
+
+static void device_run_core(void *arg) {
+    CoreSubmit *cs = (CoreSubmit *)arg;
+    cs->fd = -1;
+    cs->in_flight = batch_core_run(cs->core, cs->g, cs->d, cs->may_fence, &cs->fd);
 }
 
 /* ── Fence waiter proc ────────────────────────────────────────────────── */
@@ -489,29 +509,36 @@ static int send_fence(Engine *e) {
         xtc_atomic_pid_store(&sh->fence_waiter, e->waiter);
         (void)engine_register_name(sh->reg, "gpu-fence", e->waiter);
     }
-    EngineFenceMsg m = { ENGINE_FENCE_WAIT, e->fence_fd, e->device_tag, 0 };
+    EngineFenceMsg m = { ENGINE_FENCE_WAIT, e->fence_fd, e->fence_tag, 0 };
     if (xtc_send(e->waiter, &m, sizeof(m)) != XTC_OK) return -1;
     e->fence_sent = 1;
     return 0;
 }
 
-/* The device job left a submitted step in g_core_submit (fd, in_flight).
- * Take it into Engine state, which survives a restart. Called first thing
- * on the job's DONE, and by a restarted engine for a DONE its predecessor
- * died before handling: until then nobody owns the fence and the GPU may
- * still be running the step (2026-11-12, e2e_engine_restart on the RTX
- * 3070 Ti: recovery reset the core under a running step and the next
- * vkBeginCommandBuffer met a pending command buffer). Returns 1 if a step
- * was adopted. */
-static int adopt_submitted_step(Engine *e) {
-    if (!g_core_submit.in_flight) return 0;
+/* Device d's core job left a begun stage in g_core_submit[d] (fd,
+ * in_flight). Take it into Engine state, which survives a restart. Called
+ * first thing on the job's DONE, and by a restarted engine for a DONE its
+ * predecessor died before handling: until then nobody owns the fence and
+ * the GPU may still be running the step (2026-11-12, e2e_engine_restart on
+ * the RTX 3070 Ti: recovery reset the core under a running step and the
+ * next vkBeginCommandBuffer met a pending command buffer). Returns 1 if a
+ * step was adopted. */
+static int adopt_submitted_step(Engine *e, int d) {
+    CoreSubmit *cs = &g_core_submit[d];
+    if (!cs->in_flight) return 0;
+    /* One fence at a time: only the GPU part fences, and one group's step
+     * holds a part at a time (batch_core part_held). */
+    XTC_ASSERT_F(!e->fence_pending, "[engine] a second GPU stage in flight");
     CRIT_BEGIN();
     e->fence_pending = 1;
     e->fence_sent = 0;
-    e->fence_fd = g_core_submit.fd;
-    e->step_rows = batch_core_last_rows(e->sh->core);
-    g_core_submit.fd = -1;
-    g_core_submit.in_flight = 0;
+    e->fence_fd = cs->fd;
+    e->fence_group = cs->g;
+    e->fence_dev = d;
+    e->fence_tag = e->dev[d].tag;
+    e->fence_since = e->dev[d].since ? e->dev[d].since : xtc_clock_mono();
+    cs->fd = -1;
+    cs->in_flight = 0;
     CRIT_END();
     return 1;
 }
@@ -524,7 +551,7 @@ static void close_fence(Engine *e) {
 }
 
 /* Granted batched jobs join the core in grant order (the list is LIFO).
- * Only while the device thread is not running a core job. */
+ * batch_core_add takes them at any time. */
 static void add_pending_to_core(Engine *e) {
     EngineShared *sh = e->sh;
     CRIT_BEGIN();
@@ -549,72 +576,66 @@ static void add_pending_to_core(Engine *e) {
     CRIT_END();
 }
 
-/* Fence path: the step's fence signalled; one device job collects it and
- * submits the next step (device_run_core_next). The device stays busy. */
-static void submit_next(Engine *e) {
-    EngineShared *sh = e->sh;
-    add_pending_to_core(e);
-    g_core_submit.core = sh->core;
-    g_core_submit.in_flight = 0;
-    if (dev_submit(sh, core_device(sh), device_run_core_next, &g_core_submit, xtc_self()) == 0) {
-        e->next_due = 0;
-        e->device_busy = 1;
-        e->device_since = xtc_clock_mono();
-        if (g_ft.on > 0) g_ft.t_next_sub = e->device_since;
-    } else {
-        e->next_due = 1;            /* retried by the main loop's timeout */
-        e->submit_failed = 1;
-    }
-}
-
-/* Starts the next device job when the device is idle. */
+/* Starts device jobs on every idle device that has work: the exclusive job
+ * on cpu0, else each batch core group on the device it needs next (a
+ * group's collect of a finished GPU stage before any group's new stage). */
 static void kick_device(Engine *e) {
-    e->submit_failed = 0;
-    if (e->next_due) { submit_next(e); return; }
-    if (e->device_busy) return;
     EngineShared *sh = e->sh;
-    xtc_pid_t self = xtc_self();
-    if (e->exclusive && !e->running_exclusive) {
-        EngineJob *job = e->exclusive;
-        if (dev_submit(sh, 0, device_run_exclusive, job, self) == 0) {
-            e->running_exclusive = job;
-            e->device_busy = 1;
-            e->device_since = xtc_clock_mono();
-        } else {
-            e->submit_failed = 1;   /* retried by the main loop's timeout */
-        }
+    e->submit_failed = 0;
+    if (e->recovering) return;          /* the devices still run the old engine's work */
+    if (e->exclusive) {
+        /* It takes every unit: it starts once no device touches the model
+         * state (the batch core shares slot 0 with it). */
+        if (!e->running_exclusive && device_quiet(e) &&
+            dev_submit(e, 0, DJ_EXCLUSIVE, -1, device_run_exclusive, e->exclusive) == 0)
+            e->running_exclusive = e->exclusive;
         return;
     }
     if (!sh->core) return;
     add_pending_to_core(e);
-    if (!batch_core_busy(sh->core)) return;
-    if (fence_path(sh)) { submit_next(e); return; }
-    if (dev_submit(sh, core_device(sh), device_run_core, sh->core, self) == 0) {
-        e->device_busy = 1;
-        e->device_since = xtc_clock_mono();
-    } else {
-        e->submit_failed = 1;
-    }
+    int ng = batch_core_groups(sh->core);
+    for (int pass = 0; pass < 2; pass++)
+        for (int g = 0; g < ng; g++) {
+            if (e->grp_busy[g] || (e->fence_pending && e->fence_group == g)) continue;
+            int collect = 0, d = batch_core_next(sh->core, g, &collect);
+            if (d < 0 || e->dev[d].busy || collect != (pass == 0)) continue;
+            CoreSubmit *cs = &g_core_submit[d];
+            cs->core = sh->core;
+            cs->g = g;
+            cs->d = d;
+            cs->may_fence = fence_path(sh);
+            cs->in_flight = 0;
+            cs->fd = -1;
+            (void)dev_submit(e, d, DJ_CORE, g, device_run_core, cs);
+        }
 }
 
 static EngineJob *job_of_core(BatchCoreJob *cj) {
     return (EngineJob *)((char *)cj - offsetof(EngineJob, core));
 }
 
-/* Forwards pieces of every running batched job; cancels jobs whose client is
- * not reading. Device idle. */
+/* Moves a batched job's new pieces to its send buffer and sends them;
+ * cancels a job whose client is not reading. */
+static void flush_job_pieces(EngineJob *j) {
+    BatchCoreJob *cj = &j->core;
+    if (cj->out_len) {
+        if (append(&j->ex_out, &j->ex_len, &j->ex_cap, cj->out, cj->out_len) != 0)
+            atomic_store(&j->cancel, 1);
+        cj->out_len = 0;
+        cj->out_pieces = 0;
+    }
+    if (!j->orphaned) (void)flush_pieces(j->requester, &j->ex_out, &j->ex_len);
+    if (j->ex_len > ENGINE_SLOW_CLIENT_BYTES) atomic_store(&j->cancel, 1);
+}
+
+/* Forwards pieces of every running batched job whose group no device job
+ * runs (a running group's sessions are writing theirs). */
 static void flush_core_pieces(Engine *e) {
     for (EngineJob *j = e->jobs; j; j = j->next) {
-        if (j->kind != ENGINE_JOB_BATCHED || !j->started) continue;
-        BatchCoreJob *cj = &j->core;
-        if (cj->out_len) {
-            if (append(&j->ex_out, &j->ex_len, &j->ex_cap, cj->out, cj->out_len) != 0)
-                atomic_store(&j->cancel, 1);
-            cj->out_len = 0;
-            cj->out_pieces = 0;
-        }
-        if (!j->orphaned) (void)flush_pieces(j->requester, &j->ex_out, &j->ex_len);
-        if (j->ex_len > ENGINE_SLOW_CLIENT_BYTES) atomic_store(&j->cancel, 1);
+        if (j->kind != ENGINE_JOB_BATCHED || !j->started || j->finishing) continue;
+        int g = atomic_load(&j->core.group);
+        if (g < 0 || e->grp_busy[g]) continue;   /* not started (no pieces yet), or running */
+        flush_job_pieces(j);
     }
 }
 
@@ -624,84 +645,88 @@ static void finish_job(Engine *e, EngineJob *job) {
     hand_back(e, job, ENGINE_DONE);
 }
 
+/* After a core job of group g: the step metrics when g completed a step,
+ * pieces, and finished jobs (no device touches a job once it is done). */
+static void collect_core(Engine *e, int g) {
+    EngineShared *sh = e->sh;
+    double secs = 0;
+    unsigned steps = batch_core_steps(sh->core, g, &secs);
+    if (steps != e->grp_steps[g]) {
+        e->grp_steps[g] = steps;
+        hist_observe(&sh->step_seconds, secs);
+        xtc_hist_record(davros_stats.step, (int64_t)(secs * 1e9));
+        int rows = batch_core_last_rows(sh->core, g);
+        if (rows > 0) hist_observe(&sh->step_rows, rows);
+    }
+    flush_core_pieces(e);
+    for (;;) {
+        CRIT_BEGIN();
+        BatchCoreJob *cj = batch_core_take_done(sh->core);
+        if (cj) e->core_jobs--;
+        CRIT_END();
+        if (!cj) break;
+        EngineJob *job = job_of_core(cj);
+        flush_job_pieces(job);
+        finish_job(e, job);
+    }
+}
+
 static void finish_recovery(Engine *e);
 
 static void on_fence_done(Engine *e, int rc);
 
-static void on_device_done(Engine *e) {
-    int64_t since = e->device_since;
-    int pipelined = !e->running_exclusive && fence_path(e->sh);
-    int in_flight = pipelined && adopt_submitted_step(e);
+static void on_device_done(Engine *e, int d) {
+    int kind = e->dev[d].kind, g = e->dev[d].group;
+    int in_flight = kind == DJ_CORE && adopt_submitted_step(e, d);
     int64_t done_at = xtc_clock_mono();
+    e->dev[d].busy = 0;
+    e->dev[d].kind = DJ_NONE;
+    e->dev[d].since = 0;
+    if (kind == DJ_CORE) e->grp_busy[g] = 0;
     if (g_ft.on < 0) { const char *v = getenv("DAVROS_FENCE_TRACE"); g_ft.on = v && v[0] == '1'; }
-    if (g_ft.on > 0 && pipelined && g_ft.t_next_sub) {
-        g_ft.t_engine_got_done = xtc_clock_mono();
-        g_ft.sum[3] += g_ft.t_engine_got_done - g_ft.t_next_sub;
+    if (g_ft.on > 0 && in_flight && g_ft.t_next_sub) {
+        g_ft.t_engine_got_done = done_at;
+        g_ft.sum[3] += done_at - g_ft.t_next_sub;
         g_ft.t_next_sub = 0;
-    }
-    if (!in_flight) {
-        e->device_busy = 0;
-        e->device_since = 0;
     }
     XTC_INJECTION_POINT("davros.engine.device_done");   /* tests: fault here */
     if (e->recovering) {
         if (in_flight) {            /* a step went out after all: wait it out, then recover */
             (void)xtc_accel_wait_fence(e->fence_fd, -1);
             close_fence(e);
-            e->device_busy = 0;
-            e->device_since = 0;
         }
-        finish_recovery(e);
+        if (dev_idle(e->sh)) finish_recovery(e);
         return;
     }
-    if (e->running_exclusive) {
+    if (kind == DJ_EXCLUSIVE) {
         EngineJob *job = e->running_exclusive;
         e->running_exclusive = NULL;
         e->exclusive = NULL;
-        finish_job(e, job);
-    } else if (e->sh->core) {
-        /* Pipelined: `since` covers the previous step's collect and this
-         * submit; the GPU time lands in on_fence_done's observation. */
-        if (since && !pipelined) {
-            hist_observe(&e->sh->step_seconds, (double)(xtc_clock_mono() - since) / 1e9);
-            xtc_hist_record(davros_stats.step, xtc_clock_mono() - since);
-            int rows = batch_core_last_rows(e->sh->core);
-            if (rows > 0) hist_observe(&e->sh->step_rows, rows);
-        }
-        flush_core_pieces(e);
-        for (;;) {
-            CRIT_BEGIN();
-            BatchCoreJob *cj = batch_core_take_done(e->sh->core);
-            if (cj) e->core_jobs--;
-            CRIT_END();
-            if (!cj) break;
-            finish_job(e, job_of_core(cj));
-        }
+        if (job) finish_job(e, job);
+    } else if (kind == DJ_CORE) {
+        collect_core(e, g);
     }
-    /* Pipelined with a step on the GPU, the device is not idle. */
-    if (!in_flight) note_device_done(e, ENGINE_TAG_DEVICE(e->device_tag), done_at);
+    /* With a stage on the GPU, that device is not idle. */
+    if (!in_flight) note_device_done(e, d, done_at);
     if (in_flight) {
-        /* The next step is on the GPU (adopted above): hand its fence to the
-         * waiter. The device stays busy until on_fence_done submits the next
-         * job. */
+        /* The stage is on the GPU (adopted above): hand its fence to the
+         * waiter. The group waits until on_fence_done. */
         int sent = send_fence(e);
         /* tests: fault here, with the GPU step in flight and the fence held */
         XTC_INJECTION_POINT("davros.engine.fence_sent");
         if (sent != 0) {   /* no waiter: park the engine itself on the fence */
-            int64_t t0 = xtc_clock_mono();
             int rc = xtc_accel_wait_fence(e->fence_fd, -1);
             if (g_ft.on > 0) g_ft.t_waiter_woke = xtc_clock_mono();
-            (void)t0;
             on_fence_done(e, rc);
         }
     }
     grant(e);
+    kick_device(e);
     publish(e);
 }
 
-/* The waiter saw the step's fence signal (or time out: rc AGAIN, which the
- * hang watchdog then reports): one device job collects it and submits the
- * next step. */
+/* The waiter saw the stage's fence signal (or time out: rc AGAIN, which the
+ * hang watchdog then reports): the group's next device job collects it. */
 static void on_fence_done(Engine *e, int rc) {
     if (rc != XTC_OK)
         fprintf(stderr, "[engine] waiting for the GPU fence failed (%d); collecting anyway\n", rc);
@@ -712,22 +737,15 @@ static void on_fence_done(Engine *e, int rc) {
     }
     e->fence_waits++;
     atomic_fetch_add(&e->sh->fence_waits, 1);
+    int d = e->fence_dev;
     close_fence(e);
     if (e->recovering) {
-        /* The GPU is done with the step; the restart drops its rows. */
-        e->device_busy = 0;
-        e->device_since = 0;
+        /* The GPU is done with the stage; the restart drops its rows. */
         if (dev_idle(e->sh)) finish_recovery(e);
         return;
     }
-    note_device_done(e, ENGINE_TAG_DEVICE(e->device_tag), now);   /* the GPU is done; idle until submit_next's job */
-    /* A step = its device job (collect of the previous + submit) and the GPU time. */
-    if (e->device_since) {
-        hist_observe(&e->sh->step_seconds, (double)(now - e->device_since) / 1e9);
-        xtc_hist_record(davros_stats.step, now - e->device_since);
-        if (e->step_rows > 0) hist_observe(&e->sh->step_rows, e->step_rows);
-    }
-    submit_next(e);
+    note_device_done(e, d, now);   /* the GPU is done; idle until the collect's job */
+    kick_device(e);
     if (g_ft.on > 0 && g_ft.t_next_sub) {
         g_ft.sum[2] += g_ft.t_next_sub - now;
         ft_report();
@@ -868,12 +886,15 @@ static void handle(Engine *e, void *msg, size_t sz) {
     if (xtc_app_is_shutdown_msg(msg, sz)) { begin_shutdown(e); return; }
     if (sz < 1) return;
     switch (((const uint8_t *)msg)[0]) {
-    case DEVICE_MSG_DONE:
-        if (sz >= sizeof(DeviceDone) && ((const DeviceDone *)msg)->tag == e->device_tag)
-            on_device_done(e);
+    case DEVICE_MSG_DONE: {
+        if (sz < sizeof(DeviceDone)) break;
+        uint64_t tag = ((const DeviceDone *)msg)->tag;
+        int d = ENGINE_TAG_DEVICE(tag);
+        if (d < ENGINE_MAX_DEVICES && e->dev[d].busy && e->dev[d].tag == tag) on_device_done(e, d);
         break;
+    }
     case ENGINE_FENCE_DONE:
-        if (sz >= sizeof(EngineFenceMsg) && e->fence_pending && ((const EngineFenceMsg *)msg)->tag == e->device_tag)
+        if (sz >= sizeof(EngineFenceMsg) && e->fence_pending && ((const EngineFenceMsg *)msg)->tag == e->fence_tag)
             on_fence_done(e, ((const EngineFenceMsg *)msg)->rc);
         break;
     case ENGINE_ADMIT:
@@ -898,7 +919,7 @@ static void handle(Engine *e, void *msg, size_t sz) {
         const EngineCancelMsg *m = (const EngineCancelMsg *)msg;
         /* Same rule as a whole-engine request that may not wait: only when
          * nothing holds or waits for the engine. */
-        int ok = e->in_use == 0 && !e->q_head && !e->device_busy;
+        int ok = e->in_use == 0 && !e->q_head && device_quiet(e);
         if (ok) {
             prompt_store_clear(e->sh->pstore);
             prefix_cache_reset(e->sh->slot0_cache);
@@ -934,9 +955,19 @@ void engine_default_on_hang(EngineShared *sh, int64_t ran_ns) {
     _exit(70);   /* EX_SOFTWARE; atexit handlers could block on the hung device */
 }
 
+/* The oldest device job (or GPU stage in flight) start, or 0. */
+static int64_t oldest_device_work(const Engine *e) {
+    int64_t first = 0;
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
+        if (e->dev[d].busy && e->dev[d].since && (!first || e->dev[d].since < first)) first = e->dev[d].since;
+    if (e->fence_pending && e->fence_since && (!first || e->fence_since < first)) first = e->fence_since;
+    return first;
+}
+
 static int64_t hang_deadline(const Engine *e) {
-    if (!e->device_busy || e->hang_reported || e->sh->step_timeout_s <= 0 || !e->device_since) return 0;
-    return e->device_since + (int64_t)e->sh->step_timeout_s * 1000000000LL;
+    int64_t first = oldest_device_work(e);
+    if (!first || e->hang_reported || e->sh->step_timeout_s <= 0) return 0;
+    return first + (int64_t)e->sh->step_timeout_s * 1000000000LL;
 }
 
 static void check_hang(Engine *e) {
@@ -944,8 +975,9 @@ static void check_hang(Engine *e) {
     if (!d || now < d) return;
     e->hang_reported = 1;
     atomic_store(&e->sh->hung, 1);
-    if (e->sh->on_hang) e->sh->on_hang(e->sh, now - e->device_since);
-    else engine_default_on_hang(e->sh, now - e->device_since);
+    int64_t ran = now - oldest_device_work(e);
+    if (e->sh->on_hang) e->sh->on_hang(e->sh, ran);
+    else engine_default_on_hang(e->sh, ran);
 }
 
 /* ── Restart (P3) ─────────────────────────────────────────────────────── */
@@ -987,19 +1019,26 @@ static void begin_recovery(Engine *e) {
     }
     fprintf(stderr, "[engine] restarted (incarnation %d): %d running request%s failed, "
             "%d queued kept\n", e->incarnation, running, running == 1 ? "" : "s", queued);
-    e->recovering = 1;
-    e->device_busy = 1;            /* nothing new goes to the device until it is idle */
-    /* A GPU step was in flight. The waiter is not linked to the engine: it
+    e->recovering = 1;             /* nothing new goes to a device until all are idle */
+    /* A device whose job finished while the predecessor died: its DONE
+     * went to the dead engine. A core job may have left a GPU stage in
+     * flight: adopt it here (the device thread is done with the job, so
+     * g_core_submit is stable). A device still running keeps its flags:
+     * its DONE comes here (set_owner above). */
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
+        if (!dev_present(sh, d) || !e->dev[d].busy) continue;
+        if (!dev_worker_idle(sh, d)) {
+            if (!e->dev[d].since) e->dev[d].since = xtc_clock_mono();
+            continue;
+        }
+        if (e->dev[d].kind == DJ_CORE) (void)adopt_submitted_step(e, d);
+        e->dev[d].busy = 0;
+    }
+    /* A GPU stage was in flight. The waiter is not linked to the engine: it
      * still parks on the fence and reports to sh->pid, now ours. Monitor it
      * again (the old engine's monitor died with it); a dead waiter answers
      * with an immediate DOWN, and on_down starts a new one on the same fd.
-     * Not sent yet: send it now. A next job that was due is moot:
-     * finish_recovery drops the rows. */
-    e->next_due = 0;
-    /* The predecessor died between the device job's DONE and adopting the
-     * step it submitted: adopt it here (the device thread is done with the
-     * job, so g_core_submit is stable). */
-    if (dev_idle(sh)) (void)adopt_submitted_step(e);
+     * Not sent yet: send it now. */
     if (e->fence_pending) {
         uint64_t ref;
         if (!xtc_pid_is_none(e->waiter)) (void)xtc_monitor(e->waiter, &ref);
@@ -1008,16 +1047,30 @@ static void begin_recovery(Engine *e) {
             close_fence(e);
         }
     }
-    if (!e->device_since) e->device_since = xtc_clock_mono();
     if (dev_idle(sh) && !decision_site("davros.engine.recover", &e->bug_flip[3])) finish_recovery(e);
 }
 
 /* The device is idle: nothing runs on the shared state any more. */
 static void finish_recovery(Engine *e) {
     EngineShared *sh = e->sh;
+    /* A core job whose DONE went to the dead engine may have left a GPU
+     * stage in flight that nobody adopted: wait it out before the reset
+     * frees its rows. */
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
+        CoreSubmit *cs = &g_core_submit[d];
+        if (!cs->in_flight) continue;
+        (void)xtc_accel_wait_fence(cs->fd, -1);
+        close(cs->fd);
+        cs->fd = -1;
+        cs->in_flight = 0;
+    }
     e->recovering = 0;
-    e->device_busy = 0;
-    e->device_since = 0;
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
+        e->dev[d].busy = 0;
+        e->dev[d].kind = DJ_NONE;
+        e->dev[d].since = 0;
+    }
+    e->grp_busy[0] = e->grp_busy[1] = 0;
     e->exclusive = e->running_exclusive = NULL;
     CRIT_BEGIN();
     e->core_pending = NULL;
@@ -1200,10 +1253,10 @@ void engine_main(void *arg) {
     publish(e);
     for (;;) {
         drain_inbox(e);
-        if (e->shutdown && !e->jobs && !e->admitting && !e->device_busy && !atomic_load(&sh->inbox)) break;
+        if (e->shutdown && !e->jobs && !e->admitting && device_quiet(e) && !atomic_load(&sh->inbox)) break;
         retry_deliveries(e);
         if (e->grant_skipped) { grant(e); report_positions(e); }
-        if (e->pressure && !e->device_busy) {
+        if (e->pressure && device_quiet(e)) {
             e->pressure = 0;
             if (sh->pstore && sh->pstore->n > 0) {
                 fprintf(stderr, "[engine] memory pressure: dropping %d prompt snapshots (%zu MB)\n",

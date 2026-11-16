@@ -12,7 +12,11 @@
 #   - the CPU part's KV obeys --kv-ram-fraction: with a tiny fraction the
 #     budget is one host context (512 positions, kv_strategy's floor), so
 #     two slots get 256 positions each (the [CPU] line, /v1/config
-#     context_length), and four (128 each, under the 256 floor) are refused.
+#     context_length), and four (128 each, under the 256 floor) are refused;
+#   - the layer pipeline (--parallel 8: the CPU part of one group beside the
+#     GPU part of the other): 8 concurrent greedy requests give the same
+#     replies as with DAVROS_PIPELINE=0 (the parts one after the other), and
+#     both device threads (cpu0, gpu0) report busy time.
 # Skips (exit 0) when ./davros has no Vulkan module or device.
 # Usage: tests/e2e_gpu_split.sh <model.gguf> [gpu-layers, default 12]
 set -u
@@ -38,7 +42,7 @@ if ! "$BIN" --list-devices > "$TMP/devices.txt" 2>&1; then
 fi
 
 start_server() {   # extra args...
-    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check "$@" \
+    timeout 900 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check "$@" \
         > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
@@ -132,6 +136,48 @@ if [ "$rc" = 1 ] && grep -q 'CPU layers for 4 requests does not fit' "$TMP/refus
     pass "a CPU part whose KV cannot fit is refused"
 else
     fail "CPU part over budget: rc=$rc $(tail -3 "$TMP/refused.log")"
+fi
+
+ask8() {   # -> 8 replies, one per line, in request order (sent at once)
+    python3 - "$PORT" <<'PY'
+import json, sys, threading, urllib.request
+port = sys.argv[1]
+qs = ["What is the capital of France?", "Write one sentence about the sea.", "List three colours.",
+      "Explain gravity to a child in one sentence.", "Name a large animal.", "What is 2 + 2?",
+      "Say hello in Spanish.", "Describe the sky."]
+out = [None] * len(qs)
+def go(i):
+    body = json.dumps({"messages": [{"role": "user", "content": qs[i]}], "max_tokens": 32,
+                       "temperature": 0}).encode()
+    rq = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", body,
+                                {"Content-Type": "application/json"})
+    with urllib.request.urlopen(rq, timeout=300) as r:
+        out[i] = json.load(r)["choices"][0]["message"]["content"].replace("\n", " ")
+ts = [threading.Thread(target=go, args=(i,)) for i in range(len(qs))]
+for t in ts: t.start()
+for t in ts: t.join()
+print("\n".join(o if o is not None else "<no reply>" for o in out))
+PY
+}
+DAVROS_PIPELINE=0 start_server --device vulkan --gpu-layers "$GL" --parallel 8 || exit 1
+serial=$(ask8)
+stop_server
+start_server --device vulkan --gpu-layers "$GL" --parallel 8 || exit 1
+piped=$(ask8)
+curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics8.txt"
+stop_server
+if [ "$piped" = "$serial" ] && ! grep -q '<no reply>' <<< "$piped"; then
+    pass "pipeline: 8 concurrent replies equal the serial split's"
+else
+    fail "pipeline replies differ from the serial split's"
+    diff <(echo "$serial") <(echo "$piped") | head -8
+fi
+dev_busy() { sed -n "s/^davros_device_busy_seconds_total{device=\"$1\"} //p" "$TMP/metrics8.txt"; }
+if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) > 0 and float(sys.argv[2]) > 0 else 1)' \
+     "$(dev_busy cpu0)" "$(dev_busy gpu0)" 2>/dev/null; then
+    pass "pipeline: both device threads busy: $(grep '^davros_device_busy_seconds_total' "$TMP/metrics8.txt" | tr '\n' ' ')"
+else
+    fail "pipeline device busy: $(grep '^davros_device_busy' "$TMP/metrics8.txt")"
 fi
 
 echo ""

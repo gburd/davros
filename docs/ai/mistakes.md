@@ -79,6 +79,17 @@
   that budgets for it read; a default changed in one module means grepping for the consumers of
   the old size.
 
+### 2026-11-16 — Two device threads dispatching on one SIMD pool
+- The first pipeline test ran two CPU parts on two device threads with one `ThreadPool`. The
+  pool has one dispatching caller at a time (its workers read the caller's stack frame through
+  the task argument), so the second dispatch overwrote the first: ASan reported a
+  stack-use-after-return in `q8a_amx_task`.
+- Fix: the test gives the second part its own pool. In the server only cpu0's CPU part
+  dispatches on the pool; the GPU part and sampling on gpu0 do not.
+- Prevention: a resource with a single-caller contract (the pool, a part, a fence) gets one
+  owner thread; when work moves to a new thread, list what it calls into and check each
+  callee's caller contract.
+
 ### 2026-11-16 — A module ABI number that did not cover the structs the module reads
 - `DV_BACKEND_ABI` guarded `DvHost` and `DvBackendOps`, but the Vulkan module dereferences
   `Config`, `TransformerWeights` and `MoEConfig` directly (`w->wq_type[l]`, `w->wcls_raw`,
