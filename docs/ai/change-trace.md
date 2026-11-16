@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-15. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — Device interface review fixes (ROADMAP 5.1, before merge)
+- `cli/device_setup.c`: with `--gpu-layers`, `fit_cpu_context` bounds the CPU part's KV
+  (slots x context x the CPU layers' bytes per position at `--kv-type`) by
+  `kv_strategy_budget_tokens` on a Config with the CPU part's layer count, floor one host
+  context; prints `[CPU] context per request N`, refuses below 256. `--device` with
+  `--remote-layers` is refused first (`dist_plan_active()`), as master did through
+  `vk_model_supported`.
+- `backend.h`: `DvHost.build` (`DvBuild`: sizeof Config, TransformerWeights, MoEConfig, Hist, and
+  `DV_BUILD_ID` = the DAVROS_VERSION string); a module's entry takes an err buffer and refuses
+  another build with `dv_host_refused` (names the struct or both versions). `DV_BACKEND_ABI` 2.
+  The Makefile rebuilds backend.o and vk_backend.o on a version change.
+- `backend.c` search: absolute `DAVROS_BACKEND_PATH` entries only; `<exe>/build/` only when the
+  exe's directory is a source tree (Makefile + src/backend/backend.c); a candidate that fails
+  dlopen or is refused is closed and the search goes on (first reason reported); a libvulkan
+  hint on a missing loader.
+- `install.sh`: before the new manifest replaces the old, paths the old one lists and the new
+  one does not are removed (inside the prefix).
+- `/metrics`: `davros_part_busy_seconds_total{device="cpu0"|"gpu0",layers="a-b"}` per part when
+  the model is split.
+- Tests: `e2e_gpu_split.sh` 10 checks (KV budget shrink and refusal, part busy series);
+  `e2e_remote_layers.sh` 18 (the `--device` refusal); `test_backend_load` fake modules for
+  another TransformerWeights size, another version and the same build, and the search rules;
+  `test_backend_split` checks the GPU part's busy steps; `tools/test_install.sh` 30 (update with
+  and without a module). CI's vulkan-llvmpipe job runs the split tests; `release.yml` packs
+  `build/davros-vulkan.so` when built.
+
 ### 2026-11-15 — Device interface; Vulkan as a module; --gpu-layers (ROADMAP 5.1)
 - `include/backend/backend.h`: the interface every device implements (devices, parts holding a
   layer range `[l0, l1)`, `begin`/`end` with an optional pollable fence, `[n][dim]` hidden states
