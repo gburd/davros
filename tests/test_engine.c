@@ -470,9 +470,9 @@ static void run_app(void) {
     kids[1].policy = XTC_RESTART_TEMPORARY;
     TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
     TEST_ASSERT(xtc_app_start(APP, kids, 2) == XTC_OK, "start");
-    device_worker_set_loop(SH.device, xtc_app_loop(APP));
+    device_worker_set_loop(SH.device[0], xtc_app_loop(APP));
     xtc_app_run(APP);
-    device_worker_set_loop(SH.device, NULL);
+    device_worker_set_loop(SH.device[0], NULL);
     xtc_app_destroy(APP);
     APP = NULL;
 }
@@ -487,10 +487,10 @@ int main(void) {
     SH.run_exclusive = fake_exclusive;
     prompt_store_init(&g_ps, 1 << 20, 2);
     SH.pstore = &g_ps;
-    SH.device = device_worker_start("test");
+    SH.device[0] = device_worker_start("test");
     g_phase_rc = 0;
     run_app();
-    device_worker_stop_join(SH.device);
+    device_worker_stop_join(SH.device[0]);
     engine_shared_fini(&SH);
 
     const char *path = getenv("DAVROS_TEST_MODEL");
@@ -522,10 +522,10 @@ int main(void) {
             SH.max_waiting = 16;
             SH.queue_timeout_s = 120;
             SH.run_exclusive = fake_exclusive;
-            SH.device = device_worker_start("cpu0");
+            SH.device[0] = device_worker_start("cpu0");
             TEST_ASSERT(SH.core != NULL, "batch core with 2 slots, 8-row steps, 64-token budget");
             if (SH.core) { g_phase_rc = 1; run_app(); }
-            device_worker_stop_join(SH.device);
+            device_worker_stop_join(SH.device[0]);
             engine_shared_fini(&SH);
             batch_core_destroy(SH.core);
             prefix_cache_free(&pc);

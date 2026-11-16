@@ -9,8 +9,8 @@
  * strict-FIFO admission queue (units, --queue-size, --queue-timeout), the job
  * table and cancellation, and the --parallel batch core. It replaces
  * generation_mutex, GenQueue, CancelState and the batch-scheduler thread with
- * one owner and messages. Model compute runs on a DeviceWorker thread, one
- * job at a time:
+ * one owner and messages. Model compute runs on DeviceWorker threads (one
+ * per device, EngineShared.device), one job at a time:
  *   - an exclusive job (sequential generate_ex, best-of, tree search, image
  *     input) takes every unit and runs whole on the device thread, its pieces
  *     sent straight to the request proc;
@@ -133,11 +133,11 @@ typedef struct { uint8_t kind; xtc_pid_t reply_to; char public_id[48]; EngineJob
 typedef struct { uint8_t kind; int ok; } EngineReplyMsg;
 typedef struct { uint8_t kind; int fd; uint64_t tag; int rc; } EngineFenceMsg;
 
-/* How the engine reaches its device: the DeviceWorker by default (ops NULL).
- * Tests substitute a device that runs as a libxtc proc on the virtual clock,
- * so the engine can be driven under deterministic simulation
- * (tests/dst_engine.c). Same contract as device_worker.h: one job at a time,
- * DeviceDone{tag} to the current owner when fn returns. */
+/* How the engine reaches its devices: the DeviceWorkers by default (ops
+ * NULL). Tests substitute devices that run as libxtc procs on the virtual
+ * clock, so the engine can be driven under deterministic simulation
+ * (tests/dst/engine.c). Same contract as device_worker.h, per device: one
+ * job at a time, DeviceDone{tag} to the current owner when fn returns. */
 typedef struct {
     int  (*submit)(void *dev, void (*fn)(void *), void *arg, xtc_pid_t reply_to, uint64_t tag);
     int  (*idle)(void *dev);
@@ -156,9 +156,15 @@ typedef struct EngineShared {
     PrefixCache              *slot0_cache;
     PromptStore              *pstore;
     BatchCore                *core;          /* NULL = sequential (every job exclusive) */
-    DeviceWorker             *device;
+    /* One worker thread per device (2026-11-16, ROADMAP 5.4). device[0] is
+     * cpu0: exclusive jobs and a batch core on the CPU. device[1] is gpu0
+     * (NULL: none): a batch core whose last part is an accelerator's runs
+     * there, so its submits never wait behind CPU work. The DeviceDone tag
+     * names the device (engine.c ENGINE_TAG). */
+#define ENGINE_MAX_DEVICES 2
+    DeviceWorker             *device[ENGINE_MAX_DEVICES];
     const EngineDeviceOps    *device_ops;    /* NULL = device_worker_* on `device` */
-    void                     *device_ctx;    /* the ops' device, when device_ops is set */
+    void                     *device_ctx[ENGINE_MAX_DEVICES];   /* the ops' devices, when device_ops is set */
     /* GPU steps (2026-11-12): the device thread submits and returns; a
      * fence-waiter proc on this loop parks on the step's sync_file with
      * xtc_accel_wait_fence (no OS thread held while the GPU runs) and tells
@@ -217,7 +223,7 @@ typedef struct EngineShared {
      * completion to the next submit (davros_device_idle_with_work_*):
      * per-gap histogram and running total. */
     Hist                      idle_gap;
-    atomic_llong              idle_with_work_ns;
+    atomic_llong              idle_with_work_ns[ENGINE_MAX_DEVICES];
     atomic_int                shutdown;      /* sticky */
 } EngineShared;
 

@@ -82,7 +82,8 @@ typedef struct EngineState {
     EngineJob    *admitting;       /* taken from sh->inbox, not yet admitted (drain_inbox) */
     int           pressure;        /* ENGINE_MEM_PRESSURE seen: drop the prompt store when idle */
     int           submit_failed;   /* the device refused work (busy, or a full queue): retry */
-    uint64_t      device_tag;
+    uint64_t      device_tag;      /* the job in flight: ENGINE_TAG(seq, device) */
+    int           tag_seq;         /* sequence part of the last tag */
     int           core_jobs;       /* batched jobs handed to the core, not done */
     EngineJob    *core_pending;    /* granted batched jobs not yet added to the core */
     int           n_undelivered;   /* finished jobs whose DONE/REJECTED is not delivered */
@@ -101,8 +102,13 @@ typedef struct EngineState {
     /* Device idle with work waiting (davros_device_idle_with_work_*): set
      * when the engine finds the device idle while it has work for it, read
      * when it next submits. */
-    int64_t       idle_since;      /* xtc_clock_mono, or 0 */
+    int64_t       idle_since[ENGINE_MAX_DEVICES];   /* xtc_clock_mono, or 0 */
 } Engine;
+
+/* A device job's tag: a sequence number and the device it ran on, so a
+ * DeviceDone says which device finished. */
+#define ENGINE_TAG(seq, dev)  (((uint64_t)(seq) << 2) | (uint64_t)(dev))
+#define ENGINE_TAG_DEVICE(t)  ((int)((t) & 3u))
 
 /* A fault while the job list or queue is half-linked cannot be unwound: the
  * next incarnation would walk a torn list. Inside these sections libxtc's
@@ -321,28 +327,44 @@ static void grant(Engine *e) {
 
 /* ── Device jobs ──────────────────────────────────────────────────────── */
 
-static int dev_submit(EngineShared *sh, void (*fn)(void *), void *arg, xtc_pid_t to, uint64_t tag) {
-    int rc = sh->device_ops ? sh->device_ops->submit(sh->device_ctx, fn, arg, to, tag)
-                            : device_worker_submit(sh->device, fn, arg, to, tag);
+/* 1 when device d exists (a worker, or a simulated device). */
+static int dev_present(const EngineShared *sh, int d) {
+    return sh->device_ops ? sh->device_ctx[d] != NULL : sh->device[d] != NULL;
+}
+
+/* The device the batch core's jobs run on: gpu0 when there is one (the
+ * core's last part is its), else cpu0. */
+static int core_device(const EngineShared *sh) {
+    return dev_present(sh, 1) ? 1 : 0;
+}
+
+/* Hands fn(arg) to device d with the next tag (in e->device_tag on success). */
+static int dev_submit(EngineShared *sh, int d, void (*fn)(void *), void *arg, xtc_pid_t to) {
     Engine *e = sh->state;
-    if (rc == 0 && e && e->idle_since) {
+    uint64_t tag = ENGINE_TAG(e->tag_seq + 1, d);
+    int rc = sh->device_ops ? sh->device_ops->submit(sh->device_ctx[d], fn, arg, to, tag)
+                            : device_worker_submit(sh->device[d], fn, arg, to, tag);
+    if (rc != 0) return rc;
+    e->tag_seq++;
+    e->device_tag = tag;
+    if (e->idle_since[d]) {
         /* The device sat idle with work waiting from idle_since to now: the
          * engine's own latency between a step's completion and the next
          * submit (message hops, collect, planning). */
-        int64_t gap = xtc_clock_mono() - e->idle_since;
+        int64_t gap = xtc_clock_mono() - e->idle_since[d];
         hist_observe(&sh->idle_gap, (double)gap / 1e9);
-        atomic_fetch_add(&sh->idle_with_work_ns, gap);
-        e->idle_since = 0;
+        atomic_fetch_add(&sh->idle_with_work_ns[d], gap);
+        e->idle_since[d] = 0;
     }
-    return rc;
+    return 0;
 }
 
-/* Called when a device step's completion reaches the engine: the device is
- * idle from `done_at` until the next submit, if there is work for it (a
- * queued or running request). The gap is recorded by dev_submit. */
-static void note_device_done(Engine *e, int64_t done_at) {
+/* Called when a step's completion on device d reaches the engine: the
+ * device is idle from `done_at` until its next submit, if there is work for
+ * it (a queued or running request). The gap is recorded by dev_submit. */
+static void note_device_done(Engine *e, int d, int64_t done_at) {
     int work = e->q_head || e->exclusive || e->core_pending || e->core_jobs > 0;
-    e->idle_since = work ? done_at : 0;
+    e->idle_since[d] = work ? done_at : 0;
 }
 
 static int dev_idle(EngineShared *sh) {
@@ -350,12 +372,21 @@ static int dev_idle(EngineShared *sh) {
      * device still writes the core's buffers, or the core holds its rows. */
     const Engine *e = sh->state;
     if (e && (e->fence_pending || e->next_due)) return 0;
-    return sh->device_ops ? sh->device_ops->idle(sh->device_ctx) : device_worker_idle(sh->device);
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
+        if (!dev_present(sh, d)) continue;
+        int idle = sh->device_ops ? sh->device_ops->idle(sh->device_ctx[d])
+                                  : device_worker_idle(sh->device[d]);
+        if (!idle) return 0;
+    }
+    return 1;
 }
 
 static void dev_set_owner(EngineShared *sh, xtc_pid_t pid) {
-    if (sh->device_ops) sh->device_ops->set_owner(sh->device_ctx, pid);
-    else device_worker_set_owner(sh->device, pid);
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
+        if (!dev_present(sh, d)) continue;
+        if (sh->device_ops) sh->device_ops->set_owner(sh->device_ctx[d], pid);
+        else device_worker_set_owner(sh->device[d], pid);
+    }
 }
 
 static void device_run_exclusive(void *arg) {
@@ -525,7 +556,7 @@ static void submit_next(Engine *e) {
     add_pending_to_core(e);
     g_core_submit.core = sh->core;
     g_core_submit.in_flight = 0;
-    if (dev_submit(sh, device_run_core_next, &g_core_submit, xtc_self(), ++e->device_tag) == 0) {
+    if (dev_submit(sh, core_device(sh), device_run_core_next, &g_core_submit, xtc_self()) == 0) {
         e->next_due = 0;
         e->device_busy = 1;
         e->device_since = xtc_clock_mono();
@@ -545,7 +576,7 @@ static void kick_device(Engine *e) {
     xtc_pid_t self = xtc_self();
     if (e->exclusive && !e->running_exclusive) {
         EngineJob *job = e->exclusive;
-        if (dev_submit(sh, device_run_exclusive, job, self, ++e->device_tag) == 0) {
+        if (dev_submit(sh, 0, device_run_exclusive, job, self) == 0) {
             e->running_exclusive = job;
             e->device_busy = 1;
             e->device_since = xtc_clock_mono();
@@ -558,7 +589,7 @@ static void kick_device(Engine *e) {
     add_pending_to_core(e);
     if (!batch_core_busy(sh->core)) return;
     if (fence_path(sh)) { submit_next(e); return; }
-    if (dev_submit(sh, device_run_core, sh->core, self, ++e->device_tag) == 0) {
+    if (dev_submit(sh, core_device(sh), device_run_core, sh->core, self) == 0) {
         e->device_busy = 1;
         e->device_since = xtc_clock_mono();
     } else {
@@ -648,7 +679,7 @@ static void on_device_done(Engine *e) {
         }
     }
     /* Pipelined with a step on the GPU, the device is not idle. */
-    if (!in_flight) note_device_done(e, done_at);
+    if (!in_flight) note_device_done(e, ENGINE_TAG_DEVICE(e->device_tag), done_at);
     if (in_flight) {
         /* The next step is on the GPU (adopted above): hand its fence to the
          * waiter. The device stays busy until on_fence_done submits the next
@@ -689,7 +720,7 @@ static void on_fence_done(Engine *e, int rc) {
         if (dev_idle(e->sh)) finish_recovery(e);
         return;
     }
-    note_device_done(e, now);   /* the GPU is done; idle until submit_next's job */
+    note_device_done(e, ENGINE_TAG_DEVICE(e->device_tag), now);   /* the GPU is done; idle until submit_next's job */
     /* A step = its device job (collect of the previous + submit) and the GPU time. */
     if (e->device_since) {
         hist_observe(&e->sh->step_seconds, (double)(now - e->device_since) / 1e9);

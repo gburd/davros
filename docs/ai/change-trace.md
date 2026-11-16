@@ -117,6 +117,15 @@
   the prompt text after prefill; with logprobs it sends a record per prompt row from the row
   before's logits, which `gen_session_needs_logits` asks for, so such jobs run exclusive with
   the prefix cache off and `prefill_chunked` keeps every row's logits (32-row chunks).
+### 2026-11-16 — One device thread per device (ROADMAP 5.4 step 1)
+- `engine.h`: `EngineShared.device[ENGINE_MAX_DEVICES]` (and `device_ctx[]` for simulated
+  devices): `device[0]` = cpu0 (exclusive jobs, a CPU batch core), `device[1]` = gpu0 when the
+  batch core's last part is an accelerator's (`http_server.c start_devices`). A device job's
+  tag is `ENGINE_TAG(seq, device)`; idle-with-work time is kept per device. Still one device
+  job in flight at a time: the split's CPU part runs on gpu0's thread until the pipeline step.
+- `/metrics`: `davros_device_busy_seconds_total`, `davros_device_jobs_total` and
+  `davros_device_idle_with_work_seconds_total` have one series per device thread.
+
 ### 2026-11-16 — Device interface review fixes (ROADMAP 5.1, before merge)
 - `cli/device_setup.c`: with `--gpu-layers`, `fit_cpu_context` bounds the CPU part's KV
   (slots x context x the CPU layers' bytes per position at `--kv-type`) by

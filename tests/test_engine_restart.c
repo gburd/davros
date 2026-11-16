@@ -362,9 +362,9 @@ static int run_app(int max_restarts) {
     kids[2].policy = XTC_RESTART_TEMPORARY; kids[2].mailbox_cap = 65536;
     xtc_child_spec_t order[3] = { kids[2], kids[0], kids[1] };
     TEST_ASSERT(xtc_app_start(APP, order, 3) == XTC_OK, "start");
-    device_worker_set_loop(SH.device, xtc_app_loop(APP));
+    device_worker_set_loop(SH.device[0], xtc_app_loop(APP));
     int rc = xtc_app_run(APP);
-    device_worker_set_loop(SH.device, NULL);
+    device_worker_set_loop(SH.device[0], NULL);
     xtc_app_destroy(APP);
     APP = NULL;
     SH.reg = NULL;
@@ -376,11 +376,11 @@ static void setup(void) {
     SH.capacity = 1;
     SH.queue_timeout_s = 120;
     SH.run_exclusive = fake_exclusive;
-    SH.device = device_worker_start("test");
+    SH.device[0] = device_worker_start("test");
 }
 
 static void teardown(void) {
-    device_worker_stop_join(SH.device);
+    device_worker_stop_join(SH.device[0]);
     engine_shared_fini(&SH);
 }
 

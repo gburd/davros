@@ -525,27 +525,40 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             atomic_load(&ctx->engine.restarts),
             ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL,
             (unsigned long long)atomic_load(&ctx->engine.fence_waits));
-    /* The compute thread's busy time (device_worker_busy): divided by
-     * wall time, the share of time the device ran a job. */
+    /* Each device thread's busy time (device_worker_busy): divided by wall
+     * time, the share of time the device ran a job. cpu0 runs exclusive
+     * jobs and a CPU batch core; gpu0, when there is one, the batch core of
+     * a model whose last part is on the GPU. */
     size_t len = strlen(buf);
     {
-        int64_t busy_ns = 0, jobs = 0;
-        device_worker_busy(ctx->engine.device, &busy_ns, &jobs);
-        if (len < METRICS_CAP)
-            snprintf(buf + len, METRICS_CAP - len,
-                "# HELP davros_device_busy_seconds_total Seconds the compute thread spent running device jobs (a GPU step's submit and collect, or a CPU forward pass).\n"
-                "# TYPE davros_device_busy_seconds_total counter\n"
-                "davros_device_busy_seconds_total{device=\"%s\"} %.6f\n"
-                "# HELP davros_device_jobs_total Device jobs the compute thread ran.\n"
-                "# TYPE davros_device_jobs_total counter\n"
-                "davros_device_jobs_total{device=\"%s\"} %lld\n"
-                "# HELP davros_device_idle_with_work_seconds_total Seconds the device was idle while requests waited or ran: from a step's completion to the next submit.\n"
-                "# TYPE davros_device_idle_with_work_seconds_total counter\n"
-                "davros_device_idle_with_work_seconds_total{device=\"%s\"} %.6f\n",
-                ctx->gpu_part ? "gpu0" : "cpu0", (double)busy_ns / 1e9,
-                ctx->gpu_part ? "gpu0" : "cpu0", (long long)jobs,
-                ctx->gpu_part ? "gpu0" : "cpu0",
-                (double)atomic_load(&ctx->engine.idle_with_work_ns) / 1e9);
+        static const char *const help[3] = {
+            "# HELP davros_device_busy_seconds_total Seconds each device thread spent running device jobs (a GPU step's submit and collect, or a CPU forward pass).\n"
+            "# TYPE davros_device_busy_seconds_total counter\n",
+            "# HELP davros_device_jobs_total Device jobs each device thread ran.\n"
+            "# TYPE davros_device_jobs_total counter\n",
+            "# HELP davros_device_idle_with_work_seconds_total Seconds a device was idle while requests waited or ran: from a step's completion to its next submit.\n"
+            "# TYPE davros_device_idle_with_work_seconds_total counter\n" };
+        static const char *const name[ENGINE_MAX_DEVICES] = { "cpu0", "gpu0" };
+        for (int k = 0; k < 3; k++) {
+            if (len < METRICS_CAP) snprintf(buf + len, METRICS_CAP - len, "%s", help[k]);
+            len = strlen(buf);
+            for (int d = 0; d < ENGINE_MAX_DEVICES && len < METRICS_CAP; d++) {
+                if (d > 0 && !ctx->engine.device[d]) continue;
+                int64_t busy_ns = 0, jobs = 0;
+                device_worker_busy(ctx->engine.device[d], &busy_ns, &jobs);
+                if (k == 0)
+                    snprintf(buf + len, METRICS_CAP - len, "davros_device_busy_seconds_total{device=\"%s\"} %.6f\n",
+                             name[d], (double)busy_ns / 1e9);
+                else if (k == 1)
+                    snprintf(buf + len, METRICS_CAP - len, "davros_device_jobs_total{device=\"%s\"} %lld\n",
+                             name[d], (long long)jobs);
+                else
+                    snprintf(buf + len, METRICS_CAP - len,
+                             "davros_device_idle_with_work_seconds_total{device=\"%s\"} %.6f\n", name[d],
+                             (double)atomic_load(&ctx->engine.idle_with_work_ns[d]) / 1e9);
+                len = strlen(buf);
+            }
+        }
         len = strlen(buf);
         long long pool_ns = 0, pool_barrier_ns = 0, pool_n = 0;
         threadpool_load(ctx->engine.tp, &pool_ns, &pool_barrier_ns, &pool_n);
@@ -2448,6 +2461,34 @@ static void reaper_main(void *arg) {
     xtc_reg_reaper(xtc_app_registry(ctx->app));
 }
 
+/* The device threads (engine.h EngineShared.device): cpu0 always, gpu0
+ * when an accelerator holds the batch core's last part. Returns 0, or -1
+ * with none left running. */
+static int start_devices(ApiContext *ctx) {
+    EngineShared *sh = &ctx->engine;
+    sh->device[0] = device_worker_start("cpu0");
+    if (sh->device[0] && ctx->gpu_part && sh->core) {
+        sh->device[1] = device_worker_start("gpu0");
+        if (!sh->device[1]) {
+            device_worker_stop_join(sh->device[0]);
+            sh->device[0] = NULL;
+        }
+    }
+    return sh->device[0] ? 0 : -1;
+}
+
+static void set_devices_loop(ApiContext *ctx, xtc_loop_t *loop) {
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
+        if (ctx->engine.device[d]) device_worker_set_loop(ctx->engine.device[d], loop);
+}
+
+static void stop_devices(ApiContext *ctx) {
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
+        device_worker_stop_join(ctx->engine.device[d]);
+        ctx->engine.device[d] = NULL;
+    }
+}
+
 static void *app_thread_main(void *arg) {
     AppStart *as = (AppStart *)arg;
     ApiContext *ctx = as->ctx;
@@ -2493,7 +2534,7 @@ static void *app_thread_main(void *arg) {
              xtc_exec_class_create(loop, 1, 0, &ctx->cls_background) == XTC_OK;
         ctx->engine.sched_class = ctx->cls_stream;
         ctx->engine.loop = loop;   /* the engine spawns its GPU fence waiter here */
-        device_worker_set_loop(ctx->engine.device, loop);   /* completion fibers run here */
+        set_devices_loop(ctx, loop);   /* completion fibers run here */
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
         ctx->engine.reg = xtc_app_registry(app);
         if (ctx->server_config.debug_endpoints) debug_tail_start();
@@ -2639,8 +2680,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     if (!sh->on_hang) sh->on_hang = on_engine_hang;
     start_parallel(ctx);
     sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
-    sh->device = device_worker_start("cpu0");
-    if (!sh->device) {
+    if (start_devices(ctx) != 0) {
         xtc_gate_destroy(ctx->req_gate);
         ctx->req_gate = NULL;
         xtc_net_close(ctx->server_fd);
@@ -2670,7 +2710,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
         pthread_mutex_unlock(&as.mu);
         if (!ok) {
             pthread_join(ctx->app_thread, NULL);
-            device_worker_set_loop(sh->device, NULL);
+            set_devices_loop(ctx, NULL);
             if (ctx->app) xtc_app_destroy(ctx->app);
             ctx->app = NULL;
             ctx->engine.reg = NULL;
@@ -2680,8 +2720,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     pthread_mutex_destroy(&as.mu);
     if (!ok) {
         atomic_store(&ctx->running, 0);
-        device_worker_stop_join(sh->device);
-        sh->device = NULL;
+        stop_devices(ctx);
         xtc_gate_destroy(ctx->req_gate);
         ctx->req_gate = NULL;
         xtc_net_close(ctx->server_fd);
@@ -2776,7 +2815,7 @@ void api_server_stop(ApiContext *ctx) {
     /* The loop is stopped: a device job finishing from here reports on its
      * own thread (and nobody takes it), not through a fiber on a loop
      * about to be freed. */
-    device_worker_set_loop(ctx->engine.device, NULL);
+    set_devices_loop(ctx, NULL);
     if (ctx->app) xtc_app_destroy(ctx->app);   /* and its registry */
     ctx->app = NULL;
     ctx->engine.reg = NULL;
@@ -2786,8 +2825,7 @@ void api_server_stop(ApiContext *ctx) {
     /* No fiber is left, so the device thread finishes its job (if any) and
      * stops before main frees the model: the 2026-10-22 shutdown
      * use-after-free cannot happen. */
-    device_worker_stop_join(ctx->engine.device);
-    ctx->engine.device = NULL;
+    stop_devices(ctx);
     batch_core_destroy(ctx->engine.core);
     ctx->engine.core = NULL;
     engine_shared_fini(&ctx->engine);

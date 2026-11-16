@@ -325,7 +325,7 @@ static RunResult run_one(uint64_t seed) {
     SH.queue_timeout_s = 1 + (int)draw(3);
     SH.run_exclusive = run_exclusive;
     SH.device_ops = &SIM_OPS;
-    SH.device_ctx = &g_dev;
+    SH.device_ctx[0] = &g_dev;
     g_n_req = 6 + (int)draw(MAX_REQ - 6);
     g_kills = (int)draw(3);
     for (int i = 0; i < g_n_req; i++) {
