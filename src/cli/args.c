@@ -78,6 +78,11 @@ void print_usage(const char *prog_name) {
     printf("  --gpu-layers <n>    With --device vulkan: put the last n layers (and the output\n");
     printf("                      layer) on the GPU and the rest on the CPU; all (default)\n");
     printf("                      puts the whole model on the GPU, 0 none (llama.cpp's -ngl).\n");
+    printf("  --placement <p>     With --device vulkan, how the CPU and the GPU share the\n");
+    printf("                      model: single (the GPU alone, or the --gpu-layers split\n");
+    printf("                      run as a pipeline), data (each holds the whole model and\n");
+    printf("                      serves its own requests, split by measured speed), layers\n");
+    printf("                      (the --gpu-layers split as a two-group pipeline), auto.\n");
     printf("  --list-devices      List the Vulkan devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");
@@ -465,6 +470,13 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             else if (end != v && *end == '\0' && n >= 0 && n <= 1000000) args->gpu_layers = (int)n;
             else {
                 fprintf(stderr, "Error: --gpu-layers must be a number of layers (0 or more) or all\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--placement") == 0 && i + 1 < argc) {
+            args->placement = argv[++i];
+            if (strcmp(args->placement, "auto") != 0 && strcmp(args->placement, "single") != 0 &&
+                strcmp(args->placement, "data") != 0 && strcmp(args->placement, "layers") != 0) {
+                fprintf(stderr, "Error: --placement must be auto, single, data or layers\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--gpu-attention") == 0 && i + 1 < argc) {

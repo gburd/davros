@@ -96,8 +96,20 @@ static void test_gpu_layers(void) {
                 "default: all layers, no device");
 }
 
+/* --placement (2026-11-16): one of four modes, else an error; NULL by default. */
+static void test_placement(void) {
+    char *a1[] = {"prog", "--model", "m.gguf", "--placement", "data"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--placement", "rows"};
+    char *a3[] = {"prog", "--model", "m.gguf"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 5, a1) == TN_OK && strcmp(args.placement, "data") == 0, "--placement data");
+    TEST_ASSERT(parse_args(&args, 5, a2) != TN_OK, "--placement rows is refused");
+    TEST_ASSERT(parse_args(&args, 3, a3) == TN_OK && args.placement == NULL, "default: auto (NULL)");
+}
+
 int main(void) {
     RUN_TEST(test_gpu_layers);
+    RUN_TEST(test_placement);
     RUN_TEST(test_draft_model_flag_sets_path);
     RUN_TEST(test_draft_model_defaults_to_null);
     RUN_TEST(test_spec_length_flag_sets_value);

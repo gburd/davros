@@ -8,6 +8,8 @@
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
 
+#include <xtc_sync.h>
+
 #include <errno.h>
 #include <poll.h>
 #include <stdio.h>
@@ -17,6 +19,7 @@
 #include <unistd.h>
 
 #define API_MAX_PARTS_CORE 4   /* parts per model (api_server.h API_MAX_PARTS) */
+#define BATCH_CORE_MAX_GROUPS 2
 
 typedef struct {
     RunState    *s;
@@ -32,16 +35,25 @@ typedef struct {
  * n_parts when the step is done (or none is planned) and the next
  * iteration boundary comes. */
 typedef struct {
+    /* The parts [p0, p1) its steps run through and the slots [s0, s1) its
+     * jobs may take: every part and slot, or one route's (data mode). */
+    int        p0, p1, s0, s1;
     int       *row_tok, *row_pos;
     RunState **row_state;
-    int       *row_slot;
+    int       *row_slot;                   /* core slot of each row */
+    int       *part_slot;                  /* the slot as the route's parts number it */
     unsigned char *row_want;
     int       *order, *count;
     int        n_order;
     int        rows;                       /* rows of the step being run */
     int        last_rows;                  /* rows of the last completed step, for metrics */
-    int        stage;
+    int        stage;                      /* next part to begin, p0 .. p1 (p1: at the boundary) */
     int        in_flight;                  /* part stage - 1 began and returned a fence */
+    /* Data mode: the startup probe's step seconds at 1 and probe_rows rows,
+     * and measured / predicted step time (an average) that scales them. */
+    double     t1, tn, scale;
+    int        probe_rows;
+    atomic_llong started;                  /* jobs started here */
     float     *x;                          /* [max_rows][dim]: the hidden states between parts */
     int        failed;                     /* a part failed: the boundary ends the step's rows */
     unsigned   steps;                      /* steps completed (the last part collected) */
@@ -61,8 +73,12 @@ struct BatchCore {
 
     Slot *slots;
     SpecBatchScratch sb;
-    Group grp[2];
+    Group grp[BATCH_CORE_MAX_GROUPS];
     int   n_groups;
+    int   routes;                          /* > 1: data mode, one group per route */
+    /* Data mode: two routes' boundaries run on two device threads; this
+     * orders their admission, slot table and finish (one at a time). */
+    xtc_amutex_t *mu;
     float *logits;
 
     /* Added by the engine (LIFO, lock-free; batch_core_add), taken in FIFO
@@ -154,10 +170,10 @@ static long long kv_after(const BatchCore *bc, int idx, const BatchCoreJob *job)
  * template and "Request " (26 tokens) all went to one slot, each overwrote
  * the last one's prefix, and repeating a prompt reused 26 of 516 tokens
  * while the other slots sat empty. */
-static int pick_slot(BatchCore *bc, const BatchCoreJob *job, int *match_out) {
+static int pick_slot(BatchCore *bc, int s0, int s1, const BatchCoreJob *job, int *match_out) {
     int empty = -1, keep = -1, keep_m = 0, any = -1, any_m = -1;
     long long budget = bc->opt.kv_budget_tokens;
-    for (int i = 0; i < bc->opt.n_slots; i++) {
+    for (int i = s0; i < s1; i++) {
         Slot *sl = &bc->slots[i];
         if (sl->job) continue;
         int held = sl->pc ? sl->pc->n : 0;
@@ -203,6 +219,12 @@ static int kv_make_room(BatchCore *bc, int idx, int match, const BatchCoreJob *j
     }
 }
 
+static int slot_group(const BatchCore *bc, int idx) {
+    for (int g = 0; g < bc->n_groups; g++)
+        if (idx >= bc->grp[g].s0 && idx < bc->grp[g].s1 && bc->routes > 1) return g;
+    return -1;
+}
+
 static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     Slot *sl = &bc->slots[idx];
     sl->s->current_pos = 0;       /* every request is a fresh conversation */
@@ -211,10 +233,14 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
                       job->use_cache ? bc->pstore : NULL);
     sl->job = job;
     sl->admit_seq = ++bc->seq;
-    /* The group with fewer jobs. A group plans its rows at its own
-     * boundary, so a job that joins a group mid-step waits for the next. */
-    int g = bc->n_groups > 1 && atomic_load(&bc->grp[1].n_jobs) < atomic_load(&bc->grp[0].n_jobs) ? 1 : 0;
+    /* Data mode: the slot's route. Pipeline: the group with fewer jobs. A
+     * group plans its rows at its own boundary, so a job that joins a
+     * group mid-step waits for the next. */
+    int g = slot_group(bc, idx);
+    if (g < 0)
+        g = bc->n_groups > 1 && atomic_load(&bc->grp[1].n_jobs) < atomic_load(&bc->grp[0].n_jobs) ? 1 : 0;
     atomic_fetch_add(&bc->grp[g].n_jobs, 1);
+    atomic_fetch_add(&bc->grp[g].started, 1);
     atomic_store(&job->group, g);
     atomic_fetch_add(&bc->n_active, 1);
     atomic_fetch_sub(&bc->n_waiting, 1);
@@ -236,11 +262,46 @@ static void take_inbox(BatchCore *bc) {
     bc->pend_tail = fifo;
 }
 
+/* Data mode: predicted step seconds of group g at n rows, from the
+ * startup probe (linear between 1 and probe_rows rows) and the measured
+ * scale. */
+static double route_step(const Group *gr, int n) {
+    if (n <= 0) return 0;
+    double t = gr->probe_rows > 1 ? gr->t1 + (gr->tn - gr->t1) * (n - 1) / (gr->probe_rows - 1) : gr->t1;
+    return t * gr->scale;
+}
+
+/* Data mode: the route where one more decoding row adds the most tokens
+ * per second, among those with a free slot; -1 when none has one. */
+static int pick_route(const BatchCore *bc) {
+    int best = -1;
+    double best_gain = 0;
+    for (int g = 0; g < bc->n_groups; g++) {
+        const Group *gr = &bc->grp[g];
+        int n = 0, free_slot = 0;
+        for (int i = gr->s0; i < gr->s1; i++) {
+            if (bc->slots[i].job) n++;
+            else free_slot = 1;
+        }
+        if (!free_slot) continue;
+        double now = n ? n / route_step(gr, n) : 0, next = (n + 1) / route_step(gr, n + 1);
+        if (best < 0 || next - now > best_gain) { best = g; best_gain = next - now; }
+    }
+    return best;
+}
+
 static void admit(BatchCore *bc) {
     take_inbox(bc);
     for (;;) {
+        int s0 = 0, s1 = bc->opt.n_slots;
+        if (bc->routes > 1) {
+            int g = pick_route(bc);
+            if (g < 0) return;
+            s0 = bc->grp[g].s0;
+            s1 = bc->grp[g].s1;
+        }
         int free_slots = 0;
-        for (int i = 0; i < bc->opt.n_slots; i++) if (!bc->slots[i].job) free_slots++;
+        for (int i = s0; i < s1; i++) if (!bc->slots[i].job) free_slots++;
         if (!free_slots) return;
         if (!bc->staged) {
             BatchCoreJob *j = bc->pend_head;
@@ -265,7 +326,7 @@ static void admit(BatchCore *bc) {
             bc->staged = j;
         }
         int match = 0;
-        int idx = pick_slot(bc, bc->staged, &match);
+        int idx = pick_slot(bc, s0, s1, bc->staged, &match);
         if (!kv_make_room(bc, idx, match, bc->staged)) return;   /* wait for a finish */
         BatchCoreJob *j = bc->staged;
         bc->staged = NULL;
@@ -304,7 +365,7 @@ static int plan(BatchCore *bc, int gi) {
     for (int pass = 0; pass < 2 && rows < cap; pass++) {
         for (;;) {
             int pick = -1;
-            for (int i = 0; i < n_slots; i++) {
+            for (int i = gr->s0; i < gr->s1; i++) {
                 Slot *sl = &bc->slots[i];
                 if (!sl->job || atomic_load(&sl->job->group) != gi || count[i] || sl->job->g.done) continue;
                 if (gen_session_needs_logits(&sl->job->g) != (pass == 0)) continue;
@@ -317,6 +378,7 @@ static int plan(BatchCore *bc, int gi) {
             for (int k = 0; k < n; k++) {
                 gr->row_state[rows + k] = bc->slots[pick].s;
                 gr->row_slot[rows + k] = pick;
+                gr->part_slot[rows + k] = pick - (bc->routes > 1 ? gr->s0 : 0);
                 gr->row_want[rows + k] = (g->step + k >= g->n_prompt - 1);
             }
             count[pick] = n;
@@ -378,7 +440,7 @@ static void stage_failed(BatchCore *bc, int gi) {
     Group *gr = &bc->grp[gi];
     fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(TN_ERR_UNSUPPORTED));
     gr->failed = 1;
-    gr->stage = bc->opt.n_parts;
+    gr->stage = gr->p1;
 }
 
 
@@ -389,7 +451,7 @@ static void stage_failed(BatchCore *bc, int gi) {
  * group's), or, after the last part, the logits, sampled in place. */
 static void stage_collect(BatchCore *bc, int gi) {
     Group *gr = &bc->grp[gi];
-    int p = gr->stage - 1, last = p == bc->opt.n_parts - 1;
+    int p = gr->stage - 1, last = p == gr->p1 - 1;
     gr->in_flight = 0;
     float *out = bc->opt.ops[p]->end(bc->opt.part[p]);
     if (!last && out) memcpy(gr->x, out, (size_t)gr->rows * (size_t)bc->cfg->dim * sizeof(float));
@@ -403,6 +465,12 @@ static void stage_collect(BatchCore *bc, int gi) {
         gr->steps++;
         gr->last_rows = gr->rows;
         gr->last_secs = now_s() - gr->t_plan;
+        if (bc->routes > 1 && gr->rows > 0 && gr->rows <= gr->probe_rows) {
+            /* measured / predicted, averaged over about 16 decode-sized
+             * steps (the probe says nothing about long prompt chunks) */
+            double ratio = gr->last_secs / (route_step(gr, gr->rows) / gr->scale);
+            gr->scale += (ratio - gr->scale) / 16;
+        }
         return;
     }
     if (!out) stage_failed(bc, gi);
@@ -414,8 +482,8 @@ static void stage_collect(BatchCore *bc, int gi) {
 static int stage_begin(BatchCore *bc, int gi, int *fd) {
     Group *gr = &bc->grp[gi];
     int p = gr->stage;
-    DvStep st = { gr->rows, p == 0 ? gr->row_tok : NULL, p == 0 ? NULL : gr->x, gr->row_pos,
-                  gr->row_slot, p == bc->opt.n_parts - 1 ? gr->row_want : NULL };
+    DvStep st = { gr->rows, p == gr->p0 ? gr->row_tok : NULL, p == gr->p0 ? NULL : gr->x, gr->row_pos,
+                  gr->part_slot, p == gr->p1 - 1 ? gr->row_want : NULL };
     *fd = -1;
     if (bc->opt.ops[p]->begin(bc->opt.part[p], &st, fd) != 0) {
         stage_failed(bc, gi);
@@ -465,7 +533,7 @@ static int boundary(BatchCore *bc, int gi) {
         bc->grp[gi].failed = 0;
     }
     /* A job whose client stopped listening ends now, even mid-prompt. */
-    for (int i = 0; i < bc->opt.n_slots; i++) {
+    for (int i = bc->grp[gi].s0; i < bc->grp[gi].s1; i++) {
         BatchCoreJob *j = bc->slots[i].job;
         if (j && atomic_load(&j->group) == gi && atomic_load(j->abort) && !j->g.done) {
             j->g.finish = GEN_FINISH_CANCELLED;
@@ -480,7 +548,7 @@ static int boundary(BatchCore *bc, int gi) {
         atomic_fetch_sub(&bc->n_waiting, 1);
         push_done(bc, j);
     }
-    for (int i = 0; i < bc->opt.n_slots; i++) {
+    for (int i = bc->grp[gi].s0; i < bc->grp[gi].s1; i++) {
         Slot *sl = &bc->slots[i];
         if (!sl->job || !sl->job->g.done || atomic_load(&sl->job->group) != gi) continue;
         BatchCoreJob *j = sl->job;
@@ -507,7 +575,7 @@ void batch_core_iterate(BatchCore *bc) {
         int crossed = 0;
         for (;;) {
             const Group *gr = &bc->grp[g];
-            int at_boundary = gr->stage == bc->opt.n_parts && !gr->in_flight, collect, fd;
+            int at_boundary = gr->stage == gr->p1 && !gr->in_flight, collect, fd;
             if (at_boundary && crossed) break;
             int d = batch_core_next(bc, g, &collect);
             if (d < 0) break;
@@ -519,7 +587,7 @@ void batch_core_iterate(BatchCore *bc) {
 
 int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
     Group *gr = &bc->grp[gi];
-    int n = bc->opt.n_parts, last_dev = part_device(bc, n - 1);
+    int n = bc->opt.n_parts, p1 = gr->p1, last_dev = n ? part_device(bc, p1 - 1) : 0;
     *fence_fd = -1;
     if (!n) {   /* no parts: one CPU iteration */
         if (boundary(bc, 0)) step_cpu(bc);
@@ -535,18 +603,22 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
         int completed = 0;
         if (gr->in_flight) {
             stage_collect(bc, gi);
-            completed = gr->stage == n;
+            completed = gr->stage == p1;
         }
         /* Step 2: at the end of a step (or with none planned), the
          * boundary: the last part's device only, so the slot table and
          * sampling stay on one thread. Then plan the next step. */
-        if (gr->stage == n) {
+        if (gr->stage == p1) {
             if (d != last_dev) return 0;
+            /* Data mode: the other route's boundary may be admitting into
+             * this route's slots on its thread. */
+            if (bc->mu) (void)xtc_amutex_lock(bc->mu, -1);
             int more = boundary(bc, gi);
-            if (completed && !resumed) return 0;
+            int go = !(completed && !resumed) && more && plan(bc, gi) > 0;
+            if (bc->mu) (void)xtc_amutex_unlock(bc->mu);
+            if (!go) return 0;
             resumed = 0;
-            if (!more || plan(bc, gi) == 0) return 0;
-            gr->stage = 0;
+            gr->stage = gr->p0;
             gr->t_plan = now_s();
         }
         /* Step 3: begin the next stage if it is this device's and its part
@@ -569,16 +641,23 @@ int batch_core_next(const BatchCore *bc, int gi, int *collect) {
         *collect = 1;
         return part_device(bc, gr->stage - 1);
     }
-    if (gr->stage < n) return part_held(bc, gr->stage, gi) ? -1 : part_device(bc, gr->stage);
+    if (gr->stage < gr->p1) return part_held(bc, gr->stage, gi) ? -1 : part_device(bc, gr->stage);
     /* At the boundary: work if the group has jobs, or if jobs wait to start
-     * (group 0 admits them; the boundary gives each to a group). */
-    int admit = gi == 0 && atomic_load(&bc->n_waiting) > 0 &&
-                atomic_load(&bc->n_active) < bc->opt.n_slots;
-    if (atomic_load(&gr->n_jobs) > 0 || gr->failed || admit) return part_device(bc, n - 1);
+     * and may land here (pipeline: group 0 admits them and the boundary
+     * gives each to a group; data mode: any route, while its slots are not
+     * all taken). */
+    int admit = atomic_load(&bc->n_waiting) > 0 &&
+                (bc->routes > 1 ? atomic_load(&gr->n_jobs) < gr->s1 - gr->s0
+                                : gi == 0 && atomic_load(&bc->n_active) < bc->opt.n_slots);
+    if (atomic_load(&gr->n_jobs) > 0 || gr->failed || admit) return part_device(bc, gr->p1 - 1);
     return -1;
 }
 
 int batch_core_groups(const BatchCore *bc) { return bc ? bc->n_groups : 0; }
+
+long long batch_core_started(const BatchCore *bc, int g) {
+    return bc && g < bc->n_groups ? atomic_load(&bc->grp[g].started) : 0;
+}
 
 int batch_core_gpu(const BatchCore *bc) { return bc && bc->opt.n_parts > 0; }
 
@@ -655,7 +734,7 @@ void batch_core_reset(BatchCore *bc) {
         Group *gr = &bc->grp[g];
         if (gr->in_flight) (void)bc->opt.ops[gr->stage - 1]->end(bc->opt.part[gr->stage - 1]);
         gr->in_flight = 0;
-        gr->stage = bc->opt.n_parts;
+        gr->stage = gr->p1;
         atomic_store(&gr->n_jobs, 0);
         gr->n_order = gr->rows = 0;
     }
@@ -674,11 +753,12 @@ static void free_all(BatchCore *bc) {
         free(bc->slots);
     }
     spec_batch_scratch_free(&bc->sb);
-    for (int g = 0; g < 2; g++) {
+    for (int g = 0; g < BATCH_CORE_MAX_GROUPS; g++) {
         Group *gr = &bc->grp[g];
         free(gr->row_tok); free(gr->row_pos); free(gr->row_state); free(gr->row_slot);
-        free(gr->row_want); free(gr->order); free(gr->count); free(gr->x);
+        free(gr->part_slot); free(gr->row_want); free(gr->order); free(gr->count); free(gr->x);
     }
+    if (bc->mu) xtc_amutex_destroy(bc->mu);
     free(bc->logits);
     free(bc);
 }
@@ -690,14 +770,16 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     gr->row_pos = (int *)malloc((size_t)rows * sizeof(int));
     gr->row_state = (RunState **)malloc((size_t)rows * sizeof(RunState *));
     gr->row_slot = (int *)malloc((size_t)rows * sizeof(int));
+    gr->part_slot = (int *)malloc((size_t)rows * sizeof(int));
     gr->row_want = (unsigned char *)malloc((size_t)rows);
     gr->order = (int *)malloc((size_t)n * sizeof(int));
     gr->count = (int *)malloc((size_t)n * sizeof(int));
-    if (bc->opt.n_parts > 1)
+    if (gr->p1 - gr->p0 > 1)
         gr->x = (float *)malloc((size_t)rows * (size_t)bc->cfg->dim * sizeof(float));
-    gr->stage = bc->opt.n_parts;
-    return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->row_want &&
-           gr->order && gr->count && (bc->opt.n_parts <= 1 || gr->x);
+    gr->stage = gr->p1;
+    gr->scale = 1.0;
+    return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->part_slot &&
+           gr->row_want && gr->order && gr->count && (gr->p1 - gr->p0 <= 1 || gr->x);
 }
 
 BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
@@ -705,21 +787,37 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
                              PromptStore *pstore, const MoEConfig *mc,
                              Tokenizer *tok, ThreadPool *tp, const BatchCoreOptions *opt) {
     if (!cfg || !w || !slot0 || !slot0_cache || !tok || !opt || opt->n_slots < 1 ||
-        opt->max_batch_rows < opt->n_slots || !batch_core_supported(w, mc) ||
+        opt->max_batch_rows < (opt->routes > 1 ? opt->n_slots / opt->routes : opt->n_slots) ||
+        !batch_core_supported(w, mc) ||
         opt->n_parts < 0 || opt->n_parts > API_MAX_PARTS_CORE || (opt->n_parts > 0 && (!opt->ops || !opt->part)) ||
-        opt->groups < 0 || opt->groups > 2 || (opt->groups == 2 && opt->n_parts < 2))
+        opt->groups < 0 || opt->groups > 2 || (opt->groups == 2 && opt->n_parts < 2) ||
+        opt->routes < 0 || opt->routes > BATCH_CORE_MAX_GROUPS ||
+        (opt->routes > 1 && (!opt->route_part || !opt->route_slot || !opt->route_t1 || !opt->route_tn)))
         return NULL;
     BatchCore *bc = (BatchCore *)calloc(1, sizeof(*bc));
     if (!bc) return NULL;
     bc->cfg = cfg; bc->w = w; bc->mc = mc; bc->tok = tok; bc->tp = tp; bc->pstore = pstore;
     bc->opt = *opt;
-    bc->n_groups = opt->groups == 2 ? 2 : 1;
+    bc->routes = opt->routes > 1 ? opt->routes : 1;
+    bc->n_groups = bc->routes > 1 ? bc->routes : opt->groups == 2 ? 2 : 1;
     int n = opt->n_slots, rows = opt->max_batch_rows;
+    for (int g = 0; g < bc->n_groups; g++) {
+        Group *gr = &bc->grp[g];
+        if (bc->routes > 1) {
+            gr->p0 = opt->route_part[g]; gr->p1 = opt->route_part[g + 1];
+            gr->s0 = opt->route_slot[g]; gr->s1 = opt->route_slot[g + 1];
+            gr->t1 = opt->route_t1[g]; gr->tn = opt->route_tn[g];
+            gr->probe_rows = opt->route_probe_rows;
+        } else {
+            gr->p0 = 0; gr->p1 = opt->n_parts; gr->s0 = 0; gr->s1 = n;
+        }
+    }
     bc->slots = (Slot *)calloc((size_t)n, sizeof(Slot));
     bc->logits = (float *)malloc((size_t)n * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
     int ok = bc->slots && bc->logits && spec_batch_scratch_alloc(&bc->sb, cfg, rows) == TN_OK;
     for (int g = 0; ok && g < bc->n_groups; g++) ok = group_alloc(bc, g, rows, n);
+    if (ok && bc->routes > 1) ok = xtc_amutex_create(&bc->mu) == XTC_OK;
     for (int p = 0; p < API_MAX_PARTS_CORE; p++) atomic_store(&bc->holder[p], -1);
     if (ok && !slot0_cache->tokens) prefix_cache_init(slot0_cache, slot0->max_seq_len);
     for (int i = 0; ok && i < n; i++) {

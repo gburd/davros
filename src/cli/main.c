@@ -972,7 +972,8 @@ int main(int argc, char **argv) {
         if (args.device && strcmp(args.device, "cpu") != 0) {
             int slots = args.parallel > 1 ? args.parallel : 1;
             DeviceSetupOptions dso = { args.device, args.gpu_layers, args.gpu_attention, args.model_path, slots,
-                                       args.parallel_batch > slots ? args.parallel_batch : slots };
+                                       args.parallel_batch > slots ? args.parallel_batch : slots,
+                                       args.placement };
             if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
         }
 

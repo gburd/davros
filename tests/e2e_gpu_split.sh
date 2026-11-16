@@ -15,8 +15,13 @@
 #     context_length), and four (128 each, under the 256 floor) are refused;
 #   - the layer pipeline (--parallel 8: the CPU part of one group beside the
 #     GPU part of the other): 8 concurrent greedy requests give the same
-#     replies as with DAVROS_PIPELINE=0 (the parts one after the other), and
-#     both device threads (cpu0, gpu0) report busy time.
+#     replies as with --placement single (the parts one after the other), and
+#     both device threads (cpu0, gpu0) report busy time;
+#   - --placement data (the whole model on the CPU and on the GPU, each
+#     serving its own requests): the startup probe is logged, 8 concurrent
+#     greedy replies are the CPU server's or the all-GPU server's for that
+#     prompt (each request is served whole on one device), and
+#     davros_placement_requests_total counts 8.
 # Skips (exit 0) when ./davros has no Vulkan module or device.
 # Usage: tests/e2e_gpu_split.sh <model.gguf> [gpu-layers, default 12]
 set -u
@@ -159,7 +164,7 @@ for t in ts: t.join()
 print("\n".join(o if o is not None else "<no reply>" for o in out))
 PY
 }
-DAVROS_PIPELINE=0 start_server --device vulkan --gpu-layers "$GL" --parallel 8 || exit 1
+start_server --device vulkan --gpu-layers "$GL" --parallel 8 --placement single || exit 1
 serial=$(ask8)
 stop_server
 start_server --device vulkan --gpu-layers "$GL" --parallel 8 || exit 1
@@ -178,6 +183,32 @@ if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) > 0 and float(sys.ar
     pass "pipeline: both device threads busy: $(grep '^davros_device_busy_seconds_total' "$TMP/metrics8.txt" | tr '\n' ' ')"
 else
     fail "pipeline device busy: $(grep '^davros_device_busy' "$TMP/metrics8.txt")"
+fi
+
+start_server --device vulkan --parallel 8 || exit 1
+gpu8=$(ask8)
+stop_server
+start_server --parallel 8 || exit 1
+cpu8=$(ask8)
+stop_server
+start_server --device vulkan --parallel 8 --placement data || exit 1
+data8=$(ask8)
+curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics-data.txt"
+stop_server
+ok=1
+for i in 1 2 3 4 5 6 7 8; do
+    d=$(sed -n "${i}p" <<< "$data8"); g=$(sed -n "${i}p" <<< "$gpu8"); c=$(sed -n "${i}p" <<< "$cpu8")
+    if [ "$d" != "$g" ] && [ "$d" != "$c" ]; then
+        ok=0; echo "    request $i: data '$d' / gpu '$g' / cpu '$c'"
+    fi
+done
+if [ "$ok" = 1 ]; then pass "placement data: every reply is its device's (CPU or GPU server)"
+else fail "placement data: a reply matches neither device"; fi
+reqs=$(sed -n 's/^davros_placement_requests_total{device="[a-z0-9]*"} //p' "$TMP/metrics-data.txt" | paste -sd+ | bc)
+if [ "$reqs" = 8 ] && grep -q '^\[placement\] .*decode step' "$TMP/server.log"; then
+    pass "placement data: probe logged, $(grep '^davros_placement_requests_total' "$TMP/metrics-data.txt" | tr '\n' ' ')"
+else
+    fail "placement data: requests $reqs, $(grep -c '^\[placement\]' "$TMP/server.log") probe lines"
 fi
 
 echo ""

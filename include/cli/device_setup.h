@@ -18,6 +18,7 @@ typedef struct {
     const char *model_path;     /* the model file (its size estimates the weights) */
     int         slots;          /* --parallel */
     int         rows;           /* rows per step */
+    const char *placement;      /* --placement auto|single|data|layers (NULL = auto) */
 } DeviceSetupOptions;
 
 /* Opens the device and creates the parts on ctx (part_ops, part_dev, parts,

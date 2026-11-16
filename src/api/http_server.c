@@ -599,14 +599,30 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                 unsigned long long ns = 0, steps = 0;
                 ctx->part_ops[i]->busy(ctx->part_dev[i], &ns, &steps);
                 int cpu = strcmp(ctx->part_ops[i]->name, "cpu") == 0;
-                /* device_setup's split: the last part holds the last gpu_layers. */
-                int l1 = i == ctx->n_parts - 1 ? ctx->cfg->n_layers : ctx->cfg->n_layers - ctx->gpu_layers;
+                /* device_setup's split: the last part holds the last
+                 * gpu_layers; in data mode every part the whole model. */
+                int data = ctx->placement && strcmp(ctx->placement, "data") == 0;
+                if (data) l0 = 0;
+                int l1 = data || i == ctx->n_parts - 1 ? ctx->cfg->n_layers : ctx->cfg->n_layers - ctx->gpu_layers;
                 snprintf(buf + len, METRICS_CAP - len,
                          "davros_part_busy_seconds_total{device=\"%s%d\",layers=\"%d-%d\"} %.6f\n",
                          cpu ? "cpu" : "gpu", cpu ? n_cpu++ : n_gpu++, l0, l1 - 1, (double)ns / 1e9);
                 len = strlen(buf);
                 l0 = l1;
             }
+        }
+    }
+    /* --placement data: requests each device's copy of the model started. */
+    if (ctx->engine.core && batch_core_groups(ctx->engine.core) > 1 && ctx->placement &&
+        strcmp(ctx->placement, "data") == 0 && len < METRICS_CAP) {
+        snprintf(buf + len, METRICS_CAP - len,
+                 "# HELP davros_placement_requests_total Requests each device's copy of the model started (--placement data).\n"
+                 "# TYPE davros_placement_requests_total counter\n");
+        len = strlen(buf);
+        for (int g = 0; g < batch_core_groups(ctx->engine.core) && len < METRICS_CAP; g++) {
+            snprintf(buf + len, METRICS_CAP - len, "davros_placement_requests_total{device=\"%s\"} %lld\n",
+                     ctx->part_device[g] ? "gpu0" : "cpu0", batch_core_started(ctx->engine.core, g));
+            len = strlen(buf);
         }
     }
     /* 2026-11-10 serving metrics and engine internals. */
@@ -2770,22 +2786,40 @@ static void start_parallel(ApiContext *ctx) {
          * larger pool --kv-ram-fraction of free memory holds. */
         long long budget = kv_strategy_budget_tokens(ctx->cfg, ctx->moe_cfg, tn_get_free_ram());
         if (budget < ctx->run_state->max_seq_len) budget = ctx->run_state->max_seq_len;
-        BatchCoreOptions o = { want, rows, budget, NULL, NULL, 0, NULL, 1 };
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = want; o.max_batch_rows = rows; o.kv_budget_tokens = budget; o.groups = 1;
+        static int route_part[3], route_slot[3];
         if (ctx->n_parts) {
             o.ops = ctx->part_ops;
             o.part = ctx->parts;
             o.n_parts = ctx->n_parts;
             o.kv_budget_tokens = 0;          /* the parts' KV was sized when they were created */
-            /* A CPU + GPU split runs as a two-group pipeline: each part on
-             * its device's thread (cpu0 / gpu0), the CPU stage of one group
-             * beside the GPU stage of the other. DAVROS_PIPELINE=0 runs the
-             * parts one after the other on gpu0's thread. */
-            const char *pv = getenv("DAVROS_PIPELINE");
-            int pipeline = ctx->n_parts > 1 && want > 1 && !(pv && strcmp(pv, "0") == 0);
+            /* --placement layers: a CPU + GPU split runs as a two-group
+             * pipeline, each part on its device's thread (cpu0 / gpu0), the
+             * CPU stage of one group beside the GPU stage of the other.
+             * single: the parts one after the other on gpu0's thread.
+             * data: the CPU's whole model and the GPU's, each a route with
+             * --parallel slots of its own; --parallel requests in all,
+             * each on the route that gains the most from it. */
+            int data = ctx->placement && strcmp(ctx->placement, "data") == 0 && ctx->n_parts == 2;
+            int pipeline = !data && ctx->n_parts > 1 && want > 1 &&
+                           !(ctx->placement && strcmp(ctx->placement, "single") == 0);
             for (int i = 0; i < ctx->n_parts; i++)
-                ctx->part_device[i] = pipeline && strcmp(ctx->part_ops[i]->name, "cpu") == 0 ? 0 : 1;
+                ctx->part_device[i] = (pipeline || data) && strcmp(ctx->part_ops[i]->name, "cpu") == 0 ? 0 : 1;
             o.device = ctx->part_device;
             o.groups = pipeline ? 2 : 1;
+            if (data) {
+                route_part[0] = 0; route_part[1] = 1; route_part[2] = 2;
+                route_slot[0] = 0; route_slot[1] = want; route_slot[2] = 2 * want;
+                o.n_slots = 2 * want;
+                o.routes = 2;
+                o.route_part = route_part;
+                o.route_slot = route_slot;
+                o.route_t1 = ctx->probe_t1;
+                o.route_tn = ctx->probe_tn;
+                o.route_probe_rows = ctx->probe_rows;
+            }
         }
         ctx->engine.core = batch_core_create(ctx->cfg, ctx->weights, ctx->run_state,
                                              &ctx->prefix_cache, &ctx->prompt_store,

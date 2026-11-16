@@ -102,7 +102,9 @@ int main(void) {
 
     static PrefixCache pc;
     prefix_cache_init(&pc, M.state->max_seq_len);
-    BatchCoreOptions o = { N, 64, 0, NULL, NULL, 0, NULL, 1 };
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = N; o.max_batch_rows = 64; o.groups = 1;
     BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
     TEST_ASSERT(bc != NULL, "batch core with one slot per prompt");
     if (bc) {

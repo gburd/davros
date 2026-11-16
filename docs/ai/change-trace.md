@@ -117,6 +117,29 @@
   the prompt text after prefill; with logprobs it sends a record per prompt row from the row
   before's logits, which `gen_session_needs_logits` asks for, so such jobs run exclusive with
   the prefix cache off and `prefill_chunked` keeps every row's logits (32-row chunks).
+### 2026-11-16 — Rows by speed: --placement data (ROADMAP 5.4 step 3)
+- `BatchCoreOptions.routes` (2): route r = parts `[route_part[r], route_part[r+1])` and slots
+  `[route_slot[r], route_slot[r+1])`; each route is a group (`Group.p0/p1/s0/s1`), its parts see
+  slot `core slot - s0` (`Group.part_slot`). Admission (`pick_route`) takes the route whose next
+  row adds the most tokens per second, from a linear step-time model between the startup probe's
+  1-row and N-row step (`route_t1/tn`, `route_probe_rows`), scaled by measured / predicted over
+  decode-sized steps. A job stays on its route. Two routes' boundaries run on two device threads,
+  so boundary + plan run under an `xtc_amutex` (data mode only).
+- `device_setup`: `--placement data` creates the CPU's whole-model part and the GPU's (each
+  `--parallel` slots, CPU KV checked against `--kv-ram-fraction`) and probes both (best of 3 after
+  a warm-up; `[placement]` lines). `start_parallel`: 2 x `--parallel` core slots, capacity stays
+  `--parallel`. `--placement single|layers` replace `DAVROS_PIPELINE`.
+- `/metrics davros_placement_requests_total{device}`; `davros_part_busy_seconds_total` labels each
+  data-mode part `layers="0-(n-1)"`.
+- Tests: test_engine data mode (two whole-model CPU parts on two threads, route 1 probed 3x
+  slower: 7 vs 1 requests, text identical); test_args `--placement`; e2e_gpu_split 14 checks
+  (data-mode replies equal their device's server's; requests counted).
+- floki SmolLM2-1.7B probe: RTX 10.8 ms at 1 row, 20.6 ms at 16; CPU (10 threads) 34.7 / 237.6 ms.
+  The best c16 split (15 GPU + 1 CPU) is +0.5% over the GPU alone, and data mode put every
+  request on the GPU. Iris Xe (vulkan:0) c16 under load: GPU alone 72.3 tok/s, data 42.9 (one CPU
+  request; the CPU's load slowed the iGPU, same die): the probe must measure both devices running
+  at once (the planner, next).
+
 ### 2026-11-16 — Two-group layer pipeline for a CPU + GPU split (ROADMAP 5.4 step 2)
 - `batch_core.c`: active jobs form `opt.groups` groups (2 for the pipeline); each `Group` has its
   own row arrays, `x` hidden-state buffer (a part's output is copied there on collect: the next

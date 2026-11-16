@@ -112,6 +112,15 @@ typedef struct {
     DvPart          *parts[API_MAX_PARTS];
     int              part_device[API_MAX_PARTS];   /* engine device (0 cpu0, 1 gpu0) per part */
     int              n_parts;
+    /* --placement (2026-11-16, ROADMAP 5.4): "single" (the GPU alone, or a
+     * --gpu-layers split run one part after the other), "layers" (the split
+     * as a two-group pipeline) or "data" (parts[0] the whole model on the
+     * CPU, parts[1] on the GPU, each serving its own requests). Data mode's
+     * startup probe: step seconds at 1 row and at probe_rows rows per part. */
+    const char      *placement;
+    double           probe_t1[API_MAX_PARTS], probe_tn[API_MAX_PARTS];
+    int              probe_rows;
+    int              parts_slots;  /* KV slots each part was created with (--parallel) */
     const DvBackendOps *gpu_ops;
     DvDevice        *gpu_dev;
     DvPart          *gpu_part;

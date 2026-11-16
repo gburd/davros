@@ -14,7 +14,11 @@
  *   - the layer pipeline (ROADMAP 5.4): the model as two CPU parts, part 0
  *     on device 0's thread and part 1 on device 1's, two groups: 8
  *     concurrent greedy requests give the same text as with one group
- *     (the parts one after the other), and both device threads ran steps.
+ *     (the parts one after the other), and both device threads ran steps;
+ *   - rows by speed (data mode): two whole-model CPU parts as two routes on
+ *     two device threads, one probed 3x slower: 8 concurrent greedy
+ *     requests give the one-group text, both routes serve requests, and
+ *     the faster route takes more of them.
  *
  * The engine and the "request" procs run on one xtc_app loop; exclusive jobs
  * use a fake runner (pieces on a timer) so the queue tests need no model.
@@ -455,8 +459,8 @@ static int g_phase_rc;
 
 #define N_PIPE 8
 #define PIPE_TOK 24
-static char g_pipe_text[2][N_PIPE][4096];
-static int g_pipe_run;              /* 0: one group, 1: the pipeline */
+static char g_pipe_text[3][N_PIPE][4096];
+static int g_pipe_run;              /* 0: one group, 1: the pipeline, 2: data mode */
 
 static void pipe_request(void *arg) {
     BatchReq *r = (BatchReq *)arg;
@@ -500,7 +504,8 @@ static void pipeline_tests(void) {
         done &= req[i].t.done == 1 && req[i].out.pieces > 0;
         snprintf(g_pipe_text[g_pipe_run][i], sizeof(g_pipe_text[0][0]), "%s", req[i].out.text);
     }
-    TEST_ASSERT(done, g_pipe_run ? "pipeline: 8 concurrent requests finish" : "one group: 8 concurrent requests finish");
+    TEST_ASSERT(done, g_pipe_run == 2 ? "data mode: 8 concurrent requests finish"
+                      : g_pipe_run ? "pipeline: 8 concurrent requests finish" : "one group: 8 concurrent requests finish");
 }
 
 static void driver(void *arg) {
@@ -559,7 +564,10 @@ static void pipeline_phase(PrefixCache *pc) {
     TEST_ASSERT(part[0] && part[1], "the model as two CPU parts");
     for (g_pipe_run = 0; part[0] && part[1] && g_pipe_run < 2; g_pipe_run++) {
         prefix_cache_init(pc, M.state->max_seq_len);
-        BatchCoreOptions o = { N_PIPE, N_PIPE * 8, 0, ops, part, 2, device, g_pipe_run ? 2 : 1 };
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = N_PIPE; o.max_batch_rows = N_PIPE * 8; o.ops = ops; o.part = part; o.n_parts = 2;
+        o.device = device; o.groups = g_pipe_run ? 2 : 1;
         memset(&SH, 0, sizeof(SH));
         SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
         SH.slot0 = M.state; SH.slot0_cache = pc;
@@ -590,6 +598,59 @@ static void pipeline_phase(PrefixCache *pc) {
             same_text = 0;
         }
     TEST_ASSERT(same_text, "pipeline: greedy text == one group's, every request");
+    for (int i = 1; i >= 0; i--) {
+        if (part[i]) cpu->part_free(part[i]);
+        if (dev[i]) cpu->close(dev[i]);
+    }
+
+    /* Data mode: two whole-model parts, each a route with N_PIPE slots on
+     * its own device thread; route 1 probed 3x slower than route 0. */
+    for (int i = 0; i < 2; i++) {
+        DvPartSpec spec = { 0, n, N_PIPE, 256, N_PIPE * 8 };
+        cpu_backend_set_pool(i == 0 ? TP : tp1);
+        dev[i] = cpu->open(0, err, sizeof(err));
+        part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
+    }
+    TEST_ASSERT(part[0] && part[1], "the model twice, as two whole-model CPU parts");
+    if (part[0] && part[1]) {
+        static const int route_part[3] = { 0, 1, 2 }, route_slot[3] = { 0, N_PIPE, 2 * N_PIPE };
+        static const double t1[2] = { 0.010, 0.030 }, tn[2] = { 0.020, 0.060 };
+        g_pipe_run = 2;
+        prefix_cache_init(pc, M.state->max_seq_len);
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = 2 * N_PIPE; o.max_batch_rows = N_PIPE * 8; o.ops = ops; o.part = part; o.n_parts = 2;
+        o.device = device; o.groups = 1;
+        o.routes = 2; o.route_part = route_part; o.route_slot = route_slot;
+        o.route_t1 = t1; o.route_tn = tn; o.route_probe_rows = 8;
+        memset(&SH, 0, sizeof(SH));
+        SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
+        SH.slot0 = M.state; SH.slot0_cache = pc;
+        SH.core = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
+        SH.capacity = N_PIPE;
+        SH.max_waiting = 16;
+        SH.queue_timeout_s = 120;
+        SH.run_exclusive = fake_exclusive;
+        SH.device[0] = device_worker_start("cpu0");
+        SH.device[1] = device_worker_start("gpu0");
+        TEST_ASSERT(SH.core != NULL, "batch core with two routes");
+        if (SH.core) { g_phase_rc = 2; run_app(); }
+        long long r0 = batch_core_started(SH.core, 0), r1 = batch_core_started(SH.core, 1);
+        printf("  data mode: route 0 served %lld requests, route 1 %lld\n", r0, r1);
+        TEST_ASSERT(r0 + r1 == N_PIPE && r0 > r1 && r1 > 0, "data mode: both routes serve, the faster one more");
+        for (int d = 0; d < 2; d++) device_worker_stop_join(SH.device[d]);
+        engine_shared_fini(&SH);
+        batch_core_destroy(SH.core);
+        prefix_cache_free(pc);
+        same_text = 1;
+        for (int i = 0; i < N_PIPE; i++)
+            if (strcmp(g_pipe_text[0][i], g_pipe_text[2][i]) != 0) {
+                printf("  request %d differs\n    one group: %s\n    data:      %s\n", i, g_pipe_text[0][i],
+                       g_pipe_text[2][i]);
+                same_text = 0;
+            }
+        TEST_ASSERT(same_text, "data mode: greedy text == one group's, every request");
+    }
     for (int i = 1; i >= 0; i--) {
         if (part[i]) cpu->part_free(part[i]);
         if (dev[i]) cpu->close(dev[i]);
@@ -634,7 +695,9 @@ int main(void) {
             prefix_cache_init(&pc, M.state->max_seq_len);
             /* Two slots for four requests, small rows and a budget that
              * fits about one request: requests wait, idle slots give KV back. */
-            BatchCoreOptions o = { 2, 8, 64, NULL, NULL, 0, NULL, 1 };
+            BatchCoreOptions o;
+            memset(&o, 0, sizeof(o));
+            o.n_slots = 2; o.max_batch_rows = 8; o.kv_budget_tokens = 64; o.groups = 1;
             memset(&SH, 0, sizeof(SH));
             SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
             SH.slot0 = M.state; SH.slot0_cache = &pc;

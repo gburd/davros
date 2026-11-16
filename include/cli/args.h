@@ -136,6 +136,7 @@ typedef struct {
     const char *device;        /* --device cpu|vulkan[:N] (default cpu) */
     const char *gpu_attention; /* --gpu-attention head|gqa (default head) */
     int         gpu_layers;    /* --gpu-layers n|all: last n layers on the GPU (-1 = all) */
+    const char *placement;     /* --placement auto|single|data|layers (NULL = auto) */
     char  *kv_offload_dir;     /* --kv-offload <dir>: disk-backed KV (Phase 31) */
     float  kv_ram_fraction;    /* --kv-ram-fraction <f>: KV RAM budget (0=0.60) */
     int    prompt_cache_mb;    /* --prompt-cache-mb <N>: Phase 26 store (256)   */

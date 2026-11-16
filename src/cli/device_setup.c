@@ -8,9 +8,13 @@
 #include "distributed/dist_plan.h"
 #include "kv_cache/kv_strategy.h"
 
+#include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 #include <xtc_accel.h>
 
 /* The accelerator's backend name and device index from --device. */
@@ -97,6 +101,7 @@ static int add_part(ApiContext *ctx, const DvBackendOps *ops, DvDevice *d, const
         return -1;
     }
     int i = ctx->n_parts++;
+    ctx->parts_slots = spec->n_slots;
     ctx->part_ops[i] = ops;
     ctx->part_dev[i] = d;
     ctx->parts[i] = p;
@@ -122,6 +127,58 @@ static DvDevice *open_checked(const DvBackendOps *ops, int index, const Config *
     return d;
 }
 
+static double secs_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+/* One decode step of `rows` rows through part p (slots 0..rows-1, position
+ * pos): seconds, the fence waited for here. */
+static double probe_step(ApiContext *ctx, int p, int rows, int pos, const Config *cfg) {
+    int tok[64], ps[64], sl[64];
+    for (int r = 0; r < rows; r++) {
+        tok[r] = cfg->bos_token_id >= 0 ? cfg->bos_token_id : 1;
+        ps[r] = pos;
+        sl[r] = r % ctx->parts_slots;
+    }
+    DvStep st = { rows, tok, NULL, ps, sl, NULL };
+    double t0 = secs_now();
+    int fd = -1;
+    if (ctx->part_ops[p]->begin(ctx->parts[p], &st, &fd) != 0) return 0;
+    if (fd >= 0) {
+        struct pollfd pf = { fd, POLLIN, 0 };
+        while (poll(&pf, 1, 60 * 1000) < 0 && errno == EINTR) {}
+        close(fd);
+    }
+    (void)ctx->part_ops[p]->end(ctx->parts[p]);
+    return secs_now() - t0;
+}
+
+/* Data mode's startup probe (ROADMAP 5.4): each part's decode step at 1
+ * row and at `rows` rows, the best of 3 after a warm-up, into
+ * ctx->probe_t1/tn. The probe writes KV at position 0..3 of the first
+ * slots, which every request overwrites from position 0. */
+static void probe_parts(ApiContext *ctx, const Config *cfg, int rows) {
+    if (rows > 64) rows = 64;
+    if (rows > ctx->parts_slots * 8) rows = ctx->parts_slots * 8;
+    ctx->probe_rows = rows;
+    for (int p = 0; p < ctx->n_parts; p++) {
+        double b1 = 1e9, bn = 1e9;
+        (void)probe_step(ctx, p, rows, 0, cfg);   /* warm-up: first-use allocations, pipelines */
+        for (int k = 0; k < 3; k++) {
+            double t1 = probe_step(ctx, p, 1, 1 + k, cfg), tn = probe_step(ctx, p, rows, 1 + k, cfg);
+            if (t1 > 0 && t1 < b1) b1 = t1;
+            if (tn > 0 && tn < bn) bn = tn;
+        }
+        ctx->probe_t1[p] = b1;
+        ctx->probe_tn[p] = bn;
+        printf("[placement] %s: decode step %.2f ms at 1 row (%.0f tok/s), %.2f ms at %d rows "
+               "(%.0f tok/s)\n", ctx->part_ops[p]->device_name(ctx->part_dev[p]), b1 * 1e3, 1 / b1,
+               bn * 1e3, rows, rows / bn);
+    }
+}
+
 int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                  ThreadPool *tp, int max_seq, const DeviceSetupOptions *o) {
     /* The batch core the parts run in has no remote ranges; the server
@@ -144,6 +201,14 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     }
     int n_layers = cfg->n_layers;
     int gl = o->gpu_layers < 0 || o->gpu_layers > n_layers ? n_layers : o->gpu_layers;
+    int data = o->placement && strcmp(o->placement, "data") == 0;
+    if (data && gl < n_layers) {
+        fprintf(stderr, "Error: --placement data puts the whole model on each device; drop "
+                "--gpu-layers %d\n", gl);
+        return -1;
+    }
+    ctx->placement = data ? "data" : gl == n_layers ? "single"
+                   : o->placement && strcmp(o->placement, "single") == 0 ? "single" : "layers";
     if (gl == 0) {
         /* Nothing on the accelerator: the server's own CPU path, no parts. */
         printf("[GPU] --gpu-layers 0: the model runs on the CPU\n");
@@ -154,7 +219,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
      * model. */
     const DvBackendOps *cpu = dv_backend_cpu();
     DvDevice *cd = NULL, *gd = NULL;
-    if (gl < n_layers) {
+    if (gl < n_layers || data) {
         cpu_backend_set_pool(tp);
         cd = open_checked(cpu, 0, cfg, w, mc, o->device);
         if (!cd) return -1;
@@ -182,14 +247,15 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
             printf("[GPU] context per request %d tokens (device memory %.1f GB for %d request%s)\n",
                    ctx_len, (double)dev / 1e9, o->slots, o->slots == 1 ? "" : "s");
     }
+    int cpu_layers = data ? n_layers : n_layers - gl;
     if (cd) {
         double budget = 0;
-        int fit = fit_cpu_context(cfg, mc, n_layers - gl, o->slots, ctx_len, max_seq, &budget);
+        int fit = fit_cpu_context(cfg, mc, cpu_layers, o->slots, ctx_len, max_seq, &budget);
         if (fit == 0) {
             fprintf(stderr, "Error: --device %s: the KV cache of the %d CPU layers for %d request%s "
                     "does not fit in its budget, %.2f GB (--kv-ram-fraction); use a smaller "
                     "--parallel, a larger --gpu-layers or --kv-ram-fraction\n",
-                    o->device, n_layers - gl, o->slots, o->slots == 1 ? "" : "s", budget / 1e9);
+                    o->device, cpu_layers, o->slots, o->slots == 1 ? "" : "s", budget / 1e9);
             cpu->close(cd);
             ops->close(gd);
             return -1;
@@ -203,9 +269,10 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
     if (ctx->server_config.max_tokens_limit > ctx_len) ctx->server_config.max_tokens_limit = ctx_len;
 
-    /* Step 3: the parts, in layer order. */
+    /* Step 3: the parts, in layer order (data mode: the CPU's whole model,
+     * then the GPU's). */
     if (cd) {
-        DvPartSpec cs = { 0, n_layers - gl, o->slots, ctx_len, o->rows };
+        DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows };
         if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) {
             if (gd) ops->close(gd);
             return -1;
@@ -226,7 +293,11 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         if (o->gpu_attention && strcmp(o->gpu_attention, "gqa") == 0 &&
             ops->set_attention(ctx->gpu_part, DV_ATTN_GQA) != 0)
             fprintf(stderr, "Warning: --gpu-attention gqa needs at most 8 query heads per KV head; using head\n");
-        if (gl == n_layers)
+        if (data)
+            printf("[GPU] %s: model on the device (%.2f GB) and on the CPU (%.2f GB), each serving "
+                   "its own requests (--placement data)\n", ctx->gpu_name,
+                   (double)ops->part_memory(ctx->gpu_part) / 1e9, (double)cpu->part_memory(ctx->parts[0]) / 1e9);
+        else if (gl == n_layers)
             printf("[GPU] %s: model on the device (%.2f GB)\n", ctx->gpu_name,
                    (double)ops->part_memory(ctx->gpu_part) / 1e9);
         else
@@ -235,6 +306,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
                    (double)ops->part_memory(ctx->gpu_part) / 1e9, n_layers - gl - 1,
                    (double)cpu->part_memory(ctx->parts[0]) / 1e9);
     }
+    if (data) probe_parts(ctx, cfg, o->rows < 16 ? o->rows : 16);
     return 0;
 }
 

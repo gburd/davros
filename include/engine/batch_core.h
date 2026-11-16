@@ -57,6 +57,22 @@ typedef struct {
      * two devices). */
     const int *device;
     int       groups;
+    /* Rows by speed (2026-11-16, ROADMAP 5.4 data mode): routes > 1 splits
+     * the parts into `routes` independent copies of the model, route r
+     * being parts [route_part[r], route_part[r + 1]) (route_part[routes] =
+     * n_parts) and slots [route_slot[r], route_slot[r + 1]) (route_slot
+     * [routes] = n_slots). Each route is a group of its own (groups is
+     * ignored); a part's slot index is the core's minus route_slot[r]. A
+     * request goes to the route where one more row adds the most tokens
+     * per second when it starts, and stays there (its KV lives there).
+     * route_t1[r] / route_tn[r]: that route's step seconds at 1 row and at
+     * route_probe_rows rows, measured at startup; the step times measured
+     * since scale them. */
+    int        routes;
+    const int *route_part;
+    const int *route_slot;
+    const double *route_t1, *route_tn;
+    int        route_probe_rows;
 } BatchCoreOptions;
 
 typedef struct BatchCoreJob {
@@ -138,6 +154,9 @@ int batch_core_last_rows(const BatchCore *bc, int g);
 /* Steps group g completed (its last part collected), and the seconds from
  * planning to collecting the last one. Engine side, no job running for g. */
 unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs);
+
+/* Requests group (route) g has started, since create (any thread). */
+long long batch_core_started(const BatchCore *bc, int g);
 
 /* Positions held by all slots, and the budget. */
 long long batch_core_kv_committed(const BatchCore *bc);
