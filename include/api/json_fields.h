@@ -29,4 +29,12 @@ int json_field_string_list(const char *json_body, const char *key, char **out, i
  * holds more than max. */
 int json_field_int_list(const char *json_body, const char *key, long long *out, int max);
 
+/* A completions "prompt" given as token ids: [id, ...] (one prompt) or
+ * [[id, ...], ...]. Returns the number of prompts, each one's ids in a heap
+ * array ids[i] of lens[i] entries (caller frees them); 0 when the field is
+ * absent or not token ids (a string, or an array of strings); -1 when
+ * malformed (an id that is not a non-negative integer, or a mix of shapes);
+ * -2 for more than max prompts. Nothing is left allocated on -1 or -2. */
+int json_field_token_prompts(const char *json_body, const char *key, int **ids, int *lens, int max);
+
 #endif /* TN_JSON_FIELDS_H */

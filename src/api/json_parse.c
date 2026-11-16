@@ -932,6 +932,57 @@ int json_field_string_list(const char *json_body, const char *key, char **out, i
     return n;
 }
 
+/* One [id, ...] at *p into a heap array. Returns the count (>= 0) or -1. */
+static int parse_id_array(const char **p, int **out) {
+    *out = NULL;
+    if (!expect_char(p, '[')) return -1;
+    int n = 0, cap = 0;
+    skip_ws(p);
+    while (**p && **p != ']') {
+        int id;
+        if (!parse_token_id(p, &id)) { free(*out); *out = NULL; return -1; }
+        if (n == cap) {
+            cap = cap ? cap * 2 : 64;
+            int *nv = (int *)realloc(*out, (size_t)cap * sizeof(int));
+            if (!nv) { free(*out); *out = NULL; return -1; }
+            *out = nv;
+        }
+        (*out)[n++] = id;
+        skip_ws(p);
+        if (**p == ',') { (*p)++; skip_ws(p); }
+        else if (**p != ']') { free(*out); *out = NULL; return -1; }
+    }
+    if (!expect_char(p, ']')) { free(*out); *out = NULL; return -1; }
+    return n;
+}
+
+int json_field_token_prompts(const char *json_body, const char *key, int **ids, int *lens, int max) {
+    const char *p;
+    if (!find_top_level(json_body, key, &p) || *p != '[') return 0;
+    const char *q = p + 1;
+    skip_ws(&q);
+    if (*q != '[' && !isdigit((unsigned char)*q) && *q != '-') return 0;   /* strings, or [] */
+    if (*q != '[') {                                                       /* one prompt */
+        if (max < 1) return -2;
+        lens[0] = parse_id_array(&p, &ids[0]);
+        return lens[0] < 0 ? -1 : 1;
+    }
+    p++;
+    int n = 0;
+    skip_ws(&p);
+    while (*p && *p != ']') {
+        if (n >= max) { while (n > 0) free(ids[--n]); return -2; }
+        lens[n] = parse_id_array(&p, &ids[n]);
+        if (lens[n] < 0) { while (n > 0) free(ids[--n]); return -1; }
+        n++;
+        skip_ws(&p);
+        if (*p == ',') { p++; skip_ws(&p); }
+        else if (*p != ']') { while (n > 0) free(ids[--n]); return -1; }
+    }
+    if (*p != ']') { while (n > 0) free(ids[--n]); return -1; }
+    return n;
+}
+
 int json_field_int_list(const char *json_body, const char *key, long long *out, int max) {
     const char *p;
     if (!find_top_level(json_body, key, &p) || !expect_char(&p, '[')) return -1;

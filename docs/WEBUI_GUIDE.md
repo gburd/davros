@@ -150,11 +150,14 @@ the CLI.
 | `GET /docs`, `GET /openapi.json` | Interactive API docs / OpenAPI 3.0 spec |
 | `GET /`, `GET /assets/*` | The web UI (see `--web-ui` above) |
 
-`POST /v1/completions` takes a `prompt` (a string, or an array of one string) and feeds it to the
-model as it is, without the chat template; it accepts the same sampling fields as chat requests
-and answers in the OpenAI `text_completion` shape (streamed with `"stream": true`, with a final
-usage chunk). Token-id prompts, several prompts per request, `echo` and `suffix` get `400` for
-now. This is the endpoint `vllm bench serve --backend openai` uses. `POST /tokenize` (`{"prompt",
+`POST /v1/completions` takes a `prompt` (a string, an array of strings, an array of token ids,
+or an array of token-id arrays; each is a prompt of its own, at most 64 choices with `n`) and
+feeds it to the model as it is, without the chat template (token ids exactly as given, no BOS
+added); it accepts the same sampling fields as chat requests and answers in the OpenAI
+`text_completion` shape (streamed with `"stream": true`, with a final usage chunk). `echo`
+starts the text with the prompt; with `logprobs` the prompt's tokens get log-probabilities
+too (the first `null`), and `"max_tokens": 0` returns the prompt alone (lm-eval-harness's
+loglikelihood requests). Such a request runs alone, not batched. `suffix` gets `400`. This is the endpoint `vllm bench serve --backend openai` uses. `POST /tokenize` (`{"prompt",
 "add_special_tokens", "return_token_strs"}` → `{"count", "max_model_len", "tokens",
 "token_strs"}`) and `POST /detokenize` (`{"tokens"}` → `{"prompt"}`) use vLLM's shapes;
 `add_special_tokens` (default true) adds BOS when the model's tokenizer does.

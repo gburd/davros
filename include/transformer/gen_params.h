@@ -115,6 +115,19 @@ typedef struct {
      * LOGPROB_TOP_MAX) most likely tokens, most likely first. */
     bool token_logprobs;
     int  top_logprobs;
+    /* "echo" (needs piece_tag): after the prompt is processed and before the
+     * first generated token, the callback gets "E<tag>" + the prompt's text
+     * (raw prompts only). With token_logprobs too, one "L<tag>" record per
+     * prompt token first: its log-probability given the tokens before it,
+     * the first one "id nan" (it has none). Prompt log-probabilities need
+     * every prompt row's logits: callers feeding rows must hand them to
+     * gen_session_consume (gen_session_needs_logits says so). */
+    bool echo;
+
+    /* A prompt given as token ids (the API's token-id prompts): fed as they
+     * are, no template and no BOS added; `prompt` is then ignored. Borrowed. */
+    const int *prompt_ids;
+    int        n_prompt_ids;
 
     /* Optional out-param: token counts + why generation ended. */
     GenerationStats *stats;

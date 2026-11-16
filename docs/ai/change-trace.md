@@ -23,6 +23,11 @@
   choice when a sibling finishes. Choices share the public id; their pieces carry tag i + 1.
   engine.c and batch_core.c are unchanged; slots do not share KV, so each choice prefills.
   `--max-n` (args, help, `davros config` schema, `/v1/config` limits.n).
+- `/v1/completions` prompt lists and token-id prompts (`json_field_token_prompts`,
+  `GenerationParams.prompt_ids`), choices prompt-major. `echo`: the session sends "E<tag>" with
+  the prompt text after prefill; with logprobs it sends a record per prompt row from the row
+  before's logits, which `gen_session_needs_logits` asks for, so such jobs run exclusive with
+  the prefix cache off and `prefill_chunked` keeps every row's logits (32-row chunks).
 ### 2026-11-16 — Device interface review fixes (ROADMAP 5.1, before merge)
 - `cli/device_setup.c`: with `--gpu-layers`, `fit_cpu_context` bounds the CPU part's KV
   (slots x context x the CPU layers' bytes per position at `--kv-type`) by

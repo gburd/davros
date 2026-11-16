@@ -60,6 +60,8 @@ typedef struct {
     PromptStore *pstore;
     int cache_eligible;
 
+    const char *prompt_text;       /* the prompt as given (borrowed) */
+    int echoed;                    /* the prompt's echo went out (gp->echo) */
     int step, total_steps;
     int prev_token, next;
     int tokens_generated;

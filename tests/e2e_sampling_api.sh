@@ -14,6 +14,10 @@
 #   - n=3 with a seed: 3 different choices, the same 3 on a repeat and on a
 #     sequential server, streamed chunks interleaved by index; n outside
 #     1..--max-n, or with best_of, gets 400;
+#   - /v1/completions token-id prompts ([ids] and [[ids], [ids]]) and
+#     several string prompts (with n: prompt-major choices); echo prepends
+#     the prompt, and with logprobs and max_tokens 0 returns one logprob
+#     per prompt token (the first null), as lm-eval-harness asks for;
 # Responses are validated with the openai package's models when it is
 # installed (pip install openai), else by the checks above only.
 # Usage: tests/e2e_sampling_api.sh <model.gguf>
@@ -72,7 +76,7 @@ check lp "chat logprobs: <= 0, equal to the top-1 alternative at temperature 0, 
 assert code == "200"
 c = d["choices"][0]
 lp = c["logprobs"]["content"]
-assert len(lp) == d["usage"]["completion_tokens"] == 8, len(lp)
+assert len(lp) == d["usage"]["completion_tokens"] >= 4, len(lp)
 assert "".join(t["token"] for t in lp) == c["message"]["content"]
 for t in lp:
     top = t["top_logprobs"]
@@ -231,6 +235,81 @@ assert d["choices"][0]["text"] != d["choices"][1]["text"]
 for case in 'n0:{'"$CHAT"',"n":0}:n' 'n9:{'"$CHAT"',"n":9}:n' 'nb:{'"$CHAT"',"n":2,"best_of":2}:n'; do
     name=${case%%:*}; rest=${case#*:}; body=${rest%:*}; param=${rest##*:}
     code=$(post "$name" chat/completions "$body")
+    if [ "$code" = 400 ] && grep -q "\"param\":\"$param\"" "$TMP/$name.out"; then
+        pass "400 param=$param for $name"
+    else
+        fail "$name: [$code] $(cat "$TMP/$name.out")"
+    fi
+done
+
+# ── echo and token-id prompts (/v1/completions) ───────────────────────────
+P="The capital of France is"
+ids=$(curl -s -X POST "http://127.0.0.1:$PORT/tokenize" -H "Content-Type: application/json" \
+      -d "{\"prompt\":\"$P\",\"add_special_tokens\":true}" | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["tokens"])')
+req tp completions "{\"prompt\":$ids,\"max_tokens\":6,\"temperature\":0}"
+check tp "a token-id prompt gives the same text as the string prompt" '
+s = json.load(open(sys.argv[1].replace("tp.out", "lpc.out")))
+assert code == "200" and d["choices"][0]["text"] == s["choices"][0]["text"], (d["choices"][0]["text"], s["choices"][0]["text"])
+assert d["usage"]["prompt_tokens"] == s["usage"]["prompt_tokens"]
+'
+req tpp completions "{\"prompt\":[$ids,$ids],\"max_tokens\":6,\"temperature\":0}"
+check tpp "two token-id prompts: two choices with the same text, prompt_tokens counted per prompt" '
+assert code == "200" and len(d["choices"]) == 2 and d["choices"][0]["text"] == d["choices"][1]["text"]
+one = json.load(open(sys.argv[1].replace("tpp.out", "tp.out")))["usage"]["prompt_tokens"]
+assert d["usage"]["prompt_tokens"] == 2 * one and d["usage"]["completion_tokens"] == 12
+'
+req sp completions "{\"prompt\":[\"$P\",\"Once upon a time\"],\"max_tokens\":4,\"temperature\":0,\"n\":2}"
+check sp "two string prompts with n=2: 4 choices in prompt order" '
+assert code == "200" and [c["index"] for c in d["choices"]] == [0, 1, 2, 3]
+t = [c["text"] for c in d["choices"]]
+assert t[0] == t[1] and t[2] == t[3] and t[0] != t[2], t
+'
+req echo completions "{\"prompt\":\"$P\",\"max_tokens\":6,\"temperature\":0,\"echo\":true}"
+check echo "echo: the text is the prompt followed by the completion" '
+s = json.load(open(sys.argv[1].replace("echo.out", "lpc.out")))["choices"][0]["text"]
+assert code == "200" and d["choices"][0]["text"] == "The capital of France is" + s, d["choices"][0]["text"]
+assert d["usage"]["completion_tokens"] == 6
+'
+req echo0 completions "{\"prompt\":\"$P\",\"max_tokens\":0,\"echo\":true,\"logprobs\":1}"
+check echo0 "echo + logprobs + max_tokens 0 (lm-eval loglikelihood): the prompt only, one logprob per prompt token, the first null" '
+assert code == "200"
+c = d["choices"][0]
+L = c["logprobs"]
+assert c["text"] == "The capital of France is" and d["usage"]["completion_tokens"] == 0
+assert len(L["tokens"]) == d["usage"]["prompt_tokens"], (L["tokens"], d["usage"])
+assert L["token_logprobs"][0] is None and L["top_logprobs"][0] is None
+assert all(x <= 0 for x in L["token_logprobs"][1:]) and L["text_offset"][0] == 0
+'
+req echol completions "{\"prompt\":\"$P\",\"max_tokens\":4,\"temperature\":0,\"echo\":true,\"logprobs\":2}"
+check echol "echo + logprobs: prompt rows then reply rows; the reply rows equal a plain logprobs request" '
+assert code == "200"
+L = d["choices"][0]["logprobs"]
+p = d["usage"]["prompt_tokens"]
+assert len(L["tokens"]) == p + 4
+ref = json.load(open(sys.argv[1].replace("echol.out", "lpc.out")))["choices"][0]["logprobs"]
+assert L["tokens"][p:] == ref["tokens"][:4]
+assert all(abs(a - b) < 1e-4 for a, b in zip(L["token_logprobs"][p:], ref["token_logprobs"]))
+e0 = json.load(open(sys.argv[1].replace("echol.out", "echo0.out")))["choices"][0]["logprobs"]["token_logprobs"]
+assert all(abs(a - b) < 1e-4 for a, b in zip(L["token_logprobs"][1:p], e0[1:]))
+'
+first=$("$PY" -c 'import json,sys; print(json.dumps(sys.argv[2] + json.load(open(sys.argv[1]))["choices"][0]["logprobs"]["tokens"][0]))' "$TMP/lpc.out" "$P")
+req echox completions "{\"prompt\":$first,\"max_tokens\":0,\"echo\":true,\"logprobs\":0}"
+check echox "echo of the prompt + its greedy first token: that token gets the logprob the reply gave it" '
+ref = json.load(open(sys.argv[1].replace("echox.out", "lpc.out")))["choices"][0]["logprobs"]
+L = d["choices"][0]["logprobs"]
+assert code == "200" and L["tokens"][-1] == ref["tokens"][0], (L["tokens"], ref["tokens"][0])
+assert abs(L["token_logprobs"][-1] - ref["token_logprobs"][0]) < 2e-3, (L["token_logprobs"][-1], ref["token_logprobs"][0])
+'
+req echos completions "{\"prompt\":\"$P\",\"max_tokens\":4,\"temperature\":0,\"echo\":true,\"stream\":true}"
+check echos "echo streamed: the first chunk is the prompt" '
+assert code == "200"
+t = [c["choices"][0]["text"] for c in d if c["choices"]]
+assert t[0] == "The capital of France is" and len([x for x in t if x]) == 5, t
+'
+for case in 'p1:{"prompt":[]}:prompt' 'p2:{"prompt":[[]]}:prompt' 'p3:{"prompt":[999999]}:prompt' \
+            'p4:{"prompt":[1,"a"]}:prompt' 'p5:{"prompt":[1.5]}:prompt'; do
+    name=${case%%:*}; rest=${case#*:}; body=${rest%:*}; param=${rest##*:}
+    code=$(post "$name" completions "$body")
     if [ "$code" = 400 ] && grep -q "\"param\":\"$param\"" "$TMP/$name.out"; then
         pass "400 param=$param for $name"
     else

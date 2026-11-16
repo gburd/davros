@@ -814,7 +814,10 @@ typedef struct {
     ApiContext  *ctx;
     char        *prompt;            /* owned when free_prompt */
     int          free_prompt;
+    int         *prompt_ids;        /* /v1/completions token-id prompt (owned), or NULL */
+    int          n_prompt_ids;
     int          completions;       /* POST /v1/completions: raw prompt, text_completion output */
+    int          echo;              /* /v1/completions "echo" */
     const char  *roles[CHAT_MAX_MESSAGES];
     const char  *contents[CHAT_MAX_MESSAGES];
 } ChatJob;
@@ -822,6 +825,7 @@ typedef struct {
 static void chat_job_free(EngineJob *job) {
     ChatJob *cj = (ChatJob *)job;
     if (cj->free_prompt) free(cj->prompt);
+    free(cj->prompt_ids);
     chat_request_free(&cj->req);
     free(cj);
 }
@@ -1007,7 +1011,19 @@ static int chat_job_build(ChatJob *cj, const char **why) {
         job->gp.raw_prompt = true;
         job->gp.chat_template = NULL;
         job->gp.n_messages = 0;
-        job->prompt = cj->prompt;
+        job->prompt = cj->prompt ? cj->prompt : "";
+        job->gp.prompt_ids = cj->prompt_ids;
+        job->gp.n_prompt_ids = cj->n_prompt_ids;
+        /* "echo": the prompt's text (and with logprobs its tokens' log-
+         * probabilities, which need every prompt row's logits: the batch
+         * core keeps one row's per slot, so such a job runs alone, and the
+         * prefix cache is off so every row is computed). */
+        job->gp.echo = cj->echo;
+        if (cj->echo && job->gp.token_logprobs) job->kind = ENGINE_JOB_EXCLUSIVE;
+        if (cj->echo && (best_of > 1 || job->mcts.simulations > 0)) {
+            *why = "echo cannot be combined with best_of or mcts";
+            return 400;
+        }
     } else if (ctx->tok->chat_template || job->gp.chat_template) {
         /* GGUF tokenizer: the model's own Jinja template renders the whole
          * conversation (system/user/assistant turns). 2026-10-18: this used
@@ -1054,6 +1070,7 @@ static int chat_job_build(ChatJob *cj, const char **why) {
      * (--prompt-cache off) or for this request. */
     job->use_cache = (req->set_mask & CHAT_SET_CACHE_PROMPT) ? req->cache_prompt
                                                              : ctx->server_config.prompt_cache;
+    if (job->gp.echo && job->gp.token_logprobs) job->use_cache = 0;
     char id[32];
     make_id(id, sizeof(id));
     /* The client sees "chatcmpl-<id>" ("cmpl-<id>" for /v1/completions) in
@@ -1081,6 +1098,21 @@ static int pool_parse(void *arg) {
     return 0;
 }
 
+/* /v1/completions "prompt": a string, an array of strings, an array of
+ * token ids, or an array of token-id arrays, each one a prompt of its own
+ * (vLLM's shapes). At most CHAT_MAX_N prompts. */
+typedef struct {
+    int    n;
+    char  *text[CHAT_MAX_N];        /* text prompts (heap), or NULL */
+    int   *ids[CHAT_MAX_N];         /* token-id prompts (heap), or NULL */
+    int    n_ids[CHAT_MAX_N];
+} PromptList;
+
+static void prompt_list_free(PromptList *pl) {
+    for (int i = 0; i < pl->n; i++) { free(pl->text[i]); free(pl->ids[i]); }
+    memset(pl, 0, sizeof(*pl));
+}
+
 /* Who owns a choice's ChatJob (engine.h: the engine from engine_admit until
  * it hands the job back with DONE or REJECTED). */
 enum { CJ_NONE = 0, CJ_OURS, CJ_ENGINE };
@@ -1106,8 +1138,10 @@ typedef struct {
 typedef struct ChatOut {
     Conn        *c;
     ApiContext  *ctx;
-    ChatChoice  *ch;               /* n choices */
+    ChatChoice  *ch;               /* prompts x n choices */
     int          n;
+    int          n_prompts;        /* /v1/completions prompts (1 for chat) */
+    PromptList  *prompts;          /* /v1/completions: the prompts as parsed */
     int          in_flight;        /* choices the engine holds */
     void        *msg;              /* the engine message being handled (xtc_free'd by its handler) */
     const char  *extra_headers;
@@ -1163,16 +1197,18 @@ static char *chat_out_json(ChatOut *o, int only, const char *text, const char *f
     d.choices = rc;
     d.n_choices = nc;
     d.with_usage = usage;
-    /* Usage counts the prompt once (from the first choice that ran it) and
-     * every choice's tokens (vLLM). */
-    for (int i = 0; i < o->n; i++) {
-        const GenerationStats *gs = &o->ch[i].cj->job.stats;
-        if (!d.prompt_tokens && gs->prompt_tokens) {
-            d.prompt_tokens = gs->prompt_tokens;
-            d.cached_tokens = gs->cached_tokens;
+    /* Usage counts each prompt once (from the first of its choices that ran
+     * it) and every choice's tokens (vLLM). */
+    int per = o->n_prompts > 0 && o->n % o->n_prompts == 0 ? o->n / o->n_prompts : o->n;
+    for (int p0 = 0; p0 < o->n; p0 += per)
+        for (int i = p0; i < p0 + per && i < o->n; i++) {
+            const GenerationStats *gs = &o->ch[i].cj->job.stats;
+            if (!gs->prompt_tokens) continue;
+            d.prompt_tokens += gs->prompt_tokens;
+            d.cached_tokens += gs->cached_tokens;
+            break;
         }
-        d.completion_tokens += gs->completion_tokens;
-    }
+    for (int i = 0; i < o->n; i++) d.completion_tokens += o->ch[i].cj->job.stats.completion_tokens;
     char *json = resp_json(&d);
     free(rc);
     return json;
@@ -1248,9 +1284,9 @@ static void chat_out_accum(ChatOut *o, ChatChoice *ch, const char *p, size_t n) 
 }
 
 /* Delivers NUL-separated pieces to the client (or the accumulators). Every
- * piece is framed (piece_tag, gen_params.h): "T<tag>" + text, or "L<tag>" +
- * a logprob record, which is kept and goes out with the next text; the tag
- * names the choice. */
+ * piece is framed (piece_tag, gen_params.h): "T<tag>" + text, "E<tag>" + the
+ * echoed prompt, or "L<tag>" + a logprob record, which is kept and goes out
+ * with the next text; the tag names the choice. */
 static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
     chat_out_timing(o, p, len);
     const char *end = p + len;
@@ -1269,7 +1305,7 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
             continue;
         }
         const char *text = piece + 2;
-        o->tokens_emitted++;
+        if (piece[0] == 'T') o->tokens_emitted++;   /* 'E': the echoed prompt, not a token */
         if (o->client_gone) { /* drop */ }
         else if (o->stream) {
             chat_out_headers(o);
@@ -1380,26 +1416,43 @@ static void api_test_fault_arm_if_marked(const char *body) {
         atomic_store(&g_fault_armed, 1);
 }
 
-/* /v1/completions "prompt": a string, or an array of exactly one string.
- * Token-id arrays and several prompts are refused (400 naming "prompt"). */
-static int completion_prompt(const char *body, ChatJob *cj, const char **why) {
+/* Returns 0, or -1 with *why set (400 naming "prompt"). */
+static int prompt_list_parse(const char *body, int vocab, PromptList *pl, const char **why) {
+    memset(pl, 0, sizeof(*pl));
     char *s = json_field_string(body, "prompt");
-    if (!s) {
-        char *one[2] = { NULL, NULL };
-        int n = json_field_string_list(body, "prompt", one, 2);
-        if (n == 1) s = one[0];
-        else {
-            for (int i = 0; i < n; i++) free(one[i]);
-            *why = n > 1  ? "Only one prompt per request is supported"
-                 : n == 0 ? "prompt is empty"
-                 : json_field_number(body, "prompt", &(double){0}) || strstr(body, "\"prompt\"")
-                          ? "prompt must be a string (token-id prompts are not supported yet)"
-                          : "Missing 'prompt'";
-            return -1;
+    if (s) { pl->text[0] = s; pl->n = 1; return 0; }
+    int n = json_field_token_prompts(body, "prompt", pl->ids, pl->n_ids, CHAT_MAX_N);
+    if (n > 0) {
+        pl->n = n;
+        for (int i = 0; i < n; i++) {
+            if (pl->n_ids[i] == 0) { *why = "prompt is empty"; return -1; }
+            for (int k = 0; k < pl->n_ids[i]; k++)
+                if (pl->ids[i][k] >= vocab) { *why = "prompt has a token id outside the vocabulary"; return -1; }
         }
+        return 0;
     }
-    cj->prompt = s;
-    cj->free_prompt = 1;
+    if (n == -2) { *why = "Too many prompts (the limit is 64)"; return -1; }
+    if (n == -1) { *why = "prompt must be a string, strings, token ids, or arrays of token ids"; return -1; }
+    n = json_field_string_list(body, "prompt", pl->text, CHAT_MAX_N);
+    if (n > 0) { pl->n = n; return 0; }
+    *why = n == 0 ? "prompt is empty"
+         : strstr(body, "\"prompt\"") ? "prompt must be a string, strings, token ids, or arrays of token ids (at most 64)"
+         : "Missing 'prompt'";
+    return -1;
+}
+
+/* Gives cj a copy of prompt p of the list. Returns 0 or -1 (out of memory). */
+static int prompt_take(ChatJob *cj, const PromptList *pl, int p) {
+    if (pl->text[p]) {
+        cj->prompt = strdup(pl->text[p]);
+        cj->free_prompt = 1;
+        return cj->prompt ? 0 : -1;
+    }
+    size_t bytes = (size_t)pl->n_ids[p] * sizeof(int);
+    cj->prompt_ids = (int *)malloc(bytes);
+    if (!cj->prompt_ids) return -1;
+    memcpy(cj->prompt_ids, pl->ids[p], bytes);
+    cj->n_prompt_ids = pl->n_ids[p];
     return 0;
 }
 
@@ -1519,12 +1572,22 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     if (prc == TN_ERR_BUSY) { (void)pool_busy(c, extra_headers); return; }
     api_test_fault_arm_if_marked(body);
     const char *prompt_why = NULL;
-    int prompt_bad = completions && prc == TN_OK && completion_prompt(body, cj, &prompt_why) != 0;
+    int prompt_bad = 0;
+    o->n_prompts = 1;
+    if (completions && prc == TN_OK) {
+        o->prompts = (PromptList *)calloc(1, sizeof(PromptList));
+        if (!o->prompts) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+        prompt_bad = prompt_list_parse(body, ctx->cfg ? ctx->cfg->vocab_size : 0, o->prompts, &prompt_why) != 0;
+        if (!prompt_bad) o->n_prompts = o->prompts->n;
+        if (!prompt_bad && prompt_take(cj, o->prompts, 0) != 0) {
+            send_error_ex(c, 500, "OOM", extra_headers);
+            return;
+        }
+        int b = 0;
+        if (json_field_bool(body, "echo", &b)) cj->echo = b;
+    }
     if (completions && !cj->req.unsupported) {
         /* Completion-only fields davros does not implement. */
-        int b = 0;
-        if (json_field_bool(body, "echo", &b) && b)
-            cj->req.unsupported = "echo", cj->req.unsupported_why = "echo is not supported yet";
         char *sfx = json_field_string(body, "suffix");
         if (sfx && sfx[0])
             cj->req.unsupported = "suffix", cj->req.unsupported_why = "suffix is not supported";
@@ -1543,6 +1606,11 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         request_check(&cj->req, completions, ctx->cfg ? ctx->cfg->vocab_size : 0);
     if (!cj->req.invalid && (cj->req.n < 1 || cj->req.n > ctx->server_config.max_n))
         cj->req.invalid = "n", cj->req.invalid_why = "n must be between 1 and the server's --max-n";
+    if (!cj->req.invalid && cj->req.n * o->n_prompts > CHAT_MAX_N)
+        cj->req.invalid = "n", cj->req.invalid_why = "prompts x n may be at most 64 choices";
+    /* max_tokens 0 asks for the echo alone (vLLM); otherwise it is the
+     * server's default, as before. */
+    int echo_only = cj->echo && (cj->req.set_mask & CHAT_SET_MAX_TOKENS) && cj->req.max_tokens == 0;
     if (cj->req.invalid) { send_invalid(c, cj->req.invalid, cj->req.invalid_why, extra_headers); return; }
     if (cj->req.unsupported) {
         /* A known field set to something this server cannot do: refuse it
@@ -1562,31 +1630,36 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         send_error_ex(c, st, why, extra_headers);
         return;
     }
+    if (echo_only) cj->job.gp.max_tokens = 0;
     int n = cj->req.n;
-    if (n > 1 && (cj->job.best_of > 1 || cj->job.mcts.simulations > 0)) {
-        send_invalid(c, "n", "n > 1 cannot be combined with best_of or mcts", extra_headers);
+    if ((n > 1 || o->n_prompts > 1) && (cj->job.best_of > 1 || cj->job.mcts.simulations > 0)) {
+        send_invalid(c, "n", "several choices cannot be combined with best_of or mcts", extra_headers);
         return;
     }
-    /* "n": choices 1..n-1 are jobs of their own, each with the request
-     * parsed again (so every job owns what it points at, engine.h), the
-     * same public id (the cancel endpoint and the response name the
-     * request), seed + i (vLLM's parallel sampling) and its own piece tag. */
-    for (int i = 1; i < n; i++) {
+    /* Choice i = prompt i / n, sample i % n (vLLM's order). Every choice but
+     * the first is a job of its own, with the request parsed again (so each
+     * job owns what it points at, engine.h), the same public id (the cancel
+     * endpoint and the response name the request), seed + sample (vLLM's
+     * parallel sampling) and its own piece tag. */
+    int total = n * o->n_prompts;
+    for (int i = 1; i < total; i++) {
         ChatJob *ci = chat_job_new(ctx, completions);
         if (!ci) { send_error_ex(c, 500, "OOM", extra_headers); return; }
         o->ch[i].cj = ci;
         o->ch[i].job_state = CJ_OURS;
         o->n = i + 1;
+        ci->echo = cj->echo;
         prc = chat_job_parse(ci, body, body_len);
         if (prc == TN_ERR_BUSY) { (void)pool_busy(c, extra_headers); return; }
-        if (prc != TN_OK || (completions && completion_prompt(body, ci, &prompt_why) != 0) ||
+        if (prc != TN_OK || (completions && prompt_take(ci, o->prompts, i / n) != 0) ||
             chat_job_build(ci, &why) != 0) {
             send_error_ex(c, 500, "Could not set up the request's choices", extra_headers);
             return;
         }
         snprintf(ci->job.public_id, sizeof(ci->job.public_id), "%s", cj->job.public_id);
-        ci->job.gp.seed = cj->job.gp.seed + i;
+        ci->job.gp.seed = cj->job.gp.seed + i % n;
         ci->job.gp.piece_tag = (unsigned char)(i + 1);
+        if (echo_only) ci->job.gp.max_tokens = 0;
     }
     free_body(c);
     snprintf(c->id, sizeof(c->id), "%s", cj->job.public_id);   /* xtc_proc_userdata */
@@ -2030,6 +2103,8 @@ static void request_release(void *arg) {
             lp_list_free(&ch->lp);
         }
         free(o->ch);
+        if (o->prompts) prompt_list_free(o->prompts);
+        free(o->prompts);
         free(o);
         c->chat = NULL;
     }

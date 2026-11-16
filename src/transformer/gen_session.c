@@ -191,6 +191,7 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
     if (!gp) { gen_params_default(&g->gp_default); gp = &g->gp_default; }
     g->cfg = cfg; g->w = w; g->mc = mc; g->tok = tok; g->tp = tp;
     g->gp = gp; g->callback = callback; g->userdata = userdata;
+    g->prompt_text = prompt;
     g->max_tokens = gp->max_tokens;
     g->json_mode = gp->json_mode;
     g->ss = &gp->sampler;
@@ -224,7 +225,19 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
     if (tn_size_mul_overflow((size_t)cfg->seq_len + 1, sizeof(int), &tok_bytes)) return -1;
     g->prompt_tokens = (int *)tn_safe_malloc(tok_bytes, "generate prompt tokens");
 
-    if (build_prompt(g, prompt) != 0) return -1;
+    if (gp->prompt_ids) {
+        /* Token ids as given (vLLM feeds them unchanged, BOS included or not). */
+        if (gp->n_prompt_ids < 1 || gp->n_prompt_ids > cfg->seq_len) {
+            report_encode_failure("prompt", cfg->seq_len);
+            return -1;
+        }
+        memcpy(g->prompt_tokens, gp->prompt_ids, (size_t)gp->n_prompt_ids * sizeof(int));
+        g->n_prompt = gp->n_prompt_ids;
+        g->chat_stops = tokenizer_chat_stops_new(tok, NULL);
+        g->json_fsm.chat_stops = g->chat_stops;
+    } else if (build_prompt(g, prompt) != 0) {
+        return -1;
+    }
     int n_prompt = g->n_prompt;
 
     /* Debug: print prompt token IDs when verbose */
@@ -241,6 +254,9 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
     /* Phase 30: raw-logit copy for log-probabilities of sampled tokens (best-of
      * scores, and the API's "logprobs", which need a tagged callback). */
     int want_lp = (gp->compute_logprobs && gp->stats) || (gp->token_logprobs && gp->piece_tag);
+    /* Echo is for prompts that are text as given; a chat-rendered prompt
+     * has no client-visible text to echo. */
+    if (gp->echo && !gp->raw_prompt && !gp->prompt_ids) g->echoed = 1;
     g->raw_logits = want_lp ? (float *)malloc((size_t)cfg->vocab_size * sizeof(float)) : NULL;
     /* Generated-token history for repetition/presence/frequency penalties. */
     if (sampler_penalties_active(g->ss) && g->max_tokens > 0)
@@ -304,6 +320,7 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
      * only max_tokens - 1 MORE steps are needed after that -- total_steps =
      * n_prompt + max_tokens - 1 (2026-09-24 off-by-one, see mistakes.md). */
     g->total_steps = n_prompt + g->max_tokens - 1;
+    if (gp->echo && g->max_tokens <= 0) g->total_steps = n_prompt;   /* the prompt rows, for the echo */
     g->started = 1;
     g->done = !(g->step < g->total_steps && g->step + g->pos_offset < cfg->seq_len);
     return 0;
@@ -338,8 +355,13 @@ int gen_session_input_rows(const GenSession *g, int *tokens, int *pos, int max_r
     return n;
 }
 
+/* Prompt log-probabilities (echo with logprobs) need every prompt row. */
+static int wants_prompt_logprobs(const GenSession *g) {
+    return g->gp->echo && g->gp->token_logprobs && g->gp->piece_tag && g->raw_logits && !g->echoed;
+}
+
 int gen_session_needs_logits(const GenSession *g) {
-    return !g->done && g->step >= g->n_prompt - 1;
+    return !g->done && (g->step >= g->n_prompt - 1 || wants_prompt_logprobs(g));
 }
 
 /* StopEmitFn for a tagged session (gp->piece_tag): "T<tag>" + text to the
@@ -359,23 +381,60 @@ static int tagged_emit(const char *text, void *ud) {
     return rc;
 }
 
-/* Sends the "L<tag>id lp[ id lp]..." record for the token just sampled
- * (g->next), from the raw logits of this step (gen_params.h). */
-static int emit_logprob_record(GenSession *g) {
+/* Sends the "L<tag>id lp[ id lp]..." record for token `id` under the raw
+ * logits in lg (log-sum-exp lse); lg NULL: "id nan", a token with no
+ * log-probability (gen_params.h). */
+static int emit_logprob_record(GenSession *g, int id, const float *lg, double lse) {
     const GenerationParams *gp = g->gp;
     int vocab = g->cfg->vocab_size;
     int top[LOGPROB_TOP_MAX];
-    int k = gp->top_logprobs > 0 ? logprob_top_k(g->raw_logits, vocab, gp->top_logprobs, top) : 0;
+    int k = lg && gp->top_logprobs > 0 ? logprob_top_k(lg, vocab, gp->top_logprobs, top) : 0;
     char buf[2 + (LOGPROB_TOP_MAX + 1) * 40];
     size_t o = 0;
     buf[o++] = 'L';
     buf[o++] = (char)gp->piece_tag;
-    for (int i = -1; i < k; i++) {
-        int id = i < 0 ? g->next : top[i];
-        double lp = (double)g->raw_logits[id] - g->step_lse;
-        o += (size_t)snprintf(buf + o, sizeof(buf) - o, "%s%d %.9g", i < 0 ? "" : " ", id, lp);
+    if (!lg) o += (size_t)snprintf(buf + o, sizeof(buf) - o, "%d nan", id);
+    for (int i = -1; lg && i < k; i++) {
+        int t = i < 0 ? id : top[i];
+        double lp = (double)lg[t] - lse;
+        o += (size_t)snprintf(buf + o, sizeof(buf) - o, "%s%d %.9g", i < 0 ? "" : " ", t, lp);
     }
     return g->callback ? g->callback(buf, g->userdata) : 0;
+}
+
+/* Echo: the prompt's text as one "E<tag>" piece: a text prompt as it was
+ * given, a token prompt decoded piece by piece, as /detokenize does. */
+static int emit_echo(GenSession *g) {
+    g->echoed = 1;
+    if (!g->callback) return 0;
+    if (!g->gp->prompt_ids) {
+        size_t n = strlen(g->prompt_text);
+        char *buf = (char *)malloc(n + 3);
+        if (!buf) return 1;
+        buf[0] = 'E';
+        buf[1] = (char)g->gp->piece_tag;
+        memcpy(buf + 2, g->prompt_text, n + 1);
+        int rc = g->callback(buf, g->userdata);
+        free(buf);
+        return rc;
+    }
+    size_t cap = 3, len = 2;
+    for (int i = 0; i < g->n_prompt; i++) cap += strlen(g->tok->vocab[g->prompt_tokens[i]]) * 2 + 4;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return 1;
+    buf[0] = 'E';
+    buf[1] = (char)g->gp->piece_tag;
+    for (int i = 0; i < g->n_prompt; i++) {
+        const char *piece = tokenizer_decode(g->tok, -1, g->prompt_tokens[i]);
+        size_t n = strlen(piece);
+        if (len + n + 1 > cap) break;   /* decode never grows a piece past 2x + 4 */
+        memcpy(buf + len, piece, n);
+        len += n;
+    }
+    buf[len] = '\0';
+    int rc = g->callback(buf, g->userdata);
+    free(buf);
+    return rc;
 }
 
 int gen_session_consume(GenSession *g, float *logits) {
@@ -393,6 +452,28 @@ int gen_session_consume(GenSession *g, float *logits) {
         return 0;
     }
     if (g->pcache && g->pos_offset == 0) prefix_cache_set(g->pcache, abs_pos, token);
+
+    /* Echo with logprobs: prompt token k's log-probability comes from row
+     * k - 1's logits (the first has none); these logits are untouched. */
+    if (wants_prompt_logprobs(g) && step < n_prompt) {
+        int rc = 0;
+        if (step == 0) rc = emit_logprob_record(g, g->prompt_tokens[0], NULL, 0.0);
+        if (!rc && logits && step + 1 < n_prompt)
+            rc = emit_logprob_record(g, g->prompt_tokens[step + 1], logits,
+                                     logprob_logsumexp(logits, cfg->vocab_size));
+        if (rc) { g->finish = GEN_FINISH_CANCELLED; g->done = 1; return 0; }
+    }
+    if (gp->echo && gp->piece_tag && !g->echoed && step == n_prompt - 1) {
+        if (emit_echo(g)) {
+            g->finish = GEN_FINISH_CANCELLED;
+            g->done = 1;
+            return 0;
+        }
+        if (g->max_tokens <= 0) {   /* echo only (max_tokens 0): nothing is sampled */
+            g->done = 1;
+            return 0;
+        }
+    }
 
     /* Sampling */
     if (step < n_prompt - 1) {
@@ -480,7 +561,8 @@ int gen_session_consume(GenSession *g, float *logits) {
         if (g->tokens_generated == 0) g->gen_start_us = timer_now_us();
         int tagged = gp->piece_tag != 0;
         int stop_requested = 0;
-        if (tagged && gp->token_logprobs && g->raw_logits) stop_requested = emit_logprob_record(g);
+        if (tagged && gp->token_logprobs && g->raw_logits)
+            stop_requested = emit_logprob_record(g, g->next, g->raw_logits, g->step_lse);
         const char *piece = tokenizer_decode(tok, g->prev_token, g->next);
         StopEmitFn emit = tagged ? tagged_emit : g->callback;
         void *emit_ud = tagged ? (void *)g : g->userdata;

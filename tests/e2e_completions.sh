@@ -7,8 +7,9 @@
 #     "The capital of France is" contains "Paris";
 #   - streaming with stream_options.include_usage: text chunks, a chunk with
 #     finish_reason, a usage chunk with "choices": [], then [DONE];
-#   - prompt as a one-string array is accepted; token ids, several prompts,
-#     a missing prompt and echo=true get 400 naming the field;
+#   - prompt as a one-string array is accepted; a missing prompt and a
+#     suffix get 400 naming the field (token-id prompts, several prompts
+#     and echo: tests/e2e_sampling_api.sh);
 #   - /metrics serving histograms counted the two generations (TTFT, e2e,
 #     token totals match the responses' usage);
 #   - without a seed, each request samples with its own seed (X-Davros-Seed),
@@ -65,7 +66,7 @@ assert len(usage) == 1 and usage[0]["usage"]["completion_tokens"] == 4
 assert chunks.index(usage[0]) == len(chunks) - 1
 PY
 
-for case in 'tokens:{"prompt":[1,2,3]}:prompt' 'many:{"prompt":["a","b"]}:prompt' 'none:{"max_tokens":3}:prompt' 'echo:{"prompt":"x","echo":true}:echo'; do
+for case in 'none:{"max_tokens":3}:prompt' 'suffix:{"prompt":"x","suffix":"y"}:suffix'; do
     name=${case%%:*}; rest=${case#*:}; body=${rest%:*}; param=${rest##*:}
     code=$(post "$name" "$body")
     if [ "$code" = "400" ] && grep -q "\"param\":\"$param\"" "$TMP/$name.out"; then
