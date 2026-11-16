@@ -5,6 +5,15 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — A failed placement probe looked like a 1 tok/s device
+- wip/placement: `probe_parts` turned a failed probe step (0 s) into 1 s, so the device looked
+  like 1 token per second and the log said "0.00 ms (0 tok/s)" with no warning; with
+  `--placement data` every request then went to the other device, silently (review F13).
+- Fix: a failed probe step prints a warning, and data mode (given or chosen by auto) falls back
+  to the GPU alone; a failed pipeline probe keeps the split serial. Checked on floki with a
+  planted CPU probe failure (no test harness has a device whose step can fail at startup).
+- Prevention: a measurement that failed is never replaced by a number that looks measured.
+
 ### 2026-11-16 — `--placement auto` split a model that fits the GPU, and its own probe said slower
 - wip/placement: auto split any model for which `--parallel` x 1024 positions of KV did not fit
   beside the weights. SmolLM2-1.7B Q8_0 on floki's RTX at `--parallel 32`: 20 layers on the GPU,

@@ -185,10 +185,12 @@ static double probe_best(const DvBackendOps *ops, DvPart *p, int n_slots, int ro
 }
 
 /* Data mode's probe: each part's decode step at 1 row and at `rows` rows,
- * into ctx->probe_t1/tn. */
-static void probe_parts(ApiContext *ctx, const Config *cfg, int rows) {
+ * into ctx->probe_t1/tn. Returns 0, or -1 with a warning on stderr when a
+ * part's step failed (its times are then meaningless). */
+static int probe_parts(ApiContext *ctx, const Config *cfg, int rows) {
     if (rows > 64) rows = 64;
     ctx->probe_rows = rows;
+    int failed = 0;
     for (int p = 0; p < ctx->n_parts; p++) {
         /* rows first: a GPU that idled down clocks up on it, so the 1-row
          * steps after it are not taken at a low clock. */
@@ -196,10 +198,17 @@ static void probe_parts(ApiContext *ctx, const Config *cfg, int rows) {
         double b1 = probe_best(ctx->part_ops[p], ctx->parts[p], ctx->parts_slots, 1, cfg, 1);
         ctx->probe_t1[p] = b1 > 0 ? b1 : 1;
         ctx->probe_tn[p] = bn > 0 ? bn : 1;
+        if (b1 <= 0 || bn <= 0) {
+            fprintf(stderr, "Warning: [placement] %s: the probe's decode step failed\n",
+                    ctx->part_ops[p]->device_name(ctx->part_dev[p]));
+            failed = 1;
+            continue;
+        }
         printf("[placement] %s: decode step %.2f ms at 1 row (%.0f tok/s), %.2f ms at %d rows "
-               "(%.0f tok/s)\n", ctx->part_ops[p]->device_name(ctx->part_dev[p]), b1 * 1e3,
-               b1 > 0 ? 1 / b1 : 0, bn * 1e3, rows, bn > 0 ? rows / bn : 0);
+               "(%.0f tok/s)\n", ctx->part_ops[p]->device_name(ctx->part_dev[p]), b1 * 1e3, 1 / b1,
+               bn * 1e3, rows, rows / bn);
     }
+    return failed ? -1 : 0;
 }
 
 /* Both parts of data mode stepping `rows` rows at the same time, each on a
@@ -243,10 +252,6 @@ static void probe_concurrent(ApiContext *ctx, const Config *cfg, int rows, doubl
         t_both[p] = started[p] && run[p].steps > 0 ? run[p].secs / run[p].steps : 0;
 }
 
-/* auto, a model that fits on the GPU, with data mode's two parts made:
- * keeps data when the CPU's own requests beside the GPU's add more than 10%
- * at --parallel requests, measured with both devices running at once;
- * else frees the CPU part (single). Logs the numbers and the choice. */
 /* Data mode's drag (ctx->probe_drag): each part's step with the other
  * running beside it, over its step alone. probe_drag[0] is how much the
  * CPU part running slows the GPU's, [1] the reverse. Logged. */
@@ -260,8 +265,33 @@ static void probe_drag(ApiContext *ctx, const Config *cfg, int rows) {
            rows, t_both[0] * 1e3, ctx->probe_drag[1], t_both[1] * 1e3, ctx->probe_drag[0]);
 }
 
+/* Data mode's parts become single: the CPU part goes, the GPU's becomes
+ * the only one. */
+static void drop_cpu_part(ApiContext *ctx) {
+    ctx->part_ops[0]->part_free(ctx->parts[0]);
+    ctx->part_ops[0]->close(ctx->part_dev[0]);
+    ctx->part_ops[0] = ctx->part_ops[1];
+    ctx->part_dev[0] = ctx->part_dev[1];
+    ctx->parts[0] = ctx->parts[1];
+    ctx->probe_t1[0] = ctx->probe_t1[1];
+    ctx->probe_tn[0] = ctx->probe_tn[1];
+    ctx->parts[1] = NULL;
+    ctx->part_dev[1] = NULL;
+    ctx->n_parts = 1;
+    ctx->placement = "single";
+}
+
+/* auto, a model that fits on the GPU, with data mode's two parts made:
+ * keeps data when the CPU's own requests beside the GPU's add more than 10%
+ * at --parallel requests, measured with both devices running at once;
+ * else, or when a probe step fails, frees the CPU part (single). Logs the
+ * numbers and the choice. */
 static void plan_data_or_single(ApiContext *ctx, const Config *cfg, int slots, int rows) {
-    probe_parts(ctx, cfg, rows);
+    if (probe_parts(ctx, cfg, rows) != 0) {
+        fprintf(stderr, "Warning: [placement] auto: without the probe's numbers, the GPU alone\n");
+        drop_cpu_part(ctx);
+        return;
+    }
     probe_drag(ctx, cfg, rows);
     /* Each device's cost line, slowed by what running both at once did to
      * its rows-row step. */
@@ -276,19 +306,7 @@ static void plan_data_or_single(ApiContext *ctx, const Config *cfg, int slots, i
     printf("[placement] auto: at %d requests the GPU alone gives %.0f tok/s, %d on the CPU and %d on the "
            "GPU %.0f: %s\n", slots, alone, n_cpu, slots - n_cpu, mix,
            data ? "data (each device serves its own requests)" : "single (the GPU alone)");
-    if (data) return;
-    /* Single: the CPU part goes; the GPU's becomes the only one. */
-    ctx->part_ops[0]->part_free(ctx->parts[0]);
-    ctx->part_ops[0]->close(ctx->part_dev[0]);
-    ctx->part_ops[0] = ctx->part_ops[1];
-    ctx->part_dev[0] = ctx->part_dev[1];
-    ctx->parts[0] = ctx->parts[1];
-    ctx->probe_t1[0] = ctx->probe_t1[1];
-    ctx->probe_tn[0] = ctx->probe_tn[1];
-    ctx->parts[1] = NULL;
-    ctx->part_dev[1] = NULL;
-    ctx->n_parts = 1;
-    ctx->placement = "single";
+    if (!data) drop_cpu_part(ctx);
 }
 
 /* What device_setup decided before the parts exist (build_parts). */
@@ -319,7 +337,12 @@ static void plan_pipeline(ApiContext *ctx, const Config *cfg, int rows) {
                         c[n] * 1e3, g[n] * 1e3);
         if (len >= (int)sizeof(line)) len = (int)sizeof(line) - 1;
     }
-    int min = placement_pipe_min(r, c, g, n, 0.03);
+    int failed = 0;
+    for (int k = 0; k < n; k++) failed |= c[k] <= 0 || g[k] <= 0;
+    if (failed)
+        fprintf(stderr, "Warning: [placement] auto: a probe step of the split failed; its parts run "
+                "one after the other\n");
+    int min = failed ? 0 : placement_pipe_min(r, c, g, n, PLACEMENT_PIPE_MARGIN);
     printf("[placement] auto: split step ms (CPU part / GPU part) at rows %s; ", line);
     if (min > 0) printf("the pipeline from %d request%s: layers\n", min, min == 1 ? "" : "s");
     else printf("the pipeline never pays: single (one part after the other)\n");
@@ -496,8 +519,12 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     /* Step 3: auto with a model that fits: data, or the GPU alone. */
     int probe_rows = o->rows < 16 ? o->rows : 16;
     if (auto_data) plan_data_or_single(ctx, cfg, o->slots, probe_rows);
-    else if (data) {
-        probe_parts(ctx, cfg, probe_rows);
+    else if (data && probe_parts(ctx, cfg, probe_rows) != 0) {
+        /* --placement data: admission needs both devices' step times. */
+        fprintf(stderr, "Warning: [placement] data: without the probe's numbers, the GPU alone "
+                "(--placement single)\n");
+        drop_cpu_part(ctx);
+    } else if (data) {
         probe_drag(ctx, cfg, probe_rows);
     }
     else if (pp.auto_pipe && ctx->n_parts == 2 && o->slots > 1) plan_pipeline(ctx, cfg, probe_rows);

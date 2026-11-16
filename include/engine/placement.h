@@ -88,6 +88,9 @@ int placement_pick_pipeline(double c_half, double g_half, double c_full, double 
  * count, or 0 when it holds for none (the split runs serially). */
 int placement_pipe_min(const int *rows, const double *c, const double *g, int n, double margin);
 
+/* The margin auto asks of the pipeline over the split run serially. */
+#define PLACEMENT_PIPE_MARGIN 0.03
+
 /* Data mode's best decode throughput with `slots` requests split between
  * the devices, at least one on the CPU: max over m in [1, slots] of
  * (slots - m) / gpu(slots - m) + m / cpu(m), where a PlacementCost here is
