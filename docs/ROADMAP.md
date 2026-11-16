@@ -161,7 +161,9 @@ After it, the order follows the measured gaps.
 
 1. **Placement across CPU, GPU and NPU** (5.4, 5.7), with what it needs first: reentrancy
    (1.5), the backend vtable (5.1) and one device-worker protocol (2.9).
-2. **Batched GPU decode** (5.2). davros serves half of what the CUDA engines serve at 16
+2. **Batched GPU decode** (5.2). (**first pass done 2026-11-16**, 4ce6864: on the RTX 3070 Ti,
+   16 requests 36.3 -> 18.5 ms per step, serving c16 700 -> 1410 tok/s; to re-measure against
+   the CUDA engines on the L4.) Before: davros served half of what the CUDA engines serve at 16
    requests on the L4.
 3. **The scheduler core** (3.3a–c, 3.6). Paged KV, block prefix cache and preemption, with a
    token-budget step. Every serving feature after this sits on it.
@@ -473,9 +475,11 @@ and a placement planner decides which device runs which layers and which rows.
    VULKAN=1` builds the module and the main binary no longer links `libvulkan`. The release
    ships the modules beside the binary. (M)
 2. **Vulkan to full coverage.** In order of measured gap:
-   - batched decode: per-token time grows from 9.8 to 44.8 ms going from 1 to 16 rows,
-     against 14.6 to 23.5 for the CUDA engines (the Q8_0 matvec's time grows with the rows;
-     attention runs per (row, head));
+   - batched decode (first pass done 2026-11-16: matvec_q8 stages activations and splits k by
+     lane, F16 KV with K in [hd/4][pos][4]; RTX 16 rows 36.3 -> 18.5 ms at ctx 512): before,
+     per-token time grew from 9.8 to 44.8 ms going from 1 to 16 rows on the L4, against 14.6 to
+     23.5 for the CUDA engines; next: 8-bit KV (16 requests at ctx 2048 do not fit 8 GB in F16),
+     and the 17+ row path (prefill chunks mixed in a step leave the 8-bit kernels);
    - prefill matmul: integer-dot Q8_0 and larger tiles (TTFT 172 ms against 44 on the L4;
      half of llama.cpp's speed on 7B);
    - matvec bandwidth at one row (68% of the A10G's peak on 7B; llama.cpp 79%);
