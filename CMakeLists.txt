@@ -574,11 +574,19 @@ if(ENABLE_TESTS)
         # `make test`, which runs from the source root.
         add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME} WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     endforeach()
-    # A backend module built for another ABI, beside the test that refuses it.
-    add_library(davros-fakeabi MODULE tests/modules/backend_fake_module.c)
-    set_target_properties(davros-fakeabi PROPERTIES PREFIX "" SUFFIX ".so"
-                          LIBRARY_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:test_backend_load>)
-    add_dependencies(test_backend_load davros-fakeabi)
+    # Backend modules the loader must refuse (another ABI, another
+    # TransformerWeights, another davros version) and one it must load. Not
+    # beside davros (the build dir), which would load them by name: the
+    # test finds them through DAVROS_BACKEND_PATH.
+    foreach(FAKE abi size id ok)
+        add_library(davros-fake${FAKE} MODULE tests/modules/backend_fake_module.c)
+        target_compile_definitions(davros-fake${FAKE} PRIVATE FAKE_KIND=FAKE_${FAKE})
+        set_target_properties(davros-fake${FAKE} PROPERTIES PREFIX "" SUFFIX ".so"
+                              LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/test-modules)
+        add_dependencies(test_backend_load davros-fake${FAKE})
+    endforeach()
+    set_tests_properties(test_backend_load PROPERTIES
+                         ENVIRONMENT DAVROS_BACKEND_PATH=${CMAKE_BINARY_DIR}/test-modules)
     # The Vulkan tests drive vk/vk_model directly: they link the module's
     # sources and libvulkan (without DAVROS_VULKAN they build and skip).
     if(DAVROS_VULKAN)

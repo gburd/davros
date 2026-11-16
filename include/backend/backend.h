@@ -38,20 +38,53 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
-/* Bumped whenever DvHost, DvBackendOps or the structs they pass change
- * layout or meaning; a module built for another ABI is refused. */
-#define DV_BACKEND_ABI 1
+/* Bumped whenever DvHost, DvBackendOps or the types defined here change
+ * layout or meaning; a module built for another ABI is refused. The model
+ * structs the ops read (Config, TransformerWeights, MoEConfig, Hist) change
+ * far more often than anyone would bump this: DvBuild covers them. */
+#define DV_BACKEND_ABI 2
 #define DV_BACKEND_ENTRY_SYMBOL "davros_backend_entry"
+
+/* The build a binary or module comes from: the davros version string
+ * (DAVROS_VERSION, git describe, as `davros --version` prints; "dev" when
+ * the build does not pass it, e.g. the sanitizer builds). */
+#define DV_STR2_(x) #x
+#define DV_STR_(x) DV_STR2_(x)
+#ifdef DAVROS_VERSION
+#define DV_BUILD_ID DV_STR_(DAVROS_VERSION)
+#else
+#define DV_BUILD_ID "dev"
+#endif
 
 typedef struct DvDevice DvDevice;   /* an opened device (backend-private) */
 typedef struct DvPart   DvPart;     /* one model layer range on a device (backend-private) */
 
-/* What the host gives a module: the few model-format helpers a device needs
- * to read the host's weights. */
+/* What a binary or module was built against (DV_BUILD_THIS). A module reads
+ * the host's model structs directly, so it runs only with the build it came
+ * from: the sizes catch a field added or removed in a dev tree, where the
+ * version string stays the same ("-dirty", "dev"); the version catches
+ * everything else between releases (a reordered field, a changed meaning).
+ * Module and binary ship together, so the strict rule costs nothing. */
+typedef struct {
+    uint32_t    config_size;       /* sizeof(Config) */
+    uint32_t    weights_size;      /* sizeof(TransformerWeights) */
+    uint32_t    moe_config_size;   /* sizeof(MoEConfig) */
+    uint32_t    hist_size;         /* sizeof(Hist) (step_gaps) */
+    const char *id;                /* DV_BUILD_ID */
+} DvBuild;
+
+#define DV_BUILD_THIS { (uint32_t)sizeof(Config), (uint32_t)sizeof(TransformerWeights), \
+                        (uint32_t)sizeof(MoEConfig), (uint32_t)sizeof(Hist), DV_BUILD_ID }
+
+/* What the host gives a module: its build, and the few model-format
+ * helpers a device needs to read the host's weights. */
 typedef struct {
     uint32_t size;                  /* sizeof(DvHost) */
     uint32_t abi;                   /* DV_BACKEND_ABI */
+    DvBuild  build;                 /* DV_BUILD_THIS of the binary */
     /* One embedding row, as transformer/embedding.h embed_token. */
     void (*embed_token)(float *out, int token, const float *embd_f32,
                         const tn_u16 *embedding_table, int dim);
@@ -131,8 +164,39 @@ typedef struct {
 } DvBackendOps;
 
 /* The function a module exports under DV_BACKEND_ENTRY_SYMBOL. Returns its
- * ops, or NULL when it cannot serve this host's ABI. */
-typedef const DvBackendOps *(*DvBackendEntryFn)(const DvHost *host, uint32_t abi);
+ * ops, or NULL with the reason in err when it cannot serve this host
+ * (dv_host_refused). */
+typedef const DvBackendOps *(*DvBackendEntryFn)(const DvHost *host, uint32_t abi, char *err,
+                                                size_t err_cap);
+
+/* For a module's entry, before it touches the host: whether host is the
+ * ABI and the build `mine` (the module's DV_BUILD_THIS) was made for.
+ * Returns 0, or 1 with the reason in err, naming the field that differs. */
+static inline int dv_host_refused(const DvHost *host, uint32_t abi, const DvBuild *mine,
+                                  char *err, size_t err_cap) {
+    if (abi != DV_BACKEND_ABI || !host || host->abi != DV_BACKEND_ABI || host->size < sizeof(DvHost)) {
+        snprintf(err, err_cap, "built for backend ABI %d, this davros has %u: rebuild the module",
+                 DV_BACKEND_ABI, (unsigned)abi);
+        return 1;
+    }
+    const DvBuild *h = &host->build;
+    static const char *const name[4] = { "Config", "TransformerWeights", "MoEConfig", "Hist" };
+    const uint32_t want[4] = { mine->config_size, mine->weights_size, mine->moe_config_size,
+                               mine->hist_size };
+    const uint32_t got[4] = { h->config_size, h->weights_size, h->moe_config_size, h->hist_size };
+    for (int i = 0; i < 4; i++)
+        if (want[i] != got[i]) {
+            snprintf(err, err_cap, "built against a %s of %u bytes, this davros has %u: rebuild "
+                     "the module with this davros", name[i], (unsigned)want[i], (unsigned)got[i]);
+            return 1;
+        }
+    if (!h->id || strcmp(h->id, mine->id) != 0) {
+        snprintf(err, err_cap, "built by davros %s, this is davros %s: use the module built with "
+                 "this davros", mine->id, h->id ? h->id : "(unknown)");
+        return 1;
+    }
+    return 0;
+}
 
 /* The backend called name: "cpu" (built in) or a module davros-<name>.so.
  * NULL with a reason in err ("davros-vulkan.so not found next to the

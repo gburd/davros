@@ -80,14 +80,17 @@ static const DvBackendOps g_ops = {
 };
 
 __attribute__((visibility("default")))
-const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi);
+const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char *err, size_t err_cap);
 
-/* Refuses a host of another ABI, or one whose table is smaller than the
- * one this module was built against. */
-const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi) {
-    if (abi != DV_BACKEND_ABI || !host || host->abi != DV_BACKEND_ABI || host->size < sizeof(DvHost) ||
-        !host->embed_token || !host->rope_freqs)
+/* Refuses a host of another ABI or another build (the model structs this
+ * module reads must be the ones it was compiled against). */
+const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char *err, size_t err_cap) {
+    static const DvBuild mine = DV_BUILD_THIS;
+    if (dv_host_refused(host, abi, &mine, err, err_cap)) return NULL;
+    if (!host->embed_token || !host->rope_freqs) {
+        snprintf(err, err_cap, "the host gave no model helpers");
         return NULL;
+    }
     vk_model_set_host(host);
     return &g_ops;
 }

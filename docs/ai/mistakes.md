@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-15.
 
+### 2026-11-16 — A module ABI number that did not cover the structs the module reads
+- `DV_BACKEND_ABI` guarded `DvHost` and `DvBackendOps`, but the Vulkan module dereferences
+  `Config`, `TransformerWeights` and `MoEConfig` directly (`w->wq_type[l]`, `w->wcls_raw`,
+  `cfg->rope_freq_factors`), and those change every few days. A module from an older build
+  (an install that outlived a binary update, a CMake build dir reconfigured without Vulkan)
+  would have read shifted fields with no error. Found by review.
+- Fix: `DvHost.build` (`DvBuild`) carries the sizes of the four structs and the version string;
+  the module's entry refuses another build through `dv_host_refused`, naming the field.
+  `test_backend_load` loads fake modules built against a larger `TransformerWeights` and by
+  another version.
+- Prevention: a plugin boundary checks every type that crosses it by pointer, not only the
+  tables it declares; when module and host ship together, require the same build.
+
 ### 2026-11-16 — Moving a check into a module dropped the part of it the module cannot call
 - master's `vk_model_supported` called `transformer_forward_multi_supported`, which also refuses
   when a `--remote-layers` plan is active. The module cannot call host functions, so wip/backend

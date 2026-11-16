@@ -42,7 +42,7 @@
 #define MAX_CACHED 8
 
 static const DvHost g_host = {
-    sizeof(DvHost), DV_BACKEND_ABI, embed_token, rope_precompute_freqs_ff,
+    sizeof(DvHost), DV_BACKEND_ABI, DV_BUILD_THIS, embed_token, rope_precompute_freqs_ff,
 };
 
 const DvHost *dv_backend_host(void) { return &g_host; }
@@ -140,11 +140,12 @@ static const DvBackendOps *check_module(void *h, const char *name, char *err, si
     }
     DvBackendEntryFn entry;
     memcpy(&entry, &sym, sizeof(entry));   /* object to function pointer, as POSIX allows */
-    const DvBackendOps *ops = entry(&g_host, DV_BACKEND_ABI);
+    char why[256] = "";
+    const DvBackendOps *ops = entry(&g_host, DV_BACKEND_ABI, why, sizeof(why));
     if (!ops) {
         if (err && cap)
-            snprintf(err, cap, "davros-%s.so cannot serve backend ABI %d (built for another davros?)",
-                     name, DV_BACKEND_ABI);
+            snprintf(err, cap, "davros-%s.so refused this davros: %s", name,
+                     why[0] ? why : "built for another backend ABI; rebuild the module");
         return NULL;
     }
     if (ops->abi != DV_BACKEND_ABI || ops->size != sizeof(DvBackendOps)) {

@@ -256,6 +256,10 @@ $(VERSION_STAMP): FORCE
 	@mkdir -p build
 	@[ "$$(cat $@ 2>/dev/null)" = "$(DAVROS_VERSION)" ] || echo "$(DAVROS_VERSION)" > $@
 build/cli/main.o: $(VERSION_STAMP)
+# The host and the Vulkan module compare build ids (DV_BUILD_ID, backend.h):
+# both carry the current version, or a module would be refused after an
+# incremental build.
+build/backend/backend.o build/vkmod/gpu/vk_backend.o: $(VERSION_STAMP)
 .PHONY: FORCE
 FORCE:
 
@@ -420,12 +424,18 @@ build/tests/test_q2k_matvec: tests/test_q2k_matvec.c $(LIB_OBJS) $(XTC_LIB)
 	$(CC) $(CFLAGS_RELEASE) -c -o build/tests/test_q2k_matvec.o tests/test_q2k_matvec.c
 	$(CXX) -o $@ build/tests/test_q2k_matvec.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) $(SAN_LINK_FLAGS)
 
-# A backend module built for another ABI, next to the test binary that must
-# refuse it (dv_backend_load looks in the executable's directory first).
-build/tests/davros-fakeabi.so: tests/modules/backend_fake_module.c include/backend/backend.h
+# Backend modules built for another ABI, against another TransformerWeights,
+# by another davros version, and one built with this tree, next to the test
+# binary that loads them (dv_backend_load looks in the executable's directory
+# first). Same version define as the library objects the test links.
+FAKE_MODS := $(patsubst %,build/tests/davros-fake%.so,abi size id ok)
+build/tests/davros-fake%.so: tests/modules/backend_fake_module.c include/backend/backend.h \
+                             include/core/config.h include/core/weights.h include/core/moe_config.h \
+                             $(VERSION_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) -std=c99 -Wall -Wextra -Iinclude -fPIC -shared -o $@ $<
-build/tests/test_backend_load: build/tests/davros-fakeabi.so
+	$(CC) -std=c99 -Wall -Wextra -Iinclude $(filter -DDAVROS_VERSION=%,$(CFLAGS)) -DFAKE_KIND=FAKE_$* \
+	    -fPIC -shared -o $@ $<
+build/tests/test_backend_load: $(FAKE_MODS)
 
 # The Vulkan tests drive vk/vk_model directly: with VULKAN=1 they link the
 # module's objects (and libvulkan) instead of loading the module; without

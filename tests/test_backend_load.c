@@ -4,9 +4,12 @@
  *
  * Checked: "cpu" is the built-in backend and is not a module; an unknown
  * name and a bad name fail with a message naming the module and where it
- * was looked for; a module built for another ABI (build/tests/
- * davros-fakeabi.so, next to this binary) is refused with a message that
- * says to rebuild it. With a model (DAVROS_TEST_MODEL or
+ * was looked for; modules built for another ABI, against another
+ * TransformerWeights size, or by another davros version (build/tests/
+ * davros-fake{abi,size,id}.so, next to this binary; CMake puts them in
+ * test-modules/ and sets DAVROS_BACKEND_PATH) are refused with a message
+ * naming what differs, and one built with this tree (davros-fakeok.so)
+ * loads. With a model (DAVROS_TEST_MODEL or
  * models/smollm2-q8_0.gguf), a CPU part holding every layer gives the bits
  * of transformer_forward_multi_ex for the same rows, across two steps that
  * mix two slots.
@@ -44,6 +47,26 @@ static void test_loader(void) {
     TEST_ASSERT(dv_backend_load("fakeabi", err, sizeof(err)) == NULL, "wrong-ABI module refused");
     printf("  wrong ABI: %s\n", err);
     TEST_ASSERT(strstr(err, "ABI") && strstr(err, "rebuild"), "the message says the ABI and to rebuild");
+
+    /* The module reads the host's model structs: another layout or another
+     * build is refused by the module's entry, naming what differs. */
+    err[0] = '\0';
+    TEST_ASSERT(dv_backend_load("fakesize", err, sizeof(err)) == NULL,
+                "a module built against a larger TransformerWeights is refused");
+    printf("  other sizeof: %s\n", err);
+    TEST_ASSERT(strstr(err, "TransformerWeights") && strstr(err, "rebuild"),
+                "the message names the struct and says to rebuild");
+    err[0] = '\0';
+    TEST_ASSERT(dv_backend_load("fakeid", err, sizeof(err)) == NULL,
+                "a module built by another davros version is refused");
+    printf("  other build: %s\n", err);
+    TEST_ASSERT(strstr(err, "v0.0.1-other-build") && strstr(err, dv_backend_host()->build.id),
+                "the message names both versions");
+    err[0] = '\0';
+    const DvBackendOps *ok = dv_backend_load("fakeok", err, sizeof(err));
+    TEST_ASSERT(ok != NULL && strcmp(ok->name, "fake") == 0,
+                "a module built with this tree loads");
+    if (!ok) printf("  same build: %s\n", err);
 }
 
 /* The whole model as one CPU part vs transformer_forward_multi_ex. */
