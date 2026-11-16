@@ -5,6 +5,13 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — `seed + i` for n > 1 was signed overflow
+- Choice i of an n > 1 request sampled with `seed + i` in `long long`; `"seed":
+  9223372036854775807, "n": 3` overflowed (UBSan in the debug build, found in review).
+- Fix: the add in unsigned, masked to 63 bits (a negative seed means "random"), so the seeds
+  wrap to 0, 1, ... `test_server_procs` checks INT64_MAX, 0, 1.
+- Prevention: arithmetic on a client-supplied integer is unsigned or range-checked first.
+
 ### 2026-11-16 — A token-id prompt's length was checked after every choice copied it
 - wip/api checked `n_prompt_ids > seq_len` in `gen_session_prepare`, after admission, while
   `prompt_take` had already copied the ids into each of prompts x n choices: a body of about

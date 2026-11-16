@@ -114,6 +114,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdarg.h>
 #include <time.h>
@@ -1672,7 +1673,10 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
             return;
         }
         snprintf(ci->job.public_id, sizeof(ci->job.public_id), "%s", cj->job.public_id);
-        ci->job.gp.seed = cj->job.gp.seed + i % n;
+        /* Unsigned, kept to 63 bits: a client seed near LLONG_MAX wraps
+         * to a small one instead of overflowing (a negative seed would
+         * mean "pick one at random"). */
+        ci->job.gp.seed = (long long)(((unsigned long long)cj->job.gp.seed + (unsigned)(i % n)) & LLONG_MAX);
         ci->job.gp.piece_tag = (unsigned char)(i + 1);
         if (echo_only) ci->job.gp.max_tokens = 0;
     }

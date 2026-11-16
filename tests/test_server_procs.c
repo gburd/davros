@@ -28,6 +28,8 @@
  *      embedding rows: with 50 tokens and 100 rows, id 60 gets 400 naming
  *      the field, id 10 runs. A token-id prompt longer than the context
  *      (64) gets 400 naming "prompt"; one of 64 ids runs.
+ *   6. n 3 with seed INT64_MAX: the choices get seeds INT64_MAX, 0, 1 (the
+ *      add wraps within 63 bits; UBSan: no signed overflow).
  */
 #include "test_harness.h"
 #include "api/api_server.h"
@@ -42,6 +44,7 @@
 #include <xtc_sync.h>
 
 #include <arpa/inet.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -67,8 +70,16 @@ static void sleep_ms(int ms) {
 /* Device thread. "stubborn" in the prompt: ignore the cancel for 2.5 s;
  * "short": three pieces. Pieces are framed as the server's sessions frame
  * them (gen_params.h piece_tag): "T", the tag, the text. */
+/* Seeds of the jobs whose prompt holds "seeds", in the order they ran. */
+static long long g_seeds[8];
+static atomic_int g_n_seeds;
+
 static void fake_exclusive(EngineJob *job, void *ud) {
     (void)ud;
+    if (job->prompt && strstr(job->prompt, "seeds")) {
+        int k = atomic_fetch_add(&g_n_seeds, 1);
+        if (k < 8) g_seeds[k] = job->gp.seed;
+    }
     int stubborn = job->prompt && strstr(job->prompt, "stubborn") != NULL;
     int n = stubborn ? 500 : (job->prompt && strstr(job->prompt, "short")) || job->gp.prompt_ids ? 3 : 4000;
     job->stats.finish_reason = GEN_FINISH_LENGTH;
@@ -403,6 +414,20 @@ static void token_ids_within_both_vocabularies(void) {
     g_tok = NULL;
 }
 
+static void seed_plus_choice_wraps(void) {
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    static char buf[1 << 16];
+    atomic_store(&g_n_seeds, 0);
+    TEST_ASSERT(post_read("/v1/completions", "{\"prompt\":\"short seeds\",\"n\":3,"
+                          "\"seed\":9223372036854775807}", buf, sizeof(buf)) && strstr(buf, "HTTP/1.1 200"),
+                "n 3 with seed INT64_MAX answers 200");
+    long long got[3] = { -1, -1, -1 };
+    for (int i = 0; i < 3 && i < atomic_load(&g_n_seeds); i++) got[i] = g_seeds[i];
+    TEST_ASSERT(atomic_load(&g_n_seeds) == 3 && got[0] == LLONG_MAX && got[1] == 0 && got[2] == 1,
+                "the choices' seeds are INT64_MAX, 0, 1");
+    api_server_stop(&CTX);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== server request procs (xtc_gate, xtc_scope) ===\n");
@@ -416,6 +441,7 @@ int main(void) {
     RUN_TEST(fault_after_handback);
     RUN_TEST(fault_with_done_unread);
     RUN_TEST(token_ids_within_both_vocabularies);
+    RUN_TEST(seed_plus_choice_wraps);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }
