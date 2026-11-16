@@ -44,14 +44,15 @@ The detail is in six reports:
 
 ### Measured
 
-The model is SmolLM2-1.7B, served to the same client (vLLM's request functions,
+GPU row: [docs/reports/serve-l4-2026-11-16.md](reports/serve-l4-2026-11-16.md), after batched
+GPU decode (it was 90 / 209 / 300 for davros on 2026-11-15). The model is SmolLM2-1.7B, served to the same client (vLLM's request functions,
 `tools/bench_serve.py`) with 512-token prompts and 128 tokens out. Output tokens per second at
 concurrency 1 / 4 / 16.
 [docs/reports/serve-l4-2026-11-15.md](reports/serve-l4-2026-11-15.md).
 
 | Host | davros | llama.cpp | vLLM | SGLang | TensorRT-LLM |
 |---|---|---|---|---|---|
-| NVIDIA L4 (davros and llama.cpp Q8_0 on Vulkan; the CUDA engines BF16) | 90 / 209 / 300 | 99 / 217 / 288 | 67 / 229 / 595 | 67 / 228 / 588 | 67 / 230 / 607 |
+| NVIDIA L4 (davros and llama.cpp Q8_0 on Vulkan; the CUDA engines BF16), 2026-11-16 | 95 / 247 / 400 | 99 / 218 / 291 | 68 / 230 / 596 | 68 / 228 / 587 | 67 / 230 / 606 |
 | Xeon 8488C, 16 threads (Q8_0) | 39.8 / 66.0 / 90.6 | 44.9 / 66.5 / 80.9 | | | |
 
 Other gaps measured on the CPU: prompt processing 553 tok/s against llama.cpp's 884 (561

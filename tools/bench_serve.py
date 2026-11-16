@@ -174,10 +174,14 @@ async def run_level(erf, kind, base, prompts, conc, output_len):
         t0 = time.perf_counter()
         outs = await asyncio.gather(*(one(p) for p in prompts))
         wall = time.perf_counter() - t0
-        for o in outs:
+        # Requests whose token count came from /tokenize (the server sent no
+        # usage). Kept here, not on the output: vLLM's RequestFuncOutput is a
+        # slots dataclass since November 2026 and takes no new attributes.
+        counted = set()
+        for i, o in enumerate(outs):
             if o.success and not o.output_tokens:
                 o.output_tokens = await count_tokens(session, kind, base, o.generated_text)
-                o.counted = True
+                counted.add(i)
     # A request that streamed nothing is not a success, whatever the status
     # (2026-11-13: davros answered streamed requests whose prompt did not fit
     # its context with a 200 and zero tokens).
@@ -200,7 +204,7 @@ async def run_level(erf, kind, base, prompts, conc, output_len):
         "itl_ms": {"mean": 1e3 * statistics.mean(itl) if itl else 0,
                    "median": 1e3 * statistics.median(itl) if itl else 0, "p99": 1e3 * pct(itl, 99)},
         "output_tokens": sorted({o.output_tokens for o in ok}),
-        "output_tokens_from": "tokenize" if any(getattr(o, "counted", False) for o in ok) else "usage",
+        "output_tokens_from": "tokenize" if counted else "usage",
         # The last lines of a traceback name the exception; the first only say where.
         "errors": sorted({"\n".join((o.error or "").strip().splitlines()[-2:])[:300]
                           for o in outs if not o.success}),

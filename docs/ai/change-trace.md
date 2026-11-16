@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — L4 rerun after batched GPU decode; bench client fix
+- `docs/reports/serve-l4-2026-11-16.md`: davros 95 / 247 / 400 tok/s at c1 / c4 / c16 (was
+  90 / 209 / 300); vLLM, SGLang, TensorRT-LLM 67 / 230 / 587-606; llama.cpp Vulkan 99 / 218 / 291.
+  davros leads at c4, CUDA engines 1.5x at c16 (was 2x); davros c16 TTFT p99 2.9 s (3.6).
+- `tools/bench_serve.py`: vLLM's `RequestFuncOutput` became a `slots` dataclass, so setting
+  `o.counted` raised `AttributeError` at the first warm-up; the tokenize-counted requests are a
+  local set now.
+- Host: one g6.xlarge for about 2 h (two setup failures: the disk filled with three engine
+  images, then the client lacked `regex`), terminated after the copy-back.
+
 ### 2026-11-16 — Mixtral: routed experts in the generic llama loader (ROADMAP 5.9, B13)
 - `gguf_arch_check` lets `llama` files with experts through (qwen2/qwen3/bitnet with experts
   stay refused: llama.cpp defines no MoE for them). `generic_moe_config()` (called from
