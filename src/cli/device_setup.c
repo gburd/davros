@@ -38,8 +38,9 @@ static size_t file_bytes(const char *path) {
  * kv_dim x 4 bytes per position per slot) and its share of the weights fit
  * in 85% of device memory. shortcut: the weights are estimated by the
  * model file's size times the part's share of the layers (the GPU keeps
- * Q8_0/F16 as stored); a part whose weights alone exceed the device fails
- * in part_create with a clear error. */
+ * Q8_0/F16 as stored), plus the whole classifier when the part does not
+ * hold every layer; a part whose weights alone exceed the device fails in
+ * part_create with a clear error. */
 static int fit_context(size_t dev, size_t weights, int layers, int kv_dim, int slots, int ctx_len) {
     size_t per_pos = (size_t)2 * (size_t)layers * (size_t)kv_dim * 4;
     size_t room = dev * 85 / 100 > weights ? dev * 85 / 100 - weights : 0;
@@ -172,6 +173,10 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     {
         size_t dev = ops->device_memory(gd);
         size_t weights = file_bytes(o->model_path) / (size_t)n_layers * (size_t)gl;
+        /* The part with the last layer holds the whole classifier (F16, or
+         * Q8_0 at about half that), which the layer share covers only when
+         * gl is close to n_layers: a 150k vocabulary is 15% of a 1.5B file. */
+        if (gl < n_layers) weights += (size_t)cfg->vocab_size * (size_t)cfg->dim * 2;
         ctx_len = fit_context(dev, weights, gl, config_kv_dim(cfg), o->slots, max_seq);
         if (ctx_len < max_seq)
             printf("[GPU] context per request %d tokens (device memory %.1f GB for %d request%s)\n",
