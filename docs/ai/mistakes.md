@@ -24,6 +24,18 @@
   thread_buf, never in a static; a fixed capacity on input-sized data needs a test at the
   largest supported input (here, the biggest vocabulary).
 
+### 2026-11-15 — `--prm` with `--remote-layers` sent the judge's passes to the worker
+- `dist_plan_active()` is process-wide, and `transformer_forward()` ships every remote range
+  of every model through it. The `--prm` judge is a second model with its own RunState: under
+  `--remote-layers`, its passes would have gone to the conversation's worker (wrong hidden
+  size, frames refused) or, with a same-shape judge, written the judge's KV into the worker's
+  cache. Found by reading the forward callers while adding recovery, whose token record would
+  also have been overwritten by the judge's positions.
+- Fix: `--prm` is refused with `--remote-layers`, like `--memory-db` and `--image`.
+- Prevention: a feature that runs another sequence or another model through
+  `transformer_forward()` checks `dist_plan_active()`; the plan serves one model and one
+  sequence.
+
 ### 2026-11-13 — Failures reported as success: an empty 200 stream, a stale PPL, exit 0
 - Three paths turned an error into a normal-looking result. The server sent a stream's 200
   on ENGINE_STARTED, before the prompt was tokenized, so a prompt that did not fit got a 200

@@ -867,10 +867,12 @@ int main(int argc, char **argv) {
         /* The embedder runs its own sequence from position 0 through every
          * layer, and a worker keeps one KV cache: memory search would
          * overwrite the conversation's remote KV. The CLI's image is read
-         * above, before the workers are connected, into local layers only. */
-        if (rag_ok || args.image_path) {
+         * above, before the workers are connected, into local layers only.
+         * The --prm judge is another model: its forward passes would reach
+         * the plan too, with its own hidden size. */
+        if (rag_ok || args.image_path || prm.loaded) {
             fprintf(stderr, "Error: --%s cannot be combined with --remote-layers\n",
-                    rag_ok ? "memory-db" : "image");
+                    rag_ok ? "memory-db" : args.image_path ? "image" : "prm");
             exit_code = 1;
             goto cleanup_after_run;
         }
