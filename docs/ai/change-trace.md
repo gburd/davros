@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — Placement review fixes (wip/placement)
+- F1: `batch_core_reset` frees every part's holder; a restart with the pipeline busy no longer
+  wedges the server. `test_engine` reset case; `e2e_engine_restart.sh` `E2E_MODE=pipeline`.
+- F9: `--placement auto` keeps a model whose weights fit the GPU whole (context cut, as master)
+  unless `placement_pick_layers` finds a split more than 10% faster run serially. floki RTX,
+  SmolLM2-1.7B at `--parallel 32`: auto 805 / 826 tok/s (was 443 / 469), single 793 / 837.
+- F2: data mode's scales are `atomic_llong` bit patterns; F3: `placement_route_step` clamps the
+  slope at 0; F4: drag cases and `placement_route_drag` in `test_placement`; F6:
+  `GPU_LAYERS_ALL` differs from unset; F13: a failed probe warns and data falls back to single;
+  F5: CHANGELOG wording.
+- F10 (measured, not changed): auto adds 2.2-2.7 s to startup on floki (1.7B, `--parallel 16`)
+  and about 30 MB peak RSS; the CPU part's KV for the probe is lazily zeroed, so its size is
+  address space, not resident memory.
+- Not done: F7 (data mode picks the route before the prefix match), F8 (pipeline groups are
+  not rebalanced).
+
 ### 2026-11-16 — L4 rerun after batched GPU decode; bench client fix
 - `docs/reports/serve-l4-2026-11-16.md`: davros 95 / 247 / 400 tok/s at c1 / c4 / c16 (was
   90 / 209 / 300); vLLM, SGLang, TensorRT-LLM 67 / 230 / 587-606; llama.cpp Vulkan 99 / 218 / 291.
