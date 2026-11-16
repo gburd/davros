@@ -14,6 +14,13 @@
   plus `moe_router_select()` per row (split out of `moe_router_forward_opts`), the shared
   expert as a pick every row makes. `ffn_forward_batch()` calls it and falls back to the row
   loop for expert types without fused kernels.
+- `qwen3moe_attention_forward()` (one token) runs its heads through the row path's head
+  function over the pool past `--attn-parallel-min-ctx` (it was a serial loop: Qwen3-0.6B
+  decode after a 500-token prompt was 57 tok/s on 16 threads, now 149) and Q8_0 Q/K/V in one
+  `parallel_matmul_q8a_multi` dispatch, as the dense path does.
+- Q8_0 experts that 4+ rows picked run their gate/up/down as `parallel_matmul_q8a_tokens`
+  GEMMs (VNNI tile or AMX) over the gathered rows (500-token TinyMixtral prefill: routed
+  experts 714 -> 157 ms).
 - `transformer_forward_multi_supported()` accepts `is_moe` (MLA, linear attention, SSM and
   Q2_0 Qwen3.5 stay refused), so the batch core and the chunked prefill run Mixtral and
   qwen3moe. The CPU backend's layer-range parts still refuse MoE (they get no MoEConfig).

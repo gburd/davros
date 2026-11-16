@@ -39,6 +39,53 @@
 
 #define QWEN3MOE_PREQ_BUF_SIZE 16384
 
+typedef struct {
+    RunState *const *states;
+    const int *pos_arr;
+    const float *q_all;
+    float *out_all;
+    int layer, n_tokens, head_dim, kv_mul, q_width;
+    float inv_sqrt_hd;
+} Q3RowsHeadArgs;
+
+/* One head for every row, rows in order. A head owns its score row in each
+ * state's att and its slice of every row's output, so rows that share a
+ * state (a prefill chunk) never touch the same score row at once. */
+static void q3_rows_one_head(const Q3RowsHeadArgs *a, int h) {
+    const int head_dim = a->head_dim, layer = a->layer;
+    const int kh = h / a->kv_mul;
+    for (int k = 0; k < a->n_tokens; k++) {
+        RunState *s = a->states[k];
+        const int max_seq = s->max_seq_len;
+        const int tok_pos = a->pos_arr[k];
+        const float *q_h = a->q_all + (size_t)k * a->q_width + (size_t)h * head_dim;
+        float *out_h = a->out_all + (size_t)k * a->q_width + (size_t)h * head_dim;
+        float *att = s->att + (size_t)h * max_seq;
+        int valid_ctx = sw_valid_count(&s->sw, tok_pos);
+
+        for (int t = 0; t < valid_ctx; t++) {
+            int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
+            int mapped_t = sw_map_position(&s->sw, hist);
+            size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
+            att[t] = tn_vec_dot(q_h, &s->qwen3moe_key_cache[layer][off], head_dim) * a->inv_sqrt_hd;
+        }
+        tn_softmax(att, valid_ctx);
+
+        memset(out_h, 0, (size_t)head_dim * sizeof(float));
+        for (int t = 0; t < valid_ctx; t++) {
+            int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
+            int mapped_t = sw_map_position(&s->sw, hist);
+            size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
+            tn_vec_saxpy(out_h, att[t], &s->qwen3moe_value_cache[layer][off], head_dim);
+        }
+    }
+}
+
+static void q3_rows_heads_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    for (int h = start; h < end; h++) q3_rows_one_head((const Q3RowsHeadArgs *)arg, h);
+}
+
 void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
                                  const Config *cfg, const MoEConfig *mc,
                                  int layer, int pos, ThreadPool *tp) {
@@ -75,6 +122,13 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
         parallel_ternary_matmul_packed_preq(q_buf, s->xb, (const tn_u8 *)w->wq[layer], dim, q_width,  w->sq[layer], &preq, tp);
         parallel_ternary_matmul_packed_preq(k_buf, s->xb, (const tn_u8 *)w->wk[layer], dim, kv_width, w->sk[layer], &preq, tp);
         parallel_ternary_matmul_packed_preq(v_buf, s->xb, (const tn_u8 *)w->wv[layer], dim, kv_width, w->sv[layer], &preq, tp);
+    } else if (tn_q8_0_shared_input(w->wq_type[layer], w->wk_type[layer], w->wv_type[layer]) &&
+               parallel_matmul_q8a_multi((float *const[]){ q_buf, k_buf, v_buf }, s->xb,
+                                         (const uint8_t *const[]){ (const uint8_t *)w->wq[layer],
+                                                                  (const uint8_t *)w->wk[layer],
+                                                                  (const uint8_t *)w->wv[layer] },
+                                         (const int[]){ q_width, kv_width, kv_width }, 3, dim, tp) == 0) {
+        /* Q8_0 Q/K/V: one dispatch, one quantization of s->xb (as attention.c) */
     } else {
         tn_dense_matmul_dispatch(q_buf, s->xb, w->wq[layer], w->wq_type[layer], dim, q_width,  tp);
         tn_dense_matmul_dispatch(k_buf, s->xb, w->wk[layer], w->wk_type[layer], dim, kv_width, tp);
@@ -146,32 +200,19 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
                            tn_step_timing_now_ns() - t_step);
     }
 
-    /* Step 6: attention per head (scores + softmax + weighted sum) */
+    /* Step 6: attention per head (scores + softmax + weighted sum), the
+     * row path's head function on this one row; heads spread over the pool
+     * once the context is long enough (--attn-parallel-min-ctx). */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    int valid_ctx = sw_valid_count(&s->sw, pos);
-    float inv_sqrt_hd = 1.0f / sqrtf((float)head_dim);
-
-    for (int h = 0; h < n_heads; h++) {
-        float *q_h = q_buf + (size_t)h * head_dim;
-        int    kh  = h / kv_mul;
-        float *att = s->att + (size_t)h * max_seq;
-
-        for (int t = 0; t < valid_ctx; t++) {
-            int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
-            int mapped_t = sw_map_position(&s->sw, hist);
-            size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
-            att[t] = tn_vec_dot(q_h, &s->qwen3moe_key_cache[layer][off], head_dim) * inv_sqrt_hd;
-        }
-        tn_softmax(att, valid_ctx);
-
-        float *out_h = attn_concat + (size_t)h * head_dim;
-        memset(out_h, 0, (size_t)head_dim * sizeof(float));
-        for (int t = 0; t < valid_ctx; t++) {
-            int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
-            int mapped_t = sw_map_position(&s->sw, hist);
-            size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
-            tn_vec_saxpy(out_h, att[t], &s->qwen3moe_value_cache[layer][off], head_dim);
-        }
+    {
+        RunState *const one[1] = { s };
+        Q3RowsHeadArgs ra = { one, &pos, q_buf, attn_concat, layer, 1, head_dim, kv_mul,
+                              q_width, 1.0f / sqrtf((float)head_dim) };
+        int min_ctx = attn_parallel_min_ctx_get();
+        if (tp && n_heads > 1 && min_ctx > 0 && sw_valid_count(&s->sw, pos) >= min_ctx)
+            threadpool_dispatch(tp, q3_rows_heads_task, &ra, n_heads);
+        else
+            q3_rows_heads_task(&ra, 0, 0, n_heads);
     }
     if (t_step) {
         tn_step_timing_add(TN_STEP_11_ATTN_SCORE,
@@ -212,53 +253,6 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
  * SpecBatchScratch's dim/hidden_dim-wide buffers the way the dense path
  * does. It allocates its own N-wide Q/K/V/attention-output scratch here,
  * sized by the layer's q_width/kv_width, and frees it at the end of the call. */
-
-typedef struct {
-    RunState *const *states;
-    const int *pos_arr;
-    const float *q_all;
-    float *out_all;
-    int layer, n_tokens, head_dim, kv_mul, q_width;
-    float inv_sqrt_hd;
-} Q3RowsHeadArgs;
-
-/* One head for every row, rows in order. A head owns its score row in each
- * state's att and its slice of every row's output, so rows that share a
- * state (a prefill chunk) never touch the same score row at once. */
-static void q3_rows_one_head(const Q3RowsHeadArgs *a, int h) {
-    const int head_dim = a->head_dim, layer = a->layer;
-    const int kh = h / a->kv_mul;
-    for (int k = 0; k < a->n_tokens; k++) {
-        RunState *s = a->states[k];
-        const int max_seq = s->max_seq_len;
-        const int tok_pos = a->pos_arr[k];
-        const float *q_h = a->q_all + (size_t)k * a->q_width + (size_t)h * head_dim;
-        float *out_h = a->out_all + (size_t)k * a->q_width + (size_t)h * head_dim;
-        float *att = s->att + (size_t)h * max_seq;
-        int valid_ctx = sw_valid_count(&s->sw, tok_pos);
-
-        for (int t = 0; t < valid_ctx; t++) {
-            int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
-            int mapped_t = sw_map_position(&s->sw, hist);
-            size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
-            att[t] = tn_vec_dot(q_h, &s->qwen3moe_key_cache[layer][off], head_dim) * a->inv_sqrt_hd;
-        }
-        tn_softmax(att, valid_ctx);
-
-        memset(out_h, 0, (size_t)head_dim * sizeof(float));
-        for (int t = 0; t < valid_ctx; t++) {
-            int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
-            int mapped_t = sw_map_position(&s->sw, hist);
-            size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
-            tn_vec_saxpy(out_h, att[t], &s->qwen3moe_value_cache[layer][off], head_dim);
-        }
-    }
-}
-
-static void q3_rows_heads_task(void *arg, int thread_id, int start, int end) {
-    (void)thread_id;
-    for (int h = start; h < end; h++) q3_rows_one_head((const Q3RowsHeadArgs *)arg, h);
-}
 
 TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int *pos_arr,
                                               SpecBatchScratch *sb,
