@@ -198,11 +198,33 @@ static void act_task(void *arg, int thread_id, int start, int end) {
  * friendly) and dots each row against every use of that expert. Then, for
  * its own range, each x row adds weight * dot pick by pick in pick order,
  * so a row's sum does not depend on what else is in the batch. */
+/* One row: no weight is shared between rows, so each pick's dots go
+ * straight into out, pick by pick (the same arithmetic as phase2_task's
+ * reduction, without the dot scratch). */
+static void phase2_one_row(const MoEPlan *m, int start, int end) {
+    const TnMoERows *r = m->r;
+    for (int p = 0; p < r->n_pick; p++) {
+        const int us = m->row_use[p];
+        if (us < 0) continue;
+        const TnMoEExpertJob *jb = r->experts + m->use_exp[us];
+        const size_t rb = row_bytes(jb->down_type, jb->hdim);
+        const void *hq = m->hq + m->hq_off[us];
+        const float wgt = r->weight[p];
+        for (int o = start; o < end; o++) {
+            if (o + MOE_PF_ROWS < end)
+                prefetch_row(jb->w_down + (size_t)(o + MOE_PF_ROWS) * rb, rb);
+            r->out[o] += wgt * rowdot(jb->down_type, jb->w_down + (size_t)o * rb, hq,
+                                      jb->hdim, m->vq4, m->vq8);
+        }
+    }
+}
+
 static void phase2_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const MoEPlan *m = (const MoEPlan *)arg;
     const TnMoERows *r = m->r;
     const size_t dim = (size_t)m->dim;
+    if (r->n_rows == 1) { phase2_one_row(m, start, end); return; }
     for (int a = 0; a < m->n_act; a++) {
         const TnMoEExpertJob *jb = r->experts + m->act[a];
         const size_t rb = row_bytes(jb->down_type, jb->hdim);
@@ -296,7 +318,7 @@ static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
     m->g  = (float *)tn_thread_buf(&s_g_buf, floats * sizeof(float));
     m->u  = (float *)tn_thread_buf(&s_u_buf, floats * sizeof(float));
     m->hq = (unsigned char *)tn_thread_buf(&s_hq_buf, hq_total ? hq_total : 1);
-    m->dd = (float *)tn_thread_buf(&s_dd_buf, (m->n_uses ? (size_t)m->n_uses : 1) *
+    m->dd = (float *)tn_thread_buf(&s_dd_buf, (r->n_rows > 1 && m->n_uses ? (size_t)m->n_uses : 1) *
                                               (size_t)dim * sizeof(float));
     m->xk = (TnQ8KActBlock *)tn_thread_buf(&s_xk_buf, (size_t)r->n_rows * (size_t)(dim / 256 + 1) *
                                                       sizeof(TnQ8KActBlock));
