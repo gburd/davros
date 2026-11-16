@@ -12,6 +12,11 @@
 
 #define CLI_MAX_CORS_ORIGINS 16
 
+/* --gpu-layers without a number: not given (auto may split the model by
+ * layers), or all (the whole model on the GPU, which auto must keep). */
+#define GPU_LAYERS_UNSET (-1)
+#define GPU_LAYERS_ALL   (-2)
+
 // CLI Arguments Structure
 typedef struct {
     char *model_path;
@@ -135,7 +140,7 @@ typedef struct {
     int    kv_type;            /* --kv-type f32|i8|i4 (KVCacheType, default f32) */
     const char *device;        /* --device cpu|vulkan[:N] (default cpu) */
     const char *gpu_attention; /* --gpu-attention head|gqa (default head) */
-    int         gpu_layers;    /* --gpu-layers n|all: last n layers on the GPU (-1 = all) */
+    int         gpu_layers;    /* --gpu-layers n|all: last n layers on the GPU (GPU_LAYERS_*) */
     const char *placement;     /* --placement auto|single|data|layers (NULL = auto) */
     char  *kv_offload_dir;     /* --kv-offload <dir>: disk-backed KV (Phase 31) */
     float  kv_ram_fraction;    /* --kv-ram-fraction <f>: KV RAM budget (0=0.60) */

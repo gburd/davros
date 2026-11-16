@@ -82,7 +82,8 @@ static void test_draft_model_missing_value_rejected(void) {
     TEST_ASSERT_EQ(err, TN_ERR_INVALID_CONFIG, "--draft-model with no value is rejected");
 }
 
-/* --gpu-layers (2026-11-15): a count, all, or an error; all by default. */
+/* --gpu-layers (2026-11-15): a count, all, or an error; unset by default,
+ * which is not all: auto may split an unset model, never an explicit all. */
 static void test_gpu_layers(void) {
     char *a1[] = {"prog", "--model", "m.gguf", "--gpu-layers", "12"};
     char *a2[] = {"prog", "--model", "m.gguf", "--gpu-layers", "all"};
@@ -90,10 +91,12 @@ static void test_gpu_layers(void) {
     char *a4[] = {"prog", "--model", "m.gguf"};
     CliArgs args;
     TEST_ASSERT(parse_args(&args, 5, a1) == TN_OK && args.gpu_layers == 12, "--gpu-layers 12");
-    TEST_ASSERT(parse_args(&args, 5, a2) == TN_OK && args.gpu_layers == -1, "--gpu-layers all is -1");
+    TEST_ASSERT(parse_args(&args, 5, a2) == TN_OK && args.gpu_layers == GPU_LAYERS_ALL, "--gpu-layers all");
     TEST_ASSERT(parse_args(&args, 5, a3) != TN_OK, "--gpu-layers 12x is refused");
-    TEST_ASSERT(parse_args(&args, 3, a4) == TN_OK && args.gpu_layers == -1 && args.device == NULL,
-                "default: all layers, no device");
+    TEST_ASSERT(parse_args(&args, 3, a4) == TN_OK && args.gpu_layers == GPU_LAYERS_UNSET && args.device == NULL,
+                "default: not given (not all), no device");
+    TEST_ASSERT(GPU_LAYERS_UNSET != GPU_LAYERS_ALL && GPU_LAYERS_UNSET < 0 && GPU_LAYERS_ALL < 0,
+                "unset and all are distinct, and neither is a layer count");
 }
 
 /* --placement (2026-11-16): one of four modes, else an error; NULL by default. */

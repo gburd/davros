@@ -394,7 +394,10 @@ static const char *choose_mode(const DeviceSetupOptions *o, const Config *cfg, i
     if (p && strcmp(p, "layers") == 0) return pp->gl < n ? "layers" : "single";
     if (pp->gl < n) return "layers";            /* auto with an explicit --gpu-layers split */
     int ctx_need = max_seq < 1024 ? max_seq : 1024;
-    int fit = gpu_layers_fit(pp->ops, pp->gd, cfg, file_bytes(o->model_path), o->slots, ctx_need);
+    /* An explicit --gpu-layers all (or n or more) keeps the whole model
+     * on the GPU; only an unset one lets auto split it. */
+    int fit = o->gpu_layers != GPU_LAYERS_UNSET ? n
+            : gpu_layers_fit(pp->ops, pp->gd, cfg, file_bytes(o->model_path), o->slots, ctx_need);
     if (fit >= n) {
         pp->auto_data = o->slots > 1;
         return pp->auto_data ? "data" : "single";
@@ -563,7 +566,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         }
     }
     int is_auto = !o->placement || strcmp(o->placement, "auto") == 0;
-    if (pp.gl < n_layers && is_auto && o->gpu_layers < 0)
+    if (pp.gl < n_layers && is_auto && o->gpu_layers == GPU_LAYERS_UNSET)
         pp.gl = plan_split(&pp, cpu, cfg, w, o->rows < 16 ? o->rows : 16);
     pp.auto_pipe = is_auto && pp.gl < n_layers;
     ctx->placement = mode;

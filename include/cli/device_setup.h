@@ -10,10 +10,12 @@
  */
 
 #include "api/api_server.h"
+#include "cli/args.h"
 
 typedef struct {
     const char *device;         /* --device: "vulkan" or "vulkan:N" */
-    int         gpu_layers;     /* --gpu-layers: layers on the accelerator, -1 = all */
+    int         gpu_layers;     /* --gpu-layers: layers on the accelerator, or GPU_LAYERS_UNSET
+                                 * (auto may split) or GPU_LAYERS_ALL (cli/args.h) */
     const char *gpu_attention;  /* --gpu-attention: "head", "gqa" or NULL */
     const char *model_path;     /* the model file (its size estimates the weights) */
     int         slots;          /* --parallel */

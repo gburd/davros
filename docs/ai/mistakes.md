@@ -5,6 +5,15 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — `--gpu-layers all` meant the same as not giving the flag
+- wip/placement: args.c stored `all` as -1, the default. `--placement auto` treats an unset
+  count as "split if it does not fit", so a user who asked for the whole model on the GPU could
+  get a CPU + GPU split (review F6).
+- Fix: `GPU_LAYERS_UNSET` (-1, the default) and `GPU_LAYERS_ALL` (-2) in cli/args.h; auto
+  splits only an unset one. `test_args` checks the two differ.
+- Prevention: a default that a later stage may override needs its own value, distinct from
+  every value the user can type.
+
 ### 2026-11-16 — Data mode's step model went to zero and below past the probe's rows
 - wip/placement: a route's step time was the line through the startup probe's 1-row and
   16-row times, extrapolated to --parallel rows. floki's RTX once probed 53 ms at 1 row (clock

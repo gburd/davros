@@ -76,8 +76,9 @@ void print_usage(const char *prog_name) {
     printf("                      F32/F16/Q8_0 weights. Needs a build with VULKAN=1 and\n");
     printf("                      davros-vulkan.so next to the binary.\n");
     printf("  --gpu-layers <n>    With --device vulkan: put the last n layers (and the output\n");
-    printf("                      layer) on the GPU and the rest on the CPU; all (default)\n");
-    printf("                      puts the whole model on the GPU, 0 none (llama.cpp's -ngl).\n");
+    printf("                      layer) on the GPU and the rest on the CPU; all puts the\n");
+    printf("                      whole model on the GPU, 0 none (llama.cpp's -ngl). Not\n");
+    printf("                      given: the whole model, unless --placement auto splits it.\n");
     printf("  --placement <p>     With --device vulkan, how the CPU and the GPU share the\n");
     printf("                      model: auto (default: the GPU alone when the model fits,\n");
     printf("                      plus the CPU serving its own requests when a startup probe\n");
@@ -355,7 +356,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->attn_tile = 0;
     args->attn_parallel_min_ctx = ATTN_PARALLEL_MIN_CTX_DEFAULT;
     args->kv_ram_fraction = 0.0f;
-    args->gpu_layers = -1;   /* all */
+    args->gpu_layers = GPU_LAYERS_UNSET;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -469,7 +470,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             const char *v = argv[++i];
             char *end = NULL;
             long n = strtol(v, &end, 10);
-            if (strcmp(v, "all") == 0) args->gpu_layers = -1;
+            if (strcmp(v, "all") == 0) args->gpu_layers = GPU_LAYERS_ALL;
             else if (end != v && *end == '\0' && n >= 0 && n <= 1000000) args->gpu_layers = (int)n;
             else {
                 fprintf(stderr, "Error: --gpu-layers must be a number of layers (0 or more) or all\n");
