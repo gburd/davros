@@ -131,6 +131,34 @@ static void test_logsumexp(void) {
     float big[2] = {1000.0f, 1000.0f};
     TEST_ASSERT(fabs(logprob_logsumexp(big, 2) - (1000.0 + log(2.0))) < 1e-6, "stable for large logits");
     TEST_ASSERT(isinf(logprob_logsumexp(l, 0)), "empty -> -inf");
+
+    /* Qwen3.5's vocabulary (the largest davros loads), against a sum of
+     * exp() in double: a peaked row and a flat one (the flat one is where
+     * a float sum drifts most). Masked (-inf) entries add nothing. */
+    enum { N = 248320 };
+    static float row[N];
+    unsigned long long st = 7;
+    for (int shape = 0; shape < 2; shape++) {
+        for (int i = 0; i < N; i++) {
+            st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+            float u = (float)(st >> 40) / (float)(1ULL << 24);
+            row[i] = shape == 0 ? 8.0f * u - 4.0f : 0.001f * u;
+        }
+        if (shape == 0) row[N / 3] = 30.0f;
+        row[11] = -INFINITY;
+        double mx = -INFINITY, s = 0.0;
+        for (int i = 0; i < N; i++) if (row[i] > mx) mx = row[i];
+        for (int i = 0; i < N; i++) s += exp((double)row[i] - mx);
+        double got = logprob_logsumexp(row, N), want = mx + log(s);
+        if (fabs(got - want) >= 1e-5) printf("    shape %d: %.9f vs %.9f\n", shape, got, want);
+        TEST_ASSERT(fabs(got - want) < 1e-5, "248320 entries: within 1e-5 of the double sum");
+    }
+    float masked[5] = { 1.0f, -INFINITY, 2.0f, -INFINITY, -INFINITY };
+    TEST_ASSERT(fabs(logprob_logsumexp(masked, 5) - log(exp(1.0) + exp(2.0))) < 1e-6, "masked entries add nothing");
+    float none[2] = { -INFINITY, -INFINITY };
+    TEST_ASSERT(isinf(logprob_logsumexp(none, 2)) && logprob_logsumexp(none, 2) < 0, "all masked -> -inf");
+    row[N - 5] = NAN;   /* past the 16-lane blocks' first lanes, as a broken model gives it */
+    TEST_ASSERT(isnan(logprob_logsumexp(row, N)), "a NaN logit -> NaN");
 }
 
 /* Partial top-k: descending order, ties to the lower id, k clamped. */
@@ -144,6 +172,32 @@ static void test_logprob_top_k(void) {
     TEST_ASSERT(n == 6 && ids[4] == 0 && ids[5] == 6, "equal 0.5s keep vocabulary order");
     TEST_ASSERT(logprob_top_k(l, 3, 20, ids) == 3, "k clamped to n");
     TEST_ASSERT(logprob_top_k(l, 8, 0, ids) == 0, "k 0");
+
+    /* A row long enough for the 16-entry block skip, with many ties (values
+     * on a coarse grid), a NaN and masked entries, against a selection by
+     * repeated scans (largest value, lowest id first). */
+    enum { N = 1003 };
+    static float r[N];
+    unsigned long long st = 3;
+    for (int i = 0; i < N; i++) {
+        st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+        r[i] = (float)((st >> 33) % 40) * 0.25f;
+    }
+    r[17] = NAN; r[400] = -INFINITY; r[999] = 12.0f; r[1001] = 12.0f;
+    r[512] = NAN; r[513] = 11.0f;   /* a block that starts with a NaN */
+    for (int k = 1; k <= LOGPROB_TOP_MAX; k++) {
+        int got = logprob_top_k(r, N, k, ids), ok = got == k;
+        unsigned char taken[N] = { 0 };
+        for (int t = 0; ok && t < k; t++) {
+            int best = -1;
+            for (int i = 0; i < N; i++)
+                if (!taken[i] && r[i] == r[i] && (best < 0 || r[i] > r[best])) best = i;
+            taken[best] = 1;
+            ok = ids[t] == best;
+        }
+        if (!ok) printf("    k=%d differs\n", k);
+        TEST_ASSERT(ok, "1003 entries with ties and a NaN: same as repeated scans");
+    }
 }
 
 int main(void) {

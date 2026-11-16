@@ -136,6 +136,17 @@ for ch in d:
             toks += c["logprobs"]["tokens"]; offs += c["logprobs"]["text_offset"]
 assert toks == ref["tokens"] and offs == ref["text_offset"], (toks, offs)
 '
+# Greedy sampling reads the raw logits in place; temperature 1 with top_k 1
+# (the same tokens) samples from a copy: the same log-probabilities.
+req lpk chat/completions "{$CHAT,\"max_tokens\":8,\"temperature\":1,\"top_k\":1,\"logprobs\":true,\"top_logprobs\":5}"
+check lpk "logprobs from the in-place row (greedy) equal those from the copy (temperature 1, top_k 1)" '
+ref = json.load(open(sys.argv[1].replace("lpk.out", "lp.out")))["choices"][0]["logprobs"]["content"]
+got = d["choices"][0]["logprobs"]["content"]
+assert code == "200" and [t["token"] for t in got] == [t["token"] for t in ref]
+for a, b in zip(got, ref):
+    assert a["logprob"] == b["logprob"], (a["logprob"], b["logprob"])
+    assert [x["logprob"] for x in a["top_logprobs"]] == [x["logprob"] for x in b["top_logprobs"]]
+'
 for case in 'b1:chat/completions:{'"$CHAT"',"logprobs":true,"top_logprobs":21}:top_logprobs' \
             'b2:chat/completions:{'"$CHAT"',"top_logprobs":2}:top_logprobs' \
             'b3:chat/completions:{'"$CHAT"',"logprobs":2}:logprobs' \

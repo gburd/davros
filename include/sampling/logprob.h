@@ -11,7 +11,10 @@
 /* Most alternatives one position reports (OpenAI's top_logprobs limit). */
 #define LOGPROB_TOP_MAX 20
 
-/* log(sum_i exp(logits[i])), numerically stable. -INFINITY for n <= 0. */
+/* log(sum_i exp(logits[i])), numerically stable (max subtracted), within
+ * about 1e-6 of the exact value: the exponentials are float, the sum is
+ * folded into double. -INFINITY for n <= 0; +-INFINITY when the largest
+ * logit is infinite; NaN when any logit is NaN. */
 double logprob_logsumexp(const float *logits, int n);
 
 /* The k (<= LOGPROB_TOP_MAX) largest logits: their ids in ids[0..k) in

@@ -8,8 +8,14 @@
 - `GenerationParams.piece_tag`: a session's callback pieces are framed ("T<tag>" text,
   "L<tag>" logprob record) so the server can tell text from per-token records and, later,
   choices apart. The engine and batch core move the pieces as they are (no change there).
-- `gen_session.c` emits a logprob record per generated token from the raw logits it already
-  copies for best-of (`logprob_top_k`: one pass, never sorts the vocabulary). Off = no copy.
+- `gen_session.c` emits a logprob record per generated token from the raw logits
+  (`logprob_top_k`: one pass, never sorts the vocabulary). Off = no copy. The row is copied
+  only when sampling writes into it (`sampling_writes_logits`: bias, EOS masks, penalties,
+  watermark, grammar, temperature > 0); greedy reads it in place. `logprob_logsumexp` is a
+  float polynomial exp in 256-entry blocks with 16 float lanes folded into double (gcc and
+  clang vectorize it; within 1e-5 at 248320 entries); `logprob_top_k` skips 16-entry blocks
+  whose maximum cannot enter the list. On the EC2 dev host: lse 680 -> 89 us and top 20
+  69 -> 27 us per 128256-entry row.
 - `api/sse_stream.c` is now the JSON builder for both endpoints (`resp_json`, OpenAI shapes,
   checked against vLLM's protocol models); the fd writers it had are gone. Chat bodies gain
   `created`/`model`. A stream ends with a usage chunk with no choices only for

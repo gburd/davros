@@ -438,6 +438,16 @@ static int emit_echo(GenSession *g) {
     return rc;
 }
 
+/* 1 when this step's sampling writes into the logits row (logit_bias, the
+ * EOS masks, penalties, watermark, grammar, or any temperature above
+ * greedy's, which rescales every entry): log-probabilities then need a copy
+ * of the raw row taken first. Greedy sampling only reads it. */
+static int sampling_writes_logits(const GenSession *g, int below_min) {
+    const GenerationParams *gp = g->gp;
+    return gp->n_bias > 0 || gp->ignore_eos || below_min || g->json_mode || g->wm ||
+           sampler_penalties_active(g->ss) || !(g->ss->temperature < 1e-6f);
+}
+
 int gen_session_consume(GenSession *g, float *logits) {
     if (g->done) return 0;
     const Config *cfg = g->cfg;
@@ -446,6 +456,7 @@ int gen_session_consume(GenSession *g, float *logits) {
     int step = g->step, n_prompt = g->n_prompt;
     int abs_pos = step + g->pos_offset;
     int token = (step < n_prompt) ? g->prompt_tokens[step] : g->next;
+    const float *raw = NULL;   /* this step's raw logits, when log-probabilities are wanted */
 
     if ((!logits && step >= n_prompt - 1) || dist_plan_failed()) {
         g->finish = GEN_FINISH_ERROR;   /* a remote layer range is unreachable */
@@ -483,8 +494,12 @@ int gen_session_consume(GenSession *g, float *logits) {
         /* Full prompt processed, sample from logits */
         int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
         if (g->raw_logits) {
-            memcpy(g->raw_logits, logits, (size_t)cfg->vocab_size * sizeof(float));
-            g->step_lse = logprob_logsumexp(g->raw_logits, cfg->vocab_size);
+            raw = logits;
+            if (sampling_writes_logits(g, g->tokens_generated < gp->min_tokens)) {
+                memcpy(g->raw_logits, logits, (size_t)cfg->vocab_size * sizeof(float));
+                raw = g->raw_logits;
+            }
+            g->step_lse = logprob_logsumexp(raw, cfg->vocab_size);
         }
         for (int bi = 0; bi < gp->n_bias; bi++)
             if (gp->bias_ids[bi] >= 0 && gp->bias_ids[bi] < cfg->vocab_size)
@@ -562,8 +577,8 @@ int gen_session_consume(GenSession *g, float *logits) {
         if (g->tokens_generated == 0) g->gen_start_us = timer_now_us();
         int tagged = gp->piece_tag != 0;
         int stop_requested = 0;
-        if (tagged && gp->token_logprobs && g->raw_logits)
-            stop_requested = emit_logprob_record(g, g->next, g->raw_logits, g->step_lse);
+        if (tagged && gp->token_logprobs && raw)
+            stop_requested = emit_logprob_record(g, g->next, raw, g->step_lse);
         const char *piece = tokenizer_decode(tok, g->prev_token, g->next);
         StopEmitFn emit = tagged ? tagged_emit : g->callback;
         void *emit_ud = tagged ? (void *)g : g->userdata;
@@ -573,7 +588,7 @@ int gen_session_consume(GenSession *g, float *logits) {
             else stop_requested = stop_matcher_feed(&g->stop, piece, emit, emit_ud);
         }
         if (g->gen_history && g->n_history < g->max_tokens) g->gen_history[g->n_history++] = g->next;
-        if (g->raw_logits) g->sum_logprob += (double)g->raw_logits[g->next] - g->step_lse;
+        if (raw) g->sum_logprob += (double)raw[g->next] - g->step_lse;
         g->tokens_generated++;
         if (stop_requested) {
             g->finish = g->stop.stopped ? GEN_FINISH_STOP : GEN_FINISH_CANCELLED;
