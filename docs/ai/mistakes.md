@@ -24,6 +24,17 @@
   thread_buf, never in a static; a fixed capacity on input-sized data needs a test at the
   largest supported input (here, the biggest vocabulary).
 
+### 2026-11-15 — A test switch covered one of two Q8_0 paths
+- `tn_q8_0_f32_activations` (tests only: Q8_0 with F32 activations, to compare with a GPU that
+  does not round activations) switched the single-row dispatch but not the batched one.
+  `test_vk_model` compares single rows, so nobody noticed; `test_backend_split`'s CPU part runs
+  rows batched and was 1.2e-1 off the GPU on floki (the RTX and the Iris Xe alike), while EC2
+  passed at 1.7e-5.
+- Fix: `tn_dense_matmul_dispatch_batch` honours the switch too (row by row through the F32
+  kernel). After: 1.9e-3 (RTX, cooperative-matrix f16 inputs) and 3.9e-5 (Iris Xe).
+- Prevention: a switch that changes a kernel's numerics is checked at every dispatch of that
+  kernel (grep the weight type), not only the one the first test used.
+
 ### 2026-11-15 — `--prm` with `--remote-layers` sent the judge's passes to the worker
 - `dist_plan_active()` is process-wide, and `transformer_forward()` ships every remote range
   of every model through it. The `--prm` judge is a second model with its own RunState: under

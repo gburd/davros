@@ -27,10 +27,11 @@
  * ffn.c) expressed in 256-element Q8K blocks. */
 #define TN_DENSE_DISPATCH_MAX_Q8K_BLOCKS 64
 
-/* Tests only: 1 = Q8_0 projections use F32 activations (matmul_q8_0.c) on
- * the single-row path instead of the 8-bit-activation integer dots, so a
- * reference without activation rounding can be compared bit-close with the
- * GPU (tests/test_vk_model.c). Defined in parallel_matmul.c. */
+/* Tests only: 1 = Q8_0 projections use F32 activations (matmul_q8_0.c)
+ * instead of the 8-bit-activation integer dots, on the single-row path and
+ * (row by row) on the batched one, so a reference without activation
+ * rounding can be compared bit-close with the GPU (tests/test_vk_model.c,
+ * tests/test_backend_split.c). Defined in parallel_matmul.c. */
 extern int tn_q8_0_f32_activations;
 
 static inline void tn_dense_matmul_dispatch(float *out, const float *x,
@@ -136,7 +137,8 @@ static inline void tn_dense_matmul_dispatch_batch(float *out, const float *x,
     }
     /* 2026-10-22 (Phase 23 batched decode): Q8_0/Q5_0/Q5_1 read each weight
      * row once per batch as well. */
-    if (wtype == WEIGHT_TYPE_Q8_0 || wtype == WEIGHT_TYPE_Q5_0 || wtype == WEIGHT_TYPE_Q5_1) {
+    if ((wtype == WEIGHT_TYPE_Q8_0 && !tn_q8_0_f32_activations) ||
+        wtype == WEIGHT_TYPE_Q5_0 || wtype == WEIGHT_TYPE_Q5_1) {
         int gt = wtype == WEIGHT_TYPE_Q8_0 ? GGUF_TYPE_Q8_0
                : wtype == WEIGHT_TYPE_Q5_0 ? GGUF_TYPE_Q5_0 : GGUF_TYPE_Q5_1;
         if (parallel_matmul_q8a_tokens(out, x, (const uint8_t *)w, gt, n, d, n_tokens, tp) == 0)
