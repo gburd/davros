@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — Qwen3 decode ran its attention heads on one thread
+- `qwen3moe_attention_forward()` (dense Qwen3 and qwen3moe, one token) looped over the heads on
+  the calling thread while the generic path spread them over the pool past
+  `--attn-parallel-min-ctx`. With a 500-token context Qwen3-0.6B Q8_0 decoded at 57 tok/s on 16
+  threads (the server's c1 TPOT 24 ms against llama.cpp's 6). Found by the serving benchmark
+  for ROADMAP 3.1. The batch core's slots for such a model were also plain `run_state_alloc()`
+  states with no `qwen3moe_*` buffers; unreachable until 3.1 let QK-norm models into the core.
+- Fix: the one-token path runs the row path's head function over the pool (149 tok/s, same
+  greedy text); slots come from `run_state_alloc_model()`, which picks the allocation from the
+  MoEConfig.
+- Prevention: an architecture's own attention copy gets the generic path's threading and
+  allocation rules when it is added; compare a new arch's c1 decode with llama.cpp's on the same
+  host before calling it supported.
 ### 2026-11-16 — A failed placement probe looked like a 1 tok/s device
 - wip/placement: `probe_parts` turned a failed probe step (0 s) into 1 s, so the device looked
   like 1 token per second and the log said "0.00 ms (0 tok/s)" with no warning; with
