@@ -183,6 +183,14 @@ for f in LICENSE README.md CHANGELOG.md; do
         printf '%s\n' "$DOC_DIR/$f" >> "$MANIFEST.new"
     fi
 done
+# Files the previous install wrote that this one did not (a backend module
+# the new release does not ship) would outlive it, unlisted: remove them.
+if [ -f "$MANIFEST" ]; then
+    while IFS= read -r f; do
+        case "$f" in "$PREFIX"/*) ;; *) continue ;; esac   # only ever inside the prefix
+        grep -qxF -- "$f" "$MANIFEST.new" || rm -f "$f"
+    done < "$MANIFEST"
+fi
 mv -f "$MANIFEST.new" "$MANIFEST"
 
 "$BIN_DIR/davros" --version >/dev/null 2>&1 || die "installed $BIN_DIR/davros does not run on this machine"

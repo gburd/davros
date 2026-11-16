@@ -21,20 +21,21 @@ fail=0
 ok()  { pass=$((pass + 1)); echo "  ok   $*"; }
 bad() { fail=$((fail + 1)); echo "  FAIL $*"; }
 
-package() {   # package <version> [corrupt]
+package() {   # package <version> [nomodule]
     v="$1"; name="davros-$v-$TARGET"
     d="$W/mirror/v$v"
     mkdir -p "$d" "$W/pkg/$name"
     cp "$BIN" "$W/pkg/$name/davros"
     cp "$ROOT/LICENSE" "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$W/pkg/$name/"
     # A backend module beside the binary (any file: only the copy is checked).
-    printf 'module\n' > "$W/pkg/$name/davros-test.so"
+    [ "${2:-}" = nomodule ] || printf 'module\n' > "$W/pkg/$name/davros-test.so"
     tar -C "$W/pkg" -czf "$d/$name.tar.gz" "$name"
     (cd "$d" && sha256sum "$name.tar.gz" > SHA256SUMS)
 }
 
 package 0.0.1-test
 package 0.0.2-test
+package 0.0.3-nomod nomodule
 mkdir -p "$W/api/repos/o/r"
 printf '[{"tag_name": "v0.0.2-test", "prerelease": true},\n {"tag_name": "v0.0.1-test"}]\n' \
     > "$W/api/repos/o/r/releases"
@@ -62,6 +63,20 @@ for SH in dash bash; do
        grep -q "Installing davros 0.0.2-test" "$W/out"; then
         ok "newest release (prerelease) discovered and upgraded in place"
     else bad "version discovery / upgrade"; cat "$W/out"; fi
+    [ -f "$P/bin/davros-test.so" ] && grep -q "davros-test.so" "$P/share/davros/install-manifest" &&
+        ok "update with a module: the module stays installed and listed" ||
+        bad "update with a module"
+
+    # An update to a release without the module removes the old one.
+    Q="$W/nomod-$SH"
+    "$SH" "$ROOT/install.sh" --version 0.0.1-test --prefix "$Q" --yes > "$W/out" 2>&1 || cat "$W/out"
+    touch "$Q/bin/davros-mine.so"   # not ours: never removed
+    if "$SH" "$ROOT/install.sh" --version 0.0.3-nomod --prefix "$Q" --yes > "$W/out" 2>&1 &&
+       [ -x "$Q/bin/davros" ] && [ ! -e "$Q/bin/davros-test.so" ] && [ -e "$Q/bin/davros-mine.so" ] &&
+       ! grep -q "davros-test.so" "$Q/share/davros/install-manifest" &&
+       [ -f "$Q/share/doc/davros/LICENSE" ]; then
+        ok "update without a module: the old module is removed, other files kept"
+    else bad "update without a module"; cat "$W/out"; ls "$Q/bin"; fi
 
     # tampered archive: the checksum no longer matches
     T="$W/tamper-$SH"; cp -r "$W/mirror" "$T"
