@@ -5,6 +5,7 @@
 #include "cli/device_setup.h"
 
 #include "backend/cpu_backend.h"
+#include "distributed/dist_plan.h"
 #include "kv_cache/kv_strategy.h"
 
 #include <stdio.h>
@@ -123,6 +124,12 @@ static DvDevice *open_checked(const DvBackendOps *ops, int index, const Config *
 
 int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                  ThreadPool *tp, int max_seq, const DeviceSetupOptions *o) {
+    /* The batch core the parts run in has no remote ranges; the server
+     * would keep the GPU's copy unused and run the sequential path. */
+    if (dist_plan_active()) {
+        fprintf(stderr, "Error: --device %s cannot be combined with --remote-layers yet\n", o->device);
+        return -1;
+    }
     char name[32], err[512] = "";
     int index;
     parse_device(o->device, name, sizeof(name), &index);

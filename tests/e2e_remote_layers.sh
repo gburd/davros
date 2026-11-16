@@ -14,7 +14,8 @@
 #     SIGTERM drains it and it exits 0;
 #   - the REPL and its /agent loop stop on a dead worker and exit 1, and
 #     --memory-db is refused with --remote-layers (2026-11-15: they kept
-#     sampling the last good logits);
+#     sampling the last good logits), and so is a server's --device vulkan
+#     (2026-11-16: the model went to the GPU unused);
 #   - recovery (--remote-retry-s, 2026-11-15): a worker killed mid-run and
 #     started again 1 s later on the same port is reconnected and replayed;
 #     a greedy generation and --perplexity give what an uninterrupted run
@@ -207,6 +208,14 @@ if [ "$rc" = 1 ] && grep -q -- '--memory-db cannot be combined with --remote-lay
     pass "--memory-db with --remote-layers: refused"
 else
     fail "--memory-db with --remote-layers: rc=$rc $(tail -c 300 "$TMP/rag.out")"
+fi
+timeout 60 $BIN "${COMMON[@]}" "${REMOTE[@]}" --server --port $((PORT + 2)) --web-ui off \
+    --device vulkan > "$TMP/dev.out" 2>&1
+rc=$?
+if [ "$rc" = 1 ] && grep -q -- '--device vulkan cannot be combined with --remote-layers' "$TMP/dev.out"; then
+    pass "--device vulkan with --remote-layers: refused"
+else
+    fail "--device vulkan with --remote-layers: rc=$rc $(tail -c 300 "$TMP/dev.out")"
 fi
 kill_worker
 

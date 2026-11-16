@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-15.
 
+### 2026-11-16 — Moving a check into a module dropped the part of it the module cannot call
+- master's `vk_model_supported` called `transformer_forward_multi_supported`, which also refuses
+  when a `--remote-layers` plan is active. The module cannot call host functions, so wip/backend
+  inlined the architecture checks and lost the plan check: `--server --device vulkan
+  --remote-layers ...` uploaded the whole model to the GPU, the batch core refused the plan, and
+  requests ran on the CPU + remote path while `/v1/config` said vulkan. Found by review.
+- Fix: `device_setup` refuses `--device` with `--remote-layers` first, on the host side (before
+  the module loads, so a build without Vulkan says the same); e2e_remote_layers checks it.
+- Prevention: when a check moves across a boundary, list every condition the old call chain
+  tested (follow the callees), and keep each one on the side that can still evaluate it.
+
 ### 2026-11-16 — A CPU+GPU split sized only the GPU part's KV
 - With `--gpu-layers N` (wip/backend, before merge), `device_setup` shrank the context until the
   GPU part's KV fit device memory, then gave the CPU part (the other layers) the same context with
