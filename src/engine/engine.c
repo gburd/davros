@@ -748,9 +748,12 @@ static void on_admit(Engine *e, EngineJob *job) {
     report_positions(e);
 }
 
-static EngineJob *find_by_id(Engine *e, const char *public_id) {
+/* The live job with public_id, and when job is set that very one: the id
+ * must match too, so a stale pointer whose memory now holds another
+ * request's job is never cancelled. */
+static EngineJob *find_by_id(Engine *e, const char *public_id, const EngineJob *job) {
     for (EngineJob *j = e->jobs; j; j = j->next)
-        if (!j->finishing && strcmp(j->public_id, public_id) == 0) return j;
+        if (!j->finishing && (!job || j == job) && strcmp(j->public_id, public_id) == 0) return j;
     return NULL;
 }
 
@@ -851,7 +854,7 @@ static void handle(Engine *e, void *msg, size_t sz) {
         char id[sizeof(m->public_id)];
         memcpy(id, m->public_id, sizeof(id));
         id[sizeof(id) - 1] = '\0';
-        int ok = cancel_job(e, find_by_id(e, id));
+        int ok = cancel_job(e, find_by_id(e, id, m->kind == ENGINE_CANCEL ? m->job : NULL));
         if (m->kind == ENGINE_CANCEL_BY_ID) {
             if (ok) atomic_fetch_add(&e->sh->cancelled_total, 1);
             EngineReplyMsg r = { ENGINE_REPLY, ok };

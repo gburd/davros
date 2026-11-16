@@ -1240,8 +1240,8 @@ static void chat_out_headers(ChatOut *o) {
 /* Stops every choice the engine still holds (the client left, or one choice
  * was cancelled through the cancel endpoint, which matches the shared id).
  * The flags first: the device polls them, so a running job stops even if a
- * message is lost with a dying engine. The message (one per held choice,
- * since they share the id) lets the engine take queued jobs out at once. */
+ * message is lost with a dying engine. The message names each job (the
+ * choices share the id), so the engine takes queued ones out at once. */
 static void cancel_own_jobs(ChatOut *o) {
     for (int i = 0; i < o->n; i++) {
         if (o->ch[i].job_state != CJ_ENGINE) continue;
@@ -1251,6 +1251,7 @@ static void cancel_own_jobs(ChatOut *o) {
         m.kind = ENGINE_CANCEL;
         m.reply_to = xtc_self();
         snprintf(m.public_id, sizeof(m.public_id), "%s", o->ch[i].cj->job.public_id);
+        m.job = &o->ch[i].cj->job;
         (void)xtc_send(engine_pid(o->ctx), &m, sizeof(m));
     }
 }

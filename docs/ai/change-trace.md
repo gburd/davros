@@ -25,7 +25,8 @@
 - `n`: the chat handler keeps a `ChatChoice` per choice (job, ownership state, text, logprobs)
   and admits them as ordinary jobs, up to the engine's units at a time, re-admitting a 429'd
   choice when a sibling finishes. Choices share the public id; their pieces carry tag i + 1.
-  engine.c and batch_core.c are unchanged; slots do not share KV, so each choice prefills.
+  The request proc cancels its own choices by job (`EngineCancelMsg.job`; the engine still
+  checks the id), so queued siblings leave the queue at once. batch_core.c is unchanged; slots do not share KV, so each choice prefills.
   `--max-n` (args, help, `davros config` schema, `/v1/config` limits.n).
 - `/v1/completions` prompt lists and token-id prompts (`json_field_token_prompts`,
   `GenerationParams.prompt_ids`), choices prompt-major; `prompt_list_parse` checks the ids'

@@ -4,7 +4,8 @@
  * test_batch_scheduler.c:
  *   - admission: strict FIFO by units, 429 when busy without a queue, a full
  *     queue, queue timeouts, whole-engine requests not starved, positions;
- *   - cancellation by id (queued and running), on the request proc dying,
+ *   - cancellation by id (queued and running), by job among jobs that share
+ *     an id (the choices of an n > 1 request), on the request proc dying,
  *     and the sticky shutdown;
  *   - with a model (DAVROS_TEST_MODEL or models/smollm2-q8_0.gguf, skipped
  *     when absent): batched requests give the same text as generate_ex, in
@@ -141,6 +142,16 @@ static int cancel_by_id(const char *id) {
     return -1;
 }
 
+/* ENGINE_CANCEL naming t's job (no reply). */
+static void cancel_job_msg(TestJob *t) {
+    EngineCancelMsg m;
+    memset(&m, 0, sizeof(m));
+    m.kind = ENGINE_CANCEL;
+    snprintf(m.public_id, sizeof(m.public_id), "%s", t->job.public_id);
+    m.job = &t->job;
+    (void)xtc_send(xtc_atomic_pid_load(&SH.pid), &m, sizeof(m));
+}
+
 /* ── Admission and cancellation (no model) ──────────────────────────────── */
 
 static void queue_tests(void) {
@@ -192,6 +203,28 @@ static void queue_tests(void) {
     TEST_ASSERT(a.done == 1 && a.job.stats.finish_reason == GEN_FINISH_CANCELLED &&
                 a.job.stats.completion_tokens < 400, "running request stopped early");
     TEST_ASSERT_EQ(cancel_by_id("run-1"), 0, "finished id no longer matches");
+
+    /* Cancel by job: three jobs share an id, one running and two queued.
+     * A cancel naming a queued one takes it out at once; one naming the
+     * running one stops it and leaves the other queued one alone. */
+    tj_init(&a, ENGINE_JOB_EXCLUSIVE, "twin", 400);
+    tj_init(&b, ENGINE_JOB_EXCLUSIVE, "twin", 3);
+    tj_init(&c, ENGINE_JOB_EXCLUSIVE, "twin", 3);
+    admit(&a);
+    for (int i = 0; i < 50 && !a.started; i++) pump_one(10LL * 1000000LL);
+    admit(&b);
+    admit(&c);
+    pump_one(20LL * 1000000LL);
+    cancel_job_msg(&c);
+    wait_done(&all[2], 1, 2000);
+    TEST_ASSERT(c.done == 1 && c.job.stats.finish_reason == GEN_FINISH_CANCELLED && !a.done,
+                "the queued job a cancel names leaves the queue while its twin runs");
+    cancel_job_msg(&a);
+    wait_done(all, 2, 5000);
+    TEST_ASSERT(a.done == 1 && a.job.stats.finish_reason == GEN_FINISH_CANCELLED &&
+                a.job.stats.completion_tokens < 400, "the running job a cancel names stops early");
+    TEST_ASSERT(b.done == 1 && b.job.stats.finish_reason == GEN_FINISH_LENGTH &&
+                b.job.stats.completion_tokens == 3, "its queued twin, not named, runs to the end");
 
     /* Queue timeout (1 s). */
     SH.queue_timeout_s = 1;

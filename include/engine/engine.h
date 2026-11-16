@@ -127,7 +127,9 @@ struct EngineJob {
 
 typedef struct { uint8_t kind; EngineJob *job; } EngineJobMsg;
 typedef struct { uint8_t kind; EngineJob *job; int position; } EngineQueuedMsg;
-typedef struct { uint8_t kind; xtc_pid_t reply_to; char public_id[48]; } EngineCancelMsg;
+/* ENGINE_CANCEL names one job when job is set (the choices of an n > 1
+ * request share their id), else the first live job with public_id. */
+typedef struct { uint8_t kind; xtc_pid_t reply_to; char public_id[48]; EngineJob *job; } EngineCancelMsg;
 typedef struct { uint8_t kind; int ok; } EngineReplyMsg;
 typedef struct { uint8_t kind; int fd; uint64_t tag; int rc; } EngineFenceMsg;
 
