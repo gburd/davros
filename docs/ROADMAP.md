@@ -108,7 +108,8 @@ report §2.1) or plan item that adds it.
 | Llama 3.1–3.3 | runs (RoPE frequency factors since 2026-11-15; wikitext PPL at 12288 tokens matches llama.cpp) | |
 | Llama 4 | refused (unknown arch) | B6 chunked attention, B11, B13 |
 | Mistral 7B v0.1 | loads; its sliding window is not applied | B6 |
-| Mixtral, Qwen2-MoE, OLMoE, Granite-MoE, MiniMax-M2 | refused (MoE in a dense arch) | B13 |
+| Mixtral | runs (2026-11-16; Mixtral-8x7B-Instruct Q4_K_M wikitext PPL 5.0864, llama.cpp 5.0870), one request at a time (3.1) | |
+| Qwen2-MoE, OLMoE, Granite-MoE, MiniMax-M2 | refused (own arch strings) | B13 for each arch |
 | Gemma 1/2/3, Gemma 3n/4 | refused | B6–B9; per-layer embeddings for 3n/4 |
 | Phi-2/3/3.5/4-mini | refused | B5, B11 (LongRoPE), B10 for Phi-2 |
 | Command-R, Cohere2, Granite, OLMo2/3, SmolLM3, Falcon, StarCoder2 | refused (unknown arch) | B7, B8, B10, B11 |
@@ -169,7 +170,7 @@ After it, the order follows the measured gaps.
    token-budget step. Every serving feature after this sits on it.
 4. **Batched forward for every architecture** (3.1). MoE, MLA, QK-norm, hybrid and SSM models
    serve one request at a time today.
-5. **Model coverage** (5.9): Mixtral, Gemma, Phi, GPT-OSS
+5. **Model coverage** (5.9): Gemma, Phi, GPT-OSS
    and embeddings, then DeepSeek-V3 and newer.
 6. **API surface** (3.4, 3.5, 3.10, 3.12): tools, JSON schema, `logprobs`, `n`, embeddings,
    reasoning, Responses and Anthropic Messages.
@@ -531,7 +532,8 @@ and a placement planner decides which device runs which layers and which rows.
    because they must land inside the shared-expert compute window. Runs MoE models larger than
    RAM. Needs 3.1 and the MoE split of 5.4. (L)
 9. **Model families**, CPU first and each with its reference vectors (1.8):
-   - Llama 3.1–3.3 RoPE factors (done 2026-11-15), Mistral sliding window (B6), Mixtral and the generic MoE loader
+   - Llama 3.1–3.3 RoPE factors (done 2026-11-15), Mixtral and the generic MoE loader (done
+     2026-11-16, `llama` arch), Mistral sliding window (B6), other MoE archs
      (B13), Gemma 2/3 (B6–B9), Phi-3/4 (B5, B11), OLMo2, Granite, Command-R, SmolLM3 (B7, B8,
      B10, B11);
    - embeddings and rerank (B20) with `/v1/embeddings` and `/v1/rerank`;

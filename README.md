@@ -6,7 +6,7 @@ An LLM inference engine written from scratch in C, built on the [libxtc](https:/
 concurrency runtime. One binary (`davros`), no Python, no other third-party libraries. It runs on
 CPUs, and an optional Vulkan backend runs dense models on a GPU; the plan is to run each model
 across every CPU, GPU and NPU in the machine ([docs/ROADMAP.md](docs/ROADMAP.md)). It runs ternary models (BitNet b1.58, Falcon3-1.58bit, Ternary-Bonsai),
-mixture-of-experts models (DeepSeek-V2, Qwen3-MoE) and ordinary GGUF models, and serves them over an
+mixture-of-experts models (Mixtral, DeepSeek-V2, Qwen3-MoE) and ordinary GGUF models, and serves them over an
 OpenAI-compatible API with a built-in web chat.
 
 davros is a fork of [Project Zero](https://github.com/shifulegend/project-zero) (v0.2.0); the
@@ -82,6 +82,8 @@ Tested end to end:
 | Qwen3-8B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct | Q4_K_M, Q8_0 GGUF |
 | SmolLM2-135M / 1.7B-Instruct | F16, Q8_0, Q4_K_M GGUF |
 | Mamba-130m | F16 GGUF |
+| Mixtral-8x7B-Instruct-v0.1 | Q4_K_M GGUF |
+| Llama-3.2-1B-Instruct | Q8_0 GGUF |
 
 Other models with these architectures load the same way. Qwen3-MoE loads but has not been tested
 yet. The official BitNet GGUF ships a broken chat template; pass
