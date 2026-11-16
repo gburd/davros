@@ -76,15 +76,15 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Batched forward for MoE, MLA, SSM, hybrids | Y | Y | Y | Y | Y (its models) | N | 3.1 |
 | Structured output (JSON schema, grammar) | Y | Y | Y | Y | N | `json_object` | 3.5 |
 | Tools, reasoning parsers | Y | Y | Y | Y | Y | N | 3.4, 3.10 |
-| `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | N | 3.4 |
+| `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
 | `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | N | 3.12 |
 | Embeddings, rerank | Y | Y | Y | Y | N | N | 5.9 |
 | Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | CLI only | 3.7 |
 | Multi-LoRA per request | Y | Y | Y | P | N | one adapter | 3.8 |
 | Multi-model serving | N | N | N | Y (router) | N | N | 3.14 |
 | Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | N | 5.6 |
-| Pipeline parallel across hosts, with recovery | Y | Y | Y | P (RPC) | Y (replays the prompt) | P (no reconnect) | 3.13 |
-| Layers split across CPU and GPU, both busy | N | N | N | P (run in turn) | N | N | 5.4 |
+| Pipeline parallel across hosts, with recovery | Y | Y | Y | P (RPC) | Y (replays the prompt) | Y (reconnects and replays) | |
+| Layers split across CPU and GPU, both busy | N | N | N | P (run in turn) | N | P (`--gpu-layers`, run in turn) | 5.4 |
 | MoE experts streamed from SSD | N | N | N | N (mmap) | Y | N | 5.8 |
 | NPU backends | P | Y (Ascend) | N | Y (CANN, OpenVINO, Hexagon) | N | N | 5.7 |
 | GPU backends | CUDA, ROCm, XPU, TPU | CUDA, ROCm, XPU, TPU, MPS | CUDA | CUDA, HIP, Metal, Vulkan, SYCL, … | Metal, CUDA, ROCm | Vulkan | 5.2, 5.5 |
@@ -222,8 +222,10 @@ reference.
    Portability Phase 0 leftovers: GGUF magic/fields read as little-endian with a clear refusal on
    big-endian hosts, IQ byte aliasing, MinGW thread-local, aligned alloc in the LUT kernel,
    `__builtin_*` cleanup. (portability §5 Phase 0)
-5. Reentrancy: forward-pass scratch buffers are `static`; make them per-RunState. Prerequisite
-   for two devices or two engines in one process. (models §1.12)
+5. (**done 2026-11-15**, 8333b96) Reentrancy: forward-pass scratch per RunState or per thread
+   (`memory/thread_buf.h`), so two device threads or two engines can run forward passes at once
+   (`tests/test_forward_reentrant.c`, TSan clean). Found on the way: top-p sampling was greedy
+   for vocabularies over 200000 (Qwen3.5). (models §1.12)
 6. (**done 2026-11-10**) Reject request fields davros knows but does not implement (`n` > 1, `logprobs`, `tools`,
    `response_format.type = json_schema`, `logit_bias`, unknown `stream_options` keys) with 400
    naming the field; unknown keys stay ignored. Today `json_schema` silently falls back to free
@@ -241,7 +243,7 @@ reference.
    probe at each context length, written as CSV next to `tools/bench_serve.py` output, so
    long-context decay is measured. (S)
 
-Status 2026-11-15: items 1–4, 6 and 7 merged. Items 5, 8 and 9 not started.
+Status 2026-11-16: items 1–7 merged. Items 8 and 9 not started.
 
 ### Stage 2: libxtc everywhere (design P0–P6)
 
@@ -371,7 +373,10 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    `PromptStore`. (M)
    c. Preemption by recompute when no block is free; the simulation invariant "every admitted
    job finishes" holds with a pool sized for 3 of 8 jobs. (S)
-4. API: `n`, `tools`/`tool_choice` with parsers per family, `response_format.json_schema`,
+4. API: (**done 2026-11-16**: `logprobs`/`top_logprobs`, `n` > 1 with `--max-n`, `logit_bias`,
+   `min_tokens`, `stop_token_ids`, `echo` and token-id prompts on `/v1/completions`; responses
+   checked against the openai client's models, `tests/e2e_sampling_api.sh`). Open:
+   `tools`/`tool_choice` with parsers per family, `response_format.json_schema`,
    `stop_token_ids`, `min_tokens`, `logit_bias`, `/v1/embeddings`, `priority`. (M each)
 5. Grammar engine: JSON schema, regex, choice, GBNF to token masks with a per-state cache
    (XGrammar method), compiled on the blocking pool before admission. (M)
@@ -393,7 +398,10 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     `/v1/messages`, and exact tool-call replay. The server keeps the bytes it sampled for each
     tool call behind an unguessable id and reuses them when a client replays that id, so the
     prompt stays byte-identical and the prefix cache hits (ds4 §4.11). The map is bounded. (M)
-13. **Pipeline parallel that recovers** (`--remote-layers`, ds4 §4.6). Reconnect a lost
+13. (**reconnect and replay done 2026-11-15**, 60f1120: a dead or hung worker is reconnected
+    with backoff for `--remote-retry-s`, the tokens so far are replayed, and the output equals an
+    uninterrupted run's. Open: several prefill chunks in flight, 16/8-bit activations.)
+    **Pipeline parallel that recovers** (`--remote-layers`, ds4 §4.6). Reconnect a lost
     worker with backoff and replay the saved token prefix to rebuild its KV; today
     `dp->failed` is sticky and the run stops. Also: several prefill chunks in flight across
     stages, 16- or 8-bit activations on the wire, and support or a clear refusal for the
@@ -452,7 +460,11 @@ davros runs one model across every processor on the machine. The engine sees dev
 through the backend vtable (unit of work: a layer range for a batch of rows, models §4.1),
 and a placement planner decides which device runs which layers and which rows.
 
-1. **Backend vtable** (models §4.2) with the CPU path wrapped in it: `submit(layer range,
+1. (**done 2026-11-16**, d64b7e7: `include/backend/backend.h`; Vulkan is `davros-vulkan.so`,
+   which `davros` loads with `dlopen`, so the binary links no vendor runtime; a part holds a
+   layer range on the CPU or the GPU; `--gpu-layers N` splits a model, run one part after the
+   other; the module only loads with the davros build it came from.)
+   **Backend vtable** (models §4.2) with the CPU path wrapped in it: `submit(layer range,
    rows)`, a completion per step, per-device KV, memory accounting. Needs reentrancy (1.5) and
    one KV descriptor for the four KV layouts (models §1.2). Each GPU and NPU backend is a
    `dlopen` module behind it (decision 2026-11-15): one versioned entry point, the module

@@ -97,11 +97,17 @@ yet. The official BitNet GGUF ships a broken chat template; pass
   (`/agent` in the terminal chat), watermarking (`--watermark`)
 - KV cache in f32, int8 or int4 (`--kv-type`), on disk when RAM runs out (`--kv-offload`), with
   prompt caching (`--prompt-cache`)
-- A model's layers split across machines (`--remote-layers`)
+- A model's layers split across machines (`--remote-layers`); a worker that dies or hangs is
+  reconnected and the conversation replayed (`--remote-retry-s`)
 - The fastest SIMD path picked at startup: AVX-512 VNNI, AVX-512, AVX-VNNI, AVX2, ARM NEON/dotprod
   or scalar
 - A Vulkan GPU backend for the server (`--device vulkan`, built with `make VULKAN=1`): dense models
-  with F32, F16 or Q8_0 weights; `--list-devices` shows the GPUs
+  with F32, F16 or Q8_0 weights; `--list-devices` shows the GPUs. It is a module,
+  `davros-vulkan.so`, loaded from beside the binary (or an absolute directory in
+  `DAVROS_BACKEND_PATH`), so `davros` itself needs no Vulkan library. `--gpu-layers N` runs the
+  last N layers on the GPU and the rest on the CPU, for a model that does not fit in GPU memory
+- OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
+  `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts
 
 Every flag: `davros --help`. Every web UI control and API route: [docs/WEBUI_GUIDE.md](docs/WEBUI_GUIDE.md).
 
