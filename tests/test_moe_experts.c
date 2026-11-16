@@ -10,6 +10,10 @@
  *     Q5_0 down batch, weighted saxpy, + a Q4_K shared expert): relative L2
  *     error bounded by the Q8_0 activation rounding (< 1e-2), and the fused
  *     result is bit-identical across thread counts (rows are independent).
+ *  5. moe_ffn_forward_rows (all rows of a step at once, each expert run
+ *     once over the rows that picked it) gives every row the bits
+ *     moe_ffn_forward gives it alone, with rows that pick different
+ *     experts, rows that share experts, and a shared expert.
  *  4. Router weighting options (MoEConfig gating / norm / scale): default =
  *     raw softmax probabilities (DeepSeek-V2-Lite), norm sums the selected
  *     weights to 1 (Qwen3-MoE), scale multiplies, sigmoid gating selects on
@@ -26,6 +30,11 @@
 #include "core/gguf_reader.h"
 #include "threading/thread_pool.h"
 #include "sampling/rng.h"
+#include "transformer/moe_ffn.h"
+#include "core/config.h"
+#include "core/run_state.h"
+#include "core/weights.h"
+#include "speculative/spec_scratch.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -232,6 +241,154 @@ static void test_fused_matches_legacy(void) {
     free(g); free(u); free(dn); free(sg); free(su); free(sd);
 }
 
+/* ── several rows through the MoE FFN at once ──────────────────────────── */
+
+/* A one-layer MoE model of fused types: NEXP routed experts (Q4_K gate/up,
+ * Q5_0 down, width EH), an optional Q4_K shared expert of width SH, a
+ * random F32 router, softmax gating with renormalized top-TOPK weights. */
+typedef struct {
+    Config cfg;
+    MoEConfig mc;
+    TransformerWeights w;
+    uint8_t *g, *u, *dn, *sg, *su, *sd;
+    float *router, *norm;
+    int sh_type[3];
+} RowsModel;
+
+static void rows_model_build(RowsModel *m, int with_shared, unsigned long long *r) {
+    memset(m, 0, sizeof(*m));
+    m->cfg.dim = DIM; m->cfg.hidden_dim = EH; m->cfg.n_layers = 1; m->cfg.n_heads = 4;
+    m->cfg.n_kv_heads = 4; m->cfg.vocab_size = 8; m->cfg.seq_len = 8; m->cfg.rms_norm_eps = 1e-5f;
+    moe_config_init_dense(&m->mc);
+    m->mc.is_moe = true;
+    m->mc.num_experts = NEXP;
+    m->mc.num_experts_per_tok = TOPK;
+    m->mc.expert_hidden_dim = EH;
+    m->mc.expert_gating_func = MOE_GATING_SOFTMAX;
+    m->mc.expert_weights_norm = 1;
+    const int nb_dim = DIM / 256;
+    const size_t q4row = (size_t)nb_dim * 144, q5row = (size_t)(EH / 32) * 22;
+    m->g = (uint8_t *)malloc(q4row * EH * NEXP);
+    m->u = (uint8_t *)malloc(q4row * EH * NEXP);
+    m->dn = (uint8_t *)malloc(q5row * DIM * NEXP);
+    for (int i = 0; i < EH * NEXP * nb_dim; i++) { fill_q4k(m->g + (size_t)i * 144, r); fill_q4k(m->u + (size_t)i * 144, r); }
+    for (int i = 0; i < DIM * NEXP * (EH / 32); i++) fill_legacy(m->dn + (size_t)i * 22, GGUF_TYPE_Q5_0, r);
+    m->router = (float *)malloc(sizeof(float) * DIM * NEXP);
+    for (int i = 0; i < DIM * NEXP; i++) m->router[i] = rng_float(r) * 0.2f - 0.1f;
+    m->norm = (float *)malloc(sizeof(float) * DIM);
+    for (int i = 0; i < DIM; i++) m->norm[i] = 0.5f + rng_float(r);
+
+    TransformerWeights *w = &m->w;
+    weights_alloc_pointers(w, &m->cfg);
+    w->rms_ffn_weight[0] = m->norm;
+    w->has_expert_quant = true;
+    w->expert_w13_quant_type = GGUF_TYPE_Q4_K;
+    w->expert_w2_quant_type = GGUF_TYPE_Q5_0;
+    w->moe_gate_w = (tn_i8 **)calloc(1, sizeof(tn_i8 *));
+    w->moe_w1 = (tn_i8 ***)calloc(1, sizeof(tn_i8 **));
+    w->moe_w2 = (tn_i8 ***)calloc(1, sizeof(tn_i8 **));
+    w->moe_w3 = (tn_i8 ***)calloc(1, sizeof(tn_i8 **));
+    w->moe_gate_w[0] = (tn_i8 *)m->router;
+    w->moe_w1[0] = (tn_i8 **)calloc(NEXP, sizeof(tn_i8 *));
+    w->moe_w2[0] = (tn_i8 **)calloc(NEXP, sizeof(tn_i8 *));
+    w->moe_w3[0] = (tn_i8 **)calloc(NEXP, sizeof(tn_i8 *));
+    for (int e = 0; e < NEXP; e++) {
+        w->moe_w1[0][e] = (tn_i8 *)(m->g + (size_t)e * q4row * EH);
+        w->moe_w3[0][e] = (tn_i8 *)(m->u + (size_t)e * q4row * EH);
+        w->moe_w2[0][e] = (tn_i8 *)(m->dn + (size_t)e * q5row * DIM);
+    }
+    if (!with_shared) return;
+    m->mc.n_shared_experts = 1;
+    m->mc.shared_expert_hidden_dim = SH;
+    m->sg = (uint8_t *)malloc(q4row * SH);
+    m->su = (uint8_t *)malloc(q4row * SH);
+    m->sd = (uint8_t *)malloc((size_t)(SH / 256) * 144 * DIM);
+    for (int i = 0; i < SH * nb_dim; i++) { fill_q4k(m->sg + (size_t)i * 144, r); fill_q4k(m->su + (size_t)i * 144, r); }
+    for (int i = 0; i < DIM * (SH / 256); i++) fill_q4k(m->sd + (size_t)i * 144, r);
+    w->moe_shared_w1 = (tn_i8 **)calloc(1, sizeof(tn_i8 *));
+    w->moe_shared_w2 = (tn_i8 **)calloc(1, sizeof(tn_i8 *));
+    w->moe_shared_w3 = (tn_i8 **)calloc(1, sizeof(tn_i8 *));
+    w->moe_shared_w1[0] = (tn_i8 *)m->sg;
+    w->moe_shared_w3[0] = (tn_i8 *)m->su;
+    w->moe_shared_w2[0] = (tn_i8 *)m->sd;
+    for (int i = 0; i < 3; i++) m->sh_type[i] = GGUF_TYPE_Q4_K;
+    w->shared_w1_type_per_layer = &m->sh_type[0];
+    w->shared_w2_type_per_layer = &m->sh_type[1];
+    w->shared_w3_type_per_layer = &m->sh_type[2];
+}
+
+static void rows_model_free(RowsModel *m) {
+    TransformerWeights *w = &m->w;
+    free(w->moe_w1[0]); free(w->moe_w2[0]); free(w->moe_w3[0]);
+    free(w->moe_gate_w); free(w->moe_w1); free(w->moe_w2); free(w->moe_w3);
+    free(w->moe_shared_w1); free(w->moe_shared_w2); free(w->moe_shared_w3);
+    w->shared_w1_type_per_layer = w->shared_w2_type_per_layer = w->shared_w3_type_per_layer = NULL;
+    weights_free_pointers(w);
+    free(m->g); free(m->u); free(m->dn); free(m->sg); free(m->su); free(m->sd);
+    free(m->router); free(m->norm);
+}
+
+/* N rows through moe_ffn_forward_rows vs each row through moe_ffn_forward:
+ * the same bits. Returns the number of distinct experts the rows picked (a
+ * check that the rows do not all pick the same ones). */
+static int check_rows(RowsModel *m, int n, ThreadPool *tp, unsigned long long *r, int *same) {
+    SpecBatchScratch sb;
+    RunState s;
+    float *x0 = (float *)malloc(sizeof(float) * (size_t)n * DIM);
+    for (int i = 0; i < n * DIM; i++) x0[i] = rng_float(r) * 2.0f - 1.0f;
+    *same = spec_batch_scratch_alloc(&sb, &m->cfg, n) == TN_OK &&
+            run_state_alloc(&s, &m->cfg, m->cfg.seq_len) == TN_OK;
+    if (!*same) { free(x0); return 0; }
+    memcpy(sb.x, x0, sizeof(float) * (size_t)n * DIM);
+    *same = moe_ffn_forward_rows(&sb, n, &m->w, &m->cfg, &m->mc, 0, tp) == 0;
+    unsigned char seen[NEXP] = { 0 };
+    for (int k = 0; k < n; k++) {
+        memcpy(s.x, x0 + (size_t)k * DIM, sizeof(float) * DIM);
+        moe_ffn_forward(&s, &m->w, &m->cfg, &m->mc, 0, tp);
+        if (*same && memcmp(s.x, sb.x + (size_t)k * DIM, sizeof(float) * DIM) != 0) {
+            printf("    %d rows: row %d differs from moe_ffn_forward alone\n", n, k);
+            *same = 0;
+        }
+        /* the router's choice for this row, recomputed */
+        float sc[NEXP], ss[TOPK];
+        int sel[TOPK];
+        const MoERouterOpts o = { MOE_GATING_SOFTMAX, 1, 0.0f };
+        moe_router_forward_opts(sc, sel, ss, s.xb, m->router, DIM, NEXP, TOPK, &o, NULL);
+        for (int i = 0; i < TOPK; i++) seen[sel[i]] = 1;
+    }
+    int distinct = 0;
+    for (int e = 0; e < NEXP; e++) distinct += seen[e];
+    run_state_free(&s);
+    spec_batch_scratch_free(&sb);
+    free(x0);
+    return distinct;
+}
+
+static void test_ffn_rows_match_single(void) {
+    unsigned long long r; rng_seed(&r, 316);
+    ThreadPool *tp = threadpool_create(3);
+    for (int with_shared = 0; with_shared < 2; with_shared++) {
+        RowsModel m;
+        rows_model_build(&m, with_shared, &r);
+        static const int ns[] = { 1, 2, 5, 16 };
+        int ok = 1, distinct = 0;
+        for (size_t i = 0; i < sizeof ns / sizeof *ns; i++) {
+            int same = 0;
+            int d = check_rows(&m, ns[i], tp, &r, &same);
+            if (ns[i] == 16) distinct = d;
+            ok &= same;
+            same = 0;
+            check_rows(&m, ns[i], NULL, &r, &same);   /* no pool */
+            ok &= same;
+        }
+        TEST_ASSERT(distinct > TOPK, "the 16 rows pick different experts");
+        TEST_ASSERT(ok, with_shared ? "rows at once == each row alone (with a shared expert)"
+                                    : "rows at once == each row alone (routed experts)");
+        rows_model_free(&m);
+    }
+    threadpool_destroy(tp);
+}
+
 static void test_router_opts(void) {
     enum { D = 8, E = 6, K = 2 };
     float gw[E * D], x[D];
@@ -273,5 +430,6 @@ int main(void) {
     RUN_TEST(test_q4k_vnni_matches_avx2);
     RUN_TEST(test_fused_matches_legacy);
     RUN_TEST(test_router_opts);
+    RUN_TEST(test_ffn_rows_match_single);
     TEST_SUMMARY();
 }

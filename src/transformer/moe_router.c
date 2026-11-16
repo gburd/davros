@@ -92,14 +92,18 @@ void moe_router_forward_opts(float       *expert_scores,
                              int          top_k,
                              const MoERouterOpts *opts,
                              ThreadPool  *tp) {
-    const int gating = (opts && opts->gating_func) ? opts->gating_func : MOE_GATING_SOFTMAX;
     /* Step 1: gate_logits[e] = dot(x, gate_w_row[e])
      *
      * gate_w is F32 [num_experts × dim] — the tensor ffn_gate_inp.weight.
      * Gate is tiny: 2048×64 — parallel_matmul handles threading internally.
      */
     parallel_matmul_float32(expert_scores, x, gate_w, dim, num_experts, tp);
+    moe_router_select(expert_scores, selected_experts, selected_scores, num_experts, top_k, opts);
+}
 
+void moe_router_select(float *expert_scores, int *selected_experts, float *selected_scores,
+                       int num_experts, int top_k, const MoERouterOpts *opts) {
+    const int gating = (opts && opts->gating_func) ? opts->gating_func : MOE_GATING_SOFTMAX;
     /* Step 2: Softmax — convert raw logits to probabilities.
      * DeepSeek-V2-Lite (n_layer=27) defaults to softmax gating.
      * Ref: llama-model.cpp LLM_ARCH_DEEPSEEK2 → SOFTMAX when GGUF has no gating key.

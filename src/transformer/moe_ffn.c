@@ -13,6 +13,8 @@
 #include "core/debug.h"
 #include "core/step_timing.h"
 #include "memory/aligned_alloc.h"   /* tn_size_mul* */
+#include "memory/thread_buf.h"
+#include "math/batched_matmul.h"
 
 #include <xtc_sync.h>
 #include <stdatomic.h>
@@ -245,6 +247,118 @@ static void moe_fused_try(RunState *s, const TransformerWeights *w,
     *routed_done = routed;
     *shared_done = shared;
 }
+/* ── Several rows at once (2026-11-16, ROADMAP 3.1) ─────────────────────── */
+
+/* Router logits, picks, weights, the expert table and the prefetch marks of
+ * one moe_ffn_forward_rows call, per dispatching thread. */
+static TN_THREAD_LOCAL TnThreadBuf s_rows_buf;
+
+/* The layer's routed experts as fused jobs in experts[0, num_experts), and
+ * the shared expert, if any, at experts[num_experts]. Returns the number of
+ * entries, or 0 when a matrix has no fused kernel (the caller then runs the
+ * rows one at a time through moe_ffn_forward). */
+static int rows_expert_table(TnMoEExpertJob *experts, const TransformerWeights *w,
+                             const Config *cfg, const MoEConfig *mc, int layer) {
+    const int dim = cfg->dim, ne = mc->num_experts;
+    if (!moe_fused_enabled() || !w->has_expert_quant) return 0;
+    int w13 = (w->expert_w13_quant_per_layer && w->expert_w13_quant_per_layer[layer])
+              ? w->expert_w13_quant_per_layer[layer] : w->expert_w13_quant_type;
+    int w2  = (w->expert_w2_quant_per_layer && w->expert_w2_quant_per_layer[layer])
+              ? w->expert_w2_quant_per_layer[layer] : w->expert_w2_quant_type;
+    for (int e = 0; e < ne; e++) {
+        TnMoEExpertJob j = { (const uint8_t *)w->moe_w1[layer][e],
+                             (const uint8_t *)w->moe_w3[layer][e],
+                             (const uint8_t *)w->moe_w2[layer][e],
+                             w13, w13, w2, mc->expert_hidden_dim, 1.0f };
+        if (!moe_experts_job_ok(&j, dim)) return 0;
+        experts[e] = j;
+    }
+    if (mc->n_shared_experts <= 0 || !w->moe_shared_w1 || !w->moe_shared_w1[layer]) return ne;
+    /* shortcut: a shared expert without fused types (F32-dequantized
+     * tensors) sends the whole layer row by row; DeepSeek-V2 is refused by
+     * transformer_forward_multi_supported anyway (MLA). */
+    if (!w->shared_w1_type_per_layer || !w->shared_w2_type_per_layer ||
+        !w->shared_w3_type_per_layer)
+        return 0;
+    TnMoEExpertJob sj = { (const uint8_t *)w->moe_shared_w1[layer],
+                          (const uint8_t *)w->moe_shared_w3[layer],
+                          (const uint8_t *)w->moe_shared_w2[layer],
+                          w->shared_w1_type_per_layer[layer], w->shared_w3_type_per_layer[layer],
+                          w->shared_w2_type_per_layer[layer], mc->shared_expert_hidden_dim, 1.0f };
+    if (!moe_experts_job_ok(&sj, dim)) return 0;
+    experts[ne] = sj;
+    return ne + 1;
+}
+
+int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
+                         const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp) {
+    const int dim = cfg->dim, ne = mc->num_experts, top_k = mc->num_experts_per_tok;
+    if (n_rows <= 0 || ne <= 0 || ne > MOE_MAX_EXPERTS || top_k <= 0 || top_k > ne) return -1;
+
+    /* Step 1: scratch, carved from one per-thread buffer. */
+    const int n_pick = top_k + 1;   /* + the shared expert, when there is one */
+    const size_t nr = (size_t)n_rows;
+    size_t f_logits = nr * (size_t)ne, f_wgt = nr * (size_t)n_pick, i_pick = nr * (size_t)n_pick;
+    size_t bytes = (f_logits + f_wgt) * sizeof(float) + i_pick * sizeof(int) +
+                   (size_t)(ne + 1) * sizeof(TnMoEExpertJob) + (size_t)ne;
+    unsigned char *buf = (unsigned char *)tn_thread_buf(&s_rows_buf, bytes);
+    if (!buf) return -1;
+    TnMoEExpertJob *experts = (TnMoEExpertJob *)buf;
+    float *logits = (float *)(experts + ne + 1);
+    float *wgt = logits + f_logits;
+    int *pick = (int *)(wgt + f_wgt);
+    unsigned char *used = (unsigned char *)(pick + i_pick);
+    const int n_experts = rows_expert_table(experts, w, cfg, mc, layer);
+    if (n_experts == 0) return -1;
+    const int shared = n_experts > ne;
+
+    /* Step 2: RMSNorm per row, then the router for all rows in one matmul
+     * (the same dot per (row, expert) as the one-row router), top-k per row. */
+    int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    for (int k = 0; k < n_rows; k++)
+        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
+                   w->rms_ffn_weight[layer], dim, cfg->rms_norm_eps);
+    if (t_step) tn_step_timing_add(TN_STEP_13_PRE_FFN_RMSNORM, tn_step_timing_now_ns() - t_step);
+    t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    tn_matmul_f32_batch(logits, sb->xb, (const float *)w->moe_gate_w[layer], dim, ne, n_rows, tp);
+    const MoERouterOpts ropts = { mc->expert_gating_func, mc->expert_weights_norm,
+                                  mc->expert_weights_scale };
+    memset(used, 0, (size_t)ne);
+    for (int k = 0; k < n_rows; k++) {
+        int *pk = pick + (size_t)k * n_pick;
+        float *wk = wgt + (size_t)k * n_pick;
+        moe_router_select(logits + (size_t)k * ne, pk, wk, ne, top_k, &ropts);
+        pk[top_k] = shared ? ne : -1;   /* the shared expert, last as in moe_fused_try */
+        wk[top_k] = 1.0f;
+        for (int i = 0; i < top_k; i++) if (pk[i] >= 0 && pk[i] < ne) used[pk[i]] = 1;
+    }
+    if (t_step) tn_step_timing_add(TN_STEP_15_MOE_ROUTING, tn_step_timing_now_ns() - t_step);
+
+    /* Step 3: page in every expert some row picked, then run each once over
+     * the rows that picked it, into xb2. */
+    t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    {
+        size_t w13_bytes = quant_tensor_bytes(experts[0].gate_type, (size_t)dim * mc->expert_hidden_dim);
+        size_t w2_bytes  = quant_tensor_bytes(experts[0].down_type, (size_t)mc->expert_hidden_dim * dim);
+        for (int e = 0; e < ne; e++)
+            if (used[e]) prefetch_expert_weights(w, layer, &e, 1, w13_bytes, w2_bytes);
+    }
+    memset(sb->xb2, 0, nr * (size_t)dim * sizeof(float));
+    TnMoERows r = { sb->xb2, sb->xb, (size_t)dim, (size_t)dim, n_rows, experts, n_experts,
+                    pick, wgt, n_pick };
+    if (moe_experts_forward_rows(&r, dim, cfg->act_type, tp) != 0) return -1;
+    for (int k = 0; k < n_rows; k++)
+        for (int i = 0; i < top_k; i++) {
+            int e = pick[(size_t)k * n_pick + i];
+            if (e >= 0 && e < ne) count_expert_hit(layer, e);
+        }
+    if (t_step) tn_step_timing_add(TN_STEP_16_MOE_ROUTED, tn_step_timing_now_ns() - t_step);
+
+    /* Step 4: residual. */
+    tn_vec_add(sb->x, sb->x, sb->xb2, n_rows * dim);
+    return 0;
+}
+
 /* Gate/up expert type of one layer. 2026-11-10: the batched Q4_K branch,
  * the Q8K pre-quantize and the prefetch used the model-wide type (first MoE
  * layer's), so a layer of another type was decoded as Q4_K. */

@@ -44,6 +44,13 @@ void moe_router_forward_opts(float       *expert_scores,
                              const MoERouterOpts *opts,
                              ThreadPool  *tp);
 
+/* Steps 2-5 of moe_router_forward_opts on router logits already in
+ * expert_scores (replaced by the gating probabilities): top-k, then the
+ * optional renormalization and scale. For callers that run the router
+ * matmul for several rows at once. */
+void moe_router_select(float *expert_scores, int *selected_experts, float *selected_scores,
+                       int num_experts, int top_k, const MoERouterOpts *opts);
+
 void moe_router_forward(float       *expert_scores,
                         int         *selected_experts,
                         float       *selected_scores,

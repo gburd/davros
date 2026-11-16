@@ -16,25 +16,42 @@
 #include "core/platform.h"
 #include "memory/thread_buf.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* ── scratch, one set per dispatching thread (memory/thread_buf.h) ────────── */
-static TN_THREAD_LOCAL TnThreadBuf s_g_buf, s_u_buf;  /* [sum hdim] gate / up    */
-static TN_THREAD_LOCAL TnThreadBuf s_hq_buf;          /* quantized hidden vectors */
-static TN_THREAD_LOCAL TnThreadBuf s_xk_buf, s_x0_buf; /* x as Q8K, as Q8_0       */
-static TN_THREAD_LOCAL TnThreadBuf s_off_buf;         /* [n_jobs+1] row offsets   */
-static TN_THREAD_LOCAL TnThreadBuf s_hq_off_buf;      /* [n_jobs] byte offsets    */
+static TN_THREAD_LOCAL TnThreadBuf s_g_buf, s_u_buf;   /* [sum of use hdims] gate / up */
+static TN_THREAD_LOCAL TnThreadBuf s_hq_buf;           /* quantized hidden vectors     */
+static TN_THREAD_LOCAL TnThreadBuf s_xk_buf, s_x0_buf; /* x rows as Q8K, as Q8_0       */
+static TN_THREAD_LOCAL TnThreadBuf s_plan_buf;         /* MoEPlan's index arrays       */
+static TN_THREAD_LOCAL TnThreadBuf s_hq_off_buf;       /* [n_uses] byte offsets        */
+static TN_THREAD_LOCAL TnThreadBuf s_dd_buf;           /* [n_uses][dim] down dots      */
+static TN_THREAD_LOCAL TnThreadBuf s_one_buf;          /* moe_experts_forward's picks  */
 
-/* One call's scratch, handed to the pool tasks. */
+/* One call's plan and scratch, handed to the pool tasks. A "use" is one
+ * (row, pick) pair whose pick names an expert; uses are numbered row by
+ * row, picks in order within a row. Experts with at least one use are
+ * "active" and listed in ascending index order. */
 typedef struct {
-    float *g, *u;
-    unsigned char *hq;
-    const TnQ8KActBlock *xk;
-    const TnQ8_0ActBlock *x0;
-    int *off;
-    size_t *hq_off;
-} MoEScratch;
+    const TnMoERows *r;
+    int dim, act_type, vq4, vq8;
+    int n_uses, n_act;
+    int *act;            /* [n_act] active experts */
+    int *act_first;      /* [n_act + 1] phase-1 item where act[a]'s rows start */
+    int *act_uses;       /* [n_act + 1] act[a]'s uses: use_of[act_uses[a] ..) */
+    int *use_of;         /* [n_uses] uses grouped by expert, row order within */
+    int *use_row;        /* [n_uses] row of the use */
+    int *use_exp;        /* [n_uses] expert of the use */
+    int *use_off;        /* [n_uses] offset of the use's hidden vector in g, u */
+    int *row_use;        /* [n_rows][n_pick] use of each pick, or -1 */
+    float *g, *u;        /* hidden vectors, gate and up */
+    float *dd;           /* [n_uses][dim] down dots */
+    unsigned char *hq;   /* hidden vectors quantized for the down matrix */
+    size_t *hq_off;      /* [n_uses] byte offset in hq */
+    TnQ8KActBlock *xk;   /* [n_rows][dim / 256] */
+    TnQ8_0ActBlock *x0;  /* [n_rows][dim / 32] */
+} MoEPlan;
 
 static int is_kquant(int type) {
     return type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q6_K;
@@ -90,143 +107,249 @@ static inline float rowdot(int type, const uint8_t *row, const void *acts,
  * row it will need MOE_PF_ROWS rows from now (gate + up, or down). */
 #define MOE_PF_ROWS 2
 
+/* Uses from which the activation step is spread over the pool: below it
+ * (one decode row: top-k + a shared expert) a dispatch costs more than the
+ * ~11K elements of work. */
+#define MOE_ACT_DISPATCH_USES 16
+
 static inline void prefetch_row(const uint8_t *p, size_t bytes) {
     for (size_t o = 0; o < bytes; o += 64) TN_PREFETCH_T1(p + o);
 }
 
-static inline const void *x_acts_for(const MoEScratch *m, int type) {
-    return is_kquant(type) ? (const void *)m->xk : (const void *)m->x0;
+/* Row `row` of x, quantized for a weight of `type`. */
+static inline const void *x_acts_for(const MoEPlan *m, int type, int row) {
+    return is_kquant(type) ? (const void *)(m->xk + (size_t)row * (size_t)(m->dim / 256))
+                           : (const void *)(m->x0 + (size_t)row * (size_t)(m->dim / 32));
 }
 
 /* ── phase 1: gate + up dots ─────────────────────────────────────────────── */
-typedef struct {
-    const MoEScratch *m;
-    const TnMoEExpertJob *jobs;
-    int n_jobs, dim, vq4, vq8;
-} MoEExpArgs;
 
-/* Both phases run under threadpool_dispatch_chunked(): slices pull row
+/* All three phases run under threadpool_dispatch_chunked(): slices pull
  * chunks from a shared counter instead of owning a static 1/N range, so a
- * thread delayed by the VM (steal time) or by a slower mix of rows no longer
- * stalls the dispatch. Each row is computed by exactly one thread with the
- * same arithmetic, so results do not depend on the schedule. */
+ * thread delayed by the VM (steal time) or by a slower mix of items no
+ * longer stalls the dispatch. Each value is computed by exactly one thread
+ * with the same arithmetic, so results do not depend on the schedule.
+ *
+ * Phase 1's items are the gate/up weight rows of the active experts, expert
+ * after expert. Each row is read once and dotted against every x row that
+ * picked its expert while it is still in L1. */
 static void phase1_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
-    const MoEExpArgs *a = (const MoEExpArgs *)arg;
-    const int *off = a->m->off;
-    float *g = a->m->g, *u = a->m->u;
-    int j = 0;
-    while (j + 1 < a->n_jobs && off[j + 1] <= start) j++;
+    const MoEPlan *m = (const MoEPlan *)arg;
+    const int *first = m->act_first;
+    int a = 0;
+    while (a + 1 < m->n_act && first[a + 1] <= start) a++;
     int r = start;
-    while (r < end && j < a->n_jobs) {
-        const TnMoEExpertJob *jb = a->jobs + j;
-        const int base = off[j];
-        const int jend = end < off[j + 1] ? end : off[j + 1];
-        const size_t gb = row_bytes(jb->gate_type, a->dim);
-        const size_t ub = row_bytes(jb->up_type, a->dim);
-        const void *xg = x_acts_for(a->m, jb->gate_type);
-        const void *xu = x_acts_for(a->m, jb->up_type);
-        for (int rr = r; rr < jend; rr++) {
+    while (r < end && a < m->n_act) {
+        const TnMoEExpertJob *jb = m->r->experts + m->act[a];
+        const int base = first[a];
+        const int aend = end < first[a + 1] ? end : first[a + 1];
+        const size_t gb = row_bytes(jb->gate_type, m->dim);
+        const size_t ub = row_bytes(jb->up_type, m->dim);
+        for (int rr = r; rr < aend; rr++) {
             const size_t li = (size_t)(rr - base);
-            if (rr + MOE_PF_ROWS < jend) {
+            if (rr + MOE_PF_ROWS < aend) {
                 prefetch_row(jb->w_gate + (li + MOE_PF_ROWS) * gb, gb);
                 prefetch_row(jb->w_up   + (li + MOE_PF_ROWS) * ub, ub);
             }
-            g[rr] = rowdot(jb->gate_type, jb->w_gate + li * gb, xg, a->dim, a->vq4, a->vq8);
-            u[rr] = rowdot(jb->up_type,   jb->w_up   + li * ub, xu, a->dim, a->vq4, a->vq8);
+            const uint8_t *grow = jb->w_gate + li * gb, *urow = jb->w_up + li * ub;
+            for (int i = m->act_uses[a]; i < m->act_uses[a + 1]; i++) {
+                const int us = m->use_of[i], row = m->use_row[us];
+                const size_t o = (size_t)m->use_off[us] + li;
+                m->g[o] = rowdot(jb->gate_type, grow, x_acts_for(m, jb->gate_type, row),
+                                 m->dim, m->vq4, m->vq8);
+                m->u[o] = rowdot(jb->up_type, urow, x_acts_for(m, jb->up_type, row),
+                                 m->dim, m->vq4, m->vq8);
+            }
         }
-        r = jend;
-        j++;
+        r = aend;
+        a++;
     }
 }
 
-/* ── phase 2: down projections summed into out ───────────────────────────── */
-typedef struct {
-    float *out;
-    const MoEScratch *m;
-    const TnMoEExpertJob *jobs;
-    int n_jobs, dim, vq4, vq8;
-} MoEDownArgs;
+/* ── between the phases: act(gate) * up, quantized for the down matrix ──── */
 
+/* Items are uses. The activation runs over each WHOLE hidden vector, not
+ * inside phase 1's arbitrary row ranges: the SIMD silu/relu2 kernels use a
+ * vector exp approximation with a scalar tail, so splitting a vector at
+ * thread-dependent offsets made results depend on the thread count (caught
+ * by tests/test_moe_experts.c). */
+static void act_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const MoEPlan *m = (const MoEPlan *)arg;
+    for (int us = start; us < end; us++) {
+        const TnMoEExpertJob *jb = m->r->experts + m->use_exp[us];
+        float *h = m->g + m->use_off[us];
+        void *dst = m->hq + m->hq_off[us];
+        if (m->act_type == 1) tn_relu2(h, jb->hdim);
+        else                  tn_silu(h, jb->hdim);
+        tn_vec_mul(h, h, m->u + m->use_off[us], jb->hdim);
+        if (is_kquant(jb->down_type))
+            tn_quantize_q8k((TnQ8KActBlock *)dst, h, jb->hdim / 256);
+        else
+            tn_quantize_q8_0_act((TnQ8_0ActBlock *)dst, h, jb->hdim / 32);
+    }
+}
+
+/* ── phase 2: down projections, then each row's weighted sum ────────────── */
+
+/* Items are output elements. Expert-outer: each thread streams one
+ * contiguous row range of one down matrix at a time (hardware-prefetch
+ * friendly) and dots each row against every use of that expert. Then, for
+ * its own range, each x row adds weight * dot pick by pick in pick order,
+ * so a row's sum does not depend on what else is in the batch. */
 static void phase2_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
-    const MoEDownArgs *a = (const MoEDownArgs *)arg;
-    /* expert-outer: each thread streams one contiguous row range of one
-     * down matrix at a time (hardware-prefetch friendly); the out rows are
-     * owned exclusively by this thread, so += is race-free. */
-    for (int j = 0; j < a->n_jobs; j++) {
-        const TnMoEExpertJob *jb = a->jobs + j;
+    const MoEPlan *m = (const MoEPlan *)arg;
+    const TnMoERows *r = m->r;
+    const size_t dim = (size_t)m->dim;
+    for (int a = 0; a < m->n_act; a++) {
+        const TnMoEExpertJob *jb = r->experts + m->act[a];
         const size_t rb = row_bytes(jb->down_type, jb->hdim);
-        const void *hq = a->m->hq + a->m->hq_off[j];
-        const float wgt = jb->weight;
-        for (int r = start; r < end; r++) {
-            if (r + MOE_PF_ROWS < end)
-                prefetch_row(jb->w_down + (size_t)(r + MOE_PF_ROWS) * rb, rb);
-            a->out[r] += wgt * rowdot(jb->down_type, jb->w_down + (size_t)r * rb, hq,
-                                      jb->hdim, a->vq4, a->vq8);
+        for (int o = start; o < end; o++) {
+            if (o + MOE_PF_ROWS < end)
+                prefetch_row(jb->w_down + (size_t)(o + MOE_PF_ROWS) * rb, rb);
+            const uint8_t *row = jb->w_down + (size_t)o * rb;
+            for (int i = m->act_uses[a]; i < m->act_uses[a + 1]; i++) {
+                const int us = m->use_of[i];
+                m->dd[(size_t)us * dim + (size_t)o] =
+                    rowdot(jb->down_type, row, m->hq + m->hq_off[us], jb->hdim, m->vq4, m->vq8);
+            }
         }
     }
+    for (int k = 0; k < r->n_rows; k++) {
+        float *out = r->out + (size_t)k * r->out_stride;
+        for (int p = 0; p < r->n_pick; p++) {
+            const int us = m->row_use[(size_t)k * (size_t)r->n_pick + (size_t)p];
+            if (us < 0) continue;
+            const float wgt = r->weight[(size_t)k * (size_t)r->n_pick + (size_t)p];
+            const float *d = m->dd + (size_t)us * dim;
+            for (int o = start; o < end; o++) out[o] += wgt * d[o];
+        }
+    }
+}
+
+/* ── plan ────────────────────────────────────────────────────────────────── */
+
+/* Numbers the uses, groups them by expert and sizes the scratch. Returns 0,
+ * or -1 on allocation failure or a batch too large for int offsets. */
+static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
+    const int ne = r->n_experts;
+    const size_t n_slots = (size_t)r->n_rows * (size_t)r->n_pick;
+    if (n_slots > (size_t)INT_MAX / 8 || (size_t)ne > (size_t)INT_MAX / 8) return -1;
+    size_t n_int = 4 * (size_t)ne + 2 + 5 * n_slots;
+    int *ib = (int *)tn_thread_buf(&s_plan_buf, n_int * sizeof(int));
+    if (!ib) return -1;
+    m->act = ib;               ib += ne;
+    m->act_first = ib;         ib += ne + 1;
+    m->act_uses = ib;          ib += ne + 1;
+    int *fill = ib;            ib += ne;   /* next free place in use_of per active */
+    m->use_of = ib;            ib += n_slots;
+    m->use_row = ib;           ib += n_slots;
+    m->use_exp = ib;           ib += n_slots;
+    m->use_off = ib;           ib += n_slots;
+    m->row_use = ib;
+
+    /* Step 1: number the uses and count each expert's. */
+    for (int e = 0; e < ne; e++) fill[e] = 0;
+    m->n_uses = 0;
+    long long off = 0;
+    size_t hq_total = 0;
+    m->hq_off = (size_t *)tn_thread_buf(&s_hq_off_buf, (n_slots ? n_slots : 1) * sizeof(size_t));
+    if (!m->hq_off) return -1;
+    for (size_t i = 0; i < n_slots; i++) {
+        const int e = r->pick[i];
+        m->row_use[i] = -1;
+        if (e < 0 || e >= ne) continue;
+        const int us = m->n_uses++;
+        m->row_use[i] = us;
+        m->use_row[us] = (int)(i / (size_t)r->n_pick);
+        m->use_exp[us] = e;
+        m->use_off[us] = (int)off;
+        m->hq_off[us] = hq_total;
+        off += r->experts[e].hdim;
+        hq_total += act_bytes(r->experts[e].down_type, r->experts[e].hdim);
+        fill[e]++;
+        if (off > INT_MAX) return -1;
+    }
+
+    /* Step 2: the active experts in ascending order, their phase-1 rows and
+     * their uses' places in use_of. */
+    m->n_act = 0;
+    m->act_first[0] = 0;
+    m->act_uses[0] = 0;
+    long long rows = 0;
+    for (int e = 0; e < ne; e++) {
+        if (!fill[e]) continue;
+        const int a = m->n_act++;
+        m->act[a] = e;
+        rows += r->experts[e].hdim;
+        if (rows > INT_MAX) return -1;
+        m->act_first[a + 1] = (int)rows;
+        m->act_uses[a + 1] = m->act_uses[a] + fill[e];
+        fill[e] = m->act_uses[a];
+    }
+    for (int us = 0; us < m->n_uses; us++) m->use_of[fill[m->use_exp[us]]++] = us;
+
+    /* Step 3: scratch. */
+    const size_t floats = off > 0 ? (size_t)off : 1;
+    m->g  = (float *)tn_thread_buf(&s_g_buf, floats * sizeof(float));
+    m->u  = (float *)tn_thread_buf(&s_u_buf, floats * sizeof(float));
+    m->hq = (unsigned char *)tn_thread_buf(&s_hq_buf, hq_total ? hq_total : 1);
+    m->dd = (float *)tn_thread_buf(&s_dd_buf, (m->n_uses ? (size_t)m->n_uses : 1) *
+                                              (size_t)dim * sizeof(float));
+    m->xk = (TnQ8KActBlock *)tn_thread_buf(&s_xk_buf, (size_t)r->n_rows * (size_t)(dim / 256 + 1) *
+                                                      sizeof(TnQ8KActBlock));
+    m->x0 = (TnQ8_0ActBlock *)tn_thread_buf(&s_x0_buf, (size_t)r->n_rows * (size_t)(dim / 32 + 1) *
+                                                       sizeof(TnQ8_0ActBlock));
+    return (m->g && m->u && m->hq && m->dd && m->xk && m->x0) ? 0 : -1;
+}
+
+int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPool *tp) {
+    if (!r || !r->out || !r->x || !r->experts || !r->pick || !r->weight || r->n_rows <= 0 ||
+        r->n_pick <= 0 || r->n_experts <= 0 || dim <= 0)
+        return -1;
+    MoEPlan m;
+    memset(&m, 0, sizeof(m));
+    m.r = r;
+    m.dim = dim;
+    m.act_type = act_type;
+    if (plan_build(&m, r, dim) != 0) return -1;
+    if (m.n_uses == 0) return 0;
+
+    /* Quantize every x row once per format an active gate/up matrix reads. */
+    int need_k = 0, need_0 = 0;
+    for (int a = 0; a < m.n_act; a++) {
+        const TnMoEExpertJob *jb = r->experts + m.act[a];
+        need_k |= (is_kquant(jb->gate_type) || is_kquant(jb->up_type));
+        need_0 |= (!is_kquant(jb->gate_type) || !is_kquant(jb->up_type));
+    }
+    for (int k = 0; k < r->n_rows; k++) {
+        const float *x = r->x + (size_t)k * r->x_stride;
+        if (need_k) tn_quantize_q8k(m.xk + (size_t)k * (size_t)(dim / 256), x, dim / 256);
+        if (need_0) tn_quantize_q8_0_act(m.x0 + (size_t)k * (size_t)(dim / 32), x, dim / 32);
+    }
+    m.vq4 = tn_q4k_vnni_ok();
+    m.vq8 = tn_q8_0_act_vnni_ok();
+
+    threadpool_dispatch_chunked(tp, phase1_task, &m, m.act_first[m.n_act], 0);
+    /* A one-row step's few uses (top-k + shared) stay on this thread: a
+     * dispatch would cost more than the work (~11K elements per layer). */
+    if (m.n_uses >= MOE_ACT_DISPATCH_USES) threadpool_dispatch_chunked(tp, act_task, &m, m.n_uses, 1);
+    else                                   act_task(&m, 0, 0, m.n_uses);
+    threadpool_dispatch_chunked(tp, phase2_task, &m, dim, 0);
+    return 0;
 }
 
 int moe_experts_forward(float *out, const float *x,
                         const TnMoEExpertJob *jobs, int n_jobs,
                         int dim, int act_type, ThreadPool *tp) {
     if (!out || !x || !jobs || n_jobs <= 0 || dim <= 0) return -1;
-
-    /* offsets */
-    MoEScratch m;
-    m.off = (int *)tn_thread_buf(&s_off_buf, (size_t)(n_jobs + 1) * sizeof(int));
-    m.hq_off = (size_t *)tn_thread_buf(&s_hq_off_buf, (size_t)n_jobs * sizeof(size_t));
-    if (!m.off || !m.hq_off) return -1;
-    int need_k = 0, need_0 = 0;
-    size_t hq_total = 0;
-    m.off[0] = 0;
-    for (int j = 0; j < n_jobs; j++) {
-        m.off[j + 1] = m.off[j] + jobs[j].hdim;
-        m.hq_off[j]  = hq_total;
-        hq_total    += act_bytes(jobs[j].down_type, jobs[j].hdim);
-        need_k |= (is_kquant(jobs[j].gate_type) || is_kquant(jobs[j].up_type));
-        need_0 |= (!is_kquant(jobs[j].gate_type) || !is_kquant(jobs[j].up_type));
-    }
-    const size_t rows = (size_t)m.off[n_jobs];
-    m.g  = (float *)tn_thread_buf(&s_g_buf, rows * sizeof(float));
-    m.u  = (float *)tn_thread_buf(&s_u_buf, rows * sizeof(float));
-    m.hq = (unsigned char *)tn_thread_buf(&s_hq_buf, hq_total);
-    TnQ8KActBlock  *xk = (TnQ8KActBlock *)tn_thread_buf(&s_xk_buf, (size_t)(dim / 256 + 1) * sizeof(TnQ8KActBlock));
-    TnQ8_0ActBlock *x0 = (TnQ8_0ActBlock *)tn_thread_buf(&s_x0_buf, (size_t)(dim / 32 + 1) * sizeof(TnQ8_0ActBlock));
-    if (!m.g || !m.u || !m.hq || !xk || !x0) return -1;
-    m.xk = xk;
-    m.x0 = x0;
-
-    /* quantize x once per needed format */
-    if (need_k) tn_quantize_q8k(xk, x, dim / 256);
-    if (need_0) tn_quantize_q8_0_act(x0, x, dim / 32);
-
-    const int vq4 = tn_q4k_vnni_ok();
-    const int vq8 = tn_q8_0_act_vnni_ok();
-
-    MoEExpArgs a1 = { &m, jobs, n_jobs, dim, vq4, vq8 };
-    threadpool_dispatch_chunked(tp, phase1_task, &a1, (int)rows, 0);
-
-    /* act(gate) * up, then quantize each hidden vector once for its down
-     * type. The activation runs here over each WHOLE expert vector, not
-     * inside phase 1's arbitrary row ranges: the SIMD silu/relu2 kernels
-     * use a vector exp approximation with a scalar tail, so splitting a
-     * vector at thread-dependent offsets made results depend on the thread
-     * count (caught by tests/test_moe_experts.c). ~11K elements per layer. */
-    for (int j = 0; j < n_jobs; j++) {
-        void *dst = m.hq + m.hq_off[j];
-        float *h = m.g + m.off[j];
-        if (act_type == 1) tn_relu2(h, jobs[j].hdim);
-        else               tn_silu(h, jobs[j].hdim);
-        tn_vec_mul(h, h, m.u + m.off[j], jobs[j].hdim);
-        if (is_kquant(jobs[j].down_type))
-            tn_quantize_q8k((TnQ8KActBlock *)dst, h, jobs[j].hdim / 256);
-        else
-            tn_quantize_q8_0_act((TnQ8_0ActBlock *)dst, h, jobs[j].hdim / 32);
-    }
-
-    MoEDownArgs a2 = { out, &m, jobs, n_jobs, dim, vq4, vq8 };
-    threadpool_dispatch_chunked(tp, phase2_task, &a2, dim, 0);
-    return 0;
+    /* One row whose picks are the jobs, in order, at their own weights. */
+    int *pick = (int *)tn_thread_buf(&s_one_buf, (size_t)n_jobs * (sizeof(int) + sizeof(float)));
+    if (!pick) return -1;
+    float *wgt = (float *)(pick + n_jobs);
+    for (int j = 0; j < n_jobs; j++) { pick[j] = j; wgt[j] = jobs[j].weight; }
+    TnMoERows r = { out, x, (size_t)dim, (size_t)dim, 1, jobs, n_jobs, pick, wgt, n_jobs };
+    return moe_experts_forward_rows(&r, dim, act_type, tp);
 }

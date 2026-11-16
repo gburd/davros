@@ -5,6 +5,7 @@
 #include "core/moe_config.h"
 #include "core/run_state.h"
 #include "core/weights.h"
+#include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
 #include <stdint.h>
 
@@ -18,6 +19,19 @@ void moe_ffn_forward(RunState              *s,
                      const MoEConfig       *mc,
                      int                    layer,
                      ThreadPool            *tp);
+
+/*
+ * The MoE FFN of one layer for n_rows rows at once (sb->x [n_rows][dim], in
+ * place, as ffn_forward_batch): RMSNorm and routing per row, then each
+ * expert any row picked runs once over the rows that picked it, the shared
+ * expert once over all rows (moe_experts_forward_rows). Each row gets the
+ * bits moe_ffn_forward gives it alone. Uses sb->xb and sb->xb2. Returns 0,
+ * or -1 with sb->x unchanged when a layer's expert types have no fused
+ * kernel, DAVROS_MOE_FUSED=0, or on allocation failure: the caller then
+ * runs the rows one at a time.
+ */
+int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
+                         const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp);
 
 /* ---- Expert hit tracking (Phase 17 diagnostics) ---- */
 

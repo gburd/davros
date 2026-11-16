@@ -17,11 +17,14 @@
  *            (Q8K for K-quants, Q8_0 for Q5_0/Q5_1/Q8_0 — the integer dots
  *            of q8_0_act.c instead of the old F32-activation kernels).
  *   phase 2  one dispatch over the dim output rows; each thread owns a
- *            contiguous row range and sums weight_e * dot(down_e[r], h_e)
- *            over all experts straight into out[r] (no per-expert scratch,
- *            no separate weighted-accumulate pass).
+ *            contiguous row range, computes dot(down_e[r], h_e) for every
+ *            expert in use, then adds weight_e * dot into out[r] in pick
+ *            order (no separate weighted-accumulate pass).
  *
- * Inactive experts cost nothing (only selected jobs are passed in).
+ * Inactive experts cost nothing (only selected jobs are passed in). With
+ * several rows (moe_experts_forward_rows, 2026-11-16) each expert in use
+ * runs once for all the rows that picked it, so its weights are read once
+ * per step instead of once per row.
  */
 
 #include "math/matmul_q4k.h"
@@ -46,7 +49,37 @@ int moe_experts_type_ok(int type, int n_inner);
 int moe_experts_job_ok(const TnMoEExpertJob *job, int dim);
 
 /*
- * out[0..dim) += sum_j jobs[j].weight * down_j( act(gate_j x) * (up_j x) ).
+ * Several rows at once (2026-11-16, ROADMAP 3.1). Row k picks n_pick
+ * experts: pick[k * n_pick + p] indexes experts[] (a negative or
+ * out-of-range pick is skipped) at weight weight[k * n_pick + p]. Then
+ *
+ *   out[k][0..dim) += sum_p weight[k][p] * down_e( act(gate_e x_k) * (up_e x_k) )
+ *
+ * with the sum taken pick by pick in pick order, so a row's result is the
+ * same bits whatever other rows share the call. Each expert any row picked
+ * runs once: its gate/up and down rows are read once and dotted against
+ * every row that picked it. A shared expert is an experts[] entry every row
+ * picks. Rows of x and out are x_stride and out_stride floats apart.
+ */
+typedef struct {
+    float *out;
+    const float *x;
+    size_t out_stride, x_stride;
+    int n_rows;
+    const TnMoEExpertJob *experts;   /* weight fields unused */
+    int n_experts;
+    const int *pick;                 /* [n_rows][n_pick] */
+    const float *weight;             /* [n_rows][n_pick] */
+    int n_pick;
+} TnMoERows;
+
+/* All experts any row picks must satisfy moe_experts_job_ok(). Returns 0,
+ * or -1 on bad arguments or allocation failure (out is then unchanged). Any
+ * thread may call it: the scratch is per calling thread. */
+int moe_experts_forward_rows(const TnMoERows *rows, int dim, int act_type, ThreadPool *tp);
+
+/*
+ * One row: out[0..dim) += sum_j jobs[j].weight * down_j( act(gate_j x) * (up_j x) ).
  * act_type: 0 = SiLU, 1 = ReLU² (Config.act_type). All jobs must satisfy
  * moe_experts_job_ok(). Returns 0, or -1 on allocation failure (out is then
  * unchanged and the caller should fall back to the legacy path).

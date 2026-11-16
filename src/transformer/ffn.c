@@ -130,6 +130,7 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
     int hidden_dim = cfg->hidden_dim;
 
     if (moe_layer_is_moe(mc, layer)) {
+        if (moe_ffn_forward_rows(sb, n_tokens, w, cfg, mc, layer, tp) == 0) return TN_OK;
         for (int k = 0; k < n_tokens; k++) {
             memcpy(s->x, sb->x + (size_t)k * dim, (size_t)dim * sizeof(float));
             moe_ffn_forward(s, w, cfg, mc, layer, tp);

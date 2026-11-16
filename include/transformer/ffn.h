@@ -31,14 +31,13 @@ void ffn_forward(RunState *s, const TransformerWeights *w,
 
 /**
  * Phase 18 (speculative decoding): batched multi-token FFN forward pass.
- * Dense (SwiGLU) layers are fully batched. MoE layers fall back to
- * n_tokens sequential calls to the existing single-token moe_ffn_forward()
- * (token->expert routing batching is deferred -- a materially harder,
- * separate piece of work; see docs/architecture/IMPLEMENTATION_PLAN.md
- * Phase 18), using RunState `s`'s own scratch as temporary per-token
- * workspace -- safe since s->x/xb/xb2/hb/hb2 are otherwise unused for the
- * duration of a batched round (the round's activation chain flows through
- * `sb`, not `s`).
+ * Dense (SwiGLU) layers are fully batched. MoE layers whose experts have
+ * fused kernels run all rows at once (moe_ffn_forward_rows: each expert in
+ * use once over the rows that picked it); other MoE layers fall back to
+ * n_tokens sequential calls to the single-token moe_ffn_forward(), using
+ * RunState `s`'s own scratch as temporary per-token workspace -- safe since
+ * s->x/xb/xb2/hb/hb2 are otherwise unused for the duration of a batched
+ * round (the round's activation chain flows through `sb`, not `s`).
  *
  * @param s        Run state — real KV cache/model-global state, and (MoE
  *                 layers only) reused as temporary single-token scratch.
