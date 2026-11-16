@@ -1113,6 +1113,8 @@ static void prompt_list_free(PromptList *pl) {
     memset(pl, 0, sizeof(*pl));
 }
 
+#define PROMPT_TOO_LONG "The prompt does not fit in the model's context; shorten it or raise --ctx-size"
+
 /* Who owns a choice's ChatJob (engine.h: the engine from engine_admit until
  * it hands the job back with DONE or REJECTED). */
 enum { CJ_NONE = 0, CJ_OURS, CJ_ENGINE };
@@ -1373,9 +1375,7 @@ static void chat_out_finish(ChatOut *o) {
         int bad_prompt = 0;
         for (int i = 0; i < o->n; i++)
             bad_prompt |= o->ch[i].failed && o->ch[i].cj->job.stats.prompt_tokens == 0;
-        const char *why = bad_prompt ? "The prompt does not fit in the model's context; "
-                                       "shorten it or raise --ctx-size"
-                                     : "Generation failed on the server (see its log)";
+        const char *why = bad_prompt ? PROMPT_TOO_LONG : "Generation failed on the server (see its log)";
         if (o->headers_sent) send_sse_error(o->c, why);
         else send_error_ex(o->c, bad_prompt ? 400 : 500, why, o->extra_headers);
         return;
@@ -1427,8 +1427,10 @@ static void api_test_fault_arm_if_marked(const char *body) {
         atomic_store(&g_fault_armed, 1);
 }
 
-/* Returns 0, or -1 with *why set (400 naming "prompt"). */
-static int prompt_list_parse(const char *body, int vocab, PromptList *pl, const char **why) {
+/* Returns 0, or -1 with *why set (400 naming "prompt"). Token-id prompts are
+ * checked here, before each choice takes its copy: ids below vocab, at most
+ * max_len (the context) of them. */
+static int prompt_list_parse(const char *body, int vocab, int max_len, PromptList *pl, const char **why) {
     memset(pl, 0, sizeof(*pl));
     char *s = json_field_string(body, "prompt");
     if (s) { pl->text[0] = s; pl->n = 1; return 0; }
@@ -1437,6 +1439,7 @@ static int prompt_list_parse(const char *body, int vocab, PromptList *pl, const 
         pl->n = n;
         for (int i = 0; i < n; i++) {
             if (pl->n_ids[i] == 0) { *why = "prompt is empty"; return -1; }
+            if (pl->n_ids[i] > max_len) { *why = PROMPT_TOO_LONG; return -1; }
             for (int k = 0; k < pl->n_ids[i]; k++)
                 if (pl->ids[i][k] >= vocab) { *why = "prompt has a token id outside the vocabulary"; return -1; }
         }
@@ -1588,7 +1591,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     if (completions && prc == TN_OK) {
         o->prompts = (PromptList *)calloc(1, sizeof(PromptList));
         if (!o->prompts) { send_error_ex(c, 500, "OOM", extra_headers); return; }
-        prompt_bad = prompt_list_parse(body, api_vocab_size(ctx), o->prompts, &prompt_why) != 0;
+        prompt_bad = prompt_list_parse(body, api_vocab_size(ctx), ctx->cfg ? ctx->cfg->seq_len : 0,
+                                       o->prompts, &prompt_why) != 0;
         if (!prompt_bad) o->n_prompts = o->prompts->n;
         if (!prompt_bad && prompt_take(cj, o->prompts, 0) != 0) {
             send_error_ex(c, 500, "OOM", extra_headers);

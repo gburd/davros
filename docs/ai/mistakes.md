@@ -5,6 +5,14 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — A token-id prompt's length was checked after every choice copied it
+- wip/api checked `n_prompt_ids > seq_len` in `gen_session_prepare`, after admission, while
+  `prompt_take` had already copied the ids into each of prompts x n choices: a body of about
+  4M ids with `"n": 8` held 9 x 16 MB before its 400 (found in review, arithmetic only).
+- Fix: `prompt_list_parse` refuses more ids than the context (400 naming `prompt`) before any
+  copy. `test_server_procs` checks 65 ids against a 64-token context.
+- Prevention: size checks on client input go where it is parsed, before it is multiplied.
+
 ### 2026-11-16 — Token ids checked against the embedding rows, then used to index the tokenizer
 - wip/api checked a token-id prompt, `logit_bias` and `stop_token_ids` against
   `cfg->vocab_size` (embedding rows), but `echo` read `tok->vocab[id]` for each prompt id with

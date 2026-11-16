@@ -66,7 +66,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Added
 
-- `/v1/completions` takes token-id prompts (`[1, 2, 3]`) and several prompts in one request (`["a", "b"]` or `[[1, 2], [3, 4]]`, at most 64 choices counting `n`), and `echo`: the reply starts with the prompt, and with `logprobs` each prompt token's log-probability comes too (the first is `null`); `"max_tokens": 0` with `echo` returns the prompt alone, which is how lm-eval-harness scores text. A request with `echo` and `logprobs` runs alone, not batched with `--parallel`. These used to get `400`.
+- `/v1/completions` takes token-id prompts (`[1, 2, 3]`) and several prompts in one request (`["a", "b"]` or `[[1, 2], [3, 4]]`, at most 64 choices counting `n`), and `echo`: the reply starts with the prompt (a token-id prompt longer than the context gets `400` naming `prompt`), and with `logprobs` each prompt token's log-probability comes too (the first is `null`); `"max_tokens": 0` with `echo` returns the prompt alone, which is how lm-eval-harness scores text. A request with `echo` and `logprobs` runs alone, not batched with `--parallel`. These used to get `400`.
 
 - `n` on `/v1/chat/completions` and `/v1/completions`: up to `--max-n` choices (default 8) for one prompt, each with its own `index`, streamed chunks interleaved by index, usage counting every choice's tokens. With `"seed": s` choice i samples with seed s + i, so a repeat gives the same choices. With `--parallel` the choices run together in the batch; each still computes its own prompt (choices on different slots do not share prompt work yet). `n` above 1 used to get `400`.
 

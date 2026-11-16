@@ -26,7 +26,8 @@
  *   5. Token ids from a client (a token-id prompt, stop_token_ids) are
  *      checked against the smaller of the tokenizer's list and the
  *      embedding rows: with 50 tokens and 100 rows, id 60 gets 400 naming
- *      the field, id 10 runs.
+ *      the field, id 10 runs. A token-id prompt longer than the context
+ *      (64) gets 400 naming "prompt"; one of 64 ids runs.
  */
 #include "test_harness.h"
 #include "api/api_server.h"
@@ -363,6 +364,13 @@ static int refused_naming(const char *buf, const char *param) {
     return strstr(buf, "HTTP/1.1 400") && strstr(buf, want);
 }
 
+/* {"prompt":[1, 2, ...] (n ids), "n":4} */
+static void id_prompt_body(char *body, size_t cap, int n) {
+    size_t o = (size_t)snprintf(body, cap, "{\"prompt\":[");
+    for (int i = 0; i < n; i++) o += (size_t)snprintf(body + o, cap - o, "%s%d", i ? "," : "", 1 + i % 40);
+    snprintf(body + o, cap - o, "],\"n\":4}");
+}
+
 static void token_ids_within_both_vocabularies(void) {
     static Config cfg;
     static Tokenizer tok;
@@ -383,6 +391,13 @@ static void token_ids_within_both_vocabularies(void) {
     TEST_ASSERT(post_read("/v1/completions", "{\"prompt\":[1,10],\"max_tokens\":3}", buf, sizeof(buf)) &&
                 strstr(buf, "HTTP/1.1 200") && strstr(buf, "\"text\":\" x x x\""),
                 "ids below both sizes run");
+    char body[1024];
+    id_prompt_body(body, sizeof(body), 65);
+    TEST_ASSERT(post_read("/v1/completions", body, buf, sizeof(buf)) && refused_naming(buf, "prompt") &&
+                strstr(buf, "does not fit in the model's context"), "65 prompt ids, context 64: 400 param prompt");
+    id_prompt_body(body, sizeof(body), 64);
+    TEST_ASSERT(post_read("/v1/completions", body, buf, sizeof(buf)) && strstr(buf, "HTTP/1.1 200"),
+                "64 prompt ids run");
     api_server_stop(&CTX);
     g_cfg = NULL;
     g_tok = NULL;
