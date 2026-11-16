@@ -3,7 +3,7 @@
  * device interface. See cli/device_setup.h.
  */
 #include "cli/device_setup.h"
-#include "cli/placement.h"
+#include "engine/placement.h"
 
 #include "backend/cpu_backend.h"
 #include "distributed/dist_plan.h"
@@ -190,8 +190,10 @@ static void probe_parts(ApiContext *ctx, const Config *cfg, int rows) {
     if (rows > 64) rows = 64;
     ctx->probe_rows = rows;
     for (int p = 0; p < ctx->n_parts; p++) {
-        double b1 = probe_best(ctx->part_ops[p], ctx->parts[p], ctx->parts_slots, 1, cfg, 1);
+        /* rows first: a GPU that idled down clocks up on it, so the 1-row
+         * steps after it are not taken at a low clock. */
         double bn = probe_best(ctx->part_ops[p], ctx->parts[p], ctx->parts_slots, rows, cfg, 1);
+        double b1 = probe_best(ctx->part_ops[p], ctx->parts[p], ctx->parts_slots, 1, cfg, 1);
         ctx->probe_t1[p] = b1 > 0 ? b1 : 1;
         ctx->probe_tn[p] = bn > 0 ? bn : 1;
         printf("[placement] %s: decode step %.2f ms at 1 row (%.0f tok/s), %.2f ms at %d rows "
@@ -245,15 +247,25 @@ static void probe_concurrent(ApiContext *ctx, const Config *cfg, int rows, doubl
  * keeps data when the CPU's own requests beside the GPU's add more than 2%
  * at --parallel requests, measured with both devices running at once;
  * else frees the CPU part (single). Logs the numbers and the choice. */
-static void plan_data_or_single(ApiContext *ctx, const Config *cfg, int slots, int rows) {
-    probe_parts(ctx, cfg, rows);
+/* Data mode's drag (ctx->probe_drag): each part's step with the other
+ * running beside it, over its step alone. probe_drag[0] is how much the
+ * CPU part running slows the GPU's, [1] the reverse. Logged. */
+static void probe_drag(ApiContext *ctx, const Config *cfg, int rows) {
     double t_both[2] = { 0, 0 };
     probe_concurrent(ctx, cfg, rows, t_both);
+    double sc = t_both[0] > 0 ? t_both[0] / ctx->probe_tn[0] : 1, sg = t_both[1] > 0 ? t_both[1] / ctx->probe_tn[1] : 1;
+    ctx->probe_drag[0] = sg < 1 ? 1 : sg;
+    ctx->probe_drag[1] = sc < 1 ? 1 : sc;
+    printf("[placement] both devices at once, %d rows each: CPU step %.1f ms (x%.2f), GPU %.1f ms (x%.2f)\n",
+           rows, t_both[0] * 1e3, ctx->probe_drag[1], t_both[1] * 1e3, ctx->probe_drag[0]);
+}
+
+static void plan_data_or_single(ApiContext *ctx, const Config *cfg, int slots, int rows) {
+    probe_parts(ctx, cfg, rows);
+    probe_drag(ctx, cfg, rows);
     /* Each device's cost line, slowed by what running both at once did to
      * its rows-row step. */
-    double sc = t_both[0] > 0 ? t_both[0] / ctx->probe_tn[0] : 1, sg = t_both[1] > 0 ? t_both[1] / ctx->probe_tn[1] : 1;
-    if (sc < 1) sc = 1;
-    if (sg < 1) sg = 1;
+    double sc = ctx->probe_drag[1], sg = ctx->probe_drag[0];
     PlacementCost cpu = placement_cost_fit(1, ctx->probe_t1[0], rows, ctx->probe_tn[0]);
     PlacementCost gpu = placement_cost_fit(1, ctx->probe_t1[1], rows, ctx->probe_tn[1]);
     PlacementCost cpu_b = { cpu.per_layer * sc, cpu.fixed * sc }, gpu_b = { gpu.per_layer * sg, gpu.fixed * sg };
@@ -261,10 +273,9 @@ static void plan_data_or_single(ApiContext *ctx, const Config *cfg, int slots, i
     double alone = (double)slots / (gpu.fixed + gpu.per_layer * slots);
     double mix = placement_mix_tps(slots, gpu_b, cpu_b, &n_cpu);
     int data = slots > 1 && placement_pick_data(alone, mix, 0.02);
-    printf("[placement] auto: both devices at once, %d rows each: CPU step %.1f ms (x%.2f), GPU %.1f ms "
-           "(x%.2f); at %d requests the GPU alone gives %.0f tok/s, %d on the CPU and %d on the GPU "
-           "%.0f: %s\n", rows, t_both[0] * 1e3, sc, t_both[1] * 1e3, sg, slots, alone, n_cpu,
-           slots - n_cpu, mix, data ? "data (each device serves its own requests)" : "single (the GPU alone)");
+    printf("[placement] auto: at %d requests the GPU alone gives %.0f tok/s, %d on the CPU and %d on the "
+           "GPU %.0f: %s\n", slots, alone, n_cpu, slots - n_cpu, mix,
+           data ? "data (each device serves its own requests)" : "single (the GPU alone)");
     if (data) return;
     /* Single: the CPU part goes; the GPU's becomes the only one. */
     ctx->part_ops[0]->part_free(ctx->parts[0]);
@@ -466,7 +477,10 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     /* Step 3: auto with a model that fits: data, or the GPU alone. */
     int probe_rows = o->rows < 16 ? o->rows : 16;
     if (auto_data) plan_data_or_single(ctx, cfg, o->slots, probe_rows);
-    else if (data) probe_parts(ctx, cfg, probe_rows);
+    else if (data) {
+        probe_parts(ctx, cfg, probe_rows);
+        probe_drag(ctx, cfg, probe_rows);
+    }
     else if (pp.auto_pipe && ctx->n_parts == 2 && o->slots > 1) plan_pipeline(ctx, cfg, probe_rows);
     data = strcmp(ctx->placement, "data") == 0;
     int g = ctx->n_parts - 1;

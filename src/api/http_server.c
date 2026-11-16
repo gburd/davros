@@ -2820,6 +2820,7 @@ static void start_parallel(ApiContext *ctx) {
                 o.route_t1 = ctx->probe_t1;
                 o.route_tn = ctx->probe_tn;
                 o.route_probe_rows = ctx->probe_rows;
+                o.route_drag = ctx->probe_drag;
             }
         }
         ctx->engine.core = batch_core_create(ctx->cfg, ctx->weights, ctx->run_state,

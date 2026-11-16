@@ -1,9 +1,9 @@
 /*
  * tests/test_placement.c: the --placement auto planner's arithmetic
- * (cli/placement.h, ROADMAP 5.4).
+ * (engine/placement.h, ROADMAP 5.4).
  */
 #include "test_harness.h"
-#include "cli/placement.h"
+#include "engine/placement.h"
 
 #include <math.h>
 
@@ -84,7 +84,43 @@ static void test_pick_pipeline(void) {
     TEST_ASSERT_EQ(placement_pipe_min(rows, c3, g3, 5, 0.03), 0, "CPU-bound at every size: never");
 }
 
+static void test_pick_route(void) {
+    /* floki's 1.7B at c16: the GPU route (1) has 15 requests, 15.6 ms a
+     * step (962 tok/s), 16.2 ms with one more (988); the CPU route (0) is
+     * idle, 32 ms at 1 row (31 tok/s), and its forward pass slows the GPU
+     * route 9%. The coin flip that sent requests to the CPU: never. */
+    int n[2] = { 0, 15 };
+    double tps[2] = { 0, 962 }, next[2] = { 31, 988 }, drag[2] = { 1.09, 1.0 };
+    TEST_ASSERT_EQ(placement_pick_route(2, n, tps, next, drag, 1.25), 1, "RTX c16: the GPU route");
+    double nodrag[2] = { 1.0, 1.0 };
+    next[1] = 962 + 26;
+    TEST_ASSERT_EQ(placement_pick_route(2, n, tps, next, nodrag, 1.25), 1,
+                   "no drag, 31 vs 26 tok/s (1.19x): under the 1.25x margin, the GPU route");
+    next[1] = 962 + 20;
+    TEST_ASSERT_EQ(placement_pick_route(2, n, tps, next, nodrag, 1.25), 0,
+                   "no drag, 31 vs 20 tok/s (1.55x): the CPU route");
+    /* The GPU route full (no slot): the CPU route even with drag. */
+    next[1] = -1;
+    TEST_ASSERT_EQ(placement_pick_route(2, n, tps, next, drag, 1.25), 0, "GPU route full: the CPU route");
+    /* A slow GPU near saturation (Iris Xe: 15 rows 107 ms, 16 rows 113):
+     * one more row there adds about 1 tok/s, the idle CPU 31 minus 3% of
+     * 140: the CPU route. */
+    double xt[2] = { 0, 140 }, xn[2] = { 31, 141.6 }, xd[2] = { 1.03, 1.0 };
+    TEST_ASSERT_EQ(placement_pick_route(2, n, xt, xn, xd, 1.25), 0, "saturated slow GPU: the CPU route");
+    /* Both idle: the faster first row (no drag to pay: nothing runs). */
+    int z[2] = { 0, 0 };
+    double zt[2] = { 0, 0 }, zn[2] = { 31, 116 };
+    TEST_ASSERT_EQ(placement_pick_route(2, z, zt, zn, drag, 1.25), 1, "both idle: the GPU route");
+    /* Both busy: the larger marginal gain, no margin. */
+    int b[2] = { 2, 10 };
+    double bt[2] = { 50, 900 }, bn[2] = { 60, 905 };
+    TEST_ASSERT_EQ(placement_pick_route(2, b, bt, bn, drag, 1.25), 0, "both busy: the larger gain");
+    double none[2] = { -1, -1 };
+    TEST_ASSERT_EQ(placement_pick_route(2, b, bt, none, drag, 1.25), -1, "no free slot anywhere");
+}
+
 int main(void) {
+    RUN_TEST(test_pick_route);
     RUN_TEST(test_pick_pipeline);
     RUN_TEST(test_mix);
     RUN_TEST(test_cost_fit);

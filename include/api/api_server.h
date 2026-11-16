@@ -119,6 +119,7 @@ typedef struct {
      * startup probe: step seconds at 1 row and at probe_rows rows per part. */
     const char      *placement;
     double           probe_t1[API_MAX_PARTS], probe_tn[API_MAX_PARTS];
+    double           probe_drag[API_MAX_PARTS];  /* data: how much part p running slows the other */
     int              probe_rows;
     int              parts_slots;  /* KV slots each part was created with (--parallel) */
     int              pipe_min_jobs;  /* layers: active requests from which the pipeline runs (0: from 2) */

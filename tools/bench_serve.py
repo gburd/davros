@@ -29,6 +29,10 @@ Usage:
       --server davros:./davros --server llama:/path/llama-server
       [--cpus 8-15] [--threads 8] [--parallel 4] [--concurrency 1,4,8]
       [--requests 32] [--input-len 128] [--output-len 128] [--rounds 1]
+      [--davros-args "--placement data"]
+
+davros reports each device thread's busy share per level (davros_cpu0_busy_frac,
+davros_gpu0_busy_frac; the GPU's own clock as davros_gpu_busy_frac).
 
 Needs: python3 with aiohttp, regex, tqdm (e.g. `uvx --with aiohttp --with
 regex --with tqdm python tools/bench_serve.py ...`).
@@ -89,7 +93,7 @@ def docker_cmd(kind, image, hf_model, port, parallel, ctx):
     raise SystemExit(f"unknown server kind {kind}")
 
 
-def server_cmd(kind, binary, model, port, threads, parallel, ctx, gpu=False, hf_model=None):
+def server_cmd(kind, binary, model, port, threads, parallel, ctx, gpu=False, hf_model=None, extra=None):
     # gpu: the whole model on the GPU for both (davros --device vulkan,
     # llama-server -ngl 99), so they compare like for like.
     if kind in DOCKER_KINDS:
@@ -99,7 +103,7 @@ def server_cmd(kind, binary, model, port, threads, parallel, ctx, gpu=False, hf_
     if kind == "davros":
         return [binary, "--model", model, "--server", "--port", str(port), "--threads", str(threads),
                 "--parallel", str(parallel), "--queue-size", "1024", "--web-ui", "off", "--metrics",
-                "--no-update-check", "--ctx-size", str(ctx)] + (["--device", "vulkan"] if gpu else [])
+                "--no-update-check", "--ctx-size", str(ctx)] + (["--device", "vulkan"] if gpu else []) + (extra or [])
     if kind == "llama":
         return [binary, "-m", model, "--port", str(port), "-t", str(threads), "-np", str(parallel),
                 "-c", str(ctx * parallel), "--host", "127.0.0.1", "--no-webui"] + (["-ngl", "99"] if gpu else [])
@@ -288,7 +292,15 @@ def scrape_davros(base):
             for line in r.read().decode().splitlines():
                 name = line.split("{", 1)[0].split(" ", 1)[0]
                 if name in want:
-                    out[name] = float(line.rsplit(" ", 1)[1])
+                    out[name] = out.get(name, 0.0) + float(line.rsplit(" ", 1)[1])
+                # each device's own busy time: the device threads (cpu0,
+                # gpu0) and, with a split or data mode, each part's
+                # (the CPU's forward pass, the GPU's command buffers)
+                if name in ("davros_device_busy_seconds_total", "davros_part_busy_seconds_total") and \
+                        'device="' in line:
+                    dev = line.split('device="', 1)[1].split('"', 1)[0]
+                    what = "busy" if name.startswith("davros_device") else "part"
+                    out["davros_%s_%s_seconds_total" % (dev, what)] = float(line.rsplit(" ", 1)[1])
     except (OSError, ValueError):
         pass
     return out
@@ -304,7 +316,9 @@ def sha256_head(path, n=1 << 24):
 def util_cell(rs):
     """Mean of each utilisation figure over the rounds, as a short cell."""
     keys = [("gpu_util_pct_mean", "gpu %.0f%%", 1), ("cpu_cores_used", "cpu %.1f cores", 1),
-            ("davros_gpu_busy_frac", "gpu-busy %.0f%%", 100), ("davros_device_busy_frac", "dev-busy %.0f%%", 100),
+            ("davros_gpu_busy_frac", "gpu-busy %.0f%%", 100), ("davros_cpu0_busy_frac", "cpu0 %.0f%%", 100),
+            ("davros_gpu0_busy_frac", "gpu0 thread %.0f%%", 100),
+            ("davros_cpu0_part_frac", "cpu part %.0f%%", 100), ("davros_gpu0_part_frac", "gpu part %.0f%%", 100),
             ("davros_idle_with_work_frac", "idle-w/work %.1f%%", 100), ("davros_gpu_step_gap_ms_mean", "gap %.2f ms", 1),
             ("davros_simd_barrier_frac", "barrier %.0f%%", 100)]
     parts = []
@@ -334,6 +348,7 @@ def main():
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--gpu", action="store_true", help="model on the GPU for every server (davros --device vulkan, llama -ngl 99)")
     ap.add_argument("--hf-model", default="", help="Hugging Face checkpoint directory for the vllm/sglang/trtllm kinds")
+    ap.add_argument("--davros-args", default="", help="extra davros flags, e.g. \"--placement data\"")
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
@@ -378,7 +393,8 @@ def main():
         order = servers if rnd % 2 == 0 else list(reversed(servers))
         for kind, binary in order:
             port = free_port()
-            cmd = server_cmd(kind, binary, a.model, port, a.threads, a.parallel, a.ctx, a.gpu, a.hf_model)
+            cmd = server_cmd(kind, binary, a.model, port, a.threads, a.parallel, a.ctx, a.gpu, a.hf_model,
+                             a.davros_args.split() if kind == "davros" else None)
             if a.cpus and kind not in DOCKER_KINDS:
                 cmd = ["taskset", "-c", a.cpus] + cmd
             log = open(os.path.join(a.out, f"{kind}.log"), "a")
@@ -405,6 +421,11 @@ def main():
                         w = us.wall
                         if "davros_device_busy_seconds_total" in d:
                             r["util"]["davros_device_busy_frac"] = round(d["davros_device_busy_seconds_total"] / w, 3)
+                        for dev in ("cpu0", "gpu0"):
+                            for what in ("busy", "part"):
+                                k = "davros_%s_%s_seconds_total" % (dev, what)
+                                if k in d:
+                                    r["util"]["davros_%s_%s_frac" % (dev, what)] = round(d[k] / w, 3)
                         if "davros_gpu_busy_seconds_total" in d:
                             r["util"]["davros_gpu_busy_frac"] = round(d["davros_gpu_busy_seconds_total"] / w, 3)
                         if "davros_device_idle_with_work_seconds_total" in d:

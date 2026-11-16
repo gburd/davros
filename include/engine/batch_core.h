@@ -78,6 +78,11 @@ typedef struct {
     const int *route_slot;
     const double *route_t1, *route_tn;
     int        route_probe_rows;
+    /* route_drag[r] (NULL: none): how much slower the other routes step
+     * while route r runs (1.18: 18% slower), from the startup probe with
+     * every device running at once. A route's first job is charged that
+     * loss on the others' current throughput. */
+    const double *route_drag;
 } BatchCoreOptions;
 
 typedef struct BatchCoreJob {

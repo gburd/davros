@@ -1,8 +1,8 @@
-#ifndef DAVROS_CLI_PLACEMENT_H
-#define DAVROS_CLI_PLACEMENT_H
+#ifndef DAVROS_ENGINE_PLACEMENT_H
+#define DAVROS_ENGINE_PLACEMENT_H
 
 /*
- * cli/placement: the --placement auto planner's arithmetic (ROADMAP 5.4,
+ * engine/placement: the --placement auto planner's arithmetic (ROADMAP 5.4,
  * 2026-11-16), apart from any device so it can be tested on numbers.
  *
  * device_setup measures the devices and asks these functions what to do:
@@ -66,4 +66,17 @@ int placement_pipe_min(const int *rows, const double *c, const double *g, int n,
  * busy. *cpu_rows gets the best m (may be NULL). */
 double placement_mix_tps(int slots, PlacementCost gpu, PlacementCost cpu, int *cpu_rows);
 
-#endif /* DAVROS_CLI_PLACEMENT_H */
+/* Data mode's admission (2026-11-16): the route a new request goes to.
+ * Route r has n[r] requests, gives tps[r] tokens per second now and
+ * next[r] with one more (next[r] < 0: no free slot); drag[r] >= 1 is how
+ * much slower the other routes step while r is busy. A busy route's gain
+ * is next - tps. An idle route (n 0, when another is busy) pays first the
+ * drag it would put on the busy ones, total x (1 - 1 / drag), and then
+ * must beat the best busy route's gain by wake_margin (1.25): the step
+ * model's noise must never wake a CPU route whose forward pass slows the
+ * GPU's for a few tokens a second. Returns the route, or -1 when none has
+ * a free slot. */
+int placement_pick_route(int routes, const int *n, const double *tps, const double *next,
+                         const double *drag, double wake_margin);
+
+#endif /* DAVROS_ENGINE_PLACEMENT_H */

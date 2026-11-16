@@ -79,6 +79,22 @@
   that budgets for it read; a default changed in one module means grepping for the consumers of
   the old size.
 
+### 2026-11-16 — Data mode woke the CPU on a coin flip and slowed the GPU
+- `--placement data` on floki (SmolLM2-1.7B, RTX) served c16 at 860-1002 tok/s against 1025-1099
+  for the GPU alone, in rounds where cpu0 was 88-99% busy. Admission compared the CPU route's
+  first row (31 tok/s) with the GPU route's 16th (about 39 tok/s on the probe line): noise in the
+  model flipped it, and the CPU's forward pass slowed the GPU route (its steps went from 14.3 to
+  20-21 ms; the startup probe of both at once said x1.09). The idle CPU route also woke on every
+  waiting request to admit, mid-step for the GPU route.
+- Fix: `placement_pick_route` (engine/placement.c, unit-tested): an idle route first pays the drag
+  it would put on the busy one (measured live: the busy route's step-time scale while the other is
+  busy over while it is idle; the probe's until both are seen), then must beat the busy route's
+  marginal by 1.25x. An idle route wakes to admit only when the pick names it. The probe takes the
+  16-row step before the 1-row one (an idled GPU's first 1-row steps ran at a low clock: 50 ms vs
+  8 ms), and the scale learns only from pure decode steps.
+- Prevention: when a decision compares two noisy estimates, put a margin on the choice that has a
+  cost the estimates do not show, and measure that cost in production, not only at startup.
+
 ### 2026-11-16 — Two device threads dispatching on one SIMD pool
 - The first pipeline test ran two CPU parts on two device threads with one `ThreadPool`. The
   pool has one dispatching caller at a time (its workers read the caller's stack frame through

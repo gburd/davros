@@ -1,7 +1,7 @@
 /*
- * cli/placement.c: see cli/placement.h.
+ * engine/placement.c: see engine/placement.h.
  */
-#include "cli/placement.h"
+#include "engine/placement.h"
 
 PlacementCost placement_cost_fit(int a, double t_a, int b, double t_b) {
     PlacementCost c = { 0.0, t_a };
@@ -68,4 +68,28 @@ int placement_pipe_min(const int *rows, const double *c, const double *g, int n,
         min = rows[k];
     }
     return min;
+}
+
+int placement_pick_route(int routes, const int *n, const double *tps, const double *next,
+                         const double *drag, double wake_margin) {
+    double total = 0, best_busy = -1, best_idle = -1;
+    int busy = -1, idle = -1, any_busy = 0;
+    for (int r = 0; r < routes; r++) {
+        total += tps[r];
+        any_busy |= n[r] > 0;
+    }
+    for (int r = 0; r < routes; r++) {
+        if (next[r] < 0) continue;
+        double gain = next[r] - tps[r];
+        if (n[r] > 0 || !any_busy) {
+            if (busy < 0 || gain > best_busy) { busy = r; best_busy = gain; }
+            continue;
+        }
+        double d = drag && drag[r] > 1.0 ? drag[r] : 1.0;
+        gain -= (total - tps[r]) * (1.0 - 1.0 / d);
+        if (idle < 0 || gain > best_idle) { idle = r; best_idle = gain; }
+    }
+    if (busy < 0) return idle;
+    if (idle >= 0 && best_idle > best_busy * wake_margin) return idle;
+    return busy;
 }

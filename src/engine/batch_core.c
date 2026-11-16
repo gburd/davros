@@ -4,6 +4,7 @@
  * 2026-10-22), rehosted without its thread, mutex and condition variables.
  */
 #include "engine/batch_core.h"
+#include "engine/placement.h"
 #include "transformer/forward.h"
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
@@ -52,6 +53,10 @@ typedef struct {
     /* Data mode: the startup probe's step seconds at 1 and probe_rows rows,
      * and measured / predicted step time (an average) that scales them. */
     double     t1, tn, scale;
+    /* Measured / predicted step time while the other route is busy and
+     * while it is idle (averages; 0 until seen): their ratio is the drag
+     * the other route puts on this one. */
+    double     scale_shared, scale_alone;
     int        probe_rows;
     atomic_llong started;                  /* jobs started here */
     float     *x;                          /* [max_rows][dim]: the hidden states between parts */
@@ -272,21 +277,55 @@ static double route_step(const Group *gr, int n) {
     return t * gr->scale;
 }
 
-/* Data mode: the route where one more decoding row adds the most tokens
- * per second, among those with a free slot; -1 when none has one. */
+static int g_route_trace = -1;   /* DAVROS_ROUTE_TRACE=1: each admission's choice on stderr */
+
+/* Data mode: route g's jobs and its decode tokens per second at them.
+ * Reads only atomics and fixed fields, so the engine may ask too
+ * (batch_core_next). */
+static int route_jobs(const BatchCore *bc, int g, double *tps, int *free_slot) {
+    const Group *gr = &bc->grp[g];
+    int n = atomic_load(&gr->n_jobs);
+    *free_slot = n < gr->s1 - gr->s0;
+    *tps = n ? n / route_step(gr, n) : 0;
+    return n;
+}
+
+/* Data mode: the drag route g puts on the other (2 routes): the other's
+ * step-time scale while g was busy over while g was idle, once both were
+ * seen; before that the startup probe's (route_drag). */
+static double route_drag(const BatchCore *bc, int g) {
+    const Group *o = &bc->grp[1 - g];
+    double probe = bc->opt.route_drag ? bc->opt.route_drag[g] : 1.0;
+    double d = o->scale_shared > 0 && o->scale_alone > 0 ? o->scale_shared / o->scale_alone : probe;
+    return d > probe ? d : probe;
+}
+
+/* Data mode: where a new request goes (engine/placement.h
+ * placement_pick_route: an idle route wakes only when it beats the busy
+ * one by 1.25x after paying its drag). -1 when no route has a slot. */
 static int pick_route(const BatchCore *bc) {
-    int best = -1;
-    double best_gain = 0;
+    double tps[BATCH_CORE_MAX_GROUPS], next[BATCH_CORE_MAX_GROUPS], drag[BATCH_CORE_MAX_GROUPS];
+    int n[BATCH_CORE_MAX_GROUPS], free_slot;
     for (int g = 0; g < bc->n_groups; g++) {
-        const Group *gr = &bc->grp[g];
-        int n = 0, free_slot = 0;
-        for (int i = gr->s0; i < gr->s1; i++) {
-            if (bc->slots[i].job) n++;
-            else free_slot = 1;
+        n[g] = route_jobs(bc, g, &tps[g], &free_slot);
+        next[g] = free_slot ? (n[g] + 1) / route_step(&bc->grp[g], n[g] + 1) : -1;
+        drag[g] = bc->n_groups == 2 ? route_drag(bc, g) : 1.0;
+    }
+    return placement_pick_route(bc->n_groups, n, tps, next, drag, 1.25);
+}
+
+/* pick_route for an admission, traced with DAVROS_ROUTE_TRACE=1. */
+static int pick_route_traced(const BatchCore *bc) {
+    int best = pick_route(bc);
+    if (g_route_trace < 0) { const char *v = getenv("DAVROS_ROUTE_TRACE"); g_route_trace = v && v[0] == '1'; }
+    if (g_route_trace > 0) {
+        fprintf(stderr, "[route] ->%d:", best);
+        for (int g = 0; g < bc->n_groups; g++) {
+            const Group *gr = &bc->grp[g];
+            fprintf(stderr, " g%d jobs %d scale %.2f t1 %.1f ms", g, atomic_load(&gr->n_jobs), gr->scale,
+                    route_step(gr, 1) * 1e3);
         }
-        if (!free_slot) continue;
-        double now = n ? n / route_step(gr, n) : 0, next = (n + 1) / route_step(gr, n + 1);
-        if (best < 0 || next - now > best_gain) { best = g; best_gain = next - now; }
+        fprintf(stderr, "\n");
     }
     return best;
 }
@@ -296,7 +335,7 @@ static void admit(BatchCore *bc) {
     for (;;) {
         int s0 = 0, s1 = bc->opt.n_slots;
         if (bc->routes > 1) {
-            int g = pick_route(bc);
+            int g = pick_route_traced(bc);
             if (g < 0) return;
             s0 = bc->grp[g].s0;
             s1 = bc->grp[g].s1;
@@ -466,11 +505,17 @@ static void stage_collect(BatchCore *bc, int gi) {
         gr->steps++;
         gr->last_rows = gr->rows;
         gr->last_secs = now_s() - gr->t_plan;
-        if (bc->routes > 1 && gr->rows > 0 && gr->rows <= gr->probe_rows) {
-            /* measured / predicted, averaged over about 16 decode-sized
-             * steps (the probe says nothing about long prompt chunks) */
+        if (bc->routes > 1 && gr->rows > 0 && gr->rows == gr->n_order && gr->rows <= gr->probe_rows) {
+            /* measured / predicted, averaged over about 16 pure decode
+             * steps (one row per job: the probe says nothing about prompt
+             * chunks) */
             double ratio = gr->last_secs / (route_step(gr, gr->rows) / gr->scale);
             gr->scale += (ratio - gr->scale) / 16;
+            /* Split by whether the other route ran during the step (2
+             * routes: its job count now is the one that counts). */
+            int shared = atomic_load(&bc->grp[1 - gi].n_jobs) > 0;
+            double *sc = shared ? &gr->scale_shared : &gr->scale_alone;
+            *sc = *sc > 0 ? *sc + (ratio - *sc) / 16 : ratio;
         }
         return;
     }
@@ -660,8 +705,11 @@ int batch_core_next(const BatchCore *bc, int gi, int *collect) {
      * and may land here (pipeline: group 0 admits them and the boundary
      * gives each to a group; data mode: any route, while its slots are not
      * all taken). */
+    /* Data mode: an idle route wakes to admit only when a new request
+     * would go to it; else the busy route's own boundary admits, at the
+     * point in its step where an all-GPU core would. */
     int admit = atomic_load(&bc->n_waiting) > 0 &&
-                (bc->routes > 1 ? atomic_load(&gr->n_jobs) < gr->s1 - gr->s0
+                (bc->routes > 1 ? pick_route(bc) == gi
                                 : gi == 0 && atomic_load(&bc->n_active) < bc->opt.n_slots);
     if (atomic_load(&gr->n_jobs) > 0 || gr->failed || admit) return part_device(bc, gr->p1 - 1);
     return -1;
