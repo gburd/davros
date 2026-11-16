@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — A MoE file refused after its first layer crashed in free()
+- `moe_weights_free()` frees expert pointers unless `has_expert_quant` is set, and every MoE
+  loader set that flag only after its layer loop. A file refused after layer 0 (a missing
+  `output_norm`, a bad later layer) left the flag false with layer 0's experts already pointing
+  into the mapped file, so unloading it called `free()` on mmap addresses: an abort instead of
+  the refusal. Found by review of the Mixtral loader (it made the path reachable from every
+  `llama` MoE file); deepseek2 and qwen3moe had the same order.
+- Fix: `load_routed_experts()` sets the flag before it wires any pointer.
+  `test_mixtral_late_refusal_unwinds` loads a Mixtral fixture without `output_norm`; without
+  the fix ASan reports "attempting free on address which was not malloc()-ed".
+- Prevention: a flag that says who owns memory is set before the memory is handed over, not
+  after the loop that hands it over.
+
 ### 2026-11-16 — The MoE router tensor was checked for its type only
 - deepseek2 and qwen3moe pointed the router at `blk.N.ffn_gate_inp.weight` after checking it
   was F32, never its size; the forward pass reads `expert_count x embedding_length` floats from

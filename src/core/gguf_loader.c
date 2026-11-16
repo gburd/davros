@@ -966,6 +966,11 @@ static TernaryError load_routed_experts(TransformerWeights *w, const GGUFHeader 
                         "cannot decode\n", bad->name, gguf_type_name(bad->type));
         return TN_ERR_UNSUPPORTED;
     }
+    /* The expert pointers below point into the mapped file: set the flag
+     * that tells moe_weights_free not to free() them before wiring any, so
+     * a refusal later in the load unwinds cleanly (review 2026-11-16: a
+     * file refused after layer 0 crashed in free()). */
+    w->has_expert_quant = true;
     for (int e = 0; e < num_experts; e++) {
         w->moe_w1[l][e] = (tn_i8 *)tg_exps->data + (size_t)e * g_stride;
         w->moe_w3[l][e] = (tn_i8 *)tu_exps->data + (size_t)e * u_stride;

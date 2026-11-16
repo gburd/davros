@@ -13,6 +13,7 @@
 #include "core/run_state.h"
 #include "math/rope.h"
 #include "transformer/forward.h"
+#include "transformer/moe_ffn.h"
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
 #include "transformer/moe_router.h"
@@ -393,6 +394,18 @@ static void test_mixtral_loads_and_routes(void) {
     unload(&L, h);
 }
 
+/* A file refused after some layers' experts are wired unwinds without
+ * freeing the mapped expert data (review 2026-11-16: moe_weights_free
+ * free()d pointers into the file; ASan reported it). */
+static void test_mixtral_late_refusal_unwinds(void) {
+    GGUFHeader *h = build_mixtral(4, 2);
+    snprintf(find_mut(h, "output_norm.weight")->name, GGUF_MAX_KEY_LEN, "%s", "output_norm.gone");
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_ERR_INVALID_WEIGHTS, "a Mixtral file without output_norm is refused");
+    TEST_ASSERT(L.w.has_expert_quant, "the experts are marked as mapped, so unloading leaves them");
+    unload(&L, h);
+}
+
 /* Parts of other MoE designs are refused, not ignored. */
 static void test_mixtral_unsupported_refused(void) {
     static const struct { const char *key, *tensor; uint32_t v; const char *what; } bad[] = {
@@ -705,6 +718,59 @@ static void test_default_head_matches_reference(void) {
  * fixture's logits are small (about 0.02: small tied head and final norm),
  * so the tolerance is relative; the reference without renormalization is
  * about 1 % off, so the comparison can tell. */
+/* The routed FFN applies expert e's weights for pick e: moe_ffn_forward on
+ * hand-chosen inputs, against ref_moe_ffn on the same input, with a router
+ * that makes each input pick a known pair at weights far from 0.5 (review
+ * 2026-11-16: through the whole model only the last token's FFN reached the
+ * logits, at near-equal weights, so swapping two experts passed). Every
+ * expert is picked by some input, so a swapped or misindexed expert misses. */
+static void test_mixtral_ffn_applies_each_expert(void) {
+    GGUFHeader *h = build_mixtral(4, 2);
+    float *router = (float *)find_mut(h, "blk.0.ffn_gate_inp.weight")->data;
+    /* expert e scores x[e] * 4 (+ x[e + 4] for a second component): input
+     * "pick a, b" sets x[a] = 1, x[b] = 0.5, the rest 0. */
+    for (int e = 0; e < 4; e++)
+        for (int i = 0; i < D; i++) router[e * D + i] = (i == e) ? 4.0f : 0.0f;
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK, "Mixtral fixture loads");
+    RunState s;
+    L.cfg.seq_len = 8;
+    TEST_ASSERT(run_state_alloc(&s, &L.cfg, L.cfg.seq_len) == TN_OK, "run state");
+    static const int pairs[6][2] = { {0, 1}, {1, 0}, {2, 3}, {3, 2}, {0, 3}, {2, 1} };
+    int ok = 1;
+    float worst = 0.0f, scale = 0.0f;
+    for (int c = 0; c < 6; c++) {
+        float xb[8] = { 0 }, ref[8], ones[8];
+        xb[pairs[c][0]] = 1.0f;
+        xb[pairs[c][1]] = 0.5f;
+        /* moe_ffn_forward normalizes s->x with ffn_norm first; feed it an x
+         * whose normed value is xb by setting ffn_norm to 1 and x = xb
+         * scaled so its RMS is 1. */
+        for (int i = 0; i < D; i++) ones[i] = 1.0f;
+        memcpy(L.w.rms_ffn_weight[0], ones, sizeof(ones));
+        float ss = 0.0f;
+        for (int i = 0; i < D; i++) ss += xb[i] * xb[i];
+        float k = sqrtf(ss / (float)D + 1e-5f);
+        float x0[8];
+        for (int i = 0; i < D; i++) s.x[i] = x0[i] = xb[i] * k;
+        moe_ffn_forward(&s, &L.w, &L.cfg, &L.mc, 0, NULL);
+        /* The reference gets exactly what the model's rmsnorm produced. */
+        ref_rmsnorm(xb, x0, L.w.rms_ffn_weight[0], D);
+        ref_moe_ffn(h, xb, ref);
+        /* moe_ffn_forward adds its output to the residual s->x. */
+        for (int i = 0; i < D; i++) {
+            float got = s.x[i] - x0[i], d = fabsf(got - ref[i]);
+            if (d > worst) worst = d;
+            if (fabsf(ref[i]) > scale) scale = fabsf(ref[i]);
+        }
+    }
+    ok = scale > 0.0f && worst <= 1e-4f * scale + 1e-6f;
+    printf("  routed FFN vs reference over 6 picks: max |diff| %.3g of %.3g\n", (double)worst, (double)scale);
+    TEST_ASSERT(ok, "each pick applies that expert's weights (all four experts, both orders)");
+    run_state_free(&s);
+    unload(&L, h);
+}
+
 static void test_mixtral_matches_reference(void) {
     int ran, ran0;
     float lg[V], maxr = 0.0f;
@@ -969,11 +1035,13 @@ int main(void) {
     RUN_TEST(test_experts_in_other_archs_refused);
     RUN_TEST(test_mixtral_loads_and_routes);
     RUN_TEST(test_mixtral_unsupported_refused);
+    RUN_TEST(test_mixtral_late_refusal_unwinds);
     RUN_TEST(test_deepseek2_split_layout_refused);
     RUN_TEST(test_deepseek2_legacy_accepted);
     RUN_TEST(test_moe_shape_limits);
     RUN_TEST(test_default_head_matches_reference);
     RUN_TEST(test_mixtral_matches_reference);
+    RUN_TEST(test_mixtral_ffn_applies_each_expert);
     RUN_TEST(test_key_length_head_matches_reference);
     RUN_TEST(test_head_mismatches_refused);
     RUN_TEST(test_bad_kv_head_count_refused);
