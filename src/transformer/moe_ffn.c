@@ -14,7 +14,7 @@
 #include "core/step_timing.h"
 #include "memory/aligned_alloc.h"   /* tn_size_mul* */
 
-#include <pthread.h>
+#include <xtc_sync.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
@@ -77,14 +77,17 @@ static void prefetch_expert_weights(
 /* Expert hit counts, [n_layers][n_experts], shared by every thread that
  * runs a MoE forward pass: relaxed atomic increments, so the summary sums
  * them all. The table is published through an atomic pointer (-std=c99: no
- * _Atomic(T *)); reset allocates it under g_track_mu. */
+ * _Atomic(T *)); reset allocates it under track_mu(). */
 typedef struct {
     int n_layers, n_experts;
     atomic_uint hits[];
 } ExpertHits;
 
 static atomic_uintptr_t g_track;   /* ExpertHits *, or 0 */
-static pthread_mutex_t  g_track_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Serializes reset and free (rare, at generation start and exit) on any
+ * thread: a libxtc amutex parks a fiber caller and blocks a plain thread. */
+#define TRACK_MUTEX_SLOT 0u
+static xtc_amutex_t *track_mu(void) { return xtc_amutex_static(TRACK_MUTEX_SLOT); }
 
 static ExpertHits *expert_hits(void) {
     return (ExpertHits *)atomic_load_explicit(&g_track, memory_order_acquire);
@@ -100,7 +103,7 @@ static void count_expert_hit(int layer, int e) {
 void moe_expert_tracking_reset(int n_layers, int num_experts) {
     if (n_layers <= 0 || num_experts <= 0) return;
     size_t n = (size_t)n_layers * (size_t)num_experts;
-    pthread_mutex_lock(&g_track_mu);
+    (void)xtc_amutex_lock(track_mu(), -1);
     ExpertHits *h = expert_hits();
     if (!h || h->n_layers != n_layers || h->n_experts != num_experts) {
         /* NB: a table of another shape is freed here, which is safe while one
@@ -117,7 +120,7 @@ void moe_expert_tracking_reset(int n_layers, int num_experts) {
     } else {
         for (size_t i = 0; i < n; i++) atomic_store_explicit(&h->hits[i], 0u, memory_order_relaxed);
     }
-    pthread_mutex_unlock(&g_track_mu);
+    (void)xtc_amutex_unlock(track_mu());
 }
 
 void moe_expert_tracking_print(int n_layers, int num_experts) {
@@ -168,10 +171,10 @@ void moe_expert_tracking_print(int n_layers, int num_experts) {
 }
 
 void moe_expert_tracking_free(void) {
-    pthread_mutex_lock(&g_track_mu);
+    (void)xtc_amutex_lock(track_mu(), -1);
     free(expert_hits());
     atomic_store_explicit(&g_track, (uintptr_t)0, memory_order_release);
-    pthread_mutex_unlock(&g_track_mu);
+    (void)xtc_amutex_unlock(track_mu());
 }
 
 /* 2026-10-21: fused two-dispatch expert path (moe_experts.c). Builds one job

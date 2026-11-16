@@ -11,9 +11,11 @@
  * rounds; every thread's tokens must equal the same decode run alone.
  *
  *   - the generic dense path on DAVROS_TEST_MODEL (models/smollm2.gguf when
- *     unset; also run in CI with models/smollm2-q8_0.gguf), skipped when the
+ *     unset; CI's golden-output job also runs it on models/smollm2-q8_0.gguf,
+ *     the model that reaches the Q8_0 activation kernels), skipped when the
  *     file is absent; it covers transformer_forward, the chunked
- *     transformer_forward_multi_ex prefill and top-p sampling;
+ *     transformer_forward_multi_ex prefill on both threads and top-p
+ *     sampling;
  *   - Qwen3-MoE on an in-memory GGUF built like test_gguf_loader_qwen3moe.c's
  *     Q4_K-experts fixture: qwen3moe attention, the router and the fused
  *     expert FFN (moe_experts.c); then with F32 down experts, which the
@@ -194,7 +196,11 @@ static void test_dense_model(void) {
         memset(&a[t], 0, sizeof(a[t]));
         a[t].cfg = &M.config; a[t].w = &M.weights; a[t].mc = &M.moe_config;
         a[t].state = &st[t]; a[t].tp = tp[t]; a[t].prompt = toks[t]; a[t].n_prompt = n;
-        a[t].prefill_batched = t;   /* one thread prefills batched, the other token by token */
+        /* Both threads prefill batched: a buffer only the multi-token
+         * kernels use (Q8_0 tokens, AMX packing) is shared only if both
+         * threads reach it (review 2026-11-15: with one thread batched, two
+         * planted statics there passed). */
+        a[t].prefill_batched = 1;
     }
     TEST_ASSERT(ok, "dense: two RunStates on one model");
     if (ok) check_concurrent(a, "dense: concurrent decode equals decode alone");
