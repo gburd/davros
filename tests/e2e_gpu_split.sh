@@ -13,10 +13,11 @@
 #     budget is one host context (512 positions, kv_strategy's floor), so
 #     two slots get 256 positions each (the [CPU] line, /v1/config
 #     context_length), and four (128 each, under the 256 floor) are refused;
-#   - the layer pipeline (--parallel 8: the CPU part of one group beside the
-#     GPU part of the other): 8 concurrent greedy requests give the same
-#     replies as with --placement single (the parts one after the other), and
-#     both device threads (cpu0, gpu0) report busy time;
+#   - the layer pipeline (--parallel 8 --placement layers: the CPU part of
+#     one group beside the GPU part of the other): 8 concurrent greedy
+#     requests give the same replies as with --placement single (the parts
+#     one after the other), and both device threads (cpu0, gpu0) report busy
+#     time;
 #   - --placement data (the whole model on the CPU and on the GPU, each
 #     serving its own requests): the startup probe is logged, 8 concurrent
 #     greedy replies are the CPU server's or the all-GPU server's for that
@@ -167,7 +168,10 @@ PY
 start_server --device vulkan --gpu-layers "$GL" --parallel 8 --placement single || exit 1
 serial=$(ask8)
 stop_server
-start_server --device vulkan --gpu-layers "$GL" --parallel 8 || exit 1
+# --placement layers: auto runs the pipeline only from the request count
+# its startup probe gives (up to 8 on floki's RTX), so these 8 short
+# requests might never fill group 1.
+start_server --device vulkan --gpu-layers "$GL" --parallel 8 --placement layers || exit 1
 piped=$(ask8)
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics8.txt"
 stop_server
