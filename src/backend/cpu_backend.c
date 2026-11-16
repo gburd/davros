@@ -5,6 +5,7 @@
 #include "backend/cpu_backend.h"
 
 #include "core/run_state.h"
+#include "kv_cache/kv_strategy.h"
 #include "memory/aligned_alloc.h"
 #include "speculative/spec_scratch.h"
 #include "transformer/forward.h"
@@ -123,8 +124,9 @@ static DvPart *cpu_part_create(DvDevice *d, const Config *cfg, const Transformer
         if (!p->logits) goto oom;
         p->bytes += n * sizeof(float);
     }
-    p->bytes += (size_t)spec->n_slots * (size_t)p->cfg.n_layers * (size_t)config_kv_dim(cfg) *
-                (size_t)spec->max_seq * 2 * sizeof(float);
+    /* The slots' KV at --kv-type, as run_state_alloc stores it. */
+    p->bytes += (size_t)spec->n_slots * (size_t)spec->max_seq *
+                (size_t)kv_strategy_bytes_per_token(&p->cfg, NULL);
     return p;
 oom:
     set_err(err, err_cap, "out of memory for the CPU part's KV cache or scratch");

@@ -5,6 +5,20 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-15.
 
+### 2026-11-16 — A CPU+GPU split sized only the GPU part's KV
+- With `--gpu-layers N` (wip/backend, before merge), `device_setup` shrank the context until the
+  GPU part's KV fit device memory, then gave the CPU part (the other layers) the same context with
+  no RAM check, and `start_parallel` set the batch core's KV budget to 0 for parts. Every CPU slot
+  holds its whole KV (lazily committed), so SmolLM2-1.7B with 16 requests at ctx 8192 and
+  `--gpu-layers 4` would commit 40 GiB of host KV under load: the OOM killer, not an error.
+  Found by review.
+- Fix: `fit_cpu_context` bounds slots x context x (CPU layers' bytes per position) by
+  `kv_strategy_budget_tokens` on a Config with the CPU part's layer count (the budget the all-CPU
+  path uses), prints `[CPU] context per request N tokens`, and refuses below 256 positions.
+  `cpu_part_memory` counts `--kv-type`.
+- Prevention: when a resource is split between devices, check each device's share against its
+  own budget; a bound on one side says nothing about the other.
+
 ### 2026-11-15 — Forward-pass scratch in statics; a static's size capped top-p sampling
 - The forward pass and the sampler kept scratch in file-scope and function-scope statics
   (activation quantization in q8_0_act.c and matmul_q4k.c, the MoE FFN and fused-expert

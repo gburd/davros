@@ -7,7 +7,11 @@
 #     F16 model, whose CPU path has no 8-bit activation rounding);
 #   - /v1/config features.device says vulkan with gpu_layers N;
 #   - /metrics reports GPU busy time;
-#   - --gpu-layers 0 serves on the CPU (features.device.kind cpu).
+#   - --gpu-layers 0 serves on the CPU (features.device.kind cpu);
+#   - the CPU part's KV obeys --kv-ram-fraction: with a tiny fraction the
+#     budget is one host context (512 positions, kv_strategy's floor), so
+#     two slots get 256 positions each (the [CPU] line, /v1/config
+#     context_length), and four (128 each, under the 256 floor) are refused.
 # Skips (exit 0) when ./davros has no Vulkan module or device.
 # Usage: tests/e2e_gpu_split.sh <model.gguf> [gpu-layers, default 12]
 set -u
@@ -96,6 +100,30 @@ case "$(ask)" in
     *) fail "--gpu-layers 0 reply" ;;
 esac
 stop_server
+
+TINY=(--device vulkan --gpu-layers "$GL" --kv-ram-fraction 0.0001)
+start_server "${TINY[@]}" --parallel 2 || exit 1
+ctx=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["model"]["context_length"])')
+case "$(ask)" in
+    *Paris*) paris=1 ;;
+    *) paris=0 ;;
+esac
+stop_server
+if [ "$ctx" = 256 ] && [ "$paris" = 1 ] &&
+   grep -q '^\[CPU\] context per request 256 tokens' "$TMP/server.log"; then
+    pass "CPU part's KV within --kv-ram-fraction: $(grep '^\[CPU\]' "$TMP/server.log")"
+else
+    fail "CPU part's KV budget: context_length $ctx, Paris $paris, $(grep -E '^\[(CPU|GPU)\]' "$TMP/server.log")"
+fi
+timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check "${TINY[@]}" \
+    --parallel 4 > "$TMP/refused.log" 2>&1
+rc=$?
+if [ "$rc" = 1 ] && grep -q 'CPU layers for 4 requests does not fit' "$TMP/refused.log"; then
+    pass "a CPU part whose KV cannot fit is refused"
+else
+    fail "CPU part over budget: rc=$rc $(tail -3 "$TMP/refused.log")"
+fi
 
 echo ""
 echo "=== $n_pass passed, $n_fail failed ==="

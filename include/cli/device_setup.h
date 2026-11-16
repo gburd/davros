@@ -23,8 +23,10 @@ typedef struct {
 /* Opens the device and creates the parts on ctx (part_ops, part_dev, parts,
  * n_parts and the gpu_* fields). Shortens the context (cfg->seq_len,
  * ctx->server_config.max_tokens_limit) until the accelerator's KV fits in
- * its memory; max_seq is the context the host allocated. Returns 0, or -1
- * with the reason printed. On -1 nothing is left open. */
+ * its memory and the CPU part's KV fits the host's KV budget
+ * (--kv-ram-fraction, kv_strategy_budget_tokens); max_seq is the context
+ * the host allocated. Returns 0, or -1 with the reason printed. On -1
+ * nothing is left open. */
 int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                  ThreadPool *tp, int max_seq, const DeviceSetupOptions *o);
 

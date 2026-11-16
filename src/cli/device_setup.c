@@ -5,6 +5,7 @@
 #include "cli/device_setup.h"
 
 #include "backend/cpu_backend.h"
+#include "kv_cache/kv_strategy.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,28 @@ static int fit_context(size_t dev, size_t weights, int layers, int kv_dim, int s
     size_t room = dev * 85 / 100 > weights ? dev * 85 / 100 - weights : 0;
     while (ctx_len > 256 && (size_t)slots * (size_t)ctx_len * per_pos > room) ctx_len /= 2;
     return ctx_len;
+}
+
+/* The context per slot that keeps the CPU part's KV (layers [0, cpu_layers)
+ * at --kv-type) within the budget start_parallel gives the all-CPU batch
+ * core: --kv-ram-fraction of free RAM (of free disk with --kv-offload), and
+ * at least one host context (host_ctx). Unlike the all-CPU slots, a part's
+ * slots hold their whole KV from the start, so slots x context must fit.
+ * Returns ctx_len when it fits or free RAM is unknown, the largest context
+ * that fits otherwise, and 0 when not even min(256, ctx_len) positions per
+ * slot fit. *bytes gets the budget. */
+static int fit_cpu_context(const Config *cfg, const MoEConfig *mc, int cpu_layers, int slots,
+                           int ctx_len, int host_ctx, double *bytes) {
+    Config c = *cfg;
+    c.n_layers = cpu_layers;
+    long long free_ram = tn_get_free_ram();
+    long long budget = kv_strategy_budget_tokens(&c, mc, free_ram);
+    if (budget < host_ctx) budget = host_ctx;
+    *bytes = (double)budget * (double)kv_strategy_bytes_per_token(&c, mc);
+    if (free_ram <= 0 || (long long)slots * ctx_len <= budget) return ctx_len;
+    long long fit = budget / slots;
+    int floor = ctx_len < 256 ? ctx_len : 256;
+    return fit < floor ? 0 : (int)fit;
 }
 
 void device_teardown(ApiContext *ctx) {
@@ -135,8 +158,9 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         return -1;
     }
 
-    /* Step 2: the accelerator part (the last gl layers) sizes the context;
-     * the CPU part gets the same positions per slot. */
+    /* Step 2: one context per slot for both parts: the accelerator part's
+     * KV (the last gl layers) must fit device memory, and the CPU part's
+     * (the first n_layers - gl) the host's KV budget. */
     int ctx_len = max_seq;
     {
         size_t dev = ops->device_memory(gd);
@@ -145,6 +169,24 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         if (ctx_len < max_seq)
             printf("[GPU] context per request %d tokens (device memory %.1f GB for %d request%s)\n",
                    ctx_len, (double)dev / 1e9, o->slots, o->slots == 1 ? "" : "s");
+    }
+    if (cd) {
+        double budget = 0;
+        int fit = fit_cpu_context(cfg, mc, n_layers - gl, o->slots, ctx_len, max_seq, &budget);
+        if (fit == 0) {
+            fprintf(stderr, "Error: --device %s: the KV cache of the %d CPU layers for %d request%s "
+                    "does not fit in its budget, %.2f GB (--kv-ram-fraction); use a smaller "
+                    "--parallel, a larger --gpu-layers or --kv-ram-fraction\n",
+                    o->device, n_layers - gl, o->slots, o->slots == 1 ? "" : "s", budget / 1e9);
+            cpu->close(cd);
+            ops->close(gd);
+            return -1;
+        }
+        if (fit < ctx_len) {
+            ctx_len = fit;
+            printf("[CPU] context per request %d tokens (KV budget %.2f GB for %d request%s)\n",
+                   ctx_len, budget / 1e9, o->slots, o->slots == 1 ? "" : "s");
+        }
     }
     if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
     if (ctx->server_config.max_tokens_limit > ctx_len) ctx->server_config.max_tokens_limit = ctx_len;
@@ -176,9 +218,10 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
             printf("[GPU] %s: model on the device (%.2f GB)\n", ctx->gpu_name,
                    (double)ops->part_memory(ctx->gpu_part) / 1e9);
         else
-            printf("[GPU] %s: layers %d-%d on the device (%.2f GB), layers 0-%d on the CPU\n",
-                   ctx->gpu_name, n_layers - gl, n_layers - 1,
-                   (double)ops->part_memory(ctx->gpu_part) / 1e9, n_layers - gl - 1);
+            printf("[GPU] %s: layers %d-%d on the device (%.2f GB), layers 0-%d on the CPU "
+                   "(%.2f GB)\n", ctx->gpu_name, n_layers - gl, n_layers - 1,
+                   (double)ops->part_memory(ctx->gpu_part) / 1e9, n_layers - gl - 1,
+                   (double)cpu->part_memory(ctx->parts[0]) / 1e9);
     }
     return 0;
 }
