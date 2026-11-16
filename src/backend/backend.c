@@ -3,12 +3,16 @@
  * backend/backend.h.
  *
  * A module is davros-<name>.so in the executable's directory, in a
- * $DAVROS_BACKEND_PATH directory, or in build/ under the executable's
- * directory (./davros in a source tree, whose module is build/), searched
- * in that order. Nothing is looked up relative to the working directory: a
- * davros started in someone else's directory must not load their code. It is opened RTLD_NOW | RTLD_LOCAL, its
- * entry symbol gets the host table, and the ops it returns are checked for
- * this binary's ABI. Results are cached per name for the process.
+ * $DAVROS_BACKEND_PATH directory (absolute paths only; relative entries are
+ * skipped), or in build/ under the executable's directory when that is a
+ * source tree (./davros beside Makefile and src/, whose module is in
+ * build/), searched in that order. Nothing is looked up relative to the
+ * working directory: a davros started in someone else's directory must not
+ * load their code. A candidate is opened RTLD_NOW | RTLD_LOCAL, its entry
+ * symbol gets the host table, and the ops it returns are checked for this
+ * binary's ABI; one that does not load or is refused is closed and the
+ * search goes on, so a broken module beside the binary does not hide a good
+ * one later in the path. Results are cached per name for the process.
  */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
@@ -89,53 +93,12 @@ static int exe_dir(char *dir, size_t cap) {
     return 0;
 }
 
-/* Tries dir/file: 0 with the handle, 1 when there is no such file, -1 when
- * it exists but would not load (reason in err). */
-static int try_open(const char *dir, const char *file, void **handle, char *err, size_t cap) {
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s/%s", dir, file) >= (int)sizeof(path)) return 1;
-    if (access(path, F_OK) != 0) return 1;
-    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!h) {
-        const char *why = dlerror();
-        if (err && cap) snprintf(err, cap, "%s: %s", path, why ? why : "dlopen failed");
-        return -1;
-    }
-    *handle = h;
-    return 0;
-}
-
-/* Finds and opens davros-<name>.so. Returns the handle, or NULL with err set. */
-static void *open_module(const char *name, char *err, size_t cap) {
-    char file[64], dir[PATH_MAX];
-    snprintf(file, sizeof(file), "davros-%s.so", name);
-    char exe[PATH_MAX];
-    void *h = NULL;
-    int r = 1, have_exe = exe_dir(exe, sizeof(exe)) == 0;
-    if (have_exe) r = try_open(exe, file, &h, err, cap);
-    const char *env = getenv("DAVROS_BACKEND_PATH");
-    while (r == 1 && env && *env) {
-        const char *end = strchr(env, ':');
-        size_t len = end ? (size_t)(end - env) : strlen(env);
-        if (len > 0 && len < sizeof(dir)) {
-            memcpy(dir, env, len);
-            dir[len] = '\0';
-            r = try_open(dir, file, &h, err, cap);
-        }
-        env = end ? end + 1 : NULL;
-    }
-    if (r == 1 && have_exe && snprintf(dir, sizeof(dir), "%s/build", exe) < (int)sizeof(dir))
-        r = try_open(dir, file, &h, err, cap);
-    if (r == 1 && err && cap)
-        snprintf(err, cap, "%s not found next to the binary or in $DAVROS_BACKEND_PATH", file);
-    return r == 0 ? h : NULL;
-}
-
-/* The checks every module's ops pass before the engine sees them. */
-static const DvBackendOps *check_module(void *h, const char *name, char *err, size_t cap) {
+/* The checks every module's ops pass before the engine sees them. NULL
+ * with the reason in err. */
+static const DvBackendOps *check_module(void *h, const char *path, char *err, size_t cap) {
     void *sym = dlsym(h, DV_BACKEND_ENTRY_SYMBOL);
     if (!sym) {
-        if (err && cap) snprintf(err, cap, "davros-%s.so has no %s", name, DV_BACKEND_ENTRY_SYMBOL);
+        snprintf(err, cap, "%s has no %s", path, DV_BACKEND_ENTRY_SYMBOL);
         return NULL;
     }
     DvBackendEntryFn entry;
@@ -143,18 +106,91 @@ static const DvBackendOps *check_module(void *h, const char *name, char *err, si
     char why[256] = "";
     const DvBackendOps *ops = entry(&g_host, DV_BACKEND_ABI, why, sizeof(why));
     if (!ops) {
-        if (err && cap)
-            snprintf(err, cap, "davros-%s.so refused this davros: %s", name,
-                     why[0] ? why : "built for another backend ABI; rebuild the module");
+        snprintf(err, cap, "%s refused this davros: %s", path,
+                 why[0] ? why : "built for another backend ABI; rebuild the module");
         return NULL;
     }
     if (ops->abi != DV_BACKEND_ABI || ops->size != sizeof(DvBackendOps)) {
-        if (err && cap)
-            snprintf(err, cap, "davros-%s.so is built for backend ABI %u (size %u); this davros needs "
-                     "ABI %d (size %u): rebuild the module", name, ops->abi, ops->size,
-                     DV_BACKEND_ABI, (unsigned)sizeof(DvBackendOps));
+        snprintf(err, cap, "%s is built for backend ABI %u (size %u); this davros needs ABI %d "
+                 "(size %u): rebuild the module", path, ops->abi, ops->size, DV_BACKEND_ABI,
+                 (unsigned)sizeof(DvBackendOps));
         return NULL;
     }
+    return ops;
+}
+
+/* The search's state: the module file name, and the first reason a
+ * candidate was rejected (reported if no later one loads). */
+typedef struct {
+    const char *file;
+    char       *err;
+    size_t      cap;
+    int         rejected;
+} Search;
+
+/* Tries dir/file. Returns its ops, or NULL: no such file, or it would not
+ * load or was refused (the first such reason kept in the search's err). */
+static const DvBackendOps *try_dir(Search *se, const char *dir) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/%s", dir, se->file) >= (int)sizeof(path)) return NULL;
+    if (access(path, F_OK) != 0) return NULL;
+    char why[PATH_MAX + 512] = "";
+    const DvBackendOps *ops = NULL;
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char *e = dlerror();
+        /* glibc's message starts with the module's path; a missing
+         * dependency is named after it. */
+        int named = e && strncmp(e, path, strlen(path)) == 0;
+        const char *dep = named ? e + strlen(path) : e;
+        snprintf(why, sizeof(why), "%s%s%s%s", named ? "" : path, named ? "" : ": ",
+                 e ? e : "dlopen failed",
+                 dep && strstr(dep, "libvulkan")
+                     ? " (install the Vulkan loader, e.g. libvulkan1 or vulkan-loader, and a driver)"
+                     : "");
+    } else if (!(ops = check_module(h, path, why, sizeof(why)))) {
+        dlclose(h);   /* a refused module is closed; a loaded one stays for the process */
+    }
+    if (!ops && !se->rejected) {
+        se->rejected = 1;
+        if (se->err && se->cap) snprintf(se->err, se->cap, "%s", why);
+    }
+    return ops;
+}
+
+/* Whether dir is a davros source tree (where ./davros keeps its module in
+ * build/), not an install directory such as ~/.local/bin. */
+static int is_source_tree(const char *dir) {
+    char p[PATH_MAX];
+    if (snprintf(p, sizeof(p), "%s/Makefile", dir) >= (int)sizeof(p) || access(p, F_OK) != 0) return 0;
+    return snprintf(p, sizeof(p), "%s/src/backend/backend.c", dir) < (int)sizeof(p) && access(p, F_OK) == 0;
+}
+
+/* Finds davros-<name>.so and loads it. Returns its ops, or NULL with err set. */
+static const DvBackendOps *load_module(const char *name, char *err, size_t cap) {
+    char file[64], dir[PATH_MAX], exe[PATH_MAX];
+    snprintf(file, sizeof(file), "davros-%s.so", name);
+    Search se = { file, err, cap, 0 };
+    const DvBackendOps *ops = NULL;
+    int have_exe = exe_dir(exe, sizeof(exe)) == 0;
+    if (have_exe) ops = try_dir(&se, exe);
+    const char *env = getenv("DAVROS_BACKEND_PATH");
+    while (!ops && env && *env) {
+        const char *end = strchr(env, ':');
+        size_t len = end ? (size_t)(end - env) : strlen(env);
+        if (len > 0 && len < sizeof(dir) && env[0] == '/') {
+            memcpy(dir, env, len);
+            dir[len] = '\0';
+            ops = try_dir(&se, dir);
+        }
+        env = end ? end + 1 : NULL;
+    }
+    if (!ops && have_exe && is_source_tree(exe) &&
+        snprintf(dir, sizeof(dir), "%s/build", exe) < (int)sizeof(dir))
+        ops = try_dir(&se, dir);
+    if (!ops && !se.rejected && err && cap)
+        snprintf(err, cap, "%s not found next to the binary or in $DAVROS_BACKEND_PATH "
+                 "(absolute directories)", file);
     return ops;
 }
 
@@ -171,11 +207,7 @@ const DvBackendOps *dv_backend_load(const char *name, char *err, size_t err_cap)
             pthread_mutex_unlock(&g_lock);
             return ops;
         }
-    const DvBackendOps *ops = NULL;
-    void *h = open_module(name, err, err_cap);
-    if (h) ops = check_module(h, name, err, err_cap);
-    /* A refused module is closed; a loaded one stays for the process. */
-    if (h && !ops) dlclose(h);
+    const DvBackendOps *ops = load_module(name, err, err_cap);
     if (ops && g_n_cached < MAX_CACHED) {
         snprintf(g_cache[g_n_cached].name, sizeof(g_cache[0].name), "%s", name);
         g_cache[g_n_cached].ops = ops;

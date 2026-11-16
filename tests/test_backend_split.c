@@ -287,7 +287,13 @@ int main(void) {
     char idot_saved[8] = "";
     if (idot_set) snprintf(idot_saved, sizeof(idot_saved), "%s", idot_env);
     setenv("DAVROS_VK_IDOT", "0", 1);
-    setenv("DAVROS_BACKEND_PATH", "build", 0);   /* the module beside ./davros (tests run from the root) */
+    /* The module beside ./davros: build/ under the root the tests run from
+     * (DAVROS_BACKEND_PATH takes absolute directories only). */
+    char build_dir[4096];
+    if (getcwd(build_dir, sizeof(build_dir) - 8)) {
+        strcat(build_dir, "/build");
+        setenv("DAVROS_BACKEND_PATH", build_dir, 0);
+    }
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";
     FILE *f = fopen(path, "rb");

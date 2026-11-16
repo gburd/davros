@@ -9,7 +9,8 @@
  * davros-fake{abi,size,id}.so, next to this binary; CMake puts them in
  * test-modules/ and sets DAVROS_BACKEND_PATH) are refused with a message
  * naming what differs, and one built with this tree (davros-fakeok.so)
- * loads. With a model (DAVROS_TEST_MODEL or
+ * loads. The search skips relative DAVROS_BACKEND_PATH entries and goes on
+ * past a module that does not load or refuses the host. With a model (DAVROS_TEST_MODEL or
  * models/smollm2-q8_0.gguf), a CPU part holding every layer gives the bits
  * of transformer_forward_multi_ex for the same rows, across two steps that
  * mix two slots.
@@ -26,6 +27,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static void test_loader(void) {
     char err[512] = "";
@@ -67,6 +70,97 @@ static void test_loader(void) {
     TEST_ASSERT(ok != NULL && strcmp(ok->name, "fake") == 0,
                 "a module built with this tree loads");
     if (!ok) printf("  same build: %s\n", err);
+}
+
+/* Copies src to dst (or writes `bytes` there when src is NULL). Returns 0. */
+static int put_file(const char *dst, const char *src, const char *bytes) {
+    FILE *out = fopen(dst, "wb");
+    if (!out) return -1;
+    int rc = 0;
+    if (!src) {
+        rc = fputs(bytes, out) < 0;
+    } else {
+        FILE *in = fopen(src, "rb");
+        char buf[8192];
+        size_t n;
+        if (!in) rc = -1;
+        while (in && (n = fread(buf, 1, sizeof(buf), in)) > 0)
+            if (fwrite(buf, 1, n, out) != n) rc = -1;
+        if (in) fclose(in);
+    }
+    return fclose(out) != 0 || rc ? -1 : 0;
+}
+
+/* The search order's rules, with copies of the fake modules under a
+ * temporary root holding rel/, a/, b/ and c/:
+ *   - a relative DAVROS_BACKEND_PATH entry is skipped, even when the
+ *     working directory holds the module there;
+ *   - a module that would not load (a/: not a shared object) or refuses
+ *     the host (b/: another TransformerWeights) does not stop the search:
+ *     the next directory's good module (c/) loads;
+ *   - with no good module, the error is the first candidate's reason.
+ * mods is the directory holding davros-fake*.so. */
+static void test_search(const char *mods) {
+    char root[] = "/tmp/davros_backend_XXXXXX", cwd[4096], p[4096], q[4096];
+    if (!mkdtemp(root) || !getcwd(cwd, sizeof(cwd))) { TEST_ASSERT(0, "temp dir"); return; }
+    static const char *const sub[4] = { "rel", "a", "b", "c" };
+    for (int i = 0; i < 4; i++) {
+        snprintf(p, sizeof(p), "%s/%s", root, sub[i]);
+        mkdir(p, 0700);
+    }
+    struct { const char *dir, *name, *from; } files[] = {
+        { "rel", "fakerel",   "fakeok" },
+        { "a",   "fakechain", NULL },       /* not a shared object */
+        { "b",   "fakechain", "fakesize" }, /* refuses this host */
+        { "c",   "fakechain", "fakeok" },
+        { "a",   "fakebad",   NULL },
+        { "b",   "fakebad",   "fakesize" },
+    };
+    int nf = (int)(sizeof(files) / sizeof(files[0])), ok = 1;
+    for (int i = 0; i < nf; i++) {
+        snprintf(p, sizeof(p), "%s/%s/davros-%s.so", root, files[i].dir, files[i].name);
+        snprintf(q, sizeof(q), "%s/davros-%s.so", mods, files[i].from ? files[i].from : "");
+        ok &= put_file(p, files[i].from ? q : NULL, "not a module\n") == 0;
+    }
+    TEST_ASSERT(ok, "copies of the fake modules");
+    const char *saved = getenv("DAVROS_BACKEND_PATH");
+    char saved_copy[4096] = "";
+    if (saved) snprintf(saved_copy, sizeof(saved_copy), "%s", saved);
+    char err[1024] = "";
+
+    TEST_ASSERT(chdir(root) == 0, "into the temp root");
+    setenv("DAVROS_BACKEND_PATH", "rel", 1);
+    TEST_ASSERT(dv_backend_load("fakerel", err, sizeof(err)) == NULL && strstr(err, "not found"),
+                "a relative DAVROS_BACKEND_PATH entry is skipped");
+    TEST_ASSERT(chdir(cwd) == 0, "back to the working directory");
+
+    snprintf(p, sizeof(p), "%s/a:%s/b:%s/c", root, root, root);
+    setenv("DAVROS_BACKEND_PATH", p, 1);
+    err[0] = '\0';
+    const DvBackendOps *ops = dv_backend_load("fakechain", err, sizeof(err));
+    TEST_ASSERT(ops && strcmp(ops->name, "fake") == 0,
+                "a broken and a refused module earlier in the path do not stop the search");
+    if (!ops) printf("  chain: %s\n", err);
+
+    snprintf(p, sizeof(p), "%s/a:%s/b", root, root);
+    setenv("DAVROS_BACKEND_PATH", p, 1);
+    err[0] = '\0';
+    snprintf(q, sizeof(q), "%s/a/davros-fakebad.so", root);
+    TEST_ASSERT(dv_backend_load("fakebad", err, sizeof(err)) == NULL && strstr(err, q),
+                "nothing loads: the first candidate's reason is reported");
+    printf("  none loads: %s\n", err);
+
+    if (saved) setenv("DAVROS_BACKEND_PATH", saved_copy, 1);
+    else unsetenv("DAVROS_BACKEND_PATH");
+    for (int i = 0; i < nf; i++) {
+        snprintf(p, sizeof(p), "%s/%s/davros-%s.so", root, files[i].dir, files[i].name);
+        unlink(p);
+    }
+    for (int i = 0; i < 4; i++) {
+        snprintf(p, sizeof(p), "%s/%s", root, sub[i]);
+        rmdir(p);
+    }
+    rmdir(root);
 }
 
 /* The whole model as one CPU part vs transformer_forward_multi_ex. */
@@ -145,9 +239,19 @@ static void test_cpu_whole_model(void) {
     threadpool_destroy(tp);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argc;
     tn_simd_init();
     test_loader();
+    /* The fake modules: in $DAVROS_BACKEND_PATH (CMake), else beside this
+     * binary (make). */
+    char mods[4096];
+    const char *env = getenv("DAVROS_BACKEND_PATH");
+    const char *slash = strrchr(argv[0], '/');
+    if (env && *env) snprintf(mods, sizeof(mods), "%s", env);
+    else if (slash) snprintf(mods, sizeof(mods), "%.*s", (int)(slash - argv[0]), argv[0]);
+    else snprintf(mods, sizeof(mods), ".");
+    test_search(mods);
     test_cpu_whole_model();
     TEST_SUMMARY();
 }

@@ -20,7 +20,7 @@
  * GPU and NPU backends are dlopen modules, `davros-<name>.so` (decision
  * 2026-11-15): the main binary links no vendor runtime and runs on a host
  * that has none. dv_backend_load() finds a module next to the executable or
- * in $DAVROS_BACKEND_PATH, and calls its one exported symbol,
+ * in $DAVROS_BACKEND_PATH (absolute directories), and calls its one exported symbol,
  * DV_BACKEND_ENTRY_SYMBOL, with the host's DvHost table; the module gets
  * everything it needs from the host through that table and links nothing of
  * davros. The CPU backend is part of the binary and has the same interface.
@@ -198,10 +198,11 @@ static inline int dv_host_refused(const DvHost *host, uint32_t abi, const DvBuil
     return 0;
 }
 
-/* The backend called name: "cpu" (built in) or a module davros-<name>.so.
- * NULL with a reason in err ("davros-vulkan.so not found next to the
- * binary or in $DAVROS_BACKEND_PATH", or the loader's message). A module
- * stays loaded for the life of the process. */
+/* The backend called name: "cpu" (built in) or a module davros-<name>.so,
+ * the first candidate that loads and accepts this host (backend.c has the
+ * search order). NULL with a reason in err ("davros-vulkan.so not found
+ * next to the binary or in $DAVROS_BACKEND_PATH", or why the first
+ * candidate failed). A module stays loaded for the life of the process. */
 const DvBackendOps *dv_backend_load(const char *name, char *err, size_t err_cap);
 
 /* The built-in CPU backend. */
