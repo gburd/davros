@@ -9,7 +9,9 @@
 #     out-of-range values get 400 naming the field;
 #   - logit_bias -100 on the greedy first token changes it (logprobs stay
 #     raw); min_tokens makes a reply the model ends early run longer;
-#     stop_token_ids ends a reply before that token with finish_reason stop;
+#     stop_token_ids ends a reply before that token with finish_reason stop
+#     (its text left out, as vLLM's default include_stop_str_in_output
+#     false; vLLM's docstring says otherwise, its detokenizer does this);
 #     ids outside the vocabulary get 400;
 #   - n=3 with a seed: 3 different choices, the same 3 on a repeat and on a
 #     sequential server, streamed chunks interleaved by index; n outside

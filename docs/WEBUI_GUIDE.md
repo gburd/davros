@@ -182,7 +182,9 @@ the field rather than being ignored: `tools`/`functions`,
 output, before `logit_bias`, penalties and temperature (vLLM's default, `raw_logprobs`).
 `logit_bias` (`{"<token id>": bias}`, bias clamped to -100..100, at most 300 entries) is added
 to the logits before penalties and sampling; `stop_token_ids` (at most 128) end the reply like
-the end-of-sequence token, without emitting it; `min_tokens` holds back end-of-sequence tokens,
+the end-of-sequence token: the stop token's text is not in the reply (vLLM's default,
+`include_stop_str_in_output` false), and it is not counted in `completion_tokens` and has no
+`logprobs` entry (vLLM counts it and gives it one); `min_tokens` holds back end-of-sequence tokens,
 `stop_token_ids` and `stop` strings until that many tokens are generated. Token ids outside
 the vocabulary get `400`. `n` (1..`--max-n`, default 8) returns that many choices, each sampled
 with seed `seed + index` (the `X-Davros-Seed` header gives the base seed); with `--parallel` they
