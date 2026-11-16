@@ -43,6 +43,10 @@ int    vk_has_coopmat(const VkCtx *c);
  * driver reports 4x8-bit signed dots as accelerated (DAVROS_VK_IDOT=1: also
  * where they are not; =0: off). */
 int    vk_has_idot(const VkCtx *c);
+/* The subgroup sizes a pipeline can require with vk_pipe_new_sg
+ * (VK_EXT_subgroup_size_control with full compute subgroups); 0, 0 where
+ * the device cannot (2026-11-15). */
+void   vk_subgroup_range(const VkCtx *c, uint32_t *min, uint32_t *max);
 size_t vk_device_local_bytes(const VkCtx *c);
 
 /* Lists devices on stderr-style lines into buf: "i: name (type)". */
@@ -69,6 +73,12 @@ int vk_download(VkCtx *c, const VkBuf *src, size_t src_off, void *dst, size_t by
  * 8; by convention id 0 is the workgroup width). */
 VkPipe *vk_pipe_new(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint32_t push_bytes,
                     const uint32_t *spec, uint32_t n_spec);
+/* vk_pipe_new whose invocations run in full subgroups of exactly subgroup
+ * lanes (0: whatever the driver picks, as vk_pipe_new). NULL when subgroup
+ * is outside vk_subgroup_range. NB: without a required size a driver may
+ * run partial subgroups narrower than gl_SubgroupSize (ANV does). */
+VkPipe *vk_pipe_new_sg(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint32_t push_bytes,
+                       const uint32_t *spec, uint32_t n_spec, uint32_t subgroup);
 void    vk_pipe_free(VkCtx *c, VkPipe *p);
 
 /* Command recording on the context's one command buffer. begin -> dispatch /

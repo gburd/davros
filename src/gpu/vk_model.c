@@ -41,6 +41,14 @@ static int MV_ROWS_CM = 4, CM_SMALL_ROWS = 64;
  * to 16 rows (2.4x at 16 rows on the Iris Xe, 1.5x at 8 on the RTX) and
  * loses from 32 (2026-11-12). */
 static int MV_ROWS_Q8 = 16;
+/* matvec_q8 pipelines, one per input-row pass width NC = 1, 2, 4, 8, 16
+ * (a step of n rows takes the smallest NC >= n), with WR weight rows per
+ * subgroup. WR by an RTX 3070 Ti sweep (2026-11-15, SmolLM2-1.7B shapes);
+ * DAVROS_VK_MVQ_WR="a,b,c,d,e" overrides, for tuning. */
+#define MVQ_N 5
+static const uint32_t MVQ_WR[MVQ_N] = { 2, 1, 1, 4, 4 };
+#define MVQ_LOCAL 128
+#define MVQ_KC 32    /* KC in matvec_q8.comp: the same for every NC (batch invariance) */
 
 enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2 };
 
@@ -68,7 +76,9 @@ struct VkModel {
     VkBuf *hidden_host;                   /* host-visible copy of x [rows][dim] (other parts) */
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
     VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_attn_reduce, *p_silu, *p_add;
-    VkPipe *p_matvec_q8, *p_quant;        /* NULL without integer dot products */
+    VkPipe *p_matvec_q8[MVQ_N], *p_quant; /* NULL without integer dot products */
+    uint32_t mvq_wr[MVQ_N];               /* weight rows per subgroup of each */
+    uint32_t mvq_sg;                      /* their (required) subgroup size */
     VkBuf *xq;                            /* 8-bit activations [rows][n] int8, then [rows][n/32] f32 scales */
     const VkBuf *xq_of;                   /* the buffer xq holds, quantized in this step; NULL: none */
     VkBuf *attn_part;                     /* split-K partials [max_rows][nq][ATTN_MAX_SPLIT][hd + 2] */
@@ -216,8 +226,9 @@ void vk_model_free(VkModel *m) {
                     m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->hidden_host,
                     m->meta, m->xq };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_matvec_q8, m->p_quant };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
+    for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
     free(m);
 }
 
@@ -265,12 +276,35 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     m->p_matvec = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, 48, mv, 2);
     m->p_matmul = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, 48, NULL, 0);
     if (getenv("DAVROS_VK_MV_Q8_ROWS")) MV_ROWS_Q8 = atoi(getenv("DAVROS_VK_MV_Q8_ROWS"));
-    if (vk_has_idot(vk) && MV_ROWS_Q8 > 0) {
-        m->p_matvec_q8 = vk_pipe_new(vk, VKS_MATVEC_Q8, VKS_MATVEC_Q8_LEN, 48, mv, 2);
+    if (MV_ROWS_Q8 > 16) MV_ROWS_Q8 = 16;   /* the widest matvec_q8 pass */
+    /* matvec_q8 splits k by lane, so it needs full subgroups of a known
+     * size: the smallest the device can require (DAVROS_VK_MVQ_SG
+     * overrides). Intel's Iris Xe offers 8 to 32; at 32 lanes the 16-row
+     * pass spills registers (1.26 s per step for SmolLM2-1.7B against 56 ms
+     * at 8, 2026-11-15). NVIDIA has only 32. Without subgroup size control
+     * Q8_0 takes the f32-activation kernels. */
+    uint32_t sg_lo, sg_hi;
+    vk_subgroup_range(vk, &sg_lo, &sg_hi);
+    m->mvq_sg = sg_lo;
+    if (getenv("DAVROS_VK_MVQ_SG")) m->mvq_sg = (uint32_t)atoi(getenv("DAVROS_VK_MVQ_SG"));
+    if (vk_has_idot(vk) && MV_ROWS_Q8 > 0 && m->mvq_sg > 0 && MVQ_LOCAL % m->mvq_sg == 0) {
+        const char *ew = getenv("DAVROS_VK_MVQ_WR");
+        for (int i = 0; i < MVQ_N; i++) {
+            m->mvq_wr[i] = MVQ_WR[i];
+            if (ew && *ew) {
+                int v = atoi(ew);
+                if (v >= 1 && v <= 8) m->mvq_wr[i] = (uint32_t)v;
+                ew = strchr(ew, ',');
+                ew = ew ? ew + 1 : "";
+            }
+            const uint32_t spec[4] = { MVQ_LOCAL, m->mvq_wr[i], 1u << i, MVQ_KC };
+            m->p_matvec_q8[i] = vk_pipe_new_sg(vk, VKS_MATVEC_Q8, VKS_MATVEC_Q8_LEN, 48, spec, 4, m->mvq_sg);
+            vk_pipe_set_name(m->p_matvec_q8[i], "matvec_q8");
+            if (!m->p_matvec_q8[i]) FAIL("could not create the integer-dot pipelines");
+        }
         m->p_quant = vk_pipe_new(vk, VKS_QUANT_Q8, VKS_QUANT_Q8_LEN, (uint32_t)sizeof(PQuant), local, 1);
-        vk_pipe_set_name(m->p_matvec_q8, "matvec_q8");
         vk_pipe_set_name(m->p_quant, "quant_q8");
-        if (!m->p_matvec_q8 || !m->p_quant) FAIL("could not create the integer-dot pipelines");
+        if (!m->p_quant) FAIL("could not create the integer-dot pipelines");
     }
     if (vk_has_coopmat(vk)) {
         /* matmul_cm.comp shapes: {LOCAL, WM, WN, TM, TN}. Large: 64 x 128
@@ -360,7 +394,7 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     m->k = scratch(m, R * kvd * 4); m->v = scratch(m, R * kvd * 4); m->att = scratch(m, R * dim * 4);
     m->attn_part = scratch(m, R * (size_t)m->nq * ATTN_MAX_SPLIT * (size_t)(m->hd + 2) * 4);
     m->hb = scratch(m, R * hid * 4); m->hb2 = scratch(m, R * hid * 4);
-    if (m->p_matvec_q8) {
+    if (m->p_quant) {
         size_t wide = (size_t)(hid > dim ? hid : dim), rq = R < (size_t)MV_ROWS_Q8 ? R : (size_t)MV_ROWS_Q8;
         m->xq = scratch(m, rq * wide + rq * (wide / 32) * 4);
         if (!m->xq) FAIL("out of device memory (KV cache or scratch)");
@@ -400,7 +434,8 @@ int vk_model_attention(const VkModel *m) { return m ? m->attn_kind : VK_ATTN_HEA
 
 void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_matvec_q8, m->p_quant };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant,
+                     m->p_matvec_q8[0], m->p_matvec_q8[1], m->p_matvec_q8[2], m->p_matvec_q8[3], m->p_matvec_q8[4] };
     vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
 }
 
@@ -423,8 +458,11 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
     PMatmul p = { vk_buf_addr(w), vk_buf_addr(x), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
                   (uint32_t)rows, (uint32_t)wt, (uint32_t)acc, 0 };
     if (wt == WT_Q8_0 && m->xq_of == x) {
+        int i = 0;
+        while ((1 << i) < rows) i++;
+        uint32_t per_wg = m->mvq_wr[i] * (MVQ_LOCAL / m->mvq_sg);
         p.x = vk_buf_addr(m->xq);
-        vk_dispatch(m->vk, m->p_matvec_q8, &p, (d + m->rpw - 1) / m->rpw, 1, 1);
+        vk_dispatch(m->vk, m->p_matvec_q8[i], &p, ((uint32_t)d + per_wg - 1) / per_wg, 1, 1);
     } else if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16))
         vk_dispatch(m->vk, m->p_matvec, &p, (d + m->rpw - 1) / m->rpw, 1, 1);
     else if (m->p_matmul_cm && rows <= CM_SMALL_ROWS)

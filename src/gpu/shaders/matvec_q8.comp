@@ -5,18 +5,40 @@
 // activation block's scales. The CPU's integer path does the same sum
 // (tn_dot_q8_0_q8_0), and so does llama.cpp's mul_mat_vecq.
 //
-// Workgroup shape and reduction as matvec.comp: RPW weight rows per
-// workgroup, TPR = LOCAL / RPW threads per row each taking whole blocks,
-// partials summed through shared memory; input rows NC at a time.
+// Shape (2026-11-15). A subgroup owns WR adjacent weight rows (a row
+// group) and splits k between its lanes: lane L takes blocks L, L + SS,
+// L + 2 SS, ... (SS = subgroup size). Each lane keeps WR x NC partial sums
+// (NC input rows per pass), so a weight block is loaded once for NC input
+// rows, and an activation block once for WR weight rows. The workgroup
+// stages KC blocks of each of its NC activation rows in shared memory
+// before its subgroups use them: read from global memory, the activations
+// cost 2.5x the weight stream at 16 rows on an RTX 3070 Ti, because every
+// subgroup re-read them for its own row group.
+//
+// The lanes' partials meet in a butterfly reduce-scatter (subgroup
+// shuffles): at stage s, lanes L and L ^ s swap halves of their values and
+// add, until each lane holds WR * NC / SS finished sums (or, with fewer
+// values than lanes, one sum shared by several lanes). Every output gets
+// the same additions in the same tree for every (WR, NC): a row's result
+// does not depend on how many rows share the step, as long as KC and the
+// subgroup size are the same in every pipeline. The partials are `precise`
+// so the fused multiply-adds do not depend on the pipeline's code
+// generation either.
+//
 // Weights as vk_model.c uploads Q8_0: [d][n] int8 quants, then [d][n / 32]
 // f16 scales. Activations at p.x: [rows][n] int8, then [rows][n / 32] f32.
+// Dispatch: ceil(d / WR / (LOCAL / SS)) workgroups (more are harmless).
 //
 // OpSDot is declared through GL_EXT_spirv_intrinsics because the glslc of
 // Ubuntu 24.04 (shaderc 2023.8) has no GL_EXT_integer_dot_product.
 #extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
-layout(constant_id = 1) const uint RPW = 8;
+layout(constant_id = 1) const uint WR = 2;    // weight rows per subgroup
+layout(constant_id = 2) const uint NC = 1;    // input rows per pass
+layout(constant_id = 3) const uint KC = 32;   // activation blocks staged per chunk
+const uint CNT = WR * NC;                     // partial sums per lane
 
 // OpSDot (4450) with PackedVectorFormat4x8Bit; capabilities DotProduct
 // (6019) and DotProductInput4x8BitPacked (6018).
@@ -29,8 +51,10 @@ layout(push_constant, scalar) uniform P {
     uint accumulate;          // 1: out += result (residual add fused)
 } p;
 
-#define NC 8
-shared float part[NC][LOCAL];
+// Staged activations: quants [row][half][block] (16 bytes each, so lanes
+// reading consecutive blocks hit consecutive addresses), scales [row][block].
+shared uvec4 xs[NC * 2 * KC];
+shared float xss[NC * KC];
 
 int dot32(uvec4 a0, uvec4 a1, uvec4 b0, uvec4 b1) {
     return sdot4x8(int(a0.x), int(b0.x), 0) + sdot4x8(int(a0.y), int(b0.y), 0) +
@@ -39,43 +63,97 @@ int dot32(uvec4 a0, uvec4 a1, uvec4 b0, uvec4 b1) {
            sdot4x8(int(a1.z), int(b1.z), 0) + sdot4x8(int(a1.w), int(b1.w), 0);
 }
 
+// Copies blocks kb0 .. kb0 + kn - 1 of input rows r0 .. r0 + nr - 1 into
+// xs / xss (zeros past them). The whole workgroup calls it.
+void stage(uint r0, uint nr, uint kb0, uint kn, uint nb) {
+    uint64_t xsc = p.x + uint64_t(p.rows) * p.n;
+    for (uint e = gl_LocalInvocationID.x; e < NC * KC * 2u; e += LOCAL) {
+        uint r = e / (KC * 2u), bb = (e / 2u) % KC, hf = e % 2u;
+        uvec4 q = uvec4(0);
+        if (r < nr && bb < kn) q = U4Buf(p.x + uint64_t(r0 + r) * p.n + uint64_t(kb0 + bb) * 32u + hf * 16u).v[0];
+        xs[(r * 2u + hf) * KC + bb] = q;
+    }
+    for (uint e = gl_LocalInvocationID.x; e < NC * KC; e += LOCAL) {
+        uint r = e / KC, bb = e % KC;
+        xss[e] = r < nr && bb < kn ? F32Buf(xsc + (uint64_t(r0 + r) * nb + kb0 + bb) * 4u).v[0] : 0.0;
+    }
+}
+
 void main() {
-    uint lid = gl_LocalInvocationID.x;
-    uint TPR = LOCAL / RPW;
-    uint rl = lid / TPR, t = lid % TPR;          // row within the workgroup, thread within the row
-    uint j = gl_WorkGroupID.x * RPW + rl;
-    bool live = j < p.d;
-    uint jj = live ? j : p.d - 1;
+    uint lane = gl_SubgroupInvocationID, SS = gl_SubgroupSize;
     uint nb = p.n / 32u;
-    uint64_t wscale = p.w + uint64_t(p.d) * p.n;
-    uint64_t xscale = p.x + uint64_t(p.rows) * p.n;
+    uint ngroups = (p.d + WR - 1) / WR;
+    uint64_t wsc = p.w + uint64_t(p.d) * p.n;
     F32Buf O = F32Buf(p.out_);
-    for (uint r0 = 0; r0 < p.rows; r0 += NC) {
-        uint nr = min(NC, p.rows - r0);
-        float acc[NC];
-        [[unroll]] for (uint r = 0; r < NC; r++) acc[r] = 0.0;
-        for (uint b = t; b < nb; b += TPR) {
-            U4Buf W = U4Buf(p.w + uint64_t(jj) * p.n + uint64_t(b) * 32u);
-            uvec4 w0 = W.v[0], w1 = W.v[1];
-            float sw = float(F16Buf(wscale + (uint64_t(jj) * nb + b) * 2u).v[0]);
-            [[unroll]] for (uint r = 0; r < NC; r++) {
-                if (r < nr) {
-                    uint row = r0 + r;
-                    U4Buf X = U4Buf(p.x + uint64_t(row) * p.n + uint64_t(b) * 32u);
-                    float sx = F32Buf(xscale + (uint64_t(row) * nb + b) * 4u).v[0];
-                    acc[r] += float(dot32(w0, w1, X.v[0], X.v[1])) * (sw * sx);
+    // Row groups: workgroup-uniform loop bounds (barriers inside), so a
+    // subgroup past the last group still takes part, on clamped rows.
+    for (uint g0 = gl_WorkGroupID.x * gl_NumSubgroups; g0 < ngroups; g0 += gl_NumWorkGroups.x * gl_NumSubgroups) {
+        uint j0 = (g0 + gl_SubgroupID) * WR;
+        for (uint r0 = 0; r0 < p.rows; r0 += NC) {
+            uint nr = min(NC, p.rows - r0);
+            precise float v[CNT];
+            [[unroll]] for (uint o = 0; o < CNT; o++) v[o] = 0.0;
+            // Partial sums over this lane's blocks, chunk by chunk.
+            for (uint kb0 = 0; kb0 < nb; kb0 += KC) {
+                uint kn = min(KC, nb - kb0);
+                barrier();
+                stage(r0, nr, kb0, kn, nb);
+                barrier();
+                for (uint bb = lane; bb < kn; bb += SS) {
+                    uint b = kb0 + bb;
+                    uvec4 w0[WR], w1[WR];
+                    float sw[WR];
+                    [[unroll]] for (uint i = 0; i < WR; i++) {
+                        uint jj = min(j0 + i, p.d - 1);
+                        U4Buf W = U4Buf(p.w + uint64_t(jj) * p.n + uint64_t(b) * 32u);
+                        w0[i] = W.v[0]; w1[i] = W.v[1];
+                        sw[i] = float(F16Buf(wsc + (uint64_t(jj) * nb + b) * 2u).v[0]);
+                    }
+                    [[unroll]] for (uint r = 0; r < NC; r++) {
+                        if (r < nr) {
+                            uvec4 x0 = xs[(r * 2u) * KC + bb], x1 = xs[(r * 2u + 1u) * KC + bb];
+                            float sx = xss[r * KC + bb];
+                            [[unroll]] for (uint i = 0; i < WR; i++)
+                                v[i * NC + r] = fma(float(dot32(w0[i], w1[i], x0, x1)), sw[i] * sx, v[i * NC + r]);
+                        }
+                    }
+                }
+            }
+            // Butterfly reduce-scatter across the subgroup. base: index of
+            // this lane's first finished sum.
+            uint base = 0;
+            [[unroll]] for (uint st = 0; st < 8; st++) {
+                uint s = 1u << st;
+                if (s < SS) {
+                    uint hh = CNT >> (st + 1);   // values kept after this stage
+                    if (hh >= 1) {
+                        bool up = (lane & s) != 0;
+                        [[unroll]] for (uint i = 0; i < CNT / 2; i++) {
+                            if (i < hh) {
+                                float send = up ? v[i] : v[i + hh];
+                                float keep = up ? v[i + hh] : v[i];
+                                v[i] = keep + subgroupShuffleXor(send, s);
+                            }
+                        }
+                        if (up) base += hh;
+                    } else {
+                        v[0] += subgroupShuffleXor(v[0], s);
+                    }
+                }
+            }
+            // Lanes 0 .. CNT - 1 hold every sum once.
+            uint fin = max(CNT / SS, 1u);
+            if (lane < CNT) {
+                [[unroll]] for (uint k = 0; k < CNT; k++) {
+                    if (k < fin) {
+                        uint o = base + k, j = j0 + o / NC, r = o % NC;
+                        if (r < nr && j < p.d) {
+                            uint oi = (r0 + r) * p.d + j;
+                            O.v[oi] = p.accumulate != 0 ? O.v[oi] + v[k] : v[k];
+                        }
+                    }
                 }
             }
         }
-        [[unroll]] for (uint r = 0; r < NC; r++) part[r][lid] = acc[r];
-        barrier();
-        if (t < nr && live) {                    // thread t of the row finishes input row t
-            float s = 0.0;
-            uint t0 = rl * TPR;
-            for (uint i = 0; i < TPR; i++) s += part[t][t0 + i];
-            uint o = (r0 + t) * p.d + j;
-            O.v[o] = p.accumulate != 0 ? O.v[o] + s : s;
-        }
-        barrier();
     }
 }

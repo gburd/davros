@@ -53,6 +53,9 @@ struct VkCtx {
     uint32_t         subgroup;
     int              coopmat;       /* 16x16x16 f16 x f16 -> f32 subgroup matrices, subgroups of 32 */
     int              idot;          /* 4x8-bit packed integer dot products (matvec_q8.comp) */
+    /* VK_EXT_subgroup_size_control with full compute subgroups: the range
+     * a pipeline can require (vk_pipe_new_sg); 0, 0 without. */
+    uint32_t         sg_min, sg_max;
     size_t           local_bytes;
     VkBuf           *staging;       /* reused for uploads/downloads */
     /* DAVROS_VK_PROFILE=1: a timestamp before and after every dispatch. */
@@ -191,7 +194,12 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         set_err(err, err_cap, "device supports Vulkan < 1.2", VK_ERROR_INCOMPATIBLE_DRIVER);
         vkDestroyInstance(c->inst, NULL); free(c); return NULL;
     }
-    VkPhysicalDeviceSubgroupProperties sg = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, NULL, 0, 0, 0, 0 };
+    int has_sgc_ext = has_device_ext(c->phys, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+    VkPhysicalDeviceSubgroupSizeControlPropertiesEXT sgc;
+    memset(&sgc, 0, sizeof(sgc));
+    sgc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT;
+    VkPhysicalDeviceSubgroupProperties sg = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+                                              has_sgc_ext ? &sgc : NULL, 0, 0, 0, 0 };
     VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg, { 0 } };
     vkGetPhysicalDeviceProperties2(c->phys, &p2);
     c->subgroup = sg.subgroupSize ? sg.subgroupSize : 32;
@@ -232,6 +240,10 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     fid.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
     int has_idot_ext = has_device_ext(c->phys, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
     if (has_idot_ext) { fid.pNext = f12.pNext; f12.pNext = &fid; }
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT fsg;
+    memset(&fsg, 0, sizeof(fsg));
+    fsg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
+    if (has_sgc_ext) { fsg.pNext = f12.pNext; f12.pNext = &fsg; }
     VkPhysicalDeviceFeatures2 f2;
     memset(&f2, 0, sizeof(f2));
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -273,6 +285,15 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         c->idot = ie && ie[0] == '0' ? 0 : ie && ie[0] == '1' ? 1
                 : pid.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE;
     }
+    /* Subgroup size control (2026-11-15): without it a driver may run a
+     * compute pipeline in subgroups narrower than gl_SubgroupSize says (ANV
+     * on an Iris Xe: 16 live lanes of a reported 32), which breaks kernels
+     * that split work by lane (matvec_q8.comp). */
+    if (has_sgc_ext && fsg.subgroupSizeControl && fsg.computeFullSubgroups &&
+        (sgc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) && sgc.minSubgroupSize > 0) {
+        c->sg_min = sgc.minSubgroupSize;
+        c->sg_max = sgc.maxSubgroupSize;
+    }
     if (!f12.bufferDeviceAddress) {
         set_err(err, err_cap, "device lacks bufferDeviceAddress", VK_ERROR_FEATURE_NOT_PRESENT);
         vkDestroyInstance(c->inst, NULL); free(c); return NULL;
@@ -297,6 +318,12 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     eid.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
     eid.shaderIntegerDotProduct = VK_TRUE;
     if (c->idot) { eid.pNext = e12.pNext; e12.pNext = &eid; }
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT esg;
+    memset(&esg, 0, sizeof(esg));
+    esg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
+    esg.subgroupSizeControl = VK_TRUE;
+    esg.computeFullSubgroups = VK_TRUE;
+    if (c->sg_min) { esg.pNext = e12.pNext; e12.pNext = &esg; }
     VkPhysicalDeviceVulkan11Features e11;
     memset(&e11, 0, sizeof(e11));
     e11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -324,8 +351,9 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
                          (fp.externalFenceFeatures & VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT) &&
                          !(nf && nf[0] == '1');
     }
-    const char *exts[3];
+    const char *exts[4];
     uint32_t n_ext = 0;
+    if (c->sg_min) exts[n_ext++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
     if (c->coopmat) exts[n_ext++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
     if (c->idot) exts[n_ext++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
     if (c->fence_fd_ok) exts[n_ext++] = VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
@@ -387,6 +415,10 @@ int vk_is_cpu_device(const VkCtx *c) { return c && c->props.deviceType == VK_PHY
 uint32_t vk_subgroup_size(const VkCtx *c) { return c ? c->subgroup : 0; }
 int vk_has_coopmat(const VkCtx *c) { return c && c->coopmat; }
 int vk_has_idot(const VkCtx *c) { return c && c->idot; }
+void vk_subgroup_range(const VkCtx *c, uint32_t *min, uint32_t *max) {
+    *min = c ? c->sg_min : 0;
+    *max = c ? c->sg_max : 0;
+}
 size_t vk_device_local_bytes(const VkCtx *c) { return c ? c->local_bytes : 0; }
 
 VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible) {
@@ -631,6 +663,12 @@ int vk_download(VkCtx *c, const VkBuf *src, size_t src_off, void *dst, size_t by
 
 VkPipe *vk_pipe_new(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint32_t push_bytes,
                     const uint32_t *spec, uint32_t n_spec) {
+    return vk_pipe_new_sg(c, spirv, spirv_bytes, push_bytes, spec, n_spec, 0);
+}
+
+VkPipe *vk_pipe_new_sg(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint32_t push_bytes,
+                       const uint32_t *spec, uint32_t n_spec, uint32_t subgroup) {
+    if (subgroup && (subgroup < c->sg_min || subgroup > c->sg_max)) return NULL;
     VkPipe *p = (VkPipe *)calloc(1, sizeof(*p));
     if (!p) return NULL;
     p->push_bytes = push_bytes;
@@ -648,7 +686,10 @@ VkPipe *vk_pipe_new(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint32_
         me[i].size = sizeof(uint32_t);
     }
     VkSpecializationInfo si = { n_spec, me, n_spec * sizeof(uint32_t), spec };
-    VkPipelineShaderStageCreateInfo st = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rs = {
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, NULL, subgroup };
+    VkPipelineShaderStageCreateInfo st = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, subgroup ? &rs : NULL,
+                                           subgroup ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT : 0,
                                            VK_SHADER_STAGE_COMPUTE_BIT, p->mod, "main", n_spec ? &si : NULL };
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0, st,
                                         p->layout, VK_NULL_HANDLE, 0 };
