@@ -51,12 +51,16 @@ typedef struct {
     int        stage;                      /* next part to begin, p0 .. p1 (p1: at the boundary) */
     int        in_flight;                  /* part stage - 1 began and returned a fence */
     /* Data mode: the startup probe's step seconds at 1 and probe_rows rows,
-     * and measured / predicted step time (an average) that scales them. */
-    double     t1, tn, scale;
+     * and measured / predicted step time (an average) that scales them.
+     * The scales are doubles kept as bit patterns (scale_get/scale_set):
+     * the route's own device thread writes them in stage_collect, and the
+     * other route's thread and the engine read them in pick_route. */
+    double     t1, tn;
+    atomic_llong scale;
     /* Measured / predicted step time while the other route is busy and
      * while it is idle (averages; 0 until seen): their ratio is the drag
      * the other route puts on this one. */
-    double     scale_shared, scale_alone;
+    atomic_llong scale_shared, scale_alone;
     int        probe_rows;
     atomic_llong started;                  /* jobs started here */
     float     *x;                          /* [max_rows][dim]: the hidden states between parts */
@@ -268,20 +272,36 @@ static void take_inbox(BatchCore *bc) {
     bc->pend_tail = fifo;
 }
 
+/* A step-time scale (Group.scale*), read or written from any thread. */
+static double scale_get(const atomic_llong *a) {
+    long long bits = atomic_load_explicit(a, memory_order_relaxed);
+    double v;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+static void scale_set(atomic_llong *a, double v) {
+    long long bits;
+    memcpy(&bits, &v, sizeof(bits));
+    atomic_store_explicit(a, bits, memory_order_relaxed);
+}
+
 /* Data mode: predicted step seconds of group g at n rows, from the
  * startup probe (linear between 1 and probe_rows rows) and the measured
  * scale. */
 static double route_step(const Group *gr, int n) {
     if (n <= 0) return 0;
     double t = gr->probe_rows > 1 ? gr->t1 + (gr->tn - gr->t1) * (n - 1) / (gr->probe_rows - 1) : gr->t1;
-    return t * gr->scale;
+    return t * scale_get(&gr->scale);
 }
 
-static int g_route_trace = -1;   /* DAVROS_ROUTE_TRACE=1: each admission's choice on stderr */
+/* DAVROS_ROUTE_TRACE=1: each admission's choice on stderr. Read once, at
+ * batch_core_create. */
+static int g_route_trace;
 
 /* Data mode: route g's jobs and its decode tokens per second at them.
- * Reads only atomics and fixed fields, so the engine may ask too
- * (batch_core_next). */
+ * Reads only atomics and fields fixed at create, so the engine may ask
+ * too (batch_core_next). */
 static int route_jobs(const BatchCore *bc, int g, double *tps, int *free_slot) {
     const Group *gr = &bc->grp[g];
     int n = atomic_load(&gr->n_jobs);
@@ -296,7 +316,8 @@ static int route_jobs(const BatchCore *bc, int g, double *tps, int *free_slot) {
 static double route_drag(const BatchCore *bc, int g) {
     const Group *o = &bc->grp[1 - g];
     double probe = bc->opt.route_drag ? bc->opt.route_drag[g] : 1.0;
-    double d = o->scale_shared > 0 && o->scale_alone > 0 ? o->scale_shared / o->scale_alone : probe;
+    double shared = scale_get(&o->scale_shared), alone = scale_get(&o->scale_alone);
+    double d = shared > 0 && alone > 0 ? shared / alone : probe;
     return d > probe ? d : probe;
 }
 
@@ -317,13 +338,12 @@ static int pick_route(const BatchCore *bc) {
 /* pick_route for an admission, traced with DAVROS_ROUTE_TRACE=1. */
 static int pick_route_traced(const BatchCore *bc) {
     int best = pick_route(bc);
-    if (g_route_trace < 0) { const char *v = getenv("DAVROS_ROUTE_TRACE"); g_route_trace = v && v[0] == '1'; }
-    if (g_route_trace > 0) {
+    if (g_route_trace) {
         fprintf(stderr, "[route] ->%d:", best);
         for (int g = 0; g < bc->n_groups; g++) {
             const Group *gr = &bc->grp[g];
-            fprintf(stderr, " g%d jobs %d scale %.2f t1 %.1f ms", g, atomic_load(&gr->n_jobs), gr->scale,
-                    route_step(gr, 1) * 1e3);
+            fprintf(stderr, " g%d jobs %d scale %.2f t1 %.1f ms", g, atomic_load(&gr->n_jobs),
+                    scale_get(&gr->scale), route_step(gr, 1) * 1e3);
         }
         fprintf(stderr, "\n");
     }
@@ -509,13 +529,16 @@ static void stage_collect(BatchCore *bc, int gi) {
             /* measured / predicted, averaged over about 16 pure decode
              * steps (one row per job: the probe says nothing about prompt
              * chunks) */
-            double ratio = gr->last_secs / (route_step(gr, gr->rows) / gr->scale);
-            gr->scale += (ratio - gr->scale) / 16;
+            double scale = scale_get(&gr->scale);
+            double ratio = gr->last_secs / (route_step(gr, gr->rows) / scale);
+            scale_set(&gr->scale, scale + (ratio - scale) / 16);
             /* Split by whether the other route ran during the step (2
-             * routes: its job count now is the one that counts). */
+             * routes: its job count now is the one that counts). Only
+             * this thread writes them, so read, average, store is safe. */
             int shared = atomic_load(&bc->grp[1 - gi].n_jobs) > 0;
-            double *sc = shared ? &gr->scale_shared : &gr->scale_alone;
-            *sc = *sc > 0 ? *sc + (ratio - *sc) / 16 : ratio;
+            atomic_llong *sc = shared ? &gr->scale_shared : &gr->scale_alone;
+            double old = scale_get(sc);
+            scale_set(sc, old > 0 ? old + (ratio - old) / 16 : ratio);
         }
         return;
     }
@@ -842,7 +865,7 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     if (gr->p1 - gr->p0 > 1)
         gr->x = (float *)malloc((size_t)rows * (size_t)bc->cfg->dim * sizeof(float));
     gr->stage = gr->p1;
-    gr->scale = 1.0;
+    scale_set(&gr->scale, 1.0);
     return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->part_slot &&
            gr->row_want && gr->order && gr->count && (gr->p1 - gr->p0 <= 1 || gr->x);
 }
@@ -861,6 +884,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         return NULL;
     BatchCore *bc = (BatchCore *)calloc(1, sizeof(*bc));
     if (!bc) return NULL;
+    const char *trace = getenv("DAVROS_ROUTE_TRACE");
+    g_route_trace = trace && trace[0] == '1';
     bc->cfg = cfg; bc->w = w; bc->mc = mc; bc->tok = tok; bc->tp = tp; bc->pstore = pstore;
     bc->opt = *opt;
     bc->routes = opt->routes > 1 ? opt->routes : 1;

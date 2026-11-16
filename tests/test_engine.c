@@ -18,7 +18,8 @@
  *   - rows by speed (data mode): two whole-model CPU parts as two routes on
  *     two device threads, one probed 3x slower: 8 concurrent greedy
  *     requests give the one-group text, both routes serve requests, and
- *     the faster route takes more of them;
+ *     the faster route takes more of them; again with the requests
+ *     arriving 40 ms apart, so admission runs while the routes decode;
  *   - batch_core_reset (an engine restart) with one group's stage in
  *     flight on a fenced part: a request after it is still served.
  *
@@ -465,6 +466,7 @@ static int g_phase_rc;
 static char g_pipe_text[3][N_PIPE][4096];
 static int g_pipe_run;              /* 0: one group, 1: the pipeline, 2: data mode */
 static int g_pipe_n = N_PIPE;       /* requests pipeline_tests sends */
+static int g_pipe_gap_ms;           /* > 0: request i arrives i x this late */
 
 static void pipe_request(void *arg) {
     BatchReq *r = (BatchReq *)arg;
@@ -474,6 +476,7 @@ static void pipe_request(void *arg) {
     params(&r->t.job.gp, r->i, 0.0f);
     r->t.job.gp.max_tokens = PIPE_TOK;
     r->t.job.prompt = PROMPTS[r->i % N_REQ];
+    if (g_pipe_gap_ms) xtc_proc_sleep((int64_t)r->i * g_pipe_gap_ms * 1000000LL);
     admit(&r->t);
     while (!r->t.done) {
         void *msg = NULL;
@@ -713,10 +716,15 @@ static void pipeline_phase(PrefixCache *pc) {
         part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
     }
     TEST_ASSERT(part[0] && part[1], "the model twice, as two whole-model CPU parts");
-    if (part[0] && part[1]) {
+    /* Run 1 staggers the arrivals (one every 40 ms): admissions then run
+     * while the routes decode, so pick_route on one route's thread (and
+     * the engine's) reads the step-time scales the other route's thread
+     * updates (TSan: make test-tsan with test_engine). */
+    for (int stagger = 0; part[0] && part[1] && stagger < 2; stagger++) {
         static const int route_part[3] = { 0, 1, 2 }, route_slot[3] = { 0, N_PIPE, 2 * N_PIPE };
         static const double t1[2] = { 0.010, 0.030 }, tn[2] = { 0.020, 0.060 };
         g_pipe_run = 2;
+        g_pipe_gap_ms = stagger ? 40 : 0;
         prefix_cache_init(pc, M.state->max_seq_len);
         BatchCoreOptions o;
         memset(&o, 0, sizeof(o));
@@ -737,8 +745,12 @@ static void pipeline_phase(PrefixCache *pc) {
         TEST_ASSERT(SH.core != NULL, "batch core with two routes");
         if (SH.core) { g_phase_rc = 2; run_app(); }
         long long r0 = batch_core_started(SH.core, 0), r1 = batch_core_started(SH.core, 1);
-        printf("  data mode: route 0 served %lld requests, route 1 %lld\n", r0, r1);
-        TEST_ASSERT(r0 + r1 == N_PIPE && r0 > r1 && r1 > 0, "data mode: both routes serve, the faster one more");
+        printf("  data mode%s: route 0 served %lld requests, route 1 %lld\n", stagger ? " (staggered)" : "",
+               r0, r1);
+        if (!stagger)
+            TEST_ASSERT(r0 + r1 == N_PIPE && r0 > r1 && r1 > 0, "data mode: both routes serve, the faster one more");
+        else
+            TEST_ASSERT(r0 + r1 == N_PIPE, "data mode, staggered arrivals: every request is served");
         for (int d = 0; d < 2; d++) device_worker_stop_join(SH.device[d]);
         engine_shared_fini(&SH);
         batch_core_destroy(SH.core);
@@ -750,8 +762,10 @@ static void pipeline_phase(PrefixCache *pc) {
                        g_pipe_text[2][i]);
                 same_text = 0;
             }
-        TEST_ASSERT(same_text, "data mode: greedy text == one group's, every request");
+        TEST_ASSERT(same_text, stagger ? "data mode, staggered arrivals: greedy text == one group's"
+                                       : "data mode: greedy text == one group's, every request");
     }
+    g_pipe_gap_ms = 0;
     for (int i = 1; i >= 0; i--) {
         if (part[i]) cpu->part_free(part[i]);
         if (dev[i]) cpu->close(dev[i]);

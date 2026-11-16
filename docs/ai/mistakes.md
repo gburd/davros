@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — Data mode's step-time scales were plain doubles shared by three threads
+- wip/placement: a route's `scale`, `scale_shared` and `scale_alone` were written by that route's
+  device thread after each step and read by the other route's thread (admission) and the engine
+  (`batch_core_next`), with no lock and no atomics; a comment said the readers touch "only
+  atomics". `test_engine`'s data-mode case admitted every request before the first decode step,
+  so TSan never saw it (review F2).
+- Fix: the scales are `atomic_llong` bit patterns (`scale_get`/`scale_set`); one writer per
+  scale, so read-average-store stays correct. `DAVROS_ROUTE_TRACE` is read at create, not lazily
+  on two threads. `test_engine` runs data mode again with requests 40 ms apart; TSan reports the
+  race without the fix and none with it.
+- Prevention: a concurrency test makes the reader and the writer overlap; a comment that claims
+  "atomics only" names the fields, so a new plain field visibly breaks it.
+
 ### 2026-11-16 — An engine restart left the pipeline's GPU part held, and every later request hung
 - wip/placement: `batch_core_reset` (the restarted engine's `finish_recovery`) ended an in-flight
   stage and cleared `in_flight`, but left `holder[p]`, the group whose step the part was running.
