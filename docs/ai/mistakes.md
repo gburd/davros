@@ -5,6 +5,20 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — An engine restart left the pipeline's GPU part held, and every later request hung
+- wip/placement: `batch_core_reset` (the restarted engine's `finish_recovery`) ended an in-flight
+  stage and cleared `in_flight`, but left `holder[p]`, the group whose step the part was running.
+  With one group that heals (a group ignores its own hold); with the two-group pipeline, when
+  group 1's GPU stage was in flight, group 0 (where every lone request goes) found the part held
+  and `batch_core_next` said "nothing to do" forever: no device job, so no hang watchdog either.
+  Reproduced on floki's RTX (review F1): after the restart every request timed out.
+- Fix: the reset frees every part (`holder[p] = -1`). `test_engine` resets a two-group core with
+  group 1's stage in flight on a fenced CPU part and serves one more request (fails without the
+  fix); `e2e_engine_restart.sh` with `E2E_MODE=pipeline` (GPU host) restarts three times with
+  both groups busy (8 passed, 11 failed without the fix; 19 passed with it).
+- Prevention: a reset clears every field the per-step code sets, not only the ones the old
+  one-group code had; a restart test runs with the most concurrent shape the server has.
+
 ### 2026-11-16 — A MoE file refused after its first layer crashed in free()
 - `moe_weights_free()` frees expert pointers unless `has_expert_quant` is set, and every MoE
   loader set that flag only after its layer loop. A file refused after layer 0 (a missing

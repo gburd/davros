@@ -800,6 +800,9 @@ void batch_core_reset(BatchCore *bc) {
         atomic_store(&gr->n_jobs, 0);
         gr->n_order = gr->rows = 0;
     }
+    /* Every part is free again: a holder left from that stage would make
+     * the other group wait for the part forever. */
+    for (int p = 0; p < API_MAX_PARTS_CORE; p++) atomic_store(&bc->holder[p], -1);
 }
 
 /* ── Lifetime ─────────────────────────────────────────────────────────── */

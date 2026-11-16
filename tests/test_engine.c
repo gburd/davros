@@ -18,7 +18,9 @@
  *   - rows by speed (data mode): two whole-model CPU parts as two routes on
  *     two device threads, one probed 3x slower: 8 concurrent greedy
  *     requests give the one-group text, both routes serve requests, and
- *     the faster route takes more of them.
+ *     the faster route takes more of them;
+ *   - batch_core_reset (an engine restart) with one group's stage in
+ *     flight on a fenced part: a request after it is still served.
  *
  * The engine and the "request" procs run on one xtc_app loop; exclusive jobs
  * use a fake runner (pieces on a timer) so the queue tests need no model.
@@ -40,6 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* ── Harness: an app with the engine proc and one driver proc ───────────── */
 
@@ -544,6 +547,94 @@ static void run_app(void) {
     APP = NULL;
 }
 
+/* ── Reset with a stage in flight (the engine restart's batch_core_reset) ── */
+
+/* The CPU backend with a fence: begin runs the step, then returns the read
+ * end of a pipe that is already readable, as a GPU's sync_file once the
+ * step is done. The caller owns and closes it. */
+static DvBackendOps g_fenced_ops;
+
+static int fenced_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    if (dv_backend_cpu()->begin(p, s, fence_fd) != 0) return -1;
+    int fds[2];
+    if (pipe(fds) != 0) return 0;       /* no fence: the step is done anyway */
+    char one = 1;
+    if (write(fds[1], &one, 1) != 1) { close(fds[0]); close(fds[1]); return 0; }
+    close(fds[1]);
+    *fence_fd = fds[0];
+    return 0;
+}
+
+/* Runs every group's next device job in turn, as the engine's kick_device
+ * does, closing each fence at once. Stops when nothing has work, or right
+ * after group stop_g left a fenced stage in flight (returns 1 then). */
+static int drive(BatchCore *bc, int stop_g, int max_rounds) {
+    for (int round = 0; round < max_rounds; round++) {
+        int ran = 0;
+        for (int g = 0; g < batch_core_groups(bc); g++) {
+            int collect = 0, fd = -1, d = batch_core_next(bc, g, &collect);
+            if (d < 0) continue;
+            ran = 1;
+            if (batch_core_run(bc, g, d, 1, &fd)) {
+                close(fd);
+                if (g == stop_g) return 1;
+            }
+        }
+        if (!ran) return 0;
+    }
+    return 0;
+}
+
+static void core_job(BatchCoreJob *j, GenerationParams *gp, atomic_int *ab, int i) {
+    memset(j, 0, sizeof(*j));
+    params(gp, i, 0.0f);
+    atomic_store(ab, 0);
+    j->prompt = PROMPTS[i % N_REQ];
+    j->gp = gp;
+    j->abort = ab;
+}
+
+/* 2026-11-16 (review F1, reproduced on floki's RTX): an engine restart
+ * while group 1's GPU stage was in flight left that part's holder set to
+ * group 1 after batch_core_reset. The next request (group 0, alone) then
+ * waited for the part forever: batch_core_next said no work, nothing ran,
+ * and the server never answered again. Two parts as the pipeline has
+ * them (part 1 fenced, on device 1), two requests (one per group), a
+ * reset with group 1's stage on part 1 in flight, then one new request
+ * must finish. */
+static void reset_in_flight_test(DvPart *part[2], PrefixCache *pc) {
+    g_fenced_ops = *dv_backend_cpu();
+    g_fenced_ops.begin = fenced_begin;
+    const DvBackendOps *ops[2] = { dv_backend_cpu(), &g_fenced_ops };
+    static const int device[2] = { 0, 1 };
+    prefix_cache_init(pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = N_PIPE; o.max_batch_rows = N_PIPE * 8; o.ops = ops; o.part = part; o.n_parts = 2;
+    o.device = device; o.groups = 2;
+    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
+    TEST_ASSERT(bc != NULL, "reset: a pipeline core with a fenced last part");
+    if (!bc) { prefix_cache_free(pc); return; }
+    static BatchCoreJob job[3];
+    static GenerationParams gp[3];
+    static atomic_int ab[3];
+    for (int i = 0; i < 2; i++) {
+        core_job(&job[i], &gp[i], &ab[i], i);
+        batch_core_add(bc, &job[i]);
+    }
+    TEST_ASSERT(drive(bc, 1, 400), "reset: group 1's stage on the fenced part is in flight");
+    batch_core_reset(bc);   /* what finish_recovery does after a restart */
+    core_job(&job[2], &gp[2], &ab[2], 2);
+    batch_core_add(bc, &job[2]);
+    (void)drive(bc, -1, 400);
+    BatchCoreJob *done = batch_core_take_done(bc);
+    TEST_ASSERT(done == &job[2] && job[2].out_pieces > 0,
+                "reset: a request after the reset is served (no part left held)");
+    for (int i = 0; i < 3; i++) free(job[i].out);
+    batch_core_destroy(bc);
+    prefix_cache_free(pc);
+}
+
 /* The model as two CPU parts (layers [0, k) and [k, n)), each on its own
  * device thread; run 0 with one group, run 1 with the pipeline's two. */
 static void pipeline_phase(PrefixCache *pc) {
@@ -607,6 +698,7 @@ static void pipeline_phase(PrefixCache *pc) {
             same_text = 0;
         }
     TEST_ASSERT(same_text, "pipeline: greedy text == one group's, every request");
+    if (part[0] && part[1]) reset_in_flight_test(part, pc);
     for (int i = 1; i >= 0; i--) {
         if (part[i]) cpu->part_free(part[i]);
         if (dev[i]) cpu->close(dev[i]);

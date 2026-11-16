@@ -22,6 +22,16 @@
 # as -1), the point is never reached, and the script says so and exits 0.
 # The "queued request" check needs one generation slot (B must wait behind
 # A): do not pass --parallel N > 1 in E2E_SERVER_ARGS.
+# E2E_MODE=pipeline (a GPU host; implies E2E_TEST_FAULT=fence): the layer
+# pipeline instead (--parallel 4 --placement layers, E2E_SERVER_ARGS
+# default "--device vulkan --gpu-layers 12"). Three rounds: two long
+# requests run in the two groups, the engine faults with a GPU stage in
+# flight, then three requests one at a time and a pair must be answered
+# (2026-11-16: a restart left the GPU part held by the group whose stage
+# was in flight; when that was group 1, every later request hung). A
+# fault on group 0's stage does not show the bug, hence three rounds;
+# test_engine's reset case covers group 1 every time. Skips without a
+# Vulkan device.
 set -u
 MODEL="${1:?usage: e2e_engine_restart.sh <model.gguf>}"
 BIN="./davros"
@@ -31,16 +41,30 @@ n_pass=0; n_fail=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
 SERVER_PID=
+WATCHDOG=
 # KEEP_LOG=<path>: copy the server log there on exit (debugging).
-cleanup() { [ -n "${KEEP_LOG:-}" ] && cp "$TMP/server.log" "$KEEP_LOG"; [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
+cleanup() { [ -n "${KEEP_LOG:-}" ] && cp "$TMP/server.log" "$KEEP_LOG"; [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; [ -n "$WATCHDOG" ] && kill "$WATCHDOG" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 
+PIPE_ARGS=
+if [ "${E2E_MODE:-}" = pipeline ]; then
+    "$BIN" --list-devices > "$TMP/devices.txt" 2>&1 || { echo "  (skipped: $(tail -1 "$TMP/devices.txt"))"; exit 0; }
+    E2E_TEST_FAULT=fence
+    E2E_SERVER_ARGS=${E2E_SERVER_ARGS:---device vulkan --gpu-layers 12}
+    PIPE_ARGS="--parallel 4 --placement layers --ctx-size 512"
+fi
+
 # The fault guard is off by default under the sanitizers; force it on here.
-# shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
+# shellcheck disable=SC2086  # E2E_SERVER_ARGS and PIPE_ARGS are flag lists
 DAVROS_TEST_FAULT=${E2E_TEST_FAULT:-engine} DAVROS_FAULT_GUARD=1 \
     $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check \
-    --queue-size 4 ${E2E_SERVER_ARGS:-} > "$TMP/server.log" 2>&1 &
+    --queue-size 4 ${E2E_SERVER_ARGS:-} $PIPE_ARGS > "$TMP/server.log" 2>&1 &
 SERVER_PID=$!
+# A hung server dies after 15 minutes. Not through timeout(1): uutils'
+# timeout (floki) exits 143 when the server gets SIGTERM, though the server
+# itself exits 0, which the SIGTERM check below reads.
+(for _ in $(seq 1 900); do sleep 1; kill -0 "$SERVER_PID" 2>/dev/null || exit 0; done; kill -9 "$SERVER_PID") &
+WATCHDOG=$!
 for _ in $(seq 1 240); do
     curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
     sleep 0.5
@@ -59,11 +83,50 @@ if [ "${E2E_TEST_FAULT:-engine}" = fence ]; then
 fi
 
 chat() {  # chat <content> <max_tokens> <out-prefix> [extra json]
-    curl -s -D "$3.hdr" -o "$3.json" -w '%{http_code}' -X POST \
+    curl -s -m 120 -D "$3.hdr" -o "$3.json" -w '%{http_code}' -X POST \
         "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
         -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}],\"max_tokens\":$2,\"temperature\":0${4:-}}" \
         > "$3.code"
 }
+
+# The pipeline mode: two groups busy, a fault with a GPU stage in flight,
+# then requests one at a time (group 0 alone) and two at once (both).
+served() {  # served <out-prefix> <what>: the request got a 200 naming Paris
+    if [ "$(cat "$1.code")" = 200 ] && grep -q Paris "$1.json"; then pass "$2"
+    else fail "$2: code '$(cat "$1.code")'"; fi
+}
+if [ "${E2E_MODE:-}" = pipeline ]; then
+    for round in 1 2 3; do
+        chat 'Tell a long story about the sea.' 200 "$TMP/a$round" ',"ignore_eos":true' & A=$!
+        chat 'Tell a long story about a mountain.' 200 "$TMP/b$round" ',"ignore_eos":true' & B=$!
+        sleep 1.5
+        chat 'Say hi. @@davros-crash-engine@@' 64 "$TMP/c$round" & C=$!
+        wait $A $B $C
+        restarts=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_engine_restarts_total/{print $2}')
+        if [ "$restarts" = "$round" ]; then pass "round $round: the engine restarted with the pipeline busy"
+        else fail "round $round: restarts metric '$restarts'"; fi
+        for i in 1 2 3; do
+            curl -s -m 30 -o "$TMP/s$i.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+                -H "Content-Type: application/json" \
+                -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":16,"temperature":0}' \
+                > "$TMP/s$i.code"
+            served "$TMP/s$i" "round $round: request $i alone after the restart"
+        done
+        chat 'What is the capital of France?' 16 "$TMP/p1" & P1=$!
+        chat 'What is the capital of France?' 16 "$TMP/p2" & P2=$!
+        wait $P1 $P2
+        served "$TMP/p1" "round $round: two at once after the restart (first)"
+        served "$TMP/p2" "round $round: two at once after the restart (second)"
+    done
+    kill -TERM "$SERVER_PID"
+    for _ in $(seq 1 120); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+    wait "$SERVER_PID"; rc=$?; SERVER_PID=
+    if [ "$rc" = "0" ]; then pass "SIGTERM after the restarts: exit 0"; else fail "SIGTERM: exit code $rc"; fi
+    echo
+    echo "=== $n_pass passed, $n_fail failed ==="
+    [ "$n_fail" = 0 ]
+    exit
+fi
 
 # A: the marked request (runs, and the engine faults at the next completion).
 chat 'Tell a long story. @@davros-crash-engine@@' 200 "$TMP/a" ',"ignore_eos":true' &
