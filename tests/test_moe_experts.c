@@ -243,9 +243,11 @@ static void test_fused_matches_legacy(void) {
 
 /* ── several rows through the MoE FFN at once ──────────────────────────── */
 
-/* A one-layer MoE model of fused types: NEXP routed experts (Q4_K gate/up,
- * Q5_0 down, width EH), an optional Q4_K shared expert of width SH, a
- * random F32 router, softmax gating with renormalized top-TOPK weights. */
+/* A one-layer MoE model of fused types: NEXP routed experts (Q4_K gate/up
+ * and Q5_0 down, or all Q8_0, width EH), an optional Q4_K shared expert of
+ * width SH, a random F32 router, softmax gating with renormalized top-TOPK
+ * weights. Q8_0 experts with 4 or more rows run as GEMMs (the tile and AMX
+ * kernels) instead of the row dots. */
 typedef struct {
     Config cfg;
     MoEConfig mc;
@@ -255,7 +257,7 @@ typedef struct {
     int sh_type[3];
 } RowsModel;
 
-static void rows_model_build(RowsModel *m, int with_shared, unsigned long long *r) {
+static void rows_model_build(RowsModel *m, int with_shared, int q8, unsigned long long *r) {
     memset(m, 0, sizeof(*m));
     m->cfg.dim = DIM; m->cfg.hidden_dim = EH; m->cfg.n_layers = 1; m->cfg.n_heads = 4;
     m->cfg.n_kv_heads = 4; m->cfg.vocab_size = 8; m->cfg.seq_len = 8; m->cfg.rms_norm_eps = 1e-5f;
@@ -267,12 +269,22 @@ static void rows_model_build(RowsModel *m, int with_shared, unsigned long long *
     m->mc.expert_gating_func = MOE_GATING_SOFTMAX;
     m->mc.expert_weights_norm = 1;
     const int nb_dim = DIM / 256;
-    const size_t q4row = (size_t)nb_dim * 144, q5row = (size_t)(EH / 32) * 22;
-    m->g = (uint8_t *)malloc(q4row * EH * NEXP);
-    m->u = (uint8_t *)malloc(q4row * EH * NEXP);
-    m->dn = (uint8_t *)malloc(q5row * DIM * NEXP);
-    for (int i = 0; i < EH * NEXP * nb_dim; i++) { fill_q4k(m->g + (size_t)i * 144, r); fill_q4k(m->u + (size_t)i * 144, r); }
-    for (int i = 0; i < DIM * NEXP * (EH / 32); i++) fill_legacy(m->dn + (size_t)i * 22, GGUF_TYPE_Q5_0, r);
+    const size_t q4row = (size_t)nb_dim * 144;
+    const size_t gurow = q8 ? (size_t)(DIM / 32) * 34 : q4row;
+    const size_t dnrow = (size_t)(EH / 32) * (q8 ? 34 : 22);
+    m->g = (uint8_t *)malloc(gurow * EH * NEXP);
+    m->u = (uint8_t *)malloc(gurow * EH * NEXP);
+    m->dn = (uint8_t *)malloc(dnrow * DIM * NEXP);
+    if (q8) {
+        for (int i = 0; i < EH * NEXP * (DIM / 32); i++) {
+            fill_legacy(m->g + (size_t)i * 34, GGUF_TYPE_Q8_0, r);
+            fill_legacy(m->u + (size_t)i * 34, GGUF_TYPE_Q8_0, r);
+        }
+        for (int i = 0; i < DIM * NEXP * (EH / 32); i++) fill_legacy(m->dn + (size_t)i * 34, GGUF_TYPE_Q8_0, r);
+    } else {
+        for (int i = 0; i < EH * NEXP * nb_dim; i++) { fill_q4k(m->g + (size_t)i * 144, r); fill_q4k(m->u + (size_t)i * 144, r); }
+        for (int i = 0; i < DIM * NEXP * (EH / 32); i++) fill_legacy(m->dn + (size_t)i * 22, GGUF_TYPE_Q5_0, r);
+    }
     m->router = (float *)malloc(sizeof(float) * DIM * NEXP);
     for (int i = 0; i < DIM * NEXP; i++) m->router[i] = rng_float(r) * 0.2f - 0.1f;
     m->norm = (float *)malloc(sizeof(float) * DIM);
@@ -282,8 +294,8 @@ static void rows_model_build(RowsModel *m, int with_shared, unsigned long long *
     weights_alloc_pointers(w, &m->cfg);
     w->rms_ffn_weight[0] = m->norm;
     w->has_expert_quant = true;
-    w->expert_w13_quant_type = GGUF_TYPE_Q4_K;
-    w->expert_w2_quant_type = GGUF_TYPE_Q5_0;
+    w->expert_w13_quant_type = q8 ? GGUF_TYPE_Q8_0 : GGUF_TYPE_Q4_K;
+    w->expert_w2_quant_type = q8 ? GGUF_TYPE_Q8_0 : GGUF_TYPE_Q5_0;
     w->moe_gate_w = (tn_i8 **)calloc(1, sizeof(tn_i8 *));
     w->moe_w1 = (tn_i8 ***)calloc(1, sizeof(tn_i8 **));
     w->moe_w2 = (tn_i8 ***)calloc(1, sizeof(tn_i8 **));
@@ -293,9 +305,9 @@ static void rows_model_build(RowsModel *m, int with_shared, unsigned long long *
     w->moe_w2[0] = (tn_i8 **)calloc(NEXP, sizeof(tn_i8 *));
     w->moe_w3[0] = (tn_i8 **)calloc(NEXP, sizeof(tn_i8 *));
     for (int e = 0; e < NEXP; e++) {
-        w->moe_w1[0][e] = (tn_i8 *)(m->g + (size_t)e * q4row * EH);
-        w->moe_w3[0][e] = (tn_i8 *)(m->u + (size_t)e * q4row * EH);
-        w->moe_w2[0][e] = (tn_i8 *)(m->dn + (size_t)e * q5row * DIM);
+        w->moe_w1[0][e] = (tn_i8 *)(m->g + (size_t)e * gurow * EH);
+        w->moe_w3[0][e] = (tn_i8 *)(m->u + (size_t)e * gurow * EH);
+        w->moe_w2[0][e] = (tn_i8 *)(m->dn + (size_t)e * dnrow * DIM);
     }
     if (!with_shared) return;
     m->mc.n_shared_experts = 1;
@@ -367,9 +379,10 @@ static int check_rows(RowsModel *m, int n, ThreadPool *tp, unsigned long long *r
 static void test_ffn_rows_match_single(void) {
     unsigned long long r; rng_seed(&r, 316);
     ThreadPool *tp = threadpool_create(3);
-    for (int with_shared = 0; with_shared < 2; with_shared++) {
+    for (int c = 0; c < 4; c++) {
+        const int with_shared = c & 1, q8 = c >> 1;
         RowsModel m;
-        rows_model_build(&m, with_shared, &r);
+        rows_model_build(&m, with_shared, q8, &r);
         static const int ns[] = { 1, 2, 5, 16 };
         int ok = 1, distinct = 0;
         for (size_t i = 0; i < sizeof ns / sizeof *ns; i++) {
@@ -381,9 +394,14 @@ static void test_ffn_rows_match_single(void) {
             check_rows(&m, ns[i], NULL, &r, &same);   /* no pool */
             ok &= same;
         }
+        static const char *const what[4] = {
+            "rows at once == each row alone (Q4_K/Q5_0 routed experts)",
+            "rows at once == each row alone (Q4_K/Q5_0 routed + Q4_K shared expert)",
+            "rows at once == each row alone (Q8_0 routed experts, GEMM path)",
+            "rows at once == each row alone (Q8_0 routed + Q4_K shared expert)",
+        };
         TEST_ASSERT(distinct > TOPK, "the 16 rows pick different experts");
-        TEST_ASSERT(ok, with_shared ? "rows at once == each row alone (with a shared expert)"
-                                    : "rows at once == each row alone (routed experts)");
+        TEST_ASSERT(ok, what[c]);
         rows_model_free(&m);
     }
     threadpool_destroy(tp);

@@ -27,6 +27,7 @@ static TN_THREAD_LOCAL TnThreadBuf s_xk_buf, s_x0_buf; /* x rows as Q8K, as Q8_0
 static TN_THREAD_LOCAL TnThreadBuf s_plan_buf;         /* MoEPlan's index arrays       */
 static TN_THREAD_LOCAL TnThreadBuf s_hq_off_buf;       /* [n_uses] byte offsets        */
 static TN_THREAD_LOCAL TnThreadBuf s_dd_buf;           /* [n_uses][dim] down dots      */
+static TN_THREAD_LOCAL TnThreadBuf s_xg_buf;           /* a GEMM expert's x rows       */
 static TN_THREAD_LOCAL TnThreadBuf s_one_buf;          /* moe_experts_forward's picks  */
 
 /* One call's plan and scratch, handed to the pool tasks. A "use" is one
@@ -44,9 +45,12 @@ typedef struct {
     int *use_row;        /* [n_uses] row of the use */
     int *use_exp;        /* [n_uses] expert of the use */
     int *use_off;        /* [n_uses] offset of the use's hidden vector in g, u */
+    int *use_pos;        /* [n_uses] the use's place in use_of (its row of dd) */
     int *row_use;        /* [n_rows][n_pick] use of each pick, or -1 */
-    float *g, *u;        /* hidden vectors, gate and up */
-    float *dd;           /* [n_uses][dim] down dots */
+    int *gemm;           /* [n_experts] 1: the expert runs as GEMMs (moe_expert_gemm) */
+    float *g, *u;        /* hidden vectors, gate and up, grouped by expert */
+    float *dd;           /* [n_uses][dim] down dots, grouped by expert */
+    float *xg;           /* [max uses of a GEMM expert][dim] its x rows */
     unsigned char *hq;   /* hidden vectors quantized for the down matrix */
     size_t *hq_off;      /* [n_uses] byte offset in hq */
     TnQ8KActBlock *xk;   /* [n_rows][dim / 256] */
@@ -184,6 +188,7 @@ static void act_task(void *arg, int thread_id, int start, int end) {
         if (m->act_type == 1) tn_relu2(h, jb->hdim);
         else                  tn_silu(h, jb->hdim);
         tn_vec_mul(h, h, m->u + m->use_off[us], jb->hdim);
+        if (m->gemm[m->use_exp[us]]) continue;   /* its down GEMM quantizes h itself */
         if (is_kquant(jb->down_type))
             tn_quantize_q8k((TnQ8KActBlock *)dst, h, jb->hdim / 256);
         else
@@ -226,6 +231,7 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
     const size_t dim = (size_t)m->dim;
     if (r->n_rows == 1) { phase2_one_row(m, start, end); return; }
     for (int a = 0; a < m->n_act; a++) {
+        if (m->gemm[m->act[a]]) continue;   /* its down dots are in dd already */
         const TnMoEExpertJob *jb = r->experts + m->act[a];
         const size_t rb = row_bytes(jb->down_type, jb->hdim);
         for (int o = start; o < end; o++) {
@@ -234,7 +240,7 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
             const uint8_t *row = jb->w_down + (size_t)o * rb;
             for (int i = m->act_uses[a]; i < m->act_uses[a + 1]; i++) {
                 const int us = m->use_of[i];
-                m->dd[(size_t)us * dim + (size_t)o] =
+                m->dd[(size_t)i * dim + (size_t)o] =
                     rowdot(jb->down_type, row, m->hq + m->hq_off[us], jb->hdim, m->vq4, m->vq8);
             }
         }
@@ -245,7 +251,7 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
             const int us = m->row_use[(size_t)k * (size_t)r->n_pick + (size_t)p];
             if (us < 0) continue;
             const float wgt = r->weight[(size_t)k * (size_t)r->n_pick + (size_t)p];
-            const float *d = m->dd + (size_t)us * dim;
+            const float *d = m->dd + (size_t)m->use_pos[us] * dim;
             for (int o = start; o < end; o++) out[o] += wgt * d[o];
         }
     }
@@ -253,32 +259,43 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
 
 /* ── plan ────────────────────────────────────────────────────────────────── */
 
+/* Uses of one expert from which it runs as three multi-token GEMMs
+ * (parallel_matmul_q8a_tokens: the 4x4 VNNI tile, or AMX tiles where the
+ * CPU has them) instead of phase 1's row dots. Q8_0 only: the K-quant and
+ * Q5 multi-token kernels are the same row dots as phase 1. */
+#define MOE_GEMM_MIN_USES 4
+
+static int expert_gemm_ok(const TnMoEExpertJob *jb, int n_uses) {
+    return n_uses >= MOE_GEMM_MIN_USES && jb->gate_type == GGUF_TYPE_Q8_0 &&
+           jb->up_type == GGUF_TYPE_Q8_0 && jb->down_type == GGUF_TYPE_Q8_0;
+}
+
 /* Numbers the uses, groups them by expert and sizes the scratch. Returns 0,
  * or -1 on allocation failure or a batch too large for int offsets. */
 static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
     const int ne = r->n_experts;
     const size_t n_slots = (size_t)r->n_rows * (size_t)r->n_pick;
     if (n_slots > (size_t)INT_MAX / 8 || (size_t)ne > (size_t)INT_MAX / 8) return -1;
-    size_t n_int = 4 * (size_t)ne + 2 + 5 * n_slots;
+    size_t n_int = 5 * (size_t)ne + 2 + 6 * n_slots;
     int *ib = (int *)tn_thread_buf(&s_plan_buf, n_int * sizeof(int));
     if (!ib) return -1;
     m->act = ib;               ib += ne;
     m->act_first = ib;         ib += ne + 1;
     m->act_uses = ib;          ib += ne + 1;
-    int *fill = ib;            ib += ne;   /* next free place in use_of per active */
+    int *fill = ib;            ib += ne;   /* uses per expert, then next place in use_of */
+    m->gemm = ib;              ib += ne;
     m->use_of = ib;            ib += n_slots;
     m->use_row = ib;           ib += n_slots;
     m->use_exp = ib;           ib += n_slots;
     m->use_off = ib;           ib += n_slots;
+    m->use_pos = ib;           ib += n_slots;
     m->row_use = ib;
-
-    /* Step 1: number the uses and count each expert's. */
-    for (int e = 0; e < ne; e++) fill[e] = 0;
-    m->n_uses = 0;
-    long long off = 0;
-    size_t hq_total = 0;
     m->hq_off = (size_t *)tn_thread_buf(&s_hq_off_buf, (n_slots ? n_slots : 1) * sizeof(size_t));
     if (!m->hq_off) return -1;
+
+    /* Step 1: number the uses row by row and count each expert's. */
+    for (int e = 0; e < ne; e++) fill[e] = 0;
+    m->n_uses = 0;
     for (size_t i = 0; i < n_slots; i++) {
         const int e = r->pick[i];
         m->row_use[i] = -1;
@@ -287,44 +304,95 @@ static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
         m->row_use[i] = us;
         m->use_row[us] = (int)(i / (size_t)r->n_pick);
         m->use_exp[us] = e;
-        m->use_off[us] = (int)off;
-        m->hq_off[us] = hq_total;
-        off += r->experts[e].hdim;
-        hq_total += act_bytes(r->experts[e].down_type, r->experts[e].hdim);
         fill[e]++;
-        if (off > INT_MAX) return -1;
     }
 
-    /* Step 2: the active experts in ascending order, their phase-1 rows and
-     * their uses' places in use_of. */
+    /* Step 2: the active experts in ascending order, how each runs, its
+     * phase-1 rows (none for a GEMM expert) and its uses' places in use_of. */
     m->n_act = 0;
     m->act_first[0] = 0;
     m->act_uses[0] = 0;
     long long rows = 0;
+    int gemm_max = 0;
     for (int e = 0; e < ne; e++) {
+        m->gemm[e] = 0;
         if (!fill[e]) continue;
         const int a = m->n_act++;
         m->act[a] = e;
-        rows += r->experts[e].hdim;
+        m->gemm[e] = r->n_rows > 1 && expert_gemm_ok(&r->experts[e], fill[e]);
+        if (m->gemm[e] && fill[e] > gemm_max) gemm_max = fill[e];
+        if (!m->gemm[e]) rows += r->experts[e].hdim;
         if (rows > INT_MAX) return -1;
         m->act_first[a + 1] = (int)rows;
         m->act_uses[a + 1] = m->act_uses[a] + fill[e];
         fill[e] = m->act_uses[a];
     }
-    for (int us = 0; us < m->n_uses; us++) m->use_of[fill[m->use_exp[us]]++] = us;
+    for (int us = 0; us < m->n_uses; us++) {
+        const int pos = fill[m->use_exp[us]]++;
+        m->use_of[pos] = us;
+        m->use_pos[us] = pos;
+    }
 
-    /* Step 3: scratch. */
+    /* Step 3: hidden vectors in use_of order, so one expert's are
+     * contiguous ([uses][hdim], what its GEMMs read and write). */
+    long long off = 0;
+    size_t hq_total = 0;
+    for (int i = 0; i < m->n_uses; i++) {
+        const int us = m->use_of[i];
+        const TnMoEExpertJob *jb = &r->experts[m->use_exp[us]];
+        m->use_off[us] = (int)off;
+        m->hq_off[us] = hq_total;
+        off += jb->hdim;
+        hq_total += act_bytes(jb->down_type, jb->hdim);
+        if (off > INT_MAX) return -1;
+    }
+
+    /* Step 4: scratch. */
     const size_t floats = off > 0 ? (size_t)off : 1;
     m->g  = (float *)tn_thread_buf(&s_g_buf, floats * sizeof(float));
     m->u  = (float *)tn_thread_buf(&s_u_buf, floats * sizeof(float));
     m->hq = (unsigned char *)tn_thread_buf(&s_hq_buf, hq_total ? hq_total : 1);
     m->dd = (float *)tn_thread_buf(&s_dd_buf, (r->n_rows > 1 && m->n_uses ? (size_t)m->n_uses : 1) *
                                               (size_t)dim * sizeof(float));
+    m->xg = (float *)tn_thread_buf(&s_xg_buf, (size_t)(gemm_max ? gemm_max : 1) * (size_t)dim *
+                                              sizeof(float));
     m->xk = (TnQ8KActBlock *)tn_thread_buf(&s_xk_buf, (size_t)r->n_rows * (size_t)(dim / 256 + 1) *
                                                       sizeof(TnQ8KActBlock));
     m->x0 = (TnQ8_0ActBlock *)tn_thread_buf(&s_x0_buf, (size_t)r->n_rows * (size_t)(dim / 32 + 1) *
                                                        sizeof(TnQ8_0ActBlock));
-    return (m->g && m->u && m->hq && m->dd && m->xk && m->x0) ? 0 : -1;
+    return (m->g && m->u && m->hq && m->dd && m->xg && m->xk && m->x0) ? 0 : -1;
+}
+
+/* The gate and up GEMMs of every GEMM expert (pass 0), or their down GEMMs
+ * (pass 1), each over the expert's uses. Each output equals phase 1's or
+ * phase 2's row dot for that use, bit for bit: the same integer dots on the
+ * same quantized vectors (test_q8a_tokens.c holds the tiles to the row dot).
+ * Returns 0, or -1 when a GEMM refuses its arguments. */
+static int gemm_pass(MoEPlan *m, int pass, ThreadPool *tp) {
+    const TnMoERows *r = m->r;
+    for (int a = 0; a < m->n_act; a++) {
+        const int e = m->act[a];
+        if (!m->gemm[e]) continue;
+        const TnMoEExpertJob *jb = r->experts + e;
+        const int i0 = m->act_uses[a], n = m->act_uses[a + 1] - i0;
+        float *h = m->g + m->use_off[m->use_of[i0]];
+        if (pass == 1) {
+            if (parallel_matmul_q8a_tokens(m->dd + (size_t)i0 * (size_t)m->dim, h, jb->w_down,
+                                           GGUF_TYPE_Q8_0, jb->hdim, m->dim, n, tp) != 0)
+                return -1;
+            continue;
+        }
+        for (int i = 0; i < n; i++)
+            memcpy(m->xg + (size_t)i * (size_t)m->dim,
+                   r->x + (size_t)m->use_row[m->use_of[i0 + i]] * r->x_stride,
+                   (size_t)m->dim * sizeof(float));
+        if (parallel_matmul_q8a_tokens(h, m->xg, jb->w_gate, GGUF_TYPE_Q8_0, m->dim, jb->hdim, n,
+                                       tp) != 0 ||
+            parallel_matmul_q8a_tokens(m->u + m->use_off[m->use_of[i0]], m->xg, jb->w_up,
+                                       GGUF_TYPE_Q8_0, m->dim, jb->hdim, n, tp) != 0)
+            return -1;
+    }
+    return 0;
 }
 
 int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPool *tp) {
@@ -354,11 +422,16 @@ int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPo
     m.vq4 = tn_q4k_vnni_ok();
     m.vq8 = tn_q8_0_act_vnni_ok();
 
-    threadpool_dispatch_chunked(tp, phase1_task, &m, m.act_first[m.n_act], 0);
+    /* NB: a GEMM failure after phase 1 leaves out unchanged (only phase 2
+     * writes it), so the caller's fallback still sees the original rows. */
+    if (m.act_first[m.n_act] > 0)
+        threadpool_dispatch_chunked(tp, phase1_task, &m, m.act_first[m.n_act], 0);
+    if (gemm_pass(&m, 0, tp) != 0) return -1;
     /* A one-row step's few uses (top-k + shared) stay on this thread: a
      * dispatch would cost more than the work (~11K elements per layer). */
     if (m.n_uses >= MOE_ACT_DISPATCH_USES) threadpool_dispatch_chunked(tp, act_task, &m, m.n_uses, 1);
     else                                   act_task(&m, 0, 0, m.n_uses);
+    if (gemm_pass(&m, 1, tp) != 0) return -1;
     threadpool_dispatch_chunked(tp, phase2_task, &m, dim, 0);
     return 0;
 }
