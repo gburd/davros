@@ -317,16 +317,18 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
             return arch_refuse(arch, k_refused_archs[i].why);
     if (!arch_supported(arch)) return arch_refuse(arch, NULL);
 
-    /* Routed experts in a dense architecture (Mixtral and others are
-     * converted as "llama" plus *_exps tensors): only deepseek2 and qwen3moe
-     * have MoE loaders. */
-    if (strcmp(arch, "deepseek2") != 0 && strcmp(arch, "qwen3moe") != 0) {
+    /* Routed experts in a dense architecture: llama (Mixtral, converted as
+     * "llama" plus *_exps tensors) runs them through the generic loader
+     * (generic_moe_config); llama.cpp defines no MoE for the other generic
+     * archs. */
+    if (strcmp(arch, "deepseek2") != 0 && strcmp(arch, "qwen3moe") != 0 &&
+        strcmp(arch, "llama") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
             gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
-            return arch_refuse(arch, "mixture-of-experts layers (e.g. Mixtral) are only "
-                                     "supported for deepseek2 and qwen3moe");
+            return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
+                                     "(Mixtral), deepseek2 and qwen3moe");
     }
     /* DeepSeek: only the legacy layout (one attn_q, unsplit attn_kv_b) is
      * implemented (report §1.4). */
@@ -635,6 +637,59 @@ static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) 
     return TN_ERR_UNSUPPORTED;
 }
 
+/* ── Routed experts in the generic loader (2026-11-16, llama only) ───────
+ * Mixtral and the other MixtralForCausalLM conversions (llama.cpp
+ * src/models/llama.cpp, build_moe_ffn with SILU, norm_w = true, softmax):
+ * every layer routes; softmax over all experts, top-k, the k weights
+ * renormalized to sum to 1; no shared experts. Experts are
+ * feed_forward_length wide unless the file says otherwise (Mixtral files
+ * carry no expert_feed_forward_length). Parts of other MoE designs that
+ * could appear in such a file are refused, not ignored. Reads the header
+ * only. */
+static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
+    char k[128];
+    const char *why = NULL;
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+    mc->num_experts         = (int)gguf_meta_u32(hdr, MK("expert_count"), 0);
+    mc->num_experts_per_tok = (int)gguf_meta_u32(hdr, MK("expert_used_count"), 0);
+    uint32_t ff             = gguf_meta_u32(hdr, MK("feed_forward_length"), 0);
+    mc->expert_hidden_dim   = (int)gguf_meta_u32(hdr, MK("expert_feed_forward_length"), ff);
+    uint32_t gating         = gguf_meta_u32(hdr, MK("expert_gating_func"), 0);
+    if (gating != 0 && gating != MOE_GATING_SOFTMAX)
+        why = "expert_gating_func other than softmax (1) is not supported for this architecture";
+    else if (gguf_meta_u32(hdr, MK("expert_shared_count"), 0) > 0 ||
+             gguf_find_tensor(hdr, "blk.0.ffn_up_shexp.weight"))
+        why = "shared experts are not supported for this architecture";
+    else if (gguf_meta_u32(hdr, MK("expert_group_count"), 0) > 1)
+        why = "expert groups (expert_group_count) are not supported";
+    else if (gguf_find_tensor(hdr, "blk.0.exp_probs_b.bias"))
+        why = "expert selection biases (exp_probs_b) are not supported";
+    else if (gguf_find_tensor(hdr, "blk.0.ffn_gate_up_exps.weight"))
+        why = "fused gate+up expert tensors (ffn_gate_up_exps) are not supported";
+    else if (!gguf_find_tensor(hdr, "blk.0.ffn_gate_exps.weight") &&
+             gguf_find_tensor(hdr, "blk.0.ffn_gate.0.weight"))
+        why = "one tensor per expert (blk.N.ffn_gate.E.weight, older llama.cpp conversions) is "
+              "not supported; use a file with stacked ffn_*_exps tensors";
+#undef MK
+    if (why) {
+        fprintf(stderr, "[gguf_loader] %s: %s\n", hdr->arch, why);
+        return TN_ERR_UNSUPPORTED;
+    }
+    /* llama.cpp hardcodes this weighting for llama and reads none of the
+     * three keys; a file whose keys ask for another one is refused. */
+    moe_config_read_gating(mc, hdr, MOE_GATING_SOFTMAX, 1);
+    if (!mc->expert_weights_norm ||
+        (mc->expert_weights_scale != 0.0f && mc->expert_weights_scale != 1.0f)) {
+        fprintf(stderr, "[gguf_loader] %s: expert_weights_norm false or an expert_weights_scale "
+                        "(%g) is not supported for this architecture\n", hdr->arch,
+                (double)mc->expert_weights_scale);
+        return TN_ERR_UNSUPPORTED;
+    }
+    mc->first_k_dense_replace = 0;
+    mc->is_moe = true;
+    return moe_shape_check(hdr, mc);
+}
+
 /* ── moe_config_from_gguf() ───────────────────────────────────────────────── */
 
 TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
@@ -724,8 +779,11 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
             if (se != TN_OK) return se;
             mc->attn_head_dim = (int)kl;
             mc->has_qk_norm   = 1;
-            mc->is_moe        = false;
         }
+        /* gguf_arch_check let experts through for llama only */
+        snprintf(k, sizeof(k), "%s.expert_count", hdr->arch);
+        if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight"))
+            return generic_moe_config(mc, hdr);
         return TN_OK;
     }
 
@@ -849,7 +907,7 @@ static int expert_gate_up_types_ok(const GGUFTensor *tg, const GGUFTensor *tu) {
     return 0;
 }
 
-/* ── Routed experts of one layer (deepseek2, qwen3moe) ──────────────────
+/* ── Routed experts of one layer (deepseek2, qwen3moe, generic llama) ────
  * Points w->moe_gate_w[l] at the F32 router blk.l.ffn_gate_inp.weight
  * ([dim, num_experts]) and w->moe_w{1,3,2}[l][e] at expert e's slice of the
  * stacked blk.l.ffn_{gate,up,down}_exps.weight tensors, which stay in the
@@ -1680,16 +1738,22 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
      * routes to the QK-norm attention (MoEConfig.has_qk_norm). */
     int q_rows = dim;
     int wide_heads = 0;
+    MoEConfig gmc;   /* is_moe: routed experts in every layer (generic_moe_config) */
     {
-        MoEConfig gmc;
         memset(&gmc, 0, sizeof(gmc));
         TernaryError me = moe_config_from_gguf(&gmc, hdr);
         if (me != TN_OK) return me;   /* e.g. a head shape past the attention's buffers */
-        if (gmc.has_qk_norm && !gmc.is_moe && gmc.attn_head_dim > 0) {
+        if (gmc.has_qk_norm && gmc.attn_head_dim > 0) {
             wide_heads = 1;
             head_dim = gmc.attn_head_dim;
             q_rows = cfg->n_heads * head_dim;
             kv_dim = cfg->n_kv_heads * head_dim;
+        }
+        if (gmc.is_moe) {
+            w->expert_w2_quant_per_layer  = (int *)calloc((size_t)nl, sizeof(int));
+            w->expert_w13_quant_per_layer = (int *)calloc((size_t)nl, sizeof(int));
+            if (!w->expert_w2_quant_per_layer || !w->expert_w13_quant_per_layer)
+                return TN_ERR_OOM;
         }
     }
 
@@ -1919,10 +1983,16 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         LOAD_PROJ(w->wv, "attn_v.weight",      kv_dim, dim,    w->wv_type, w->sv);
         LOAD_PROJ(w->wo, "attn_output.weight", dim,    q_rows, w->wo_type, w->so);
 
-        /* FFN projections */
-        LOAD_PROJ(w->w1, "ffn_gate.weight", hidden_dim, dim,        w->w1_type, w->s1);
-        LOAD_PROJ(w->w2, "ffn_down.weight", dim,        hidden_dim, w->w2_type, w->s2);
-        LOAD_PROJ(w->w3, "ffn_up.weight",   hidden_dim, dim,        w->w3_type, w->s3);
+        /* FFN projections, or the router and routed experts */
+        if (gmc.is_moe) {
+            TernaryError re = load_routed_experts(w, hdr, l, dim, gmc.num_experts,
+                                                  gmc.expert_hidden_dim);
+            if (re != TN_OK) return re;
+        } else {
+            LOAD_PROJ(w->w1, "ffn_gate.weight", hidden_dim, dim,        w->w1_type, w->s1);
+            LOAD_PROJ(w->w2, "ffn_down.weight", dim,        hidden_dim, w->w2_type, w->s2);
+            LOAD_PROJ(w->w3, "ffn_up.weight",   hidden_dim, dim,        w->w3_type, w->s3);
+        }
 
         /* Q/K/V biases (Qwen2/2.5) — optional; 2026-10-19: previously never
          * loaded, so such models produced garbage instead of being refused. */
@@ -2034,6 +2104,12 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         }
         w->layers_are_ternary = (n_tern == n_proj && n_proj > 0);
     }
+    if (gmc.is_moe) {
+        /* moe_ffn.c dispatches on the per-layer types; these are layer 0's. */
+        w->expert_w13_quant_type = w->expert_w13_quant_per_layer[0];
+        w->expert_w2_quant_type  = w->expert_w2_quant_per_layer[0];
+        w->has_expert_quant      = true;
+    }
     w->wcls_is_ternary    = false;
     w->wcls_scale         = 1.0f;
     /* wq_type/wk_type/.../w3_type were set per-projection by LOAD_PROJ above;
@@ -2043,7 +2119,11 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     /* 6. Build INT8 / INT4 quantized classifier variants */
     weights_build_classifier_quant(w, cfg);
 
-    printf("[GGUF] Weights loaded (%d layers, arch=%s)\n", nl, hdr->arch);
+    if (gmc.is_moe)
+        printf("[GGUF] Weights loaded (%d layers, arch=%s, %d experts/layer, top-%d)\n", nl,
+               hdr->arch, gmc.num_experts, gmc.num_experts_per_tok);
+    else
+        printf("[GGUF] Weights loaded (%d layers, arch=%s)\n", nl, hdr->arch);
     return TN_OK;
 }
 

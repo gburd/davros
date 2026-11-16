@@ -15,6 +15,7 @@
 #include "transformer/forward.h"
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
+#include "transformer/moe_router.h"
 #include <math.h>
 #include "test_harness.h"
 
@@ -310,19 +311,121 @@ static void test_unknown_arch_refused(void) {
     }
 }
 
-static void test_llama_with_experts_refused(void) {
-    GGUFHeader *h = build_llama("llama", 0);
+/* Experts in a generic arch other than llama (llama.cpp defines none). */
+static void test_experts_in_other_archs_refused(void) {
+    GGUFHeader *h = build_llama("qwen2", 0);
     meta_arch_u32(h, "expert_count", 8);
     Config cfg;
-    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "llama + expert_count (Mixtral) refused");
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "qwen2 + expert_count refused");
     free_bufs();
     free(h);
 
-    h = build_llama("llama", 0);
+    h = build_llama("qwen3", 0);
     tensor_f32(h, "blk.0.ffn_gate_inp.weight", D, 8);
-    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "llama + ffn_gate_inp (Mixtral) refused");
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "qwen3 + ffn_gate_inp refused");
     free_bufs();
     free(h);
+}
+
+/* ── Mixtral: routed experts in the generic llama loader ─────────────── */
+
+/* build_llama with the dense FFN replaced by a router ([D, ne], the
+ * default fill) and ne stacked experts of width FF, top-k routing. Each
+ * expert gets other values (the fill does not repeat every FF x D). */
+static GGUFHeader *build_mixtral(int ne, int k) {
+    static const char *const from[3] = { "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight",
+                                          "blk.0.ffn_down.weight" };
+    static const char *const to[3] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
+                                        "blk.0.ffn_down_exps.weight" };
+    GGUFHeader *h = build_llama("llama", 0);
+    meta_arch_u32(h, "expert_count", (uint32_t)ne);
+    meta_arch_u32(h, "expert_used_count", (uint32_t)k);
+    for (int i = 0; i < 3; i++) {
+        GGUFTensor *t = find_mut(h, from[i]);
+        uint64_t n = t->dims[0] * t->dims[1] * (uint64_t)ne;
+        float *buf = (float *)malloc(n * sizeof(float));
+        for (uint64_t j = 0; j < n; j++)
+            buf[j] = 0.05f * (float)((j * 13 + (uint64_t)i) % 17) - 0.4f;
+        g_bufs[g_nbufs++] = buf;
+        snprintf(t->name, sizeof(t->name), "%s", to[i]);
+        t->data = buf;
+        t->size_bytes = n * sizeof(float);
+        t->n_dims = 3;
+        t->dims[2] = (uint64_t)ne;
+    }
+    tensor_f32(h, "blk.0.ffn_gate_inp.weight", D, (uint64_t)ne);
+    return h;
+}
+
+/* The loader wires the router and the softmax + top-k + renormalize
+ * weighting: a hand-made router whose logits for x = ones are
+ * 8 x {0.1, 0.4, -0.3, 0.3} picks experts 1 and 3 with weights
+ * 1 / (1 + e^-0.8) and its complement. */
+static void test_mixtral_loads_and_routes(void) {
+    GGUFHeader *h = build_mixtral(4, 2);
+    float *router = (float *)find_mut(h, "blk.0.ffn_gate_inp.weight")->data;
+    static const float c[4] = { 0.1f, 0.4f, -0.3f, 0.3f };
+    for (int e = 0; e < 4; e++)
+        for (int i = 0; i < D; i++) router[e * D + i] = c[e];
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK, "Mixtral-shaped llama loads");
+    TEST_ASSERT(weights_gguf_last_unused_count() == 0, "every Mixtral tensor is used");
+    TEST_ASSERT(L.mc.is_moe && L.mc.num_experts == 4 && L.mc.num_experts_per_tok == 2 &&
+                L.mc.expert_hidden_dim == FF && L.mc.first_k_dense_replace == 0 &&
+                L.mc.n_shared_experts == 0, "experts of feed_forward_length width, every layer");
+    TEST_ASSERT(L.mc.expert_gating_func == MOE_GATING_SOFTMAX && L.mc.expert_weights_norm,
+                "softmax gating, renormalized top-k weights");
+    if (L.w.moe_gate_w && L.w.moe_gate_w[0]) {
+        float x[8], scores[4], sel_sc[2];
+        int sel[2];
+        for (int i = 0; i < D; i++) x[i] = 1.0f;
+        const MoERouterOpts o = { L.mc.expert_gating_func, L.mc.expert_weights_norm,
+                                  L.mc.expert_weights_scale };
+        moe_router_forward_opts(scores, sel, sel_sc, x, (const float *)L.w.moe_gate_w[0], D, 4, 2,
+                                &o, NULL);
+        float w1 = 1.0f / (1.0f + expf(-0.8f));
+        TEST_ASSERT(sel[0] == 1 && sel[1] == 3, "the router picks experts 1 and 3");
+        TEST_ASSERT(fabsf(sel_sc[0] - w1) < 1e-5f && fabsf(sel_sc[1] - (1.0f - w1)) < 1e-5f,
+                    "their weights are renormalized to sum to 1");
+    } else {
+        TEST_ASSERT(0, "router loaded");
+    }
+    unload(&L, h);
+}
+
+/* Parts of other MoE designs are refused, not ignored. */
+static void test_mixtral_unsupported_refused(void) {
+    static const struct { const char *key, *tensor; uint32_t v; const char *what; } bad[] = {
+        { "expert_gating_func", NULL, 2, "sigmoid gating refused" },
+        { "expert_shared_count", NULL, 1, "shared experts refused" },
+        { "expert_group_count", NULL, 2, "expert groups refused" },
+        { "expert_weights_norm", NULL, 0, "expert_weights_norm false refused" },
+        { NULL, "blk.0.exp_probs_b.bias", 0, "expert selection biases refused" },
+        { NULL, "blk.0.ffn_gate_up_exps.weight", 0, "fused gate+up experts refused" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        GGUFHeader *h = build_mixtral(4, 2);
+        if (bad[i].key) meta_arch_u32(h, bad[i].key, bad[i].v);
+        else tensor_f32(h, bad[i].tensor, 4, 0);
+        Loaded L;
+        TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, bad[i].what);
+        unload(&L, h);
+    }
+
+    /* One tensor per expert (older conversions): no stacked tensors. */
+    GGUFHeader *h = build_llama("llama", 0);
+    meta_arch_u32(h, "expert_count", 4);
+    meta_arch_u32(h, "expert_used_count", 2);
+    tensor_f32(h, "blk.0.ffn_gate_inp.weight", D, 4);
+    tensor_f32(h, "blk.0.ffn_gate.0.weight", D, FF);
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "per-expert tensors refused");
+    unload(&L, h);
+
+    h = build_mixtral(4, 2);
+    find_mut(h, "blk.0.ffn_gate_inp.weight")->dims[1] = 2;   /* 2 router rows for 4 experts */
+    TEST_ASSERT(load(h, &L) == TN_ERR_INVALID_WEIGHTS, "router with too few rows refused");
+    unload(&L, h);
 }
 
 static void test_deepseek2_split_layout_refused(void) {
@@ -466,9 +569,46 @@ static float bf16_trunc(float f) {
     uint32_t u; memcpy(&u, &f, 4); u &= 0xFFFF0000u; memcpy(&f, &u, 4); return f;
 }
 
+/* Mixtral FFN of layer 0 (llama.cpp build_moe_ffn): softmax over the
+ * router logits, the top-k experts, their weights renormalized to sum to 1
+ * (left as softmax probabilities when g_ref_renorm is 0), SwiGLU per expert,
+ * the weighted sum into out. */
+static int g_ref_renorm = 1;
+
+static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
+    enum { MAXE = 8 };
+    const int ne = (int)find_mut(h, "blk.0.ffn_gate_inp.weight")->dims[1];
+    const int k = (int)gguf_meta_u32(h, "llama.expert_used_count", 0);
+    float p[MAXE], mx = -1e30f, sum = 0.0f, wsum = 0.0f;
+    float ga[FF], up[FF], tmp[64];
+    int pick[MAXE], taken[MAXE] = { 0 };
+    ref_matvec(p, xb, tdata(h, "blk.0.ffn_gate_inp.weight"), D, ne);
+    for (int e = 0; e < ne; e++) if (p[e] > mx) mx = p[e];
+    for (int e = 0; e < ne; e++) { p[e] = expf(p[e] - mx); sum += p[e]; }
+    for (int e = 0; e < ne; e++) p[e] /= sum;
+    for (int j = 0; j < k; j++) {
+        int best = -1;
+        for (int e = 0; e < ne; e++)
+            if (!taken[e] && (best < 0 || p[e] > p[best])) best = e;
+        pick[j] = best;
+        taken[best] = 1;
+        wsum += p[best];
+    }
+    for (int i = 0; i < D; i++) out[i] = 0.0f;
+    for (int j = 0; j < k; j++) {
+        const int e = pick[j];
+        const float wt = g_ref_renorm ? p[e] / wsum : p[e];
+        ref_matvec(ga, xb, tdata(h, "blk.0.ffn_gate_exps.weight") + (size_t)e * FF * D, D, FF);
+        ref_matvec(up, xb, tdata(h, "blk.0.ffn_up_exps.weight") + (size_t)e * FF * D, D, FF);
+        for (int i = 0; i < FF; i++) ga[i] = ga[i] / (1.0f + expf(-ga[i])) * up[i];
+        ref_matvec(tmp, ga, tdata(h, "blk.0.ffn_down_exps.weight") + (size_t)e * D * FF, FF, D);
+        for (int i = 0; i < D; i++) out[i] += wt * tmp[i];
+    }
+}
+
 /* Scalar llama forward (NORM rope, theta 10000, no output.weight -> tied
- * BF16 head) for a 1-layer model with head width hd; returns logits of the
- * last of n_pos tokens 1, 2, ... */
+ * BF16 head) for a 1-layer model with head width hd, dense or Mixtral FFN;
+ * returns logits of the last of n_pos tokens 1, 2, ... */
 static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
     enum { MAXP = 4 };
     const int qw = H * hd, kw = KVH * hd;
@@ -509,10 +649,14 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
         ref_matvec(tmp, o, tdata(h, "blk.0.attn_output.weight"), qw, D);
         for (int i = 0; i < D; i++) x[i] += tmp[i];
         ref_rmsnorm(xb, x, tdata(h, "blk.0.ffn_norm.weight"), D);
-        ref_matvec(ffa, xb, tdata(h, "blk.0.ffn_gate.weight"), D, FF);
-        ref_matvec(ffb, xb, tdata(h, "blk.0.ffn_up.weight"), D, FF);
-        for (int i = 0; i < FF; i++) ffa[i] = ffa[i] / (1.0f + expf(-ffa[i])) * ffb[i];
-        ref_matvec(tmp, ffa, tdata(h, "blk.0.ffn_down.weight"), FF, D);
+        if (find_mut(h, "blk.0.ffn_gate_inp.weight")) {
+            ref_moe_ffn(h, xb, tmp);
+        } else {
+            ref_matvec(ffa, xb, tdata(h, "blk.0.ffn_gate.weight"), D, FF);
+            ref_matvec(ffb, xb, tdata(h, "blk.0.ffn_up.weight"), D, FF);
+            for (int i = 0; i < FF; i++) ffa[i] = ffa[i] / (1.0f + expf(-ffa[i])) * ffb[i];
+            ref_matvec(tmp, ffa, tdata(h, "blk.0.ffn_down.weight"), FF, D);
+        }
         for (int i = 0; i < D; i++) x[i] += tmp[i];
     }
     ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), D);
@@ -555,6 +699,27 @@ static void test_default_head_matches_reference(void) {
     int ran;
     float d = forward_vs_ref(build_llama("llama", 0), D / H, 3, &ran);
     TEST_ASSERT(ran && d < 1e-4f, "dim/n_heads llama matches the scalar reference");
+}
+
+/* Three tokens through the routed FFN against the scalar reference. The
+ * fixture's logits are small (about 0.02: small tied head and final norm),
+ * so the tolerance is relative; the reference without renormalization is
+ * about 1 % off, so the comparison can tell. */
+static void test_mixtral_matches_reference(void) {
+    int ran, ran0;
+    float lg[V], maxr = 0.0f;
+    GGUFHeader *h = build_mixtral(4, 2);
+    ref_forward(h, D / H, 3, lg);
+    free_bufs();
+    free(h);
+    for (int v = 0; v < V; v++) if (fabsf(lg[v]) > maxr) maxr = fabsf(lg[v]);
+    float d = forward_vs_ref(build_mixtral(4, 2), D / H, 3, &ran);
+    g_ref_renorm = 0;
+    float d0 = forward_vs_ref(build_mixtral(4, 2), D / H, 3, &ran0);
+    g_ref_renorm = 1;
+    TEST_ASSERT(ran && maxr > 0.0f && d < 1e-4f * maxr,
+                "Mixtral (4 experts, top-2) matches the scalar reference");
+    TEST_ASSERT(ran0 && d0 > 1e-3f * maxr, "the reference without renormalization differs from it");
 }
 
 static void test_key_length_head_matches_reference(void) {
@@ -801,11 +966,14 @@ int main(void) {
     RUN_TEST(test_rope_freqs_wrong_size_refused);
     RUN_TEST(test_supported_archs_load);
     RUN_TEST(test_unknown_arch_refused);
-    RUN_TEST(test_llama_with_experts_refused);
+    RUN_TEST(test_experts_in_other_archs_refused);
+    RUN_TEST(test_mixtral_loads_and_routes);
+    RUN_TEST(test_mixtral_unsupported_refused);
     RUN_TEST(test_deepseek2_split_layout_refused);
     RUN_TEST(test_deepseek2_legacy_accepted);
     RUN_TEST(test_moe_shape_limits);
     RUN_TEST(test_default_head_matches_reference);
+    RUN_TEST(test_mixtral_matches_reference);
     RUN_TEST(test_key_length_head_matches_reference);
     RUN_TEST(test_head_mismatches_refused);
     RUN_TEST(test_bad_kv_head_count_refused);

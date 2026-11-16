@@ -1,9 +1,33 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-15. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — Mixtral: routed experts in the generic llama loader (ROADMAP 5.9, B13)
+- `gguf_arch_check` lets `llama` files with experts through (qwen2/qwen3/bitnet with experts
+  stay refused: llama.cpp defines no MoE for them). `generic_moe_config()` (called from
+  `moe_config_from_gguf` for a generic arch with `expert_count` or `ffn_gate_inp`) sets
+  is_moe, every layer routed, expert width `expert_feed_forward_length` or else
+  `feed_forward_length` (Mixtral files have no expert width key), softmax + renormalized top-k
+  (llama.cpp src/models/llama.cpp: `build_moe_ffn(..., SILU, norm_w = true, ..., SOFTMAX)`).
+  It refuses sigmoid or other gating, shared experts, expert groups, `exp_probs_b`, fused
+  `ffn_gate_up_exps`, one tensor per expert, `expert_weights_norm` false and a weights scale.
+- `load_routed_experts()`: the router (now shape-checked) and the stacked-expert slicing that
+  deepseek2 and qwen3moe each had a copy of; the generic loader calls it in place of the dense
+  FFN. Attention stays on `LOAD_PROJ` (Q8_0, Q4_K, Q6_K zero-copy). The forward pass is
+  unchanged: `moe_layer_is_moe` already routed every MoE layer to `moe_ffn_forward`, and
+  `transformer_forward_multi_supported` still refuses MoE (one request at a time).
+- Measured on the EC2 dev host (wikitext-2 test, first 20000 characters, 16 threads, against
+  llama-perplexity 7d7f028 on the same file and context): Mixtral-8x7B-Instruct-v0.1 Q4_K_M
+  (mradermacher, 28.4 GB) ctx 512, 9 chunks: 5.0864 vs 5.0870; TinyMixtral-4x248M Q8_0 ctx
+  256: 1137.13 vs 1135.07; stories15M_MOE Q8_0 / F16 ctx 256: 5330.36 vs 5331.79 /
+  5273.15 vs 5287.43. Golden prompt on Mixtral: "The capital of France is Paris." at 14.6
+  tokens/s.
+- Test: `test_gguf_loader_checks` builds a Mixtral-shaped llama (4 experts, top-2): it loads
+  with every tensor used, a hand-made router picks the expected experts with renormalized
+  weights, 3 tokens match a scalar reference, and the refusals hold. With the
+  renormalization dropped, 4 checks fail.
 ### 2026-11-16 — Device context sized by the backend's KV element size
 - `backend.h`: `DvBackendOps.kv_bytes_per_pos(d, cfg, l0, l1)`, the KV bytes per position per
   slot that `part_create` will allocate for layers [l0, l1); `DV_BACKEND_ABI` 3. Vulkan:
