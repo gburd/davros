@@ -162,14 +162,28 @@ static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
     vk_model_free(g);
 }
 
-/* Part 9: batch invariance on the default decode path (8-bit activations
- * where the device has integer dots, F16 KV). 16 slots each take P tokens
- * of their own, first in 16-row steps (one row per slot), then each slot
- * alone in 1-row steps: a row's logits must not depend on the other rows
- * (within KV16_MAX_DIFF; the kernels are built to give the same bits). */
+/* Part 9: batch invariance on the default decode path of a Q8_0 model
+ * (8-bit activations where the device has integer dots, F16 KV). 16 slots
+ * each take P tokens of their own, first in 16-row steps (one row per
+ * slot), then each slot alone in 1-row steps: a row's logits must not
+ * depend on the other rows (within KV16_MAX_DIFF; the kernels are built to
+ * give the same bits). NB: F16 and F32 weights are not batch invariant
+ * where the device has cooperative matrices: steps of more than 4 rows
+ * take matmul_cm, which rounds activations to f16, and fewer take matvec.
+ * Skipped for models whose projections are not all Q8_0. */
 static void part9_batch_invariance(const LoadedModel *M) {
     enum { S = 16, P = 12 };
     char err[256] = "";
+    for (int l = 0; l < M->config.n_layers; l++) {
+        const TransformerWeights *w = &M->weights;
+        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                           w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+        for (int i = 0; i < 7; i++)
+            if (t[i] != WEIGHT_TYPE_Q8_0) {
+                printf("  (projections not all Q8_0) batch invariance skipped\n");
+                return;
+            }
+    }
     const char *dv = getenv("DAVROS_VK_DEVICE");
     int V = M->config.vocab_size;
     setenv("DAVROS_VK_IDOT", "1", 1);
