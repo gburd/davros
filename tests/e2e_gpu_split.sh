@@ -22,7 +22,9 @@
 #     serving its own requests): the startup probe is logged, 8 concurrent
 #     greedy replies are the CPU server's or the all-GPU server's for that
 #     prompt (each request is served whole on one device), and
-#     davros_placement_requests_total counts 8.
+#     davros_placement_requests_total counts 8;
+#   - auto on llvmpipe (a GPU much slower than the CPU) serves on the CPU
+#     alone, unless --gpu-layers all is given.
 # Skips (exit 0) when ./davros has no Vulkan module or device.
 # Usage: tests/e2e_gpu_split.sh <model.gguf> [gpu-layers, default 12]
 set -u
@@ -195,7 +197,7 @@ else
     fail "pipeline device busy: $(grep '^davros_device_busy' "$TMP/metrics8.txt")"
 fi
 
-start_server --device vulkan --parallel 8 $ROWS16 || exit 1
+start_server --device vulkan --parallel 8 $ROWS16 --placement single || exit 1
 gpu8=$(ask8)
 stop_server
 start_server --parallel 8 $ROWS16 || exit 1
@@ -219,6 +221,35 @@ if [ "$reqs" = 8 ] && grep -q '^\[placement\] .*decode step' "$TMP/server.log"; 
     pass "placement data: probe logged, $(grep '^davros_placement_requests_total' "$TMP/metrics-data.txt" | tr '\n' ' ')"
 else
     fail "placement data: requests $reqs, $(grep -c '^\[placement\]' "$TMP/server.log") probe lines"
+fi
+
+# auto with a GPU slower than the CPU (2026-11-17): llvmpipe, Vulkan's
+# software device, is far slower than davros's CPU path on any host, so
+# auto serves on the CPU alone; with --gpu-layers all the model stays on
+# it (beside the CPU's own copy or alone). Skipped without llvmpipe.
+LVP=$(sed -n 's/^\([0-9]*\): llvmpipe.*/\1/p' "$TMP/devices.txt" | head -1)
+if [ -n "$LVP" ]; then
+    start_server --device "vulkan:$LVP" --parallel 4 || exit 1
+    mode=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
+           python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["placement"]; print(p["devices"])')
+    lvp_ans=$(ask)
+    stop_server
+    if [ "$mode" = "['cpu0']" ] && grep -q '^\[placement\] auto: .*: the CPU alone' "$TMP/server.log" &&
+       [ "$lvp_ans" = "$ref" ]; then
+        pass "auto, a GPU slower than the CPU (llvmpipe): served on the CPU alone, the CPU's reply"
+    else
+        fail "auto with llvmpipe: devices $mode, $(grep '^\[placement\] auto: at' "$TMP/server.log")"
+    fi
+    start_server --device "vulkan:$LVP" --parallel 4 --gpu-layers all || exit 1
+    devs=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
+           python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["placement"]["devices"])')
+    stop_server
+    case "$devs" in
+        *gpu0*) pass "auto, --gpu-layers all on llvmpipe: the GPU keeps the model ($devs)" ;;
+        *) fail "auto, --gpu-layers all on llvmpipe: devices $devs" ;;
+    esac
+else
+    echo "  (llvmpipe not listed: the slow-GPU checks skipped)"
 fi
 
 echo ""

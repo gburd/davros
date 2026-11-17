@@ -80,9 +80,9 @@ void print_usage(const char *prog_name) {
     printf("                      whole model on the GPU, 0 none (llama.cpp's -ngl). Not\n");
     printf("                      given: the whole model, unless --placement auto splits it.\n");
     printf("  --placement <p>     With --device vulkan, how the CPU and the GPU share the\n");
-    printf("                      model: auto (default: the GPU alone when the model fits,\n");
-    printf("                      plus the CPU serving its own requests when a startup probe\n");
-    printf("                      says that is faster; a layer split sized by memory and\n");
+    printf("                      model: auto (default: when the model fits, the faster of\n");
+    printf("                      the GPU and the CPU, or both serving their own requests,\n");
+    printf("                      by a startup probe; a layer split sized by memory and\n");
     printf("                      measured speed when it does not fit), single (the GPU\n");
     printf("                      alone, or the --gpu-layers split's parts in turn), data\n");
     printf("                      (each device holds the whole model and serves its own\n");

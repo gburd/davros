@@ -6,18 +6,17 @@
  * 2026-11-16), apart from any device so it can be tested on numbers.
  *
  * device_setup measures the devices and asks these functions what to do:
- *   - a model that fits on the GPU runs there alone (single), unless the
- *     CPU running its own requests beside the GPU adds throughput (data):
- *     placement_pick_data compares the GPU alone with both devices running
- *     at the same time (so a CPU that slows a GPU on the same die, or the
- *     fence-waiting thread, is counted);
+ *   - data mode is taken only when both devices running at the same time
+ *     beat the better one alone (placement_pick_data: so a CPU that slows
+ *     a GPU on the same die, or the fence-waiting thread, is counted);
  *   - a model that does not fit is split by layers: placement_pick_split
  *     takes per-layer step times on each device and the most layers the
  *     GPU holds, and returns the GPU layer count with the smallest
  *     max(cpu stage, gpu stage), the two-group pipeline's step;
- *   - a model whose weights fit, but not with a full context for every
- *     request, stays whole on the GPU with a shorter context unless the
- *     split is clearly faster (placement_pick_layers).
+ *   - a model whose weights fit, with a full context for every request or
+ *     a shorter one, runs whole on the faster device, or on both
+ *     (placement_pick_fit): a split of a model both devices hold beats
+ *     neither the better device alone nor data mode by the cost model.
  */
 
 /* A device's step time for a range of layers, from two measured ranges:
@@ -40,29 +39,13 @@ PlacementCost placement_cost_fit(int a, double t_a, int b, double t_b);
 int placement_pick_split(int n, int g_min, int g_max, PlacementCost cpu, PlacementCost gpu,
                          double *step);
 
-/* auto's layer split from the probe's cost lines (2026-11-16, review F9):
- * n layers; the GPU holds at most g_max of them with a full context per
- * request; whole_fits: the whole model fits the GPU with a shorter
- * context (what the server does without a split). */
+/* auto's layer split for a model that does not fit the GPU whole: n
+ * layers, the GPU holds at most g_max of them with the KV of every
+ * request, and each device's cost line. */
 typedef struct {
-    int n, g_max, whole_fits;
+    int n, g_max;
     PlacementCost cpu, gpu;
 } PlacementLayers;
-
-/* The GPU layer count auto runs: placement_pick_split's g, or n (the whole
- * model on the GPU) when it fits and the split is not faster by more
- * than margin even with its parts run one after the other, cpu(n - g) +
- * gpu(g) against gpu(n): the pipeline only makes a split faster than
- * that, and auto may run it serially (placement_pipe_min), so a split
- * taken here is never slower than the whole model by the probe. A split
- * that wins only as a pipeline (a CPU slower per layer than the GPU) is
- * not taken for a model that fits: there it buys context, not speed, and
- * data mode is how such a CPU adds throughput. step[0] gets the split's
- * serial step, step[1] the whole model's (0 when it does not fit). auto
- * uses PLACEMENT_SPLIT_MARGIN: the lines are fits through two short
- * ranges, and a split keeps a CPU busy beside the GPU. */
-#define PLACEMENT_SPLIT_MARGIN 0.10
-int placement_pick_layers(const PlacementLayers *pl, double margin, double step[2]);
 
 /* Both devices' cost lines measured at one row count per step (auto's
  * probe, 2026-11-17: at 1, 4 and 16 rows, so the split fits the load). */
@@ -80,13 +63,12 @@ void placement_costs_at(const PlacementProbe *pr, int n, int rows, PlacementCost
 
 /* auto's GPU layer count for `rows` decode rows a step (one per active
  * request): pl->cpu and pl->gpu become the lines at that row count
- * (placement_costs_at), then placement_pick_layers decides. pl->g_max
- * and pl->whole_fits are the VRAM bound for that many requests. A GPU
- * that is faster per layer at 1 row (bandwidth) can be the slower one at
- * 16 (compute): one request then keeps the whole model on it, sixteen
- * split it. */
+ * (placement_costs_at), then placement_pick_split over [1, pl->g_max]
+ * picks the smallest pipeline step. pl->g_max is the VRAM bound for that
+ * many requests. *serial gets the split's step with its parts run one
+ * after the other (may be NULL). */
 int placement_pick_layers_at(PlacementLayers *pl, const PlacementProbe *pr, int n, int rows,
-                             double margin, double step[2]);
+                             double *serial);
 
 /* 1 when serving on both devices at once (tokens per second both_tps, the
  * two together) beats the GPU alone (gpu_tps) by more than margin, else 0.
@@ -95,6 +77,32 @@ int placement_pick_layers_at(PlacementLayers *pl, const PlacementProbe *pr, int 
  * is a model, so a small predicted gain is not taken. */
 #define PLACEMENT_DATA_MARGIN 0.10
 int placement_pick_data(double gpu_tps, double both_tps, double margin);
+
+/* auto, a model that runs whole on either device (2026-11-17): which
+ * devices serve it. A GPU can be slower than the CPU beside it (arnold's
+ * GTX 1050 Ti on NVK: SmolLM2-1.7B 240 ms a decode step at 1 row against
+ * the CPU's 78), so the CPU alone is a choice too. */
+enum { PLACEMENT_GPU = 0, PLACEMENT_CPU = 1, PLACEMENT_DATA = 2 };
+
+/* The probe of both whole-model copies: decode step cost lines with seconds
+ * per row in per_layer (placement_mix_tps), measured alone; drag_gpu is how
+ * much slower the GPU's steps ran with the CPU busy beside it, drag_cpu the
+ * reverse (>= 1). slots: --parallel. cpu_ok: the CPU alone may be chosen
+ * (not with an explicit --gpu-layers). */
+typedef struct {
+    int slots, cpu_ok;
+    PlacementCost gpu, cpu;
+    double drag_gpu, drag_cpu;
+} PlacementFit;
+
+/* PLACEMENT_DATA when both devices serving their own requests at once
+ * (each slowed by its drag) beat the faster device alone by more than
+ * margin (and slots > 1); else PLACEMENT_CPU when the CPU alone beats the
+ * GPU alone by more than margin (and cpu_ok); else PLACEMENT_GPU. tps
+ * gets the GPU alone, the CPU alone and data's tokens per second at
+ * `slots` requests (may be NULL); *cpu_rows data's best count of requests
+ * on the CPU (may be NULL). */
+int placement_pick_fit(const PlacementFit *f, double margin, double tps[3], int *cpu_rows);
 
 /* A split's step at `rows` rows: the pipeline's two groups of rows / 2
  * each run their CPU and GPU stages beside each other's, so a round of two

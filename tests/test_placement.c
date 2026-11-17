@@ -35,40 +35,59 @@ static void test_pick_split(void) {
     TEST_ASSERT_EQ(g, 4, "slow GPU: 4 layers (cpu 18 ms, gpu 16 ms)");
 }
 
-static void test_pick_layers(void) {
-    double step[2];
-    /* floki, SmolLM2-1.7B Q8_0 at --parallel 32 (review F9): 32 x 1024
-     * positions do not fit the RTX with the whole model, but its weights
-     * do. Probe at 16 rows: CPU 8.84 ms a layer, GPU 0.37 ms a layer +
-     * 2.11 ms. The best split (20 on the GPU) takes 35.4 + 9.5 ms against
-     * 11.0 ms for all 24 layers on the GPU: the whole model. */
-    PlacementLayers rtx = { 24, 20, 1, { 0.00884, 0 }, { 0.00037, 0.00211 } };
-    TEST_ASSERT_EQ(placement_pick_layers(&rtx, PLACEMENT_SPLIT_MARGIN, step), 24,
-                   "RTX 1.7B c32: the whole model, its context cut");
-    TEST_ASSERT(fabs(step[0] - 0.04487) < 1e-6 && fabs(step[1] - 0.01099) < 1e-6, "its two predicted steps");
-    /* The same probe when the whole model does not fit (the 7B): split. */
-    rtx.whole_fits = 0;
-    TEST_ASSERT_EQ(placement_pick_layers(&rtx, PLACEMENT_SPLIT_MARGIN, step), 20,
-                   "whole model does not fit: the split");
-    TEST_ASSERT(step[1] == 0, "no whole-model step then");
-    /* A weak GPU (3 ms a layer + 2 ms) beside a CPU at 1 ms a layer: 5
-     * layers on the GPU (CPU 19 ms, GPU 17 ms) take 36 ms serially
-     * against 74 ms for the whole model: the split, even though it fits. */
-    PlacementLayers weak = { 24, 20, 1, { 0.001, 0 }, { 0.003, 0.002 } };
-    TEST_ASSERT_EQ(placement_pick_layers(&weak, PLACEMENT_SPLIT_MARGIN, step), 5, "weak GPU: the split");
-    /* CPU 2 ms a layer, GPU 1 ms: the pipeline's best (16 on the GPU, 16
-     * ms a stage) would beat 24 ms, but serially it takes 32: the whole
-     * model (only a pipeline could win, and that is data mode's place). */
-    PlacementLayers half = { 24, 20, 1, { 0.002, 0 }, { 0.001, 0 } };
-    TEST_ASSERT_EQ(placement_pick_layers(&half, PLACEMENT_SPLIT_MARGIN, step), 24,
-                   "a split that wins only as a pipeline: the whole model");
-    /* The margin, with that weak GPU (whole model 74 ms): a CPU at 2.8 ms
-     * a layer gives a split (11 on the GPU) of 71.4 ms, 3.5% faster: the
-     * whole model. At 2.2 ms (10 on the GPU) 62.8 ms, 15% faster: split. */
-    PlacementLayers m4 = { 24, 20, 1, { 0.0028, 0 }, { 0.003, 0.002 } };
-    TEST_ASSERT_EQ(placement_pick_layers(&m4, PLACEMENT_SPLIT_MARGIN, step), 24, "a split 3.5% faster: the whole model");
-    PlacementLayers m15 = { 24, 20, 1, { 0.0022, 0 }, { 0.003, 0.002 } };
-    TEST_ASSERT_EQ(placement_pick_layers(&m15, PLACEMENT_SPLIT_MARGIN, step), 10, "a split 15% faster: the split");
+static void test_pick_fit(void) {
+    double tps[3];
+    int m = 0;
+    /* floki, SmolLM2-1.7B Q8_0 at --parallel 32 (review F9): the RTX takes
+     * 10.8 ms + 0.65 ms a row, the CPU 34.7 ms at 1 row and 237.6 at 16.
+     * The GPU alone, with a context cut to fit (master's behaviour). */
+    PlacementFit rtx = { 32, 1, placement_cost_fit(1, 0.0108, 16, 0.0206),
+                         placement_cost_fit(1, 0.0347, 16, 0.2376), 1.09, 1.0 };
+    TEST_ASSERT_EQ(placement_pick_fit(&rtx, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_GPU,
+                   "RTX 1.7B c32: the GPU alone");
+    TEST_ASSERT(tps[PLACEMENT_GPU] > 1000 && tps[PLACEMENT_CPU] < 100, "its rates");
+    /* arnold, the same model: the GTX 1050 Ti on NVK takes 240 ms at 1 row
+     * and 1284 at 16, the CPU 78 and 437 (quiet host); running both slows
+     * the CPU's steps 8%. At 16 requests the CPU alone gives 36.6 tok/s,
+     * the GPU 12.5, and 10 on the CPU with 6 on the GPU 41.8: data. */
+    PlacementFit nvk = { 16, 1, placement_cost_fit(1, 0.240, 16, 1.284),
+                         placement_cost_fit(1, 0.0777, 16, 0.437), 1.0, 1.08 };
+    TEST_ASSERT_EQ(placement_pick_fit(&nvk, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_DATA,
+                   "arnold 1.7B c16: data");
+    TEST_ASSERT(fabs(tps[PLACEMENT_CPU] - 16 / 0.437) < 0.05 && fabs(tps[PLACEMENT_GPU] - 16 / 1.284) < 0.05,
+                "the two devices alone at 16 rows");
+    TEST_ASSERT_EQ(m, 10, "data: 10 of the 16 on the CPU");
+    /* If feeding the GPU slowed the CPU by 25%, the mix would give 37.5:
+     * 2% over the CPU alone, so the CPU alone. */
+    nvk.drag_cpu = 1.25;
+    TEST_ASSERT_EQ(placement_pick_fit(&nvk, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_CPU,
+                   "the GPU's thread drags the CPU 25%: the CPU alone");
+    /* With an explicit --gpu-layers (cpu_ok 0) the CPU alone is not a
+     * choice; data still is, as it keeps the whole model on the GPU. */
+    nvk.cpu_ok = 0;
+    TEST_ASSERT_EQ(placement_pick_fit(&nvk, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_DATA,
+                   "cpu_ok 0: data (3x the GPU alone)");
+    nvk.slots = 1;
+    TEST_ASSERT_EQ(placement_pick_fit(&nvk, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_GPU,
+                   "cpu_ok 0, one request: the GPU alone, however slow");
+    nvk.cpu_ok = 1;
+    TEST_ASSERT_EQ(placement_pick_fit(&nvk, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_CPU,
+                   "one request: the CPU alone (12.9 against 4.2 tok/s)");
+    /* Two devices of about the same speed and no drag: data, with the
+     * requests split about evenly. */
+    PlacementFit even = { 16, 1, { 0.020, 0.040 }, { 0.022, 0.040 }, 1.0, 1.0 };
+    TEST_ASSERT_EQ(placement_pick_fit(&even, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_DATA, "even: data");
+    TEST_ASSERT(m >= 6 && m <= 10, "even: about half the requests on the CPU");
+    /* Data must beat the better device alone: a mix that beats the slow
+     * GPU 3.5x but the CPU alone by 2% is the CPU alone. */
+    PlacementFit near = { 16, 1, { 0.080, 0.2 }, { 0.026, 0.02 }, 1.0, 1.25 };
+    TEST_ASSERT_EQ(placement_pick_fit(&near, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_CPU,
+                   "data over the slow GPU, not over the CPU: the CPU alone");
+    TEST_ASSERT(tps[PLACEMENT_DATA] > tps[PLACEMENT_GPU] * 1.1 &&
+                tps[PLACEMENT_DATA] < tps[PLACEMENT_CPU] * 1.1, "the rates that make it so");
+    /* One request: never data (nothing to share). */
+    even.slots = 1;
+    TEST_ASSERT(placement_pick_fit(&even, PLACEMENT_DATA_MARGIN, tps, &m) != PLACEMENT_DATA, "1 request: not data");
 }
 
 static void test_pick_layers_at(void) {
@@ -94,21 +113,16 @@ static void test_pick_layers_at(void) {
     placement_costs_at(down, 2, 16, &c, &g);
     TEST_ASSERT(c.per_layer == 0 && c.fixed == 0, "a falling line extrapolated: clamped at 0");
 
-    /* 24 layers, the GPU holds 20 with the full context, the whole model
-     * with a shorter one. 1 request: the best split (15 on the GPU) takes
-     * 13.5 + 13 ms serially against 20.2 for the whole model on the GPU.
-     * 4: 24 + 25 against 49, no gain. 16: 9 on the GPU, 60 + 55 against
-     * 145: the split. */
-    double step[2];
-    PlacementLayers pl = { 24, 20, 1, { 0, 0 }, { 0, 0 } };
-    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 1, PLACEMENT_SPLIT_MARGIN, step), 24,
-                   "1 request: the whole model on the GPU");
-    TEST_ASSERT(fabs(step[1] - 0.0202) < 1e-9, "its step");
-    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 4, PLACEMENT_SPLIT_MARGIN, step), 24,
-                   "4 requests: the split ties the whole model: whole");
-    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 16, PLACEMENT_SPLIT_MARGIN, step), 9,
-                   "16 requests: 9 layers on the GPU");
-    TEST_ASSERT(fabs(step[0] - 0.115) < 1e-9 && fabs(step[1] - 0.145) < 1e-9, "its two steps");
+    /* 24 layers, the GPU holds at most 20. 1 request: the GPU faster per
+     * layer, 15 there (CPU 13.5 ms, GPU 13). 16 requests: the GPU slower
+     * per layer, 9 there (CPU 60 ms, GPU 55; serially 115). */
+    double serial = 0;
+    PlacementLayers pl = { 24, 20, { 0, 0 }, { 0, 0 } };
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 1, &serial), 15, "1 request: 15 layers on the GPU");
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 16, &serial), 9, "16 requests: 9");
+    TEST_ASSERT(fabs(serial - 0.115) < 1e-9, "its serial step");
+    pl.g_max = 6;
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 16, &serial), 6, "VRAM holds 6: 6");
 }
 
 static void test_pick_data(void) {
@@ -234,7 +248,7 @@ int main(void) {
     RUN_TEST(test_mix);
     RUN_TEST(test_cost_fit);
     RUN_TEST(test_pick_split);
-    RUN_TEST(test_pick_layers);
+    RUN_TEST(test_pick_fit);
     RUN_TEST(test_pick_layers_at);
     RUN_TEST(test_pick_data);
     TEST_SUMMARY();

@@ -3,6 +3,8 @@
  */
 #include "engine/placement.h"
 
+#include <stddef.h>
+
 PlacementCost placement_cost_fit(int a, double t_a, int b, double t_b) {
     PlacementCost c = { 0.0, t_a };
     if (a == b) return c;
@@ -37,15 +39,6 @@ int placement_pick_split(int n, int g_min, int g_max, PlacementCost cpu, Placeme
     return best;
 }
 
-int placement_pick_layers(const PlacementLayers *pl, double margin, double step[2]) {
-    double pipe = 0;
-    int n = pl->n, g = placement_pick_split(n, 1, pl->g_max, pl->cpu, pl->gpu, &pipe);
-    step[0] = cost_at(pl->cpu, n - g) + cost_at(pl->gpu, g);
-    step[1] = pl->whole_fits ? cost_at(pl->gpu, n) : 0;
-    if (!pl->whole_fits || g >= n) return g;
-    return step[0] > 0 && step[0] * (1.0 + margin) < step[1] ? g : n;
-}
-
 /* Linear in rows through (r0, a) and (r1, b), clamped at 0. */
 static double lerp_rows(int r0, double a, int r1, double b, int rows) {
     double v = r1 == r0 ? a : a + (b - a) * (double)(rows - r0) / (double)(r1 - r0);
@@ -66,13 +59,34 @@ void placement_costs_at(const PlacementProbe *pr, int n, int rows, PlacementCost
 }
 
 int placement_pick_layers_at(PlacementLayers *pl, const PlacementProbe *pr, int n, int rows,
-                             double margin, double step[2]) {
+                             double *serial) {
     placement_costs_at(pr, n, rows, &pl->cpu, &pl->gpu);
-    return placement_pick_layers(pl, margin, step);
+    int g = placement_pick_split(pl->n, 1, pl->g_max, pl->cpu, pl->gpu, NULL);
+    if (serial) *serial = cost_at(pl->cpu, pl->n - g) + cost_at(pl->gpu, g);
+    return g;
 }
 
 int placement_pick_data(double gpu_tps, double both_tps, double margin) {
     return gpu_tps > 0 && both_tps > gpu_tps * (1.0 + margin);
+}
+
+int placement_pick_fit(const PlacementFit *f, double margin, double tps[3], int *cpu_rows) {
+    double t[3] = { 0, 0, 0 };
+    int m = 0, n = f->slots > 0 ? f->slots : 1;
+    t[PLACEMENT_GPU] = (double)n / cost_at(f->gpu, n);
+    t[PLACEMENT_CPU] = (double)n / cost_at(f->cpu, n);
+    if (n > 1) {
+        PlacementCost g = { f->gpu.per_layer * f->drag_gpu, f->gpu.fixed * f->drag_gpu };
+        PlacementCost c = { f->cpu.per_layer * f->drag_cpu, f->cpu.fixed * f->drag_cpu };
+        t[PLACEMENT_DATA] = placement_mix_tps(n, g, c, &m);
+    }
+    if (tps) for (int i = 0; i < 3; i++) tps[i] = t[i];
+    if (cpu_rows) *cpu_rows = m;
+    int alone = f->cpu_ok && placement_pick_data(t[PLACEMENT_GPU], t[PLACEMENT_CPU], margin)
+              ? PLACEMENT_CPU : PLACEMENT_GPU;
+    /* Data's mix has at least one request on the CPU and may have none on
+     * the GPU: it must beat the better device alone, not only the GPU. */
+    return placement_pick_data(t[alone], t[PLACEMENT_DATA], margin) ? PLACEMENT_DATA : alone;
 }
 
 double placement_mix_tps(int slots, PlacementCost gpu, PlacementCost cpu, int *cpu_rows) {
