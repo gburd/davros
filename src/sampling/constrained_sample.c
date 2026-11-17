@@ -50,12 +50,20 @@ int sample_grammar_chain(float *logits, int vocab_size, GbnfState *gs,
     if (!vt || !allowed) return -1;
     memset(allowed, 0, (size_t)n);
     if (gbnf_state_allowed(gs, vt, allowed) != 0) return -1;
-    int can_end = gbnf_state_can_end(gs);
+    /* End-of-generation tokens: allowed exactly where the grammar may end,
+     * whatever their text (set by id, not by a test per token: the
+     * vocabulary is up to 256k entries and this runs every step). */
+    unsigned char can_end = (unsigned char)gbnf_state_can_end(gs);
+    if (t->eos_token_id >= 0 && t->eos_token_id < n) allowed[t->eos_token_id] = can_end;
+    for (int i = 0; i < t->n_eos; i++)
+        if (t->eos_list[i] >= 0 && t->eos_list[i] < n) allowed[t->eos_list[i]] = can_end;
+    if (chat_stops)
+        for (int i = 0; i < t->vocab_size; i++)
+            if (chat_stops[i]) allowed[i] = can_end;
     int any = 0;
     for (int i = 0; i < vocab_size; i++) {
-        int ok = tokenizer_is_eog(t, i, chat_stops) ? can_end : allowed[i];
-        if (!ok) logits[i] = -INFINITY;
-        any |= ok && logits[i] > -INFINITY;
+        if (!allowed[i]) logits[i] = -INFINITY;
+        else any |= logits[i] > -INFINITY;
     }
     if (!any) return -1;
     int next = sampler_chain_finish(logits, vocab_size, ss, rng_state);

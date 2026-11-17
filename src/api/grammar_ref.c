@@ -11,6 +11,11 @@
 GrammarRef *grammar_ref_from_gbnf(char *text, char *err, size_t err_size) {
     if (!text) { if (err && err_size) snprintf(err, err_size, "out of memory"); return NULL; }
     GbnfGrammar *g = gbnf_compile(text, err, err_size);
+    /* A grammar whose start already passes a run-time limit is refused
+     * here, with its reason, not when a session starts. */
+    GbnfState *probe = g ? gbnf_state_new(g, err, err_size) : NULL;
+    if (g && !probe) { gbnf_free(g); g = NULL; }
+    gbnf_state_free(probe);
     GrammarRef *r = g ? (GrammarRef *)calloc(1, sizeof(*r)) : NULL;
     if (!r) {
         if (g && err && err_size) snprintf(err, err_size, "out of memory");

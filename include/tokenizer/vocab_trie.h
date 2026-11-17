@@ -45,6 +45,11 @@ void vocab_trie_walk(const TnVocabTrie *vt, const TnTrieVisitor *v, unsigned cha
 /* The longest token text in bytes (the deepest depth a walk reaches). */
 int vocab_trie_max_depth(const TnVocabTrie *vt);
 
+/* The vocabulary size the trie was built for, and a number no other trie
+ * built in this process has (a key for caches of walk results). */
+int vocab_trie_n_tokens(const TnVocabTrie *vt);
+unsigned long long vocab_trie_serial(const TnVocabTrie *vt);
+
 void vocab_trie_free(TnVocabTrie *vt);
 
 #endif /* TN_VOCAB_TRIE_H */

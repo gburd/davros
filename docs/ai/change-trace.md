@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — Per-state mask caches (wip/grammar)
+- Inside a string the trie walk visits nearly the whole vocabulary (1.5 ms on 49k tokens, 4.7 ms
+  on Qwen3's 152k). `gbnf.c` keeps each state's mask as a bitset (16 MB per session, dropped when
+  full); `fsm.c` keeps the last 4 masks per thread keyed by the whole `JsonGrammarState`.
+- `sample_grammar_chain` called `tokenizer_is_eog` for every token every step (a scan of the EOG
+  list per id): 2-3 ms on 152k tokens. EOG tokens are now set by id.
+- Measured (c7i.8xlarge, `taskset -c 16-23`, 8 threads, Qwen3-0.6B Q8_0, 3 requests x 2 rounds):
+  plain 75.0-75.8 tok/s; json_object 74.2-75.2 (master cd7b297: 39.4-43.5); json_schema
+  74.1-76.1 (before this change 55-61). `make bench-grammar` prints first-visit and cached times.
+
 ### 2026-11-16 — tools and tool_choice (wip/grammar, ROADMAP 3.4)
 - `api/tool_calls.c`: format from the template (`<tool_call>` hermes, Llama 3 JSON and
   `<|python_tag|>`, Mistral `[TOOL_CALLS]` array and `[ARGS]` forms), tools normalisation,

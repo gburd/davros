@@ -80,7 +80,11 @@ int main(int argc, char **argv) {
     float *b = (float *)malloc((size_t)t.vocab_size * sizeof(float));
     unsigned char *allowed = (unsigned char *)malloc((size_t)t.vocab_size);
     int bad = 0, done = 0;
-    printf("%-28s %12s %12s %12s %8s\n", "point", "decode us", "trie us", "gbnf us", "allowed");
+    /* Both masks cache per state: the first call at a point is a trie walk
+     * ("first"), the repeats are cache hits ("again"), as when a
+     * generation stays inside a string. */
+    printf("%-18s %10s %10s %10s %10s %10s %8s\n", "point", "decode us", "trie 1st", "trie again",
+           "gbnf 1st", "gbnf again", "allowed");
     for (size_t k = 0; k < sizeof(at) / sizeof(at[0]); k++) {
         FSMState fsm;
         fsm_init(&fsm);
@@ -88,8 +92,8 @@ int main(int argc, char **argv) {
         if (gbnf_state_accept(gs, doc + done, (size_t)(at[k] - done)) != 0) { fprintf(stderr, "gbnf\n"); return 2; }
         done = at[k];
         int prev = 100;   /* any token but BOS */
-        double td = 0, tt = 0, tg = 0;
-        for (int r = 0; r < reps; r++) {
+        double td = 0, tt = 0, tg = 0, tt1 = 0, tg1 = 0;
+        for (int r = 0; r < reps + 1; r++) {
             for (int i = 0; i < t.vocab_size; i++) a[i] = b[i] = 0.0f;
             double s0 = now_us();
             mask_by_decode(&fsm, &t, prev, a, t.vocab_size);
@@ -99,6 +103,7 @@ int main(int argc, char **argv) {
             memset(allowed, 0, (size_t)t.vocab_size);
             gbnf_state_allowed(gs, vt, allowed);
             double s3 = now_us();
+            if (r == 0) { tt1 = s2 - s1; tg1 = s3 - s2; continue; }
             td += s1 - s0; tt += s2 - s1; tg += s3 - s2;
         }
         int n_ok = 0;
@@ -108,7 +113,8 @@ int main(int argc, char **argv) {
         }
         char label[40];
         snprintf(label, sizeof(label), "after %d bytes", at[k]);
-        printf("%-28s %12.1f %12.1f %12.1f %8d\n", label, td / reps, tt / reps, tg / reps, n_ok);
+        printf("%-18s %10.1f %10.1f %10.1f %10.1f %10.1f %8d\n", label, td / reps, tt1, tt / reps, tg1,
+               tg / reps, n_ok);
     }
     printf(bad ? "MISMATCH: %d tokens differ\n" : "decode and trie masks agree\n", bad);
     free(a); free(b); free(allowed);

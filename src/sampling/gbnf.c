@@ -39,6 +39,7 @@ typedef struct {
     uint32_t hash;
     int      can_end;     /* holds the empty stack */
     int32_t *ascii;       /* code point < 128 -> state, ST_UNKNOWN until computed */
+    uint64_t *mask;       /* the tokens allowed here (bit per token), once computed */
 } GbSet;
 
 typedef struct {
@@ -70,6 +71,8 @@ struct GbnfState {
     uint32_t  cap_todo, cap_out, n_out;
 
     long long work;                 /* stack operations in this call */
+    unsigned long long mask_trie;   /* vocab_trie_serial of the cached masks */
+    size_t    mask_bytes;           /* bytes in the cached masks */
     int32_t   cur;                  /* the current state */
     uint32_t  partial;              /* bits of an unfinished UTF-8 character */
     int       n_remain;             /* its bytes still to come */
@@ -279,6 +282,7 @@ static int32_t intern_out(GbnfState *st) {
     s->hash = h;
     s->can_end = st->out[0] == 0;
     s->ascii = NULL;
+    s->mask = NULL;
     memcpy(st->set_pool + s->off, st->out, st->n_out * sizeof(uint32_t));
     st->pool_used += st->n_out;
     st->set_hash[i] = st->n_sets + 1;
@@ -407,7 +411,8 @@ static int step_byte(GbnfState *st, const ByteState *in, unsigned char b, ByteSt
 /* ── Compaction ─────────────────────────────────────────────────────────── */
 
 static void clear_caches(GbnfState *st) {
-    for (uint32_t i = 0; i < st->n_sets; i++) free(st->sets[i].ascii);
+    for (uint32_t i = 0; i < st->n_sets; i++) { free(st->sets[i].ascii); free(st->sets[i].mask); }
+    st->mask_bytes = 0;
     st->n_sets = 0;
     st->pool_used = 0;
     if (st->set_hash) memset(st->set_hash, 0, st->set_hash_cap * sizeof(uint32_t));
@@ -494,7 +499,7 @@ GbnfState *gbnf_state_new(const GbnfGrammar *g, char *err, size_t err_size) {
 
 void gbnf_state_free(GbnfState *st) {
     if (!st) return;
-    for (uint32_t i = 0; i < st->n_sets; i++) free(st->sets[i].ascii);
+    for (uint32_t i = 0; i < st->n_sets; i++) { free(st->sets[i].ascii); free(st->sets[i].mask); }
     free(st->nodes);
     free(st->node_hash);
     free(st->seen);
@@ -558,9 +563,45 @@ static int walk_enter(void *ctx, int depth, unsigned char byte) {
     return rc > 0;
 }
 
+/* At a state with no half-done character the mask depends on the state
+ * alone, so it is kept per state as a bitset (XGrammar caches per state
+ * too); a generation that returns to a state (inside a string, between
+ * values) then costs one pass over the bitset instead of a trie walk. */
+static int mask_from_cache(GbnfState *st, const TnVocabTrie *vt, unsigned char *allowed) {
+    const GbSet *s = &st->sets[st->cur];
+    if (st->n_remain != 0 || !s->mask || st->mask_trie != vocab_trie_serial(vt)) return 0;
+    int n = vocab_trie_n_tokens(vt);
+    for (int w = 0; w * 64 < n; w++) {
+        uint64_t bits = s->mask[w];
+        if (bits == ~0ull && w * 64 + 64 <= n) { memset(allowed + w * 64, 1, 64); continue; }
+        for (int b = 0; bits; b++, bits >>= 1)
+            if (bits & 1) allowed[w * 64 + b] = 1;
+    }
+    return 1;
+}
+
+static void mask_to_cache(GbnfState *st, const TnVocabTrie *vt, const unsigned char *allowed) {
+    if (st->n_remain != 0) return;
+    int n = vocab_trie_n_tokens(vt);
+    size_t words = ((size_t)n + 63) / 64;
+    /* Another vocabulary, or the budget is spent: start over. */
+    if (st->mask_trie != vocab_trie_serial(vt) || st->mask_bytes + words * 8 > GBNF_MAX_MASK_BYTES) {
+        for (uint32_t i = 0; i < st->n_sets; i++) { free(st->sets[i].mask); st->sets[i].mask = NULL; }
+        st->mask_bytes = 0;
+        st->mask_trie = vocab_trie_serial(vt);
+    }
+    if (words * 8 > GBNF_MAX_MASK_BYTES) return;
+    uint64_t *m = (uint64_t *)calloc(words, sizeof(uint64_t));
+    if (!m) return;
+    for (int i = 0; i < n; i++) if (allowed[i]) m[i / 64] |= 1ull << (i % 64);
+    st->sets[st->cur].mask = m;
+    st->mask_bytes += words * 8;
+}
+
 int gbnf_state_allowed(GbnfState *st, const TnVocabTrie *vt, unsigned char *allowed) {
     if (st->failed || compact(st) < 0) return -1;
     st->work = 0;
+    if (mask_from_cache(st, vt, allowed)) return 0;
     int depth = vocab_trie_max_depth(vt);
     ByteState *lv = (ByteState *)malloc((size_t)(depth + 1) * sizeof(ByteState));
     if (!lv) { set_fail(st, "out of memory"); return -1; }
@@ -571,7 +612,9 @@ int gbnf_state_allowed(GbnfState *st, const TnVocabTrie *vt, unsigned char *allo
     TnTrieVisitor v = { walk_enter, NULL, &w };
     vocab_trie_walk(vt, &v, allowed);
     free(lv);
-    return w.failed ? -1 : 0;
+    if (w.failed) return -1;
+    mask_to_cache(st, vt, allowed);
+    return 0;
 }
 
 const char *gbnf_state_error(const GbnfState *st) {

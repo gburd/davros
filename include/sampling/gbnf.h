@@ -26,9 +26,10 @@
  * recursion is an error), repetitions as llama.cpp's (2000). At run time a
  * state holds at most GBNF_MAX_STACKS stacks, a session at most
  * GBNF_MAX_NODES stack nodes, GBNF_MAX_STATES states holding GBNF_MAX_POOL
- * stacks in all, and GBNF_MAX_TRANS cached transitions (about 45 MB at
- * most; the caches are rebuilt from the current state once one passes half
- * its limit), and one call at most
+ * stacks in all and GBNF_MAX_TRANS cached transitions (the caches are
+ * rebuilt from the current state once one passes half its limit), and
+ * GBNF_MAX_MASK_BYTES of cached token masks (dropped when full): about 60
+ * MB at most. One call does at most
  * GBNF_MAX_WORK stack operations. Past a run-time limit the state fails
  * (gbnf_state_error) instead of growing.
  */
@@ -46,6 +47,7 @@
 #define GBNF_MAX_POOL    (1u << 22)
 #define GBNF_MAX_TRANS   (1u << 18)
 #define GBNF_MAX_WORK    (20ll * 1000 * 1000)
+#define GBNF_MAX_MASK_BYTES (16u << 20)   /* per-state token masks kept (gbnf_state_allowed) */
 
 /* Grammar elements, llama.cpp's llama_gretype. */
 typedef enum {
@@ -98,7 +100,9 @@ int gbnf_state_accept(GbnfState *st, const char *bytes, size_t n);
 int gbnf_state_can_end(const GbnfState *st);
 
 /* Sets allowed[id] = 1 for every token of the trie whose whole text can
- * follow the current state. Returns 0, or -1 when a limit failed the state. */
+ * follow the current state (allowed must start zeroed). The result is
+ * cached per state, so a state met again costs one pass over a bitset.
+ * Returns 0, or -1 when a limit failed the state. */
 int gbnf_state_allowed(GbnfState *st, const struct TnVocabTrie *vt, unsigned char *allowed);
 
 /* Why the state failed ("" if it did not). */

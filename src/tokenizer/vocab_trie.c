@@ -22,7 +22,12 @@ struct TnVocabTrie {
     uint32_t  n_nodes;
     int32_t  *tok_next;
     int       max_depth;
+    int       n_tokens;
+    unsigned long long serial;
 };
+
+static pthread_mutex_t g_trie_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long long g_trie_serial;   /* under g_trie_lock */
 
 /* A token's decoded text while building. */
 typedef struct {
@@ -50,6 +55,7 @@ static TnVocabTrie *trie_from_sorted(const TrieEntry *e, int n, size_t total_byt
     vt->tok_next = (int32_t *)malloc((size_t)(vocab > 0 ? vocab : 1) * sizeof(int32_t));
     if (!vt->nodes || !vt->tok_next) { vocab_trie_free(vt); return NULL; }
     for (int i = 0; i < vocab; i++) vt->tok_next[i] = -1;
+    vt->n_tokens = vocab;
     uint32_t open[512];          /* node index per depth on the current path */
     uint32_t nn = 1;
     vt->nodes[0].depth = 0;
@@ -120,12 +126,11 @@ out:
     return vt;
 }
 
-static pthread_mutex_t g_trie_lock = PTHREAD_MUTEX_INITIALIZER;
 
 const TnVocabTrie *tokenizer_vocab_trie(Tokenizer *t) {
     if (!t || !t->vocab) return NULL;
     pthread_mutex_lock(&g_trie_lock);
-    if (!t->trie) t->trie = trie_build(t);
+    if (!t->trie && (t->trie = trie_build(t)) != NULL) t->trie->serial = ++g_trie_serial;
     TnVocabTrie *vt = t->trie;
     pthread_mutex_unlock(&g_trie_lock);
     return vt;
@@ -155,6 +160,14 @@ void vocab_trie_walk(const TnVocabTrie *vt, const TnTrieVisitor *v, unsigned cha
 
 int vocab_trie_max_depth(const TnVocabTrie *vt) {
     return vt ? vt->max_depth : 0;
+}
+
+int vocab_trie_n_tokens(const TnVocabTrie *vt) {
+    return vt ? vt->n_tokens : 0;
+}
+
+unsigned long long vocab_trie_serial(const TnVocabTrie *vt) {
+    return vt ? vt->serial : 0;
 }
 
 void vocab_trie_free(TnVocabTrie *vt) {

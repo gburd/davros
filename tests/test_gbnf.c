@@ -250,6 +250,10 @@ static void check_gbnf_mask(const GbnfGrammar *g, Tokenizer *t, const char *pref
         }
     }
     TEST_ASSERT(agree, "gbnf trie mask == brute-force decode");
+    unsigned char again[N_PIECES];
+    memset(again, 0, sizeof(again));
+    TEST_ASSERT(gbnf_state_allowed(st, tokenizer_vocab_trie(t), again) == 0 &&
+                memcmp(again, allowed, sizeof(again)) == 0, "the cached mask equals the walk");
     gbnf_state_free(st);
 }
 
@@ -278,6 +282,9 @@ static void check_fsm_document(Tokenizer *t, const int *doc, int n, const char *
     int agree = 1;
     int prev = -1;
     for (int k = 0; k <= n && agree; k++) {
+        for (int i = 0; i < vocab; i++) a[i] = 0.0f;
+        fsm_compute_token_mask(&fsm, t, prev, a, vocab);
+        /* Twice: the second comes from the per-state cache. */
         for (int i = 0; i < vocab; i++) a[i] = 0.0f;
         fsm_compute_token_mask(&fsm, t, prev, a, vocab);
         JsonGrammarState g0 = fsm.json;
