@@ -92,8 +92,12 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
 ## Features
 
 - Web chat and an OpenAI-compatible `/v1/chat/completions`, with streaming, cancel, optional API
-  key and CORS, `/metrics`, and `--parallel N` to serve several users at once (batched for dense, Qwen3, Mixtral
-  and Qwen3-MoE models)
+  key and CORS, `/metrics`, and `--parallel N` to serve several users at once (batched for
+  dense, Qwen3, Mixtral and Qwen3-MoE models)
+- With `--parallel`, dense models keep their KV in one pool of blocks: memory follows the
+  tokens held, a prompt prefix shared by several requests is computed once, and when the pool
+  runs out the newest request is preempted and recomputed later (`--max-batched-tokens` and
+  `--max-seqs` bound a step)
 - Sampling controls, JSON mode (`--json`), speculative decoding (`--draft-model`), best-of-N
   (`--best-of`) and tree search (`--mcts`)
 - LoRA adapters (`--lora`), image input (`--vision`), RAG memory (`--memory-db`), a tool-use agent

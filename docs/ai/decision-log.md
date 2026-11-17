@@ -1,8 +1,21 @@
 # Decision Log — davros
 
 > Timestamped architectural / tooling / workflow / process decisions. Newest first.
-> Read at session start. Last updated: 2026-11-16. Entries before 2026-11-08 were written for
+> Read at session start. Last updated: 2026-11-17. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
+
+### 2026-11-17 — Paged KV: block size, preemption order, what stays contiguous
+
+- 16 positions per block: 32 measured the same on decode (34.72 against 34.64 tok/s), and
+  smaller blocks share more of a prefix.
+- One pool for every `--parallel` slot, sized from the existing KV budget; a request starts
+  once its prompt fits instead of reserving prompt plus `max_tokens`.
+- When a block runs out, the newest running job not yet planned for the step is preempted
+  and recomputed (vLLM's order); `--max-seqs` takes the oldest first. Idle cached blocks are
+  bounded by `--prompt-cache-mb`.
+- PromptStore stays for sequential serving and contiguous slots. Qwen3's QK-norm cache, MLA,
+  Qwen3.5, Mamba, device parts and `--kv-offload` stay contiguous for now: each keeps its own
+  layout, and moving them is separate work.
 
 ### 2026-11-16 — Placement: the rules `--placement auto` follows
 
