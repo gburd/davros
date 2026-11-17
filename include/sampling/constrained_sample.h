@@ -39,4 +39,20 @@ int sample_constrained_chain(float *logits, int vocab_size, FSMState *fsm,
                              const WatermarkConfig *wm,
                              unsigned long long *rng_state);
 
+/*
+ * The same for a GBNF grammar (sampling/gbnf.h): a token is allowed when
+ * its whole text can follow the grammar's state, an end-of-generation token
+ * (EOS, the EOG set, `chat_stops`) when the grammar may end. Advances the
+ * state by the token chosen. Returns the token, or -1 when no token is
+ * allowed or a grammar limit failed the state (the caller ends the
+ * generation; gbnf_state_error says why).
+ */
+struct GbnfState;
+int sample_grammar_chain(float *logits, int vocab_size, struct GbnfState *gs,
+                         Tokenizer *t, const unsigned char *chat_stops,
+                         const SamplerSettings *ss,
+                         const int *history, int n_history,
+                         const WatermarkConfig *wm, int prev_token,
+                         unsigned long long *rng_state);
+
 #endif /* TN_CONSTRAINED_SAMPLE_H */

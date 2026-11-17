@@ -1,0 +1,50 @@
+/*
+ * api/grammar_ref.c — see api/grammar_ref.h.
+ */
+#include "api/grammar_ref.h"
+#include "api/json_schema.h"
+#include "api/json_value.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+GrammarRef *grammar_ref_from_gbnf(char *text, char *err, size_t err_size) {
+    if (!text) { if (err && err_size) snprintf(err, err_size, "out of memory"); return NULL; }
+    GbnfGrammar *g = gbnf_compile(text, err, err_size);
+    GrammarRef *r = g ? (GrammarRef *)calloc(1, sizeof(*r)) : NULL;
+    if (!r) {
+        if (g && err && err_size) snprintf(err, err_size, "out of memory");
+        gbnf_free(g);
+        free(text);
+        return NULL;
+    }
+    atomic_init(&r->refs, 1);
+    r->grammar = g;
+    r->text = text;
+    return r;
+}
+
+GrammarRef *grammar_ref_from_schema(const char *schema_json, char *err, size_t err_size) {
+    char jerr[128];
+    JsonValue *schema = json_value_parse(schema_json, strlen(schema_json), NULL, jerr, sizeof(jerr));
+    if (!schema) {
+        if (err && err_size) snprintf(err, err_size, "the schema is not valid JSON (%s)", jerr);
+        return NULL;
+    }
+    char *text = json_schema_to_gbnf(schema, err, err_size);
+    json_value_free(schema);
+    if (!text) return NULL;
+    return grammar_ref_from_gbnf(text, err, err_size);
+}
+
+GrammarRef *grammar_ref_retain(GrammarRef *r) {
+    if (r) atomic_fetch_add(&r->refs, 1);
+    return r;
+}
+
+void grammar_ref_release(GrammarRef *r) {
+    if (!r || atomic_fetch_sub(&r->refs, 1) != 1) return;
+    gbnf_free(r->grammar);
+    free(r->text);
+    free(r);
+}

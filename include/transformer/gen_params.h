@@ -46,6 +46,10 @@ typedef struct {
     SamplerSettings sampler;
     long long       seed;          /* < 0 = time-based (non-reproducible) */
     bool            json_mode;     /* Phase 20 grammar-constrained JSON   */
+    /* A compiled GBNF grammar the output must match (response_format
+     * json_schema, tool calls); NULL = none. Borrowed and shared: each
+     * session keeps its own state in it. Overrides json_mode. */
+    const struct GbnfGrammar *grammar;
     bool            ignore_eos;    /* --ignore-eos / "ignore_eos": EOS logits masked, so
                                       generation runs to max_tokens (benchmarks) */
     bool            raw_prompt;    /* --raw-prompt: feed the prompt verbatim (BOS + text),

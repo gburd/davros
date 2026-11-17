@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — response_format json_schema (wip/grammar, ROADMAP 3.4)
+- `api/json_value.c`: strict RFC 8259 tree (depth 128, numbers kept as text). `api/json_schema.c`:
+  schema to GBNF in llama.cpp's rule shapes; keywords outside the subset are refused by name.
+  `api/grammar_ref.c`: refcounted compiled grammar shared by a request's choices.
+- `chat_request_parse` keeps `response_format.json_schema.schema` as text; `handle_chat_completions`
+  compiles it after `chat_job_build`, before admission (on the blocking pool above 16 KiB), and
+  answers 400 `param: response_format` naming the keyword. `GenerationParams.grammar` (borrowed)
+  gives each session a `GbnfState`; `sample_grammar_chain` masks by the trie walk.
+- `tests/e2e_tools.sh` + `e2e_tools.py` (openai client, jsonschema): 4/4 on Qwen3-0.6B Q8_0,
+  Llama-3.2-1B-Instruct Q8_0 and SmolLM2-135M.
+
 ### 2026-11-16 — GBNF grammars and a vocabulary-trie mask (wip/grammar, ROADMAP 3.5)
 - `src/tokenizer/vocab_trie.c`: each token's text (decoded alone) in a depth-first byte trie,
   built once per Tokenizer on first use and freed by `tokenizer_free`; a walk skips a subtree on

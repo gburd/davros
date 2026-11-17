@@ -46,6 +46,7 @@ typedef struct {
     int json_mode;
     StopMatcher stop;
     FSMState json_fsm;
+    struct GbnfState *gbnf;        /* gp->grammar's state for this generation, or NULL */
     unsigned char *chat_stops;     /* this generation's chat-mode turn ends */
 
     int *prompt_tokens;

@@ -66,10 +66,8 @@ typedef struct {
     float         top_p;                /* default 1.0  */
     int           max_tokens;           /* default 512  */
     bool          stream;               /* default false */
-    /* Phase 20: OpenAI-style `"response_format": {"type": "json_object"}`.
-     * Only the basic json_object type is supported (grammar-masked to any
-     * syntactically valid JSON) -- json_schema-constrained variants are out
-     * of scope, see sampling/grammar.h's scope note. */
+    /* Phase 20: OpenAI-style `"response_format": {"type": "json_object"}`
+     * (grammar-masked to any syntactically valid JSON; json_schema below). */
     bool          json_mode;            /* default false */
 
     /* Extended sampling / generation fields. Each is honored only when its
@@ -133,6 +131,10 @@ typedef struct {
     int          *stop_ids;
     int           n_stop_ids;
     int           min_tokens;       /* "min_tokens" (CHAT_SET_MIN_TOKENS) */
+    /* "response_format": {"type": "json_schema", "json_schema": {"name",
+     * "schema", "strict"}}: the schema as sent (heap JSON text), or NULL.
+     * The server compiles it to a grammar before admission. */
+    char         *json_schema;
     int           n;                /* "n": choices (default 1; the server caps it at --max-n) */
 } ChatRequest;
 

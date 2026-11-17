@@ -1,0 +1,307 @@
+/*
+ * api/json_value.c — see api/json_value.h.
+ */
+#include "api/json_value.h"
+#include "api/json_write.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    const char *s, *p, *e;
+    char       *err;
+    size_t      err_size;
+    int         failed;
+} JvParser;
+
+static int jv_fail(JvParser *P, const char *fmt, ...) {
+    if (P->failed) return 0;
+    P->failed = 1;
+    if (P->err && P->err_size) {
+        int n = snprintf(P->err, P->err_size, "at byte %ld: ", (long)(P->p - P->s));
+        if (n >= 0 && (size_t)n < P->err_size) {
+            va_list ap;
+            va_start(ap, fmt);
+            vsnprintf(P->err + n, P->err_size - (size_t)n, fmt, ap);
+            va_end(ap);
+        }
+    }
+    return 0;
+}
+
+static void jv_ws(JvParser *P) {
+    while (P->p < P->e && (*P->p == ' ' || *P->p == '\t' || *P->p == '\n' || *P->p == '\r')) P->p++;
+}
+
+static int jv_lit(JvParser *P, const char *w) {
+    size_t n = strlen(w);
+    if ((size_t)(P->e - P->p) < n || memcmp(P->p, w, n) != 0) return jv_fail(P, "invalid literal");
+    P->p += n;
+    return 1;
+}
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int jv_hex4(JvParser *P, unsigned *out) {
+    if (P->e - P->p < 4) return jv_fail(P, "short \\u escape");
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        int h = hexval(P->p[i]);
+        if (h < 0) return jv_fail(P, "bad \\u escape");
+        v = v << 4 | (unsigned)h;
+    }
+    P->p += 4;
+    *out = v;
+    return 1;
+}
+
+static size_t utf8_put(unsigned cp, char *o) {
+    if (cp < 0x80) { o[0] = (char)cp; return 1; }
+    if (cp < 0x800) { o[0] = (char)(0xC0 | cp >> 6); o[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+    if (cp < 0x10000) {
+        o[0] = (char)(0xE0 | cp >> 12); o[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        o[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    o[0] = (char)(0xF0 | cp >> 18); o[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    o[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); o[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/* A string at P->p (the opening quote). The decoded text is never longer
+ * than its source (an escape of 6 bytes gives at most 4). */
+static int jv_string(JvParser *P, char **out, size_t *out_len) {
+    P->p++;
+    const char *start = P->p;
+    while (P->p < P->e && *P->p != '"') P->p += *P->p == '\\' ? 2 : 1;
+    if (P->p >= P->e) return jv_fail(P, "unterminated string");
+    char *buf = (char *)malloc((size_t)(P->p - start) + 1);
+    if (!buf) return jv_fail(P, "out of memory");
+    const char *end = P->p;
+    size_t o = 0;
+    for (P->p = start; P->p < end;) {
+        unsigned char c = (unsigned char)*P->p;
+        if (c < 0x20) { free(buf); return jv_fail(P, "control character in a string"); }
+        if (c != '\\') { buf[o++] = (char)c; P->p++; continue; }
+        char esc = P->p[1];
+        P->p += 2;
+        const char *simple = strchr("\"\\/bfnrt", esc);
+        if (esc && simple) {
+            static const char map[] = "\"\\/\b\f\n\r\t";
+            buf[o++] = map[simple - "\"\\/bfnrt"];
+            continue;
+        }
+        unsigned cp = 0;
+        if (esc != 'u' || !jv_hex4(P, &cp)) { free(buf); return jv_fail(P, "bad escape"); }
+        if (cp >= 0xD800 && cp <= 0xDBFF && end - P->p >= 6 && P->p[0] == '\\' && P->p[1] == 'u') {
+            unsigned lo = 0;
+            int ok = 1;
+            for (int i = 2; i < 6 && ok; i++) {
+                int h = hexval(P->p[i]);
+                ok = h >= 0;
+                lo = lo << 4 | (unsigned)(ok ? h : 0);
+            }
+            if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                P->p += 6;
+            }
+        }
+        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+        o += utf8_put(cp, buf + o);
+    }
+    P->p = end + 1;
+    buf[o] = '\0';
+    *out = buf;
+    *out_len = o;
+    return 1;
+}
+
+/* -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)? */
+static int jv_number(JvParser *P, JsonValue *v) {
+    const char *start = P->p;
+    if (P->p < P->e && *P->p == '-') P->p++;
+    if (P->p >= P->e || *P->p < '0' || *P->p > '9') return jv_fail(P, "invalid number");
+    if (*P->p == '0') P->p++;
+    else while (P->p < P->e && *P->p >= '0' && *P->p <= '9') P->p++;
+    if (P->p < P->e && *P->p == '.') {
+        P->p++;
+        if (P->p >= P->e || *P->p < '0' || *P->p > '9') return jv_fail(P, "invalid number");
+        while (P->p < P->e && *P->p >= '0' && *P->p <= '9') P->p++;
+    }
+    if (P->p < P->e && (*P->p == 'e' || *P->p == 'E')) {
+        P->p++;
+        if (P->p < P->e && (*P->p == '+' || *P->p == '-')) P->p++;
+        if (P->p >= P->e || *P->p < '0' || *P->p > '9') return jv_fail(P, "invalid number");
+        while (P->p < P->e && *P->p >= '0' && *P->p <= '9') P->p++;
+    }
+    v->type = JV_NUM;
+    v->len = (size_t)(P->p - start);
+    v->s = (char *)malloc(v->len + 1);
+    if (!v->s) return jv_fail(P, "out of memory");
+    memcpy(v->s, start, v->len);
+    v->s[v->len] = '\0';
+    return 1;
+}
+
+static void jv_clear(JsonValue *v);
+
+/* Appends a zeroed entry to an array or object; NULL out of memory. */
+static JsonValue *jv_push(JvParser *P, JsonValue *v, int *cap) {
+    if (v->n == *cap) {
+        int nc = *cap ? *cap * 2 : 4;
+        JsonValue *nv = (JsonValue *)realloc(v->v, (size_t)nc * sizeof(JsonValue));
+        if (nv) v->v = nv;
+        if (v->type == JV_OBJ) {
+            char **nk = (char **)realloc(v->keys, (size_t)nc * sizeof(char *));
+            if (nk) v->keys = nk;
+            if (!nk) nv = NULL;
+        }
+        if (!nv) { jv_fail(P, "out of memory"); return NULL; }
+        *cap = nc;
+    }
+    memset(&v->v[v->n], 0, sizeof(JsonValue));
+    if (v->type == JV_OBJ) v->keys[v->n] = NULL;
+    return &v->v[v->n++];
+}
+
+static int jv_value(JvParser *P, JsonValue *v, int depth);
+
+/* An array or object at P->p ('[' or '{'). */
+static int jv_container(JvParser *P, JsonValue *v, int depth) {
+    char close = *P->p == '[' ? ']' : '}';
+    v->type = close == ']' ? JV_ARR : JV_OBJ;
+    if (depth >= JSON_VALUE_MAX_DEPTH) return jv_fail(P, "nested more than %d deep", JSON_VALUE_MAX_DEPTH);
+    P->p++;
+    jv_ws(P);
+    if (P->p < P->e && *P->p == close) { P->p++; return 1; }
+    int cap = 0;
+    for (;;) {
+        char *key = NULL;
+        if (v->type == JV_OBJ) {
+            size_t klen;
+            if (P->p >= P->e || *P->p != '"') return jv_fail(P, "expecting a key");
+            if (!jv_string(P, &key, &klen)) return 0;
+            if (strlen(key) != klen) { free(key); return jv_fail(P, "NUL in a key"); }
+            jv_ws(P);
+            if (P->p >= P->e || *P->p != ':') { free(key); return jv_fail(P, "expecting ':'"); }
+            P->p++;
+            jv_ws(P);
+        }
+        JsonValue *item = jv_push(P, v, &cap);
+        if (!item) { free(key); return 0; }
+        if (v->type == JV_OBJ) v->keys[v->n - 1] = key;
+        if (!jv_value(P, item, depth + 1)) return 0;
+        jv_ws(P);
+        if (P->p < P->e && *P->p == ',') { P->p++; jv_ws(P); continue; }
+        if (P->p < P->e && *P->p == close) { P->p++; return 1; }
+        return jv_fail(P, "expecting ',' or '%c'", close);
+    }
+}
+
+static int jv_value(JvParser *P, JsonValue *v, int depth) {
+    if (P->p >= P->e) return jv_fail(P, "unexpected end");
+    switch (*P->p) {
+    case '{': case '[': return jv_container(P, v, depth);
+    case '"': v->type = JV_STR; return jv_string(P, &v->s, &v->len);
+    case 't': v->type = JV_BOOL; v->b = 1; return jv_lit(P, "true");
+    case 'f': v->type = JV_BOOL; return jv_lit(P, "false");
+    case 'n': v->type = JV_NULL; return jv_lit(P, "null");
+    default:  return jv_number(P, v);
+    }
+}
+
+JsonValue *json_value_parse(const char *text, size_t len, const char **end, char *err, size_t err_size) {
+    JvParser P = { text, text, text + len, err, err_size, 0 };
+    if (err && err_size) err[0] = '\0';
+    JsonValue *v = (JsonValue *)calloc(1, sizeof(*v));
+    if (!v || !text) { free(v); return NULL; }
+    jv_ws(&P);
+    int ok = jv_value(&P, v, 0);
+    if (ok) jv_ws(&P);
+    if (ok && !end && P.p != P.e) ok = jv_fail(&P, "text after the value");
+    if (!ok) { json_value_free(v); return NULL; }
+    if (end) *end = P.p;
+    return v;
+}
+
+static void jv_clear(JsonValue *v) {
+    for (int i = 0; i < v->n; i++) {
+        jv_clear(&v->v[i]);
+        if (v->keys) free(v->keys[i]);
+    }
+    free(v->v);
+    free(v->keys);
+    free(v->s);
+}
+
+void json_value_free(JsonValue *v) {
+    if (!v) return;
+    jv_clear(v);
+    free(v);
+}
+
+const JsonValue *json_value_get(const JsonValue *v, const char *key) {
+    if (!v || v->type != JV_OBJ) return NULL;
+    for (int i = 0; i < v->n; i++)
+        if (strcmp(v->keys[i], key) == 0) return &v->v[i];
+    return NULL;
+}
+
+int json_value_is_str(const JsonValue *v, const char *s) {
+    return v && v->type == JV_STR && strlen(s) == v->len && memcmp(v->s, s, v->len) == 0;
+}
+
+static void dump_str(JsonBuf *jb, const char *s, size_t n) {
+    jb_raw(jb, "\"");
+    char chunk[64];
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        const char *esc = c == '"' ? "\\\"" : c == '\\' ? "\\\\" : c == '\n' ? "\\n" : c == '\r' ? "\\r"
+                        : c == '\t' ? "\\t" : c == '\b' ? "\\b" : c == '\f' ? "\\f" : NULL;
+        char u[8];
+        if (!esc && c < 0x20) { snprintf(u, sizeof(u), "\\u%04x", c); esc = u; }
+        if (esc || k + 1 >= sizeof(chunk)) {
+            chunk[k] = '\0';
+            jb_raw(jb, chunk);
+            k = 0;
+        }
+        if (esc) jb_raw(jb, esc);
+        else chunk[k++] = (char)c;
+    }
+    chunk[k] = '\0';
+    jb_raw(jb, chunk);
+    jb_raw(jb, "\"");
+}
+
+static void dump(JsonBuf *jb, const JsonValue *v) {
+    switch (v->type) {
+    case JV_NULL: jb_raw(jb, "null"); break;
+    case JV_BOOL: jb_raw(jb, v->b ? "true" : "false"); break;
+    case JV_NUM:  jb_raw(jb, v->s); break;
+    case JV_STR:  dump_str(jb, v->s, v->len); break;
+    case JV_ARR:
+    case JV_OBJ:
+        jb_raw(jb, v->type == JV_ARR ? "[" : "{");
+        for (int i = 0; i < v->n; i++) {
+            if (i) jb_raw(jb, ",");
+            if (v->type == JV_OBJ) { dump_str(jb, v->keys[i], strlen(v->keys[i])); jb_raw(jb, ":"); }
+            dump(jb, &v->v[i]);
+        }
+        jb_raw(jb, v->type == JV_ARR ? "]" : "}");
+        break;
+    }
+}
+
+char *json_value_dump(const JsonValue *v) {
+    JsonBuf jb;
+    jb_init(&jb);
+    if (v) dump(&jb, v);
+    return jb_finish(&jb);
+}

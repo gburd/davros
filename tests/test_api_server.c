@@ -420,7 +420,6 @@ static void test_json_parse_unsupported_fields(void) {
         { "\"functions\":[{\"name\":\"f\"}]", "functions" },
         { "\"tool_choice\":\"required\"", "tool_choice" },
         { "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}", "tool_choice" },
-        { "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{}}}", "response_format" },
         { "\"response_format\":{\"type\":\"yaml\"}", "response_format" },
         { "\"stream_options\":{\"include_usage\":true,\"continuous_usage_stats\":true}", "stream_options" },
     };
@@ -428,6 +427,7 @@ static void test_json_parse_unsupported_fields(void) {
         "\"n\":1", "\"logprobs\":false", "\"top_logprobs\":0", "\"tools\":[]",
         "\"tool_choice\":\"none\"", "\"tool_choice\":\"auto\"", "\"logit_bias\":{}",
         "\"response_format\":{\"type\":\"text\"}", "\"response_format\":{\"type\":\"json_object\"}",
+        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{}}}",
         "\"stream_options\":{\"include_usage\":true}", "\"some_future_key\":{\"a\":[1,2]}",
         "\"n\":null", "\"tools\":null",
     };

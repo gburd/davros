@@ -84,6 +84,7 @@
 #include "sampling/rng.h"
 #include "sampling/logprob.h"
 #include "api/json_write.h"
+#include "api/grammar_ref.h"
 #include "engine/engine.h"
 #include "engine/batch_core.h"
 #include "engine/device_worker.h"
@@ -850,10 +851,14 @@ typedef struct {
     int          echo;              /* /v1/completions "echo" */
     const char  *roles[CHAT_MAX_MESSAGES];
     const char  *contents[CHAT_MAX_MESSAGES];
+    /* The request's compiled grammar (json_schema, tool calls): every choice
+     * holds a reference, so whichever job is freed last frees it. */
+    GrammarRef  *grammar;
 } ChatJob;
 
 static void chat_job_free(EngineJob *job) {
     ChatJob *cj = (ChatJob *)job;
+    grammar_ref_release(cj->grammar);
     if (cj->free_prompt) free(cj->prompt);
     free(cj->prompt_ids);
     chat_request_free(&cj->req);
@@ -1591,11 +1596,58 @@ static void close_unrun_choices(ChatOut *o) {
 }
 
 static void send_invalid(Conn *c, const char *param, const char *why, const char *extra_headers) {
-    char eb[384];
-    snprintf(eb, sizeof(eb),
-             "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\",\"param\":\"%s\"}}",
-             why, param);
+    /* why may quote the request (a schema keyword): escaped, not pasted. */
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"error\":{\"message\":"); jb_str(&jb, why);
+    jb_raw(&jb, ",\"type\":\"invalid_request_error\",\"param\":"); jb_str(&jb, param);
+    jb_raw(&jb, "}}");
+    char *eb = jb_finish(&jb);
+    if (!eb) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    c->out = eb;
     send_response_ex(c, 400, "application/json", eb, 0, extra_headers);
+    c->out = NULL;
+    free(eb);
+}
+
+/* Above this many bytes of schema, its grammar is compiled on the blocking
+ * pool rather than on the loop. */
+#define HTTP_GRAMMAR_ON_POOL (16 * 1024)
+
+typedef struct {
+    const char *schema;
+    GrammarRef *ref;
+    char        err[256];
+} GrammarCall;
+
+static int pool_grammar(void *arg) {
+    GrammarCall *gc = (GrammarCall *)arg;
+    gc->ref = grammar_ref_from_schema(gc->schema, gc->err, sizeof(gc->err));
+    return 0;
+}
+
+/* Compiles the request's json_schema into cj->grammar. Returns 0, 1 when
+ * the schema was refused (400 sent), or -1 when the pool is full (503
+ * sent). */
+static int chat_job_grammar(Conn *c, ChatJob *cj, const char *extra_headers) {
+    if (!cj->req.json_schema) return 0;
+    GrammarCall gc;
+    memset(&gc, 0, sizeof(gc));
+    gc.schema = cj->req.json_schema;
+    if (strlen(gc.schema) > HTTP_GRAMMAR_ON_POOL) {
+        if (run_on_pool(pool_grammar, &gc) != 0) { (void)pool_busy(c, extra_headers); return -1; }
+    } else {
+        pool_grammar(&gc);
+    }
+    if (!gc.ref) {
+        char why[320];
+        snprintf(why, sizeof(why), "response_format json_schema: %s", gc.err);
+        send_invalid(c, "response_format", why, extra_headers);
+        return 1;
+    }
+    cj->grammar = gc.ref;
+    cj->job.gp.grammar = gc.ref->grammar;
+    return 0;
 }
 
 static void handle_chat_completions(Conn *c, const char *body_start, size_t body_len,
@@ -1677,6 +1729,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         send_error_ex(c, st, why, extra_headers);
         return;
     }
+    if (chat_job_grammar(c, cj, extra_headers) != 0) return;
     if (echo_only) cj->job.gp.max_tokens = 0;
     int n = cj->req.n;
     if ((n > 1 || o->n_prompts > 1) && (cj->job.best_of > 1 || cj->job.mcts.simulations > 0)) {
@@ -1710,6 +1763,10 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         ci->job.gp.seed = (long long)(((unsigned long long)cj->job.gp.seed + (unsigned)(i % n)) & LLONG_MAX);
         ci->job.gp.piece_tag = (unsigned char)(i + 1);
         if (echo_only) ci->job.gp.max_tokens = 0;
+        if (cj->grammar) {
+            ci->grammar = grammar_ref_retain(cj->grammar);
+            ci->job.gp.grammar = cj->grammar->grammar;
+        }
     }
     free_body(c);
     snprintf(c->id, sizeof(c->id), "%s", cj->job.public_id);   /* xtc_proc_userdata */

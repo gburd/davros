@@ -374,6 +374,9 @@ set(API_SOURCES
     src/api/webui_bundle_generated.c
     src/api/data_url.c
     src/api/json_write.c
+    src/api/json_value.c
+    src/api/json_schema.c
+    src/api/grammar_ref.c
     src/api/request_params.c
     src/api/api_info.c
     src/api/watermark_endpoint.c

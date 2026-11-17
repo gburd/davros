@@ -13,6 +13,7 @@
 #include "sampling/constrained_sample.h"
 #include "sampling/sampler_chain.h"
 #include "sampling/logprob.h"
+#include "sampling/gbnf.h"
 #include "distributed/dist_plan.h"
 #include "cli/timer.h"
 #include "core/step_timing.h"
@@ -214,6 +215,15 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
     /* Phase 20: grammar-constrained decoding state (only touched when
      * json_mode is set). Fresh per call -- constrains this one generation. */
     if (g->json_mode) fsm_init(&g->json_fsm);
+    if (gp->grammar) {
+        char gerr[160];
+        g->json_mode = 0;
+        g->gbnf = gbnf_state_new(gp->grammar, gerr, sizeof(gerr));
+        if (!g->gbnf) {
+            fprintf(stderr, "[grammar] %s\n", gerr);
+            return -1;
+        }
+    }
 
     /* Reset expert hit tracking for MoE models */
     if (mc && mc->is_moe)
@@ -444,7 +454,7 @@ static int emit_echo(GenSession *g) {
  * of the raw row taken first. Greedy sampling only reads it. */
 static int sampling_writes_logits(const GenSession *g, int below_min) {
     const GenerationParams *gp = g->gp;
-    return gp->n_bias > 0 || gp->ignore_eos || below_min || g->json_mode || g->wm ||
+    return gp->n_bias > 0 || gp->ignore_eos || below_min || g->json_mode || g->gbnf || g->wm ||
            sampler_penalties_active(g->ss) || !(g->ss->temperature < 1e-6f);
 }
 
@@ -521,7 +531,21 @@ int gen_session_consume(GenSession *g, float *logits) {
         for (int si = 0; below_min && si < gp->n_stop_token_ids; si++)
             if (gp->stop_token_ids[si] >= 0 && gp->stop_token_ids[si] < cfg->vocab_size)
                 logits[gp->stop_token_ids[si]] = -INFINITY;
-        if (g->json_mode) {
+        if (g->gbnf) {
+            g->next = sample_grammar_chain(logits, cfg->vocab_size, g->gbnf, tok, g->chat_stops,
+                                           g->ss, g->gen_history, g->n_history, g->wm,
+                                           g->prev_token, &g->rng_state);
+            if (g->next < 0) {
+                /* Nothing the grammar allows can be sampled: it is complete
+                 * and its end is masked (min_tokens, ignore_eos), or a
+                 * grammar limit failed the state. */
+                int complete = gbnf_state_can_end(g->gbnf);
+                if (!complete) fprintf(stderr, "[grammar] %s\n", gbnf_state_error(g->gbnf));
+                g->finish = complete ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+                g->done = 1;
+                return 0;
+            }
+        } else if (g->json_mode) {
             g->next = sample_constrained_chain(logits, cfg->vocab_size, &g->json_fsm,
                                                tok, g->prev_token, g->ss,
                                                g->gen_history, g->n_history, g->wm,
@@ -619,7 +643,9 @@ void gen_session_end(GenSession *g) {
     free(g->raw_logits);
     free(g->prompt_tokens);
     free(g->chat_stops);
+    gbnf_state_free(g->gbnf);
     g->gen_history = NULL; g->raw_logits = NULL; g->prompt_tokens = NULL; g->chat_stops = NULL;
+    g->gbnf = NULL;
     if (!g->started) return;
 
     /* Report throughput to stderr (does not interfere with callback output) */
