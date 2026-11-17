@@ -9,9 +9,11 @@
  * path does not malloc. A file-scope static made two forward passes in one
  * process (a CPU and a GPU device thread, or two engines) overwrite each
  * other's scratch; with one buffer per thread each dispatching thread has
- * its own. The SIMD pool's workers never call tn_thread_buf(): the
+ * its own. Kernels the SIMD pool runs do not call tn_thread_buf(): the
  * dispatching thread grows the buffer before threadpool_dispatch and hands
- * the pointer to the workers in the task's argument struct.
+ * the pointer to the workers in the task's argument struct. Sampling does
+ * call it on pool workers (batch_core consume, one session per task), so
+ * each worker grows its own.
  *
  * A thread's buffers are freed when it exits (a pthread key destructor), so
  * device threads that come and go do not leak them. Use:

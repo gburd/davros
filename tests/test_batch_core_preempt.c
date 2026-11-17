@@ -12,6 +12,10 @@
  * same request run alone on an unconstrained core, and preemptions
  * happened. Then (ROADMAP 3.6) the same eight with steps of at most 8 rows
  * and 3 sequences: the text is unchanged and no step is larger.
+ *
+ * 2026-11-17: seeded sampling (temperature 0.8, top-p 0.9, a seed per
+ * request): the eight at once, whose sessions sample in parallel on the
+ * SIMD pool, give each request's text alone.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -39,6 +43,7 @@ static int g_peak_decode_rows;   /* most rows a step ran once every request deco
 
 /* Runs jobs [0, n) of the prompts through bc, all added at once (alone: one
  * at a time), and collects their text. Returns how many finished. */
+static float g_temp;   /* every request's temperature (0: greedy) */
 static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
     static GenerationParams gp[N];
     static GenerationStats st[N];
@@ -49,7 +54,9 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
         gen_params_default(&gp[i]);
         gp[i].max_tokens = MAX_TOK;
         gp[i].ignore_eos = true;
-        gp[i].sampler.temperature = 0.0f;
+        gp[i].sampler.temperature = g_temp;
+        gp[i].sampler.top_p = 0.9f;
+        gp[i].seed = 100 + i;
         memset(&st[i], 0, sizeof(st[i]));
         gp[i].stats = &st[i];
         atomic_store(&ab[i], 0);
@@ -175,6 +182,27 @@ int main(void) {
         TEST_ASSERT(g_peak_rows <= 8, "no step ran more than --max-batched-tokens rows");
         TEST_ASSERT(g_peak_decode_rows > 0 && g_peak_decode_rows <= 3,
                     "a decode step served at most --max-seqs sequences");
+        batch_core_destroy(bc);
+    }
+    /* Seeded sampling: each session's RNG stream and logits are its own,
+     * whichever thread samples it. */
+    g_rows = 32; g_max_seqs = 0; g_temp = 0.8f;
+    static char sref[N][2048];
+    bc = core(0);
+    TEST_ASSERT(bc != NULL, "core for seeded sampling");
+    if (bc) {
+        TEST_ASSERT_EQ(run(bc, 0, 1, sref), N, "seeded: each request alone");
+        TEST_ASSERT_EQ(run(bc, 0, 0, got), N, "seeded: all eight at once");
+        int same = 1, differs = 0;
+        for (int i = 0; i < N; i++) {
+            if (strcmp(sref[i], got[i]) != 0) {
+                printf("    seeded request %d differs:\n      alone: %.80s\n      shared: %.80s\n", i, sref[i], got[i]);
+                same = 0;
+            }
+            differs |= strcmp(sref[i], ref[i]) != 0;
+        }
+        TEST_ASSERT(same, "seeded text with eight at once == text alone");
+        TEST_ASSERT(differs, "seeded text is sampled, not the greedy text");
         batch_core_destroy(bc);
     }
     tokenizer_free(&T);

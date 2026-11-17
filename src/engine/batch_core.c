@@ -57,6 +57,7 @@ typedef struct {
     int       *part_slot;                  /* the slot as the route's parts number it */
     unsigned char *row_want;
     int       *order, *count;
+    int       *row0, *out0;                /* per order[] entry: its first row, first logits row */
     int        n_order;
     int        rows;                       /* rows of the step being run */
     int        last_rows;                  /* rows of the last completed step, for metrics */
@@ -100,6 +101,9 @@ struct BatchCore {
     /* Data mode: two routes' boundaries run on two device threads; this
      * orders their admission, slot table and finish (one at a time). */
     xtc_amutex_t *mu;
+    /* Only this core's boundary thread can dispatch on the SIMD pool (no
+     * CPU part runs beside it on another device thread): consume may use it. */
+    int    pool_free;
     float *logits;
 
     /* Added by the engine (LIFO, lock-free; batch_core_add), taken in FIFO
@@ -569,21 +573,58 @@ static void admit(BatchCore *bc) {
     }
 }
 
+/* One session's rows of a step: gr->order[o]'s rows from row r, its wanted
+ * rows' logits from the out-th packed row. */
+static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, TernaryError err,
+                            float *single, float *rows) {
+    GenSession *g = &bc->slots[gr->order[o]].job->g;
+    for (int k = 0; k < gr->count[gr->order[o]]; k++, r++) {
+        float *lg = !gr->row_want[r] ? NULL
+                  : single ? single : rows + (size_t)(out++) * bc->cfg->vocab_size;
+        if (err != TN_OK) { g->finish = GEN_FINISH_ERROR; g->done = 1; }
+        else if (!g->done) gen_session_consume(g, lg);
+    }
+}
+
+typedef struct {
+    BatchCore   *bc;
+    Group       *gr;
+    TernaryError err;
+    float       *rows;
+} ConsumeTask;
+
+/* SIMD-pool task: sessions [start, end) of the step, one after another. */
+static void consume_task(void *arg, int thread_id, int start, int end) {
+    ConsumeTask *t = (ConsumeTask *)arg;
+    (void)thread_id;
+    for (int o = start; o < end; o++)
+        consume_session(t->bc, t->gr, o, t->gr->row0[o], t->gr->out0[o], t->err, NULL, t->rows);
+}
+
 /* Hands each row's logits to its session (or ends the session on err).
  * single: one row's logits; else rows: the packed wanted rows (bc->logits,
- * or the GPU's readback buffer in place). */
+ * or the GPU's readback buffer in place).
+ * With several sessions and a pool no other thread can be using
+ * (bc->pool_free), the sessions sample in parallel on the SIMD pool, one
+ * pool task per session: a session's rows and its RNG stream stay in
+ * order, and sessions share nothing they write (the slot's prefix record,
+ * the job's text and the session's own state), so the tokens are the
+ * serial loop's. On floki's RTX at 16 requests the serial loop cost 5 ms
+ * of top-p sampling per step while the GPU waited (2026-11-17). */
 static void consume(BatchCore *bc, Group *gr, TernaryError err, float *single, float *rows) {
-    int *order = gr->order, *count = gr->count;
     int r = 0, out = 0;
     for (int o = 0; o < gr->n_order; o++) {
-        GenSession *g = &bc->slots[order[o]].job->g;
-        for (int k = 0; k < count[order[o]]; k++, r++) {
-            float *lg = !gr->row_want[r] ? NULL
-                      : single ? single : rows + (size_t)(out++) * bc->cfg->vocab_size;
-            if (err != TN_OK) { g->finish = GEN_FINISH_ERROR; g->done = 1; }
-            else if (!g->done) gen_session_consume(g, lg);
-        }
+        gr->row0[o] = r;
+        gr->out0[o] = out;
+        for (int k = 0; k < gr->count[gr->order[o]]; k++, r++) out += gr->row_want[r] != 0;
     }
+    if (bc->pool_free && !single && gr->n_order > 1 && bc->tp && bc->tp->num_threads > 1) {
+        ConsumeTask t = { bc, gr, err, rows };
+        threadpool_dispatch_chunked(bc->tp, consume_task, &t, gr->n_order, 1);
+        return;
+    }
+    for (int o = 0; o < gr->n_order; o++)
+        consume_session(bc, gr, o, gr->row0[o], gr->out0[o], err, single, rows);
 }
 
 /* Paged (ROADMAP 3.3c): takes slot idx's job off the slot, its blocks
@@ -1180,6 +1221,7 @@ static void free_all(BatchCore *bc) {
         Group *gr = &bc->grp[g];
         free(gr->row_tok); free(gr->row_pos); free(gr->row_state); free(gr->row_slot);
         free(gr->part_slot); free(gr->row_want); free(gr->order); free(gr->count); free(gr->x);
+        free(gr->row0); free(gr->out0);
     }
     if (bc->mu) xtc_amutex_destroy(bc->mu);
     free(bc->logits);
@@ -1223,12 +1265,15 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     gr->row_want = (unsigned char *)malloc((size_t)rows);
     gr->order = (int *)malloc((size_t)n * sizeof(int));
     gr->count = (int *)malloc((size_t)n * sizeof(int));
+    gr->row0 = (int *)malloc((size_t)n * sizeof(int));
+    gr->out0 = (int *)malloc((size_t)n * sizeof(int));
     if (gr->p1 - gr->p0 > 1)
         gr->x = (float *)malloc((size_t)rows * (size_t)bc->cfg->dim * sizeof(float));
     gr->stage = gr->p1;
     scale_set(&gr->scale, 1.0);
     return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->part_slot &&
-           gr->row_want && gr->order && gr->count && (gr->p1 - gr->p0 <= 1 || gr->x);
+           gr->row_want && gr->order && gr->count && gr->row0 && gr->out0 &&
+           (gr->p1 - gr->p0 <= 1 || gr->x);
 }
 
 BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
@@ -1253,6 +1298,11 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->n_groups = bc->routes > 1 ? bc->routes : opt->groups == 2 ? 2 : 1;
     trace = getenv("DAVROS_STEP_TRACE");
     g_st.on = trace && trace[0] == '1' && bc->n_groups == 1;
+    /* One group whose parts all run on one device thread (or the CPU
+     * forward pass itself): the pool is used from that thread only. */
+    bc->pool_free = bc->n_groups == 1;
+    for (int p = 1; p < opt->n_parts; p++)
+        if (part_device(bc, p) != part_device(bc, 0)) bc->pool_free = 0;
     int n = opt->n_slots, rows = opt->max_batch_rows;
     for (int g = 0; g < bc->n_groups; g++) {
         Group *gr = &bc->grp[g];
