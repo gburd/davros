@@ -70,9 +70,10 @@ request holds that prefix.
   9.2 s to 2.8 s, and peak RSS halves (6.5 against 12.9 GB) because the 60 shared blocks are
   held once instead of once per slot.
 - **Tail TTFT at c32 is unchanged** (p99 30 s against 29 s): with 32 decoding rows and 128-row
-  steps, prefill for 512-token prompts still waits behind decode. The branch adds the knob
-  (`--max-batched-tokens`) but this run used the default 128; a sweep of it, and a TTFT run on
-  the L4, is open.
+  steps, prefill for 512-token prompts still waits behind decode. Lowering
+  `--max-batched-tokens` does not help: the review measured 32 rows per step at c32, which
+  cut TPOT from 222 to 65 ms but raised TTFT p99 from 30.7 to 39.5 s. Bounding the tail needs
+  admission that weighs waiting prompts against decode rows, not a smaller step.
 
 ## Caveats
 

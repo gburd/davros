@@ -175,6 +175,8 @@ void print_usage(const char *prog_name) {
     printf("  --prompt-cache-mb <N> RAM for snapshots of several conversations' prompt\n");
     printf("                      KV so switching between them skips re-reading\n");
     printf("                      (default: 256, 0 = only the live conversation).\n");
+    printf("                      With --parallel it also bounds the idle blocks the\n");
+    printf("                      KV block cache keeps (0: idle blocks are reused first).\n");
     printf("  --prompt-cache-min-tokens <N> Shortest sequence worth storing (default 32)\n");
     printf("  --static-dir <path> Serve the web UI from disk instead of the embedded\n");
     printf("                      bundle (dev mode, for iterating on webui/dist/).\n");
