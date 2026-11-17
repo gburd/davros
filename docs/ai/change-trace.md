@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — /v1/responses and /v1/messages (ROADMAP 3.12)
+- `api/api_dialect.{h,c}`: each body is translated to a chat body (JsonValue in, JsonBuf out) and
+  then runs through `handle_chat_completions` unchanged; `ChatOut.dl` (a `DialectOut`) takes the
+  reply's parts where the chat path would write chunks: reasoning (after `ReasonSplit`), text,
+  completed tool calls (after `ToolStream`), and the end, and writes each API's own body or
+  events. Ids are `resp-...` / `msg-...` (`ChatJob.dialect`).
+- Streaming: the opening events (`response.created`/`in_progress`, `message_start`) are put in
+  front of the first part by the DialectOut itself, so sequence numbers follow the order sent.
+  Tool calls stream as one complete call (added, arguments delta/done, done), as the chat path
+  streams one `delta.tool_calls` entry per completed call.
+- `previous_response_id`: a ring of the last `RESP_STORE_MAX` (256) conversations, at most
+  `RESP_STORE_MAX_BYTES` (64 MB), mutex-guarded; each finished stored reply is kept as the chat
+  messages it was given plus its own output (`dialect_out_as_messages`). Instructions are not
+  carried over, as OpenAI documents. Unknown id: 400 `param: previous_response_id`.
+- Not done: exact tool-call replay (the sampled bytes of a call kept by id), `n`, built-in tools,
+  Responses background mode and `GET /v1/responses/{id}`.
+- Checked: test_api_dialect (translations, event order and names, sequence numbers, store
+  bounds), tests/e2e_dialects.sh on Qwen3-0.6B 14/14.
+
 ### 2026-11-17 — Reasoning content and template kwargs (ROADMAP 3.10)
 - `api/reasoning_split.{h,c}`: splits a streamed reply into the `<think>` block (without the tags
   and the whitespace next to them) and the rest; a reply that does not open with the block is

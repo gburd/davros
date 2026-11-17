@@ -27,7 +27,7 @@ static const char OPENAPI_JSON_1[] =
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request, or a field this server does not support (error.param)\"},"
         "\"401\":{\"description\":\"Unauthorized\"},\"429\":{\"description\":\"Another generation is in flight\"},"
         "\"503\":{\"description\":\"Shutting down, or the engine restarted (error.retryable)\"}}}},"
-"";   /* C99 caps one literal at 4095 characters; the document is two (joined below). */
+"";   /* C99 caps one literal at 4095 characters; the document is three (joined below). */
 
 static const char OPENAPI_JSON_2[] =
     "\"/tokenize\":{\"post\":{\"summary\":\"Tokenize text (vLLM shape): {prompt, add_special_tokens (default true: BOS when the model adds one), return_token_strs} -> {count, max_model_len, tokens, token_strs}\","
@@ -98,15 +98,26 @@ static const char OPENAPI_DOCS_HTML[] =
 "</script>"
 "</body></html>";
 
+/* More paths, between parts 1 and 2 (each part stays under C99's limit). */
+static const char OPENAPI_JSON_3[] =
+    "\"/v1/responses\":{\"post\":{\"summary\":\"OpenAI Responses: input (string or items), instructions, tools, tool_choice, "
+      "max_output_tokens, text.format, previous_response_id (the last 256 stored responses), stream (response.* events)\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request (error.param)\"}}}},"
+    "\"/v1/messages\":{\"post\":{\"summary\":\"Anthropic Messages: system, messages (text, tool_use, tool_result blocks), "
+      "tools, tool_choice, max_tokens (required), stop_sequences, stream (message_start .. message_stop events)\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request (error.param)\"}}}},"
+"";
+
 static char *g_openapi;
 static pthread_once_t g_openapi_once = PTHREAD_ONCE_INIT;
 
 static void openapi_join(void) {
-    size_t a = strlen(OPENAPI_JSON_1), b = strlen(OPENAPI_JSON_2);
-    g_openapi = (char *)malloc(a + b + 1);
+    size_t a = strlen(OPENAPI_JSON_1), b = strlen(OPENAPI_JSON_3), c = strlen(OPENAPI_JSON_2);
+    g_openapi = (char *)malloc(a + b + c + 1);
     if (!g_openapi) return;
     memcpy(g_openapi, OPENAPI_JSON_1, a);
-    memcpy(g_openapi + a, OPENAPI_JSON_2, b + 1);
+    memcpy(g_openapi + a, OPENAPI_JSON_3, b);
+    memcpy(g_openapi + a + b, OPENAPI_JSON_2, c + 1);
 }
 
 /* Built once, kept for the process lifetime. NULL only if out of memory. */

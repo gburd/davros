@@ -21,6 +21,8 @@
  *                                            image_url content parts run the vision
  *                                            pipeline when --vision/--proj are set)
  *   POST /v1/chat/completions/cancel      → Cancel an in-flight generation
+ *   POST /v1/responses                    → OpenAI Responses on the chat path (api_dialect.h)
+ *   POST /v1/messages                     → Anthropic Messages on the chat path
  *   GET  /health                          → {"status":"ok"} (never gated by auth)
  *   GET  /metrics                         → Prometheus text exposition (if --metrics)
  *   GET  /docs                            → Hand-rolled API docs page
@@ -99,6 +101,8 @@
 #include "api/grammar_ref.h"
 #include "api/tool_calls.h"
 #include "api/reasoning_split.h"
+#include "api/api_dialect.h"
+#include "api/json_value.h"
 #include <stdatomic.h>
 #include "tokenizer/vocab_trie.h"
 #include "engine/engine.h"
@@ -875,6 +879,7 @@ typedef struct {
     int         *prompt_ids;        /* /v1/completions token-id prompt (owned), or NULL */
     int          n_prompt_ids;
     int          completions;       /* POST /v1/completions: raw prompt, text_completion output */
+    int          dialect;           /* DIALECT_*: the endpoint whose shape the reply takes */
     int          echo;              /* /v1/completions "echo" */
     const char  *roles[CHAT_MAX_MESSAGES];
     const char  *contents[CHAT_MAX_MESSAGES];
@@ -1247,7 +1252,9 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     make_id(id, sizeof(id));
     /* The client sees "chatcmpl-<id>" ("cmpl-<id>" for /v1/completions) in
      * the response and may send it back to POST /v1/chat/completions/cancel. */
-    snprintf(job->public_id, sizeof(job->public_id), "%s-%s", cj->completions ? "cmpl" : "chatcmpl", id);
+    static const char *const prefix[] = { "chatcmpl", "resp", "msg" };
+    snprintf(job->public_id, sizeof(job->public_id), "%s-%s",
+             cj->completions ? "cmpl" : prefix[cj->dialect], id);
     /* ROADMAP Stage 1.7: a request without a seed (and no --seed default)
      * samples from one derived from its id, so every request draws its own
      * numbers and the run can be repeated by sending that seed back; the
@@ -1336,6 +1343,12 @@ typedef struct ChatOut {
     int          include_usage;    /* stream_options.include_usage */
     int          last_done;        /* 1 + the choice whose finish chunk carries the usage, or 0 */
     const char  *reason_delta;     /* the reasoning of the chunk being built (chat_out_json_reason) */
+    /* /v1/responses and /v1/messages: the reply in that endpoint's shape
+     * (api_dialect.h), NULL for chat and completions. store_messages: the
+     * conversation the reply continues (Responses with store), kept under
+     * the response's id with the reply appended. */
+    DialectOut  *dl;
+    char        *store_messages;
     long long    created;          /* "created": one value for every chunk of a stream */
     long long    tokens_emitted;
     /* Serving metrics (xtc_clock_mono ns): arrival, start, first and last token. */
@@ -1503,12 +1516,35 @@ static void chat_out_accum(ChatOut *o, ChatChoice *ch, const char *p, size_t n) 
     ch->accum[ch->accum_len] = '\0';
 }
 
+/* Writes a dialect's events (freed here). The stream's headers go out
+ * first. Returns 0, or -1 when the client left (the jobs are cancelled). */
+static int dialect_write(ChatOut *o, char *ev) {
+    if (!ev) return 0;
+    if (!o->stream || o->client_gone) { free(ev); return 0; }
+    chat_out_headers(o);
+    o->c->out = ev;
+    int rc = conn_write_all(o->c->fd, ev, strlen(ev), io_deadline(o->ctx));
+    o->c->out = NULL;
+    free(ev);
+    if (rc < 0) { o->client_gone = 1; cancel_own_jobs(o); }
+    return rc;
+}
+
 /* Sends (or accumulates) what a choice's ToolStream has ready: content,
  * then each call completed since the last time, as its own delta. */
 static void chat_out_tool_flush(ChatOut *o, int idx) {
     ChatChoice *ch = &o->ch[idx];
     if (ch->ts->oom) { o->client_gone = 1; cancel_own_jobs(o); return; }
     char *content = tool_stream_take_content(ch->ts);
+    if (o->dl) {
+        if (content) (void)dialect_write(o, dialect_out_text(o->dl, content));
+        for (; !o->client_gone && ch->calls_sent < ch->ts->n_calls; ch->calls_sent++) {
+            const ToolCall *tc = &ch->ts->calls[ch->calls_sent];
+            (void)dialect_write(o, dialect_out_tool_call(o->dl, tc->id, tc->name, tc->arguments));
+        }
+        free(content);
+        return;
+    }
     if (content && !o->stream) chat_out_accum(o, ch, content, strlen(content));
     if (o->stream && !o->client_gone && (content || ch->calls_sent < ch->ts->n_calls)) {
         chat_out_headers(o);
@@ -1534,6 +1570,15 @@ static void chat_out_text(ChatOut *o, int idx, const char *text, size_t n) {
         return;
     }
     if (o->client_gone) return;
+    if (o->dl) {
+        char *t = (char *)malloc(n + 1);
+        if (!t) { o->client_gone = 1; cancel_own_jobs(o); return; }
+        memcpy(t, text, n);
+        t[n] = '\0';
+        (void)dialect_write(o, dialect_out_text(o->dl, t));
+        free(t);
+        return;
+    }
     if (o->stream) {
         chat_out_headers(o);
         /* 2026-10-22: a failed write means the client left — stop instead
@@ -1553,7 +1598,9 @@ static void chat_out_reason_flush(ChatOut *o, int idx) {
     ChatChoice *ch = &o->ch[idx];
     if (ch->rs->oom) { o->client_gone = 1; cancel_own_jobs(o); return; }
     char *reason = reason_split_take_reasoning(ch->rs);
-    if (reason && !o->stream) {
+    if (reason && o->dl) {
+        (void)dialect_write(o, dialect_out_reasoning(o->dl, reason));
+    } else if (reason && !o->stream) {
         size_t n = strlen(reason);
         if (ch->racc_len + n + 1 > ch->racc_cap) {
             size_t cap = ch->racc_cap ? ch->racc_cap * 2 : 1024;
@@ -1626,7 +1673,7 @@ static void chat_out_choice_done(ChatOut *o, int idx) {
         tool_stream_finish(o->ch[idx].ts);
         chat_out_tool_flush(o, idx);
     }
-    if (!o->stream || o->client_gone || o->ch[idx].failed) return;
+    if (o->dl || !o->stream || o->client_gone || o->ch[idx].failed) return;
     int all = 1;
     for (int i = 0; i < o->n; i++) all &= o->ch[i].finished;
     if (all && !o->include_usage) { o->last_done = idx + 1; return; }
@@ -1702,6 +1749,28 @@ static void chat_out_finish(ChatOut *o) {
         const char *why = bad_prompt ? PROMPT_TOO_LONG : "Generation failed on the server (see its log)";
         if (o->headers_sent) send_sse_error(o->c, why);
         else send_error_ex(o->c, bad_prompt ? 400 : 500, why, o->extra_headers);
+        return;
+    }
+    if (o->dl) {
+        const GenerationStats *s0 = &o->ch[0].cj->job.stats;
+        char *ev = dialect_out_end(o->dl, choice_finish(&o->ch[0]), s0->prompt_tokens, s0->completion_tokens,
+                                   s0->cached_tokens);
+        if (o->store_messages && !failed) {
+            char *mine = dialect_out_as_messages(o->dl);
+            char *all = mine ? dialect_join_arrays(o->store_messages, mine) : NULL;
+            if (all) resp_store_put(head->job.public_id, all);
+            free(mine);
+            free(all);
+        }
+        if (o->stream) {
+            (void)dialect_write(o, ev);
+        } else {
+            o->c->out = ev;
+            if (ev) send_response_ex(o->c, 200, "application/json", ev, 0, o->ok_headers);
+            else send_error_ex(o->c, 500, "OOM", o->extra_headers);
+            o->c->out = NULL;
+            free(ev);
+        }
         return;
     }
     if (o->stream) {
@@ -1941,8 +2010,57 @@ static int chat_job_grammar(Conn *c, ChatJob *cj, const char *extra_headers) {
     return 0;
 }
 
+/* /v1/responses and /v1/messages: the body as a chat body (on c->body), and
+ * for Responses the stored conversation it continues (o->store_messages,
+ * with previous_response_id) when the reply is to be stored. Returns 0, or
+ * 1 when a 400 was sent. */
+static int dialect_body(Conn *c, ChatOut *o, int dialect, char **body, size_t *body_len,
+                        const char *extra_headers, char *prev_id, size_t prev_id_size) {
+    const char *param = NULL;
+    char err[200];
+    int stream = 0, store = 0;
+    char *chat;
+    if (dialect == DIALECT_MESSAGES) {
+        chat = dialect_messages_to_chat(*body, &stream, &param, err, sizeof(err));
+    } else {
+        chat = dialect_responses_to_chat(*body, NULL, &stream, &store, prev_id, prev_id_size, &param, err,
+                                         sizeof(err));
+        char *prev = chat && prev_id[0] ? resp_store_get(prev_id) : NULL;
+        if (chat && prev_id[0] && !prev) {
+            free(chat);
+            chat = NULL;
+            param = "previous_response_id";
+            snprintf(err, sizeof(err), "previous_response_id %s is not stored (davros keeps the last %d responses)",
+                     prev_id, RESP_STORE_MAX);
+        } else if (prev) {
+            free(chat);
+            chat = dialect_responses_to_chat(*body, prev, &stream, &store, prev_id, prev_id_size, &param, err,
+                                             sizeof(err));
+        }
+        /* The conversation this reply continues, as chat messages: the
+         * translated body's own messages. */
+        if (chat && store) {
+            JsonValue *cv = json_value_parse(chat, strlen(chat), NULL, NULL, 0);
+            o->store_messages = cv ? json_value_dump(json_value_get(cv, "messages")) : NULL;
+            json_value_free(cv);
+        }
+        free(prev);
+    }
+    if (!chat) {
+        if (param) send_invalid(c, param, err, extra_headers);
+        else send_error_ex(c, 400, err, extra_headers);
+        return 1;
+    }
+    *body_len = strlen(chat);
+    *body = copy_body(c, chat, *body_len);
+    free(chat);
+    if (!*body) { send_error_ex(c, 500, "OOM", extra_headers); return 1; }
+    return 0;
+}
+
 static void handle_chat_completions(Conn *c, const char *body_start, size_t body_len,
-                                    ApiContext *ctx, const char *extra_headers, int completions) {
+                                    ApiContext *ctx, const char *extra_headers, int completions,
+                                    int dialect) {
     int64_t t_arrival = xtc_clock_mono();   /* TTFT / e2e start: the body is read */
     /* Everything below that the proc holds across a park hangs off c (body,
      * c->chat with the jobs and the reply text, c->out): request_release
@@ -1951,8 +2069,13 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     ChatOut *o = c->chat = (ChatOut *)calloc(1, sizeof(*o));
     if (o) o->ch = (ChatChoice *)calloc(CHAT_MAX_N, sizeof(ChatChoice));
+    char prev_id[64] = "";
+    if (o && o->ch && dialect != DIALECT_CHAT &&
+        dialect_body(c, o, dialect, &body, &body_len, extra_headers, prev_id, sizeof(prev_id)) != 0)
+        return;
     ChatJob *cj = o && o->ch ? chat_job_new(ctx, completions) : NULL;
     if (!cj) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    cj->dialect = dialect;
     o->c = c; o->ctx = ctx; o->extra_headers = extra_headers;
     o->ch[0].cj = cj;
     o->ch[0].job_state = CJ_OURS;
@@ -2026,6 +2149,10 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     if (chat_job_grammar(c, cj, extra_headers) != 0) return;
     if (echo_only) cj->job.gp.max_tokens = 0;
     int n = cj->req.n;
+    if (n > 1 && dialect != DIALECT_CHAT) {   /* neither API has choices */
+        send_invalid(c, "n", "n is not a field of this endpoint", extra_headers);
+        return;
+    }
     if ((n > 1 || o->n_prompts > 1) && (cj->job.best_of > 1 || cj->job.mcts.simulations > 0)) {
         send_invalid(c, "n", "several choices cannot be combined with best_of or mcts", extra_headers);
         return;
@@ -2039,6 +2166,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     for (int i = 1; i < total; i++) {
         ChatJob *ci = chat_job_new(ctx, completions);
         if (!ci) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+        ci->dialect = dialect;
         o->ch[i].cj = ci;
         o->ch[i].job_state = CJ_OURS;
         o->n = i + 1;
@@ -2090,6 +2218,13 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     o->created = (long long)time(NULL);
     o->stream = cj->req.stream;
     o->include_usage = cj->req.include_usage;
+    if (dialect != DIALECT_CHAT) {
+        DialectInfo di = { dialect, o->stream, cj->job.public_id,
+                           ctx->server_config.model_id ? ctx->server_config.model_id : "local", o->created,
+                           prev_id[0] ? prev_id : NULL };
+        o->dl = dialect_out_new(&di);
+        if (!o->dl) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    }
     o->want_lp = cj->job.gp.token_logprobs;
     int rfmt = cj->req.reasoning_format >= 0 ? cj->req.reasoning_format : ctx->server_config.reasoning_format;
     for (int i = 0; i < o->n; i++) {
@@ -2458,9 +2593,13 @@ static void handle_connection(Conn *c) {
     } else if (get && strcmp(req.path, "/openapi.json") == 0) {
         handle_get_openapi(c, extra_headers);
     } else if (post && strcmp(req.path, "/v1/chat/completions") == 0) {
-        handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0);
+        handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_CHAT);
     } else if (post && strcmp(req.path, "/v1/completions") == 0) {
-        handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 1);
+        handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 1, DIALECT_CHAT);
+    } else if (post && strcmp(req.path, "/v1/responses") == 0) {
+        handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_RESPONSES);
+    } else if (post && strcmp(req.path, "/v1/messages") == 0) {
+        handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_MESSAGES);
     } else if (post && strcmp(req.path, "/tokenize") == 0) {
         status = handle_tokenize(c, req.body, req.body_len, ctx, extra_headers, 0);
     } else if (post && strcmp(req.path, "/detokenize") == 0) {
@@ -2524,6 +2663,8 @@ static void request_release(void *arg) {
             free(ch->racc);
         }
         free(o->ch);
+        dialect_out_free(o->dl);
+        free(o->store_messages);
         if (o->prompts) prompt_list_free(o->prompts);
         free(o->prompts);
         free(o);

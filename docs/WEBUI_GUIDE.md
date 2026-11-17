@@ -139,6 +139,8 @@ the CLI.
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-compatible chat completion (streaming via SSE, or full JSON) |
 | `POST /v1/chat/completions/cancel` | Cancel the in-flight generation |
+| `POST /v1/responses` | OpenAI Responses (`client.responses.create`), run as a chat completion: `input`, `instructions`, function `tools`, `tool_choice`, `max_output_tokens`, `text.format`, `previous_response_id`; streamed as `response.*` events |
+| `POST /v1/messages` | Anthropic Messages, run as a chat completion: `system`, `messages` with text, `tool_use` and `tool_result` blocks, `tools`, `tool_choice`, `max_tokens`, `stop_sequences`; streamed as `message_start` .. `message_stop` events |
 | `GET /v1/models` | Model metadata (file name, context length, layers, dims, vision/MoE flags) |
 | `GET /v1/config` | Server generation defaults, valid ranges, feature flags, UI title; `config` = where each default comes from (`sources`: default/file/env/cli), the config file `path` and whether the UI may save (`writable`) |
 | `POST /v1/config/defaults` | `{key, value}` or `{key, unset: true}` → save one default (a `/v1/config` defaults name, or `ui_title`) to the `davros config` file for the next start. Needs `Content-Type: application/json` from the server's own origin (or a CORS-allowed one); off with `--no-config-write` |
@@ -216,6 +218,16 @@ with seed `seed + index` (the `X-Davros-Seed` header gives the base seed); with 
 run in the batch together, else one after another; `usage.completion_tokens` sums them.
 Responses carry `usage` token counts and `finish_reason`
 (`stop` | `length` | `cancelled`); the final streaming chunk includes `usage` too.
+
+`/v1/responses` and `/v1/messages` translate the request into a chat completion and the reply
+back into their own shapes; the sampling fields of either API that davros has (`temperature`,
+`top_p`, `top_k`, `seed`) and davros's own (`chat_template_kwargs`, `reasoning_format`,
+`reasoning_budget_tokens`, `min_p`, penalties) apply. A thinking model's `<think>` block becomes a
+`reasoning` output item (`response.reasoning_text.delta` events) or a `thinking` content block.
+A Responses reply is stored unless the request sends `"store": false`: the server keeps the last
+256 conversations (at most 64 MB, oldest dropped first) in memory, so `previous_response_id`
+continues one of them; an id it no longer holds gets `400` naming the field. Built-in tools (web
+search, file search) and `n` are refused with `400`.
 
 CORS (`--cors`, `--cors-origin <origin>`, repeatable or `*`) and API-key auth (`--api-key
 <key>`, checked via `Authorization: Bearer <key>`) are both **off by default** — enable them
