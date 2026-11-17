@@ -11,7 +11,6 @@
 #include <xtc_future.h>
 
 #include <pthread.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -69,11 +68,7 @@ int update_cli_start(const UpdateOptions *o, const char *current) {
     arg[0] = prom;
     arg[1] = c;
     /* Signals stay with the thread that handles them (Ctrl-C in the REPL). */
-    sigset_t all, old;
-    davros_rt_thread_sigmask(&all);
-    pthread_sigmask(SIG_SETMASK, &all, &old);
-    int ok = pthread_create(&c->thread, NULL, loop_main, arg) == 0;
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    int ok = davros_rt_thread_create(&c->thread, loop_main, arg) == 0;
     if (!ok) {
         xtc_promise_drop(prom);
         (void)xtc_future_wait(c->started, NULL, -1);

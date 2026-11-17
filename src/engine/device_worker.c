@@ -12,7 +12,6 @@
 
 #include <pthread.h>
 #include <sched.h>
-#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,11 +120,7 @@ DeviceWorker *device_worker_start(const char *name) {
     }
     /* Created with every signal blocked (inherited mask), so process-directed
      * signals such as SIGINT/SIGTERM never land on the compute thread. */
-    sigset_t all, old;
-    davros_rt_thread_sigmask(&all);
-    pthread_sigmask(SIG_SETMASK, &all, &old);
-    int rc = pthread_create(&dw->thread, NULL, device_main, dw);
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    int rc = davros_rt_thread_create(&dw->thread, device_main, dw);
     if (rc != 0) {
         xtc_notify_destroy(dw->go);
         free(dw);

@@ -15,6 +15,7 @@
  * 127 KB under ASan+UBSan (design §2.3).
  */
 
+#include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 
@@ -35,6 +36,13 @@ const char *davros_rt_version(void);
  * SIGBUS, SIGFPE, SIGILL, SIGABRT). Those must stay deliverable on the
  * thread that raises them, or libxtc's crash handler never runs: a blocked
  * SIGABRT makes abort() reset the action and kill the process silently. */
+#if !defined(_WIN32)
 void davros_rt_thread_sigmask(sigset_t *set);
+#endif
+
+/* pthread_create for a davros-owned thread: created with that mask (POSIX;
+ * the caller's own mask is restored). Windows has no signal masks and
+ * creates it plainly. Returns 0 or an errno value, as pthread_create. */
+int davros_rt_thread_create(pthread_t *th, void *(*fn)(void *), void *arg);
 
 #endif /* DAVROS_RUNTIME_XTC_RT_H */

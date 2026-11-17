@@ -2681,12 +2681,31 @@ static int fault_guard_wanted(void) {
 #endif
 }
 
+#if defined(_WIN32)
+/* Windows: the guard is SEH, no alternate signal stack to save; SIGTERM
+ * is not delivered to threads, and main.c waits on its console event, which
+ * a CRT signal handler for SIGTERM (raise() runs it on this thread) sets. */
+#define save_altstack() ((void)0)
+#define restore_altstack() ((void)0)
+#define wake_owner(ctx) ((void)(ctx), (void)raise(SIGTERM))
+#else
 /* The loop thread's signal stack before the guard replaced it. The guard
  * points the thread at a libxtc thread-local buffer; restoring the original
  * before the thread exits matters under ASan, which unmaps the stack it
  * believes it installed when a thread ends (and aborts if that fails). */
 static stack_t g_prev_altstack;
 static int g_altstack_saved;
+
+static void save_altstack(void) { g_altstack_saved = sigaltstack(NULL, &g_prev_altstack) == 0; }
+static void restore_altstack(void) {
+    if (g_altstack_saved) {
+        g_prev_altstack.ss_flags &= ~SS_ONSTACK;
+        (void)sigaltstack(&g_prev_altstack, NULL);
+        g_altstack_saved = 0;
+    }
+}
+#define wake_owner(ctx) ((void)pthread_kill((ctx)->owner_thread, SIGTERM))
+#endif
 
 /* First proc on the loop: installs the fault guard on the loop thread (the
  * handler's alternate stack is per thread), then exits.
@@ -2711,7 +2730,7 @@ static void guard_main(void *arg) {
     if (fault_guard_wanted()) {
         if (!crash_handler_done++ && xtc_crash_handler_install() != XTC_OK)
             fprintf(stderr, "[API] libxtc crash handler unavailable; an abort leaves no dump\n");
-        g_altstack_saved = sigaltstack(NULL, &g_prev_altstack) == 0;
+        save_altstack();
         if (xtc_fault_guard_install() != XTC_OK)
             fprintf(stderr, "[API] could not install the fault guard; a crash in a request ends the server\n");
     }
@@ -2850,17 +2869,13 @@ static void *app_thread_main(void *arg) {
     pthread_mutex_unlock(&as->mu);
     if (ok) {
         (void)xtc_app_run(app);   /* until api_server_stop drains it */
-        if (g_altstack_saved) {   /* see g_prev_altstack */
-            g_prev_altstack.ss_flags &= ~SS_ONSTACK;
-            (void)sigaltstack(&g_prev_altstack, NULL);
-            g_altstack_saved = 0;
-        }
+        restore_altstack();
         if (atomic_load(&ctx->running)) {
             /* Not a drain: the supervisor gave up (too many restarts). Wake
-             * main's pause() loop so the process shuts down and exits 1. */
+             * main's shutdown wait so the process shuts down and exits 1. */
             fprintf(stderr, "[API] the server's supervisor gave up after repeated crashes; stopping\n");
             atomic_store(&ctx->app_failed, 1);
-            pthread_kill(ctx->owner_thread, SIGTERM);
+            wake_owner(ctx);
         }
     }
     /* Not destroyed here: xtc_app_shutdown (api_server_stop, another thread)
@@ -2979,11 +2994,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     ctx->owner_thread = pthread_self();
     /* The app thread blocks every signal (inherited mask): SIGINT/SIGTERM
      * belong to the thread that waits for them (main.c). */
-    sigset_t all, old;
-    davros_rt_thread_sigmask(&all);
-    pthread_sigmask(SIG_SETMASK, &all, &old);
-    int ok = pthread_create(&ctx->app_thread, NULL, app_thread_main, &as) == 0;
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    int ok = davros_rt_thread_create(&ctx->app_thread, app_thread_main, &as) == 0;
     if (ok) {
         pthread_mutex_lock(&as.mu);
         while (as.ready == 0) pthread_cond_wait(&as.cv, &as.mu);
