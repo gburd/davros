@@ -112,6 +112,7 @@
 #include <xtc_app.h>
 #include <xtc_blocking.h>
 #include <xtc_exec.h>
+#include <xtc_fs.h>
 #include <xtc_dump.h>
 #include <xtc_inject.h>
 #include <xtc_mctx.h>
@@ -122,7 +123,6 @@
 #include <xtc_slab.h>
 #include <xtc_sync.h>
 
-#include <sys/socket.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <string.h>
@@ -953,11 +953,12 @@ static void run_exclusive(EngineJob *job, void *ud) {
             fprintf(stderr, "[vision] failed to decode image_url data\n");
             break;
         }
-        const char *tmpdir = getenv("TMPDIR");
-        char tmp_path[512];
-        snprintf(tmp_path, sizeof(tmp_path), "%s/davros-vision-upload-XXXXXX",
-                 tmpdir && *tmpdir ? tmpdir : "/tmp");
-        int tmp_fd = mkstemp(tmp_path);
+        char tmpdir[400], tmp_path[512];
+        int tmp_fd = -1;
+        if (xtc_fs_tmpdir(tmpdir, sizeof(tmpdir)) == XTC_OK) {
+            snprintf(tmp_path, sizeof(tmp_path), "%s/davros-vision-upload-XXXXXX", tmpdir);
+            if (xtc_fs_mkstemp(tmp_path, &tmp_fd) != XTC_OK) tmp_fd = -1;
+        }
         if (tmp_fd < 0) {
             fprintf(stderr, "[vision] failed to create temp file for uploaded image\n");
             free(img_bytes);
@@ -2912,7 +2913,9 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
 
     /* 2026-07-15: a client that disconnects mid-response would otherwise
      * deliver SIGPIPE to the whole process. Sends also use MSG_NOSIGNAL. */
+#ifdef SIGPIPE   /* Winsock has no SIGPIPE */
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     /* Connection cap (--max-connections): every xtc_net socket is charged
      * one XTC_RES_FDS unit; the listen socket below is one of them. */
