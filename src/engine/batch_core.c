@@ -316,11 +316,11 @@ static long long kv_after(const BatchCore *bc, int idx, const BatchCoreJob *job)
  * template and "Request " (26 tokens) all went to one slot, each overwrote
  * the last one's prefix, and repeating a prompt reused 26 of 516 tokens
  * while the other slots sat empty. */
-static int pick_slot(BatchCore *bc, int s0, int s1, const BatchCoreJob *job, int *match_out) {
+static int pick_slot(const BatchCore *bc, int s0, int s1, const BatchCoreJob *job, int *match_out) {
     int empty = -1, keep = -1, keep_m = 0, any = -1, any_m = -1;
     long long budget = bc->opt.kv_budget_tokens;
     for (int i = s0; i < s1; i++) {
-        Slot *sl = &bc->slots[i];
+        const Slot *sl = &bc->slots[i];
         if (sl->job) continue;
         int held = sl->pc ? sl->pc->n : 0;
         int m = job->use_cache ? prefix_cache_match(sl->pc, job->g.prompt_tokens, job->g.n_prompt) : 0;
@@ -474,29 +474,43 @@ static double route_drag(const BatchCore *bc, int g) {
     return placement_route_drag(probe, scale_get(&o->scale_shared), scale_get(&o->scale_alone));
 }
 
+/* Data mode: the prompt tokens of job that route g would reuse from its
+ * prefix cache, by the slot pick_slot would give it there; 0 without
+ * job, without a free slot, or when the job does not use the cache.
+ * Reads the slot table: under the core mutex. */
+static int route_match(const BatchCore *bc, int g, const BatchCoreJob *job) {
+    int match = 0;
+    if (!job || !job->use_cache) return 0;
+    if (pick_slot(bc, bc->grp[g].s0, bc->grp[g].s1, job, &match) < 0) return 0;
+    return match;
+}
+
 /* Data mode: where a new request goes (engine/placement.h
- * placement_pick_route: an idle route wakes only when it beats the busy
- * one by 1.25x after paying its drag). -1 when no route has a slot. */
-static int pick_route(const BatchCore *bc) {
-    double tps[BATCH_CORE_MAX_GROUPS], next[BATCH_CORE_MAX_GROUPS], drag[BATCH_CORE_MAX_GROUPS];
-    int n[BATCH_CORE_MAX_GROUPS], free_slot;
+ * placement_pick_route_cached: an idle route wakes only when it beats the
+ * busy one by 1.25x after paying its drag; within that margin, the route
+ * that holds job's prompt prefix, review F7). job NULL (the engine asking
+ * whether a route should wake): speed only. -1 when no route has a slot. */
+static int pick_route(const BatchCore *bc, const BatchCoreJob *job) {
+    PlacementRoute r[BATCH_CORE_MAX_GROUPS];
+    int free_slot;
     for (int g = 0; g < bc->n_groups; g++) {
-        n[g] = route_jobs(bc, g, &tps[g], &free_slot);
-        next[g] = free_slot ? (n[g] + 1) / route_step(&bc->grp[g], n[g] + 1) : -1;
-        drag[g] = bc->n_groups == 2 ? route_drag(bc, g) : 1.0;
+        r[g].n = route_jobs(bc, g, &r[g].tps, &free_slot);
+        r[g].next = free_slot ? (r[g].n + 1) / route_step(&bc->grp[g], r[g].n + 1) : -1;
+        r[g].drag = bc->n_groups == 2 ? route_drag(bc, g) : 1.0;
+        r[g].match = route_match(bc, g, job);
     }
-    return placement_pick_route(bc->n_groups, n, tps, next, drag, 1.25);
+    return placement_pick_route_cached(bc->n_groups, r, 1.25);
 }
 
 /* pick_route for an admission, traced with DAVROS_ROUTE_TRACE=1. */
-static int pick_route_traced(const BatchCore *bc) {
-    int best = pick_route(bc);
+static int pick_route_traced(const BatchCore *bc, const BatchCoreJob *job) {
+    int best = pick_route(bc, job);
     if (g_route_trace) {
         fprintf(stderr, "[route] ->%d:", best);
         for (int g = 0; g < bc->n_groups; g++) {
             const Group *gr = &bc->grp[g];
-            fprintf(stderr, " g%d jobs %d scale %.2f t1 %.1f ms", g, atomic_load(&gr->n_jobs),
-                    scale_get(&gr->scale), route_step(gr, 1) * 1e3);
+            fprintf(stderr, " g%d jobs %d scale %.2f t1 %.1f ms match %d", g, atomic_load(&gr->n_jobs),
+                    scale_get(&gr->scale), route_step(gr, 1) * 1e3, route_match(bc, g, job));
         }
         fprintf(stderr, "\n");
     }
@@ -506,15 +520,8 @@ static int pick_route_traced(const BatchCore *bc) {
 static void admit(BatchCore *bc) {
     take_inbox(bc);
     for (;;) {
-        int s0 = 0, s1 = bc->opt.n_slots;
-        if (bc->routes > 1) {
-            int g = pick_route_traced(bc);
-            if (g < 0) return;
-            s0 = bc->grp[g].s0;
-            s1 = bc->grp[g].s1;
-        }
         int free_slots = 0;
-        for (int i = s0; i < s1; i++) if (!bc->slots[i].job) free_slots++;
+        for (int i = 0; i < bc->opt.n_slots; i++) if (!bc->slots[i].job) free_slots++;
         if (!free_slots) return;
         if (!bc->staged && bc->pre_head) {   /* preempted jobs come back first */
             bc->staged = bc->pre_head;
@@ -544,9 +551,18 @@ static void admit(BatchCore *bc) {
             }
             bc->staged = j;
         }
+        /* Data mode: the route, once the job's prompt is known (its prefix
+         * may sit in one route's slots). */
+        int s0 = 0, s1 = bc->opt.n_slots;
+        if (bc->routes > 1) {
+            int g = pick_route_traced(bc, bc->staged);
+            if (g < 0) return;
+            s0 = bc->grp[g].s0;
+            s1 = bc->grp[g].s1;
+        }
         int match = 0;
         int idx = pick_slot(bc, s0, s1, bc->staged, &match);
-        if (!kv_make_room(bc, idx, match, bc->staged)) return;   /* wait for a finish */
+        if (idx < 0 || !kv_make_room(bc, idx, match, bc->staged)) return;   /* wait for a finish */
         BatchCoreJob *j = bc->staged;
         bc->staged = NULL;
         start_job(bc, idx, j);
@@ -829,6 +845,32 @@ unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
     return bc ? bc->grp[g].steps : 0;
 }
 
+/* The pipeline (two groups, one route) at group gi's boundary, where its
+ * jobs are between steps (review F8, 2026-11-17): moves jobs from gi to
+ * the other group until the split is what start_job aims for now,
+ * balanced (gi at most one more) while pipe_min_jobs or more are active,
+ * else every job in group 0 (below that the pipeline does not pay: the
+ * parts run one after the other). Without it the split start_job made
+ * stayed until the jobs ended: as the load fell, 7 jobs in one group and
+ * 1 in the other made a round of two unequal steps, and a group that ran
+ * empty left the other running lone. A moved job joins the other group's
+ * next step; the other group cannot be at its own boundary (both run on
+ * the last part's thread), so its plan never sees the job half-moved. */
+static void rebalance(BatchCore *bc, int gi) {
+    if (bc->n_groups != 2 || bc->routes > 1) return;
+    int o = 1 - gi, n_gi = atomic_load(&bc->grp[gi].n_jobs), n_o = atomic_load(&bc->grp[o].n_jobs);
+    int pays = n_gi + n_o >= bc->opt.pipe_min_jobs;
+    int move = pays ? (n_gi - n_o) / 2 : gi == 1 ? n_gi : 0;
+    for (int i = bc->grp[gi].s0; move > 0 && i < bc->grp[gi].s1; i++) {
+        BatchCoreJob *j = bc->slots[i].job;
+        if (!j || atomic_load(&j->group) != gi) continue;
+        atomic_store(&j->group, o);
+        atomic_fetch_sub(&bc->grp[gi].n_jobs, 1);
+        atomic_fetch_add(&bc->grp[o].n_jobs, 1);
+        move--;
+    }
+}
+
 /* The iteration boundary (the last part's device, or the CPU without
  * parts): ends cancelled jobs, finishes done ones, admits waiting ones.
  * Returns 1 when group gi has active jobs to step. With two groups, a job
@@ -878,6 +920,7 @@ static int boundary(BatchCore *bc, int gi) {
         push_done(bc, j);
     }
     admit(bc);
+    rebalance(bc, gi);
     return atomic_load(&bc->grp[gi].n_jobs) > 0;
 }
 
@@ -969,7 +1012,7 @@ int batch_core_next(const BatchCore *bc, int gi, int *collect) {
      * would go to it; else the busy route's own boundary admits, at the
      * point in its step where an all-GPU core would. */
     int admit = atomic_load(&bc->n_waiting) > 0 &&
-                (bc->routes > 1 ? pick_route(bc) == gi
+                (bc->routes > 1 ? pick_route(bc, NULL) == gi
                                 : gi == 0 && atomic_load(&bc->n_active) < bc->opt.n_slots);
     if (atomic_load(&gr->n_jobs) > 0 || gr->failed || admit) return part_device(bc, gr->p1 - 1);
     return -1;

@@ -224,6 +224,35 @@ static void test_pick_route(void) {
     TEST_ASSERT_EQ(placement_pick_route(2, b, bt, none, drag, 1.25), -1, "no free slot anywhere");
 }
 
+static void test_pick_route_cached(void) {
+    /* Two routes of one speed, both idle: route 0 by speed (the tie), but
+     * route 1's free slot holds 30 tokens of the prompt: route 1. */
+    PlacementRoute eq[2] = { { 0, 0, 100, 1.0, 0 }, { 0, 0, 100, 1.0, 30 } };
+    TEST_ASSERT_EQ(placement_pick_route_cached(2, eq, 1.25), 1, "equal routes: the one with the prefix");
+    eq[1].match = 0;
+    TEST_ASSERT_EQ(placement_pick_route_cached(2, eq, 1.25), 0, "no prefix anywhere: the speed pick");
+    /* floki's RTX (route 1, 116 tok/s for a first row) against the CPU
+     * (31) with the prefix: the GPU, the gap is far beyond the margin. */
+    PlacementRoute rtx[2] = { { 0, 0, 31, 1.09, 30 }, { 0, 0, 116, 1.0, 0 } };
+    TEST_ASSERT_EQ(placement_pick_route_cached(2, rtx, 1.25), 1, "a much faster route: the speed pick");
+    /* The CPU route idle while the GPU's is busy: never woken for a
+     * prefix, even with a gain within the margin (its drag would be paid). */
+    PlacementRoute wake[2] = { { 0, 0, 31, 1.09, 30 }, { 15, 962, 990, 1.0, 0 } };
+    TEST_ASSERT_EQ(placement_pick_route_cached(2, wake, 1.25), 1, "an idle route is not woken for a prefix");
+    /* Both busy, gains 25 and 28 (within 1.25x): the prefix's route. */
+    PlacementRoute busy[2] = { { 2, 50, 75, 1.0, 40 }, { 3, 60, 88, 1.0, 2 } };
+    TEST_ASSERT_EQ(placement_pick_route_cached(2, busy, 1.25), 0, "both busy, gains within the margin: the prefix");
+    busy[0].next = 70;   /* gain 20: 20 x 1.25 < 28 */
+    TEST_ASSERT_EQ(placement_pick_route_cached(2, busy, 1.25), 1, "both busy, gain beyond the margin: speed");
+    busy[1].next = -1;   /* the speed pick's route is full now: route 0 by speed already */
+    TEST_ASSERT_EQ(placement_pick_route_cached(2, busy, 1.25), 0, "the other route full: route 0");
+    /* The prefix's route has no free slot: its match does not count. */
+    PlacementRoute full[2] = { { 1, 50, 75, 1.0, 0 }, { 8, 300, -1, 1.0, 40 } };
+    TEST_ASSERT_EQ(placement_pick_route_cached(2, full, 1.25), 0, "the prefix's route full: the free one");
+    full[0].next = -1;
+    TEST_ASSERT_EQ(placement_pick_route_cached(2, full, 1.25), -1, "no free slot anywhere");
+}
+
 static void test_route_step(void) {
     /* floki's RTX probe: 10.8 ms at 1 row, 20.6 ms at 16; past 16 rows
      * the line goes on. */
@@ -244,6 +273,7 @@ static void test_route_step(void) {
 int main(void) {
     RUN_TEST(test_route_step);
     RUN_TEST(test_pick_route);
+    RUN_TEST(test_pick_route_cached);
     RUN_TEST(test_pick_pipeline);
     RUN_TEST(test_mix);
     RUN_TEST(test_cost_fit);

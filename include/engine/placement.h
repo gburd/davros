@@ -158,4 +158,20 @@ double placement_route_drag(double probe, double shared, double alone);
 int placement_pick_route(int routes, const int *n, const double *tps, const double *next,
                          const double *drag, double wake_margin);
 
+/* One data-mode route at an admission (placement_pick_route_cached). */
+typedef struct {
+    int    n;           /* requests on it */
+    double tps, next;   /* tokens per second now, and with one more (next < 0: no free slot) */
+    double drag;        /* how much slower the other routes step while it is busy (>= 1) */
+    int    match;       /* prompt tokens its best free slot holds already (prefix cache) */
+} PlacementRoute;
+
+/* Data mode's admission with the prefix cache (review F7, 2026-11-17):
+ * placement_pick_route's choice p, unless another route c holds more of
+ * the prompt (match) and taking it costs nothing the step model can see:
+ * c wakes no idle route while another is busy (its drag), and its gain
+ * (next - tps) is within wake_margin of p's, the step model's noise band.
+ * Returns the route, or -1 when none has a free slot. At most 2 routes. */
+int placement_pick_route_cached(int routes, const PlacementRoute *r, double wake_margin);
+
 #endif /* DAVROS_ENGINE_PLACEMENT_H */

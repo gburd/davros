@@ -21,7 +21,12 @@
  *     the faster route takes more of them; again with the requests
  *     arriving 40 ms apart, so admission runs while the routes decode;
  *   - batch_core_reset (an engine restart) with one group's stage in
- *     flight on a fenced part: a request after it is still served.
+ *     flight on a fenced part: a request after it is still served;
+ *   - data mode: a repeated prompt goes to the route whose slot holds its
+ *     prefix when the routes are equally fast, and reuses it;
+ *   - the pipeline's groups are rebalanced at a boundary: a group whose
+ *     jobs ended takes some of the other's, and below pipe_min_jobs every
+ *     job gathers in group 0.
  *
  * The engine and the "request" procs run on one xtc_app loop; exclusive jobs
  * use a fake runner (pieces on a timer) so the queue tests need no model.
@@ -649,6 +654,107 @@ static void reset_in_flight_test(DvPart *part[2], PrefixCache *pc) {
     prefix_cache_free(pc);
 }
 
+/* Pipeline groups rebalanced at a boundary (review F8, 2026-11-17).
+ * start_job puts each job in the smaller group and it stayed there. Two
+ * cases on the two-part pipeline, driven as the engine does:
+ *   1. 8 jobs alternate between the groups (even ones in group 0); the
+ *      even ones stop after 2 tokens, so group 0 runs empty while group 1
+ *      still holds 4. Balanced, group 0 takes 2 of them and keeps
+ *      stepping; before, it did no step after its own jobs ended.
+ *   2. pipe_min_jobs 4: jobs 0-2 and 6 in group 0, 3-5 and 7 in group 1;
+ *      only jobs 0 and 3 are long. Below 4 active jobs the pipeline does
+ *      not pay, so group 1's last job moves to group 0 and group 1 stops
+ *      stepping; before, both groups went on stepping one row each. */
+static void rebalance_test(DvPart *part[2], PrefixCache *pc) {
+    const DvBackendOps *ops[2] = { dv_backend_cpu(), dv_backend_cpu() };
+    static const int device[2] = { 0, 1 };
+    for (int c = 0; c < 2; c++) {
+        prefix_cache_init(pc, M.state->max_seq_len);
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = N_PIPE; o.max_batch_rows = N_PIPE * 8; o.ops = ops; o.part = part; o.n_parts = 2;
+        o.device = device; o.groups = 2; o.pipe_min_jobs = c == 0 ? 0 : 4;
+        BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
+        TEST_ASSERT(bc != NULL, "rebalance: a pipeline core");
+        if (!bc) { prefix_cache_free(pc); return; }
+        static BatchCoreJob job[N_PIPE];
+        static GenerationParams gp[N_PIPE];
+        static atomic_int ab[N_PIPE];
+        for (int i = 0; i < N_PIPE; i++) {
+            core_job(&job[i], &gp[i], &ab[i], i);
+            int lng = c == 0 ? i % 2 == 1 : i == 0 || i == 3;
+            gp[i].max_tokens = lng ? 24 : 2;
+            gp[i].ignore_eos = true;
+            batch_core_add(bc, &job[i]);
+        }
+        (void)drive(bc, -1, 4000);
+        int done = 0;
+        while (batch_core_take_done(bc)) done++;
+        double secs;
+        unsigned s0 = batch_core_steps(bc, 0, &secs), s1 = batch_core_steps(bc, 1, &secs);
+        printf("  rebalance case %d: group 0 %u steps, group 1 %u\n", c + 1, s0, s1);
+        TEST_ASSERT_EQ(done, N_PIPE, "rebalance: every job finishes");
+        if (c == 0)
+            TEST_ASSERT(s0 > 12, "rebalance: a group whose jobs ended takes half the other's and steps on");
+        else
+            TEST_ASSERT(s1 * 2 < s0, "rebalance: below pipe_min_jobs the jobs gather in group 0");
+        for (int i = 0; i < N_PIPE; i++) free(job[i].out);
+        batch_core_destroy(bc);
+        prefix_cache_free(pc);
+    }
+}
+
+/* Data mode's admission and the prefix cache (review F7, 2026-11-17): the
+ * route was picked by speed alone, then the slot only inside it, so a
+ * repeated prompt whose prefix sat in the other route's slot was computed
+ * again. Two whole-model routes probed at the same speed (route 0 wins
+ * the tie); a prompt is served on route 1 (route 0 full), both finish, and
+ * the same prompt again must go to route 1 and reuse its prefix. */
+static void data_prefix_test(DvPart *part[2], PrefixCache *pc) {
+    const DvBackendOps *ops[2] = { dv_backend_cpu(), dv_backend_cpu() };
+    static const int device[2] = { 0, 1 }, route_part[3] = { 0, 1, 2 }, route_slot[3] = { 0, 1, 2 };
+    static const double t1[2] = { 0.010, 0.010 }, tn[2] = { 0.020, 0.020 };
+    prefix_cache_init(pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = 2; o.max_batch_rows = 64; o.ops = ops; o.part = part; o.n_parts = 2;
+    o.device = device; o.groups = 1;
+    /* route_probe_rows 0: no measured step updates the step model, so
+     * the routes stay as fast as their probe says (one step at a time
+     * under ASan on a busy host measured them 1.7x apart). */
+    o.routes = 2; o.route_part = route_part; o.route_slot = route_slot;
+    o.route_t1 = t1; o.route_tn = tn; o.route_probe_rows = 0;
+    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
+    TEST_ASSERT(bc != NULL, "data prefix: a core with two equal one-slot routes");
+    if (!bc) { prefix_cache_free(pc); return; }
+    static BatchCoreJob job[3];
+    static GenerationParams gp[3];
+    static GenerationStats st[3];
+    static atomic_int ab[3];
+    for (int i = 0; i < 3; i++) {
+        /* Jobs 0 and 2 the same prompt; job 1 another one, so it takes
+         * route 0 first and job 0 lands on route 1. */
+        core_job(&job[i], &gp[i], &ab[i], i == 1 ? 1 : 0);
+        memset(&st[i], 0, sizeof(st[i]));
+        gp[i].stats = &st[i];
+        job[i].use_cache = 1;
+    }
+    batch_core_add(bc, &job[1]);
+    batch_core_add(bc, &job[0]);
+    (void)drive(bc, -1, 2000);
+    int first = 0;
+    while (batch_core_take_done(bc)) first++;
+    TEST_ASSERT(first == 2 && batch_core_started(bc, 1) == 1, "data prefix: the prompt ran on route 1");
+    batch_core_add(bc, &job[2]);
+    (void)drive(bc, -1, 2000);
+    TEST_ASSERT(batch_core_take_done(bc) == &job[2], "data prefix: the repeat finished");
+    TEST_ASSERT(batch_core_started(bc, 1) == 2, "data prefix: the repeat went to the route holding its prefix");
+    TEST_ASSERT(st[2].cached_tokens > 0, "data prefix: the repeat reused the cached prefix");
+    for (int i = 0; i < 3; i++) free(job[i].out);
+    batch_core_destroy(bc);
+    prefix_cache_free(pc);
+}
+
 /* The model as two CPU parts (layers [0, k) and [k, n)), each on its own
  * device thread; run 0 with one group, run 1 with the pipeline's two. */
 static void pipeline_phase(PrefixCache *pc) {
@@ -713,6 +819,7 @@ static void pipeline_phase(PrefixCache *pc) {
         }
     TEST_ASSERT(same_text, "pipeline: greedy text == one group's, every request");
     if (part[0] && part[1]) reset_in_flight_test(part, pc);
+    if (part[0] && part[1]) rebalance_test(part, pc);
     for (int i = 1; i >= 0; i--) {
         if (part[i]) cpu->part_free(part[i]);
         if (dev[i]) cpu->close(dev[i]);
@@ -777,6 +884,7 @@ static void pipeline_phase(PrefixCache *pc) {
                                        : "data mode: greedy text == one group's, every request");
     }
     g_pipe_gap_ms = 0;
+    if (part[0] && part[1]) data_prefix_test(part, pc);
     for (int i = 1; i >= 0; i--) {
         if (part[i]) cpu->part_free(part[i]);
         if (dev[i]) cpu->close(dev[i]);

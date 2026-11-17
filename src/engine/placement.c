@@ -153,3 +153,19 @@ int placement_pick_route(int routes, const int *n, const double *tps, const doub
     if (idle >= 0 && best_idle > best_busy * wake_margin) return idle;
     return busy;
 }
+
+int placement_pick_route_cached(int routes, const PlacementRoute *r, double wake_margin) {
+    int n[2], any_busy = 0;
+    double tps[2], next[2], drag[2];
+    if (routes < 1 || routes > 2) return -1;
+    for (int i = 0; i < routes; i++) {
+        n[i] = r[i].n; tps[i] = r[i].tps; next[i] = r[i].next; drag[i] = r[i].drag;
+        any_busy |= r[i].n > 0;
+    }
+    int p = placement_pick_route(routes, n, tps, next, drag, wake_margin), c = p;
+    if (p < 0) return p;
+    for (int i = 0; i < routes; i++)
+        if (r[i].next >= 0 && r[i].match > r[c].match) c = i;
+    if (c == p || (r[c].n == 0 && any_busy)) return p;
+    return (r[c].next - r[c].tps) * wake_margin >= r[p].next - r[p].tps ? c : p;
+}

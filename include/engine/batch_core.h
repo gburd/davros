@@ -81,7 +81,9 @@ typedef struct {
      * [routes] = n_slots). Each route is a group of its own (groups is
      * ignored); a part's slot index is the core's minus route_slot[r]. A
      * request goes to the route where one more row adds the most tokens
-     * per second when it starts, and stays there (its KV lives there).
+     * per second when it starts, or, when the gains are close and no idle
+     * route would wake, to the one whose slot holds more of its prompt
+     * (placement_pick_route_cached), and stays there (its KV lives there).
      * route_t1[r] / route_tn[r]: that route's step seconds at 1 row and at
      * route_probe_rows rows, measured at startup; the step times measured
      * since scale them. */
