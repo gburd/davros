@@ -4,6 +4,38 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — Paged KV pool, block prefix cache, preemption, token-budget step (ROADMAP 3.3a-c, 3.6)
+- `kv_cache/kv_pool.{h,c}`: one pool of 16-position blocks for every `--parallel` slot's generic
+  dense/GQA KV (F32 or `--kv-type` i8/i4 rows), sized by `kv_strategy_budget_tokens` (at least
+  one context, at most `--parallel` contexts). Block rows are `[layer][kv_head][pos in block]`.
+  Reference counts; a plain free list (LIFO, warm pages) and a cached free list (LRU).
+- `kv_row()` / `kv_run()` (core/run_state.h): the row of (layer, head, position) for a contiguous
+  or paged state, and how many following positions are contiguous. The generic attention head
+  loop (`head_rows`/`head_scores`/`head_values`, attention.c) walks runs of rows, so a paged
+  state costs one table lookup per block. Decode A/B on ec2, 500-token context, 8 threads, 10
+  interleaved rounds: CLI SmolLM2-1.7B Q8_0 35.28 vs master 34.98 tok/s, Llama-3.2-1B Q8_0
+  52.47 vs 52.27; one request on a `--parallel 4` server (paged slot) 35.17 vs 35.16 and 52.38
+  vs 51.58. Block 32 against 16 on the server: 34.72 vs 34.64 and 51.99 vs 51.93 (no
+  difference), so 16 stays.
+- Block prefix cache: full blocks registered under (parent block + its generation, tokens,
+  LoRA identity) with a chained hash; a hit compares the whole key. A job takes the longest
+  cached chain of its prompt at admission (never the last prompt token's block). Replaces the
+  per-slot `PrefixCache` matching and the `PromptStore` snapshots on the paged path; both stay
+  for the sequential server and contiguous slots.
+- Preemption by recompute: admission needs only the prompt's blocks; a running job's next row
+  with no free block preempts the newest running job not in the step (blocks back, full ones
+  cached, queued ahead of new jobs); on resume it recomputes the KV of its known tokens
+  (`GenSession.kv_pos`, `gen_session_rebind`; generated tokens are kept after the prompt in
+  `prompt_tokens`). `davros_preemptions_total` in `/metrics`.
+- `--max-batched-tokens` (alias of `--parallel-batch`) and `--max-seqs`; `/v1/config`
+  `features.parallel.max_seqs` and `kv_block_tokens`.
+- Stay contiguous: device parts (`--gpu-layers`, `--device vulkan`; the Vulkan backend keeps
+  5.2's per-slot KV), Qwen3's wide-head cache (`qwen3moe_key_cache`, F32, its own layout),
+  `--kv-offload`, MLA, Qwen3.5 and Mamba (they do not batch), and the engine's exclusive path
+  (slot 0 is the core's own state when paged).
+- tests: `test_kv_pool`, `test_forward_batch` paged-vs-contiguous bits, `test_batch_core_slots`
+  paged pass, `test_batch_core_preempt`, e2e_parallel (cross-slot cache hit, small-pool
+  preemption, capped steps), tests/dst fake core with a pool and planted bug 7.
 ### 2026-11-17 — Grammar review fixes (wip/grammar)
 - F1: `visit_ref` looks a visited `$ref` up by its `$ref` string (`SgRule.ref`), not by the
   rule name a property path can also produce. F2: a `$ref` that only refers to itself is a 400.

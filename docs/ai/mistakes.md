@@ -5,6 +5,24 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-17 — The DST start-order invariant does not hold at capacity 8
+- tests/dst I4 ("jobs started in the order they were admitted") compares the order in which
+  request procs *receive* ENGINE_STARTED. With 8 slots the engine starts several jobs in one
+  pass, and requests on two loops read their mailboxes in an order the engine did not send, so
+  I4 failed on seed 0xb8ab04fbe47dd84d with the paged KV off as well (found when the paged runs
+  raised the capacity from 1-3 to 8). The engine's grant order itself was not wrong.
+- Fix: I4 is checked only in the runs with capacity 1-3 (as before); the paged runs check
+  I1-I3 and I5-I8.
+- Prevention: an ordering invariant names the event it orders; an observer's receive order is
+  not the sender's order when the observers run on several loops.
+
+### 2026-11-17 — A plant script copied through ec2run.sh's stdin arrived empty
+- `ec2run.sh <wt> 'cat > file' < script` wrote a 0-byte file on ec2: the ssh session that runs
+  the command does not get the caller's stdin. The first A/B round ran an empty script and
+  printed nothing.
+- Fix: put helper scripts in the worktree's `.agent/` (rsynced with it, excluded from git).
+- Prevention: check a copied script's size before running it; ship files with the rsync, not
+  through a pipe.
 ### 2026-11-17 — Request faults in tools and $ref answered with the wrong shape
 - wip/grammar review F2-F4: a `$ref` that only refers to itself compiled to the empty string
   (200 with content ""); the tools 400s built in chat_job_tools went out through send_error_ex
