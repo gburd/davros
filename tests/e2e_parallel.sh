@@ -216,6 +216,20 @@ else
     echo "  (paged-pool checks skipped: this model's slots keep their own KV)"
 fi
 
+# --- --kv-offload: the KV pool on disk (2026-11-17); the blocks and the
+# sequential text as without it.
+mkdir -p "$TMP/kv"
+start_server "$MODEL" --parallel "$N" --queue-size 8 --kv-offload "$TMP/kv" || exit 1
+blk=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["kv_block_tokens"])')
+mapped=$(grep -c "$TMP/kv/davros-kv-" "/proc/$SERVER_PID/maps" 2>/dev/null)
+res=$(run_all off seq "$N")
+if [ "$blk" = "16" ] && [ "${mapped:-0}" -gt 0 ] && [ "$res" = "1 1" ]; then
+    pass "--kv-offload: the KV pool (16-token blocks) is a file in the offload dir; $N requests, the sequential text"
+else
+    fail "--kv-offload: kv_block_tokens '$blk' (want 16), mappings in the dir ${mapped:-0}, all 200 and same text '$res'"
+fi
+stop_server
+
 # --- Fallback: a model the batched forward cannot run stays sequential. ---
 if [ -n "$FALLBACK_MODEL" ]; then
     start_server "$FALLBACK_MODEL" --parallel $N || exit 1

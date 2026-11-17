@@ -47,6 +47,7 @@
 #include "core/config.h"
 #include "core/error.h"
 #include "core/run_state.h"
+#include "memory/file_backed.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -79,6 +80,8 @@ typedef struct {
     int   *hnext, *bucket;   /* hash chains: bucket[hash & mask] -> block -> hnext */
     unsigned mask;
     long long evictions;     /* cached blocks handed out again */
+    FileBacked file;         /* the storage's mapping with --kv-offload, else unused */
+    int    on_disk;          /* storage in `file`: blocks are not committed up front */
 } KvPool;
 
 /* What kv_pool_create builds: n_blocks blocks of block_size positions (a
@@ -90,6 +93,10 @@ typedef struct {
     int n_blocks;
     int block_size;
     int kv_type;
+    /* --kv-offload: the storage is one disk-backed mapping in this
+     * directory (memory/file_backed.h), so the pool may exceed RAM and the
+     * page cache keeps the hot blocks; NULL: the heap. */
+    const char *offload_dir;
 } KvPoolSpec;
 
 /* Creates a pool for cfg's layers and KV heads as spec says. Storage is

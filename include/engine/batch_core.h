@@ -100,8 +100,8 @@ typedef struct {
      * slots' shared KV pool (a power of two; 0: BATCH_CORE_KV_BLOCK_DEFAULT;
      * -1: every slot keeps a whole contiguous context). The pool holds
      * kv_budget_tokens positions (at least one context, at most n_slots
-     * contexts). Contiguous regardless with device parts and with
-     * --kv-offload. */
+     * contexts; on disk with --kv-offload). Contiguous regardless with
+     * device parts. */
     int        kv_block_size;
     /* Sequences that get rows in one step, at most (0: every running one;
      * --max-seqs, ROADMAP 3.6), oldest first as every step: decode rows,

@@ -4,6 +4,7 @@
 #include "kv_cache/kv_pool.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "memory/aligned_alloc.h"
+#include "memory/file_backed.h"
 #include "memory/safe_alloc.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,9 +12,13 @@
 
 void kv_pool_free(KvPool *p) {
     if (!p) return;
-    tn_aligned_free(p->k);  tn_aligned_free(p->v);
-    tn_aligned_free(p->kq); tn_aligned_free(p->vq);
-    tn_aligned_free(p->ks); tn_aligned_free(p->vs);
+    if (p->file.base) {
+        file_backed_free(&p->file);   /* the storage arrays point into it */
+    } else {
+        tn_aligned_free(p->k);  tn_aligned_free(p->v);
+        tn_aligned_free(p->kq); tn_aligned_free(p->vq);
+        tn_aligned_free(p->ks); tn_aligned_free(p->vs);
+    }
     free(p->ref); free(p->prev); free(p->next); free(p->touched);
     free(p->cached); free(p->hash); free(p->extra);
     free(p->parent); free(p->parent_gen); free(p->gen);
@@ -21,16 +26,46 @@ void kv_pool_free(KvPool *p) {
     memset(p, 0, sizeof(*p));
 }
 
-/* One storage array of n_blocks x per_block bytes, lazily zeroed. */
-static void *pool_array(int n_blocks, size_t per_block, int *ok) {
+/* Bytes of one storage array of n_blocks x per_block, rounded up to the
+ * SIMD alignment; 0 when it overflows or is absurd for RAM (on_disk 0). */
+static size_t array_bytes(int n_blocks, size_t per_block, int on_disk) {
     size_t total;
-    if (tn_size_mul_overflow((size_t)n_blocks, per_block, &total) || tn_alloc_too_large(total, 1)) {
-        *ok = 0;
-        return NULL;
+    if (tn_size_mul_overflow((size_t)n_blocks, per_block, &total) ||
+        (!on_disk && tn_alloc_too_large(total, 1)) || total > SIZE_MAX - TN_SIMD_ALIGN)
+        return 0;
+    return (total + (TN_SIMD_ALIGN - 1)) & ~(size_t)(TN_SIMD_ALIGN - 1);
+}
+
+/* The pool's storage: n arrays of the given sizes, each lazily zeroed, on
+ * the heap, or carved from one file-backed mapping in dir (--kv-offload),
+ * as run_state's kv_offload_carve does for a contiguous cache. */
+static TernaryError pool_storage(KvPool *p, const char *dir, const size_t *sizes, void **out, int n) {
+    if (!dir) {
+        for (int i = 0; i < n; i++) {
+            out[i] = tn_aligned_calloc(sizes[i], 1, TN_SIMD_ALIGN);
+            if (!out[i]) return TN_ERR_OOM;
+        }
+        return TN_OK;
     }
-    void *a = tn_aligned_calloc(total, 1, TN_SIMD_ALIGN);
-    if (!a) *ok = 0;
-    return a;
+    size_t total = 0;
+    for (int i = 0; i < n; i++) {
+        if (total + sizes[i] < total) return TN_ERR_OOM;
+        total += sizes[i];
+    }
+    tn_i64 disk = file_backed_free_space(dir);
+    if (disk >= 0 && (tn_i64)total > disk) {
+        fprintf(stderr, "[kv-offload] the KV pool needs %.1f GiB in %s, only %.1f GiB free\n",
+                (double)total / 1073741824.0, dir, (double)disk / 1073741824.0);
+        return TN_ERR_OOM;
+    }
+    TernaryError e = file_backed_alloc(&p->file, dir, total);
+    if (e != TN_OK) return e;
+    size_t off = 0;
+    for (int i = 0; i < n; i++) {
+        out[i] = (char *)p->file.base + off;
+        off += sizes[i];
+    }
+    return TN_OK;
 }
 
 TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec) {
@@ -54,18 +89,27 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec
     }
     p->kv_type = kv_type;
     /* Step 2: the storage, one array per K/V (and scales). */
-    int ok = 1;
-    if (kv_type == KV_TYPE_F32) {
-        p->block_bytes = p->rows_per_block * (size_t)hd * sizeof(float);
-        p->k = (float *)pool_array(n_blocks, p->block_bytes, &ok);
-        p->v = (float *)pool_array(n_blocks, p->block_bytes, &ok);
+    const int on_disk = spec->offload_dir != NULL, quant = kv_type != KV_TYPE_F32;
+    p->block_bytes = quant ? p->rows_per_block * (size_t)p->row_bytes
+                           : p->rows_per_block * (size_t)hd * sizeof(float);
+    size_t sc = p->rows_per_block * (size_t)p->row_scales * sizeof(float);
+    size_t sizes[4] = { array_bytes(n_blocks, p->block_bytes, on_disk),
+                        array_bytes(n_blocks, p->block_bytes, on_disk),
+                        quant ? array_bytes(n_blocks, sc, on_disk) : 1,
+                        quant ? array_bytes(n_blocks, sc, on_disk) : 1 };
+    void *arr[4] = { NULL, NULL, NULL, NULL };
+    TernaryError e = sizes[0] && sizes[2] ? pool_storage(p, spec->offload_dir, sizes, arr, quant ? 4 : 2)
+                                          : TN_ERR_OOM;
+    p->on_disk = on_disk;
+    if (quant) {
+        p->kq = (tn_i8 *)arr[0]; p->vq = (tn_i8 *)arr[1];
+        p->ks = (float *)arr[2]; p->vs = (float *)arr[3];
     } else {
-        p->block_bytes = p->rows_per_block * (size_t)p->row_bytes;
-        size_t sc = p->rows_per_block * (size_t)p->row_scales * sizeof(float);
-        p->kq = (tn_i8 *)pool_array(n_blocks, p->block_bytes, &ok);
-        p->vq = (tn_i8 *)pool_array(n_blocks, p->block_bytes, &ok);
-        p->ks = (float *)pool_array(n_blocks, sc, &ok);
-        p->vs = (float *)pool_array(n_blocks, sc, &ok);
+        p->k = (float *)arr[0];  p->v = (float *)arr[1];
+    }
+    if (e != TN_OK) {   /* kv_pool_free releases what was allocated */
+        kv_pool_free(p);
+        return e;
     }
     /* Step 3: every block free, in id order. */
     size_t nb = (size_t)n_blocks;
@@ -86,7 +130,7 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec
     p->tokens = (int *)calloc(nb * (size_t)block_size, sizeof(int));
     p->hnext = (int *)malloc(nb * sizeof(int));
     p->bucket = (int *)malloc((size_t)n_bucket * sizeof(int));
-    if (!ok || !p->ref || !p->touched || !p->prev || !p->next || !p->cached || !p->hash || !p->extra ||
+    if (!p->ref || !p->touched || !p->prev || !p->next || !p->cached || !p->hash || !p->extra ||
         !p->parent || !p->parent_gen || !p->gen || !p->tokens || !p->hnext || !p->bucket) {
         kv_pool_free(p);
         return TN_ERR_OOM;
@@ -136,6 +180,7 @@ static void list_push_front(KvPool *p, int l, int b) {
 /* Faults in block b's pages, so a decode step never takes first-touch
  * faults inside attention (as run_state_kv_reserve does for a slot). */
 static void block_commit(KvPool *p, int b) {
+    if (p->on_disk) return;   /* the page cache decides (as run_state_kv_reserve) */
     size_t off = (size_t)b * p->block_bytes;
     if (p->k) {
         tn_mem_commit((char *)p->k + off, p->block_bytes);

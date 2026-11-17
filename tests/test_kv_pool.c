@@ -22,7 +22,7 @@ static Config small_cfg(void) {
 static void test_alloc_free_refcount(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 3, 4, KV_TYPE_F32 }) == TN_OK, "pool of 3 blocks of 4");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 3, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 3 blocks of 4");
     TEST_ASSERT_EQ(p.n_free, 3, "all blocks free");
     int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p), d = kv_pool_alloc(&p);
     TEST_ASSERT(a == 0 && b == 1 && d == 2, "blocks handed out in id order");
@@ -39,7 +39,7 @@ static void test_alloc_free_refcount(void) {
     TEST_ASSERT_EQ(kv_pool_bytes_per_pos(&p), (size_t)2 * 2 * 2 * 8 * sizeof(float),
                    "bytes per position: K+V x layers x heads x head_dim");
     kv_pool_free(&p);
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 3, 6, KV_TYPE_F32 }) == TN_ERR_INVALID_ARGS,
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 3, 6, KV_TYPE_F32, NULL }) == TN_ERR_INVALID_ARGS,
                 "a block size that is not a power of two is refused");
 }
 
@@ -48,7 +48,7 @@ static void test_alloc_free_refcount(void) {
 static void test_table_walk(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 5, 4, KV_TYPE_I8 }) == TN_OK, "i8 pool");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 5, 4, KV_TYPE_I8, NULL }) == TN_OK, "i8 pool");
     RunState s;
     memset(&s, 0, sizeof(s));
     s.max_seq_len = 12;
@@ -81,7 +81,7 @@ static void test_table_walk(void) {
 static void test_prefix_cache(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32 }) == TN_OK, "pool of 4 blocks of 4");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 4 blocks of 4");
     static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t9[4] = { 9, 9, 9, 9 };
     uint64_t h0 = kv_pool_hash(0, t0, 4, 0), h1 = kv_pool_hash(h0, t1, 4, 0);
     TEST_ASSERT(h0 != h1 && h0 != kv_pool_hash(0, t0, 4, 7), "the hash covers tokens, parent and extra key");
@@ -114,7 +114,7 @@ static void test_prefix_cache(void) {
     kv_pool_free(&p);
     /* keep_cached bounds the memory cached blocks hold: past it, the LRU
      * cached block is reused before a never-used block is touched. */
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32 }) == TN_OK, "pool of 4 blocks");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 4 blocks");
     p.keep_cached = 1;
     a = kv_pool_alloc(&p); b = kv_pool_alloc(&p);
     kv_pool_register(&p, a, -1, h0, t0, 0);
@@ -127,7 +127,7 @@ static void test_prefix_cache(void) {
     kv_pool_free(&p);
     /* A parent evicted and handed out again while its child is still held:
      * the child must not be found under the parent's new contents. */
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32 }) == TN_OK, "pool of 2 blocks");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 2 blocks");
     a = kv_pool_alloc(&p); b = kv_pool_alloc(&p);
     kv_pool_register(&p, a, -1, h0, t0, 0);
     kv_pool_register(&p, b, a, h1, t1, 0);

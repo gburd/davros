@@ -124,8 +124,8 @@ struct BatchCore {
     unsigned long long seq;
     /* Paged KV (ROADMAP 3.3a, 2026-11-17): every slot's KV in one block
      * pool, blocks taken as a sequence grows (Qwen3's wide-head cache too,
-     * as F32 rows of its head width). Off with device parts (they keep
-     * their own KV) and with --kv-offload. */
+     * as F32 rows of its head width; on disk with --kv-offload). Off with
+     * device parts (they keep their own KV). */
     int    paged;
     KvPool pool;
     /* Preemption by recompute (ROADMAP 3.3c): started jobs whose blocks
@@ -1274,7 +1274,7 @@ static TernaryError pool_create(BatchCore *bc, int max_seq) {
     /* Qwen3's QK-norm attention reads F32 rows of its own head width. */
     int wide = bc->mc && bc->mc->has_qk_norm;
     KvPoolSpec ps = { wide ? bc->mc->attn_head_dim : 0, (int)n_blocks, bs,
-                      wide ? KV_TYPE_F32 : kv_strategy_kv_type() };
+                      wide ? KV_TYPE_F32 : kv_strategy_kv_type(), kv_strategy_offload_dir() };
     return kv_pool_create(&bc->pool, bc->cfg, &ps);
 }
 
@@ -1357,8 +1357,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->slots = (Slot *)calloc((size_t)n, sizeof(Slot));
     bc->logits = (float *)malloc((size_t)n * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
-    bc->paged = opt->kv_block_size >= 0 && !opt->n_parts &&
-                !(mc && (mc->has_mla || mc->is_ssm)) && !kv_strategy_offload_dir();
+    bc->paged = opt->kv_block_size >= 0 && !opt->n_parts && !(mc && (mc->has_mla || mc->is_ssm));
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;
     /* Snapshots copy contiguous KV rows; the block cache replaces them,
      * holding at most the snapshot store's budget in blocks no request

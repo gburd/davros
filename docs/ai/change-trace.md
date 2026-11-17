@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — `--kv-offload` with `--parallel`: the KV pool on disk
+- `KvPoolSpec.offload_dir`: the pool's K/V (and scale) arrays are carved from one
+  `file_backed_alloc` mapping in the directory, as `kv_offload_carve` does for a contiguous
+  cache; blocks are not committed up front (the page cache decides). The batch core passes
+  `kv_strategy_offload_dir()` and no longer turns paging off for it, so `--kv-offload` servers
+  get the block cache and preemption. Before, each slot carved a whole context of its own on
+  disk.
+- Checked: `test_kv_offload` `test_pool_offload` (F32 and i8 pools inside the mapping, a row
+  written through a block table reads back, a missing directory refused with nothing left
+  allocated); `tests/e2e_parallel.sh` gains a `--kv-offload` server (16-token blocks in
+  `/v1/config`, the mapping in the directory, the sequential text), which fails with paging off
+  again.
+
 ### 2026-11-17 — Qwen3's QK-norm cache on the KV pool (ROADMAP 3.3 open item)
 - `kv_pool_create` takes a `KvPoolSpec` (head width, blocks, block size, row type); the batch
   core gives a QK-norm model F32 rows of `attn_head_dim`. `qwen3moe_run_state_alloc_ex(...,

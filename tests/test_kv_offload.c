@@ -1,7 +1,8 @@
 /*
  * tests/test_kv_offload.c — Phase 31: disk-backed memory (file_backed) and
  * the --kv-offload KV cache: zeroed mapping, read/write, free-space probe,
- * run_state carving for F32 and int8 KV, disk-budgeted context sizing.
+ * run_state carving for F32 and int8 KV, disk-budgeted context sizing, and
+ * the batch core's KV pool on disk (2026-11-17).
  * Skips gracefully when no writable temp directory supports mmap.
  */
 #include "test_harness.h"
@@ -9,6 +10,7 @@
 #include "core/run_state.h"
 #include "kv_cache/kv_strategy.h"
 #include "kv_cache/kv_quant_ops.h"
+#include "kv_cache/kv_pool.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,6 +96,44 @@ static void test_run_state_offload(void) {
     run_state_free(&s);
 }
 
+/* --kv-offload with --parallel (2026-11-17): the KV pool's storage is
+ * carved from one disk-backed mapping, F32 and int8, and a state attached
+ * to it reads back what it wrote through its block table. */
+static void test_pool_offload(void) {
+    if (g_skip) return;
+    Config c = tiny_cfg();
+    static const int types[2] = { KV_TYPE_F32, KV_TYPE_I8 };
+    for (int t = 0; t < 2; t++) {
+        KvPool p;
+        TEST_ASSERT_EQ(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 16, types[t], tmp_dir() }), TN_OK,
+                       t ? "int8 pool on disk" : "F32 pool on disk");
+        uintptr_t b = (uintptr_t)p.file.base, e = b + p.file.bytes;
+        void *arr[4] = { p.k, p.v, p.kq, p.vq };
+        int in = p.file.base != NULL;
+        for (int i = 0; i < 4; i++)
+            if (arr[i]) in &= (uintptr_t)arr[i] >= b && (uintptr_t)arr[i] < e && (uintptr_t)arr[i] % 64 == 0;
+        if (t) in &= (uintptr_t)p.ks >= b && (uintptr_t)p.vs < e;
+        TEST_ASSERT(in, "storage carved from the mapping, 64-B aligned");
+        int blk = kv_pool_alloc(&p), table[1] = { blk };
+        RunState s;
+        memset(&s, 0, sizeof(s));
+        s.max_seq_len = 16;
+        kv_pool_attach(&p, &s, table);
+        size_t r = kv_row(&s, 2, 1, 15, c.n_kv_heads), last = (size_t)p.n_blocks * p.rows_per_block;
+        if (t) { s.value_cache_q[r * (size_t)s.kv_row_bytes] = 7; s.value_scale[r] = 0.5f; }
+        else s.value_cache[r * (size_t)p.head_dim] = -2.5f;
+        TEST_ASSERT(r < last && (t ? s.value_cache_q[r * (size_t)s.kv_row_bytes] == 7 && s.value_scale[r] == 0.5f
+                                   : s.value_cache[r * (size_t)p.head_dim] == -2.5f),
+                    "a row written through the block table reads back");
+        kv_pool_free(&p);
+        TEST_ASSERT(p.file.base == NULL && p.k == NULL && p.kq == NULL, "freed");
+    }
+    KvPool p;
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 16, KV_TYPE_F32, "/nonexistent/davros-dir" })
+                != TN_OK, "a missing offload directory is refused");
+    TEST_ASSERT(p.k == NULL && p.ref == NULL, "nothing left allocated");
+}
+
 static void test_disk_budget(void) {
     if (g_skip) return;
     Config c = tiny_cfg();
@@ -116,5 +156,6 @@ int main(void) {
     RUN_TEST(test_file_backed);
     RUN_TEST(test_run_state_offload);
     RUN_TEST(test_disk_budget);
+    RUN_TEST(test_pool_offload);
     TEST_SUMMARY();
 }
