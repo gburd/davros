@@ -28,8 +28,8 @@
  * GBNF_MAX_NODES stack nodes, GBNF_MAX_STATES states holding GBNF_MAX_POOL
  * stacks in all and GBNF_MAX_TRANS cached transitions (the caches are
  * rebuilt from the current state once one passes half its limit), and
- * GBNF_MAX_MASK_BYTES of cached token masks (dropped when full): about 60
- * MB at most. One call does at most
+ * GBNF_MAX_MASK_BYTES of cached token masks (dropped when full), plus one
+ * prefetched mask of a byte per token: about 60 MB at most. One call does at most
  * GBNF_MAX_WORK stack operations. Past a run-time limit the state fails
  * (gbnf_state_error) instead of growing.
  */
@@ -104,6 +104,16 @@ int gbnf_state_can_end(const GbnfState *st);
  * cached per state, so a state met again costs one pass over a bitset.
  * Returns 0, or -1 when a limit failed the state. */
 int gbnf_state_allowed(GbnfState *st, const struct TnVocabTrie *vt, unsigned char *allowed);
+
+/* Starts computing the mask at the current position on libxtc's blocking
+ * pool and returns at once; the next gbnf_state_allowed() at the same
+ * position (same trie) copies it. Every call on the state waits for the
+ * pool job first, so the state stays single-owner; an accept discards the
+ * mask. Callable from any thread (the device thread starts one after each
+ * sampled token, so the walk overlaps the next forward step). Returns 0,
+ * or -1 when the state failed or nothing could be queued (the next
+ * gbnf_state_allowed() then walks on its caller's thread). */
+int gbnf_state_prefetch(GbnfState *st, const struct TnVocabTrie *vt);
 
 /* Why the state failed ("" if it did not). */
 const char *gbnf_state_error(const GbnfState *st);

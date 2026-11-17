@@ -21,6 +21,8 @@
  */
 #include "sampling/gbnf.h"
 #include "tokenizer/vocab_trie.h"
+#include <xtc_blocking.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,8 +49,24 @@ typedef struct {
     int32_t  to;
 } GbTrans;
 
+/* A mask computed on the blocking pool (gbnf_state_prefetch). While
+ * `running`, the pool job owns the whole state; every public call waits
+ * for it first. `mask` holds the tokens allowed at the current position
+ * while `valid` (cleared by an accept). */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             running;
+    int             valid;
+    const TnVocabTrie *vt;
+    unsigned long long serial;    /* vocab_trie_serial(vt) */
+    unsigned char  *mask;
+    size_t          cap;
+} GbPrefetch;
+
 struct GbnfState {
     const GbnfGrammar *g;
+    GbPrefetch *pf;                 /* NULL until the first prefetch */
 
     GbNode   *nodes;
     uint32_t  n_nodes, cap_nodes;
@@ -463,6 +481,77 @@ static int compact(GbnfState *st) {
 
 /* ── Public API ─────────────────────────────────────────────────────────── */
 
+/* ── Masks on the blocking pool ─────────────────────────────────────────── */
+
+/* Waits until no pool job holds the state. Every public call starts here,
+ * so the pool job owns the whole state while it runs. */
+static void pf_wait(const GbnfState *st) {
+    GbPrefetch *pf = st->pf;
+    if (!pf) return;
+    pthread_mutex_lock(&pf->mu);
+    while (pf->running) pthread_cond_wait(&pf->cv, &pf->mu);
+    pthread_mutex_unlock(&pf->mu);
+}
+
+static void pf_free(GbPrefetch *pf) {
+    if (!pf) return;
+    pthread_mutex_destroy(&pf->mu);
+    pthread_cond_destroy(&pf->cv);
+    free(pf->mask);
+    free(pf);
+}
+
+static int mask_now(GbnfState *st, const TnVocabTrie *vt, unsigned char *allowed);
+
+/* The pool job: the mask at the current position into pf->mask. A limit
+ * that fails the state fails it here; the next call sees st->failed. */
+static int prefetch_run(void *arg) {
+    GbnfState *st = (GbnfState *)arg;
+    GbPrefetch *pf = st->pf;
+    memset(pf->mask, 0, (size_t)vocab_trie_n_tokens(pf->vt));
+    int rc = mask_now(st, pf->vt, pf->mask);
+    pthread_mutex_lock(&pf->mu);
+    pf->valid = rc == 0;
+    pf->running = 0;
+    pthread_cond_broadcast(&pf->cv);
+    pthread_mutex_unlock(&pf->mu);
+    return 0;
+}
+
+int gbnf_state_prefetch(GbnfState *st, const TnVocabTrie *vt) {
+    pf_wait(st);
+    if (st->failed || !vt) return -1;
+    if (!st->pf) {
+        GbPrefetch *pf = (GbPrefetch *)calloc(1, sizeof(*pf));
+        if (!pf) return -1;
+        if (pthread_mutex_init(&pf->mu, NULL) != 0) { free(pf); return -1; }
+        if (pthread_cond_init(&pf->cv, NULL) != 0) { pthread_mutex_destroy(&pf->mu); free(pf); return -1; }
+        st->pf = pf;
+    }
+    GbPrefetch *pf = st->pf;
+    if (pf->valid && pf->serial == vocab_trie_serial(vt)) return 0;
+    size_t n = (size_t)vocab_trie_n_tokens(vt);
+    if (pf->cap < n) {
+        unsigned char *m = (unsigned char *)realloc(pf->mask, n ? n : 1);
+        if (!m) return -1;
+        pf->mask = m;
+        pf->cap = n;
+    }
+    pthread_mutex_lock(&pf->mu);
+    pf->vt = vt;
+    pf->serial = vocab_trie_serial(vt);
+    pf->valid = 0;
+    pf->running = 1;
+    pthread_mutex_unlock(&pf->mu);
+    if (xtc_blocking_submit(prefetch_run, st) != XTC_OK) {
+        pthread_mutex_lock(&pf->mu);
+        pf->running = 0;
+        pthread_mutex_unlock(&pf->mu);
+        return -1;
+    }
+    return 0;
+}
+
 GbnfState *gbnf_state_new(const GbnfGrammar *g, char *err, size_t err_size) {
     if (err && err_size) err[0] = '\0';
     GbnfState *st = (GbnfState *)calloc(1, sizeof(*st));
@@ -499,6 +588,8 @@ GbnfState *gbnf_state_new(const GbnfGrammar *g, char *err, size_t err_size) {
 
 void gbnf_state_free(GbnfState *st) {
     if (!st) return;
+    pf_wait(st);
+    pf_free(st->pf);
     for (uint32_t i = 0; i < st->n_sets; i++) { free(st->sets[i].ascii); free(st->sets[i].mask); }
     free(st->nodes);
     free(st->node_hash);
@@ -526,6 +617,7 @@ static int run_bytes(GbnfState *st, const char *bytes, size_t n, ByteState *bs) 
 }
 
 int gbnf_state_test(GbnfState *st, const char *bytes, size_t n) {
+    pf_wait(st);
     if (st->failed || compact(st) < 0) return -1;
     st->work = 0;
     ByteState bs;
@@ -533,11 +625,13 @@ int gbnf_state_test(GbnfState *st, const char *bytes, size_t n) {
 }
 
 int gbnf_state_accept(GbnfState *st, const char *bytes, size_t n) {
+    pf_wait(st);
     if (st->failed || compact(st) < 0) return -1;
     st->work = 0;
     ByteState bs;
     int rc = run_bytes(st, bytes, n, &bs);
     if (rc <= 0) return -1;
+    if (st->pf) st->pf->valid = 0;   /* a new position: the prefetched mask is stale */
     st->cur = bs.state;
     st->partial = bs.partial;
     st->n_remain = bs.n_remain;
@@ -545,6 +639,7 @@ int gbnf_state_accept(GbnfState *st, const char *bytes, size_t n) {
 }
 
 int gbnf_state_can_end(const GbnfState *st) {
+    pf_wait(st);
     return !st->failed && st->n_remain == 0 && st->sets[st->cur].can_end;
 }
 
@@ -599,6 +694,17 @@ static void mask_to_cache(GbnfState *st, const TnVocabTrie *vt, const unsigned c
 }
 
 int gbnf_state_allowed(GbnfState *st, const TnVocabTrie *vt, unsigned char *allowed) {
+    pf_wait(st);
+    if (st->failed) return -1;
+    if (st->pf && st->pf->valid && st->pf->serial == vocab_trie_serial(vt)) {
+        memcpy(allowed, st->pf->mask, (size_t)vocab_trie_n_tokens(vt));
+        return 0;
+    }
+    return mask_now(st, vt, allowed);
+}
+
+/* The mask at the current position, on the calling thread. */
+static int mask_now(GbnfState *st, const TnVocabTrie *vt, unsigned char *allowed) {
     if (st->failed || compact(st) < 0) return -1;
     st->work = 0;
     if (mask_from_cache(st, vt, allowed)) return 0;
@@ -618,5 +724,6 @@ int gbnf_state_allowed(GbnfState *st, const TnVocabTrie *vt, unsigned char *allo
 }
 
 const char *gbnf_state_error(const GbnfState *st) {
+    pf_wait(st);
     return st->failed ? st->error : "";
 }

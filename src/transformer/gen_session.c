@@ -18,6 +18,7 @@
 #include "cli/timer.h"
 #include "core/step_timing.h"
 #include "tokenizer/chat_template.h"
+#include "tokenizer/vocab_trie.h"
 #include "memory/safe_alloc.h"
 #include "core/debug.h"
 #include <math.h>
@@ -258,6 +259,7 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
             if (gp->stats) snprintf(gp->stats->grammar_error, sizeof(gp->stats->grammar_error), "%s", gerr);
             return -1;
         }
+        (void)gbnf_state_prefetch(g->gbnf, tokenizer_vocab_trie(tok));   /* ready by the first sample */
     }
 
     /* Reset expert hit tracking for MoE models */

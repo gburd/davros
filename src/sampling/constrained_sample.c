@@ -70,5 +70,8 @@ int sample_grammar_chain(float *logits, int vocab_size, GbnfState *gs,
     if (tokenizer_is_eog(t, next, chat_stops)) return next;
     const char *piece = tokenizer_decode(t, -1, next);
     if (gbnf_state_accept(gs, piece, strlen(piece)) != 0) return -1;
+    /* The next position's mask is walked on the blocking pool while the
+     * next forward step runs; a failed submit leaves it to the next call. */
+    (void)gbnf_state_prefetch(gs, vt);
     return next;
 }

@@ -15,6 +15,7 @@
 #include "core/gguf_reader.h"
 #include "memory/mapped_file.h"
 #include "test_harness.h"
+#include <xtc_blocking.h>
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -257,13 +258,17 @@ static int check_mask_here(GbnfState *st, Tokenizer *t, const char *prefix, size
 
 /* The mask at every byte of `prefix`, through one state: a state that
  * masked at a character boundary, then accepted a lead byte, must not get
- * that boundary's cached mask back. */
-static void check_gbnf_mask(const GbnfGrammar *g, Tokenizer *t, const char *prefix) {
+ * that boundary's cached mask back. With `prefetch`, each position's mask
+ * is first started on the blocking pool, as the device thread does after
+ * each sampled token, and must equal the walk all the same. */
+static void check_gbnf_mask(const GbnfGrammar *g, Tokenizer *t, const char *prefix, int prefetch) {
     GbnfState *st = gbnf_state_new(g, NULL, 0);
     TEST_ASSERT(st != NULL, prefix);
     if (!st) return;
     size_t n = strlen(prefix);
     for (size_t i = 0; i <= n; i++) {
+        if (prefetch)
+            TEST_ASSERT(gbnf_state_prefetch(st, tokenizer_vocab_trie(t)) == 0, "prefetch queued");
         if (!check_mask_here(st, t, prefix, i)) break;
         if (i < n && gbnf_state_accept(st, prefix + i, 1) != 0) {
             TEST_ASSERT(0, prefix);
@@ -283,7 +288,8 @@ static void test_gbnf_mask(void) {
     if (!g) { free_tokenizer(t); return; }
     static const char *prefixes[] = { "", "{", "{\"", "{\"ab", "{\"a\":", "{\"a\": 1", "{\"a\":\"\xc3",
                                       "{\"a\":tr", "{\"a\":1,", "{\"a\":1}", "{\"a\":\"\xc3\xa9x\xc3\xa9\"}" };
-    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) check_gbnf_mask(g, t, prefixes[i]);
+    for (int pf = 0; pf < 2; pf++)
+        for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) check_gbnf_mask(g, t, prefixes[i], pf);
     gbnf_free(g);
     free_tokenizer(t);
 }
@@ -389,5 +395,6 @@ int main(void) {
     RUN_TEST(test_gbnf_mask);
     RUN_TEST(test_fsm_mask_small);
     RUN_TEST(test_fsm_mask_model);
+    xtc_blocking_shutdown();   /* the prefetch pool's threads, for the leak check */
     TEST_SUMMARY();
 }
