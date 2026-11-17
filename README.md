@@ -85,14 +85,15 @@ Tested end to end:
 | Mixtral-8x7B-Instruct-v0.1 | Q4_K_M GGUF |
 | Llama-3.2-1B-Instruct | Q8_0 GGUF |
 
-Other models with these architectures load the same way. Qwen3-MoE loads but has not been tested
-yet. The official BitNet GGUF ships a broken chat template; pass
+Other models with these architectures load the same way; Qwen3-30B-A3B (Qwen3-MoE) was checked
+against master's greedy text and with 4 concurrent requests, nothing more. The official BitNet GGUF ships a broken chat template; pass
 `--chat-template-file docs/templates/bitnet-b1.58.jinja`.
 
 ## Features
 
 - Web chat and an OpenAI-compatible `/v1/chat/completions`, with streaming, cancel, optional API
-  key and CORS, `/metrics`, and `--parallel N` to serve several users at once
+  key and CORS, `/metrics`, and `--parallel N` to serve several users at once (batched for dense, Qwen3, Mixtral
+  and Qwen3-MoE models)
 - Sampling controls, JSON mode (`--json`), speculative decoding (`--draft-model`), best-of-N
   (`--best-of`) and tree search (`--mcts`)
 - LoRA adapters (`--lora`), image input (`--vision`), RAG memory (`--memory-db`), a tool-use agent

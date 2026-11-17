@@ -73,8 +73,8 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Paged KV shared across requests | Y | Y | Y | P | N | N | 3.3a |
 | Block prefix cache, preemption | Y | Y | Y | P | N | per-slot only | 3.3b, 3.3c |
 | Disk KV checkpoints that survive restarts | P (connectors) | Y (HiCache) | P | P (`--slot-save-path`) | Y | N | 3.15 |
-| Continuous batching, chunked prefill | Y | Y | Y | Y | P (fixed slots) | Y (dense models) | 3.1 for the rest |
-| Batched forward for MoE, MLA, SSM, hybrids | Y | Y | Y | Y | Y (its models) | N | 3.1 |
+| Continuous batching, chunked prefill | Y | Y | Y | Y | P (fixed slots) | Y (dense, Qwen3, Mixtral, Qwen3-MoE) | 3.1 for the rest |
+| Batched forward for MoE, MLA, SSM, hybrids | Y | Y | Y | Y | Y (its models) | P (MoE, QK-norm; not MLA, SSM, hybrids) | 3.1 |
 | Structured output (JSON schema, grammar) | Y | Y | Y | Y | N | `json_object` | 3.5 |
 | Tools, reasoning parsers | Y | Y | Y | Y | Y | N | 3.4, 3.10 |
 | `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
@@ -109,7 +109,7 @@ report §2.1) or plan item that adds it.
 | Llama 3.1–3.3 | runs (RoPE frequency factors since 2026-11-15; wikitext PPL at 12288 tokens matches llama.cpp) | |
 | Llama 4 | refused (unknown arch) | B6 chunked attention, B11, B13 |
 | Mistral 7B v0.1 | loads; its sliding window is not applied | B6 |
-| Mixtral | runs (2026-11-16; Mixtral-8x7B-Instruct Q4_K_M wikitext PPL 5.0864, llama.cpp 5.0870), one request at a time (3.1) | |
+| Mixtral | runs (2026-11-16; Mixtral-8x7B-Instruct Q4_K_M wikitext PPL 5.0864, llama.cpp 5.0870); `--parallel` batched since 2026-11-16 | |
 | Qwen2-MoE, OLMoE, Granite-MoE, MiniMax-M2 | refused (own arch strings) | B13 for each arch |
 | Gemma 1/2/3, Gemma 3n/4 | refused | B6–B9; per-layer embeddings for 3n/4 |
 | Phi-2/3/3.5/4-mini | refused | B5, B11 (LongRoPE), B10 for Phi-2 |
@@ -174,8 +174,9 @@ After it, the order follows the measured gaps.
    requests on the L4.
 3. **The scheduler core** (3.3a–c, 3.6). Paged KV, block prefix cache and preemption, with a
    token-budget step. Every serving feature after this sits on it.
-4. **Batched forward for every architecture** (3.1). MoE, MLA, QK-norm, hybrid and SSM models
-   serve one request at a time today.
+4. **Batched forward for every architecture** (3.1). (**MoE and QK-norm done 2026-11-16**:
+   Qwen3, Mixtral and Qwen3-MoE serve `--parallel` batched.) MLA, hybrid and SSM models still
+   serve one request at a time.
 5. **Model coverage** (5.9): Gemma, Phi, GPT-OSS
    and embeddings, then DeepSeek-V3 and newer.
 6. **API surface** (3.4, 3.5, 3.10, 3.12): tools, JSON schema, `logprobs`, `n`, embeddings,
@@ -372,7 +373,15 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    and `tools/bench_host_setup.sh` (fresh Ubuntu host: OS tuning, builds at fixed revisions,
    the B1/B2 runs).
 1. Batched forward for MoE, MLA, Qwen3, Qwen3.5 and Mamba (they run one request at a time).
-   Needs Stage 1.5. (L)
+   Needs Stage 1.5. (L) (**2026-11-16**, 8838d85 .. 2da6cdb: Qwen3 QK-norm through the row
+   path; a batched MoE FFN that runs each expert once over the rows that picked it, with
+   the same bits per row as the single-row path, and Q8_0 experts with 4+ rows as GEMMs.
+   On ec2 (c7i.8xlarge, 16 threads) output tok/s at c1/c4/c16: TinyMixtral-4x248M Q8_0
+   55/55/55 before, 177/223/305 after, llama.cpp 109/142/158; Qwen3-0.6B Q8_0 13/13/13
+   before, 82/107/129 after, llama.cpp 124/166/200; Mixtral-8x7B Q4_K_M c1/c4 2.4/2.4
+   before, 5.1/5.9 after, llama.cpp 6.2/7.2. Open: MLA (deepseek2), Qwen3.5 and Mamba; a
+   K-quant multi-token expert kernel (Mixtral Q4_K TPOT at c4 512 ms against llama.cpp's 257);
+   Qwen3 attention at c4+ (F32 KV, heads re-read KV).)
 2. Batched GEMM kernels for every weight format and for prefill. (L)
 3. a. Paged KV pool: fixed-size blocks, per-sequence block table, on-demand growth, attention
    kernels reading through the table (dense, GQA, MLA, int8/int4 KV). Greedy text identical to
