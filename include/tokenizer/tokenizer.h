@@ -15,6 +15,7 @@ typedef enum {
 } TnVocabType;
 
 struct TnTokTables;      /* lookup tables (tokenizer_index.c) */
+struct TnVocabTrie;      /* byte trie for grammar masks (vocab_trie.h) */
 
 typedef struct {
     /* Core vocabulary (BPE) */
@@ -60,6 +61,7 @@ typedef struct {
     int wpm_strip_accents;
     int unk_token_id;          /* -1 if none */
     struct TnTokTables *tables; /* NULL for .bin tokenizers; owned, freed by tokenizer_free */
+    struct TnVocabTrie *trie;   /* built on first use (tokenizer_vocab_trie); owned */
 } Tokenizer;
 
 /**

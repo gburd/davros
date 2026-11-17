@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — GBNF grammars and a vocabulary-trie mask (wip/grammar, ROADMAP 3.5)
+- `src/tokenizer/vocab_trie.c`: each token's text (decoded alone) in a depth-first byte trie,
+  built once per Tokenizer on first use and freed by `tokenizer_free`; a walk skips a subtree on
+  the first rejected byte.
+- `src/sampling/gbnf_parse.c` + `gbnf.c`: llama.cpp's GBNF (no token references) compiled to
+  rules; run time with interned stacks, stack sets as numbered states and a cached (state, code
+  point) step, bounded by the `GBNF_MAX_*` limits in `sampling/gbnf.h`.
+- JSON mode keeps `grammar_json.c` (the nightly fuzz job uses it) and masks by a trie walk with
+  `json_grammar_step_undo`. `make bench-grammar` (SmolLM2 49 152 tokens, c7i.8xlarge, release):
+  decode 1578-2254 us per step, trie 13-24 us between values and 1423-1465 us inside a string;
+  json.gbnf through the GBNF engine 4-1153 us. The step after BOS still decodes per token.
+
 ### 2026-11-16 — Routed-expert models in the batched forward; grouped expert FFN (ROADMAP 3.1)
 - `moe_experts_forward_rows()` (moe_experts.c): the fused two-dispatch expert FFN for many rows.
   Uses (row, pick) are grouped by expert; phase 1 reads each active expert's gate/up row once

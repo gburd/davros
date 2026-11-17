@@ -256,3 +256,22 @@ JsonState json_grammar_step(JsonGrammarState *g, char c) {
         }
     }
 }
+
+JsonState json_grammar_step_undo(JsonGrammarState *g, char c, JsonGrammarUndo *u) {
+    u->state = g->state;
+    u->sp = g->sp;
+    for (int k = 0; k < 3; k++) {
+        int i = g->sp - 2 + k;
+        u->saved[k] = (i >= 0 && i < JSON_GRAMMAR_MAX_DEPTH) ? g->stack[i] : JSON_ST_INVALID;
+    }
+    return json_grammar_step(g, c);
+}
+
+void json_grammar_undo(JsonGrammarState *g, const JsonGrammarUndo *u) {
+    g->state = u->state;
+    g->sp = u->sp;
+    for (int k = 0; k < 3; k++) {
+        int i = u->sp - 2 + k;
+        if (i >= 0 && i < JSON_GRAMMAR_MAX_DEPTH) g->stack[i] = u->saved[k];
+    }
+}

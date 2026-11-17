@@ -641,6 +641,16 @@ build/tools/bench_full: $(LIB_OBJS) $(XTC_LIB) tools/bench_full.c
 	$(CC) $(CFLAGS_RELEASE) -mavx512vnni -mavxvnni -o $@ \
 	    tools/bench_full.c $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
 
+# Grammar-mask step time on a real vocabulary (old decode vs trie walk vs
+# GBNF): make bench-grammar BENCH_MODEL=models/smollm2.gguf
+BENCH_MODEL ?= models/smollm2.gguf
+bench-grammar: $(LIB_OBJS) $(XTC_LIB) tools/bench_grammar_mask.c
+	@mkdir -p build/tools
+	$(CC) $(CFLAGS_RELEASE) -o build/tools/bench_grammar_mask.o -c tools/bench_grammar_mask.c
+	$(CXX) -o build/tools/bench_grammar_mask build/tools/bench_grammar_mask.o \
+	    $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
+	build/tools/bench_grammar_mask $(BENCH_MODEL)
+
 # Q2_0 VNNI kernel A/B micro-benchmark (ref vs optimized row dot in one
 # binary — see docs/architecture/CEILING_CALCULATION.md §7 option A)
 bench-q2: $(LIB_OBJS) $(XTC_LIB) tools/bench_q2_0.c

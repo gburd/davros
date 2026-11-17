@@ -1,5 +1,6 @@
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_index.h"
+#include "tokenizer/vocab_trie.h"
 #include "core/platform.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -273,5 +274,6 @@ void tokenizer_free(Tokenizer *t) {
     free(t->special_token_ids);
     free(t->special_is_control);
     tn_tables_free(t->tables);
+    vocab_trie_free(t->trie);
     memset(t, 0, sizeof(*t));
 }

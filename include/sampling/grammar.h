@@ -97,6 +97,21 @@ JsonState json_grammar_step(JsonGrammarState *g, char c);
  * fully formed (JSON_ST_DONE) -- i.e. generation may legally stop here. */
 int json_grammar_is_complete(const JsonGrammarState *g);
 
+/* One byte fed by json_grammar_step_undo() and what it overwrote. A byte
+ * closes at most two values and opens at most one after that, so it writes
+ * only stack[sp - 2 .. sp]; those, the state and sp are kept. */
+typedef struct {
+    JsonState state;
+    int       sp;
+    JsonState saved[3];
+} JsonGrammarUndo;
+
+/* json_grammar_step() that records how to take the byte back. */
+JsonState json_grammar_step_undo(JsonGrammarState *g, char c, JsonGrammarUndo *u);
+
+/* Restores g to what it was before the byte u recorded. */
+void json_grammar_undo(JsonGrammarState *g, const JsonGrammarUndo *u);
+
 /*
  * Numbers have no closing character of their own (see json_grammar_step's
  * comment) -- a bare top-level number or literal with nothing after it

@@ -8,6 +8,7 @@
  */
 #include "sampling/fsm.h"
 #include "sampling/constrained_sample.h"
+#include "tokenizer/vocab_trie.h"
 #include "test_harness.h"
 
 #include <stdlib.h>
@@ -35,6 +36,7 @@ static Tokenizer *make_tiny_tokenizer(void) {
 }
 
 static void free_tiny_tokenizer(Tokenizer *t) {
+    vocab_trie_free(t->trie);   /* the pieces are static: no tokenizer_free */
     free(t->vocab);
     free(t);
 }

@@ -276,6 +276,7 @@ set(TOKENIZER_SOURCES
     src/tokenizer/tokenizer_gguf.c
     src/tokenizer/tokenizer_index.c
     src/tokenizer/unicode.c
+    src/tokenizer/vocab_trie.c
 )
 
 set(TRANSFORMER_SOURCES
@@ -305,6 +306,8 @@ set(SAMPLING_SOURCES
     src/sampling/top_k.c
     src/sampling/grammar_json.c
     src/sampling/fsm.c
+    src/sampling/gbnf.c
+    src/sampling/gbnf_parse.c
     src/sampling/constrained_sample.c
     src/sampling/sampler_chain.c
     src/sampling/watermark.c
