@@ -232,11 +232,8 @@ static const char *const PIECES[] = {
 #define N_PIECES ((int)(sizeof(PIECES) / sizeof(PIECES[0])))
 
 /* Every token's mask bit from the grammar state against a decode of every
- * token on its own. */
-static void check_gbnf_mask(const GbnfGrammar *g, Tokenizer *t, const char *prefix) {
-    GbnfState *st = gbnf_state_new(g, NULL, 0);
-    TEST_ASSERT(st && gbnf_state_accept(st, prefix, strlen(prefix)) == 0, prefix);
-    if (!st) return;
+ * token on its own, then again (the second comes from the per-state cache). */
+static int check_mask_here(GbnfState *st, Tokenizer *t, const char *prefix, size_t at) {
     unsigned char allowed[N_PIECES];
     memset(allowed, 0, sizeof(allowed));
     TEST_ASSERT(gbnf_state_allowed(st, tokenizer_vocab_trie(t), allowed) == 0, "mask walk");
@@ -246,7 +243,8 @@ static void check_gbnf_mask(const GbnfGrammar *g, Tokenizer *t, const char *pref
         int want = piece[0] && gbnf_state_test(st, piece, strlen(piece)) == 1;
         if (want != allowed[id]) {
             agree = 0;
-            printf("    prefix '%s' token %d '%s': trie %d, brute %d\n", prefix, id, piece, allowed[id], want);
+            printf("    prefix '%.*s' token %d '%s': trie %d, brute %d\n", (int)at, prefix, id, piece,
+                   allowed[id], want);
         }
     }
     TEST_ASSERT(agree, "gbnf trie mask == brute-force decode");
@@ -254,6 +252,24 @@ static void check_gbnf_mask(const GbnfGrammar *g, Tokenizer *t, const char *pref
     memset(again, 0, sizeof(again));
     TEST_ASSERT(gbnf_state_allowed(st, tokenizer_vocab_trie(t), again) == 0 &&
                 memcmp(again, allowed, sizeof(again)) == 0, "the cached mask equals the walk");
+    return agree;
+}
+
+/* The mask at every byte of `prefix`, through one state: a state that
+ * masked at a character boundary, then accepted a lead byte, must not get
+ * that boundary's cached mask back. */
+static void check_gbnf_mask(const GbnfGrammar *g, Tokenizer *t, const char *prefix) {
+    GbnfState *st = gbnf_state_new(g, NULL, 0);
+    TEST_ASSERT(st != NULL, prefix);
+    if (!st) return;
+    size_t n = strlen(prefix);
+    for (size_t i = 0; i <= n; i++) {
+        if (!check_mask_here(st, t, prefix, i)) break;
+        if (i < n && gbnf_state_accept(st, prefix + i, 1) != 0) {
+            TEST_ASSERT(0, prefix);
+            break;
+        }
+    }
     gbnf_state_free(st);
 }
 
@@ -266,7 +282,7 @@ static void test_gbnf_mask(void) {
         "ws ::= [ \\n]*\n");
     if (!g) { free_tokenizer(t); return; }
     static const char *prefixes[] = { "", "{", "{\"", "{\"ab", "{\"a\":", "{\"a\": 1", "{\"a\":\"\xc3",
-                                      "{\"a\":tr", "{\"a\":1,", "{\"a\":1}" };
+                                      "{\"a\":tr", "{\"a\":1,", "{\"a\":1}", "{\"a\":\"\xc3\xa9x\xc3\xa9\"}" };
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) check_gbnf_mask(g, t, prefixes[i]);
     gbnf_free(g);
     free_tokenizer(t);
