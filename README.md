@@ -113,6 +113,8 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   and GPU pipeline when that pays, or the whole model on the GPU
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts
+- Tool calling (`tools`, `tool_choice`) for Qwen, Llama 3 and Mistral chat formats, and
+  `response_format` `json_schema` (output constrained by a grammar built from the schema)
 
 Every flag: `davros --help`. Every web UI control and API route: [docs/WEBUI_GUIDE.md](docs/WEBUI_GUIDE.md).
 

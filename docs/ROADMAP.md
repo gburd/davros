@@ -75,8 +75,8 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Disk KV checkpoints that survive restarts | P (connectors) | Y (HiCache) | P | P (`--slot-save-path`) | Y | N | 3.15 |
 | Continuous batching, chunked prefill | Y | Y | Y | Y | P (fixed slots) | Y (dense, Qwen3, Mixtral, Qwen3-MoE) | 3.1 for the rest |
 | Batched forward for MoE, MLA, SSM, hybrids | Y | Y | Y | Y | Y (its models) | P (MoE, QK-norm; not MLA, SSM, hybrids) | 3.1 |
-| Structured output (JSON schema, grammar) | Y | Y | Y | Y | N | `json_object` | 3.5 |
-| Tools, reasoning parsers | Y | Y | Y | Y | Y | N | 3.4, 3.10 |
+| Structured output (JSON schema, grammar) | Y | Y | Y | Y | N | Y (`json_schema`, GBNF inside; no regex/choice) | 3.5 |
+| Tools, reasoning parsers | Y | Y | Y | Y | Y | P (tools: Qwen, Llama 3, Mistral formats; no reasoning parser) | 3.4, 3.10 |
 | `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
 | `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | N | 3.12 |
 | Embeddings, rerank | Y | Y | Y | Y | N | N | 5.9 |
@@ -179,8 +179,9 @@ After it, the order follows the measured gaps.
    serve one request at a time.
 5. **Model coverage** (5.9): Gemma, Phi, GPT-OSS
    and embeddings, then DeepSeek-V3 and newer.
-6. **API surface** (3.4, 3.5, 3.10, 3.12): tools, JSON schema, `logprobs`, `n`, embeddings,
-   reasoning, Responses and Anthropic Messages.
+6. **API surface** (3.4, 3.5, 3.10, 3.12): embeddings, reasoning, Responses and Anthropic
+   Messages. (`logprobs`, `n`, `logit_bias` done 2026-11-16; tools and JSON schema done
+   2026-11-17.)
 7. **CPU kernels** (3.2): prefill toward llama.cpp's AMX repack, FFN bandwidth, ARM NEON for
    every quant.
 8. **Platforms** (Stage 4), starting with CI on Codeberg.
@@ -393,11 +394,21 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    job finishes" holds with a pool sized for 3 of 8 jobs. (S)
 4. API: (**done 2026-11-16**: `logprobs`/`top_logprobs`, `n` > 1 with `--max-n`, `logit_bias`,
    `min_tokens`, `stop_token_ids`, `echo` and token-id prompts on `/v1/completions`; responses
-   checked against the openai client's models, `tests/e2e_sampling_api.sh`). Open:
-   `tools`/`tool_choice` with parsers per family, `response_format.json_schema`,
-   `stop_token_ids`, `min_tokens`, `logit_bias`, `/v1/embeddings`, `priority`. (M each)
+   checked against the openai client's models, `tests/e2e_sampling_api.sh`). (**2026-11-17**:
+   `tools`, `tool_choice` (none, auto, required, a named function), `functions`,
+   `parallel_tool_calls`, with parsers for Qwen's `<tool_call>`, Llama 3's JSON and
+   `<|python_tag|>`, and Mistral's `[TOOL_CALLS]`, whole and streamed; `tests/e2e_tools.sh`
+   on Qwen3-0.6B and Llama-3.2-1B. Mistral's formats are unit-tested only.) Open:
+   `/v1/embeddings`, `priority`. (M each)
 5. Grammar engine: JSON schema, regex, choice, GBNF to token masks with a per-state cache
-   (XGrammar method), compiled on the blocking pool before admission. (M)
+   (XGrammar method), compiled on the blocking pool before admission. (M) (**2026-11-17**,
+   0870c57 .. 8616450: GBNF compiled to a pushdown automaton, the mask walks a vocabulary
+   byte trie, masks cached per state; `response_format.json_schema` through a converter with
+   llama.cpp's rule shapes, compiled on the blocking pool; `json_object` on Qwen3-0.6B 39-44
+   to 74-75 tok/s, plain decoding unchanged. Open: regex and choice; XGrammar-style
+   precompiled masks, because a state's first visit walks the vocabulary on the device
+   thread and a schema of long bounded strings slows the whole batch (review F7: a plain row
+   31 to 21 tok/s next to three such rows).)
 6. Token-budget scheduler: `--max-batched-tokens`, `--max-seqs`, `--admission
    reserve|estimate` (reserve stays the default), token-based 503 with `Retry-After`. (M)
 7. n-gram/suffix speculative decoding in the server, then a draft model. (M)
