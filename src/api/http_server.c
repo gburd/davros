@@ -257,14 +257,20 @@ static const char *error_type(const char *msg, int *retryable) {
 }
 
 static void send_error_ex(Conn *c, int status, const char *msg, const char *extra_headers) {
-    char body[320];
+    char body[640];
     int retryable;
     const char *type = error_type(msg, &retryable);
     /* OpenAI's and vLLM's type for a request the client must change. */
     if (status >= 400 && status < 500 && status != 429 && !retryable) type = "invalid_request_error";
+    /* The message may quote the request (a tool name): escaped, not pasted. */
+    JsonBuf jm;
+    jb_init(&jm);
+    jb_str(&jm, msg);
+    char *qmsg = jb_finish(&jm);
     snprintf(body, sizeof(body),
-             "{\"error\":{\"message\":\"%s\",\"type\":\"%s\"%s}}", msg, type,
+             "{\"error\":{\"message\":%s,\"type\":\"%s\"%s}}", qmsg ? qmsg : "\"error\"", type,
              retryable ? ",\"retryable\":true" : "");
+    free(qmsg);
     const char *extra = extra_headers ? extra_headers : "";
     char hdr[1024];
     int n = snprintf(hdr, sizeof(hdr),

@@ -5,6 +5,14 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — Error messages were pasted into the JSON body unescaped
+- `send_error_ex` and `send_invalid` (http_server.c) built `{"error":{"message":"%s"}}` with
+  snprintf. Every message was a constant until wip/grammar added ones that quote the request (a
+  schema keyword, a tool name): `tool_choice` naming `a"},"x":{"` gave an unparseable body.
+- Fix: both escape the message with jb_str. Checked with that request against Qwen3-0.6B: the
+  client's JSON decoder reads the message back as sent.
+- Prevention: text from a request goes into JSON through json_write, never a %s.
+
 ### 2026-11-16 — Llama 3.2's tool calls ended the turn before they started
 - wip/grammar: with tools, Llama-3.2-1B-Instruct opens a call with `<|python_tag|>`, a CONTROL
   token its chat template never writes, so `tokenizer_chat_stops_new` counted it as an end of
