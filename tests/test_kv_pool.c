@@ -112,6 +112,19 @@ static void test_prefix_cache(void) {
     TEST_ASSERT_EQ(kv_pool_alloc(&p), b, "b was freed before a: evicted next");
     TEST_ASSERT_EQ(kv_pool_alloc(&p), a, "then a");
     kv_pool_free(&p);
+    /* keep_cached bounds the memory cached blocks hold: past it, the LRU
+     * cached block is reused before a never-used block is touched. */
+    TEST_ASSERT(kv_pool_create(&p, &c, 4, 4, KV_TYPE_F32) == TN_OK, "pool of 4 blocks");
+    p.keep_cached = 1;
+    a = kv_pool_alloc(&p); b = kv_pool_alloc(&p);
+    kv_pool_register(&p, a, -1, h0, t0, 0);
+    kv_pool_register(&p, b, a, h1, t1, 0);
+    kv_pool_unref(&p, b); kv_pool_unref(&p, a);
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), b, "two cached, keep 1: the LRU cached block is reused");
+    int fresh = kv_pool_alloc(&p);
+    TEST_ASSERT(fresh != a && fresh != b, "one cached, keep 1: a never-used block");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, 0), a, "the kept block is still found");
+    kv_pool_free(&p);
     /* A parent evicted and handed out again while its child is still held:
      * the child must not be found under the parent's new contents. */
     TEST_ASSERT(kv_pool_create(&p, &c, 2, 4, KV_TYPE_F32) == TN_OK, "pool of 2 blocks");

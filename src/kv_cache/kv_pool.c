@@ -14,7 +14,7 @@ void kv_pool_free(KvPool *p) {
     tn_aligned_free(p->k);  tn_aligned_free(p->v);
     tn_aligned_free(p->kq); tn_aligned_free(p->vq);
     tn_aligned_free(p->ks); tn_aligned_free(p->vs);
-    free(p->ref); free(p->prev); free(p->next);
+    free(p->ref); free(p->prev); free(p->next); free(p->touched);
     free(p->cached); free(p->hash); free(p->extra);
     free(p->parent); free(p->parent_gen); free(p->gen);
     free(p->tokens); free(p->hnext); free(p->bucket);
@@ -67,6 +67,7 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, int n_blocks, int bloc
     /* Step 3: every block free, in id order. */
     size_t nb = (size_t)n_blocks;
     p->ref = (int *)calloc(nb, sizeof(int));
+    p->touched = (unsigned char *)calloc(nb, 1);
     p->prev = (int *)malloc(nb * sizeof(int));
     p->next = (int *)malloc(nb * sizeof(int));
     /* Step 4: the prefix cache's per-block key and its hash chains. */
@@ -82,7 +83,7 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, int n_blocks, int bloc
     p->tokens = (int *)calloc(nb * (size_t)block_size, sizeof(int));
     p->hnext = (int *)malloc(nb * sizeof(int));
     p->bucket = (int *)malloc((size_t)n_bucket * sizeof(int));
-    if (!ok || !p->ref || !p->prev || !p->next || !p->cached || !p->hash || !p->extra ||
+    if (!ok || !p->ref || !p->touched || !p->prev || !p->next || !p->cached || !p->hash || !p->extra ||
         !p->parent || !p->parent_gen || !p->gen || !p->tokens || !p->hnext || !p->bucket) {
         kv_pool_free(p);
         return TN_ERR_OOM;
@@ -96,6 +97,7 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, int n_blocks, int bloc
     p->tail[0] = n_blocks - 1;
     p->head[1] = p->tail[1] = -1;
     p->n_list[0] = p->n_free = n_blocks;
+    p->keep_cached = n_blocks;
     return TN_OK;
 }
 
@@ -153,13 +155,16 @@ static void unregister(KvPool *p, int b) {
 }
 
 int kv_pool_alloc(KvPool *p) {
-    int l = p->n_list[0] > 0 ? 0 : 1;
+    int h = p->head[0];
+    int l = h >= 0 && (p->touched[h] || p->n_list[1] <= p->keep_cached) ? 0 : 1;
+    if (p->n_list[l] == 0) l = 1 - l;
     int b = p->head[l];
     if (b < 0) return -1;
     list_remove(p, l, b);
     if (p->cached[b]) { unregister(p, b); p->evictions++; }
     p->gen[b]++;               /* its old children no longer name it */
     p->ref[b] = 1;
+    p->touched[b] = 1;
     block_commit(p, b);
     return b;
 }

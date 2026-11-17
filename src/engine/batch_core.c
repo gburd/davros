@@ -585,8 +585,8 @@ static void preempt(BatchCore *bc, int idx) {
     int g = atomic_load(&j->group);
     if (g >= 0) atomic_fetch_sub(&bc->grp[g].n_jobs, 1);
     atomic_store(&j->group, -1);
+    atomic_fetch_add(&bc->n_waiting, 1);   /* before n_active drops: never both 0 */
     atomic_fetch_sub(&bc->n_active, 1);
-    atomic_fetch_add(&bc->n_waiting, 1);
     j->next = NULL;
     if (bc->pre_tail) bc->pre_tail->next = j; else bc->pre_head = j;
     bc->pre_tail = j;
@@ -1188,10 +1188,18 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->paged = opt->kv_block_size >= 0 && !opt->n_parts && !(mc && mc->has_qk_norm) &&
                 !kv_strategy_offload_dir();
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;
-    /* Snapshots copy contiguous KV rows; the block cache replaces them. */
+    /* Snapshots copy contiguous KV rows; the block cache replaces them,
+     * holding at most the snapshot store's budget in blocks no request
+     * uses (--prompt-cache-mb; no store: no limit). */
+    size_t cache_bytes = pstore ? pstore->budget_bytes : 0;
     if (bc->paged) bc->pstore = NULL;
     int ok = bc->slots && bc->logits && spec_batch_scratch_alloc(&bc->sb, cfg, rows) == TN_OK;
     if (ok && bc->paged) ok = pool_create(bc, slot0->max_seq_len) == TN_OK;
+    if (ok && bc->paged && pstore) {
+        size_t per_block = kv_pool_bytes_per_pos(&bc->pool) * (size_t)bc->pool.block_size;
+        size_t keep = cache_bytes / per_block;
+        bc->pool.keep_cached = keep < (size_t)bc->pool.n_blocks ? (int)keep : bc->pool.n_blocks;
+    }
     /* Paged, the budget is the pool. */
     if (ok && bc->paged) bc->opt.kv_budget_tokens = (long long)bc->pool.n_blocks * bc->pool.block_size;
     for (int g = 0; ok && g < bc->n_groups; g++) ok = group_alloc(bc, g, rows, n);

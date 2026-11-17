@@ -24,8 +24,11 @@
  * whose count drops to 0 is free: one that holds no registered prefix
  * (below) goes to the front of the plain free list, to be used again
  * first (its pages are warm); a registered one to the back of the cached
- * list, so cached blocks age in LRU order. kv_pool_alloc takes a plain
- * block while there is one, else the least recently freed cached block.
+ * list, so cached blocks age in LRU order. kv_pool_alloc takes, in order:
+ * a plain block that was used before; the least recently freed cached
+ * block when more than keep_cached wait; a block never used (its pages
+ * not yet committed); any cached block. So the pool's resident memory is
+ * the most blocks ever in use at once plus keep_cached.
  *
  * Block prefix cache (ROADMAP 3.3b). A full block can be registered under
  * its key: the block before it in the sequence (and that block's
@@ -63,6 +66,8 @@ typedef struct {
     int    head[2], tail[2];  /* [0] plain free list, [1] cached free list (LRU) */
     int    n_list[2];
     int    n_free;           /* n_list[0] + n_list[1] */
+    int    keep_cached;      /* cached free blocks kept before a never-used one is touched */
+    unsigned char *touched;  /* per block: handed out at least once */
     /* Block prefix cache, per block: registered or not, its chained hash,
      * the key it was registered under, and a generation bumped each time
      * the block is handed out again (a child's key names its parent's). */
