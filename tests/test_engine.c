@@ -399,6 +399,27 @@ static void batch_request(void *arg) {
     atomic_store(&r->finished, 1);
 }
 
+/* Waits for n request procs to finish. The bound is far above a loaded
+ * sanitizer run (a busy 12-thread laptop under clang ASan took over 60 s for
+ * one batch); past it the requests are reported and the test exits, because
+ * the procs still waiting would keep xtc_app_run from ever returning. */
+#define REQ_WAIT_NS (15LL * 60 * 1000000000LL)
+static void wait_requests(BatchReq *req, int n, const char *what) {
+    int64_t end = xtc_clock_mono() + REQ_WAIT_NS;
+    for (;;) {
+        int left = 0;
+        for (int i = 0; i < n; i++) if (!atomic_load(&req[i].finished)) left++;
+        if (!left) return;
+        if (xtc_clock_mono() > end) {
+            printf("  FAIL: %s: %d of %d requests unfinished after %lld s\n", what, left, n,
+                   REQ_WAIT_NS / 1000000000LL);
+            fflush(stdout);
+            _exit(1);
+        }
+        xtc_proc_sleep(10LL * 1000000LL);
+    }
+}
+
 static void run_batched(BatchReq *req, float temp, int use_cache, int cancel_req, int cancel_after) {
     for (int i = 0; i < N_REQ; i++) {
         memset(&req[i], 0, sizeof(req[i]));
@@ -407,12 +428,7 @@ static void run_batched(BatchReq *req, float temp, int use_cache, int cancel_req
         xtc_pid_t pid;
         xtc_proc_spawn(xtc_app_loop(APP), batch_request, &req[i], NULL, &pid);
     }
-    for (int k = 0; k < 6000; k++) {
-        int all = 1;
-        for (int i = 0; i < N_REQ; i++) if (!atomic_load(&req[i].finished)) all = 0;
-        if (all) break;
-        xtc_proc_sleep(10LL * 1000000LL);
-    }
+    wait_requests(req, N_REQ, "batched requests");
 }
 
 static int same(const Out *seq, const BatchReq *par, const char *what) {
@@ -500,12 +516,7 @@ static void pipeline_tests(void) {
         req[i].i = i;
         xtc_proc_spawn(xtc_app_loop(APP), pipe_request, &req[i], NULL, NULL);
     }
-    for (int k = 0; k < 12000; k++) {
-        int all = 1;
-        for (int i = 0; i < g_pipe_n; i++) if (!atomic_load(&req[i].finished)) all = 0;
-        if (all) break;
-        xtc_proc_sleep(10LL * 1000000LL);
-    }
+    wait_requests(req, g_pipe_n, "pipeline requests");
     int done = 1;
     for (int i = 0; i < g_pipe_n; i++) {
         done &= req[i].t.done == 1 && req[i].out.pieces > 0;

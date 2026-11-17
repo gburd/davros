@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-17 — test_engine hung for good when a loaded host ran it slowly
+
+- `run_batched` and `pipeline_tests` waited a fixed 60 s / 120 s for their request procs, then
+  went on. Under clang ASan on a loaded laptop (arnold, load 14-21) a batch took longer: the
+  cancel check failed on half-written replies, and the request procs still waiting kept
+  `xtc_app_run` alive, so the binary never exited (found after 80 minutes in a matrix run).
+- Fix: one `wait_requests` with a 15-minute bound that fails the test and `_exit`s past it.
+  Planted: with the bound at 1 ns the test exits 1 with "4 of 4 requests unfinished".
+- Prevention: a test that waits for procs it spawned either waits until they finish or exits;
+  a silent timeout followed by assertions reads partial results and can hang the run.
+
 ### 2026-11-17 — e2e_gpu_split compared replies outside the GPU's 16-row guarantee
 - The 8-request checks (pipeline against serial split, data mode against each device) failed
   1 of 14 on floki at the placement merge (cd7b297) and on master since, and passed 14/14 on
