@@ -143,7 +143,7 @@ static void test_iq2xxs_dot(void) {
 }
 
 static void test_nvfp4_matmul(void) {
-    enum { N = 256, D = 37, T = 3 };
+    enum { N = 256, D = 37, T = 7 };   /* a 4-token tile and a 3-token rest */
     static uint8_t w[D * (N / 64) * TN_NVFP4_BYTES];
     static float x[T * N], out[T * D], one[D];
     ref_fill(w, sizeof(w), 0x5150u);
