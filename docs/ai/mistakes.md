@@ -5,6 +5,24 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-17 — The block cache keyed a LoRA adapter by its address
+- `cache_extra()` (batch_core.c) used the active `LoRAWeights *` as the block cache's extra key.
+  An adapter freed and another loaded at the same address would have matched the first one's
+  cached blocks. Not reachable yet (one adapter is set at server start), found by review of
+  wip/paged.
+- Fix: `lora_load` gives every adapter a process-wide id (`LoRAWeights.id`, from 1) and the
+  cache keys by it. `test_lora` checks that a reload into the same struct gets a new id.
+- Prevention: a cache key names the thing's identity, never where it happens to live.
+
+### 2026-11-17 — A preempted request waited behind the request staged for room
+- Review F2 of wip/paged: `admit()` took a preempted job only when no job was staged, so a job
+  preempted while a new one waited (prepared, no room) resumed after it, although the header
+  and CHANGELOG said preempted jobs go ahead of new ones.
+- Fix: the preempted queue is offered first; the staged job stays prepared for later.
+  `test_batch_core_preempt` `test_preempted_ahead_of_staged` fails with the old `admit()`.
+- Prevention: when a queue gains a priority class, check every place that already holds a job
+  outside the queues (here `bc->staged`).
+
 ### 2026-11-17 — An older request still in its prompt preempted itself for newer decoders
 - Review F1 of wip/paged: `plan()` plans decode rows before prompt chunks, and `plan_blocks`
   chose its victim among running jobs _not yet planned_ (`newest_unplanned`). When an old job
