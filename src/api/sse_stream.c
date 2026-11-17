@@ -168,14 +168,19 @@ static void choice_json(JsonBuf *jb, const RespDesc *d, const RespChoice *c) {
         jb_raw(jb, ",\"text\":"); jb_str(jb, c->text ? c->text : "");
     } else if (d->chunk) {
         jb_raw(jb, ",\"delta\":{");
-        if (c->text) { jb_key(jb, "content"); jb_str(jb, c->text); }
-        if (c->tool_calls) { jb_raw(jb, c->text ? "," : ""); jb_key(jb, "tool_calls"); jb_raw(jb, c->tool_calls); }
+        int any = 0;
+        if (c->reasoning) { jb_key(jb, "reasoning_content"); jb_str(jb, c->reasoning); any = 1; }
+        if (c->text) { jb_raw(jb, any ? "," : ""); jb_key(jb, "content"); jb_str(jb, c->text); any = 1; }
+        if (c->tool_calls) { jb_raw(jb, any ? "," : ""); jb_key(jb, "tool_calls"); jb_raw(jb, c->tool_calls); }
         jb_raw(jb, "}");
     } else {
         jb_raw(jb, ",\"message\":{\"role\":\"assistant\",\"content\":");
         if (c->tool_calls && (!c->text || !c->text[0])) jb_raw(jb, "null");
         else jb_str(jb, c->text ? c->text : "");
         if (c->tool_calls) { jb_raw(jb, ","); jb_key(jb, "tool_calls"); jb_raw(jb, c->tool_calls); }
+        if (c->reasoning && c->reasoning[0]) {
+            jb_raw(jb, ","); jb_key(jb, "reasoning_content"); jb_str(jb, c->reasoning);
+        }
         jb_raw(jb, "}");
     }
     jb_raw(jb, ",\"logprobs\":");

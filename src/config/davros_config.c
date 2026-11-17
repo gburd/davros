@@ -81,6 +81,8 @@ static const DavrosCfgKey g_schema[] = {
     { "max-tokens-limit", DAVROS_CFG_INT,   "server", "Per-request max_tokens cap (0 = context)", NULL, 0, 16777216, 0 },
     { "best-of-max",     DAVROS_CFG_INT,    "server", "Largest best_of a request may ask for", NULL, 1, BEST_OF_N_MAX, 0 },
     { "max-n",           DAVROS_CFG_INT,    "server", "Most choices (n) one request may ask for", NULL, 1, CHAT_MAX_N, 0 },
+    { "reasoning-format", DAVROS_CFG_STRING, "server", "Where a <think> block goes: deepseek (reasoning_content) or none (content)", "none|deepseek", 0, 0, 0 },
+    { "reasoning-budget", DAVROS_CFG_INT,   "server", "Thinking tokens before </think> is forced (-1 = no limit)", NULL, -1, REASONING_BUDGET_MAX, 0 },
     { "no-config-write", DAVROS_CFG_BOOL,   "server", "Web UI may not save server defaults to this file", NULL, 0, 0, 0 },
     { "mcts-max",        DAVROS_CFG_INT,    "server", "Largest tree-search budget a request may ask for", NULL, 0, 1048576, 0 },
     /* distributed layers */

@@ -19,6 +19,7 @@
 #include "core/step_timing.h"
 #include "tokenizer/chat_template.h"
 #include "tokenizer/vocab_trie.h"
+#include "reasoning/thought_filter.h"
 #include "memory/safe_alloc.h"
 #include "core/debug.h"
 #include <math.h>
@@ -51,6 +52,7 @@ static char *render_structured(GenSession *g, const char *tmpl, const char *bos,
     memset(&in, 0, sizeof(in));
     in.messages_json = g->gp->messages_json;
     in.tools_json = g->gp->tools_json;
+    in.extra_json = g->gp->template_kwargs;
     in.bos_token = bos;
     in.eos_token = eos;
     in.add_generation_prompt = 1;
@@ -64,6 +66,9 @@ static char *render_structured(GenSession *g, const char *tmpl, const char *bos,
 
 /* Renders and tokenizes the prompt into g->prompt_tokens / g->n_prompt.
  * Returns 0, or -1 when there is nothing to generate. */
+static int reasoning_budget_prepare(GenSession *g);
+static int prompt_think_open(const GenSession *g);
+
 static int build_prompt(GenSession *g, const char *prompt) {
     const Config *cfg = g->cfg;
     const GenerationParams *gp = g->gp;
@@ -129,7 +134,7 @@ static int build_prompt(GenSession *g, const char *prompt) {
         }
         int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
         char *formatted = n_safe < n_msg ? NULL
-                        : gp->messages_json || gp->tools_json
+                        : gp->messages_json || gp->tools_json || gp->template_kwargs
                         ? render_structured(g, chat_tmpl, bos_str, eos_str)
                         : chat_template_apply(chat_tmpl,
                                               roles, contents, n_msg,
@@ -286,6 +291,8 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
         return -1;
     }
     int n_prompt = g->n_prompt;
+    g->think = prompt_think_open(g);
+    if (gp->reasoning_budget >= 0 && reasoning_budget_prepare(g) != 0) return -1;
 
     /* Debug: print prompt token IDs when verbose */
     if (g_tn_verbose) {
@@ -517,6 +524,70 @@ static int emit_echo(GenSession *g) {
     return rc;
 }
 
+/* 1 when the prompt ends inside a <think> block (DeepSeek-R1's template
+ * opens it for the model). The tag and the whitespace after it fit in the
+ * last few tokens, so only those are decoded. */
+static int prompt_think_open(const GenSession *g) {
+    char text[256];
+    size_t len = 0;
+    int from = g->n_prompt > 8 ? g->n_prompt - 8 : 0;
+    for (int i = from; i < g->n_prompt; i++) {
+        const char *piece = tokenizer_decode(g->tok, -1, g->prompt_tokens[i]);
+        size_t k = strlen(piece);
+        if (len + k >= sizeof(text)) return 0;
+        memcpy(text + len, piece, k);
+        len += k;
+    }
+    text[len] = '\0';
+    return think_prompt_open(text);
+}
+
+/* --reasoning-budget: the "</think>" tokens the session writes once the
+ * budget is spent. A grammar-constrained reply (json_schema, tools) has no
+ * budget: a forced token would bypass the grammar's state. Returns 0, or
+ * -1 out of memory. */
+static int reasoning_budget_prepare(GenSession *g) {
+    if (g->gbnf || g->json_mode) return 0;
+    int buf[16];
+    int n = tokenizer_encode(g->tok, "</think>", 8, buf, 16);
+    if (n <= 0) return 0;   /* no way to write it: no budget */
+    g->force = (int *)malloc((size_t)n * sizeof(int));
+    if (!g->force) return -1;
+    memcpy(g->force, buf, (size_t)n * sizeof(int));
+    g->n_force = n;
+    g->i_force = -1;
+    return 0;
+}
+
+/* After a sample: tracks the <think> block by the reply's text and, once
+ * gp->reasoning_budget thinking tokens are spent, replaces the samples
+ * with the tokens of "</think>" (llama.cpp's reasoning budget). The tags
+ * are found in one decoded piece: they are single tokens in the
+ * vocabularies of the models that think (Qwen3, R1 distills); a tag split
+ * over several tokens is not seen, and the reply then has no budget. */
+static void reasoning_budget_step(GenSession *g) {
+    if (!g->force || g->think == 2) return;
+    if (g->i_force >= 0) {
+        g->next = g->force[g->i_force++];
+        if (g->i_force == g->n_force) { g->think = 2; g->i_force = -1; }
+        return;
+    }
+    const char *piece = tokenizer_decode(g->tok, g->prev_token, g->next);
+    if (g->think == 0) {
+        /* Only a reply that opens with the block thinks. */
+        if (strstr(piece, "<think>")) g->think = 1;
+        else if (piece[strspn(piece, " \n\r\t")]) g->think = 2;
+        return;
+    }
+    if (strstr(piece, "</think>")) { g->think = 2; return; }
+    if (g->think_tokens < g->gp->reasoning_budget) { g->think_tokens++; return; }
+    /* The budget is spent: this sample becomes the first token of
+     * "</think>", the next ones the rest. */
+    g->next = g->force[0];
+    if (g->n_force == 1) g->think = 2;
+    else g->i_force = 1;
+}
+
 /* 1 when this step's sampling writes into the logits row (logit_bias, the
  * EOS masks, penalties, watermark, grammar, or any temperature above
  * greedy's, which rescales every entry): log-probabilities then need a copy
@@ -567,6 +638,17 @@ int gen_session_consume(GenSession *g, float *logits) {
             return 0;
         }
         if (g->max_tokens <= 0) {   /* echo only (max_tokens 0): nothing is sampled */
+            g->done = 1;
+            return 0;
+        }
+    }
+    /* The reply starts inside a thinking block the prompt opened: the
+     * reader is told before the first token ("R<tag>", gen_params.h). */
+    if (gp->piece_tag && g->think == 1 && !g->think_sent && step == n_prompt - 1) {
+        char mark[3] = { 'R', (char)gp->piece_tag, '\0' };
+        g->think_sent = 1;
+        if (g->callback && g->callback(mark, g->userdata) != 0) {
+            g->finish = GEN_FINISH_CANCELLED;
             g->done = 1;
             return 0;
         }
@@ -636,6 +718,7 @@ int gen_session_consume(GenSession *g, float *logits) {
                                            g->gen_history, g->n_history, g->wm,
                                            g->prev_token, &g->rng_state);
         }
+        reasoning_budget_step(g);
         if (t_step) {
             tn_step_timing_add(TN_STEP_20_GREEDY_SAMPLING,
                                tn_step_timing_now_ns() - t_step);
@@ -727,6 +810,8 @@ void gen_session_end(GenSession *g) {
     free(g->raw_logits);
     free(g->prompt_tokens);
     free(g->chat_stops);
+    free(g->force);
+    g->force = NULL;
     gbnf_state_free(g->gbnf);
     g->gen_history = NULL; g->raw_logits = NULL; g->prompt_tokens = NULL; g->chat_stops = NULL;
     g->gbnf = NULL;

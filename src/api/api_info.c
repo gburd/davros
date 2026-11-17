@@ -126,6 +126,10 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "ignore_eos");         jb_bool(&jb, def.ignore_eos);
     jb_raw(&jb, ","); jb_key(&jb, "cache_prompt");       jb_bool(&jb, ctx && ctx->server_config.prompt_cache);
     jb_raw(&jb, ","); jb_key(&jb, "best_of");            jb_int(&jb, ctx ? ctx->server_config.best_of : 1);
+    jb_raw(&jb, ","); jb_key(&jb, "reasoning_format");
+    jb_str(&jb, reasoning_format_name(ctx ? ctx->server_config.reasoning_format : REASONING_FORMAT_DEEPSEEK));
+    jb_raw(&jb, ","); jb_key(&jb, "reasoning_budget_tokens");
+    jb_int(&jb, ctx ? ctx->server_config.reasoning_budget : -1);
     {
         MctsOptions m;
         if (ctx) m = ctx->server_config.mcts; else memset(&m, 0, sizeof(m));
@@ -168,6 +172,7 @@ char *api_config_json(const ApiContext *ctx) {
     range(&jb, "best_of", 1, ctx ? ctx->server_config.best_of_max : BEST_OF_MAX_DEFAULT, 1); jb_raw(&jb, ",");
     range(&jb, "n", 1, ctx ? ctx->server_config.max_n : CHAT_MAX_N_DEFAULT, 1); jb_raw(&jb, ",");
     range(&jb, "top_logprobs", 0, LOGPROB_TOP_MAX, 1); jb_raw(&jb, ",");
+    range(&jb, "reasoning_budget_tokens", -1, REASONING_BUDGET_MAX, 1); jb_raw(&jb, ",");
     jb_key(&jb, "max_logit_bias"); jb_int(&jb, CHAT_MAX_LOGIT_BIAS); jb_raw(&jb, ",");
     jb_key(&jb, "max_stop_token_ids"); jb_int(&jb, CHAT_MAX_STOP_IDS); jb_raw(&jb, ",");
     range(&jb, "mcts_simulations", 0, ctx ? ctx->server_config.mcts_max : 0, 1); jb_raw(&jb, ",");

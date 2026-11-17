@@ -50,8 +50,9 @@
 
     const { id, done } = streamChatCompletion(
       { messages: history, options: requestParams(settings, config), imageDataUrl: attachedImage },
-      (delta) => {
+      (delta, reasoning) => {
         messages[assistantIndex].content += delta;
+        if (reasoning) messages[assistantIndex].reasoning = (messages[assistantIndex].reasoning ?? '') + reasoning;
         messages[assistantIndex].queued = 0;
         messages = messages; // trigger reactivity
         scrollToBottom();
@@ -108,6 +109,7 @@
       <MessageBubble
         role={m.role}
         content={m.content}
+        reasoning={m.reasoning ?? ''}
         imageDataUrl={m.imageDataUrl}
         meta={m.meta}
         queued={m.queued ?? 0}

@@ -50,4 +50,11 @@ bool thought_filter_process(ThoughtFilter *f, const char *token_str,
  */
 int thought_filter_think_count(const ThoughtFilter *f);
 
+/**
+ * 1 when a rendered prompt ends inside a <think> block: its last "<think>"
+ * comes after its last "</think>" and only whitespace follows (DeepSeek-R1's
+ * template opens the block for the model, 2026-11-17).
+ */
+int think_prompt_open(const char *prompt);
+
 #endif /* TN_THOUGHT_FILTER_H */

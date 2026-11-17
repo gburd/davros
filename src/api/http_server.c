@@ -98,6 +98,7 @@
 #include "api/json_write.h"
 #include "api/grammar_ref.h"
 #include "api/tool_calls.h"
+#include "api/reasoning_split.h"
 #include "tokenizer/vocab_trie.h"
 #include "engine/engine.h"
 #include "engine/batch_core.h"
@@ -1179,6 +1180,25 @@ static int chat_job_build(ChatJob *cj, const char **why) {
         job->prompt = n > 0 ? cj->contents[n - 1] : "";
         int st = chat_job_tools(cj, why);
         if (st != 0) return st;
+        /* chat_template_kwargs render through the structured input, which
+         * needs the messages as JSON. */
+        if (req->template_kwargs) {
+            job->gp.template_kwargs = req->template_kwargs;
+            if (!job->gp.messages_json) {
+                char e[200];
+                cj->messages_json = tool_messages_json(req->messages_json ? req->messages_json : "[]",
+                                                       job->gp.system_prompt, e, sizeof(e));
+                if (!cj->messages_json) {
+                    snprintf(cj->why, sizeof(cj->why), "%s", e);
+                    *why = cj->why;
+                    cj->why_param = "messages";
+                    return 400;
+                }
+                job->gp.messages_json = cj->messages_json;
+            }
+        }
+        job->gp.reasoning_budget = req->reasoning_budget >= -1 ? req->reasoning_budget
+                                                               : ctx->server_config.reasoning_budget;
     } else if (req->tools_json && req->tool_choice != TOOL_CHOICE_NONE) {
         *why = "tools need a model with a chat template";
         cj->why_param = "tools";
@@ -1282,6 +1302,12 @@ typedef struct {
      * calls already streamed. NULL without tools. */
     ToolStream  *ts;
     int          calls_sent;
+    /* reasoning_format deepseek: the reply's <think> block goes out as
+     * reasoning_content (racc: the whole reply's), the rest as content.
+     * NULL when the format is none or the endpoint is /v1/completions. */
+    ReasonSplit *rs;
+    char        *racc;
+    size_t       racc_len, racc_cap;
 } ChatChoice;
 
 /* Output side of one chat request, on the request proc (heap: Conn.chat). */
@@ -1301,6 +1327,7 @@ typedef struct ChatOut {
     int          want_lp;
     int          include_usage;    /* stream_options.include_usage */
     int          last_done;        /* 1 + the choice whose finish chunk carries the usage, or 0 */
+    const char  *reason_delta;     /* the reasoning of the chunk being built (chat_out_json_reason) */
     long long    created;          /* "created": one value for every chunk of a stream */
     long long    tokens_emitted;
     /* Serving metrics (xtc_clock_mono ns): arrival, start, first and last token. */
@@ -1338,6 +1365,7 @@ static char *chat_out_json_ex(ChatOut *o, int only, const char *text, const char
         RespChoice *r = &rc[nc++];
         r->index = i;
         r->text = chunk ? text : ch->accum ? ch->accum : "";
+        r->reasoning = chunk ? o->reason_delta : ch->racc;
         r->finish_reason = chunk ? finish_reason : choice_finish(ch);
         if (!chunk && ch->ts && ch->ts->n_calls > 0) {
             r->tool_calls = calls[i] = tool_calls_json(ch->ts->calls, 0, ch->ts->n_calls, 0);
@@ -1387,6 +1415,14 @@ static char *chat_out_json_ex(ChatOut *o, int only, const char *text, const char
 static char *chat_out_json(ChatOut *o, int only, const char *text, const char *finish_reason,
                            int usage, int chunk) {
     return chat_out_json_ex(o, only, text, finish_reason, usage, chunk, NULL);
+}
+
+/* A streamed chunk of choice `only`'s reasoning (delta.reasoning_content). */
+static char *chat_out_json_reason(ChatOut *o, int only, const char *reason) {
+    o->reason_delta = reason;
+    char *ev = chat_out_json_ex(o, only, NULL, NULL, 0, 1, NULL);
+    o->reason_delta = NULL;
+    return ev;
 }
 
 /* Writes one SSE event built by chat_out_json (freed here). Returns 0, or -1
@@ -1480,6 +1516,60 @@ static void chat_out_tool_flush(ChatOut *o, int idx) {
     free(content);
 }
 
+/* Delivers a choice's reply text (content, or a reply that may hold tool
+ * calls) to the client or its accumulator. */
+static void chat_out_text(ChatOut *o, int idx, const char *text, size_t n) {
+    ChatChoice *ch = &o->ch[idx];
+    if (ch->ts && !o->client_gone) {
+        tool_stream_feed(ch->ts, text, n);
+        chat_out_tool_flush(o, idx);
+        return;
+    }
+    if (o->client_gone) return;
+    if (o->stream) {
+        chat_out_headers(o);
+        /* 2026-10-22: a failed write means the client left — stop instead
+         * of generating the rest of the reply for nobody. */
+        if (sse_event(o->c, chat_out_json(o, idx, text, NULL, 0, 1), io_deadline(o->ctx)) < 0) {
+            o->client_gone = 1;
+            cancel_own_jobs(o);
+        }
+    } else {
+        chat_out_accum(o, ch, text, n);
+    }
+}
+
+/* Sends (or accumulates) what a choice's ReasonSplit has ready: the
+ * reasoning as delta.reasoning_content, then the content as text. */
+static void chat_out_reason_flush(ChatOut *o, int idx) {
+    ChatChoice *ch = &o->ch[idx];
+    if (ch->rs->oom) { o->client_gone = 1; cancel_own_jobs(o); return; }
+    char *reason = reason_split_take_reasoning(ch->rs);
+    if (reason && !o->stream) {
+        size_t n = strlen(reason);
+        if (ch->racc_len + n + 1 > ch->racc_cap) {
+            size_t cap = ch->racc_cap ? ch->racc_cap * 2 : 1024;
+            while (cap < ch->racc_len + n + 1) cap *= 2;
+            char *nb = (char *)realloc(ch->racc, cap);
+            if (!nb) { free(reason); o->client_gone = 1; cancel_own_jobs(o); return; }
+            ch->racc = nb;
+            ch->racc_cap = cap;
+        }
+        memcpy(ch->racc + ch->racc_len, reason, n + 1);
+        ch->racc_len += n;
+    } else if (reason && !o->client_gone) {
+        chat_out_headers(o);
+        if (sse_event(o->c, chat_out_json_reason(o, idx, reason), io_deadline(o->ctx)) < 0) {
+            o->client_gone = 1;
+            cancel_own_jobs(o);
+        }
+    }
+    free(reason);
+    char *content = reason_split_take_content(ch->rs);
+    if (content) chat_out_text(o, idx, content, strlen(content));
+    free(content);
+}
+
 /* Delivers NUL-separated pieces to the client (or the accumulators). Every
  * piece is framed (piece_tag, gen_params.h): "T<tag>" + text, "E<tag>" + the
  * echoed prompt, or "L<tag>" + a logprob record, which is kept and goes out
@@ -1501,25 +1591,17 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
             }
             continue;
         }
-        const char *text = piece + 2;
-        if (piece[0] == 'T') o->tokens_emitted++;   /* 'E': the echoed prompt, not a token */
-        if (ch->ts && !o->client_gone) {
-            tool_stream_feed(ch->ts, text, n - 2);
-            chat_out_tool_flush(o, idx);
+        if (piece[0] == 'R') {   /* the prompt opened a <think> block */
+            if (ch->rs) reason_split_init(ch->rs, 1);
             continue;
         }
-        if (o->client_gone) { /* drop */ }
-        else if (o->stream) {
-            chat_out_headers(o);
-            /* 2026-10-22: a failed write means the client left — stop instead
-             * of generating the rest of the reply for nobody. */
-            if (sse_event(o->c, chat_out_json(o, idx, text, NULL, 0, 1), io_deadline(o->ctx)) < 0) {
-                o->client_gone = 1;
-                cancel_own_jobs(o);
-            }
-        } else {
-            chat_out_accum(o, ch, text, n - 2);
+        if (piece[0] == 'T') o->tokens_emitted++;   /* 'E': the echoed prompt, not a token */
+        if (ch->rs && !o->client_gone) {
+            reason_split_feed(ch->rs, piece + 2, n - 2);
+            chat_out_reason_flush(o, idx);
+            continue;
         }
+        chat_out_text(o, idx, piece + 2, n - 2);
     }
 }
 
@@ -1528,6 +1610,10 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
  * last one also carries the usage, so chat_out_finish sends it: a chunk
  * with no choices breaks the usual client loop that reads choices[0]. */
 static void chat_out_choice_done(ChatOut *o, int idx) {
+    if (o->ch[idx].rs && !o->client_gone && !o->ch[idx].failed) {
+        reason_split_finish(o->ch[idx].rs);
+        chat_out_reason_flush(o, idx);
+    }
     if (o->ch[idx].ts && !o->client_gone && !o->ch[idx].failed) {
         tool_stream_finish(o->ch[idx].ts);
         chat_out_tool_flush(o, idx);
@@ -1997,8 +2083,14 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     o->stream = cj->req.stream;
     o->include_usage = cj->req.include_usage;
     o->want_lp = cj->job.gp.token_logprobs;
+    int rfmt = cj->req.reasoning_format >= 0 ? cj->req.reasoning_format : ctx->server_config.reasoning_format;
     for (int i = 0; i < o->n; i++) {
         o->ch[i].lp.stride = 1 + cj->job.gp.top_logprobs;
+        if (!completions && rfmt == REASONING_FORMAT_DEEPSEEK) {
+            o->ch[i].rs = (ReasonSplit *)malloc(sizeof(ReasonSplit));
+            if (!o->ch[i].rs) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+            reason_split_init(o->ch[i].rs, 0);
+        }
         if (!cj->tool_fmt) continue;
         o->ch[i].ts = (ToolStream *)malloc(sizeof(ToolStream));
         if (!o->ch[i].ts) { send_error_ex(c, 500, "OOM", extra_headers); return; }
@@ -2419,6 +2511,9 @@ static void request_release(void *arg) {
             lp_list_free(&ch->lp);
             if (ch->ts) tool_stream_free(ch->ts);
             free(ch->ts);
+            if (ch->rs) reason_split_free(ch->rs);
+            free(ch->rs);
+            free(ch->racc);
         }
         free(o->ch);
         if (o->prompts) prompt_list_free(o->prompts);

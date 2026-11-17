@@ -3,6 +3,7 @@
 
   export let role; // 'user' | 'assistant'
   export let content;
+  export let reasoning = ''; // the reply's <think> block (reasoning_content), shown collapsed
   export let imageDataUrl = null;
   export let streaming = false;
   export let meta = null; // {finish_reason, usage} once the reply completes
@@ -19,6 +20,12 @@
   {/if}
   {#if queued > 0 && !content}
     <div class="queued" role="status">Waiting for another reply to finish — position {queued} in queue</div>
+  {/if}
+  {#if reasoning}
+    <details class="reasoning">
+      <summary>Reasoning</summary>
+      <div class="reasoning-text">{reasoning}</div>
+    </details>
   {/if}
   <div class="content">
     {@html renderMarkdown(content)}{#if streaming}<span class="cursor">▌</span>{/if}
@@ -47,6 +54,17 @@
     align-self: flex-start;
     background: transparent;
     border: 1px solid var(--border);
+  }
+  .reasoning {
+    margin-bottom: 0.5rem;
+    color: var(--text-dim);
+    font-size: 0.85rem;
+  }
+  .reasoning-text {
+    white-space: pre-wrap;
+    border-left: 2px solid var(--border);
+    padding-left: 0.5rem;
+    margin-top: 0.25rem;
   }
   .role-label {
     font-size: 0.7rem;

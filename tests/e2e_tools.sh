@@ -3,7 +3,7 @@
 # calls against a real model, through the openai Python client
 # (tests/e2e_tools.py; needs `openai` and `jsonschema`).
 #
-# Usage: tests/e2e_tools.sh <model.gguf> [checks...]
+# Usage: tests/e2e_tools.sh <model.gguf> [schema tools reasoning]
 #   E2E_PORT (8099), E2E_PYTHON (~/w/venv/bin/python, else python3).
 # Not part of `make test` (needs a real model).
 set -u

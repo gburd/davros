@@ -9,6 +9,7 @@
 
 #include "transformer/gen_params.h"
 #include "reasoning/mcts_options.h"
+#include "api/reasoning_split.h"
 
 #define CHAT_MAX_N_DEFAULT  8       /* --max-n default: choices ("n") one request may ask for */
 #define CHAT_MAX_N          64      /* --max-n upper bound */
@@ -89,6 +90,8 @@ typedef struct {
     int              best_of;     /* --best-of: default candidates per request (1 = off) */
     int              best_of_max; /* --best-of-max: per-request cap */
     int              max_n;       /* --max-n: most choices ("n") per request */
+    int              reasoning_format; /* --reasoning-format: REASONING_FORMAT_* (reasoning_split.h) */
+    int              reasoning_budget; /* --reasoning-budget: thinking tokens, -1 = unlimited */
     int              chat_format; /* --chat-format: -1 = auto (from vocabulary), else ChatTemplateType;
                                      only used when the model has no embedded chat template */
     int              allow_request_template; /* requests may send "chat_template" (1; --no-request-template = 0) */

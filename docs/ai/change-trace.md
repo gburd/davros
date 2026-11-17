@@ -4,6 +4,39 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — Reasoning content and template kwargs (ROADMAP 3.10)
+- `api/reasoning_split.{h,c}`: splits a streamed reply into the `<think>` block (without the tags
+  and the whitespace next to them) and the rest; a reply that does not open with the block is
+  all content. `ChatChoice.rs` on the request proc feeds it before the tool-call parser, so
+  tools see the answer only. `reasoning_content` in the whole message, `delta.reasoning_content`
+  in chunks (sse_stream.c). `/v1/completions` is untouched.
+- `--reasoning-format none|deepseek` (default deepseek, as llama.cpp's auto for these
+  templates) and the request's `reasoning_format`; `chat_template_kwargs` goes to the template as
+  `ChatTemplateInput.extra_json` (`GenerationParams.template_kwargs`), which needs the structured
+  render path, so the messages are passed as JSON (`tool_messages_json`).
+- A prompt ending inside an open block (DeepSeek-R1) is detected in the session from the last
+  8 prompt tokens (`think_prompt_open`, reasoning/thought_filter.c) and announced to the reader
+  with an `R<tag>` piece before the first token.
+- `--reasoning-budget N` / `reasoning_budget_tokens`: the session counts thinking tokens and then
+  writes the tokens of `</think>` in place of samples (gen_session.c reasoning_budget_step); not
+  under a grammar. The tags are matched in one decoded piece (single tokens in Qwen3/R1).
+- Checked: test_reasoning (split at piece sizes 1-3 and whole; planted bug, the close tag kept,
+  fails 20 of 73), tests/e2e_tools.sh `reasoning` on Qwen3-0.6B (6 checks) and on
+  Llama-3.2-1B (content only). The tool checks now send `enable_thinking: false`, because
+  Qwen3 spent their 40-80 tokens in reasoning once reasoning left the content.
+
+### 2026-11-17 — Grammar masks off the device thread (review F7)
+- `gbnf_state_prefetch()`: after each accepted token the next position's mask is walked on
+  libxtc's blocking pool (`xtc_blocking_submit`) while the next forward step runs; every call on
+  the state waits for the job first (`pf_wait`), so the state keeps one owner at a time.
+- Bounded repetitions `S{m,n}` expand into a chain `r_i ::= S r_(i-1) | ()`; the parser records
+  each chain rule's index (`GbnfGrammar.rep_index`, `elem_rule`), and the mask cache keys a state
+  by its stacks with every index above the trie's depth clamped to it (`canon_state`): a token of
+  at most d bytes cannot tell i from j items left when both are at least d. All the positions of
+  `char{0,1000}` but the last d then share one mask: one trie walk instead of one per position.
+- Checked: test_gbnf masks equal brute force at every byte through one state, with and without
+  prefetch, including the last positions before a bound; 20 positions of `[a-z0-9 ]{0,30}` cost
+  1 walk. Planted bugs (stale prefetched mask kept; clamp at 1) fail 10 and 4 checks.
 ### 2026-11-18 — libxtc 2.2.0: the submodule pin and the renamed calls
 - `third_party/libxtc` moves from v2.1.2 (`e73ec7bb`) to 2.2.0 on libxtc's main (`2e2e10b0`).
   libxtc's reply to reports 01-18 is `/scratch/davros/libxtc-reply-2026-11-17.md`.

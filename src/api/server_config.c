@@ -31,6 +31,8 @@ void server_config_init(ServerConfig *sc) {
     sc->parallel_batch = DAVROS_PARALLEL_BATCH_DEFAULT;
     sc->best_of_max = BEST_OF_MAX_DEFAULT;
     sc->max_n = CHAT_MAX_N_DEFAULT;
+    sc->reasoning_format = REASONING_FORMAT_DEEPSEEK;
+    sc->reasoning_budget = -1;
 }
 
 int server_config_add_cors_origin(ServerConfig *sc, const char *origin) {

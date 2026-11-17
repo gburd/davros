@@ -71,6 +71,15 @@ typedef struct {
      * roles/contents when set. Borrowed; NULL = unused. */
     const char        *messages_json;
     const char        *tools_json;
+    /* More template variables (a JSON object, the API's
+     * "chat_template_kwargs", e.g. {"enable_thinking": false}); rendering
+     * then goes through the structured input. Borrowed; NULL = none. */
+    const char        *template_kwargs;
+    /* Thinking tokens allowed inside a <think> block before the session
+     * writes "</think>" itself and the answer begins (-1 = no limit). The
+     * block is the one the reply opens with, or the one the prompt left
+     * open (DeepSeek-R1). gen_params_default sets -1. */
+    int                reasoning_budget;
 
     /* Optional system prompt, prepended as a "system" turn when the
      * template path renders a single prompt (ignored if `roles` already
@@ -119,7 +128,9 @@ typedef struct {
     /* Callback framing for readers that multiplex streams (the API server).
      * Non-zero: every piece the callback gets starts with a kind byte and
      * this tag: "T<tag>" + text, or "L<tag>" + a logprob record (below).
-     * 0: plain text pieces, as always. */
+     * 0: plain text pieces, as always. When the prompt ends inside a
+     * <think> block, "R<tag>" comes once before the first generated token
+     * (the reply starts in the reasoning). */
     unsigned char piece_tag;
     /* OpenAI "logprobs" (needs piece_tag): before each generated token's
      * text the callback gets "L<tag>id lp[ id lp]...": the token and its

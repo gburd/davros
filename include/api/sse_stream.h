@@ -52,6 +52,9 @@ typedef struct {
      * (tool_calls_json); NULL = none. A whole message with tool calls and
      * no text has content null. */
     const char        *tool_calls;
+    /* Chat: the message's reasoning_content (NULL or "": none), or a
+     * chunk's delta.reasoning_content (NULL: none). */
+    const char        *reasoning;
     const LogprobList *lp;            /* NULL = "logprobs": null */
     int                lp_from, lp_to; /* rows of lp in this body */
     /* Completions: text_offset of row lp_from; advanced past the rows

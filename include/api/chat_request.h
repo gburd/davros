@@ -152,6 +152,14 @@ typedef struct {
     char         *messages_json;
     bool          has_tool_turns;
     int           n;                /* "n": choices (default 1; the server caps it at --max-n) */
+    /* "chat_template_kwargs": an object of variables for the template (e.g.
+     * {"enable_thinking": false}), as sent (heap JSON text), or NULL. */
+    char         *template_kwargs;
+    /* "reasoning_format": REASONING_FORMAT_* (reasoning_split.h), -1 = the
+     * server's; "reasoning_budget_tokens" (or "thinking_budget_tokens"):
+     * -2 = the server's, -1 = no limit, else thinking tokens. */
+    int           reasoning_format;
+    int           reasoning_budget;
 } ChatRequest;
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */

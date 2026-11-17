@@ -67,6 +67,14 @@ typedef struct {
     int kv_pos;                    /* positions [0, kv_pos) have KV; < step while replaying */
     int prev_token, next;
     int tokens_generated;
+    /* think: 0 before the reply shows a <think> block (or never), 1 inside
+     * it (from the start when the prompt opened it; think_sent once the
+     * reader was told), 2 after it. gp->reasoning_budget: think_tokens spent
+     * inside it;
+     * force/n_force/i_force the "</think>" tokens being written in place
+     * of samples once the budget is spent. */
+    int think, think_tokens, think_sent;
+    int *force, n_force, i_force;
     GenFinishReason finish;
     int64_t gen_start_us;
     int started;                   /* begin succeeded (end must flush/save) */

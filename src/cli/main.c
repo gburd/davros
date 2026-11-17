@@ -1030,6 +1030,8 @@ int main(int argc, char **argv) {
         api_ctx.server_config.step_timeout_s = args.step_timeout_s;
         api_ctx.server_config.best_of_max = args.best_of_max;
         api_ctx.server_config.max_n = args.max_n;
+        api_ctx.server_config.reasoning_format = args.reasoning_format;
+        api_ctx.server_config.reasoning_budget = args.reasoning_budget;
         api_ctx.server_config.prompt_cache_mb = args.prompt_cache_mb;
         api_ctx.server_config.prompt_cache_min_tokens = args.prompt_cache_min_tokens;
         api_ctx.server_config.max_tokens_limit =

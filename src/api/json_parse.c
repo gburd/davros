@@ -33,6 +33,7 @@
 
 #include "api/chat_request.h"
 #include "api/json_fields.h"
+#include "api/reasoning_split.h"
 #include "core/error.h"
 #include <string.h>
 #include <stdlib.h>
@@ -426,6 +427,8 @@ void chat_request_init(ChatRequest *req) {
     req->n           = 1;
     req->stream      = 0;
     req->parallel_tool_calls = 1;
+    req->reasoning_format = -1;
+    req->reasoning_budget = -2;
     strncpy(req->model, "local", sizeof(req->model) - 1);
 }
 
@@ -453,6 +456,8 @@ void chat_request_free(ChatRequest *req) {
     req->tools_json = NULL;
     free(req->messages_json);
     req->messages_json = NULL;
+    free(req->template_kwargs);
+    req->template_kwargs = NULL;
     free(req->bias_ids);
     free(req->bias_vals);
     free(req->stop_ids);
@@ -913,6 +918,30 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
         } else if (strcmp(key, "min_tokens") == 0) {
             req->min_tokens = parse_int(&p);
             req->set_mask |= CHAT_SET_MIN_TOKENS;
+        } else if (strcmp(key, "chat_template_kwargs") == 0) {
+            if (*p != '{') {
+                invalid(req, "chat_template_kwargs", "chat_template_kwargs must be an object");
+                skip_value(&p);
+            } else {
+                free(req->template_kwargs);
+                req->template_kwargs = value_text_heap(&p);
+                if (!req->template_kwargs) return TN_ERR_OOM;
+            }
+        } else if (strcmp(key, "reasoning_format") == 0) {
+            char rf[32] = "";
+            if (*p == '"') (void)parse_string(&p, rf, sizeof(rf));
+            else skip_value(&p);
+            req->reasoning_format = reasoning_format_parse(rf);
+            if (req->reasoning_format < 0)
+                invalid(req, "reasoning_format", "reasoning_format must be \"none\" or \"deepseek\"");
+        } else if (strcmp(key, "reasoning_budget_tokens") == 0 || strcmp(key, "thinking_budget_tokens") == 0) {
+            int v = parse_int(&p);
+            if (v < -1 || v > REASONING_BUDGET_MAX) {
+                invalid(req, key[0] == 'r' ? "reasoning_budget_tokens" : "thinking_budget_tokens",
+                        "the reasoning budget must be -1 (no limit) or 0..16777216 tokens");
+            } else {
+                req->reasoning_budget = v;
+            }
         } else if (strcmp(key, "stream_options") == 0) {
             TernaryError err = parse_stream_options(&p, req);
             if (err != TN_OK) return err;

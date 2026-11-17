@@ -7,6 +7,7 @@ void gen_params_default(GenerationParams *gp) {
     gp->max_tokens = 256;
     sampler_settings_default(&gp->sampler);
     gp->seed = -1;
+    gp->reasoning_budget = -1;
     watermark_config_default(&gp->watermark);
 }
 

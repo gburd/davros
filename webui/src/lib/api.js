@@ -39,7 +39,8 @@ export async function detectWatermark({ text, key, gamma }) {
  * @param {object} params.options - every other request field (sampling,
  *   penalties, seed, stop, response_format, watermark — see settings.js)
  * @param {string=} params.imageDataUrl - base64 data: URL, if an image is attached
- * @param {(delta: string) => void} onToken
+ * @param {(delta: string, reasoning?: string) => void} onToken - content and
+ *   delta.reasoning_content (a model's <think> block) as they arrive
  * @returns {{ id: Promise<string|null>, done: Promise<{finish_reason?: string, usage?: object}>, abort: () => void }}
  */
 export function streamChatCompletion({ messages, options = {}, imageDataUrl }, onToken, onStatus = () => {}) {
@@ -121,7 +122,8 @@ export function streamChatCompletion({ messages, options = {}, imageDataUrl }, o
           if (evt.error) throw new Error(evt.error.message ?? 'server error');
           if (!idResolved && evt.id) { idResolved = true; resolveId(evt.id); onStatus({ queued: 0 }); }
           const delta = evt.choices?.[0]?.delta?.content;
-          if (delta) onToken(delta);
+          const reasoning = evt.choices?.[0]?.delta?.reasoning_content;
+          if (delta || reasoning) onToken(delta ?? '', reasoning ?? '');
           const fr = evt.choices?.[0]?.finish_reason;
           if (fr) summary.finish_reason = fr;
           if (evt.usage) summary.usage = evt.usage;

@@ -42,6 +42,10 @@ void print_usage(const char *prog_name) {
     printf("                      most likely (mean log-prob). Default 1 (off).\n");
     printf("  --best-of-max <N>   Server: largest best_of a request may ask for (default %d)\n", BEST_OF_MAX_DEFAULT);
     printf("  --max-n <N>         Server: most choices (\"n\") one request may ask for (default %d)\n", CHAT_MAX_N_DEFAULT);
+    printf("  --reasoning-format <f>  Server: deepseek (default) returns a <think> block as\n");
+    printf("                      reasoning_content; none leaves it in the content\n");
+    printf("  --reasoning-budget <N>  Server: thinking tokens before </think> is forced\n");
+    printf("                      (-1 = no limit, the default; 0 = no thinking)\n");
     printf("  --mcts <N>          Step-level tree search with N simulations (0 = off): sample\n");
     printf("                      --mcts-expand children per step, score each step, answer\n");
     printf("                      along the most visited path\n");
@@ -349,6 +353,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->max_seqs = 0;
     args->best_of_max = BEST_OF_MAX_DEFAULT;
     args->max_n = CHAT_MAX_N_DEFAULT;
+    args->reasoning_format = REASONING_FORMAT_DEEPSEEK;
+    args->reasoning_budget = -1;
     memset(&args->mcts, 0, sizeof(args->mcts));
     args->mcts_max = 64;
     args->prm_path = args->prm_format = args->prm_good = args->prm_bad = NULL;
@@ -687,6 +693,20 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 fprintf(stderr, "Error: --max-n must be 1..%d\n", CHAT_MAX_N);
                 return TN_ERR_INVALID_CONFIG;
             }
+        } else if (strcmp(argv[i], "--reasoning-format") == 0 && i + 1 < argc) {
+            args->reasoning_format = reasoning_format_parse(argv[++i]);
+            if (args->reasoning_format < 0) {
+                fprintf(stderr, "Error: --reasoning-format must be none or deepseek\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--reasoning-budget") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!end || *end || v < -1 || v > REASONING_BUDGET_MAX) {
+                fprintf(stderr, "Error: --reasoning-budget must be -1..%d\n", REASONING_BUDGET_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+            args->reasoning_budget = (int)v;
         } else if (strcmp(argv[i], "--chat-format") == 0 && i + 1 < argc) {
             args->chat_format = chat_template_parse(argv[++i]);
             if (args->chat_format < -1) {

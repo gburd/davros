@@ -119,3 +119,13 @@ bool thought_filter_process(ThoughtFilter *f, const char *token_str,
 
   return output_buf[0] != '\0';
 }
+
+int think_prompt_open(const char *prompt) {
+  const char *open = NULL, *close = NULL;
+  for (const char *p = strstr(prompt, OPEN_TAG); p; p = strstr(p + 1, OPEN_TAG)) open = p;
+  for (const char *p = strstr(prompt, CLOSE_TAG); p; p = strstr(p + 1, CLOSE_TAG)) close = p;
+  if (!open || (close && close > open)) return 0;
+  for (const char *p = open + sizeof(OPEN_TAG) - 1; *p; p++)
+    if (*p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') return 0;
+  return 1;
+}

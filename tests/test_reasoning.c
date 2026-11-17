@@ -9,8 +9,10 @@
 
 #include "reasoning/prompt_inject.h"
 #include "reasoning/thought_filter.h"
+#include "api/reasoning_split.h"
 #include "test_harness.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* ================================================================
@@ -196,6 +198,64 @@ static void test_inject_zero_buffer(void) {
 
 /* ================================================================ */
 
+/* ================================================================
+ * TEST: reasoning_content split (api/reasoning_split.h)
+ * ================================================================ */
+
+/* Feeds `reply` cut into pieces of `step` bytes (0: whole) and collects
+ * both sides; checks them against the expected texts. */
+static void check_split(const char *reply, int open, size_t step, const char *want_r, const char *want_c) {
+  ReasonSplit rs;
+  reason_split_init(&rs, open);
+  char r[512] = "", c[512] = "";
+  size_t n = strlen(reply), at = 0;
+  while (at < n) {
+    size_t k = step && step < n - at ? step : n - at;
+    reason_split_feed(&rs, reply + at, k);
+    at += k;
+    char *x = reason_split_take_reasoning(&rs);
+    if (x) { strncat(r, x, sizeof(r) - strlen(r) - 1); free(x); }
+    x = reason_split_take_content(&rs);
+    if (x) { strncat(c, x, sizeof(c) - strlen(c) - 1); free(x); }
+  }
+  reason_split_finish(&rs);
+  char *x = reason_split_take_reasoning(&rs);
+  if (x) { strncat(r, x, sizeof(r) - strlen(r) - 1); free(x); }
+  x = reason_split_take_content(&rs);
+  if (x) { strncat(c, x, sizeof(c) - strlen(c) - 1); free(x); }
+  int ok = strcmp(r, want_r) == 0 && strcmp(c, want_c) == 0 && !rs.oom;
+  if (!ok) printf("    step %zu reply '%s': reasoning '%s' content '%s'\n", step, reply, r, c);
+  TEST_ASSERT(ok, reply);
+  reason_split_free(&rs);
+}
+
+static void test_reason_split(void) {
+  static const struct { const char *reply; int open; const char *r, *c; } cases[] = {
+    { "<think>\nPlan: add.\n</think>\n\n2 + 2 = 4.", 0, "Plan: add.", "2 + 2 = 4." },
+    { "\n<think>a < b </thin and </think>x", 0, "a < b </thin and", "x" },
+    { "No thinking here <think>x</think>", 0, "", "No thinking here <think>x</think>" },
+    { "<think>\n\n</think>\n\nHi.", 0, "", "Hi." },                /* enable_thinking false */
+    { "Okay, so 2+2.\n</think>\n\nFour.", 1, "Okay, so 2+2.", "Four." },   /* R1: the prompt opened it */
+    { "<think>cut off mid-thought  ", 0, "cut off mid-thought", "" },
+    { "<thin", 0, "", "<thin" },
+    { "", 0, "", "" },
+    { "<think>a\n\nb</think>c  d ", 0, "a\n\nb", "c  d " },
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    for (size_t step = 0; step <= 3; step++)
+      check_split(cases[i].reply, cases[i].open, step, cases[i].r, cases[i].c);
+  TEST_ASSERT(reasoning_format_parse("deepseek") == REASONING_FORMAT_DEEPSEEK &&
+              reasoning_format_parse("none") == REASONING_FORMAT_NONE &&
+              reasoning_format_parse("auto") < 0, "reasoning_format names");
+}
+
+static void test_think_prompt_open(void) {
+  TEST_ASSERT(think_prompt_open("<|Assistant|><think>\n"), "R1 prompt ends in an open block");
+  TEST_ASSERT(!think_prompt_open("<|im_start|>assistant\n"), "Qwen3 prompt does not");
+  TEST_ASSERT(!think_prompt_open("<|im_start|>assistant\n<think>\n\n</think>\n\n"), "closed block");
+  TEST_ASSERT(!think_prompt_open("say <think> then more text"), "text after the tag");
+}
+
 int main(void) {
   RUN_TEST(test_filter_init);
   RUN_TEST(test_filter_passthrough);
@@ -212,6 +272,8 @@ int main(void) {
   RUN_TEST(test_inject_exact_fit);
   RUN_TEST(test_inject_preserves_original);
   RUN_TEST(test_inject_zero_buffer);
+  RUN_TEST(test_reason_split);
+  RUN_TEST(test_think_prompt_open);
 
   TEST_SUMMARY();
 }

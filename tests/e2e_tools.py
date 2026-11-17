@@ -12,6 +12,10 @@ E2E_BASE). Checks, for the model the server runs:
            none; the call validates against the tool's schema, whole and
            streamed (delta.tool_calls); the follow-up turn with the tool's
            result renders and answers in text.
+  reasoning  for a model that thinks in <think> (Qwen3): reasoning_content
+           whole and streamed (delta.reasoning_content) with no tags in
+           either text, reasoning_format none, chat_template_kwargs
+           enable_thinking false, and a reasoning budget.
 
 Prints one "[PASS]"/"[FAIL]" line per check and exits 1 on any failure.
 """
@@ -28,6 +32,7 @@ client = openai.OpenAI(base_url=BASE, api_key="none", timeout=600, max_retries=0
 
 n_pass = 0
 n_fail = 0
+NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
 
 
 def check(ok, label, detail=""):
@@ -159,9 +164,11 @@ def tool_checks():
                                           "arguments": calls[0].function.arguments}}]},
             {"role": "tool", "tool_call_id": calls[0].id, "content": json.dumps({"temperature": 21, "sky": "sunny"})},
         ]
-        # tool_choice none: the model must answer from the result.
+        # tool_choice none: the model must answer from the result. Thinking
+        # is off for these short replies (Qwen3 would spend max_tokens in
+        # reasoning_content); templates without the variable ignore it.
         r2 = client.chat.completions.create(model="m", messages=follow, tools=[WEATHER], tool_choice="none",
-                                            max_tokens=80, temperature=0, seed=SEED)
+                                            max_tokens=80, temperature=0, seed=SEED, extra_body=NO_THINK)
         m2 = r2.choices[0].message
         check(bool(m2.content) and not m2.tool_calls and "21" in m2.content,
               "follow-up (tool_choice none): a text answer naming the temperature", repr(m2))
@@ -169,7 +176,7 @@ def tool_checks():
         # llama-server --jinja does on the same 283-token prompt (2026-11-16).
         # Either way the reply must be well formed.
         r3 = client.chat.completions.create(model="m", messages=follow, tools=[WEATHER], max_tokens=80,
-                                            temperature=0, seed=SEED)
+                                            temperature=0, seed=SEED, extra_body=NO_THINK)
         m3 = r3.choices[0].message
         if m3.tool_calls:
             ok, why = valid_call(m3.tool_calls[0], WEATHER)
@@ -215,7 +222,7 @@ def tool_checks():
 
     # none: no tools offered, plain text.
     r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER], tool_choice="none",
-                                       max_tokens=40, temperature=0, seed=SEED)
+                                       max_tokens=40, temperature=0, seed=SEED, extra_body=NO_THINK)
     check(not r.choices[0].message.tool_calls and r.choices[0].message.content,
           "tool_choice none: a text answer", repr(r.choices[0].message))
 
@@ -228,6 +235,55 @@ def tool_checks():
         check("nope" in str(e), "named tool not in tools: 400 naming it", str(e))
 
 
+def reasoning_checks():
+    ask = [{"role": "user", "content": "What is 2+3? Answer briefly."}]
+    r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0, seed=SEED)
+    m = r.choices[0].message
+    reason = getattr(m, "reasoning_content", None) or ""
+    if not reason and m.content and "<think>" not in m.content:
+        print("  (the model does not think in <think>: only the plain reply is checked)")
+        check("5" in m.content and not getattr(m, "reasoning_content", None),
+              "a model that does not think: content only", repr(m))
+        return
+    check(reason and "<think>" not in reason and "</think>" not in reason and m.content and "<think>" not in
+          m.content and "5" in m.content, "whole: reasoning_content and content, no tags", repr(m))
+    parts, rparts = [], []
+    for chunk in client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
+                                                seed=SEED, stream=True):
+        if not chunk.choices:
+            continue
+        d = chunk.choices[0].delta
+        if getattr(d, "reasoning_content", None):
+            rparts.append(d.reasoning_content)
+        if d.content:
+            parts.append(d.content)
+    check("".join(rparts) == reason and "".join(parts) == m.content,
+          "streamed: delta.reasoning_content and delta.content add up to the whole reply",
+          repr(("".join(rparts), "".join(parts))))
+    r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0, seed=SEED,
+                                       extra_body={"reasoning_format": "none"})
+    m2 = r.choices[0].message
+    check(m2.content.startswith("<think>") and not getattr(m2, "reasoning_content", None),
+          "reasoning_format none: the block stays in the content", repr(m2))
+    r = client.chat.completions.create(model="m", messages=ask, max_tokens=100, temperature=0, seed=SEED,
+                                       extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+    m3 = r.choices[0].message
+    check(not getattr(m3, "reasoning_content", None) and m3.content and "5" in m3.content,
+          "enable_thinking false: no reasoning, an answer", repr(m3))
+    r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0, seed=SEED,
+                                       extra_body={"reasoning_budget_tokens": 8})
+    m4 = r.choices[0].message
+    rb = getattr(m4, "reasoning_content", None) or ""
+    check(0 < len(rb) < len(reason) and m4.content, "reasoning budget 8: shorter reasoning, then an answer",
+          repr(m4))
+    try:
+        client.chat.completions.create(model="m", messages=ask, max_tokens=8,
+                                       extra_body={"reasoning_format": "auto"})
+        check(False, "reasoning_format auto is refused", "got 200")
+    except openai.BadRequestError as e:
+        check("reasoning_format" in str(e), "an unknown reasoning_format: 400 naming it", str(e))
+
+
 def main():
     what = sys.argv[1:] or ["schema", "tools"]
     if "schema" in what:
@@ -236,6 +292,9 @@ def main():
     if "tools" in what:
         print("=== tools ===")
         tool_checks()
+    if "reasoning" in what:
+        print("=== reasoning ===")
+        reasoning_checks()
     print(f"\n=== {n_pass} passed, {n_fail} failed ===")
     sys.exit(1 if n_fail else 0)
 

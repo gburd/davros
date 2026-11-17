@@ -184,6 +184,18 @@ in the string is a new grammar state) slows every request in its batch: with Lla
 such strings decoded 20.8 tokens/s, against 31.2 next to three plain ones. Each running request
 with a grammar may hold up to about 60 MB of grammar state (`include/sampling/gbnf.h`), so the
 bound for the server is about 60 MB times `--parallel` (3.8 GB at `--parallel 64`).
+A reply that opens with a `<think>...</think>` block (Qwen3, DeepSeek-R1 distills, Nemotron)
+returns the block's text in `choices[].message.reasoning_content` (streamed as
+`delta.reasoning_content`) and the rest in `content`, without the tags; a prompt that ends inside
+an open block (DeepSeek-R1's template writes `<think>` for the model) starts the reply there.
+`--reasoning-format none` (or `"reasoning_format": "none"` in the request) leaves the block in
+the content as the model wrote it; `deepseek` is the default. `chat_template_kwargs` passes
+variables to the chat template, e.g. `{"enable_thinking": false}` for a Qwen3 reply without
+thinking. `--reasoning-budget N` (or `"reasoning_budget_tokens": N`, also spelled
+`thinking_budget_tokens`) ends the thinking after N tokens by writing `</think>` for the model,
+which then answers; -1 (the default) sets no limit, 0 closes the block at once. A reply under a
+grammar (`json_schema`, a required tool call) has no budget. `/v1/completions` returns the text
+as it is.
 `"logprobs": true` with `"top_logprobs": N` (0..20) returns each generated token's log-probability and its N most likely alternatives in
 `choices[].logprobs.content` (on `/v1/completions`: `"logprobs": N` and the legacy `tokens`,
 `token_logprobs`, `top_logprobs`, `text_offset` lists); the values come from the model's raw
