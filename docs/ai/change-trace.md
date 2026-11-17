@@ -33,6 +33,11 @@
   5.2's per-slot KV), Qwen3's wide-head cache (`qwen3moe_key_cache`, F32, its own layout),
   `--kv-offload`, MLA, Qwen3.5 and Mamba (they do not batch), and the engine's exclusive path
   (slot 0 is the core's own state when paged).
+- Serving (docs/reports/serve-paged-2026-11-17.md, ec2, SmolLM2-1.7B Q8_0, `--parallel 32`):
+  fresh prompts c4/c16/c32 77.0/106.4/107.9 tok/s against master's 70.0/97.2/99.2; peak RSS at
+  c1 2655 against 7134 MiB; a shared 1000-token system prompt at c16 76.6 against 50.9 tok/s,
+  TTFT p50 2.8 against 9.2 s. Cached free blocks are bounded by `--prompt-cache-mb`
+  (`KvPool.keep_cached`).
 - tests: `test_kv_pool`, `test_forward_batch` paged-vs-contiguous bits, `test_batch_core_slots`
   paged pass, `test_batch_core_preempt`, e2e_parallel (cross-slot cache hit, small-pool
   preemption, capped steps), tests/dst fake core with a pool and planted bug 7.
