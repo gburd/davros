@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — nemotron_h_moe: Nemotron-H hybrid on the CPU (models report B17, B23)
+- Kernels: `math/matmul_nvfp4.{h,c}` (GGML type 40, 64 weights / 36 B, four UE4M3 sub-block
+  scales, E2M1 codes, per-tensor F32 `.scale`; dot against Q8_0 activation blocks, AVX2 and
+  scalar; `parallel_matmul_nvfp4` for n tokens), `math/matmul_iq2xxs.{h,c}` (dot against Q8K,
+  AVX2 and scalar), `core/fp8.h` (UE4M3 decode, halved as llama.cpp's table expects). The AVX2
+  dots are bit-identical to llama.cpp's `ggml_vec_dot_nvfp4_q8_0` / `ggml_vec_dot_iq2_xxs_q8_K`
+  on the test vectors (`tests/test_quant_nvfp4_iq2.c`, values printed by a program linked to
+  ggml 7d7f028).
+- `transformer/mamba2.{h,c}`: Mamba-2 (SSD) mixer with groups, n consecutive rows, sequential
+  scan, heads over the pool.
+- `transformer/latent_moe.{h,c}`: router (`MoERouterOpts.sel_bias`: the bias picks, the weight
+  stays unbiased), latent down / experts / latent up, shared expert. `moe_experts_forward_rows`
+  takes non-gated jobs (`w_gate == NULL`) and IQ2_XXS.
+- `transformer/nemotron_h.{h,c}`: the stack (`TransformerWeights.nemo`, `RunState.nemo`); layer
+  kind from `head_count_kv[l]` / `feed_forward_length[l]`; attention without RoPE over an F32
+  KV cache for the attention layers only. `transformer_forward` runs it one row at a time;
+  `transformer_forward_nemotron_rows(_ex)` takes a chunk (CLI prefill 64 rows, `--perplexity`).
+  Recurrent (`moe_is_recurrent`): no batch core, prompt store or prefix cache. CLI refuses
+  `--device`, `--remote-layers`, `--rpc-worker`, `--draft-model`.
+- Loader: `weights_from_gguf_nemotron_h` (everything zero-copy; the Q8_0 embedding decoded per
+  token, `embed_token_raw`), per-layer metadata arrays (`meta_array_at`/`meta_array_max`),
+  `MoEConfig.is_nemotron_h`, `n_attn_layers` (the KV budget counts those layers only).
+- Tokenizer: TEKKEN pre-tokenizer (`PRETOK_TEKKEN`; "tekken", "pixtral"), was the Llama-3 split.
+- Checked on floki against llama.cpp 7d7f028: 32/32 greedy ids for three raw prompts; wikitext-2
+  (4505 tokens, 8 x 512) PPL 5.8403 vs 5.8368; vocab test 57/57.
 ### 2026-11-17 — Placement: split per request count, faster device for a model that fits, F7/F8/F10 (ROADMAP 5.4)
 - `placement_costs_at` / `placement_pick_layers_at` (engine/placement.c): auto's layer split
   for a model that does not fit the GPU is chosen from cost lines probed at the rows one step

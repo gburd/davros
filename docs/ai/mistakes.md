@@ -5,6 +5,23 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-17 — A scratch file went to /tmp
+- While building the llama.cpp reference program for the Nemotron checks I redirected a remote
+  file's text into /tmp on werk, against the common brief's rule (scratch under
+  `/scratch/davros/<topic>/`, never `/tmp`). Removed in the same command.
+- Prevention: every redirect in a one-off command names a path under `/scratch/davros/<topic>/`;
+  read the command for `/tmp` before running it.
+
+### 2026-11-17 — The "pixtral" pre-tokenizer was an approximation that hid no test failure
+- `tokenizer.ggml.pre = "pixtral"` (Mistral Nemo, Nemotron-H) mapped to the Llama-3 split with a
+  "pipeline only approximated" flag. llama.cpp uses its TEKKEN regex (case-aware letter runs,
+  one digit per piece, punctuation runs that keep trailing newlines and slashes). On
+  Nemotron-3.5-Bolt's vocabulary all 57 vocab-test strings gave llama.cpp's ids under both
+  splits (the vocabulary has no camelCase merges), so an id comparison alone could not find it.
+- Fix: `PRETOK_TEKKEN` (pretokenize.c `split_tekken`); test_pretokenize checks the splits
+  directly ("HelloWorld" -> "Hello|World", "x 12" -> "x| |1|2"), 5 of 6 fail with the old mapping.
+- Prevention: an approximated pre-tokenizer gets a split-level test against llama.cpp's regex,
+  not only an id comparison on one vocabulary.
 ### 2026-11-17 — auto kept a model on a GPU three times slower than the CPU
 - `--placement auto` treated "the model fits the GPU" as "the GPU serves it": the planner
   compared the GPU alone only with data mode, and a model whose weights fit but not with
