@@ -222,6 +222,11 @@ const DvBackendOps *dv_backend_cpu(void);
 int dv_parts_begin(const DvBackendOps *const *ops, DvPart *const *part, int n, const DvStep *s,
                    int *fence_fd);
 
+/* Waits for a fence fd from begin (60 s at most) and closes it. Returns 0,
+ * or -1 when it did not signal. A fence is a pollable sync_file, which only
+ * Linux has; elsewhere begin returns -1 and nothing calls this with an fd. */
+int dv_fence_wait(int fd);
+
 /* The host table dv_backend_load hands a module (for tests that link a
  * backend's objects instead of loading it). */
 const DvHost *dv_backend_host(void);

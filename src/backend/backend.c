@@ -2,9 +2,10 @@
  * backend/backend.c: dv_backend_load(), the module loader. See
  * backend/backend.h.
  *
- * A module is davros-<name>.so in the executable's directory, in a
- * $DAVROS_BACKEND_PATH directory (absolute paths only; relative entries are
- * skipped), or in build/ under the executable's directory when that is a
+ * A module is davros-<name>.so (davros-<name>.dll on Windows, loaded with
+ * LoadLibrary) in the executable's directory, in a $DAVROS_BACKEND_PATH
+ * directory (absolute paths only; relative entries are skipped; ';'
+ * separates them on Windows), or in build/ under the executable's directory when that is a
  * source tree (./davros beside Makefile and src/, whose module is in
  * build/), searched in that order. Nothing is looked up relative to the
  * working directory: a davros started in someone else's directory must not
@@ -22,15 +23,44 @@
 #include "math/rope.h"
 #include "transformer/embedding.h"
 
-#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#if defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+/* A module is davros-<name>.dll; LoadLibrary stands in for dlopen. */
+#define MODULE_SUFFIX ".dll"
+#define PATH_LIST_SEP ';'
+#define F_OK 0
+#define access(p, m) _access((p), (m))
+#define dlopen(p, flags) ((void *)LoadLibraryA(p))
+#define dlclose(h) FreeLibrary((HMODULE)(h))
+#define dlsym(h, s) ((void *)GetProcAddress((HMODULE)(h), (s)))
+static const char *dlerror(void) {
+    static char msg[256];
+    DWORD e = GetLastError();
+    if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0,
+                        msg, (DWORD)sizeof(msg), NULL))
+        snprintf(msg, sizeof(msg), "LoadLibrary failed (error %lu)", (unsigned long)e);
+    return msg;
+}
+/* An absolute directory: a drive ("C:\" or "C:/") or a UNC path. */
+static int path_is_absolute(const char *p) {
+    return (p[0] && p[1] == ':' && (p[2] == '\\' || p[2] == '/')) || (p[0] == '\\' && p[1] == '\\');
+}
+#else
+#include <dlfcn.h>
+#include <poll.h>
+#define MODULE_SUFFIX ".so"
+#define PATH_LIST_SEP ':'
+static int path_is_absolute(const char *p) { return p[0] == '/'; }
+#endif
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -82,6 +112,10 @@ static int exe_dir(char *dir, size_t cap) {
     ssize_t n = readlink("/proc/self/path/a.out", path, sizeof(path) - 1);
     if (n <= 0) return -1;
     path[n] = '\0';
+#elif defined(_WIN32)
+    DWORD n = GetModuleFileNameA(NULL, path, (DWORD)sizeof(path));
+    if (n == 0 || n >= sizeof(path)) return -1;
+    for (char *c = path; *c; c++) if (*c == '\\') *c = '/';
 #else
     return -1;
 #endif
@@ -169,16 +203,16 @@ static int is_source_tree(const char *dir) {
 /* Finds davros-<name>.so and loads it. Returns its ops, or NULL with err set. */
 static const DvBackendOps *load_module(const char *name, char *err, size_t cap) {
     char file[64], dir[PATH_MAX], exe[PATH_MAX];
-    snprintf(file, sizeof(file), "davros-%s.so", name);
+    snprintf(file, sizeof(file), "davros-%s" MODULE_SUFFIX, name);
     Search se = { file, err, cap, 0 };
     const DvBackendOps *ops = NULL;
     int have_exe = exe_dir(exe, sizeof(exe)) == 0;
     if (have_exe) ops = try_dir(&se, exe);
     const char *env = getenv("DAVROS_BACKEND_PATH");
     while (!ops && env && *env) {
-        const char *end = strchr(env, ':');
+        const char *end = strchr(env, PATH_LIST_SEP);
         size_t len = end ? (size_t)(end - env) : strlen(env);
-        if (len > 0 && len < sizeof(dir) && env[0] == '/') {
+        if (len > 0 && len < sizeof(dir) && path_is_absolute(env)) {
             memcpy(dir, env, len);
             dir[len] = '\0';
             ops = try_dir(&se, dir);
@@ -195,7 +229,7 @@ static const DvBackendOps *load_module(const char *name, char *err, size_t cap) 
 }
 
 const DvBackendOps *dv_backend_load(const char *name, char *err, size_t err_cap) {
-    if (!name || !*name || strlen(name) >= sizeof(g_cache[0].name) || strchr(name, '/')) {
+    if (!name || !*name || strlen(name) >= sizeof(g_cache[0].name) || strchr(name, '/') || strchr(name, '\\')) {
         set_err(err, err_cap, "bad backend name");
         return NULL;
     }
@@ -217,15 +251,17 @@ const DvBackendOps *dv_backend_load(const char *name, char *err, size_t err_cap)
     return ops;
 }
 
-/* Waits for a part's fence (60 s at most) and closes it. Returns 0, or -1
- * when it did not signal. */
-static int wait_fence(int fd) {
+int dv_fence_wait(int fd) {
+#if defined(_WIN32)
+    return fd < 0 ? 0 : -1;
+#else
     struct pollfd pf = { fd, POLLIN, 0 };
     int r;
     do r = poll(&pf, 1, 60 * 1000);
     while (r < 0 && errno == EINTR);
     close(fd);
     return r > 0 ? 0 : -1;
+#endif
 }
 
 int dv_parts_begin(const DvBackendOps *const *ops, DvPart *const *part, int n, const DvStep *s,
@@ -241,7 +277,7 @@ int dv_parts_begin(const DvBackendOps *const *ops, DvPart *const *part, int n, c
             *fence_fd = fd;
             return 0;
         }
-        if (fd >= 0 && wait_fence(fd) != 0) {
+        if (fd >= 0 && dv_fence_wait(fd) != 0) {
             (void)ops[i]->end(part[i]);
             return -1;
         }

@@ -9,15 +9,12 @@
 #include "distributed/dist_plan.h"
 #include "kv_cache/kv_strategy.h"
 
-#include <errno.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <xtc.h>
-#include <unistd.h>
 #include <xtc_accel.h>
 
 /* The accelerator's backend name and device index from --device. */
@@ -155,11 +152,7 @@ static double probe_step(const DvBackendOps *ops, DvPart *p, int n_slots, int ro
     DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL };
     double t0 = secs_now();
     int fd = -1, ok = ops->begin(p, &st, &fd) == 0;
-    if (ok && fd >= 0) {
-        struct pollfd pf = { fd, POLLIN, 0 };
-        while (poll(&pf, 1, 60 * 1000) < 0 && errno == EINTR) {}
-        close(fd);
-    }
+    if (ok && fd >= 0) (void)dv_fence_wait(fd);
     if (ok) ok = ops->end(p) != NULL;
     double t = secs_now() - t0;
     free(x);

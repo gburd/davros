@@ -34,9 +34,7 @@
 #include "threading/thread_pool.h"
 #include "transformer/dense_matmul_dispatch.h"
 
-#include <errno.h>
 #include <math.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,14 +99,7 @@ static int place(Placement *pl, const DvBackendOps *ops, int l0, int l1) {
 static float *run(const Placement *pl, const DvStep *s) {
     int fd = -1;
     if (dv_parts_begin(pl->ops, pl->part, pl->n, s, &fd) != 0) return NULL;
-    if (fd >= 0) {
-        struct pollfd pf = { fd, POLLIN, 0 };
-        int r;
-        do r = poll(&pf, 1, 60 * 1000);
-        while (r < 0 && errno == EINTR);
-        close(fd);
-        if (r <= 0) return NULL;
-    }
+    if (fd >= 0 && dv_fence_wait(fd) != 0) return NULL;
     return pl->ops[pl->n - 1]->end(pl->part[pl->n - 1]);
 }
 

@@ -14,15 +14,12 @@
 
 #include <xtc_sync.h>
 
-#include <errno.h>
 #include <limits.h>
 #include <stdint.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <xtc.h>
-#include <unistd.h>
 
 #define API_MAX_PARTS_CORE 4   /* parts per model (api_server.h API_MAX_PARTS) */
 #define BATCH_CORE_MAX_GROUPS 2
@@ -765,15 +762,6 @@ static int plan(BatchCore *bc, int gi) {
     return gr->n_order;
 }
 
-/* Waits for a part's fence fd and closes it. */
-static void wait_fence(int fd) {
-    struct pollfd pf = { fd, POLLIN, 0 };
-    int r;
-    do r = poll(&pf, 1, 60 * 1000);
-    while (r < 0 && errno == EINTR);
-    close(fd);
-}
-
 static double now_s(void) {
     return (double)xtc_clock_mono() * 1e-9;
 }
@@ -1102,7 +1090,7 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
         }
         if (fd < 0) continue;                      /* finished on this thread: collect now */
         if (may_fence) { *fence_fd = fd; return 1; }
-        wait_fence(fd);
+        (void)dv_fence_wait(fd);
     }
 }
 
