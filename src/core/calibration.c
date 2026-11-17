@@ -23,6 +23,7 @@
 #include <string.h>
 #include <xtc.h>
 #include <sys/stat.h>
+#include "core/compat.h"
 
 #if TN_POSIX
 #include <unistd.h>

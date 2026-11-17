@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "core/compat.h"
 
 /* Planted bugs for the deterministic-simulation test (tests/dst_engine.c,
  * `make check-dst`): a build with -DDAVROS_DST_INJECT_BUG=n turns on bug n,

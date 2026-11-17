@@ -11,7 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
+#include "core/compat.h"
 
 /* /v1/config JSON names ↔ config keys (the CLI flag names). */
 static const struct { const char *json, *key; } g_map[] = {

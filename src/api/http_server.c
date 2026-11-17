@@ -134,6 +134,7 @@
 #include <stdarg.h>
 #include <time.h>
 #include <signal.h>
+#include "core/compat.h"
 
 /* ── Tuning constants ────────────────────────────────────────────────────── */
 #define HTTP_RECV_BUF        8192       /* receive buffer per connection */

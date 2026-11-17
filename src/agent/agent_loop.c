@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "core/compat.h"
 
 /* Minimal agent loop: replicates the core of generate() but intercepts
  * decoded pieces and reacts to tags such as <exec>...</exec>.

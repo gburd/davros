@@ -64,6 +64,7 @@
 
 /* Phase 21: OpenAI-compatible API server */
 #include "api/api_server.h"
+#include "core/compat.h"
 
 /* Version is injected unquoted by the build (-DDAVROS_VERSION, see Makefile) and
  * stringified here; falls back to "dev" for builds that don't pass it

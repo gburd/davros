@@ -2622,7 +2622,11 @@ static Value call_builtin(const std::string& name, const Args& a, long pos) {
         if (!b[0] || !b[0]->is_str()) fail("strftime_now needs a format string", pos);
         time_t t = g_r->now ? (time_t)g_r->now : time(nullptr);
         struct tm tmv;
+#ifdef _MSC_VER
+        if (g_r->now) gmtime_s(&tmv, &t); else localtime_s(&tmv, &t);
+#else
         if (g_r->now) gmtime_r(&t, &tmv); else localtime_r(&t, &tmv);
+#endif
         char buf[256];
         size_t n = b[0]->s.size() < 128 ? strftime(buf, sizeof buf, b[0]->s.c_str(), &tmv) : 0;
         if (n == 0 && !b[0]->s.empty()) fail("strftime_now: cannot format time", pos);
