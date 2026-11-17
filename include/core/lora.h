@@ -79,6 +79,10 @@ typedef struct {
     float alpha;
     int   dim;
     int   hidden_dim;
+    /* Set by lora_load(): a number no other adapter loaded by this process
+     * has (from 1). The KV block cache keys prefixes by it: an address can
+     * be reused by the next adapter, an id is not. */
+    unsigned long long id;
 
     /* One array per target module, length n_layers each. A module array is
      * NULL entirely when that target wasn't in the adapter's target_mask --

@@ -1,6 +1,7 @@
 #include "core/lora.h"
 #include "core/f16.h"
 #include "memory/mapped_file.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,9 @@ static void free_module_array(LoRAModule *arr, int n_layers) {
     free(arr);
 }
 
+/* The last adapter id handed out (LoRAWeights.id). */
+static atomic_ullong g_lora_ids;
+
 TernaryError lora_load(LoRAWeights *lora, const char *path,
                         int dim, int kv_dim, int hidden_dim, int n_layers) {
     return lora_load_ex(lora, path, dim, dim, kv_dim, hidden_dim, n_layers);
@@ -123,6 +127,7 @@ TernaryError lora_load_ex(LoRAWeights *lora, const char *path, int dim, int q_di
         goto fail;
     }
 
+    lora->id         = atomic_fetch_add(&g_lora_ids, 1) + 1;
     lora->n_layers   = n_layers;
     lora->rank       = rank;
     lora->alpha      = alpha;

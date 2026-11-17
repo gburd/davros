@@ -217,8 +217,17 @@ static void test_lora_load_roundtrip(void) {
   const LoRAModule *k_mod = lora_mod(lora.k, 0);
   TEST_ASSERT(k_mod == NULL, "lora_mod on a NULL array returns NULL, never UB");
 
+  /* The KV block cache keys prefixes by the adapter's id (2026-11-17): an
+   * adapter loaded again into the same struct, at the same address, must
+   * not look like the one before it. */
+  unsigned long long first_id = lora.id;
+  TEST_ASSERT(first_id != 0, "a loaded adapter has an id (0 means none)");
   lora_free(&lora);
   TEST_ASSERT(lora.q == NULL, "lora_free zeroes the struct");
+  TEST_ASSERT(lora_load(&lora, path, dim, /*kv_dim=*/dim, hidden_dim, n_layers) == TN_OK,
+              "the same file loads again into the same struct");
+  TEST_ASSERT(lora.id != 0 && lora.id != first_id, "the reload gets a new id");
+  lora_free(&lora);
 
   remove(path);
 }

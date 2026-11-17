@@ -222,10 +222,11 @@ static void slot_release_kv(BatchCore *bc, Slot *sl) {
     (void)slot_free_kv(bc, sl);
 }
 
-/* The block prefix cache's extra key: the LoRA adapter every slot runs
- * (one per core). */
+/* The block prefix cache's extra key: the id of the LoRA adapter every
+ * slot runs (one per core; 0: none). */
 static uint64_t cache_extra(const BatchCore *bc) {
-    return (uint64_t)(uintptr_t)bc->slots[0].s->active_lora;
+    const LoRAWeights *l = bc->slots[0].s->active_lora;
+    return l ? (uint64_t)l->id : 0;
 }
 
 /* Paged, at the start of a job that may use cached KV: the longest chain

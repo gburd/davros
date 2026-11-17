@@ -4,6 +4,12 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — The block cache keys by a LoRA adapter's id, not its address
+- `LoRAWeights.id` (core/lora.h): `lora_load` hands out a process-wide counter from 1; the batch
+  core's `cache_extra` keys the block prefix cache by it (0: no adapter). A pointer can be reused
+  by the next adapter loaded at the same address (review of wip/paged); today one adapter is set
+  at startup, so this matters once adapters change per request or at run time.
+
 ### 2026-11-17 — `--kv-offload` with `--parallel`: the KV pool on disk
 - `KvPoolSpec.offload_dir`: the pool's K/V (and scale) arrays are carved from one
   `file_backed_alloc` mapping in the directory, as `kv_offload_carve` does for a contiguous
