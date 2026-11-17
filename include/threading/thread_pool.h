@@ -5,9 +5,9 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 
-#if TN_POSIX
+/* POSIX threads; on Windows, MSVC builds get libxtc's compat <pthread.h>
+ * (SRWLOCK, CONDITION_VARIABLE, _beginthreadex). */
 #include <pthread.h>
-#endif
 
 /**
  * Task function signature for thread pool dispatch.
@@ -26,12 +26,10 @@ typedef void (*tn_task_fn)(void *arg, int thread_id, int start, int end);
  * dispatches. No per-call pthread_create overhead.
  */
 typedef struct {
-#if TN_POSIX
     pthread_t *threads;
     pthread_mutex_t mutex;
     pthread_cond_t cond_work;   /* wake sleeping workers */
     pthread_cond_t cond_done;   /* wake sleeping dispatcher */
-#endif
     int num_threads;
 
     /* Task parameters — written by dispatcher before epoch increment */

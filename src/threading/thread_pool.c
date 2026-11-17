@@ -4,9 +4,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <xtc.h>
-#include <unistd.h>  /* sysconf(_SC_NPROCESSORS_ONLN) */
-
-#if TN_POSIX
 
 /*
  * How many times a WORKER spins with CPU_RELAX() before falling back to
@@ -29,10 +26,7 @@
  */
 static int detect_physical_cores(void) {
     FILE *f = fopen("/proc/cpuinfo", "r");
-    if (!f) {
-        long n = sysconf(_SC_NPROCESSORS_ONLN);
-        return (n > 0) ? (int)n : 1;
-    }
+    if (!f) return xtc_ncpus();
     int phys_ids[512], core_ids[512], count = 0;
     int cur_phys = -1, cur_core = -1;
     char line[256];
@@ -60,14 +54,10 @@ static int detect_physical_cores(void) {
         }
     }
     fclose(f);
-    if (count <= 0) {
-        long n = sysconf(_SC_NPROCESSORS_ONLN);
-        return (n > 0) ? (int)n : 1;
-    }
-    return count;
+    return count > 0 ? count : xtc_ncpus();
 }
 
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
 #  include <immintrin.h>
 #  define CPU_RELAX() _mm_pause()
 #else
@@ -418,36 +408,4 @@ void threadpool_destroy(ThreadPool *tp) {
     free(tp);
 }
 
-#else /* Windows stub — Phase 4 Windows support deferred */
 
-ThreadPool *threadpool_create(int n) {
-    (void)n;
-    return NULL;
-}
-
-void threadpool_dispatch(ThreadPool *tp, tn_task_fn fn, void *arg, int total) {
-    (void)tp; (void)fn; (void)arg; (void)total;
-}
-
-void threadpool_load(const ThreadPool *tp, long long *dispatch_ns, long long *barrier_ns,
-                     long long *dispatches) {
-    (void)tp;
-    *dispatch_ns = *barrier_ns = *dispatches = 0;
-}
-
-void threadpool_destroy(ThreadPool *tp) {
-    (void)tp;
-}
-
-int threadpool_chunk_size(const ThreadPool *tp, int total) {
-    (void)tp;
-    return total > 8 ? total : 8;
-}
-
-void threadpool_dispatch_chunked(ThreadPool *tp, tn_task_fn fn, void *arg,
-                                 int total, int chunk) {
-    (void)tp; (void)chunk;
-    if (fn && total > 0) fn(arg, 0, 0, total);
-}
-
-#endif /* TN_POSIX */
