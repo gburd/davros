@@ -222,6 +222,35 @@ static void test_runtime_limits(void) {
     gbnf_free(g);
 }
 
+/* One budget across states: a state that would pass it fails naming it,
+ * and every byte comes back when the states are freed. */
+static void test_memory_budget(void) {
+    GbnfGrammar *g = compile_ok("root ::= [a-z]{0,1000}");
+    if (!g) return;
+    TEST_ASSERT(gbnf_memory_used() == 0, "no grammar memory held before");
+    GbnfState *a = gbnf_state_new(g, NULL, 0);
+    size_t one = gbnf_memory_used();
+    TEST_ASSERT(a && one > 0, "a state is charged to the budget");
+    for (int i = 0; a && i < 300; i++) (void)gbnf_state_accept(a, "x", 1);
+    size_t grown = gbnf_memory_used();
+    TEST_ASSERT(grown > one, "its caches are charged as they grow");
+    gbnf_memory_limit_set(grown + one / 2);   /* room for half of a second state */
+    char err[160];
+    GbnfState *b = gbnf_state_new(g, err, sizeof(err));
+    int rc = 0;
+    for (int i = 0; b && rc == 0 && i < 300; i++) rc = gbnf_state_accept(b, "x", 1);
+    const char *why = b ? gbnf_state_error(b) : err;
+    TEST_ASSERT((!b || rc != 0) && strstr(why, "--grammar-memory-mb") != NULL,
+                "a second state past the budget fails naming --grammar-memory-mb");
+    printf("    second state: %s\n", why);
+    TEST_ASSERT(gbnf_memory_used() <= grown + one / 2, "the budget holds");
+    gbnf_state_free(b);
+    gbnf_state_free(a);
+    TEST_ASSERT(gbnf_memory_used() == 0, "every byte is returned when the states are freed");
+    gbnf_memory_limit_set(0);
+    gbnf_free(g);
+}
+
 /* ── Masks against brute force ──────────────────────────────────────────── */
 
 static const char *const PIECES[] = {
@@ -423,6 +452,7 @@ int main(void) {
     RUN_TEST(test_parse_limits);
     RUN_TEST(test_match);
     RUN_TEST(test_runtime_limits);
+    RUN_TEST(test_memory_budget);
     RUN_TEST(test_gbnf_mask);
     RUN_TEST(test_gbnf_mask_bounded);
     RUN_TEST(test_fsm_mask_small);

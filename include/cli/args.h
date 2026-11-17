@@ -127,6 +127,7 @@ typedef struct {
     int    max_n;              /* --max-n <N>: largest "n" a request may ask for (server, 8) */
     int    reasoning_format;   /* --reasoning-format none|deepseek (server, deepseek) */
     int    reasoning_budget;   /* --reasoning-budget <N>: thinking tokens, -1 = no limit (server) */
+    int    grammar_memory_mb;  /* --grammar-memory-mb <N>: all requests' grammar memory (server, 1024; 0 = no limit) */
     /* Phase 30: step-level MCTS (reasoning/mcts.h) and an optional PRM judge. */
     MctsOptions mcts;          /* --mcts N (simulations; 0 = off) --mcts-expand --mcts-depth
                                   --mcts-step-tokens --mcts-c --mcts-temperature --mcts-delim */

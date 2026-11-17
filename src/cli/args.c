@@ -46,6 +46,9 @@ void print_usage(const char *prog_name) {
     printf("                      reasoning_content; none leaves it in the content\n");
     printf("  --reasoning-budget <N>  Server: thinking tokens before </think> is forced\n");
     printf("                      (-1 = no limit, the default; 0 = no thinking)\n");
+    printf("  --grammar-memory-mb <N>  Server: memory all requests' grammars (json_schema,\n");
+    printf("                      required tool calls) may hold together; past it a request\n");
+    printf("                      gets 429 (default %d, 0 = no limit)\n", DAVROS_GRAMMAR_MEMORY_MB_DEFAULT);
     printf("  --mcts <N>          Step-level tree search with N simulations (0 = off): sample\n");
     printf("                      --mcts-expand children per step, score each step, answer\n");
     printf("                      along the most visited path\n");
@@ -355,6 +358,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->max_n = CHAT_MAX_N_DEFAULT;
     args->reasoning_format = REASONING_FORMAT_DEEPSEEK;
     args->reasoning_budget = -1;
+    args->grammar_memory_mb = DAVROS_GRAMMAR_MEMORY_MB_DEFAULT;
     memset(&args->mcts, 0, sizeof(args->mcts));
     args->mcts_max = 64;
     args->prm_path = args->prm_format = args->prm_good = args->prm_bad = NULL;
@@ -707,6 +711,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 return TN_ERR_INVALID_CONFIG;
             }
             args->reasoning_budget = (int)v;
+        } else if (strcmp(argv[i], "--grammar-memory-mb") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!end || *end || v < 0 || v > DAVROS_GRAMMAR_MEMORY_MB_MAX) {
+                fprintf(stderr, "Error: --grammar-memory-mb must be 0..%d\n", DAVROS_GRAMMAR_MEMORY_MB_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+            args->grammar_memory_mb = (int)v;
         } else if (strcmp(argv[i], "--chat-format") == 0 && i + 1 < argc) {
             args->chat_format = chat_template_parse(argv[++i]);
             if (args->chat_format < -1) {

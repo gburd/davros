@@ -188,9 +188,14 @@ subset). The grammar's token mask runs on the device thread, between the batch's
 passes, so a request with long bounded strings (e.g., `maxLength: 1000`, where every position
 in the string is a new grammar state) slows every request in its batch: with Llama-3.2-1B and
 `--parallel 4` on EC2 c7i.8xlarge, a plain request next to three requests with a schema of 64
-such strings decoded 20.8 tokens/s, against 31.2 next to three plain ones. Each running request
-with a grammar may hold up to about 60 MB of grammar state (`include/sampling/gbnf.h`), so the
-bound for the server is about 60 MB times `--parallel` (3.8 GB at `--parallel 64`).
+such strings decoded 20.8 tokens/s, against 31.2 next to three plain ones; the positions inside a
+bounded string now share one mask, computed on the blocking pool while the step runs, so a mask
+there costs 0.2 ms instead of 16 ms (Llama-3.2-1B's vocabulary). Each running request with a
+grammar may hold up to about 60 MB of grammar state (`include/sampling/gbnf.h`);
+`--grammar-memory-mb` (default 1024, 0 = no limit) bounds all of them together, and a request
+whose grammar would pass it gets `429` (`type: rate_limit_error`, `retryable: true`; in a stream,
+an error event and `[DONE]`). `GET /v1/config` reports the limit and the bytes in use under
+`features`.
 A reply that opens with a `<think>...</think>` block (Qwen3, DeepSeek-R1 distills, Nemotron)
 returns the block's text in `choices[].message.reasoning_content` (streamed as
 `delta.reasoning_content`) and the rest in `content`, without the tags; a prompt that ends inside

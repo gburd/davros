@@ -272,6 +272,7 @@ static void send_response_ex(Conn *c, int status, const char *content_type,
  * so in a field clients can test instead of parsing the text (P3). */
 static const char *error_type(const char *msg, int *retryable) {
     *retryable = msg && strstr(msg, "retry the request") != NULL;
+    if (*retryable && strstr(msg, "--grammar-memory-mb")) return "rate_limit_error";
     return *retryable ? "engine_restarted" : "server_error";
 }
 
@@ -332,13 +333,16 @@ static void send_json_heap(Conn *c, int status, char *body, const char *extra_he
 
 /* An SSE error event, for failures after the event-stream headers went out. */
 static void send_sse_error(Conn *c, const char *why) {
-    char ev[320];
     int retryable;
     const char *type = error_type(why, &retryable);
-    int n = snprintf(ev, sizeof(ev),
-                     "data: {\"error\":{\"message\":\"%s\",\"type\":\"%s\"%s}}\n\n", why, type,
-                     retryable ? ",\"retryable\":true" : "");
-    if (n > 0) (void)conn_write_all(c->fd, ev, (size_t)n, io_deadline(c->ctx));
+    JsonBuf jb;   /* the message may quote the request: escaped */
+    jb_init(&jb);
+    jb_raw(&jb, "data: {\"error\":{\"message\":"); jb_str(&jb, why);
+    jb_raw(&jb, ",\"type\":"); jb_str(&jb, type);
+    jb_raw(&jb, retryable ? ",\"retryable\":true}}\n\n" : "}}\n\n");
+    char *ev = jb_finish(&jb);
+    if (ev) (void)conn_write_all(c->fd, ev, strlen(ev), io_deadline(c->ctx));
+    free(ev);
 }
 
 /* ── Blocking-pool helpers (file / network side work off the loop) ──────── */
@@ -1690,7 +1694,9 @@ static void send_invalid(Conn *c, const char *param, const char *why, const char
 
 /* A choice failed on a limit of the request's grammar (json_schema, tool
  * calls): the request's fault, so a 400 naming the field with the limit's
- * text, or in a stream an error event and the end. Returns 1 when sent. */
+ * text, or in a stream an error event and the end. The server-wide grammar
+ * memory budget is not the request's fault: that is a 429 to retry.
+ * Returns 1 when sent. */
 static int chat_out_grammar_failed(ChatOut *o) {
     const char *why = NULL;
     for (int i = 0; i < o->n && !why; i++)
@@ -1700,6 +1706,16 @@ static int chat_out_grammar_failed(ChatOut *o) {
     const char *param = chat_head(o)->req.json_schema ? "response_format" : "tools";
     char msg[256];
     snprintf(msg, sizeof(msg), "%s: %s during generation", param, why);
+    int busy = strstr(why, "--grammar-memory-mb") != NULL;
+    if (busy && !o->headers_sent) {
+        send_error_ex(o->c, 429, msg, o->extra_headers);
+        return 1;
+    }
+    if (busy) {
+        send_sse_error(o->c, msg);
+        (void)conn_write_all(o->c->fd, "data: [DONE]\n\n", 14, io_deadline(o->ctx));
+        return 1;
+    }
     if (!o->headers_sent) {
         send_invalid(o->c, param, msg, o->extra_headers);
         return 1;
@@ -2004,7 +2020,8 @@ static int chat_job_grammar(Conn *c, ChatJob *cj, const char *extra_headers) {
     if (cj->req.json_schema ? !cj->grammar : gc.failed_tools) {
         char why[320];
         snprintf(why, sizeof(why), "%s: %s", cj->req.json_schema ? "response_format json_schema" : "tools", gc.err);
-        send_invalid(c, cj->req.json_schema ? "response_format" : "tools", why, extra_headers);
+        if (strstr(gc.err, "--grammar-memory-mb")) send_error_ex(c, 429, why, extra_headers);   /* the server's, not the request's */
+        else send_invalid(c, cj->req.json_schema ? "response_format" : "tools", why, extra_headers);
         return 1;
     }
     return 0;

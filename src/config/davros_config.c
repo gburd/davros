@@ -83,6 +83,7 @@ static const DavrosCfgKey g_schema[] = {
     { "max-n",           DAVROS_CFG_INT,    "server", "Most choices (n) one request may ask for", NULL, 1, CHAT_MAX_N, 0 },
     { "reasoning-format", DAVROS_CFG_STRING, "server", "Where a <think> block goes: deepseek (reasoning_content) or none (content)", "none|deepseek", 0, 0, 0 },
     { "reasoning-budget", DAVROS_CFG_INT,   "server", "Thinking tokens before </think> is forced (-1 = no limit)", NULL, -1, REASONING_BUDGET_MAX, 0 },
+    { "grammar-memory-mb", DAVROS_CFG_INT,  "server", "Memory all requests' grammars may hold together, MB (0 = no limit)", NULL, 0, DAVROS_GRAMMAR_MEMORY_MB_MAX, 0 },
     { "no-config-write", DAVROS_CFG_BOOL,   "server", "Web UI may not save server defaults to this file", NULL, 0, 0, 0 },
     { "mcts-max",        DAVROS_CFG_INT,    "server", "Largest tree-search budget a request may ask for", NULL, 0, 1048576, 0 },
     /* distributed layers */

@@ -29,7 +29,8 @@
  * stacks in all and GBNF_MAX_TRANS cached transitions (the caches are
  * rebuilt from the current state once one passes half its limit), and
  * GBNF_MAX_MASK_BYTES of cached token masks (dropped when full), plus one
- * prefetched mask of a byte per token: about 60 MB at most. One call does at most
+ * prefetched mask of a byte per token: about 60 MB at most, and all states
+ * together within gbnf_memory_limit_set(). One call does at most
  * GBNF_MAX_WORK stack operations. Past a run-time limit the state fails
  * (gbnf_state_error) instead of growing.
  */
@@ -114,6 +115,14 @@ int gbnf_state_can_end(const GbnfState *st);
  * mask, so the positions inside a long bounded string cost one walk.
  * Returns 0, or -1 when a limit failed the state. */
 int gbnf_state_allowed(GbnfState *st, const struct TnVocabTrie *vt, unsigned char *allowed);
+
+/* One budget for the run-time memory of every GbnfState in the process
+ * (the server's --grammar-memory-mb): a state that would pass it fails
+ * with an error naming the budget (it says to retry the request: the
+ * memory comes back when other requests end), and cached masks past it are
+ * simply not kept. 0 = no limit (the default). */
+void   gbnf_memory_limit_set(size_t bytes);
+size_t gbnf_memory_used(void);
 
 /* Starts computing the mask at the current position on libxtc's blocking
  * pool and returns at once; the next gbnf_state_allowed() at the same

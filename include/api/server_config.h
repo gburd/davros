@@ -25,6 +25,10 @@
 #define DAVROS_CLIENT_TIMEOUT_DEFAULT  30
 #define DAVROS_CLIENT_TIMEOUT_MAX      86400
 #define DAVROS_MAX_CONNECTIONS_DEFAULT 256
+/* --grammar-memory-mb: the run-time memory of every request's grammar
+ * together (sampling/gbnf.h; one state may take about 60 MB). 0 = no limit. */
+#define DAVROS_GRAMMAR_MEMORY_MB_DEFAULT 1024
+#define DAVROS_GRAMMAR_MEMORY_MB_MAX     (1 << 20)
 #define DAVROS_MAX_CONNECTIONS_MAX     65536
 /* --step-timeout: a device job (one batched step, or a whole exclusive
  * request) running longer than this is treated as a hung kernel (P3). The
@@ -92,6 +96,7 @@ typedef struct {
     int              max_n;       /* --max-n: most choices ("n") per request */
     int              reasoning_format; /* --reasoning-format: REASONING_FORMAT_* (reasoning_split.h) */
     int              reasoning_budget; /* --reasoning-budget: thinking tokens, -1 = unlimited */
+    int              grammar_memory_mb; /* --grammar-memory-mb: all grammars' run-time memory, 0 = no limit */
     int              chat_format; /* --chat-format: -1 = auto (from vocabulary), else ChatTemplateType;
                                      only used when the model has no embedded chat template */
     int              allow_request_template; /* requests may send "chat_template" (1; --no-request-template = 0) */

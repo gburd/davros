@@ -31,6 +31,7 @@
 #include "runtime/xtc_rt.h"
 #include "cli/device_setup.h"
 #include "sampling/watermark_text.h"
+#include "sampling/gbnf.h"
 #include "reasoning/best_of.h"
 #include "reasoning/mcts.h"
 #include "reasoning/prm.h"
@@ -1032,6 +1033,8 @@ int main(int argc, char **argv) {
         api_ctx.server_config.max_n = args.max_n;
         api_ctx.server_config.reasoning_format = args.reasoning_format;
         api_ctx.server_config.reasoning_budget = args.reasoning_budget;
+        api_ctx.server_config.grammar_memory_mb = args.grammar_memory_mb;
+        gbnf_memory_limit_set((size_t)args.grammar_memory_mb << 20);
         api_ctx.server_config.prompt_cache_mb = args.prompt_cache_mb;
         api_ctx.server_config.prompt_cache_min_tokens = args.prompt_cache_min_tokens;
         api_ctx.server_config.max_tokens_limit =

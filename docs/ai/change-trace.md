@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — One grammar memory budget for the server (review F8)
+- `gbnf_memory_limit_set()` / `gbnf_memory_used()`: every persistent buffer of a GbnfState
+  (nodes, seen marks, sets, pool, hashes, transitions, ASCII tables, cached masks, the prefetch
+  mask) is allocated through `st_realloc`/`st_calloc`, charged to the state (`st->bytes`) and to
+  one atomic process total. Past the limit an allocation fails with "the server's grammar memory is
+  full (--grammar-memory-mb); retry the request"; a cached mask or a prefetch over the limit is
+  just not kept. Freeing a state returns its `st->bytes` at once.
+- `--grammar-memory-mb` (default 1024, 0 = no limit), set in main before the server starts; the
+  failure maps to 429 `rate_limit_error` (retryable) instead of the 400 a request's own grammar
+  limit gets, at compile time (the probe state) and during generation.
+- Checked: test_gbnf test_memory_budget (a second state past the limit fails naming the flag; 0
+  bytes held after the frees; planted bug, the free not returning st->bytes: 3 failures); a server
+  with `--grammar-memory-mb 1` answers a 64 x maxLength 1000 schema with 429 whole and an error
+  event + [DONE] streamed, and with 1024 serves it.
+
 ### 2026-11-17 — /v1/responses and /v1/messages (ROADMAP 3.12)
 - `api/api_dialect.{h,c}`: each body is translated to a chat body (JsonValue in, JsonBuf out) and
   then runs through `handle_chat_completions` unchanged; `ChatOut.dl` (a `DialectOut`) takes the

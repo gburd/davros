@@ -33,6 +33,7 @@ void server_config_init(ServerConfig *sc) {
     sc->max_n = CHAT_MAX_N_DEFAULT;
     sc->reasoning_format = REASONING_FORMAT_DEEPSEEK;
     sc->reasoning_budget = -1;
+    sc->grammar_memory_mb = DAVROS_GRAMMAR_MEMORY_MB_DEFAULT;
 }
 
 int server_config_add_cors_origin(ServerConfig *sc, const char *origin) {

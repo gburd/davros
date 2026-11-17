@@ -23,6 +23,7 @@
 #include "tokenizer/vocab_trie.h"
 #include <xtc_blocking.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,12 +91,15 @@ struct GbnfState {
     uint32_t  cap_todo, cap_out, n_out;
 
     long long work;                 /* stack operations in this call */
+    size_t    bytes;                /* heap bytes this state holds (charged to g_gbnf_bytes) */
     unsigned long long mask_trie;   /* vocab_trie_serial of the cached masks and canon */
     unsigned long long walks;       /* trie walks done (gbnf_state_walks) */
     size_t    mask_bytes;           /* bytes in the cached masks */
+    size_t    mask_words;           /* 64-bit words per cached mask (the trie's tokens) */
     int32_t   cur;                  /* the current state */
     uint32_t  partial;              /* bits of an unfinished UTF-8 character */
     int       n_remain;             /* its bytes still to come */
+    int       over;                 /* an allocation failed on the budget, not on malloc */
     int       failed;
     char      error[128];
 };
@@ -106,16 +110,75 @@ static int set_fail(GbnfState *st, const char *why) {
     return ST_FAIL;
 }
 
-static int grow(void **p, uint32_t *cap, uint32_t need, size_t elem, uint32_t first) {
+/* ── Memory: one budget for every state in the process ──────────────────── */
+
+static atomic_size_t g_gbnf_bytes;
+static atomic_size_t g_gbnf_limit;   /* 0 = no limit */
+
+void gbnf_memory_limit_set(size_t bytes) { atomic_store(&g_gbnf_limit, bytes); }
+size_t gbnf_memory_used(void) { return atomic_load(&g_gbnf_bytes); }
+
+/* Charges `more` bytes to the state and the budget; 0 when the budget
+ * cannot take them (nothing charged). */
+static int charge(GbnfState *st, size_t more) {
+    size_t limit = atomic_load(&g_gbnf_limit);
+    size_t now = atomic_fetch_add(&g_gbnf_bytes, more) + more;
+    if (limit && now > limit) {
+        atomic_fetch_sub(&g_gbnf_bytes, more);
+        return 0;
+    }
+    st->bytes += more;
+    return 1;
+}
+
+static void uncharge(GbnfState *st, size_t less) {
+    st->bytes -= less;
+    atomic_fetch_sub(&g_gbnf_bytes, less);
+}
+
+/* realloc of a buffer the state holds, from old_bytes to new_bytes,
+ * charged to the budget. NULL (the buffer unchanged) when out of memory or
+ * over the budget; st->over says which. */
+static void *st_realloc(GbnfState *st, void *p, size_t old_bytes, size_t new_bytes) {
+    if (new_bytes > old_bytes && !charge(st, new_bytes - old_bytes)) { st->over = 1; return NULL; }
+    void *np = realloc(p, new_bytes ? new_bytes : 1);
+    if (!np) {
+        if (new_bytes > old_bytes) uncharge(st, new_bytes - old_bytes);
+        return NULL;
+    }
+    if (new_bytes < old_bytes) uncharge(st, old_bytes - new_bytes);
+    return np;
+}
+
+static void *st_calloc(GbnfState *st, size_t n, size_t size) {
+    if (!charge(st, n * size)) { st->over = 1; return NULL; }
+    void *p = calloc(n ? n : 1, size);
+    if (!p) uncharge(st, n * size);
+    return p;
+}
+
+static void st_free(GbnfState *st, void *p, size_t bytes) {
+    if (!p) return;
+    free(p);
+    uncharge(st, bytes);
+}
+
+/* The reason a failed allocation gives: the budget, or memory itself. */
+static const char *oom_why(GbnfState *st) {
+    return st->over ? "the server's grammar memory is full (--grammar-memory-mb); retry the request" : "out of memory";
+}
+
+static int grow_st(GbnfState *st, void **p, uint32_t *cap, uint32_t need, size_t elem, uint32_t first) {
     if (need <= *cap) return 1;
     uint32_t c = *cap ? *cap : first;
     while (c < need) c *= 2;
-    void *np = realloc(*p, (size_t)c * elem);
+    void *np = st_realloc(st, *p, (size_t)*cap * elem, (size_t)c * elem);
     if (!np) return 0;
     *p = np;
     *cap = c;
     return 1;
 }
+#define grow(p, cap, need, elem, first) grow_st(st, p, cap, need, elem, first)
 
 static uint32_t mix(uint32_t h, uint32_t v) {
     h ^= v + 0x9e3779b9u + (h << 6) + (h >> 2);
@@ -126,14 +189,14 @@ static uint32_t mix(uint32_t h, uint32_t v) {
 
 static int node_hash_grow(GbnfState *st) {
     uint32_t cap = st->node_hash_cap ? st->node_hash_cap * 2 : 1024;
-    uint32_t *nh = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    uint32_t *nh = (uint32_t *)st_calloc(st, cap, sizeof(uint32_t));
     if (!nh) return 0;
     for (uint32_t id = 1; id < st->n_nodes; id++) {
         uint32_t i = mix(st->nodes[id].parent, st->nodes[id].elem) & (cap - 1);
         while (nh[i]) i = (i + 1) & (cap - 1);
         nh[i] = id + 1;
     }
-    free(st->node_hash);
+    st_free(st, st->node_hash, (size_t)st->node_hash_cap * sizeof(uint32_t));
     st->node_hash = nh;
     st->node_hash_cap = cap;
     return 1;
@@ -142,7 +205,7 @@ static int node_hash_grow(GbnfState *st) {
 /* The stack `parent` with element `elem` pushed on top. */
 static int32_t push_node(GbnfState *st, uint32_t parent, uint32_t elem) {
     if ((st->n_nodes + 1) * 2 > st->node_hash_cap && !node_hash_grow(st))
-        return set_fail(st, "out of memory");
+        return set_fail(st, oom_why(st));
     uint32_t i = mix(parent, elem) & (st->node_hash_cap - 1);
     for (; st->node_hash[i]; i = (i + 1) & (st->node_hash_cap - 1)) {
         const GbNode *nd = &st->nodes[st->node_hash[i] - 1];
@@ -152,9 +215,10 @@ static int32_t push_node(GbnfState *st, uint32_t parent, uint32_t elem) {
     if (st->n_nodes == st->cap_nodes) {
         uint32_t old = st->cap_nodes;
         if (!grow((void **)&st->nodes, &st->cap_nodes, st->n_nodes + 1, sizeof(GbNode), 1024))
-            return set_fail(st, "out of memory");
-        uint32_t *ns = (uint32_t *)realloc(st->seen, st->cap_nodes * sizeof(uint32_t));
-        if (!ns) return set_fail(st, "out of memory");
+            return set_fail(st, oom_why(st));
+        uint32_t *ns = (uint32_t *)st_realloc(st, st->seen, (size_t)old * sizeof(uint32_t),
+                                              (size_t)st->cap_nodes * sizeof(uint32_t));
+        if (!ns) return set_fail(st, oom_why(st));
         memset(ns + old, 0, (st->cap_nodes - old) * sizeof(uint32_t));
         st->seen = ns;
     }
@@ -219,7 +283,7 @@ static int match_partial(const GbElem *e, uint32_t value, int n_remain) {
 static int add_out(GbnfState *st, uint32_t node) {
     if (st->n_out >= GBNF_MAX_STACKS) return set_fail(st, "grammar is too ambiguous (too many stacks)");
     if (!grow((void **)&st->out, &st->cap_out, st->n_out + 1, sizeof(uint32_t), 64))
-        return set_fail(st, "out of memory");
+        return set_fail(st, oom_why(st));
     st->out[st->n_out++] = node;
     return 0;
 }
@@ -229,7 +293,7 @@ static int add_out(GbnfState *st, uint32_t node) {
 static int advance(GbnfState *st, uint32_t stack) {
     const GbElem *E = st->g->elems;
     uint32_t n_todo = 0;
-    if (!grow((void **)&st->todo, &st->cap_todo, 1, sizeof(uint32_t), 64)) return set_fail(st, "out of memory");
+    if (!grow((void **)&st->todo, &st->cap_todo, 1, sizeof(uint32_t), 64)) return set_fail(st, oom_why(st));
     st->todo[n_todo++] = stack;
     while (n_todo > 0) {
         uint32_t cur = st->todo[--n_todo];
@@ -247,7 +311,7 @@ static int advance(GbnfState *st, uint32_t stack) {
             int32_t ns = is_end_of_seq(sub) ? base : push_node(st, (uint32_t)base, (uint32_t)(sub - E));
             if (ns < 0) return ST_FAIL;
             if (!grow((void **)&st->todo, &st->cap_todo, n_todo + 1, sizeof(uint32_t), 64))
-                return set_fail(st, "out of memory");
+                return set_fail(st, oom_why(st));
             st->todo[n_todo++] = (uint32_t)ns;
             while (!is_end_of_seq(sub)) sub++;
             if (sub->type != GB_ALT) break;
@@ -264,14 +328,14 @@ static int cmp_u32(const void *a, const void *b) {
 
 static int set_hash_grow(GbnfState *st) {
     uint32_t cap = st->set_hash_cap ? st->set_hash_cap * 2 : 256;
-    uint32_t *nh = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    uint32_t *nh = (uint32_t *)st_calloc(st, cap, sizeof(uint32_t));
     if (!nh) return 0;
     for (uint32_t id = 0; id < st->n_sets; id++) {
         uint32_t i = st->sets[id].hash & (cap - 1);
         while (nh[i]) i = (i + 1) & (cap - 1);
         nh[i] = id + 1;
     }
-    free(st->set_hash);
+    st_free(st, st->set_hash, (size_t)st->set_hash_cap * sizeof(uint32_t));
     st->set_hash = nh;
     st->set_hash_cap = cap;
     return 1;
@@ -283,7 +347,7 @@ static int32_t intern_out(GbnfState *st) {
     qsort(st->out, st->n_out, sizeof(uint32_t), cmp_u32);
     uint32_t h = st->n_out;
     for (uint32_t k = 0; k < st->n_out; k++) h = mix(h, st->out[k]);
-    if ((st->n_sets + 1) * 2 > st->set_hash_cap && !set_hash_grow(st)) return set_fail(st, "out of memory");
+    if ((st->n_sets + 1) * 2 > st->set_hash_cap && !set_hash_grow(st)) return set_fail(st, oom_why(st));
     uint32_t i = h & (st->set_hash_cap - 1);
     for (; st->set_hash[i]; i = (i + 1) & (st->set_hash_cap - 1)) {
         const GbSet *s = &st->sets[st->set_hash[i] - 1];
@@ -295,7 +359,7 @@ static int32_t intern_out(GbnfState *st) {
     if (st->pool_used + st->n_out > GBNF_MAX_POOL) return set_fail(st, "grammar needs too many stacks");
     if (!grow((void **)&st->sets, &st->cap_sets, st->n_sets + 1, sizeof(GbSet), 64) ||
         !grow((void **)&st->set_pool, &st->pool_cap, st->pool_used + st->n_out, sizeof(uint32_t), 1024))
-        return set_fail(st, "out of memory");
+        return set_fail(st, oom_why(st));
     GbSet *s = &st->sets[st->n_sets];
     s->off = st->pool_used;
     s->n = st->n_out;
@@ -338,7 +402,7 @@ static int32_t compute_step(GbnfState *st, int32_t from, uint32_t cp) {
 
 static int trans_grow(GbnfState *st) {
     uint32_t cap = st->trans_cap ? st->trans_cap * 2 : 1024;
-    GbTrans *nt = (GbTrans *)calloc(cap, sizeof(GbTrans));
+    GbTrans *nt = (GbTrans *)st_calloc(st, cap, sizeof(GbTrans));
     if (!nt) return 0;
     for (uint32_t i = 0; i < st->trans_cap; i++) {
         if (!st->trans[i].key) continue;
@@ -346,7 +410,7 @@ static int trans_grow(GbnfState *st) {
         while (nt[j].key) j = (j + 1) & (cap - 1);
         nt[j] = st->trans[i];
     }
-    free(st->trans);
+    st_free(st, st->trans, (size_t)st->trans_cap * sizeof(GbTrans));
     st->trans = nt;
     st->trans_cap = cap;
     return 1;
@@ -357,8 +421,8 @@ static int32_t step_cp(GbnfState *st, int32_t from, uint32_t cp) {
     if (cp < 128) {
         GbSet *s = &st->sets[from];
         if (!s->ascii) {
-            s->ascii = (int32_t *)malloc(128 * sizeof(int32_t));
-            if (!s->ascii) return set_fail(st, "out of memory");
+            s->ascii = (int32_t *)st_realloc(st, NULL, 0, 128 * sizeof(int32_t));
+            if (!s->ascii) return set_fail(st, oom_why(st));
             for (int i = 0; i < 128; i++) s->ascii[i] = ST_UNKNOWN;
         }
         if (s->ascii[cp] != ST_UNKNOWN) return s->ascii[cp];
@@ -367,7 +431,7 @@ static int32_t step_cp(GbnfState *st, int32_t from, uint32_t cp) {
         return to;
     }
     uint64_t key = (((uint64_t)from << 21) | cp) + 1;
-    if ((st->n_trans + 1) * 2 > st->trans_cap && !trans_grow(st)) return set_fail(st, "out of memory");
+    if ((st->n_trans + 1) * 2 > st->trans_cap && !trans_grow(st)) return set_fail(st, oom_why(st));
     uint32_t i = (uint32_t)(key * 0x9E3779B97F4A7C15ull >> 40) & (st->trans_cap - 1);
     for (; st->trans[i].key; i = (i + 1) & (st->trans_cap - 1))
         if (st->trans[i].key == key) return st->trans[i].to;
@@ -431,9 +495,28 @@ static int step_byte(GbnfState *st, const ByteState *in, unsigned char b, ByteSt
 
 /* ── Compaction ─────────────────────────────────────────────────────────── */
 
-static void clear_caches(GbnfState *st) {
-    for (uint32_t i = 0; i < st->n_sets; i++) { free(st->sets[i].ascii); free(st->sets[i].mask); }
+/* Drops every cached mask (another trie, or the mask budget is spent). */
+static void drop_masks(GbnfState *st) {
+    for (uint32_t i = 0; i < st->n_sets; i++) {
+        st_free(st, st->sets[i].mask, st->sets[i].mask ? st->mask_words * 8 : 0);
+        st->sets[i].mask = NULL;
+    }
     st->mask_bytes = 0;
+}
+
+/* The per-state tables of states [0, n). */
+static void free_set_tables(GbnfState *st) {
+    for (uint32_t i = 0; i < st->n_sets; i++) {
+        st_free(st, st->sets[i].ascii, 128 * sizeof(int32_t));
+        st_free(st, st->sets[i].mask, st->sets[i].mask ? st->mask_words * 8 : 0);
+        st->sets[i].ascii = NULL;
+        st->sets[i].mask = NULL;
+    }
+    st->mask_bytes = 0;
+}
+
+static void clear_caches(GbnfState *st) {
+    free_set_tables(st);
     st->n_sets = 0;
     st->pool_used = 0;
     if (st->set_hash) memset(st->set_hash, 0, st->set_hash_cap * sizeof(uint32_t));
@@ -457,7 +540,7 @@ static int compact(GbnfState *st) {
         for (uint32_t nd = st->set_pool[s->off + k]; nd; nd = st->nodes[nd].parent) total++;
     /* Each stack as its element indexes, bottom first, after its length. */
     uint32_t *paths = (uint32_t *)malloc((total + s->n + 1) * sizeof(uint32_t));
-    if (!paths) return set_fail(st, "out of memory");
+    if (!paths) return set_fail(st, oom_why(st));
     uint32_t n_stacks = s->n, w = 0;
     for (uint32_t k = 0; k < n_stacks; k++) {
         uint32_t len = 0, nd = st->set_pool[st->sets[st->cur].off + k];
@@ -496,11 +579,11 @@ static void pf_wait(const GbnfState *st) {
     pthread_mutex_unlock(&pf->mu);
 }
 
-static void pf_free(GbPrefetch *pf) {
+static void pf_free(GbnfState *st, GbPrefetch *pf) {
     if (!pf) return;
     pthread_mutex_destroy(&pf->mu);
     pthread_cond_destroy(&pf->cv);
-    free(pf->mask);
+    st_free(st, pf->mask, pf->cap);
     free(pf);
 }
 
@@ -535,7 +618,8 @@ int gbnf_state_prefetch(GbnfState *st, const TnVocabTrie *vt) {
     if (pf->valid && pf->serial == vocab_trie_serial(vt)) return 0;
     size_t n = (size_t)vocab_trie_n_tokens(vt);
     if (pf->cap < n) {
-        unsigned char *m = (unsigned char *)realloc(pf->mask, n ? n : 1);
+        unsigned char *m = (unsigned char *)st_realloc(st, pf->mask, pf->cap, n);
+        st->over = 0;   /* no prefetch: the next mask is walked on the caller's thread */
         if (!m) return -1;
         pf->mask = m;
         pf->cap = n;
@@ -562,9 +646,9 @@ GbnfState *gbnf_state_new(const GbnfGrammar *g, char *err, size_t err_size) {
     st->g = g;
     st->n_nodes = 1;
     if (!grow((void **)&st->nodes, &st->cap_nodes, 1, sizeof(GbNode), 1024) ||
-        !(st->seen = (uint32_t *)calloc(st->cap_nodes, sizeof(uint32_t)))) {
+        !(st->seen = (uint32_t *)st_calloc(st, st->cap_nodes, sizeof(uint32_t)))) {
+        if (err && err_size) snprintf(err, err_size, "%s", oom_why(st));
         gbnf_state_free(st);
-        if (err && err_size) snprintf(err, err_size, "out of memory");
         return NULL;
     }
     st->nodes[0].parent = 0;
@@ -592,8 +676,8 @@ GbnfState *gbnf_state_new(const GbnfGrammar *g, char *err, size_t err_size) {
 void gbnf_state_free(GbnfState *st) {
     if (!st) return;
     pf_wait(st);
-    pf_free(st->pf);
-    for (uint32_t i = 0; i < st->n_sets; i++) { free(st->sets[i].ascii); free(st->sets[i].mask); }
+    pf_free(st, st->pf);
+    free_set_tables(st);
     free(st->nodes);
     free(st->node_hash);
     free(st->seen);
@@ -603,6 +687,8 @@ void gbnf_state_free(GbnfState *st) {
     free(st->trans);
     free(st->todo);
     free(st->out);
+    /* Every buffer above was charged through st->bytes. */
+    atomic_fetch_sub(&g_gbnf_bytes, st->bytes);
     free(st);
 }
 
@@ -699,7 +785,7 @@ static int32_t canon_state(GbnfState *st, int32_t from, uint32_t d) {
     /* The stacks' elements first (pushing nodes may move set_pool), then
      * each stack rebuilt bottom first with its elements clamped. */
     uint32_t *path = (uint32_t *)malloc((total + n_stacks + 1) * sizeof(uint32_t));
-    if (!path) return set_fail(st, "out of memory");
+    if (!path) return set_fail(st, oom_why(st));
     uint32_t w = 0;
     for (uint32_t k = 0; k < n_stacks; k++) {
         uint32_t len = 0, top = st->set_pool[st->sets[from].off + k];
@@ -736,13 +822,10 @@ static int32_t canon_state(GbnfState *st, int32_t from, uint32_t d) {
  * character), computed once per state. A new trie drops every mask. */
 static int32_t mask_key(GbnfState *st, const TnVocabTrie *vt) {
     if (st->mask_trie != vocab_trie_serial(vt)) {
-        for (uint32_t i = 0; i < st->n_sets; i++) {
-            free(st->sets[i].mask);
-            st->sets[i].mask = NULL;
-            st->sets[i].canon = ST_UNKNOWN;
-        }
-        st->mask_bytes = 0;
+        drop_masks(st);
+        for (uint32_t i = 0; i < st->n_sets; i++) st->sets[i].canon = ST_UNKNOWN;
         st->mask_trie = vocab_trie_serial(vt);
+        st->mask_words = ((size_t)vocab_trie_n_tokens(vt) + 63) / 64;
     }
     int32_t c = st->sets[st->cur].canon;
     if (c != ST_UNKNOWN) return c;
@@ -774,13 +857,13 @@ static int mask_from_cache(const GbnfState *st, int32_t key, const TnVocabTrie *
 
 static void mask_to_cache(GbnfState *st, int32_t key, const TnVocabTrie *vt, const unsigned char *allowed) {
     int n = vocab_trie_n_tokens(vt);
-    size_t words = ((size_t)n + 63) / 64;
+    size_t words = st->mask_words;
     if (words * 8 > GBNF_MAX_MASK_BYTES) return;
-    if (st->mask_bytes + words * 8 > GBNF_MAX_MASK_BYTES) {   /* the budget is spent: start over */
-        for (uint32_t i = 0; i < st->n_sets; i++) { free(st->sets[i].mask); st->sets[i].mask = NULL; }
-        st->mask_bytes = 0;
-    }
-    uint64_t *m = (uint64_t *)calloc(words, sizeof(uint64_t));
+    if (st->mask_bytes + words * 8 > GBNF_MAX_MASK_BYTES) drop_masks(st);   /* the budget is spent: start over */
+    /* A cache, not state: over the server's budget the mask is just not
+     * kept (and the flag that blames the budget is not left set). */
+    uint64_t *m = (uint64_t *)st_calloc(st, words, sizeof(uint64_t));
+    st->over = 0;
     if (!m) return;
     for (int i = 0; i < n; i++) if (allowed[i]) m[i / 64] |= 1ull << (i % 64);
     st->sets[key].mask = m;
@@ -810,7 +893,7 @@ static int mask_now(GbnfState *st, const TnVocabTrie *vt, unsigned char *allowed
     }
     int depth = vocab_trie_max_depth(vt);
     ByteState *lv = (ByteState *)malloc((size_t)(depth + 1) * sizeof(ByteState));
-    if (!lv) { set_fail(st, "out of memory"); return -1; }
+    if (!lv) { set_fail(st, oom_why(st)); return -1; }
     st->walks++;
     lv[0].state = from;
     lv[0].partial = st->partial;
