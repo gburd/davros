@@ -7,8 +7,14 @@ if(MSVC)
     # MSVC has no C99 mode, and libxtc's headers need C11 atomics (VS 17.5+).
     # Set before any target exists: targets copy these when created.
     set(CMAKE_C_STANDARD 11)
-    add_compile_options($<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics> /utf-8)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics>
+                        $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE NOMINMAX)
+    # Linux gives a thread 8 MiB of stack, Windows 1 MiB, and main() keeps
+    # three GGUFHeader values (1.5 MB each: fixed metadata and tensor tables)
+    # on it. 8 MiB for every thread of every executable, as on Linux (threads
+    # created with stack size 0 take the image's reserve).
+    add_link_options(/STACK:8388608)
 endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -132,13 +138,15 @@ if(MSVC)
     # libxtc's dist/build_msvc_libonly.bat compiles, with its hand-written
     # src/inc/compat/xtc_config.h (IOCP, Win32 fibers, no TLS) and its
     # pthread/unistd/sched shims, which davros's own TUs use as well.
-    enable_language(ASM_MASM)
     file(GLOB XTC_MSVC_SOURCES ${XTC_SRC}/src/os/*.c ${XTC_SRC}/src/io/*.c ${XTC_SRC}/src/evt/*.c
                                ${XTC_SRC}/src/ptc/*.c ${XTC_SRC}/src/orc/*.c)
     list(FILTER XTC_MSVC_SOURCES EXCLUDE REGEX ".*/os_unsafe_stub\\.c$")
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "(ARM64|arm64|aarch64)")
+    # ml64 for x64, armasm64 for ARM64 (CMake's ASM_MASM / ASM_MARMASM).
+    if(CMAKE_C_COMPILER_ARCHITECTURE_ID MATCHES "ARM64")
+        enable_language(ASM_MARMASM)
         set(XTC_FCTX ${XTC_SRC}/src/os/asm/fctx_aarch64_ms_pe.asm)
     else()
+        enable_language(ASM_MASM)
         set(XTC_FCTX ${XTC_SRC}/src/os/asm/fctx_x86_64_ms_pe.asm)
     endif()
     add_library(xtc STATIC ${XTC_MSVC_SOURCES} ${XTC_SRC}/src/xtc_version.c
