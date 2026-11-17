@@ -5,6 +5,15 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-17 — An unlocked matrix run's e2e servers spoiled another worker's measurement
+- The clang matrix for wip/nemotron ran on arnold outside the benchmark lock. Its e2e scripts
+  start davros servers (SmolLM2) that use several cores for minutes; one ran at 465% CPU while
+  another worker measured under the lock, and their numbers were unreadable.
+- Fix: none to code; the run was over by the time it was reported.
+- Prevention: anything that uses many cores for minutes (the matrix's e2e part, a server, a
+  perplexity or speed run) holds the host's lock (`/scratch/davros/aws/benchlock.sh <host> ...`);
+  only short builds and unit tests run outside it.
+
 ### 2026-11-17 — A scratch file went to /tmp
 - While building the llama.cpp reference program for the Nemotron checks I redirected a remote
   file's text into /tmp on werk, against the common brief's rule (scratch under
