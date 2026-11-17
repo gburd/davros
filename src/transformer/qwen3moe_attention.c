@@ -48,13 +48,26 @@ typedef struct {
     const int *pos_arr;
     const float *q_all;
     float *out_all;
-    int layer, n_tokens, head_dim, kv_mul, q_width;
+    int layer, n_tokens, head_dim, kv_mul, q_width, n_kv_h;
     float inv_sqrt_hd;
     int group;           /* query heads per item: 1, or kv_mul (a whole KV group) */
     int n_units;         /* n_heads / group */
     int att_stride;      /* floats per head in att (>= every row's valid context) */
     float *att;          /* [threads][group][att_stride] */
 } Q3RowsHeadArgs;
+
+/* K and V of (layer, KV head kh, physical position pos) in s's wide-head
+ * cache: the per-layer [kv_head][pos][head_dim] buffers, or, for a slot on
+ * the batch core's KV pool (s->kv_table, 2026-11-17), the pool's F32 row. */
+static inline float *q3_k(const RunState *s, int layer, int kh, int pos, int n_kv_h, int head_dim) {
+    if (s->kv_table) return s->key_cache + kv_row(s, layer, kh, pos, n_kv_h) * (size_t)head_dim;
+    return s->qwen3moe_key_cache[layer] + ((size_t)kh * (size_t)s->max_seq_len + (size_t)pos) * head_dim;
+}
+
+static inline float *q3_v(const RunState *s, int layer, int kh, int pos, int n_kv_h, int head_dim) {
+    if (s->kv_table) return s->value_cache + kv_row(s, layer, kh, pos, n_kv_h) * (size_t)head_dim;
+    return s->qwen3moe_value_cache[layer] + ((size_t)kh * (size_t)s->max_seq_len + (size_t)pos) * head_dim;
+}
 
 /* Item i is (unit i % n_units, row i / n_units): `group` query heads that
  * share one KV head, for one row. The scores of each head go to this
@@ -67,19 +80,21 @@ static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
     const int h0 = (item % a->n_units) * g, k = item / a->n_units;
     const int kh = h0 / a->kv_mul;
     RunState *s = a->states[k];
-    const int max_seq = s->max_seq_len;
     const int tok_pos = a->pos_arr[k];
     const float *q0 = a->q_all + (size_t)k * a->q_width + (size_t)h0 * head_dim;
     float *out0 = a->out_all + (size_t)k * a->q_width + (size_t)h0 * head_dim;
     float *att = a->att + (size_t)thread_id * (size_t)g * (size_t)a->att_stride;
     const int valid_ctx = sw_valid_count(&s->sw, tok_pos);
-    const float *kc = s->qwen3moe_key_cache[layer], *vc = s->qwen3moe_value_cache[layer];
+    /* Contiguous: this KV head's rows start here (NULL: paged, row by row). */
+    const float *kh0 = s->kv_table ? NULL : q3_k(s, layer, kh, 0, a->n_kv_h, head_dim);
+    const float *vh0 = s->kv_table ? NULL : q3_v(s, layer, kh, 0, a->n_kv_h, head_dim);
 
     /* Step 1: scores of every head in the group, one K row at a time. */
     for (int t = 0; t < valid_ctx; t++) {
         int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
         int mapped_t = sw_map_position(&s->sw, hist);
-        const float *krow = kc + ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
+        const float *krow = kh0 ? kh0 + (size_t)mapped_t * head_dim
+                                : q3_k(s, layer, kh, mapped_t, a->n_kv_h, head_dim);
         for (int j = 0; j < g; j++)
             att[(size_t)j * a->att_stride + t] =
                 tn_vec_dot(q0 + (size_t)j * head_dim, krow, head_dim) * a->inv_sqrt_hd;
@@ -91,7 +106,8 @@ static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
     for (int t = 0; t < valid_ctx; t++) {
         int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
         int mapped_t = sw_map_position(&s->sw, hist);
-        const float *vrow = vc + ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
+        const float *vrow = vh0 ? vh0 + (size_t)mapped_t * head_dim
+                                : q3_v(s, layer, kh, mapped_t, a->n_kv_h, head_dim);
         for (int j = 0; j < g; j++)
             tn_vec_saxpy(out0 + (size_t)j * head_dim, att[(size_t)j * a->att_stride + t], vrow,
                          head_dim);
@@ -141,7 +157,6 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     int kv_mul   = n_heads / n_kv_h;
     int q_width  = n_heads * head_dim;
     int kv_width = n_kv_h  * head_dim;
-    int max_seq  = s->max_seq_len;
 
     /* this RunState's scratch, sized by qwen3moe_run_state_alloc() */
     float *q_buf = s->qwen3moe_q;
@@ -235,9 +250,10 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     int mapped_pos = sw_map_position(&s->sw, pos);
     for (int kh = 0; kh < n_kv_h; kh++) {
-        size_t off = ((size_t)kh * max_seq + (size_t)mapped_pos) * head_dim;
-        memcpy(&s->qwen3moe_key_cache[layer][off],   &k_buf[(size_t)kh * head_dim], (size_t)head_dim * sizeof(float));
-        memcpy(&s->qwen3moe_value_cache[layer][off], &v_buf[(size_t)kh * head_dim], (size_t)head_dim * sizeof(float));
+        memcpy(q3_k(s, layer, kh, mapped_pos, n_kv_h, head_dim), &k_buf[(size_t)kh * head_dim],
+               (size_t)head_dim * sizeof(float));
+        memcpy(q3_v(s, layer, kh, mapped_pos, n_kv_h, head_dim), &v_buf[(size_t)kh * head_dim],
+               (size_t)head_dim * sizeof(float));
     }
     sw_advance(&s->sw);
     if (t_step) {
@@ -251,7 +267,7 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     {
         RunState *const one[1] = { s };
         Q3RowsHeadArgs ra = { one, &pos, q_buf, attn_concat, layer, 1, head_dim, kv_mul,
-                              q_width, 1.0f / sqrtf((float)head_dim), 0, 0, 0, NULL };
+                              q_width, n_kv_h, 1.0f / sqrtf((float)head_dim), 0, 0, 0, NULL };
         /* shortcut: an OOM for the score scratch leaves this layer's attention
          * output stale (this function returns void; the row path reports
          * TN_ERR_OOM); give it an error return if a caller ever needs one. */
@@ -407,14 +423,14 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     for (int k = 0; k < n_tokens; k++) {
         RunState *s = states[k];
-        int max_seq = s->max_seq_len;
         float *k_k = k_buf_all + (size_t)k * kv_width;
         float *v_k = v_buf_all + (size_t)k * kv_width;
         int mapped_pos = sw_map_position(&s->sw, pos_arr[k]);
         for (int kh = 0; kh < n_kv_h; kh++) {
-            size_t off = ((size_t)kh * max_seq + (size_t)mapped_pos) * head_dim;
-            memcpy(&s->qwen3moe_key_cache[layer][off],   &k_k[(size_t)kh * head_dim], (size_t)head_dim * sizeof(float));
-            memcpy(&s->qwen3moe_value_cache[layer][off], &v_k[(size_t)kh * head_dim], (size_t)head_dim * sizeof(float));
+            memcpy(q3_k(s, layer, kh, mapped_pos, n_kv_h, head_dim), &k_k[(size_t)kh * head_dim],
+                   (size_t)head_dim * sizeof(float));
+            memcpy(q3_v(s, layer, kh, mapped_pos, n_kv_h, head_dim), &v_k[(size_t)kh * head_dim],
+                   (size_t)head_dim * sizeof(float));
         }
         sw_advance(&s->sw); /* kept for parity; see attention_forward_rows()'s comment */
     }
@@ -427,7 +443,7 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     {
         Q3RowsHeadArgs ra = { states, pos_arr, q_buf_all, attn_concat_all, layer, n_tokens,
-                              head_dim, kv_mul, q_width, 1.0f / sqrtf((float)head_dim),
+                              head_dim, kv_mul, q_width, n_kv_h, 1.0f / sqrtf((float)head_dim),
                               0, 0, 0, NULL };
         if (q3_read_phase(&ra, n_heads, tp) != TN_OK) {
             free(q_buf_all); free(k_buf_all); free(v_buf_all); free(attn_concat_all);

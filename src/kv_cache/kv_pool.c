@@ -33,11 +33,14 @@ static void *pool_array(int n_blocks, size_t per_block, int *ok) {
     return a;
 }
 
-TernaryError kv_pool_create(KvPool *p, const Config *cfg, int n_blocks, int block_size, int kv_type) {
+TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec) {
     memset(p, 0, sizeof(*p));
-    if (!cfg || n_blocks < 1 || block_size < 1 || (block_size & (block_size - 1)))
+    if (!cfg || !spec || spec->head_dim < 0 || spec->n_blocks < 1 || spec->block_size < 1 ||
+        (spec->block_size & (spec->block_size - 1)))
         return TN_ERR_INVALID_ARGS;
-    int hd = config_head_dim(cfg);
+    const int n_blocks = spec->n_blocks, block_size = spec->block_size;
+    int kv_type = spec->kv_type;
+    int hd = spec->head_dim ? spec->head_dim : config_head_dim(cfg);
     p->n_blocks = n_blocks;
     p->block_size = block_size;
     while ((1 << p->block_shift) < block_size) p->block_shift++;

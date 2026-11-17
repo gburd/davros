@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — Qwen3's QK-norm cache on the KV pool (ROADMAP 3.3 open item)
+- `kv_pool_create` takes a `KvPoolSpec` (head width, blocks, block size, row type); the batch
+  core gives a QK-norm model F32 rows of `attn_head_dim`. `qwen3moe_run_state_alloc_ex(...,
+  with_kv 0)` allocates the scratch and RoPE table without the per-layer cache, and
+  `qwen3moe_attention.c` reads and writes K/V through `q3_k`/`q3_v` (the pool row via
+  `kv_row()` for a paged state, the per-layer buffer otherwise). `bc->paged` no longer excludes
+  `has_qk_norm`, so Qwen3 and Qwen3-MoE get the block prefix cache and preemption.
+- Checked: `test_forward_batch` `test_qwen3moe_paged_matches_contiguous` (the fixture's head is
+  now 8 wide against dim/n_heads 4, so a pool sized from dim/n_heads fails it: 66/68);
+  `tests/e2e_parallel.sh` on Qwen3-0.6B Q8_0 with 8 requests, 9/9 (block cache hit 544 tokens,
+  7 preemptions in the one-context pool).
+
 ### 2026-11-17 — Preemption picks the newest running job, planned or not (review F1)
 - `plan_blocks` (engine/batch_core.c): when the pool runs dry the victim is the newest-admitted
   running job (`newest_running`), and rows it already has in the step are taken back out

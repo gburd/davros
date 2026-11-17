@@ -290,6 +290,11 @@ void q35_run_state_free(RunState *s, const Config *cfg, const MoEConfig *mc);
  */
 TernaryError qwen3moe_run_state_alloc(RunState *s, const Config *cfg,
                                        const MoEConfig *mc, int max_seq_len);
+/* with_kv 0: everything but qwen3moe_key_cache/qwen3moe_value_cache, for a
+ * state whose KV lives in a KvPool (kv_pool_attach; the attention then
+ * reads the pool's F32 rows of attn_head_dim through kv_row()). */
+TernaryError qwen3moe_run_state_alloc_ex(RunState *s, const Config *cfg, const MoEConfig *mc,
+                                         int max_seq_len, int with_kv);
 
 /**
  * Free qwen3moe_key_cache/qwen3moe_value_cache/qwen3moe_rope_freq and the

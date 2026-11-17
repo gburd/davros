@@ -348,7 +348,7 @@ static void paged_matches_contiguous(int kv_type) {
     TransformerWeights w;
     build_dense_ternary_model(&cfg, &w);
     KvPool pool;
-    TEST_ASSERT(kv_pool_create(&pool, &cfg, 8, 4, kv_type) == TN_OK, "pool of 8 blocks of 4");
+    TEST_ASSERT(kv_pool_create(&pool, &cfg, &(KvPoolSpec){ 0, 8, 4, kv_type }) == TN_OK, "pool of 8 blocks of 4");
     static const int tab[2][4] = { { 6, 1, 3, 0 }, { 2, 7, 5, 4 } };
     RunState ref[2], pg[2];
     for (int i = 0; i < 2; i++) {
@@ -623,7 +623,7 @@ static void test_mla_multi_matches_sequential(void) {
 #define Q3_LAYERS 1
 #define Q3_HEADS 2
 #define Q3_KV_HEADS 1
-#define Q3_HEAD_DIM 4
+#define Q3_HEAD_DIM 8   /* wider than Q3_DIM / Q3_HEADS (4), as Qwen3-30B-A3B's heads are */
 #define Q3_VOCAB 6
 #define Q3_SEQ 16
 
@@ -857,6 +857,61 @@ static void test_qwen3moe_multi_matches_sequential(void) {
     free_qwen3moe_ternary_model(&w);
 }
 
+/* Qwen3's wide-head cache on the KV pool (2026-11-17): a slot whose KV is
+ * pool blocks of attn_head_dim F32 rows (out of order, two sequences
+ * interleaved) gives the same bits as the per-layer wide-head cache,
+ * single-token and multi-row. */
+static void test_qwen3moe_paged_matches_contiguous(void) {
+    tn_simd_init();
+    Config cfg;
+    TransformerWeights w;
+    MoEConfig mc;
+    build_qwen3moe_ternary_model(&cfg, &w, &mc);
+    KvPool pool;
+    TEST_ASSERT(kv_pool_create(&pool, &cfg, &(KvPoolSpec){ Q3_HEAD_DIM, 8, 4, KV_TYPE_F32 }) == TN_OK,
+                "pool of 8 blocks of 4, wide rows");
+    static const int tab[2][4] = { { 6, 1, 3, 0 }, { 2, 7, 5, 4 } };
+    RunState ref[2], pg[2];
+    for (int i = 0; i < 2; i++) {
+        TEST_ASSERT(run_state_alloc_model(&ref[i], &cfg, &mc, cfg.seq_len) == TN_OK, "ref state");
+        TEST_ASSERT(run_state_alloc_ex(&pg[i], &cfg, cfg.seq_len, true) == TN_OK &&
+                    qwen3moe_run_state_alloc_ex(&pg[i], &cfg, &mc, cfg.seq_len, 0) == TN_OK,
+                    "paged state without a cache of its own");
+        TEST_ASSERT(pg[i].qwen3moe_key_cache == NULL, "no per-layer wide-head cache");
+        kv_pool_attach(&pool, &pg[i], tab[i]);
+        sw_init(&ref[i].sw, cfg.seq_len, 0);
+        sw_init(&pg[i].sw, cfg.seq_len, 0);
+    }
+    int same = 1;
+    for (int p = 0; p < 6; p++)
+        for (int i = 0; i < 2; i++) {
+            int t = (p * 3 + i) % Q3_VOCAB;
+            float a[Q3_VOCAB], b[Q3_VOCAB];
+            memcpy(a, transformer_forward(t, p, &cfg, &w, &ref[i], &mc, NULL), sizeof(a));
+            memcpy(b, transformer_forward(t, p, &cfg, &w, &pg[i], &mc, NULL), sizeof(b));
+            if (memcmp(a, b, sizeof(a)) != 0) same = 0;
+        }
+    TEST_ASSERT(same, "QK-norm single-token forward through a block table: same bits");
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, 4) == TN_OK, "scratch for 4 rows");
+    int tokens[4] = { 5, 0, 1, 2 }, pos[4] = { 6, 7, 8, 6 };
+    RunState *sr[4] = { &ref[0], &ref[0], &ref[0], &ref[1] };
+    RunState *sp[4] = { &pg[0], &pg[0], &pg[0], &pg[1] };
+    float a[4][Q3_VOCAB], b[4][Q3_VOCAB];
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, sr, 4, &cfg, &w, &sb, &mc, NULL,
+                                          (float *)a) == TN_OK, "contiguous QK-norm multi step");
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, sp, 4, &cfg, &w, &sb, &mc, NULL,
+                                          (float *)b) == TN_OK, "paged QK-norm multi step");
+    TEST_ASSERT(memcmp(a, b, sizeof(a)) == 0, "QK-norm multi-row forward through block tables: same bits");
+    spec_batch_scratch_free(&sb);
+    for (int i = 0; i < 2; i++) {
+        run_state_free_model(&ref[i], &cfg, &mc);
+        run_state_free_model(&pg[i], &cfg, &mc);
+    }
+    kv_pool_free(&pool);
+    free_qwen3moe_ternary_model(&w);
+}
+
 /* ── Negative test: linear-attention (Qwen3.5/3.6 hybrid) refusal ──────── */
 
 static void test_linear_attn_returns_unsupported(void) {
@@ -913,6 +968,7 @@ int main(void) {
     RUN_TEST(test_mla_multi_matches_sequential);
     RUN_TEST(test_qwen3moe_batch_matches_sequential);
     RUN_TEST(test_qwen3moe_multi_matches_sequential);
+    RUN_TEST(test_qwen3moe_paged_matches_contiguous);
     RUN_TEST(test_linear_attn_returns_unsupported);
     TEST_SUMMARY();
 }

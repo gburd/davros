@@ -20,6 +20,11 @@
 
 TernaryError qwen3moe_run_state_alloc(RunState *s, const Config *cfg,
                                        const MoEConfig *mc, int max_seq_len) {
+    return qwen3moe_run_state_alloc_ex(s, cfg, mc, max_seq_len, 1);
+}
+
+TernaryError qwen3moe_run_state_alloc_ex(RunState *s, const Config *cfg, const MoEConfig *mc,
+                                         int max_seq_len, int with_kv) {
     if (!mc || !mc->has_qk_norm) return TN_OK; /* not this arch — no-op */
 
     /* s->key_cache/value_cache should already be NULL here: main.c calls
@@ -41,17 +46,20 @@ TernaryError qwen3moe_run_state_alloc(RunState *s, const Config *cfg,
         return TN_ERR_INVALID_WEIGHTS;
     s->qwen3moe_head_dim = head_dim;
 
-    float **kc = (float **)calloc((size_t)n_layers, sizeof(float *));
-    float **vc = (float **)calloc((size_t)n_layers, sizeof(float *));
-    if (!kc || !vc) { free(kc); free(vc); return TN_ERR_OOM; }
-    s->qwen3moe_key_cache   = kc;
-    s->qwen3moe_value_cache = vc;
+    /* The KV, unless a paged slot keeps it in the batch core's pool. */
+    if (with_kv) {
+        float **kc = (float **)calloc((size_t)n_layers, sizeof(float *));
+        float **vc = (float **)calloc((size_t)n_layers, sizeof(float *));
+        if (!kc || !vc) { free(kc); free(vc); return TN_ERR_OOM; }
+        s->qwen3moe_key_cache   = kc;
+        s->qwen3moe_value_cache = vc;
 
-    size_t kv_elems = (size_t)n_kv_h * (size_t)max_seq_len * (size_t)head_dim;
-    for (int l = 0; l < n_layers; l++) {
-        kc[l] = (float *)tn_aligned_calloc(kv_elems, sizeof(float), 64);
-        vc[l] = (float *)tn_aligned_calloc(kv_elems, sizeof(float), 64);
-        if (!kc[l] || !vc[l]) { qwen3moe_run_state_free(s, cfg); return TN_ERR_OOM; }
+        size_t kv_elems = (size_t)n_kv_h * (size_t)max_seq_len * (size_t)head_dim;
+        for (int l = 0; l < n_layers; l++) {
+            kc[l] = (float *)tn_aligned_calloc(kv_elems, sizeof(float), 64);
+            vc[l] = (float *)tn_aligned_calloc(kv_elems, sizeof(float), 64);
+            if (!kc[l] || !vc[l]) { qwen3moe_run_state_free(s, cfg); return TN_ERR_OOM; }
+        }
     }
 
     /* One token's Q, K, V and head outputs (qwen3moe_attention_forward). */

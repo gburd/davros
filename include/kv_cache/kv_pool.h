@@ -8,7 +8,8 @@
  * The pool holds n_blocks blocks of block_size positions of K and V for
  * every layer and KV head of the generic dense/GQA cache, as F32 or as
  * quantized rows (--kv-type i8/i4, the same row format as a contiguous
- * RunState). A sequence owns a block table (block ids, position p in
+ * RunState), or of Qwen3's wide-head cache (F32 rows of attn_head_dim,
+ * 2026-11-17). A sequence owns a block table (block ids, position p in
  * table[p / block_size]); a RunState attached to the pool
  * (kv_pool_attach) reads and writes its KV through that table, so the
  * attention code addresses a row with kv_row() whichever layout the state
@@ -80,11 +81,20 @@ typedef struct {
     long long evictions;     /* cached blocks handed out again */
 } KvPool;
 
-/* Creates a pool of n_blocks blocks of block_size positions (a power of two)
- * for cfg's layers and KV heads, in kv_type storage (an i4 type the head
- * size cannot hold falls back to i8, as run_state_alloc does). Storage is
+/* What kv_pool_create builds: n_blocks blocks of block_size positions (a
+ * power of two), rows of head_dim floats (0: dim / n_heads; Qwen3's wide
+ * heads give theirs), in kv_type storage (an i4 type the head size cannot
+ * hold falls back to i8, as run_state_alloc does). */
+typedef struct {
+    int head_dim;
+    int n_blocks;
+    int block_size;
+    int kv_type;
+} KvPoolSpec;
+
+/* Creates a pool for cfg's layers and KV heads as spec says. Storage is
  * committed lazily: a block costs memory once it is used. */
-TernaryError kv_pool_create(KvPool *p, const Config *cfg, int n_blocks, int block_size, int kv_type);
+TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec);
 void kv_pool_free(KvPool *p);
 
 /* Takes a free block (reference count 1, its pages committed), or -1 when
