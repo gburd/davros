@@ -19,6 +19,7 @@
 #include "transformer/moe_router.h"
 #include "transformer/nemotron_h.h"
 #include "kv_cache/kv_strategy.h"
+#include "eval/perplexity.h"
 #include <math.h>
 #include "test_harness.h"
 
@@ -1155,6 +1156,18 @@ static void test_nemotron_h_layer_kinds(void) {
             TEST_ASSERT(memcmp(l1, c1, sizeof(l1)) == 0, "chunked prompt == token by token, bit for bit");
             TEST_ASSERT(transformer_forward_nemotron_rows(toks, 1, 2, &L.cfg, &L.w, &s, NULL, NULL) ==
                         TN_ERR_INVALID_ARGS, "a position that is not the next one is refused");
+            /* perplexity through the row path == the per-token NLLs */
+            const int ptoks[8] = { 1, 2, 3, 4, 5, 1, 2, 3 };
+            double nll = 0;
+            for (int j = 0; j < 7; j++) {
+                const float *lg = transformer_forward(ptoks[j], j, &L.cfg, &L.w, &s, &L.mc, NULL);
+                if (j >= 4) nll += ppl_token_nll(lg, V, ptoks[j + 1]);
+            }
+            PplOptions po = { 8, 0, -1 };
+            PplResult pr;
+            TEST_ASSERT(perplexity_eval(ptoks, 8, &po, &L.cfg, &L.w, &s, &L.mc, NULL, NULL, NULL, &pr) == TN_OK &&
+                        pr.n_scored == 3 && fabs(pr.mean_nll - nll / 3) < 1e-5,
+                        "perplexity in 4-row chunks == token by token");
             run_state_free(&s);
         }
     }

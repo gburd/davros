@@ -113,6 +113,10 @@ int transformer_forward_multi_supported(const TransformerWeights *w, const MoECo
 TernaryError transformer_forward_nemotron_rows(const int *tokens, int pos, int n_tokens,
                                                const Config *cfg, const TransformerWeights *w,
                                                RunState *s, ThreadPool *tp, float *logits_out);
+/* As above; all_rows != 0 writes every row's logits ([n_tokens][vocab]). */
+TernaryError transformer_forward_nemotron_rows_ex(const int *tokens, int pos, int n_tokens, int all_rows,
+                                                  const Config *cfg, const TransformerWeights *w,
+                                                  RunState *s, ThreadPool *tp, float *logits_out);
 
 /* One decoder layer in place on s->x (attention + FFN, or Mamba block). */
 void transformer_layer_forward(RunState *s, const TransformerWeights *w, const Config *cfg,

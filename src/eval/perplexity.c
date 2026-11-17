@@ -1,6 +1,9 @@
 #include "eval/perplexity.h"
 #include "sampling/logprob.h"
 #include "transformer/forward.h"
+#include "transformer/nemotron_h.h"
+#include "core/run_state.h"
+#include <stdlib.h>
 #include "kv_cache/sliding_window.h"
 #include "distributed/dist_plan.h"
 #include <math.h>
@@ -21,6 +24,32 @@ void ppl_finish(PplResult *r, double sum_nll, double sum_nll2, int n) {
     r->mean_nll = mean;
     r->ppl = exp(mean);
     r->ppl_err = n > 1 ? r->ppl * sqrt(var / (n - 1)) : 0.0;
+}
+
+/* One chunk through the Nemotron-H stack, max_rows rows per forward. Row
+ * j predicts chunk[j + 1]; rows j >= first are scored, as in the loop of
+ * perplexity_eval. */
+static TernaryError ppl_chunk_rows(const int *chunk, int n_ctx, int first, int bos, const Config *cfg,
+                                   const TransformerWeights *w, RunState *s, ThreadPool *tp,
+                                   float *rows, double *sum, double *sum2, int *n) {
+    const int R = s->nemo->max_rows;
+    int tok[256];
+    if (R > 256) return TN_ERR_INVALID_ARGS;
+    for (int j0 = 0; j0 < n_ctx - 1; j0 += R) {
+        const int m = n_ctx - 1 - j0 < R ? n_ctx - 1 - j0 : R;
+        for (int k = 0; k < m; k++) tok[k] = (j0 + k == 0 && bos >= 0) ? bos : chunk[j0 + k];
+        TernaryError e = transformer_forward_nemotron_rows_ex(tok, j0, m, 1, cfg, w, s, tp, rows);
+        if (e != TN_OK) return e;
+        for (int k = 0; k < m; k++) {
+            if (j0 + k < first) continue;
+            double nll = ppl_token_nll(rows + (size_t)k * cfg->vocab_size, cfg->vocab_size, chunk[j0 + k + 1]);
+            if (!isfinite(nll)) return TN_ERR_INVALID_ARGS;
+            *sum += nll;
+            *sum2 += nll * nll;
+            (*n)++;
+        }
+    }
+    return TN_OK;
 }
 
 static double now_s(void) {
@@ -45,9 +74,26 @@ TernaryError perplexity_eval(const int *tokens, int n_tokens, const PplOptions *
     double t0 = now_s(), sum = 0.0, sum2 = 0.0;
     int n = 0;
     int first = n_ctx / 2;
+    /* Nemotron-H: prompt rows in chunks through the hybrid stack, every
+     * row's logits kept (the same values as one row at a time). */
+    float *rows = NULL;
+    if (w->nemo && s->nemo) {
+        rows = (float *)malloc((size_t)s->nemo->max_rows * (size_t)cfg->vocab_size * sizeof(float));
+        if (!rows) return TN_ERR_OOM;
+    }
     for (int c = 0; c < n_chunks; c++) {
         const int *chunk = tokens + (size_t)c * (size_t)n_ctx;
         sw_init(&s->sw, s->max_seq_len, 0);   /* fresh window per chunk, from position 0 */
+        if (rows) {
+            TernaryError e = ppl_chunk_rows(chunk, n_ctx, first, opt->bos_token, cfg, w, s, tp, rows,
+                                            &sum, &sum2, &n);
+            if (e != TN_OK) { free(rows); return e; }
+            out->n_chunks = c + 1;
+            out->seconds = now_s() - t0;
+            ppl_finish(out, sum, sum2, n);
+            if (progress) progress(c, out, user);
+            continue;
+        }
         for (int j = 0; j < n_ctx - 1; j++) {
             int tok = (j == 0 && opt->bos_token >= 0) ? opt->bos_token : chunk[j];
             const float *logits = transformer_forward(tok, j, cfg, w, s, mc, tp);
@@ -67,5 +113,6 @@ TernaryError perplexity_eval(const int *tokens, int n_tokens, const PplOptions *
         ppl_finish(out, sum, sum2, n);
         if (progress) progress(c, out, user);
     }
+    free(rows);
     return TN_OK;
 }

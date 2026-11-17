@@ -491,9 +491,27 @@ void transformer_layer_forward(RunState *s, const TransformerWeights *w, const C
 /* Nemotron-H prompt rows (2026-11-17): positions pos..pos+n_tokens-1 of
  * the one sequence in s, every weight read once for the chunk; the last
  * row's logits into logits_out (vocab floats) when it is not NULL. */
+/* The output head over n rows of x ([n][dim]): output_norm in place, then
+ * the raw quantized classifier into logits ([n][vocab]). */
+static void nemotron_head_rows(float *x, int n, const Config *cfg, const TransformerWeights *w,
+                               ThreadPool *tp, float *logits) {
+  const int dim = cfg->dim;
+  for (int k = 0; k < n; k++)
+    tn_rmsnorm(x + (size_t)k * dim, x + (size_t)k * dim, w->rms_final_weight, dim, cfg->rms_norm_eps);
+  const int wt = w->wcls_raw_type == GGUF_TYPE_Q6_K ? WEIGHT_TYPE_Q6K
+               : w->wcls_raw_type == GGUF_TYPE_Q4_K ? WEIGHT_TYPE_Q4K : WEIGHT_TYPE_Q8_0;
+  tn_dense_matmul_dispatch_batch(logits, x, (const tn_i8 *)w->wcls_raw, wt, dim, cfg->vocab_size, n, tp);
+}
+
 TernaryError transformer_forward_nemotron_rows(const int *tokens, int pos, int n_tokens,
                                                const Config *cfg, const TransformerWeights *w,
                                                RunState *s, ThreadPool *tp, float *logits_out) {
+  return transformer_forward_nemotron_rows_ex(tokens, pos, n_tokens, 0, cfg, w, s, tp, logits_out);
+}
+
+TernaryError transformer_forward_nemotron_rows_ex(const int *tokens, int pos, int n_tokens, int all_rows,
+                                                  const Config *cfg, const TransformerWeights *w,
+                                                  RunState *s, ThreadPool *tp, float *logits_out) {
   if (!w->nemo || !s->nemo || !tokens || n_tokens <= 0 || n_tokens > s->nemo->max_rows)
     return TN_ERR_INVALID_ARGS;
   const int dim = cfg->dim;
@@ -504,10 +522,7 @@ TernaryError transformer_forward_nemotron_rows(const int *tokens, int pos, int n
   }
   TernaryError e = nemotron_h_forward_rows(x, pos, n_tokens, w->nemo, s->nemo, cfg, tp);
   if (e != TN_OK || !logits_out) return e;
-  float *last = x + (size_t)(n_tokens - 1) * dim;
-  tn_rmsnorm(last, last, w->rms_final_weight, dim, cfg->rms_norm_eps);
-  const int wt = w->wcls_raw_type == GGUF_TYPE_Q6_K ? WEIGHT_TYPE_Q6K
-               : w->wcls_raw_type == GGUF_TYPE_Q4_K ? WEIGHT_TYPE_Q4K : WEIGHT_TYPE_Q8_0;
-  tn_dense_matmul_dispatch(logits_out, last, (const tn_i8 *)w->wcls_raw, wt, dim, cfg->vocab_size, tp);
+  if (all_rows) nemotron_head_rows(x, n_tokens, cfg, w, tp, logits_out);
+  else          nemotron_head_rows(x + (size_t)(n_tokens - 1) * dim, 1, cfg, w, tp, logits_out);
   return TN_OK;
 }
