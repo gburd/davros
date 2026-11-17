@@ -321,6 +321,7 @@ set(KV_CACHE_SOURCES
     src/kv_cache/kv_strategy.c
     src/kv_cache/prefix_cache.c
     src/kv_cache/prompt_store.c
+    src/kv_cache/kv_pool.c
     src/kv_cache/kv_quant_ops.c
     src/math/kvq4_avx2.c
     src/math/kvq4_avx512.c

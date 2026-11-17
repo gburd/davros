@@ -142,6 +142,13 @@ typedef struct {
   /* Positions [0, kv_committed) of the generic KV cache are known resident
    * (run_state_kv_reserve); the buffers are committed lazily otherwise. */
   int    kv_committed;
+  /* Paged KV (kv_cache/kv_pool.h, 2026-11-17): when kv_table is set, the
+   * generic KV buffers above belong to a KvPool (not freed here) and
+   * position p's rows live in block kv_table[p >> kv_block_shift]; see
+   * kv_row(). NULL: the contiguous KV_CACHE_IDX layout. */
+  const int *kv_table;
+  int    kv_block_shift;
+  size_t kv_rows_per_block;
   /* MoE FFN scratch (moe_ffn.c), grown on first use rather than sized at
    * allocation: run_state_alloc() has no MoEConfig, and the decoded-expert
    * matrix (dim x expert_hidden_dim floats, 11.5 MB on DeepSeek-V2-Lite) is
@@ -152,6 +159,19 @@ typedef struct {
   RunStateBuf moe_gate, moe_up, moe_down;   /* [top_k][expert_hdim], [top_k][dim] */
   RunStateBuf moe_xb_q8k;    /* xb as Q8K blocks */
 } RunState;
+
+/* Row index of (layer, kv_head, physical position pos) in s's generic KV
+ * cache: F32 data at key_cache + row * head_dim, quantized data and scales
+ * as RunState.kv_row_bytes/kv_row_scales describe. Contiguous states use
+ * KV_SCALE_IDX; paged ones (kv_table) the block holding pos, whose rows are
+ * [layer][kv_head][position in block]. */
+static inline size_t kv_row(const RunState *s, int layer, int kv_head, int pos, int n_kv_heads) {
+  if (!s->kv_table) return KV_SCALE_IDX(layer, kv_head, pos, n_kv_heads, s->max_seq_len);
+  int sh = s->kv_block_shift;
+  return (size_t)s->kv_table[pos >> sh] * s->kv_rows_per_block +
+         ((((size_t)layer * (size_t)n_kv_heads + (size_t)kv_head) << sh) |
+          (size_t)(pos & ((1 << sh) - 1)));
+}
 
 /**
  * Allocate all RunState buffers using 64-byte aligned allocation.

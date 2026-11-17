@@ -22,6 +22,8 @@
 #include "speculative/spec_scratch.h"
 #include "transformer/forward.h"
 #include "core/lora.h"
+#include "kv_cache/kv_pool.h"
+#include "kv_cache/kv_quant_ops.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -325,6 +327,53 @@ static void test_forward_multi_matches_sequential(void) {
                 == TN_ERR_INVALID_ARGS, "position past the context refused");
     spec_batch_scratch_free(&sb);
     for (int i = 0; i < 3; i++) { run_state_free(&ref[i]); run_state_free(&mul[i]); }
+    free_dense_ternary_model(&w);
+}
+
+
+/* ROADMAP 3.3a (2026-11-17): attention through a block table gives the
+ * same bits as the contiguous cache, single-token and multi-row, with the
+ * tables' blocks out of order and interleaved between two sequences. */
+static void test_paged_matches_contiguous(void) {
+    tn_simd_init();
+    Config cfg;
+    TransformerWeights w;
+    build_dense_ternary_model(&cfg, &w);
+    KvPool pool;
+    TEST_ASSERT(kv_pool_create(&pool, &cfg, 8, 4, KV_TYPE_F32) == TN_OK, "pool of 8 blocks of 4");
+    static const int tab[2][4] = { { 6, 1, 3, 0 }, { 2, 7, 5, 4 } };
+    RunState ref[2], pg[2];
+    for (int i = 0; i < 2; i++) {
+        run_state_alloc(&ref[i], &cfg, cfg.seq_len); sw_init(&ref[i].sw, cfg.seq_len, 0);
+        run_state_alloc_ex(&pg[i], &cfg, cfg.seq_len, true); sw_init(&pg[i].sw, cfg.seq_len, 0);
+        kv_pool_attach(&pool, &pg[i], tab[i]);
+    }
+    int same = 1;
+    /* Single-token path: 6 positions each, crossing a block boundary. */
+    for (int p = 0; p < 6; p++)
+        for (int i = 0; i < 2; i++) {
+            int t = (p * 3 + i) % D_VOCAB;
+            float a[D_VOCAB], b[D_VOCAB];
+            memcpy(a, transformer_forward(t, p, &cfg, &w, &ref[i], NULL, NULL), sizeof(a));
+            memcpy(b, transformer_forward(t, p, &cfg, &w, &pg[i], NULL, NULL), sizeof(b));
+            if (memcmp(a, b, sizeof(a)) != 0) same = 0;
+        }
+    TEST_ASSERT(same, "single-token forward through a block table: same bits");
+    /* Row path: a 3-row chunk of sequence 0 and one row of sequence 1. */
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, 4) == TN_OK, "scratch for 4 rows");
+    int tokens[4] = { 5, 6, 1, 2 }, pos[4] = { 6, 7, 8, 6 };
+    RunState *sr[4] = { &ref[0], &ref[0], &ref[0], &ref[1] };
+    RunState *sp[4] = { &pg[0], &pg[0], &pg[0], &pg[1] };
+    float a[4][D_VOCAB], b[4][D_VOCAB];
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, sr, 4, &cfg, &w, &sb, NULL, NULL,
+                                          (float *)a) == TN_OK, "contiguous multi step");
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, sp, 4, &cfg, &w, &sb, NULL, NULL,
+                                          (float *)b) == TN_OK, "paged multi step");
+    TEST_ASSERT(memcmp(a, b, sizeof(a)) == 0, "multi-row forward through block tables: same bits");
+    spec_batch_scratch_free(&sb);
+    for (int i = 0; i < 2; i++) { run_state_free(&ref[i]); run_state_free(&pg[i]); }
+    kv_pool_free(&pool);
     free_dense_ternary_model(&w);
 }
 
@@ -737,6 +786,7 @@ int main(void) {
     RUN_TEST(test_dense_batch_matches_sequential);
     RUN_TEST(test_dense_batch_matches_sequential_with_lora);
     RUN_TEST(test_forward_multi_matches_sequential);
+    RUN_TEST(test_paged_matches_contiguous);
     RUN_TEST(test_mla_batch_matches_sequential);
     RUN_TEST(test_qwen3moe_batch_matches_sequential);
     RUN_TEST(test_qwen3moe_multi_matches_sequential);

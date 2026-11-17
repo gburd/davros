@@ -188,6 +188,12 @@ TernaryError run_state_alloc_ex(RunState *s, const Config *cfg, int max_seq_len,
 
 void run_state_free(RunState *s) {
   if (s->mamba) { mamba_state_free(s->mamba); s->mamba = NULL; }
+  if (s->kv_table) {
+    /* Paged: the KV buffers are the pool's (kv_pool_attach). */
+    s->key_cache = s->value_cache = NULL;
+    s->key_cache_q = s->value_cache_q = NULL;
+    s->key_scale = s->value_scale = NULL;
+  }
   if (s->kv_offload_base) {
     /* KV buffers point into the disk-backed mapping, not the aligned heap. */
     FileBacked fb = { s->kv_offload_base, s->kv_offload_bytes };
@@ -263,7 +269,7 @@ static int wide_kv_release(RunState *s, const Config *cfg) {
 }
 
 void run_state_kv_reserve(RunState *s, const Config *cfg, int n_pos) {
-  if (!s || !cfg || s->kv_offload_base) return;
+  if (!s || !cfg || s->kv_offload_base || s->kv_table) return;
   if (n_pos > s->max_seq_len) n_pos = s->max_seq_len;
   int from = s->kv_committed;
   if (n_pos <= from) return;
@@ -295,7 +301,7 @@ void run_state_kv_reserve(RunState *s, const Config *cfg, int n_pos) {
 }
 
 int run_state_kv_release(RunState *s, const Config *cfg) {
-  if (!s || !cfg || s->kv_offload_base || s->kv_committed <= 0) return 0;
+  if (!s || !cfg || s->kv_offload_base || s->kv_table || s->kv_committed <= 0) return 0;
   int n = s->kv_committed;
   size_t rows = (size_t)s->max_seq_len * (size_t)cfg->n_layers * (size_t)cfg->n_kv_heads;
   int ok;

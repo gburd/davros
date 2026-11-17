@@ -87,7 +87,7 @@ static void attn_one_head(const AttnHeadArgs *a, int h) {
   int valid_ctx = sw_valid_count(&s->sw, pos);
 
   /* Phase 27.3: single-pass tiled online-softmax kernel (opt-in; F32 KV only). */
-  if (a->use_tiled && s->kv_type == KV_TYPE_F32) {
+  if (a->use_tiled && s->kv_type == KV_TYPE_F32 && !s->kv_table) {
     size_t slab = KV_CACHE_IDX(layer, kv_h, 0, 0, n_kv_heads, max_seq, head_dim);
     attn_head_tiled(s->xb + h * head_dim, q_head, &s->key_cache[slab],
                     &s->value_cache[slab], head_dim, &s->sw, pos, valid_ctx,
@@ -107,17 +107,14 @@ static void attn_one_head(const AttnHeadArgs *a, int h) {
     int hist_logical = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
     int mapped_t = sw_map_position(&s->sw, hist_logical);
 
-    size_t k_offset =
-        KV_CACHE_IDX(layer, kv_h, mapped_t, 0, n_kv_heads, max_seq, head_dim);
+    size_t r = kv_row(s, layer, kv_h, mapped_t, n_kv_heads);
     float score;
     if (s->kv_type != KV_TYPE_F32) {
       /* Plan 8.5: quantized row · F32 query, scales folded in. */
-      size_t r = KV_SCALE_IDX(layer, kv_h, mapped_t, n_kv_heads, max_seq);
       score = kvq_dot_row((KVCacheType)s->kv_type, q_head, kvq_k(s, r), kvq_ks(s, r), head_dim);
-      (void)k_offset;
     } else {
       /* Dot product — use SIMD-dispatched vec_dot for speed */
-      score = tn_vec_dot(q_head, &s->key_cache[k_offset], head_dim);
+      score = tn_vec_dot(q_head, &s->key_cache[r * head_dim], head_dim);
     }
     att_scores[t] = score * inv_sqrt_head_dim;
   }
@@ -137,16 +134,12 @@ static void attn_one_head(const AttnHeadArgs *a, int h) {
     int v_hist = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
     int v_mapped = sw_map_position(&s->sw, v_hist);
 
-    size_t v_offset =
-        KV_CACHE_IDX(layer, kv_h, v_mapped, 0, n_kv_heads, max_seq, head_dim);
+    size_t r = kv_row(s, layer, kv_h, v_mapped, n_kv_heads);
     float a_t = att_scores[t];
-    if (s->kv_type != KV_TYPE_F32) {
-      size_t r = KV_SCALE_IDX(layer, kv_h, v_mapped, n_kv_heads, max_seq);
+    if (s->kv_type != KV_TYPE_F32)
       kvq_axpy_row((KVCacheType)s->kv_type, out_head, a_t, kvq_v(s, r), kvq_vs(s, r), head_dim);
-      (void)v_offset;
-    } else {
-      tn_vec_saxpy(out_head, a_t, &s->value_cache[v_offset], head_dim);
-    }
+    else
+      tn_vec_saxpy(out_head, a_t, &s->value_cache[r * head_dim], head_dim);
   }
 }
 
@@ -318,16 +311,13 @@ void attention_forward(RunState *s, const TransformerWeights *w,
    * NT stores prevent KV writes from evicting weight data from L3 cache. */
   t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
   for (int kv_h = 0; kv_h < n_kv_heads; kv_h++) {
-    size_t cache_offset =
-        KV_CACHE_IDX(layer, kv_h, mapped_pos, 0, n_kv_heads, max_seq, head_dim);
+    size_t row = kv_row(s, layer, kv_h, mapped_pos, n_kv_heads);
     if (s->kv_type != KV_TYPE_F32) {
-      size_t row = KV_SCALE_IDX(layer, kv_h, mapped_pos, n_kv_heads, max_seq);
       kvq_store((KVCacheType)s->kv_type, kvq_k(s, row), kvq_ks(s, row), &k_buf[kv_h * head_dim], head_dim);
       kvq_store((KVCacheType)s->kv_type, kvq_v(s, row), kvq_vs(s, row), &v_buf[kv_h * head_dim], head_dim);
-      (void)cache_offset;
     } else {
-      kv_nt_store(&s->key_cache[cache_offset],   &k_buf[kv_h * head_dim], head_dim);
-      kv_nt_store(&s->value_cache[cache_offset], &v_buf[kv_h * head_dim], head_dim);
+      kv_nt_store(&s->key_cache[row * head_dim],   &k_buf[kv_h * head_dim], head_dim);
+      kv_nt_store(&s->value_cache[row * head_dim], &v_buf[kv_h * head_dim], head_dim);
     }
   }
 
@@ -446,11 +436,10 @@ static void rows_one_head(const RowsHeadArgs *a, int h) {
     for (int t = 0; t < valid_ctx; t++) {
       int hist_logical = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
       int mapped_t = sw_map_position(&s->sw, hist_logical);
-      size_t k_offset = KV_CACHE_IDX(layer, kv_h, mapped_t, 0, n_kv_heads, max_seq, head_dim);
-      size_t kr = KV_SCALE_IDX(layer, kv_h, mapped_t, n_kv_heads, max_seq);
+      size_t kr = kv_row(s, layer, kv_h, mapped_t, n_kv_heads);
       float score = (s->kv_type != KV_TYPE_F32)
           ? kvq_dot_row((KVCacheType)s->kv_type, q_head, kvq_k(s, kr), kvq_ks(s, kr), head_dim)
-          : tn_vec_dot(q_head, &s->key_cache[k_offset], head_dim);
+          : tn_vec_dot(q_head, &s->key_cache[kr * head_dim], head_dim);
       att_scores[t] = score * a->inv_sqrt_head_dim;
     }
     tn_softmax(att_scores, valid_ctx);
@@ -459,13 +448,12 @@ static void rows_one_head(const RowsHeadArgs *a, int h) {
     for (int t = 0; t < valid_ctx; t++) {
       int hist_logical = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
       int mapped_t = sw_map_position(&s->sw, hist_logical);
-      size_t v_offset = KV_CACHE_IDX(layer, kv_h, mapped_t, 0, n_kv_heads, max_seq, head_dim);
+      size_t vr = kv_row(s, layer, kv_h, mapped_t, n_kv_heads);
       float w_t = att_scores[t];
-      if (s->kv_type != KV_TYPE_F32) {
-        size_t vr = KV_SCALE_IDX(layer, kv_h, mapped_t, n_kv_heads, max_seq);
+      if (s->kv_type != KV_TYPE_F32)
         kvq_axpy_row((KVCacheType)s->kv_type, out_head, w_t, kvq_v(s, vr), kvq_vs(s, vr), head_dim);
-      } else
-        tn_vec_saxpy(out_head, w_t, &s->value_cache[v_offset], head_dim);
+      else
+        tn_vec_saxpy(out_head, w_t, &s->value_cache[vr * head_dim], head_dim);
     }
   }
 }
@@ -599,22 +587,18 @@ static TernaryError attention_forward_rows(RunState *const *states, const int *p
   t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
   for (int k = 0; k < n_tokens; k++) {
     RunState *s = states[k];
-    int max_seq = s->max_seq_len;
     int tok_pos = pos_arr[k];
     float *kbuf_k = k_buf_all + (size_t)k * kv_dim;
     float *v_k = v_buf_all + (size_t)k * kv_dim;
     int mapped_pos = sw_map_position(&s->sw, tok_pos);
     for (int kv_h = 0; kv_h < n_kv_heads; kv_h++) {
-      size_t cache_offset =
-          KV_CACHE_IDX(layer, kv_h, mapped_pos, 0, n_kv_heads, max_seq, head_dim);
+      size_t row = kv_row(s, layer, kv_h, mapped_pos, n_kv_heads);
       if (s->kv_type != KV_TYPE_F32) {
-        size_t row = KV_SCALE_IDX(layer, kv_h, mapped_pos, n_kv_heads, max_seq);
         kvq_store((KVCacheType)s->kv_type, kvq_k(s, row), kvq_ks(s, row), &kbuf_k[kv_h * head_dim], head_dim);
         kvq_store((KVCacheType)s->kv_type, kvq_v(s, row), kvq_vs(s, row), &v_k[kv_h * head_dim], head_dim);
-        (void)cache_offset;
       } else {
-        kv_nt_store(&s->key_cache[cache_offset],   &kbuf_k[kv_h * head_dim], head_dim);
-        kv_nt_store(&s->value_cache[cache_offset], &v_k[kv_h * head_dim], head_dim);
+        kv_nt_store(&s->key_cache[row * head_dim],   &kbuf_k[kv_h * head_dim], head_dim);
+        kv_nt_store(&s->value_cache[row * head_dim], &v_k[kv_h * head_dim], head_dim);
       }
     }
     sw_advance(&s->sw); /* kept for parity with the single-token path; see
