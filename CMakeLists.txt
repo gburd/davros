@@ -301,6 +301,7 @@ set(TRANSFORMER_SOURCES
     src/transformer/mamba.c
     src/transformer/mamba2.c
     src/transformer/latent_moe.c
+    src/transformer/nemotron_h.c
 )
 
 set(SAMPLING_SOURCES

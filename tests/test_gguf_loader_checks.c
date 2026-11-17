@@ -17,6 +17,8 @@
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
 #include "transformer/moe_router.h"
+#include "transformer/nemotron_h.h"
+#include "kv_cache/kv_strategy.h"
 #include <math.h>
 #include "test_harness.h"
 
@@ -32,7 +34,7 @@ static int D = 8;   /* 32 for the Q8_0 test (32-element blocks) */
 #define FF  16
 #define V   6
 
-#define MAX_BUFS 64
+#define MAX_BUFS 96
 static void *g_bufs[MAX_BUFS];
 static int   g_nbufs;
 
@@ -1020,6 +1022,157 @@ static void test_q8_0_projections_zero_copy(void) {
     D = 8;
 }
 
+/* ── nemotron_h_moe (2026-11-17) ──────────────────────────────────────── */
+
+/* An int32 array metadata entry; data in g_bufs. */
+static void meta_arch_i32_array(GGUFHeader *h, const char *suffix, const int32_t *v, int n) {
+    int32_t *buf = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    memcpy(buf, v, (size_t)n * sizeof(int32_t));
+    g_bufs[g_nbufs++] = buf;
+    GGUFMeta *m = &h->meta[h->n_meta++];
+    memset(m, 0, sizeof(*m));
+    snprintf(m->key, sizeof(m->key), "%s.%s", h->arch, suffix);
+    m->val_type = GGUF_VAL_ARRAY;
+    m->val.array.elem_type = GGUF_VAL_INT32;
+    m->val.array.count = (uint64_t)n;
+    m->val.array.data = buf;
+}
+
+static void tensor_f32_3d(GGUFHeader *h, const char *name, uint64_t a, uint64_t b, uint64_t c) {
+    tensor_f32(h, name, a, b * c);
+    GGUFTensor *t = find_mut(h, name);
+    t->n_dims = 3;
+    t->dims[1] = b;
+    t->dims[2] = c;
+}
+
+/* Three layers: attention, Mamba-2, latent MoE (attention first, so a wrong
+ * attention row reaches the recurrent state) (dim 256, so the IQ2-free
+ * Q8_0 experts and latent projections have whole blocks). Every weight F32
+ * except the experts and the latent projections and the head (Q8_0). */
+#define NH_D 256
+static GGUFHeader *build_nemotron(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "nemotron_h_moe");
+    static const int32_t kv[3] = { 2, 0, 0 }, ff[3] = { 0, 0, 256 }, used[3] = { 0, 0, 2 };
+    meta_arch_u32(h, "embedding_length", NH_D);
+    meta_arch_u32(h, "block_count", 3);
+    meta_arch_u32(h, "attention.head_count", 4);
+    meta_arch_i32_array(h, "attention.head_count_kv", kv, 3);
+    meta_arch_i32_array(h, "feed_forward_length", ff, 3);
+    meta_arch_i32_array(h, "expert_feed_forward_length", ff, 3);
+    meta_arch_i32_array(h, "expert_used_count", used, 3);
+    meta_arch_u32(h, "attention.key_length", 64);
+    meta_arch_u32(h, "ssm.conv_kernel", 4);
+    meta_arch_u32(h, "ssm.inner_size", 512);
+    meta_arch_u32(h, "ssm.state_size", 16);
+    meta_arch_u32(h, "ssm.time_step_rank", 8);
+    meta_arch_u32(h, "ssm.group_count", 2);
+    meta_arch_u32(h, "expert_gating_func", 2);
+    meta_arch_u32(h, "moe_latent_size", 256);
+    meta_arch_u32(h, "vocab_size", V);
+    tensor_f32(h, "token_embd.weight", NH_D, V);
+    tensor_f32(h, "output.weight", NH_D, V);
+    tensor_f32(h, "output_norm.weight", NH_D, 0);
+    const int conv_dim = 512 + 2 * 2 * 16, d_in = 2 * 512 + 2 * 2 * 16 + 8;
+    for (int l = 0; l < 3; l++) {
+        char n[96];
+        snprintf(n, sizeof(n), "blk.%d.attn_norm.weight", l); tensor_f32(h, n, NH_D, 0);
+    }
+    tensor_f32(h, "blk.1.ssm_in.weight", NH_D, d_in);
+    tensor_f32(h, "blk.1.ssm_out.weight", 512, NH_D);
+    tensor_f32(h, "blk.1.ssm_conv1d.weight", 4, conv_dim);
+    tensor_f32(h, "blk.1.ssm_conv1d.bias", conv_dim, 0);
+    tensor_f32(h, "blk.1.ssm_dt.bias", 8, 0);
+    tensor_f32(h, "blk.1.ssm_a", 1, 8);
+    tensor_f32(h, "blk.1.ssm_d", 1, 8);
+    tensor_f32(h, "blk.1.ssm_norm.weight", 256, 2);
+    tensor_f32(h, "blk.2.ffn_gate_inp.weight", NH_D, 4);
+    tensor_f32(h, "blk.2.exp_probs_b.bias", 4, 0);
+    tensor_f32(h, "blk.2.ffn_latent_down.weight", NH_D, 256);
+    tensor_f32(h, "blk.2.ffn_latent_up.weight", 256, NH_D);
+    tensor_f32_3d(h, "blk.2.ffn_up_exps.weight", 256, 256, 4);
+    tensor_f32_3d(h, "blk.2.ffn_down_exps.weight", 256, 256, 4);
+    tensor_f32(h, "blk.0.attn_q.weight", NH_D, 256);
+    tensor_f32(h, "blk.0.attn_k.weight", NH_D, 128);
+    tensor_f32(h, "blk.0.attn_v.weight", NH_D, 128);
+    tensor_f32(h, "blk.0.attn_output.weight", 256, NH_D);
+    static const char *const q8[] = { "output.weight", "token_embd.weight", "blk.2.ffn_latent_down.weight",
+                                      "blk.2.ffn_latent_up.weight" };
+    for (int i = 0; i < 4; i++) to_q8_0(h, q8[i]);
+    /* stacked experts: Q8_0 of the [256, 256 * 4] view */
+    static const char *const ex[] = { "blk.2.ffn_up_exps.weight", "blk.2.ffn_down_exps.weight" };
+    for (int i = 0; i < 2; i++) {
+        GGUFTensor *t = find_mut(h, ex[i]);
+        t->n_dims = 2; t->dims[1] = 256 * 4;
+        to_q8_0(h, ex[i]);
+        t->n_dims = 3; t->dims[1] = 256; t->dims[2] = 4;
+    }
+    return h;
+}
+
+static void test_nemotron_h_layer_kinds(void) {
+    int saved = D;
+    D = NH_D;
+    GGUFHeader *h = build_nemotron();
+    Loaded L;
+    TernaryError e = load(h, &L);
+    TEST_ASSERT(e == TN_OK, "nemotron_h_moe fixture loads");
+    if (e == TN_OK) {
+        const NemotronHWeights *nw = L.w.nemo;
+        TEST_ASSERT(L.mc.is_nemotron_h && moe_is_recurrent(&L.mc), "recurrent hybrid model");
+        TEST_ASSERT(nw && nw->layers[0].kind == NEMO_ATTN && nw->layers[1].kind == NEMO_MAMBA &&
+                    nw->layers[2].kind == NEMO_MOE, "kinds from head_count_kv[l] / feed_forward_length[l]");
+        TEST_ASSERT(nw && nw->n_attn == 1 && nw->n_ssm == 1 && nw->head_dim == 64 && nw->n_kv_heads == 2,
+                    "one attention layer (2 KV heads of 64), one Mamba layer");
+        TEST_ASSERT(nw && nw->layers[2].moe.n_expert == 4 && nw->layers[2].moe.top_k == 2 &&
+                    nw->layers[2].moe.sel_bias && nw->layers[2].moe.ropts.gating_func == MOE_GATING_SIGMOID,
+                    "MoE layer: experts from the router shape, top-k, bias, sigmoid");
+        TEST_ASSERT(L.w.embd_raw && L.w.wcls_raw_type == GGUF_TYPE_Q8_0, "Q8_0 embedding and head in place");
+        TEST_ASSERT(L.mc.n_attn_layers == 1 && kv_strategy_bytes_per_token(&L.cfg, &L.mc) == 1 * 2 * 64 * 4 * 2,
+                    "KV budget counts the attention layer only");
+        TEST_ASSERT(!transformer_forward_multi_supported(&L.w, &L.mc), "no batched multi-sequence path");
+        RunState s;
+        L.cfg.seq_len = 8;
+        if (run_state_alloc_ex(&s, &L.cfg, 8, 1) == TN_OK &&
+            nemotron_h_state_alloc(&s.nemo, L.w.nemo, &L.cfg, 8, 4) == TN_OK) {
+            const float *a = transformer_forward(1, 0, &L.cfg, &L.w, &s, &L.mc, NULL);
+            int finite = 1;
+            for (int v = 0; v < V; v++) finite &= isfinite(a[v]);
+            TEST_ASSERT(finite, "one forward step gives finite logits");
+            float l0[V], l1[V], c0[V], c1[V];
+            memcpy(l0, transformer_forward(2, 1, &L.cfg, &L.w, &s, &L.mc, NULL), sizeof(l0));
+            memcpy(l1, transformer_forward(3, 2, &L.cfg, &L.w, &s, &L.mc, NULL), sizeof(l1));
+            /* the same three tokens as a 2-row chunk (its last row's logits) then one row */
+            const int toks[2] = { 1, 2 };
+            TEST_ASSERT(transformer_forward_nemotron_rows(toks, 0, 2, &L.cfg, &L.w, &s, NULL, c0) == TN_OK,
+                        "prompt chunk runs");
+            memcpy(c1, transformer_forward(3, 2, &L.cfg, &L.w, &s, &L.mc, NULL), sizeof(c1));
+            int close = 1;
+            for (int v = 0; v < V; v++) close &= fabsf(c0[v] - l0[v]) <= 1e-4f * (1.0f + fabsf(l0[v]));
+            TEST_ASSERT(close, "chunk's last-row logits == token by token");
+            TEST_ASSERT(memcmp(l1, c1, sizeof(l1)) == 0, "chunked prompt == token by token, bit for bit");
+            TEST_ASSERT(transformer_forward_nemotron_rows(toks, 1, 2, &L.cfg, &L.w, &s, NULL, NULL) ==
+                        TN_ERR_INVALID_ARGS, "a position that is not the next one is refused");
+            run_state_free(&s);
+        }
+    }
+    unload(&L, h);
+
+    /* a router of another type is refused, with no leak (ASan) */
+    h = build_nemotron();
+    find_mut(h, "blk.2.ffn_gate_inp.weight")->type = GGUF_TYPE_F16;
+    TEST_ASSERT(load(h, &L) == TN_ERR_INVALID_WEIGHTS, "an F16 router is refused");
+    unload(&L, h);
+    /* MoE without the latent projections is refused */
+    h = build_nemotron();
+    snprintf(find_mut(h, "blk.2.ffn_latent_down.weight")->name, GGUF_MAX_KEY_LEN, "blk.2.unused");
+    TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "non-latent Nemotron-H MoE is refused");
+    unload(&L, h);
+    D = saved;
+}
+
 int main(void) {
     tn_simd_init();
     RUN_TEST(test_llama_fixture_loads);
@@ -1051,5 +1204,6 @@ int main(void) {
     RUN_TEST(test_qwen3moe_head_limits);
     RUN_TEST(test_qwen35_shape_limits);
     RUN_TEST(test_q8_0_projections_zero_copy);
+    RUN_TEST(test_nemotron_h_layer_kinds);
     TEST_SUMMARY();
 }

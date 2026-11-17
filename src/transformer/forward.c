@@ -5,6 +5,7 @@
 #include "transformer/forward.h"
 #include "kv_cache/sliding_window.h"
 #include "transformer/mamba.h"
+#include "transformer/nemotron_h.h"
 #include "distributed/dist_plan.h"
 #include "core/moe_config.h"
 #include "core/debug.h"
@@ -67,7 +68,9 @@ float *transformer_forward(int token, int pos, const Config *cfg,
           return s->logits;
       }
       int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-      if (w->q35_is_q2_0_model) {
+      if (w->embd_raw) {
+        embed_token_raw(s->x, token, w->embd_raw, w->embd_raw_type, dim);
+      } else if (w->q35_is_q2_0_model) {
         embed_token_q2_0(s->x, token, w->q35_token_embd_raw, dim);
       } else {
         embed_token(s->x, token, w->embd_f32, w->token_embedding_table, dim);
@@ -83,7 +86,14 @@ float *transformer_forward(int token, int pos, const Config *cfg,
 
     /* Step 2: Run through all transformer layers */
     DistPlan *dist = dist_plan_active();
-    for (int l = 0; l < cfg->n_layers; l++) {
+    if (w->nemo) {
+      /* Nemotron-H: the hybrid stack keeps its own per-sequence state. A
+       * position that is not the next one leaves the previous logits, as a
+       * failed remote range does; callers feed positions in order. */
+      if (!s->nemo || nemotron_h_forward_rows(s->x, pos, 1, w->nemo, s->nemo, cfg, tp) != TN_OK)
+        return s->logits;
+    }
+    for (int l = 0; !w->nemo && l < cfg->n_layers; l++) {
       /* Phase 28: a contiguous range assigned to a remote worker runs there. */
       RemoteNode *rn = dist ? dist_plan_node_starting_at(dist, l) : NULL;
       if (rn) {
@@ -392,7 +402,7 @@ TernaryError transformer_forward_batch(const int *tokens, int pos, int n_tokens,
  * and the classifier are batched across rows; attention runs per row against
  * states[k]'s own KV. */
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc) {
-  if (!w || dist_plan_active() || w->q35_is_q2_0_model) return 0;
+  if (!w || dist_plan_active() || w->q35_is_q2_0_model || w->nemo) return 0;
   if (mc && (moe_is_recurrent(mc) || mc->has_mla || mc->has_linear_attn || mc->is_ssm))
     return 0;
   return 1;
@@ -476,4 +486,28 @@ void transformer_layer_forward(RunState *s, const TransformerWeights *w, const C
   }
   attention_forward(s, w, cfg, mc, layer, pos, tp);
   ffn_forward(s, w, cfg, mc, layer, tp);
+}
+
+/* Nemotron-H prompt rows (2026-11-17): positions pos..pos+n_tokens-1 of
+ * the one sequence in s, every weight read once for the chunk; the last
+ * row's logits into logits_out (vocab floats) when it is not NULL. */
+TernaryError transformer_forward_nemotron_rows(const int *tokens, int pos, int n_tokens,
+                                               const Config *cfg, const TransformerWeights *w,
+                                               RunState *s, ThreadPool *tp, float *logits_out) {
+  if (!w->nemo || !s->nemo || !tokens || n_tokens <= 0 || n_tokens > s->nemo->max_rows)
+    return TN_ERR_INVALID_ARGS;
+  const int dim = cfg->dim;
+  float *x = s->nemo->x;
+  for (int k = 0; k < n_tokens; k++) {
+    if (tokens[k] < 0 || tokens[k] >= cfg->vocab_size) return TN_ERR_INVALID_ARGS;
+    embed_token_raw(x + (size_t)k * dim, tokens[k], w->embd_raw, w->embd_raw_type, dim);
+  }
+  TernaryError e = nemotron_h_forward_rows(x, pos, n_tokens, w->nemo, s->nemo, cfg, tp);
+  if (e != TN_OK || !logits_out) return e;
+  float *last = x + (size_t)(n_tokens - 1) * dim;
+  tn_rmsnorm(last, last, w->rms_final_weight, dim, cfg->rms_norm_eps);
+  const int wt = w->wcls_raw_type == GGUF_TYPE_Q6_K ? WEIGHT_TYPE_Q6K
+               : w->wcls_raw_type == GGUF_TYPE_Q4_K ? WEIGHT_TYPE_Q4K : WEIGHT_TYPE_Q8_0;
+  tn_dense_matmul_dispatch(logits_out, last, (const tn_i8 *)w->wcls_raw, wt, dim, cfg->vocab_size, tp);
+  return TN_OK;
 }

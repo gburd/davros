@@ -382,6 +382,20 @@ int main(int argc, char **argv) {
         mf = lm.mf;
         gguf_hdr = lm.gguf_hdr;
         gguf_store = lm.gguf_store;
+        /* The Nemotron-H stack runs as one unit on the CPU (no per-layer
+         * entry point, no device module for Mamba-2 or the latent MoE). */
+        const char *nemo_no = !mc.is_nemotron_h ? NULL
+                            : args.remote_layers ? "--remote-layers"
+                            : args.rpc_worker_port > 0 ? "--rpc-worker"
+                            : args.draft_model_path ? "--draft-model"
+                            : (args.device && strcmp(args.device, "cpu") != 0) ? "--device" : NULL;
+        if (nemo_no) {
+            fprintf(stderr, "Error: %s is not supported for nemotron_h_moe models yet; they run "
+                            "on the CPU, one request at a time\n", nemo_no);
+            loaded_model_free(&lm);
+            threadpool_destroy(tp);
+            return 1;
+        }
     } else {
         printf("Model format: native ternary\n");
 

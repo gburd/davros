@@ -90,6 +90,14 @@ void moe_config_print(const MoEConfig *mc) {
                mc->ssm_conv_kernel, mc->ssm_group_count, mc->ssm_inner_size,
                mc->ssm_state_size, mc->ssm_time_step_rank);
     }
+    if (mc->is_nemotron_h) {
+        printf("[Nemotron-H] hybrid Mamba-2 / attention / latent MoE: d_inner=%d d_state=%d "
+               "groups=%d heads=%d d_conv=%d, router gating=%d norm=%d scale=%g\n",
+               mc->ssm_inner_size, mc->ssm_state_size, mc->ssm_group_count,
+               mc->ssm_time_step_rank, mc->ssm_conv_kernel, mc->expert_gating_func,
+               mc->expert_weights_norm, mc->expert_weights_scale);
+        return;
+    }
     if (mc->is_ssm) {
         printf("[Mamba] state-space model: d_inner=%d d_state=%d d_conv=%d dt_rank=%d\n",
                mc->ssm_inner_size, mc->ssm_state_size, mc->ssm_conv_kernel,

@@ -30,7 +30,8 @@ typedef enum {
     PRETOK_FALCON,         /* "falcon" */
     PRETOK_DEEPSEEK_LLM,   /* "deepseek-llm" */
     PRETOK_DEEPSEEK_CODER, /* "deepseek-coder" */
-    PRETOK_NEWLINES        /* "gemma4", "sarvam-moe": [^\n]+|[\n]+ only */
+    PRETOK_NEWLINES,       /* "gemma4", "sarvam-moe": [^\n]+|[\n]+ only */
+    PRETOK_TEKKEN          /* "tekken", "pixtral": case-aware letter runs, single digits */
 } PretokType;
 
 /* Per-name options llama.cpp sets alongside the pre-tokenizer type. */

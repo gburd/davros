@@ -1,6 +1,7 @@
 #include "core/gguf_loader.h"
 #include "core/f16.h"
 #include "transformer/mamba.h"
+#include "transformer/nemotron_h.h"
 #include "core/gguf_quant.h"
 #include "core/moe_config.h"
 #include "core/platform.h"
@@ -268,7 +269,8 @@ static float *norm_to_f32(const GGUFHeader *hdr, const char *name,
  * Qwen2 biases and Qwen3 QK-norm, the BitNet ReLU² branch, and the README
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
-    "llama", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "bitnet*", NULL
+    "llama", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "nemotron_h_moe",
+    "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -322,13 +324,13 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
      * (generic_moe_config); llama.cpp defines no MoE for the other generic
      * archs. */
     if (strcmp(arch, "deepseek2") != 0 && strcmp(arch, "qwen3moe") != 0 &&
-        strcmp(arch, "llama") != 0) {
+        strcmp(arch, "llama") != 0 && strcmp(arch, "nemotron_h_moe") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
             gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
-                                     "(Mixtral), deepseek2 and qwen3moe");
+                                     "(Mixtral), deepseek2, qwen3moe and nemotron_h_moe");
     }
     /* DeepSeek: only the legacy layout (one attn_q, unsplit attn_kv_b) is
      * implemented (report §1.4). */
@@ -343,6 +345,40 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
                                      "full / V3) are not supported; DeepSeek-V2-Lite is");
     }
     return TN_OK;
+}
+
+/* Largest element of an integer metadata array (or the scalar value), 0
+ * when absent: Nemotron-H stores some shape keys once per layer. */
+static int meta_array_max(const GGUFHeader *hdr, const char *key) {
+    GGUFValType et;
+    const void *d = gguf_meta_array_data(hdr, key, &et);
+    uint64_t n = gguf_meta_array_count(hdr, key);
+    if (!d) return (int)gguf_meta_u32(hdr, key, 0);
+    int mx = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        int32_t v = 0;
+        if (et == GGUF_VAL_INT32 || et == GGUF_VAL_UINT32) memcpy(&v, (const char *)d + 4 * i, 4);
+        else return 0;
+        if (v > mx) mx = v;
+    }
+    return mx;
+}
+
+/* Element l of an integer metadata array, or the scalar value for every l;
+ * -1 when the key is absent, not integer, or too short. */
+static int meta_array_at(const GGUFHeader *hdr, const char *key, int l) {
+    GGUFValType et;
+    const void *d = gguf_meta_array_data(hdr, key, &et);
+    if (!d) {
+        const GGUFMeta *m = gguf_meta_find(hdr, key);
+        return m ? (int)gguf_meta_u32(hdr, key, (uint32_t)-1) : -1;
+    }
+    if ((et != GGUF_VAL_INT32 && et != GGUF_VAL_UINT32) || l < 0 ||
+        (uint64_t)l >= gguf_meta_array_count(hdr, key))
+        return -1;
+    int32_t v;
+    memcpy(&v, (const char *)d + 4 * (size_t)l, 4);
+    return v;
 }
 
 /* ── config_from_gguf() ───────────────────────────────────────────────────── */
@@ -372,6 +408,20 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     cfg->n_heads   = (int)gguf_meta_u32(hdr, head_key, 0);
     cfg->hidden_dim= (int)gguf_meta_u32(hdr, ffn_key,  0);
 
+    /* Nemotron-H: head_count_kv and feed_forward_length are per-layer arrays
+     * (0 marks a layer without attention / without an FFN); the generic
+     * RunState gets the widest of them. The hybrid stack keeps its own
+     * per-layer view (transformer/nemotron_h.h). */
+    if (strcmp(arch, "nemotron_h_moe") == 0) {
+        cfg->hidden_dim = meta_array_max(hdr, ffn_key);
+        cfg->n_kv_heads = meta_array_max(hdr, kv_head_key);
+        if (cfg->hidden_dim <= 0) {
+            char ik[128];
+            snprintf(ik, sizeof(ik), "%s.ssm.inner_size", arch);
+            cfg->hidden_dim = (int)gguf_meta_u32(hdr, ik, 0);
+        }
+    }
+
     /* Phase 22-SSM: Mamba has no attention heads or FFN (head_count = 0,
      * feed_forward_length = 0 in the file). Give the generic RunState a single
      * notional head (sized buffers stay valid; the KV cache is skipped for SSMs)
@@ -392,7 +442,8 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         return TN_ERR_INVALID_CONFIG;
     }
 
-    cfg->n_kv_heads = (int)gguf_meta_u32(hdr, kv_head_key, (uint32_t)cfg->n_heads);
+    if (strcmp(arch, "nemotron_h_moe") != 0)
+        cfg->n_kv_heads = (int)gguf_meta_u32(hdr, kv_head_key, (uint32_t)cfg->n_heads);
     if (strcmp(arch, "mamba") == 0 && cfg->n_kv_heads <= 0) cfg->n_kv_heads = cfg->n_heads;
     /* 2026-11-10: attention divides n_heads by n_kv_heads and maps head h to
      * KV head h / (n_heads / n_kv_heads); 0 raised SIGFPE and a count that
@@ -711,6 +762,29 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
             return TN_ERR_INVALID_CONFIG;
         }
         mc->is_ssm = 1;
+        return TN_OK;
+    }
+
+    if (strcmp(hdr->arch, "nemotron_h_moe") == 0) {
+        /* Nemotron-H (2026-11-17): Mamba-2 + attention + latent MoE, the
+         * layer kinds from the per-layer arrays (weights_from_gguf_nemotron_h).
+         * Key names per llama.cpp's nemotron-h.cpp load_arch_hparams. */
+        char k[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+        mc->ssm_conv_kernel    = (int)gguf_meta_u32(hdr, MK("ssm.conv_kernel"), 0);
+        mc->ssm_inner_size     = (int)gguf_meta_u32(hdr, MK("ssm.inner_size"), 0);
+        mc->ssm_state_size     = (int)gguf_meta_u32(hdr, MK("ssm.state_size"), 0);
+        mc->ssm_time_step_rank = (int)gguf_meta_u32(hdr, MK("ssm.time_step_rank"), 0);
+        mc->ssm_group_count    = (int)gguf_meta_u32(hdr, MK("ssm.group_count"), 0);
+        mc->attn_head_dim      = (int)gguf_meta_u32(hdr, MK("attention.key_length"), 0);
+#undef MK
+#define MK2(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+        moe_config_read_gating(mc, hdr, MOE_GATING_SIGMOID, 0);
+        const int nl = (int)gguf_meta_u32(hdr, MK2("block_count"), 0);
+        for (int l = 0; l < nl; l++)
+            mc->n_attn_layers += meta_array_at(hdr, MK2("attention.head_count_kv"), l) > 0;
+        mc->is_nemotron_h = 1;
+#undef MK2
         return TN_OK;
     }
 
@@ -1674,6 +1748,271 @@ static TernaryError weights_from_gguf_mamba(TransformerWeights *w, const Config 
     return TN_OK;
 }
 
+
+/* ── weights_from_gguf_nemotron_h() — Nemotron-H hybrid (2026-11-17) ──────
+ * Layer kinds as llama.cpp's nemotron-h.cpp: head_count_kv[l] > 0 is an
+ * attention layer, feed_forward_length[l] > 0 a latent-MoE layer, and the
+ * rest Mamba-2. Every tensor stays in the mmap: NVFP4 (Mamba projections,
+ * with their F32 ".scale"), IQ2_XXS (experts), Q8_0 (attention, latent
+ * projections, embedding, output), F32 (norms, router, conv, A, D). */
+
+/* A projection the hybrid stack runs: rows x cols of Q8_0, F16, F32 or
+ * NVFP4 (then *scale from "<name>.scale", 1 when absent). */
+static TernaryError nemo_proj(const GGUFHeader *hdr, const char *name, int rows, int cols,
+                              const uint8_t **out, int *type, float *scale) {
+    const GGUFTensor *t = gguf_find_tensor(hdr, name);
+    if (!t) {
+        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (!tensor_shape_ok(t, (uint64_t)cols, (uint64_t)rows)) return TN_ERR_INVALID_WEIGHTS;
+    if (scale) *scale = 1.0f;
+    switch (t->type) {
+    case GGUF_TYPE_Q8_0: if (cols % 32) goto bad; *type = WEIGHT_TYPE_Q8_0; break;
+    case GGUF_TYPE_F16:  *type = WEIGHT_TYPE_F16; break;
+    case GGUF_TYPE_F32:  *type = WEIGHT_TYPE_F32; break;
+    case GGUF_TYPE_NVFP4: {
+        if (!scale || cols % 64) goto bad;
+        char sn[160];
+        snprintf(sn, sizeof(sn), "%.*s.scale", (int)(strlen(name) - strlen(".weight")), name);
+        const GGUFTensor *st = gguf_find_tensor(hdr, sn);
+        if (st) {
+            if (st->type != GGUF_TYPE_F32 || !tensor_elems_ok(st, 1)) return TN_ERR_INVALID_WEIGHTS;
+            memcpy(scale, st->data, sizeof(float));
+        }
+        *type = MAMBA2_W_NVFP4;
+        break;
+    }
+    default:
+        goto bad;
+    }
+    *out = (const uint8_t *)t->data;
+    return TN_OK;
+bad:
+    fprintf(stderr, "[gguf_loader] nemotron_h_moe: tensor '%s' has type %s, which this "
+                    "layer does not run\n", name, gguf_type_name(t->type));
+    return TN_ERR_UNSUPPORTED;
+}
+
+/* A stacked expert tensor [cols, rows, n_expert] of IQ2_XXS, Q4_K, Q6_K or
+ * Q8_0 in the mmap. */
+static TernaryError nemo_experts(const GGUFHeader *hdr, const char *name, int cols, int rows,
+                                 int n_expert, const uint8_t **out, int *type) {
+    const GGUFTensor *t = gguf_find_tensor(hdr, name);
+    if (!t) {
+        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (!tensor_has_data(t)) return TN_ERR_INVALID_WEIGHTS;
+    int ok = n_expert > 0 ? t->n_dims == 3 && t->dims[0] == (uint64_t)cols &&
+                            t->dims[1] == (uint64_t)rows && t->dims[2] == (uint64_t)n_expert
+                          : t->n_dims == 2 && t->dims[0] == (uint64_t)cols && t->dims[1] == (uint64_t)rows;
+    if (!ok) {
+        fprintf(stderr, "[gguf_loader] tensor '%s' does not have shape [%d, %d%s]\n", name, cols,
+                rows, n_expert > 0 ? ", n_expert" : "");
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (t->type != GGUF_TYPE_IQ2_XXS && t->type != GGUF_TYPE_Q4_K &&
+        t->type != GGUF_TYPE_Q6_K && t->type != GGUF_TYPE_Q8_0) {
+        fprintf(stderr, "[gguf_loader] nemotron_h_moe: experts '%s' of type %s are not supported\n",
+                name, gguf_type_name(t->type));
+        return TN_ERR_UNSUPPORTED;
+    }
+    *out = (const uint8_t *)t->data;
+    *type = (int)t->type;
+    return TN_OK;
+}
+
+/* One layer's tensors, by kind. */
+static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, NemotronHWeights *nw,
+                               int l, int ff, int n_used, int sh_ff, int latent,
+                               const MoEConfig *mc, GGUFWeightStore *store) {
+    NemoLayer *L = &nw->layers[l];
+    char nm[128];
+    const int dim = cfg->dim;
+#define NM(suffix) (snprintf(nm, sizeof(nm), "blk.%d." suffix, l), nm)
+#define TRY(x) do { TernaryError te_ = (x); if (te_ != TN_OK) return te_; } while (0)
+    L->norm = norm_to_f32(hdr, NM("attn_norm.weight"), (size_t)dim, store);
+    if (!L->norm) return TN_ERR_INVALID_WEIGHTS;
+    if (L->kind == NEMO_ATTN) {
+        const int qd = nw->n_heads * nw->head_dim, kvd = nw->n_kv_heads * nw->head_dim;
+        NemoAttnLayer *A = &L->attn;
+        TRY(nemo_proj(hdr, NM("attn_q.weight"), qd, dim, &A->wq, &A->wq_type, NULL));
+        TRY(nemo_proj(hdr, NM("attn_k.weight"), kvd, dim, &A->wk, &A->wk_type, NULL));
+        TRY(nemo_proj(hdr, NM("attn_v.weight"), kvd, dim, &A->wv, &A->wv_type, NULL));
+        TRY(nemo_proj(hdr, NM("attn_output.weight"), dim, qd, &A->wo, &A->wo_type, NULL));
+        if (gguf_find_tensor(hdr, NM("attn_q.bias")) || gguf_find_tensor(hdr, NM("attn_output.bias"))) {
+            fprintf(stderr, "[gguf_loader] nemotron_h_moe: attention biases are not supported\n");
+            return TN_ERR_UNSUPPORTED;
+        }
+    } else if (L->kind == NEMO_MAMBA) {
+        const Mamba2Shape *sh = &nw->ssm;
+        const int di = sh->d_inner, conv_dim = di + 2 * sh->n_group * sh->d_state;
+        const int d_in = 2 * di + 2 * sh->n_group * sh->d_state + sh->n_head;
+        Mamba2Layer *M = &L->mamba;
+        TRY(nemo_proj(hdr, NM("ssm_in.weight"), d_in, dim, &M->in_proj, &M->in_type, &M->in_scale));
+        TRY(nemo_proj(hdr, NM("ssm_out.weight"), dim, di, &M->out_proj, &M->out_type, &M->out_scale));
+        M->conv_w = norm_to_f32(hdr, NM("ssm_conv1d.weight"), (size_t)conv_dim * sh->d_conv, store);
+        M->dt_b = norm_to_f32(hdr, NM("ssm_dt.bias"), (size_t)sh->n_head, store);
+        M->A = norm_to_f32(hdr, NM("ssm_a"), (size_t)sh->n_head, store);
+        M->D = norm_to_f32(hdr, NM("ssm_d"), (size_t)sh->n_head, store);
+        if (!M->conv_w || !M->dt_b || !M->A || !M->D) return TN_ERR_INVALID_WEIGHTS;
+        M->conv_b = gguf_find_tensor(hdr, NM("ssm_conv1d.bias"))
+                  ? norm_to_f32(hdr, nm, (size_t)conv_dim, store) : NULL;
+        M->ssm_norm = gguf_find_tensor(hdr, NM("ssm_norm.weight"))
+                    ? norm_to_f32(hdr, nm, (size_t)di, store) : NULL;
+        if ((gguf_find_tensor(hdr, NM("ssm_conv1d.bias")) && !M->conv_b) ||
+            (gguf_find_tensor(hdr, NM("ssm_norm.weight")) && !M->ssm_norm))
+            return TN_ERR_INVALID_WEIGHTS;
+    } else {
+        LatentMoELayer *E = &L->moe;
+        const GGUFTensor *router = gguf_find_tensor(hdr, NM("ffn_gate_inp.weight"));
+        if (!router || router->n_dims != 2 || router->dims[0] != (uint64_t)dim ||
+            router->type != GGUF_TYPE_F32 || !tensor_has_data(router)) {
+            fprintf(stderr, "[gguf_loader] nemotron_h_moe: %s must be an F32 [%d, n_expert] router\n",
+                    nm, dim);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        E->n_expert = (int)router->dims[1];
+        E->router = (const float *)router->data;
+        E->top_k = n_used;
+        E->hdim = ff;
+        if (E->n_expert > MOE_MAX_EXPERTS || n_used <= 0 || n_used > E->n_expert) {
+            fprintf(stderr, "[gguf_loader] nemotron_h_moe: layer %d has %d experts, top %d "
+                            "(at most %d experts)\n", l, E->n_expert, n_used, MOE_MAX_EXPERTS);
+            return TN_ERR_UNSUPPORTED;
+        }
+        E->sel_bias = gguf_find_tensor(hdr, NM("exp_probs_b.bias"))
+                    ? norm_to_f32(hdr, nm, (size_t)E->n_expert, store) : NULL;
+        if (gguf_find_tensor(hdr, NM("exp_probs_b.bias")) && !E->sel_bias) return TN_ERR_INVALID_WEIGHTS;
+        if (!gguf_find_tensor(hdr, NM("ffn_latent_down.weight")) || latent <= 0) {
+            fprintf(stderr, "[gguf_loader] nemotron_h_moe: layer %d has no latent projections "
+                            "(non-latent Nemotron-H MoE is not supported)\n", l);
+            return TN_ERR_UNSUPPORTED;
+        }
+        E->latent = latent;
+        TRY(nemo_proj(hdr, NM("ffn_latent_down.weight"), latent, dim, &E->latent_down,
+                      &E->latent_down_type, NULL));
+        TRY(nemo_proj(hdr, NM("ffn_latent_up.weight"), dim, latent, &E->latent_up,
+                      &E->latent_up_type, NULL));
+        TRY(nemo_experts(hdr, NM("ffn_up_exps.weight"), latent, ff, E->n_expert, &E->up_exps, &E->up_type));
+        TRY(nemo_experts(hdr, NM("ffn_down_exps.weight"), ff, latent, E->n_expert, &E->down_exps,
+                         &E->down_type));
+        if (sh_ff > 0) {
+            TRY(nemo_experts(hdr, NM("ffn_up_shexp.weight"), dim, sh_ff, 0, &E->up_sh, &E->sh_type));
+            TRY(nemo_experts(hdr, NM("ffn_down_shexp.weight"), sh_ff, dim, 0, &E->down_sh,
+                             &E->sh_down_type));
+            E->sh_hdim = sh_ff;
+        }
+        E->ropts.gating_func = mc->expert_gating_func;
+        E->ropts.norm_weights = mc->expert_weights_norm;
+        E->ropts.weights_scale = mc->expert_weights_scale;
+        if (!latent_moe_layer_ok(E, dim)) {
+            fprintf(stderr, "[gguf_loader] nemotron_h_moe: layer %d's MoE shapes or types are not "
+                            "supported (experts %s/%s, hidden %d, latent %d)\n", l,
+                    gguf_type_name((GGUFType)E->up_type), gguf_type_name((GGUFType)E->down_type), ff,
+                    latent);
+            return TN_ERR_UNSUPPORTED;
+        }
+    }
+#undef NM
+#undef TRY
+    return TN_OK;
+}
+
+static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Config *cfg,
+                                                 const GGUFHeader *hdr, const MoEConfig *mc,
+                                                 GGUFWeightStore *store) {
+    char k[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+    NemotronHWeights *nw = (NemotronHWeights *)calloc(1, sizeof(*nw));
+    if (!nw) return TN_ERR_OOM;
+    w->nemo = nw;   /* owned by w from here on (weights_free_pointers) */
+    nw->n_layers = cfg->n_layers;
+    nw->n_heads = cfg->n_heads;
+    nw->n_kv_heads = cfg->n_kv_heads;
+    nw->head_dim = mc->attn_head_dim > 0 ? mc->attn_head_dim : cfg->dim / cfg->n_heads;
+    nw->ssm.d_inner = mc->ssm_inner_size;
+    nw->ssm.d_state = mc->ssm_state_size;
+    nw->ssm.n_group = mc->ssm_group_count;
+    nw->ssm.n_head = mc->ssm_time_step_rank;
+    nw->ssm.d_conv = mc->ssm_conv_kernel;
+    nw->ssm.norm_eps = cfg->rms_norm_eps;
+    nw->layers = (NemoLayer *)calloc((size_t)cfg->n_layers, sizeof(NemoLayer));
+    if (!nw->layers) return TN_ERR_OOM;
+    const int sh_ff = (int)gguf_meta_u32(hdr, MK("expert_shared_feed_forward_length"), 0);
+    const int latent = (int)gguf_meta_u32(hdr, MK("moe_latent_size"), 0);
+
+    /* Step 1: the kind of every layer, from the per-layer arrays. */
+    for (int l = 0; l < cfg->n_layers; l++) {
+        const int kv = meta_array_at(hdr, MK("attention.head_count_kv"), l);
+        const int ff = meta_array_at(hdr, MK("feed_forward_length"), l);
+        if (kv < 0 || ff < 0) {
+            fprintf(stderr, "[gguf_loader] nemotron_h_moe: attention.head_count_kv and "
+                            "feed_forward_length need an entry for layer %d\n", l);
+            return TN_ERR_INVALID_CONFIG;
+        }
+        NemoLayer *L = &nw->layers[l];
+        if (kv > 0) {
+            if (kv != nw->n_kv_heads) {
+                fprintf(stderr, "[gguf_loader] nemotron_h_moe: attention layers with different "
+                                "KV head counts are not supported\n");
+                return TN_ERR_UNSUPPORTED;
+            }
+            L->kind = NEMO_ATTN;
+            L->attn_index = nw->n_attn++;
+        } else if (ff > 0) {
+            L->kind = NEMO_MOE;
+        } else {
+            L->kind = NEMO_MAMBA;
+            L->ssm_index = nw->n_ssm++;
+        }
+    }
+    if (nw->n_ssm > 0 && !mamba2_shape_ok(&nw->ssm)) {
+        fprintf(stderr, "[gguf_loader] nemotron_h_moe: missing or unsupported ssm.* metadata\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (nw->n_attn > 0 && (nw->n_kv_heads <= 0 || nw->n_heads % nw->n_kv_heads != 0 ||
+                           nw->head_dim <= 0)) {
+        fprintf(stderr, "[gguf_loader] nemotron_h_moe: bad attention shape\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+
+    /* Step 2: the tensors of every layer. */
+    for (int l = 0; l < cfg->n_layers; l++) {
+        const int ff = meta_array_at(hdr, MK("feed_forward_length"), l);
+        int ffe = meta_array_at(hdr, MK("expert_feed_forward_length"), l);
+        const int used = meta_array_at(hdr, MK("expert_used_count"), l);
+        if (ffe <= 0 && used > 0) ffe = ff / used;
+        TernaryError e = nemo_layer(hdr, cfg, nw, l, ffe, used, sh_ff, latent, mc, store);
+        if (e != TN_OK) return e;
+    }
+#undef MK
+
+    /* Step 3: embedding (Q8_0 rows decoded per token) and the output head. */
+    const GGUFTensor *temb = gguf_find_tensor(hdr, "token_embd.weight");
+    if (!temb || !tensor_table_ok(temb, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
+        return TN_ERR_INVALID_WEIGHTS;
+    const GGUFTensor *tout = gguf_find_tensor(hdr, "output.weight");
+    if (!tout) tout = temb;   /* tied */
+    if (!tensor_table_ok(tout, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size) ||
+        !classifier_keep_raw(w, cfg, tout)) {
+        fprintf(stderr, "[gguf_loader] nemotron_h_moe: the output head must be Q8_0, Q4_K or Q6_K\n");
+        return TN_ERR_UNSUPPORTED;
+    }
+    if (temb->type != GGUF_TYPE_Q8_0 && temb->type != GGUF_TYPE_F32 && temb->type != GGUF_TYPE_F16 &&
+        temb->type != GGUF_TYPE_BF16) {
+        fprintf(stderr, "[gguf_loader] nemotron_h_moe: token_embd of type %s is not supported\n",
+                gguf_type_name(temb->type));
+        return TN_ERR_UNSUPPORTED;
+    }
+    w->embd_raw = temb->data;
+    w->embd_raw_type = (int)temb->type;
+    w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)cfg->dim, store);
+    if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
+    return TN_OK;
+}
+
 /* ── weights_from_gguf() ── */
 static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *cfg,
                                            const GGUFHeader *hdr, GGUFWeightStore **store_out) {
@@ -1694,6 +2033,13 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         if (e2 != TN_OK) return e2;
         weights_build_classifier_quant(w, cfg);
         return TN_OK;
+    }
+
+    if (strcmp(hdr->arch, "nemotron_h_moe") == 0) {
+        MoEConfig mc;
+        TernaryError e = moe_config_from_gguf(&mc, hdr);
+        if (e != TN_OK) return e;
+        return weights_from_gguf_nemotron_h(w, cfg, hdr, &mc, store);
     }
 
     /* Phase 22-SSM: Mamba (pure state-space model). */

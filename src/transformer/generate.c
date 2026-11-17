@@ -1,6 +1,8 @@
 #include "transformer/generate.h"
 #include "transformer/gen_session.h"
 #include "transformer/forward.h"
+#include "transformer/nemotron_h.h"
+#include "core/run_state.h"
 #include "speculative/spec_scratch.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,6 +76,26 @@ out:
     return rc;
 }
 
+/* Nemotron-H: the prompt rows in chunks through the hybrid stack (one
+ * sequence, positions in order). Echo with logprobs wants every row's
+ * logits; it goes token by token. Returns 0, or -1 to fall back. */
+static int prefill_nemotron(GenSession *g, const Config *cfg, const TransformerWeights *w,
+                            RunState *s, ThreadPool *tp) {
+    if (!w->nemo || !s->nemo || g->n_prompt - g->step < 2 || gen_session_needs_logits(g)) return -1;
+    int tok[NEMOTRON_PREFILL_ROWS], pos[NEMOTRON_PREFILL_ROWS];
+    int max_rows = s->nemo->max_rows < NEMOTRON_PREFILL_ROWS ? s->nemo->max_rows : NEMOTRON_PREFILL_ROWS;
+    while (!g->done && g->step < g->n_prompt) {
+        int n = gen_session_input_rows(g, tok, pos, max_rows);
+        if (n <= 1 && g->step >= g->n_prompt - 1) break;   /* the last row: the normal loop */
+        int has_last = g->step + n - 1 == g->n_prompt - 1;
+        if (has_last) n--;                                  /* keep it for the normal loop */
+        if (n <= 0) break;
+        if (transformer_forward_nemotron_rows(tok, pos[0], n, cfg, w, s, tp, NULL) != TN_OK) return -1;
+        for (int k = 0; k < n; k++) gen_session_consume(g, NULL);
+    }
+    return 0;
+}
+
 void generate_ex(const Config *cfg, const TransformerWeights *w,
                  RunState *s, const MoEConfig *mc,
                  Tokenizer *tok, ThreadPool *tp, const char *prompt,
@@ -81,7 +103,8 @@ void generate_ex(const Config *cfg, const TransformerWeights *w,
                  TokenCallback callback, void *userdata) {
     GenSession g;
     if (gen_session_begin(&g, cfg, w, s, mc, tok, tp, prompt, gp, callback, userdata) == 0) {
-        (void)prefill_chunked(&g, cfg, w, s, mc, tp);
+        if (w->nemo) (void)prefill_nemotron(&g, cfg, w, s, tp);
+        else         (void)prefill_chunked(&g, cfg, w, s, mc, tp);
         int token, pos;
         while (gen_session_input(&g, &token, &pos))
             gen_session_consume(&g, transformer_forward(token, pos, cfg, w, s, mc, tp));

@@ -40,6 +40,10 @@ static const VocabCase CASES[] = {
     { "llama-bpe",      46, 46 },
     { "llama-spm",      46, 46 },
     { "mpt",            46, 46 },
+    /* tekken (pixtral) pre-tokenizer: the vocab of NVIDIA's nemotron_h_moe 74B
+     * GGUF (its header without tensors, built by vocab_only.py), ids from
+     * llama-tokenize 7d7f028: llama-bpe's strings plus 12 case-heavy ones). */
+    { "nemotron-h",     57, 57 },
     { "phi-3",          46, 46 },
     { "qwen2",          46, 46 },
     { "qwen35",         50, 50 },

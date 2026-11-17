@@ -71,6 +71,15 @@ typedef struct {
      * ssm_time_step_rank = dt_rank. 0 for every other model. */
     int  is_ssm;
 
+    /* Nemotron-H hybrid (GGUF arch "nemotron_h_moe", 2026-11-17): Mamba-2,
+     * attention and latent-MoE blocks chosen per layer
+     * (transformer/nemotron_h.h). Reuses the ssm_* fields with Mamba-2
+     * meaning: ssm_inner_size = d_inner, ssm_state_size = d_state,
+     * ssm_conv_kernel = d_conv, ssm_time_step_rank = heads,
+     * ssm_group_count = groups. 0 for every other model. */
+    int  is_nemotron_h;
+    int  n_attn_layers;          /* Nemotron-H: layers with a KV cache (the rest have none) */
+
     /* Router weighting (2026-10-21), GGUF keys "<arch>.expert_weights_scale",
      * "<arch>.expert_weights_norm", "<arch>.expert_gating_func" — same
      * semantics and defaults as llama.cpp's build_moe_ffn():
@@ -94,7 +103,7 @@ typedef struct {
  * linear attention and pure SSMs. Gates prefix caching, prompt snapshots,
  * batched forward and speculative decoding. */
 static inline int moe_is_recurrent(const MoEConfig *mc) {
-    return mc && (mc->has_linear_attn || mc->is_ssm);
+    return mc && (mc->has_linear_attn || mc->is_ssm || mc->is_nemotron_h);
 }
 
 /**

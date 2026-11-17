@@ -169,6 +169,79 @@ static void split_llama3(Split *s, int max_digits, int marks) {
     }
 }
 
+/* llama.cpp's TEKKEN regex ("tekken", "pixtral"; Mistral Nemo, Nemotron-H),
+ * 2026-11-17:
+ *   [^\r\n\p{L}\p{N}]?U*L+ | [^\r\n\p{L}\p{N}]?U+L* | \p{N} |
+ *    ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+ * where U = a letter or mark other than a-z and L = a letter or mark other
+ * than A-Z. llama.cpp runs it through std::regex on the "collapsed" text,
+ * where every non-ASCII code point is replaced by its category byte, so a
+ * non-ASCII letter counts as both U and L (no case), and a mark too. */
+static int tk_letter(const Split *s, size_t pos) { return (get_fl(s, pos) & (F_LETTER | F_MARK)) != 0; }
+static int tk_upper(const Split *s, size_t pos) {   /* U: not a-z */
+    uint32_t c = get_cp(s, pos);
+    return tk_letter(s, pos) && !(c >= 'a' && c <= 'z');
+}
+static int tk_lower(const Split *s, size_t pos) {   /* L: not A-Z */
+    uint32_t c = get_cp(s, pos);
+    return tk_letter(s, pos) && !(c >= 'A' && c <= 'Z');
+}
+
+/* Length of U*L+ (lazy = 0) or U+L* (lazy = 1) at pos, leftmost-longest
+ * as a backtracking matcher takes it: greedy U run, then L run, backing
+ * off the U run until the pattern holds. 0 when no match. */
+static size_t tk_word(const Split *s, size_t pos, int second) {
+    size_t u = 0;
+    while (tk_upper(s, pos + u)) u++;
+    for (size_t k = u + 1; k-- > 0;) {        /* k = U chars taken, greedy first */
+        if (second && k == 0) break;
+        size_t l = 0;
+        while (tk_lower(s, pos + k + l)) l++;
+        if (second || l > 0) return k + l;
+    }
+    return 0;
+}
+
+static void split_tekken(Split *s) {
+    for (size_t pos = s->ini; pos < s->end;) {
+        uint32_t cpt = get_cp(s, pos);
+        int fl = get_fl(s, pos);
+        /* alternatives 1-2: an optional prefix char, then a word */
+        size_t pre = (pos < s->end && !(fl & (F_LETTER | F_NUMBER)) && cpt != '\r' && cpt != '\n') ? 1 : 0;
+        /* ECMAScript order: alternative 1 with the prefix, then without
+         * it, then alternative 2 the same way */
+        size_t w = 0;
+        for (int alt = 0; alt < 2 && !w; alt++)
+            for (size_t p = pre + 1; p-- > 0 && !w;) {
+                size_t a = tk_word(s, pos + p, alt);
+                if (a) w = p + a;
+            }
+        if (w) { pos += add_tok(s, pos + w); continue; }
+        if (fl & F_NUMBER) { pos += add_tok(s, pos + 1); continue; }
+        /* ` ?[^\s\p{L}\p{N}]+[\r\n/]*` */
+        int fl2 = (cpt == ' ') ? get_fl(s, pos + 1) : fl;
+        if (!(fl2 & (F_SPACE | F_LETTER | F_NUMBER)) && fl2) {
+            pos += (cpt == ' ');
+            while (!(fl2 & (F_SPACE | F_LETTER | F_NUMBER)) && fl2) fl2 = get_fl(s, ++pos);
+            uint32_t c2 = get_cp(s, pos);
+            while (c2 == '\r' || c2 == '\n' || c2 == '/') c2 = get_cp(s, ++pos);
+            add_tok(s, pos);
+            continue;
+        }
+        /* \s*[\r\n]+ | \s+(?!\S) | \s+ */
+        size_t nws = 0, last_rn = 0;
+        while (get_fl(s, pos + nws) & F_SPACE) {
+            uint32_t c2 = get_cp(s, pos + nws);
+            if (c2 == '\r' || c2 == '\n') last_rn = pos + nws + 1;
+            nws++;
+        }
+        if (last_rn > 0) { pos = last_rn; add_tok(s, pos); continue; }
+        if (nws > 1 && get_cp(s, pos + nws) != OUT_OF_RANGE) { pos += nws - 1; add_tok(s, pos); continue; }
+        if (nws > 0) { pos += nws; add_tok(s, pos); continue; }
+        add_tok(s, ++pos);
+    }
+}
+
 /* llama.cpp unicode_regex_split_custom_newlines: [^\n]+|[\n]+ */
 static void split_newlines(Split *s) {
     for (size_t pos = s->ini; pos < s->end;) {
@@ -314,7 +387,8 @@ static void split_class(Split *s, ClassPat p) {
 
 /* ── Pipeline ──────────────────────────────────────────────────────────── */
 
-typedef enum { STEP_GPT2, STEP_LLAMA3, STEP_QWEN2, STEP_QWEN35, STEP_NEWLINES, STEP_CLASS } StepKind;
+typedef enum { STEP_GPT2, STEP_LLAMA3, STEP_QWEN2, STEP_QWEN35, STEP_NEWLINES, STEP_TEKKEN,
+               STEP_CLASS } StepKind;
 typedef struct { StepKind kind; ClassPat cls; } Step;
 
 /* Runs one step over the current piece list (lengths in code points). */
@@ -332,6 +406,7 @@ static int run_step(const Cpts *c, Step st, size_t **pieces, int *n_pieces) {
         case STEP_QWEN2:    split_llama3(&s, 1, 0); break;
         case STEP_QWEN35:   split_llama3(&s, 1, 1); break;
         case STEP_NEWLINES: split_newlines(&s); break;
+        case STEP_TEKKEN:   split_tekken(&s); break;
         case STEP_CLASS:    split_class(&s, st.cls); break;
         }
         if (s.overflow) { free(out); return -1; }
@@ -360,6 +435,7 @@ static const Step P_DS_LLM[]  = { CLS(CLS_CR_LF), CLS(CLS_DS_LETTERS), CLS(CLS_D
 static const Step P_DS_CODER[] = { CLS(CLS_CR_LF), CLS(CLS_SP_LETTERS), CLS(CLS_SP_PUNCT),
                                    CLS(CLS_DS_CJK), CLS(CLS_NUMBER_ONE) };
 static const Step P_NEWLINES[] = { RUN(STEP_NEWLINES) };
+static const Step P_TEKKEN[]   = { RUN(STEP_TEKKEN) };
 
 #define PIPE(a) a, (int)(sizeof(a) / sizeof(a[0]))
 
@@ -374,6 +450,7 @@ static const struct { PretokType type; const char *name; const Step *steps; int 
     { PRETOK_DEEPSEEK_LLM,   "deepseek-llm",   PIPE(P_DS_LLM) },
     { PRETOK_DEEPSEEK_CODER, "deepseek-coder", PIPE(P_DS_CODER) },
     { PRETOK_NEWLINES,       "newlines",       PIPE(P_NEWLINES) },
+    { PRETOK_TEKKEN,         "tekken",         PIPE(P_TEKKEN) },
 };
 
 int pretokenize(PretokType type, const char *text, size_t len,
@@ -431,9 +508,9 @@ static const struct { const char *name; PretokType type; int flags; } NAMES[] = 
     { "chatglm-bpe", PRETOK_LLAMA3, 0 },
     { "glm4", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES },
     { "glm5", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES },
-    /* llama.cpp's TEKKEN regex (case-aware letter runs, single digits) is
-     * not implemented; "pixtral" keeps its earlier LLAMA3 mapping, flagged. */
-    { "pixtral", PRETOK_LLAMA3, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS | PRETOK_F_APPROX },
+    /* TEKKEN (case-aware letter runs, single digits) */
+    { "tekken", PRETOK_TEKKEN, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
+    { "pixtral", PRETOK_TEKKEN, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
     /* GPT2, MPT, OLMO, JAIS, TRILLION, GRANITE_DOCLING */
     { "gpt-2", PRETOK_GPT2, 0 }, { "gpt2", PRETOK_GPT2, 0 }, { "phi-2", PRETOK_GPT2, 0 },
     { "jina-es", PRETOK_GPT2, 0 }, { "jina-de", PRETOK_GPT2, 0 }, { "gigachat", PRETOK_GPT2, 0 },

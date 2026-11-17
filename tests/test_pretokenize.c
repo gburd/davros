@@ -105,8 +105,24 @@ static void test_api(void) {
     TEST_ASSERT_EQ(pretokenize(PRETOK_GPT2, "", 0, st, ln, 2), 0, "empty input");
 }
 
+/* TEKKEN (llama.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN, "pixtral"): a word is an
+ * optional prefix char, then capitals then lower case, so camelCase splits;
+ * digits one at a time; punctuation runs take trailing newlines and '/'. A
+ * non-ASCII letter is both cases (llama.cpp matches on collapsed text). */
+static void test_tekken(void) {
+    EXPECT(PRETOK_TEKKEN, "HelloWorld iPhone", "Hello|World| i|Phone");
+    EXPECT(PRETOK_TEKKEN, "XMLHttpRequest", "XMLHttp|Request");
+    EXPECT(PRETOK_TEKKEN, "DON'T x", "DON|'T| x");
+    EXPECT(PRETOK_TEKKEN, "x 12", "x| |1|2");
+    EXPECT(PRETOK_TEKKEN, "a.\n/\nb", "a|.\n/\n|b");
+    /* É is both cases: U*L+ backtracks to the lone É, then U+L* takes COLE */
+    EXPECT(PRETOK_TEKKEN, "ÉCOLE école", "É|COLE| école");
+    TEST_ASSERT(pretok_type_from_name("pixtral") == PRETOK_TEKKEN, "pixtral -> tekken");
+}
+
 int main(void) {
     printf("=== BPE Pre-tokenization Tests ===\n");
+    RUN_TEST(test_tekken);
     RUN_TEST(test_gpt2);
     RUN_TEST(test_llama3);
     RUN_TEST(test_qwen2_smollm_default);

@@ -106,6 +106,14 @@ TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in
  * The states of a QK-norm model come from run_state_alloc_model(). */
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc);
 
+/* Nemotron-H prompt chunk: tokens at positions pos..pos+n_tokens-1 of the
+ * single sequence in s (pos must be the next position s holds), the last
+ * row's logits into logits_out when not NULL. n_tokens <= the rows its
+ * state was allocated for (NEMOTRON_PREFILL_ROWS). */
+TernaryError transformer_forward_nemotron_rows(const int *tokens, int pos, int n_tokens,
+                                               const Config *cfg, const TransformerWeights *w,
+                                               RunState *s, ThreadPool *tp, float *logits_out);
+
 /* One decoder layer in place on s->x (attention + FFN, or Mamba block). */
 void transformer_layer_forward(RunState *s, const TransformerWeights *w, const Config *cfg,
                                const MoEConfig *mc, int layer, int pos, ThreadPool *tp);

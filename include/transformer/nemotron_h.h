@@ -1,0 +1,91 @@
+#ifndef TN_NEMOTRON_H_H
+#define TN_NEMOTRON_H_H
+
+/*
+ * nemotron_h.h — the Nemotron-H hybrid stack (GGUF arch nemotron_h_moe),
+ * 2026-11-17.
+ *
+ * Every block is x += mixer(RMSNorm(x) * attn_norm), the mixer chosen per
+ * layer from the metadata, as llama.cpp's nemotron_h graph does:
+ *   head_count_kv[l] > 0          attention: GQA, no rotary embedding,
+ *                                 scale 1/sqrt(head_dim), Q8_0 projections
+ *   feed_forward_length[l] > 0    the latent MoE FFN (transformer/latent_moe.h)
+ *   otherwise                     a Mamba-2 mixer (transformer/mamba2.h)
+ * then output_norm and the output projection (forward.c's classifier).
+ *
+ * The state of one sequence (attention KV for the attention layers, conv
+ * and SSM state for the Mamba layers) lives in a NemotronHState hung off
+ * RunState.nemo. It is recurrent: a sequence starts at position 0 and
+ * advances one position at a time; a position 0 resets it.
+ */
+
+#include "core/config.h"
+#include "core/error.h"
+#include "core/moe_config.h"
+#include "threading/thread_pool.h"
+#include "transformer/latent_moe.h"
+#include "transformer/mamba2.h"
+#include <stdint.h>
+
+enum { NEMO_MAMBA = 0, NEMO_ATTN = 1, NEMO_MOE = 2 };
+
+/* Rows per prompt chunk the CLI and server allocate state for. */
+#define NEMOTRON_PREFILL_ROWS 64
+
+typedef struct {
+    const uint8_t *wq, *wk, *wv, *wo;   /* Q8_0 (or F16/F32) projections */
+    int wq_type, wk_type, wv_type, wo_type;
+} NemoAttnLayer;
+
+typedef struct {
+    int kind;                  /* NEMO_* */
+    const float *norm;         /* [dim] attn_norm */
+    Mamba2Layer mamba;
+    NemoAttnLayer attn;
+    LatentMoELayer moe;
+    int attn_index;            /* attention layers: slot in the KV cache */
+    int ssm_index;             /* Mamba layers: slot in the conv/SSM state */
+} NemoLayer;
+
+typedef struct NemotronHWeights {
+    int n_layers, n_attn, n_ssm;
+    int n_heads, n_kv_heads, head_dim;
+    Mamba2Shape ssm;
+    NemoLayer *layers;         /* [n_layers] */
+} NemotronHWeights;
+
+typedef struct NemotronHState {
+    int max_seq, pos;          /* positions held: [0, pos) */
+    float *k, *v;              /* [n_attn][n_kv_heads][max_seq][head_dim] */
+    float *conv, *ssm;         /* [n_ssm][...] */
+    float *x, *xn, *tmp;       /* [rows][dim] scratch, rows = max_rows */
+    float *q, *kb, *vb, *ao;   /* attention scratch, [rows][...] */
+    int max_rows, dim;
+} NemotronHState;
+
+/* 1 for the arch this module loads. */
+int nemotron_h_arch(const char *arch);
+
+/* Frees the weights' tables (tensor data belongs to the mmap). */
+void nemotron_h_weights_free(NemotronHWeights *nw);
+
+/* State for one sequence of up to max_seq positions, max_rows per call.
+ * Returns TN_OK, TN_ERR_INVALID_ARGS, TN_ERR_OOM. */
+TernaryError nemotron_h_state_alloc(NemotronHState **out, const NemotronHWeights *nw,
+                                    const Config *cfg, int max_seq, int max_rows);
+void nemotron_h_state_free(NemotronHState *st);
+/* Bytes nemotron_h_state_alloc takes (the KV budget of a context). */
+long long nemotron_h_state_bytes(const NemotronHWeights *nw, const Config *cfg, int max_seq);
+
+/*
+ * Runs the layers for n_rows consecutive positions pos..pos+n_rows-1 of the
+ * sequence in st, in place on x ([n_rows][dim], the embedded tokens in,
+ * the last hidden states out, before output_norm). pos must equal the
+ * positions st holds (pos 0 resets st). Returns TN_OK,
+ * TN_ERR_INVALID_ARGS (a position that is not the next one, past
+ * max_seq, more rows than max_rows), TN_ERR_OOM.
+ */
+TernaryError nemotron_h_forward_rows(float *x, int pos, int n_rows, const NemotronHWeights *nw,
+                                     NemotronHState *st, const Config *cfg, ThreadPool *tp);
+
+#endif /* TN_NEMOTRON_H_H */

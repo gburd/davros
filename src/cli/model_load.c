@@ -1,5 +1,6 @@
 #include "cli/model_load.h"
 #include "transformer/mamba.h"
+#include "transformer/nemotron_h.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,7 +69,7 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
         }
         if (is_primary && (out->moe_config.is_moe || out->moe_config.has_mla ||
                            out->moe_config.has_linear_attn || out->moe_config.has_qk_norm ||
-                           out->moe_config.is_ssm))
+                           out->moe_config.is_ssm || out->moe_config.is_nemotron_h))
             moe_config_print(&out->moe_config);
     }
 
@@ -199,7 +200,7 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
      * run_state_alloc_ex's header comment and docs/ai/mistakes.md. */
     if (run_state_alloc_ex(out->state, &out->config, out->config.seq_len,
                             out->moe_config.has_linear_attn || out->moe_config.has_qk_norm ||
-                            out->moe_config.is_ssm) != TN_OK) {
+                            out->moe_config.is_ssm || out->moe_config.is_nemotron_h) != TN_OK) {
         fprintf(stderr, "Failed to allocate RunState buffers.\n");
         free(out->state);
         out->state = NULL;
@@ -231,6 +232,23 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
     if (out->moe_config.is_ssm) {
         if (mamba_state_alloc(&out->state->mamba, out->config.n_layers, &out->moe_config) != TN_OK) {
             fprintf(stderr, "Failed to allocate Mamba SSM state.\n");
+            run_state_free(out->state);
+            free(out->state);
+            out->state = NULL;
+            weights_free_pointers(&out->weights);
+            if (out->gguf_store) weights_free_gguf(out->gguf_store);
+            gguf_header_free(&out->gguf_hdr);
+            mapped_file_close(&out->mf);
+            return TN_ERR_OOM;
+        }
+    }
+
+    /* Nemotron-H sequence state: KV of the attention layers, conv and SSM
+     * state of the Mamba layers (freed by run_state_free). */
+    if (out->moe_config.is_nemotron_h) {
+        if (nemotron_h_state_alloc(&out->state->nemo, out->weights.nemo, &out->config,
+                                   out->config.seq_len, NEMOTRON_PREFILL_ROWS) != TN_OK) {
+            fprintf(stderr, "Failed to allocate the Nemotron-H sequence state.\n");
             run_state_free(out->state);
             free(out->state);
             out->state = NULL;

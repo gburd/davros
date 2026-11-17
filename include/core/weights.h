@@ -269,6 +269,14 @@ typedef struct {
     /* Phase 22-SSM: Mamba block weights (MoEConfig.is_ssm). NULL for every
      * other model; owned here and released by weights_free_pointers(). */
     struct MambaWeights *mamba;
+    /* Nemotron-H hybrid stack (MoEConfig.is_nemotron_h), NULL otherwise;
+     * owned here, freed by weights_free_pointers(). */
+    struct NemotronHWeights *nemo;
+    /* Token embedding kept in the file's own format and decoded one row
+     * per token (embed_token_raw), when not NULL: Nemotron-H's Q8_0 table
+     * is 0.5 GiB, 2 GiB as F32. embd_raw_type is a GGUFType. */
+    const void *embd_raw;
+    int         embd_raw_type;
     const void *q35_token_embd_raw;
     const void *q35_output_raw;
 

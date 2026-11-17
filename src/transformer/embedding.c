@@ -1,5 +1,6 @@
 #include "transformer/embedding.h"
 #include "core/gguf_quant.h"
+#include "core/gguf_reader.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -33,4 +34,11 @@ void embed_token(float *out, int token,
             memcpy(&out[i], &f, sizeof(float));
         }
     }
+}
+
+void embed_token_raw(float *out, int token, const void *table, int type, int dim) {
+    size_t row_bytes = type == GGUF_TYPE_Q8_0 ? (size_t)(dim / 32) * 34
+                     : type == GGUF_TYPE_F32  ? (size_t)dim * 4 : (size_t)dim * 2;
+    const uint8_t *row = (const uint8_t *)table + (size_t)token * row_bytes;
+    if (gguf_dequant(out, row, type, (size_t)dim) != 0) memset(out, 0, (size_t)dim * sizeof(float));
 }
