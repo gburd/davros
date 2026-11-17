@@ -3,6 +3,13 @@ project(davros C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+if(MSVC)
+    # MSVC has no C99 mode, and libxtc's headers need C11 atomics (VS 17.5+).
+    # Set before any target exists: targets copy these when created.
+    set(CMAKE_C_STANDARD 11)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics> /utf-8)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE NOMINMAX)
+endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -75,6 +82,11 @@ include_directories(${CMAKE_SOURCE_DIR}/include)
 # Threading (portable — works on Linux, macOS, Alpine, MinGW, MSVC)
 # ---------------------------------------------------------------------------
 find_package(Threads REQUIRED)
+if(WIN32)
+    set(DAVROS_LIBM "")   # the C runtime holds the math functions
+else()
+    set(DAVROS_LIBM m)
+endif()
 
 # ---------------------------------------------------------------------------
 # libxtc (third_party/libxtc submodule), built with its own dist/configure,
@@ -115,7 +127,27 @@ function(davros_add_libxtc name cflags)
         INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${XTC_SRC}/src/inc;${bin}")
     add_dependencies(${name} ${name}_build)
 endfunction()
-if(DAVROS_DIST)
+if(MSVC)
+    # MSVC has no configure/make: the static library from the sources
+    # libxtc's dist/build_msvc_libonly.bat compiles, with its hand-written
+    # src/inc/compat/xtc_config.h (IOCP, Win32 fibers, no TLS) and its
+    # pthread/unistd/sched shims, which davros's own TUs use as well.
+    enable_language(ASM_MASM)
+    file(GLOB XTC_MSVC_SOURCES ${XTC_SRC}/src/os/*.c ${XTC_SRC}/src/io/*.c ${XTC_SRC}/src/evt/*.c
+                               ${XTC_SRC}/src/ptc/*.c ${XTC_SRC}/src/orc/*.c)
+    list(FILTER XTC_MSVC_SOURCES EXCLUDE REGEX ".*/os_unsafe_stub\\.c$")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "(ARM64|arm64|aarch64)")
+        set(XTC_FCTX ${XTC_SRC}/src/os/asm/fctx_aarch64_ms_pe.asm)
+    else()
+        set(XTC_FCTX ${XTC_SRC}/src/os/asm/fctx_x86_64_ms_pe.asm)
+    endif()
+    add_library(xtc STATIC ${XTC_MSVC_SOURCES} ${XTC_SRC}/src/xtc_version.c
+                ${XTC_SRC}/src/xtc_strerror.c ${XTC_FCTX})
+    target_include_directories(xtc SYSTEM PUBLIC ${XTC_SRC}/src/inc ${XTC_SRC}/src/inc/compat)
+    target_compile_definitions(xtc PRIVATE XTC_BUILDING_DLL PUBLIC WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(xtc PRIVATE $<$<COMPILE_LANGUAGE:C>:/W3>)
+    target_link_libraries(xtc PUBLIC ws2_32 ntdll dbghelp)
+elseif(DAVROS_DIST)
     davros_add_libxtc(xtc "-O2 -march=x86-64-v2 -mtune=generic")
 else()
     davros_add_libxtc(xtc "-O2 -g")
@@ -125,7 +157,6 @@ endif()
 # Compiler flags
 # ---------------------------------------------------------------------------
 if(MSVC)
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /W4")
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} /O2 /DNDEBUG")
     set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} /Od /Zi")
     if(ENABLE_AVX2)
@@ -517,7 +548,7 @@ endif()
 # Main target
 # ---------------------------------------------------------------------------
 add_executable(davros src/cli/main.c ${SOURCES})
-target_link_libraries(davros PRIVATE xtc Threads::Threads m ${CMAKE_DL_LIBS})
+target_link_libraries(davros PRIVATE xtc Threads::Threads ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
 # Function names in libxtc's crash-dump backtrace (see the Makefile).
 set_target_properties(davros PROPERTIES ENABLE_EXPORTS ON)
 if(DAVROS_VULKAN)
@@ -577,7 +608,7 @@ if(ENABLE_TESTS)
     foreach(TEST_SRC ${TEST_SOURCES})
         get_filename_component(TEST_NAME ${TEST_SRC} NAME_WE)
         add_executable(${TEST_NAME} ${TEST_SRC} ${LIB_SOURCES})
-        target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads m ${CMAKE_DL_LIBS})
+        target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
         # Always build tests with debug flags for sanitizer coverage
         target_compile_options(${TEST_NAME} PRIVATE
             $<$<NOT:$<C_COMPILER_ID:MSVC>>:-g -O0 -fsanitize=address -fsanitize=undefined>
