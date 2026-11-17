@@ -294,6 +294,37 @@ static void test_gbnf_mask(void) {
     free_tokenizer(t);
 }
 
+/* Bounded repetitions (char{0,n}): the positions inside a long string
+ * share one cached mask while more items remain than the longest token has
+ * bytes, and every position's mask still equals brute force, the last few
+ * before the bound included. */
+static void test_gbnf_mask_bounded(void) {
+    Tokenizer *t = make_tokenizer(PIECES, N_PIECES, 35);
+    GbnfGrammar *g = compile_ok(
+        "root ::= \"[\" (str (\",\" str){0,4})? \"]\"\n"
+        "str ::= \"\\\"\" [a-z0-9 ]{0,30} \"\\\"\"\n");
+    if (!g) { free_tokenizer(t); return; }
+    for (int pf = 0; pf < 2; pf++) {
+        check_gbnf_mask(g, t, "[\"abababababababab1212\",\"ab\"]", pf);
+        check_gbnf_mask(g, t, "[\"ab ab ab ab ab ab ab ab ab ab\"]", pf);   /* exactly 30 */
+    }
+    GbnfState *st = gbnf_state_new(g, NULL, 0);
+    unsigned char allowed[N_PIECES];
+    int ok = st && gbnf_state_accept(st, "[\"", 2) == 0;
+    for (int i = 0; ok && i < 20; i++) {
+        memset(allowed, 0, sizeof(allowed));
+        ok = gbnf_state_allowed(st, tokenizer_vocab_trie(t), allowed) == 0 &&
+             gbnf_state_accept(st, i % 2 ? "b" : "a", 1) == 0;
+    }
+    TEST_ASSERT(ok, "20 masks along a bounded string");
+    unsigned long long walks = st ? gbnf_state_walks(st) : 0;
+    printf("    trie walks for 20 positions of [a-z0-9 ]{0,30}: %llu\n", walks);
+    TEST_ASSERT(walks <= 3, "the positions of a long bounded string share a mask");
+    gbnf_state_free(st);
+    gbnf_free(g);
+    free_tokenizer(t);
+}
+
 /* The JSON-mode mask (trie walk) against the per-token decode it replaced,
  * along a document. */
 static void check_fsm_document(Tokenizer *t, const int *doc, int n, const char *what) {
@@ -393,6 +424,7 @@ int main(void) {
     RUN_TEST(test_match);
     RUN_TEST(test_runtime_limits);
     RUN_TEST(test_gbnf_mask);
+    RUN_TEST(test_gbnf_mask_bounded);
     RUN_TEST(test_fsm_mask_small);
     RUN_TEST(test_fsm_mask_model);
     xtc_blocking_shutdown();   /* the prefetch pool's threads, for the leak check */

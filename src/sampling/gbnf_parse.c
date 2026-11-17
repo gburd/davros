@@ -25,6 +25,8 @@ typedef struct {
     ElemVec    *rules;
     uint8_t    *defined;
     uint32_t    n_rules, cap_rules;
+    uint32_t   *rep_index; /* per rule id: GbnfGrammar.rep_index */
+    int         has_rep;
     uint32_t   *hash;      /* name -> rule id + 1; 0 = empty slot */
     uint32_t    hash_cap;
     uint64_t    n_elems;   /* elements in all rules so far */
@@ -82,13 +84,16 @@ static uint32_t new_rule(Parser *P, char *name) {
         if (nr) P->rules = nr;
         uint8_t *nd = (uint8_t *)realloc(P->defined, cap);
         if (nd) P->defined = nd;
-        if (!nn || !nr || !nd) { fail(P, NULL, "out of memory"); return UINT32_MAX; }
+        uint32_t *ni = (uint32_t *)realloc(P->rep_index, cap * sizeof(uint32_t));
+        if (ni) P->rep_index = ni;
+        if (!nn || !nr || !nd || !ni) { fail(P, NULL, "out of memory"); return UINT32_MAX; }
         P->cap_rules = cap;
     }
     uint32_t id = P->n_rules++;
     P->names[id] = name;
     memset(&P->rules[id], 0, sizeof(ElemVec));
     P->defined[id] = 0;
+    P->rep_index[id] = 0;
     return id;
 }
 
@@ -249,6 +254,8 @@ static int repeat(Parser *P, Seq *s, const char *at, uint64_t min, uint64_t max,
         if (ok && (i > 0 || no_max)) ok = push(P, &rec, GB_RULE_REF, no_max ? id : last_rec);
         if (ok) ok = push(P, &rec, GB_ALT, 0) && push(P, &rec, GB_END, 0);
         if (ok) set_rule(P, id, &rec);
+        /* A bounded chain: r_i holds room for i more items (gbnf.h). */
+        if (ok && !no_max && n_opt >= 2 && i > 0) { P->rep_index[id] = (uint32_t)i; P->has_rep = 1; }
         P->n_elems -= rec.n;
         free(rec.e);
         last_rec = id;
@@ -534,6 +541,13 @@ static GbnfGrammar *flatten(Parser *P, uint32_t root) {
     g->n_elems = n;
     g->n_rules = P->n_rules;
     g->root = root;
+    if (!P->has_rep) return g;
+    g->rep_index = (uint32_t *)malloc(P->n_rules * sizeof(uint32_t));
+    g->elem_rule = (uint32_t *)malloc((n ? n : 1) * sizeof(uint32_t));
+    if (!g->rep_index || !g->elem_rule) { gbnf_free(g); return NULL; }
+    memcpy(g->rep_index, P->rep_index, P->n_rules * sizeof(uint32_t));
+    for (uint32_t r = 0; r < P->n_rules; r++)
+        for (uint32_t k = 0; k < P->rules[r].n; k++) g->elem_rule[g->rule_start[r] + k] = r;
     return g;
 }
 
@@ -545,6 +559,7 @@ static void parser_free(Parser *P) {
     free(P->names);
     free(P->rules);
     free(P->defined);
+    free(P->rep_index);
     free(P->hash);
 }
 
@@ -578,5 +593,7 @@ void gbnf_free(GbnfGrammar *g) {
     if (!g) return;
     free(g->elems);
     free(g->rule_start);
+    free(g->rep_index);
+    free(g->elem_rule);
     free(g);
 }

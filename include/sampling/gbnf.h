@@ -72,6 +72,13 @@ typedef struct GbnfGrammar {
     uint32_t *rule_start;  /* rule id -> index of its first element */
     uint32_t  n_rules;
     uint32_t  root;        /* id of the rule named "root" */
+    /* Bounded repetitions (S{m,n}, n - m >= 2) expand into a chain of rules
+     * r_i ::= S r_(i-1) | (empty), with consecutive ids and the same
+     * elements. rep_index[r] is i for r_i (i >= 1, room for i more S after
+     * the one in progress), 0 for every other rule; elem_rule maps an
+     * element to its rule. Both NULL when the grammar has no chain. */
+    uint32_t *rep_index;
+    uint32_t *elem_rule;
 } GbnfGrammar;
 
 /* Parses `text` (NUL-terminated GBNF). Returns the grammar, or NULL with a
@@ -102,6 +109,9 @@ int gbnf_state_can_end(const GbnfState *st);
 /* Sets allowed[id] = 1 for every token of the trie whose whole text can
  * follow the current state (allowed must start zeroed). The result is
  * cached per state, so a state met again costs one pass over a bitset.
+ * States that differ only in how many items a repetition chain still
+ * allows, all more than the longest token could use, share one cached
+ * mask, so the positions inside a long bounded string cost one walk.
  * Returns 0, or -1 when a limit failed the state. */
 int gbnf_state_allowed(GbnfState *st, const struct TnVocabTrie *vt, unsigned char *allowed);
 
@@ -114,6 +124,9 @@ int gbnf_state_allowed(GbnfState *st, const struct TnVocabTrie *vt, unsigned cha
  * or -1 when the state failed or nothing could be queued (the next
  * gbnf_state_allowed() then walks on its caller's thread). */
 int gbnf_state_prefetch(GbnfState *st, const struct TnVocabTrie *vt);
+
+/* Trie walks the state has done (masks not served from a cache). */
+unsigned long long gbnf_state_walks(const GbnfState *st);
 
 /* Why the state failed ("" if it did not). */
 const char *gbnf_state_error(const GbnfState *st);
