@@ -704,6 +704,26 @@ static double now_s(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+/* DAVROS_STEP_TRACE=1: where a device step's host time goes between the
+ * fence and the next begin (collect, the sessions' sampling, boundary and
+ * plan, begin: inputs, record or replay, submit), summed and printed every
+ * 512 steps. Read at batch_core_create; one group only (the sums are
+ * plain fields, written by the group's boundary thread). */
+static struct {
+    int    on;
+    double end, consume, boundary, plan, begin;
+    long   steps, sampled;
+} g_st;
+
+static void step_trace_report(void) {
+    if (++g_st.steps % 512) return;
+    double k = 1e-6 * (double)g_st.steps;
+    fprintf(stderr, "[step-trace] %ld steps, us per step: collect %.1f, consume %.1f (%.1f per sampled row), "
+            "boundary %.1f, plan %.1f, begin %.1f\n", g_st.steps, g_st.end / k, g_st.consume / k,
+            g_st.sampled ? g_st.consume * 1e6 / (double)g_st.sampled : 0.0, g_st.boundary / k,
+            g_st.plan / k, g_st.begin / k);
+}
+
 static int part_device(const BatchCore *bc, int p) {
     return bc->opt.device ? bc->opt.device[p] : 0;
 }
@@ -753,7 +773,9 @@ static void stage_collect(BatchCore *bc, int gi) {
     Group *gr = &bc->grp[gi];
     int p = gr->stage - 1, last = p == gr->p1 - 1;
     gr->in_flight = 0;
+    double t0 = g_st.on ? now_s() : 0;
     float *out = bc->opt.ops[p]->end(bc->opt.part[p]);
+    if (g_st.on) g_st.end += now_s() - t0;
     if (!last && out) memcpy(gr->x, out, (size_t)gr->rows * (size_t)bc->cfg->dim * sizeof(float));
     atomic_store(&bc->holder[p], -1);   /* the part's output is consumed or copied */
     if (last) {
@@ -761,7 +783,12 @@ static void stage_collect(BatchCore *bc, int gi) {
         for (int r = 0; r < gr->rows; r++) any_want |= gr->row_want[r];
         TernaryError err = any_want && !out ? TN_ERR_UNSUPPORTED : TN_OK;
         if (err != TN_OK) fprintf(stderr, "[parallel] the device step failed\n");
+        double t1 = g_st.on ? now_s() : 0;
         consume(bc, gr, err, NULL, out);
+        if (g_st.on) {
+            g_st.consume += now_s() - t1;
+            for (int r = 0; r < gr->rows; r++) g_st.sampled += gr->row_want[r];
+        }
         gr->steps++;
         gr->last_rows = gr->rows;
         gr->last_secs = now_s() - gr->t_plan;
@@ -975,8 +1002,14 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
             /* Data mode: the other route's boundary may be admitting into
              * this route's slots on its thread. */
             if (bc->mu) (void)xtc_amutex_lock(bc->mu, -1);
+            double t0 = g_st.on ? now_s() : 0;
             int more = boundary(bc, gi);
+            double t1 = g_st.on ? now_s() : 0;
             int go = !(completed && !resumed) && more && plan(bc, gi) > 0;
+            if (g_st.on && go) {
+                g_st.boundary += t1 - t0;
+                g_st.plan += now_s() - t1;
+            }
             if (bc->mu) (void)xtc_amutex_unlock(bc->mu);
             if (!go) return 0;
             resumed = 0;
@@ -987,7 +1020,12 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
          * is free. */
         if (stage_device(bc, gi, gr->stage) != d || part_held(bc, gr->stage, gi)) return 0;
         int fd;
+        double t0 = g_st.on ? now_s() : 0;
         if (!stage_begin(bc, gi, &fd)) continue;   /* failed: the boundary ends the rows */
+        if (g_st.on && gr->stage == gr->p1) {      /* the last part: one step's host time */
+            g_st.begin += now_s() - t0;
+            step_trace_report();
+        }
         if (fd < 0) continue;                      /* finished on this thread: collect now */
         if (may_fence) { *fence_fd = fd; return 1; }
         wait_fence(fd);
@@ -1213,6 +1251,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->opt = *opt;
     bc->routes = opt->routes > 1 ? opt->routes : 1;
     bc->n_groups = bc->routes > 1 ? bc->routes : opt->groups == 2 ? 2 : 1;
+    trace = getenv("DAVROS_STEP_TRACE");
+    g_st.on = trace && trace[0] == '1' && bc->n_groups == 1;
     int n = opt->n_slots, rows = opt->max_batch_rows;
     for (int g = 0; g < bc->n_groups; g++) {
         Group *gr = &bc->grp[g];
