@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — Qwen3 attention: one KV read per GQA group (ROADMAP 3.1)
+- `qwen3moe_attention.c`: the read phase (`q3_read_phase`, both the one-row and the rows path)
+  runs (unit, row) items, a unit being one query head or the whole group of `kv_mul` heads that
+  share a KV head. With groups, each K row is scored against every head of the group and each
+  V row added into each head's output while it is in L1; per head the dot, softmax and saxpy
+  calls are the same, in the same order, so the bits do not depend on the grouping
+  (test_forward_batch: a 4-row step == its rows one per step, unpooled and on a 2-thread pool).
+  Groups are used when groups x rows >= 2 x threads, else one head per item (a one-row decode
+  of an 8-KV-head model on 16 threads keeps 16 head items). Scores go to a per-thread scratch
+  slice (`s_q3_att_buf`) instead of `RunState.att`, so any two items can run at once; items go
+  through `threadpool_dispatch_chunked`, so rows of different lengths balance.
+- arnold, 6 threads, Qwen3-0.6B Q8_0 after a ~700-token prompt, 6 interleaved rounds under
+  the bench lock (load 3.9 at start): 25.41 (16.4-29.9) vs master 23.20 (17.4-27.3) tok/s,
+  text identical. bench_serve c4/c16 moved with the host load (12-16 by the end) and is not
+  read as a result.
+
 ### 2026-11-17 — K-quant experts: one weight decode for several rows (ROADMAP 3.1)
 - `tn_dot_q4k_row_q8k_multi()` (math/matmul_q4k.c) and `tn_dot_q6k_row_q8k_multi()`
   (math/matmul_q6k.c): one row against up to four Q8K vectors per weight decode. Per vector

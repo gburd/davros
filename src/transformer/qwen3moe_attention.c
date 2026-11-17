@@ -33,11 +33,15 @@
 #include "math/lora_matmul.h"
 #include "core/lora.h"
 #include "transformer/attn_tiled.h"
+#include "memory/thread_buf.h"
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
 
 #define QWEN3MOE_PREQ_BUF_SIZE 16384
+
+/* Score scratch of the read phase: [threads][group][max valid context]. */
+static TN_THREAD_LOCAL TnThreadBuf s_q3_att_buf;
 
 typedef struct {
     RunState *const *states;
@@ -46,44 +50,85 @@ typedef struct {
     float *out_all;
     int layer, n_tokens, head_dim, kv_mul, q_width;
     float inv_sqrt_hd;
+    int group;           /* query heads per item: 1, or kv_mul (a whole KV group) */
+    int n_units;         /* n_heads / group */
+    int att_stride;      /* floats per head in att (>= every row's valid context) */
+    float *att;          /* [threads][group][att_stride] */
 } Q3RowsHeadArgs;
 
-/* One head for every row, rows in order. A head owns its score row in each
- * state's att and its slice of every row's output, so rows that share a
- * state (a prefill chunk) never touch the same score row at once. */
-static void q3_rows_one_head(const Q3RowsHeadArgs *a, int h) {
-    const int head_dim = a->head_dim, layer = a->layer;
-    const int kh = h / a->kv_mul;
-    for (int k = 0; k < a->n_tokens; k++) {
-        RunState *s = a->states[k];
-        const int max_seq = s->max_seq_len;
-        const int tok_pos = a->pos_arr[k];
-        const float *q_h = a->q_all + (size_t)k * a->q_width + (size_t)h * head_dim;
-        float *out_h = a->out_all + (size_t)k * a->q_width + (size_t)h * head_dim;
-        float *att = s->att + (size_t)h * max_seq;
-        int valid_ctx = sw_valid_count(&s->sw, tok_pos);
+/* Item i is (unit i % n_units, row i / n_units): `group` query heads that
+ * share one KV head, for one row. The scores of each head go to this
+ * thread's slice of a->att, so any two items can run at once. With a group
+ * of kv_mul heads each K and V row is read once for the group instead of
+ * once per head; every head still gets the same dot, softmax and saxpy
+ * calls in the same order, so the result has the same bits for any group. */
+static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
+    const int head_dim = a->head_dim, layer = a->layer, g = a->group;
+    const int h0 = (item % a->n_units) * g, k = item / a->n_units;
+    const int kh = h0 / a->kv_mul;
+    RunState *s = a->states[k];
+    const int max_seq = s->max_seq_len;
+    const int tok_pos = a->pos_arr[k];
+    const float *q0 = a->q_all + (size_t)k * a->q_width + (size_t)h0 * head_dim;
+    float *out0 = a->out_all + (size_t)k * a->q_width + (size_t)h0 * head_dim;
+    float *att = a->att + (size_t)thread_id * (size_t)g * (size_t)a->att_stride;
+    const int valid_ctx = sw_valid_count(&s->sw, tok_pos);
+    const float *kc = s->qwen3moe_key_cache[layer], *vc = s->qwen3moe_value_cache[layer];
 
-        for (int t = 0; t < valid_ctx; t++) {
-            int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
-            int mapped_t = sw_map_position(&s->sw, hist);
-            size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
-            att[t] = tn_vec_dot(q_h, &s->qwen3moe_key_cache[layer][off], head_dim) * a->inv_sqrt_hd;
-        }
-        tn_softmax(att, valid_ctx);
+    /* Step 1: scores of every head in the group, one K row at a time. */
+    for (int t = 0; t < valid_ctx; t++) {
+        int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
+        int mapped_t = sw_map_position(&s->sw, hist);
+        const float *krow = kc + ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
+        for (int j = 0; j < g; j++)
+            att[(size_t)j * a->att_stride + t] =
+                tn_vec_dot(q0 + (size_t)j * head_dim, krow, head_dim) * a->inv_sqrt_hd;
+    }
+    for (int j = 0; j < g; j++) tn_softmax(att + (size_t)j * a->att_stride, valid_ctx);
 
-        memset(out_h, 0, (size_t)head_dim * sizeof(float));
-        for (int t = 0; t < valid_ctx; t++) {
-            int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
-            int mapped_t = sw_map_position(&s->sw, hist);
-            size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
-            tn_vec_saxpy(out_h, att[t], &s->qwen3moe_value_cache[layer][off], head_dim);
-        }
+    /* Step 2: each head's weighted sum of the V rows, one V row at a time. */
+    memset(out0, 0, (size_t)g * (size_t)head_dim * sizeof(float));
+    for (int t = 0; t < valid_ctx; t++) {
+        int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
+        int mapped_t = sw_map_position(&s->sw, hist);
+        const float *vrow = vc + ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
+        for (int j = 0; j < g; j++)
+            tn_vec_saxpy(out0 + (size_t)j * head_dim, att[(size_t)j * a->att_stride + t], vrow,
+                         head_dim);
     }
 }
 
-static void q3_rows_heads_task(void *arg, int thread_id, int start, int end) {
-    (void)thread_id;
-    for (int h = start; h < end; h++) q3_rows_one_head((const Q3RowsHeadArgs *)arg, h);
+static void q3_rows_items_task(void *arg, int thread_id, int start, int end) {
+    for (int i = start; i < end; i++) q3_rows_one_item((const Q3RowsHeadArgs *)arg, thread_id, i);
+}
+
+/* The read phase for n_tokens rows (one row: the single-token path). The
+ * pool takes it once the rows hold min_ctx positions of context in all
+ * (--attn-parallel-min-ctx). A whole KV group per item reads each KV row
+ * once per group; it is used when the step has enough groups x rows to keep
+ * every thread busy (two per thread), else one head per item. Returns
+ * TN_ERR_OOM when the score scratch cannot be had. */
+static TernaryError q3_read_phase(Q3RowsHeadArgs *ra, int n_heads, ThreadPool *tp) {
+    int work = 0, max_valid = 1;
+    for (int k = 0; k < ra->n_tokens; k++) {
+        int v = sw_valid_count(&ra->states[k]->sw, ra->pos_arr[k]);
+        work += v;
+        if (v > max_valid) max_valid = v;
+    }
+    const int min_ctx = attn_parallel_min_ctx_get();
+    const int pooled = tp && min_ctx > 0 && work >= min_ctx;
+    const int threads = pooled ? tp->num_threads : 1;
+    const int n_groups = n_heads / ra->kv_mul;
+    ra->group = (long long)n_groups * ra->n_tokens >= 2LL * threads ? ra->kv_mul : 1;
+    ra->n_units = n_heads / ra->group;
+    ra->att_stride = (max_valid + 15) & ~15;
+    ra->att = (float *)tn_thread_buf(&s_q3_att_buf, (size_t)threads * (size_t)ra->group *
+                                                    (size_t)ra->att_stride * sizeof(float));
+    if (!ra->att) return TN_ERR_OOM;
+    const int items = ra->n_units * ra->n_tokens;
+    if (pooled && items > 1) threadpool_dispatch_chunked(tp, q3_rows_items_task, ra, items, 1);
+    else                     q3_rows_items_task(ra, 0, 0, items);
+    return TN_OK;
 }
 
 void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
@@ -201,18 +246,16 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     }
 
     /* Step 6: attention per head (scores + softmax + weighted sum), the
-     * row path's head function on this one row; heads spread over the pool
-     * once the context is long enough (--attn-parallel-min-ctx). */
+     * row path's read phase on this one row. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     {
         RunState *const one[1] = { s };
         Q3RowsHeadArgs ra = { one, &pos, q_buf, attn_concat, layer, 1, head_dim, kv_mul,
-                              q_width, 1.0f / sqrtf((float)head_dim) };
-        int min_ctx = attn_parallel_min_ctx_get();
-        if (tp && n_heads > 1 && min_ctx > 0 && sw_valid_count(&s->sw, pos) >= min_ctx)
-            threadpool_dispatch(tp, q3_rows_heads_task, &ra, n_heads);
-        else
-            q3_rows_heads_task(&ra, 0, 0, n_heads);
+                              q_width, 1.0f / sqrtf((float)head_dim), 0, 0, 0, NULL };
+        /* shortcut: an OOM for the score scratch leaves this layer's attention
+         * output stale (this function returns void; the row path reports
+         * TN_ERR_OOM); give it an error return if a caller ever needs one. */
+        (void)q3_read_phase(&ra, n_heads, tp);
     }
     if (t_step) {
         tn_step_timing_add(TN_STEP_11_ATTN_SCORE,
@@ -380,19 +423,16 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
                            tn_step_timing_now_ns() - t_step);
     }
 
-    /* Read phase: heads spread over the pool once there is enough context,
-     * like attention_forward_rows(). */
+    /* Read phase: (KV group or head, row) items over the pool. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     {
         Q3RowsHeadArgs ra = { states, pos_arr, q_buf_all, attn_concat_all, layer, n_tokens,
-                              head_dim, kv_mul, q_width, 1.0f / sqrtf((float)head_dim) };
-        int work = 0;
-        for (int k = 0; k < n_tokens; k++) work += sw_valid_count(&states[k]->sw, pos_arr[k]);
-        int min_ctx = attn_parallel_min_ctx_get();
-        if (tp && n_heads > 1 && min_ctx > 0 && work >= min_ctx)
-            threadpool_dispatch(tp, q3_rows_heads_task, &ra, n_heads);
-        else
-            q3_rows_heads_task(&ra, 0, 0, n_heads);
+                              head_dim, kv_mul, q_width, 1.0f / sqrtf((float)head_dim),
+                              0, 0, 0, NULL };
+        if (q3_read_phase(&ra, n_heads, tp) != TN_OK) {
+            free(q_buf_all); free(k_buf_all); free(v_buf_all); free(attn_concat_all);
+            return TN_ERR_OOM;
+        }
     }
     if (t_step) {
         tn_step_timing_add(TN_STEP_11_ATTN_SCORE,

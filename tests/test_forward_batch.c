@@ -25,6 +25,8 @@
 #include "kv_cache/kv_pool.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
+#include "transformer/attn_tiled.h"
+#include "threading/thread_pool.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -732,6 +734,40 @@ static void test_qwen3moe_multi_matches_sequential(void) {
      * batched kernel here and the single-token one in the reference, whose
      * sums round differently. e2e_parallel checks the text on a real model. */
     TEST_ASSERT(ok, "each QK-norm row equals its own sequence's sequential forward");
+    /* The same four rows one per call, on states with the same histories:
+     * the bits of the 4-row step. A one-row call reads the KV per head, the
+     * 4-row call per KV group (both query heads of the fixture's one KV
+     * head at once), so this holds the grouped read to the per-head one. */
+    RunState one[3];
+    for (int i = 0; i < 3; i++) {
+        TEST_ASSERT(run_state_alloc_model(&one[i], &cfg, &mc, cfg.seq_len) == TN_OK, "one-row state");
+        sw_init(&one[i].sw, cfg.seq_len, 0);
+    }
+    for (int p = 0; p < 3; p++) transformer_forward(ha[p], p, &cfg, &w, &one[0], &mc, NULL);
+    transformer_forward(3, 0, &cfg, &w, &one[1], &mc, NULL);
+    RunState *st1[4] = {&one[0], &one[1], &one[2], &one[2]};
+    /* Pass 1 on a 2-thread pool with the read phase pooled from 1 position:
+     * 4 rows x 1 KV group is 2 items per thread, so it reads by group, each
+     * thread scoring into its own slice. Rewriting the same positions'
+     * KV with the same values leaves the states as they were. */
+    ThreadPool *tp2 = threadpool_create(2);
+    const int min_ctx0 = attn_parallel_min_ctx_get();
+    for (int pass = 0; pass < 2; pass++) {
+        ThreadPool *tp = pass ? tp2 : NULL;
+        if (pass) attn_parallel_min_ctx_set(1);
+        float g4[4][Q3_VOCAB], got1[4][Q3_VOCAB];
+        int one_ok = transformer_forward_multi(tokens, pos, st, 4, &cfg, &w, &sb, &mc, tp,
+                                               (float *)g4) == TN_OK;
+        for (int k = 0; k < 4; k++)
+            one_ok &= transformer_forward_multi(&tokens[k], &pos[k], &st1[k], 1, &cfg, &w, &sb,
+                                                &mc, tp, got1[k]) == TN_OK;
+        TEST_ASSERT(one_ok && memcmp(g4, got1, sizeof(g4)) == 0 && memcmp(g4, got, sizeof(g4)) == 0,
+                    pass ? "a 4-row QK-norm step == the rows one per step (bits; 2-thread pool)"
+                         : "a 4-row QK-norm step == the rows one per step (bits; grouped KV read)");
+    }
+    attn_parallel_min_ctx_set(min_ctx0);
+    threadpool_destroy(tp2);
+    for (int i = 0; i < 3; i++) run_state_free_model(&one[i], &cfg, &mc);
     float w2[Q3_VOCAB], g2[Q3_VOCAB];
     memcpy(w2, transformer_forward(1, 4, &cfg, &w, &ref[0], &mc, NULL), sizeof(w2));
     memcpy(g2, transformer_forward(1, 4, &cfg, &w, &mul[0], &mc, NULL), sizeof(g2));
