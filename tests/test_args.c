@@ -5,6 +5,7 @@
  * CLI-arg test sweep (a real but separate coverage gap, out of scope here). */
 #include "test_harness.h"
 #include "cli/args.h"
+#include "api/server_config.h"
 #include <string.h>
 
 /* --max-n: default, a value, and the 1..CHAT_MAX_N range. */
@@ -18,6 +19,22 @@ static void test_max_n(void) {
     TEST_ASSERT(parse_args(&args, 5, a1) == TN_OK && args.max_n == 16, "--max-n 16");
     TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--max-n 0 is rejected");
     TEST_ASSERT_EQ(parse_args(&args, 5, a3), TN_ERR_INVALID_CONFIG, "--max-n 65 is rejected");
+}
+
+/* ROADMAP 3.6 (2026-11-17): --max-batched-tokens is --parallel-batch's
+ * vLLM name; --max-seqs caps the sequences per batched pass. */
+static void test_max_batched_tokens_and_max_seqs(void) {
+    CliArgs args;
+    char *a0[] = {"prog", "--model", "m.gguf"};
+    char *a1[] = {"prog", "--model", "m.gguf", "--max-batched-tokens", "64", "--max-seqs", "4"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--max-batched-tokens", "0"};
+    char *a3[] = {"prog", "--model", "m.gguf", "--max-seqs", "-1"};
+    TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && args.parallel_batch == DAVROS_PARALLEL_BATCH_DEFAULT &&
+                args.max_seqs == 0, "defaults: 128 tokens per pass, every sequence");
+    TEST_ASSERT(parse_args(&args, 7, a1) == TN_OK && args.parallel_batch == 64 && args.max_seqs == 4,
+                "--max-batched-tokens 64 --max-seqs 4");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--max-batched-tokens 0 is rejected");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a3), TN_ERR_INVALID_CONFIG, "--max-seqs -1 is rejected");
 }
 
 static void test_draft_model_flag_sets_path(void) {
@@ -122,5 +139,6 @@ int main(void) {
     RUN_TEST(test_spec_length_missing_value_rejected);
     RUN_TEST(test_draft_model_missing_value_rejected);
     RUN_TEST(test_max_n);
+    RUN_TEST(test_max_batched_tokens_and_max_seqs);
     TEST_SUMMARY();
 }

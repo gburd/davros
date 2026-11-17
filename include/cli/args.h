@@ -120,7 +120,8 @@ typedef struct {
     int    max_connections;    /* --max-connections <N>: open connections (256) */
     int    step_timeout_s;     /* --step-timeout <s>: hung device job limit (300; 0 = off) */
     int    parallel;           /* --parallel <N>: chat requests served at once (1) */
-    int    parallel_batch;     /* --parallel-batch <N>: rows per batched pass (128) */
+    int    parallel_batch;     /* --max-batched-tokens (--parallel-batch) <N>: rows per batched pass (128) */
+    int    max_seqs;           /* --max-seqs <N>: sequences per batched pass (0 = all running) */
     int    best_of;            /* --best-of <N>: candidates, keep most likely (1) */
     int    best_of_max;        /* --best-of-max <N>: per-request cap (server, 8) */
     int    max_n;              /* --max-n <N>: largest "n" a request may ask for (server, 8) */

@@ -247,7 +247,9 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "requested"); jb_int(&jb, ctx ? ctx->server_config.parallel : 1);
     jb_raw(&jb, ","); jb_key(&jb, "batch_tokens");
     jb_int(&jb, ctx ? ctx->server_config.parallel_batch : DAVROS_PARALLEL_BATCH_DEFAULT);
+    jb_raw(&jb, ","); jb_key(&jb, "max_seqs"); jb_int(&jb, ctx ? ctx->server_config.max_seqs : 0);
     jb_raw(&jb, ","); jb_key(&jb, "kv_budget_tokens"); jb_int(&jb, ctx ? ctx->parallel_kv_budget : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "kv_block_tokens"); jb_int(&jb, ctx ? ctx->parallel_kv_block : 0);
     jb_raw(&jb, ","); jb_key(&jb, "max"); jb_int(&jb, DAVROS_PARALLEL_MAX);
     jb_raw(&jb, ","); jb_key(&jb, "batch_tokens_max"); jb_int(&jb, DAVROS_PARALLEL_BATCH_MAX);
     jb_raw(&jb, ","); jb_key(&jb, "note"); jb_str(&jb, ctx ? ctx->parallel_note : NULL);

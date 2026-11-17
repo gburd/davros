@@ -76,6 +76,8 @@ static const DavrosCfgKey g_schema[] = {
     { "step-timeout",    DAVROS_CFG_INT,    "server", "Seconds one generation step may run before the server exits (0 = never)", NULL, 0, DAVROS_STEP_TIMEOUT_MAX, 0 },
     { "parallel",        DAVROS_CFG_INT,    "server", "Chat requests served at once (1 = one at a time)", NULL, 1, DAVROS_PARALLEL_MAX, 0 },
     { "parallel-batch",  DAVROS_CFG_INT,    "server", "Tokens per batched forward pass with --parallel", NULL, 1, DAVROS_PARALLEL_BATCH_MAX, 0 },
+    { "max-batched-tokens", DAVROS_CFG_INT, "server", "Tokens per batched forward pass (same as parallel-batch)", NULL, 1, DAVROS_PARALLEL_BATCH_MAX, 0 },
+    { "max-seqs",        DAVROS_CFG_INT,    "server", "Requests that get tokens in one batched pass (0 = all)", NULL, 0, DAVROS_PARALLEL_MAX, 0 },
     { "max-tokens-limit", DAVROS_CFG_INT,   "server", "Per-request max_tokens cap (0 = context)", NULL, 0, 16777216, 0 },
     { "best-of-max",     DAVROS_CFG_INT,    "server", "Largest best_of a request may ask for", NULL, 1, BEST_OF_N_MAX, 0 },
     { "max-n",           DAVROS_CFG_INT,    "server", "Most choices (n) one request may ask for", NULL, 1, CHAT_MAX_N, 0 },

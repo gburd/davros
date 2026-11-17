@@ -10,7 +10,8 @@
  * (a resumed job takes its cached blocks back first) and off (it
  * recomputes everything): every request finishes, its text equals the
  * same request run alone on an unconstrained core, and preemptions
- * happened.
+ * happened. Then (ROADMAP 3.6) the same eight with steps of at most 8 rows
+ * and 3 sequences: the text is unchanged and no step is larger.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -33,6 +34,8 @@ static LoadedModel M;
 static Tokenizer T;
 static ThreadPool *TP;
 static char g_prompt[N][512];
+static int g_peak_rows;          /* most rows any step ran */
+static int g_peak_decode_rows;   /* most rows a step ran once every request decodes */
 
 /* Runs jobs [0, n) of the prompts through bc, all added at once (alone: one
  * at a time), and collects their text. Returns how many finished. */
@@ -63,6 +66,12 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
             if (alone) break;
         }
         batch_core_iterate(bc);
+        int rows = batch_core_last_rows(bc, 0), all_decoding = 1;
+        if (rows > g_peak_rows) g_peak_rows = rows;
+        for (int i = 0; i < N; i++) all_decoding &= text[i][0] != '\0';
+        /* Every request past its prompt: the step's rows were decode rows,
+         * one per sequence it served. */
+        if (all_decoding && rows > g_peak_decode_rows) g_peak_decode_rows = rows;
         for (int i = 0; i < N; i++) {
             BatchCoreJob *j = &jobs[i];
             size_t used = strlen(text[i]);
@@ -82,13 +91,16 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
     return finished;
 }
 
+static int g_rows = 32, g_max_seqs;
+
 static BatchCore *core(long long budget) {
     static PrefixCache pc;
     prefix_cache_free(&pc);
     prefix_cache_init(&pc, M.state->max_seq_len);
     BatchCoreOptions o;
     memset(&o, 0, sizeof(o));
-    o.n_slots = N; o.max_batch_rows = 32; o.groups = 1; o.kv_budget_tokens = budget;
+    o.n_slots = N; o.max_batch_rows = g_rows; o.groups = 1; o.kv_budget_tokens = budget;
+    o.max_seqs = g_max_seqs;
     return batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
 }
 
@@ -148,6 +160,21 @@ int main(void) {
         TEST_ASSERT(same, use_cache ? "text with preemption == text alone (block cache on)"
                                     : "text with preemption == text alone (full recompute)");
         TEST_ASSERT_EQ(batch_core_kv_committed(bc), 0, "every block back in the pool");
+        batch_core_destroy(bc);
+    }
+    /* ROADMAP 3.6: --max-batched-tokens 8 and --max-seqs 3 bound every
+     * step, and the text is still each request's alone. */
+    g_rows = 8; g_max_seqs = 3; g_peak_rows = g_peak_decode_rows = 0;
+    bc = core(0);
+    TEST_ASSERT(bc != NULL, "core with 8 rows and 3 sequences per step");
+    if (bc) {
+        TEST_ASSERT_EQ(run(bc, 1, 0, got), N, "every request finishes with small steps");
+        int same = 1;
+        for (int i = 0; i < N; i++) same &= strcmp(ref[i], got[i]) == 0;
+        TEST_ASSERT(same, "text with 8-row, 3-sequence steps == text alone");
+        TEST_ASSERT(g_peak_rows <= 8, "no step ran more than --max-batched-tokens rows");
+        TEST_ASSERT(g_peak_decode_rows > 0 && g_peak_decode_rows <= 3,
+                    "a decode step served at most --max-seqs sequences");
         batch_core_destroy(bc);
     }
     tokenizer_free(&T);

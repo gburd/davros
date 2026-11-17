@@ -74,6 +74,7 @@ typedef struct {
     int             parallel_slots;
     const char     *parallel_note;
     long long       parallel_kv_budget;
+    int             parallel_kv_block;    /* positions per KV block, 0: contiguous slots */
 
     /* Server state (filled by api_server_start) */
     int   server_fd;            /* listening socket fd, -1 when stopped */

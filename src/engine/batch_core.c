@@ -199,6 +199,8 @@ long long batch_core_kv_budget(const BatchCore *bc) { return bc ? bc->opt.kv_bud
 
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? atomic_load(&bc->preemptions) : 0; }
 
+int batch_core_kv_block(const BatchCore *bc) { return bc && bc->paged ? bc->pool.block_size : 0; }
+
 /* Gives slot sl's KV memory back; returns the positions released. */
 static long long slot_free_kv(BatchCore *bc, Slot *sl) {
     if (!bc->paged) return bc->opt.n_parts ? 0 : run_state_kv_release(sl->s, bc->cfg);
@@ -631,7 +633,7 @@ static int plan(BatchCore *bc, int gi) {
     Group *gr = &bc->grp[gi];
     int n_slots = bc->opt.n_slots, cap = bc->opt.max_batch_rows;
     int *order = gr->order, *count = gr->count;
-    int n_order = 0, rows = 0;
+    int n_order = 0, rows = 0, max_seqs = bc->opt.max_seqs > 0 ? bc->opt.max_seqs : n_slots;
     memset(count, 0, (size_t)n_slots * sizeof(int));
 
     /* Decode rows first (one each), so generation never waits behind a
@@ -645,7 +647,7 @@ static int plan(BatchCore *bc, int gi) {
                 if (gen_session_needs_logits(&sl->job->g) != (pass == 0)) continue;
                 if (pick < 0 || sl->admit_seq < bc->slots[pick].admit_seq) pick = i;
             }
-            if (pick < 0 || rows >= cap) break;
+            if (pick < 0 || rows >= cap || n_order >= max_seqs) break;
             const GenSession *g = &bc->slots[pick].job->g;
             int n = gen_session_input_rows(g, gr->row_tok + rows, gr->row_pos + rows, cap - rows);
             if (n > 0 && bc->paged) {

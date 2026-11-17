@@ -99,6 +99,10 @@ typedef struct {
      * contexts). Contiguous regardless with device parts, for Qwen3's
      * wide-head cache and with --kv-offload. */
     int        kv_block_size;
+    /* Sequences that get rows in one step, at most (0: every running one;
+     * --max-seqs, ROADMAP 3.6), oldest first as every step: decode rows,
+     * then prompt chunks, up to max_batch_rows rows. */
+    int        max_seqs;
 } BatchCoreOptions;
 
 /* 2026-11-17: 16 positions per block, as vLLM's CPU default; measured
@@ -198,5 +202,9 @@ long long batch_core_kv_budget(const BatchCore *bc);
  * running job's next row, so the newest running job gave its blocks back
  * and was recomputed later). Any thread. */
 long long batch_core_preemptions(const BatchCore *bc);
+
+/* Positions per KV block of the slots' pool, 0 when the slots keep
+ * contiguous KV. */
+int batch_core_kv_block(const BatchCore *bc);
 
 #endif /* DAVROS_ENGINE_BATCH_CORE_H */

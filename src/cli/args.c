@@ -157,8 +157,11 @@ void print_usage(const char *prog_name) {
     printf("  --parallel <N>      Serve up to N chat requests at once, batched into one\n");
     printf("                      forward pass per token (default: 1 = one at a time;\n");
     printf("                      max %d). Dense models only; others stay sequential.\n", DAVROS_PARALLEL_MAX);
-    printf("  --parallel-batch <N> Tokens per batched pass: every active reply's next\n");
-    printf("                      token plus a chunk of waiting prompts (default: %d)\n", DAVROS_PARALLEL_BATCH_DEFAULT);
+    printf("  --max-batched-tokens <N> Tokens per batched pass: every active reply's next\n");
+    printf("                      token, then chunks of waiting prompts, so no pass is\n");
+    printf("                      larger (default: %d; --parallel-batch is the same)\n", DAVROS_PARALLEL_BATCH_DEFAULT);
+    printf("  --max-seqs <N>      Requests that get tokens in one batched pass, at most;\n");
+    printf("                      oldest first, the others wait (default: 0 = all of --parallel)\n");
     printf("  --ui-title <name>   Brand name shown in the web UI (default: davros)\n");
     printf("  --ui-logo <m>       ascii (default: the block wordmark of --ui-title, as in the\n");
     printf("                      terminal banner; falls back to text for other letters) | text\n");
@@ -341,6 +344,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->step_timeout_s = DAVROS_STEP_TIMEOUT_DEFAULT;
     args->parallel = 1;
     args->parallel_batch = DAVROS_PARALLEL_BATCH_DEFAULT;
+    args->max_seqs = 0;
     args->best_of_max = BEST_OF_MAX_DEFAULT;
     args->max_n = CHAT_MAX_N_DEFAULT;
     memset(&args->mcts, 0, sizeof(args->mcts));
@@ -585,10 +589,18 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 fprintf(stderr, "Error: --parallel must be 1..%d\n", DAVROS_PARALLEL_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
-        } else if (strcmp(argv[i], "--parallel-batch") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "--parallel-batch") == 0 ||
+                    strcmp(argv[i], "--max-batched-tokens") == 0) && i + 1 < argc) {
+            const char *flag = argv[i];
             args->parallel_batch = atoi(argv[++i]);
             if (args->parallel_batch < 1 || args->parallel_batch > DAVROS_PARALLEL_BATCH_MAX) {
-                fprintf(stderr, "Error: --parallel-batch must be 1..%d\n", DAVROS_PARALLEL_BATCH_MAX);
+                fprintf(stderr, "Error: %s must be 1..%d\n", flag, DAVROS_PARALLEL_BATCH_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--max-seqs") == 0 && i + 1 < argc) {
+            args->max_seqs = atoi(argv[++i]);
+            if (args->max_seqs < 0 || args->max_seqs > DAVROS_PARALLEL_MAX) {
+                fprintf(stderr, "Error: --max-seqs must be 0..%d\n", DAVROS_PARALLEL_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--best-of") == 0 && i + 1 < argc) {

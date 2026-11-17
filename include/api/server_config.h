@@ -84,7 +84,8 @@ typedef struct {
     int              max_connections;  /* --max-connections: open client connections at once */
     int              step_timeout_s;   /* --step-timeout: hung-device limit, 0 = off */
     int              parallel;        /* --parallel: chat requests served at once (1 = sequential) */
-    int              parallel_batch;  /* --parallel-batch: rows per batched forward pass */
+    int              parallel_batch;  /* --max-batched-tokens (--parallel-batch): rows per batched pass */
+    int              max_seqs;        /* --max-seqs: sequences per batched pass (0 = every running one) */
     int              best_of;     /* --best-of: default candidates per request (1 = off) */
     int              best_of_max; /* --best-of-max: per-request cap */
     int              max_n;       /* --max-n: most choices ("n") per request */

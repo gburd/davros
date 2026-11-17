@@ -30,6 +30,7 @@ static const struct { const char *json, *key; } g_map[] = {
     { "ui_title",           "ui-title" },
     { "parallel",           "parallel" },
     { "parallel_batch",     "parallel-batch" },
+    { "max_seqs",           "max-seqs" },
 };
 #define N_MAP ((int)(sizeof(g_map) / sizeof(g_map[0])))
 

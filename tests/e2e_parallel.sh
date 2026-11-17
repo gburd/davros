@@ -157,29 +157,42 @@ stop_server
 # --- Preemption (ROADMAP 3.3c): a KV pool of one 256-position context for
 # N requests that each grow past 80 positions. Running requests are
 # preempted and recomputed; every one is answered with the sequential text.
+# Then (ROADMAP 3.6) steps of at most 16 tokens for 3 requests.
+run_all() {   # tag: N concurrent requests -> $TMP/<tag>$i.json; prints "ok same"
+    local tag=$1 pids='' ok=1 same=1
+    for i in $(seq 1 "$N"); do
+        curl -s -o "$TMP/$tag$i.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+            -H "Content-Type: application/json" -d "$(body "$i")" > "$TMP/$tag$i.code" &
+        pids="$pids $!"
+    done
+    # shellcheck disable=SC2086  # a list of pids
+    wait $pids
+    for i in $(seq 1 "$N"); do
+        [ "$(cat "$TMP/$tag$i.code")" = "200" ] || ok=0
+        [ "$(content "$TMP/$tag$i.json")" = "$(content "$TMP/seq$i.json")" ] || {
+            same=0
+            echo "    request $i: sequential=$(content "$TMP/seq$i.json" | head -c 80)" >&2
+            echo "    request $i: $tag       =$(content "$TMP/$tag$i.json" | head -c 80)" >&2
+        }
+    done
+    echo "$ok $same"
+}
 start_server "$MODEL" --parallel "$N" --queue-size 8 --ctx-size 256 --kv-ram-fraction 0.00001 || exit 1
-PIDS=
-for i in $(seq 1 "$N"); do
-    curl -s -o "$TMP/pre$i.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
-        -H "Content-Type: application/json" -d "$(body "$i")" > "$TMP/pre$i.code" &
-    PIDS="$PIDS $!"
-done
-# shellcheck disable=SC2086  # a list of pids
-wait $PIDS
-ok=1; same=1
-for i in $(seq 1 "$N"); do
-    [ "$(cat "$TMP/pre$i.code")" = "200" ] || ok=0
-    [ "$(content "$TMP/pre$i.json")" = "$(content "$TMP/seq$i.json")" ] || {
-        same=0
-        echo "    request $i: sequential=$(content "$TMP/seq$i.json" | head -c 80)"
-        echo "    request $i: preempted =$(content "$TMP/pre$i.json" | head -c 80)"
-    }
-done
+res=$(run_all pre)
 pre=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_preemptions_total /{print $2}')
-if [ $ok = 1 ] && [ $same = 1 ] && [ "${pre:-0}" -gt 0 ]; then
+if [ "$res" = "1 1" ] && [ "${pre:-0}" -gt 0 ]; then
     pass "a pool for one context answers $N requests with the sequential text ($pre preemptions)"
 else
-    fail "small pool: all 200 $ok, text same $same, preemptions ${pre:-none}"
+    fail "small pool: all 200 and same text '$res', preemptions ${pre:-none}"
+fi
+stop_server
+start_server "$MODEL" --parallel "$N" --queue-size 8 --max-batched-tokens 16 --max-seqs 3 || exit 1
+cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["batch_tokens"], p["max_seqs"], p["kv_block_tokens"])')
+res=$(run_all cap)
+if [ "$cfg" = "16 3 16" ] && [ "$res" = "1 1" ]; then
+    pass "16 tokens and 3 requests per pass (/v1/config): $N requests, the sequential text"
+else
+    fail "--max-batched-tokens 16 --max-seqs 3: /v1/config '$cfg' (want '16 3 16'), all 200 and same text '$res'"
 fi
 stop_server
 

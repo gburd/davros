@@ -204,9 +204,14 @@ CORS (`--cors`, `--cors-origin <origin>`, repeatable or `*`) and API-key auth (`
 <key>`, checked via `Authorization: Bearer <key>`) are both **off by default** — enable them
 explicitly for anything beyond loopback experimentation. By default one chat completion runs at
 a time; `--parallel N` lets up to N run together, batched into one forward pass per token
-(`--parallel-batch` sets how many tokens that pass may carry, default 128). Settings → Server
-defaults shows how many requests the server answers at once (and why fewer, for models that cannot
-batch) and saves both values for the next start. Requests that need the whole engine (an image,
+(`--max-batched-tokens`, also spelled `--parallel-batch`, sets how many tokens that pass may carry,
+default 128: every replying request's next token first, then chunks of waiting prompts, so a long
+prompt never makes one pass larger; `--max-seqs N` caps the requests one pass serves, oldest
+first). The requests share one pool of 16-token KV blocks sized by `--kv-ram-fraction`; a prompt
+reuses the blocks it shares with any earlier request, and when the pool runs out the most recently
+started request is paused and recomputed later (`davros_preemptions_total` in `/metrics`).
+Settings → Server defaults shows how many requests the server answers at once (and why fewer, for
+models that cannot batch) and saves these values for the next start. Requests that need the whole engine (an image,
 `best_of`, tree search) wait for the others and run alone. When every slot is busy a request gets
 `429 Too Many Requests`; start the server with `--queue-size N` (and optionally
 `--queue-timeout S`) to let up to N requests wait their turn instead (the web UI shows the queue

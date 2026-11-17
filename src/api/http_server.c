@@ -3042,6 +3042,7 @@ static void start_parallel(ApiContext *ctx) {
         BatchCoreOptions o;
         memset(&o, 0, sizeof(o));
         o.n_slots = want; o.max_batch_rows = rows; o.kv_budget_tokens = budget; o.groups = 1;
+        o.max_seqs = ctx->server_config.max_seqs;
         static int route_part[3], route_slot[3];
         if (ctx->n_parts) {
             o.ops = ctx->part_ops;
@@ -3084,6 +3085,7 @@ static void start_parallel(ApiContext *ctx) {
             /* Paged, the pool's positions; else the budget computed above. */
             long long pool = batch_core_kv_budget(ctx->engine.core);
             ctx->parallel_kv_budget = pool > 0 ? pool : budget;
+            ctx->parallel_kv_block = batch_core_kv_block(ctx->engine.core);
         } else {
             ctx->parallel_note = "could not allocate the parallel slots (out of memory?)";
         }

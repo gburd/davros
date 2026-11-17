@@ -950,6 +950,7 @@ int main(int argc, char **argv) {
         api_ctx.server_config.queue_timeout_s = args.queue_timeout_s;
         api_ctx.server_config.parallel = args.parallel;
         api_ctx.server_config.parallel_batch = args.parallel_batch;
+        api_ctx.server_config.max_seqs = args.max_seqs;
         api_ctx.server_config.client_timeout_s = args.client_timeout_s;
         api_ctx.server_config.max_connections = args.max_connections;
         api_ctx.server_config.step_timeout_s = args.step_timeout_s;

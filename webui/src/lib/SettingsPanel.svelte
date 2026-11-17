@@ -34,11 +34,13 @@
   $: par = features.parallel ?? null;
   let parallel = null;
   let parallelBatch = null;
-  $: if (parallel === null && par) { parallel = par.requested; parallelBatch = par.batch_tokens; }
+  let maxSeqs = null;
+  $: if (parallel === null && par) { parallel = par.requested; parallelBatch = par.batch_tokens; maxSeqs = par.max_seqs ?? 0; }
   $: parallelChanges = par
     ? [
         ...(parallel !== par.requested ? [{ key: 'parallel', value: parallel }] : []),
         ...(parallelBatch !== par.batch_tokens ? [{ key: 'parallel_batch', value: parallelBatch }] : []),
+        ...(maxSeqs !== (par.max_seqs ?? 0) ? [{ key: 'max_seqs', value: maxSeqs }] : []),
       ]
     : [];
   let saving = false;
@@ -203,6 +205,8 @@
           <NumberField label="Tokens per batched pass" bind:value={parallelBatch}
                        range={{ min: 1, max: par.batch_tokens_max, step: 1 }}
                        hint="How much of waiting prompts is read per step while others are replying." />
+          <NumberField label="Requests per pass" bind:value={maxSeqs} range={{ min: 0, max: par.max, step: 1 }}
+                       hint="Requests that get a token in one step, oldest first; the rest wait their turn. 0 = all." />
           <button class="link-btn" disabled={saving || !parallelChanges.length}
                   on:click={() => saveAll(parallelChanges)}
                   title="Write to {cfgInfo.path}; applies when the server restarts">Save for next start</button>
