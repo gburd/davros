@@ -154,21 +154,27 @@ static void event_names(const char *sse, char *out, size_t n, int *seq_ok) {
     }
 }
 
-static char *cat3(char *a, char *b, char *c) {
-    size_t n = (a ? strlen(a) : 0) + (b ? strlen(b) : 0) + (c ? strlen(c) : 0) + 1;
-    char *r = (char *)calloc(n, 1);
-    if (a) strcat(r, a);
-    if (b) strcat(r, b);
-    if (c) strcat(r, c);
-    free(a); free(b); free(c);
-    return r;
+/* Appends part (taken) to *acc. The parts are made one statement at a
+ * time: as function arguments their order would be unspecified (gcc
+ * evaluates right to left). */
+static void append(char **acc, char *part) {
+    size_t a = *acc ? strlen(*acc) : 0, b = part ? strlen(part) : 0;
+    char *r = (char *)realloc(*acc, a + b + 1);
+    if (!r) { free(part); return; }
+    memcpy(r + a, part ? part : "", b + 1);
+    *acc = r;
+    free(part);
 }
 
 static void test_reply_events(void) {
     DialectInfo info = { DIALECT_RESPONSES, 1, "resp-x", "m", 1, NULL };
     DialectOut *d = dialect_out_new(&info);
-    char *s = cat3(dialect_out_reasoning(d, "think"), dialect_out_text(d, "Hi"), dialect_out_text(d, "!"));
-    s = cat3(s, dialect_out_tool_call(d, "c1", "w", "{\"a\":1}"), dialect_out_end(d, "tool_calls", 5, 3, 0));
+    char *s = NULL;
+    append(&s, dialect_out_reasoning(d, "think"));
+    append(&s, dialect_out_text(d, "Hi"));
+    append(&s, dialect_out_text(d, "!"));
+    append(&s, dialect_out_tool_call(d, "c1", "w", "{\"a\":1}"));
+    append(&s, dialect_out_end(d, "tool_calls", 5, 3, 0));
     char names[2048];
     int ok;
     event_names(s, names, sizeof(names), &ok);
@@ -192,7 +198,10 @@ static void test_reply_events(void) {
 
     info.dialect = DIALECT_MESSAGES;
     d = dialect_out_new(&info);
-    s = cat3(dialect_out_text(d, "Hi"), dialect_out_tool_call(d, "tu1", "w", "{}"), dialect_out_end(d, "tool_calls", 5, 3, 0));
+    s = NULL;
+    append(&s, dialect_out_text(d, "Hi"));
+    append(&s, dialect_out_tool_call(d, "tu1", "w", "{}"));
+    append(&s, dialect_out_end(d, "tool_calls", 5, 3, 0));
     event_names(s, names, sizeof(names), &ok);
     want = "message_start,content_block_start,content_block_delta,content_block_stop,content_block_start,"
            "content_block_delta,content_block_stop,message_delta,message_stop";
