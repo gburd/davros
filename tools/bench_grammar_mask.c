@@ -7,6 +7,12 @@
  * times the GBNF mask for llama.cpp's json.gbnf at the same points. Both
  * JSON masks must agree; the program exits 1 if they do not.
  *
+ * Then the case of the grammar review's F7: a JSON object of strings of
+ * maxLength 1000 (char{0,1000}, as the json_schema converter writes it),
+ * walked one token-sized step at a time through 200 positions of a value,
+ * timing the mask on the calling thread (what the device thread waits for)
+ * and counting the trie walks.
+ *
  * Usage: build/tools/bench_grammar_mask <model.gguf> [reps]   (make bench-grammar)
  */
 #include "sampling/fsm.h"
@@ -51,6 +57,42 @@ static void mask_by_decode(const FSMState *fsm, Tokenizer *t, int prev, float *l
         for (const char *p = piece; ok && *p; p++) ok = json_grammar_step(&g, *p) != JSON_ST_INVALID;
         if (!ok) logits[id] = -1e30f;
     }
+}
+
+static unsigned char *allowed_or_null(unsigned char **p, int n) {
+    if (!*p) *p = (unsigned char *)malloc((size_t)n);
+    return *p;
+}
+
+/* F7: masks along a string value of maxLength 1000. */
+static void bench_bounded(const TnVocabTrie *vt, int vocab, unsigned char *allowed) {
+    static const char *G =
+        "root ::= \"{\" space (p0 \",\" space)? p1 \"}\" space\n"
+        "p0 ::= \"\\\"p0\\\"\" space \":\" space s\n"
+        "p1 ::= \"\\\"p1\\\"\" space \":\" space s\n"
+        "s ::= \"\\\"\" char{0,1000} \"\\\"\" space\n"
+        "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\n"
+        "space ::= | \" \" | \"\\n\" [ \\t]{0,20}\n";
+    char err[256];
+    GbnfGrammar *g = gbnf_compile(G, err, sizeof(err));
+    GbnfState *st = g ? gbnf_state_new(g, err, sizeof(err)) : NULL;
+    if (!st) { printf("bounded: %s\n", err); gbnf_free(g); return; }
+    gbnf_state_accept(st, "{\"p0\": \"", 8);
+    double total = 0, worst = 0;
+    int steps = 200;
+    for (int k = 0; k < steps; k++) {
+        memset(allowed, 0, (size_t)vocab);
+        double s0 = now_us();
+        gbnf_state_allowed(st, vt, allowed);
+        double dt = now_us() - s0;
+        total += dt;
+        if (dt > worst) worst = dt;
+        gbnf_state_accept(st, k % 3 ? "ab" : " ", k % 3 ? 2 : 1);   /* token-sized steps */
+    }
+    printf("maxLength 1000 string, %d steps: %.1f us per mask on this thread (worst %.1f), %llu trie walks\n",
+           steps, total / steps, worst, gbnf_state_walks(st));
+    gbnf_state_free(st);
+    gbnf_free(g);
 }
 
 int main(int argc, char **argv) {
@@ -117,6 +159,7 @@ int main(int argc, char **argv) {
                tg / reps, n_ok);
     }
     printf(bad ? "MISMATCH: %d tokens differ\n" : "decode and trie masks agree\n", bad);
+    bench_bounded(vt, t.vocab_size, allowed_or_null(&allowed, t.vocab_size));
     free(a); free(b); free(allowed);
     gbnf_state_free(gs);
     gbnf_free(g);
