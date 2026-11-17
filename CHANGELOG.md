@@ -145,6 +145,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- `GET /v1/config` no longer lists `tools` under features for a model whose chat template never reads the `tools` variable (bartowski's Mistral-7B-Instruct-v0.3 GGUF carries the template from before tool calls): the tools never reached the prompt, so such a model could not call them. The server now says so in its log the first time a request offers tools, and suggests `--chat-template-file` with a template that renders them (Mistral's own, as llama.cpp ships in `models/templates/`). Mistral-7B-Instruct-v0.3 with that template passes the same tool checks as Qwen3 and Llama 3.2, whole and streamed.
 - A crash on the server's compute or loop thread (an `abort()`) prints libxtc's crash banner, backtrace and proc listing again; the threads were created with SIGABRT blocked, so the process died without them.
 - Top-p sampling on models with a vocabulary of more than 200 000 tokens (Qwen3.5 and Qwen3.6: 248 320) always picked the most likely token, as if the temperature were 0. It now samples as on any other model.
 

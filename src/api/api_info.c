@@ -5,6 +5,7 @@
 #include "api/chat_compile.h"
 #include "reasoning/best_of.h"
 #include "api/chat_request.h"
+#include "api/tool_calls.h"
 #include "sampling/logprob.h"
 #include "sampling/watermark_text.h"
 #include "threading/cache_probe.h"
@@ -227,7 +228,8 @@ char *api_config_json(const ApiContext *ctx) {
     jb_key(&jb, "features"); jb_raw(&jb, "{");
     jb_key(&jb, "json_mode"); jb_bool(&jb, 1);
     jb_raw(&jb, ","); jb_key(&jb, "json_schema"); jb_bool(&jb, 1);
-    jb_raw(&jb, ","); jb_key(&jb, "tools"); jb_bool(&jb, ctx && ctx->tok && ctx->tok->chat_template != NULL);
+    jb_raw(&jb, ","); jb_key(&jb, "tools");
+    jb_bool(&jb, ctx && ctx->tok && tool_template_reads_tools(ctx->tok->chat_template));
     jb_raw(&jb, ","); jb_key(&jb, "watermark"); jb_bool(&jb, 1);
     jb_raw(&jb, ","); jb_key(&jb, "vision"); jb_bool(&jb, vision_enabled(ctx));
     jb_raw(&jb, ","); jb_key(&jb, "cancel"); jb_bool(&jb, 1);

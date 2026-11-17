@@ -9,6 +9,7 @@
 #include "api/json_schema.h"
 #include "api/json_value.h"
 #include "api/json_write.h"
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,15 @@ ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tok && tokenizer_find_id(tok, "[TOOL_CALLS]") >= 0) return TOOL_FMT_MISTRAL;
     if (tok && tokenizer_find_id(tok, "<|python_tag|>") >= 0) return TOOL_FMT_LLAMA3;
     return TOOL_FMT_HERMES;
+}
+
+int tool_template_reads_tools(const char *tmpl) {
+    for (const char *p = tmpl ? strstr(tmpl, "tools") : NULL; p; p = strstr(p + 1, "tools")) {
+        int word_start = p == tmpl || !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
+        int word_end = !(isalnum((unsigned char)p[5]) || p[5] == '_');
+        if (word_start && word_end) return 1;
+    }
+    return 0;
 }
 
 const char *tool_format_name(ToolFormat f) {

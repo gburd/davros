@@ -4,7 +4,9 @@
 # (tests/e2e_tools.py; needs `openai` and `jsonschema`).
 #
 # Usage: tests/e2e_tools.sh <model.gguf> [schema tools reasoning]
-#   E2E_PORT (8099), E2E_PYTHON (~/w/venv/bin/python, else python3).
+#   E2E_PORT (8099), E2E_PYTHON (~/w/venv/bin/python, else python3),
+#   E2E_SERVER_ARGS: more server flags, e.g. --chat-template-file for a GGUF
+#   whose own template does not render tools (bartowski's Mistral-7B v0.3).
 # Not part of `make test` (needs a real model).
 set -u
 
@@ -18,8 +20,9 @@ if [ -z "$PY" ]; then
 fi
 
 LOG=$(mktemp)
+# shellcheck disable=SC2086 # E2E_SERVER_ARGS is a list of flags
 timeout 1200 "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --threads 8 \
-    --no-update-check > "$LOG" 2>&1 &
+    --no-update-check ${E2E_SERVER_ARGS:-} > "$LOG" 2>&1 &
 SERVER_PID=$!
 trap 'kill -TERM $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; rm -f "$LOG"' EXIT
 

@@ -45,6 +45,9 @@ typedef enum {
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
+/* 1 when the template names the `tools` variable (it can show the model
+ * the tools it is offered). */
+int tool_template_reads_tools(const char *chat_template);
 const char *tool_format_name(ToolFormat f);
 
 /* Checks a request's "tools" (legacy: "functions", a list of function

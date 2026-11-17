@@ -175,6 +175,11 @@ with a seed of its own, reported in the `X-Davros-Seed` response header; send it
 fields are ignored. Fields davros does not support get `400` with `error.param` naming
 the field rather than being ignored, e.g., a `response_format` type other than `text`,
 `json_object` and `json_schema`, or a JSON schema keyword outside the supported set.
+Tools reach the model only through its chat template: a GGUF whose template never reads `tools`
+(bartowski's Mistral-7B-Instruct-v0.3 has the template from before tool calls) shows the model
+none, `/v1/config` lists `features.tools` false, and the server log says so. Run it with
+`--chat-template-file` and a template that renders them (e.g., llama.cpp's
+`models/templates/mistralai-Mistral-Nemo-Instruct-2407.jinja`).
 `response_format: {"type": "json_schema", ...}` and `tools` with `tool_choice` `required` or
 a named function constrain the reply with a grammar (see `CHANGELOG.md` for the schema
 subset). The grammar's token mask runs on the device thread, between the batch's forward

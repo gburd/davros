@@ -245,6 +245,14 @@ static void test_detect(void) {
     TEST_ASSERT(tool_format_detect("[AVAILABLE_TOOLS][TOOL_CALLS][", NULL) == TOOL_FMT_MISTRAL, "detect mistral");
     TEST_ASSERT(tool_format_detect("[TOOL_CALLS]{{ name }}[ARGS]", NULL) == TOOL_FMT_MISTRAL_ARGS,
                 "detect mistral args");
+    /* Mistral-7B v0.3's GGUF template (bartowski) never reads tools. */
+    TEST_ASSERT(!tool_template_reads_tools("{{ bos_token }}{% for message in messages %}[INST] "
+                                           "{{ message['content'] }} [/INST]{% endfor %}"),
+                "a template without tools");
+    TEST_ASSERT(!tool_template_reads_tools("{{ toolset }} {{ my_tools }}") && !tool_template_reads_tools(NULL),
+                "tools only as a word");
+    TEST_ASSERT(tool_template_reads_tools("{%- if tools is not none %}") &&
+                tool_template_reads_tools("{{ tools|tojson }}"), "a template that reads tools");
 }
 
 int main(void) {

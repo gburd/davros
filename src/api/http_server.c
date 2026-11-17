@@ -99,6 +99,7 @@
 #include "api/grammar_ref.h"
 #include "api/tool_calls.h"
 #include "api/reasoning_split.h"
+#include <stdatomic.h>
 #include "tokenizer/vocab_trie.h"
 #include "engine/engine.h"
 #include "engine/batch_core.h"
@@ -1080,6 +1081,13 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
     if (!offer) return 0;
     job->gp.tools_json = cj->tools_json;
     cj->tool_fmt = (int)tool_format_detect(tmpl, cj->ctx->tok);
+    /* A template that never reads `tools` (bartowski's Mistral-7B v0.3 GGUF
+     * has the pre-tools one) renders the prompt without them, and the model
+     * cannot know they exist; llama.cpp does the same. Say so once. */
+    static atomic_int warned;
+    if (!tool_template_reads_tools(tmpl) && !atomic_exchange(&warned, 1))
+        fprintf(stderr, "[tools] the chat template does not render `tools`, so the model is not told "
+                        "about them; pass a template that does with --chat-template-file\n");
     return 0;
 }
 

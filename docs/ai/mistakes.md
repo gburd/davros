@@ -33,6 +33,18 @@
 - Prevention: tests take temp paths from the harness, fault with what the platform's guard
   catches, and pace by deadlines, not by counting sleeps.
 
+### 2026-11-17 — Tools offered to a template that never shows them to the model
+- Mistral-7B-Instruct-v0.3 (bartowski's Q4_K_M GGUF) answered a tool request with an invented
+  weather report: its GGUF carries the Mistral template from before tool calls, which renders
+  `[INST] ... [/INST]` and ignores `tools` (18 prompt tokens with or without them). llama.cpp's
+  `--jinja` server does the same on that file. `/v1/config` still listed `features.tools` true
+  for any template.
+- Fix: `tool_template_reads_tools()` (api/tool_calls.c); `features.tools` uses it, and the first
+  request that offers tools to such a template logs a line naming `--chat-template-file`. With
+  Mistral's own tools template the model calls the tool: `tests/e2e_tools.sh` 12/12
+  (`E2E_SERVER_ARGS` passes the flag).
+- Lesson: before blaming a parser for a missing call, look at the rendered prompt
+  (`--verbose` prints it): the tools may never have reached the model.
 ### 2026-11-17 — The block cache keyed a LoRA adapter by its address
 - `cache_extra()` (batch_core.c) used the active `LoRAWeights *` as the block cache's extra key.
   An adapter freed and another loaded at the same address would have matched the first one's
