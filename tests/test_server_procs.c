@@ -30,6 +30,10 @@
  *      (64) gets 400 naming "prompt"; one of 64 ids runs.
  *   6. n 3 with seed INT64_MAX: the choices get seeds INT64_MAX, 0, 1 (the
  *      add wraps within 63 bits; UBSan: no signed overflow).
+ *   7. A json_schema request whose session fails on a grammar limit after
+ *      a few tokens (the fake sets the error as gen_session does): 400 with
+ *      the limit's text and param response_format; streamed, an error event
+ *      with that param, then [DONE].
  */
 #include "test_harness.h"
 #include "api/api_server.h"
@@ -88,6 +92,11 @@ static void fake_exclusive(EngineJob *job, void *ud) {
         if (engine_job_piece(job, piece) && !stubborn) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
         job->stats.completion_tokens++;
         sleep_ms(5);
+    }
+    if (job->prompt && strstr(job->prompt, "grammarlimit")) {
+        job->stats.finish_reason = GEN_FINISH_ERROR;
+        snprintf(job->stats.grammar_error, sizeof(job->stats.grammar_error),
+                 "grammar needs too much work per token");
     }
 }
 
@@ -428,6 +437,24 @@ static void seed_plus_choice_wraps(void) {
     api_server_stop(&CTX);
 }
 
+static void grammar_limit_is_400(void) {
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    static char buf[1 << 16];
+    const char *rf = "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\","
+                     "\"schema\":{\"type\":\"string\"}}}";
+    char body[512];
+    snprintf(body, sizeof(body), "{\"prompt\":\"short grammarlimit\",%s}", rf);
+    TEST_ASSERT(post_read("/v1/completions", body, buf, sizeof(buf)) && refused_naming(buf, "response_format") &&
+                strstr(buf, "too much work per token"), "a grammar limit: 400 param response_format, its text");
+    snprintf(body, sizeof(body), "{\"prompt\":\"short grammarlimit\",\"stream\":true,%s}", rf);
+    int ok = post_read("/v1/completions", body, buf, sizeof(buf));
+    const char *ev = strstr(buf, "data: {\"error\"");
+    TEST_ASSERT(ok && strstr(buf, "HTTP/1.1 200") && ev && strstr(ev, "\"param\":\"response_format\"") &&
+                strstr(ev, "too much work per token") && strstr(ev, "data: [DONE]"),
+                "streamed: an error event naming response_format, then [DONE]");
+    api_server_stop(&CTX);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== server request procs (xtc_gate, xtc_scope) ===\n");
@@ -442,6 +469,7 @@ int main(void) {
     RUN_TEST(fault_with_done_unread);
     RUN_TEST(token_ids_within_both_vocabularies);
     RUN_TEST(seed_plus_choice_wraps);
+    RUN_TEST(grammar_limit_is_400);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }

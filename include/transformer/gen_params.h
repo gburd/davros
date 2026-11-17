@@ -36,6 +36,9 @@ typedef struct {
      * distribution; only filled when GenerationParams.compute_logprobs. */
     double          sum_logprob;
     bool            hit_eos;        /* ended on an end-of-generation token (vs a stop string) */
+    /* Why finish_reason is GEN_FINISH_ERROR when the request's grammar
+     * caused it (a grammar limit, gbnf_state_error); "" otherwise. */
+    char            grammar_error[128];
 } GenerationStats;
 
 /* "stop" | "length" | "cancelled" | "error" — OpenAI finish_reason strings. */

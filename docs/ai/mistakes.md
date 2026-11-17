@@ -5,6 +5,18 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-17 — A grammar limit during generation came back as a bare 500
+- wip/grammar review F6: a schema (anyOf of 200 objects with short strings, on Qwen3's 151k
+  vocabulary) compiled and passed the start-state probe, then failed on GBNF_MAX_WORK at a
+  later token. gen_session logged the reason and ended with GEN_FINISH_ERROR, and the server
+  answered 500 "Generation failed on the server", so a client could not tell its schema was
+  at fault, and a retry failed the same way.
+- Fix: the session copies gbnf_state_error() into GenerationStats.grammar_error, and
+  chat_out_finish answers a failure that carries one with 400 naming response_format (or tools),
+  or in a stream an error event with that param, then [DONE]. test_server_procs case 7.
+- Prevention: a failure caused by the request carries its reason back to the request proc;
+  "see the server log" is for faults of the server.
+
 ### 2026-11-17 — A `$ref` reused a property's rule that happened to share its name
 - wip/grammar review F1: `visit_ref` (json_schema.c) recognised a visited `$ref` by its rule
   name, "ref-" + key, and property rules are named by path, so property `ref` with a member

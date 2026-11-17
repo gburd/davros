@@ -241,6 +241,7 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
         gp->stats->finish_reason = GEN_FINISH_ERROR; /* until generation runs */
         gp->stats->tokens_per_sec = 0.0;
         gp->stats->hit_eos = false;
+        gp->stats->grammar_error[0] = '\0';
     }
 
     stop_matcher_init(&g->stop, gp->stop, gp->n_stop);
@@ -249,11 +250,12 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
      * json_mode is set). Fresh per call -- constrains this one generation. */
     if (g->json_mode) fsm_init(&g->json_fsm);
     if (gp->grammar) {
-        char gerr[160];
+        char gerr[sizeof(((GenerationStats *)0)->grammar_error)];
         g->json_mode = 0;
         g->gbnf = gbnf_state_new(gp->grammar, gerr, sizeof(gerr));
         if (!g->gbnf) {
             fprintf(stderr, "[grammar] %s\n", gerr);
+            if (gp->stats) snprintf(gp->stats->grammar_error, sizeof(gp->stats->grammar_error), "%s", gerr);
             return -1;
         }
     }
@@ -573,7 +575,13 @@ int gen_session_consume(GenSession *g, float *logits) {
                  * and its end is masked (min_tokens, ignore_eos), or a
                  * grammar limit failed the state. */
                 int complete = gbnf_state_can_end(g->gbnf);
-                if (!complete) fprintf(stderr, "[grammar] %s\n", gbnf_state_error(g->gbnf));
+                if (!complete) {
+                    const char *why = gbnf_state_error(g->gbnf);
+                    fprintf(stderr, "[grammar] %s\n", why);
+                    if (gp->stats)
+                        snprintf(gp->stats->grammar_error, sizeof(gp->stats->grammar_error), "%s",
+                                 why[0] ? why : "no token the grammar allows can be sampled");
+                }
                 g->finish = complete ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
                 g->done = 1;
                 return 0;

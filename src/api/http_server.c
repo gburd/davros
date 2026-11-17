@@ -1521,6 +1521,35 @@ static void chat_out_choice_done(ChatOut *o, int idx) {
     }
 }
 
+static void send_invalid(Conn *c, const char *param, const char *why, const char *extra_headers);
+
+/* A choice failed on a limit of the request's grammar (json_schema, tool
+ * calls): the request's fault, so a 400 naming the field with the limit's
+ * text, or in a stream an error event and the end. Returns 1 when sent. */
+static int chat_out_grammar_failed(ChatOut *o) {
+    const char *why = NULL;
+    for (int i = 0; i < o->n && !why; i++)
+        if (o->ch[i].failed && o->ch[i].cj->job.stats.grammar_error[0])
+            why = o->ch[i].cj->job.stats.grammar_error;
+    if (!why) return 0;
+    const char *param = chat_head(o)->req.json_schema ? "response_format" : "tools";
+    char msg[256];
+    snprintf(msg, sizeof(msg), "%s: %s during generation", param, why);
+    if (!o->headers_sent) {
+        send_invalid(o->c, param, msg, o->extra_headers);
+        return 1;
+    }
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "data: {\"error\":{\"message\":"); jb_str(&jb, msg);
+    jb_raw(&jb, ",\"type\":\"invalid_request_error\",\"param\":"); jb_str(&jb, param);
+    jb_raw(&jb, "}}\n\n");
+    int64_t dl = io_deadline(o->ctx);
+    if (sse_event(o->c, jb_finish(&jb), dl) == 0)
+        (void)conn_write_all(o->c->fd, "data: [DONE]\n\n", 14, dl);
+    return 1;
+}
+
 static void chat_out_finish(ChatOut *o) {
     ChatJob *head = chat_head(o);
     EngineJob *job = &head->job;
@@ -1542,6 +1571,7 @@ static void chat_out_finish(ChatOut *o) {
     metrics_add_tokens(&o->ctx->metrics, o->tokens_emitted);
     if (o->client_gone) return;
     if (failed && (!o->headers_sent || o->stream)) {
+        if (chat_out_grammar_failed(o)) return;
         /* Nothing was generated: a session that never started (prompt_tokens
          * still 0) could not render or tokenize its prompt, which happens
          * only when it does not fit the context; one that started failed in
