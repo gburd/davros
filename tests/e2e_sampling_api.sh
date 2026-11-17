@@ -178,8 +178,12 @@ assert got["token"] != lp["token"], (got["token"], lp["token"])
 assert got["logprob"] < lp["logprob"]   # raw: the second most likely token
 '
 # EOS early: a greedy reply that ends before 24 tokens, then min_tokens 24.
-req short chat/completions '{"messages":[{"role":"user","content":"Say yes."}],"max_tokens":64,"temperature":0}'
-req mint chat/completions '{"messages":[{"role":"user","content":"Say yes."}],"max_tokens":64,"temperature":0,"min_tokens":24}'
+# The greedy reply must be short on every host: "Say yes." gave a short
+# reply on the EC2 hosts the test was written on and 41 tokens on floki and
+# arnold (AVX2), whose kernels round differently.
+SHORTQ='"messages":[{"role":"user","content":"What is 2+2? Answer with a number only."}]'
+req short chat/completions "{$SHORTQ,\"max_tokens\":64,\"temperature\":0}"
+req mint chat/completions "{$SHORTQ,\"max_tokens\":64,\"temperature\":0,\"min_tokens\":24}"
 check mint "min_tokens 24 forces a reply the model ends sooner to 24+ tokens" '
 s = json.load(open(sys.argv[1].replace("mint.out", "short.out")))
 assert s["usage"]["completion_tokens"] < 24 and s["choices"][0]["finish_reason"] == "stop", s["usage"]
