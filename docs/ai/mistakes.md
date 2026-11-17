@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-17 — An older request still in its prompt preempted itself for newer decoders
+- Review F1 of wip/paged: `plan()` plans decode rows before prompt chunks, and `plan_blocks`
+  chose its victim among running jobs _not yet planned_ (`newest_unplanned`). When an old job
+  was still prefilling, every newer decoder already had its row and its block, so the old job
+  found no victim and preempted itself; it came back as the newest job and was the first
+  victim again. The header and CHANGELOG described that behaviour instead of vLLM's
+  newest-first order.
+- Fix: the victim is the newest running job whatever the step holds; when it already has
+  rows they are taken back out (`unplan`) and planning starts over. `test_batch_core_preempt`
+  `test_preempt_newest_even_if_planned` (a 200-token prompt beside a newer decoder on 16
+  blocks) fails 2 of 24 checks with the old batch_core.c.
+- Prevention: a victim rule states which jobs it may pick at every point of planning; a rule
+  that depends on what is planned so far depends on the planning order too.
 ### 2026-11-18 — Two DST failures on master: I4 read receive order; a group starved the GPU
 
 - `make check-dst DST_SEEDS=200` failed on master (found by the paged-more review). Seed

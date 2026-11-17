@@ -17,13 +17,12 @@
  *
  * Paged KV (2026-11-17, ROADMAP 3.3): a job starts once the pool has
  * blocks for its prompt; when a running job's next row finds no free
- * block, the newest-admitted running job not yet planned for this step is
- * preempted (the asking job itself when every newer one is planned: decode
- * rows are planned before prompt chunks, so an older job still reading its
- * prompt can be the one preempted, review F1). Its blocks go back (the full
- * ones stay in the block cache), it waits ahead of every new job but one
- * already staged (F2), and when it starts again its KV is recomputed
- * (cached blocks first) and it goes on with the same tokens.
+ * block, the newest-admitted running job is preempted, as in vLLM, even
+ * when its rows are already planned for this step (they are taken back
+ * out), and the asking job itself only when it is the newest. Its blocks
+ * go back (the full ones stay in the block cache), it waits ahead of every
+ * new job but one already staged (F2), and when it starts again its KV is
+ * recomputed (cached blocks first) and it goes on with the same tokens.
  *
  * Groups and devices (2026-11-16, ROADMAP 5.4). With device parts, the
  * active jobs form one group, or two (opt.groups 2, the layer pipeline):

@@ -650,36 +650,66 @@ static void preempt(BatchCore *bc, int idx) {
     atomic_fetch_add(&bc->preemptions, 1);
 }
 
-/* Paged: the newest-admitted running job of group gi with no rows in the
- * step being planned (count[] 0), other than `except`, or -1. */
-static int newest_unplanned(const BatchCore *bc, int gi, const int *count, int except) {
+/* Paged: the newest-admitted running job of group gi other than `except`,
+ * planned for this step or not, or -1. */
+static int newest_running(const BatchCore *bc, int gi, int except) {
     const Group *gr = &bc->grp[gi];
     int pick = -1;
     for (int i = gr->s0; i < gr->s1; i++) {
         const Slot *sl = &bc->slots[i];
-        if (i == except || !sl->job || atomic_load(&sl->job->group) != gi || count[i]) continue;
+        if (i == except || !sl->job || atomic_load(&sl->job->group) != gi) continue;
         if (pick < 0 || sl->admit_seq > bc->slots[pick].admit_seq) pick = i;
     }
     return pick;
 }
 
+/* Takes slot v's rows out of the step group gr is planning (rows and
+ * n_order so far); the rows after them move down. */
+static void unplan(Group *gr, int v, int *count, int *rows, int *n_order) {
+    int first = 0, o = 0;
+    while (gr->order[o] != v) first += count[gr->order[o++]];
+    int n = count[v], tail = *rows - first - n;
+    memmove(gr->row_tok + first, gr->row_tok + first + n, (size_t)tail * sizeof(int));
+    memmove(gr->row_pos + first, gr->row_pos + first + n, (size_t)tail * sizeof(int));
+    memmove(gr->row_state + first, gr->row_state + first + n, (size_t)tail * sizeof(RunState *));
+    memmove(gr->row_slot + first, gr->row_slot + first + n, (size_t)tail * sizeof(int));
+    memmove(gr->part_slot + first, gr->part_slot + first + n, (size_t)tail * sizeof(int));
+    memmove(gr->row_want + first, gr->row_want + first + n, (size_t)tail);
+    memmove(gr->order + o, gr->order + o + 1, (size_t)(*n_order - o - 1) * sizeof(int));
+    (*n_order)--;
+    *rows -= n;
+    count[v] = 0;
+}
+
 /* Paged: blocks for slot pick's next n rows from position first. When the
- * pool runs dry, the newest running job not in this step is preempted, or,
- * when slot pick's job is the newest and nothing else can go, it is.
- * Returns the rows that fit (0: none; *gone set when pick was preempted). */
-static int plan_blocks(BatchCore *bc, int gi, int pick, int first, int n, const int *count, int *gone) {
+ * pool runs dry, the newest-admitted running job goes, as in vLLM: another
+ * one newer than pick's (its rows taken out of the step when it has some
+ * already), or pick's own when it is the newest and not alone. Returns the
+ * rows that fit, or 0 with *replan set when a job was preempted and the
+ * step's rows changed: plan picks again. */
+static int plan_blocks(BatchCore *bc, int gi, int pick, int first, int n, int *count,
+                       int *rows, int *n_order, int *replan) {
     Slot *sl = &bc->slots[pick];
-    *gone = 0;
+    *replan = 0;
     for (;;) {
         int covered = slot_grow(bc, sl, first + n) - first;
         if (covered >= n) return n;
         /* Prefill may go on with what fits; decode needs its one block. */
         if (covered > 0) return covered;
-        int victim = newest_unplanned(bc, gi, count, pick);
-        if (victim >= 0 && bc->slots[victim].admit_seq > sl->admit_seq) { preempt(bc, victim); continue; }
+        int victim = newest_running(bc, gi, pick);
+        if (victim >= 0 && bc->slots[victim].admit_seq > sl->admit_seq) {
+            if (count[victim] > 0) {
+                unplan(&bc->grp[gi], victim, count, rows, n_order);
+                *replan = 1;   /* pick's rows were read in above the rows that moved */
+            }
+            count[victim] = 0;
+            preempt(bc, victim);
+            if (*replan) return 0;
+            continue;
+        }
         if (victim < 0 && atomic_load(&bc->n_active) == 1) return 0;   /* alone: the budget is one context */
         preempt(bc, pick);
-        *gone = 1;
+        *replan = 1;
         return 0;
     }
 }
@@ -709,9 +739,9 @@ static int plan(BatchCore *bc, int gi) {
             int n = gen_session_input_rows(g, gr->row_tok + rows, gr->row_pos + rows, cap - rows);
             if (n > 0 && bc->paged) {
                 /* The rows' positions are consecutive: blocks up to the last. */
-                int gone;
-                n = plan_blocks(bc, gi, pick, gr->row_pos[rows], n, count, &gone);
-                if (gone) continue;
+                int replan;
+                n = plan_blocks(bc, gi, pick, gr->row_pos[rows], n, count, &rows, &n_order, &replan);
+                if (replan) continue;
             }
             if (n <= 0) { count[pick] = -1; continue; }
             for (int k = 0; k < n; k++) {

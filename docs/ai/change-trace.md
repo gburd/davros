@@ -4,6 +4,11 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — Preemption picks the newest running job, planned or not (review F1)
+- `plan_blocks` (engine/batch_core.c): when the pool runs dry the victim is the newest-admitted
+  running job (`newest_running`), and rows it already has in the step are taken back out
+  (`unplan`) before planning goes on; the asking job goes only when it is the newest. Before, an
+  old job still in prefill preempted itself whenever the newer jobs were decoding.
 ### 2026-11-17 — Mamba rows across sequences (ROADMAP 3.1)
 - `mamba_block_forward_rows()` (transformer/mamba.c): row k is `states[k]->mamba` at
   `pos_arr[k]`. The in, x, dt and out projections run once over all rows

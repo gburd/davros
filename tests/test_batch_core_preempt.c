@@ -18,6 +18,13 @@
  * SIMD pool, give each request's text alone. Two of them are in JSON
  * mode, one computes logprobs and one has a stop string, so the state
  * those keep per session is checked too (make test-tsan runs this file).
+ *
+ * Preemption order (review F1, 2026-11-17): an old request still reading
+ * a 200-token prompt and a newer one decoding share a pool of 16 blocks.
+ * Decode rows are planned first, so when the old request's prompt needs
+ * a block the newer request already holds its row in the step. The newer
+ * request must be the one preempted (its row taken back out of the step),
+ * never the older one; both texts equal each request run alone.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -123,6 +130,82 @@ static BatchCore *core(long long budget) {
     return batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
 }
 
+/* Review F1: jobs P (an old one, a 200-token prompt) and E (newer, a
+ * 1-token prompt and 200 tokens to generate) on 2 slots with 2 rows a
+ * step. P prefills one row a step beside E's decode row, so the 16-block
+ * pool runs dry when P's prompt needs its 9th block. Returns 1 when the
+ * texts match the given ones (or fills them when ref), and says in
+ * *pre_p / *pre_e whether each job was ever preempted. */
+#define F1_PROMPT 200
+static int f1_run(long long budget, char text[2][2048], int ref, int *pre_p, int *pre_e) {
+    static int ids[F1_PROMPT], one_id = 1500;
+    static PrefixCache pc;
+    for (int i = 0; i < F1_PROMPT; i++) ids[i] = 100 + (i * 37) % 2000;
+    prefix_cache_free(&pc);
+    prefix_cache_init(&pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = 2; o.max_batch_rows = 2; o.groups = 1; o.kv_budget_tokens = budget;
+    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config,
+                                      &T, TP, &o);
+    if (!bc) return 0;
+    GenerationParams gp[2];
+    GenerationStats st[2];
+    BatchCoreJob jobs[2];
+    atomic_int ab[2];
+    char got[2][2048] = { "", "" };
+    for (int i = 0; i < 2; i++) {
+        memset(&jobs[i], 0, sizeof(jobs[i]));
+        gen_params_default(&gp[i]);
+        gp[i].ignore_eos = true;
+        gp[i].sampler.temperature = 0.0f;
+        gp[i].prompt_ids = i == 0 ? ids : &one_id;
+        gp[i].n_prompt_ids = i == 0 ? F1_PROMPT : 1;
+        gp[i].max_tokens = i == 0 ? 16 : 200;
+        memset(&st[i], 0, sizeof(st[i]));
+        gp[i].stats = &st[i];
+        atomic_store(&ab[i], 0);
+        jobs[i].prompt = "";
+        jobs[i].gp = &gp[i];
+        jobs[i].abort = &ab[i];
+    }
+    *pre_p = *pre_e = 0;
+    int finished = 0;
+    batch_core_add(bc, &jobs[0]);
+    for (int it = 0; finished < 2 && it < 100000; it++) {
+        if (it == 1) batch_core_add(bc, &jobs[1]);   /* E starts once P runs */
+        batch_core_iterate(bc);
+        /* A job that started and is in no group sits in the preempted queue. */
+        if (jobs[0].g.started && atomic_load(&jobs[0].group) < 0) *pre_p = 1;
+        if (jobs[1].g.started && atomic_load(&jobs[1].group) < 0) *pre_e = 1;
+        for (int i = 0; i < 2; i++) {
+            size_t used = strlen(got[i]);
+            for (size_t p = 0; p < jobs[i].out_len; p += strlen(jobs[i].out + p) + 1) {
+                size_t n = strlen(jobs[i].out + p);
+                if (used + n < 2048) { memcpy(got[i] + used, jobs[i].out + p, n + 1); used += n; }
+            }
+            jobs[i].out_len = 0;
+            jobs[i].out_pieces = 0;
+        }
+        while (batch_core_take_done(bc)) finished++;
+    }
+    for (int i = 0; i < 2; i++) free(jobs[i].out);
+    batch_core_destroy(bc);
+    if (finished != 2) return 0;
+    if (ref) { memcpy(text, got, sizeof(got)); return 1; }
+    return strcmp(text[0], got[0]) == 0 && strcmp(text[1], got[1]) == 0;
+}
+
+static void test_preempt_newest_even_if_planned(void) {
+    static char ref[2][2048];
+    int pre_p, pre_e;
+    TEST_ASSERT(f1_run(0, ref, 1, &pre_p, &pre_e), "F1 reference: a pool for both whole contexts");
+    TEST_ASSERT(!pre_p && !pre_e, "F1 reference: no preemption");
+    TEST_ASSERT(f1_run(CTX, ref, 0, &pre_p, &pre_e), "F1: both finish on 16 blocks, text as alone");
+    TEST_ASSERT(!pre_p, "F1: the older job, still in its prompt, is not preempted");
+    TEST_ASSERT(pre_e, "F1: the newer job, already planned for the step, is");
+}
+
 int main(void) {
     tn_simd_init();
     const char *path = getenv("DAVROS_TEST_MODEL");
@@ -217,6 +300,7 @@ int main(void) {
         TEST_ASSERT(differs, "seeded text is sampled, not the greedy text");
         batch_core_destroy(bc);
     }
+    test_preempt_newest_even_if_planned();
     tokenizer_free(&T);
     loaded_model_free(&M);
     threadpool_destroy(TP);
