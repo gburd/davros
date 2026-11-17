@@ -383,7 +383,7 @@ static void test_mixtral_loads_and_routes(void) {
         int sel[2];
         for (int i = 0; i < D; i++) x[i] = 1.0f;
         const MoERouterOpts o = { L.mc.expert_gating_func, L.mc.expert_weights_norm,
-                                  L.mc.expert_weights_scale };
+                                  L.mc.expert_weights_scale, NULL };
         moe_router_forward_opts(scores, sel, sel_sc, x, (const float *)L.w.moe_gate_w[0], D, 4, 2,
                                 &o, NULL);
         float w1 = 1.0f / (1.0f + expf(-0.8f));

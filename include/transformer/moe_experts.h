@@ -32,7 +32,8 @@
 #include <stdint.h>
 
 typedef struct {
-    const uint8_t *w_gate;   /* hdim rows x dim cols, type gate_type */
+    const uint8_t *w_gate;   /* hdim rows x dim cols, type gate_type; NULL: not gated,
+                                h = act(up x) (Nemotron-H's ReLU² experts) */
     const uint8_t *w_up;     /* hdim rows x dim cols, type up_type   */
     const uint8_t *w_down;   /* dim rows x hdim cols, type down_type */
     int   gate_type, up_type, down_type;   /* GGUFType values */
@@ -41,8 +42,8 @@ typedef struct {
 } TnMoEExpertJob;
 
 /* 1 if a weight of GGUF type `type` with `n_inner` columns has a row-dot
- * kernel in this executor (Q4_K, Q6_K: n_inner % 256; Q5_0, Q5_1, Q8_0:
- * n_inner % 32). */
+ * kernel in this executor (Q4_K, Q6_K, IQ2_XXS: n_inner % 256; Q5_0, Q5_1,
+ * Q8_0: n_inner % 32). */
 int moe_experts_type_ok(int type, int n_inner);
 
 /* 1 if every matrix of `job` is supported for model width `dim`. */

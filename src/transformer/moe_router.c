@@ -115,8 +115,15 @@ void moe_router_select(float *expert_scores, int *selected_experts, float *selec
         softmax_inplace(expert_scores, num_experts);
     }
 
-    /* Step 3: Top-k selection */
-    top_k_select(expert_scores, num_experts, top_k, selected_experts);
+    /* Step 3: Top-k selection, on the biased probabilities when there is a
+     * selection bias (llama.cpp build_moe_ffn's selection_probs). */
+    if (opts && opts->sel_bias) {
+        float biased[MOE_MAX_EXPERTS];
+        for (int e = 0; e < num_experts; e++) biased[e] = expert_scores[e] + opts->sel_bias[e];
+        top_k_select(biased, num_experts, top_k, selected_experts);
+    } else {
+        top_k_select(expert_scores, num_experts, top_k, selected_experts);
+    }
 
     /* Step 4: Copy softmax scores for selected experts (no renormalisation —
      * DeepSeek norm_topk_prob=false uses raw softmax probabilities). */

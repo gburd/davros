@@ -300,6 +300,7 @@ set(TRANSFORMER_SOURCES
     src/transformer/attn_tiled.c
     src/transformer/mamba.c
     src/transformer/mamba2.c
+    src/transformer/latent_moe.c
 )
 
 set(SAMPLING_SOURCES

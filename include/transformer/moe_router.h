@@ -31,6 +31,10 @@ typedef struct {
     int   gating_func;    /* MOE_GATING_SOFTMAX / MOE_GATING_SIGMOID */
     int   norm_weights;   /* renormalize the selected weights to sum to 1 */
     float weights_scale;  /* 0 or 1 = no-op */
+    /* Expert selection bias (DeepSeek-V3, Nemotron-H exp_probs_b), added to
+     * the gating probabilities for the top-k choice only; the weights stay
+     * the unbiased probabilities. NULL = none. */
+    const float *sel_bias;
 } MoERouterOpts;
 
 void moe_router_forward_opts(float       *expert_scores,

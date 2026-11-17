@@ -9,6 +9,7 @@
  */
 
 #include "transformer/moe_experts.h"
+#include "math/matmul_iq2xxs.h"
 #include "math/matmul_q6k.h"
 #include "math/q8_0_act.h"
 #include "math/simd_dispatch.h"
@@ -57,14 +58,16 @@ typedef struct {
     TnQ8_0ActBlock *x0;  /* [n_rows][dim / 32] */
 } MoEPlan;
 
+/* Types whose dots take Q8K activations (256-element blocks). */
 static int is_kquant(int type) {
-    return type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q6_K;
+    return type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q6_K || type == GGUF_TYPE_IQ2_XXS;
 }
 
 static size_t row_bytes(int type, int n_inner) {
     switch (type) {
     case GGUF_TYPE_Q4_K: return (size_t)(n_inner / 256) * 144;
     case GGUF_TYPE_Q6_K: return (size_t)(n_inner / 256) * TN_Q6K_BYTES;
+    case GGUF_TYPE_IQ2_XXS: return (size_t)(n_inner / 256) * TN_IQ2XXS_BYTES;
     case GGUF_TYPE_Q5_0: return (size_t)(n_inner / 32) * 22;
     case GGUF_TYPE_Q5_1: return (size_t)(n_inner / 32) * 24;
     case GGUF_TYPE_Q8_0: return (size_t)(n_inner / 32) * 34;
@@ -87,8 +90,8 @@ int moe_experts_type_ok(int type, int n_inner) {
 }
 
 int moe_experts_job_ok(const TnMoEExpertJob *j, int dim) {
-    return j && j->w_gate && j->w_up && j->w_down && j->hdim > 0 &&
-           moe_experts_type_ok(j->gate_type, dim) &&
+    return j && j->w_up && j->w_down && j->hdim > 0 &&
+           (!j->w_gate || moe_experts_type_ok(j->gate_type, dim)) &&
            moe_experts_type_ok(j->up_type, dim) &&
            moe_experts_type_ok(j->down_type, j->hdim);
 }
@@ -98,6 +101,7 @@ static inline float rowdot(int type, const uint8_t *row, const void *acts,
     switch (type) {
     case GGUF_TYPE_Q4_K: return tn_dot_q4k_row_q8k(row, (const TnQ8KActBlock *)acts, n_inner / 256, vq4);
     case GGUF_TYPE_Q6_K: return tn_dot_q6k_row_q8k(row, (const TnQ8KActBlock *)acts, n_inner / 256);
+    case GGUF_TYPE_IQ2_XXS: return tn_dot_iq2xxs_q8k(row, (const TnQ8KActBlock *)acts, n_inner / 256);
     case GGUF_TYPE_Q5_0: return tn_dot_q5_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q5_1: return tn_dot_q5_1_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q8_0: return tn_dot_q8_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
@@ -148,8 +152,24 @@ static void phase1_task(void *arg, int thread_id, int start, int end) {
         const TnMoEExpertJob *jb = m->r->experts + m->act[a];
         const int base = first[a];
         const int aend = end < first[a + 1] ? end : first[a + 1];
-        const size_t gb = row_bytes(jb->gate_type, m->dim);
         const size_t ub = row_bytes(jb->up_type, m->dim);
+        if (!jb->w_gate) {
+            /* Not gated: the up dot goes where act() reads (g). */
+            for (int rr = r; rr < aend; rr++) {
+                const size_t li = (size_t)(rr - base);
+                if (rr + MOE_PF_ROWS < aend) prefetch_row(jb->w_up + (li + MOE_PF_ROWS) * ub, ub);
+                const uint8_t *urow = jb->w_up + li * ub;
+                for (int i = m->act_uses[a]; i < m->act_uses[a + 1]; i++) {
+                    const int us = m->use_of[i], row = m->use_row[us];
+                    m->g[(size_t)m->use_off[us] + li] =
+                        rowdot(jb->up_type, urow, x_acts_for(m, jb->up_type, row), m->dim, m->vq4, m->vq8);
+                }
+            }
+            r = aend;
+            a++;
+            continue;
+        }
+        const size_t gb = row_bytes(jb->gate_type, m->dim);
         for (int rr = r; rr < aend; rr++) {
             const size_t li = (size_t)(rr - base);
             if (rr + MOE_PF_ROWS < aend) {
@@ -187,7 +207,7 @@ static void act_task(void *arg, int thread_id, int start, int end) {
         void *dst = m->hq + m->hq_off[us];
         if (m->act_type == 1) tn_relu2(h, jb->hdim);
         else                  tn_silu(h, jb->hdim);
-        tn_vec_mul(h, h, m->u + m->use_off[us], jb->hdim);
+        if (jb->w_gate) tn_vec_mul(h, h, m->u + m->use_off[us], jb->hdim);
         if (m->gemm[m->use_exp[us]]) continue;   /* its down GEMM quantizes h itself */
         if (is_kquant(jb->down_type))
             tn_quantize_q8k((TnQ8KActBlock *)dst, h, jb->hdim / 256);
@@ -266,7 +286,7 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
 #define MOE_GEMM_MIN_USES 4
 
 static int expert_gemm_ok(const TnMoEExpertJob *jb, int n_uses) {
-    return n_uses >= MOE_GEMM_MIN_USES && jb->gate_type == GGUF_TYPE_Q8_0 &&
+    return n_uses >= MOE_GEMM_MIN_USES && jb->w_gate && jb->gate_type == GGUF_TYPE_Q8_0 &&
            jb->up_type == GGUF_TYPE_Q8_0 && jb->down_type == GGUF_TYPE_Q8_0;
 }
 
@@ -411,8 +431,8 @@ int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPo
     int need_k = 0, need_0 = 0;
     for (int a = 0; a < m.n_act; a++) {
         const TnMoEExpertJob *jb = r->experts + m.act[a];
-        need_k |= (is_kquant(jb->gate_type) || is_kquant(jb->up_type));
-        need_0 |= (!is_kquant(jb->gate_type) || !is_kquant(jb->up_type));
+        need_k |= ((jb->w_gate && is_kquant(jb->gate_type)) || is_kquant(jb->up_type));
+        need_0 |= ((jb->w_gate && !is_kquant(jb->gate_type)) || !is_kquant(jb->up_type));
     }
     for (int k = 0; k < r->n_rows; k++) {
         const float *x = r->x + (size_t)k * r->x_stride;

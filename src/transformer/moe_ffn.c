@@ -322,7 +322,7 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     tn_matmul_f32_batch(logits, sb->xb, (const float *)w->moe_gate_w[layer], dim, ne, n_rows, tp);
     const MoERouterOpts ropts = { mc->expert_gating_func, mc->expert_weights_norm,
-                                  mc->expert_weights_scale };
+                                  mc->expert_weights_scale, NULL };
     memset(used, 0, (size_t)ne);
     for (int k = 0; k < n_rows; k++) {
         int *pk = pick + (size_t)k * n_pick;
@@ -411,7 +411,7 @@ void moe_ffn_forward(RunState              *s,
 
     /* Router computes gate matmul, gating, top-k (+ norm/scale) in one call */
     const MoERouterOpts ropts = { mc->expert_gating_func, mc->expert_weights_norm,
-                                  mc->expert_weights_scale };
+                                  mc->expert_weights_scale, NULL };
     moe_router_forward_opts(expert_scores,
                             selected_experts,
                             selected_scores,
