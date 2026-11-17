@@ -15,6 +15,9 @@ void kv_pool_free(KvPool *p) {
     tn_aligned_free(p->kq); tn_aligned_free(p->vq);
     tn_aligned_free(p->ks); tn_aligned_free(p->vs);
     free(p->ref); free(p->prev); free(p->next);
+    free(p->cached); free(p->hash); free(p->extra);
+    free(p->parent); free(p->parent_gen); free(p->gen);
+    free(p->tokens); free(p->hnext); free(p->bucket);
     memset(p, 0, sizeof(*p));
 }
 
@@ -62,35 +65,66 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, int n_blocks, int bloc
         p->vs = (float *)pool_array(n_blocks, sc, &ok);
     }
     /* Step 3: every block free, in id order. */
-    p->ref = (int *)calloc((size_t)n_blocks, sizeof(int));
-    p->prev = (int *)malloc((size_t)n_blocks * sizeof(int));
-    p->next = (int *)malloc((size_t)n_blocks * sizeof(int));
-    if (!ok || !p->ref || !p->prev || !p->next) {
+    size_t nb = (size_t)n_blocks;
+    p->ref = (int *)calloc(nb, sizeof(int));
+    p->prev = (int *)malloc(nb * sizeof(int));
+    p->next = (int *)malloc(nb * sizeof(int));
+    /* Step 4: the prefix cache's per-block key and its hash chains. */
+    unsigned n_bucket = 1;
+    while (n_bucket < nb && n_bucket < (1u << 30)) n_bucket <<= 1;
+    p->mask = n_bucket - 1;
+    p->cached = (unsigned char *)calloc(nb, 1);
+    p->hash = (uint64_t *)calloc(nb, sizeof(uint64_t));
+    p->extra = (uint64_t *)calloc(nb, sizeof(uint64_t));
+    p->parent = (int *)calloc(nb, sizeof(int));
+    p->parent_gen = (int *)calloc(nb, sizeof(int));
+    p->gen = (int *)calloc(nb, sizeof(int));
+    p->tokens = (int *)calloc(nb * (size_t)block_size, sizeof(int));
+    p->hnext = (int *)malloc(nb * sizeof(int));
+    p->bucket = (int *)malloc((size_t)n_bucket * sizeof(int));
+    if (!ok || !p->ref || !p->prev || !p->next || !p->cached || !p->hash || !p->extra ||
+        !p->parent || !p->parent_gen || !p->gen || !p->tokens || !p->hnext || !p->bucket) {
         kv_pool_free(p);
         return TN_ERR_OOM;
     }
+    for (unsigned i = 0; i < n_bucket; i++) p->bucket[i] = -1;
     for (int b = 0; b < n_blocks; b++) {
         p->prev[b] = b - 1;
         p->next[b] = b + 1 < n_blocks ? b + 1 : -1;
     }
-    p->free_head = 0;
-    p->free_tail = n_blocks - 1;
-    p->n_free = n_blocks;
+    p->head[0] = 0;
+    p->tail[0] = n_blocks - 1;
+    p->head[1] = p->tail[1] = -1;
+    p->n_list[0] = p->n_free = n_blocks;
     return TN_OK;
 }
 
-static void free_list_remove(KvPool *p, int b) {
-    if (p->prev[b] >= 0) p->next[p->prev[b]] = p->next[b]; else p->free_head = p->next[b];
-    if (p->next[b] >= 0) p->prev[p->next[b]] = p->prev[b]; else p->free_tail = p->prev[b];
+/* The free list block b is on (b free). */
+static int list_of(const KvPool *p, int b) { return p->cached[b] ? 1 : 0; }
+
+static void list_remove(KvPool *p, int l, int b) {
+    if (p->prev[b] >= 0) p->next[p->prev[b]] = p->next[b]; else p->head[l] = p->next[b];
+    if (p->next[b] >= 0) p->prev[p->next[b]] = p->prev[b]; else p->tail[l] = p->prev[b];
     p->prev[b] = p->next[b] = -1;
+    p->n_list[l]--;
     p->n_free--;
 }
 
-static void free_list_append(KvPool *p, int b) {
-    p->prev[b] = p->free_tail;
+static void list_push_back(KvPool *p, int l, int b) {
+    p->prev[b] = p->tail[l];
     p->next[b] = -1;
-    if (p->free_tail >= 0) p->next[p->free_tail] = b; else p->free_head = b;
-    p->free_tail = b;
+    if (p->tail[l] >= 0) p->next[p->tail[l]] = b; else p->head[l] = b;
+    p->tail[l] = b;
+    p->n_list[l]++;
+    p->n_free++;
+}
+
+static void list_push_front(KvPool *p, int l, int b) {
+    p->next[b] = p->head[l];
+    p->prev[b] = -1;
+    if (p->head[l] >= 0) p->prev[p->head[l]] = b; else p->tail[l] = b;
+    p->head[l] = b;
+    p->n_list[l]++;
     p->n_free++;
 }
 
@@ -110,10 +144,21 @@ static void block_commit(KvPool *p, int b) {
     tn_mem_commit((char *)p->vs + (size_t)b * sc, sc);
 }
 
+/* Takes block b out of its hash chain. */
+static void unregister(KvPool *p, int b) {
+    int *link = &p->bucket[p->hash[b] & p->mask];
+    while (*link != b) link = &p->hnext[*link];
+    *link = p->hnext[b];
+    p->cached[b] = 0;
+}
+
 int kv_pool_alloc(KvPool *p) {
-    int b = p->free_head;
+    int l = p->n_list[0] > 0 ? 0 : 1;
+    int b = p->head[l];
     if (b < 0) return -1;
-    free_list_remove(p, b);
+    list_remove(p, l, b);
+    if (p->cached[b]) { unregister(p, b); p->evictions++; }
+    p->gen[b]++;               /* its old children no longer name it */
     p->ref[b] = 1;
     block_commit(p, b);
     return b;
@@ -122,8 +167,65 @@ int kv_pool_alloc(KvPool *p) {
 void kv_pool_ref(KvPool *p, int b) { p->ref[b]++; }
 
 int kv_pool_unref(KvPool *p, int b) {
-    if (--p->ref[b] == 0) free_list_append(p, b);
-    return p->ref[b];
+    if (--p->ref[b] > 0) return p->ref[b];
+    if (p->cached[b]) list_push_back(p, 1, b);
+    else list_push_front(p, 0, b);
+    return 0;
+}
+
+uint64_t kv_pool_hash(uint64_t parent_hash, const int *tokens, int n, uint64_t extra) {
+    /* FNV-1a over the key's words, then a splitmix64 finish. */
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = (h ^ parent_hash) * 0x100000001b3ULL;
+    h = (h ^ extra) * 0x100000001b3ULL;
+    for (int i = 0; i < n; i++) h = (h ^ (uint64_t)(uint32_t)tokens[i]) * 0x100000001b3ULL;
+    h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27; h *= 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
+}
+
+/* 1 when registered block b's key is (parent at its current generation,
+ * tokens, extra). */
+static int key_equal(const KvPool *p, int b, int parent, const int *tokens, uint64_t extra) {
+    if (p->parent[b] != parent || p->extra[b] != extra) return 0;
+    if (parent >= 0 && p->parent_gen[b] != p->gen[parent]) return 0;
+    return memcmp(p->tokens + (size_t)b * (size_t)p->block_size, tokens,
+                  (size_t)p->block_size * sizeof(int)) == 0;
+}
+
+int kv_pool_lookup(const KvPool *p, int parent, uint64_t h, const int *tokens, uint64_t extra) {
+    for (int b = p->bucket[h & p->mask]; b >= 0; b = p->hnext[b])
+        if (p->hash[b] == h && key_equal(p, b, parent, tokens, extra)) return b;
+    return -1;
+}
+
+void kv_pool_take(KvPool *p, int b) {
+    if (p->ref[b] == 0) list_remove(p, list_of(p, b), b);
+    p->ref[b]++;
+}
+
+void kv_pool_register(KvPool *p, int b, int parent, uint64_t h, const int *tokens, uint64_t extra) {
+    if (p->cached[b] || kv_pool_lookup(p, parent, h, tokens, extra) >= 0) return;
+    p->cached[b] = 1;
+    p->hash[b] = h;
+    p->extra[b] = extra;
+    p->parent[b] = parent;
+    p->parent_gen[b] = parent >= 0 ? p->gen[parent] : 0;
+    memcpy(p->tokens + (size_t)b * (size_t)p->block_size, tokens, (size_t)p->block_size * sizeof(int));
+    unsigned i = (unsigned)(h & p->mask);
+    p->hnext[b] = p->bucket[i];
+    p->bucket[i] = b;
+}
+
+void kv_pool_forget_all(KvPool *p) {
+    for (int b = 0; b < p->n_blocks; b++) {
+        if (!p->cached[b]) continue;
+        if (p->ref[b] == 0) list_remove(p, 1, b);
+        p->cached[b] = 0;
+        p->gen[b]++;
+        if (p->ref[b] == 0) list_push_back(p, 0, b);   /* now a plain free block */
+    }
+    for (unsigned i = 0; i <= p->mask; i++) p->bucket[i] = -1;
 }
 
 void kv_pool_attach(const KvPool *p, RunState *s, const int *table) {

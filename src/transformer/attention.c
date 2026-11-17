@@ -64,6 +64,48 @@ static void kv_nt_store(float *dst, const float *src, int n) {
 
 /* ── Per-head attention (Step 5 of attention_forward) ───────────────────── */
 
+/* Row of the t-th position a head attends to at query position pos
+ * (valid_ctx positions in all), and in *n how many of the next attended
+ * positions follow it row after row. Without a sliding-window wrap the
+ * t-th attended position is t itself, so the run lasts to the end of its
+ * block (paged) or of the context. */
+static inline size_t head_rows(const RunState *s, int layer, int kv_h, int n_kv_heads, int pos,
+                               int valid_ctx, int t, int *n) {
+  if (pos < s->sw.window_size) {
+    int run = kv_run(s, t), left = valid_ctx - t;
+    *n = run < left ? run : left;
+    return kv_row(s, layer, kv_h, t, n_kv_heads);
+  }
+  *n = 1;
+  return kv_row(s, layer, kv_h, sw_map_position(&s->sw, pos - valid_ctx + 1 + t), n_kv_heads);
+}
+
+/* scores[j] = q . K(row r + j) * scale for j < n. */
+static inline void head_scores(const RunState *s, const float *q, size_t r, int n, int head_dim,
+                               float scale, float *scores) {
+  if (s->kv_type != KV_TYPE_F32) {
+    /* Plan 8.5: quantized row · F32 query, scales folded in. */
+    for (int j = 0; j < n; j++)
+      scores[j] = kvq_dot_row((KVCacheType)s->kv_type, q, kvq_k(s, r + j), kvq_ks(s, r + j),
+                              head_dim) * scale;
+    return;
+  }
+  const float *k = s->key_cache + r * (size_t)head_dim;
+  for (int j = 0; j < n; j++) scores[j] = tn_vec_dot(q, k + (size_t)j * head_dim, head_dim) * scale;
+}
+
+/* out += w[j] * V(row r + j) for j < n. */
+static inline void head_values(const RunState *s, float *out, const float *w, size_t r, int n,
+                               int head_dim) {
+  if (s->kv_type != KV_TYPE_F32) {
+    for (int j = 0; j < n; j++)
+      kvq_axpy_row((KVCacheType)s->kv_type, out, w[j], kvq_v(s, r + j), kvq_vs(s, r + j), head_dim);
+    return;
+  }
+  const float *v = s->value_cache + r * (size_t)head_dim;
+  for (int j = 0; j < n; j++) tn_vec_saxpy(out, w[j], v + (size_t)j * head_dim, head_dim);
+}
+
 typedef struct {
   RunState *s;
   int layer, pos, head_dim, kv_mul, n_kv_heads, max_seq;
@@ -98,48 +140,23 @@ static void attn_one_head(const AttnHeadArgs *a, int h) {
   /* Pointer to this head's attention scores (valid_ctx entries) */
   float *att_scores = s->att + h * max_seq;
 
-  /* Step 5a: Compute attention scores: score[t] = Q · K[t] / sqrt(head_dim)
-   * We iterate through logical history and map to physical slots */
-  for (int t = 0; t < valid_ctx; t++) {
-    /* Reconstruct historical logical position.
-     * If we've wrapped, the oldest valid token is at pos - valid_ctx + 1 + t.
-     * Otherwise it's simply t. */
-    int hist_logical = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
-    int mapped_t = sw_map_position(&s->sw, hist_logical);
-
-    size_t r = kv_row(s, layer, kv_h, mapped_t, n_kv_heads);
-    float score;
-    if (s->kv_type != KV_TYPE_F32) {
-      /* Plan 8.5: quantized row · F32 query, scales folded in. */
-      score = kvq_dot_row((KVCacheType)s->kv_type, q_head, kvq_k(s, r), kvq_ks(s, r), head_dim);
-    } else {
-      /* Dot product — use SIMD-dispatched vec_dot for speed */
-      score = tn_vec_dot(q_head, &s->key_cache[r * head_dim], head_dim);
-    }
-    att_scores[t] = score * inv_sqrt_head_dim;
+  /* Step 5a: attention scores: score[t] = Q · K[t] / sqrt(head_dim), over
+   * the logical history mapped to physical rows. */
+  for (int t = 0, n; t < valid_ctx; t += n) {
+    size_t r = head_rows(s, layer, kv_h, n_kv_heads, pos, valid_ctx, t, &n);
+    head_scores(s, q_head, r, n, head_dim, inv_sqrt_head_dim, att_scores + t);
   }
 
   /* Step 5b: Softmax over attention scores [0..valid_ctx-1] */
   tn_softmax(att_scores, valid_ctx);
 
-  /* Step 5c: Weighted sum of Value vectors → s->xb[h * head_dim ..
-   * (h+1)*head_dim) */
+  /* Step 5c: weighted sum of the value rows (the same rows as Step 5a) ->
+   * s->xb[h * head_dim .. (h+1)*head_dim) */
   float *out_head = s->xb + h * head_dim;
   memset(out_head, 0, head_dim * sizeof(float));
-
-  for (int t = 0; t < valid_ctx; t++) {
-    /* Map to physical slot — must match the key lookup in Step 5a.
-     * PRE10-BUG-004: previously used raw `t` instead of mapped position,
-     * reading wrong value vectors after the sliding window wraps. */
-    int v_hist = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
-    int v_mapped = sw_map_position(&s->sw, v_hist);
-
-    size_t r = kv_row(s, layer, kv_h, v_mapped, n_kv_heads);
-    float a_t = att_scores[t];
-    if (s->kv_type != KV_TYPE_F32)
-      kvq_axpy_row((KVCacheType)s->kv_type, out_head, a_t, kvq_v(s, r), kvq_vs(s, r), head_dim);
-    else
-      tn_vec_saxpy(out_head, a_t, &s->value_cache[r * head_dim], head_dim);
+  for (int t = 0, n; t < valid_ctx; t += n) {
+    size_t r = head_rows(s, layer, kv_h, n_kv_heads, pos, valid_ctx, t, &n);
+    head_values(s, out_head, att_scores + t, r, n, head_dim);
   }
 }
 
@@ -433,27 +450,16 @@ static void rows_one_head(const RowsHeadArgs *a, int h) {
     int valid_ctx = sw_valid_count(&s->sw, tok_pos);
     float *att_scores = s->att + h * max_seq;
 
-    for (int t = 0; t < valid_ctx; t++) {
-      int hist_logical = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
-      int mapped_t = sw_map_position(&s->sw, hist_logical);
-      size_t kr = kv_row(s, layer, kv_h, mapped_t, n_kv_heads);
-      float score = (s->kv_type != KV_TYPE_F32)
-          ? kvq_dot_row((KVCacheType)s->kv_type, q_head, kvq_k(s, kr), kvq_ks(s, kr), head_dim)
-          : tn_vec_dot(q_head, &s->key_cache[kr * head_dim], head_dim);
-      att_scores[t] = score * a->inv_sqrt_head_dim;
+    for (int t = 0, n; t < valid_ctx; t += n) {
+      size_t r = head_rows(s, layer, kv_h, n_kv_heads, tok_pos, valid_ctx, t, &n);
+      head_scores(s, q_head, r, n, head_dim, a->inv_sqrt_head_dim, att_scores + t);
     }
     tn_softmax(att_scores, valid_ctx);
 
     memset(out_head, 0, head_dim * sizeof(float));
-    for (int t = 0; t < valid_ctx; t++) {
-      int hist_logical = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
-      int mapped_t = sw_map_position(&s->sw, hist_logical);
-      size_t vr = kv_row(s, layer, kv_h, mapped_t, n_kv_heads);
-      float w_t = att_scores[t];
-      if (s->kv_type != KV_TYPE_F32)
-        kvq_axpy_row((KVCacheType)s->kv_type, out_head, w_t, kvq_v(s, vr), kvq_vs(s, vr), head_dim);
-      else
-        tn_vec_saxpy(out_head, w_t, &s->value_cache[vr * head_dim], head_dim);
+    for (int t = 0, n; t < valid_ctx; t += n) {
+      size_t r = head_rows(s, layer, kv_h, n_kv_heads, tok_pos, valid_ctx, t, &n);
+      head_values(s, out_head, att_scores + t, r, n, head_dim);
     }
   }
 }

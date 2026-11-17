@@ -12,6 +12,11 @@
  * Checked: with as many slots as prompts, the second pass over the same
  * prompts reuses each one's whole prefix (all but the last token), and the
  * text is identical to the first pass.
+ *
+ * 2026-11-17 (ROADMAP 3.3b): the same with the slots' KV in the block pool
+ * (the default), where a prompt reuses every full 16-token block it shares
+ * with a finished request, whichever slot ran it: the second pass runs all
+ * four at once, so each repeat lands on a slot another request just used.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -101,33 +106,46 @@ int main(void) {
     }
 
     static PrefixCache pc;
-    prefix_cache_init(&pc, M.state->max_seq_len);
-    BatchCoreOptions o;
-    memset(&o, 0, sizeof(o));
-    o.n_slots = N; o.max_batch_rows = 64; o.groups = 1;
-    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
-    TEST_ASSERT(bc != NULL, "batch core with one slot per prompt");
-    if (bc) {
-        static GenerationParams gp[N];
-        static GenerationStats st1[N], st2[N];
-        static BatchCoreJob jobs[N];
-        static atomic_int ab[N];
-        static char t1[N][1024], t2[N][1024];
-        run_pass(bc, prompts, gp, st1, jobs, ab, t1, 1);
-        run_pass(bc, prompts, gp, st2, jobs, ab, t2, 1);
-        int reused = 1, same = 1;
-        for (int i = 0; i < N; i++) {
-            if (st2[i].cached_tokens < st2[i].prompt_tokens - 1) {
-                printf("    request %d: %d of %d prompt tokens reused\n", i, st2[i].cached_tokens, st2[i].prompt_tokens);
-                reused = 0;
+    static char t0[N][1024];
+    for (int paged = 0; paged < 2; paged++) {
+        prefix_cache_init(&pc, M.state->max_seq_len);
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = N; o.max_batch_rows = 64; o.groups = 1;
+        o.kv_block_size = paged ? 16 : -1;
+        BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
+        TEST_ASSERT(bc != NULL, "batch core with one slot per prompt");
+        if (bc) {
+            static GenerationParams gp[N];
+            static GenerationStats st1[N], st2[N];
+            static BatchCoreJob jobs[N];
+            static atomic_int ab[N];
+            static char t1[N][1024], t2[N][1024];
+            run_pass(bc, prompts, gp, st1, jobs, ab, t1, 1);
+            run_pass(bc, prompts, gp, st2, jobs, ab, t2, !paged);
+            int reused = 1, same = 1;
+            for (int i = 0; i < N; i++) {
+                int want = paged ? (st2[i].prompt_tokens - 1) / 16 * 16 : st2[i].prompt_tokens - 1;
+                /* Paged, the first pass already shares the chat template's
+                 * first block between the different prompts. */
+                if ((i == 0 && st1[i].cached_tokens != 0) || st2[i].cached_tokens < want ||
+                    (paged && i > 0 && st1[i].cached_tokens == 0)) {
+                    printf("    request %d: %d then %d of %d prompt tokens reused\n", i,
+                           st1[i].cached_tokens, st2[i].cached_tokens, st2[i].prompt_tokens);
+                    reused = 0;
+                }
+                if (strcmp(t1[i], t2[i]) != 0) { printf("    request %d text differs\n", i); same = 0; }
+                if (paged && strcmp(t0[i], t2[i]) != 0) { printf("    request %d paged text differs\n", i); same = 0; }
+                if (!paged) memcpy(t0[i], t1[i], sizeof(t0[i]));
             }
-            if (strcmp(t1[i], t2[i]) != 0) { printf("    request %d text differs\n", i); same = 0; }
+            TEST_ASSERT(reused, paged ? "paged: a repeated prompt reuses every full block, from any slot"
+                                      : "a repeated prompt reuses its whole prefix when prompts share only a short head");
+            TEST_ASSERT(same, paged ? "paged: text equals the contiguous slots' text, cached or not"
+                                    : "text from cached prefixes == text computed fresh");
+            batch_core_destroy(bc);
         }
-        TEST_ASSERT(reused, "a repeated prompt reuses its whole prefix when prompts share only a short head");
-        TEST_ASSERT(same, "text from cached prefixes == text computed fresh");
-        batch_core_destroy(bc);
+        prefix_cache_free(&pc);
     }
-    prefix_cache_free(&pc);
     tokenizer_free(&T);
     loaded_model_free(&M);
     threadpool_destroy(TP);

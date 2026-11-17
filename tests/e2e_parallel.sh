@@ -106,6 +106,28 @@ else
     fail "mixed best_of + batched requests: codes $(cat "$TMP/mix1.code") $(cat "$TMP/mix2.code") $(cat "$TMP/bo.code")"
 fi
 
+# Block prefix cache (ROADMAP 3.3b): a long prompt, then the same prompt
+# while a long request keeps a slot busy, reuses the first one's cached
+# blocks (prompt_tokens_details.cached_tokens) and gives the same text.
+LONGQ="Read this list carefully: $(seq -s ' ' 1 160). Which number comes after 41?"
+lbody() { printf '{"messages":[{"role":"user","content":"%s"}],"max_tokens":24,"temperature":0}' "$LONGQ"; }
+curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+    -d "$(lbody)" > "$TMP/pc1.json"
+curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+    -d '{"messages":[{"role":"user","content":"Tell a long story about a river."}],"max_tokens":300,"temperature":0}' \
+    > /dev/null &
+BUSY=$!
+sleep 0.5
+curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+    -d "$(lbody)" > "$TMP/pc2.json"
+wait $BUSY
+cached=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["usage"]["prompt_tokens_details"]["cached_tokens"])' "$TMP/pc2.json" 2>/dev/null)
+if [ "${cached:-0}" -gt 100 ] && [ "$(content "$TMP/pc1.json")" = "$(content "$TMP/pc2.json")" ]; then
+    pass "a repeated prompt reuses cached KV while another slot is busy (cached_tokens $cached)"
+else
+    fail "repeated prompt: cached_tokens ${cached:-none}, text same: $([ "$(content "$TMP/pc1.json")" = "$(content "$TMP/pc2.json")" ] && echo yes || echo no)"
+fi
+
 # Cancel one streaming request by id; the other finishes normally.
 curl -s -N -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
     -d '{"messages":[{"role":"user","content":"Tell a long story about a lighthouse."}],"max_tokens":400,"temperature":0,"stream":true}' \

@@ -20,9 +20,22 @@
  * cache. Row r's F32 data is at k + r * head_dim; quantized data at
  * kq + r * row_bytes and its scales at ks + r * row_scales.
  *
- * Free blocks wait in one list, oldest freed first; kv_pool_alloc takes
- * the head. Each block has a reference count (kv_pool_ref / kv_pool_unref):
- * a block returns to the free list when its count drops to 0.
+ * Each block has a reference count (kv_pool_ref / kv_pool_unref). A block
+ * whose count drops to 0 is free: one that holds no registered prefix
+ * (below) goes to the front of the plain free list, to be used again
+ * first (its pages are warm); a registered one to the back of the cached
+ * list, so cached blocks age in LRU order. kv_pool_alloc takes a plain
+ * block while there is one, else the least recently freed cached block.
+ *
+ * Block prefix cache (ROADMAP 3.3b). A full block can be registered under
+ * its key: the block before it in the sequence (and that block's
+ * generation), its block_size token ids and an extra 64-bit key (the LoRA
+ * adapter's identity). Lookup goes by a chained hash of those (parent
+ * hash, tokens, extra), and a hit is checked against the whole key, so a
+ * hash collision never returns another prefix's KV. A registered block
+ * that is freed stays findable until kv_pool_alloc hands it out again
+ * (oldest freed first: an LRU of cached blocks), when its registration and
+ * its generation's children are dropped; kv_pool_take revives it.
  *
  * Not thread-safe: the batch core's boundary owns the pool.
  */
@@ -31,6 +44,7 @@
 #include "core/error.h"
 #include "core/run_state.h"
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct {
     int    n_blocks;
@@ -46,8 +60,19 @@ typedef struct {
     float *ks, *vs;          /* quantized scales */
     int   *ref;              /* reference count per block */
     int   *prev, *next;      /* free list links (-1 ends), valid while ref == 0 */
-    int    free_head, free_tail;
-    int    n_free;
+    int    head[2], tail[2];  /* [0] plain free list, [1] cached free list (LRU) */
+    int    n_list[2];
+    int    n_free;           /* n_list[0] + n_list[1] */
+    /* Block prefix cache, per block: registered or not, its chained hash,
+     * the key it was registered under, and a generation bumped each time
+     * the block is handed out again (a child's key names its parent's). */
+    unsigned char *cached;
+    uint64_t *hash, *extra;
+    int   *parent, *parent_gen, *gen;
+    int   *tokens;           /* [n_blocks][block_size] */
+    int   *hnext, *bucket;   /* hash chains: bucket[hash & mask] -> block -> hnext */
+    unsigned mask;
+    long long evictions;     /* cached blocks handed out again */
 } KvPool;
 
 /* Creates a pool of n_blocks blocks of block_size positions (a power of two)
@@ -65,6 +90,25 @@ void kv_pool_ref(KvPool *p, int b);
 /* Drops one reference; at 0 the block goes to the free list's tail.
  * Returns the count left. */
 int  kv_pool_unref(KvPool *p, int b);
+
+/* The chained hash of a block: its parent's hash (0 for the first block),
+ * its n token ids and the extra key. */
+uint64_t kv_pool_hash(uint64_t parent_hash, const int *tokens, int n, uint64_t extra);
+
+/* The registered block with this key (parent: the sequence's block before
+ * it, -1 for the first; h: kv_pool_hash of the key), or -1. */
+int  kv_pool_lookup(const KvPool *p, int parent, uint64_t h, const int *tokens, uint64_t extra);
+
+/* Holds block b found by kv_pool_lookup: a free one leaves the free list
+ * (reference count 1), a held one gains a holder. */
+void kv_pool_take(KvPool *p, int b);
+
+/* Registers full block b (held) under its key; a no-op when a block with
+ * the same key is registered already (b then stays private). */
+void kv_pool_register(KvPool *p, int b, int parent, uint64_t h, const int *tokens, uint64_t extra);
+
+/* Drops every registration (the blocks stay as they are). */
+void kv_pool_forget_all(KvPool *p);
 
 /* Points s's KV at the pool through table (blocks for positions
  * [0, n * block_size) once table holds n ids; owned by the caller). s must

@@ -173,6 +173,14 @@ static inline size_t kv_row(const RunState *s, int layer, int kv_head, int pos, 
           (size_t)(pos & ((1 << sh) - 1)));
 }
 
+/* How many positions from pos on have their rows right after pos's row
+ * (one head of one layer): the rest of the context, or of pos's block. */
+static inline int kv_run(const RunState *s, int pos) {
+  if (!s->kv_table) return s->max_seq_len - pos;
+  int bs = 1 << s->kv_block_shift;
+  return bs - (pos & (bs - 1));
+}
+
 /**
  * Allocate all RunState buffers using 64-byte aligned allocation.
  * KV cache uses transposed [layer][head][pos][dim] layout.

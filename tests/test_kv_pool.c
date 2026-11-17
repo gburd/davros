@@ -8,6 +8,7 @@
 #include "kv_cache/kv_quant_ops.h"
 #include "core/run_state.h"
 
+#include <stdint.h>
 #include <string.h>
 
 static Config small_cfg(void) {
@@ -32,8 +33,8 @@ static void test_alloc_free_refcount(void) {
     TEST_ASSERT_EQ(kv_pool_unref(&p, b), 0, "last holder gone");
     TEST_ASSERT_EQ(kv_pool_unref(&p, a), 0, "a freed");
     TEST_ASSERT_EQ(p.n_free, 2, "two free");
-    TEST_ASSERT_EQ(kv_pool_alloc(&p), b, "the oldest freed block goes first");
-    TEST_ASSERT_EQ(kv_pool_alloc(&p), a, "then the next oldest");
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), a, "the last freed plain block goes first (its pages are warm)");
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), b, "then the one before");
     TEST_ASSERT_EQ(kv_pool_alloc(&p), -1, "out of blocks again");
     TEST_ASSERT_EQ(kv_pool_bytes_per_pos(&p), (size_t)2 * 2 * 2 * 8 * sizeof(float),
                    "bytes per position: K+V x layers x heads x head_dim");
@@ -74,8 +75,59 @@ static void test_table_walk(void) {
     kv_pool_free(&p);
 }
 
+/* The block prefix cache: register, hit, a hash collision that must miss,
+ * revival from the cached free list in LRU order, and eviction dropping a
+ * block's registration and its children's. */
+static void test_prefix_cache(void) {
+    Config c = small_cfg();
+    KvPool p;
+    TEST_ASSERT(kv_pool_create(&p, &c, 4, 4, KV_TYPE_F32) == TN_OK, "pool of 4 blocks of 4");
+    static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t9[4] = { 9, 9, 9, 9 };
+    uint64_t h0 = kv_pool_hash(0, t0, 4, 0), h1 = kv_pool_hash(h0, t1, 4, 0);
+    TEST_ASSERT(h0 != h1 && h0 != kv_pool_hash(0, t0, 4, 7), "the hash covers tokens, parent and extra key");
+    int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p);
+    kv_pool_register(&p, a, -1, h0, t0, 0);
+    kv_pool_register(&p, b, a, h1, t1, 0);
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, 0), a, "first block found");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, a, h1, t1, 0), b, "second block found under its parent");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, 1), -1, "another adapter's key misses");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h1, t1, 0), -1, "same tokens under another parent miss");
+    /* A colliding hash with other tokens: registered beside, never returned
+     * for the first key. */
+    int d = kv_pool_alloc(&p);
+    kv_pool_register(&p, d, -1, h0, t9, 0);
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, 0), a, "a collision does not return the wrong block");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t9, 0), d, "the colliding key finds its own block");
+    /* Freed: d first, then b, then a (a sequence frees its tail first). */
+    kv_pool_unref(&p, d); kv_pool_unref(&p, b); kv_pool_unref(&p, a);
+    TEST_ASSERT_EQ(p.n_list[1], 3, "freed registered blocks wait on the cached list");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, 0), a, "a freed block is still found");
+    kv_pool_take(&p, a);
+    TEST_ASSERT(p.ref[a] == 1 && p.n_list[1] == 2, "taking it revives it from the cached list");
+    int e = kv_pool_alloc(&p);
+    TEST_ASSERT(e != a && e != b && e != d, "a fresh block is used before a cached one");
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), d, "then the least recently freed cached block");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t9, 0), -1, "an evicted block is no longer found");
+    kv_pool_unref(&p, a);
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), b, "b was freed before a: evicted next");
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), a, "then a");
+    kv_pool_free(&p);
+    /* A parent evicted and handed out again while its child is still held:
+     * the child must not be found under the parent's new contents. */
+    TEST_ASSERT(kv_pool_create(&p, &c, 2, 4, KV_TYPE_F32) == TN_OK, "pool of 2 blocks");
+    a = kv_pool_alloc(&p); b = kv_pool_alloc(&p);
+    kv_pool_register(&p, a, -1, h0, t0, 0);
+    kv_pool_register(&p, b, a, h1, t1, 0);
+    kv_pool_unref(&p, a);
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), a, "the parent is evicted and re-used");
+    kv_pool_register(&p, a, -1, h0, t0, 0);   /* the same tokens again, recomputed */
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, a, h1, t1, 0), -1, "the old child is not found under the re-used parent");
+    kv_pool_free(&p);
+}
+
 int main(void) {
     RUN_TEST(test_alloc_free_refcount);
     RUN_TEST(test_table_walk);
+    RUN_TEST(test_prefix_cache);
     TEST_SUMMARY();
 }
