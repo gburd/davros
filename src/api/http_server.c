@@ -60,6 +60,17 @@
 #define _GNU_SOURCE
 #endif
 
+/* glibc 2.43 makes strchr/strstr/... C23 const-preserving macros built on
+ * _Generic whenever _GNU_SOURCE turns on its C23 features; under -std=c99
+ * -Wpedantic clang reports each use as a C11 extension. The plain functions
+ * are what this file means. */
+#include <string.h>
+#undef strchr
+#undef strrchr
+#undef strstr
+#undef strpbrk
+#undef memchr
+
 #include "api/config_endpoint.h"
 #include "runtime/xtc_rt.h"
 #include "api/api_server.h"
