@@ -5,7 +5,7 @@
 
 /* ── x86-64 CPUID detection ───────────────────────────────────────────────── */
 #if TN_ARCH_X86
-#include <cpuid.h>
+#include "core/x86_cpuid.h"
 
 /*
  * CPUID leaf/sub-leaf/register/bit positions for each feature:
@@ -29,13 +29,6 @@
  *   [4]  AVX-VNNI  (256-bit VNNI without AVX-512 — Alder Lake+, Zen3+)
  *   [5]  AVX-512BF16
  */
-/* XCR0 via xgetbv (encoded as bytes: the mnemonic needs -mxsave). */
-static unsigned long long read_xcr0(void) {
-    unsigned int lo, hi;
-    __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(lo), "=d"(hi) : "c"(0));
-    return ((unsigned long long)hi << 32) | lo;
-}
-
 static void detect_x86(TnCpuFeatures *f) {
     unsigned int eax, ebx, ecx, edx;
 
@@ -44,7 +37,7 @@ static void detect_x86(TnCpuFeatures *f) {
      * opmask+ZMM (bits 5-7); without them the instructions fault. */
     int os_avx = 0, os_avx512 = 0;
     if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) && ((ecx >> 27) & 1) && ((ecx >> 28) & 1)) {
-        unsigned long long xcr0 = read_xcr0();
+        unsigned long long xcr0 = tn_read_xcr0();
         os_avx    = (xcr0 & 0x06) == 0x06;
         os_avx512 = os_avx && (xcr0 & 0xe0) == 0xe0;
     }

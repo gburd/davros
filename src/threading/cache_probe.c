@@ -6,7 +6,7 @@
 #include <ctype.h>
 
 #if TN_ARCH_X86
-#include <cpuid.h>
+#include "core/x86_cpuid.h"
 #endif
 
 long long tn_cache_parse_size(const char *s) {

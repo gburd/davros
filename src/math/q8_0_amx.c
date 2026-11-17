@@ -24,7 +24,7 @@
     ((defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && __GNUC__ >= 11))
 #  define Q8_AMX 1
 #  define AMX_TARGET __attribute__((target("amx-tile,amx-int8,avx512f,avx512bw,avx512vl,avx2,fma,f16c")))
-#  include <cpuid.h>
+#  include "core/x86_cpuid.h"
 #  include <immintrin.h>
 #  include <sys/syscall.h>
 #  include <unistd.h>
@@ -55,13 +55,6 @@ void tn_q8_0_amx_pack(void *dst, const TnQ8_0ActBlock *acts, int nb, int n_tok) 
 
 #if Q8_AMX
 
-/* XCR0 via xgetbv (the byte encoding, as in cpu_features.c). */
-static unsigned long long read_xcr0(void) {
-    unsigned int lo, hi;
-    __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(lo), "=d"(hi) : "c"(0));
-    return ((unsigned long long)hi << 32) | lo;
-}
-
 static int detect(void) {
     const char *env = getenv("DAVROS_AMX");
     if (env && env[0] == '0') return 0;
@@ -69,7 +62,7 @@ static int detect(void) {
     if (!__get_cpuid(1, &a, &b, &c, &d) || !((c >> 27) & 1)) return 0;   /* OSXSAVE */
     if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return 0;
     if (!((d >> 24) & 1) || !((d >> 25) & 1)) return 0;   /* AMX-TILE, AMX-INT8 */
-    if (((read_xcr0() >> 17) & 3) != 3) return 0;          /* XTILECFG, XTILEDATA */
+    if (((tn_read_xcr0() >> 17) & 3) != 3) return 0;          /* XTILECFG, XTILEDATA */
     /* Linux enables the 8 KiB tile state per process, on request (5.16+).
      * It refuses while some thread's signal stack is too small for the
      * larger signal frame; then the VNNI kernels run. */
