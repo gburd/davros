@@ -127,6 +127,13 @@ static void test_enum_const_unions_refs(void) {
                        "\"properties\":{\"v\":{\"type\":\"integer\"},\"kids\":{\"type\":\"array\","
                        "\"items\":{\"$ref\":\"#/definitions/node\"}}},\"required\":[\"v\"]}}}";
     check_schema(tree, L("{\"v\":1}", "{\"v\":1,\"kids\":[{\"v\":2,\"kids\":[]}]}"), L("{\"kids\":[]}"));
+    /* Property ref.foo has rule name ref-foo, as $ref #/$defs/foo would. */
+    const char *clash = "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"object\",\"properties\":"
+                        "{\"foo\":{\"type\":\"string\",\"maxLength\":3}},\"required\":[\"foo\"],"
+                        "\"additionalProperties\":false},\"b\":{\"$ref\":\"#/$defs/foo\"}},"
+                        "\"required\":[\"ref\",\"b\"],\"additionalProperties\":false,"
+                        "\"$defs\":{\"foo\":{\"type\":\"integer\"}}}";
+    check_schema(clash, L("{\"ref\":{\"foo\":\"bar\"},\"b\":7}"), L("{\"ref\":{\"foo\":\"bar\"},\"b\":\"a\"}"));
     /* Annotations are accepted and ignored. */
     check_schema("{\"type\":\"integer\",\"title\":\"t\",\"description\":\"d\",\"default\":1,\"examples\":[1]}",
                  L("5"), L("\"a\""));

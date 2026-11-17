@@ -5,6 +5,16 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-17 — A `$ref` reused a property's rule that happened to share its name
+- wip/grammar review F1: `visit_ref` (json_schema.c) recognised a visited `$ref` by its rule
+  name, "ref-" + key, and property rules are named by path, so property `ref` with a member
+  `foo` made rule `ref-foo` before `"$ref": "#/$defs/foo"` was met; the `$ref` then took the
+  property's rule and the output did not validate (a string where the schema said integer).
+- Fix: each `$ref` rule records its `$ref` string, and the lookup compares that, as llama.cpp's
+  `_refs` map does. test_json_schema has the review's schema.
+- Prevention: a lookup by a derived, collision-prone name is not an identity; key a cache by
+  the thing it caches.
+
 ### 2026-11-16 — Error messages were pasted into the JSON body unescaped
 - `send_error_ex` and `send_invalid` (http_server.c) built `{"error":{"message":"%s"}}` with
   snprintf. Every message was a constant until wip/grammar added ones that quote the request (a

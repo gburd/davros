@@ -20,6 +20,7 @@
 typedef struct {
     char *name;
     char *body;
+    char *ref;               /* the $ref string this rule resolves, or NULL */
 } SgRule;
 
 struct SchemaGbnf {
@@ -152,6 +153,7 @@ static const char *add_rule(SchemaGbnf *sg, char *name, char *body) {
     sg->text += strlen(body);
     sg->rules[sg->n].name = name;
     sg->rules[sg->n].body = body;
+    sg->rules[sg->n].ref = NULL;
     return sg->rules[sg->n++].name;
 }
 
@@ -336,18 +338,26 @@ static const char *visit_ref(SchemaGbnf *sg, const JsonValue *s, const JsonValue
     const char *key = ref->s + (defs_kw[0] == '$' ? 8 : 14);
     const JsonValue *target = json_value_get(json_value_get(root, defs_kw), key);
     if (!target) return sg_fail(sg, "$ref %s does not resolve", ref->s);
+    /* Already done, or in progress (a recursive schema). Looked up by the
+     * $ref string: a property path can spell the same rule name. */
+    for (int i = 0; i < sg->n; i++)
+        if (sg->rules[i].ref && strcmp(sg->rules[i].ref, ref->s) == 0) return sg->rules[i].name;
     char *rn = child_name("ref", key);
     if (!rn) return sg_fail(sg, "out of memory");
     char *esc = rule_name(rn);
     free(rn);
     if (!esc) return sg_fail(sg, "out of memory");
-    /* Already done, or in progress (a recursive schema): the name is enough. */
-    for (int i = 0; i < sg->n; i++)
-        if (strcmp(sg->rules[i].name, esc) == 0) { free(esc); return sg->rules[i].name; }
-    /* Reserve the name first so a cycle back to it stops here. */
-    const char *slot = add_rule(sg, strdup(esc), strdup("\"\""));
+    /* Reserve a rule first so a cycle back to it stops here. Its body is
+     * not GBNF and names the $ref, so add_rule never merges it with
+     * another rule; it is replaced below. */
+    Str ph = {0};
+    str_cat(&ph, "$ref ");
+    str_cat(&ph, ref->s);
+    const char *slot = add_rule(sg, strdup(esc), str_take(&ph));
     if (!slot) { free(esc); return NULL; }
     int idx = sg->n - 1;
+    sg->rules[idx].ref = strdup(ref->s);
+    if (!sg->rules[idx].ref) { free(esc); return sg_fail(sg, "out of memory"); }
     const char *body_rule = visit(sg, target, root, esc);
     free(esc);
     if (!body_rule) return NULL;
@@ -637,7 +647,11 @@ SchemaGbnf *schema_gbnf_new(void) {
 
 void schema_gbnf_free(SchemaGbnf *sg) {
     if (!sg) return;
-    for (int i = 0; i < sg->n; i++) { free(sg->rules[i].name); free(sg->rules[i].body); }
+    for (int i = 0; i < sg->n; i++) {
+        free(sg->rules[i].name);
+        free(sg->rules[i].body);
+        free(sg->rules[i].ref);
+    }
     free(sg->rules);
     free(sg);
 }
