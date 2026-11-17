@@ -1,8 +1,23 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-16. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-17 — Grammar review fixes (wip/grammar)
+- F1: `visit_ref` looks a visited `$ref` up by its `$ref` string (`SgRule.ref`), not by the
+  rule name a property path can also produce. F2: a `$ref` that only refers to itself is a 400.
+- F6: a run-time grammar limit (GBNF_MAX_WORK and the others) reaches the client:
+  `GenerationStats.grammar_error`, then `chat_out_grammar_failed` answers 400 `param`
+  `response_format` / `tools`, or in a stream an error event and `[DONE]`.
+- F3/F4: `ChatJob.why_param` names the field of the tools 400s (send_invalid);
+  `tool_messages_json` refuses a non-array `tool_calls` or a call without `function.name`.
+- F9: `mistral_try` parses a held call again only when the last feed added `]` or `}`.
+- F5: `check_gbnf_mask` walks each prefix byte by byte through one state (catches a mask
+  cache that ignores a half-done UTF-8 character). F7/F8: server guide lines on batch cost and
+  per-session grammar memory. Not done: XGrammar-style precompiled masks (the F7 follow-up).
+- Rebased onto 6de91ea (batched Qwen3): 4 concurrent Qwen3-0.6B json_schema requests at
+  `--parallel 4` all validate (0.81 s wall).
 
 ### 2026-11-16 — Per-state mask caches (wip/grammar)
 - Inside a string the trie walk visits nearly the whole vocabulary (1.5 ms on 49k tokens, 4.7 ms

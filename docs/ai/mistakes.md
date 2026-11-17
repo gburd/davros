@@ -3,7 +3,7 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-16.
+> Last updated: 2026-11-17.
 
 ### 2026-11-17 — Request faults in tools and $ref answered with the wrong shape
 - wip/grammar review F2-F4: a `$ref` that only refers to itself compiled to the empty string
