@@ -2,6 +2,7 @@
  * engine/device_worker.c — see engine/device_worker.h.
  */
 #include "engine/device_worker.h"
+#include "runtime/xtc_rt.h"
 #include "runtime/rt_stats.h"
 
 #include <xtc_dispatch.h>
@@ -121,7 +122,7 @@ DeviceWorker *device_worker_start(const char *name) {
     /* Created with every signal blocked (inherited mask), so process-directed
      * signals such as SIGINT/SIGTERM never land on the compute thread. */
     sigset_t all, old;
-    sigfillset(&all);
+    davros_rt_thread_sigmask(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old);
     int rc = pthread_create(&dw->thread, NULL, device_main, dw);
     pthread_sigmask(SIG_SETMASK, &old, NULL);

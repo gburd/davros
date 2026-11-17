@@ -74,3 +74,9 @@ void davros_rt_shutdown(void) {
 const char *davros_rt_version(void) {
     return xtc_version_string();
 }
+
+void davros_rt_thread_sigmask(sigset_t *set) {
+    sigfillset(set);
+    static const int keep[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT };
+    for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) sigdelset(set, keep[i]);
+}

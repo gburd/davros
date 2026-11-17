@@ -2,6 +2,7 @@
  * update/update_cli.c — see update/update_cli.h.
  */
 #include "update/update_cli.h"
+#include "runtime/xtc_rt.h"
 #include "update/update_svr.h"
 
 #include <xtc.h>
@@ -69,7 +70,7 @@ int update_cli_start(const UpdateOptions *o, const char *current) {
     arg[1] = c;
     /* Signals stay with the thread that handles them (Ctrl-C in the REPL). */
     sigset_t all, old;
-    sigfillset(&all);
+    davros_rt_thread_sigmask(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old);
     int ok = pthread_create(&c->thread, NULL, loop_main, arg) == 0;
     pthread_sigmask(SIG_SETMASK, &old, NULL);

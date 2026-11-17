@@ -61,6 +61,7 @@
 #endif
 
 #include "api/config_endpoint.h"
+#include "runtime/xtc_rt.h"
 #include "api/api_server.h"
 #include "api/chat_request.h"
 #include "api/chat_compile.h"
@@ -2967,7 +2968,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     /* The app thread blocks every signal (inherited mask): SIGINT/SIGTERM
      * belong to the thread that waits for them (main.c). */
     sigset_t all, old;
-    sigfillset(&all);
+    davros_rt_thread_sigmask(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old);
     int ok = pthread_create(&ctx->app_thread, NULL, app_thread_main, &as) == 0;
     pthread_sigmask(SIG_SETMASK, &old, NULL);

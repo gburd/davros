@@ -5,6 +5,20 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-17 — An abort on a device thread left no crash dump
+
+- `e2e_crash_dump` failed 1/4 on floki and arnold, on master and as far back as 36b1dbf: the
+  process died by SIGABRT with no libxtc banner, backtrace or proc listing. The device, app and
+  update threads were created with `sigfillset`, so SIGABRT was blocked on the thread that
+  called `abort()`. glibc's `abort()` then resets the action to SIG_DFL before unblocking, and
+  the installed crash handler never runs. It passed on the EC2 hosts the test was written on,
+  so the mask's effect went unnoticed.
+- Fix: `davros_rt_thread_sigmask()` blocks every signal except SIGSEGV, SIGBUS, SIGFPE, SIGILL
+  and SIGABRT, which stay deliverable on the thread that raises them; the three thread creators
+  use it. `e2e_crash_dump` passes 4/4 on arnold.
+- Prevention: block only the asynchronous signals on worker threads; a synchronous fault
+  signal is the thread's own and cannot be handled anywhere else.
+
 ### 2026-11-17 — test_engine hung for good when a loaded host ran it slowly
 
 - `run_batched` and `pipeline_tests` waited a fixed 60 s / 120 s for their request procs, then

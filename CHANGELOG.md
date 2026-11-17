@@ -135,6 +135,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- A crash on the server's compute or loop thread (an `abort()`) prints libxtc's crash banner, backtrace and proc listing again; the threads were created with SIGABRT blocked, so the process died without them.
 - Top-p sampling on models with a vocabulary of more than 200 000 tokens (Qwen3.5 and Qwen3.6: 248 320) always picked the most likely token, as if the temperature were 0. It now samples as on any other model.
 
 - Llama 3.1, 3.2 and 3.3 models apply their RoPE frequency factors (`rope_freqs.weight`), on the CPU and the GPU. They were ignored, which drifted the output as the context grew past the original 8192 positions. On wikitext-2 with a 12288-position context, the 1B Llama 3.2 Instruct model (Q8_0) scored perplexity 16.05 and now scores 9.51 (llama.cpp 9.50); with 2048 positions, 11.87 (llama.cpp 11.86).
