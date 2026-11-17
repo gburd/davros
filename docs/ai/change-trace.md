@@ -10,8 +10,10 @@
   (those up to `--parallel`, and `--parallel` itself), interpolated at the request count, within
   the VRAM bound for that many requests' KV. floki Qwen2.5-7B Q8_0 `--ctx-size 1024`:
   `--parallel` 1/4/16 -> 21/20/19 GPU layers (VRAM-bound; the GPU is faster per layer at every
-  size). The split is fixed at startup: re-picking it while serving would move KV between
-  devices.
+  size), the counts master's VRAM bound gives as well: no gain on floki. Measured under the
+  benchmark lock (load 5, RTX 66 C), 64 greedy tokens: c1 20.0 tok/s (CPU part 60% busy, GPU
+  38%), c4 48.4 (68%, 30%), c16 36.7 (99%, 27%): the CPU's layers still bound the step. The
+  split is fixed at startup: re-picking it while serving would move KV between devices.
 - `placement_pick_fit` + device_setup `plan_fit`: for a model that fits the GPU (weights plus
   256 positions per request), auto probes the GPU part and a one-slot, 64-position CPU part
   (review F10: no `--parallel` slots of KV only to probe) at 1 and min(16, `--parallel`) rows,
