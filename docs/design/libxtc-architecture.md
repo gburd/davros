@@ -353,34 +353,40 @@ as T5/T6 are today.
 
 ```mermaid
 flowchart TD
-    ROOT["root supervisor<br/>ONE_FOR_ONE, 5 restarts / 60 s"]
-    ROOT --> ENG["engine (PERMANENT)<br/>owns: queue, slots, job table,<br/>KV budget, id map"]
-    ROOT --> LIS["http_listener (PERMANENT)<br/>owns: listen fd"]
-    ROOT --> UPD["update_checker (TRANSIENT)<br/>owns: UpdateInfo, timer"]
-    ROOT --> CFG["config_writer (PERMANENT)<br/>owns: config file writes"]
-    LIS -. "spawn_monitor per connection" .-> REQ["request proc (TEMPORARY, unsupervised)<br/>owns: conn fd, ChatRequest, job until ADMIT"]
+    ROOT["root supervisor (xtc_app davros)<br/>ONE_FOR_ONE, 5 restarts / 60 s"]
+    ROOT --> REAP["reg-reaper (TEMPORARY)<br/>drops registry names on DOWN"]
+    ROOT --> ENG["engine (TRANSIENT)<br/>owns: queue, slots, job table,<br/>KV budget, id map"]
+    ROOT --> LIS["listener (TRANSIENT)<br/>owns: listen fd"]
+    ROOT --> UPDK["update keeper (TRANSIENT)"]
+    ROOT --> CFGK["config keeper (TRANSIENT)"]
+    UPDK -- "restarts with backoff" --> UPD["update xtc_svr<br/>owns: UpdateInfo, timer"]
+    CFGK -- "restarts with backoff" --> CFG["config xtc_svr<br/>owns: config file writes"]
+    ENG -. "spawn_monitor" .-> FW["gpu-fence waiter proc<br/>parks on the GPU fence fd"]
+    LIS -. "spawn_monitor per connection" .-> REQ["request proc (unsupervised)<br/>owns: conn fd, ChatRequest, job until ADMIT"]
     REQ -- "ADMIT job*" --> ENG
     ENG -- "QUEUED / STARTED / PIECES / DONE / ERROR" --> REQ
     REQ -- "CANCEL" --> ENG
     ENG -. "monitor: DOWN" .-> REQ
     REQ -. "monitor: DOWN" .-> ENG
-    ENG -- "STEP plan* (one-slot hand-off)" --> DEV["CPU device thread<br/>(OS thread, not a proc)"]
+    ENG -- "STEP plan* (one-slot hand-off)" --> DEV["device threads cpu0, gpu0<br/>(OS threads, not procs)"]
     DEV -- "xtc_send STEP_DONE (foreign thread)" --> ENG
-    DEV -- "xtc_send PIECES (exclusive jobs)" --> REQ
-    DEV -- "threadpool_dispatch" --> POOL["K-5 pool: T-1 workers<br/>+ device thread"]
+    FW -- "fence readable" --> ENG
+    DEV -- "threadpool_dispatch" --> POOL["SIMD pool: T-1 workers<br/>+ the cpu0 thread"]
     REQ -- "xtc_svr_call GET / CHECK" --> UPD
     REQ -- "xtc_svr_call SAVE" --> CFG
-    REQ -- "xtc_blocking_run prepare" --> BP["blocking pool (4)"]
+    REQ -- "xtc_blocking_run prepare" --> BP["blocking pool"]
     UPD -- "xtc_blocking_run update_check()" --> BP
     CFG -- "xtc_blocking_run save" --> BP
 ```
 
 | Proc | Restart | Owns | Why it is a proc |
 |---|---|---|---|
-| `engine` | PERMANENT | admission FIFO (units, `--queue-size`, `--queue-timeout`), id→job map, slot assignment, KV budget bookkeeping, sticky shutdown flag. The big allocations (RunStates, prefix caches, prompt store, job structs) live in `EngineResources`, created by `main` before the app starts, so they survive a restart. | One owner for every piece of mutable scheduling state replaces four mutexes (`generation_mutex`, `GenQueue`, `CancelState`, `BatchScheduler.mu`). |
-| `http_listener` | PERMANENT | listen fd; the count and pids of live request procs, through monitors | Restart re-listens. On shutdown it closes the fd and waits a bounded time for its request procs. |
-| request proc (one per connection) | TEMPORARY, spawned with `xtc_proc_spawn_monitor` by the listener | conn fd (`xtc_proc_recovery_track_fd`), parsed request; the job struct until ADMIT succeeds | A fault while parsing a request takes down only that connection. |
-| `update_checker` | TRANSIENT | `UpdateInfo`, next-check timer, rate limit for "check now" | Replaces `g_mu` + `g_thread` + join on the request path. |
+| `engine` | TRANSIENT | admission FIFO (units, `--queue-size`, `--queue-timeout`), id→job map, slot assignment, KV budget bookkeeping, sticky shutdown flag. The big allocations (RunStates, prefix caches, prompt store, job structs) live in `EngineResources`, created by `main` before the app starts, so they survive a restart. | One owner for every piece of mutable scheduling state replaces four mutexes (`generation_mutex`, `GenQueue`, `CancelState`, `BatchScheduler.mu`). |
+| `listener` | TRANSIENT | listen fd; the count and pids of live request procs, through monitors | Restart re-listens. On shutdown it closes the fd and waits a bounded time for its request procs. |
+| request proc (one per connection) | unsupervised, spawned with `xtc_proc_spawn_monitor` by the listener | conn fd (`xtc_proc_recovery_track_fd`), parsed request; the job struct until ADMIT succeeds | A fault while parsing a request takes down only that connection. |
+| `reg-reaper` | TEMPORARY | nothing but its registry loop | Drops the names of registered procs (engine, listener, gpu-fence) when they go DOWN, so a restarted engine can register again. Started first; killed at shutdown, so a restart would only spend intensity. |
+| `update` keeper + server | TRANSIENT keeper; the keeper restarts the `xtc_svr` | `UpdateInfo`, next-check timer, rate limit for "check now" | Replaces `g_mu` + `g_thread` + join on the request path. |
+| gpu-fence waiter | monitored by the engine, re-spawned on first use after it dies | one GPU fence fd at a time | A fiber parked on the fence (`xtc_accel_wait_fence`) wakes the engine the moment the GPU is done, with no thread per step. |
 | `config_writer` | TRANSIENT (`xtc_svr`) | serializes load→change→save of the config file | File I/O runs through `xtc_blocking_run`. |
 
 As built (2026-11-12): both services are `xtc_svr`s, each kept by a supervised keeper child
@@ -415,6 +421,29 @@ Considered and rejected:
 - A config-reloader proc: davros applies saved settings at restart (`"applies":"restart"`,
   `config_endpoint.c:171`).
 - A router proc: there is one engine. Revisit when there is more than one device (P4).
+
+Why this shape (2026-11-17, the reasoning in one place):
+
+- **ONE_FOR_ONE.** The children share no mutable state, so one failing must not restart the
+  others: a listener crash must not drop running generations, and an engine crash must not
+  close the listen socket. ONE_FOR_ALL or REST_FOR_ONE would turn every fault into an outage.
+- **TRANSIENT children.** A crash or kill restarts them; the clean return that ends a drain
+  does not, so shutdown never spends restart intensity.
+- **State outlives the proc that drives it.** The engine owns every scheduling decision, but
+  the big allocations (weights, RunStates, the KV pool, job structs) live in `EngineShared`,
+  which `main` creates. A restarted engine finds its predecessor's tables, waits until the
+  device is idle, fails the running jobs with 503, keeps the queued ones, and serves again
+  without reloading the model (§3.3(h)).
+- **Request procs are unsupervised but monitored both ways.** Restarting a connection has no
+  meaning; what matters is that its death cancels its job (the engine monitors it) and the
+  engine's death answers it (it monitors the engine).
+- **Compute stays off fibers.** A forward step runs 5-100 ms. On a fiber it would trip the
+  20 ms stall budget and delay every DOWN, timer and send on the loop, so device threads are
+  OS threads with a one-slot hand-off, outside the tree. A fault inside a kernel kills the
+  process on purpose: half-written KV cannot be trusted after a restart. A hung device trips
+  the engine's watchdog, which dumps the procs and exits 70 for the service manager.
+- **Keepers for servers.** libxtc has no child spec for an `xtc_svr` (report 15); the keeper
+  restarts its server with backoff, so a flapping update check never spends the root's budget.
 
 Root intensity: `max_restarts = 5`, `period_ns = 60 s`, set explicitly. When exceeded, the
 root exits, `xtc_app_run` returns, and davros exits non-zero, so an external manager
@@ -530,6 +559,13 @@ has started (§7, Q9).
 - davros already has the stackless per-request state machine: `GenSession`
   (`include/transformer/gen_session.h`), driven step by step by the engine. That is the
   right place for "an isolate per request". It needs no runtime support.
+- A GPU backend (Vulkan today, CUDA later) does not change this (owner question,
+  2026-11-17). Its binding cost is the host's gap between device steps (planning, sampling,
+  input upload, launch), not per-entity memory; Isolates would not shorten that gap, and the
+  device wait still needs a waiter (a fence-parked fiber, or for CUDA a waiter thread that
+  completes an `xtc_future`, as libxtc example 13 does). The case where they would fit is the
+  connection layer with tens of thousands of mostly idle streaming clients, each a small state
+  machine; davros caps connections at `--max-connections` (256 by default), far below that.
 
 #### (e) Scheduling classes, prefill vs decode, watchdogs
 
