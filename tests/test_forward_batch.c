@@ -24,6 +24,7 @@
 #include "core/lora.h"
 #include "kv_cache/kv_pool.h"
 #include "kv_cache/kv_quant_ops.h"
+#include "kv_cache/kv_strategy.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -333,14 +334,19 @@ static void test_forward_multi_matches_sequential(void) {
 
 /* ROADMAP 3.3a (2026-11-17): attention through a block table gives the
  * same bits as the contiguous cache, single-token and multi-row, with the
- * tables' blocks out of order and interleaved between two sequences. */
-static void test_paged_matches_contiguous(void) {
+ * tables' blocks out of order and interleaved between two sequences; F32
+ * and --kv-type i8 rows. */
+static void paged_matches_contiguous(int kv_type) {
     tn_simd_init();
+    KVStrategyOptions ko;
+    memset(&ko, 0, sizeof(ko));
+    ko.kv_type = kv_type;
+    kv_strategy_set_options(&ko);   /* the contiguous states' row format */
     Config cfg;
     TransformerWeights w;
     build_dense_ternary_model(&cfg, &w);
     KvPool pool;
-    TEST_ASSERT(kv_pool_create(&pool, &cfg, 8, 4, KV_TYPE_F32) == TN_OK, "pool of 8 blocks of 4");
+    TEST_ASSERT(kv_pool_create(&pool, &cfg, 8, 4, kv_type) == TN_OK, "pool of 8 blocks of 4");
     static const int tab[2][4] = { { 6, 1, 3, 0 }, { 2, 7, 5, 4 } };
     RunState ref[2], pg[2];
     for (int i = 0; i < 2; i++) {
@@ -375,7 +381,11 @@ static void test_paged_matches_contiguous(void) {
     for (int i = 0; i < 2; i++) { run_state_free(&ref[i]); run_state_free(&pg[i]); }
     kv_pool_free(&pool);
     free_dense_ternary_model(&w);
+    kv_strategy_set_options(NULL);
 }
+
+static void test_paged_matches_contiguous(void) { paged_matches_contiguous(KV_TYPE_F32); }
+static void test_paged_matches_contiguous_i8(void) { paged_matches_contiguous(KV_TYPE_I8); }
 
 /* ── MLA ternary synthetic model ─────────────────────────────────────── */
 
@@ -787,6 +797,7 @@ int main(void) {
     RUN_TEST(test_dense_batch_matches_sequential_with_lora);
     RUN_TEST(test_forward_multi_matches_sequential);
     RUN_TEST(test_paged_matches_contiguous);
+    RUN_TEST(test_paged_matches_contiguous_i8);
     RUN_TEST(test_mla_batch_matches_sequential);
     RUN_TEST(test_qwen3moe_batch_matches_sequential);
     RUN_TEST(test_qwen3moe_multi_matches_sequential);
