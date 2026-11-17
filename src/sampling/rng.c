@@ -1,7 +1,7 @@
 #include "sampling/rng.h"
 
 #include <stdatomic.h>
-#include <time.h>
+#include <xtc.h>
 #include <unistd.h>
 
 static unsigned long long splitmix64(unsigned long long x) {
@@ -21,10 +21,8 @@ static unsigned long long as_seed(unsigned long long x) {
 
 unsigned long long rng_fresh_seed(void) {
   static atomic_ullong counter;
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
   unsigned long long n = atomic_fetch_add(&counter, 1) + 1;
-  unsigned long long t = (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec;
+  unsigned long long t = (unsigned long long)xtc_clock_mono();
   return as_seed(splitmix64(t ^ splitmix64(n) ^ ((unsigned long long)getpid() << 40)));
 }
 

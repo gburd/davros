@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <xtc.h>
 
 #if TN_POSIX
 #include <unistd.h>
@@ -59,9 +60,7 @@ static size_t detect_l3_cache(void) {
 /* ── DRAM bandwidth probe ──────────────────────────────────────────────── */
 
 static int64_t bw_now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    return xtc_clock_mono();
 }
 
 /*

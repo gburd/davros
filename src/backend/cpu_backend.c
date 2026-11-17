@@ -14,7 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#include <xtc.h>
 
 struct DvDevice {
     ThreadPool        *tp;
@@ -40,9 +40,7 @@ static ThreadPool *g_next_pool;
 void cpu_backend_set_pool(ThreadPool *tp) { g_next_pool = tp; }
 
 static unsigned long long now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+    return (unsigned long long)xtc_clock_mono();
 }
 
 static void set_err(char *err, size_t cap, const char *msg) {

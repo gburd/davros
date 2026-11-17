@@ -8,7 +8,7 @@
 #include "distributed/dist_plan.h"
 #include <math.h>
 #include <string.h>
-#include <time.h>
+#include <xtc.h>
 
 double ppl_token_nll(const float *logits, int vocab, int target) {
     if (!logits || target < 0 || target >= vocab) return NAN;
@@ -53,9 +53,7 @@ static TernaryError ppl_chunk_rows(const int *chunk, int n_ctx, int first, int b
 }
 
 static double now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return (double)xtc_clock_mono() * 1e-9;
 }
 
 TernaryError perplexity_eval(const int *tokens, int n_tokens, const PplOptions *opt,

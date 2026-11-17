@@ -16,7 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#include <xtc.h>
 #include <unistd.h>
 #include <xtc_accel.h>
 
@@ -131,9 +131,7 @@ static DvDevice *open_checked(const DvBackendOps *ops, int index, const Config *
 }
 
 static double secs_now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return (double)xtc_clock_mono() * 1e-9;
 }
 
 /* One decode step of `rows` rows through a part (slots 0 .. n_slots-1 in

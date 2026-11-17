@@ -21,7 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#include <xtc.h>
 #include <unistd.h>
 
 #define API_MAX_PARTS_CORE 4   /* parts per model (api_server.h API_MAX_PARTS) */
@@ -775,9 +775,7 @@ static void wait_fence(int fd) {
 }
 
 static double now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return (double)xtc_clock_mono() * 1e-9;
 }
 
 /* DAVROS_STEP_TRACE=1: where a device step's host time goes between the

@@ -1,7 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#include <xtc.h>
 #include "transformer/forward.h"
 #include "kv_cache/sliding_window.h"
 #include "transformer/mamba.h"
@@ -37,9 +37,7 @@ static TN_THREAD_LOCAL int64_t g_prof_attn_only_ns, g_prof_ffn_only_ns;
 static TN_THREAD_LOCAL int g_prof_tokens;
 
 static inline int64_t prof_now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    return xtc_clock_mono();
 }
 
 float *transformer_forward(int token, int pos, const Config *cfg,

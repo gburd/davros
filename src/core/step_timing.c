@@ -2,7 +2,7 @@
 
 #include <stdatomic.h>
 #include <stdlib.h>
-#include <time.h>
+#include <xtc.h>
 
 /* Summed over every thread that runs a forward pass (relaxed atomics: a
  * report taken while another thread adds can see a total and a count one
@@ -55,9 +55,7 @@ int tn_step_timing_enabled(void) {
 }
 
 int64_t tn_step_timing_now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    return xtc_clock_mono();
 }
 
 void tn_step_timing_reset(void) {

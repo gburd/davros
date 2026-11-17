@@ -7,7 +7,7 @@
 
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
+#include <xtc.h>
 
 /**
  * Reasoning-aware generation wrapper.
@@ -56,8 +56,7 @@ void generate_with_reasoning(Config *p, TransformerWeights *w, RunState *s,
   /* Initialize sliding window for generation */
   sw_init(&s->sw, s->max_seq_len, n_prompt);
 
-  struct timespec start, end;
-  clock_gettime(CLOCK_MONOTONIC, &start);
+  int64_t start = xtc_clock_mono();
 
   for (int step = 0; step < max_tokens; step++) {
     /* Forward pass */
@@ -110,9 +109,7 @@ void generate_with_reasoning(Config *p, TransformerWeights *w, RunState *s,
     pos++;
   }
 
-  clock_gettime(CLOCK_MONOTONIC, &end);
-  double elapsed =
-      (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9;
+  double elapsed = (double)(xtc_clock_mono() - start) / 1e9;
 
   printf("\n");
   fprintf(stderr, "[reasoning] %d tokens generated in %.2fs (%.1f tok/s)\n",

@@ -21,7 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#include <xtc.h>
 #include <sys/stat.h>
 
 #if TN_POSIX
@@ -91,9 +91,7 @@ static void get_cache_path(char *buf, size_t buflen) {
 /* ── Monotonic clock ─────────────────────────────────────────────────── */
 
 static int64_t now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    return xtc_clock_mono();
 }
 
 /* ── Background system load ──────────────────────────────────────────── */
@@ -136,7 +134,7 @@ static int sample_background_load(void) {
 #if TN_POSIX
     CpuStat s0, s1;
     if (!read_cpu_stat(&s0)) return -1;   /* /proc/stat absent — no sleep */
-    { struct timespec ts = {0, 500000000L}; nanosleep(&ts, NULL); } /* 500 ms */
+    (void)xtc_sleep_ns(500000000LL);
     if (!read_cpu_stat(&s1)) return -1;
 
     long long busy  = (s1.user    - s0.user)    + (s1.nice    - s0.nice)

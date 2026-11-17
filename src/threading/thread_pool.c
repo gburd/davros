@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
+#include <xtc.h>
 #include <unistd.h>  /* sysconf(_SC_NPROCESSORS_ONLN) */
 
 #if TN_POSIX
@@ -262,9 +262,7 @@ ThreadPool *threadpool_create(int n) {
 }
 
 static long long tp_now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    return (long long)xtc_clock_mono();
 }
 
 void threadpool_load(const ThreadPool *tp, long long *dispatch_ns, long long *barrier_ns,
