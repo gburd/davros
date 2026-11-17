@@ -172,11 +172,19 @@ then includes a `best_of` object with each candidate's score), and `stream_optio
 {"include_usage": true}`. A request without `seed` (and a server without `--seed`) samples
 with a seed of its own, reported in the `X-Davros-Seed` response header; send it back as
 `seed` to repeat the output. Omitted fields use the server defaults (the CLI flags); unknown
-fields are ignored. Fields davros does not support yet get `400` with `error.param` naming
-the field rather than being ignored: `tools`/`functions`,
-`tool_choice` other than `none`/`auto`, and `response_format` types other than
-`text` and `json_object` (`json_schema` included). `"logprobs": true` with `"top_logprobs": N`
-(0..20) returns each generated token's log-probability and its N most likely alternatives in
+fields are ignored. Fields davros does not support get `400` with `error.param` naming
+the field rather than being ignored, e.g., a `response_format` type other than `text`,
+`json_object` and `json_schema`, or a JSON schema keyword outside the supported set.
+`response_format: {"type": "json_schema", ...}` and `tools` with `tool_choice` `required` or
+a named function constrain the reply with a grammar (see `CHANGELOG.md` for the schema
+subset). The grammar's token mask runs on the device thread, between the batch's forward
+passes, so a request with long bounded strings (e.g., `maxLength: 1000`, where every position
+in the string is a new grammar state) slows every request in its batch: with Llama-3.2-1B and
+`--parallel 4` on EC2 c7i.8xlarge, a plain request next to three requests with a schema of 64
+such strings decoded 20.8 tokens/s, against 31.2 next to three plain ones. Each running request
+with a grammar may hold up to about 60 MB of grammar state (`include/sampling/gbnf.h`), so the
+bound for the server is about 60 MB times `--parallel` (3.8 GB at `--parallel 64`).
+`"logprobs": true` with `"top_logprobs": N` (0..20) returns each generated token's log-probability and its N most likely alternatives in
 `choices[].logprobs.content` (on `/v1/completions`: `"logprobs": N` and the legacy `tokens`,
 `token_logprobs`, `top_logprobs`, `text_offset` lists); the values come from the model's raw
 output, before `logit_bias`, penalties and temperature (vLLM's default, `raw_logprobs`).
