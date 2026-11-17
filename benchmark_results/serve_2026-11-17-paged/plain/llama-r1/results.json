@@ -1,0 +1,166 @@
+{
+ "meta": {
+  "date_utc": "2026-11-17T05:33:13Z",
+  "host": "ip-172-31-6-134",
+  "kernel": "7.0.0-1017-aws",
+  "python": "3.12.3",
+  "model": "/home/ubuntu/w/models/smollm2-1.7b-q8_0.gguf",
+  "model_sha256_first16MiB": "fc43a8255412714c06b5f814f8fa855d3154d2e970fe644dd586ae25c61c1e23",
+  "args": {
+   "vllm": "/home/ubuntu/w/vllm",
+   "model": "/home/ubuntu/w/models/smollm2-1.7b-q8_0.gguf",
+   "out": "/tmp/paged-bench/plain/llama-r1",
+   "server": [
+    "llama:/home/ubuntu/w/llama.cpp/build/bin/llama-server"
+   ],
+   "cpus": "0-15",
+   "threads": 16,
+   "parallel": 32,
+   "ctx": 2048,
+   "concurrency": "4,16,32",
+   "requests": 64,
+   "input_len": 512,
+   "output_len": 128,
+   "rounds": 1,
+   "seed": 201,
+   "gpu": false,
+   "hf_model": "",
+   "davros_args": "",
+   "prefix_len": 0
+  },
+  "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+  "servers": {
+   "llama": {
+    "binary": "/home/ubuntu/w/llama.cpp/build/bin/llama-server",
+    "version": [
+     "version: 0.9.0-dev (build 12211, commit 7d7f02875)",
+     "built with GNU 13.3.0 for Linux x86_64"
+    ]
+   }
+  },
+  "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  32\nOn-line CPU(s) list:                     0-31\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) Platinum 8488C\nCPU family:                              6\nModel:                                   143\nThread(s) per core:                      2\nCore(s) per socket:                      16\nSocket(s):                               1\nStepping:                                8\nBogoMIPS:                                4800.00\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq monitor ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 wbnoinvd ida arat avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq rdpid cldemote movdiri movdir64b md_clear serialize amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               768 KiB (16 instances)\nL1i cache:                               512 KiB (16 instances)\nL2 cache:                                32 MiB (16 instances)\nL3 cache:                                105 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-31\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI BHI_DIS_S\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected\n",
+  "loadavg_start": "12.82 12.23 8.73 1/458 594753",
+  "loadavg_end": "14.00 14.11 10.60 1/456 594886"
+ },
+ "results": [
+  {
+   "concurrency": 4,
+   "requests": 64,
+   "completed": 64,
+   "wall_s": 116.86585367699445,
+   "output_tok_s": 69.88354376439823,
+   "request_s": 0.5476364394418374,
+   "ttft_ms": {
+    "mean": 2375.9657138757575,
+    "median": 2356.917176002753,
+    "p99": 2628.955420004786
+   },
+   "tpot_ms": {
+    "mean": 38.919958646738955,
+    "median": 38.936091623444995,
+    "p99": 40.60438783475667
+   },
+   "itl_ms": {
+    "mean": 38.4932029833891,
+    "median": 38.20929450012045,
+    "p99": 41.652918996987864
+   },
+   "output_tokens": [
+    122,
+    123,
+    125,
+    126,
+    127,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 15.55
+   },
+   "server": "llama",
+   "round": 0,
+   "peak_rss_mib": 23788.4
+  },
+  {
+   "concurrency": 16,
+   "requests": 64,
+   "completed": 63,
+   "wall_s": 98.35439368999505,
+   "output_tok_s": 81.69436766928439,
+   "request_s": 0.640540779485366,
+   "ttft_ms": {
+    "mean": 4622.610022667065,
+    "median": 4267.854931007605,
+    "p99": 9279.915417995653
+   },
+   "tpot_ms": {
+    "mean": 158.4412314608562,
+    "median": 158.07343828347493,
+    "p99": 186.33070162989705
+   },
+   "itl_ms": {
+    "mean": 156.60658957861574,
+    "median": 117.06149850942893,
+    "p99": 2044.0716760058422
+   },
+   "output_tokens": [
+    122,
+    123,
+    124,
+    125,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [
+    "    await self._waiter\naiohttp.client_exceptions.ServerDisconnectedError: Server disconnected"
+   ],
+   "util": {
+    "cpu_cores_used": 15.41
+   },
+   "server": "llama",
+   "round": 0,
+   "peak_rss_mib": 24297.8
+  },
+  {
+   "concurrency": 32,
+   "requests": 64,
+   "completed": 61,
+   "wall_s": 93.19340589799685,
+   "output_tok_s": 83.60033550579209,
+   "request_s": 0.6545527487939055,
+   "ttft_ms": {
+    "mean": 8749.88916137692,
+    "median": 6075.801415005117,
+    "p99": 19857.486012013396
+   },
+   "tpot_ms": {
+    "mean": 304.0215998911686,
+    "median": 333.989531204758,
+    "p99": 352.3470506141481
+   },
+   "itl_ms": {
+    "mean": 300.9941443497677,
+    "median": 213.74088600714458,
+    "p99": 2570.5880759924185
+   },
+   "output_tokens": [
+    123,
+    124,
+    125,
+    126,
+    128
+   ],
+   "output_tokens_from": "tokenize",
+   "errors": [
+    "    await self._waiter\naiohttp.client_exceptions.ServerDisconnectedError: Server disconnected"
+   ],
+   "util": {
+    "cpu_cores_used": 15.22
+   },
+   "server": "llama",
+   "round": 0,
+   "peak_rss_mib": 24297.8
+  }
+ ]
+}

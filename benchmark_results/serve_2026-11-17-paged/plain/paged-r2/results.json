@@ -1,0 +1,162 @@
+{
+ "meta": {
+  "date_utc": "2026-11-17T05:43:59Z",
+  "host": "ip-172-31-6-134",
+  "kernel": "7.0.0-1017-aws",
+  "python": "3.12.3",
+  "model": "/home/ubuntu/w/models/smollm2-1.7b-q8_0.gguf",
+  "model_sha256_first16MiB": "fc43a8255412714c06b5f814f8fa855d3154d2e970fe644dd586ae25c61c1e23",
+  "args": {
+   "vllm": "/home/ubuntu/w/vllm",
+   "model": "/home/ubuntu/w/models/smollm2-1.7b-q8_0.gguf",
+   "out": "/tmp/paged-bench/plain/paged-r2",
+   "server": [
+    "davros:/home/ubuntu/w/wt/paged/davros"
+   ],
+   "cpus": "0-15",
+   "threads": 16,
+   "parallel": 32,
+   "ctx": 2048,
+   "concurrency": "4,16,32",
+   "requests": 64,
+   "input_len": 512,
+   "output_len": 128,
+   "rounds": 1,
+   "seed": 202,
+   "gpu": false,
+   "hf_model": "",
+   "davros_args": "",
+   "prefix_len": 0
+  },
+  "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+  "servers": {
+   "davros": {
+    "binary": "/home/ubuntu/w/wt/paged/davros",
+    "version": [
+     "davros v0.2.0-226-ge329f93",
+     "SIMD backend (this CPU): AVX-512 VNNI",
+     "libxtc 2.1.2"
+    ]
+   }
+  },
+  "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  32\nOn-line CPU(s) list:                     0-31\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) Platinum 8488C\nCPU family:                              6\nModel:                                   143\nThread(s) per core:                      2\nCore(s) per socket:                      16\nSocket(s):                               1\nStepping:                                8\nBogoMIPS:                                4800.00\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq monitor ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 wbnoinvd ida arat avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq rdpid cldemote movdiri movdir64b md_clear serialize amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               768 KiB (16 instances)\nL1i cache:                               512 KiB (16 instances)\nL2 cache:                                32 MiB (16 instances)\nL3 cache:                                105 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-31\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI BHI_DIS_S\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected\n",
+  "loadavg_start": "16.37 15.52 12.24 1/458 595047",
+  "loadavg_end": "11.52 13.93 12.44 1/457 595115"
+ },
+ "results": [
+  {
+   "concurrency": 4,
+   "requests": 64,
+   "completed": 64,
+   "wall_s": 106.10162142199988,
+   "output_tok_s": 77.20899916710803,
+   "request_s": 0.6031953059930315,
+   "ttft_ms": {
+    "mean": 1076.927082077873,
+    "median": 1054.5199159969343,
+    "p99": 2287.647516990546
+   },
+   "tpot_ms": {
+    "mean": 43.66783969451388,
+    "median": 43.84735116139733,
+    "p99": 45.228777503948585
+   },
+   "itl_ms": {
+    "mean": 43.326684696900486,
+    "median": 31.01894850260578,
+    "p99": 187.05972298630513
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 14.12,
+    "davros_device_busy_frac": 0.995,
+    "davros_cpu0_busy_frac": 0.995,
+    "davros_idle_with_work_frac": 0.0002,
+    "davros_simd_barrier_frac": 0.053
+   },
+   "server": "davros",
+   "round": 0,
+   "peak_rss_mib": 3382.3
+  },
+  {
+   "concurrency": 16,
+   "requests": 64,
+   "completed": 64,
+   "wall_s": 76.99168729000667,
+   "output_tok_s": 106.40109716186596,
+   "request_s": 0.8312585715770778,
+   "ttft_ms": {
+    "mean": 2791.762879015323,
+    "median": 1432.5133464953979,
+    "p99": 12436.542067996925
+   },
+   "tpot_ms": {
+    "mean": 127.04396422022873,
+    "median": 137.08985794096583,
+    "p99": 140.23576270858572
+   },
+   "itl_ms": {
+    "mean": 126.0514332497582,
+    "median": 68.766822492762,
+    "p99": 216.99607399932574
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 13.25,
+    "davros_device_busy_frac": 0.998,
+    "davros_cpu0_busy_frac": 0.998,
+    "davros_idle_with_work_frac": 0.0001,
+    "davros_simd_barrier_frac": 0.046
+   },
+   "server": "davros",
+   "round": 0,
+   "peak_rss_mib": 6159.0
+  },
+  {
+   "concurrency": 32,
+   "requests": 64,
+   "completed": 64,
+   "wall_s": 75.54150702500192,
+   "output_tok_s": 108.44369304531745,
+   "request_s": 0.8472163519165425,
+   "ttft_ms": {
+    "mean": 10889.218102626955,
+    "median": 8107.058794506884,
+    "p99": 30077.961129994947
+   },
+   "tpot_ms": {
+    "mean": 193.33283157344002,
+    "median": 219.37860188582698,
+    "p99": 229.43875933062344
+   },
+   "itl_ms": {
+    "mean": 191.82241882677255,
+    "median": 218.30920600041281,
+    "p99": 269.136281000101
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 13.09,
+    "davros_device_busy_frac": 0.998,
+    "davros_cpu0_busy_frac": 0.998,
+    "davros_idle_with_work_frac": 0.0001,
+    "davros_simd_barrier_frac": 0.038
+   },
+   "server": "davros",
+   "round": 0,
+   "peak_rss_mib": 8840.3
+  }
+ ]
+}
