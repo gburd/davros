@@ -21,7 +21,7 @@
  * when its rows are already planned for this step (they are taken back
  * out), and the asking job itself only when it is the newest. Its blocks
  * go back (the full ones stay in the block cache), it waits ahead of every
- * new job but one already staged (F2), and when it starts again its KV is
+ * new job, a staged one included, and when it starts again its KV is
  * recomputed (cached blocks first) and it goes on with the same tokens.
  *
  * Groups and devices (2026-11-16, ROADMAP 5.4). With device parts, the

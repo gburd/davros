@@ -25,6 +25,11 @@
  * a block the newer request already holds its row in the step. The newer
  * request must be the one preempted (its row taken back out of the step),
  * never the older one; both texts equal each request run alone.
+ *
+ * A preempted request waits ahead of one already staged (review F2): A
+ * and B (100-token prompts, 40 tokens each) hold 14 of 16 blocks when C
+ * (a 120-token prompt) comes, so C waits staged; at position 128 A's next
+ * block preempts B. When A finishes, B must resume before C starts.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -206,6 +211,61 @@ static void test_preempt_newest_even_if_planned(void) {
     TEST_ASSERT(pre_e, "F1: the newer job, already planned for the step, is");
 }
 
+/* Review F2: see the header. */
+static void test_preempted_ahead_of_staged(void) {
+    static int ids[3][120];
+    static PrefixCache pc;
+    for (int k = 0; k < 3; k++)
+        for (int i = 0; i < 120; i++) ids[k][i] = 300 + (i * 53 + k * 7) % 2000;
+    prefix_cache_free(&pc);
+    prefix_cache_init(&pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = 3; o.max_batch_rows = 32; o.groups = 1; o.kv_budget_tokens = CTX;
+    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config,
+                                      &T, TP, &o);
+    TEST_ASSERT(bc != NULL, "F2: core with 3 slots and 16 blocks");
+    if (!bc) return;
+    GenerationParams gp[3];
+    GenerationStats st[3];
+    BatchCoreJob jobs[3];
+    atomic_int ab[3];
+    for (int i = 0; i < 3; i++) {
+        memset(&jobs[i], 0, sizeof(jobs[i]));
+        gen_params_default(&gp[i]);
+        gp[i].ignore_eos = true;
+        gp[i].sampler.temperature = 0.0f;
+        gp[i].prompt_ids = ids[i];
+        gp[i].n_prompt_ids = i == 2 ? 120 : 100;
+        gp[i].max_tokens = i == 2 ? 8 : 40;
+        memset(&st[i], 0, sizeof(st[i]));
+        gp[i].stats = &st[i];
+        atomic_store(&ab[i], 0);
+        jobs[i].prompt = "";
+        jobs[i].gp = &gp[i];
+        jobs[i].abort = &ab[i];
+    }
+    batch_core_add(bc, &jobs[0]);
+    batch_core_add(bc, &jobs[1]);
+    int finished = 0, b_preempted = 0, b_back = 0, c_staged = 0, c_first = 0;
+    for (int it = 0; finished < 3 && it < 10000; it++) {
+        if (it == 10) batch_core_add(bc, &jobs[2]);   /* A and B are past their prompts */
+        batch_core_iterate(bc);
+        if (!jobs[2].g.started && jobs[2].prepared) c_staged = 1;
+        int b_running = atomic_load(&jobs[1].group) >= 0;
+        if (b_preempted && b_running) b_back = 1;
+        if (!b_running && jobs[1].g.started) b_preempted = 1;
+        if (b_preempted && !b_back && jobs[2].g.started) c_first = 1;
+        for (int i = 0; i < 3; i++) jobs[i].out_len = jobs[i].out_pieces = 0;
+        while (batch_core_take_done(bc)) finished++;
+    }
+    for (int i = 0; i < 3; i++) free(jobs[i].out);
+    batch_core_destroy(bc);
+    TEST_ASSERT_EQ(finished, 3, "F2: every request finishes");
+    TEST_ASSERT(c_staged && b_preempted, "F2: C waited staged and B was preempted");
+    TEST_ASSERT(!c_first, "F2: the preempted request resumes before the staged one starts");
+}
+
 int main(void) {
     tn_simd_init();
     const char *path = getenv("DAVROS_TEST_MODEL");
@@ -301,6 +361,7 @@ int main(void) {
         batch_core_destroy(bc);
     }
     test_preempt_newest_even_if_planned();
+    test_preempted_ahead_of_staged();
     tokenizer_free(&T);
     loaded_model_free(&M);
     threadpool_destroy(TP);

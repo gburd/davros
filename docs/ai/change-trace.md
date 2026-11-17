@@ -9,6 +9,8 @@
   running job (`newest_running`), and rows it already has in the step are taken back out
   (`unplan`) before planning goes on; the asking job goes only when it is the newest. Before, an
   old job still in prefill preempted itself whenever the newer jobs were decoding.
+- `admit` (review F2): the preempted queue is served before a staged job, which stays prepared
+  and starts after them; before, a job preempted while another waited staged went behind it.
 ### 2026-11-17 — Mamba rows across sequences (ROADMAP 3.1)
 - `mamba_block_forward_rows()` (transformer/mamba.c): row k is `states[k]->mamba` at
   `pos_arr[k]`. The in, x, dt and out projections run once over all rows

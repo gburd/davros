@@ -527,14 +527,11 @@ static void admit(BatchCore *bc) {
         int free_slots = 0;
         for (int i = 0; i < bc->opt.n_slots; i++) if (!bc->slots[i].job) free_slots++;
         if (!free_slots) return;
-        if (!bc->staged && bc->pre_head) {   /* preempted jobs come back first */
-            bc->staged = bc->pre_head;
-            bc->pre_head = bc->staged->next;
-            if (!bc->pre_head) bc->pre_tail = NULL;
-            bc->staged->next = NULL;
-        }
-        if (!bc->staged) {
-            BatchCoreJob *j = bc->pend_head;
+        /* Preempted jobs come back first, ahead of the staged one too
+         * (review F2), which stays prepared for later. */
+        BatchCoreJob *j = bc->pre_head;
+        if (!j && !bc->staged) {
+            j = bc->pend_head;
             if (!j) return;
             bc->pend_head = j->next;
             if (!bc->pend_head) bc->pend_tail = NULL;
@@ -555,20 +552,26 @@ static void admit(BatchCore *bc) {
             }
             bc->staged = j;
         }
+        if (!j) j = bc->staged;
         /* Data mode: the route, once the job's prompt is known (its prefix
          * may sit in one route's slots). */
         int s0 = 0, s1 = bc->opt.n_slots;
         if (bc->routes > 1) {
-            int g = pick_route_traced(bc, bc->staged);
+            int g = pick_route_traced(bc, j);
             if (g < 0) return;
             s0 = bc->grp[g].s0;
             s1 = bc->grp[g].s1;
         }
         int match = 0;
-        int idx = pick_slot(bc, s0, s1, bc->staged, &match);
-        if (idx < 0 || !kv_make_room(bc, idx, match, bc->staged)) return;   /* wait for a finish */
-        BatchCoreJob *j = bc->staged;
-        bc->staged = NULL;
+        int idx = pick_slot(bc, s0, s1, j, &match);
+        if (idx < 0 || !kv_make_room(bc, idx, match, j)) return;   /* wait for a finish */
+        if (j == bc->pre_head) {
+            bc->pre_head = j->next;
+            if (!bc->pre_head) bc->pre_tail = NULL;
+            j->next = NULL;
+        } else {
+            bc->staged = NULL;
+        }
         start_job(bc, idx, j);
     }
 }
