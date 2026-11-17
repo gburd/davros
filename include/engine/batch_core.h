@@ -5,7 +5,9 @@
  * engine/batch_core — the --parallel N iteration-level scheduler (Phase 23
  * stage 2b), without threads (2026-11-09, libxtc migration P2).
  *
- * N slots, each a RunState (own KV cache) plus its own prefix cache. Each
+ * N slots, each a RunState plus its own prefix cache; their KV lives in one
+ * shared block pool (kv_cache/kv_pool.h), blocks taken as a sequence grows,
+ * or, where the pool does not apply, in each slot's own cache. Each
  * iteration admits waiting jobs that fit (prompt preparation, slot pick by
  * longest cached prefix, KV budget with idle-slot eviction), runs one
  * forward pass over every active job of a group (decode rows first, then
@@ -83,7 +85,20 @@ typedef struct {
      * every device running at once. A route's first job is charged that
      * loss on the others' current throughput. */
     const double *route_drag;
+    /* Paged KV (ROADMAP 3.3a, 2026-11-17): positions per block of the
+     * slots' shared KV pool (a power of two; 0: BATCH_CORE_KV_BLOCK_DEFAULT;
+     * -1: every slot keeps a whole contiguous context). The pool holds
+     * kv_budget_tokens positions (at least one context, at most n_slots
+     * contexts). Contiguous regardless with device parts, for Qwen3's
+     * wide-head cache and with --kv-offload. */
+    int        kv_block_size;
 } BatchCoreOptions;
+
+/* 2026-11-17: 16 positions per block, as vLLM's CPU default; measured
+ * against 32 on decode tok/s (docs/ai/change-trace.md, same entry). */
+#ifndef BATCH_CORE_KV_BLOCK_DEFAULT
+#define BATCH_CORE_KV_BLOCK_DEFAULT 16
+#endif
 
 typedef struct BatchCoreJob {
     /* Set by the engine before batch_core_add; read-only afterwards. */

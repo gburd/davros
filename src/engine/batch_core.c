@@ -8,10 +8,13 @@
 #include "transformer/forward.h"
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
+#include "kv_cache/kv_pool.h"
+#include "kv_cache/kv_strategy.h"
 
 #include <xtc_sync.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +32,10 @@ typedef struct {
     PrefixCache  own_pc;
     BatchCoreJob *job;         /* NULL when idle */
     unsigned long long admit_seq;
+    /* Paged KV (BatchCore.paged): the slot's block table, kept while the
+     * slot is idle (its prefix cache indexes them) until room is needed. */
+    int         *table;        /* [max_seq / block_size], s->kv_table */
+    int          n_blocks;     /* blocks held, for positions [0, n_blocks * block_size) */
 } Slot;
 
 /* One group of active jobs (groups 2: the layer pipeline). Its step moves
@@ -105,6 +112,12 @@ struct BatchCore {
      * collected), or -1: one step per part at a time. */
     atomic_int holder[API_MAX_PARTS_CORE];
     unsigned long long seq;
+    /* Paged KV (ROADMAP 3.3a, 2026-11-17): every slot's KV in one block
+     * pool, blocks taken as a sequence grows. Off with device parts (they
+     * keep their own KV), for Qwen3's wide-head cache and with
+     * --kv-offload. */
+    int    paged;
+    KvPool pool;
 };
 
 int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
@@ -147,7 +160,31 @@ static long long kv_need(const GenSession *g, const Config *cfg) {
     return need < cfg->seq_len ? need : cfg->seq_len;
 }
 
+/* Paged: positions rounded up to whole blocks. */
+static long long blocks_pos(const BatchCore *bc, long long n) {
+    if (!bc->paged) return n;
+    long long bs = bc->pool.block_size;
+    return (n + bs - 1) / bs * bs;
+}
+
+/* KV positions slot sl holds now. */
+static long long slot_held(const BatchCore *bc, const Slot *sl) {
+    return bc->paged ? (long long)sl->n_blocks * bc->pool.block_size : sl->s->kv_committed;
+}
+
+/* KV positions slot sl counts against the budget: what it holds, or for a
+ * running job everything it may still grow into (a contiguous slot
+ * commits that much when its job starts; a paged one takes it block by
+ * block, so the blocks are there when it does). */
+static long long slot_reserved(const BatchCore *bc, const Slot *sl) {
+    long long held = slot_held(bc, sl);
+    if (!bc->paged || !sl->job) return held;
+    long long need = blocks_pos(bc, kv_need(&sl->job->g, bc->cfg));
+    return held > need ? held : need;
+}
+
 long long batch_core_kv_committed(const BatchCore *bc) {
+    if (bc && bc->paged) return (long long)(bc->pool.n_blocks - bc->pool.n_free) * bc->pool.block_size;
     long long t = 0;
     for (int i = 0; bc && i < bc->opt.n_slots; i++) t += bc->slots[i].s->kv_committed;
     return t;
@@ -155,15 +192,38 @@ long long batch_core_kv_committed(const BatchCore *bc) {
 
 long long batch_core_kv_budget(const BatchCore *bc) { return bc ? bc->opt.kv_budget_tokens : 0; }
 
-static void slot_release_kv(BatchCore *bc, Slot *sl) {
-    prefix_cache_reset(sl->pc);   /* the cached prefix is about to vanish */
-    if (!bc->opt.n_parts) run_state_kv_release(sl->s, bc->cfg);
+/* Gives slot sl's KV memory back; returns the positions released. */
+static long long slot_free_kv(BatchCore *bc, Slot *sl) {
+    if (!bc->paged) return bc->opt.n_parts ? 0 : run_state_kv_release(sl->s, bc->cfg);
+    long long n = slot_held(bc, sl);
+    for (int b = sl->n_blocks - 1; b >= 0; b--) (void)kv_pool_unref(&bc->pool, sl->table[b]);
+    sl->n_blocks = 0;
+    return n;
 }
 
-/* KV positions all slots would hold if job started on slot idx. */
+static void slot_release_kv(BatchCore *bc, Slot *sl) {
+    prefix_cache_reset(sl->pc);   /* the cached prefix is about to vanish */
+    (void)slot_free_kv(bc, sl);
+}
+
+/* Paged: blocks for slot sl's positions [0, n_pos), as far as the pool
+ * has free blocks. Returns the positions the slot now covers. */
+static int slot_grow(BatchCore *bc, Slot *sl, int n_pos) {
+    int bs = bc->pool.block_size;
+    while (sl->n_blocks * bs < n_pos) {
+        int b = kv_pool_alloc(&bc->pool);
+        if (b < 0) break;
+        sl->table[sl->n_blocks++] = b;
+    }
+    return sl->n_blocks * bs;
+}
+
+/* KV positions all slots would reserve if job started on slot idx. */
 static long long kv_after(const BatchCore *bc, int idx, const BatchCoreJob *job) {
-    long long own = bc->slots[idx].s->kv_committed, need = kv_need(&job->g, bc->cfg);
-    return batch_core_kv_committed(bc) - own + (own > need ? own : need);
+    long long t = 0;
+    for (int i = 0; i < bc->opt.n_slots; i++) if (i != idx) t += slot_reserved(bc, &bc->slots[i]);
+    long long own = slot_held(bc, &bc->slots[idx]), need = blocks_pos(bc, kv_need(&job->g, bc->cfg));
+    return t + (own > need ? own : need);
 }
 
 /* Free slot for job (2026-11-11). Taking a slot keeps the part of its cache
@@ -205,20 +265,20 @@ static int pick_slot(BatchCore *bc, int s0, int s1, const BatchCoreJob *job, int
 static int kv_make_room(BatchCore *bc, int idx, int match, const BatchCoreJob *job) {
     long long budget = bc->opt.kv_budget_tokens;
     if (budget <= 0) return 1;
-    long long need = kv_need(&job->g, bc->cfg);
+    long long need = blocks_pos(bc, kv_need(&job->g, bc->cfg));
     for (;;) {
         Slot *own = &bc->slots[idx];
-        long long own_c = own->s->kv_committed;
+        long long own_c = slot_held(bc, own);
         if (kv_after(bc, idx, job) <= budget) return 1;
         /* Release the idle slot holding the most memory. */
         int victim = -1;
         for (int i = 0; i < bc->opt.n_slots; i++) {
             Slot *sl = &bc->slots[i];
-            if (i == idx || sl->job || sl->s->kv_committed <= 0) continue;
-            if (victim < 0 || sl->s->kv_committed > bc->slots[victim].s->kv_committed) victim = i;
+            if (i == idx || sl->job || slot_held(bc, sl) <= 0) continue;
+            if (victim < 0 || slot_held(bc, sl) > slot_held(bc, &bc->slots[victim])) victim = i;
         }
         if (victim >= 0) { slot_release_kv(bc, &bc->slots[victim]); continue; }
-        if (own_c > need && match == 0 && !bc->opt.n_parts && run_state_kv_release(own->s, bc->cfg) > 0) {
+        if (own_c > need && match == 0 && slot_free_kv(bc, own) > 0) {
             prefix_cache_reset(own->pc);
             continue;
         }
@@ -428,6 +488,11 @@ static int plan(BatchCore *bc, int gi) {
             if (pick < 0 || rows >= cap) break;
             const GenSession *g = &bc->slots[pick].job->g;
             int n = gen_session_input_rows(g, gr->row_tok + rows, gr->row_pos + rows, cap - rows);
+            if (n > 0 && bc->paged) {
+                /* The rows' positions are consecutive: blocks up to the last. */
+                int first = gr->row_pos[rows], covered = slot_grow(bc, &bc->slots[pick], first + n);
+                n = covered - first < n ? covered - first : n;
+            }
             if (n <= 0) { count[pick] = -1; continue; }
             for (int k = 0; k < n; k++) {
                 gr->row_state[rows + k] = bc->slots[pick].s;
@@ -776,8 +841,15 @@ BatchCoreJob *batch_core_take_done(BatchCore *bc) {
     return j;
 }
 
+/* Forgets slot sl's cached prefix; paged, its blocks go back to the pool
+ * too (an idle slot's blocks are only that prefix). */
+static void slot_forget(BatchCore *bc, Slot *sl) {
+    if (bc->paged) slot_release_kv(bc, sl);
+    else prefix_cache_reset(sl->pc);
+}
+
 void batch_core_reset_caches(BatchCore *bc) {
-    for (int i = 0; bc && i < bc->opt.n_slots; i++) prefix_cache_reset(bc->slots[i].pc);
+    for (int i = 0; bc && i < bc->opt.n_slots; i++) slot_forget(bc, &bc->slots[i]);
 }
 
 void batch_core_reset(BatchCore *bc) {
@@ -797,7 +869,7 @@ void batch_core_reset(BatchCore *bc) {
             gen_session_end(&sl->job->g);
             sl->job = NULL;
         }
-        prefix_cache_reset(sl->pc);
+        slot_forget(bc, sl);
         sl->s->current_pos = 0;
     }
     atomic_store(&bc->inbox, (uintptr_t)0);
@@ -831,9 +903,11 @@ static void free_all(BatchCore *bc) {
             if (!sl->owned) continue;
             if (sl->s) { run_state_free_model(sl->s, bc->cfg, bc->mc); free(sl->s); }
             prefix_cache_free(&sl->own_pc);
+            free(sl->table);
         }
         free(bc->slots);
     }
+    kv_pool_free(&bc->pool);
     spec_batch_scratch_free(&bc->sb);
     for (int g = 0; g < BATCH_CORE_MAX_GROUPS; g++) {
         Group *gr = &bc->grp[g];
@@ -843,6 +917,30 @@ static void free_all(BatchCore *bc) {
     if (bc->mu) xtc_amutex_destroy(bc->mu);
     free(bc->logits);
     free(bc);
+}
+
+/* Paged: the pool, sized for the KV budget (at least one whole context, so
+ * a lone request always fits, and at most every slot's whole context). */
+static TernaryError pool_create(BatchCore *bc, int max_seq) {
+    int bs = bc->opt.kv_block_size;
+    long long per_ctx = (max_seq + bs - 1) / bs, all = (long long)bc->opt.n_slots * per_ctx;
+    long long n_blocks = (bc->opt.kv_budget_tokens + bs - 1) / bs;
+    if (n_blocks <= 0 || n_blocks > all) n_blocks = all;
+    if (n_blocks < per_ctx) n_blocks = per_ctx;
+    if (n_blocks > INT_MAX) return TN_ERR_OOM;
+    return kv_pool_create(&bc->pool, bc->cfg, (int)n_blocks, bs, kv_strategy_kv_type());
+}
+
+/* Paged: slot sl's RunState without KV of its own, reading the pool
+ * through the slot's block table. Frees nothing on failure (free_all). */
+static TernaryError slot_attach(BatchCore *bc, Slot *sl, int max_seq) {
+    int bs = bc->pool.block_size;
+    sl->table = (int *)calloc((size_t)((max_seq + bs - 1) / bs), sizeof(int));
+    if (!sl->table) return TN_ERR_OOM;
+    TernaryError e = run_state_alloc_ex(sl->s, bc->cfg, max_seq, true);
+    if (e != TN_OK) return e;
+    kv_pool_attach(&bc->pool, sl->s, sl->table);
+    return TN_OK;
 }
 
 /* Group gi's row arrays (rows per step, n slots) and hidden-state buffer. */
@@ -899,21 +997,29 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->slots = (Slot *)calloc((size_t)n, sizeof(Slot));
     bc->logits = (float *)malloc((size_t)n * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
+    bc->paged = opt->kv_block_size >= 0 && !opt->n_parts && !(mc && mc->has_qk_norm) &&
+                !kv_strategy_offload_dir();
+    if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;
+    /* Snapshots copy contiguous KV rows; the block cache replaces them. */
+    if (bc->paged) bc->pstore = NULL;
     int ok = bc->slots && bc->logits && spec_batch_scratch_alloc(&bc->sb, cfg, rows) == TN_OK;
+    if (ok && bc->paged) ok = pool_create(bc, slot0->max_seq_len) == TN_OK;
     for (int g = 0; ok && g < bc->n_groups; g++) ok = group_alloc(bc, g, rows, n);
     if (ok && bc->routes > 1) ok = xtc_amutex_create(&bc->mu) == XTC_OK;
     for (int p = 0; p < API_MAX_PARTS_CORE; p++) atomic_store(&bc->holder[p], -1);
     if (ok && !slot0_cache->tokens) prefix_cache_init(slot0_cache, slot0->max_seq_len);
     for (int i = 0; ok && i < n; i++) {
         Slot *sl = &bc->slots[i];
-        if (i == 0) { sl->s = slot0; sl->pc = slot0_cache; continue; }
+        /* Paged, every slot is the core's: slot0 keeps its own KV for the
+         * engine's exclusive path. */
+        if (i == 0 && !bc->paged) { sl->s = slot0; sl->pc = slot0_cache; continue; }
         sl->owned = 1;
         sl->s = (RunState *)malloc(sizeof(RunState));
         if (!sl->s) { ok = 0; break; }
         memset(sl->s, 0, sizeof(*sl->s));
-        if (run_state_alloc_model(sl->s, cfg, mc, slot0->max_seq_len) != TN_OK) {
-            free(sl->s); sl->s = NULL; ok = 0; break;
-        }
+        if (bc->paged) ok = slot_attach(bc, sl, slot0->max_seq_len) == TN_OK;
+        else ok = run_state_alloc_model(sl->s, cfg, mc, slot0->max_seq_len) == TN_OK;
+        if (!ok) { free(sl->s); sl->s = NULL; break; }
         sl->s->active_lora = slot0->active_lora;   /* one adapter for every sequence */
         prefix_cache_init(&sl->own_pc, sl->s->max_seq_len);
         sl->pc = &sl->own_pc;

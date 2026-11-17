@@ -17,6 +17,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- With `--parallel N`, the requests' KV caches share one pool of 16-position blocks, sized by the KV budget (`--kv-ram-fraction` of free RAM, at most N whole contexts), instead of each request slot keeping a whole context of its own. A request takes blocks as its text grows and gives them back when it ends; the output is the same. Qwen3 models, `--kv-offload` and `--gpu-layers` splits keep one cache per slot.
 - Qwen3 models (dense Qwen3, whose attention normalizes each query and key head) and Mixtral and other llama-style models with routed experts serve `--parallel N` requests together in batched steps instead of one at a time, and their prompts are processed in batches of up to 128 tokens in the CLI and the server too. A batched step runs each expert once for all the requests and prompt tokens that picked it, instead of once per token. Each request's text is the same as when it runs alone (checked with 8 concurrent greedy requests on Qwen3-0.6B Q8_0, TinyMixtral-4x248M Q8_0 and stories15M_MOE; Qwen3-30B-A3B Q4_K_M with 4). DeepSeek-V2 (MLA attention), Qwen3.5 and Mamba models still run one request at a time.
 - Single-request decode of Qwen3 models is faster too: their attention heads run in parallel on long contexts and Q8_0 query, key and value projections run as one pass over the threads (Qwen3-0.6B Q8_0 on 16 threads after a 500-token prompt: 57 to 149 tokens/s; 8 threads, short prompt: 92 to 100).
 
