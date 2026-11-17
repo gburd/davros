@@ -5,6 +5,18 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-17 — e2e_gpu_split compared replies outside the GPU's 16-row guarantee
+- The 8-request checks (pipeline against serial split, data mode against each device) failed
+  1 of 14 on floki at the placement merge (cd7b297) and on master since, and passed 14/14 on
+  the placement branch: a timing-dependent failure. The GPU kernels give a row the same bits
+  only while a step holds at most 16 rows (the 5.2 CHANGELOG entry says so); with the default
+  128 rows per step, eight prompts prefilled together exceed it, and a near-tie token
+  ("like how you fall" against "like when you jump") then depends on how the requests were
+  grouped.
+- Fix: the 8-request servers run with `--max-batched-tokens 16`; three runs pass 14/14.
+- Prevention: a test that compares replies across servers whose steps group requests
+  differently stays inside the determinism bound the code documents.
+
 ### 2026-11-17 — The DST start-order invariant does not hold at capacity 8
 - tests/dst I4 ("jobs started in the order they were admitted") compares the order in which
   request procs *receive* ENGINE_STARTED. With 8 slots the engine starts several jobs in one

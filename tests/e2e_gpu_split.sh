@@ -144,6 +144,12 @@ else
     fail "CPU part over budget: rc=$rc $(tail -3 "$TMP/refused.log")"
 fi
 
+# The 8-request checks compare replies across servers whose steps group
+# the requests differently. The GPU's kernels give a row the same bits
+# only while a step holds at most 16 rows; eight prompts prefilled at once
+# exceed that, and a near-tie token then depends on the grouping (a
+# timing-dependent failure). 16 rows per step keeps every check inside it.
+ROWS16="--max-batched-tokens 16"
 ask8() {   # -> 8 replies, one per line, in request order (sent at once)
     python3 - "$PORT" <<'PY'
 import json, sys, threading, urllib.request
@@ -165,13 +171,13 @@ for t in ts: t.join()
 print("\n".join(o if o is not None else "<no reply>" for o in out))
 PY
 }
-start_server --device vulkan --gpu-layers "$GL" --parallel 8 --placement single || exit 1
+start_server --device vulkan --gpu-layers "$GL" --parallel 8 $ROWS16 --placement single || exit 1
 serial=$(ask8)
 stop_server
 # --placement layers: auto runs the pipeline only from the request count
 # its startup probe gives (up to 8 on floki's RTX), so these 8 short
 # requests might never fill group 1.
-start_server --device vulkan --gpu-layers "$GL" --parallel 8 --placement layers || exit 1
+start_server --device vulkan --gpu-layers "$GL" --parallel 8 $ROWS16 --placement layers || exit 1
 piped=$(ask8)
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics8.txt"
 stop_server
@@ -189,13 +195,13 @@ else
     fail "pipeline device busy: $(grep '^davros_device_busy' "$TMP/metrics8.txt")"
 fi
 
-start_server --device vulkan --parallel 8 || exit 1
+start_server --device vulkan --parallel 8 $ROWS16 || exit 1
 gpu8=$(ask8)
 stop_server
-start_server --parallel 8 || exit 1
+start_server --parallel 8 $ROWS16 || exit 1
 cpu8=$(ask8)
 stop_server
-start_server --device vulkan --parallel 8 --placement data || exit 1
+start_server --device vulkan --parallel 8 $ROWS16 --placement data || exit 1
 data8=$(ask8)
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics-data.txt"
 stop_server
