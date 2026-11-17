@@ -123,7 +123,7 @@ def wait_health(port, timeout=600, path="/health"):
     return False
 
 
-def make_prompts(n, input_len, seed, tag=""):
+def make_prompts(n, input_len, seed, tag="", prefix=""):
     """n prompts of about input_len tokens. Each (level, round) gets its own
     tag, so no prompt repeats within a run: a repeated prompt measures the
     server's prompt cache (llama-server keeps 16 slots plus --cache-ram of
@@ -133,7 +133,29 @@ def make_prompts(n, input_len, seed, tag=""):
     rng = random.Random(f"{seed}/{tag}")
     words = ("the of and to in is that for it as with was on be by at this from or an are not have "
              "lighthouse keeper storm harbour lantern ship wave rock night tide fog bell rope island").split()
-    return [f"Request {tag}{i}: " + " ".join(rng.choice(words) for _ in range(input_len)) for i in range(n)]
+    return [prefix + f"Request {tag}{i}: " + " ".join(rng.choice(words) for _ in range(input_len))
+            for i in range(n)]
+
+
+def shared_prefix(n_words, seed):
+    """One fixed text of n_words words that every prompt of a run starts with
+    (--prefix-len): a system prompt, so a server's prefix cache can reuse its
+    KV across requests and slots."""
+    rng = random.Random(f"{seed}/prefix")
+    words = "you are a helpful careful assistant answer briefly and cite the rule number".split()
+    return "System: " + " ".join(f"rule {i}: " + rng.choice(words) for i in range(n_words // 3)) + "\n"
+
+
+def peak_rss_mib(pid):
+    """The process's peak resident memory (VmHWM), MiB, or None."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmHWM:"):
+                    return round(int(line.split()[1]) / 1024, 1)
+    except OSError:
+        pass
+    return None
 
 
 def pct(xs, p):
@@ -349,6 +371,8 @@ def main():
     ap.add_argument("--gpu", action="store_true", help="model on the GPU for every server (davros --device vulkan, llama -ngl 99)")
     ap.add_argument("--hf-model", default="", help="Hugging Face checkpoint directory for the vllm/sglang/trtllm kinds")
     ap.add_argument("--davros-args", default="", help="extra davros flags, e.g. \"--placement data\"")
+    ap.add_argument("--prefix-len", type=int, default=0,
+                    help="words of one shared system prompt before every prompt (prefix-cache runs)")
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
@@ -406,11 +430,12 @@ def main():
                 if not wait_health(port, timeout=1800 if kind in DOCKER_KINDS else 600):
                     raise SystemExit(f"{kind} did not become healthy; see {kind}.log")
                 base = f"http://127.0.0.1:{port}"
+                prefix = shared_prefix(a.prefix_len, a.seed) if a.prefix_len else ""
                 warm = make_prompts(4, a.input_len, a.seed, "warm")
                 asyncio.run(run_level(erf, kind, base, warm, 1, 8))   # warm-up
                 for conc in levels:
                     # same prompts for every server in a round, new ones per level and round
-                    prompts = make_prompts(a.requests, a.input_len, a.seed, f"r{rnd}c{conc}-")
+                    prompts = make_prompts(a.requests, a.input_len, a.seed, f"r{rnd}c{conc}-", prefix)
                     m0 = scrape_davros(base) if kind == "davros" else {}
                     with UtilSampler(proc.pid, a.gpu) as us:
                         r = asyncio.run(run_level(erf, kind, base, prompts, conc, a.output_len))
@@ -437,7 +462,7 @@ def main():
                         if d.get("davros_simd_pool_dispatch_seconds_total"):
                             r["util"]["davros_simd_barrier_frac"] = round(
                                 d["davros_simd_pool_barrier_seconds_total"] / d["davros_simd_pool_dispatch_seconds_total"], 3)
-                    r.update({"server": kind, "round": rnd})
+                    r.update({"server": kind, "round": rnd, "peak_rss_mib": peak_rss_mib(proc.pid)})
                     results.append(r)
                     print(f"[{kind} r{rnd} c{conc}] {r['completed']}/{r['requests']} ok, "
                           f"{r['output_tok_s']:.1f} tok/s, TTFT p50 {r['ttft_ms']['median']:.0f} ms, "
@@ -461,8 +486,8 @@ def main():
         json.dump({"meta": meta, "results": results}, f, indent=1)
     with open(os.path.join(a.out, "meta.json"), "w") as f:
         json.dump(meta, f, indent=1)
-    lines = ["| server | concurrency | ok | output tok/s | req/s | TTFT p50 / p99 ms | TPOT p50 / p99 ms | ITL p50 / p99 ms | util |",
-             "|---|---|---|---|---|---|---|---|---|"]
+    lines = ["| server | concurrency | ok | output tok/s | req/s | TTFT p50 / p99 ms | TPOT p50 / p99 ms | ITL p50 / p99 ms | peak RSS MiB | util |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for kind, _ in servers:
         for conc in levels:
             rs = [r for r in results if r["server"] == kind and r["concurrency"] == conc]
@@ -475,7 +500,8 @@ def main():
                          f"{m('output_tok_s'):.1f}{' ± %.1f' % sd if len(rs) > 1 else ''} | {m('request_s'):.2f} | "
                          f"{m('ttft_ms', 'median'):.0f} / {m('ttft_ms', 'p99'):.0f} | "
                          f"{m('tpot_ms', 'median'):.1f} / {m('tpot_ms', 'p99'):.1f} | "
-                         f"{m('itl_ms', 'median'):.1f} / {m('itl_ms', 'p99'):.1f} | {util_cell(rs)} |")
+                         f"{m('itl_ms', 'median'):.1f} / {m('itl_ms', 'p99'):.1f} | "
+                         f"{max((r.get('peak_rss_mib') or 0) for r in rs):.0f} | {util_cell(rs)} |")
     with open(os.path.join(a.out, "summary.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))
