@@ -57,6 +57,8 @@ typedef enum {
     GGUF_TYPE_BF16   = 30,
     GGUF_TYPE_I2_S   = 36, /* Microsoft BitNet (bitnet.cpp) ternary: 4 weights/byte, 128-weight
                                interleaved blocks, one F32 scale per tensor after the codes */
+    GGUF_TYPE_NVFP4  = 40, /* 64 weights / 36 B: 4 UE4M3 sub-block scales + 32 B E2M1 codes,
+                               plus a per-tensor F32 "<name>.scale" (math/matmul_nvfp4.h) */
     GGUF_TYPE_Q2_0   = 42, /* 2-bit block quant. Two layouts share this id: PrismML's
                                "Bonsai" releases use 128-element blocks (34 B), mainline ggml's
                                block_q2_0 uses 64-element blocks (18 B); see q2_0_group */

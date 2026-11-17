@@ -15,6 +15,7 @@
  */
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
 
 void gguf_dequant_q8_0(float *out, const void *data, size_t n_elems);
 void gguf_dequant_q4_k(float *out, const void *data, size_t n_elems);
@@ -34,6 +35,8 @@ void gguf_dequant_q8_1(float *out, const void *data, size_t n_elems);
 void gguf_dequant_q8_k(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq4_xs(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq2_xxs(float *out, const void *data, size_t n_elems);
+/* IQ2_XXS codebook (llama.cpp iq2xxs_grid): 8 unsigned magnitudes per entry. */
+extern const uint64_t tn_iq2xxs_grid[256];
 void gguf_dequant_iq2_xs(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq2_s(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq3_xxs(float *out, const void *data, size_t n_elems);
@@ -41,6 +44,8 @@ void gguf_dequant_iq3_s(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq1_s(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq1_m(float *out, const void *data, size_t n_elems);
 void gguf_dequant_bf16(float *out, const void *data, size_t n_elems);
+/* NVFP4 (GGML type 40): 64 weights / 36 bytes, see math/matmul_nvfp4.h. */
+void gguf_dequant_nvfp4(float *out, const void *data, size_t n_elems);
 
 /* Dequantize n_elems of GGUF type `type` (a GGUFType) to F32. Returns 0, or -1
  * for a type with no decoder here (Q2_0 needs its layout: use the

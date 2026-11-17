@@ -13,6 +13,8 @@
  */
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
+#include "core/fp8.h"
+#include "math/matmul_nvfp4.h"
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -779,7 +781,7 @@ static const uint8_t ksigns_iq2xs[128] = {
     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 };
 
-static const uint64_t iq2xxs_grid[256] = {
+const uint64_t tn_iq2xxs_grid[256] = {
 0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
     0x08080808082b082b, 0x08080808082b2b08, 0x08080808082b2b2b, 0x0808080819080819,
@@ -879,7 +881,7 @@ void gguf_dequant_iq2_xxs(float *out, const void *data, size_t n_elems) {
             uint32_t sgn; memcpy(&sgn, idx + 4, 4);
             float db = d * (0.5f + (float)(sgn >> 28)) * 0.25f;
             for (int l = 0; l < 4; l++) {
-                const uint8_t *grid = (const uint8_t *)(iq2xxs_grid + idx[l]);
+                const uint8_t *grid = (const uint8_t *)(tn_iq2xxs_grid + idx[l]);
                 uint8_t signs = ksigns_iq2xs[(sgn >> (7 * l)) & 127];
                 for (int j = 0; j < 8; j++)
                     dst[j] = db * (float)grid[j] * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
@@ -2253,6 +2255,28 @@ void gguf_dequant_bf16(float *out, const void *data, size_t n_elems) {
     }
 }
 
+/* ── NVFP4 (GGML type 40, 2026-11-17) ─────────────────────────────────────
+ * 64 weights / 36 bytes: d[4] UE4M3 (one per 16 weights), qs[32] E2M1
+ * codes; llama.cpp dequantize_row_nvfp4. The per-tensor F32 `.scale` is
+ * not part of the block data and is applied by the caller. */
+void gguf_dequant_nvfp4(float *out, const void *data, size_t n_elems) {
+    const uint8_t *p = (const uint8_t *)data;
+    size_t nb = n_elems / TN_NVFP4_BLOCK;
+    for (size_t b = 0; b < nb; b++) {
+        const uint8_t *blk = p + b * TN_NVFP4_BYTES;
+        for (int sb = 0; sb < 4; sb++) {
+            const float d = tn_ue4m3_half_to_f32(blk[sb]);
+            float *y = out + b * TN_NVFP4_BLOCK + (size_t)sb * 16;
+            for (int j = 0; j < 8; j++) {
+                const uint8_t q = blk[4 + 8 * sb + j];
+                y[j]     = (float)tn_kvalues_fp4[q & 0x0F] * d;
+                y[j + 8] = (float)tn_kvalues_fp4[q >> 4] * d;
+            }
+        }
+    }
+    for (size_t i = nb * TN_NVFP4_BLOCK; i < n_elems; i++) out[i] = 0.0f;
+}
+
 /* ── Type dispatch (2026-11-10) ─────────────────────────────────────────── */
 int gguf_dequant(float *out, const void *data, int type, size_t n_elems) {
     switch (type) {
@@ -2284,6 +2308,7 @@ int gguf_dequant(float *out, const void *data, int type, size_t n_elems) {
     case GGUF_TYPE_IQ1_M:   gguf_dequant_iq1_m(out, data, n_elems); return 0;
     case GGUF_TYPE_IQ4_NL:  gguf_dequant_iq4_nl(out, data, n_elems); return 0;
     case GGUF_TYPE_IQ4_XS:  gguf_dequant_iq4_xs(out, data, n_elems); return 0;
+    case GGUF_TYPE_NVFP4:   gguf_dequant_nvfp4(out, data, n_elems); return 0;
     default:                return -1;
     }
 }
