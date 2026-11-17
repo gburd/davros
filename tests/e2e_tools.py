@@ -79,6 +79,16 @@ def schema_checks():
     except Exception as e:  # noqa: BLE001
         check(False, "json_schema (streamed, temperature 0.8): content validates", f"{e!r}: {text!r}")
 
+    # /v1/completions takes the same field (llama-server and vLLM do too).
+    rc = client.completions.create(model="m", prompt="A person, as JSON:\n", max_tokens=200, temperature=0,
+                                   seed=SEED, extra_body={"response_format": rf})
+    text = rc.choices[0].text
+    try:
+        jsonschema.validate(json.loads(text), PERSON)
+        check(True, "json_schema on /v1/completions: text validates")
+    except Exception as e:  # noqa: BLE001
+        check(False, "json_schema on /v1/completions: text validates", f"{e!r}: {text!r}")
+
     bad = {"type": "json_schema",
            "json_schema": {"name": "x", "schema": {"type": "string", "pattern": "^a+$"}}}
     try:
