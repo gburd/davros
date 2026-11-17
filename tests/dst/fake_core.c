@@ -13,6 +13,18 @@
  * runs on the last part's device. Jobs enter and leave through lock-free
  * stacks, so the engine may add and take at any time.
  *
+ * Paged KV with preemption (2026-11-17, ROADMAP 3.3c): with
+ * opt->kv_budget_tokens > 0 the jobs share a pool of that many blocks. A
+ * job holds one block per piece it has emitted, plus one; a job starts
+ * only when the pool has blocks for that, plus one spoken for per running
+ * job (the real core's admission). When a job's next piece finds no free
+ * block, the newest-admitted job of its group (or the job itself, if it is
+ * the newest) is preempted: its blocks go back, it leaves its slot and its
+ * group, and it waits ahead of every new job; when it starts again it takes
+ * its blocks back (recompute) and goes on from the piece it reached, as the
+ * real core resumes a session. DAVROS_DST_INJECT_BUG 7 drops a preempted
+ * job instead of queueing it.
+ *
  * It also checks what the real core relies on the engine for, and counts
  * each breach in fake_core_violations (tests/dst/engine.c I7):
  *   - a group run by two device jobs at once, or a device running two;
@@ -35,7 +47,12 @@
 
 atomic_int fake_core_violations;
 
-typedef struct { BatchCoreJob *job; int emitted; } FakeSlot;
+typedef struct { BatchCoreJob *job; int emitted, held; unsigned long long admit_seq; } FakeSlot;
+
+#ifndef DAVROS_DST_INJECT_BUG
+#  define DAVROS_DST_INJECT_BUG 0
+#endif
+#define FAKE_BUG_PREEMPT_DROPS 7   /* a preempted job is never queued again */
 
 typedef struct {
     int        stage;         /* next part to begin; 2 = at the boundary */
@@ -54,6 +71,9 @@ struct BatchCore {
     atomic_uintptr_t inbox, done;
     BatchCoreJob    *pend_head, *pend_tail, *done_head;
     atomic_int       n_waiting, n_active;
+    int              pool, pool_free;  /* blocks; pool 0: no paged KV */
+    unsigned long long seq;
+    long long        preemptions;
 };
 
 static uint64_t draw(uint64_t bound) { return __xtc_sim_rng_range(XTC_SIM_RNG_APP, bound); }
@@ -69,6 +89,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w, Run
     BatchCore *bc = (BatchCore *)calloc(1, sizeof(*bc));
     if (!bc) return NULL;
     bc->n_slots = opt && opt->n_slots > 0 && opt->n_slots <= FAKE_SLOTS ? opt->n_slots : FAKE_SLOTS;
+    bc->pool = bc->pool_free = opt && opt->kv_budget_tokens > 0 ? (int)opt->kv_budget_tokens : 0;
     bc->grp[0].stage = bc->grp[1].stage = 2;
     return bc;
 }
@@ -83,6 +104,7 @@ static void push(atomic_uintptr_t *stack, BatchCoreJob *j) {
 
 void batch_core_add(BatchCore *bc, BatchCoreJob *job) {
     atomic_store(&job->group, -1);
+    job->prepared = 0;
     if (job->gp && job->gp->stats) {
         memset(job->gp->stats, 0, sizeof(*job->gp->stats));
         job->gp->stats->finish_reason = GEN_FINISH_CANCELLED;
@@ -121,6 +143,8 @@ static int boundary(BatchCore *bc, int g) {
         }
         push(&bc->done, s->job);
         s->job = NULL;
+        bc->pool_free += s->held;
+        s->held = 0;
         bc->grp[g].n_jobs--;
         atomic_fetch_sub(&bc->n_active, 1);
     }
@@ -134,11 +158,18 @@ static int boundary(BatchCore *bc, int g) {
     for (int i = 0; i < bc->n_slots && bc->pend_head; i++) {
         if (bc->slot[i].job) continue;
         BatchCoreJob *j = bc->pend_head;
+        /* A resumed job's emitted pieces live in its session's step. */
+        int emitted = j->prepared == 2 ? j->g.step : 0, need = emitted + 1;
+        if (bc->pool && need + atomic_load(&bc->n_active) > bc->pool_free && atomic_load(&bc->n_active) > 0)
+            break;   /* wait for blocks */
         bc->pend_head = j->next;
         if (!bc->pend_head) bc->pend_tail = NULL;
         int to = bc->grp[1].n_jobs < bc->grp[0].n_jobs ? 1 : 0;
         bc->slot[i].job = j;
-        bc->slot[i].emitted = 0;
+        bc->slot[i].emitted = emitted;
+        bc->slot[i].held = bc->pool ? need : 0;
+        bc->slot[i].admit_seq = ++bc->seq;
+        bc->pool_free -= bc->slot[i].held;
         atomic_store(&j->group, to);
         bc->grp[to].n_jobs++;
         bc->grp[to].started++;
@@ -148,15 +179,56 @@ static int boundary(BatchCore *bc, int g) {
     return bc->grp[g].n_jobs;
 }
 
+/* Preempts slot i's job (group g): blocks back, out of its slot and group,
+ * at the head of the waiting jobs. */
+static void preempt(BatchCore *bc, int g, int i) {
+    FakeSlot *s = &bc->slot[i];
+    BatchCoreJob *j = s->job;
+    bc->pool_free += s->held;
+    s->held = 0;
+    s->job = NULL;
+    j->prepared = 2;
+    j->g.step = s->emitted;
+    atomic_store(&j->group, -1);
+    bc->grp[g].n_jobs--;
+    atomic_fetch_sub(&bc->n_active, 1);
+    bc->preemptions++;
+    if (DAVROS_DST_INJECT_BUG == FAKE_BUG_PREEMPT_DROPS) return;
+    atomic_fetch_add(&bc->n_waiting, 1);
+    j->next = bc->pend_head;
+    bc->pend_head = j;
+    if (!bc->pend_tail) bc->pend_tail = j;
+}
+
+/* The block slot i's next piece needs, preempting the newest job of group
+ * g when none is free. Returns 0 when slot i's own job was preempted. */
+static int take_block(BatchCore *bc, int g, int i) {
+    FakeSlot *s = &bc->slot[i];
+    while (bc->pool && s->held < s->emitted + 2) {
+        if (bc->pool_free > 0) { bc->pool_free--; s->held++; continue; }
+        int victim = -1;
+        for (int k = 0; k < bc->n_slots; k++)
+            if (bc->slot[k].job && atomic_load(&bc->slot[k].job->group) == g &&
+                (victim < 0 || bc->slot[k].admit_seq > bc->slot[victim].admit_seq)) victim = k;
+        preempt(bc, g, victim);
+        if (victim == i) return 0;
+    }
+    return 1;
+}
+
 /* The last part's output: one piece for every job of group g that is not
- * done. */
+ * done (each needing a block for the next, paged). */
 static void consume(BatchCore *bc, int g) {
     int rows = 0;
     for (int i = 0; i < bc->n_slots; i++) {
         FakeSlot *s = &bc->slot[i];
         if (!s->job || atomic_load(&s->job->group) != g) continue;
         int target = s->job->gp ? s->job->gp->max_tokens : 1;
-        if (s->emitted < target && !atomic_load(s->job->abort)) { emit(s->job); s->emitted++; }
+        if (s->emitted < target && !atomic_load(s->job->abort)) {
+            if (s->emitted + 1 < target && !take_block(bc, g, i)) continue;
+            emit(s->job);
+            s->emitted++;
+        }
         rows++;
     }
     bc->grp[g].steps++;
@@ -247,6 +319,7 @@ void batch_core_reset(BatchCore *bc) {
     if (!bc) return;
     if (atomic_load(&bc->dev_running[0]) || atomic_load(&bc->dev_running[1])) violation();
     memset(bc->slot, 0, sizeof(bc->slot));
+    bc->pool_free = bc->pool;
     for (int g = 0; g < 2; g++) { bc->grp[g].stage = 2; bc->grp[g].n_jobs = 0; }
     atomic_store(&bc->inbox, (uintptr_t)0);
     atomic_store(&bc->done, (uintptr_t)0);
@@ -263,5 +336,6 @@ unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
 }
 
 long long batch_core_started(const BatchCore *bc, int g) { return bc ? bc->grp[g].started : 0; }
-long long batch_core_kv_committed(const BatchCore *bc) { (void)bc; return 0; }
+long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - bc->pool_free : 0; }
+long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
 long long batch_core_kv_budget(const BatchCore *bc) { (void)bc; return 0; }

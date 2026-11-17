@@ -15,6 +15,13 @@
  * same GenSession code as generate_ex(), so text is identical to
  * sequential serving.
  *
+ * Paged KV (2026-11-17, ROADMAP 3.3): a job starts once the pool has
+ * blocks for its prompt; when a running job's next row finds no free
+ * block, the newest-admitted running job is preempted: its blocks go back
+ * (the full ones stay in the block cache), it waits ahead of every new job,
+ * and when it starts again its KV is recomputed (cached blocks first) and
+ * it goes on with the same tokens.
+ *
  * Groups and devices (2026-11-16, ROADMAP 5.4). With device parts, the
  * active jobs form one group, or two (opt.groups 2, the layer pipeline):
  * each group has its own rows and hidden states, so while the GPU runs
@@ -186,5 +193,10 @@ long long batch_core_started(const BatchCore *bc, int g);
 /* Positions held by all slots, and the budget. */
 long long batch_core_kv_committed(const BatchCore *bc);
 long long batch_core_kv_budget(const BatchCore *bc);
+
+/* Jobs preempted since create (paged KV: the pool ran out of blocks for a
+ * running job's next row, so the newest running job gave its blocks back
+ * and was recomputed later). Any thread. */
+long long batch_core_preemptions(const BatchCore *bc);
 
 #endif /* DAVROS_ENGINE_BATCH_CORE_H */

@@ -1,0 +1,157 @@
+/*
+ * tests/test_batch_core_preempt.c — preemption by recompute in the batch
+ * core (ROADMAP 3.3c, 2026-11-17). Needs a model: DAVROS_TEST_MODEL or
+ * models/smollm2-q8_0.gguf (skipped when absent).
+ *
+ * Eight greedy requests at once on a block pool sized for about three of
+ * them at their start (the context is cut to 256 positions, the pool's
+ * floor; a request is about 60 prompt tokens and 64 generated ones). Running jobs outgrow the pool, so the
+ * newest are preempted and recomputed. Checked, with the block cache on
+ * (a resumed job takes its cached blocks back first) and off (it
+ * recomputes everything): every request finishes, its text equals the
+ * same request run alone on an unconstrained core, and preemptions
+ * happened.
+ */
+#include "test_harness.h"
+#include "cli/model_load.h"
+#include "engine/batch_core.h"
+#include "kv_cache/kv_strategy.h"
+#include "math/simd_dispatch.h"
+#include "threading/thread_pool.h"
+#include "tokenizer/tokenizer_gguf.h"
+#include "transformer/gen_params.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define N 8
+#define MAX_TOK 64
+#define CTX 256
+
+static LoadedModel M;
+static Tokenizer T;
+static ThreadPool *TP;
+static char g_prompt[N][512];
+
+/* Runs jobs [0, n) of the prompts through bc, all added at once (alone: one
+ * at a time), and collects their text. Returns how many finished. */
+static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
+    static GenerationParams gp[N];
+    static GenerationStats st[N];
+    static BatchCoreJob jobs[N];
+    static atomic_int ab[N];
+    for (int i = 0; i < N; i++) {
+        memset(&jobs[i], 0, sizeof(jobs[i]));
+        gen_params_default(&gp[i]);
+        gp[i].max_tokens = MAX_TOK;
+        gp[i].ignore_eos = true;
+        gp[i].sampler.temperature = 0.0f;
+        memset(&st[i], 0, sizeof(st[i]));
+        gp[i].stats = &st[i];
+        atomic_store(&ab[i], 0);
+        jobs[i].prompt = g_prompt[i];
+        jobs[i].gp = &gp[i];
+        jobs[i].use_cache = use_cache;
+        jobs[i].abort = &ab[i];
+        text[i][0] = '\0';
+    }
+    int added = 0, finished = 0;
+    for (int it = 0; finished < N && it < 100000; it++) {
+        while (added < N && (!alone || !batch_core_busy(bc))) {
+            batch_core_add(bc, &jobs[added++]);
+            if (alone) break;
+        }
+        batch_core_iterate(bc);
+        for (int i = 0; i < N; i++) {
+            BatchCoreJob *j = &jobs[i];
+            size_t used = strlen(text[i]);
+            for (size_t p = 0; p < j->out_len; p += strlen(j->out + p) + 1) {
+                size_t n = strlen(j->out + p);
+                if (used + n < 2048) { memcpy(text[i] + used, j->out + p, n + 1); used += n; }
+            }
+            j->out_len = 0;
+            j->out_pieces = 0;
+        }
+        BatchCoreJob *d;
+        while ((d = batch_core_take_done(bc)) != NULL)
+            if (d->gp->stats->finish_reason == GEN_FINISH_LENGTH) finished++;
+            else { printf("    request %d ended with reason %d\n", (int)(d - jobs), d->gp->stats->finish_reason); finished = N + 1; }
+    }
+    for (int i = 0; i < N; i++) free(jobs[i].out);
+    return finished;
+}
+
+static BatchCore *core(long long budget) {
+    static PrefixCache pc;
+    prefix_cache_free(&pc);
+    prefix_cache_init(&pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = N; o.max_batch_rows = 32; o.groups = 1; o.kv_budget_tokens = budget;
+    return batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
+}
+
+int main(void) {
+    tn_simd_init();
+    const char *path = getenv("DAVROS_TEST_MODEL");
+    if (!path) path = "models/smollm2-q8_0.gguf";
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("  (no model at %s; set DAVROS_TEST_MODEL) skipped\n", path); TEST_SUMMARY(); }
+    fclose(f);
+    KVStrategyOptions ko;
+    memset(&ko, 0, sizeof(ko));
+    ko.ctx_size = CTX;
+    kv_strategy_set_options(&ko);
+    TP = threadpool_create(4);
+    memset(&M, 0, sizeof(M));
+    if (load_gguf_model(&M, path, true, 0, TP, false) != TN_OK ||
+        tokenizer_load_from_gguf(&T, &M.gguf_hdr) != TN_OK ||
+        !batch_core_supported(&M.weights, &M.moe_config)) {
+        printf("  (model %s not usable for batching) skipped\n", path);
+        threadpool_destroy(TP);
+        TEST_SUMMARY();
+    }
+    TEST_ASSERT_EQ(M.state->max_seq_len, CTX, "context cut to 256 positions");
+    for (int i = 0; i < N; i++)
+        snprintf(g_prompt[i], sizeof(g_prompt[i]),
+                 "Story %d. Write about a %s who finds a %s in the %s, and what happens next.", i,
+                 (const char *[]){ "farmer", "pilot", "baker", "sailor" }[i % 4],
+                 (const char *[]){ "key", "map", "coin", "letter" }[i / 2 % 4],
+                 (const char *[]){ "attic", "forest" }[i / 4]);
+
+    static char ref[N][2048], got[N][2048];
+    BatchCore *bc = core(0);   /* every slot a whole context: never short of blocks */
+    TEST_ASSERT(bc != NULL, "unconstrained core");
+    if (bc) {
+        TEST_ASSERT_EQ(run(bc, 0, 1, ref), N, "reference: each request alone");
+        TEST_ASSERT_EQ(batch_core_preemptions(bc), 0, "reference: no preemption");
+        batch_core_destroy(bc);
+    }
+    for (int use_cache = 0; use_cache < 2; use_cache++) {
+        /* One context, 16 blocks of 16: room for the prompts of 3 of the 8
+         * requests (4 blocks each, plus a block each spoken for), not for
+         * the 8 blocks each grows into. */
+        bc = core(CTX);
+        TEST_ASSERT(bc != NULL, "core with a pool for about 3 requests");
+        if (!bc) continue;
+        TEST_ASSERT_EQ(run(bc, use_cache, 0, got), N, "every admitted request finishes");
+        long long pre = batch_core_preemptions(bc);
+        printf("    block cache %s: %lld preemptions\n", use_cache ? "on" : "off", pre);
+        TEST_ASSERT(pre >= 3, "running requests were preempted, several times");
+        int same = 1;
+        for (int i = 0; i < N; i++)
+            if (strcmp(ref[i], got[i]) != 0) {
+                printf("    request %d differs:\n      alone: %.80s\n      shared: %.80s\n", i, ref[i], got[i]);
+                same = 0;
+            }
+        TEST_ASSERT(same, use_cache ? "text with preemption == text alone (block cache on)"
+                                    : "text with preemption == text alone (full recompute)");
+        TEST_ASSERT_EQ(batch_core_kv_committed(bc), 0, "every block back in the pool");
+        batch_core_destroy(bc);
+    }
+    tokenizer_free(&T);
+    loaded_model_free(&M);
+    threadpool_destroy(TP);
+    TEST_SUMMARY();
+}

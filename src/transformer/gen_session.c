@@ -356,7 +356,7 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
 
     /* prev_token at the start of step k is the token being forwarded at k
      * (for k >= 1) — see the end-of-step update in gen_session_consume. */
-    g->step = start_step;
+    g->step = g->kv_pos = start_step;
     g->prev_token = start_step > 0 ? g->prompt_tokens[start_step] : -1;
     g->next = (start_step < n_prompt - 1) ? g->prompt_tokens[start_step + 1] : 0;
 
@@ -380,6 +380,14 @@ int gen_session_input(const GenSession *g, int *token, int *pos) {
 
 int gen_session_input_rows(const GenSession *g, int *tokens, int *pos, int max_rows) {
     if (g->done || max_rows <= 0) return 0;
+    if (g->kv_pos < g->step) {   /* recomputing preempted KV: known tokens only */
+        int n = g->step - g->kv_pos < max_rows ? g->step - g->kv_pos : max_rows;
+        for (int k = 0; k < n; k++) {
+            tokens[k] = g->prompt_tokens[g->kv_pos + k];
+            pos[k] = g->kv_pos + k + g->pos_offset;
+        }
+        return n;
+    }
     /* Prompt rows up to and including the last one (whose logits seed the
      * first sample) can go in one pass; after that, one row per step. */
     int n = 1;
@@ -406,7 +414,31 @@ static int wants_prompt_logprobs(const GenSession *g) {
 }
 
 int gen_session_needs_logits(const GenSession *g) {
-    return !g->done && (g->step >= g->n_prompt - 1 || wants_prompt_logprobs(g));
+    return !g->done && g->kv_pos == g->step && (g->step >= g->n_prompt - 1 || wants_prompt_logprobs(g));
+}
+
+int gen_session_row_wants(const GenSession *g, int k) {
+    return g->kv_pos == g->step && g->step + k >= g->n_prompt - 1;
+}
+
+void gen_session_rebind(GenSession *g, RunState *s, PrefixCache *pcache, int kv_valid) {
+    g->s = s;
+    g->pcache = pcache;
+    sw_init(&s->sw, s->max_seq_len, g->n_prompt + g->pos_offset);
+    /* Preempted mid-prompt with more of the prompt cached than it had
+     * computed: start after the cached part, as gen_session_start does. */
+    if (g->step < g->n_prompt - 1 && kv_valid > g->step) {
+        int st = kv_valid < g->n_prompt - 1 ? kv_valid : g->n_prompt - 1;
+        g->step = st;
+        g->prev_token = g->prompt_tokens[st];
+        g->next = g->prompt_tokens[st + 1];
+    }
+    g->kv_pos = kv_valid < g->step ? kv_valid : g->step;
+}
+
+const int *gen_session_known_tokens(const GenSession *g, int *n) {
+    *n = g->started && g->step >= g->n_prompt ? g->step + 1 : g->n_prompt;
+    return g->prompt_tokens;
 }
 
 /* StopEmitFn for a tagged session (gp->piece_tag): "T<tag>" + text to the
@@ -503,6 +535,12 @@ int gen_session_consume(GenSession *g, float *logits) {
     int token = (step < n_prompt) ? g->prompt_tokens[step] : g->next;
     const float *raw = NULL;   /* this step's raw logits, when log-probabilities are wanted */
 
+    if (g->kv_pos < step) {   /* a recomputed row: its KV is back, nothing else changes */
+        if (g->pcache && g->pos_offset == 0) prefix_cache_set(g->pcache, g->kv_pos + g->pos_offset,
+                                                              g->prompt_tokens[g->kv_pos]);
+        g->kv_pos++;
+        return 1;
+    }
     if ((!logits && step >= n_prompt - 1) || dist_plan_failed()) {
         g->finish = GEN_FINISH_ERROR;   /* a remote layer range is unreachable */
         g->done = 1;
@@ -664,7 +702,10 @@ int gen_session_consume(GenSession *g, float *logits) {
 
     g->prev_token = g->next;
     if (step < n_prompt - 1) g->next = g->prompt_tokens[step + 1];
-    g->step = step + 1;
+    /* Generated tokens follow the prompt in prompt_tokens (seq_len + 1
+     * entries), so a preempted session can recompute their KV. */
+    else g->prompt_tokens[step + 1] = g->next;
+    g->step = g->kv_pos = step + 1;
     if (!(g->step < g->total_steps && g->step + g->pos_offset < cfg->seq_len)) {
         g->done = 1;
         return 0;

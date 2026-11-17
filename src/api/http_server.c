@@ -511,6 +511,9 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_parallel_kv_tokens KV-cache positions held by parallel slots.\n"
             "# TYPE davros_parallel_kv_tokens gauge\n"
             "davros_parallel_kv_tokens %lld\n"
+            "# HELP davros_preemptions_total Running requests whose KV blocks were taken back for another request's next token and recomputed later.\n"
+            "# TYPE davros_preemptions_total counter\n"
+            "davros_preemptions_total %lld\n"
             "# HELP davros_connections Client connections open (--max-connections caps it).\n"
             "# TYPE davros_connections gauge\n"
             "davros_connections %d\n"
@@ -529,6 +532,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             ctx->parallel_slots > 0 ? ctx->parallel_slots : 1,
             atomic_load(&ctx->engine.in_use), atomic_load(&ctx->engine.waiting),
             (long long)atomic_load(&ctx->engine.kv_committed),
+            batch_core_preemptions(ctx->engine.core),
             (int)(xtc_res_used(&ctx->net_res, XTC_RES_FDS) > 0 ? xtc_res_used(&ctx->net_res, XTC_RES_FDS) - 1 : 0),
             atomic_load(&ctx->engine.pressure_drops),
             atomic_load(&ctx->engine.restarts),
@@ -3077,7 +3081,9 @@ static void start_parallel(ApiContext *ctx) {
                                              ctx->moe_cfg, ctx->tok, ctx->tp, &o);
         if (ctx->engine.core) {
             ctx->parallel_slots = want;
-            ctx->parallel_kv_budget = budget;
+            /* Paged, the pool's positions; else the budget computed above. */
+            long long pool = batch_core_kv_budget(ctx->engine.core);
+            ctx->parallel_kv_budget = pool > 0 ? pool : budget;
         } else {
             ctx->parallel_note = "could not allocate the parallel slots (out of memory?)";
         }

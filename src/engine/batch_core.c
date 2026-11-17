@@ -123,6 +123,11 @@ struct BatchCore {
      * --kv-offload. */
     int    paged;
     KvPool pool;
+    /* Preemption by recompute (ROADMAP 3.3c): started jobs whose blocks
+     * were taken back, oldest preempted first, ahead of every waiting job;
+     * and how often it happened. */
+    BatchCoreJob *pre_head, *pre_tail;
+    atomic_llong preemptions;
 };
 
 int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
@@ -177,15 +182,10 @@ static long long slot_held(const BatchCore *bc, const Slot *sl) {
     return bc->paged ? (long long)sl->n_blocks * bc->pool.block_size : sl->s->kv_committed;
 }
 
-/* KV positions slot sl counts against the budget: what it holds, or for a
- * running job everything it may still grow into (a contiguous slot
- * commits that much when its job starts; a paged one takes it block by
- * block, so the blocks are there when it does). */
+/* KV positions slot sl counts against the budget: what it holds (a
+ * contiguous slot commits prompt + max_tokens when its job starts). */
 static long long slot_reserved(const BatchCore *bc, const Slot *sl) {
-    long long held = slot_held(bc, sl);
-    if (!bc->paged || !sl->job) return held;
-    long long need = blocks_pos(bc, kv_need(&sl->job->g, bc->cfg));
-    return held > need ? held : need;
+    return slot_held(bc, sl);
 }
 
 long long batch_core_kv_committed(const BatchCore *bc) {
@@ -196,6 +196,8 @@ long long batch_core_kv_committed(const BatchCore *bc) {
 }
 
 long long batch_core_kv_budget(const BatchCore *bc) { return bc ? bc->opt.kv_budget_tokens : 0; }
+
+long long batch_core_preemptions(const BatchCore *bc) { return bc ? atomic_load(&bc->preemptions) : 0; }
 
 /* Gives slot sl's KV memory back; returns the positions released. */
 static long long slot_free_kv(BatchCore *bc, Slot *sl) {
@@ -224,9 +226,10 @@ static uint64_t cache_extra(const BatchCore *bc) {
  * the block holding the last prompt token (its logits seed the first
  * sample), and the slot's prefix record says so, so gen_session_start
  * starts after them. The slot holds no blocks before. */
-static void slot_match_blocks(BatchCore *bc, Slot *sl, const BatchCoreJob *job) {
-    const int bs = bc->pool.block_size, *tok = job->g.prompt_tokens;
-    const int max = (job->g.n_prompt - 1) / bs;
+static int slot_match_blocks(BatchCore *bc, Slot *sl, const BatchCoreJob *job) {
+    int n_known;
+    const int bs = bc->pool.block_size, *tok = gen_session_known_tokens(&job->g, &n_known);
+    const int max = (n_known - 1) / bs;
     const uint64_t extra = cache_extra(bc);
     uint64_t h = 0;
     int i = 0;
@@ -241,6 +244,15 @@ static void slot_match_blocks(BatchCore *bc, Slot *sl, const BatchCoreJob *job) 
     sl->n_blocks = sl->n_hashed = i;
     memcpy(sl->pc->tokens, tok, (size_t)i * bs * sizeof(int));
     sl->pc->n = i * bs;
+    return i * bs;
+}
+
+/* Paged: blocks the job's known tokens need beyond its cached ones, at
+ * admission (the next row's block included). */
+static long long blocks_to_start(const BatchCore *bc, const BatchCoreJob *job) {
+    int n_known, bs = bc->pool.block_size;
+    (void)gen_session_known_tokens(&job->g, &n_known);
+    return (n_known + bs - 1) / bs;
 }
 
 /* Paged, after a step: offers slot sl's newly full blocks to the cache,
@@ -327,6 +339,23 @@ static int pick_slot(BatchCore *bc, int s0, int s1, const BatchCoreJob *job, int
 /* Makes room for job on slot `idx`; returns 1 when it may start now. */
 static int kv_make_room(BatchCore *bc, int idx, int match, const BatchCoreJob *job) {
     long long budget = bc->opt.kv_budget_tokens;
+    /* Paged: a job starts when the pool has free blocks (cached free ones
+     * count: they are reused when needed) for its prompt; running jobs grow
+     * block by block, and when the pool runs dry the newest is preempted
+     * (plan). Spoken for: the blocks running jobs still need for their
+     * prompts, and one more each for their next row, so a job just
+     * admitted (or resumed) is not preempted again at once. */
+    if (bc->paged) {
+        (void)idx; (void)match;
+        long long spoken = 0;
+        for (int i = 0; i < bc->opt.n_slots; i++) {
+            const Slot *sl = &bc->slots[i];
+            if (!sl->job) continue;
+            long long want = blocks_to_start(bc, sl->job) - sl->n_blocks;
+            spoken += (want > 0 ? want : 0) + 1;
+        }
+        return blocks_to_start(bc, job) + spoken <= bc->pool.n_free || atomic_load(&bc->n_active) == 0;
+    }
     if (budget <= 0) return 1;
     long long need = blocks_pos(bc, kv_need(&job->g, bc->cfg));
     for (;;) {
@@ -361,9 +390,13 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     Slot *sl = &bc->slots[idx];
     sl->s->current_pos = 0;       /* every request is a fresh conversation */
     if (!job->use_cache) prefix_cache_reset(sl->pc);   /* KV is about to be overwritten */
-    if (bc->paged && job->use_cache) slot_match_blocks(bc, sl, job);
-    gen_session_start(&job->g, sl->s, job->use_cache ? sl->pc : NULL,
-                      job->use_cache ? bc->pstore : NULL);
+    int matched = bc->paged && job->use_cache ? slot_match_blocks(bc, sl, job) : 0;
+    if (job->g.started) {   /* preempted: recompute what the cache does not hold */
+        gen_session_rebind(&job->g, sl->s, job->use_cache ? sl->pc : NULL, matched);
+    } else {
+        gen_session_start(&job->g, sl->s, job->use_cache ? sl->pc : NULL,
+                          job->use_cache ? bc->pstore : NULL);
+    }
     sl->job = job;
     sl->admit_seq = ++bc->seq;
     /* Data mode: the slot's route. Pipeline: the group with fewer jobs. A
@@ -481,6 +514,12 @@ static void admit(BatchCore *bc) {
         int free_slots = 0;
         for (int i = s0; i < s1; i++) if (!bc->slots[i].job) free_slots++;
         if (!free_slots) return;
+        if (!bc->staged && bc->pre_head) {   /* preempted jobs come back first */
+            bc->staged = bc->pre_head;
+            bc->pre_head = bc->staged->next;
+            if (!bc->pre_head) bc->pre_tail = NULL;
+            bc->staged->next = NULL;
+        }
         if (!bc->staged) {
             BatchCoreJob *j = bc->pend_head;
             if (!j) return;
@@ -529,6 +568,63 @@ static void consume(BatchCore *bc, Group *gr, TernaryError err, float *single, f
     }
 }
 
+/* Paged (ROADMAP 3.3c): takes slot idx's job off the slot, its blocks
+ * back to the pool (full ones stay in the block cache), and puts it at the
+ * back of the preempted queue, which admission serves before any waiting
+ * job. Its session keeps the tokens so far; start_job recomputes their KV.
+ * Its text so far stays where it is (job->out). */
+static void preempt(BatchCore *bc, int idx) {
+    Slot *sl = &bc->slots[idx];
+    BatchCoreJob *j = sl->job;
+    slot_register_blocks(bc, sl);
+    (void)slot_free_kv(bc, sl);
+    prefix_cache_reset(sl->pc);
+    sl->job = NULL;
+    int g = atomic_load(&j->group);
+    if (g >= 0) atomic_fetch_sub(&bc->grp[g].n_jobs, 1);
+    atomic_store(&j->group, -1);
+    atomic_fetch_sub(&bc->n_active, 1);
+    atomic_fetch_add(&bc->n_waiting, 1);
+    j->next = NULL;
+    if (bc->pre_tail) bc->pre_tail->next = j; else bc->pre_head = j;
+    bc->pre_tail = j;
+    atomic_fetch_add(&bc->preemptions, 1);
+}
+
+/* Paged: the newest-admitted running job of group gi with no rows in the
+ * step being planned (count[] 0), other than `except`, or -1. */
+static int newest_unplanned(const BatchCore *bc, int gi, const int *count, int except) {
+    const Group *gr = &bc->grp[gi];
+    int pick = -1;
+    for (int i = gr->s0; i < gr->s1; i++) {
+        const Slot *sl = &bc->slots[i];
+        if (i == except || !sl->job || atomic_load(&sl->job->group) != gi || count[i]) continue;
+        if (pick < 0 || sl->admit_seq > bc->slots[pick].admit_seq) pick = i;
+    }
+    return pick;
+}
+
+/* Paged: blocks for slot pick's next n rows from position first. When the
+ * pool runs dry, the newest running job not in this step is preempted, or,
+ * when slot pick's job is the newest and nothing else can go, it is.
+ * Returns the rows that fit (0: none; *gone set when pick was preempted). */
+static int plan_blocks(BatchCore *bc, int gi, int pick, int first, int n, const int *count, int *gone) {
+    Slot *sl = &bc->slots[pick];
+    *gone = 0;
+    for (;;) {
+        int covered = slot_grow(bc, sl, first + n) - first;
+        if (covered >= n) return n;
+        /* Prefill may go on with what fits; decode needs its one block. */
+        if (covered > 0) return covered;
+        int victim = newest_unplanned(bc, gi, count, pick);
+        if (victim >= 0 && bc->slots[victim].admit_seq > sl->admit_seq) { preempt(bc, victim); continue; }
+        if (victim < 0 && atomic_load(&bc->n_active) == 1) return 0;   /* alone: the budget is one context */
+        preempt(bc, pick);
+        *gone = 1;
+        return 0;
+    }
+}
+
 /* Plans group gi's rows. Returns the number of slots in its order[] (0: no
  * rows). */
 static int plan(BatchCore *bc, int gi) {
@@ -554,15 +650,16 @@ static int plan(BatchCore *bc, int gi) {
             int n = gen_session_input_rows(g, gr->row_tok + rows, gr->row_pos + rows, cap - rows);
             if (n > 0 && bc->paged) {
                 /* The rows' positions are consecutive: blocks up to the last. */
-                int first = gr->row_pos[rows], covered = slot_grow(bc, &bc->slots[pick], first + n);
-                n = covered - first < n ? covered - first : n;
+                int gone;
+                n = plan_blocks(bc, gi, pick, gr->row_pos[rows], n, count, &gone);
+                if (gone) continue;
             }
             if (n <= 0) { count[pick] = -1; continue; }
             for (int k = 0; k < n; k++) {
                 gr->row_state[rows + k] = bc->slots[pick].s;
                 gr->row_slot[rows + k] = pick;
                 gr->part_slot[rows + k] = pick - (bc->routes > 1 ? gr->s0 : 0);
-                gr->row_want[rows + k] = (g->step + k >= g->n_prompt - 1);
+                gr->row_want[rows + k] = (unsigned char)gen_session_row_wants(g, k);
             }
             count[pick] = n;
             order[n_order++] = pick;
@@ -748,6 +845,17 @@ static int boundary(BatchCore *bc, int gi) {
             j->g.done = 1;
         }
     }
+    /* A preempted job whose client stopped listening ends without coming back. */
+    for (BatchCoreJob **link = &bc->pre_head, *prev = NULL; *link; ) {
+        BatchCoreJob *j = *link;
+        if (!atomic_load(j->abort)) { prev = j; link = &j->next; continue; }
+        *link = j->next;
+        if (bc->pre_tail == j) bc->pre_tail = prev;
+        j->g.finish = GEN_FINISH_CANCELLED;
+        gen_session_end(&j->g);
+        atomic_fetch_sub(&bc->n_waiting, 1);
+        push_done(bc, j);
+    }
     if (bc->staged && atomic_load(bc->staged->abort)) {   /* prepared but never started */
         BatchCoreJob *j = bc->staged;
         bc->staged = NULL;
@@ -931,6 +1039,11 @@ void batch_core_reset(BatchCore *bc) {
         gen_session_end(&bc->staged->g);
         bc->staged = NULL;
     }
+    for (BatchCoreJob *j = bc->pre_head; j; j = j->next) {   /* preempted: sessions open */
+        j->g.pstore = NULL;
+        gen_session_end(&j->g);
+    }
+    bc->pre_head = bc->pre_tail = NULL;
     for (int i = 0; i < bc->opt.n_slots; i++) {
         Slot *sl = &bc->slots[i];
         if (sl->job) {

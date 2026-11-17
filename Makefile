@@ -540,7 +540,8 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 # libxtc's single-thread deterministic scheduler with a simulated device and
 # seeded requests, kills and cancels; tests/dst/engine.c checks its
 # invariants per seed. `make check-dst-bugs` builds each planted engine bug
-# (DAVROS_DST_INJECT_BUG=n) and requires the sweep to catch it.
+# (DAVROS_DST_INJECT_BUG=n) and requires the sweep to catch it; bug 7 is
+# in tests/dst/fake_core.c (a preempted job is dropped).
 DST_SEEDS   ?= 200
 # Outside build/: ensure_variant wipes build/ on a variant switch, and the
 # sim libxtc does not depend on the variant.
@@ -583,7 +584,7 @@ test-objs:
 check-dst: $(DST_BUILD)/engine_bug0
 	$(DST_BUILD)/engine_bug0 $(DST_SEEDS)
 
-DST_BUGS := 1 2 3 4 5 6
+DST_BUGS := 1 2 3 4 5 6 7
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \

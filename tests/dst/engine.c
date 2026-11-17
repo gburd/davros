@@ -35,6 +35,15 @@
  *   I8 a batched request answered DONE that ran to its length got all its
  *      pieces (a REJECTED one, after a restart, may lose the last ones).
  *
+ * Paged KV (2026-11-17, ROADMAP 3.3c): in about half the runs the fake core
+ * has 8 slots and a block pool sized for 3 of 8 batched requests at their
+ * longest, so running requests are preempted and resumed; I1, I3 and I8
+ * must still hold (every admitted job finishes, with all its pieces). I4
+ * is checked only in the other runs: it compares the order requests saw
+ * ENGINE_STARTED in, and with 8 jobs started in one engine pass the
+ * requests on two loops see theirs in an order the engine did not send
+ * (it fails at capacity 8 without paging too).
+ *
  * Usage: dst_engine [n_seeds] [base_seed]   (exit 1 on the first failure,
  * printing the seed; rerun with that seed as base and n_seeds 1 to replay)
  */
@@ -317,6 +326,9 @@ static void coordinator_main(void *arg) {
 
 typedef struct { int ok; uint64_t fp; char why[160]; } RunResult;
 
+static long long g_preemptions;
+static int g_paged_runs;
+
 static RunResult run_one(uint64_t seed) {
     RunResult res;
     memset(&res, 0, sizeof(res));
@@ -344,29 +356,34 @@ static RunResult run_one(uint64_t seed) {
     SH.device_ops = &SIM_OPS;
     SH.device_ctx[0] = &g_dev[0];
     SH.device_ctx[1] = &g_dev[1];
-    /* The fake batch core (tests/dst/fake_core.c): two parts, part p on
-     * device p, two groups. The engine's capacity is its slots. */
-    BatchCoreOptions bo;
-    memset(&bo, 0, sizeof(bo));
-    bo.n_slots = SH.capacity;
-    bo.groups = 2;
-    SH.core = batch_core_create(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &bo);
     g_n_req = 6 + (int)draw(MAX_REQ - 6);
     g_kills = (int)draw(3);
+    /* Paged runs (half): 8 slots, mostly batched requests of 16-30 pieces,
+     * a pool for 3 of them at their longest. */
+    int paged = (int)draw(2);
     for (int i = 0; i < g_n_req; i++) {
         Req *r = &g_req[i];
         r->idx = i;
-        r->job.kind = draw(2) ? ENGINE_JOB_BATCHED : ENGINE_JOB_EXCLUSIVE;
+        r->job.kind = draw(paged ? 8 : 2) ? ENGINE_JOB_BATCHED : ENGINE_JOB_EXCLUSIVE;
         snprintf(r->job.public_id, sizeof(r->job.public_id), "r%d", i);
         gen_params_default(&r->job.gp);
         r->job.free_fn = req_free;
         uint64_t s = draw(10);
         r->script = s < 5 ? SCRIPT_WAIT : s < 7 ? SCRIPT_CANCEL : s < 9 ? SCRIPT_EXIT : SCRIPT_LATE;
-        r->pieces = 1 + (int)draw(30);
+        r->pieces = paged ? 16 + (int)draw(15) : 1 + (int)draw(30);
         r->job.gp.max_tokens = r->pieces;   /* batched: the fake core's tokens */
         r->piece_ns = (int64_t)(1 + draw(8)) * MS;
         r->delay_ns = (int64_t)(1 + draw(200)) * MS;
     }
+    /* The fake batch core (tests/dst/fake_core.c): two parts, part p on
+     * device p, two groups. The engine's capacity is its slots. Paged:
+     * 8 slots, blocks for 3 requests of 30 pieces (31 blocks each). */
+    BatchCoreOptions bo;
+    memset(&bo, 0, sizeof(bo));
+    if (paged) { SH.capacity = 8; bo.kv_budget_tokens = 3 * 31; }
+    bo.n_slots = SH.capacity;
+    bo.groups = 2;
+    SH.core = batch_core_create(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &bo);
 
     xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
     xtc_sup_opts_t so = XTC_SUP_OPTS_DEFAULT;
@@ -448,7 +465,7 @@ static RunResult run_one(uint64_t seed) {
                  atomic_load(&g_kills_hit));
         goto out;
     }
-    if (atomic_load(&g_kills_hit) == 0) {
+    if (atomic_load(&g_kills_hit) == 0 && bo.kv_budget_tokens == 0) {
         /* I4: with no restart, start order follows admission order among
          * the jobs that started. */
         for (int a = 0; a < g_n_req; a++)
@@ -465,6 +482,8 @@ static RunResult run_one(uint64_t seed) {
     }
     res.ok = 1;
 out:
+    g_preemptions += batch_core_preemptions(SH.core);
+    g_paged_runs += bo.kv_budget_tokens > 0;
     engine_shared_fini(&SH);
     batch_core_destroy(SH.core);
     return res;
@@ -498,6 +517,7 @@ int main(int argc, char **argv) {
         last = a.fp;
     }
     printf("=== %d seeds passed (I1-I8 hold, replays identical), %d distinct schedules ===\n", n, distinct);
+    printf("  paged KV: %d runs with a pool for 3 of 8 requests, %lld preemptions\n", g_paged_runs, g_preemptions);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);
     return 0;

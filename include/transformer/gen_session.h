@@ -64,6 +64,7 @@ typedef struct {
     const char *prompt_text;       /* the prompt as given (borrowed) */
     int echoed;                    /* the prompt's echo went out (gp->echo) */
     int step, total_steps;
+    int kv_pos;                    /* positions [0, kv_pos) have KV; < step while replaying */
     int prev_token, next;
     int tokens_generated;
     GenFinishReason finish;
@@ -109,6 +110,22 @@ int gen_session_needs_logits(const GenSession *g);
  * callback. logits may be NULL while !gen_session_needs_logits(). Returns 1
  * to continue, 0 when finished. */
 int gen_session_consume(GenSession *g, float *logits);
+
+/* 1 when row k of the next gen_session_input_rows run needs logits. */
+int gen_session_row_wants(const GenSession *g, int k);
+
+/* Preemption by recompute (ROADMAP 3.3c, 2026-11-17). The session's KV is
+ * gone: bind it to RunState s (prefix record pcache, may be NULL), whose
+ * positions [0, kv_valid) hold its KV. Its next rows recompute positions
+ * [kv_valid, step) (gen_session_known_tokens names their tokens, prompt
+ * and generated) without sampling, then it goes on where it stopped: the
+ * same tokens as a run never interrupted, given the same KV bits. */
+void gen_session_rebind(GenSession *g, RunState *s, PrefixCache *pcache, int kv_valid);
+
+/* The tokens whose KV the session needs before it next samples: the
+ * prompt before it started, else every token up to and including the one
+ * it forwards next. Their count in *n. */
+const int *gen_session_known_tokens(const GenSession *g, int *n);
 
 /* Flushes, saves the prompt snapshot, fills stats and frees the session. */
 void gen_session_end(GenSession *g);

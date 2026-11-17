@@ -154,6 +154,35 @@ else
 fi
 stop_server
 
+# --- Preemption (ROADMAP 3.3c): a KV pool of one 256-position context for
+# N requests that each grow past 80 positions. Running requests are
+# preempted and recomputed; every one is answered with the sequential text.
+start_server "$MODEL" --parallel "$N" --queue-size 8 --ctx-size 256 --kv-ram-fraction 0.00001 || exit 1
+PIDS=
+for i in $(seq 1 "$N"); do
+    curl -s -o "$TMP/pre$i.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+        -H "Content-Type: application/json" -d "$(body "$i")" > "$TMP/pre$i.code" &
+    PIDS="$PIDS $!"
+done
+# shellcheck disable=SC2086  # a list of pids
+wait $PIDS
+ok=1; same=1
+for i in $(seq 1 "$N"); do
+    [ "$(cat "$TMP/pre$i.code")" = "200" ] || ok=0
+    [ "$(content "$TMP/pre$i.json")" = "$(content "$TMP/seq$i.json")" ] || {
+        same=0
+        echo "    request $i: sequential=$(content "$TMP/seq$i.json" | head -c 80)"
+        echo "    request $i: preempted =$(content "$TMP/pre$i.json" | head -c 80)"
+    }
+done
+pre=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_preemptions_total /{print $2}')
+if [ $ok = 1 ] && [ $same = 1 ] && [ "${pre:-0}" -gt 0 ]; then
+    pass "a pool for one context answers $N requests with the sequential text ($pre preemptions)"
+else
+    fail "small pool: all 200 $ok, text same $same, preemptions ${pre:-none}"
+fi
+stop_server
+
 # --- Fallback: a model the batched forward cannot run stays sequential. ---
 if [ -n "$FALLBACK_MODEL" ]; then
     start_server "$FALLBACK_MODEL" --parallel $N || exit 1
