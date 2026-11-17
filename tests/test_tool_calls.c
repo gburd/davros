@@ -169,6 +169,18 @@ static void test_normalize(void) {
     TEST_ASSERT(m && strstr(m, "\"arguments\":{\"tz\":\"CET\"}") && strncmp(m, "[{\"role\":\"system\"", 17) == 0,
                 "history: arguments become JSON, system prompt first");
     free(m);
+    /* A tool_calls the template could not render is refused by name. */
+    static const char *bad_hist[][2] = {
+        { "[{\"role\":\"assistant\",\"tool_calls\":5}]", "messages[0].tool_calls must be an array" },
+        { "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"tool_calls\":[{\"function\":"
+          "{\"arguments\":\"{}\"}}]}]", "messages[1].tool_calls[0] needs function.name" },
+    };
+    for (size_t i = 0; i < sizeof(bad_hist) / sizeof(bad_hist[0]); i++) {
+        m = tool_messages_json(bad_hist[i][0], NULL, err, sizeof(err));
+        TEST_ASSERT(m == NULL && strcmp(err, bad_hist[i][1]) == 0, bad_hist[i][0]);
+        if (m || strcmp(err, bad_hist[i][1]) != 0) printf("    got %s\n", m ? m : err);
+        free(m);
+    }
 }
 
 /* The grammar for tool_choice must accept what each family writes, and

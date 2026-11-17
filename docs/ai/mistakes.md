@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-17 — Request faults in tools and $ref answered with the wrong shape
+- wip/grammar review F2-F4: a `$ref` that only refers to itself compiled to the empty string
+  (200 with content ""); the tools 400s built in chat_job_tools went out through send_error_ex
+  with no `param`; a history `tool_calls` that is not an array passed tool_messages_json and
+  failed in the template, which surfaced as "the prompt does not fit in the model's context".
+- Fix: visit_ref refuses a target that resolves to its own placeholder; chat_job_build records
+  the field (ChatJob.why_param) and the 400 goes through send_invalid; tool_messages_json
+  refuses a non-array tool_calls and a call without function.name, naming the message.
+- Prevention: every 400 a request can cause names its field; a failure further down (template
+  render) must not be the first place a malformed field is noticed.
+
 ### 2026-11-17 — A grammar limit during generation came back as a bare 500
 - wip/grammar review F6: a schema (anyOf of 200 objects with short strings, on Qwen3's 151k
   vocabulary) compiled and passed the start-state probe, then failed on GBNF_MAX_WORK at a

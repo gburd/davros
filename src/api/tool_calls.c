@@ -131,11 +131,23 @@ char *tool_messages_json(const char *messages_json, const char *system_prompt, c
         return NULL;
     }
     /* Arguments sent as JSON text become the value (the templates tojson
-     * them); text that is not JSON stays a string. */
+     * them); text that is not JSON stays a string. A tool_calls the
+     * template could not render is refused here, by name. */
     for (int i = 0; i < m->n; i++) {
         JsonValue *tc = (JsonValue *)json_value_get(&m->v[i], "tool_calls");
+        if (tc && tc->type != JV_NULL && tc->type != JV_ARR) {
+            set_err(err, err_size, "messages[%d].tool_calls must be an array", i);
+            json_value_free(m);
+            return NULL;
+        }
         for (int k = 0; tc && tc->type == JV_ARR && k < tc->n; k++) {
             JsonValue *fn = (JsonValue *)json_value_get(&tc->v[k], "function");
+            const JsonValue *name = json_value_get(fn, "name");
+            if (!name || name->type != JV_STR || name->len == 0) {
+                set_err(err, err_size, "messages[%d].tool_calls[%d] needs function.name", i, k);
+                json_value_free(m);
+                return NULL;
+            }
             JsonValue *args = (JsonValue *)json_value_get(fn, "arguments");
             if (!args || args->type != JV_STR) continue;
             JsonValue *parsed = json_value_parse(args->s, args->len, NULL, NULL, 0);
@@ -456,8 +468,20 @@ static int hermes_try(ToolStream *ts, int final) {
     return 1;
 }
 
+/* 1 when the bytes of the last feed still in buf hold ']' or '}'. A
+ * Mistral call ends in one of them, so without one a held call that did
+ * not parse before does not parse now; parsing it again on every piece
+ * would be quadratic in the call's length. */
+static int fed_closer(const ToolStream *ts) {
+    size_t k = ts->fed < ts->len ? ts->fed : ts->len;
+    for (const char *p = ts->buf + ts->len - k; p < ts->buf + ts->len; p++)
+        if (*p == ']' || *p == '}') return 1;
+    return 0;
+}
+
 /* Mistral: buf starts at "[TOOL_CALLS]". */
 static int mistral_try(ToolStream *ts, int final) {
+    if (!final && !fed_closer(ts)) return 0;
     const char *s = ts->buf + strlen(MS_TAG), *e = ts->buf + ts->len;
     const char *p = s;
     skip_ws(&p, e);
@@ -609,6 +633,7 @@ void tool_stream_feed(ToolStream *ts, const char *text, size_t n) {
     memcpy(ts->buf + ts->len, text, n);
     ts->len += n;
     ts->buf[ts->len] = '\0';
+    ts->fed = n;
     step(ts, 0);
 }
 

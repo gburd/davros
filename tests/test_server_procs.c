@@ -34,6 +34,9 @@
  *      a few tokens (the fake sets the error as gen_session does): 400 with
  *      the limit's text and param response_format; streamed, an error event
  *      with that param, then [DONE].
+ *   8. Tools refused before the engine (no model: the chat template is
+ *      only looked at, never rendered): 400 naming tools, tool_choice, or
+ *      messages for a history tool_calls that is not an array.
  */
 #include "test_harness.h"
 #include "api/api_server.h"
@@ -455,6 +458,42 @@ static void grammar_limit_is_400(void) {
     api_server_stop(&CTX);
 }
 
+static void tools_400s_name_their_param(void) {
+    static Config cfg;
+    static Tokenizer tok;
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&tok, 0, sizeof(tok));
+    cfg.vocab_size = 50;
+    cfg.seq_len = 64;
+    tok.vocab_size = 50;
+    tok.chat_template = (char *)"{{ messages }}";
+    g_cfg = &cfg;
+    g_tok = &tok;
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    static char buf[1 << 16];
+    const char *fn = "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}";
+    static const char *cases[][2] = {
+        { "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[{\"type\":\"code\"}]}", "tools" },
+        { "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tool_choice\":\"required\"}", "tool_choice" },
+        { "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[%s],"
+          "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"nope\"}}}", "tool_choice" },
+        { "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[%s],"
+          "\"response_format\":{\"type\":\"json_object\"}}", "tools" },
+        { "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"tool_calls\":5}],"
+          "\"tools\":[%s]}", "messages" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char body[1024];
+        snprintf(body, sizeof(body), cases[i][0], fn);
+        int ok = post_read("/v1/chat/completions", body, buf, sizeof(buf)) && refused_naming(buf, cases[i][1]);
+        TEST_ASSERT(ok, cases[i][0]);
+        if (!ok) printf("    got %.300s\n", buf);
+    }
+    api_server_stop(&CTX);
+    g_cfg = NULL;
+    g_tok = NULL;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== server request procs (xtc_gate, xtc_scope) ===\n");
@@ -470,6 +509,7 @@ int main(void) {
     RUN_TEST(token_ids_within_both_vocabularies);
     RUN_TEST(seed_plus_choice_wraps);
     RUN_TEST(grammar_limit_is_400);
+    RUN_TEST(tools_400s_name_their_param);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }

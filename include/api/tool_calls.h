@@ -84,6 +84,7 @@ typedef struct {
     ToolFormat fmt;
     char      *buf;            /* held text */
     size_t     len, cap;
+    size_t     fed;            /* bytes the last tool_stream_feed added (buf's tail) */
     int        mode;           /* where in the reply (tool_calls.c) */
     char      *content;        /* content ready to send */
     size_t     clen, ccap;

@@ -868,6 +868,7 @@ typedef struct {
     char        *messages_json;
     int          tool_fmt;
     char         why[256];          /* a 400's message built for this request */
+    const char  *why_param;         /* the field a 400 from chat_job_build names, or NULL */
 } ChatJob;
 
 static void chat_job_free(EngineJob *job) {
@@ -1027,23 +1028,27 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
     if (req->tools_json) {
         char e[200];
         cj->tools_json = tools_normalize(req->tools_json, req->tools_legacy, e, sizeof(e));
-        if (!cj->tools_json) { snprintf(err, err_cap, "%s", e); *why = err; return 400; }
+        if (!cj->tools_json) { snprintf(err, err_cap, "%s", e); *why = err; cj->why_param = "tools"; return 400; }
     }
     if ((req->tool_choice == TOOL_CHOICE_REQUIRED || req->tool_choice == TOOL_CHOICE_NAMED) && !cj->tools_json) {
         *why = "tool_choice needs tools";
+        cj->why_param = "tool_choice";
         return 400;
     }
     if (req->tool_choice == TOOL_CHOICE_NAMED && !tools_have(cj->tools_json, req->tool_choice_name)) {
         snprintf(err, err_cap, "tool_choice names %s, which is not in tools", req->tool_choice_name);
         *why = err;
+        cj->why_param = "tool_choice";
         return 400;
     }
     if (offer && (job->best_of > 1 || job->mcts.simulations > 0)) {
         *why = "tools cannot be combined with best_of or mcts";
+        cj->why_param = "tools";
         return 400;
     }
     if (offer && (req->json_mode || req->json_schema)) {
         *why = "tools cannot be combined with response_format json_object or json_schema";
+        cj->why_param = "tools";
         return 400;
     }
     if (!offer && !req->has_tool_turns) return 0;
@@ -1051,7 +1056,7 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
     char e[200];
     cj->messages_json = tool_messages_json(req->messages_json ? req->messages_json : "[]",
                                            job->gp.system_prompt, e, sizeof(e));
-    if (!cj->messages_json) { snprintf(err, err_cap, "%s", e); *why = err; return 400; }
+    if (!cj->messages_json) { snprintf(err, err_cap, "%s", e); *why = err; cj->why_param = "messages"; return 400; }
     job->gp.messages_json = cj->messages_json;
     if (!offer) return 0;
     job->gp.tools_json = cj->tools_json;
@@ -1158,6 +1163,7 @@ static int chat_job_build(ChatJob *cj, const char **why) {
         if (st != 0) return st;
     } else if (req->tools_json && req->tool_choice != TOOL_CHOICE_NONE) {
         *why = "tools need a model with a chat template";
+        cj->why_param = "tools";
         return 400;
     } else {
         /* Legacy tokenizer: compile all messages into a formatted prompt. */
@@ -1901,7 +1907,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     const char *why = NULL;
     int st = chat_job_build(cj, &why);
     if (st != 0) {
-        send_error_ex(c, st, why, extra_headers);
+        if (st == 400 && cj->why_param) send_invalid(c, cj->why_param, why, extra_headers);
+        else send_error_ex(c, st, why, extra_headers);
         return;
     }
     if (chat_job_grammar(c, cj, extra_headers) != 0) return;

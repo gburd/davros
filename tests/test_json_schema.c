@@ -150,6 +150,7 @@ static void test_refused(void) {
         { "{\"type\":\"string\",\"format\":\"email\"}", "format email" },
         { "{\"$ref\":\"http://example.com/s.json\"}", "$ref" },
         { "{\"$ref\":\"#/$defs/missing\"}", "does not resolve" },
+        { "{\"$defs\":{\"a\":{\"$ref\":\"#/$defs/a\"}},\"$ref\":\"#/$defs/a\"}", "refers only to itself" },
         { "{\"type\":\"thing\"}", "type thing" },
         { "{\"type\":\"object\",\"properties\":{\"a\":{}},\"required\":[\"b\"]}", "required" },
         { "{\"enum\":[]}", "enum" },

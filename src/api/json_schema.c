@@ -361,14 +361,15 @@ static const char *visit_ref(SchemaGbnf *sg, const JsonValue *s, const JsonValue
     const char *body_rule = visit(sg, target, root, esc);
     free(esc);
     if (!body_rule) return NULL;
-    if (strcmp(body_rule, sg->rules[idx].name) != 0) {
-        char *b = strdup(body_rule);
-        if (!b) return sg_fail(sg, "out of memory");
-        sg->text -= strlen(sg->rules[idx].body);
-        free(sg->rules[idx].body);
-        sg->rules[idx].body = b;
-        sg->text += strlen(b);
-    }
+    /* The target came back to this rule without matching anything. */
+    if (strcmp(body_rule, sg->rules[idx].name) == 0)
+        return sg_fail(sg, "$ref %s refers only to itself", ref->s);
+    char *b = strdup(body_rule);
+    if (!b) return sg_fail(sg, "out of memory");
+    sg->text -= strlen(sg->rules[idx].body);
+    free(sg->rules[idx].body);
+    sg->rules[idx].body = b;
+    sg->text += strlen(b);
     return sg->rules[idx].name;
 }
 
