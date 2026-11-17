@@ -30,6 +30,7 @@ static TN_THREAD_LOCAL TnThreadBuf s_hq_off_buf;       /* [n_uses] byte offsets 
 static TN_THREAD_LOCAL TnThreadBuf s_dd_buf;           /* [n_uses][dim] down dots      */
 static TN_THREAD_LOCAL TnThreadBuf s_xg_buf;           /* a GEMM expert's x rows       */
 static TN_THREAD_LOCAL TnThreadBuf s_one_buf;          /* moe_experts_forward's picks  */
+static TN_THREAD_LOCAL TnThreadBuf s_kq_buf;           /* xk_of, hk_of                 */
 
 /* One call's plan and scratch, handed to the pool tasks. A "use" is one
  * (row, pick) pair whose pick names an expert; uses are numbered row by
@@ -55,6 +56,9 @@ typedef struct {
     unsigned char *hq;   /* hidden vectors quantized for the down matrix */
     size_t *hq_off;      /* [n_uses] byte offset in hq */
     TnQ8KActBlock *xk;   /* [n_rows][dim / 256] */
+    const TnQ8KActBlock **xk_of;   /* [n_uses] in use_of order: the use's x row as Q8K */
+    const TnQ8KActBlock **hk_of;   /* [n_uses] in use_of order: its hidden vector as Q8K
+                                    * (read only when the down matrix is a K-quant) */
     TnQ8_0ActBlock *x0;  /* [n_rows][dim / 32] */
 } MoEPlan;
 
@@ -124,6 +128,17 @@ static inline void prefetch_row(const uint8_t *p, size_t bytes) {
     for (size_t o = 0; o < bytes; o += 64) TN_PREFETCH_T1(p + o);
 }
 
+/* Uses taken per call of the K-quant multi-vector row dots below. */
+#define MOE_KQ_CHUNK 16
+
+/* out[k] = row . acts[k] for k < n, a K-quant row decoded once for several
+ * vectors; the same bits as rowdot() per vector. */
+static inline void kq_multidot(int type, const uint8_t *row, const TnQ8KActBlock *const *acts,
+                               int n, int n_inner, int vq4, float *out) {
+    if (type == GGUF_TYPE_Q4_K) tn_dot_q4k_row_q8k_multi(row, acts, n, n_inner / 256, vq4, out);
+    else                        tn_dot_q6k_row_q8k_multi(row, acts, n, n_inner / 256, out);
+}
+
 /* Row `row` of x, quantized for a weight of `type`. */
 static inline const void *x_acts_for(const MoEPlan *m, int type, int row) {
     return is_kquant(type) ? (const void *)(m->xk + (size_t)row * (size_t)(m->dim / 256))
@@ -177,7 +192,22 @@ static void phase1_task(void *arg, int thread_id, int start, int end) {
                 prefetch_row(jb->w_up   + (li + MOE_PF_ROWS) * ub, ub);
             }
             const uint8_t *grow = jb->w_gate + li * gb, *urow = jb->w_up + li * ub;
-            for (int i = m->act_uses[a]; i < m->act_uses[a + 1]; i++) {
+            const int i0 = m->act_uses[a], i1 = m->act_uses[a + 1];
+            if (i1 - i0 > 1 && is_kquant(jb->gate_type) && is_kquant(jb->up_type)) {
+                for (int i = i0; i < i1; i += MOE_KQ_CHUNK) {
+                    const int n = i1 - i < MOE_KQ_CHUNK ? i1 - i : MOE_KQ_CHUNK;
+                    float dg[MOE_KQ_CHUNK], du[MOE_KQ_CHUNK];
+                    kq_multidot(jb->gate_type, grow, m->xk_of + i, n, m->dim, m->vq4, dg);
+                    kq_multidot(jb->up_type, urow, m->xk_of + i, n, m->dim, m->vq4, du);
+                    for (int k = 0; k < n; k++) {
+                        const size_t o = (size_t)m->use_off[m->use_of[i + k]] + li;
+                        m->g[o] = dg[k];
+                        m->u[o] = du[k];
+                    }
+                }
+                continue;
+            }
+            for (int i = i0; i < i1; i++) {
                 const int us = m->use_of[i], row = m->use_row[us];
                 const size_t o = (size_t)m->use_off[us] + li;
                 m->g[o] = rowdot(jb->gate_type, grow, x_acts_for(m, jb->gate_type, row),
@@ -254,11 +284,22 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
         if (m->gemm[m->act[a]]) continue;   /* its down dots are in dd already */
         const TnMoEExpertJob *jb = r->experts + m->act[a];
         const size_t rb = row_bytes(jb->down_type, jb->hdim);
+        const int i0 = m->act_uses[a], i1 = m->act_uses[a + 1];
+        const int kq = i1 - i0 > 1 && is_kquant(jb->down_type);
         for (int o = start; o < end; o++) {
             if (o + MOE_PF_ROWS < end)
                 prefetch_row(jb->w_down + (size_t)(o + MOE_PF_ROWS) * rb, rb);
             const uint8_t *row = jb->w_down + (size_t)o * rb;
-            for (int i = m->act_uses[a]; i < m->act_uses[a + 1]; i++) {
+            if (kq) {
+                for (int i = i0; i < i1; i += MOE_KQ_CHUNK) {
+                    const int n = i1 - i < MOE_KQ_CHUNK ? i1 - i : MOE_KQ_CHUNK;
+                    float dk[MOE_KQ_CHUNK];
+                    kq_multidot(jb->down_type, row, m->hk_of + i, n, jb->hdim, m->vq4, dk);
+                    for (int k = 0; k < n; k++) m->dd[(size_t)(i + k) * dim + (size_t)o] = dk[k];
+                }
+                continue;
+            }
+            for (int i = i0; i < i1; i++) {
                 const int us = m->use_of[i];
                 m->dd[(size_t)i * dim + (size_t)o] =
                     rowdot(jb->down_type, row, m->hq + m->hq_off[us], jb->hdim, m->vq4, m->vq8);
@@ -281,8 +322,9 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
 
 /* Uses of one expert from which it runs as three multi-token GEMMs
  * (parallel_matmul_q8a_tokens: the 4x4 VNNI tile, or AMX tiles where the
- * CPU has them) instead of phase 1's row dots. Q8_0 only: the K-quant and
- * Q5 multi-token kernels are the same row dots as phase 1. */
+ * CPU has them) instead of phase 1's row dots. Q8_0 only: K-quant experts
+ * with two or more uses take the multi-vector row dots in the phases
+ * (kq_multidot), and Q5 has no multi-token kernel. */
 #define MOE_GEMM_MIN_USES 4
 
 static int expert_gemm_ok(const TnMoEExpertJob *jb, int n_uses) {
@@ -380,7 +422,20 @@ static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
                                                       sizeof(TnQ8KActBlock));
     m->x0 = (TnQ8_0ActBlock *)tn_thread_buf(&s_x0_buf, (size_t)r->n_rows * (size_t)(dim / 32 + 1) *
                                                        sizeof(TnQ8_0ActBlock));
-    return (m->g && m->u && m->hq && m->dd && m->xg && m->xk && m->x0) ? 0 : -1;
+    if (!(m->g && m->u && m->hq && m->dd && m->xg && m->xk && m->x0)) return -1;
+
+    /* Step 5: the Q8K vectors of each use, in use_of order, for the K-quant
+     * multi-vector dots (a use's x row; its hidden vector in hq). */
+    m->xk_of = (const TnQ8KActBlock **)tn_thread_buf(&s_kq_buf, 2 * (n_slots ? n_slots : 1) *
+                                                                 sizeof(TnQ8KActBlock *));
+    if (!m->xk_of) return -1;
+    m->hk_of = m->xk_of + n_slots;
+    for (int i = 0; i < m->n_uses; i++) {
+        const int us = m->use_of[i];
+        m->xk_of[i] = m->xk + (size_t)m->use_row[us] * (size_t)(dim / 256);
+        m->hk_of[i] = (const TnQ8KActBlock *)(m->hq + m->hq_off[us]);
+    }
+    return 0;
 }
 
 /* The gate and up GEMMs of every GEMM expert (pass 0), or their down GEMMs

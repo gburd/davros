@@ -18,6 +18,11 @@
 
 /* One row (n_blocks super-blocks) · pre-quantised activations. Exposed for tests. */
 float tn_dot_q6k_row_q8k(const uint8_t *row_q6k, const TnQ8KActBlock *acts, int n_blocks);
+/* One row against n_acts activation vectors: out[t] equals
+ * tn_dot_q6k_row_q8k(row_q6k, acts[t], n_blocks) bit for bit, with the row
+ * decoded once per block for up to four vectors (2026-11-17). */
+void tn_dot_q6k_row_q8k_multi(const uint8_t *row_q6k, const TnQ8KActBlock *const *acts,
+                              int n_acts, int n_blocks, float *out);
 /* Portable reference of the same dot (no SIMD). */
 float tn_dot_q6k_row_q8k_scalar(const uint8_t *row_q6k, const TnQ8KActBlock *acts, int n_blocks);
 

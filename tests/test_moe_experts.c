@@ -13,7 +13,10 @@
  *  5. moe_ffn_forward_rows (all rows of a step at once, each expert run
  *     once over the rows that picked it) gives every row the bits
  *     moe_ffn_forward gives it alone, with rows that pick different
- *     experts, rows that share experts, and a shared expert.
+ *     experts, rows that share experts, and a shared expert; for Q4_K/Q5_0,
+ *     Q8_0 (GEMM) and Q4_K/Q6_K (multi-vector K-quant dots) experts.
+ *  6. The K-quant multi-vector row dots (one row, several activations)
+ *     give each activation the single-row dot's bits.
  *  4. Router weighting options (MoEConfig gating / norm / scale): default =
  *     raw softmax probabilities (DeepSeek-V2-Lite), norm sums the selected
  *     weights to 1 (Qwen3-MoE), scale multiplies, sigmoid gating selects on
@@ -24,6 +27,7 @@
 #include "transformer/moe_router.h"
 #include "core/moe_config.h"
 #include "math/matmul_q4k.h"
+#include "math/matmul_q6k.h"
 #include "math/matmul_q5_0.h"
 #include "math/q8_0_act.h"
 #include "math/simd_dispatch.h"
@@ -148,6 +152,46 @@ static void test_q4k_vnni_matches_avx2(void) {
     }
 }
 
+/* random Q6_K block with a sane fp16 scale */
+static void fill_q6k(uint8_t *blk, unsigned long long *r) {
+    for (int i = 0; i < 208; i++) blk[i] = (uint8_t)(rng_float(r) * 256.0f);
+    uint16_t d = f32_to_fp16(0.001f + rng_float(r) * 0.01f);
+    memcpy(blk + 208, &d, 2);
+}
+
+/* One K-quant row against 1..9 activation vectors at once == each vector
+ * through the single-row dot, bit for bit; vector 2 has an all-zero block
+ * (the row dot skips a block whose activation scale is 0). */
+static void test_kquant_multi_dots(void) {
+    unsigned long long r; rng_seed(&r, 1117);
+    enum { NB = 3, NV = 9 };
+    uint8_t q4[NB * 144], q6[NB * TN_Q6K_BYTES];
+    for (int b = 0; b < NB; b++) { fill_q4k(q4 + b * 144, &r); fill_q6k(q6 + b * TN_Q6K_BYTES, &r); }
+    static TnQ8KActBlock a[NV][NB];
+    float x[NB * 256];
+    for (int v = 0; v < NV; v++) {
+        for (int i = 0; i < NB * 256; i++) x[i] = rng_float(&r) * 2.0f - 1.0f;
+        if (v == 2) memset(x + 256, 0, 256 * sizeof(float));
+        tn_quantize_q8k(a[v], x, NB);
+    }
+    const TnQ8KActBlock *ap[NV];
+    for (int v = 0; v < NV; v++) ap[v] = a[v];
+    int ok4 = 1, ok6 = 1;
+    for (int n = 1; n <= NV; n++) {
+        float m4[NV], m6[NV];
+        tn_dot_q4k_row_q8k_multi(q4, ap, n, NB, tn_q4k_vnni_ok(), m4);
+        tn_dot_q6k_row_q8k_multi(q6, ap, n, NB, m6);
+        for (int v = 0; v < n; v++) {
+            float s4 = tn_dot_q4k_row_q8k(q4, ap[v], NB, tn_q4k_vnni_ok());
+            float s6 = tn_dot_q6k_row_q8k(q6, ap[v], NB);
+            if (memcmp(&s4, &m4[v], sizeof s4) != 0) ok4 = 0;
+            if (memcmp(&s6, &m6[v], sizeof s6) != 0) ok6 = 0;
+        }
+    }
+    TEST_ASSERT(ok4, "Q4_K row x n vectors == the row dot per vector (bits)");
+    TEST_ASSERT(ok6, "Q6_K row x n vectors == the row dot per vector (bits)");
+}
+
 /* ── fused executor vs legacy path ─────────────────────────────────────── */
 #define DIM   512
 #define EH    96      /* routed expert hidden: multiple of 32, not of 256 */
@@ -243,11 +287,13 @@ static void test_fused_matches_legacy(void) {
 
 /* ── several rows through the MoE FFN at once ──────────────────────────── */
 
-/* A one-layer MoE model of fused types: NEXP routed experts (Q4_K gate/up
- * and Q5_0 down, or all Q8_0, width EH), an optional Q4_K shared expert of
- * width SH, a random F32 router, softmax gating with renormalized top-TOPK
- * weights. Q8_0 experts with 4 or more rows run as GEMMs (the tile and AMX
- * kernels) instead of the row dots. */
+/* A one-layer MoE model of fused types: NEXP routed experts (kind 0: Q4_K
+ * gate/up and Q5_0 down, width EH; kind 1: all Q8_0, width EH; kind 2:
+ * Q4_K gate/up and Q6_K down, width SH, Mixtral's Q4_K_M mix), an optional
+ * Q4_K shared expert of width SH, a random F32 router, softmax gating with
+ * renormalized top-TOPK weights. Q8_0 experts with 4 or more rows run as
+ * GEMMs (the tile and AMX kernels), K-quant experts with 2 or more as
+ * multi-vector row dots. */
 typedef struct {
     Config cfg;
     MoEConfig mc;
@@ -257,25 +303,29 @@ typedef struct {
     int sh_type[3];
 } RowsModel;
 
-static void rows_model_build(RowsModel *m, int with_shared, int q8, unsigned long long *r) {
+static void rows_model_build(RowsModel *m, int with_shared, int kind, unsigned long long *r) {
+    const int q8 = kind == 1, q6 = kind == 2, eh = q6 ? SH : EH;
     memset(m, 0, sizeof(*m));
-    m->cfg.dim = DIM; m->cfg.hidden_dim = EH; m->cfg.n_layers = 1; m->cfg.n_heads = 4;
+    m->cfg.dim = DIM; m->cfg.hidden_dim = eh; m->cfg.n_layers = 1; m->cfg.n_heads = 4;
     m->cfg.n_kv_heads = 4; m->cfg.vocab_size = 8; m->cfg.seq_len = 8; m->cfg.rms_norm_eps = 1e-5f;
     moe_config_init_dense(&m->mc);
     m->mc.is_moe = true;
     m->mc.num_experts = NEXP;
     m->mc.num_experts_per_tok = TOPK;
-    m->mc.expert_hidden_dim = EH;
+    m->mc.expert_hidden_dim = eh;
     m->mc.expert_gating_func = MOE_GATING_SOFTMAX;
     m->mc.expert_weights_norm = 1;
     const int nb_dim = DIM / 256;
     const size_t q4row = (size_t)nb_dim * 144;
     const size_t gurow = q8 ? (size_t)(DIM / 32) * 34 : q4row;
-    const size_t dnrow = (size_t)(EH / 32) * (q8 ? 34 : 22);
-    m->g = (uint8_t *)malloc(gurow * EH * NEXP);
-    m->u = (uint8_t *)malloc(gurow * EH * NEXP);
+    const size_t dnrow = q6 ? (size_t)(eh / 256) * TN_Q6K_BYTES : (size_t)(eh / 32) * (q8 ? 34 : 22);
+    m->g = (uint8_t *)malloc(gurow * eh * NEXP);
+    m->u = (uint8_t *)malloc(gurow * eh * NEXP);
     m->dn = (uint8_t *)malloc(dnrow * DIM * NEXP);
-    if (q8) {
+    if (q6) {
+        for (int i = 0; i < eh * NEXP * nb_dim; i++) { fill_q4k(m->g + (size_t)i * 144, r); fill_q4k(m->u + (size_t)i * 144, r); }
+        for (int i = 0; i < DIM * NEXP * (eh / 256); i++) fill_q6k(m->dn + (size_t)i * TN_Q6K_BYTES, r);
+    } else if (q8) {
         for (int i = 0; i < EH * NEXP * (DIM / 32); i++) {
             fill_legacy(m->g + (size_t)i * 34, GGUF_TYPE_Q8_0, r);
             fill_legacy(m->u + (size_t)i * 34, GGUF_TYPE_Q8_0, r);
@@ -295,7 +345,7 @@ static void rows_model_build(RowsModel *m, int with_shared, int q8, unsigned lon
     w->rms_ffn_weight[0] = m->norm;
     w->has_expert_quant = true;
     w->expert_w13_quant_type = q8 ? GGUF_TYPE_Q8_0 : GGUF_TYPE_Q4_K;
-    w->expert_w2_quant_type = q8 ? GGUF_TYPE_Q8_0 : GGUF_TYPE_Q5_0;
+    w->expert_w2_quant_type = q8 ? GGUF_TYPE_Q8_0 : q6 ? GGUF_TYPE_Q6_K : GGUF_TYPE_Q5_0;
     w->moe_gate_w = (tn_i8 **)calloc(1, sizeof(tn_i8 *));
     w->moe_w1 = (tn_i8 ***)calloc(1, sizeof(tn_i8 **));
     w->moe_w2 = (tn_i8 ***)calloc(1, sizeof(tn_i8 **));
@@ -305,8 +355,8 @@ static void rows_model_build(RowsModel *m, int with_shared, int q8, unsigned lon
     w->moe_w2[0] = (tn_i8 **)calloc(NEXP, sizeof(tn_i8 *));
     w->moe_w3[0] = (tn_i8 **)calloc(NEXP, sizeof(tn_i8 *));
     for (int e = 0; e < NEXP; e++) {
-        w->moe_w1[0][e] = (tn_i8 *)(m->g + (size_t)e * gurow * EH);
-        w->moe_w3[0][e] = (tn_i8 *)(m->u + (size_t)e * gurow * EH);
+        w->moe_w1[0][e] = (tn_i8 *)(m->g + (size_t)e * gurow * eh);
+        w->moe_w3[0][e] = (tn_i8 *)(m->u + (size_t)e * gurow * eh);
         w->moe_w2[0][e] = (tn_i8 *)(m->dn + (size_t)e * dnrow * DIM);
     }
     if (!with_shared) return;
@@ -379,10 +429,10 @@ static int check_rows(RowsModel *m, int n, ThreadPool *tp, unsigned long long *r
 static void test_ffn_rows_match_single(void) {
     unsigned long long r; rng_seed(&r, 316);
     ThreadPool *tp = threadpool_create(3);
-    for (int c = 0; c < 4; c++) {
-        const int with_shared = c & 1, q8 = c >> 1;
+    for (int c = 0; c < 6; c++) {
+        const int with_shared = c & 1, kind = c >> 1;
         RowsModel m;
-        rows_model_build(&m, with_shared, q8, &r);
+        rows_model_build(&m, with_shared, kind, &r);
         static const int ns[] = { 1, 2, 5, 16 };
         int ok = 1, distinct = 0;
         for (size_t i = 0; i < sizeof ns / sizeof *ns; i++) {
@@ -394,11 +444,13 @@ static void test_ffn_rows_match_single(void) {
             check_rows(&m, ns[i], NULL, &r, &same);   /* no pool */
             ok &= same;
         }
-        static const char *const what[4] = {
+        static const char *const what[6] = {
             "rows at once == each row alone (Q4_K/Q5_0 routed experts)",
             "rows at once == each row alone (Q4_K/Q5_0 routed + Q4_K shared expert)",
             "rows at once == each row alone (Q8_0 routed experts, GEMM path)",
             "rows at once == each row alone (Q8_0 routed + Q4_K shared expert)",
+            "rows at once == each row alone (Q4_K/Q6_K routed experts)",
+            "rows at once == each row alone (Q4_K/Q6_K routed + Q4_K shared expert)",
         };
         TEST_ASSERT(distinct > TOPK, "the 16 rows pick different experts");
         TEST_ASSERT(ok, what[c]);
@@ -459,6 +511,7 @@ int main(void) {
     printf("=== MoE fused experts / Q8_0-activation kernels ===\n");
     RUN_TEST(test_q8_0_act_dots);
     RUN_TEST(test_q4k_vnni_matches_avx2);
+    RUN_TEST(test_kquant_multi_dots);
     RUN_TEST(test_fused_matches_legacy);
     RUN_TEST(test_router_opts);
     RUN_TEST(test_ffn_rows_match_single);

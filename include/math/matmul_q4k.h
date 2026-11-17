@@ -53,6 +53,15 @@ void tn_quantize_q8k(TnQ8KActBlock *out, const float *x, int n_blocks);
 float tn_dot_q4k_row_q8k(const uint8_t *row_q4k, const TnQ8KActBlock *acts,
                          int n_blocks, int vnni);
 
+/*
+ * tn_dot_q4k_row_q8k_multi — one Q4_K row against n_acts activation vectors:
+ * out[t] = tn_dot_q4k_row_q8k(row_q4k, acts[t], n_blocks, vnni), bit for bit,
+ * with the row's scale decode and nibble unpack done once per block for up
+ * to four vectors (2026-11-17, MoE experts several rows picked).
+ */
+void tn_dot_q4k_row_q8k_multi(const uint8_t *row_q4k, const TnQ8KActBlock *const *acts,
+                              int n_acts, int n_blocks, int vnni, float *out);
+
 /* 1 when the AVX-512 VNNI Q4_K kernel is compiled in and the CPU verified it. */
 int tn_q4k_vnni_ok(void);
 

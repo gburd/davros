@@ -136,9 +136,93 @@ float tn_dot_q6k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_bl
     }
     return dot;
 }
+
+/* Tokens per weight decode in tn_dot_q6k_row_q8k_multi (register budget). */
+#define Q6K_MULTI_T 4
+
+/* Inlined at each call with a constant nt (see matmul_q4k.c's twin). */
+#if defined(__GNUC__)
+#  define Q6K_MULTI_INLINE static inline __attribute__((always_inline))
+#else
+#  define Q6K_MULTI_INLINE static inline
+#endif
+
+/* One Q6_K row against nt <= Q6K_MULTI_T activation vectors: per token the
+ * integer block sum of tn_dot_q6k_row_q8k (exact, so its order is free) and
+ * the same float update per block. The 6-bit codes and scale vectors are
+ * decoded once per block for all the tokens. */
+Q6K_MULTI_INLINE void dot_q6k_row_q8k_multi4(const uint8_t *row, const TnQ8KActBlock *const *acts,
+                                             const int nt, int n_blocks, float *out) {
+    const __m256i m4 = _mm256_set1_epi8(0x0F), m3 = _mm256_set1_epi8(0x03);
+    static const int8_t k_scale_shuf[4][32] = {
+        { 0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,  2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3 },
+        { 4,5,4,5,4,5,4,5,4,5,4,5,4,5,4,5,  6,7,6,7,6,7,6,7,6,7,6,7,6,7,6,7 },
+        { 8,9,8,9,8,9,8,9,8,9,8,9,8,9,8,9,  10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11 },
+        { 12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,  14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15 },
+    };
+    float dot[Q6K_MULTI_T];
+    for (int t = 0; t < nt; t++) dot[t] = 0.0f;
+    for (int b = 0; b < n_blocks; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_Q6K_BYTES;
+        const int8_t *sc = (const int8_t *)(blk + 192);
+        uint16_t dh; memcpy(&dh, blk + 208, 2);
+        const __m128i sc8 = _mm_loadu_si128((const __m128i *)sc);
+        const __m256i sc16_all = _mm256_cvtepi8_epi16(sc8);
+        __m256i acc[Q6K_MULTI_T];
+        for (int t = 0; t < nt; t++) {
+            acc[t] = _mm256_slli_epi32(
+                _mm256_madd_epi16(sc16_all, _mm256_loadu_si256((const __m256i *)acts[t][b].bsums)), 5);
+            acc[t] = _mm256_sub_epi32(_mm256_setzero_si256(), acc[t]);
+        }
+        for (int h = 0; h < 2; h++) {
+            const uint8_t *ql = blk + 64 * h, *qh = blk + 128 + 32 * h;
+            const __m128i sh8 = _mm_cvtepi8_epi16(h ? _mm_unpackhi_epi64(sc8, sc8) : sc8);
+            const __m256i sh  = _mm256_broadcastsi128_si256(sh8);
+            __m256i l0 = _mm256_loadu_si256((const __m256i *)ql);
+            __m256i l1 = _mm256_loadu_si256((const __m256i *)(ql + 32));
+            __m256i hh = _mm256_loadu_si256((const __m256i *)qh);
+            __m256i q[4];
+            q[0] = _mm256_or_si256(_mm256_and_si256(l0, m4),
+                                   _mm256_slli_epi16(_mm256_and_si256(hh, m3), 4));
+            q[1] = _mm256_or_si256(_mm256_and_si256(l1, m4),
+                                   _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hh, 2), m3), 4));
+            q[2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l0, 4), m4),
+                                   _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hh, 4), m3), 4));
+            q[3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 4), m4),
+                                   _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hh, 6), m3), 4));
+            for (int p = 0; p < 4; p++) {
+                __m256i scv = _mm256_shuffle_epi8(sh, _mm256_loadu_si256((const __m256i *)k_scale_shuf[p]));
+                for (int t = 0; t < nt; t++) {
+                    __m256i av  = _mm256_loadu_si256((const __m256i *)(acts[t][b].qs + 128 * h + 32 * p));
+                    acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(_mm256_maddubs_epi16(q[p], av), scv));
+                }
+            }
+        }
+        const float dw = q6k_fp16(dh);
+        for (int t = 0; t < nt; t++) dot[t] += dw * acts[t][b].d * (float)hsum_i32_8(acc[t]);
+    }
+    for (int t = 0; t < nt; t++) out[t] = dot[t];
+}
+
+void tn_dot_q6k_row_q8k_multi(const uint8_t *row, const TnQ8KActBlock *const *acts,
+                              int n_acts, int n_blocks, float *out) {
+    int t = 0;
+    for (; t + 4 <= n_acts; t += 4) dot_q6k_row_q8k_multi4(row, acts + t, 4, n_blocks, out + t);
+    switch (n_acts - t) {
+    case 3: dot_q6k_row_q8k_multi4(row, acts + t, 3, n_blocks, out + t); break;
+    case 2: dot_q6k_row_q8k_multi4(row, acts + t, 2, n_blocks, out + t); break;
+    case 1: out[t] = tn_dot_q6k_row_q8k(row, acts[t], n_blocks); break;
+    default: break;
+    }
+}
 #else
 float tn_dot_q6k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks) {
     return tn_dot_q6k_row_q8k_scalar(row, acts, n_blocks);
+}
+
+void tn_dot_q6k_row_q8k_multi(const uint8_t *row, const TnQ8KActBlock *const *acts,
+                              int n_acts, int n_blocks, float *out) {
+    for (int t = 0; t < n_acts; t++) out[t] = tn_dot_q6k_row_q8k(row, acts[t], n_blocks);
 }
 #endif
 

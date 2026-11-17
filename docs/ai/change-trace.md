@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — K-quant experts: one weight decode for several rows (ROADMAP 3.1)
+- `tn_dot_q4k_row_q8k_multi()` (math/matmul_q4k.c) and `tn_dot_q6k_row_q8k_multi()`
+  (math/matmul_q6k.c): one row against up to four Q8K vectors per weight decode. Per vector
+  the integer partial sums, the float accumulators and their update order, and the final
+  reduction are those of the row dot, so each output has its bits (test_moe_experts
+  `test_kquant_multi_dots`). always_inline at constant counts: a runtime count spilled the
+  accumulators and ran at 0.7x the row dot. The AVX-512 VNNI Q4_K dot keeps its per-vector
+  loop (no VNNI host to verify a shared-decode variant).
+- `moe_experts.c` phase 1 (gate/up) and phase 2 (down) send an expert's uses through them
+  when it has two or more and its matrices are K-quants; Q8_0 experts with four or more keep
+  the GEMM path. The plan carries each use's Q8K x row and hidden vector in `use_of` order.
+- One core of arnold (i7-8850H), 4096-column rows, row dot vs multi per (row, vector):
+  Q4_K 2/4/8 vectors 1.15/1.7-1.9/1.3-1.5x, Q6_K 1.4/2.0/1.8x, 1 vector 1.0x. TinyMixtral
+  Q4_K_M expert FFN (moe_experts_forward_rows, 1 thread): 16 rows 23.7/21.2/31.2 ms vs
+  37.3/36.0/42.7, 2 and 4 rows within noise. End-to-end serving numbers on the shared hosts
+  were too noisy to read (load 12-80 from other workers); greedy text unchanged.
 ### 2026-11-18 — Parallel sampling: review S1/S2 closed
 
 - S1: test_batch_core_preempt's seeded case runs two requests in JSON mode, one with logprobs
