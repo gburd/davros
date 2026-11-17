@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-16 — tools and tool_choice (wip/grammar, ROADMAP 3.4)
+- `api/tool_calls.c`: format from the template (`<tool_call>` hermes, Llama 3 JSON and
+  `<|python_tag|>`, Mistral `[TOOL_CALLS]` array and `[ARGS]` forms), tools normalisation,
+  history arguments to JSON, `tool_grammar` for `required` / a named function (an optional
+  `<think>` block first when the template writes one), `ToolStream` splitting the reply into
+  content and calls as it streams; ids are 9 alphanumerics (Mistral's templates require it).
+- `chat_request_parse` keeps `tools` and `messages` as JSON text; `chat_job_tools` (http_server.c)
+  renders through `chat_template_render` (`GenerationParams.messages_json`/`tools_json`, a new
+  branch in `gen_session.c` build_prompt). With tools offered the families' call markers are not
+  chat stops (Llama 3.2's template never writes `<|python_tag|>`). Grammars compile on the pool
+  before admission, which also builds the vocabulary trie off the device thread.
+- `e2e_tools.sh`: 16/16 on Qwen3-0.6B and Llama-3.2-1B-Instruct Q8_0. Llama-3.2-1B calls the
+  tool again on the follow-up turn with `tool_choice: auto`; llama-server `--jinja` (7d7f028)
+  does the same on the same prompt, so the test accepts a valid call there.
+
 ### 2026-11-16 — response_format json_schema (wip/grammar, ROADMAP 3.4)
 - `api/json_value.c`: strict RFC 8259 tree (depth 128, numbers kept as text). `api/json_schema.c`:
   schema to GBNF in llama.cpp's rule shapes; keywords outside the subset are refused by name.

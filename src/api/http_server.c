@@ -85,6 +85,8 @@
 #include "sampling/logprob.h"
 #include "api/json_write.h"
 #include "api/grammar_ref.h"
+#include "api/tool_calls.h"
+#include "tokenizer/vocab_trie.h"
 #include "engine/engine.h"
 #include "engine/batch_core.h"
 #include "engine/device_worker.h"
@@ -854,11 +856,19 @@ typedef struct {
     /* The request's compiled grammar (json_schema, tool calls): every choice
      * holds a reference, so whichever job is freed last frees it. */
     GrammarRef  *grammar;
+    /* Tools: the normalised tools and messages the template renders (owned),
+     * and the format the reply's calls are parsed in (0 = no tools). */
+    char        *tools_json;
+    char        *messages_json;
+    int          tool_fmt;
+    char         why[256];          /* a 400's message built for this request */
 } ChatJob;
 
 static void chat_job_free(EngineJob *job) {
     ChatJob *cj = (ChatJob *)job;
     grammar_ref_release(cj->grammar);
+    free(cj->tools_json);
+    free(cj->messages_json);
     if (cj->free_prompt) free(cj->prompt);
     free(cj->prompt_ids);
     chat_request_free(&cj->req);
@@ -997,6 +1007,70 @@ static void run_exclusive(EngineJob *job, void *ud) {
     }
 }
 
+/* Tools on the template path: the tools are checked and offered to the
+ * template, the history is rendered from the request's own messages (tool
+ * calls and results), and the reply is parsed in the template's format.
+ * tool_choice "none" offers no tools (OpenAI: the model will not call one).
+ * Returns 0, or 400 with *why. */
+static int chat_job_tools(ChatJob *cj, const char **why) {
+    char *err = cj->why;
+    size_t err_cap = sizeof(cj->why);
+    ChatRequest *req = &cj->req;
+    EngineJob *job = &cj->job;
+    int offer = req->tools_json && req->tool_choice != TOOL_CHOICE_NONE;
+    if (req->tools_json) {
+        char e[200];
+        cj->tools_json = tools_normalize(req->tools_json, req->tools_legacy, e, sizeof(e));
+        if (!cj->tools_json) { snprintf(err, err_cap, "%s", e); *why = err; return 400; }
+    }
+    if ((req->tool_choice == TOOL_CHOICE_REQUIRED || req->tool_choice == TOOL_CHOICE_NAMED) && !cj->tools_json) {
+        *why = "tool_choice needs tools";
+        return 400;
+    }
+    if (req->tool_choice == TOOL_CHOICE_NAMED && !tools_have(cj->tools_json, req->tool_choice_name)) {
+        snprintf(err, err_cap, "tool_choice names %s, which is not in tools", req->tool_choice_name);
+        *why = err;
+        return 400;
+    }
+    if (offer && (job->best_of > 1 || job->mcts.simulations > 0)) {
+        *why = "tools cannot be combined with best_of or mcts";
+        return 400;
+    }
+    if (offer && (req->json_mode || req->json_schema)) {
+        *why = "tools cannot be combined with response_format json_object or json_schema";
+        return 400;
+    }
+    if (!offer && !req->has_tool_turns) return 0;
+    const char *tmpl = job->gp.chat_template ? job->gp.chat_template : cj->ctx->tok->chat_template;
+    char e[200];
+    cj->messages_json = tool_messages_json(req->messages_json ? req->messages_json : "[]",
+                                           job->gp.system_prompt, e, sizeof(e));
+    if (!cj->messages_json) { snprintf(err, err_cap, "%s", e); *why = err; return 400; }
+    job->gp.messages_json = cj->messages_json;
+    if (!offer) return 0;
+    job->gp.tools_json = cj->tools_json;
+    cj->tool_fmt = (int)tool_format_detect(tmpl, cj->ctx->tok);
+    return 0;
+}
+
+/* tool_choice "required" or a named function: the reply must be a call
+ * (or several, with parallel_tool_calls) in the template's format. */
+static int chat_job_tool_grammar(ChatJob *cj, char *err, size_t err_size) {
+    ChatRequest *req = &cj->req;
+    if (!cj->tool_fmt || (req->tool_choice != TOOL_CHOICE_REQUIRED && req->tool_choice != TOOL_CHOICE_NAMED))
+        return 0;
+    const char *only = req->tool_choice == TOOL_CHOICE_NAMED ? req->tool_choice_name : NULL;
+    const char *tmpl = cj->job.gp.chat_template ? cj->job.gp.chat_template : cj->ctx->tok->chat_template;
+    int think = tmpl && strstr(tmpl, "<think>") != NULL;
+    char *text = tool_grammar((ToolFormat)cj->tool_fmt, cj->tools_json, only,
+                              req->parallel_tool_calls && !only, think, err, err_size);
+    if (!text) return -1;
+    cj->grammar = grammar_ref_from_gbnf(text, err, err_size);
+    if (!cj->grammar) return -1;
+    cj->job.gp.grammar = cj->grammar->grammar;
+    return 0;
+}
+
 /* Builds the engine job from a parsed request: generation settings, prompt
  * (or the message list for the model's own template), batching. Returns 0,
  * or an HTTP status with *why set. */
@@ -1074,6 +1148,11 @@ static int chat_job_build(ChatJob *cj, const char **why) {
         job->gp.contents = cj->contents;
         job->gp.n_messages = n;
         job->prompt = n > 0 ? cj->contents[n - 1] : "";
+        int st = chat_job_tools(cj, why);
+        if (st != 0) return st;
+    } else if (req->tools_json && req->tool_choice != TOOL_CHOICE_NONE) {
+        *why = "tools need a model with a chat template";
+        return 400;
     } else {
         /* Legacy tokenizer: compile all messages into a formatted prompt. */
         char *compiled = (char *)malloc(HTTP_MAX_PROMPT_BYTES);
@@ -1169,6 +1248,10 @@ typedef struct {
     LogprobList  lp;
     int          lp_sent;
     long         lp_offset;
+    /* Tools offered: the reply split into content and calls; calls_sent
+     * calls already streamed. NULL without tools. */
+    ToolStream  *ts;
+    int          calls_sent;
 } ChatChoice;
 
 /* Output side of one chat request, on the request proc (heap: Conn.chat). */
@@ -1204,11 +1287,20 @@ static ChatJob *chat_head(const ChatOut *o) { return o->ch[0].cj; }
  * a chunk with only < 0 (the include_usage chunk) has none. text: the
  * chunk's text (NULL = no content), unused for a whole body, which takes
  * each choice's accum. */
-static char *chat_out_json(ChatOut *o, int only, const char *text, const char *finish_reason,
-                           int usage, int chunk) {
+/* finish_reason of a finished choice: "tool_calls" when it stopped on its
+ * own after calling a tool (OpenAI). */
+static const char *choice_finish(const ChatChoice *ch) {
+    GenFinishReason fr = ch->cj->job.stats.finish_reason;
+    if (fr == GEN_FINISH_STOP && ch->ts && ch->ts->n_calls > 0) return "tool_calls";
+    return gen_finish_reason_str(fr);
+}
+
+static char *chat_out_json_ex(ChatOut *o, int only, const char *text, const char *finish_reason,
+                              int usage, int chunk, const char *tool_delta) {
     const ChatJob *head = chat_head(o);
     RespChoice *rc = (RespChoice *)calloc((size_t)o->n, sizeof(RespChoice));   /* off the fiber stack */
-    if (!rc) return NULL;
+    char **calls = (char **)calloc((size_t)o->n, sizeof(char *));
+    if (!rc || !calls) { free(rc); free(calls); return NULL; }
     int nc = 0;
     for (int i = 0; i < o->n && !(chunk && only < 0); i++) {
         if (only >= 0 && i != only) continue;
@@ -1216,8 +1308,13 @@ static char *chat_out_json(ChatOut *o, int only, const char *text, const char *f
         RespChoice *r = &rc[nc++];
         r->index = i;
         r->text = chunk ? text : ch->accum ? ch->accum : "";
-        r->finish_reason = chunk ? finish_reason
-                                 : gen_finish_reason_str(ch->cj->job.stats.finish_reason);
+        r->finish_reason = chunk ? finish_reason : choice_finish(ch);
+        if (!chunk && ch->ts && ch->ts->n_calls > 0) {
+            r->tool_calls = calls[i] = tool_calls_json(ch->ts->calls, 0, ch->ts->n_calls, 0);
+            if (!calls[i]) { nc = -1; break; }
+        } else if (chunk && tool_delta) {
+            r->tool_calls = tool_delta;
+        }
         if (o->want_lp && (!chunk || ch->lp.n > ch->lp_sent)) {
             r->lp = &ch->lp;
             r->lp_from = chunk ? ch->lp_sent : 0;
@@ -1236,7 +1333,7 @@ static char *chat_out_json(ChatOut *o, int only, const char *text, const char *f
     d.sse = chunk;
     d.tok = head->ctx->tok;
     d.choices = rc;
-    d.n_choices = nc;
+    d.n_choices = nc < 0 ? 0 : nc;
     d.with_usage = usage;
     /* Usage counts each prompt once (from the first of its choices that ran
      * it) and every choice's tokens (vLLM). */
@@ -1250,9 +1347,16 @@ static char *chat_out_json(ChatOut *o, int only, const char *text, const char *f
             break;
         }
     for (int i = 0; i < o->n; i++) d.completion_tokens += o->ch[i].cj->job.stats.completion_tokens;
-    char *json = resp_json(&d);
+    char *json = nc < 0 ? NULL : resp_json(&d);
+    for (int i = 0; i < o->n; i++) free(calls[i]);
+    free(calls);
     free(rc);
     return json;
+}
+
+static char *chat_out_json(ChatOut *o, int only, const char *text, const char *finish_reason,
+                           int usage, int chunk) {
+    return chat_out_json_ex(o, only, text, finish_reason, usage, chunk, NULL);
 }
 
 /* Writes one SSE event built by chat_out_json (freed here). Returns 0, or -1
@@ -1325,6 +1429,27 @@ static void chat_out_accum(ChatOut *o, ChatChoice *ch, const char *p, size_t n) 
     ch->accum[ch->accum_len] = '\0';
 }
 
+/* Sends (or accumulates) what a choice's ToolStream has ready: content,
+ * then each call completed since the last time, as its own delta. */
+static void chat_out_tool_flush(ChatOut *o, int idx) {
+    ChatChoice *ch = &o->ch[idx];
+    if (ch->ts->oom) { o->client_gone = 1; cancel_own_jobs(o); return; }
+    char *content = tool_stream_take_content(ch->ts);
+    if (content && !o->stream) chat_out_accum(o, ch, content, strlen(content));
+    if (o->stream && !o->client_gone && (content || ch->calls_sent < ch->ts->n_calls)) {
+        chat_out_headers(o);
+        int64_t dl = io_deadline(o->ctx);
+        int rc = content ? sse_event(o->c, chat_out_json(o, idx, content, NULL, 0, 1), dl) : 0;
+        for (; rc == 0 && ch->calls_sent < ch->ts->n_calls; ch->calls_sent++) {
+            char *delta = tool_calls_json(ch->ts->calls, ch->calls_sent, ch->calls_sent + 1, 1);
+            rc = delta ? sse_event(o->c, chat_out_json_ex(o, idx, NULL, NULL, 0, 1, delta), dl) : -1;
+            free(delta);
+        }
+        if (rc < 0) { o->client_gone = 1; cancel_own_jobs(o); }
+    }
+    free(content);
+}
+
 /* Delivers NUL-separated pieces to the client (or the accumulators). Every
  * piece is framed (piece_tag, gen_params.h): "T<tag>" + text, "E<tag>" + the
  * echoed prompt, or "L<tag>" + a logprob record, which is kept and goes out
@@ -1348,6 +1473,11 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
         }
         const char *text = piece + 2;
         if (piece[0] == 'T') o->tokens_emitted++;   /* 'E': the echoed prompt, not a token */
+        if (ch->ts && !o->client_gone) {
+            tool_stream_feed(ch->ts, text, n - 2);
+            chat_out_tool_flush(o, idx);
+            continue;
+        }
         if (o->client_gone) { /* drop */ }
         else if (o->stream) {
             chat_out_headers(o);
@@ -1368,14 +1498,17 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
  * last one also carries the usage, so chat_out_finish sends it: a chunk
  * with no choices breaks the usual client loop that reads choices[0]. */
 static void chat_out_choice_done(ChatOut *o, int idx) {
+    if (o->ch[idx].ts && !o->client_gone && !o->ch[idx].failed) {
+        tool_stream_finish(o->ch[idx].ts);
+        chat_out_tool_flush(o, idx);
+    }
     if (!o->stream || o->client_gone || o->ch[idx].failed) return;
     int all = 1;
     for (int i = 0; i < o->n; i++) all &= o->ch[i].finished;
     if (all && !o->include_usage) { o->last_done = idx + 1; return; }
     chat_out_headers(o);
-    const GenerationStats *gs = &o->ch[idx].cj->job.stats;
     if (sse_event(o->c, chat_out_json(o, idx, chat_head(o)->completions ? "" : NULL,
-                                      gen_finish_reason_str(gs->finish_reason), 0, 1),
+                                      choice_finish(&o->ch[idx]), 0, 1),
                   io_deadline(o->ctx)) < 0) {
         o->client_gone = 1;
         cancel_own_jobs(o);
@@ -1424,7 +1557,7 @@ static void chat_out_finish(ChatOut *o) {
         chat_out_headers(o);
         int64_t dl = io_deadline(o->ctx);
         int last = o->include_usage ? -1 : o->last_done - 1;
-        const char *fr = last >= 0 ? gen_finish_reason_str(o->ch[last].cj->job.stats.finish_reason) : NULL;
+        const char *fr = last >= 0 ? choice_finish(&o->ch[last]) : NULL;
         if (sse_event(o->c, chat_out_json(o, last, head->completions && last >= 0 ? "" : NULL, fr, 1, 1),
                       dl) == 0)
             (void)conn_write_all(o->c->fd, "data: [DONE]\n\n", 14, dl);
@@ -1610,43 +1743,47 @@ static void send_invalid(Conn *c, const char *param, const char *why, const char
     free(eb);
 }
 
-/* Above this many bytes of schema, its grammar is compiled on the blocking
- * pool rather than on the loop. */
-#define HTTP_GRAMMAR_ON_POOL (16 * 1024)
-
 typedef struct {
-    const char *schema;
-    GrammarRef *ref;
+    ChatJob    *cj;
+    int         failed_tools;
     char        err[256];
 } GrammarCall;
 
 static int pool_grammar(void *arg) {
     GrammarCall *gc = (GrammarCall *)arg;
-    gc->ref = grammar_ref_from_schema(gc->schema, gc->err, sizeof(gc->err));
+    if (gc->cj->req.json_schema) {
+        GrammarRef *r = grammar_ref_from_schema(gc->cj->req.json_schema, gc->err, sizeof(gc->err));
+        if (r) {
+            gc->cj->grammar = r;
+            gc->cj->job.gp.grammar = r->grammar;
+            (void)tokenizer_vocab_trie(gc->cj->ctx->tok);
+        }
+        return 0;
+    }
+    gc->failed_tools = chat_job_tool_grammar(gc->cj, gc->err, sizeof(gc->err)) != 0;
+    if (!gc->failed_tools) (void)tokenizer_vocab_trie(gc->cj->ctx->tok);
     return 0;
 }
 
-/* Compiles the request's json_schema into cj->grammar. Returns 0, 1 when
- * the schema was refused (400 sent), or -1 when the pool is full (503
+/* Compiles the request's grammar (json_schema, or the tool calls of
+ * tool_choice required / named) into cj->grammar, before admission.
+ * Returns 0, 1 when refused (400 sent), or -1 when the pool is full (503
  * sent). */
 static int chat_job_grammar(Conn *c, ChatJob *cj, const char *extra_headers) {
-    if (!cj->req.json_schema) return 0;
+    if (!cj->req.json_schema && !cj->tool_fmt) return 0;
     GrammarCall gc;
     memset(&gc, 0, sizeof(gc));
-    gc.schema = cj->req.json_schema;
-    if (strlen(gc.schema) > HTTP_GRAMMAR_ON_POOL) {
-        if (run_on_pool(pool_grammar, &gc) != 0) { (void)pool_busy(c, extra_headers); return -1; }
-    } else {
-        pool_grammar(&gc);
-    }
-    if (!gc.ref) {
+    gc.cj = cj;
+    /* On the pool: a schema can be large, and the first grammar of a model
+     * builds its vocabulary trie (tens of ms), which then is not done on
+     * the device thread. */
+    if (run_on_pool(pool_grammar, &gc) != 0) { (void)pool_busy(c, extra_headers); return -1; }
+    if (cj->req.json_schema ? !cj->grammar : gc.failed_tools) {
         char why[320];
-        snprintf(why, sizeof(why), "response_format json_schema: %s", gc.err);
-        send_invalid(c, "response_format", why, extra_headers);
+        snprintf(why, sizeof(why), "%s: %s", cj->req.json_schema ? "response_format json_schema" : "tools", gc.err);
+        send_invalid(c, cj->req.json_schema ? "response_format" : "tools", why, extra_headers);
         return 1;
     }
-    cj->grammar = gc.ref;
-    cj->job.gp.grammar = gc.ref->grammar;
     return 0;
 }
 
@@ -1685,6 +1822,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         int b = 0;
         if (json_field_bool(body, "echo", &b)) cj->echo = b;
     }
+    if (completions && !cj->req.unsupported && cj->req.tools_json)
+        cj->req.unsupported = "tools", cj->req.unsupported_why = "tools are only supported on /v1/chat/completions";
     if (completions && !cj->req.unsupported) {
         /* Completion-only fields davros does not implement. */
         char *sfx = json_field_string(body, "suffix");
@@ -1797,7 +1936,14 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     o->stream = cj->req.stream;
     o->include_usage = cj->req.include_usage;
     o->want_lp = cj->job.gp.token_logprobs;
-    for (int i = 0; i < o->n; i++) o->ch[i].lp.stride = 1 + cj->job.gp.top_logprobs;
+    for (int i = 0; i < o->n; i++) {
+        o->ch[i].lp.stride = 1 + cj->job.gp.top_logprobs;
+        if (!cj->tool_fmt) continue;
+        o->ch[i].ts = (ToolStream *)malloc(sizeof(ToolStream));
+        if (!o->ch[i].ts) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+        tool_stream_init(o->ch[i].ts, (ToolFormat)cj->tool_fmt,
+                         rng_seed_from_string(cj->job.public_id) + (unsigned long long)i);
+    }
     /* stop: no more admissions (failed, cancelled, client gone). hold: a
      * choice was refused for lack of room while siblings run; it goes again
      * when one of them finishes. */
@@ -2210,6 +2356,8 @@ static void request_release(void *arg) {
             if (ch->job_state == CJ_OURS) chat_job_free(&ch->cj->job);
             free(ch->accum);
             lp_list_free(&ch->lp);
+            if (ch->ts) tool_stream_free(ch->ts);
+            free(ch->ts);
         }
         free(o->ch);
         if (o->prompts) prompt_list_free(o->prompts);

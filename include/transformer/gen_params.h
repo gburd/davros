@@ -62,6 +62,12 @@ typedef struct {
     const char *const *roles;
     const char *const *contents;
     int                n_messages;
+    /* The conversation as OpenAI messages JSON (tool_calls, role "tool")
+     * and the tools to offer (JSON array), rendered through the template's
+     * structured input (chat_template_render). messages_json replaces
+     * roles/contents when set. Borrowed; NULL = unused. */
+    const char        *messages_json;
+    const char        *tools_json;
 
     /* Optional system prompt, prepended as a "system" turn when the
      * template path renders a single prompt (ignored if `roles` already

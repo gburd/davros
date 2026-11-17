@@ -8,6 +8,10 @@ E2E_BASE). Checks, for the model the server runs:
            streamed: the content parses and validates against the schema
            (jsonschema). A schema keyword davros does not support gets 400
            naming the keyword.
+  tools    a weather tool: tool_choice auto, required, a named function and
+           none; the call validates against the tool's schema, whole and
+           streamed (delta.tool_calls); the follow-up turn with the tool's
+           result renders and answers in text.
 
 Prints one "[PASS]"/"[FAIL]" line per check and exits 1 on any failure.
 """
@@ -85,11 +89,143 @@ def schema_checks():
               "unsupported schema keyword: 400 naming 'pattern', param response_format", str(e))
 
 
+WEATHER = {
+    "type": "function",
+    "function": {
+        "name": "get_current_weather",
+        "description": "Get the current weather in a given city",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "location": {"type": "string", "description": "The city, e.g. Paris"},
+                "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+            },
+            "required": ["location"],
+        },
+    },
+}
+TIME = {
+    "type": "function",
+    "function": {
+        "name": "get_time",
+        "description": "Get the current time in a time zone",
+        "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}, "required": ["tz"]},
+    },
+}
+ASK = [{"role": "user", "content": "What is the weather like in Paris today? Use the tool."}]
+
+
+def valid_call(call, tool):
+    """The call names the tool and its arguments validate against its schema."""
+    if call.type != "function" or call.function.name != tool["function"]["name"] or not call.id:
+        return False, f"{call!r}"
+    try:
+        jsonschema.validate(json.loads(call.function.arguments), tool["function"]["parameters"])
+    except Exception as e:  # noqa: BLE001
+        return False, f"{e!r}: {call.function.arguments!r}"
+    return True, ""
+
+
+def tool_checks():
+    # auto: the model decides; with this prompt the families call the tool.
+    r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER], tool_choice="auto",
+                                       max_tokens=200, temperature=0, seed=SEED)
+    msg = r.choices[0].message
+    calls = msg.tool_calls or []
+    check(len(calls) >= 1, "auto: a tool_calls entry", repr(msg))
+    if calls:
+        ok, why = valid_call(calls[0], WEATHER)
+        check(ok, "auto: the call validates against the tool's schema", why)
+        check(r.choices[0].finish_reason == "tool_calls", "auto: finish_reason tool_calls",
+              r.choices[0].finish_reason)
+
+    # The follow-up turn: the assistant's call and the tool's result render
+    # through the template, and the model answers in text.
+    if calls:
+        follow = ASK + [
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": calls[0].id, "type": "function",
+                             "function": {"name": calls[0].function.name,
+                                          "arguments": calls[0].function.arguments}}]},
+            {"role": "tool", "tool_call_id": calls[0].id, "content": json.dumps({"temperature": 21, "sky": "sunny"})},
+        ]
+        # tool_choice none: the model must answer from the result.
+        r2 = client.chat.completions.create(model="m", messages=follow, tools=[WEATHER], tool_choice="none",
+                                            max_tokens=80, temperature=0, seed=SEED)
+        m2 = r2.choices[0].message
+        check(bool(m2.content) and not m2.tool_calls and "21" in m2.content,
+              "follow-up (tool_choice none): a text answer naming the temperature", repr(m2))
+        # auto: Qwen3 answers in text; Llama-3.2-1B calls the tool again, as
+        # llama-server --jinja does on the same 283-token prompt (2026-11-16).
+        # Either way the reply must be well formed.
+        r3 = client.chat.completions.create(model="m", messages=follow, tools=[WEATHER], max_tokens=80,
+                                            temperature=0, seed=SEED)
+        m3 = r3.choices[0].message
+        if m3.tool_calls:
+            ok, why = valid_call(m3.tool_calls[0], WEATHER)
+            check(ok and r3.choices[0].finish_reason == "tool_calls",
+                  "follow-up (auto): another valid call", why)
+        else:
+            check(bool(m3.content) and "21" in m3.content,
+                  "follow-up (auto): a text answer naming the temperature", repr(m3))
+
+    # required: a call is forced, either tool; named: that tool.
+    r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER, TIME], tool_choice="required",
+                                       max_tokens=200, temperature=0.7, seed=SEED)
+    calls = r.choices[0].message.tool_calls or []
+    check(len(calls) >= 1 and calls[0].function.name in ("get_current_weather", "get_time"),
+          "required: a call is made", repr(r.choices[0].message))
+    r = client.chat.completions.create(
+        model="m", tools=[WEATHER, TIME], max_tokens=200, temperature=0.7, seed=SEED,
+        messages=[{"role": "user", "content": "Hello there!"}],
+        tool_choice={"type": "function", "function": {"name": "get_time"}})
+    calls = r.choices[0].message.tool_calls or []
+    ok, why = valid_call(calls[0], TIME) if calls else (False, repr(r.choices[0].message))
+    check(len(calls) == 1 and ok, "named get_time on an unrelated prompt: exactly that call, valid", why)
+
+    # Streamed: the call arrives as a delta the client's models accept.
+    deltas = []
+    finish = None
+    for chunk in client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER], max_tokens=200,
+                                                tool_choice="required", temperature=0, seed=SEED, stream=True):
+        if chunk.choices:
+            d = chunk.choices[0].delta
+            if d.tool_calls:
+                deltas.extend(d.tool_calls)
+            finish = chunk.choices[0].finish_reason or finish
+    check(len(deltas) >= 1 and deltas[0].function.name == "get_current_weather" and deltas[0].index == 0,
+          "streamed: a delta.tool_calls entry with index 0", repr(deltas))
+    if deltas:
+        try:
+            jsonschema.validate(json.loads(deltas[0].function.arguments), WEATHER["function"]["parameters"])
+            check(True, "streamed: arguments validate")
+        except Exception as e:  # noqa: BLE001
+            check(False, "streamed: arguments validate", f"{e!r}")
+    check(finish == "tool_calls", "streamed: finish_reason tool_calls", repr(finish))
+
+    # none: no tools offered, plain text.
+    r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER], tool_choice="none",
+                                       max_tokens=40, temperature=0, seed=SEED)
+    check(not r.choices[0].message.tool_calls and r.choices[0].message.content,
+          "tool_choice none: a text answer", repr(r.choices[0].message))
+
+    # A named tool that is not in tools: 400.
+    try:
+        client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER], max_tokens=8,
+                                       tool_choice={"type": "function", "function": {"name": "nope"}})
+        check(False, "named tool not in tools is refused", "got 200")
+    except openai.BadRequestError as e:
+        check("nope" in str(e), "named tool not in tools: 400 naming it", str(e))
+
+
 def main():
-    what = sys.argv[1:] or ["schema"]
+    what = sys.argv[1:] or ["schema", "tools"]
     if "schema" in what:
         print("=== response_format json_schema ===")
         schema_checks()
+    if "tools" in what:
+        print("=== tools ===")
+        tool_checks()
     print(f"\n=== {n_pass} passed, {n_fail} failed ===")
     sys.exit(1 if n_fail else 0)
 

@@ -38,6 +38,29 @@ static void report_encode_failure(const char *what, int seq_len) {
                     "Nothing was generated; shorten it or raise --ctx-size.\n", what, seq_len);
 }
 
+static char *neutralize_cb(const char *text, void *ud) {
+    return tokenizer_neutralize_control((const Tokenizer *)ud, text);
+}
+
+/* The conversation as OpenAI messages JSON (tool calls and results) with
+ * the request's tools, through the template's structured input; every
+ * string in them is neutralised like message text. */
+static char *render_structured(GenSession *g, const char *tmpl, const char *bos, const char *eos) {
+    ChatTemplateInput in;
+    memset(&in, 0, sizeof(in));
+    in.messages_json = g->gp->messages_json;
+    in.tools_json = g->gp->tools_json;
+    in.bos_token = bos;
+    in.eos_token = eos;
+    in.add_generation_prompt = 1;
+    in.sanitize = neutralize_cb;
+    in.sanitize_ud = g->tok;
+    char err[256];
+    char *out = in.messages_json ? chat_template_render(tmpl, &in, err, sizeof(err)) : NULL;
+    if (!out) fprintf(stderr, "[chat-template] %s\n", in.messages_json ? err : "no messages");
+    return out;
+}
+
 /* Renders and tokenizes the prompt into g->prompt_tokens / g->n_prompt.
  * Returns 0, or -1 when there is nothing to generate. */
 static int build_prompt(GenSession *g, const char *prompt) {
@@ -53,6 +76,14 @@ static int build_prompt(GenSession *g, const char *prompt) {
      * (Falcon3's ">>UNUSED_1<<"); raw prompts keep the declared EOG set. The
      * set belongs to this session, so concurrent sessions never share it. */
     g->chat_stops = tokenizer_chat_stops_new(tok, (chat_tmpl && !gp->raw_prompt) ? chat_tmpl : NULL);
+    /* With tools offered, the families' call markers are answer text: Llama
+     * 3.2's template never writes <|python_tag|>, yet its model opens a
+     * call with it (2026-11-16). */
+    static const char *const tool_markers[] = { "<|python_tag|>", "[TOOL_CALLS]", "<tool_call>" };
+    for (size_t k = 0; gp->tools_json && g->chat_stops && k < sizeof(tool_markers) / sizeof(tool_markers[0]); k++) {
+        int id = tokenizer_find_id(tok, tool_markers[k]);
+        if (id >= 0 && id < tok->vocab_size) g->chat_stops[id] = 0;
+    }
     g->json_fsm.chat_stops = g->chat_stops;
     if (chat_tmpl && !gp->raw_prompt) {
         /* ── GGUF path: apply the model's own Jinja2 chat template ─────────
@@ -97,6 +128,8 @@ static int build_prompt(GenSession *g, const char *prompt) {
         }
         int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
         char *formatted = n_safe < n_msg ? NULL
+                        : gp->messages_json || gp->tools_json
+                        ? render_structured(g, chat_tmpl, bos_str, eos_str)
                         : chat_template_apply(chat_tmpl,
                                               roles, contents, n_msg,
                                               bos_str, eos_str,

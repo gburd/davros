@@ -8,7 +8,7 @@
  * {chat_completion,completion}/protocol.py):
  *
  *   chat, whole      {"id","object":"chat.completion","created","model",
- *                     "choices":[{"index","message":{"role","content"},
+ *                     "choices":[{"index","message":{"role","content","tool_calls"?},
  *                                 "logprobs","finish_reason"}],"usage"}
  *   chat, chunk      {"object":"chat.completion.chunk", ...
  *                     "choices":[{"index","delta":{"content"},"logprobs","finish_reason"}]}
@@ -48,6 +48,10 @@ typedef struct {
     int                index;
     const char        *text;          /* message content / delta / completion text; NULL = none */
     const char        *finish_reason; /* NULL = null */
+    /* Chat: the message's (or delta's) tool_calls, a JSON array as text
+     * (tool_calls_json); NULL = none. A whole message with tool calls and
+     * no text has content null. */
+    const char        *tool_calls;
     const LogprobList *lp;            /* NULL = "logprobs": null */
     int                lp_from, lp_to; /* rows of lp in this body */
     /* Completions: text_offset of row lp_from; advanced past the rows

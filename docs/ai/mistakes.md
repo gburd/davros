@@ -5,6 +5,16 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-16.
 
+### 2026-11-16 — Llama 3.2's tool calls ended the turn before they started
+- wip/grammar: with tools, Llama-3.2-1B-Instruct opens a call with `<|python_tag|>`, a CONTROL
+  token its chat template never writes, so `tokenizer_chat_stops_new` counted it as an end of
+  turn: the reply came back empty with finish_reason stop (found by tests/e2e_tools.sh).
+- Fix: when tools are offered, gen_session takes `<|python_tag|>`, `[TOOL_CALLS]` and
+  `<tool_call>` out of the session's chat stops. The same model writes the name as
+  `"function": N` instead of `"name": N`; the Llama 3 parser accepts both.
+- Prevention: a token the model is asked to produce (by a prompt the template builds) must not be
+  an implicit stop; check new features against a real model of each family, not a fixture.
+
 ### 2026-11-16 — Qwen3 slots' KV budget priced at --kv-type, but their cache is F32
 - With `--kv-type i8 --parallel N`, the batch core's KV budget (`kv_strategy_budget_tokens`)
   priced each position at the i8 row size, but Qwen3's QK-norm cache (`qwen3moe_key_cache`)

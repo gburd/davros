@@ -377,6 +377,7 @@ set(API_SOURCES
     src/api/json_value.c
     src/api/json_schema.c
     src/api/grammar_ref.c
+    src/api/tool_calls.c
     src/api/request_params.c
     src/api/api_info.c
     src/api/watermark_endpoint.c

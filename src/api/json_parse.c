@@ -25,9 +25,10 @@
  *   .logit_bias .stop_token_ids .min_tokens
  *                   token ids are checked against the vocabulary by the server
  *   .n              choices; checked against --max-n by the server
- *   .tools .functions .tool_choice .stream_options
- *                   accepted at their default values; anything else is
- *                   recorded in .unsupported (the server answers 400)
+ *   .tools .functions .tool_choice .function_call .parallel_tool_calls
+ *                   tools kept as JSON text; the server checks them
+ *   .stream_options include_usage; any other key is recorded in
+ *                   .unsupported (the server answers 400)
  */
 
 #include "api/chat_request.h"
@@ -341,6 +342,8 @@ static TernaryError parse_content_parts(const char **p, ChatMessage *msg) {
     return TN_OK;
 }
 
+static int value_is_empty(const char *p);
+
 /* ── Message array parser ────────────────────────────────────────────────── */
 static TernaryError parse_messages(const char **p, ChatRequest *req) {
     if (!expect_char(p, '[')) return TN_ERR_JSON_PARSE;
@@ -373,6 +376,12 @@ static TernaryError parse_messages(const char **p, ChatRequest *req) {
             if (strcmp(key, "role") == 0) {
                 if (!parse_string(p, msg->role, sizeof(msg->role)))
                     return TN_ERR_JSON_PARSE;
+                if (strcmp(msg->role, "tool") == 0 || strcmp(msg->role, "function") == 0)
+                    req->has_tool_turns = 1;
+            } else if (strcmp(key, "tool_calls") == 0 || strcmp(key, "function_call") == 0) {
+                skip_ws(p);
+                if (strncmp(*p, "null", 4) != 0 && !value_is_empty(*p)) req->has_tool_turns = 1;
+                skip_value(p);
             } else if (strcmp(key, "content") == 0) {
                 skip_ws(p);
                 if (**p == '[') {
@@ -416,6 +425,7 @@ void chat_request_init(ChatRequest *req) {
     req->max_tokens  = 512;
     req->n           = 1;
     req->stream      = 0;
+    req->parallel_tool_calls = 1;
     strncpy(req->model, "local", sizeof(req->model) - 1);
 }
 
@@ -439,6 +449,10 @@ void chat_request_free(ChatRequest *req) {
     req->chat_template = NULL;
     free(req->json_schema);
     req->json_schema = NULL;
+    free(req->tools_json);
+    req->tools_json = NULL;
+    free(req->messages_json);
+    req->messages_json = NULL;
     free(req->bias_ids);
     free(req->bias_vals);
     free(req->stop_ids);
@@ -628,6 +642,48 @@ static char *value_text_heap(const char **p) {
     return t;
 }
 
+/* "tool_choice": "none" | "auto" | "required" | {"type": "function",
+ * "function": {"name": N}}; legacy "function_call": "none" | "auto" |
+ * {"name": N}. */
+static TernaryError parse_tool_choice(const char **p, ChatRequest *req, const char *key) {
+    int legacy = key[0] == 'f';
+    skip_ws(p);
+    if (**p == '"') {
+        char v[16];
+        if (!parse_string(p, v, sizeof(v))) return TN_ERR_JSON_PARSE;
+        if (strcmp(v, "none") == 0) req->tool_choice = TOOL_CHOICE_NONE;
+        else if (strcmp(v, "auto") == 0) req->tool_choice = TOOL_CHOICE_AUTO;
+        else if (strcmp(v, "required") == 0 && !legacy) req->tool_choice = TOOL_CHOICE_REQUIRED;
+        else invalid(req, key, legacy ? "function_call must be none, auto or {\"name\": ...}"
+                                      : "tool_choice must be none, auto, required or a named function");
+        return TN_OK;
+    }
+    const char *start = *p;
+    char *obj = value_text_heap(p);
+    if (!obj) return TN_ERR_OOM;
+    /* The name is the "name" member of the object (legacy) or of its
+     * "function" member. */
+    const char *q = obj;
+    const char *f = legacy ? obj : strstr(obj, "\"function\"");
+    int ok = 0;
+    if (*start == '{' && f) {
+        const char *n = strstr(f, "\"name\"");
+        if (n) {
+            q = n + 6;
+            if (expect_char(&q, ':')) {
+                skip_ws(&q);
+                ok = parse_string(&q, req->tool_choice_name, sizeof(req->tool_choice_name)) &&
+                     req->tool_choice_name[0];
+            }
+        }
+    }
+    free(obj);
+    if (ok) req->tool_choice = TOOL_CHOICE_NAMED;
+    else invalid(req, key, legacy ? "function_call must be none, auto or {\"name\": ...}"
+                                  : "tool_choice must be none, auto, required or {\"type\": \"function\", \"function\": {\"name\": ...}}");
+    return TN_OK;
+}
+
 /* response_format.json_schema: {"name", "schema", "strict", "description"};
  * keeps "schema" as text (an absent one means any JSON value). */
 static TernaryError parse_json_schema_field(const char **p, ChatRequest *req) {
@@ -709,8 +765,14 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
             if (!parse_string(&p, req->model, sizeof(req->model)))
                 return TN_ERR_JSON_PARSE;
         } else if (strcmp(key, "messages") == 0) {
+            const char *start = p;
             TernaryError err = parse_messages(&p, req);
             if (err != TN_OK) return err;
+            free(req->messages_json);
+            req->messages_json = (char *)malloc((size_t)(p - start) + 1);
+            if (!req->messages_json) return TN_ERR_OOM;
+            memcpy(req->messages_json, start, (size_t)(p - start));
+            req->messages_json[p - start] = '\0';
         } else if (strncmp(p, "null", 4) == 0) {
             p += 4; /* explicit null = "use the default" for any field */
         } else if (strcmp(key, "temperature") == 0) {
@@ -823,22 +885,25 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
         } else if (strcmp(key, "top_logprobs") == 0) {
             req->top_logprobs = parse_int(&p);
         } else if (strcmp(key, "tools") == 0 || strcmp(key, "functions") == 0) {
-            if (!value_is_empty(p))
-                unsupported(req, key[0] == 't' ? "tools" : "functions",
-                            "Tool and function calling are not supported yet");
-            skip_value(&p);
-        } else if (strcmp(key, "tool_choice") == 0 || strcmp(key, "function_call") == 0) {
-            int plain = 0;
-            if (*p == '"') {
-                char v[16];
-                if (!parse_string(&p, v, sizeof(v))) return TN_ERR_JSON_PARSE;
-                plain = strcmp(v, "none") == 0 || strcmp(v, "auto") == 0;
-            } else {
+            int legacy = key[0] == 'f';
+            if (*p != '[') {
+                invalid(req, key, legacy ? "functions must be an array" : "tools must be an array");
                 skip_value(&p);
+            } else if (value_is_empty(p)) {
+                skip_value(&p);
+            } else {
+                free(req->tools_json);
+                req->tools_json = value_text_heap(&p);
+                if (!req->tools_json) return TN_ERR_OOM;
+                req->tools_legacy = legacy;
             }
-            if (!plain)
-                unsupported(req, key[0] == 't' ? "tool_choice" : "function_call",
-                            "Tool and function calling are not supported yet");
+        } else if (strcmp(key, "tool_choice") == 0 || strcmp(key, "function_call") == 0) {
+            TernaryError err = parse_tool_choice(&p, req, key);
+            if (err != TN_OK) return err;
+        } else if (strcmp(key, "parallel_tool_calls") == 0) {
+            int b = parse_bool(&p);
+            if (b < 0) { invalid(req, "parallel_tool_calls", "parallel_tool_calls must be a boolean"); skip_value(&p); }
+            else req->parallel_tool_calls = (b == 1);
         } else if (strcmp(key, "logit_bias") == 0) {
             TernaryError err = parse_logit_bias(&p, req);
             if (err != TN_OK) return err;

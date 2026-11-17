@@ -46,6 +46,10 @@ enum {
     CHAT_SET_MIN_TOKENS    = 1u << 20
 };
 
+/* "tool_choice" / "function_call". */
+enum { TOOL_CHOICE_DEFAULT = 0, TOOL_CHOICE_NONE, TOOL_CHOICE_AUTO, TOOL_CHOICE_REQUIRED,
+       TOOL_CHOICE_NAMED };
+
 /* ── Single chat message ─────────────────────────────────────────────────── */
 typedef struct {
     char role[CHAT_MAX_ROLE_LEN];       /* "system" | "user" | "assistant" */
@@ -135,6 +139,18 @@ typedef struct {
      * "schema", "strict"}}: the schema as sent (heap JSON text), or NULL.
      * The server compiles it to a grammar before admission. */
     char         *json_schema;
+    /* "tools" (or the legacy "functions", tools_legacy 1): the array as
+     * sent (heap JSON text), NULL when absent or empty. */
+    char         *tools_json;
+    int           tools_legacy;
+    int           tool_choice;          /* TOOL_CHOICE_* */
+    char          tool_choice_name[65]; /* TOOL_CHOICE_NAMED */
+    bool          parallel_tool_calls;  /* default true */
+    /* "messages" as sent (heap JSON text), for templates that render tool
+     * calls and tool results; has_tool_turns when one message carries
+     * tool_calls or has role "tool". */
+    char         *messages_json;
+    bool          has_tool_turns;
     int           n;                /* "n": choices (default 1; the server caps it at --max-n) */
 } ChatRequest;
 

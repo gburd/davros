@@ -169,10 +169,13 @@ static void choice_json(JsonBuf *jb, const RespDesc *d, const RespChoice *c) {
     } else if (d->chunk) {
         jb_raw(jb, ",\"delta\":{");
         if (c->text) { jb_key(jb, "content"); jb_str(jb, c->text); }
+        if (c->tool_calls) { jb_raw(jb, c->text ? "," : ""); jb_key(jb, "tool_calls"); jb_raw(jb, c->tool_calls); }
         jb_raw(jb, "}");
     } else {
         jb_raw(jb, ",\"message\":{\"role\":\"assistant\",\"content\":");
-        jb_str(jb, c->text ? c->text : "");
+        if (c->tool_calls && (!c->text || !c->text[0])) jb_raw(jb, "null");
+        else jb_str(jb, c->text ? c->text : "");
+        if (c->tool_calls) { jb_raw(jb, ","); jb_key(jb, "tool_calls"); jb_raw(jb, c->tool_calls); }
         jb_raw(jb, "}");
     }
     jb_raw(jb, ",\"logprobs\":");

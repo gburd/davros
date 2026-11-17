@@ -1,0 +1,248 @@
+/*
+ * test_tool_calls.c — tool-call formats (api/tool_calls.h): the reply
+ * splitter for each family (whole, streamed byte by byte, malformed), tool
+ * normalisation, history arguments, and the tool_choice grammars against
+ * the text each family writes.
+ */
+#include "api/tool_calls.h"
+#include "api/grammar_ref.h"
+#include "api/json_value.h"
+#include "sampling/gbnf.h"
+#include "test_harness.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { const char *name, *args; } Want;
+
+/* Feeds text whole (step 0) or `step` bytes at a time; returns the
+ * content seen and checks the calls. */
+static void check_split(ToolFormat f, const char *text, size_t step, const char *want_content,
+                        const Want *want, int n_want, const char *label) {
+    ToolStream ts;
+    tool_stream_init(&ts, f, 7);
+    size_t n = strlen(text);
+    char content[4096] = "";
+    size_t clen = 0;
+    for (size_t i = 0; i < n;) {
+        size_t k = step ? (n - i < step ? n - i : step) : n;
+        tool_stream_feed(&ts, text + i, k);
+        i += k;
+        char *c = tool_stream_take_content(&ts);
+        if (c) { size_t l = strlen(c); memcpy(content + clen, c, l + 1); clen += l; free(c); }
+    }
+    tool_stream_finish(&ts);
+    char *c = tool_stream_take_content(&ts);
+    if (c) { size_t l = strlen(c); memcpy(content + clen, c, l + 1); clen += l; free(c); }
+    int ok = strcmp(content, want_content) == 0 && ts.n_calls == n_want;
+    for (int i = 0; ok && i < n_want; i++)
+        ok = strcmp(ts.calls[i].name, want[i].name) == 0 && strcmp(ts.calls[i].arguments, want[i].args) == 0 &&
+             strlen(ts.calls[i].id) == 9;
+    TEST_ASSERT(ok, label);
+    if (!ok) {
+        printf("    [%s step %zu] content '%s' (want '%s'), %d calls (want %d)\n", label, step, content,
+               want_content, ts.n_calls, n_want);
+        for (int i = 0; i < ts.n_calls; i++) printf("      %s %s\n", ts.calls[i].name, ts.calls[i].arguments);
+    }
+    tool_stream_free(&ts);
+}
+
+static void check_all_steps(ToolFormat f, const char *text, const char *want_content, const Want *want,
+                            int n_want, const char *label) {
+    static const size_t steps[] = { 0, 1, 2, 3, 7 };
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++)
+        check_split(f, text, steps[i], want_content, want, n_want, label);
+}
+
+static const Want W1[] = { { "get_weather", "{\"location\":\"Paris\",\"unit\":\"celsius\"}" } };
+static const Want W2[] = { { "get_weather", "{\"location\":\"Paris\"}" }, { "get_time", "{\"tz\":\"CET\"}" } };
+
+static void test_hermes(void) {
+    check_all_steps(TOOL_FMT_HERMES,
+                    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\", \"unit\": \"celsius\"}}\n</tool_call>",
+                    "", W1, 1, "hermes: one call");
+    check_all_steps(TOOL_FMT_HERMES,
+                    "Let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}\n</tool_call>\n"
+                    "<tool_call>\n{\"name\": \"get_time\", \"arguments\": \"{\\\"tz\\\": \\\"CET\\\"}\"}\n</tool_call>",
+                    "Let me check.\n\n", W2, 2, "hermes: content, two calls, string arguments");
+    check_all_steps(TOOL_FMT_HERMES, "The answer is 4 < 5 and <tool is a word.",
+                    "The answer is 4 < 5 and <tool is a word.", NULL, 0, "hermes: plain text with '<'");
+    check_all_steps(TOOL_FMT_HERMES, "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {broken}}\n</tool_call>",
+                    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {broken}}\n</tool_call>", NULL, 0,
+                    "hermes: malformed call comes back as content");
+    check_all_steps(TOOL_FMT_HERMES, "<tool_call>\n{\"name\": \"get_weather\", \"argu",
+                    "<tool_call>\n{\"name\": \"get_weather\", \"argu", NULL, 0, "hermes: cut-off call is content");
+}
+
+static void test_llama3(void) {
+    check_all_steps(TOOL_FMT_LLAMA3,
+                    "{\"name\": \"get_weather\", \"parameters\": {\"location\": \"Paris\", \"unit\": \"celsius\"}}",
+                    "", W1, 1, "llama3: JSON call");
+    check_all_steps(TOOL_FMT_LLAMA3,
+                    "{\"type\": \"function\", \"name\": \"get_weather\", \"parameters\": {\"location\": \"Paris\", \"unit\": \"celsius\"}}",
+                    "", W1, 1, "llama3: JSON call with type");
+    check_all_steps(TOOL_FMT_LLAMA3,
+                    "<|python_tag|>{\"name\": \"get_weather\", \"parameters\": {\"location\": \"Paris\", \"unit\": \"celsius\"}}",
+                    "", W1, 1, "llama3: python_tag + JSON");
+    static const Want WB[] = { { "brave_search", "{\"query\":\"weather in Paris\",\"n\":3}" } };
+    check_all_steps(TOOL_FMT_LLAMA3, "<|python_tag|>brave_search.call(query=\"weather in Paris\", n=3)", "", WB, 1,
+                    "llama3: built-in tool call");
+    check_all_steps(TOOL_FMT_LLAMA3,
+                    "<|python_tag|>{\"type\": \"function\", \"function\": \"get_weather\", \"parameters\": "
+                    "{\"location\": \"Paris\", \"unit\": \"celsius\"}}",
+                    "", W1, 1, "llama3: the name as \"function\" (Llama 3.2 1B)");
+    check_all_steps(TOOL_FMT_LLAMA3, "It is sunny in Paris.", "It is sunny in Paris.", NULL, 0, "llama3: plain answer");
+    check_all_steps(TOOL_FMT_LLAMA3, "{\"weather\": \"sunny\"}", "{\"weather\": \"sunny\"}", NULL, 0,
+                    "llama3: JSON that is not a call is content");
+    check_all_steps(TOOL_FMT_LLAMA3, "{\"name\": \"get_weather\", \"parameters\": {", "{\"name\": \"get_weather\", \"parameters\": {",
+                    NULL, 0, "llama3: malformed");
+}
+
+static void test_mistral(void) {
+    check_all_steps(TOOL_FMT_MISTRAL,
+                    "[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}, \"id\": \"abcdef123\"}, "
+                    "{\"name\": \"get_time\", \"arguments\": {\"tz\": \"CET\"}, \"id\": \"abcdef124\"}]",
+                    "", W2, 2, "mistral: array of calls");
+    check_all_steps(TOOL_FMT_MISTRAL, "Sure. [TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\", \"unit\": \"celsius\"}}]",
+                    "Sure. ", W1, 1, "mistral: content before");
+    check_all_steps(TOOL_FMT_MISTRAL, "[TOOL_CALLS][{\"nam", "[TOOL_CALLS][{\"nam", NULL, 0, "mistral: cut off");
+    check_all_steps(TOOL_FMT_MISTRAL_ARGS,
+                    "[TOOL_CALLS]get_weather[ARGS]{\"location\": \"Paris\"}[TOOL_CALLS]get_time[CALL_ID]123456789[ARGS]{\"tz\": \"CET\"}",
+                    "", W2, 2, "mistral [ARGS]: two calls, one with an id");
+    ToolStream ts;
+    tool_stream_init(&ts, TOOL_FMT_MISTRAL_ARGS, 1);
+    const char *t = "[TOOL_CALLS]get_time[CALL_ID]123456789[ARGS]{\"tz\": \"CET\"}";
+    tool_stream_feed(&ts, t, strlen(t));
+    tool_stream_finish(&ts);
+    TEST_ASSERT(ts.n_calls == 1 && strcmp(ts.calls[0].id, "123456789") == 0, "mistral [CALL_ID] kept as the id");
+    tool_stream_free(&ts);
+}
+
+static void test_ids_and_json(void) {
+    ToolStream ts;
+    tool_stream_init(&ts, TOOL_FMT_HERMES, 99);
+    const char *t = "<tool_call>{\"name\":\"a\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"b\",\"arguments\":{}}</tool_call>";
+    tool_stream_feed(&ts, t, strlen(t));
+    tool_stream_finish(&ts);
+    TEST_ASSERT(ts.n_calls == 2 && strcmp(ts.calls[0].id, ts.calls[1].id) != 0, "distinct ids");
+    char *j = tool_calls_json(ts.calls, 1, 2, 1);
+    JsonValue *v = j ? json_value_parse(j, strlen(j), NULL, NULL, 0) : NULL;
+    TEST_ASSERT(v && v->type == JV_ARR && v->n == 1 && json_value_get(&v->v[0], "index") &&
+                strcmp(json_value_get(&v->v[0], "index")->s, "1") == 0 &&
+                json_value_is_str(json_value_get(json_value_get(&v->v[0], "function"), "arguments"), "{}"),
+                "delta JSON: index, arguments as a string");
+    json_value_free(v);
+    free(j);
+    tool_stream_free(&ts);
+}
+
+static const char *TOOLS =
+    "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Weather\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{\"location\":{\"type\":\"string\"},"
+    "\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"location\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{\"type\":\"object\","
+    "\"properties\":{\"tz\":{\"type\":\"string\"}},\"required\":[\"tz\"]}}}]";
+
+static void test_normalize(void) {
+    char err[256];
+    char *n = tools_normalize(TOOLS, 0, err, sizeof(err));
+    TEST_ASSERT(n && tools_have(n, "get_time") && !tools_have(n, "nope"), "tools normalise");
+    free(n);
+    n = tools_normalize("[{\"name\":\"f\",\"parameters\":{}}]", 1, err, sizeof(err));
+    TEST_ASSERT(n && strstr(n, "\"type\":\"function\",\"function\":{\"name\":\"f\""), "legacy functions wrapped");
+    free(n);
+    static const char *bad[] = {
+        "{}", "[{\"type\":\"function\"}]", "[{\"type\":\"code\",\"function\":{\"name\":\"f\"}}]",
+        "[{\"type\":\"function\",\"function\":{\"name\":\"bad name\"}}]",
+        "[{\"type\":\"function\",\"function\":{\"name\":\"f\"}},{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]",
+        "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":3}}]", "[",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        n = tools_normalize(bad[i], 0, err, sizeof(err));
+        TEST_ASSERT(n == NULL && err[0], bad[i]);
+        free(n);
+    }
+    char *m = tool_messages_json("[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null,"
+                                 "\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_time\","
+                                 "\"arguments\":\"{\\\"tz\\\": \\\"CET\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\","
+                                 "\"content\":\"12:00\"}]", "Be brief.", err, sizeof(err));
+    TEST_ASSERT(m && strstr(m, "\"arguments\":{\"tz\":\"CET\"}") && strncmp(m, "[{\"role\":\"system\"", 17) == 0,
+                "history: arguments become JSON, system prompt first");
+    free(m);
+}
+
+/* The grammar for tool_choice must accept what each family writes, and
+ * refuse other tools or free text. */
+static int grammar_matches(const char *gbnf, const char *s) {
+    char err[256];
+    char *t = strdup(gbnf);
+    GrammarRef *r = grammar_ref_from_gbnf(t, err, sizeof(err));
+    if (!r) { printf("    grammar error: %s\n%s\n", err, gbnf); return -1; }
+    GbnfState *st = gbnf_state_new(r->grammar, NULL, 0);
+    int ok = st && gbnf_state_accept(st, s, strlen(s)) == 0 && gbnf_state_can_end(st);
+    gbnf_state_free(st);
+    grammar_ref_release(r);
+    return ok;
+}
+
+static void test_grammars(void) {
+    char err[256];
+    static const struct { ToolFormat f; const char *good, *other; } cases[] = {
+        { TOOL_FMT_HERMES, "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}\n</tool_call>",
+          "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"tz\": \"CET\"}}\n</tool_call>" },
+        { TOOL_FMT_LLAMA3, "{\"name\": \"get_weather\", \"parameters\": {\"location\": \"Paris\", \"unit\": \"celsius\"}}",
+          "{\"name\": \"get_time\", \"parameters\": {\"tz\": \"CET\"}}" },
+        { TOOL_FMT_MISTRAL, "[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}]",
+          "[TOOL_CALLS][{\"name\": \"get_time\", \"arguments\": {\"tz\": \"CET\"}}]" },
+        { TOOL_FMT_MISTRAL_ARGS, "[TOOL_CALLS]get_weather[ARGS]{\"location\": \"Paris\"}",
+          "[TOOL_CALLS]get_time[ARGS]{\"tz\": \"CET\"}" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char *any = tool_grammar(cases[i].f, TOOLS, NULL, 0, 0, err, sizeof(err));
+        char *named = tool_grammar(cases[i].f, TOOLS, "get_weather", 0, 0, err, sizeof(err));
+        TEST_ASSERT(any && named, tool_format_name(cases[i].f));
+        if (!any || !named) { printf("    %s\n", err); free(any); free(named); continue; }
+        TEST_ASSERT(grammar_matches(any, cases[i].good) == 1 && grammar_matches(any, cases[i].other) == 1,
+                    "required: either tool");
+        TEST_ASSERT(grammar_matches(named, cases[i].good) == 1 && grammar_matches(named, cases[i].other) == 0,
+                    "named: only that tool");
+        TEST_ASSERT(grammar_matches(any, "It is sunny.") == 0, "required: no free text");
+        free(any);
+        free(named);
+    }
+    char *par = tool_grammar(TOOL_FMT_HERMES, TOOLS, NULL, 1, 1, err, sizeof(err));
+    TEST_ASSERT(par && grammar_matches(par, "<think>\nweather and time</think>\n\n"
+                                       "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}\n</tool_call>\n"
+                                       "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"tz\": \"CET\"}}\n</tool_call>") == 1,
+                "hermes: reasoning block and parallel calls");
+    free(par);
+    char *bad = tool_grammar(TOOL_FMT_HERMES, TOOLS, "missing", 0, 0, err, sizeof(err));
+    TEST_ASSERT(bad == NULL && strstr(err, "missing"), "named tool not in tools");
+    free(bad);
+    const char *pat = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\","
+                      "\"properties\":{\"a\":{\"type\":\"string\",\"pattern\":\"x\"}}}}}]";
+    bad = tool_grammar(TOOL_FMT_HERMES, pat, NULL, 0, 0, err, sizeof(err));
+    TEST_ASSERT(bad == NULL && strstr(err, "pattern"), "unsupported keyword in parameters is named");
+    free(bad);
+}
+
+static void test_detect(void) {
+    TEST_ASSERT(tool_format_detect("...<tool_call>\\n...", NULL) == TOOL_FMT_HERMES, "detect hermes");
+    TEST_ASSERT(tool_format_detect("<|start_header_id|>{{ '\"parameters\": ' }}", NULL) == TOOL_FMT_LLAMA3,
+                "detect llama3");
+    TEST_ASSERT(tool_format_detect("[AVAILABLE_TOOLS][TOOL_CALLS][", NULL) == TOOL_FMT_MISTRAL, "detect mistral");
+    TEST_ASSERT(tool_format_detect("[TOOL_CALLS]{{ name }}[ARGS]", NULL) == TOOL_FMT_MISTRAL_ARGS,
+                "detect mistral args");
+}
+
+int main(void) {
+    printf("=== tool calls ===\n");
+    RUN_TEST(test_hermes);
+    RUN_TEST(test_llama3);
+    RUN_TEST(test_mistral);
+    RUN_TEST(test_ids_and_json);
+    RUN_TEST(test_normalize);
+    RUN_TEST(test_grammars);
+    RUN_TEST(test_detect);
+    TEST_SUMMARY();
+}

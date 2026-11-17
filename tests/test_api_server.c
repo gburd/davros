@@ -416,10 +416,6 @@ static void test_compile_tiny_buffer(void) {
  * unknown keys are accepted. */
 static void test_json_parse_unsupported_fields(void) {
     static const struct { const char *extra; const char *field; } cases[] = {
-        { "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]", "tools" },
-        { "\"functions\":[{\"name\":\"f\"}]", "functions" },
-        { "\"tool_choice\":\"required\"", "tool_choice" },
-        { "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}", "tool_choice" },
         { "\"response_format\":{\"type\":\"yaml\"}", "response_format" },
         { "\"stream_options\":{\"include_usage\":true,\"continuous_usage_stats\":true}", "stream_options" },
     };
@@ -430,6 +426,10 @@ static void test_json_parse_unsupported_fields(void) {
         "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{}}}",
         "\"stream_options\":{\"include_usage\":true}", "\"some_future_key\":{\"a\":[1,2]}",
         "\"n\":null", "\"tools\":null",
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]",
+        "\"functions\":[{\"name\":\"f\"}]", "\"tool_choice\":\"required\"",
+        "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}",
+        "\"function_call\":{\"name\":\"f\"}", "\"parallel_tool_calls\":false",
     };
     char json[512];
     int bad = 0;

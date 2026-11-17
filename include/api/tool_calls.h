@@ -1,0 +1,109 @@
+#ifndef TN_TOOL_CALLS_H
+#define TN_TOOL_CALLS_H
+
+/*
+ * api/tool_calls — OpenAI tools for the model families davros runs
+ * (2026-11-16, ROADMAP 3.4). Formats, as llama.cpp's common/chat.cpp and
+ * the families' own templates write them:
+ *
+ *   TOOL_FMT_HERMES        Qwen2.5 / Qwen3 (and any template using
+ *                          <tool_call>): <tool_call>\n{"name": N,
+ *                          "arguments": {...}}\n</tool_call>, one per call
+ *   TOOL_FMT_LLAMA3        Llama 3.1+: the whole reply is {"name": N,
+ *                          "parameters": {...}} (optionally "type":
+ *                          "function"), or <|python_tag|> then that JSON or
+ *                          a built-in call name.call(key="value", ...)
+ *   TOOL_FMT_MISTRAL       Mistral / Mixtral: [TOOL_CALLS][{"name": N,
+ *                          "arguments": {...}, "id": "abcdefghi"}, ...]
+ *   TOOL_FMT_MISTRAL_ARGS  newer Mistral templates: [TOOL_CALLS]N[ARGS]{...}
+ *                          (and [CALL_ID]id before [ARGS]), repeated
+ *
+ * A template that names none of these markers gets TOOL_FMT_HERMES when its
+ * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
+ * [TOOL_CALLS], and else TOOL_FMT_HERMES as a generic form.
+ *
+ * Request side: tools are checked and normalised to OpenAI's array form,
+ * assistant tool_calls in the history get their arguments as JSON objects
+ * (the templates write them with tojson), and tool_choice "required" or a
+ * named function becomes a grammar. Response side: ToolStream splits the
+ * generated text into content and tool calls as it arrives.
+ */
+
+#include "tokenizer/tokenizer.h"
+#include <stddef.h>
+
+#define TOOL_MAX_TOOLS    128
+#define TOOL_MAX_NAME     64
+#define TOOL_MAX_CALLS    64      /* calls kept per reply */
+#define TOOL_MAX_PENDING  (1u << 20)   /* bytes of a call held while it is incomplete */
+
+typedef enum {
+    TOOL_FMT_HERMES = 1,
+    TOOL_FMT_LLAMA3,
+    TOOL_FMT_MISTRAL,
+    TOOL_FMT_MISTRAL_ARGS
+} ToolFormat;
+
+ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
+const char *tool_format_name(ToolFormat f);
+
+/* Checks a request's "tools" (legacy: "functions", a list of function
+ * objects) and returns them as compact JSON in OpenAI's form
+ * [{"type": "function", "function": {"name", "description"?, "parameters"?}}].
+ * Names are 1..64 of [a-zA-Z0-9_-], distinct, at most TOOL_MAX_TOOLS tools.
+ * NULL with the reason in err. */
+char *tools_normalize(const char *tools_json, int legacy, char *err, size_t err_size);
+
+/* 1 when the normalised tools have a function called name. */
+int tools_have(const char *tools_json, const char *name);
+
+/* The request's messages for chat_template_render: every assistant
+ * tool_calls[].function.arguments that is a JSON text becomes that value,
+ * and system_prompt (if any) goes first unless a system message does.
+ * NULL with the reason in err. */
+char *tool_messages_json(const char *messages_json, const char *system_prompt, char *err, size_t err_size);
+
+/* GBNF for tool_choice "required" (only = NULL: any tool) or a named tool
+ * (only = its name): one call, or one or more with `parallel` where the
+ * format has them. With `think` (the template writes <think>), a reasoning
+ * block <think>...</think> may come first. NULL with the reason in err. */
+char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int parallel, int think,
+                   char *err, size_t err_size);
+
+typedef struct {
+    char *id;
+    char *name;
+    char *arguments;   /* compact JSON text */
+} ToolCall;
+
+/* Splits generated text into content and tool calls, fed piece by piece:
+ * content comes out as soon as it cannot be the start of a call, a call
+ * once it is complete. Text that looked like a call and was not (malformed
+ * JSON) comes back as content. */
+typedef struct {
+    ToolFormat fmt;
+    char      *buf;            /* held text */
+    size_t     len, cap;
+    int        mode;           /* where in the reply (tool_calls.c) */
+    char      *content;        /* content ready to send */
+    size_t     clen, ccap;
+    ToolCall   calls[TOOL_MAX_CALLS];
+    int        n_calls;
+    unsigned long long seed;   /* call ids */
+    int        oom;
+} ToolStream;
+
+void tool_stream_init(ToolStream *ts, ToolFormat f, unsigned long long id_seed);
+void tool_stream_feed(ToolStream *ts, const char *text, size_t n);
+/* The end of the reply: whatever is held becomes calls or content. */
+void tool_stream_finish(ToolStream *ts);
+/* Takes the content ready to send (heap, NULL when none); clears it. */
+char *tool_stream_take_content(ToolStream *ts);
+void tool_stream_free(ToolStream *ts);
+
+/* calls[from..to) as a JSON array: {"index"?, "id", "type": "function",
+ * "function": {"name", "arguments"}}; index (from 0) only with
+ * with_index (streamed deltas). Heap, NULL out of memory. */
+char *tool_calls_json(const ToolCall *calls, int from, int to, int with_index);
+
+#endif /* TN_TOOL_CALLS_H */
