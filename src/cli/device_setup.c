@@ -350,48 +350,78 @@ static void plan_pipeline(ApiContext *ctx, const Config *cfg, int rows) {
     if (!min) ctx->placement = "single";
 }
 
-/* auto, a model that does not fit with a full context per request: the
- * GPU layer count. Places a probe part on each device (rows rows, one
- * slot) for two layer ranges ending at the last layer, so each range
- * includes the classifier the real split's GPU part runs, fits a cost
- * line per device, and picks the split with the smallest pipeline step
- * within g_max; when the whole model fits with a shorter context, it is
- * kept unless the split is faster (placement_pick_layers). A probe part
- * that cannot be made: g_max, or the whole model when it fits. */
-static int plan_split(const PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
-                      const TransformerWeights *w, int rows) {
+/* auto's split probe: a probe part on each device (one slot, `rows` rows
+ * a step) for two layer ranges ending at the last layer (a and b layers),
+ * so each range includes the classifier the real split's GPU part runs;
+ * each pair timed at 1, 4 and 16 rows below `target` and at target itself
+ * (target <= rows), and fitted to a cost line per device
+ * (placement_cost_fit). Returns the probes made, 0 when a part or a step
+ * failed (the reason in err). */
+static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
+                       const TransformerWeights *w, int rows, int target, int a, int b,
+                       PlacementProbe *pr, char *err, size_t err_cap) {
     const DvBackendOps *ops = pp->ops;
-    DvDevice *gd = pp->gd, *cd = pp->cd;
+    int n = cfg->n_layers, len[2] = { a, b }, np = 0, sizes[3];
+    double tg[2][3] = { { 0 } }, tc[2][3] = { { 0 } };
+    for (int k = 1; k < target && np < 2; k *= 4) sizes[np++] = k;
+    sizes[np++] = target;
+    for (int i = 0; i < 2; i++) {
+        DvPartSpec gs = { n - len[i], n, 1, 64, rows }, cs = { 0, len[i], 1, 64, rows };
+        DvPart *gp = ops->part_create(pp->gd, cfg, w, &gs, err, err_cap);
+        DvPart *cp = cpu->part_create(pp->cd, cfg, w, &cs, err, err_cap);
+        /* Largest first: an idle GPU clocks up on it (probe_parts). */
+        for (int k = np - 1; k >= 0; k--) {
+            if (gp) tg[i][k] = probe_best(ops, gp, 1, sizes[k], cfg, 0);
+            if (cp) tc[i][k] = probe_best(cpu, cp, 1, sizes[k], cfg, 1);
+        }
+        if (gp) ops->part_free(gp);
+        if (cp) cpu->part_free(cp);
+    }
+    for (int k = 0; k < np; k++) {
+        if (!tg[0][k] || !tg[1][k] || !tc[0][k] || !tc[1][k]) return 0;
+        pr[k].rows = sizes[k];
+        pr[k].cpu = placement_cost_fit(a, tc[0][k], b, tc[1][k]);
+        pr[k].gpu = placement_cost_fit(a, tg[0][k], b, tg[1][k]);
+    }
+    return np;
+}
+
+/* auto, a model that does not fit with a full context per request: the
+ * GPU layer count. Probes the split at up to three row counts up to the
+ * most requests the server runs at once (--parallel, capped at the rows
+ * a step takes; probe_split) and picks, for that many, the split with the smallest pipeline
+ * step within g_max; when the whole model fits with a shorter context,
+ * it is kept unless the split is faster (placement_pick_layers_at). The
+ * choice at each probed request count is logged. A probe that fails:
+ * g_max, or the whole model when it fits. */
+static int plan_split(const PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
+                      const TransformerWeights *w, int rows, int slots) {
     int g_max = pp->gl;
     int n = cfg->n_layers, a = g_max / 4 > 0 ? g_max / 4 : 1, b = g_max / 2 > a ? g_max / 2 : a + 1;
     int fallback = pp->whole_fits ? n : g_max;
     if (b > g_max) return fallback;
-    double tg[2] = { 0, 0 }, tc[2] = { 0, 0 };
-    int len[2] = { a, b };
     char err[256] = "";
-    for (int i = 0; i < 2; i++) {
-        DvPartSpec gs = { n - len[i], n, 1, 64, rows }, cs = { 0, len[i], 1, 64, rows };
-        DvPart *gp = ops->part_create(gd, cfg, w, &gs, err, sizeof(err));
-        if (gp) { tg[i] = probe_best(ops, gp, 1, rows, cfg, 0); ops->part_free(gp); }
-        DvPart *cp = cpu->part_create(cd, cfg, w, &cs, err, sizeof(err));
-        if (cp) { tc[i] = probe_best(cpu, cp, 1, rows, cfg, 1); cpu->part_free(cp); }
-    }
-    if (!tg[0] || !tg[1] || !tc[0] || !tc[1]) {
+    PlacementProbe pr[3];
+    int target = slots < rows ? slots : rows, g = n;
+    int np = probe_split(pp, cpu, cfg, w, rows, target, a, b, pr, err, sizeof(err));
+    if (np == 0) {
         fprintf(stderr, "Warning: [placement] auto: could not probe the layer split (%s); %d layers on "
                 "the GPU\n", err[0] ? err : "a probe step failed", fallback);
         return fallback;
     }
-    PlacementLayers pl = { n, g_max, pp->whole_fits, placement_cost_fit(a, tc[0], b, tc[1]),
-                           placement_cost_fit(a, tg[0], b, tg[1]) };
+    PlacementLayers pl = { n, g_max, pp->whole_fits, { 0, 0 }, { 0, 0 } };
     double step[2] = { 0, 0 };
-    int g = placement_pick_layers(&pl, PLACEMENT_SPLIT_MARGIN, step);
-    printf("[placement] auto: %d rows per step: CPU %.2f ms a layer + %.2f ms, GPU %.2f ms a layer + %.2f ms; "
-           "the GPU holds at most %d of %d layers with the full context\n", rows, pl.cpu.per_layer * 1e3,
-           pl.cpu.fixed * 1e3, pl.gpu.per_layer * 1e3, pl.gpu.fixed * 1e3, g_max, n);
-    if (pp->whole_fits)
-        printf("[placement] auto: the best split takes %.1f ms a step one part after the other, the whole "
-               "model on the GPU %.1f ms: %s\n", step[0] * 1e3, step[1] * 1e3,
-               g < n ? "split" : "the whole model on the GPU, with a shorter context");
+    for (int k = 0; k < np; k++) {
+        int gk = placement_pick_layers_at(&pl, pr, np, pr[k].rows, PLACEMENT_SPLIT_MARGIN, step);
+        printf("[placement] auto: %2d row%s a step: CPU %.2f ms a layer + %.2f ms, GPU %.2f ms a layer + "
+               "%.2f ms: %d layers on the GPU (%.1f ms a step%s)\n", pr[k].rows, pr[k].rows == 1 ? "" : "s",
+               pl.cpu.per_layer * 1e3, pl.cpu.fixed * 1e3, pl.gpu.per_layer * 1e3, pl.gpu.fixed * 1e3,
+               gk, (gk < n ? step[0] : step[1]) * 1e3, gk == n ? ", the whole model" : " one part after the other");
+    }
+    g = placement_pick_layers_at(&pl, pr, np, target, PLACEMENT_SPLIT_MARGIN, step);
+    printf("[placement] auto: the GPU holds at most %d of %d layers with the full context; for %d "
+           "request%s at once: %s\n", g_max, n, target, target == 1 ? "" : "s",
+           g < n ? "split" : "the whole model on the GPU, with a shorter context");
     if (g < n) printf("[placement] auto: %d layers on the GPU\n", g);
     return g;
 }
@@ -610,7 +640,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     }
     int is_auto = !o->placement || strcmp(o->placement, "auto") == 0;
     if (pp.gl < n_layers && is_auto && o->gpu_layers == GPU_LAYERS_UNSET)
-        pp.gl = plan_split(&pp, cpu, cfg, w, o->rows < 16 ? o->rows : 16);
+        pp.gl = plan_split(&pp, cpu, cfg, w, o->rows < 16 ? o->rows : 16, o->slots);
     if (pp.gl == n_layers && pp.cd && !pp.data) {
         /* auto kept the model whole: the CPU is not needed. */
         cpu->close(pp.cd);

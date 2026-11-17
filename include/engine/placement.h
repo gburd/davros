@@ -64,6 +64,30 @@ typedef struct {
 #define PLACEMENT_SPLIT_MARGIN 0.10
 int placement_pick_layers(const PlacementLayers *pl, double margin, double step[2]);
 
+/* Both devices' cost lines measured at one row count per step (auto's
+ * probe, 2026-11-17: at 1, 4 and 16 rows, so the split fits the load). */
+typedef struct {
+    int rows;
+    PlacementCost cpu, gpu;
+} PlacementProbe;
+
+/* The cost lines at `rows` rows a step, from n probes in increasing rows:
+ * linear in rows between the two probes around it, along the nearest two
+ * beyond either end (one probe: its lines). Per-layer and fixed seconds
+ * are clamped at 0. */
+void placement_costs_at(const PlacementProbe *pr, int n, int rows, PlacementCost *cpu,
+                        PlacementCost *gpu);
+
+/* auto's GPU layer count for `rows` decode rows a step (one per active
+ * request): pl->cpu and pl->gpu become the lines at that row count
+ * (placement_costs_at), then placement_pick_layers decides. pl->g_max
+ * and pl->whole_fits are the VRAM bound for that many requests. A GPU
+ * that is faster per layer at 1 row (bandwidth) can be the slower one at
+ * 16 (compute): one request then keeps the whole model on it, sixteen
+ * split it. */
+int placement_pick_layers_at(PlacementLayers *pl, const PlacementProbe *pr, int n, int rows,
+                             double margin, double step[2]);
+
 /* 1 when serving on both devices at once (tokens per second both_tps, the
  * two together) beats the GPU alone (gpu_tps) by more than margin, else 0.
  * auto uses PLACEMENT_DATA_MARGIN: data mode costs a second copy of the

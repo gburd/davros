@@ -46,6 +46,31 @@ int placement_pick_layers(const PlacementLayers *pl, double margin, double step[
     return step[0] > 0 && step[0] * (1.0 + margin) < step[1] ? g : n;
 }
 
+/* Linear in rows through (r0, a) and (r1, b), clamped at 0. */
+static double lerp_rows(int r0, double a, int r1, double b, int rows) {
+    double v = r1 == r0 ? a : a + (b - a) * (double)(rows - r0) / (double)(r1 - r0);
+    return v > 0 ? v : 0;
+}
+
+void placement_costs_at(const PlacementProbe *pr, int n, int rows, PlacementCost *cpu,
+                        PlacementCost *gpu) {
+    /* The pair of probes to go through: the two around rows, or the
+     * nearest two beyond an end. */
+    int i = 0;
+    while (i + 2 < n && pr[i + 1].rows < rows) i++;
+    const PlacementProbe *a = &pr[i], *b = &pr[n > 1 ? i + 1 : i];
+    cpu->per_layer = lerp_rows(a->rows, a->cpu.per_layer, b->rows, b->cpu.per_layer, rows);
+    cpu->fixed = lerp_rows(a->rows, a->cpu.fixed, b->rows, b->cpu.fixed, rows);
+    gpu->per_layer = lerp_rows(a->rows, a->gpu.per_layer, b->rows, b->gpu.per_layer, rows);
+    gpu->fixed = lerp_rows(a->rows, a->gpu.fixed, b->rows, b->gpu.fixed, rows);
+}
+
+int placement_pick_layers_at(PlacementLayers *pl, const PlacementProbe *pr, int n, int rows,
+                             double margin, double step[2]) {
+    placement_costs_at(pr, n, rows, &pl->cpu, &pl->gpu);
+    return placement_pick_layers(pl, margin, step);
+}
+
 int placement_pick_data(double gpu_tps, double both_tps, double margin) {
     return gpu_tps > 0 && both_tps > gpu_tps * (1.0 + margin);
 }

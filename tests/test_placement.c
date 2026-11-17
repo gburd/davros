@@ -71,6 +71,46 @@ static void test_pick_layers(void) {
     TEST_ASSERT_EQ(placement_pick_layers(&m15, PLACEMENT_SPLIT_MARGIN, step), 10, "a split 15% faster: the split");
 }
 
+static void test_pick_layers_at(void) {
+    /* A GPU faster per layer than the CPU at 1 row (both read weights:
+     * bandwidth) and slower at 16 (compute), probed at 1, 4 and 16 rows. */
+    static const PlacementProbe pr[3] = {
+        { 1, { 0.0015, 0 }, { 0.0008, 0.001 } },
+        { 4, { 0.0020, 0 }, { 0.0020, 0.001 } },
+        { 16, { 0.0040, 0 }, { 0.0060, 0.001 } },
+    };
+    PlacementCost c, g;
+    placement_costs_at(pr, 3, 1, &c, &g);
+    TEST_ASSERT(c.per_layer == 0.0015 && g.per_layer == 0.0008 && g.fixed == 0.001, "1 row: that probe");
+    placement_costs_at(pr, 3, 8, &c, &g);
+    TEST_ASSERT(fabs(c.per_layer - 0.0020 - 0.0020 / 3) < 1e-12 && fabs(g.per_layer - 0.0020 - 0.0040 / 3) < 1e-12,
+                "8 rows: a third of the way from 4 to 16");
+    placement_costs_at(pr, 3, 28, &c, &g);
+    TEST_ASSERT(fabs(c.per_layer - 0.0060) < 1e-12 && fabs(g.per_layer - 0.0100) < 1e-12,
+                "28 rows: on along the 4-16 line");
+    placement_costs_at(pr, 1, 16, &c, &g);
+    TEST_ASSERT(c.per_layer == 0.0015 && g.per_layer == 0.0008, "one probe: its lines at any size");
+    static const PlacementProbe down[2] = { { 1, { 0.004, 0.002 }, { 0.001, 0 } }, { 4, { 0.001, 0.001 }, { 0.001, 0 } } };
+    placement_costs_at(down, 2, 16, &c, &g);
+    TEST_ASSERT(c.per_layer == 0 && c.fixed == 0, "a falling line extrapolated: clamped at 0");
+
+    /* 24 layers, the GPU holds 20 with the full context, the whole model
+     * with a shorter one. 1 request: the best split (15 on the GPU) takes
+     * 13.5 + 13 ms serially against 20.2 for the whole model on the GPU.
+     * 4: 24 + 25 against 49, no gain. 16: 9 on the GPU, 60 + 55 against
+     * 145: the split. */
+    double step[2];
+    PlacementLayers pl = { 24, 20, 1, { 0, 0 }, { 0, 0 } };
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 1, PLACEMENT_SPLIT_MARGIN, step), 24,
+                   "1 request: the whole model on the GPU");
+    TEST_ASSERT(fabs(step[1] - 0.0202) < 1e-9, "its step");
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 4, PLACEMENT_SPLIT_MARGIN, step), 24,
+                   "4 requests: the split ties the whole model: whole");
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 16, PLACEMENT_SPLIT_MARGIN, step), 9,
+                   "16 requests: 9 layers on the GPU");
+    TEST_ASSERT(fabs(step[0] - 0.115) < 1e-9 && fabs(step[1] - 0.145) < 1e-9, "its two steps");
+}
+
 static void test_pick_data(void) {
     TEST_ASSERT(placement_pick_data(779, 870, PLACEMENT_DATA_MARGIN), "the CPU adds 11.7%: data");
     TEST_ASSERT(!placement_pick_data(779, 849, PLACEMENT_DATA_MARGIN), "the CPU adds 9%: single");
@@ -195,6 +235,7 @@ int main(void) {
     RUN_TEST(test_cost_fit);
     RUN_TEST(test_pick_split);
     RUN_TEST(test_pick_layers);
+    RUN_TEST(test_pick_layers_at);
     RUN_TEST(test_pick_data);
     TEST_SUMMARY();
 }
