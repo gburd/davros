@@ -4,6 +4,34 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — Placement: split per request count, faster device for a model that fits, F7/F8/F10 (ROADMAP 5.4)
+- `placement_costs_at` / `placement_pick_layers_at` (engine/placement.c): auto's layer split
+  for a model that does not fit the GPU is chosen from cost lines probed at 1, 4 and 16 rows
+  (those up to `--parallel`, and `--parallel` itself), interpolated at the request count, within
+  the VRAM bound for that many requests' KV. floki Qwen2.5-7B Q8_0 `--ctx-size 1024`:
+  `--parallel` 1/4/16 -> 21/20/19 GPU layers (VRAM-bound; the GPU is faster per layer at every
+  size). The split is fixed at startup: re-picking it while serving would move KV between
+  devices.
+- `placement_pick_fit` + device_setup `plan_fit`: for a model that fits the GPU (weights plus
+  256 positions per request), auto probes the GPU part and a one-slot, 64-position CPU part
+  (review F10: no `--parallel` slots of KV only to probe) at 1 and min(16, `--parallel`) rows,
+  alone and at once, and serves on the GPU alone, the CPU alone (no parts: the server's own
+  CPU path) or both (data, the CPU part made after the decision). A model that fits is never
+  split now (`placement_pick_layers` and `whole_fits` removed): with per-layer step costs, a
+  serial split of a model both devices hold is never faster than the faster device alone.
+- arnold, SmolLM2-1.7B Q8_0, c16 x 64 greedy tokens, `--threads 6`, under the benchmark lock
+  (load 3.7 at the start, 5-8 during: other workers' builds): CPU alone 42.7 tok/s, GTX 1050
+  Ti (NVK) alone 12.1, `--placement data` 37.1 / 41.4 (the GPU route took no request), auto
+  23.6 / 37.8 having picked the CPU alone (master's auto keeps the GPU: 12.0). Data mode cannot
+  pay there: the GPU adds 12 tok/s at most while running it slows the CPU's steps 18-35%
+  (probe), 6-12 tok/s of the CPU's 40.
+- Data mode's admission prepares the job, then picks the route with its prompt
+  (`placement_pick_route_cached`, review F7); the pipeline rebalances its groups at each
+  boundary (`rebalance`, review F8).
+- Designs written, not built (the code is in `src/gpu/`, gpu-overlap's files, or needs MoE on
+  the GPU): `docs/design/gpu-paged-kv.md` (GPU KV in blocks: 7B 19 -> 20-21 GPU layers at
+  c16 x 1024, 17 -> 21 at 2048, about 28% at c16 predicted) and `docs/design/moe-split.md`.
+
 ### 2026-11-17 — Paged KV pool, block prefix cache, preemption, token-budget step (ROADMAP 3.3a-c, 3.6)
 - `kv_cache/kv_pool.{h,c}`: one pool of 16-position blocks for every `--parallel` slot's generic
   dense/GQA KV (F32 or `--kv-type` i8/i4 rows), sized by `kv_strategy_budget_tokens` (at least

@@ -5,6 +5,30 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-17 — auto kept a model on a GPU three times slower than the CPU
+- `--placement auto` treated "the model fits the GPU" as "the GPU serves it": the planner
+  compared the GPU alone only with data mode, and a model whose weights fit but not with
+  1024 positions per request only with a layer split. On arnold (GTX 1050 Ti on NVK,
+  i7-8850H), SmolLM2-1.7B Q8_0 at `--parallel 16` stayed on the GPU at 12 tok/s while the CPU
+  alone serves 40-43 (decode step 240 ms at 1 row against the CPU's 78).
+- Fix: for a model that fits, auto probes both devices whole and picks the GPU alone, the CPU
+  alone or both (`placement_pick_fit`); an explicit `--gpu-layers` keeps the GPU. A model that
+  fits is no longer split. e2e_gpu_split checks it with llvmpipe as the slow GPU.
+- Prevention: a planner that chooses where work runs compares every device it could use,
+  including the one the user did not name; "the accelerator is faster" is a measurement.
+
+### 2026-11-17 — Data mode ignored the other route's prefix cache; pipeline groups never rebalanced
+- Review F7 and F8 of the placement first pass: admission picked a data-mode route by speed
+  before looking at any slot, so a repeated prompt whose prefix sat on the other route was
+  computed again; and a pipeline job stayed in the group start_job gave it, so a group whose
+  jobs ended left the other with the whole load (two unequal steps a round, or one lone
+  group) until those jobs ended.
+- Fix: the route is chosen after the job is prepared, and between routes whose gains are
+  within the wake margin (and without waking an idle one) the one holding more of the prompt
+  wins (`placement_pick_route_cached`); each pipeline boundary rebalances the groups
+  (`rebalance`, batch_core.c). test_engine data_prefix_test and rebalance_test.
+- Prevention: a decision made at admission that a later state change can make wrong (which
+  group a job is in) gets revisited at the point where it is safe to change it.
 ### 2026-11-17 — An abort on a device thread left no crash dump
 
 - `e2e_crash_dump` failed 1/4 on floki and arnold, on master and as far back as 36b1dbf: the
