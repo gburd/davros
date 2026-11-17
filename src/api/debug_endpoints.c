@@ -8,6 +8,7 @@
 #include <xtc_app.h>
 #include <xtc_dump.h>
 #include <xtc_exec.h>
+#include <xtc_fs.h>
 #include <xtc_inspect.h>
 #include <xtc_io.h>
 #include <xtc_log.h>
@@ -16,7 +17,6 @@
 #include <xtc_tail.h>
 #include <xtc_trace.h>
 
-#include <dirent.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +24,14 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+/* No POSIX modes on Windows: a directory or file is the user's by its
+ * profile's ACL. */
+#define mkdir(p, mode) _mkdir(p)
+#define chmod(p, mode) 0
+#endif
 
 static const char *run_state_name(int s) {
     switch (s) {
@@ -226,24 +234,24 @@ static int is_segment(const char *name) {
  * whether others can read scheduler events next to a 0600 config) and
  * removes all but the newest DEBUG_TRACES_KEEP by modification time. */
 static void tidy_traces(const char *dir) {
-    struct Seg { char name[96]; time_t mtime; } segs[64];
+    struct Seg { char name[96]; int64_t mtime; } segs[64];
     int n = 0;
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct dirent *e;
+    xtc_fs_dir_t *d = NULL;
+    if (xtc_fs_dir_open(dir, &d) != XTC_OK) return;
+    const char *name;
     char path[1024 + 256 + 2];
-    while ((e = readdir(d)) != NULL) {
-        if (!is_segment(e->d_name) || strlen(e->d_name) >= sizeof(segs[0].name)) continue;
-        struct stat st;
-        int w = snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
-        if (w < 0 || (size_t)w >= sizeof(path) || stat(path, &st) != 0) continue;
+    while (xtc_fs_dir_next(d, &name) == XTC_OK && name) {
+        if (!is_segment(name) || strlen(name) >= sizeof(segs[0].name)) continue;
+        xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+        int w = snprintf(path, sizeof(path), "%s/%s", dir, name);
+        if (w < 0 || (size_t)w >= sizeof(path) || xtc_fs_stat(path, &st) != XTC_OK) continue;
         (void)chmod(path, 0600);
         if (n < 64) {
-            memcpy(segs[n].name, e->d_name, strlen(e->d_name) + 1);   /* length checked above */
-            segs[n++].mtime = st.st_mtime;
+            memcpy(segs[n].name, name, strlen(name) + 1);   /* length checked above */
+            segs[n++].mtime = st.mtime_ns;
         }
     }
-    closedir(d);
+    xtc_fs_dir_close(d);
     /* Oldest first: at most 64 entries, so a plain insertion sort. */
     for (int i = 1; i < n; i++)
         for (int j = i; j > 0 && segs[j].mtime < segs[j - 1].mtime; j--) {

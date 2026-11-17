@@ -165,6 +165,20 @@ void mapped_file_close(MappedFile *mf) {
 
 #endif
 
+void mapped_file_willneed(const void *p, size_t n) {
+    if (!p || n == 0) return;
+#if TN_WIN32
+    /* PrefetchVirtualMemory (Windows 8+) takes whole pages itself. */
+    WIN32_MEMORY_RANGE_ENTRY r = { (PVOID)p, n };
+    (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
+#else
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0) return;
+    uintptr_t a = (uintptr_t)p & ~((uintptr_t)pg - 1);
+    (void)posix_madvise((void *)a, n + ((uintptr_t)p - a), POSIX_MADV_WILLNEED);
+#endif
+}
+
 void mapped_file_release(const void *p, size_t n) {
 #if defined(__linux__)
     long pg = sysconf(_SC_PAGESIZE);

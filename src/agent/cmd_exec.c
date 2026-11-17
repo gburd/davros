@@ -5,23 +5,51 @@
 #endif
 
 #include "agent/cmd_exec.h"
+#include <string.h>
+
+/* The tool runs an allow-listed POSIX utility from /bin or /usr/bin in a
+ * forked child with rlimits. Windows has neither the utilities (echo, date
+ * are cmd.exe built-ins) nor fork: there the policy checks still answer,
+ * and execute_command refuses every command (portability audit 2.8). */
+#if !defined(_WIN32)
+#include <stdlib.h>
+#include <stdio.h>
+#include <errno.h>
+#include <limits.h>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <signal.h>
-#include <string.h>
-#include <stdlib.h>
-#include <stdio.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <time.h>
 #include <sys/select.h>
-#include <limits.h>
+#endif
 
 /* Very small allow-list to prevent destructive commands. Extend as needed. */
 static const char *allowlist[] = {"echo", "ls", "cat", "pwd", "uname", "date", "id", NULL};
 
+int exec_policy_allows(const char *cmd_name) {
+    if (!cmd_name) return 0;
+    for (size_t i = 0; allowlist[i] != NULL; i++) {
+        if (strcmp(cmd_name, allowlist[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+#if defined(_WIN32)
+int exec_policy_allows_args(char *const argv[]) {
+    (void)argv;
+    return 0;
+}
+
+ExecResult execute_command(char *const argv[], int timeout_sec, char *out_buf, size_t out_buf_size) {
+    ExecResult res = { .exit_code = 127, .timed_out = 0, .stdout_len = 0 };
+    (void)argv; (void)timeout_sec;
+    if (out_buf && out_buf_size) out_buf[0] = '\0';
+    return res;
+}
+#else
 /* Trusted directories to resolve an allow-listed command name against,
  * instead of the process's own (possibly attacker-influenced) $PATH --
  * closes the "PATH hijacking" known gap: execvp() searches $PATH, so a
@@ -41,14 +69,6 @@ static int resolve_trusted_path(const char *cmd_name, char *out, size_t out_size
         int n = snprintf(out, out_size, "%s/%s", trusted_bin_dirs[i], cmd_name);
         if (n < 0 || (size_t)n >= out_size) continue;
         if (access(out, X_OK) == 0) return 1;
-    }
-    return 0;
-}
-
-int exec_policy_allows(const char *cmd_name) {
-    if (!cmd_name) return 0;
-    for (size_t i = 0; allowlist[i] != NULL; i++) {
-        if (strcmp(cmd_name, allowlist[i]) == 0) return 1;
     }
     return 0;
 }
@@ -247,3 +267,4 @@ ExecResult execute_command(char *const argv[], int timeout_sec, char *out_buf, s
     }
     return res;
 }
+#endif /* !_WIN32 */

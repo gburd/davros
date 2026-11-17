@@ -14,6 +14,7 @@
 #include "core/step_timing.h"
 #include "memory/aligned_alloc.h"   /* tn_size_mul* */
 #include "memory/thread_buf.h"
+#include "memory/mapped_file.h"
 #include "math/batched_matmul.h"
 
 #include <xtc_sync.h>
@@ -22,7 +23,6 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdint.h>
-#include <sys/mman.h>
 
 /* Maximum experts supported without heap allocation (stack-allocated buffers) */
 #define MOE_MAX_EXPERTS_STACK MOE_MAX_EXPERTS
@@ -50,13 +50,13 @@ static float *dequant_expert_weight(RunState *s,
 }
 
 /* P4: Compute raw byte size of a quantized weight tensor.
- * Used to pass the correct length to madvise(MADV_WILLNEED). */
+ * Used to pass the correct length to mapped_file_willneed(). */
 static size_t quant_tensor_bytes(int quant_type, size_t n_elems) {
     float bpe = gguf_type_bpe((GGUFType)quant_type);   /* block bytes / block elems */
     return (size_t)((double)n_elems * (bpe > 0.0f ? bpe : 4.0f));
 }
 
-/* P4: Issue MADV_WILLNEED for all selected expert weight pages right after
+/* P4: Ask for all selected expert weight pages right after
  * routing (before the FFN loop) so the OS can page-in experts 1..top_k-1
  * while we compute expert 0. This amortises mmap cold-page-fault latency. */
 static void prefetch_expert_weights(
@@ -67,11 +67,11 @@ static void prefetch_expert_weights(
         int e = selected[i];
         if (e < 0) continue;
         if (w->moe_w1 && w->moe_w1[layer] && w->moe_w1[layer][e])
-            madvise((void *)w->moe_w1[layer][e], w13_bytes, MADV_WILLNEED);
+            mapped_file_willneed(w->moe_w1[layer][e], w13_bytes);
         if (w->moe_w3 && w->moe_w3[layer] && w->moe_w3[layer][e])
-            madvise((void *)w->moe_w3[layer][e], w13_bytes, MADV_WILLNEED);
+            mapped_file_willneed(w->moe_w3[layer][e], w13_bytes);
         if (w->moe_w2 && w->moe_w2[layer] && w->moe_w2[layer][e])
-            madvise((void *)w->moe_w2[layer][e], w2_bytes, MADV_WILLNEED);
+            mapped_file_willneed(w->moe_w2[layer][e], w2_bytes);
     }
 }
 

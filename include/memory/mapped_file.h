@@ -30,6 +30,13 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path);
 void mapped_file_release(const void *p, size_t n);
 
 /**
+ * Ask the OS to start reading [p, p + n) of a mapping in now (MoE experts
+ * picked by the router, before the FFN touches them). A hint: it may do
+ * nothing, and the bytes read the same either way.
+ */
+void mapped_file_willneed(const void *p, size_t n);
+
+/**
  * Unmap and close the file. Safe to call on a zeroed MappedFile.
  */
 void mapped_file_close(MappedFile *mf);
