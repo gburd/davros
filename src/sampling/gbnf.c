@@ -51,14 +51,23 @@ typedef struct {
     int32_t  to;
 } GbTrans;
 
-/* A mask computed on the blocking pool (gbnf_state_prefetch). While
- * `running`, the pool job owns the whole state; every public call waits
- * for it first. `mask` holds the tokens allowed at the current position
- * while `valid` (cleared by an accept). */
+/* A mask computed on the blocking pool (gbnf_state_prefetch). `pending`:
+ * a mask is wanted for the current position and no thread has started it;
+ * `walking`: a pool job is computing it and owns the whole state, so every
+ * public call waits for it. A public call that finds the mask pending
+ * claims it (clears `pending`) and walks on its own thread, so it never
+ * waits for the pool's queue. A job that starts and finds nothing pending
+ * does nothing. Each submitted job holds a reference (`refs`, with the
+ * state's own), so the struct outlives a state freed while a claimed job
+ * is still queued; the last reference frees it. `mask` holds the tokens
+ * allowed at the current position while `valid` (cleared by an accept). */
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t  cv;
-    int             running;
+    GbnfState      *st;             /* NULL once the state is freed */
+    int             refs;
+    int             pending;
+    int             walking;
     int             valid;
     const TnVocabTrie *vt;
     unsigned long long serial;    /* vocab_trie_serial(vt) */
@@ -569,38 +578,67 @@ static int compact(GbnfState *st) {
 
 /* ── Masks on the blocking pool ─────────────────────────────────────────── */
 
-/* Waits until no pool job holds the state. Every public call starts here,
- * so the pool job owns the whole state while it runs. */
+/* Takes the state back from the prefetch: a mask not yet started is
+ * claimed (the caller walks it itself if it needs it), one being walked is
+ * waited for. Every public call starts here, so a pool job owns the whole
+ * state while it walks. */
 static void pf_wait(const GbnfState *st) {
     GbPrefetch *pf = st->pf;
     if (!pf) return;
     pthread_mutex_lock(&pf->mu);
-    while (pf->running) pthread_cond_wait(&pf->cv, &pf->mu);
+    pf->pending = 0;
+    while (pf->walking) pthread_cond_wait(&pf->cv, &pf->mu);
     pthread_mutex_unlock(&pf->mu);
 }
 
-static void pf_free(GbnfState *st, GbPrefetch *pf) {
-    if (!pf) return;
+/* Drops one reference; the last one frees the struct. */
+static void pf_unref(GbPrefetch *pf) {
+    pthread_mutex_lock(&pf->mu);
+    int last = --pf->refs == 0;
+    pthread_mutex_unlock(&pf->mu);
+    if (!last) return;
     pthread_mutex_destroy(&pf->mu);
     pthread_cond_destroy(&pf->cv);
-    st_free(st, pf->mask, pf->cap);
     free(pf);
+}
+
+/* The state lets go of its prefetch (after pf_wait): the mask is returned
+ * to the budget now; the struct goes with the last queued job. */
+static void pf_release(GbnfState *st) {
+    GbPrefetch *pf = st->pf;
+    if (!pf) return;
+    st_free(st, pf->mask, pf->cap);
+    pthread_mutex_lock(&pf->mu);
+    pf->mask = NULL;
+    pf->cap = 0;
+    pf->st = NULL;
+    pthread_mutex_unlock(&pf->mu);
+    st->pf = NULL;
+    pf_unref(pf);
 }
 
 static int mask_now(GbnfState *st, const TnVocabTrie *vt, unsigned char *allowed);
 
-/* The pool job: the mask at the current position into pf->mask. A limit
- * that fails the state fails it here; the next call sees st->failed. */
+/* The pool job: the mask at the current position into pf->mask, unless a
+ * public call claimed it first. A limit that fails the state fails it
+ * here; the next call sees st->failed. */
 static int prefetch_run(void *arg) {
-    GbnfState *st = (GbnfState *)arg;
-    GbPrefetch *pf = st->pf;
-    memset(pf->mask, 0, (size_t)vocab_trie_n_tokens(pf->vt));
-    int rc = mask_now(st, pf->vt, pf->mask);
+    GbPrefetch *pf = (GbPrefetch *)arg;
     pthread_mutex_lock(&pf->mu);
-    pf->valid = rc == 0;
-    pf->running = 0;
-    pthread_cond_broadcast(&pf->cv);
+    int mine = pf->pending;
+    pf->pending = 0;
+    pf->walking = mine;
     pthread_mutex_unlock(&pf->mu);
+    if (mine) {
+        memset(pf->mask, 0, (size_t)vocab_trie_n_tokens(pf->vt));
+        int rc = mask_now(pf->st, pf->vt, pf->mask);
+        pthread_mutex_lock(&pf->mu);
+        pf->valid = rc == 0;
+        pf->walking = 0;
+        pthread_cond_broadcast(&pf->cv);
+        pthread_mutex_unlock(&pf->mu);
+    }
+    pf_unref(pf);
     return 0;
 }
 
@@ -612,6 +650,8 @@ int gbnf_state_prefetch(GbnfState *st, const TnVocabTrie *vt) {
         if (!pf) return -1;
         if (pthread_mutex_init(&pf->mu, NULL) != 0) { free(pf); return -1; }
         if (pthread_cond_init(&pf->cv, NULL) != 0) { pthread_mutex_destroy(&pf->mu); free(pf); return -1; }
+        pf->st = st;
+        pf->refs = 1;   /* the state's */
         st->pf = pf;
     }
     GbPrefetch *pf = st->pf;
@@ -628,11 +668,13 @@ int gbnf_state_prefetch(GbnfState *st, const TnVocabTrie *vt) {
     pf->vt = vt;
     pf->serial = vocab_trie_serial(vt);
     pf->valid = 0;
-    pf->running = 1;
+    pf->pending = 1;
+    pf->refs++;     /* the job's */
     pthread_mutex_unlock(&pf->mu);
-    if (xtc_blocking_submit(prefetch_run, st) != XTC_OK) {
+    if (xtc_blocking_submit(prefetch_run, pf) != XTC_OK) {
         pthread_mutex_lock(&pf->mu);
-        pf->running = 0;
+        pf->pending = 0;
+        pf->refs--;
         pthread_mutex_unlock(&pf->mu);
         return -1;
     }
@@ -676,7 +718,7 @@ GbnfState *gbnf_state_new(const GbnfGrammar *g, char *err, size_t err_size) {
 void gbnf_state_free(GbnfState *st) {
     if (!st) return;
     pf_wait(st);
-    pf_free(st, st->pf);
+    pf_release(st);
     free_set_tables(st);
     free(st->nodes);
     free(st->node_hash);

@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — A queued mask prefetch is claimed, not waited for (api-more review F2)
+- `GbPrefetch` (sampling/gbnf.c) has `pending` (submitted, not started) and `walking` (a pool
+  job owns the state). `pf_wait()`, the first step of every public call, clears `pending` and
+  waits only while `walking`: a sampling thread that needs a mask the pool has not started walks
+  it itself instead of waiting behind unrelated work in libxtc's FIFO. A job that starts with
+  nothing pending returns at once. `gbnf_state_free()` claims the same way, so ending a session
+  never waits for the prefetch submitted after its last token.
+- A claimed job can still be queued when the state is freed, so the job's argument is the
+  `GbPrefetch`, reference-counted (the state's reference plus one per submitted job); the state
+  returns the prefetch mask to the grammar budget at free, and the last reference frees the
+  struct.
+- Checked: test_gbnf test_prefetch_claimed_when_queued (blocking pool pinned to 1 thread, held
+  by a job: the mask and the free take 0.1 ms; planted the old wait, 2.2 s and a failure);
+  test_gbnf under TSan 1050/1050, no races.
+
 ### 2026-11-18 — Stored responses: random ids, scoped by API key (api-more review F1)
 - Request ids (`make_id`, http_server.c) are 128 bits from `tn_os_random()` (new
   `core/os_random.{h,c}`: getrandom(2) on Linux, /dev/urandom on other POSIX, BCryptGenRandom on

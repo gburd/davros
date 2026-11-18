@@ -16,7 +16,8 @@
 #include "memory/mapped_file.h"
 #include "test_harness.h"
 #include <xtc_blocking.h>
-
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -323,6 +324,67 @@ static void test_gbnf_mask(void) {
     free_tokenizer(t);
 }
 
+/* Review F2: with the blocking pool's one thread held by another job, a
+ * session's queued prefetch must not stall it. gbnf_state_allowed claims
+ * the walk that has not started and does it itself, and freeing the state
+ * does not wait for the queued job either. (The pool is pinned to one
+ * thread in main, as DAVROS_BLOCKING_POOL=1 does in the server.) */
+static atomic_int g_hold;   /* 1 while the pool's only thread is held */
+
+static int hold_pool(void *arg) {
+    (void)arg;
+    atomic_store(&g_hold, 1);
+    while (atomic_load(&g_hold) == 1) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    return 0;
+}
+
+/* Lets the held thread go after 2 s, so a session that does wait for the
+ * pool fails the check below instead of hanging the test. */
+static void *release_later(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 2000 && atomic_load(&g_hold) != 2; i++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    atomic_store(&g_hold, 2);
+    return NULL;
+}
+
+static void test_prefetch_claimed_when_queued(void) {
+    Tokenizer *t = make_tokenizer(PIECES, N_PIECES, 35);
+    GbnfGrammar *g = compile_ok("root ::= \"{\" [a-z]* \"}\"\n");
+    if (!g) { free_tokenizer(t); return; }
+    atomic_store(&g_hold, 0);
+    TEST_ASSERT(xtc_blocking_submit(hold_pool, NULL) == XTC_OK, "a job holds the pool's thread");
+    for (int i = 0; i < 2000 && atomic_load(&g_hold) == 0; i++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    pthread_t watchdog;
+    TEST_ASSERT(pthread_create(&watchdog, NULL, release_later, NULL) == 0, "watchdog");
+    GbnfState *st = gbnf_state_new(g, NULL, 0);
+    const TnVocabTrie *vt = tokenizer_vocab_trie(t);
+    unsigned char allowed[N_PIECES];
+    memset(allowed, 0, sizeof(allowed));
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int ok = st && gbnf_state_prefetch(st, vt) == 0 && gbnf_state_allowed(st, vt, allowed) == 0 &&
+             allowed[0] && !allowed[1] && gbnf_state_accept(st, "{", 1) == 0 && gbnf_state_prefetch(st, vt) == 0;
+    gbnf_state_free(st);   /* its last prefetch is still queued behind hold_pool */
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    int held = atomic_load(&g_hold) == 1;
+    double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    TEST_ASSERT(ok && held, "the mask is walked inline and the state freed while the pool is held");
+    printf("    with the pool held: %.1f ms\n", ms);
+    atomic_store(&g_hold, 2);   /* the queued jobs run (and find nothing pending) */
+    pthread_join(watchdog, NULL);
+    gbnf_free(g);
+    free_tokenizer(t);
+}
+
 /* Bounded repetitions (char{0,n}): the positions inside a long string
  * share one cached mask while more items remain than the longest token has
  * bytes, and every position's mask still equals brute force, the last few
@@ -447,6 +509,7 @@ static void test_fsm_mask_model(void) {
 
 int main(void) {
     printf("=== GBNF grammars and token masks ===\n");
+    (void)xtc_blocking_pool_size(1);   /* test_prefetch_claimed_when_queued holds the one thread */
     RUN_TEST(test_parse_good);
     RUN_TEST(test_parse_bad);
     RUN_TEST(test_parse_limits);
@@ -455,6 +518,7 @@ int main(void) {
     RUN_TEST(test_memory_budget);
     RUN_TEST(test_gbnf_mask);
     RUN_TEST(test_gbnf_mask_bounded);
+    RUN_TEST(test_prefetch_claimed_when_queued);
     RUN_TEST(test_fsm_mask_small);
     RUN_TEST(test_fsm_mask_model);
     xtc_blocking_shutdown();   /* the prefetch pool's threads, for the leak check */
