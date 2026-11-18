@@ -172,7 +172,12 @@ After it, the order follows the measured gaps.
 2. **Batched GPU decode** (5.2). (**first pass done 2026-11-16**, 4ce6864: on the RTX 3070 Ti,
    16 requests 36.3 -> 18.5 ms per step, serving c16 700 -> 1410 tok/s; to re-measure against
    the CUDA engines on the L4.) Before: davros served half of what the CUDA engines serve at 16
-   requests on the L4.
+   requests on the L4. (**2026-11-17**, 816764c .. 5dec31e: the gap between GPU steps was the
+   sessions' sampling, run one after another on the device thread; they now sample in
+   parallel on the idle SIMD pool when the whole model is on one device. RTX 3070 Ti, 16
+   requests: gap 7.4-10.2 -> 3.1-3.7 ms, GPU busy 81 -> 91-94%. Splitting a step so half
+   samples while half runs measured as a loss; `vkQueueSubmit` is 65 us when the host is
+   quiet. `DAVROS_STEP_TRACE` times a step's host work.)
 3. **The scheduler core** (3.3a–c, 3.6). Paged KV, block prefix cache and preemption, with a
    token-budget step. Every serving feature after this sits on it. (**Done 2026-11-17 for the
    CPU dense/GQA path**: SmolLM2-1.7B at `--parallel 32` serves 6-12% more and peak RSS at c1
@@ -429,8 +434,13 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    reserve|estimate` (reserve stays the default), token-based 503 with `Retry-After`. (M)
    (**2026-11-17**: `--max-batched-tokens` (the old `--parallel-batch`) and `--max-seqs`.
    Open: `--admission`, the token-based 503, and the c32 TTFT tail: p99 30 s, and a smaller
-   step does not lower it (32 rows: TPOT 222 to 65 ms, TTFT p99 30.7 to 39.5 s), so admission
-   has to weigh waiting prompts against decode rows.)
+   step does not lower it (32 rows: TPOT 222 to 65 ms, TTFT p99 30.7 to 39.5 s). Measured
+   2026-11-17: the p99 is the first burst's prompt work. On the CPU it sits within 5% of that
+   floor (arnold c32: 42.6 s against about 41 s of prefill), so it needs faster prefill (3.2),
+   not admission; a rule that grew the step while prompts outnumbered decoding requests starved
+   prompts (p99 50.1 s). On the GPU a larger step lowers both: RTX c16 `--max-batched-tokens`
+   128/256/512 gave TTFT p99 3.5-4.5 / 2.7 / 2.5 s and TPOT p50 38-41 / 34.6 / 33.6-34.1 ms.
+   Decision pending: a GPU default of 256 rows costs 100-311 MB more VRAM (scratch, logits).)
 7. n-gram/suffix speculative decoding in the server, then a draft model. (M)
 8. Multi-LoRA per request, adapter id in the block hash. (M)
 9. NUMA: `--engines N`, one engine proc + device thread + pool per node, a router proc by
