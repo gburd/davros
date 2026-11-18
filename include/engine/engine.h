@@ -248,9 +248,10 @@ int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_
 
 /* Request side: the engine `old` went DOWN while it held our job (or, with
  * old XTC_PID_NONE, no engine is registered: it is between incarnations).
- * Waits (on the calling proc, up to timeout_ns) for "engine" to name a
- * different pid, monitors it and returns it; XTC_PID_NONE when none came (the
- * app is stopping). */
+ * Parks the calling proc in xtc_reg_whereis_wait (up to timeout_ns) until
+ * "engine" names a different live pid, monitors it and returns it;
+ * XTC_PID_NONE when none came (the app is stopping or gave up), once the
+ * engine has shut down, or without an app registry. */
 xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_ns);
 
 /* The engine's pid: xtc_reg_get(sh->reg, "engine"), else the last pid

@@ -394,7 +394,7 @@ static RunResult run_one(uint64_t seed) {
     so.period_ns = 60LL * 1000 * MS;
     ao.sup = &so;
     xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
-    kids[0].name = "engine"; kids[0].fn = engine_main; kids[0].arg = &SH;
+    kids[0].name = kids[0].reg_name = "engine"; kids[0].fn = engine_main; kids[0].arg = &SH;
     kids[0].policy = XTC_RESTART_TRANSIENT; kids[0].mailbox_cap = 65536; kids[0].loop = 0;
     kids[1].name = "cpu0"; kids[1].fn = device_main; kids[1].arg = &g_dev[0];
     kids[1].policy = XTC_RESTART_TEMPORARY; kids[1].loop = 1;
@@ -404,6 +404,9 @@ static RunResult run_one(uint64_t seed) {
         snprintf(res.why, sizeof(res.why), "app start failed");
         return res;
     }
+    /* As the server: the supervisor names each engine "engine", and a
+     * request whose engine died waits for the next name (engine_wait_restart). */
+    SH.reg = xtc_app_registry(g_app);
     xtc_loop_t *l1 = xtc_exec_loop(xtc_app_exec(g_app), 1), *l2 = xtc_exec_loop(xtc_app_exec(g_app), 2);
     for (int i = 0; i < g_n_req; i++) {
         xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
@@ -415,6 +418,7 @@ static RunResult run_one(uint64_t seed) {
     int rc = xtc_sim_exec_run(xtc_app_exec(g_app), seed, 20000000);
     xtc_app_destroy(g_app);
     g_app = NULL;
+    SH.reg = NULL;
     for (int i = 0; i < xtc_sim_buggify_reached_count(); i++) {
         char name[64];
         int on = 0;

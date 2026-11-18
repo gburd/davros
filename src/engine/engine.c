@@ -1215,17 +1215,22 @@ int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_
     return ok;
 }
 
-/* A poll: libxtc has no wait-for-name (/tmp/libxtc-reports/08). */
+/* Woken by the supervisor's naming of the next incarnation, not a timer.
+ * A successor that dies before we monitor it answers with an immediate
+ * DOWN; one that is already gone again is skipped. */
 xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_ns) {
+    if (!sh->reg) return XTC_PID_NONE;
     int64_t end = xtc_clock_mono() + timeout_ns;
+    xtc_pid_t not_pid = old;
     for (;;) {
-        xtc_pid_t p = engine_lookup(sh);
-        if (!xtc_pid_is_none(p) && !xtc_pid_eq(p, old)) {
-            uint64_t ref;
-            if (xtc_monitor(p, &ref) == XTC_OK) return p;
-        }
-        if (atomic_load(&sh->shutdown) || xtc_clock_mono() >= end) return XTC_PID_NONE;
-        (void)xtc_proc_sleep(2LL * 1000 * 1000);
+        int64_t left = end - xtc_clock_mono();
+        xtc_pid_t p = XTC_PID_NONE;
+        uint64_t ref;
+        if (atomic_load(&sh->shutdown) ||
+            xtc_reg_whereis_wait(sh->reg, "engine", not_pid, left > 0 ? left : 0, &p) != XTC_OK)
+            return XTC_PID_NONE;
+        if (xtc_monitor(p, &ref) == XTC_OK) return p;
+        not_pid = p;
     }
 }
 
