@@ -5,7 +5,8 @@
 #   - at --max-connections, more connections wait and are served later;
 #   - a streaming client that disconnects while queued leaves the queue;
 #   - SIGTERM drains: an in-flight request finishes, the process exits 0;
-#   - --debug-endpoints shows libxtc's procs, loops, dial9 tail and dump.
+#   - --debug-endpoints shows libxtc's procs, loops, dial9 tail and dump;
+#   - /metrics passes `promtool check metrics` (when promtool is found).
 # Usage: tests/e2e_server_io.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_server_io.sh <model.gguf>}"
@@ -208,6 +209,15 @@ grep -q '^# TYPE davros_step_seconds histogram$' "$TMP/m.txt" && grep -q '^davro
     && grep -q '^davros_blocking_pool_wait_seconds_sum ' "$TMP/m.txt" && [ "$(grep -c '^# TYPE davros_step_seconds ' "$TMP/m.txt")" = 1 ] \
     && ! grep -q '_p50 \|_samples_total ' "$TMP/m.txt" \
     && pass "/metrics: step, hand-off and pool-wait histograms from libxtc's registry" || fail "/metrics libxtc stats: $(grep -c davros_device "$TMP/m.txt")"
+# The whole page is valid exposition, lint included (help text, suffixes),
+# when promtool (Prometheus) is on PATH or in $PROMTOOL.
+PROMTOOL=${PROMTOOL:-$(command -v promtool)}
+if [ -n "$PROMTOOL" ]; then
+    "$PROMTOOL" check metrics < "$TMP/m.txt" > "$TMP/promtool.txt" 2>&1 \
+        && pass "/metrics passes promtool check metrics" || fail "promtool: $(head -5 "$TMP/promtool.txt")"
+else
+    echo "  [SKIP] promtool not found (set PROMTOOL)"
+fi
 # Ten old segments from earlier runs: the spill keeps the newest eight.
 mkdir -p "$TMP/state/traces"
 for i in 0 1 2 3 4 5 6 7 8 9; do

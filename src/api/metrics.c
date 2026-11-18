@@ -155,7 +155,7 @@ size_t metrics_render(const MetricsState *m, char *buf, size_t cap) {
     long long uptime = (long long)(time(NULL) - m->start_time);
     int n = snprintf(buf, cap,
         "# HELP davros_uptime_seconds Seconds since the API server started.\n"
-        "# TYPE davros_uptime_seconds counter\n"
+        "# TYPE davros_uptime_seconds gauge\n"
         "davros_uptime_seconds %lld\n"
         "# HELP davros_requests_total Total HTTP requests handled, by status class.\n"
         "# TYPE davros_requests_total counter\n"
