@@ -16,18 +16,6 @@
 #include <xtc_proc.h>
 #include <xtc_runtime.h>
 
-#if defined(__has_feature)
-#  if __has_feature(address_sanitizer)
-#    define DAVROS_HAS_ASAN_FEATURE 1
-#  endif
-#endif
-#ifndef DAVROS_HAS_ASAN_FEATURE
-#  define DAVROS_HAS_ASAN_FEATURE 0
-#endif
-#if defined(__SANITIZE_ADDRESS__) || DAVROS_HAS_ASAN_FEATURE
-#  include <sanitizer/asan_interface.h>
-#endif
-
 typedef struct {
     xtc_app_t *app;
     size_t     stack_size;
@@ -37,7 +25,6 @@ typedef struct {
     int        reclaim_on;
     uint64_t   reclaims_before, reclaims_after;
     long       depth_used;
-    int        fake_stack;   /* ASan placed this fiber's locals on its fake stack */
 } ChildState;
 
 static void *deep_top;     /* the child's frame, near the top of its stack */
@@ -65,9 +52,6 @@ static void child(void *arg) {
     st->reclaim_on = xtc_runtime_get_stack_reclaim() > 0;
     st->reclaims_before = xtc_stack_reclaim_count();
     deep_top = __builtin_frame_address(0);
-#if defined(__SANITIZE_ADDRESS__) || DAVROS_HAS_ASAN_FEATURE
-    st->fake_stack = __asan_get_current_fake_stack() != NULL;
-#endif
     (void)deep();
     (void)xtc_proc_sleep(1000000LL);   /* park: the untouched-again tail is reclaimed */
     st->reclaims_after = xtc_stack_reclaim_count();
@@ -117,17 +101,10 @@ static void test_app_child_runs_with_davros_settings(void) {
     TEST_ASSERT(st.echo_ok, "mailbox round trip");
     TEST_ASSERT_EQ(st.blocking_rc, XTC_OK, "xtc_blocking_run");
     TEST_ASSERT_EQ(st.blocking_result, 49, "blocking pool ran the call");
-    /* davros_rt_init leaves reclaim off under ASan's fake stack (report 16). */
-    TEST_ASSERT(st.reclaim_on || st.fake_stack, "stack reclamation is on (davros_rt_init)");
+    TEST_ASSERT(st.reclaim_on, "stack reclamation is on (davros_rt_init)");
     printf("  stack touched by deep(): %ld bytes; reclaims %llu -> %llu\n", st.depth_used,
            (unsigned long long)st.reclaims_before, (unsigned long long)st.reclaims_after);
-    /* Under ASan's fake stack (detect_stack_use_after_return) libxtc takes the
-     * park's SP from a local that lives on the heap, and reclaims nothing:
-     * /tmp/libxtc-reports/16. Checked only without a fake stack. */
-    if (st.fake_stack)
-        printf("  (reclaim count not checked: ASan fake stack in use, libxtc report 16)\n");
-    else
-        TEST_ASSERT(st.reclaims_after > st.reclaims_before, "a parked fiber gave its unused stack back");
+    TEST_ASSERT(st.reclaims_after > st.reclaims_before, "a parked fiber gave its unused stack back");
 }
 
 int main(void) {
