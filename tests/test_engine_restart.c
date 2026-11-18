@@ -16,7 +16,9 @@
  *   - a fault in one request proc unwinds only that proc; the engine and the
  *     other procs keep running;
  *   - hang watchdog: a device job longer than step_timeout_s calls on_hang
- *     once (the server's default exits the process), and /ready's flag is set.
+ *     once (the server's default exits the process), and /ready's flag is set;
+ *   - 100 engine_calls from one long-lived proc, then the engine dies: no
+ *     stale DOWN is left in that proc's mailbox (engine_call demonitors).
  */
 #include "test_harness.h"
 #include "engine/engine.h"
@@ -331,6 +333,46 @@ static void call_dies_test(void) {
     TEST_ASSERT(t.done != 0, "the held job is answered by the restarted engine");
 }
 
+/* A long-lived proc (a router, say) makes 100 engine_calls, then the
+ * engine is killed: each call's monitor ended with the call, so no DOWN of
+ * that engine reaches the proc. Without the demonitor it holds 100. */
+static atomic_int g_calls_ok = -1, g_stale_downs = -1;
+static atomic_int g_router_go;
+
+static void router(void *arg) {
+    xtc_pid_t eng = *(xtc_pid_t *)arg;
+    int ok = 0;
+    for (int i = 0; i < 100; i++) ok += engine_call(&SH, ENGINE_CLEAR_CACHES, NULL, 5LL * 1000000000LL) == 1;
+    atomic_store(&g_calls_ok, ok);
+    while (!atomic_load(&g_router_go)) xtc_proc_sleep(1000000LL);   /* the driver kills the engine */
+    xtc_proc_sleep(50LL * 1000000LL);
+    int downs = 0;
+    void *msg = NULL;
+    size_t sz = 0;
+    while (xtc_recv(&msg, &sz, 0) == XTC_OK) {
+        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, eng)) downs++;
+        xtc_free(msg);
+    }
+    atomic_store(&g_stale_downs, downs);
+}
+
+static void call_demonitor_test(void) {
+    static xtc_pid_t eng;
+    eng = xtc_atomic_pid_load(&SH.pid);
+    xtc_pid_t rp;
+    atomic_store(&g_router_go, 0);
+    TEST_ASSERT(xtc_proc_spawn(xtc_app_loop(APP), router, &eng, NULL, &rp) == XTC_OK, "router");
+    for (int i = 0; i < 2000 && atomic_load(&g_calls_ok) < 0; i++) xtc_proc_sleep(5LL * 1000000LL);
+    TEST_ASSERT_EQ(atomic_load(&g_calls_ok), 100, "100 calls answered (idle engine: clear ok)");
+    TEST_ASSERT(xtc_exit_pid(eng, 99) == XTC_OK, "kill the engine after the calls");
+    atomic_store(&g_router_go, 1);
+    for (int i = 0; i < 400 && atomic_load(&g_stale_downs) < 0; i++) xtc_proc_sleep(5LL * 1000000LL);
+    TEST_ASSERT_EQ(atomic_load(&g_stale_downs), 0, "no stale DOWN of the engine in the caller's mailbox");
+    xtc_pid_t next = engine_wait_restart(&SH, eng, 5LL * 1000000000LL);
+    TEST_ASSERT(!xtc_pid_is_none(next), "the engine came back");
+}
+
 /* ── Harness ──────────────────────────────────────────────────────────── */
 
 static int g_phase;
@@ -350,6 +392,7 @@ static void driver(void *arg) {
         RUN_TEST(request_fault_test);
         RUN_TEST(hang_test);
         RUN_TEST(call_dies_test);
+        RUN_TEST(call_demonitor_test);
         xtc_app_stop(APP);
     } else {
         /* Intensity: kill the engine until the supervisor gives up. */

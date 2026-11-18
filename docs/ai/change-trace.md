@@ -30,6 +30,8 @@
   (libxtc restarts at once), which is why the subtree is TEMPORARY: past its budget it stops
   and the root never spends its own on the services. `update_svr_fini`/`config_writer_fini`
   and the update server's `on_stop` (report 17's destroy now waits for the check) go.
+- `engine_call` ends its monitor with `xtc_demonitor(ref, XTC_DEMONITOR_FLUSH)` on every path
+  (report 10): a long-lived caller no longer collects a stale DOWN per call.
 
 ### 2026-11-18 — `make XTC_SCHED_POLICY=1`; the option measured on and off (report 18 step 1)
 - Makefile: `XTC_SCHED_POLICY=1` appends `--enable-sched-policy` to libxtc's configure line

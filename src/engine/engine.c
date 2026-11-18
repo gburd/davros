@@ -1212,8 +1212,8 @@ static int match_call(const void *data, size_t size, void *ud) {
 }
 
 /* 2026-11-11: the server's copy waited the full 5 s for a dead engine. The
- * monitor stays registered after a reply (libxtc has no demonitor,
- * /tmp/libxtc-reports/10): fine for request procs, which exit soon. */
+ * monitor ends with the call (XTC_DEMONITOR_FLUSH), so a long-lived caller
+ * collects no stale DOWN when the engine later dies. */
 int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_ns) {
     EngineCancelMsg m;
     memset(&m, 0, sizeof(m));
@@ -1223,12 +1223,15 @@ int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_
     xtc_pid_t eng = engine_lookup(sh);
     CallMatch cm = { 0 };
     if (xtc_pid_is_none(eng) || xtc_monitor(eng, &cm.ref) != XTC_OK) return -1;
-    if (xtc_send(eng, &m, sizeof(m)) != XTC_OK) return -1;
     void *r = NULL;
     size_t rs = 0;
-    if (xtc_recv_match(match_call, &cm, &r, &rs, timeout_ns) != XTC_OK) return -1;
-    int ok = rs >= sizeof(EngineReplyMsg) && ((uint8_t *)r)[0] == ENGINE_REPLY ? ((EngineReplyMsg *)r)->ok : -1;
+    int ok = -1;
+    if (xtc_send(eng, &m, sizeof(m)) == XTC_OK &&
+        xtc_recv_match(match_call, &cm, &r, &rs, timeout_ns) == XTC_OK &&
+        rs >= sizeof(EngineReplyMsg) && ((uint8_t *)r)[0] == ENGINE_REPLY)
+        ok = ((EngineReplyMsg *)r)->ok;
     xtc_free(r);
+    (void)xtc_demonitor(cm.ref, XTC_DEMONITOR_FLUSH);
     return ok;
 }
 
