@@ -1183,6 +1183,25 @@ static void test_nemotron_h_layer_kinds(void) {
     snprintf(find_mut(h, "blk.2.ffn_latent_down.weight")->name, GGUF_MAX_KEY_LEN, "blk.2.unused");
     TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "non-latent Nemotron-H MoE is refused");
     unload(&L, h);
+    /* Shape metadata whose products overflow an int is refused before any
+     * arithmetic on it (review N5: UBSan saw the overflow, and a wrapped
+     * width could match small tensors a crafted file supplies). */
+    static const struct { const char *key; uint32_t v; const char *what; } huge[] = {
+        { "ssm.inner_size", 1u << 30, "ssm.inner_size 2^30 is refused" },
+        { "ssm.state_size", 1u << 29, "ssm.state_size 2^29 is refused" },
+        { "attention.key_length", 1u << 29, "attention.key_length 2^29 is refused" },
+        { "ssm.conv_kernel", 0x80000001u, "ssm.conv_kernel 0x80000001 is refused" },
+        { "moe_latent_size", 1u << 30, "moe_latent_size 2^30 is refused" },
+    };
+    for (size_t i = 0; i < sizeof(huge) / sizeof(huge[0]); i++) {
+        h = build_nemotron();
+        char k[128];
+        snprintf(k, sizeof(k), "%s.%s", h->arch, huge[i].key);
+        for (uint64_t m = 0; m < h->n_meta; m++)
+            if (strcmp(h->meta[m].key, k) == 0) h->meta[m].val.u32 = huge[i].v;
+        TEST_ASSERT(load(h, &L) != TN_OK, huge[i].what);
+        unload(&L, h);
+    }
     D = saved;
 }
 

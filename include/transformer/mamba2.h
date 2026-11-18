@@ -60,8 +60,16 @@ static inline long long mamba2_ssm_state_len(const Mamba2Shape *sh) {
     return (long long)sh->d_inner * sh->d_state;
 }
 
-/* 1 if the shape is one this file computes (positive sizes, d_conv >= 2,
- * n_head divides d_inner, n_group divides n_head). */
+/* Bounds on a file's Mamba-2 shape (the widths fit an int with room, the
+ * conv window is small): Nemotron-H 74B has an in-projection of 18560 rows
+ * and a conv window of 4. */
+#define MAMBA2_MAX_WIDTH (1LL << 20)
+#define MAMBA2_MAX_CONV  64
+
+/* 1 if the shape is one this file computes: positive sizes, d_conv in
+ * [2, MAMBA2_MAX_CONV], the in-projection and conv widths and the state
+ * within MAMBA2_MAX_WIDTH (so no int arithmetic on them overflows), n_head
+ * divides d_inner, n_group divides n_head. */
 int mamba2_shape_ok(const Mamba2Shape *sh);
 
 /*

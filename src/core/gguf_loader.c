@@ -1885,6 +1885,12 @@ static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, Nemotro
         E->sel_bias = gguf_find_tensor(hdr, NM("exp_probs_b.bias"))
                     ? norm_to_f32(hdr, nm, (size_t)E->n_expert, store) : NULL;
         if (gguf_find_tensor(hdr, NM("exp_probs_b.bias")) && !E->sel_bias) return TN_ERR_INVALID_WEIGHTS;
+        if (ff <= 0 || ff > MAMBA2_MAX_WIDTH || latent > MAMBA2_MAX_WIDTH || sh_ff < 0 ||
+            sh_ff > MAMBA2_MAX_WIDTH) {
+            fprintf(stderr, "[gguf_loader] nemotron_h_moe: layer %d's expert widths are out of range "
+                            "(hidden %d, latent %d, shared %d)\n", l, ff, latent, sh_ff);
+            return TN_ERR_INVALID_CONFIG;
+        }
         if (!gguf_find_tensor(hdr, NM("ffn_latent_down.weight")) || latent <= 0) {
             fprintf(stderr, "[gguf_loader] nemotron_h_moe: layer %d has no latent projections "
                             "(non-latent Nemotron-H MoE is not supported)\n", l);
@@ -1972,8 +1978,10 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
         fprintf(stderr, "[gguf_loader] nemotron_h_moe: missing or unsupported ssm.* metadata\n");
         return TN_ERR_INVALID_CONFIG;
     }
-    if (nw->n_attn > 0 && (nw->n_kv_heads <= 0 || nw->n_heads % nw->n_kv_heads != 0 ||
-                           nw->head_dim <= 0)) {
+    if (nw->n_attn > 0 && (nw->n_kv_heads <= 0 || nw->n_heads <= 0 ||
+                           nw->n_heads % nw->n_kv_heads != 0 || nw->head_dim <= 0 ||
+                           nw->head_dim > 1024 ||
+                           (long long)nw->n_heads * nw->head_dim > MAMBA2_MAX_WIDTH)) {
         fprintf(stderr, "[gguf_loader] nemotron_h_moe: bad attention shape\n");
         return TN_ERR_INVALID_CONFIG;
     }

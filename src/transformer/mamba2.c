@@ -19,8 +19,19 @@
 #include <string.h>
 
 int mamba2_shape_ok(const Mamba2Shape *sh) {
-    return sh && sh->d_inner > 0 && sh->d_state > 0 && sh->n_group > 0 && sh->n_head > 0 &&
-           sh->d_conv >= 2 && sh->d_inner % sh->n_head == 0 && sh->n_head % sh->n_group == 0 &&
+    if (!sh || sh->d_inner <= 0 || sh->d_state <= 0 || sh->n_group <= 0 || sh->n_head <= 0 ||
+        sh->d_conv < 2 || sh->d_conv > MAMBA2_MAX_CONV)
+        return 0;
+    /* The widths every caller computes in int (the in-projection's rows,
+     * the conv channels) must not overflow it: a file's metadata chooses
+     * them. Computed in 64 bits, then held under MAMBA2_MAX_WIDTH. */
+    const long long gs = (long long)sh->n_group * sh->d_state;
+    const long long conv_dim = (long long)sh->d_inner + 2 * gs;
+    const long long d_in = 2LL * sh->d_inner + 2 * gs + sh->n_head;
+    if (d_in > MAMBA2_MAX_WIDTH || conv_dim > MAMBA2_MAX_WIDTH ||
+        (long long)sh->d_inner * sh->d_state > MAMBA2_MAX_WIDTH * 64LL)
+        return 0;
+    return sh->d_inner % sh->n_head == 0 && sh->n_head % sh->n_group == 0 &&
            sh->d_inner % sh->n_group == 0;
 }
 
