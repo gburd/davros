@@ -36,6 +36,11 @@
   rule and `save_altstack`/`restore_altstack`/`g_prev_altstack` go (the guard keeps ASan's
   alternate stack and chains an uncontained fault to the crash handler). `e2e_crash_dump.sh`
   adds `DAVROS_TEST_FAULT=segv`: a SIGSEGV on the device thread now writes the dump (8 checks).
+- PSI listener unprivileged (report 11): the "root only" comment and message go; the message
+  names libxtc's error; `/metrics` gains `davros_memory_pressure_listener` (1 while it runs),
+  checked by `e2e_server_io.sh` as a normal user. Report 17: `xtc_app_destroy` waits for the
+  loop's offloads, so the `xtc_blocking_shutdown()` before it goes in `api_server_stop`,
+  `update_cli.c`, `dist_worker.c` and `test_config_writer`.
 
 ### 2026-11-18 — `make XTC_SCHED_POLICY=1`; the option measured on and off (report 18 step 1)
 - Makefile: `XTC_SCHED_POLICY=1` appends `--enable-sched-policy` to libxtc's configure line

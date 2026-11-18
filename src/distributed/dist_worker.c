@@ -11,7 +11,6 @@
 
 #include <xtc.h>
 #include <xtc_app.h>
-#include <xtc_blocking.h>
 #include <xtc_net.h>
 #include <xtc_proc.h>
 
@@ -290,9 +289,7 @@ TernaryError dist_worker_run(const DistWorkerOpts *o) {
         fflush(stdout);
         (void)xtc_app_run(wk.app);   /* until SIGINT/SIGTERM drains it */
     }
-    /* Shutdown order as in api_server_stop: no completion fiber may reach
-     * a freed loop, and no offload may outlive its fiber (report 17). */
-    xtc_blocking_shutdown();
+    /* As in api_server_stop: no completion fiber may reach a freed loop. */
     device_worker_set_loop(wk.device, NULL);
     if (wk.app) xtc_app_destroy(wk.app);
     device_worker_stop_join(wk.device);

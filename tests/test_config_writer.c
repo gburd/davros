@@ -25,7 +25,6 @@
 
 #include <xtc.h>
 #include <xtc_app.h>
-#include <xtc_blocking.h>
 #include <xtc_inject.h>
 #include <xtc_orc.h>
 #include <xtc_proc.h>
@@ -286,8 +285,7 @@ int main(void) {
     pthread_create(&st, NULL, stopper, NULL);
     (void)xtc_app_run(APP);
     pthread_join(st, NULL);
-    xtc_blocking_shutdown();   /* as api_server_stop: the parked save finishes first */
-    xtc_app_destroy(APP);
+    xtc_app_destroy(APP);   /* waits for the save still parked on the pool */
     (void)xtc_inject_detach("davros.config.save");
     TEST_ASSERT_EQ(mode_of(g_path), 0600, "the saved config file is mode 0600");
     free(CTX);

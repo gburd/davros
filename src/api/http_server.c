@@ -561,6 +561,9 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_prompt_cache_pressure_drops_total Prompt-snapshot stores dropped for host memory pressure (Linux PSI).\n"
             "# TYPE davros_prompt_cache_pressure_drops_total counter\n"
             "davros_prompt_cache_pressure_drops_total %d\n"
+            "# HELP davros_memory_pressure_listener 1 while the Linux PSI memory-pressure listener runs (needs --prompt-cache-mb and PSI).\n"
+            "# TYPE davros_memory_pressure_listener gauge\n"
+            "davros_memory_pressure_listener %d\n"
             "# HELP davros_engine_restarts_total Times the scheduler was restarted after a crash.\n"
             "# TYPE davros_engine_restarts_total counter\n"
             "davros_engine_restarts_total %d\n"
@@ -576,6 +579,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             batch_core_preemptions(ctx->engine.core),
             (int)(xtc_res_used(&ctx->net_res, XTC_RES_FDS) > 0 ? xtc_res_used(&ctx->net_res, XTC_RES_FDS) - 1 : 0),
             atomic_load(&ctx->engine.pressure_drops),
+            ctx->pressure != NULL,
             engine_restarts(ctx),
             ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL,
             (unsigned long long)atomic_load(&ctx->engine.fence_waits));
@@ -3168,13 +3172,15 @@ static void *app_thread_main(void *arg) {
         kids[n_kids++] = services_spec(ctx, loop);
     }
     if (ok) ok = xtc_app_start(app, kids, n_kids) == XTC_OK;
-    /* Off where the OS has no PSI, and today for every non-root process:
-     * libxtc writes a /proc/pressure trigger only root may set
-     * (/tmp/libxtc-reports/11). */
+    /* libxtc watches the process's own cgroup v2 memory.pressure, else
+     * /proc/pressure/memory (150 ms of stall in 2 s); an unprivileged
+     * process may set that trigger. It is off only where the kernel has no
+     * PSI (XTC_E_NOSYS) or refuses the file (XTC_E_INVAL, XTC_E_IO). */
+    int prc = XTC_OK;
     if (ok && ctx->prompt_store.budget_bytes > 0 &&
-        xtc_slab_pressure_create(NULL, on_mem_pressure, ctx, &ctx->pressure) != XTC_OK)
-        fprintf(stderr, "[API] memory-pressure listener unavailable (libxtc PSI); the prompt "
-                        "cache is not shrunk under host memory pressure\n");
+        (prc = xtc_slab_pressure_create(NULL, on_mem_pressure, ctx, &ctx->pressure)) != XTC_OK)
+        fprintf(stderr, "[API] memory-pressure listener unavailable (%s); the prompt cache is not "
+                        "shrunk under host memory pressure\n", xtc_strerror(prc));
     pthread_mutex_lock(&as->mu);
     as->ready = ok ? 1 : -1;
     pthread_cond_broadcast(&as->cv);
@@ -3447,15 +3453,12 @@ void api_server_stop(ApiContext *ctx) {
     pthread_join(ctx->app_thread, NULL);
     (void)debug_tail_spill("shutdown");   /* the scheduler trace up to the drain */
     ctx->app_thread_started = 0;
-    /* A proc the drain does not cover (an xtc_svr, a request proc) can be
-     * parked in xtc_blocking_run: let every offload finish while its fiber
-     * still exists, or the pool thread completes into freed memory when
-     * xtc_app_destroy has freed the loop (/tmp/libxtc-reports/17). */
-    xtc_blocking_shutdown();
     /* The loop is stopped: a device job finishing from here reports on its
      * own thread (and nobody takes it), not through a fiber on a loop
      * about to be freed. */
     set_devices_loop(ctx, NULL);
+    /* Waits for a proc still parked in xtc_blocking_run (a save, an update
+     * check) before it frees the loop (libxtc 2.2.0, report 17). */
     if (ctx->app) xtc_app_destroy(ctx->app);   /* and its registry */
     ctx->app = NULL;
     ctx->engine.reg = NULL;

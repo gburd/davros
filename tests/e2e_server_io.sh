@@ -218,6 +218,13 @@ if [ -n "$PROMTOOL" ]; then
 else
     echo "  [SKIP] promtool not found (set PROMTOOL)"
 fi
+# The PSI listener starts as an unprivileged user (libxtc report 11), where
+# the kernel has PSI.
+if [ -r /proc/pressure/memory ] && [ "$(id -u)" != 0 ]; then
+    grep -q '^davros_memory_pressure_listener 1$' "$TMP/m.txt" \
+        && pass "/metrics: the memory-pressure listener runs as uid $(id -u)" \
+        || fail "memory-pressure listener: $(grep -E 'memory_pressure_listener|memory-pressure' "$TMP/m.txt" "$TMP/server.log" | head -2)"
+fi
 # Ten old segments from earlier runs: the spill keeps the newest eight.
 mkdir -p "$TMP/state/traces"
 for i in 0 1 2 3 4 5 6 7 8 9; do

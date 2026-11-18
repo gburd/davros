@@ -7,7 +7,6 @@
 
 #include <xtc.h>
 #include <xtc_app.h>
-#include <xtc_blocking.h>
 #include <xtc_future.h>
 
 #include <pthread.h>
@@ -83,9 +82,7 @@ int update_cli_start(const UpdateOptions *o, const char *current) {
 /* After the loop thread returned: frees what is left. */
 static void cli_free(UpdateCli *c) {
     pthread_join(c->thread, NULL);
-    /* Every offload has finished before the app goes (libxtc report 17). */
-    xtc_blocking_shutdown();
-    if (c->app) xtc_app_destroy(c->app);
+    if (c->app) xtc_app_destroy(c->app);   /* waits for the loop's offloads */
     free(c);
     g_cli = NULL;
 }
