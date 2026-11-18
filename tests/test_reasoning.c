@@ -10,8 +10,13 @@
 #include "reasoning/prompt_inject.h"
 #include "reasoning/thought_filter.h"
 #include "api/reasoning_split.h"
+#include "core/gguf_reader.h"
+#include "memory/mapped_file.h"
+#include "tokenizer/tokenizer.h"
+#include "tokenizer/tokenizer_gguf.h"
 #include "test_harness.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -256,6 +261,41 @@ static void test_think_prompt_open(void) {
   TEST_ASSERT(!think_prompt_open("say <think> then more text"), "text after the tag");
 }
 
+/* The reasoning budget forces the ids tokenizer_encode gives "</think>"
+ * (gen_session.c reasoning_budget_prepare): they must hold no BOS (the
+ * session adds BOS itself, at the prompt's start only) and decode back to
+ * the tag, on the vocabularies of the models that think. The model's
+ * vocabulary: DAVROS_TEST_MODEL (e.g. Qwen3-0.6B, Llama-3.2-1B); skipped
+ * without one. */
+static void test_budget_close_tag_ids(void) {
+  const char *path = getenv("DAVROS_TEST_MODEL");
+  if (!path || !*path) { printf("  (DAVROS_TEST_MODEL unset: model vocabulary skipped)\n"); return; }
+  MappedFile mf;
+  if (mapped_file_open(&mf, path) != TN_OK) { printf("  (cannot open %s: skipped)\n", path); return; }
+  GGUFHeader hdr;
+  Tokenizer t;
+  memset(&t, 0, sizeof(t));
+  if (gguf_read_header(&hdr, mf.data, mf.size) != TN_OK || tokenizer_load_from_gguf(&t, &hdr) != TN_OK) {
+    printf("  (no tokenizer in %s: skipped)\n", path);
+    mapped_file_close(&mf);
+    return;
+  }
+  int ids[16];
+  int n = tokenizer_encode(&t, "</think>", 8, ids, 16);
+  char back[64] = "";
+  int bos = 0;
+  for (int i = 0; i < n; i++) {
+    bos |= t.bos_token_id >= 0 && ids[i] == t.bos_token_id;
+    strncat(back, tokenizer_decode(&t, i ? ids[i - 1] : -1, ids[i]), sizeof(back) - strlen(back) - 1);
+  }
+  printf("  %s: \"</think>\" -> %d id(s), bos %d\n", path, n, t.bos_token_id);
+  TEST_ASSERT(n > 0 && !bos, "the forced </think> ids hold no BOS");
+  TEST_ASSERT(strcmp(back, "</think>") == 0, "and decode back to </think>");
+  tokenizer_free(&t);
+  gguf_header_free(&hdr);
+  mapped_file_close(&mf);
+}
+
 int main(void) {
   RUN_TEST(test_filter_init);
   RUN_TEST(test_filter_passthrough);
@@ -274,6 +314,7 @@ int main(void) {
   RUN_TEST(test_inject_zero_buffer);
   RUN_TEST(test_reason_split);
   RUN_TEST(test_think_prompt_open);
+  RUN_TEST(test_budget_close_tag_ids);
 
   TEST_SUMMARY();
 }
