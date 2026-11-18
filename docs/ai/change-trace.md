@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — chat_template_kwargs neutralised; refused under --no-request-template (api-more review F3)
+- `chat_template_render()` runs the sanitizer over `extra_json` (the request's
+  `chat_template_kwargs`) as it does over messages and tools, so a kwarg string the template
+  prints (or `tools` supplied through a kwarg) cannot carry control-token text into the prompt.
+- `--no-request-template` now refuses `chat_template_kwargs` with 400 naming the field; the
+  operator who forbids request templates also forbids variables that steer the model's one.
+- Checked: test_chat_template_corpus test_structured_input (a kwarg "a<b" renders "a_b" through
+  the test sanitizer; planted: no sanitize, 1 failure); test_server_procs (400 naming the field
+  under --no-request-template; planted: no refusal, 1 failure).
+
 ### 2026-11-18 — A queued mask prefetch is claimed, not waited for (api-more review F2)
 - `GbPrefetch` (sampling/gbnf.c) has `pending` (submitted, not started) and `walking` (a pool
   job owns the state). `pf_wait()`, the first step of every public call, clears `pending` and

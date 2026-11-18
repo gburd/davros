@@ -1207,6 +1207,11 @@ static int chat_job_build(ChatJob *cj, const char **why) {
         if (st != 0) return st;
         /* chat_template_kwargs render through the structured input, which
          * needs the messages as JSON. */
+        if (req->template_kwargs && !ctx->server_config.allow_request_template) {
+            *why = "chat_template_kwargs is not accepted: the server runs with --no-request-template";
+            cj->why_param = "chat_template_kwargs";
+            return 400;
+        }
         if (req->template_kwargs) {
             job->gp.template_kwargs = req->template_kwargs;
             if (!job->gp.messages_json) {

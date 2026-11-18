@@ -106,8 +106,12 @@ static void fake_exclusive(EngineJob *job, void *ud) {
     }
 }
 
+/* --no-request-template for the next server_up when 1. */
+static int g_no_request_template;
+
 static void server_up(int64_t drain_ns, int queue) {
     api_context_init(&CTX, g_cfg, NULL, NULL, NULL, g_tok, NULL);
+    CTX.server_config.allow_request_template = !g_no_request_template;
     CTX.server_config.web_ui = WEBUI_MODE_OFF;
     CTX.server_config.queue_size = queue;
     CTX.engine.run_exclusive = fake_exclusive;
@@ -493,6 +497,17 @@ static void tools_400s_name_their_param(void) {
         if (!ok) printf("    got %.300s\n", buf);
     }
     api_server_stop(&CTX);
+    /* Review F3: a server that refuses per-request templates refuses
+     * template variables too. */
+    g_no_request_template = 1;
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    int ok = post_read("/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],"
+                       "\"chat_template_kwargs\":{\"who\":\"x\"}}", buf, sizeof(buf)) &&
+             refused_naming(buf, "chat_template_kwargs");
+    TEST_ASSERT(ok, "--no-request-template: chat_template_kwargs gets 400 naming it");
+    if (!ok) printf("    got %.300s\n", buf);
+    api_server_stop(&CTX);
+    g_no_request_template = 0;
     g_cfg = NULL;
     g_tok = NULL;
 }

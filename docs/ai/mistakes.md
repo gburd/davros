@@ -33,6 +33,15 @@
 - Prevention: tests take temp paths from the harness, fault with what the platform's guard
   catches, and pace by deadlines, not by counting sleeps.
 
+### 2026-11-18 — Template variables skipped the control-token defence
+- `chat_template_kwargs` went into the template's global scope unsanitised, while messages and
+  tools went through `tokenizer_neutralize_control` (the 2026-10-22 defence). A kwarg string the
+  template prints, or a `tools` kwarg on a request without tools, put raw control-token text
+  into the prompt (api-more review F3).
+- Fix: the sanitizer runs over the extra variables too; `--no-request-template` refuses them.
+- Lesson: every new path from a request into the template renders through the sanitizer; check
+  `chat_template_render`'s inputs when adding one.
+
 ### 2026-11-18 — A stored conversation was readable by anyone who could count
 - `/v1/responses` stored each conversation under the response id, and ids were `<hex unix
   time>-<global counter>` (built for the cancel endpoint, where a guessed id could only cancel).

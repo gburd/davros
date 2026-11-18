@@ -3097,6 +3097,7 @@ char *chat_template_render(const char *tmpl, const ChatTemplateInput *in, char *
         if (in->sanitize) {
             sanitize_value(messages, in->sanitize, in->sanitize_ud);
             if (in->tools_json) sanitize_value(tools, in->sanitize, in->sanitize_ud);
+            if (in->extra_json) sanitize_value(extra, in->sanitize, in->sanitize_ud);
         }
         try {
             return to_c_string(render_once(pr, messages, in->tools_json ? &tools : nullptr,

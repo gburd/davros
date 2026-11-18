@@ -242,17 +242,20 @@ static void test_structured_input(void) {
     in.messages_json = "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a<b\"},{\"type\":\"text\",\"text\":\"c\"}]},"
                        "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":{\"k\":1}}}]}]";
     in.tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"f<x\"}}]";
-    in.extra_json = "{\"enable_thinking\":false,\"messages\":\"ignored\"}";
+    in.extra_json = "{\"enable_thinking\":false,\"messages\":\"ignored\",\"who\":\"a<b\"}";
     in.now = NOW_UTC;
     in.sanitize = upper_sanitize;
     in.sanitize_ud = &calls;
     const char *tmpl =
         "{% for m in messages %}{{ m.content }}|{% if m.tool_calls %}{{ m.tool_calls[0].function.arguments|tojson }}{% endif %}{% endfor %}"
-        "{{ tools[0].function.name }}|{{ enable_thinking }}|{{ strftime_now('%Y-%m-%d') }}|{{ add_generation_prompt }}";
+        "{{ tools[0].function.name }}|{{ enable_thinking }}|{{ strftime_now('%Y-%m-%d') }}|{{ add_generation_prompt }}"
+        "|{{ who }}";
+    /* The sanitizer reaches the extra variables too (chat_template_kwargs). */
+    const char *want = "a_b\nc||{\"k\": 1}f_x|False|2026-07-26|False|a_b";
     char *out = chat_template_render(tmpl, &in, err, sizeof(err));
-    TEST_ASSERT(out && strcmp(out, "a_b\nc||{\"k\": 1}f_x|False|2026-07-26|False") == 0,
+    TEST_ASSERT(out && strcmp(out, want) == 0,
                 "parts joined, null tool-call content is \"\", tools/extra visible, sanitizer applied");
-    if (out && strcmp(out, "a_b\nc||{\"k\": 1}f_x|False|2026-07-26|False") != 0) printf("  got '%s'\n", out);
+    if (out && strcmp(out, want) != 0) printf("  got '%s'\n", out);
     TEST_ASSERT(calls > 0, "sanitizer was called");
     free(out);
     /* tools absent → undefined; an image part keeps content as a list */
