@@ -5,6 +5,23 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-17 — A K-quant multi-vector dot with a runtime count ran slower than the row dot
+- wip/batch-rest item 1: `tn_dot_q4k_row_q8k_multi()` first took the vector count as a
+  runtime int; gcc kept the four per-vector accumulator pairs in memory, and one core of
+  arnold measured 0.7-0.8x the single-row dot at 1-2 vectors and only 1.2x at 4. The moe
+  bench (several cores, a loaded host) could not show it; an in-process kernel bench that
+  alternates the two methods on one pinned core did.
+- Fix: the kernel is `always_inline` and called with constant counts (4, 3, 2; one vector
+  goes to the row dot): 1.0x at 1, 1.15-1.4x at 2, 1.7-2.0x at 4.
+- Prevention: time a new SIMD kernel against the one it replaces in one process on one
+  pinned core, interleaved, before measuring it inside the model.
+
+### 2026-11-17 — A test whose fresh state hid a missing reset
+- wip/batch-rest item 4: the Mamba rows test prefilled sequence C from a freshly allocated
+  (zeroed) state, so a planted bug that skipped "a position-0 row clears its state" passed.
+- Fix: C's state runs an earlier request first; the plant then fails 4 checks.
+- Prevention: a test of a reset starts from a state that holds something to reset.
+
 ### 2026-11-17 — An unlocked matrix run's e2e servers spoiled another worker's measurement
 - The clang matrix for wip/nemotron ran on arnold outside the benchmark lock. Its e2e scripts
   start davros servers (SmolLM2) that use several cores for minutes; one ran at 465% CPU while
