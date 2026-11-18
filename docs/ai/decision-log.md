@@ -4,6 +4,15 @@
 > Read at session start. Last updated: 2026-11-17. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-18 — MLA and Mamba batched on per-slot caches, not the KV pool
+
+- DeepSeek-V2's MLA slots keep their latent and k_rope caches per state, addressed without a
+  block table, so they stay off the paged pool for now (no shared prefixes, no preemption).
+- Mamba's state does not grow with the context, so it has nothing to page; its slots keep the
+  conv and SSM state per sequence, and a request's first prompt row resets them.
+- `e2e_parallel.sh` skips its block-cache and small-pool checks when `/v1/config` reports
+  `kv_block_tokens` 0, instead of failing them for models that do not page.
+
 ### 2026-11-17 — Nemotron-H: a sequential Mamba-2 scan; experts used in place
 
 - The Mamba-2 mixer runs its scan one position at a time, not llama.cpp's chunked SSD form:

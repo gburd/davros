@@ -74,7 +74,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Block prefix cache, preemption | Y | Y | Y | P | N | Y (same scope as paged KV) | 3.3b, 3.3c |
 | Disk KV checkpoints that survive restarts | P (connectors) | Y (HiCache) | P | P (`--slot-save-path`) | Y | N | 3.15 |
 | Continuous batching, chunked prefill | Y | Y | Y | Y | P (fixed slots) | Y (dense, Qwen3, Mixtral, Qwen3-MoE) | 3.1 for the rest |
-| Batched forward for MoE, MLA, SSM, hybrids | Y | Y | Y | Y | Y (its models) | P (MoE, QK-norm; not MLA, SSM, hybrids) | 3.1 |
+| Batched forward for MoE, MLA, SSM, hybrids | Y | Y | Y | Y | Y (its models) | P (MoE, QK-norm, MLA, Mamba; not Qwen3.5 or Nemotron-H) | 3.1 |
 | Structured output (JSON schema, grammar) | Y | Y | Y | Y | N | Y (`json_schema`, GBNF inside; no regex/choice) | 3.5 |
 | Tools, reasoning parsers | Y | Y | Y | Y | Y | P (tools: Qwen, Llama 3, Mistral formats; no reasoning parser) | 3.4, 3.10 |
 | `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
@@ -184,8 +184,8 @@ After it, the order follows the measured gaps.
    drops 7.1 to 2.7 GB; a shared 1000-token prompt at c16 50.9 to 76.6 tok/s. Open: Qwen3 and
    device parts on the pool, and the c32 TTFT tail.)
 4. **Batched forward for every architecture** (3.1). (**MoE and QK-norm done 2026-11-16**:
-   Qwen3, Mixtral and Qwen3-MoE serve `--parallel` batched.) MLA, hybrid and SSM models still
-   serve one request at a time.
+   Qwen3, Mixtral and Qwen3-MoE serve `--parallel` batched; **MLA and Mamba 2026-11-18**.)
+   Qwen3.5's linear attention and the Nemotron-H hybrid stack still serve one request at a time.
 5. **Model coverage** (5.9): Gemma, Phi, GPT-OSS
    and embeddings, then DeepSeek-V3 and newer.
 6. **API surface** (3.4, 3.5, 3.10, 3.12): embeddings, reasoning, Responses and Anthropic
@@ -392,6 +392,15 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    before, 5.1/5.9 after, llama.cpp 6.2/7.2. Open: MLA (deepseek2), Qwen3.5 and Mamba; a
    K-quant multi-token expert kernel (Mixtral Q4_K TPOT at c4 512 ms against llama.cpp's 257);
    Qwen3 attention at c4+ (F32 KV, heads re-read KV).)
+   (**2026-11-18**, d2dedf1 .. 44fabfa and the review fixes: a Q4_K/Q6_K expert row is decoded
+   once for up to four of the rows that picked it, with each output's single-row bits (Q4_K
+   1.7-1.9x, Q6_K 2.0x per vector at 4 vectors); Qwen3 reads each KV row once per GQA group
+   (decode after a 700-token prompt 23.2 -> 25.4 tok/s, 6 rounds); DeepSeek-V2 (MLA) and Mamba
+   run several sequences per step. arnold, one round each under load: mamba-130m Q8_0 c1/c4/c16
+   12.3/9.9/8.6 -> 36.7/52.7/57.5 tok/s (llama.cpp refuses the file); DeepSeek-V2-Lite c1/c4
+   22.3/22.1 -> 24.3/29.3 on floki. Open: Qwen3.5's rows path; a shared-decode VNNI Q4_K
+   multi-dot; prompt chunks crowding decode steps for MoE/MLA at c4+ (DSV2-Lite c4 TPOT about
+   1 s with 256-token prompts); a multi-round A/B for the MoE and MLA commits (review F6).)
 2. Batched GEMM kernels for every weight format and for prefill. (L)
 3. a. Paged KV pool: fixed-size blocks, per-sequence block table, on-demand growth, attention
    kernels reading through the table (dense, GQA, MLA, int8/int4 KV). Greedy text identical to
