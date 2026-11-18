@@ -85,32 +85,47 @@ static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
     float *out0 = a->out_all + (size_t)k * a->q_width + (size_t)h0 * head_dim;
     float *att = a->att + (size_t)thread_id * (size_t)g * (size_t)a->att_stride;
     const int valid_ctx = sw_valid_count(&s->sw, tok_pos);
-    /* Contiguous: this KV head's rows start here (NULL: paged, row by row). */
-    const float *kh0 = s->kv_table ? NULL : q3_k(s, layer, kh, 0, a->n_kv_h, head_dim);
-    const float *vh0 = s->kv_table ? NULL : q3_v(s, layer, kh, 0, a->n_kv_h, head_dim);
+    /* Without a sliding-window wrap the t-th attended position is t, and
+     * rows follow one another to the end of t's block (paged) or of the
+     * context: one row lookup per run, as attention.c's head_rows. */
+    const int linear = tok_pos < s->sw.window_size;
 
     /* Step 1: scores of every head in the group, one K row at a time. */
-    for (int t = 0; t < valid_ctx; t++) {
-        int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
-        int mapped_t = sw_map_position(&s->sw, hist);
-        const float *krow = kh0 ? kh0 + (size_t)mapped_t * head_dim
-                                : q3_k(s, layer, kh, mapped_t, a->n_kv_h, head_dim);
-        for (int j = 0; j < g; j++)
-            att[(size_t)j * a->att_stride + t] =
-                tn_vec_dot(q0 + (size_t)j * head_dim, krow, head_dim) * a->inv_sqrt_hd;
+    for (int t = 0; t < valid_ctx; ) {
+        int n = 1;
+        const float *krow;
+        if (linear) {
+            int run = kv_run(s, t);
+            n = run < valid_ctx - t ? run : valid_ctx - t;
+            krow = q3_k(s, layer, kh, t, a->n_kv_h, head_dim);
+        } else {
+            krow = q3_k(s, layer, kh, sw_map_position(&s->sw, tok_pos - valid_ctx + 1 + t),
+                        a->n_kv_h, head_dim);
+        }
+        for (int r = 0; r < n; r++, t++, krow += head_dim)
+            for (int j = 0; j < g; j++)
+                att[(size_t)j * a->att_stride + t] =
+                    tn_vec_dot(q0 + (size_t)j * head_dim, krow, head_dim) * a->inv_sqrt_hd;
     }
     for (int j = 0; j < g; j++) tn_softmax(att + (size_t)j * a->att_stride, valid_ctx);
 
     /* Step 2: each head's weighted sum of the V rows, one V row at a time. */
     memset(out0, 0, (size_t)g * (size_t)head_dim * sizeof(float));
-    for (int t = 0; t < valid_ctx; t++) {
-        int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
-        int mapped_t = sw_map_position(&s->sw, hist);
-        const float *vrow = vh0 ? vh0 + (size_t)mapped_t * head_dim
-                                : q3_v(s, layer, kh, mapped_t, a->n_kv_h, head_dim);
-        for (int j = 0; j < g; j++)
-            tn_vec_saxpy(out0 + (size_t)j * head_dim, att[(size_t)j * a->att_stride + t], vrow,
-                         head_dim);
+    for (int t = 0; t < valid_ctx; ) {
+        int n = 1;
+        const float *vrow;
+        if (linear) {
+            int run = kv_run(s, t);
+            n = run < valid_ctx - t ? run : valid_ctx - t;
+            vrow = q3_v(s, layer, kh, t, a->n_kv_h, head_dim);
+        } else {
+            vrow = q3_v(s, layer, kh, sw_map_position(&s->sw, tok_pos - valid_ctx + 1 + t),
+                        a->n_kv_h, head_dim);
+        }
+        for (int r = 0; r < n; r++, t++, vrow += head_dim)
+            for (int j = 0; j < g; j++)
+                tn_vec_saxpy(out0 + (size_t)j * head_dim, att[(size_t)j * a->att_stride + t], vrow,
+                             head_dim);
     }
 }
 
