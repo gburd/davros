@@ -274,7 +274,7 @@ justified by a measurement, and every libxtc facility that fits a davros job is 
 libxtc lacks something, the gap goes upstream as a report (`/tmp/libxtc-reports/`) and davros
 waits for the fix rather than building its own (decision log 2026-11-11).
 
-1. P0 (**done 2026-11-09**): libxtc as a submodule pinned to `v2.1.2`, built per variant;
+1. P0 (**done 2026-11-09**; pin moved to 2.2.0 on 2026-11-18): libxtc as a submodule pinned to `v2.1.2`, built per variant;
    `xtc_app` skeleton; no behaviour change.
 2. P1+P2 (one release, **done 2026-11-09**): HTTP on fibers with read deadlines and a
    connection cap; one supervised `engine` proc that replaces `generation_mutex`, `GenQueue`,
@@ -677,6 +677,16 @@ thread completion seam (U7); 07 `xtc_proc_wait_fd` cannot ignore mail; 08 no wai
 no blocking send from threads, no mailbox-room notification; 09 `xtc_log` reads unwritten
 slots; 10 no `xtc_demonitor`; 11 the PSI memory-pressure listener cannot start without root.
 An index is in `/tmp/libxtc-reports/README.md`.
+
+**2026-11-18: libxtc answered every report** (reply in
+`/scratch/davros/libxtc-reply-2026-11-17.md`): 2.2.0 fixes or adds all of U1, U3-U5, U7-U9
+and reports 01-18, except the `xtc_batch` admission hook (deferred) and a few small asks it
+declined with reasons. davros pins 2.2.0 (libxtc main `2e2e10b0`) and adopts it one report per
+commit: 14 (`/debug/runtime` findings) and 16 (reclaim under ASan) are done; the supervision
+tree (02, 05, 08, 10, 12, 15, 17), Prometheus histograms (04), names, labels and fd-only waits
+(03, 07) are in progress; then the simulation seam (06), `xtc_logf` (09) and an `xtc_batch`
+trial for the batch core (18, measured with `--enable-sched-policy` on and off). U2 and U6
+are still open.
 
 libxtc facilities planned for later stages (catalogue in
 `/scratch/davros/libxtc-review/catalog.md`): `xtc_rcu` for model and LoRA hot-swap (readers

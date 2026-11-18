@@ -1,8 +1,23 @@
 # Decision Log — davros
 
 > Timestamped architectural / tooling / workflow / process decisions. Newest first.
-> Read at session start. Last updated: 2026-11-17. Entries before 2026-11-08 were written for
+> Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
+
+### 2026-11-18 — libxtc 2.2.0: pin main before the tag, adopt one report per commit
+
+- The submodule moves from v2.1.2 to libxtc main at `2e2e10b0`, the 2.2.0 line, before 2.2.0
+  is tagged: it carries every fix and API davros asked for in reports 01-18, and davros is the
+  consumer that will show whether they hold. The pin moves to the v2.2.0 tag when it exists.
+  2.1.3 (the LTS) was the alternative: the same fixes with no new API, so none of the
+  workarounds could go.
+- Each report's adoption is its own commit that deletes the davros workaround it replaces
+  (the reaper child, the name-registration retry loop, the restart poll, the delivery timer,
+  the svr keeper, davros's histograms, the tuning capture logger, the ASan reclaim exemption,
+  the device-ops seam), with the test that covers it.
+- `xtc_batch` (report 18) needs `--enable-sched-policy`, which changes every program's run-queue
+  path and which libxtc has not measured; davros tries the batch core on it behind an A/B
+  before deciding.
 
 ### 2026-11-18 — MLA and Mamba batched on per-slot caches, not the KV pool
 
