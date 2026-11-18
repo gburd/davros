@@ -15,11 +15,15 @@ DavrosStats davros_stats;
 /* Step bounds in seconds: 0.5 ms to 10 s (a 135M model's decode step through
  * a large model's long prompt chunk). Hand-off and pool-wait bounds in ns,
  * 1 us to 1 s: either above a few ms means the device or pool thread was
- * busy. */
+ * busy. A device's idle gap between steps (engine overhead) in seconds:
+ * 10 us to 100 ms. */
 static const double STEP_BOUNDS[] = { 0.0005, 0.001, 0.0025, 0.005, 0.0075, 0.01, 0.025, 0.05,
                                       0.075, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0 };
 static const double WAIT_BOUNDS_NS[] = { 1e3, 2.5e3, 5e3, 1e4, 2.5e4, 5e4, 1e5, 2.5e5, 5e5, 1e6,
                                          2.5e6, 5e6, 1e7, 2.5e7, 5e7, 1e8, 2.5e8, 5e8, 1e9 };
+static const double GAP_BOUNDS[] = { 0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001,
+                                       0.0025, 0.005, 0.01, 0.025, 0.05, 0.1 };
+static const double ROW_BOUNDS[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192 };
 #define N_OF(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 int davros_hist_create(const char *name, const char *help, const double *bounds, int n,
@@ -39,8 +43,9 @@ int davros_hist_create(const char *name, const char *help, const double *bounds,
 
 /* A histogram the record sites feed nanoseconds (xtc_hist_record), shown
  * in seconds. */
-static int ns_hist_create(const char *name, const char *help, xtc_hist_t **out) {
-    int rc = davros_hist_create(name, help, WAIT_BOUNDS_NS, N_OF(WAIT_BOUNDS_NS), out);
+static int ns_hist_create(const char *name, const char *help, const double *bounds_ns, int n,
+                          xtc_hist_t **out) {
+    int rc = davros_hist_create(name, help, bounds_ns, n, out);
     return rc == XTC_OK ? xtc_hist_set_scale(*out, 1e-9) : rc;
 }
 
@@ -52,11 +57,25 @@ int davros_stats_init(void) {
     if (rc == XTC_OK)
         rc = ns_hist_create("davros_device_handoff_seconds",
             "Seconds from the engine submitting a job to the device thread starting it.",
-            &davros_stats.handoff);
+            WAIT_BOUNDS_NS, N_OF(WAIT_BOUNDS_NS), &davros_stats.handoff);
     if (rc == XTC_OK)
         rc = ns_hist_create("davros_blocking_pool_wait_seconds",
             "Seconds from a server proc's blocking-pool call to a pool thread starting it.",
-            &davros_stats.pool_wait);
+            WAIT_BOUNDS_NS, N_OF(WAIT_BOUNDS_NS), &davros_stats.pool_wait);
+    if (rc == XTC_OK)
+        rc = davros_hist_create("davros_iteration_tokens",
+            "Tokens (rows) per batched engine step: decode rows plus prompt chunks.",
+            ROW_BOUNDS, N_OF(ROW_BOUNDS), &davros_stats.step_rows);
+    if (rc == XTC_OK)
+        rc = davros_hist_create("davros_device_idle_gap_seconds",
+            "Per gap: seconds the device sat idle between a step's completion and the next "
+            "submit, while requests waited or ran.",
+            GAP_BOUNDS, N_OF(GAP_BOUNDS), &davros_stats.idle_gap);
+    if (rc == XTC_OK)
+        rc = davros_hist_create("davros_gpu_step_gap_seconds",
+            "Per GPU step that followed another: seconds the GPU sat idle from the previous "
+            "step's end to this one's start (GPU clock): fence wake-up, collect, sampling, "
+            "planning, submit.", GAP_BOUNDS, N_OF(GAP_BOUNDS), &davros_stats.gpu_gap);
     if (rc == XTC_OK) {
         const char *w = getenv("DAVROS_POOL_WINDOW");
         int n = w && atoi(w) > 0 ? atoi(w) : DAVROS_POOL_WINDOW_DEFAULT;
@@ -70,6 +89,9 @@ void davros_stats_fini(void) {
     xtc_hist_destroy(davros_stats.step);
     xtc_hist_destroy(davros_stats.handoff);
     xtc_hist_destroy(davros_stats.pool_wait);
+    xtc_hist_destroy(davros_stats.step_rows);
+    xtc_hist_destroy(davros_stats.idle_gap);
+    xtc_hist_destroy(davros_stats.gpu_gap);
     if (davros_stats.pool_credit) xtc_credit_destroy(davros_stats.pool_credit);
     memset(&davros_stats, 0, sizeof(davros_stats));
 }

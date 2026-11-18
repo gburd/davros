@@ -669,18 +669,6 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             len = strlen(buf);
         }
     }
-    /* 2026-11-10 serving metrics and engine internals. */
-    (void)metrics_render_serving(&ctx->metrics, buf, METRICS_CAP, &len);
-    (void)hist_render(&ctx->engine.step_rows, "davros_iteration_tokens",
-                      "Tokens (rows) per batched engine step: decode rows plus prompt chunks.",
-                      buf, METRICS_CAP, &len);
-    (void)hist_render(&ctx->engine.idle_gap, "davros_device_idle_gap_seconds",
-                      "Per gap: seconds the device sat idle between a step's completion and the next submit, while requests waited or ran.",
-                      buf, METRICS_CAP, &len);
-    if (ctx->gpu_part && ctx->gpu_ops->step_gaps(ctx->gpu_dev))
-        (void)hist_render(ctx->gpu_ops->step_gaps(ctx->gpu_dev), "davros_gpu_step_gap_seconds",
-                          "Per GPU step that followed another: seconds the GPU sat idle from the previous step's end to this one's start (GPU clock): fence wake-up, collect, sampling, planning, submit.",
-                          buf, METRICS_CAP, &len);
     xtc_mailbox_stats_t mb = XTC_MAILBOX_STATS_INIT;
     if (len < METRICS_CAP &&
         xtc_proc_mailbox_stats(engine_pid(ctx), &mb) == XTC_OK)

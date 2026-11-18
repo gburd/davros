@@ -217,7 +217,6 @@ set(CORE_SOURCES
     src/core/sha256.c
     src/core/os_random.c
     src/core/text_file.c
-    src/core/hist.c
     src/core/calibration.c
     src/core/mla_run_state.c
     src/core/moe_config.c
@@ -560,7 +559,7 @@ elseif(DAVROS_VULKAN)
 endif()
 if(DAVROS_VULKAN)
     set(VK_MODULE_SOURCES ${GPU_SOURCES} ${VK_SHADERS_C})
-    add_library(davros-vulkan MODULE ${VK_MODULE_SOURCES} src/core/hist.c)
+    add_library(davros-vulkan MODULE ${VK_MODULE_SOURCES})
     # davros-vulkan.so; davros-vulkan.dll on Windows (backend.c loads either).
     set_target_properties(davros-vulkan PROPERTIES PREFIX ""
                           C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON

@@ -28,11 +28,10 @@
  * Threading: a backend's functions run on the engine's device thread, one
  * caller per DvPart. begin may return a pollable fence (a GPU's sync_file);
  * the caller waits on it (libxtc parks a fiber on it) and then calls end.
- * busy and step_gaps may be read from any thread (metrics).
+ * busy may be read from any thread (metrics).
  */
 
 #include "core/config.h"
-#include "core/hist.h"
 #include "core/moe_config.h"
 #include "core/weights.h"
 
@@ -43,9 +42,9 @@
 
 /* Bumped whenever DvHost, DvBackendOps or the types defined here change
  * layout or meaning; a module built for another ABI is refused. The model
- * structs the ops read (Config, TransformerWeights, MoEConfig, Hist) change
+ * structs the ops read (Config, TransformerWeights, MoEConfig) change
  * far more often than anyone would bump this: DvBuild covers them. */
-#define DV_BACKEND_ABI 3
+#define DV_BACKEND_ABI 4
 #define DV_BACKEND_ENTRY_SYMBOL "davros_backend_entry"
 
 /* The build a binary or module comes from: the davros version string
@@ -72,15 +71,14 @@ typedef struct {
     uint32_t    config_size;       /* sizeof(Config) */
     uint32_t    weights_size;      /* sizeof(TransformerWeights) */
     uint32_t    moe_config_size;   /* sizeof(MoEConfig) */
-    uint32_t    hist_size;         /* sizeof(Hist) (step_gaps) */
     const char *id;                /* DV_BUILD_ID */
 } DvBuild;
 
 #define DV_BUILD_THIS { (uint32_t)sizeof(Config), (uint32_t)sizeof(TransformerWeights), \
-                        (uint32_t)sizeof(MoEConfig), (uint32_t)sizeof(Hist), DV_BUILD_ID }
+                        (uint32_t)sizeof(MoEConfig), DV_BUILD_ID }
 
-/* What the host gives a module: its build, and the few model-format
- * helpers a device needs to read the host's weights. */
+/* What the host gives a module: its build, the few model-format helpers a
+ * device needs to read the host's weights, and where its measurements go. */
 typedef struct {
     uint32_t size;                  /* sizeof(DvHost) */
     uint32_t abi;                   /* DV_BACKEND_ABI */
@@ -92,6 +90,10 @@ typedef struct {
      * none), as math/rope.h rope_precompute_freqs_ff. */
     void (*rope_freqs)(float *out, int head_dim, float theta, const float *factors,
                        int n_factors);
+    /* One GPU step that followed another: seconds the device sat idle from
+     * the previous step's end to this one's start, on the device's clock
+     * (/metrics davros_gpu_step_gap_seconds). Device thread. */
+    void (*step_gap)(double seconds);
 } DvHost;
 
 /* The layer range a DvPart holds and the batch shape it serves. */
@@ -163,8 +165,6 @@ typedef struct {
     /* Device time inside steps and the number of steps, since part_create. */
     void        (*busy)(const DvDevice *d, unsigned long long *busy_ns,
                         unsigned long long *steps);
-    /* Idle time between consecutive steps (NULL when not measured). */
-    const Hist *(*step_gaps)(const DvDevice *d);
 } DvBackendOps;
 
 /* The function a module exports under DV_BACKEND_ENTRY_SYMBOL. Returns its
@@ -184,11 +184,10 @@ static inline int dv_host_refused(const DvHost *host, uint32_t abi, const DvBuil
         return 1;
     }
     const DvBuild *h = &host->build;
-    static const char *const name[4] = { "Config", "TransformerWeights", "MoEConfig", "Hist" };
-    const uint32_t want[4] = { mine->config_size, mine->weights_size, mine->moe_config_size,
-                               mine->hist_size };
-    const uint32_t got[4] = { h->config_size, h->weights_size, h->moe_config_size, h->hist_size };
-    for (int i = 0; i < 4; i++)
+    static const char *const name[3] = { "Config", "TransformerWeights", "MoEConfig" };
+    const uint32_t want[3] = { mine->config_size, mine->weights_size, mine->moe_config_size };
+    const uint32_t got[3] = { h->config_size, h->weights_size, h->moe_config_size };
+    for (int i = 0; i < 3; i++)
         if (want[i] != got[i]) {
             snprintf(err, err_cap, "built against a %s of %u bytes, this davros has %u: rebuild "
                      "the module with this davros", name[i], (unsigned)want[i], (unsigned)got[i]);

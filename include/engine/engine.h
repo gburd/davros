@@ -39,7 +39,6 @@
  * a fault there cannot be unwound safely, so it aborts the process.
  */
 
-#include "core/hist.h"
 #include "engine/batch_core.h"
 #include "engine/device_worker.h"
 #include "transformer/generate.h"
@@ -215,14 +214,10 @@ typedef struct EngineShared {
     atomic_int                recovering;    /* 1 between a restart and the device going idle */
     atomic_int                hung;          /* a device job passed step_timeout_s */
     atomic_int                pressure_drops; /* prompt stores dropped for memory pressure */
-    /* Batched steps (one batch_core_iterate each): rows (tokens through the
-     * forward pass). hist_init'd by engine_main on first start. The step's
-     * duration goes to davros_stats.step (runtime/rt_stats.h). */
-    Hist                      step_rows;
     /* Device idle while the engine had work for it, from a step's
      * completion to the next submit (davros_device_idle_with_work_*):
-     * per-gap histogram and running total. */
-    Hist                      idle_gap;
+     * running total. Each gap, and each batched step's duration and rows,
+     * go to davros_stats (runtime/rt_stats.h). */
     atomic_llong              idle_with_work_ns[ENGINE_MAX_DEVICES];
     atomic_int                shutdown;      /* sticky */
 } EngineShared;

@@ -21,6 +21,7 @@
 #include "backend/backend.h"
 
 #include "math/rope.h"
+#include "runtime/rt_stats.h"
 #include "transformer/embedding.h"
 
 #include <errno.h>
@@ -75,8 +76,10 @@ static int path_is_absolute(const char *p) { return p[0] == '/'; }
 
 #define MAX_CACHED 8
 
+static void step_gap(double seconds) { xtc_hist_record_value(davros_stats.gpu_gap, seconds); }
+
 static const DvHost g_host = {
-    sizeof(DvHost), DV_BACKEND_ABI, DV_BUILD_THIS, embed_token, rope_precompute_freqs_ff,
+    sizeof(DvHost), DV_BACKEND_ABI, DV_BUILD_THIS, embed_token, rope_precompute_freqs_ff, step_gap,
 };
 
 const DvHost *dv_backend_host(void) { return &g_host; }

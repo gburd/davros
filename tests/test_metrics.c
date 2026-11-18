@@ -8,7 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "api/metrics.h"
-#include "core/hist.h"
 
 #define PASS(name)  printf("[PASS] %s\n", name)
 #define FAIL(name, msg) do { printf("[FAIL] %s: %s\n", name, msg); g_failures++; } while(0)
@@ -83,49 +82,56 @@ static void test_tiny_buffer_stays_terminated(void) {
     PASS("tiny_buffer_stays_terminated");
 }
 
-/* 2026-11-10: Prometheus histogram semantics: le is inclusive, buckets are
- * cumulative and non-decreasing, +Inf equals _count, _sum adds up. */
-static void test_hist_semantics(void) {
-    static const double b[] = { 0.1, 0.5, 1.0 };
-    Hist h;
-    hist_init(&h, b, 3);
-    const double v[] = { 0.05, 0.1, 0.2, 0.5, 0.7, 1.0, 3.0, -1.0 };
-    for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) hist_observe(&h, v[i]);
-    char buf[2048];
-    size_t len = 0;
-    if (hist_render(&h, "t_h", "help", buf, sizeof(buf), &len) != 0) { FAIL("hist_semantics", "render failed"); return; }
-    /* <=0.1: 0.05, 0.1, -1 (as 0) = 3; <=0.5: +0.2, 0.5 = 5; <=1: +0.7, 1.0 = 7; +Inf 8 */
-    const char *want[] = { "# TYPE t_h histogram", "t_h_bucket{le=\"0.1\"} 3\n", "t_h_bucket{le=\"0.5\"} 5\n",
-                           "t_h_bucket{le=\"1\"} 7\n", "t_h_bucket{le=\"+Inf\"} 8\n", "t_h_count 8\n",
-                           "t_h_sum 5.550000\n" };
-    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++)
-        if (!strstr(buf, want[i])) { printf("%s", buf); FAIL("hist_semantics", want[i]); return; }
-    PASS("hist_semantics");
+/* xtc_metrics_write_prometheus's sink: the page into a 64 KiB buffer. */
+static int append(const char *page, size_t n, void *user) {
+    char *dst = (char *)user;
+    if (n >= 65536) return -1;
+    memcpy(dst, page, n);
+    dst[n] = '\0';
+    return 0;
 }
 
-/* The serving block renders every histogram and stays terminated when the
- * buffer is too small. */
+/* The serving histograms are libxtc fixed-bound histograms with vLLM's
+ * bounds: le is inclusive, buckets are cumulative, +Inf equals _count, a
+ * negative value counts as 0, and the token counts land in their own
+ * family. The rejections by code stay in metrics_render. */
 static void test_serving_render(void) {
     MetricsState *m = new_metrics();
-    MetricsRequest r = { 0.2, 1.4, 0.05, 37, 7, 30, 1 };
+    MetricsRequest r = { 0.2, 1.5, 0.05, 37, 7, 30, 1 };
     metrics_record_generation(m, &r);
-    metrics_record_itl(m, 0.2);
+    /* Exact in binary, so the per-CPU shard sums add up the same in any order. */
+    const double itl[] = { 0.00390625, 0.0078125, 0.125, 3.0, -1.0 };
+    for (size_t i = 0; i < sizeof(itl) / sizeof(itl[0]); i++) metrics_record_itl(m, itl[i]);
     metrics_record_rejection(m, 429);
-    char *buf = (char *)malloc(32768);
-    size_t len = 0;
-    int rc = metrics_render_serving(m, buf, 32768, &len);
-    const char *want[] = { "davros_time_to_first_token_seconds_count 1", "davros_e2e_request_latency_seconds_bucket{le=\"1.5\"} 1",
-                           "davros_request_time_per_output_token_seconds_count 1", "davros_inter_token_latency_seconds_count 1",
-                           "davros_admission_rejections_total{code=\"429\"} 1", "davros_request_generation_tokens_bucket{le=\"8\"} 1" };
-    int ok = rc == 0 && xtc_counter_read(m->prefix_cache_hits_total) == 30 &&
-             xtc_counter_read(m->prefix_cache_queries_total) == 37;
+    char *page = (char *)malloc(65536);
+    int ok = page && xtc_metrics_write_prometheus(append, page) > 0;
+    char buf[2048];
+    metrics_render(m, buf, sizeof(buf));
+    /* ITL <=0.005: 2^-8 and -1 (as 0); <=0.01: + 2^-7; <=0.15: + 0.125; 3.0 in le="5.0". */
+    const char *want[] = { "# TYPE davros_time_to_first_token_seconds histogram\n",
+                           "# HELP davros_time_to_first_token_seconds Seconds from",
+                           "davros_time_to_first_token_seconds_bucket{le=\"0.1\"} 0\n",
+                           "davros_time_to_first_token_seconds_bucket{le=\"0.25\"} 1\n",
+                           "davros_time_to_first_token_seconds_count 1\n",
+                           "davros_e2e_request_latency_seconds_bucket{le=\"1.5\"} 1\n",
+                           "davros_request_time_per_output_token_seconds_count 1\n",
+                           "davros_inter_token_latency_seconds_bucket{le=\"0.005\"} 2\n",
+                           "davros_inter_token_latency_seconds_bucket{le=\"0.01\"} 3\n",
+                           "davros_inter_token_latency_seconds_bucket{le=\"0.1\"} 3\n",
+                           "davros_inter_token_latency_seconds_bucket{le=\"0.15\"} 4\n",
+                           "davros_inter_token_latency_seconds_bucket{le=\"2.5\"} 4\n",
+                           "davros_inter_token_latency_seconds_bucket{le=\"5.0\"} 5\n",
+                           "davros_inter_token_latency_seconds_bucket{le=\"+Inf\"} 5\n",
+                           "davros_inter_token_latency_seconds_sum 3.13671875\n",
+                           "davros_inter_token_latency_seconds_count 5\n",
+                           "davros_request_generation_tokens_bucket{le=\"8.0\"} 1\n",
+                           "davros_request_prompt_tokens_sum 37.0\n" };
     for (size_t i = 0; ok && i < sizeof(want) / sizeof(want[0]); i++)
-        if (!strstr(buf, want[i])) { printf("missing: %s\n", want[i]); ok = 0; }
-    char small[300];
-    len = 0;
-    int trc = metrics_render_serving(m, small, sizeof(small), &len);
-    if (trc != -1 || strlen(small) >= sizeof(small)) ok = 0;
-    free(buf);
+        if (!strstr(page, want[i])) { printf("missing: %s", want[i]); ok = 0; }
+    ok = ok && strstr(buf, "davros_admission_rejections_total{code=\"429\"} 1\n") &&
+         xtc_counter_read(m->prefix_cache_hits_total) == 30 &&
+         xtc_counter_read(m->prefix_cache_queries_total) == 37;
+    free(page);
     if (ok) PASS("serving_render"); else FAIL("serving_render", "see above");
 }
 
@@ -145,14 +151,6 @@ static int reg_cb(const char *name, xtc_metric_kind_t kind, const void *h, void 
         if (h == mine[i] && strncmp(name, "davros_", 7) == 0) w->n_davros++;
     if (h == m->tokens_generated_total && kind == XTC_METRIC_COUNTER)
         w->tokens = (long long)xtc_counter_read((const xtc_counter_t *)h);
-    return 0;
-}
-
-static int append(const char *page, size_t n, void *user) {
-    char *dst = (char *)user;
-    if (n >= 65536) return -1;
-    memcpy(dst, page, n);
-    dst[n] = '\0';
     return 0;
 }
 
@@ -188,7 +186,6 @@ static void test_libxtc_registry(void) {
 
 int main(void) {
     printf("=== Phase 22 Metrics Tests ===\n");
-    test_hist_semantics();
     test_serving_render();
     test_render_shape();
     test_counters_reflect_increments();

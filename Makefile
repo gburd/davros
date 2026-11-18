@@ -103,8 +103,8 @@ OBJS     := $(patsubst src/%.c,   build/%.o, $(SRCS)) \
             $(patsubst src/%.cpp, build/%.o, $(CXX_SRCS))
 
 # ── Vulkan backend module (2026-11-11; a module since 2026-11-15) ────────────
-# `make VULKAN=1` builds build/davros-vulkan.so beside the binary: src/gpu/
-# plus core/hist.c, -fPIC, every symbol hidden but the entry, linked against
+# `make VULKAN=1` builds build/davros-vulkan.so beside the binary: src/gpu/,
+# -fPIC, every symbol hidden but the entry, linked against
 # libvulkan; the binary links no Vulkan (dv_backend_load dlopens the module).
 # Shaders (src/gpu/shaders/*.comp) are compiled with glslc to SPIR-V and
 # embedded by tools/spv_to_c.py. VK_HEADERS / VK_LOADER may point at a
@@ -118,11 +118,10 @@ SHADERS   := $(wildcard src/gpu/shaders/*.comp)
 VK_CFLAGS  = -DDAVROS_HAS_VULKAN -Ibuild/gpu $(if $(VK_HEADERS),-I$(VK_HEADERS)/include)
 VK_LIBS    = $(if $(VK_LOADER),-L$(VK_LOADER)/lib -Wl$(comma)-rpath$(comma)$(VK_LOADER)/lib) -lvulkan
 VK_MOD     := build/davros-vulkan.so
-VK_MOD_OBJS := $(patsubst src/%.c,build/vkmod/%.o,$(wildcard src/gpu/*.c) src/core/hist.c) \
+VK_MOD_OBJS := $(patsubst src/%.c,build/vkmod/%.o,$(wildcard src/gpu/*.c)) \
                build/vkmod/gpu/vk_shaders.o
-# What a test that drives vk_* directly links besides $(LIB_OBJS): the
-# module's objects without its copy of core/hist.o.
-VK_TEST_OBJS := $(filter-out build/vkmod/core/hist.o,$(VK_MOD_OBJS))
+# What a test that drives vk_* directly links besides $(LIB_OBJS).
+VK_TEST_OBJS := $(VK_MOD_OBJS)
 
 build/gpu/%.spv: src/gpu/shaders/%.comp src/gpu/shaders/common.glsl
 	@mkdir -p $(dir $@)

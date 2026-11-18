@@ -4,8 +4,28 @@
  */
 
 #include "api/metrics.h"
+#include "runtime/rt_stats.h"
+
 #include <stdio.h>
 #include <string.h>
+
+/* vLLM's bucket sets (vllm/v1/metrics/loggers.py), extended downward where a
+ * CPU engine on small models reaches below vLLM's first bucket. */
+static const double TTFT_BOUNDS[] = { 0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75,
+                                      1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0, 160.0, 640.0, 2560.0 };
+static const double ITL_BOUNDS[] = { 0.001, 0.0025, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15,
+                                     0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0 };
+static const double E2E_BOUNDS[] = { 0.1, 0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0,
+                                     40.0, 50.0, 60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 7680.0 };
+static const double TOKEN_BOUNDS[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192 };
+#define N_OF(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* A histogram in libxtc's registry; NULL on failure (it records nothing). */
+static xtc_hist_t *hist(const char *name, const char *help, const double *bounds, int n) {
+    xtc_hist_t *h = NULL;
+    (void)davros_hist_create(name, help, bounds, n, &h);
+    return h;
+}
 
 /* A counter in libxtc's registry with its # HELP text; NULL when either
  * step fails (the counter then counts nothing and is not shown). */
@@ -34,13 +54,20 @@ void metrics_init(MetricsState *m) {
     m->generations_cancelled_total = counter("davros_generations_cancelled_total",
         "Total generations stopped via the cancel endpoint.");
     m->start_time = time(NULL);
-    hist_init(&m->ttft, HIST_BOUNDS_TTFT, HIST_N_TTFT);
-    hist_init(&m->itl, HIST_BOUNDS_ITL, HIST_N_ITL);
-    hist_init(&m->e2e, HIST_BOUNDS_E2E, HIST_N_E2E);
-    hist_init(&m->queue_time, HIST_BOUNDS_E2E, HIST_N_E2E);
-    hist_init(&m->tpot, HIST_BOUNDS_ITL, HIST_N_ITL);
-    hist_init(&m->prompt_tokens, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
-    hist_init(&m->generation_tokens, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
+    m->ttft = hist("davros_time_to_first_token_seconds",
+        "Seconds from a generation request's arrival to its first token.", TTFT_BOUNDS, N_OF(TTFT_BOUNDS));
+    m->itl = hist("davros_inter_token_latency_seconds",
+        "Seconds between consecutive tokens sent to one client.", ITL_BOUNDS, N_OF(ITL_BOUNDS));
+    m->e2e = hist("davros_e2e_request_latency_seconds",
+        "Seconds from a generation request's arrival to its last token.", E2E_BOUNDS, N_OF(E2E_BOUNDS));
+    m->queue_time = hist("davros_request_queue_time_seconds",
+        "Seconds a generation request waited for an engine slot.", E2E_BOUNDS, N_OF(E2E_BOUNDS));
+    m->tpot = hist("davros_request_time_per_output_token_seconds",
+        "Per request: (end-to-end - time to first token) / (tokens - 1).", ITL_BOUNDS, N_OF(ITL_BOUNDS));
+    m->prompt_tokens = hist("davros_request_prompt_tokens",
+        "Prompt tokens per generation request.", TOKEN_BOUNDS, N_OF(TOKEN_BOUNDS));
+    m->generation_tokens = hist("davros_request_generation_tokens",
+        "Generated tokens per request.", TOKEN_BOUNDS, N_OF(TOKEN_BOUNDS));
     m->prompt_tokens_total = counter("davros_prompt_tokens_total",
         "Prompt tokens processed, cached ones included.");
     m->prefix_cache_queries_total = counter("davros_prefix_cache_queries_total",
@@ -56,9 +83,14 @@ void metrics_fini(MetricsState *m) {
                             m->prefix_cache_hits_total };
     for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) xtc_counter_destroy(cs[i]);
     xtc_gauge_destroy(m->active_connections);
+    xtc_hist_t *hs[] = { m->ttft, m->itl, m->e2e, m->queue_time, m->tpot, m->prompt_tokens,
+                         m->generation_tokens };
+    for (size_t i = 0; i < sizeof(hs) / sizeof(hs[0]); i++) xtc_hist_destroy(hs[i]);
     m->tokens_generated_total = m->generations_cancelled_total = m->prompt_tokens_total = NULL;
     m->prefix_cache_queries_total = m->prefix_cache_hits_total = NULL;
     m->active_connections = NULL;
+    m->ttft = m->itl = m->e2e = m->queue_time = m->tpot = NULL;
+    m->prompt_tokens = m->generation_tokens = NULL;
 }
 
 void metrics_record_request(MetricsState *m, int status_code) {
@@ -91,12 +123,13 @@ void metrics_record_cancel(MetricsState *m) {
 
 void metrics_record_generation(MetricsState *m, const MetricsRequest *r) {
     if (!m || !r) return;
-    hist_observe(&m->ttft, r->ttft);
-    hist_observe(&m->e2e, r->e2e);
-    hist_observe(&m->queue_time, r->queue_time);
-    if (r->completion_tokens > 1) hist_observe(&m->tpot, (r->e2e - r->ttft) / (r->completion_tokens - 1));
-    hist_observe(&m->prompt_tokens, r->prompt_tokens);
-    hist_observe(&m->generation_tokens, r->completion_tokens);
+    xtc_hist_record_value(m->ttft, r->ttft);
+    xtc_hist_record_value(m->e2e, r->e2e);
+    xtc_hist_record_value(m->queue_time, r->queue_time);
+    if (r->completion_tokens > 1)
+        xtc_hist_record_value(m->tpot, (r->e2e - r->ttft) / (r->completion_tokens - 1));
+    xtc_hist_record_value(m->prompt_tokens, r->prompt_tokens);
+    xtc_hist_record_value(m->generation_tokens, r->completion_tokens);
     xtc_counter_add(m->prompt_tokens_total, r->prompt_tokens);
     if (r->cache_eligible) {
         xtc_counter_add(m->prefix_cache_queries_total, r->prompt_tokens);
@@ -105,42 +138,13 @@ void metrics_record_generation(MetricsState *m, const MetricsRequest *r) {
 }
 
 void metrics_record_itl(MetricsState *m, double seconds) {
-    if (m) hist_observe(&m->itl, seconds);
+    if (m) xtc_hist_record_value(m->itl, seconds);
 }
 
 void metrics_record_rejection(MetricsState *m, int status) {
     if (!m) return;
     if (status == 429) atomic_fetch_add_explicit(&m->rejections[0], 1, memory_order_relaxed);
     else if (status == 503) atomic_fetch_add_explicit(&m->rejections[1], 1, memory_order_relaxed);
-}
-
-int metrics_render_serving(const MetricsState *m, char *buf, size_t cap, size_t *len) {
-    if (!m || !buf || !len) return -1;
-    int rc = 0;
-    rc |= hist_render(&m->ttft, "davros_time_to_first_token_seconds",
-                      "Seconds from a generation request's arrival to its first token.", buf, cap, len);
-    rc |= hist_render(&m->itl, "davros_inter_token_latency_seconds",
-                      "Seconds between consecutive tokens sent to one client.", buf, cap, len);
-    rc |= hist_render(&m->e2e, "davros_e2e_request_latency_seconds",
-                      "Seconds from a generation request's arrival to its last token.", buf, cap, len);
-    rc |= hist_render(&m->queue_time, "davros_request_queue_time_seconds",
-                      "Seconds a generation request waited for an engine slot.", buf, cap, len);
-    rc |= hist_render(&m->tpot, "davros_request_time_per_output_token_seconds",
-                      "Per request: (end-to-end - time to first token) / (tokens - 1).", buf, cap, len);
-    rc |= hist_render(&m->prompt_tokens, "davros_request_prompt_tokens",
-                      "Prompt tokens per generation request.", buf, cap, len);
-    rc |= hist_render(&m->generation_tokens, "davros_request_generation_tokens",
-                      "Generated tokens per request.", buf, cap, len);
-    if (*len >= cap) return -1;
-    int n = snprintf(buf + *len, cap - *len,
-        "# HELP davros_admission_rejections_total Generation requests refused: 429 busy/queue full/timeout, 503 shutdown/restart.\n"
-        "# TYPE davros_admission_rejections_total counter\n"
-        "davros_admission_rejections_total{code=\"429\"} %lld\n"
-        "davros_admission_rejections_total{code=\"503\"} %lld\n",
-        (long long)atomic_load(&m->rejections[0]), (long long)atomic_load(&m->rejections[1]));
-    if (n < 0 || (size_t)n >= cap - *len) { buf[*len] = '\0'; *len = cap; return -1; }
-    *len += (size_t)n;
-    return rc ? -1 : 0;
 }
 
 size_t metrics_render(const MetricsState *m, char *buf, size_t cap) {
@@ -157,9 +161,14 @@ size_t metrics_render(const MetricsState *m, char *buf, size_t cap) {
         "# TYPE davros_requests_total counter\n"
         "davros_requests_total{status=\"2xx\"} %lld\n"
         "davros_requests_total{status=\"4xx\"} %lld\n"
-        "davros_requests_total{status=\"5xx\"} %lld\n",
+        "davros_requests_total{status=\"5xx\"} %lld\n"
+        "# HELP davros_admission_rejections_total Generation requests refused: 429 busy/queue full/timeout, 503 shutdown/restart.\n"
+        "# TYPE davros_admission_rejections_total counter\n"
+        "davros_admission_rejections_total{code=\"429\"} %lld\n"
+        "davros_admission_rejections_total{code=\"503\"} %lld\n",
         uptime, (long long)atomic_load(&m->requests[0]), (long long)atomic_load(&m->requests[1]),
-        (long long)atomic_load(&m->requests[2]));
+        (long long)atomic_load(&m->requests[2]), (long long)atomic_load(&m->rejections[0]),
+        (long long)atomic_load(&m->rejections[1]));
     if (n < 0) { buf[0] = '\0'; return 0; }
     if ((size_t)n >= cap) return cap - 1; /* truncated but still NUL-terminated by snprintf */
     return (size_t)n;

@@ -95,8 +95,11 @@ struct VkCtx {
     int              rec_chained;   /* the command buffer being recorded follows a collect */
     int              pend_chained;  /* the submitted, unread step was chained */
     uint64_t         last_end_ts;   /* previous step's end stamp, 0 = none */
-    Hist             gap;           /* seconds, chained steps only */
 };
+
+static void (*g_gap_sink)(double seconds);   /* vk_set_step_gap_sink */
+
+void vk_set_step_gap_sink(void (*fn)(double seconds)) { g_gap_sink = fn; }
 
 struct VkBuf {
     VkBuffer       buf;
@@ -597,8 +600,8 @@ static void collect_profile(VkCtx *c) {
             double per = (double)c->props.limits.timestampPeriod;
             atomic_fetch_add(&c->gpu_busy_ns, (unsigned long long)((double)(ts[1] - ts[0]) * per));
             atomic_fetch_add(&c->gpu_steps, 1);
-            if (c->pend_chained && c->last_end_ts && ts[0] >= c->last_end_ts)
-                hist_observe(&c->gap, (double)(ts[0] - c->last_end_ts) * per / 1e9);
+            if (g_gap_sink && c->pend_chained && c->last_end_ts && ts[0] >= c->last_end_ts)
+                g_gap_sink((double)(ts[0] - c->last_end_ts) * per / 1e9);
             c->last_end_ts = ts[1];
         }
     }
@@ -753,10 +756,7 @@ void vk_busy_reset(VkCtx *c) {
     atomic_store(&c->gpu_busy_ns, 0);
     atomic_store(&c->gpu_steps, 0);
     c->last_end_ts = 0;
-    hist_init(&c->gap, HIST_BOUNDS_GAP, HIST_N_GAP);
 }
-
-const Hist *vk_step_gaps(const VkCtx *c) { return c ? &c->gap : NULL; }
 
 void vk_pipe_set_name(VkPipe *p, const char *name) {
     if (p) snprintf(p->name, sizeof(p->name), "%s", name);

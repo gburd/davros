@@ -185,13 +185,11 @@ static void cpu_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned lo
     *steps = d ? atomic_load_explicit(&d->steps, memory_order_relaxed) : 0;
 }
 
-static const Hist *cpu_step_gaps(const DvDevice *d) { (void)d; return NULL; }
-
 static const DvBackendOps g_cpu_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "cpu",
     cpu_list, cpu_open, cpu_close, cpu_device_name, cpu_device_memory,
     cpu_supported, cpu_part_create, cpu_part_free, cpu_part_memory, cpu_kv_bytes_per_pos,
-    cpu_begin, cpu_end, cpu_set_attention, cpu_attention, cpu_busy, cpu_step_gaps,
+    cpu_begin, cpu_end, cpu_set_attention, cpu_attention, cpu_busy,
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

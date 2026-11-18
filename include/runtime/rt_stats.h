@@ -13,6 +13,12 @@
  *              thread starting the job (recorded in ns)
  *   pool_wait  davros_blocking_pool_wait_seconds: a proc's davros_blocking_run
  *              call to a pool thread starting fn (recorded in ns)
+ *   step_rows  davros_iteration_tokens: tokens (rows) per batched step
+ *   idle_gap   davros_device_idle_gap_seconds: a device idle between a step's
+ *              completion and the next submit while requests waited or ran
+ *   gpu_gap    davros_gpu_step_gap_seconds: a GPU idle between a step's end and
+ *              the next chained step's start, on the GPU's clock (seconds,
+ *              from the backend module through DvHost.step_gap)
  * GET /metrics renders the whole registry with xtc_metrics_write_prometheus
  * (davros_stats_render): each histogram as a Prometheus histogram,
  * _bucket{le=...}, _sum and _count, in seconds, with its help text.
@@ -29,6 +35,9 @@ typedef struct {
     xtc_hist_t *step;       /* davros_step_seconds, seconds */
     xtc_hist_t *handoff;    /* davros_device_handoff_seconds, ns */
     xtc_hist_t *pool_wait;  /* davros_blocking_pool_wait_seconds, ns */
+    xtc_hist_t *step_rows;  /* davros_iteration_tokens, tokens */
+    xtc_hist_t *idle_gap;   /* davros_device_idle_gap_seconds, seconds */
+    xtc_hist_t *gpu_gap;    /* davros_gpu_step_gap_seconds, seconds */
     xtc_credit_t *pool_credit;   /* davros_blocking_run's window */
 } DavrosStats;
 

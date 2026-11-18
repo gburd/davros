@@ -75,13 +75,11 @@ static void vb_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned lon
     vk_busy(ctx(d), busy_ns, steps);
 }
 
-static const Hist *vb_step_gaps(const DvDevice *d) { return vk_step_gaps(ctx(d)); }
-
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "vulkan",
     vb_list, vb_open, vb_close, vb_device_name, vb_device_memory,
     vb_supported, vb_part_create, vb_part_free, vb_part_memory, vb_kv_bytes_per_pos,
-    vb_begin, vb_end, vb_set_attention, vb_attention, vb_busy, vb_step_gaps,
+    vb_begin, vb_end, vb_set_attention, vb_attention, vb_busy,
 };
 
 #if defined(_WIN32)
@@ -101,5 +99,6 @@ const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char 
         return NULL;
     }
     vk_model_set_host(host);
+    vk_set_step_gap_sink(host->step_gap);
     return &g_ops;
 }

@@ -406,7 +406,7 @@ static int dev_submit(Engine *e, int d, int kind, int g, void (*fn)(void *), voi
          * engine's own latency between a step's completion and the next
          * submit (message hops, collect, planning). */
         int64_t gap = now - e->idle_since[d];
-        hist_observe(&sh->idle_gap, (double)gap / 1e9);
+        xtc_hist_record_value(davros_stats.idle_gap, (double)gap / 1e9);
         atomic_fetch_add(&sh->idle_with_work_ns[d], gap);
         e->idle_since[d] = 0;
     }
@@ -668,7 +668,7 @@ static void collect_core(Engine *e, int g) {
         e->grp_steps[g] = steps;
         xtc_hist_record_value(davros_stats.step, secs);
         int rows = batch_core_last_rows(sh->core, g);
-        if (rows > 0) hist_observe(&sh->step_rows, rows);
+        if (rows > 0) xtc_hist_record_value(davros_stats.step_rows, rows);
     }
     flush_core_pieces(e);
     for (;;) {
@@ -1252,8 +1252,6 @@ void engine_main(void *arg) {
         sh->state->sh = sh;
         sh->state->fence_fd = -1;
         sh->state->waiter = XTC_PID_NONE;
-        hist_init(&sh->idle_gap, HIST_BOUNDS_GAP, HIST_N_GAP);
-        hist_init(&sh->step_rows, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
     }
     Engine *e = sh->state;
     if (sh->sched_class) (void)xtc_proc_set_class(sh->sched_class);
