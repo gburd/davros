@@ -1,0 +1,92 @@
+{
+ "meta": {
+  "date_utc": "2026-11-18T18:00:04Z",
+  "host": "floki",
+  "kernel": "6.18.60",
+  "python": "3.13.17",
+  "model": "/scratch/davros/wt/x22-batch/models/smollm2-1.7b-q8_0.gguf",
+  "model_sha256_first16MiB": "fc43a8255412714c06b5f814f8fa855d3154d2e970fe644dd586ae25c61c1e23",
+  "args": {
+   "vllm": "/scratch/davros/refs/vllm-lib",
+   "model": "models/smollm2-1.7b-q8_0.gguf",
+   "out": "/scratch/davros/x22-batch/res/gpu-on-r3",
+   "server": [
+    "davros:/scratch/davros/x22-batch/res/on/davros"
+   ],
+   "cpus": "0-11",
+   "threads": 4,
+   "parallel": 16,
+   "ctx": 2048,
+   "concurrency": "16",
+   "requests": 64,
+   "input_len": 512,
+   "output_len": 128,
+   "rounds": 1,
+   "seed": 21,
+   "gpu": true,
+   "hf_model": "",
+   "davros_args": "--device vulkan:1",
+   "prefix_len": 0
+  },
+  "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+  "servers": {
+   "davros": {
+    "binary": "/scratch/davros/x22-batch/res/on/davros",
+    "version": [
+     "davros v0.2.0-333-g6ff2b13",
+     "SIMD backend (this CPU): AVX-VNNI",
+     "libxtc 2.2.0"
+    ]
+   }
+  },
+  "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  20\nOn-line CPU(s) list:                     0-19\nVendor ID:                               GenuineIntel\nModel name:                              12th Gen Intel(R) Core(TM) i7-12800H\nCPU family:                              6\nModel:                                   154\nThread(s) per core:                      2\nCore(s) per socket:                      14\nSocket(s):                               1\nStepping:                                3\nMicrocode version:                       0x43b\nCPU(s) scaling MHz:                      43%\nCPU max MHz:                             4800.0000\nCPU min MHz:                             400.0000\nBogoMIPS:                                5606.40\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb intel_pt sha_ni xsaveopt xsavec xgetbv1 xsaves split_lock_detect user_shstk avx_vnni dtherm ida arat pln pts hwp hwp_notify hwp_act_window hwp_epp hwp_pkg_req hfi vnmi umip pku ospke waitpkg gfni vaes vpclmulqdq rdpid movdiri movdir64b fsrm md_clear serialize pconfig arch_lbr ibt flush_l1d arch_capabilities\nVirtualization:                          VT-x\nL1d cache:                               544 KiB (14 instances)\nL1i cache:                               704 KiB (14 instances)\nL2 cache:                                11.5 MiB (8 instances)\nL3 cache:                                24 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-19\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Mitigation; Clear Register File\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI BHI_DIS_S\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Mitigation; IBPB before exit to userspace\n",
+  "loadavg_start": "2.22 4.37 5.83 1/3514 3091318",
+  "gpu": "NVIDIA GeForce RTX 3070 Ti Laptop GPU, 595.71.05, 8192 MiB, 1635 MHz",
+  "loadavg_end": "2.02 4.11 5.70 4/3505 3098263"
+ },
+ "results": [
+  {
+   "concurrency": 16,
+   "requests": 64,
+   "completed": 64,
+   "wall_s": 21.6133177500451,
+   "output_tok_s": 379.02556630774126,
+   "request_s": 2.9611372367792286,
+   "ttft_ms": {
+    "mean": 788.4110483209952,
+    "median": 404.7371915075928,
+    "p99": 3487.9773249849677
+   },
+   "tpot_ms": {
+    "mean": 35.56502885202656,
+    "median": 38.453141311238575,
+    "p99": 39.375195551047646
+   },
+   "itl_ms": {
+    "mean": 35.2871770641201,
+    "median": 19.773556443396956,
+    "p99": 62.048032064922154
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.41,
+    "gpu_util_pct_mean": 93.5,
+    "gpu_mem_util_pct_mean": 43.8,
+    "gpu_samples": 169,
+    "davros_device_busy_frac": 0.061,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.061,
+    "davros_gpu_busy_frac": 0.931,
+    "davros_idle_with_work_frac": 0.0001,
+    "davros_gpu_step_gap_ms_mean": 2.408
+   },
+   "server": "davros",
+   "round": 0,
+   "peak_rss_mib": 2456.3
+  }
+ ]
+}

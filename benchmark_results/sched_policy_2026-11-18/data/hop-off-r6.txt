@@ -1,0 +1,3 @@
+loops=2 clients=128 same=1 hops=2560000 ns_per_hop_wall=30898 hops_per_s=4142715
+loops=2 clients=128 same=0 hops=2560000 ns_per_hop_wall=56663 hops_per_s=2258961
+loops=16 clients=1024 same=0 hops=5120000 ns_per_hop_wall=155168 hops_per_s=6599318

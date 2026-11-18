@@ -1,0 +1,19 @@
+# xtc microbenchmark suite (scale=1, min of 9 runs)
+name,ns_per_op,ops_per_sec
+proc_send_recv,596.55,1676308
+fiber_switch,63.71,15695952
+lwlock_excl,18.01,55530605
+lwlock_shared,17.71,56465810
+lrlock_read,29.86,33488199
+amutex_lock,21.01,47587765
+deque_push_pop,12.95,77239082
+deque_steal,14.23,70289266
+slab_alloc_free,15.02,66557820
+malloc_free,4.42,226093434
+chan_mpsc,13.04,76710975
+chan_mpmc,21.05,47496920
+chash_get,12.86,77733246
+chash_insert,22.72,44017233
+cskip_get,70.86,14112581
+cskip_insert,77.90,12836986
+timer_set_fire,248.50,4024101

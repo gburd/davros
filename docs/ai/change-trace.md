@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — `make XTC_SCHED_POLICY=1`; the option measured on and off (report 18 step 1)
+- Makefile: `XTC_SCHED_POLICY=1` appends `--enable-sched-policy` to libxtc's configure line
+  (default 0); the variant stamp records it (`sched=`), so a switch rebuilds every object; the
+  simulated libxtc of `check-dst` builds in `build-dst/sched` with the same flag. CMake is
+  unchanged. Nothing in davros uses `xtc_batch` or a lane policy yet.
+- Measured on floki (docs/reports/libxtc-sched-policy-2026-11-18.md): with no policy set the
+  option adds about 2 ns to a libxtc loop step (fiber_switch 61.5 -> 63.9 ns, timer_set_fire
+  +2.5%; other micro cells flat); moving `struct xtc_sched_state` from the head of
+  `struct xtc_loop` to the tail does not remove it. GPU server c16 366.6 vs 366.7 tok/s over 6
+  rounds, same TTFT/TPOT/idle-with-work; the CPU server legs are inside the shared host's noise.
+- Checked: arnold clang matrix with the option on (release, 119 test binaries, debug, Paris,
+  golden 26/26, every e2e script); `make check-dst CC=clang CXX=clang++ XTC_SCHED_POLICY=1
+  DST_SEEDS=100` 100 seeds.
 ### 2026-11-18 — /metrics histograms through libxtc 2.2.0 (report 04, wip/x22-metrics)
 - Every davros histogram is a fixed-bound `xtc_hist` (`xtc_hist_create_bounds`,
   `davros_hist_create` in `runtime/rt_stats.c`) in libxtc's registry with its help text
