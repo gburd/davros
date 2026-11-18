@@ -16,6 +16,7 @@
 #include "memory/mapped_file.h"
 #include "test_harness.h"
 #include <xtc_blocking.h>
+#include <xtc_runtime.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -509,7 +510,7 @@ static void test_fsm_mask_model(void) {
 
 int main(void) {
     printf("=== GBNF grammars and token masks ===\n");
-    (void)xtc_blocking_pool_size(1);   /* test_prefetch_claimed_when_queued holds the one thread */
+    (void)xtc_runtime_set_blocking_threads(1);   /* test_prefetch_claimed_when_queued holds the one thread */
     RUN_TEST(test_parse_good);
     RUN_TEST(test_parse_bad);
     RUN_TEST(test_parse_limits);

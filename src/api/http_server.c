@@ -2691,7 +2691,7 @@ static int match_handback(const void *data, size_t size, void *ud) {
 }
 
 /* xtc_scope finalizer of a request proc (2026-11-12): frees what the proc
- * holds across parks, on xtc_scope_close and when a contained fault or a kill
+ * holds across parks, on xtc_scope_leave and when a contained fault or a kill
  * unwinds it. Before, these were freed on the normal path only; a fault or a
  * kill mid-request leaked them. The chat job is freed only while it is the
  * request's (engine.h ownership): one the engine holds is the engine's to
