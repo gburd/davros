@@ -404,6 +404,16 @@ static void handle_prompt_cache_stats(Conn *c, ApiContext *ctx, const char *extr
     send_json_heap(c, 200, api_prompt_cache_json(ctx), extra_headers);
 }
 
+/* The engine's position in app_thread_main's child array. */
+#define KID_ENGINE 0
+
+/* Engine restarts, as the app's supervisor counts them. */
+static int engine_restarts(const ApiContext *ctx) {
+    int n = 0;
+    if (ctx->app) (void)xtc_sup_child_restarts(xtc_app_supervisor(ctx->app), KID_ENGINE, &n);
+    return n;
+}
+
 /* "engine" in the app registry (engine_lookup). */
 static xtc_pid_t engine_pid(ApiContext *ctx) {
     return engine_lookup(&ctx->engine);
@@ -566,7 +576,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             batch_core_preemptions(ctx->engine.core),
             (int)(xtc_res_used(&ctx->net_res, XTC_RES_FDS) > 0 ? xtc_res_used(&ctx->net_res, XTC_RES_FDS) - 1 : 0),
             atomic_load(&ctx->engine.pressure_drops),
-            atomic_load(&ctx->engine.restarts),
+            engine_restarts(ctx),
             ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL,
             (unsigned long long)atomic_load(&ctx->engine.fence_waits));
     /* Each device thread's busy time (device_worker_busy): divided by wall
@@ -2850,7 +2860,6 @@ static void listener_stop(ApiContext *ctx) {
 static void listener_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
     xtc_loop_t *loop = xtc_app_loop(ctx->app);
-    (void)xtc_proc_set_class(ctx->cls_background);   /* supervised: set on each start */
     for (;;) {
         /* Drain the mailbox: DOWNs of finished request procs (wake-ups only),
          * shutdown. */
@@ -3091,11 +3100,11 @@ static void *app_thread_main(void *arg) {
     xtc_child_spec_t kids[4] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT,
                                  XTC_CHILD_SPEC_INIT };
     int n_kids = 2;
-    kids[0].name = kids[0].reg_name = "engine";
-    kids[0].fn = engine_main;
-    kids[0].arg = &ctx->engine;
-    kids[0].policy = XTC_RESTART_TRANSIENT;
-    kids[0].mailbox_cap = 65536;
+    kids[KID_ENGINE].name = kids[KID_ENGINE].reg_name = "engine";
+    kids[KID_ENGINE].fn = engine_main;
+    kids[KID_ENGINE].arg = &ctx->engine;
+    kids[KID_ENGINE].policy = XTC_RESTART_TRANSIENT;
+    kids[KID_ENGINE].mailbox_cap = 65536;
     kids[1].name = kids[1].reg_name = "listener";
     kids[1].fn = listener_main;
     kids[1].arg = ctx;
@@ -3112,6 +3121,8 @@ static void *app_thread_main(void *arg) {
              xtc_exec_class_create(loop, 2, 0, &ctx->cls_request) == XTC_OK &&
              xtc_exec_class_create(loop, 1, 0, &ctx->cls_background) == XTC_OK;
         ctx->engine.sched_class = ctx->cls_stream;
+        kids[KID_ENGINE].sched_class = ctx->cls_stream;
+        kids[1].sched_class = ctx->cls_background;
         ctx->engine.loop = loop;   /* the engine spawns its GPU fence waiter here */
         set_devices_loop(ctx, loop);   /* completion fibers run here */
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;

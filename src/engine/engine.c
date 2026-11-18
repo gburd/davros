@@ -483,7 +483,6 @@ static void device_run_core(void *arg) {
  * non-fence message (the engine's shutdown). */
 static void fence_waiter_main(void *arg) {
     EngineShared *sh = (EngineShared *)arg;
-    if (sh->sched_class) (void)xtc_proc_set_class(sh->sched_class);
     for (;;) {
         void *msg = NULL;
         size_t sz = 0;
@@ -1040,7 +1039,6 @@ static void begin_recovery(Engine *e) {
     EngineShared *sh = e->sh;
     check_tables(e);
     if (e->cur_msg) { xtc_free(e->cur_msg); e->cur_msg = NULL; }   /* the one we died handling */
-    atomic_fetch_add(&sh->restarts, 1);
     dev_set_owner(sh, xtc_self());
     int running = 0, queued = 0;
     for (EngineJob *j = e->jobs; j; j = j->next) {
@@ -1263,7 +1261,6 @@ void engine_main(void *arg) {
         sh->state->waiter = XTC_PID_NONE;
     }
     Engine *e = sh->state;
-    if (sh->sched_class) (void)xtc_proc_set_class(sh->sched_class);
     xtc_atomic_pid_store(&sh->pid, xtc_self());
     if (e->incarnation++ > 0) begin_recovery(e);
     publish(e);

@@ -24,6 +24,7 @@
 
 #include <xtc.h>
 #include <xtc_app.h>
+#include <xtc_exec.h>
 #include <xtc_inject.h>
 #include <xtc_orc.h>
 #include <xtc_proc.h>
@@ -38,6 +39,20 @@
 
 static EngineShared SH;
 static xtc_app_t *APP;
+static int g_restarts;   /* the last run's engine restarts (set after xtc_app_run) */
+
+/* Engine restarts as the app's supervisor counts them (the engine is
+ * child 0). */
+static int restarts(void) {
+    int n = -1;
+    (void)xtc_sup_child_restarts(xtc_app_supervisor(APP), 0, &n);
+    return n;
+}
+
+/* The engine's class, given by its child spec. The engine is the only
+ * proc in it (the fake device has no fence waiter), so the class's run
+ * count moves only when an engine incarnation runs in it. */
+static xtc_exec_class_t g_cls;
 
 typedef struct {
     EngineJob job;          /* first: EngineJob* == TestJob* */
@@ -140,7 +155,7 @@ static void segv_at_point(const char *name, void *user) {
 static void restart_case(CrashHow how) {
     TestJob a, b, c;
     TestJob *all[3] = { &a, &b, &c };
-    int restarts0 = atomic_load(&SH.restarts);
+    int restarts0 = restarts();
     SH.max_waiting = 4;
 
     tj_init(&a, "running", 2000);      /* ~4 s: still running when the engine dies */
@@ -171,7 +186,8 @@ static void restart_case(CrashHow how) {
     TEST_ASSERT(xtc_reg_get(SH.reg, "engine", &named) == XTC_OK && !xtc_pid_eq(named, old) &&
                 xtc_pid_eq(named, xtc_atomic_pid_load(&SH.pid)),
                 "\"engine\" in the app registry names the new engine, not the dead one");
-    TEST_ASSERT_EQ(atomic_load(&SH.restarts), restarts0 + 1, "restart counted once");
+    TEST_ASSERT_EQ(restarts(), restarts0 + 1, "restart counted once");
+    uint64_t runs0 = xtc_exec_class_runs(g_cls);
     if (how == CRASH_KILL) {
         TEST_ASSERT(a.done == 2 && a.job.reject_status == 503 &&
                     strstr(a.job.reject_why, "retry") != NULL,
@@ -189,6 +205,7 @@ static void restart_case(CrashHow how) {
     (void)admit(&c);
     wait_all(&eng, &all[2], 1, 5000);
     TEST_ASSERT(c.done == 1 && c.job.stats.completion_tokens == 2, "a new request is served");
+    TEST_ASSERT(xtc_exec_class_runs(g_cls) > runs0, "the new engine runs in the class its spec gives");
     TEST_ASSERT(atomic_load(&SH.in_use) == 0 && atomic_load(&SH.waiting) == 0,
                 "engine idle afterwards");
 }
@@ -364,6 +381,8 @@ static int run_app(int max_restarts) {
     kids[1].name = "driver"; kids[1].fn = driver; kids[1].arg = NULL;
     kids[1].policy = XTC_RESTART_TEMPORARY;
     TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
+    TEST_ASSERT(xtc_exec_class_create(xtc_app_loop(APP), 4, 1000000LL, &g_cls) == XTC_OK, "class");
+    kids[0].sched_class = g_cls;
     /* This test installs the guard even under ASan (the server does not:
      * ASan needs SIGSEGV to report); it replaces ASan's handler here only. */
     xtc_pid_t gp;
@@ -374,6 +393,7 @@ static int run_app(int max_restarts) {
     TEST_ASSERT(xtc_app_start(APP, kids, 2) == XTC_OK, "start");
     device_worker_set_loop(SH.device[0], xtc_app_loop(APP));
     int rc = xtc_app_run(APP);
+    g_restarts = restarts();
     device_worker_set_loop(SH.device[0], NULL);
     xtc_app_destroy(APP);
     APP = NULL;
@@ -409,7 +429,7 @@ int main(void) {
     int64_t t0 = xtc_clock_mono();
     (void)run_app(3);
     int64_t ms = (xtc_clock_mono() - t0) / 1000000LL;
-    TEST_ASSERT(atomic_load(&SH.restarts) == 3, "exactly max_restarts restarts before giving up");
+    TEST_ASSERT(g_restarts == 4, "max_restarts restarts, then the one that gave up");
     TEST_ASSERT(ms < 10000, "the app ended on its own once the limit was passed");
     teardown();
 

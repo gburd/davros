@@ -17,6 +17,12 @@
   is resent on it, replacing `n_undelivered`, `retry_deliveries` and the 2 ms receive timeout.
   A restart resends every finished job (the old engine's ROOM died with it). DST planted bug 8
   (ROOM ignored) is caught at seed 1.
+- The spec's knobs (report 05): the engine and listener get their class from `sched_class` on
+  the child spec (their own `xtc_proc_set_class` goes, and the fence waiter's: it is spawned
+  with the class already), and `davros_engine_restarts_total` reads
+  `xtc_sup_child_restarts(xtc_app_supervisor(app), KID_ENGINE)`; `EngineShared.restarts` goes.
+  No `mailbox_watermark_*`: admission back-pressure is the engine's own FIFO and
+  `--queue-size`, and jobs travel through `EngineShared.inbox`, not the mailbox.
 
 ### 2026-11-18 — `make XTC_SCHED_POLICY=1`; the option measured on and off (report 18 step 1)
 - Makefile: `XTC_SCHED_POLICY=1` appends `--enable-sched-policy` to libxtc's configure line

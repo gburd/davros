@@ -416,6 +416,8 @@ static RunResult run_one(uint64_t seed) {
     (void)xtc_proc_spawn(xtc_app_loop(g_app), chaos_main, NULL, NULL, NULL);
     (void)xtc_proc_spawn(xtc_app_loop(g_app), coordinator_main, NULL, NULL, NULL);
     int rc = xtc_sim_exec_run(xtc_app_exec(g_app), seed, 20000000);
+    int restarts = -1;   /* the engine is child 0 */
+    (void)xtc_sup_child_restarts(xtc_app_supervisor(g_app), 0, &restarts);
     xtc_app_destroy(g_app);
     g_app = NULL;
     SH.reg = NULL;
@@ -465,8 +467,8 @@ static RunResult run_one(uint64_t seed) {
                  atomic_load(&SH.in_use), atomic_load(&SH.waiting));
         goto out;
     }
-    if (atomic_load(&SH.restarts) != atomic_load(&g_kills_hit)) {
-        snprintf(res.why, sizeof(res.why), "I5: %d restarts for %d kills", atomic_load(&SH.restarts),
+    if (restarts != atomic_load(&g_kills_hit)) {
+        snprintf(res.why, sizeof(res.why), "I5: %d restarts for %d kills", restarts,
                  atomic_load(&g_kills_hit));
         goto out;
     }
