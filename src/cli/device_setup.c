@@ -428,9 +428,10 @@ static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config
                        const TransformerWeights *w, int rows, int target, int a, int b,
                        PlacementProbe *pr, char *err, size_t err_cap) {
     const DvBackendOps *ops = pp->ops;
-    int n = cfg->n_layers, len[2] = { a, b }, np = 0, sizes[3];
-    double tg[2][3] = { { 0 } }, tc[2][3] = { { 0 } };
-    for (int k = 1; k < target && np < 2; k *= 4) sizes[np++] = k;
+    /* Only the target row count decides the split (plan_split); probing
+     * smaller counts cost startup time and changed nothing (review F1). */
+    int n = cfg->n_layers, len[2] = { a, b }, np = 0, sizes[1];
+    double tg[2][1] = { { 0 } }, tc[2][1] = { { 0 } };
     sizes[np++] = target;
     for (int i = 0; i < 2; i++) {
         DvPartSpec gs = { n - len[i], n, 1, 64, rows }, cs = { 0, len[i], 1, 64, rows };
@@ -454,18 +455,19 @@ static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config
 }
 
 /* auto, a model that does not fit the GPU whole: the GPU layer count.
- * Probes the split at up to three row counts up to the most requests the
- * server runs at once (--parallel, capped at the rows a step takes;
- * probe_split) and picks, for that many, the split with the smallest
- * pipeline step within g_max (placement_pick_layers_at). The choice at
- * each probed count is logged. A probe that fails: g_max. */
+ * Probes the split at the rows one step holds with every request running
+ * (--parallel, capped at the step's row budget; probe_split) and picks
+ * the split with the smallest pipeline step within g_max for that many
+ * (placement_pick_layers_at). A probe that fails: g_max.
+ * shortcut: one probe at the full load; a split re-picked as the load
+ * changes needs its KV moved between devices (ROADMAP 5.4). */
 static int plan_split(const PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
                       const TransformerWeights *w, int rows, int slots) {
     int g_max = pp->gl;
     int n = cfg->n_layers, a = g_max / 4 > 0 ? g_max / 4 : 1, b = g_max / 2 > a ? g_max / 2 : a + 1;
     if (b > g_max) return g_max;
     char err[256] = "";
-    PlacementProbe pr[3];
+    PlacementProbe pr[1];
     int target = slots < rows ? slots : rows;
     int np = probe_split(pp, cpu, cfg, w, rows, target, a, b, pr, err, sizeof(err));
     if (np == 0) {
@@ -475,14 +477,11 @@ static int plan_split(const PartPlan *pp, const DvBackendOps *cpu, const Config 
     }
     PlacementLayers pl = { n, g_max, { 0, 0 }, { 0, 0 } };
     double serial = 0;
-    for (int k = 0; k < np; k++) {
-        int gk = placement_pick_layers_at(&pl, pr, np, pr[k].rows, &serial);
-        printf("[placement] auto: %2d row%s a step: CPU %.2f ms a layer + %.2f ms, GPU %.2f ms a layer + "
-               "%.2f ms: %d layers on the GPU (%.1f ms a step one part after the other)\n", pr[k].rows,
-               pr[k].rows == 1 ? "" : "s", pl.cpu.per_layer * 1e3, pl.cpu.fixed * 1e3,
-               pl.gpu.per_layer * 1e3, pl.gpu.fixed * 1e3, gk, serial * 1e3);
-    }
     int g = placement_pick_layers_at(&pl, pr, np, target, &serial);
+    printf("[placement] auto: %2d row%s a step: CPU %.2f ms a layer + %.2f ms, GPU %.2f ms a layer + "
+           "%.2f ms (%.1f ms a step one part after the other)\n", target, target == 1 ? "" : "s",
+           pl.cpu.per_layer * 1e3, pl.cpu.fixed * 1e3, pl.gpu.per_layer * 1e3, pl.gpu.fixed * 1e3,
+           serial * 1e3);
     printf("[placement] auto: the GPU holds at most %d of %d layers with the KV of %d request%s; for %d "
            "at once: %d layers on the GPU\n", g_max, n, slots, slots == 1 ? "" : "s", target, g);
     return g;

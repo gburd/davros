@@ -6,9 +6,9 @@
 
 ### 2026-11-17 — Placement: split per request count, faster device for a model that fits, F7/F8/F10 (ROADMAP 5.4)
 - `placement_costs_at` / `placement_pick_layers_at` (engine/placement.c): auto's layer split
-  for a model that does not fit the GPU is chosen from cost lines probed at 1, 4 and 16 rows
-  (those up to `--parallel`, and `--parallel` itself), interpolated at the request count, within
-  the VRAM bound for that many requests' KV. floki Qwen2.5-7B Q8_0 `--ctx-size 1024`:
+  for a model that does not fit the GPU is chosen from cost lines probed at the rows one step
+  holds with `--parallel` requests (capped at 16), within the VRAM bound for that many requests'
+  KV. (Probes at 1 and 4 rows were dropped after review: only the full-load probe decided.) floki Qwen2.5-7B Q8_0 `--ctx-size 1024`:
   `--parallel` 1/4/16 -> 21/20/19 GPU layers (VRAM-bound; the GPU is faster per layer at every
   size), the counts master's VRAM bound gives as well: no gain on floki. Measured under the
   benchmark lock (load 5, RTX 66 C), 64 greedy tokens: c1 20.0 tok/s (CPU part 60% busy, GPU
