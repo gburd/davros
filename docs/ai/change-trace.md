@@ -32,6 +32,10 @@
   and the update server's `on_stop` (report 17's destroy now waits for the check) go.
 - `engine_call` ends its monitor with `xtc_demonitor(ref, XTC_DEMONITOR_FLUSH)` on every path
   (report 10): a long-lived caller no longer collects a stale DOWN per call.
+- Crash handler and guard in any order (report 02): the "crash handler first, once per process"
+  rule and `save_altstack`/`restore_altstack`/`g_prev_altstack` go (the guard keeps ASan's
+  alternate stack and chains an uncontained fault to the crash handler). `e2e_crash_dump.sh`
+  adds `DAVROS_TEST_FAULT=segv`: a SIGSEGV on the device thread now writes the dump (8 checks).
 
 ### 2026-11-18 — `make XTC_SCHED_POLICY=1`; the option measured on and off (report 18 step 1)
 - Makefile: `XTC_SCHED_POLICY=1` appends `--enable-sched-policy` to libxtc's configure line

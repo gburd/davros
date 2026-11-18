@@ -1862,12 +1862,18 @@ static void test_fault_cb(const char *name, void *user) {
     if (atomic_exchange(&g_fault_armed, 0)) raise(SIGSEGV);
 }
 
-/* DAVROS_TEST_FAULT=abort: a marked request makes the device thread call
- * abort() in its next step (not containable: the process ends with
- * libxtc's crash dump). For tests/e2e_crash_dump.sh only. */
+/* DAVROS_TEST_FAULT=abort or segv: a marked request makes the device
+ * thread call abort(), or fault on a bad store, in its next step. Neither
+ * is containable (no proc runs there): the process ends with libxtc's
+ * crash dump. For tests/e2e_crash_dump.sh only. */
 static void test_abort_cb(const char *name, void *user) {
     (void)name; (void)user;
     if (atomic_exchange(&g_fault_armed, 0)) abort();
+}
+
+static void test_segv_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    if (atomic_exchange(&g_fault_armed, 0)) *(volatile int *)(uintptr_t)8 = 1;
 }
 
 static void api_test_fault_arm_if_marked(const char *body) {
@@ -2987,65 +2993,44 @@ static int fault_guard_wanted(void) {
 }
 
 #if defined(_WIN32)
-/* Windows: the guard is SEH, no alternate signal stack to save; SIGTERM
- * is not delivered to threads, and main.c waits on its console event, which
- * a CRT signal handler for SIGTERM (raise() runs it on this thread) sets. */
-#define save_altstack() ((void)0)
-#define restore_altstack() ((void)0)
+/* Windows: SIGTERM is not delivered to threads, and main.c waits on its
+ * console event, which a CRT signal handler for SIGTERM (raise() runs it on
+ * this thread) sets. */
 #define wake_owner(ctx) ((void)(ctx), (void)raise(SIGTERM))
 #else
-/* The loop thread's signal stack before the guard replaced it. The guard
- * points the thread at a libxtc thread-local buffer; restoring the original
- * before the thread exits matters under ASan, which unmaps the stack it
- * believes it installed when a thread ends (and aborts if that fails). */
-static stack_t g_prev_altstack;
-static int g_altstack_saved;
-
-static void save_altstack(void) { g_altstack_saved = sigaltstack(NULL, &g_prev_altstack) == 0; }
-static void restore_altstack(void) {
-    if (g_altstack_saved) {
-        g_prev_altstack.ss_flags &= ~SS_ONSTACK;
-        (void)sigaltstack(&g_prev_altstack, NULL);
-        g_altstack_saved = 0;
-    }
-}
 #define wake_owner(ctx) ((void)pthread_kill((ctx)->owner_thread, SIGTERM))
 #endif
 
 /* First proc on the loop: installs the fault guard on the loop thread (the
  * handler's alternate stack is per thread), then exits.
  *
- * Crash dumps (2026-11-12): libxtc's crash handler goes in first, then the
- * guard. The guard takes SIGSEGV/SIGBUS/SIGFPE/SIGILL (later sigaction
- * wins) and contains faults in procs; the crash handler keeps SIGABRT, so
- * an abort() anywhere (an XTC_ASSERT_F, glibc's heap checks, an assert in
- * a driver) writes libxtc's dump (backtrace, loops, procs) before the core.
- * A segfault outside a proc still dies without a dump: the guard escalates
- * with SIG_DFL instead of chaining (/tmp/libxtc-reports/02). */
+ * Crash dumps (2026-11-12; libxtc 2.2.0, report 02): the guard takes
+ * SIGSEGV/SIGBUS/SIGFPE/SIGILL and contains faults in procs; a fault it
+ * cannot contain (on a device or SIMD thread, in a critical section, a
+ * stack overflow) goes to libxtc's crash handler, which writes its dump
+ * (backtrace, loops, procs) before the core. The crash handler also keeps
+ * SIGABRT, so an abort() anywhere (an XTC_ASSERT_F, glibc's heap checks,
+ * an assert in a driver) leaves the dump. The two install in either order,
+ * any number of times, and the guard keeps a thread's alternate stack
+ * (ASan's) when it has one. */
 static void guard_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
     if (!fault_guard_wanted() && getenv("DAVROS_TEST_FAULT"))
         fprintf(stderr, "[API] fault guard is off in this build (sanitizers); no crash dump\n");
-    /* Once per process: the guard sets its handlers only on its first install
-     * (libxtc proc.c, __fault_guard_installed), the crash handler on every
-     * one, so a second server start in one process (tests) would hand
-     * SIGSEGV back to the crash handler and stop containing faults
-     * (/tmp/libxtc-reports/02, update 2026-11-12). */
-    static int crash_handler_done;
     if (fault_guard_wanted()) {
-        if (!crash_handler_done++ && xtc_crash_handler_install() != XTC_OK)
+        if (xtc_crash_handler_install() != XTC_OK)
             fprintf(stderr, "[API] libxtc crash handler unavailable; an abort leaves no dump\n");
-        save_altstack();
         if (xtc_fault_guard_install() != XTC_OK)
             fprintf(stderr, "[API] could not install the fault guard; a crash in a request ends the server\n");
     }
     /* engine: the fault fires at a device completion; fence: right after a
      * GPU step's fence went to the waiter (the step still in flight). */
     const char *tf = getenv("DAVROS_TEST_FAULT");
-    if (tf && strcmp(tf, "abort") == 0 &&
-        xtc_inject_attach("davros.device.before_run", test_abort_cb, NULL) == XTC_OK) {
+    if (tf && (strcmp(tf, "abort") == 0 || strcmp(tf, "segv") == 0) &&
+        xtc_inject_attach("davros.device.before_run", strcmp(tf, "abort") == 0 ? test_abort_cb : test_segv_cb,
+                          NULL) == XTC_OK) {
         g_fault_ctx = ctx;
-        fprintf(stderr, "[API] DAVROS_TEST_FAULT=abort: test fault armed by marked requests\n");
+        fprintf(stderr, "[API] DAVROS_TEST_FAULT=%s: test fault armed by marked requests\n", tf);
     } else if (tf && (strcmp(tf, "engine") == 0 || strcmp(tf, "fence") == 0) &&
         xtc_inject_attach(strcmp(tf, "fence") == 0 ? "davros.engine.fence_sent" : "davros.engine.device_done",
                           test_fault_cb, NULL) == XTC_OK) {
@@ -3196,7 +3181,6 @@ static void *app_thread_main(void *arg) {
     pthread_mutex_unlock(&as->mu);
     if (ok) {
         (void)xtc_app_run(app);   /* until api_server_stop drains it */
-        restore_altstack();
         if (atomic_load(&ctx->running)) {
             /* Not a drain: the supervisor gave up (too many restarts). Wake
              * main's shutdown wait so the process shuts down and exits 1. */
