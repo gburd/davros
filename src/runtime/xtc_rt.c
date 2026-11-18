@@ -53,11 +53,13 @@ int davros_rt_init(void) {
     /* A parked fiber gives the untouched tail of its 256 KiB stack back to
      * the OS (madvise), so idle connections cost only the pages they used.
      * DAVROS_STACK_RECLAIM=0 turns it off (for measurements); so does an
-     * ASan fake stack, where libxtc's reclaim corrupts live stacks. */
+     * ASan fake stack, where libxtc's reclaim corrupts live stacks. Win32
+     * fibers have no reclaim (XTC_E_NOSYS): their stacks stay committed. */
     const char *sr = getenv("DAVROS_STACK_RECLAIM");
     if (asan_fake_stack() && !(sr && sr[0] == '1'))
         fprintf(stderr, "[runtime] stack reclaim off under ASan's fake stack (libxtc report 16)\n");
-    else if (!(sr && sr[0] == '0') && (rc = xtc_stack_reclaim_enable(0)) != XTC_OK)
+    else if (!(sr && sr[0] == '0') && (rc = xtc_stack_reclaim_enable(0)) != XTC_OK &&
+             rc != XTC_E_NOSYS)
         return rc;
     rc = davros_stats_init();
     if (rc != XTC_OK) return rc;
