@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — Parallel sampling: review S1/S2 closed
+
+- S1: test_batch_core_preempt's seeded case runs two requests in JSON mode, one with logprobs
+  and one with a stop string; it is in TSAN_TESTS. A planted shared mask buffer is reported.
+- S2 (JSON-mode throughput, the per-thread mask caches): floki RTX, SmolLM2-1.7B Q8_0,
+  `--parallel 16 --ctx-size 1024`, 16 concurrent json_object requests, 96 per round, 4
+  interleaved rounds under the benchmark lock (load 2.5-5.1, GPU 68-72 C): master 629.2 /
+  630.9 / 629.8 / 638.7 tok/s, branch 673.9 / 653.1 / 619.9 / 650.2 (mean 632 vs 649). An
+  earlier run of 16 requests per round (under 1 s each) read the branch 5% lower; too short
+  to measure.
+
 ### 2026-11-17 — Keep the GPU fed: the step gap measured, sessions sampled in parallel (ROADMAP 5.2, 3.6)
 - `DAVROS_STEP_TRACE=1` (batch_core.c, one group only): per step, the host time of collect,
   consume (and per sampled row), boundary, plan and begin, printed every 512 steps.
