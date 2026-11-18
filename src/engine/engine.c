@@ -42,6 +42,7 @@
 #define DST_BUG_UNITS_LEAK         4   /* finishing a job does not return its units */
 #define DST_BUG_GROUP_TWICE        5   /* a group is submitted while a device job runs it */
 #define DST_BUG_FLUSH_RUNNING      6   /* pieces are taken from a group a device job runs */
+#define DST_BUG_ROOM_IGNORED       8   /* a ROOM message does not resend the waiting hand-backs */
 
 /* Decision sites (ROADMAP Stage 2.6, 2026-11-11). Each is an xtc_inject
  * point (tests attach a callback: a fault, a delay, a kill of this proc) and
@@ -51,7 +52,7 @@
  *   davros.engine.grant    the queue is not granted on this pass (the next
  *                          message or deadline grants it)
  *   davros.engine.deliver  a finished job's hand-back is treated as a full
- *                          mailbox and retried
+ *                          mailbox and resent on the ROOM message
  *   davros.engine.recover  a restart waits one more device-idle poll
  * A buggify decision holds for the whole run, so a site takes the pessimal
  * branch on every other reach (the engine must still make progress).
@@ -97,7 +98,7 @@ typedef struct EngineState {
     int           tag_seq;         /* sequence part of the last tag */
     int           core_jobs;       /* batched jobs handed to the core, not done */
     EngineJob    *core_pending;    /* granted batched jobs not yet added to the core */
-    int           n_undelivered;   /* finished jobs whose DONE/REJECTED is not delivered */
+    int           room_retry;      /* a hand-back could not ask for ROOM: retry on the next pass */
     int           shutdown;
     /* GPU fence path (EngineShared.loop): a device job that began a GPU
      * stage reports DONE with the stage in flight; the engine hands the
@@ -282,17 +283,33 @@ static int deliver(Engine *e, EngineJob *job) {
     return 1;
 }
 
-/* The job is finished; hand it back to its request (now or on a retry). */
+/* Delivers a finished job, or asks libxtc for one ROOM message when its
+ * requester's mailbox has room again (xtc_send_notify); on_room resends.
+ * One notification per job at a time. A requester that died meanwhile is
+ * XTC_E_INVAL here: its DOWN orphans the job, and deliver frees it then. */
+static void deliver_or_wait(Engine *e, EngineJob *job) {
+    if (deliver(e, job) || job->room_ref) return;
+    int rc = xtc_send_notify(job->requester, &job->room_ref);
+    if (rc != XTC_OK) job->room_ref = 0;
+    if (rc != XTC_OK && rc != XTC_E_INVAL) e->room_retry = 1;   /* out of memory: poll for it */
+}
+
+/* The job is finished; hand it back to its request (now or on ROOM). */
 static void hand_back(Engine *e, EngineJob *job, uint8_t kind) {
     job->finishing = 1;
     job->hb_kind = kind;
-    if (!deliver(e, job)) e->n_undelivered++;
+    deliver_or_wait(e, job);
 }
 
-static void retry_deliveries(Engine *e) {
-    for (EngineJob *j = e->jobs; j && e->n_undelivered > 0; ) {
+/* Resends the finished jobs of `pid` (every requester's with pid NONE)
+ * whose hand-back is waiting for room. */
+static void resend_finished(Engine *e, xtc_pid_t pid) {
+    for (EngineJob *j = e->jobs; j; ) {
         EngineJob *nx = j->next;
-        if (j->finishing && deliver(e, j)) e->n_undelivered--;
+        if (j->finishing && (xtc_pid_is_none(pid) || xtc_pid_eq(j->requester, pid))) {
+            j->room_ref = 0;
+            deliver_or_wait(e, j);
+        }
         j = nx;
     }
 }
@@ -780,6 +797,7 @@ static void on_admit(Engine *e, EngineJob *job) {
      * cancel that arrived before this admission still counts. */
     job->queued = job->started = job->finishing = job->orphaned = 0;
     job->last_position = 0;
+    job->room_ref = 0;
     job->ex_len = 0;
     job->gp.stats = &job->stats;
     job->units = job->kind == ENGINE_JOB_BATCHED && sh->core ? 1 : sh->capacity;
@@ -857,7 +875,7 @@ static void on_down(Engine *e, xtc_pid_t pid) {
         EngineJob *nx = j->next;
         if (xtc_pid_eq(j->requester, pid)) {
             j->orphaned = 1;
-            if (j->finishing) { if (deliver(e, j)) e->n_undelivered--; }
+            if (j->finishing) (void)deliver(e, j);   /* orphaned: freed */
             else cancel_job(e, j);
         }
         j = nx;
@@ -899,6 +917,11 @@ static void begin_shutdown(Engine *e) {
 static void handle(Engine *e, void *msg, size_t sz) {
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
     if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) { on_down(e, di.pid); return; }
+    xtc_room_info_t room = XTC_ROOM_INFO_INIT;
+    if (xtc_room_decode(msg, sz, &room) == XTC_OK) {
+        if (!DAVROS_DST_BUG(DST_BUG_ROOM_IGNORED)) resend_finished(e, room.pid);
+        return;
+    }
     if (xtc_app_is_shutdown_msg(msg, sz)) { begin_shutdown(e); return; }
     if (sz < 1) return;
     switch (((const uint8_t *)msg)[0]) {
@@ -1020,19 +1043,15 @@ static void begin_recovery(Engine *e) {
     atomic_fetch_add(&sh->restarts, 1);
     dev_set_owner(sh, xtc_self());
     int running = 0, queued = 0;
-    /* Recount undelivered jobs from the table: a kill between hand_back's
-     * finishing = 1 and its counter update left the count one short, and
-     * retry_deliveries stops at the count, so that job was never delivered
-     * (2026-11-11, found by tests/dst with the davros.engine.deliver and
-     * grant buggify sites on). */
-    e->n_undelivered = 0;
     for (EngineJob *j = e->jobs; j; j = j->next) {
         uint64_t ref;
         (void)xtc_monitor(j->requester, &ref);   /* the old engine's monitors died with it */
         if (j->started && !j->finishing) { atomic_store(&j->cancel, 1); running++; }
         if (j->queued) queued++;
-        if (j->finishing) e->n_undelivered++;
     }
+    /* Finished jobs not delivered: a ROOM the old engine asked for went to
+     * it, and a kill inside hand_back may have left one never tried. */
+    resend_finished(e, XTC_PID_NONE);
     fprintf(stderr, "[engine] restarted (incarnation %d): %d running request%s failed, "
             "%d queued kept\n", e->incarnation, running, running == 1 ? "" : "s", queued);
     e->recovering = 1;             /* nothing new goes to a device until all are idle */
@@ -1251,7 +1270,7 @@ void engine_main(void *arg) {
     for (;;) {
         drain_inbox(e);
         if (e->shutdown && !e->jobs && !e->admitting && device_quiet(e) && !atomic_load(&sh->inbox)) break;
-        retry_deliveries(e);
+        if (e->room_retry) { e->room_retry = 0; resend_finished(e, XTC_PID_NONE); }
         if (e->grant_skipped) { grant(e); report_positions(e); }
         if (e->pressure && device_quiet(e)) {
             e->pressure = 0;
@@ -1269,8 +1288,7 @@ void engine_main(void *arg) {
             timeout = d - xtc_clock_mono();
             if (timeout < 0) timeout = 0;
         }
-        if (e->n_undelivered > 0 && (timeout < 0 || timeout > 2000000LL))
-            timeout = 2000000LL;              /* a request's mailbox was full: retry soon */
+        if (e->room_retry && (timeout < 0 || timeout > 1000000LL)) timeout = 1000000LL;
         if (e->grant_skipped && (timeout < 0 || timeout > 1000000LL)) timeout = 1000000LL;
         /* 2026-11-11 (tests/dst, libxtc's proc.mbox.spurious_full buggify): a
          * refused submit was retried only when the next message arrived, so a

@@ -11,6 +11,12 @@
   listener's kill of it and `engine_register_name` go. The fence waiter (not a child) keeps an
   `xtc_reg_put(XTC_REG_MONITOR)`, deleting a dead waiter's name before its successor's put.
   `e2e_engine_restart.sh` checks that a give-up still exits 1.
+- Waits without timers (report 08.1-08.2): `engine_wait_restart` parks in
+  `xtc_reg_whereis_wait` (the DST now gives the engine the app registry and `reg_name`); a
+  hand-back refused by a full request mailbox asks `xtc_send_notify` for one ROOM message and
+  is resent on it, replacing `n_undelivered`, `retry_deliveries` and the 2 ms receive timeout.
+  A restart resends every finished job (the old engine's ROOM died with it). DST planted bug 8
+  (ROOM ignored) is caught at seed 1.
 
 ### 2026-11-18 — `make XTC_SCHED_POLICY=1`; the option measured on and off (report 18 step 1)
 - Makefile: `XTC_SCHED_POLICY=1` appends `--enable-sched-policy` to libxtc's configure line

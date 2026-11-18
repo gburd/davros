@@ -118,6 +118,7 @@ struct EngineJob {
     int               orphaned;          /* the request proc is gone; engine frees on finish */
     int               finishing;         /* finished; DONE/REJECTED not delivered yet */
     uint8_t           hb_kind;           /* ENGINE_DONE or ENGINE_REJECTED, once finishing */
+    uint64_t          room_ref;          /* finishing, its mailbox full: the xtc_send_notify ref, 0 = none */
     int               started;           /* granted (holds units) */
     long long         grant_seq;         /* 1, 2, ... in the order the engine granted jobs */
     EngineJob        *inbox_next;        /* EngineShared.inbox link (engine_admit) */
