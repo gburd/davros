@@ -120,6 +120,7 @@ struct EngineJob {
     int               finishing;         /* finished; DONE/REJECTED not delivered yet */
     uint8_t           hb_kind;           /* ENGINE_DONE or ENGINE_REJECTED, once finishing */
     int               started;           /* granted (holds units) */
+    long long         grant_seq;         /* 1, 2, ... in the order the engine granted jobs */
     EngineJob        *inbox_next;        /* EngineShared.inbox link (engine_admit) */
     EngineJob        *next;              /* engine's job list */
     EngineJob        *qnext;             /* FIFO queue */

@@ -5,6 +5,23 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-18 — Two DST failures on master: I4 read receive order; a group starved the GPU
+
+- `make check-dst DST_SEEDS=200` failed on master (found by the paged-more review). Seed
+  0xd467e1bb89bbe2cd: I4 compared the order requests *received* ENGINE_STARTED in, and requests
+  on two loops read their mailboxes in an order the engine did not send (at capacity 1-3 too, not
+  only at 8 as the 2026-11-17 entry said). The engine's grant order was right.
+- Behind it, seed 0x94ef840526db133 never quiesced: with the KV pool full, group 0's boundary
+  could admit no one, yet `batch_core_next` kept naming device 1 for it ("jobs wait to start");
+  `kick_device` always tried group 0 first, so it took the idle device on every pass and group
+  1's stage, which needed the same device, never ran: 4 running requests, no progress.
+- Fix: EngineJob.grant_seq records the engine's grant order and I4 compares it with the
+  admission order, in every run without a restart (the paged runs too); `kick_device` rotates
+  which group it tries first, so two groups that want one device take turns. 400 seeds pass;
+  planted bugs 1-7 are still caught (bug 1, grant order, by the new I4).
+- Prevention: a liveness check needs a fairness argument for every shared resource the
+  scheduler hands out; "try them in index order" starves the later ones.
+
 ### 2026-11-18 — The K-quant multi-dot would have taken Nemotron-H's IQ2_XXS experts
 
 - wip/batch-rest (written on 7925eae) sends experts with two or more uses through

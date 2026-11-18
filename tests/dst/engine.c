@@ -38,11 +38,12 @@
  * Paged KV (2026-11-17, ROADMAP 3.3c): in about half the runs the fake core
  * has 8 slots and a block pool sized for 3 of 8 batched requests at their
  * longest, so running requests are preempted and resumed; I1, I3 and I8
- * must still hold (every admitted job finishes, with all its pieces). I4
- * is checked only in the other runs: it compares the order requests saw
- * ENGINE_STARTED in, and with 8 jobs started in one engine pass the
- * requests on two loops see theirs in an order the engine did not send
- * (it fails at capacity 8 without paging too).
+ * must still hold (every admitted job finishes, with all its pieces).
+ * I4 compares the engine's grant order (EngineJob.grant_seq) with the
+ * admission order. It used to compare the order the requests received
+ * ENGINE_STARTED in, which requests on two loops read in an order the
+ * engine did not send: it failed at capacity 8, and at 1-3 on seed
+ * 0xd467e1bb89bbe2cd, with the engine's own order right.
  *
  * Usage: dst_engine [n_seeds] [base_seed]   (exit 1 on the first failure,
  * printing the seed; rerun with that seed as base and n_seeds 1 to replay)
@@ -465,15 +466,15 @@ static RunResult run_one(uint64_t seed) {
                  atomic_load(&g_kills_hit));
         goto out;
     }
-    if (atomic_load(&g_kills_hit) == 0 && bo.kv_budget_tokens == 0) {
-        /* I4: with no restart, start order follows admission order among
-         * the jobs that started. */
+    if (atomic_load(&g_kills_hit) == 0) {
+        /* I4: with no restart, the engine grants jobs in admission order
+         * (among the jobs it granted). */
         for (int a = 0; a < g_n_req; a++)
             for (int b = 0; b < g_n_req; b++) {
                 Req *x = &g_req[a], *y = &g_req[b];
-                if (!x->start_order && !y->start_order) continue;
-                if (x->admit_order < y->admit_order && x->start_order > y->start_order &&
-                    x->start_order && y->start_order && x->alive && y->alive &&
+                long long gx = x->job.grant_seq, gy = y->job.grant_seq;
+                if (!gx || !gy) continue;
+                if (x->admit_order < y->admit_order && gx > gy &&
                     x->script == SCRIPT_WAIT && y->script == SCRIPT_WAIT) {
                     snprintf(res.why, sizeof(res.why), "I4: r%d admitted before r%d but started after", a, b);
                     goto out;

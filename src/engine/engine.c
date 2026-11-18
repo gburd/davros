@@ -85,6 +85,7 @@ typedef struct EngineState {
         uint64_t  tag;             /* ENGINE_TAG(seq, device) */
     } dev[ENGINE_MAX_DEVICES];
     int           grp_busy[2];     /* a device job runs the batch core group */
+    unsigned      kick_first;      /* kick_device: the group tried first, rotated */
     unsigned      grp_steps[2];    /* the group's steps already observed (metrics) */
     int           hang_reported;
     unsigned      bug_flip[4];     /* decision_site alternation (simulation only) */
@@ -312,7 +313,9 @@ static void report_positions(Engine *e) {
 }
 
 static void start_job(Engine *e, EngineJob *job) {
+    static long long grants;   /* engine thread only; across incarnations */
     job->started = 1;
+    job->grant_seq = ++grants;
     e->in_use += job->units;
     (void)send_job_msg(job->requester, ENGINE_STARTED, job);
     if (job->kind == ENGINE_JOB_EXCLUSIVE) {
@@ -596,8 +599,15 @@ static void kick_device(Engine *e) {
     if (!sh->core) return;
     add_pending_to_core(e);
     int ng = batch_core_groups(sh->core);
+    /* The group tried first rotates: two groups that want the same idle
+     * device take turns. Always trying group 0 first let a group whose
+     * run did nothing (its boundary admitting no one: no free KV blocks)
+     * take the device on every pass while the other group's stage waited
+     * for it forever (tests/dst seed 0x94ef840526db133). */
+    unsigned first = ng > 0 ? e->kick_first++ % (unsigned)ng : 0;
     for (int pass = 0; pass < 2; pass++)
-        for (int g = 0; g < ng; g++) {
+        for (int k = 0; k < ng; k++) {
+            int g = (int)((first + (unsigned)k) % (unsigned)ng);
             if ((e->grp_busy[g] && !DAVROS_DST_BUG(DST_BUG_GROUP_TWICE)) ||
                 (e->fence_pending && e->fence_group == g)) continue;
             int collect = 0, d = batch_core_next(sh->core, g, &collect);
