@@ -4,6 +4,21 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-18 — Debug views take names from libxtc; fd waits ignore mail
+
+- `/debug/procs` and `/debug/trace` show libxtc's own proc name, label and critical-section
+  depth (2.2 `xtc_proc_info_t`, report 03); davros keeps no pid-to-role table. A request proc
+  labels itself with its request id once parsed. Device threads `xtc_thread_register` at their
+  first job (libxtc records the name only while the tail is on, and the server turns the tail
+  on after the device threads start), and the batch core records one "step" tail event per
+  batched step with its row count.
+- A batched step's DONE still reaches the engine from the device worker's completion fiber, not
+  the device thread, so that hop's sender is an unnamed fiber in traces; moving the send onto
+  the device thread is not worth a second path for a debug view.
+- conn_io's waits pass `XTC_WAIT_FD_ONLY` (report 07): a request proc blocked on a slow client
+  no longer wakes per queued message. The listener's accept wait and the chat loop's socket
+  wait keep waking for mail, because that is how they hear the shutdown and the engine.
+
 ### 2026-11-18 — API: request ids are random; template kwargs follow --no-request-template
 
 - Every request id (`chatcmpl-`, `cmpl-`, `resp-`) is 128 bits from the OS random source

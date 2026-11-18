@@ -306,7 +306,8 @@ waits for the fix rather than building its own (decision log 2026-11-11).
    `/debug/tail` (dial9 trace), `/debug/dump`; `/debug/runtime` and the gpu-fence proc
    (2026-11-12). libxtc's crash dump on abort (2026-11-12: the crash handler keeps SIGABRT
    next to the fault guard; a SIGSEGV outside a proc still dies without one, report 02).
-   Open: names for request procs (`/tmp/libxtc-reports/03`), `--trace-requests` (U3–U5).
+   Open: `--trace-requests`. (2026-11-18: every proc named and request procs labelled with
+   their request id in `/debug/procs`, device threads named in traces, U3-U5.)
 
 8. **One runtime for every mode.** The CLI's one-shot generation, the REPL, `/agent`,
    `--perplexity`, `--calibrate`, `--remote-layers` and the vision path run as an `xtc_app`
@@ -687,9 +688,10 @@ An index is in `/tmp/libxtc-reports/README.md`.
 `/scratch/davros/libxtc-reply-2026-11-17.md`): 2.2.0 fixes or adds all of U1, U3-U5, U7-U9
 and reports 01-18, except the `xtc_batch` admission hook (deferred) and a few small asks it
 declined with reasons. davros pins 2.2.0 (libxtc main `2e2e10b0`) and adopts it one report per
-commit: 14 (`/debug/runtime` findings) and 16 (reclaim under ASan) are done; the supervision
-tree (02, 05, 08, 10, 12, 15, 17), Prometheus histograms (04), names, labels and fd-only waits
-(03, 07) are in progress; then the simulation seam (06), `xtc_logf` (09) and an `xtc_batch`
+commit: 14 (`/debug/runtime` findings), 16 (reclaim under ASan), 03 (proc names, labels and
+critical-section depth in `/debug/procs`, device threads named in traces, a "step" tail event)
+and 07 (mail-blind fd waits in conn_io) are done; the supervision tree (02, 05, 08, 10, 12, 15,
+17) and Prometheus histograms (04) are in review; then the simulation seam (06), `xtc_logf` (09) and an `xtc_batch`
 trial for the batch core (18, measured with `--enable-sched-policy` on and off). U2 and U6
 are still open.
 
