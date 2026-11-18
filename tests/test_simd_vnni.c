@@ -35,6 +35,7 @@ static void fill_random_float(float *arr, int n, unsigned int seed) {
     }
 }
 
+#if TN_HAS_AVX512VNNI || TN_HAS_AVXVNNI
 /* Build a packed ternary weight matrix (d×n, 2-bit packed) from a ternary
  * int8 matrix w[d*n] where each entry is in {-1, 0, 1}. */
 static void pack_ternary_to_u8(tn_u8 *out, const tn_i8 *w, int n, int d) {
@@ -59,6 +60,7 @@ static void fill_ternary_i8(tn_i8 *w, int count, unsigned int seed) {
         w[i] = vals[(seed >> 16) % 3];
     }
 }
+#endif
 
 /* ─── quantize_row_to_i8 tests ────────────────────────────────────────────── */
 
@@ -200,6 +202,7 @@ static void test_sum_i8_avx512_matches_scalar(void) {
 #define TEST_N 256
 #define TEST_D 64
 
+#if TN_HAS_AVX512VNNI || TN_HAS_AVXVNNI
 /*
  * Core helper: run both the float baseline (avx512 or avx2) and the VNNI
  * variant; compare outputs within a tolerance that accounts for:
@@ -224,6 +227,7 @@ static int matmul_outputs_match(float *out_ref, float *out_new, int d,
     }
     return 1;
 }
+#endif
 
 #if TN_HAS_AVX512VNNI
 static void test_vnni_vs_avx512_small(void) {

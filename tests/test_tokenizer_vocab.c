@@ -31,25 +31,25 @@ typedef struct {
  * bert-bge decode: WordPiece detokenization is lossy (lowercase, accents,
  * spaces around punctuation); llama.cpp itself round-trips only 4 of 46. */
 static const VocabCase CASES[] = {
-    { "bert-bge",       46, 3 },
-    { "command-r",      46, 46 },
-    { "deepseek-coder", 46, 46 },
-    { "deepseek-llm",   46, 46 },
-    { "falcon",         46, 46 },
-    { "gemma-4",        46, 46 },
-    { "gpt-2",          46, 46 },
-    { "llama-bpe",      46, 46 },
-    { "llama-spm",      46, 46 },
-    { "mpt",            46, 46 },
+    { "bert-bge",       46, 3, 0 },
+    { "command-r",      46, 46, 0 },
+    { "deepseek-coder", 46, 46, 0 },
+    { "deepseek-llm",   46, 46, 0 },
+    { "falcon",         46, 46, 0 },
+    { "gemma-4",        46, 46, 0 },
+    { "gpt-2",          46, 46, 0 },
+    { "llama-bpe",      46, 46, 0 },
+    { "llama-spm",      46, 46, 0 },
+    { "mpt",            46, 46, 0 },
     /* tekken (pixtral) pre-tokenizer: the vocab of NVIDIA's nemotron_h_moe 74B
      * GGUF (its header without tensors, built by vocab_only.py), ids from
      * llama-tokenize 7d7f028: llama-bpe's strings plus 12 case-heavy ones). */
     { "nemotron-h",     57, 57, 1 },
-    { "phi-3",          46, 46 },
-    { "qwen2",          46, 46 },
-    { "qwen35",         50, 50 },
-    { "refact",         46, 46 },
-    { "starcoder",      46, 46 },
+    { "phi-3",          46, 46, 0 },
+    { "qwen2",          46, 46, 0 },
+    { "qwen35",         50, 50, 0 },
+    { "refact",         46, 46, 0 },
+    { "starcoder",      46, 46, 0 },
 };
 /* Malformed UTF-8 and the ids llama.cpp@7d7f028 gives for it (llama_tokenize,
  * no BOS): each malformed byte is U+FFFD before the byte-level map. "smollm"
