@@ -189,7 +189,7 @@ TEST_BINS := $(patsubst tests/%.c, build/tests/%, $(TEST_SRCS))
 
 TARGET = davros
 
-.PHONY: all clean debug release dist test run-tests test-tsan coverage objs demo webui-bundle screenshots
+.PHONY: all clean debug release dist test run-tests test-tsan coverage objs demo webui-bundle screenshots npu-roundtrip
 
 all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD))
 
@@ -652,6 +652,17 @@ bench-q2: $(LIB_OBJS) $(XTC_LIB) tools/bench_q2_0.c
 	$(CC) $(CFLAGS_RELEASE) -o build/tools/bench_q2_0 \
 	    tools/bench_q2_0.c $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) -lstdc++
 	@build/tools/bench_q2_0
+
+# NPU (Level Zero VPU) command-queue round trip through a persistent waiter
+# and an xtc_future: make npu-roundtrip L0_HEADERS=<prefix with
+# include/level_zero>. Loads the L0 loader at run time; exits 77 without
+# one or without a VPU.
+L0_HEADERS ?= /usr
+npu-roundtrip: $(XTC_LIB) tools/npu_roundtrip.c
+	@mkdir -p build/tools
+	$(CC) -std=c11 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L -O2 -I$(L0_HEADERS)/include \
+	    $(XTC_INC) -o build/tools/npu_roundtrip tools/npu_roundtrip.c $(LDFLAGS_XTC) $(LDFLAGS) -ldl
+	build/tools/npu_roundtrip; rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 77 ]
 
 clean:
 	rm -rf build build-dst $(TARGET)

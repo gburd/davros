@@ -569,6 +569,17 @@ if(DAVROS_VULKAN)
     target_link_libraries(davros-vulkan PRIVATE Vulkan::Vulkan ${DAVROS_LIBM})
 endif()
 
+# tools/npu_roundtrip (make npu-roundtrip): the NPU through Level Zero, a
+# command-queue round trip, not inference. Needs only the Level Zero headers;
+# the loader is opened at run time.
+set(DAVROS_L0_INCLUDE "" CACHE PATH "Directory holding level_zero/ze_api.h (builds npu_roundtrip)")
+if(DAVROS_L0_INCLUDE)
+    add_executable(npu_roundtrip tools/npu_roundtrip.c)
+    set_target_properties(npu_roundtrip PROPERTIES C_STANDARD 11)
+    target_include_directories(npu_roundtrip PRIVATE ${DAVROS_L0_INCLUDE})
+    target_link_libraries(npu_roundtrip PRIVATE xtc Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+
 # ---------------------------------------------------------------------------
 # Main target
 # ---------------------------------------------------------------------------
