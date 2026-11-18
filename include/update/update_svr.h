@@ -15,13 +15,17 @@
  * long-running server without a request.
  *
  * The state lives in UpdateSvr (not in the server), so a restarted server
- * starts from the last answer. Requests reach the server with xtc_svr_call
- * (update_svr_get). An interactive CLI run uses it too (update/update_cli.h).
+ * starts from the last answer. The server is a supervised child itself
+ * (xtc_svr_child_main with UpdateSvr.child, reg_name "update"); requests
+ * find it by that name (update_svr_get). An interactive CLI run uses it too
+ * (update/update_cli.h).
  */
 
-#include "runtime/svr_child.h"
 #include "update/update_check.h"
 
+#include <xtc_exec.h>
+#include <xtc_reg.h>
+#include <xtc_svr.h>
 #include <stdint.h>
 
 /* Everything here survives a server restart. The server, its check worker
@@ -37,24 +41,26 @@ typedef struct UpdateSvr {
     int           checks;        /* checks started (tests, /debug) */
     int           ticks;         /* timer ticks handled (tests) */
     int64_t       tick_ns;       /* timer period override (tests); 0 = from opts */
-    SvrChild      child;         /* keeper: the supervised child */
+    xtc_loop_t       *loop;      /* the app's loop: the timer and the check workers */
+    xtc_exec_class_t  cls;       /* the check workers' class (NULL = none) */
+    xtc_reg_t        *reg;       /* the app registry, where the server is "update" */
+    xtc_svr_child_t   child;     /* the spec's arg: callbacks and this state */
 } UpdateSvr;
 
 /* Before the app starts: options, running version, the cached answer. */
 void update_svr_init(UpdateSvr *u, const UpdateOptions *o, const char *current);
 
 /* In the app thread, before xtc_app_start: the loop the server and its
- * workers run on and their scheduling class. Then add a child
- * { "update", svr_child_main, &u->child, XTC_RESTART_TRANSIENT }. */
-void update_svr_prepare(UpdateSvr *u, xtc_loop_t *loop, xtc_exec_class_t cls);
+ * workers run on, the workers' scheduling class and the registry. Then add a
+ * child { .fn = xtc_svr_child_main, .arg = &u->child, .reg_name = "update" }
+ * (TRANSIENT) to a supervisor whose opts.registry is reg. */
+void update_svr_prepare(UpdateSvr *u, xtc_loop_t *loop, xtc_exec_class_t cls, xtc_reg_t *reg);
 
-/* GET (force = 0) or "check now" (force = 1), from a proc: *info, *opts and
- * *checking (a check started by this call or already running). Returns 0, or
- * -1 when the server did not answer within timeout_ns (restarting, or gone). */
+/* GET (force = 0) or "check now" (force = 1), from a proc or a plain
+ * thread: *info, *opts and *checking (a check started by this call or
+ * already running). Waits up to timeout_ns for a restarting server. Returns
+ * 0, or -1 when the server did not answer in time (restarting, or gone). */
 int update_svr_get(UpdateSvr *u, int force, int64_t timeout_ns,
                    UpdateInfo *info, UpdateOptions *opts, int *checking);
-
-/* Frees what a kill left (after the app stopped). */
-void update_svr_fini(UpdateSvr *u);
 
 #endif /* DAVROS_UPDATE_SVR_H */

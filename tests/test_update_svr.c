@@ -1,6 +1,7 @@
 /*
- * tests/test_update_svr.c — the server's update checker as an xtc_svr kept
- * by a supervised child (update/update_svr.h, runtime/svr_child.h), 2026-11-12.
+ * tests/test_update_svr.c — the server's update checker as an xtc_svr that
+ * is itself a supervised child (update/update_svr.h; xtc_svr_child_main in a
+ * "services" subtree, as the server runs it), 2026-11-12.
  *
  * With a fetcher stub that sleeps 2 s (update_set_fetcher):
  *   - the first GET starts a check and answers at once (checking = true);
@@ -9,12 +10,14 @@
  *   - the result lands; "check now" is rate-limited (no second fetch);
  *   - the periodic timer ticks (tick_ns override) and starts a check when
  *     the answer went stale;
- *   - killing the server: the keeper starts a new one, which answers with
- *     the old state (restarts = 1);
- *   - killing it 6 times in a row (more than the app's 5 restarts a minute):
- *     the keeper restarts it with growing pauses, the app's supervisor never
- *     sees a restart, and the server keeps answering;
- *   - the app drains: the keeper stops the server and returns.
+ *   - killing the server: the subtree starts a new one, which answers with
+ *     the old state, named "update" again;
+ *   - killing it 6 times in a row (more than the root's 5 restarts a minute):
+ *     the subtree's own budget absorbs them, the root supervisor counts no
+ *     restart, and the server keeps answering;
+ *   - four more kills, past the subtree's 10: the subtree stops (TEMPORARY,
+ *     the root does not restart it), GET fails, and the app runs on;
+ *   - the app drains: every child that is left leaves.
  */
 #include "test_harness.h"
 #include "runtime/xtc_rt.h"
@@ -55,11 +58,19 @@ static xtc_app_t *APP;
 static char g_dir[256];
 
 static atomic_int g_driver_done;
-static xtc_pid_t g_keeper;   /* the keeper proc: svr_child_main wrapped to note its pid */
 
-static void keeper_main(void *arg) {
-    g_keeper = xtc_self();
-    svr_child_main(arg);
+/* The "update" server's pid as the subtree names it, waiting for a new
+ * incarnation other than `old`. */
+static xtc_pid_t server_pid(xtc_pid_t old) {
+    xtc_pid_t p = XTC_PID_NONE;
+    (void)xtc_reg_whereis_wait(xtc_app_registry(APP), "update", old, 3LL * 1000000000LL, &p);
+    return p;
+}
+
+static int root_restarts(void) {
+    int n = -1;
+    (void)xtc_sup_child_restarts(xtc_app_supervisor(APP), 0, &n);
+    return n;
 }
 
 static int64_t ms_since(int64_t t0) { return (xtc_clock_mono() - t0) / 1000000LL; }
@@ -124,45 +135,36 @@ static void driver(void *arg) {
     TEST_ASSERT(U.checks > checks0, "a tick started a check");
     TEST_ASSERT_EQ(atomic_load(&g_fetches), 2, "a tick re-checked the stale answer");
 
-    /* Crash the server: the supervisor restarts its keeper, which starts a
-     * new server on the same state. */
-    xtc_pid_t old = xtc_atomic_pid_load(&U.child.pid);
+    /* Crash the server: the subtree starts a new one on the same state. */
+    xtc_pid_t old = server_pid(XTC_PID_NONE);
     TEST_ASSERT(xtc_exit_pid(old, 9) == XTC_OK, "kill the server");
-    t0 = xtc_clock_mono();
-    xtc_pid_t now = XTC_PID_NONE;
-    while (ms_since(t0) < 3000) {
-        now = xtc_atomic_pid_load(&U.child.pid);
-        if (!xtc_pid_is_none(now) && !xtc_pid_eq(now, old)) break;
-        (void)xtc_proc_sleep(5LL * 1000000LL);
-    }
-    TEST_ASSERT(!xtc_pid_is_none(now) && !xtc_pid_eq(now, old), "a new server is up");
-    TEST_ASSERT_EQ(atomic_load(&U.child.restarts), 1, "restart counted");
+    xtc_pid_t now = server_pid(old);
+    TEST_ASSERT(!xtc_pid_is_none(now) && !xtc_pid_eq(now, old), "a new server is up, named \"update\"");
     TEST_ASSERT_EQ(get(0, &ui, &checking, &took), 0, "the new server answers");
     TEST_ASSERT(ui.status == UPDATE_STATUS_AVAILABLE && strcmp(ui.latest, "v0.2.0") == 0,
                 "state survived the restart");
 
-    /* A crash loop: six kills, each as soon as the new server is up (the
-     * backoff after the earlier kill: 0.2 + 0.4 + ... + 6.4 s). */
-    xtc_pid_t keeper_before = g_keeper;
+    /* A crash loop: six kills, each as soon as the new server is up. */
     int killed = 0;
-    t0 = xtc_clock_mono();
-    for (int k = 0; k < 6 && ms_since(t0) < 60000; k++) {
-        old = xtc_atomic_pid_load(&U.child.pid);
+    for (int k = 0; k < 6; k++) {
+        old = server_pid(XTC_PID_NONE);
         if (xtc_pid_is_none(old) || xtc_exit_pid(old, 9) != XTC_OK) break;
         killed++;
-        while (ms_since(t0) < 60000) {
-            now = xtc_atomic_pid_load(&U.child.pid);
-            if (!xtc_pid_is_none(now) && !xtc_pid_eq(now, old)) break;
-            (void)xtc_proc_sleep(5LL * 1000000LL);
-        }
+        if (xtc_pid_is_none(server_pid(old))) break;
     }
-    double took_s = (double)ms_since(t0) / 1000.0;
-    printf("  6 kills in a row took %.1f s (backoff)\n", took_s);
     TEST_ASSERT_EQ(killed, 6, "the server was killed 6 times in a row");
-    TEST_ASSERT_EQ(atomic_load(&U.child.restarts), 7, "the keeper restarted it each time");
-    TEST_ASSERT(took_s > 10.0, "restarts were paced (backoff), not immediate");
-    TEST_ASSERT(xtc_pid_eq(g_keeper, keeper_before), "the same keeper ran throughout (the app's supervisor restarted nothing)");
+    TEST_ASSERT_EQ(root_restarts(), 0, "the subtree spent its own budget: the root restarted nothing");
     TEST_ASSERT_EQ(get(0, &ui, &checking, &took), 0, "the server answers after the crash loop");
+
+    /* Past the subtree's budget (7 restarts so far, 10 a minute). */
+    for (int k = 0; k < 4; k++) {
+        old = server_pid(XTC_PID_NONE);
+        if (xtc_pid_is_none(old) || xtc_exit_pid(old, 9) != XTC_OK) break;
+        (void)xtc_reg_whereis_wait(xtc_app_registry(APP), "update", old, 500LL * 1000000LL, &now);
+    }
+    TEST_ASSERT(get(0, &ui, &checking, &took) != 0, "past its budget the subtree stopped: GET fails");
+    TEST_ASSERT_EQ(root_restarts(), 0, "the root did not restart the TEMPORARY subtree");
+    TEST_ASSERT(xtc_sup_alive(xtc_app_supervisor(APP)), "the app's supervisor runs on");
     atomic_store(&g_driver_done, 1);
 }
 
@@ -202,10 +204,25 @@ int main(void) {
     so.period_ns = 60LL * 1000000000LL;
     ao.sup = &so;
     TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
-    update_svr_prepare(&U, xtc_app_loop(APP), NULL);
+    update_svr_prepare(&U, xtc_app_loop(APP), NULL, xtc_app_registry(APP));
+    /* As the server: a "services" subtree with its own budget (10 a minute)
+     * whose child is the server, named "update". */
+    static xtc_child_spec_t svc_kid = XTC_CHILD_SPEC_INIT;
+    svc_kid.name = svc_kid.reg_name = "update";
+    svc_kid.fn = xtc_svr_child_main;
+    svc_kid.arg = &U.child;
+    svc_kid.policy = XTC_RESTART_TRANSIENT;
+    static xtc_sup_opts_t svc_opts = XTC_SUP_OPTS_INIT;
+    svc_opts.max_restarts = 10;
+    svc_opts.period_ns = 60LL * 1000000000LL;
+    svc_opts.registry = xtc_app_registry(APP);
+    static xtc_sup_child_t svc = XTC_SUP_CHILD_INIT;
+    svc.opts = &svc_opts;
+    svc.children = &svc_kid;
+    svc.n_children = 1;
     xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
-    kids[0].name = "update"; kids[0].fn = keeper_main; kids[0].arg = &U.child;
-    kids[0].policy = XTC_RESTART_TRANSIENT;
+    kids[0].name = "services"; kids[0].fn = xtc_sup_child_main; kids[0].arg = &svc;
+    kids[0].policy = XTC_RESTART_TEMPORARY;
     kids[1].name = "driver"; kids[1].fn = driver; kids[1].arg = NULL;
     kids[1].policy = XTC_RESTART_TEMPORARY;
     TEST_ASSERT(xtc_app_start(APP, kids, 2) == XTC_OK, "start");
@@ -214,8 +231,6 @@ int main(void) {
     (void)xtc_app_run(APP);
     pthread_join(th, NULL);
     xtc_app_destroy(APP);
-    update_svr_fini(&U);
-    TEST_ASSERT(U.child.svr == NULL, "the server was stopped and freed");
     update_set_fetcher(NULL);
     davros_rt_shutdown();
 

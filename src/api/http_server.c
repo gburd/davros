@@ -3082,6 +3082,58 @@ static void stop_devices(ApiContext *ctx) {
     }
 }
 
+/* Restarts of the update and config servers spend this subtree's budget,
+ * not the root's (which ends the whole server when used up): ten in a
+ * minute, then the subtree stops its servers and exits. It is TEMPORARY:
+ * libxtc restarts a child at once, with no backoff, so a server that
+ * crashes on every start would spend a restarted subtree's budget again
+ * in milliseconds and then the root's. Once it is gone, GET /v1/update and
+ * POST /v1/config/defaults answer 503 and generation goes on. */
+#define SERVICES_MAX_RESTARTS 10
+
+/* The "services" child: a nested supervisor (xtc_sup_child_main) whose
+ * children are the update server (when the server has one) and the config
+ * writer, each an xtc_svr as the child itself (xtc_svr_child_main), named
+ * "update" and "config" in the app registry for their clients. */
+static xtc_child_spec_t services_spec(ApiContext *ctx, xtc_loop_t *loop) {
+    xtc_reg_t *reg = xtc_app_registry(ctx->app);
+    int n = 0;
+    if (ctx->update.child.state) {
+        update_svr_prepare(&ctx->update, loop, ctx->cls_background, reg);
+        xtc_child_spec_t k = XTC_CHILD_SPEC_INIT;
+        k.name = k.reg_name = "update";
+        k.fn = xtc_svr_child_main;
+        k.arg = &ctx->update.child;
+        k.policy = XTC_RESTART_TRANSIENT;
+        k.sched_class = ctx->cls_background;
+        ctx->svc_kids[n++] = k;
+    }
+    config_writer_prepare(&ctx->config_writer, reg);
+    xtc_child_spec_t k = XTC_CHILD_SPEC_INIT;
+    k.name = k.reg_name = "config";
+    k.fn = xtc_svr_child_main;
+    k.arg = &ctx->config_writer.child;
+    k.policy = XTC_RESTART_TRANSIENT;
+    k.sched_class = ctx->cls_background;
+    ctx->svc_kids[n++] = k;
+    xtc_sup_opts_t so = XTC_SUP_OPTS_INIT;
+    so.max_restarts = SERVICES_MAX_RESTARTS;
+    so.period_ns = 60LL * 1000 * 1000 * 1000;
+    so.registry = reg;
+    ctx->svc_opts = so;
+    xtc_sup_child_t svc = XTC_SUP_CHILD_INIT;
+    svc.opts = &ctx->svc_opts;
+    svc.children = ctx->svc_kids;
+    svc.n_children = n;
+    ctx->svc = svc;
+    xtc_child_spec_t spec = XTC_CHILD_SPEC_INIT;
+    spec.name = "services";
+    spec.fn = xtc_sup_child_main;
+    spec.arg = &ctx->svc;
+    spec.policy = XTC_RESTART_TEMPORARY;
+    return spec;
+}
+
 static void *app_thread_main(void *arg) {
     AppStart *as = (AppStart *)arg;
     ApiContext *ctx = as->ctx;
@@ -3097,8 +3149,7 @@ static void *app_thread_main(void *arg) {
      * supervisor names every incarnation of the engine and the listener in
      * the app registry (reg_name) and drops the name when it dies; the
      * app's own reaper drops the names procs put with XTC_REG_MONITOR. */
-    xtc_child_spec_t kids[4] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT,
-                                 XTC_CHILD_SPEC_INIT };
+    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
     int n_kids = 2;
     kids[KID_ENGINE].name = kids[KID_ENGINE].reg_name = "engine";
     kids[KID_ENGINE].fn = engine_main;
@@ -3129,21 +3180,7 @@ static void *app_thread_main(void *arg) {
         ctx->engine.reg = xtc_app_registry(app);
         if (ctx->server_config.debug_endpoints) debug_tail_start();
         else (void)debug_tail_from_env();   /* XTC_TAIL_ENABLE: spilled at exit */
-        if (ctx->update.child.state) {   /* the update checker: an xtc_svr kept by a supervised child */
-            update_svr_prepare(&ctx->update, loop, ctx->cls_background);
-            kids[n_kids].name = "update";
-            kids[n_kids].fn = svr_child_main;
-            kids[n_kids].arg = &ctx->update.child;
-            kids[n_kids].policy = XTC_RESTART_TRANSIENT;
-            n_kids++;
-        }
-        /* The config writer: an xtc_svr that owns the config file's writes. */
-        config_writer_prepare(&ctx->config_writer, loop, ctx->cls_background);
-        kids[n_kids].name = "config";
-        kids[n_kids].fn = svr_child_main;
-        kids[n_kids].arg = &ctx->config_writer.child;
-        kids[n_kids].policy = XTC_RESTART_TRANSIENT;
-        n_kids++;
+        kids[n_kids++] = services_spec(ctx, loop);
     }
     if (ok) ok = xtc_app_start(app, kids, n_kids) == XTC_OK;
     /* Off where the OS has no PSI, and today for every non-root process:
@@ -3460,6 +3497,4 @@ void api_server_stop(ApiContext *ctx) {
     }
     server_config_free(&ctx->server_config);
     metrics_fini(&ctx->metrics);
-    update_svr_fini(&ctx->update);
-    config_writer_fini(&ctx->config_writer);
 }

@@ -307,7 +307,6 @@ set(THREADING_SOURCES
     src/runtime/xtc_rt.c
     src/runtime/thread_mask.c
     src/runtime/rt_stats.c
-    src/runtime/svr_child.c
 )
 
 set(TOKENIZER_SOURCES

@@ -8,7 +8,8 @@
  *   - two procs save the same key with long values while a plain thread keeps
  *     reading the file: every read is one complete version (the rename is
  *     atomic and no writer shares a temp file), and no temp file is left;
- *   - killing the server: the supervisor restarts it and the next save works;
+ *   - killing the server (an xtc_svr_child_main child named "config"): the
+ *     supervisor restarts it, names the new one, and the next save works;
  *   - killing the server during a 3 s save (kills are masked on the blocking
  *     pool): no second server starts until that save returns, and both the
  *     slow save and the next one land in the file (no lost update);
@@ -125,6 +126,13 @@ static void save_key(void *arg) {   /* body as arg; counts like saver */
     atomic_fetch_add(&g_done, 1);
 }
 
+/* The "config" server, waiting for an incarnation other than `old`. */
+static xtc_pid_t server_pid(xtc_pid_t old, int64_t wait_ns) {
+    xtc_pid_t p = XTC_PID_NONE;
+    (void)xtc_reg_whereis_wait(xtc_app_registry(APP), "config", old, wait_ns, &p);
+    return p;
+}
+
 static void wait_done(int n) {
     for (int i = 0; i < 2000 && atomic_load(&g_done) < n; i++) (void)xtc_proc_sleep(5LL * 1000000LL);
 }
@@ -181,19 +189,18 @@ static void driver(void *arg) {
            atomic_load(&g_long_seen), atomic_load(&g_torn));
     TEST_ASSERT_EQ(temp_files_left(), 0, "no temp file left behind");
 
-    xtc_pid_t old = xtc_atomic_pid_load(&CTX->config_writer.child.pid);
+    xtc_pid_t old = server_pid(XTC_PID_NONE, 0);
     TEST_ASSERT(xtc_exit_pid(old, 9) == XTC_OK, "kill the config server");
     atomic_store(&g_done, 0);
     atomic_store(&g_ok, 0);
-    for (int i = 0; i < 200; i++) {
-        xtc_pid_t now = xtc_atomic_pid_load(&CTX->config_writer.child.pid);
-        if (!xtc_pid_is_none(now) && !xtc_pid_eq(now, old)) break;
-        (void)xtc_proc_sleep(5LL * 1000000LL);
-    }
+    xtc_pid_t now = server_pid(old, 1000LL * 1000000LL);
+    TEST_ASSERT(!xtc_pid_is_none(now), "the supervisor names the new server \"config\"");
     Saver one = { 0 };
     saver(&one);
     TEST_ASSERT_EQ(atomic_load(&g_ok), 1, "a save after the restart works");
-    TEST_ASSERT_EQ(atomic_load(&CTX->config_writer.child.restarts), 1, "restart counted");
+    int restarts = -1;
+    (void)xtc_sup_child_restarts(xtc_app_supervisor(APP), 0, &restarts);
+    TEST_ASSERT_EQ(restarts, 1, "restart counted");
 
     /* Kill the server while a save sleeps 3 s on the pool. */
     atomic_store(&g_done, 0);
@@ -203,15 +210,10 @@ static void driver(void *arg) {
     static char next_body[] = "{\"key\":\"seed\",\"value\":4242}";
     (void)xtc_proc_spawn(loop, save_key, slow_body, NULL, &p);
     (void)xtc_proc_sleep(300LL * 1000000LL);    /* the save is on the pool */
-    old = xtc_atomic_pid_load(&CTX->config_writer.child.pid);
+    old = server_pid(XTC_PID_NONE, 0);
     int64_t t_kill = xtc_clock_mono();
     TEST_ASSERT(xtc_exit_pid(old, 9) == XTC_OK, "kill the config server mid-save");
-    xtc_pid_t next = XTC_PID_NONE;
-    for (int i = 0; i < 1200; i++) {   /* up to 6 s */
-        next = xtc_atomic_pid_load(&CTX->config_writer.child.pid);
-        if (!xtc_pid_is_none(next) && !xtc_pid_eq(next, old)) break;
-        (void)xtc_proc_sleep(5LL * 1000000LL);
-    }
+    xtc_pid_t next = server_pid(old, 6000LL * 1000000LL);
     double waited = (double)(xtc_clock_mono() - t_kill) / 1e9;
     printf("  a new server started %.2f s after the kill\n", waited);
     TEST_ASSERT(!xtc_pid_is_none(next) && waited > 2.4, "no second server while the killed one's save runs");
@@ -273,9 +275,10 @@ int main(void) {
     ao.sup = &so;
     TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
     TEST_ASSERT(xtc_inject_attach("davros.config.save", slow_save, NULL) == XTC_OK, "attach slow save");
-    config_writer_prepare(&CTX->config_writer, xtc_app_loop(APP), NULL);
+    config_writer_prepare(&CTX->config_writer, xtc_app_registry(APP));
     xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
-    kids[0].name = "config"; kids[0].fn = svr_child_main; kids[0].arg = &CTX->config_writer.child;
+    kids[0].name = kids[0].reg_name = "config";
+    kids[0].fn = xtc_svr_child_main; kids[0].arg = &CTX->config_writer.child;
     kids[0].policy = XTC_RESTART_TRANSIENT;
     kids[1].name = "driver"; kids[1].fn = driver; kids[1].policy = XTC_RESTART_TEMPORARY;
     TEST_ASSERT(xtc_app_start(APP, kids, 2) == XTC_OK, "start");
@@ -287,8 +290,6 @@ int main(void) {
     xtc_app_destroy(APP);
     (void)xtc_inject_detach("davros.config.save");
     TEST_ASSERT_EQ(mode_of(g_path), 0600, "the saved config file is mode 0600");
-    config_writer_fini(&CTX->config_writer);
-    TEST_ASSERT(CTX->config_writer.child.svr == NULL, "the server was stopped and freed");
     free(CTX);
     davros_config_publish(NULL, NULL, 0);
     davros_config_free(&active);

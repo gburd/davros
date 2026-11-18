@@ -4,6 +4,7 @@
 #include "update/update_svr.h"
 
 #include <xtc.h>
+#include <xtc_app.h>
 #include <xtc_blocking.h>
 #include <xtc_loop.h>
 #include <xtc_proc.h>
@@ -34,7 +35,7 @@ void update_svr_init(UpdateSvr *u, const UpdateOptions *o, const char *current) 
     u->opts = *o;
     snprintf(u->current, sizeof(u->current), "%s", current ? current : "");
     update_info_initial(o, current, &u->info);   /* reads the cache file: before the app runs */
-    u->child.name = "update";
+    u->child.size = sizeof(u->child);
     u->child.state = u;
 }
 
@@ -52,11 +53,12 @@ static void worker_main(void *arg) {
     if (xtc_blocking_run(run_check, j, &r) == XTC_OK) {
         /* The server that started us may have been restarted meanwhile:
          * report to the current one. */
-        xtc_pid_t to = svr_child_pid(&j->u->child, 2LL * 1000 * 1000 * 1000);
+        xtc_pid_t to = XTC_PID_NONE;
         unsigned char msg[1 + sizeof(UpdateInfo)];
         msg[0] = UPD_RESULT;
         memcpy(msg + 1, &j->result, sizeof(UpdateInfo));
-        if (!xtc_pid_is_none(to)) (void)xtc_svr_cast(to, msg, sizeof(msg));
+        if (xtc_reg_whereis_wait(j->u->reg, "update", XTC_PID_NONE, 2LL * 1000 * 1000 * 1000, &to) == XTC_OK)
+            (void)xtc_svr_cast(to, msg, sizeof(msg));
     }
     free(j);   /* refused by the pool: the server's DOWN clears the flight */
 }
@@ -72,10 +74,10 @@ static int maybe_start(UpdateSvr *u, int force) {
     j->force = force;
     xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
     po.name = "update-check";
-    po.sched_class = u->child.cls;
+    po.sched_class = u->cls;
     uint64_t ref;
     xtc_pid_t pid;
-    if (xtc_proc_spawn_monitor(u->child.loop, worker_main, j, &po, &pid, &ref) != XTC_OK) {
+    if (xtc_proc_spawn_monitor(u->loop, worker_main, j, &po, &pid, &ref) != XTC_OK) {
         free(j);
         return 0;
     }
@@ -91,8 +93,8 @@ static void tick_cb(void *user) {
     UpdateSvr *u = (UpdateSvr *)user;
     u->timer_armed = 0;
     unsigned char t = UPD_TICK;
-    xtc_pid_t to = xtc_atomic_pid_load(&u->child.pid);   /* a restarted server takes the chain over */
-    if (!xtc_pid_is_none(to)) (void)xtc_svr_cast(to, &t, 1);
+    xtc_pid_t to = XTC_PID_NONE;   /* a restarted server takes the chain over */
+    if (xtc_reg_get(u->reg, "update", &to) == XTC_OK) (void)xtc_svr_cast(to, &t, 1);
 }
 
 static void arm_timer(UpdateSvr *u) {
@@ -109,14 +111,13 @@ static void arm_timer(UpdateSvr *u) {
         if (due > 3600) due = 3600;   /* re-read the clock at least hourly (suspend, clock steps) */
         ns = (int64_t)due * 1000000000LL;
     }
-    if (xtc_timer_set(u->child.loop, ns, tick_cb, u, NULL) == XTC_OK) u->timer_armed = 1;
+    if (xtc_timer_set(u->loop, ns, tick_cb, u, NULL) == XTC_OK) u->timer_armed = 1;
 }
 
 /* ── Callbacks ────────────────────────────────────────────────────────── */
 
 static int on_init(void *state) {
     UpdateSvr *u = (UpdateSvr *)state;
-    if (u->child.cls) (void)xtc_proc_set_class(u->child.cls);
     /* A check from an earlier incarnation: watch it again (an immediate
      * DOWN if it is gone). */
     if (u->in_flight && !xtc_pid_is_none(u->worker)) {
@@ -168,27 +169,18 @@ static int on_cast(void *state, const void *msg, size_t sz) {
 
 /* A DOWN of the worker: it ended. Its result, if any, came first (one
  * sender, FIFO); otherwise the pool refused the call, the worker was killed,
- * or no server was up to take the result. */
+ * or no server was up to take the result. The app's drain stops the
+ * server; a check still on the pool finishes before the app is destroyed
+ * (xtc_app_destroy waits for the loop's offloads). */
 static int on_info(void *state, const void *msg, size_t sz) {
     UpdateSvr *u = (UpdateSvr *)state;
+    if (xtc_app_is_shutdown_msg(msg, sz)) return XTC_SVR_STOP;
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
     if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK && u->in_flight && xtc_pid_eq(di.pid, u->worker)) {
         u->in_flight = 0;
         u->worker = XTC_PID_NONE;
     }
     return XTC_SVR_CONTINUE;
-}
-
-/* The keeper, during a drain, after the server stopped: a check still on
- * the pool holds the worker's stack; let it finish before the loop goes. */
-static void on_stop(void *state) {
-    UpdateSvr *u = (UpdateSvr *)state;
-    xtc_pid_t w = u->worker;
-    if (xtc_pid_is_none(w)) return;
-    int64_t end = xtc_clock_mono() + (int64_t)(u->opts.timeout_s + 5) * 1000000000LL;
-    xtc_mailbox_stats_t st = XTC_MAILBOX_STATS_INIT;
-    while (xtc_proc_mailbox_stats(w, &st) == XTC_OK && xtc_clock_mono() < end)
-        (void)xtc_proc_sleep(20LL * 1000 * 1000);
 }
 
 static const xtc_svr_callbacks_t g_cb = {
@@ -202,10 +194,14 @@ static const xtc_svr_callbacks_t g_cb = {
 
 /* ── Client side and lifecycle ────────────────────────────────────────── */
 
+/* Not xtc_svr_call_name: that misses a server between incarnations at once,
+ * where a GET should wait out the restart (and the CLI's first GET the
+ * server's first start). */
 int update_svr_get(UpdateSvr *u, int force, int64_t timeout_ns,
                    UpdateInfo *info, UpdateOptions *opts, int *checking) {
-    xtc_pid_t pid = svr_child_pid(&u->child, timeout_ns);
-    if (xtc_pid_is_none(pid)) return -1;
+    xtc_pid_t pid = XTC_PID_NONE;
+    if (!u->reg || xtc_reg_whereis_wait(u->reg, "update", XTC_PID_NONE, timeout_ns, &pid) != XTC_OK)
+        return -1;
     unsigned char req[2] = { UPD_GET, (unsigned char)(force != 0) };
     void *rep = NULL;
     size_t sz = 0;
@@ -221,13 +217,9 @@ int update_svr_get(UpdateSvr *u, int force, int64_t timeout_ns,
     return ok ? 0 : -1;
 }
 
-void update_svr_fini(UpdateSvr *u) {
-    svr_child_fini(&u->child);
-}
-
-void update_svr_prepare(UpdateSvr *u, xtc_loop_t *loop, xtc_exec_class_t cls) {
-    u->child.loop = loop;
-    u->child.cls = cls;
+void update_svr_prepare(UpdateSvr *u, xtc_loop_t *loop, xtc_exec_class_t cls, xtc_reg_t *reg) {
+    u->loop = loop;
+    u->cls = cls;
+    u->reg = reg;
     u->child.cb = &g_cb;
-    u->child.on_stop = on_stop;
 }

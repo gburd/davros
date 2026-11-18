@@ -24,12 +24,6 @@ static int run_save(void *arg) {
     return 0;
 }
 
-static int on_init(void *state) {
-    ConfigWriter *w = (ConfigWriter *)state;
-    if (w->child.cls) (void)xtc_proc_set_class(w->child.cls);
-    return XTC_OK;
-}
-
 static void free_save_job(void *arg) {
     SaveJob *j = (SaveJob *)arg;
     free(j->json);
@@ -82,26 +76,25 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
 
 static const xtc_svr_callbacks_t g_cb = {
     .size = sizeof(xtc_svr_callbacks_t),
-    .init = on_init,
     .handle_call = on_call,
 };
 
 void config_writer_init(ConfigWriter *w, const void *ctx) {
     memset(w, 0, sizeof(*w));
     w->ctx = ctx;
-    w->child.name = "config";
+    w->child.size = sizeof(w->child);
+    w->child.cb = &g_cb;
     w->child.state = w;
 }
 
-void config_writer_prepare(ConfigWriter *w, xtc_loop_t *loop, xtc_exec_class_t cls) {
-    w->child.loop = loop;
-    w->child.cls = cls;
-    w->child.cb = &g_cb;
+void config_writer_prepare(ConfigWriter *w, xtc_reg_t *reg) {
+    w->reg = reg;
 }
 
 char *config_writer_save(ConfigWriter *w, const char *body, int64_t timeout_ns, int *status) {
-    xtc_pid_t pid = svr_child_pid(&w->child, timeout_ns);
-    if (xtc_pid_is_none(pid) || !body) return NULL;
+    xtc_pid_t pid = XTC_PID_NONE;   /* a restarting server: wait for the next one */
+    if (!body || !w->reg || xtc_reg_whereis_wait(w->reg, "config", XTC_PID_NONE, timeout_ns, &pid) != XTC_OK)
+        return NULL;
     size_t n = strlen(body);
     char *req = (char *)malloc(n + 2);
     if (!req) return NULL;
@@ -118,8 +111,4 @@ char *config_writer_save(ConfigWriter *w, const char *body, int64_t timeout_ns, 
     }
     xtc_free(rep);
     return json;
-}
-
-void config_writer_fini(ConfigWriter *w) {
-    svr_child_fini(&w->child);
 }

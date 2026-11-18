@@ -23,6 +23,13 @@
   `xtc_sup_child_restarts(xtc_app_supervisor(app), KID_ENGINE)`; `EngineShared.restarts` goes.
   No `mailbox_watermark_*`: admission back-pressure is the engine's own FIFO and
   `--queue-size`, and jobs travel through `EngineShared.inbox`, not the mailbox.
+- Services subtree (report 15): `runtime/svr_child.c` (the keeper) goes. A TEMPORARY "services"
+  child (`xtc_sup_child_main`, 10 restarts a minute, its own registry) runs the update and
+  config servers as `xtc_svr_child_main` children named "update" and "config"; clients wait
+  for the name (`xtc_reg_whereis_wait`) and `xtc_svr_call` it. The keeper's backoff is gone
+  (libxtc restarts at once), which is why the subtree is TEMPORARY: past its budget it stops
+  and the root never spends its own on the services. `update_svr_fini`/`config_writer_fini`
+  and the update server's `on_stop` (report 17's destroy now waits for the check) go.
 
 ### 2026-11-18 — `make XTC_SCHED_POLICY=1`; the option measured on and off (report 18 step 1)
 - Makefile: `XTC_SCHED_POLICY=1` appends `--enable-sched-policy` to libxtc's configure line

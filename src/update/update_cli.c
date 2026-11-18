@@ -30,8 +30,8 @@ typedef struct {
 /* Reachable until stopped: a checker left running at exit is not a leak. */
 static UpdateCli *g_cli;
 
-/* The loop thread: creates the app with the keeper as its one child, tells
- * update_cli_finish how that went, and runs the loop until the drain. */
+/* The loop thread: creates the app with the update server as its one child,
+ * tells update_cli_finish how that went, and runs the loop until the drain. */
 static void *loop_main(void *arg) {
     xtc_promise_t *prom = (xtc_promise_t *)((void **)arg)[0];
     UpdateCli *c = (UpdateCli *)((void **)arg)[1];
@@ -41,12 +41,12 @@ static void *loop_main(void *arg) {
     ao.no_tuning_check = 1;
     int rc = xtc_app_create(&ao, &c->app);
     if (rc == XTC_OK) {
-        update_svr_prepare(&c->u, xtc_app_loop(c->app), NULL);
+        update_svr_prepare(&c->u, xtc_app_loop(c->app), NULL, xtc_app_registry(c->app));
         xtc_child_spec_t kid = XTC_CHILD_SPEC_INIT;
-        kid.name = "update";
-        kid.fn = svr_child_main;
+        kid.name = kid.reg_name = "update";
+        kid.fn = xtc_svr_child_main;
         kid.arg = &c->u.child;
-        kid.policy = XTC_RESTART_TRANSIENT;   /* the keeper never exits abnormally */
+        kid.policy = XTC_RESTART_TRANSIENT;
         rc = xtc_app_start(c->app, &kid, 1);
     }
     (void)xtc_promise_set(prom, 0, rc);
@@ -86,7 +86,6 @@ static void cli_free(UpdateCli *c) {
     /* Every offload has finished before the app goes (libxtc report 17). */
     xtc_blocking_shutdown();
     if (c->app) xtc_app_destroy(c->app);
-    update_svr_fini(&c->u);
     free(c);
     g_cli = NULL;
 }
