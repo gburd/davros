@@ -15,7 +15,9 @@
  *
  * 2026-11-17: seeded sampling (temperature 0.8, top-p 0.9, a seed per
  * request): the eight at once, whose sessions sample in parallel on the
- * SIMD pool, give each request's text alone.
+ * SIMD pool, give each request's text alone. Two of them are in JSON
+ * mode, one computes logprobs and one has a stop string, so the state
+ * those keep per session is checked too (make test-tsan runs this file).
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -44,6 +46,7 @@ static int g_peak_decode_rows;   /* most rows a step ran once every request deco
 /* Runs jobs [0, n) of the prompts through bc, all added at once (alone: one
  * at a time), and collects their text. Returns how many finished. */
 static float g_temp;   /* every request's temperature (0: greedy) */
+static int g_mixed;    /* seeded run: requests 1 and 5 in JSON mode, 3 with logprobs, 6 a stop string */
 static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
     static GenerationParams gp[N];
     static GenerationStats st[N];
@@ -57,6 +60,14 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
         gp[i].sampler.temperature = g_temp;
         gp[i].sampler.top_p = 0.9f;
         gp[i].seed = 100 + i;
+        if (g_mixed) {
+            /* Each of these keeps per-session state that the pool's
+             * threads must not share (the JSON FSM and its mask cache,
+             * the logprob sums, the stop matcher). */
+            gp[i].json_mode = (i == 1 || i == 5);
+            gp[i].compute_logprobs = (i == 3);
+            if (i == 6) { gp[i].stop[0] = "\n\n"; gp[i].n_stop = 1; gp[i].ignore_eos = false; }
+        }
         memset(&st[i], 0, sizeof(st[i]));
         gp[i].stats = &st[i];
         atomic_store(&ab[i], 0);
@@ -91,7 +102,8 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
         }
         BatchCoreJob *d;
         while ((d = batch_core_take_done(bc)) != NULL)
-            if (d->gp->stats->finish_reason == GEN_FINISH_LENGTH) finished++;
+            if (d->gp->stats->finish_reason == GEN_FINISH_LENGTH ||
+                (g_mixed && d->gp->stats->finish_reason == GEN_FINISH_STOP)) finished++;
             else { printf("    request %d ended with reason %d\n", (int)(d - jobs), d->gp->stats->finish_reason); finished = N + 1; }
     }
     for (int i = 0; i < N; i++) free(jobs[i].out);
@@ -186,7 +198,7 @@ int main(void) {
     }
     /* Seeded sampling: each session's RNG stream and logits are its own,
      * whichever thread samples it. */
-    g_rows = 32; g_max_seqs = 0; g_temp = 0.8f;
+    g_rows = 32; g_max_seqs = 0; g_temp = 0.8f; g_mixed = 1;
     static char sref[N][2048];
     bc = core(0);
     TEST_ASSERT(bc != NULL, "core for seeded sampling");
