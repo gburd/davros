@@ -23,7 +23,10 @@ static const double WAIT_BOUNDS_NS[] = { 1e3, 2.5e3, 5e3, 1e4, 2.5e4, 5e4, 1e5, 
                                          2.5e6, 5e6, 1e7, 2.5e7, 5e7, 1e8, 2.5e8, 5e8, 1e9 };
 static const double GAP_BOUNDS[] = { 0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001,
                                        0.0025, 0.005, 0.01, 0.025, 0.05, 0.1 };
-static const double ROW_BOUNDS[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192 };
+/* Rows per step: vLLM's iteration-token bounds (vllm:iteration_tokens_total)
+ * plus 2 and 4, the batch sizes of a small --parallel. */
+static const double ROW_BOUNDS[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
+                                     16384 };
 #define N_OF(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 int davros_hist_create(const char *name, const char *help, const double *bounds, int n,

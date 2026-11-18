@@ -9,15 +9,20 @@
 #include <stdio.h>
 #include <string.h>
 
-/* vLLM's bucket sets (vllm/v1/metrics/loggers.py), extended downward where a
- * CPU engine on small models reaches below vLLM's first bucket. */
+/* vLLM's bucket sets (vllm/v1/metrics/buckets.py), so every `le` label a
+ * vLLM dashboard selects exists here too. ITL (and TPOT) and E2E add bounds
+ * below vLLM's first, where a CPU engine on small models decodes. Prompt
+ * and generation tokens are vLLM's 1-2-5 series, which vLLM caps at the
+ * model's context; here at 1M tokens, so the bounds do not depend on the
+ * model and those above its context stay empty. */
 static const double TTFT_BOUNDS[] = { 0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75,
                                       1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0, 160.0, 640.0, 2560.0 };
 static const double ITL_BOUNDS[] = { 0.001, 0.0025, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15,
                                      0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0 };
 static const double E2E_BOUNDS[] = { 0.1, 0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0,
                                      40.0, 50.0, 60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 7680.0 };
-static const double TOKEN_BOUNDS[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192 };
+static const double TOKEN_BOUNDS[] = { 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000,
+                                       20000, 50000, 100000, 200000, 500000, 1000000 };
 #define N_OF(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 /* A histogram in libxtc's registry; NULL on failure (it records nothing). */

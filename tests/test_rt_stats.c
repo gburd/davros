@@ -108,6 +108,10 @@ static void test_records_and_render(void) {
         "davros_device_handoff_seconds_count 1\n",
         "# HELP davros_blocking_pool_wait_seconds ",
         "davros_blocking_pool_wait_seconds_count 1\n",
+        /* vLLM's iteration-token bounds (vllm:iteration_tokens_total) */
+        "\ndavros_iteration_tokens_bucket{le=\"1.0\"} 0\n",
+        "\ndavros_iteration_tokens_bucket{le=\"8.0\"} 0\n",
+        "\ndavros_iteration_tokens_bucket{le=\"16384.0\"} 0\n",
     };
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++)
         if (!strstr(buf, want[i])) { printf("%s\nmissing: %s", buf, want[i]); TEST_ASSERT(0, "render content"); }
