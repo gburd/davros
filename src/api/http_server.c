@@ -1875,9 +1875,12 @@ static void test_abort_cb(const char *name, void *user) {
     if (atomic_exchange(&g_fault_armed, 0)) abort();
 }
 
+/* Read through a volatile, so the compiler sees no constant address to warn about. */
+static volatile int *volatile g_bad_ptr;
+
 static void test_segv_cb(const char *name, void *user) {
     (void)name; (void)user;
-    if (atomic_exchange(&g_fault_armed, 0)) *(volatile int *)(uintptr_t)8 = 1;
+    if (atomic_exchange(&g_fault_armed, 0)) *g_bad_ptr = 1;
 }
 
 static void api_test_fault_arm_if_marked(const char *body) {
