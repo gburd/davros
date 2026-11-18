@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — Dialect streams fail in their own shape (api-more review F4)
+- `dialect_out_error()` (api/api_dialect.c): Responses writes `error` (`code`, `message`,
+  `param`, a sequence number) then `response.failed` with the response object, `status:
+  "failed"` and its `error`; Messages writes `event: error` with
+  `{"type":"error","error":{"type","message"}}`, the chat type mapped to Anthropic's
+  (`invalid_request_error`; `rate_limit_error`/`engine_restarted` -> `overloaded_error`; else
+  `api_error`). Neither ends with `[DONE]`.
+- http_server.c `dialect_stream_error()` is called by every failure after the headers went out
+  (grammar limit and grammar budget in `chat_out_grammar_failed`, a failed generation in
+  `chat_out_finish`, no engine after a restart, an engine rejection); chat and completions keep
+  their error chunk and `[DONE]`. Errors before the headers are still OpenAI-shaped JSON with
+  the right status (review nit: Anthropic SDKs read the status).
+- Checked: test_api_dialect test_stream_errors (event order, sequence numbers, fields);
+  test_server_procs dialect_stream_errors (the fake engine's grammar failure mid-stream on both
+  endpoints; planted: dialect_stream_error a no-op, 2 failures).
+
 ### 2026-11-18 — chat_template_kwargs neutralised; refused under --no-request-template (api-more review F3)
 - `chat_template_render()` runs the sanitizer over `extra_json` (the request's
   `chat_template_kwargs`) as it does over messages and tools, so a kwarg string the template

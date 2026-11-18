@@ -155,6 +155,12 @@ static void event_names(const char *sse, char *out, size_t n, int *seq_ok) {
     }
 }
 
+/* The JSON of one "data: " line starting at p. */
+static JsonValue *parse_line(const char *p) {
+    const char *e = strchr(p, '\n');
+    return json_value_parse(p, e ? (size_t)(e - p) : strlen(p), NULL, NULL, 0);
+}
+
 /* Appends part (taken) to *acc. The parts are made one statement at a
  * time: as function arguments their order would be unspecified (gcc
  * evaluates right to left). */
@@ -225,6 +231,58 @@ static void test_reply_events(void) {
     dialect_out_free(d);
 }
 
+/* Review F4: a stream that fails part way ends in its API's own error
+ * events, never the chat path's "data: [DONE]". */
+static void test_stream_errors(void) {
+    DialectInfo info = { DIALECT_RESPONSES, 1, "resp-x", "m", 1, NULL };
+    DialectOut *d = dialect_out_new(&info);
+    char *s = NULL;
+    append(&s, dialect_out_text(d, "Hi"));
+    append(&s, dialect_out_error(d, "invalid_request_error", "response_format: too much work", "response_format"));
+    char names[1024];
+    int ok;
+    event_names(s, names, sizeof(names), &ok);
+    const char *want = "response.created,response.in_progress,response.output_item.added,"
+                       "response.content_part.added,response.output_text.delta,error,response.failed";
+    if (strcmp(names, want) != 0) printf("    got %s\n", names);
+    TEST_ASSERT(strcmp(names, want) == 0 && ok, "responses: error then response.failed, sequence numbers in order");
+    const char *ev = s ? strstr(s, "event: error\ndata: ") : NULL;
+    JsonValue *v = ev ? parse_line(ev + 19) : NULL;
+    TEST_ASSERT(v && json_value_is_str(json_value_get(v, "param"), "response_format") &&
+                json_value_is_str(json_value_get(v, "code"), "server_error") &&
+                strstr(json_value_get(v, "message")->s, "too much work"), "responses: the error names its param");
+    json_value_free(v);
+    const char *fe = s ? strstr(s, "event: response.failed\ndata: ") : NULL;
+    v = fe ? parse_line(fe + 29) : NULL;
+    const JsonValue *r = json_value_get(v, "response");
+    TEST_ASSERT(r && json_value_is_str(json_value_get(r, "status"), "failed") &&
+                json_value_get(json_value_get(r, "error"), "message"), "responses: the failed response carries the error");
+    json_value_free(v);
+    TEST_ASSERT(s && !strstr(s, "[DONE]") && !strstr(s, "data: {\"error\""), "responses: no chat error chunk, no [DONE]");
+    free(s);
+    dialect_out_free(d);
+
+    info.dialect = DIALECT_MESSAGES;
+    d = dialect_out_new(&info);
+    s = NULL;
+    append(&s, dialect_out_text(d, "Hi"));
+    append(&s, dialect_out_error(d, "rate_limit_error", "grammar memory is full; retry the request", NULL));
+    event_names(s, names, sizeof(names), &ok);
+    want = "message_start,content_block_start,content_block_delta,error";
+    if (strcmp(names, want) != 0) printf("    got %s\n", names);
+    TEST_ASSERT(strcmp(names, want) == 0 && ok, "messages: the stream ends with event: error");
+    ev = s ? strstr(s, "event: error\ndata: ") : NULL;
+    v = ev ? parse_line(ev + 19) : NULL;
+    TEST_ASSERT(v && json_value_is_str(json_value_get(v, "type"), "error") &&
+                json_value_is_str(json_value_get(json_value_get(v, "error"), "type"), "overloaded_error") &&
+                json_value_get(json_value_get(v, "error"), "message"),
+                "messages: {type: error, error: {type, message}}, a retryable one as overloaded_error");
+    json_value_free(v);
+    TEST_ASSERT(s && !strstr(s, "[DONE]"), "messages: no [DONE]");
+    free(s);
+    dialect_out_free(d);
+}
+
 static void test_store(void) {
     resp_store_clear();
     char id[32];
@@ -283,6 +341,7 @@ int main(void) {
     RUN_TEST(test_responses_request);
     RUN_TEST(test_messages_request);
     RUN_TEST(test_reply_events);
+    RUN_TEST(test_stream_errors);
     RUN_TEST(test_store);
     RUN_TEST(test_store_owner);
     TEST_SUMMARY();

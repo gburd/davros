@@ -1706,6 +1706,18 @@ static void chat_out_choice_done(ChatOut *o, int idx) {
     }
 }
 
+/* /v1/responses and /v1/messages: a stream that fails after its headers
+ * went out ends with that API's own error events (dialect_out_error), not
+ * the chat path's error chunk and [DONE]. type NULL: error_type(why);
+ * param: the field at fault, or NULL. Returns 1 when sent (a dialect
+ * request), 0 for chat and completions. */
+static int dialect_stream_error(ChatOut *o, const char *why, const char *type, const char *param) {
+    if (!o->dl) return 0;
+    int retryable;
+    (void)dialect_write(o, dialect_out_error(o->dl, type ? type : error_type(why, &retryable), why, param));
+    return 1;
+}
+
 static void send_invalid(Conn *c, const char *param, const char *why, const char *extra_headers);
 static void send_invalid_status(Conn *c, int status, const char *param, const char *why,
                                 const char *extra_headers);
@@ -1730,6 +1742,7 @@ static int chat_out_grammar_failed(ChatOut *o) {
         return 1;
     }
     if (busy) {
+        if (dialect_stream_error(o, msg, NULL, NULL)) return 1;
         send_sse_error(o->c, msg);
         (void)conn_write_all(o->c->fd, "data: [DONE]\n\n", 14, io_deadline(o->ctx));
         return 1;
@@ -1738,6 +1751,7 @@ static int chat_out_grammar_failed(ChatOut *o) {
         send_invalid(o->c, param, msg, o->extra_headers);
         return 1;
     }
+    if (dialect_stream_error(o, msg, "invalid_request_error", param)) return 1;
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "data: {\"error\":{\"message\":"); jb_str(&jb, msg);
@@ -1781,8 +1795,8 @@ static void chat_out_finish(ChatOut *o) {
         for (int i = 0; i < o->n; i++)
             bad_prompt |= o->ch[i].failed && o->ch[i].cj->job.stats.prompt_tokens == 0;
         const char *why = bad_prompt ? PROMPT_TOO_LONG : "Generation failed on the server (see its log)";
-        if (o->headers_sent) send_sse_error(o->c, why);
-        else send_error_ex(o->c, bad_prompt ? 400 : 500, why, o->extra_headers);
+        if (!o->headers_sent) send_error_ex(o->c, bad_prompt ? 400 : 500, why, o->extra_headers);
+        else if (!dialect_stream_error(o, why, NULL, NULL)) send_sse_error(o->c, why);
         return;
     }
     if (o->dl) {
@@ -2330,8 +2344,9 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                          * exit. */
                         req_log("the engine went down and none came back; answering 503");
                         if (!o->client_gone) {
-                            if (o->headers_sent) send_sse_error(c, "Engine unavailable");
-                            else send_error_ex(c, 503, "Engine unavailable", extra_headers);
+                            if (!o->headers_sent) send_error_ex(c, 503, "Engine unavailable", extra_headers);
+                            else if (!dialect_stream_error(o, "Engine unavailable", NULL, NULL))
+                                send_sse_error(c, "Engine unavailable");
                         }
                         return;
                     }
@@ -2398,8 +2413,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     XTC_INJECTION_POINT("davros.request.done");   /* tests: fault once the job is ours again */
     if (fail_status) {
         if (!o->client_gone) {
-            if (o->headers_sent) send_sse_error(c, fail_why);
-            else send_error_ex(c, fail_status, fail_why, extra_headers);
+            if (!o->headers_sent) send_error_ex(c, fail_status, fail_why, extra_headers);
+            else if (!dialect_stream_error(o, fail_why, NULL, NULL)) send_sse_error(c, fail_why);
         }
         return;
     }

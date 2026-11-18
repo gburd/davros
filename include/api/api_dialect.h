@@ -73,6 +73,13 @@ char *dialect_out_tool_call(DialectOut *d, const char *call_id, const char *name
  * "tool_calls", ...). Streaming: the closing events; whole: the body. */
 char *dialect_out_end(DialectOut *d, const char *finish, int prompt_tokens, int completion_tokens,
                       int cached_tokens);
+/* Streaming: the events that end a reply that failed after its stream
+ * began, in the endpoint's shape (no "[DONE]": neither API has one).
+ * Responses: "error" then "response.failed"; Messages: "error" with
+ * {"type":"error","error":{type, message}}. type is the chat path's error
+ * type (invalid_request_error, rate_limit_error, engine_restarted,
+ * server_error); param names the field at fault, or NULL. */
+char *dialect_out_error(DialectOut *d, const char *type, const char *message, const char *param);
 /* Responses: the reply's output items as chat messages (a JSON array of
  * one assistant message, with tool_calls when it called tools), for the
  * store. Heap, NULL out of memory. */

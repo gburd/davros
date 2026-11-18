@@ -420,6 +420,7 @@ struct DialectOut {
     int         n_items;           /* items (Responses) or blocks (Messages) opened */
     int         begun;             /* streaming: the opening events went out */
     int         oom;
+    const char *err_code, *err_msg;   /* Responses: the error of a failed response (resp_object) */
 };
 
 DialectOut *dialect_out_new(const DialectInfo *info) {
@@ -512,7 +513,13 @@ static void resp_object(JsonBuf *e, DialectOut *d, const char *status, const cha
     jb_raw(e, ",\"object\":\"response\","); jb_key(e, "created_at"); jb_int(e, d->info.created);
     jb_raw(e, ","); jb_key(e, "model"); jb_str(e, d->model);
     jb_raw(e, ","); jb_key(e, "status"); jb_str(e, status);
-    jb_raw(e, ",\"error\":null,\"incomplete_details\":");
+    if (d->err_code) {
+        jb_raw(e, ",\"error\":{"); jb_key(e, "code"); jb_str(e, d->err_code);
+        jb_raw(e, ","); jb_key(e, "message"); jb_str(e, d->err_msg);
+        jb_raw(e, "},\"incomplete_details\":");
+    } else {
+        jb_raw(e, ",\"error\":null,\"incomplete_details\":");
+    }
     if (incomplete) { jb_raw(e, "{"); jb_key(e, "reason"); jb_str(e, incomplete); jb_raw(e, "}"); }
     else jb_raw(e, "null");
     jb_raw(e, ",\"instructions\":null,\"metadata\":{},\"parallel_tool_calls\":true,\"tool_choice\":\"auto\","
@@ -866,6 +873,38 @@ char *dialect_out_end(DialectOut *d, const char *finish, int pt, int ct, int cac
     jb_raw(&e, ",\"stop_sequence\":null},\"usage\":{"); jb_key(&e, "output_tokens"); jb_int(&e, ct); jb_raw(&e, "}}");
     char *t = jb_finish(&e); if (t) sse(&out, "message_delta", t); free(t);
     sse(&out, "message_stop", "{\"type\":\"message_stop\"}");
+    return jb_finish(&out);
+}
+
+char *dialect_out_error(DialectOut *d, const char *type, const char *message, const char *param) {
+    JsonBuf out; jb_init(&out); jb_raw(&out, "");
+    JsonBuf e; jb_init(&e);
+    if (d->info.dialect == DIALECT_RESPONSES) {
+        /* The error event, then the response itself, failed with it. */
+        const char *code = strcmp(type, "rate_limit_error") == 0 ? "rate_limit_exceeded" : "server_error";
+        resp_event_head(&e, d, "error");
+        jb_raw(&e, ","); jb_key(&e, "code"); jb_str(&e, code);
+        jb_raw(&e, ","); jb_key(&e, "message"); jb_str(&e, message);
+        jb_raw(&e, ","); jb_key(&e, "param"); jb_str(&e, param);
+        jb_raw(&e, "}");
+        char *t = jb_finish(&e); if (t) sse(&out, "error", t); free(t);
+        d->err_code = code;
+        d->err_msg = message;
+        jb_init(&e);
+        resp_event_head(&e, d, "response.failed");
+        jb_raw(&e, ",\"response\":"); resp_object(&e, d, "failed", NULL, 0, 0, 0); jb_raw(&e, "}");
+        d->err_code = d->err_msg = NULL;
+        t = jb_finish(&e); if (t) sse(&out, "response.failed", t); free(t);
+        return jb_finish(&out);
+    }
+    /* Anthropic's error types: a request the client must change, an
+     * overloaded server (retry), or the server's own failure. */
+    const char *atype = strcmp(type, "invalid_request_error") == 0 ? "invalid_request_error"
+                      : strcmp(type, "rate_limit_error") == 0 || strcmp(type, "engine_restarted") == 0
+                          ? "overloaded_error" : "api_error";
+    jb_raw(&e, "{\"type\":\"error\",\"error\":{"); jb_key(&e, "type"); jb_str(&e, atype);
+    jb_raw(&e, ","); jb_key(&e, "message"); jb_str(&e, message); jb_raw(&e, "}}");
+    char *t = jb_finish(&e); if (t) sse(&out, "error", t); free(t);
     return jb_finish(&out);
 }
 

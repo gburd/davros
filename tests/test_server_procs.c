@@ -37,7 +37,9 @@
  *   8. Tools refused before the engine (no model: the chat template is
  *      only looked at, never rendered): 400 naming tools, tool_choice, or
  *      messages for a history tool_calls that is not an array.
- *   9. /v1/responses ids are 128 random bits (review F1): two ids are 32 hex
+ *   9. The grammar-limit failure of case 7 on /v1/responses and /v1/messages
+ *      streams: each API's own error events, no [DONE].
+ *  10. /v1/responses ids are 128 random bits (review F1): two ids are 32 hex
  *      digits each and differ in most of them; previous_response_id finds
  *      the stored response, and an id one digit off gets 404.
  */
@@ -465,6 +467,39 @@ static void grammar_limit_is_400(void) {
     api_server_stop(&CTX);
 }
 
+/* Review F4: the same failure on /v1/responses and /v1/messages streams
+ * ends in each API's own error events, without the chat path's [DONE]. */
+static void dialect_stream_errors(void) {
+    static Config cfg;
+    static Tokenizer tok;
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&tok, 0, sizeof(tok));
+    cfg.vocab_size = 50;
+    cfg.seq_len = 64;
+    tok.vocab_size = 50;
+    tok.chat_template = (char *)"{{ messages }}";
+    g_cfg = &cfg;
+    g_tok = &tok;
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    static char buf[1 << 16];
+    int ok = post_read("/v1/responses", "{\"input\":\"short grammarlimit\",\"stream\":true}", buf, sizeof(buf));
+    const char *ev = strstr(buf, "event: error\ndata: {\"type\":\"error\"");
+    ok = ok && strstr(buf, "HTTP/1.1 200") && strstr(buf, "response.output_text.delta") && ev &&
+         strstr(ev, "too much work per token") && strstr(ev, "event: response.failed") && !strstr(buf, "[DONE]");
+    TEST_ASSERT(ok, "responses stream: error and response.failed events, no [DONE]");
+    if (!ok) printf("    got %.600s\n", buf);
+    ok = post_read("/v1/messages", "{\"max_tokens\":8,\"stream\":true,\"messages\":[{\"role\":\"user\","
+                   "\"content\":\"short grammarlimit\"}]}", buf, sizeof(buf));
+    ev = strstr(buf, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\"");
+    ok = ok && strstr(buf, "HTTP/1.1 200") && strstr(buf, "event: content_block_delta") && ev &&
+         strstr(ev, "too much work per token") && !strstr(buf, "[DONE]") && !strstr(buf, "message_stop");
+    TEST_ASSERT(ok, "messages stream: event: error {type: error, error: {type, message}}, no [DONE]");
+    if (!ok) printf("    got %.600s\n", buf);
+    api_server_stop(&CTX);
+    g_cfg = NULL;
+    g_tok = NULL;
+}
+
 static void tools_400s_name_their_param(void) {
     static Config cfg;
     static Tokenizer tok;
@@ -583,6 +618,7 @@ int main(void) {
     RUN_TEST(token_ids_within_both_vocabularies);
     RUN_TEST(seed_plus_choice_wraps);
     RUN_TEST(grammar_limit_is_400);
+    RUN_TEST(dialect_stream_errors);
     RUN_TEST(tools_400s_name_their_param);
     RUN_TEST(responses_ids_unguessable);
     davros_rt_shutdown();
