@@ -512,7 +512,6 @@ static int send_fence(Engine *e) {
             e->waiter = XTC_PID_NONE;
             return -1;
         }
-        xtc_atomic_pid_store(&sh->fence_waiter, e->waiter);
         (void)engine_register_name(sh->reg, "gpu-fence", e->waiter);
     }
     EngineFenceMsg m = { ENGINE_FENCE_WAIT, e->fence_fd, e->fence_tag, 0 };
@@ -841,7 +840,6 @@ static void on_down(Engine *e, xtc_pid_t pid) {
         /* The fence waiter died (killed, or a contained fault). The fd is
          * still ours: start a new waiter and hand it the same fence. */
         e->waiter = XTC_PID_NONE;
-        xtc_atomic_pid_store(&e->sh->fence_waiter, XTC_PID_NONE);
         if (e->fence_pending && e->fence_sent) {
             e->fence_sent = 0;
             if (send_fence(e) != 0) {
@@ -1320,7 +1318,6 @@ void engine_main(void *arg) {
         uint8_t stop = ENGINE_ADMIT;            /* any non-fence message ends the waiter */
         (void)xtc_send(e->waiter, &stop, 1);
         e->waiter = XTC_PID_NONE;
-        xtc_atomic_pid_store(&sh->fence_waiter, XTC_PID_NONE);
     }
     if (sh->reg) (void)xtc_reg_del(sh->reg, "engine", xtc_self());
     xtc_atomic_pid_store(&sh->pid, XTC_PID_NONE);

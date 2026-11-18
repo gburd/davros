@@ -2248,6 +2248,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     }
     free_body(c);
     snprintf(c->id, sizeof(c->id), "%s", cj->job.public_id);   /* xtc_proc_userdata */
+    (void)xtc_proc_set_label(c->id);   /* /debug/procs, xtc_dump, the tail's LABEL event */
 
     xtc_pid_t eng = engine_pid(ctx);
     uint64_t eref = 0;
@@ -2855,7 +2856,6 @@ static void listener_stop(ApiContext *ctx) {
 static void listener_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
     xtc_loop_t *loop = xtc_app_loop(ctx->app);
-    xtc_atomic_pid_store(&ctx->listener_pid, xtc_self());
     (void)engine_register_name(xtc_app_registry(ctx->app), "listener", xtc_self());
     (void)xtc_proc_set_class(ctx->cls_background);   /* supervised: set on each start */
     for (;;) {

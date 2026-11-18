@@ -55,22 +55,20 @@ static void pid_str(xtc_pid_t p, char *buf, size_t cap) {
              (unsigned long long)p.gen);
 }
 
-typedef struct { JsonBuf *jb; const ApiContext *ctx; int n; } ProcWalk;
+typedef struct { JsonBuf *jb; int n; } ProcWalk;
+
+/* A string field libxtc 2.2 added to xtc_proc_info_t: null when the library
+ * is older (XTC_FIELD_OK) or the field is empty. */
+#define INFO_STR(in, f) (XTC_FIELD_OK(in, f) && (in)->f[0] ? (in)->f : NULL)
 
 static int proc_cb(const xtc_proc_info_t *in, void *user) {
     ProcWalk *w = (ProcWalk *)user;
     char id[64];
     pid_str(in->pid, id, sizeof(id));
-    xtc_pid_t engine = xtc_atomic_pid_load(&w->ctx->engine.pid);
-    xtc_pid_t listener = xtc_atomic_pid_load(&w->ctx->listener_pid);
-    const char *role = xtc_pid_eq(in->pid, engine) ? "engine"
-                     : xtc_pid_eq(in->pid, listener) ? "listener"
-                     : xtc_pid_eq(in->pid, xtc_atomic_pid_load(&w->ctx->update.child.pid)) ? "update"
-                     : xtc_pid_eq(in->pid, xtc_atomic_pid_load(&w->ctx->config_writer.child.pid)) ? "config"
-                     : xtc_pid_eq(in->pid, xtc_atomic_pid_load(&w->ctx->engine.fence_waiter)) ? "gpu-fence" : NULL;
     if (w->n++) jb_raw(w->jb, ",");
     jb_raw(w->jb, "{"); jb_key(w->jb, "pid"); jb_str(w->jb, id);
-    jb_raw(w->jb, ","); jb_key(w->jb, "role"); jb_str(w->jb, role);
+    jb_raw(w->jb, ","); jb_key(w->jb, "name"); jb_str(w->jb, INFO_STR(in, name));
+    jb_raw(w->jb, ","); jb_key(w->jb, "label"); jb_str(w->jb, INFO_STR(in, label));
     jb_raw(w->jb, ","); jb_key(w->jb, "state"); jb_str(w->jb, run_state_name(in->run_state));
     jb_raw(w->jb, ","); jb_key(w->jb, "parked_on");
     jb_str(w->jb, in->run_state == XTC_PROC_PARKED ? park_name(in->park_reason) : NULL);
@@ -78,6 +76,9 @@ static int proc_cb(const xtc_proc_info_t *in, void *user) {
     if (XTC_FIELD_OK(in, mask_deferred)) {
         jb_raw(w->jb, ","); jb_key(w->jb, "mask_depth"); jb_int(w->jb, in->mask_depth);
         jb_raw(w->jb, ","); jb_key(w->jb, "kill_deferred"); jb_bool(w->jb, in->mask_deferred);
+    }
+    if (XTC_FIELD_OK(in, crit_depth)) {
+        jb_raw(w->jb, ","); jb_key(w->jb, "crit_depth"); jb_int(w->jb, in->crit_depth);
     }
     jb_raw(w->jb, ","); jb_key(w->jb, "mailbox"); jb_raw(w->jb, "{");
     jb_key(w->jb, "depth"); jb_int(w->jb, (long long)in->mbox_len);
@@ -91,14 +92,13 @@ static int proc_cb(const xtc_proc_info_t *in, void *user) {
 }
 
 char *debug_procs_json(const ApiContext *ctx) {
+    (void)ctx;
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{\"procs\":[");
-    ProcWalk w = { &jb, ctx, 0 };
+    ProcWalk w = { &jb, 0 };
     int n = xtc_inspect_procs(proc_cb, &w);
     jb_raw(&jb, "],"); jb_key(&jb, "count"); jb_int(&jb, n < 0 ? 0 : n);
-    jb_raw(&jb, ","); jb_key(&jb, "note");
-    jb_str(&jb, "request procs carry no name: libxtc does not keep xtc_proc_opts_t.name yet");
     jb_raw(&jb, "}");
     return jb_finish(&jb);
 }
@@ -299,16 +299,16 @@ static const char *trace_kind(int k) {
     }
 }
 
-typedef struct { JsonBuf *jb; const ApiContext *ctx; int n; } TraceWalk;
+typedef struct { JsonBuf *jb; int n; } TraceWalk;
 
-static void role_of(const ApiContext *ctx, xtc_pid_t p, JsonBuf *jb) {
-    if (xtc_pid_is_none(p)) { jb_str(jb, "thread"); return; }   /* not a proc: the device worker */
-    if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->engine.pid))) { jb_str(jb, "engine"); return; }
-    if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->listener_pid))) { jb_str(jb, "listener"); return; }
-    if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->update.child.pid))) { jb_str(jb, "update"); return; }
-    if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->config_writer.child.pid))) { jb_str(jb, "config"); return; }
-    if (ctx && xtc_pid_eq(p, xtc_atomic_pid_load(&ctx->engine.fence_waiter))) { jb_str(jb, "gpu-fence"); return; }
-    jb_raw(jb, "null");
+/* The name libxtc keeps for p: a live proc's spawn or child-spec name;
+ * "thread" for a plain thread (a device worker: its registered name is in
+ * /debug/tail's SPAWN record, as libxtc has no proc behind the pid); null
+ * for a proc that has exited or has none. */
+static void name_of(xtc_pid_t p, JsonBuf *jb) {
+    xtc_proc_info_t in = XTC_PROC_INFO_INIT;
+    if (xtc_pid_is_none(p) || p.loop_id == XTC_LOOP_FOREIGN) { jb_str(jb, "thread"); return; }
+    jb_str(jb, xtc_proc_info(p, &in) == XTC_OK ? INFO_STR(&in, name) : NULL);
 }
 
 static int trace_cb(const xtc_trace_rec_t *r, void *user) {
@@ -321,9 +321,9 @@ static int trace_cb(const xtc_trace_rec_t *r, void *user) {
     if (r->kind == XTC_TRACE_RECV) { jb_raw(w->jb, ","); jb_key(w->jb, "cause"); jb_int(w->jb, (long long)r->cause); }
     jb_raw(w->jb, ","); jb_key(w->jb, "kind"); jb_str(w->jb, trace_kind(r->kind));
     jb_raw(w->jb, ","); jb_key(w->jb, "self"); jb_str(w->jb, a);
-    jb_raw(w->jb, ","); jb_key(w->jb, "self_role"); role_of(w->ctx, r->self, w->jb);
+    jb_raw(w->jb, ","); jb_key(w->jb, "self_name"); name_of(r->self, w->jb);
     jb_raw(w->jb, ","); jb_key(w->jb, "peer"); jb_str(w->jb, xtc_pid_is_none(r->peer) ? NULL : b);
-    jb_raw(w->jb, ","); jb_key(w->jb, "peer_role"); role_of(w->ctx, r->peer, w->jb);
+    jb_raw(w->jb, ","); jb_key(w->jb, "peer_name"); name_of(r->peer, w->jb);
     jb_raw(w->jb, ","); jb_key(w->jb, "detail"); jb_int(w->jb, r->detail);
     jb_raw(w->jb, "}");
     return 0;
@@ -351,8 +351,8 @@ static int causal_cb(const xtc_causal_rec_t *r, void *user) {
 }
 
 /* The per-fiber park/resume ring (xtc_trace_causal_dump) of every live proc,
- * labelled where davros knows the role. */
-typedef struct { JsonBuf *jb; const ApiContext *ctx; int n; } CausalProcs;
+ * with its name and label. */
+typedef struct { JsonBuf *jb; int n; } CausalProcs;
 
 static int causal_proc_cb(const xtc_proc_info_t *in, void *user) {
     CausalProcs *c = (CausalProcs *)user;
@@ -360,7 +360,8 @@ static int causal_proc_cb(const xtc_proc_info_t *in, void *user) {
     pid_str(in->pid, id, sizeof(id));
     if (c->n++) jb_raw(c->jb, ",");
     jb_raw(c->jb, "{"); jb_key(c->jb, "pid"); jb_str(c->jb, id);
-    jb_raw(c->jb, ","); jb_key(c->jb, "role"); role_of(c->ctx, in->pid, c->jb);
+    jb_raw(c->jb, ","); jb_key(c->jb, "name"); jb_str(c->jb, INFO_STR(in, name));
+    jb_raw(c->jb, ","); jb_key(c->jb, "label"); jb_str(c->jb, INFO_STR(in, label));
     jb_raw(c->jb, ","); jb_key(c->jb, "chain"); jb_raw(c->jb, "[");
     CausalWalk w = { c->jb, 0 };
     (void)xtc_trace_causal_dump(in->pid, causal_cb, &w);   /* NOTFOUND if it just exited: empty */
@@ -369,17 +370,17 @@ static int causal_proc_cb(const xtc_proc_info_t *in, void *user) {
 }
 
 char *debug_trace_json(const ApiContext *ctx) {
+    (void)ctx;
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{\"events\":[");
-    TraceWalk w = { &jb, ctx, 0 };
+    TraceWalk w = { &jb, 0 };
     (void)xtc_trace_dump(trace_cb, &w);
     jb_raw(&jb, "],"); jb_key(&jb, "causal"); jb_raw(&jb, "[");
-    CausalProcs cp = { &jb, ctx, 0 };
+    CausalProcs cp = { &jb, 0 };
     (void)xtc_inspect_procs(causal_proc_cb, &cp);
     jb_raw(&jb, "],"); jb_key(&jb, "note");
-    jb_str(&jb, "HLC order. Sends from the device worker thread carry no sender (peer null, "
-                "role thread): libxtc gives non-proc threads no trace identity yet");
+    jb_str(&jb, "HLC order. A plain thread's sends (a device worker's) are named thread");
     jb_raw(&jb, "}");
     return jb_finish(&jb);
 }

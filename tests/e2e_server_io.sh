@@ -136,8 +136,8 @@ d = json.load(open(sys.argv[1]))
 sys.exit(0 if d["checking"] and float(sys.argv[2]) < 0.5 else 1)
 PY
 curl -s "http://127.0.0.1:$PORT/debug/procs" | python3 -c \
-    'import json,sys; sys.exit(0 if "update" in {p["role"] for p in json.load(sys.stdin)["procs"]} else 1)' \
-    && pass "/debug/procs labels the update server" || fail "/debug/procs: no update server"
+    'import json,sys; sys.exit(0 if "update" in {p["name"] for p in json.load(sys.stdin)["procs"]} else 1)' \
+    && pass "/debug/procs names the update server" || fail "/debug/procs: no update server"
 # 5c. POST /v1/config/defaults through the "config" xtc_svr: 8 saves at once
 # all land in the file (DAVROS_CONFIG points the server at a scratch file).
 for i in 0 1 2 3 4 5 6 7; do
@@ -150,8 +150,8 @@ seed=$(awk -F' = ' '/^seed/{print $2}' "$TMP/davros.toml" 2>/dev/null)
 [ "$codes" = " 8 200" ] && [ -n "$seed" ] && [ "$seed" -ge 100 ] && [ "$seed" -le 107 ] \
     && pass "8 concurrent config saves: all 200, file has seed = $seed" || fail "config saves: $codes, seed '$seed'"
 curl -s "http://127.0.0.1:$PORT/debug/procs" | python3 -c \
-    'import json,sys; sys.exit(0 if "config" in {p["role"] for p in json.load(sys.stdin)["procs"]} else 1)' \
-    && pass "/debug/procs labels the config server" || fail "/debug/procs: no config server"
+    'import json,sys; sys.exit(0 if "config" in {p["name"] for p in json.load(sys.stdin)["procs"]} else 1)' \
+    && pass "/debug/procs names the config server" || fail "/debug/procs: no config server"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID"; rc=$?; SERVER_PID=
 [ "$rc" = 0 ] && pass "SIGTERM during a hung update check: exits 0" || fail "exit $rc during an update check"
 
@@ -161,13 +161,28 @@ start_server --debug-endpoints || exit 1
 curl -s -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
     -d "$(body 'Hi' 4)"
 curl -s "http://127.0.0.1:$PORT/debug/procs" > "$TMP/procs.json"
-python3 - "$TMP/procs.json" <<'PY' && pass "/debug/procs lists the engine and listener procs with mailbox counters" \
+python3 - "$TMP/procs.json" <<'PY' && pass "/debug/procs names the engine and listener procs, with mailbox counters and crit_depth" \
     || fail "/debug/procs: $(head -c 300 "$TMP/procs.json")"
 import json, sys
 d = json.load(open(sys.argv[1]))
-roles = {p["role"] for p in d["procs"]}
-eng = [p for p in d["procs"] if p["role"] == "engine"][0]
-sys.exit(0 if {"engine", "listener"} <= roles and eng["mailbox"]["received"] > 0 and d["count"] >= 3 else 1)
+names = {p["name"] for p in d["procs"]}
+eng = [p for p in d["procs"] if p["name"] == "engine"][0]
+sys.exit(0 if {"engine", "listener"} <= names and eng["mailbox"]["received"] > 0 and d["count"] >= 3
+         and all("crit_depth" in p and "label" in p for p in d["procs"]) else 1)
+PY
+# A request proc carries its request id as its label while it streams.
+curl -s -N -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+    -d "$(body 'Count from one to one hundred.' 200 ',"stream":true')" > "$TMP/lbl.sse" &
+LBL_PID=$!
+for _ in $(seq 1 100); do grep -q '"id":"chatcmpl-' "$TMP/lbl.sse" 2>/dev/null && break; sleep 0.05; done
+curl -s "http://127.0.0.1:$PORT/debug/procs" > "$TMP/procs2.json"
+wait "$LBL_PID"
+rid=$(grep -o '"id":"chatcmpl-[^"]*"' "$TMP/lbl.sse" | head -1 | cut -d'"' -f4)
+python3 - "$TMP/procs2.json" "$rid" <<'PY' && pass "/debug/procs labels the streaming request proc $rid" \
+    || fail "/debug/procs: no request labelled '$rid'"
+import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if sys.argv[2] and any(p["name"] == "request" and p["label"] == sys.argv[2] for p in d["procs"]) else 1)
 PY
 curl -s "http://127.0.0.1:$PORT/debug/loops" | python3 -c \
     'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["loops"] and d["io_backend"] and d["tail"]["records"] > 0 else 1)' \
@@ -178,10 +193,10 @@ curl -s -o "$TMP/t.d9" "http://127.0.0.1:$PORT/debug/tail"
 curl -s "http://127.0.0.1:$PORT/debug/dump" | grep -q '=== end dump ===' \
     && pass "/debug/dump returns xtc_dump output" || fail "/debug/dump"
 curl -s "http://127.0.0.1:$PORT/debug/trace" | python3 -c \
-    'import json,sys; e=json.load(sys.stdin)["events"]; sys.exit(0 if any(x["kind"]=="recv" and x.get("cause") for x in e) and any(x["self_role"]=="engine" for x in e) else 1)' \
+    'import json,sys; e=json.load(sys.stdin)["events"]; sys.exit(0 if any(x["kind"]=="recv" and x.get("cause") for x in e) and any(x["self_name"]=="engine" for x in e) else 1)' \
     && pass "/debug/trace: causal send/recv chain through the engine" || fail "/debug/trace"
 curl -s "http://127.0.0.1:$PORT/debug/trace" | python3 -c \
-    'import json,sys; c=json.load(sys.stdin)["causal"]; e=[p for p in c if p["role"]=="engine"]; sys.exit(0 if e and any(x["kind"].startswith("park") for x in e[0]["chain"]) else 1)' \
+    'import json,sys; c=json.load(sys.stdin)["causal"]; e=[p for p in c if p["name"]=="engine"]; sys.exit(0 if e and any(x["kind"].startswith("park") for x in e[0]["chain"]) else 1)' \
     && pass "/debug/trace: per-proc park/resume chain (xtc_trace_causal_dump)" || fail "/debug/trace causal"
 curl -s "http://127.0.0.1:$PORT/debug/runtime" | python3 -c \
     'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["checked"] and isinstance(d["tuning"], list) and d["count"] == len(d["tuning"]) else 1)' \

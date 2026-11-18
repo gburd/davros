@@ -203,15 +203,14 @@ typedef struct EngineShared {
     atomic_uintptr_t          inbox;   /* EngineJob * (the -std=c99 build has no _Atomic(T *)) */
 
     /* Published by the engine (read anywhere). pid: the engine's, kept for
-     * readers without the registry (/debug/procs role labels, tests); a
-     * killed engine's stays here until its successor stores its own. */
+     * readers without the registry (tests); a killed engine's stays here
+     * until its successor stores its own. */
     xtc_atomic_pid_t          pid;
     atomic_int                in_use;        /* units held */
     atomic_int                waiting;       /* requests in the queue */
     atomic_llong              kv_committed;  /* batch core KV positions */
     atomic_int                cancelled_total;
     atomic_int                restarts;      /* engine incarnations after the first */
-    xtc_atomic_pid_t          fence_waiter;  /* the GPU fence-waiter proc, or none (/debug/procs) */
     atomic_ullong             fence_waits;   /* GPU steps completed through a fence wait */
     atomic_int                recovering;    /* 1 between a restart and the device going idle */
     atomic_int                hung;          /* a device job passed step_timeout_s */

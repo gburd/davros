@@ -6,9 +6,11 @@
  *
  * Behind --debug-endpoints (off by default: they show internals) and the
  * API key when one is set:
- *   GET /debug/procs  every libxtc proc (xtc_inspect_procs): run state, park
- *                     reason, mailbox depth/peak/drops, kill and mask state;
- *                     the engine and listener are labelled
+ *   GET /debug/procs  every libxtc proc (xtc_inspect_procs): its name (the
+ *                     spawn or child-spec name: engine, listener, request,
+ *                     ...), its label (a request proc's request id), run
+ *                     state, park reason, mailbox depth/peak/drops, kill,
+ *                     mask and critical-section depth
  *   GET /debug/loops  every scheduler loop (xtc_inspect_loops), stall count,
  *                     I/O backend, CPU topology (xtc_runtime_info), the
  *                     scheduling classes with their shares and run counts
@@ -21,9 +23,6 @@
  *   GET /debug/runtime  libxtc's host-tuning advisor (xtc_tuning_check): one
  *                     string per setting that is not in the state libxtc
  *                     recommends for a low-latency server; runs the probes now
- *
- * Request procs are not named yet: libxtc drops xtc_proc_opts_t.name
- * (/tmp/libxtc-reports/03). The page labels the pids davros knows.
  */
 
 #include "api/api_server.h"

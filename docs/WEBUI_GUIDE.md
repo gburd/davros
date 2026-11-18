@@ -148,7 +148,7 @@ the CLI.
 | `POST /v1/watermark/detect` | `{text, key?, gamma?, z_threshold?}` → watermark z-score |
 | `GET /health` | Liveness check (JSON) |
 | `GET /metrics` | Prometheus text exposition (needs `--metrics`) |
-| `GET /debug/procs`, `/debug/loops`, `/debug/trace`, `/debug/tail`, `/debug/dump` | The server's libxtc runtime (needs `--debug-endpoints`): every proc with run state, what it waits on and mailbox counters; scheduler loops, scheduling classes, I/O backend, CPU topology; the causal message trace (each receive names the send that caused it, hybrid-logical-clock order); the scheduler event ring as a [dial9](https://github.com/dial9-rs/dial9) trace; an `xtc_dump` of loops and procs with each one's recent park sites |
+| `GET /debug/procs`, `/debug/loops`, `/debug/trace`, `/debug/tail`, `/debug/dump` | The server's libxtc runtime (needs `--debug-endpoints`): every proc with its name, its label (a request proc's request id), run state, what it waits on, critical-section depth and mailbox counters; scheduler loops, scheduling classes, I/O backend, CPU topology; the causal message trace (each receive names the send that caused it, hybrid-logical-clock order); the scheduler event ring as a [dial9](https://github.com/dial9-rs/dial9) trace; an `xtc_dump` of loops and procs with each one's recent park sites |
 | `GET /docs`, `GET /openapi.json` | Interactive API docs / OpenAPI 3.0 spec |
 | `GET /`, `GET /assets/*` | The web UI (see `--web-ui` above) |
 

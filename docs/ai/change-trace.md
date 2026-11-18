@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — `/debug/procs` names and labels from libxtc (report 03)
+- `api/debug_endpoints.c`: each proc's `name`, `label` and `crit_depth` come from
+  `xtc_proc_info_t` (2.2 fields, read behind `XTC_FIELD_OK`); `/debug/trace` names a pid with
+  `xtc_proc_info` (`self_name`, `peer_name`; a plain thread's pseudo-pid is `thread`). The
+  pid-to-role tables are gone: `role_of`, `ApiContext.listener_pid`, `EngineShared.fence_waiter`.
+  The `role` key is renamed `name` (client-visible, CHANGELOG Changed).
+- `http_server.c`: a request proc calls `xtc_proc_set_label(public id)` once the request is
+  parsed. `test_server_procs` case 1 checks names, the label and `crit_depth` (fails 1 check
+  with the call removed); `e2e_server_io.sh` checks a streaming request's label (24/24).
+
 ### 2026-11-18 — conn_io waits are mail-blind (`XTC_WAIT_FD_ONLY`, libxtc report 07)
 - `api/conn_io.c` `wait_ready` passes `XTC_WAIT_FD_ONLY`: a request proc writing to a slow
   client while the engine sends it pieces parks until the socket is ready, instead of

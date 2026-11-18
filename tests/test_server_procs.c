@@ -22,7 +22,9 @@
  *   4. The same fault after the job was handed back: the scope frees the job
  *      and the reply text too. LSan (at exit) and ASan (a double free) check
  *      both; the connection count returns to 0 (the at-exit hook ran).
- * The faulting proc's xtc_proc_userdata names its request (case 3).
+ * The faulting proc's xtc_proc_userdata names its request (case 3), and in
+ * case 1 /debug/procs names the procs (engine, listener, request) and labels
+ * the streaming request proc with its request id.
  *   5. Token ids from a client (a token-id prompt, stop_token_ids) are
  *      checked against the smaller of the tokenizer's list and the
  *      embedding rows: with 50 tokens and 100 rows, id 60 gets 400 naming
@@ -45,11 +47,13 @@
  */
 #include "test_harness.h"
 #include "api/api_server.h"
+#include "api/debug_endpoints.h"
 #include "runtime/xtc_rt.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
 #include <xtc_inject.h>
+#include <xtc_inspect.h>
 #include <xtc_proc.h>
 #include <xtc_reg.h>
 #include <xtc_res.h>
@@ -197,8 +201,22 @@ static void drain_finishes_streams(void) {
     xtc_pid_t p = XTC_PID_NONE;
     TEST_ASSERT(xtc_reg_get(reg, "engine", &p) == XTC_OK &&
                 xtc_pid_eq(p, xtc_atomic_pid_load(&CTX.engine.pid)), "\"engine\" is registered");
-    TEST_ASSERT(xtc_reg_get(reg, "listener", &p) == XTC_OK &&
-                xtc_pid_eq(p, xtc_atomic_pid_load(&CTX.listener_pid)), "\"listener\" is registered");
+    xtc_proc_info_t pi = XTC_PROC_INFO_INIT;
+    TEST_ASSERT(xtc_reg_get(reg, "listener", &p) == XTC_OK && xtc_proc_info(p, &pi) == XTC_OK &&
+                strcmp(pi.name, "listener") == 0, "\"listener\" is registered");
+    /* /debug/procs names every proc from libxtc's own record: the children
+     * by their spec names, request procs by their spawn name, and the
+     * streaming one carries its request id as its label once parsed. */
+    char want[80];
+    const char *idp = strstr(a_buf, "\"id\":\"cmpl-");
+    snprintf(want, sizeof(want), "\"label\":\"%.*s\"", idp ? (int)strcspn(idp + 6, "\"") : 0,
+             idp ? idp + 6 : "");
+    char *procs = debug_procs_json(&CTX);
+    TEST_ASSERT(procs && strstr(procs, "\"name\":\"engine\"") && strstr(procs, "\"name\":\"listener\"") &&
+                strstr(procs, "\"name\":\"request\""), "/debug/procs names the engine, listener and requests");
+    TEST_ASSERT(procs && idp && strstr(procs, want), "the streaming request proc is labelled with its id");
+    TEST_ASSERT(procs && strstr(procs, "\"crit_depth\":0"), "/debug/procs shows the critical-section depth");
+    free(procs);
 
     int64_t t0 = xtc_clock_mono();
     api_server_stop(&CTX);
