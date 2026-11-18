@@ -174,8 +174,8 @@ typedef struct EngineShared {
     xtc_loop_t               *loop;
     /* The app registry (xtc_app_registry), with an xtc_reg_reaper running:
      * the engine registers itself as "engine" and its fence waiter as
-     * "gpu-fence" (xtc_reg_register_mon, so a dead one's name is dropped),
-     * and requests find the engine by name (engine_lookup). NULL (tests
+     * "gpu-fence" (xtc_reg_put with XTC_REG_MONITOR, so a dead one's name
+     * is dropped), and requests find the engine by name (engine_lookup). NULL (tests
      * without an app registry): `pid` below is used instead. */
     xtc_reg_t                *reg;
     int                       capacity;      /* units: --parallel slots, >= 1 */
@@ -258,13 +258,13 @@ int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_
  * app is stopping). */
 xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_ns);
 
-/* The engine's pid: xtc_reg_whereis(sh->reg, "engine"), else the last pid
+/* The engine's pid: xtc_reg_get(sh->reg, "engine"), else the last pid
  * the engine published (sh->pid): between a crash and the restart that is
  * the dead engine's, which a send or xtc_monitor reports at once.
  * XTC_PID_NONE only before the first engine started. Any thread. */
 xtc_pid_t engine_lookup(EngineShared *sh);
 
-/* Registers `name` -> pid in reg with xtc_reg_register_mon (a no-op for NULL
+/* Registers `name` -> pid in reg with xtc_reg_put(XTC_REG_MONITOR) (a no-op for NULL
  * reg). For procs of which one runs at a time (supervised children, the fence
  * waiter): a name still held by a predecessor the reaper has not dropped yet
  * is taken over. Without a reaper the name is registered unmonitored. Returns

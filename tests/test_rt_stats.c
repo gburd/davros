@@ -60,7 +60,7 @@ static void child(void *arg) {
 static void test_records_and_render(void) {
     TEST_ASSERT_EQ(davros_rt_init(), 0, "davros_rt_init creates the histograms");
     TEST_ASSERT(davros_stats.step && davros_stats.handoff && davros_stats.pool_wait, "handles");
-    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     ao.no_tuning_check = 1;
     xtc_app_t *app = NULL;
     TEST_ASSERT_EQ(xtc_app_create(&ao, &app), XTC_OK, "app");
@@ -154,7 +154,7 @@ static void test_tail_spill(void) {
     TEST_ASSERT_EQ(debug_tail_from_env(), 0, "XTC_TAIL_ENABLE unset: off");
 
     debug_tail_start();   /* as --debug-endpoints does */
-    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     ao.no_tuning_check = 1;
     xtc_app_t *app = NULL;
     TEST_ASSERT_EQ(xtc_app_create(&ao, &app), XTC_OK, "app");
@@ -237,7 +237,7 @@ static void window_driver(void *arg) {
 static void test_pool_window(void) {
     setenv("DAVROS_POOL_WINDOW", "2", 1);
     TEST_ASSERT_EQ(davros_rt_init(), 0, "init with a window of 2");
-    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     ao.no_tuning_check = 1;
     Win w = { 0 };
     TEST_ASSERT_EQ(xtc_app_create(&ao, &w.app), XTC_OK, "app");

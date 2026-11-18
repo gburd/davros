@@ -2289,7 +2289,7 @@ static void handle_connection(Conn *c) {
     char *recv_buf = read_request(c, &total);   /* owned by c (freed when the proc exits) */
     if (!recv_buf) return;
     /* The request is in: from here the shutdown drain waits for this proc. */
-    (void)xtc_pg_leave(xtc_app_registry(ctx->app), REQ_GROUP_READING, xtc_self());
+    (void)xtc_pg_unsubscribe(xtc_app_registry(ctx->app), REQ_GROUP_READING, xtc_self());
 
     HttpRequest req;
     if (!http_parse(recv_buf, total, &req)) {
@@ -2446,8 +2446,8 @@ static void request_exited(void *arg) {
     if (!c->finished && c->id[0])
         req_log("ended before its reply was complete (a contained fault or a kill); "
                 "its buffers were released");
-    (void)xtc_pg_leave(reg, REQ_GROUP_READING, xtc_self());
-    (void)xtc_pg_leave(reg, REQ_GROUP, xtc_self());
+    (void)xtc_pg_unsubscribe(reg, REQ_GROUP_READING, xtc_self());
+    (void)xtc_pg_unsubscribe(reg, REQ_GROUP, xtc_self());
     (void)xtc_proc_set_userdata(NULL);   /* c->id is freed below */
     metrics_connection_closed(&ctx->metrics);
     (void)xtc_gate_leave(ctx->req_gate);   /* the listener entered it for this proc */
@@ -2470,14 +2470,14 @@ static void request_main(void *arg) {
     int hooked = xtc_proc_at_exit(request_exited, c) == XTC_OK;
     (void)xtc_proc_recovery_track_fd(c->fd);
     xtc_reg_t *reg = xtc_app_registry(ctx->app);
-    (void)xtc_pg_join(reg, REQ_GROUP, xtc_self());
-    (void)xtc_pg_join(reg, REQ_GROUP_READING, xtc_self());   /* left once the request is read */
+    (void)xtc_pg_subscribe(reg, REQ_GROUP, xtc_self());
+    (void)xtc_pg_subscribe(reg, REQ_GROUP_READING, xtc_self());   /* left once the request is read */
     /* Recovery runs LIFO: this scope's finalizer before the fd close. */
-    xtc_scope_t *sc = xtc_scope_open();
-    if (sc && xtc_scope_defer(sc, request_release, c) != XTC_OK) { xtc_scope_close(sc); sc = NULL; }
+    xtc_scope_t *sc = xtc_scope_enter();
+    if (sc && xtc_scope_defer(sc, request_release, c) != XTC_OK) { xtc_scope_leave(sc); sc = NULL; }
     handle_connection(c);
     c->finished = 1;
-    if (sc) xtc_scope_close(sc);
+    if (sc) xtc_scope_leave(sc);
     else request_release(c);    /* no scope (registry full): the normal path still frees */
     (void)xtc_proc_recovery_untrack_fd(c->fd);
     xtc_net_close(c->fd);
@@ -2510,7 +2510,7 @@ static void drain_requests(ApiContext *ctx) {
     xtc_reg_t *reg = xtc_app_registry(ctx->app);
     const int64_t total = ctx->request_drain_ns > 0 ? ctx->request_drain_ns : REQUEST_DRAIN_NS;
     int64_t budget = total;
-    (void)xtc_gate_close(ctx->req_gate);   /* the listener accepts no more */
+    (void)xtc_gate_shutdown(ctx->req_gate);   /* the listener accepts no more */
     int n = xtc_gate_count(ctx->req_gate);
     atomic_store(&ctx->requests_drained, n);
     /* A short grace first: a proc whose request is already in the socket
@@ -2536,7 +2536,7 @@ static void drain_requests(ApiContext *ctx) {
 
 static void listener_stop(ApiContext *ctx) {
     drain_requests(ctx);   /* NB: a fault in here skips the reaper kill below; the app's force phase ends it */
-    (void)xtc_reg_unregister_pid(xtc_app_registry(ctx->app), "listener", xtc_self());
+    (void)xtc_reg_del(xtc_app_registry(ctx->app), "listener", xtc_self());
     xtc_pid_t rp = xtc_atomic_pid_load(&ctx->reaper_pid);
     if (!xtc_pid_is_none(rp)) (void)xtc_exit_pid(rp, XTC_APP_SHUTDOWN_REASON);   /* see reaper_main */
 }
@@ -2589,7 +2589,7 @@ static void listener_main(void *arg) {
          * kernel's send buffer: TCP_USER_TIMEOUT drops it after
          * --client-timeout, as conn_io's deadlines do for reads and writes
          * that block. Keepalive finds one that went away while idle. */
-        xtc_tcp_opts_t co = XTC_TCP_OPTS_DEFAULT;
+        xtc_tcp_opts_t co = XTC_TCP_OPTS_INIT;
         co.reuseaddr = 0;
         co.keepalive = 1;
         co.keepidle_s = ctx->server_config.client_timeout_s > 0 ? ctx->server_config.client_timeout_s : 30;
@@ -2751,7 +2751,7 @@ static void guard_main(void *arg) {
 }
 
 /* The app registry's reaper (xtc_reg_reaper): drops the names of procs
- * registered with xtc_reg_register_mon (engine, listener, gpu-fence) when they
+ * registered with XTC_REG_MONITOR (engine, listener, gpu-fence) when they
  * go DOWN. A supervised child, not a plain proc: a proc that never returns
  * would keep the single-loop app's loop running after the supervisor gave up.
  * It does not return on the shutdown message, so the listener kills it once
@@ -2793,8 +2793,8 @@ static void stop_devices(ApiContext *ctx) {
 static void *app_thread_main(void *arg) {
     AppStart *as = (AppStart *)arg;
     ApiContext *ctx = as->ctx;
-    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
-    xtc_sup_opts_t so = XTC_SUP_OPTS_DEFAULT;
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
+    xtc_sup_opts_t so = XTC_SUP_OPTS_INIT;
     ao.name = "davros";
     ao.no_tuning_check = 1;
     so.max_restarts = 5;
@@ -2861,7 +2861,7 @@ static void *app_thread_main(void *arg) {
      * libxtc writes a /proc/pressure trigger only root may set
      * (/tmp/libxtc-reports/11). */
     if (ok && ctx->prompt_store.budget_bytes > 0 &&
-        xtc_slab_pressure_listen_ex(NULL, on_mem_pressure, ctx, &ctx->pressure) != XTC_OK)
+        xtc_slab_pressure_create(NULL, on_mem_pressure, ctx, &ctx->pressure) != XTC_OK)
         fprintf(stderr, "[API] memory-pressure listener unavailable (libxtc PSI); the prompt "
                         "cache is not shrunk under host memory pressure\n");
     pthread_mutex_lock(&as->mu);
@@ -2921,20 +2921,20 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
      * one XTC_RES_FDS unit; the listen socket below is one of them. */
     int max_conn = ctx->server_config.max_connections > 0
                    ? ctx->server_config.max_connections : DAVROS_MAX_CONNECTIONS_DEFAULT;
-    xtc_res_caps_t caps = XTC_RES_CAPS_DEFAULT;
+    xtc_res_caps_t caps = XTC_RES_CAPS_INIT;
     caps.fds = max_conn + 1;
     if (xtc_res_init(&ctx->net_res, &caps) != XTC_OK || xtc_res_attach_net(&ctx->net_res) != XTC_OK)
         return TN_ERR_INVALID_CONFIG;
     /* Request-buffer bytes of every request proc's memory context: counted
      * (used, high-water) for /metrics, not capped (the body limit bounds
      * each request; a server-wide cap is not a setting yet). */
-    xtc_res_caps_t mcaps = XTC_RES_CAPS_DEFAULT;
+    xtc_res_caps_t mcaps = XTC_RES_CAPS_INIT;
     mcaps.mem_bytes = 0;
     (void)xtc_res_init(&ctx->req_mem, &mcaps);
 
     /* Bind to loopback only — not exposed to the network. Bound here, on the
      * caller's thread, so a busy port is reported synchronously. */
-    xtc_tcp_opts_t to = XTC_TCP_OPTS_DEFAULT;
+    xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
     int fd = -1;
     int rc = xtc_net_listen(XTC_NET_INET, "127.0.0.1", port, &to, &fd);
     if (rc != XTC_OK) {
@@ -3133,7 +3133,7 @@ void api_server_stop(ApiContext *ctx) {
      * back; then the app's loop stops. Called from a plain thread. */
     xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
     if (ctx->app) (void)xtc_app_shutdown(ctx->app, SHUTDOWN_DRAIN_NS, SHUTDOWN_FORCE_NS, &rep);
-    if (ctx->pressure) { (void)xtc_slab_pressure_stop(ctx->pressure); ctx->pressure = NULL; }
+    if (ctx->pressure) { xtc_slab_pressure_destroy(ctx->pressure); ctx->pressure = NULL; }
     pthread_join(ctx->app_thread, NULL);
     (void)debug_tail_spill("shutdown");   /* the scheduler trace up to the drain */
     ctx->app_thread_started = 0;

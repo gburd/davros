@@ -548,7 +548,7 @@ static void driver(void *arg) {
 }
 
 static void run_app(void) {
-    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     ao.no_tuning_check = 1;
     xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
     kids[0].name = "engine"; kids[0].fn = engine_main; kids[0].arg = &SH;

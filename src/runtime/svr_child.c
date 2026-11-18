@@ -122,7 +122,7 @@ xtc_pid_t svr_child_pid(SvrChild *sc, int64_t wait_ns) {
     for (;;) {
         xtc_pid_t p = xtc_atomic_pid_load(&sc->pid);
         if (!xtc_pid_is_none(p) || atomic_load(&sc->stopping) || xtc_clock_mono() >= end) return p;
-        if (xtc_pid_is_none(xtc_self())) xtc_sleep_ns(5LL * 1000 * 1000);
+        if (xtc_pid_is_none(xtc_self())) xtc_thrd_sleep_ns(5LL * 1000 * 1000);
         else (void)xtc_proc_sleep(5LL * 1000 * 1000);
     }
 }

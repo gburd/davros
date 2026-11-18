@@ -45,9 +45,9 @@ static const char *run_state_name(int s) {
 
 static const char *park_name(int p) {
     switch (p) {
-    case XTC_PARK_FD:      return "fd";
-    case XTC_PARK_TIMER:   return "timer";
-    case XTC_PARK_MAILBOX: return "mailbox";
+    case XTC_PROC_PARK_FD:      return "fd";
+    case XTC_PROC_PARK_TIMER:   return "timer";
+    case XTC_PROC_PARK_MAILBOX: return "mailbox";
     default:               return "none";
     }
 }
@@ -386,7 +386,7 @@ char *debug_trace_json(const ApiContext *ctx) {
     return jb_finish(&jb);
 }
 
-/* /debug/runtime. xtc_tuning_check() returns nothing: each finding is one
+/* /debug/runtime. xtc_runtime_tuning_check() returns nothing: each finding is one
  * XTC_LOG_INFO line to the process-wide default xtc_log (davros sets none,
  * so libxtc's lines are normally dropped). The capture points the default at
  * a logger whose sink collects the lines, runs the check, puts the previous
@@ -423,7 +423,7 @@ char *debug_runtime_json(void) {
     int captured = 0;
     pthread_mutex_lock(&g_tuning_mu);
     if (!g_tuning_log) {
-        xtc_log_opts_t lo = XTC_LOG_OPTS_DEFAULT;
+        xtc_log_opts_t lo = XTC_LOG_OPTS_INIT;
         lo.ring_size = 64;
         lo.record_max = 512;   /* the longest finding is about 240 bytes */
         lo.sink = tuning_sink;
@@ -435,7 +435,7 @@ char *debug_runtime_json(void) {
         g_tuning_out = &t;
         xtc_log_t *prev = xtc_log_default();   /* xtc_log_set_default returns XTC_OK, not the old one */
         (void)xtc_log_set_default(g_tuning_log);
-        xtc_tuning_check();
+        xtc_runtime_tuning_check();
         (void)xtc_log_set_default(prev);
         (void)xtc_log_drain(g_tuning_log);
         g_tuning_out = NULL;
@@ -445,7 +445,7 @@ char *debug_runtime_json(void) {
     jb_raw(&jb, "],"); jb_key(&jb, "count"); jb_int(&jb, t.n);
     jb_raw(&jb, ","); jb_key(&jb, "checked"); jb_bool(&jb, captured);
     jb_raw(&jb, ","); jb_key(&jb, "source");
-    jb_str(&jb, "libxtc xtc_tuning_check(): read-only host probes (CPU governor, intel_pstate, "
+    jb_str(&jb, "libxtc xtc_runtime_tuning_check(): read-only host probes (CPU governor, intel_pstate, "
                 "transparent hugepages, vm.swappiness, sched autogroup, io_uring under seccomp); "
                 "an empty list means the host is tuned or the probes do not apply");
     jb_raw(&jb, ","); jb_key(&jb, "libxtc"); jb_str(&jb, xtc_version_string());

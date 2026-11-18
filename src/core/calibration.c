@@ -135,7 +135,7 @@ static int sample_background_load(void) {
 #if TN_POSIX
     CpuStat s0, s1;
     if (!read_cpu_stat(&s0)) return -1;   /* /proc/stat absent — no sleep */
-    (void)xtc_sleep_ns(500000000LL);
+    (void)xtc_thrd_sleep_ns(500000000LL);
     if (!read_cpu_stat(&s1)) return -1;
 
     long long busy  = (s1.user    - s0.user)    + (s1.nice    - s0.nice)

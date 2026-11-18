@@ -150,7 +150,7 @@ if(MSVC)
         set(XTC_FCTX ${XTC_SRC}/src/os/asm/fctx_x86_64_ms_pe.asm)
     endif()
     add_library(xtc STATIC ${XTC_MSVC_SOURCES} ${XTC_SRC}/src/xtc_version.c
-                ${XTC_SRC}/src/xtc_strerror.c ${XTC_FCTX})
+                ${XTC_SRC}/src/xtc_strerror.c ${XTC_SRC}/src/xtc_deprecated.c ${XTC_FCTX})
     target_include_directories(xtc SYSTEM PUBLIC ${XTC_SRC}/src/inc ${XTC_SRC}/src/inc/compat)
     target_compile_definitions(xtc PRIVATE XTC_BUILDING_DLL PUBLIC WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     target_compile_options(xtc PRIVATE $<$<COMPILE_LANGUAGE:C>:/W3>)

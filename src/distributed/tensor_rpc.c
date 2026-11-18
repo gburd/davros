@@ -37,7 +37,7 @@ static int recv_all(int fd, void *buf, size_t len, int64_t deadline_ns) {
  * hands them out. */
 TernaryError rpc_connect_by(const char *host, int port, int64_t deadline_ns, int *sockfd) {
     if (!host || !sockfd) return TN_ERR_INVALID_ARGS;
-    xtc_tcp_opts_t to = XTC_TCP_OPTS_DEFAULT;
+    xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
     int fd = -1;
     if (xtc_net_dial(XTC_NET_INET, host, port, &to, &fd) != XTC_OK) return TN_ERR_SOCKET_CREATE;
     for (;;) {

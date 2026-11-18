@@ -195,8 +195,8 @@ int main(void) {
     update_svr_init(&U, &o, "v0.1.0");
     U.tick_ns = 100LL * 1000000LL;
 
-    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
-    xtc_sup_opts_t so = XTC_SUP_OPTS_DEFAULT;
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
+    xtc_sup_opts_t so = XTC_SUP_OPTS_INIT;
     ao.no_tuning_check = 1;
     so.max_restarts = 5;
     so.period_ns = 60LL * 1000000000LL;

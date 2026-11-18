@@ -64,6 +64,7 @@
   blocks) fails 2 of 24 checks with the old batch_core.c.
 - Prevention: a victim rule states which jobs it may pick at every point of planning; a rule
   that depends on what is planned so far depends on the planning order too.
+
 ### 2026-11-18 — Two DST failures on master: I4 read receive order; a group starved the GPU
 
 - `make check-dst DST_SEEDS=200` failed on master (found by the paged-more review). Seed
@@ -135,6 +136,7 @@
   directly ("HelloWorld" -> "Hello|World", "x 12" -> "x| |1|2"), 5 of 6 fail with the old mapping.
 - Prevention: an approximated pre-tokenizer gets a split-level test against llama.cpp's regex,
   not only an id comparison on one vocabulary.
+
 ### 2026-11-17 — auto kept a model on a GPU three times slower than the CPU
 - `--placement auto` treated "the model fits the GPU" as "the GPU serves it": the planner
   compared the GPU alone only with data mode, and a model whose weights fit but not with
@@ -159,6 +161,7 @@
   (`rebalance`, batch_core.c). test_engine data_prefix_test and rebalance_test.
 - Prevention: a decision made at admission that a later state change can make wrong (which
   group a job is in) gets revisited at the point where it is safe to change it.
+
 ### 2026-11-17 — An abort on a device thread left no crash dump
 
 - `e2e_crash_dump` failed 1/4 on floki and arnold, on master and as far back as 36b1dbf: the
@@ -214,6 +217,7 @@
 - Fix: put helper scripts in the worktree's `.agent/` (rsynced with it, excluded from git).
 - Prevention: check a copied script's size before running it; ship files with the rsync, not
   through a pipe.
+
 ### 2026-11-17 — Request faults in tools and $ref answered with the wrong shape
 - wip/grammar review F2-F4: a `$ref` that only refers to itself compiled to the empty string
   (200 with content ""); the tools 400s built in chat_job_tools went out through send_error_ex

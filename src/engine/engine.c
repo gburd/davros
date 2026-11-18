@@ -1121,7 +1121,7 @@ static void finish_recovery(Engine *e) {
 
 xtc_pid_t engine_lookup(EngineShared *sh) {
     xtc_pid_t p = XTC_PID_NONE;
-    if (sh->reg && xtc_reg_whereis(sh->reg, "engine", &p) == XTC_OK) return p;
+    if (sh->reg && xtc_reg_get(sh->reg, "engine", &p) == XTC_OK) return p;
     /* No name: between incarnations (the reaper dropped it), or this
      * incarnation could not register. The last published pid covers the
      * second; in the first it is the dead one, which callers already handle
@@ -1137,13 +1137,13 @@ int engine_register_name(xtc_reg_t *reg, const char *name, xtc_pid_t pid) {
     if (!reg) return 0;
     for (int tries = 0; tries < 4; tries++) {
         xtc_pid_t cur = XTC_PID_NONE;
-        int rc = xtc_reg_register_mon(reg, name, pid);
+        int rc = xtc_reg_put(reg, name, pid, NULL, XTC_REG_MONITOR);
         if (rc == XTC_OK) return 0;
-        if (rc != XTC_E_INVAL)   /* the reaper is gone (shutdown) or its mailbox is full */
-            return xtc_reg_register(reg, name, pid) == XTC_OK ? 0 : -1;
-        if (xtc_reg_whereis(reg, name, &cur) != XTC_OK) continue;   /* dropped meanwhile */
+        if (rc != XTC_E_EXIST)   /* the reaper is gone (shutdown) or its mailbox is full */
+            return xtc_reg_put(reg, name, pid, NULL, 0) == XTC_OK ? 0 : -1;
+        if (xtc_reg_get(reg, name, &cur) != XTC_OK) continue;   /* dropped meanwhile */
         if (xtc_pid_eq(cur, pid)) return 0;
-        (void)xtc_reg_unregister_pid(reg, name, cur);   /* the dead predecessor */
+        (void)xtc_reg_del(reg, name, cur);   /* the dead predecessor */
     }
     fprintf(stderr, "[engine] could not register \"%s\" in the app registry\n", name);
     return -1;
@@ -1322,7 +1322,7 @@ void engine_main(void *arg) {
         e->waiter = XTC_PID_NONE;
         xtc_atomic_pid_store(&sh->fence_waiter, XTC_PID_NONE);
     }
-    if (sh->reg) (void)xtc_reg_unregister_pid(sh->reg, "engine", xtc_self());
+    if (sh->reg) (void)xtc_reg_del(sh->reg, "engine", xtc_self());
     xtc_atomic_pid_store(&sh->pid, XTC_PID_NONE);
     publish(e);
 }

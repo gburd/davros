@@ -223,7 +223,7 @@ static void *waiter_main(void *arg) {
 /* Hands ev to the waiter; *fut resolves when the NPU signalled it. */
 static int waiter_post(Waiter *w, ze_event_handle_t ev, xtc_future_t **fut) {
     xtc_promise_t *prom;
-    if (xtc_future_new_pair(&prom, fut) != XTC_OK) return -1;
+    if (xtc_future_create(&prom, fut) != XTC_OK) return -1;
     pthread_mutex_lock(&w->mu);
     w->ev = ev;
     w->prom = prom;

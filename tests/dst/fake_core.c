@@ -76,7 +76,7 @@ struct BatchCore {
     long long        preemptions;
 };
 
-static uint64_t draw(uint64_t bound) { return __xtc_sim_rng_range(XTC_SIM_RNG_APP, bound); }
+static uint64_t draw(uint64_t bound) { return xtc_sim_rand(bound); }
 
 static void violation(void) { atomic_fetch_add(&fake_core_violations, 1); }
 

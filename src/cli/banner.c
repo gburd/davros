@@ -64,7 +64,7 @@ static void redraw_block(char rows[GLYPH_ROWS][BANNER_BUF_CAP], int first_visibl
 }
 
 static void banner_sleep_ms(long ms) {
-    (void)xtc_sleep_ns((int64_t)ms * 1000000LL);
+    (void)xtc_thrd_sleep_ns((int64_t)ms * 1000000LL);
 }
 
 size_t tn_banner_format_plain(char *buf, size_t cap) {

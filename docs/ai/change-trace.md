@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — libxtc 2.2.0: the submodule pin and the renamed calls
+- `third_party/libxtc` moves from v2.1.2 (`e73ec7bb`) to 2.2.0 on libxtc's main (`2e2e10b0`).
+  libxtc's reply to reports 01-18 is `/scratch/davros/libxtc-reply-2026-11-17.md`.
+- The calls libxtc 2.2 renamed use their new names: `xtc_runtime_set_stack_size`,
+  `xtc_runtime_set_blocking_threads`, `xtc_runtime_set_stack_reclaim(4096)` (2.1's
+  `xtc_stack_reclaim_enable(0)` meant one page), `xtc_future_create`, `xtc_promise_destroy`,
+  `xtc_thrd_sleep_ns`, `xtc_scope_enter/leave`, `xtc_pg_subscribe/unsubscribe`, `xtc_reg_get/del`,
+  `xtc_gate_shutdown`, `xtc_slab_pressure_create/destroy`, `XTC_PROC_PARK_*`, `XTC_*_INIT`.
+- CMake's MSVC libxtc adds `src/xtc_deprecated.c` (2.2's bridges for the old names).
+- The DST draws from `xtc_sim_rand`, not the internal `__xtc_sim_rng_range`.
+
 ### 2026-11-18 — Windows build and run with MSVC (ROADMAP 4.3, wip/windows)
 - CMake builds libxtc from its own sources under MSVC (its compat pthread/unistd/sched shims and
   hand-written xtc_config.h, MASM or armasm64 fcontext) instead of configure/make; C11 with
@@ -25,6 +36,7 @@
   e2e suites as before (two e2e failures shared with master on floki).
 - tools/npu_roundtrip.c: Level Zero VPU command-queue round trip -> persistent waiter ->
   xtc_future (not inference).
+
 ### 2026-11-17 — The block cache keys by a LoRA adapter's id, not its address
 - `LoRAWeights.id` (core/lora.h): `lora_load` hands out a process-wide counter from 1; the batch
   core's `cache_extra` keys the block prefix cache by it (0: no adapter). A pointer can be reused
@@ -63,6 +75,7 @@
   old job still in prefill preempted itself whenever the newer jobs were decoding.
 - `admit` (review F2): the preempted queue is served before a staged job, which stays prepared
   and starts after them; before, a job preempted while another waited staged went behind it.
+
 ### 2026-11-17 — Mamba rows across sequences (ROADMAP 3.1)
 - `mamba_block_forward_rows()` (transformer/mamba.c): row k is `states[k]->mamba` at
   `pos_arr[k]`. The in, x, dt and out projections run once over all rows
@@ -133,6 +146,7 @@
   Q4_K_M expert FFN (moe_experts_forward_rows, 1 thread): 16 rows 23.7/21.2/31.2 ms vs
   37.3/36.0/42.7, 2 and 4 rows within noise. End-to-end serving numbers on the shared hosts
   were too noisy to read (load 12-80 from other workers); greedy text unchanged.
+
 ### 2026-11-18 — Parallel sampling: review S1/S2 closed
 
 - S1: test_batch_core_preempt's seeded case runs two requests in JSON mode, one with logprobs
@@ -179,6 +193,7 @@
   TPOT 78; 128: 12100/44988, 319; the burst's prompt work alone is ~41 s there, so the CPU p99 is
   at its floor. A rule that grows the step with the ratio of prompts to decoders (prototype,
   not committed) lost to a plain 256 on the GPU and starved prompts on the CPU.
+
 ### 2026-11-17 — nemotron_h_moe: Nemotron-H hybrid on the CPU (models report B17, B23)
 - Kernels: `math/matmul_nvfp4.{h,c}` (GGML type 40, 64 weights / 36 B, four UE4M3 sub-block
   scales, E2M1 codes, per-tensor F32 `.scale`; dot against Q8_0 activation blocks, AVX2 and
@@ -211,6 +226,7 @@
   tokens per pass (befa12d); the remaining prefill gap is the IQ2_XXS experts and shared
   expert, which moe_experts runs as row dots per token. A/B of the MoE path on
   DeepSeek-V2-Lite Q4_K_S decode (8 threads, 6 rounds): master 26.90 vs branch 26.75 tok/s.
+
 ### 2026-11-17 — Placement: split per request count, faster device for a model that fits, F7/F8/F10 (ROADMAP 5.4)
 - `placement_costs_at` / `placement_pick_layers_at` (engine/placement.c): auto's layer split
   for a model that does not fit the GPU is chosen from cost lines probed at the rows one step
@@ -278,6 +294,7 @@
 - tests: `test_kv_pool`, `test_forward_batch` paged-vs-contiguous bits, `test_batch_core_slots`
   paged pass, `test_batch_core_preempt`, e2e_parallel (cross-slot cache hit, small-pool
   preemption, capped steps), tests/dst fake core with a pool and planted bug 7.
+
 ### 2026-11-17 — Grammar review fixes (wip/grammar)
 - F1: `visit_ref` looks a visited `$ref` up by its `$ref` string (`SgRule.ref`), not by the
   rule name a property path can also produce. F2: a `$ref` that only refers to itself is a 400.

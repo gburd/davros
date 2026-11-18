@@ -51,14 +51,14 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
     j->ctx = (const ApiContext *)w->ctx;
     j->body = r + 1;
     j->status = 500;
-    xtc_scope_t *sc = xtc_scope_open();
-    if (sc && xtc_scope_defer(sc, free_save_job, j) != XTC_OK) { xtc_scope_close(sc); sc = NULL; }
+    xtc_scope_t *sc = xtc_scope_enter();
+    if (sc && xtc_scope_defer(sc, free_save_job, j) != XTC_OK) { xtc_scope_leave(sc); sc = NULL; }
     int res = 0;
     int rc = xtc_blocking_run(run_save, j, &res);
     char *json = j->json;
     int status = j->status;
     j->json = NULL;   /* ours from here */
-    if (sc) xtc_scope_close(sc);   /* frees j */
+    if (sc) xtc_scope_leave(sc);   /* frees j */
     else free_save_job(j);
     if (rc != XTC_OK || !json) {
         free(json);

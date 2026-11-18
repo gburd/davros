@@ -58,7 +58,7 @@ static void fake_exclusive(EngineJob *job, void *ud) {
     job->stats.finish_reason = GEN_FINISH_LENGTH;
     int64_t t0 = xtc_clock_mono();
     for (int i = 0; i < t->stop_after; i++) {
-        while (xtc_clock_mono() < t0 + (int64_t)i * 2000000LL) (void)xtc_sleep_ns(1000000LL);
+        while (xtc_clock_mono() < t0 + (int64_t)i * 2000000LL) (void)xtc_thrd_sleep_ns(1000000LL);
         if (engine_job_piece(job, "x ")) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
         job->stats.completion_tokens++;
     }
@@ -168,7 +168,7 @@ static void restart_case(CrashHow how) {
     wait_all(&eng, all, 2, 10000);
     TEST_ASSERT(!xtc_pid_is_none(eng) && !xtc_pid_eq(eng, old), "a new engine took over");
     xtc_pid_t named = XTC_PID_NONE;
-    TEST_ASSERT(xtc_reg_whereis(SH.reg, "engine", &named) == XTC_OK && !xtc_pid_eq(named, old) &&
+    TEST_ASSERT(xtc_reg_get(SH.reg, "engine", &named) == XTC_OK && !xtc_pid_eq(named, old) &&
                 xtc_pid_eq(named, xtc_atomic_pid_load(&SH.pid)),
                 "\"engine\" in the app registry names the new engine, not the dead one");
     TEST_ASSERT_EQ(atomic_load(&SH.restarts), restarts0 + 1, "restart counted once");
@@ -352,8 +352,8 @@ static void driver(void *arg) {
 }
 
 static int run_app(int max_restarts) {
-    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
-    xtc_sup_opts_t so = XTC_SUP_OPTS_DEFAULT;
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
+    xtc_sup_opts_t so = XTC_SUP_OPTS_INIT;
     ao.no_tuning_check = 1;
     so.max_restarts = max_restarts;
     so.period_ns = 60LL * 1000000000LL;

@@ -14,6 +14,7 @@
 #include <xtc_async.h>
 #include <xtc_blocking.h>
 #include <xtc_proc.h>
+#include <xtc_runtime.h>
 
 #if defined(__has_feature)
 #  if __has_feature(address_sanitizer)
@@ -60,8 +61,8 @@ static int blocking_square(void *arg) {
 
 static void child(void *arg) {
     ChildState *st = (ChildState *)arg;
-    st->stack_size = xtc_stack_size();
-    st->reclaim_on = xtc_stack_reclaim_enabled();
+    st->stack_size = xtc_runtime_get_stack_size();
+    st->reclaim_on = xtc_runtime_get_stack_reclaim() > 0;
     st->reclaims_before = xtc_stack_reclaim_count();
     deep_top = __builtin_frame_address(0);
 #if defined(__SANITIZE_ADDRESS__) || DAVROS_HAS_ASAN_FEATURE
@@ -91,7 +92,7 @@ static void test_app_child_runs_with_davros_settings(void) {
     TEST_ASSERT_EQ(davros_rt_init(), 0, "davros_rt_init is idempotent");
     TEST_ASSERT(davros_rt_version() && davros_rt_version()[0] >= '2', "libxtc 2.x linked");
 
-    xtc_app_opts_t opts = XTC_APP_OPTS_DEFAULT;
+    xtc_app_opts_t opts = XTC_APP_OPTS_INIT;
     opts.name = "test_xtc_runtime";
     opts.no_tuning_check = 1;
     xtc_app_t *app = NULL;

@@ -23,7 +23,7 @@
 
 /* Bind the first free port in a small range so parallel runs don't collide. */
 static int listen_any(int *server_fd) {
-    xtc_tcp_opts_t to = XTC_TCP_OPTS_DEFAULT;
+    xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
     for (int port = 39100 + (int)(getpid() % 400); port < 39900; port++)
         if (xtc_net_listen(XTC_NET_INET, "127.0.0.1", port, &to, server_fd) == XTC_OK) return port;
     return -1;

@@ -211,7 +211,7 @@ static TernaryError reconnect(DistPlan *dp, RemoteNode *node, int64_t deadline_n
         if (e == TN_OK || e == TN_ERR_DIMENSION_MISMATCH || e == TN_ERR_INVALID_CONFIG) return e;
         int64_t left = deadline_ns - xtc_clock_mono();
         if (left <= 0) return e;
-        (void)xtc_sleep_ns(backoff < left ? backoff : left);
+        (void)xtc_thrd_sleep_ns(backoff < left ? backoff : left);
         backoff = backoff * 2 > max_backoff ? max_backoff : backoff * 2;
     }
 }

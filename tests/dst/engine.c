@@ -78,7 +78,7 @@ static int g_site_reached[N_SITES], g_site_taken[N_SITES];
 
 /* ── Seeded draws (the APP stream: independent of scheduling) ───────────── */
 
-static uint64_t draw(uint64_t bound) { return __xtc_sim_rng_range(XTC_SIM_RNG_APP, bound); }
+static uint64_t draw(uint64_t bound) { return xtc_sim_rand(bound); }
 
 /* Attached to every decision site: sometimes park the engine there for a
  * seeded while, so a chaos kill can land in the middle of admit, grant,
@@ -386,8 +386,8 @@ static RunResult run_one(uint64_t seed) {
     bo.groups = 2;
     SH.core = batch_core_create(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &bo);
 
-    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
-    xtc_sup_opts_t so = XTC_SUP_OPTS_DEFAULT;
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
+    xtc_sup_opts_t so = XTC_SUP_OPTS_INIT;
     ao.n_loops = N_LOOPS;
     ao.no_tuning_check = 1;
     so.max_restarts = 100;

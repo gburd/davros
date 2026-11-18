@@ -36,7 +36,7 @@ static void *loop_main(void *arg) {
     xtc_promise_t *prom = (xtc_promise_t *)((void **)arg)[0];
     UpdateCli *c = (UpdateCli *)((void **)arg)[1];
     free(arg);
-    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     ao.name = "davros-update";
     ao.no_tuning_check = 1;
     int rc = xtc_app_create(&ao, &c->app);
@@ -59,7 +59,7 @@ int update_cli_start(const UpdateOptions *o, const char *current) {
     UpdateCli *c = (UpdateCli *)calloc(1, sizeof(*c));
     void **arg = (void **)malloc(2 * sizeof(void *));
     xtc_promise_t *prom = NULL;
-    if (!c || !arg || xtc_future_new_pair(&prom, &c->started) != XTC_OK) {
+    if (!c || !arg || xtc_future_create(&prom, &c->started) != XTC_OK) {
         free(c);
         free(arg);
         return -1;
@@ -70,7 +70,7 @@ int update_cli_start(const UpdateOptions *o, const char *current) {
     /* Signals stay with the thread that handles them (Ctrl-C in the REPL). */
     int ok = davros_rt_thread_create(&c->thread, loop_main, arg) == 0;
     if (!ok) {
-        xtc_promise_drop(prom);
+        xtc_promise_destroy(prom);
         (void)xtc_future_wait(c->started, NULL, -1);
         free(arg);
         free(c);

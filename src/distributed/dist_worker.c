@@ -233,7 +233,7 @@ static void listener_main(void *arg) {
             (void)xtc_proc_sleep(10LL * 1000 * 1000);
             continue;
         }
-        xtc_tcp_opts_t co = XTC_TCP_OPTS_DEFAULT;   /* nodelay: one small frame each way per token */
+        xtc_tcp_opts_t co = XTC_TCP_OPTS_INIT;   /* nodelay: one small frame each way per token */
         co.reuseaddr = 0;
         (void)xtc_net_apply_tcp_opts(fd, &co);
         accept_one(wk, fd);
@@ -243,8 +243,8 @@ static void listener_main(void *arg) {
 /* ── The app ──────────────────────────────────────────────────────────── */
 
 static int start_app(Worker *wk) {
-    xtc_app_opts_t ao = XTC_APP_OPTS_DEFAULT;
-    xtc_sup_opts_t so = XTC_SUP_OPTS_DEFAULT;
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
+    xtc_sup_opts_t so = XTC_SUP_OPTS_INIT;
     ao.name = "davros-worker";
     ao.no_tuning_check = 1;
     so.max_restarts = 5;
@@ -272,7 +272,7 @@ TernaryError dist_worker_run(const DistWorkerOpts *o) {
     memset(&wk, 0, sizeof(wk));
     wk.o = *o;
     wk.sw_pinned = -1;
-    xtc_tcp_opts_t to = XTC_TCP_OPTS_DEFAULT;
+    xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
     int rc = xtc_net_listen(XTC_NET_INET, o->loopback_only ? "127.0.0.1" : "0.0.0.0", o->port,
                             &to, &wk.listen_fd);
     if (rc != XTC_OK) {

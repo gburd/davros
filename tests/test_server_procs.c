@@ -186,9 +186,9 @@ static void drain_finishes_streams(void) {
     /* The app registry names the server's long-lived procs. */
     xtc_reg_t *reg = xtc_app_registry(CTX.app);
     xtc_pid_t p = XTC_PID_NONE;
-    TEST_ASSERT(xtc_reg_whereis(reg, "engine", &p) == XTC_OK &&
+    TEST_ASSERT(xtc_reg_get(reg, "engine", &p) == XTC_OK &&
                 xtc_pid_eq(p, xtc_atomic_pid_load(&CTX.engine.pid)), "\"engine\" is registered");
-    TEST_ASSERT(xtc_reg_whereis(reg, "listener", &p) == XTC_OK &&
+    TEST_ASSERT(xtc_reg_get(reg, "listener", &p) == XTC_OK &&
                 xtc_pid_eq(p, xtc_atomic_pid_load(&CTX.listener_pid)), "\"listener\" is registered");
 
     int64_t t0 = xtc_clock_mono();
