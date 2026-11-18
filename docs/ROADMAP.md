@@ -76,9 +76,9 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Continuous batching, chunked prefill | Y | Y | Y | Y | P (fixed slots) | Y (dense, Qwen3, Mixtral, Qwen3-MoE) | 3.1 for the rest |
 | Batched forward for MoE, MLA, SSM, hybrids | Y | Y | Y | Y | Y (its models) | P (MoE, QK-norm, MLA, Mamba; not Qwen3.5 or Nemotron-H) | 3.1 |
 | Structured output (JSON schema, grammar) | Y | Y | Y | Y | N | Y (`json_schema`, GBNF inside; no regex/choice) | 3.5 |
-| Tools, reasoning parsers | Y | Y | Y | Y | Y | P (tools: Qwen, Llama 3, Mistral formats; no reasoning parser) | 3.4, 3.10 |
+| Tools, reasoning parsers | Y | Y | Y | Y | Y | Y (tools: Qwen, Llama 3, Mistral formats; `<think>` as `reasoning_content`) | 3.4, 3.10 |
 | `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
-| `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | N | 3.12 |
+| `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | Y (no exact tool-call replay) | 3.12 |
 | Embeddings, rerank | Y | Y | Y | Y | N | N | 5.9 |
 | Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | CLI only | 3.7 |
 | Multi-LoRA per request | Y | Y | Y | P | N | one adapter | 3.8 |
@@ -456,7 +456,8 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
 8. Multi-LoRA per request, adapter id in the block hash. (M)
 9. NUMA: `--engines N`, one engine proc + device thread + pool per node, a router proc by
    prefix hash; each engine restarts on its own. (M)
-10. Reasoning-content parsing for thinking models. (S)
+10. Reasoning-content parsing for thinking models. (S) (**done 2026-11-18**: `<think>` as
+    `reasoning_content`, `--reasoning-format`, `--reasoning-budget`.)
 11. Degrade gracefully when a core is shared. Measured on werk 2026-11-10 (SmolLM2-135M
     Q8_0, 8 threads pinned to 8 cores): one busy loop on one of the 8 cores drops davros from
     147 to 7 tok/s and llama.cpp from 297 to 3 tok/s, because every step waits at a barrier
@@ -468,6 +469,10 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     `/v1/messages`, and exact tool-call replay. The server keeps the bytes it sampled for each
     tool call behind an unguessable id and reuses them when a client replays that id, so the
     prompt stays byte-identical and the prefix cache hits (ds4 §4.11). The map is bounded. (M)
+    (**2026-11-18**: `/v1/responses` with `previous_response_id`, stored under 128-bit random
+    ids and readable only with the API key that stored them, and `/v1/messages`, each failing
+    a stream in its own event shape. Open: exact tool-call replay, `GET /v1/responses/{id}`,
+    Anthropic's `thinking.budget_tokens` mapped to `--reasoning-budget`.)
 13. (**reconnect and replay done 2026-11-15**, 60f1120: a dead or hung worker is reconnected
     with backoff for `--remote-retry-s`, the tokens so far are replayed, and the output equals an
     uninterrupted run's. Open: several prefill chunks in flight, 16/8-bit activations.)

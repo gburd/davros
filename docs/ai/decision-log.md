@@ -4,6 +4,20 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-18 — API: request ids are random; template kwargs follow --no-request-template
+
+- Every request id (`chatcmpl-`, `cmpl-`, `resp-`) is 128 bits from the OS random source
+  (getrandom, /dev/urandom, BCryptGenRandom), not the time and a counter: `previous_response_id`
+  reads a stored conversation by id alone, so a guessable id let any client read another's.
+  A stored response also keeps a SHA-256 of the API key that stored it, and an unknown id or
+  another key's id gets 404, as OpenAI answers an unknown response. libxtc's `xtc_rand_u64`
+  is not a cryptographic source, so davros reads the OS directly.
+- `--no-request-template` refuses `chat_template_kwargs` with a 400 rather than ignoring them:
+  a client that sends `enable_thinking: false` expects it to apply. The kwargs that do reach
+  the template go through the same control-token neutraliser as messages and tools.
+- `--reasoning-format deepseek` (llama.cpp's default) stays the default pending the owner; the
+  CHANGELOG lists it under Changed with `--reasoning-format none` for the old content.
+
 ### 2026-11-18 — libxtc 2.2.0: pin main before the tag, adopt one report per commit
 
 - The submodule moves from v2.1.2 to libxtc main at `2e2e10b0`, the 2.2.0 line, before 2.2.0

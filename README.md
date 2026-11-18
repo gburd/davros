@@ -119,7 +119,13 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts
 - Tool calling (`tools`, `tool_choice`) for Qwen, Llama 3 and Mistral chat formats, and
-  `response_format` `json_schema` (output constrained by a grammar built from the schema)
+  `response_format` `json_schema` (output constrained by a grammar built from the schema);
+  `--grammar-memory-mb` bounds the memory all requests' grammars use
+- OpenAI `/v1/responses` (with `previous_response_id`) and Anthropic `/v1/messages`; a stored
+  response is read back only by its random id and with the API key that stored it
+- Thinking models: the `<think>` block comes back as `reasoning_content`
+  (`--reasoning-format deepseek`, the default; `none` leaves it in `content`), and
+  `--reasoning-budget N` closes it after N tokens
 
 Every flag: `davros --help`. Every web UI control and API route: [docs/WEBUI_GUIDE.md](docs/WEBUI_GUIDE.md).
 
