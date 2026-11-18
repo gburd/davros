@@ -17,6 +17,10 @@
   is resent on it, replacing `n_undelivered`, `retry_deliveries` and the 2 ms receive timeout.
   A restart resends every finished job (the old engine's ROOM died with it). DST planted bug 8
   (ROOM ignored) is caught at seed 1.
+- The device thread's completion fiber sends DONE with `xtc_send_wait` to the owner pid (no
+  1-10 ms retry sleeps); a DONE to a dead owner is dropped, since its successor polls for idle.
+  `xtc_reg_send_wait("engine")` was not used: the owner pid already follows restarts
+  (`device_worker_set_owner`), and the GPU A/B showed no difference between the two forms.
 - The spec's knobs (report 05): the engine and listener get their class from `sched_class` on
   the child spec (their own `xtc_proc_set_class` goes, and the fence waiter's: it is spawned
   with the class already), and `davros_engine_restarts_total` reads

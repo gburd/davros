@@ -49,27 +49,28 @@ struct DeviceWorker {
     xtc_future_t    *last_done;
 };
 
+/* A DONE nobody takes in this long is dropped (no engine came back). */
+#define DEVICE_DONE_WAIT_NS (100LL * 1000 * 1000 * 1000)
+
 /* The completion fiber, on the owner's loop: deliver DeviceDone to the
- * current owner. A full mailbox (the engine is behind) or a dead owner (it
- * is restarting; the new engine calls set_owner) is retried with a fiber
- * sleep, so the device thread is free for the next job as soon as fn
- * returns. Gives up when the worker stops, or after about 100 s with
- * nobody taking it (no engine came back).
- * `busy` clears before the send: the engine submits its next job as soon as
- * it reads the DONE, and that submit must find the worker free. stop_join
- * waits for this fiber's future (dw->last_done) before freeing dw. */
+ * current owner, waiting for room in its mailbox (xtc_send_wait, woken by
+ * the owner's receive), so the device thread is free for the next job as
+ * soon as fn returns.
+ * `busy` clears before the owner is read: the engine submits its next job
+ * as soon as it reads the DONE, and that submit must find the worker free.
+ * A restarted engine stores itself as owner before it reads `busy`, so a
+ * DONE read after `busy` cleared goes to it; one sent to a dead owner
+ * (XTC_E_INVAL) is one whose successor already found the device idle, and
+ * is dropped (the restarted engine also polls for idle while it recovers).
+ * stop_join waits for this fiber's future (dw->last_done) before freeing
+ * dw. */
 static int report_done(void *arg) {
     DeviceJob *j = (DeviceJob *)arg;
     DeviceWorker *dw = j->dw;
     DeviceDone done = { DEVICE_MSG_DONE, j->tag };
     free(j);
     atomic_store(&dw->busy, 0);
-    for (int tries = 0; !atomic_load(&dw->stopping); tries++) {
-        int rc = xtc_send(xtc_atomic_pid_load(&dw->owner), &done, sizeof(done));
-        if (rc == XTC_OK) break;
-        if (rc != XTC_E_AGAIN && tries >= 10000) break;
-        (void)xtc_proc_sleep((tries < 100 ? 1 : 10) * 1000000LL);
-    }
+    (void)xtc_send_wait(xtc_atomic_pid_load(&dw->owner), &done, sizeof(done), DEVICE_DONE_WAIT_NS);
     return 0;
 }
 

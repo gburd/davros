@@ -11,9 +11,10 @@
  * caller thread. The engine hands the worker one job at a time through an
  * xtc_notify (2026-11-13; it was a mutex and condvar). When the job returns,
  * the thread hands its completion to the loop with xtc_dispatch: a fiber
- * there sends DeviceDone to the owner, retrying a full mailbox or a dead
- * owner with fiber sleeps, so the device thread goes straight back to wait
- * for the next job. The thread blocks all signals.
+ * there sends DeviceDone to the owner, waiting for room in a full mailbox
+ * (xtc_send_wait), so the device thread goes straight back to wait for the
+ * next job. A DONE to an owner that died is dropped: its successor finds
+ * the worker idle (device_worker_idle). The thread blocks all signals.
  *
  * A future GPU/NPU worker has the same shape: the run function submits work
  * and waits on the runtime's event on this thread.

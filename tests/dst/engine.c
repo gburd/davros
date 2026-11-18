@@ -129,8 +129,9 @@ static void sim_set_owner(void *dev, xtc_pid_t pid) { xtc_atomic_pid_store(&((Si
 static const EngineDeviceOps SIM_OPS = { sim_submit, sim_idle, sim_set_owner };
 
 /* A device proc: runs each submitted job "on the device" (a fiber here),
- * then reports DeviceDone to the current owner, retrying a dead owner the
- * way device_worker.c does (an engine restart is in progress). */
+ * then reports DeviceDone to the current owner the way device_worker.c
+ * does: idle first, then a send that waits for room, dropped when the
+ * owner is dead (a restarted engine finds the device idle instead). */
 static void device_main(void *arg) {
     SimDevice *dev = (SimDevice *)arg;
     xtc_atomic_pid_store(&dev->pid, xtc_self());
@@ -145,10 +146,7 @@ static void device_main(void *arg) {
         s.fn(s.arg);
         atomic_store(&dev->busy, 0);
         DeviceDone done = { DEVICE_MSG_DONE, s.tag };
-        for (int tries = 0; tries < 2000; tries++) {
-            if (xtc_send(xtc_atomic_pid_load(&dev->owner), &done, sizeof(done)) == XTC_OK) break;
-            (void)xtc_proc_sleep(1 * MS);
-        }
+        (void)xtc_send_wait(xtc_atomic_pid_load(&dev->owner), &done, sizeof(done), 2000 * MS);
     }
 }
 
