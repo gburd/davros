@@ -274,9 +274,10 @@ static int rows_expert_table(TnMoEExpertJob *experts, const TransformerWeights *
         experts[e] = j;
     }
     if (mc->n_shared_experts <= 0 || !w->moe_shared_w1 || !w->moe_shared_w1[layer]) return ne;
-    /* shortcut: a shared expert without fused types (F32-dequantized
-     * tensors) sends the whole layer row by row; DeepSeek-V2 is refused by
-     * transformer_forward_multi_supported anyway (MLA). */
+    /* shortcut: a shared expert without fused types (no per-layer type
+     * arrays, or a type moe_experts has no dot for, e.g. DeepSeek-V2-Lite's
+     * Q5_K down in two layers) sends the whole layer row by row; add a
+     * Q5_K dot to moe_experts if those layers show up in a profile. */
     if (!w->shared_w1_type_per_layer || !w->shared_w2_type_per_layer ||
         !w->shared_w3_type_per_layer)
         return 0;

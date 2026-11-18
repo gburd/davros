@@ -100,13 +100,15 @@ TernaryError run_state_alloc_model(RunState *s, const Config *cfg, const MoEConf
                                    int max_seq_len) {
     int wide = mc && mc->has_qk_norm;
     TernaryError e = run_state_alloc_ex(s, cfg, max_seq_len, wide);
-    if (e != TN_OK || !wide) return e;
-    e = qwen3moe_run_state_alloc(s, cfg, mc, max_seq_len);
+    if (e != TN_OK) return e;
+    if (wide) e = qwen3moe_run_state_alloc(s, cfg, mc, max_seq_len);
+    else if (mc && mc->has_mla) e = mla_run_state_alloc(s, cfg, mc, max_seq_len);
     if (e != TN_OK) run_state_free(s);
     return e;
 }
 
 void run_state_free_model(RunState *s, const Config *cfg, const MoEConfig *mc) {
     if (mc && mc->has_qk_norm) qwen3moe_run_state_free(s, cfg);
+    if (mc && mc->has_mla) mla_run_state_free(s, cfg->n_layers);
     run_state_free(s);
 }

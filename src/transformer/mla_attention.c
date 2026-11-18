@@ -25,6 +25,9 @@
 #include "core/run_state.h"
 #include "core/debug.h"
 #include "core/step_timing.h"
+#include "kv_cache/kv_quant_ops.h"
+#include "memory/thread_buf.h"
+#include "transformer/attn_tiled.h"
 
 #include <math.h>
 #include <string.h>
@@ -117,6 +120,44 @@ static void rope_apply_yarn(float *v, const float *freq, int d, int pos,
                 (const tn_u8 *)(wptr), (n_in), (n_out), (sptr), tp);      \
         }                                                                   \
     } while (0)
+
+/* The attention shape both paths share. */
+typedef struct {
+    int nope, rope, v_dim, n_kv_h, head_dim;   /* head_dim: the KV cache's row stride */
+    float iscale;
+} MlaDims;
+
+/* q . K scores of one head for query position pos over its valid_ctx
+ * positions: att[t] = (q_nope . k_nope[t] + q_rope . k_rope[t]) * iscale.
+ * The single-token and the rows path both call this (and mla_head_values),
+ * so a row gets the same bits whichever path computes it. */
+static void mla_head_scores(float *att, const float *q_h, const RunState *s, int layer,
+                            int kv_h, int pos, int valid_ctx, const MlaDims *d) {
+    const int max_seq = s->max_seq_len;
+    for (int t = 0; t < valid_ctx; t++) {
+        int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
+        int mapped_t = sw_map_position(&s->sw, hist);
+        size_t k_off = KV_CACHE_IDX(layer, kv_h, mapped_t, 0, d->n_kv_h, max_seq, d->head_dim);
+        float score  = tn_vec_dot(q_h, &s->key_cache[k_off], d->nope);
+        score += tn_vec_dot(q_h + d->nope, &s->k_rope_cache[layer][(size_t)mapped_t * d->rope],
+                            d->rope);
+        att[t] = score * d->iscale;
+    }
+}
+
+/* out_h += sum_t att[t] * V[t] over the same positions (out_h zeroed by the caller). */
+static void mla_head_values(float *out_h, const float *att, const RunState *s, int layer,
+                            int kv_h, int pos, int valid_ctx, const MlaDims *d) {
+    const int max_seq = s->max_seq_len;
+    for (int t = 0; t < valid_ctx; t++) {
+        int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
+        int mapped_t = sw_map_position(&s->sw, hist);
+        size_t v_off = KV_CACHE_IDX(layer, kv_h, mapped_t, 0, d->n_kv_h, max_seq, d->head_dim);
+        float  a     = att[t];
+        const float *v_vec = &s->value_cache[v_off];
+        for (int i = 0; i < d->v_dim; i++) out_h[i] += a * v_vec[i];
+    }
+}
 
 void mla_attention_forward(RunState *s, const TransformerWeights *w,
                             const Config *cfg, const MoEConfig *mc,
@@ -263,22 +304,15 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
     int valid_ctx = sw_valid_count(&s->sw, pos);
 
     memset(s->xb2, 0, (size_t)(n_heads * v_dim) * sizeof(float));
+    const MlaDims dims = { nope, rope, v_dim, n_kv_h, head_dim, iscale };
 
     for (int h = 0; h < n_heads; h++) {
         float *q_nope_h   = q_full + h * (nope + rope);
-        float *q_rope_h   = q_nope_h + nope;
         int    kv_h       = h / kv_mul;
         float *att        = s->att + h * max_seq;
 
         t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-        for (int t = 0; t < valid_ctx; t++) {
-            int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
-            int mapped_t = sw_map_position(&s->sw, hist);
-            size_t k_off = KV_CACHE_IDX(layer, kv_h, mapped_t, 0, n_kv_h, max_seq, head_dim);
-            float score  = tn_vec_dot(q_nope_h, &s->key_cache[k_off], nope);
-            score += tn_vec_dot(q_rope_h, &s->k_rope_cache[layer][mapped_t * rope], rope);
-            att[t] = score * iscale;
-        }
+        mla_head_scores(att, q_nope_h, s, layer, kv_h, pos, valid_ctx, &dims);
         /* Step 11: dump pre-softmax attention scores for head 0 */
         if (h == 0) { DBG_DUMP(layer, "attn_score_h0", att, valid_ctx); }
         tn_softmax(att, valid_ctx);
@@ -291,14 +325,7 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
 
         float *out_h = s->xb2 + h * v_dim;
         t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-        for (int t = 0; t < valid_ctx; t++) {
-            int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
-            int mapped_t = sw_map_position(&s->sw, hist);
-            size_t v_off = KV_CACHE_IDX(layer, kv_h, mapped_t, 0, n_kv_h, max_seq, head_dim);
-            float  a     = att[t];
-            float *v_vec = &s->value_cache[v_off];
-            for (int d = 0; d < v_dim; d++) out_h[d] += a * v_vec[d];
-        }
+        mla_head_values(out_h, att, s, layer, kv_h, pos, valid_ctx, &dims);
         if (t_step) {
             tn_step_timing_add(TN_STEP_12_POST_ATTN,
                                tn_step_timing_now_ns() - t_step);
@@ -328,36 +355,71 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
     }
 }
 
-/* ── Phase 18 (speculative decoding): batched multi-token MLA attention ────
+/* ── MLA attention over rows of several sequences (2026-11-17, ROADMAP 3.1) ──
  *
- * Same write-phase/read-phase restructuring as attention_forward_batch()
- * (attention.c) -- see that function's header comment for the general
- * design and correctness argument (sw_map_position/sw_valid_count purity).
- *
- * Buffer strategy differs from the single-token path's dim/hidden_dim
- * buffer-reuse trick: the batched-matmul kernels (batched_matmul.h) always
- * write a tightly-packed [n_tokens][output_width] block, so this function
- * uses each projection's own output width as the stride when writing into
- * (and later reading back from) sb->hb/sb->hb2 -- NOT sb's declared
- * dim/hidden_dim width -- exactly as long as output_width <= the buffer's
- * declared width (true for kva_rows/kvb_rows/q_rows <= hidden_dim, the
- * same invariant the single-token path's own comments already document).
- * kv_latent (lora-wide) needs its own small packed gather buffer before
- * the KV-expand batched call, since it lives at stride kva_rows within
- * sb->hb2 after the KV-compress call, not stride lora -- the batched
- * kernels take a single fixed stride (=n), so a value embedded at a
- * different stride must be gathered first. Small, freed at the end of
- * this call (lora/kvb_rows/v_dim are all much smaller than the model's
- * hidden_dim-scale matrices, so this allocation is a minor, one-off cost).
- *
- * Q4_K and F32 weights (has_mla_quant / is_float) fall back to n_tokens
- * sequential per-token MLA_MATMUL calls -- correct, documented, without
- * the bandwidth win for those formats (same Phase 18-B scope as the
- * generic dense/GQA path). */
-TernaryError mla_attention_forward_batch(RunState *s, SpecBatchScratch *sb,
-                                          const TransformerWeights *w, const Config *cfg,
-                                          const MoEConfig *mc, int layer, int pos,
-                                          int n_tokens, ThreadPool *tp) {
+ * Row k belongs to states[k] at position pos_arr[k]: one sequence's
+ * consecutive tokens (prefill, speculative verify) and one token from each of
+ * several sequences (continuous batching) are the same computation, as in
+ * attention_forward_rows() (attention.c; see its header comment for why the
+ * write phase can run for every row before any row reads). The projections
+ * run once over all rows; the KV-A norm, RoPE, the cache writes and the
+ * attention read are per row, in that row's own state. Each row gets the
+ * single-token path's bits: the batched Q4_K and F32 kernels equal their
+ * one-row forms per row, and the attention arithmetic is the shared
+ * mla_head_scores()/mla_head_values(). Ternary weights take the batched
+ * ternary kernel, whose sums round differently from the one-row kernel's. */
+
+/* rows x the projection widths, and the read phase's score slices */
+static TN_THREAD_LOCAL TnThreadBuf s_mla_rows_buf;
+static TN_THREAD_LOCAL TnThreadBuf s_mla_att_buf;
+
+/* out[k][n_out] = W in[k] for n_tokens rows, in the format the loader gave
+ * the MLA projections (the batched form of MLA_MATMUL). */
+static void mla_matmul_rows(const TransformerWeights *w, float *out, const float *in,
+                            const tn_i8 *wptr, float scale, int n_in, int n_out, int n_tokens,
+                            ThreadPool *tp) {
+    if (w->has_mla_quant)
+        parallel_matmul_q4k_tokens(out, in, (const uint8_t *)wptr, n_in, n_out, n_tokens, tp);
+    else if (!w->layers_are_ternary)
+        tn_matmul_f32_batch(out, in, (const float *)wptr, n_in, n_out, n_tokens, tp);
+    else
+        tn_ternary_matmul_packed_batch(out, in, (const tn_u8 *)wptr, n_in, n_out, scale,
+                                       n_tokens, tp);
+}
+
+typedef struct {
+    RunState *const *states;
+    const int *pos_arr;
+    const float *q;      /* [n_tokens][n_heads * (nope + rope)] */
+    float *out;          /* [n_tokens][n_heads * v_dim] */
+    const MlaDims *d;
+    int layer, n_heads, kv_mul, n_tokens, att_stride;
+    float *att;          /* [threads][att_stride] */
+} MlaReadArgs;
+
+/* Item i is (head i % n_heads, row i / n_heads); scores go to this thread's
+ * slice of a->att, so any two items can run at once. */
+static void mla_read_items(void *arg, int thread_id, int start, int end) {
+    const MlaReadArgs *a = (const MlaReadArgs *)arg;
+    const MlaDims *d = a->d;
+    float *att = a->att + (size_t)thread_id * (size_t)a->att_stride;
+    for (int i = start; i < end; i++) {
+        const int h = i % a->n_heads, k = i / a->n_heads;
+        const RunState *s = a->states[k];
+        const int pos = a->pos_arr[k], valid_ctx = sw_valid_count(&s->sw, pos);
+        const float *q_h = a->q + ((size_t)k * a->n_heads + h) * (size_t)(d->nope + d->rope);
+        float *out_h = a->out + ((size_t)k * a->n_heads + h) * (size_t)d->v_dim;
+        mla_head_scores(att, q_h, s, a->layer, h / a->kv_mul, pos, valid_ctx, d);
+        tn_softmax(att, valid_ctx);
+        memset(out_h, 0, (size_t)d->v_dim * sizeof(float));
+        mla_head_values(out_h, att, s, a->layer, h / a->kv_mul, pos, valid_ctx, d);
+    }
+}
+
+TernaryError mla_attention_forward_rows(RunState *const *states, const int *pos_arr,
+                                        SpecBatchScratch *sb, const TransformerWeights *w,
+                                        const Config *cfg, const MoEConfig *mc, int layer,
+                                        int n_tokens, ThreadPool *tp) {
     const int dim      = cfg->dim;
     const int n_heads  = cfg->n_heads;
     const int n_kv_h   = cfg->n_kv_heads;
@@ -365,10 +427,21 @@ TernaryError mla_attention_forward_batch(RunState *s, SpecBatchScratch *sb,
     const int rope     = mc->qk_rope_head_dim;
     const int lora     = mc->kv_lora_rank;
     const int v_dim    = mc->v_head_dim;
-    const int max_seq  = s->max_seq_len;
     const int kv_mul   = n_heads / n_kv_h;
     const int head_dim = dim / n_heads;
+    const int q_rows   = n_heads * (nope + rope);
+    const int kva_rows = lora + rope;
+    const int kvb_rows = n_kv_h * (nope + v_dim);
+    const int out_w    = n_heads * v_dim;
 
+    /* Every row's state needs the MLA caches (mla_run_state_alloc) and an F32
+     * generic cache addressed by KV_CACHE_IDX: no block table, no --kv-type. */
+    for (int k = 0; k < n_tokens; k++) {
+        const RunState *s = states[k];
+        if (!s->k_rope_cache || !s->mla_rope_freq || !s->key_cache || !s->value_cache ||
+            s->kv_table || s->kv_type != KV_TYPE_F32)
+            return TN_ERR_UNSUPPORTED;
+    }
     float iscale;
     {
         float mscale_kq = 1.0f;
@@ -378,225 +451,116 @@ TernaryError mla_attention_forward_batch(RunState *s, SpecBatchScratch *sb,
         }
         iscale = mscale_kq * mscale_kq / sqrtf((float)(nope + rope));
     }
-
-    const int q_rows   = n_heads * (nope + rope);
-    const int kva_rows = lora + rope;
-    const int kvb_rows = n_kv_h * (nope + v_dim);
-    const int attn_out_width = n_heads * v_dim;
-
-    const bool is_float = !w->layers_are_ternary;
-    const bool can_batch = !is_float && !w->has_mla_quant;
-
+    const MlaDims dims = { nope, rope, v_dim, n_kv_h, head_dim, iscale };
     float corr[2];
     yarn_corr_dims(rope, cfg->rope_orig_ctx_len, cfg->rope_theta,
                    cfg->rope_yarn_beta_fast, cfg->rope_yarn_beta_slow, corr);
-    float yarn_freq_scale  = cfg->rope_freq_scale;
-    float yarn_ext_factor  = cfg->rope_yarn_ext_factor;
-    float yarn_attn_factor = cfg->rope_yarn_attn_factor;
-    const float *rf = s->mla_rope_freq;
 
-    float *kv_latent_packed = (float *)malloc((size_t)n_tokens * lora * sizeof(float));
-    float *kv_full_packed   = (float *)malloc((size_t)n_tokens * kvb_rows * sizeof(float));
-    float *attn_out_packed  = (float *)malloc((size_t)n_tokens * attn_out_width * sizeof(float));
-    if (!kv_latent_packed || !kv_full_packed || !attn_out_packed) {
-        free(kv_latent_packed); free(kv_full_packed); free(attn_out_packed);
-        return TN_ERR_OOM;
-    }
+    /* Scratch: [rows][kva | lora | kvb | q | out] floats. */
+    const size_t nt = (size_t)n_tokens;
+    const size_t per_row = (size_t)kva_rows + (size_t)lora + (size_t)kvb_rows + (size_t)q_rows +
+                           (size_t)out_w;
+    float *kva = (float *)tn_thread_buf(&s_mla_rows_buf, nt * per_row * sizeof(float));
+    if (!kva) return TN_ERR_OOM;
+    float *latent = kva + nt * (size_t)kva_rows;
+    float *kvb = latent + nt * (size_t)lora;
+    float *q = kvb + nt * (size_t)kvb_rows;
+    float *attn_out = q + nt * (size_t)q_rows;
 
-    /* Whole-batch-call step-timing granularity (Stage 5.5): mirrors
-     * mla_attention_forward()'s own step tagging (4, 6, 7, 8, 9, 10, 11, 12)
-     * at the equivalent call boundaries in this batched version. */
+    /* Step 1: RMSNorm, per row. */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-
-    /* Step 1: rmsnorm, per token */
-    for (int k = 0; k < n_tokens; k++) {
+    for (int k = 0; k < n_tokens; k++)
         tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
                    w->rms_att_weight[layer], dim, cfg->rms_norm_eps);
-    }
-    if (t_step) {
-        tn_step_timing_add(TN_STEP_4_PRE_ATTN_RMSNORM,
-                           tn_step_timing_now_ns() - t_step);
-    }
+    if (t_step) tn_step_timing_add(TN_STEP_4_PRE_ATTN_RMSNORM, tn_step_timing_now_ns() - t_step);
 
-    /* Step 2: KV compress -> sb->hb2, packed at stride kva_rows */
+    /* Step 2: KV compress over all rows, then each row's latent normed and
+     * packed for the KV expand. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    if (can_batch) {
-        tn_ternary_matmul_packed_batch(sb->hb2, sb->xb, (const tn_u8 *)w->mla_wkv_a[layer],
-                                        dim, kva_rows, w->mla_skv_a[layer], n_tokens, tp);
-    } else {
-        for (int k = 0; k < n_tokens; k++) {
-            MLA_MATMUL(sb->hb2 + (size_t)k * kva_rows, sb->xb + (size_t)k * dim,
-                       w->mla_wkv_a[layer], w->mla_skv_a[layer], dim, kva_rows);
-        }
-    }
-    if (t_step) {
-        tn_step_timing_add(TN_STEP_6_KV_A_COMPRESSION,
-                           tn_step_timing_now_ns() - t_step);
-    }
-
-    /* Step 2b: KV-A norm + gather kv_latent into a tightly-packed buffer
-     * (stride lora) for the KV-expand call below. */
+    mla_matmul_rows(w, kva, sb->xb, w->mla_wkv_a[layer], w->mla_skv_a[layer], dim, kva_rows,
+                    n_tokens, tp);
+    if (t_step) tn_step_timing_add(TN_STEP_6_KV_A_COMPRESSION, tn_step_timing_now_ns() - t_step);
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     for (int k = 0; k < n_tokens; k++) {
-        float *kv_latent_k = sb->hb2 + (size_t)k * kva_rows;
-        if (w->rms_attn_sub_norm && w->rms_attn_sub_norm[layer]) {
-            tn_rmsnorm(kv_latent_k, kv_latent_k, w->rms_attn_sub_norm[layer], lora, cfg->rms_norm_eps);
-        }
-        memcpy(kv_latent_packed + (size_t)k * lora, kv_latent_k, (size_t)lora * sizeof(float));
+        float *lat_k = kva + (size_t)k * kva_rows;
+        if (w->rms_attn_sub_norm && w->rms_attn_sub_norm[layer])
+            tn_rmsnorm(lat_k, lat_k, w->rms_attn_sub_norm[layer], lora, cfg->rms_norm_eps);
+        memcpy(latent + (size_t)k * lora, lat_k, (size_t)lora * sizeof(float));
     }
-    if (t_step) {
-        tn_step_timing_add(TN_STEP_7_KV_A_LATENT_NORM,
-                           tn_step_timing_now_ns() - t_step);
-    }
+    if (t_step) tn_step_timing_add(TN_STEP_7_KV_A_LATENT_NORM, tn_step_timing_now_ns() - t_step);
 
-    /* Step 3: KV expand -> kv_full_packed, stride kvb_rows */
+    /* Step 3: KV expand over all rows. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    if (can_batch) {
-        tn_ternary_matmul_packed_batch(kv_full_packed, kv_latent_packed, (const tn_u8 *)w->mla_wkv_b[layer],
-                                        lora, kvb_rows, w->mla_skv_b[layer], n_tokens, tp);
-    } else {
-        for (int k = 0; k < n_tokens; k++) {
-            MLA_MATMUL(kv_full_packed + (size_t)k * kvb_rows, kv_latent_packed + (size_t)k * lora,
-                       w->mla_wkv_b[layer], w->mla_skv_b[layer], lora, kvb_rows);
-        }
-    }
-    if (t_step) {
-        tn_step_timing_add(TN_STEP_8_KV_B_EXPANSION,
-                           tn_step_timing_now_ns() - t_step);
-    }
+    mla_matmul_rows(w, kvb, latent, w->mla_wkv_b[layer], w->mla_skv_b[layer], lora, kvb_rows,
+                    n_tokens, tp);
+    if (t_step) tn_step_timing_add(TN_STEP_8_KV_B_EXPANSION, tn_step_timing_now_ns() - t_step);
 
-    /* Store k_nope/v to caches, per token */
+    /* Step 4: Q projection over all rows. */
+    t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    mla_matmul_rows(w, q, sb->xb, w->mla_wq[layer], w->mla_sq[layer], dim, q_rows, n_tokens, tp);
+    if (t_step) tn_step_timing_add(TN_STEP_5_Q_PROJECTION, tn_step_timing_now_ns() - t_step);
+
+    /* Step 5: RoPE on each row's shared k_rope and per-head q_rope at the
+     * row's own position. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     for (int k = 0; k < n_tokens; k++) {
-        int tok_pos = pos + k;
-        int mapped_pos = sw_map_position(&s->sw, tok_pos);
-        float *kv_full_k = kv_full_packed + (size_t)k * kvb_rows;
+        const float *rf = states[k]->mla_rope_freq;
+        rope_apply_yarn(kva + (size_t)k * kva_rows + lora, rf, rope, pos_arr[k],
+                        cfg->rope_freq_scale, cfg->rope_yarn_ext_factor,
+                        cfg->rope_yarn_attn_factor, corr);
+        for (int h = 0; h < n_heads; h++)
+            rope_apply_yarn(q + (size_t)k * q_rows + (size_t)h * (nope + rope) + nope, rf, rope,
+                            pos_arr[k], cfg->rope_freq_scale, cfg->rope_yarn_ext_factor,
+                            cfg->rope_yarn_attn_factor, corr);
+    }
+    if (t_step) tn_step_timing_add(TN_STEP_9_YARN_ROPE, tn_step_timing_now_ns() - t_step);
+
+    /* Step 6: k_nope, v and k_rope into each row's own cache. */
+    t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    for (int k = 0; k < n_tokens; k++) {
+        RunState *s = states[k];
+        const int mapped_pos = sw_map_position(&s->sw, pos_arr[k]);
+        const float *kv_k = kvb + (size_t)k * kvb_rows;
         for (int kv_h = 0; kv_h < n_kv_h; kv_h++) {
-            float *k_nope_src = kv_full_k + kv_h * (nope + v_dim);
-            float *v_src      = k_nope_src + nope;
-            size_t off = KV_CACHE_IDX(layer, kv_h, mapped_pos, 0, n_kv_h, max_seq, head_dim);
-            memcpy(&s->key_cache[off],   k_nope_src, (size_t)nope  * sizeof(float));
-            memcpy(&s->value_cache[off], v_src,       (size_t)v_dim * sizeof(float));
+            const float *k_nope_src = kv_k + (size_t)kv_h * (nope + v_dim);
+            size_t off = KV_CACHE_IDX(layer, kv_h, mapped_pos, 0, n_kv_h, s->max_seq_len, head_dim);
+            memcpy(&s->key_cache[off],   k_nope_src,        (size_t)nope  * sizeof(float));
+            memcpy(&s->value_cache[off], k_nope_src + nope, (size_t)v_dim * sizeof(float));
         }
+        memcpy(&s->k_rope_cache[layer][(size_t)mapped_pos * rope],
+               kva + (size_t)k * kva_rows + lora, (size_t)rope * sizeof(float));
+        sw_advance(&s->sw);   /* kept for parity; see attention_forward_rows()'s comment */
     }
-    if (t_step) {
-        tn_step_timing_add(TN_STEP_10_KV_CACHE_WRITE,
-                           tn_step_timing_now_ns() - t_step);
-    }
+    if (t_step) tn_step_timing_add(TN_STEP_10_KV_CACHE_WRITE, tn_step_timing_now_ns() - t_step);
 
-    /* Step 4: Q projection -> sb->hb, packed at stride q_rows (sb->hb was
-     * never used for kv_full in this batched version -- kv_full lives in
-     * its own kv_full_packed buffer above -- so there is no "overwrite
-     * after caching" ordering constraint to worry about here). */
+    /* Step 7: the read phase, (head, row) items over the pool once the rows
+     * hold --attn-parallel-min-ctx positions of context in all. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    if (can_batch) {
-        tn_ternary_matmul_packed_batch(sb->hb, sb->xb, (const tn_u8 *)w->mla_wq[layer],
-                                        dim, q_rows, w->mla_sq[layer], n_tokens, tp);
-    } else {
+    {
+        int work = 0, max_valid = 1;
         for (int k = 0; k < n_tokens; k++) {
-            MLA_MATMUL(sb->hb + (size_t)k * q_rows, sb->xb + (size_t)k * dim,
-                       w->mla_wq[layer], w->mla_sq[layer], dim, q_rows);
+            int v = sw_valid_count(&states[k]->sw, pos_arr[k]);
+            work += v;
+            if (v > max_valid) max_valid = v;
         }
+        const int min_ctx = attn_parallel_min_ctx_get();
+        const int pooled = tp && min_ctx > 0 && work >= min_ctx;
+        const int threads = pooled ? tp->num_threads : 1;
+        MlaReadArgs ra = { states, pos_arr, q, attn_out, &dims, layer, n_heads, kv_mul, n_tokens,
+                           (max_valid + 15) & ~15, NULL };
+        ra.att = (float *)tn_thread_buf(&s_mla_att_buf, (size_t)threads * (size_t)ra.att_stride *
+                                                        sizeof(float));
+        if (!ra.att) return TN_ERR_OOM;
+        const int items = n_heads * n_tokens;
+        if (pooled && items > 1) threadpool_dispatch_chunked(tp, mla_read_items, &ra, items, 1);
+        else                     mla_read_items(&ra, 0, 0, items);
     }
-    if (t_step) {
-        tn_step_timing_add(TN_STEP_5_Q_PROJECTION,
-                           tn_step_timing_now_ns() - t_step);
-    }
+    if (t_step) tn_step_timing_add(TN_STEP_11_ATTN_SCORE, tn_step_timing_now_ns() - t_step);
 
-    /* Step 5: RoPE, per token */
+    /* Step 8: output projection over all rows, then the residual. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    for (int k = 0; k < n_tokens; k++) {
-        int tok_pos = pos + k;
-        float *k_rope_cur_k = sb->hb2 + (size_t)k * kva_rows + lora;
-        float *q_full_k = sb->hb + (size_t)k * q_rows;
-
-        rope_apply_yarn(k_rope_cur_k, rf, rope, tok_pos, yarn_freq_scale, yarn_ext_factor,
-                        yarn_attn_factor, corr);
-        for (int h = 0; h < n_heads; h++) {
-            rope_apply_yarn(q_full_k + h * (nope + rope) + nope, rf, rope, tok_pos,
-                            yarn_freq_scale, yarn_ext_factor, yarn_attn_factor, corr);
-        }
-    }
-    if (t_step) {
-        tn_step_timing_add(TN_STEP_9_YARN_ROPE,
-                           tn_step_timing_now_ns() - t_step);
-    }
-
-    /* Step 6: store k_rope_cur to cache, per token */
-    t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    for (int k = 0; k < n_tokens; k++) {
-        int tok_pos = pos + k;
-        float *k_rope_cur_k = sb->hb2 + (size_t)k * kva_rows + lora;
-        int mapped_pos = sw_map_position(&s->sw, tok_pos);
-        memcpy(&s->k_rope_cache[layer][mapped_pos * rope], k_rope_cur_k, (size_t)rope * sizeof(float));
-        sw_advance(&s->sw); /* kept for parity; see attention_forward_batch()'s comment */
-    }
-    if (t_step) {
-        tn_step_timing_add(TN_STEP_10_KV_CACHE_WRITE,
-                           tn_step_timing_now_ns() - t_step);
-    }
-
-    /* Read phase: attention, per token (not batched across k) */
-    t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    for (int k = 0; k < n_tokens; k++) {
-        int tok_pos = pos + k;
-        float *q_full_k = sb->hb + (size_t)k * q_rows;
-        float *out_k = attn_out_packed + (size_t)k * attn_out_width;
-        memset(out_k, 0, (size_t)attn_out_width * sizeof(float));
-
-        int valid_ctx = sw_valid_count(&s->sw, tok_pos);
-
-        for (int h = 0; h < n_heads; h++) {
-            float *q_nope_h = q_full_k + h * (nope + rope);
-            float *q_rope_h = q_nope_h + nope;
-            int    kv_h     = h / kv_mul;
-            float *att      = s->att + h * max_seq;
-
-            for (int t = 0; t < valid_ctx; t++) {
-                int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
-                int mapped_t = sw_map_position(&s->sw, hist);
-                size_t k_off = KV_CACHE_IDX(layer, kv_h, mapped_t, 0, n_kv_h, max_seq, head_dim);
-                float score = tn_vec_dot(q_nope_h, &s->key_cache[k_off], nope);
-                score += tn_vec_dot(q_rope_h, &s->k_rope_cache[layer][mapped_t * rope], rope);
-                att[t] = score * iscale;
-            }
-            tn_softmax(att, valid_ctx);
-
-            float *out_h = out_k + h * v_dim;
-            for (int t = 0; t < valid_ctx; t++) {
-                int hist     = (tok_pos >= valid_ctx) ? (tok_pos - valid_ctx + 1 + t) : t;
-                int mapped_t = sw_map_position(&s->sw, hist);
-                size_t v_off = KV_CACHE_IDX(layer, kv_h, mapped_t, 0, n_kv_h, max_seq, head_dim);
-                float  a     = att[t];
-                float *v_vec = &s->value_cache[v_off];
-                for (int d = 0; d < v_dim; d++) out_h[d] += a * v_vec[d];
-            }
-        }
-    }
-    if (t_step) {
-        tn_step_timing_add(TN_STEP_11_ATTN_SCORE,
-                           tn_step_timing_now_ns() - t_step);
-    }
-
-    /* Step 8: wo projection -> sb->xb2, packed at stride dim; residual */
-    t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    if (can_batch) {
-        tn_ternary_matmul_packed_batch(sb->xb2, attn_out_packed, (const tn_u8 *)w->wo[layer],
-                                        attn_out_width, dim, w->so[layer], n_tokens, tp);
-    } else {
-        for (int k = 0; k < n_tokens; k++) {
-            MLA_MATMUL(sb->xb2 + (size_t)k * dim, attn_out_packed + (size_t)k * attn_out_width,
-                       w->wo[layer], w->so[layer], attn_out_width, dim);
-        }
-    }
+    mla_matmul_rows(w, sb->xb2, attn_out, w->wo[layer], w->so[layer], out_w, dim, n_tokens, tp);
     tn_vec_add(sb->x, sb->x, sb->xb2, n_tokens * dim);
-    if (t_step) {
-        tn_step_timing_add(TN_STEP_12_POST_ATTN,
-                           tn_step_timing_now_ns() - t_step);
-    }
-
-    free(kv_latent_packed);
-    free(kv_full_packed);
-    free(attn_out_packed);
+    if (t_step) tn_step_timing_add(TN_STEP_12_POST_ATTN, tn_step_timing_now_ns() - t_step);
     return TN_OK;
 }

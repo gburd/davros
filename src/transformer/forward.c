@@ -341,7 +341,7 @@ static void forward_rows_logits(SpecBatchScratch *sb, const TransformerWeights *
  *
  * Step-timing coverage (Stage 5.5, 2026-09-24): TN_STEP_TIMING=1 brackets
  * are threaded through this path and every batched sub-function it calls
- * (attention_forward_batch()/mla_attention_forward_batch()/
+ * (attention_forward_batch()/mla_attention_forward_rows()/
  * qwen3moe_attention_forward_rows(), ffn_forward_batch()) at
  * whole-batch-call granularity -- one measurement per architectural step
  * spanning all n_tokens in the call, not per-token (per-token timing here
@@ -403,7 +403,7 @@ TernaryError transformer_forward_batch(const int *tokens, int pos, int n_tokens,
  * states[k]'s own KV. */
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc) {
   if (!w || dist_plan_active() || w->q35_is_q2_0_model || w->nemo) return 0;
-  if (mc && (moe_is_recurrent(mc) || mc->has_mla || mc->has_linear_attn || mc->is_ssm))
+  if (mc && (moe_is_recurrent(mc) || mc->has_linear_attn || mc->is_ssm))
     return 0;
   return 1;
 }

@@ -530,14 +530,89 @@ static void test_mla_batch_matches_sequential(void) {
         }
     }
     TEST_ASSERT(all_match, "MLA batched forward matches N sequential forward calls");
-    TEST_ASSERT(!transformer_forward_multi_supported(&w, &mc),
-                "MLA stays out of the multi-sequence forward");
+    TEST_ASSERT(transformer_forward_multi_supported(&w, &mc), "MLA runs batched");
 
     spec_batch_scratch_free(&sb);
     mla_run_state_free(&s_ref, cfg.n_layers);
     run_state_free(&s_ref);
     mla_run_state_free(&s_batch, cfg.n_layers);
     run_state_free(&s_batch);
+    free_mla_ternary_model(&w, &mc);
+}
+
+/* MLA rows from several sequences in one step (2026-11-17, ROADMAP 3.1):
+ * A and B decode one row each on their own histories while C prefills two
+ * tokens in the same step. Against each sequence's own sequential forward
+ * the fixture's ternary projections round differently (batched kernel), so
+ * that comparison takes TOL; against the same rows one per call it is bits,
+ * unpooled and on a 2-thread pool with the read phase pooled. A row that
+ * reads states[0]'s cache, C's second row missing its first, or a head
+ * scored into another thread's slice changes the logits. */
+static void test_mla_multi_matches_sequential(void) {
+    tn_simd_init();
+    Config cfg;
+    TransformerWeights w;
+    MoEConfig mc;
+    build_mla_ternary_model(&cfg, &w, &mc);
+    enum { NS = 3 };
+    RunState ref[NS], mul[NS], one[NS];
+    RunState *all[3] = { ref, mul, one };
+    for (int a = 0; a < 3; a++)
+        for (int i = 0; i < NS; i++) {
+            TEST_ASSERT(run_state_alloc_model(&all[a][i], &cfg, &mc, cfg.seq_len) == TN_OK,
+                        "MLA state (run_state_alloc_model)");
+            sw_init(&all[a][i].sw, cfg.seq_len, 0);
+        }
+    const int ha[3] = {1, 4, 2};
+    for (int a = 0; a < 3; a++) {
+        for (int p = 0; p < 3; p++) transformer_forward(ha[p], p, &cfg, &w, &all[a][0], &mc, NULL);
+        transformer_forward(3, 0, &cfg, &w, &all[a][1], &mc, NULL);
+    }
+    float want[4][M_VOCAB];
+    memcpy(want[0], transformer_forward(5, 3, &cfg, &w, &ref[0], &mc, NULL), sizeof(want[0]));
+    memcpy(want[1], transformer_forward(0, 1, &cfg, &w, &ref[1], &mc, NULL), sizeof(want[1]));
+    memcpy(want[2], transformer_forward(2, 0, &cfg, &w, &ref[2], &mc, NULL), sizeof(want[2]));
+    memcpy(want[3], transformer_forward(6, 1, &cfg, &w, &ref[2], &mc, NULL), sizeof(want[3]));
+
+    int tokens[4] = {5, 0, 2, 6}, pos[4] = {3, 1, 0, 1};
+    RunState *st[4] = {&mul[0], &mul[1], &mul[2], &mul[2]};
+    RunState *st1[4] = {&one[0], &one[1], &one[2], &one[2]};
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, 4) == TN_OK, "scratch for 4 rows");
+    float got[4][M_VOCAB], got1[4][M_VOCAB];
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, st, 4, &cfg, &w, &sb, &mc, NULL,
+                                          (float *)got) == TN_OK, "MLA multi-sequence step");
+    int ok = 1;
+    for (int k = 0; k < 4; k++)
+        for (int i = 0; i < M_VOCAB; i++)
+            if (fabsf(want[k][i] - got[k][i]) > TOL) ok = 0;
+    TEST_ASSERT(ok, "each MLA row equals its own sequence's sequential forward");
+    ThreadPool *tp2 = threadpool_create(2);
+    const int min_ctx0 = attn_parallel_min_ctx_get();
+    for (int pass = 0; pass < 2; pass++) {
+        ThreadPool *tp = pass ? tp2 : NULL;
+        if (pass) attn_parallel_min_ctx_set(1);
+        float g4[4][M_VOCAB];
+        int one_ok = transformer_forward_multi(tokens, pos, st, 4, &cfg, &w, &sb, &mc, tp,
+                                               (float *)g4) == TN_OK;
+        for (int k = 0; k < 4; k++)
+            one_ok &= transformer_forward_multi(&tokens[k], &pos[k], &st1[k], 1, &cfg, &w, &sb,
+                                                &mc, tp, got1[k]) == TN_OK;
+        TEST_ASSERT(one_ok && memcmp(g4, got1, sizeof(g4)) == 0 && memcmp(g4, got, sizeof(g4)) == 0,
+                    pass ? "a 4-row MLA step == the rows one per step (bits; 2-thread pool)"
+                         : "a 4-row MLA step == the rows one per step (bits)");
+    }
+    attn_parallel_min_ctx_set(min_ctx0);
+    threadpool_destroy(tp2);
+    float w2[M_VOCAB], g2[M_VOCAB];
+    memcpy(w2, transformer_forward(1, 4, &cfg, &w, &ref[0], &mc, NULL), sizeof(w2));
+    memcpy(g2, transformer_forward(1, 4, &cfg, &w, &mul[0], &mc, NULL), sizeof(g2));
+    int ok2 = 1;
+    for (int i = 0; i < M_VOCAB; i++) if (fabsf(w2[i] - g2[i]) > TOL) ok2 = 0;
+    TEST_ASSERT(ok2, "MLA KV a multi step wrote is what a later single-row step reads");
+    spec_batch_scratch_free(&sb);
+    for (int a = 0; a < 3; a++)
+        for (int i = 0; i < NS; i++) run_state_free_model(&all[a][i], &cfg, &mc);
     free_mla_ternary_model(&w, &mc);
 }
 
@@ -835,6 +910,7 @@ int main(void) {
     RUN_TEST(test_paged_matches_contiguous);
     RUN_TEST(test_paged_matches_contiguous_i8);
     RUN_TEST(test_mla_batch_matches_sequential);
+    RUN_TEST(test_mla_multi_matches_sequential);
     RUN_TEST(test_qwen3moe_batch_matches_sequential);
     RUN_TEST(test_qwen3moe_multi_matches_sequential);
     RUN_TEST(test_linear_attn_returns_unsupported);

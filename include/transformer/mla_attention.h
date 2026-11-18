@@ -36,15 +36,17 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
                             int layer, int pos, ThreadPool *tp);
 
 /**
- * Phase 18 (speculative decoding): batched multi-token MLA attention.
- * See attention_forward_batch() (attention.h) for the general contract.
- * MLA's KV compression is per-position-independent (no cross-position
- * coupling beyond the ordinary causal attention read), so it batches the
- * same write-phase/read-phase way as the generic dense/GQA path.
+ * MLA attention for n_tokens rows (2026-11-17): row k is sb->x row k of
+ * states[k] at position pos_arr[k], as attention_forward_multi() (attention.h).
+ * MLA's KV compression is per position, so the projections run once over
+ * all rows and the cache writes and reads are per row in its own state.
+ * Every state needs mla_run_state_alloc()'s caches and a contiguous F32
+ * generic cache (TN_ERR_UNSUPPORTED otherwise, before anything is written).
+ * Q4_K and F32 projections give each row the single-token path's bits.
  */
-TernaryError mla_attention_forward_batch(RunState *s, SpecBatchScratch *sb,
-                                          const TransformerWeights *w, const Config *cfg,
-                                          const MoEConfig *mc, int layer, int pos,
-                                          int n_tokens, ThreadPool *tp);
+TernaryError mla_attention_forward_rows(RunState *const *states, const int *pos_arr,
+                                        SpecBatchScratch *sb, const TransformerWeights *w,
+                                        const Config *cfg, const MoEConfig *mc, int layer,
+                                        int n_tokens, ThreadPool *tp);
 
 #endif /* TN_MLA_ATTENTION_H */

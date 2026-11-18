@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — MLA (DeepSeek-V2) through the multi-sequence row path (ROADMAP 3.1)
+- `mla_attention_forward_rows()` replaces `mla_attention_forward_batch()` (one state, n
+  consecutive positions) with the rows form the dense and Qwen3 paths have: row k is
+  `states[k]` at `pos_arr[k]`. The four projections run once over the rows
+  (`parallel_matmul_q4k_tokens` for the GGUF Q4_K heap copies, `tn_matmul_f32_batch` for F32,
+  the batched ternary kernel for .bin); the KV-A norm, RoPE, the k_nope/v/k_rope writes and the
+  attention read are per row in its own state. The single-token path and the rows path share
+  `mla_head_scores()`/`mla_head_values()`, so with Q4_K/F32 projections a row has the
+  single-token bits. The read phase runs (head, row) items over the pool with per-thread score
+  slices (`s_mla_att_buf`), like the Qwen3 path.
+- `transformer_forward_multi_supported()` allows MLA; `attention_forward_batch()` (speculative
+  verify) goes through the rows path for MLA too. `run_state_alloc_model()` adds the MLA caches
+  (`mla_run_state_alloc`), so batch_core slots get them. MLA slots stay contiguous (`bc->paged`
+  is off for MLA, as for Qwen3): the k_rope cache is per state and the generic cache is read by
+  `KV_CACHE_IDX`, not through a block table. cpu_backend parts refuse MLA (no MoEConfig there).
+- The rows path refuses (TN_ERR_UNSUPPORTED, before writing anything) a state without the MLA
+  caches, with a block table or with a quantized generic cache.
+- DeepSeek-V2-Lite-Chat Q4_K_S on floki (8 threads): CLI greedy text identical to master (the
+  prompt now prefills in 128-row chunks); e2e_parallel N=4 7/9, the two paged-pool checks fail
+  as they do for Qwen3 (per-slot caches).
+
 ### 2026-11-17 — Qwen3 attention: one KV read per GQA group (ROADMAP 3.1)
 - `qwen3moe_attention.c`: the read phase (`q3_read_phase`, both the one-row and the rows path)
   runs (unit, row) items, a unit being one query head or the whole group of `kv_mul` heads that

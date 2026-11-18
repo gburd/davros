@@ -1318,8 +1318,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->slots = (Slot *)calloc((size_t)n, sizeof(Slot));
     bc->logits = (float *)malloc((size_t)n * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
-    bc->paged = opt->kv_block_size >= 0 && !opt->n_parts && !(mc && mc->has_qk_norm) &&
-                !kv_strategy_offload_dir();
+    bc->paged = opt->kv_block_size >= 0 && !opt->n_parts &&
+                !(mc && (mc->has_qk_norm || mc->has_mla)) && !kv_strategy_offload_dir();
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;
     /* Snapshots copy contiguous KV rows; the block cache replaces them,
      * holding at most the snapshot store's budget in blocks no request
