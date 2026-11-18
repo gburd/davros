@@ -4,6 +4,41 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — Keep the GPU fed: the step gap measured, sessions sampled in parallel (ROADMAP 5.2, 3.6)
+- `DAVROS_STEP_TRACE=1` (batch_core.c, one group only): per step, the host time of collect,
+  consume (and per sampled row), boundary, plan and begin, printed every 512 steps.
+- Where the gap went (floki RTX 3070 Ti, SmolLM2-1.7B Q8_0, 512-token prompts, 128 out,
+  `--parallel 16`, the server's default temperature 0.7 / top-p 0.9): consume, i.e. each session's
+  top-p sampling one after another on the gpu0 thread (330-360 us per row unloaded, 49k logits;
+  greedy 62 us), was 4.3 ms of a 6.1 ms GPU-clock gap at c16; begin (inputs 6-23 us, replay
+  20-80 us, vkQueueSubmit) 0.1-0.3 ms; boundary and plan under 50 us; engine hops ~20 us.
+  vkQueueSubmit read 0.5-2.5 ms at host load 20-60 (65 us unloaded on 2026-11-15): it is the
+  driver's thread being descheduled, not davros's calls (one submit, one fence, no semaphores).
+- `consume` runs one SIMD-pool task per session when the core is the pool's only user
+  (`bc->pool_free`: one group whose parts are on one device thread, or the CPU path). A task
+  keeps its session's rows in order, so the RNG stream and the text are the serial loop's
+  (`test_batch_core_preempt`: seeded temperature 0.8 eight-at-once == alone; a planted
+  logits offset fails it). Pipeline and data mode keep the serial loop (a CPU part may be
+  on the pool from the other device thread).
+- floki RTX, ctx 1024, 2 interleaved rounds against master ff452aa and llama.cpp Vulkan
+  7d7f028 (load 1.3-3.1 except where noted; the laptop's SM clock moved 210-1635 MHz between
+  runs, so tok/s spreads 30% for one binary; the gap and busy share are GPU-clock figures):
+  SmolLM2-1.7B c16 gap 10.2/7.4 -> 3.1/3.7 ms, GPU busy 81-82% -> 91-94%, tok/s 252/324 ->
+  272/324 (llama.cpp 224/209); Qwen2.5-1.5B c16 216/298 -> 343/360 tok/s (llama.cpp 352/330),
+  TPOT 65.2/49.3 -> 42.3/40.0 ms, TTFT p99 5597/4091 -> 4196/3673 ms. c1 unchanged (one session).
+- Not done, by measurement: pre-planning rows that do not depend on the sampled token (plan +
+  boundary + block allocation < 50 us of the gap); splitting a step into two groups so one
+  samples while the other runs (two 8-row steps cost ~26 ms against 18.5 ms for 16 rows on the
+  RTX, more than the remaining 1-3 ms gap); double-buffered inputs (only useful with a step
+  submitted before the previous fence). Device-side greedy sampling could save ~0.3-0.5 ms per
+  step (2-3%) but needs embedding lookup and the EOS masks on the GPU.
+- TTFT under load (3.6): the c16/c32 p99 is the first burst's prefill (c x 512 tokens at the
+  prefill rate). RTX c16, `--max-batched-tokens` 128/256/512: TTFT p99 3511-4489 / 2707 /
+  2525-2542 ms, TPOT p50 37.7-40.8 / 34.6 / 33.6-34.1 ms (the GPU's step cost is concave, so
+  bigger steps lower both). arnold CPU, SmolLM2-135M, c32: 32 rows 42965/50285 ms TTFT p50/p99,
+  TPOT 78; 128: 12100/44988, 319; the burst's prompt work alone is ~41 s there, so the CPU p99 is
+  at its floor. A rule that grows the step with the ratio of prompts to decoders (prototype,
+  not committed) lost to a plain 256 on the GPU and starved prompts on the CPU.
 ### 2026-11-17 — nemotron_h_moe: Nemotron-H hybrid on the CPU (models report B17, B23)
 - Kernels: `math/matmul_nvfp4.{h,c}` (GGML type 40, 64 weights / 36 B, four UE4M3 sub-block
   scales, E2M1 codes, per-tensor F32 `.scale`; dot against Q8_0 activation blocks, AVX2 and
