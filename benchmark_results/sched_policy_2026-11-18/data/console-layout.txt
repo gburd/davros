@@ -1,0 +1,14 @@
+benchlock: floki load average: 2.35, 3.46, 4.82
+layout r1 on | load 2.35 3.45 4.82
+layout r1 onmoved | load 2.20 3.28 4.71
+layout r1 off | load 1.88 3.07 4.58
+layout r2 onmoved | load 1.95 2.96 4.48
+layout r2 off | load 1.95 2.84 4.39
+layout r2 on | load 1.67 2.67 4.27
+layout r3 off | load 2.08 2.65 4.19
+layout r3 on | load 1.84 2.53 4.09
+layout r3 onmoved | load 2.04 2.50 4.03
+layout r4 on | load 1.93 2.41 3.94
+layout r4 onmoved | load 3.60 2.76 3.99
+layout r4 off | load 4.38 3.07 4.04
+benchlock: done, floki load average: 4.78, 3.37, 4.10

@@ -1,0 +1,20 @@
+PASS clang release
+PASS clang test
+  1 warnings:
+[gguf_loader] warning: 1 tensor(s) in this 'llama' file are not used by davros: blk.0.something_new.weight
+  test binaries: 119
+PASS clang debug
+PASS gcc release (final)
+PASS golden Paris
+  golden_regression: === 26 passed, 0 failed ===
+  e2e_parallel: === 10 passed, 0 failed ===
+  e2e_api_concurrency: === 6 passed, 0 failed ===
+  e2e_completions: === 8 passed, 0 failed ===
+  e2e_engine_restart: === 9 passed, 0 failed ===
+  e2e_server_io: === 23 passed, 0 failed ===
+  e2e_json_mode: === 17 passed, 0 failed ===
+  e2e_remote_layers: === 18 passed, 0 failed ===
+  e2e_sampling_api: === 41 passed, 0 failed ===
+  e2e_crash_dump: === 4 passed, 0 failed ===
+  e2e_gpu_split:   (skipped: No Vulkan: davros-vulkan.so not found next to the binary or in $DAVROS_BACKEND_PATH (absolute directories))
+  check-dst: make: *** [Makefile:562: build-dst/sched/xtc/libxtc.a] Error 1

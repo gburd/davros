@@ -1,0 +1,20 @@
+benchlock: floki load average: 3.15, 3.04, 4.33
+cpu r1 off | load 3.15 3.04 4.33 busy0-11=12% busy12-19=15%
+| davros | 1 | 8/8 | 11.9 | 0.19 | 2775 / 3112 | 40.4 / 44.1 | 40.1 / 51.6 | 2530 | cpu 5.7 cores, cpu0 100%, idle-w/work 0.0%, barrier 8% |
+| davros | 16 | 16/16 | 13.8 | 0.22 | 33187 / 59338 | 621.9 / 1023.9 | 306.5 / 2236.0 | 4336 | cpu 5.5 cores, cpu0 100%, idle-w/work 0.0%, barrier 13% |
+cpu r1 on | load 3.97 4.77 4.85 busy0-11=9% busy12-19=14%
+| davros | 1 | 8/8 | 9.5 | 0.15 | 3843 / 5404 | 43.2 / 57.3 | 42.5 / 59.6 | 2530 | cpu 5.7 cores, cpu0 100%, idle-w/work 0.0%, barrier 12% |
+| davros | 16 | 16/16 | 12.7 | 0.20 | 41522 / 72349 | 606.1 / 1158.7 | 166.5 / 2694.7 | 4330 | cpu 5.4 cores, cpu0 100%, idle-w/work 0.0%, barrier 15% |
+cpu r2 on | load 3.82 5.52 5.23 busy0-11=8% busy12-19=11%
+| davros | 1 | 8/8 | 12.7 | 0.20 | 2757 / 3072 | 36.9 / 39.8 | 36.8 / 46.3 | 2530 | cpu 5.7 cores, cpu0 100%, idle-w/work 0.0%, barrier 10% |
+| davros | 16 | 16/16 | 12.1 | 0.19 | 35720 / 71018 | 749.7 / 1189.5 | 273.3 / 2730.3 | 4330 | cpu 5.5 cores, cpu0 100%, idle-w/work 0.0%, barrier 13% |
+cpu r2 off | load 3.90 5.58 5.40 busy0-11=7% busy12-19=12%
+| davros | 1 | 8/8 | 11.9 | 0.19 | 2623 / 4219 | 37.2 / 55.2 | 37.3 / 64.9 | 2530 | cpu 5.7 cores, cpu0 100%, idle-w/work 0.0%, barrier 9% |
+| davros | 16 | 16/16 | 13.0 | 0.20 | 26426 / 63948 | 802.5 / 1070.4 | 285.4 / 2898.7 | 4330 | cpu 5.4 cores, cpu0 100%, idle-w/work 0.0%, barrier 16% |
+cpu r3 off | load 3.91 6.07 5.73 busy0-11=7% busy12-19=10%
+| davros | 1 | 8/8 | 13.0 | 0.20 | 2503 / 3226 | 37.6 / 42.2 | 36.6 / 49.0 | 2530 | cpu 5.7 cores, cpu0 100%, idle-w/work 0.0%, barrier 8% |
+| davros | 16 | 16/16 | 12.2 | 0.19 | 25973 / 65935 | 876.4 / 1138.7 | 331.7 / 3395.8 | 4330 | cpu 5.4 cores, cpu0 100%, idle-w/work 0.0%, barrier 15% |
+cpu r3 on | load 3.70 5.73 5.73 busy0-11=6% busy12-19=9%
+| davros | 1 | 8/8 | 13.0 | 0.20 | 2611 / 2795 | 38.0 / 38.7 | 36.7 / 45.5 | 2530 | cpu 5.7 cores, cpu0 100%, idle-w/work 0.0%, barrier 10% |
+| davros | 16 | 16/16 | 13.1 | 0.20 | 30783 / 64314 | 722.9 / 1080.6 | 267.0 / 2845.9 | 4330 | cpu 5.5 cores, cpu0 100%, idle-w/work 0.0%, barrier 13% |
+benchlock: done, floki load average: 7.34, 6.66, 6.09

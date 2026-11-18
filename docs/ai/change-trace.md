@@ -14,6 +14,15 @@
   +2.5%; other micro cells flat); moving `struct xtc_sched_state` from the head of
   `struct xtc_loop` to the tail does not remove it. GPU server c16 366.6 vs 366.7 tok/s over 6
   rounds, same TTFT/TPOT/idle-with-work; the CPU server legs are inside the shared host's noise.
+- Decision: the batch core stays davros's. `xtc_batch_recharge`/`xtc_batch_preempt` work
+  only from the group's own loop (libxtc `batch.c` `batch_owner()`), while the core grows KV
+  and preempts in `plan_blocks()` on the device thread; moving `plan()` into the group's
+  `submit` would rewrite the engine's dispatch. Shared prefix blocks against additive charges
+  and the two-device chained step are livable. Written up as libxtc report 20
+  (`/tmp/libxtc-reports/20-batch-fit-for-a-paged-kv-scheduler.md`, with the measurement as the
+  answer to libxtc's 18.4); the make option stays to reproduce the numbers.
+- Checked: arnold clang and floki gcc matrices with the option on (release, 119 test binaries,
+  debug, Paris, golden 26/26, every e2e script, check-dst 100 seeds).
 - Checked: arnold clang matrix with the option on (release, 119 test binaries, debug, Paris,
   golden 26/26, every e2e script); `make check-dst CC=clang CXX=clang++ XTC_SCHED_POLICY=1
   DST_SEEDS=100` 100 seeds.

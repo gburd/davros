@@ -1,0 +1,2 @@
+tasks_run 20 -> 3110: 3090 steps, 2048 output tokens, 1 steps per token
+conc=16 reqs=32 plen~100w out_tok=2048 wall=3.6s out_tok/s=568.0

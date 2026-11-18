@@ -1,0 +1,14 @@
+benchlock: floki load average: 4.87, 4.40, 6.59
+micro r1 off | load 3.80 4.18 6.43 busy0-11=7% busy12-19=11%
+micro r1 on | load 3.11 3.95 6.26 busy0-11=6% busy12-19=8%
+micro r2 on | load 2.82 3.76 6.10 busy0-11=11% busy12-19=11%
+micro r2 off | load 2.28 3.47 5.88 busy0-11=6% busy12-19=9%
+micro r3 off | load 2.65 3.40 5.75 busy0-11=5% busy12-19=9%
+micro r3 on | load 2.36 3.22 5.57 busy0-11=11% busy12-19=11%
+micro r4 on | load 2.64 3.16 5.44 busy0-11=5% busy12-19=8%
+micro r4 off | load 2.18 2.96 5.26 busy0-11=6% busy12-19=10%
+micro r5 off | load 1.93 2.81 5.11 busy0-11=5% busy12-19=7%
+micro r5 on | load 2.61 2.84 5.02 busy0-11=29% busy12-19=25%
+micro r6 on | load 3.85 4.18 5.03 busy0-11=8% busy12-19=10%
+micro r6 off | load 3.84 4.08 4.93 busy0-11=6% busy12-19=11%
+benchlock: done, floki load average: 2.97, 3.83, 4.81

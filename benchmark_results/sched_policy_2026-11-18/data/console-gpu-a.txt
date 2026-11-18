@@ -1,0 +1,14 @@
+benchlock: floki load average: 9.20, 9.22, 7.51
+gpu r1 off | load 3.91 7.42 7.03 busy0-11=6% busy12-19=9% | gpu 64, 0 %, 225 MHz
+| davros | 16 | 64/64 | 386.4 | 3.02 | 396 / 3459 | 37.7 / 38.5 | 19.7 / 61.8 | 2456 | gpu 92%, cpu 0.5 cores, gpu-busy 92%, cpu0 0%, gpu0 thread 7%, idle-w/work 0.0%, gap 2.77 ms |
+gpu r1 on | load 3.12 6.88 6.86 busy0-11=6% busy12-19=9% | gpu 68, 0 %, 1635 MHz
+| davros | 16 | 64/64 | 383.4 | 3.00 | 402 / 3475 | 38.1 / 38.6 | 19.5 / 61.3 | 2456 | gpu 93%, cpu 0.4 cores, gpu-busy 92%, cpu0 0%, gpu0 thread 7%, idle-w/work 0.0%, gap 2.68 ms |
+gpu r2 on | load 2.40 6.29 6.66 busy0-11=5% busy12-19=8% | gpu 68, 0 %, 210 MHz
+| davros | 16 | 64/64 | 296.1 | 2.31 | 479 / 5158 | 46.4 / 64.3 | 45.9 / 134.5 | 2456 | gpu 95%, cpu 0.3 cores, gpu-busy 92%, cpu0 0%, gpu0 thread 6%, idle-w/work 0.0%, gap 3.52 ms |
+gpu r2 off | load 2.18 5.59 6.40 busy0-11=5% busy12-19=12% | gpu 69, 0 %, 210 MHz
+| davros | 16 | 64/64 | 301.8 | 2.36 | 513 / 4129 | 41.2 / 73.7 | 43.6 / 237.8 | 2456 | gpu 93%, cpu 0.3 cores, gpu-busy 93%, cpu0 0%, gpu0 thread 6%, idle-w/work 0.0%, gap 3.25 ms |
+gpu r3 off | load 2.05 4.66 5.99 busy0-11=7% busy12-19=8% | gpu 68, 0 %, 420 MHz
+| davros | 16 | 64/64 | 377.2 | 2.95 | 406 / 3526 | 38.5 / 39.7 | 20.1 / 61.9 | 2456 | gpu 93%, cpu 0.5 cores, gpu-busy 91%, cpu0 0%, gpu0 thread 7%, idle-w/work 0.0%, gap 2.97 ms |
+gpu r3 on | load 2.22 4.37 5.83 busy0-11=18% busy12-19=18% | gpu 69, 0 %, 210 MHz
+| davros | 16 | 64/64 | 379.0 | 2.96 | 405 / 3488 | 38.5 / 39.4 | 19.8 / 62.0 | 2456 | gpu 94%, cpu 0.4 cores, gpu-busy 93%, cpu0 0%, gpu0 thread 6%, idle-w/work 0.0%, gap 2.41 ms |
+benchlock: done, floki load average: 2.02, 4.11, 5.70

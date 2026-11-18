@@ -6,7 +6,8 @@ policy is set or not, and libxtc has not measured that path on and off (its repl
 item 18.4). Before davros's batch core moves onto `xtc_batch`, this measures what the option
 costs davros with no policy set: libxtc's own microbenchmarks, the CPU server and the GPU
 server. Raw data and scripts: `benchmark_results/sched_policy_2026-11-18/` (`run.sh`,
-`layout.sh`, `summarize.py`; the results directory is on floki and copied there).
+`layout.sh`, `steps.sh`, `summarize.py`; the results directory is on floki and copied to
+`data/` with the console logs and both matrix logs).
 
 | | |
 |---|---|
@@ -50,6 +51,11 @@ moved to the tail of `struct xtc_loop` (`layout.sh`, 4 rounds) is no faster: fib
 57.3, on 59.2, moved 60.9 ns. So the cost is the code on the step path the option adds,
 `__xtc_sched_freeze`'s acquire load each step and the `policy.select == NULL` test before each
 pop, not the layout. This was not narrowed further.
+
+What a loop step is worth at the server: a GPU c16 run on the "on" build (`steps.sh`: 32
+requests, 64 output tokens) took 3090 libxtc loop steps (`tasks_run` over every loop,
+`/debug/loops`) for 2048 output tokens, 1.5 steps per token. At 2 ns a step that is 3 ns per
+token, against a TPOT of about 38 ms.
 
 ### GPU server (the RTX, `--device vulkan:1`), c16
 
@@ -97,7 +103,15 @@ step is part of.
   `e2e_remote_layers` 18/18, `e2e_sampling_api` 41/41, `e2e_crash_dump` 4/4.
 - `make check-dst CC=clang CXX=clang++ XTC_SCHED_POLICY=1 DST_SEEDS=100` on arnold: 100 seeds
   pass, 100 distinct schedules (the simulated libxtc built with the option).
+- floki, gcc, `XTC_SCHED_POLICY=1` for every build: `make release`, `make test` (119 test
+  binaries), `make debug` pass; golden Paris, `golden_regression` 26/26, `e2e_parallel` 10/10,
+  `e2e_api_concurrency` 6/6, `e2e_completions` 8/8, `e2e_engine_restart` 9/9,
+  `e2e_server_io` 23/23, `e2e_json_mode` 17/17, `e2e_remote_layers` 18/18,
+  `e2e_sampling_api` 41/41, `e2e_crash_dump` 4/4; `make check-dst DST_SEEDS=100` (gcc, the
+  simulated libxtc built with the option) 100 seeds pass.
 - floki gcc `make release VULKAN=1` with and without the option: 0 warnings each.
+- Neither matrix ran `e2e_gpu_split` (it skips without a `VULKAN=1` build); the GPU runs above
+  used the `VULKAN=1` binaries with the option on and off.
 
 ## Verdict
 
@@ -106,7 +120,12 @@ libxtc loop step (3% of a fiber switch), consistent across rounds and within lib
 release threshold; at the server level the GPU c16 run, where the engine's scheduling latency
 shows most, is unchanged (366.6 against 366.7 tok/s, same TTFT, TPOT and device idle time),
 and the CPU runs are too noisy on a shared host to show anything either way. The option breaks
-nothing in the matrix or the simulation.
+nothing in the gcc or clang matrix or the simulation.
+
+What follows for davros: the batch core does not move onto `xtc_batch` yet. With the option
+measured, the remaining misfits are in the API (recharge and preempt only from the owner loop,
+additive charges against shared KV blocks, one operation per step), and they are written up
+for libxtc as report 20 (`/tmp/libxtc-reports/20-batch-fit-for-a-paged-kv-scheduler.md`).
 
 ## Caveats
 
