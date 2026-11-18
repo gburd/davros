@@ -31,9 +31,9 @@ DAVROS_VERSION_DEF += -DDAVROS_UPDATE_REPO=$(DAVROS_UPDATE_REPO)
 endif
 
 CFLAGS_RELEASE   = $(CFLAGS_COMMON)   -O3 -march=native -DNDEBUG $(DAVROS_VERSION_DEF)
-CFLAGS_DEBUG     = $(CFLAGS_COMMON)   -g -O0 -march=native -fsanitize=address -fsanitize=undefined
+CFLAGS_DEBUG     = $(CFLAGS_COMMON)   -g -O0 -march=native -fsanitize=address -fsanitize=undefined -fno-sanitize-recover=undefined
 CXXFLAGS_RELEASE = $(CXXFLAGS_COMMON) -O3 -march=native -DNDEBUG $(DAVROS_VERSION_DEF)
-CXXFLAGS_DEBUG   = $(CXXFLAGS_COMMON) -g -O0 -march=native -fsanitize=address -fsanitize=undefined
+CXXFLAGS_DEBUG   = $(CXXFLAGS_COMMON) -g -O0 -march=native -fsanitize=address -fsanitize=undefined -fno-sanitize-recover=undefined
 # TSan is incompatible with ASan/UBSan in the same binary, so it gets its own
 # variant (-O1: TSan docs recommend >-O0 for usable performance under load).
 CFLAGS_TSAN      = $(CFLAGS_COMMON)   -g -O1 -march=native -fsanitize=thread
