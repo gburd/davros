@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — conn_io waits are mail-blind (`XTC_WAIT_FD_ONLY`, libxtc report 07)
+- `api/conn_io.c` `wait_ready` passes `XTC_WAIT_FD_ONLY`: a request proc writing to a slow
+  client while the engine sends it pieces parks until the socket is ready, instead of
+  returning at once for the queued mail and sleeping 1 ms (the back-off is gone).
+- Other `xtc_proc_wait_fd` callers keep waking for mail: the HTTP listener and the
+  `--rpc-worker` listener wait for the shutdown message (and request DOWNs), and the chat
+  loop waits for engine messages or the client hanging up. Request reads, the RPC worker's
+  frame reads and every reply write go through conn_io and get the flag.
+- `tests/test_conn_io.c`: a proc with 21 messages queued writes to a full pipe drained after
+  200 ms: 1 run and 0.47 ms of loop CPU (arnold clang). The old back-off: 178 runs; the wait
+  without the flag and without the back-off: 199.75 ms of CPU (the loop spun).
+
 ### 2026-11-18 — Dialect streams fail in their own shape (api-more review F4)
 - `dialect_out_error()` (api/api_dialect.c): Responses writes `error` (`code`, `message`,
   `param`, a sequence number) then `response.failed` with the response object, `status:

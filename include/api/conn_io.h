@@ -7,7 +7,8 @@
  *
  * On a libxtc fiber both calls use non-blocking recv/send and park the fiber
  * with xtc_proc_wait_fd while the socket is not ready, so one slow client never
- * blocks the loop. Off a fiber (unit tests, blocking-pool threads) they wait
+ * blocks the loop. The wait is mail-blind (XTC_WAIT_FD_ONLY): messages that
+ * arrive meanwhile stay queued for after the I/O, and a kill still ends it. Off a fiber (unit tests, blocking-pool threads) they wait
  * with poll(2). deadline_ns is an absolute xtc_clock_mono() time; 0 = none.
  * Works on sockets and on pipes (tests).
  */

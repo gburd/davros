@@ -64,16 +64,12 @@ static int wait_ready(int fd, int want_write, int64_t deadline_ns) {
     }
     if (!xtc_pid_is_none(xtc_self())) {
         uint32_t rev = 0;
-        uint32_t interest = (want_write ? XTC_IO_WRITABLE : XTC_IO_READABLE) | XTC_IO_HUP | XTC_IO_ERR;
+        /* Mail-blind: messages that arrive meanwhile (pieces queued during a
+         * slow write) are read after the I/O. A kill still ends the wait. */
+        uint32_t interest = (want_write ? XTC_IO_WRITABLE : XTC_IO_READABLE) | XTC_IO_HUP | XTC_IO_ERR |
+                            XTC_WAIT_FD_ONLY;
         int rc = xtc_proc_wait_fd(fd, interest, left, &rev);
-        if (rc == XTC_E_AGAIN) return -1;           /* deadline */
-        if (rc != XTC_OK) return -1;
-        /* wait_fd also returns at once while this proc's mailbox holds a
-         * message (e.g. pieces queued during a slow write). Those are read
-         * after the write; back off briefly so a full socket does not spin. */
-        if (!(rev & (XTC_IO_READABLE | XTC_IO_WRITABLE | XTC_IO_HUP | XTC_IO_ERR)))
-            (void)xtc_proc_sleep(1000000LL);
-        return 0;
+        return rc == XTC_OK ? 0 : -1;   /* XTC_E_AGAIN: the deadline */
     }
     int ms = left < 0 ? -1 : (int)((left + 999999) / 1000000);
     return sock_poll(fd, want_write, ms) > 0 ? 0 : -1;
