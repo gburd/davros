@@ -119,7 +119,8 @@ report §2.1) or plan item that adds it.
 | DeepSeek-V3.2 and V4 Flash/PRO/V4.1 (sparse attention, hyper-connections, Engram) | refused | ds4 report §2; after B14 (5.9) |
 | GLM-4.5/4.6, GLM 5.x | refused | B11, B13, B14a; DSA and KDA layers for GLM 5 (5.9) |
 | Qwen3-Next, Qwen3.5/3.6 in any quant but PrismML Q2_0, Qwen3.8 | refused | B19; block-sparse attention and n-gram embeddings for 3.8 (5.9) |
-| Mamba-2, Falcon-H1, Nemotron-H, Granite-4 hybrid, Jamba, RWKV, LFM2 | refused | B17, B18, short-conv |
+| NVIDIA Nemotron-H (`nemotron_h_moe`, e.g. Nemotron-3.5-Bolt-74B-A9B-24GB) | runs on the CPU, one request at a time (2026-11-17: greedy ids equal llama.cpp's, wikitext-2 PPL 5.8403 against 5.8368; floki 12 threads decode 6.34 tok/s against 6.88, prefill 9.35 against 14.63) | GPU path; batching (3.1); a multi-token IQ2_XXS expert kernel for prefill |
+| Mamba-2 alone, Falcon-H1, Granite-4 hybrid, Zamba2, Jamba, RWKV, LFM2 | refused | their own layer schedules on the Mamba-2 mixer (B17 done for Nemotron-H), B18, short-conv |
 | BERT, bge, nomic, ModernBERT and every embedding or rerank model | refused | B20 |
 | Vision-language (Qwen2.5/3-VL, Gemma 3, Pixtral, LLaVA via `mmproj`) | only the old vision path, which has to be rewritten | B21 |
 | Whisper and audio models | no | B22 |

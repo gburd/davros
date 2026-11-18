@@ -84,6 +84,7 @@ Tested end to end:
 | Mamba-130m | F16 GGUF |
 | Mixtral-8x7B-Instruct-v0.1 | Q4_K_M GGUF |
 | Llama-3.2-1B-Instruct | Q8_0 GGUF |
+| NVIDIA Nemotron-3.5-Bolt-74B-A9B-24GB (Nemotron-H: Mamba-2, attention and latent MoE) | NVIDIA's GGUF (NVFP4, IQ2_XXS, Q8_0); CPU, one request at a time |
 
 Other models with these architectures load the same way; Qwen3-30B-A3B (Qwen3-MoE) was checked
 against master's greedy text and with 4 concurrent requests, nothing more. The official BitNet GGUF ships a broken chat template; pass

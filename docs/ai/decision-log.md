@@ -4,6 +4,18 @@
 > Read at session start. Last updated: 2026-11-17. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-17 — Nemotron-H: a sequential Mamba-2 scan; experts used in place
+
+- The Mamba-2 mixer runs its scan one position at a time, not llama.cpp's chunked SSD form:
+  in Nemotron-H the in- and out-projections are about 97% of a Mamba layer's work, so the
+  chunked form would save little and add a second code path to keep bit-identical.
+- NVFP4 (Mamba projections) and IQ2_XXS (routed and shared experts) get fused dot kernels
+  against quantized activations, so every expert stays in the mmap; dequantizing them to F32
+  would need about 300 GB.
+- vLLM runs this model only with b12x kernels on SM12x Blackwell GPUs (it refuses the IQ2
+  experts elsewhere: `modelopt_block_quant.py:77`), so the comparison is against llama.cpp on
+  the CPU. davros's opening for this model is hardware vLLM refuses.
+
 ### 2026-11-17 — Placement: auto never splits a model that fits; the split is probed at full load
 
 - For a model whose weights fit the GPU, auto measures the GPU alone, the CPU alone and both,
