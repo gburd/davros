@@ -21,8 +21,8 @@
   `e2e_server_io.sh` checks `cpu0` in `/debug/tail` (25/25).
 - Cost (arnold, benchlock, load 3.2 at start; `taskset -c 0-7`, `--threads 8 --parallel 16`,
   SmolLM2-135M Q8_0, 16 requests x 128 tokens, 6 interleaved rounds): tail off 364.0 tok/s
-  (330.4-388.0), `XTC_TAIL_ENABLE=all` 352.0 (333.5-365.6); paired difference -11.7 tok/s, sd
-  20.9, t = -1.37: not separable from the run-to-run spread at 6 rounds. That is every tail
+  (330.4-388.0), `XTC_TAIL_ENABLE=all` 352.0 (333.5-365.6); paired difference -11.9 tok/s, sd
+  21.1, t = -1.38: not separable from the run-to-run spread at 6 rounds. That is every tail
   source (a mutex per record); the step event alone is 3.5 ns per call with the tail off and
   30.8 ns on (one per step of about 40 ms).
 
