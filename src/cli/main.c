@@ -388,6 +388,7 @@ int main(int argc, char **argv) {
                             : args.remote_layers ? "--remote-layers"
                             : args.rpc_worker_port > 0 ? "--rpc-worker"
                             : args.draft_model_path ? "--draft-model"
+                            : args.lora_path ? "--lora"
                             : (args.device && strcmp(args.device, "cpu") != 0) ? "--device" : NULL;
         if (nemo_no) {
             fprintf(stderr, "Error: %s is not supported for nemotron_h_moe models yet; they run "

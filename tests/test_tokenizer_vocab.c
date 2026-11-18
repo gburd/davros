@@ -24,6 +24,7 @@ typedef struct {
     const char *name;
     int min_encode;   /* strings that must encode token-exact */
     int min_decode;   /* strings whose expected ids must decode back to the input */
+    int optional;     /* not in llama.cpp's models/: skipped when absent */
 } VocabCase;
 
 /* Floors: the scores reached on this branch; raise them, never lower them.
@@ -43,7 +44,7 @@ static const VocabCase CASES[] = {
     /* tekken (pixtral) pre-tokenizer: the vocab of NVIDIA's nemotron_h_moe 74B
      * GGUF (its header without tensors, built by vocab_only.py), ids from
      * llama-tokenize 7d7f028: llama-bpe's strings plus 12 case-heavy ones). */
-    { "nemotron-h",     57, 57 },
+    { "nemotron-h",     57, 57, 1 },
     { "phi-3",          46, 46 },
     { "qwen2",          46, 46 },
     { "qwen35",         50, 50 },
@@ -171,6 +172,15 @@ static void run_case(const char *dir, const VocabCase *vc) {
     char path[1024];
     size_t ni = 0, no = 0;
     Tokenizer t;
+    if (vc->optional) {
+        snprintf(path, sizeof(path), "%s/ggml-vocab-%s.gguf", dir, vc->name);
+        FILE *f = fopen(path, "rb");
+        if (!f) {
+            printf("  %-15s fixture not in %s, skipped\n", vc->name, dir);
+            return;
+        }
+        fclose(f);
+    }
     if (load_vocab(dir, vc->name, &t) != 0) {
         TEST_ASSERT(0, vc->name);
         return;
