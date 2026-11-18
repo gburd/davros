@@ -68,6 +68,9 @@ stop_server
 # shellcheck disable=SC2086  # E2E_PARALLEL_ARGS is a flag list
 start_server "$MODEL" --parallel $N --queue-size 8 ${E2E_PARALLEL_ARGS:-} || exit 1
 slots=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["slots"])')
+# The paged-pool checks need slots that share the KV pool; MLA and Mamba
+# slots keep their own KV (kv_block_tokens 0) and skip them.
+paged=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"].get("kv_block_tokens", 0))')
 [ "$slots" = "$N" ] && pass "/v1/config features.parallel.slots = $N" || fail "/v1/config parallel slots = $slots, want $N"
 curl -s "http://127.0.0.1:$PORT/metrics" | grep -q "^davros_generation_slots $N$" \
     && pass "/metrics davros_generation_slots $N" || fail "/metrics does not report $N slots"
@@ -106,6 +109,7 @@ else
     fail "mixed best_of + batched requests: codes $(cat "$TMP/mix1.code") $(cat "$TMP/mix2.code") $(cat "$TMP/bo.code")"
 fi
 
+if [ "${paged:-0}" -gt 0 ]; then
 # Block prefix cache (ROADMAP 3.3b): a long prompt, then the same prompt
 # while a long request keeps a slot busy, reuses the first one's cached
 # blocks (prompt_tokens_details.cached_tokens) and gives the same text.
@@ -126,6 +130,9 @@ if [ "${cached:-0}" -gt 100 ] && [ "$(content "$TMP/pc1.json")" = "$(content "$T
     pass "a repeated prompt reuses cached KV while another slot is busy (cached_tokens $cached)"
 else
     fail "repeated prompt: cached_tokens ${cached:-none}, text same: $([ "$(content "$TMP/pc1.json")" = "$(content "$TMP/pc2.json")" ] && echo yes || echo no)"
+fi
+else
+    echo "  (block-cache check skipped: this model's slots keep their own KV)"
 fi
 
 # Cancel one streaming request by id; the other finishes normally.
@@ -180,6 +187,7 @@ run_all() {   # tag ref n [extra json]: n concurrent requests -> $TMP/<tag>$i.js
     echo "$ok $same"
 }
 LONG=',"ignore_eos":true,"max_tokens":120'
+if [ "${paged:-0}" -gt 0 ]; then
 start_server "$MODEL" --ctx-size 256 || exit 1
 for i in $(seq 1 8); do
     curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
@@ -204,6 +212,9 @@ else
     fail "--max-batched-tokens 16 --max-seqs 3: /v1/config '$cfg' (want '16 3 16'), all 200 and same text '$res'"
 fi
 stop_server
+else
+    echo "  (paged-pool checks skipped: this model's slots keep their own KV)"
+fi
 
 # --- Fallback: a model the batched forward cannot run stays sequential. ---
 if [ -n "$FALLBACK_MODEL" ]; then

@@ -3043,7 +3043,7 @@ static void start_parallel(ApiContext *ctx) {
     if (want > 1 && !batch_core_supported(ctx->weights, ctx->moe_cfg)) {
         ctx->parallel_note = "this model architecture runs one request at a time "
                              "(batched serving covers dense, Qwen3, MLA, Mamba and routed-expert "
-                             "models; not Qwen3.5)";
+                             "models; not Qwen3.5 or Nemotron-H)";
     } else if (want > 1 || ctx->n_parts) {
         int rows = ctx->server_config.parallel_batch;
         if (rows < want) rows = want;    /* every slot needs a row per step */
