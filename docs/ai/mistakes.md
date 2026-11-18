@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-17.
 
+### 2026-11-18 — The K-quant multi-dot would have taken Nemotron-H's IQ2_XXS experts
+
+- wip/batch-rest (written on 7925eae) sends experts with two or more uses through
+  `kq_multidot` when `is_kquant()` holds for their types. Master since then added IQ2_XXS to
+  `is_kquant()` (it reads Q8K activations), so after the rebase IQ2_XXS experts reached the
+  Q6_K multi-dot: test_latent_moe failed "three rows at once == each row alone".
+- Fix: `has_kq_multi()` (Q4_K, Q6_K) picks the multi path; `is_kquant()` keeps meaning "reads
+  Q8K activations".
+- Prevention: a predicate that selects a kernel names the kernel's types, not a broader property
+  that a later type can join; the rebase's full test run is what caught it.
+
 ### 2026-11-17 — A K-quant multi-vector dot with a runtime count ran slower than the row dot
 - wip/batch-rest item 1: `tn_dot_q4k_row_q8k_multi()` first took the vector count as a
   runtime int; gcc kept the four per-vector accumulator pairs in memory, and one core of

@@ -131,6 +131,13 @@ static inline void prefetch_row(const uint8_t *p, size_t bytes) {
 /* Uses taken per call of the K-quant multi-vector row dots below. */
 #define MOE_KQ_CHUNK 16
 
+/* Weight types with a multi-vector row dot (kq_multidot). IQ2_XXS also
+ * reads Q8K activations (is_kquant) but has no multi kernel: it keeps the
+ * per-vector rowdot. */
+static int has_kq_multi(int type) {
+    return type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q6_K;
+}
+
 /* out[k] = row . acts[k] for k < n, a K-quant row decoded once for several
  * vectors; the same bits as rowdot() per vector. */
 static inline void kq_multidot(int type, const uint8_t *row, const TnQ8KActBlock *const *acts,
@@ -193,7 +200,7 @@ static void phase1_task(void *arg, int thread_id, int start, int end) {
             }
             const uint8_t *grow = jb->w_gate + li * gb, *urow = jb->w_up + li * ub;
             const int i0 = m->act_uses[a], i1 = m->act_uses[a + 1];
-            if (i1 - i0 > 1 && is_kquant(jb->gate_type) && is_kquant(jb->up_type)) {
+            if (i1 - i0 > 1 && has_kq_multi(jb->gate_type) && has_kq_multi(jb->up_type)) {
                 for (int i = i0; i < i1; i += MOE_KQ_CHUNK) {
                     const int n = i1 - i < MOE_KQ_CHUNK ? i1 - i : MOE_KQ_CHUNK;
                     float dg[MOE_KQ_CHUNK], du[MOE_KQ_CHUNK];
@@ -285,7 +292,7 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
         const TnMoEExpertJob *jb = r->experts + m->act[a];
         const size_t rb = row_bytes(jb->down_type, jb->hdim);
         const int i0 = m->act_uses[a], i1 = m->act_uses[a + 1];
-        const int kq = i1 - i0 > 1 && is_kquant(jb->down_type);
+        const int kq = i1 - i0 > 1 && has_kq_multi(jb->down_type);
         for (int o = start; o < end; o++) {
             if (o + MOE_PF_ROWS < end)
                 prefetch_row(jb->w_down + (size_t)(o + MOE_PF_ROWS) * rb, rb);
