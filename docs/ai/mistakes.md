@@ -5,6 +5,26 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-18.
 
+### 2026-11-18 — A segfault on a compute thread died without libxtc's dump
+- The design said a fault on a device or SIMD thread kills the process "with a dump", and the
+  CHANGELOG said the server writes libxtc's dump when it crashes. Only `abort()` did: the
+  fault guard owned SIGSEGV and escalated an uncontained fault with SIG_DFL, so a segfault in a
+  kernel or driver left a core and no banner, backtrace or proc listing (libxtc report 02).
+  `e2e_crash_dump.sh` only tested `abort()`.
+- Fix: libxtc 2.2.0 chains the guard to the crash handler; davros installs both in any order
+  (c56798a). `e2e_crash_dump.sh` adds `DAVROS_TEST_FAULT=segv` on the device thread (fails
+  3 of its 4 checks with the crash handler not installed).
+- Prevention: a crash-path test covers each signal the claim covers, on each kind of thread.
+
+### 2026-11-18 — engine_call left a monitor behind per call
+- `engine_call()` monitored the engine for each call and never removed the monitor (libxtc had
+  no demonitor, report 10). Request procs make one call and exit, so nothing showed; a
+  long-lived caller would have collected one DOWN per earlier call when the engine died, and
+  read them as the death of its current engine.
+- Fix: `xtc_demonitor(ref, XTC_DEMONITOR_FLUSH)` on every return path (b6e1482);
+  `test_engine_restart` `call_demonitor_test` (100 calls, then a kill: 0 DOWNs; 100 without).
+- Prevention: a monitor taken for one exchange ends with the exchange.
+
 ### 2026-11-18 — A streamed chunk read a job's token counts while the device thread wrote them
 
 - TSan (the x22-metrics review's server run: 16 clients, streaming and not) reported
