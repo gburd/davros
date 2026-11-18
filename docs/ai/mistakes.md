@@ -5,6 +5,16 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-18.
 
+### 2026-11-18 — A ROOM message re-armed every job of its requester
+- The ROOM resend (wip/x22-sup) promised one notification per job, but a ROOM cleared the
+  `room_ref` of every finishing job of that requester before resending them, so each job that
+  failed again asked for another. A request with n choices to a full mailbox drew up to n
+  ROOMs per ROOM: 64 for 8 jobs, 16 needed. The DST did not see it: each DST request has
+  one job (review F3).
+- Fix: `resend_finished()` takes the ROOM's ref and clears only that job's; a restart clears
+  every ref itself (the old engine's ROOMs went to it). `test_engine` `full_mailbox_test`.
+- Prevention: an "at most one per X" invariant gets a test with several X per owner.
+
 ### 2026-11-18 — A segfault on a compute thread died without libxtc's dump
 - The design said a fault on a device or SIMD thread kills the process "with a dump", and the
   CHANGELOG said the server writes libxtc's dump when it crashes. Only `abort()` did: the

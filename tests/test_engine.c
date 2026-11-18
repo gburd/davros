@@ -7,6 +7,9 @@
  *   - cancellation by id (queued and running), by job among jobs that share
  *     an id (the choices of an n > 1 request), on the request proc dying,
  *     and the sticky shutdown;
+ *   - hand-backs to a full mailbox: eight jobs of one request finish while
+ *     its 4-message mailbox is full, and each asks for at most a few ROOM
+ *     messages while the request drains it;
  *   - with a model (DAVROS_TEST_MODEL or models/smollm2-q8_0.gguf, skipped
  *     when absent): batched requests give the same text as generate_ex, in
  *     greedy and seeded sampling, with a slot/KV budget smaller than the
@@ -285,6 +288,75 @@ static void orphan_test(void) {
     TEST_ASSERT(atomic_load(&SH.in_use) == 0, "its unit came back");
 }
 
+/* Eight jobs of one request (the choices of an n = 8 request) finish while
+ * its mailbox (cap 4) is full, so every hand-back waits for ROOM. Then the
+ * request reads one message at a time. Each job holds at most one
+ * notification, so the engine gets about two ROOM messages per job; review
+ * F3 (2026-11-18): a ROOM reset every job of the requester, each failed
+ * resend asked again, and 8 jobs drew 50-60. */
+#define N_ROOM_JOBS 8
+static TestJob g_room_job[N_ROOM_JOBS];
+static atomic_int g_room_done;
+static uint64_t g_room_recv0;
+
+static uint64_t engine_recv_total(void) {
+    xtc_mailbox_stats_t st = XTC_MAILBOX_STATS_INIT;
+    (void)xtc_proc_mailbox_stats(xtc_atomic_pid_load(&SH.pid), &st);
+    return st.recv_total;
+}
+
+static void full_mailbox_request(void *arg) {
+    (void)arg;
+    for (int i = 0; i < N_ROOM_JOBS; i++) {
+        tj_init(&g_room_job[i], ENGINE_JOB_EXCLUSIVE, "choices", 2);
+        admit(&g_room_job[i]);
+    }
+    /* Not reading until every job is finishing: QUEUED fills the mailbox. */
+    int i = 0;
+    do xtc_proc_sleep(5LL * 1000000LL);
+    while (++i < 500 && (atomic_load(&SH.in_use) || atomic_load(&SH.waiting)));
+    g_room_recv0 = engine_recv_total();
+    while (atomic_load(&g_room_done) < N_ROOM_JOBS) {
+        void *msg = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&msg, &sz, 2000LL * 1000000LL) != XTC_OK) break;
+        uint8_t kind = sz ? ((uint8_t *)msg)[0] : 0;
+        if (kind == ENGINE_DONE || kind == ENGINE_REJECTED) atomic_fetch_add(&g_room_done, 1);
+        xtc_free(msg);
+        xtc_proc_sleep(1000000LL);   /* the engine handles its ROOMs */
+    }
+}
+
+static void full_mailbox_test(void) {
+    xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
+    po.mailbox_cap = 4;
+    xtc_pid_t pid;
+    uint64_t ref;
+    int saved_waiting = SH.max_waiting;
+    SH.max_waiting = N_ROOM_JOBS;
+    atomic_store(&g_room_done, 0);
+    TEST_ASSERT(xtc_proc_spawn_monitor(xtc_app_loop(APP), full_mailbox_request, NULL, &po, &pid, &ref) == XTC_OK,
+                "spawn a request with a 4-message mailbox");
+    for (int i = 0; i < 1000; i++) {
+        void *msg = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&msg, &sz, 10LL * 1000000LL) != XTC_OK) continue;
+        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        int down = xtc_down_decode_ex(msg, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, pid);
+        xtc_free(msg);
+        if (down) break;
+    }
+    xtc_proc_sleep(50LL * 1000000LL);   /* ROOMs still outstanding fire on its exit */
+    /* The rest of the engine's mail since: one DOWN per job's monitor. */
+    uint64_t rooms = engine_recv_total() - g_room_recv0 - N_ROOM_JOBS;
+    SH.max_waiting = saved_waiting;
+    printf("  %d jobs to a full 4-message mailbox: %llu ROOM messages\n", N_ROOM_JOBS,
+           (unsigned long long)rooms);
+    TEST_ASSERT_EQ(atomic_load(&g_room_done), N_ROOM_JOBS, "every job handed back");
+    TEST_ASSERT(rooms <= 3 * N_ROOM_JOBS, "at most a few ROOM messages per job");
+    TEST_ASSERT(atomic_load(&SH.in_use) == 0 && atomic_load(&SH.waiting) == 0, "engine idle afterwards");
+}
+
 /* ENGINE_MEM_PRESSURE (what libxtc's PSI listener sends): the engine drops
  * its prompt-snapshot store, and only while the device is idle. */
 static PromptStore g_ps;
@@ -538,6 +610,7 @@ static void driver(void *arg) {
     if (g_phase_rc == 0) {
         RUN_TEST(queue_tests);
         RUN_TEST(orphan_test);
+        RUN_TEST(full_mailbox_test);
         RUN_TEST(pressure_test);
     } else if (g_phase_rc == 1) {
         RUN_TEST(batched_tests);

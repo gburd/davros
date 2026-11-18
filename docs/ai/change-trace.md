@@ -16,7 +16,9 @@
   hand-back refused by a full request mailbox asks `xtc_send_notify` for one ROOM message and
   is resent on it, replacing `n_undelivered`, `retry_deliveries` and the 2 ms receive timeout.
   A restart resends every finished job (the old engine's ROOM died with it). DST planted bug 8
-  (ROOM ignored) is caught at seed 1.
+  (ROOM ignored) is caught at seed 1. A ROOM clears only the notification of the job that
+  asked for it (review F3): `test_engine` `full_mailbox_test`, 8 jobs of one request to a full
+  4-message mailbox, draws 16 ROOM messages (64 when a ROOM cleared all 8).
 - The device thread's completion fiber sends DONE with `xtc_send_wait` to the owner pid (no
   1-10 ms retry sleeps); a DONE to a dead owner is dropped, since its successor polls for idle.
   `xtc_reg_send_wait("engine")` was not used: the owner pid already follows restarts

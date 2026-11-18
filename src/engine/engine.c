@@ -302,12 +302,15 @@ static void hand_back(Engine *e, EngineJob *job, uint8_t kind) {
 }
 
 /* Resends the finished jobs of `pid` (every requester's with pid NONE)
- * whose hand-back is waiting for room. */
-static void resend_finished(Engine *e, xtc_pid_t pid) {
+ * whose hand-back is waiting for room. `ref` is the answered notification:
+ * only the job that asked for it may ask again, and the requester's other
+ * jobs keep theirs, so a request with several choices holds at most one
+ * notification per choice (0: none answered, the out-of-memory poll). */
+static void resend_finished(Engine *e, xtc_pid_t pid, uint64_t ref) {
     for (EngineJob *j = e->jobs; j; ) {
         EngineJob *nx = j->next;
         if (j->finishing && (xtc_pid_is_none(pid) || xtc_pid_eq(j->requester, pid))) {
-            j->room_ref = 0;
+            if (ref && j->room_ref == ref) j->room_ref = 0;
             deliver_or_wait(e, j);
         }
         j = nx;
@@ -918,7 +921,7 @@ static void handle(Engine *e, void *msg, size_t sz) {
     if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) { on_down(e, di.pid); return; }
     xtc_room_info_t room = XTC_ROOM_INFO_INIT;
     if (xtc_room_decode(msg, sz, &room) == XTC_OK) {
-        if (!DAVROS_DST_BUG(DST_BUG_ROOM_IGNORED)) resend_finished(e, room.pid);
+        if (!DAVROS_DST_BUG(DST_BUG_ROOM_IGNORED)) resend_finished(e, room.pid, room.ref);
         return;
     }
     if (xtc_app_is_shutdown_msg(msg, sz)) { begin_shutdown(e); return; }
@@ -1046,10 +1049,11 @@ static void begin_recovery(Engine *e) {
         (void)xtc_monitor(j->requester, &ref);   /* the old engine's monitors died with it */
         if (j->started && !j->finishing) { atomic_store(&j->cancel, 1); running++; }
         if (j->queued) queued++;
+        j->room_ref = 0;   /* asked by the old engine: its ROOM went to it */
     }
     /* Finished jobs not delivered: a ROOM the old engine asked for went to
      * it, and a kill inside hand_back may have left one never tried. */
-    resend_finished(e, XTC_PID_NONE);
+    resend_finished(e, XTC_PID_NONE, 0);
     fprintf(stderr, "[engine] restarted (incarnation %d): %d running request%s failed, "
             "%d queued kept\n", e->incarnation, running, running == 1 ? "" : "s", queued);
     e->recovering = 1;             /* nothing new goes to a device until all are idle */
@@ -1270,7 +1274,7 @@ void engine_main(void *arg) {
     for (;;) {
         drain_inbox(e);
         if (e->shutdown && !e->jobs && !e->admitting && device_quiet(e) && !atomic_load(&sh->inbox)) break;
-        if (e->room_retry) { e->room_retry = 0; resend_finished(e, XTC_PID_NONE); }
+        if (e->room_retry) { e->room_retry = 0; resend_finished(e, XTC_PID_NONE, 0); }
         if (e->grant_skipped) { grant(e); report_positions(e); }
         if (e->pressure && device_quiet(e)) {
             e->pressure = 0;
