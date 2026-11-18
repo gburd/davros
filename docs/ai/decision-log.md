@@ -45,9 +45,9 @@
 - When a block runs out, the newest running job not yet planned for the step is preempted
   and recomputed (vLLM's order); `--max-seqs` takes the oldest first. Idle cached blocks are
   bounded by `--prompt-cache-mb`.
-- PromptStore stays for sequential serving and contiguous slots. Qwen3's QK-norm cache, MLA,
-  Qwen3.5, Mamba, device parts and `--kv-offload` stay contiguous for now: each keeps its own
-  layout, and moving them is separate work.
+- PromptStore stays for sequential serving and contiguous slots. MLA, Qwen3.5, Mamba and device
+  parts stay contiguous for now: each keeps its own layout, and moving them is separate work.
+  (2026-11-18: Qwen3's QK-norm cache and `--kv-offload` moved onto the pool.)
 
 ### 2026-11-16 — Placement: the rules `--placement auto` follows
 

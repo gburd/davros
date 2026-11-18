@@ -181,8 +181,9 @@ After it, the order follows the measured gaps.
 3. **The scheduler core** (3.3a–c, 3.6). Paged KV, block prefix cache and preemption, with a
    token-budget step. Every serving feature after this sits on it. (**Done 2026-11-17 for the
    CPU dense/GQA path**: SmolLM2-1.7B at `--parallel 32` serves 6-12% more and peak RSS at c1
-   drops 7.1 to 2.7 GB; a shared 1000-token prompt at c16 50.9 to 76.6 tok/s. Open: Qwen3 and
-   device parts on the pool, and the c32 TTFT tail.)
+   drops 7.1 to 2.7 GB; a shared 1000-token prompt at c16 50.9 to 76.6 tok/s. Qwen3 and
+   `--kv-offload` joined the pool 2026-11-18. Open: device parts on the pool, and the c32 TTFT
+   tail.)
 4. **Batched forward for every architecture** (3.1). (**MoE and QK-norm done 2026-11-16**:
    Qwen3, Mixtral and Qwen3-MoE serve `--parallel` batched; **MLA and Mamba 2026-11-18**.)
    Qwen3.5's linear attention and the Nemotron-H hybrid stack still serve one request at a time.
@@ -410,18 +411,19 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    `PromptStore`. (M)
    c. Preemption by recompute when no block is free; the simulation invariant "every admitted
    job finishes" holds with a pool sized for 3 of 8 jobs. (S)
-   (**a-c done 2026-11-17**, 8e74ea1 .. 15d5999, for the generic dense/GQA attention with F32
+   (**a-c done 2026-11-17**, 2d314c4 .. 15d5999, for the generic dense/GQA attention with F32
    and i8/i4 KV on the CPU: 16-position blocks (32 measured the same) in one pool sized from
    the KV budget; attention reads through the block table in runs; full blocks are cached
    under a chained hash of parent, generation, tokens and LoRA, idle ones in LRU order bounded
    by `--prompt-cache-mb`; a request starts once its prompt fits, and the newest unplanned
    running job is preempted and recomputed when a block runs out, with the same output.
-   PromptStore stays for sequential serving and contiguous slots. Contiguous still: Qwen3's
-   QK-norm cache, MLA, Qwen3.5, Mamba, device parts (Vulkan, `--gpu-layers`), `--kv-offload`.
+   PromptStore stays for sequential serving and contiguous slots. Contiguous still: MLA,
+   Qwen3.5, Mamba, device parts (Vulkan, `--gpu-layers`). (**2026-11-18**: Qwen3's QK-norm
+   cache and `--kv-offload` moved onto the pool; preemption takes the newest running job even
+   once planned, and a preempted job resumes ahead of the staged one; the block cache key uses
+   the LoRA adapter's id.)
    Report: [docs/reports/serve-paged-2026-11-17.md](reports/serve-paged-2026-11-17.md). Open:
-   those paths on the pool; preemption order when an old job is still in prefill (review
-   F1: decode is planned first, so it can preempt itself); the LoRA key is the adapter's
-   pointer, to become a stable id with per-request adapters.)
+   the remaining paths on the pool.)
 4. API: (**done 2026-11-16**: `logprobs`/`top_logprobs`, `n` > 1 with `--max-n`, `logit_bias`,
    `min_tokens`, `stop_token_ids`, `echo` and token-id prompts on `/v1/completions`; responses
    checked against the openai client's models, `tests/e2e_sampling_api.sh`). (**2026-11-17**:

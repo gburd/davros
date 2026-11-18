@@ -96,7 +96,7 @@ void print_usage(const char *prog_name) {
     printf("                      head_dim %% 32 == 0, else i8). Dense/GQA attention path\n");
     printf("  --kv-offload <dir>  Keep the KV cache in a disk-backed file in <dir> (NVMe/SSD):\n");
     printf("                      the OS keeps hot pages in RAM, so context is bounded by\n");
-    printf("                      free disk (x --kv-ram-fraction), not RAM. Dense/GQA path.\n");
+    printf("                      free disk (x --kv-ram-fraction), not RAM.\n");
     printf("  --rope-layout <l>   auto (default: from the GGUF architecture, as llama.cpp) |\n");
     printf("                      norm (adjacent pairs) | neox (rotate-half pairs)\n");
     printf("  --attn-kernel <k>   standard (default) | tiled (single-pass online softmax)\n");
