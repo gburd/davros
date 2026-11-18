@@ -16,6 +16,9 @@
 - The DST draws from `xtc_sim_rand`, not the internal `__xtc_sim_rng_range`.
 - Stack reclaim stays on in sanitizer builds (report 16 fixed in 2.2.0: the SP comes from
   libxtc's own frame, bounded to the fiber stack); `asan_fake_stack()` and the test's skip go.
+- `/debug/runtime` takes libxtc's findings through `xtc_runtime_tuning_check_ex` (report 14):
+  the capture logger, its mutex and the "[tuning]" filter go; `findings` adds probe, current
+  and recommended values.
 
 ### 2026-11-18 — Windows build and run with MSVC (ROADMAP 4.3, wip/windows)
 - CMake builds libxtc from its own sources under MSVC (its compat pthread/unistd/sched shims and

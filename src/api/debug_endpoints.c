@@ -11,13 +11,11 @@
 #include <xtc_fs.h>
 #include <xtc_inspect.h>
 #include <xtc_io.h>
-#include <xtc_log.h>
 #include <xtc_runtime.h>
 #include <xtc_stats.h>
 #include <xtc_tail.h>
 #include <xtc_trace.h>
 
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -386,66 +384,38 @@ char *debug_trace_json(const ApiContext *ctx) {
     return jb_finish(&jb);
 }
 
-/* /debug/runtime. xtc_runtime_tuning_check() returns nothing: each finding is one
- * XTC_LOG_INFO line to the process-wide default xtc_log (davros sets none,
- * so libxtc's lines are normally dropped). The capture points the default at
- * a logger whose sink collects the lines, runs the check, puts the previous
- * default back and drains (/tmp/libxtc-reports/14). The logger is created
- * once and never freed: a thread that loaded the default pointer during the
- * window may still be writing to it after the swap back. Lines such a thread
- * logs land here and are dropped by the "[tuning]" filter. */
-static pthread_mutex_t g_tuning_mu = PTHREAD_MUTEX_INITIALIZER;
-static xtc_log_t *g_tuning_log;
+/* /debug/runtime: libxtc's host-tuning findings, each the advisor's sentence
+ * in "tuning" and its probe, current and recommended values in "findings".
+ * xtc_runtime_tuning_check_ex runs the probes on this thread and touches no
+ * global state, so concurrent requests need no lock. */
+typedef struct { JsonBuf *advice, *fields; int n; } TuningOut;
 
-typedef struct { JsonBuf *jb; int n; } TuningOut;
-static TuningOut *g_tuning_out;   /* under g_tuning_mu */
-
-static int tuning_sink(void *user, xtc_log_level_t lvl, const char *buf, size_t len) {
-    (void)user;
-    (void)lvl;
-    TuningOut *t = g_tuning_out;
-    char line[1024];
-    snprintf(line, sizeof(line), "%.*s", (int)len, buf);
-    char *msg = strstr(line, "[tuning] ");
-    if (!t || !msg) return 0;
-    msg += 9;
-    msg[strcspn(msg, "\n")] = '\0';
-    if (t->n++) jb_raw(t->jb, ",");
-    jb_str(t->jb, msg);
+static int add_finding(const xtc_tuning_finding_t *f, void *user) {
+    TuningOut *t = (TuningOut *)user;
+    if (t->n++) { jb_raw(t->advice, ","); jb_raw(t->fields, ","); }
+    jb_str(t->advice, f->advice ? f->advice : "");
+    jb_raw(t->fields, "{"); jb_key(t->fields, "probe"); jb_str(t->fields, f->probe ? f->probe : "");
+    jb_raw(t->fields, ","); jb_key(t->fields, "current"); jb_str(t->fields, f->current ? f->current : "");
+    jb_raw(t->fields, ","); jb_key(t->fields, "recommended");
+    jb_str(t->fields, f->recommended ? f->recommended : "");
+    jb_raw(t->fields, "}");
     return 0;
 }
 
 char *debug_runtime_json(void) {
-    JsonBuf jb;
+    JsonBuf jb, fields;
     jb_init(&jb);
+    jb_init(&fields);
     jb_raw(&jb, "{\"tuning\":[");
-    TuningOut t = { &jb, 0 };
-    int captured = 0;
-    pthread_mutex_lock(&g_tuning_mu);
-    if (!g_tuning_log) {
-        xtc_log_opts_t lo = XTC_LOG_OPTS_INIT;
-        lo.ring_size = 64;
-        lo.record_max = 512;   /* the longest finding is about 240 bytes */
-        lo.sink = tuning_sink;
-        (void)xtc_log_create(&lo, &g_tuning_log);
-    }
-    if (g_tuning_log) {
-        g_tuning_out = NULL;
-        (void)xtc_log_drain(g_tuning_log);   /* strays from an earlier window */
-        g_tuning_out = &t;
-        xtc_log_t *prev = xtc_log_default();   /* xtc_log_set_default returns XTC_OK, not the old one */
-        (void)xtc_log_set_default(g_tuning_log);
-        xtc_runtime_tuning_check();
-        (void)xtc_log_set_default(prev);
-        (void)xtc_log_drain(g_tuning_log);
-        g_tuning_out = NULL;
-        captured = 1;
-    }
-    pthread_mutex_unlock(&g_tuning_mu);
-    jb_raw(&jb, "],"); jb_key(&jb, "count"); jb_int(&jb, t.n);
+    TuningOut t = { &jb, &fields, 0 };
+    int captured = xtc_runtime_tuning_check_ex(add_finding, &t) >= 0;
+    char *fj = jb_finish(&fields);
+    jb_raw(&jb, "],"); jb_key(&jb, "findings"); jb_raw(&jb, "["); jb_raw(&jb, fj ? fj : ""); jb_raw(&jb, "]");
+    free(fj);
+    jb_raw(&jb, ","); jb_key(&jb, "count"); jb_int(&jb, t.n);
     jb_raw(&jb, ","); jb_key(&jb, "checked"); jb_bool(&jb, captured);
     jb_raw(&jb, ","); jb_key(&jb, "source");
-    jb_str(&jb, "libxtc xtc_runtime_tuning_check(): read-only host probes (CPU governor, intel_pstate, "
+    jb_str(&jb, "libxtc xtc_runtime_tuning_check_ex(): read-only host probes (CPU governor, intel_pstate, "
                 "transparent hugepages, vm.swappiness, sched autogroup, io_uring under seccomp); "
                 "an empty list means the host is tuned or the probes do not apply");
     jb_raw(&jb, ","); jb_key(&jb, "libxtc"); jb_str(&jb, xtc_version_string());

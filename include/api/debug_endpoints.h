@@ -39,8 +39,8 @@ char *debug_trace_json(const ApiContext *ctx);
 /* Writes a dial9 trace (/debug/tail) or the xtc_dump text (/debug/dump) to
  * a heap buffer: *out (caller frees), *len. Returns 0, or -1. Run on the
  * blocking pool: both write to a file descriptor. */
-/* /debug/runtime: {"tuning": [finding, ...], "count", "checked", "source",
- * "libxtc"}; heap string or NULL. Reads /proc and /sys: blocking pool only. */
+/* /debug/runtime: {"tuning": [advice, ...], "findings": [{probe, current,
+ * recommended}, ...], "count", "checked", "source", "libxtc"}; heap string or NULL. Reads /proc and /sys: blocking pool only. */
 char *debug_runtime_json(void);
 
 int debug_tail_dial9(char **out, size_t *len);

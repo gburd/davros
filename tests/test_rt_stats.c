@@ -122,9 +122,11 @@ static void test_records_and_render(void) {
 
 static void test_debug_runtime(void) {
     char *a = debug_runtime_json();
-    char *b = debug_runtime_json();   /* the capture logger is reused */
+    char *b = debug_runtime_json();
     TEST_ASSERT(a && strncmp(a, "{\"tuning\":[", 11) == 0, "tuning array first");
     TEST_ASSERT(a && strstr(a, "\"checked\":true") && strstr(a, "\"libxtc\":\"2."), "fields");
+    TEST_ASSERT(a && strstr(a, "\"findings\":["), "structured findings");
+    TEST_ASSERT(a && (strstr(a, "\"count\":0") || strstr(a, "\"probe\":\"")), "a finding names its probe");
     /* The same host answers the same twice; findings, when present, are
      * the advisor's own lines without the "[tuning] " prefix. */
     TEST_ASSERT(a && b && strcmp(a, b) == 0, "repeatable");
