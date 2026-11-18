@@ -29,6 +29,13 @@
 - Tokenizer: TEKKEN pre-tokenizer (`PRETOK_TEKKEN`; "tekken", "pixtral"), was the Llama-3 split.
 - Checked on floki against llama.cpp 7d7f028: 32/32 greedy ids for three raw prompts; wikitext-2
   (4505 tokens, 8 x 512) PPL 5.8403 vs 5.8368; vocab test 57/57.
+- Speed, floki i7-12800H, 12 threads on CPUs 0-11, under the bench lock, 6 interleaved rounds:
+  decode (32 tokens) davros 6.34 tok/s (6.26-6.42) vs llama.cpp 6.88 (6.73-6.96), 0.92x;
+  prefill (256-token prompt; davros as one --perplexity chunk, 64 rows per pass) 9.35
+  (9.14-9.51) vs llama-bench pp256 14.63 (14.33-14.85), 0.64x. NVFP4 rows run four prompt
+  tokens per pass (befa12d); the remaining prefill gap is the IQ2_XXS experts and shared
+  expert, which moe_experts runs as row dots per token. A/B of the MoE path on
+  DeepSeek-V2-Lite Q4_K_S decode (8 threads, 6 rounds): master 26.90 vs branch 26.75 tok/s.
 ### 2026-11-17 — Placement: split per request count, faster device for a model that fits, F7/F8/F10 (ROADMAP 5.4)
 - `placement_costs_at` / `placement_pick_layers_at` (engine/placement.c): auto's layer split
   for a model that does not fit the GPU is chosen from cost lines probed at the rows one step
