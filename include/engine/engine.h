@@ -215,9 +215,9 @@ typedef struct EngineShared {
     atomic_int                recovering;    /* 1 between a restart and the device going idle */
     atomic_int                hung;          /* a device job passed step_timeout_s */
     atomic_int                pressure_drops; /* prompt stores dropped for memory pressure */
-    /* Batched steps (one batch_core_iterate each): duration and rows (tokens
-     * through the forward pass). hist_init'd by engine_main on first start. */
-    Hist                      step_seconds;
+    /* Batched steps (one batch_core_iterate each): rows (tokens through the
+     * forward pass). hist_init'd by engine_main on first start. The step's
+     * duration goes to davros_stats.step (runtime/rt_stats.h). */
     Hist                      step_rows;
     /* Device idle while the engine had work for it, from a step's
      * completion to the next submit (davros_device_idle_with_work_*):

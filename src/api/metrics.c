@@ -7,20 +7,32 @@
 #include <stdio.h>
 #include <string.h>
 
-/* xtc_counter_read sums the shards as uint64; the counters only grow. */
-static long long rd(const xtc_counter_t *c) { return (long long)xtc_counter_read(c); }
+/* A counter in libxtc's registry with its # HELP text; NULL when either
+ * step fails (the counter then counts nothing and is not shown). */
+static xtc_counter_t *counter(const char *name, const char *help) {
+    xtc_counter_t *c = NULL;
+    if (xtc_counter_create(name, &c) != XTC_OK) return NULL;
+    if (xtc_metrics_set_help(c, help) != XTC_OK) {
+        xtc_counter_destroy(c);
+        return NULL;
+    }
+    return c;
+}
 
 void metrics_init(MetricsState *m) {
     if (!m) return;
     memset(m, 0, sizeof(*m));
-    /* Registered in libxtc's metric registry under their Prometheus names. */
-    (void)xtc_counter_create("davros_requests_total", &m->requests_total);
-    (void)xtc_counter_create("davros_requests_2xx", &m->requests_2xx);
-    (void)xtc_counter_create("davros_requests_4xx", &m->requests_4xx);
-    (void)xtc_counter_create("davros_requests_5xx", &m->requests_5xx);
-    (void)xtc_counter_create("davros_tokens_generated_total", &m->tokens_generated_total);
-    (void)xtc_gauge_create("davros_active_connections", &m->active_connections);
-    (void)xtc_counter_create("davros_generations_cancelled_total", &m->generations_cancelled_total);
+    for (int i = 0; i < 3; i++) atomic_init(&m->requests[i], 0);
+    for (int i = 0; i < 2; i++) atomic_init(&m->rejections[i], 0);
+    m->tokens_generated_total = counter("davros_tokens_generated_total",
+        "Total tokens generated across all requests.");
+    if (xtc_gauge_create("davros_active_connections", &m->active_connections) == XTC_OK &&
+        xtc_metrics_set_help(m->active_connections, "Currently open HTTP connections.") != XTC_OK) {
+        xtc_gauge_destroy(m->active_connections);
+        m->active_connections = NULL;
+    }
+    m->generations_cancelled_total = counter("davros_generations_cancelled_total",
+        "Total generations stopped via the cancel endpoint.");
     m->start_time = time(NULL);
     hist_init(&m->ttft, HIST_BOUNDS_TTFT, HIST_N_TTFT);
     hist_init(&m->itl, HIST_BOUNDS_ITL, HIST_N_ITL);
@@ -29,34 +41,32 @@ void metrics_init(MetricsState *m) {
     hist_init(&m->tpot, HIST_BOUNDS_ITL, HIST_N_ITL);
     hist_init(&m->prompt_tokens, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
     hist_init(&m->generation_tokens, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
-    (void)xtc_counter_create("davros_prompt_tokens_total", &m->prompt_tokens_total);
-    (void)xtc_counter_create("davros_prefix_cache_queries_total", &m->prefix_cache_queries_total);
-    (void)xtc_counter_create("davros_prefix_cache_hits_total", &m->prefix_cache_hits_total);
-    (void)xtc_counter_create("davros_admission_rejections_429", &m->rejections_429);
-    (void)xtc_counter_create("davros_admission_rejections_503", &m->rejections_503);
+    m->prompt_tokens_total = counter("davros_prompt_tokens_total",
+        "Prompt tokens processed, cached ones included.");
+    m->prefix_cache_queries_total = counter("davros_prefix_cache_queries_total",
+        "Prompt tokens of requests that could reuse the prefix cache.");
+    m->prefix_cache_hits_total = counter("davros_prefix_cache_hits_total",
+        "Of those, tokens read from the cache instead of computed.");
 }
 
 void metrics_fini(MetricsState *m) {
     if (!m) return;
-    xtc_counter_t *cs[] = { m->requests_total, m->requests_2xx, m->requests_4xx, m->requests_5xx,
-                            m->tokens_generated_total, m->generations_cancelled_total,
+    xtc_counter_t *cs[] = { m->tokens_generated_total, m->generations_cancelled_total,
                             m->prompt_tokens_total, m->prefix_cache_queries_total,
-                            m->prefix_cache_hits_total, m->rejections_429, m->rejections_503 };
+                            m->prefix_cache_hits_total };
     for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) xtc_counter_destroy(cs[i]);
     xtc_gauge_destroy(m->active_connections);
-    m->requests_total = m->requests_2xx = m->requests_4xx = m->requests_5xx = NULL;
     m->tokens_generated_total = m->generations_cancelled_total = m->prompt_tokens_total = NULL;
     m->prefix_cache_queries_total = m->prefix_cache_hits_total = NULL;
-    m->rejections_429 = m->rejections_503 = NULL;
     m->active_connections = NULL;
 }
 
 void metrics_record_request(MetricsState *m, int status_code) {
     if (!m) return;
-    xtc_counter_inc(m->requests_total);
-    if (status_code >= 200 && status_code < 300) xtc_counter_inc(m->requests_2xx);
-    else if (status_code >= 400 && status_code < 500) xtc_counter_inc(m->requests_4xx);
-    else if (status_code >= 500) xtc_counter_inc(m->requests_5xx);
+    int k = status_code >= 200 && status_code < 300 ? 0
+          : status_code >= 400 && status_code < 500 ? 1
+          : status_code >= 500 ? 2 : -1;
+    if (k >= 0) atomic_fetch_add_explicit(&m->requests[k], 1, memory_order_relaxed);
 }
 
 void metrics_add_tokens(MetricsState *m, long long n) {
@@ -100,8 +110,8 @@ void metrics_record_itl(MetricsState *m, double seconds) {
 
 void metrics_record_rejection(MetricsState *m, int status) {
     if (!m) return;
-    if (status == 429) xtc_counter_inc(m->rejections_429);
-    else if (status == 503) xtc_counter_inc(m->rejections_503);
+    if (status == 429) atomic_fetch_add_explicit(&m->rejections[0], 1, memory_order_relaxed);
+    else if (status == 503) atomic_fetch_add_explicit(&m->rejections[1], 1, memory_order_relaxed);
 }
 
 int metrics_render_serving(const MetricsState *m, char *buf, size_t cap, size_t *len) {
@@ -123,21 +133,11 @@ int metrics_render_serving(const MetricsState *m, char *buf, size_t cap, size_t 
                       "Generated tokens per request.", buf, cap, len);
     if (*len >= cap) return -1;
     int n = snprintf(buf + *len, cap - *len,
-        "# HELP davros_prompt_tokens_total Prompt tokens processed, cached ones included.\n"
-        "# TYPE davros_prompt_tokens_total counter\n"
-        "davros_prompt_tokens_total %lld\n"
-        "# HELP davros_prefix_cache_queries_total Prompt tokens of requests that could reuse the prefix cache.\n"
-        "# TYPE davros_prefix_cache_queries_total counter\n"
-        "davros_prefix_cache_queries_total %lld\n"
-        "# HELP davros_prefix_cache_hits_total Of those, tokens read from the cache instead of computed.\n"
-        "# TYPE davros_prefix_cache_hits_total counter\n"
-        "davros_prefix_cache_hits_total %lld\n"
         "# HELP davros_admission_rejections_total Generation requests refused: 429 busy/queue full/timeout, 503 shutdown/restart.\n"
         "# TYPE davros_admission_rejections_total counter\n"
         "davros_admission_rejections_total{code=\"429\"} %lld\n"
         "davros_admission_rejections_total{code=\"503\"} %lld\n",
-        rd(m->prompt_tokens_total), rd(m->prefix_cache_queries_total),
-        rd(m->prefix_cache_hits_total), rd(m->rejections_429), rd(m->rejections_503));
+        (long long)atomic_load(&m->rejections[0]), (long long)atomic_load(&m->rejections[1]));
     if (n < 0 || (size_t)n >= cap - *len) { buf[*len] = '\0'; *len = cap; return -1; }
     *len += (size_t)n;
     return rc ? -1 : 0;
@@ -157,20 +157,9 @@ size_t metrics_render(const MetricsState *m, char *buf, size_t cap) {
         "# TYPE davros_requests_total counter\n"
         "davros_requests_total{status=\"2xx\"} %lld\n"
         "davros_requests_total{status=\"4xx\"} %lld\n"
-        "davros_requests_total{status=\"5xx\"} %lld\n"
-        "# HELP davros_tokens_generated_total Total tokens generated across all requests.\n"
-        "# TYPE davros_tokens_generated_total counter\n"
-        "davros_tokens_generated_total %lld\n"
-        "# HELP davros_active_connections Currently open HTTP connections.\n"
-        "# TYPE davros_active_connections gauge\n"
-        "davros_active_connections %d\n"
-        "# HELP davros_generations_cancelled_total Total generations stopped via the cancel endpoint.\n"
-        "# TYPE davros_generations_cancelled_total counter\n"
-        "davros_generations_cancelled_total %lld\n",
-        uptime,
-        rd(m->requests_2xx), rd(m->requests_4xx), rd(m->requests_5xx),
-        rd(m->tokens_generated_total), (int)xtc_gauge_read(m->active_connections),
-        rd(m->generations_cancelled_total));
+        "davros_requests_total{status=\"5xx\"} %lld\n",
+        uptime, (long long)atomic_load(&m->requests[0]), (long long)atomic_load(&m->requests[1]),
+        (long long)atomic_load(&m->requests[2]));
     if (n < 0) { buf[0] = '\0'; return 0; }
     if ((size_t)n >= cap) return cap - 1; /* truncated but still NUL-terminated by snprintf */
     return (size_t)n;

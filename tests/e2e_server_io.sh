@@ -203,9 +203,11 @@ curl -s "http://127.0.0.1:$PORT/debug/runtime" | python3 -c \
     'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["checked"] and isinstance(d["tuning"], list) and d["count"] == len(d["tuning"]) else 1)' \
     && pass "/debug/runtime: libxtc host-tuning findings" || fail "/debug/runtime"
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/m.txt"
-grep -q '^davros_device_step_seconds_p99 [0-9]' "$TMP/m.txt" && grep -q '^davros_device_handoff_seconds_samples_total [1-9]' "$TMP/m.txt" \
-    && grep -q '^davros_blocking_pool_wait_seconds_p50 ' "$TMP/m.txt" && ! grep -q '_seconds_p50 histogram' "$TMP/m.txt" \
-    && pass "/metrics: libxtc xtc_hist step, hand-off and pool-wait quantiles" || fail "/metrics libxtc stats: $(grep -c davros_device "$TMP/m.txt")"
+grep -q '^# TYPE davros_step_seconds histogram$' "$TMP/m.txt" && grep -q '^davros_step_seconds_count [0-9]' "$TMP/m.txt" \
+    && grep -q '^davros_device_handoff_seconds_bucket{le="+Inf"} [1-9]' "$TMP/m.txt" \
+    && grep -q '^davros_blocking_pool_wait_seconds_sum ' "$TMP/m.txt" && [ "$(grep -c '^# TYPE davros_step_seconds ' "$TMP/m.txt")" = 1 ] \
+    && ! grep -q '_p50 \|_samples_total ' "$TMP/m.txt" \
+    && pass "/metrics: step, hand-off and pool-wait histograms from libxtc's registry" || fail "/metrics libxtc stats: $(grep -c davros_device "$TMP/m.txt")"
 # Ten old segments from earlier runs: the spill keeps the newest eight.
 mkdir -p "$TMP/state/traces"
 for i in 0 1 2 3 4 5 6 7 8 9; do

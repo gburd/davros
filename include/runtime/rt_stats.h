@@ -4,17 +4,18 @@
 /*
  * runtime/rt_stats — internal latencies on libxtc's xtc_stats (2026-11-12).
  *
- * Per-CPU-sharded xtc_hist (nanoseconds), recorded from the device thread,
- * the engine proc and request procs without contention:
- *   step       one batched engine step: engine submit to the step's completion
- *              (the same span as the Prometheus histogram davros_step_seconds)
- *   handoff    engine submit to the device thread starting the job
- *   pool_wait  a proc's davros_blocking_run call to a pool thread starting fn
- * GET /metrics shows each as gauges <name>_p50, _p99, _max and a counter
- * <name>_samples_total (davros_stats_render walks xtc_metrics_iterate). They
- * are not Prometheus histograms: xtc_hist has no sum and no bucket access,
- * and libxtc's own exposition is not valid Prometheus
- * (/tmp/libxtc-reports/04). The vLLM-compatible histograms stay in core/hist.
+ * Fixed-bound xtc_hist histograms in libxtc's metric registry (per-CPU
+ * shards), recorded from the device thread, the engine proc and request
+ * procs without contention:
+ *   step       davros_step_seconds: one batched engine step, engine submit
+ *              to the step's completion (seconds)
+ *   handoff    davros_device_handoff_seconds: engine submit to the device
+ *              thread starting the job (recorded in ns)
+ *   pool_wait  davros_blocking_pool_wait_seconds: a proc's davros_blocking_run
+ *              call to a pool thread starting fn (recorded in ns)
+ * GET /metrics renders the whole registry with xtc_metrics_write_prometheus
+ * (davros_stats_render): each histogram as a Prometheus histogram,
+ * _bucket{le=...}, _sum and _count, in seconds, with its help text.
  *
  * A NULL handle (before davros_stats_init, or in the simulation build) makes
  * xtc_hist_record a no-op, so the record sites need no checks.
@@ -25,9 +26,9 @@
 #include <xtc_stats.h>
 
 typedef struct {
-    xtc_hist_t *step;       /* davros_device_step_seconds */
-    xtc_hist_t *handoff;    /* davros_device_handoff_seconds */
-    xtc_hist_t *pool_wait;  /* davros_blocking_pool_wait_seconds */
+    xtc_hist_t *step;       /* davros_step_seconds, seconds */
+    xtc_hist_t *handoff;    /* davros_device_handoff_seconds, ns */
+    xtc_hist_t *pool_wait;  /* davros_blocking_pool_wait_seconds, ns */
     xtc_credit_t *pool_credit;   /* davros_blocking_run's window */
 } DavrosStats;
 
@@ -54,9 +55,16 @@ int  davros_blocking_run(int (*fn)(void *), void *arg, int *out_result);
  * and the window size (all 0 before davros_stats_init). */
 void davros_pool_credit(unsigned *in_flight, unsigned *peak, unsigned *window);
 
-/* Appends the libxtc-registry lines (every "davros_" xtc_hist) to buf at
- * *len, cap bytes in all. Returns 0, or -1 when buf filled up (still
- * NUL-terminated). */
+/* A fixed-bound histogram (xtc_hist_create_bounds: n of 1..64 ascending
+ * upper bounds, in the unit the record sites use) registered under name
+ * with its help text. *out is NULL on failure. 0, or an XTC_E_* code. */
+int  davros_hist_create(const char *name, const char *help, const double *bounds, int n,
+                        xtc_hist_t **out);
+
+/* Appends libxtc's rendering of its whole metric registry (every
+ * davros_ histogram, counter and gauge registered there) to buf at *len,
+ * cap bytes in all. Returns 0, or -1 when the page did not fit (nothing
+ * appended; buf stays NUL-terminated). */
 int  davros_stats_render(char *buf, size_t cap, size_t *len);
 
 #endif /* DAVROS_RUNTIME_RT_STATS_H */

@@ -7,25 +7,56 @@
 #include <xtc_blocking.h>
 #include <xtc_proc.h>
 
-#include <stdarg.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 DavrosStats davros_stats;
 
-/* The registry keeps no help text (/tmp/libxtc-reports/04): it lives here. */
-static const char *const g_help[][2] = {
-    { "davros_device_step_seconds", "one batched engine step, engine submit to completion" },
-    { "davros_device_handoff_seconds", "engine submit to the device thread starting the job" },
-    { "davros_blocking_pool_wait_seconds", "a server proc's blocking-pool call to a pool thread starting it" },
-};
+/* Step bounds in seconds: 0.5 ms to 10 s (a 135M model's decode step through
+ * a large model's long prompt chunk). Hand-off and pool-wait bounds in ns,
+ * 1 us to 1 s: either above a few ms means the device or pool thread was
+ * busy. */
+static const double STEP_BOUNDS[] = { 0.0005, 0.001, 0.0025, 0.005, 0.0075, 0.01, 0.025, 0.05,
+                                      0.075, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0 };
+static const double WAIT_BOUNDS_NS[] = { 1e3, 2.5e3, 5e3, 1e4, 2.5e4, 5e4, 1e5, 2.5e5, 5e5, 1e6,
+                                         2.5e6, 5e6, 1e7, 2.5e7, 5e7, 1e8, 2.5e8, 5e8, 1e9 };
+#define N_OF(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+int davros_hist_create(const char *name, const char *help, const double *bounds, int n,
+                       xtc_hist_t **out) {
+    int rc = xtc_hist_create_bounds(name, bounds, n, out);
+    if (rc != XTC_OK) {
+        *out = NULL;
+        return rc;
+    }
+    rc = xtc_metrics_set_help(*out, help);
+    if (rc != XTC_OK) {
+        xtc_hist_destroy(*out);
+        *out = NULL;
+    }
+    return rc;
+}
+
+/* A histogram the record sites feed nanoseconds (xtc_hist_record), shown
+ * in seconds. */
+static int ns_hist_create(const char *name, const char *help, xtc_hist_t **out) {
+    int rc = davros_hist_create(name, help, WAIT_BOUNDS_NS, N_OF(WAIT_BOUNDS_NS), out);
+    return rc == XTC_OK ? xtc_hist_set_scale(*out, 1e-9) : rc;
+}
 
 int davros_stats_init(void) {
     if (davros_stats.step) return 0;
-    int rc = xtc_hist_create(g_help[0][0], &davros_stats.step);
-    if (rc == XTC_OK) rc = xtc_hist_create(g_help[1][0], &davros_stats.handoff);
-    if (rc == XTC_OK) rc = xtc_hist_create(g_help[2][0], &davros_stats.pool_wait);
+    int rc = davros_hist_create("davros_step_seconds",
+        "Seconds per batched engine step (one forward pass over every running request), "
+        "engine submit to completion.", STEP_BOUNDS, N_OF(STEP_BOUNDS), &davros_stats.step);
+    if (rc == XTC_OK)
+        rc = ns_hist_create("davros_device_handoff_seconds",
+            "Seconds from the engine submitting a job to the device thread starting it.",
+            &davros_stats.handoff);
+    if (rc == XTC_OK)
+        rc = ns_hist_create("davros_blocking_pool_wait_seconds",
+            "Seconds from a server proc's blocking-pool call to a pool thread starting it.",
+            &davros_stats.pool_wait);
     if (rc == XTC_OK) {
         const char *w = getenv("DAVROS_POOL_WINDOW");
         int n = w && atoi(w) > 0 ? atoi(w) : DAVROS_POOL_WINDOW_DEFAULT;
@@ -92,47 +123,20 @@ void davros_pool_credit(unsigned *in_flight, unsigned *peak, unsigned *window) {
     *window = c ? xtc_credit_window(c) : 0;
 }
 
-typedef struct { char *buf; size_t cap; size_t *len; int full; } Out;
+typedef struct { char *buf; size_t cap; size_t *len; } Out;
 
-static void out(Out *o, const char *fmt, ...) {
-    if (o->full) return;
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(o->buf + *o->len, o->cap - *o->len, fmt, ap);
-    va_end(ap);
-    if (n < 0 || (size_t)n >= o->cap - *o->len) {
-        o->buf[*o->len] = '\0';
-        o->full = 1;
-        return;
-    }
-    *o->len += (size_t)n;
-}
-
-static int render_one(const char *name, xtc_metric_kind_t kind, const void *handle, void *user) {
+/* xtc_metrics_write_prometheus's sink: the page in one piece, no lock held. */
+static int append_page(const char *page, size_t n, void *user) {
     Out *o = (Out *)user;
-    if (kind != XTC_METRIC_HIST || strncmp(name, "davros_", 7) != 0) return 0;
-    const char *what = name;
-    for (size_t i = 0; i < sizeof(g_help) / sizeof(g_help[0]); i++)
-        if (strcmp(g_help[i][0], name) == 0) what = g_help[i][1];
-    const xtc_hist_t *h = (const xtc_hist_t *)handle;
-    out(o, "# HELP %s_p50 Seconds, median: %s (libxtc xtc_hist; at most 1/16 above the true value).\n"
-           "# TYPE %s_p50 gauge\n%s_p50 %.9g\n"
-           "# HELP %s_p99 Seconds, 99th percentile: %s.\n"
-           "# TYPE %s_p99 gauge\n%s_p99 %.9g\n"
-           "# HELP %s_max Seconds, longest: %s.\n"
-           "# TYPE %s_max gauge\n%s_max %.9g\n"
-           "# HELP %s_samples_total Observations of %s.\n"
-           "# TYPE %s_samples_total counter\n%s_samples_total %llu\n",
-        name, what, name, name, (double)xtc_hist_quantile(h, 0.50) / 1e9,
-        name, what, name, name, (double)xtc_hist_quantile(h, 0.99) / 1e9,
-        name, what, name, name, (double)xtc_hist_max(h) / 1e9,
-        name, name, name, name, (unsigned long long)xtc_hist_count(h));
-    return o->full;   /* nonzero stops the walk */
+    if (n >= o->cap - *o->len) return -1;
+    memcpy(o->buf + *o->len, page, n);
+    *o->len += n;
+    o->buf[*o->len] = '\0';
+    return 0;
 }
 
 int davros_stats_render(char *buf, size_t cap, size_t *len) {
     if (!buf || !len || *len >= cap) return -1;
-    Out o = { buf, cap, len, 0 };
-    if (xtc_metrics_iterate(render_one, &o) < 0) return -1;
-    return o.full ? -1 : 0;
+    Out o = { buf, cap, len };
+    return xtc_metrics_write_prometheus(append_page, &o) < 0 ? -1 : 0;
 }

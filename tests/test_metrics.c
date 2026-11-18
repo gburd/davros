@@ -57,9 +57,9 @@ static void test_counters_reflect_increments(void) {
     if (!strstr(buf, "status=\"2xx\"} 2")) { FAIL("counters_reflect_increments", "2xx count wrong"); return; }
     if (!strstr(buf, "status=\"4xx\"} 1")) { FAIL("counters_reflect_increments", "4xx count wrong"); return; }
     if (!strstr(buf, "status=\"5xx\"} 1")) { FAIL("counters_reflect_increments", "5xx count wrong"); return; }
-    if (!strstr(buf, "tokens_generated_total 42")) { FAIL("counters_reflect_increments", "tokens count wrong"); return; }
-    if (!strstr(buf, "active_connections 1")) { FAIL("counters_reflect_increments", "active_connections wrong"); return; }
-    if (!strstr(buf, "generations_cancelled_total 1")) { FAIL("counters_reflect_increments", "cancel count wrong"); return; }
+    if (xtc_counter_read(m->tokens_generated_total) != 42) { FAIL("counters_reflect_increments", "tokens count wrong"); return; }
+    if (xtc_gauge_read(m->active_connections) != 1) { FAIL("counters_reflect_increments", "active_connections wrong"); return; }
+    if (xtc_counter_read(m->generations_cancelled_total) != 1) { FAIL("counters_reflect_increments", "cancel count wrong"); return; }
     PASS("counters_reflect_increments");
 }
 
@@ -116,9 +116,9 @@ static void test_serving_render(void) {
     int rc = metrics_render_serving(m, buf, 32768, &len);
     const char *want[] = { "davros_time_to_first_token_seconds_count 1", "davros_e2e_request_latency_seconds_bucket{le=\"1.5\"} 1",
                            "davros_request_time_per_output_token_seconds_count 1", "davros_inter_token_latency_seconds_count 1",
-                           "davros_prefix_cache_hits_total 30", "davros_prefix_cache_queries_total 37",
                            "davros_admission_rejections_total{code=\"429\"} 1", "davros_request_generation_tokens_bucket{le=\"8\"} 1" };
-    int ok = rc == 0;
+    int ok = rc == 0 && xtc_counter_read(m->prefix_cache_hits_total) == 30 &&
+             xtc_counter_read(m->prefix_cache_queries_total) == 37;
     for (size_t i = 0; ok && i < sizeof(want) / sizeof(want[0]); i++)
         if (!strstr(buf, want[i])) { printf("missing: %s\n", want[i]); ok = 0; }
     char small[300];
@@ -130,30 +130,36 @@ static void test_serving_render(void) {
 }
 
 /* 2026-11-12: the counters are libxtc xtc_counter/xtc_gauge in libxtc's
- * registry under their Prometheus names; output is unchanged and
- * metrics_fini takes them out of the registry. */
-typedef struct { const MetricsState *m; int n_davros; long long requests; } RegWalk;
+ * registry under their Prometheus names, with help text since 2026-11-18
+ * (libxtc renders them); metrics_fini takes them out of the registry. */
+typedef struct { const MetricsState *m; int n_davros; long long tokens; } RegWalk;
 
 /* Counts only this MetricsState's entries: the earlier tests' are still registered. */
 static int reg_cb(const char *name, xtc_metric_kind_t kind, const void *h, void *user) {
     RegWalk *w = (RegWalk *)user;
     const MetricsState *m = w->m;
-    const void *mine[] = { m->requests_total, m->requests_2xx, m->requests_4xx, m->requests_5xx,
-                           m->tokens_generated_total, m->active_connections,
+    const void *mine[] = { m->tokens_generated_total, m->active_connections,
                            m->generations_cancelled_total, m->prompt_tokens_total,
-                           m->prefix_cache_queries_total, m->prefix_cache_hits_total,
-                           m->rejections_429, m->rejections_503 };
+                           m->prefix_cache_queries_total, m->prefix_cache_hits_total };
     for (size_t i = 0; i < sizeof(mine) / sizeof(mine[0]); i++)
         if (h == mine[i] && strncmp(name, "davros_", 7) == 0) w->n_davros++;
-    if (h == m->requests_total && kind == XTC_METRIC_COUNTER)
-        w->requests = (long long)xtc_counter_read((const xtc_counter_t *)h);
+    if (h == m->tokens_generated_total && kind == XTC_METRIC_COUNTER)
+        w->tokens = (long long)xtc_counter_read((const xtc_counter_t *)h);
+    return 0;
+}
+
+static int append(const char *page, size_t n, void *user) {
+    char *dst = (char *)user;
+    if (n >= 65536) return -1;
+    memcpy(dst, page, n);
+    dst[n] = '\0';
     return 0;
 }
 
 static void test_libxtc_registry(void) {
     MetricsState m;
     metrics_init(&m);
-    metrics_record_request(&m, 200);
+    metrics_add_tokens(&m, 5);
     metrics_record_request(&m, 503);
     metrics_connection_opened(&m);
     metrics_connection_closed(&m);
@@ -163,14 +169,20 @@ static void test_libxtc_registry(void) {
     MetricsState before = m;   /* the handles, to look for after fini */
     char buf[2048];
     metrics_render(&m, buf, sizeof(buf));
-    int ok = w.n_davros == 12 && w.requests == 2 && strstr(buf, "davros_active_connections -1\n") &&
-             strstr(buf, "status=\"5xx\"} 1\n");
+    char *page = (char *)malloc(65536);
+    int ok = page && xtc_metrics_write_prometheus(append, page) > 0;
+    ok = ok && w.n_davros == 6 && w.tokens == 5 && strstr(buf, "status=\"5xx\"} 1\n") &&
+         strstr(page, "# HELP davros_tokens_generated_total Total tokens generated") &&
+         strstr(page, "# TYPE davros_active_connections gauge\ndavros_active_connections -1\n") &&
+         strstr(page, "# HELP davros_prefix_cache_hits_total ") &&
+         !strstr(buf, "davros_tokens_generated_total");   /* written once, by libxtc */
+    free(page);
     metrics_fini(&m);
     RegWalk after = { &before, 0, -1 };
     xtc_metrics_iterate(reg_cb, &after);
     metrics_fini(&m);   /* twice: no-op */
     if (ok && after.n_davros == 0) PASS("libxtc_registry");
-    else { printf("davros metrics in registry %d (want 12), after fini %d\n", w.n_davros, after.n_davros);
+    else { printf("davros metrics in registry %d (want 6), after fini %d\n", w.n_davros, after.n_davros);
            FAIL("libxtc_registry", "see above"); }
 }
 

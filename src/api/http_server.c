@@ -671,9 +671,6 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
     }
     /* 2026-11-10 serving metrics and engine internals. */
     (void)metrics_render_serving(&ctx->metrics, buf, METRICS_CAP, &len);
-    (void)hist_render(&ctx->engine.step_seconds, "davros_step_seconds",
-                      "Seconds per batched engine step (one forward pass over every running request).",
-                      buf, METRICS_CAP, &len);
     (void)hist_render(&ctx->engine.step_rows, "davros_iteration_tokens",
                       "Tokens (rows) per batched engine step: decode rows plus prompt chunks.",
                       buf, METRICS_CAP, &len);
@@ -731,7 +728,9 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "davros_blocking_pool_window %u\n",
             pc_now, pc_peak, pc_win);
     len = strlen(buf);
-    (void)davros_stats_render(buf, METRICS_CAP, &len);   /* libxtc xtc_hist quantiles */
+    /* Everything in libxtc's metric registry: the latency histograms and
+     * the plain counters and gauges, each with its help text. */
+    (void)davros_stats_render(buf, METRICS_CAP, &len);
     send_response_ex(c, 200, "text/plain; version=0.0.4", buf, 0, extra_headers);
     c->out = NULL;
     free(buf);

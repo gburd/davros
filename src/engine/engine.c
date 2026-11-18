@@ -666,8 +666,7 @@ static void collect_core(Engine *e, int g) {
     unsigned steps = batch_core_steps(sh->core, g, &secs);
     if (steps != e->grp_steps[g]) {
         e->grp_steps[g] = steps;
-        hist_observe(&sh->step_seconds, secs);
-        xtc_hist_record(davros_stats.step, (int64_t)(secs * 1e9));
+        xtc_hist_record_value(davros_stats.step, secs);
         int rows = batch_core_last_rows(sh->core, g);
         if (rows > 0) hist_observe(&sh->step_rows, rows);
     }
@@ -1253,7 +1252,6 @@ void engine_main(void *arg) {
         sh->state->sh = sh;
         sh->state->fence_fd = -1;
         sh->state->waiter = XTC_PID_NONE;
-        hist_init(&sh->step_seconds, HIST_BOUNDS_STEP, HIST_N_STEP);
         hist_init(&sh->idle_gap, HIST_BOUNDS_GAP, HIST_N_GAP);
         hist_init(&sh->step_rows, HIST_BOUNDS_TOKENS, HIST_N_TOKENS);
     }

@@ -3,10 +3,10 @@
  * (runtime/rt_stats.h, 2026-11-12):
  *   - a proc's davros_blocking_run records the blocking-pool queue wait;
  *   - a device-worker job records the engine->device hand-off;
- *   - davros_stats_render prints davros-named gauges (_p50/_p99/_max) and a
- *     _samples_total counter for each, in seconds, from xtc_metrics_iterate,
- *     and stops cleanly on a full buffer;
- *   - /debug/runtime's JSON (xtc_tuning_check captured through xtc_log);
+ *   - davros_stats_render prints each as a Prometheus histogram in seconds
+ *     (cumulative _bucket{le}, _sum, _count, # HELP) through libxtc's
+ *     xtc_metrics_write_prometheus, and appends nothing to a full buffer;
+ *   - /debug/runtime's JSON (libxtc's tuning findings);
  *   - a device thread's app event and send carry its registered pseudo-pid.
  */
 #include "test_harness.h"
@@ -84,37 +84,41 @@ static void test_records_and_render(void) {
     int r = 0, nine = 3;
     TEST_ASSERT(davros_blocking_run(square, &nine, &r) == XTC_OK && r == 9, "plain thread: inline");
     TEST_ASSERT_EQ(xtc_hist_count(davros_stats.pool_wait), 1, "inline call records nothing");
-    xtc_hist_record(davros_stats.step, 2500000);   /* 2.5 ms */
+    xtc_hist_record_value(davros_stats.step, 0.0025);   /* seconds */
+    xtc_hist_record_value(davros_stats.step, 0.003);
 
     char *buf = (char *)malloc(16384);
     size_t len = 0;
     buf[0] = '\0';
     TEST_ASSERT_EQ(davros_stats_render(buf, 16384, &len), 0, "render");
+    /* le is inclusive: 2.5 ms counts in le="0.0025", 3 ms first in
+     * le="0.005". The hand-off (ns) shows in seconds through its scale. */
     const char *want[] = {
-        "# TYPE davros_device_step_seconds_p50 gauge\n",
-        "# TYPE davros_device_step_seconds_p99 gauge\n",
-        "davros_device_step_seconds_max 0.0025\n",
-        "# TYPE davros_device_step_seconds_samples_total counter\n",
-        "davros_device_step_seconds_samples_total 1\n",
-        "davros_device_handoff_seconds_samples_total 1\n",
-        "davros_blocking_pool_wait_seconds_samples_total 1\n",
-        "davros_blocking_pool_wait_seconds_p99 ",
+        "# HELP davros_step_seconds Seconds per batched engine step",
+        "# TYPE davros_step_seconds histogram\n",
+        "davros_step_seconds_bucket{le=\"0.001\"} 0\n",
+        "davros_step_seconds_bucket{le=\"0.0025\"} 1\n",
+        "davros_step_seconds_bucket{le=\"0.005\"} 2\n",
+        "davros_step_seconds_bucket{le=\"+Inf\"} 2\n",
+        "davros_step_seconds_sum 0.0055\n",
+        "davros_step_seconds_count 2\n",
+        "# TYPE davros_device_handoff_seconds histogram\n",
+        "davros_device_handoff_seconds_bucket{le=\"1e-06\"} ",
+        "davros_device_handoff_seconds_bucket{le=\"1.0\"} 1\n",
+        "davros_device_handoff_seconds_count 1\n",
+        "# HELP davros_blocking_pool_wait_seconds ",
+        "davros_blocking_pool_wait_seconds_count 1\n",
     };
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++)
         if (!strstr(buf, want[i])) { printf("%s\nmissing: %s", buf, want[i]); TEST_ASSERT(0, "render content"); }
-    /* p50 of one 2.5 ms value: the bucket's upper bound, never below it and
-     * at most 1/16 above (xtc_stats.h). */
-    const char *p = strstr(buf, "\ndavros_device_step_seconds_p50 ");   /* the sample line, not HELP */
-    double p50 = p ? atof(p + strlen("\ndavros_device_step_seconds_p50 ")) : 0;
-    TEST_ASSERT(p50 >= 0.0025 * (1 - 1e-9) && p50 <= 0.0025 * 17 / 16, "p50 within one sub-bucket");
-    TEST_ASSERT(strstr(buf, "histogram") == NULL, "no Prometheus histogram types (report 04)");
+    TEST_ASSERT(strstr(buf, "_p50") == NULL && strstr(buf, "_samples_total") == NULL, "no quantile gauges");
     TEST_ASSERT_EQ(strlen(buf), len, "length matches");
 
     char small[200];
     len = 0;
     small[0] = '\0';
     TEST_ASSERT_EQ(davros_stats_render(small, sizeof(small), &len), -1, "full buffer reported");
-    TEST_ASSERT(strlen(small) < sizeof(small) && len < sizeof(small), "stays terminated");
+    TEST_ASSERT(small[0] == '\0' && len == 0, "nothing appended");
     free(buf);
     davros_rt_shutdown();
     TEST_ASSERT(davros_stats.step == NULL, "shutdown frees the histograms");
