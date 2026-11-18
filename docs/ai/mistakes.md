@@ -64,6 +64,7 @@
   (`E2E_SERVER_ARGS` passes the flag).
 - Lesson: before blaming a parser for a missing call, look at the rendered prompt
   (`--verbose` prints it): the tools may never have reached the model.
+
 ### 2026-11-17 — The block cache keyed a LoRA adapter by its address
 - `cache_extra()` (batch_core.c) used the active `LoRAWeights *` as the block cache's extra key.
   An adapter freed and another loaded at the same address would have matched the first one's

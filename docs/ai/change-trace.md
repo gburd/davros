@@ -128,6 +128,7 @@
 - Checked: test_gbnf masks equal brute force at every byte through one state, with and without
   prefetch, including the last positions before a bound; 20 positions of `[a-z0-9 ]{0,30}` cost
   1 walk. Planted bugs (stale prefetched mask kept; clamp at 1) fail 10 and 4 checks.
+
 ### 2026-11-18 — libxtc 2.2.0: the submodule pin and the renamed calls
 - `third_party/libxtc` moves from v2.1.2 (`e73ec7bb`) to 2.2.0 on libxtc's main (`2e2e10b0`).
   libxtc's reply to reports 01-18 is `/scratch/davros/libxtc-reply-2026-11-17.md`.
