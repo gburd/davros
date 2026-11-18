@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — Device threads in libxtc's traces; a `step` tail event (report 03)
+- `engine/device_worker.c`: the device thread calls `xtc_thread_register(name)` at its first
+  job (the server enables the tail after it starts the threads, and the SPAWN record carrying
+  the name is written only while the tail is on). Its `xtc_send`s carry the pseudo-pid
+  `{XTC_LOOP_FOREIGN, n, 1}`; `/debug/trace` names it `thread`.
+- `engine/batch_core.c`: `xtc_tail_app(1, rows)` ("step", named at create) where a step is
+  planned on the device thread (`step_cpu`, `batch_core_run`'s boundary). `debug_tail_start`
+  enables `XTC_TAIL_APP` with SCHED and MSG.
+- Not joined in the trace: a batched step's DONE to the engine is sent by the `xtc_dispatch`
+  completion fiber (`report_done`), not by the device thread, so its SEND has no named
+  sender. Exclusive jobs' pieces (`engine_job_piece`, on the device thread) do carry it:
+  arnold `--parallel 1`, 4 requests: 24 SEND/RECV pairs `<4294967294.1.1>` -> request proc.
+  `--parallel 4`: 25 step events (rows 128, 27, 4 x22, 1), SPAWN `cpu0` in the dial9 dump.
+- Tests: `test_rt_stats` `test_device_thread_identity` (fails with the register call removed);
+  `e2e_server_io.sh` checks `cpu0` in `/debug/tail` (25/25).
+
 ### 2026-11-18 — `/debug/procs` names and labels from libxtc (report 03)
 - `api/debug_endpoints.c`: each proc's `name`, `label` and `crit_depth` come from
   `xtc_proc_info_t` (2.2 fields, read behind `XTC_FIELD_OK`); `/debug/trace` names a pid with

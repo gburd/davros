@@ -284,7 +284,7 @@ int debug_tail_from_env(void) {
 
 void debug_tail_start(void) {
     g_tail_on = 1;
-    if (xtc_tail_from_env() == 0) (void)xtc_tail_enable(XTC_TAIL_SCHED | XTC_TAIL_MSG);
+    if (xtc_tail_from_env() == 0) (void)xtc_tail_enable(XTC_TAIL_SCHED | XTC_TAIL_MSG | XTC_TAIL_APP);
     (void)xtc_trace_enable(1);          /* causal message trace, /debug/trace */
     (void)xtc_trace_causal_enable(1);   /* each fiber's recent park sites, in /debug/dump */
 }

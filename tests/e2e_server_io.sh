@@ -190,6 +190,7 @@ curl -s "http://127.0.0.1:$PORT/debug/loops" | python3 -c \
 curl -s -o "$TMP/t.d9" "http://127.0.0.1:$PORT/debug/tail"
 [ "$(head -c 3 "$TMP/t.d9")" = "TRC" ] && [ "$(wc -c < "$TMP/t.d9")" -gt 100 ] \
     && pass "/debug/tail returns a dial9 trace" || fail "/debug/tail: $(wc -c < "$TMP/t.d9") bytes"
+grep -aq cpu0 "$TMP/t.d9" && pass "/debug/tail names the device thread (cpu0)" || fail "/debug/tail: no cpu0 SPAWN"
 curl -s "http://127.0.0.1:$PORT/debug/dump" | grep -q '=== end dump ===' \
     && pass "/debug/dump returns xtc_dump output" || fail "/debug/dump"
 curl -s "http://127.0.0.1:$PORT/debug/trace" | python3 -c \

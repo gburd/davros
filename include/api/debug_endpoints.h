@@ -45,9 +45,10 @@ char *debug_runtime_json(void);
 int debug_tail_dial9(char **out, size_t *len);
 int debug_dump_text(char **out, size_t *len);
 
-/* Starts recording for --debug-endpoints: xtc_tail (SCHED and MSG sources,
- * unless XTC_TAIL_ENABLE chose others), xtc_trace and the per-fiber causal
- * ring. Debug cost: xtc_trace serializes its ring writes under a lock. */
+/* Starts recording for --debug-endpoints: xtc_tail (SCHED, MSG and APP
+ * sources, APP being the batch core's "step" events, unless XTC_TAIL_ENABLE
+ * chose others), xtc_trace and the per-fiber causal ring. Debug cost:
+ * xtc_trace serializes its ring writes under a lock. */
 void debug_tail_start(void);
 
 /* Without --debug-endpoints: XTC_TAIL_ENABLE=1|sched|all turns recording on

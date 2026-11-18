@@ -6,7 +6,8 @@
  *   - davros_stats_render prints davros-named gauges (_p50/_p99/_max) and a
  *     _samples_total counter for each, in seconds, from xtc_metrics_iterate,
  *     and stops cleanly on a full buffer;
- *   - /debug/runtime's JSON (xtc_tuning_check captured through xtc_log).
+ *   - /debug/runtime's JSON (xtc_tuning_check captured through xtc_log);
+ *   - a device thread's app event and send carry its registered pseudo-pid.
  */
 #include "test_harness.h"
 #include "api/debug_endpoints.h"
@@ -258,11 +259,96 @@ static void test_pool_window(void) {
     unsetenv("DAVROS_POOL_WINDOW");
 }
 
+/* Device threads in libxtc's traces (report 03): a device job's own
+ * xtc_tail_app event and xtc_send carry the thread's registered pseudo-pid
+ * (xtc_thread_register at its first job), and the tail records the
+ * thread's name. The job here sends its owner a message from the device
+ * thread, as an exclusive job's pieces do. */
+static xtc_pid_t g_owner;
+static void app_event_job(void *arg) {
+    (void)arg;
+    (void)xtc_tail_app(7, 3);
+    (void)xtc_send(g_owner, "piece", 5);
+}
+
+typedef struct { xtc_app_t *app; int done, piece; } Ev;
+
+static void device_events_child(void *arg) {
+    Ev *ev = (Ev *)arg;
+    g_owner = xtc_self();
+    DeviceWorker *dw = device_worker_start("cpu7");
+    device_worker_set_loop(dw, xtc_app_loop(ev->app));
+    if (dw && device_worker_submit(dw, app_event_job, NULL, xtc_self(), 9) == 0) {
+        for (int i = 0; i < 2; i++) {
+            void *m = NULL;
+            size_t sz = 0;
+            if (xtc_recv(&m, &sz, 5LL * 1000000000LL) != XTC_OK) break;
+            if (sz == 5 && memcmp(m, "piece", 5) == 0) ev->piece = 1;
+            if (sz == sizeof(DeviceDone) && ((DeviceDone *)m)->tag == 9) ev->done = 1;
+            xtc_free(m);
+        }
+    }
+    for (int i = 0; i < 200 && !device_worker_idle(dw); i++) (void)xtc_proc_sleep(1000000LL);
+    device_worker_set_loop(dw, NULL);
+    device_worker_stop_join(dw);
+    xtc_app_stop(ev->app);
+}
+
+typedef struct { xtc_pid_t app_pid, spawn_pid; int apps; } TailScan;
+
+static int scan_tail(const xtc_tail_rec_t *r, void *user) {
+    TailScan *t = (TailScan *)user;
+    if (r->source == XTC_TAIL_APP && r->kind == 7 && r->detail == 3) { t->apps++; t->app_pid = r->pid; }
+    if (r->source == XTC_TAIL_SCHED && r->kind == XTC_TAIL_SPAWN && r->pid.loop_id == XTC_LOOP_FOREIGN)
+        t->spawn_pid = r->pid;
+    return 0;
+}
+
+typedef struct { xtc_pid_t owner, sender; } TraceScan;
+
+static int scan_trace(const xtc_trace_rec_t *r, void *user) {
+    TraceScan *t = (TraceScan *)user;
+    if (r->kind == XTC_TRACE_RECV && xtc_pid_eq(r->self, t->owner) && r->detail == 5) t->sender = r->peer;
+    return 0;
+}
+
+static void test_device_thread_identity(void) {
+    TEST_ASSERT_EQ(davros_rt_init(), 0, "init");
+    (void)xtc_tail_reset();
+    (void)xtc_trace_reset();
+    (void)xtc_tail_enable(XTC_TAIL_SCHED | XTC_TAIL_MSG | XTC_TAIL_APP);
+    (void)xtc_trace_enable(1);
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
+    ao.no_tuning_check = 1;
+    Ev ev = { NULL, 0, 0 };
+    TEST_ASSERT_EQ(xtc_app_create(&ao, &ev.app), XTC_OK, "app");
+    if (!ev.app) return;
+    xtc_child_spec_t k = XTC_CHILD_SPEC_INIT;
+    k.name = "owner"; k.fn = device_events_child; k.arg = &ev; k.policy = XTC_RESTART_TEMPORARY;
+    TEST_ASSERT_EQ(xtc_app_start(ev.app, &k, 1), XTC_OK, "start");
+    (void)xtc_app_run(ev.app);
+    xtc_app_destroy(ev.app);
+    TEST_ASSERT(ev.done && ev.piece, "the job's message and its DONE arrived");
+
+    TailScan ts = { XTC_PID_NONE, XTC_PID_NONE, 0 };
+    (void)xtc_tail_read(scan_tail, &ts);
+    TraceScan tr = { g_owner, XTC_PID_NONE };
+    (void)xtc_trace_dump(scan_trace, &tr);
+    TEST_ASSERT_EQ(ts.apps, 1, "one app event from the device job");
+    TEST_ASSERT(ts.app_pid.loop_id == XTC_LOOP_FOREIGN, "the app event carries the thread's pseudo-pid");
+    TEST_ASSERT(xtc_pid_eq(ts.spawn_pid, ts.app_pid), "the tail's SPAWN of that pid names the thread");
+    TEST_ASSERT(xtc_pid_eq(tr.sender, ts.app_pid), "xtc_trace names the device thread as the sender");
+    xtc_tail_disable();
+    (void)xtc_trace_enable(0);
+    davros_rt_shutdown();
+}
+
 int main(void) {
     printf("=== libxtc stats (runtime/rt_stats) ===\n");
     RUN_TEST(test_records_and_render);
     RUN_TEST(test_pool_window);
     RUN_TEST(test_debug_runtime);
     RUN_TEST(test_tail_spill);
+    RUN_TEST(test_device_thread_identity);
     TEST_SUMMARY();
 }

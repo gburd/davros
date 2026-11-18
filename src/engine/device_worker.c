@@ -75,6 +75,7 @@ static int report_done(void *arg) {
 
 static void *device_main(void *arg) {
     DeviceWorker *dw = (DeviceWorker *)arg;
+    int registered = 0;
     for (;;) {
         (void)xtc_notify_wait(dw->go, -1);   /* a plain thread: spins briefly, then a condvar */
         DeviceJob *j = (DeviceJob *)atomic_exchange(&dw->job, (uintptr_t)0);
@@ -82,6 +83,12 @@ static void *device_main(void *arg) {
             if (atomic_load(&dw->stopping)) break;
             continue;
         }
+        /* The thread's identity in libxtc's traces: its sends and its
+         * xtc_tail_app events carry a pseudo-pid, and the tail records its
+         * name. At the first job, not at start: the server turns the tail on
+         * after it starts the device threads, and the name is recorded only
+         * while the tail is on. */
+        if (!registered) registered = xtc_thread_register(dw->name, NULL) == XTC_OK;
         int64_t t0 = xtc_clock_mono();
         xtc_hist_record(davros_stats.handoff, t0 - j->t_submit);
         /* tests and fault injection: a step about to run on the device */

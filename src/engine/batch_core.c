@@ -13,6 +13,7 @@
 #include "kv_cache/kv_strategy.h"
 
 #include <xtc_sync.h>
+#include <xtc_tail.h>
 
 #include <limits.h>
 #include <stdint.h>
@@ -766,6 +767,11 @@ static double now_s(void) {
     return (double)xtc_clock_mono() * 1e-9;
 }
 
+/* xtc_tail application event: a step planned on this (device) thread, the
+ * detail its rows. Recorded only while the tail's APP source is on
+ * (--debug-endpoints); one relaxed load otherwise. */
+#define TAIL_STEP 1u
+
 /* DAVROS_STEP_TRACE=1: where a device step's host time goes between the
  * fence and the next begin (collect, the sessions' sampling, boundary and
  * plan, begin: inputs, record or replay, submit), summed and printed every
@@ -796,6 +802,7 @@ static int part_device(const BatchCore *bc, int p) {
 static void step_cpu(BatchCore *bc) {
     Group *gr = &bc->grp[0];
     if (plan(bc, 0) == 0) return;
+    (void)xtc_tail_app(TAIL_STEP, (uint64_t)gr->rows);
     double t0 = now_s();
     TernaryError err = TN_OK;
     float *single = NULL;
@@ -1074,6 +1081,7 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
             }
             if (bc->mu) (void)xtc_amutex_unlock(bc->mu);
             if (!go) return 0;
+            (void)xtc_tail_app(TAIL_STEP, (uint64_t)gr->rows);
             resumed = 0;
             gr->stage = gr->p0;
             gr->t_plan = now_s();
@@ -1315,6 +1323,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         (opt->routes > 1 && (!opt->route_part || !opt->route_slot || !opt->route_t1 || !opt->route_tn)))
         return NULL;
     BatchCore *bc = (BatchCore *)calloc(1, sizeof(*bc));
+    (void)xtc_tail_app_name(TAIL_STEP, "step");
     if (!bc) return NULL;
     const char *trace = getenv("DAVROS_ROUTE_TRACE");
     g_route_trace = trace && trace[0] == '1';
