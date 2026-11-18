@@ -403,8 +403,11 @@ TernaryError transformer_forward_batch(const int *tokens, int pos, int n_tokens,
  * states[k]'s own KV. */
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc) {
   if (!w || dist_plan_active() || w->q35_is_q2_0_model || w->nemo) return 0;
-  if (mc && (moe_is_recurrent(mc) || mc->has_linear_attn || mc->is_ssm))
-    return 0;
+  /* Mamba runs its rows per sequence in order (mamba_block_forward_rows);
+   * Qwen3.5's linear attention and the Nemotron-H hybrid stack have no
+   * rows path yet. */
+  if (mc && (mc->has_linear_attn || mc->is_nemotron_h)) return 0;
+  if (mc && mc->is_ssm && !w->mamba) return 0;
   return 1;
 }
 
@@ -453,6 +456,11 @@ TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in
   }
   if (x_in && x_in != sb->x) memcpy(sb->x, x_in, (size_t)n_tokens * dim * sizeof(float));
   for (int l = 0; l < cfg->n_layers; l++) {
+    if (mc && mc->is_ssm) {
+      TernaryError err = mamba_block_forward_rows(sb, states, pos_arr, n_tokens, w->mamba, cfg, l, tp);
+      if (err != TN_OK) return err;
+      continue;
+    }
     TernaryError err = attention_forward_multi(states, pos_arr, sb, w, cfg, mc, l, n_tokens, tp);
     if (err != TN_OK) return err;
     err = ffn_forward_batch(states[0], sb, w, cfg, mc, l, n_tokens, tp);

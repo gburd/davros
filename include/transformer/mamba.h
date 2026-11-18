@@ -17,14 +17,16 @@
  * format the dense path supports works here too.
  *
  * Recurrent: state lives in RunState.mamba and is reset when position 0 is
- * processed. Features that rewind or batch positions (prefix cache, prompt
- * store, speculative decoding) are disabled via moe_is_recurrent().
+ * processed. Features that rewind positions (prefix cache, prompt store,
+ * speculative decoding) are disabled via moe_is_recurrent().
  */
 
 #include "core/config.h"
 #include "core/error.h"
 #include "core/moe_config.h"
 #include "core/platform.h"
+#include "core/run_state.h"
+#include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
 
 typedef struct MambaWeights {
@@ -63,5 +65,21 @@ void         mamba_state_reset(MambaState *ms);
 void mamba_block_forward(float *x, float *xb, float *xb2, MambaState *ms,
                          const MambaWeights *mw, const Config *cfg, const MoEConfig *mc,
                          int layer, int pos, ThreadPool *tp);
+
+/*
+ * One Mamba block for n_rows rows of sb->x in place (2026-11-17): row k
+ * belongs to states[k] (its ->mamba) at position pos_arr[k]. Rows of one
+ * state must be consecutive positions in order (a prefill chunk); rows of
+ * different states are separate sequences decoding together. The in, x, dt
+ * and out projections run once over all rows; the conv and the scan run per
+ * channel with the rows in order, so each state's recurrence sees its
+ * positions in order. A row at position 0 clears its state's layer first.
+ * Uses sb->xb and sb->xb2. With Q8_0 or F32 projections a row gets
+ * mamba_block_forward()'s bits; F16 projections take the batched F16
+ * kernel, whose sums round differently from the one-row kernel's.
+ */
+TernaryError mamba_block_forward_rows(SpecBatchScratch *sb, RunState *const *states,
+                                      const int *pos_arr, int n_rows, const MambaWeights *mw,
+                                      const Config *cfg, int layer, ThreadPool *tp);
 
 #endif /* TN_MAMBA_H */

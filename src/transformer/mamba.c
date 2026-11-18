@@ -2,6 +2,8 @@
 #include "transformer/dense_matmul_dispatch.h"
 #include "math/simd_dispatch.h"
 #include "memory/aligned_alloc.h"
+#include "memory/thread_buf.h"
+#include "core/run_state.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,6 +93,29 @@ void mamba_state_reset(MambaState *ms) {
 static inline float silu(float v) { return v / (1.0f + expf(-v)); }
 static inline float softplus(float v) { return v > 20.0f ? v : log1pf(expf(v)); }
 
+/* One channel's causal conv1d step on its rolling state st[dc - 1]: returns
+ * SiLU(conv) and shifts u into the state. The one-row and the rows path both
+ * call this and scan_step(), so a row gets the same bits on either. */
+static inline float conv_step(float *st, const float *wc, float bias, float u, int dc) {
+    float acc = bias;
+    for (int k = 0; k < dc - 1; k++) acc += wc[k] * st[k];
+    acc += wc[dc - 1] * u;
+    for (int k = 0; k < dc - 2; k++) st[k] = st[k + 1];
+    if (dc > 1) st[dc - 2] = u;
+    return silu(acc);
+}
+
+/* One channel's selective-scan step on its state s[ds]: returns s.C + D u. */
+static inline float scan_step(float *s, const float *a, const float *B, const float *C, int ds,
+                              float dt, float xu, float d) {
+    float yc = 0.0f;
+    for (int n = 0; n < ds; n++) {
+        s[n] = s[n] * expf(dt * a[n]) + dt * B[n] * xu;
+        yc += s[n] * C[n];
+    }
+    return yc + d * xu;
+}
+
 void mamba_block_forward(float *x, float *xb, float *xb2, MambaState *ms,
                          const MambaWeights *mw, const Config *cfg, const MoEConfig *mc,
                          int layer, int pos, ThreadPool *tp) {
@@ -113,16 +138,9 @@ void mamba_block_forward(float *x, float *xb, float *xb2, MambaState *ms,
     /* depthwise causal conv1d with rolling state, then SiLU */
     float *cst = ms->conv_state + (size_t)layer * di * cw;
     const float *cwgt = mw->conv_w[layer], *cb = mw->conv_b[layer];
-    for (int c = 0; c < di; c++) {
-        float *st = cst + (size_t)c * cw;
-        const float *wc = cwgt + (size_t)c * dc;
-        float acc = cb ? cb[c] : 0.0f;
-        for (int k = 0; k < dc - 1; k++) acc += wc[k] * st[k];
-        acc += wc[dc - 1] * u[c];
-        for (int k = 0; k < dc - 2; k++) st[k] = st[k + 1];
-        if (dc > 1) st[dc - 2] = u[c];
-        ms->xc[c] = silu(acc);
-    }
+    for (int c = 0; c < di; c++)
+        ms->xc[c] = conv_step(cst + (size_t)c * cw, cwgt + (size_t)c * dc, cb ? cb[c] : 0.0f,
+                              u[c], dc);
 
     /* x-projection -> [dt_r | B | C]; dt = softplus(W_dt dt_r + b) */
     tn_dense_matmul_dispatch(ms->xdb, ms->xc, mw->x_proj[layer], mw->x_type[layer], di, dr + 2 * ds, tp);
@@ -134,18 +152,109 @@ void mamba_block_forward(float *x, float *xb, float *xb2, MambaState *ms,
     float *sst = ms->ssm_state + (size_t)layer * di * ds;
     for (int c = 0; c < di; c++) {
         float dt = softplus(ms->dt[c] + (dtb ? dtb[c] : 0.0f));
-        float xu = ms->xc[c];
-        float *s = sst + (size_t)c * ds;
-        const float *a = A + (size_t)c * ds;
-        float yc = 0.0f;
-        for (int n = 0; n < ds; n++) {
-            s[n] = s[n] * expf(dt * a[n]) + dt * B[n] * xu;
-            yc += s[n] * C[n];
-        }
-        yc += Dv[c] * xu;
+        float yc = scan_step(sst + (size_t)c * ds, A + (size_t)c * ds, B, C, ds, dt, ms->xc[c],
+                             Dv[c]);
         ms->y[c] = yc * silu(z[c]);
     }
 
     tn_dense_matmul_dispatch(xb2, ms->y, mw->out_proj[layer], mw->out_type[layer], di, dim, tp);
     tn_vec_add(x, x, xb2, dim);
+}
+
+/* ── Rows of several sequences (2026-11-17, ROADMAP 3.1) ─────────────────── */
+
+/* [rows][2 di | di | dr + 2 ds | dr | di | di] floats: xz, xc, xdb, dt_r, dt, y */
+static TN_THREAD_LOCAL TnThreadBuf s_mamba_rows_buf;
+
+typedef struct {
+    RunState *const *states;
+    const MambaWeights *mw;
+    int layer, n, di, ds, dc, dr;
+    const float *xz, *xdb, *dt;
+    float *xc, *y;
+} MambaRowsArgs;
+
+/* Channels [start, end): every row's conv step, rows in order, so rows of one
+ * sequence update its conv state in position order. Channels are independent. */
+static void rows_conv_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const MambaRowsArgs *a = (const MambaRowsArgs *)arg;
+    const int di = a->di, dc = a->dc, cw = dc > 1 ? dc - 1 : 1;
+    const float *cwgt = a->mw->conv_w[a->layer], *cb = a->mw->conv_b[a->layer];
+    for (int c = start; c < end; c++)
+        for (int k = 0; k < a->n; k++) {
+            float *st = a->states[k]->mamba->conv_state + ((size_t)a->layer * di + c) * cw;
+            a->xc[(size_t)k * di + c] = conv_step(st, cwgt + (size_t)c * dc, cb ? cb[c] : 0.0f,
+                                                  a->xz[(size_t)k * 2 * di + c], dc);
+        }
+}
+
+/* Channels [start, end): every row's scan step, rows in order, gated by SiLU(z). */
+static void rows_scan_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const MambaRowsArgs *a = (const MambaRowsArgs *)arg;
+    const int di = a->di, ds = a->ds, dr = a->dr, w = dr + 2 * ds;
+    const float *A = a->mw->A[a->layer], *Dv = a->mw->D[a->layer], *dtb = a->mw->dt_b[a->layer];
+    for (int c = start; c < end; c++)
+        for (int k = 0; k < a->n; k++) {
+            float *sst = a->states[k]->mamba->ssm_state + ((size_t)a->layer * di + c) * ds;
+            const float *B = a->xdb + (size_t)k * w + dr, *C = B + ds;
+            float dt = softplus(a->dt[(size_t)k * di + c] + (dtb ? dtb[c] : 0.0f));
+            float yc = scan_step(sst, A + (size_t)c * ds, B, C, ds, dt, a->xc[(size_t)k * di + c],
+                                 Dv[c]);
+            a->y[(size_t)k * di + c] = yc * silu(a->xz[(size_t)k * 2 * di + di + c]);
+        }
+}
+
+TernaryError mamba_block_forward_rows(SpecBatchScratch *sb, RunState *const *states,
+                                      const int *pos_arr, int n_rows, const MambaWeights *mw,
+                                      const Config *cfg, int layer, ThreadPool *tp) {
+    if (!sb || !states || !pos_arr || n_rows <= 0 || !mw) return TN_ERR_INVALID_ARGS;
+    const MambaState *m0 = states[0]->mamba;
+    for (int k = 0; k < n_rows; k++)
+        if (!states[k]->mamba) return TN_ERR_INVALID_ARGS;
+    const int dim = cfg->dim, di = m0->d_inner, ds = m0->d_state, dc = m0->d_conv;
+    const int dr = m0->dt_rank, cw = dc > 1 ? dc - 1 : 1, xw = dr + 2 * ds;
+    const size_t nr = (size_t)n_rows;
+    float *xz = (float *)tn_thread_buf(&s_mamba_rows_buf,
+                                       nr * (size_t)(5 * di + xw + dr) * sizeof(float));
+    if (!xz) return TN_ERR_OOM;
+    float *xc = xz + nr * 2 * (size_t)di, *xdb = xc + nr * (size_t)di;
+    float *dtr = xdb + nr * (size_t)xw, *dt = dtr + nr * (size_t)dr, *y = dt + nr * (size_t)di;
+
+    /* Step 1: a row at position 0 starts its sequence: clear that state's
+     * layer (rows of one state come in position order, so before any of its
+     * rows run). */
+    for (int k = 0; k < n_rows; k++) {
+        if (pos_arr[k] != 0) continue;
+        MambaState *ms = states[k]->mamba;
+        memset(ms->conv_state + (size_t)layer * di * cw, 0, (size_t)di * cw * sizeof(float));
+        memset(ms->ssm_state + (size_t)layer * di * ds, 0, (size_t)di * ds * sizeof(float));
+    }
+
+    /* Step 2: norm and in-projection over all rows -> [u | z] per row. */
+    for (int k = 0; k < n_rows; k++)
+        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim, mw->norm[layer], dim,
+                   cfg->rms_norm_eps);
+    tn_dense_matmul_dispatch_batch(xz, sb->xb, mw->in_proj[layer], mw->in_type[layer], dim,
+                                   2 * di, n_rows, tp);
+
+    /* Step 3: conv per channel, then the x and dt projections over all rows. */
+    MambaRowsArgs a = { states, mw, layer, n_rows, di, ds, dc, dr, xz, xdb, dt, xc, y };
+    if (tp) threadpool_dispatch_chunked(tp, rows_conv_task, &a, di, 0);
+    else    rows_conv_task(&a, 0, 0, di);
+    tn_dense_matmul_dispatch_batch(xdb, xc, mw->x_proj[layer], mw->x_type[layer], di, xw,
+                                   n_rows, tp);
+    for (int k = 0; k < n_rows; k++)
+        memcpy(dtr + (size_t)k * dr, xdb + (size_t)k * xw, (size_t)dr * sizeof(float));
+    tn_dense_matmul_dispatch_batch(dt, dtr, mw->dt_proj[layer], mw->dt_type[layer], dr, di,
+                                   n_rows, tp);
+
+    /* Step 4: the scan per channel, then the out-projection and residual. */
+    if (tp) threadpool_dispatch_chunked(tp, rows_scan_task, &a, di, 0);
+    else    rows_scan_task(&a, 0, 0, di);
+    tn_dense_matmul_dispatch_batch(sb->xb2, y, mw->out_proj[layer], mw->out_type[layer], di, dim,
+                                   n_rows, tp);
+    tn_vec_add(sb->x, sb->x, sb->xb2, n_rows * dim);
+    return TN_OK;
 }

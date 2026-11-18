@@ -12,6 +12,7 @@
  */
 
 #include "core/run_state.h"
+#include "transformer/mamba.h"
 #include "math/rope.h"
 #include "memory/aligned_alloc.h"
 #include <stdlib.h>
@@ -98,11 +99,12 @@ void qwen3moe_run_state_free(RunState *s, const Config *cfg) {
 
 TernaryError run_state_alloc_model(RunState *s, const Config *cfg, const MoEConfig *mc,
                                    int max_seq_len) {
-    int wide = mc && mc->has_qk_norm;
-    TernaryError e = run_state_alloc_ex(s, cfg, max_seq_len, wide);
+    int wide = mc && mc->has_qk_norm, ssm = mc && mc->is_ssm;
+    TernaryError e = run_state_alloc_ex(s, cfg, max_seq_len, wide || ssm);
     if (e != TN_OK) return e;
     if (wide) e = qwen3moe_run_state_alloc(s, cfg, mc, max_seq_len);
     else if (mc && mc->has_mla) e = mla_run_state_alloc(s, cfg, mc, max_seq_len);
+    else if (ssm) e = mamba_state_alloc(&s->mamba, cfg->n_layers, mc);
     if (e != TN_OK) run_state_free(s);
     return e;
 }

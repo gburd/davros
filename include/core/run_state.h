@@ -302,7 +302,8 @@ void qwen3moe_run_state_free(RunState *s, const Config *cfg);
  * (transformer_forward_multi_supported): run_state_alloc(), or, when
  * mc->has_qk_norm, the wide-head Qwen3 attention state
  * (qwen3moe_run_state_alloc) in place of the generic KV cache, or, when
- * mc->has_mla, the generic cache plus the MLA caches (mla_run_state_alloc).
+ * mc->has_mla, the generic cache plus the MLA caches (mla_run_state_alloc),
+ * or, when mc->is_ssm, the Mamba state (mamba_state_alloc) and no KV cache.
  * Free with run_state_free_model() and the same mc. */
 TernaryError run_state_alloc_model(RunState *s, const Config *cfg, const MoEConfig *mc,
                                    int max_seq_len);

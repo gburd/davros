@@ -1,13 +1,18 @@
 /*
  * tests/test_mamba.c — Phase 22-SSM Mamba block on a tiny synthetic model:
  * state reset at pos 0, recurrence actually carries history, conv/scan
- * against a scalar re-derivation, and allocation guards.
+ * against a scalar re-derivation, allocation guards, and rows of several
+ * sequences in one call (mamba_block_forward_rows) against each sequence
+ * stepped alone.
  */
 #include "test_harness.h"
 #include "transformer/mamba.h"
 #include "core/weights.h"
 #include "math/simd_dispatch.h"
 #include "sampling/rng.h"
+#include "core/run_state.h"
+#include "speculative/spec_scratch.h"
+#include "threading/thread_pool.h"
 
 #define DIM 8
 #define DI 6
@@ -131,10 +136,88 @@ static void test_alloc_guards(void) {
     mamba_state_free(NULL); mamba_weights_free(NULL);
 }
 
+/* A decodes position 3 and B position 1 on their own histories while C
+ * prefills positions 0 and 1 (its state holding an earlier request), all in
+ * one rows call; each row must equal its
+ * sequence stepped alone with mamba_block_forward (the same bits: F32
+ * projections), and each state must be left where stepping alone leaves it
+ * (checked by one more single step). Run unpooled and on a 2-thread pool. */
+static void test_rows_match_single(void) {
+    Tiny t; tiny_fill(&t, 23);
+    Config cfg; memset(&cfg, 0, sizeof(cfg));
+    cfg.dim = DIM; cfg.n_layers = 1; cfg.rms_norm_eps = 1e-5f; cfg.hidden_dim = DI;
+    cfg.n_heads = 1; cfg.n_kv_heads = 1; cfg.vocab_size = 4;
+    MoEConfig mc = tiny_mc();
+    MambaWeights *mw = NULL;
+    TEST_ASSERT_EQ(mamba_weights_alloc(&mw, 1), TN_OK, "weights alloc");
+    bind(mw, &t);
+    float in[8 * DIM]; unsigned long long r; rng_seed(&r, 9);
+    for (int i = 0; i < 8 * DIM; i++) in[i] = rng_float(&r) - 0.5f;
+    SpecBatchScratch sb;
+    TEST_ASSERT_EQ(spec_batch_scratch_alloc(&sb, &cfg, 4), TN_OK, "scratch for 4 rows");
+    ThreadPool *tp2 = threadpool_create(2);
+    for (int pass = 0; pass < 2; pass++) {
+        ThreadPool *tp = pass ? tp2 : NULL;
+        RunState ref[3], mul[3];
+        memset(ref, 0, sizeof(ref)); memset(mul, 0, sizeof(mul));
+        for (int i = 0; i < 3; i++) {
+            TEST_ASSERT_EQ(mamba_state_alloc(&ref[i].mamba, 1, &mc), TN_OK, "ref state");
+            TEST_ASSERT_EQ(mamba_state_alloc(&mul[i].mamba, 1, &mc), TN_OK, "rows state");
+        }
+        /* histories: A = in[0..2], B = in[3]; the same on both sides */
+        float x[DIM], xb[DIM], xb2[DIM];
+        for (int side = 0; side < 2; side++) {
+            RunState *st = side ? mul : ref;
+            for (int p = 0; p < 3; p++) {
+                memcpy(x, in + p * DIM, sizeof(x));
+                mamba_block_forward(x, xb, xb2, st[0].mamba, mw, &cfg, &mc, 0, p, tp);
+            }
+            memcpy(x, in + 3 * DIM, sizeof(x));
+            mamba_block_forward(x, xb, xb2, st[1].mamba, mw, &cfg, &mc, 0, 0, tp);
+            /* C's slot ran an earlier request: its pos-0 row must clear it */
+            for (int p = 0; p < 2; p++) {
+                memcpy(x, in + (1 + p) * DIM, sizeof(x));
+                mamba_block_forward(x, xb, xb2, st[2].mamba, mw, &cfg, &mc, 0, p, tp);
+            }
+        }
+        /* the step: A pos 3 <- in[4], B pos 1 <- in[5], C pos 0, 1 <- in[6], in[7] */
+        const int row_seq[4] = {0, 1, 2, 2}, row_pos[4] = {3, 1, 0, 1};
+        float want[4][DIM];
+        for (int k = 0; k < 4; k++) {
+            memcpy(want[k], in + (4 + k) * DIM, sizeof(want[k]));
+            mamba_block_forward(want[k], xb, xb2, ref[row_seq[k]].mamba, mw, &cfg, &mc, 0,
+                                row_pos[k], tp);
+        }
+        RunState *states[4] = {&mul[0], &mul[1], &mul[2], &mul[2]};
+        memcpy(sb.x, in + 4 * DIM, 4 * DIM * sizeof(float));
+        TEST_ASSERT_EQ(mamba_block_forward_rows(&sb, states, row_pos, 4, mw, &cfg, 0, tp), TN_OK,
+                       "rows call");
+        TEST_ASSERT(memcmp(sb.x, want, sizeof(want)) == 0,
+                    pass ? "rows of 3 sequences == each stepped alone (bits; 2-thread pool)"
+                         : "rows of 3 sequences == each stepped alone (bits)");
+        /* one more single step on every sequence: the states match too */
+        int states_ok = 1;
+        for (int i = 0; i < 3; i++) {
+            float a[DIM], b[DIM];
+            memcpy(a, in, sizeof(a)); memcpy(b, in, sizeof(b));
+            const int next = i == 0 ? 4 : 2;
+            mamba_block_forward(a, xb, xb2, ref[i].mamba, mw, &cfg, &mc, 0, next, tp);
+            mamba_block_forward(b, xb, xb2, mul[i].mamba, mw, &cfg, &mc, 0, next, tp);
+            states_ok &= memcmp(a, b, sizeof(a)) == 0;
+        }
+        TEST_ASSERT(states_ok, "the rows call leaves every sequence's state as stepping alone does");
+        for (int i = 0; i < 3; i++) { mamba_state_free(ref[i].mamba); mamba_state_free(mul[i].mamba); }
+    }
+    threadpool_destroy(tp2);
+    spec_batch_scratch_free(&sb);
+    mamba_weights_free(mw);
+}
+
 int main(void) {
     tn_simd_init();
     printf("=== Mamba SSM (Phase 22-SSM) Tests ===\n");
     RUN_TEST(test_matches_scalar_reference);
     RUN_TEST(test_alloc_guards);
+    RUN_TEST(test_rows_match_single);
     TEST_SUMMARY();
 }

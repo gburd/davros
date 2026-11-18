@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-17 — Mamba rows across sequences (ROADMAP 3.1)
+- `mamba_block_forward_rows()` (transformer/mamba.c): row k is `states[k]->mamba` at
+  `pos_arr[k]`. The in, x, dt and out projections run once over all rows
+  (`tn_dense_matmul_dispatch_batch`); the conv and the selective scan run per channel over the
+  pool with the rows in order, so a state's rows (a prefill chunk) update it in position
+  order. A row at position 0 clears its state's layer first. The one-row and the rows path
+  share `conv_step()`/`scan_step()`; Q8_0/F32 projections give a row the one-row bits, F16 the
+  batched F16 kernel's rounding (greedy text unchanged on mamba-130m F16).
+- `transformer_forward_multi_supported()` allows Mamba (it stays `moe_is_recurrent()`, so the
+  prefix cache, prompt store and speculative decoding stay off); `run_state_alloc_model()`
+  gives a Mamba slot the SSM state and no KV; batch_core slots are not paged for Mamba;
+  cpu_backend parts refuse it. Qwen3.5 (linear attention) stays refused.
+- mamba-130m on arnold: CLI greedy text identical to master (F16 and Q8_0);
+  e2e_mamba_reference 2/2; e2e_parallel N=4 6/9 for both files: the parallel text equals the
+  sequential server's; the three checks that need a prompt cache or the paged pool do not
+  apply to a recurrent model.
+
 ### 2026-11-17 — MLA (DeepSeek-V2) through the multi-sequence row path (ROADMAP 3.1)
 - `mla_attention_forward_rows()` replaces `mla_attention_forward_batch()` (one state, n
   consecutive positions) with the rows form the dense and Qwen3 paths have: row k is
