@@ -38,6 +38,7 @@ static __inline int tn__setenv(const char *name, const char *value, int overwrit
 
 /* mkdtemp: fill the trailing XXXXXX and create the directory, as POSIX. */
 #include <direct.h>
+#include <io.h>
 static __inline char *tn__mkdtemp(char *tmpl) {
     if (_mktemp_s(tmpl, strlen(tmpl) + 1) != 0) return NULL;
     return _mkdir(tmpl) == 0 ? tmpl : NULL;
