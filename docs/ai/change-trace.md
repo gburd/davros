@@ -1,9 +1,30 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-17. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — Windows build and run with MSVC (ROADMAP 4.3, wip/windows)
+- CMake builds libxtc from its own sources under MSVC (its compat pthread/unistd/sched shims and
+  hand-written xtc_config.h, MASM or armasm64 fcontext) instead of configure/make; C11 with
+  /experimental:c11atomics, /utf-8, /STACK:8 MiB.
+- Portability through libxtc where it has the API: clocks and sleeps (xtc_clock_mono,
+  xtc_sleep_ns), CPU count (xtc_ncpus), temp files and directories (xtc_fs_*), RPC connect
+  (xtc_net_dial), threads (its compat pthread over SRWLOCK/CONDITION_VARIABLE, so the SIMD pool
+  runs unchanged). Own code where it has none: core/compat.h (strcasecmp, strtok_r, setenv,
+  gmtime_r, strcasestr, mkdtemp), davros_rt_thread_create (runtime/thread_mask.c: the
+  fault-signal-keeping mask on POSIX, a plain create on Windows), core/x86_cpuid.h (__cpuidex,
+  _xgetbv), conn_io Winsock helpers, LoadLibrary for modules, SetConsoleCtrlHandler for
+  --server shutdown, mapped_file_willneed (posix_madvise / PrefetchVirtualMemory),
+  dv_fence_wait (one copy of the fence wait).
+- Off on Windows: the agent exec tool (no fork, no /bin), saving the config file (no mkdir -p /
+  atomic rename port yet), sync_file fences (Vulkan waits in submit).
+- Verified: wina (ARM64) Paris and --server; wini (x64) Paris (AVX-VNNI, 68 tok/s 1T 135M),
+  --server chat + SSE, Ctrl-Break exit 0 in 63 ms; wini ctest 91/118 with 26 POSIX-only tests
+  not built yet. Linux: floki gcc release/test/debug 128 binaries, arnold clang release/debug,
+  e2e suites as before (two e2e failures shared with master on floki).
+- tools/npu_roundtrip.c: Level Zero VPU command-queue round trip -> persistent waiter ->
+  xtc_future (not inference).
 ### 2026-11-17 — The block cache keys by a LoRA adapter's id, not its address
 - `LoRAWeights.id` (core/lora.h): `lora_load` hands out a process-wide counter from 1; the batch
   core's `cache_extra` keys the block prefix cache by it (0: no adapter). A pointer can be reused

@@ -3,7 +3,35 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-17.
+> Last updated: 2026-11-18.
+
+### 2026-11-18 — Windows: three GGUFHeaders on main()'s 1 MiB stack
+- The first davros.exe on Windows (MSVC, ARM64) died before printing anything with 0xC00000FD
+  (stack overflow). main() keeps a GGUFHeader (1.5 MB: fixed metadata and tensor tables) and
+  a DraftModel and a PrmModel, each holding another, on its stack: about 4.6 MB. Linux gives
+  the main thread 8 MiB, Windows 1 MiB, so Linux never noticed.
+- Fix: MSVC builds link with /STACK:8388608 (a0ba39d). Moving the headers to the heap is the
+  real fix; it touches the loader's ownership rules and is left for later.
+- Prevention: a struct of more than a few KiB is a heap object; check sizeof of new locals in
+  main() and the loaders.
+
+### 2026-11-18 — Windows: libxtc runtime init failed on a NOSYS stack reclaim
+- davros_rt_init() returned the first libxtc error, and on Windows xtc_stack_reclaim_enable()
+  is XTC_E_NOSYS (Win32 fibers have no reclaim). The server ran without the runtime settings,
+  the CLI skipped its update check, and --rpc-worker would not have started.
+- Fix: NOSYS from the reclaim (an optimization) is ignored (9148312).
+- Prevention: an optional libxtc feature that is XTC_E_NOSYS on a platform is checked as such;
+  only a required one fails the init.
+
+### 2026-11-18 — Tests assumed /tmp, raise(SIGSEGV) faults and 2 ms sleeps
+- On Windows five tests wrote to /tmp (test_lora and test_rag then dereferenced a NULL FILE),
+  test_engine_restart's faults were CRT signals that libxtc's vectored exception handler never
+  sees (the process exited 3), and its fake device job slept 2 ms per piece, which is a whole
+  15.6 ms timer tick there: the 2.2 s job took 17 s and timed out the hang test.
+- Fix (c08b0bb): tn_test_tmp() in the harness (%TEMP% on Windows); RaiseException(ACCESS_
+  VIOLATION) on Windows; pieces paced by the clock.
+- Prevention: tests take temp paths from the harness, fault with what the platform's guard
+  catches, and pace by deadlines, not by counting sleeps.
 
 ### 2026-11-17 — The block cache keyed a LoRA adapter by its address
 - `cache_extra()` (batch_core.c) used the active `LoRAWeights *` as the block cache's extra key.
