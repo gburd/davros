@@ -14,4 +14,9 @@
  * authorization_header_value may be NULL (header absent). */
 int auth_check_request(const AuthConfig *cfg, const char *authorization_header_value);
 
+/* The owner of what an authorized request stores (the /v1/responses store):
+ * the SHA-256 hex of its Authorization value when the server has an API
+ * key, "" when it has none. owner gets 65 bytes. */
+void auth_request_owner(const AuthConfig *cfg, const char *authorization_header_value, char owner[65]);
+
 #endif /* TN_AUTH_H */

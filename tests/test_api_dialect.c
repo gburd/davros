@@ -4,6 +4,7 @@
  * documented order, and the bounded store behind previous_response_id.
  */
 #include "api/api_dialect.h"
+#include "api/auth.h"
 #include "api/json_value.h"
 #include "test_harness.h"
 
@@ -229,11 +230,11 @@ static void test_store(void) {
     char id[32];
     for (int i = 0; i < RESP_STORE_MAX + 10; i++) {
         snprintf(id, sizeof(id), "resp-%d", i);
-        resp_store_put(id, "[]");
+        resp_store_put(id, NULL, "[]");
     }
-    char *first = resp_store_get("resp-0"), *kept = resp_store_get("resp-10"), *last = NULL;
+    char *first = resp_store_get("resp-0", NULL), *kept = resp_store_get("resp-10", ""), *last = NULL;
     snprintf(id, sizeof(id), "resp-%d", RESP_STORE_MAX + 9);
-    last = resp_store_get(id);
+    last = resp_store_get(id, NULL);
     TEST_ASSERT(!first && kept && last, "the store keeps the newest RESP_STORE_MAX, oldest dropped");
     free(first); free(kept); free(last);
     /* The byte bound: two halves fit, a third pushes the oldest out. */
@@ -242,13 +243,38 @@ static void test_store(void) {
     memset(big, 'x', half);
     big[half] = '\0';
     resp_store_clear();
-    resp_store_put("a", big);
-    resp_store_put("b", big);
-    resp_store_put("c", big);
-    char *a = resp_store_get("a"), *b = resp_store_get("b"), *c = resp_store_get("c");
+    resp_store_put("a", NULL, big);
+    resp_store_put("b", NULL, big);
+    resp_store_put("c", NULL, big);
+    char *a = resp_store_get("a", NULL), *b = resp_store_get("b", NULL), *c = resp_store_get("c", NULL);
     TEST_ASSERT(!a && b && c, "the store stays under RESP_STORE_MAX_BYTES");
     free(a); free(b); free(c);
     free(big);
+    resp_store_clear();
+}
+
+/* Review F1: a stored conversation is read back only under the API key
+ * that stored it; another key's request (or one without a key) gets
+ * nothing, as for an unknown id. */
+static void test_store_owner(void) {
+    AuthConfig auth;
+    memset(&auth, 0, sizeof(auth));
+    auth.api_key = "k1";
+    char k1[65], k2[65], none[65];
+    auth_request_owner(&auth, "Bearer k1", k1);
+    auth_request_owner(&auth, "Bearer k2", k2);
+    auth_request_owner(&auth, NULL, none);
+    TEST_ASSERT(strlen(k1) == 64 && strcmp(k1, k2) != 0 && none[0] == '\0', "two keys, two owners");
+    auth.api_key = NULL;
+    auth_request_owner(&auth, "Bearer k1", none);
+    TEST_ASSERT(none[0] == '\0', "no server key: every request owns \"\"");
+    resp_store_clear();
+    resp_store_put("resp-a", k1, "[{\"role\":\"user\",\"content\":\"secret\"}]");
+    char *mine = resp_store_get("resp-a", k1), *theirs = resp_store_get("resp-a", k2);
+    char *anon = resp_store_get("resp-a", NULL);
+    TEST_ASSERT(mine && strstr(mine, "secret"), "the storing key reads its conversation");
+    TEST_ASSERT(!theirs && !anon, "another key, or none, does not");
+    free(mine); free(theirs); free(anon);
     resp_store_clear();
 }
 
@@ -258,5 +284,6 @@ int main(void) {
     RUN_TEST(test_messages_request);
     RUN_TEST(test_reply_events);
     RUN_TEST(test_store);
+    RUN_TEST(test_store_owner);
     TEST_SUMMARY();
 }

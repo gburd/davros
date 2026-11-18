@@ -4,6 +4,7 @@
  */
 
 #include "api/auth.h"
+#include "core/sha256.h"
 #include <string.h>
 
 #define BEARER_PREFIX "Bearer "
@@ -35,4 +36,15 @@ int auth_check_request(const AuthConfig *cfg, const char *authorization_header_v
     const char *presented = authorization_header_value + prefix_len;
     return constant_time_eq(presented, strlen(presented),
                              cfg->api_key, strlen(cfg->api_key));
+}
+
+void auth_request_owner(const AuthConfig *cfg, const char *authorization_header_value, char owner[65]) {
+    owner[0] = '\0';
+    if (!cfg || !cfg->api_key || !authorization_header_value) return;
+    Sha256 s;
+    unsigned char d[32];
+    sha256_init(&s);
+    sha256_update(&s, authorization_header_value, strlen(authorization_header_value));
+    sha256_final(&s, d);
+    sha256_to_hex(d, owner);
 }

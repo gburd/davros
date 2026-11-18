@@ -17,7 +17,10 @@
  *
  * Responses' previous_response_id needs the earlier turns: a bounded store
  * keeps each finished response's conversation (the chat messages it was
- * given plus its own output) under its id, oldest dropped first.
+ * given plus its own output) under its id, oldest dropped first. The id is
+ * the only secret between clients that share a server (128 random bits,
+ * http_server.c make_id), and each entry is readable only with the API key
+ * that stored it (auth_request_owner).
  */
 
 #include <stddef.h>
@@ -75,10 +78,13 @@ char *dialect_out_end(DialectOut *d, const char *finish, int prompt_tokens, int 
  * store. Heap, NULL out of memory. */
 char *dialect_out_as_messages(const DialectOut *d);
 
-/* The store for previous_response_id. Thread-safe. */
-void  resp_store_put(const char *id, const char *messages_json);
-/* A heap copy of the conversation stored under id, or NULL. */
-char *resp_store_get(const char *id);
+/* The store for previous_response_id. Thread-safe. owner: the
+ * auth_request_owner() of the request ("" or NULL when the server has no
+ * API key). */
+void  resp_store_put(const char *id, const char *owner, const char *messages_json);
+/* A heap copy of the conversation stored under id by owner, or NULL (no
+ * such id, or another key's). */
+char *resp_store_get(const char *id, const char *owner);
 void  resp_store_clear(void);
 
 /* Joins two JSON arrays of messages into one (heap, NULL out of memory). */

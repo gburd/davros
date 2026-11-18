@@ -97,6 +97,7 @@
 #include "api/tokenize_endpoint.h"
 #include "sampling/rng.h"
 #include "sampling/logprob.h"
+#include "core/os_random.h"
 #include "api/json_write.h"
 #include "api/grammar_ref.h"
 #include "api/tool_calls.h"
@@ -188,6 +189,7 @@ typedef struct {
      * before. xtc_proc_userdata() of the request proc points here, so any
      * code on the proc can name the request (req_log). */
     char        id[48];
+    char        owner[65];      /* auth_request_owner: whose stored responses it may read */
     struct xtc_mctx *mem;       /* xtc_proc_mctx: the request buffers below (req_alloc) */
     char       *recv_buf;       /* the request as read (mem) */
     char       *body;           /* a NUL-terminated copy of its body (copy_body, mem) */
@@ -224,11 +226,17 @@ static int64_t io_deadline(const ApiContext *ctx) {
     return conn_deadline(ctx->server_config.client_timeout_s);
 }
 
-/* ── Simple unique ID generator ─────────────────────────────────────────── */
-static void make_id(char *buf, size_t cap) {
-    static atomic_ulong counter;
-    unsigned long n = atomic_fetch_add(&counter, 1) + 1;
-    snprintf(buf, cap, "%lx-%lx", (unsigned long)time(NULL), n);
+/* ── Request ids ─────────────────────────────────────────────────────────── */
+
+/* A request's id: 128 bits from the OS random source as 32 hex digits
+ * (cap >= 33). A stored /v1/responses conversation is read back by its id
+ * alone, so the id must not be guessable from another client's (it was the
+ * time and a counter). Returns 0, or -1 when the source cannot be read. */
+static int make_id(char *buf, size_t cap) {
+    unsigned char r[16];
+    if (cap < 2 * sizeof(r) + 1 || tn_os_random(r, sizeof(r)) != 0) return -1;
+    for (size_t i = 0; i < sizeof(r); i++) snprintf(buf + 2 * i, 3, "%02x", r[i]);
+    return 0;
 }
 
 /* ── HTTP response helpers ───────────────────────────────────────────────── */
@@ -1252,8 +1260,11 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     job->use_cache = (req->set_mask & CHAT_SET_CACHE_PROMPT) ? req->cache_prompt
                                                              : ctx->server_config.prompt_cache;
     if (job->gp.echo && job->gp.token_logprobs) job->use_cache = 0;
-    char id[32];
-    make_id(id, sizeof(id));
+    char id[40];
+    if (make_id(id, sizeof(id)) != 0) {
+        *why = "No random source for the request id";
+        return 500;
+    }
     /* The client sees "chatcmpl-<id>" ("cmpl-<id>" for /v1/completions) in
      * the response and may send it back to POST /v1/chat/completions/cancel. */
     static const char *const prefix[] = { "chatcmpl", "resp", "msg" };
@@ -1691,6 +1702,8 @@ static void chat_out_choice_done(ChatOut *o, int idx) {
 }
 
 static void send_invalid(Conn *c, const char *param, const char *why, const char *extra_headers);
+static void send_invalid_status(Conn *c, int status, const char *param, const char *why,
+                                const char *extra_headers);
 
 /* A choice failed on a limit of the request's grammar (json_schema, tool
  * calls): the request's fault, so a 400 naming the field with the limit's
@@ -1774,7 +1787,7 @@ static void chat_out_finish(ChatOut *o) {
         if (o->store_messages && !failed) {
             char *mine = dialect_out_as_messages(o->dl);
             char *all = mine ? dialect_join_arrays(o->store_messages, mine) : NULL;
-            if (all) resp_store_put(head->job.public_id, all);
+            if (all) resp_store_put(head->job.public_id, o->c->owner, all);
             free(mine);
             free(all);
         }
@@ -1968,6 +1981,11 @@ static void close_unrun_choices(ChatOut *o) {
 }
 
 static void send_invalid(Conn *c, const char *param, const char *why, const char *extra_headers) {
+    send_invalid_status(c, 400, param, why, extra_headers);
+}
+
+static void send_invalid_status(Conn *c, int status, const char *param, const char *why,
+                                const char *extra_headers) {
     /* why may quote the request (a schema keyword): escaped, not pasted. */
     JsonBuf jb;
     jb_init(&jb);
@@ -1977,7 +1995,7 @@ static void send_invalid(Conn *c, const char *param, const char *why, const char
     char *eb = jb_finish(&jb);
     if (!eb) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     c->out = eb;
-    send_response_ex(c, 400, "application/json", eb, 0, extra_headers);
+    send_response_ex(c, status, "application/json", eb, 0, extra_headers);
     c->out = NULL;
     free(eb);
 }
@@ -2042,13 +2060,15 @@ static int dialect_body(Conn *c, ChatOut *o, int dialect, char **body, size_t *b
     } else {
         chat = dialect_responses_to_chat(*body, NULL, &stream, &store, prev_id, prev_id_size, &param, err,
                                          sizeof(err));
-        char *prev = chat && prev_id[0] ? resp_store_get(prev_id) : NULL;
+        char *prev = chat && prev_id[0] ? resp_store_get(prev_id, c->owner) : NULL;
         if (chat && prev_id[0] && !prev) {
+            /* Unknown, dropped, or stored under another API key: one answer
+             * for all three, a 404 as OpenAI gives for an unknown response. */
             free(chat);
-            chat = NULL;
-            param = "previous_response_id";
-            snprintf(err, sizeof(err), "previous_response_id %s is not stored (davros keeps the last %d responses)",
-                     prev_id, RESP_STORE_MAX);
+            snprintf(err, sizeof(err), "previous_response_id %s was not found (davros keeps the last %d stored "
+                     "responses)", prev_id, RESP_STORE_MAX);
+            send_invalid_status(c, 404, "previous_response_id", err, extra_headers);
+            return 1;
         } else if (prev) {
             free(chat);
             chat = dialect_responses_to_chat(*body, prev, &stream, &store, prev_id, prev_id_size, &param, err,
@@ -2570,6 +2590,7 @@ static void handle_connection(Conn *c) {
         send_error_ex(c, 401, "Unauthorized", extra_headers);
         return;
     }
+    auth_request_owner(&ctx->server_config.auth, req.has_authorization ? req.authorization : NULL, c->owner);
 
     /* ── Route dispatch ──────────────────────────────────────────────────── */
     int status = 200;

@@ -891,6 +891,7 @@ char *dialect_out_as_messages(const DialectOut *d) {
 
 typedef struct {
     char   id[64];
+    char   owner[65];             /* auth_request_owner of the request that stored it */
     char  *messages;
     size_t bytes;
 } StoreEntry;
@@ -909,7 +910,7 @@ static void store_drop_oldest(void) {
     g_store_n--;
 }
 
-void resp_store_put(const char *id, const char *messages_json) {
+void resp_store_put(const char *id, const char *owner, const char *messages_json) {
     size_t bytes = strlen(messages_json) + 1;
     if (bytes > RESP_STORE_MAX_BYTES) return;   /* one conversation larger than the store: not kept */
     char *copy = strdup(messages_json);
@@ -919,6 +920,7 @@ void resp_store_put(const char *id, const char *messages_json) {
         store_drop_oldest();
     StoreEntry *e = &g_store[(g_store_head + g_store_n) % RESP_STORE_MAX];
     snprintf(e->id, sizeof(e->id), "%s", id);
+    snprintf(e->owner, sizeof(e->owner), "%s", owner ? owner : "");
     e->messages = copy;
     e->bytes = bytes;
     g_store_bytes += bytes;
@@ -926,12 +928,13 @@ void resp_store_put(const char *id, const char *messages_json) {
     pthread_mutex_unlock(&g_store_mu);
 }
 
-char *resp_store_get(const char *id) {
+char *resp_store_get(const char *id, const char *owner) {
     char *out = NULL;
+    if (!owner) owner = "";
     pthread_mutex_lock(&g_store_mu);
     for (int k = 0; k < g_store_n && !out; k++) {
         const StoreEntry *e = &g_store[(g_store_head + k) % RESP_STORE_MAX];
-        if (strcmp(e->id, id) == 0) out = strdup(e->messages);
+        if (strcmp(e->id, id) == 0 && strcmp(e->owner, owner) == 0) out = strdup(e->messages);
     }
     pthread_mutex_unlock(&g_store_mu);
     return out;

@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — Stored responses: random ids, scoped by API key (api-more review F1)
+- Request ids (`make_id`, http_server.c) are 128 bits from `tn_os_random()` (new
+  `core/os_random.{h,c}`: getrandom(2) on Linux, /dev/urandom on other POSIX, BCryptGenRandom on
+  Windows, `bcrypt` linked in CMake) as 32 hex digits, for every endpoint (`chatcmpl-`, `cmpl-`,
+  `resp-`, `msg-`). They were `<hex time>-<counter>`, so the previous response's id was the
+  current one minus one.
+- The `/v1/responses` store keeps an owner per entry: `auth_request_owner()` (api/auth.c), the
+  SHA-256 hex of the request's Authorization value when the server has `--api-key`, "" when it has
+  none (`Conn.owner`, set after the auth gate). `resp_store_get(id, owner)` matches both.
+  `previous_response_id` that is unknown, dropped or another key's gets one answer: 404
+  `invalid_request_error` with `param: previous_response_id` (OpenAI answers 404 for an unknown
+  response). It was 400.
+- Checked: test_api_dialect test_store_owner (planted: no owner check, 1 failure);
+  test_server_procs responses_ids_unguessable (two ids, 32 hex digits, differ in >= 16; an id one
+  digit off gets 404; planted time+counter id, 1 failure).
+
 ### 2026-11-17 — One grammar memory budget for the server (review F8)
 - `gbnf_memory_limit_set()` / `gbnf_memory_used()`: every persistent buffer of a GbnfState
   (nodes, seen marks, sets, pool, hashes, transitions, ASCII tables, cached masks, the prefetch

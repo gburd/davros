@@ -33,6 +33,16 @@
 - Prevention: tests take temp paths from the harness, fault with what the platform's guard
   catches, and pace by deadlines, not by counting sleeps.
 
+### 2026-11-18 — A stored conversation was readable by anyone who could count
+- `/v1/responses` stored each conversation under the response id, and ids were `<hex unix
+  time>-<global counter>` (built for the cancel endpoint, where a guessed id could only cancel).
+  The store had no owner, so any client could send `previous_response_id` set to its own id
+  minus one and read the previous client's conversation (found by the api-more review, F1).
+- Fix: ids are 128 OS-random bits (`tn_os_random`), and each stored entry carries the hash of the
+  API key that stored it; another key's id answers 404, as an unknown one does.
+- Lesson: an id that becomes a read capability must be unguessable and scoped to its owner.
+  Check what an id unlocks whenever a new endpoint starts accepting ids back from clients.
+
 ### 2026-11-17 — Tools offered to a template that never shows them to the model
 - Mistral-7B-Instruct-v0.3 (bartowski's Q4_K_M GGUF) answered a tool request with an invented
   weather report: its GGUF carries the Mistral template from before tool calls, which renders

@@ -90,6 +90,7 @@ include_directories(${CMAKE_SOURCE_DIR}/include)
 find_package(Threads REQUIRED)
 if(WIN32)
     set(DAVROS_LIBM "")   # the C runtime holds the math functions
+    link_libraries(bcrypt)   # core/os_random.c: BCryptGenRandom
 else()
     set(DAVROS_LIBM m)
 endif()
@@ -214,6 +215,7 @@ set(CORE_SOURCES
     src/core/hardware_profile.c
     src/core/bw_cache.c
     src/core/sha256.c
+    src/core/os_random.c
     src/core/text_file.c
     src/core/hist.c
     src/core/calibration.c

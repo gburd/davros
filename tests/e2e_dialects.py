@@ -7,7 +7,7 @@ E2E_BASE, e.g. http://127.0.0.1:8099/v1). Checks:
   responses  responses.create whole and streamed (the event types the
              openai client knows, in the documented order, sequence_number
              0, 1, 2, ...), previous_response_id continuing the stored
-             conversation, an unknown previous_response_id refused with 400,
+             conversation, an unknown previous_response_id refused with 404,
              a function tool called as a function_call output item.
   messages   POST /v1/messages whole (content blocks, stop_reason, usage) and
              streamed (message_start, content_block_start/delta/stop,
@@ -79,8 +79,8 @@ def responses_checks():
     try:
         client.responses.create(model="m", input="x", previous_response_id="resp-nope", max_output_tokens=4)
         check(False, "an unknown previous_response_id is refused", "got 200")
-    except openai.BadRequestError as e:
-        check("previous_response_id" in str(e), "an unknown previous_response_id: 400 naming it", str(e))
+    except openai.NotFoundError as e:
+        check("previous_response_id" in str(e), "an unknown previous_response_id: 404 naming it", str(e))
 
     r = client.responses.create(model="m", input="What is the weather like in Paris today? Use the tool.",
                                 tools=[WEATHER_FLAT], tool_choice="required", max_output_tokens=200,

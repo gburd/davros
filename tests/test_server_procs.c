@@ -37,6 +37,9 @@
  *   8. Tools refused before the engine (no model: the chat template is
  *      only looked at, never rendered): 400 naming tools, tool_choice, or
  *      messages for a history tool_calls that is not an array.
+ *   9. /v1/responses ids are 128 random bits (review F1): two ids are 32 hex
+ *      digits each and differ in most of them; previous_response_id finds
+ *      the stored response, and an id one digit off gets 404.
  */
 #include "test_harness.h"
 #include "api/api_server.h"
@@ -494,6 +497,62 @@ static void tools_400s_name_their_param(void) {
     g_tok = NULL;
 }
 
+/* The "id" of a /v1/responses reply in buf into id (cap 64), or "". */
+static void response_id(const char *buf, char *id) {
+    const char *p = strstr(buf, "{\"id\":\"");
+    id[0] = '\0';
+    if (!p) return;
+    p += 7;
+    size_t n = 0;
+    while (p[n] && p[n] != '"' && n < 63) n++;
+    memcpy(id, p, n);
+    id[n] = '\0';
+}
+
+static int is_hex32(const char *s) {
+    if (strlen(s) != 32) return 0;
+    for (; *s; s++) if (!strchr("0123456789abcdef", *s)) return 0;
+    return 1;
+}
+
+static void responses_ids_unguessable(void) {
+    static Config cfg;
+    static Tokenizer tok;
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&tok, 0, sizeof(tok));
+    cfg.vocab_size = 50;
+    cfg.seq_len = 64;
+    tok.vocab_size = 50;
+    tok.chat_template = (char *)"{{ messages }}";
+    g_cfg = &cfg;
+    g_tok = &tok;
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    static char buf[1 << 16];
+    char a[64], b[64], body[256];
+    TEST_ASSERT(post_read("/v1/responses", "{\"input\":\"short\"}", buf, sizeof(buf)) &&
+                strstr(buf, "HTTP/1.1 200"), "a response is stored");
+    response_id(buf, a);
+    TEST_ASSERT(post_read("/v1/responses", "{\"input\":\"short\"}", buf, sizeof(buf)) &&
+                strstr(buf, "HTTP/1.1 200"), "a second one");
+    response_id(buf, b);
+    int ok = strncmp(a, "resp-", 5) == 0 && is_hex32(a + 5) && strncmp(b, "resp-", 5) == 0 && is_hex32(b + 5);
+    int differ = 0;
+    for (int i = 5; ok && i < 37; i++) differ += a[i] != b[i];
+    /* Two random 128-bit ids agree in about 2 of 32 digits. */
+    TEST_ASSERT(ok && differ >= 16, "resp- and 32 random hex digits; two ids differ in most of them");
+    if (!(ok && differ >= 16)) printf("    ids %s %s\n", a, b);
+    snprintf(body, sizeof(body), "{\"input\":\"short\",\"previous_response_id\":\"%s\"}", a);
+    TEST_ASSERT(post_read("/v1/responses", body, buf, sizeof(buf)) && strstr(buf, "HTTP/1.1 200"),
+                "previous_response_id finds the stored response");
+    a[strlen(a) - 1] = a[strlen(a) - 1] == '0' ? '1' : '0';
+    snprintf(body, sizeof(body), "{\"input\":\"short\",\"previous_response_id\":\"%s\"}", a);
+    TEST_ASSERT(post_read("/v1/responses", body, buf, sizeof(buf)) && strstr(buf, "HTTP/1.1 404") &&
+                strstr(buf, "\"param\":\"previous_response_id\""), "an id one digit off: 404 naming the field");
+    api_server_stop(&CTX);
+    g_cfg = NULL;
+    g_tok = NULL;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== server request procs (xtc_gate, xtc_scope) ===\n");
@@ -510,6 +569,7 @@ int main(void) {
     RUN_TEST(seed_plus_choice_wraps);
     RUN_TEST(grammar_limit_is_400);
     RUN_TEST(tools_400s_name_their_param);
+    RUN_TEST(responses_ids_unguessable);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }
