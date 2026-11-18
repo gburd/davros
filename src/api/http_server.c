@@ -523,7 +523,7 @@ static int handle_ready(Conn *c, ApiContext *ctx, const char *extra_headers) {
 static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_headers) {
     /* Heap, not the 256 KiB fiber stack, and not static: sending can park
      * this proc on a slow client while another scrape runs. */
-    enum { METRICS_CAP = 65536 };
+    enum { METRICS_CAP = 256 * 1024 };   /* the page was 22.5 KiB on 2026-11-18 */
     char *buf = c->out = (char *)malloc(METRICS_CAP);
     if (!buf) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     size_t n = metrics_render(&ctx->metrics, buf, METRICS_CAP);
@@ -718,7 +718,14 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
     len = strlen(buf);
     /* Everything in libxtc's metric registry: the latency histograms and
      * the plain counters and gauges, each with its help text. */
-    (void)davros_stats_render(buf, METRICS_CAP, &len);
+    if (len >= METRICS_CAP - 1 || davros_stats_render(buf, METRICS_CAP, &len) != 0) {
+        /* A truncated page would drop metrics without a sign: refuse it. */
+        fprintf(stderr, "[API] /metrics: the page does not fit in %d bytes\n", (int)METRICS_CAP);
+        c->out = NULL;
+        free(buf);
+        send_error_ex(c, 500, "metrics page too large", extra_headers);
+        return;
+    }
     send_response_ex(c, 200, "text/plain; version=0.0.4", buf, 0, extra_headers);
     c->out = NULL;
     free(buf);
