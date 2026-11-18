@@ -12,7 +12,9 @@
 #     SSE error event of that type;
 #   - /health and /ready answer 200 afterwards;
 #   - /metrics davros_engine_restarts_total is 2;
-#   - SIGTERM still drains and the process exits 0.
+#   - SIGTERM still drains and the process exits 0;
+#   - a second server whose engine crashes more than 5 times in a minute
+#     exits 1 on its own (the supervisor gave up).
 # Usage: tests/e2e_engine_restart.sh <model.gguf>
 # E2E_SERVER_ARGS: extra server flags ("--device vulkan"); with
 # E2E_TEST_FAULT=fence the fault fires while a GPU step is in flight, after
@@ -182,6 +184,29 @@ else
 fi
 if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server.log"; then
     fail "sanitizer report in the server log"; grep -A5 'ERROR:\|runtime error' "$TMP/server.log" | head -20
+fi
+
+# More crashes than the supervisor allows (5 restarts a minute): xtc_app_run
+# returns on its own and the process exits 1, so a service manager restarts it.
+DAVROS_TEST_FAULT=engine DAVROS_FAULT_GUARD=1 \
+    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+    > "$TMP/giveup.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 240); do
+    curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+    sleep 0.5
+done
+for i in 1 2 3 4 5 6 7; do
+    kill -0 "$SERVER_PID" 2>/dev/null || break
+    chat 'Say hi. @@davros-crash-engine@@' 8 "$TMP/g$i"
+done
+for _ in $(seq 1 120); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+if kill -0 "$SERVER_PID" 2>/dev/null; then fail "server still running after 7 engine crashes"
+else
+    wait "$SERVER_PID"; rc=$?; SERVER_PID=
+    [ "$rc" = "1" ] && grep -q 'supervisor gave up' "$TMP/giveup.log" \
+        && pass "too many crashes: the supervisor gave up and the process exited 1" \
+        || { fail "give-up: exit code $rc"; tail -5 "$TMP/giveup.log"; }
 fi
 
 echo

@@ -2835,10 +2835,7 @@ static void drain_requests(ApiContext *ctx) {
 }
 
 static void listener_stop(ApiContext *ctx) {
-    drain_requests(ctx);   /* NB: a fault in here skips the reaper kill below; the app's force phase ends it */
-    (void)xtc_reg_del(xtc_app_registry(ctx->app), "listener", xtc_self());
-    xtc_pid_t rp = xtc_atomic_pid_load(&ctx->reaper_pid);
-    if (!xtc_pid_is_none(rp)) (void)xtc_exit_pid(rp, XTC_APP_SHUTDOWN_REASON);   /* see reaper_main */
+    drain_requests(ctx);
 }
 
 /* Accepts connections and spawns one monitored request proc each. The
@@ -2853,7 +2850,6 @@ static void listener_stop(ApiContext *ctx) {
 static void listener_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
     xtc_loop_t *loop = xtc_app_loop(ctx->app);
-    (void)engine_register_name(xtc_app_registry(ctx->app), "listener", xtc_self());
     (void)xtc_proc_set_class(ctx->cls_background);   /* supervised: set on each start */
     for (;;) {
         /* Drain the mailbox: DOWNs of finished request procs (wake-ups only),
@@ -3049,18 +3045,6 @@ static void guard_main(void *arg) {
     }
 }
 
-/* The app registry's reaper (xtc_reg_reaper): drops the names of procs
- * registered with XTC_REG_MONITOR (engine, listener, gpu-fence) when they
- * go DOWN. A supervised child, not a plain proc: a proc that never returns
- * would keep the single-loop app's loop running after the supervisor gave up.
- * It does not return on the shutdown message, so the listener kills it once
- * the drain has begun (its replacement then skips its body). */
-static void reaper_main(void *arg) {
-    ApiContext *ctx = (ApiContext *)arg;
-    xtc_atomic_pid_store(&ctx->reaper_pid, xtc_self());
-    xtc_reg_reaper(xtc_app_registry(ctx->app));
-}
-
 /* The device threads (engine.h EngineShared.device): cpu0 always, gpu0
  * when an accelerator holds the batch core's last part. Returns 0, or -1
  * with none left running. */
@@ -3101,26 +3085,21 @@ static void *app_thread_main(void *arg) {
     ao.sup = &so;
     /* TRANSIENT: restarted after a crash or kill, not after the clean return
      * that ends a drain. Five restarts a minute, then the app gives up. The
-     * registry reaper first, so it is running before the others register;
-     * if it dies, names stop being dropped on DOWN and engine_register_name
-     * takes a dead holder's name over instead. */
-    xtc_child_spec_t kids[5] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT,
-                                 XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
-    int n_kids = 3;
-    kids[0].name = "reg-reaper";
-    kids[0].fn = reaper_main;
-    kids[0].arg = ctx;
-    kids[0].policy = XTC_RESTART_TEMPORARY;   /* killed at shutdown: a restart would cost intensity */
+     * supervisor names every incarnation of the engine and the listener in
+     * the app registry (reg_name) and drops the name when it dies; the
+     * app's own reaper drops the names procs put with XTC_REG_MONITOR. */
+    xtc_child_spec_t kids[4] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT,
+                                 XTC_CHILD_SPEC_INIT };
+    int n_kids = 2;
+    kids[0].name = kids[0].reg_name = "engine";
+    kids[0].fn = engine_main;
+    kids[0].arg = &ctx->engine;
+    kids[0].policy = XTC_RESTART_TRANSIENT;
     kids[0].mailbox_cap = 65536;
-    kids[1].name = "engine";
-    kids[1].fn = engine_main;
-    kids[1].arg = &ctx->engine;
+    kids[1].name = kids[1].reg_name = "listener";
+    kids[1].fn = listener_main;
+    kids[1].arg = ctx;
     kids[1].policy = XTC_RESTART_TRANSIENT;
-    kids[1].mailbox_cap = 65536;
-    kids[2].name = "listener";
-    kids[2].fn = listener_main;
-    kids[2].arg = ctx;
-    kids[2].policy = XTC_RESTART_TRANSIENT;
     xtc_app_t *app = NULL;
     int ok = xtc_app_create(&ao, &app) == XTC_OK;
     ctx->app = app;

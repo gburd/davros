@@ -354,7 +354,6 @@ as T5/T6 are today.
 ```mermaid
 flowchart TD
     ROOT["root supervisor (xtc_app davros)<br/>ONE_FOR_ONE, 5 restarts / 60 s"]
-    ROOT --> REAP["reg-reaper (TEMPORARY)<br/>drops registry names on DOWN"]
     ROOT --> ENG["engine (TRANSIENT)<br/>owns: queue, slots, job table,<br/>KV budget, id map"]
     ROOT --> LIS["listener (TRANSIENT)<br/>owns: listen fd"]
     ROOT --> UPDK["update keeper (TRANSIENT)"]
@@ -384,7 +383,6 @@ flowchart TD
 | `engine` | TRANSIENT | admission FIFO (units, `--queue-size`, `--queue-timeout`), id→job map, slot assignment, KV budget bookkeeping, sticky shutdown flag. The big allocations (RunStates, prefix caches, prompt store, job structs) live in `EngineResources`, created by `main` before the app starts, so they survive a restart. | One owner for every piece of mutable scheduling state replaces four mutexes (`generation_mutex`, `GenQueue`, `CancelState`, `BatchScheduler.mu`). |
 | `listener` | TRANSIENT | listen fd; the count and pids of live request procs, through monitors | Restart re-listens. On shutdown it closes the fd and waits a bounded time for its request procs. |
 | request proc (one per connection) | unsupervised, spawned with `xtc_proc_spawn_monitor` by the listener | conn fd (`xtc_proc_recovery_track_fd`), parsed request; the job struct until ADMIT succeeds | A fault while parsing a request takes down only that connection. |
-| `reg-reaper` | TEMPORARY | nothing but its registry loop | Drops the names of registered procs (engine, listener, gpu-fence) when they go DOWN, so a restarted engine can register again. Started first; killed at shutdown, so a restart would only spend intensity. |
 | `update` keeper + server | TRANSIENT keeper; the keeper restarts the `xtc_svr` | `UpdateInfo`, next-check timer, rate limit for "check now" | Replaces `g_mu` + `g_thread` + join on the request path. |
 | gpu-fence waiter | monitored by the engine, re-spawned on first use after it dies | one GPU fence fd at a time | A fiber parked on the fence (`xtc_accel_wait_fence`) wakes the engine the moment the GPU is done, with no thread per step. |
 | `config_writer` | TRANSIENT (`xtc_svr`) | serializes load→change→save of the config file | File I/O runs through `xtc_blocking_run`. |
@@ -393,8 +391,13 @@ As built (2026-11-12): both services are `xtc_svr`s, each kept by a supervised k
 (`runtime/svr_child.c`; libxtc has no child spec for a server, report 15) that restarts its
 server with backoff itself, so a crashing service never uses the root supervisor's budget.
 `g_save_lock` stays: a server killed mid-save holds the kill until its blocking call returns,
-and its successor must not save beside it. The registry reaper is a TEMPORARY child started
-first; the listener counts request procs in an `xtc_gate`.
+and its successor must not save beside it. The listener counts request procs in an `xtc_gate`.
+
+As built (2026-11-18, libxtc 2.2.0, report 12): the supervisor names the engine and the
+listener itself (`xtc_child_spec_t.reg_name`), replacing a dead incarnation's entry at each
+restart and dropping it when the child dies, and `xtc_app_start` runs the registry's reaper
+for names a proc puts with `XTC_REG_MONITOR` (the fence waiter's "gpu-fence"). The
+`reg-reaper` child and davros's take-over loop for a predecessor's name are gone.
 
 As built (2026-11-14): an interactive CLI run's update check is the same `update` server,
 kept by the same keeper, as the one child of a one-loop app of its own

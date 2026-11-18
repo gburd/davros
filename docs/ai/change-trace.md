@@ -4,6 +4,14 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — libxtc 2.2.0: the supervision tree (wip/x22-sup)
+- Names by the supervisor (report 12, 08.1): the engine and listener specs carry `reg_name`;
+  libxtc names each incarnation and drops the name when it dies. `xtc_app_start` runs the
+  registry's reaper, so the `reg-reaper` child, `reaper_main`, `ApiContext.reaper_pid`, the
+  listener's kill of it and `engine_register_name` go. The fence waiter (not a child) keeps an
+  `xtc_reg_put(XTC_REG_MONITOR)`, deleting a dead waiter's name before its successor's put.
+  `e2e_engine_restart.sh` checks that a give-up still exits 1.
+
 ### 2026-11-18 — `make XTC_SCHED_POLICY=1`; the option measured on and off (report 18 step 1)
 - Makefile: `XTC_SCHED_POLICY=1` appends `--enable-sched-policy` to libxtc's configure line
   (default 0); the variant stamp records it (`sched=`), so a switch rebuilds every object; the
@@ -216,6 +224,7 @@
 - Checked: test_gbnf masks equal brute force at every byte through one state, with and without
   prefetch, including the last positions before a bound; 20 positions of `[a-z0-9 ]{0,30}` cost
   1 walk. Planted bugs (stale prefetched mask kept; clamp at 1) fail 10 and 4 checks.
+
 
 ### 2026-11-18 — libxtc 2.2.0: the submodule pin and the renamed calls
 - `third_party/libxtc` moves from v2.1.2 (`e73ec7bb`) to 2.2.0 on libxtc's main (`2e2e10b0`).

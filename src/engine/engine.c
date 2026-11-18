@@ -512,7 +512,9 @@ static int send_fence(Engine *e) {
             e->waiter = XTC_PID_NONE;
             return -1;
         }
-        (void)engine_register_name(sh->reg, "gpu-fence", e->waiter);
+        /* Not a supervised child, so not named by a supervisor: the app's
+         * reaper drops the name when the waiter dies. */
+        if (sh->reg) (void)xtc_reg_put(sh->reg, "gpu-fence", e->waiter, NULL, XTC_REG_MONITOR);
     }
     EngineFenceMsg m = { ENGINE_FENCE_WAIT, e->fence_fd, e->fence_tag, 0 };
     if (xtc_send(e->waiter, &m, sizeof(m)) != XTC_OK) return -1;
@@ -837,7 +839,10 @@ static int cancel_job(Engine *e, EngineJob *job) {
 static void on_down(Engine *e, xtc_pid_t pid) {
     if (!xtc_pid_is_none(e->waiter) && xtc_pid_eq(pid, e->waiter)) {
         /* The fence waiter died (killed, or a contained fault). The fd is
-         * still ours: start a new waiter and hand it the same fence. */
+         * still ours: start a new waiter and hand it the same fence. Its
+         * name goes first: the reaper drops it on its own copy of this
+         * DOWN, which may not have run yet. */
+        if (e->sh->reg) (void)xtc_reg_del(e->sh->reg, "gpu-fence", pid);
         e->waiter = XTC_PID_NONE;
         if (e->fence_pending && e->fence_sent) {
             e->fence_sent = 0;
@@ -1119,31 +1124,11 @@ static void finish_recovery(Engine *e) {
 xtc_pid_t engine_lookup(EngineShared *sh) {
     xtc_pid_t p = XTC_PID_NONE;
     if (sh->reg && xtc_reg_get(sh->reg, "engine", &p) == XTC_OK) return p;
-    /* No name: between incarnations (the reaper dropped it), or this
-     * incarnation could not register. The last published pid covers the
-     * second; in the first it is the dead one, which callers already handle
-     * (a failed send, an immediate DOWN from xtc_monitor). */
+    /* No name: between incarnations (the supervisor dropped the dead
+     * one's), or no app registry. The last published pid is then the dead
+     * engine's, which callers already handle (a failed send, an immediate
+     * DOWN from xtc_monitor). */
     return xtc_atomic_pid_load(&sh->pid);
-}
-
-/* 2026-11-12. The supervisor restarts the engine on its DOWN and the reaper
- * drops the name on its own copy of that DOWN; nothing orders the two, so the
- * new incarnation can find its predecessor's name still there. libxtc's
- * supervisor does not register child names itself (/tmp/libxtc-reports/08). */
-int engine_register_name(xtc_reg_t *reg, const char *name, xtc_pid_t pid) {
-    if (!reg) return 0;
-    for (int tries = 0; tries < 4; tries++) {
-        xtc_pid_t cur = XTC_PID_NONE;
-        int rc = xtc_reg_put(reg, name, pid, NULL, XTC_REG_MONITOR);
-        if (rc == XTC_OK) return 0;
-        if (rc != XTC_E_EXIST)   /* the reaper is gone (shutdown) or its mailbox is full */
-            return xtc_reg_put(reg, name, pid, NULL, 0) == XTC_OK ? 0 : -1;
-        if (xtc_reg_get(reg, name, &cur) != XTC_OK) continue;   /* dropped meanwhile */
-        if (xtc_pid_eq(cur, pid)) return 0;
-        (void)xtc_reg_del(reg, name, cur);   /* the dead predecessor */
-    }
-    fprintf(stderr, "[engine] could not register \"%s\" in the app registry\n", name);
-    return -1;
 }
 
 int engine_admit(EngineShared *sh, EngineJob *job) {
@@ -1256,7 +1241,6 @@ void engine_main(void *arg) {
     Engine *e = sh->state;
     if (sh->sched_class) (void)xtc_proc_set_class(sh->sched_class);
     xtc_atomic_pid_store(&sh->pid, xtc_self());
-    (void)engine_register_name(sh->reg, "engine", xtc_self());
     if (e->incarnation++ > 0) begin_recovery(e);
     publish(e);
     for (;;) {
@@ -1315,7 +1299,6 @@ void engine_main(void *arg) {
         (void)xtc_send(e->waiter, &stop, 1);
         e->waiter = XTC_PID_NONE;
     }
-    if (sh->reg) (void)xtc_reg_del(sh->reg, "engine", xtc_self());
     xtc_atomic_pid_store(&sh->pid, XTC_PID_NONE);
     publish(e);
 }

@@ -171,11 +171,12 @@ typedef struct EngineShared {
      * the engine; the device thread then collects the logits. NULL loop, or
      * a libxtc built without accel support: the device thread waits. */
     xtc_loop_t               *loop;
-    /* The app registry (xtc_app_registry), with an xtc_reg_reaper running:
-     * the engine registers itself as "engine" and its fence waiter as
-     * "gpu-fence" (xtc_reg_put with XTC_REG_MONITOR, so a dead one's name
-     * is dropped), and requests find the engine by name (engine_lookup). NULL (tests
-     * without an app registry): `pid` below is used instead. */
+    /* The app registry (xtc_app_registry). The supervisor names each
+     * engine incarnation "engine" (its child spec's reg_name); the engine
+     * names its fence waiter "gpu-fence" (XTC_REG_MONITOR: the app's reaper
+     * drops a dead one's name). Requests find the engine by name
+     * (engine_lookup). NULL (tests without an app registry): `pid` below
+     * is used instead. */
     xtc_reg_t                *reg;
     int                       capacity;      /* units: --parallel slots, >= 1 */
     int                       max_waiting;   /* --queue-size (0 = 429 when busy) */
@@ -257,13 +258,6 @@ xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_n
  * the dead engine's, which a send or xtc_monitor reports at once.
  * XTC_PID_NONE only before the first engine started. Any thread. */
 xtc_pid_t engine_lookup(EngineShared *sh);
-
-/* Registers `name` -> pid in reg with xtc_reg_put(XTC_REG_MONITOR) (a no-op for NULL
- * reg). For procs of which one runs at a time (supervised children, the fence
- * waiter): a name still held by a predecessor the reaper has not dropped yet
- * is taken over. Without a reaper the name is registered unmonitored. Returns
- * 0 or -1. */
-int engine_register_name(xtc_reg_t *reg, const char *name, xtc_pid_t pid);
 
 /* Device thread, inside run_exclusive: queue a piece for the requester (sent
  * at once when its mailbox has room). Returns non-zero when the job should
