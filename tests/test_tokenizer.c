@@ -48,7 +48,7 @@
 #define TEST_VOCAB_SIZE (SPECIAL_TOKENS + BYTE_TOKENS + MERGE_TOKENS)
 #define TEST_MAX_TOKEN_LEN 16
 
-static const char *test_tokenizer_path = "/tmp/tn_test_tokenizer.bin";
+#define test_tokenizer_path tn_test_tmp("tn_test_tokenizer.bin")
 
 static void write_token_len(FILE *fp, float score, const char *str, int len) {
     fwrite(&score, sizeof(float), 1, fp);
@@ -132,7 +132,7 @@ static void test_tokenizer_load_basic(void) {
 
 static void test_tokenizer_load_bad_path(void) {
     Tokenizer t;
-    TernaryError err = tokenizer_load(&t, "/tmp/nonexistent_tokenizer_file.bin");
+    TernaryError err = tokenizer_load(&t, tn_test_tmp("nonexistent_tokenizer_file.bin"));
     TEST_ASSERT_EQ(err, TN_ERR_TOKENIZER_LOAD, "load from bad path should fail");
 }
 

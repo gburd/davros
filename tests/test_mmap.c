@@ -9,7 +9,7 @@
 
 static void test_mmap_roundtrip(void) {
     /* Write a temp file */
-    const char *tmppath = "/tmp/tn_test_mmap.bin";
+    const char *tmppath = tn_test_tmp("tn_test_mmap.bin");
     FILE *f = fopen(tmppath, "wb");
     TEST_ASSERT(f != NULL, "create temp file");
 
@@ -41,7 +41,7 @@ static void test_mmap_roundtrip(void) {
 
 static void test_mmap_nonexistent(void) {
     MappedFile mf;
-    TernaryError err = mapped_file_open(&mf, "/tmp/tn_does_not_exist_12345.bin");
+    TernaryError err = mapped_file_open(&mf, tn_test_tmp("tn_does_not_exist_12345.bin"));
     TEST_ASSERT_EQ(err, TN_ERR_FILE_OPEN, "nonexistent file returns ERR_FILE_OPEN");
 }
 

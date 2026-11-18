@@ -206,7 +206,7 @@ static void test_mapped_file_struct_sizes(void) {
 #if !defined(_WIN32)
 static void test_mmap_zero_size_no_fd_leak(void) {
   /* Create a zero-byte file */
-  FILE *f = fopen("/tmp/tn_test_empty.bin", "w");
+  FILE *f = fopen(tn_test_tmp("tn_test_empty.bin"), "w");
   TEST_ASSERT(f != NULL, "create temp file");
   fclose(f);
 
@@ -216,7 +216,7 @@ static void test_mmap_zero_size_no_fd_leak(void) {
 
   /* Open zero-size file — should fail WITHOUT leaking fd */
   MappedFile mf;
-  TernaryError err = mapped_file_open(&mf, "/tmp/tn_test_empty.bin");
+  TernaryError err = mapped_file_open(&mf, tn_test_tmp("tn_test_empty.bin"));
   TEST_ASSERT(err != TN_OK, "zero-size file returns error");
 
   /* Measure fd usage after */
@@ -226,7 +226,7 @@ static void test_mmap_zero_size_no_fd_leak(void) {
   TEST_ASSERT(after_fd == before_fd,
               "no file descriptor leaked on zero-size file");
 
-  unlink("/tmp/tn_test_empty.bin");
+  unlink(tn_test_tmp("tn_test_empty.bin"));
 }
 #endif
 
@@ -239,7 +239,7 @@ static void test_mmap_zero_size_no_fd_leak(void) {
 #if !defined(_WIN32)
 static void test_tokenizer_load_no_file_leak(void) {
   /* Create a file with invalid vocab_size (negative) */
-  FILE *f = fopen("/tmp/tn_test_bad_tok.bin", "wb");
+  FILE *f = fopen(tn_test_tmp("tn_test_bad_tok.bin"), "wb");
   TEST_ASSERT(f != NULL, "create temp tok file");
   int bad_vocab = -5;
   int max_tok = 100;
@@ -251,7 +251,7 @@ static void test_tokenizer_load_no_file_leak(void) {
   close(before_fd);
 
   Tokenizer t;
-  TernaryError err = tokenizer_load(&t, "/tmp/tn_test_bad_tok.bin");
+  TernaryError err = tokenizer_load(&t, tn_test_tmp("tn_test_bad_tok.bin"));
   TEST_ASSERT(err != TN_OK, "invalid vocab_size returns error");
 
   int after_fd = open("/dev/null", O_RDONLY);
@@ -260,12 +260,12 @@ static void test_tokenizer_load_no_file_leak(void) {
   TEST_ASSERT(after_fd == before_fd,
               "no FILE handle leaked on invalid vocab_size");
 
-  unlink("/tmp/tn_test_bad_tok.bin");
+  unlink(tn_test_tmp("tn_test_bad_tok.bin"));
 }
 
 static void test_tokenizer_load_bad_max_token_len(void) {
   /* Create a file with valid vocab_size but invalid max_token_len */
-  FILE *f = fopen("/tmp/tn_test_bad_tok2.bin", "wb");
+  FILE *f = fopen(tn_test_tmp("tn_test_bad_tok2.bin"), "wb");
   TEST_ASSERT(f != NULL, "create temp tok file");
   int vocab = 100;
   int bad_max = -1;
@@ -277,7 +277,7 @@ static void test_tokenizer_load_bad_max_token_len(void) {
   close(before_fd);
 
   Tokenizer t;
-  TernaryError err = tokenizer_load(&t, "/tmp/tn_test_bad_tok2.bin");
+  TernaryError err = tokenizer_load(&t, tn_test_tmp("tn_test_bad_tok2.bin"));
   TEST_ASSERT(err != TN_OK, "invalid max_token_len returns error");
 
   int after_fd = open("/dev/null", O_RDONLY);
@@ -286,7 +286,7 @@ static void test_tokenizer_load_bad_max_token_len(void) {
   TEST_ASSERT(after_fd == before_fd,
               "no FILE handle leaked on invalid max_token_len");
 
-  unlink("/tmp/tn_test_bad_tok2.bin");
+  unlink(tn_test_tmp("tn_test_bad_tok2.bin"));
 }
 #endif
 

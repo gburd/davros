@@ -36,6 +36,14 @@ static __inline int tn__setenv(const char *name, const char *value, int overwrit
 #define setenv(n, v, o) tn__setenv((n), (v), (o))
 #define unsetenv(n)     tn__setenv((n), "", 1)
 
+/* mkdtemp: fill the trailing XXXXXX and create the directory, as POSIX. */
+#include <direct.h>
+static __inline char *tn__mkdtemp(char *tmpl) {
+    if (_mktemp_s(tmpl, strlen(tmpl) + 1) != 0) return NULL;
+    return _mkdir(tmpl) == 0 ? tmpl : NULL;
+}
+#define mkdtemp(t) tn__mkdtemp(t)
+
 /* The reentrant time conversions: same names as POSIX, arguments swapped
  * in the CRT's *_s forms. */
 #define gmtime_r(t, tm)    (gmtime_s((tm), (t)) == 0 ? (tm) : NULL)

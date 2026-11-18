@@ -36,7 +36,7 @@ static void make_normed_vec(float *v, int dim, float val) {
     if (norm > 1e-9f) for (int i = 0; i < dim; i++) v[i] /= norm;
 }
 
-static const char *TMP_DB = "/tmp/test_rag_phase15.vrdb";
+#define TMP_DB tn_test_tmp("test_rag_phase15.vrdb")
 
 /* ── VectorDB tests ───────────────────────────────────────────────────────── */
 

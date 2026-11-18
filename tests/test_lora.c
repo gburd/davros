@@ -179,7 +179,7 @@ static void write_synthetic_lora_bin(const char *path, int n_layers, int rank,
 }
 
 static void test_lora_load_roundtrip(void) {
-  const char *path = "/tmp/tn_test_lora.bin";
+  const char *path = tn_test_tmp("tn_test_lora.bin");
   int n_layers = 2, dim = 8, hidden_dim = 16, rank = 3;
   float alpha = 6.0f; /* scale = alpha/rank = 2.0 */
 
@@ -233,7 +233,7 @@ static void test_lora_load_roundtrip(void) {
 }
 
 static void test_lora_load_rejects_shape_mismatch(void) {
-  const char *path = "/tmp/tn_test_lora_mismatch.bin";
+  const char *path = tn_test_tmp("tn_test_lora_mismatch.bin");
   int n_layers = 1, dim = 8, hidden_dim = 16, rank = 2;
   float q_a[2 * 8], q_b[8 * 2];
   memset(q_a, 0, sizeof(q_a));
@@ -257,7 +257,7 @@ static void test_lora_load_rejects_kv_dim_mismatch(void) {
    * mismatched kv_dim alone (dim/hidden_dim/n_layers all correct) must be
    * rejected, not silently loaded with K/V module shapes that don't match
    * the actual base model's GQA width. */
-  const char *path = "/tmp/tn_test_lora_kvdim_mismatch.bin";
+  const char *path = tn_test_tmp("tn_test_lora_kvdim_mismatch.bin");
   int n_layers = 1, dim = 8, hidden_dim = 16, rank = 2;
   float q_a[2 * 8], q_b[8 * 2];
   memset(q_a, 0, sizeof(q_a));
@@ -281,7 +281,7 @@ static void test_lora_load_gqa_kv_shape(void) {
    * (kv_dim != dim) must decode B as [kv_dim x rank], not [dim x rank] --
    * verified end to end against a real downloaded SmolLM2-135M PEFT LoRA
    * adapter during Phase 19 development (see docs/ai/mistakes.md). */
-  const char *path = "/tmp/tn_test_lora_gqa.bin";
+  const char *path = tn_test_tmp("tn_test_lora_gqa.bin");
   int n_layers = 1, dim = 8, kv_dim = 4, hidden_dim = 16, rank = 2;
 
   float v_a[2 * 8];   /* A: [rank x dim] -- V's input is always dim-wide */
@@ -333,7 +333,7 @@ static void test_lora_load_gqa_kv_shape(void) {
 /* Phase 19-B (2026-10-19): Qwen3's Q is n_heads*head_dim wide (q_dim != dim);
  * header [36:40] carries it, O then maps q_dim -> dim. */
 static void test_lora_load_q_dim(void) {
-  const char *path = "/tmp/tn_test_lora_qdim.bin";
+  const char *path = tn_test_tmp("tn_test_lora_qdim.bin");
   int n_layers = 1, dim = 8, q_dim = 12, kv_dim = 4, hidden_dim = 16, rank = 2;
   float q_a[2 * 8], q_b[12 * 2], o_a[2 * 12], o_b[8 * 2];
   for (int i = 0; i < 16; i++) q_a[i] = 0.01f * (float)(i + 1);
@@ -380,7 +380,7 @@ static void test_lora_load_q_dim(void) {
 }
 
 static void test_lora_load_rejects_bad_magic(void) {
-  const char *path = "/tmp/tn_test_lora_badmagic.bin";
+  const char *path = tn_test_tmp("tn_test_lora_badmagic.bin");
   FILE *f = fopen(path, "wb");
   uint8_t buf[64];
   memset(buf, 0, sizeof(buf));

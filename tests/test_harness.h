@@ -5,14 +5,38 @@
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include "core/compat.h"   /* setenv, mkdtemp, ... on MSVC */
 
 /* Not every test TU uses all three counters (e.g. audit-style files with
  * their own custom pass/fail output) — marked unused since this header
  * provides them unconditionally for any file that wants TEST_ASSERT/
  * RUN_TEST/TEST_SUMMARY, not because a real caller ever ignores them. */
-static int tn_tests_run __attribute__((unused)) = 0;
-static int tn_tests_passed __attribute__((unused)) = 0;
-static int tn_tests_failed __attribute__((unused)) = 0;
+#if defined(__GNUC__)
+#define TN_TEST_UNUSED __attribute__((unused))
+#else
+#define TN_TEST_UNUSED   /* MSVC does not warn about unused statics */
+#endif
+static int tn_tests_run TN_TEST_UNUSED = 0;
+static int tn_tests_passed TN_TEST_UNUSED = 0;
+static int tn_tests_failed TN_TEST_UNUSED = 0;
+
+/* tn_test_tmp("x.bin"): a path for a scratch file in the temporary
+ * directory ($TMPDIR, else /tmp; %TEMP% on Windows, which has no /tmp).
+ * The result lives in one of four rotating static buffers, so a test can
+ * hold a few such paths at once. */
+static const char *tn_test_tmp(const char *name) TN_TEST_UNUSED;
+static const char *tn_test_tmp(const char *name) {
+    static char bufs[4][512];
+    static int next;
+    char *b = bufs[next++ & 3];
+#if defined(_WIN32)
+    const char *d = getenv("TEMP");
+#else
+    const char *d = getenv("TMPDIR");
+#endif
+    snprintf(b, sizeof(bufs[0]), "%s/%s", d && *d ? d : "/tmp", name);
+    return b;
+}
 
 #define TEST_ASSERT(cond, msg) do { \
     tn_tests_run++; \

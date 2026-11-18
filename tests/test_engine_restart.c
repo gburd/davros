@@ -30,9 +30,11 @@
 
 #include <signal.h>
 #include <stdio.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 static EngineShared SH;
 static xtc_app_t *APP;
@@ -45,20 +47,20 @@ typedef struct {
     int       started;
 } TestJob;
 
-static void sleep_ms(int ms) {
-    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
-    nanosleep(&ts, NULL);
-}
-
-/* Device thread: stop_after pieces, 2 ms apart, early stop on cancel. */
+/* Device thread: stop_after pieces, one every 2 ms, early stop on cancel.
+ * Piece i is due 2 ms * i after the start and the thread sleeps only while
+ * the next one is not due: a 2 ms sleep lasts a whole timer tick on Windows
+ * (15.6 ms by default), and the hang test needs the job to take about
+ * 2.2 s, as it does on Linux. */
 static void fake_exclusive(EngineJob *job, void *ud) {
     (void)ud;
     TestJob *t = (TestJob *)job;
     job->stats.finish_reason = GEN_FINISH_LENGTH;
+    int64_t t0 = xtc_clock_mono();
     for (int i = 0; i < t->stop_after; i++) {
+        while (xtc_clock_mono() < t0 + (int64_t)i * 2000000LL) (void)xtc_sleep_ns(1000000LL);
         if (engine_job_piece(job, "x ")) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
         job->stats.completion_tokens++;
-        sleep_ms(2);
     }
 }
 
@@ -117,10 +119,22 @@ static void wait_started(xtc_pid_t *eng, TestJob *t) {
 
 typedef enum { CRASH_KILL, CRASH_FAULT } CrashHow;
 
+/* A fault the guard contains. POSIX: SIGSEGV, as a bad load raises it.
+ * Windows: the guard is a vectored exception handler, which sees hardware
+ * exceptions, not CRT signals (raise() only runs a signal() handler), so
+ * the fault is an access violation. */
+static void fault_now(void) {
+#if defined(_WIN32)
+    RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, NULL);
+#else
+    raise(SIGSEGV);
+#endif
+}
+
 static void segv_at_point(const char *name, void *user) {
     (void)name; (void)user;
     xtc_inject_detach("davros.engine.device_done");   /* fire once */
-    raise(SIGSEGV);
+    fault_now();
 }
 
 static void restart_case(CrashHow how) {
@@ -217,7 +231,7 @@ static atomic_int g_bystander_ran;
 
 static void faulting_request(void *arg) {
     (void)arg;
-    raise(SIGSEGV);                         /* contained: only this proc unwinds */
+    fault_now();                            /* contained: only this proc unwinds */
 }
 
 static void bystander(void *arg) {

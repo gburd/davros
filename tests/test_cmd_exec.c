@@ -92,6 +92,24 @@ static void test_exec_blocks_path_traversal_end_to_end(void) {
     TEST_ASSERT(r.exit_code == 127, "execute_command rejects cat on an absolute path");
 }
 
+#if defined(_WIN32)
+/* The tool is off on Windows (cmd_exec.c): every command is refused. */
+static void test_windows_refuses_everything(void) {
+    char *echo[] = {"echo", "hello", NULL};
+    char out[256] = "x";
+    ExecResult r = execute_command(echo, 2, out, sizeof(out));
+    TEST_ASSERT(r.exit_code == 127 && out[0] == '\0', "echo is refused, no output");
+    TEST_ASSERT(!exec_policy_allows_args(echo), "the argument policy allows nothing");
+}
+
+int main(void) {
+    RUN_TEST(test_policy_allows_basic);
+    RUN_TEST(test_policy_blocks_rm);
+    RUN_TEST(test_blocked_command);
+    RUN_TEST(test_windows_refuses_everything);
+    TEST_SUMMARY();
+}
+#else
 int main(void) {
     RUN_TEST(test_policy_allows_basic);
     RUN_TEST(test_policy_blocks_rm);
@@ -106,3 +124,4 @@ int main(void) {
     RUN_TEST(test_exec_blocks_path_traversal_end_to_end);
     TEST_SUMMARY();
 }
+#endif
