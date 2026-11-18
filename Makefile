@@ -161,6 +161,13 @@ XTC_LIB   := $(XTC_BUILD)/libxtc.a
 # fence-waiter proc on the GPU step's sync_file. Without it (other OSes) the
 # call is XTC_E_NOSYS and the device thread waits for the GPU itself.
 XTC_CONF  := --with-tls=none $(if $(filter Linux,$(UNAME_S)),--with-accel=auto --with-io-backend=epoll,--with-accel=no)
+# make XTC_SCHED_POLICY=1: libxtc with --enable-sched-policy (xtc_batch,
+# xtc_sched lane policies). It changes the run queue's pop path of every
+# loop, so it stays off until measured (docs/reports/libxtc-sched-policy-*).
+XTC_SCHED_POLICY ?= 0
+ifeq ($(XTC_SCHED_POLICY),1)
+XTC_CONF  += --enable-sched-policy
+endif
 XTC_INC   := -isystem $(XTC_SRC)/src/inc -isystem $(XTC_BUILD)
 XTC_CFLAGS = $(filter-out -std=% -W% -I% -D% -MMD -MP -isystem $(XTC_SRC)/src/inc $(XTC_BUILD),$(CFLAGS))
 CFLAGS_COMMON += $(XTC_INC)
@@ -209,7 +216,8 @@ all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD))
 BUILD_STAMP := build/.variant
 HOST_ISA := $(shell $(CC) -march=native -dM -E - </dev/null 2>/dev/null | \
 	grep -E '__(AVX|SSE|FMA|F16C|BMI|AMX|ARM_FEATURE)' | sort | cksum | cut -d' ' -f1)
-VARIANT_ID = $(1) cc=$(notdir $(CC)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN)
+VARIANT_ID = $(1) cc=$(notdir $(CC)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) \
+	sched=$(XTC_SCHED_POLICY)
 define ensure_variant
 	@mkdir -p build
 	@if [ -f $(BUILD_STAMP) ] && [ "$$(cat $(BUILD_STAMP))" != "$(call VARIANT_ID,$(1))" ]; then \
@@ -537,7 +545,7 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 DST_SEEDS   ?= 200
 # Outside build/: ensure_variant wipes build/ on a variant switch, and the
 # sim libxtc does not depend on the variant.
-DST_BUILD   := build-dst
+DST_BUILD   := build-dst$(if $(filter 1,$(XTC_SCHED_POLICY)),/sched)
 XTC_SIM_BUILD := $(DST_BUILD)/xtc
 XTC_SIM_LIB := $(XTC_SIM_BUILD)/libxtc.a
 DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200809L -g -O1 \
@@ -553,6 +561,7 @@ $(XTC_SIM_LIB): $(XTC_SRC)/dist/configure
 	cd $(XTC_SIM_BUILD) && CC="$(CC)" CFLAGS="-g -O1 -fsanitize=address -fsanitize=undefined" \
 	    LDFLAGS="-fsanitize=address -fsanitize=undefined" \
 	    $(abspath $(XTC_SRC))/dist/configure --with-tls=none --with-accel=no --with-io-backend=sim \
+	    $(if $(filter 1,$(XTC_SCHED_POLICY)),--enable-sched-policy) \
 	    > configure.log 2>&1 || { tail -20 configure.log >&2; exit 1; }
 	$(MAKE) -C $(XTC_SIM_BUILD) libxtc.a > $(XTC_SIM_BUILD)/make.log 2>&1 || { tail -20 $(XTC_SIM_BUILD)/make.log >&2; exit 1; }
 
