@@ -569,9 +569,17 @@ and a placement planner decides which device runs which layers and which rows.
    master. Not met: both devices above 80% busy (the 9 CPU layers bound the step, the GPU sits
    at 18-26%), and data mode cannot beat the RTX alone for a 1.7B model (GPU 11.4 ms for 16
    rows against the CPU's 32 ms for one). Open: the MoE split, prefill/decode on different
-   devices, the split point chosen per request count, data mode checking the other route's
-   prefix cache (review F7), rebalancing pipeline groups (F8), a 1-slot probe part to cut
-   auto's 2.8 s of startup (F10), and a run on an EC2 GPU host.
+   devices, re-picking the split as the load changes (it moves KV between devices), and a run
+   on an EC2 GPU host.
+   **2026-11-17** (4c71f05 .. b26b91f): the split is probed at the step size `--parallel`
+   requests make; for a model that fits, auto measures the GPU, the CPU and both and serves on
+   the fastest, so a GPU slower than the CPU is left out (arnold's GTX 1050 Ti on NVK: 12 tok/s
+   against the CPU's 43 at c16, where auto on master stayed on the GPU); data mode routes a
+   repeated prompt to the device holding its prefix (F7); pipeline groups rebalance (F8); the
+   CPU probe is a one-slot part (F10). Designed, not built: the GPU part's KV in blocks
+   ([docs/design/gpu-paged-kv.md](design/gpu-paged-kv.md): +1 to 2 GPU layers for the 7B) and
+   the MoE split ([docs/design/moe-split.md](design/moe-split.md)). Still not met: both devices
+   above 80% busy (floki's 7B: GPU 27-38%).
 5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
    fence). (L)

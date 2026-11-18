@@ -4,6 +4,17 @@
 > Read at session start. Last updated: 2026-11-17. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-17 — Placement: auto never splits a model that fits; the split is probed at full load
+
+- For a model whose weights fit the GPU, auto measures the GPU alone, the CPU alone and both,
+  and serves on the fastest. It never splits such a model by layers: by the per-layer cost
+  model, a split run one part after the other is never faster than the faster device alone,
+  and running both copies at once is what data mode already does.
+- For a model that does not fit, the split is chosen from one probe at the step size the
+  `--parallel` requests make (capped at 16 rows). Probes at 1 and 4 rows were tried and
+  dropped (review F1): they did not change the decision, only the startup time. Re-picking the
+  split as the load changes is deferred: each part holds its own KV, so moving layers moves KV.
+
 ### 2026-11-17 — Paged KV: block size, preemption order, what stays contiguous
 
 - 16 positions per block: 32 measured the same on decode (34.72 against 34.64 tok/s), and
