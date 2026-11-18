@@ -24,6 +24,7 @@
 - `davros_uptime_seconds` is typed `gauge` (promtool lint: a counter needs `_total`). The page
   passes `promtool check metrics` (Prometheus 3.16); `tests/e2e_server_io.sh` runs it when
   promtool is found (`$PROMTOOL`).
+
 ### 2026-11-18 — Device threads in libxtc's traces; a `step` tail event (report 03)
 - `engine/device_worker.c`: the device thread calls `xtc_thread_register(name)` at its first
   job (the server enables the tail after it starts the threads, and the SPAWN record carrying
