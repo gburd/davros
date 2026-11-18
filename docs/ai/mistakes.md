@@ -5,6 +5,20 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-18.
 
+### 2026-11-18 — /metrics claimed vLLM's bucket bounds and was never linted
+- The CHANGELOG said the serving histograms used vLLM's bucket bounds "so dashboards carry
+  over". The latency ones did, but `davros_request_prompt_tokens` and
+  `davros_request_generation_tokens` had powers of two to 8192 where vLLM has a 1-2-5 series,
+  and `davros_iteration_tokens` lacked vLLM's 16384, so vLLM's length heatmaps showed different
+  rows. Nobody had diffed the arrays against `vllm/v1/metrics/buckets.py`.
+- `davros_uptime_seconds` was typed `counter` without the `_total` suffix; `promtool check
+  metrics` rejects that, and the page had never been run through promtool.
+- Fix (wip/x22-metrics): vLLM's token bounds; `test_vllm_bounds` checks every `le` vLLM writes
+  for the shared families; uptime typed `gauge`; `tests/e2e_server_io.sh` runs promtool on a
+  live page when it is found.
+- Prevention: a "matches X" claim gets a test against X's source; an exposition format gets
+  its reference checker in the e2e.
+
 ### 2026-11-18 — Windows: three GGUFHeaders on main()'s 1 MiB stack
 - The first davros.exe on Windows (MSVC, ARM64) died before printing anything with 0xC00000FD
   (stack overflow). main() keeps a GGUFHeader (1.5 MB: fixed metadata and tensor tables) and

@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-18 — /metrics histograms through libxtc 2.2.0 (report 04, wip/x22-metrics)
+- Every davros histogram is a fixed-bound `xtc_hist` (`xtc_hist_create_bounds`,
+  `davros_hist_create` in `runtime/rt_stats.c`) in libxtc's registry with its help text
+  (`xtc_metrics_set_help`); `/metrics` appends `xtc_metrics_write_prometheus`'s page.
+  `include/core/hist.h`, `src/core/hist.c` and the `_p50/_p99/_max/_samples_total` rendering
+  are gone. Nanosecond record sites (hand-off, pool wait) use `xtc_hist_set_scale(1e-9)`.
+- `davros_device_step_seconds` measured the same span as `davros_step_seconds`; the engine
+  records the step once, into `davros_step_seconds`.
+- The registry counters and gauge (tokens, cancels, prompt tokens, prefix-cache queries/hits,
+  active connections) are rendered by libxtc. The labelled families (`davros_requests_total
+  {status}`, `davros_admission_rejections_total{code}`) are plain atomics `metrics_render`
+  writes: libxtc's exposition has no labels.
+- The Vulkan module reports each GPU step gap through `DvHost.step_gap` (the host records it);
+  `DvBackendOps.step_gaps` and `DvBuild.hist_size` go, `DV_BACKEND_ABI` 3 -> 4.
+- vLLM's bounds: prompt/generation tokens are the 1-2-5 series to 1M (were powers of two to
+  8192), `davros_iteration_tokens` adds 16384. TTFT, ITL, TPOT, E2E and queue time already
+  held every vLLM bound.
+- `davros_uptime_seconds` is typed `gauge` (promtool lint: a counter needs `_total`). The page
+  passes `promtool check metrics` (Prometheus 3.16); `tests/e2e_server_io.sh` runs it when
+  promtool is found (`$PROMTOOL`).
 ### 2026-11-18 — Device threads in libxtc's traces; a `step` tail event (report 03)
 - `engine/device_worker.c`: the device thread calls `xtc_thread_register(name)` at its first
   job (the server enables the tail after it starts the threads, and the SPAWN record carrying
