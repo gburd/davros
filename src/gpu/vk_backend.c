@@ -84,7 +84,11 @@ static const DvBackendOps g_ops = {
     vb_begin, vb_end, vb_set_attention, vb_attention, vb_busy, vb_step_gaps,
 };
 
+#if defined(_WIN32)
+__declspec(dllexport)
+#else
 __attribute__((visibility("default")))
+#endif
 const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char *err, size_t err_cap);
 
 /* Refuses a host of another ABI or another build (the model structs this

@@ -518,8 +518,19 @@ set(SOURCES
 # beside the binary, shaders compiled with glslc and embedded as C arrays,
 # libvulkan linked by the module only.
 option(DAVROS_VULKAN "Build the Vulkan GPU backend (--device vulkan)" OFF)
+# The embedded shaders (vk_shaders.c and gpu/vk_shaders.h, the output of
+# tools/spv_to_c.py) from another build, for a host without glslc: the
+# directory holding both. Empty: compile them here.
+set(DAVROS_VK_SHADERS_DIR "" CACHE PATH "Prebuilt vk_shaders.c + gpu/vk_shaders.h (no glslc needed)")
 if(DAVROS_VULKAN)
     find_package(Vulkan REQUIRED)
+endif()
+if(DAVROS_VULKAN AND DAVROS_VK_SHADERS_DIR)
+    set(VK_SHADERS_C ${DAVROS_VK_SHADERS_DIR}/vk_shaders.c)
+    set(VK_SHADERS_INC ${DAVROS_VK_SHADERS_DIR})
+elseif(DAVROS_VULKAN)
+    set(VK_SHADERS_C ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c)
+    set(VK_SHADERS_INC ${CMAKE_BINARY_DIR}/gpu)
     find_program(GLSLC glslc REQUIRED)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     file(GLOB DAVROS_SHADERS CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/gpu/shaders/*.comp")
@@ -542,14 +553,20 @@ if(DAVROS_VULKAN)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/spv_to_c.py
                 ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c ${CMAKE_BINARY_DIR}/gpu/gpu/vk_shaders.h ${DAVROS_SPVS}
         DEPENDS ${DAVROS_SPVS} ${CMAKE_SOURCE_DIR}/tools/spv_to_c.py)
-    set(VK_MODULE_SOURCES ${GPU_SOURCES} ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c)
+endif()
+if(DAVROS_VULKAN)
+    set(VK_MODULE_SOURCES ${GPU_SOURCES} ${VK_SHADERS_C})
     add_library(davros-vulkan MODULE ${VK_MODULE_SOURCES} src/core/hist.c)
-    set_target_properties(davros-vulkan PROPERTIES PREFIX "" SUFFIX ".so"
+    # davros-vulkan.so; davros-vulkan.dll on Windows (backend.c loads either).
+    set_target_properties(davros-vulkan PROPERTIES PREFIX ""
                           C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
                           LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    if(NOT WIN32)
+        set_target_properties(davros-vulkan PROPERTIES SUFFIX ".so")
+    endif()
     target_compile_definitions(davros-vulkan PRIVATE DAVROS_HAS_VULKAN)
-    target_include_directories(davros-vulkan PRIVATE ${CMAKE_BINARY_DIR}/gpu)
-    target_link_libraries(davros-vulkan PRIVATE Vulkan::Vulkan m)
+    target_include_directories(davros-vulkan PRIVATE ${VK_SHADERS_INC})
+    target_link_libraries(davros-vulkan PRIVATE Vulkan::Vulkan ${DAVROS_LIBM})
 endif()
 
 # ---------------------------------------------------------------------------
@@ -647,7 +664,7 @@ if(ENABLE_TESTS)
         foreach(VK_TEST test_vk_model test_vk_ops)
             target_sources(${VK_TEST} PRIVATE ${VK_MODULE_SOURCES})
             target_compile_definitions(${VK_TEST} PRIVATE DAVROS_HAS_VULKAN)
-            target_include_directories(${VK_TEST} PRIVATE ${CMAKE_BINARY_DIR}/gpu)
+            target_include_directories(${VK_TEST} PRIVATE ${VK_SHADERS_INC})
             target_link_libraries(${VK_TEST} PRIVATE Vulkan::Vulkan)
         endforeach()
     endif()

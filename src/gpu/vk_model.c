@@ -8,8 +8,10 @@
 
 #include <errno.h>
 #include <math.h>
+#if !defined(_WIN32)
 #include <poll.h>
 #include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
@@ -503,6 +505,7 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
                      const unsigned char *want, int n, float *logits) {
     int fd = -1;
     if (vk_model_forward_begin(m, tokens, pos, slot, want, n, &fd) != 0) return -1;
+#if !defined(_WIN32)   /* Windows: no sync_file export, the step waited in submit */
     if (fd >= 0) {
         /* The caller wants a synchronous step: wait on the sync_file here. */
         struct pollfd pf = { fd, POLLIN, 0 };
@@ -512,6 +515,7 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
         close(fd);
         if (r <= 0) return -1;
     }
+#endif
     return vk_model_forward_end(m, logits);
 }
 

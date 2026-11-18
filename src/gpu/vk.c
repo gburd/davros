@@ -9,15 +9,28 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #define VK_PROF_MAX 4096
 #define VK_CMD_CACHE 16
 
+/* The module links nothing of libxtc (and so has no xtc_clock_mono). */
+#if defined(_WIN32)
+static double now_ns(void) {
+    LARGE_INTEGER c, f;
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    return (double)c.QuadPart * 1e9 / (double)f.QuadPart;
+}
+#else
 static double now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
 }
+#endif
 
 struct VkCtx {
     VkInstance       inst;
