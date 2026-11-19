@@ -5,6 +5,20 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-19.
 
+### 2026-11-19 — A restart lost the fence waiter's report and waited for it forever
+
+- The fence waiter sends ENGINE_FENCE_DONE to the engine's current pid. An engine killed after
+  that send, or with the report still in its mailbox, takes it down with it; the restarted
+  engine adopted the stage (`fence_pending`, `fence_sent`) and waited for a report that never
+  came: recovery never finished and the running request never got an answer. Found by the DST
+  once it ran the fence path (wip/x22-dst, seed 0x81af155174ccb26a: one request with 0
+  answers). Before that the DST never reached the waiter: `fence_path()` was off under it.
+- Fix: the waiter stores the tag of the fence it saw end in `EngineShared.fence_signalled`
+  before it reports; `begin_recovery()` closes a sent fence whose tag is there instead of
+  waiting. The DST sweep fails at that seed without it.
+- Prevention: a message to a proc that can die is lost with its mailbox; state a restart
+  needs goes where the restart reads it (EngineShared), not only in a message.
+
 ### 2026-11-19 — kick_device's rotation still starved a group on the GPU
 
 - The 2026-11-18 fix rotated the group `kick_device()` tries first once per call. A DONE makes

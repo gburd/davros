@@ -199,6 +199,7 @@ typedef struct EngineShared {
     atomic_llong              kv_committed;  /* batch core KV positions */
     atomic_int                cancelled_total;
     atomic_ullong             fence_waits;   /* GPU steps completed through a fence wait */
+    atomic_ullong             fence_signalled;  /* tag of the last fence the waiter saw end, set before it reports */
     atomic_int                recovering;    /* 1 between a restart and the device going idle */
     atomic_int                hung;          /* a device job passed step_timeout_s */
     atomic_int                pressure_drops; /* prompt stores dropped for memory pressure */

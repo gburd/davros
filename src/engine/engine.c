@@ -487,6 +487,9 @@ static void fence_waiter_main(void *arg) {
         m.kind = ENGINE_FENCE_DONE;   /* tag echoed */
         m.rc = xtc_accel_wait_fence(m.fd, sh->step_timeout_s > 0 ? (int64_t)sh->step_timeout_s * 1000000000LL : -1);
         if (g_ft.on > 0) g_ft.t_waiter_woke = xtc_clock_mono();
+        /* Before the report: an engine killed with the report in its
+         * mailbox loses it, and its successor reads this instead. */
+        atomic_store(&sh->fence_signalled, m.tag);
         for (int tries = 0; tries < 100000; tries++) {
             int rc = xtc_send(engine_lookup(sh), &m, sizeof(m));
             if (rc == XTC_OK) break;
@@ -1065,11 +1068,15 @@ static void begin_recovery(Engine *e) {
         e->dev[d].busy = 0;
     }
     /* A GPU stage was in flight. The waiter is not linked to the engine: it
-     * still parks on the fence and reports to sh->pid, now ours. Monitor it
-     * again (the old engine's monitor died with it); a dead waiter answers
-     * with an immediate DOWN, and on_down starts a new one on the same fd.
-     * Not sent yet: send it now. */
-    if (e->fence_pending) {
+     * still parks on the fence and reports to the engine's name, now ours.
+     * Monitor it again (the old engine's monitor died with it); a dead
+     * waiter answers with an immediate DOWN, and on_down starts a new one
+     * on the same fd. Not sent yet: send it now. Already reported: the
+     * report died in the old engine's mailbox (tests/dst seed
+     * 0x81af155174ccb26a waited for it forever), and the GPU is done. */
+    if (e->fence_pending && e->fence_sent && atomic_load(&sh->fence_signalled) == e->fence_tag) {
+        close_fence(e);
+    } else if (e->fence_pending) {
         uint64_t ref;
         if (!xtc_pid_is_none(e->waiter)) (void)xtc_monitor(e->waiter, &ref);
         if (!e->fence_sent && send_fence(e) != 0) {
