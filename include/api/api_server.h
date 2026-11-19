@@ -87,6 +87,8 @@ typedef struct {
     xtc_res_t  net_res;         /* XTC_RES_FDS: listen socket + client connections (--max-connections) */
     xtc_res_t  req_mem;         /* XTC_RES_MEM_BYTES: request buffers in the request procs' memory contexts */
     atomic_int app_failed;      /* the app ended without api_server_stop (P3) */
+    atomic_int services_up;      /* the "services" subtree runs (/metrics) */
+    atomic_int services_crashes; /* update/config server faults and error exits (/metrics) */
     /* Every request proc is inside this gate from its first instruction to
      * its at-exit hook. At shutdown the listener closes it and drains it
      * before it returns, so the app's loop runs the requests in flight to

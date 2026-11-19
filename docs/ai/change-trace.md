@@ -36,6 +36,13 @@
   (libxtc restarts at once), which is why the subtree is TEMPORARY: past its budget it stops
   and the root never spends its own on the services. `update_svr_fini`/`config_writer_fini`
   and the update server's `on_stop` (report 17's destroy now waits for the check) go.
+  Each exit of a server is logged by the subtree's `on_child_down` (`[services] update server
+  crashed (signal 11)`), the give-up by the root's (`[services] the update and config servers
+  stopped (more than 10 crashes in a minute); ...`); `/metrics` has `davros_services_up` and
+  `davros_services_crashes_total`, and once the subtree is gone `/v1/update` and config saves
+  answer 503 at once instead of after their 2 s / 10 s wait (review F2). `e2e_engine_restart.sh`
+  plants `DAVROS_TEST_FAULT=update` (a fault in the update server's init on every start): 15
+  checks, 3 of them fail with the hooks unset.
 - `engine_call` ends its monitor with `xtc_demonitor(ref, XTC_DEMONITOR_FLUSH)` on every path
   (report 10): a long-lived caller no longer collects a stale DOWN per call.
 - Crash handler and guard in any order (report 02): the "crash handler first, once per process"

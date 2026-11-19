@@ -6,6 +6,7 @@
 #include <xtc.h>
 #include <xtc_app.h>
 #include <xtc_blocking.h>
+#include <xtc_inject.h>
 #include <xtc_loop.h>
 #include <xtc_proc.h>
 
@@ -118,6 +119,7 @@ static void arm_timer(UpdateSvr *u) {
 
 static int on_init(void *state) {
     UpdateSvr *u = (UpdateSvr *)state;
+    XTC_INJECTION_POINT("davros.update.init");   /* tests: a crash on every start */
     /* A check from an earlier incarnation: watch it again (an immediate
      * DOWN if it is gone). */
     if (u->in_flight && !xtc_pid_is_none(u->worker)) {

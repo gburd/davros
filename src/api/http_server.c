@@ -488,7 +488,8 @@ static int handle_config_save(Conn *c, const char *body_start, size_t body_len,
     char *body = copy_body(c, body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
     int status = 500;
-    char *json = config_writer_save(&ctx->config_writer, body, CONFIG_CALL_NS, &status);
+    char *json = atomic_load(&ctx->services_up)   /* gone for good: no 10 s wait */
+                 ? config_writer_save(&ctx->config_writer, body, CONFIG_CALL_NS, &status) : NULL;
     free_body(c);
     if (!json) {
         send_error_ex(c, 503, "Config writer unavailable; retry the request", extra_headers);
@@ -504,7 +505,8 @@ static void handle_update(Conn *c, ApiContext *ctx, int force, const char *extra
     UpdateInfo ui;
     UpdateOptions uo;
     int checking = 0;
-    if (update_svr_get(&ctx->update, force, UPDATE_CALL_NS, &ui, &uo, &checking) != 0) {
+    if (!atomic_load(&ctx->services_up) ||
+        update_svr_get(&ctx->update, force, UPDATE_CALL_NS, &ui, &uo, &checking) != 0) {
         send_error_ex(c, 503, "Update checker unavailable; retry the request", extra_headers);
         return;
     }
@@ -567,6 +569,12 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_engine_restarts_total Times the scheduler was restarted after a crash.\n"
             "# TYPE davros_engine_restarts_total counter\n"
             "davros_engine_restarts_total %d\n"
+            "# HELP davros_services_up 1 while the update checker and config writer run; 0 once more than 10 crashes in a minute stopped them (GET /v1/update and POST /v1/config/defaults then answer 503 until the server restarts).\n"
+            "# TYPE davros_services_up gauge\n"
+            "davros_services_up %d\n"
+            "# HELP davros_services_crashes_total Crashes of the update checker and config writer (a fault or an error exit); each is restarted at once while davros_services_up is 1.\n"
+            "# TYPE davros_services_crashes_total counter\n"
+            "davros_services_crashes_total %d\n"
             "# HELP davros_loop_stalls_total Server event-loop runs over the 20 ms budget.\n"
             "# TYPE davros_loop_stalls_total counter\n"
             "davros_loop_stalls_total %lld\n"
@@ -581,6 +589,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             atomic_load(&ctx->engine.pressure_drops),
             ctx->pressure != NULL,
             engine_restarts(ctx),
+            atomic_load(&ctx->services_up), atomic_load(&ctx->services_crashes),
             ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL,
             (unsigned long long)atomic_load(&ctx->engine.fence_waits));
     /* Each device thread's busy time (device_worker_busy): divided by wall
@@ -1883,6 +1892,14 @@ static void test_segv_cb(const char *name, void *user) {
     if (atomic_exchange(&g_fault_armed, 0)) *g_bad_ptr = 1;
 }
 
+/* DAVROS_TEST_FAULT=update: the update server faults in init on every
+ * start (contained: its services subtree restarts it until it gives up).
+ * For tests/e2e_engine_restart.sh only. */
+static void test_crash_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    raise(SIGSEGV);
+}
+
 static void api_test_fault_arm_if_marked(const char *body) {
     if (g_fault_ctx && body && strstr(body, "@@davros-crash-engine@@"))
         atomic_store(&g_fault_armed, 1);
@@ -3043,6 +3060,9 @@ static void guard_main(void *arg) {
                           test_fault_cb, NULL) == XTC_OK) {
         g_fault_ctx = ctx;
         fprintf(stderr, "[API] DAVROS_TEST_FAULT=%s: test fault armed by marked requests\n", tf);
+    } else if (tf && strcmp(tf, "update") == 0 &&
+               xtc_inject_attach("davros.update.init", test_crash_cb, NULL) == XTC_OK) {
+        fprintf(stderr, "[API] DAVROS_TEST_FAULT=update: the update server crashes on every start\n");
     }
 }
 
@@ -3083,6 +3103,54 @@ static void stop_devices(ApiContext *ctx) {
  * POST /v1/config/defaults answer 503 and generation goes on. */
 #define SERVICES_MAX_RESTARTS 10
 
+/* How a supervised child ended, for a log line. */
+static void down_text(const xtc_down_info_t *d, char *buf, size_t cap) {
+    switch (d->kind) {
+    case XTC_DOWN_KIND_SIGNAL: snprintf(buf, cap, "crashed (signal %d)", d->signal); break;
+    case XTC_DOWN_KIND_EXIT:   snprintf(buf, cap, "exited with code %d", d->exit_code); break;
+    case XTC_DOWN_KIND_KILLED: snprintf(buf, cap, "was killed"); break;
+    default:                   snprintf(buf, cap, "ended (kind %d)", (int)d->kind); break;
+    }
+}
+
+/* The services subtree's on_child_down. libxtc calls it on the subtree's
+ * fiber for each exit of the update or config server, before it decides on
+ * a restart, so the line cannot say whether one follows: the subtree's
+ * give-up has its own line (on_root_child_down). A clean exit is a drain
+ * and says nothing. Must not park (xtc_orc.h). */
+static void on_service_down(xtc_supervisor_t *sup, const xtc_child_spec_t *spec,
+                            const xtc_down_info_t *d, void *user) {
+    (void)sup;
+    ApiContext *ctx = (ApiContext *)user;
+    if (d->kind == XTC_DOWN_KIND_CLEAN) return;
+    if (d->kind == XTC_DOWN_KIND_SIGNAL || d->kind == XTC_DOWN_KIND_EXIT)
+        atomic_fetch_add(&ctx->services_crashes, 1);
+    char how[48];
+    down_text(d, how, sizeof(how));
+    fprintf(stderr, "[services] %s server %s\n", spec->name, how);
+}
+
+/* The root supervisor's on_child_down: the end of the TEMPORARY "services"
+ * child, which nothing restarts. It exits with XTC_E_RESOURCE when its
+ * budget runs out. The engine and the listener log their own restarts. */
+static void on_root_child_down(xtc_supervisor_t *sup, const xtc_child_spec_t *spec,
+                               const xtc_down_info_t *d, void *user) {
+    (void)sup;
+    ApiContext *ctx = (ApiContext *)user;
+    if (!spec->name || strcmp(spec->name, "services") != 0) return;
+    atomic_store(&ctx->services_up, 0);
+    /* Clean: the drain. Killed: the root is stopping (a drain past its
+     * deadline, or its own give-up, which has its own line). */
+    if (d->kind == XTC_DOWN_KIND_CLEAN || d->kind == XTC_DOWN_KIND_KILLED) return;
+    char how[64];
+    if (d->kind == XTC_DOWN_KIND_EXIT && d->exit_code == XTC_E_RESOURCE)
+        snprintf(how, sizeof(how), "more than %d crashes in a minute", SERVICES_MAX_RESTARTS);
+    else
+        down_text(d, how, sizeof(how));
+    fprintf(stderr, "[services] the update and config servers stopped (%s); GET /v1/update and "
+                    "POST /v1/config/defaults answer 503 until the server restarts\n", how);
+}
+
 /* The "services" child: a nested supervisor (xtc_sup_child_main) whose
  * children are the update server (when the server has one) and the config
  * writer, each an xtc_svr as the child itself (xtc_svr_child_main), named
@@ -3112,7 +3180,10 @@ static xtc_child_spec_t services_spec(ApiContext *ctx, xtc_loop_t *loop) {
     so.max_restarts = SERVICES_MAX_RESTARTS;
     so.period_ns = 60LL * 1000 * 1000 * 1000;
     so.registry = reg;
+    so.on_child_down = on_service_down;
+    so.on_child_down_user = ctx;
     ctx->svc_opts = so;
+    atomic_store(&ctx->services_up, 1);
     xtc_sup_child_t svc = XTC_SUP_CHILD_INIT;
     svc.opts = &ctx->svc_opts;
     svc.children = ctx->svc_kids;
@@ -3135,6 +3206,8 @@ static void *app_thread_main(void *arg) {
     ao.no_tuning_check = 1;
     so.max_restarts = 5;
     so.period_ns = 60LL * 1000 * 1000 * 1000;
+    so.on_child_down = on_root_child_down;
+    so.on_child_down_user = ctx;
     ao.sup = &so;
     /* TRANSIENT: restarted after a crash or kill, not after the clean return
      * that ends a drain. Five restarts a minute, then the app gives up. The

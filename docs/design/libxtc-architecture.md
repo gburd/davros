@@ -452,7 +452,9 @@ Why this shape (2026-11-17, the reasoning in one place):
   children of a nested supervisor (libxtc 2.2.0, report 15) with its own budget, so a flapping
   update check never spends the root's. It is TEMPORARY: libxtc restarts with no backoff, and a
   restarted subtree would burn through the root's budget too. Once it gives up, `/v1/update`
-  and saving defaults answer 503; generation goes on.
+  and saving defaults answer 503; generation goes on. The subtree's `on_child_down` logs each
+  server exit and the root's logs the give-up; `/metrics` shows `davros_services_up` and
+  `davros_services_crashes_total`.
 
 Root intensity: `max_restarts = 5`, `period_ns = 60 s`, set explicitly. When exceeded, the
 root exits, `xtc_app_run` returns, and davros exits non-zero, so an external manager

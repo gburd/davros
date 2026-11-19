@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-18.
 
+### 2026-11-18 — The services subtree crashed and gave up in silence
+- Moving the update and config servers from davros's keeper to a libxtc subtree (wip/x22-sup)
+  dropped the keeper's `[update] server exited ...; restarting it` line, and nothing replaced
+  it: libxtc's supervisor logs nothing, and the subtree had no `on_child_down`. After ten
+  crashes the only sign was `/v1/update` answering 503 after a 2 s wait, every time (review F2).
+- Fix: the subtree's and the root's `on_child_down` log each crash and the give-up;
+  `/metrics` `davros_services_up` and `davros_services_crashes_total`; the two routes answer
+  503 at once once the subtree is gone. `e2e_engine_restart.sh` `DAVROS_TEST_FAULT=update`.
+- Prevention: when a library takes over a component, list the component's log lines and
+  metrics and carry each one over or drop it on purpose.
+
 ### 2026-11-18 — A ROOM message re-armed every job of its requester
 - The ROOM resend (wip/x22-sup) promised one notification per job, but a ROOM cleared the
   `room_ref` of every finishing job of that requester before resending them, so each job that

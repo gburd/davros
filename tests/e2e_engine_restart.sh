@@ -14,7 +14,11 @@
 #   - /metrics davros_engine_restarts_total is 2;
 #   - SIGTERM still drains and the process exits 0;
 #   - a second server whose engine crashes more than 5 times in a minute
-#     exits 1 on its own (the supervisor gave up).
+#     exits 1 on its own (the supervisor gave up);
+#   - a third server whose update checker crashes on every start
+#     (DAVROS_TEST_FAULT=update): the log names the crashes and the give-up,
+#     /metrics shows davros_services_up 0 and 11 crashes, GET /v1/update
+#     answers 503 at once, and generation goes on.
 # Usage: tests/e2e_engine_restart.sh <model.gguf>
 # E2E_SERVER_ARGS: extra server flags ("--device vulkan"); with
 # E2E_TEST_FAULT=fence the fault fires while a GPU step is in flight, after
@@ -208,6 +212,37 @@ else
         && pass "too many crashes: the supervisor gave up and the process exited 1" \
         || { fail "give-up: exit code $rc"; tail -5 "$TMP/giveup.log"; }
 fi
+
+# The update checker crashes on every start (contained faults in its init):
+# its subtree restarts it at once, 10 times, then stops for good. The update
+# check is on (no --no-update-check) but goes nowhere: init faults first.
+DAVROS_TEST_FAULT=update DAVROS_FAULT_GUARD=1 XDG_CACHE_HOME="$TMP/cache" CI= DO_NOT_TRACK= \
+    DAVROS_NO_UPDATE_CHECK= $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics \
+    --update-api https://10.255.255.1 > "$TMP/svc.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 240); do
+    curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+    sleep 0.5
+done
+for _ in $(seq 1 40); do grep -q 'servers stopped' "$TMP/svc.log" && break; sleep 0.25; done
+crashes=$(grep -c '^\[services\] update server crashed (signal 11)' "$TMP/svc.log")
+[ "$crashes" = 11 ] && grep -q 'servers stopped (more than 10 crashes in a minute)' "$TMP/svc.log" \
+    && pass "a crashing update checker: 11 crash lines, then the give-up line" \
+    || { fail "services log: $crashes crash lines"; grep '\[services\]' "$TMP/svc.log" | tail -3; }
+curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/svc.metrics"
+grep -q '^davros_services_up 0$' "$TMP/svc.metrics" && grep -q '^davros_services_crashes_total 11$' "$TMP/svc.metrics" \
+    && pass "/metrics: davros_services_up 0, davros_services_crashes_total 11" \
+    || fail "services metrics: $(grep '^davros_services' "$TMP/svc.metrics" | tr '\n' ' ')"
+t=$(curl -s -o /dev/null -w '%{http_code} %{time_total}' "http://127.0.0.1:$PORT/v1/update")
+[ "${t% *}" = 503 ] && python3 -c "import sys; sys.exit(0 if float('${t#* }') < 0.5 else 1)" \
+    && pass "GET /v1/update answers 503 at once (${t#* }s)" || fail "/v1/update after the give-up: $t"
+chat 'What is the capital of France?' 16 "$TMP/svc"
+[ "$(cat "$TMP/svc.code")" = 200 ] && grep -q Paris "$TMP/svc.json" \
+    && pass "generation goes on without the services" || fail "chat after the give-up: $(cat "$TMP/svc.code")"
+kill -TERM "$SERVER_PID"
+for _ in $(seq 1 120); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+wait "$SERVER_PID"; rc=$?; SERVER_PID=
+[ "$rc" = 0 ] && pass "SIGTERM without the services: exit 0" || fail "SIGTERM: exit code $rc"
 
 echo
 echo "=== $n_pass passed, $n_fail failed ==="
