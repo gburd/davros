@@ -21,9 +21,11 @@
   job's DONE arrives at its seeded due time. The fingerprint folds `xtc_sim_state_hash`, and a
   run fails if a worker is still busy at the end. `fake_core.c`: a device job holds its group
   until its worker is idle again (I7 checks that), and stages take no virtual time.
-- The GPU fence path under the DST: `EngineShared.loop` is set, so `fence_path()` is on and the
-  fake core leaves part 1's stage in flight with a pipe as its fence, made readable a seeded
-  1-3 ms later by `xtc_sim_fd_ready_at`. The engine's real `gpu-fence` waiter parks on it in
+- The GPU fence path under the DST: `EngineShared.loop` is set, so `fence_path()` is on, and in
+  about half the runs (`fake_core_fence_on`, a seeded draw per run) the fake core leaves part
+  1's stage in flight with a pipe as its fence, made readable a seeded 1-3 ms later by
+  `xtc_sim_fd_ready_at`; the other runs take the pipeline without fences (llvmpipe, no accel),
+  where planted bug 10 (`kick_device` rotating per call) starves a group. The engine's real `gpu-fence` waiter parks on it in
   `xtc_accel_wait_fence`; the chaos proc kills the waiter in about a third of its strikes. New
   invariant I9: no stage collected or reset before its fence was due; planted bug 9
   (`DST_BUG_FENCE_SKIPPED`: collect at the DONE, no fence wait) fails I9 at the first seed.

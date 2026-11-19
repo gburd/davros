@@ -42,13 +42,16 @@
  *      (the GPU fence path, below).
  *
  * The GPU fence path (2026-11-19, libxtc 2.2.0): the engine runs as in the
- * server with a loop for its fence waiter (EngineShared.loop), so the fake
- * core's GPU stages are left in flight with a pipe as their fence, made
- * readable at a seeded virtual time by xtc_sim_fd_ready_at. The engine's
- * real fence waiter proc parks on it in xtc_accel_wait_fence and reports
- * ENGINE_FENCE_DONE; the next device job on gpu0 collects the stage. The
- * chaos proc sometimes kills the waiter instead of the engine, so the
- * engine starts a new one on the same fence.
+ * server with a loop for its fence waiter (EngineShared.loop), so in about
+ * half the runs (fake_core_fence_on) the fake core's GPU stages are left in
+ * flight with a pipe as their fence, made readable at a seeded virtual time
+ * by xtc_sim_fd_ready_at. The engine's real fence waiter proc parks on it
+ * in xtc_accel_wait_fence and reports ENGINE_FENCE_DONE; the next device
+ * job on gpu0 collects the stage. The chaos proc sometimes kills the waiter
+ * instead of the engine, so the engine starts a new one on the same fence.
+ * The other runs take the pipeline without fences (llvmpipe, a build
+ * without accel support). Planted bug 10 (kick_device's rotation per call)
+ * starves a group only there: 3000 runs that all fenced passed with it.
  *
  * Paged KV (2026-11-17, ROADMAP 3.3c): in about half the runs the fake core
  * has 8 slots and a block pool sized for 3 of 8 batched requests at their
@@ -117,6 +120,7 @@ static void fp_add(uint64_t a, uint64_t b) {
 
 extern atomic_int fake_core_violations, fake_core_early_fences;   /* tests/dst/fake_core.c */
 extern long long fake_core_fences;
+extern int fake_core_fence_on;
 extern DeviceWorker *fake_core_device[2];
 
 /* Device jobs submitted (engine fiber) and run with their completion
@@ -326,7 +330,7 @@ static void coordinator_main(void *arg) {
 typedef struct { int ok; uint64_t fp; char why[160]; } RunResult;
 
 static long long g_preemptions, g_device_jobs;
-static int g_paged_runs;
+static int g_paged_runs, g_fenced_runs;
 
 static RunResult run_one(uint64_t seed) {
     RunResult res;
@@ -375,6 +379,7 @@ static RunResult run_one(uint64_t seed) {
         r->job.gp.max_tokens = r->pieces;   /* batched: the fake core's tokens */
         r->delay_ns = (int64_t)(1 + draw(200)) * MS;
     }
+    fake_core_fence_on = (int)draw(2);
     /* The fake batch core (tests/dst/fake_core.c): two parts, part p on
      * device p, two groups. The engine's capacity is its slots. Paged:
      * 8 slots, blocks for 3 requests of 30 pieces (31 blocks each). */
@@ -517,6 +522,7 @@ static RunResult run_one(uint64_t seed) {
 out:
     g_preemptions += batch_core_preemptions(SH.core);
     g_paged_runs += bo.kv_budget_tokens > 0;
+    g_fenced_runs += fake_core_fence_on;
     g_device_jobs += g_dev_submitted;
     engine_shared_fini(&SH);
     batch_core_destroy(SH.core);
@@ -552,8 +558,8 @@ int main(int argc, char **argv) {
     }
     printf("=== %d seeds passed (I1-I9 hold, replays identical), %d distinct schedules ===\n", n, distinct);
     printf("  device workers (cpu0, gpu0 threads): %lld jobs\n", g_device_jobs);
-    printf("  GPU fence path: %lld stages in flight, %lld fence waiters killed\n", fake_core_fences,
-           g_waiter_kills);
+    printf("  GPU fence path: %d of %d runs fenced, %lld stages in flight, %lld fence waiters killed\n",
+           g_fenced_runs, n, fake_core_fences, g_waiter_kills);
     printf("  paged KV: %d runs with a pool for 3 of 8 requests, %lld preemptions\n", g_paged_runs, g_preemptions);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);

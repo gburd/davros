@@ -32,13 +32,17 @@
  * real core resumes a session. DAVROS_DST_INJECT_BUG 7 drops a preempted
  * job instead of queueing it.
  *
- * The GPU fence path (2026-11-19, libxtc 2.2.0): when the engine allows it
- * (may_fence), part 1's stage on device 1 is left in flight, as a real GPU
- * step is. The run returns a pipe's read end as the stage's fence, and
- * xtc_sim_fd_ready_at makes it readable a seeded 1-3 ms of virtual time
- * later; the engine's fence waiter parks on it in xtc_accel_wait_fence.
- * The group's next run on device 1 collects the stage (its pieces), and
- * part 1 is the group's until then (no other group begins it).
+ * The GPU fence path (2026-11-19, libxtc 2.2.0): in the runs that fence
+ * (fake_core_fence_on, drawn per run by tests/dst/engine.c) and when the
+ * engine allows it (may_fence), part 1's stage on device 1 is left in
+ * flight, as a real GPU step is. The run returns a pipe's read end as the
+ * stage's fence, and xtc_sim_fd_ready_at makes it readable a seeded 1-3 ms
+ * of virtual time later; the engine's fence waiter parks on it in
+ * xtc_accel_wait_fence. The group's next run on device 1 collects the
+ * stage (its pieces), and part 1 is the group's until then (no other group
+ * begins it). In the other runs every stage finishes inside its run (fence
+ * -1), as on a device that exports no fence (llvmpipe) or a build without
+ * accel support: the engine's layer pipeline without fences.
  *
  * It also checks what the real core relies on the engine for, and counts
  * each breach in fake_core_violations (tests/dst/engine.c I7):
@@ -66,6 +70,7 @@
 
 atomic_int fake_core_violations, fake_core_early_fences;
 long long fake_core_fences;   /* GPU stages left in flight */
+int fake_core_fence_on;       /* this run's GPU stages fence */
 /* The engine's device workers, set by tests/dst/engine.c for each run. */
 DeviceWorker *fake_core_device[2];
 
@@ -134,12 +139,12 @@ static void end_fence(BatchCore *bc, int g) {
 }
 
 /* Leaves group g's part 1 stage in flight: *fd is its fence, readable a
- * seeded while from now. Returns 0, or -1 when no pipe could be made (the
- * stage then finishes on this thread). */
+ * seeded while from now. Returns 0, or -1 when this run does not fence or
+ * no pipe could be made (the stage then finishes on this thread). */
 static int begin_fence(BatchCore *bc, int g, int *fd) {
     FakeGroup *gr = &bc->grp[g];
     int p[2];
-    if (pipe(p) != 0) return -1;
+    if (!fake_core_fence_on || pipe(p) != 0) return -1;
     gr->fence_due = xtc_clock_mono() + (int64_t)(1 + xtc_sim_rand(3)) * MS;
     if (xtc_sim_fd_ready_at(p[0], gr->fence_due, XTC_IO_READABLE) != XTC_OK) {
         close(p[0]);

@@ -44,6 +44,7 @@
 #define DST_BUG_FLUSH_RUNNING      6   /* pieces are taken from a group a device job runs */
 #define DST_BUG_ROOM_IGNORED       8   /* a ROOM message does not resend the waiting hand-backs */
 #define DST_BUG_FENCE_SKIPPED      9   /* a GPU stage in flight is collected without its fence */
+#define DST_BUG_KICK_PER_CALL     10   /* kick_device rotates its first group per call, not per submit */
 
 /* Decision sites (ROADMAP Stage 2.6, 2026-11-11). Each is an xtc_inject
  * point (tests attach a callback: a fault, a delay, a kill of this proc) and
@@ -622,7 +623,8 @@ static void kick_device(Engine *e) {
      * makes two calls (on_device_done, then the main loop), so the submit
      * kept landing on the call that tried group 0 first (seed
      * 0x8441b84bf696f904). */
-    unsigned first = ng > 0 ? e->kick_first % (unsigned)ng : 0;
+    unsigned first = ng > 0 ? (DAVROS_DST_BUG(DST_BUG_KICK_PER_CALL) ? e->kick_first++ : e->kick_first) % (unsigned)ng
+                            : 0;
     for (int pass = 0; pass < 2; pass++)
         for (int k = 0; k < ng; k++) {
             int g = (int)((first + (unsigned)k) % (unsigned)ng);
@@ -637,7 +639,8 @@ static void kick_device(Engine *e) {
             cs->may_fence = fence_path(sh);
             cs->in_flight = 0;
             cs->fd = -1;
-            if (dev_submit(e, d, DJ_CORE, g, device_run_core, cs) == 0) e->kick_first = (unsigned)g + 1;
+            if (dev_submit(e, d, DJ_CORE, g, device_run_core, cs) == 0 && !DAVROS_DST_BUG(DST_BUG_KICK_PER_CALL))
+                e->kick_first = (unsigned)g + 1;
         }
 }
 
