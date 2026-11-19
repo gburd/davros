@@ -386,9 +386,12 @@ flowchart TD
 | gpu-fence waiter | monitored by the engine, re-spawned on first use after it dies | one GPU fence fd at a time | A fiber parked on the fence (`xtc_accel_wait_fence`) wakes the engine the moment the GPU is done, with no thread per step. |
 | `config_writer` | TRANSIENT (`xtc_svr`) | serializes load→change→save of the config file | File I/O runs through `xtc_blocking_run`. |
 
-As built (2026-11-12): both services are `xtc_svr`s, each kept by a supervised keeper child
-(`runtime/svr_child.c`; libxtc has no child spec for a server, report 15) that restarts its
-server with backoff itself, so a crashing service never uses the root supervisor's budget.
+As built (2026-11-12, keepers replaced 2026-11-18): both services are `xtc_svr_child_main`
+children of a TEMPORARY "services" `xtc_sup_child_main` subtree (libxtc 2.2.0, report 15), so a
+crashing service spends the subtree's budget (10 restarts a minute), never the root's. libxtc
+restarts with no backoff (report 19), which is why the subtree is TEMPORARY: once it gives up,
+`/v1/update` and config saves answer 503 until the server restarts, and `davros_services_up`
+reads 0.
 `g_save_lock` stays: a server killed mid-save holds the kill until its blocking call returns,
 and its successor must not save beside it. The listener counts request procs in an `xtc_gate`.
 

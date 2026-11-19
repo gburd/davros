@@ -4,6 +4,24 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-18 — The supervision tree on libxtc 2.2.0
+
+- The supervisor names its children (`reg_name` "engine", "listener") and the app runs its own
+  registry reaper, so davros's reaper child and its name-registration retry loop are gone;
+  request procs wait for a restarted engine with `xtc_reg_whereis_wait`, not a 2 ms poll.
+- A full request mailbox is handled with `xtc_send_notify` and a resend on its ROOM message, one
+  notification per job; after a restart every outstanding ref is cleared, since the old
+  engine's ROOMs went to the dead pid. The device's DONE waits for room with `xtc_send_wait` to
+  the owner pid (the registry-less tests and `--rpc-worker` have no "engine" name); measured
+  the same as the old retry loop on the RTX at c16.
+- The update and config servers are `xtc_svr_child_main` children of a TEMPORARY "services"
+  subtree (10 restarts a minute). libxtc restarts with no backoff (report 19), so a restartable
+  subtree would spend its budget, and then the root's, within milliseconds of a crash loop and
+  end the server for a broken update check. Each crash and the give-up are logged;
+  `davros_services_up` and `davros_services_crashes_total` show the state; after the give-up
+  both routes answer 503 at once.
+- `EngineShared.pid` stays: test_engine runs the engine with no registry.
+
 ### 2026-11-18 — The batch core stays off xtc_batch until libxtc answers report 20
 
 - `--enable-sched-policy`, which `xtc_batch` needs, costs about 2 ns per libxtc loop step with no

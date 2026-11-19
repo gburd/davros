@@ -18,11 +18,12 @@ Adapter for the API-layer decisions in `docs/ai/decision-log.md` (Phase 22) and
   (`device_worker_set_owner`), waits for the device to go idle, answers running jobs 503
   "retry the request" (type `engine_restarted`, `retryable`), keeps queued ones, and resets
   every prefix cache and the prompt store. Request procs follow a restart with
-  `engine_wait_restart`. Job-list and queue mutations run inside `xtc_proc_critical_*` (a
-  fault there aborts). The fault guard is installed on the loop thread except under the
-  sanitizers (`DAVROS_FAULT_GUARD=1` forces it); its signal stack is restored before the app
-  thread exits (ASan aborts otherwise). Request procs track their fd for recovery and count
-  `live_connections` from an at-exit hook. `--step-timeout` (default 300 s) exits 70 on a hung
+  `engine_wait_restart` (libxtc's `xtc_reg_whereis_wait` on the "engine" name, which the
+  supervisor sets from the child spec's `reg_name`). Job-list and queue mutations run inside
+  `xtc_proc_critical_*` (a fault there aborts). The fault guard is installed on the loop thread
+  except under the sanitizers (`DAVROS_FAULT_GUARD=1` forces it); libxtc 2.2 keeps an existing
+  signal stack and chains to the crash handler, in either install order. Request procs track
+  their fd for recovery; connections are counted by `xtc_res`. `--step-timeout` (default 300 s) exits 70 on a hung
   device job; `GET /ready` reflects engine state. Tests: `tests/test_engine_restart.c`,
   `tests/e2e_engine_restart.sh` (`DAVROS_TEST_FAULT=engine` + the request marker
   `@@davros-crash-engine@@` fault the engine on purpose — test-only, never set it in service).

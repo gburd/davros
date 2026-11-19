@@ -305,7 +305,8 @@ waits for the fix rather than building its own (decision log 2026-11-11).
 7. (**done 2026-11-11**, `--debug-endpoints`) `GET /debug/procs`, `/debug/loops`,
    `/debug/tail` (dial9 trace), `/debug/dump`; `/debug/runtime` and the gpu-fence proc
    (2026-11-12). libxtc's crash dump on abort (2026-11-12: the crash handler keeps SIGABRT
-   next to the fault guard; a SIGSEGV outside a proc still dies without one, report 02).
+   next to the fault guard; since libxtc 2.2.0 a fault on a device or SIMD thread dumps too,
+   report 02).
    Open: `--trace-requests`. (2026-11-18: every proc named and request procs labelled with
    their request id in `/debug/procs`, device threads named in traces, U3-U5.)
 
@@ -481,8 +482,8 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     worker with backoff and replay the saved token prefix to rebuild its KV; today
     `dp->failed` is sticky and the run stops. Also: several prefill chunks in flight across
     stages, 16- or 8-bit activations on the wire, and support or a clear refusal for the
-    paths that still ignore a failed worker (RAG embedder). The reconnect is a supervised
-    `svr_child`-style keeper; the activation frames stay on the device thread (the 150–200 µs
+    paths that still ignore a failed worker (RAG embedder). The reconnect is an
+    `xtc_svr_child_main` child in a subtree with its own budget; the activation frames stay on the device thread (the 150–200 µs
     per token measured when routed through the loop, change trace 2026-11-14). (S–M)
 14. **Multi-model serving.** Several models in one server, loaded on demand and unloaded after
     a keep-alive (Ollama, llama.cpp router mode). The `model` field picks the engine. Each
@@ -691,8 +692,9 @@ declined with reasons. davros pins 2.2.0 (libxtc main `2e2e10b0`) and adopts it 
 commit: 14 (`/debug/runtime` findings), 16 (reclaim under ASan), 03 (proc names, labels and
 critical-section depth in `/debug/procs`, device threads named in traces, a "step" tail event)
 07 (mail-blind fd waits in conn_io) and 04 (Prometheus histograms, `promtool`-clean) are done;
-the supervision tree (02, 05, 08, 10, 12, 15, 17) is in review; then the simulation seam (06)
-and `xtc_logf` (09). The batch core stays davros's: `--enable-sched-policy` costs nothing above
+and the supervision tree (02, 05, 08, 10, 12, 15, 17: names by the supervisor, wait-for-name,
+ROOM resends, the services as an `xtc_svr` subtree, demonitor, crash dumps on any thread) are
+done; next the simulation seam (06) and `xtc_logf` (09). The batch core stays davros's: `--enable-sched-policy` costs nothing above
 noise ([report](reports/libxtc-sched-policy-2026-11-18.md), `make XTC_SCHED_POLICY=1`), but
 `xtc_batch`'s recharge and preempt work only on the group's loop while davros grows KV on the
 device thread (report 20). U2 and U6 are still open; report 19 asks for a restart backoff.
