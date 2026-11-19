@@ -1,4 +1,5 @@
 #include "multimodal/image_load.h"
+#include "core/log.h"
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -31,7 +32,7 @@ TernaryError load_image(const char *path, float **pixels, int *width, int *heigh
     // Load as float RGB (3 channels)
     float *img_f = stbi_loadf(path, &img_w, &img_h, &channels, 3);
     if (!img_f) {
-        fprintf(stderr, "Failed to load image: %s\n", stbi_failure_reason());
+        DLOG_ERROR("Failed to load image: {}", stbi_failure_reason());
         return TN_ERR_IMAGE_LOAD;
     }
 
