@@ -3,6 +3,7 @@
  */
 #include "runtime/xtc_rt.h"
 #include "runtime/rt_stats.h"
+#include "core/log.h"
 
 #include <xtc.h>
 #include <xtc_async.h>
@@ -16,7 +17,11 @@ static int g_rt_ready;
 
 int davros_rt_init(void) {
     if (g_rt_ready) return 0;
-    int rc = xtc_runtime_set_stack_size(DAVROS_RT_STACK_BYTES);
+    /* First, so libxtc's own messages from here on have a logger. A no-op
+     * when main already started it, but for a stopped drainer. */
+    int rc = davros_log_start(NULL);
+    if (rc != 0) return rc > 0 ? -rc : rc;
+    rc = xtc_runtime_set_stack_size(DAVROS_RT_STACK_BYTES);
     if (rc != XTC_OK) return rc;
     /* The blocking pool sizes itself (libxtc: max(4, CPUs), growing to 64
      * when work queues): prompt preparation and tokenization from many
@@ -42,6 +47,7 @@ int davros_rt_init(void) {
 void davros_rt_shutdown(void) {
     xtc_blocking_shutdown();
     davros_stats_fini();   /* after the pool threads, the last recorders, are joined */
+    davros_log_stop();     /* the server's last lines; a later record waits for exit's drain */
     g_rt_ready = 0;
 }
 

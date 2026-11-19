@@ -84,6 +84,7 @@
 #include "api/auth.h"
 #include "api/metrics.h"
 #include "runtime/rt_stats.h"
+#include "core/log.h"
 #include "api/openapi.h"
 #include "api/static_assets.h"
 #include "api/data_url.h"
@@ -578,6 +579,9 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_loop_stalls_total Server event-loop runs over the 20 ms budget.\n"
             "# TYPE davros_loop_stalls_total counter\n"
             "davros_loop_stalls_total %lld\n"
+            "# HELP davros_log_dropped_total Log records dropped because the log ring was full (stderr could not keep up).\n"
+            "# TYPE davros_log_dropped_total counter\n"
+            "davros_log_dropped_total %d\n"
             "# HELP davros_gpu_fence_waits_total GPU steps whose completion a proc waited for on the step's fence (libxtc xtc_accel_wait_fence).\n"
             "# TYPE davros_gpu_fence_waits_total counter\n"
             "davros_gpu_fence_waits_total %llu\n",
@@ -591,6 +595,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             engine_restarts(ctx),
             atomic_load(&ctx->services_up), atomic_load(&ctx->services_crashes),
             ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL,
+            davros_log_dropped(),
             (unsigned long long)atomic_load(&ctx->engine.fence_waits));
     /* Each device thread's busy time (device_worker_busy): divided by wall
      * time, the share of time the device ran a job. cpu0 runs exclusive

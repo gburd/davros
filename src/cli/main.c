@@ -29,6 +29,7 @@
 #include "transformer/attn_tiled.h"
 #include "threading/cache_probe.h"
 #include "runtime/xtc_rt.h"
+#include "core/log.h"
 #include "cli/device_setup.h"
 #include "sampling/watermark_text.h"
 #include "sampling/gbnf.h"
@@ -218,6 +219,11 @@ int main(int argc, char **argv) {
     if (parse_args(&args, argc, argv) != TN_OK) {
         return 1;
     }
+    /* Diagnostics go through libxtc's logger from here on (core/log.h);
+     * an atexit handler writes what is left in its ring. */
+    davros_log_set_level((xtc_log_level_t)args.log_level);
+    if (davros_log_start(NULL) != 0)
+        fprintf(stderr, "Warning: the logger did not start; diagnostics are lost\n");
     {
         KVStrategyOptions kv_opt = { args.ctx_size, args.kv_ram_fraction, args.kv_type,
                                      args.kv_offload_dir };

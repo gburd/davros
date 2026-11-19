@@ -276,6 +276,13 @@ restart it. A server started with `--remote-layers` (Phase 28) shows a
 each node's `retry_s`, the seconds a lost worker is reconnected for (`--remote-retry-s`). `--kv-offload <dir>` (Phase 31)
 shows a `KV on disk` tag.
 
+**Server log.** The server writes its diagnostics to stderr, one line each:
+`[<seconds since boot>] LEVEL [engine] ...`. `--log-level error|warn|info|debug` (default
+`info`, reported as `features.log_level` in `/v1/config`) sets the lowest level written. A line
+never makes a request wait for stderr: lines queue in memory and a background thread writes them
+every few milliseconds, so when stderr cannot keep up some are dropped and counted in `/metrics`
+`davros_log_dropped_total`. Lines still queued at shutdown are written before the process exits.
+
 **Update notices (Phase 38).** The server checks this project's GitHub Releases in the background
 at most once a day and the UI shows `>_ update available vX → vY · release notes · dismiss` when a
 newer release exists (dismissed per version). Settings → Updates shows the status, the server's

@@ -16,6 +16,7 @@
 #include "brand/block_font.h"
 #include "math/rope.h"
 #include "distributed/dist_plan.h"
+#include "core/log.h"
 #include <stdio.h>
 #include "math/simd_dispatch.h"
 
@@ -244,6 +245,7 @@ char *api_config_json(const ApiContext *ctx) {
     jb_int(&jb, ctx ? ctx->server_config.client_timeout_s : DAVROS_CLIENT_TIMEOUT_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "debug_endpoints");
     jb_bool(&jb, ctx && ctx->server_config.debug_endpoints);
+    jb_raw(&jb, ","); jb_key(&jb, "log_level"); jb_str(&jb, davros_log_level_name(davros_log_level()));
     jb_raw(&jb, ","); jb_key(&jb, "grammar_memory_mb");
     jb_int(&jb, ctx ? ctx->server_config.grammar_memory_mb : DAVROS_GRAMMAR_MEMORY_MB_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "grammar_memory_used_bytes"); jb_int(&jb, (long long)gbnf_memory_used());

@@ -6,6 +6,7 @@
 #include "test_harness.h"
 #include "cli/args.h"
 #include "api/server_config.h"
+#include "core/log.h"
 #include <string.h>
 
 /* --max-n: default, a value, and the 1..CHAT_MAX_N range. */
@@ -35,6 +36,17 @@ static void test_max_batched_tokens_and_max_seqs(void) {
                 "--max-batched-tokens 64 --max-seqs 4");
     TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--max-batched-tokens 0 is rejected");
     TEST_ASSERT_EQ(parse_args(&args, 5, a3), TN_ERR_INVALID_CONFIG, "--max-seqs -1 is rejected");
+}
+
+/* --log-level: info by default, the four names, anything else refused. */
+static void test_log_level(void) {
+    CliArgs args;
+    char *a0[] = {"prog", "--model", "m.gguf"};
+    char *a1[] = {"prog", "--model", "m.gguf", "--log-level", "debug"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--log-level", "loud"};
+    TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && args.log_level == XTC_LOG_INFO, "--log-level default info");
+    TEST_ASSERT(parse_args(&args, 5, a1) == TN_OK && args.log_level == XTC_LOG_DEBUG, "--log-level debug");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--log-level loud is rejected");
 }
 
 static void test_draft_model_flag_sets_path(void) {
@@ -140,5 +152,6 @@ int main(void) {
     RUN_TEST(test_draft_model_missing_value_rejected);
     RUN_TEST(test_max_n);
     RUN_TEST(test_max_batched_tokens_and_max_seqs);
+    RUN_TEST(test_log_level);
     TEST_SUMMARY();
 }

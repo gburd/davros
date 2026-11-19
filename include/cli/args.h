@@ -39,6 +39,7 @@ typedef struct {
     int  ppl_ctx;             /* --ppl-ctx <n>: tokens per chunk (512) */
     int  ppl_chunks;          /* --ppl-chunks <n>: 0 = all */
     bool verbose;
+    int  log_level;           /* --log-level error|warn|info|debug: an XTC_LOG_* level (info) */
     int seed;
     int classifier_override;  /* -1 = auto (BF16 default), 0 = BF16, 1 = INT8, 2 = INT4,
                                   3 = auto-fast (let engine pick fastest quantized cls) */

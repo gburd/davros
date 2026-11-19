@@ -211,6 +211,7 @@ set(CORE_SOURCES
     src/core/config.c
     src/core/debug.c
     src/core/error.c
+    src/core/log.c
     src/core/gguf_quant.c
     src/core/hardware_profile.c
     src/core/bw_cache.c

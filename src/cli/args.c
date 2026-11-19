@@ -7,6 +7,7 @@
 #include "update/update_check.h"
 #include "math/rope.h"
 #include "distributed/dist_plan.h"
+#include "core/log.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -239,6 +240,8 @@ void print_usage(const char *prog_name) {
     printf("                      auto respects the NO_COLOR env var and disables\n");
     printf("                      color when stdout isn't a terminal.\n");
     printf("  --verbose           Enable verbose logging\n");
+    printf("  --log-level <l>     Diagnostics on stderr at this level and above: error, warn,\n");
+    printf("                      info (default) or debug\n");
     printf("  --dump-tensors <f>  Write intermediate tensor stats to a CSV file\n");
     printf("  --version, -v       Print version and the SIMD backend for this CPU, then exit.\n");
     printf("  --help, -h          Print this help and exit.\n");
@@ -290,6 +293,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->ppl_ctx = 512;
     args->ppl_chunks = 0;
     args->verbose = false;
+    args->log_level = XTC_LOG_INFO;
     args->seed = -1;
     args->classifier_override = -1; // auto (BF16)
     args->simd_override = NULL;     // auto
@@ -774,6 +778,12 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->ignore_eos = true;
         } else if (strcmp(argv[i], "--verbose") == 0) {
             args->verbose = true;
+        } else if (strcmp(argv[i], "--log-level") == 0 && i + 1 < argc) {
+            args->log_level = davros_log_level_parse(argv[++i]);
+            if (args->log_level < 0) {
+                fprintf(stderr, "Error: --log-level must be error, warn, info or debug\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
         } else if (strcmp(argv[i], "--dump-tensors") == 0 && i + 1 < argc) {
             args->dump_tensors_path = argv[++i];
         } else if (strcmp(argv[i], "--server") == 0) {

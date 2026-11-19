@@ -60,6 +60,7 @@ static const DavrosCfgKey g_schema[] = {
     { "system-prompt",   DAVROS_CFG_STRING, "generation", "Default system prompt", NULL, 0, 0, 0 },
     { "stop",            DAVROS_CFG_LIST,   "generation", "Stop sequences", NULL, 0, 0, 0 },
     { "color",           DAVROS_CFG_STRING, "generation", "Terminal colour", "auto|always|never", 0, 0, 0 },
+    { "log-level",       DAVROS_CFG_STRING, "generation", "Diagnostics on stderr at this level and above", "error|warn|info|debug", 0, 0, 0 },
     /* server */
     { "port",            DAVROS_CFG_INT,    "server", "HTTP port for --server", NULL, 1, 65535, 0 },
     { "web-ui",          DAVROS_CFG_STRING, "server", "Web chat UI", "auto|on|off", 0, 0, 0 },
