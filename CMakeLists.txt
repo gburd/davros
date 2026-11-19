@@ -685,16 +685,35 @@ if(ENABLE_TESTS)
 
     # Deterministic simulation of the engine (ROADMAP 2.5; `make check-dst` in
     # the Makefile). The engine sources are compiled against a libxtc built
-    # --with-io-backend=sim; the rest of the library never includes libxtc.
+    # --with-io-backend=sim (accel as in the real build, for the GPU fence
+    # path) and installed into a prefix of its own, so only libxtc's public
+    # headers are on the include path; tests/dst/fake_core.c stands in for
+    # the batch core.
     option(DAVROS_DST "Build tests/dst/engine.c against a simulation libxtc (ctest dst_engine)" OFF)
     if(DAVROS_DST AND NOT MSVC)
-        set(XTC_CONF_OVERRIDE --with-tls=none --with-accel=no --with-io-backend=sim)
-        davros_add_libxtc(xtc_sim "-g -O1 -fsanitize=address -fsanitize=undefined"
-                          "-fsanitize=address -fsanitize=undefined")
-        unset(XTC_CONF_OVERRIDE)
+        set(XTC_SIM_PREFIX ${CMAKE_BINARY_DIR}/xtc_sim-inst)
+        set(XTC_SIM_CONF ${XTC_CONF})
+        list(FILTER XTC_SIM_CONF EXCLUDE REGEX "^--with-io-backend=")
+        ExternalProject_Add(xtc_sim_build
+            SOURCE_DIR ${XTC_SRC}
+            BINARY_DIR ${CMAKE_BINARY_DIR}/xtc_sim
+            CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER}
+                              "CFLAGS=-g -O1 -fsanitize=address -fsanitize=undefined"
+                              "LDFLAGS=-fsanitize=address -fsanitize=undefined"
+                              ${XTC_SRC}/dist/configure ${XTC_SIM_CONF} --with-io-backend=sim
+                              --prefix=${XTC_SIM_PREFIX}
+            BUILD_COMMAND make libxtc.a
+            INSTALL_COMMAND make install
+            BUILD_BYPRODUCTS ${XTC_SIM_PREFIX}/lib/libxtc-sim.a)
+        file(MAKE_DIRECTORY ${XTC_SIM_PREFIX}/include)
+        add_library(xtc_sim STATIC IMPORTED GLOBAL)
+        set_target_properties(xtc_sim PROPERTIES IMPORTED_LOCATION ${XTC_SIM_PREFIX}/lib/libxtc-sim.a
+            INTERFACE_INCLUDE_DIRECTORIES ${XTC_SIM_PREFIX}/include
+            INTERFACE_SYSTEM_INCLUDE_DIRECTORIES ${XTC_SIM_PREFIX}/include)
+        add_dependencies(xtc_sim xtc_sim_build)
         set(DST_LIB_SOURCES ${LIB_SOURCES})
-        list(FILTER DST_LIB_SOURCES EXCLUDE REGEX ".*/(api/http_server|runtime/xtc_rt)\\.c$")
-        add_executable(dst_engine tests/dst/engine.c ${DST_LIB_SOURCES})
+        list(FILTER DST_LIB_SOURCES EXCLUDE REGEX ".*/(api/http_server|runtime/xtc_rt|engine/batch_core)\\.c$")
+        add_executable(dst_engine tests/dst/engine.c tests/dst/fake_core.c ${DST_LIB_SOURCES})
         target_link_libraries(dst_engine PRIVATE xtc_sim Threads::Threads m ${CMAKE_DL_LIBS})
         target_compile_options(dst_engine PRIVATE -g -O1 -fsanitize=address -fsanitize=undefined)
         target_link_options(dst_engine PRIVATE -fsanitize=address -fsanitize=undefined)

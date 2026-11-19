@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-19.
 
+### 2026-11-19 — The CMake DST target linked the real batch core
+
+- `cmake -DDAVROS_DST=ON` built `dst_engine` from `tests/dst/engine.c` and every library source,
+  including `src/engine/batch_core.c`, but not `tests/dst/fake_core.c`, which the DST has needed
+  since 2026-11-16 (the Makefile's `check-dst` had it). Nothing ran the CMake target, so nobody
+  saw it. Found while moving the DST onto an installed sim prefix (wip/x22-dst).
+- Fix: the CMake target leaves out `batch_core.c` and adds `fake_core.c`, as the Makefile does;
+  `ctest -R dst_engine` passes on floki.
+- Prevention: when a test's source list changes in one build system, change it in the other in
+  the same commit (CMake lists sources explicitly).
+
 ### 2026-11-19 — A restart lost the fence waiter's report and waited for it forever
 
 - The fence waiter sends ENGINE_FENCE_DONE to the engine's current pid. An engine killed after

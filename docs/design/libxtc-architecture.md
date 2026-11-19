@@ -1070,7 +1070,10 @@ submits the next (`device_run_core_next`). libxtc is configured `--with-accel=au
 `DeviceOps` vtable, the per-RunState scratch reentrancy fixes, a router for two devices. The
 DST (`make check-dst`) runs the real device workers since 2026-11-19: their completions take
 seeded virtual times through libxtc 2.2.0's `xtc_sim_external_begin/_complete`, and the
-`EngineDeviceOps` seam it used before is gone.
+`EngineDeviceOps` seam it used before is gone. Its sim libxtc is the vendored tree configured
+`--with-io-backend=sim` and installed into a prefix of its own (`build-dst/xtc-inst`, CMake
+`xtc_sim-inst`: `libxtc-sim.a`, `xtc-sim.pc`, the public headers), and the DST compiles against
+that prefix only, so it cannot reach libxtc's internal headers.
 
 ### P5 — Observability
 

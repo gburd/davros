@@ -29,6 +29,13 @@
   (`DST_BUG_FENCE_SKIPPED`: collect at the DONE, no fence wait) fails I9 at the first seed.
   The sim libxtc is configured `--with-accel=auto` on Linux (a `conf.stamp` reconfigures it
   when the options change): without accel `xtc_accel_wait_fence` is `XTC_E_NOSYS`.
+- Build: the DST's sim libxtc is installed (`make install`) into `build-dst/xtc-inst` and the
+  DST compiles and links through `pkg-config --static xtc-sim` against that prefix only: no
+  `-isystem third_party/libxtc/src/inc`, so libxtc's internal headers (`sim_int.h` with the
+  runtime's own hooks) are out of reach; no davros file includes one today. CMake
+  `-DDAVROS_DST=ON` does the same (`xtc_sim-inst`); its `dst_engine` target linked the real
+  `batch_core.c` instead of `tests/dst/fake_core.c` since 2026-11-16 and now builds again
+  (ctest `dst_engine` passes).
 - Found on the way, each fixed in its own commit (see mistakes.md): `kick_device` rotated its
   first group per call, which still starved group 1 on the GPU (seed 0x8441b84bf696f904); a
   restart waited forever for a fence report that died with the old engine (seed

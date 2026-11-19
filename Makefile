@@ -550,10 +550,15 @@ DST_SEEDS   ?= 200
 # sim libxtc does not depend on the variant.
 DST_BUILD   := build-dst$(if $(filter 1,$(XTC_SCHED_POLICY)),/sched)
 XTC_SIM_BUILD := $(DST_BUILD)/xtc
-XTC_SIM_LIB := $(XTC_SIM_BUILD)/libxtc.a
+# The sim build is installed into a prefix of its own (libxtc-sim.a,
+# xtc-sim.pc and the public headers only), and the DST compiles and links
+# against that prefix alone, as a consumer of an installed libxtc-sim
+# would: an include of one of libxtc's internal headers fails to build.
+XTC_SIM_PREFIX := $(abspath $(DST_BUILD))/xtc-inst
+XTC_SIM_LIB := $(XTC_SIM_PREFIX)/lib/libxtc-sim.a
+XTC_SIM_PC  := PKG_CONFIG_PATH=$(XTC_SIM_PREFIX)/lib/pkgconfig pkg-config --static
 DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200809L -g -O1 \
-               -fsanitize=address -fsanitize=undefined \
-               -isystem $(XTC_SRC)/src/inc -isystem $(XTC_SIM_BUILD)
+               -fsanitize=address -fsanitize=undefined
 # The objects that include libxtc headers are rebuilt against the sim build
 # (engine) or left out (server, runtime): the rest never see xtc_config.h.
 DST_OBJS    := $(filter-out build/engine/engine.o build/engine/device_worker.o build/api/http_server.o \
@@ -572,17 +577,17 @@ $(XTC_SIM_LIB): $(XTC_SRC)/dist/configure $(XTC_SIM_BUILD)/conf.stamp
 	@mkdir -p $(XTC_SIM_BUILD)
 	cd $(XTC_SIM_BUILD) && CC="$(CC)" CFLAGS="-g -O1 -fsanitize=address -fsanitize=undefined" \
 	    LDFLAGS="-fsanitize=address -fsanitize=undefined" \
-	    $(abspath $(XTC_SRC))/dist/configure $(XTC_SIM_CONF) \
+	    $(abspath $(XTC_SRC))/dist/configure $(XTC_SIM_CONF) --prefix=$(XTC_SIM_PREFIX) \
 	    > configure.log 2>&1 || { tail -20 configure.log >&2; exit 1; }
-	$(MAKE) -C $(XTC_SIM_BUILD) libxtc.a > $(XTC_SIM_BUILD)/make.log 2>&1 || { tail -20 $(XTC_SIM_BUILD)/make.log >&2; exit 1; }
+	$(MAKE) -C $(XTC_SIM_BUILD) install > $(XTC_SIM_BUILD)/make.log 2>&1 || { tail -20 $(XTC_SIM_BUILD)/make.log >&2; exit 1; }
 
 # tests/dst/fake_core.c stands in for the batch core: two parts on two
 # devices, two groups, no model.
 DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c tests/dst/fake_core.c
 
 $(DST_BUILD)/engine_bug%: tests/dst/engine.c $(DST_XTC_SRCS) $(XTC_SIM_LIB) FORCE_DST_OBJS
-	$(CC) $(DST_CFLAGS) $(if $(filter-out 0,$*),-DDAVROS_DST_INJECT_BUG=$*) -o $@ tests/dst/engine.c \
-	    $(DST_XTC_SRCS) $(DST_OBJS) $(XTC_SIM_LIB) \
+	$(CC) $(DST_CFLAGS) $$($(XTC_SIM_PC) --cflags xtc-sim) $(if $(filter-out 0,$*),-DDAVROS_DST_INJECT_BUG=$*) \
+	    -o $@ tests/dst/engine.c $(DST_XTC_SRCS) $(DST_OBJS) $$($(XTC_SIM_PC) --libs xtc-sim) \
 	    -pthread -lm $(LDL) -fsanitize=address -fsanitize=undefined -lstdc++
 
 .PHONY: FORCE_DST_OBJS check-dst check-dst-bugs
