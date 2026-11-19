@@ -44,6 +44,7 @@
   want one device alternate whatever the number of calls between submits.
 - Prevention: a fairness rotation advances on the event it is fair about (a grant), not on
   the calls that look for one.
+
 ### 2026-11-19 — "Idle with work" reads ~0 on the GPU because it starts at the engine's news
 
 - The x22-log worker's GPU A/B found `davros_device_idle_with_work_seconds_total{gpu0}` near 0
