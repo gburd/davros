@@ -33,7 +33,7 @@
   kernel or driver left a core and no banner, backtrace or proc listing (libxtc report 02).
   `e2e_crash_dump.sh` only tested `abort()`.
 - Fix: libxtc 2.2.0 chains the guard to the crash handler; davros installs both in any order
-  (c56798a). `e2e_crash_dump.sh` adds `DAVROS_TEST_FAULT=segv` on the device thread (fails
+  (8d46299). `e2e_crash_dump.sh` adds `DAVROS_TEST_FAULT=segv` on the device thread (fails
   3 of its 4 checks with the crash handler not installed).
 - Prevention: a crash-path test covers each signal the claim covers, on each kind of thread.
 
@@ -42,7 +42,7 @@
   no demonitor, report 10). Request procs make one call and exit, so nothing showed; a
   long-lived caller would have collected one DOWN per earlier call when the engine died, and
   read them as the death of its current engine.
-- Fix: `xtc_demonitor(ref, XTC_DEMONITOR_FLUSH)` on every return path (b6e1482);
+- Fix: `xtc_demonitor(ref, XTC_DEMONITOR_FLUSH)` on every return path (fcb1641);
   `test_engine_restart` `call_demonitor_test` (100 calls, then a kill: 0 DOWNs; 100 without).
 - Prevention: a monitor taken for one exchange ends with the exchange.
 
