@@ -350,8 +350,8 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     from the HTTP fiber through the engine to the device thread (U3–U5); OTLP export of
     `xtc_trace` spans. (M) (**2026-11-19**: the server path (api, distributed, transformer,
     kv_cache, multimodal) logs through `core/log` and `xtc_logf`; the CLI and loaders stay on
-    stdio by rule; `--log-level`. Names and labels done 2026-11-18. Open: the engine's lines,
-    OTLP export.)
+    stdio by rule; `--log-level`; the engine's lines followed. Names and labels done 2026-11-18.
+    Open: OTLP export.)
 
 Remaining OS threads and locks (2026-11-15), each kept for a measured reason or waiting on a
 libxtc fix:
@@ -700,7 +700,7 @@ critical-section depth in `/debug/procs`, device threads named in traces, a "ste
 and the supervision tree (02, 05, 08, 10, 12, 15, 17: names by the supervisor, wait-for-name,
 ROOM resends, the services as an `xtc_svr` subtree, demonitor, crash dumps on any thread) are
 done; server-path diagnostics go through one libxtc logger with `xtc_logf` (09: `--log-level`,
-`davros_log_dropped_total`; the engine's lines next); and the simulation seam (06): the engine's
+`davros_log_dropped_total`, engine included); and the simulation seam (06): the engine's
 DST runs the real device worker threads through `xtc_sim_external_*`, the GPU fence path in
 half the runs through `xtc_sim_fd_ready_at` (invariant I9), with ten planted bugs caught; it
 found two engine bugs (a group starved of the GPU, a fence lost across a restart). The batch core stays davros's: `--enable-sched-policy` costs nothing above
