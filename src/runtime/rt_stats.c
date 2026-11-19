@@ -71,8 +71,9 @@ int davros_stats_init(void) {
             ROW_BOUNDS, N_OF(ROW_BOUNDS), &davros_stats.step_rows);
     if (rc == XTC_OK)
         rc = davros_hist_create("davros_device_idle_gap_seconds",
-            "Per gap: seconds the device sat idle between a step's completion and the next "
-            "submit, while requests waited or ran.",
+            "Per gap: seconds from the engine learning a step finished to the next submit, "
+            "while requests waited or ran (the engine's scheduling latency; on the GPU "
+            "fence path davros_gpu_step_gap_seconds is the device's idle time).",
             GAP_BOUNDS, N_OF(GAP_BOUNDS), &davros_stats.idle_gap);
     if (rc == XTC_OK)
         rc = davros_hist_create("davros_gpu_step_gap_seconds",

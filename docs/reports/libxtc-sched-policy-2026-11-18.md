@@ -77,6 +77,10 @@ scheduling latency, the time a device sat idle while work waited
 (`davros_device_idle_with_work_seconds_total` over the wall time), is 0.01-0.02% in every run
 on both builds, and the mean gap between GPU steps 2.4-3.5 ms on both.
 
+(2026-11-19 note: that counter starts when the engine hears a step finished, after the fence
+wake-up and the collect, so it is the engine's scheduling latency, not the GPU's idle time;
+`davros_gpu_step_gap_seconds` is the GPU's. The tok/s, TPOT and TTFT comparisons stand.)
+
 ### CPU server, c1 and c16
 
 6 threads on CPUs 0-11, `--parallel 16`; 256 prompt tokens and 64 output tokens, 8 requests at

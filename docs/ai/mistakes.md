@@ -5,6 +5,23 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-19.
 
+### 2026-11-19 — "Idle with work" reads ~0 on the GPU because it starts at the engine's news
+
+- The x22-log worker's GPU A/B found `davros_device_idle_with_work_seconds_total{gpu0}` near 0
+  on master and the branch. Measured on floki's RTX (SmolLM2-1.7B Q8_0, `--parallel 16`, 32
+  requests, counter deltas over the load only): idle-with-work 1.1 ms over 194 gaps, while
+  `davros_gpu_step_gap_seconds` (GPU timestamps) summed 0.73 s over 194 gaps (~3.8 ms each) and
+  the GPU was busy 2.05 s of a 2.2 s window.
+- Cause: the counter runs from when the engine learns a step finished (`note_device_done`: the
+  DONE, or with a fence the waiter's report) to the next submit. On the fence path that start
+  comes after the fence wake-up and the collect, so the bubble the GPU actually sees is not in
+  it. It measures the engine's own planning latency, not device idleness.
+- Fix: the help text of both says what they measure and points at
+  `davros_gpu_step_gap_seconds` for the GPU's idle time; names unchanged (dashboards read them).
+  A GPU-clock idle counter per device is open (ROADMAP 5.2).
+- Prevention: a metric named for what the device experiences must be measured at the device
+  (its clock or its completion), not at the point the scheduler hears about it.
+
 ### 2026-11-19 — libxtc's own warnings went nowhere
 - libxtc writes its diagnostics (the tuning advisor's findings, a slab redzone violation, an
   executor step error, a loop's over-budget line when no stall callback is set) to its default
