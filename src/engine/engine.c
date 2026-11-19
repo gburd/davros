@@ -10,6 +10,7 @@
  * The device hand-off (mutex in device_worker_submit, then xtc_send of the
  * completion) orders the two sides.
  */
+#include "core/log.h"
 #include "engine/engine.h"
 #include "runtime/rt_stats.h"
 
@@ -392,9 +393,9 @@ static struct {
 static void ft_report(void) {
     if (++g_ft.n % 256) return;
     double k = 1e3 * (double)g_ft.n;
-    fprintf(stderr, "[fence-trace] %lld steps, us per step: GPU wait %.1f, fence -> engine %.1f, "
-            "engine -> next device job %.1f, device job (collect + submit) incl. DONE -> engine %.1f\n",
-            (long long)g_ft.n, g_ft.sum[0] / k, g_ft.sum[1] / k, g_ft.sum[2] / k, g_ft.sum[3] / k);
+    DLOG_INFO("[fence-trace] {} steps, us per step: GPU wait {:.1}, fence -> engine {:.1}, "
+              "engine -> next device job {:.1}, device job (collect + submit) incl. DONE -> engine {:.1}",
+              (long long)g_ft.n, g_ft.sum[0] / k, g_ft.sum[1] / k, g_ft.sum[2] / k, g_ft.sum[3] / k);
 }
 
 /* Hands fn(arg) to device d as a job of `kind` (for DJ_CORE, of group g).
@@ -765,7 +766,7 @@ static void on_device_done(Engine *e, int d) {
  * hang watchdog then reports): the group's next device job collects it. */
 static void on_fence_done(Engine *e, int rc) {
     if (rc != XTC_OK)
-        fprintf(stderr, "[engine] waiting for the GPU fence failed (%d); collecting anyway\n", rc);
+        DLOG_ERROR("[engine] waiting for the GPU fence failed ({}); collecting anyway", rc);
     int64_t now = xtc_clock_mono();
     if (g_ft.on > 0 && g_ft.t_waiter_woke && g_ft.t_engine_got_done) {
         g_ft.sum[0] += g_ft.t_waiter_woke - g_ft.t_engine_got_done;
@@ -794,7 +795,7 @@ static void on_admit(Engine *e, EngineJob *job) {
     EngineShared *sh = e->sh;
     for (EngineJob *j = e->jobs; j; j = j->next)
         if (j == job) {   /* a caller bug; re-linking it would corrupt the list */
-            fprintf(stderr, "[engine] job %s admitted twice; ignored\n", job->public_id);
+            DLOG_ERROR("[engine] job {} admitted twice; ignored", job->public_id);
             return;
         }
     job->eng = sh;
@@ -992,9 +993,10 @@ static void handle(Engine *e, void *msg, size_t sz) {
  * driver call), so the only recovery is a new process: say why, dump the
  * procs for the post-mortem, and exit so the service manager restarts us. */
 void engine_default_on_hang(EngineShared *sh, int64_t ran_ns) {
-    fprintf(stderr, "[engine] a device job has run %.0f s (--step-timeout %d): the device is hung; "
-            "exiting so the service manager can restart the server\n",
-            (double)ran_ns / 1e9, sh->step_timeout_s);
+    DLOG_ERROR("[engine] a device job has run {:.0} s (--step-timeout {}): the device is hung; "
+               "exiting so the service manager can restart the server",
+               (double)ran_ns / 1e9, sh->step_timeout_s);
+    davros_log_flush();   /* _exit runs no atexit drain: the line must be out first */
     xtc_dump(STDERR_FILENO);
     _exit(70);   /* EX_SOFTWARE; atexit handlers could block on the hung device */
 }
@@ -1057,8 +1059,8 @@ static void begin_recovery(Engine *e) {
     /* Finished jobs not delivered: a ROOM the old engine asked for went to
      * it, and a kill inside hand_back may have left one never tried. */
     resend_finished(e, XTC_PID_NONE, 0);
-    fprintf(stderr, "[engine] restarted (incarnation %d): %d running request%s failed, "
-            "%d queued kept\n", e->incarnation, running, running == 1 ? "" : "s", queued);
+    DLOG_WARN("[engine] restarted (incarnation {}): {} running request{} failed, {} queued kept",
+              e->incarnation, running, running == 1 ? "" : "s", queued);
     e->recovering = 1;             /* nothing new goes to a device until all are idle */
     /* A device whose job finished while the predecessor died: its DONE
      * went to the dead engine. A core job may have left a GPU stage in
@@ -1276,7 +1278,7 @@ void engine_main(void *arg) {
     EngineShared *sh = (EngineShared *)arg;
     if (!sh->state) {
         sh->state = (Engine *)calloc(1, sizeof(Engine));
-        if (!sh->state) { fprintf(stderr, "[engine] out of memory\n"); return; }
+        if (!sh->state) { DLOG_ERROR("[engine] out of memory"); return; }
         sh->state->sh = sh;
         sh->state->fence_fd = -1;
         sh->state->waiter = XTC_PID_NONE;
@@ -1293,8 +1295,8 @@ void engine_main(void *arg) {
         if (e->pressure && device_quiet(e)) {
             e->pressure = 0;
             if (sh->pstore && sh->pstore->n > 0) {
-                fprintf(stderr, "[engine] memory pressure: dropping %d prompt snapshots (%zu MB)\n",
-                        sh->pstore->n, sh->pstore->bytes_used >> 20);
+                DLOG_WARN("[engine] memory pressure: dropping {} prompt snapshots ({} MB)",
+                          sh->pstore->n, sh->pstore->bytes_used >> 20);
                 prompt_store_clear(sh->pstore);
                 atomic_fetch_add(&sh->pressure_drops, 1);
             }

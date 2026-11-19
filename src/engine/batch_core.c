@@ -3,6 +3,7 @@
  * step logic is the Phase 23 stage 2b scheduler's (api/batch_scheduler.c,
  * 2026-10-22), rehosted without its thread, mutex and condition variables.
  */
+#include "core/log.h"
 #include "engine/batch_core.h"
 #include "engine/placement.h"
 #include "transformer/forward.h"
@@ -510,13 +511,16 @@ static int pick_route(const BatchCore *bc, const BatchCoreJob *job) {
 static int pick_route_traced(const BatchCore *bc, const BatchCoreJob *job) {
     int best = pick_route(bc, job);
     if (g_route_trace) {
-        fprintf(stderr, "[route] ->%d:", best);
-        for (int g = 0; g < bc->n_groups; g++) {
+        /* One record per admission: the groups' fields in one line. */
+        char line[512];
+        int n = snprintf(line, sizeof(line), "->%d:", best);
+        for (int g = 0; g < bc->n_groups && n > 0 && (size_t)n < sizeof(line); g++) {
             const Group *gr = &bc->grp[g];
-            fprintf(stderr, " g%d jobs %d scale %.2f t1 %.1f ms match %d", g, atomic_load(&gr->n_jobs),
-                    scale_get(&gr->scale), route_step(gr, 1) * 1e3, route_match(bc, g, job));
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " g%d jobs %d scale %.2f t1 %.1f ms match %d",
+                          g, atomic_load(&gr->n_jobs), scale_get(&gr->scale), route_step(gr, 1) * 1e3,
+                          route_match(bc, g, job));
         }
-        fprintf(stderr, "\n");
+        DLOG_INFO("[route] {}", line);
     }
     return best;
 }
@@ -786,10 +790,10 @@ static struct {
 static void step_trace_report(void) {
     if (++g_st.steps % 512) return;
     double k = 1e-6 * (double)g_st.steps;
-    fprintf(stderr, "[step-trace] %ld steps, us per step: collect %.1f, consume %.1f (%.1f per sampled row), "
-            "boundary %.1f, plan %.1f, begin %.1f\n", g_st.steps, g_st.end / k, g_st.consume / k,
-            g_st.sampled ? g_st.consume * 1e6 / (double)g_st.sampled : 0.0, g_st.boundary / k,
-            g_st.plan / k, g_st.begin / k);
+    DLOG_INFO("[step-trace] {} steps, us per step: collect {:.1}, consume {:.1} ({:.1} per sampled row), "
+              "boundary {:.1}, plan {:.1}, begin {:.1}", g_st.steps, g_st.end / k, g_st.consume / k,
+              g_st.sampled ? g_st.consume * 1e6 / (double)g_st.sampled : 0.0, g_st.boundary / k,
+              g_st.plan / k, g_st.begin / k);
 }
 
 static int part_device(const BatchCore *bc, int p) {
@@ -814,7 +818,7 @@ static void step_cpu(BatchCore *bc) {
                                            gr->row_want, bc->cfg, bc->w, &bc->sb, bc->mc,
                                            bc->tp, bc->logits);
     if (err != TN_OK)
-        fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(err));
+        DLOG_ERROR("[parallel] batched forward failed: {}", tn_error_str(err));
     consume(bc, gr, err, single, bc->logits);
     for (int o = 0; bc->paged && err == TN_OK && o < gr->n_order; o++)
         slot_register_blocks(bc, &bc->slots[gr->order[o]]);
@@ -827,7 +831,7 @@ static void step_cpu(BatchCore *bc) {
  * (on the last part's device, where sessions are touched) ends its rows. */
 static void stage_failed(BatchCore *bc, int gi) {
     Group *gr = &bc->grp[gi];
-    fprintf(stderr, "[parallel] batched forward failed: %s\n", tn_error_str(TN_ERR_UNSUPPORTED));
+    DLOG_ERROR("[parallel] batched forward failed: {}", tn_error_str(TN_ERR_UNSUPPORTED));
     gr->failed = 1;
     gr->stage = gr->p1;
 }
@@ -851,7 +855,7 @@ static void stage_collect(BatchCore *bc, int gi) {
         int any_want = 0;
         for (int r = 0; r < gr->rows; r++) any_want |= gr->row_want[r];
         TernaryError err = any_want && !out ? TN_ERR_UNSUPPORTED : TN_OK;
-        if (err != TN_OK) fprintf(stderr, "[parallel] the device step failed\n");
+        if (err != TN_OK) DLOG_ERROR("[parallel] the device step failed");
         double t1 = g_st.on ? now_s() : 0;
         consume(bc, gr, err, NULL, out);
         if (g_st.on) {
@@ -1393,7 +1397,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
      * gen_session_start never commits pages nothing reads. */
     for (int i = 0; ok && opt->n_parts && i < n; i++) bc->slots[i].s->kv_committed = bc->slots[i].s->max_seq_len;
     if (!ok) {
-        fprintf(stderr, "[parallel] could not set up %d slots (out of memory?)\n", n);
+        DLOG_ERROR("[parallel] could not set up {} slots (out of memory?)", n);
         free_all(bc);
         return NULL;
     }

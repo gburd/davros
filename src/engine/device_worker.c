@@ -1,6 +1,7 @@
 /*
  * engine/device_worker.c — see engine/device_worker.h.
  */
+#include "core/log.h"
 #include "engine/device_worker.h"
 #include "runtime/xtc_rt.h"
 #include "runtime/rt_stats.h"
@@ -113,8 +114,8 @@ static void deliver_done(void *arg) {
     if (sent) { dw->last_done = fut; return; }
     if (dw->last_done && !atomic_load(&dw->stopping)) {
         if (xtc_future_wait(dw->last_done, NULL, DEVICE_DONE_WAIT_NS) != XTC_E_AGAIN) dw->last_done = NULL;
-        else fprintf(stderr, "[device %s] the previous completion is still being delivered; "
-                     "sending this one first\n", dw->name);
+        else DLOG_WARN("[device {}] the previous completion is still being delivered; "
+                       "sending this one first", dw->name);
     }
     DeviceDone done = { DEVICE_MSG_DONE, j->tag };
     free(j);
@@ -237,7 +238,7 @@ void device_worker_stop_join(DeviceWorker *dw) {
     if (dw->last_done && xtc_future_wait(dw->last_done, NULL, 5LL * 1000 * 1000 * 1000) != XTC_E_AGAIN)
         dw->last_done = NULL;
     if (dw->last_done) {
-        fprintf(stderr, "[device %s] completion fiber did not finish; leaking the worker\n", dw->name);
+        DLOG_ERROR("[device {}] completion fiber did not finish; leaking the worker", dw->name);
         return;
     }
     free((DeviceJob *)atomic_exchange(&dw->job, (uintptr_t)0));   /* submitted, never started */
