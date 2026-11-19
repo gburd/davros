@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-19. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-19 — libxtc main d51d9c8a: v2.2.0 plus the 2.3 receive mark
+
+- `third_party/libxtc` moves from `2e2e10b0` (the commit tagged v2.2.0) to libxtc main `d51d9c8a`:
+  v2.2.0 plus a receive mark (`xtc_recv_mark`, `xtc_recv_match_since`), a selective receive that
+  sees the sender and a library-sent flag (`xtc_recv_match_ex`, `XTC_MSG_SYS`), DOWN decoding of
+  NOCONNECTION, library receivers that ignore forged DOWNs, and test and MSVC-gate fixes. No
+  renames; davros built unchanged.
+- `engine_call` waits from a mark taken before its monitor and send, so it no longer walks the
+  caller's queued messages, and counts a DOWN only when libxtc sent it: a DOWN's layout is
+  public, so a peer could forge one and end the call. `test_engine_restart` forged_down_test.
+
 ### 2026-11-19 — The engine's DST runs the real device workers (report 06, wip/x22-dst)
 - `device_worker.c`: each job's completion goes through libxtc 2.2.0's external completions:
   `device_worker_submit` calls `xtc_sim_external_begin` (one lane per worker, so a worker's

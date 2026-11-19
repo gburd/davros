@@ -1224,16 +1224,23 @@ void engine_shared_fini(EngineShared *sh) {
 
 typedef struct { uint64_t ref; } CallMatch;
 
-static int match_call(const void *data, size_t size, void *ud) {
+/* The engine's reply, or the DOWN of the call's monitor. A DOWN counts only
+ * when libxtc sent it (XTC_MSG_SYS): its layout is public, so a peer could
+ * send the same bytes. */
+static int match_call(const xtc_msg_info_t *msg, void *ud) {
     const CallMatch *cm = (const CallMatch *)ud;
-    if (size >= sizeof(EngineReplyMsg) && ((const uint8_t *)data)[0] == ENGINE_REPLY) return 1;
+    if (msg->data_size >= sizeof(EngineReplyMsg) && ((const uint8_t *)msg->data)[0] == ENGINE_REPLY)
+        return 1;
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-    return xtc_down_decode_ex(data, size, &di) == XTC_OK && di.ref == cm->ref;
+    return (msg->flags & XTC_MSG_SYS) && xtc_down_decode_ex(msg->data, msg->data_size, &di) == XTC_OK &&
+           di.ref == cm->ref;
 }
 
 /* 2026-11-11: the server's copy waited the full 5 s for a dead engine. The
  * monitor ends with the call (XTC_DEMONITOR_FLUSH), so a long-lived caller
- * collects no stale DOWN when the engine later dies. */
+ * collects no stale DOWN when the engine later dies. The receive starts at
+ * a mark taken before the monitor and the send, so the wait never walks
+ * the messages already queued for the caller (libxtc 2.3). */
 int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_ns) {
     EngineCancelMsg m;
     memset(&m, 0, sizeof(m));
@@ -1242,12 +1249,14 @@ int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_
     if (id) snprintf(m.public_id, sizeof(m.public_id), "%s", id);
     xtc_pid_t eng = engine_lookup(sh);
     CallMatch cm = { 0 };
-    if (xtc_pid_is_none(eng) || xtc_monitor(eng, &cm.ref) != XTC_OK) return -1;
+    uint64_t mark = 0;
+    if (xtc_pid_is_none(eng) || xtc_recv_mark(&mark) != XTC_OK || xtc_monitor(eng, &cm.ref) != XTC_OK)
+        return -1;
     void *r = NULL;
     size_t rs = 0;
     int ok = -1;
     if (xtc_send(eng, &m, sizeof(m)) == XTC_OK &&
-        xtc_recv_match(match_call, &cm, &r, &rs, timeout_ns) == XTC_OK &&
+        xtc_recv_match_ex(mark, match_call, &cm, &r, &rs, NULL, timeout_ns) == XTC_OK &&
         rs >= sizeof(EngineReplyMsg) && ((uint8_t *)r)[0] == ENGINE_REPLY)
         ok = ((EngineReplyMsg *)r)->ok;
     xtc_free(r);

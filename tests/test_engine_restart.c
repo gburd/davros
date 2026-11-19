@@ -333,6 +333,80 @@ static void call_dies_test(void) {
     TEST_ASSERT(t.done != 0, "the held job is answered by the restarted engine");
 }
 
+/* A forged DOWN: a peer sends the caller the bytes of a real DOWN, with
+ * the ref of the caller's monitor on the engine, while the engine is held
+ * before it replies. engine_call takes only the DOWN libxtc sent
+ * (XTC_MSG_SYS), so the call goes on and gets the engine's reply. The
+ * bytes come from a real DOWN: a proc the caller monitors exits. */
+static atomic_int g_forge_rc = 99;
+static void *g_down_bytes;
+static size_t g_down_len;
+static xtc_atomic_pid_t g_forge_caller;
+
+static void quick_exit_proc(void *arg) { (void)arg; }
+
+static void forging_caller(void *arg) {
+    (void)arg;
+    /* Step 1: a real DOWN's bytes, from a short-lived proc. */
+    xtc_pid_t q;
+    uint64_t qref;
+    if (xtc_proc_spawn(xtc_app_loop(APP), quick_exit_proc, NULL, NULL, &q) == XTC_OK &&
+        xtc_monitor(q, &qref) == XTC_OK) {
+        void *m = NULL;
+        size_t n = 0;
+        if (xtc_recv(&m, &n, 2000000000LL) == XTC_OK) {
+            g_down_bytes = malloc(n);
+            if (g_down_bytes) { memcpy(g_down_bytes, m, n); g_down_len = n; }
+            xtc_free(m);
+        }
+    }
+    /* Step 2: the call; the forger sends the copy meanwhile. */
+    xtc_atomic_pid_store(&g_forge_caller, xtc_self());
+    atomic_store(&g_forge_rc, engine_call(&SH, ENGINE_CLEAR_CACHES, NULL, 10LL * 1000 * 1000 * 1000));
+}
+
+static void forged_down_test(void) {
+    xtc_pid_t eng = xtc_atomic_pid_load(&SH.pid);
+    TestJob t;
+    tj_init(&t, "held-forge", 1);
+    atomic_store(&g_hold, 1);
+    TEST_ASSERT(xtc_inject_attach("davros.engine.admit", hold_engine, NULL) == XTC_OK, "attach the hold");
+    (void)admit(&t);
+    xtc_proc_sleep(50LL * 1000000LL);
+    xtc_pid_t cp;
+    TEST_ASSERT(xtc_proc_spawn(xtc_app_loop(APP), forging_caller, NULL, NULL, &cp) == XTC_OK, "caller");
+    for (int i = 0; i < 400 && xtc_pid_is_none(xtc_atomic_pid_load(&g_forge_caller)); i++)
+        xtc_proc_sleep(5LL * 1000000LL);
+    xtc_proc_sleep(50LL * 1000000LL);      /* the call is in the held engine's mailbox */
+    TEST_ASSERT(g_down_bytes != NULL, "a real DOWN was captured");
+    /* Every ref the caller's monitor could have: the forged DOWN must match
+     * any of them, so it is the flag, not the ref, that turns it away. */
+    xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+    TEST_ASSERT(g_down_bytes && xtc_down_decode_ex(g_down_bytes, g_down_len, &di) == XTC_OK,
+                "the copy decodes as a DOWN");
+    /* libxtc's DOWN is packed: a kind byte, then the 64-bit monitor ref.
+     * Monitor refs count up per process, so the caller's monitor on the
+     * engine is within a few of the captured one: forge each of them. */
+    uint64_t base_ref = 0;
+    if (g_down_bytes && g_down_len >= 1 + sizeof(base_ref)) memcpy(&base_ref, (char *)g_down_bytes + 1, sizeof(base_ref));
+    for (uint64_t k = 0; g_down_bytes && k < 64; k++) {
+        uint64_t ref = base_ref + k;
+        memcpy((char *)g_down_bytes + 1, &ref, sizeof(ref));
+        (void)xtc_send(xtc_atomic_pid_load(&g_forge_caller), g_down_bytes, g_down_len);
+    }
+    xtc_proc_sleep(50LL * 1000000LL);
+    atomic_store(&g_hold, 0);              /* the engine replies */
+    (void)xtc_inject_detach("davros.engine.admit");
+    for (int i = 0; i < 400 && atomic_load(&g_forge_rc) == 99; i++) xtc_proc_sleep(5LL * 1000000LL);
+    /* 0: the engine's reply (it refuses to clear its caches while the held
+     * job runs); -1 would be the call ended by a DOWN. */
+    TEST_ASSERT(atomic_load(&g_forge_rc) == 0, "engine_call ignores a forged DOWN and gets the reply");
+    TestJob *all[1] = { &t };
+    wait_all(&eng, all, 1, 10000);
+    free(g_down_bytes);
+    g_down_bytes = NULL;
+}
+
 /* A long-lived proc (a router, say) makes 100 engine_calls, then the
  * engine is killed: each call's monitor ended with the call, so no DOWN of
  * that engine reaches the proc. Without the demonitor it holds 100. */
@@ -392,6 +466,7 @@ static void driver(void *arg) {
         RUN_TEST(request_fault_test);
         RUN_TEST(hang_test);
         RUN_TEST(call_dies_test);
+        RUN_TEST(forged_down_test);
         RUN_TEST(call_demonitor_test);
         xtc_app_stop(APP);
     } else {
