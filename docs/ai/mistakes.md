@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-18.
 
+### 2026-11-18 — A streamed chunk read a job's token counts while the device thread wrote them
+
+- TSan (the x22-metrics review's server run: 16 clients, streaming and not) reported
+  `gen_session_end` (device thread) writing `job.stats.prompt_tokens`/`completion_tokens` while
+  `chat_out_json_ex` (request proc) read them for every streamed chunk, though only the final
+  usage event prints them. The counts are final only once the job's DONE arrives.
+- Fix: `chat_out_json_ex` sums the stats only when it builds the usage event, which follows
+  every choice's DONE. 2 races on master to 0 in the same TSan run.
+- Prevention: data the device thread writes is the request proc's only after the message that
+  hands it over; read it in the code path that follows that message, not on every event.
+
 ### 2026-11-18 — /metrics claimed vLLM's bucket bounds and was never linted
 - The CHANGELOG said the serving histograms used vLLM's bucket bounds "so dashboards carry
   over". The latency ones did, but `davros_request_prompt_tokens` and

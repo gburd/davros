@@ -1430,8 +1430,11 @@ static char *chat_out_json_ex(ChatOut *o, int only, const char *text, const char
     d.with_usage = usage;
     /* Usage counts each prompt once (from the first of its choices that ran
      * it) and every choice's tokens (vLLM). */
+    /* Read only for the usage event, which follows every choice's DONE: a
+     * streamed chunk comes while the device thread may still be writing a
+     * job's stats (gen_session_end), and TSan saw the race. */
     int per = o->n_prompts > 0 && o->n % o->n_prompts == 0 ? o->n / o->n_prompts : o->n;
-    for (int p0 = 0; p0 < o->n; p0 += per)
+    for (int p0 = 0; usage && p0 < o->n; p0 += per)
         for (int i = p0; i < p0 + per && i < o->n; i++) {
             const GenerationStats *gs = &o->ch[i].cj->job.stats;
             if (!gs->prompt_tokens) continue;
@@ -1439,7 +1442,7 @@ static char *chat_out_json_ex(ChatOut *o, int only, const char *text, const char
             d.cached_tokens += gs->cached_tokens;
             break;
         }
-    for (int i = 0; i < o->n; i++) d.completion_tokens += o->ch[i].cj->job.stats.completion_tokens;
+    for (int i = 0; usage && i < o->n; i++) d.completion_tokens += o->ch[i].cj->job.stats.completion_tokens;
     char *json = nc < 0 ? NULL : resp_json(&d);
     for (int i = 0; i < o->n; i++) free(calls[i]);
     free(calls);
