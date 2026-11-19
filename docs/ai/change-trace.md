@@ -12,7 +12,10 @@
   at once on the device thread, as before (RTX c16 A/B: 1265.9 vs 1260.7 tok/s, spread 19;
   idle gap p50 <= 10 us, p99 <= 25 us both). A completion fiber now awaits its predecessor's
   future, so the delivery never blocks (under a run it runs on the simulator's own thread).
-  Injection points `davros.device.submitted` and `davros.device.completed` mark the hand-over.
+  The fallback without a loop waits for the previous fiber at most `DEVICE_DONE_WAIT_NS`, then
+  sends its DONE first (not at all while stopping). Injection points `davros.device.submitted`
+  and `davros.device.completed` mark the hand-over; the DST's wait at the first fails the run
+  with its seed after 60 s of real time.
 - `engine.h`/`engine.c`: the `EngineDeviceOps` seam (`device_ops`, `device_ctx`) is gone; the
   engine always drives `EngineShared.device[]`.
 - `tests/dst/engine.c`: cpu0 and gpu0 are `device_worker_start` threads, their completion

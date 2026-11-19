@@ -134,16 +134,34 @@ extern DeviceWorker *fake_core_device[2];
 static int g_dev_submitted;
 static atomic_int g_dev_completed;
 
+static uint64_t g_seed;   /* the run's, for a failure from inside it */
+
+/* How long, in real time, a submit waits for its device thread: libxtc's
+ * own limit for an external completion (XTC_SIM_EXT_WAIT_MS). */
+#define DEVICE_RUN_WAIT_S 60
+
 /* davros.device.submitted, on the engine fiber: wait, in real time, until
  * the device thread has run the job. Nothing else of the run moves
  * meanwhile, so the device thread's work (the fake core, an exclusive
- * job's pieces) lands at one point of the schedule and replays. */
+ * job's pieces) lands at one point of the schedule and replays. A device
+ * thread that has not finished the job after DEVICE_RUN_WAIT_S waits on
+ * something only the run can do, which never comes: the sweep fails with
+ * the seed, as libxtc fails a run for an external completion never made. */
 static void device_submitted(const char *name, void *user) {
     (void)name; (void)user;
     g_dev_submitted++;
+    struct timespec t0, now;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     while (atomic_load(&g_dev_completed) < g_dev_submitted) {
         struct timespec ts = { 0, 20000 };
         nanosleep(&ts, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec - t0.tv_sec > DEVICE_RUN_WAIT_S) {
+            printf("FAIL seed 0x%llx: device job %d did not finish in %d s of real time (its thread "
+                   "waits on the run?)\n  replay: dst_engine 1 0x%llx\n", (unsigned long long)g_seed,
+                   g_dev_submitted, DEVICE_RUN_WAIT_S, (unsigned long long)g_seed);
+            abort();
+        }
     }
 }
 
@@ -380,6 +398,7 @@ static RunResult run_one(uint64_t seed) {
     atomic_store(&g_kills_hit, 0);
     atomic_store(&g_stopping, 0);
     g_fp = seed;
+    g_seed = seed;
 
     /* The workload is drawn after activation, from the APP stream. Buggify:
      * each of the engine's decision sites (engine.c decision_site) takes its

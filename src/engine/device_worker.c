@@ -93,7 +93,13 @@ static int report_done(void *arg) {
  * (xtc_sim_external_complete calls it at once outside a simulation run),
  * or, under a run, on the simulator's thread at the job's seeded due time,
  * where it must not block. One job at a time, so two of these never run
- * at once. */
+ * at once.
+ * The wait for the previous fiber is bounded by its own send's bound
+ * (DEVICE_DONE_WAIT_NS): past that the loop no longer runs it (stopped,
+ * not finalized), and on the simulator's thread a timed wait expires at
+ * once. The DONE then goes first, and the next fiber or stop_join
+ * consumes the old future; the engine drops the late one by its tag. When
+ * stopping, no DONE is sent and nothing waits. */
 static void deliver_done(void *arg) {
     DeviceJob *j = (DeviceJob *)arg;
     DeviceWorker *dw = j->dw;
@@ -105,7 +111,11 @@ static void deliver_done(void *arg) {
                xtc_dispatch(loop, report_done, j, &fut, NULL) == XTC_OK;
     atomic_store(&dw->dispatching, 0);
     if (sent) { dw->last_done = fut; return; }
-    if (dw->last_done) { (void)xtc_future_wait(dw->last_done, NULL, -1); dw->last_done = NULL; }
+    if (dw->last_done && !atomic_load(&dw->stopping)) {
+        if (xtc_future_wait(dw->last_done, NULL, DEVICE_DONE_WAIT_NS) != XTC_E_AGAIN) dw->last_done = NULL;
+        else fprintf(stderr, "[device %s] the previous completion is still being delivered; "
+                     "sending this one first\n", dw->name);
+    }
     DeviceDone done = { DEVICE_MSG_DONE, j->tag };
     free(j);
     atomic_store(&dw->busy, 0);
