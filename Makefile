@@ -216,7 +216,7 @@ all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD))
 BUILD_STAMP := build/.variant
 HOST_ISA := $(shell $(CC) -march=native -dM -E - </dev/null 2>/dev/null | \
 	grep -E '__(AVX|SSE|FMA|F16C|BMI|AMX|ARM_FEATURE)' | sort | cksum | cut -d' ' -f1)
-VARIANT_ID = $(1) cc=$(notdir $(CC)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) \
+VARIANT_ID = $(1) cc=$(notdir $(CC)) cxx=$(notdir $(CXX)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) \
 	sched=$(XTC_SCHED_POLICY)
 define ensure_variant
 	@mkdir -p build
