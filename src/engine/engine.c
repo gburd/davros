@@ -87,7 +87,7 @@ typedef struct EngineState {
         uint64_t  tag;             /* ENGINE_TAG(seq, device) */
     } dev[ENGINE_MAX_DEVICES];
     int           grp_busy[2];     /* a device job runs the batch core group */
-    unsigned      kick_first;      /* kick_device: the group tried first, rotated */
+    unsigned      kick_first;      /* kick_device: the group tried first (after the last submitted) */
     unsigned      grp_steps[2];    /* the group's steps already observed (metrics) */
     int           hang_reported;
     unsigned      bug_flip[4];     /* decision_site alternation (simulation only) */
@@ -620,12 +620,16 @@ static void kick_device(Engine *e) {
     if (!sh->core) return;
     add_pending_to_core(e);
     int ng = batch_core_groups(sh->core);
-    /* The group tried first rotates: two groups that want the same idle
-     * device take turns. Always trying group 0 first let a group whose
-     * run did nothing (its boundary admitting no one: no free KV blocks)
-     * take the device on every pass while the other group's stage waited
-     * for it forever (tests/dst seed 0x94ef840526db133). */
-    unsigned first = ng > 0 ? e->kick_first++ % (unsigned)ng : 0;
+    /* The group tried first is the one after the last group submitted:
+     * two groups that want the same idle device take turns. Always trying
+     * group 0 first let a group whose run did nothing (its boundary
+     * admitting no one: no free KV blocks) take the device on every pass
+     * while the other group's stage waited for it forever (tests/dst seed
+     * 0x94ef840526db133). Rotating once per call was not enough: a DONE
+     * makes two calls (on_device_done, then the main loop), so the submit
+     * kept landing on the call that tried group 0 first (seed
+     * 0x8441b84bf696f904). */
+    unsigned first = ng > 0 ? e->kick_first % (unsigned)ng : 0;
     for (int pass = 0; pass < 2; pass++)
         for (int k = 0; k < ng; k++) {
             int g = (int)((first + (unsigned)k) % (unsigned)ng);
@@ -640,7 +644,7 @@ static void kick_device(Engine *e) {
             cs->may_fence = fence_path(sh);
             cs->in_flight = 0;
             cs->fd = -1;
-            (void)dev_submit(e, d, DJ_CORE, g, device_run_core, cs);
+            if (dev_submit(e, d, DJ_CORE, g, device_run_core, cs) == 0) e->kick_first = (unsigned)g + 1;
         }
 }
 

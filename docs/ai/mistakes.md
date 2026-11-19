@@ -5,6 +5,18 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-19.
 
+### 2026-11-19 — kick_device's rotation still starved a group on the GPU
+
+- The 2026-11-18 fix rotated the group `kick_device()` tries first once per call. A DONE makes
+  two calls (`on_device_done()`, then the main loop's), and with group 0 empty but naming
+  device 1 (a job waits for KV blocks) every submit landed on the call that tried group 0
+  first: group 1's step at its boundary never ran. Seed 0x8441b84bf696f904 under the DST with
+  the real device workers (wip/x22-dst): 42,949 empty group-0 jobs on gpu0, 3 requests stuck.
+  The old simulated devices took virtual time per job, which hid the even/odd lockstep.
+- Fix: the group tried first is the one after the group last submitted, so two groups that
+  want one device alternate whatever the number of calls between submits.
+- Prevention: a fairness rotation advances on the event it is fair about (a grant), not on
+  the calls that look for one.
 ### 2026-11-19 — "Idle with work" reads ~0 on the GPU because it starts at the engine's news
 
 - The x22-log worker's GPU A/B found `davros_device_idle_with_work_seconds_total{gpu0}` near 0
