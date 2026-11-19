@@ -8,6 +8,7 @@
 #include <xtc_dispatch.h>
 #include <xtc_future.h>
 #include <xtc_inject.h>
+#include <xtc_sim.h>
 #include <xtc_sync.h>
 
 #include <pthread.h>
@@ -26,11 +27,13 @@ typedef struct {
     void               *arg;
     uint64_t            tag;
     int64_t             t_submit;   /* xtc_clock_mono at submit: davros_device_handoff_seconds */
+    xtc_sim_ext_t      *ext;        /* xtc_sim_external_begin's token: NULL outside a simulation run */
 } DeviceJob;
 
 struct DeviceWorker {
     pthread_t        thread;
     char             name[16];
+    int              lane;          /* xtc_sim_external_begin lane: one FIFO per worker */
     atomic_uintptr_t loop;          /* xtc_loop_t *: where the completion fiber runs (the engine's loop) */
     xtc_notify_t    *go;            /* submit -> device thread: a job is in `job` */
     atomic_uintptr_t job;           /* DeviceJob *: the job handed over, 0 while none (-std=c99: no _Atomic(T *)) */
@@ -52,6 +55,11 @@ struct DeviceWorker {
 /* A DONE nobody takes in this long is dropped (no engine came back). */
 #define DEVICE_DONE_WAIT_NS (100LL * 1000 * 1000 * 1000)
 
+/* Under a simulation run, a job's completion is delivered at a seeded
+ * virtual time up to this long after its submit (xtc_sim_external_begin):
+ * the device time the simulation models. */
+#define DEVICE_SIM_MAX_DELAY_NS (4LL * 1000 * 1000)
+
 /* The completion fiber, on the owner's loop: deliver DeviceDone to the
  * current owner, waiting for room in its mailbox (xtc_send_wait, woken by
  * the owner's receive), so the device thread is free for the next job as
@@ -72,6 +80,30 @@ static int report_done(void *arg) {
     atomic_store(&dw->busy, 0);
     (void)xtc_send_wait(xtc_atomic_pid_load(&dw->owner), &done, sizeof(done), DEVICE_DONE_WAIT_NS);
     return 0;
+}
+
+/* The job's completion: hands report_done to the loop as a fiber
+ * (xtc_dispatch), so the device thread never sleeps on a full mailbox; with
+ * no loop (the worker was started without one) the DONE is sent here.
+ * Runs on the device thread once fn returns (xtc_sim_external_complete
+ * calls it at once outside a simulation run), or, under a run, on the
+ * simulator's thread at the job's seeded due time. One job at a time, so
+ * two of these never run at once. */
+static void deliver_done(void *arg) {
+    DeviceJob *j = (DeviceJob *)arg;
+    DeviceWorker *dw = j->dw;
+    if (dw->last_done) { (void)xtc_future_wait(dw->last_done, NULL, -1); dw->last_done = NULL; }
+    atomic_store(&dw->dispatching, 1);
+    xtc_loop_t *loop = (xtc_loop_t *)atomic_load(&dw->loop);
+    int sent = loop && !atomic_load(&dw->stopping) &&
+               xtc_dispatch(loop, report_done, j, &dw->last_done, NULL) == XTC_OK;
+    atomic_store(&dw->dispatching, 0);
+    if (sent) return;
+    DeviceDone done = { DEVICE_MSG_DONE, j->tag };
+    free(j);
+    atomic_store(&dw->busy, 0);
+    if (!atomic_load(&dw->stopping))
+        (void)xtc_send(xtc_atomic_pid_load(&dw->owner), &done, sizeof(done));
 }
 
 static void *device_main(void *arg) {
@@ -97,23 +129,7 @@ static void *device_main(void *arg) {
         j->fn(j->arg);
         atomic_fetch_add(&dw->busy_ns, xtc_clock_mono() - t0);
         atomic_fetch_add(&dw->jobs, 1);
-        /* The completion goes to the loop as a fiber (xtc_dispatch): the
-         * device thread never sleeps on a full mailbox. No loop (the
-         * worker was started without one): report here. */
-        if (dw->last_done) { (void)xtc_future_wait(dw->last_done, NULL, -1); dw->last_done = NULL; }
-        atomic_store(&dw->dispatching, 1);
-        xtc_loop_t *loop = (xtc_loop_t *)atomic_load(&dw->loop);
-        int sent = loop && !atomic_load(&dw->stopping) &&
-                   xtc_dispatch(loop, report_done, j, &dw->last_done, NULL) == XTC_OK;
-        atomic_store(&dw->dispatching, 0);
-        if (!sent) {
-            DeviceDone done = { DEVICE_MSG_DONE, j->tag };
-            free(j);
-            atomic_store(&dw->busy, 0);
-            if (!atomic_load(&dw->stopping))
-                (void)xtc_send(xtc_atomic_pid_load(&dw->owner), &done, sizeof(done));
-            continue;
-        }
+        (void)xtc_sim_external_complete(j->ext, deliver_done, j);
     }
     return NULL;
 }
@@ -122,6 +138,8 @@ DeviceWorker *device_worker_start(const char *name) {
     DeviceWorker *dw = (DeviceWorker *)calloc(1, sizeof(*dw));
     if (!dw) return NULL;
     snprintf(dw->name, sizeof(dw->name), "%s", name ? name : "dev");
+    static atomic_int lanes;
+    dw->lane = atomic_fetch_add(&lanes, 1) % 16;   /* libxtc keeps 16 lanes */
     if (xtc_notify_create(&dw->go) != XTC_OK) {
         free(dw);
         return NULL;
@@ -149,6 +167,9 @@ int device_worker_submit(DeviceWorker *dw, void (*fn)(void *), void *arg,
     j->arg = arg;
     j->tag = tag;
     j->t_submit = xtc_clock_mono();
+    /* Outside a simulation run (and when the submitter is not on one of its
+     * fibers) the token is NULL and the completion is delivered at once. */
+    if (xtc_sim_external_begin(dw->lane, DEVICE_SIM_MAX_DELAY_NS, &j->ext) != XTC_OK) j->ext = NULL;
     xtc_atomic_pid_store(&dw->owner, reply_to);
     atomic_store(&dw->job, (uintptr_t)j);
     (void)xtc_notify_signal(dw->go);
