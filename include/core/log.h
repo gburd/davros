@@ -13,7 +13,15 @@
  * davros_log_dropped_total). One drainer thread writes the ring to stderr
  * every DAVROS_LOG_DRAIN_MS; davros_log_stop() (run at exit) stops it and
  * writes what is left. Each line reads "[<monotonic s.ns>] LEVEL text",
- * and the text keeps the "[engine]", "[API]" prefixes the call sites had.
+ * and the text keeps the "[engine]", "[API]" prefixes the call sites had;
+ * newlines that lead the text go before the line instead.
+ *
+ * CLI mode (davros_log_set_cli(1): every run but --server and
+ * --rpc-worker) has no loop to protect, and its stderr lines are output a
+ * person reads next to stdout: a DLOG_* call writes its record before it
+ * returns, as the bare text, so the CLI prints what it printed before the
+ * logger, in the same order. libxtc's own records still wait for the
+ * drainer.
  *
  * Which output goes where (the rule for every call site):
  *
@@ -24,8 +32,11 @@
  *     fprintf on a loop thread blocks every fiber on that loop.
  *       DLOG_ERROR  a request or the server fails
  *       DLOG_WARN   a degraded mode, an option refused at startup
- *       DLOG_INFO   startup facts, restarts
- *       DLOG_DEBUG  per-step traces (behind an env var as well)
+ *       DLOG_INFO   startup facts, restarts, and the per-step traces an
+ *                   env var turns on (TN_PROFILE, DAVROS_STEP_TRACE, ...):
+ *                   the env var is the opt-in, so a second one (the
+ *                   floor) would only hide them
+ *       DLOG_DEBUG  --verbose output ("[DBG]"); --verbose lowers the floor
  *   - Stays on stdio, synchronous: CLI usage errors and --help, REPL and
  *     CLI output, progress lines and the banner, anything printed right
  *     before exit(), and model-loading errors on the CLI path before any
@@ -58,13 +69,16 @@
 #define DAVROS_LOG_EXT
 #endif
 
-#define DLOG_ERROR(...) DAVROS_LOG_EXT xtc_logf(XTC_LOG_ERROR, __VA_ARGS__)
-#define DLOG_WARN(...)  DAVROS_LOG_EXT xtc_logf(XTC_LOG_WARN, __VA_ARGS__)
-#define DLOG_INFO(...)  DAVROS_LOG_EXT xtc_logf(XTC_LOG_INFO, __VA_ARGS__)
-#define DLOG_DEBUG(...) DAVROS_LOG_EXT xtc_logf(XTC_LOG_DEBUG, __VA_ARGS__)
+#define DAVROS_LOG(lvl, ...) \
+    do { DAVROS_LOG_EXT xtc_logf((lvl), __VA_ARGS__); davros_log_written(); } while (0)
+#define DLOG_ERROR(...) DAVROS_LOG(XTC_LOG_ERROR, __VA_ARGS__)
+#define DLOG_WARN(...)  DAVROS_LOG(XTC_LOG_WARN, __VA_ARGS__)
+#define DLOG_INFO(...)  DAVROS_LOG(XTC_LOG_INFO, __VA_ARGS__)
+#define DLOG_DEBUG(...) DAVROS_LOG(XTC_LOG_DEBUG, __VA_ARGS__)
 
-/* Create the logger (opts NULL: stderr, DAVROS_LOG_RING records of
- * DAVROS_LOG_RECORD_MAX bytes, floor INFO), make it libxtc's default, start
+/* Create the logger (opts NULL: stderr through davros's sink,
+ * DAVROS_LOG_RING records of DAVROS_LOG_RECORD_MAX bytes, the floor of
+ * davros_log_set_level, default INFO), make it libxtc's default, start
  * the drainer thread and register davros_log_stop() with atexit. Returns 0,
  * or a negative libxtc error / positive errno (the drainer thread). Once a
  * logger exists a later call only restarts a stopped drainer; opts is then
@@ -79,6 +93,13 @@ void davros_log_stop(void);
 /* Write every finished record now (a blocking write(2): not from a loop
  * thread). For a path that ends the process without exit(). */
 void davros_log_flush(void);
+
+/* CLI mode on or off (see above). Set it before other threads log. */
+void davros_log_set_cli(int on);
+
+/* The DLOG_* macros call it after each record: in CLI mode it writes the
+ * ring now. */
+void davros_log_written(void);
 
 /* Records dropped because the ring was full, since the logger was created. */
 int davros_log_dropped(void);

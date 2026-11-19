@@ -239,9 +239,9 @@ void print_usage(const char *prog_name) {
     printf("  --color <mode>      Color output: auto (default), always, never.\n");
     printf("                      auto respects the NO_COLOR env var and disables\n");
     printf("                      color when stdout isn't a terminal.\n");
-    printf("  --verbose           Enable verbose logging\n");
+    printf("  --verbose           Enable verbose logging (and --log-level debug)\n");
     printf("  --log-level <l>     Diagnostics on stderr at this level and above: error, warn,\n");
-    printf("                      info (default) or debug\n");
+    printf("                      info (default) or debug (--verbose output)\n");
     printf("  --dump-tensors <f>  Write intermediate tensor stats to a CSV file\n");
     printf("  --version, -v       Print version and the SIMD backend for this CPU, then exit.\n");
     printf("  --help, -h          Print this help and exit.\n");

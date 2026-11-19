@@ -1,7 +1,10 @@
 /*
  * tests/test_log.c: core/log (davros's logger over libxtc xtc_log, 2.2.0).
  *   - a process that logs and calls exit() without stopping the logger
- *     still prints every record (the atexit drain);
+ *     still prints every record (the atexit drain), each as one
+ *     "[s.ns] LEVEL text" line, a leading newline moved before it;
+ *   - in CLI mode a record is written before DLOG_* returns, as the bare
+ *     text, in order with the process's own stderr writes;
  *   - four writer threads into a 64-record ring with the drainer running:
  *     records printed plus records dropped equals records written, and
  *     every printed line is whole (libxtc report 09's example);
@@ -34,26 +37,23 @@ static int count_sink(void *user, xtc_log_level_t lvl, const char *buf, size_t l
     return 0;
 }
 
-/* A child logs 200 records to a pipe and calls exit(0): the parent must
- * read all 200, the last one included. The child stops the drainer first,
- * so only the exit drain can print them (a running drainer would race the
- * exit, and win under ASan, whose leak scan runs inside exit()). */
-static void test_exit_drains(void) {
+/* Runs fn in a child whose stderr is a pipe, then exit(0); returns what
+ * the child wrote to stderr (static buffer) and checks the exit status. */
+static const char *child_stderr(void (*fn)(void)) {
+    static char buf[65536];
     int fds[2];
-    TEST_ASSERT(pipe(fds) == 0, "pipe");
+    buf[0] = '\0';
+    if (pipe(fds) != 0) return buf;
     fflush(stdout);   /* the child's exit() would print the parent's buffer again */
     pid_t pid = fork();
     if (pid == 0) {
+        dup2(fds[1], 2);
         close(fds[0]);
-        xtc_log_opts_t o = XTC_LOG_OPTS_INIT;
-        o.sink_fd = fds[1];
-        if (davros_log_start(&o) != 0) _exit(2);
-        davros_log_stop();
-        for (int i = 0; i < 200; i++) DLOG_WARN("[t] record {}", i);
+        close(fds[1]);
+        fn();
         exit(0);
     }
     close(fds[1]);
-    char buf[65536];
     size_t n = 0;
     ssize_t r;
     while (n < sizeof(buf) - 1 && (r = read(fds[0], buf + n, sizeof(buf) - 1 - n)) > 0) n += (size_t)r;
@@ -61,11 +61,48 @@ static void test_exit_drains(void) {
     close(fds[0]);
     int status = 0;
     waitpid(pid, &status, 0);
-    int lines = 0;
-    for (const char *p = buf; (p = strstr(p, "[t] record ")) != NULL; p++) lines++;
     TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the child exited 0");
+    return buf;
+}
+
+/* The drainer is stopped first, so only the exit drain can print the
+ * records (a running drainer would race the exit, and win under ASan,
+ * whose leak scan runs inside exit()). */
+static void log_then_exit(void) {
+    if (davros_log_start(NULL) != 0) _exit(2);
+    davros_log_stop();
+    for (int i = 0; i < 200; i++) DLOG_WARN("[t] record {}", i);
+    DLOG_INFO("\n[gen] {:.2} tok/s", 12.345);
+}
+
+static void test_exit_drains(void) {
+    const char *out = child_stderr(log_then_exit);
+    int lines = 0;
+    for (const char *p = out; (p = strstr(p, "[t] record ")) != NULL; p++) lines++;
     TEST_ASSERT_EQ(lines, 200, "every record written before exit() is printed");
-    TEST_ASSERT(strstr(buf, "WARN  [t] record 199\n") != NULL, "the last record, at WARN, on its own line");
+    TEST_ASSERT(out[0] == '[' && strstr(out, "] WARN  [t] record 0\n") != NULL, "\"[s.ns] WARN  text\" lines");
+    TEST_ASSERT(strstr(out, "] WARN  [t] record 199\n\n[") != NULL &&
+                strstr(out, "] INFO  [gen] 12.35 tok/s\n") != NULL,
+                "the last record, then a leading newline moved before its line");
+}
+
+/* CLI mode: each record is on stderr when DLOG_* returns, as its text. */
+static void cli_lines(void) {
+    davros_log_set_cli(1);
+    if (davros_log_start(NULL) != 0) _exit(2);
+    fputs("before\n", stderr);
+    DLOG_ERROR("[error] the {} does not fit", "prompt");
+    fputs("between\n", stderr);
+    DLOG_INFO("\n[gen] {} tokens", 3);
+    DLOG_DEBUG("[DBG] below the floor");
+    fputs("after\n", stderr);
+}
+
+static void test_cli_mode(void) {
+    const char *out = child_stderr(cli_lines);
+    TEST_ASSERT(strcmp(out, "before\n[error] the prompt does not fit\nbetween\n\n[gen] 3 tokens\nafter\n") == 0,
+                "CLI mode: bare text, in order with the other stderr writes");
+    if (strncmp(out, "before", 6) != 0) printf("  got: %s\n", out);
 }
 
 static void *writer(void *arg) {
@@ -128,6 +165,7 @@ static void test_levels(void) {
 int main(void) {
     printf("=== core/log ===\n");
     RUN_TEST(test_exit_drains);
+    RUN_TEST(test_cli_mode);
     RUN_TEST(test_writers_vs_drainer);
     RUN_TEST(test_stop_drains);
     RUN_TEST(test_levels);

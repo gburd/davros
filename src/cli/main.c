@@ -221,7 +221,9 @@ int main(int argc, char **argv) {
     }
     /* Diagnostics go through libxtc's logger from here on (core/log.h);
      * an atexit handler writes what is left in its ring. */
+    if (args.verbose && args.log_level > XTC_LOG_DEBUG) args.log_level = XTC_LOG_DEBUG;
     davros_log_set_level((xtc_log_level_t)args.log_level);
+    davros_log_set_cli(!args.server_mode && args.rpc_worker_port <= 0);
     if (davros_log_start(NULL) != 0)
         fprintf(stderr, "Warning: the logger did not start; diagnostics are lost\n");
     {
