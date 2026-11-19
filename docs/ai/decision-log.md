@@ -4,6 +4,20 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-18 — The batch core stays off xtc_batch until libxtc answers report 20
+
+- `--enable-sched-policy`, which `xtc_batch` needs, costs about 2 ns per libxtc loop step with no
+  policy set and nothing measurable at the server (GPU c16 366.6 against 366.7 tok/s), so it is
+  not the obstacle. `make XTC_SCHED_POLICY=1` builds it.
+- The obstacle is the fit: `xtc_batch_recharge`/`xtc_batch_preempt` work only from the group's
+  own loop, while davros grows KV and preempts in `plan()` on the device thread; charges add up
+  per member while KV blocks are shared by prefix; one op per step while a split model's step
+  chains two devices. Moving `plan()` onto the loop would rewire the engine's dispatch, restart
+  and hang watchdog for no user-visible gain.
+- Rejected: a standalone `xtc_batch` core behind a build flag that production never runs (dead
+  code). Revisit when libxtc answers report 20 (asks for cross-thread or deferred
+  recharge/preempt, a shared-unit charge, a multi-stage op).
+
 ### 2026-11-18 — /metrics histograms are libxtc's
 
 - Every davros distribution is a fixed-bound libxtc `xtc_hist`, rendered with `_bucket`, `_sum`,
