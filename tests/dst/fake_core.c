@@ -32,23 +32,40 @@
  * real core resumes a session. DAVROS_DST_INJECT_BUG 7 drops a preempted
  * job instead of queueing it.
  *
+ * The GPU fence path (2026-11-19, libxtc 2.2.0): when the engine allows it
+ * (may_fence), part 1's stage on device 1 is left in flight, as a real GPU
+ * step is. The run returns a pipe's read end as the stage's fence, and
+ * xtc_sim_fd_ready_at makes it readable a seeded 1-3 ms of virtual time
+ * later; the engine's fence waiter parks on it in xtc_accel_wait_fence.
+ * The group's next run on device 1 collects the stage (its pieces), and
+ * part 1 is the group's until then (no other group begins it).
+ *
  * It also checks what the real core relies on the engine for, and counts
  * each breach in fake_core_violations (tests/dst/engine.c I7):
  *   - a group run while the other device's job for it is not done;
  *   - a held group's pieces taken by the engine (out_len shrank between
  *     the run and the worker going idle);
- *   - batch_core_reset while a device job runs.
+ *   - batch_core_reset while a device job runs;
+ * and, in fake_core_early_fences (I9), a stage in flight collected or reset
+ * before its fence was due: the GPU would still be writing the rows.
  */
 #include "engine/batch_core.h"
 #include "engine/device_worker.h"
 
+#include <xtc.h>
+#include <xtc_io.h>
+#include <xtc_sim.h>
+
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define FAKE_SLOTS 16
+#define MS (1000LL * 1000LL)
 
-atomic_int fake_core_violations;
+atomic_int fake_core_violations, fake_core_early_fences;
+long long fake_core_fences;   /* GPU stages left in flight */
 /* The engine's device workers, set by tests/dst/engine.c for each run. */
 DeviceWorker *fake_core_device[2];
 
@@ -61,6 +78,9 @@ typedef struct { BatchCoreJob *job; int emitted, held; unsigned long long admit_
 
 typedef struct {
     int        stage;         /* next part to begin; 2 = at the boundary */
+    int        in_flight;     /* part 1's stage is on the "GPU": fence_wr, fence_due valid */
+    int        fence_rd, fence_wr;   /* the fence pipe (rd: the engine's once returned) */
+    int64_t    fence_due;     /* virtual time the fence becomes readable */
     size_t     out_after;     /* the jobs' out_len total when the last run returned */
     int        n_jobs;
     unsigned   steps;
@@ -73,6 +93,7 @@ struct BatchCore {
     FakeSlot         slot[FAKE_SLOTS];
     FakeGroup        grp[2];
     int              dev_group[2];   /* the group of device d's last run, -1 none */
+    int              part1_holder;   /* the group whose part 1 stage is in flight, -1 none */
     atomic_uintptr_t inbox, done;
     BatchCoreJob    *pend_head, *pend_tail, *done_head;
     atomic_int       n_waiting, n_active;
@@ -95,10 +116,50 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w, Run
     bc->pool = bc->pool_free = opt && opt->kv_budget_tokens > 0 ? (int)opt->kv_budget_tokens : 0;
     bc->grp[0].stage = bc->grp[1].stage = 2;
     bc->dev_group[0] = bc->dev_group[1] = -1;
+    bc->part1_holder = -1;
     return bc;
 }
 
-void batch_core_destroy(BatchCore *bc) { free(bc); }
+/* Ends group g's stage in flight (collect or reset): before its fence was
+ * due is a breach. The read end is the engine's; the write end and the
+ * readiness schedule are ours. */
+static void end_fence(BatchCore *bc, int g) {
+    FakeGroup *gr = &bc->grp[g];
+    if (!gr->in_flight) return;
+    if (xtc_clock_mono() < gr->fence_due) atomic_fetch_add(&fake_core_early_fences, 1);
+    (void)xtc_sim_fd_ready_at(gr->fence_rd, 0, 0);
+    close(gr->fence_wr);
+    gr->in_flight = 0;
+    bc->part1_holder = -1;
+}
+
+/* Leaves group g's part 1 stage in flight: *fd is its fence, readable a
+ * seeded while from now. Returns 0, or -1 when no pipe could be made (the
+ * stage then finishes on this thread). */
+static int begin_fence(BatchCore *bc, int g, int *fd) {
+    FakeGroup *gr = &bc->grp[g];
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    gr->fence_due = xtc_clock_mono() + (int64_t)(1 + xtc_sim_rand(3)) * MS;
+    if (xtc_sim_fd_ready_at(p[0], gr->fence_due, XTC_IO_READABLE) != XTC_OK) {
+        close(p[0]);
+        close(p[1]);
+        return -1;
+    }
+    gr->fence_rd = *fd = p[0];
+    gr->fence_wr = p[1];
+    gr->in_flight = 1;
+    bc->part1_holder = g;
+    fake_core_fences++;
+    return 0;
+}
+
+void batch_core_destroy(BatchCore *bc) {
+    if (!bc) return;
+    for (int g = 0; g < 2; g++)
+        if (bc->grp[g].in_flight) { (void)xtc_sim_fd_ready_at(bc->grp[g].fence_rd, 0, 0); close(bc->grp[g].fence_wr); }
+    free(bc);
+}
 
 static void push(atomic_uintptr_t *stack, BatchCoreJob *j) {
     uintptr_t head = atomic_load(stack);
@@ -260,7 +321,6 @@ static void check_pieces(const BatchCore *bc) {
 }
 
 int batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd) {
-    (void)may_fence;
     *fence_fd = -1;
     /* Device d's worker runs this job now: its previous one is done. */
     bc->dev_group[d] = -1;
@@ -268,7 +328,13 @@ int batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd) {
     if (held(bc, g, 1 - d)) violation();
     bc->dev_group[d] = g;
     FakeGroup *gr = &bc->grp[g];
-    int completed = 0;
+    int completed = 0, fenced = 0;
+    if (gr->in_flight) {                                 /* collect the GPU stage */
+        if (d != 1) violation();
+        end_fence(bc, g);
+        consume(bc, g);
+        completed = 1;
+    }
     for (;;) {
         if (gr->stage == 2) {
             if (d != 1) break;
@@ -277,24 +343,29 @@ int batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd) {
             gr->stage = 0;
         }
         if (gr->stage != d) break;                       /* part p runs on device p */
+        if (d == 1 && bc->part1_holder >= 0) break;       /* another group's stage holds part 1 */
         /* As the real core: the stage moves on when the part's begin
          * returns, and the collect (copy or sampling) follows on this
          * device's thread, so batch_core_next already names the next
          * device while this job still holds the group, and the step's
-         * pieces sit in the jobs' buffers until the engine has its DONE. */
+         * pieces sit in the jobs' buffers until the engine has its DONE.
+         * A GPU stage the engine lets fly is collected by a later run. */
         gr->stage++;
+        if (gr->stage == 2 && may_fence && begin_fence(bc, g, fence_fd) == 0) { fenced = 1; break; }
         if (gr->stage == 2) {
             consume(bc, g);
             completed = 1;
         }
     }
     gr->out_after = out_total(bc, g);
-    return 0;
+    return fenced;
 }
 
 int batch_core_next(const BatchCore *bc, int g, int *collect) {
     const FakeGroup *gr = &bc->grp[g];
-    *collect = 0;
+    *collect = gr->in_flight;
+    if (gr->in_flight) return 1;
+    if (gr->stage == 1 && bc->part1_holder >= 0) return -1;
     if (gr->stage < 2) return gr->stage;
     int admit = g == 0 && atomic_load(&bc->n_waiting) > 0 && atomic_load(&bc->n_active) < bc->n_slots;
     return gr->n_jobs > 0 || admit ? 1 : -1;
@@ -327,6 +398,7 @@ void batch_core_reset_caches(BatchCore *bc) { (void)bc; }
 void batch_core_reset(BatchCore *bc) {
     if (!bc) return;
     if (!device_worker_idle(fake_core_device[0]) || !device_worker_idle(fake_core_device[1])) violation();
+    for (int g = 0; g < 2; g++) end_fence(bc, g);
     memset(bc->slot, 0, sizeof(bc->slot));
     bc->dev_group[0] = bc->dev_group[1] = -1;
     bc->pool_free = bc->pool;
@@ -349,4 +421,5 @@ long long batch_core_started(const BatchCore *bc, int g) { return bc ? bc->grp[g
 long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - bc->pool_free : 0; }
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
 long long batch_core_kv_budget(const BatchCore *bc) { (void)bc; return 0; }
+
 

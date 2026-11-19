@@ -43,6 +43,7 @@
 #define DST_BUG_GROUP_TWICE        5   /* a group is submitted while a device job runs it */
 #define DST_BUG_FLUSH_RUNNING      6   /* pieces are taken from a group a device job runs */
 #define DST_BUG_ROOM_IGNORED       8   /* a ROOM message does not resend the waiting hand-backs */
+#define DST_BUG_FENCE_SKIPPED      9   /* a GPU stage in flight is collected without its fence */
 
 /* Decision sites (ROADMAP Stage 2.6, 2026-11-11). Each is an xtc_inject
  * point (tests attach a callback: a fault, a delay, a kill of this proc) and
@@ -737,7 +738,9 @@ static void on_device_done(Engine *e, int d) {
     }
     /* With a stage on the GPU, that device is not idle. */
     if (!in_flight) note_device_done(e, d, done_at);
-    if (in_flight) {
+    if (in_flight && DAVROS_DST_BUG(DST_BUG_FENCE_SKIPPED)) {
+        on_fence_done(e, XTC_OK);
+    } else if (in_flight) {
         /* The stage is on the GPU (adopted above): hand its fence to the
          * waiter. The group waits until on_fence_done. */
         int sent = send_fence(e);

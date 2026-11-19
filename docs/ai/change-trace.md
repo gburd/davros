@@ -21,8 +21,18 @@
   job's DONE arrives at its seeded due time. The fingerprint folds `xtc_sim_state_hash`, and a
   run fails if a worker is still busy at the end. `fake_core.c`: a device job holds its group
   until its worker is idle again (I7 checks that), and stages take no virtual time.
-- Found on the way: `kick_device` rotated its first group per call, which still starved group
-  1 on the GPU (seed 0x8441b84bf696f904; fixed in its own commit, see mistakes.md).
+- The GPU fence path under the DST: `EngineShared.loop` is set, so `fence_path()` is on and the
+  fake core leaves part 1's stage in flight with a pipe as its fence, made readable a seeded
+  1-3 ms later by `xtc_sim_fd_ready_at`. The engine's real `gpu-fence` waiter parks on it in
+  `xtc_accel_wait_fence`; the chaos proc kills the waiter in about a third of its strikes. New
+  invariant I9: no stage collected or reset before its fence was due; planted bug 9
+  (`DST_BUG_FENCE_SKIPPED`: collect at the DONE, no fence wait) fails I9 at the first seed.
+  The sim libxtc is configured `--with-accel=auto` on Linux (a `conf.stamp` reconfigures it
+  when the options change): without accel `xtc_accel_wait_fence` is `XTC_E_NOSYS`.
+- Found on the way, each fixed in its own commit (see mistakes.md): `kick_device` rotated its
+  first group per call, which still starved group 1 on the GPU (seed 0x8441b84bf696f904); a
+  restart waited forever for a fence report that died with the old engine (seed
+  0x81af155174ccb26a).
 
 ### 2026-11-19 — Diagnostics through libxtc's logger (wip/x22-log, report 09)
 - `core/log.c`: one `xtc_log_t` (1024 records of 1024 bytes) set as libxtc's default, a

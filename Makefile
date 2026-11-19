@@ -542,8 +542,9 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 # with seeded requests, kills and cancels; tests/dst/engine.c checks its
 # invariants per seed. `make check-dst-bugs` builds each planted engine bug
 # (DAVROS_DST_INJECT_BUG=n) and requires the sweep to catch it (bug 8: a
-# ROOM message resends nothing, so a hand-back to a full mailbox waits forever); bug 7 is
-# in tests/dst/fake_core.c (a preempted job is dropped).
+# ROOM message resends nothing, so a hand-back to a full mailbox waits forever; bug 9: a GPU
+# stage is collected without waiting for its fence); bug 7 is in tests/dst/fake_core.c (a
+# preempted job is dropped).
 DST_SEEDS   ?= 200
 # Outside build/: ensure_variant wipes build/ on a variant switch, and the
 # sim libxtc does not depend on the variant.
@@ -558,12 +559,20 @@ DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200
 DST_OBJS    := $(filter-out build/engine/engine.o build/engine/device_worker.o build/api/http_server.o \
                build/api/conn_io.o build/runtime/xtc_rt.o build/engine/batch_core.o,$(LIB_OBJS))
 
-$(XTC_SIM_LIB): $(XTC_SRC)/dist/configure
+# Accel support as in the real build (Linux), so the engine's GPU fence
+# waiter parks in xtc_accel_wait_fence on the fake core's fences. A change
+# of these options reconfigures (conf.stamp).
+XTC_SIM_CONF := --with-tls=none $(if $(filter Linux,$(UNAME_S)),--with-accel=auto,--with-accel=no) \
+                --with-io-backend=sim $(if $(filter 1,$(XTC_SCHED_POLICY)),--enable-sched-policy)
+$(XTC_SIM_BUILD)/conf.stamp: FORCE
+	@mkdir -p $(XTC_SIM_BUILD)
+	@echo '$(XTC_SIM_CONF)' | cmp -s - $@ || echo '$(XTC_SIM_CONF)' > $@
+
+$(XTC_SIM_LIB): $(XTC_SRC)/dist/configure $(XTC_SIM_BUILD)/conf.stamp
 	@mkdir -p $(XTC_SIM_BUILD)
 	cd $(XTC_SIM_BUILD) && CC="$(CC)" CFLAGS="-g -O1 -fsanitize=address -fsanitize=undefined" \
 	    LDFLAGS="-fsanitize=address -fsanitize=undefined" \
-	    $(abspath $(XTC_SRC))/dist/configure --with-tls=none --with-accel=no --with-io-backend=sim \
-	    $(if $(filter 1,$(XTC_SCHED_POLICY)),--enable-sched-policy) \
+	    $(abspath $(XTC_SRC))/dist/configure $(XTC_SIM_CONF) \
 	    > configure.log 2>&1 || { tail -20 configure.log >&2; exit 1; }
 	$(MAKE) -C $(XTC_SIM_BUILD) libxtc.a > $(XTC_SIM_BUILD)/make.log 2>&1 || { tail -20 $(XTC_SIM_BUILD)/make.log >&2; exit 1; }
 
@@ -587,7 +596,7 @@ test-objs:
 check-dst: $(DST_BUILD)/engine_bug0
 	$(DST_BUILD)/engine_bug0 $(DST_SEEDS)
 
-DST_BUGS := 1 2 3 4 5 6 7 8
+DST_BUGS := 1 2 3 4 5 6 7 8 9
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \

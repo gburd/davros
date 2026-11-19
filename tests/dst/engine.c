@@ -37,7 +37,18 @@
  *      devices' jobs at once, pieces taken from a group a device job holds,
  *      a reset under a running device job);
  *   I8 a batched request answered DONE that ran to its length got all its
- *      pieces (a REJECTED one, after a restart, may lose the last ones).
+ *      pieces (a REJECTED one, after a restart, may lose the last ones);
+ *   I9 no GPU stage was collected, or reset away, before its fence was due
+ *      (the GPU fence path, below).
+ *
+ * The GPU fence path (2026-11-19, libxtc 2.2.0): the engine runs as in the
+ * server with a loop for its fence waiter (EngineShared.loop), so the fake
+ * core's GPU stages are left in flight with a pipe as their fence, made
+ * readable at a seeded virtual time by xtc_sim_fd_ready_at. The engine's
+ * real fence waiter proc parks on it in xtc_accel_wait_fence and reports
+ * ENGINE_FENCE_DONE; the next device job on gpu0 collects the stage. The
+ * chaos proc sometimes kills the waiter instead of the engine, so the
+ * engine starts a new one on the same fence.
  *
  * Paged KV (2026-11-17, ROADMAP 3.3c): in about half the runs the fake core
  * has 8 slots and a block pool sized for 3 of 8 batched requests at their
@@ -104,7 +115,8 @@ static void fp_add(uint64_t a, uint64_t b) {
 
 /* ── The devices: the real workers, in step with the simulation ───────── */
 
-extern atomic_int fake_core_violations;      /* tests/dst/fake_core.c */
+extern atomic_int fake_core_violations, fake_core_early_fences;   /* tests/dst/fake_core.c */
+extern long long fake_core_fences;
 extern DeviceWorker *fake_core_device[2];
 
 /* Device jobs submitted (engine fiber) and run with their completion
@@ -271,6 +283,7 @@ static void request_main(void *arg) {
 
 static int g_kills;
 static atomic_int g_stopping;
+static long long g_waiter_kills;
 
 static void chaos_main(void *arg) {
     (void)arg;
@@ -282,6 +295,14 @@ static void chaos_main(void *arg) {
         /* Only while the app serves: a kill after the coordinator stopped the
          * app races the supervisor's own shutdown kill, and nothing restarts. */
         if (atomic_load(&g_stopping)) return;
+        /* Sometimes the GPU fence waiter instead: the engine must hand the
+         * fence it holds to a new one. */
+        xtc_pid_t w = XTC_PID_NONE;
+        if (draw(3) == 0 && xtc_reg_get(SH.reg, "gpu-fence", &w) == XTC_OK && xtc_exit_pid(w, 99) == XTC_OK) {
+            g_waiter_kills++;
+            fp_add(8, (uint64_t)k);
+            continue;
+        }
         xtc_pid_t p = xtc_atomic_pid_load(&SH.pid);
         if (!xtc_pid_is_none(p) && xtc_exit_pid(p, 99) == XTC_OK) {
             atomic_fetch_add(&g_kills_hit, 1);
@@ -312,6 +333,7 @@ static RunResult run_one(uint64_t seed) {
     memset(&res, 0, sizeof(res));
     memset(g_req, 0, sizeof(g_req));
     atomic_store(&fake_core_violations, 0);
+    atomic_store(&fake_core_early_fences, 0);
     g_dev_submitted = 0;
     atomic_store(&g_dev_completed, 0);
     atomic_store(&g_admit_seq, 0);
@@ -377,8 +399,10 @@ static RunResult run_one(uint64_t seed) {
         snprintf(res.why, sizeof(res.why), "app or device workers failed to start");
         return res;
     }
-    /* As the server: the workers' completion fibers run on the engine's loop. */
+    /* As the server: the workers' completion fibers and the GPU fence
+     * waiter run on the engine's loop. */
     for (int d = 0; d < 2; d++) device_worker_set_loop(SH.device[d], xtc_app_loop(g_app));
+    SH.loop = xtc_app_loop(g_app);
     if (xtc_app_start(g_app, kids, 1) != XTC_OK) {
         snprintf(res.why, sizeof(res.why), "app start failed");
         return res;
@@ -454,6 +478,11 @@ static RunResult run_one(uint64_t seed) {
             goto out;
         }
     }
+    if (atomic_load(&fake_core_early_fences)) {
+        snprintf(res.why, sizeof(res.why), "I9: %d GPU stages collected or reset before their fence",
+                 atomic_load(&fake_core_early_fences));
+        goto out;
+    }
     if (atomic_load(&fake_core_violations)) {
         snprintf(res.why, sizeof(res.why), "I7: the fake core saw %d contract breaches",
                  atomic_load(&fake_core_violations));
@@ -521,8 +550,10 @@ int main(int argc, char **argv) {
         if (a.fp != last) distinct++;
         last = a.fp;
     }
-    printf("=== %d seeds passed (I1-I8 hold, replays identical), %d distinct schedules ===\n", n, distinct);
+    printf("=== %d seeds passed (I1-I9 hold, replays identical), %d distinct schedules ===\n", n, distinct);
     printf("  device workers (cpu0, gpu0 threads): %lld jobs\n", g_device_jobs);
+    printf("  GPU fence path: %lld stages in flight, %lld fence waiters killed\n", fake_core_fences,
+           g_waiter_kills);
     printf("  paged KV: %d runs with a pool for 3 of 8 requests, %lld preemptions\n", g_paged_runs, g_preemptions);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);
