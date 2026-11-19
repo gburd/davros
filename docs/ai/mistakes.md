@@ -24,9 +24,11 @@
   came: recovery never finished and the running request never got an answer. Found by the DST
   once it ran the fence path (wip/x22-dst, seed 0x81af155174ccb26a: one request with 0
   answers). Before that the DST never reached the waiter: `fence_path()` was off under it.
-- Fix: the waiter stores the tag of the fence it saw end in `EngineShared.fence_signalled`
+- Fix: the waiter stores the tag of the fence it saw signal in `EngineShared.fence_signalled`
   before it reports; `begin_recovery()` closes a sent fence whose tag is there instead of
-  waiting. The DST sweep fails at that seed without it.
+  waiting. The DST sweep fails at that seed without it. A wait that timed out or failed goes
+  to `fence_failed` instead, and the restart hands that fence to a new waiter: closing it
+  would let the reset free rows the GPU may still be writing.
 - Prevention: a message to a proc that can die is lost with its mailbox; state a restart
   needs goes where the restart reads it (EngineShared), not only in a message.
 
