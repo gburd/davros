@@ -346,7 +346,10 @@ waits for the fix rather than building its own (decision log 2026-11-11).
 15. **Logging and tracing.** Adopt `xtc_logf()` across the roughly 1000 `fprintf(stderr)` call
     sites once upstream ships it (report 09); request procs carry names and trace identity
     from the HTTP fiber through the engine to the device thread (U3–U5); OTLP export of
-    `xtc_trace` spans. (M)
+    `xtc_trace` spans. (M) (**2026-11-19**: the server path (api, distributed, transformer,
+    kv_cache, multimodal) logs through `core/log` and `xtc_logf`; the CLI and loaders stay on
+    stdio by rule; `--log-level`. Names and labels done 2026-11-18. Open: the engine's lines,
+    OTLP export.)
 
 Remaining OS threads and locks (2026-11-15), each kept for a measured reason or waiting on a
 libxtc fix:
@@ -694,7 +697,9 @@ critical-section depth in `/debug/procs`, device threads named in traces, a "ste
 07 (mail-blind fd waits in conn_io) and 04 (Prometheus histograms, `promtool`-clean) are done;
 and the supervision tree (02, 05, 08, 10, 12, 15, 17: names by the supervisor, wait-for-name,
 ROOM resends, the services as an `xtc_svr` subtree, demonitor, crash dumps on any thread) are
-done; next the simulation seam (06) and `xtc_logf` (09). The batch core stays davros's: `--enable-sched-policy` costs nothing above
+done; server-path diagnostics go through one libxtc logger with `xtc_logf` (09: `--log-level`,
+`davros_log_dropped_total`; the engine's lines follow the simulation seam); next the simulation
+seam (06). The batch core stays davros's: `--enable-sched-policy` costs nothing above
 noise ([report](reports/libxtc-sched-policy-2026-11-18.md), `make XTC_SCHED_POLICY=1`), but
 `xtc_batch`'s recharge and preempt work only on the group's loop while davros grows KV on the
 device thread (report 20). U2 and U6 are still open; report 19 asks for a restart backoff.

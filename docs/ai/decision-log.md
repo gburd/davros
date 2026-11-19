@@ -4,6 +4,21 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-19 — Diagnostics through libxtc's logger; what stays on stdio
+
+- Diagnostics written on a loop, a device thread or the blocking pool go through one libxtc
+  logger (`core/log`: a 1024 x 1024-byte ring, a 5 ms drainer thread, drops counted in
+  `davros_log_dropped_total`), with `xtc_logf`'s typed placeholders. An `fprintf` on a loop
+  thread blocks every fiber on that loop; a full ring drops a line instead. libxtc's own
+  messages use the same logger, so they reach stderr instead of vanishing.
+- Output a person must see stays synchronous on stdio: `--help` and usage errors, REPL and CLI
+  output, the banner and progress lines, anything printed right before `exit()`, and the model
+  loaders, which only `main()` calls before any loop exists. CLI runs (all but `--server` and
+  `--rpc-worker`) also write each logger record at once as bare text, so the CLI's stderr and
+  the scripts that parse it (`[gen]`) do not change.
+- Server lines carry `[<seconds since boot>] LEVEL`; the remaining ~300 `fprintf(stderr)` sites
+  are CLI or loader paths, kept by that rule.
+
 ### 2026-11-18 — The supervision tree on libxtc 2.2.0
 
 - The supervisor names its children (`reg_name` "engine", "listener") and the app runs its own
