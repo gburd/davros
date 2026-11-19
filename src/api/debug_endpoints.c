@@ -2,6 +2,7 @@
  * api/debug_endpoints.c — see api/debug_endpoints.h.
  */
 #include "api/debug_endpoints.h"
+#include "core/log.h"
 #include "api/json_write.h"
 
 #include <xtc.h>
@@ -269,10 +270,10 @@ int debug_tail_spill(const char *why) {
     int rc = xtc_tail_spill_dial9(dir);
     tidy_traces(dir);
     if (rc == XTC_OK)
-        fprintf(stderr, "[API] %s: scheduler trace (%zu events, dial9) written to %s/xtc-tail-%ld-*.d9\n",
-                why, xtc_tail_count(), dir, (long)getpid());
+        DLOG_INFO("[API] {}: scheduler trace ({} events, dial9) written to {}/xtc-tail-{}-*.d9",
+                  why, xtc_tail_count(), dir, getpid());
     else
-        fprintf(stderr, "[API] %s: could not write the scheduler trace to %s (%d)\n", why, dir, rc);
+        DLOG_WARN("[API] {}: could not write the scheduler trace to {} ({})", why, dir, rc);
     return rc == XTC_OK ? 1 : -1;
 }
 

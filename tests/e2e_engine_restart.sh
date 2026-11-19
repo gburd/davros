@@ -225,7 +225,7 @@ for _ in $(seq 1 240); do
     sleep 0.5
 done
 for _ in $(seq 1 40); do grep -q 'servers stopped' "$TMP/svc.log" && break; sleep 0.25; done
-crashes=$(grep -c '^\[services\] update server crashed (signal 11)' "$TMP/svc.log")
+crashes=$(grep -c 'WARN  \[services\] update server crashed (signal 11)' "$TMP/svc.log")
 [ "$crashes" = 11 ] && grep -q 'servers stopped (more than 10 crashes in a minute)' "$TMP/svc.log" \
     && pass "a crashing update checker: 11 crash lines, then the give-up line" \
     || { fail "services log: $crashes crash lines"; grep '\[services\]' "$TMP/svc.log" | tail -3; }

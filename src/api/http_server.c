@@ -212,7 +212,7 @@ static void req_free(Conn *c, void *p) {
     else free(p);
 }
 
-/* A log line about the request the calling proc serves: "[API] <id>: ...". */
+/* An ERROR line about the request the calling proc serves: "[API] <id>: ...". */
 static void req_log(const char *fmt, ...) {
     const char *id = (const char *)xtc_proc_userdata();
     char line[512];
@@ -220,7 +220,7 @@ static void req_log(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
-    fprintf(stderr, "[API] %s: %s\n", id && id[0] ? id : "request", line);
+    DLOG_ERROR("[API] {}: {}", id && id[0] ? id : "request", line);
 }
 
 static int64_t io_deadline(const ApiContext *ctx) {
@@ -748,7 +748,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
      * the plain counters and gauges, each with its help text. */
     if (len >= METRICS_CAP - 1 || davros_stats_render(buf, METRICS_CAP, &len) != 0) {
         /* A truncated page would drop metrics without a sign: refuse it. */
-        fprintf(stderr, "[API] /metrics: the page does not fit in %d bytes\n", (int)METRICS_CAP);
+        DLOG_ERROR("[API] /metrics: the page does not fit in {} bytes", (int)METRICS_CAP);
         c->out = NULL;
         free(buf);
         send_error_ex(c, 500, "metrics page too large", extra_headers);
@@ -985,13 +985,13 @@ static void run_exclusive(EngineJob *job, void *ud) {
     for (int i = req->num_messages - 1; i >= 0; i--) {
         if (strcmp(req->messages[i].role, "user") != 0 || !req->messages[i].image_data_url) continue;
         if (!ctx->server_config.vision_path || !ctx->server_config.proj_path) {
-            fprintf(stderr, "[vision] image_url provided but server has no --vision/--proj configured; ignoring image\n");
+            DLOG_WARN("[vision] image_url provided but server has no --vision/--proj configured; ignoring image");
             break;
         }
         unsigned char *img_bytes = NULL;
         size_t img_len = 0;
         if (data_url_decode(req->messages[i].image_data_url, &img_bytes, &img_len) != TN_OK) {
-            fprintf(stderr, "[vision] failed to decode image_url data\n");
+            DLOG_WARN("[vision] failed to decode image_url data");
             break;
         }
         char tmpdir[400], tmp_path[512];
@@ -1001,7 +1001,7 @@ static void run_exclusive(EngineJob *job, void *ud) {
             if (xtc_fs_mkstemp(tmp_path, &tmp_fd) != XTC_OK) tmp_fd = -1;
         }
         if (tmp_fd < 0) {
-            fprintf(stderr, "[vision] failed to create temp file for uploaded image\n");
+            DLOG_WARN("[vision] failed to create temp file for uploaded image");
             free(img_bytes);
             break;
         }
@@ -1009,7 +1009,7 @@ static void run_exclusive(EngineJob *job, void *ud) {
         close(tmp_fd);
         free(img_bytes);
         if (written < 0 || (size_t)written != img_len) {
-            fprintf(stderr, "[vision] failed to write temp image file\n");
+            DLOG_WARN("[vision] failed to write temp image file");
             unlink(tmp_path);
             break;
         }
@@ -1125,8 +1125,8 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
      * cannot know they exist; llama.cpp does the same. Say so once. */
     static atomic_int warned;
     if (!tool_template_reads_tools(tmpl) && !atomic_exchange(&warned, 1))
-        fprintf(stderr, "[tools] the chat template does not render `tools`, so the model is not told "
-                        "about them; pass a template that does with --chat-template-file\n");
+        DLOG_WARN("[tools] the chat template does not render `tools`, so the model is not told "
+                  "about them; pass a template that does with --chat-template-file");
     return 0;
 }
 
@@ -1168,7 +1168,7 @@ static int chat_job_build(ChatJob *cj, const char **why) {
         if (strcmp(req->messages[i].role, "user") == 0 && req->messages[i].image_data_url) has_image = 1;
     int vision = ctx->server_config.vision_path && ctx->server_config.proj_path;
     if (has_image && !vision)
-        fprintf(stderr, "[vision] image_url provided but server has no --vision/--proj configured; ignoring image\n");
+        DLOG_WARN("[vision] image_url provided but server has no --vision/--proj configured; ignoring image");
     /* Phase 23 stage 2b: plain chat requests share the engine through the
      * batch core (one unit each); the rest need all of it. */
     job->kind = (ctx->engine.core && best_of <= 1 && job->mcts.simulations <= 0 && !(has_image && vision))
@@ -2872,15 +2872,15 @@ static void drain_requests(ApiContext *ctx) {
     if (xtc_gate_drain(ctx->req_gate, budget) != XTC_OK) {
         int left = xtc_gate_count(ctx->req_gate);
         atomic_store(&ctx->requests_killed, left);
-        fprintf(stderr, "[API] shutdown: %d request%s still running after %.1f s; stopping %s\n",
-                left, left == 1 ? "" : "s", (double)total / 1e9, left == 1 ? "it" : "them");
+        DLOG_WARN("[API] shutdown: {} request{} still running after {:.1} s; stopping {}",
+                  left, left == 1 ? "" : "s", (double)total / 1e9, left == 1 ? "it" : "them");
         (void)xtc_pg_members(reg, REQ_GROUP, kill_request, NULL);
         (void)xtc_gate_drain(ctx->req_gate, REQUEST_KILL_WAIT_NS);
     }
     atomic_store(&ctx->requests_left, xtc_gate_count(ctx->req_gate));
     if (n > 0)
-        fprintf(stderr, "[API] shutdown: %d request%s in flight, %d left\n", n, n == 1 ? "" : "s",
-                atomic_load(&ctx->requests_left));
+        DLOG_INFO("[API] shutdown: {} request{} in flight, {} left", n, n == 1 ? "" : "s",
+                  atomic_load(&ctx->requests_left));
 }
 
 static void listener_stop(ApiContext *ctx) {
@@ -2979,6 +2979,7 @@ static void on_mem_pressure(int level, void *user) {
  * (log, xtc_dump, _exit 70). On the engine proc; the process ends. */
 static void on_engine_hang(EngineShared *sh, int64_t ran_ns) {
     (void)debug_tail_spill("hung device job");
+    davros_log_flush();   /* the default ends in _exit, which runs no atexit drain */
     engine_default_on_hang(sh, ran_ns);
 }
 
@@ -3001,8 +3002,8 @@ static void on_loop_stall(xtc_loop_t *loop, xtc_task_t *task, int64_t ran_ns, in
     (void)user;
     long long n = (long long)xtc_loop_stall_count(loop);   /* this one included */
     if (n <= 10 || (n & (n - 1)) == 0)    /* the first ten, then powers of two */
-        fprintf(stderr, "[API] loop stall: a proc ran %.1f ms (budget %.1f ms), %lld so far\n",
-                (double)ran_ns / 1e6, (double)budget_ns / 1e6, n);
+        DLOG_WARN("[API] loop stall: a proc ran {:.1} ms (budget {:.1} ms), {} so far",
+                  (double)ran_ns / 1e6, (double)budget_ns / 1e6, n);
 }
 
 /* Whether a fault in a server proc is contained (the proc unwinds, the rest
@@ -3049,12 +3050,12 @@ static int fault_guard_wanted(void) {
 static void guard_main(void *arg) {
     ApiContext *ctx = (ApiContext *)arg;
     if (!fault_guard_wanted() && getenv("DAVROS_TEST_FAULT"))
-        fprintf(stderr, "[API] fault guard is off in this build (sanitizers); no crash dump\n");
+        DLOG_WARN("[API] fault guard is off in this build (sanitizers); no crash dump");
     if (fault_guard_wanted()) {
         if (xtc_crash_handler_install() != XTC_OK)
-            fprintf(stderr, "[API] libxtc crash handler unavailable; an abort leaves no dump\n");
+            DLOG_WARN("[API] libxtc crash handler unavailable; an abort leaves no dump");
         if (xtc_fault_guard_install() != XTC_OK)
-            fprintf(stderr, "[API] could not install the fault guard; a crash in a request ends the server\n");
+            DLOG_WARN("[API] could not install the fault guard; a crash in a request ends the server");
     }
     /* engine: the fault fires at a device completion; fence: right after a
      * GPU step's fence went to the waiter (the step still in flight). */
@@ -3063,15 +3064,15 @@ static void guard_main(void *arg) {
         xtc_inject_attach("davros.device.before_run", strcmp(tf, "abort") == 0 ? test_abort_cb : test_segv_cb,
                           NULL) == XTC_OK) {
         g_fault_ctx = ctx;
-        fprintf(stderr, "[API] DAVROS_TEST_FAULT=%s: test fault armed by marked requests\n", tf);
+        DLOG_INFO("[API] DAVROS_TEST_FAULT={}: test fault armed by marked requests", tf);
     } else if (tf && (strcmp(tf, "engine") == 0 || strcmp(tf, "fence") == 0) &&
         xtc_inject_attach(strcmp(tf, "fence") == 0 ? "davros.engine.fence_sent" : "davros.engine.device_done",
                           test_fault_cb, NULL) == XTC_OK) {
         g_fault_ctx = ctx;
-        fprintf(stderr, "[API] DAVROS_TEST_FAULT=%s: test fault armed by marked requests\n", tf);
+        DLOG_INFO("[API] DAVROS_TEST_FAULT={}: test fault armed by marked requests", tf);
     } else if (tf && strcmp(tf, "update") == 0 &&
                xtc_inject_attach("davros.update.init", test_crash_cb, NULL) == XTC_OK) {
-        fprintf(stderr, "[API] DAVROS_TEST_FAULT=update: the update server crashes on every start\n");
+        DLOG_INFO("[API] DAVROS_TEST_FAULT=update: the update server crashes on every start");
     }
 }
 
@@ -3136,7 +3137,7 @@ static void on_service_down(xtc_supervisor_t *sup, const xtc_child_spec_t *spec,
         atomic_fetch_add(&ctx->services_crashes, 1);
     char how[48];
     down_text(d, how, sizeof(how));
-    fprintf(stderr, "[services] %s server %s\n", spec->name, how);
+    DLOG_WARN("[services] {} server {}", spec->name, how);
 }
 
 /* The root supervisor's on_child_down: the end of the TEMPORARY "services"
@@ -3156,8 +3157,8 @@ static void on_root_child_down(xtc_supervisor_t *sup, const xtc_child_spec_t *sp
         snprintf(how, sizeof(how), "more than %d crashes in a minute", SERVICES_MAX_RESTARTS);
     else
         down_text(d, how, sizeof(how));
-    fprintf(stderr, "[services] the update and config servers stopped (%s); GET /v1/update and "
-                    "POST /v1/config/defaults answer 503 until the server restarts\n", how);
+    DLOG_ERROR("[services] the update and config servers stopped ({}); GET /v1/update and "
+               "POST /v1/config/defaults answer 503 until the server restarts", how);
 }
 
 /* The "services" child: a nested supervisor (xtc_sup_child_main) whose
@@ -3264,8 +3265,8 @@ static void *app_thread_main(void *arg) {
     int prc = XTC_OK;
     if (ok && ctx->prompt_store.budget_bytes > 0 &&
         (prc = xtc_slab_pressure_create(NULL, on_mem_pressure, ctx, &ctx->pressure)) != XTC_OK)
-        fprintf(stderr, "[API] memory-pressure listener unavailable (%s); the prompt cache is not "
-                        "shrunk under host memory pressure\n", xtc_strerror(prc));
+        DLOG_WARN("[API] memory-pressure listener unavailable ({}); the prompt cache is not "
+                  "shrunk under host memory pressure", xtc_strerror(prc));
     pthread_mutex_lock(&as->mu);
     as->ready = ok ? 1 : -1;
     pthread_cond_broadcast(&as->cv);
@@ -3275,7 +3276,7 @@ static void *app_thread_main(void *arg) {
         if (atomic_load(&ctx->running)) {
             /* Not a drain: the supervisor gave up (too many restarts). Wake
              * main's shutdown wait so the process shuts down and exits 1. */
-            fprintf(stderr, "[API] the server's supervisor gave up after repeated crashes; stopping\n");
+            DLOG_ERROR("[API] the server's supervisor gave up after repeated crashes; stopping");
             atomic_store(&ctx->app_failed, 1);
             wake_owner(ctx);
         }
