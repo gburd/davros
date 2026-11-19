@@ -7,6 +7,7 @@
  * unchanged from generate_ex; comments carried over.
  */
 #include "transformer/gen_session.h"
+#include "core/log.h"
 #include "transformer/moe_ffn.h"
 #include "sampling/sampling.h"
 #include "sampling/rng.h"
@@ -36,8 +37,8 @@
 /* 2026-10-22: since untrusted text is neutralised instead of rejected, the
  * tokenizer only fails when the prompt does not fit in the context. */
 static void report_encode_failure(const char *what, int seq_len) {
-    fprintf(stderr, "[error] the %s does not fit in the model's context of %d tokens. "
-                    "Nothing was generated; shorten it or raise --ctx-size.\n", what, seq_len);
+    DLOG_ERROR("[error] the {} does not fit in the model's context of {} tokens. "
+               "Nothing was generated; shorten it or raise --ctx-size.", what, seq_len);
 }
 
 static char *neutralize_cb(const char *text, void *ud) {
@@ -60,7 +61,7 @@ static char *render_structured(GenSession *g, const char *tmpl, const char *bos,
     in.sanitize_ud = g->tok;
     char err[256];
     char *out = in.messages_json ? chat_template_render(tmpl, &in, err, sizeof(err)) : NULL;
-    if (!out) fprintf(stderr, "[chat-template] %s\n", in.messages_json ? err : "no messages");
+    if (!out) DLOG_ERROR("[chat-template] {}", in.messages_json ? err : "no messages");
     return out;
 }
 
@@ -148,7 +149,7 @@ static int build_prompt(GenSession *g, const char *prompt) {
         if (!formatted) return -1;
 
         if (g_tn_verbose)
-            fprintf(stderr, "[DBG] formatted prompt: %s\n", formatted);
+            DLOG_DEBUG("[DBG] formatted prompt: {}", formatted);
 
         if (gp->assistant_prefix && gp->assistant_prefix[0]) {
             size_t fl = strlen(formatted), al = strlen(gp->assistant_prefix);
@@ -260,7 +261,7 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
         g->json_mode = 0;
         g->gbnf = gbnf_state_new(gp->grammar, gerr, sizeof(gerr));
         if (!g->gbnf) {
-            fprintf(stderr, "[grammar] %s\n", gerr);
+            DLOG_ERROR("[grammar] {}", gerr);
             if (gp->stats) snprintf(gp->stats->grammar_error, sizeof(gp->stats->grammar_error), "%s", gerr);
             return -1;
         }
@@ -296,9 +297,11 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
 
     /* Debug: print prompt token IDs when verbose */
     if (g_tn_verbose) {
-        fprintf(stderr, "[DBG] n_prompt=%d  tokens:", n_prompt);
-        for (int i = 0; i < n_prompt && i < 32; i++) fprintf(stderr, " %d", g->prompt_tokens[i]);
-        fprintf(stderr, "\n");
+        char ids[32 * 12] = "";
+        size_t at = 0;
+        for (int i = 0; i < n_prompt && i < 32 && at < sizeof(ids); i++)
+            at += (size_t)snprintf(ids + at, sizeof(ids) - at, " %d", g->prompt_tokens[i]);
+        DLOG_DEBUG("[DBG] n_prompt={}  tokens:{}", n_prompt, ids);
     }
 
     /* RNG: explicit seed (--seed / API "seed") for reproducible sampling,
@@ -699,7 +702,7 @@ int gen_session_consume(GenSession *g, float *logits) {
                 int complete = gbnf_state_can_end(g->gbnf);
                 if (!complete) {
                     const char *why = gbnf_state_error(g->gbnf);
-                    fprintf(stderr, "[grammar] %s\n", why);
+                    DLOG_ERROR("[grammar] {}", why);
                     if (gp->stats)
                         snprintf(gp->stats->grammar_error, sizeof(gp->stats->grammar_error), "%s",
                                  why[0] ? why : "no token the grammar allows can be sampled");
@@ -736,10 +739,10 @@ int gen_session_consume(GenSession *g, float *logits) {
                     }
                 }
             }
-            fprintf(stderr, "[DBG] step=%d sampled=%d  top5:[%d(%.3f) %d(%.3f) %d(%.3f) %d(%.3f) %d(%.3f)]\n",
-                    step, g->next,
-                    top5i[0], top5v[0], top5i[1], top5v[1], top5i[2], top5v[2],
-                    top5i[3], top5v[3], top5i[4], top5v[4]);
+            DLOG_DEBUG("[DBG] step={} sampled={}  top5:[{}({:.3}) {}({:.3}) {}({:.3}) {}({:.3}) {}({:.3})]",
+                       step, g->next,
+                       top5i[0], top5v[0], top5i[1], top5v[1], top5i[2], top5v[2],
+                       top5i[3], top5v[3], top5i[4], top5v[4]);
         }
     }
 
@@ -822,7 +825,7 @@ void gen_session_end(GenSession *g) {
     if (g->tokens_generated > 1 && g->gen_start_us > 0) {
         int64_t end_us = timer_now_us();
         tok_per_sec = timer_tokens_per_sec(g->gen_start_us, end_us, g->tokens_generated);
-        fprintf(stderr, "\n[gen] %.2f tok/s (%d tokens)\n", tok_per_sec, g->tokens_generated);
+        DLOG_INFO("\n[gen] {:.2} tok/s ({} tokens)", tok_per_sec, g->tokens_generated);
     }
     if (gp && gp->stats) {
         gp->stats->prompt_tokens = g->n_prompt;

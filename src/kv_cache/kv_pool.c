@@ -2,6 +2,7 @@
  * kv_cache/kv_pool.c — see kv_cache/kv_pool.h.
  */
 #include "kv_cache/kv_pool.h"
+#include "core/log.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "memory/aligned_alloc.h"
 #include "memory/file_backed.h"
@@ -54,8 +55,8 @@ static TernaryError pool_storage(KvPool *p, const char *dir, const size_t *sizes
     }
     tn_i64 disk = file_backed_free_space(dir);
     if (disk >= 0 && (tn_i64)total > disk) {
-        fprintf(stderr, "[kv-offload] the KV pool needs %.1f GiB in %s, only %.1f GiB free\n",
-                (double)total / 1073741824.0, dir, (double)disk / 1073741824.0);
+        DLOG_ERROR("[kv-offload] the KV pool needs {:.1} GiB in {}, only {:.1} GiB free",
+                   (double)total / 1073741824.0, dir, (double)disk / 1073741824.0);
         return TN_ERR_OOM;
     }
     TernaryError e = file_backed_alloc(&p->file, dir, total);

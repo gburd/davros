@@ -3,6 +3,7 @@
 #include <string.h>
 #include <xtc.h>
 #include "transformer/forward.h"
+#include "core/log.h"
 #include "kv_cache/sliding_window.h"
 #include "transformer/mamba.h"
 #include "transformer/nemotron_h.h"
@@ -259,17 +260,17 @@ float *transformer_forward(int token, int pos, const Config *cfg,
 
       if (g_prof_tokens % 20 == 0) {
           double ms = 1e-6;
-          fprintf(stderr, "[PROFILE %d tok] embed=%.2f ms  layers=%.2f ms "
-                  "(attn=%.2f ffn=%.2f)  "
-                  "norm=%.2f ms  classifier=%.2f ms  TOTAL=%.2f ms\n",
-                  g_prof_tokens,
-                  g_prof_embed_ns * ms / g_prof_tokens,
-                  g_prof_attn_ns  * ms / g_prof_tokens,
-                  g_prof_attn_only_ns * ms / g_prof_tokens,
-                  g_prof_ffn_only_ns * ms / g_prof_tokens,
-                  g_prof_norm_ns  * ms / g_prof_tokens,
-                  g_prof_cls_ns   * ms / g_prof_tokens,
-                  g_prof_total_ns * ms / g_prof_tokens);
+          DLOG_INFO("[PROFILE {} tok] embed={:.2} ms  layers={:.2} ms "
+                    "(attn={:.2} ffn={:.2})  "
+                    "norm={:.2} ms  classifier={:.2} ms  TOTAL={:.2} ms",
+                    g_prof_tokens,
+                    g_prof_embed_ns * ms / g_prof_tokens,
+                    g_prof_attn_ns  * ms / g_prof_tokens,
+                    g_prof_attn_only_ns * ms / g_prof_tokens,
+                    g_prof_ffn_only_ns * ms / g_prof_tokens,
+                    g_prof_norm_ns  * ms / g_prof_tokens,
+                    g_prof_cls_ns   * ms / g_prof_tokens,
+                    g_prof_total_ns * ms / g_prof_tokens);
       }
   }
 

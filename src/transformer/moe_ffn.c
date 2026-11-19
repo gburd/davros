@@ -1,4 +1,5 @@
 #include "transformer/moe_ffn.h"
+#include "core/log.h"
 #include "transformer/moe_router.h"
 #include "transformer/moe_experts.h"
 #include "math/parallel_matmul.h"
@@ -426,14 +427,14 @@ void moe_ffn_forward(RunState              *s,
     DBG_DUMP(layer, "ffn_moe_probs", expert_scores, num_experts);
 
     if (g_tn_verbose) {
-        fprintf(stderr, "[DBG] L%02d router: xb_max=%.4f  experts=[",
-                layer, (float)0.0f);
         float xb_max = 0.0f;
         for (int ii = 0; ii < dim; ii++) { float a = s->xb[ii] < 0 ? -s->xb[ii] : s->xb[ii]; if (a > xb_max) xb_max = a; }
-        fprintf(stderr, "[DBG] L%02d router: xb_max_abs=%.4f  selected=[", layer, xb_max);
-        for (int ii = 0; ii < top_k; ii++)
-            fprintf(stderr, "%d(%.3f)%s", selected_experts[ii], selected_scores[ii], ii<top_k-1?", ":"");
-        fprintf(stderr, "]\n");
+        char sel[512] = "";
+        size_t at = 0;
+        for (int ii = 0; ii < top_k && at < sizeof(sel); ii++)
+            at += (size_t)snprintf(sel + at, sizeof(sel) - at, "%d(%.3f)%s", selected_experts[ii],
+                                   selected_scores[ii], ii < top_k - 1 ? ", " : "");
+        DLOG_DEBUG("[DBG] L{:02} router: xb_max_abs={:.4}  selected=[{}]", layer, xb_max, sel);
     }
 
     /* P4: Prefetch selected expert weight pages from mmap into OS page cache
@@ -608,8 +609,8 @@ void moe_ffn_forward(RunState              *s,
             int sub_n = tn_step_timing_enabled() ? atomic_fetch_add(&sub_timing_count, 1) + 1 : 4;
             if (sub_n <= 3) {
                 int64_t t_end = tn_step_timing_now_ns();
-                fprintf(stderr,
-                    "[sub-step16 #%d] gate=%.3fms up=%.3fms silu=%.3fms down=%.3fms acc=%.3fms\n",
+                DLOG_INFO(
+                    "[sub-step16 #{}] gate={:.3}ms up={:.3}ms silu={:.3}ms down={:.3}ms acc={:.3}ms",
                     sub_n,
                     (ts_up   - ts_gate) * 1e-6,
                     (ts_silu - ts_up  ) * 1e-6,
