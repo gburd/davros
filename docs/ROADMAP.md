@@ -40,26 +40,28 @@ The detail is in six reports:
 | [docs/research/models-and-accelerators.md](research/models-and-accelerators.md) | model support verified from code and against llama.cpp; building blocks B1–B23 per model family; GPU/NPU APIs and how their completions reach an event loop; backend vtable; placement policy (§4.3) |
 | [docs/research/portability-audit.md](research/portability-audit.md) | every non-portable construct, per platform; libxtc coverage; SIMD matrix; build and CI plan; porting phases (§5) |
 
-## Where davros stands (2026-11-15)
+## Where davros stands (2026-11-19)
 
 ### Measured
 
-GPU row: [docs/reports/serve-l4-2026-11-16.md](reports/serve-l4-2026-11-16.md), after batched
-GPU decode (it was 90 / 209 / 300 for davros on 2026-11-15). The model is SmolLM2-1.7B, served to the same client (vLLM's request functions,
+[docs/reports/serve-l4-c7i-2026-11-19.md](reports/serve-l4-c7i-2026-11-19.md) (earlier:
+[2026-11-16](reports/serve-l4-2026-11-16.md), [2026-11-15](reports/serve-l4-2026-11-15.md)).
+The model is SmolLM2-1.7B, served to the same client (vLLM's request functions,
 `tools/bench_serve.py`) with 512-token prompts and 128 tokens out. Output tokens per second at
 concurrency 1 / 4 / 16.
-[docs/reports/serve-l4-2026-11-15.md](reports/serve-l4-2026-11-15.md).
 
 | Host | davros | llama.cpp | vLLM | SGLang | TensorRT-LLM |
 |---|---|---|---|---|---|
-| NVIDIA L4 (davros and llama.cpp Q8_0 on Vulkan; the CUDA engines BF16), 2026-11-16 | 95 / 247 / 400 | 99 / 218 / 291 | 68 / 230 / 596 | 68 / 228 / 587 | 67 / 230 / 606 |
-| Xeon 8488C, 16 threads (Q8_0) | 39.8 / 66.0 / 90.6 | 44.9 / 66.5 / 80.9 | | | |
+| NVIDIA L4 (davros and llama.cpp Q8_0 on Vulkan; the CUDA engines BF16), 2026-11-19 | 97 / 259 / 429 | 99 / 214 / 281 | 67 / 229 / 592 | 67 / 228 / 583 | 66 / 230 / 604 |
+| Xeon 8488C, 16 threads (Q8_0), 2026-11-19 | 40.8 / 83.0 / 111.5 | 47.7 / 73.9 / 89.8 | | | |
 
 Other gaps measured on the CPU: prompt processing 553 tok/s against llama.cpp's 884 (561
 tokens), and single-stream decode 60.1 tok/s against 73.8. On the GPU, the time to first
-token is 172 ms against 44 ms for the CUDA engines. davros leads on time to first token under
-load (565 ms against llama.cpp's 1584 on the L4, 2358 against 5073 on the CPU) and completed
-every request in every run. Every current comparison uses one 1.7B model. The 7B numbers are
+token is 160 ms against 43-45 ms for the CUDA engines. davros leads llama.cpp on time to first
+token under load (p50 448 ms against 1551 on the L4, 1902 against 4671 on the CPU, 2026-11-19),
+but its c16 p99 is 2.9 s on the L4 against 0.6 s for the CUDA engines, and it completed every
+request in every run. On the CPU it serves more than llama.cpp at c4 and c16, in a fifth to a third
+of the memory (2.6-6.2 GB against 14-18 GB). Every current comparison uses one 1.7B model. The 7B numbers are
 older and behind llama.cpp. No comparison has run against ds4, which serves only models with
 42 GiB or more of resident weights.
 

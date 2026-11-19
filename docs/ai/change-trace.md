@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-19. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-19 — L4 and c7i benchmark on libxtc 2.2 (docs/reports/serve-l4-c7i-2026-11-19.md)
+
+- AWS "breakfast" account, us-east-2: g6.xlarge (L4) then c7i.8xlarge, one at a time, both
+  terminated after the runs (about 1 h 30 and 35 min); key pair and security group deleted.
+- L4 output tok/s c1/c4/c16: davros 96.9 / 258.6 / 429.3 (2026-11-16: 95.0 / 246.7 / 400.3),
+  llama.cpp 98.7 / 214.3 / 281.3, vLLM 67.4 / 229.0 / 592.3, SGLang 67.4 / 227.5 / 583.4,
+  TensorRT-LLM 66.4 / 229.6 / 603.7.
+- c7i: davros 40.8 / 83.0 / 111.5 against llama.cpp 47.7 / 73.9 / 89.8, in 2.6-6.2 GB against
+  14-18 GB.
+
 ### 2026-11-19 — libxtc main d51d9c8a: v2.2.0 plus the 2.3 receive mark
 
 - `third_party/libxtc` moves from `2e2e10b0` (the commit tagged v2.2.0) to libxtc main `d51d9c8a`:
