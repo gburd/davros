@@ -690,8 +690,8 @@ and reports 01-18, except the `xtc_batch` admission hook (deferred) and a few sm
 declined with reasons. davros pins 2.2.0 (libxtc main `2e2e10b0`) and adopts it one report per
 commit: 14 (`/debug/runtime` findings), 16 (reclaim under ASan), 03 (proc names, labels and
 critical-section depth in `/debug/procs`, device threads named in traces, a "step" tail event)
-and 07 (mail-blind fd waits in conn_io) are done; the supervision tree (02, 05, 08, 10, 12, 15,
-17) and Prometheus histograms (04) are in review; then the simulation seam (06), `xtc_logf` (09) and an `xtc_batch`
+07 (mail-blind fd waits in conn_io) and 04 (Prometheus histograms, `promtool`-clean) are done;
+the supervision tree (02, 05, 08, 10, 12, 15, 17) is in review; then the simulation seam (06), `xtc_logf` (09) and an `xtc_batch`
 trial for the batch core (18, measured with `--enable-sched-policy` on and off). U2 and U6
 are still open.
 

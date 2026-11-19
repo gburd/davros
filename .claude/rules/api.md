@@ -57,8 +57,10 @@ Adapter for the API-layer decisions in `docs/ai/decision-log.md` (Phase 22) and
   at all — don't revert to a bare `pause()`, it silently makes all of `api_server_stop()` and
   `main()`'s later cleanup dead code again.
 - Serving metrics (2026-11-10): request procs record timing in `ChatOut` (`t_arrival`,
-  `t_started`, `t_first`, `t_last`) and call `metrics_record_*`; histograms are `core/hist`
-  (fixed buckets, vLLM's bounds). New metric names keep vLLM's meaning with a `davros_` prefix.
+  `t_started`, `t_first`, `t_last`) and call `metrics_record_*`; histograms are libxtc
+  `xtc_hist` with fixed bounds (vLLM's where vLLM has the metric), rendered by
+  `xtc_metrics_write_prometheus`; `/metrics` must pass `promtool check metrics`. New metric
+  names keep vLLM's meaning with a `davros_` prefix.
 - `POST /v1/completions` reuses the chat path with `ChatJob.completions` (raw prompt,
   `text_completion` output, `cmpl-` ids); keep both endpoints' accepted fields in step.
 - Unsupported request fields are refused, not ignored (2026-11-10): `json_parse.c` sets

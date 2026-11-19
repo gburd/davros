@@ -4,6 +4,20 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-18 — /metrics histograms are libxtc's
+
+- Every davros distribution is a fixed-bound libxtc `xtc_hist`, rendered with `_bucket`, `_sum`,
+  `_count` and help text by `xtc_metrics_write_prometheus` (report 04); `core/hist` and the
+  `_p50`/`_p99`/`_max` gauges are gone. Where vLLM has the metric, davros uses vLLM's bounds and
+  writes whole-number bounds as `le="1.0"`, so vLLM's dashboards read davros unchanged; davros
+  keeps a few lower bounds than vLLM where CPU decode lands.
+- davros writes itself only the families it labels (requests by status, rejections by code)
+  and the device and placement blocks: libxtc's exposition has no labels.
+- A backend module reports measurements through `DvHost` callbacks (`step_gap`), not davros
+  structs, so the module still links no libxtc; `DV_BACKEND_ABI` is 4.
+- A page that does not fit the buffer is a 500, never a truncated page that silently drops
+  libxtc's families.
+
 ### 2026-11-18 — Debug views take names from libxtc; fd waits ignore mail
 
 - `/debug/procs` and `/debug/trace` show libxtc's own proc name, label and critical-section
