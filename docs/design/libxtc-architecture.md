@@ -1067,8 +1067,10 @@ returns; a `gpu-fence` proc (monitored by the engine, not linked) parks in
 `xtc_accel_wait_fence` and sends `ENGINE_FENCE_DONE`; the next device job collects the step and
 submits the next (`device_run_core_next`). libxtc is configured `--with-accel=auto` on Linux;
 `xtc_accel_probe` feeds `--list-devices` and `/v1/config` `features.accel`. Not done: the
-`DeviceOps` vtable (the engine's `EngineDeviceOps` seam serves the DST device), the per-RunState
-scratch reentrancy fixes, a router for two devices.
+`DeviceOps` vtable, the per-RunState scratch reentrancy fixes, a router for two devices. The
+DST (`make check-dst`) runs the real device workers since 2026-11-19: their completions take
+seeded virtual times through libxtc 2.2.0's `xtc_sim_external_begin/_complete`, and the
+`EngineDeviceOps` seam it used before is gone.
 
 ### P5 — Observability
 

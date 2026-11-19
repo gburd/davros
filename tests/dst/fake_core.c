@@ -5,13 +5,20 @@
  *
  * It keeps batch_core.h's contract as the engine sees it: two parts, part
  * p on engine device p, and two groups (the layer pipeline). A group's step
- * runs part 0 on device 0, then part 1 on device 1 (each stage a seeded
- * virtual-time sleep on the device proc's fiber), and after the last part
+ * runs part 0 on device 0, then part 1 on device 1, and after the last part
  * every job of the group gets one piece; a job is done after
  * gp->max_tokens pieces, or at the next boundary after its abort is set.
  * The boundary (finish, admit, plan) runs on device 1, as the real core's
  * runs on the last part's device. Jobs enter and leave through lock-free
  * stacks, so the engine may add and take at any time.
+ *
+ * It runs on the real device threads (src/engine/device_worker.c), in step
+ * with the simulation: tests/dst/engine.c holds the simulator at each
+ * submit until the job's work has returned, so batch_core_run takes no
+ * virtual time, and the device job lasts until its completion's seeded due
+ * time (xtc_sim_external_begin). A device job therefore holds its group
+ * from batch_core_run until its worker is idle again (fake_core_device[d]),
+ * which is what the engine must respect.
  *
  * Paged KV with preemption (2026-11-17, ROADMAP 3.3c): with
  * opt->kv_budget_tokens > 0 the jobs share a pool of that many blocks. A
@@ -27,25 +34,23 @@
  *
  * It also checks what the real core relies on the engine for, and counts
  * each breach in fake_core_violations (tests/dst/engine.c I7):
- *   - a group run by two device jobs at once, or a device running two;
- *   - a stage begun on a device other than its part's;
- *   - a running group's pieces taken by the engine mid-step (out_len
- *     shrank while the group ran);
+ *   - a group run while the other device's job for it is not done;
+ *   - a held group's pieces taken by the engine (out_len shrank between
+ *     the run and the worker going idle);
  *   - batch_core_reset while a device job runs.
  */
 #include "engine/batch_core.h"
-
-#include <xtc_proc.h>
-#include <xtc_sim.h>
+#include "engine/device_worker.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define FAKE_SLOTS 16
-#define MS (1000LL * 1000LL)
 
 atomic_int fake_core_violations;
+/* The engine's device workers, set by tests/dst/engine.c for each run. */
+DeviceWorker *fake_core_device[2];
 
 typedef struct { BatchCoreJob *job; int emitted, held; unsigned long long admit_seq; } FakeSlot;
 
@@ -56,7 +61,7 @@ typedef struct { BatchCoreJob *job; int emitted, held; unsigned long long admit_
 
 typedef struct {
     int        stage;         /* next part to begin; 2 = at the boundary */
-    atomic_int running;       /* a device job runs this group */
+    size_t     out_after;     /* the jobs' out_len total when the last run returned */
     int        n_jobs;
     unsigned   steps;
     int        last_rows;
@@ -67,7 +72,7 @@ struct BatchCore {
     int              n_slots;
     FakeSlot         slot[FAKE_SLOTS];
     FakeGroup        grp[2];
-    atomic_int       dev_running[2];
+    int              dev_group[2];   /* the group of device d's last run, -1 none */
     atomic_uintptr_t inbox, done;
     BatchCoreJob    *pend_head, *pend_tail, *done_head;
     atomic_int       n_waiting, n_active;
@@ -75,8 +80,6 @@ struct BatchCore {
     unsigned long long seq;
     long long        preemptions;
 };
-
-static uint64_t draw(uint64_t bound) { return xtc_sim_rand(bound); }
 
 static void violation(void) { atomic_fetch_add(&fake_core_violations, 1); }
 
@@ -91,6 +94,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w, Run
     bc->n_slots = opt && opt->n_slots > 0 && opt->n_slots <= FAKE_SLOTS ? opt->n_slots : FAKE_SLOTS;
     bc->pool = bc->pool_free = opt && opt->kv_budget_tokens > 0 ? (int)opt->kv_budget_tokens : 0;
     bc->grp[0].stage = bc->grp[1].stage = 2;
+    bc->dev_group[0] = bc->dev_group[1] = -1;
     return bc;
 }
 
@@ -243,19 +247,26 @@ static size_t out_total(const BatchCore *bc, int g) {
     return t;
 }
 
-/* A seeded stretch of device time for group g, checking that the engine
- * did not take g's pieces meanwhile. */
-static void device_time(BatchCore *bc, int g, int64_t ns) {
-    size_t before = out_total(bc, g);
-    (void)xtc_proc_sleep(ns);
-    if (out_total(bc, g) < before) violation();
+/* 1 while device d's last job ran group g and its worker is not idle: the
+ * engine has not had that job's DONE, so the group is still that job's. */
+static int held(const BatchCore *bc, int g, int d) {
+    return bc->dev_group[d] == g && !device_worker_idle(fake_core_device[d]);
+}
+
+/* The engine took a held group's pieces. */
+static void check_pieces(const BatchCore *bc) {
+    for (int g = 0; g < 2; g++)
+        if ((held(bc, g, 0) || held(bc, g, 1)) && out_total(bc, g) < bc->grp[g].out_after) violation();
 }
 
 int batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd) {
     (void)may_fence;
     *fence_fd = -1;
-    if (atomic_exchange(&bc->grp[g].running, 1)) violation();
-    if (atomic_exchange(&bc->dev_running[d], 1)) violation();
+    /* Device d's worker runs this job now: its previous one is done. */
+    bc->dev_group[d] = -1;
+    check_pieces(bc);
+    if (held(bc, g, 1 - d)) violation();
+    bc->dev_group[d] = g;
     FakeGroup *gr = &bc->grp[g];
     int completed = 0;
     for (;;) {
@@ -266,21 +277,18 @@ int batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd) {
             gr->stage = 0;
         }
         if (gr->stage != d) break;                       /* part p runs on device p */
-        device_time(bc, g, (int64_t)(1 + draw(3)) * MS);
         /* As the real core: the stage moves on when the part's begin
          * returns, and the collect (copy or sampling) follows on this
          * device's thread, so batch_core_next already names the next
-         * device while this job still runs the group, and the step's
-         * pieces sit in the jobs' buffers until the job returns. */
+         * device while this job still holds the group, and the step's
+         * pieces sit in the jobs' buffers until the engine has its DONE. */
         gr->stage++;
         if (gr->stage == 2) {
             consume(bc, g);
             completed = 1;
         }
-        device_time(bc, g, MS / 4);
     }
-    atomic_store(&bc->dev_running[d], 0);
-    atomic_store(&gr->running, 0);
+    gr->out_after = out_total(bc, g);
     return 0;
 }
 
@@ -303,6 +311,7 @@ int batch_core_busy(const BatchCore *bc) {
 
 BatchCoreJob *batch_core_take_done(BatchCore *bc) {
     if (!bc) return NULL;
+    check_pieces(bc);
     if (!bc->done_head) {
         BatchCoreJob *lifo = (BatchCoreJob *)atomic_exchange(&bc->done, (uintptr_t)0), *fifo = NULL;
         while (lifo) { BatchCoreJob *nx = lifo->next; lifo->next = fifo; fifo = lifo; lifo = nx; }
@@ -317,10 +326,11 @@ void batch_core_reset_caches(BatchCore *bc) { (void)bc; }
 
 void batch_core_reset(BatchCore *bc) {
     if (!bc) return;
-    if (atomic_load(&bc->dev_running[0]) || atomic_load(&bc->dev_running[1])) violation();
+    if (!device_worker_idle(fake_core_device[0]) || !device_worker_idle(fake_core_device[1])) violation();
     memset(bc->slot, 0, sizeof(bc->slot));
+    bc->dev_group[0] = bc->dev_group[1] = -1;
     bc->pool_free = bc->pool;
-    for (int g = 0; g < 2; g++) { bc->grp[g].stage = 2; bc->grp[g].n_jobs = 0; }
+    for (int g = 0; g < 2; g++) { bc->grp[g].stage = 2; bc->grp[g].n_jobs = 0; bc->grp[g].out_after = 0; }
     atomic_store(&bc->inbox, (uintptr_t)0);
     atomic_store(&bc->done, (uintptr_t)0);
     bc->pend_head = bc->pend_tail = bc->done_head = NULL;
@@ -339,3 +349,4 @@ long long batch_core_started(const BatchCore *bc, int g) { return bc ? bc->grp[g
 long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - bc->pool_free : 0; }
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
 long long batch_core_kv_budget(const BatchCore *bc) { (void)bc; return 0; }
+

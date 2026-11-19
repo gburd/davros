@@ -28,6 +28,7 @@ typedef struct {
     uint64_t            tag;
     int64_t             t_submit;   /* xtc_clock_mono at submit: davros_device_handoff_seconds */
     xtc_sim_ext_t      *ext;        /* xtc_sim_external_begin's token: NULL outside a simulation run */
+    xtc_future_t       *prev_done;  /* the previous completion fiber's future, consumed by this one's */
 } DeviceJob;
 
 struct DeviceWorker {
@@ -45,10 +46,10 @@ struct DeviceWorker {
      * fn ran, and the number of jobs. */
     atomic_llong     busy_ns;
     atomic_llong     jobs;
-    /* The last completion fiber's future (device thread only). libxtc has
-     * no public way to drop a future unread, so it is consumed with
-     * xtc_future_wait before the next dispatch, or at stop: by then that
-     * fiber has finished (busy went back to 0 before the next submit). */
+    /* The last completion fiber's future (written by the delivery, which
+     * runs one job at a time). libxtc has no public way to drop a future
+     * unread, so each completion fiber consumes its predecessor's, and
+     * stop_join the last one. */
     xtc_future_t    *last_done;
 };
 
@@ -70,11 +71,13 @@ struct DeviceWorker {
  * DONE read after `busy` cleared goes to it; one sent to a dead owner
  * (XTC_E_INVAL) is one whose successor already found the device idle, and
  * is dropped (the restarted engine also polls for idle while it recovers).
- * stop_join waits for this fiber's future (dw->last_done) before freeing
- * dw. */
+ * It first waits for the previous job's completion fiber, which a full
+ * mailbox may still hold, so DONEs leave in job order. stop_join waits for
+ * the last fiber's future (dw->last_done) before freeing dw. */
 static int report_done(void *arg) {
     DeviceJob *j = (DeviceJob *)arg;
     DeviceWorker *dw = j->dw;
+    if (j->prev_done) (void)xtc_future_await(j->prev_done, NULL);
     DeviceDone done = { DEVICE_MSG_DONE, j->tag };
     free(j);
     atomic_store(&dw->busy, 0);
@@ -83,22 +86,26 @@ static int report_done(void *arg) {
 }
 
 /* The job's completion: hands report_done to the loop as a fiber
- * (xtc_dispatch), so the device thread never sleeps on a full mailbox; with
- * no loop (the worker was started without one) the DONE is sent here.
- * Runs on the device thread once fn returns (xtc_sim_external_complete
- * calls it at once outside a simulation run), or, under a run, on the
- * simulator's thread at the job's seeded due time. One job at a time, so
- * two of these never run at once. */
+ * (xtc_dispatch), so neither the device thread nor the simulator's waits
+ * on a full mailbox or on the previous fiber; with no loop (the worker was
+ * started without one, or the app stopped) the DONE is sent here, after
+ * the previous fiber finished. Runs on the device thread once fn returns
+ * (xtc_sim_external_complete calls it at once outside a simulation run),
+ * or, under a run, on the simulator's thread at the job's seeded due time,
+ * where it must not block. One job at a time, so two of these never run
+ * at once. */
 static void deliver_done(void *arg) {
     DeviceJob *j = (DeviceJob *)arg;
     DeviceWorker *dw = j->dw;
-    if (dw->last_done) { (void)xtc_future_wait(dw->last_done, NULL, -1); dw->last_done = NULL; }
+    xtc_future_t *fut = NULL;
+    j->prev_done = dw->last_done;
     atomic_store(&dw->dispatching, 1);
     xtc_loop_t *loop = (xtc_loop_t *)atomic_load(&dw->loop);
     int sent = loop && !atomic_load(&dw->stopping) &&
-               xtc_dispatch(loop, report_done, j, &dw->last_done, NULL) == XTC_OK;
+               xtc_dispatch(loop, report_done, j, &fut, NULL) == XTC_OK;
     atomic_store(&dw->dispatching, 0);
-    if (sent) return;
+    if (sent) { dw->last_done = fut; return; }
+    if (dw->last_done) { (void)xtc_future_wait(dw->last_done, NULL, -1); dw->last_done = NULL; }
     DeviceDone done = { DEVICE_MSG_DONE, j->tag };
     free(j);
     atomic_store(&dw->busy, 0);
@@ -130,6 +137,9 @@ static void *device_main(void *arg) {
         atomic_fetch_add(&dw->busy_ns, xtc_clock_mono() - t0);
         atomic_fetch_add(&dw->jobs, 1);
         (void)xtc_sim_external_complete(j->ext, deliver_done, j);
+        /* tests: the job's completion is handed over (tests/dst waits for
+         * it before the simulation goes on) */
+        XTC_INJECTION_POINT("davros.device.completed");
     }
     return NULL;
 }
@@ -173,6 +183,9 @@ int device_worker_submit(DeviceWorker *dw, void (*fn)(void *), void *arg,
     xtc_atomic_pid_store(&dw->owner, reply_to);
     atomic_store(&dw->job, (uintptr_t)j);
     (void)xtc_notify_signal(dw->go);
+    /* tests: the job is handed over (tests/dst waits here until the device
+     * thread has run it, so the job runs in step with the simulation) */
+    XTC_INJECTION_POINT("davros.device.submitted");
     return 0;
 }
 

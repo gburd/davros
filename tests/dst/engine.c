@@ -5,14 +5,18 @@
  *
  * Everything that schedules generations runs as in the server: the real
  * engine.c under a supervisor (TRANSIENT, as in http_server.c), the real
- * admission queue, cancellation, delivery retries and restart recovery.
- * What is simulated:
- *   - the devices: two procs on their own loops (EngineDeviceOps, cpu0 and
- *     gpu0), so device work takes seeded virtual time instead of running
- *     on OS threads;
- *   - the batch core (tests/dst/fake_core.c, 2026-11-16): two parts on the
- *     two devices and two groups, the layer pipeline (ROADMAP 5.4), each
- *     stage a seeded sleep; about half the requests are batched;
+ * admission queue, cancellation, delivery retries and restart recovery,
+ * and the real device workers (src/engine/device_worker.c, cpu0 and gpu0:
+ * OS threads, 2026-11-19). Each device job runs in step with the
+ * simulation: the engine fiber waits at the submit until the device thread
+ * has run the job (device_submitted), so the job takes no virtual time, and
+ * its DONE arrives at the seeded virtual time libxtc gives the completion
+ * (xtc_sim_external_begin/_complete, device_worker.c), when it was a real
+ * device's job to finish. What is simulated:
+ *   - the device work (tests/dst/fake_core.c, 2026-11-16): a batch core
+ *     with two parts on the two devices and two groups, the layer pipeline
+ *     (ROADMAP 5.4); about half the requests are batched; an exclusive
+ *     job emits its pieces (run_exclusive);
  *   - the requests: N procs on other loops, each with a seeded script:
  *     wait for the answer; cancel itself by id after a delay; exit early
  *     (the engine must free its job); read its mailbox late;
@@ -29,9 +33,9 @@
  *      across an engine restart, which rejects what was running;
  *   I5 restarts counted == kills that hit a live engine;
  *   I6 a job never ran on the device after its answer was delivered;
- *   I7 the fake core saw no breach of its contract (a group or device run
- *      by two jobs at once, a stage on the wrong device, pieces taken from
- *      a running group, a reset under a running device job);
+ *   I7 the fake core saw no breach of its contract (a group run by both
+ *      devices' jobs at once, pieces taken from a group a device job holds,
+ *      a reset under a running device job);
  *   I8 a batched request answered DONE that ran to its length got all its
  *      pieces (a REJECTED one, after a restart, may lose the last ones).
  *
@@ -63,6 +67,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define N_LOOPS     3
 
@@ -97,57 +102,33 @@ static void fp_add(uint64_t a, uint64_t b) {
     g_fp ^= b * 0xBF58476D1CE4E5B9ULL;
 }
 
-/* ── Simulated device ───────────────────────────────────────────────────── */
+/* ── The devices: the real workers, in step with the simulation ───────── */
 
-typedef struct {
-    xtc_atomic_pid_t pid;          /* the device proc */
-    xtc_atomic_pid_t owner;        /* gets DeviceDone */
-    atomic_int       busy;
-} SimDevice;
+extern atomic_int fake_core_violations;      /* tests/dst/fake_core.c */
+extern DeviceWorker *fake_core_device[2];
 
-extern atomic_int fake_core_violations;   /* tests/dst/fake_core.c */
+/* Device jobs submitted (engine fiber) and run with their completion
+ * handed to libxtc (device threads). */
+static int g_dev_submitted;
+static atomic_int g_dev_completed;
 
-typedef struct { uint8_t kind; void (*fn)(void *); void *arg; uint64_t tag; } SimSubmit;
-#define SIM_SUBMIT 0x7E
-
-static SimDevice g_dev[2];
-
-static int sim_submit(void *dev, void (*fn)(void *), void *arg, xtc_pid_t reply_to, uint64_t tag) {
-    SimDevice *d = (SimDevice *)dev;
-    int expect = 0;
-    if (!atomic_compare_exchange_strong(&d->busy, &expect, 1)) return -1;
-    xtc_atomic_pid_store(&d->owner, reply_to);
-    SimSubmit m = { SIM_SUBMIT, fn, arg, tag };
-    if (xtc_send(xtc_atomic_pid_load(&d->pid), &m, sizeof(m)) != XTC_OK) {
-        atomic_store(&d->busy, 0);
-        return -1;
+/* davros.device.submitted, on the engine fiber: wait, in real time, until
+ * the device thread has run the job. Nothing else of the run moves
+ * meanwhile, so the device thread's work (the fake core, an exclusive
+ * job's pieces) lands at one point of the schedule and replays. */
+static void device_submitted(const char *name, void *user) {
+    (void)name; (void)user;
+    g_dev_submitted++;
+    while (atomic_load(&g_dev_completed) < g_dev_submitted) {
+        struct timespec ts = { 0, 20000 };
+        nanosleep(&ts, NULL);
     }
-    return 0;
 }
-static int sim_idle(void *dev) { return atomic_load(&((SimDevice *)dev)->busy) == 0; }
-static void sim_set_owner(void *dev, xtc_pid_t pid) { xtc_atomic_pid_store(&((SimDevice *)dev)->owner, pid); }
-static const EngineDeviceOps SIM_OPS = { sim_submit, sim_idle, sim_set_owner };
 
-/* A device proc: runs each submitted job "on the device" (a fiber here),
- * then reports DeviceDone to the current owner the way device_worker.c
- * does: idle first, then a send that waits for room, dropped when the
- * owner is dead (a restarted engine finds the device idle instead). */
-static void device_main(void *arg) {
-    SimDevice *dev = (SimDevice *)arg;
-    xtc_atomic_pid_store(&dev->pid, xtc_self());
-    for (;;) {
-        void *msg = NULL;
-        size_t sz = 0;
-        if (xtc_recv(&msg, &sz, -1) != XTC_OK) continue;
-        if (xtc_app_is_shutdown_msg(msg, sz)) { xtc_free(msg); return; }
-        if (sz != sizeof(SimSubmit) || ((uint8_t *)msg)[0] != SIM_SUBMIT) { xtc_free(msg); continue; }
-        SimSubmit s = *(SimSubmit *)msg;
-        xtc_free(msg);
-        s.fn(s.arg);
-        atomic_store(&dev->busy, 0);
-        DeviceDone done = { DEVICE_MSG_DONE, s.tag };
-        (void)xtc_send_wait(xtc_atomic_pid_load(&dev->owner), &done, sizeof(done), 2000 * MS);
-    }
+/* davros.device.completed, on a device thread. */
+static void device_completed(const char *name, void *user) {
+    (void)name; (void)user;
+    atomic_fetch_add(&g_dev_completed, 1);
 }
 
 /* ── Requests ───────────────────────────────────────────────────────────── */
@@ -159,7 +140,6 @@ typedef struct {
     int       idx;
     Script    script;
     int       pieces;              /* device work: pieces to emit */
-    int64_t   piece_ns;
     int64_t   delay_ns;            /* cancel / exit / late-read delay */
     /* observations */
     atomic_int terminals;          /* DONE + REJECTED received */
@@ -187,7 +167,7 @@ static void req_free(EngineJob *job) {
     atomic_fetch_add(&r->freed, 1);
 }
 
-/* Device work for one exclusive job: pieces at seeded virtual intervals,
+/* Device work for one exclusive job (a device thread): its pieces,
  * stopping when the engine cancels it. */
 static void run_exclusive(EngineJob *job, void *ud) {
     (void)ud;
@@ -197,7 +177,6 @@ static void run_exclusive(EngineJob *job, void *ud) {
     for (int i = 0; i < r->pieces; i++) {
         if (engine_job_piece(job, "t ")) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
         job->stats.completion_tokens++;
-        (void)xtc_proc_sleep(r->piece_ns);
     }
 }
 
@@ -325,15 +304,16 @@ static void coordinator_main(void *arg) {
 
 typedef struct { int ok; uint64_t fp; char why[160]; } RunResult;
 
-static long long g_preemptions;
+static long long g_preemptions, g_device_jobs;
 static int g_paged_runs;
 
 static RunResult run_one(uint64_t seed) {
     RunResult res;
     memset(&res, 0, sizeof(res));
     memset(g_req, 0, sizeof(g_req));
-    memset(g_dev, 0, sizeof(g_dev));
     atomic_store(&fake_core_violations, 0);
+    g_dev_submitted = 0;
+    atomic_store(&g_dev_completed, 0);
     atomic_store(&g_admit_seq, 0);
     atomic_store(&g_start_seq, 0);
     atomic_store(&g_reqs_done, 0);
@@ -347,14 +327,14 @@ static RunResult run_one(uint64_t seed) {
     xtc_sim_activate(seed);
     xtc_sim_buggify_enable(500);
     for (int k = 0; k < N_SITES; k++) (void)xtc_inject_attach(SITES[k], site_yield, NULL);
+    (void)xtc_inject_attach("davros.device.submitted", device_submitted, NULL);
+    (void)xtc_inject_attach("davros.device.completed", device_completed, NULL);
     memset(&SH, 0, sizeof(SH));
     SH.capacity = 1 + (int)draw(3);                 /* units */
     SH.max_waiting = (int)draw(6);                  /* 0 = 429 when busy */
     SH.queue_timeout_s = 1 + (int)draw(3);
     SH.run_exclusive = run_exclusive;
-    SH.device_ops = &SIM_OPS;
-    SH.device_ctx[0] = &g_dev[0];
-    SH.device_ctx[1] = &g_dev[1];
+    for (int d = 0; d < 2; d++) fake_core_device[d] = SH.device[d] = device_worker_start(d ? "gpu0" : "cpu0");
     g_n_req = 6 + (int)draw(MAX_REQ - 6);
     g_kills = (int)draw(3);
     /* Paged runs (half): 8 slots, mostly batched requests of 16-30 pieces,
@@ -371,7 +351,6 @@ static RunResult run_one(uint64_t seed) {
         r->script = s < 5 ? SCRIPT_WAIT : s < 7 ? SCRIPT_CANCEL : s < 9 ? SCRIPT_EXIT : SCRIPT_LATE;
         r->pieces = paged ? 16 + (int)draw(15) : 1 + (int)draw(30);
         r->job.gp.max_tokens = r->pieces;   /* batched: the fake core's tokens */
-        r->piece_ns = (int64_t)(1 + draw(8)) * MS;
         r->delay_ns = (int64_t)(1 + draw(200)) * MS;
     }
     /* The fake batch core (tests/dst/fake_core.c): two parts, part p on
@@ -391,14 +370,16 @@ static RunResult run_one(uint64_t seed) {
     so.max_restarts = 100;
     so.period_ns = 60LL * 1000 * MS;
     ao.sup = &so;
-    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    xtc_child_spec_t kids[1] = { XTC_CHILD_SPEC_INIT };
     kids[0].name = kids[0].reg_name = "engine"; kids[0].fn = engine_main; kids[0].arg = &SH;
     kids[0].policy = XTC_RESTART_TRANSIENT; kids[0].mailbox_cap = 65536; kids[0].loop = 0;
-    kids[1].name = "cpu0"; kids[1].fn = device_main; kids[1].arg = &g_dev[0];
-    kids[1].policy = XTC_RESTART_TEMPORARY; kids[1].loop = 1;
-    kids[2].name = "gpu0"; kids[2].fn = device_main; kids[2].arg = &g_dev[1];
-    kids[2].policy = XTC_RESTART_TEMPORARY; kids[2].loop = 2;
-    if (xtc_app_create(&ao, &g_app) != XTC_OK || xtc_app_start(g_app, kids, 3) != XTC_OK) {
+    if (!SH.device[0] || !SH.device[1] || xtc_app_create(&ao, &g_app) != XTC_OK) {
+        snprintf(res.why, sizeof(res.why), "app or device workers failed to start");
+        return res;
+    }
+    /* As the server: the workers' completion fibers run on the engine's loop. */
+    for (int d = 0; d < 2; d++) device_worker_set_loop(SH.device[d], xtc_app_loop(g_app));
+    if (xtc_app_start(g_app, kids, 1) != XTC_OK) {
         snprintf(res.why, sizeof(res.why), "app start failed");
         return res;
     }
@@ -416,6 +397,8 @@ static RunResult run_one(uint64_t seed) {
     int rc = xtc_sim_exec_run(xtc_app_exec(g_app), seed, 20000000);
     int restarts = -1;   /* the engine is child 0 */
     (void)xtc_sup_child_restarts(xtc_app_supervisor(g_app), 0, &restarts);
+    fp_add(11, xtc_sim_state_hash(xtc_app_exec(g_app)));   /* the runtime's own state */
+    for (int d = 0; d < 2; d++) device_worker_set_loop(SH.device[d], NULL);
     xtc_app_destroy(g_app);
     g_app = NULL;
     SH.reg = NULL;
@@ -428,11 +411,27 @@ static RunResult run_one(uint64_t seed) {
     }
     xtc_sim_buggify_disable();
     for (int k = 0; k < N_SITES; k++) (void)xtc_inject_detach(SITES[k]);
+    (void)xtc_inject_detach("davros.device.submitted");
+    (void)xtc_inject_detach("davros.device.completed");
     xtc_sim_deactivate();
+    int dev_idle0 = device_worker_idle(SH.device[0]), dev_idle1 = device_worker_idle(SH.device[1]);
+    int dev_idle = dev_idle0 && dev_idle1;
+    for (int d = 0; d < 2; d++) {
+        device_worker_stop_join(SH.device[d]);
+        fake_core_device[d] = SH.device[d] = NULL;
+    }
 
     /* ── Invariants ── */
     res.fp = g_fp;
     if (rc != XTC_OK) { snprintf(res.why, sizeof(res.why), "run did not quiesce (rc %d)", rc); goto out; }
+    if (!dev_idle) {
+        snprintf(res.why, sizeof(res.why), "a device job's DONE was never delivered (cpu0 %s, gpu0 %s, "
+                 "%d jobs, kills %d, restarts %d, shutdown %d, engine pid %s)",
+                 dev_idle0 ? "idle" : "busy", dev_idle1 ? "idle" : "busy", g_dev_submitted,
+                 atomic_load(&g_kills_hit), restarts, atomic_load(&SH.shutdown),
+                 xtc_pid_is_none(xtc_atomic_pid_load(&SH.pid)) ? "none" : "set");
+        goto out;
+    }
     for (int i = 0; i < g_n_req; i++) {
         Req *r = &g_req[i];
         int t = atomic_load(&r->terminals), f = atomic_load(&r->freed);
@@ -489,6 +488,7 @@ static RunResult run_one(uint64_t seed) {
 out:
     g_preemptions += batch_core_preemptions(SH.core);
     g_paged_runs += bo.kv_budget_tokens > 0;
+    g_device_jobs += g_dev_submitted;
     engine_shared_fini(&SH);
     batch_core_destroy(SH.core);
     return res;
@@ -522,6 +522,7 @@ int main(int argc, char **argv) {
         last = a.fp;
     }
     printf("=== %d seeds passed (I1-I8 hold, replays identical), %d distinct schedules ===\n", n, distinct);
+    printf("  device workers (cpu0, gpu0 threads): %lld jobs\n", g_device_jobs);
     printf("  paged KV: %d runs with a pool for 3 of 8 requests, %lld preemptions\n", g_paged_runs, g_preemptions);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);

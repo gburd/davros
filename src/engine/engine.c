@@ -373,14 +373,9 @@ static void grant(Engine *e) {
 
 /* ── Device jobs ──────────────────────────────────────────────────────── */
 
-/* 1 when device d exists (a worker, or a simulated device). */
-static int dev_present(const EngineShared *sh, int d) {
-    return sh->device_ops ? sh->device_ctx[d] != NULL : sh->device[d] != NULL;
-}
+static int dev_present(const EngineShared *sh, int d) { return sh->device[d] != NULL; }
 
-static int dev_worker_idle(const EngineShared *sh, int d) {
-    return sh->device_ops ? sh->device_ops->idle(sh->device_ctx[d]) : device_worker_idle(sh->device[d]);
-}
+static int dev_worker_idle(const EngineShared *sh, int d) { return device_worker_idle(sh->device[d]); }
 
 /* DAVROS_FENCE_TRACE=1: per-step hop latencies of the fence path, summed
  * and printed every 256 steps (where the time goes). */
@@ -406,9 +401,7 @@ static void ft_report(void) {
 static int dev_submit(Engine *e, int d, int kind, int g, void (*fn)(void *), void *arg) {
     EngineShared *sh = e->sh;
     uint64_t tag = ENGINE_TAG(e->tag_seq + 1, d);
-    int rc = sh->device_ops ? sh->device_ops->submit(sh->device_ctx[d], fn, arg, xtc_self(), tag)
-                            : device_worker_submit(sh->device[d], fn, arg, xtc_self(), tag);
-    if (rc != 0) {
+    if (device_worker_submit(sh->device[d], fn, arg, xtc_self(), tag) != 0) {
         e->submit_failed = 1;
         return -1;
     }
@@ -453,11 +446,7 @@ static int dev_idle(EngineShared *sh) {
 }
 
 static void dev_set_owner(EngineShared *sh, xtc_pid_t pid) {
-    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
-        if (!dev_present(sh, d)) continue;
-        if (sh->device_ops) sh->device_ops->set_owner(sh->device_ctx[d], pid);
-        else device_worker_set_owner(sh->device[d], pid);
-    }
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) device_worker_set_owner(sh->device[d], pid);
 }
 
 static void device_run_exclusive(void *arg) {
@@ -511,7 +500,7 @@ static void fence_waiter_main(void *arg) {
 static int g_accel_waits = -1;
 
 static int fence_path(const EngineShared *sh) {
-    if (!sh->loop || !sh->core || !batch_core_gpu(sh->core) || sh->device_ops) return 0;
+    if (!sh->loop || !sh->core || !batch_core_gpu(sh->core)) return 0;
     if (g_accel_waits < 0) g_accel_waits = xtc_accel_wait_fence(-1, 0) != XTC_E_NOSYS;
     return g_accel_waits;
 }

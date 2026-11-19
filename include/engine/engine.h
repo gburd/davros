@@ -134,17 +134,6 @@ typedef struct { uint8_t kind; xtc_pid_t reply_to; char public_id[48]; EngineJob
 typedef struct { uint8_t kind; int ok; } EngineReplyMsg;
 typedef struct { uint8_t kind; int fd; uint64_t tag; int rc; } EngineFenceMsg;
 
-/* How the engine reaches its devices: the DeviceWorkers by default (ops
- * NULL). Tests substitute devices that run as libxtc procs on the virtual
- * clock, so the engine can be driven under deterministic simulation
- * (tests/dst/engine.c). Same contract as device_worker.h, per device: one
- * job at a time, DeviceDone{tag} to the current owner when fn returns. */
-typedef struct {
-    int  (*submit)(void *dev, void (*fn)(void *), void *arg, xtc_pid_t reply_to, uint64_t tag);
-    int  (*idle)(void *dev);
-    void (*set_owner)(void *dev, xtc_pid_t pid);
-} EngineDeviceOps;
-
 /* Everything the engine needs, created by the server before the app runs. It
  * outlives engine restarts. */
 typedef struct EngineShared {
@@ -164,8 +153,6 @@ typedef struct EngineShared {
      * names the device (engine.c ENGINE_TAG). */
 #define ENGINE_MAX_DEVICES 2
     DeviceWorker             *device[ENGINE_MAX_DEVICES];
-    const EngineDeviceOps    *device_ops;    /* NULL = device_worker_* on `device` */
-    void                     *device_ctx[ENGINE_MAX_DEVICES];   /* the ops' devices, when device_ops is set */
     /* GPU steps (2026-11-12): the device thread submits and returns; a
      * fence-waiter proc on this loop parks on the step's sync_file with
      * xtc_accel_wait_fence (no OS thread held while the GPU runs) and tells

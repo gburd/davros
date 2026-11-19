@@ -535,10 +535,11 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 # build/tests/% rule hardcodes CFLAGS_DEBUG (ASan/UBSan) for the driver file,
 # which cannot be linked into a TSan binary.
 # ── Deterministic simulation (ROADMAP Stage 2.5) ─────────────────────────────
-# `make check-dst [DST_SEEDS=200]`: the engine proc (src/engine/engine.c,
-# compiled again against a libxtc built --with-io-backend=sim) runs under
-# libxtc's single-thread deterministic scheduler with a simulated device and
-# seeded requests, kills and cancels; tests/dst/engine.c checks its
+# `make check-dst [DST_SEEDS=200]`: the engine proc and the device workers
+# (src/engine/engine.c and device_worker.c, compiled again against a libxtc
+# built --with-io-backend=sim) run under libxtc's single-thread
+# deterministic scheduler, the workers' completions at seeded virtual times,
+# with seeded requests, kills and cancels; tests/dst/engine.c checks its
 # invariants per seed. `make check-dst-bugs` builds each planted engine bug
 # (DAVROS_DST_INJECT_BUG=n) and requires the sweep to catch it (bug 8: a
 # ROOM message resends nothing, so a hand-back to a full mailbox waits forever); bug 7 is

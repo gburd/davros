@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-19. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-19 — The engine's DST runs the real device workers (report 06, wip/x22-dst)
+- `device_worker.c`: each job's completion goes through libxtc 2.2.0's external completions:
+  `device_worker_submit` calls `xtc_sim_external_begin` (one lane per worker, so a worker's
+  DONEs keep their order), and the device thread hands its DONE delivery to
+  `xtc_sim_external_complete`. Outside a simulation run the token is NULL and the delivery runs
+  at once on the device thread, as before (RTX c16 A/B: 1265.9 vs 1260.7 tok/s, spread 19;
+  idle gap p50 <= 10 us, p99 <= 25 us both). A completion fiber now awaits its predecessor's
+  future, so the delivery never blocks (under a run it runs on the simulator's own thread).
+  Injection points `davros.device.submitted` and `davros.device.completed` mark the hand-over.
+- `engine.h`/`engine.c`: the `EngineDeviceOps` seam (`device_ops`, `device_ctx`) is gone; the
+  engine always drives `EngineShared.device[]`.
+- `tests/dst/engine.c`: cpu0 and gpu0 are `device_worker_start` threads, their completion
+  fibers on the engine's loop as in the server. The engine fiber waits at each submit until the
+  device thread has run the job, so the device's work lands at one point of the schedule; the
+  job's DONE arrives at its seeded due time. The fingerprint folds `xtc_sim_state_hash`, and a
+  run fails if a worker is still busy at the end. `fake_core.c`: a device job holds its group
+  until its worker is idle again (I7 checks that), and stages take no virtual time.
+- Found on the way: `kick_device` rotated its first group per call, which still starved group
+  1 on the GPU (seed 0x8441b84bf696f904; fixed in its own commit, see mistakes.md).
+
 ### 2026-11-19 — Diagnostics through libxtc's logger (wip/x22-log, report 09)
 - `core/log.c`: one `xtc_log_t` (1024 records of 1024 bytes) set as libxtc's default, a
   drainer thread (`davros_rt_thread_create`, 5 ms) writing it to stderr through davros's sink
