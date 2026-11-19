@@ -4,6 +4,21 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-19 — The engine's DST runs the real device workers
+
+- libxtc 2.2.0's external completions (`xtc_sim_external_begin/_complete`) give the device
+  thread's DONE a seeded virtual time, so the DST runs `device_worker.c` itself instead of a
+  function-pointer seam (`EngineDeviceOps`, removed). Device work takes no virtual time; the
+  seeded completion delay is the device time.
+- Half the runs take the GPU fence path (a pipe made ready by `xtc_sim_fd_ready_at`, the real
+  fence waiter parked on it, invariant I9), half the layer pipeline without fences, since
+  production runs both (no accel, llvmpipe, macOS take the second).
+- A restart closes a fence only when the old waiter reported it signalled (`fence_signalled`);
+  a timed-out or failed wait goes to a new waiter, because closing early could reset rows the
+  GPU is still writing, and waiting again costs only another wait.
+- The DST links an installed sim libxtc prefix (public headers only), so a test cannot reach
+  libxtc's internals.
+
 ### 2026-11-19 — Diagnostics through libxtc's logger; what stays on stdio
 
 - Diagnostics written on a loop, a device thread or the blocking pool go through one libxtc

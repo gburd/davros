@@ -289,7 +289,9 @@ waits for the fix rather than building its own (decision log 2026-11-11).
    rows per step, rejections, engine mailbox depth. (scope 2.7; S) Open: prefill time,
    preemptions (needs Stage 3.3c), and the check that `vllm bench serve` percentiles match
    the histograms within one bucket on a quiet host.
-5. (**done 2026-11-10**: `make check-dst`, `make check-dst-bugs`, ctest `dst_engine` with
+5. (**2026-11-19**: on libxtc 2.2.0's external completions, the real device workers and the GPU
+   fence path are under the simulation; `EngineDeviceOps` is gone.) (**done 2026-11-10**:
+   `make check-dst`, `make check-dst-bugs`, ctest `dst_engine` with
    `-DDAVROS_DST=ON`, in CI; the first sweep found a lost-admission bug in P3) Deterministic
    simulation of the engine (scope §4.4, 2.5): a simulation-safe fake device,
    fake request procs, buggify sites in `engine.c`, end-of-run invariants (one terminal message
@@ -698,8 +700,10 @@ critical-section depth in `/debug/procs`, device threads named in traces, a "ste
 and the supervision tree (02, 05, 08, 10, 12, 15, 17: names by the supervisor, wait-for-name,
 ROOM resends, the services as an `xtc_svr` subtree, demonitor, crash dumps on any thread) are
 done; server-path diagnostics go through one libxtc logger with `xtc_logf` (09: `--log-level`,
-`davros_log_dropped_total`; the engine's lines follow the simulation seam); next the simulation
-seam (06). The batch core stays davros's: `--enable-sched-policy` costs nothing above
+`davros_log_dropped_total`; the engine's lines next); and the simulation seam (06): the engine's
+DST runs the real device worker threads through `xtc_sim_external_*`, the GPU fence path in
+half the runs through `xtc_sim_fd_ready_at` (invariant I9), with ten planted bugs caught; it
+found two engine bugs (a group starved of the GPU, a fence lost across a restart). The batch core stays davros's: `--enable-sched-policy` costs nothing above
 noise ([report](reports/libxtc-sched-policy-2026-11-18.md), `make XTC_SCHED_POLICY=1`), but
 `xtc_batch`'s recharge and preempt work only on the group's loop while davros grows KV on the
 device thread (report 20). U2 and U6 are still open; report 19 asks for a restart backoff.
