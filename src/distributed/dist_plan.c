@@ -1,4 +1,5 @@
 #include "distributed/dist_plan.h"
+#include "core/log.h"
 #include "distributed/tensor_rpc.h"
 #include "api/conn_io.h"
 #include "transformer/embedding.h"
@@ -278,32 +279,32 @@ static TernaryError replay(DistPlan *dp, RemoteNode *node, RunState *s, int pos,
 static TernaryError recover(DistPlan *dp, RemoteNode *node, RunState *s, int pos) {
     const char *blocker = replay_blocker(dp, s, pos);
     if (blocker) {
-        fprintf(stderr, "[dist] cannot recover %s:%d: %s\n", node->host, node->port, blocker);
+        DLOG_ERROR("[dist] cannot recover {}:{}: {}", node->host, node->port, blocker);
         return TN_ERR_UNSUPPORTED;
     }
-    fprintf(stderr, "[dist] reconnecting to %s:%d (up to %d s)\n", node->host, node->port,
-            dp->retry_s);
+    DLOG_WARN("[dist] reconnecting to {}:{} (up to {} s)", node->host, node->port,
+              dp->retry_s);
     int64_t t0 = xtc_clock_mono();
     int64_t deadline = t0 + (int64_t)dp->retry_s * 1000 * 1000 * 1000;
     char why[256];
     for (;;) {
         TernaryError e = reconnect(dp, node, deadline, why, sizeof(why));
         if (e != TN_OK) {
-            fprintf(stderr, "[dist] %s:%d did not come back within %d s: %s\n",
-                    node->host, node->port, dp->retry_s, why);
+            DLOG_ERROR("[dist] {}:{} did not come back within {} s: {}",
+                       node->host, node->port, dp->retry_s, why);
             return e;
         }
         int64_t t1 = xtc_clock_mono();
         RemoteNode *at = node;
         e = replay(dp, node, s, pos, &at);
         if (e == TN_OK) {
-            fprintf(stderr, "[dist] reconnected to %s:%d after %.1f s; replayed %d positions "
-                    "in %.2f s\n", node->host, node->port, (double)(t1 - t0) / 1e9, pos + 1,
-                    (double)(xtc_clock_mono() - t1) / 1e9);
+            DLOG_INFO("[dist] reconnected to {}:{} after {:.1} s; replayed {} positions "
+                      "in {:.2} s", node->host, node->port, (double)(t1 - t0) / 1e9, pos + 1,
+                      (double)(xtc_clock_mono() - t1) / 1e9);
             return TN_OK;
         }
-        fprintf(stderr, "[dist] layers %d-%d on %s:%d failed during the replay: %s\n",
-                at->start, at->end, at->host, at->port, tn_error_str(e));
+        DLOG_ERROR("[dist] layers {}-{} on {}:{} failed during the replay: {}",
+                   at->start, at->end, at->host, at->port, tn_error_str(e));
         if (at != node || xtc_clock_mono() >= deadline) return e;
     }
 }
@@ -314,8 +315,8 @@ TernaryError dist_forward_remote(DistPlan *dp, RemoteNode *node, RunState *s, in
     if (pos >= 0 && pos < dp->cfg->seq_len) dp->tokens[pos] = token;
     TernaryError e = send_forward(dp, node, s->x, pos, s->sw.system_prompt_len);
     if (e == TN_OK) return TN_OK;
-    fprintf(stderr, "[dist] layers %d-%d on %s:%d failed at position %d: %s\n",
-            node->start, node->end, node->host, node->port, pos, tn_error_str(e));
+    DLOG_ERROR("[dist] layers {}-{} on {}:{} failed at position {}: {}",
+               node->start, node->end, node->host, node->port, pos, tn_error_str(e));
     /* An ERROR frame refusing the frame itself (send_forward maps it to
      * INVALID_ARGS): a reconnect would get the same answer. */
     int refused = e == TN_ERR_INVALID_ARGS;

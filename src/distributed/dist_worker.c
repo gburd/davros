@@ -2,6 +2,7 @@
  * distributed/dist_worker.c — see distributed/dist_worker.h.
  */
 #include "distributed/dist_worker.h"
+#include "core/log.h"
 #include "distributed/tensor_rpc.h"
 #include "api/conn_io.h"
 #include "core/run_state.h"
@@ -153,7 +154,7 @@ static int serve_frame(Conn *c) {
         return rpc_send_by(c->fd, RPC_ERROR, TN_ERR_DIMENSION_MISMATCH, NULL, 0, dl) == TN_OK ? 0 : -1;
     TernaryError e = forward(c, h.arg);   /* the device thread sent the reply frame */
     if (e == TN_ERR_THREAD_CREATE) {           /* never ran: no reply was written */
-        fprintf(stderr, "[dist-worker] forward at position %d failed: %s\n", h.arg, tn_error_str(e));
+        DLOG_ERROR("[dist-worker] forward at position {} failed: {}", h.arg, tn_error_str(e));
         (void)rpc_send_by(c->fd, RPC_ERROR, e, NULL, 0, dl);
     }
     return e == TN_OK ? 0 : -1;
@@ -185,7 +186,7 @@ static void conn_main(void *arg) {
  * 16 bytes into a fresh socket's empty send buffer, so it never waits. */
 static void refuse(int fd) {
     (void)rpc_send_by(fd, RPC_ERROR, TN_ERR_BUSY, NULL, 0, conn_deadline(1));
-    fprintf(stderr, "[dist-worker] refused a second coordinator (one at a time)\n");
+    DLOG_WARN("[dist-worker] refused a second coordinator (one at a time)");
     xtc_net_close(fd);
 }
 
