@@ -595,7 +595,7 @@ check-dst-bugs: $(XTC_SIM_LIB)
 	    else echo "planted bug $$b: caught -- $$(grep -m1 FAIL $(DST_BUILD)/bug$$b.log)"; fi; \
 	done
 
-TSAN_TESTS = audit_threadpool_stress test_threading test_moe_experts test_api_server test_q4k_x8_matmul test_q2_0_matmul test_forward test_forward_reentrant test_tensor_rpc test_update_check test_batch_core_preempt test_metrics test_rt_stats
+TSAN_TESTS = audit_threadpool_stress test_threading test_moe_experts test_api_server test_q4k_x8_matmul test_q2_0_matmul test_forward test_forward_reentrant test_tensor_rpc test_update_check test_batch_core_preempt test_metrics test_rt_stats test_log
 
 test-tsan:
 	$(call ensure_variant,tsan)
