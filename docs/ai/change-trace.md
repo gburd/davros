@@ -49,6 +49,9 @@
   rule and `save_altstack`/`restore_altstack`/`g_prev_altstack` go (the guard keeps ASan's
   alternate stack and chains an uncontained fault to the crash handler). `e2e_crash_dump.sh`
   adds `DAVROS_TEST_FAULT=segv`: a SIGSEGV on the device thread now writes the dump (8 checks).
+  The fault is a store to page 1, not to NULL: gcc's UBSan stopped the null store before it
+  faulted, so the segv case failed 4 of 8 in a gcc debug build with the guard forced on
+  (review F1); now 8/8 there and under clang.
 - PSI listener unprivileged (report 11): the "root only" comment and message go; the message
   names libxtc's error; `/metrics` gains `davros_memory_pressure_listener` (1 while it runs),
   checked by `e2e_server_io.sh` as a normal user. Report 17: `xtc_app_destroy` waits for the

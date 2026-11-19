@@ -1884,8 +1884,12 @@ static void test_abort_cb(const char *name, void *user) {
     if (atomic_exchange(&g_fault_armed, 0)) abort();
 }
 
-/* Read through a volatile, so the compiler sees no constant address to warn about. */
-static volatile int *volatile g_bad_ptr;
+/* Page 1, which no process maps (Linux mmap_min_addr, the reserved low
+ * 64 KiB on Windows, __PAGEZERO on macOS): the store is a real SIGSEGV,
+ * and not null, so UBSan's null check does not end the process first.
+ * Read through a volatile, so the compiler sees no constant address to
+ * warn about. */
+static volatile int *volatile g_bad_ptr = (volatile int *)(uintptr_t)4096;
 
 static void test_segv_cb(const char *name, void *user) {
     (void)name; (void)user;
