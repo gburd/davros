@@ -20,7 +20,10 @@
   device thread has run the job, so the device's work lands at one point of the schedule; the
   job's DONE arrives at its seeded due time. The fingerprint folds `xtc_sim_state_hash`, and a
   run fails if a worker is still busy at the end. `fake_core.c`: a device job holds its group
-  until its worker is idle again (I7 checks that), and stages take no virtual time.
+  until its worker is idle again (I7 checks that), and stages take no virtual time. Because
+  of that a cancel always reached an exclusive job after its pieces; `run_exclusive` now sets
+  the job's cancel at a seeded piece for three in four requests that cancel or leave, and the
+  summary counts the mid-run stops (60 in 300 seeds, as many as the simulated devices gave).
 - The GPU fence path under the DST: `EngineShared.loop` is set, so `fence_path()` is on, and in
   about half the runs (`fake_core_fence_on`, a seeded draw per run) the fake core leaves part
   1's stage in flight with a pipe as its fence, made readable a seeded 1-3 ms later by

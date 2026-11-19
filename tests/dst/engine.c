@@ -19,7 +19,13 @@
  *     job emits its pieces (run_exclusive);
  *   - the requests: N procs on other loops, each with a seeded script:
  *     wait for the answer; cancel itself by id after a delay; exit early
- *     (the engine must free its job); read its mailbox late;
+ *     (the engine must free its job); read its mailbox late. Since device
+ *     work takes no virtual time, a cancel or a requester's DOWN always
+ *     reaches an exclusive job after its pieces; so for three in four
+ *     requests that cancel or leave with an exclusive job, the cancel
+ *     lands at a seeded piece of the running job too (Req.cancel_at,
+ *     run_exclusive), as one arriving mid-run does in the server. The
+ *     summary counts the jobs stopped that way;
  *   - chaos: the engine is killed at seeded times (restart recovery).
  * The run is a pure function of the seed: same seed, same event log.
  *
@@ -157,6 +163,7 @@ typedef struct {
     Script    script;
     int       pieces;              /* device work: pieces to emit */
     int64_t   delay_ns;            /* cancel / exit / late-read delay */
+    int       cancel_at;           /* exclusive: the piece the cancel lands at, 0 none */
     /* observations */
     atomic_int terminals;          /* DONE + REJECTED received */
     atomic_int freed;              /* free_fn calls (engine-side free) */
@@ -183,17 +190,44 @@ static void req_free(EngineJob *job) {
     atomic_fetch_add(&r->freed, 1);
 }
 
+/* Exclusive jobs run, and stopped by a cancel after some of their pieces
+ * (device threads; read after the workers are joined). */
+static long long g_excl_runs, g_excl_mid_stops;
+
 /* Device work for one exclusive job (a device thread): its pieces,
- * stopping when the engine cancels it. */
+ * stopping when the engine cancels it. At piece cancel_at the request's
+ * cancel lands: job->cancel is set as cancel_job() sets it for a running
+ * job, so the engine's path from there is the server's. */
 static void run_exclusive(EngineJob *job, void *ud) {
     (void)ud;
     Req *r = (Req *)job;
     if (atomic_load(&r->answered)) atomic_store(&r->ran_after_answer, 1);
+    g_excl_runs++;
     job->stats.finish_reason = GEN_FINISH_LENGTH;
     for (int i = 0; i < r->pieces; i++) {
-        if (engine_job_piece(job, "t ")) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
+        if (r->cancel_at && i == r->cancel_at) atomic_store(&job->cancel, 1);
+        if (engine_job_piece(job, "t ")) {
+            g_excl_mid_stops += i > 0;
+            job->stats.finish_reason = GEN_FINISH_CANCELLED;
+            break;
+        }
         job->stats.completion_tokens++;
     }
+}
+
+/* The piece at which the exclusive job of a request that cancels or
+ * leaves is cancelled mid-run, for three in four of them: 1..pieces-1, or
+ * 0 for none (the cancel message or the DOWN then comes after the job). A
+ * hash of the seed rather than an APP draw, so the run's other draws, and
+ * the schedules of the seeds named in docs/ai/mistakes.md, stay where they
+ * were. */
+static int cancel_piece(uint64_t seed, int idx, int pieces) {
+    uint64_t h = seed + (uint64_t)(idx + 1) * 0x9E3779B97F4A7C15ULL;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    if (pieces < 2 || (h & 3) == 0) return 0;
+    return 1 + (int)((h >> 2) % (uint64_t)(pieces - 1));
 }
 
 static void request_main(void *arg) {
@@ -378,6 +412,8 @@ static RunResult run_one(uint64_t seed) {
         r->pieces = paged ? 16 + (int)draw(15) : 1 + (int)draw(30);
         r->job.gp.max_tokens = r->pieces;   /* batched: the fake core's tokens */
         r->delay_ns = (int64_t)(1 + draw(200)) * MS;
+        if ((r->script == SCRIPT_CANCEL || r->script == SCRIPT_EXIT) && r->job.kind == ENGINE_JOB_EXCLUSIVE)
+            r->cancel_at = cancel_piece(seed, i, r->pieces);
     }
     fake_core_fence_on = (int)draw(2);
     /* The fake batch core (tests/dst/fake_core.c): two parts, part p on
@@ -560,6 +596,7 @@ int main(int argc, char **argv) {
     printf("  device workers (cpu0, gpu0 threads): %lld jobs\n", g_device_jobs);
     printf("  GPU fence path: %d of %d runs fenced, %lld stages in flight, %lld fence waiters killed\n",
            g_fenced_runs, n, fake_core_fences, g_waiter_kills);
+    printf("  exclusive jobs: %lld run, %lld stopped by a cancel mid-run\n", g_excl_runs, g_excl_mid_stops);
     printf("  paged KV: %d runs with a pool for 3 of 8 requests, %lld preemptions\n", g_paged_runs, g_preemptions);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);
