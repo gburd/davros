@@ -1,8 +1,29 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-18. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-19. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-19 — Diagnostics through libxtc's logger (wip/x22-log, report 09)
+- `core/log.c`: one `xtc_log_t` (1024 records of 1024 bytes) set as libxtc's default, a
+  drainer thread (`davros_rt_thread_create`, 5 ms) writing it to stderr through davros's sink
+  (one `write(2)` per record, leading newlines moved before the `[s.ns] LEVEL` prefix),
+  `davros_log_stop()` from `davros_rt_shutdown()` and `atexit`, `davros_log_flush()` before the
+  `--step-timeout` `_exit(70)`. `DLOG_ERROR/WARN/INFO/DEBUG` wrap `xtc_logf` with
+  `__extension__` (`_Generic` under `-std=c99`). The header comment holds the rule for which
+  output goes through it; `--log-level` (args, `--help`, `davros config`, `/v1/config`
+  `features.log_level`), `/metrics` `davros_log_dropped_total`.
+- CLI mode (every run but `--server` and `--rpc-worker`): a record is written before `DLOG_*`
+  returns, as its bare text, so the CLI's stderr reads as it did (golden_regression and
+  regression_bench parse `[gen]`).
+- Converted: `src/api` (22 sites), `src/distributed` (8), `src/transformer` and `src/kv_cache`
+  (10), `src/multimodal` (21), `core/run_state.c` (2). Kept on stdio: `src/cli`, the model and
+  adapter loaders (`gguf_*`, `lora_load`, `tokenizer_gguf`, `calibration`), `safe_alloc` (before
+  `abort()`), `chat_template.cpp` (C++: no `xtc_logf`), and the CLI-only `speculative`,
+  `reasoning`, `rag`, `agent` code. `src/engine` waits for wip/x22-dst.
+- Measured (floki, 6 rounds each, benchlock): CPU c16 SmolLM2-1.7B 67.3 tok/s vs master 67.2
+  and an A/A copy of master 67.2; GPU c16 Qwen2.5-1.5B 787 vs 774; 1000 requests that each log
+  a WARN: 0 loop stalls, 0 dropped, wall time as master.
 
 ### 2026-11-18 — libxtc 2.2.0: the supervision tree (wip/x22-sup)
 - Names by the supervisor (report 12, 08.1): the engine and listener specs carry `reg_name`;

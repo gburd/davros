@@ -3,7 +3,19 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-18.
+> Last updated: 2026-11-19.
+
+### 2026-11-19 — libxtc's own warnings went nowhere
+- libxtc writes its diagnostics (the tuning advisor's findings, a slab redzone violation, an
+  executor step error, a loop's over-budget line when no stall callback is set) to its default
+  logger, and drops them while there is none. davros never set one, so every such line since
+  the libxtc migration was lost, and the design plan kept server logs on `fprintf(stderr)`,
+  which blocks every fiber of a loop while stderr is slow.
+- Fix (wip/x22-log): `core/log.c` creates the logger, sets it as libxtc's default and drains
+  it on a thread of its own; server diagnostics go through it (`DLOG_*`), and what is left at
+  exit or at the `--step-timeout` `_exit` is written first. `test_log`.
+- Prevention: when a library offers a hook it reports through, check whether it drops
+  silently while the hook is unset.
 
 ### 2026-11-18 — The services subtree crashed and gave up in silence
 - Moving the update and config servers from davros's keeper to a libxtc subtree (wip/x22-sup)
