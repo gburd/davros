@@ -48,6 +48,7 @@
 #include "cli/progress.h"
 #include "cli/banner.h"
 #include "cli/color.h"
+#include "cli/cli_app.h"
 #include "transformer/generate.h"
 #include "transformer/forward.h"
 #include "speculative/draft_model.h"
@@ -88,14 +89,6 @@
  * start, so REPL/one-shot Ctrl+C behavior (immediate kill, default
  * disposition) is unchanged. */
 static volatile sig_atomic_t g_shutdown_requested = 0;
-
-/* stdout sink for one-shot CLI generation paths that take a TokenCallback. */
-static int stdout_piece_callback(const char *piece, void *userdata) {
-    (void)userdata;
-    fputs(piece, stdout);
-    fflush(stdout);
-    return 0;
-}
 
 #if defined(_WIN32)
 /* Windows has no SIGTERM and no pause(): Ctrl-C, Ctrl-Break and closing
@@ -202,6 +195,81 @@ static int run_perplexity(const CliArgs *args, const Config *p, const Transforme
     free(text);
     free(toks);
     return rc;
+}
+
+/* --prompt: one generation through the engine (cli/cli_app.h). The job
+ * runs on the device thread; its text comes back to the mode's proc, which
+ * writes it to stdout. */
+typedef struct {
+    CliArgs                  *args;
+    const Config             *p;
+    const TransformerWeights *w;
+    RunState                 *s;
+    const MoEConfig          *mc;
+    Tokenizer                *t;
+    ThreadPool               *tp;
+    DraftModel               *draft;   /* --draft-model, or NULL */
+    PrmModel                 *prm;     /* --prm, or NULL */
+    int                       dist_active;
+} OneShot;
+
+static int job_aborted(void *job) { return engine_job_cancelled((EngineJob *)job); }
+
+/* Device thread: the generation --prompt asked for, as main ran it before. */
+static void one_shot_job(EngineJob *job, void *arg) {
+    OneShot *o = (OneShot *)arg;
+    CliArgs *a = o->args;
+    if (o->draft) {
+        speculative_generate_with_callback(o->p, o->w, o->s, o->mc, o->t, o->tp, a->prompt,
+                                            a->max_tokens, a->temperature, a->top_p, a->json_mode,
+                                            o->draft, a->spec_length, cli_job_emit, job);
+        (void)cli_job_emit("\n", job);
+    } else if (a->mcts.simulations > 0) {
+        MctsResult mr;
+        TernaryError me = generate_mcts(o->p, o->w, o->s, o->mc, o->t, o->tp, a->prompt, a->prompt,
+                                        &job->gp, &a->mcts, o->prm, cli_job_emit, job, job_aborted, &mr);
+        (void)cli_job_emit("\n", job);
+        fprintf(stderr, "[mcts] %d simulations, %d nodes, %d-step path (value %.3f, %s), %d search tokens%s\n",
+                mr.simulations, mr.nodes, mr.steps, (double)mr.path_value,
+                mr.used_prm ? "PRM" : "self-scored", mr.tokens_total, me == TN_OK ? "" : " (failed)");
+        job->stats.finish_reason = GEN_FINISH_STOP;
+    } else if (a->best_of > 1) {
+        BestOfResult br;
+        generate_best_of(o->p, o->w, o->s, o->mc, o->t, o->tp, a->prompt, &job->gp, a->best_of,
+                         BEST_OF_SCORE_MEAN_LOGPROB, cli_job_emit, job, job_aborted, &br);
+        (void)cli_job_emit("\n", job);
+        fprintf(stderr, "[best-of] %d candidates, chose #%d (mean log-prob %.3f)\n",
+                br.n, br.chosen, br.chosen >= 0 ? br.scores[br.chosen] : 0.0);
+        job->stats.finish_reason = GEN_FINISH_STOP;
+    } else {
+        generate_ex(o->p, o->w, o->s, o->mc, o->t, o->tp, a->prompt, &job->gp, cli_job_emit, job);
+        (void)cli_job_emit("\n", job);
+    }
+}
+
+static void stdout_piece(const char *piece, void *ud) {
+    (void)ud;
+    fputs(piece, stdout);
+    fflush(stdout);
+}
+
+/* The mode's proc: one job, then the exit code. */
+static int one_shot_mode(CliApp *app, void *arg) {
+    OneShot *o = (OneShot *)arg;
+    GenerationParams gp;
+    GenerationStats st;
+    memset(&st, 0, sizeof(st));
+    args_fill_gen_params(o->args, &gp);
+    if (cli_job_run(app, one_shot_job, o, &gp, stdout_piece, NULL, &st) != 0) {
+        fprintf(stderr, "Error: the engine did not run the generation\n");
+        return 1;
+    }
+    if (st.finish_reason == GEN_FINISH_ERROR) {
+        fprintf(stderr, "Error: generation failed after %d token(s)%s\n",
+                st.completion_tokens, o->dist_active ? " (a --remote-layers worker failed)" : "");
+        return 1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -1082,42 +1150,10 @@ int main(int argc, char **argv) {
         davros_rt_shutdown();
     } else if (args.prompt) {
         printf("\n");
-        if (draft_active) {
-            speculative_generate(&p, &w, s, &mc, &t, tp, args.prompt, args.max_tokens,
-                                  args.temperature, args.top_p, args.json_mode,
-                                  &draft_model, args.spec_length);
-        } else {
-            GenerationParams gp;
-            args_fill_gen_params(&args, &gp);
-            if (args.mcts.simulations > 0) {
-                MctsResult mr;
-                TernaryError me = generate_mcts(&p, &w, s, &mc, &t, tp, args.prompt, args.prompt, &gp,
-                                                &args.mcts, prm.loaded ? &prm : NULL,
-                                                stdout_piece_callback, NULL, NULL, &mr);
-                printf("\n");
-                fprintf(stderr, "[mcts] %d simulations, %d nodes, %d-step path (value %.3f, %s), %d search tokens%s\n",
-                        mr.simulations, mr.nodes, mr.steps, (double)mr.path_value,
-                        mr.used_prm ? "PRM" : "self-scored", mr.tokens_total,
-                        me == TN_OK ? "" : " (failed)");
-            } else if (args.best_of > 1) {
-                BestOfResult br;
-                generate_best_of(&p, &w, s, &mc, &t, tp, args.prompt, &gp, args.best_of,
-                                 BEST_OF_SCORE_MEAN_LOGPROB, stdout_piece_callback, NULL, NULL, &br);
-                printf("\n");
-                fprintf(stderr, "[best-of] %d candidates, chose #%d (mean log-prob %.3f)\n",
-                        br.n, br.chosen, br.chosen >= 0 ? br.scores[br.chosen] : 0.0);
-            } else {
-                GenerationStats st;
-                memset(&st, 0, sizeof(st));
-                gp.stats = &st;
-                generate_params(&p, &w, s, &mc, &t, tp, args.prompt, &gp);
-                if (st.finish_reason == GEN_FINISH_ERROR) {
-                    fprintf(stderr, "Error: generation failed after %d token(s)%s\n",
-                            st.completion_tokens, dist_active ? " (a --remote-layers worker failed)" : "");
-                    exit_code = 1;
-                }
-            }
-        }
+        OneShot os = { &args, &p, &w, s, &mc, &t, tp, draft_active ? &draft_model : NULL,
+                       prm.loaded ? &prm : NULL, dist_active };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s };
+        exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, one_shot_mode, &os) : 1;
         printf("\n");
     } else {
         run_repl(&p, &w, &mc, NULL, NULL, NULL, s, &t, tp, &args, rag_ok ? &rag : NULL,

@@ -17,6 +17,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- Ctrl-C during a CLI `--prompt` generation stops the generation and keeps the text printed so far (exit 0); a second Ctrl-C ends the process as before. The CLI now runs its generation on the same supervised engine and device thread as `--server`.
 - The server's stderr lines start with the seconds since boot and a level (`[12.345678901] WARN  [engine] ...`); a script that matched a line by its first character (`^\[engine\]`) must allow the prefix. CLI runs print as before.
 - `/metrics` passes `promtool check metrics` (Prometheus 3.16), lint included: every family has a `# HELP` line, and `davros_uptime_seconds` is typed `gauge` (was `counter`, which Prometheus expects to end in `_total`); its name and value are unchanged.
 - The server now returns a thinking model's leading `<think>...</think>` block (Qwen3, DeepSeek-R1 distills, Nemotron) in `choices[].message.reasoning_content` (streamed as `delta.reasoning_content`) instead of at the start of `content`, as llama.cpp does by default (`--reasoning-format deepseek` is the new default). Pass `--reasoning-format none` (or the request's `"reasoning_format": "none"`) for the old content.
