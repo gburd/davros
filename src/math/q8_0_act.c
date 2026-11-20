@@ -617,11 +617,51 @@ static void q8_0_tile(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBloc
 }
 #endif
 
+#if TN_HAS_NEON && !TN_HAS_AVX2
+/* NEON twin of the AVX2 q8_0_tile (2026-11-20): Q8T_R rows x Q8T_T tokens
+ * per block, each weight and activation block loaded once.  The 16 exact
+ * int32 block sums come from pairwise adds of the sdot lanes, and each
+ * pair's float update is fma(dw * da, isum, acc) per block, in
+ * tn_dot_q8_0_q8_0's order, so every result keeps that function's bits. */
+static void q8_0_tile(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBlock *act0,
+                      int nb, int vnni, float *out, size_t out_stride) {
+    float32x4_t acc[Q8T_R];   /* acc[r] lane t: row r, token t */
+    for (int r = 0; r < Q8T_R; r++) acc[r] = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; b++) {
+        int8x16_t qa0[Q8T_T], qa1[Q8T_T];
+        float da[Q8T_T];
+        for (int t = 0; t < Q8T_T; t++) {
+            const TnQ8_0ActBlock *ab = act0 + (size_t)t * (size_t)nb + b;
+            da[t] = ab->d;
+            qa0[t] = vld1q_s8(ab->qs);
+            qa1[t] = vld1q_s8(ab->qs + 16);
+        }
+        const float32x4_t dav = vld1q_f32(da);
+        for (int r = 0; r < Q8T_R; r++) {
+            const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * Q8_0_BYTES;
+            const int8x16_t w0 = vld1q_s8((const int8_t *)(blk + 2));
+            const int8x16_t w1 = vld1q_s8((const int8_t *)(blk + 18));
+            int32x4_t p[Q8T_T];
+            for (int t = 0; t < Q8T_T; t++)
+                p[t] = tn_neon_dot_s8(tn_neon_dot_s8(vdupq_n_s32(0), w0, qa0[t]), w1, qa1[t]);
+            const int32x4_t isum = vpaddq_s32(vpaddq_s32(p[0], p[1]), vpaddq_s32(p[2], p[3]));
+            const float32x4_t scale = vmulq_f32(vdupq_n_f32(q8a_f16(blk)), dav);
+            acc[r] = vfmaq_f32(acc[r], scale, vcvtq_f32_s32(isum));
+        }
+    }
+    (void)vnni;
+    float o[Q8T_R * Q8T_T];
+    for (int r = 0; r < Q8T_R; r++) vst1q_f32(o + Q8T_T * r, acc[r]);
+    for (int r = 0; r < Q8T_R; r++)
+        for (int t = 0; t < Q8T_T; t++) out[(size_t)t * out_stride + r] = o[r * Q8T_T + t];
+}
+#endif
+
 /* Work units are tiles of Q8T_R rows (Q8_0) or single rows (Q5_0/Q5_1). */
 static void q8a_tokens_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const Q8ATokensArgs *a = (const Q8ATokensArgs *)arg;
-#if TN_HAS_AVX2
+#if TN_HAS_AVX2 || TN_HAS_NEON
     if (a->type == GGUF_TYPE_Q8_0) {
         int r_end = end * Q8T_R < a->d ? end * Q8T_R : a->d;
         for (int r0 = start * Q8T_R; r0 < r_end; r0 += Q8T_R) {
