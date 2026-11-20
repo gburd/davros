@@ -283,7 +283,7 @@ int main(void) {
     const uint32_t mv[2] = { 256, rpw };
     VkPipe *pv = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, sizeof(PMatmul), mv, 2);
     VkPipe *pm = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, sizeof(PMatmul), NULL, 0);
-    const uint32_t big[6] = { 256, 4, 2, 2, 4, 32 }, small[6] = { 128, 1, 4, 1, 1, 32 };   /* as in vk_model.c */
+    const uint32_t big[6] = { 256, 4, 2, 2, 4, 64 }, small[6] = { 128, 1, 4, 1, 1, 32 };   /* as in vk_model.c */
     VkPipe *pc = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), big, 6) : NULL;
     VkPipe *ps = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), small, 6) : NULL;
     TEST_ASSERT(pv && pm && ((pc && ps) || !vk_has_coopmat(vk)), "pipelines");

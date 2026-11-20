@@ -44,7 +44,7 @@ void main() {
         for (uint i = lid; i < BM * (BK / 8u); i += LOCAL) {          // x: 8 elements per item
             uint xr = i / (BK / 8u), xk = (i % (BK / 8u)) * 8u;
             vec4 x0 = vec4(0.0), x1 = vec4(0.0);
-            if (r0 + xr < p.rows) {
+            if (r0 + xr < p.rows && k0 + xk < p.n) {   // n % 32 == 0: a partial last slice of BK 64
                 V4Buf X = V4Buf(p.x + (uint64_t(r0 + xr) * p.n + k0 + xk) * 4u);
                 x0 = X.v[0]; x1 = X.v[1];
             }
@@ -58,12 +58,12 @@ void main() {
             vec4 w[4];
             [[unroll]] for (uint e = 0; e < 4; e++) w[e] = vec4(0.0);
             uint j = j0 + wr;
-            if (j < p.d) {
+            if (j < p.d && k0 + wk < p.n) {
                 if (p.wtype >= 3) {
                     kq_load16(p.w, p.wtype, p.n, p.d, j, k0 + wk, w);
                 } else if (p.wtype == 2) {
                     uvec4 q = U4Buf(p.w + uint64_t(j) * p.n + k0 + wk).v[0];
-                    float s = float(F16Buf(p.w + uint64_t(p.d) * p.n + (uint64_t(j) * (p.n / 32u) + k0 / 32u) * 2u).v[0]);
+                    float s = float(F16Buf(p.w + uint64_t(p.d) * p.n + (uint64_t(j) * (p.n / 32u) + (k0 + wk) / 32u) * 2u).v[0]);
                     w[0] = s * i8x4(q.x); w[1] = s * i8x4(q.y); w[2] = s * i8x4(q.z); w[3] = s * i8x4(q.w);
                 } else if (p.wtype == 1) {
                     U4Buf W = U4Buf(p.w + (uint64_t(j) * p.n + k0 + wk) * 2u);
