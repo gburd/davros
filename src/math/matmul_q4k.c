@@ -40,6 +40,7 @@
 #if TN_HAS_AVX2 || TN_HAS_AVX512
 #  include <immintrin.h>
 #endif
+#include "math/neon_dot.h"
 /* TN_PREFETCH_T1 is defined in core/platform.h (included above via matmul_q4k.h).
  * Uses __builtin_prefetch for portability across x86 and ARM (macOS M-series). */
 
@@ -346,6 +347,45 @@ static float dot_q4k_row_q8k(const uint8_t *row_q4k,
     float main_dot = _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
     acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
     return main_dot + _mm_cvtss_f32(_mm_add_ss(acc_m, _mm_movehdup_ps(acc_m)));
+
+#elif TN_HAS_NEON
+    /* NEON (2026-11-20): the scalar path's integer sums, 16 products per
+     * step (tn_neon_dot_s8), then its float formula in its order, so the
+     * result equals the scalar path's bit for bit. */
+    const uint8x16_t m4 = vdupq_n_u8(0x0F);
+    for (int b = 0; b < n_blocks; b++) {
+        const uint8_t *blk = row_q4k + (size_t)b * Q4K_BYTES;
+        const TnQ8KActBlock *act = acts + b;
+        const float d_a = act->d;
+        if (d_a == 0.0f) continue;
+        uint16_t d_bits, dmin_bits;
+        memcpy(&d_bits, blk, 2);
+        memcpy(&dmin_bits, blk + 2, 2);
+        const float d_w    = q4k_f16_to_f32(d_bits);
+        const float dmin_w = q4k_f16_to_f32(dmin_bits);
+        uint8_t raw_sc[8], raw_mn[8];
+        q4k_decode_scales_raw(blk + 4, raw_sc, raw_mn);
+
+        const uint8_t *qs = blk + 16;
+        int32_t int_dot = 0, int_min = 0;
+        for (int g = 0; g < 4; g++) {
+            const uint8x16_t q0 = vld1q_u8(qs + g * 32), q1 = vld1q_u8(qs + g * 32 + 16);
+            const int8_t *al = act->qs + g * 64;
+            int32x4_t lo = tn_neon_dot_s8(vdupq_n_s32(0), vreinterpretq_s8_u8(vandq_u8(q0, m4)),
+                                          vld1q_s8(al));
+            lo = tn_neon_dot_s8(lo, vreinterpretq_s8_u8(vandq_u8(q1, m4)), vld1q_s8(al + 16));
+            int32x4_t hi = tn_neon_dot_s8(vdupq_n_s32(0), vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)),
+                                          vld1q_s8(al + 32));
+            hi = tn_neon_dot_s8(hi, vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)), vld1q_s8(al + 48));
+            int_dot += (int32_t)raw_sc[2 * g] * vaddvq_s32(lo);
+            int_dot += (int32_t)raw_sc[2 * g + 1] * vaddvq_s32(hi);
+        }
+        const int16x8_t bs = vpaddq_s16(vld1q_s16(act->bsums), vld1q_s16(act->bsums + 8));
+        const int16x8_t mn = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(raw_mn)));
+        int_min = vaddvq_s32(vmull_s16(vget_low_s16(bs), vget_low_s16(mn))) +
+                  vaddvq_s32(vmull_high_s16(bs, mn));
+        dot += d_a * (d_w * (float)int_dot - dmin_w * (float)int_min);
+    }
 
 #else
     /* Scalar fallback (no SIMD) */

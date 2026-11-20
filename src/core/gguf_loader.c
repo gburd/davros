@@ -2684,8 +2684,11 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         /* Zero-copy: F32 data lives in mmap for model lifetime */          \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_F32;                                    \
-    } else if (_t->type == GGUF_TYPE_Q4_K && _n_elems % 256 == 0 &&        \
-               (size_t)(n_inner) % 256 == 0 && (size_t)(d_rows) % 8 == 0) { \
+    } else if (TN_HAS_AVX2 && _t->type == GGUF_TYPE_Q4_K &&               \
+               _n_elems % 256 == 0 && (size_t)(n_inner) % 256 == 0 &&      \
+               (size_t)(d_rows) % 8 == 0) {                                 \
+        /* Only the AVX2 build has a SIMD kernel for the x8 layout; the     \
+         * others run the row kernel on the raw bytes (below). */           \
         /* Repack into the x8-interleaved layout once, at load time (not    \
          * per-token) — real multi-row SIMD-lane GEMV, matching llama.cpp's \
          * actual technique rather than an approximation of it. */          \
