@@ -25,6 +25,7 @@
 #include "engine/engine.h"
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer.h"
+#include "update/update_svr.h"
 
 typedef struct CliApp CliApp;
 
@@ -48,6 +49,14 @@ typedef struct {
     Tokenizer                *tok;
     ThreadPool               *tp;
     RunState                 *s;
+    /* The update check (Phase 38), or NULL: an update_svr_init'ed server run
+     * as the app's "update" child beside the engine. When the mode returns,
+     * its latest answer goes to *update_info (status UNKNOWN when it has
+     * none). A check still waiting on the network is not waited for: the
+     * process leaves the app undestroyed and the check's thread ends with
+     * it (its answer would have landed in the cache for the next run). */
+    UpdateSvr                *update;
+    UpdateInfo               *update_info;
 } CliAppModel;
 
 /* Call davros_rt_init() first. Starts the app, runs mode(app, arg) on its request

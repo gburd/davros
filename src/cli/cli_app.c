@@ -23,6 +23,8 @@
 #define CLI_FORCE_NS (1LL * 1000 * 1000 * 1000)
 /* How long a job waits for a restarted engine before giving up. */
 #define CLI_RESTART_WAIT_NS (10LL * 1000 * 1000 * 1000)
+/* The update server answers from memory. */
+#define CLI_UPDATE_CALL_NS (2LL * 1000 * 1000 * 1000)
 
 struct CliApp {
     EngineShared  sh;            /* the engine's tables; outlive its restarts */
@@ -31,6 +33,9 @@ struct CliApp {
     void         *mode_arg;
     int           exit_code;
     unsigned long jobs;          /* public ids: "cli-<n>" */
+    UpdateSvr    *update;        /* CliAppModel.update */
+    UpdateInfo   *update_info;
+    int           update_checking;  /* a check was in flight when the mode returned */
 };
 
 /* One exclusive job: the engine's view first, so EngineJob* == CliJob*. */
@@ -192,6 +197,9 @@ int cli_job_run(CliApp *app, CliJobFn fn, void *fn_arg, const GenerationParams *
     return rc;
 }
 
+/* An app left running for an update check in flight (cli_app_run). */
+CliApp *g_left_running;
+
 /* ── The app ────────────────────────────────────────────────────────────── */
 
 /* The mode's proc: runs the mode, then drains the app, which ends
@@ -200,6 +208,12 @@ static void mode_main(void *arg) {
     CliApp *app = (CliApp *)arg;
     app->exit_code = app->mode(app, app->mode_arg);
     fflush(stdout);
+    if (app->update) {
+        memset(app->update_info, 0, sizeof(*app->update_info));
+        if (update_svr_get(app->update, 0, CLI_UPDATE_CALL_NS, app->update_info, NULL,
+                           &app->update_checking) != 0)
+            memset(app->update_info, 0, sizeof(*app->update_info));
+    }
     xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
     (void)xtc_app_shutdown(app->app, CLI_DRAIN_NS, CLI_FORCE_NS, &rep);
 }
@@ -217,13 +231,22 @@ static int app_start(CliApp *app) {
     app->sh.loop = loop;
     app->sh.reg = xtc_app_registry(app->app);
     device_worker_set_loop(app->sh.device[0], loop);
-    xtc_child_spec_t kid = XTC_CHILD_SPEC_INIT;
-    kid.name = kid.reg_name = "engine";
-    kid.fn = engine_main;
-    kid.arg = &app->sh;
-    kid.policy = XTC_RESTART_TRANSIENT;
+    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    int n = 1;
+    kids[0].name = kids[0].reg_name = "engine";
+    kids[0].fn = engine_main;
+    kids[0].arg = &app->sh;
+    kids[0].policy = XTC_RESTART_TRANSIENT;
+    if (app->update) {
+        update_svr_prepare(app->update, loop, NULL, app->sh.reg);
+        kids[1].name = kids[1].reg_name = "update";
+        kids[1].fn = xtc_svr_child_main;
+        kids[1].arg = &app->update->child;
+        kids[1].policy = XTC_RESTART_TRANSIENT;
+        n = 2;
+    }
     xtc_pid_t pid;
-    if (xtc_app_start(app->app, &kid, 1) != XTC_OK ||
+    if (xtc_app_start(app->app, kids, n) != XTC_OK ||
         xtc_proc_spawn(loop, mode_main, app, NULL, &pid) != XTC_OK)
         return -1;
     return 0;
@@ -245,6 +268,8 @@ int cli_app_run(const CliAppModel *m, CliModeFn mode, void *arg) {
     app->mode = mode;
     app->mode_arg = arg;
     app->exit_code = 1;
+    app->update = m->update_info ? m->update : NULL;
+    app->update_info = m->update_info;
     sh->device[0] = device_worker_start("cpu0");
     int ok = sh->device[0] && sigint_install() == 0 && app_start(app) == 0;
     if (ok) (void)xtc_app_run(app->app);
@@ -252,10 +277,17 @@ int cli_app_run(const CliAppModel *m, CliModeFn mode, void *arg) {
     sigint_restore();
     /* No completion fiber may reach a loop about to be freed. */
     device_worker_set_loop(sh->device[0], NULL);
-    if (app->app) xtc_app_destroy(app->app);
     device_worker_stop_join(sh->device[0]);
-    engine_shared_fini(sh);
     int rc = ok ? app->exit_code : 1;
+    /* shortcut: an update check in flight keeps the app (destroy would wait
+     * up to the fetch's --max-time for its blocking-pool call); the process
+     * is about to exit. Upgrade if a caller runs a second app afterwards. */
+    if (app->update_checking) {
+        g_left_running = app;   /* reachable: not a leak */
+        return rc;
+    }
+    if (app->app) xtc_app_destroy(app->app);
+    engine_shared_fini(sh);
     free(app);
     return rc;
 }

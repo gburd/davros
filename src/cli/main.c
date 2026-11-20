@@ -40,7 +40,6 @@
 #include "distributed/dist_worker.h"
 #include "update/update_check.h"
 #include "update/update_svr.h"
-#include "update/update_cli.h"
 #include "math/rope.h"
 #include "eval/perplexity.h"
 #include "cli/model_load.h"
@@ -1042,15 +1041,19 @@ int main(int argc, char **argv) {
         dist_active = 1;
     }
 
-    /* Phase 38: background update check — CLI only when a person is watching
-     * stderr. The same "update" xtc_svr as the server's (api_server_start),
-     * on a small libxtc app of its own (update_cli.h). Never blocks. */
+    /* Phase 38: background update check for --prompt and the REPL, only
+     * when a person is watching stderr: the same "update" xtc_svr as the
+     * server's, a child of the CLI's app (cli_app.h). Never blocks. */
+    static UpdateSvr cli_update;
+    UpdateInfo update_info;
+    memset(&update_info, 0, sizeof(update_info));
     int update_notice = 0;
     if (!args.watermark_detect && !args.perplexity_file && !args.server_mode &&
-        isatty(fileno(stderr)) && davros_rt_init() == 0) {
+        isatty(fileno(stderr))) {
         UpdateOptions uo;
         args_fill_update_options(&args, &uo);
-        update_notice = update_cli_start(&uo, DAVROS_VERSION_STR) == 0;
+        update_notice = !update_checks_disabled(&uo);
+        if (update_notice) update_svr_init(&cli_update, &uo, DAVROS_VERSION_STR);
     }
 
     /* Execution Mode */
@@ -1172,28 +1175,24 @@ int main(int argc, char **argv) {
         printf("\n");
         OneShot os = { &args, &p, &w, s, &mc, &t, tp, draft_active ? &draft_model : NULL,
                        prm.loaded ? &prm : NULL, dist_active };
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL };
         exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, one_shot_mode, &os) : 1;
         printf("\n");
     } else {
         ReplRun rr = { &args, &p, &w, s, &mc, &t, tp, rag_ok ? &rag : NULL,
                        draft_active ? &draft_model : NULL };
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL };
         exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, repl_mode, &rr) : 1;
     }
 
     if (dist_active) dist_plan_close(&dist_plan);
 
-    /* Phase 38: one line after the output, from the cached/background result
-     * (an in-flight check is not waited for — it lands in the cache for next
-     * time, and its thread ends with the process). */
+    /* Phase 38: one line after the output, from the update server's last
+     * answer (the cache, or a check that finished during the run). */
     if (update_notice) {
-        UpdateInfo ui;
         char notice[512];
-        int stopped = update_cli_finish(&ui);
-        update_format_notice(&ui, notice, sizeof(notice));
+        update_format_notice(&update_info, notice, sizeof(notice));
         if (notice[0]) fprintf(stderr, "\n%s", notice);
-        if (stopped) davros_rt_shutdown();
     }
 
 cleanup_after_run:
