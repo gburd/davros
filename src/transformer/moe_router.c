@@ -47,6 +47,7 @@ static void top_k_select(const float *scores, int n, int k,
      * router runs on every device thread). n <= MOE_MAX_EXPERTS: checked by
      * moe_config_read and moe_config_from_gguf. */
     unsigned char visited[MOE_MAX_EXPERTS];
+    if (n <= 0 || n > MOE_MAX_EXPERTS) n = 0;   /* also tells gcc the memset's bound */
     memset(visited, 0, (size_t)n);
 
     for (int pick = 0; pick < k; pick++) {
@@ -104,6 +105,8 @@ void moe_router_forward_opts(float       *expert_scores,
 void moe_router_select(float *expert_scores, int *selected_experts, float *selected_scores,
                        int num_experts, int top_k, const MoERouterOpts *opts) {
     const int gating = (opts && opts->gating_func) ? opts->gating_func : MOE_GATING_SOFTMAX;
+    if (opts && opts->logit_bias)
+        for (int e = 0; e < num_experts; e++) expert_scores[e] += opts->logit_bias[e];
     /* Step 2: Softmax — convert raw logits to probabilities.
      * DeepSeek-V2-Lite (n_layer=27) defaults to softmax gating.
      * Ref: llama-model.cpp LLM_ARCH_DEEPSEEK2 → SOFTMAX when GGUF has no gating key.
@@ -111,6 +114,8 @@ void moe_router_select(float *expert_scores, int *selected_experts, float *selec
     if (gating == MOE_GATING_SIGMOID) {
         for (int e = 0; e < num_experts; e++)
             expert_scores[e] = 1.0f / (1.0f + expf(-expert_scores[e]));
+    } else if (gating == MOE_GATING_SOFTMAX_WEIGHT) {
+        /* raw logits: the softmax is over the selected ones, below */
     } else {
         softmax_inplace(expert_scores, num_experts);
     }
@@ -131,6 +136,8 @@ void moe_router_select(float *expert_scores, int *selected_experts, float *selec
         int e = selected_experts[i];
         selected_scores[i] = (e >= 0) ? expert_scores[e] : 0.0f;
     }
+
+    if (gating == MOE_GATING_SOFTMAX_WEIGHT) softmax_inplace(selected_scores, top_k);
 
     /* Step 5: optional renormalization (Qwen3-MoE norm_topk_prob) — the
      * sum is clamped like llama.cpp (smallest normal fp16) — then scale. */

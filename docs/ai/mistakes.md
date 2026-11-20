@@ -3,6 +3,29 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
+> Last updated: 2026-11-20.
+
+### 2026-11-20 — YaRN models without a log multiplier got DeepSeek's RoPE amplitude
+
+- `config_from_gguf` set `rope_yarn_attn_factor = 1 / (1 + 0.1 ln f)` for every YaRN file,
+  which cancels rope.c's YaRN amplitude term: right for DeepSeek-V2, whose
+  `yarn_log_multiplier` makes llama.cpp's ratio 1, wrong for a YaRN file without one
+  (GPT-OSS, f = 32), where llama.cpp keeps the 1 + 0.1 ln f = 1.35 amplitude. No such file
+  ran before (wip/w1-models).
+- Fix: the amplitude follows llama.cpp's llama-context.cpp formula, the log multiplier
+  included; DeepSeek-V2's value is unchanged (0.7305 both ways).
+- Prevention: a number copied from one architecture's reference graph is tied to that
+  architecture's metadata; port the general formula, not the special case.
+
+### 2026-11-20 — GPT-OSS ran with llama-layout RoPE pairs
+
+- `rope_layout_for_arch` (math/rope.c) does not list `gpt-oss`, so its Q/K rotated as NORM
+  pairs; llama.cpp gives OPENAI_MOE NEOX. The model still answered "Paris", but greedy ids
+  parted from llama.cpp's at the first or second token on every other prompt.
+- Fix: the gpt-oss config sets NEOX (wip/w1-models; math/ is another worker's, the table
+  entry is for them to add).
+- Prevention: a new architecture's rope type is part of its bring-up checklist, next to
+  the tensor names; check the greedy ids, not one answer.
 > Last updated: 2026-11-21.
 
 ### 2026-11-21 — The Vulkan fence waiter reported a failed wait as a finished step

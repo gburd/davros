@@ -342,6 +342,7 @@ set(TRANSFORMER_SOURCES
     src/transformer/mamba2.c
     src/transformer/latent_moe.c
     src/transformer/nemotron_h.c
+    src/transformer/mxfp4_dot.c
 )
 
 set(SAMPLING_SOURCES

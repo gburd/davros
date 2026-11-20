@@ -30,6 +30,7 @@
 #include "math/matmul_q6k.h"
 #include "math/matmul_q5_0.h"
 #include "math/q8_0_act.h"
+#include "transformer/mxfp4_dot.h"
 #include "math/simd_dispatch.h"
 #include "core/gguf_reader.h"
 #include "threading/thread_pool.h"
@@ -249,11 +250,11 @@ static void test_fused_matches_legacy(void) {
     for (int k = 0; k < TOPK; k++) {
         TnMoEExpertJob j = { g + (size_t)sel[k] * q4row * EH, u + (size_t)sel[k] * q4row * EH,
                              dn + (size_t)sel[k] * q5row * DIM,
-                             GGUF_TYPE_Q4_K, GGUF_TYPE_Q4_K, GGUF_TYPE_Q5_0, EH, sc[k] };
+                             GGUF_TYPE_Q4_K, GGUF_TYPE_Q4_K, GGUF_TYPE_Q5_0, EH, sc[k], NULL, NULL, NULL };
         TEST_ASSERT(moe_experts_job_ok(&j, DIM), "routed job supported");
         jobs[k] = j;
     }
-    TnMoEExpertJob sj = { sg, su, sd, GGUF_TYPE_Q4_K, GGUF_TYPE_Q4_K, GGUF_TYPE_Q4_K, SH, 1.0f };
+    TnMoEExpertJob sj = { sg, su, sd, GGUF_TYPE_Q4_K, GGUF_TYPE_Q4_K, GGUF_TYPE_Q4_K, SH, 1.0f, NULL, NULL, NULL };
     TEST_ASSERT(moe_experts_job_ok(&sj, DIM), "shared job supported");
     jobs[TOPK] = sj;
     TnMoEExpertJob bad = sj; bad.down_type = GGUF_TYPE_Q4_K; bad.hdim = EH;  /* 96 % 256 != 0 */
@@ -414,7 +415,7 @@ static int check_rows(RowsModel *m, int n, ThreadPool *tp, unsigned long long *r
         /* the router's choice for this row, recomputed */
         float sc[NEXP], ss[TOPK];
         int sel[TOPK];
-        const MoERouterOpts o = { MOE_GATING_SOFTMAX, 1, 0.0f, NULL };
+        const MoERouterOpts o = { MOE_GATING_SOFTMAX, 1, 0.0f, NULL, NULL };
         moe_router_forward_opts(sc, sel, ss, s.xb, m->router, DIM, NEXP, TOPK, &o, NULL);
         for (int i = 0; i < TOPK; i++) seen[sel[i]] = 1;
     }
@@ -424,6 +425,96 @@ static int check_rows(RowsModel *m, int n, ThreadPool *tp, unsigned long long *r
     spec_batch_scratch_free(&sb);
     free(x0);
     return distinct;
+}
+
+/* GPT-OSS experts: MXFP4 gate/up/down with biases and the clamped SwiGLU,
+ * one row and three rows, against an F32 reference of the dequantized
+ * weights (llama.cpp's graph: up/gate + bias, swiglu_oai, down + bias, times
+ * the routing weight). The MXFP4 dot also matches the dequantized row dotted
+ * with the dequantized Q8_0 activation, which pins the kernel's layout. */
+static void test_gpt_oss_experts(void) {
+    enum { GD = 64, GH = 96, GE = 3 };
+    unsigned long long r; rng_seed(&r, 39);
+    const size_t gr = (size_t)(GD / 32) * TN_MXFP4_BYTES, dr = (size_t)(GH / 32) * TN_MXFP4_BYTES;
+    uint8_t *g = (uint8_t *)malloc(gr * GH * GE), *u = (uint8_t *)malloc(gr * GH * GE);
+    uint8_t *dn = (uint8_t *)malloc(dr * GD * GE);
+    float *bg = (float *)malloc(sizeof(float) * GH * GE), *bu = (float *)malloc(sizeof(float) * GH * GE);
+    float *bd = (float *)malloc(sizeof(float) * GD * GE);
+    /* exponents near 127 so values stay O(1); the gate's spread makes the
+     * clamp at 7 bite on some outputs */
+    for (size_t i = 0; i < gr * GH * GE; i++) {
+        g[i] = (i % TN_MXFP4_BYTES == 0) ? (uint8_t)(124 + (unsigned)(rng_float(&r) * 256.0f) % 4) : (uint8_t)(unsigned)(rng_float(&r) * 256.0f);
+        u[i] = (i % TN_MXFP4_BYTES == 0) ? (uint8_t)(123 + (unsigned)(rng_float(&r) * 256.0f) % 3) : (uint8_t)(unsigned)(rng_float(&r) * 256.0f);
+    }
+    for (size_t i = 0; i < dr * GD * GE; i++)
+        dn[i] = (i % TN_MXFP4_BYTES == 0) ? (uint8_t)(122 + (unsigned)(rng_float(&r) * 256.0f) % 3) : (uint8_t)(unsigned)(rng_float(&r) * 256.0f);
+    for (int i = 0; i < GH * GE; i++) { bg[i] = rng_float(&r) - 0.5f; bu[i] = rng_float(&r) - 0.5f; }
+    for (int i = 0; i < GD * GE; i++) bd[i] = rng_float(&r) - 0.5f;
+
+    /* the dot against its definition */
+    {
+        float x[GD], wrow[GD], xq[GD];
+        for (int i = 0; i < GD; i++) x[i] = rng_float(&r) * 4.0f - 2.0f;
+        TnQ8_0ActBlock a[GD / 32];
+        tn_quantize_q8_0_act(a, x, GD / 32);
+        for (int b = 0; b < GD / 32; b++)
+            for (int j = 0; j < 32; j++) xq[b * 32 + j] = a[b].d * (float)a[b].qs[j];
+        tn_dequant_mxfp4(wrow, g, GD);
+        float want = 0.0f;
+        for (int i = 0; i < GD; i++) want += wrow[i] * xq[i];
+        float got = tn_dot_mxfp4_q8_0(g, a, GD / 32);
+        TEST_ASSERT(fabsf(got - want) <= 1e-4f * (fabsf(want) + 1.0f), "MXFP4 x Q8_0 dot = dequantized dot");
+    }
+
+    TnMoEExpertJob ex[GE];
+    for (int e = 0; e < GE; e++) {
+        TnMoEExpertJob j = { g + (size_t)e * gr * GH, u + (size_t)e * gr * GH, dn + (size_t)e * dr * GD,
+                             GGUF_TYPE_MXFP4, GGUF_TYPE_MXFP4, GGUF_TYPE_MXFP4, GH, 1.0f,
+                             bg + (size_t)e * GH, bu + (size_t)e * GH, bd + (size_t)e * GD };
+        TEST_ASSERT(moe_experts_job_ok(&j, GD), "MXFP4 expert job supported");
+        ex[e] = j;
+    }
+    const int NR = 3, NP = 2;
+    float x[3][GD], out[3][GD], ref[3][GD];
+    const int pick[3][2] = { { 0, 2 }, { 1, 0 }, { 2, 1 } };
+    const float wgt[3][2] = { { 0.7f, 0.3f }, { 0.6f, 0.4f }, { 0.55f, 0.45f } };
+    for (int k = 0; k < NR; k++)
+        for (int i = 0; i < GD; i++) x[k][i] = rng_float(&r) * 4.0f - 2.0f;
+    float *wg = (float *)malloc(sizeof(float) * GD * GH), *wu = (float *)malloc(sizeof(float) * GD * GH);
+    float *wd = (float *)malloc(sizeof(float) * GH * GD);
+    float maxr = 0.0f, maxd = 0.0f;
+    for (int k = 0; k < NR; k++) {
+        memset(ref[k], 0, sizeof(ref[k]));
+        for (int p = 0; p < NP; p++) {
+            const int e = pick[k][p];
+            tn_dequant_mxfp4(wg, ex[e].w_gate, (size_t)GD * GH);
+            tn_dequant_mxfp4(wu, ex[e].w_up, (size_t)GD * GH);
+            tn_dequant_mxfp4(wd, ex[e].w_down, (size_t)GH * GD);
+            float h[GH];
+            for (int o = 0; o < GH; o++) {
+                float a = bg[e * GH + o], b = bu[e * GH + o];
+                for (int i = 0; i < GD; i++) { a += wg[o * GD + i] * x[k][i]; b += wu[o * GD + i] * x[k][i]; }
+                const float xc = a < 7.0f ? a : 7.0f, yc = b < -7.0f ? -7.0f : b > 7.0f ? 7.0f : b;
+                h[o] = xc / (1.0f + expf(-1.702f * xc)) * (yc + 1.0f);
+            }
+            for (int o = 0; o < GD; o++) {
+                float d = bd[e * GD + o];
+                for (int i = 0; i < GH; i++) d += wd[o * GH + i] * h[i];
+                ref[k][o] += wgt[k][p] * d;
+            }
+        }
+        for (int o = 0; o < GD; o++) maxr = fmaxf(maxr, fabsf(ref[k][o]));
+    }
+    for (int rows = 1; rows <= NR; rows += NR - 1) {
+        memset(out, 0, sizeof(out));
+        TnMoERows rr = { &out[0][0], &x[0][0], GD, GD, rows, ex, GE, &pick[0][0], &wgt[0][0], NP };
+        TEST_ASSERT(moe_experts_forward_rows(&rr, GD, 3, NULL) == 0, "GPT-OSS experts run");
+        for (int k = 0; k < rows; k++)
+            for (int o = 0; o < GD; o++) maxd = fmaxf(maxd, fabsf(out[k][o] - ref[k][o]));
+    }
+    printf("  GPT-OSS experts vs F32 reference: max |diff| %.3g of %.3g\n", (double)maxd, (double)maxr);
+    TEST_ASSERT(maxr > 0.0f && maxd <= 0.02f * maxr, "GPT-OSS experts match the reference (activation rounding)");
+    free(g); free(u); free(dn); free(bg); free(bu); free(bd); free(wg); free(wu); free(wd);
 }
 
 static void test_ffn_rows_match_single(void) {
@@ -477,17 +568,17 @@ static void test_router_opts(void) {
     TEST_ASSERT(fabs(w0[0] - exp((double)logits[sel[0]] - mx) / z) < 1e-5, "default = raw softmax probability");
     TEST_ASSERT(w0[0] >= w0[1], "top-k in descending order");
 
-    MoERouterOpts on = { MOE_GATING_SOFTMAX, 1, 0.0f, NULL };
+    MoERouterOpts on = { MOE_GATING_SOFTMAX, 1, 0.0f, NULL, NULL };
     moe_router_forward_opts(sc, sel, w1, x, gw, D, E, K, &on, NULL);
     TEST_ASSERT(sel[0] == sel0[0] && sel[1] == sel0[1], "norm does not change selection");
     TEST_ASSERT(fabsf(w1[0] + w1[1] - 1.0f) < 1e-6f, "norm: selected weights sum to 1");
     TEST_ASSERT(fabsf(w1[0] / w1[1] - w0[0] / w0[1]) < 1e-4f, "norm keeps ratios");
 
-    MoERouterOpts scl = { MOE_GATING_SOFTMAX, 0, 16.0f, NULL };
+    MoERouterOpts scl = { MOE_GATING_SOFTMAX, 0, 16.0f, NULL, NULL };
     moe_router_forward_opts(sc, sel, w2, x, gw, D, E, K, &scl, NULL);
     TEST_ASSERT(fabsf(w2[0] - 16.0f * w0[0]) < 1e-5f, "scale multiplies the weights");
 
-    MoERouterOpts sig = { MOE_GATING_SIGMOID, 0, 0.0f, NULL };
+    MoERouterOpts sig = { MOE_GATING_SIGMOID, 0, 0.0f, NULL, NULL };
     moe_router_forward_opts(sc, sel, w3, x, gw, D, E, K, &sig, NULL);
     TEST_ASSERT(sel[0] == sel0[0], "sigmoid is monotone: same top-1");
     TEST_ASSERT(fabsf(w3[0] - 1.0f / (1.0f + expf(-logits[sel[0]]))) < 1e-5f, "sigmoid gating weight");
@@ -498,7 +589,7 @@ static void test_router_opts(void) {
     for (int e = 1; e < E; e++) if (logits[e] < logits[worst]) worst = e;
     float bias[E] = { 0 };
     bias[worst] = 100.0f;
-    MoERouterOpts sb = { MOE_GATING_SIGMOID, 0, 0.0f, bias };
+    MoERouterOpts sb = { MOE_GATING_SIGMOID, 0, 0.0f, bias, NULL };
     float w4[K];
     moe_router_forward_opts(sc, sel, w4, x, gw, D, E, K, &sb, NULL);
     TEST_ASSERT(sel[0] == worst, "selection bias steers the top-k choice");
@@ -515,5 +606,6 @@ int main(void) {
     RUN_TEST(test_fused_matches_legacy);
     RUN_TEST(test_router_opts);
     RUN_TEST(test_ffn_rows_match_single);
+    RUN_TEST(test_gpt_oss_experts);
     TEST_SUMMARY();
 }

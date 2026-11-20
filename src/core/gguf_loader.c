@@ -270,7 +270,7 @@ static float *norm_to_f32(const GGUFHeader *hdr, const char *name,
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "nemotron_h_moe",
-    "gemma2", "gemma3", "phi3", "bitnet*", NULL
+    "gemma2", "gemma3", "phi3", "gpt-oss", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -293,7 +293,7 @@ static int arch_is_gemma(const char *arch) {
  * rarely dim/n_heads; soft-caps, windows) and Phi-3 (partial rotary,
  * LongRoPE). */
 static int arch_wide_attention(const char *arch) {
-    return arch_is_gemma(arch) || strcmp(arch, "phi3") == 0;
+    return arch_is_gemma(arch) || strcmp(arch, "phi3") == 0 || strcmp(arch, "gpt-oss") == 0;
 }
 
 /* Architectures loaded by the generic dense path of weights_from_gguf(). */
@@ -338,7 +338,8 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
      * (generic_moe_config); llama.cpp defines no MoE for the other generic
      * archs. */
     if (strcmp(arch, "deepseek2") != 0 && strcmp(arch, "qwen3moe") != 0 &&
-        strcmp(arch, "llama") != 0 && strcmp(arch, "nemotron_h_moe") != 0) {
+        strcmp(arch, "llama") != 0 && strcmp(arch, "nemotron_h_moe") != 0 &&
+        strcmp(arch, "gpt-oss") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
@@ -614,6 +615,19 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         TernaryError pe = phi3_config(cfg, hdr);
         if (pe != TN_OK) return pe;
     }
+    if (strcmp(hdr->arch, "gpt-oss") == 0) {
+        /* llama.cpp openai-moe.cpp: every other layer, from layer 0, slides
+         * over attention.sliding_window positions; experts use the clamped
+         * SwiGLU. */
+        char k[128];
+        snprintf(k, sizeof(k), "%s.attention.sliding_window", hdr->arch);
+        cfg->swa_window  = (int)gguf_meta_u32(hdr, k, 0);
+        cfg->swa_pattern = 2;
+        cfg->act_type    = 3;
+        /* NEOX pairs (llama.cpp llama_model_rope_type: OPENAI_MOE);
+         * rope_layout_for_arch (math/rope.c) does not list gpt-oss. */
+        cfg->rope_layout = ROPE_LAYOUT_NEOX;
+    }
     cfg->bos_token_id  = (int)gguf_meta_u32(hdr, "tokenizer.ggml.bos_token_id", (uint32_t)-1);
     cfg->eos_token_id  = (int)gguf_meta_u32(hdr, "tokenizer.ggml.eos_token_id", (uint32_t)-1);
 
@@ -657,8 +671,19 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * so that: attn_factor * (1 + 0.1 * ln(factor)) = 1.0
      * This cancels out the YaRN correction and applies no amplitude scaling to RoPE,
      * consistent with llama.cpp's deepseek2 approach where kq_scale carries mscale^2. */
+    /* 2026-11-20: llama.cpp (llama-context.cpp) sets the amplitude to
+     * get_mscale(f, m) / get_mscale(f, log_mul) / (1 + 0.1 ln f), with
+     * get_mscale(f, m) = 1 + 0.1 m ln f and m = log_mul for deepseek2, 1
+     * otherwise; without a log multiplier the second factor is 1, so the
+     * net amplitude after rope.c's YaRN term is 1 + 0.1 ln f (GPT-OSS:
+     * 1.35). Before, every YaRN file got the deepseek2 value (net 1). */
     if (cfg->rope_yarn_ext_factor != 0.0f && rope_scale_factor > 1.0f) {
-        cfg->rope_yarn_attn_factor = 1.0f / (1.0f + 0.1f * logf(rope_scale_factor));
+        const float lnf = logf(rope_scale_factor);
+        const float m = strcmp(hdr->arch, "deepseek2") == 0 ? yarn_log_mul : 1.0f;
+        const float ratio = yarn_log_mul != 0.0f ? (1.0f + 0.1f * m * lnf) /
+                                                   (1.0f + 0.1f * yarn_log_mul * lnf)
+                                                 : 1.0f + 0.1f * lnf;
+        cfg->rope_yarn_attn_factor = ratio / (1.0f + 0.1f * lnf);
     } else {
         cfg->rope_yarn_attn_factor = 1.0f;
     }
@@ -840,6 +865,16 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
     if (why) {
         fprintf(stderr, "[gguf_loader] %s: %s\n", hdr->arch, why);
         return TN_ERR_UNSUPPORTED;
+    }
+    if (strcmp(hdr->arch, "gpt-oss") == 0) {
+        /* llama.cpp openai-moe.cpp hardcodes SOFTMAX_WEIGHT, no renormalization,
+         * no scale, whatever the keys say. */
+        mc->expert_gating_func = MOE_GATING_SOFTMAX_WEIGHT;
+        mc->expert_weights_norm = 0;
+        mc->expert_weights_scale = 0.0f;
+        mc->first_k_dense_replace = 0;
+        mc->is_moe = true;
+        return moe_shape_check(hdr, mc);
     }
     /* llama.cpp hardcodes this weighting for llama and reads none of the
      * three keys; a file whose keys ask for another one is refused. */
@@ -1081,6 +1116,7 @@ static size_t quant_bytes_for_elems(GGUFType type, size_t n_elems) {
     case GGUF_TYPE_IQ3_S: return (n_elems / 256) * 110;
     case GGUF_TYPE_IQ1_S: return (n_elems / 256) * 50;
     case GGUF_TYPE_IQ1_M: return (n_elems / 256) * 56;
+    case GGUF_TYPE_MXFP4: return (n_elems / 32) * 17;
     default: return 0;
     }
 }
@@ -2139,6 +2175,38 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
 }
 
 /* ── weights_from_gguf() ── */
+/* An F32 tensor of exactly n values, zero-copy (NULL with a message when
+ * missing or not that). */
+static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
+    const GGUFTensor *t = gguf_find_tensor(hdr, name);
+    if (!t) { fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name); return NULL; }
+    if (t->type != GGUF_TYPE_F32 || !tensor_elems_ok(t, n)) {
+        fprintf(stderr, "[gguf_loader] '%s' must be %zu F32 values\n", name, n);
+        return NULL;
+    }
+    return (float *)t->data;
+}
+
+/* GPT-OSS's per-layer extras (llama.cpp openai-moe.cpp load_arch_tensors):
+ * attention output bias, attention sinks, router bias and the gate / up /
+ * down expert biases, all F32. */
+static TernaryError gpt_oss_layer_extras(TransformerWeights *w, const GGUFHeader *hdr,
+                                         GGUFWeightStore *store, int l, int dim, int n_heads,
+                                         int ne, int eh) {
+    (void)store;
+    char nb[128];
+#define GX(field, suffix, n) do { snprintf(nb, sizeof(nb), "blk.%d." suffix, l); \
+        if (!((field)[l] = f32_exact(hdr, nb, (size_t)(n)))) return TN_ERR_INVALID_WEIGHTS; } while (0)
+    GX(w->bo, "attn_output.bias", dim);
+    GX(w->attn_sinks, "attn_sinks.weight", n_heads);
+    GX(w->moe_gate_b, "ffn_gate_inp.bias", ne);
+    GX(w->moe_b1, "ffn_gate_exps.bias", (size_t)ne * (size_t)eh);
+    GX(w->moe_b3, "ffn_up_exps.bias", (size_t)ne * (size_t)eh);
+    GX(w->moe_b2, "ffn_down_exps.bias", (size_t)ne * (size_t)dim);
+#undef GX
+    return TN_OK;
+}
+
 /* "blk.<l>.<suffix>" into buf (128 bytes), returned. */
 static const char *name_with(char *buf, int l, const char *suffix) {
     snprintf(buf, 128, "blk.%d.%s", l, suffix);
@@ -2281,9 +2349,11 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         /* Gemma's tables hold 256k rows (2.4 GB as F32 for Gemma 2 2B): a
          * Q8_0 one stays in the file and is decoded one row per token, and
          * serves as the tied head as it is (classifier_keep_raw). */
-        const int gemma_raw = arch_is_gemma(hdr->arch) && t->type == GGUF_TYPE_Q8_0 &&
-                              dim % 32 == 0 && !gguf_find_tensor(hdr, "output.weight") &&
-                              classifier_keep_raw(w, cfg, t);
+        /* GPT-OSS's (201k rows, its own output.weight) too. */
+        const int gemma_raw = arch_wide_attention(hdr->arch) && t->type == GGUF_TYPE_Q8_0 &&
+                              dim % 32 == 0 &&
+                              (gguf_find_tensor(hdr, "output.weight") ||
+                               classifier_keep_raw(w, cfg, t));
         if (gemma_raw) {
             w->embd_raw      = t->data;
             w->embd_raw_type = (int)t->type;
@@ -2367,8 +2437,9 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         w->rms_att_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
         if (!w->rms_att_weight[l]) return TN_ERR_INVALID_WEIGHTS;
 
-        /* FFN norm (rms_ffn_weight) */
-        snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_norm.weight", l);
+        /* FFN norm (rms_ffn_weight); GPT-OSS names it post_attention_norm. */
+        snprintf(name_buf, sizeof(name_buf), strcmp(hdr->arch, "gpt-oss") == 0
+                 ? "blk.%d.post_attention_norm.weight" : "blk.%d.ffn_norm.weight", l);
         w->rms_ffn_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
         if (!w->rms_ffn_weight[l]) return TN_ERR_INVALID_WEIGHTS;
 
@@ -2531,6 +2602,9 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         if (gmc.is_moe) {
             TernaryError re = load_routed_experts(w, hdr, l, dim, gmc.num_experts,
                                                   gmc.expert_hidden_dim);
+            if (re == TN_OK && strcmp(hdr->arch, "gpt-oss") == 0)
+                re = gpt_oss_layer_extras(w, hdr, store, l, dim, cfg->n_heads, gmc.num_experts,
+                                          gmc.expert_hidden_dim);
             if (re != TN_OK) return re;
         } else if (!gguf_find_tensor(hdr, name_with(name_buf, l, "ffn_gate.weight"))) {
             /* Phi-3: no ffn_gate; ffn_up holds the gate rows, then the up rows. */
@@ -2577,11 +2651,11 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             w->rms_ffn_sub_norm[l] = norm_to_f32(hdr, name_buf, (size_t)hidden_dim, store);
             if (!w->rms_ffn_sub_norm[l]) return TN_ERR_INVALID_WEIGHTS;
         }
-        /* The independent-head-width attention applies neither Q/K/V biases
-         * nor the attention sub-norm. */
-        if (wide_heads && (w->bq[l] || w->bk[l] || w->bv[l] || w->rms_attn_sub_norm[l])) {
-            fprintf(stderr, "[gguf_loader] %s: Q/K/V biases or attn_sub_norm with a head width "
-                            "(%d) other than dim/n_heads are not supported\n", hdr->arch, head_dim);
+        /* The independent-head-width attention does not apply the attention
+         * sub-norm (its Q/K/V biases since 2026-11-20). */
+        if (wide_heads && w->rms_attn_sub_norm[l]) {
+            fprintf(stderr, "[gguf_loader] %s: attn_sub_norm with a head width (%d) other than "
+                            "dim/n_heads is not supported\n", hdr->arch, head_dim);
             return TN_ERR_UNSUPPORTED;
         }
 

@@ -386,7 +386,7 @@ static void test_mixtral_loads_and_routes(void) {
         int sel[2];
         for (int i = 0; i < D; i++) x[i] = 1.0f;
         const MoERouterOpts o = { L.mc.expert_gating_func, L.mc.expert_weights_norm,
-                                  L.mc.expert_weights_scale, NULL };
+                                  L.mc.expert_weights_scale, NULL, NULL };
         moe_router_forward_opts(scores, sel, sel_sc, x, (const float *)L.w.moe_gate_w[0], D, 4, 2,
                                 &o, NULL);
         float w1 = 1.0f / (1.0f + expf(-0.8f));
@@ -814,8 +814,8 @@ static void test_head_mismatches_refused(void) {
     unload(&L, h);
 
     h = build_llama("qwen2", 8);
-    tensor_f32(h, "blk.0.attn_q.bias", (uint64_t)H * 8, 0);
-    TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "Q bias with a key_length head width refused");
+    tensor_f32(h, "blk.0.attn_sub_norm.weight", D, 0);
+    TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "attn_sub_norm with a key_length head width refused");
     unload(&L, h);
 }
 

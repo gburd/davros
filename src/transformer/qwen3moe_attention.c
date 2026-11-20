@@ -51,6 +51,7 @@ typedef struct {
     int layer, n_tokens, head_dim, kv_mul, q_width, n_kv_h;
     float inv_sqrt_hd;   /* query scale (1/sqrt(head_dim) unless Config.attn_scale) */
     float softcap;       /* scores -> softcap * tanh(score / softcap); 0 = none (Gemma 2) */
+    const float *sinks;  /* [n_heads] sink logits in each head's softmax; NULL = none (GPT-OSS) */
     int window;          /* attend to the last `window` positions only; 0 = all (Gemma SWA) */
     int group;           /* query heads per item: 1, or kv_mul (a whole KV group) */
     int n_units;         /* n_heads / group */
@@ -77,6 +78,17 @@ static inline float *q3_v(const RunState *s, int layer, int kh, int pos, int n_k
  * of kv_mul heads each K and V row is read once for the group instead of
  * once per head; every head still gets the same dot, softmax and saxpy
  * calls in the same order, so the result has the same bits for any group. */
+/* Softmax of x[0..n) with one more logit, sink, in the sum but not in x
+ * (llama.cpp ggml_soft_max_add_sinks): the weights sum to less than one. */
+static void q3_softmax_sink(float *x, int n, float sink) {
+    float mx = sink;
+    for (int i = 0; i < n; i++) if (x[i] > mx) mx = x[i];
+    float sum = expf(sink - mx);
+    for (int i = 0; i < n; i++) { x[i] = expf(x[i] - mx); sum += x[i]; }
+    const float inv = 1.0f / sum;
+    for (int i = 0; i < n; i++) x[i] *= inv;
+}
+
 static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
     const int head_dim = a->head_dim, layer = a->layer, g = a->group;
     const int h0 = (item % a->n_units) * g, k = item / a->n_units;
@@ -119,7 +131,11 @@ static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
                 *sc = c * tanhf(*sc * inv);
             }
     }
-    for (int j = 0; j < g; j++) tn_softmax(att + (size_t)j * a->att_stride + t0, valid_ctx - t0);
+    for (int j = 0; j < g; j++) {
+        float *sj = att + (size_t)j * a->att_stride + t0;
+        if (a->sinks) q3_softmax_sink(sj, valid_ctx - t0, a->sinks[h0 + j]);
+        else          tn_softmax(sj, valid_ctx - t0);
+    }
 
     /* Step 2: each head's weighted sum of the V rows, one V row at a time. */
     memset(out0, 0, (size_t)g * (size_t)head_dim * sizeof(float));
@@ -176,10 +192,17 @@ static TernaryError q3_read_phase(Q3RowsHeadArgs *ra, int n_heads, ThreadPool *t
 
 /* The read-phase settings of one layer: the query scale, Gemma 2's score
  * soft-cap, and the window of a sliding-window layer (Config, 2026-11-20). */
-static void q3_layer_args(Q3RowsHeadArgs *ra, const Config *cfg, int layer, int head_dim) {
+static void q3_layer_args(Q3RowsHeadArgs *ra, const Config *cfg, const TransformerWeights *w,
+                          int layer, int head_dim) {
     ra->inv_sqrt_hd = cfg->attn_scale > 0.0f ? cfg->attn_scale : 1.0f / sqrtf((float)head_dim);
     ra->softcap = cfg->attn_softcap;
+    ra->sinks = w->attn_sinks ? w->attn_sinks[layer] : NULL;
     ra->window = config_layer_is_swa(cfg, layer) ? cfg->swa_window : 0;
+}
+
+/* y += b (n floats); no-op without a bias. */
+static inline void q3_add_bias(float *y, const float *b, int n) {
+    if (b) tn_vec_add(y, y, b, n);
 }
 
 /* Packed copies of the rotated dims of every head, for partial rotary. */
@@ -292,6 +315,9 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
         lora_apply(k_buf, s->xb, lora_mod(s->active_lora->k, layer), dim, kv_width, tp);
         lora_apply(v_buf, s->xb, lora_mod(s->active_lora->v, layer), dim, kv_width, tp);
     }
+    q3_add_bias(q_buf, w->bq ? w->bq[layer] : NULL, q_width);   /* GPT-OSS */
+    q3_add_bias(k_buf, w->bk ? w->bk[layer] : NULL, kv_width);
+    q3_add_bias(v_buf, w->bv ? w->bv[layer] : NULL, kv_width);
 
     /* Step 3: per-head QK-norm, before RoPE (absent in dense files whose
      * only reason for this path is key_length != dim/n_heads) */
@@ -341,8 +367,8 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     {
         RunState *const one[1] = { s };
         Q3RowsHeadArgs ra = { one, &pos, q_buf, attn_concat, layer, 1, head_dim, kv_mul,
-                              q_width, n_kv_h, 0.0f, 0.0f, 0, 0, 0, 0, NULL };
-        q3_layer_args(&ra, cfg, layer, head_dim);
+                              q_width, n_kv_h, 0.0f, 0.0f, NULL, 0, 0, 0, 0, NULL };
+        q3_layer_args(&ra, cfg, w, layer, head_dim);
         /* shortcut: an OOM for the score scratch leaves this layer's attention
          * output stale (this function returns void; the row path reports
          * TN_ERR_OOM); give it an error return if a caller ever needs one. */
@@ -365,6 +391,7 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     }
     if (s->active_lora)
         lora_apply(s->xb, attn_concat, lora_mod(s->active_lora->o, layer), q_width, dim, tp);
+    q3_add_bias(s->xb, w->bo ? w->bo[layer] : NULL, dim);
     if (w->rms_post_att_weight && w->rms_post_att_weight[layer])   /* Gemma post-norm */
         tn_rmsnorm(s->xb, s->xb, w->rms_post_att_weight[layer], dim, cfg->rms_norm_eps);
     tn_vec_add(s->x, s->x, s->xb, dim);
@@ -449,6 +476,11 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
         lora_apply_batch(k_buf_all, sb->xb, lora_mod(s0->active_lora->k, layer), dim, kv_width, n_tokens, tp);
         lora_apply_batch(v_buf_all, sb->xb, lora_mod(s0->active_lora->v, layer), dim, kv_width, n_tokens, tp);
     }
+    for (int k = 0; w->bq && w->bq[layer] && k < n_tokens; k++) {
+        q3_add_bias(q_buf_all + (size_t)k * q_width, w->bq[layer], q_width);
+        q3_add_bias(k_buf_all + (size_t)k * kv_width, w->bk ? w->bk[layer] : NULL, kv_width);
+        q3_add_bias(v_buf_all + (size_t)k * kv_width, w->bv ? w->bv[layer] : NULL, kv_width);
+    }
     if (t_step) {
         tn_step_timing_add(TN_STEP_5_Q_PROJECTION,
                            tn_step_timing_now_ns() - t_step);
@@ -505,8 +537,8 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     {
         Q3RowsHeadArgs ra = { states, pos_arr, q_buf_all, attn_concat_all, layer, n_tokens,
-                              head_dim, kv_mul, q_width, n_kv_h, 0.0f, 0.0f, 0, 0, 0, 0, NULL };
-        q3_layer_args(&ra, cfg, layer, head_dim);
+                              head_dim, kv_mul, q_width, n_kv_h, 0.0f, 0.0f, NULL, 0, 0, 0, 0, NULL };
+        q3_layer_args(&ra, cfg, w, layer, head_dim);
         if (q3_read_phase(&ra, n_heads, tp) != TN_OK) {
             free(q_buf_all); free(k_buf_all); free(v_buf_all); free(attn_concat_all);
             return TN_ERR_OOM;
@@ -528,6 +560,8 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     }
     if (s0->active_lora)
         lora_apply_batch(sb->xb, attn_concat_all, lora_mod(s0->active_lora->o, layer), q_width, dim, n_tokens, tp);
+    for (int k = 0; w->bo && w->bo[layer] && k < n_tokens; k++)
+        q3_add_bias(sb->xb + (size_t)k * dim, w->bo[layer], dim);
     for (int k = 0; w->rms_post_att_weight && w->rms_post_att_weight[layer] && k < n_tokens; k++)
         tn_rmsnorm(sb->xb + (size_t)k * dim, sb->xb + (size_t)k * dim, w->rms_post_att_weight[layer],
                    dim, cfg->rms_norm_eps);

@@ -10,6 +10,7 @@
 
 #include "transformer/moe_experts.h"
 #include "math/matmul_iq2xxs.h"
+#include "transformer/mxfp4_dot.h"
 #include "math/matmul_q6k.h"
 #include "math/q8_0_act.h"
 #include "math/simd_dispatch.h"
@@ -18,6 +19,7 @@
 #include "memory/thread_buf.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -75,6 +77,7 @@ static size_t row_bytes(int type, int n_inner) {
     case GGUF_TYPE_Q5_0: return (size_t)(n_inner / 32) * 22;
     case GGUF_TYPE_Q5_1: return (size_t)(n_inner / 32) * 24;
     case GGUF_TYPE_Q8_0: return (size_t)(n_inner / 32) * 34;
+    case GGUF_TYPE_MXFP4: return (size_t)(n_inner / 32) * TN_MXFP4_BYTES;
     default:             return 0;
     }
 }
@@ -88,7 +91,8 @@ static size_t act_bytes(int type, int n) {
 int moe_experts_type_ok(int type, int n_inner) {
     if (n_inner <= 0) return 0;
     if (is_kquant(type)) return n_inner % 256 == 0;
-    if (type == GGUF_TYPE_Q5_0 || type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_Q8_0)
+    if (type == GGUF_TYPE_Q5_0 || type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_Q8_0 ||
+        type == GGUF_TYPE_MXFP4)
         return n_inner % 32 == 0;
     return 0;
 }
@@ -109,6 +113,7 @@ static inline float rowdot(int type, const uint8_t *row, const void *acts,
     case GGUF_TYPE_Q5_0: return tn_dot_q5_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q5_1: return tn_dot_q5_1_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q8_0: return tn_dot_q8_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
+    case GGUF_TYPE_MXFP4: return tn_dot_mxfp4_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32);
     default:             return 0.0f;   /* unreachable: filtered by job_ok */
     }
 }
@@ -235,16 +240,34 @@ static void phase1_task(void *arg, int thread_id, int start, int end) {
  * vector exp approximation with a scalar tail, so splitting a vector at
  * thread-dependent offsets made results depend on the thread count (caught
  * by tests/test_moe_experts.c). */
+/* GPT-OSS's expert activation (llama.cpp ggml_swiglu_oai, alpha 1.702,
+ * limit 7): h = min(g, 7) * sigmoid(1.702 * min(g, 7)) * (clamp(u, -7, 7) + 1). */
+static void swiglu_oai(float *h, const float *u, int n) {
+    for (int i = 0; i < n; i++) {
+        const float x = h[i] < 7.0f ? h[i] : 7.0f;
+        const float y = u[i] < -7.0f ? -7.0f : u[i] > 7.0f ? 7.0f : u[i];
+        h[i] = x / (1.0f + expf(-1.702f * x)) * (y + 1.0f);
+    }
+}
+
 static void act_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const MoEPlan *m = (const MoEPlan *)arg;
     for (int us = start; us < end; us++) {
         const TnMoEExpertJob *jb = m->r->experts + m->use_exp[us];
         float *h = m->g + m->use_off[us];
+        float *u = m->u + m->use_off[us];
         void *dst = m->hq + m->hq_off[us];
-        if (m->act_type == 1) tn_relu2(h, jb->hdim);
-        else                  tn_silu(h, jb->hdim);
-        if (jb->w_gate) tn_vec_mul(h, h, m->u + m->use_off[us], jb->hdim);
+        if (jb->b_gate) tn_vec_add(h, h, jb->b_gate, jb->hdim);
+        if (jb->b_up && jb->w_gate) tn_vec_add(u, u, jb->b_up, jb->hdim);
+        if (jb->b_up && !jb->w_gate) tn_vec_add(h, h, jb->b_up, jb->hdim);
+        if (m->act_type == 3 && jb->w_gate) {
+            swiglu_oai(h, u, jb->hdim);
+        } else {
+            if (m->act_type == 1) tn_relu2(h, jb->hdim);
+            else                  tn_silu(h, jb->hdim);
+            if (jb->w_gate) tn_vec_mul(h, h, u, jb->hdim);
+        }
         if (m->gemm[m->use_exp[us]]) continue;   /* its down GEMM quantizes h itself */
         if (is_kquant(jb->down_type))
             tn_quantize_q8k((TnQ8KActBlock *)dst, h, jb->hdim / 256);
@@ -275,8 +298,9 @@ static void phase2_one_row(const MoEPlan *m, int start, int end) {
         for (int o = start; o < end; o++) {
             if (o + MOE_PF_ROWS < end)
                 prefetch_row(jb->w_down + (size_t)(o + MOE_PF_ROWS) * rb, rb);
-            r->out[o] += wgt * rowdot(jb->down_type, jb->w_down + (size_t)o * rb, hq,
-                                      jb->hdim, m->vq4, m->vq8);
+            const float d = rowdot(jb->down_type, jb->w_down + (size_t)o * rb, hq,
+                                   jb->hdim, m->vq4, m->vq8);
+            r->out[o] += wgt * (jb->b_down ? d + jb->b_down[o] : d);
         }
     }
 }
@@ -320,7 +344,9 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
             if (us < 0) continue;
             const float wgt = r->weight[(size_t)k * (size_t)r->n_pick + (size_t)p];
             const float *d = m->dd + (size_t)m->use_pos[us] * dim;
-            for (int o = start; o < end; o++) out[o] += wgt * d[o];
+            const float *bd = r->experts[m->use_exp[us]].b_down;
+            if (bd) for (int o = start; o < end; o++) out[o] += wgt * (d[o] + bd[o]);
+            else    for (int o = start; o < end; o++) out[o] += wgt * d[o];
         }
     }
 }

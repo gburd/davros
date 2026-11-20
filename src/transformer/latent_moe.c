@@ -28,7 +28,7 @@ static size_t expert_row_bytes(int type, int n) {
 
 static TnMoEExpertJob job(const uint8_t *up, int up_type, const uint8_t *down, int down_type,
                           int hdim) {
-    TnMoEExpertJob j = { NULL, up, down, up_type, up_type, down_type, hdim, 1.0f };
+    TnMoEExpertJob j = { NULL, up, down, up_type, up_type, down_type, hdim, 1.0f, NULL, NULL, NULL };
     return j;
 }
 

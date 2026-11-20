@@ -35,6 +35,9 @@ typedef struct {
      * the gating probabilities for the top-k choice only; the weights stay
      * the unbiased probabilities. NULL = none. */
     const float *sel_bias;
+    /* Router bias added to the logits before gating (GPT-OSS
+     * ffn_gate_inp.bias). NULL = none. */
+    const float *logit_bias;
 } MoERouterOpts;
 
 void moe_router_forward_opts(float       *expert_scores,

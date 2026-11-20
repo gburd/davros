@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-20 — GPT-OSS (wip/w1-models)
+
+- `gpt-oss` on the generic loader + wide-head attention: Q/K/V and output biases, attention
+  sinks (`q3_softmax_sink`), SWA on even layers, `post_attention_norm` as the FFN norm, NEOX.
+  MoE: router bias (`MoERouterOpts.logit_bias`), `MOE_GATING_SOFTMAX_WEIGHT` (softmax over the
+  selected logits), expert biases (`TnMoEExpertJob.b_gate/b_up/b_down`), `act_type` 3
+  (clamped SwiGLU). MXFP4 (GGML 39): reader sizes, `tn_dequant_mxfp4`,
+  `tn_dot_mxfp4_q8_0` (new `src/transformer/mxfp4_dot.c`, llama.cpp's AVX2 shape).
+- YaRN amplitude now follows llama.cpp's general formula (see mistakes.md).
+- Open: PPL 2-7 % above llama.cpp at 256-1024-token chunks (0.8 % below at 128).
+
 ### 2026-11-20 — Phi-3/3.5/4 and the gpt-4o pre-tokenizer (wip/w1-models)
 
 - `phi3` runs on the generic loader and the wide-head attention (`arch_wide_attention`):

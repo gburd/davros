@@ -82,6 +82,15 @@ typedef struct {
     /* RoPE frequencies of the sliding-window layers ([head_dim / 2], base
      * Config.rope_theta_swa), NULL when the model has none. In the store. */
     float  *rope_freq_swa;
+    /* GPT-OSS (2026-11-20), [n_layers] arrays with NULL entries for every
+     * other model: the attention output bias [dim], the per-head attention
+     * sink logits [n_heads] (an extra softmax term with no value), the
+     * router bias [n_experts], and the stacked expert biases (gate and up
+     * [n_experts][expert hidden], down [n_experts][dim]). Into the mmap. */
+    float **bo;
+    float **attn_sinks;
+    float **moe_gate_b;
+    float **moe_b1, **moe_b3, **moe_b2;
 
     /* Output classifier: dim * vocab_size.
      * Weight-tied to token_embedding_table when wcls_is_ternary is false. */

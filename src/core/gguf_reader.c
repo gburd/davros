@@ -188,6 +188,7 @@ static size_t gguf_block_size(GGUFType t) {
          * by q2_0_size() below. */
         case GGUF_TYPE_Q2_0: return 2 + 32;  /* scale(f16) + 32 bytes (2 bits × 128) = 128 weights */
         case GGUF_TYPE_NVFP4: return 4 + 32; /* d[4] UE4M3 + qs[32] E2M1 = 64 weights */
+        case GGUF_TYPE_MXFP4: return 1 + 16; /* e E8M0 + qs[16] E2M1 = 32 weights */
         case GGUF_TYPE_I8:   return 1;
         case GGUF_TYPE_I16:  return 2;
         case GGUF_TYPE_I32:  return 4;
@@ -222,7 +223,7 @@ static size_t gguf_block_elems(GGUFType t) {
         case GGUF_TYPE_Q4_0: case GGUF_TYPE_Q4_1:
         case GGUF_TYPE_Q5_0: case GGUF_TYPE_Q5_1:
         case GGUF_TYPE_Q8_0: case GGUF_TYPE_Q8_1:
-        case GGUF_TYPE_IQ4_NL: return 32;
+        case GGUF_TYPE_IQ4_NL: case GGUF_TYPE_MXFP4: return 32;
         case GGUF_TYPE_Q2_0: return 128;
         case GGUF_TYPE_NVFP4: return 64;
         case GGUF_TYPE_Q2_K: case GGUF_TYPE_Q3_K:
@@ -598,6 +599,7 @@ const char *gguf_type_name(GGUFType t) {
         case GGUF_TYPE_IQ4_NL: return "IQ4_NL";
         case GGUF_TYPE_Q2_0: return "Q2_0";
         case GGUF_TYPE_NVFP4: return "NVFP4";
+        case GGUF_TYPE_MXFP4: return "MXFP4";
         case GGUF_TYPE_I8:   return "I8";
         case GGUF_TYPE_I16:  return "I16";
         case GGUF_TYPE_I32:  return "I32";

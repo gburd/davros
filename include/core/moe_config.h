@@ -97,6 +97,9 @@ typedef struct {
 
 #define MOE_GATING_SOFTMAX 1
 #define MOE_GATING_SIGMOID 2
+/* GPT-OSS (llama.cpp SOFTMAX_WEIGHT): top-k on the raw logits, then the k
+ * weights are the softmax of the k selected logits. */
+#define MOE_GATING_SOFTMAX_WEIGHT 3
 
 /* True for models whose per-token state is recurrent (cannot be rewound to
  * an arbitrary earlier position or batched across positions): Qwen3.5/3.6

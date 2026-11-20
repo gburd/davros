@@ -15,6 +15,7 @@
 #include "core/gguf_reader.h"
 #include "core/fp8.h"
 #include "math/matmul_nvfp4.h"
+#include "transformer/mxfp4_dot.h"
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -2309,6 +2310,7 @@ int gguf_dequant(float *out, const void *data, int type, size_t n_elems) {
     case GGUF_TYPE_IQ4_NL:  gguf_dequant_iq4_nl(out, data, n_elems); return 0;
     case GGUF_TYPE_IQ4_XS:  gguf_dequant_iq4_xs(out, data, n_elems); return 0;
     case GGUF_TYPE_NVFP4:   gguf_dequant_nvfp4(out, data, n_elems); return 0;
+    case GGUF_TYPE_MXFP4:   tn_dequant_mxfp4(out, data, n_elems); return 0;
     default:                return -1;
     }
 }

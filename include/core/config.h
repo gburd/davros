@@ -12,7 +12,8 @@ typedef struct {
     int n_kv_heads;    /* number of KV heads for GQA (e.g., 8) */
     int vocab_size;    /* vocabulary size (e.g., 32000) */
     int seq_len;       /* maximum sequence length (e.g., 2048) */
-    int act_type;      /* activation: 0 = SiLU, 1 = ReLU2, 2 = GELU (tanh form, GeGLU) */
+    int act_type;      /* activation: 0 = SiLU, 1 = ReLU2, 2 = GELU (tanh form, GeGLU),
+                          3 = GPT-OSS's clamped SwiGLU (experts only) */
     float rope_theta;  /* RoPE base frequency */
     int scale_mode;    /* 0 = Matrix-scaled Ternary, 1 = Raw Float32 */
     int bos_token_id;  /* BOS token ID to prepend (-1 = none, auto-set from model) */

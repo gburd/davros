@@ -187,6 +187,12 @@ void moe_expert_tracking_free(void) {
  * cannot handle (ternary .bin experts, Q2_K/Q3_K/IQ*, F32-dequantized shared
  * tensors) stays on the legacy path below. DAVROS_MOE_FUSED=0 forces the legacy
  * path (A/B and bisecting aid). */
+/* Expert e's slice of a stacked [n_experts][n] bias of layer l (GPT-OSS),
+ * or NULL when the model has none. */
+static const float *expert_bias(float *const *b, int l, int e, int n) {
+    return b && b[l] ? b[l] + (size_t)e * (size_t)n : NULL;
+}
+
 static int moe_fused_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -213,7 +219,7 @@ static void moe_fused_try(RunState *s, const TransformerWeights *w,
         int w2  = (w->expert_w2_quant_per_layer && w->expert_w2_quant_per_layer[layer])
                   ? w->expert_w2_quant_per_layer[layer] : w->expert_w2_quant_type;
         TnMoEExpertJob probe = { (const uint8_t *)1, (const uint8_t *)1, (const uint8_t *)1,
-                                 w13, w13, w2, mc->expert_hidden_dim, 0.0f };
+                                 w13, w13, w2, mc->expert_hidden_dim, 0.0f, NULL, NULL, NULL };
         if (moe_experts_job_ok(&probe, dim)) {
             for (int i = 0; i < top_k; i++) {
                 int e = selected[i];
@@ -221,7 +227,10 @@ static void moe_fused_try(RunState *s, const TransformerWeights *w,
                 TnMoEExpertJob j = { (const uint8_t *)w->moe_w1[layer][e],
                                      (const uint8_t *)w->moe_w3[layer][e],
                                      (const uint8_t *)w->moe_w2[layer][e],
-                                     w13, w13, w2, mc->expert_hidden_dim, scores[i] };
+                                     w13, w13, w2, mc->expert_hidden_dim, scores[i],
+                                     expert_bias(w->moe_b1, layer, e, mc->expert_hidden_dim),
+                                     expert_bias(w->moe_b3, layer, e, mc->expert_hidden_dim),
+                                     expert_bias(w->moe_b2, layer, e, dim) };
                 jobs[nj++] = j;
             }
             routed = 1;
@@ -236,7 +245,7 @@ static void moe_fused_try(RunState *s, const TransformerWeights *w,
                              w->shared_w1_type_per_layer[layer],
                              w->shared_w3_type_per_layer[layer],
                              w->shared_w2_type_per_layer[layer],
-                             mc->shared_expert_hidden_dim, 1.0f };
+                             mc->shared_expert_hidden_dim, 1.0f, NULL, NULL, NULL };
         if (moe_experts_job_ok(&j, dim)) { jobs[nj++] = j; shared = 1; }
     }
     if (nj == 0) return;
@@ -270,7 +279,10 @@ static int rows_expert_table(TnMoEExpertJob *experts, const TransformerWeights *
         TnMoEExpertJob j = { (const uint8_t *)w->moe_w1[layer][e],
                              (const uint8_t *)w->moe_w3[layer][e],
                              (const uint8_t *)w->moe_w2[layer][e],
-                             w13, w13, w2, mc->expert_hidden_dim, 1.0f };
+                             w13, w13, w2, mc->expert_hidden_dim, 1.0f,
+                             expert_bias(w->moe_b1, layer, e, mc->expert_hidden_dim),
+                             expert_bias(w->moe_b3, layer, e, mc->expert_hidden_dim),
+                             expert_bias(w->moe_b2, layer, e, dim) };
         if (!moe_experts_job_ok(&j, dim)) return 0;
         experts[e] = j;
     }
@@ -286,7 +298,8 @@ static int rows_expert_table(TnMoEExpertJob *experts, const TransformerWeights *
                           (const uint8_t *)w->moe_shared_w3[layer],
                           (const uint8_t *)w->moe_shared_w2[layer],
                           w->shared_w1_type_per_layer[layer], w->shared_w3_type_per_layer[layer],
-                          w->shared_w2_type_per_layer[layer], mc->shared_expert_hidden_dim, 1.0f };
+                          w->shared_w2_type_per_layer[layer], mc->shared_expert_hidden_dim, 1.0f,
+                          NULL, NULL, NULL };
     if (!moe_experts_job_ok(&sj, dim)) return 0;
     experts[ne] = sj;
     return ne + 1;
@@ -324,7 +337,8 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     tn_matmul_f32_batch(logits, sb->xb, (const float *)w->moe_gate_w[layer], dim, ne, n_rows, tp);
     const MoERouterOpts ropts = { mc->expert_gating_func, mc->expert_weights_norm,
-                                  mc->expert_weights_scale, NULL };
+                                  mc->expert_weights_scale, NULL,
+                                  w->moe_gate_b ? w->moe_gate_b[layer] : NULL };
     memset(used, 0, (size_t)ne);
     for (int k = 0; k < n_rows; k++) {
         int *pk = pick + (size_t)k * n_pick;
@@ -413,7 +427,8 @@ void moe_ffn_forward(RunState              *s,
 
     /* Router computes gate matmul, gating, top-k (+ norm/scale) in one call */
     const MoERouterOpts ropts = { mc->expert_gating_func, mc->expert_weights_norm,
-                                  mc->expert_weights_scale, NULL };
+                                  mc->expert_weights_scale, NULL,
+                                  w->moe_gate_b ? w->moe_gate_b[layer] : NULL };
     moe_router_forward_opts(expert_scores,
                             selected_experts,
                             selected_scores,

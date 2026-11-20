@@ -39,6 +39,10 @@ typedef struct {
     int   gate_type, up_type, down_type;   /* GGUFType values */
     int   hdim;
     float weight;            /* routing weight (1.0 for a shared expert) */
+    /* GPT-OSS biases (2026-11-20), F32, NULL for every other model: added to
+     * the gate and up dots (hdim each) and to the down output (dim), the
+     * last before the routing weight. */
+    const float *b_gate, *b_up, *b_down;
 } TnMoEExpertJob;
 
 /* 1 if a weight of GGUF type `type` with `n_inner` columns has a row-dot
@@ -81,7 +85,7 @@ int moe_experts_forward_rows(const TnMoERows *rows, int dim, int act_type, Threa
 
 /*
  * One row: out[0..dim) += sum_j jobs[j].weight * down_j( act(gate_j x) * (up_j x) ).
- * act_type: 0 = SiLU, 1 = ReLU² (Config.act_type). All jobs must satisfy
+ * act_type: 0 = SiLU, 1 = ReLU², 3 = GPT-OSS's clamped SwiGLU (Config.act_type). All jobs must satisfy
  * moe_experts_job_ok(). Returns 0, or -1 on allocation failure (out is then
  * unchanged and the caller should fall back to the legacy path).
  * Any thread may call it: the scratch is per calling thread.
