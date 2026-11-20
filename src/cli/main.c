@@ -247,10 +247,11 @@ static void one_shot_job(EngineJob *job, void *arg) {
     }
 }
 
-static void stdout_piece(const char *piece, void *ud) {
+static int stdout_piece(const char *piece, void *ud) {
     (void)ud;
     fputs(piece, stdout);
     fflush(stdout);
+    return 0;
 }
 
 /* The mode's proc: one job, then the exit code. */

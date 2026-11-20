@@ -37,8 +37,9 @@ typedef void (*CliJobFn)(EngineJob *job, void *arg);
 /* The mode, on the CLI's request proc. Returns the process exit code. */
 typedef int (*CliModeFn)(CliApp *app, void *arg);
 
-/* Called on the mode's proc for each text piece a job delivered. */
-typedef void (*CliPieceFn)(const char *piece, void *ud);
+/* Called on the mode's proc for each text piece a job delivered. Returns
+ * non-zero to cancel the job (the pieces already sent still arrive). */
+typedef int (*CliPieceFn)(const char *piece, void *ud);
 
 typedef struct {
     const Config             *cfg;

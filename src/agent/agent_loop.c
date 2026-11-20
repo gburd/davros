@@ -1,29 +1,100 @@
 #include "agent/agent_loop.h"
 #include "agent/tool_interceptor.h"
 #include "agent/cmd_exec.h"
-#include "agent/output_inject.h"
 
-#include "transformer/forward.h"
+#include "transformer/generate.h"
+#include "kv_cache/prefix_cache.h"
 #include "distributed/dist_plan.h"
-#include "math/simd_dispatch.h"
-#include "sampling/sampling.h"
-#include "sampling/rng.h"
-#include "tokenizer/tokenizer.h"
-#include "cli/timer.h"
 
 /* Phase 15 RAG */
 #include "rag/auto_save.h"
 #include "rag/memory_search.h"
 
+#include <xtc_blocking.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include "core/compat.h"
 
-/* Minimal agent loop: replicates the core of generate() but intercepts
- * decoded pieces and reacts to tags such as <exec>...</exec>.
+/*
+ * The agent loop (2026-11-19, ROADMAP 2.8): the model writes text; when it
+ * closes a tag (<exec>, <save_memory>, <search_memory>) the generation is
+ * cancelled, the tag is acted on here, its <result>...</result> is appended
+ * to the conversation, and the generation goes on from there. Every forward
+ * pass runs through the engine (cli/cli_app.h): the conversation is a raw
+ * prompt that grows each round, and a prefix cache keeps each round's
+ * prefill to the new text. This proc only reads pieces and acts on tags.
  */
+
+/* The conversation and the round's state. */
+typedef struct {
+    const AgentModel *m;
+    char  *conv;            /* prompt + every round's text and results */
+    size_t len, cap;
+    int    generated;       /* tokens (pieces) generated so far, every round */
+    TI_Tag tag;             /* the tag that ended this round, or TI_TAG_NONE */
+    char   tag_buf[4096];
+    int    failed;          /* a round's generation failed */
+} Agent;
+
+static int conv_append(Agent *a, const char *text) {
+    size_t n = strlen(text);
+    if (a->len + n + 1 > a->cap) {
+        size_t c = a->cap ? a->cap * 2 : 4096;
+        while (c < a->len + n + 1) c *= 2;
+        char *nb = (char *)realloc(a->conv, c);
+        if (!nb) return -1;
+        a->conv = nb;
+        a->cap = c;
+    }
+    memcpy(a->conv + a->len, text, n + 1);
+    a->len += n;
+    return 0;
+}
+
+/* Mode proc: one generated piece. Text goes to the terminal and the
+ * conversation; a closed tag ends the round (returns 1: cancel). Pieces
+ * that arrive after the cancel are dropped. */
+static int agent_piece(const char *piece, void *ud) {
+    Agent *a = (Agent *)ud;
+    if (a->tag != TI_TAG_NONE) return 1;
+    a->generated++;
+    (void)conv_append(a, piece);
+    TI_Tag tag = ti_process_piece(piece, a->tag_buf, sizeof(a->tag_buf));
+    if (tag == TI_TAG_NONE) {
+        printf("%s", piece);
+        fflush(stdout);
+        return a->generated >= a->m->max_tokens;
+    }
+    if (tag == TI_TAG_THINK || tag == TI_TAG_RESULT) return 0;   /* hidden reasoning, echoed results */
+    a->tag = tag;
+    return 1;
+}
+
+/* Device thread: the next round of the conversation. */
+typedef struct { Agent *a; PrefixCache *pc; } AgentGen;
+
+static void agent_gen_job(EngineJob *job, void *arg) {
+    AgentGen *g = (AgentGen *)arg;
+    const AgentModel *m = g->a->m;
+    job->gp.prefix_cache = g->pc;
+    generate_ex(m->cfg, m->w, m->s, m->mc, m->tok, m->tp, g->a->conv, &job->gp, cli_job_emit, job);
+}
+
+/* Device thread: a memory search or save (the embedder runs the model). */
+typedef struct { Agent *a; int save; int rc; MemoryResult results[3]; } AgentMem;
+
+static void agent_mem_job(EngineJob *job, void *arg) {
+    AgentMem *am = (AgentMem *)arg;
+    const AgentModel *m = am->a->m;
+    RagContext *rag = m->rag;
+    job->stats.finish_reason = GEN_FINISH_STOP;
+    if (am->save)
+        am->rc = auto_save_memory(am->a->tag_buf, &rag->db, m->cfg, m->w, &rag->emb, m->tok, m->tp);
+    else
+        am->rc = memory_search(&rag->db, am->a->tag_buf, m->cfg, m->w, &rag->emb, m->tok, m->tp,
+                               am->results, 3);
+}
 
 /* Helper: split a command string into argv[] using strtok_r (re-entrant).
  * Caller must free returned array and its elements. */
@@ -52,215 +123,119 @@ static void free_argv(char **argv, int argc) {
     free(argv);
 }
 
-/* Handle <search_memory> tag: search RAG and inject results into KV cache */
-static void handle_search_memory(const char *query,
-                                  RagContext *rag,
-                                  const Config *cfg,
-                                  const TransformerWeights *w,
-                                  RunState *s,
-                                  Tokenizer *tok,
-                                  ThreadPool *tp) {
-    MemoryResult results[3];
-    int n = memory_search(&rag->db, query, cfg, w, &rag->emb,
-                          tok, tp, results, 3);
-    if (n <= 0) {
-        printf("[AGENT] <search_memory>: no relevant memories found.\n");
-        inject_text_into_kv("<result>No relevant memories found.</result>",
-                            cfg, w, s, tok, tp);
-        return;
-    }
+/* Blocking pool: ask the user, then run the command (both block). */
+typedef struct { const char *cmd; char out[8192]; int ran; } ExecWork;
 
-    /* Format results and inject */
-    char buf[4096];
-    int off = 0;
-    off += snprintf(buf + off, (int)sizeof(buf) - off,
-                    "<result>\nMemory search results for \"%s\":\n", query);
-    for (int i = 0; i < n && off < (int)sizeof(buf) - 128; i++) {
-        off += snprintf(buf + off, (int)sizeof(buf) - off,
-                        "  [%.2f] %s\n", results[i].score,
-                        results[i].text ? results[i].text : "");
+static int exec_blocking(void *arg) {
+    ExecWork *x = (ExecWork *)arg;
+    x->out[0] = '\0';
+    if (!user_approval_prompt(x->cmd)) {
+        printf("[AGENT] Execution denied by user.\n");
+        return 0;
     }
-    off += snprintf(buf + off, (int)sizeof(buf) - off, "</result>");
-    (void)off;
-
-    printf("[AGENT] <search_memory> results (%d found):\n", n);
-    for (int i = 0; i < n; i++) {
-        printf("  [%.3f] %s\n", results[i].score,
-               results[i].text ? results[i].text : "");
+    int argc = 0;
+    char **argv = build_argv_from_command(x->cmd, &argc);
+    if (!argv) {
+        printf("[AGENT] Failed to parse command\n");
+        return 0;
     }
-
-    inject_text_into_kv(buf, cfg, w, s, tok, tp);
+    ExecResult er = execute_command(argv, 5, x->out, sizeof(x->out));
+    printf("[AGENT] Command exit=%d timed_out=%d\n", er.exit_code, er.timed_out);
+    if (er.stdout_len > 0) printf("[AGENT] Output:\n%s\n", x->out);
+    x->ran = er.stdout_len > 0;
+    free_argv(argv, argc);
+    return 0;
 }
 
-/* Handle <save_memory> tag: embed + deduplicate + store */
-static void handle_save_memory(const char *text,
-                                RagContext *rag,
-                                const Config *cfg,
-                                const TransformerWeights *w,
-                                RunState *s,
-                                Tokenizer *tok,
-                                ThreadPool *tp) {
-    int result = auto_save_memory(text, &rag->db, cfg, w,
-                                  &rag->emb, tok, tp);
-    const char *status_msg;
-    if (result == 0) {
-        printf("[AGENT] <save_memory>: saved.\n");
-        status_msg = "<result>Memory saved.</result>";
-    } else if (result == 1) {
-        printf("[AGENT] <save_memory>: duplicate detected, skipped.\n");
-        status_msg = "<result>Memory already known (duplicate skipped).</result>";
-    } else {
-        printf("[AGENT] <save_memory>: error saving memory.\n");
-        status_msg = "<result>Memory save failed.</result>";
-    }
-    inject_text_into_kv(status_msg, cfg, w, s, tok, tp);
-}
-
-int run_agent_loop(const char *prompt,
-                   const Config *cfg,
-                   const TransformerWeights *w,
-                   RunState *s,
-                   Tokenizer *tok,
-                   ThreadPool *tp,
-                   int max_tokens,
-                   float temperature,
-                   float top_p,
-                   RagContext *rag) {
-    if (!cfg || !w || !s || !tok) return -1;
-    if (!prompt) prompt = "";
-
-    int *prompt_tokens = (int *)malloc((cfg->seq_len + 1) * sizeof(int));
-    if (!prompt_tokens) return -1;
-
-    int n_prompt = 0;
-    /* Inject BOS token if the tokenizer or config provides one */
-    {
-        int bos = (tok->bos_token_id >= 0) ? tok->bos_token_id
-                : (cfg->bos_token_id > 0)  ? cfg->bos_token_id
-                : -1;
-        if (bos >= 0) {
-            prompt_tokens[n_prompt++] = bos;
+/* Acts on the tag that ended a round and appends its <result>. Returns 0,
+ * or -1 when the engine refused a memory job. */
+static int handle_tag(CliApp *app, Agent *a) {
+    const AgentModel *m = a->m;
+    char buf[8192 + 32];   /* an <exec>'s whole output, in <result> */
+    buf[0] = '\0';
+    if (a->tag == TI_TAG_EXEC) {
+        printf("\n[AGENT] <exec> detected: %s\n", a->tag_buf);
+        ExecWork *x = (ExecWork *)calloc(1, sizeof(*x));
+        if (!x) return -1;
+        x->cmd = a->tag_buf;
+        int ignored = 0;
+        (void)xtc_blocking_run(exec_blocking, x, &ignored);
+        if (x->ran) snprintf(buf, sizeof(buf), "<result>%s</result>", x->out);
+        free(x);
+    } else if (a->tag == TI_TAG_SAVE_MEMORY || a->tag == TI_TAG_SEARCH_MEMORY) {
+        int save = a->tag == TI_TAG_SAVE_MEMORY;
+        if (!m->rag || !m->rag->enabled) {
+            printf("[AGENT] <%s> (RAG disabled): %s\n", save ? "save_memory" : "search_memory",
+                   a->tag_buf);
+            return 0;
         }
-    }
-
-    int n_encoded = tokenizer_encode(tok, prompt, strlen(prompt), &prompt_tokens[n_prompt], cfg->seq_len - n_prompt);
-    if (n_encoded < 0) {
-        free(prompt_tokens);
-        return -1;
-    }
-    n_prompt += n_encoded;
-
-    unsigned long long rng_state;
-    rng_seed(&rng_state, (unsigned long long)time(NULL));
-
-    /* Initialize sliding window with prompt pinned */
-    sw_init(&s->sw, s->max_seq_len, n_prompt);
-
-    int prev_token = -1;
-    int next = 0;
-
-    ti_init();
-    char tag_buf[4096];
-
-    for (int pos = 0; pos < max_tokens && pos < cfg->seq_len; pos++) {
-        int token = (pos < n_prompt) ? prompt_tokens[pos] : next;
-        float *logits = transformer_forward(token, pos, cfg, w, s, NULL, tp);
-        if (dist_plan_failed()) {   /* the previous logits: stop, do not sample them */
-            fprintf(stderr, "\n[AGENT] a --remote-layers worker failed; stopping\n");
-            free(prompt_tokens);
-            return -1;
-        }
-
-        if (pos < n_prompt - 1) {
-            next = prompt_tokens[pos + 1];
+        AgentMem am;
+        memset(&am, 0, sizeof(am));
+        am.a = a;
+        am.save = save;
+        if (cli_job_run(app, agent_mem_job, &am, NULL, NULL, NULL, NULL) != 0) return -1;
+        if (save) {
+            const char *how = am.rc == 0 ? "saved" : am.rc == 1 ? "duplicate detected, skipped"
+                                                               : "error saving memory";
+            printf("[AGENT] <save_memory>: %s.\n", how);
+            snprintf(buf, sizeof(buf), "<result>%s</result>",
+                     am.rc == 0 ? "Memory saved." : am.rc == 1 ? "Memory already known (duplicate skipped)."
+                                                              : "Memory save failed.");
+        } else if (am.rc <= 0) {
+            printf("[AGENT] <search_memory>: no relevant memories found.\n");
+            snprintf(buf, sizeof(buf), "<result>No relevant memories found.</result>");
         } else {
-            if (temperature <= 0.0f || temperature < 1e-6f) {
-                next = sample_argmax(logits, cfg->vocab_size);
-            } else {
-                apply_temperature(logits, cfg->vocab_size, temperature);
-                if (top_p < 1.0f && top_p > 0.0f) {
-                    next = sample_top_p(logits, cfg->vocab_size, top_p, &rng_state);
-                } else {
-                    tn_softmax(logits, cfg->vocab_size);
-                    float r = rng_float(&rng_state);
-                    float cdf = 0.0f;
-                    next = cfg->vocab_size - 1;
-                    for (int i = 0; i < cfg->vocab_size; i++) {
-                        cdf += logits[i];
-                        if (r < cdf) { next = i; break; }
-                    }
-                }
+            int off = snprintf(buf, sizeof(buf), "<result>\nMemory search results for \"%s\":\n",
+                               a->tag_buf);
+            printf("[AGENT] <search_memory> results (%d found):\n", am.rc);
+            for (int i = 0; i < am.rc && off < (int)sizeof(buf) - 128; i++) {
+                const char *tx = am.results[i].text ? am.results[i].text : "";
+                printf("  [%.3f] %s\n", am.results[i].score, tx);
+                off += snprintf(buf + off, sizeof(buf) - (size_t)off, "  [%.2f] %s\n",
+                                am.results[i].score, tx);
             }
-        }
-
-        if (pos >= n_prompt - 1) {
-            const char *piece = tokenizer_decode(tok, prev_token, next);
-            if (piece) {
-                TI_Tag tag = ti_process_piece(piece, tag_buf, sizeof(tag_buf));
-
-                if (tag == TI_TAG_NONE) {
-                    printf("%s", piece);
-                    fflush(stdout);
-
-                } else if (tag == TI_TAG_EXEC) {
-                    printf("\n[AGENT] <exec> detected: %s\n", tag_buf);
-                    if (user_approval_prompt(tag_buf)) {
-                        int argc = 0;
-                        char **argv = build_argv_from_command(tag_buf, &argc);
-                        if (!argv) {
-                            printf("[AGENT] Failed to parse command\n");
-                        } else {
-                            char exec_out[8192] = {0};
-                            ExecResult er = execute_command(argv, 5, exec_out, sizeof(exec_out));
-                            printf("[AGENT] Command exit=%d timed_out=%d\n", er.exit_code, er.timed_out);
-                            if (er.stdout_len > 0) {
-                                printf("[AGENT] Output:\n%s\n", exec_out);
-                                inject_text_into_kv(exec_out, cfg, w, s, tok, tp);
-                            }
-                            free_argv(argv, argc);
-                        }
-                    } else {
-                        printf("[AGENT] Execution denied by user.\n");
-                    }
-
-                } else if (tag == TI_TAG_THINK) {
-                    /* Hidden reasoning — logged but not printed to user */
-                    (void)tag_buf;
-
-                } else if (tag == TI_TAG_SAVE_MEMORY) {
-                    if (rag && rag->enabled) {
-                        handle_save_memory(tag_buf, rag, cfg, w, s, tok, tp);
-                    } else {
-                        printf("[AGENT] <save_memory> (RAG disabled): %s\n", tag_buf);
-                    }
-
-                } else if (tag == TI_TAG_SEARCH_MEMORY) {
-                    if (rag && rag->enabled) {
-                        handle_search_memory(tag_buf, rag, cfg, w, s, tok, tp);
-                    } else {
-                        printf("[AGENT] <search_memory> (RAG disabled): %s\n", tag_buf);
-                    }
-
-                } else {
-                    printf("[AGENT] Tag %d: %s\n", tag, tag_buf);
-                }
-
-                fflush(stdout);
-            }
-        }
-
-        prev_token = next;
-        if (pos < n_prompt - 1) next = prompt_tokens[pos + 1];
-
-        /* EOS check: stop on any token in the tokenizer's eos_list.
-         * No hardcoded token IDs — all EOS come from vocab scan / GGUF metadata. */
-        if (pos >= n_prompt - 1) {
-            if (tokenizer_is_eog(tok, next, NULL)   /* raw prompt: declared EOG set */) break;
+            if (off < (int)sizeof(buf)) snprintf(buf + off, sizeof(buf) - (size_t)off, "</result>");
         }
     }
+    fflush(stdout);
+    /* Tool output and memories are untrusted text: the tokenizer keeps their
+     * control-token strings as text when the round renders the prompt. */
+    return buf[0] ? conv_append(a, buf) : 0;
+}
 
-    free(prompt_tokens);
+int run_agent_loop(CliApp *app, const AgentModel *m, const char *prompt) {
+    if (!m || !m->cfg || !m->w || !m->s || !m->tok) return -1;
+    Agent a;
+    memset(&a, 0, sizeof(a));
+    a.m = m;
+    PrefixCache pc;
+    memset(&pc, 0, sizeof(pc));
+    (void)prefix_cache_init(&pc, m->s->max_seq_len);
+    int rc = conv_append(&a, prompt ? prompt : "");
+    ti_init();
+    m->s->current_pos = 0;
+    while (rc == 0) {
+        a.tag = TI_TAG_NONE;
+        GenerationParams gp = *m->gp;
+        gp.raw_prompt = true;
+        gp.max_tokens = m->max_tokens - a.generated;
+        GenerationStats st;
+        memset(&st, 0, sizeof(st));
+        AgentGen g = { &a, &pc };
+        if (gp.max_tokens <= 0) break;
+        if (cli_job_run(app, agent_gen_job, &g, &gp, agent_piece, &a, &st) != 0) { rc = -1; break; }
+        if (st.finish_reason == GEN_FINISH_ERROR && a.tag == TI_TAG_NONE) {
+            fprintf(stderr, "\n[AGENT] the generation failed%s; stopping\n",
+                    dist_plan_failed() ? " (a --remote-layers worker failed)" : "");
+            rc = -1;
+            break;
+        }
+        if (a.tag == TI_TAG_NONE) break;   /* the model finished, or the budget is spent */
+        rc = handle_tag(app, &a);
+    }
+    prefix_cache_free(&pc);
+    free(a.conv);
     printf("\n");
     fflush(stdout);
-    return 0;
+    return rc;
 }

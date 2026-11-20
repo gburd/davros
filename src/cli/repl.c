@@ -63,7 +63,7 @@ static void print_memory_list(RagContext *rag) {
 /* Every forward pass of a REPL line runs on the engine's device thread as an
  * exclusive job (cli/cli_app.h); the REPL's own proc only reads lines and
  * renders text. ReplWork names what the job does. */
-typedef enum { RW_GENERATE, RW_RETRIEVE, RW_SEARCH, RW_SAVE, RW_AGENT } ReplWorkKind;
+typedef enum { RW_GENERATE, RW_RETRIEVE, RW_SEARCH, RW_SAVE } ReplWorkKind;
 
 typedef struct {
     ReplWorkKind        kind;
@@ -105,10 +105,6 @@ static void repl_job(EngineJob *job, void *arg) {
     case RW_SAVE:
         rw->rc = auto_save_memory(rw->text, &rw->rag->db, rw->p, rw->w, &rw->rag->emb, rw->t, rw->tp);
         break;
-    case RW_AGENT:
-        rw->rc = run_agent_loop(rw->text, rw->p, rw->w, rw->s, rw->t, rw->tp, a->max_tokens,
-                                a->temperature, a->top_p, rw->rag);
-        break;
     }
 }
 
@@ -124,8 +120,8 @@ static void repl_run(CliApp *app, ReplWork *rw, ReplWorkKind kind, const char *t
         fprintf(stderr, "[REPL] the engine did not run the request\n");
 }
 
-static void repl_piece(const char *piece, void *ud) {
-    (void)repl_token_callback(piece, ud);
+static int repl_piece(const char *piece, void *ud) {
+    return repl_token_callback(piece, ud);
 }
 
 /* fgets on the blocking pool: the REPL's proc parks instead of holding the
@@ -258,7 +254,10 @@ void run_repl(CliApp *app, Config *p, TransformerWeights *w,
         /* /agent <prompt> */
         if (strncmp(line, "/agent ", 7) == 0 || strcmp(line, "/agent") == 0) {
             const char *agent_prompt = (strncmp(line, "/agent ", 7) == 0) ? (line + 7) : "";
-            repl_run(app, &rw, RW_AGENT, agent_prompt, NULL, NULL);
+            GenerationParams agp;
+            args_fill_gen_params(args, &agp);
+            AgentModel am = { p, w, mc, s, t, tp, &agp, args->max_tokens, rag };
+            (void)run_agent_loop(app, &am, agent_prompt);
             continue;
         }
 

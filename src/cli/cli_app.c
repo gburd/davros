@@ -119,9 +119,12 @@ static void cancel_job(CliApp *app, CliJob *cj) {
     (void)xtc_send(engine_lookup(&app->sh), &m, sizeof(m));
 }
 
-static void deliver_pieces(const char *p, size_t len, CliPieceFn on_piece, void *ud) {
+/* Returns non-zero when on_piece asked to cancel. */
+static int deliver_pieces(const char *p, size_t len, CliPieceFn on_piece, void *ud) {
+    int stop = 0;
     for (const char *e = p + len; p < e; p += strnlen(p, (size_t)(e - p)) + 1)
-        if (on_piece && *p) on_piece(p, ud);
+        if (on_piece && *p && on_piece(p, ud)) stop = 1;
+    return stop;
 }
 
 /* Waits for the job's hand-back, delivering its pieces and turning a
@@ -144,7 +147,7 @@ static int wait_job(CliApp *app, CliJob *cj, xtc_pid_t eng, CliPieceFn on_piece,
                     if (xtc_pid_is_none(eng)) end = -1;
                 }
             } else if (kind == ENGINE_PIECES) {
-                deliver_pieces((const char *)msg + 1, sz - 1, on_piece, ud);
+                if (deliver_pieces((const char *)msg + 1, sz - 1, on_piece, ud)) cancel_job(app, cj);
             } else if ((kind == ENGINE_DONE || kind == ENGINE_REJECTED) && sz >= sizeof(EngineJobMsg) &&
                        ((EngineJobMsg *)msg)->job == &cj->job) {
                 end = kind == ENGINE_DONE ? 1 : 2;
