@@ -61,7 +61,8 @@ static const uint32_t MVQ_WR[MVQ_N] = { 2, 1, 1, 4, 4 };
 #define MVQ_LOCAL 128
 #define MVQ_KC 32    /* KC in matvec_q8.comp: the same for every NC (batch invariance) */
 
-enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2 };
+/* The shaders' weight types (PMatmul.wtype; kquant.glsl for 3 and 4). */
+enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2, WT_Q4K = 3, WT_Q6K = 4 };
 
 typedef struct {
     VkBuf *wq, *wk, *wv, *wo, *w1, *w2, *w3;
@@ -134,18 +135,96 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < 7; i++)
-            if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_Q8_0)
-                return "only F32, F16 and Q8_0 projection weights run on the GPU so far";
+            if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_Q8_0 &&
+                t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 && t[i] != WEIGHT_TYPE_Q6K)
+                return "only F32, F16, Q8_0, Q4_K and Q6_K projection weights run on the GPU so far";
     }
     if (!w->embd_f32 && !w->token_embedding_table) return "no embedding table";
     return NULL;
 }
 
-static int map_type(int t) { return t == WEIGHT_TYPE_F16 ? WT_F16 : t == WEIGHT_TYPE_Q8_0 ? WT_Q8_0 : WT_F32; }
+static int map_type(int t) {
+    switch (t) {
+    case WEIGHT_TYPE_F16: return WT_F16;
+    case WEIGHT_TYPE_Q8_0: return WT_Q8_0;
+    case WEIGHT_TYPE_Q4K: case WEIGHT_TYPE_Q4K_X8: return WT_Q4K;
+    case WEIGHT_TYPE_Q6K: return WT_Q6K;
+    default: return WT_F32;
+    }
+}
 
 static size_t weight_bytes(int wt, int n, int d) {
     size_t e = (size_t)n * (size_t)d;
     return wt == WT_F16 ? e * 2 : wt == WT_Q8_0 ? (e / 32) * 34 : e * 4;
+}
+
+void vk_q4k_unpack_x8(unsigned char *dst, const unsigned char *src, int n, int d) {
+    int nb = n / 256;
+    for (int g = 0; g < d / 8; g++)
+        for (int b = 0; b < nb; b++) {
+            const unsigned char *x = src + ((size_t)g * nb + b) * 1152;
+            for (int r = 0; r < 8; r++) {
+                unsigned char *o = dst + ((size_t)(g * 8 + r) * nb + b) * 144;
+                memcpy(o, x + 2 * r, 2);          /* d */
+                memcpy(o + 2, x + 16 + 2 * r, 2); /* dmin */
+                for (int q = 0; q < 16; q++) memcpy(o + 16 + 8 * q, x + 128 + 64 * q + 8 * r, 8);
+                /* 6-bit (scale, min) of sub-blocks 0-3 and 4-7, in the
+                 * row-major 12-byte form: see tn_q4k_repack_x8. */
+                unsigned char sc[8], mn[8];
+                for (int h = 0; h < 2; h++)
+                    for (int i = 0; i < 4; i++) {
+                        const unsigned char *s = x + 32 + 48 * h + 12 * i;
+                        int lo = r & 3, hi4 = r >= 4;
+                        unsigned s6 = hi4 ? (unsigned)((s[8 + lo] & 15) | ((s[lo] >> 6) << 4)) : (unsigned)(s[lo] & 63);
+                        unsigned m6 = hi4 ? (unsigned)((s[8 + lo] >> 4) | ((s[4 + lo] >> 6) << 4)) : (unsigned)(s[4 + lo] & 63);
+                        sc[4 * h + i] = (unsigned char)s6;
+                        mn[4 * h + i] = (unsigned char)m6;
+                    }
+                unsigned char *k = o + 4;
+                for (int i = 0; i < 4; i++) {
+                    k[i] = (unsigned char)(sc[i] | ((sc[4 + i] >> 4) << 6));
+                    k[4 + i] = (unsigned char)(mn[i] | ((mn[4 + i] >> 4) << 6));
+                    k[8 + i] = (unsigned char)((sc[4 + i] & 15) | ((mn[4 + i] & 15) << 4));
+                }
+            }
+        }
+}
+
+/* An f16's value (the module links nothing of davros). */
+static float half_to_float(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, mant = h & 0x3ffu, u;
+    if (e == 0x1f) u = sign | 0x7f800000u | (mant << 13);
+    else if (e != 0) u = sign | ((e + 112) << 23) | (mant << 13);
+    else if (mant == 0) u = sign;
+    else {                                   /* subnormal: normalise */
+        e = 113;
+        while (!(mant & 0x400u)) { mant <<= 1; e--; }
+        u = sign | (e << 23) | ((mant & 0x3ffu) << 13);
+    }
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/* Q6_K [d rows][n/256 blocks of (ql 128, qh 64, 16 int8 scales, f16 d)]
+ * -> [d][n/256] x 192 bytes of quants, then [d][n/256] x (16 scales, f32
+ * d): aligned 16-byte quant loads in the shaders (kquant.glsl). */
+static unsigned char *q6k_split(const unsigned char *src, int n, int d, size_t *bytes) {
+    size_t nb = (size_t)d * (size_t)(n / 256);
+    unsigned char *h = (unsigned char *)malloc(nb * 212);
+    if (!h) return NULL;
+    for (size_t i = 0; i < nb; i++) {
+        const unsigned char *b = src + i * 210;
+        memcpy(h + i * 192, b, 192);
+        unsigned char *t = h + nb * 192 + i * 20;
+        memcpy(t, b + 192, 16);
+        uint16_t f16;
+        memcpy(&f16, b + 208, 2);
+        float f = half_to_float(f16);
+        memcpy(t + 16, &f, 4);
+    }
+    *bytes = nb * 212;
+    return h;
 }
 
 /* Q8_0 [d rows][n/32 blocks of (f16 scale, 32 int8)] -> [d][n] int8 quants,
@@ -176,8 +255,28 @@ static VkBuf *upload(VkModel *m, const void *src, size_t bytes) {
     return b;
 }
 
-static VkBuf *upload_w(VkModel *m, const void *src, int wt, int n, int d) {
-    return wt == WT_Q8_0 ? upload_q8_0(m, src, n, d) : upload(m, src, weight_bytes(wt, n, d));
+/* One projection of the loader's type t as the shaders' type wt. */
+static VkBuf *upload_w(VkModel *m, const void *src, int t, int wt, int n, int d) {
+    if (wt == WT_Q8_0) return upload_q8_0(m, src, n, d);
+    if (t == WEIGHT_TYPE_Q4K) return upload(m, src, (size_t)d * (size_t)(n / 256) * 144);
+    if (t == WEIGHT_TYPE_Q4K_X8) {
+        size_t bytes = (size_t)d * (size_t)(n / 256) * 144;
+        unsigned char *h = (unsigned char *)malloc(bytes);
+        if (!h) return NULL;
+        vk_q4k_unpack_x8(h, (const unsigned char *)src, n, d);
+        VkBuf *b = upload(m, h, bytes);
+        free(h);
+        return b;
+    }
+    if (wt == WT_Q6K) {
+        size_t bytes = 0;
+        unsigned char *h = q6k_split((const unsigned char *)src, n, d, &bytes);
+        if (!h) return NULL;
+        VkBuf *b = upload(m, h, bytes);
+        free(h);
+        return b;
+    }
+    return upload(m, src, weight_bytes(wt, n, d));
 }
 
 static VkBuf *scratch(VkModel *m, size_t bytes) {
@@ -391,13 +490,13 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         y->tq = map_type(w->wq_type[l]); y->tk = map_type(w->wk_type[l]); y->tv = map_type(w->wv_type[l]);
         y->to = map_type(w->wo_type[l]); y->t1 = map_type(w->w1_type[l]); y->t2 = map_type(w->w2_type[l]);
         y->t3 = map_type(w->w3_type[l]);
-        y->wq = upload_w(m, w->wq[l], y->tq, dim, dim);
-        y->wk = upload_w(m, w->wk[l], y->tk, dim, kvd);
-        y->wv = upload_w(m, w->wv[l], y->tv, dim, kvd);
-        y->wo = upload_w(m, w->wo[l], y->to, dim, dim);
-        y->w1 = upload_w(m, w->w1[l], y->t1, dim, hid);
-        y->w2 = upload_w(m, w->w2[l], y->t2, hid, dim);
-        y->w3 = upload_w(m, w->w3[l], y->t3, dim, hid);
+        y->wq = upload_w(m, w->wq[l], w->wq_type[l], y->tq, dim, dim);
+        y->wk = upload_w(m, w->wk[l], w->wk_type[l], y->tk, dim, kvd);
+        y->wv = upload_w(m, w->wv[l], w->wv_type[l], y->tv, dim, kvd);
+        y->wo = upload_w(m, w->wo[l], w->wo_type[l], y->to, dim, dim);
+        y->w1 = upload_w(m, w->w1[l], w->w1_type[l], y->t1, dim, hid);
+        y->w2 = upload_w(m, w->w2[l], w->w2_type[l], y->t2, hid, dim);
+        y->w3 = upload_w(m, w->w3[l], w->w3_type[l], y->t3, dim, hid);
         y->rms_att = upload(m, w->rms_att_weight[l], (size_t)dim * 4);
         y->rms_ffn = upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
         if (w->bq && w->bq[l]) y->bq = upload(m, w->bq[l], (size_t)dim * 4);
@@ -413,6 +512,12 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
              * same weights on the GPU, half the bytes of an F16 copy. */
             m->wcls = upload_q8_0(m, w->wcls_raw, dim, m->vocab);
             m->tcls = WT_Q8_0;
+        } else if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q6_K) {
+            m->wcls = upload_w(m, w->wcls_raw, WEIGHT_TYPE_Q6K, WT_Q6K, dim, m->vocab);
+            m->tcls = WT_Q6K;
+        } else if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q4_K) {
+            m->wcls = upload_w(m, w->wcls_raw, WEIGHT_TYPE_Q4K, WT_Q4K, dim, m->vocab);
+            m->tcls = WT_Q4K;
         } else {
             m->wcls = upload_cls(m);
             m->tcls = WT_F16;

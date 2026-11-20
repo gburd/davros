@@ -123,7 +123,7 @@ VK_MOD_OBJS := $(patsubst src/%.c,build/vkmod/%.o,$(wildcard src/gpu/*.c)) \
 # What a test that drives vk_* directly links besides $(LIB_OBJS).
 VK_TEST_OBJS := $(VK_MOD_OBJS)
 
-build/gpu/%.spv: src/gpu/shaders/%.comp src/gpu/shaders/common.glsl
+build/gpu/%.spv: src/gpu/shaders/%.comp src/gpu/shaders/common.glsl src/gpu/shaders/kquant.glsl
 	@mkdir -p $(dir $@)
 	$(GLSLC) --target-env=vulkan1.2 $(if $(findstring _cm,$*),,-O) -Isrc/gpu/shaders -o $@ $<
 

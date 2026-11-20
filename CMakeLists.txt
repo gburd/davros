@@ -548,7 +548,8 @@ elseif(DAVROS_VULKAN)
         add_custom_command(OUTPUT ${SPV}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/gpu
             COMMAND ${GLSLC} --target-env=vulkan1.2 ${SH_OPT} -I${CMAKE_SOURCE_DIR}/src/gpu/shaders -o ${SPV} ${SH}
-            DEPENDS ${SH} ${CMAKE_SOURCE_DIR}/src/gpu/shaders/common.glsl)
+            DEPENDS ${SH} ${CMAKE_SOURCE_DIR}/src/gpu/shaders/common.glsl
+                    ${CMAKE_SOURCE_DIR}/src/gpu/shaders/kquant.glsl)
         list(APPEND DAVROS_SPVS ${SPV})
     endforeach()
     add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c ${CMAKE_BINARY_DIR}/gpu/gpu/vk_shaders.h

@@ -4,7 +4,8 @@
  * device works (llvmpipe in CI). DAVROS_VK_DEVICE=n picks a device.
  *
  * matvec (rows <= 16), the tiled matmul and, where the device has
- * cooperative matrices, matmul_cm, for F32, F16 and repacked Q8_0 weights,
+ * cooperative matrices, matmul_cm, for F32, F16, repacked Q8_0, Q4_K and
+ * Q6_K weights (the K-quants against the CPU's GGUF dequantizers),
  * with sizes that leave partial tiles at every edge, plain and
  * accumulating. matmul_cm rounds its inputs to f16, so its reference rounds
  * them too; with that the kernels must agree to float accumulation error.
@@ -16,6 +17,7 @@
  * it, alone or with 15 other rows (2026-11-15).
  */
 #include "test_harness.h"
+#include "core/gguf_quant.h"
 #include "gpu/vk.h"
 
 #include <math.h>
@@ -52,8 +54,16 @@ static float from_f16(uint16_t h) {
 }
 static float r16(float f) { return from_f16(to_f16(f)); }
 
+/* Shader weight types 3 and 4 (kquant.glsl): Q4_K blocks as in GGUF;
+ * Q6_K as GGUF blocks of 210 bytes on the host, uploaded split in two
+ * planes (q6k_planes). Their values come from the CPU's dequantizers. */
+#define WT_Q4K 3
+#define WT_Q6K 4
+static float *kq_deq;   /* make_w's K-quant matrix, dequantized, [d][n] */
+
 /* Weight j, element k as the kernels see it. */
 static float wval(int wt, const void *w, int n, int d, int j, int k) {
+    if (wt >= WT_Q4K) return kq_deq[(size_t)j * n + k];
     if (wt == 0) return ((const float *)w)[(size_t)j * n + k];
     if (wt == 1) return from_f16(((const uint16_t *)w)[(size_t)j * n + k]);
     const int8_t *q = (const int8_t *)w;
@@ -63,10 +73,48 @@ static float wval(int wt, const void *w, int n, int d, int j, int k) {
 
 static size_t wbytes(int wt, int n, int d) {
     size_t e = (size_t)n * d;
+    if (wt == WT_Q4K) return e / 256 * 144;
+    if (wt == WT_Q6K) return e / 256 * 210;
     return wt == 0 ? e * 4 : wt == 1 ? e * 2 : e + (size_t)d * (n / 32) * 2;
 }
 
+/* A random Q4_K or Q6_K matrix: random quants and scales, block scales
+ * small enough that the products stay well inside f16 (matmul_cm). */
+static void *make_kq(int wt, int n, int d) {
+    size_t nb = (size_t)n * d / 256, bb = wt == WT_Q4K ? 144 : 210;
+    unsigned char *w = (unsigned char *)malloc(nb * bb);
+    for (size_t i = 0; i < nb * bb; i++) { rng = rng * 1664525u + 1013904223u; w[i] = (unsigned char)(rng >> 24); }
+    for (size_t b = 0; b < nb; b++) {
+        unsigned char *k = w + b * bb;
+        uint16_t s0 = to_f16(0.002f + 0.002f * (frand() + 1.0f)), s1 = to_f16(0.004f * (frand() + 1.0f));
+        if (wt == WT_Q4K) { memcpy(k, &s0, 2); memcpy(k + 2, &s1, 2); }
+        else memcpy(k + 208, &s0, 2);
+    }
+    free(kq_deq);
+    kq_deq = (float *)malloc((size_t)n * d * sizeof(float));
+    if (wt == WT_Q4K) gguf_dequant_q4_k(kq_deq, w, (size_t)n * d);
+    else gguf_dequant_q6_k(kq_deq, w, (size_t)n * d);
+    return w;
+}
+
+/* Q6_K blocks into the device layout (vk_model.c q6k_split): the 192
+ * quant bytes of every block, then per block 16 scales and the f32 d. */
+static void *q6k_planes(const void *w, int n, int d) {
+    size_t nb = (size_t)n * d / 256;
+    unsigned char *h = (unsigned char *)malloc(nb * 212);
+    const unsigned char *s = (const unsigned char *)w;
+    for (size_t i = 0; i < nb; i++) {
+        memcpy(h + i * 192, s + i * 210, 192);
+        memcpy(h + nb * 192 + i * 20, s + i * 210 + 192, 16);
+        uint16_t f; memcpy(&f, s + i * 210 + 208, 2);
+        float v = from_f16(f);
+        memcpy(h + nb * 192 + i * 20 + 16, &v, 4);
+    }
+    return h;
+}
+
 static void *make_w(int wt, int n, int d) {
+    if (wt >= WT_Q4K) return make_kq(wt, n, d);
     void *w = malloc(wbytes(wt, n, d));
     for (size_t i = 0; i < (size_t)n * d; i++) {
         if (wt == 0) ((float *)w)[i] = frand();
@@ -87,9 +135,12 @@ static double run(VkCtx *vk, VkPipe *pipe, int kind, int wt, int n, int d, int r
     float *o0 = (float *)malloc((size_t)rows * d * 4);
     for (int i = 0; i < rows * n; i++) x[i] = frand();
     for (int i = 0; i < rows * d; i++) o0[i] = frand();
-    VkBuf *bw = vk_buf_new(vk, wbytes(wt, n, d), 0), *bx = vk_buf_new(vk, (size_t)rows * n * 4, 0);
+    size_t wb = wt == WT_Q6K ? (size_t)n * d / 256 * 212 : wbytes(wt, n, d);
+    void *wdev = wt == WT_Q6K ? q6k_planes(w, n, d) : w;
+    VkBuf *bw = vk_buf_new(vk, wb, 0), *bx = vk_buf_new(vk, (size_t)rows * n * 4, 0);
     VkBuf *bo = vk_buf_new(vk, (size_t)rows * d * 4, 0);
-    vk_upload(vk, bw, 0, w, wbytes(wt, n, d));
+    vk_upload(vk, bw, 0, wdev, wb);
+    if (wdev != w) free(wdev);
     vk_upload(vk, bx, 0, x, (size_t)rows * n * 4);
     vk_upload(vk, bo, 0, o0, (size_t)rows * d * 4);
     PMatmul p = { vk_buf_addr(bw), vk_buf_addr(bx), vk_buf_addr(bo), (uint32_t)n, (uint32_t)d,
@@ -236,12 +287,15 @@ int main(void) {
     VkPipe *pc = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), big, 6) : NULL;
     VkPipe *ps = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), small, 6) : NULL;
     TEST_ASSERT(pv && pm && ((pc && ps) || !vk_has_coopmat(vk)), "pipelines");
-    static const char *wn[3] = { "f32", "f16", "q8_0" };
+    static const char *wn[5] = { "f32", "f16", "q8_0", "q4_k", "q6_k" };
     /* n multiple of 32; d and rows leave partial tiles (64/128-wide, 16-row matvec groups). */
     static const int shapes[][3] = { { 96, 70, 1 }, { 64, 200, 5 }, { 160, 33, 16 }, { 128, 130, 17 }, { 96, 257, 70 }, { 64, 130, 200 } };
-    for (int wt = 0; wt < 3; wt++)
-        for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
-            int n = shapes[s][0], d = shapes[s][1], rows = shapes[s][2];
+    /* K-quants: n % 256 == 0, and two or three super-blocks per row. */
+    static const int kshapes[][3] = { { 256, 70, 1 }, { 512, 33, 5 }, { 256, 130, 17 }, { 768, 257, 70 }, { 512, 130, 200 } };
+    for (int wt = 0; wt < 5; wt++)
+        for (size_t s = 0; s < (wt < 3 ? sizeof(shapes) / sizeof(shapes[0]) : sizeof(kshapes) / sizeof(kshapes[0])); s++) {
+            const int *sh = wt < 3 ? shapes[s] : kshapes[s];
+            int n = sh[0], d = sh[1], rows = sh[2];
             for (int acc = 0; acc < 2; acc++) {
                 char what[96];
                 if (rows <= 16) {
@@ -278,6 +332,7 @@ int main(void) {
         printf("  (no integer dot products or subgroup size control on this device) matvec_q8 skipped\n");
     }
     vk_pipe_free(vk, pv); vk_pipe_free(vk, pm); vk_pipe_free(vk, pc); vk_pipe_free(vk, ps);
+    free(kq_deq);
     vk_close(vk);
     TEST_SUMMARY();
 #endif

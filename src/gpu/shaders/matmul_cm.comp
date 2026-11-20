@@ -7,11 +7,12 @@
 // TM x TN matrices. The host picks the shape by row count: small tiles for
 // decode-sized batches (more workgroups), large ones for prefill. Used only
 // when the device has that configuration and subgroups of 32. Weight
-// layouts as in matvec.comp; n % 32 == 0. Inputs are rounded to f16 (as
+// layouts as in matvec.comp; n % 32 == 0 (n % 256 for K-quants). Inputs are rounded to f16 (as
 // llama.cpp's coopmat path does).
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #include "common.glsl"
+#include "kquant.glsl"
 layout(local_size_x_id = 0) in;          // LOCAL = WM * WN * 32
 layout(constant_id = 1) const uint WM = 2;
 layout(constant_id = 2) const uint WN = 4;
@@ -58,7 +59,9 @@ void main() {
             [[unroll]] for (uint e = 0; e < 4; e++) w[e] = vec4(0.0);
             uint j = j0 + wr;
             if (j < p.d) {
-                if (p.wtype == 2) {
+                if (p.wtype >= 3) {
+                    kq_load16(p.w, p.wtype, p.n, p.d, j, k0 + wk, w);
+                } else if (p.wtype == 2) {
                     uvec4 q = U4Buf(p.w + uint64_t(j) * p.n + k0 + wk).v[0];
                     float s = float(F16Buf(p.w + uint64_t(p.d) * p.n + (uint64_t(j) * (p.n / 32u) + k0 / 32u) * 2u).v[0]);
                     w[0] = s * i8x4(q.x); w[1] = s * i8x4(q.y); w[2] = s * i8x4(q.z); w[3] = s * i8x4(q.w);

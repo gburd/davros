@@ -29,6 +29,8 @@
 #include "test_harness.h"
 #include "backend/backend.h"
 #include "cli/model_load.h"
+#include "core/gguf_quant.h"
+#include "core/gguf_reader.h"
 #include "gpu/vk.h"
 #include "gpu/vk_model.h"
 #include "math/simd_dispatch.h"
@@ -78,6 +80,103 @@ static double rel_l2(const float *a, const float *b, int n) {
     double num = 0, den = 0;
     for (int i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
     return sqrt(num / (den > 0 ? den : 1));
+}
+
+/* The CPU's reference weights (2026-11-19). For F32, F16 and Q8_0 models,
+ * the model's own (the CPU runs Q8_0 on F32 activations here, as the GPU
+ * does). The CPU's K-quant kernels round activations to 8 bits (Q8_K), which
+ * moves SmolLM2-1.7B Q4_K_M's logits at its first position by 2.1 relative
+ * L2 from the same weights in F32, against 2e-3 for the GPU: so for a model
+ * with Q4_K or Q6_K projections the reference is a copy with those
+ * projections dequantized to F32. A K-quant classifier becomes a BF16 table
+ * on both sides (the GPU's copy of a BF16 head is exact in F16), so the
+ * comparison measures the projections; test_vk_ops checks the K-quant
+ * kernels themselves, the head's included. */
+static TransformerWeights R;
+static int built;
+static tn_u16 *bf_head;   /* the K-quant head as BF16, shared with M's weights */
+
+static const TransformerWeights *cpu_weights(LoadedModel *M) {
+    TransformerWeights *w = &M->weights;
+    if (built) return built > 0 ? &R : w;
+    built = -1;
+    const Config *c = &M->config;
+    int L = c->n_layers, dim = c->dim, hid = c->hidden_dim, kvd = dim / c->n_heads * c->n_kv_heads;
+    int kq = 0;
+    for (int l = 0; l < L; l++) {
+        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+        for (int i = 0; i < 7; i++)
+            kq |= t[i] == WEIGHT_TYPE_Q4K || t[i] == WEIGHT_TYPE_Q4K_X8 || t[i] == WEIGHT_TYPE_Q6K;
+    }
+    if (!kq) return w;
+    R = *w;
+    tn_i8 ***fs[7] = { &R.wq, &R.wk, &R.wv, &R.wo, &R.w1, &R.w2, &R.w3 };
+    int **ts[7] = { &R.wq_type, &R.wk_type, &R.wv_type, &R.wo_type, &R.w1_type, &R.w2_type, &R.w3_type };
+    const int ns[7] = { dim, dim, dim, dim, dim, hid, dim }, ds[7] = { dim, kvd, kvd, dim, hid, dim, hid };
+    for (int i = 0; i < 7; i++) {
+        tn_i8 **src = *fs[i];
+        const int *st = *ts[i];
+        *fs[i] = (tn_i8 **)calloc((size_t)L, sizeof(tn_i8 *));
+        *ts[i] = (int *)calloc((size_t)L, sizeof(int));
+        for (int l = 0; l < L; l++) {
+            size_t e = (size_t)ns[i] * ds[i];
+            (*fs[i])[l] = src[l];
+            (*ts[i])[l] = st[l];
+            if (st[l] != WEIGHT_TYPE_Q4K && st[l] != WEIGHT_TYPE_Q4K_X8 && st[l] != WEIGHT_TYPE_Q6K) continue;
+            float *f = (float *)malloc(e * sizeof(float));
+            if (st[l] == WEIGHT_TYPE_Q6K) gguf_dequant_q6_k(f, src[l], e);
+            else if (st[l] == WEIGHT_TYPE_Q4K) gguf_dequant_q4_k(f, src[l], e);
+            else {
+                unsigned char *q = (unsigned char *)malloc(e / 256 * 144);
+                vk_q4k_unpack_x8(q, (const unsigned char *)src[l], ns[i], ds[i]);
+                gguf_dequant_q4_k(f, q, e);
+                free(q);
+            }
+            (*fs[i])[l] = (tn_i8 *)f;
+            (*ts[i])[l] = WEIGHT_TYPE_F32;
+        }
+    }
+    if (w->wcls_raw && (w->wcls_raw_type == GGUF_TYPE_Q4_K || w->wcls_raw_type == GGUF_TYPE_Q6_K)) {
+        size_t e = (size_t)c->vocab_size * dim;
+        float *f = (float *)malloc(e * sizeof(float));
+        if (w->wcls_raw_type == GGUF_TYPE_Q6_K) gguf_dequant_q6_k(f, w->wcls_raw, e);
+        else gguf_dequant_q4_k(f, w->wcls_raw, e);
+        tn_u16 *bf = (tn_u16 *)malloc(e * sizeof(tn_u16));
+        for (size_t i = 0; i < e; i++) {
+            uint32_t u;
+            memcpy(&u, &f[i], 4);
+            bf[i] = (tn_u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   /* round to nearest even */
+        }
+        free(f);
+        bf_head = bf;
+        w->wcls_raw = NULL;     /* the GPU's head: the same table */
+        w->wcls = bf;
+        R.wcls_raw = NULL;
+        R.wcls = bf;
+    }
+    built = 1;
+    printf("  (K-quant projections: the CPU reference runs them dequantized to F32)\n");
+    return &R;
+}
+
+/* Frees cpu_weights' copies (before loaded_model_free; M's wcls goes back
+ * to NULL, as the loader left it with a raw head). */
+static void cpu_weights_free(LoadedModel *M) {
+    if (built > 0) {
+        TransformerWeights *w = &M->weights;
+        tn_i8 **fs[7] = { R.wq, R.wk, R.wv, R.wo, R.w1, R.w2, R.w3 };
+        tn_i8 **orig[7] = { w->wq, w->wk, w->wv, w->wo, w->w1, w->w2, w->w3 };
+        int *ts[7] = { R.wq_type, R.wk_type, R.wv_type, R.wo_type, R.w1_type, R.w2_type, R.w3_type };
+        for (int i = 0; i < 7; i++) {
+            for (int l = 0; l < M->config.n_layers; l++)
+                if (fs[i][l] != orig[i][l]) free(fs[i][l]);
+            free(fs[i]);
+            free(ts[i]);
+        }
+        if (bf_head && w->wcls == bf_head) w->wcls = NULL;
+        free(bf_head);
+    }
+    built = 0;
 }
 
 /* Bound on max |GPU - CPU| over a step's logits, as a fraction of the
@@ -130,7 +229,7 @@ static void part8_run(VkModel *g, LoadedModel *M, ThreadPool *tp, const int *tok
         int t = p < 8 ? toks[p] : gt, slot = 0;
         unsigned char want = 1;
         TEST_ASSERT(vk_model_forward(g, &t, &p, &slot, &want, 1, gl) == 0, "gpu step (F16 KV)");
-        const float *cl = transformer_forward(t, p, &M->config, &M->weights, M->state, &M->moe_config, tp);
+        const float *cl = transformer_forward(t, p, &M->config, cpu_weights(M), M->state, &M->moe_config, tp);
         cpu_kv_to_f16(M->state, &M->config, p);
         double e = max_diff(gl, cl, V);
         if (e > worst) worst = e;
@@ -256,11 +355,11 @@ static void part10_mixed_runs(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const i
     const int lone = 4649;
     M->state->current_pos = 0;
     for (int p = 0; p < 9; p++)
-        memcpy(ref0, transformer_forward(p < 8 ? toks[p] : lone, p, &M->config, &M->weights, M->state,
+        memcpy(ref0, transformer_forward(p < 8 ? toks[p] : lone, p, &M->config, cpu_weights(M), M->state,
                                          &M->moe_config, tp), (size_t)V * sizeof(float));
     M->state->current_pos = 0;
     for (int p = 0; p < 20; p++)
-        memcpy(ref1, transformer_forward(seq[p], p, &M->config, &M->weights, M->state, &M->moe_config, tp),
+        memcpy(ref1, transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state, &M->moe_config, tp),
                (size_t)V * sizeof(float));
     int tk[21], ps[21], sl[21];
     unsigned char wt[21];
@@ -313,6 +412,7 @@ int main(void) {
     memset(&M, 0, sizeof(M));
     TEST_ASSERT(load_gguf_model(&M, path, true, 0, tp, false) == TN_OK, "load model");
     const char *why = vk_model_supported(&M.config, &M.weights, &M.moe_config);
+    if (!why) (void)cpu_weights(&M);   /* before any upload: it changes a K-quant head */
     if (why) {
         printf("  (model not supported on the GPU: %s) skipped\n", why);
         loaded_model_free(&M); threadpool_destroy(tp); vk_close(vk);
@@ -323,7 +423,7 @@ int main(void) {
     TEST_ASSERT(gm != NULL, "upload the model");
     if (!gm) {
         printf("  %s\n", err);
-        loaded_model_free(&M); threadpool_destroy(tp); vk_close(vk);
+        cpu_weights_free(&M); loaded_model_free(&M); threadpool_destroy(tp); vk_close(vk);
         TEST_SUMMARY();
     }
     printf("  device memory: %.1f MB\n", (double)vk_model_device_bytes(gm) / 1e6);
@@ -338,7 +438,7 @@ int main(void) {
         int slot = 0;
         unsigned char want = 1;
         TEST_ASSERT(vk_model_forward(gm, &toks[p], &p, &slot, &want, 1, gl) == 0, "gpu step");
-        const float *cl = transformer_forward(toks[p], p, &M.config, &M.weights, M.state, &M.moe_config, tp);
+        const float *cl = transformer_forward(toks[p], p, &M.config, cpu_weights(&M), M.state, &M.moe_config, tp);
         double e = rel_l2(gl, cl, V);
         if (e > worst) worst = e;
         if (argmax(gl, V) != argmax(cl, V)) same_top = 0;
@@ -370,7 +470,7 @@ int main(void) {
         unsigned char want = 1;
         seq[p] = gt;
         TEST_ASSERT(vk_model_forward(gm, &gt, &p, &slot, &want, 1, gl) == 0, "gpu decode");
-        const float *c2 = transformer_forward(ct, p, &M.config, &M.weights, M.state, &M.moe_config, tp);
+        const float *c2 = transformer_forward(ct, p, &M.config, cpu_weights(&M), M.state, &M.moe_config, tp);
         gt = argmax(gl, V);
         ct = argmax(c2, V);
         if (gt != ct) { same = 0; printf("  diverged at position %d: gpu %d cpu %d\n", p, gt, ct); break; }
@@ -439,7 +539,7 @@ int main(void) {
             int n = 300 - p0 < 32 ? 300 - p0 : 32;
             for (int i = 0; i < n; i++) {
                 tk[i] = 100 + (p0 + i) % 500; ps[i] = p0 + i; s0[i] = 0; wt[i] = i == n - 1;
-                cl5 = transformer_forward(tk[i], p0 + i, &M.config, &M.weights, M.state, &M.moe_config, tp);
+                cl5 = transformer_forward(tk[i], p0 + i, &M.config, cpu_weights(&M), M.state, &M.moe_config, tp);
             }
             TEST_ASSERT(vk_model_forward(gm, tk, ps, s0, wt, n, gl) == 0, "gpu long-context step");
         }
@@ -484,14 +584,14 @@ int main(void) {
         if (g8 && ref) {
             M.state->current_pos = 0;
             for (int p = 0; p < 24; p++)
-                memcpy(ref + (size_t)p * V, transformer_forward(seq[p], p, &M.config, &M.weights, M.state, &M.moe_config, tp),
+                memcpy(ref + (size_t)p * V, transformer_forward(seq[p], p, &M.config, cpu_weights(&M), M.state, &M.moe_config, tp),
                        (size_t)V * sizeof(float));
             double kl_cpu = 0, kl_gpu = 0;
             int agree_cpu = 0, agree_gpu = 0;
             tn_q8_0_f32_activations = 0;
             M.state->current_pos = 0;
             for (int p = 0; p < 24; p++) {
-                const float *c7 = transformer_forward(seq[p], p, &M.config, &M.weights, M.state, &M.moe_config, tp);
+                const float *c7 = transformer_forward(seq[p], p, &M.config, cpu_weights(&M), M.state, &M.moe_config, tp);
                 kl_cpu += kl_div(ref + (size_t)p * V, c7, V) / 24;
                 agree_cpu += argmax(c7, V) == argmax(ref + (size_t)p * V, V);
             }
@@ -526,6 +626,7 @@ int main(void) {
     }
 
     free(gl);
+    cpu_weights_free(&M);
     loaded_model_free(&M);
     threadpool_destroy(tp);
     vk_close(vk);

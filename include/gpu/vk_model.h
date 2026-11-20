@@ -6,7 +6,8 @@
  * (2026-11-11, ROADMAP Stage 5, first slice).
  *
  * Supported: the generic dense path (Llama, SmolLM2, Qwen2/3-dense, Mistral)
- * with F32, F16 or Q8_0 projection weights, plain RoPE (NORM or NEOX, no
+ * with F32, F16, Q8_0, Q4_K or Q6_K projection weights (2026-11-19: the
+ * K-quants, as a Q4_K_M file has them), plain RoPE (NORM or NEOX, no
  * YaRN), optional Q/K/V bias, SiLU or ReLU^2 gate. Everything else stays on
  * the CPU (vk_model_supported says why).
  *
@@ -33,6 +34,13 @@ typedef struct VkModel VkModel;
  * the first vk_model_create: by the module's entry, or by a test that links
  * the objects. host must outlive every model. */
 void vk_model_set_host(const DvHost *host);
+
+/* Q4_K rows in the loader's x8-interleaved layout (TnQ4KX8Block, groups
+ * of 8 rows, math/matmul_q4k_x8.h) back into GGUF Q4_K blocks, 144 bytes
+ * per row and super-block: the inverse of tn_q4k_repack_x8, for a weight
+ * of d rows (d % 8 == 0) of n elements (n % 256 == 0). The upload uses it;
+ * the tests too. */
+void vk_q4k_unpack_x8(unsigned char *dst, const unsigned char *src, int n, int d);
 
 /* NULL when the model can be run on the device, else the reason. */
 const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc);

@@ -9,8 +9,10 @@
 // bandwidth-bound kernel); RPW is a spec constant. Input rows go NC at a
 // time (more loop, re-reading the workgroup's weight rows from cache).
 // Weights as uploaded by vk_model.c: Q8_0 repacked into [d][n] int8 quants
-// followed by [d][n/32] f16 scales; F16 and F32 row-major. n % 32 == 0.
+// followed by [d][n/32] f16 scales; F16 and F32 row-major; K-quants as
+// kquant.glsl. n % 32 == 0 (n % 256 for K-quants).
 #include "common.glsl"
+#include "kquant.glsl"
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint RPW = 4;
 
@@ -25,7 +27,11 @@ shared float part[NC][LOCAL];          // every thread's partial, per input row
 
 // Weights j, elements 16c .. 16c+15, as four vec4 (scale applied).
 void load_w(uint j, uint c, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w3) {
-    if (p.wtype == 2) {
+    if (p.wtype >= 3) {
+        vec4 o[4];
+        kq_load16(p.w, p.wtype, p.n, p.d, j, c * 16u, o);
+        w0 = o[0]; w1 = o[1]; w2 = o[2]; w3 = o[3];
+    } else if (p.wtype == 2) {
         uvec4 q = U4Buf(p.w + uint64_t(j) * p.n + uint64_t(c) * 16u).v[0];
         float s = float(F16Buf(p.w + uint64_t(p.d) * p.n + (uint64_t(j) * (p.n / 32u) + (c >> 1)) * 2u).v[0]);
         w0 = s * i8x4(q.x); w1 = s * i8x4(q.y); w2 = s * i8x4(q.z); w3 = s * i8x4(q.w);

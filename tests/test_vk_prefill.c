@@ -90,6 +90,13 @@ int main(void) {
     ThreadPool *tp = threadpool_create(4);
     static LoadedModel M;
     TEST_ASSERT(load_gguf_model(&M, path, true, 0, tp, false) == TN_OK, "load model");
+    {
+        /* Which projection formats the model has (layer 0 and its FFN down). */
+        const TransformerWeights *w = &M.weights;
+        printf("  layer 0 types (loader's): q %d k %d v %d o %d gate %d down %d up %d, head %s\n",
+               w->wq_type[0], w->wk_type[0], w->wv_type[0], w->wo_type[0], w->w1_type[0],
+               w->w2_type[0], w->w3_type[0], w->wcls_raw ? "raw" : "f16");
+    }
     const char *why = vk_model_supported(&M.config, &M.weights, &M.moe_config);
     if (why) printf("  (model not supported on the GPU: %s) skipped\n", why);
     else bench(vk, &M, n);

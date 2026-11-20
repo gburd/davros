@@ -3,8 +3,9 @@
 // (prefill chunks, large decode batches). Each workgroup computes a
 // BM x BN tile (weight rows x input rows) from BK-wide slices staged in
 // shared memory; each of the 256 threads keeps a 4 x 4 block of outputs.
-// Weight layouts as in matvec.comp; n % 32 == 0.
+// Weight layouts as in matvec.comp; n % 32 == 0 (n % 256 for K-quants).
 #include "common.glsl"
+#include "kquant.glsl"
 layout(local_size_x = 256) in;
 
 layout(push_constant, scalar) uniform P {
@@ -30,7 +31,12 @@ void main() {
     for (uint k0 = 0; k0 < p.n; k0 += BK) {
         vec4 wa = vec4(0.0), wb = vec4(0.0);
         if (jl < p.d) {
-            if (p.wtype == 2) {
+            if (p.wtype >= 3) {
+                vec4 o[4];
+                uint e = k0 + lp * 8u;
+                kq_load16(p.w, p.wtype, p.n, p.d, jl, e & ~15u, o);
+                wa = (e & 8u) != 0u ? o[2] : o[0]; wb = (e & 8u) != 0u ? o[3] : o[1];
+            } else if (p.wtype == 2) {
                 uvec2 q = U2Buf(p.w + uint64_t(jl) * p.n + k0 + lp * 8u).v[0];
                 float s = float(F16Buf(p.w + uint64_t(p.d) * p.n + (uint64_t(jl) * (p.n / 32u) + k0 / 32u) * 2u).v[0]);
                 wa = s * i8x4(q.x); wb = s * i8x4(q.y);
