@@ -272,6 +272,25 @@ static int one_shot_mode(CliApp *app, void *arg) {
     return 0;
 }
 
+/* The REPL as the CLI app's mode. */
+typedef struct {
+    CliArgs            *args;
+    Config             *p;
+    TransformerWeights *w;
+    RunState           *s;
+    const MoEConfig    *mc;
+    Tokenizer          *t;
+    ThreadPool         *tp;
+    RagContext         *rag;
+    DraftModel         *draft;
+} ReplRun;
+
+static int repl_mode(CliApp *app, void *arg) {
+    ReplRun *r = (ReplRun *)arg;
+    run_repl(app, r->p, r->w, r->mc, r->s, r->t, r->tp, r->args, r->rag, r->draft);
+    return dist_plan_failed() ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     {   /* GGUF tensor data is used in host byte order. */
         const char *be = tn_big_endian_host_error();
@@ -1156,9 +1175,10 @@ int main(int argc, char **argv) {
         exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, one_shot_mode, &os) : 1;
         printf("\n");
     } else {
-        run_repl(&p, &w, &mc, NULL, NULL, NULL, s, &t, tp, &args, rag_ok ? &rag : NULL,
-                 draft_active ? &draft_model : NULL);
-        if (dist_plan_failed()) exit_code = 1;
+        ReplRun rr = { &args, &p, &w, s, &mc, &t, tp, rag_ok ? &rag : NULL,
+                       draft_active ? &draft_model : NULL };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s };
+        exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, repl_mode, &rr) : 1;
     }
 
     if (dist_active) dist_plan_close(&dist_plan);
