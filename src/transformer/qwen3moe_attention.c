@@ -49,7 +49,9 @@ typedef struct {
     const float *q_all;
     float *out_all;
     int layer, n_tokens, head_dim, kv_mul, q_width, n_kv_h;
-    float inv_sqrt_hd;
+    float inv_sqrt_hd;   /* query scale (1/sqrt(head_dim) unless Config.attn_scale) */
+    float softcap;       /* scores -> softcap * tanh(score / softcap); 0 = none (Gemma 2) */
+    int window;          /* attend to the last `window` positions only; 0 = all (Gemma SWA) */
     int group;           /* query heads per item: 1, or kv_mul (a whole KV group) */
     int n_units;         /* n_heads / group */
     int att_stride;      /* floats per head in att (>= every row's valid context) */
@@ -85,13 +87,15 @@ static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
     float *out0 = a->out_all + (size_t)k * a->q_width + (size_t)h0 * head_dim;
     float *att = a->att + (size_t)thread_id * (size_t)g * (size_t)a->att_stride;
     const int valid_ctx = sw_valid_count(&s->sw, tok_pos);
+    /* A sliding-window layer reads only the last a->window of them. */
+    const int t0 = a->window > 0 && valid_ctx > a->window ? valid_ctx - a->window : 0;
     /* Without a sliding-window wrap the t-th attended position is t, and
      * rows follow one another to the end of t's block (paged) or of the
      * context: one row lookup per run, as attention.c's head_rows. */
     const int linear = tok_pos < s->sw.window_size;
 
     /* Step 1: scores of every head in the group, one K row at a time. */
-    for (int t = 0; t < valid_ctx; ) {
+    for (int t = t0; t < valid_ctx; ) {
         int n = 1;
         const float *krow;
         if (linear) {
@@ -107,11 +111,19 @@ static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
                 att[(size_t)j * a->att_stride + t] =
                     tn_vec_dot(q0 + (size_t)j * head_dim, krow, head_dim) * a->inv_sqrt_hd;
     }
-    for (int j = 0; j < g; j++) tn_softmax(att + (size_t)j * a->att_stride, valid_ctx);
+    if (a->softcap > 0.0f) {
+        const float c = a->softcap, inv = 1.0f / a->softcap;
+        for (int j = 0; j < g; j++)
+            for (int t = t0; t < valid_ctx; t++) {
+                float *sc = &att[(size_t)j * a->att_stride + t];
+                *sc = c * tanhf(*sc * inv);
+            }
+    }
+    for (int j = 0; j < g; j++) tn_softmax(att + (size_t)j * a->att_stride + t0, valid_ctx - t0);
 
     /* Step 2: each head's weighted sum of the V rows, one V row at a time. */
     memset(out0, 0, (size_t)g * (size_t)head_dim * sizeof(float));
-    for (int t = 0; t < valid_ctx; ) {
+    for (int t = t0; t < valid_ctx; ) {
         int n = 1;
         const float *vrow;
         if (linear) {
@@ -160,6 +172,41 @@ static TernaryError q3_read_phase(Q3RowsHeadArgs *ra, int n_heads, ThreadPool *t
     if (pooled && items > 1) threadpool_dispatch_chunked(tp, q3_rows_items_task, ra, items, 1);
     else                     q3_rows_items_task(ra, 0, 0, items);
     return TN_OK;
+}
+
+/* The read-phase settings of one layer: the query scale, Gemma 2's score
+ * soft-cap, and the window of a sliding-window layer (Config, 2026-11-20). */
+static void q3_layer_args(Q3RowsHeadArgs *ra, const Config *cfg, int layer, int head_dim) {
+    ra->inv_sqrt_hd = cfg->attn_scale > 0.0f ? cfg->attn_scale : 1.0f / sqrtf((float)head_dim);
+    ra->softcap = cfg->attn_softcap;
+    ra->window = config_layer_is_swa(cfg, layer) ? cfg->swa_window : 0;
+}
+
+/* RoPE of one row's Q and K: full rotary with YaRN, from the layer's table
+ * (a sliding-window layer of Gemma 3 has its own base and no scaling). */
+static void q3_rope(float *q, float *k, const float *freq, const Config *cfg,
+                    const TransformerWeights *w, int layer, int head_dim, int pos) {
+    float corr[2] = {0.0f, 0.0f};
+    float freq_scale  = cfg->rope_freq_scale;
+    float ext_factor  = cfg->rope_yarn_ext_factor;
+    float attn_factor = cfg->rope_yarn_attn_factor;
+    if (w->rope_freq_swa && config_layer_is_swa(cfg, layer)) {
+        apply_rope_ex(q, k, w->rope_freq_swa, head_dim, pos, cfg->n_heads, cfg->n_kv_heads,
+                      1.0f, 0.0f, 1.0f, corr, cfg->rope_layout);
+        return;
+    }
+    if (ext_factor != 0.0f) {
+        static const float M_PI_F = 3.14159265358979323846f;
+        float log_base = logf(cfg->rope_theta);
+        float start = floorf((float)head_dim * logf((float)cfg->rope_orig_ctx_len
+                             / (cfg->rope_yarn_beta_fast * 2.0f * M_PI_F)) / (2.0f * log_base));
+        float end   = ceilf ((float)head_dim * logf((float)cfg->rope_orig_ctx_len
+                             / (cfg->rope_yarn_beta_slow * 2.0f * M_PI_F)) / (2.0f * log_base));
+        corr[0] = start < 0.0f ? 0.0f : (start > (float)(head_dim-1) ? (float)(head_dim-1) : start);
+        corr[1] = end   < 0.0f ? 0.0f : (end   > (float)(head_dim-1) ? (float)(head_dim-1) : end  );
+    }
+    apply_rope_ex(q, k, freq, head_dim, pos, cfg->n_heads, cfg->n_kv_heads,
+                  freq_scale, ext_factor, attn_factor, corr, cfg->rope_layout);
 }
 
 void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
@@ -237,24 +284,7 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
      * (qwen3moe_run_state_alloc) — identical convention to
      * attention_forward()'s generic Step 3. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    {
-        float corr[2] = {0.0f, 0.0f};
-        float freq_scale  = cfg->rope_freq_scale;
-        float ext_factor  = cfg->rope_yarn_ext_factor;
-        float attn_factor = cfg->rope_yarn_attn_factor;
-        if (ext_factor != 0.0f) {
-            static const float M_PI_F = 3.14159265358979323846f;
-            float log_base = logf(cfg->rope_theta);
-            float start = floorf((float)head_dim * logf((float)cfg->rope_orig_ctx_len
-                                 / (cfg->rope_yarn_beta_fast * 2.0f * M_PI_F)) / (2.0f * log_base));
-            float end   = ceilf ((float)head_dim * logf((float)cfg->rope_orig_ctx_len
-                                 / (cfg->rope_yarn_beta_slow * 2.0f * M_PI_F)) / (2.0f * log_base));
-            corr[0] = start < 0.0f ? 0.0f : (start > (float)(head_dim-1) ? (float)(head_dim-1) : start);
-            corr[1] = end   < 0.0f ? 0.0f : (end   > (float)(head_dim-1) ? (float)(head_dim-1) : end  );
-        }
-        apply_rope_ex(q_buf, k_buf, s->qwen3moe_rope_freq, head_dim, pos, n_heads, n_kv_h,
-                      freq_scale, ext_factor, attn_factor, corr, cfg->rope_layout);
-    }
+    q3_rope(q_buf, k_buf, s->qwen3moe_rope_freq, cfg, w, layer, head_dim, pos);
     if (t_step) {
         tn_step_timing_add(TN_STEP_9_YARN_ROPE,
                            tn_step_timing_now_ns() - t_step);
@@ -282,7 +312,8 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     {
         RunState *const one[1] = { s };
         Q3RowsHeadArgs ra = { one, &pos, q_buf, attn_concat, layer, 1, head_dim, kv_mul,
-                              q_width, n_kv_h, 1.0f / sqrtf((float)head_dim), 0, 0, 0, NULL };
+                              q_width, n_kv_h, 0.0f, 0.0f, 0, 0, 0, 0, NULL };
+        q3_layer_args(&ra, cfg, layer, head_dim);
         /* shortcut: an OOM for the score scratch leaves this layer's attention
          * output stale (this function returns void; the row path reports
          * TN_ERR_OOM); give it an error return if a caller ever needs one. */
@@ -305,6 +336,8 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     }
     if (s->active_lora)
         lora_apply(s->xb, attn_concat, lora_mod(s->active_lora->o, layer), q_width, dim, tp);
+    if (w->rms_post_att_weight && w->rms_post_att_weight[layer])   /* Gemma post-norm */
+        tn_rmsnorm(s->xb, s->xb, w->rms_post_att_weight[layer], dim, cfg->rms_norm_eps);
     tn_vec_add(s->x, s->x, s->xb, dim);
     if (t_step) {
         tn_step_timing_add(TN_STEP_12_POST_ATTN,
@@ -412,22 +445,7 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
         }
 
         /* Step 4: full (non-partial) RoPE with YaRN support */
-        float corr[2] = {0.0f, 0.0f};
-        float freq_scale  = cfg->rope_freq_scale;
-        float ext_factor  = cfg->rope_yarn_ext_factor;
-        float attn_factor = cfg->rope_yarn_attn_factor;
-        if (ext_factor != 0.0f) {
-            static const float M_PI_F = 3.14159265358979323846f;
-            float log_base = logf(cfg->rope_theta);
-            float start = floorf((float)head_dim * logf((float)cfg->rope_orig_ctx_len
-                                 / (cfg->rope_yarn_beta_fast * 2.0f * M_PI_F)) / (2.0f * log_base));
-            float end   = ceilf ((float)head_dim * logf((float)cfg->rope_orig_ctx_len
-                                 / (cfg->rope_yarn_beta_slow * 2.0f * M_PI_F)) / (2.0f * log_base));
-            corr[0] = start < 0.0f ? 0.0f : (start > (float)(head_dim-1) ? (float)(head_dim-1) : start);
-            corr[1] = end   < 0.0f ? 0.0f : (end   > (float)(head_dim-1) ? (float)(head_dim-1) : end  );
-        }
-        apply_rope_ex(q_k, k_k, states[k]->qwen3moe_rope_freq, head_dim, tok_pos, n_heads, n_kv_h,
-                      freq_scale, ext_factor, attn_factor, corr, cfg->rope_layout);
+        q3_rope(q_k, k_k, states[k]->qwen3moe_rope_freq, cfg, w, layer, head_dim, tok_pos);
     }
     if (t_step) {
         tn_step_timing_add(TN_STEP_9_YARN_ROPE,
@@ -458,8 +476,8 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     {
         Q3RowsHeadArgs ra = { states, pos_arr, q_buf_all, attn_concat_all, layer, n_tokens,
-                              head_dim, kv_mul, q_width, n_kv_h, 1.0f / sqrtf((float)head_dim),
-                              0, 0, 0, NULL };
+                              head_dim, kv_mul, q_width, n_kv_h, 0.0f, 0.0f, 0, 0, 0, 0, NULL };
+        q3_layer_args(&ra, cfg, layer, head_dim);
         if (q3_read_phase(&ra, n_heads, tp) != TN_OK) {
             free(q_buf_all); free(k_buf_all); free(v_buf_all); free(attn_concat_all);
             return TN_ERR_OOM;
@@ -481,6 +499,9 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     }
     if (s0->active_lora)
         lora_apply_batch(sb->xb, attn_concat_all, lora_mod(s0->active_lora->o, layer), q_width, dim, n_tokens, tp);
+    for (int k = 0; w->rms_post_att_weight && w->rms_post_att_weight[layer] && k < n_tokens; k++)
+        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->xb + (size_t)k * dim, w->rms_post_att_weight[layer],
+                   dim, cfg->rms_norm_eps);
     tn_vec_add(sb->x, sb->x, sb->xb, n_tokens * dim);
     if (t_step) {
         tn_step_timing_add(TN_STEP_12_POST_ATTN,

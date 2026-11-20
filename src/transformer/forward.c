@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <xtc.h>
 #include "transformer/forward.h"
 #include "core/log.h"
@@ -41,6 +42,30 @@ static inline int64_t prof_now(void) {
     return xtc_clock_mono();
 }
 
+/* Row `token` of the model's token embedding into out (dim floats), from
+ * whichever table the loader kept, times Config.embd_scale when the model
+ * has one (Gemma: sqrt(dim)). */
+void transformer_embed_token(float *out, int token, const Config *cfg,
+                             const TransformerWeights *w) {
+  const int dim = cfg->dim;
+  if (w->embd_raw)
+    embed_token_raw(out, token, w->embd_raw, w->embd_raw_type, dim);
+  else if (w->q35_is_q2_0_model)
+    embed_token_q2_0(out, token, w->q35_token_embd_raw, dim);
+  else
+    embed_token(out, token, w->embd_f32, w->token_embedding_table, dim);
+  if (cfg->embd_scale > 0.0f)
+    for (int i = 0; i < dim; i++) out[i] *= cfg->embd_scale;
+}
+
+/* Gemma's final soft-cap: logits -> c * tanh(logit / c), n_rows rows. */
+static void logits_softcap(float *logits, const Config *cfg, int n_rows) {
+  if (cfg->final_softcap <= 0.0f) return;
+  const float c = cfg->final_softcap, inv = 1.0f / c;
+  const size_t n = (size_t)n_rows * (size_t)cfg->vocab_size;
+  for (size_t i = 0; i < n; i++) logits[i] = c * tanhf(logits[i] * inv);
+}
+
 float *transformer_forward(int token, int pos, const Config *cfg,
                            const TransformerWeights *w, RunState *s,
                            const MoEConfig *mc, ThreadPool *tp) {
@@ -67,13 +92,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
           return s->logits;
       }
       int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-      if (w->embd_raw) {
-        embed_token_raw(s->x, token, w->embd_raw, w->embd_raw_type, dim);
-      } else if (w->q35_is_q2_0_model) {
-        embed_token_q2_0(s->x, token, w->q35_token_embd_raw, dim);
-      } else {
-        embed_token(s->x, token, w->embd_f32, w->token_embedding_table, dim);
-      }
+      transformer_embed_token(s->x, token, cfg, w);
       if (t_step) {
           tn_step_timing_add(TN_STEP_3_TOKEN_EMBEDDING,
                              tn_step_timing_now_ns() - t_step);
@@ -223,6 +242,8 @@ float *transformer_forward(int token, int pos, const Config *cfg,
     }
   }
 
+  logits_softcap(s->logits, cfg, 1);
+
   /* Step 19: dump top-8 logit values + their token indices for LM head verification */
   if (g_dump_fp) {
       /* Find top-8 logit indices by partial selection sort */
@@ -327,10 +348,10 @@ static void forward_rows_logits(SpecBatchScratch *sb, const TransformerWeights *
       tn_matmul_bf16_batch(logits_out, sb->x, w->wcls, dim, cfg->vocab_size, n_tokens, tp);
     }
   }
+  logits_softcap(logits_out, cfg, n_tokens);
   if (t_step) {
     tn_step_timing_add(TN_STEP_19_LM_HEAD, tn_step_timing_now_ns() - t_step);
   }
-
 }
 
 /* ── Phase 18 (speculative decoding): batched multi-token forward pass ─────
@@ -369,15 +390,7 @@ TernaryError transformer_forward_batch(const int *tokens, int pos, int n_tokens,
       memset(sb->x + (size_t)k * dim, 0, (size_t)dim * sizeof(float));
       continue;
     }
-    if (w->q35_is_q2_0_model) {
-      /* Unreachable in practice: q35_is_q2_0_model models always have
-       * has_linear_attn set (see gguf_loader.c's Qwen3.5/3.6 loader),
-       * already refused above. Handled anyway for defense-in-depth rather
-       * than assuming the correlation always holds. */
-      embed_token_q2_0(sb->x + (size_t)k * dim, token, w->q35_token_embd_raw, dim);
-    } else {
-      embed_token(sb->x + (size_t)k * dim, token, w->embd_f32, w->token_embedding_table, dim);
-    }
+    transformer_embed_token(sb->x + (size_t)k * dim, token, cfg, w);
   }
 
   /* Step 2: run through all transformer layers */
@@ -451,7 +464,7 @@ TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in
     if (token < 0 || token >= cfg->vocab_size)
       memset(sb->x + (size_t)k * dim, 0, (size_t)dim * sizeof(float));
     else
-      embed_token(sb->x + (size_t)k * dim, token, w->embd_f32, w->token_embedding_table, dim);
+      transformer_embed_token(sb->x + (size_t)k * dim, token, cfg, w);
   }
   if (x_in && x_in != sb->x) memcpy(sb->x, x_in, (size_t)n_tokens * dim * sizeof(float));
   for (int l = 0; l < cfg->n_layers; l++) {

@@ -303,7 +303,7 @@ static void test_supported_archs_load(void) {
 }
 
 static void test_unknown_arch_refused(void) {
-    const char *archs[] = { "foo", "gemma", "gemma2", "gemma3", "phi3", "phi2", "starcoder2" };
+    const char *archs[] = { "foo", "gemma", "gemma3n", "phi3", "phi2", "starcoder2" };
     for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); i++) {
         GGUFHeader *h = build_llama(archs[i], 0);
         Config cfg;
@@ -1205,6 +1205,219 @@ static void test_nemotron_h_layer_kinds(void) {
     D = saved;
 }
 
+
+/* ── Gemma 2 / Gemma 3 ─────────────────────────────────────────────────── */
+
+#define GL 2      /* layers: 0 sliding, 1 global */
+#define GHD 8     /* head width (key_length), dim/n_heads is 4 */
+#define GWIN 2    /* sliding window */
+
+static void meta_f32(GGUFHeader *h, const char *suffix, float v) {
+    GGUFMeta *m = &h->meta[h->n_meta++];
+    memset(m, 0, sizeof(*m));
+    snprintf(m->key, sizeof(m->key), "%s.%s", h->arch, suffix);
+    m->val_type = GGUF_VAL_FLOAT32;
+    m->val.f32 = v;
+}
+
+/* GL-layer gemma2/gemma3 fixture, dim D (8), 2 heads of GHD, 1 KV head,
+ * window GWIN on layer 0 only (pattern 2), soft-caps that bite on these
+ * small values (Gemma 2), QK-norms and a second RoPE base (Gemma 3). */
+static GGUFHeader *build_gemma(const char *arch) {
+    const int g3 = strcmp(arch, "gemma3") == 0;
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "%s", arch);
+    meta_arch_u32(h, "embedding_length", D);
+    meta_arch_u32(h, "block_count", GL);
+    meta_arch_u32(h, "attention.head_count", H);
+    meta_arch_u32(h, "attention.head_count_kv", KVH);
+    meta_arch_u32(h, "feed_forward_length", FF);
+    meta_arch_u32(h, "attention.key_length", GHD);
+    meta_arch_u32(h, "attention.value_length", GHD);
+    meta_arch_u32(h, "attention.sliding_window", GWIN);
+    meta_arch_u32(h, "attention.sliding_window_pattern", 2);
+    if (g3) {
+        meta_f32(h, "rope.freq_base", 1000000.0f);
+        meta_f32(h, "rope.freq_base_swa", 10000.0f);
+    } else {
+        meta_f32(h, "attn_logit_softcapping", 0.05f);
+        meta_f32(h, "final_logit_softcapping", 0.5f);
+    }
+    tensor_f32(h, "token_embd.weight", D, V);
+    tensor_f32(h, "output_norm.weight", D, 0);
+    for (int l = 0; l < GL; l++) {
+        char n[64];
+#define GT(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
+        GT("attn_norm.weight", D, 0);
+        GT("ffn_norm.weight", D, 0);
+        GT("post_attention_norm.weight", D, 0);
+        GT("post_ffw_norm.weight", D, 0);
+        GT("attn_q.weight", D, H * GHD);
+        GT("attn_k.weight", D, KVH * GHD);
+        GT("attn_v.weight", D, KVH * GHD);
+        GT("attn_output.weight", H * GHD, D);
+        GT("ffn_gate.weight", D, FF);
+        GT("ffn_up.weight", D, FF);
+        GT("ffn_down.weight", FF, D);
+        if (g3) {
+            GT("attn_q_norm.weight", GHD, 0);
+            GT("attn_k_norm.weight", GHD, 0);
+        }
+#undef GT
+    }
+    /* Vary each layer's weights so a swapped layer cannot pass. */
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        GGUFTensor *ts = &h->tensors[i];
+        float *d = (float *)ts->data;
+        size_t n = ts->size_bytes / sizeof(float);
+        float bias = strstr(ts->name, "norm") ? 1.0f : 0.0f;
+        for (size_t k = 0; k < n; k++)
+            d[k] = bias + 0.3f * sinf(0.7f * (float)k + 1.3f * (float)i);
+    }
+    return h;
+}
+
+static float ref_gelu(float x) {
+    return 0.5f * x * (1.0f + tanhf(0.7978845608f * x * (1.0f + 0.044715f * x * x)));
+}
+
+static void ref_rope_neox(float *v, int hd, int pos, float theta) {
+    for (int i = 0; i < hd / 2; i++) {
+        float th = (float)pos / powf(theta, (float)(2 * i) / (float)hd);
+        float c = cosf(th), sn = sinf(th), a = v[i], b = v[i + hd / 2];
+        v[i] = a * c - b * sn;
+        v[i + hd / 2] = a * sn + b * c;
+    }
+}
+
+/* Scalar Gemma forward written from llama.cpp's gemma2.cpp / gemma3.cpp
+ * graphs: embedding * sqrt(dim), per layer pre-norm, Q/K/V, (Gemma 3)
+ * QK-norm, NEOX RoPE (Gemma 3 sliding layers base 10000, global 1e6),
+ * scores * 1/sqrt(head) soft-capped (Gemma 2), causal plus window on
+ * sliding layers, post-attention norm, residual, GeGLU FFN, post-FFN norm,
+ * residual; output norm, tied BF16 head, final soft-cap (Gemma 2).
+ * Logits of the last of n_pos tokens 1, 2, ... */
+static void ref_gemma(GGUFHeader *h, int g3, int n_pos, float *logits) {
+    enum { MAXP = 8 };
+    static float kc[GL][MAXP][KVH * GHD], vc[GL][MAXP][KVH * GHD];
+    float x[D], xb[D], q[H * GHD], o[H * GHD], fa[FF], fb[FF], tmp[D];
+    char n[64];
+#define TD(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tdata(h, n))
+    for (int pos = 0; pos < n_pos; pos++) {
+        int tok = pos + 1;
+        for (int i = 0; i < D; i++)
+            x[i] = bf16_trunc(tdata(h, "token_embd.weight")[tok * D + i]) * sqrtf((float)D);
+        for (int l = 0; l < GL; l++) {
+            const int swa = l == 0;
+            ref_rmsnorm(xb, x, TD("attn_norm.weight"), D);
+            ref_matvec(q, xb, TD("attn_q.weight"), D, H * GHD);
+            ref_matvec(kc[l][pos], xb, TD("attn_k.weight"), D, KVH * GHD);
+            ref_matvec(vc[l][pos], xb, TD("attn_v.weight"), D, KVH * GHD);
+            if (g3) {
+                for (int hh = 0; hh < H; hh++)
+                    ref_rmsnorm(q + hh * GHD, q + hh * GHD, TD("attn_q_norm.weight"), GHD);
+                ref_rmsnorm(kc[l][pos], kc[l][pos], TD("attn_k_norm.weight"), GHD);
+            }
+            const float theta = g3 ? (swa ? 10000.0f : 1000000.0f) : 10000.0f;
+            for (int hh = 0; hh < H; hh++) ref_rope_neox(q + hh * GHD, GHD, pos, theta);
+            ref_rope_neox(kc[l][pos], GHD, pos, theta);
+            const int t0 = swa && pos + 1 > GWIN ? pos + 1 - GWIN : 0;
+            for (int hh = 0; hh < H; hh++) {
+                float att[MAXP], mx = -1e30f, sum = 0.0f;
+                for (int tt = t0; tt <= pos; tt++) {
+                    float sc = 0.0f;
+                    for (int i = 0; i < GHD; i++) sc += q[hh * GHD + i] * kc[l][tt][i];
+                    sc /= sqrtf((float)GHD);
+                    if (!g3) sc = 0.05f * tanhf(sc / 0.05f);
+                    att[tt] = sc;
+                    if (sc > mx) mx = sc;
+                }
+                for (int tt = t0; tt <= pos; tt++) { att[tt] = expf(att[tt] - mx); sum += att[tt]; }
+                for (int i = 0; i < GHD; i++) {
+                    float acc = 0.0f;
+                    for (int tt = t0; tt <= pos; tt++) acc += att[tt] / sum * vc[l][tt][i];
+                    o[hh * GHD + i] = acc;
+                }
+            }
+            ref_matvec(tmp, o, TD("attn_output.weight"), H * GHD, D);
+            ref_rmsnorm(tmp, tmp, TD("post_attention_norm.weight"), D);
+            for (int i = 0; i < D; i++) x[i] += tmp[i];
+            ref_rmsnorm(xb, x, TD("ffn_norm.weight"), D);
+            ref_matvec(fa, xb, TD("ffn_gate.weight"), D, FF);
+            ref_matvec(fb, xb, TD("ffn_up.weight"), D, FF);
+            for (int i = 0; i < FF; i++) fa[i] = ref_gelu(fa[i]) * fb[i];
+            ref_matvec(tmp, fa, TD("ffn_down.weight"), FF, D);
+            ref_rmsnorm(tmp, tmp, TD("post_ffw_norm.weight"), D);
+            for (int i = 0; i < D; i++) x[i] += tmp[i];
+        }
+    }
+#undef TD
+    ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), D);
+    for (int v = 0; v < V; v++) {
+        float acc = 0.0f;
+        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+        logits[v] = g3 ? acc : 0.5f * tanhf(acc / 0.5f);
+    }
+}
+
+/* Gemma 2 and Gemma 3 load and match the scalar reference over 5 tokens
+ * (past the window of 2) one token at a time, and the batched rows path
+ * (prefill of all 5 in one call) gives the same last logits. */
+static void test_gemma_matches_reference(void) {
+    const char *archs[] = { "gemma2", "gemma3" };
+    for (int a = 0; a < 2; a++) {
+        const int g3 = a == 1, NP = 5;
+        GGUFHeader *h = build_gemma(archs[a]);
+        Loaded L;
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s fixture loads, every tensor used", archs[a]);
+        TernaryError le = load(h, &L);
+        TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0, msg);
+        if (le != TN_OK) { unload(&L, h); continue; }
+        TEST_ASSERT(L.cfg.act_type == 2 && L.mc.has_qk_norm && L.mc.attn_head_dim == GHD &&
+                    config_layer_is_swa(&L.cfg, 0) && !config_layer_is_swa(&L.cfg, 1),
+                    "GeGLU, wide-head attention, layer 0 sliding and layer 1 global");
+        float ref[V], maxr = 0.0f, d1 = 0.0f, d2 = 0.0f;
+        ref_gemma(h, g3, NP, ref);
+        for (int v = 0; v < V; v++) if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
+        L.cfg.seq_len = 8;
+        RunState s;
+        int ran = 0;
+        if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
+            float *lg = NULL;
+            for (int pos = 0; pos < NP; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            for (int v = 0; lg && v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
+            ran = lg != NULL;
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        snprintf(msg, sizeof(msg), "%s one token at a time matches the reference (%.3g of %.3g)",
+                 archs[a], (double)d1, (double)maxr);
+        TEST_ASSERT(ran && maxr > 0.0f && d1 <= 1e-4f * maxr + 1e-6f, msg);
+
+        SpecBatchScratch sb;
+        memset(&sb, 0, sizeof(sb));
+        ran = 0;
+        if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK &&
+            spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
+            int toks[5] = { 1, 2, 3, 4, 5 }, pos[5] = { 0, 1, 2, 3, 4 };
+            RunState *st[5] = { &s, &s, &s, &s, &s };
+            unsigned char want[5] = { 0, 0, 0, 0, 1 };
+            float lg[V];
+            ran = transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc,
+                                               NULL, lg) == TN_OK;
+            for (int v = 0; ran && v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        spec_batch_scratch_free(&sb);
+        snprintf(msg, sizeof(msg), "%s batched prefill matches the reference (%.3g)", archs[a],
+                 (double)d2);
+        TEST_ASSERT(ran && d2 <= 1e-4f * maxr + 1e-6f, msg);
+        unload(&L, h);
+    }
+}
+
 int main(void) {
     tn_simd_init();
     RUN_TEST(test_llama_fixture_loads);
@@ -1237,5 +1450,6 @@ int main(void) {
     RUN_TEST(test_qwen35_shape_limits);
     RUN_TEST(test_q8_0_projections_zero_copy);
     RUN_TEST(test_nemotron_h_layer_kinds);
+    RUN_TEST(test_gemma_matches_reference);
     TEST_SUMMARY();
 }

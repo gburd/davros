@@ -12,7 +12,7 @@ typedef struct {
     int n_kv_heads;    /* number of KV heads for GQA (e.g., 8) */
     int vocab_size;    /* vocabulary size (e.g., 32000) */
     int seq_len;       /* maximum sequence length (e.g., 2048) */
-    int act_type;      /* activation: 0 = SiLU, 1 = ReLU2 */
+    int act_type;      /* activation: 0 = SiLU, 1 = ReLU2, 2 = GELU (tanh form, GeGLU) */
     float rope_theta;  /* RoPE base frequency */
     int scale_mode;    /* 0 = Matrix-scaled Ternary, 1 = Raw Float32 */
     int bos_token_id;  /* BOS token ID to prepend (-1 = none, auto-set from model) */
@@ -37,7 +37,22 @@ typedef struct {
      * model file, which outlives every Config copy. */
     const float *rope_freq_factors;
     int          rope_n_freq_factors;
+    /* Gemma 2/3 (2026-11-20). All 0 / NULL for every other model, which
+     * leaves their forward pass unchanged. */
+    float embd_scale;        /* token embedding multiplier (sqrt(dim)); 0 = none */
+    float attn_softcap;      /* attention scores -> c * tanh(s / c); 0 = none */
+    float final_softcap;     /* logits -> c * tanh(l / c); 0 = none */
+    float attn_scale;        /* query scale; 0 = 1 / sqrt(head_dim) */
+    int   swa_window;        /* sliding-window layers see the last swa_window positions */
+    int   swa_pattern;       /* layer l is sliding when l % swa_pattern < swa_pattern - 1 */
+    float rope_theta_swa;    /* RoPE base of the sliding layers (no scaling there) */
 } Config;
+
+/* True when layer l attends over a sliding window (cfg->swa_window > 0). */
+static inline int config_layer_is_swa(const Config *cfg, int l) {
+    if (cfg->swa_window <= 0) return 0;
+    return cfg->swa_pattern > 0 && l % cfg->swa_pattern < cfg->swa_pattern - 1;
+}
 
 /**
  * Read config from the first bytes of a mapped file.

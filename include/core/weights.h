@@ -71,6 +71,14 @@ typedef struct {
     float **rms_attn_sub_norm;   /* dim per layer (BitNet attn_sub_norm, may be NULL) */
     float **rms_ffn_sub_norm;    /* hidden_dim per layer (BitNet ffn_sub_norm, may be NULL) */
     float  *rms_final_weight;    /* dim */
+    /* Gemma 2/3 post-norms (2026-11-20): RMSNorm of the attention output
+     * before its residual add, and of the FFN output before its add. NULL
+     * entries for every other model. */
+    float **rms_post_att_weight; /* dim per layer (post_attention_norm) */
+    float **rms_post_ffn_weight; /* dim per layer (post_ffw_norm) */
+    /* RoPE frequencies of the sliding-window layers ([head_dim / 2], base
+     * Config.rope_theta_swa), NULL when the model has none. In the store. */
+    float  *rope_freq_swa;
 
     /* Output classifier: dim * vocab_size.
      * Weight-tied to token_embedding_table when wcls_is_ternary is false. */

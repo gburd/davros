@@ -251,10 +251,7 @@ static TernaryError replay(DistPlan *dp, RemoteNode *node, RunState *s, int pos,
     int pinned = sw.system_prompt_len;
     TernaryError e = TN_OK;
     for (int q = 0; q <= pos && e == TN_OK; q++) {
-        if (w->q35_is_q2_0_model)
-            embed_token_q2_0(s->x, dp->tokens[q], w->q35_token_embd_raw, cfg->dim);
-        else
-            embed_token(s->x, dp->tokens[q], w->embd_f32, w->token_embedding_table, cfg->dim);
+        transformer_embed_token(s->x, dp->tokens[q], cfg, w);
         int l = 0;
         while (l < node->start && e == TN_OK) {
             RemoteNode *rn = dist_plan_node_starting_at(dp, l);

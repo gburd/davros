@@ -8,10 +8,29 @@
 #include "core/step_timing.h"
 #include "core/weights.h"
 #include "transformer/dense_matmul_dispatch.h"
+#include <math.h>
 #include <string.h>
 
 /* Maximum input dimension supported for layer-level preq stack buffer. */
 #define FFN_PREQ_BUF_SIZE 16384
+
+/* The gate activation of Config.act_type over n values: 0 SiLU, 1 ReLU²,
+ * 2 GELU in its tanh form (Gemma's GeGLU, ggml_gelu_f32; llama.cpp's CPU
+ * path looks the same function up in an F16 table, so values differ in
+ * the last bits). */
+static void ffn_activate(float *x, int n, int act_type) {
+    if (act_type == 1) {
+        tn_relu2(x, n);
+    } else if (act_type == 2) {
+        const float c = 0.79788456080286535587989211986876f, a = 0.044715f;
+        for (int i = 0; i < n; i++) {
+            const float v = x[i];
+            x[i] = 0.5f * v * (1.0f + tanhf(c * v * (1.0f + a * v * v)));
+        }
+    } else {
+        tn_silu(x, n);
+    }
+}
 
 void ffn_forward(RunState *s, const TransformerWeights *w,
                  const Config *cfg, const MoEConfig *mc,
@@ -80,11 +99,7 @@ void ffn_forward(RunState *s, const TransformerWeights *w,
     }
 
     /* Apply activation to Gate */
-    if (cfg->act_type == 1) {
-        tn_relu2(s->hb, hidden_dim);
-    } else {
-        tn_silu(s->hb, hidden_dim);
-    }
+    ffn_activate(s->hb, hidden_dim, cfg->act_type);
     /* Step 14: gate projection after SiLU activation */
     DBG_DUMP(layer, "dense_gate_act", s->hb, hidden_dim);
     /* Step 14: up projection (before multiply) */
@@ -112,6 +127,9 @@ void ffn_forward(RunState *s, const TransformerWeights *w,
     }
     /* Step 14: dense down projection output (pre-residual) */
     DBG_DUMP(layer, "dense_down", s->xb, dim);
+
+    if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[layer])   /* Gemma post-norm */
+        tn_rmsnorm(s->xb, s->xb, w->rms_post_ffn_weight[layer], dim, cfg->rms_norm_eps);
 
     /* Step 7: Residual connection — s->x += s->xb */
     tn_vec_add(s->x, s->x, s->xb, dim);
@@ -174,11 +192,7 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
     /* Activation + SwiGLU gate: purely elementwise, so one call spanning
      * the full n_tokens*hidden_dim block is equivalent to n_tokens
      * per-row calls. */
-    if (cfg->act_type == 1) {
-        tn_relu2(sb->hb, n_tokens * hidden_dim);
-    } else {
-        tn_silu(sb->hb, n_tokens * hidden_dim);
-    }
+    ffn_activate(sb->hb, n_tokens * hidden_dim, cfg->act_type);
     tn_vec_mul(sb->hb, sb->hb, sb->hb2, n_tokens * hidden_dim);
 
     if (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[layer]) {
@@ -197,6 +211,9 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
     }
     if (s->active_lora)
         lora_apply_batch(sb->xb, sb->hb, lora_mod(s->active_lora->down, layer), hidden_dim, dim, n_tokens, tp);
+    for (int k = 0; w->rms_post_ffn_weight && w->rms_post_ffn_weight[layer] && k < n_tokens; k++)
+        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->xb + (size_t)k * dim, w->rms_post_ffn_weight[layer],
+                   dim, cfg->rms_norm_eps);
 
     tn_vec_add(sb->x, sb->x, sb->xb, n_tokens * dim);
     if (t_step) {

@@ -65,6 +65,8 @@ TernaryError weights_alloc_pointers(TransformerWeights *w, const Config *cfg) {
      * MoEConfig.has_qk_norm is set. */
     w->qwen3moe_attn_q_norm = (float **)calloc(nl, sizeof(float *));
     w->qwen3moe_attn_k_norm = (float **)calloc(nl, sizeof(float *));
+    w->rms_post_att_weight = (float **)calloc(nl, sizeof(float *));
+    w->rms_post_ffn_weight = (float **)calloc(nl, sizeof(float *));
     w->bq = (float **)calloc(nl, sizeof(float *));
     w->bk = (float **)calloc(nl, sizeof(float *));
     w->bv = (float **)calloc(nl, sizeof(float *));
@@ -82,6 +84,7 @@ TernaryError weights_alloc_pointers(TransformerWeights *w, const Config *cfg) {
         !w->q35_ssm_dt_bias || !w->q35_ssm_a || !w->q35_ssm_alpha ||
         !w->q35_ssm_beta || !w->q35_ssm_norm || !w->q35_ssm_out ||
         !w->qwen3moe_attn_q_norm || !w->qwen3moe_attn_k_norm ||
+        !w->rms_post_att_weight || !w->rms_post_ffn_weight ||
         !w->bq || !w->bk || !w->bv) {
         weights_free_pointers(w);
         return TN_ERR_OOM;
@@ -131,6 +134,7 @@ void weights_free_pointers(TransformerWeights *w) {
     if (w->qwen3moe_attn_q_norm) free(w->qwen3moe_attn_q_norm);
     if (w->qwen3moe_attn_k_norm) free(w->qwen3moe_attn_k_norm);
     free(w->bq); free(w->bk); free(w->bv);
+    free(w->rms_post_att_weight); free(w->rms_post_ffn_weight);
     if (w->wcls_i8) free(w->wcls_i8);
     if (w->wcls_i8_scales) free(w->wcls_i8_scales);
     if (w->wcls_i4) free(w->wcls_i4);
@@ -155,6 +159,7 @@ void weights_layer_view(TransformerWeights *out, const TransformerWeights *w, in
     SHIFT(s1); SHIFT(s2); SHIFT(s3);
     SHIFT(rms_att_weight); SHIFT(rms_ffn_weight);
     SHIFT(rms_attn_sub_norm); SHIFT(rms_ffn_sub_norm);
+    SHIFT(rms_post_att_weight); SHIFT(rms_post_ffn_weight);
     SHIFT(wq_type); SHIFT(wk_type); SHIFT(wv_type); SHIFT(wo_type);
     SHIFT(w1_type); SHIFT(w2_type); SHIFT(w3_type);
     SHIFT(q35_attn_q_norm); SHIFT(q35_attn_k_norm);

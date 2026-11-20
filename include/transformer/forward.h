@@ -9,6 +9,13 @@
 #include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
 
+/* Row `token` of the token embedding into out (cfg->dim floats), from
+ * whichever table the loader kept (F32, BF16, raw Q8_0 or Q2_0), times
+ * cfg->embd_scale when set (Gemma). Every path that embeds a token for
+ * the layers goes through this. */
+void transformer_embed_token(float *out, int token, const Config *cfg,
+                             const TransformerWeights *w);
+
 /**
  * Full transformer forward pass for a single token.
  *

@@ -270,23 +270,30 @@ static float *norm_to_f32(const GGUFHeader *hdr, const char *name,
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "nemotron_h_moe",
-    "bitnet*", NULL
+    "gemma2", "gemma3", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
  * runs wrong; refused with the reason (research report §1.1). */
 static const struct { const char *prefix; const char *why; } k_refused_archs[] = {
-    { "gemma", "needs the embedding scale, GELU FFN, post-norms and logit soft-capping, "
-               "which davros does not implement" },
+    { "gemma", "only the Gemma 2 and Gemma 3 text architectures (gemma2, gemma3) are "
+               "implemented" },
     { "phi3",  "fused attn_qkv and gate+up tensors are not split by the loader" },
     { "phi",   "partial rotary embedding and fused QKV are not implemented" },
     { NULL, NULL }
 };
 
+/* Gemma 2 and Gemma 3: the generic loader plus post-norms, and always the
+ * independent-head-width attention (their key_length is rarely dim/n_heads). */
+static int arch_is_gemma(const char *arch) {
+    return strcmp(arch, "gemma2") == 0 || strcmp(arch, "gemma3") == 0;
+}
+
 /* Architectures loaded by the generic dense path of weights_from_gguf(). */
 static int arch_uses_generic_loader(const char *arch) {
     return strcmp(arch, "llama") == 0 || strcmp(arch, "qwen2") == 0 ||
-           strcmp(arch, "qwen3") == 0 || strncmp(arch, "bitnet", 6) == 0;
+           strcmp(arch, "qwen3") == 0 || strncmp(arch, "bitnet", 6) == 0 ||
+           arch_is_gemma(arch);
 }
 
 static int arch_supported(const char *arch) {
@@ -314,7 +321,7 @@ static TernaryError arch_refuse(const char *arch, const char *why) {
 
 static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
     const char *arch = hdr->arch;
-    for (int i = 0; k_refused_archs[i].prefix; i++)
+    for (int i = 0; !arch_supported(arch) && k_refused_archs[i].prefix; i++)
         if (strncmp(arch, k_refused_archs[i].prefix, strlen(k_refused_archs[i].prefix)) == 0)
             return arch_refuse(arch, k_refused_archs[i].why);
     if (!arch_supported(arch)) return arch_refuse(arch, NULL);
@@ -379,6 +386,44 @@ static int meta_array_at(const GGUFHeader *hdr, const char *key, int l) {
     int32_t v;
     memcpy(&v, (const char *)d + 4 * (size_t)l, 4);
     return v;
+}
+
+/* Gemma 2/3 settings (2026-11-20), keys and defaults as llama.cpp's
+ * gemma2.cpp/gemma3.cpp load_arch_hparams: GeGLU, sqrt(dim) embedding
+ * scale, logit soft-capping (Gemma 2: attention 50, final 30), sliding
+ * window layers (Gemma 2: every other layer, window 4096; Gemma 3: five
+ * of every six when the file names a window) whose RoPE base is
+ * rope.freq_base_swa (Gemma 3, default 10000). The query scale is
+ * 1/sqrt(head_dim) except for the 27B models (46 / 62 layers), which use
+ * 1/sqrt(dim/n_heads) (query_pre_attn_scalar), as llama.cpp decides it. */
+static TernaryError gemma_config(Config *cfg, const GGUFHeader *hdr) {
+    const int g2 = strcmp(hdr->arch, "gemma2") == 0;
+    char k[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+    cfg->act_type      = 2;
+    cfg->embd_scale    = sqrtf((float)cfg->dim);
+    cfg->attn_softcap  = g2 ? gguf_meta_f32(hdr, MK("attn_logit_softcapping"), 50.0f) : 0.0f;
+    cfg->final_softcap = gguf_meta_f32(hdr, MK("final_logit_softcapping"), g2 ? 30.0f : 0.0f);
+    const uint32_t win = gguf_meta_u32(hdr, MK("attention.sliding_window"), g2 ? 4096 : 0);
+    const GGUFMeta *pm = gguf_meta_find(hdr, MK("attention.sliding_window_pattern"));
+    if (pm && pm->val_type != GGUF_VAL_UINT32 && pm->val_type != GGUF_VAL_INT32) {
+        fprintf(stderr, "[gguf_loader] %s: a per-layer attention.sliding_window_pattern array "
+                        "is not supported\n", hdr->arch);
+        return TN_ERR_UNSUPPORTED;
+    }
+    cfg->swa_window  = (int)win;
+    cfg->swa_pattern = (int)gguf_meta_u32(hdr, MK("attention.sliding_window_pattern"), g2 ? 2 : 6);
+    cfg->rope_theta_swa = g2 ? cfg->rope_theta
+                             : gguf_meta_f32(hdr, MK("rope.freq_base_swa"), 10000.0f);
+    uint32_t hd = gguf_meta_u32(hdr, MK("attention.key_length"), (uint32_t)(cfg->dim / cfg->n_heads));
+#undef MK
+    const int big = cfg->n_layers == (g2 ? 46 : 62);
+    cfg->attn_scale = 1.0f / sqrtf((float)(big ? cfg->dim / cfg->n_heads : (int)hd));
+    if (cfg->final_softcap < 0.0f || cfg->attn_softcap < 0.0f || cfg->swa_window < 0) {
+        fprintf(stderr, "[gguf_loader] %s: negative soft-cap or sliding window\n", hdr->arch);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    return TN_OK;
 }
 
 /* ── config_from_gguf() ───────────────────────────────────────────────────── */
@@ -511,6 +556,10 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     if (strncmp(hdr->arch, "bitnet", 6) == 0) {
         cfg->act_type   = 1; /* ReLU2 */
         cfg->scale_mode = 0;
+    }
+    if (arch_is_gemma(hdr->arch)) {
+        TernaryError ge = gemma_config(cfg, hdr);
+        if (ge != TN_OK) return ge;
     }
     cfg->bos_token_id  = (int)gguf_meta_u32(hdr, "tokenizer.ggml.bos_token_id", (uint32_t)-1);
     cfg->eos_token_id  = (int)gguf_meta_u32(hdr, "tokenizer.ggml.eos_token_id", (uint32_t)-1);
@@ -848,7 +897,8 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
                             "architecture\n", hdr->arch, rd, head);
             return TN_ERR_UNSUPPORTED;
         }
-        if (kl > 0 && heads > 0 && kl != emb / heads) {
+        if (!kl && heads && arch_is_gemma(hdr->arch)) kl = emb / heads;
+        if (kl > 0 && heads > 0 && (kl != emb / heads || arch_is_gemma(hdr->arch))) {
             TernaryError se = wide_head_shape_check(hdr, heads, kl);
             if (se != TN_OK) return se;
             mc->attn_head_dim = (int)kl;
@@ -2135,7 +2185,16 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         if (!tensor_table_ok(t, (uint64_t)dim, (uint64_t)cfg->vocab_size))
             return TN_ERR_INVALID_WEIGHTS;
         size_t n = (size_t)cfg->vocab_size * (size_t)dim;
-        if (t->type == GGUF_TYPE_BF16) {
+        /* Gemma's tables hold 256k rows (2.4 GB as F32 for Gemma 2 2B): a
+         * Q8_0 one stays in the file and is decoded one row per token, and
+         * serves as the tied head as it is (classifier_keep_raw). */
+        const int gemma_raw = arch_is_gemma(hdr->arch) && t->type == GGUF_TYPE_Q8_0 &&
+                              dim % 32 == 0 && !gguf_find_tensor(hdr, "output.weight") &&
+                              classifier_keep_raw(w, cfg, t);
+        if (gemma_raw) {
+            w->embd_raw      = t->data;
+            w->embd_raw_type = (int)t->type;
+        } else if (t->type == GGUF_TYPE_BF16) {
             /* Zero-copy: BF16 is already uint16 layout, identical to tn_u16 */
             w->token_embedding_table = (tn_u16 *)t->data;
         } else if (t->type == GGUF_TYPE_F32) {
@@ -2219,6 +2278,16 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_norm.weight", l);
         w->rms_ffn_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
         if (!w->rms_ffn_weight[l]) return TN_ERR_INVALID_WEIGHTS;
+
+        /* Gemma 2/3 post-norms: required there, absent elsewhere. */
+        if (arch_is_gemma(hdr->arch)) {
+            snprintf(name_buf, sizeof(name_buf), "blk.%d.post_attention_norm.weight", l);
+            w->rms_post_att_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
+            snprintf(name_buf, sizeof(name_buf), "blk.%d.post_ffw_norm.weight", l);
+            w->rms_post_ffn_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
+            if (!w->rms_post_att_weight[l] || !w->rms_post_ffn_weight[l])
+                return TN_ERR_INVALID_WEIGHTS;
+        }
 
         /* Qwen3 (dense) per-head QK-norm — optional: present for "qwen3" arch,
          * absent for llama/mistral/gemma/phi. Reuses the q35_attn_{q,k}_norm
@@ -2392,6 +2461,15 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     /* 3. Final RMS norm */
     w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
     if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
+
+    /* Gemma 3's sliding layers rotate with their own base (rope.freq_base_swa). */
+    if (cfg->swa_window > 0 && cfg->rope_theta_swa > 0.0f) {
+        float *f = (float *)malloc((size_t)(head_dim / 2) * sizeof(float));
+        if (!f) return TN_ERR_OOM;
+        if (store_add(store, f) != 0) { free(f); return TN_ERR_OOM; }
+        rope_precompute_freqs(f, head_dim, cfg->rope_theta_swa);
+        w->rope_freq_swa = f;
+    }
 
     /* 4. Output classifier — use output.weight if present; else weight-tie. */
     {
