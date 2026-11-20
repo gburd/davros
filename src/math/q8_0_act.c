@@ -29,6 +29,7 @@
 #if TN_HAS_AVX2
 #  include <immintrin.h>
 #endif
+#include "math/neon_dot.h"
 
 #define Q5_0_BYTES 22
 #define Q5_1_BYTES 24
@@ -166,6 +167,32 @@ static inline __m256i q8a_dot_us(__m256i u, __m256i s) {
 }
 #endif
 
+/* ── NEON helpers (2026-11-20) ─────────────────────────────────────────────
+ * Each block's integer dot is exact, so these kernels give the scalar
+ * paths' bits: the float update per block is the same expression. */
+#if TN_HAS_NEON && !TN_HAS_AVX2
+/* 32 x 5-bit unsigned codes of a Q5_0 / Q5_1 block: nibbles | qh bit << 4.
+ * Element j < 16 is the low nibble of qs[j], j >= 16 the high nibble of
+ * qs[j - 16]; bit j of qh is element j's fifth bit. */
+static inline void q8a_neon_q5_codes(const uint8_t *qhp, const uint8_t *qs, uint8x16_t *c0,
+                                     uint8x16_t *c1) {
+    static const uint8_t k_bit[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint8x16_t bit = vld1q_u8(k_bit), h5 = vdupq_n_u8(0x10);
+    const uint8x16_t q = vld1q_u8(qs);
+    const uint8x16_t b0 = vcombine_u8(vdup_n_u8(qhp[0]), vdup_n_u8(qhp[1]));
+    const uint8x16_t b1 = vcombine_u8(vdup_n_u8(qhp[2]), vdup_n_u8(qhp[3]));
+    *c0 = vorrq_u8(vandq_u8(q, vdupq_n_u8(0x0F)), vandq_u8(vtstq_u8(b0, bit), h5));
+    *c1 = vorrq_u8(vshrq_n_u8(q, 4), vandq_u8(vtstq_u8(b1, bit), h5));
+}
+
+/* Exact int32 dot of 32 signed weight bytes w0|w1 with an activation block. */
+static inline int32_t q8a_neon_dot32(int8x16_t w0, int8x16_t w1, const int8_t *a) {
+    int32x4_t acc = tn_neon_dot_s8(vdupq_n_s32(0), w0, vld1q_s8(a));
+    acc = tn_neon_dot_s8(acc, w1, vld1q_s8(a + 16));
+    return vaddvq_s32(acc);
+}
+#endif
+
 /* ── Q5_0 ─────────────────────────────────────────────────────────────────── */
 float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
 #if TN_HAS_AVX2
@@ -205,6 +232,13 @@ float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * Q5_0_BYTES;
         const float dw = q8a_f16(blk);
+#  if TN_HAS_NEON
+        uint8x16_t c0, c1;
+        q8a_neon_q5_codes(blk + 2, blk + 6, &c0, &c1);
+        const int8x16_t off = vdupq_n_s8(16);
+        const int32_t si = q8a_neon_dot32(vsubq_s8(vreinterpretq_s8_u8(c0), off),
+                                          vsubq_s8(vreinterpretq_s8_u8(c1), off), a[b].qs);
+#  else
         uint32_t qh; memcpy(&qh, blk + 2, 4);
         const uint8_t *qs = blk + 6;
         int32_t si = 0;
@@ -213,6 +247,7 @@ float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
             int q1 = (int)((qs[j] >> 4)   | (((qh >> (j + 16)) & 1u) << 4)) - 16;
             si += q0 * a[b].qs[j] + q1 * a[b].qs[j + 16];
         }
+#  endif
         sum += dw * a[b].d * (float)si;
     }
     return sum;
@@ -248,6 +283,12 @@ float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * Q5_1_BYTES;
         const float dw = q8a_f16(blk), mw = q8a_f16(blk + 2);
+#  if TN_HAS_NEON
+        uint8x16_t c0, c1;   /* 0..31: fits a signed byte */
+        q8a_neon_q5_codes(blk + 4, blk + 8, &c0, &c1);
+        const int32_t si = q8a_neon_dot32(vreinterpretq_s8_u8(c0), vreinterpretq_s8_u8(c1),
+                                          a[b].qs);
+#  else
         uint32_t qh; memcpy(&qh, blk + 4, 4);
         const uint8_t *qs = blk + 8;
         int32_t si = 0;
@@ -256,6 +297,7 @@ float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
             int q1 = (int)((qs[j] >> 4)   | (((qh >> (j + 16)) & 1u) << 4));
             si += q0 * a[b].qs[j] + q1 * a[b].qs[j + 16];
         }
+#  endif
         sum += dw * a[b].d * (float)si;
         mins += mw * a[b].s;
     }
@@ -300,8 +342,12 @@ float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * Q8_0_BYTES;
         const int8_t *qw = (const int8_t *)(blk + 2);
+#  if TN_HAS_NEON
+        const int32_t si = q8a_neon_dot32(vld1q_s8(qw), vld1q_s8(qw + 16), a[b].qs);
+#  else
         int32_t si = 0;
         for (int j = 0; j < TN_Q8_0_BLOCK; j++) si += qw[j] * a[b].qs[j];
+#  endif
         acc = fmaf(q8a_f16(blk) * a[b].d, (float)si, acc);
     }
 #endif

@@ -21,6 +21,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include "core/f16.h"
 
 static unsigned g_seed = 12345;
 static unsigned rnd(void) { g_seed = g_seed * 1103515245u + 12345u; return g_seed >> 8; }
@@ -127,7 +129,70 @@ static void test_q8_0_multi_bit_identical(void) {
     threadpool_destroy(tp);
 }
 
+/* The row dots against a plain scalar reference of the block formulas
+ * (q8_0_act.c's header), on activations quantized by tn_quantize_q8_0_act.
+ * The tokens checks above compare kernels with kernels; this one catches a
+ * dot that is wrong in every kernel alike (2026-11-20, NEON paths). */
+static double ref_dot(int type, const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
+    double sum = 0.0;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * (type == GGUF_TYPE_Q8_0 ? 34 : type == GGUF_TYPE_Q5_0 ? 22 : 24);
+        uint16_t h; memcpy(&h, blk, 2);
+        const double dw = (double)tn_f16_to_f32(h);
+        int32_t si = 0, sa = 0;
+        for (int j = 0; j < 32; j++) {
+            int q;
+            if (type == GGUF_TYPE_Q8_0) {
+                q = (int8_t)blk[2 + j];
+            } else {
+                const uint8_t *qh = blk + (type == GGUF_TYPE_Q5_0 ? 2 : 4);
+                const uint8_t *qs = qh + 4;
+                int nib = j < 16 ? (qs[j] & 0x0F) : (qs[j - 16] >> 4);
+                q = nib | (((qh[j / 8] >> (j % 8)) & 1) << 4);
+                if (type == GGUF_TYPE_Q5_0) q -= 16;
+            }
+            si += q * a[b].qs[j];
+            sa += a[b].qs[j];
+        }
+        sum += dw * (double)a[b].d * (double)si;
+        if (type == GGUF_TYPE_Q5_1) {
+            memcpy(&h, blk + 2, 2);
+            sum += (double)tn_f16_to_f32(h) * (double)a[b].d * (double)sa;
+        }
+    }
+    return sum;
+}
+
+static void test_row_dots_match_reference(void) {
+    static const int types[] = { GGUF_TYPE_Q8_0, GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_1 };
+    const int n = 512, d = 8, nb = n / 32;
+    const int vnni = tn_q8_0_act_vnni_ok();
+    int ok = 1;
+    for (size_t ti = 0; ti < sizeof types / sizeof *types; ti++) {
+        size_t rb;
+        uint8_t *w = make_weights(types[ti], n, d, 1, &rb);
+        float x[512];
+        for (int i = 0; i < n; i++) x[i] = (float)((int)(rnd() % 2001) - 1000) / 250.0f;
+        TnQ8_0ActBlock acts[16];
+        tn_quantize_q8_0_act(acts, x, nb);
+        for (int r = 0; r < d; r++) {
+            const uint8_t *row = w + (size_t)r * rb;
+            double want = ref_dot(types[ti], row, acts, nb);
+            float got = types[ti] == GGUF_TYPE_Q8_0 ? tn_dot_q8_0_q8_0(row, acts, nb, vnni)
+                      : types[ti] == GGUF_TYPE_Q5_0 ? tn_dot_q5_0_q8_0(row, acts, nb, vnni)
+                      : tn_dot_q5_1_q8_0(row, acts, nb, vnni);
+            if (fabs((double)got - want) > 1e-4 * (1.0 + fabs(want))) {
+                printf("    type %d row %d: %.9g vs reference %.9g\n", types[ti], r, got, want);
+                ok = 0;
+            }
+        }
+        free(w);
+    }
+    TEST_ASSERT(ok, "Q8_0/Q5_0/Q5_1 row dots == scalar reference");
+}
+
 int main(void) {
+    RUN_TEST(test_row_dots_match_reference);
     RUN_TEST(test_q8_0_tokens_bit_identical);
     RUN_TEST(test_q8_0_multi_bit_identical);
     RUN_TEST(test_q5_tokens_bit_identical);
