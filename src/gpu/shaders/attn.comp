@@ -29,7 +29,11 @@ shared vec4 qv[MAXHD / 4];
 shared vec4 part[LOCAL];
 void main() {
     uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
-    if (p.rowmap != 0ul) r = uint(I32Buf(p.rowmap).v[r]);
+    // Always a load from a valid address (pos when there is no map), then a
+    // select: llvmpipe (Mesa 26.1, LLVM 21) ran the load of a skipped
+    // `if (p.rowmap != 0) r = rowmap[r]` and faulted at address 0.
+    int mapped = I32Buf(p.rowmap != 0ul ? p.rowmap : p.pos).v[r];
+    if (p.rowmap != 0ul) r = uint(mapped);
     if (r >= p.rows || h >= p.nq) return;
     I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
     uint n_ctx = uint(POS.v[r]) + 1, sl = uint(SL.v[r]);
