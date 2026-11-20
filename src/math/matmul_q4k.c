@@ -636,8 +636,72 @@ Q4K_MULTI_INLINE void dot_q4k_row_q8k_multi4(const uint8_t *row_q4k,
 }
 #endif
 
+#if TN_HAS_NEON && !TN_HAS_AVX2
+#define Q4K_NEON_MULTI_T 4
+
+/* NEON twin of dot_q4k_row_q8k_multi4 (2026-11-20): one Q4_K row against
+ * nt <= 4 activation vectors.  Per token this is the NEON row dot's
+ * arithmetic, block by block in the same order (a block whose activation
+ * scale is 0 is skipped for that token), so each result keeps its bits;
+ * the scale decode and the nibble unpack run once per block. */
+static void dot_q4k_row_q8k_multi4(const uint8_t *row_q4k, const TnQ8KActBlock *const *acts,
+                                   int nt, int n_blocks, float *out) {
+    const uint8x16_t m4 = vdupq_n_u8(0x0F);
+    float dot[Q4K_NEON_MULTI_T] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int b = 0; b < n_blocks; b++) {
+        const uint8_t *blk = row_q4k + (size_t)b * Q4K_BYTES;
+        uint16_t d_bits, dmin_bits;
+        memcpy(&d_bits, blk, 2);
+        memcpy(&dmin_bits, blk + 2, 2);
+        const float d_w    = tn_neon_f16_to_f32(d_bits);
+        const float dmin_w = tn_neon_f16_to_f32(dmin_bits);
+        uint8_t raw_sc[8], raw_mn[8];
+        q4k_decode_scales_raw(blk + 4, raw_sc, raw_mn);
+        const int16x8_t mn = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(raw_mn)));
+
+        int8x16_t w[16];   /* [g][lo0, lo1, hi0, hi1] */
+        for (int g = 0; g < 4; g++) {
+            const uint8x16_t q0 = vld1q_u8(blk + 16 + g * 32), q1 = vld1q_u8(blk + 16 + g * 32 + 16);
+            w[4 * g + 0] = vreinterpretq_s8_u8(vandq_u8(q0, m4));
+            w[4 * g + 1] = vreinterpretq_s8_u8(vandq_u8(q1, m4));
+            w[4 * g + 2] = vreinterpretq_s8_u8(vshrq_n_u8(q0, 4));
+            w[4 * g + 3] = vreinterpretq_s8_u8(vshrq_n_u8(q1, 4));
+        }
+        for (int t = 0; t < nt; t++) {
+            const TnQ8KActBlock *act = acts[t] + b;
+            const float d_a = act->d;
+            if (d_a == 0.0f) continue;
+            int32x4_t vdot = vdupq_n_s32(0);
+            for (int g = 0; g < 4; g++) {
+                const int8_t *al = act->qs + g * 64;
+                int32x4_t lo = tn_neon_dot_s8(vdupq_n_s32(0), w[4 * g + 0], vld1q_s8(al));
+                lo = tn_neon_dot_s8(lo, w[4 * g + 1], vld1q_s8(al + 16));
+                int32x4_t hi = tn_neon_dot_s8(vdupq_n_s32(0), w[4 * g + 2], vld1q_s8(al + 32));
+                hi = tn_neon_dot_s8(hi, w[4 * g + 3], vld1q_s8(al + 48));
+                vdot = vmlaq_n_s32(vdot, lo, raw_sc[2 * g]);
+                vdot = vmlaq_n_s32(vdot, hi, raw_sc[2 * g + 1]);
+            }
+            const int32_t int_dot = vaddvq_s32(vdot);
+            const int16x8_t bs = vpaddq_s16(vld1q_s16(act->bsums), vld1q_s16(act->bsums + 8));
+            const int32_t int_min = vaddvq_s32(vmull_s16(vget_low_s16(bs), vget_low_s16(mn))) +
+                                    vaddvq_s32(vmull_high_s16(bs, mn));
+            dot[t] += d_a * (d_w * (float)int_dot - dmin_w * (float)int_min);
+        }
+    }
+    for (int t = 0; t < nt; t++) out[t] = dot[t];
+}
+#endif
+
 void tn_dot_q4k_row_q8k_multi(const uint8_t *row_q4k, const TnQ8KActBlock *const *acts,
                               int n_acts, int n_blocks, int vnni, float *out) {
+#if TN_HAS_NEON && !TN_HAS_AVX2
+    (void)vnni;
+    for (int t = 0; t < n_acts; t += Q4K_NEON_MULTI_T) {
+        const int nt = n_acts - t < Q4K_NEON_MULTI_T ? n_acts - t : Q4K_NEON_MULTI_T;
+        dot_q4k_row_q8k_multi4(row_q4k, acts + t, nt, n_blocks, out + t);
+    }
+    return;
+#endif
 #if TN_HAS_AVX2
     /* shortcut: the VNNI row dot keeps its per-token loop (no host here to
      * verify a shared-decode VNNI variant bit for bit); add one when an
@@ -830,11 +894,19 @@ typedef struct {
 static void matmul_q4k_tokens_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const MatmulQ4KTokensArgs *a = (const MatmulQ4KTokensArgs *)arg;
+    /* Groups of tokens per row through the shared-decode multi dot (each
+     * result equals tn_dot_q4k_row_q8k's, see its header). */
+    enum { GROUP = 16 };
+    const TnQ8KActBlock *ap[GROUP];
+    float o[GROUP];
     for (int i = start; i < end; i++) {
         const uint8_t *row = a->w + (size_t)i * a->row_bytes;
-        for (int t = 0; t < a->n_tokens; t++)
-            a->out[(size_t)t * a->d + i] =
-                tn_dot_q4k_row_q8k(row, a->acts + (size_t)t * a->n_blocks, a->n_blocks, a->vnni);
+        for (int t0 = 0; t0 < a->n_tokens; t0 += GROUP) {
+            const int nt = a->n_tokens - t0 < GROUP ? a->n_tokens - t0 : GROUP;
+            for (int t = 0; t < nt; t++) ap[t] = a->acts + (size_t)(t0 + t) * a->n_blocks;
+            tn_dot_q4k_row_q8k_multi(row, ap, nt, a->n_blocks, a->vnni, o);
+            for (int t = 0; t < nt; t++) a->out[(size_t)(t0 + t) * a->d + i] = o[t];
+        }
     }
 }
 
