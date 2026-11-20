@@ -2,7 +2,9 @@
 #include "sampling/sampling.h"
 #include "memory/thread_buf.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* Sort helper: index + probability pair for descending sort */
 typedef struct {
@@ -35,6 +37,52 @@ static int partition_ge(ProbIndex *c, int n, float tau) {
   return k;
 }
 
+/* Threshold buckets for the nucleus prefix: bucket k (1 .. TOP_P_BUCKETS - 1)
+ * holds the candidates with pmax / 2^k <= prob < pmax / 2^(k - 1), the
+ * last bucket everything smaller. */
+#define TOP_P_BUCKETS 64
+
+/* The k >= 1 for which prob >= pmax / 2^k first holds, capped at
+ * TOP_P_BUCKETS - 1, from the floats' bits (both positive and normal:
+ * candidates hold at least exp(-20) / vocab of the mass): prob * 2^k >=
+ * pmax compares exponents, then mantissas. Exact; no libm call. */
+static int top_p_bucket(float prob, int e_max, uint32_t m_max) {
+  uint32_t b;
+  memcpy(&b, &prob, sizeof(b));
+  int e = (int)(b >> 23), k = e_max - e + ((b & 0x7fffffu) < m_max ? 1 : 0);
+  if (e == 0 || k >= TOP_P_BUCKETS - 1) return TOP_P_BUCKETS - 1;
+  return k < 1 ? 1 : k;
+}
+
+/* How many candidates to sort: moves those at or above the first threshold
+ * pmax / 2^k (k >= 1) that holds top_p (+ 1e-3) to the front and returns
+ * their count; n when no threshold does before it would take more than a
+ * quarter of the candidates (a flat distribution: sort it all), or for
+ * small n. */
+static int top_p_prefix(ProbIndex *cand, int n, float pmax, float top_p) {
+  if (n <= 64 || !(pmax > 0.0f)) return n;
+  double held[TOP_P_BUCKETS] = { 0 };
+  int cnt[TOP_P_BUCKETS] = { 0 };
+  uint32_t pb;
+  memcpy(&pb, &pmax, sizeof(pb));
+  int e_max = (int)(pb >> 23);
+  uint32_t m_max = pb & 0x7fffffu;
+  for (int i = 0; i < n; i++) {
+    int k = top_p_bucket(cand[i].prob, e_max, m_max);
+    held[k] += cand[i].prob;
+    cnt[k]++;
+  }
+  double h = 0.0;
+  int c = 0;
+  for (int k = 1; k < TOP_P_BUCKETS - 1; k++) {
+    h += held[k];
+    c += cnt[k];
+    if (c > n / 4) return n;
+    if (h >= (double)top_p + 1e-3) return partition_ge(cand, n, ldexpf(pmax, -k));
+  }
+  return n;
+}
+
 /*
  * Candidate buffer kept between calls, one per thread (memory/thread_buf.h):
  * avoids a per-call malloc/free (which cost ~1 ms at 128K vocab), and two
@@ -51,12 +99,11 @@ int sample_top_p(float *logits, int vocab_size, float top_p,
   if (!cand)
     return sample_argmax(logits, vocab_size);   /* out of memory (or vocab_size <= 0) */
 
-  /* Step 1: Find max for numerical stability */
+  /* Step 1: Find max for numerical stability (a select the compiler
+   * vectorises; the same value as an if-chain for any non-NaN logits). */
   float max_val = logits[0];
-  for (int i = 1; i < vocab_size; i++) {
-    if (logits[i] > max_val)
-      max_val = logits[i];
-  }
+  for (int i = 1; i < vocab_size; i++)
+    max_val = logits[i] > max_val ? logits[i] : max_val;
 
   /*
    * Step 2: Pre-filter tokens unlikely to be in the top-p nucleus.
@@ -67,26 +114,30 @@ int sample_top_p(float *logits, int vocab_size, float top_p,
    *
    * The filter is conservative: with top_p=0.9 and temperature=0.7, any token
    * that could ever enter the top-p nucleus must have logit ≥ max - 20.
+   * Each logit is written and kept only when it passes (no branch on
+   * the data: half the 40k comparisons mispredicted), then the kept ones
+   * are exponentiated and summed in index order, as before.
    */
   float log_threshold = max_val - 20.0f;
   int n = 0;
-  float sum = 0.0f;
-
   for (int i = 0; i < vocab_size; i++) {
-    if (logits[i] >= log_threshold) {
-      float e = expf(logits[i] - max_val);
-      cand[n].prob  = e;
-      cand[n].index = i;
-      sum += e;
-      n++;
-    }
+    cand[n].prob  = logits[i] - max_val;
+    cand[n].index = i;
+    n += logits[i] >= log_threshold;
   }
 
   /* Edge case: all logits below threshold (shouldn't happen in practice) */
   if (n == 0)
     return sample_argmax(logits, vocab_size);
 
-  /* Normalize to probabilities */
+  float sum = 0.0f;
+  for (int i = 0; i < n; i++) {
+    cand[i].prob = expf(cand[i].prob);
+    sum += cand[i].prob;
+  }
+
+  /* Normalize to probabilities. The largest is the max logit's,
+   * expf(0) * inv_sum = inv_sum. */
   float inv_sum = 1.0f / sum;
   for (int i = 0; i < n; i++)
     cand[i].prob *= inv_sum;
@@ -94,24 +145,15 @@ int sample_top_p(float *logits, int vocab_size, float top_p,
   /* Step 3: sort only a prefix that holds the nucleus. Real logits leave
    * thousands of candidates within 20 nats (40k of SmolLM2's 49k) while the
    * nucleus is a few dozen tokens, and sorting them all cost 2.5 ms per
-   * token (2026-11-11). Halve a probability threshold from the top until the
-   * candidates at or above it hold top_p (plus a margin for float
-   * rounding); they are exactly the first m of the full sorted order, so
-   * sorting and walking them gives the same cutoff and token as sorting
-   * everything. If their float running sum still falls short of top_p,
-   * sort everything (the old path). */
-  float pmax = 0.0f;
-  for (int i = 0; i < n; i++)
-    if (cand[i].prob > pmax) pmax = cand[i].prob;
-  int m = n;
-  for (float tau = pmax * 0.5f; tau > 0.0f && n > 64; tau *= 0.5f) {
-    double held = 0.0;
-    int cnt = 0;
-    for (int i = 0; i < n; i++)
-      if (cand[i].prob >= tau) { held += cand[i].prob; cnt++; }
-    if (cnt > n / 4) break;                       /* flat distribution: sort it all */
-    if (held >= (double)top_p + 1e-3) { m = partition_ge(cand, n, tau); break; }
-  }
+   * token (2026-11-11). The prefix is the candidates at or above the first
+   * threshold tau = pmax / 2^k (k >= 1) whose candidates hold top_p (plus a
+   * margin for float rounding); they are exactly the first m of the full
+   * sorted order, so sorting and walking them gives the same cutoff and
+   * token as sorting everything. If their float running sum still falls
+   * short of top_p, sort everything. One pass buckets each candidate by
+   * the first k whose tau it reaches (2026-11-20: walking the thresholds
+   * one pass each took 9 passes, 207 us of 450 per SmolLM2 token). */
+  int m = top_p_prefix(cand, n, inv_sum, top_p);
   qsort(cand, m, sizeof(ProbIndex), compare_prob_desc);
 
   /* Step 4: Accumulate until cumulative >= top_p, find cutoff */
