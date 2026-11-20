@@ -1329,12 +1329,14 @@ static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *stor
     else if (t->type == GGUF_TYPE_F32) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_F32; }
     else if (t->type == GGUF_TYPE_Q4_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q4K; }
     else if (t->type == GGUF_TYPE_Q6_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q6K; }
-    else if (t->type == GGUF_TYPE_Q5_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q5K; }
     else if (t->type == GGUF_TYPE_Q5_0 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q5_0; }
     else if (t->type == GGUF_TYPE_Q5_1 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q5_1; }
     else if (t->type == GGUF_TYPE_Q8_0 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q8_0; }
     else if (t->type == GGUF_TYPE_Q4_0 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q4_0; }
     else if (t->type == GGUF_TYPE_Q4_1 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q4_1; }
+    else if (t->type == GGUF_TYPE_Q5_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q5K; }
+    else if (t->type == GGUF_TYPE_Q3_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q3K; }
+    else if (t->type == GGUF_TYPE_Q2_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q2K; }
     else {
         float *f = tensor_to_f32(t, n, store);
         if (!f) return TN_ERR_INVALID_WEIGHTS;
@@ -2714,13 +2716,18 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         /* Zero-copy: raw Q4_K bytes live in mmap for model lifetime */     \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_Q4K;                                    \
+    } else if ((_t->type == GGUF_TYPE_Q5_K || _t->type == GGUF_TYPE_Q3_K || \
+                _t->type == GGUF_TYPE_Q2_K) && (size_t)(n_inner) % 256 == 0) { \
+        /* Zero-copy, integer row dots (math/matmul_kq.c) — 2026-11-20;   \
+         * these were dequantized to F32 (5.8-12x the RAM). */              \
+        (field)[l] = (tn_i8 *)_t->data;                                    \
+        (type_out)[l] = _t->type == GGUF_TYPE_Q5_K ? WEIGHT_TYPE_Q5K        \
+                      : _t->type == GGUF_TYPE_Q3_K ? WEIGHT_TYPE_Q3K        \
+                      : WEIGHT_TYPE_Q2K;                                    \
     } else if (_t->type == GGUF_TYPE_Q6_K && (size_t)(n_inner) % 256 == 0) { \
         /* Zero-copy Q6_K, fused kernel (matmul_q6k.c) — 2026-10-18 */      \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_Q6K;                                    \
-    } else if (_t->type == GGUF_TYPE_Q5_K && (size_t)(n_inner) % 256 == 0) { \
-        (field)[l] = (tn_i8 *)_t->data;                                    \
-        (type_out)[l] = WEIGHT_TYPE_Q5K;                                    \
     } else if ((_t->type == GGUF_TYPE_Q8_0 || _t->type == GGUF_TYPE_Q5_0 || \
                 _t->type == GGUF_TYPE_Q5_1 || _t->type == GGUF_TYPE_Q4_0 || \
                 _t->type == GGUF_TYPE_Q4_1) && (size_t)(n_inner) % 32 == 0) { \

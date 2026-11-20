@@ -15,7 +15,7 @@
 #include "math/matmul_q4k.h"
 #include "math/matmul_q4k_x8.h"
 #include "math/matmul_q6k.h"
-#include "math/matmul_q5k.h"
+#include "math/matmul_kq.h"
 #include "math/q8_0_act.h"
 #include "math/matmul_q8_0.h"
 #include "core/gguf_reader.h"
@@ -34,6 +34,12 @@
  * rounding can be compared bit-close with the GPU (tests/test_vk_model.c,
  * tests/test_backend_split.c). Defined in parallel_matmul.c. */
 extern int tn_q8_0_f32_activations;
+
+/* GGUF type of a WEIGHT_TYPE_Q5K / Q3K / Q2K projection (matmul_kq.h). */
+static inline int tn_kq_gguf_type(int wtype) {
+    return wtype == WEIGHT_TYPE_Q5K ? GGUF_TYPE_Q5_K
+         : wtype == WEIGHT_TYPE_Q3K ? GGUF_TYPE_Q3_K : GGUF_TYPE_Q2_K;
+}
 
 static inline void tn_dense_matmul_dispatch(float *out, const float *x,
                                              const tn_i8 *w, int wtype,
@@ -58,9 +64,6 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
     case WEIGHT_TYPE_Q6K:
         parallel_matmul_q6k(out, x, (const uint8_t *)w, n, d, tp);
         break;
-    case WEIGHT_TYPE_Q5K:
-        parallel_matmul_q5k(out, x, (const uint8_t *)w, n, d, tp);
-        break;
     case WEIGHT_TYPE_Q5_0:
         parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q5_0, n, d, tp);
         break;
@@ -76,6 +79,11 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
     case WEIGHT_TYPE_Q8_0:
         if (tn_q8_0_f32_activations) parallel_matmul_q8_0(out, x, (const uint8_t *)w, n, d, tp);
         else parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q8_0, n, d, tp);
+        break;
+    case WEIGHT_TYPE_Q5K:
+    case WEIGHT_TYPE_Q3K:
+    case WEIGHT_TYPE_Q2K:
+        parallel_matmul_kq_tokens(out, x, (const uint8_t *)w, tn_kq_gguf_type(wtype), n, d, 1, tp);
         break;
     default: /* WEIGHT_TYPE_F32 */
         parallel_matmul_float32(out, x, (const float *)w, n, d, tp);
@@ -157,6 +165,10 @@ static inline void tn_dense_matmul_dispatch_batch(float *out, const float *x,
         if (parallel_matmul_q8a_tokens(out, x, (const uint8_t *)w, gt, n, d, n_tokens, tp) == 0)
             return;
     }
+    if ((wtype == WEIGHT_TYPE_Q5K || wtype == WEIGHT_TYPE_Q3K || wtype == WEIGHT_TYPE_Q2K) &&
+        parallel_matmul_kq_tokens(out, x, (const uint8_t *)w, tn_kq_gguf_type(wtype), n, d,
+                                  n_tokens, tp) == 0)
+        return;
     if (wtype == WEIGHT_TYPE_Q4K_X8) {
         int n_blocks = n / 256;
         TnQ8KActBlock *acts = (TnQ8KActBlock *)malloc((size_t)n_tokens * n_blocks * sizeof(TnQ8KActBlock));

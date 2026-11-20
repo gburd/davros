@@ -30,11 +30,14 @@
 #define WEIGHT_TYPE_Q5_0 8
 #define WEIGHT_TYPE_Q5_1 9
 #define WEIGHT_TYPE_Q8_0 10
-/* 2026-11-20: Q5_K kept zero-copy (Phi-3.5 Q4_K_M's attn_qkv), run by
- * parallel_matmul_q5k; it was dequantized to F32 (4.6x the bytes). */
+/* 2026-11-20: Q5_K kept zero-copy (Phi-3.5 Q4_K_M's attn_qkv); it was
+ * dequantized to F32 (4.6x the bytes). Q5_K, Q3_K and Q2_K run the integer
+ * row dots of math/matmul_kq.c. */
 #define WEIGHT_TYPE_Q5K  11
 #define WEIGHT_TYPE_Q4_0 12   /* 2026-11-20: Q4_0/Q4_1 also on the q8_0_act kernels */
 #define WEIGHT_TYPE_Q4_1 13
+#define WEIGHT_TYPE_Q3K  14
+#define WEIGHT_TYPE_Q2K  15
 
 /* Block size for the classifier INT8/INT4 quantization scale granularity
  * (weights_build_classifier_quant in weights.c, consumed by
