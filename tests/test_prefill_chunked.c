@@ -17,6 +17,9 @@
 #include "transformer/forward.h"
 #include "transformer/gen_session.h"
 #include "transformer/generate.h"
+#include "eval/perplexity.h"
+#include "kv_cache/sliding_window.h"
+#include <math.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,6 +86,38 @@ static void test_chunked_equals_token_by_token(void) {
     free(p64);
 }
 
+/* --perplexity runs each chunk's rows through the batched forward
+ * (2026-11-19); its result must be the per-token NLL sum of the
+ * token-by-token path, here recomputed with transformer_forward. */
+static void test_perplexity_batched(void) {
+    enum { N_CTX = 160, CHUNKS = 2 };   /* 159 rows: three passes, one partial */
+    char *text = words(400);
+    static int toks[4096];
+    int n = tokenizer_encode(&T, text, strlen(text), toks, 4096);
+    free(text);
+    TEST_ASSERT(n >= N_CTX * CHUNKS, "enough tokens");
+    double sum = 0.0;
+    int scored = 0;
+    for (int c = 0; c < CHUNKS; c++) {
+        const int *ch = toks + c * N_CTX;
+        sw_init(&M.state->sw, M.state->max_seq_len, 0);
+        for (int j = 0; j < N_CTX - 1; j++) {
+            const float *lg = transformer_forward(ch[j], j, &M.config, &M.weights, M.state, &M.moe_config, TP);
+            if (j < N_CTX / 2) continue;
+            sum += ppl_token_nll(lg, M.config.vocab_size, ch[j + 1]);
+            scored++;
+        }
+    }
+    PplOptions opt = { N_CTX, CHUNKS, -1 };
+    PplResult r;
+    TEST_ASSERT(perplexity_eval(toks, n, &opt, &M.config, &M.weights, M.state, &M.moe_config, TP,
+                                NULL, NULL, &r) == TN_OK, "perplexity runs");
+    TEST_ASSERT_EQ(r.n_scored, scored, "the same rows scored");
+    double ref = exp(sum / scored);
+    if (fabs(r.ppl - ref) > 1e-4 * ref) printf("  batched %.6f, token by token %.6f\n", r.ppl, ref);
+    TEST_ASSERT(fabs(r.ppl - ref) <= 1e-4 * ref, "batched PPL == token-by-token PPL");
+}
+
 int main(void) {
     printf("=== chunked prefill in generate_ex ===\n");
     const char *path = getenv("DAVROS_TEST_MODEL");
@@ -100,6 +135,7 @@ int main(void) {
         TEST_SUMMARY();
     }
     RUN_TEST(test_chunked_equals_token_by_token);
+    RUN_TEST(test_perplexity_batched);
     tokenizer_free(&T);
     loaded_model_free(&M);
     threadpool_destroy(TP);
