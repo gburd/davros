@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-20 — CPU kernels: ARM NEON for every hot quant, native K-quants (wip/w1-cpu)
+
+- aarch64 (wixa, Cortex-X1C, dotprod): NEON row dots for Q4_K, Q6_K, Q8_0, Q5_0, Q5_1, Q4_0,
+  Q4_1, Q5_K, Q3_K, Q2_K and F16, multi-token forms for Q4_K, Q6_K and the Q8_0 4x4 tile; the
+  thread pool's CPU_RELAX is `isb` (was empty: workers slept between dispatches); the F16
+  scales convert with fcvt. Every integer kernel keeps the scalar path's bits. Decode at 4
+  threads against llama.cpp tg (same host): Qwen2.5-1.5B Q4_K_M 2.6 -> 24 (26.1), SmolLM2-1.7B
+  Q8_0 13.3 -> 16.5 (14.75), SmolLM2-135M F16 22.8 -> 58.5 (87.9), Qwen2.5-0.5B Q4_0 19.3 ->
+  62.5 (78.5). Prefill (501-token prompt) of the SmolLM2 1.7B Q8_0 file: 39 -> 82 tok/s
+  (llama.cpp pp512 120).
+- The Q4_K x8 repack happens only in AVX2 builds (its other kernel is a per-element scalar
+  de-interleave); elsewhere the row kernel runs on the raw bytes.
+- Q4_0, Q4_1 (q8_0_act.c) and Q5_K, Q3_K, Q2_K (new math/matmul_kq.c) stay zero-copy instead
+  of an F32 copy at load (`WEIGHT_TYPE_Q4_0/Q4_1/Q5K/Q3K/Q2K`): SmolLM2-1.7B Q2_K 7.4 -> 1.1 GB
+  RSS and 8.8 -> 46.7 tok/s on floki (llama.cpp 51.1).
+- x86: the Q8_0 activation kernels use AVX-VNNI (VEX vpdpbusd) on CPUs without AVX-512
+  (floki), and the Q8_0 tokens GEMM claims its tiles in chunks.
 ### 2026-11-20 — Embeddings: encoders, pooling, /v1/embeddings, --embed (wip/w1-models)
 
 - `bert` / `nomic-bert` load into `TransformerWeights.enc` (`weights_from_gguf_encoder`),

@@ -5,6 +5,27 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-20.
 
+### 2026-11-20 — The thread pool slept between dispatches on ARM
+
+- `CPU_RELAX()` in thread_pool.c was `_mm_pause()` on x86 and an empty statement elsewhere, so
+  a worker's 40000-iteration spin (sized for ~160 us of pause) lasted a few microseconds on
+  aarch64. Between the matmuls of one token the workers fell back to `pthread_cond_wait`, and
+  every dispatch paid a futex wake per worker: davros at 2 threads decoded Qwen2.5-1.5B at
+  11.7 tok/s against llama.cpp's 20.3 on wixa. Nobody measured ARM against llama.cpp before.
+- Fix: `isb` on aarch64 (what llama.cpp and Rust's spin_loop use). 4 threads 16.2 -> 21.6,
+  8 threads 13.7 -> 25.1 tok/s.
+- Prevention: a spin budget counted in iterations depends on what one iteration costs; give
+  every architecture a relax instruction, and compare a new platform against llama.cpp on the
+  same host before tuning kernels.
+
+### 2026-11-20 — Q4_K was repacked for a kernel only AVX2 has
+
+- The loader repacked every Q4_K projection with 8-row-aligned output into the x8 layout on
+  every build, but the x8 GEMV's non-AVX2 form is a per-element scalar de-interleave, slower
+  than the scalar row dot: on ARM every Q4_K_M model ran it (2.6 tok/s against llama.cpp's
+  26). Fix: repack only when `TN_HAS_AVX2`.
+- Prevention: a load-time layout choice must check that the layout has a fast kernel on the
+  build that chooses it.
 ### 2026-11-21 — One /v1/embeddings request could hold the engine for minutes
 
 - The request had no cap on its total tokens, ran as an exclusive job, and
