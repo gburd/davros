@@ -20,6 +20,10 @@
  * defaults. */
 #define DAVROS_PARALLEL_MAX            64
 #define DAVROS_PARALLEL_BATCH_DEFAULT  128
+/* With a GPU device: 2026-11-17 on the RTX 3070 Ti, 16 requests, 256 cut the
+ * TTFT p99 from 3.5-4.5 s to 2.7 s and the TPOT too, for 100-311 MB of VRAM
+ * (owner decision 2026-11-19). */
+#define DAVROS_PARALLEL_BATCH_GPU_DEFAULT 256
 #define DAVROS_PARALLEL_BATCH_MAX      4096
 /* 2026-11-09 (libxtc P1): --client-timeout and --max-connections. */
 #define DAVROS_CLIENT_TIMEOUT_DEFAULT  30

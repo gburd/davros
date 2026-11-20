@@ -161,6 +161,10 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv);
 // Builds the GenerationParams a CLI run (or the server defaults) starts from.
 void args_fill_gen_params(const CliArgs *args, GenerationParams *gp);
 
+/* Tokens per batched pass: --max-batched-tokens if given, else 256 when a
+ * GPU device (--device other than cpu) runs the batch, else 128. */
+int args_batch_tokens(const CliArgs *args);
+
 /* Phase 38: update-check options from the --update-* / --no-update-check flags. */
 void args_fill_update_options(const CliArgs *args, UpdateOptions *o);
 

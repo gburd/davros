@@ -168,7 +168,9 @@ void print_usage(const char *prog_name) {
     printf("                      max %d). Dense models only; others stay sequential.\n", DAVROS_PARALLEL_MAX);
     printf("  --max-batched-tokens <N> Tokens per batched pass: every active reply's next\n");
     printf("                      token, then chunks of waiting prompts, so no pass is\n");
-    printf("                      larger (default: %d; --parallel-batch is the same)\n", DAVROS_PARALLEL_BATCH_DEFAULT);
+    printf("                      larger (default: %d, %d with --device <gpu>;\n", DAVROS_PARALLEL_BATCH_DEFAULT,
+           DAVROS_PARALLEL_BATCH_GPU_DEFAULT);
+    printf("                      --parallel-batch is the same)\n");
     printf("  --max-seqs <N>      Requests that get tokens in one batched pass, at most;\n");
     printf("                      oldest first, the others wait (default: 0 = all of --parallel)\n");
     printf("  --ui-title <name>   Brand name shown in the web UI (default: davros)\n");
@@ -357,7 +359,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->max_connections = DAVROS_MAX_CONNECTIONS_DEFAULT;
     args->step_timeout_s = DAVROS_STEP_TIMEOUT_DEFAULT;
     args->parallel = 1;
-    args->parallel_batch = DAVROS_PARALLEL_BATCH_DEFAULT;
+    args->parallel_batch = 0;   /* unset: 128, or 256 with a GPU device (main.c) */
     args->max_seqs = 0;
     args->best_of_max = BEST_OF_MAX_DEFAULT;
     args->max_n = CHAT_MAX_N_DEFAULT;
@@ -908,6 +910,12 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     }
 
     return TN_OK;
+}
+
+int args_batch_tokens(const CliArgs *args) {
+    if (args->parallel_batch > 0) return args->parallel_batch;
+    return args->device && strcmp(args->device, "cpu") != 0 ? DAVROS_PARALLEL_BATCH_GPU_DEFAULT
+                                                            : DAVROS_PARALLEL_BATCH_DEFAULT;
 }
 
 void args_fill_gen_params(const CliArgs *args, GenerationParams *gp) {
