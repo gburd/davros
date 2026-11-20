@@ -361,8 +361,8 @@ static float dot_q4k_row_q8k(const uint8_t *row_q4k,
         uint16_t d_bits, dmin_bits;
         memcpy(&d_bits, blk, 2);
         memcpy(&dmin_bits, blk + 2, 2);
-        const float d_w    = q4k_f16_to_f32(d_bits);
-        const float dmin_w = q4k_f16_to_f32(dmin_bits);
+        const float d_w    = tn_neon_f16_to_f32(d_bits);
+        const float dmin_w = tn_neon_f16_to_f32(dmin_bits);
         uint8_t raw_sc[8], raw_mn[8];
         q4k_decode_scales_raw(blk + 4, raw_sc, raw_mn);
 

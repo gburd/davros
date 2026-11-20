@@ -47,6 +47,8 @@ static inline float q8a_f16(const uint8_t *p) {
     memcpy(&h, p, 2);
 #if defined(__F16C__)
     return _cvtsh_ss(h);
+#elif TN_HAS_NEON
+    return tn_neon_f16_to_f32(h);
 #else
     uint32_t sign = (uint32_t)(h >> 15) << 31;
     uint32_t exp  = (h >> 10) & 0x1f;

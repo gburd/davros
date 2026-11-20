@@ -118,6 +118,12 @@ static void test_vec_dot(void) {
 
     float d = vec_dot(a, b, 3);
     TEST_ASSERT_FLOAT_EQ(d, 32.0f, 1e-5f, "dot product");
+
+    /* Long enough for the vector loops and a tail: sum of i * (i % 5). */
+    float x[37], y[37];
+    float want = 0.0f;
+    for (int i = 0; i < 37; i++) { x[i] = (float)i; y[i] = (float)(i % 5); want += x[i] * y[i]; }
+    TEST_ASSERT_FLOAT_EQ(vec_dot(x, y, 37), want, 1e-3f, "dot product, 37 elements");
 }
 
 /* ---- Aligned Alloc ---- */

@@ -256,7 +256,7 @@ float tn_dot_q6k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_bl
                 }
             }
         }
-        dot += fp16_to_f32(dh) * act->d * (float)vaddvq_s32(acc);
+        dot += tn_neon_f16_to_f32(dh) * act->d * (float)vaddvq_s32(acc);
     }
     return dot;
 }
