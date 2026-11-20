@@ -441,7 +441,7 @@ build/tests/test_backend_load: $(FAKE_MODS)
 # module's objects (and libvulkan) instead of loading the module; without
 # it they build from the generic rule and skip.
 ifeq ($(VULKAN),1)
-VK_DIRECT_TESTS := build/tests/test_vk_model build/tests/test_vk_ops
+VK_DIRECT_TESTS := build/tests/test_vk_model build/tests/test_vk_ops build/tests/test_vk_prefill
 $(VK_DIRECT_TESTS): build/tests/%: tests/%.c $(LIB_OBJS) $(XTC_LIB) $(VK_TEST_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_DEBUG) $(VK_CFLAGS) -MF $@.d -c -o $@.o $<
