@@ -13,7 +13,9 @@
   (clamped SwiGLU). MXFP4 (GGML 39): reader sizes, `tn_dequant_mxfp4`,
   `tn_dot_mxfp4_q8_0` (new `src/transformer/mxfp4_dot.c`, llama.cpp's AVX2 shape).
 - YaRN amplitude now follows llama.cpp's general formula (see mistakes.md).
-- Open: PPL 2-7 % above llama.cpp at 256-1024-token chunks (0.8 % below at 128).
+- PPL against llama.cpp run with F32 KV (`-ctk f32 -ctv f32 -fa off`, as davros keeps it):
+  +0.27 % (ctx 256), +0.63 % (512), −1.7 % (1024). llama.cpp's default F16 KV scores 2-7 %
+  lower than either at those lengths on this model.
 
 ### 2026-11-20 — Phi-3/3.5/4 and the gpt-4o pre-tokenizer (wip/w1-models)
 
