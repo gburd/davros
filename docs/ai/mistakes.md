@@ -3,7 +3,29 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-19.
+> Last updated: 2026-11-20.
+
+### 2026-11-20 — matmul_cm's Q8_0 scale came from the slice, not the block
+
+- matmul_cm read the Q8_0 scale of every 16-element weight item at `k0 / 32` (the k slice's
+  first block). With 32-wide slices that is each item's own block; with 64-wide slices
+  (wip/w1-vk) half the items took the other block's scale, and n % 64 != 0 read past the row.
+  test_vk_ops caught both (12 and 20 cases); the model tests did not (their widths are multiples
+  of 64, and only half the scales were wrong).
+- Fix: the scale index is `(k0 + wk) / 32`, the item's own block, and slice loads check k < n.
+- Prevention: index a block-quantized weight by the element it loads, not by the loop's slice;
+  a tile constant that changes must rerun test_vk_ops, whose shapes leave partial slices.
+
+### 2026-11-20 — K-quant GPU logits compared against the CPU's Q8_K-activation path
+
+- test_vk_model compares the GPU with transformer_forward. For Q4_K and Q6_K the CPU rounds
+  activations to Q8_K, which moved SmolLM2-1.7B Q4_K_M's first-position logits by 2.1 relative
+  L2 from the same weights in F32; the GPU (F32 activations) was within 2e-3. Hours went into
+  checking a correct upload (per-projection checks all matched at 3-5e-3).
+- Fix: for K-quant models the test's CPU reference runs the K-quant projections and experts
+  dequantized to F32 (cpu_weights).
+- Prevention: before debugging a GPU difference, compare both sides against the same weights
+  with no activation quantization (the reason test_vk_model sets tn_q8_0_f32_activations).
 
 ### 2026-11-21 — One Ctrl-C did not stop a CLI prefill or `--perplexity`
 

@@ -17,6 +17,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- Prompts process faster on a GPU with `--device vulkan`: a prompt chunk's attention reads each key and value once for 16 of its tokens instead of once per token, and the prompt matrix multiplications use larger tiles. On an NVIDIA L4, the time to first token of a 500-token prompt on SmolLM2-1.7B Q8_0 goes from 103 to 88 ms (llama.cpp's Vulkan server: 129 ms); one 512-token prompt step on the GPU from 90 to 72 ms.
+
 - `/agent` in the REPL samples with the CLI's flags (`--temperature`, `--top-p`, `--top-k`, `--seed`, penalties) as `--prompt` does; before, it used its own sampler with a time-based seed and ignored them.
 - `--perplexity` scores each chunk in batched passes of 64 tokens through the prompt path instead of one token at a time, for the models the batched forward runs (every model but Qwen3.5, Nemotron-H, which has its own row path, and runs with `--remote-layers`): Qwen2.5-1.5B Q8_0, 4 chunks of 256 tokens on 8 threads of an i7-12800H takes 22.9 s instead of 43.6 s, with the same PPL.
 - Ctrl-C during a CLI `--prompt` generation stops the generation and keeps the text printed so far (exit 0); a second Ctrl-C ends the process as before. One Ctrl-C also stops a long prompt's prefill and a `--perplexity` run within a pass; a cancelled `--perplexity` prints no final estimate and exits 130. The CLI now runs its generation on the same supervised engine and device thread as `--server`.
@@ -94,6 +96,8 @@ section becomes the version's entry and is published as its release notes. Writi
 - Remove the `adaptive_ai_engine` alias (deprecated in 0.2.0).
 
 ### Added
+
+- `--device vulkan` runs more models whole on the GPU: Q4_K and Q6_K weights (the `Q4_K_M` files most people download; SmolLM2-1.7B and Mistral-7B `Q4_K_M` checked), Qwen3 (per-head query and key normalization and its own head width; Qwen3-0.6B checked), and Mixtral-style models with routed experts in every layer, each expert run once per step for every request and prompt token that picked it (TinyMixtral-4x248M checked). Before, these models ran on the CPU. DeepSeek (shared experts, MLA), Qwen3.5 and IQ quants still run on the CPU. When the CPU cannot run the model batched beside the GPU, auto placement now serves it on the GPU alone instead of failing to start.
 
 - `--log-level error|warn|info|debug` (default `info`) sets the lowest level of the diagnostics written to stderr; `davros config` saves it and `GET /v1/config` reports it as `features.log_level`. Server diagnostics no longer make a request wait for stderr: they queue in memory and a background thread writes them, so a line can be dropped when stderr cannot keep up, counted in `/metrics` `davros_log_dropped_total`. libxtc's own warnings (a slow event-loop run, the tuning advisor) now reach stderr too.
 

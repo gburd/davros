@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-20 — Vulkan: more models on the GPU, faster prefill (wip/w1-vk)
+
+- K-quants (Q4_K, Q6_K; kquant.glsl) in matvec, matmul and matmul_cm; Q4_K_M files run whole on
+  the GPU. Qwen3 QK-norm (qk_norm.comp) and independent head width. Routed-expert MoE layers
+  (moe_route, moe_sort, moe_mm grouped expert matmul, moe_combine), no shared experts.
+- `DV_BACKEND_ABI` 4 -> 5: `DvPartSpec.mc` and `kv_bytes_per_pos(..., mc, ...)`.
+- device_setup: auto placement with a model the CPU parts refuse serves the GPU alone.
+- Prefill: attn_rows.comp (16 prompt rows per workgroup share K/V tiles), matmul_cm 128x128
+  tiles with 64-wide k slices. L4, SmolLM2-1.7B Q8_0, 512-row step 90.2 -> 72.7 ms GPU; TTFT
+  c1 104 -> 89 ms (llama.cpp Vulkan 129, CUDA engines 43).
+- test_vk_prefill (DAVROS_VK_BENCH=1) times a prefill step; test_vk_model part 10 (mixed runs).
 ### 2026-11-21 — Review fixes on wip/w1-cli
 
 - One Ctrl-C stops a prefill and `--perplexity`: `GenerationParams.abort` and
