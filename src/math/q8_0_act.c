@@ -760,7 +760,10 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
         return 0;
     }
     int units = gguf_type == GGUF_TYPE_Q8_0 ? (d + Q8T_R - 1) / Q8T_R : d;
-    if (tp) threadpool_dispatch(tp, q8a_tokens_task, &a, units);
+    /* Claimed in chunks: a prompt's GEMM runs long enough that one slice
+     * the OS delays would otherwise hold the whole dispatch (each unit's
+     * result is independent of who computes it). */
+    if (tp) threadpool_dispatch_chunked(tp, q8a_tokens_task, &a, units, 0);
     else    q8a_tokens_task(&a, 0, 0, units);
     return 0;
 }
