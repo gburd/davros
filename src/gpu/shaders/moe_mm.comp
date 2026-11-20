@@ -1,0 +1,98 @@
+#version 450
+// A MoE layer's expert matmul over entries grouped by expert (2026-11-19):
+// for sorted entry i (moe_sort.comp) with expert e = eid[i],
+//   out[orow(i)][j] = sum_k W_e[j][k] * x[xrow(i)][k]
+// where W_e starts at w + e * wstride bytes, and xrow / orow are xr[i] /
+// er[i] when gather / scatter is set, else i itself. Each workgroup takes
+// 64 weight rows (x) and a tile of 32 sorted entries (y); a tile may hold
+// entries of several experts, so it walks each expert of its tile in turn,
+// with the other entries' rows masked. Each of the 256 threads keeps a
+// 4 (weight rows) x 2 (entries) block. Weight layouts and types as in
+// matvec.comp (kquant.glsl for K-quants). n % 32 == 0.
+#include "common.glsl"
+#include "kquant.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, out_, eid, xr, er;
+    uint64_t wstride;    // bytes per expert
+    uint n, d, rows, wtype, gather, scatter;
+} p;
+#define BM 64
+#define BN 32
+#define BK 32
+shared float Ws[BK][BM + 4];
+shared float Xs[BK][BN + 1];
+shared int Es[BN];
+
+void load_w8(uint64_t w, uint j, uint e0, out vec4 wa, out vec4 wb) {
+    if (p.wtype >= 3) {
+        vec4 o[4];
+        kq_load16(w, p.wtype, p.n, p.d, j, e0 & ~15u, o);
+        wa = (e0 & 8u) != 0u ? o[2] : o[0]; wb = (e0 & 8u) != 0u ? o[3] : o[1];
+    } else if (p.wtype == 2) {
+        uvec2 q = U2Buf(w + uint64_t(j) * p.n + e0).v[0];
+        float s = float(F16Buf(w + uint64_t(p.d) * p.n + (uint64_t(j) * (p.n / 32u) + e0 / 32u) * 2u).v[0]);
+        wa = s * i8x4(q.x); wb = s * i8x4(q.y);
+    } else if (p.wtype == 1) {
+        uvec4 q = U4Buf(w + (uint64_t(j) * p.n + e0) * 2u).v[0];
+        wa = vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y));
+        wb = vec4(unpackHalf2x16(q.z), unpackHalf2x16(q.w));
+    } else {
+        V4Buf W = V4Buf(w + (uint64_t(j) * p.n + e0) * 4u);
+        wa = W.v[0]; wb = W.v[1];
+    }
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint j0 = gl_WorkGroupID.x * BM, i0 = gl_WorkGroupID.y * BN;
+    if (i0 >= p.rows) return;
+    uint tx = lid % 16u, ty = lid / 16u;          // outputs: entries i0 + tx*2.., weights j0 + ty*4..
+    I32Buf EID = I32Buf(p.eid), XR = I32Buf(p.xr), ER = I32Buf(p.er);
+    if (lid < BN) Es[lid] = i0 + lid < p.rows ? EID.v[i0 + lid] : -1;
+    barrier();
+    int ecur = Es[0];
+    F32Buf O = F32Buf(p.out_);
+    while (ecur >= 0) {
+        uint64_t w = p.w + uint64_t(ecur) * p.wstride;
+        vec4 acc[2];
+        acc[0] = vec4(0.0); acc[1] = vec4(0.0);
+        for (uint k0 = 0; k0 < p.n; k0 += BK) {
+            {   // W: 64 rows x 32 elements, 8 per thread
+                uint lr = lid / 4u, lp = lid % 4u, j = j0 + lr;
+                vec4 wa = vec4(0.0), wb = vec4(0.0);
+                if (j < p.d) load_w8(w, j, k0 + lp * 8u, wa, wb);
+                [[unroll]] for (uint c = 0; c < 4; c++) { Ws[lp * 8u + c][lr] = wa[c]; Ws[lp * 8u + 4u + c][lr] = wb[c]; }
+            }
+            {   // x: 32 entries x 32 elements, 4 per thread; other experts' entries are zero
+                uint li = lid / 8u, lp = lid % 8u, i = i0 + li;
+                vec4 xa = vec4(0.0);
+                if (Es[li] == ecur) {
+                    uint xrow = p.gather != 0u ? uint(XR.v[i]) : i;
+                    xa = V4Buf(p.x + (uint64_t(xrow) * p.n + k0 + lp * 4u) * 4u).v[0];
+                }
+                [[unroll]] for (uint c = 0; c < 4; c++) Xs[lp * 4u + c][li] = xa[c];
+            }
+            barrier();
+            [[unroll]] for (uint kk = 0; kk < BK; kk++) {
+                vec4 a = vec4(Ws[kk][ty * 4], Ws[kk][ty * 4 + 1], Ws[kk][ty * 4 + 2], Ws[kk][ty * 4 + 3]);
+                acc[0] += a * Xs[kk][tx * 2u];
+                acc[1] += a * Xs[kk][tx * 2u + 1u];
+            }
+            barrier();
+        }
+        [[unroll]] for (uint c = 0; c < 2; c++) {
+            uint li = tx * 2u + c, i = i0 + li;
+            if (Es[li] != ecur) continue;
+            uint orow = p.scatter != 0u ? uint(ER.v[i]) : i;
+            [[unroll]] for (uint q = 0; q < 4; q++) {
+                uint j = j0 + ty * 4u + q;
+                if (j < p.d) O.v[orow * p.d + j] = acc[c][q];
+            }
+        }
+        // The tile's next expert: entries are sorted, so the first one past ecur.
+        int nxt = -1;
+        for (uint t = 0; t < BN; t++) if (Es[t] > ecur) { nxt = Es[t]; break; }
+        ecur = nxt;
+    }
+}

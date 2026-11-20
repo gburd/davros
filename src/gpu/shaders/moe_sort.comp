@@ -1,0 +1,41 @@
+#version 450
+// Groups a MoE layer's (row, choice) entries by expert (2026-11-19), in one
+// workgroup: entry r * k + c is row r's c-th pick. Writes, in expert order
+// and within an expert in entry order (so the result does not depend on
+// scheduling), for sorted entry i: eid[i] its expert, xr[i] its row, er[i]
+// the entry; and ofs[e] .. ofs[e + 1] the sorted entries of expert e.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t pick, eid, xr, er, ofs;
+    uint n, ne;       // entries (rows x k), experts
+    uint k;
+} p;
+shared uint cnt[512];
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    I32Buf PK = I32Buf(p.pick);
+    for (uint e = lid; e < p.ne; e += LOCAL) {
+        uint c = 0;
+        for (uint i = 0; i < p.n; i++) c += uint(PK.v[i]) == e ? 1u : 0u;
+        cnt[e] = c;
+    }
+    barrier();
+    if (lid == 0) {
+        uint s = 0;
+        I32Buf OF = I32Buf(p.ofs);
+        for (uint e = 0; e < p.ne; e++) { OF.v[e] = int(s); uint c = cnt[e]; cnt[e] = s; s += c; }
+        OF.v[p.ne] = int(s);
+    }
+    barrier();
+    for (uint e = lid; e < p.ne; e += LOCAL) {
+        uint o = cnt[e];
+        for (uint i = 0; i < p.n; i++)
+            if (uint(PK.v[i]) == e) {
+                I32Buf(p.eid).v[o] = int(e);
+                I32Buf(p.xr).v[o] = int(i / p.k);
+                I32Buf(p.er).v[o] = int(i);
+                o++;
+            }
+    }
+}

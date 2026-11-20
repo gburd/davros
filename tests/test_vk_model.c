@@ -102,10 +102,16 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     built = -1;
     const Config *c = &M->config;
     int L = c->n_layers, dim = c->dim, hid = c->hidden_dim, kvd = dim / c->n_heads * c->n_kv_heads;
+    const MoEConfig *mc = &M->moe_config;
+    int moe = mc->is_moe && w->has_expert_quant && w->expert_w13_quant_per_layer;
     int kq = 0;
+    for (int l = 0; moe && l < L; l++) {
+        int a = w->expert_w13_quant_per_layer[l], b = w->expert_w2_quant_per_layer[l];
+        kq |= a == GGUF_TYPE_Q4_K || a == GGUF_TYPE_Q6_K || b == GGUF_TYPE_Q4_K || b == GGUF_TYPE_Q6_K;
+    }
     for (int l = 0; l < L; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l], w->w2_type[l], w->w3_type[l] };
-        for (int i = 0; i < 7; i++)
+        for (int i = 0; i < (moe ? 4 : 7); i++)
             kq |= t[i] == WEIGHT_TYPE_Q4K || t[i] == WEIGHT_TYPE_Q4K_X8 || t[i] == WEIGHT_TYPE_Q6K;
     }
     if (!kq) return w;
@@ -113,7 +119,33 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     tn_i8 ***fs[7] = { &R.wq, &R.wk, &R.wv, &R.wo, &R.w1, &R.w2, &R.w3 };
     int **ts[7] = { &R.wq_type, &R.wk_type, &R.wv_type, &R.wo_type, &R.w1_type, &R.w2_type, &R.w3_type };
     const int ns[7] = { dim, dim, dim, dim, dim, hid, dim }, ds[7] = { dim, kvd, kvd, dim, hid, dim, hid };
-    for (int i = 0; i < 7; i++) {
+    if (moe) {
+        /* Routed experts: every expert dequantized to F32, so the CPU's
+         * expert path takes F32 weights (moe_ffn.c's sequential path). */
+        int ne = mc->num_experts, eh = mc->expert_hidden_dim;
+        tn_i8 ****es[3] = { &R.moe_w1, &R.moe_w3, &R.moe_w2 };
+        int **et[2] = { &R.expert_w13_quant_per_layer, &R.expert_w2_quant_per_layer };
+        int *src_t[2] = { w->expert_w13_quant_per_layer, w->expert_w2_quant_per_layer };
+        for (int i = 0; i < 3; i++) {
+            tn_i8 ***src = *es[i];
+            *es[i] = (tn_i8 ***)calloc((size_t)L, sizeof(tn_i8 **));
+            for (int l = 0; l < L; l++) {
+                (*es[i])[l] = (tn_i8 **)calloc((size_t)ne, sizeof(tn_i8 *));
+                int t = src_t[i == 2][l];
+                size_t e = (size_t)dim * eh;
+                for (int x = 0; x < ne; x++) {
+                    float *f = (float *)malloc(e * sizeof(float));
+                    gguf_dequant(f, src[l][x], t, e);
+                    (*es[i])[l][x] = (tn_i8 *)f;
+                }
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            *et[i] = (int *)calloc((size_t)L, sizeof(int));   /* GGUF_TYPE_F32 == 0 */
+        }
+        R.expert_w13_quant_type = R.expert_w2_quant_type = GGUF_TYPE_F32;
+    }
+    for (int i = 0; i < (moe ? 4 : 7); i++) {
         tn_i8 **src = *fs[i];
         const int *st = *ts[i];
         *fs[i] = (tn_i8 **)calloc((size_t)L, sizeof(tn_i8 *));
@@ -167,7 +199,20 @@ static void cpu_weights_free(LoadedModel *M) {
         tn_i8 **fs[7] = { R.wq, R.wk, R.wv, R.wo, R.w1, R.w2, R.w3 };
         tn_i8 **orig[7] = { w->wq, w->wk, w->wv, w->wo, w->w1, w->w2, w->w3 };
         int *ts[7] = { R.wq_type, R.wk_type, R.wv_type, R.wo_type, R.w1_type, R.w2_type, R.w3_type };
-        for (int i = 0; i < 7; i++) {
+        const MoEConfig *mc = &M->moe_config;
+        if (mc->is_moe) {
+            tn_i8 ***es[3] = { R.moe_w1, R.moe_w3, R.moe_w2 };
+            for (int i = 0; i < 3; i++) {
+                for (int l = 0; l < M->config.n_layers; l++) {
+                    for (int x = 0; x < mc->num_experts; x++) free(es[i][l][x]);
+                    free(es[i][l]);
+                }
+                free(es[i]);
+            }
+            free(R.expert_w13_quant_per_layer);
+            free(R.expert_w2_quant_per_layer);
+        }
+        for (int i = 0; i < (mc->is_moe ? 4 : 7); i++) {
             for (int l = 0; l < M->config.n_layers; l++)
                 if (fs[i][l] != orig[i][l]) free(fs[i][l]);
             free(fs[i]);
