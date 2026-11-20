@@ -150,44 +150,78 @@ static void wait_for_shutdown(void) {
 #endif
 
 /* --perplexity: tokenize the file (BOS-prefixed, no chat template), score it
- * like llama-perplexity and print running + final PPL. */
-static void ppl_progress(int chunk, const PplResult *r, void *user) {
-    (void)user;
-    printf("[%d]%.4f,", chunk + 1, r->ppl);
-    fflush(stdout);
+ * like llama-perplexity and print running + final PPL. The scoring runs as
+ * one engine job (cli/cli_app.h); its progress comes back as text pieces. */
+typedef struct {
+    const CliArgs            *args;
+    const Config             *p;
+    const TransformerWeights *w;
+    RunState                 *s;
+    const MoEConfig          *mc;
+    Tokenizer                *t;
+    ThreadPool               *tp;
+    int                      *toks;
+    int                       n;
+    PplOptions                opt;
+    TernaryError              err;
+    PplResult                 r;
+} PplRun;
+
+/* Device thread: the running estimate after each chunk, for the mode's proc. */
+static void ppl_progress(int chunk, const PplResult *r, void *job) {
+    char piece[64];
+    snprintf(piece, sizeof(piece), "[%d]%.4f,", chunk + 1, r->ppl);
+    (void)cli_job_emit(piece, job);
 }
 
-/* Returns 0 when a result was printed, 1 otherwise (the exit code). */
-static int run_perplexity(const CliArgs *args, const Config *p, const TransformerWeights *w,
-                          RunState *s, const MoEConfig *mc, Tokenizer *t, ThreadPool *tp) {
+static void ppl_job(EngineJob *job, void *arg) {
+    PplRun *pr = (PplRun *)arg;
+    pr->err = perplexity_eval(pr->toks, pr->n, &pr->opt, pr->p, pr->w, pr->s, pr->mc, pr->tp,
+                              ppl_progress, job, &pr->r);
+    job->stats.finish_reason = pr->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+}
+
+static int stdout_piece(const char *piece, void *ud);
+
+/* The mode's proc. Returns 0 when a result was printed, 1 otherwise (the exit code). */
+static int perplexity_mode(CliApp *app, void *arg) {
+    PplRun *pr = (PplRun *)arg;
+    const CliArgs *args = pr->args;
     size_t rd = 0;
     char *text = tn_read_text_file(args->perplexity_file, (size_t)64 << 20, &rd);
     if (!text) { fprintf(stderr, "Error: cannot read %s (must be 1 B..64 MiB)\n", args->perplexity_file); return 1; }
     int *toks = (int *)malloc((rd + 2) * sizeof(int));
     if (!toks) { free(text); return 1; }
     int rc = 1;
-    int bos = !t->add_bos_token ? -1 : (p->bos_token_id >= 0 ? p->bos_token_id : t->bos_token_id);
+    const Tokenizer *t = pr->t;
+    int bos = !t->add_bos_token ? -1 : (pr->p->bos_token_id >= 0 ? pr->p->bos_token_id : t->bos_token_id);
     int n = 0;
     if (bos >= 0) toks[n++] = bos;
-    int k = tokenizer_encode(t, text, rd, toks + n, (int)rd + 1);
+    int k = tokenizer_encode(pr->t, text, rd, toks + n, (int)rd + 1);
     if (k < 0) {
         fprintf(stderr, "Error: could not tokenize %s\n", args->perplexity_file);
     } else {
         n += k;
         PplOptions opt = { args->ppl_ctx, args->ppl_chunks, bos };
-        PplResult r;
         printf("perplexity: %d tokens, n_ctx %d, %d chunk(s)\n", n,
-               opt.n_ctx < s->max_seq_len ? opt.n_ctx : s->max_seq_len,
+               opt.n_ctx < pr->s->max_seq_len ? opt.n_ctx : pr->s->max_seq_len,
                args->ppl_chunks > 0 && args->ppl_chunks < n / opt.n_ctx ? args->ppl_chunks : n / opt.n_ctx);
-        TernaryError e = perplexity_eval(toks, n, &opt, p, w, s, mc, tp, ppl_progress, NULL, &r);
-        if (e == TN_ERR_SOCKET_CREATE) {
+        fflush(stdout);
+        pr->toks = toks;
+        pr->n = n;
+        pr->opt = opt;
+        pr->err = TN_ERR_UNSUPPORTED;
+        memset(&pr->r, 0, sizeof(pr->r));
+        if (cli_job_run(app, ppl_job, pr, NULL, stdout_piece, NULL, NULL) != 0) {
+            fprintf(stderr, "\nError: the engine did not run the perplexity job\n");
+        } else if (pr->err == TN_ERR_SOCKET_CREATE) {
             fprintf(stderr, "\nError: a --remote-layers worker failed after %d chunk(s); no result\n",
-                    r.n_chunks);
-        } else if (e != TN_OK) {
+                    pr->r.n_chunks);
+        } else if (pr->err != TN_OK) {
             fprintf(stderr, "\nError: perplexity needs at least --ppl-ctx (%d) tokens\n", opt.n_ctx);
         } else {
             printf("\nFinal estimate: PPL = %.4f +/- %.5f  (%d tokens scored, %d chunks, %.1f s)\n",
-                   r.ppl, r.ppl_err, r.n_scored, r.n_chunks, r.seconds);
+                   pr->r.ppl, pr->r.ppl_err, pr->r.n_scored, pr->r.n_chunks, pr->r.seconds);
             rc = 0;
         }
     }
@@ -1058,7 +1092,11 @@ int main(int argc, char **argv) {
 
     /* Execution Mode */
     if (args.perplexity_file) {
-        exit_code = run_perplexity(&args, &p, &w, s, &mc, &t, tp);
+        PplRun pr;
+        memset(&pr, 0, sizeof(pr));
+        pr.args = &args; pr.p = &p; pr.w = &w; pr.s = s; pr.mc = &mc; pr.t = &t; pr.tp = tp;
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL };
+        exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, perplexity_mode, &pr) : 1;
     } else if (args.watermark_detect) {
         /* Phase 33: offline watermark detection — tokenize the text with this
          * model's tokenizer and score it with the configured key/gamma. */
