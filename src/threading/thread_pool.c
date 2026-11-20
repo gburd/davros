@@ -60,6 +60,11 @@ static int detect_physical_cores(void) {
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
 #  include <immintrin.h>
 #  define CPU_RELAX() _mm_pause()
+#elif defined(__aarch64__) && defined(__GNUC__)
+/* isb stalls for tens of cycles, like x86 pause; an empty body made
+ * SPIN_LIMIT a few microseconds on ARM, so workers slept on the condvar
+ * between the matmuls of one token and paid a futex wake for each. */
+#  define CPU_RELAX() __asm__ __volatile__("isb" ::: "memory")
 #else
 #  define CPU_RELAX() do {} while(0)
 #endif

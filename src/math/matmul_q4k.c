@@ -366,8 +366,10 @@ static float dot_q4k_row_q8k(const uint8_t *row_q4k,
         uint8_t raw_sc[8], raw_mn[8];
         q4k_decode_scales_raw(blk + 4, raw_sc, raw_mn);
 
+        /* Lane sums scaled per sub-block in the vector, one reduction per
+         * block: the int32 total is exact, so it equals the scalar sum. */
         const uint8_t *qs = blk + 16;
-        int32_t int_dot = 0, int_min = 0;
+        int32x4_t vdot = vdupq_n_s32(0);
         for (int g = 0; g < 4; g++) {
             const uint8x16_t q0 = vld1q_u8(qs + g * 32), q1 = vld1q_u8(qs + g * 32 + 16);
             const int8_t *al = act->qs + g * 64;
@@ -377,9 +379,11 @@ static float dot_q4k_row_q8k(const uint8_t *row_q4k,
             int32x4_t hi = tn_neon_dot_s8(vdupq_n_s32(0), vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)),
                                           vld1q_s8(al + 32));
             hi = tn_neon_dot_s8(hi, vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)), vld1q_s8(al + 48));
-            int_dot += (int32_t)raw_sc[2 * g] * vaddvq_s32(lo);
-            int_dot += (int32_t)raw_sc[2 * g + 1] * vaddvq_s32(hi);
+            vdot = vmlaq_n_s32(vdot, lo, raw_sc[2 * g]);
+            vdot = vmlaq_n_s32(vdot, hi, raw_sc[2 * g + 1]);
         }
+        const int32_t int_dot = vaddvq_s32(vdot);
+        int32_t int_min;
         const int16x8_t bs = vpaddq_s16(vld1q_s16(act->bsums), vld1q_s16(act->bsums + 8));
         const int16x8_t mn = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(raw_mn)));
         int_min = vaddvq_s32(vmull_s16(vget_low_s16(bs), vget_low_s16(mn))) +
