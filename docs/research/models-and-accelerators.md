@@ -131,7 +131,8 @@ was not run.
 | Mistral 7B v0.x (`llama`, SPM) | loads, tokenizes wrong | SPM |
 | Mistral-Nemo, Ministral (`llama`, head_dim 128, dim 5120, 32 heads) | loads, wrong attention (from code) | head_dim taken as 160 (config `unsloth/Mistral-Nemo-Instruct-2407`: hidden 5120, heads 32, head_dim 128) |
 | Mixtral (`llama` + experts) | fails: `missing tensor blk.0.ffn_gate.weight` (from code) | generic loader has no MoE |
-| Gemma 1/2/3 (`gemma*`) | loads, wrong output (from code) | no sqrt(d) embedding scale (llama.cpp gemma2.cpp:68), no GELU (`:129`), no post-norms (gemma3 `ATTN_POST_NORM`/`FFN_POST_NORM`), no soft-cap (gemma2.cpp:14-15,158), SPM tokenizer, head_dim 256 ≠ 2560/8 for Gemma 3 4B |
+| Gemma 2/3 (`gemma2`, `gemma3`) | **verified** 2026-11-20, PPL +0.09 % (Gemma 2 2B Q8_0), +0.28 % (Gemma 3 1B Q8_0), ctx 1024 | embedding scale, GeGLU, post-norms, soft-caps, SWA layers and `rope.freq_base_swa` (wip/w1-models); CPU only |
+| Gemma 1 (`gemma`), Gemma 3n (`gemma3n`) | refused | not implemented |
 | Phi-3/3.5/4-mini (`phi3`) | fails: `missing tensor attn_q.weight` (from code) | fused `attn_qkv` (gguf-py tensor_mapping.py:289) and `ffn_up` of width 2·n_ff (llama.cpp phi3.cpp:46-52) |
 | Qwen2 / 2.5 (`qwen2`) | **verified**, PPL −0.49 % (0.5B Q8_0) | biases loaded since 2026-10-19 |
 | Qwen3 dense (`qwen3`) | **verified**, PPL −0.70 % (0.6B Q8_0) | wide-head path |
@@ -156,10 +157,10 @@ was not run.
 | Linear attention, Gated DeltaNet | yes (Qwen3.5) | `qwen35_attention.c` |
 | SSM, Mamba-1 selective scan | yes | `transformer/mamba.c` |
 | Mamba-2 / SSD, RWKV, short-conv (LFM2) | no | |
-| Model-defined sliding window (per-layer SWA, Gemma/Cohere2/GPT-OSS/Mistral v0.1) | no; `attention.sliding_window` is not read | |
+| Model-defined sliding window (per-layer SWA, Gemma/Cohere2/GPT-OSS/Mistral v0.1) | Gemma 2/3 (window and integer pattern; the KV keeps the whole context); not the others | `Config.swa_window`, `qwen3moe_attention.c` |
 | Chunked attention (Llama 4 iRoPE) | no | llama.cpp llama4.cpp:8-27 |
 | Attention sinks (GPT-OSS) | no | llama.cpp openai-moe.cpp:42,101 |
-| Attention logit soft-capping | no | |
+| Attention logit soft-capping | yes (Gemma 2), and final-logit soft-capping | `Config.attn_softcap`, `final_softcap` |
 | Context overflow window | yes, but this is a StreamingLLM-style ring with a pinned prefix, not model SWA | `kv_cache/sliding_window.c:3-48` |
 | Bidirectional (encoder) attention | no | |
 | Tiled online-softmax kernel | opt-in, F32 KV only | `attention.c:90-95`, `attn_tiled.c` |
@@ -186,7 +187,7 @@ Any device backend has to handle all four, or they have to be unified first.
 | LongRoPE (Phi-3 `rope_factors_long/short`, chosen by context length) | no | llama.cpp phi3.cpp:54-55; llama-model.cpp:2899-2908 |
 | M-RoPE / IMROPE (Qwen2-VL, Qwen3-VL, Qwen3.5) | text-only equivalent for Qwen3.5 (sections ignored); no multimodal positions | `qwen35_attention.c:50-56`; llama.cpp include/llama.h:84-91 |
 | NoPE layers (SmolLM3, Llama 4, Cohere2) | no | llama.cpp smollm3.cpp:5-7, llama4.cpp:26-27, cohere2.cpp:4-6 |
-| Separate SWA rope base (`rope.freq_base_swa`) | no | llama.cpp gemma3.cpp:9 |
+| Separate SWA rope base (`rope.freq_base_swa`) | yes (Gemma 3) | llama.cpp gemma3.cpp:9; `TransformerWeights.rope_freq_swa` |
 
 ### 1.4 DeepSeek / MLA details
 

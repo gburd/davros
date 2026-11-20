@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-20 — Gemma 2 and Gemma 3 (wip/w1-models)
+
+- `gemma2`/`gemma3` leave `k_refused_archs`; they load through the generic dense loader
+  (`arch_is_gemma`) plus `post_attention_norm`/`post_ffw_norm`, and always take the
+  independent-head-width attention (`qwen3moe_attention.c`), which now reads the query scale,
+  attention soft-cap and sliding window from `Config` (`config_layer_is_swa`) and rotates
+  sliding layers with `TransformerWeights.rope_freq_swa`. `ffn.c` gains GeGLU (`act_type` 2) and
+  the post-FFN norm; `forward.c` the final soft-cap and `transformer_embed_token()` (the
+  sqrt(dim) scale on every embedding path, `dist_plan.c` included). A Q8_0 token table stays in
+  the mmap (`embd_raw`) and is the tied head as it is.
+- Checked: `test_gemma_matches_reference` (scalar reference, single token and batched), PPL
+  within 0.3 % of llama.cpp 7d7f028 on both, prompt ids equal, greedy ids equal until a
+  near-tie on most prompts (see notes).
 ### 2026-11-20 — Vulkan: more models on the GPU, faster prefill (wip/w1-vk)
 
 - K-quants (Q4_K, Q6_K; kquant.glsl) in matvec, matmul and matmul_cm; Q4_K_M files run whole on
