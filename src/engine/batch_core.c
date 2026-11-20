@@ -580,6 +580,26 @@ static void admit(BatchCore *bc) {
     }
 }
 
+static double now_s(void) {
+    return (double)xtc_clock_mono() * 1e-9;
+}
+
+/* xtc_tail application event: a step planned on this (device) thread, the
+ * detail its rows. Recorded only while the tail's APP source is on
+ * (--debug-endpoints); one relaxed load otherwise. */
+#define TAIL_STEP 1u
+
+/* DAVROS_STEP_TRACE=1: where a device step's host time goes between the
+ * fence and the next begin (collect, the sessions' sampling, boundary and
+ * plan, begin: inputs, record or replay, submit), summed and printed every
+ * 512 steps. Read at batch_core_create; one group only (the sums are
+ * plain fields, written by the group's boundary thread). */
+static struct {
+    int    on;
+    double end, consume, consume_cpu, boundary, plan, begin;
+    long   steps, sampled;
+} g_st;
+
 /* One session's rows of a step: gr->order[o]'s rows from row r, its wanted
  * rows' logits from the out-th packed row. */
 static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, TernaryError err,
@@ -598,14 +618,17 @@ typedef struct {
     Group       *gr;
     TernaryError err;
     float       *rows;
+    atomic_llong cpu_ns;          /* DAVROS_STEP_TRACE: the sessions' summed time */
 } ConsumeTask;
 
 /* SIMD-pool task: sessions [start, end) of the step, one after another. */
 static void consume_task(void *arg, int thread_id, int start, int end) {
     ConsumeTask *t = (ConsumeTask *)arg;
     (void)thread_id;
+    double t0 = g_st.on ? now_s() : 0;
     for (int o = start; o < end; o++)
         consume_session(t->bc, t->gr, o, t->gr->row0[o], t->gr->out0[o], t->err, NULL, t->rows);
+    if (g_st.on) atomic_fetch_add(&t->cpu_ns, (long long)((now_s() - t0) * 1e9));
 }
 
 /* Hands each row's logits to its session (or ends the session on err).
@@ -626,8 +649,9 @@ static void consume(BatchCore *bc, Group *gr, TernaryError err, float *single, f
         for (int k = 0; k < gr->count[gr->order[o]]; k++, r++) out += gr->row_want[r] != 0;
     }
     if (bc->pool_free && !single && gr->n_order > 1 && bc->tp && bc->tp->num_threads > 1) {
-        ConsumeTask t = { bc, gr, err, rows };
+        ConsumeTask t = { bc, gr, err, rows, 0 };
         threadpool_dispatch_chunked(bc->tp, consume_task, &t, gr->n_order, 1);
+        if (g_st.on) g_st.consume_cpu += (double)atomic_load(&t.cpu_ns) * 1e-9;
         return;
     }
     for (int o = 0; o < gr->n_order; o++)
@@ -767,33 +791,14 @@ static int plan(BatchCore *bc, int gi) {
     return gr->n_order;
 }
 
-static double now_s(void) {
-    return (double)xtc_clock_mono() * 1e-9;
-}
-
-/* xtc_tail application event: a step planned on this (device) thread, the
- * detail its rows. Recorded only while the tail's APP source is on
- * (--debug-endpoints); one relaxed load otherwise. */
-#define TAIL_STEP 1u
-
-/* DAVROS_STEP_TRACE=1: where a device step's host time goes between the
- * fence and the next begin (collect, the sessions' sampling, boundary and
- * plan, begin: inputs, record or replay, submit), summed and printed every
- * 512 steps. Read at batch_core_create; one group only (the sums are
- * plain fields, written by the group's boundary thread). */
-static struct {
-    int    on;
-    double end, consume, boundary, plan, begin;
-    long   steps, sampled;
-} g_st;
-
 static void step_trace_report(void) {
     if (++g_st.steps % 512) return;
     double k = 1e-6 * (double)g_st.steps;
-    DLOG_INFO("[step-trace] {} steps, us per step: collect {:.1}, consume {:.1} ({:.1} per sampled row), "
-              "boundary {:.1}, plan {:.1}, begin {:.1}", g_st.steps, g_st.end / k, g_st.consume / k,
-              g_st.sampled ? g_st.consume * 1e6 / (double)g_st.sampled : 0.0, g_st.boundary / k,
-              g_st.plan / k, g_st.begin / k);
+    DLOG_INFO("[step-trace] {} steps, us per step: collect {:.1}, consume {:.1} ({:.1} per sampled row; "
+              "sessions on the pool {:.1}), boundary {:.1}, plan {:.1}, begin {:.1}", g_st.steps,
+              g_st.end / k, g_st.consume / k,
+              g_st.sampled ? g_st.consume * 1e6 / (double)g_st.sampled : 0.0, g_st.consume_cpu / k,
+              g_st.boundary / k, g_st.plan / k, g_st.begin / k);
 }
 
 static int part_device(const BatchCore *bc, int p) {
