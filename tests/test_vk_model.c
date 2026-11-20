@@ -23,7 +23,8 @@
  * cache: 32 greedy tokens and every step's argmax as the CPU's, and every
  * logit within KV16_MAX_DIFF of the CPU's. Part 9 checks batch invariance
  * on the default decode path (8-bit activations, F16 KV): a row's logits
- * in 16-row steps have the bits of its logits in 1-row steps.
+ * in 16-row steps have the bits of its logits in 1-row steps. Part 10
+ * runs a step mixing prompt runs (attn_rows) with a lone row (attn).
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -235,6 +236,51 @@ static void part9_batch_invariance(const LoadedModel *M) {
     free(all); free(one);
     vk_model_free(g);
     vk_close(vk);
+}
+/* Part 10: a step mixing prompt runs and a lone row (2026-11-19): slot 0
+ * prefills the 8 prompt tokens (one run: attn_rows), then one step holds
+ * slot 1's tokens 0-9 (a run), slot 0's position 8 (a lone row: attn
+ * through the row map) and slot 1's tokens 10-19 (a run that continues
+ * the first from another block, so its history spans both). The lone row
+ * and slot 1's last row against the CPU fed the same tokens; 21 rows run on
+ * cooperative matrices where the device has them, so the bound is as in
+ * part 4. */
+static void part10_mixed_runs(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks, const int *seq) {
+    char err[256] = "";
+    int V = M->config.vocab_size;
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, 2, 64, 24, err, sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model (mixed runs)");
+    if (!g) return;
+    float *ref0 = (float *)malloc((size_t)V * sizeof(float)), *ref1 = (float *)malloc((size_t)V * sizeof(float));
+    float *gl = (float *)malloc((size_t)2 * V * sizeof(float));
+    const int lone = 4649;
+    M->state->current_pos = 0;
+    for (int p = 0; p < 9; p++)
+        memcpy(ref0, transformer_forward(p < 8 ? toks[p] : lone, p, &M->config, &M->weights, M->state,
+                                         &M->moe_config, tp), (size_t)V * sizeof(float));
+    M->state->current_pos = 0;
+    for (int p = 0; p < 20; p++)
+        memcpy(ref1, transformer_forward(seq[p], p, &M->config, &M->weights, M->state, &M->moe_config, tp),
+               (size_t)V * sizeof(float));
+    int tk[21], ps[21], sl[21];
+    unsigned char wt[21];
+    for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 0; wt[i] = 0; }
+    TEST_ASSERT(vk_model_forward(g, toks, ps, sl, wt, 8, NULL) == 0, "gpu 8-row prefill (slot 0)");
+    for (int i = 0; i < 21; i++) {
+        int j = i < 10 ? i : i - 1;   /* slot 1's token index */
+        tk[i] = i == 10 ? lone : seq[j];
+        ps[i] = i == 10 ? 8 : j;
+        sl[i] = i == 10 ? 0 : 1;
+        wt[i] = i == 10 || i == 20;
+    }
+    TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, 21, gl) == 0, "gpu mixed step");
+    double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
+    double e0 = rel_l2(gl, ref0, V), e1 = rel_l2(gl + V, ref1, V);
+    printf("  mixed runs and a lone row: lone row relative L2 %.2e, run's last row %.2e vs the CPU\n", e0, e1);
+    TEST_ASSERT(e0 < bound && argmax(gl, V) == argmax(ref0, V), "mixed step: the lone row matches the CPU");
+    TEST_ASSERT(e1 < bound && argmax(gl + V, V) == argmax(ref1, V), "mixed step: the split run matches the CPU");
+    free(ref0); free(ref1); free(gl);
+    vk_model_free(g);
 }
 #endif
 
@@ -474,6 +520,7 @@ int main(void) {
     /* Parts 8 and 9 upload the model again: free this copy first. */
     vk_model_free(gm);
     if (same) {
+        part10_mixed_runs(vk, &M, tp, toks, seq);
         part8_kv16(vk, &M, tp, toks);
         part9_batch_invariance(&M);
     }

@@ -18,6 +18,9 @@ layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
     uint rows, nq, nk, hd, max_seq, layer, n_layers;
     float scale;
+    uint chunk_, n_split_;  // attn_gqa.comp's (unused here)
+    uint64_t part_;
+    uint64_t rowmap;        // non-zero: workgroup x does row rowmap[x] (attn_rows.comp took the others)
 } p;
 #define TILE 256
 #define MAXHD 256
@@ -26,6 +29,7 @@ shared vec4 qv[MAXHD / 4];
 shared vec4 part[LOCAL];
 void main() {
     uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
+    if (p.rowmap != 0ul) r = uint(I32Buf(p.rowmap).v[r]);
     if (r >= p.rows || h >= p.nq) return;
     I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
     uint n_ctx = uint(POS.v[r]) + 1, sl = uint(SL.v[r]);

@@ -1,0 +1,108 @@
+#version 450
+// Causal attention for prompt runs (2026-11-19): one workgroup per (block
+// of up to QB rows, query head). Block b is rows blocks[2b] ..
+// blocks[2b] + blocks[2b + 1] - 1 of the step, and they are one run (the
+// host's guarantee): one slot, row r0 + i at position pos[r0] + i. Every
+// K and V tile is loaded into shared memory once for the block's QB rows,
+// rather than once per row as in attn.comp, which reads a 512-token
+// prompt's history 512 times per head. Online softmax over tiles of TK
+// positions; scores and the weighted V sum in f32. GQA: head h reads KV
+// head h / (nq / nk). HD is 64 or 128 (the host's check). out [rows x
+// nq*hd]. KV layouts as kv_store.comp writes them: K [hd / 4][pos][4],
+// V [pos][hd], F16 or F32 elements (KV16).
+#include "common.glsl"
+layout(local_size_x_id = 0) in;                      // LOCAL = 256
+layout(constant_id = 1) const bool KV16 = false;
+layout(constant_id = 2) const uint HD = 64;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, kc, vc, pos, slot, out_;
+    uint rows, nq, nk, hd, max_seq, layer, n_layers;
+    float scale;
+    uint chunk_, n_split_;  // attn_gqa.comp's (unused here)
+    uint64_t part_;
+    uint64_t blocks;        // [2 x blocks]: first row, row count
+} p;
+#define QB 16u
+#define TK 32u
+const uint H4 = HD / 4u;
+const uint NI = QB * H4 / LOCAL;    // output vec4s per thread
+const uint SPT = QB * TK / LOCAL;   // scores per thread
+shared vec4 Qs[QB * H4];            // the block's queries, scaled
+shared vec4 Ks[H4 * TK];            // [d4][t]: the score loop's threads read consecutive vec4s
+shared vec4 Vs[TK * H4];            // [t][d4]
+shared float S[QB * TK];            // scores, then weights
+shared float Ms[QB], Cs[QB], Ls[QB];   // per row: running max, this tile's correction, running sum
+
+void main() {
+    uint blk = gl_WorkGroupID.x, h = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
+    I32Buf BT = I32Buf(p.blocks);
+    uint r0 = uint(BT.v[2u * blk]), nr = uint(BT.v[2u * blk + 1u]);
+    if (h >= p.nq) return;
+    I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
+    uint sl = uint(SL.v[r0]), pos0 = uint(POS.v[r0]);
+    uint n_ctx = pos0 + nr;
+    uint kvh = h / (p.nq / p.nk);
+    uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * HD;
+    uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * HD;
+    uint64_t esz = KV16 ? 2ul : 4ul;
+    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
+    for (uint e = lid; e < QB * H4; e += LOCAL) {
+        uint i = e / H4, d = e % H4;
+        vec4 v = vec4(0.0);
+        if (i < nr) v = V4Buf(p.q + (uint64_t(r0 + i) * p.nq * HD + h * HD) * 4ul).v[d] * p.scale;
+        Qs[e] = v;
+    }
+    if (lid < QB) { Ms[lid] = -3.402823e38; Ls[lid] = 0.0; }
+    uint st = lid % TK, si = lid / TK;   // score (row si + k * LOCAL / TK, position st)
+    uint od = lid % H4, oi = lid / H4;   // output (row oi + k * LOCAL / H4, dims 4 od .. 4 od + 3)
+    vec4 acc[NI];
+    [[unroll]] for (uint k = 0; k < NI; k++) acc[k] = vec4(0.0);
+    barrier();
+    for (uint t0 = 0; t0 < n_ctx; t0 += TK) {
+        uint nt = min(TK, n_ctx - t0);
+        for (uint e = lid; e < H4 * TK; e += LOCAL) {
+            uint d = e / TK, t = e % TK;
+            Ks[e] = t < nt ? kv_load4(kb, d * p.max_seq + t0 + t, KV16) : vec4(0.0);
+            uint t2 = e / H4, d2 = e % H4;
+            Vs[e] = t2 < nt ? kv_load4(vb, (t0 + t2) * H4 + d2, KV16) : vec4(0.0);
+        }
+        barrier();
+        [[unroll]] for (uint k = 0; k < SPT; k++) {
+            uint i = si + k * (LOCAL / TK);
+            float s = 0.0;
+            [[unroll]] for (uint d = 0; d < H4; d++) s += dot(Qs[i * H4 + d], Ks[d * TK + st]);
+            S[i * TK + st] = st < nt && t0 + st <= pos0 + i ? s : -3.402823e38;
+        }
+        barrier();
+        // Position 0 is in the first tile and visible to every row, so a
+        // row's max is finite after it: masked scores weigh exp(-huge) = 0.
+        if (lid < QB) {
+            float mx = Ms[lid];
+            for (uint t = 0; t < TK; t++) mx = max(mx, S[lid * TK + t]);
+            Cs[lid] = exp(Ms[lid] - mx);
+            Ms[lid] = mx;
+        }
+        barrier();
+        [[unroll]] for (uint k = 0; k < SPT; k++) {
+            uint i = si + k * (LOCAL / TK);
+            S[i * TK + st] = exp(S[i * TK + st] - Ms[i]);
+        }
+        barrier();
+        if (lid < QB) {
+            float ls = 0.0;
+            for (uint t = 0; t < TK; t++) ls += S[lid * TK + t];
+            Ls[lid] = Ls[lid] * Cs[lid] + ls;
+        }
+        [[unroll]] for (uint k = 0; k < NI; k++) {
+            uint i = oi + k * (LOCAL / H4);
+            vec4 a = acc[k] * Cs[i];
+            for (uint t = 0; t < TK; t++) a += S[i * TK + t] * Vs[t * H4 + od];
+            acc[k] = a;
+        }
+        barrier();
+    }
+    [[unroll]] for (uint k = 0; k < NI; k++) {
+        uint i = oi + k * (LOCAL / H4);
+        if (i < nr) V4Buf(p.out_ + (uint64_t(r0 + i) * p.nq * HD + h * HD) * 4ul).v[od] = acc[k] / Ls[i];
+    }
+}

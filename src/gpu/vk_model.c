@@ -20,6 +20,10 @@
 #define LOCAL 256
 #define ATTN_GQA_MAXG 8   /* MAXG in attn_gqa.comp */
 #define ATTN_MAX_SPLIT 32 /* split-K chunks per row (partials buffer size) */
+#define ROWS_QB 16        /* QB in attn_rows.comp: rows per block */
+/* Runs of at least this many rows (consecutive positions of one slot) take
+ * attn_rows.comp; DAVROS_VK_ATTN_ROWS overrides (0: never). */
+static int ATTN_ROWS_MIN = 4;
 
 /* Push-constant blocks; layouts match the shaders (scalar layout). */
 typedef struct { uint64_t w, x, out; uint32_t n, d, rows, wtype, accumulate; uint32_t pad; } PMatmul;
@@ -27,7 +31,7 @@ typedef struct { uint64_t x, w, out; uint32_t n, rows; float eps; } PRms;
 typedef struct { uint64_t q, k, pos, freq; uint32_t rows, nq, nk, hd, layout; float freq_scale; } PRope;
 typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, layer, n_layers; } PKv;
 typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, hd, max_seq, layer, n_layers; float scale;
-                 uint32_t chunk, n_split; uint64_t part; } PAttn;
+                 uint32_t chunk, n_split; uint64_t part, map; } PAttn;   /* map: attn's rowmap, attn_rows' blocks */
 typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; } PAttnReduce;
 typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
 typedef struct { uint64_t x, y; uint32_t n, m; } PAdd;
@@ -85,6 +89,8 @@ struct VkModel {
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
     VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_attn_reduce, *p_silu, *p_add;
     VkPipe *p_matvec_q8[MVQ_N], *p_quant; /* NULL without integer dot products */
+    VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
+    int n_blocks, n_rest;                 /* this step: attn_rows blocks, rows left to attn (meta) */
     uint32_t mvq_wr[MVQ_N];               /* weight rows per subgroup of each */
     uint32_t mvq_sg;                      /* their (required) subgroup size */
     VkBuf *xq;                            /* 8-bit activations [rows][n] int8, then [rows][n/32] f32 scales */
@@ -235,7 +241,7 @@ void vk_model_free(VkModel *m) {
                     m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->hidden_host,
                     m->meta, m->xq };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
     free(m);
@@ -353,6 +359,13 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn), gqa_spec, 4);
     m->p_attn_reduce = vk_pipe_new(vk, VKS_ATTN_REDUCE, VKS_ATTN_REDUCE_LEN, (uint32_t)sizeof(PAttnReduce), local, 1);
     vk_pipe_set_name(m->p_attn_reduce, "attn_reduce");
+    if (getenv("DAVROS_VK_ATTN_ROWS")) ATTN_ROWS_MIN = atoi(getenv("DAVROS_VK_ATTN_ROWS"));
+    if (m->hd == 64 || m->hd == 128) {
+        const uint32_t rows_spec[3] = { LOCAL, (uint32_t)m->kv16, (uint32_t)m->hd };
+        m->p_attn_rows = vk_pipe_new(vk, VKS_ATTN_ROWS, VKS_ATTN_ROWS_LEN, (uint32_t)sizeof(PAttn), rows_spec, 3);
+        vk_pipe_set_name(m->p_attn_rows, "attn_rows");
+        if (!m->p_attn_rows) FAIL("could not create the compute pipelines");
+    }
     m->attn_split = -1;   /* auto */
     if (getenv("DAVROS_VK_ATTN_SPLIT")) m->attn_split = atoi(getenv("DAVROS_VK_ATTN_SPLIT"));
     vk_pipe_set_name(m->p_attn_gqa, "attn_gqa");
@@ -435,7 +448,9 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     } else {
         m->hidden_host = vk_buf_new(vk, R * (size_t)dim * 4, VK_BUF_READBACK);
     }
-    m->meta = vk_buf_new(vk, R * (size_t)dim * 4 + 2 * R * 4, VK_BUF_UPLOAD);
+    /* x rows, then pos, slot, attn_rows blocks (2 per row at most) and
+     * attn's row map, R ints each but blocks. */
+    m->meta = vk_buf_new(vk, R * (size_t)dim * 4 + 5 * R * 4, VK_BUF_UPLOAD);
     if (!m->freq || !m->kc || !m->vc || !m->x || !m->xb || !m->q || !m->k || !m->v || !m->att ||
         !m->attn_part || !m->hb || !m->hb2 || (m->last && (!m->logits || !m->logits_host)) ||
         (!m->last && !m->hidden_host) || !m->meta)
@@ -464,7 +479,7 @@ int vk_model_attention(const VkModel *m) { return m ? m->attn_kind : VK_ATTN_HEA
 
 void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant,
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows,
                      m->p_matvec_q8[0], m->p_matvec_q8[1], m->p_matvec_q8[2], m->p_matvec_q8[3], m->p_matvec_q8[4] };
     vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
 }
@@ -562,7 +577,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         vk_barrier(m->vk);
         PAttn pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr, vk_buf_addr(m->att),
                      (uint32_t)n, (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)m->max_seq, (uint32_t)l,
-                     (uint32_t)m->n_layers, scale, 0, 0, vk_buf_addr(m->attn_part) };
+                     (uint32_t)m->n_layers, scale, 0, 0, vk_buf_addr(m->attn_part), 0 };
         if (m->attn_kind == VK_ATTN_GQA && split > 1) {
             /* split-K: (row, KV head, chunk) workgroups, then combine */
             pa.n_split = (uint32_t)split;
@@ -572,10 +587,21 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             PAttnReduce pr2 = { vk_buf_addr(m->attn_part), vk_buf_addr(m->att), (uint32_t)n, (uint32_t)m->nq,
                                 (uint32_t)m->hd, (uint32_t)split };
             vk_dispatch(m->vk, m->p_attn_reduce, &pr2, (uint32_t)n, (uint32_t)m->nq, 1);
-        } else if (m->attn_kind == VK_ATTN_GQA)   /* one workgroup per KV head, K/V read once per group */
+        } else if (m->attn_kind == VK_ATTN_GQA) {   /* one workgroup per KV head, K/V read once per group */
             vk_dispatch(m->vk, m->p_attn_gqa, &pa, (uint32_t)n, (uint32_t)m->nk, 1);
-        else
+        } else if (m->n_blocks > 0) {
+            /* Prompt runs in blocks on attn_rows, the other rows on attn
+             * through the row map (meta, written by begin). */
+            uint64_t blocks = slot_addr + (uint64_t)m->max_rows * 4;
+            pa.map = blocks;
+            vk_dispatch(m->vk, m->p_attn_rows, &pa, (uint32_t)m->n_blocks, (uint32_t)m->nq, 1);
+            if (m->n_rest > 0) {
+                pa.map = blocks + (uint64_t)m->max_rows * 8;
+                vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)m->n_rest, (uint32_t)m->nq, 1);
+            }
+        } else {
             vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
+        }
         vk_barrier(m->vk);
         quant_x(m, m->att, dim, n, y->to == WT_Q8_0);
         mm(m, y->wo, y->to, m->att, m->x, dim, dim, n, 1);           /* x += wo . att */
@@ -635,6 +661,35 @@ static uint64_t step_key(const VkModel *m, int n, const unsigned char *want, int
            ((uint64_t)(m->gen & 0xffffffu) << 24) | ((uint64_t)split << 16) | (uint64_t)n;
 }
 
+/* Splits a step's rows for attention (per-head kernel only): runs of at
+ * least ATTN_ROWS_MIN rows of one slot at consecutive positions (a prompt
+ * chunk) go to attn_rows in blocks of up to ROWS_QB rows, as (first row,
+ * rows) pairs at map; every other row goes to attn, listed after the
+ * blocks at map + 2 * max_rows. Sets m->n_blocks (0: no runs, attn takes
+ * every row in order, as it did before blocks) and m->n_rest. The step's
+ * recording depends on the split, so a step with blocks is not kept in the
+ * command-buffer cache. */
+static void plan_attn_rows(VkModel *m, const int *pos, const int *slot, int n, int *map) {
+    int *rest = map + 2 * m->max_rows;
+    m->n_blocks = 0;
+    m->n_rest = 0;
+    if (!m->p_attn_rows || m->attn_kind != VK_ATTN_HEAD || ATTN_ROWS_MIN <= 0) return;
+    for (int r = 0; r < n;) {
+        int e = r + 1;
+        while (e < n && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1) e++;
+        if (e - r >= ATTN_ROWS_MIN) {
+            for (int b = r; b < e; b += ROWS_QB) {
+                map[2 * m->n_blocks] = b;
+                map[2 * m->n_blocks + 1] = e - b < ROWS_QB ? e - b : ROWS_QB;
+                m->n_blocks++;
+            }
+        } else {
+            for (int i = r; i < e; i++) rest[m->n_rest++] = i;
+        }
+        r = e;
+    }
+}
+
 int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const int *slot,
                            const unsigned char *want, int n, int *fence_fd) {
     return vk_model_forward_begin_x(m, tokens, NULL, pos, slot, want, n, fence_fd);
@@ -665,6 +720,7 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     }
     uint64_t pos_addr = vk_buf_addr(m->meta) + (uint64_t)m->max_rows * dim * 4;
     uint64_t slot_addr = pos_addr + (uint64_t)m->max_rows * 4;
+    plan_attn_rows(m, pos, slot, n, slotb + m->max_rows);
 
     /* GQA split-K: enough (row, KV head, chunk) workgroups to cover the GPU
      * (about 4 x 32 = 128 workgroups), chunks of at least 128 positions
@@ -681,7 +737,7 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     }
     /* Steps where every row wants logits (decode) recur with the same
      * recording: replay it instead of recording 400 dispatches again. */
-    uint64_t key = step_key(m, n, want, split, chunk);
+    uint64_t key = m->n_blocks > 0 ? 0 : step_key(m, n, want, split, chunk);
     int rep = vk_begin_cached(m->vk, key);
     if (rep < 0) return -1;
     int nw = n;

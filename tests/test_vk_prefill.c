@@ -4,7 +4,8 @@
  * otherwise, so the suite does not spend GPU time on it. Runs a prompt of
  * DAVROS_VK_BENCH_ROWS rows (default 512) of DAVROS_TEST_MODEL (default
  * models/smollm2-1.7b-q8_0.gguf) in one step, ROUNDS times after a warm-up,
- * and prints the median and the spread; with DAVROS_VK_PROFILE=1 also the
+ * and prints the median and the spread of the host's time and the GPU's
+ * (timestamps: what clock changes between rounds do not hide); with DAVROS_VK_PROFILE=1 also the
  * per-kernel GPU times of the last round.
  */
 #include "test_harness.h"
@@ -21,7 +22,7 @@
 #include <time.h>
 
 #if defined(DAVROS_HAS_VULKAN)
-#define ROUNDS 7
+#define ROUNDS 15
 
 static double now_ms(void) {
     struct timespec t;
@@ -46,17 +47,23 @@ static void bench(VkCtx *vk, LoadedModel *M, int n) {
     float *lg = (float *)malloc((size_t)M->config.vocab_size * sizeof(float));
     for (int i = 0; i < n; i++) { tk[i] = 1 + (i * 37) % 1000; ps[i] = i; }
     wt[n - 1] = 1;
-    double t[ROUNDS];
+    double t[ROUNDS], gt[ROUNDS];
     TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, lg) == 0, "warm-up step");
     if (vk_profiling(vk)) vk_model_profile_report(g, stderr);
     for (int r = 0; r < ROUNDS; r++) {
+        unsigned long long b0, b1, s0, s1;
+        vk_busy(vk, &b0, &s0);
         double t0 = now_ms();
         TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, lg) == 0, "prefill step");
         t[r] = now_ms() - t0;
+        vk_busy(vk, &b1, &s1);
+        gt[r] = (double)(b1 - b0) / 1e6;
     }
     qsort(t, ROUNDS, sizeof(double), cmp_d);
-    printf("  prefill %d rows: median %.2f ms (min %.2f, max %.2f), %.0f tok/s\n", n, t[ROUNDS / 2], t[0],
-           t[ROUNDS - 1], n / t[ROUNDS / 2] * 1e3);
+    qsort(gt, ROUNDS, sizeof(double), cmp_d);
+    printf("  prefill %d rows: median %.2f ms (min %.2f, max %.2f), %.0f tok/s; gpu median %.2f ms "
+           "(min %.2f, max %.2f)\n", n, t[ROUNDS / 2], t[0], t[ROUNDS - 1], n / t[ROUNDS / 2] * 1e3,
+           gt[ROUNDS / 2], gt[0], gt[ROUNDS - 1]);
     if (vk_profiling(vk)) vk_model_profile_report(g, stdout);
     free(tk); free(ps); free(sl); free(wt); free(lg);
     vk_model_free(g);
