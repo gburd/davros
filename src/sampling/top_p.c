@@ -38,47 +38,40 @@ static int partition_ge(ProbIndex *c, int n, float tau) {
 }
 
 /* Threshold buckets for the nucleus prefix: bucket k (1 .. TOP_P_BUCKETS - 1)
- * holds the candidates with pmax / 2^k <= prob < pmax / 2^(k - 1), the
- * last bucket everything smaller. */
+ * holds the candidates whose weight expf(logit - max) lies in
+ * [2^-k, 2^(1-k)), the last bucket everything smaller. */
 #define TOP_P_BUCKETS 64
 
-/* The k >= 1 for which prob >= pmax / 2^k first holds, capped at
- * TOP_P_BUCKETS - 1, from the floats' bits (both positive and normal:
- * candidates hold at least exp(-20) / vocab of the mass): prob * 2^k >=
- * pmax compares exponents, then mantissas. Exact; no libm call. */
-static int top_p_bucket(float prob, int e_max, uint32_t m_max) {
+/* The bucket of e = expf(logit - max) in (0, 1]: the k >= 1 with
+ * e >= 2^-k first, from its exponent bits (e in [2^-k, 2^(1-k)) has biased
+ * exponent 127 - k), capped at TOP_P_BUCKETS - 1. e = 1 goes to 1. */
+static int top_p_bucket(float e) {
   uint32_t b;
-  memcpy(&b, &prob, sizeof(b));
-  int e = (int)(b >> 23), k = e_max - e + ((b & 0x7fffffu) < m_max ? 1 : 0);
-  if (e == 0 || k >= TOP_P_BUCKETS - 1) return TOP_P_BUCKETS - 1;
-  return k < 1 ? 1 : k;
+  memcpy(&b, &e, sizeof(b));
+  int k = 127 - (int)(b >> 23);
+  if (k < 1) return 1;
+  return k < TOP_P_BUCKETS - 1 ? k : TOP_P_BUCKETS - 1;
 }
 
-/* How many candidates to sort: moves those at or above the first threshold
- * pmax / 2^k (k >= 1) that holds top_p (+ 1e-3) to the front and returns
- * their count; n when no threshold does before it would take more than a
+/* How many candidates to sort, from the buckets of their unnormalised
+ * weights (cnt[k], mass[k]: top_p_bucket) and their sum: moves those at or
+ * above the first threshold 2^-k (k >= 1, in normalised terms
+ * inv_sum / 2^k) that holds top_p (+ 1e-3) to the front and returns their
+ * count; n when no threshold does before it would take more than a
  * quarter of the candidates (a flat distribution: sort it all), or for
- * small n. */
-static int top_p_prefix(ProbIndex *cand, int n, float pmax, float top_p) {
-  if (n <= 64 || !(pmax > 0.0f)) return n;
-  double held[TOP_P_BUCKETS] = { 0 };
-  int cnt[TOP_P_BUCKETS] = { 0 };
-  uint32_t pb;
-  memcpy(&pb, &pmax, sizeof(pb));
-  int e_max = (int)(pb >> 23);
-  uint32_t m_max = pb & 0x7fffffu;
-  for (int i = 0; i < n; i++) {
-    int k = top_p_bucket(cand[i].prob, e_max, m_max);
-    held[k] += cand[i].prob;
-    cnt[k]++;
-  }
-  double h = 0.0;
+ * small n. Any threshold that holds top_p gives the full sort's token
+ * (the caller falls back to sorting everything if rounding says
+ * otherwise), so the masses' summation order does not matter. */
+static int top_p_prefix(ProbIndex *cand, int n, const int *cnt, const float *mass, float sum,
+                        float inv_sum, float top_p) {
+  if (n <= 64) return n;
+  double want = ((double)top_p + 1e-3) * (double)sum, h = 0.0;
   int c = 0;
   for (int k = 1; k < TOP_P_BUCKETS - 1; k++) {
-    h += held[k];
+    h += mass[k];
     c += cnt[k];
     if (c > n / 4) return n;
-    if (h >= (double)top_p + 1e-3) return partition_ge(cand, n, ldexpf(pmax, -k));
+    if (h >= want) return partition_ge(cand, n, ldexpf(inv_sum, -k));
   }
   return n;
 }
@@ -99,11 +92,18 @@ int sample_top_p(float *logits, int vocab_size, float top_p,
   if (!cand)
     return sample_argmax(logits, vocab_size);   /* out of memory (or vocab_size <= 0) */
 
-  /* Step 1: Find max for numerical stability (a select the compiler
-   * vectorises; the same value as an if-chain for any non-NaN logits). */
-  float max_val = logits[0];
-  for (int i = 1; i < vocab_size; i++)
-    max_val = logits[i] > max_val ? logits[i] : max_val;
+  /* Step 1: Find max for numerical stability: eight running maxima the
+   * compiler keeps in one vector register (the same value as one chain
+   * for non-NaN logits; one chain does not vectorise). */
+  float mx8[8];
+  for (int k = 0; k < 8; k++) mx8[k] = logits[0];
+  int i8 = 0;
+  for (; i8 + 8 <= vocab_size; i8 += 8)
+    for (int k = 0; k < 8; k++)
+      mx8[k] = logits[i8 + k] > mx8[k] ? logits[i8 + k] : mx8[k];
+  float max_val = mx8[0];
+  for (int k = 1; k < 8; k++) max_val = mx8[k] > max_val ? mx8[k] : max_val;
+  for (; i8 < vocab_size; i8++) max_val = logits[i8] > max_val ? logits[i8] : max_val;
 
   /*
    * Step 2: Pre-filter tokens unlikely to be in the top-p nucleus.
@@ -130,14 +130,20 @@ int sample_top_p(float *logits, int vocab_size, float top_p,
   if (n == 0)
     return sample_argmax(logits, vocab_size);
 
-  float sum = 0.0f;
+  /* Exponentiate and sum in index order (the sum the old code took);
+   * each weight's threshold bucket is counted on the way (step 3). */
+  float sum = 0.0f, mass[TOP_P_BUCKETS] = { 0 };
+  int cnt[TOP_P_BUCKETS] = { 0 };
   for (int i = 0; i < n; i++) {
-    cand[i].prob = expf(cand[i].prob);
-    sum += cand[i].prob;
+    float e = expf(cand[i].prob);
+    int k = top_p_bucket(e);
+    cand[i].prob = e;
+    sum += e;
+    mass[k] += e;
+    cnt[k]++;
   }
 
-  /* Normalize to probabilities. The largest is the max logit's,
-   * expf(0) * inv_sum = inv_sum. */
+  /* Normalize to probabilities. */
   float inv_sum = 1.0f / sum;
   for (int i = 0; i < n; i++)
     cand[i].prob *= inv_sum;
@@ -146,14 +152,17 @@ int sample_top_p(float *logits, int vocab_size, float top_p,
    * thousands of candidates within 20 nats (40k of SmolLM2's 49k) while the
    * nucleus is a few dozen tokens, and sorting them all cost 2.5 ms per
    * token (2026-11-11). The prefix is the candidates at or above the first
-   * threshold tau = pmax / 2^k (k >= 1) whose candidates hold top_p (plus a
-   * margin for float rounding); they are exactly the first m of the full
-   * sorted order, so sorting and walking them gives the same cutoff and
-   * token as sorting everything. If their float running sum still falls
-   * short of top_p, sort everything. One pass buckets each candidate by
-   * the first k whose tau it reaches (2026-11-20: walking the thresholds
-   * one pass each took 9 passes, 207 us of 450 per SmolLM2 token). */
-  int m = top_p_prefix(cand, n, inv_sum, top_p);
+   * threshold inv_sum / 2^k (k >= 1; the largest probability is inv_sum)
+   * whose candidates hold top_p (plus a margin for float rounding); they
+   * are exactly the first m of the full sorted order, so sorting and
+   * walking them gives the same cutoff and token as sorting everything. If
+   * their float running sum still falls short of top_p, sort everything.
+   * The buckets come from the exp pass (2026-11-20: walking the thresholds
+   * one pass each took 9 passes, 207 us of 450 per SmolLM2 token). A weight
+   * e >= 2^-k has e * inv_sum >= inv_sum / 2^k (rounding is monotone and
+   * inv_sum / 2^k is exact), so a bucket's candidates all pass its
+   * threshold. */
+  int m = top_p_prefix(cand, n, cnt, mass, sum, inv_sum, top_p);
   qsort(cand, m, sizeof(ProbIndex), compare_prob_desc);
 
   /* Step 4: Accumulate until cumulative >= top_p, find cutoff */
