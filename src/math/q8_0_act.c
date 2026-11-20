@@ -35,9 +35,16 @@
 #define Q5_1_BYTES 24
 #define Q8_0_BYTES 34
 
-/* VNNI 256-bit dpbusd needs AVX512VNNI + AVX512VL at compile time. */
+/* 256-bit vpdpbusd: the EVEX form needs AVX512VNNI + AVX512VL, the VEX
+ * form AVX-VNNI (Alder Lake and later client cores, no AVX-512; 2026-11-20).
+ * Both compute the same thing; tn_q8_0_act_vnni_ok() checks that the CPU
+ * has the one compiled in. */
 #if TN_HAS_AVX2 && TN_HAS_AVX512VNNI && defined(__AVX512VL__)
 #  define Q8A_HAS_VNNI 1
+#  define q8a_dpbusd(acc, u, s) _mm256_dpbusd_epi32((acc), (u), (s))
+#elif TN_HAS_AVX2 && TN_HAS_AVXVNNI
+#  define Q8A_HAS_VNNI 2
+#  define q8a_dpbusd(acc, u, s) _mm256_dpbusd_avx_epi32((acc), (u), (s))
 #else
 #  define Q8A_HAS_VNNI 0
 #endif
@@ -78,7 +85,8 @@ int tn_q8_0_act_vnni_ok(void) {
         const char *e = getenv("DAVROS_Q8A_VNNI");
         env = (e && e[0] == '0') ? 0 : 1;
     }
-    return (env && tn_cpu_features_detect()->avx512vnni) ? 1 : 0;
+    const TnCpuFeatures *f = tn_cpu_features_detect();
+    return (env && (Q8A_HAS_VNNI == 1 ? f->avx512vnni : f->avx_vnni)) ? 1 : 0;
 #else
     return 0;
 #endif
@@ -209,7 +217,7 @@ float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
             const __m256i u = _mm256_or_si256(q8a_nibbles32(blk + 6),
                                               _mm256_and_si256(q8a_bits32(blk + 2), hb));
             const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
-            const __m256i p = _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, qa);
+            const __m256i p = q8a_dpbusd(_mm256_setzero_si256(), u, qa);
             acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * a[b].d), _mm256_cvtepi32_ps(p), acc);
             corr += dw * a[b].s;
         }
@@ -270,7 +278,7 @@ float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
         const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
         __m256i p;
 #  if Q8A_HAS_VNNI
-        if (vnni) p = _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, qa);
+        if (vnni) p = q8a_dpbusd(_mm256_setzero_si256(), u, qa);
         else
 #  endif
         p = q8a_dot_us(u, qa);
@@ -334,7 +342,7 @@ float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
         const __m256i sy = _mm256_sign_epi8(qa, qw);
         __m256i p;
 #  if Q8A_HAS_VNNI
-        if (vnni) p = _mm256_dpbusd_epi32(_mm256_setzero_si256(), ax, sy);
+        if (vnni) p = q8a_dpbusd(_mm256_setzero_si256(), ax, sy);
         else
 #  endif
         p = q8a_dot_us(ax, sy);
@@ -384,9 +392,9 @@ static void q8_0_rows4(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBlo
         if (vnni) {
             const __m256i off = _mm256_set1_epi8((char)0x80);
             const __m256i nc = _mm256_sub_epi32(_mm256_setzero_si256(),
-                                                _mm256_dpbusd_epi32(_mm256_setzero_si256(), off, qa));
+                                                q8a_dpbusd(_mm256_setzero_si256(), off, qa));
             for (int r = 0; r < 4; r++)
-                p[r] = _mm256_dpbusd_epi32(nc, _mm256_xor_si256(
+                p[r] = q8a_dpbusd(nc, _mm256_xor_si256(
                            _mm256_loadu_si256((const __m256i *)(bk + (size_t)r * row_bytes + 2)), off), qa);
         } else
 #  endif
@@ -591,10 +599,10 @@ static void q8_0_tile(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBloc
             __m256i nc[Q8T_T];
             for (int t = 0; t < Q8T_T; t++)
                 nc[t] = _mm256_sub_epi32(_mm256_setzero_si256(),
-                                         _mm256_dpbusd_epi32(_mm256_setzero_si256(), off, qa[t]));
+                                         q8a_dpbusd(_mm256_setzero_si256(), off, qa[t]));
             for (int r = 0; r < Q8T_R; r++) {
                 const __m256i uw = _mm256_xor_si256(qw[r], off);
-                for (int t = 0; t < Q8T_T; t++) p[r * Q8T_T + t] = _mm256_dpbusd_epi32(nc[t], uw, qa[t]);
+                for (int t = 0; t < Q8T_T; t++) p[r * Q8T_T + t] = q8a_dpbusd(nc[t], uw, qa[t]);
             }
         } else
 #  endif
