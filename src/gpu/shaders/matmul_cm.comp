@@ -17,6 +17,7 @@ layout(constant_id = 1) const uint WM = 2;
 layout(constant_id = 2) const uint WN = 4;
 layout(constant_id = 3) const uint TM = 2;
 layout(constant_id = 4) const uint TN = 2;
+layout(constant_id = 5) const uint BK = 32;   // k slice per stage, a multiple of 16
 
 layout(push_constant, scalar) uniform P {
     uint64_t w, x, out_;
@@ -24,12 +25,11 @@ layout(push_constant, scalar) uniform P {
     uint accumulate;
 } p;
 
-#define BK 32
-#define SK (BK + 8)      // shared row stride in f16 (padding against bank conflicts)
+const uint SK = BK + 8u;          // shared row stride in f16 (padding against bank conflicts)
 const uint BM = WM * TM * 16u, BN = WN * TN * 16u;
-shared float16_t As[64 * SK];     // BM <= 64
-shared float16_t Bs[128 * SK];    // BN <= 128
-shared float Cs[8 * 256];         // one 16x16 staging matrix per subgroup (<= 8)
+shared float16_t As[BM * SK];
+shared float16_t Bs[BN * SK];
+shared float Cs[WM * WN * 256u];  // one 16x16 staging matrix per subgroup
 
 void main() {
     uint lid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;

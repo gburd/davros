@@ -97,7 +97,7 @@ static double run(VkCtx *vk, VkPipe *pipe, int kind, int wt, int n, int d, int r
     vk_begin(vk);
     if (kind == 0) vk_dispatch(vk, pipe, &p, ((uint32_t)d + rpw - 1) / rpw, 1, 1);
     else if (kind == 1) vk_dispatch(vk, pipe, &p, ((uint32_t)d + 63) / 64, ((uint32_t)rows + 63) / 64, 1);
-    else if (kind == 2) vk_dispatch(vk, pipe, &p, ((uint32_t)d + 127) / 128, ((uint32_t)rows + 63) / 64, 1);
+    else if (kind == 2) vk_dispatch(vk, pipe, &p, ((uint32_t)d + 127) / 128, ((uint32_t)rows + 127) / 128, 1);
     else vk_dispatch(vk, pipe, &p, ((uint32_t)d + 63) / 64, ((uint32_t)rows + 15) / 16, 1);
     vk_submit_wait(vk);
     vk_download(vk, bo, 0, o, (size_t)rows * d * 4);
@@ -232,13 +232,13 @@ int main(void) {
     const uint32_t mv[2] = { 256, rpw };
     VkPipe *pv = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, sizeof(PMatmul), mv, 2);
     VkPipe *pm = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, sizeof(PMatmul), NULL, 0);
-    const uint32_t big[5] = { 256, 2, 4, 2, 2 }, small[5] = { 128, 1, 4, 1, 1 };   /* as in vk_model.c */
-    VkPipe *pc = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), big, 5) : NULL;
-    VkPipe *ps = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), small, 5) : NULL;
+    const uint32_t big[6] = { 256, 4, 2, 2, 4, 32 }, small[6] = { 128, 1, 4, 1, 1, 32 };   /* as in vk_model.c */
+    VkPipe *pc = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), big, 6) : NULL;
+    VkPipe *ps = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), small, 6) : NULL;
     TEST_ASSERT(pv && pm && ((pc && ps) || !vk_has_coopmat(vk)), "pipelines");
     static const char *wn[3] = { "f32", "f16", "q8_0" };
     /* n multiple of 32; d and rows leave partial tiles (64/128-wide, 16-row matvec groups). */
-    static const int shapes[][3] = { { 96, 70, 1 }, { 64, 200, 5 }, { 160, 33, 16 }, { 128, 130, 17 }, { 96, 257, 70 } };
+    static const int shapes[][3] = { { 96, 70, 1 }, { 64, 200, 5 }, { 160, 33, 16 }, { 128, 130, 17 }, { 96, 257, 70 }, { 64, 130, 200 } };
     for (int wt = 0; wt < 3; wt++)
         for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
             int n = shapes[s][0], d = shapes[s][1], rows = shapes[s][2];

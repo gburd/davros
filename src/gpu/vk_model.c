@@ -94,6 +94,7 @@ struct VkModel {
     int attn_kind;                        /* VK_ATTN_HEAD or VK_ATTN_GQA */
     int pending_nw;                       /* logits rows (last part) or hidden rows of the submitted step */
     int pending_fd;                       /* the step's completion went out as an fd */
+    uint32_t cm_bm, cm_bn;                /* p_matmul_cm's tile: input rows x weight rows */
     uint32_t rpw;                         /* weight rows per matvec workgroup */
     uint32_t gen;                         /* this model's number: part of its command-cache keys */
     size_t device_bytes;
@@ -323,12 +324,18 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         if (!m->p_quant) FAIL("could not create the integer-dot pipelines");
     }
     if (vk_has_coopmat(vk)) {
-        /* matmul_cm.comp shapes: {LOCAL, WM, WN, TM, TN}. Large: 64 x 128
-         * tiles (prefill). Small: 16 x 64 tiles in 4 subgroups, for batches
+        /* matmul_cm.comp shapes: {LOCAL, WM, WN, TM, TN, BK}. Large: 128 x
+         * 128 tiles (prefill). Small: 16 x 64 tiles in 4 subgroups, for batches
          * of up to CM_SMALL_ROWS rows (more workgroups, less padding). */
-        const uint32_t big[5] = { 256, 2, 4, 2, 2 }, small[5] = { 128, 1, 4, 1, 1 };
-        m->p_matmul_cm = vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, 48, big, 5);
-        m->p_matmul_cm_s = vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, 48, small, 5);
+        uint32_t big[6] = { 256, 4, 2, 2, 4, 32 };   /* 128 x 128: RTX 3070 Ti sweep, 2026-11-19 */
+        const uint32_t small[6] = { 128, 1, 4, 1, 1, 32 };
+        const char *eb = getenv("DAVROS_VK_CM_BIG");   /* "WM,WN,TM,TN,BK", for tuning */
+        if (eb && sscanf(eb, "%u,%u,%u,%u,%u", &big[1], &big[2], &big[3], &big[4], &big[5]) == 5)
+            big[0] = big[1] * big[2] * 32;
+        m->cm_bm = big[1] * big[3] * 16;
+        m->cm_bn = big[2] * big[4] * 16;
+        m->p_matmul_cm = vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, 48, big, 6);
+        m->p_matmul_cm_s = vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, 48, small, 6);
         vk_pipe_set_name(m->p_matmul_cm, "matmul_cm");
         vk_pipe_set_name(m->p_matmul_cm_s, "matmul_cm_s");
         if (!m->p_matmul_cm || !m->p_matmul_cm_s) FAIL("could not create the cooperative-matrix pipelines");
@@ -491,7 +498,8 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
     else if (m->p_matmul_cm && rows <= CM_SMALL_ROWS)
         vk_dispatch(m->vk, m->p_matmul_cm_s, &p, (uint32_t)(d + 63) / 64, (uint32_t)(rows + 15) / 16, 1);
     else if (m->p_matmul_cm)
-        vk_dispatch(m->vk, m->p_matmul_cm, &p, (uint32_t)(d + 127) / 128, (uint32_t)(rows + 63) / 64, 1);
+        vk_dispatch(m->vk, m->p_matmul_cm, &p, ((uint32_t)d + m->cm_bn - 1) / m->cm_bn,
+                    ((uint32_t)rows + m->cm_bm - 1) / m->cm_bm, 1);
     else
         vk_dispatch(m->vk, m->p_matmul, &p, (uint32_t)(d + 63) / 64, (uint32_t)(rows + 63) / 64, 1);
 }
