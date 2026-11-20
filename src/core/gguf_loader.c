@@ -1333,6 +1333,8 @@ static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *stor
     else if (t->type == GGUF_TYPE_Q5_0 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q5_0; }
     else if (t->type == GGUF_TYPE_Q5_1 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q5_1; }
     else if (t->type == GGUF_TYPE_Q8_0 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q8_0; }
+    else if (t->type == GGUF_TYPE_Q4_0 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q4_0; }
+    else if (t->type == GGUF_TYPE_Q4_1 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q4_1; }
     else {
         float *f = tensor_to_f32(t, n, store);
         if (!f) return TN_ERR_INVALID_WEIGHTS;
@@ -2720,13 +2722,16 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_Q5K;                                    \
     } else if ((_t->type == GGUF_TYPE_Q8_0 || _t->type == GGUF_TYPE_Q5_0 || \
-                _t->type == GGUF_TYPE_Q5_1) && (size_t)(n_inner) % 32 == 0) { \
+                _t->type == GGUF_TYPE_Q5_1 || _t->type == GGUF_TYPE_Q4_0 || \
+                _t->type == GGUF_TYPE_Q4_1) && (size_t)(n_inner) % 32 == 0) { \
         /* Zero-copy, Q8_0-activation integer kernels (math/q8_0_act.c) —  \
          * 2026-11-10; these were dequantized to F32 (4-8x the RAM). */     \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = _t->type == GGUF_TYPE_Q8_0 ? WEIGHT_TYPE_Q8_0       \
                       : _t->type == GGUF_TYPE_Q5_0 ? WEIGHT_TYPE_Q5_0       \
-                      : WEIGHT_TYPE_Q5_1;                                   \
+                      : _t->type == GGUF_TYPE_Q5_1 ? WEIGHT_TYPE_Q5_1       \
+                      : _t->type == GGUF_TYPE_Q4_0 ? WEIGHT_TYPE_Q4_0       \
+                      : WEIGHT_TYPE_Q4_1;                                   \
     } else {                                                                \
         float *_f = tensor_to_f32(_t, _n_elems, store);                    \
         if (!_f) return TN_ERR_INVALID_WEIGHTS;                             \

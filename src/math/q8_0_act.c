@@ -31,6 +31,8 @@
 #endif
 #include "math/neon_dot.h"
 
+#define Q4_0_BYTES 18
+#define Q4_1_BYTES 20
 #define Q5_0_BYTES 22
 #define Q5_1_BYTES 24
 #define Q8_0_BYTES 34
@@ -202,6 +204,78 @@ static inline int32_t q8a_neon_dot32(int8x16_t w0, int8x16_t w1, const int8_t *a
     return vaddvq_s32(acc);
 }
 #endif
+
+/* ── Q4_0 / Q4_1 (2026-11-20; were dequantized to F32 at load) ────────────
+ *   Q4_0 (18 B / 32): d fp16 | qs[16]            w = (nib - 8) * d
+ *   Q4_1 (20 B / 32): d fp16 | m fp16 | qs[16]   w = nib * d + m
+ * Element j < 16 is the low nibble of qs[j], j >= 16 the high nibble of
+ * qs[j - 16], as in Q5_0. */
+float tn_dot_q4_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
+    float sum = 0.0f;
+    (void)vnni;
+#if TN_HAS_AVX2
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * Q4_0_BYTES;
+        const __m256i qx = _mm256_sub_epi8(q8a_nibbles32(blk + 2), _mm256_set1_epi8(8));
+        const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
+        const __m256i p = q8a_dot_us(_mm256_sign_epi8(qx, qx), _mm256_sign_epi8(qa, qx));
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(q8a_f16(blk) * a[b].d), _mm256_cvtepi32_ps(p), acc);
+    }
+    sum = q8a_hsum8(acc);
+#else
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * Q4_0_BYTES;
+        const uint8_t *qs = blk + 2;
+#  if TN_HAS_NEON
+        const uint8x16_t q = vld1q_u8(qs);
+        const int8x16_t off = vdupq_n_s8(8);
+        const int32_t si = q8a_neon_dot32(
+            vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0F))), off),
+            vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), off), a[b].qs);
+#  else
+        int32_t si = 0;
+        for (int j = 0; j < 16; j++)
+            si += ((qs[j] & 0x0F) - 8) * a[b].qs[j] + ((qs[j] >> 4) - 8) * a[b].qs[j + 16];
+#  endif
+        sum += q8a_f16(blk) * a[b].d * (float)si;
+    }
+#endif
+    return sum;
+}
+
+float tn_dot_q4_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
+    float sum = 0.0f, mins = 0.0f;
+    (void)vnni;
+#if TN_HAS_AVX2
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * Q4_1_BYTES;
+        const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
+        const __m256i p = q8a_dot_us(q8a_nibbles32(blk + 4), qa);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(q8a_f16(blk) * a[b].d), _mm256_cvtepi32_ps(p), acc);
+        mins += q8a_f16(blk + 2) * a[b].s;
+    }
+    sum = q8a_hsum8(acc);
+#else
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * Q4_1_BYTES;
+        const uint8_t *qs = blk + 4;
+#  if TN_HAS_NEON
+        const uint8x16_t q = vld1q_u8(qs);
+        const int32_t si = q8a_neon_dot32(vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0F))),
+                                          vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), a[b].qs);
+#  else
+        int32_t si = 0;
+        for (int j = 0; j < 16; j++)
+            si += (qs[j] & 0x0F) * a[b].qs[j] + (qs[j] >> 4) * a[b].qs[j + 16];
+#  endif
+        sum += q8a_f16(blk) * a[b].d * (float)si;
+        mins += q8a_f16(blk + 2) * a[b].s;
+    }
+#endif
+    return sum + mins;
+}
 
 /* ── Q5_0 ─────────────────────────────────────────────────────────────────── */
 float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
@@ -426,6 +500,8 @@ static void q8a_task(void *arg, int thread_id, int start, int end) {
         const uint8_t *row = a->w + (size_t)r * a->row_bytes;
         float v;
         switch (a->type) {
+        case GGUF_TYPE_Q4_0: v = tn_dot_q4_0_q8_0(row, a->acts, a->n_blocks, a->vnni); break;
+        case GGUF_TYPE_Q4_1: v = tn_dot_q4_1_q8_0(row, a->acts, a->n_blocks, a->vnni); break;
         case GGUF_TYPE_Q5_0: v = tn_dot_q5_0_q8_0(row, a->acts, a->n_blocks, a->vnni); break;
         case GGUF_TYPE_Q5_1: v = tn_dot_q5_1_q8_0(row, a->acts, a->n_blocks, a->vnni); break;
         default:             v = tn_dot_q8_0_q8_0(row, a->acts, a->n_blocks, a->vnni); break;
@@ -441,6 +517,8 @@ int parallel_matmul_q8a(float *out, const float *x, const uint8_t *w,
                         int gguf_type, int n, int d, ThreadPool *tp) {
     size_t blk;
     switch (gguf_type) {
+    case GGUF_TYPE_Q4_0: blk = Q4_0_BYTES; break;
+    case GGUF_TYPE_Q4_1: blk = Q4_1_BYTES; break;
     case GGUF_TYPE_Q5_0: blk = Q5_0_BYTES; break;
     case GGUF_TYPE_Q5_1: blk = Q5_1_BYTES; break;
     case GGUF_TYPE_Q8_0: blk = Q8_0_BYTES; break;
@@ -698,6 +776,8 @@ static void q8a_tokens_task(void *arg, int thread_id, int start, int end) {
             const TnQ8_0ActBlock *ak = a->acts + (size_t)k * a->n_blocks;
             float v;
             switch (a->type) {
+            case GGUF_TYPE_Q4_0: v = tn_dot_q4_0_q8_0(row, ak, a->n_blocks, a->vnni); break;
+            case GGUF_TYPE_Q4_1: v = tn_dot_q4_1_q8_0(row, ak, a->n_blocks, a->vnni); break;
             case GGUF_TYPE_Q5_0: v = tn_dot_q5_0_q8_0(row, ak, a->n_blocks, a->vnni); break;
             case GGUF_TYPE_Q5_1: v = tn_dot_q5_1_q8_0(row, ak, a->n_blocks, a->vnni); break;
             default:             v = tn_dot_q8_0_q8_0(row, ak, a->n_blocks, a->vnni); break;
@@ -733,6 +813,8 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
                                int gguf_type, int n, int d, int n_tokens, ThreadPool *tp) {
     size_t blk;
     switch (gguf_type) {
+    case GGUF_TYPE_Q4_0: blk = Q4_0_BYTES; break;
+    case GGUF_TYPE_Q4_1: blk = Q4_1_BYTES; break;
     case GGUF_TYPE_Q5_0: blk = Q5_0_BYTES; break;
     case GGUF_TYPE_Q5_1: blk = Q5_1_BYTES; break;
     case GGUF_TYPE_Q8_0: blk = Q8_0_BYTES; break;

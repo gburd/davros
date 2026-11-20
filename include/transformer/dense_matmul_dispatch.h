@@ -67,6 +67,12 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
     case WEIGHT_TYPE_Q5_1:
         parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q5_1, n, d, tp);
         break;
+    case WEIGHT_TYPE_Q4_0:
+        parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q4_0, n, d, tp);
+        break;
+    case WEIGHT_TYPE_Q4_1:
+        parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q4_1, n, d, tp);
+        break;
     case WEIGHT_TYPE_Q8_0:
         if (tn_q8_0_f32_activations) parallel_matmul_q8_0(out, x, (const uint8_t *)w, n, d, tp);
         else parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q8_0, n, d, tp);
@@ -142,9 +148,12 @@ static inline void tn_dense_matmul_dispatch_batch(float *out, const float *x,
     /* 2026-10-22 (Phase 23 batched decode): Q8_0/Q5_0/Q5_1 read each weight
      * row once per batch as well. */
     if ((wtype == WEIGHT_TYPE_Q8_0 && !tn_q8_0_f32_activations) ||
-        wtype == WEIGHT_TYPE_Q5_0 || wtype == WEIGHT_TYPE_Q5_1) {
+        wtype == WEIGHT_TYPE_Q5_0 || wtype == WEIGHT_TYPE_Q5_1 ||
+        wtype == WEIGHT_TYPE_Q4_0 || wtype == WEIGHT_TYPE_Q4_1) {
         int gt = wtype == WEIGHT_TYPE_Q8_0 ? GGUF_TYPE_Q8_0
-               : wtype == WEIGHT_TYPE_Q5_0 ? GGUF_TYPE_Q5_0 : GGUF_TYPE_Q5_1;
+               : wtype == WEIGHT_TYPE_Q5_0 ? GGUF_TYPE_Q5_0
+               : wtype == WEIGHT_TYPE_Q5_1 ? GGUF_TYPE_Q5_1
+               : wtype == WEIGHT_TYPE_Q4_0 ? GGUF_TYPE_Q4_0 : GGUF_TYPE_Q4_1;
         if (parallel_matmul_q8a_tokens(out, x, (const uint8_t *)w, gt, n, d, n_tokens, tp) == 0)
             return;
     }

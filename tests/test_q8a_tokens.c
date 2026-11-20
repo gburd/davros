@@ -28,8 +28,18 @@ static unsigned g_seed = 12345;
 static unsigned rnd(void) { g_seed = g_seed * 1103515245u + 12345u; return g_seed >> 8; }
 
 /* d x n weight of a 32-element block type; block scale an f16 in [~0.004, ~0.06]. */
+static size_t block_bytes(int type) {
+    switch (type) {
+    case GGUF_TYPE_Q8_0: return 34;
+    case GGUF_TYPE_Q5_0: return 22;
+    case GGUF_TYPE_Q5_1: return 24;
+    case GGUF_TYPE_Q4_0: return 18;
+    default:             return 20;   /* Q4_1 */
+    }
+}
+
 static uint8_t *make_weights(int type, int n, int d, int with_min128, size_t *row_bytes) {
-    size_t blk = type == GGUF_TYPE_Q8_0 ? 34 : type == GGUF_TYPE_Q5_0 ? 22 : 24;
+    size_t blk = block_bytes(type);
     *row_bytes = (size_t)(n / 32) * blk;
     uint8_t *w = (uint8_t *)malloc(*row_bytes * (size_t)d);
     for (size_t i = 0; i < *row_bytes * (size_t)d; i++) w[i] = (uint8_t)rnd();
@@ -38,7 +48,10 @@ static uint8_t *make_weights(int type, int n, int d, int with_min128, size_t *ro
             uint8_t *p = w + (size_t)r * *row_bytes + (size_t)b * blk;
             uint16_t h = (uint16_t)(0x1C00 + rnd() % 0x0C00);
             memcpy(p, &h, 2);
-            if (type == GGUF_TYPE_Q5_1) { h = (uint16_t)(0x9C00 + rnd() % 0x0400); memcpy(p + 2, &h, 2); }
+            if (type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_Q4_1) {
+                h = (uint16_t)(0x9C00 + rnd() % 0x0400);
+                memcpy(p + 2, &h, 2);
+            }
             if (type == GGUF_TYPE_Q8_0 && with_min128 && (r + b) % 3 == 0)
                 memset(p + 2, 0x80, 32);   /* every weight -128 */
         }
@@ -93,6 +106,8 @@ static void test_q5_tokens_bit_identical(void) {
     ThreadPool *tp = threadpool_create(4);
     run_shapes(GGUF_TYPE_Q5_0, tp, "Q5_0 tokens == single token, bit for bit");
     run_shapes(GGUF_TYPE_Q5_1, tp, "Q5_1 tokens == single token, bit for bit");
+    run_shapes(GGUF_TYPE_Q4_0, tp, "Q4_0 tokens == single token, bit for bit");
+    run_shapes(GGUF_TYPE_Q4_1, tp, "Q4_1 tokens == single token, bit for bit");
     threadpool_destroy(tp);
 }
 
@@ -136,7 +151,7 @@ static void test_q8_0_multi_bit_identical(void) {
 static double ref_dot(int type, const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
     double sum = 0.0;
     for (int b = 0; b < nb; b++) {
-        const uint8_t *blk = row + (size_t)b * (type == GGUF_TYPE_Q8_0 ? 34 : type == GGUF_TYPE_Q5_0 ? 22 : 24);
+        const uint8_t *blk = row + (size_t)b * block_bytes(type);
         uint16_t h; memcpy(&h, blk, 2);
         const double dw = (double)tn_f16_to_f32(h);
         int32_t si = 0, sa = 0;
@@ -144,6 +159,10 @@ static double ref_dot(int type, const uint8_t *row, const TnQ8_0ActBlock *a, int
             int q;
             if (type == GGUF_TYPE_Q8_0) {
                 q = (int8_t)blk[2 + j];
+            } else if (type == GGUF_TYPE_Q4_0 || type == GGUF_TYPE_Q4_1) {
+                const uint8_t *qs = blk + (type == GGUF_TYPE_Q4_0 ? 2 : 4);
+                q = j < 16 ? (qs[j] & 0x0F) : (qs[j - 16] >> 4);
+                if (type == GGUF_TYPE_Q4_0) q -= 8;
             } else {
                 const uint8_t *qh = blk + (type == GGUF_TYPE_Q5_0 ? 2 : 4);
                 const uint8_t *qs = qh + 4;
@@ -155,7 +174,7 @@ static double ref_dot(int type, const uint8_t *row, const TnQ8_0ActBlock *a, int
             sa += a[b].qs[j];
         }
         sum += dw * (double)a[b].d * (double)si;
-        if (type == GGUF_TYPE_Q5_1) {
+        if (type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_Q4_1) {
             memcpy(&h, blk + 2, 2);
             sum += (double)tn_f16_to_f32(h) * (double)a[b].d * (double)sa;
         }
@@ -164,7 +183,8 @@ static double ref_dot(int type, const uint8_t *row, const TnQ8_0ActBlock *a, int
 }
 
 static void test_row_dots_match_reference(void) {
-    static const int types[] = { GGUF_TYPE_Q8_0, GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_1 };
+    static const int types[] = { GGUF_TYPE_Q8_0, GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_1,
+                                 GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1 };
     const int n = 512, d = 8, nb = n / 32;
     const int vnni = tn_q8_0_act_vnni_ok();
     int ok = 1;
@@ -180,7 +200,9 @@ static void test_row_dots_match_reference(void) {
             double want = ref_dot(types[ti], row, acts, nb);
             float got = types[ti] == GGUF_TYPE_Q8_0 ? tn_dot_q8_0_q8_0(row, acts, nb, vnni)
                       : types[ti] == GGUF_TYPE_Q5_0 ? tn_dot_q5_0_q8_0(row, acts, nb, vnni)
-                      : tn_dot_q5_1_q8_0(row, acts, nb, vnni);
+                      : types[ti] == GGUF_TYPE_Q5_1 ? tn_dot_q5_1_q8_0(row, acts, nb, vnni)
+                      : types[ti] == GGUF_TYPE_Q4_0 ? tn_dot_q4_0_q8_0(row, acts, nb, vnni)
+                      : tn_dot_q4_1_q8_0(row, acts, nb, vnni);
             if (fabs((double)got - want) > 1e-4 * (1.0 + fabs(want))) {
                 printf("    type %d row %d: %.9g vs reference %.9g\n", types[ti], r, got, want);
                 ok = 0;
@@ -188,7 +210,7 @@ static void test_row_dots_match_reference(void) {
         }
         free(w);
     }
-    TEST_ASSERT(ok, "Q8_0/Q5_0/Q5_1 row dots == scalar reference");
+    TEST_ASSERT(ok, "Q8_0/Q5_0/Q5_1/Q4_0/Q4_1 row dots == scalar reference");
 }
 
 int main(void) {

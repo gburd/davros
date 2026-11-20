@@ -40,6 +40,8 @@ void tn_quantize_q8_0_act(TnQ8_0ActBlock *out, const float *x, int n_blocks);
  * vnni != 0 selects the AVX-512 VNNI (256-bit, EVEX) path when it was
  * compiled in; callers pass tn_q8_0_act_vnni_ok() evaluated on the main
  * thread (the runtime-verified CPU flag — see cpu_features.c). */
+float tn_dot_q4_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
+float tn_dot_q4_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
 float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
 float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
 float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
@@ -47,8 +49,8 @@ float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks
 /* 1 when the VNNI paths above are compiled in AND the CPU verified them. */
 int tn_q8_0_act_vnni_ok(void);
 
-/* out[d] = W x for a d x n weight of GGUF type gguf_type (GGUF_TYPE_Q5_0,
- * GGUF_TYPE_Q5_1 or GGUF_TYPE_Q8_0; n % 32 == 0). x is quantized to Q8_0
+/* out[d] = W x for a d x n weight of GGUF type gguf_type (GGUF_TYPE_Q4_0,
+ * Q4_1, Q5_0, Q5_1 or Q8_0; n % 32 == 0). x is quantized to Q8_0
  * once, then rows are split across the pool. Any thread may call it (the
  * scratch is per thread). Returns 0, or -1 for an unsupported type / OOM
  * (out untouched). */
