@@ -8,6 +8,8 @@
 
 #if TN_HAS_AVX512 || TN_HAS_AVX2
 #  include <immintrin.h>
+#elif TN_HAS_NEON
+#  include <arm_neon.h>
 #endif
 
 /**
@@ -55,6 +57,9 @@ static void f16_row_to_f32(float *out, const tn_u16 *row, int count) {
         __m256 wv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&row[j]));
         _mm256_storeu_ps(&out[j], wv);
     }
+#elif TN_HAS_NEON
+    for (; j + 4 <= count; j += 4)
+        vst1q_f32(&out[j], vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(&row[j]))));
 #endif
     for (; j < count; j++) out[j] = f16_to_f32_scalar(row[j]);
 }

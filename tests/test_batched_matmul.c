@@ -9,6 +9,7 @@
  * assert element-wise closeness for every (token, output-row) pair.
  */
 #include "test_harness.h"
+#include "core/f16.h"
 #include "math/batched_matmul.h"
 #include "math/parallel_matmul.h"
 #include "math/matmul_f16.h"
@@ -124,6 +125,26 @@ static void test_f16_batch_matches_single(void) {
     TEST_ASSERT(all_match, "F16 batched matmul matches N single-vector calls");
 
     free(w); free(x); free(out_batch); free(out_ref);
+}
+
+/* ── F16 GEMV vs. a scalar reference (2026-11-20, NEON path) ────────────────
+ * n = 67 runs the 16-wide loop, the 4-wide loop and the scalar tail. */
+static void test_f16_gemv_matches_reference(void) {
+    int n = 67, d = 5;
+    tn_u16 *w = (tn_u16 *)malloc((size_t)n * d * sizeof(tn_u16));
+    fill_f16_safe(w, n * d, 777);
+    float *x = (float *)malloc((size_t)n * sizeof(float));
+    fill_floats(x, n, 888);
+    float out[5];
+    parallel_matmul_f16(out, x, w, n, d, NULL);
+    int all_match = 1;
+    for (int i = 0; i < d; i++) {
+        double ref = 0.0;
+        for (int j = 0; j < n; j++) ref += (double)tn_f16_to_f32(w[(size_t)i * n + j]) * x[j];
+        if (fabs((double)out[i] - ref) > TOL * (fabs(ref) + 1.0)) all_match = 0;
+    }
+    TEST_ASSERT(all_match, "F16 GEMV matches a scalar reference (n = 67)");
+    free(w); free(x);
 }
 
 /* ── BF16 batched vs. N single-vector reference calls ─────────────────────── */
@@ -253,6 +274,7 @@ int main(void) {
 
     RUN_TEST(test_ternary_batch_matches_single);
     RUN_TEST(test_f16_batch_matches_single);
+    RUN_TEST(test_f16_gemv_matches_reference);
     RUN_TEST(test_bf16_batch_matches_single);
     RUN_TEST(test_i8_batch_matches_single);
     RUN_TEST(test_i4_batch_matches_single);

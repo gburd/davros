@@ -17,6 +17,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- On ARM (aarch64), Q4_K and Q6_K weights run NEON integer kernels instead of scalar loops, F16 weights a NEON kernel (SmolLM2-135M F16 decode 22.8 to 58.5 tok/s), and the thread pool's workers spin between the steps of a token instead of sleeping: Qwen2.5-1.5B Q4_K_M decode on a Cortex-X1C (4 threads) went from 2.6 to 21.6 tok/s, SmolLM2-1.7B Q8_0 from 14.7 to 16.5, and a 501-token SmolLM2-1.7B Q8_0 prompt is processed at 65 tok/s instead of 39.
 - On ARM (aarch64), Q4_K and Q6_K weights run NEON integer kernels instead of scalar loops, and the thread pool's workers spin between the steps of a token instead of sleeping: Qwen2.5-1.5B Q4_K_M decode on a Cortex-X1C (4 threads) went from 2.6 to 21.6 tok/s, SmolLM2-1.7B Q8_0 from 14.7 to 16.5, and a 501-token SmolLM2-1.7B Q8_0 prompt is processed at 65 tok/s instead of 39.
 - On ARM (aarch64), Q4_K and Q6_K weights run NEON integer kernels instead of scalar loops, and the thread pool's workers spin between the steps of a token instead of sleeping: Qwen2.5-1.5B Q4_K_M decode on a Cortex-X1C (4 threads) went from 2.6 to 21.6 tok/s, SmolLM2-1.7B Q8_0 from 14.7 to 16.5.
 - On ARM (aarch64), Q4_K and Q6_K weights run NEON integer kernels instead of scalar loops: Qwen2.5-1.5B Q4_K_M decode on a Cortex-X1C (4 threads) went from 2.6 to 16.3 tok/s.

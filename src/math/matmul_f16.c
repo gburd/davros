@@ -42,6 +42,8 @@
 #  include <immintrin.h>
 #elif TN_HAS_AVX2
 #  include <immintrin.h>
+#elif TN_HAS_NEON
+#  include <arm_neon.h>
 #endif
 
 /* Scalar F16→F32 helper (mirrors f16_to_f32 in gguf_loader.c). */
@@ -153,6 +155,31 @@ static void matmul_f16_task(void *arg, int thread_id, int start, int end) {
         for (; j < a->n; j++) {
             val += f16_to_f32_scalar(row[j]) * a->x[j];
         }
+        a->out[i] = val;
+    }
+
+#elif TN_HAS_NEON
+    /* NEON (2026-11-20): the AVX2 layout with 4-wide vectors: four
+     * independent accumulators over 16 elements (fcvtl widens the halves),
+     * then a 4-wide loop and a scalar tail. */
+    for (int i = start; i < end; i++) {
+        const tn_u16 *row = a->w + (size_t)i * a->n;
+        float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+        int j = 0;
+        for (; j + 16 <= a->n; j += 16) {
+            const float16x8_t h0 = vreinterpretq_f16_u16(vld1q_u16(&row[j]));
+            const float16x8_t h1 = vreinterpretq_f16_u16(vld1q_u16(&row[j + 8]));
+            acc0 = vfmaq_f32(acc0, vcvt_f32_f16(vget_low_f16(h0)), vld1q_f32(&a->x[j]));
+            acc1 = vfmaq_f32(acc1, vcvt_high_f32_f16(h0), vld1q_f32(&a->x[j + 4]));
+            acc2 = vfmaq_f32(acc2, vcvt_f32_f16(vget_low_f16(h1)), vld1q_f32(&a->x[j + 8]));
+            acc3 = vfmaq_f32(acc3, vcvt_high_f32_f16(h1), vld1q_f32(&a->x[j + 12]));
+        }
+        float32x4_t acc = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+        for (; j + 4 <= a->n; j += 4)
+            acc = vfmaq_f32(acc, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(&row[j]))),
+                            vld1q_f32(&a->x[j]));
+        float val = vaddvq_f32(acc);
+        for (; j < a->n; j++) val += f16_to_f32_scalar(row[j]) * a->x[j];
         a->out[i] = val;
     }
 
