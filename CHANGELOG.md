@@ -17,6 +17,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- On ARM (aarch64), Q4_K and Q6_K weights run NEON integer kernels instead of scalar loops: Qwen2.5-1.5B Q4_K_M decode on a Cortex-X1C (4 threads) went from 2.6 to 16.3 tok/s.
 - On ARM (aarch64), Q4_K weights run a NEON integer kernel instead of the scalar loop: Qwen2.5-1.5B Q4_K_M decode on a Cortex-X1C (4 threads) went from 2.6 to 8.2 tok/s.
 - With `--device vulkan` on a driver that cannot hand out a pollable fence (NVIDIA's datacenter driver, e.g. on an L4), the GPU device thread no longer blocks for the whole of each step: a waiter thread in the Vulkan module waits for the GPU and wakes the engine, as SYNC_FD drivers already did. On an L4 the `gpu0` thread is busy 6-9% of the time instead of 98-99%; throughput is unchanged (the GPU is the limit). `DAVROS_VK_FENCE_WAITER=0` turns it off.
 

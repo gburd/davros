@@ -5,6 +5,7 @@
 #if TN_HAS_AVX2
 #include <immintrin.h>
 #endif
+#include "math/neon_dot.h"
 
 /* Block layout (ggml block_q6_K): ql[128] low nibbles, qh[64] high 2-bit
  * pairs, scales[16] int8, d fp16. Element e of half h (0..127):
@@ -214,6 +215,55 @@ void tn_dot_q6k_row_q8k_multi(const uint8_t *row, const TnQ8KActBlock *const *ac
     case 1: out[t] = tn_dot_q6k_row_q8k(row, acts[t], n_blocks); break;
     default: break;
     }
+}
+#elif TN_HAS_NEON
+/* NEON (2026-11-20): the 6-bit codes (0..63) are signed bytes, so the
+ * scalar path's q - 32 becomes the code dot minus 32 * sum(scale * bsum).
+ * The block's integer sum is exact either way, and the float update is
+ * the scalar path's, so the result equals tn_dot_q6k_row_q8k_scalar's bit
+ * for bit (tests/test_q6k_matmul.c). */
+float tn_dot_q6k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks) {
+    const uint8x16_t m4 = vdupq_n_u8(0x0F), m3 = vdupq_n_u8(0x03);
+    float dot = 0.0f;
+    for (int b = 0; b < n_blocks; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_Q6K_BYTES;
+        const int8_t *sc = (const int8_t *)(blk + 192);
+        uint16_t dh; memcpy(&dh, blk + 208, 2);
+        const TnQ8KActBlock *act = &acts[b];
+        const int8x16_t sc8 = vld1q_s8(sc);
+        const int16x8_t sc_lo = vmovl_s8(vget_low_s8(sc8)), sc_hi = vmovl_high_s8(sc8);
+        int32x4_t bias = vmull_s16(vget_low_s16(sc_lo), vld1_s16(act->bsums));
+        bias = vmlal_high_s16(bias, sc_lo, vld1q_s16(act->bsums));
+        bias = vmlal_s16(bias, vget_low_s16(sc_hi), vld1_s16(act->bsums + 8));
+        bias = vmlal_high_s16(bias, sc_hi, vld1q_s16(act->bsums + 8));
+        int32x4_t acc = vnegq_s32(vshlq_n_s32(bias, 5));
+        for (int h = 0; h < 2; h++) {
+            const uint8_t *ql = blk + 64 * h, *qh = blk + 128 + 32 * h;
+            const int8_t *a = act->qs + 128 * h;
+            const int8_t *s = sc + 8 * h;
+            for (int k = 0; k < 2; k++) {        /* elements l = 16k .. 16k+15 */
+                const uint8x16_t l0 = vld1q_u8(ql + 16 * k), l1 = vld1q_u8(ql + 32 + 16 * k);
+                const uint8x16_t hh = vld1q_u8(qh + 16 * k);
+                uint8x16_t q[4];
+                q[0] = vorrq_u8(vandq_u8(l0, m4), vshlq_n_u8(vandq_u8(hh, m3), 4));
+                q[1] = vorrq_u8(vandq_u8(l1, m4), vshlq_n_u8(vandq_u8(vshrq_n_u8(hh, 2), m3), 4));
+                q[2] = vorrq_u8(vshrq_n_u8(l0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(hh, 4), m3), 4));
+                q[3] = vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(vshrq_n_u8(hh, 6), 4));
+                for (int p = 0; p < 4; p++) {
+                    const int32x4_t d = tn_neon_dot_s8(vdupq_n_s32(0), vreinterpretq_s8_u8(q[p]),
+                                                       vld1q_s8(a + 32 * p + 16 * k));
+                    acc = vmlaq_n_s32(acc, d, s[2 * p + k]);
+                }
+            }
+        }
+        dot += fp16_to_f32(dh) * act->d * (float)vaddvq_s32(acc);
+    }
+    return dot;
+}
+
+void tn_dot_q6k_row_q8k_multi(const uint8_t *row, const TnQ8KActBlock *const *acts,
+                              int n_acts, int n_blocks, float *out) {
+    for (int t = 0; t < n_acts; t++) out[t] = tn_dot_q6k_row_q8k(row, acts[t], n_blocks);
 }
 #else
 float tn_dot_q6k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks) {
