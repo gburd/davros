@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-20.
 
+### 2026-11-20 — A guarded buffer load crashed llvmpipe
+
+- attn.comp read its new row map under `if (p.rowmap != 0) r = rowmap[r]`. llvmpipe (Mesa
+  26.1.8, LLVM 21) executed the load with the branch not taken and faulted at address 0, so
+  every llvmpipe step without prompt blocks crashed (test_vk_model on device 2, the server's
+  placement probe in e2e_gpu_split). The branch was tested on NVIDIA and Intel only.
+- Fix: load from an always-valid address (pos when there is no map), then select.
+- Prevention: run test_vk_model on llvmpipe (DAVROS_VK_DEVICE of the lvp device) for every
+  shader change, not only the hardware GPUs; never guard a buffer_reference load of a possibly
+  null address with a branch alone.
+
 ### 2026-11-20 — matmul_cm's Q8_0 scale came from the slice, not the block
 
 - matmul_cm read the Q8_0 scale of every 16-element weight item at `k0 / 32` (the k slice's
