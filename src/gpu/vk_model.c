@@ -34,6 +34,7 @@ typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, hd, 
                  uint32_t chunk, n_split; uint64_t part, map; } PAttn;   /* map: attn's rowmap, attn_rows' blocks */
 typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; } PAttnReduce;
 typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
+typedef struct { uint64_t q, k, qn, kn; uint32_t rows, nq, nk, hd; float eps; } PQkNorm;
 typedef struct { uint64_t x, y; uint32_t n, m; } PAdd;
 typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
 
@@ -69,6 +70,7 @@ typedef struct {
     int    tq, tk, tv, to, t1, t2, t3;
     VkBuf *rms_att, *rms_ffn;
     VkBuf *bq, *bk, *bv;      /* NULL when the model has no bias */
+    VkBuf *qn, *kn;           /* per-head QK-norm weights [hd] (Qwen3); NULL: none */
 } Layer;
 
 struct VkModel {
@@ -77,6 +79,7 @@ struct VkModel {
     const TransformerWeights *w;
     int n_slots, max_seq, max_rows;
     int dim, hidden, nq, nk, hd, kv_dim, vocab;
+    int qd;                               /* nq * hd: dim, or wider (Qwen3's independent head width) */
     int l0, n_layers;                     /* model layers [l0, l0 + n_layers) */
     int first, last;                      /* embeds tokens (l0 == 0); runs the head (ends the model) */
     Layer *L;                             /* [n_layers], layer l0 + i at i */
@@ -91,6 +94,7 @@ struct VkModel {
     VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_attn_reduce, *p_silu, *p_add;
     VkPipe *p_matvec_q8[MVQ_N], *p_quant; /* NULL without integer dot products */
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
+    VkPipe *p_qk_norm;
     int n_blocks, n_rest;                 /* this step: attn_rows blocks, rows left to attn (meta) */
     uint32_t mvq_wr[MVQ_N];               /* weight rows per subgroup of each */
     uint32_t mvq_sg;                      /* their (required) subgroup size */
@@ -113,22 +117,40 @@ static const DvHost *g_host;
 
 void vk_model_set_host(const DvHost *host) { g_host = host; }
 
+/* The attention head width: the model's own (MoEConfig.attn_head_dim,
+ * Qwen3 with key_length != dim/n_heads), else dim/n_heads. */
+static int head_width(const Config *cfg, const MoEConfig *mc) {
+    return mc && mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim : cfg->dim / cfg->n_heads;
+}
+
+/* A layer's per-head QK-norm weights, or NULL: dense Qwen3 keeps them in
+ * q35_attn_*_norm, a Qwen3 with its own head width in qwen3moe_attn_*_norm
+ * (gguf_loader.c). */
+static const float *qk_norm(const TransformerWeights *w, const MoEConfig *mc, int l, int k) {
+    float **wide = k ? w->qwen3moe_attn_k_norm : w->qwen3moe_attn_q_norm;
+    float **std = k ? w->q35_attn_k_norm : w->q35_attn_q_norm;
+    if (mc && mc->has_qk_norm && wide) return wide[l];
+    return std ? std[l] : NULL;
+}
+
 const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
     if (!cfg || !w) return "no model";
     if (!g_host) return "the Vulkan module was not given the host's helpers";
     if (w->q35_is_q2_0_model || (mc && (moe_is_recurrent(mc) || mc->is_moe || mc->has_mla ||
-                                         mc->has_linear_attn || mc->has_qk_norm || mc->is_ssm)))
+                                         mc->has_linear_attn || mc->is_ssm)))
         return "only dense attention models run on the GPU";
     if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
-    if (mc && mc->attn_head_dim > 0 && mc->attn_head_dim != cfg->dim / cfg->n_heads)
-        return "head width differs from dim/heads";
+    /* An independent head width comes with the QK-norm attention (Qwen3:
+     * has_qk_norm, the norms in qwen3moe_attn_*_norm); any other model with
+     * one is not a model this path knows. */
+    int hd = head_width(cfg, mc);
+    if (hd != cfg->dim / cfg->n_heads && !mc->has_qk_norm) return "head width differs from dim/heads";
     if (cfg->rope_yarn_ext_factor != 0.0f) return "YaRN RoPE is not on the GPU path yet";
     for (int l = 0; l < cfg->n_layers; l++)
-        if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]) ||
-            (w->q35_attn_q_norm && w->q35_attn_q_norm[l]))
-            return "sub-norms and QK-norms are not on the GPU path yet";
-    if (cfg->dim / cfg->n_heads > 256) return "head width above 256";
-    if ((cfg->dim / cfg->n_heads) % 4) return "head width not a multiple of 4";
+        if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
+            return "sub-norms are not on the GPU path yet";
+    if (hd > 256) return "head width above 256";
+    if (hd % 4) return "head width not a multiple of 4";
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
     if (cfg->n_heads % cfg->n_kv_heads) return "heads not a multiple of KV heads";
     for (int l = 0; l < cfg->n_layers; l++) {
@@ -332,7 +354,8 @@ void vk_model_free(VkModel *m) {
     VkCtx *c = m->vk;
     for (int l = 0; m->L && l < m->n_layers; l++) {
         Layer *y = &m->L[l];
-        VkBuf *bs[] = { y->wq, y->wk, y->wv, y->wo, y->w1, y->w2, y->w3, y->rms_att, y->rms_ffn, y->bq, y->bk, y->bv };
+        VkBuf *bs[] = { y->wq, y->wk, y->wv, y->wo, y->w1, y->w2, y->w3, y->rms_att, y->rms_ffn, y->bq, y->bk, y->bv,
+                        y->qn, y->kn };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     }
     free(m->L);
@@ -340,7 +363,7 @@ void vk_model_free(VkModel *m) {
                     m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->hidden_host,
                     m->meta, m->xq };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows };
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
     free(m);
@@ -356,14 +379,15 @@ static size_t kv_elem_bytes(void) {
     return kt && strcmp(kt, "f32") == 0 ? 4 : 2;
 }
 
-VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
+VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
-    return vk_model_create_range(vk, cfg, w, 0, cfg ? cfg->n_layers : 0, n_slots, max_seq, max_rows,
+    return vk_model_create_range(vk, cfg, w, mc, 0, cfg ? cfg->n_layers : 0, n_slots, max_seq, max_rows,
                                  err, err_cap);
 }
 
-VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, int l0, int l1,
-                               int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
+VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                               int l0, int l1, int n_slots, int max_seq, int max_rows, char *err,
+                               size_t err_cap) {
     if (!vk || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers) {
         if (err && err_cap) snprintf(err, err_cap, "bad layer range %d-%d", l0, l1 - 1);
         return NULL;
@@ -373,7 +397,8 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     m->vk = vk; m->cfg = cfg; m->w = w;
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
-    m->hd = cfg->dim / cfg->n_heads; m->kv_dim = m->hd * m->nk; m->vocab = cfg->vocab_size;
+    m->hd = head_width(cfg, mc); m->kv_dim = m->hd * m->nk; m->vocab = cfg->vocab_size;
+    m->qd = m->nq * m->hd;
     m->l0 = l0;
     m->n_layers = l1 - l0;
     m->first = l0 == 0;
@@ -474,35 +499,41 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         if (ak && strcmp(ak, "gqa") == 0 && m->nq / m->nk <= ATTN_GQA_MAXG) m->attn_kind = VK_ATTN_GQA;
     }
     m->p_silu   = vk_pipe_new(vk, VKS_SILU_MUL, VKS_SILU_MUL_LEN, 24, local, 1);
+    m->p_qk_norm = vk_pipe_new(vk, VKS_QK_NORM, VKS_QK_NORM_LEN, (uint32_t)sizeof(PQkNorm), local, 1);
+    vk_pipe_set_name(m->p_qk_norm, "qk_norm");
     m->p_add    = vk_pipe_new(vk, VKS_ADD, VKS_ADD_LEN, 24, local, 1);
     vk_pipe_set_name(m->p_matvec, "matvec");
     vk_pipe_set_name(m->p_matmul, "matmul"); vk_pipe_set_name(m->p_rms, "rmsnorm");
     vk_pipe_set_name(m->p_rope, "rope"); vk_pipe_set_name(m->p_kv, "kv_store");
     vk_pipe_set_name(m->p_attn, "attn"); vk_pipe_set_name(m->p_silu, "silu_mul");
     vk_pipe_set_name(m->p_add, "add");
-    if (!m->p_matvec || !m->p_matmul || !m->p_rms || !m->p_rope || !m->p_kv || !m->p_attn || !m->p_attn_gqa || !m->p_attn_reduce || !m->p_silu || !m->p_add)
+    if (!m->p_matvec || !m->p_matmul || !m->p_rms || !m->p_qk_norm || !m->p_rope || !m->p_kv || !m->p_attn || !m->p_attn_gqa || !m->p_attn_reduce || !m->p_silu || !m->p_add)
         FAIL("could not create the compute pipelines");
 
-    int dim = m->dim, hid = m->hidden, kvd = m->kv_dim;
+    int dim = m->dim, hid = m->hidden, kvd = m->kv_dim, qd = m->qd;
     for (int i = 0; i < m->n_layers; i++) {
         Layer *y = &m->L[i];
         int l = l0 + i;   /* the model's layer */
         y->tq = map_type(w->wq_type[l]); y->tk = map_type(w->wk_type[l]); y->tv = map_type(w->wv_type[l]);
         y->to = map_type(w->wo_type[l]); y->t1 = map_type(w->w1_type[l]); y->t2 = map_type(w->w2_type[l]);
         y->t3 = map_type(w->w3_type[l]);
-        y->wq = upload_w(m, w->wq[l], w->wq_type[l], y->tq, dim, dim);
+        y->wq = upload_w(m, w->wq[l], w->wq_type[l], y->tq, dim, qd);
         y->wk = upload_w(m, w->wk[l], w->wk_type[l], y->tk, dim, kvd);
         y->wv = upload_w(m, w->wv[l], w->wv_type[l], y->tv, dim, kvd);
-        y->wo = upload_w(m, w->wo[l], w->wo_type[l], y->to, dim, dim);
+        y->wo = upload_w(m, w->wo[l], w->wo_type[l], y->to, qd, dim);
         y->w1 = upload_w(m, w->w1[l], w->w1_type[l], y->t1, dim, hid);
         y->w2 = upload_w(m, w->w2[l], w->w2_type[l], y->t2, hid, dim);
         y->w3 = upload_w(m, w->w3[l], w->w3_type[l], y->t3, dim, hid);
         y->rms_att = upload(m, w->rms_att_weight[l], (size_t)dim * 4);
         y->rms_ffn = upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
-        if (w->bq && w->bq[l]) y->bq = upload(m, w->bq[l], (size_t)dim * 4);
+        if (w->bq && w->bq[l]) y->bq = upload(m, w->bq[l], (size_t)qd * 4);
+        const float *qn = qk_norm(w, mc, l, 0), *kn = qk_norm(w, mc, l, 1);
+        if (qn) y->qn = upload(m, qn, (size_t)m->hd * 4);
+        if (kn) y->kn = upload(m, kn, (size_t)m->hd * 4);
         if (w->bk && w->bk[l]) y->bk = upload(m, w->bk[l], (size_t)kvd * 4);
         if (w->bv && w->bv[l]) y->bv = upload(m, w->bv[l], (size_t)kvd * 4);
-        if (!y->wq || !y->wk || !y->wv || !y->wo || !y->w1 || !y->w2 || !y->w3 || !y->rms_att || !y->rms_ffn)
+        if (!y->wq || !y->wk || !y->wv || !y->wo || !y->w1 || !y->w2 || !y->w3 || !y->rms_att || !y->rms_ffn ||
+            (qn && !y->qn) || (kn && !y->kn))
             FAIL("out of device memory uploading the weights");
     }
     if (m->last) {
@@ -533,12 +564,13 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     m->kc = scratch(m, kv);
     m->vc = scratch(m, kv);
     size_t R = (size_t)max_rows;
-    m->x = scratch(m, R * dim * 4); m->xb = scratch(m, R * dim * 4); m->q = scratch(m, R * dim * 4);
-    m->k = scratch(m, R * kvd * 4); m->v = scratch(m, R * kvd * 4); m->att = scratch(m, R * dim * 4);
+    m->x = scratch(m, R * dim * 4); m->xb = scratch(m, R * dim * 4); m->q = scratch(m, R * (size_t)m->qd * 4);
+    m->k = scratch(m, R * kvd * 4); m->v = scratch(m, R * kvd * 4); m->att = scratch(m, R * (size_t)m->qd * 4);
     m->attn_part = scratch(m, R * (size_t)m->nq * ATTN_MAX_SPLIT * (size_t)(m->hd + 2) * 4);
     m->hb = scratch(m, R * hid * 4); m->hb2 = scratch(m, R * hid * 4);
     if (m->p_quant) {
         size_t wide = (size_t)(hid > dim ? hid : dim), rq = R < (size_t)MV_ROWS_Q8 ? R : (size_t)MV_ROWS_Q8;
+        if ((size_t)qd > wide) wide = (size_t)qd;   /* att, Qwen3's wide heads */
         m->xq = scratch(m, rq * wide + rq * (wide / 32) * 4);
         if (!m->xq) FAIL("out of device memory (KV cache or scratch)");
     }
@@ -567,9 +599,9 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
 
 size_t vk_model_device_bytes(const VkModel *m) { return m ? m->device_bytes : 0; }
 
-size_t vk_model_kv_bytes_per_pos(const Config *cfg, int l0, int l1) {
+size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
     if (!cfg || l0 < 0 || l1 <= l0) return 0;
-    return (size_t)2 * (size_t)(l1 - l0) * (size_t)config_kv_dim(cfg) * kv_elem_bytes();
+    return (size_t)2 * (size_t)(l1 - l0) * (size_t)(head_width(cfg, mc) * cfg->n_kv_heads) * kv_elem_bytes();
 }
 VkCtx *vk_model_ctx(const VkModel *m) { return m ? m->vk : NULL; }
 
@@ -584,7 +616,7 @@ int vk_model_attention(const VkModel *m) { return m ? m->attn_kind : VK_ATTN_HEA
 
 void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
-    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows,
+    VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_matvec_q8[0], m->p_matvec_q8[1], m->p_matvec_q8[2], m->p_matvec_q8[3], m->p_matvec_q8[4] };
     vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
 }
@@ -656,7 +688,7 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
 static int record_step(VkModel *m, int n, const unsigned char *want, int split, int chunk,
                        uint64_t pos_addr, uint64_t slot_addr) {
     const Config *cfg = m->cfg;
-    int dim = m->dim, kvd = m->kv_dim, hid = m->hidden;
+    int dim = m->dim, kvd = m->kv_dim, hid = m->hidden, qd = m->qd;
     float scale = 1.0f / sqrtf((float)m->hd);
     vk_copy(m->vk, m->meta, 0, m->x, 0, (size_t)n * dim * 4);
     vk_barrier(m->vk);
@@ -666,11 +698,17 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         vk_dispatch(m->vk, m->p_rms, &pr, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
         quant_x(m, m->xb, dim, n, y->tq == WT_Q8_0 || y->tk == WT_Q8_0 || y->tv == WT_Q8_0);
-        mm(m, y->wq, y->tq, m->xb, m->q, dim, dim, n, 0);
+        mm(m, y->wq, y->tq, m->xb, m->q, dim, qd, n, 0);
         mm(m, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
         mm(m, y->wv, y->tv, m->xb, m->v, dim, kvd, n, 0);
         vk_barrier(m->vk);
-        if (y->bq) { add_bias(m, m->q, y->bq, n, dim); add_bias(m, m->k, y->bk, n, kvd); add_bias(m, m->v, y->bv, n, kvd); vk_barrier(m->vk); }
+        if (y->bq) { add_bias(m, m->q, y->bq, n, qd); add_bias(m, m->k, y->bk, n, kvd); add_bias(m, m->v, y->bv, n, kvd); vk_barrier(m->vk); }
+        if (y->qn) {   /* both norms or neither (the loader's pair) */
+            PQkNorm pq = { vk_buf_addr(m->q), vk_buf_addr(m->k), vk_buf_addr(y->qn), vk_buf_addr(y->kn), (uint32_t)n,
+                           (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, cfg->rms_norm_eps };
+            vk_dispatch(m->vk, m->p_qk_norm, &pq, (uint32_t)n, (uint32_t)(m->nq + m->nk), 1);
+            vk_barrier(m->vk);
+        }
         PRope ro = { vk_buf_addr(m->q), vk_buf_addr(m->k), pos_addr, vk_buf_addr(m->freq), (uint32_t)n,
                      (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)cfg->rope_layout,
                      cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f };
@@ -708,8 +746,8 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
         }
         vk_barrier(m->vk);
-        quant_x(m, m->att, dim, n, y->to == WT_Q8_0);
-        mm(m, y->wo, y->to, m->att, m->x, dim, dim, n, 1);           /* x += wo . att */
+        quant_x(m, m->att, qd, n, y->to == WT_Q8_0);
+        mm(m, y->wo, y->to, m->att, m->x, qd, dim, n, 1);           /* x += wo . att */
         vk_barrier(m->vk);
         PRms pf = { vk_buf_addr(m->x), vk_buf_addr(y->rms_ffn), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);

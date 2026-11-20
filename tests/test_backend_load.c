@@ -190,7 +190,7 @@ static void test_cpu_whole_model(void) {
         return;
     }
     enum { ROWS = 6, SEQ = 64 };
-    DvPartSpec spec = { 0, M.config.n_layers, 2, SEQ, ROWS };
+    DvPartSpec spec = { 0, M.config.n_layers, 2, SEQ, ROWS, &M.moe_config };
     DvPart *p = ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
     TEST_ASSERT(p != NULL, "whole-model CPU part");
     RunState ref[2];

@@ -38,7 +38,7 @@ static int cmp_d(const void *a, const void *b) {
 /* Times ROUNDS prefill steps of n rows on slot 0 from position 0. */
 static void bench(VkCtx *vk, LoadedModel *M, int n) {
     char err[256] = "";
-    VkModel *g = vk_model_create(vk, &M->config, &M->weights, 1, n, n, err, sizeof(err));
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 1, n, n, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model");
     if (!g) { printf("  %s\n", err); return; }
     int *tk = (int *)malloc((size_t)n * sizeof(int)), *ps = (int *)malloc((size_t)n * sizeof(int));

@@ -252,7 +252,7 @@ static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
         return;
     }
     unsetenv("DAVROS_VK_KV");
-    VkModel *g = vk_model_create(vk, &M->config, &M->weights, 1, 64, 1, err, sizeof(err));
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 1, 64, 1, err, sizeof(err));
     setenv("DAVROS_VK_KV", "f32", 1);
     TEST_ASSERT(g != NULL, "upload the model (F16 KV)");
     if (!g) return;
@@ -305,7 +305,7 @@ static void part9_batch_invariance(const LoadedModel *M) {
         vk_close(vk);
         return;
     }
-    VkModel *g = vk ? vk_model_create(vk, &M->config, &M->weights, S, P, S, err, sizeof(err)) : NULL;
+    VkModel *g = vk ? vk_model_create(vk, &M->config, &M->weights, &M->moe_config, S, P, S, err, sizeof(err)) : NULL;
     setenv("DAVROS_VK_IDOT", "0", 1);
     setenv("DAVROS_VK_KV", "f32", 1);
     TEST_ASSERT(g != NULL, "upload the model (16 slots)");
@@ -347,7 +347,7 @@ static void part9_batch_invariance(const LoadedModel *M) {
 static void part10_mixed_runs(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks, const int *seq) {
     char err[256] = "";
     int V = M->config.vocab_size;
-    VkModel *g = vk_model_create(vk, &M->config, &M->weights, 2, 64, 24, err, sizeof(err));
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 64, 24, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model (mixed runs)");
     if (!g) return;
     float *ref0 = (float *)malloc((size_t)V * sizeof(float)), *ref1 = (float *)malloc((size_t)V * sizeof(float));
@@ -419,7 +419,7 @@ int main(void) {
         TEST_SUMMARY();
     }
     int max_seq = 320, V = M.config.vocab_size;
-    VkModel *gm = vk_model_create(vk, &M.config, &M.weights, 2, max_seq, 32, err, sizeof(err));
+    VkModel *gm = vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 2, max_seq, 32, err, sizeof(err));
     TEST_ASSERT(gm != NULL, "upload the model");
     if (!gm) {
         printf("  %s\n", err);
@@ -579,7 +579,7 @@ int main(void) {
     if (same) {
         setenv("DAVROS_VK_IDOT", "1", 1);
         VkCtx *vk8 = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
-        VkModel *g8 = vk8 && vk_has_idot(vk8) ? vk_model_create(vk8, &M.config, &M.weights, 1, max_seq, 32, err, sizeof(err)) : NULL;
+        VkModel *g8 = vk8 && vk_has_idot(vk8) ? vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err)) : NULL;
         float *ref = (float *)malloc((size_t)24 * V * sizeof(float));
         if (g8 && ref) {
             M.state->current_pos = 0;

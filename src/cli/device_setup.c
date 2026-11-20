@@ -282,6 +282,7 @@ typedef struct {
     int data;                  /* data mode: both devices hold the whole model */
     int auto_fit;              /* auto, the model fits the GPU: the GPU, the CPU or both (plan_fit) */
     int auto_pipe;             /* auto split: keep the pipeline only if it pays */
+    const MoEConfig *mc;       /* the model's, for every DvPartSpec */
 } PartPlan;
 
 /* auto, a model whose weights fit the GPU, its part made (the only part):
@@ -293,14 +294,14 @@ typedef struct {
  * mode's part order (CPU first). Logs them and the choice. A probe that
  * fails: PLACEMENT_GPU, with a warning. */
 static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const TransformerWeights *w,
-                    const DeviceSetupOptions *o) {
+                    const MoEConfig *mc, const DeviceSetupOptions *o) {
     const DvBackendOps *cpu = dv_backend_cpu(), *ops = ctx->part_ops[0];
     DvPart *gp = ctx->parts[0];
     int gs = ctx->parts_slots, rows = o->rows < 16 ? o->rows : 16;
     if (rows > o->slots) rows = o->slots;
     if (rows < 1) rows = 1;
     char err[256] = "";
-    DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows };
+    DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc };
     DvPart *cp = cpu->part_create(cd, cfg, w, &spec, err, sizeof(err));
     double g[2] = { 0, 0 }, c[2] = { 0, 0 }, both[2] = { 0, 0 };   /* [0]: 1 row, [1]: R rows */
     if (cp) {
@@ -361,7 +362,7 @@ static int add_cpu_route(ApiContext *ctx, DvDevice *cd, Config *cfg, const Trans
         cpu->close(cd);
         return -1;
     }
-    DvPartSpec cs = { 0, cfg->n_layers, o->slots, fit, o->rows };
+    DvPartSpec cs = { 0, cfg->n_layers, o->slots, fit, o->rows, mc };
     if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) return -1;
     if (fit < ctx_len) {
         cfg->seq_len = fit;
@@ -425,7 +426,7 @@ static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config
     double tg[2][1] = { { 0 } }, tc[2][1] = { { 0 } };
     sizes[np++] = target;
     for (int i = 0; i < 2; i++) {
-        DvPartSpec gs = { n - len[i], n, 1, 64, rows }, cs = { 0, len[i], 1, 64, rows };
+        DvPartSpec gs = { n - len[i], n, 1, 64, rows, pp->mc }, cs = { 0, len[i], 1, 64, rows, pp->mc };
         DvPart *gp = ops->part_create(pp->gd, cfg, w, &gs, err, err_cap);
         DvPart *cp = cpu->part_create(pp->cd, cfg, w, &cs, err, err_cap);
         /* Largest first: an idle GPU clocks up on it (probe_parts). */
@@ -481,14 +482,14 @@ static int plan_split(const PartPlan *pp, const DvBackendOps *cpu, const Config 
 /* The most layers (counting from the last) whose weights and the KV of
  * `slots` x ctx_len positions fit the GPU, with the classifier on it
  * (device_setup's estimate). */
-static int gpu_layers_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cfg, size_t file,
-                          int slots, int ctx_len) {
+static int gpu_layers_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                          const MoEConfig *mc, size_t file, int slots, int ctx_len) {
     size_t dev = ops->device_memory(gd), room = dev * 85 / 100;
     int n = cfg->n_layers;
     for (int g = n; g > 0; g--) {
         size_t weights = file / (size_t)n * (size_t)g;
         if (g < n) weights += (size_t)cfg->vocab_size * (size_t)cfg->dim * 2;
-        size_t kv = (size_t)slots * (size_t)ctx_len * ops->kv_bytes_per_pos(gd, cfg, n - g, n);
+        size_t kv = (size_t)slots * (size_t)ctx_len * ops->kv_bytes_per_pos(gd, cfg, mc, n - g, n);
         if (weights + kv <= room) return g;
     }
     return 0;
@@ -516,12 +517,12 @@ static const char *choose_mode(const DeviceSetupOptions *o, const Config *cfg, i
      * on the GPU (plan_fit may still add the CPU's own copy); only an
      * unset one lets auto split it. */
     if (o->gpu_layers != GPU_LAYERS_UNSET ||
-        gpu_layers_fit(pp->ops, pp->gd, cfg, file, o->slots, max_seq < 256 ? max_seq : 256) >= n) {
+        gpu_layers_fit(pp->ops, pp->gd, cfg, pp->mc, file, o->slots, max_seq < 256 ? max_seq : 256) >= n) {
         pp->auto_fit = 1;
         return "single";
     }
     int ctx_need = max_seq < 1024 ? max_seq : 1024;
-    pp->gl = gpu_layers_fit(pp->ops, pp->gd, cfg, file, o->slots, ctx_need);
+    pp->gl = gpu_layers_fit(pp->ops, pp->gd, cfg, pp->mc, file, o->slots, ctx_need);
     printf("[placement] auto: the model and %d x 256 positions of KV do not fit %s (%.1f GB): split by "
            "layers\n", o->slots, pp->ops->device_name(pp->gd), (double)pp->ops->device_memory(pp->gd) / 1e9);
     return "layers";
@@ -550,7 +551,7 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
          * Q8_0 at about half that), which the layer share covers only when
          * gl is close to n_layers: a 150k vocabulary is 15% of a 1.5B file. */
         if (gl < n_layers) weights += (size_t)cfg->vocab_size * (size_t)cfg->dim * 2;
-        size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, n_layers - gl, n_layers);
+        size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, n_layers - gl, n_layers);
         ctx_len = fit_context(dev, weights, per_pos, o->slots, max_seq);
         if (ctx_len < max_seq)
             printf("[GPU] context per request %d tokens (device memory %.1f GB for %d request%s)\n",
@@ -579,13 +580,13 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
 
     /* Step 2: the parts, in layer order. */
     if (cd && !pp.auto_fit) {
-        DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows };
+        DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows, mc };
         if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) {
             ops->close(gd);
             return -1;
         }
     }
-    DvPartSpec gs = { n_layers - gl, n_layers, o->slots, ctx_len, o->rows };
+    DvPartSpec gs = { n_layers - gl, n_layers, o->slots, ctx_len, o->rows, mc };
     if (add_part(ctx, ops, gd, cfg, w, &gs, o->device) != 0) {
         device_teardown(ctx);
         return -1;
@@ -593,7 +594,7 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     /* Step 3: auto with a model that fits: the GPU, the CPU or both. */
     int probe_rows = o->rows < 16 ? o->rows : 16;
     if (pp.auto_fit) {
-        int pick = plan_fit(ctx, cd, cfg, w, o);
+        int pick = plan_fit(ctx, cd, cfg, w, mc, o);
         if (pick == PLACEMENT_CPU) {
             cpu->close(cd);
             device_teardown(ctx);
@@ -678,7 +679,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     /* Step 1: open the GPU and check it can run the model; choose the mode
      * (auto may shrink gl to what fits); open the CPU when a mode needs it. */
     const DvBackendOps *cpu = dv_backend_cpu();
-    PartPlan pp = { ops, NULL, NULL, gl, 0, 0, 0 };
+    PartPlan pp = { ops, NULL, NULL, gl, 0, 0, 0, mc };
     pp.gd = open_checked(ops, index, cfg, w, mc, o->device);
     if (!pp.gd) return -1;
     const char *mode = choose_mode(o, cfg, max_seq, &pp);
@@ -690,10 +691,19 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     }
     if (pp.gl < n_layers || pp.data || pp.auto_fit) {
         cpu_backend_set_pool(tp);
-        pp.cd = open_checked(cpu, 0, cfg, w, mc, o->device);
-        if (!pp.cd) {
-            ops->close(pp.gd);
-            return -1;
+        /* auto with a model the GPU holds whole only compares the CPU's
+         * copy with the GPU's: a model the CPU parts cannot run (Qwen3's
+         * QK-norm) goes to the GPU alone. */
+        const char *why = pp.auto_fit && !pp.data && pp.gl == n_layers ? cpu->supported(NULL, cfg, w, mc) : NULL;
+        if (why) {
+            pp.auto_fit = 0;
+            printf("[placement] auto: the GPU alone (the CPU's parts cannot run this model: %s)\n", why);
+        } else {
+            pp.cd = open_checked(cpu, 0, cfg, w, mc, o->device);
+            if (!pp.cd) {
+                ops->close(pp.gd);
+                return -1;
+            }
         }
     }
     int is_auto = !o->placement || strcmp(o->placement, "auto") == 0;

@@ -137,7 +137,9 @@ oom:
 static size_t cpu_part_memory(const DvPart *p) { return p ? p->bytes : 0; }
 
 /* As cpu_part_create counts the slots' KV: at --kv-type. */
-static size_t cpu_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, int l0, int l1) {
+static size_t cpu_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const MoEConfig *mc,
+                                   int l0, int l1) {
+    (void)mc;   /* the parts run plain llama-style layers only (cpu_supported) */
     (void)d;
     Config c = *cfg;
     c.n_layers = l1 - l0;

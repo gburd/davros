@@ -44,7 +44,7 @@
  * layout or meaning; a module built for another ABI is refused. The model
  * structs the ops read (Config, TransformerWeights, MoEConfig) change
  * far more often than anyone would bump this: DvBuild covers them. */
-#define DV_BACKEND_ABI 4
+#define DV_BACKEND_ABI 5
 #define DV_BACKEND_ENTRY_SYMBOL "davros_backend_entry"
 
 /* The build a binary or module comes from: the davros version string
@@ -102,6 +102,10 @@ typedef struct {
     int n_slots;         /* sequences with a KV region on this part */
     int max_seq;         /* positions per slot */
     int max_rows;        /* rows per step */
+    /* The model's MoEConfig (NULL: a plain dense model). What a backend
+     * reads of it: the head width when it differs from dim/n_heads (Qwen3),
+     * whether attention has a per-head QK-norm, the experts. ABI 5. */
+    const MoEConfig *mc;
 } DvPartSpec;
 
 /* One step's rows. Exactly one of tokens (l0 == 0) and x (l0 > 0) is set. */
@@ -145,7 +149,8 @@ typedef struct {
     /* Device bytes the KV cache of layers [l0, l1) takes per position per
      * slot, at the element size part_create will use: what a caller sizes
      * the context by before it creates the part. */
-    size_t      (*kv_bytes_per_pos)(const DvDevice *d, const Config *cfg, int l0, int l1);
+    size_t      (*kv_bytes_per_pos)(const DvDevice *d, const Config *cfg, const MoEConfig *mc,
+                                    int l0, int l1);
 
     /* Starts one step. Returns 0 with *fence_fd a pollable fd that becomes
      * readable when the step is done (the caller closes it), or -1 in

@@ -7,7 +7,8 @@
  *
  * Supported: the generic dense path (Llama, SmolLM2, Qwen2/3-dense, Mistral)
  * with F32, F16, Q8_0, Q4_K or Q6_K projection weights (2026-11-19: the
- * K-quants, as a Q4_K_M file has them), plain RoPE (NORM or NEOX, no
+ * K-quants, as a Q4_K_M file has them), Qwen3's per-head QK-norm and head
+ * width, plain RoPE (NORM or NEOX, no
  * YaRN), optional Q/K/V bias, SiLU or ReLU^2 gate. Everything else stays on
  * the CPU (vk_model_supported says why).
  *
@@ -46,17 +47,19 @@ void vk_q4k_unpack_x8(unsigned char *dst, const unsigned char *src, int n, int d
 const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc);
 
 /* Uploads the weights and allocates KV for n_slots sequences of max_seq
- * positions and scratch for max_rows rows per step. Returns NULL (reason in
- * err) on failure. The context must outlive the model. */
-VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
+ * positions and scratch for max_rows rows per step. mc (NULL: none) gives
+ * the head width and the QK-norm of a Qwen3. Returns NULL (reason in err)
+ * on failure. The context and mc must outlive the model. */
+VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
 /* The same for layers [l0, l1) of the model (2026-11-15): only those
  * layers' weights are uploaded and only their KV allocated. l0 > 0: steps
  * take hidden-state rows (vk_model_forward_begin_x) instead of embedding
  * tokens. l1 < n_layers: no final norm or classifier; a step's output is
  * its rows' hidden states, [n][dim]. */
-VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, int l0, int l1,
-                               int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
+VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                               int l0, int l1, int n_slots, int max_seq, int max_rows, char *err,
+                               size_t err_cap);
 void vk_model_free(VkModel *m);
 
 /* One step. tokens/pos/slot have n entries; want[i] != 0 for rows whose
@@ -91,7 +94,7 @@ float *vk_model_forward_end_view(VkModel *m);
 size_t vk_model_device_bytes(const VkModel *m);
 /* Bytes the KV cache of layers [l0, l1) takes per position per slot, at the
  * element size vk_model_create_range picks (DAVROS_VK_KV). */
-size_t vk_model_kv_bytes_per_pos(const Config *cfg, int l0, int l1);
+size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1);
 /* The context the model runs on (for vk_busy and the device name). */
 VkCtx *vk_model_ctx(const VkModel *m);
 

@@ -43,16 +43,18 @@ static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerW
         if (err && err_cap) snprintf(err, err_cap, "no part spec");
         return NULL;
     }
-    return (DvPart *)(void *)vk_model_create_range(ctx(d), cfg, w, spec->l0, spec->l1, spec->n_slots,
-                                                   spec->max_seq, spec->max_rows, err, err_cap);
+    return (DvPart *)(void *)vk_model_create_range(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
+                                                   spec->n_slots, spec->max_seq, spec->max_rows, err,
+                                                   err_cap);
 }
 
 static void vb_part_free(DvPart *p) { vk_model_free(model(p)); }
 static size_t vb_part_memory(const DvPart *p) { return vk_model_device_bytes(model(p)); }
 
-static size_t vb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, int l0, int l1) {
+static size_t vb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const MoEConfig *mc,
+                                  int l0, int l1) {
     (void)d;
-    return vk_model_kv_bytes_per_pos(cfg, l0, l1);
+    return vk_model_kv_bytes_per_pos(cfg, mc, l0, l1);
 }
 
 static int vb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
