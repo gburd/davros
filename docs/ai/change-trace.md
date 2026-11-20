@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-20 — Phi-3/3.5/4 and the gpt-4o pre-tokenizer (wip/w1-models)
+
+- `phi3` runs on the generic loader and the wide-head attention (`arch_wide_attention`):
+  `fused_rows()` gives row views of `attn_qkv` (Q, K, V) and `ffn_up` (gate, up) to the new
+  `LOAD_PROJ_T`; `Config.rope_dim` rotates the first dims only (`q3_rope_partial`); LongRoPE
+  picks `rope_factors_long` for a state whose context passes the original
+  (`qwen3moe_run_state.c`); `rope.scaling.attn_factor` scales RoPE for every arch.
+- `PRETOK_GPT4O` (`split_tekken_ex`, contractions and 1-3 digit runs): Phi-4-mini's
+  prompt ids differed from llama.cpp's before it. `WEIGHT_TYPE_Q5K` keeps Q5_K zero-copy.
+
 ### 2026-11-20 — Gemma 2 and Gemma 3 (wip/w1-models)
 
 - `gemma2`/`gemma3` leave `k_refused_archs`; they load through the generic dense loader

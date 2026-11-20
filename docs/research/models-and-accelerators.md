@@ -133,7 +133,7 @@ was not run.
 | Mixtral (`llama` + experts) | fails: `missing tensor blk.0.ffn_gate.weight` (from code) | generic loader has no MoE |
 | Gemma 2/3 (`gemma2`, `gemma3`) | **verified** 2026-11-20, PPL +0.09 % (Gemma 2 2B Q8_0), +0.28 % (Gemma 3 1B Q8_0), ctx 1024 | embedding scale, GeGLU, post-norms, soft-caps, SWA layers and `rope.freq_base_swa` (wip/w1-models); CPU only |
 | Gemma 1 (`gemma`), Gemma 3n (`gemma3n`) | refused | not implemented |
-| Phi-3/3.5/4-mini (`phi3`) | fails: `missing tensor attn_q.weight` (from code) | fused `attn_qkv` (gguf-py tensor_mapping.py:289) and `ffn_up` of width 2·n_ff (llama.cpp phi3.cpp:46-52) |
+| Phi-3/3.5/4-mini (`phi3`) | **verified** 2026-11-20, PPL −0.47 % (Phi-3.5-mini Q4_K_M), −0.15 % (Phi-4-mini Q4_K_M), ctx 1024 | fused `attn_qkv` / gate+up split at load, partial rotary, LongRoPE, `rope.scaling.attn_factor`, `gpt-4o` pre-tokenizer (wip/w1-models); CPU only; PhiMoE refused |
 | Qwen2 / 2.5 (`qwen2`) | **verified**, PPL −0.49 % (0.5B Q8_0) | biases loaded since 2026-10-19 |
 | Qwen3 dense (`qwen3`) | **verified**, PPL −0.70 % (0.6B Q8_0) | wide-head path |
 | Qwen3-MoE (`qwen3moe`) | loads a synthetic fixture; real model untested | decision-log 2026-07-24 |
@@ -184,7 +184,7 @@ Any device backend has to handle all four, or they have to be unified first.
 | Linear scaling (`factor` without yarn) | yes (freq_scale = 1/factor, ext_factor 0) | `gguf_loader.c:300-301` |
 | Partial rotary (`rope.dimension_count < head_dim`) | Qwen3.5 and MLA only; the generic path rotates the whole head | `qwen35_attention.c:50-60` |
 | Per-dimension frequency factors (`rope_freqs.weight`, Llama 3.x) | no | llama.cpp ggml-cpu/ops.cpp:6189-6196 |
-| LongRoPE (Phi-3 `rope_factors_long/short`, chosen by context length) | no | llama.cpp phi3.cpp:54-55; llama-model.cpp:2899-2908 |
+| LongRoPE (Phi-3 `rope_factors_long/short`, chosen by context length) | yes: long set when the allocated context exceeds `rope.scaling.original_context_length` | llama.cpp phi3.cpp:54-55; llama-model.cpp:2899-2908; `qwen3moe_run_state.c` |
 | M-RoPE / IMROPE (Qwen2-VL, Qwen3-VL, Qwen3.5) | text-only equivalent for Qwen3.5 (sections ignored); no multimodal positions | `qwen35_attention.c:50-56`; llama.cpp include/llama.h:84-91 |
 | NoPE layers (SmolLM3, Llama 4, Cohere2) | no | llama.cpp smollm3.cpp:5-7, llama4.cpp:26-27, cohere2.cpp:4-6 |
 | Separate SWA rope base (`rope.freq_base_swa`) | yes (Gemma 3) | llama.cpp gemma3.cpp:9; `TransformerWeights.rope_freq_swa` |

@@ -30,6 +30,9 @@
 #define WEIGHT_TYPE_Q5_0 8
 #define WEIGHT_TYPE_Q5_1 9
 #define WEIGHT_TYPE_Q8_0 10
+/* 2026-11-20: Q5_K kept zero-copy (Phi-3.5 Q4_K_M's attn_qkv), run by
+ * parallel_matmul_q5k; it was dequantized to F32 (4.6x the bytes). */
+#define WEIGHT_TYPE_Q5K  11
 
 /* Block size for the classifier INT8/INT4 quantization scale granularity
  * (weights_build_classifier_quant in weights.c, consumed by

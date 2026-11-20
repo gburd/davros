@@ -182,8 +182,32 @@ static void q3_layer_args(Q3RowsHeadArgs *ra, const Config *cfg, int layer, int 
     ra->window = config_layer_is_swa(cfg, layer) ? cfg->swa_window : 0;
 }
 
+/* Packed copies of the rotated dims of every head, for partial rotary. */
+static TN_THREAD_LOCAL TnThreadBuf s_q3_rot_buf;
+
+/* Partial rotary (Phi-3, Config.rope_dim < head_dim): the first rot dims of
+ * each Q and K head rotate, NEOX pairs (i, i + rot/2), the rest pass
+ * through. The heads' rotated parts are packed so apply_rope_ex computes
+ * the angles once for all of them. */
+static void q3_rope_partial(float *q, float *k, const float *freq, const Config *cfg,
+                            int head_dim, int rot, int pos, const float corr[2]) {
+    const int nq = cfg->n_heads, nk = cfg->n_kv_heads;
+    float *pq = (float *)tn_thread_buf(&s_q3_rot_buf, (size_t)(nq + nk) * (size_t)rot * sizeof(float));
+    /* shortcut: with no scratch the row keeps unrotated Q/K (wrong output, no
+     * crash); the 1-2 KB per thread has not failed to allocate in practice. */
+    if (!pq) return;
+    float *pk = pq + (size_t)nq * rot;
+    for (int h = 0; h < nq; h++) memcpy(pq + (size_t)h * rot, q + (size_t)h * head_dim, (size_t)rot * sizeof(float));
+    for (int h = 0; h < nk; h++) memcpy(pk + (size_t)h * rot, k + (size_t)h * head_dim, (size_t)rot * sizeof(float));
+    apply_rope_ex(pq, pk, freq, rot, pos, nq, nk, cfg->rope_freq_scale, cfg->rope_yarn_ext_factor,
+                  cfg->rope_yarn_attn_factor, corr, cfg->rope_layout);
+    for (int h = 0; h < nq; h++) memcpy(q + (size_t)h * head_dim, pq + (size_t)h * rot, (size_t)rot * sizeof(float));
+    for (int h = 0; h < nk; h++) memcpy(k + (size_t)h * head_dim, pk + (size_t)h * rot, (size_t)rot * sizeof(float));
+}
+
 /* RoPE of one row's Q and K: full rotary with YaRN, from the layer's table
- * (a sliding-window layer of Gemma 3 has its own base and no scaling). */
+ * (a sliding-window layer of Gemma 3 has its own base and no scaling;
+ * Phi-3 rotates only the first Config.rope_dim dims). */
 static void q3_rope(float *q, float *k, const float *freq, const Config *cfg,
                     const TransformerWeights *w, int layer, int head_dim, int pos) {
     float corr[2] = {0.0f, 0.0f};
@@ -195,15 +219,20 @@ static void q3_rope(float *q, float *k, const float *freq, const Config *cfg,
                       1.0f, 0.0f, 1.0f, corr, cfg->rope_layout);
         return;
     }
+    const int rd = cfg->rope_dim > 0 && cfg->rope_dim < head_dim ? cfg->rope_dim : head_dim;
     if (ext_factor != 0.0f) {
         static const float M_PI_F = 3.14159265358979323846f;
         float log_base = logf(cfg->rope_theta);
-        float start = floorf((float)head_dim * logf((float)cfg->rope_orig_ctx_len
+        float start = floorf((float)rd * logf((float)cfg->rope_orig_ctx_len
                              / (cfg->rope_yarn_beta_fast * 2.0f * M_PI_F)) / (2.0f * log_base));
-        float end   = ceilf ((float)head_dim * logf((float)cfg->rope_orig_ctx_len
+        float end   = ceilf ((float)rd * logf((float)cfg->rope_orig_ctx_len
                              / (cfg->rope_yarn_beta_slow * 2.0f * M_PI_F)) / (2.0f * log_base));
-        corr[0] = start < 0.0f ? 0.0f : (start > (float)(head_dim-1) ? (float)(head_dim-1) : start);
-        corr[1] = end   < 0.0f ? 0.0f : (end   > (float)(head_dim-1) ? (float)(head_dim-1) : end  );
+        corr[0] = start < 0.0f ? 0.0f : (start > (float)(rd-1) ? (float)(rd-1) : start);
+        corr[1] = end   < 0.0f ? 0.0f : (end   > (float)(rd-1) ? (float)(rd-1) : end  );
+    }
+    if (cfg->rope_dim > 0 && cfg->rope_dim < head_dim) {
+        q3_rope_partial(q, k, freq, cfg, head_dim, cfg->rope_dim, pos, corr);
+        return;
     }
     apply_rope_ex(q, k, freq, head_dim, pos, cfg->n_heads, cfg->n_kv_heads,
                   freq_scale, ext_factor, attn_factor, corr, cfg->rope_layout);

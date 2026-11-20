@@ -15,6 +15,7 @@
 #include "math/matmul_q4k.h"
 #include "math/matmul_q4k_x8.h"
 #include "math/matmul_q6k.h"
+#include "math/matmul_q5k.h"
 #include "math/q8_0_act.h"
 #include "math/matmul_q8_0.h"
 #include "core/gguf_reader.h"
@@ -56,6 +57,9 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
         break;
     case WEIGHT_TYPE_Q6K:
         parallel_matmul_q6k(out, x, (const uint8_t *)w, n, d, tp);
+        break;
+    case WEIGHT_TYPE_Q5K:
+        parallel_matmul_q5k(out, x, (const uint8_t *)w, n, d, tp);
         break;
     case WEIGHT_TYPE_Q5_0:
         parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q5_0, n, d, tp);

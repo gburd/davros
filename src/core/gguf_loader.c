@@ -270,7 +270,7 @@ static float *norm_to_f32(const GGUFHeader *hdr, const char *name,
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "nemotron_h_moe",
-    "gemma2", "gemma3", "bitnet*", NULL
+    "gemma2", "gemma3", "phi3", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -278,7 +278,6 @@ static const char *const k_supported_archs[] = {
 static const struct { const char *prefix; const char *why; } k_refused_archs[] = {
     { "gemma", "only the Gemma 2 and Gemma 3 text architectures (gemma2, gemma3) are "
                "implemented" },
-    { "phi3",  "fused attn_qkv and gate+up tensors are not split by the loader" },
     { "phi",   "partial rotary embedding and fused QKV are not implemented" },
     { NULL, NULL }
 };
@@ -289,11 +288,19 @@ static int arch_is_gemma(const char *arch) {
     return strcmp(arch, "gemma2") == 0 || strcmp(arch, "gemma3") == 0;
 }
 
+/* Architectures that always run the independent-head-width attention
+ * (qwen3moe_attention.c), whatever their head width: Gemma (key_length is
+ * rarely dim/n_heads; soft-caps, windows) and Phi-3 (partial rotary,
+ * LongRoPE). */
+static int arch_wide_attention(const char *arch) {
+    return arch_is_gemma(arch) || strcmp(arch, "phi3") == 0;
+}
+
 /* Architectures loaded by the generic dense path of weights_from_gguf(). */
 static int arch_uses_generic_loader(const char *arch) {
     return strcmp(arch, "llama") == 0 || strcmp(arch, "qwen2") == 0 ||
            strcmp(arch, "qwen3") == 0 || strncmp(arch, "bitnet", 6) == 0 ||
-           arch_is_gemma(arch);
+           arch_wide_attention(arch);
 }
 
 static int arch_supported(const char *arch) {
@@ -422,6 +429,48 @@ static TernaryError gemma_config(Config *cfg, const GGUFHeader *hdr) {
     if (cfg->final_softcap < 0.0f || cfg->attn_softcap < 0.0f || cfg->swa_window < 0) {
         fprintf(stderr, "[gguf_loader] %s: negative soft-cap or sliding window\n", hdr->arch);
         return TN_ERR_INVALID_CONFIG;
+    }
+    return TN_OK;
+}
+
+/* One F32 LongRoPE factor table of n values (rope_factors_long/short), or
+ * NULL with *bad set when the tensor is there but not that. */
+static const float *rope_factor_table(const GGUFHeader *hdr, const char *name, uint64_t n, int *bad) {
+    const GGUFTensor *t = gguf_find_tensor(hdr, name);
+    if (!t) return NULL;
+    if (t->type != GGUF_TYPE_F32 || tensor_elems(t) != n || !t->data) {
+        fprintf(stderr, "[gguf_loader] %s must be %llu F32 values\n", name, (unsigned long long)n);
+        *bad = 1;
+        return NULL;
+    }
+    return (const float *)t->data;
+}
+
+/* Phi-3/3.5/4 settings (2026-11-20), as llama.cpp's phi3.cpp: partial
+ * rotary (rope.dimension_count below the head width: Phi-4-mini rotates 96
+ * of 128), LongRoPE (rope_factors_short, rope_factors_long once the context
+ * exceeds rope.scaling.original_context_length), and the RoPE amplitude
+ * rope.scaling.attn_factor (applied by config_from_gguf for every arch). The
+ * sliding_window key is ignored, as llama.cpp does for Phi-3. */
+static TernaryError phi3_config(Config *cfg, const GGUFHeader *hdr) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.attention.key_length", hdr->arch);
+    const int hd = (int)gguf_meta_u32(hdr, k, (uint32_t)(cfg->dim / cfg->n_heads));
+    snprintf(k, sizeof(k), "%s.rope.dimension_count", hdr->arch);
+    const int rd = (int)gguf_meta_u32(hdr, k, (uint32_t)hd);
+    cfg->rope_dim = rd > 0 && rd < hd ? rd : 0;
+    int bad = 0;
+    const float *sf = rope_factor_table(hdr, "rope_factors_short.weight", (uint64_t)rd / 2, &bad);
+    const float *lf = rope_factor_table(hdr, "rope_factors_long.weight", (uint64_t)rd / 2, &bad);
+    if (bad) return TN_ERR_INVALID_WEIGHTS;
+    if (sf && cfg->rope_freq_factors) {
+        fprintf(stderr, "[gguf_loader] phi3: both rope_freqs and rope_factors_short\n");
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (sf) {
+        cfg->rope_freq_factors = sf;
+        cfg->rope_n_freq_factors = rd / 2;
+        cfg->rope_factors_long = lf;
     }
     return TN_OK;
 }
@@ -561,6 +610,10 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         TernaryError ge = gemma_config(cfg, hdr);
         if (ge != TN_OK) return ge;
     }
+    if (strcmp(hdr->arch, "phi3") == 0) {
+        TernaryError pe = phi3_config(cfg, hdr);
+        if (pe != TN_OK) return pe;
+    }
     cfg->bos_token_id  = (int)gguf_meta_u32(hdr, "tokenizer.ggml.bos_token_id", (uint32_t)-1);
     cfg->eos_token_id  = (int)gguf_meta_u32(hdr, "tokenizer.ggml.eos_token_id", (uint32_t)-1);
 
@@ -608,6 +661,19 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         cfg->rope_yarn_attn_factor = 1.0f / (1.0f + 0.1f * logf(rope_scale_factor));
     } else {
         cfg->rope_yarn_attn_factor = 1.0f;
+    }
+    /* rope.scaling.attn_factor (Phi-3 LongRoPE: 1.19) scales every rotated
+     * Q and K value, on top of the YaRN term (llama.cpp llama-context.cpp:
+     * yarn_attn_factor *= rope_attn_factor). */
+    {
+        char ak[128];
+        snprintf(ak, sizeof(ak), "%s.rope.scaling.attn_factor", hdr->arch);
+        float af = gguf_meta_f32(hdr, ak, 1.0f);
+        if (!(af > 0.0f && af < 16.0f)) {
+            fprintf(stderr, "[gguf_loader] %s out of range: %g\n", ak, (double)af);
+            return TN_ERR_INVALID_CONFIG;
+        }
+        cfg->rope_yarn_attn_factor *= af;
     }
 
     return TN_OK;
@@ -891,14 +957,14 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
                     hdr->arch, vl, head);
             return TN_ERR_UNSUPPORTED;
         }
-        if (rd && rd != head) {
+        if (rd && rd != head && !(strcmp(hdr->arch, "phi3") == 0 && rd < head && rd % 2 == 0)) {
             fprintf(stderr, "[gguf_loader] %s: rope.dimension_count %u differs from the head "
                             "width %u; partial rotary embedding is not supported for this "
                             "architecture\n", hdr->arch, rd, head);
             return TN_ERR_UNSUPPORTED;
         }
-        if (!kl && heads && arch_is_gemma(hdr->arch)) kl = emb / heads;
-        if (kl > 0 && heads > 0 && (kl != emb / heads || arch_is_gemma(hdr->arch))) {
+        if (!kl && heads && arch_wide_attention(hdr->arch)) kl = emb / heads;
+        if (kl > 0 && heads > 0 && (kl != emb / heads || arch_wide_attention(hdr->arch))) {
             TernaryError se = wide_head_shape_check(hdr, heads, kl);
             if (se != TN_OK) return se;
             mc->attn_head_dim = (int)kl;
@@ -1205,6 +1271,7 @@ static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *stor
     else if (t->type == GGUF_TYPE_F32) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_F32; }
     else if (t->type == GGUF_TYPE_Q4_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q4K; }
     else if (t->type == GGUF_TYPE_Q6_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q6K; }
+    else if (t->type == GGUF_TYPE_Q5_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q5K; }
     else if (t->type == GGUF_TYPE_Q5_0 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q5_0; }
     else if (t->type == GGUF_TYPE_Q5_1 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q5_1; }
     else if (t->type == GGUF_TYPE_Q8_0 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q8_0; }
@@ -2072,6 +2139,32 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
 }
 
 /* ── weights_from_gguf() ── */
+/* "blk.<l>.<suffix>" into buf (128 bytes), returned. */
+static const char *name_with(char *buf, int l, const char *suffix) {
+    snprintf(buf, 128, "blk.%d.%s", l, suffix);
+    return buf;
+}
+
+/* *v = rows [row0, row0 + n_rows) of the 2-D tensor t, sharing its data:
+ * the fused attn_qkv and gate+up tensors of Phi-3 hold several
+ * projections one after the other, and a row of every supported type is a
+ * whole number of blocks. Returns 0 (with a message) for a type whose row
+ * size is unknown here or a range past the tensor. */
+static int fused_rows(GGUFTensor *v, const GGUFTensor *t, int row0, int n_rows) {
+    const size_t rb = quant_bytes_for_elems(t->type, (size_t)t->dims[0]);
+    if (rb == 0 || t->n_dims != 2 || row0 < 0 || (uint64_t)row0 + (uint64_t)n_rows > t->dims[1] ||
+        (size_t)(row0 + n_rows) * rb > t->size_bytes) {
+        fprintf(stderr, "[gguf_loader] cannot split fused tensor '%s' (type %s)\n", t->name,
+                gguf_type_name(t->type));
+        return 0;
+    }
+    *v = *t;
+    v->data = (const char *)t->data + (size_t)row0 * rb;
+    v->dims[1] = (uint64_t)n_rows;
+    v->size_bytes = (size_t)n_rows * rb;
+    return 1;
+}
+
 static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *cfg,
                                            const GGUFHeader *hdr, GGUFWeightStore **store_out) {
     GGUFWeightStore *store = store_alloc();
@@ -2324,13 +2417,19 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
  * kernel; see docs/ai/mistakes.md 2026-07-31 "attempt 6". */
 #define LOAD_PROJ(field, tname, d_rows, n_inner, type_out, scale_out) do { \
     snprintf(name_buf, sizeof(name_buf), "blk.%d." tname, l);              \
-    const GGUFTensor *_t = gguf_find_tensor(hdr, name_buf);                \
-    if (!_t) {                                                              \
+    const GGUFTensor *_lt = gguf_find_tensor(hdr, name_buf);               \
+    if (!_lt) {                                                             \
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
-    if (!tensor_shape_ok(_t, (uint64_t)(n_inner), (uint64_t)(d_rows)))     \
+    if (!tensor_shape_ok(_lt, (uint64_t)(n_inner), (uint64_t)(d_rows)))    \
         return TN_ERR_INVALID_WEIGHTS;                                      \
+    LOAD_PROJ_T(field, _lt, d_rows, n_inner, type_out, scale_out);          \
+} while (0)
+/* The projection in tensor _t (shape already checked, or a row view of a
+ * fused tensor: fused_rows()). */
+#define LOAD_PROJ_T(field, tensor, d_rows, n_inner, type_out, scale_out) do { \
+    const GGUFTensor *_t = (tensor);                                        \
     size_t _n_elems = (size_t)(d_rows) * (size_t)(n_inner);                \
     if (_t->type == GGUF_TYPE_I2_S) {                                       \
         /* BitNet I2_S: lossless repack into the engine's packed ternary   \
@@ -2389,6 +2488,9 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         /* Zero-copy Q6_K, fused kernel (matmul_q6k.c) — 2026-10-18 */      \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_Q6K;                                    \
+    } else if (_t->type == GGUF_TYPE_Q5_K && (size_t)(n_inner) % 256 == 0) { \
+        (field)[l] = (tn_i8 *)_t->data;                                    \
+        (type_out)[l] = WEIGHT_TYPE_Q5K;                                    \
     } else if ((_t->type == GGUF_TYPE_Q8_0 || _t->type == GGUF_TYPE_Q5_0 || \
                 _t->type == GGUF_TYPE_Q5_1) && (size_t)(n_inner) % 32 == 0) { \
         /* Zero-copy, Q8_0-activation integer kernels (math/q8_0_act.c) —  \
@@ -2405,10 +2507,24 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     }                                                                       \
 } while(0)
 
-        /* Attention projections */
-        LOAD_PROJ(w->wq, "attn_q.weight",      q_rows, dim,    w->wq_type, w->sq);
-        LOAD_PROJ(w->wk, "attn_k.weight",      kv_dim, dim,    w->wk_type, w->sk);
-        LOAD_PROJ(w->wv, "attn_v.weight",      kv_dim, dim,    w->wv_type, w->sv);
+        /* Attention projections: Q, K and V, or one fused attn_qkv (Phi-3)
+         * whose rows are Q, then K, then V. */
+        snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_qkv.weight", l);
+        const GGUFTensor *fqkv = gguf_find_tensor(hdr, name_buf);
+        if (fqkv) {
+            GGUFTensor vq, vk, vv;
+            if (!tensor_shape_ok(fqkv, (uint64_t)dim, (uint64_t)q_rows + 2u * (uint64_t)kv_dim) ||
+                !fused_rows(&vq, fqkv, 0, q_rows) || !fused_rows(&vk, fqkv, q_rows, kv_dim) ||
+                !fused_rows(&vv, fqkv, q_rows + kv_dim, kv_dim))
+                return TN_ERR_INVALID_WEIGHTS;
+            LOAD_PROJ_T(w->wq, &vq, q_rows, dim, w->wq_type, w->sq);
+            LOAD_PROJ_T(w->wk, &vk, kv_dim, dim, w->wk_type, w->sk);
+            LOAD_PROJ_T(w->wv, &vv, kv_dim, dim, w->wv_type, w->sv);
+        } else {
+            LOAD_PROJ(w->wq, "attn_q.weight",      q_rows, dim,    w->wq_type, w->sq);
+            LOAD_PROJ(w->wk, "attn_k.weight",      kv_dim, dim,    w->wk_type, w->sk);
+            LOAD_PROJ(w->wv, "attn_v.weight",      kv_dim, dim,    w->wv_type, w->sv);
+        }
         LOAD_PROJ(w->wo, "attn_output.weight", dim,    q_rows, w->wo_type, w->so);
 
         /* FFN projections, or the router and routed experts */
@@ -2416,6 +2532,20 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             TernaryError re = load_routed_experts(w, hdr, l, dim, gmc.num_experts,
                                                   gmc.expert_hidden_dim);
             if (re != TN_OK) return re;
+        } else if (!gguf_find_tensor(hdr, name_with(name_buf, l, "ffn_gate.weight"))) {
+            /* Phi-3: no ffn_gate; ffn_up holds the gate rows, then the up rows. */
+            GGUFTensor vg, vu;
+            const GGUFTensor *fup = gguf_find_tensor(hdr, name_with(name_buf, l, "ffn_up.weight"));
+            if (!fup) {
+                fprintf(stderr, "[gguf_loader] missing tensor 'blk.%d.ffn_gate.weight'\n", l);
+                return TN_ERR_INVALID_WEIGHTS;
+            }
+            if (!tensor_shape_ok(fup, (uint64_t)dim, 2u * (uint64_t)hidden_dim) ||
+                !fused_rows(&vg, fup, 0, hidden_dim) || !fused_rows(&vu, fup, hidden_dim, hidden_dim))
+                return TN_ERR_INVALID_WEIGHTS;
+            LOAD_PROJ_T(w->w1, &vg, hidden_dim, dim, w->w1_type, w->s1);
+            LOAD_PROJ_T(w->w3, &vu, hidden_dim, dim, w->w3_type, w->s3);
+            LOAD_PROJ(w->w2, "ffn_down.weight", dim, hidden_dim, w->w2_type, w->s2);
         } else {
             LOAD_PROJ(w->w1, "ffn_gate.weight", hidden_dim, dim,        w->w1_type, w->s1);
             LOAD_PROJ(w->w2, "ffn_down.weight", dim,        hidden_dim, w->w2_type, w->s2);
@@ -2456,6 +2586,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         }
 
 #undef LOAD_PROJ
+#undef LOAD_PROJ_T
     }
 
     /* 3. Final RMS norm */
@@ -2600,7 +2731,11 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
     g_used = used;
     g_used_hdr = hdr;
     /* Read by config_from_gguf (into Config), before tracking started. */
-    if (cfg->rope_freq_factors) (void)gguf_find_tensor(hdr, "rope_freqs.weight");
+    if (cfg->rope_freq_factors) {
+        (void)gguf_find_tensor(hdr, "rope_freqs.weight");
+        (void)gguf_find_tensor(hdr, "rope_factors_short.weight");
+        (void)gguf_find_tensor(hdr, "rope_factors_long.weight");
+    }
     TernaryError e = weights_from_gguf_impl(w, cfg, hdr, store_out);
     g_used = NULL;
     g_used_hdr = NULL;

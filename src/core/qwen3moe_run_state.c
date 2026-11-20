@@ -74,11 +74,18 @@ TernaryError qwen3moe_run_state_alloc_ex(RunState *s, const Config *cfg, const M
         return TN_ERR_OOM;
     }
 
-    int freq_len = head_dim / 2;
+    /* Partial rotary (Config.rope_dim, Phi-3): the table covers the rotated
+     * dims only, with their own exponent base. LongRoPE factors: the long
+     * set once this state's context passes the original one (llama.cpp
+     * get_rope_factors), the short set (rope_freq_factors) otherwise. */
+    int rot = cfg->rope_dim > 0 ? cfg->rope_dim : head_dim;
+    int freq_len = rot / 2;
     s->qwen3moe_rope_freq = (float *)tn_aligned_calloc((size_t)freq_len, sizeof(float), 64);
     if (!s->qwen3moe_rope_freq) { qwen3moe_run_state_free(s, cfg); return TN_ERR_OOM; }
     float theta = cfg->rope_theta > 0.0f ? cfg->rope_theta : 10000.0f;
-    rope_precompute_freqs(s->qwen3moe_rope_freq, head_dim, theta);
+    const float *ff = cfg->rope_factors_long && max_seq_len > cfg->rope_orig_ctx_len
+                    ? cfg->rope_factors_long : cfg->rope_freq_factors;
+    rope_precompute_freqs_ff(s->qwen3moe_rope_freq, rot, theta, ff, cfg->rope_n_freq_factors);
 
     return TN_OK;
 }

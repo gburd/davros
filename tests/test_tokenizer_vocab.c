@@ -45,6 +45,10 @@ static const VocabCase CASES[] = {
      * GGUF (its header without tensors, built by vocab_only.py), ids from
      * llama-tokenize 7d7f028: llama-bpe's strings plus 12 case-heavy ones). */
     { "nemotron-h",     57, 57, 1 },
+    /* gpt-4o pre-tokenizer: Phi-4-mini's vocab without tensors, ids from
+     * llama-tokenize 7d7f028 (the nemotron-h strings plus contraction and
+     * number cases; /scratch/davros/w1-models/mk_gpt4o.py). */
+    { "gpt-4o",         61, 61, 1 },
     { "phi-3",          46, 46, 0 },
     { "qwen2",          46, 46, 0 },
     { "qwen35",         50, 50, 0 },

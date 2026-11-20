@@ -303,7 +303,7 @@ static void test_supported_archs_load(void) {
 }
 
 static void test_unknown_arch_refused(void) {
-    const char *archs[] = { "foo", "gemma", "gemma3n", "phi3", "phi2", "starcoder2" };
+    const char *archs[] = { "foo", "gemma", "gemma3n", "phi2", "starcoder2" };
     for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); i++) {
         GGUFHeader *h = build_llama(archs[i], 0);
         Config cfg;
@@ -1418,6 +1418,158 @@ static void test_gemma_matches_reference(void) {
     }
 }
 
+
+/* ── Phi-3 ─────────────────────────────────────────────────────────────── */
+
+#define PHD 8     /* head width: dim 8, one head */
+#define PROT 4    /* rotated dims per head (partial rotary) */
+#define PORIG 3   /* rope.scaling.original_context_length */
+
+/* 1-layer phi3 fixture: dim D (8), one head of 8 and one KV head, wider
+ * than its rotated part (PROT 4); fused attn_qkv
+ * (Q, K, V rows) and ffn_up (gate rows, then up rows), short and long
+ * LongRoPE factors, rope.scaling.attn_factor 1.25. */
+static GGUFHeader *build_phi3(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "phi3");
+    meta_arch_u32(h, "embedding_length", D);
+    meta_arch_u32(h, "block_count", 1);
+    meta_arch_u32(h, "attention.head_count", 1);
+    meta_arch_u32(h, "attention.head_count_kv", 1);
+    meta_arch_u32(h, "feed_forward_length", FF);
+    meta_arch_u32(h, "rope.dimension_count", PROT);
+    meta_arch_u32(h, "rope.scaling.original_context_length", PORIG);
+    meta_f32(h, "rope.scaling.attn_factor", 1.25f);
+    tensor_f32(h, "token_embd.weight", D, V);
+    tensor_f32(h, "output_norm.weight", D, 0);
+    tensor_f32(h, "blk.0.attn_norm.weight", D, 0);
+    tensor_f32(h, "blk.0.ffn_norm.weight", D, 0);
+    tensor_f32(h, "blk.0.attn_qkv.weight", D, 3 * PHD);
+    tensor_f32(h, "blk.0.attn_output.weight", PHD, D);
+    tensor_f32(h, "blk.0.ffn_up.weight", D, 2 * FF);
+    tensor_f32(h, "blk.0.ffn_down.weight", FF, D);
+    tensor_f32(h, "rope_factors_short.weight", PROT / 2, 0);
+    tensor_f32(h, "rope_factors_long.weight", PROT / 2, 0);
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        GGUFTensor *ts = &h->tensors[i];
+        float *d = (float *)ts->data;
+        size_t n = ts->size_bytes / sizeof(float);
+        int factors = strstr(ts->name, "rope_factors") != NULL;
+        float bias = strstr(ts->name, "norm") ? 1.0f : 0.0f;
+        for (size_t k = 0; k < n; k++)
+            d[k] = factors ? (strstr(ts->name, "long") ? 4.0f + (float)k : 0.5f + (float)k)
+                           : bias + 0.3f * sinf(0.7f * (float)k + 1.3f * (float)i);
+    }
+    return h;
+}
+
+/* Scalar Phi-3 forward from llama.cpp's phi3.cpp: rows 0..7 / 8..15 /
+ * 16..23 of attn_qkv are Q, K, V; NEOX rotation of the first PROT dims with
+ * base 10000 divided by the factor set (long when the context exceeds
+ * PORIG), amplitude 1.25; SwiGLU of ffn_up's first FF rows (gate) and last
+ * FF rows (up). Logits of the last of n_pos tokens 1, 2, ... */
+static void ref_phi3(GGUFHeader *h, int n_pos, int long_ctx, float *logits) {
+    enum { MAXP = 8 };
+    float kc[MAXP][PHD], vc[MAXP][PHD], x[D], xb[D], q[PHD], o[PHD], fa[FF], fb[FF], tmp[D];
+    const float *qkv = tdata(h, "blk.0.attn_qkv.weight"), *up = tdata(h, "blk.0.ffn_up.weight");
+    const float *ff = tdata(h, long_ctx ? "rope_factors_long.weight" : "rope_factors_short.weight");
+    for (int pos = 0; pos < n_pos; pos++) {
+        for (int i = 0; i < D; i++) x[i] = bf16_trunc(tdata(h, "token_embd.weight")[(pos + 1) * D + i]);
+        ref_rmsnorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), D);
+        ref_matvec(q, xb, qkv, D, PHD);
+        ref_matvec(kc[pos], xb, qkv + PHD * D, D, PHD);
+        ref_matvec(vc[pos], xb, qkv + 2 * PHD * D, D, PHD);
+        for (int v = 0; v < 2; v++) {
+            float *r = v ? kc[pos] : q;
+            for (int i = 0; i < PROT / 2; i++) {
+                float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)PROT) / ff[i];
+                float c = cosf(th) * 1.25f, sn = sinf(th) * 1.25f, a = r[i], b = r[i + PROT / 2];
+                r[i] = a * c - b * sn;
+                r[i + PROT / 2] = a * sn + b * c;
+            }
+        }
+        float att[MAXP], mx = -1e30f, sum = 0.0f;
+        for (int tt = 0; tt <= pos; tt++) {
+            float sc = 0.0f;
+            for (int i = 0; i < PHD; i++) sc += q[i] * kc[tt][i];
+            att[tt] = sc / sqrtf((float)PHD);
+            if (att[tt] > mx) mx = att[tt];
+        }
+        for (int tt = 0; tt <= pos; tt++) { att[tt] = expf(att[tt] - mx); sum += att[tt]; }
+        for (int i = 0; i < PHD; i++) {
+            float acc = 0.0f;
+            for (int tt = 0; tt <= pos; tt++) acc += att[tt] / sum * vc[tt][i];
+            o[i] = acc;
+        }
+        ref_matvec(tmp, o, tdata(h, "blk.0.attn_output.weight"), PHD, D);
+        for (int i = 0; i < D; i++) x[i] += tmp[i];
+        ref_rmsnorm(xb, x, tdata(h, "blk.0.ffn_norm.weight"), D);
+        ref_matvec(fa, xb, up, D, FF);
+        ref_matvec(fb, xb, up + FF * D, D, FF);
+        for (int i = 0; i < FF; i++) fa[i] = fa[i] / (1.0f + expf(-fa[i])) * fb[i];
+        ref_matvec(tmp, fa, tdata(h, "blk.0.ffn_down.weight"), FF, D);
+        for (int i = 0; i < D; i++) x[i] += tmp[i];
+    }
+    ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), D);
+    for (int v = 0; v < V; v++) {
+        float acc = 0.0f;
+        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+        logits[v] = acc;
+    }
+}
+
+/* Phi-3 matches the reference with a context of 3 (short factors) and of 8
+ * (long factors: past the original 3), one token at a time and batched. */
+static void test_phi3_matches_reference(void) {
+    for (int lc = 0; lc < 2; lc++) {
+        const int NP = 3, ctx = lc ? 8 : 3;
+        GGUFHeader *h = build_phi3();
+        Loaded L;
+        TernaryError le = load(h, &L);
+        TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0,
+                    "phi3 fixture loads (fused QKV and gate+up), every tensor used");
+        if (le != TN_OK) { unload(&L, h); continue; }
+        TEST_ASSERT(L.cfg.rope_dim == PROT && L.cfg.rope_factors_long && L.mc.has_qk_norm,
+                    "partial rotary, LongRoPE factors, wide-head attention");
+        float ref[V], maxr = 0.0f, d1 = 0.0f, d2 = 0.0f;
+        ref_phi3(h, NP, lc, ref);
+        for (int v = 0; v < V; v++) if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
+        L.cfg.seq_len = ctx;
+        RunState s;
+        int ran = 0;
+        if (run_state_alloc_model(&s, &L.cfg, &L.mc, ctx) == TN_OK) {
+            float *lg = NULL;
+            for (int pos = 0; pos < NP; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            for (int v = 0; lg && v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
+            ran = lg != NULL;
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "phi3 ctx %d (%s factors) matches the reference (%.3g of %.3g)",
+                 ctx, lc ? "long" : "short", (double)d1, (double)maxr);
+        TEST_ASSERT(ran && maxr > 0.0f && d1 <= 1e-4f * maxr + 1e-6f, msg);
+        SpecBatchScratch sb;
+        memset(&sb, 0, sizeof(sb));
+        ran = 0;
+        if (run_state_alloc_model(&s, &L.cfg, &L.mc, ctx) == TN_OK &&
+            spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
+            int toks[3] = { 1, 2, 3 }, pos[3] = { 0, 1, 2 };
+            RunState *st[3] = { &s, &s, &s };
+            unsigned char want[3] = { 0, 0, 1 };
+            float lg[V];
+            ran = transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc,
+                                               NULL, lg) == TN_OK;
+            for (int v = 0; ran && v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        spec_batch_scratch_free(&sb);
+        TEST_ASSERT(ran && d2 <= 1e-4f * maxr + 1e-6f, "phi3 batched prefill matches the reference");
+        unload(&L, h);
+    }
+}
+
 int main(void) {
     tn_simd_init();
     RUN_TEST(test_llama_fixture_loads);
@@ -1451,5 +1603,6 @@ int main(void) {
     RUN_TEST(test_q8_0_projections_zero_copy);
     RUN_TEST(test_nemotron_h_layer_kinds);
     RUN_TEST(test_gemma_matches_reference);
+    RUN_TEST(test_phi3_matches_reference);
     TEST_SUMMARY();
 }

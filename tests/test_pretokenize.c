@@ -120,9 +120,19 @@ static void test_tekken(void) {
     TEST_ASSERT(pretok_type_from_name("pixtral") == PRETOK_TEKKEN, "pixtral -> tekken");
 }
 
+/* GPT4O (llama.cpp LLAMA_VOCAB_PRE_TYPE_GPT4O, "gpt-4o"): TEKKEN's words
+ * plus an English contraction suffix, digits in runs of up to three. */
+static void test_gpt4o(void) {
+    EXPECT(PRETOK_GPT4O, "DON'T we're", "DON'T| we're");
+    EXPECT(PRETOK_GPT4O, "x 12345", "x| |123|45");
+    EXPECT(PRETOK_GPT4O, "HelloWorld", "Hello|World");
+    TEST_ASSERT(pretok_type_from_name("llama4") == PRETOK_GPT4O, "llama4 -> gpt-4o");
+}
+
 int main(void) {
     printf("=== BPE Pre-tokenization Tests ===\n");
     RUN_TEST(test_tekken);
+    RUN_TEST(test_gpt4o);
     RUN_TEST(test_gpt2);
     RUN_TEST(test_llama3);
     RUN_TEST(test_qwen2_smollm_default);

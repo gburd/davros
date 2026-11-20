@@ -202,7 +202,21 @@ static size_t tk_word(const Split *s, size_t pos, int second) {
     return 0;
 }
 
-static void split_tekken(Split *s) {
+/* (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])? at pos: its length. */
+static size_t g4_contraction(const Split *s, size_t pos) {
+    if (get_cp(s, pos) != '\'') return 0;
+    uint32_t a = get_cp(s, pos + 1), b = get_cp(s, pos + 2);
+    a = (a >= 'A' && a <= 'Z') ? a + 32 : a;
+    b = (b >= 'A' && b <= 'Z') ? b + 32 : b;
+    if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
+    if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return 3;
+    return 0;
+}
+
+/* gpt4o = 0: TEKKEN. gpt4o = 1: llama.cpp's GPT4O regex (2026-11-20; Phi-4,
+ * GPT-OSS, Llama 4), the same alternatives except that each word takes an
+ * optional English contraction and numbers go in runs of up to three. */
+static void split_tekken_ex(Split *s, int gpt4o) {
     for (size_t pos = s->ini; pos < s->end;) {
         uint32_t cpt = get_cp(s, pos);
         int fl = get_fl(s, pos);
@@ -216,8 +230,14 @@ static void split_tekken(Split *s) {
                 size_t a = tk_word(s, pos + p, alt);
                 if (a) w = p + a;
             }
+        if (w && gpt4o) w += g4_contraction(s, pos + w);
         if (w) { pos += add_tok(s, pos + w); continue; }
-        if (fl & F_NUMBER) { pos += add_tok(s, pos + 1); continue; }
+        if (fl & F_NUMBER) {
+            size_t nd = 1;
+            while (gpt4o && nd < 3 && (get_fl(s, pos + nd) & F_NUMBER)) nd++;
+            pos += add_tok(s, pos + nd);
+            continue;
+        }
         /* ` ?[^\s\p{L}\p{N}]+[\r\n/]*` */
         int fl2 = (cpt == ' ') ? get_fl(s, pos + 1) : fl;
         if (!(fl2 & (F_SPACE | F_LETTER | F_NUMBER)) && fl2) {
@@ -241,6 +261,9 @@ static void split_tekken(Split *s) {
         add_tok(s, ++pos);
     }
 }
+
+static void split_tekken(Split *s) { split_tekken_ex(s, 0); }
+static void split_gpt4o(Split *s) { split_tekken_ex(s, 1); }
 
 /* llama.cpp unicode_regex_split_custom_newlines: [^\n]+|[\n]+ */
 static void split_newlines(Split *s) {
@@ -388,7 +411,7 @@ static void split_class(Split *s, ClassPat p) {
 /* ── Pipeline ──────────────────────────────────────────────────────────── */
 
 typedef enum { STEP_GPT2, STEP_LLAMA3, STEP_QWEN2, STEP_QWEN35, STEP_NEWLINES, STEP_TEKKEN,
-               STEP_CLASS } StepKind;
+               STEP_GPT4O, STEP_CLASS } StepKind;
 typedef struct { StepKind kind; ClassPat cls; } Step;
 
 /* Runs one step over the current piece list (lengths in code points). */
@@ -407,6 +430,7 @@ static int run_step(const Cpts *c, Step st, size_t **pieces, int *n_pieces) {
         case STEP_QWEN35:   split_llama3(&s, 1, 1); break;
         case STEP_NEWLINES: split_newlines(&s); break;
         case STEP_TEKKEN:   split_tekken(&s); break;
+        case STEP_GPT4O:    split_gpt4o(&s); break;
         case STEP_CLASS:    split_class(&s, st.cls); break;
         }
         if (s.overflow) { free(out); return -1; }
@@ -436,6 +460,7 @@ static const Step P_DS_CODER[] = { CLS(CLS_CR_LF), CLS(CLS_SP_LETTERS), CLS(CLS_
                                    CLS(CLS_DS_CJK), CLS(CLS_NUMBER_ONE) };
 static const Step P_NEWLINES[] = { RUN(STEP_NEWLINES) };
 static const Step P_TEKKEN[]   = { RUN(STEP_TEKKEN) };
+static const Step P_GPT4O[]    = { RUN(STEP_GPT4O) };
 
 #define PIPE(a) a, (int)(sizeof(a) / sizeof(a[0]))
 
@@ -451,6 +476,7 @@ static const struct { PretokType type; const char *name; const Step *steps; int 
     { PRETOK_DEEPSEEK_CODER, "deepseek-coder", PIPE(P_DS_CODER) },
     { PRETOK_NEWLINES,       "newlines",       PIPE(P_NEWLINES) },
     { PRETOK_TEKKEN,         "tekken",         PIPE(P_TEKKEN) },
+    { PRETOK_GPT4O,          "gpt-4o",         PIPE(P_GPT4O) },
 };
 
 int pretokenize(PretokType type, const char *text, size_t len,
@@ -511,6 +537,7 @@ static const struct { const char *name; PretokType type; int flags; } NAMES[] = 
     /* TEKKEN (case-aware letter runs, single digits) */
     { "tekken", PRETOK_TEKKEN, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
     { "pixtral", PRETOK_TEKKEN, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
+    { "gpt-4o", PRETOK_GPT4O, 0 }, { "llama4", PRETOK_GPT4O, 0 },
     /* GPT2, MPT, OLMO, JAIS, TRILLION, GRANITE_DOCLING */
     { "gpt-2", PRETOK_GPT2, 0 }, { "gpt2", PRETOK_GPT2, 0 }, { "phi-2", PRETOK_GPT2, 0 },
     { "jina-es", PRETOK_GPT2, 0 }, { "jina-de", PRETOK_GPT2, 0 }, { "gigachat", PRETOK_GPT2, 0 },

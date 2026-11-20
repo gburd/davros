@@ -46,6 +46,11 @@ typedef struct {
     int   swa_window;        /* sliding-window layers see the last swa_window positions */
     int   swa_pattern;       /* layer l is sliding when l % swa_pattern < swa_pattern - 1 */
     float rope_theta_swa;    /* RoPE base of the sliding layers (no scaling there) */
+    /* Phi-3 (2026-11-20). */
+    int   rope_dim;          /* rotated dims per head (partial rotary); 0 = the whole head */
+    const float *rope_factors_long;   /* LongRoPE: frequency factors used instead of
+                                         rope_freq_factors when a sequence's context exceeds
+                                         rope_orig_ctx_len (llama.cpp's rule); into the mmap */
 } Config;
 
 /* True when layer l attends over a sliding window (cfg->swa_window > 0). */

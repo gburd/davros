@@ -31,7 +31,8 @@ typedef enum {
     PRETOK_DEEPSEEK_LLM,   /* "deepseek-llm" */
     PRETOK_DEEPSEEK_CODER, /* "deepseek-coder" */
     PRETOK_NEWLINES,       /* "gemma4", "sarvam-moe": [^\n]+|[\n]+ only */
-    PRETOK_TEKKEN          /* "tekken", "pixtral": case-aware letter runs, single digits */
+    PRETOK_TEKKEN,         /* "tekken", "pixtral": case-aware letter runs, single digits */
+    PRETOK_GPT4O           /* "gpt-4o", "llama4": TEKKEN with contractions, 1-3 digit runs */
 } PretokType;
 
 /* Per-name options llama.cpp sets alongside the pre-tokenizer type. */
