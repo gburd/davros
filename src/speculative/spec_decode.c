@@ -17,14 +17,6 @@
 #include "transformer/forward.h"
 #include "transformer/moe_ffn.h"
 
-/* ── stdout callback, matching generate.c's convention ─────────────────── */
-static int stdout_token_callback(const char *piece, void *userdata) {
-    (void)userdata;
-    printf("%s", piece);
-    fflush(stdout);
-    return 0;
-}
-
 /* Sampling matching generate_with_callback()'s inline logic exactly (greedy
  * argmax / top-p / plain CDF walk), extracted here since the draft model's
  * per-token sampling needs the identical policy. Mutates `logits` in place
@@ -298,15 +290,4 @@ void speculative_generate_with_callback(const Config *cfg, const TransformerWeig
     if (mc && mc->is_moe)
         moe_expert_tracking_print(cfg->n_layers, mc->num_experts);
     tn_step_timing_report(stderr);
-}
-
-void speculative_generate(const Config *cfg, const TransformerWeights *w, RunState *s,
-                           const MoEConfig *mc, Tokenizer *tok, ThreadPool *tp,
-                           const char *prompt, int max_tokens, float temperature,
-                           float top_p, bool json_mode,
-                           DraftModel *draft, int spec_length) {
-    speculative_generate_with_callback(cfg, w, s, mc, tok, tp, prompt, max_tokens, temperature,
-                                        top_p, json_mode, draft, spec_length,
-                                        stdout_token_callback, NULL);
-    printf("\n");
 }
