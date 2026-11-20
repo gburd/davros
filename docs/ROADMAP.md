@@ -355,8 +355,8 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     stdio by rule; `--log-level`; the engine's lines followed. Names and labels done 2026-11-18.
     Open: OTLP export.)
 
-Remaining OS threads and locks (2026-11-15), each kept for a measured reason or waiting on a
-libxtc fix:
+Remaining OS threads and locks (2026-11-19), each kept for a measured reason or waiting on
+work in this stage:
 
 | Thread or lock | Where | Why it is still there | Item |
 |---|---|---|---|
@@ -364,9 +364,12 @@ libxtc fix:
 | Device thread | `src/engine/device_worker.c` | blocking kernel and driver calls; hand-off is already `xtc_notify` | 9 |
 | App thread for the server | `src/api/http_server.c` `AppStart` | `main` waits for signals; `xtc_app_drain_on_signal` replaces it | 8 |
 | Update-check loop thread | `src/update/update_cli.c` | the CLI is not a libxtc app yet | 8 |
-| `g_save_lock` | `src/api/config_endpoint.c` | a killed config server can hold a save the successor would race | report 15 |
-| `g_tuning_mu` | `src/api/debug_endpoints.c` | `xtc_tuning_check` reports only through the default logger | report 14 |
-| Bandwidth probe threads | `src/core/hardware_profile.c` | start-up measurement, before any app exists | 8 |
+| `g_save_lock` | `src/api/config_endpoint.c` | a killed config server can hold a save the successor would race | 12 |
+| Logger drainer thread | `src/core/log.c` | `xtc_log` drains on a thread the caller runs (libxtc's design) | none |
+| Grammar trie, backend registry and GBNF prefetch locks | `vocab_trie.c`, `backend.c`, `gbnf.c` | shared by device and SIMD threads outside any loop | 10 |
+| Bandwidth and placement probe threads | `src/core/hardware_profile.c`, `src/cli/device_setup.c` | start-up measurement, before any app exists | 8 |
+
+(2026-11-19: `g_tuning_mu` went with report 14's `xtc_runtime_tuning_check_ex`.)
 
 ### Stage 3: Serving features (survey §8, scope §6)
 
