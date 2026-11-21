@@ -70,7 +70,8 @@ PY
 )
     [ "$r" = ok ] && pass "vectors: order, norm, equal to --embed, base64, dimensions" || fail "vectors ($r)"
     for spec in 'input:{"input":[]}' 'dimensions:{"input":"x","dimensions":0}' \
-                'encoding_format:{"input":"x","encoding_format":"hex"}' 'input:{"input":[1000000000]}'; do
+                'encoding_format:{"input":"x","encoding_format":"hex"}' 'input:{"input":[1000000000]}' \
+                'input:{"input":""}' 'input:{"input":["a",""]}'; do
         field=${spec%%:*}; body=${spec#*:}
         code=$(post bad "$body")
         grep -q "\"param\":\"$field\"" "$TMP/bad.out" && [ "$code" = 400 ] \

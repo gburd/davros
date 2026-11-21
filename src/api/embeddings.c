@@ -44,11 +44,12 @@ static void embed_free_fn(EngineJob *job) { api_embeddings_free((EmbedJob *)job)
 static const char *take_input(const ApiContext *ctx, EmbedJob *ej, int i, const JsonValue *v) {
     const int max = ctx->cfg->seq_len;
     if (v->type == JV_STR) {
+        if (v->len == 0) return "'input' strings must not be empty";
         const int cap = (int)v->len + 4;
         ej->ids[i] = (int *)malloc((size_t)cap * sizeof(int));
         if (!ej->ids[i]) return "out of memory";
         ej->lens[i] = embed_tokenize(ctx->cfg, ctx->tok, v->s, v->len, ej->ids[i], cap);
-        if (ej->lens[i] <= 0) return "an input could not be tokenized (empty string?)";
+        if (ej->lens[i] <= 0) return "an input could not be tokenized";
     } else if (v->type == JV_ARR && v->n > 0) {
         ej->ids[i] = (int *)malloc((size_t)v->n * sizeof(int));
         if (!ej->ids[i]) return "out of memory";
