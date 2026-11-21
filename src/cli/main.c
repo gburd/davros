@@ -957,8 +957,9 @@ int main(int argc, char **argv) {
     DraftModel draft_model;
     bool draft_active = false;
     if (args.draft_model_path) {
-        if (draft_model_load(&draft_model, args.draft_model_path, p.vocab_size,
-                              args.max_tokens + args.spec_length + 64, tp) != TN_OK) {
+        /* The server's slots draft whole requests: the model's context. */
+        int draft_ctx = args.server_mode ? s->max_seq_len : args.max_tokens + args.spec_length + 64;
+        if (draft_model_load(&draft_model, args.draft_model_path, p.vocab_size, draft_ctx, tp) != TN_OK) {
             fprintf(stderr, "Error: failed to load --draft-model '%s'.\n", args.draft_model_path);
             tokenizer_free(&t);
             if (mc.has_mla) mla_run_state_free(s, p.n_layers);
@@ -1281,6 +1282,12 @@ int main(int argc, char **argv) {
         api_ctx.server_config.max_seqs = args.max_seqs;
         api_ctx.server_config.spec_ngram = args.spec_ngram;
         api_ctx.server_config.spec_tokens = args.spec_length;
+        if (draft_active) {
+            api_ctx.draft_cfg = &draft_model.config;
+            api_ctx.draft_w = &draft_model.weights;
+            api_ctx.draft_mc = &draft_model.moe_config;
+            api_ctx.draft_name = args.draft_model_path;
+        }
         api_ctx.server_config.client_timeout_s = args.client_timeout_s;
         api_ctx.server_config.max_connections = args.max_connections;
         api_ctx.server_config.step_timeout_s = args.step_timeout_s;

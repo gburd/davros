@@ -13,6 +13,7 @@
 #include "kv_cache/kv_pool.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
+#include "sampling/sampling.h"
 
 #include <xtc_sync.h>
 #include <xtc_tail.h>
@@ -42,6 +43,12 @@ typedef struct {
      * blocks, which are full and offered to the pool's cache. */
     uint64_t    *bhash;
     int          n_hashed;
+    /* Draft model (opt.draft_cfg): the draft's KV of this slot's sequence,
+     * the tokens it holds (dpc), and this step's proposal. */
+    RunState    *ds;
+    PrefixCache  dpc;
+    int         *dprop;        /* [opt.spec_tokens] */
+    int          n_dprop, d_want, d_known;
 } Slot;
 
 /* One group of active jobs (groups 2: the layer pipeline). Its step moves
@@ -140,6 +147,13 @@ struct BatchCore {
      * rows planned and accepted, for /metrics. */
     int    spec_ok;
     atomic_llong spec_proposed, spec_accepted;
+    /* Draft model passes (opt.draft_cfg): rows [max_batch_rows], the slot
+     * of each, the drafting slots, scratch and logits [n_slots][vocab]. */
+    int       *d_tok, *d_pos, *d_slot, *d_who;
+    RunState **d_state;
+    unsigned char *d_want;
+    SpecBatchScratch dsb;
+    float     *d_logits;
 };
 
 int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
@@ -785,8 +799,8 @@ static int plan_blocks(BatchCore *bc, int gi, int pick, int first, int n, int *c
 /* Draft tokens slot sl's job may add after its decode row at position
  * pos this step, at most `room` (ROADMAP 3.7): the request's
  * spec_tokens, no further than its last step (max_tokens), and no further
- * than its RunState's KV positions, since a position that wraps the
- * sliding window would overwrite KV still in use. */
+ * than its RunState's KV positions (and the draft model's), since a
+ * position that wraps the sliding window would overwrite KV still in use. */
 static int spec_room(const BatchCore *bc, const Slot *sl, int pos, int room) {
     const GenSession *g = &sl->job->g;
     int k = bc->spec_ok ? g->gp->spec_tokens : 0;
@@ -795,6 +809,7 @@ static int spec_room(const BatchCore *bc, const Slot *sl, int pos, int room) {
     if (k > left) k = left;
     if (k > kv) k = kv;
     if (k > g->cfg->seq_len - pos - 1) k = g->cfg->seq_len - pos - 1;
+    if (sl->ds && k > sl->ds->max_seq_len - pos - 1) k = sl->ds->max_seq_len - pos - 1;
     return k < room ? k : room;
 }
 
@@ -819,12 +834,114 @@ static int plan_drafts(BatchCore *bc, Group *gr, int pick, int at, int room) {
     Slot *sl = &bc->slots[pick];
     int pos = gr->row_pos[at], k = spec_room(bc, sl, pos, room);
     if (k <= 0) return 0;
-    int n_known;
+    int n_known, d;
     const int *known = gen_session_known_tokens(&sl->job->g, &n_known);
-    int d = spec_ngram_propose(known, n_known, k, gr->row_tok + at + 1);
+    if (bc->opt.draft_cfg) {
+        d = sl->n_dprop < k ? sl->n_dprop : k;
+        memcpy(gr->row_tok + at + 1, sl->dprop, (size_t)(d > 0 ? d : 0) * sizeof(int));
+    } else {
+        d = spec_ngram_propose(known, n_known, k, gr->row_tok + at + 1);
+    }
     if (d > 0 && bc->paged) d = spec_blocks(bc, sl, pos, d);
     for (int j = 1; j <= d; j++) gr->row_pos[at + j] = pos + j;
     return d;
+}
+
+/* Draft model: one forward pass of the draft over rows [0, n) of the
+ * d_* arrays; each wanted row's argmax becomes the next proposed token of
+ * its slot. Every row's token is recorded in its slot's dpc (the draft
+ * KV now holds it). Returns 0, or -1 when the pass failed (no proposals). */
+static int draft_pass(BatchCore *bc, int n) {
+    const Config *dc = bc->opt.draft_cfg;
+    float *single = NULL;
+    TernaryError err = TN_OK;
+    if (n == 1)
+        single = transformer_forward(bc->d_tok[0], bc->d_pos[0], dc, bc->opt.draft_w, bc->d_state[0],
+                                     bc->opt.draft_mc, bc->tp);
+    else
+        err = transformer_forward_multi_ex(bc->d_tok, bc->d_pos, bc->d_state, n, bc->d_want, dc,
+                                           bc->opt.draft_w, &bc->dsb, bc->opt.draft_mc, bc->tp,
+                                           bc->d_logits);
+    if (err != TN_OK || (n == 1 && !single)) return -1;
+    for (int r = 0, out = 0; r < n; r++) {
+        Slot *sl = &bc->slots[bc->d_slot[r]];
+        prefix_cache_set(&sl->dpc, bc->d_pos[r], bc->d_tok[r]);
+        if (!bc->d_want[r]) continue;
+        const float *lg = single ? single : bc->d_logits + (size_t)(out++) * (size_t)dc->vocab_size;
+        sl->dprop[sl->n_dprop++] = sample_argmax(lg, dc->vocab_size);
+    }
+    return 0;
+}
+
+/* Draft model, before group gi's plan: every slot of gi that decodes and
+ * may draft gets its proposal (dprop, up to its spec_room). First the
+ * draft catches up on the tokens of the sequence its KV lacks (prompt
+ * chunks across slots, max_batch_rows rows a pass), ending with the token
+ * the slot forwards next, whose logits give the first proposal; then one
+ * row per slot and pass for the rest. Greedy: a proposal only has to be
+ * likely, since a draft row counts only when it is the token sampled. The
+ * draft runs on the SIMD pool, so only where this thread has it to itself
+ * (pool_free). */
+static void draft_propose(BatchCore *bc, int gi) {
+    const Group *gr = &bc->grp[gi];
+    const int cap = bc->opt.max_batch_rows;
+    int n_who = 0;
+    for (int i = gr->s0; i < gr->s1; i++) {
+        Slot *sl = &bc->slots[i];
+        sl->n_dprop = 0;
+        if (!bc->pool_free || !sl->job || atomic_load(&sl->job->group) != gi || sl->job->g.done ||
+            !gen_session_needs_logits(&sl->job->g)) continue;
+        int tok, pos;
+        (void)gen_session_input(&sl->job->g, &tok, &pos);
+        sl->d_want = spec_room(bc, sl, pos, cap);
+        if (sl->d_want <= 0) continue;
+        int nk;
+        const int *known = gen_session_known_tokens(&sl->job->g, &nk);
+        int lcp = prefix_cache_match(&sl->dpc, known, nk);
+        if (lcp > nk - 1) lcp = nk - 1;   /* its last token is forwarded for the logits */
+        prefix_cache_truncate(&sl->dpc, lcp);
+        sl->d_known = nk;
+        run_state_kv_reserve(sl->ds, bc->opt.draft_cfg, pos + sl->d_want);
+        bc->d_who[n_who++] = i;
+    }
+    /* Catch-up passes: each slot's missing tokens, in order. */
+    for (;;) {
+        int n = 0;
+        for (int w = 0; w < n_who && n < cap; w++) {
+            Slot *sl = &bc->slots[bc->d_who[w]];
+            int nk, from = sl->dpc.n;
+            const int *known = gen_session_known_tokens(&sl->job->g, &nk);
+            if (from >= nk) continue;
+            int m = nk - from < cap - n ? nk - from : cap - n;
+            for (int j = 0; j < m; j++, n++) {
+                bc->d_tok[n] = known[from + j];
+                bc->d_pos[n] = from + j;
+                bc->d_state[n] = sl->ds;
+                bc->d_slot[n] = bc->d_who[w];
+                bc->d_want[n] = (unsigned char)(from + j == nk - 1);
+            }
+        }
+        if (n == 0) break;
+        if (draft_pass(bc, n) != 0) {
+            for (int w = 0; w < n_who; w++) bc->slots[bc->d_who[w]].n_dprop = 0;
+            return;
+        }
+    }
+    /* One more token per slot and pass, from the last one proposed. */
+    for (;;) {
+        int n = 0;
+        for (int w = 0; w < n_who; w++) {
+            Slot *sl = &bc->slots[bc->d_who[w]];
+            if (sl->n_dprop == 0 || sl->n_dprop >= sl->d_want) continue;
+            bc->d_tok[n] = sl->dprop[sl->n_dprop - 1];
+            bc->d_pos[n] = sl->d_known - 1 + sl->n_dprop;
+            bc->d_state[n] = sl->ds;
+            bc->d_slot[n] = bc->d_who[w];
+            bc->d_want[n] = 1;
+            n++;
+        }
+        if (n == 0 || draft_pass(bc, n) != 0) break;
+    }
 }
 
 /* Paged, after a step with draft rows: blocks past the one the session's
@@ -854,6 +971,7 @@ static int plan(BatchCore *bc, int gi) {
             gen_session_needs_logits(&sl->job->g)) decoders++;
     }
     if (decoders > max_seqs) decoders = max_seqs;
+    if (bc->opt.draft_cfg) draft_propose(bc, gi);
 
     /* Decode rows first (one each), so generation never waits behind a
      * long prompt; prefill chunks take what is left, oldest job first. */
@@ -1372,10 +1490,19 @@ static void free_all(BatchCore *bc) {
             free(sl->table);
             free(sl->bhash);
         }
+        for (int i = 0; i < bc->opt.n_slots; i++) {
+            Slot *sl = &bc->slots[i];
+            if (sl->ds) { run_state_free_model(sl->ds, bc->opt.draft_cfg, bc->opt.draft_mc); free(sl->ds); }
+            prefix_cache_free(&sl->dpc);
+            free(sl->dprop);
+        }
         free(bc->slots);
     }
     kv_pool_free(&bc->pool);
     spec_batch_scratch_free(&bc->sb);
+    spec_batch_scratch_free(&bc->dsb);
+    free(bc->d_tok); free(bc->d_pos); free(bc->d_slot); free(bc->d_who); free(bc->d_state);
+    free(bc->d_want); free(bc->d_logits);
     for (int g = 0; g < BATCH_CORE_MAX_GROUPS; g++) {
         Group *gr = &bc->grp[g];
         free(gr->row_tok); free(gr->row_pos); free(gr->row_state); free(gr->row_slot);
@@ -1439,6 +1566,41 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->part_slot &&
            gr->row_want && gr->row_spec && gr->order && gr->count && gr->row0 && gr->out0 &&
            (gr->p1 - gr->p0 <= 1 || gr->x);
+}
+
+/* Draft model: each slot's draft state and proposal buffer, and the
+ * passes' rows, scratch and logits. Frees nothing on failure (free_all). */
+static TernaryError draft_alloc(BatchCore *bc, int max_seq) {
+    const Config *dc = bc->opt.draft_cfg;
+    int n = bc->opt.n_slots, rows = bc->opt.max_batch_rows, k = bc->opt.spec_tokens > 0 ? bc->opt.spec_tokens : 1;
+    if (dc->vocab_size != bc->cfg->vocab_size || (bc->opt.draft_mc && bc->opt.draft_mc->is_ssm) ||
+        !transformer_forward_multi_supported(bc->opt.draft_w, bc->opt.draft_mc))
+        return TN_ERR_UNSUPPORTED;
+    bc->d_tok = (int *)malloc((size_t)rows * sizeof(int));
+    bc->d_pos = (int *)malloc((size_t)rows * sizeof(int));
+    bc->d_slot = (int *)malloc((size_t)rows * sizeof(int));
+    bc->d_who = (int *)malloc((size_t)n * sizeof(int));
+    bc->d_state = (RunState **)malloc((size_t)rows * sizeof(RunState *));
+    bc->d_want = (unsigned char *)malloc((size_t)rows);
+    bc->d_logits = (float *)malloc((size_t)n * (size_t)dc->vocab_size * sizeof(float));
+    if (!bc->d_tok || !bc->d_pos || !bc->d_slot || !bc->d_who || !bc->d_state || !bc->d_want ||
+        !bc->d_logits || spec_batch_scratch_alloc(&bc->dsb, dc, rows) != TN_OK)
+        return TN_ERR_OOM;
+    if (max_seq > dc->seq_len) max_seq = dc->seq_len;
+    for (int i = 0; i < n; i++) {
+        Slot *sl = &bc->slots[i];
+        sl->dprop = (int *)malloc((size_t)k * sizeof(int));
+        sl->ds = (RunState *)calloc(1, sizeof(RunState));
+        if (!sl->dprop || !sl->ds) return TN_ERR_OOM;
+        if (run_state_alloc_model(sl->ds, dc, bc->opt.draft_mc, max_seq) != TN_OK) {
+            free(sl->ds);
+            sl->ds = NULL;
+            return TN_ERR_OOM;
+        }
+        sw_init(&sl->ds->sw, sl->ds->max_seq_len, 0);
+        if (prefix_cache_init(&sl->dpc, sl->ds->max_seq_len) != 0) return TN_ERR_OOM;
+    }
+    return TN_OK;
 }
 
 BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
@@ -1525,6 +1687,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         prefix_cache_init(&sl->own_pc, sl->s->max_seq_len);
         sl->pc = &sl->own_pc;
     }
+    if (ok && opt->draft_cfg) ok = draft_alloc(bc, slot0->max_seq_len) == TN_OK;
     /* With parts the KV lives in the parts: mark the host KV resident so
      * gen_session_start never commits pages nothing reads. */
     for (int i = 0; ok && opt->n_parts && i < n; i++) bc->slots[i].s->kv_committed = bc->slots[i].s->max_seq_len;

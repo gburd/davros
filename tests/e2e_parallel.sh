@@ -240,6 +240,19 @@ else
 fi
 stop_server
 
+# A draft model (--draft-model, here the model itself): drafts by default,
+# /v1/config names it, the text is the sequential server's.
+start_server "$MODEL" --parallel "$N" --queue-size 8 --draft-model "$MODEL" --spec-tokens 4 || exit 1
+cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["spec"], p["draft_model"] is not None)')
+res=$(run_all draft seq "$N")
+acc=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_accepted_total /{print $2}')
+if [ "$cfg" = "draft True" ] && [ "$res" = "1 1" ] && [ "${acc:-0}" -gt 0 ]; then
+    pass "--draft-model with --parallel: $N requests, the sequential text ($acc draft tokens kept)"
+else
+    fail "--draft-model: /v1/config '$cfg' (want 'draft True'), all 200 and same text '$res', kept '${acc:-}'"
+fi
+stop_server
+
 # --- --kv-offload: the KV pool on disk (2026-11-17); the blocks and the
 # sequential text as without it.
 mkdir -p "$TMP/kv"

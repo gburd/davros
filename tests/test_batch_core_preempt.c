@@ -125,6 +125,7 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
 }
 
 static int g_rows = 32, g_max_seqs;
+static const LoadedModel *g_draft;   /* the draft model of the next core(), or NULL */
 
 static BatchCore *core(long long budget) {
     static PrefixCache pc;
@@ -135,6 +136,7 @@ static BatchCore *core(long long budget) {
     o.n_slots = N; o.max_batch_rows = g_rows; o.groups = 1; o.kv_budget_tokens = budget;
     o.max_seqs = g_max_seqs;
     o.spec_tokens = 4;
+    if (g_draft) { o.draft_cfg = &g_draft->config; o.draft_w = &g_draft->weights; o.draft_mc = &g_draft->moe_config; }
     return batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
 }
 
@@ -174,6 +176,31 @@ static void test_spec_ngram(char (*sref)[N][2048]) {
         TEST_ASSERT(acc > 0 && acc <= prop, "spec: drafts were proposed and some accepted");
         TEST_ASSERT_EQ(batch_core_kv_committed(bc), 0, "spec: every block back in the pool");
         batch_core_destroy(bc);
+    }
+    /* A draft model (the model itself at a short context: its greedy
+     * proposals are the greedy text, so nearly all are kept), on both
+     * pools. */
+    static LoadedModel D;
+    if (load_gguf_model(&D, getenv("DAVROS_TEST_MODEL") ? getenv("DAVROS_TEST_MODEL") : "models/smollm2-q8_0.gguf",
+                        false, CTX, TP, false) == TN_OK) {
+        g_draft = &D;
+        for (int tight = 0; tight < 2; tight++) {
+            bc = core(tight ? CTX : 0);
+            TEST_ASSERT(bc != NULL, "spec: core with a draft model");
+            if (!bc) continue;
+            TEST_ASSERT_EQ(run(bc, 1, 0, got), N, "spec draft: every greedy request finishes");
+            int same = 1;
+            for (int i = 0; i < N; i++) same &= strcmp(gref[i], got[i]) == 0;
+            long long prop = batch_core_spec_proposed(bc), acc = batch_core_spec_accepted(bc);
+            printf("    spec draft model (%s pool): %lld drafts, %lld accepted, %lld preemptions\n",
+                   tight ? "tight" : "full", prop, acc, batch_core_preemptions(bc));
+            TEST_ASSERT(same, tight ? "spec draft text == plain text (tight pool)" : "spec draft text == plain text");
+            /* Not all: its argmax may be an EOS the requests mask (ignore_eos). */
+            TEST_ASSERT(prop > 0 && acc * 10 >= prop * 8, "spec draft: the model as its own draft keeps >= 80%");
+            batch_core_destroy(bc);
+        }
+        g_draft = NULL;
+        loaded_model_free(&D);
     }
     /* Seeded sampling: the stories' prompts, as sref was made. */
     memcpy(g_prompt, save, sizeof(save));

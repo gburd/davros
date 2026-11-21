@@ -76,6 +76,7 @@ typedef struct {
     const char     *parallel_note;
     long long       parallel_kv_budget;
     int             parallel_kv_block;    /* positions per KV block, 0: contiguous slots */
+    int             spec_draft;           /* the batch core drafts with draft_cfg */
 
     /* Server state (filled by api_server_start) */
     int   server_fd;            /* listening socket fd, -1 when stopped */
@@ -131,6 +132,12 @@ typedef struct {
     DvPart          *gpu_part;
     const char      *gpu_name;
     int              gpu_layers;   /* layers on gpu_part (0 without one) */
+    /* --draft-model with --server (ROADMAP 3.7): the draft model the batch
+     * core proposes tokens with (main loads it; NULL: prompt lookup). */
+    const Config             *draft_cfg;
+    const TransformerWeights *draft_w;
+    const MoEConfig          *draft_mc;
+    const char               *draft_name;
     /* The "update" xtc_svr (GET /v1/update); main sets it up with
      * update_svr_init. Zero = no update checker. */
     UpdateSvr        update;

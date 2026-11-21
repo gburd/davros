@@ -116,6 +116,15 @@ typedef struct {
      * than they save (measured per device). 0: up to max_batch_rows.
      * DAVROS_SPEC_MAX_ROWS overrides it. */
     int        spec_max_rows;
+    /* A draft model (--draft-model with --server, ROADMAP 3.7): when set,
+     * draft tokens come from it instead of prompt lookup: each slot keeps
+     * the draft's KV of its sequence, and at each step the draft catches
+     * up on the tokens it lacks and proposes spec_tokens tokens (greedy),
+     * batched over every slot that drafts. Same vocabulary as the model;
+     * not a recurrent model. Must outlive the core. NULL: none. */
+    const Config             *draft_cfg;
+    const TransformerWeights *draft_w;
+    const MoEConfig          *draft_mc;
 } BatchCoreOptions;
 
 /* 2026-11-17: 16 positions per block, as vLLM's CPU default; measured
