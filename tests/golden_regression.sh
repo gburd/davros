@@ -85,6 +85,15 @@ echo "--- Factual-completion prompt ---"
 out=$(run_once "auto" "4" "The opposite of hot is" "")
 check_contains "factual completion" "$out" "cold"
 
+echo "--- /agent: one round, the text master's agent loop wrote ---"
+# The agent's conversation starts with BOS whatever add_bos_token says, as
+# its own loop did before it ran on the engine; without it SmolLM2 answers
+# " Paris. Paris is the largest city..." and Qwen2.5 repeats until the budget.
+out=$(printf '/agent The capital of France is\n/quit\n' |
+      $BIN --model "$MODEL" --max-tokens 16 --temperature 0 --threads 4 --no-update-check 2>/dev/null |
+      sed -n 's/^> //p' | head -1)
+check_contains "/agent round" "$out" "the city of Paris, a city of 2."
+
 echo "--- JSON mode: syntactic validity ---"
 out=$(run_once "auto" "4" "Return a JSON object with a single key 'ok' set to true." "--json")
 if command -v python3 >/dev/null 2>&1; then

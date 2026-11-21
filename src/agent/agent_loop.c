@@ -5,6 +5,7 @@
 #include "transformer/generate.h"
 #include "kv_cache/prefix_cache.h"
 #include "distributed/dist_plan.h"
+#include "core/log.h"
 
 /* Phase 15 RAG */
 #include "rag/auto_save.h"
@@ -21,8 +22,8 @@
  * closes a tag (<exec>, <save_memory>, <search_memory>) the generation is
  * cancelled, the tag is acted on here, its <result>...</result> is appended
  * to the conversation, and the generation goes on from there. Every forward
- * pass runs through the engine (cli/cli_app.h): the conversation is a raw
- * prompt that grows each round, and a prefix cache keeps each round's
+ * pass runs through the engine (cli/cli_app.h): the conversation is a
+ * prompt (BOS + its text, no chat template) that grows each round, and a prefix cache keeps each round's
  * prefill to the new text. This proc only reads pieces and acts on tags.
  */
 
@@ -74,11 +75,36 @@ static int agent_piece(const char *piece, void *ud) {
 /* Device thread: the next round of the conversation. */
 typedef struct { Agent *a; PrefixCache *pc; } AgentGen;
 
+/* The conversation as token ids: BOS first whenever the model has one,
+ * then the text. The agent always fed BOS, add_bos_token or not (Qwen2.5
+ * and SmolLM2 say false): without it a round no longer ends where it did.
+ * Returns the count, or -1 when it does not fit in the context. */
+static int agent_prompt_ids(const AgentModel *m, const char *conv, int *ids) {
+    int n = 0;
+    int bos = m->tok->bos_token_id >= 0 ? m->tok->bos_token_id
+            : m->cfg->bos_token_id > 0  ? m->cfg->bos_token_id : -1;
+    if (bos >= 0) ids[n++] = bos;
+    int k = tokenizer_encode(m->tok, conv, strlen(conv), ids + n, m->cfg->seq_len - n);
+    return k < 0 ? -1 : n + k;
+}
+
 static void agent_gen_job(EngineJob *job, void *arg) {
     AgentGen *g = (AgentGen *)arg;
     const AgentModel *m = g->a->m;
+    int *ids = (int *)malloc(((size_t)m->cfg->seq_len + 1) * sizeof(int));
+    int n = ids ? agent_prompt_ids(m, g->a->conv, ids) : -1;
+    if (n < 1) {
+        DLOG_ERROR("[agent] the conversation does not fit in the model's context of {} tokens",
+                   m->cfg->seq_len);
+        job->stats.finish_reason = GEN_FINISH_ERROR;
+        free(ids);
+        return;
+    }
     job->gp.prefix_cache = g->pc;
-    generate_ex(m->cfg, m->w, m->s, m->mc, m->tok, m->tp, g->a->conv, &job->gp, cli_job_emit, job);
+    job->gp.prompt_ids = ids;
+    job->gp.n_prompt_ids = n;
+    generate_ex(m->cfg, m->w, m->s, m->mc, m->tok, m->tp, "", &job->gp, cli_job_emit, job);
+    free(ids);
 }
 
 /* Device thread: a memory search or save (the embedder runs the model). */
@@ -216,8 +242,7 @@ int run_agent_loop(CliApp *app, const AgentModel *m, const char *prompt) {
     m->s->current_pos = 0;
     while (rc == 0) {
         a.tag = TI_TAG_NONE;
-        GenerationParams gp = *m->gp;
-        gp.raw_prompt = true;
+        GenerationParams gp = *m->gp;   /* the prompt goes as ids (agent_gen_job) */
         gp.max_tokens = m->max_tokens - a.generated;
         GenerationStats st;
         memset(&st, 0, sizeof(st));
