@@ -196,6 +196,36 @@ static int perplexity_mode(CliApp *app, void *arg) {
     return rc;
 }
 
+/* --image: the vision pipeline as the mode's first engine job (it runs the
+ * model to prefill the image into the KV cache), before the text that
+ * follows it. args->prompt becomes the prompt with the chat prefix the
+ * pipeline fed in stripped. */
+typedef struct {
+    CliArgs                  *args;
+    Config                   *p;
+    TransformerWeights       *w;
+    RunState                 *s;
+    const MoEConfig          *mc;
+    Tokenizer                *t;
+    ThreadPool               *tp;
+} VisionRun;
+
+static void vision_job(EngineJob *job, void *arg) {
+    VisionRun *v = (VisionRun *)arg;
+    static char vis_prompt_buf[8192];
+    const char *stripped_prompt = v->args->prompt;
+    vision_pipeline_run(v->args->image_path, v->args->vision_path, v->args->proj_path,
+                        v->p, v->w, v->s, v->mc, v->t, v->tp,
+                        v->args->prompt, vis_prompt_buf, sizeof(vis_prompt_buf), &stripped_prompt);
+    v->args->prompt = (char *)stripped_prompt;
+    job->stats.finish_reason = GEN_FINISH_STOP;
+}
+
+static void run_vision(CliApp *app, VisionRun *v) {
+    if (v->args->image_path && cli_job_run(app, vision_job, v, NULL, NULL, NULL, NULL) != 0)
+        fprintf(stderr, "Error: the engine did not run the image prefill; text only\n");
+}
+
 /* --prompt: one generation through the engine (cli/cli_app.h). The job
  * runs on the device thread; its text comes back to the mode's proc, which
  * writes it to stdout. */
@@ -210,6 +240,7 @@ typedef struct {
     DraftModel               *draft;   /* --draft-model, or NULL */
     PrmModel                 *prm;     /* --prm, or NULL */
     int                       dist_active;
+    VisionRun                 vision;
 } OneShot;
 
 static int job_aborted(void *job) { return engine_job_cancelled((EngineJob *)job); }
@@ -259,6 +290,7 @@ static int one_shot_mode(CliApp *app, void *arg) {
     GenerationParams gp;
     GenerationStats st;
     memset(&st, 0, sizeof(st));
+    run_vision(app, &o->vision);
     args_fill_gen_params(o->args, &gp);
     if (cli_job_run(app, one_shot_job, o, &gp, stdout_piece, NULL, &st) != 0) {
         fprintf(stderr, "Error: the engine did not run the generation\n");
@@ -283,10 +315,12 @@ typedef struct {
     ThreadPool         *tp;
     RagContext         *rag;
     DraftModel         *draft;
+    VisionRun           vision;
 } ReplRun;
 
 static int repl_mode(CliApp *app, void *arg) {
     ReplRun *r = (ReplRun *)arg;
+    run_vision(app, &r->vision);
     run_repl(app, r->p, r->w, r->mc, r->s, r->t, r->tp, r->args, r->rag, r->draft);
     return dist_plan_failed() ? 1 : 0;
 }
@@ -938,16 +972,6 @@ int main(int argc, char **argv) {
 
     /* ── Phase 34: Vision pipeline (extracted to multimodal/vision_pipeline.c
      * in Phase 22.2 so the HTTP API can reuse it for image_url uploads) ──── */
-    static char vis_prompt_buf[8192];
-    if (args.image_path) {
-        const char *stripped_prompt = args.prompt;
-        vision_pipeline_run(args.image_path, args.vision_path, args.proj_path,
-                            &p, &w, s, &mc, &t, tp,
-                            args.prompt, vis_prompt_buf, sizeof(vis_prompt_buf),
-                            &stripped_prompt);
-        args.prompt = (char *)stripped_prompt;
-    }
-
     /* Phase 27: attention kernel + head-parallel threshold (tile size from L1d). */
     attn_kernel_configure(args.attn_kernel ? (AttnKernel)attn_kernel_parse(args.attn_kernel)
                                            : ATTN_KERNEL_STANDARD,
@@ -1185,13 +1209,13 @@ int main(int argc, char **argv) {
     } else if (args.prompt) {
         printf("\n");
         OneShot os = { &args, &p, &w, s, &mc, &t, tp, draft_active ? &draft_model : NULL,
-                       prm.loaded ? &prm : NULL, dist_active };
+                       prm.loaded ? &prm : NULL, dist_active, { &args, &p, &w, s, &mc, &t, tp } };
         CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL };
         exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, one_shot_mode, &os) : 1;
         printf("\n");
     } else {
         ReplRun rr = { &args, &p, &w, s, &mc, &t, tp, rag_ok ? &rag : NULL,
-                       draft_active ? &draft_model : NULL };
+                       draft_active ? &draft_model : NULL, { &args, &p, &w, s, &mc, &t, tp } };
         CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL };
         exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, repl_mode, &rr) : 1;
     }
