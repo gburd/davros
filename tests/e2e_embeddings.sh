@@ -18,7 +18,7 @@ n_pass=0; n_fail=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
 SERVER_PID=
-cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; find "$TMP" -mindepth 0 -delete 2>/dev/null; }
+cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; find "$TMP" -delete 2>/dev/null; }
 trap cleanup EXIT
 
 start() {

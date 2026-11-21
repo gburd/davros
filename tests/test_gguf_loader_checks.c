@@ -1715,7 +1715,7 @@ static void test_bert_encoder_matches_reference(void) {
         ref_bert(h, nomic, 5, ref);
         TEST_ASSERT(embed_ids(&L.cfg, &L.w, &L.mc, NULL, ids, 5, got, NULL) == TN_OK, "encoder runs");
         for (int i = 0; i < D; i++) d = fmaxf(d, fabsf(got[i] - ref[i]));
-        char msg[96];
+        char msg[160];
         snprintf(msg, sizeof(msg), "%s embedding matches the reference (%.3g)", h->arch, (double)d);
         TEST_ASSERT(d < 1e-4f, msg);
         unload(&L, h);
