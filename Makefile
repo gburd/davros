@@ -96,8 +96,9 @@ CFLAGS   ?= $(CFLAGS_RELEASE)
 CXXFLAGS ?= $(CXXFLAGS_RELEASE)
 
 # Source discovery
-# src/gpu/ is the Vulkan module (davros-vulkan.so), never part of the binary.
-SRCS     := $(filter-out src/gpu/%,$(shell find src -name '*.c' 2>/dev/null))
+# src/gpu/ is the Vulkan module (davros-vulkan.so) and src/cuda/ the CUDA
+# module (davros-cuda.so), never part of the binary.
+SRCS     := $(filter-out src/gpu/% src/cuda/%,$(shell find src -name '*.c' 2>/dev/null))
 CXX_SRCS := $(shell find src -name '*.cpp' 2>/dev/null)
 OBJS     := $(patsubst src/%.c,   build/%.o, $(SRCS)) \
             $(patsubst src/%.cpp, build/%.o, $(CXX_SRCS))
@@ -152,6 +153,34 @@ build/vkmod/%.o: src/%.c
 # the executable's).
 $(VK_MOD): $(VK_MOD_OBJS)
 	$(CC) -shared -o $@ $(VK_MOD_OBJS) $(filter -fsanitize=%,$(CFLAGS)) $(VK_LIBS) -pthread -lm
+
+# ── CUDA backend module (2026-11-21, ROADMAP 5.5) ───────────────────────────
+# `make CUDA=1` builds build/davros-cuda.so beside the binary: src/cuda/*.c
+# (-fPIC, every symbol hidden but the entry) and src/cuda/*.cu (nvcc), linked
+# against the CUDA runtime and cuBLAS; the binary links neither. CUDA_HOME is
+# the toolkit (default /usr/local/cuda), CUDA_ARCH the nvcc -arch (default
+# native: the build host's GPU; e.g. sm_89 for an L4, or "all-major").
+CUDA      ?= 0
+CUDA_HOME ?= /usr/local/cuda
+CUDA_ARCH ?= native
+NVCC      ?= $(CUDA_HOME)/bin/nvcc
+CU_CFLAGS  = -DDAVROS_HAS_CUDA -isystem $(CUDA_HOME)/include
+CU_LIBS    = -L$(CUDA_HOME)/lib64 -Wl$(comma)-rpath$(comma)$(CUDA_HOME)/lib64 -lcublas -lcudart
+CU_MOD     := build/davros-cuda.so
+CU_MOD_OBJS := $(patsubst src/%.c,build/cumod/%.o,$(wildcard src/cuda/*.c)) \
+               $(patsubst src/%.cu,build/cumod/%.cu.o,$(wildcard src/cuda/*.cu))
+# Device code without sanitizers (nvcc's host compiler would need their
+# runtime in the module) and at -O3 in every variant.
+build/cumod/%.cu.o: src/%.cu include/cuda/cu_kernels.h
+	@mkdir -p $(dir $@)
+	$(NVCC) -std=c++17 -O3 -arch=$(CUDA_ARCH) -Iinclude -Xcompiler -fPIC,-fvisibility=hidden -c -o $@ $<
+
+build/cumod/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fPIC -fvisibility=hidden $(CU_CFLAGS) -c -o $@ $<
+
+$(CU_MOD): $(CU_MOD_OBJS)
+	$(CXX) -shared -o $@ $(CU_MOD_OBJS) $(filter -fsanitize=%,$(CFLAGS)) $(CU_LIBS) -pthread -lm
 
 # Library objects (all sources except cli/main.c)
 LIB_OBJS := $(filter-out build/cli/main.o, $(OBJS))
@@ -225,7 +254,7 @@ TARGET = davros
 
 .PHONY: all clean debug release dist test run-tests test-tsan coverage objs demo webui-bundle screenshots npu-roundtrip
 
-all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD))
+all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD))
 
 # build/%.o is a shared path across release/debug/dist -- Make only tracks
 # file mtimes, not which CFLAGS produced an object, so switching variants
@@ -244,7 +273,7 @@ all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD))
 BUILD_STAMP := build/.variant
 HOST_ISA := $(shell $(CC) -march=native -dM -E - </dev/null 2>/dev/null | \
 	grep -E '__(AVX|SSE|FMA|F16C|BMI|AMX|ARM_FEATURE)' | sort | cksum | cut -d' ' -f1)
-VARIANT_ID = $(1) cc=$(notdir $(CC)) cxx=$(notdir $(CXX)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) \
+VARIANT_ID = $(1) cc=$(notdir $(CC)) cxx=$(notdir $(CXX)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) cuda=$(CUDA) \
 	sched=$(XTC_SCHED_POLICY) tls=$(TLS_ON)
 define ensure_variant
 	@mkdir -p build
@@ -298,7 +327,7 @@ build/cli/main.o: $(VERSION_STAMP)
 # The host and the Vulkan module compare build ids (DV_BUILD_ID, backend.h):
 # both carry the current version, or a module would be refused after an
 # incremental build.
-build/backend/backend.o build/vkmod/gpu/vk_backend.o: $(VERSION_STAMP)
+build/backend/backend.o build/vkmod/gpu/vk_backend.o build/cumod/cuda/cu_backend.o: $(VERSION_STAMP)
 .PHONY: FORCE
 FORCE:
 
@@ -481,6 +510,17 @@ $(VK_DIRECT_TESTS): build/tests/%: tests/%.c $(LIB_OBJS) $(XTC_LIB) $(VK_TEST_OB
 	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS_DEBUG)) -o $@ $@.o $(LIB_OBJS) $(VK_TEST_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) $(VK_LIBS)
 endif
 
+# The CUDA tests drive cu_model directly: with CUDA=1 they link the module's
+# objects (and the CUDA runtime); without it they build from the generic
+# rule and skip.
+ifeq ($(CUDA),1)
+CU_DIRECT_TESTS := build/tests/test_cu_model
+$(CU_DIRECT_TESTS): build/tests/%: tests/%.c $(LIB_OBJS) $(XTC_LIB) $(CU_MOD_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_DEBUG) $(CU_CFLAGS) -MF $@.d -c -o $@.o $<
+	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS_DEBUG)) -o $@ $@.o $(LIB_OBJS) $(CU_MOD_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) $(CU_LIBS)
+endif
+
 # Compiled as C, linked by the C++ driver: chat_template.o is C++, and clang's
 # UBSan needs its C++ runtime (vptr checks) linked, which `clang -lstdc++`
 # does not do (Ubuntu clang 18; 2026-11-12).
@@ -553,7 +593,7 @@ test:
 	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" \
 	        LDFLAGS="$(LDFLAGS) -fsanitize=address -fsanitize=undefined" run-tests
 
-run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_MOD))
+run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD))
 	@echo "=== Running tests ==="
 	@for t in $(TEST_BINS); do echo "--- $$t ---"; $$t || exit 1; done
 	@echo "=== All tests passed ==="
@@ -784,4 +824,4 @@ pgo-clean:
 	rm -rf pgo_profiles
 
 # Header dependency files written by $(DEPFLAGS) (absent on a clean tree).
--include $(OBJS:.o=.d) $(TEST_BINS:=.d) $(VK_MOD_OBJS:.o=.d)
+-include $(OBJS:.o=.d) $(TEST_BINS:=.d) $(VK_MOD_OBJS:.o=.d) $(filter-out %.cu.o,$(CU_MOD_OBJS:.o=.d))

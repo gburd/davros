@@ -1,0 +1,83 @@
+#ifndef DAVROS_CUDA_CU_MODEL_H
+#define DAVROS_CUDA_CU_MODEL_H
+
+/*
+ * cuda/cu_model: a dense transformer's forward pass on an NVIDIA GPU
+ * through the CUDA runtime and cuBLAS (2026-11-21, ROADMAP 5.5). Built only
+ * into davros-cuda.so (make CUDA=1); cu_backend.c wraps it as a DvBackendOps.
+ *
+ * Supported (cu_model_supported says why not): Llama-family dense models
+ * (Llama, SmolLM2, Qwen2, Mistral, dense Qwen3 with its QK-norm and head
+ * width) with F16, Q8_0, Q4_K or Q6_K projections, plain RoPE (NORM or NEOX),
+ * optional Q/K/V bias, SiLU or ReLU^2 gate, head widths 64, 128 and 256 with
+ * at most 8 query heads per KV head.
+ *
+ * A step of n rows runs every layer of the part: projections on custom
+ * GEMV kernels over the stored weights for few rows, on cuBLAS (f16 inputs,
+ * f32 accumulation) from CU_GEMM_ROWS rows on; attention over each slot's
+ * F16 KV cache. The work is queued on the device's stream (as a CUDA graph
+ * for shapes seen before) and its completion handed out as an eventfd that
+ * the device's waiter thread signals (cudaEventSynchronize on that thread):
+ * CUDA has no pollable completion of its own.
+ *
+ * Threading: a device and its parts are used by one thread at a time (the
+ * engine's device thread); the waiter is internal.
+ */
+
+#include "backend/backend.h"
+#include "core/config.h"
+#include "core/moe_config.h"
+#include "core/weights.h"
+
+#include <stddef.h>
+#include <stdio.h>
+
+typedef struct CuDev CuDev;
+typedef struct CuModel CuModel;
+
+/* The host's helpers (embedding rows, RoPE frequencies, the step-gap
+ * sink), set once before the first model: by the module's entry, or by a
+ * test that links the objects. host must outlive every model. */
+void cu_set_host(const DvHost *host);
+
+/* Devices, one "i: name (N GB)" line each, into buf. The count, or -1 when
+ * the runtime is unusable (reason in buf). */
+int cu_list_devices(char *buf, size_t cap);
+/* index -1: device 0. NULL with the reason in err. */
+CuDev *cu_dev_open(int index, char *err, size_t err_cap);
+void cu_dev_close(CuDev *d);
+const char *cu_dev_name(const CuDev *d);
+size_t cu_dev_memory(const CuDev *d);
+/* Device time inside steps and the number of steps since the last model
+ * was created. */
+void cu_dev_busy(const CuDev *d, unsigned long long *busy_ns, unsigned long long *steps);
+
+const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc);
+/* Layers [l0, l1) of the model on d, KV for n_slots sequences of max_seq
+ * positions, scratch for max_rows rows per step. NULL with the reason in
+ * err. cfg, w, mc and d must outlive the model. */
+CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                         int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
+void cu_model_free(CuModel *m);
+size_t cu_model_device_bytes(const CuModel *m);
+size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1);
+
+/* One step, as DvBackendOps begin/end (backend/backend.h): begin queues it
+ * and returns its completion as a pollable fd in *fence_fd (-1: it already
+ * finished); end returns the logits of the wanted rows, packed (last
+ * part), or the rows' hidden states (other parts), valid until the next
+ * begin; NULL when no row wanted logits or on a device error. */
+int cu_model_begin(CuModel *m, const DvStep *s, int *fence_fd);
+float *cu_model_end(CuModel *m);
+/* begin, a wait on its fd, and end, copying the result into out (NULL:
+ * discard). Returns 0 or -1. For tests. */
+int cu_model_forward(CuModel *m, const DvStep *s, float *out);
+
+/* Tests: cuBLAS takes steps of at least rows rows (0: the default). */
+void cu_model_set_gemm_rows(CuModel *m, int rows);
+/* Tests: whether steps replay CUDA graphs (on by default). */
+void cu_model_set_graphs(CuModel *m, int on);
+/* Graph launches and captures since create. */
+void cu_model_graph_stats(const CuModel *m, unsigned long long *replays, unsigned long long *captures);
+
+#endif /* DAVROS_CUDA_CU_MODEL_H */

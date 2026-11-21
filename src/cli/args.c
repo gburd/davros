@@ -86,15 +86,17 @@ void print_usage(const char *prog_name) {
     printf("  --kv-ram-fraction <f> Share of free RAM the KV cache may use (default 0.60)\n");
     printf("  --device <d>        Where the model runs: cpu (default), vulkan (the first\n");
     printf("                      discrete GPU, else integrated), vulkan:N (device N; see\n");
-    printf("                      --list-devices). With --server; dense and routed-MoE\n");
-    printf("                      models of F32, F16, legacy (Q4_0..Q8_0) and K-quant\n");
-    printf("                      (Q2_K..Q6_K) weights. Needs a build with VULKAN=1 and\n");
-    printf("                      davros-vulkan.so next to the binary.\n");
-    printf("  --gpu-layers <n>    With --device vulkan: put the last n layers (and the output\n");
+    printf("                      --list-devices), cuda or cuda:N (an NVIDIA GPU). With\n");
+    printf("                      --server. Vulkan: dense and routed-MoE models of F32,\n");
+    printf("                      F16, legacy (Q4_0..Q8_0) and K-quant (Q2_K..Q6_K)\n");
+    printf("                      weights; CUDA: dense Llama-family models of the same\n");
+    printf("                      weights. Needs a build with VULKAN=1 or CUDA=1 and\n");
+    printf("                      davros-vulkan.so or davros-cuda.so next to the binary.\n");
+    printf("  --gpu-layers <n>    With a GPU --device: put the last n layers (and the output\n");
     printf("                      layer) on the GPU and the rest on the CPU; all puts the\n");
     printf("                      whole model on the GPU, 0 none (llama.cpp's -ngl). Not\n");
     printf("                      given: the whole model, unless --placement auto splits it.\n");
-    printf("  --placement <p>     With --device vulkan, how the CPU and the GPU share the\n");
+    printf("  --placement <p>     With a GPU --device, how the CPU and the GPU share the\n");
     printf("                      model: auto (default: when the model fits, the faster of\n");
     printf("                      the GPU and the CPU, or both serving their own requests,\n");
     printf("                      by a startup probe; a layer split sized by memory and\n");
@@ -102,7 +104,7 @@ void print_usage(const char *prog_name) {
     printf("                      alone, or the --gpu-layers split's parts in turn), data\n");
     printf("                      (each device holds the whole model and serves its own\n");
     printf("                      requests), layers (the split as a two-group pipeline).\n");
-    printf("  --list-devices      List the Vulkan devices and exit.\n");
+    printf("  --list-devices      List the Vulkan and CUDA devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");
     printf("                      group; slower today, see docs/ROADMAP.md Stage 5).\n");
@@ -562,8 +564,9 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             args->device = argv[++i];
-            if (strcmp(args->device, "cpu") != 0 && strncmp(args->device, "vulkan", 6) != 0) {
-                fprintf(stderr, "Error: --device must be cpu, vulkan or vulkan:N\n");
+            if (strcmp(args->device, "cpu") != 0 && strncmp(args->device, "vulkan", 6) != 0 &&
+                strncmp(args->device, "cuda", 4) != 0) {
+                fprintf(stderr, "Error: --device must be cpu, vulkan, vulkan:N, cuda or cuda:N\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--gpu-layers") == 0 && i + 1 < argc) {

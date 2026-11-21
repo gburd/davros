@@ -1,0 +1,75 @@
+#ifndef DAVROS_CUDA_CU_KERNELS_H
+#define DAVROS_CUDA_CU_KERNELS_H
+
+/*
+ * cuda/cu_kernels: the CUDA module's device kernels (2026-11-21, ROADMAP
+ * 5.5), as C-callable launchers that queue work on a stream. Built by nvcc
+ * into davros-cuda.so only; cu_model.c is the one caller.
+ *
+ * Weight layouts on the device (cu_model.c uploads them), a weight of d
+ * rows of n elements, row j holding output j's coefficients:
+ *   CU_WT_F16:  [d][n] half.
+ *   CU_WT_Q8_0: [d][n] int8 quants, then [d][n / 32] half scales (GGUF's
+ *               34-byte blocks split so every quant load is 16-byte aligned).
+ *   CU_WT_Q4K:  GGUF Q4_K blocks unchanged, 144 bytes per 256 elements.
+ *   CU_WT_Q6K:  [d][n / 256] x 192 bytes (ql 128, qh 64, as in GGUF), then
+ *               [d][n / 256] x 20 bytes (16 int8 scales, f32 d).
+ * The KV cache is F16, [slot][layer][kv head][pos][hd] for K and for V.
+ *
+ * Every launcher takes the stream as a void * (a cudaStream_t) so this
+ * header needs no CUDA headers, and returns 0, or -1 when the launch failed.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4 };
+
+/* Most rows one GEMV launch takes (cu_gemv loops over chunks of this). */
+#define CU_GEMV_MAX_ROWS 16
+
+/* out[r][j] (+)= sum_i w[j][i] x[r][i] for rows r < rows, j < d, from f32
+ * activations; acc: add into out (the residual add). */
+int cu_gemv(void *st, const void *w, int wt, const float *x, float *out, int n, int d, int rows, int acc);
+/* Rows [j0, j0 + nrows) of weight w as [nrows][n] half into dst. */
+int cu_dequant_f16(void *st, const void *w, int wt, int n, int d, int j0, int nrows, void *dst);
+/* f32 [count] -> half [count] (activations for cuBLAS). */
+int cu_f32_to_f16(void *st, const float *x, void *dst, size_t count);
+/* out[r] = x[r] / rms(x[r]) * w, rows of n. out may be x. */
+int cu_rmsnorm(void *st, const float *x, const float *w, float *out, int n, int rows, float eps);
+/* Per-head RMSNorm of q [rows][nq][hd] and k [rows][nk][hd] (Qwen3). */
+int cu_qk_norm(void *st, float *q, float *k, const float *qn, const float *kn, int rows, int nq, int nk,
+               int hd, float eps);
+/* RoPE of q and k at each row's position pos[r] (device ints); layout 0
+ * rotates pairs (2i, 2i + 1), 1 (NEOX) pairs (i, i + hd / 2). */
+int cu_rope(void *st, float *q, float *k, const int *pos, const float *freq, int rows, int nq, int nk,
+            int hd, int layout, float freq_scale);
+/* x[r][i] += b[i], rows of width. */
+int cu_add_bias(void *st, float *x, const float *b, int rows, int width);
+/* g = act(g) * u over n elements; act 0 SiLU, 1 ReLU^2. */
+int cu_act_mul(void *st, float *g, const float *u, size_t n, int act);
+/* k, v [rows][nk][hd] into the cache at (slot[r], layer, head, pos[r]). */
+int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, const int *pos,
+                const int *slot, int rows, int nk, int hd, int max_seq, int layer, int n_layers);
+/* Causal attention of q [rows][nq][hd] over each row's slot, positions
+ * 0..pos[r], into out [rows][nq][hd], one block per (row, KV head, split).
+ * n_split > 1 splits each row's positions in n_split chunks (sized in the
+ * kernel from the row's own length, so a recorded graph stays valid as the
+ * context grows) with partials in part, [rows][nq][n_split][hd + 2]
+ * floats. hd is 64, 128 or 256 and nq / nk at most 8 (cu_attn_ok). */
+int cu_attention(void *st, const float *q, const void *kc, const void *vc, const int *pos,
+                 const int *slot, float *out, float *part, int rows, int nq, int nk, int hd, int max_seq,
+                 int layer, int n_layers, float scale, int n_split);
+int cu_attn_ok(int hd, int group);
+/* dst[i] = src[idx[i]] for i < count, rows of width floats. */
+int cu_gather_rows(void *st, const float *src, float *dst, const int *idx, int count, int width);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DAVROS_CUDA_CU_KERNELS_H */

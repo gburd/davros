@@ -1,0 +1,364 @@
+/*
+ * tests/test_cu_model.c: the CUDA forward pass (davros-cuda.so's cu_model)
+ * against the CPU one (2026-11-21). Needs a CUDA build (make CUDA=1), an
+ * NVIDIA GPU and a model (DAVROS_TEST_MODEL or models/smollm2-q8_0.gguf);
+ * skipped otherwise. DAVROS_CU_DEVICE=n picks a device.
+ *
+ * The CPU reference runs F32 activations for Q8_0 (tn_q8_0_f32_activations)
+ * and K-quant projections dequantized to F32 (its K-quant kernels round
+ * activations to 8 bits; the GPU does not), and rounds each position it
+ * stores in its KV cache to F16, as the GPU's cache holds it. Checked:
+ *   1. single rows (GEMV), positions 0..7: every logit within
+ *      KV16_MAX_DIFF of the CPU's range, same argmax;
+ *   2. an 8-row prefill (cuBLAS, f16 inputs) of another slot: its last
+ *      row against the CPU at position 7;
+ *   3. 16 greedy tokens: the same ids; decode steps replay a CUDA graph,
+ *      and a replayed step has the bits of one launched directly;
+ *   4. a 24-row step wanting every row's logits (the gather);
+ *   5. a long context (300 positions in 32-row steps, then one row, which
+ *      takes split attention) against the CPU;
+ *   6. the model as two parts (layers split in half, hidden rows between
+ *      them): the bits of the one-part model;
+ *   7. the step's completion comes out as a pollable fd (the waiter).
+ */
+#include "test_harness.h"
+#include "backend/backend.h"
+#include "backend/q4k_x8.h"
+#include "cli/model_load.h"
+#include "core/gguf_quant.h"
+#include "core/gguf_reader.h"
+#include "core/run_state.h"
+#include "math/simd_dispatch.h"
+#include "threading/thread_pool.h"
+#include "transformer/dense_matmul_dispatch.h"
+#include "transformer/forward.h"
+
+#include <math.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#if defined(DAVROS_HAS_CUDA)
+#include "cuda/cu_model.h"
+
+/* ASan's protected shadow gap overlaps the address range the CUDA driver
+ * maps; with it, cudaGetDeviceCount fails with out of memory (a known
+ * ASan/CUDA conflict). The test binary is built with ASan (make test). */
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "protect_shadow_gap=0"; }
+
+/* Bound on max |GPU - CPU| over a step's logits, as a fraction of the
+ * CPU's logit range, for single-row (GEMV) steps with the F16 cache
+ * mirrored on the CPU: accumulation order only. The Vulkan module's bound
+ * (test_vk_model part 8), which has the same arithmetic. */
+#define KV16_MAX_DIFF 2e-3
+/* Relative L2 bound for steps on cuBLAS (activations rounded to F16 on
+ * the way in, as test_vk_model's cooperative-matrix steps). */
+#define GEMM_MAX_REL 1e-2
+
+static int argmax(const float *x, int n) {
+    int b = 0;
+    for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i;
+    return b;
+}
+
+static double max_diff(const float *a, const float *b, int n) {
+    double m = 0, lo = b[0], hi = b[0];
+    for (int i = 0; i < n; i++) {
+        double d = fabs((double)a[i] - b[i]);
+        if (d > m) m = d;
+        if (b[i] < lo) lo = b[i];
+        if (b[i] > hi) hi = b[i];
+    }
+    return m / (hi > lo ? hi - lo : 1);
+}
+
+static double rel_l2(const float *a, const float *b, int n) {
+    double num = 0, den = 0;
+    for (int i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
+    return sqrt(num / (den > 0 ? den : 1));
+}
+
+static float round_f16(float f) {
+    int e;
+    if (f == 0.0f || !isfinite(f)) return f;
+    (void)frexpf(f, &e);
+    if (e < -13) e = -13;
+    float r = ldexpf(nearbyintf(ldexpf(f, 11 - e)), e - 11);
+    return fabsf(r) > 65504.0f ? copysignf(INFINITY, f) : r;
+}
+
+/* The CPU cache's entries at pos to F16 (when the CPU keeps the plain F32
+ * cache of KV_CACHE_IDX; a Qwen3 with its own head width does not). */
+static void cpu_kv_to_f16(RunState *s, const Config *cfg, int pos) {
+    if (!s->key_cache || !s->value_cache) return;
+    int hd = cfg->dim / cfg->n_heads;
+    for (int l = 0; l < cfg->n_layers; l++)
+        for (int h = 0; h < cfg->n_kv_heads; h++) {
+            size_t o = KV_CACHE_IDX(l, h, pos, 0, cfg->n_kv_heads, s->max_seq_len, hd);
+            for (int d = 0; d < hd; d++) {
+                s->key_cache[o + d] = round_f16(s->key_cache[o + d]);
+                s->value_cache[o + d] = round_f16(s->value_cache[o + d]);
+            }
+        }
+}
+
+/* The CPU reference weights: the model's own, but K-quant projections
+ * dequantized to F32 (see the header). R's arrays are freed at exit. */
+static TransformerWeights R;
+
+static const TransformerWeights *cpu_weights(LoadedModel *M) {
+    static int built;
+    TransformerWeights *w = &M->weights;
+    if (built) return built > 0 ? &R : w;
+    built = -1;
+    const Config *c = &M->config;
+    int L = c->n_layers, dim = c->dim, hid = c->hidden_dim;
+    int hd = M->moe_config.has_qk_norm && M->moe_config.attn_head_dim > 0 ? M->moe_config.attn_head_dim
+                                                                          : dim / c->n_heads;
+    int kvd = hd * c->n_kv_heads, qd = hd * c->n_heads, kq = 0;
+    for (int l = 0; l < L; l++) {
+        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+        for (int i = 0; i < 7; i++) kq |= t[i] == WEIGHT_TYPE_Q4K || t[i] == WEIGHT_TYPE_Q4K_X8 || t[i] == WEIGHT_TYPE_Q6K;
+    }
+    if (!kq) return w;
+    R = *w;
+    tn_i8 ***fs[7] = { &R.wq, &R.wk, &R.wv, &R.wo, &R.w1, &R.w2, &R.w3 };
+    int **ts[7] = { &R.wq_type, &R.wk_type, &R.wv_type, &R.wo_type, &R.w1_type, &R.w2_type, &R.w3_type };
+    const int ns[7] = { dim, dim, dim, qd, dim, hid, dim }, ds[7] = { qd, kvd, kvd, dim, hid, dim, hid };
+    for (int i = 0; i < 7; i++) {
+        tn_i8 **src = *fs[i];
+        const int *st = *ts[i];
+        *fs[i] = (tn_i8 **)calloc((size_t)L, sizeof(tn_i8 *));
+        *ts[i] = (int *)calloc((size_t)L, sizeof(int));
+        for (int l = 0; l < L; l++) {
+            size_t e = (size_t)ns[i] * ds[i];
+            (*fs[i])[l] = src[l];
+            (*ts[i])[l] = st[l];
+            if (st[l] != WEIGHT_TYPE_Q4K && st[l] != WEIGHT_TYPE_Q4K_X8 && st[l] != WEIGHT_TYPE_Q6K) continue;
+            float *f = (float *)malloc(e * sizeof(float));
+            if (st[l] == WEIGHT_TYPE_Q6K) gguf_dequant_q6_k(f, src[l], e);
+            else if (st[l] == WEIGHT_TYPE_Q4K) gguf_dequant_q4_k(f, src[l], e);
+            else {
+                unsigned char *q = (unsigned char *)malloc(e / 256 * 144);
+                dv_q4k_unpack_x8(q, (const unsigned char *)src[l], ns[i], ds[i]);
+                gguf_dequant_q4_k(f, q, e);
+                free(q);
+            }
+            (*fs[i])[l] = (tn_i8 *)f;
+            (*ts[i])[l] = WEIGHT_TYPE_F32;
+        }
+    }
+    built = 1;
+    printf("  (K-quant projections: the CPU reference runs them dequantized to F32)\n");
+    return &R;
+}
+
+static const float *cpu_step(LoadedModel *M, ThreadPool *tp, int tok, int pos) {
+    const float *l = transformer_forward(tok, pos, &M->config, cpu_weights(M), M->state, &M->moe_config, tp);
+    cpu_kv_to_f16(M->state, &M->config, pos);
+    return l;
+}
+
+static int fwd(CuModel *g, const int *tk, const int *ps, const int *sl, const unsigned char *wt, int n, float *out) {
+    DvStep s = { n, tk, NULL, ps, sl, wt };
+    return cu_model_forward(g, &s, out);
+}
+
+/* Part 6: layers [0, L/2) and [L/2, L) as two parts, hidden rows handed
+ * from one to the other, against the whole model (gm) on the same steps:
+ * the same kernels on the same inputs, so the same bits. */
+static void two_parts(CuDev *d, LoadedModel *M, CuModel *gm, const int *seq) {
+    char err[256] = "";
+    int L = M->config.n_layers, h = L / 2, V = M->config.vocab_size, dim = M->config.dim;
+    CuModel *a = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, h, 1, 64, 16, err, sizeof(err));
+    CuModel *b = a ? cu_model_create(d, &M->config, &M->weights, &M->moe_config, h, L, 1, 64, 16, err, sizeof(err)) : NULL;
+    TEST_ASSERT(a && b, "two parts created");
+    float *hid = (float *)malloc((size_t)16 * dim * sizeof(float));
+    float *l2 = (float *)malloc((size_t)V * sizeof(float)), *l1 = (float *)malloc((size_t)V * sizeof(float));
+    int same = a && b;
+    int ps[16], sl[16], sl1[16];
+    unsigned char wt[16] = { 0 };
+    for (int i = 0; i < 16; i++) { ps[i] = i; sl[i] = 0; sl1[i] = 1; }
+    wt[15] = 1;
+    if (same) {
+        DvStep s1 = { 16, seq, NULL, ps, sl, NULL };
+        TEST_ASSERT(cu_model_forward(a, &s1, hid) == 0, "first part's step");
+        DvStep s2 = { 16, NULL, hid, ps, sl, wt };
+        TEST_ASSERT(cu_model_forward(b, &s2, l2) == 0, "second part's step");
+        TEST_ASSERT(fwd(gm, seq, ps, sl1, wt, 16, l1) == 0, "whole-model step");
+        same = memcmp(l1, l2, (size_t)V * sizeof(float)) == 0;
+        printf("  two parts (layers 0-%d, %d-%d): max |diff| %.2e of the range against one part\n", h - 1, h,
+               L - 1, max_diff(l2, l1, V));
+    }
+    TEST_ASSERT(same, "two parts: the bits of the one-part model");
+    free(hid); free(l1); free(l2);
+    cu_model_free(b);
+    cu_model_free(a);
+}
+
+/* Parts 1 and 7: single rows against the CPU; one step's fd polled. */
+static int single_rows(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *toks, float *gl) {
+    int V = M->config.vocab_size, same_top = 1;
+    double worst = 0;
+    M->state->current_pos = 0;
+    for (int p = 0; p < 8; p++) {
+        int slot = 0;
+        unsigned char want = 1;
+        if (p == 0) {
+            DvStep s = { 1, &toks[0], NULL, &p, &slot, &want };
+            int fd = -1;
+            TEST_ASSERT(cu_model_begin(gm, &s, &fd) == 0 && fd >= 0, "begin hands out a pollable fd");
+            struct pollfd pf = { fd, POLLIN, 0 };
+            TEST_ASSERT(fd >= 0 && poll(&pf, 1, 60000) == 1, "the fd becomes readable");
+            if (fd >= 0) close(fd);
+            const float *o = cu_model_end(gm);
+            TEST_ASSERT(o != NULL, "end returns the logits");
+            if (o) memcpy(gl, o, (size_t)V * sizeof(float));
+        } else {
+            TEST_ASSERT(fwd(gm, &toks[p], &p, &slot, &want, 1, gl) == 0, "gpu step");
+        }
+        const float *cl = cpu_step(M, tp, toks[p], p);
+        double e = max_diff(gl, cl, V);
+        if (e > worst) worst = e;
+        if (argmax(gl, V) != argmax(cl, V)) same_top = 0;
+    }
+    printf("  single rows: max |logit diff| %.2e of the range (bound %.0e), argmax %s\n", worst, KV16_MAX_DIFF,
+           same_top ? "same" : "differs");
+    TEST_ASSERT(worst <= KV16_MAX_DIFF, "single-row logits within KV16_MAX_DIFF of the CPU");
+    TEST_ASSERT(same_top, "single-row argmax matches the CPU at every position");
+    return same_top;
+}
+
+/* Part 3: greedy decode from position 8 on slot 0, then the graph checks.
+ * Returns whether the ids matched; seq gets the 24 tokens. */
+static int greedy(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *toks, int *seq, float *gl) {
+    int V = M->config.vocab_size, gt = argmax(M->state->logits, V), ct = gt, same = 1;
+    memcpy(seq, toks, 8 * sizeof(int));
+    for (int p = 8; p < 24; p++) {
+        int slot = 0;
+        unsigned char want = 1;
+        seq[p] = gt;
+        TEST_ASSERT(fwd(gm, &gt, &p, &slot, &want, 1, gl) == 0, "gpu decode");
+        const float *c2 = cpu_step(M, tp, ct, p);
+        gt = argmax(gl, V);
+        ct = argmax(c2, V);
+        if (gt != ct) { same = 0; printf("  diverged at position %d: gpu %d cpu %d\n", p, gt, ct); break; }
+    }
+    TEST_ASSERT(same, "greedy decode: same 16 tokens on the GPU and the CPU");
+    unsigned long long rep, cap;
+    cu_model_graph_stats(gm, &rep, &cap);
+    printf("  CUDA graphs: %llu replays, %llu captures\n", rep, cap);
+    TEST_ASSERT(rep >= 10, "decode steps replay a captured graph");
+    /* Position 23 again, replayed, then launched directly: same bits (the
+     * KV entry is rewritten with the same values both times). */
+    int p = 23, slot = 0, tk = seq[23];
+    unsigned char want = 1;
+    float *a = (float *)malloc((size_t)V * sizeof(float)), *b = (float *)malloc((size_t)V * sizeof(float));
+    TEST_ASSERT(fwd(gm, &tk, &p, &slot, &want, 1, a) == 0, "replayed step");
+    cu_model_set_graphs(gm, 0);
+    TEST_ASSERT(fwd(gm, &tk, &p, &slot, &want, 1, b) == 0, "direct step");
+    cu_model_set_graphs(gm, 1);
+    TEST_ASSERT(memcmp(a, b, (size_t)V * sizeof(float)) == 0, "a replayed graph and a direct launch: same logits");
+    free(a); free(b);
+    return same;
+}
+
+/* Parts 4 and 5: 24 rows with every row's logits, then a long context. */
+static void long_steps(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *seq, float *gl) {
+    int V = M->config.vocab_size;
+    int pos24[24], slot24[24];
+    unsigned char want24[24];
+    for (int i = 0; i < 24; i++) { pos24[i] = i; slot24[i] = 1; want24[i] = 1; }
+    TEST_ASSERT(fwd(gm, seq, pos24, slot24, want24, 24, gl) == 0, "gpu 24-row step");
+    double e24 = rel_l2(gl + (size_t)23 * V, M->state->logits, V);
+    printf("  24-row step (cuBLAS): relative L2 %.2e vs the CPU\n", e24);
+    TEST_ASSERT(e24 < GEMM_MAX_REL && argmax(gl + (size_t)23 * V, V) == argmax(M->state->logits, V),
+                "24-row step matches the CPU");
+    int tk[32], ps[32], s0[32];
+    unsigned char wt[32];
+    const float *cl = NULL;
+    for (int p0 = 24; p0 < 300; p0 += 32) {
+        int n = 300 - p0 < 32 ? 300 - p0 : 32;
+        for (int i = 0; i < n; i++) {
+            tk[i] = 100 + (p0 + i) % 500; ps[i] = p0 + i; s0[i] = 0; wt[i] = i == n - 1;
+            cl = cpu_step(M, tp, tk[i], p0 + i);
+        }
+        TEST_ASSERT(fwd(gm, tk, ps, s0, wt, n, gl) == 0, "gpu long-context step");
+    }
+    double e5 = rel_l2(gl, cl, V);
+    printf("  position 299 after 32-row steps: relative L2 %.2e vs the CPU\n", e5);
+    TEST_ASSERT(e5 < GEMM_MAX_REL && argmax(gl, V) == argmax(cl, V), "long context matches the CPU");
+    int t = 4649, p = 300, slot = 0;
+    unsigned char want = 1;
+    TEST_ASSERT(fwd(gm, &t, &p, &slot, &want, 1, gl) == 0, "gpu step at position 300");
+    cl = cpu_step(M, tp, t, p);
+    double e = max_diff(gl, cl, V);
+    printf("  one row at position 300 (split attention): max |logit diff| %.2e of the range\n", e);
+    TEST_ASSERT(e <= KV16_MAX_DIFF && argmax(gl, V) == argmax(cl, V), "split attention matches the CPU");
+}
+#endif
+
+int main(void) {
+#if !defined(DAVROS_HAS_CUDA)
+    printf("  (built without CUDA: make CUDA=1) skipped\n");
+    TEST_SUMMARY();
+#else
+    tn_simd_init();
+    tn_q8_0_f32_activations = 1;
+    const char *path = getenv("DAVROS_TEST_MODEL");
+    if (!path) path = "models/smollm2-q8_0.gguf";
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("  (no model at %s) skipped\n", path); TEST_SUMMARY(); }
+    fclose(f);
+    char err[256] = "";
+    const char *dv = getenv("DAVROS_CU_DEVICE");
+    CuDev *d = cu_dev_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    if (!d) { printf("  (no CUDA device: %s) skipped\n", err); TEST_SUMMARY(); }
+    printf("  device: %s, model %s\n", cu_dev_name(d), path);
+    cu_set_host(dv_backend_host());
+    ThreadPool *tp = threadpool_create(4);
+    static LoadedModel M;
+    TEST_ASSERT(load_gguf_model(&M, path, true, 0, tp, false) == TN_OK, "load model");
+    const char *why = cu_model_supported(&M.config, &M.weights, &M.moe_config);
+    if (why) {
+        printf("  (model not supported on CUDA: %s) skipped\n", why);
+        loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
+        TEST_SUMMARY();
+    }
+    int V = M.config.vocab_size;
+    CuModel *gm = cu_model_create(d, &M.config, &M.weights, &M.moe_config, 0, M.config.n_layers, 2, 320, 32,
+                                  err, sizeof(err));
+    TEST_ASSERT(gm != NULL, "upload the model");
+    if (!gm) {
+        printf("  %s\n", err);
+        loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
+        TEST_SUMMARY();
+    }
+    printf("  device memory: %.1f MB\n", (double)cu_model_device_bytes(gm) / 1e6);
+    static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
+    float *gl = (float *)malloc((size_t)24 * V * sizeof(float));
+    single_rows(gm, &M, tp, toks, gl);
+    /* 2. Slot 1 prefills the 8 tokens in one step (cuBLAS). */
+    int pos8[8], slot8[8];
+    unsigned char want8[8];
+    for (int i = 0; i < 8; i++) { pos8[i] = i; slot8[i] = 1; want8[i] = i == 7; }
+    TEST_ASSERT(fwd(gm, toks, pos8, slot8, want8, 8, gl) == 0, "gpu prefill step");
+    double eb = rel_l2(gl, M.state->logits, V);
+    printf("  8-row prefill (cuBLAS): relative L2 %.2e vs the CPU\n", eb);
+    TEST_ASSERT(eb < GEMM_MAX_REL && argmax(gl, V) == argmax(M.state->logits, V), "8-row prefill matches the CPU");
+    int seq[24];
+    if (greedy(gm, &M, tp, toks, seq, gl)) {
+        long_steps(gm, &M, tp, seq, gl);
+        two_parts(d, &M, gm, seq);
+    }
+    free(gl);
+    cu_model_free(gm);
+    loaded_model_free(&M);
+    threadpool_destroy(tp);
+    cu_dev_close(d);
+    TEST_SUMMARY();
+#endif
+}

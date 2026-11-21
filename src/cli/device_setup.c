@@ -725,17 +725,19 @@ int device_list(void) {
     for (int i = 0; i < na && i < 16; i++)
         printf("  %s %s %s%s%s\n", ad[i].kind == XTC_ACCEL_KIND_NPU ? "npu" : "gpu", ad[i].name, ad[i].node,
                ad[i].driver[0] ? " driver " : "", ad[i].driver);
-    char err[512] = "", buf[4096] = "";
-    const DvBackendOps *vk = dv_backend_load("vulkan", err, sizeof(err));
-    if (!vk) {
-        printf("No Vulkan: %s\n", err);
-        return 1;
+    /* Then each GPU module's own view: --device vulkan:N and cuda:N index these. */
+    static const char *const mods[2][2] = { { "vulkan", "Vulkan" }, { "cuda", "CUDA" } };
+    int found = 0;
+    for (int m = 0; m < 2; m++) {
+        char err[512] = "", buf[4096] = "";
+        const DvBackendOps *ops = dv_backend_load(mods[m][0], err, sizeof(err));
+        int n = ops ? ops->list(buf, sizeof(buf)) : -1;
+        if (n < 0) {
+            printf("No %s: %s\n", mods[m][1], ops ? buf : err);
+            continue;
+        }
+        printf("%d %s device%s\n%s", n, mods[m][1], n == 1 ? "" : "s", buf);
+        found = 1;
     }
-    int n = vk->list(buf, sizeof(buf));
-    if (n < 0) {
-        printf("No Vulkan: %s\n", buf);
-        return 1;
-    }
-    printf("%d Vulkan device%s\n%s", n, n == 1 ? "" : "s", buf);
-    return 0;
+    return found ? 0 : 1;
 }

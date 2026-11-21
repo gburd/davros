@@ -1,0 +1,926 @@
+/*
+ * cuda/cu_model.c: see cuda/cu_model.h.
+ */
+#include "cuda/cu_model.h"
+
+#include "backend/q4k_x8.h"
+#include "core/gguf_reader.h"
+#include "cuda/cu_kernels.h"
+
+#include <cublas_v2.h>
+#include <cuda_runtime_api.h>
+
+#include <errno.h>
+#include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+/* cuBLAS takes projections of at least this many rows by default: from 8
+ * rows its tensor-core GEMM over F16 weights beats the GEMV, which reads
+ * the activations once per weight row (brief and L4 sweep, 2026-11-21). */
+#define CU_GEMM_ROWS 8
+/* Steps of at most this many rows replay a CUDA graph per shape (decode
+ * steps recur; larger mixed and prefill steps vary and launch directly). */
+#define CU_GRAPH_MAX_ROWS 64
+#define CU_GRAPH_CACHE 48
+/* Split-K attention: enough (row, KV head, split) blocks for two waves on
+ * the device's multiprocessors, at most this many splits per row. */
+#define CU_ATTN_MAX_SPLIT 32
+/* The cuBLAS workspace: set explicitly, so a graph capture never makes
+ * cuBLAS allocate. */
+#define CU_BLAS_WS (32u << 20)
+
+static const DvHost *g_host;
+
+void cu_set_host(const DvHost *host) { g_host = host; }
+
+/* ── Device ───────────────────────────────────────────────────────────── */
+
+struct CuDev {
+    int              index;
+    char             name[256];
+    size_t           mem;
+    int              sms;
+    cudaStream_t     stream;
+    cublasHandle_t   blas;
+    void            *blas_ws;
+    /* Two (start, end) event pairs, alternating by step: the gap from one
+     * step's end to the next one's start reads the previous pair. */
+    cudaEvent_t      ev_start[2], ev_end[2];
+    int              cur;            /* the pair of the step in flight */
+    int              have_prev;      /* the other pair holds the previous step */
+    int              chained;        /* the step in flight began right after a collect */
+    int              collected;      /* a collect since the last begin */
+    atomic_ullong    busy_ns, steps;
+    /* The waiter: waits for each armed step's end event, then makes its
+     * eventfd readable (CUDA has no pollable completion). One step in
+     * flight per device: one slot. */
+    pthread_t        waiter;
+    pthread_mutex_t  wmu;
+    pthread_cond_t   wcv;
+    int              wfd;            /* the armed step's eventfd (the waiter's copy), -1: none */
+    cudaEvent_t      wev;            /* the event it waits for */
+    int              wstop, wfailed;
+};
+
+static void set_err(char *err, size_t cap, const char *fmt, const char *detail) {
+    if (err && cap) snprintf(err, cap, fmt, detail);
+}
+
+int cu_list_devices(char *buf, size_t cap) {
+    int n = 0;
+    cudaError_t e = cudaGetDeviceCount(&n);
+    if (buf && cap) buf[0] = '\0';
+    if (e != cudaSuccess) {
+        if (buf && cap) snprintf(buf, cap, "no CUDA device: %s", cudaGetErrorString(e));
+        return -1;
+    }
+    size_t used = 0;
+    for (int i = 0; i < n && buf && used < cap; i++) {
+        struct cudaDeviceProp p;
+        if (cudaGetDeviceProperties(&p, i) != cudaSuccess) continue;
+        int w = snprintf(buf + used, cap - used, "%d: %s (%.1f GB, compute %d.%d)\n", i, p.name,
+                         (double)p.totalGlobalMem / 1e9, p.major, p.minor);
+        if (w < 0) break;
+        used += (size_t)w;
+    }
+    return n;
+}
+
+static void *waiter_main(void *arg) {
+    CuDev *d = (CuDev *)arg;
+    cudaSetDevice(d->index);
+    pthread_mutex_lock(&d->wmu);
+    for (;;) {
+        while (d->wfd < 0 && !d->wstop) pthread_cond_wait(&d->wcv, &d->wmu);
+        if (d->wfd < 0) break;
+        int fd = d->wfd;
+        cudaEvent_t ev = d->wev;
+        pthread_mutex_unlock(&d->wmu);
+        /* No timeout of its own: the engine's step watchdog owns hangs. A
+         * failed wait still makes the fd readable; the collect reports it. */
+        cudaError_t r = cudaEventSynchronize(ev);
+        pthread_mutex_lock(&d->wmu);
+        d->wfailed = r != cudaSuccess;
+        pthread_mutex_unlock(&d->wmu);
+        uint64_t one = 1;
+        ssize_t w;
+        do w = write(fd, &one, sizeof(one));
+        while (w < 0 && errno == EINTR);
+        close(fd);
+        pthread_mutex_lock(&d->wmu);
+        d->wfd = -1;
+        pthread_cond_broadcast(&d->wcv);
+    }
+    pthread_mutex_unlock(&d->wmu);
+    return NULL;
+}
+
+/* Starts the waiter with process signals blocked (they go to davros' own
+ * threads; faults stay on the faulting thread), as the Vulkan module's. */
+static int waiter_start(CuDev *d) {
+    d->wfd = -1;
+    pthread_mutex_init(&d->wmu, NULL);
+    pthread_cond_init(&d->wcv, NULL);
+    sigset_t mask, old;
+    sigfillset(&mask);
+    static const int keep[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT };
+    for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) sigdelset(&mask, keep[i]);
+    pthread_sigmask(SIG_SETMASK, &mask, &old);
+    int rc = pthread_create(&d->waiter, NULL, waiter_main, d);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (rc != 0) {
+        pthread_mutex_destroy(&d->wmu);
+        pthread_cond_destroy(&d->wcv);
+        return -1;
+    }
+    return 0;
+}
+
+CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
+    int n = 0;
+    cudaError_t e = cudaGetDeviceCount(&n);
+    if (e != cudaSuccess || n == 0) {
+        set_err(err, err_cap, "no CUDA device (%s)", e != cudaSuccess ? cudaGetErrorString(e) : "none found");
+        return NULL;
+    }
+    if (index < 0) index = 0;
+    if (index >= n) {
+        if (err && err_cap) snprintf(err, err_cap, "no CUDA device %d (%d found)", index, n);
+        return NULL;
+    }
+    CuDev *d = (CuDev *)calloc(1, sizeof(*d));
+    if (!d) return NULL;
+    d->index = index;
+    struct cudaDeviceProp p;
+    if (cudaSetDevice(index) != cudaSuccess || cudaGetDeviceProperties(&p, index) != cudaSuccess) {
+        set_err(err, err_cap, "%s", "could not open the CUDA device");
+        free(d);
+        return NULL;
+    }
+    snprintf(d->name, sizeof(d->name), "%s", p.name);
+    d->mem = p.totalGlobalMem;
+    d->sms = p.multiProcessorCount;
+    int ok = cudaStreamCreateWithFlags(&d->stream, cudaStreamNonBlocking) == cudaSuccess;
+    for (int i = 0; ok && i < 2; i++)
+        ok = cudaEventCreate(&d->ev_start[i]) == cudaSuccess &&
+             cudaEventCreateWithFlags(&d->ev_end[i], cudaEventBlockingSync) == cudaSuccess;
+    ok = ok && cublasCreate(&d->blas) == CUBLAS_STATUS_SUCCESS;
+    ok = ok && cudaMalloc(&d->blas_ws, CU_BLAS_WS) == cudaSuccess;
+    ok = ok && cublasSetStream(d->blas, d->stream) == CUBLAS_STATUS_SUCCESS &&
+         cublasSetWorkspace(d->blas, d->blas_ws, CU_BLAS_WS) == CUBLAS_STATUS_SUCCESS;
+    ok = ok && waiter_start(d) == 0;
+    if (!ok) {
+        set_err(err, err_cap, "%s", "could not set up the CUDA stream, events or cuBLAS");
+        if (d->blas) cublasDestroy(d->blas);
+        cudaFree(d->blas_ws);
+        if (d->stream) cudaStreamDestroy(d->stream);
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
+void cu_dev_close(CuDev *d) {
+    if (!d) return;
+    pthread_mutex_lock(&d->wmu);
+    d->wstop = 1;
+    pthread_cond_broadcast(&d->wcv);
+    pthread_mutex_unlock(&d->wmu);
+    pthread_join(d->waiter, NULL);
+    pthread_mutex_destroy(&d->wmu);
+    pthread_cond_destroy(&d->wcv);
+    cudaSetDevice(d->index);
+    cudaStreamSynchronize(d->stream);
+    cublasDestroy(d->blas);
+    cudaFree(d->blas_ws);
+    for (int i = 0; i < 2; i++) {
+        cudaEventDestroy(d->ev_start[i]);
+        cudaEventDestroy(d->ev_end[i]);
+    }
+    cudaStreamDestroy(d->stream);
+    free(d);
+}
+
+const char *cu_dev_name(const CuDev *d) { return d ? d->name : ""; }
+size_t cu_dev_memory(const CuDev *d) { return d ? d->mem : 0; }
+
+void cu_dev_busy(const CuDev *d, unsigned long long *busy_ns, unsigned long long *steps) {
+    *busy_ns = d ? atomic_load(&((CuDev *)d)->busy_ns) : 0;
+    *steps = d ? atomic_load(&((CuDev *)d)->steps) : 0;
+}
+
+/* Arms the waiter for the step whose end is ev: an eventfd the caller owns
+ * (*fd_out) and the waiter's dup of it. Returns 0, or -1 (nothing armed). */
+static int waiter_arm(CuDev *d, cudaEvent_t ev, int *fd_out) {
+    int fd = eventfd(0, EFD_CLOEXEC);
+    if (fd < 0) return -1;
+    int mine = dup(fd);
+    if (mine < 0) {
+        close(fd);
+        return -1;
+    }
+    pthread_mutex_lock(&d->wmu);
+    while (d->wfd >= 0) pthread_cond_wait(&d->wcv, &d->wmu);   /* the previous step's write */
+    d->wfd = mine;
+    d->wev = ev;
+    pthread_cond_broadcast(&d->wcv);
+    pthread_mutex_unlock(&d->wmu);
+    *fd_out = fd;
+    return 0;
+}
+
+/* After the step's fd signalled: whether it failed, and its device time
+ * (and the gap since the previous step) into the counters. */
+static int collect(CuDev *d) {
+    pthread_mutex_lock(&d->wmu);
+    while (d->wfd >= 0) pthread_cond_wait(&d->wcv, &d->wmu);
+    int failed = d->wfailed;
+    d->wfailed = 0;
+    pthread_mutex_unlock(&d->wmu);
+    d->collected = 1;
+    if (failed || cudaEventSynchronize(d->ev_end[d->cur]) != cudaSuccess) return -1;
+    float ms = 0.0f;
+    if (cudaEventElapsedTime(&ms, d->ev_start[d->cur], d->ev_end[d->cur]) == cudaSuccess && ms >= 0.0f) {
+        atomic_fetch_add(&d->busy_ns, (unsigned long long)((double)ms * 1e6));
+        atomic_fetch_add(&d->steps, 1);
+    }
+    float gap = 0.0f;
+    if (g_host && g_host->step_gap && d->chained && d->have_prev &&
+        cudaEventElapsedTime(&gap, d->ev_end[d->cur ^ 1], d->ev_start[d->cur]) == cudaSuccess && gap >= 0.0f)
+        g_host->step_gap((double)gap / 1e3);
+    d->have_prev = 1;
+    return 0;
+}
+
+/* ── Model ────────────────────────────────────────────────────────────── */
+
+/* One projection: the stored weights (q, of type wt) and the F16 form
+ * cuBLAS reads (h: q itself for F16 weights, a copy, or NULL). */
+typedef struct {
+    void *q, *h;
+    int   wt, n, d;
+} CuW;
+
+typedef struct {
+    CuW    wq, wk, wv, wo, w1, w2, w3;
+    float *rms_att, *rms_ffn, *bq, *bk, *bv, *qn, *kn;
+} CuLayer;
+
+typedef struct {
+    uint64_t        key;
+    cudaGraphExec_t exec;
+    unsigned long   used;
+} CuGraph;
+
+struct CuModel {
+    CuDev *dev;
+    const Config *cfg;
+    const TransformerWeights *w;
+    int n_slots, max_seq, max_rows;
+    int dim, hidden, nq, nk, hd, kv_dim, qd, vocab;
+    int l0, n_layers, first, last;
+    CuLayer *L;
+    CuW cls;
+    float *rms_final, *freq;
+    void *kc, *vc;
+    /* Scratch, [max_rows] rows each. */
+    float *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits, *attn_part;
+    void *xh;                 /* F16 activations for cuBLAS [max_rows][widest input] */
+    const float *xh_of;       /* the buffer xh holds, converted in this step; NULL: none */
+    void *wtmp;               /* F16 dequant scratch for a weight without a copy (NULL: none) */
+    size_t wtmp_bytes;
+    int attn_split_max;       /* splits per row (1: never split) */
+    /* Device meta: x rows (first part: embeddings), pos, slot, the wanted
+     * rows' indexes; its pinned host twin is copied in at a step's start. */
+    char *meta_d, *meta_h;
+    size_t meta_bytes;
+    float *out_h;             /* pinned: the step's logits (last part) or hidden rows */
+    int gemm_rows, graphs_on;
+    CuGraph graph[CU_GRAPH_CACHE];
+    unsigned long graph_tick;
+    unsigned long long graph_replays, graph_captures;
+    int pending, pending_n;   /* a step in flight; its output rows */
+    int failed;               /* a launch failed while queueing the step */
+    size_t device_bytes;
+};
+
+static int head_width(const Config *cfg, const MoEConfig *mc) {
+    return mc && mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim : cfg->dim / cfg->n_heads;
+}
+
+static const float *qk_norm_w(const TransformerWeights *w, const MoEConfig *mc, int l, int k) {
+    float **wide = k ? w->qwen3moe_attn_k_norm : w->qwen3moe_attn_q_norm;
+    float **std = k ? w->q35_attn_k_norm : w->q35_attn_q_norm;
+    if (mc && mc->has_qk_norm && wide) return wide[l];
+    return std ? std[l] : NULL;
+}
+
+static int map_type(int t) {
+    switch (t) {
+    case WEIGHT_TYPE_F16: return CU_WT_F16;
+    case WEIGHT_TYPE_Q8_0: return CU_WT_Q8_0;
+    case WEIGHT_TYPE_Q4K: case WEIGHT_TYPE_Q4K_X8: return CU_WT_Q4K;
+    case WEIGHT_TYPE_Q6K: return CU_WT_Q6K;
+    default: return -1;
+    }
+}
+
+/* Why a model's layer l cannot run here, or NULL. */
+static const char *layer_unsupported(const Config *cfg, const TransformerWeights *w, int l) {
+    const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                       w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+    for (int i = 0; i < 7; i++)
+        if (map_type(t[i]) < 0) return "only F16, Q8_0, Q4_K and Q6_K projection weights run on CUDA so far";
+    if ((map_type(t[5]) >= CU_WT_Q4K && cfg->hidden_dim % 256) || (map_type(t[0]) >= CU_WT_Q4K && cfg->dim % 256))
+        return "K-quant weights need widths that are multiples of 256";
+    if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
+        return "sub-norms are not on the CUDA path yet";
+    if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) || (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))
+        return "post-norms (Gemma) are not on the CUDA path yet";
+    if ((w->bo && w->bo[l]) || (w->attn_sinks && w->attn_sinks[l]))
+        return "attention output bias and sinks (GPT-OSS) are not on the CUDA path yet";
+    return NULL;
+}
+
+const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
+    if (!cfg || !w) return "no model";
+    if (!g_host) return "the CUDA module was not given the host's helpers";
+    if (w->q35_is_q2_0_model || (mc && (moe_is_recurrent(mc) || mc->has_mla || mc->has_linear_attn || mc->is_ssm)))
+        return "only dense attention models run on CUDA so far";
+    if (mc && mc->is_moe) return "routed-expert (MoE) models are not on the CUDA path yet";
+    if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
+    if (cfg->is_encoder) return "encoder models run on the CPU";
+    int hd = head_width(cfg, mc);
+    if (hd != cfg->dim / cfg->n_heads && !(mc && mc->has_qk_norm)) return "head width differs from dim/heads";
+    if (cfg->rope_yarn_ext_factor != 0.0f || cfg->rope_factors_long || cfg->rope_dim > 0 ||
+        (cfg->rope_yarn_attn_factor != 0.0f && cfg->rope_yarn_attn_factor != 1.0f))
+        return "YaRN, LongRoPE and partial RoPE are not on the CUDA path yet";
+    if (cfg->embd_scale != 0.0f || cfg->attn_softcap != 0.0f || cfg->final_softcap != 0.0f ||
+        cfg->attn_scale != 0.0f || cfg->swa_window > 0)
+        return "Gemma's scales, soft caps and sliding windows are not on the CUDA path yet";
+    if (cfg->act_type != 0 && cfg->act_type != 1) return "only SiLU and ReLU^2 gates run on CUDA";
+    if (cfg->n_heads % cfg->n_kv_heads) return "heads not a multiple of KV heads";
+    if (!cu_attn_ok(hd, cfg->n_heads / cfg->n_kv_heads))
+        return "CUDA attention takes head widths 64, 128 and 256 with at most 8 query heads per KV head";
+    if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
+    for (int l = 0; l < cfg->n_layers; l++) {
+        const char *why = layer_unsupported(cfg, w, l);
+        if (why) return why;
+    }
+    if (!w->embd_f32 && !w->token_embedding_table) return "no embedding table";
+    return NULL;
+}
+
+/* An f16 from a float, round to nearest even (the module links nothing of davros). */
+static uint16_t float_to_half(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    uint32_t sign = (u >> 16) & 0x8000u, ex = (u >> 23) & 0xff, mant = u & 0x7fffffu;
+    if (ex == 0xff) return (uint16_t)(sign | 0x7c00u | (mant ? 0x200u : 0));
+    int e = (int)ex - 127 + 15;
+    if (e >= 31) return (uint16_t)(sign | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)sign;
+        mant |= 0x800000u;
+        uint32_t shift = (uint32_t)(14 - e);
+        uint32_t hm = mant >> shift, rem = mant & ((1u << shift) - 1), halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (hm & 1))) hm++;
+        return (uint16_t)(sign | hm);
+    }
+    uint32_t hm = mant >> 13, rem = mant & 0x1fffu;
+    uint16_t v = (uint16_t)(sign | ((uint32_t)e << 10) | hm);
+    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) v++;
+    return v;
+}
+
+static float half_to_float(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, mant = h & 0x3ffu, u;
+    if (e == 0x1f) u = sign | 0x7f800000u | (mant << 13);
+    else if (e != 0) u = sign | ((e + 112) << 23) | (mant << 13);
+    else if (mant == 0) u = sign;
+    else {
+        e = 113;
+        while (!(mant & 0x400u)) { mant <<= 1; e--; }
+        u = sign | (e << 23) | ((mant & 0x3ffu) << 13);
+    }
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static void *dev_upload(CuModel *m, const void *src, size_t bytes) {
+    void *p = NULL;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) return NULL;
+    if (cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(p);
+        return NULL;
+    }
+    m->device_bytes += bytes;
+    return p;
+}
+
+static void *dev_alloc(CuModel *m, size_t bytes) {
+    void *p = NULL;
+    if (bytes == 0) bytes = 16;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) return NULL;
+    m->device_bytes += bytes;
+    return p;
+}
+
+/* A weight of loader type t, d rows of n, in its device form (the header's
+ * layouts). Returns 0 or -1. */
+static int upload_weight(CuModel *m, CuW *o, const void *src, int t, int n, int d) {
+    o->wt = map_type(t);
+    o->n = n;
+    o->d = d;
+    size_t e = (size_t)n * (size_t)d;
+    unsigned char *h = NULL;
+    size_t bytes = 0;
+    const void *from = src;
+    if (o->wt == CU_WT_F16) {
+        bytes = e * 2;
+    } else if (o->wt == CU_WT_Q8_0) {
+        size_t nb = (size_t)n / 32;
+        bytes = e + (size_t)d * nb * 2;
+        h = (unsigned char *)malloc(bytes);
+        if (!h) return -1;
+        const unsigned char *s = (const unsigned char *)src;
+        for (size_t j = 0; j < (size_t)d; j++)
+            for (size_t b = 0; b < nb; b++) {
+                const unsigned char *blk = s + (j * nb + b) * 34;
+                memcpy(h + e + (j * nb + b) * 2, blk, 2);
+                memcpy(h + j * (size_t)n + b * 32, blk + 2, 32);
+            }
+    } else if (o->wt == CU_WT_Q4K) {
+        bytes = e / 256 * 144;
+        if (t == WEIGHT_TYPE_Q4K_X8) {
+            h = (unsigned char *)malloc(bytes);
+            if (!h) return -1;
+            dv_q4k_unpack_x8(h, (const unsigned char *)src, n, d);
+        }
+    } else {
+        size_t nb = e / 256;
+        bytes = nb * 212;
+        h = (unsigned char *)malloc(bytes);
+        if (!h) return -1;
+        for (size_t i = 0; i < nb; i++) {
+            const unsigned char *b = (const unsigned char *)src + i * 210;
+            memcpy(h + i * 192, b, 192);
+            unsigned char *tl = h + nb * 192 + i * 20;
+            memcpy(tl, b + 192, 16);
+            uint16_t f16;
+            memcpy(&f16, b + 208, 2);
+            float f = half_to_float(f16);
+            memcpy(tl + 16, &f, 4);
+        }
+    }
+    if (h) from = h;
+    o->q = dev_upload(m, from, bytes);
+    free(h);
+    if (o->wt == CU_WT_F16) o->h = o->q;
+    return o->q ? 0 : -1;
+}
+
+/* The classifier: the loader's raw Q8_0 / K-quant head as stored, else
+ * F16 from the BF16 or F32 table. */
+static int upload_cls(CuModel *m) {
+    const TransformerWeights *w = m->w;
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0)
+        return upload_weight(m, &m->cls, w->wcls_raw, WEIGHT_TYPE_Q8_0, m->dim, m->vocab);
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q6_K)
+        return upload_weight(m, &m->cls, w->wcls_raw, WEIGHT_TYPE_Q6K, m->dim, m->vocab);
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q4_K)
+        return upload_weight(m, &m->cls, w->wcls_raw, WEIGHT_TYPE_Q4K, m->dim, m->vocab);
+    size_t e = (size_t)m->vocab * (size_t)m->dim;
+    uint16_t *h = (uint16_t *)malloc(e * sizeof(uint16_t));
+    if (!h) return -1;
+    const uint16_t *bf = w->wcls ? w->wcls : w->token_embedding_table;
+    for (size_t i = 0; i < e; i++) {
+        float f;
+        if (bf) {
+            uint32_t u = (uint32_t)bf[i] << 16;
+            memcpy(&f, &u, 4);
+        } else {
+            f = w->embd_f32[i];
+        }
+        h[i] = float_to_half(f);
+    }
+    int rc = upload_weight(m, &m->cls, h, WEIGHT_TYPE_F16, m->dim, m->vocab);
+    free(h);
+    return rc;
+}
+
+/* F16 copies of the quantized weights for cuBLAS, while device memory
+ * allows (they double or triple a quantized model's footprint): every
+ * layer's in order, then the classifier, each only if free memory stays
+ * above a reserve. A weight without one is dequantized into wtmp before a
+ * GEMM; wtmp is sized for the largest projection without a copy. */
+static void make_f16_copies(CuModel *m) {
+    const size_t reserve = 512u << 20;
+    size_t need_tmp = 0;
+    int all = 1;
+    for (int i = 0; i <= m->n_layers; i++) {
+        CuW *ws[7] = { NULL };
+        int k = 0;
+        if (i < m->n_layers) {
+            CuLayer *y = &m->L[i];
+            CuW *t[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
+            memcpy(ws, t, sizeof(t));
+            k = 7;
+        } else if (m->last) {
+            ws[0] = &m->cls;
+            k = 1;
+        }
+        for (int j = 0; j < k; j++) {
+            CuW *o = ws[j];
+            if (o->h) continue;
+            size_t bytes = (size_t)o->n * (size_t)o->d * 2, fr = 0, tot = 0;
+            void *p = NULL;
+            if (all && cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > bytes + reserve &&
+                cudaMalloc(&p, bytes) == cudaSuccess) {
+                if (cu_dequant_f16(NULL, o->q, o->wt, o->n, o->d, 0, o->d, p) == 0) {
+                    o->h = p;
+                    m->device_bytes += bytes;
+                    continue;
+                }
+                cudaFree(p);
+            }
+            all = 0;   /* keep the layers in order: no copy for later weights */
+            if (o != &m->cls && bytes > need_tmp) need_tmp = bytes;
+        }
+    }
+    cudaDeviceSynchronize();
+    if (need_tmp > 0) {
+        m->wtmp = dev_alloc(m, need_tmp);
+        m->wtmp_bytes = m->wtmp ? need_tmp : 0;
+    }
+}
+
+static void free_w(CuW *o) {
+    if (o->h && o->h != o->q) cudaFree(o->h);
+    cudaFree(o->q);
+}
+
+void cu_model_free(CuModel *m) {
+    if (!m) return;
+    cudaSetDevice(m->dev->index);
+    cudaStreamSynchronize(m->dev->stream);
+    for (int i = 0; m->L && i < m->n_layers; i++) {
+        CuLayer *y = &m->L[i];
+        CuW *ws[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
+        for (int j = 0; j < 7; j++) free_w(ws[j]);
+        void *ps[] = { y->rms_att, y->rms_ffn, y->bq, y->bk, y->bv, y->qn, y->kn };
+        for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
+    }
+    free(m->L);
+    free_w(&m->cls);
+    void *ps[] = { m->rms_final, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v, m->att, m->hb, m->hb2,
+                   m->logits, m->attn_part, m->xh, m->wtmp, m->meta_d };
+    for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
+    cudaFreeHost(m->meta_h);
+    cudaFreeHost(m->out_h);
+    for (int i = 0; i < CU_GRAPH_CACHE; i++)
+        if (m->graph[i].exec) cudaGraphExecDestroy(m->graph[i].exec);
+    free(m);
+}
+
+#define FAIL(msg) do { if (err && err_cap) snprintf(err, err_cap, "%s", msg); cu_model_free(m); return NULL; } while (0)
+
+/* Uploads layer l of the model into y. Returns 0 or -1. */
+static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
+    const TransformerWeights *w = m->w;
+    int dim = m->dim, hid = m->hidden, kvd = m->kv_dim, qd = m->qd;
+    if (upload_weight(m, &y->wq, w->wq[l], w->wq_type[l], dim, qd) || upload_weight(m, &y->wk, w->wk[l], w->wk_type[l], dim, kvd) ||
+        upload_weight(m, &y->wv, w->wv[l], w->wv_type[l], dim, kvd) || upload_weight(m, &y->wo, w->wo[l], w->wo_type[l], qd, dim) ||
+        upload_weight(m, &y->w1, w->w1[l], w->w1_type[l], dim, hid) || upload_weight(m, &y->w2, w->w2[l], w->w2_type[l], hid, dim) ||
+        upload_weight(m, &y->w3, w->w3[l], w->w3_type[l], dim, hid))
+        return -1;
+    y->rms_att = (float *)dev_upload(m, w->rms_att_weight[l], (size_t)dim * 4);
+    y->rms_ffn = (float *)dev_upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
+    if (!y->rms_att || !y->rms_ffn) return -1;
+    if (w->bq && w->bq[l]) {
+        y->bq = (float *)dev_upload(m, w->bq[l], (size_t)qd * 4);
+        y->bk = (float *)dev_upload(m, w->bk[l], (size_t)kvd * 4);
+        y->bv = (float *)dev_upload(m, w->bv[l], (size_t)kvd * 4);
+        if (!y->bq || !y->bk || !y->bv) return -1;
+    }
+    const float *qn = qk_norm_w(w, mc, l, 0), *kn = qk_norm_w(w, mc, l, 1);
+    if (qn && kn) {
+        y->qn = (float *)dev_upload(m, qn, (size_t)m->hd * 4);
+        y->kn = (float *)dev_upload(m, kn, (size_t)m->hd * 4);
+        if (!y->qn || !y->kn) return -1;
+    }
+    return 0;
+}
+
+/* KV, scratch, the pinned host buffers and the attention partials. */
+static int alloc_buffers(CuModel *m) {
+    size_t R = (size_t)m->max_rows, dim = (size_t)m->dim, kvd = (size_t)m->kv_dim, hid = (size_t)m->hidden;
+    size_t qd = (size_t)m->qd;
+    size_t kv = (size_t)m->n_slots * m->n_layers * kvd * (size_t)m->max_seq * 2;
+    m->kc = dev_alloc(m, kv);
+    m->vc = dev_alloc(m, kv);
+    m->x = (float *)dev_alloc(m, R * dim * 4);
+    m->xb = (float *)dev_alloc(m, R * dim * 4);
+    m->q = (float *)dev_alloc(m, R * qd * 4);
+    m->k = (float *)dev_alloc(m, R * kvd * 4);
+    m->v = (float *)dev_alloc(m, R * kvd * 4);
+    m->att = (float *)dev_alloc(m, R * qd * 4);
+    m->hb = (float *)dev_alloc(m, R * hid * 4);
+    m->hb2 = (float *)dev_alloc(m, R * hid * 4);
+    size_t wide = hid > dim ? hid : dim;
+    if (qd > wide) wide = qd;
+    m->xh = dev_alloc(m, R * wide * 2);
+    if (m->last) m->logits = (float *)dev_alloc(m, R * (size_t)m->vocab * 4);
+    /* A split only when rows x KV heads leave the device short of blocks. */
+    int target = 2 * m->dev->sms, split_rows = target / m->nk;
+    m->attn_split_max = split_rows >= 1 ? CU_ATTN_MAX_SPLIT : 1;
+    if (m->attn_split_max > 1) {
+        size_t rows = (size_t)(split_rows < m->max_rows ? split_rows : m->max_rows);
+        m->attn_part = (float *)dev_alloc(m, rows * (size_t)m->nq * CU_ATTN_MAX_SPLIT * (size_t)(m->hd + 2) * 4);
+    }
+    m->meta_bytes = R * dim * 4 + 3 * R * 4;
+    m->meta_d = (char *)dev_alloc(m, m->meta_bytes);
+    size_t out = R * (m->last ? (size_t)m->vocab : dim) * 4;
+    if (cudaMallocHost((void **)&m->meta_h, m->meta_bytes) != cudaSuccess) m->meta_h = NULL;
+    if (cudaMallocHost((void **)&m->out_h, out) != cudaSuccess) m->out_h = NULL;
+    return m->kc && m->vc && m->x && m->xb && m->q && m->k && m->v && m->att && m->hb && m->hb2 && m->xh &&
+           (!m->last || m->logits) && (m->attn_split_max == 1 || m->attn_part) && m->meta_d && m->meta_h &&
+           m->out_h ? 0 : -1;
+}
+
+CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                         int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
+    if (!d || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers || n_slots < 1 || max_seq < 1 || max_rows < 1) {
+        if (err && err_cap) snprintf(err, err_cap, "bad part: layers %d-%d", l0, l1 - 1);
+        return NULL;
+    }
+    if (!mc && w->qwen3moe_attn_q_norm && w->qwen3moe_attn_q_norm[l0]) {
+        if (err && err_cap) snprintf(err, err_cap, "this model needs its MoEConfig (DvPartSpec.mc)");
+        return NULL;
+    }
+    const char *why = cu_model_supported(cfg, w, mc);
+    if (why) {
+        if (err && err_cap) snprintf(err, err_cap, "%s", why);
+        return NULL;
+    }
+    CuModel *m = (CuModel *)calloc(1, sizeof(*m));
+    if (!m) return NULL;
+    m->dev = d; m->cfg = cfg; m->w = w;
+    m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
+    m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
+    m->hd = head_width(cfg, mc); m->kv_dim = m->hd * m->nk; m->qd = m->hd * m->nq; m->vocab = cfg->vocab_size;
+    m->l0 = l0; m->n_layers = l1 - l0; m->first = l0 == 0; m->last = l1 == cfg->n_layers;
+    m->gemm_rows = CU_GEMM_ROWS;
+    m->graphs_on = 1;
+    cudaSetDevice(d->index);
+    m->L = (CuLayer *)calloc((size_t)m->n_layers, sizeof(CuLayer));
+    if (!m->L) FAIL("out of memory");
+    for (int i = 0; i < m->n_layers; i++)
+        if (upload_layer(m, &m->L[i], mc, l0 + i) != 0) FAIL("out of device memory uploading the weights");
+    if (m->last) {
+        m->rms_final = (float *)dev_upload(m, w->rms_final_weight, (size_t)m->dim * 4);
+        if (!m->rms_final || upload_cls(m) != 0) FAIL("out of device memory uploading the classifier");
+    }
+    float *fr = (float *)malloc((size_t)(m->hd / 2) * sizeof(float));
+    if (!fr) FAIL("out of memory");
+    g_host->rope_freqs(fr, m->hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
+    m->freq = (float *)dev_upload(m, fr, (size_t)(m->hd / 2) * 4);
+    free(fr);
+    if (!m->freq || alloc_buffers(m) != 0) FAIL("out of device memory (KV cache or scratch)");
+    make_f16_copies(m);
+    if (cudaDeviceSynchronize() != cudaSuccess) FAIL("a CUDA error while uploading the model");
+    atomic_store(&d->busy_ns, 0);
+    atomic_store(&d->steps, 0);
+    d->have_prev = 0;
+    return m;
+}
+
+size_t cu_model_device_bytes(const CuModel *m) { return m ? m->device_bytes : 0; }
+
+size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
+    if (!cfg || l0 < 0 || l1 <= l0) return 0;
+    return (size_t)2 * (size_t)(l1 - l0) * (size_t)(head_width(cfg, mc) * cfg->n_kv_heads) * 2;
+}
+
+void cu_model_set_gemm_rows(CuModel *m, int rows) { if (m) m->gemm_rows = rows > 0 ? rows : CU_GEMM_ROWS; }
+void cu_model_set_graphs(CuModel *m, int on) { if (m) m->graphs_on = on; }
+
+void cu_model_graph_stats(const CuModel *m, unsigned long long *replays, unsigned long long *captures) {
+    *replays = m ? m->graph_replays : 0;
+    *captures = m ? m->graph_captures : 0;
+}
+
+/* ── One step ─────────────────────────────────────────────────────────── */
+
+#define CHK(call) do { if ((call) != 0) m->failed = 1; } while (0)
+
+/* out (+)= W . x for rows rows: cuBLAS over the F16 weights (converting x
+ * to F16 once per input buffer: m->xh_of) from gemm_rows rows on, else the
+ * GEMV over the stored weights. */
+static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, int acc) {
+    void *st = (void *)m->dev->stream;
+    const void *wh = wt->h;
+    int gemm = rows >= m->gemm_rows && (wh || (m->wtmp && (size_t)wt->n * wt->d * 2 <= m->wtmp_bytes));
+    if (!gemm) {
+        CHK(cu_gemv(st, wt->q, wt->wt, x, out, wt->n, wt->d, rows, acc));
+        return;
+    }
+    if (m->xh_of != x) {
+        CHK(cu_f32_to_f16(st, x, m->xh, (size_t)rows * wt->n));
+        m->xh_of = x;
+    }
+    if (!wh) {
+        CHK(cu_dequant_f16(st, wt->q, wt->wt, wt->n, wt->d, 0, wt->d, m->wtmp));
+        wh = m->wtmp;
+    }
+    const float one = 1.0f, beta = acc ? 1.0f : 0.0f;
+    /* Row-major out [rows][d] = x [rows][n] . W^T, W [d][n]: in column-major
+     * terms C (d x rows) = A^T B with A = W (n x d), B = x (n x rows). */
+    if (cublasGemmEx(m->dev->blas, CUBLAS_OP_T, CUBLAS_OP_N, wt->d, rows, wt->n, &one, wh, CUDA_R_16F, wt->n,
+                     m->xh, CUDA_R_16F, wt->n, &beta, out, CUDA_R_32F, wt->d, CUBLAS_COMPUTE_32F,
+                     CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+        m->failed = 1;
+}
+
+/* Splits per row for attention on n rows: enough blocks for two waves. */
+static int attn_split(const CuModel *m, int n) {
+    if (m->attn_split_max <= 1 || !m->attn_part) return 1;
+    int target = 2 * m->dev->sms, have = n * m->nk;
+    if (have >= target || n > target / m->nk) return 1;
+    int s = (target + have - 1) / have;
+    return s > m->attn_split_max ? m->attn_split_max : s;
+}
+
+/* Queues one step of n rows (nw of them want logits) on the stream: the
+ * meta copy in, every layer, the head or the hidden rows out. */
+static void record_step(CuModel *m, int n, int nw) {
+    cudaStream_t s = m->dev->stream;
+    void *st = (void *)s;
+    const Config *cfg = m->cfg;
+    int dim = m->dim, hid = m->hidden, R = m->max_rows;
+    float scale = 1.0f / sqrtf((float)m->hd), eps = cfg->rms_norm_eps;
+    float fs = cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f;
+    const int *pos = (const int *)(m->meta_d + (size_t)R * dim * 4), *slot = pos + R, *idx = slot + R;
+    /* The rows (x, then pos, slot, idx: one copy of the used prefix of each). */
+    if (cudaMemcpyAsync(m->x, m->meta_h, (size_t)n * dim * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(m->meta_d + (size_t)R * dim * 4, m->meta_h + (size_t)R * dim * 4, (size_t)3 * R * 4,
+                        cudaMemcpyHostToDevice, s) != cudaSuccess)
+        m->failed = 1;
+    int split = attn_split(m, n);
+    for (int l = 0; l < m->n_layers; l++) {
+        const CuLayer *y = &m->L[l];
+        CHK(cu_rmsnorm(st, m->x, y->rms_att, m->xb, dim, n, eps));
+        m->xh_of = NULL;
+        mm(m, &y->wq, m->xb, m->q, n, 0);
+        mm(m, &y->wk, m->xb, m->k, n, 0);
+        mm(m, &y->wv, m->xb, m->v, n, 0);
+        if (y->bq) {
+            CHK(cu_add_bias(st, m->q, y->bq, n, m->qd));
+            CHK(cu_add_bias(st, m->k, y->bk, n, m->kv_dim));
+            CHK(cu_add_bias(st, m->v, y->bv, n, m->kv_dim));
+        }
+        if (y->qn) CHK(cu_qk_norm(st, m->q, m->k, y->qn, y->kn, n, m->nq, m->nk, m->hd, eps));
+        CHK(cu_rope(st, m->q, m->k, pos, m->freq, n, m->nq, m->nk, m->hd, cfg->rope_layout, fs));
+        CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, pos, slot, n, m->nk, m->hd, m->max_seq, l, m->n_layers));
+        CHK(cu_attention(st, m->q, m->kc, m->vc, pos, slot, m->att, m->attn_part, n, m->nq, m->nk, m->hd,
+                         m->max_seq, l, m->n_layers, scale, split));
+        mm(m, &y->wo, m->att, m->x, n, 1);
+        CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, dim, n, eps));
+        m->xh_of = NULL;
+        mm(m, &y->w1, m->xb, m->hb, n, 0);
+        mm(m, &y->w3, m->xb, m->hb2, n, 0);
+        CHK(cu_act_mul(st, m->hb, m->hb2, (size_t)n * hid, cfg->act_type));
+        mm(m, &y->w2, m->hb, m->x, n, 1);
+    }
+    if (!m->last) {
+        if (cudaMemcpyAsync(m->out_h, m->x, (size_t)n * dim * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+            m->failed = 1;
+        return;
+    }
+    if (nw == 0) return;
+    CHK(cu_gather_rows(st, m->x, m->xb, idx, nw, dim));
+    CHK(cu_rmsnorm(st, m->xb, m->rms_final, m->xb, dim, nw, eps));
+    m->xh_of = NULL;
+    mm(m, &m->cls, m->xb, m->logits, nw, 0);
+    if (cudaMemcpyAsync(m->out_h, m->logits, (size_t)nw * m->vocab * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+        m->failed = 1;
+}
+
+/* The graph for (n, nw), captured on first use; NULL when the step should
+ * launch directly (graphs off, a large step, or a capture failure). */
+static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
+    if (!m->graphs_on || n > CU_GRAPH_MAX_ROWS) return NULL;
+    uint64_t key = ((uint64_t)n << 32) | (uint64_t)(unsigned)nw;
+    int lru = 0;
+    for (int i = 0; i < CU_GRAPH_CACHE; i++) {
+        CuGraph *c = &m->graph[i];
+        if (c->exec && c->key == key) {
+            c->used = ++m->graph_tick;
+            m->graph_replays++;
+            return c->exec;
+        }
+        if (c->used < m->graph[lru].used) lru = i;   /* an empty entry has used 0 */
+    }
+    cudaStream_t s = m->dev->stream;
+    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return NULL;
+    m->failed = 0;
+    record_step(m, n, nw);
+    cudaGraph_t g = NULL;
+    cudaError_t e = cudaStreamEndCapture(s, &g);
+    cudaGraphExec_t ex = NULL;
+    if (e != cudaSuccess || m->failed || !g || cudaGraphInstantiate(&ex, g, 0) != cudaSuccess) {
+        if (g) cudaGraphDestroy(g);
+        (void)cudaGetLastError();
+        m->failed = 0;
+        return NULL;
+    }
+    cudaGraphDestroy(g);
+    if (m->graph[lru].exec) cudaGraphExecDestroy(m->graph[lru].exec);
+    m->graph[lru].exec = ex;
+    m->graph[lru].key = key;
+    m->graph[lru].used = ++m->graph_tick;
+    m->graph_captures++;
+    return ex;
+}
+
+int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
+    *fence_fd = -1;
+    if (!m || !st || st->n <= 0 || st->n > m->max_rows || (m->first ? !st->tokens : !st->x)) return -1;
+    if (m->pending) return -1;   /* one step in flight: end the previous one first */
+    CuDev *d = m->dev;
+    int n = st->n, dim = m->dim, R = m->max_rows;
+    /* Host side: the rows (embeddings or the previous part's), positions,
+     * slots and the wanted rows' indexes into the pinned meta buffer. */
+    float *xh = (float *)m->meta_h;
+    int *posb = (int *)(m->meta_h + (size_t)R * dim * 4), *slotb = posb + R, *idx = slotb + R;
+    if (!m->first) memcpy(xh, st->x, (size_t)n * dim * 4);
+    int nw = 0;
+    for (int r = 0; r < n; r++) {
+        if (st->pos[r] < 0 || st->pos[r] >= m->max_seq || st->slot[r] < 0 || st->slot[r] >= m->n_slots) return -1;
+        if (m->first) {
+            int t = st->tokens[r];
+            if (t < 0 || t >= m->vocab) memset(xh + (size_t)r * dim, 0, (size_t)dim * 4);
+            else g_host->embed_token(xh + (size_t)r * dim, t, m->w->embd_f32, m->w->token_embedding_table, dim);
+        }
+        posb[r] = st->pos[r];
+        slotb[r] = st->slot[r];
+        if (m->last && (!st->want || st->want[r])) idx[nw++] = r;
+    }
+    cudaSetDevice(d->index);
+    d->cur ^= 1;
+    d->chained = d->collected;
+    d->collected = 0;
+    m->failed = 0;
+    if (cudaEventRecord(d->ev_start[d->cur], d->stream) != cudaSuccess) return -1;
+    cudaGraphExec_t g = graph_for(m, n, nw);
+    if (g) {
+        if (cudaGraphLaunch(g, d->stream) != cudaSuccess) m->failed = 1;
+    } else {
+        record_step(m, n, nw);
+    }
+    if (cudaEventRecord(d->ev_end[d->cur], d->stream) != cudaSuccess) m->failed = 1;
+    if (m->failed) {
+        cudaStreamSynchronize(d->stream);
+        (void)cudaGetLastError();
+        return -1;
+    }
+    m->pending = 1;
+    m->pending_n = m->last ? nw : n;
+    if (waiter_arm(d, d->ev_end[d->cur], fence_fd) != 0) *fence_fd = -1;   /* end waits itself */
+    return 0;
+}
+
+float *cu_model_end(CuModel *m) {
+    if (!m || !m->pending) return NULL;
+    m->pending = 0;
+    if (collect(m->dev) != 0) return NULL;
+    return m->pending_n > 0 ? m->out_h : NULL;
+}
+
+int cu_model_forward(CuModel *m, const DvStep *s, float *out) {
+    int fd = -1;
+    if (cu_model_begin(m, s, &fd) != 0) return -1;
+    if (fd >= 0) {
+        struct pollfd pf = { fd, POLLIN, 0 };
+        int r;
+        do r = poll(&pf, 1, 60 * 1000);
+        while (r < 0 && errno == EINTR);
+        close(fd);
+        if (r <= 0) return -1;
+    }
+    int rows = m->pending_n;
+    const float *o = cu_model_end(m);
+    if (!o && rows > 0) return -1;
+    if (o && out) memcpy(out, o, (size_t)rows * (m->last ? m->vocab : m->dim) * sizeof(float));
+    return 0;
+}

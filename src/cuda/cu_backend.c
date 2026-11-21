@@ -1,0 +1,90 @@
+/*
+ * cuda/cu_backend.c: the CUDA device as a backend module (2026-11-21,
+ * ROADMAP 5.5), davros-cuda.so (make CUDA=1). Its one exported symbol is
+ * DV_BACKEND_ENTRY_SYMBOL; everything else is hidden (-fvisibility=hidden),
+ * so the module links only libc, libm, the CUDA runtime and cuBLAS. A
+ * device is a CuDev, a part a CuModel (cuda/cu_model.h).
+ */
+#include "backend/backend.h"
+#include "cuda/cu_model.h"
+
+#include <stdint.h>
+#include <stdio.h>
+
+static CuDev *dev(const DvDevice *d) { return (CuDev *)(void *)(uintptr_t)d; }
+static CuModel *model(const DvPart *p) { return (CuModel *)(void *)(uintptr_t)p; }
+
+static int cb_list(char *buf, size_t cap) { return cu_list_devices(buf, cap); }
+
+static DvDevice *cb_open(int index, char *err, size_t err_cap) {
+    return (DvDevice *)(void *)cu_dev_open(index, err, err_cap);
+}
+
+static void cb_close(DvDevice *d) { cu_dev_close(dev(d)); }
+static const char *cb_device_name(const DvDevice *d) { return cu_dev_name(dev(d)); }
+static size_t cb_device_memory(const DvDevice *d) { return cu_dev_memory(dev(d)); }
+
+static const char *cb_supported(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                                const MoEConfig *mc) {
+    (void)d;
+    return cu_model_supported(cfg, w, mc);
+}
+
+static DvPart *cb_part_create(DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                              const DvPartSpec *spec, char *err, size_t err_cap) {
+    if (!spec) {
+        if (err && err_cap) snprintf(err, err_cap, "no part spec");
+        return NULL;
+    }
+    return (DvPart *)(void *)cu_model_create(dev(d), cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
+                                             spec->max_seq, spec->max_rows, err, err_cap);
+}
+
+static void cb_part_free(DvPart *p) { cu_model_free(model(p)); }
+static size_t cb_part_memory(const DvPart *p) { return cu_model_device_bytes(model(p)); }
+
+static size_t cb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const MoEConfig *mc, int l0, int l1) {
+    (void)d;
+    return cu_model_kv_bytes_per_pos(cfg, mc, l0, l1);
+}
+
+static int cb_begin(DvPart *p, const DvStep *s, int *fence_fd) { return cu_model_begin(model(p), s, fence_fd); }
+static float *cb_end(DvPart *p) { return cu_model_end(model(p)); }
+
+/* One attention kernel, grouped by KV head (K and V read once per group). */
+static int cb_set_attention(DvPart *p, DvAttention kind) {
+    (void)p;
+    return kind == DV_ATTN_GQA ? 0 : -1;
+}
+
+static DvAttention cb_attention(const DvPart *p) {
+    (void)p;
+    return DV_ATTN_GQA;
+}
+
+static void cb_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned long long *steps) {
+    cu_dev_busy(dev(d), busy_ns, steps);
+}
+
+static const DvBackendOps g_ops = {
+    sizeof(DvBackendOps), DV_BACKEND_ABI, "cuda",
+    cb_list, cb_open, cb_close, cb_device_name, cb_device_memory,
+    cb_supported, cb_part_create, cb_part_free, cb_part_memory, cb_kv_bytes_per_pos,
+    cb_begin, cb_end, cb_set_attention, cb_attention, cb_busy,
+};
+
+__attribute__((visibility("default")))
+const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char *err, size_t err_cap);
+
+/* Refuses a host of another ABI or another build (the model structs this
+ * module reads must be the ones it was compiled against). */
+const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char *err, size_t err_cap) {
+    static const DvBuild mine = DV_BUILD_THIS;
+    if (dv_host_refused(host, abi, &mine, err, err_cap)) return NULL;
+    if (!host->embed_token || !host->rope_freqs) {
+        snprintf(err, err_cap, "the host gave no model helpers");
+        return NULL;
+    }
+    cu_set_host(host);
+    return &g_ops;
+}
