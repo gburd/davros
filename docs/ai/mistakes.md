@@ -3,7 +3,19 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-20.
+> Last updated: 2026-11-21.
+
+### 2026-11-21 — The Vulkan fence waiter reported a failed wait as a finished step
+
+- waiter_main (src/gpu/vk.c, the path for drivers without SYNC_FD export, e.g. the L4) ignored
+  vkWaitForFences' result and capped it at 60 s, then signalled the eventfd anyway: a step that
+  timed out or lost the device returned stale logits, and the next submit reset a fence the GPU
+  could still own. Found in review of wip/w1-vk; not seen in a run.
+- Fix: the waiter waits without a cap (the engine's --step-timeout owns hangs) and records the
+  result; vk_submit_collect returns -1 for a failed wait and the part's end returns NULL, so the
+  engine fails the rows. test_vk_model part 11 forces a failed wait (vk_test_fail_next_wait).
+- Prevention: every wait result reaches the caller; a helper thread never decides a failure is
+  a success on the caller's behalf.
 
 ### 2026-11-20 — Two-target Makefile rule raced under -j
 

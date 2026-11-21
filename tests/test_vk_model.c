@@ -689,6 +689,21 @@ int main(void) {
         printf("  fence waiter: 24 steps, %d fds, logits %s\n", fds, same_bits ? "same bits" : "differ");
         TEST_ASSERT(fds == 24, "every waiter step hands out an fd");
         TEST_ASSERT(same_bits, "waiter steps give the synchronous steps' logits");
+        /* A failed fence wait (device lost) fails the step: no logits. */
+        for (int k = 0; gw && k < 2; k++) {
+            int p = 0, slot = 0, fd = -1;
+            unsigned char want = 1;
+            vk_test_fail_next_wait(vw);
+            TEST_ASSERT(vk_model_forward_begin(gw, &seq[p], &p, &slot, &want, 1, &fd) == 0, "failing step begin");
+            if (fd >= 0) TEST_ASSERT(dv_fence_wait(fd) == 0, "the failing step's fd becomes readable");
+            if (k == 0) TEST_ASSERT(vk_model_forward_end(gw, b) != 0, "a failed fence wait fails the step");
+            else TEST_ASSERT(vk_model_forward_end_view(gw) == NULL, "a failed fence wait gives no logits view");
+        }
+        if (gw) {
+            int p = 0, slot = 0;
+            unsigned char want = 1;
+            TEST_ASSERT(vk_model_forward(gw, &seq[p], &p, &slot, &want, 1, b) == 0, "the step after a failed wait runs");
+        }
         free(a); free(b);
         vk_model_free(gw); vk_model_free(gs); vk_close(vw);
     }

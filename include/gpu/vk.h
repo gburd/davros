@@ -113,7 +113,12 @@ int  vk_submit_wait(VkCtx *c);              /* returns 0, or -1 on device loss /
  * a submit failure (no fd). */
 int  vk_has_fence_fd(const VkCtx *c);
 int  vk_submit_async(VkCtx *c, int *fence_fd);
-void vk_submit_collect(VkCtx *c);
+/* Returns 0, or -1 when the step's fence wait failed (device lost): its
+ * outputs are not valid. */
+int  vk_submit_collect(VkCtx *c);
+/* Tests: the fence waiter reports its next wait as failed (no-op without
+ * the waiter). */
+void vk_test_fail_next_wait(VkCtx *c);
 
 /* DAVROS_VK_PROFILE=1 at vk_open: every dispatch is timed with GPU
  * timestamps. vk_profile_report prints per-pipeline time per submit (and the

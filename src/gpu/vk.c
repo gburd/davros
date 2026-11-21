@@ -79,6 +79,8 @@ struct VkCtx {
     pthread_cond_t   wcv;
     int              wfd;           /* the armed step's eventfd (the waiter's copy), -1: none */
     int              wstop;
+    int              wfailed;       /* the last waited step's fence wait failed (device lost) */
+    int              wfail_next;    /* vk_test_fail_next_wait: report the next wait as failed */
 #endif
     VkPhysicalDeviceMemoryProperties mem;
     VkPhysicalDeviceProperties props;
@@ -226,9 +228,14 @@ static void *waiter_main(void *arg) {
         if (c->wfd < 0) break;
         int fd = c->wfd;
         pthread_mutex_unlock(&c->wmu);
-        /* A device loss or a 60 s timeout signals too: the caller's collect
-         * then reads whatever the step left, as after a failed poll. */
-        (void)vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+        /* No timeout of its own: the engine's step watchdog (--step-timeout)
+         * owns hangs. A failed wait (device lost) still makes the fd
+         * readable, and vk_submit_collect reports the step as failed. */
+        VkResult r = vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, UINT64_MAX);
+        pthread_mutex_lock(&c->wmu);
+        if (c->wfail_next) { c->wfail_next = 0; r = VK_ERROR_DEVICE_LOST; }
+        c->wfailed = r != VK_SUCCESS;
+        pthread_mutex_unlock(&c->wmu);
         uint64_t one = 1;
         ssize_t w;
         do w = write(fd, &one, sizeof(one));
@@ -776,9 +783,31 @@ int vk_submit_async(VkCtx *c, int *fence_fd) {
     return 0;
 }
 
-void vk_submit_collect(VkCtx *c) {
-    collect_profile(c);
+int vk_submit_collect(VkCtx *c) {
     c->collected = 1;
+#if defined(__linux__)
+    if (c->waiter_on) {
+        pthread_mutex_lock(&c->wmu);
+        int failed = c->wfailed;
+        c->wfailed = 0;
+        pthread_mutex_unlock(&c->wmu);
+        if (failed) return -1;
+    }
+#endif
+    collect_profile(c);
+    return 0;
+}
+
+void vk_test_fail_next_wait(VkCtx *c) {
+#if defined(__linux__)
+    if (c->waiter_on) {
+        pthread_mutex_lock(&c->wmu);
+        c->wfail_next = 1;
+        pthread_mutex_unlock(&c->wmu);
+    }
+#else
+    (void)c;
+#endif
 }
 
 int vk_upload(VkCtx *c, VkBuf *dst, size_t dst_off, const void *src, size_t bytes) {

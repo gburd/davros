@@ -1096,9 +1096,9 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
 
 float *vk_model_forward_end_view(VkModel *m) {
     if (!m) return NULL;
-    if (m->pending_fd) vk_submit_collect(m->vk);
+    int failed = m->pending_fd && vk_submit_collect(m->vk) != 0;
     m->pending_fd = 0;
-    float *l = m->pending_nw <= 0 ? NULL
+    float *l = m->pending_nw <= 0 || failed ? NULL
              : (float *)vk_buf_map(m->last ? m->logits_host : m->hidden_host);
     m->pending_nw = 0;
     return l;
@@ -1106,8 +1106,12 @@ float *vk_model_forward_end_view(VkModel *m) {
 
 int vk_model_forward_end(VkModel *m, float *logits) {
     if (!m) return -1;
-    if (m->pending_fd) vk_submit_collect(m->vk);
+    int failed = m->pending_fd && vk_submit_collect(m->vk) != 0;
     m->pending_fd = 0;
+    if (failed) {
+        m->pending_nw = 0;
+        return -1;
+    }
     if (m->pending_nw > 0 && logits)
         memcpy(logits, vk_buf_map(m->last ? m->logits_host : m->hidden_host),
                (size_t)m->pending_nw * (m->last ? m->vocab : m->dim) * sizeof(float));
