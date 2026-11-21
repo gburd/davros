@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — SIMD pool: chunk claims, join gate, spin then park (wip/w2-pool)
+
+- `src/threading/thread_pool.c`: every dispatch is about 8 chunks per thread claimed from
+  one counter (`threadpool_dispatch` is the chunked form with the default size). A gate word
+  (epoch, closed bit, joined count) lets the dispatcher wait only for workers that joined;
+  a late worker skips a closed dispatch. Workers poll 50 us then park on their own
+  `xtc_notify`; the dispatcher parks on `done`. `DAVROS_POOL_CHUNKS`, `DAVROS_POOL_SPIN_US`
+  for A/B. ROADMAP 3.11 met: busy-core test keeps 81% (arnold 1.7B) to 100% (135M) of quiet,
+  90% on floki Qwen2.5-1.5B; quiet speed within noise at 1/4/8 threads.
+- `xtc_barrier` not used: mutex + condvar per arrival, no spin; a barrier is the problem.
+
 ### 2026-11-21 — Draft rows keep every row's GPU kernels (wip/w2-spec review fixes)
 
 - `gpu/vk_model.c`: `plan_attn_rows` ends a run after a row that wants logits (prompt chunks
