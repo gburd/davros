@@ -172,7 +172,7 @@ Chat completion requests accept, besides `messages`/`stream`/`max_tokens`/`tempe
 `watermark: {"enabled", "key", "gamma", "delta"}`, `cache_prompt` (default from
 `--prompt-cache`, on) and `best_of` (default `--best-of`, capped by `--best-of-max`; the response
 then includes a `best_of` object with each candidate's score), `stream_options:
-{"include_usage": true}`, `priority` (lower starts first when requests wait; default 0),
+{"include_usage": true}`, `priority` (lower starts first when requests wait; default 0; a waiting request never ages, so a steady stream of lower values starves higher ones, and any client may send any value, with or without `--api-key`),
 `cache_salt` (only requests with the same salt reuse each other's cached prompt) and
 `steering: {"vector", "scale", "mode", "layers"}` (one of the server's `--control-vector` files
 by name; `"mode": "project"` removes the component along the direction instead of adding it;
