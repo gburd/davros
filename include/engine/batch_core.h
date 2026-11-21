@@ -107,6 +107,10 @@ typedef struct {
      * --max-seqs, ROADMAP 3.6), oldest first as every step: decode rows,
      * then prompt chunks, up to max_batch_rows rows. */
     int        max_seqs;
+    /* Speculative decoding (ROADMAP 3.7, --spec-tokens): the most draft
+     * rows a job may add after its decode row in one step (its
+     * GenerationParams.spec_tokens, up to this). 0: none. */
+    int        spec_tokens;
 } BatchCoreOptions;
 
 /* 2026-11-17: 16 positions per block, as vLLM's CPU default; measured
@@ -206,6 +210,11 @@ long long batch_core_kv_budget(const BatchCore *bc);
  * running job's next row, so the newest running job gave its blocks back
  * and was recomputed later). Any thread. */
 long long batch_core_preemptions(const BatchCore *bc);
+
+/* Speculative decoding (GenerationParams.spec_tokens): draft rows planned
+ * and draft rows accepted (their token was the one sampled), since create. */
+long long batch_core_spec_proposed(const BatchCore *bc);
+long long batch_core_spec_accepted(const BatchCore *bc);
 
 /* Positions per KV block of the slots' pool, 0 when the slots keep
  * contiguous KV. */

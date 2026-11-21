@@ -58,6 +58,7 @@ static int g_peak_decode_rows;   /* most rows a step ran once every request deco
 /* Runs jobs [0, n) of the prompts through bc, all added at once (alone: one
  * at a time), and collects their text. Returns how many finished. */
 static float g_temp;   /* every request's temperature (0: greedy) */
+static int g_spec;     /* every request's spec_tokens (0: no speculative decoding) */
 static int g_mixed;    /* seeded run: requests 1 and 5 in JSON mode, 3 with logprobs, 6 a stop string */
 static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
     static GenerationParams gp[N];
@@ -72,6 +73,7 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
         gp[i].sampler.temperature = g_temp;
         gp[i].sampler.top_p = 0.9f;
         gp[i].seed = 100 + i;
+        gp[i].spec_tokens = g_spec;
         if (g_mixed) {
             /* Each of these keeps per-session state that the pool's
              * threads must not share (the JSON FSM and its mask cache,
@@ -132,7 +134,61 @@ static BatchCore *core(long long budget) {
     memset(&o, 0, sizeof(o));
     o.n_slots = N; o.max_batch_rows = g_rows; o.groups = 1; o.kv_budget_tokens = budget;
     o.max_seqs = g_max_seqs;
+    o.spec_tokens = 4;
     return batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
+}
+
+/* Speculative decoding (ROADMAP 3.7): with prompt-lookup drafts of up to
+ * 4 tokens per step, each request's text equals its text without them,
+ * greedy (each alone, gref) and seeded (sref, the eight at once without
+ * drafts), on an unconstrained core and on the tight pool (drafts beside
+ * preemption); and drafts were proposed and some accepted. The prompts
+ * repeat themselves, so lookup finds continuations to propose. */
+static void test_spec_ngram(char (*sref)[N][2048]) {
+    static char save[N][512], gref[N][2048], got[N][2048];
+    memcpy(save, g_prompt, sizeof(save));
+    for (int i = 0; i < N; i++)
+        snprintf(g_prompt[i], sizeof(g_prompt[i]),
+                 "Copy this list %d times: red, green, blue, red, green, blue, red, green, blue.", i + 2);
+    g_temp = 0.0f; g_mixed = 0; g_spec = 0;
+    BatchCore *bc = core(0);
+    TEST_ASSERT(bc != NULL, "spec: reference core");
+    if (!bc) return;
+    TEST_ASSERT_EQ(run(bc, 0, 1, gref), N, "spec: greedy reference, each alone");
+    batch_core_destroy(bc);
+    g_spec = 4;
+    for (int tight = 0; tight < 2; tight++) {
+        bc = core(tight ? CTX : 0);
+        if (!bc) continue;
+        TEST_ASSERT_EQ(run(bc, 1, 0, got), N, "spec: every greedy request finishes");
+        int same = 1;
+        for (int i = 0; i < N; i++)
+            if (strcmp(gref[i], got[i]) != 0) {
+                printf("    spec request %d differs:\n      plain: %.80s\n      spec: %.80s\n", i, gref[i], got[i]);
+                same = 0;
+            }
+        long long prop = batch_core_spec_proposed(bc), acc = batch_core_spec_accepted(bc);
+        printf("    spec greedy (%s pool): %lld drafts, %lld accepted, %lld preemptions\n",
+               tight ? "tight" : "full", prop, acc, batch_core_preemptions(bc));
+        TEST_ASSERT(same, tight ? "spec greedy text == plain text (tight pool)" : "spec greedy text == plain text");
+        TEST_ASSERT(acc > 0 && acc <= prop, "spec: drafts were proposed and some accepted");
+        TEST_ASSERT_EQ(batch_core_kv_committed(bc), 0, "spec: every block back in the pool");
+        batch_core_destroy(bc);
+    }
+    /* Seeded sampling: the stories' prompts, as sref was made. */
+    memcpy(g_prompt, save, sizeof(save));
+    g_temp = 0.8f; g_mixed = 1;
+    bc = core(0);
+    if (bc) {
+        TEST_ASSERT_EQ(run(bc, 0, 0, got), N, "spec: every seeded request finishes");
+        int same = 1;
+        for (int i = 0; i < N; i++) same &= strcmp((*sref)[i], got[i]) == 0;
+        printf("    spec seeded: %lld drafts, %lld accepted\n", batch_core_spec_proposed(bc),
+               batch_core_spec_accepted(bc));
+        TEST_ASSERT(same, "spec seeded text == plain seeded text");
+        batch_core_destroy(bc);
+    }
+    g_spec = 0; g_temp = 0.0f; g_mixed = 0;
 }
 
 /* Review F1: jobs P (an old one, a 200-token prompt) and E (newer, a
@@ -360,6 +416,7 @@ int main(void) {
         TEST_ASSERT(differs, "seeded text is sampled, not the greedy text");
         batch_core_destroy(bc);
     }
+    test_spec_ngram(&sref);
     test_preempt_newest_even_if_planned();
     test_preempted_ahead_of_staged();
     tokenizer_free(&T);

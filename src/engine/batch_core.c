@@ -6,6 +6,7 @@
 #include "core/log.h"
 #include "engine/batch_core.h"
 #include "engine/placement.h"
+#include "engine/spec_ngram.h"
 #include "transformer/forward.h"
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
@@ -56,6 +57,7 @@ typedef struct {
     int       *row_slot;                   /* core slot of each row */
     int       *part_slot;                  /* the slot as the route's parts number it */
     unsigned char *row_want;
+    unsigned char *row_spec;               /* a draft row: consumed only while the drafts hold */
     int       *order, *count;
     int       *row0, *out0;                /* per order[] entry: its first row, first logits row */
     int        n_order;
@@ -132,6 +134,11 @@ struct BatchCore {
      * and how often it happened. */
     BatchCoreJob *pre_head, *pre_tail;
     atomic_llong preemptions;
+    /* Speculative decoding (ROADMAP 3.7): spec_ok when the model's state
+     * can step back over rejected rows (not Mamba's recurrence); draft
+     * rows planned and accepted, for /metrics. */
+    int    spec_ok;
+    atomic_llong spec_proposed, spec_accepted;
 };
 
 int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
@@ -202,6 +209,10 @@ long long batch_core_kv_committed(const BatchCore *bc) {
 long long batch_core_kv_budget(const BatchCore *bc) { return bc ? bc->opt.kv_budget_tokens : 0; }
 
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? atomic_load(&bc->preemptions) : 0; }
+
+long long batch_core_spec_proposed(const BatchCore *bc) { return bc ? atomic_load(&bc->spec_proposed) : 0; }
+
+long long batch_core_spec_accepted(const BatchCore *bc) { return bc ? atomic_load(&bc->spec_accepted) : 0; }
 
 int batch_core_kv_block(const BatchCore *bc) { return bc && bc->paged ? bc->pool.block_size : 0; }
 
@@ -614,12 +625,27 @@ static struct {
 static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, TernaryError err,
                             float *single, float *rows) {
     GenSession *g = &bc->slots[gr->order[o]].job->g;
+    int accepted = 0, proposed = 0;
+    for (int k = 0; k < gr->count[gr->order[o]]; k++) proposed += gr->row_spec[r + k];
+    if (proposed) atomic_fetch_add_explicit(&bc->spec_proposed, proposed, memory_order_relaxed);
     for (int k = 0; k < gr->count[gr->order[o]]; k++, r++) {
         float *lg = !gr->row_want[r] ? NULL
                   : single ? single : rows + (size_t)(out++) * bc->cfg->vocab_size;
         if (err != TN_OK) { g->finish = GEN_FINISH_ERROR; g->done = 1; }
-        else if (!g->done) gen_session_consume(g, lg);
+        if (g->done) continue;
+        /* A draft row counts only when it is what the session forwards
+         * next: the token it just sampled, at the next position. The
+         * first one that is not ends the session's rows; its KV past the
+         * session's position is written over later (spec_trim). */
+        if (gr->row_spec[r]) {
+            int tok, pos;
+            if (!gen_session_input(g, &tok, &pos) || tok != gr->row_tok[r] || pos != gr->row_pos[r])
+                break;
+            accepted++;
+        }
+        gen_session_consume(g, lg);
     }
+    if (accepted) atomic_fetch_add_explicit(&bc->spec_accepted, accepted, memory_order_relaxed);
 }
 
 typedef struct {
@@ -715,6 +741,7 @@ static void unplan(Group *gr, int v, int *count, int *rows, int *n_order) {
     memmove(gr->row_slot + first, gr->row_slot + first + n, (size_t)tail * sizeof(int));
     memmove(gr->part_slot + first, gr->part_slot + first + n, (size_t)tail * sizeof(int));
     memmove(gr->row_want + first, gr->row_want + first + n, (size_t)tail);
+    memmove(gr->row_spec + first, gr->row_spec + first + n, (size_t)tail);
     memmove(gr->order + o, gr->order + o + 1, (size_t)(*n_order - o - 1) * sizeof(int));
     (*n_order)--;
     *rows -= n;
@@ -754,6 +781,62 @@ static int plan_blocks(BatchCore *bc, int gi, int pick, int first, int n, int *c
     }
 }
 
+/* Draft tokens slot sl's job may add after its decode row at position
+ * pos this step, at most `room` (ROADMAP 3.7): the request's
+ * spec_tokens, no further than its last step (max_tokens), and no further
+ * than its RunState's KV positions, since a position that wraps the
+ * sliding window would overwrite KV still in use. */
+static int spec_room(const BatchCore *bc, const Slot *sl, int pos, int room) {
+    const GenSession *g = &sl->job->g;
+    int k = bc->spec_ok ? g->gp->spec_tokens : 0;
+    if (k > bc->opt.spec_tokens) k = bc->opt.spec_tokens;   /* bc->logits holds no more */
+    int left = g->total_steps - g->step - 1, kv = sl->s->max_seq_len - pos - 1;
+    if (k > left) k = left;
+    if (k > kv) k = kv;
+    if (k > g->cfg->seq_len - pos - 1) k = g->cfg->seq_len - pos - 1;
+    return k < room ? k : room;
+}
+
+/* Paged: blocks for slot sl's draft rows up to position last, from free
+ * blocks only while one stays free for every running job's next row: a
+ * draft never preempts a request. Returns the draft rows covered. */
+static int spec_blocks(BatchCore *bc, Slot *sl, int pos, int n_draft) {
+    int bs = bc->pool.block_size, reserve = atomic_load(&bc->n_active);
+    while (sl->n_blocks * bs < pos + 1 + n_draft && bc->pool.n_free > reserve) {
+        int b = kv_pool_alloc(&bc->pool);
+        if (b < 0) break;
+        sl->table[sl->n_blocks++] = b;
+    }
+    int covered = sl->n_blocks * bs - pos - 1;
+    return covered < n_draft ? (covered > 0 ? covered : 0) : n_draft;
+}
+
+/* Appends slot pick's draft rows after its decode row (rows[0], already
+ * planned at gr->row_*[at]): prompt-lookup tokens from the sequence's
+ * own tokens (engine/spec_ngram.h), up to `room`. Returns how many. */
+static int plan_drafts(BatchCore *bc, Group *gr, int pick, int at, int room) {
+    Slot *sl = &bc->slots[pick];
+    int pos = gr->row_pos[at], k = spec_room(bc, sl, pos, room);
+    if (k <= 0) return 0;
+    int n_known;
+    const int *known = gen_session_known_tokens(&sl->job->g, &n_known);
+    int d = spec_ngram_propose(known, n_known, k, gr->row_tok + at + 1);
+    if (d > 0 && bc->paged) d = spec_blocks(bc, sl, pos, d);
+    for (int j = 1; j <= d; j++) gr->row_pos[at + j] = pos + j;
+    return d;
+}
+
+/* Paged, after a step with draft rows: blocks past the one the session's
+ * next row needs held only rejected drafts' KV; they go back to the pool
+ * (never hashed: they are past the prefix record). */
+static void spec_trim(BatchCore *bc, Slot *sl) {
+    if (!sl->job) return;
+    const GenSession *g = &sl->job->g;
+    int keep = (g->step + g->pos_offset) / bc->pool.block_size + 1;
+    while (sl->n_blocks > keep && sl->n_blocks > sl->n_hashed)
+        (void)kv_pool_unref(&bc->pool, sl->table[--sl->n_blocks]);
+}
+
 /* Plans group gi's rows. Returns the number of slots in its order[] (0: no
  * rows). */
 static int plan(BatchCore *bc, int gi) {
@@ -762,6 +845,14 @@ static int plan(BatchCore *bc, int gi) {
     int *order = gr->order, *count = gr->count;
     int n_order = 0, rows = 0, max_seqs = bc->opt.max_seqs > 0 ? bc->opt.max_seqs : n_slots;
     memset(count, 0, (size_t)n_slots * sizeof(int));
+    /* Decode rows still to plan: draft rows never take one's place. */
+    int decoders = 0;
+    for (int i = gr->s0; i < gr->s1; i++) {
+        const Slot *sl = &bc->slots[i];
+        if (sl->job && atomic_load(&sl->job->group) == gi && !sl->job->g.done &&
+            gen_session_needs_logits(&sl->job->g)) decoders++;
+    }
+    if (decoders > max_seqs) decoders = max_seqs;
 
     /* Decode rows first (one each), so generation never waits behind a
      * long prompt; prefill chunks take what is left, oldest job first. */
@@ -784,12 +875,19 @@ static int plan(BatchCore *bc, int gi) {
                 if (replan) continue;
             }
             if (n <= 0) { count[pick] = -1; continue; }
-            for (int k = 0; k < n; k++) {
+            int d = 0;
+            if (pass == 0) {
+                decoders--;
+                d = plan_drafts(bc, gr, pick, rows, cap - rows - 1 - decoders);
+            }
+            for (int k = 0; k < n + d; k++) {
                 gr->row_state[rows + k] = bc->slots[pick].s;
                 gr->row_slot[rows + k] = pick;
                 gr->part_slot[rows + k] = pick - (bc->routes > 1 ? gr->s0 : 0);
-                gr->row_want[rows + k] = (unsigned char)gen_session_row_wants(g, k);
+                gr->row_want[rows + k] = (unsigned char)(k >= n || gen_session_row_wants(g, k));
+                gr->row_spec[rows + k] = (unsigned char)(k >= n);
             }
+            n += d;
             count[pick] = n;
             order[n_order++] = pick;
             rows += n;
@@ -834,8 +932,10 @@ static void step_cpu(BatchCore *bc) {
     if (err != TN_OK)
         DLOG_ERROR("[parallel] batched forward failed: {}", tn_error_str(err));
     consume(bc, gr, err, single, bc->logits);
-    for (int o = 0; bc->paged && err == TN_OK && o < gr->n_order; o++)
+    for (int o = 0; bc->paged && err == TN_OK && o < gr->n_order; o++) {
         slot_register_blocks(bc, &bc->slots[gr->order[o]]);
+        spec_trim(bc, &bc->slots[gr->order[o]]);
+    }
     gr->steps++;
     gr->last_rows = gr->rows;
     gr->last_secs = now_s() - t0;
@@ -1267,7 +1367,7 @@ static void free_all(BatchCore *bc) {
     for (int g = 0; g < BATCH_CORE_MAX_GROUPS; g++) {
         Group *gr = &bc->grp[g];
         free(gr->row_tok); free(gr->row_pos); free(gr->row_state); free(gr->row_slot);
-        free(gr->part_slot); free(gr->row_want); free(gr->order); free(gr->count); free(gr->x);
+        free(gr->part_slot); free(gr->row_want); free(gr->row_spec); free(gr->order); free(gr->count); free(gr->x);
         free(gr->row0); free(gr->out0);
     }
     if (bc->mu) xtc_amutex_destroy(bc->mu);
@@ -1315,6 +1415,7 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     gr->row_slot = (int *)malloc((size_t)rows * sizeof(int));
     gr->part_slot = (int *)malloc((size_t)rows * sizeof(int));
     gr->row_want = (unsigned char *)malloc((size_t)rows);
+    gr->row_spec = (unsigned char *)calloc((size_t)rows, 1);
     gr->order = (int *)malloc((size_t)n * sizeof(int));
     gr->count = (int *)malloc((size_t)n * sizeof(int));
     gr->row0 = (int *)malloc((size_t)n * sizeof(int));
@@ -1324,7 +1425,7 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     gr->stage = gr->p1;
     scale_set(&gr->scale, 1.0);
     return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->part_slot &&
-           gr->row_want && gr->order && gr->count && gr->row0 && gr->out0 &&
+           gr->row_want && gr->row_spec && gr->order && gr->count && gr->row0 && gr->out0 &&
            (gr->p1 - gr->p0 <= 1 || gr->x);
 }
 
@@ -1369,8 +1470,13 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         }
     }
     bc->slots = (Slot *)calloc((size_t)n, sizeof(Slot));
-    bc->logits = (float *)malloc((size_t)n * (size_t)cfg->vocab_size * sizeof(float));
+    /* Logits rows: one per slot, and its draft rows (spec_tokens). */
+    if (bc->opt.spec_tokens < 0) bc->opt.spec_tokens = 0;
+    size_t lrows = (size_t)n * (size_t)(1 + bc->opt.spec_tokens);
+    if (lrows > (size_t)(rows > n ? rows : n)) lrows = (size_t)(rows > n ? rows : n);
+    bc->logits = (float *)malloc(lrows * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
+    bc->spec_ok = !(mc && mc->is_ssm);   /* a rejected row would advance Mamba's state */
     bc->paged = opt->kv_block_size >= 0 && !opt->n_parts && !(mc && (mc->has_mla || mc->is_ssm));
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;
     /* Snapshots copy contiguous KV rows; the block cache replaces them,

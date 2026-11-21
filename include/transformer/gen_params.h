@@ -164,6 +164,13 @@ typedef struct {
     const int *prompt_ids;
     int        n_prompt_ids;
 
+    /* Speculative decoding in the batch core (ROADMAP 3.7): draft tokens
+     * proposed per step after the decode row (prompt lookup, engine/
+     * spec_ngram.h), each kept only when it is the token the session
+     * samples there, so the text is the same as without them. 0: off
+     * (gen_params_default); generate_ex ignores it. */
+    int spec_tokens;
+
     /* Optional out-param: token counts + why generation ended. */
     GenerationStats *stats;
 
