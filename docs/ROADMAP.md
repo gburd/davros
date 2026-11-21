@@ -179,7 +179,12 @@ After it, the order follows the measured gaps.
    parallel on the idle SIMD pool when the whole model is on one device. RTX 3070 Ti, 16
    requests: gap 7.4-10.2 -> 3.1-3.7 ms, GPU busy 81 -> 91-94%. Splitting a step so half
    samples while half runs measured as a loss; `vkQueueSubmit` is 65 us when the host is
-   quiet. `DAVROS_STEP_TRACE` times a step's host work.)
+   quiet. `DAVROS_STEP_TRACE` times a step's host work.) (**2026-11-20**: top-p 1.4-2.5x faster
+   with the same tokens; RTX gap 3.3 -> 1.5-2.5 ms. On the L4 the GPU is 92-94% busy at c16 and
+   the host is about 2 ms of a 28 ms step, so the remaining c16 gap to the CUDA engines is GPU
+   kernel time (mixed steps: the prompt GEMM), and the L4's driver exports no pollable fence,
+   so a module-side waiter thread signals one. The c16 TTFT p99 is the first burst's prefill
+   time: admission order cannot lower it, faster prefill can.)
 3. **The scheduler core** (3.3a–c, 3.6). Paged KV, block prefix cache and preemption, with a
    token-budget step. Every serving feature after this sits on it. (**Done 2026-11-17 for the
    CPU dense/GQA path**: SmolLM2-1.7B at `--parallel 32` serves 6-12% more and peak RSS at c1
