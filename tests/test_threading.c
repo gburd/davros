@@ -6,7 +6,9 @@
 #include "math/ternary_matmul.h"
 #include "memory/aligned_alloc.h"
 #include "core/platform.h"
+#include <stdatomic.h>
 #include <stdint.h>
+#include <xtc.h>
 
 /* ---- CPU Probe ---- */
 
@@ -363,6 +365,42 @@ static void test_parallel_matmul_repeated(void) {
 
 /* ---- Main ---- */
 
+/* Counts each item's visits and each thread's items; thread 0 is slow. */
+typedef struct {
+    atomic_int hits[256];
+    atomic_int per_thread[4];
+} SlowArgs;
+
+static void slow_thread0_task(void *arg, int thread_id, int start, int end) {
+    SlowArgs *a = (SlowArgs *)arg;
+    for (int i = start; i < end; i++) {
+        atomic_fetch_add(&a->hits[i], 1);
+        atomic_fetch_add(&a->per_thread[thread_id], 1);
+        if (thread_id == 0) xtc_thrd_sleep_ns(200000);
+    }
+}
+
+/*
+ * A thread that runs slowly (as when another process shares its core) must
+ * not keep a fixed share of the items: the others claim its chunks. Every
+ * item is still computed exactly once.
+ */
+static void test_threadpool_slow_thread_sheds_work(void) {
+    ThreadPool *tp = threadpool_create(4);
+    TEST_ASSERT(tp != NULL, "slow thread: pool created");
+    if (!tp) return;
+    static SlowArgs a;
+    for (int i = 0; i < 256; i++) atomic_init(&a.hits[i], 0);
+    for (int i = 0; i < 4; i++) atomic_init(&a.per_thread[i], 0);
+    threadpool_dispatch(tp, slow_thread0_task, &a, 256);
+    int once = 1;
+    for (int i = 0; i < 256; i++) once &= atomic_load(&a.hits[i]) == 1;
+    TEST_ASSERT(once, "slow thread: every item computed exactly once");
+    TEST_ASSERT(atomic_load(&a.per_thread[0]) < 256 / 4,
+                "slow thread: it ran fewer items than an even share");
+    threadpool_destroy(tp);
+}
+
 int main(void) {
     /* Initialize SIMD dispatch (needed for parallel_matmul) */
     tn_simd_init();
@@ -379,6 +417,7 @@ int main(void) {
     RUN_TEST(test_threadpool_stress_accumulate);
     RUN_TEST(test_threadpool_stress_varying_sizes);
     RUN_TEST(test_parallel_matmul_repeated);
+    RUN_TEST(test_threadpool_slow_thread_sheds_work);
 
     TEST_SUMMARY();
 }
