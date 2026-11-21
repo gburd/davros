@@ -99,7 +99,8 @@ typedef struct {
     int              parallel;        /* --parallel: chat requests served at once (1 = sequential) */
     int              parallel_batch;  /* --max-batched-tokens (--parallel-batch): rows per batched pass */
     int              max_seqs;        /* --max-seqs: sequences per batched pass (0 = every running one) */
-    int              spec_ngram;      /* --spec ngram: requests draft by prompt lookup unless they say not to */
+    int              spec_ngram;      /* --spec: 1 ngram, 0 off, -1 auto (ngram on device parts); requests
+                                         draft by prompt lookup unless they say not to */
     int              spec_tokens;     /* --spec-tokens: draft tokens per step, for any request that drafts */
     int              best_of;     /* --best-of: default candidates per request (1 = off) */
     int              best_of_max; /* --best-of-max: per-request cap */

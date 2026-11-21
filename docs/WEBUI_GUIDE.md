@@ -258,6 +258,11 @@ prompt never makes one pass larger; `--max-seqs N` caps the requests one pass se
 first). The requests share one pool of 16-token KV blocks sized by `--kv-ram-fraction`; a prompt
 reuses the blocks it shares with any earlier request, and when the pool runs out the most recently
 started request is paused and recomputed later (`davros_preemptions_total` in `/metrics`).
+With a GPU `--device` (`--spec auto`, the default) or `--spec ngram`, each request also drafts
+a few tokens from its own text and keeps those the model would have chosen: same text, faster
+when the reply repeats the prompt (code edits, quoting). `--draft-model PATH` drafts with a
+small model instead (model on the CPU); `--spec-tokens N` caps the drafts per step, and a
+request's `"speculative": false` turns it off.
 Settings → Server defaults shows how many requests the server answers at once (and why fewer, for
 models that cannot batch) and saves these values for the next start. Requests that need the whole engine (an image,
 `best_of`, tree search) wait for the others and run alone. When every slot is busy a request gets

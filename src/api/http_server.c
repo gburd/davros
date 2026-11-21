@@ -3913,6 +3913,11 @@ static void start_parallel(ApiContext *ctx) {
             ctx->parallel_note = "could not allocate the parallel slots (out of memory?)";
         }
     }
+    /* --spec auto (2026-11-21, floki): on the RTX 3070 Ti prompt lookup
+     * gave 1.1-1.8x at 1 and 4 requests and the same at 16; on the CPU a
+     * chat prompt at 1 request ran within noise of no drafts, so there it
+     * stays off. */
+    if (ctx->server_config.spec_ngram < 0) ctx->server_config.spec_ngram = ctx->engine.core && ctx->n_parts > 0;
     if (ctx->draft_cfg && !ctx->spec_draft)
         DLOG_WARN("[spec] --draft-model drafts in the batched server only (--parallel 2 or more, "
                   "model on the CPU); requests run without it");

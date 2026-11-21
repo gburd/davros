@@ -93,6 +93,8 @@ static void test_spec_ngram_flags(void) {
     TEST_ASSERT(parse_args(&args, 7, a1) == TN_OK && args.spec_ngram == 1 && args.spec_length == 3,
                 "--spec ngram --spec-tokens 3");
     TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--spec lookup is rejected");
+    char *a4[] = {"prog", "--model", "m.gguf"};
+    TEST_ASSERT(parse_args(&args, 3, a4) == TN_OK && args.spec_ngram == -1, "--spec defaults to auto");
     TEST_ASSERT_EQ(parse_args(&args, 5, a3), TN_ERR_INVALID_CONFIG, "--spec-tokens 65 is rejected");
 }
 

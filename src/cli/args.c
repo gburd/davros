@@ -237,10 +237,12 @@ void print_usage(const char *prog_name) {
     printf("                      models (Qwen3.5/3.6 hybrid) -- refused at startup.\n");
     printf("  --spec-length <int> Tokens drafted per round (--draft-model) or per step\n");
     printf("                      (--spec ngram); --spec-tokens is the same (default: 5)\n");
-    printf("  --spec <m>          ngram | off (default): with --server --parallel, every\n");
-    printf("                      request drafts tokens from its own text (prompt lookup)\n");
-    printf("                      and keeps those the model would have chosen; a request\n");
-    printf("                      sets \"speculative\": true or false itself\n");
+    printf("  --spec <m>          auto (default) | ngram | off: with --server --parallel,\n");
+    printf("                      requests draft tokens from their own text (prompt lookup)\n");
+    printf("                      and keep those the model would have chosen, as many per\n");
+    printf("                      step as pays; the text is the same. auto: ngram with a GPU\n");
+    printf("                      --device, off on the CPU. A request sets \"speculative\"\n");
+    printf("                      (true or false) itself\n");
 
     printf("\nLoRA adapters:\n");
     printf("  --lora <path>       Path to a .lora.bin adapter. Disabled by default --\n");
@@ -383,7 +385,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->draft_model_path = NULL; /* disabled by default -- the ONLY way to enable
                                        speculative decoding is --draft-model */
     args->spec_length = 5;
-    args->spec_ngram = 0;
+    args->spec_ngram = -1;   /* auto */
     args->lora_path = NULL; /* disabled by default -- the ONLY way to enable a
                                 LoRA adapter is --lora */
     {
@@ -904,8 +906,9 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             const char *mode = argv[++i];
             if (strcmp(mode, "ngram") == 0) args->spec_ngram = 1;
             else if (strcmp(mode, "off") == 0) args->spec_ngram = 0;
+            else if (strcmp(mode, "auto") == 0) args->spec_ngram = -1;
             else {
-                fprintf(stderr, "Error: --spec must be one of: ngram, off\n");
+                fprintf(stderr, "Error: --spec must be one of: auto, ngram, off\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--control-vector") == 0 && i + 1 < argc) {

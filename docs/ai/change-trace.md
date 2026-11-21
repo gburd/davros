@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — Speculative decoding in the batch core (wip/w2-spec, ROADMAP 3.7)
+
+- `engine/batch_core.c`: a decoding job may add draft rows after its decode row in a step
+  (positions pos+1..pos+d, every row wants logits). When the step is consumed a draft row
+  counts only while its token is the one the session just sampled at that position; the first
+  that is not ends the job's rows, and its KV past the session's position is written over
+  later. So the session's own sampler runs on every row: same text, greedy or sampled, with no
+  draft probabilities needed (accept_reject.c's rule would keep the distribution, not the
+  tokens). Paged: drafts take only free blocks while one stays free per running job (never
+  preempt), and blocks past the next row go back after the step (`spec_trim`). Drafts never
+  pass max_tokens or the slot's (or draft model's) KV positions; Mamba gets none.
+- Proposers: `engine/spec_ngram.c` (longest of the last 4..2 tokens seen earlier; what
+  followed) and a draft model (`BatchCoreOptions.draft_*`): per-slot draft RunState + prefix
+  record, catch-up and proposal passes batched over the drafting slots before plan, argmax.
+  The draft model needs the SIMD pool to itself: CPU core only (no device parts).
+- `engine/spec_policy.c`: draft depth per step from measured tokens/s per (request-count
+  bucket, depth), untried depths first, a neighbour every 32nd step. A fixed row cap and a
+  fitted step-time line both mispredicted on floki's CPU. On device parts drafts stop at 16
+  rows a step (the Vulkan same-bits guarantee).
+- Flags: `--spec auto|ngram|off` (auto: ngram with device parts), `--spec-tokens` (= the
+  CLI's `--spec-length`, 1..64), `--draft-model` with `--server`; request `"speculative"`;
+  `/v1/config` features.parallel spec/spec_tokens/draft_model; `/metrics`
+  davros_spec_{proposed,accepted}_total. `tools/bench_serve.py --prompt-set code --extra-body`.
+- Measured (floki, benchlock): docs in the CHANGELOG entry; raw in
+  `/scratch/davros/w2-spec-bench/` on floki.
+
 ### 2026-11-21 — Responses by id, Anthropic thinking budget, exact tool-call replay (wip/w2-serve, ROADMAP 3.12)
 
 - resp_store keeps the response object beside the conversation (`dialect_out_response_json`,

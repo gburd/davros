@@ -79,8 +79,8 @@ typedef struct {
                                   decoding; never a default/embedded path.         */
     int   spec_length;        /* --spec-length / --spec-tokens <N>: tokens drafted per
                                   round or step. Default 5. */
-    int   spec_ngram;         /* --spec ngram|off: the server's requests draft by
-                                  prompt lookup by default (0 = off) */
+    int   spec_ngram;         /* --spec auto|ngram|off: -1 (auto, default), 1, 0:
+                                  whether the server's requests draft by prompt lookup */
     /* Phase 19: LoRA adapters */
     char *lora_path;          /* --lora <path>: .lora.bin adapter. NULL (default) =
                                   disabled -- the ONLY way to enable a LoRA adapter;
