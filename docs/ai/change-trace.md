@@ -19,6 +19,7 @@
   step (vk_submit_collect -1, end NULL); vk_model_create_range refuses a MoE or wide-head Qwen3
   model without its MoEConfig; the waiter blocks process signals; attn_rows threshold per model;
   test_vk_model checks the Q4_K x8 unpack against the loader's repack.
+
 ### 2026-11-21 — Review fixes on wip/w1-cli
 
 - One Ctrl-C stops a prefill and `--perplexity`: `GenerationParams.abort` and
