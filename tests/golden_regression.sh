@@ -94,6 +94,22 @@ out=$(printf '/agent The capital of France is\n/quit\n' |
       sed -n 's/^> //p' | head -1)
 check_contains "/agent round" "$out" "the city of Paris, a city of 2."
 
+echo "--- the runtime starts before the bandwidth probe uses its blocking pool ---"
+# A probe that used the pool first fixed its size, so DAVROS_BLOCKING_POOL
+# then failed the runtime and --prompt exited 1 with nothing generated.
+cache=$(mktemp -d "${TMPDIR:-/scratch}/golden-bw.XXXXXX")
+out=$(DAVROS_CACHE_DIR="$cache" DAVROS_BW_REPROBE=1 DAVROS_BLOCKING_POOL=4 \
+      $BIN --model "$MODEL" --prompt "The capital of France is" --max-tokens 16 --temperature 0 \
+      --threads 4 --no-update-check 2>&1)
+rc=$?
+find "$cache" -mindepth 1 -delete; rmdir "$cache"
+if [ "$rc" = 0 ] && ! echo "$out" | grep -q "runtime init failed"; then
+    check_contains "DAVROS_BLOCKING_POOL=4 with a fresh probe" "$out" "Paris"
+else
+    echo "  [FAIL] DAVROS_BLOCKING_POOL=4 with a fresh probe: rc=$rc $(echo "$out" | grep -i "runtime" | head -2)"
+    n_fail=$((n_fail + 1))
+fi
+
 echo "--- JSON mode: syntactic validity ---"
 out=$(run_once "auto" "4" "Return a JSON object with a single key 'ok' set to true." "--json")
 if command -v python3 >/dev/null 2>&1; then

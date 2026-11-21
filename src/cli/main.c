@@ -460,6 +460,10 @@ int main(int argc, char **argv) {
      * The DRAM bandwidth comes from a per-host cache (core/bw_cache.h);
      * --calibrate re-measures it along with everything else. */
     if (args.calibrate) setenv("DAVROS_BW_REPROBE", "1", 1);
+    /* The libxtc runtime first: the bandwidth probe runs on its blocking
+     * pool, whose size is fixed at the pool's first use (DAVROS_BLOCKING_POOL). */
+    int rt_err = davros_rt_init();
+    if (rt_err != 0) fprintf(stderr, "Error: libxtc runtime init failed (%d)\n", rt_err);
     const TnHardwareProfile *hw = tn_hardware_profile_init();
 
     /* ── Calibration ────────────────────────────────────────────────────── */
@@ -1034,7 +1038,7 @@ int main(int argc, char **argv) {
         } else {
             DistWorkerOpts wo = { args.rpc_worker_port, !args.rpc_bind_all, a, b,
                                   args.client_timeout_s, &p, &w, s, &mc, tp };
-            if (davros_rt_init() != 0 || dist_worker_run(&wo) != TN_OK) exit_code = 1;
+            if (rt_err != 0 || dist_worker_run(&wo) != TN_OK) exit_code = 1;
             davros_rt_shutdown();
         }
         args.prompt = NULL;
@@ -1097,7 +1101,7 @@ int main(int argc, char **argv) {
         memset(&pr, 0, sizeof(pr));
         pr.args = &args; pr.p = &p; pr.w = &w; pr.s = s; pr.mc = &mc; pr.t = &t; pr.tp = tp;
         CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL };
-        exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, perplexity_mode, &pr) : 1;
+        exit_code = rt_err == 0 ? cli_app_run(&cm, perplexity_mode, &pr) : 1;
     } else if (args.watermark_detect) {
         /* Phase 33: offline watermark detection — tokenize the text with this
          * model's tokenizer and score it with the configured key/gamma. */
@@ -1112,11 +1116,8 @@ int main(int argc, char **argv) {
                    wr.z_score >= WATERMARK_DETECT_Z_THRESHOLD ? "WATERMARKED" : "not detected");
         }
     } else if (args.server_mode) {
-        /* libxtc runtime (design P0): process-wide settings before any app. */
-        int rt_err = davros_rt_init();
-        if (rt_err != 0)
-            fprintf(stderr, "Warning: libxtc runtime init failed (%d)\n", rt_err);
-
+        /* The libxtc runtime (design P0) started before the hardware probe;
+         * the server runs without it when it failed (said above). */
         /* Phase 21: Start OpenAI-compatible API server */
         ApiContext api_ctx;
         api_context_init(&api_ctx, &p, &w, s, &mc, &t, tp);
@@ -1222,13 +1223,13 @@ int main(int argc, char **argv) {
         OneShot os = { &args, &p, &w, s, &mc, &t, tp, draft_active ? &draft_model : NULL,
                        prm.loaded ? &prm : NULL, dist_active, { &args, &p, &w, s, &mc, &t, tp } };
         CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL };
-        exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, one_shot_mode, &os) : 1;
+        exit_code = rt_err == 0 ? cli_app_run(&cm, one_shot_mode, &os) : 1;
         printf("\n");
     } else {
         ReplRun rr = { &args, &p, &w, s, &mc, &t, tp, rag_ok ? &rag : NULL,
                        draft_active ? &draft_model : NULL, { &args, &p, &w, s, &mc, &t, tp } };
         CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL };
-        exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, repl_mode, &rr) : 1;
+        exit_code = rt_err == 0 ? cli_app_run(&cm, repl_mode, &rr) : 1;
     }
 
     if (dist_active) dist_plan_close(&dist_plan);
