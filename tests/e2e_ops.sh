@@ -120,7 +120,9 @@ def cached(salt):
     r = json.load(urllib.request.urlopen(req, timeout=300))
     return r["usage"]["prompt_tokens_details"]["cached_tokens"]
 a1, a2, b1, b2, n1 = cached("tenant-a"), cached("tenant-a"), cached("tenant-b"), cached("tenant-b"), cached(None)
-print(json.dumps({"a2": a2, "b1": b1, "b2": b2, "none": n1, "ok": a2 > 100 and b1 == 0 and b2 > 100 and n1 == 0}))
+# Unsalted may reuse the template's first tokens from an earlier unsalted
+# request (an unsalted snapshot), never the salted prompt's (a2's ~300).
+print(json.dumps({"a2": a2, "b1": b1, "b2": b2, "none": n1, "ok": a2 > 100 and b1 == 0 and b2 > 100 and n1 < a2 // 4}))
 PY
 }
 r=$(salt_check | tail -1)
