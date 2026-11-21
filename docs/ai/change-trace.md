@@ -14,8 +14,11 @@
   Q8_0 13.3 -> 16.5 (14.75), SmolLM2-135M F16 22.8 -> 58.5 (87.9), Qwen2.5-0.5B Q4_0 19.3 ->
   62.5 (78.5). Prefill (501-token prompt) of the SmolLM2 1.7B Q8_0 file: 39 -> 82 tok/s
   (llama.cpp pp512 120).
-- The Q4_K x8 repack happens only in AVX2 builds (its other kernel is a per-element scalar
-  de-interleave); elsewhere the row kernel runs on the raw bytes.
+- The Q4_K x8 repack happens only where `tn_q4k_x8_has_simd()` (run-time AVX2 check) says
+  its SIMD kernel runs; elsewhere the row kernel runs on the raw bytes. The portable x8 kernel
+  flushed subnormal fp16 scales (junk Qwen2.5 Q4_K_M output on ARM): fixed and tested.
+- `make dist` carries the VNNI forms of the Q8_0-activation kernels (target attributes,
+  q8_0_act_vnni.inc), picked at run time.
 - Q4_0, Q4_1 (q8_0_act.c) and Q5_K, Q3_K, Q2_K (new math/matmul_kq.c) stay zero-copy instead
   of an F32 copy at load (`WEIGHT_TYPE_Q4_0/Q4_1/Q5K/Q3K/Q2K`): SmolLM2-1.7B Q2_K 7.4 -> 1.1 GB
   RSS and 8.8 -> 46.7 tok/s on floki (llama.cpp 51.1).

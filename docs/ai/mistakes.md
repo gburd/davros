@@ -3,7 +3,7 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-20.
+> Last updated: 2026-11-21.
 
 ### 2026-11-20 — The thread pool slept between dispatches on ARM
 
