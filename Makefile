@@ -200,7 +200,13 @@ XTC_LIB   := $(XTC_BUILD)/libxtc.a
 # --with-accel=auto (Linux): xtc_accel_wait_fence parks the engine's
 # fence-waiter proc on the GPU step's sync_file. Without it (other OSes) the
 # call is XTC_E_NOSYS and the device thread waits for the GPU itself.
-XTC_CONF  := $(if $(filter Linux,$(UNAME_S)),--with-accel=auto --with-io-backend=epoll,--with-accel=no)
+# make XTC_IO_BACKEND=uring [XTC_LIBURING=<prefix>]: libxtc's io_uring backend
+# (Linux, liburing), where xtc_aio submits natively instead of offloading to
+# the blocking pool. epoll stays the default until the A/B says otherwise.
+XTC_IO_BACKEND ?= epoll
+XTC_LIBURING ?=
+XTC_CONF  := $(if $(filter Linux,$(UNAME_S)),--with-accel=auto --with-io-backend=$(XTC_IO_BACKEND),--with-accel=no) \
+             $(if $(XTC_LIBURING),--with-liburing=$(XTC_LIBURING))
 # HTTPS (--tls-cert/--tls-key): libxtc's xtc_tls on OpenSSL, when pkg-config
 # finds it (TLS=auto); TLS=0 builds without it, TLS=1 fails without it. The
 # libdir goes in the rpath for hosts (Nix) whose loader does not search it.
@@ -228,10 +234,11 @@ XTC_SCHED_POLICY ?= 0
 ifeq ($(XTC_SCHED_POLICY),1)
 XTC_CONF  += --enable-sched-policy
 endif
-XTC_INC   := -isystem $(XTC_SRC)/src/inc -isystem $(XTC_BUILD)
-XTC_CFLAGS = $(filter-out -std=% -W% -I% -D% -MMD -MP -isystem $(XTC_SRC)/src/inc $(XTC_BUILD),$(CFLAGS))
+XTC_INC   := -isystem $(XTC_SRC)/src/inc -isystem $(XTC_BUILD) \
+             $(if $(and $(filter uring,$(XTC_IO_BACKEND)),$(XTC_LIBURING)),-isystem $(XTC_LIBURING)/include)
+XTC_CFLAGS = $(filter-out -std=% -W% -I% -D% -MMD -MP -isystem $(XTC_SRC)/src/inc $(XTC_BUILD) $(XTC_LIBURING)/include,$(CFLAGS))
 CFLAGS_COMMON += $(XTC_INC)
-LDFLAGS_XTC = $(XTC_LIB) $(TLS_LIBS)
+LDFLAGS_XTC = $(XTC_LIB) $(TLS_LIBS) $(if $(filter uring,$(XTC_IO_BACKEND)),$(if $(XTC_LIBURING),-L$(XTC_LIBURING)/lib -Wl$(comma)-rpath$(comma)$(XTC_LIBURING)/lib) -luring)
 
 $(XTC_SRC)/dist/configure:
 	@echo "libxtc sources missing: run  git submodule update --init third_party/libxtc" >&2; exit 1
@@ -278,7 +285,7 @@ BUILD_STAMP := build/.variant
 HOST_ISA := $(shell $(CC) -march=native -dM -E - </dev/null 2>/dev/null | \
 	grep -E '__(AVX|SSE|FMA|F16C|BMI|AMX|ARM_FEATURE)' | sort | cksum | cut -d' ' -f1)
 VARIANT_ID = $(1) cc=$(notdir $(CC)) cxx=$(notdir $(CXX)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) cuda=$(CUDA) \
-	sched=$(XTC_SCHED_POLICY) tls=$(TLS_ON)
+	sched=$(XTC_SCHED_POLICY) tls=$(TLS_ON) io=$(XTC_IO_BACKEND)
 define ensure_variant
 	@mkdir -p build
 	@if [ -f $(BUILD_STAMP) ] && [ "$$(cat $(BUILD_STAMP))" != "$(call VARIANT_ID,$(1))" ]; then \
