@@ -2,7 +2,9 @@
 # e2e_cli_cancel.sh — Ctrl-C in a CLI generation (2026-11-19, ROADMAP 2.8):
 # the first SIGINT cancels the generation through the engine and the run
 # exits 0 with the text so far; a second SIGINT during a cancel ends the
-# process (128 + SIGINT).
+# process (128 + SIGINT). One SIGINT also stops a long prompt's prefill and
+# a --perplexity run within 2 s (no token is generated there for the cancel
+# to be seen at); a cancelled perplexity prints no estimate and exits 130.
 # Usage: tests/e2e_cli_cancel.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_cli_cancel.sh <model.gguf>}"
@@ -46,6 +48,51 @@ if [ "$rc" = 130 ] || [ "$rc" = 0 ]; then
     pass "two Ctrl-C: the process ends (rc=$rc)"
 else
     fail "two Ctrl-C: rc=$rc"
+fi
+
+# Words enough for a 12 KB prompt and a 60 KB perplexity file.
+text() { awk -v n="$1" 'BEGIN{srand(7); while (len < n) { w = sprintf("word%d ", int(rand() * 5000)); printf "%s", w; len += length(w) } }'; }
+text 12000 > "$TMP/long.txt"
+text 60000 > "$TMP/ppl.txt"
+
+# Waits until $2 appears in file $1 (up to 60 s).
+wait_for() {
+    for _ in $(seq 1 600); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done
+    return 1
+}
+
+# One SIGINT 1 s after $3 shows in $2; sets ms (until the process exits,
+# -1 when the mark never showed) and rc. A process still running 10 s after
+# the press is killed.
+press_once() {
+    local pid=$1 file=$2 mark=$3 t0
+    ms=-1
+    if ! wait_for "$file" "$mark"; then kill -9 "$pid"; wait "$pid"; rc=$?; return; fi
+    sleep 1
+    t0=$(date +%s%N)
+    kill -INT "$pid"
+    for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
+    wait "$pid"; rc=$?
+    ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+}
+
+$BIN --model "$MODEL" --prompt "$(cat "$TMP/long.txt")" --max-tokens 4 --temperature 0 --threads 1 \
+    --no-update-check > "$TMP/pre.out" 2> "$TMP/pre.err" &
+press_once $! "$TMP/pre.err" 'Ready'
+if [ "$rc" = 0 ] && [ "$ms" -ge 0 ] && [ "$ms" -le 2000 ]; then
+    pass "one Ctrl-C during a 12 KB prompt's prefill: exit 0 after ${ms} ms"
+else
+    fail "one Ctrl-C during a prefill: rc=$rc after ${ms} ms"
+fi
+
+$BIN --model "$MODEL" --perplexity "$TMP/ppl.txt" --ppl-ctx 512 --threads 1 --no-update-check \
+    > "$TMP/ppl.out" 2> "$TMP/ppl.err" &
+press_once $! "$TMP/ppl.out" '^perplexity:'
+if [ "$rc" = 130 ] && [ "$ms" -ge 0 ] && [ "$ms" -le 2000 ] && ! grep -q 'Final estimate' "$TMP/ppl.out"; then
+    pass "one Ctrl-C during --perplexity: exit 130 after ${ms} ms, no estimate"
+else
+    fail "one Ctrl-C during --perplexity: rc=$rc after ${ms} ms $(tail -c 200 "$TMP/ppl.out")"
 fi
 
 find "$TMP" -mindepth 1 -delete; rmdir "$TMP"

@@ -174,6 +174,7 @@ int cli_job_run(CliApp *app, CliJobFn fn, void *fn_arg, const GenerationParams *
     snprintf(cj->job.public_id, sizeof(cj->job.public_id), "cli-%lu", ++app->jobs);
     if (gp) cj->job.gp = *gp;
     else gen_params_default(&cj->job.gp);
+    cj->job.gp.abort = &cj->job.cancel;   /* a cancel also stops a prefill (no token to refuse) */
     cj->job.free_fn = NULL;   /* the request proc never dies before its job */
     xtc_pid_t eng = engine_lookup(&app->sh);
     uint64_t eref = 0;

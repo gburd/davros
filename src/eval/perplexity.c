@@ -27,16 +27,23 @@ void ppl_finish(PplResult *r, double sum_nll, double sum_nll2, int n) {
     r->ppl_err = n > 1 ? r->ppl * sqrt(var / (n - 1)) : 0.0;
 }
 
+/* 1 once the caller asked the run to stop (PplOptions.abort). */
+static int ppl_aborted(const atomic_int *abort) {
+    return abort && atomic_load(abort) != 0;
+}
+
 /* One chunk through the Nemotron-H stack, max_rows rows per forward. Row
  * j predicts chunk[j + 1]; rows j >= first are scored, as in the loop of
  * perplexity_eval. */
-static TernaryError ppl_chunk_rows(const int *chunk, int n_ctx, int first, int bos, const Config *cfg,
-                                   const TransformerWeights *w, RunState *s, ThreadPool *tp,
-                                   float *rows, double *sum, double *sum2, int *n) {
+static TernaryError ppl_chunk_rows(const int *chunk, int n_ctx, int first, const PplOptions *opt,
+                                   const Config *cfg, const TransformerWeights *w, RunState *s,
+                                   ThreadPool *tp, float *rows, double *sum, double *sum2, int *n) {
+    const int bos = opt->bos_token;
     const int R = s->nemo->max_rows;
     int tok[256];
     if (R > 256) return TN_ERR_INVALID_ARGS;
     for (int j0 = 0; j0 < n_ctx - 1; j0 += R) {
+        if (ppl_aborted(opt->abort)) return TN_OK;
         const int m = n_ctx - 1 - j0 < R ? n_ctx - 1 - j0 : R;
         for (int k = 0; k < m; k++) tok[k] = (j0 + k == 0 && bos >= 0) ? bos : chunk[j0 + k];
         TernaryError e = transformer_forward_nemotron_rows_ex(tok, j0, m, 1, cfg, w, s, tp, rows);
@@ -69,11 +76,13 @@ typedef struct {
 /* One chunk through the batched forward (transformer_forward_multi_ex),
  * PPL_BATCH_ROWS rows a pass; only the scored rows (j >= first) get logits.
  * Row j predicts chunk[j + 1], as in the loop of perplexity_eval. */
-static TernaryError ppl_chunk_batched(const int *chunk, int n_ctx, int first, int bos,
+static TernaryError ppl_chunk_batched(const int *chunk, int n_ctx, int first, const PplOptions *opt,
                                       const Config *cfg, const TransformerWeights *w, RunState *s,
                                       const MoEConfig *mc, ThreadPool *tp, PplBatch *b,
                                       double *sum, double *sum2, int *n) {
+    const int bos = opt->bos_token;
     for (int j0 = 0; j0 < n_ctx - 1; j0 += PPL_BATCH_ROWS) {
+        if (ppl_aborted(opt->abort)) return TN_OK;
         const int m = n_ctx - 1 - j0 < PPL_BATCH_ROWS ? n_ctx - 1 - j0 : PPL_BATCH_ROWS;
         for (int k = 0; k < m; k++) {
             b->tok[k] = (j0 + k == 0 && bos >= 0) ? bos : chunk[j0 + k];
@@ -144,9 +153,10 @@ TernaryError perplexity_eval(const int *tokens, int n_tokens, const PplOptions *
         const int *chunk = tokens + (size_t)c * (size_t)n_ctx;
         sw_init(&s->sw, s->max_seq_len, 0);   /* fresh window per chunk, from position 0 */
         if (rows) {
-            TernaryError e = ppl_chunk_rows(chunk, n_ctx, first, opt->bos_token, cfg, w, s, tp, rows,
+            TernaryError e = ppl_chunk_rows(chunk, n_ctx, first, opt, cfg, w, s, tp, rows,
                                             &sum, &sum2, &n);
             if (e != TN_OK) { free(rows); return e; }
+            if (ppl_aborted(opt->abort)) break;
             out->n_chunks = c + 1;
             out->seconds = now_s() - t0;
             ppl_finish(out, sum, sum2, n);
@@ -154,16 +164,16 @@ TernaryError perplexity_eval(const int *tokens, int n_tokens, const PplOptions *
             continue;
         }
         if (batch) {
-            TernaryError e = ppl_chunk_batched(chunk, n_ctx, first, opt->bos_token, cfg, w, s, mc, tp,
+            TernaryError e = ppl_chunk_batched(chunk, n_ctx, first, opt, cfg, w, s, mc, tp,
                                                batch, &sum, &sum2, &n);
-            if (e != TN_OK) break;
+            if (e != TN_OK || ppl_aborted(opt->abort)) break;
             out->n_chunks = c + 1;
             out->seconds = now_s() - t0;
             ppl_finish(out, sum, sum2, n);
             if (progress) progress(c, out, user);
             continue;
         }
-        for (int j = 0; j < n_ctx - 1; j++) {
+        for (int j = 0; j < n_ctx - 1 && !ppl_aborted(opt->abort); j++) {
             int tok = (j == 0 && opt->bos_token >= 0) ? opt->bos_token : chunk[j];
             const float *logits = transformer_forward(tok, j, cfg, w, s, mc, tp);
             if (!logits) return TN_ERR_INVALID_ARGS;
@@ -177,14 +187,16 @@ TernaryError perplexity_eval(const int *tokens, int n_tokens, const PplOptions *
                 n++;
             }
         }
+        if (ppl_aborted(opt->abort)) break;
         out->n_chunks = c + 1;
         out->seconds = now_s() - t0;
         ppl_finish(out, sum, sum2, n);
         if (progress) progress(c, out, user);
     }
     free(rows);
+    out->cancelled = ppl_aborted(opt->abort);
     if (batch) {
-        TernaryError e = out->n_chunks == n_chunks ? TN_OK : TN_ERR_INVALID_ARGS;
+        TernaryError e = out->n_chunks == n_chunks || out->cancelled ? TN_OK : TN_ERR_INVALID_ARGS;
         spec_batch_scratch_free(&batch->sb);
         free(batch->logits);
         free(batch);

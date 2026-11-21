@@ -108,7 +108,7 @@ static void test_perplexity_batched(void) {
             scored++;
         }
     }
-    PplOptions opt = { N_CTX, CHUNKS, -1 };
+    PplOptions opt = { N_CTX, CHUNKS, -1, NULL };
     PplResult r;
     TEST_ASSERT(perplexity_eval(toks, n, &opt, &M.config, &M.weights, M.state, &M.moe_config, TP,
                                 NULL, NULL, &r) == TN_OK, "perplexity runs");

@@ -5,6 +5,18 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-19.
 
+### 2026-11-21 — One Ctrl-C did not stop a CLI prefill or `--perplexity`
+
+- With the CLI on the engine (wip/w1-cli), the first SIGINT only set the job's cancel flag, and
+  the flag was read at token callbacks. A 12 KB prompt's prefill ran on for 110-190 s after the
+  press and `--perplexity` ran to its end and printed its estimate; master, with no SIGINT
+  handler in CLI modes, ended at once. Found in review.
+- Fix: `GenerationParams.abort` and `PplOptions.abort` (the job's cancel flag, set by
+  `cli_job_run`) are checked before every forward pass, prefill chunks and perplexity passes
+  included. `tests/e2e_cli_cancel.sh` presses once during each and wants an exit within 2 s.
+- Prevention: when a signal turns into a flag, list every long loop that must read it; a loop
+  that delivers no callbacks (prefill, scoring) needs its own check.
+
 ### 2026-11-19 — `/agent` sampled with its own loop, ignoring the CLI's sampler flags
 
 - `run_agent_loop` had its own forward and sampling loop: argmax, top-p or a CDF walk with a

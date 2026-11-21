@@ -142,6 +142,7 @@ static void ppl_progress(int chunk, const PplResult *r, void *job) {
 
 static void ppl_job(EngineJob *job, void *arg) {
     PplRun *pr = (PplRun *)arg;
+    pr->opt.abort = &job->cancel;   /* Ctrl-C: stop at the next pass, not the end of the file */
     pr->err = perplexity_eval(pr->toks, pr->n, &pr->opt, pr->p, pr->w, pr->s, pr->mc, pr->tp,
                               ppl_progress, job, &pr->r);
     job->stats.finish_reason = pr->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
@@ -149,7 +150,8 @@ static void ppl_job(EngineJob *job, void *arg) {
 
 static int stdout_piece(const char *piece, void *ud);
 
-/* The mode's proc. Returns 0 when a result was printed, 1 otherwise (the exit code). */
+/* The mode's proc. Returns 0 when a result was printed, 130 when Ctrl-C
+ * cancelled the run, 1 otherwise (the exit code). */
 static int perplexity_mode(CliApp *app, void *arg) {
     PplRun *pr = (PplRun *)arg;
     const CliArgs *args = pr->args;
@@ -168,7 +170,7 @@ static int perplexity_mode(CliApp *app, void *arg) {
         fprintf(stderr, "Error: could not tokenize %s\n", args->perplexity_file);
     } else {
         n += k;
-        PplOptions opt = { args->ppl_ctx, args->ppl_chunks, bos };
+        PplOptions opt = { args->ppl_ctx, args->ppl_chunks, bos, NULL };
         printf("perplexity: %d tokens, n_ctx %d, %d chunk(s)\n", n,
                opt.n_ctx < pr->s->max_seq_len ? opt.n_ctx : pr->s->max_seq_len,
                args->ppl_chunks > 0 && args->ppl_chunks < n / opt.n_ctx ? args->ppl_chunks : n / opt.n_ctx);
@@ -180,6 +182,9 @@ static int perplexity_mode(CliApp *app, void *arg) {
         memset(&pr->r, 0, sizeof(pr->r));
         if (cli_job_run(app, ppl_job, pr, NULL, stdout_piece, NULL, NULL) != 0) {
             fprintf(stderr, "\nError: the engine did not run the perplexity job\n");
+        } else if (pr->r.cancelled) {
+            fprintf(stderr, "\nperplexity: cancelled after %d chunk(s); no result\n", pr->r.n_chunks);
+            rc = 130;
         } else if (pr->err == TN_ERR_SOCKET_CREATE) {
             fprintf(stderr, "\nError: a --remote-layers worker failed after %d chunk(s); no result\n",
                     pr->r.n_chunks);
@@ -218,12 +223,18 @@ static void vision_job(EngineJob *job, void *arg) {
                         v->p, v->w, v->s, v->mc, v->t, v->tp,
                         v->args->prompt, vis_prompt_buf, sizeof(vis_prompt_buf), &stripped_prompt);
     v->args->prompt = (char *)stripped_prompt;
-    job->stats.finish_reason = GEN_FINISH_STOP;
+    job->stats.finish_reason = engine_job_cancelled(job) ? GEN_FINISH_CANCELLED : GEN_FINISH_STOP;
 }
 
-static void run_vision(CliApp *app, VisionRun *v) {
-    if (v->args->image_path && cli_job_run(app, vision_job, v, NULL, NULL, NULL, NULL) != 0)
+/* Returns 1 when Ctrl-C cancelled the image prefill (the vision encoder
+ * runs to its end; the press is seen when it returns), else 0. */
+static int run_vision(CliApp *app, VisionRun *v) {
+    GenerationStats st;
+    memset(&st, 0, sizeof(st));
+    if (!v->args->image_path) return 0;
+    if (cli_job_run(app, vision_job, v, NULL, NULL, NULL, &st) != 0)
         fprintf(stderr, "Error: the engine did not run the image prefill; text only\n");
+    return st.finish_reason == GEN_FINISH_CANCELLED;
 }
 
 /* --prompt: one generation through the engine (cli/cli_app.h). The job
@@ -290,7 +301,7 @@ static int one_shot_mode(CliApp *app, void *arg) {
     GenerationParams gp;
     GenerationStats st;
     memset(&st, 0, sizeof(st));
-    run_vision(app, &o->vision);
+    if (run_vision(app, &o->vision)) return 130;
     args_fill_gen_params(o->args, &gp);
     if (cli_job_run(app, one_shot_job, o, &gp, stdout_piece, NULL, &st) != 0) {
         fprintf(stderr, "Error: the engine did not run the generation\n");
@@ -320,7 +331,7 @@ typedef struct {
 
 static int repl_mode(CliApp *app, void *arg) {
     ReplRun *r = (ReplRun *)arg;
-    run_vision(app, &r->vision);
+    (void)run_vision(app, &r->vision);   /* cancelled: the REPL starts without the image */
     run_repl(app, r->p, r->w, r->mc, r->s, r->t, r->tp, r->args, r->rag, r->draft);
     return dist_plan_failed() ? 1 : 0;
 }

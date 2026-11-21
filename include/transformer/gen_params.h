@@ -10,6 +10,7 @@
  * gen_params_default() and every field is overridable per request.
  */
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include "sampling/sampler_chain.h"
 #include "sampling/watermark.h"
@@ -155,6 +156,11 @@ typedef struct {
 
     /* Optional out-param: token counts + why generation ended. */
     GenerationStats *stats;
+
+    /* Non-NULL: generate_ex() stops (GEN_FINISH_CANCELLED) once it reads
+     * non-zero, checked before every forward pass, prefill chunks included,
+     * where no token callback runs. Borrowed (an engine job's cancel flag). */
+    const atomic_int *abort;
 } GenerationParams;
 
 /* max_tokens 256, neutral sampler (sampler_settings_default), random seed,
