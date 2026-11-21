@@ -8,7 +8,8 @@
 #     `davros --embed` vector; base64 decodes to the same floats;
 #     dimensions 64 keeps the first 64 renormalized; bad fields get 400
 #     naming the field; an encoder refuses text generation (CLI exit 1,
-#     server 501) and keeps serving embeddings.
+#     server 501) and keeps serving embeddings; a request's tokens are
+#     capped, and one whose client hangs up stops.
 # Usage: tests/e2e_embeddings.sh <chat-model.gguf>
 set -u
 MODEL="${1:?usage: e2e_embeddings.sh <model.gguf>}"
@@ -75,6 +76,36 @@ PY
         grep -q "\"param\":\"$field\"" "$TMP/bad.out" && [ "$code" = 400 ] \
             && pass "400 names $field: $body" || fail "400 names $field: $body ($code $(cat "$TMP/bad.out"))"
     done
+    # One request holds the engine: its tokens are capped (65536, or the
+    # context if longer), and a client that hangs up cancels it. A
+    # 20 x 1000-token request (shorter inputs on a short context) whose
+    # client closes after 1 s frees the engine within 2 s.
+    r=$("$PY" - "$PORT" <<'PY'
+import json, socket, sys, time, urllib.request
+port = int(sys.argv[1])
+def post(body):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/embeddings", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r: return r.status, r.read()
+    except urllib.error.HTTPError as e: return e.code, e.read()
+ctx = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models"))["data"][0]["context_length"]
+n = min(1000, ctx)
+code, out = post({"input": [[1] * n] * (max(65536, ctx) // n + 1)})
+over = code == 400 and json.loads(out)["error"]["param"] == "input"
+body = json.dumps({"input": [[1] * n] * 20}).encode()
+sk = socket.create_connection(("127.0.0.1", port))
+sk.sendall(b"POST /v1/embeddings HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+           b"Content-Length: %d\r\n\r\n" % len(body) + body)
+time.sleep(1)
+sk.close()
+t0 = time.time()
+while post({"input": "x"})[0] != 200 and time.time() - t0 < 120: time.sleep(0.05)
+print("over=%d freed_s=%.2f" % (over, time.time() - t0))
+PY
+)
+    case "$r" in over=1\ freed_s=[01].*) pass "token cap 400; hung-up request frees the engine ($r)" ;;
+                 *) fail "token cap / hang-up ($r)" ;; esac
     # An encoder (bert, nomic-bert) cannot generate: --prompt and --perplexity
     # exit 1 naming it, the text routes answer 501, and the server keeps
     # serving embeddings. A decoder embedder (Qwen3-Embedding) generates.

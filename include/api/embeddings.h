@@ -14,7 +14,7 @@
  * The request is parsed and tokenized on the request proc; all inputs then
  * run as one exclusive engine job on the device thread (the model's
  * RunState and thread pool are the job's), and the reply is built back on
- * the request proc.
+ * the request proc. A client that hangs up cancels the job between inputs.
  */
 
 #include "api/api_server.h"
@@ -22,6 +22,11 @@
 
 /* Inputs of one request, at most. */
 #define EMBED_MAX_INPUTS 2048
+
+/* Tokens of one request, all inputs together, at most: this, or the
+ * context when that is longer (one input may always fill the context).
+ * The job holds the engine while it runs; this bounds how long. */
+#define EMBED_MAX_TOKENS 65536
 
 typedef struct EmbedJob EmbedJob;
 

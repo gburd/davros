@@ -65,6 +65,8 @@ static const char *take_input(const ApiContext *ctx, EmbedJob *ej, int i, const 
     }
     if (ej->lens[i] > max) return "an input is longer than the model's context";
     ej->total_tokens += ej->lens[i];
+    if (ej->total_tokens > (max > EMBED_MAX_TOKENS ? max : EMBED_MAX_TOKENS))
+        return "the inputs hold more tokens than one request may (65536, or the context if longer)";
     return NULL;
 }
 
@@ -137,13 +139,15 @@ EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t l
     return ej;
 }
 
+static int job_aborted(void *job) { return engine_job_cancelled((EngineJob *)job); }
+
 void api_embeddings_run(EngineJob *job, ApiContext *ctx) {
     EmbedJob *ej = (EmbedJob *)job;
     ej->err = TN_OK;
     for (int i = 0; i < ej->n && ej->err == TN_OK; i++) {
         if (engine_job_cancelled(job)) { ej->err = TN_ERR_INVALID_ARGS; break; }
         ej->err = embed_ids(ctx->cfg, ctx->weights, ctx->moe_cfg, ctx->run_state, ej->ids[i],
-                            ej->lens[i], ej->vecs + (size_t)i * ej->dim, ctx->tp);
+                            ej->lens[i], ej->vecs + (size_t)i * ej->dim, ctx->tp, job_aborted, job);
     }
     /* The decoder path overwrote the KV the prefix cache describes. */
     prefix_cache_reset(&ctx->prefix_cache);

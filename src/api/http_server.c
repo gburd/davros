@@ -2771,31 +2771,54 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
         return 503;
     }
     /* Wait for the job to come back (DONE or REJECTED); follow a restart.
-     * shortcut: a client that hangs up is not noticed until the job ends
-     * (embedding a batch takes milliseconds to seconds); poll the socket
-     * as the chat path does if long batches show up. */
-    int got = 0;
+     * A client that hangs up cancels the job (it stops before its next
+     * input); the engine still hands it back, and only then is it freed. */
+    int got = 0, gone = 0;
     while (!got) {
+        uint32_t rev = 0;
+        int rc = gone ? XTC_E_INVAL
+                      : xtc_proc_wait_fd(c->fd, XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR, -1, &rev);
+        if (rc == XTC_OK && (rev & (XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR))) {
+            char tmp[256];
+            long nr = conn_read_some(c->fd, tmp, sizeof(tmp), conn_deadline(1));
+            if (nr <= 0 || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {   /* EOF: the client left */
+                gone = 1;
+                atomic_store(&job->cancel, 1);
+                EngineCancelMsg cm;
+                memset(&cm, 0, sizeof(cm));
+                cm.kind = ENGINE_CANCEL;
+                cm.reply_to = xtc_self();
+                snprintf(cm.public_id, sizeof(cm.public_id), "%s", job->public_id);
+                cm.job = job;
+                (void)xtc_send(eng, &cm, sizeof(cm));
+            }
+        }
         void *m = NULL;
         size_t sz = 0;
-        if (xtc_recv(&m, &sz, -1) != XTC_OK) break;
-        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        uint8_t kind = sz ? ((uint8_t *)m)[0] : 0;
-        if (xtc_down_decode_ex(m, sz, &di) == XTC_OK) {
-            if (xtc_pid_eq(di.pid, eng)) {
-                eng = engine_wait_restart(&ctx->engine, eng, ENGINE_RESTART_WAIT_NS);
-                if (xtc_pid_is_none(eng)) got = -1;
+        while (!got && xtc_recv(&m, &sz, gone ? -1 : 0) == XTC_OK) {
+            xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+            uint8_t kind = sz ? ((uint8_t *)m)[0] : 0;
+            if (xtc_down_decode_ex(m, sz, &di) == XTC_OK) {
+                if (xtc_pid_eq(di.pid, eng)) {
+                    eng = engine_wait_restart(&ctx->engine, eng, ENGINE_RESTART_WAIT_NS);
+                    if (xtc_pid_is_none(eng)) got = -1;
+                }
+            } else if ((kind == ENGINE_DONE || kind == ENGINE_REJECTED) && sz >= sizeof(EngineJobMsg) &&
+                       ((EngineJobMsg *)m)->job == job) {
+                got = kind == ENGINE_DONE ? 1 : 2;
             }
-        } else if ((kind == ENGINE_DONE || kind == ENGINE_REJECTED) && sz >= sizeof(EngineJobMsg) &&
-                   ((EngineJobMsg *)m)->job == job) {
-            got = kind == ENGINE_DONE ? 1 : 2;
+            xtc_free(m);
         }
-        xtc_free(m);
+        if (gone && !got) break;   /* xtc_recv failed: not in a proc, nothing more to wait for */
     }
     if (eref) (void)xtc_demonitor(eref, XTC_DEMONITOR_FLUSH);
     if (got <= 0) {   /* shortcut: no engine came back; its job is leaked, the process is stopping */
         send_error_ex(c, 503, "Engine unavailable", extra_headers);
         return 503;
+    }
+    if (gone && got > 0) {
+        api_embeddings_free(ej);
+        return 499;   /* client closed the request */
     }
     if (got == 2) {
         status = job->reject_status ? job->reject_status : 503;

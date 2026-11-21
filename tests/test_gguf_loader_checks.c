@@ -1713,7 +1713,7 @@ static void test_bert_encoder_matches_reference(void) {
         const int ids[5] = { 1, 2, 3, 4, 5 };
         float ref[8], got[8], d = 0.0f;
         ref_bert(h, nomic, 5, ref);
-        TEST_ASSERT(embed_ids(&L.cfg, &L.w, &L.mc, NULL, ids, 5, got, NULL) == TN_OK, "encoder runs");
+        TEST_ASSERT(embed_ids(&L.cfg, &L.w, &L.mc, NULL, ids, 5, got, NULL, NULL, NULL) == TN_OK, "encoder runs");
         for (int i = 0; i < D; i++) d = fmaxf(d, fabsf(got[i] - ref[i]));
         char msg[160];
         snprintf(msg, sizeof(msg), "%s embedding matches the reference (%.3g)", h->arch, (double)d);

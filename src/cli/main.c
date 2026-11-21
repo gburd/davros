@@ -215,6 +215,8 @@ typedef struct {
     int rc;
 } EmbedRun;
 
+static int job_aborted(void *job) { return engine_job_cancelled((EngineJob *)job); }
+
 static void embed_job(EngineJob *job, void *arg) {
     EmbedRun *er = (EmbedRun *)arg;
     const char *text = er->args->embed_text;
@@ -227,7 +229,7 @@ static void embed_job(EngineJob *job, void *arg) {
         const char *nl = strchr(s0, '\n');
         size_t len = nl ? (size_t)(nl - s0) : strlen(s0);
         int n = embed_tokenize(er->p, er->t, s0, len, ids, cap);
-        if (n <= 0 || embed_ids(er->p, er->w, er->mc, er->s, ids, n, v, er->tp) != TN_OK) {
+        if (n <= 0 || embed_ids(er->p, er->w, er->mc, er->s, ids, n, v, er->tp, job_aborted, job) != TN_OK) {
             er->rc = 1;
             break;
         }
@@ -308,8 +310,6 @@ typedef struct {
     int                       dist_active;
     VisionRun                 vision;
 } OneShot;
-
-static int job_aborted(void *job) { return engine_job_cancelled((EngineJob *)job); }
 
 /* Device thread: the generation --prompt asked for, as main ran it before. */
 static void one_shot_job(EngineJob *job, void *arg) {

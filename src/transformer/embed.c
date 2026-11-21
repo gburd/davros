@@ -46,7 +46,8 @@ static void l2_normalize(float *v, int n) {
 /* Decoder: the causal pass in chunks of rows, every row's final-norm
  * hidden state pooled (mean, first or last). */
 static TernaryError embed_decoder(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                                  RunState *s, const int *ids, int n, float *out, ThreadPool *tp) {
+                                  RunState *s, const int *ids, int n, float *out, ThreadPool *tp,
+                                  EmbedAbortFn aborted, void *abort_arg) {
     const int dim = cfg->dim;
     if (!s || n > s->max_seq_len || !transformer_forward_multi_supported(w, mc)) return TN_ERR_UNSUPPORTED;
     SpecBatchScratch sb;
@@ -61,6 +62,7 @@ static TernaryError embed_decoder(const Config *cfg, const TransformerWeights *w
     memset(out, 0, (size_t)dim * sizeof(float));
     TernaryError e = TN_OK;
     for (int p0 = 0; p0 < n && e == TN_OK; p0 += chunk) {
+        if (aborted && aborted(abort_arg)) { e = TN_ERR_INVALID_ARGS; break; }
         const int m = n - p0 < chunk ? n - p0 : chunk;
         for (int k = 0; k < m; k++) pos[k] = p0 + k;
         e = transformer_forward_multi_rows(ids + p0, NULL, pos, st, m, 0, NULL, cfg, w, &sb, mc, tp, NULL);
@@ -80,10 +82,11 @@ static TernaryError embed_decoder(const Config *cfg, const TransformerWeights *w
 }
 
 TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                       RunState *s, const int *ids, int n, float *out, ThreadPool *tp) {
+                       RunState *s, const int *ids, int n, float *out, ThreadPool *tp,
+                       EmbedAbortFn aborted, void *abort_arg) {
     if (!embed_supported(cfg, w) || !ids || n <= 0 || !out) return TN_ERR_INVALID_ARGS;
     TernaryError e = cfg->is_encoder ? encoder_embed(w->enc, ids, n, cfg->pooling, out, tp)
-                                     : embed_decoder(cfg, w, mc, s, ids, n, out, tp);
+                                     : embed_decoder(cfg, w, mc, s, ids, n, out, tp, aborted, abort_arg);
     if (e == TN_OK) l2_normalize(out, cfg->dim);
     return e;
 }

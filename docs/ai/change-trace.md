@@ -16,6 +16,11 @@
   built on the request proc; base64, dimensions (renormalized). `--embed` in cli/main.c
   through `cli_job_run`. `tests/e2e_embeddings.sh` (needs `DAVROS_EMBED_MODEL` for more
   than the 501 check).
+- 2026-11-21 review fixes: an encoder refuses generation (501 in `handle_chat_completions`,
+  CLI exit 1); `EMBED_MAX_TOKENS` (65536 or the context) per request; `handle_embeddings`
+  polls the socket with `xtc_proc_wait_fd` and cancels on hang-up, and `embed_ids` takes an
+  abort callback polled between the decoder's 128-row passes (a 1000-token Qwen3-Embedding
+  input took 12 s on a busy floki, so between-input checks alone were not enough).
 
 ### 2026-11-20 — GPT-OSS (wip/w1-models)
 

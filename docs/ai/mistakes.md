@@ -5,6 +5,18 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-20.
 
+### 2026-11-21 — One /v1/embeddings request could hold the engine for minutes
+
+- The request had no cap on its total tokens, ran as an exclusive job, and
+  `handle_embeddings` waited with `xtc_recv(-1)` without watching the socket (a `shortcut:`
+  that assumed batches take seconds): a hung-up 20 x 1000-token request kept the server
+  answering 429 for 257 s. Found in review of wip/w1-models.
+- Fix: at most 65536 tokens per request (or the context, if longer), 400 naming `input`;
+  the handler polls the fd as the chat path does and cancels on EOF; the decoder embedding
+  checks the cancel flag between 128-row passes, not only between inputs.
+- Prevention: a new exclusive job gets a size bound and a hang-up path with the route, and
+  the cancel check sits inside the longest loop, not around it.
+
 ### 2026-11-21 — An encoder model crashed on any text-generation request
 
 - `weights_from_gguf_encoder` fills only `TransformerWeights.enc`; nothing refused
