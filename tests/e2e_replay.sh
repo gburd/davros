@@ -11,7 +11,8 @@
 #   - Anthropic thinking: {"type": "enabled", "budget_tokens": N} and
 #     {"type": "disabled"} are accepted and bound the reasoning; a bad one
 #     is a 400 naming "thinking".
-# Usage: tests/e2e_replay.sh <tool-capable model.gguf> (Qwen2.5 Instruct)
+# Usage: tests/e2e_replay.sh <model.gguf> (Qwen2.5 Instruct for the replay checks;
+#        another model skips them)
 set -u
 MODEL="${1:?usage: e2e_replay.sh <model.gguf>}"
 BIN="./davros"
@@ -61,41 +62,50 @@ def turn(msgs, key="k1"):
     return call("POST", "/v1/chat/completions", {"messages": msgs, "tools": TOOLS, "tool_choice": "required",
                                                  "max_tokens": 64, "temperature": 0}, key)
 
-# 1. Replay: the second turn's cache covers the whole first turn.
-code, r1 = turn(first)
-msg = r1["choices"][0]["message"]
-calls = msg.get("tool_calls") or []
-check(code == 200 and len(calls) == 1, "the first turn calls a tool", json.dumps(r1)[:300])
-p1 = r1["usage"]["prompt_tokens"]
-c1 = r1["usage"]["completion_tokens"]
-def second(m, key="k1"):
-    return turn(first + [m, {"role": "tool", "tool_call_id": m["tool_calls"][0]["id"],
-                             "content": "{\"temp_c\": 18, \"sky\": \"clear\"}"}], key)
-code, r2 = second({"role": "assistant", "content": msg.get("content"), "tool_calls": calls})
-cached = r2["usage"]["prompt_tokens_details"]["cached_tokens"]
-check(code == 200 and cached >= p1 + c1 - 1, f"the replayed turn reuses the whole first turn ({cached} cached, "
-      f"first turn {p1} + {c1})", json.dumps(r2)[:300])
-# Two calls with text between them (Qwen writes "\n"): the same.
-two = [{"role": "system", "content": SYSTEM},
-       {"role": "user", "content": "Weather in Paris and in Tokyo please, both in celsius."}]
-code, t1 = call("POST", "/v1/chat/completions", {"messages": two, "tools": TOOLS, "max_tokens": 120, "temperature": 0})
-tm = t1["choices"][0]["message"]
-tc = tm.get("tool_calls") or []
-follow = two + [{"role": "assistant", "content": tm.get("content"), "tool_calls": tc}] + \
-         [{"role": "tool", "tool_call_id": c["id"], "content": "18C"} for c in tc]
-code, t2 = call("POST", "/v1/chat/completions", {"messages": follow, "tools": TOOLS, "max_tokens": 8, "temperature": 0})
-u1, c2 = t1["usage"], t2["usage"]["prompt_tokens_details"]["cached_tokens"]
-check(len(tc) >= 2 and c2 >= u1["prompt_tokens"] + u1["completion_tokens"] - 1,
-      f"{len(tc)} calls in one turn: replayed whole ({c2} cached, first turn {u1['prompt_tokens']} + "
-      f"{u1['completion_tokens']})")
-# A changed argument is the client's own turn: rendered by the template.
-alt = json.loads(json.dumps(calls))
-args = json.loads(alt[0]["function"]["arguments"])
-args["city"] = "Lyon"
-alt[0]["function"]["arguments"] = json.dumps(args)
-code, r3 = second({"role": "assistant", "content": msg.get("content"), "tool_calls": alt})
-c3 = r3["usage"]["prompt_tokens_details"]["cached_tokens"]
-check(code == 200 and c3 < p1 + c1 - 1, f"a changed call is not replayed ({c3} cached)")
+# 1. Replay: the second turn's cache covers the whole first turn. Only for a
+#    model whose chat template renders tools (GET /v1/config features.tools):
+#    with another template the history's tool calls never reach the prompt.
+def replay_checks():
+    code, r1 = turn(first)
+    msg = r1["choices"][0]["message"]
+    calls = msg.get("tool_calls") or []
+    check(code == 200 and len(calls) == 1, "the first turn calls a tool", json.dumps(r1)[:300])
+    p1 = r1["usage"]["prompt_tokens"]
+    c1 = r1["usage"]["completion_tokens"]
+    def second(m, key="k1"):
+        return turn(first + [m, {"role": "tool", "tool_call_id": m["tool_calls"][0]["id"],
+                                 "content": "{\"temp_c\": 18, \"sky\": \"clear\"}"}], key)
+    code, r2 = second({"role": "assistant", "content": msg.get("content"), "tool_calls": calls})
+    cached = r2["usage"]["prompt_tokens_details"]["cached_tokens"]
+    check(code == 200 and cached >= p1 + c1 - 1, f"the replayed turn reuses the whole first turn ({cached} cached, "
+          f"first turn {p1} + {c1})", json.dumps(r2)[:300])
+    # Two calls with text between them (Qwen writes "\n"): the same.
+    two = [{"role": "system", "content": SYSTEM},
+           {"role": "user", "content": "Weather in Paris and in Tokyo please, both in celsius."}]
+    code, t1 = call("POST", "/v1/chat/completions", {"messages": two, "tools": TOOLS, "max_tokens": 120, "temperature": 0})
+    tm = t1["choices"][0]["message"]
+    tc = tm.get("tool_calls") or []
+    follow = two + [{"role": "assistant", "content": tm.get("content"), "tool_calls": tc}] + \
+             [{"role": "tool", "tool_call_id": c["id"], "content": "18C"} for c in tc]
+    code, t2 = call("POST", "/v1/chat/completions", {"messages": follow, "tools": TOOLS, "max_tokens": 8, "temperature": 0})
+    u1, c2 = t1["usage"], t2["usage"]["prompt_tokens_details"]["cached_tokens"]
+    check(len(tc) >= 2 and c2 >= u1["prompt_tokens"] + u1["completion_tokens"] - 1,
+          f"{len(tc)} calls in one turn: replayed whole ({c2} cached, first turn {u1['prompt_tokens']} + "
+          f"{u1['completion_tokens']})")
+    # A changed argument is the client's own turn: rendered by the template.
+    alt = json.loads(json.dumps(calls))
+    args = json.loads(alt[0]["function"]["arguments"])
+    args["city"] = "Lyon"
+    alt[0]["function"]["arguments"] = json.dumps(args)
+    code, r3 = second({"role": "assistant", "content": msg.get("content"), "tool_calls": alt})
+    c3 = r3["usage"]["prompt_tokens_details"]["cached_tokens"]
+    check(code == 200 and c3 < p1 + c1 - 1, f"a changed call is not replayed ({c3} cached)")
+
+code, cfg = call("GET", "/v1/config")
+if cfg.get("features", {}).get("tools"):
+    replay_checks()
+else:
+    print("  [SKIP] tool-call replay: this model's chat template does not render tools")
 
 # 2. GET /v1/responses/{id}.
 code, rr = call("POST", "/v1/responses", {"input": "Say hello.", "max_output_tokens": 8, "temperature": 0})

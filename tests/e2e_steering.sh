@@ -8,7 +8,8 @@
 #     scale-8 server equals no vector; "mode": "project" changes the reply;
 #   - steered and unsteered KV are cached apart (cached_tokens 0 across);
 #   - with --parallel 2, a steered and an unsteered request at once each
-#     equal their sequential replies (per-row steering in the batched pass);
+#     equal their sequential replies in text, log-probabilities within 1e-4
+#     (per-row steering in the batched pass);
 #   - an unknown vector and a non-finite scale are a 400 naming "steering"
 #     (f:inf is refused at start); GET /v1/config lists the vectors.
 # Usage: tests/e2e_steering.sh <model.gguf>
@@ -53,6 +54,17 @@ import json, sys
 a, b = (json.load(open(p))["choices"][0] for p in sys.argv[1:3])
 lp = lambda c: [(t["token"], t["logprob"]) for t in c["logprobs"]["content"]]
 sys.exit(0 if a["message"]["content"] == b["message"]["content"] and lp(a) == lp(b) else 1)
+PY
+}
+# close <a> <b>: identical content, log-probabilities within 1e-4 (a batched
+# row need not match a single row's last bits on every model and ISA).
+close() {
+    $PY - "$TMP/$1.json" "$TMP/$2.json" <<'PY'
+import json, sys
+a, b = (json.load(open(p))["choices"][0] for p in sys.argv[1:3])
+la, lb = ([t["logprob"] for t in c["logprobs"]["content"]] for c in (a, b))
+sys.exit(0 if a["message"]["content"] == b["message"]["content"] and len(la) == len(lb) and
+         all(abs(x - y) < 1e-4 for x, y in zip(la, lb)) else 1)
 PY
 }
 text() { $PY -c "import json,sys; print(json.load(open(sys.argv[1]))['choices'][0]['message']['content'])" "$TMP/$1.json"; }
@@ -115,7 +127,7 @@ start_server --control-vector-scaled "$CV:0" --parallel 2 || exit 1
 ask p_off > /dev/null & A=$!
 ask p_on ',"steering":{"vector":"calm","scale":8}' > /dev/null & B=$!
 wait $A $B
-same base p_off && same req8 p_on && pass "--parallel 2: steered and unsteered rows in one pass each equal their own" \
+close base p_off && close req8 p_on && pass "--parallel 2: steered and unsteered rows in one pass each equal their own" \
     || fail "parallel: off '$(text p_off)' on '$(text p_on)'"
 stop_server
 
