@@ -26,6 +26,7 @@
  * in 16-row steps have the bits of its logits in 1-row steps. Part 10
  * runs a step mixing prompt runs (attn_rows) with a lone row (attn). Part
  * 11 runs steps through the fence waiter (DAVROS_VK_FENCE_WAITER=1).
+ * First, without a device: the Q4_K x8 unpack against the loader's repack.
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -34,6 +35,7 @@
 #include "core/gguf_reader.h"
 #include "gpu/vk.h"
 #include "gpu/vk_model.h"
+#include "math/matmul_q4k_x8.h"
 #include "math/simd_dispatch.h"
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer_gguf.h"
@@ -427,6 +429,32 @@ static void part10_mixed_runs(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const i
     free(ref0); free(ref1); free(gl);
     vk_model_free(g);
 }
+/* vk_q4k_unpack_x8 inverts the loader's tn_q4k_repack_x8 byte for byte on
+ * random data (24 rows of 512): the model parts compare the GPU against a
+ * CPU reference that unpacks through the same function, so they cannot see
+ * an unpack bug. No device needed. */
+static void q4k_unpack_roundtrip(void) {
+    enum { D = 24, N = 512, NB = N / 256, ROW = NB * 144 };
+    unsigned char *raw = (unsigned char *)malloc((size_t)D * ROW);
+    unsigned char *back = (unsigned char *)malloc((size_t)D * ROW);
+    TnQ4KX8Block *x8 = (TnQ4KX8Block *)malloc((size_t)(D / 8) * NB * sizeof(TnQ4KX8Block));
+    TEST_ASSERT(raw && back && x8 && sizeof(TnQ4KX8Block) == 1152, "Q4_K x8 buffers");
+    if (!raw || !back || !x8) { free(raw); free(back); free(x8); return; }
+    unsigned v = 12345;
+    for (size_t i = 0; i < (size_t)D * ROW; i++) {
+        v = v * 1103515245u + 12345u;
+        raw[i] = (unsigned char)(v >> 16);
+    }
+    for (int g = 0; g < D / 8; g++) {
+        const uint8_t *rows[8];
+        for (int r = 0; r < 8; r++) rows[r] = raw + (size_t)(g * 8 + r) * ROW;
+        tn_q4k_repack_x8(x8 + (size_t)g * NB, rows, NB);
+    }
+    vk_q4k_unpack_x8(back, (const unsigned char *)x8, N, D);
+    TEST_ASSERT(memcmp(raw, back, (size_t)D * ROW) == 0, "vk_q4k_unpack_x8 inverts tn_q4k_repack_x8");
+    free(raw); free(back); free(x8);
+}
+
 #endif
 
 int main(void) {
@@ -439,6 +467,7 @@ int main(void) {
     printf("  (built without Vulkan: make VULKAN=1) skipped\n");
     TEST_SUMMARY();
 #else
+    q4k_unpack_roundtrip();
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";
     FILE *f = fopen(path, "rb");
