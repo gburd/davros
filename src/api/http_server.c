@@ -32,8 +32,9 @@
  *
  * Concurrency (libxtc, 2026-11-09)
  * ────────────────────────────────
- * api_server_start binds the socket and runs one xtc_app on a server thread.
- * Its root supervisor has two children: the `engine` proc (engine/engine.c:
+ * api_server_run binds the socket and runs one xtc_app on the calling (main)
+ * thread until SIGINT/SIGTERM drains it; api_server_start (Windows, tests)
+ * runs the same app on a server thread. Its root supervisor has two children: the `engine` proc (engine/engine.c:
  * admission FIFO, cancellation, --parallel batch core, device worker) and the
  * `listener` proc, which accepts connections and spawns one request proc (a
  * fiber) per connection, up to --max-connections. A request proc reads and
