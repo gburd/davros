@@ -81,7 +81,7 @@ const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char 
 const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char *err, size_t err_cap) {
     static const DvBuild mine = DV_BUILD_THIS;
     if (dv_host_refused(host, abi, &mine, err, err_cap)) return NULL;
-    if (!host->embed_token || !host->rope_freqs) {
+    if (!host->embed_token || !host->rope_freqs || !host->dequant) {
         snprintf(err, err_cap, "the host gave no model helpers");
         return NULL;
     }

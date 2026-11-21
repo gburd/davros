@@ -4,8 +4,9 @@
  * NVIDIA GPU and a model (DAVROS_TEST_MODEL or models/smollm2-q8_0.gguf);
  * skipped otherwise. DAVROS_CU_DEVICE=n picks a device.
  *
- * The CPU reference runs F32 activations for Q8_0 (tn_q8_0_f32_activations)
- * and K-quant projections dequantized to F32 (its K-quant kernels round
+ * The CPU reference runs F32 activations for Q8_0 (tn_q8_0_f32_activations),
+ * the Q8_0 the GPU converts Q4_0..Q5_1 and Q2_K..Q5_K to (dv_to_q8_0), and
+ * Q4_K and Q6_K projections dequantized to F32 (its K-quant kernels round
  * activations to 8 bits; the GPU does not), and rounds each position it
  * stores in its KV cache to F16, as the GPU's cache holds it. Checked:
  *   1. single rows (GEMV), positions 0..7: every logit within
@@ -30,6 +31,7 @@
 #include "test_harness.h"
 #include "backend/backend.h"
 #include "backend/q4k_x8.h"
+#include "backend/to_q8_0.h"
 #include "cli/model_load.h"
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
@@ -127,7 +129,9 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     int kvd = hd * c->n_kv_heads, qd = hd * c->n_heads, kq = 0;
     for (int l = 0; l < L; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l], w->w2_type[l], w->w3_type[l] };
-        for (int i = 0; i < 7; i++) kq |= t[i] == WEIGHT_TYPE_Q4K || t[i] == WEIGHT_TYPE_Q4K_X8 || t[i] == WEIGHT_TYPE_Q6K;
+        for (int i = 0; i < 7; i++)
+            kq |= t[i] == WEIGHT_TYPE_Q4K || t[i] == WEIGHT_TYPE_Q4K_X8 || t[i] == WEIGHT_TYPE_Q6K ||
+                  dv_q8_0_source_type(t[i]) >= 0;
     }
     if (!kq) return w;
     R = *w;
@@ -143,6 +147,16 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
             size_t e = (size_t)ns[i] * ds[i];
             (*fs[i])[l] = src[l];
             (*ts[i])[l] = st[l];
+            const int conv = dv_q8_0_source_type(st[l]);
+            if (conv >= 0) {
+                /* The Q8_0 the GPU gets (dv_to_q8_0), on the CPU's F32-
+                 * activation Q8_0 kernel: the same weights on both sides. */
+                unsigned char *q = (unsigned char *)malloc(e / 32 * 34);
+                TEST_ASSERT(q && dv_to_q8_0(q, src[l], conv, ns[i], ds[i], gguf_dequant) == 0, "convert to Q8_0");
+                (*fs[i])[l] = (tn_i8 *)q;
+                (*ts[i])[l] = WEIGHT_TYPE_Q8_0;
+                continue;
+            }
             if (st[l] != WEIGHT_TYPE_Q4K && st[l] != WEIGHT_TYPE_Q4K_X8 && st[l] != WEIGHT_TYPE_Q6K) continue;
             float *f = (float *)malloc(e * sizeof(float));
             if (st[l] == WEIGHT_TYPE_Q6K) gguf_dequant_q6_k(f, src[l], e);
@@ -347,6 +361,18 @@ static void q8_activations(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *
     cu_model_free(g);
 }
 
+/* Every projection runs as Q8_0 (stored so, or converted at upload), and
+ * so does the classifier. */
+static int all_q8(const TransformerWeights *w, int n_layers) {
+    if (!w->wcls_raw || w->wcls_raw_type != GGUF_TYPE_Q8_0) return 0;
+    for (int l = 0; l < n_layers; l++) {
+        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+        for (int i = 0; i < 7; i++)
+            if (t[i] != WEIGHT_TYPE_Q8_0 && dv_q8_0_source_type(t[i]) < 0) return 0;
+    }
+    return 1;
+}
+
 /* Part 9: 16 slots, each P tokens of its own, in 16-row steps, then each
  * slot alone in 1-row steps: the same bits. */
 static void batch_invariance(CuDev *d, const LoadedModel *M) {
@@ -472,12 +498,16 @@ int main(void) {
     if (greedy(gm, &M, tp, toks, seq, gl)) {
         long_steps(gm, &M, tp, seq, gl);
         two_parts(d, &M, gm, seq);
-        if (M.weights.wq_type[0] == WEIGHT_TYPE_Q8_0) {
+        if (M.weights.wq_type[0] == WEIGHT_TYPE_Q8_0 || dv_q8_0_source_type(M.weights.wq_type[0]) >= 0)
             q8_activations(d, &M, tp, seq);
+        else
+            printf("  (projections not Q8_0) 8-bit activations skipped\n");
+        /* Only the Q8_0 path is batch invariant: other weights take
+         * cuBLAS from 8 rows on. */
+        if (all_q8(&M.weights, M.config.n_layers))
             batch_invariance(d, &M);
-        } else {
-            printf("  (projections not Q8_0) 8-bit activation parts skipped\n");
-        }
+        else
+            printf("  (projections or head not all on the Q8_0 path) batch invariance skipped\n");
     }
     free(gl);
     cu_model_free(gm);

@@ -4,6 +4,7 @@
 #include "cuda/cu_model.h"
 
 #include "backend/q4k_x8.h"
+#include "backend/to_q8_0.h"
 #include "core/gguf_reader.h"
 #include "cuda/cu_kernels.h"
 
@@ -333,6 +334,7 @@ static const float *qk_norm_w(const TransformerWeights *w, const MoEConfig *mc, 
 }
 
 static int map_type(int t) {
+    if (dv_q8_0_source_type(t) >= 0) return CU_WT_Q8_0;   /* converted at upload (dv_to_q8_0) */
     switch (t) {
     case WEIGHT_TYPE_F16: return CU_WT_F16;
     case WEIGHT_TYPE_Q8_0: return CU_WT_Q8_0;
@@ -343,13 +345,11 @@ static int map_type(int t) {
 }
 
 /* Why a model's layer l cannot run here, or NULL. */
-static const char *layer_unsupported(const Config *cfg, const TransformerWeights *w, int l) {
+static const char *layer_unsupported(const TransformerWeights *w, int l) {
     const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                        w->w1_type[l], w->w2_type[l], w->w3_type[l] };
     for (int i = 0; i < 7; i++)
-        if (map_type(t[i]) < 0) return "only F16, Q8_0, Q4_K and Q6_K projection weights run on CUDA so far";
-    if ((map_type(t[5]) >= CU_WT_Q4K && cfg->hidden_dim % 256) || (map_type(t[0]) >= CU_WT_Q4K && cfg->dim % 256))
-        return "K-quant weights need widths that are multiples of 256";
+        if (map_type(t[i]) < 0) return "only F16, Q8_0, Q4_0/1, Q5_0/1 and Q2_K-Q6_K projection weights run on CUDA so far";
     if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
         return "sub-norms are not on the CUDA path yet";
     if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) || (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))
@@ -361,7 +361,7 @@ static const char *layer_unsupported(const Config *cfg, const TransformerWeights
 
 const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
     if (!cfg || !w) return "no model";
-    if (!g_host) return "the CUDA module was not given the host's helpers";
+    if (!g_host || !g_host->dequant) return "the CUDA module was not given the host's helpers";
     if (w->q35_is_q2_0_model || (mc && (moe_is_recurrent(mc) || mc->has_mla || mc->has_linear_attn || mc->is_ssm)))
         return "only dense attention models run on CUDA so far";
     if (mc && mc->is_moe) return "routed-expert (MoE) models are not on the CUDA path yet";
@@ -381,33 +381,11 @@ const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, c
         return "CUDA attention takes head widths 64, 128 and 256 with at most 8 query heads per KV head";
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
     for (int l = 0; l < cfg->n_layers; l++) {
-        const char *why = layer_unsupported(cfg, w, l);
+        const char *why = layer_unsupported(w, l);
         if (why) return why;
     }
     if (!w->embd_f32 && !w->token_embedding_table) return "no embedding table";
     return NULL;
-}
-
-/* An f16 from a float, round to nearest even (the module links nothing of davros). */
-static uint16_t float_to_half(float f) {
-    uint32_t u;
-    memcpy(&u, &f, 4);
-    uint32_t sign = (u >> 16) & 0x8000u, ex = (u >> 23) & 0xff, mant = u & 0x7fffffu;
-    if (ex == 0xff) return (uint16_t)(sign | 0x7c00u | (mant ? 0x200u : 0));
-    int e = (int)ex - 127 + 15;
-    if (e >= 31) return (uint16_t)(sign | 0x7c00u);
-    if (e <= 0) {
-        if (e < -10) return (uint16_t)sign;
-        mant |= 0x800000u;
-        uint32_t shift = (uint32_t)(14 - e);
-        uint32_t hm = mant >> shift, rem = mant & ((1u << shift) - 1), halfway = 1u << (shift - 1);
-        if (rem > halfway || (rem == halfway && (hm & 1))) hm++;
-        return (uint16_t)(sign | hm);
-    }
-    uint32_t hm = mant >> 13, rem = mant & 0x1fffu;
-    uint16_t v = (uint16_t)(sign | ((uint32_t)e << 10) | hm);
-    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) v++;
-    return v;
 }
 
 static float half_to_float(uint16_t h) {
@@ -459,15 +437,22 @@ static int upload_weight(CuModel *m, CuW *o, const void *src, int t, int n, int 
     } else if (o->wt == CU_WT_Q8_0) {
         size_t nb = (size_t)n / 32;
         bytes = e + (size_t)d * nb * 2;
+        unsigned char *conv = NULL;
+        const int st = dv_q8_0_source_type(t);
+        if (st >= 0) {   /* another 32-element or K-quant type: Q8_0 blocks first */
+            conv = (unsigned char *)malloc((size_t)d * nb * 34);
+            if (!conv || dv_to_q8_0(conv, src, st, n, d, g_host->dequant) != 0) { free(conv); return -1; }
+        }
         h = (unsigned char *)malloc(bytes);
-        if (!h) return -1;
-        const unsigned char *s = (const unsigned char *)src;
+        if (!h) { free(conv); return -1; }
+        const unsigned char *s = conv ? conv : (const unsigned char *)src;
         for (size_t j = 0; j < (size_t)d; j++)
             for (size_t b = 0; b < nb; b++) {
                 const unsigned char *blk = s + (j * nb + b) * 34;
                 memcpy(h + e + (j * nb + b) * 2, blk, 2);
                 memcpy(h + j * (size_t)n + b * 32, blk + 2, 32);
             }
+        free(conv);
     } else if (o->wt == CU_WT_Q4K) {
         bytes = e / 256 * 144;
         if (t == WEIGHT_TYPE_Q4K_X8) {
@@ -520,7 +505,7 @@ static int upload_cls(CuModel *m) {
         } else {
             f = w->embd_f32[i];
         }
-        h[i] = float_to_half(f);
+        h[i] = dv_float_to_half(f);
     }
     int rc = upload_weight(m, &m->cls, h, WEIGHT_TYPE_F16, m->dim, m->vocab);
     free(h);
