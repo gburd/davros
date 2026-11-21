@@ -47,12 +47,6 @@ static const char OPENAPI_JSON_2[] =
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Missing text\"}}}},"
     "\"/v1/prompt_cache\":{\"get\":{\"summary\":\"Prompt-cache snapshot stats (entries, bytes, hits, misses, evictions)\","
       "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
-    "\"/v1/lora\":{\"get\":{\"summary\":\"Loaded LoRA adapters: {object: list, data: [{id, default}]}; a request picks one by model <model>:<id>, <id>, or field lora\","
-      "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
-    "\"/v1/lora/load\":{\"post\":{\"summary\":\"Load a .lora.bin adapter: {name, path}, path a file name in --lora-dir\","
-      "\"responses\":{\"200\":{\"description\":\"Loaded\"},\"400\":{\"description\":\"Bad name or path, or the file does not fit the model\"},\"403\":{\"description\":\"No --lora-dir\"},\"409\":{\"description\":\"Name taken\"}}}},"
-    "\"/v1/lora/unload\":{\"post\":{\"summary\":\"Remove an adapter: {name}; requests running it finish with it\","
-      "\"responses\":{\"200\":{\"description\":\"Removed\"},\"404\":{\"description\":\"No such adapter\"}}}},"
     "\"/v1/prompt_cache/clear\":{\"post\":{\"summary\":\"Drop all cached prompt snapshots\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"429\":{\"description\":\"A generation is in flight\"}}}},"
     "\"/v1/config/defaults\":{\"post\":{\"summary\":\"Save one server default to the davros config file, applied at the next start. Body {key, value} or {key, unset:true}; key is a /v1/config defaults name (or ui_title). Needs Content-Type application/json; disabled by --no-config-write\","
@@ -108,6 +102,12 @@ static const char OPENAPI_DOCS_HTML[] =
 
 /* More paths, between parts 1 and 2 (each part stays under C99's limit). */
 static const char OPENAPI_JSON_3[] =
+    "\"/v1/lora\":{\"get\":{\"summary\":\"Loaded LoRA adapters: {object: list, data: [{id, default}]}; a request picks one by model <model>:<id>, <id>, or field lora\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
+    "\"/v1/lora/load\":{\"post\":{\"summary\":\"Load a .lora.bin adapter: {name, path}, path a file name in --lora-dir\","
+      "\"responses\":{\"200\":{\"description\":\"Loaded\"},\"400\":{\"description\":\"Bad name or path, or the file does not fit the model\"},\"403\":{\"description\":\"No --lora-dir\"},\"409\":{\"description\":\"Name taken\"}}}},"
+    "\"/v1/lora/unload\":{\"post\":{\"summary\":\"Remove an adapter: {name}; requests running it finish with it\","
+      "\"responses\":{\"200\":{\"description\":\"Removed\"},\"404\":{\"description\":\"No such adapter\"}}}},"
     "\"/v1/embeddings\":{\"post\":{\"summary\":\"Embeddings (OpenAI shape): {input: string, strings or token ids, encoding_format float|base64, dimensions} -> {object list, data [{index, embedding}], usage}\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Bad input, encoding_format or dimensions\"},\"501\":{\"description\":\"The model has no embedding output\"}}}},"
     "\"/v1/responses\":{\"post\":{\"summary\":\"OpenAI Responses: input (string or items), instructions, tools, tool_choice, "
