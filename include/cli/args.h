@@ -77,8 +77,10 @@ typedef struct {
     char *draft_model_path;   /* --draft-model <path>: GGUF draft model. NULL (default)
                                   = disabled -- the ONLY way to enable speculative
                                   decoding; never a default/embedded path.         */
-    int   spec_length;        /* --spec-length <N>: tokens drafted per round.
-                                  Default 5. Only used when draft_model_path is set. */
+    int   spec_length;        /* --spec-length / --spec-tokens <N>: tokens drafted per
+                                  round or step. Default 5. */
+    int   spec_ngram;         /* --spec ngram|off: the server's requests draft by
+                                  prompt lookup by default (0 = off) */
     /* Phase 19: LoRA adapters */
     char *lora_path;          /* --lora <path>: .lora.bin adapter. NULL (default) =
                                   disabled -- the ONLY way to enable a LoRA adapter;

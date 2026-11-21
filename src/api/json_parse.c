@@ -996,6 +996,10 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
         } else if (strcmp(key, "stop_token_ids") == 0) {
             TernaryError err = parse_stop_ids(&p, req);
             if (err != TN_OK) return err;
+        } else if (strcmp(key, "speculative") == 0) {
+            int b = parse_bool(&p);
+            if (b < 0) { invalid(req, "speculative", "speculative must be a boolean"); skip_value(&p); }
+            else { req->speculative = (b == 1); req->set_mask |= CHAT_SET_SPECULATIVE; }
         } else if (strcmp(key, "min_tokens") == 0) {
             req->min_tokens = parse_int(&p);
             req->set_mask |= CHAT_SET_MIN_TOKENS;

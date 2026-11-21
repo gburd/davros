@@ -4,8 +4,8 @@
 # byte-for-byte the text a sequential server gives, that a whole-engine
 # request (best_of) waits its turn among them, that the cancel endpoint
 # stops only the request it names, that /v1/config and /metrics publish the
-# slots, and that a model the batched forward cannot run falls back to
-# sequential with a reason.
+# slots, that --spec ngram gives the same text, and that a model the
+# batched forward cannot run falls back to sequential with a reason.
 #
 # Usage: tests/e2e_parallel.sh <dense-model.gguf> [recurrent-model.gguf]
 # Requires real downloaded models; not part of `make test`.
@@ -215,6 +215,30 @@ stop_server
 else
     echo "  (paged-pool checks skipped: this model's slots keep their own KV)"
 fi
+
+# --- Speculative decoding (ROADMAP 3.7): --spec ngram drafts tokens from
+# each request's own text; the text is the sequential server's (greedy),
+# /v1/config says so, /metrics counts the drafts, and a request's
+# "speculative": false opts out (no drafts).
+start_server "$MODEL" --parallel "$N" --queue-size 8 --spec ngram --spec-tokens 4 || exit 1
+cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["spec"], p["spec_tokens"])')
+res=$(run_all spec seq "$N")
+m=$(curl -s "http://127.0.0.1:$PORT/metrics")
+prop=$(echo "$m" | awk '/^davros_spec_proposed_total /{print $2}')
+acc=$(echo "$m" | awk '/^davros_spec_accepted_total /{print $2}')
+if [ "$cfg" = "ngram 4" ] && [ "$res" = "1 1" ] && [ "${prop:-0}" -gt 0 ] && [ "${acc:--1}" -ge 0 ]; then
+    pass "--spec ngram: $N requests, the sequential text ($prop drafts, $acc accepted)"
+else
+    fail "--spec ngram: /v1/config '$cfg' (want 'ngram 4'), all 200 and same text '$res', drafts '${prop:-}' accepted '${acc:-}'"
+fi
+res=$(run_all nospec seq "$N" ',"speculative":false')
+prop2=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_proposed_total /{print $2}')
+if [ "$res" = "1 1" ] && [ "${prop2:-x}" = "${prop:-y}" ]; then
+    pass "\"speculative\": false: no drafts, the sequential text"
+else
+    fail "\"speculative\": false: same text '$res', drafts before $prop after $prop2"
+fi
+stop_server
 
 # --- --kv-offload: the KV pool on disk (2026-11-17); the blocks and the
 # sequential text as without it.

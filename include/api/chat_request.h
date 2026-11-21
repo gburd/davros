@@ -43,7 +43,8 @@ enum {
     CHAT_SET_IGNORE_EOS    = 1u << 17,
     CHAT_SET_CHAT_TEMPLATE = 1u << 18,
     CHAT_SET_MCTS          = 1u << 19,
-    CHAT_SET_MIN_TOKENS    = 1u << 20
+    CHAT_SET_MIN_TOKENS    = 1u << 20,
+    CHAT_SET_SPECULATIVE   = 1u << 21
 };
 
 /* "tool_choice" / "function_call". */
@@ -148,6 +149,7 @@ typedef struct {
     float         steer_scale;     /* 1 when absent */
     int           steer_project;   /* "mode": "project" (ds4) instead of "add" */
     int           steer_l0, steer_l1;  /* -1 = the server's range */
+    bool          speculative;      /* "speculative" (CHAT_SET_SPECULATIVE): prompt-lookup drafts */
     /* "response_format": {"type": "json_schema", "json_schema": {"name",
      * "schema", "strict"}}: the schema as sent (heap JSON text), or NULL.
      * The server compiles it to a grammar before admission. */

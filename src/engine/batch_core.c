@@ -107,6 +107,7 @@ struct BatchCore {
      * CPU part runs beside it on another device thread): consume may use it. */
     int    pool_free;
     float *logits;
+    int    logits_rows;                    /* rows bc->logits holds */
 
     /* Added by the engine (LIFO, lock-free; batch_core_add), taken in FIFO
      * order into pend_* by the boundary. */
@@ -789,7 +790,7 @@ static int plan_blocks(BatchCore *bc, int gi, int pick, int first, int n, int *c
 static int spec_room(const BatchCore *bc, const Slot *sl, int pos, int room) {
     const GenSession *g = &sl->job->g;
     int k = bc->spec_ok ? g->gp->spec_tokens : 0;
-    if (k > bc->opt.spec_tokens) k = bc->opt.spec_tokens;   /* bc->logits holds no more */
+    if (k > bc->opt.spec_tokens) k = bc->opt.spec_tokens;
     int left = g->total_steps - g->step - 1, kv = sl->s->max_seq_len - pos - 1;
     if (k > left) k = left;
     if (k > kv) k = kv;
@@ -922,10 +923,18 @@ static void step_cpu(BatchCore *bc) {
     double t0 = now_s();
     TernaryError err = TN_OK;
     float *single = NULL;
-    if (gr->rows == 1)
+    /* Draft rows want logits too: room for every wanted row. */
+    int want = 0;
+    for (int r = 0; r < gr->rows; r++) want += gr->row_want[r];
+    if (want > bc->logits_rows) {
+        float *nl = (float *)realloc(bc->logits, (size_t)want * (size_t)bc->cfg->vocab_size * sizeof(float));
+        if (nl) { bc->logits = nl; bc->logits_rows = want; }
+        else err = TN_ERR_OOM;
+    }
+    if (err == TN_OK && gr->rows == 1)
         single = transformer_forward(gr->row_tok[0], gr->row_pos[0], bc->cfg, bc->w,
                                      gr->row_state[0], bc->mc, bc->tp);
-    else
+    else if (err == TN_OK)
         err = transformer_forward_multi_ex(gr->row_tok, gr->row_pos, gr->row_state, gr->rows,
                                            gr->row_want, bc->cfg, bc->w, &bc->sb, bc->mc,
                                            bc->tp, bc->logits);
@@ -1470,11 +1479,9 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         }
     }
     bc->slots = (Slot *)calloc((size_t)n, sizeof(Slot));
-    /* Logits rows: one per slot, and its draft rows (spec_tokens). */
     if (bc->opt.spec_tokens < 0) bc->opt.spec_tokens = 0;
-    size_t lrows = (size_t)n * (size_t)(1 + bc->opt.spec_tokens);
-    if (lrows > (size_t)(rows > n ? rows : n)) lrows = (size_t)(rows > n ? rows : n);
-    bc->logits = (float *)malloc(lrows * (size_t)cfg->vocab_size * sizeof(float));
+    bc->logits_rows = n;   /* one per slot; draft rows grow it (step_cpu) */
+    bc->logits = (float *)malloc((size_t)n * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
     bc->spec_ok = !(mc && mc->is_ssm);   /* a rejected row would advance Mamba's state */
     bc->paged = opt->kv_block_size >= 0 && !opt->n_parts && !(mc && (mc->has_mla || mc->is_ssm));

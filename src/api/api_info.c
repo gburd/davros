@@ -276,6 +276,10 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "batch_tokens");
     jb_int(&jb, ctx ? ctx->server_config.parallel_batch : DAVROS_PARALLEL_BATCH_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "max_seqs"); jb_int(&jb, ctx ? ctx->server_config.max_seqs : 0);
+    /* ROADMAP 3.7: prompt-lookup drafts, the default for requests (--spec)
+     * and the tokens per step (--spec-tokens). */
+    jb_raw(&jb, ","); jb_key(&jb, "spec"); jb_str(&jb, ctx && ctx->server_config.spec_ngram ? "ngram" : "off");
+    jb_raw(&jb, ","); jb_key(&jb, "spec_tokens"); jb_int(&jb, ctx ? ctx->server_config.spec_tokens : 0);
     jb_raw(&jb, ","); jb_key(&jb, "kv_budget_tokens"); jb_int(&jb, ctx ? ctx->parallel_kv_budget : 0);
     jb_raw(&jb, ","); jb_key(&jb, "kv_block_tokens"); jb_int(&jb, ctx ? ctx->parallel_kv_block : 0);
     jb_raw(&jb, ","); jb_key(&jb, "max"); jb_int(&jb, DAVROS_PARALLEL_MAX);

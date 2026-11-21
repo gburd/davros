@@ -1279,6 +1279,8 @@ int main(int argc, char **argv) {
         args.parallel_batch = args_batch_tokens(&args);
         api_ctx.server_config.parallel_batch = args.parallel_batch;
         api_ctx.server_config.max_seqs = args.max_seqs;
+        api_ctx.server_config.spec_ngram = args.spec_ngram;
+        api_ctx.server_config.spec_tokens = args.spec_length;
         api_ctx.server_config.client_timeout_s = args.client_timeout_s;
         api_ctx.server_config.max_connections = args.max_connections;
         api_ctx.server_config.step_timeout_s = args.step_timeout_s;

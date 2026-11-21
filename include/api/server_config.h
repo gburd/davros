@@ -25,6 +25,8 @@
  * (owner decision 2026-11-19). */
 #define DAVROS_PARALLEL_BATCH_GPU_DEFAULT 256
 #define DAVROS_PARALLEL_BATCH_MAX      4096
+/* --spec-tokens bound (ROADMAP 3.7): draft tokens per step or round. */
+#define SPEC_TOKENS_MAX                64
 /* 2026-11-09 (libxtc P1): --client-timeout and --max-connections. */
 #define DAVROS_CLIENT_TIMEOUT_DEFAULT  30
 #define DAVROS_CLIENT_TIMEOUT_MAX      86400
@@ -97,6 +99,8 @@ typedef struct {
     int              parallel;        /* --parallel: chat requests served at once (1 = sequential) */
     int              parallel_batch;  /* --max-batched-tokens (--parallel-batch): rows per batched pass */
     int              max_seqs;        /* --max-seqs: sequences per batched pass (0 = every running one) */
+    int              spec_ngram;      /* --spec ngram: requests draft by prompt lookup unless they say not to */
+    int              spec_tokens;     /* --spec-tokens: draft tokens per step, for any request that drafts */
     int              best_of;     /* --best-of: default candidates per request (1 = off) */
     int              best_of_max; /* --best-of-max: per-request cap */
     int              max_n;       /* --max-n: most choices ("n") per request */

@@ -84,6 +84,18 @@ static void test_spec_length_flag_sets_value(void) {
     TEST_ASSERT_EQ(args.spec_length, 8, "spec_length value matches");
 }
 
+/* ROADMAP 3.7: --spec-tokens is --spec-length; --spec ngram|off. */
+static void test_spec_ngram_flags(void) {
+    char *a1[] = {"prog", "--model", "m.gguf", "--spec", "ngram", "--spec-tokens", "3"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--spec", "lookup"};
+    char *a3[] = {"prog", "--model", "m.gguf", "--spec-tokens", "65"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 7, a1) == TN_OK && args.spec_ngram == 1 && args.spec_length == 3,
+                "--spec ngram --spec-tokens 3");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--spec lookup is rejected");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a3), TN_ERR_INVALID_CONFIG, "--spec-tokens 65 is rejected");
+}
+
 static void test_spec_length_defaults_to_five(void) {
     char *argv[] = {"prog", "--model", "m.gguf"};
     CliArgs args;
@@ -155,6 +167,7 @@ int main(void) {
     RUN_TEST(test_draft_model_defaults_to_null);
     RUN_TEST(test_spec_length_flag_sets_value);
     RUN_TEST(test_spec_length_defaults_to_five);
+    RUN_TEST(test_spec_ngram_flags);
     RUN_TEST(test_spec_length_zero_rejected);
     RUN_TEST(test_spec_length_negative_rejected);
     RUN_TEST(test_spec_length_missing_value_rejected);

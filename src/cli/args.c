@@ -235,8 +235,12 @@ void print_usage(const char *prog_name) {
     printf("                      vocab_size) and be GGUF (native .bin models cannot be\n");
     printf("                      used as a draft). Not supported for linear-attention\n");
     printf("                      models (Qwen3.5/3.6 hybrid) -- refused at startup.\n");
-    printf("  --spec-length <int> Tokens drafted per round when --draft-model is set\n");
-    printf("                      (default: 5). Ignored otherwise.\n");
+    printf("  --spec-length <int> Tokens drafted per round (--draft-model) or per step\n");
+    printf("                      (--spec ngram); --spec-tokens is the same (default: 5)\n");
+    printf("  --spec <m>          ngram | off (default): with --server --parallel, every\n");
+    printf("                      request drafts tokens from its own text (prompt lookup)\n");
+    printf("                      and keeps those the model would have chosen; a request\n");
+    printf("                      sets \"speculative\": true or false itself\n");
 
     printf("\nLoRA adapters:\n");
     printf("  --lora <path>       Path to a .lora.bin adapter. Disabled by default --\n");
@@ -379,6 +383,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->draft_model_path = NULL; /* disabled by default -- the ONLY way to enable
                                        speculative decoding is --draft-model */
     args->spec_length = 5;
+    args->spec_ngram = 0;
     args->lora_path = NULL; /* disabled by default -- the ONLY way to enable a
                                 LoRA adapter is --lora */
     {
@@ -887,10 +892,20 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--draft-model") == 0 && i + 1 < argc) {
             args->draft_model_path = argv[++i];
-        } else if (strcmp(argv[i], "--spec-length") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "--spec-length") == 0 ||
+                    strcmp(argv[i], "--spec-tokens") == 0) && i + 1 < argc) {
+            const char *flag = argv[i];
             args->spec_length = atoi(argv[++i]);
-            if (args->spec_length <= 0) {
-                fprintf(stderr, "Error: --spec-length must be a positive integer\n");
+            if (args->spec_length <= 0 || args->spec_length > SPEC_TOKENS_MAX) {
+                fprintf(stderr, "Error: %s must be 1..%d\n", flag, SPEC_TOKENS_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--spec") == 0 && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (strcmp(mode, "ngram") == 0) args->spec_ngram = 1;
+            else if (strcmp(mode, "off") == 0) args->spec_ngram = 0;
+            else {
+                fprintf(stderr, "Error: --spec must be one of: ngram, off\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--control-vector") == 0 && i + 1 < argc) {

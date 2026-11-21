@@ -613,6 +613,12 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_preemptions_total Running requests whose KV blocks were taken back for another request's next token and recomputed later.\n"
             "# TYPE davros_preemptions_total counter\n"
             "davros_preemptions_total %lld\n"
+            "# HELP davros_spec_proposed_total Draft tokens speculative decoding added to batched steps (--spec ngram, \"speculative\": true).\n"
+            "# TYPE davros_spec_proposed_total counter\n"
+            "davros_spec_proposed_total %lld\n"
+            "# HELP davros_spec_accepted_total Draft tokens that were the token the model chose, each a step saved.\n"
+            "# TYPE davros_spec_accepted_total counter\n"
+            "davros_spec_accepted_total %lld\n"
             "# HELP davros_connections Client connections open (--max-connections caps it).\n"
             "# TYPE davros_connections gauge\n"
             "davros_connections %d\n"
@@ -644,6 +650,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             atomic_load(&ctx->engine.in_use), atomic_load(&ctx->engine.waiting),
             (long long)atomic_load(&ctx->engine.kv_committed),
             batch_core_preemptions(ctx->engine.core),
+            batch_core_spec_proposed(ctx->engine.core), batch_core_spec_accepted(ctx->engine.core),
             (int)(xtc_res_used(&ctx->net_res, XTC_RES_FDS) > 0 ? xtc_res_used(&ctx->net_res, XTC_RES_FDS) - 1 : 0),
             atomic_load(&ctx->engine.pressure_drops),
             ctx->pressure != NULL,
@@ -1371,6 +1378,11 @@ static int chat_job_build(ChatJob *cj, const char **why) {
         cj->free_prompt = 1;
         job->prompt = compiled;
     }
+
+    /* ROADMAP 3.7: prompt-lookup drafts (batched jobs only), as --spec
+     * says unless the request's "speculative" does. */
+    int spec = (req->set_mask & CHAT_SET_SPECULATIVE) ? req->speculative : ctx->server_config.spec_ngram;
+    job->gp.spec_tokens = spec && job->kind == ENGINE_JOB_BATCHED ? ctx->server_config.spec_tokens : 0;
 
     /* Phase 21.5: reuse the KV prefix unless disabled server-wide
      * (--prompt-cache off) or for this request. */
@@ -3844,6 +3856,7 @@ static void start_parallel(ApiContext *ctx) {
         memset(&o, 0, sizeof(o));
         o.n_slots = want; o.max_batch_rows = rows; o.kv_budget_tokens = budget; o.groups = 1;
         o.max_seqs = ctx->server_config.max_seqs;
+        o.spec_tokens = ctx->server_config.spec_tokens;
         static int route_part[3], route_slot[3];
         if (ctx->n_parts) {
             o.ops = ctx->part_ops;
