@@ -19,6 +19,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 #include "backend/backend.h"
+#include "core/gguf_quant.h"
 
 #include "math/rope.h"
 #include "runtime/rt_stats.h"
@@ -80,6 +81,7 @@ static void step_gap(double seconds) { xtc_hist_record_value(davros_stats.gpu_ga
 
 static const DvHost g_host = {
     sizeof(DvHost), DV_BACKEND_ABI, DV_BUILD_THIS, embed_token, rope_precompute_freqs_ff, step_gap,
+    gguf_dequant,
 };
 
 const DvHost *dv_backend_host(void) { return &g_host; }

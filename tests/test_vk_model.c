@@ -115,7 +115,8 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     for (int l = 0; l < L; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < (moe ? 4 : 7); i++)
-            kq |= t[i] == WEIGHT_TYPE_Q4K || t[i] == WEIGHT_TYPE_Q4K_X8 || t[i] == WEIGHT_TYPE_Q6K;
+            kq |= t[i] == WEIGHT_TYPE_Q4K || t[i] == WEIGHT_TYPE_Q4K_X8 || t[i] == WEIGHT_TYPE_Q6K ||
+                  vk_q8_0_source_type(t[i]) >= 0;
     }
     if (!kq) return w;
     R = *w;
@@ -157,6 +158,16 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
             size_t e = (size_t)ns[i] * ds[i];
             (*fs[i])[l] = src[l];
             (*ts[i])[l] = st[l];
+            const int conv = vk_q8_0_source_type(st[l]);
+            if (conv >= 0) {
+                /* The Q8_0 the GPU gets (vk_to_q8_0), on the CPU's
+                 * F32-activation Q8_0 kernel: the same weights both sides. */
+                unsigned char *q = (unsigned char *)malloc(e / 32 * 34);
+                TEST_ASSERT(q && vk_to_q8_0(q, src[l], conv, ns[i], ds[i]) == 0, "convert to Q8_0");
+                (*fs[i])[l] = (tn_i8 *)q;
+                (*ts[i])[l] = WEIGHT_TYPE_Q8_0;
+                continue;
+            }
             if (st[l] != WEIGHT_TYPE_Q4K && st[l] != WEIGHT_TYPE_Q4K_X8 && st[l] != WEIGHT_TYPE_Q6K) continue;
             float *f = (float *)malloc(e * sizeof(float));
             if (st[l] == WEIGHT_TYPE_Q6K) gguf_dequant_q6_k(f, src[l], e);
@@ -190,7 +201,8 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
         R.wcls = bf;
     }
     built = 1;
-    printf("  (K-quant projections: the CPU reference runs them dequantized to F32)\n");
+    printf("  (K-quant projections: the CPU reference runs them dequantized to F32, and the\n"
+           "   types the upload converts to Q8_0 as that Q8_0)\n");
     return &R;
 }
 
@@ -455,6 +467,62 @@ static void q4k_unpack_roundtrip(void) {
     free(raw); free(back); free(x8);
 }
 
+/* vk_to_q8_0 on random blocks of every type it takes, against the host's
+ * dequantizer: Q4_0 and Q5_0 give exactly the source values, the others
+ * each value within half a Q8_0 step of its block (amax / 254) plus the
+ * f16 rounding of the scale. No device needed (the host's dequantizer only). */
+static void q8_0_conversion(void) {
+    static const struct { int type; size_t bytes, per; } T[] = {
+        { GGUF_TYPE_Q4_0, 18, 32 }, { GGUF_TYPE_Q5_0, 22, 32 }, { GGUF_TYPE_Q4_1, 20, 32 },
+        { GGUF_TYPE_Q5_1, 24, 32 }, { GGUF_TYPE_Q5_K, 176, 256 }, { GGUF_TYPE_Q3_K, 110, 256 },
+        { GGUF_TYPE_Q2_K, 84, 256 },
+    };
+    enum { N = 512, D = 6 };
+    unsigned v = 777;
+    for (size_t ti = 0; ti < sizeof T / sizeof *T; ti++) {
+        size_t nblk = (size_t)D * N / T[ti].per, sb = nblk * T[ti].bytes;
+        unsigned char *src = (unsigned char *)malloc(sb), *q = (unsigned char *)malloc((size_t)D * N / 32 * 34);
+        float *want = (float *)malloc(sizeof(float) * D * N), *got = (float *)malloc(sizeof(float) * D * N);
+        for (size_t i = 0; i < sb; i++) { v = v * 1103515245u + 12345u; src[i] = (unsigned char)(v >> 16); }
+        for (size_t b = 0; b < nblk; b++) {
+            /* Finite scales of either sign, subnormals among them: the
+             * f16 fields at the type's offsets. */
+            unsigned char *blk = src + b * T[ti].bytes;
+            size_t at[2] = { 0, 2 };
+            int nf = T[ti].type == GGUF_TYPE_Q4_1 || T[ti].type == GGUF_TYPE_Q5_1 ||
+                     T[ti].type == GGUF_TYPE_Q5_K ? 2 : 1;
+            if (T[ti].type == GGUF_TYPE_Q3_K) at[0] = 108;
+            if (T[ti].type == GGUF_TYPE_Q2_K) { at[0] = 80; at[1] = 82; nf = 2; }
+            for (int k = 0; k < nf; k++) {
+                v = v * 1103515245u + 12345u;
+                uint16_t h = (uint16_t)((v >> 16) % 0x2c00u);   /* |x| < 2^-4, subnormals included */
+                if (v & 0x80000000u) h |= 0x8000u;
+                memcpy(blk + at[k], &h, 2);
+            }
+        }
+        TEST_ASSERT(src && q && want && got && vk_to_q8_0(q, src, T[ti].type, N, D) == 0, "vk_to_q8_0");
+        gguf_dequant(want, src, T[ti].type, (size_t)D * N);
+        gguf_dequant_q8_0(got, q, (size_t)D * N);
+        int exact = T[ti].type == GGUF_TYPE_Q4_0 || T[ti].type == GGUF_TYPE_Q5_0, ok = 1;
+        for (size_t b = 0; b < (size_t)D * N / 32 && ok; b++) {
+            float amax = 0.0f;
+            for (int k = 0; k < 32; k++) amax = fmaxf(amax, fabsf(want[b * 32 + k]));
+            /* half a step, plus 127 codes times the scale's f16 rounding
+             * (relative 2^-11, or 2^-25 absolute once it is subnormal) */
+            float tol = exact ? 0.0f : amax / 254.0f * 1.01f + amax * 1e-3f + 127.0f * 0x1p-25f;
+            for (int k = 0; k < 32; k++)
+                if (fabsf(got[b * 32 + k] - want[b * 32 + k]) > tol) {
+                    printf("    type %d block %zu elem %d: %.9g vs %.9g (tol %.3g)\n", T[ti].type, b, k,
+                           got[b * 32 + k], want[b * 32 + k], tol);
+                    ok = 0;
+                    break;
+                }
+        }
+        TEST_ASSERT(ok, exact ? "Q4_0/Q5_0 -> Q8_0 keeps every value" : "requantized to Q8_0 within half a step");
+        free(src); free(q); free(want); free(got);
+    }
+}
+
 #endif
 
 int main(void) {
@@ -468,6 +536,8 @@ int main(void) {
     TEST_SUMMARY();
 #else
     q4k_unpack_roundtrip();
+    vk_model_set_host(dv_backend_host());
+    q8_0_conversion();
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";
     FILE *f = fopen(path, "rb");
@@ -485,7 +555,9 @@ int main(void) {
     ThreadPool *tp = threadpool_create(4);
     static LoadedModel M;
     memset(&M, 0, sizeof(M));
-    TEST_ASSERT(load_gguf_model(&M, path, true, 0, tp, false) == TN_OK, "load model");
+    int loaded = load_gguf_model(&M, path, true, 0, tp, false) == TN_OK;
+    TEST_ASSERT(loaded, "load model");
+    if (!loaded) { threadpool_destroy(tp); vk_close(vk); TEST_SUMMARY(); }
     const char *why = vk_model_supported(&M.config, &M.weights, &M.moe_config);
     if (!why) (void)cpu_weights(&M);   /* before any upload: it changes a K-quant head */
     if (why) {

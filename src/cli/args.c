@@ -84,8 +84,9 @@ void print_usage(const char *prog_name) {
     printf("  --kv-ram-fraction <f> Share of free RAM the KV cache may use (default 0.60)\n");
     printf("  --device <d>        Where the model runs: cpu (default), vulkan (the first\n");
     printf("                      discrete GPU, else integrated), vulkan:N (device N; see\n");
-    printf("                      --list-devices). With --server; dense models with\n");
-    printf("                      F32/F16/Q8_0 weights. Needs a build with VULKAN=1 and\n");
+    printf("                      --list-devices). With --server; dense and routed-MoE\n");
+    printf("                      models of F32, F16, legacy (Q4_0..Q8_0) and K-quant\n");
+    printf("                      (Q2_K..Q6_K) weights. Needs a build with VULKAN=1 and\n");
     printf("                      davros-vulkan.so next to the binary.\n");
     printf("  --gpu-layers <n>    With --device vulkan: put the last n layers (and the output\n");
     printf("                      layer) on the GPU and the rest on the CPU; all puts the\n");

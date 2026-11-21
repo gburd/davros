@@ -17,6 +17,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- `--device vulkan` runs models with Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q3_K and Q2_K projection weights on the GPU: the upload converts them to Q8_0 (Q4_0 and Q5_0 exactly, the others requantized from their values). Qwen2.5-0.5B Q4_0 on an RTX 3070 Ti: the whole model on the GPU, 1.28 GB, "Paris.". `DV_BACKEND_ABI` is 6 (`DvHost.dequant`): a `davros-vulkan.so` from an earlier build is refused.
 - The released (`make dist`) x86-64 binary runs the Q8_0, Q5_0 and Q5_1 integer kernels with VNNI (AVX-VNNI or AVX-512 VNNI) when the CPU has it, as a `-march=native` build does; before, only native builds had those forms. A 501-token SmolLM2-1.7B Q8_0 prompt on 6 P-cores of an i7-12800H: 3.8-4.9 s instead of 4.3-7.3 s.
 - Q2_K, Q3_K and Q5_K projection weights stay in the file's format and run integer kernels instead of being expanded to F32 at load: SmolLM2-1.7B Q2_K takes 1.1 GB of RAM instead of 7.4 GB and decodes at 46.7 tok/s instead of 8.8 on floki (Q3_K_M: 1.6 GB instead of 5.6, 41.1 tok/s instead of 13.3).
 - Q4_0 and Q4_1 projection weights stay in the file's format and run integer kernels instead of being expanded to F32 at load: Qwen2.5-0.5B Q4_0 takes 1.2 GB of RAM instead of 2.6 GB and decodes about 3x faster (floki 33.5 to 100 tok/s, Cortex-X1C 19.3 to 62.5).

@@ -44,6 +44,17 @@ void vk_model_set_host(const DvHost *host);
  * the tests too. */
 void vk_q4k_unpack_x8(unsigned char *dst, const unsigned char *src, int n, int d);
 
+/* The GGUF type of a projection the upload converts to Q8_0 (WEIGHT_TYPE_Q4_0,
+ * Q4_1, Q5_0, Q5_1, Q5K, Q3K, Q2K: the shaders read none of them), else -1. */
+int vk_q8_0_source_type(int weight_type);
+
+/* d rows of n elements of GGUF type gguf_type (vk_q8_0_source_type's
+ * value) as GGUF Q8_0 blocks into dst (d * n / 32 * 34 bytes). Q4_0 and
+ * Q5_0 convert exactly; the others are requantized from the host's
+ * dequantizer (vk_model_set_host first). Returns 0, or -1 for another type
+ * or out of memory. The upload uses it; the tests too. */
+int vk_to_q8_0(unsigned char *dst, const void *src, int gguf_type, int n, int d);
+
 /* NULL when the model can be run on the device, else the reason. */
 const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc);
 

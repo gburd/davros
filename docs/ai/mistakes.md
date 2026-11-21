@@ -5,6 +5,20 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-21.
 
+### 2026-11-21 — Keeping a type native on the CPU took it off the GPU
+
+- wip/w1-cpu kept Q4_0, Q4_1, Q5_K, Q3_K and Q2_K projections in their file format instead of
+  an F32 copy. On master those reached the Vulkan upload as F32; with the change
+  `vk_model_supported` refused them, so `--device vulkan` on a Qwen2.5-0.5B Q4_0 file, which
+  ran whole on the GPU at 160 tok/s, exited with "only F32, F16 and Q8_0 projection weights".
+  The commit said "as before". Found in review (R4).
+- Fix: the upload converts every type the shaders do not read to Q8_0 (`vk_to_q8_0`; Q4_0 and
+  Q5_0 exactly, the others from `DvHost.dequant`), and test_vk_model checks each type on the
+  RTX and llvmpipe.
+- Prevention: a new `WEIGHT_TYPE_*` is a change to every backend's supported list; grep the
+  GPU's `vk_model_supported` and run `--device vulkan` on a file of that type before calling
+  a load-time change CPU-only.
+
 ### 2026-11-20 — The thread pool slept between dispatches on ARM
 
 - `CPU_RELAX()` in thread_pool.c was `_mm_pause()` on x86 and an empty statement elsewhere, so

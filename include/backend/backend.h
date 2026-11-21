@@ -44,7 +44,7 @@
  * layout or meaning; a module built for another ABI is refused. The model
  * structs the ops read (Config, TransformerWeights, MoEConfig) change
  * far more often than anyone would bump this: DvBuild covers them. */
-#define DV_BACKEND_ABI 5
+#define DV_BACKEND_ABI 6
 #define DV_BACKEND_ENTRY_SYMBOL "davros_backend_entry"
 
 /* The build a binary or module comes from: the davros version string
@@ -94,6 +94,10 @@ typedef struct {
      * the previous step's end to this one's start, on the device's clock
      * (/metrics davros_gpu_step_gap_seconds). Device thread. */
     void (*step_gap)(double seconds);
+    /* n_elems values of a GGUF tensor of type gguf_type as F32, as
+     * core/gguf_quant.h gguf_dequant (0 on success, -1 for a type it does
+     * not know). For weights the device converts at upload. ABI 6. */
+    int (*dequant)(float *out, const void *data, int gguf_type, size_t n_elems);
 } DvHost;
 
 /* The layer range a DvPart holds and the batch shape it serves. */

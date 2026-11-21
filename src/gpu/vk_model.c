@@ -214,14 +214,30 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < (mc && mc->is_moe ? 4 : 7); i++)
             if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_Q8_0 &&
-                t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 && t[i] != WEIGHT_TYPE_Q6K)
-                return "only F32, F16, Q8_0, Q4_K and Q6_K projection weights run on the GPU so far";
+                t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 && t[i] != WEIGHT_TYPE_Q6K &&
+                vk_q8_0_source_type(t[i]) < 0)
+                return "only F32, F16, Q8_0, Q4_0/1, Q5_0/1 and Q2_K-Q6_K projection weights run "
+                       "on the GPU so far";
     }
     if (!w->embd_f32 && !w->token_embedding_table) return "no embedding table";
     return NULL;
 }
 
+int vk_q8_0_source_type(int weight_type) {
+    switch (weight_type) {
+    case WEIGHT_TYPE_Q4_0: return GGUF_TYPE_Q4_0;
+    case WEIGHT_TYPE_Q4_1: return GGUF_TYPE_Q4_1;
+    case WEIGHT_TYPE_Q5_0: return GGUF_TYPE_Q5_0;
+    case WEIGHT_TYPE_Q5_1: return GGUF_TYPE_Q5_1;
+    case WEIGHT_TYPE_Q5K:  return GGUF_TYPE_Q5_K;
+    case WEIGHT_TYPE_Q3K:  return GGUF_TYPE_Q3_K;
+    case WEIGHT_TYPE_Q2K:  return GGUF_TYPE_Q2_K;
+    default: return -1;
+    }
+}
+
 static int map_type(int t) {
+    if (vk_q8_0_source_type(t) >= 0) return WT_Q8_0;   /* converted at upload (vk_to_q8_0) */
     switch (t) {
     case WEIGHT_TYPE_F16: return WT_F16;
     case WEIGHT_TYPE_Q8_0: return WT_Q8_0;
@@ -284,6 +300,34 @@ static float half_to_float(uint16_t h) {
     return f;
 }
 
+/* float -> f16 bits, round to nearest even. */
+static uint16_t float_to_half(float f) {
+    uint32_t u; memcpy(&u, &f, 4);
+    uint32_t sign = (u >> 16) & 0x8000u, ex = (u >> 23) & 0xff, mant = u & 0x7fffffu;
+    uint16_t o;
+    if (ex == 0xff) o = (uint16_t)(sign | 0x7c00u | (mant ? 0x200u : 0));
+    else {
+        int e = (int)ex - 127 + 15;
+        if (e >= 31) o = (uint16_t)(sign | 0x7c00u);
+        else if (e <= 0) {
+            if (e < -10) o = (uint16_t)sign;
+            else {
+                mant |= 0x800000u;
+                uint32_t shift = (uint32_t)(14 - e);
+                uint32_t hm = mant >> shift, rem = mant & ((1u << shift) - 1), halfway = 1u << (shift - 1);
+                if (rem > halfway || (rem == halfway && (hm & 1))) hm++;
+                o = (uint16_t)(sign | hm);
+            }
+        } else {
+            uint32_t hm = mant >> 13, rem = mant & 0x1fffu;
+            uint16_t v = (uint16_t)(sign | ((uint32_t)e << 10) | hm);
+            if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) v++;
+            o = v;
+        }
+    }
+    return o;
+}
+
 /* Q6_K [d rows][n/256 blocks of (ql 128, qh 64, 16 int8 scales, f16 d)]
  * -> [d][n/256] x 192 bytes of quants, then [d][n/256] x (16 scales, f32
  * d): aligned 16-byte quant loads in the shaders (kquant.glsl). */
@@ -325,6 +369,60 @@ static VkBuf *upload_q8_0(VkModel *m, const void *src, int n, int d) {
     return buf;
 }
 
+int vk_to_q8_0(unsigned char *dst, const void *src, int gguf_type, int n, int d) {
+    const size_t nb = (size_t)n / 32;
+    const unsigned char *s = (const unsigned char *)src;
+    /* Q4_0 and Q5_0 are d * (q - 8) and d * (q - 16): the same scale and
+     * the shifted codes are a Q8_0 block of the same values. */
+    if (gguf_type == GGUF_TYPE_Q4_0 || gguf_type == GGUF_TYPE_Q5_0) {
+        const size_t bb = gguf_type == GGUF_TYPE_Q4_0 ? 18 : 22;
+        for (size_t i = 0; i < (size_t)d * nb; i++) {
+            const unsigned char *b = s + i * bb, *qs = b + bb - 16;
+            unsigned char *o = dst + i * 34;
+            uint32_t qh = 0;
+            if (gguf_type == GGUF_TYPE_Q5_0) memcpy(&qh, b + 2, 4);
+            const int off = gguf_type == GGUF_TYPE_Q4_0 ? 8 : 16;
+            memcpy(o, b, 2);
+            for (int j = 0; j < 16; j++) {
+                int lo = (qs[j] & 15) | (int)(((qh >> j) & 1u) << 4);
+                int hi = (qs[j] >> 4) | (int)(((qh >> (j + 16)) & 1u) << 4);
+                o[2 + j] = (unsigned char)(int8_t)(lo - off);
+                o[18 + j] = (unsigned char)(int8_t)(hi - off);
+            }
+        }
+        return 0;
+    }
+    /* The others: the host's dequantizer, then Q8_0 as llama.cpp's
+     * quantize_row_q8_0 makes it (scale amax / 127, codes rounded). The
+     * error is half an 8-bit step, well below the source's own. */
+    size_t row_src = 0;
+    switch (gguf_type) {
+    case GGUF_TYPE_Q4_1: row_src = nb * 20; break;
+    case GGUF_TYPE_Q5_1: row_src = nb * 24; break;
+    case GGUF_TYPE_Q5_K: row_src = (size_t)n / 256 * 176; break;
+    case GGUF_TYPE_Q3_K: row_src = (size_t)n / 256 * 110; break;
+    case GGUF_TYPE_Q2_K: row_src = (size_t)n / 256 * 84; break;
+    default: return -1;
+    }
+    float *row = (float *)malloc((size_t)n * sizeof(float));
+    if (!row) return -1;
+    for (size_t j = 0; j < (size_t)d; j++) {
+        if (g_host->dequant(row, s + j * row_src, gguf_type, (size_t)n) != 0) { free(row); return -1; }
+        for (size_t b = 0; b < nb; b++) {
+            const float *x = row + b * 32;
+            unsigned char *o = dst + (j * nb + b) * 34;
+            float amax = 0.0f;
+            for (int k = 0; k < 32; k++) amax = fmaxf(amax, fabsf(x[k]));
+            const float sc = amax / 127.0f, id = sc != 0.0f ? 1.0f / sc : 0.0f;
+            uint16_t h = float_to_half(sc);
+            memcpy(o, &h, 2);
+            for (int k = 0; k < 32; k++) o[2 + k] = (unsigned char)(int8_t)roundf(x[k] * id);
+        }
+    }
+    free(row);
+    return 0;
+}
+
 static VkBuf *upload(VkModel *m, const void *src, size_t bytes) {
     VkBuf *b = vk_buf_new(m->vk, bytes, 0);
     if (!b) return NULL;
@@ -335,6 +433,14 @@ static VkBuf *upload(VkModel *m, const void *src, size_t bytes) {
 
 /* One projection of the loader's type t as the shaders' type wt. */
 static VkBuf *upload_w(VkModel *m, const void *src, int t, int wt, int n, int d) {
+    const int conv = vk_q8_0_source_type(t);
+    if (conv >= 0) {
+        unsigned char *h = (unsigned char *)malloc((size_t)d * ((size_t)n / 32) * 34);
+        if (!h) return NULL;
+        VkBuf *b = vk_to_q8_0(h, src, conv, n, d) == 0 ? upload_q8_0(m, h, n, d) : NULL;
+        free(h);
+        return b;
+    }
     if (wt == WT_Q8_0) return upload_q8_0(m, src, n, d);
     if (t == WEIGHT_TYPE_Q4K) return upload(m, src, (size_t)d * (size_t)(n / 256) * 144);
     if (t == WEIGHT_TYPE_Q4K_X8) {
@@ -419,31 +525,7 @@ static VkBuf *upload_cls(VkModel *m) {
         float f;
         if (bf) { uint32_t u = (uint32_t)bf[i] << 16; memcpy(&f, &u, 4); }
         else f = w->embd_f32[i];
-        /* float -> f16, round to nearest even */
-        uint32_t u; memcpy(&u, &f, 4);
-        uint32_t sign = (u >> 16) & 0x8000u, ex = (u >> 23) & 0xff, mant = u & 0x7fffffu;
-        uint16_t o;
-        if (ex == 0xff) o = (uint16_t)(sign | 0x7c00u | (mant ? 0x200u : 0));
-        else {
-            int e = (int)ex - 127 + 15;
-            if (e >= 31) o = (uint16_t)(sign | 0x7c00u);
-            else if (e <= 0) {
-                if (e < -10) o = (uint16_t)sign;
-                else {
-                    mant |= 0x800000u;
-                    uint32_t shift = (uint32_t)(14 - e);
-                    uint32_t hm = mant >> shift, rem = mant & ((1u << shift) - 1), halfway = 1u << (shift - 1);
-                    if (rem > halfway || (rem == halfway && (hm & 1))) hm++;
-                    o = (uint16_t)(sign | hm);
-                }
-            } else {
-                uint32_t hm = mant >> 13, rem = mant & 0x1fffu;
-                uint16_t v = (uint16_t)(sign | ((uint32_t)e << 10) | hm);
-                if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) v++;
-                o = v;
-            }
-        }
-        h[i] = o;
+        h[i] = float_to_half(f);
     }
     VkBuf *b = upload(m, h, n * sizeof(uint16_t));
     free(h);
