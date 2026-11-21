@@ -22,8 +22,8 @@
 #define ATTN_MAX_SPLIT 32 /* split-K chunks per row (partials buffer size) */
 #define ROWS_QB 16        /* QB in attn_rows.comp: rows per block */
 /* Runs of at least this many rows (consecutive positions of one slot) take
- * attn_rows.comp; DAVROS_VK_ATTN_ROWS overrides (0: never). */
-static int ATTN_ROWS_MIN = 4;
+ * attn_rows.comp; DAVROS_VK_ATTN_ROWS overrides (0: never), per model. */
+#define ATTN_ROWS_MIN 4
 
 /* Push-constant blocks; layouts match the shaders (scalar layout). */
 typedef struct { uint64_t w, x, out; uint32_t n, d, rows, wtype, accumulate; uint32_t pad; } PMatmul;
@@ -119,6 +119,7 @@ struct VkModel {
     VkBuf *attn_part;                     /* split-K partials [max_rows][nq][ATTN_MAX_SPLIT][hd + 2] */
     int attn_split;                       /* chunks per row for the GQA kernel (0 = no split) */
     int attn_kind;                        /* VK_ATTN_HEAD or VK_ATTN_GQA */
+    int attn_rows_min;                    /* shortest run for attn_rows.comp (0: never) */
     int pending_nw;                       /* logits rows (last part) or hidden rows of the submitted step */
     int pending_fd;                       /* the step's completion went out as an fd */
     uint32_t cm_bm, cm_bn;                /* p_matmul_cm's tile: input rows x weight rows */
@@ -600,7 +601,8 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn), gqa_spec, 4);
     m->p_attn_reduce = vk_pipe_new(vk, VKS_ATTN_REDUCE, VKS_ATTN_REDUCE_LEN, (uint32_t)sizeof(PAttnReduce), local, 1);
     vk_pipe_set_name(m->p_attn_reduce, "attn_reduce");
-    if (getenv("DAVROS_VK_ATTN_ROWS")) ATTN_ROWS_MIN = atoi(getenv("DAVROS_VK_ATTN_ROWS"));
+    const char *arows = getenv("DAVROS_VK_ATTN_ROWS");
+    m->attn_rows_min = arows ? atoi(arows) : ATTN_ROWS_MIN;
     if (m->hd == 64 || m->hd == 128) {
         const uint32_t rows_spec[3] = { LOCAL, (uint32_t)m->kv16, (uint32_t)m->hd };
         m->p_attn_rows = vk_pipe_new(vk, VKS_ATTN_ROWS, VKS_ATTN_ROWS_LEN, (uint32_t)sizeof(PAttn), rows_spec, 3);
@@ -1014,7 +1016,7 @@ static uint64_t step_key(const VkModel *m, int n, const unsigned char *want, int
 }
 
 /* Splits a step's rows for attention (per-head kernel only): runs of at
- * least ATTN_ROWS_MIN rows of one slot at consecutive positions (a prompt
+ * least m->attn_rows_min rows of one slot at consecutive positions (a prompt
  * chunk) go to attn_rows in blocks of up to ROWS_QB rows, as (first row,
  * rows) pairs at map; every other row goes to attn, listed after the
  * blocks at map + 2 * max_rows. Sets m->n_blocks (0: no runs, attn takes
@@ -1025,11 +1027,11 @@ static void plan_attn_rows(VkModel *m, const int *pos, const int *slot, int n, i
     int *rest = map + 2 * m->max_rows;
     m->n_blocks = 0;
     m->n_rest = 0;
-    if (!m->p_attn_rows || m->attn_kind != VK_ATTN_HEAD || ATTN_ROWS_MIN <= 0) return;
+    if (!m->p_attn_rows || m->attn_kind != VK_ATTN_HEAD || m->attn_rows_min <= 0) return;
     for (int r = 0; r < n;) {
         int e = r + 1;
         while (e < n && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1) e++;
-        if (e - r >= ATTN_ROWS_MIN) {
+        if (e - r >= m->attn_rows_min) {
             for (int b = r; b < e; b += ROWS_QB) {
                 map[2 * m->n_blocks] = b;
                 map[2 * m->n_blocks + 1] = e - b < ROWS_QB ? e - b : ROWS_QB;
