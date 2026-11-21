@@ -1,0 +1,574 @@
+{
+ "meta": {
+  "date_utc": "2026-11-21T13:01:37Z",
+  "host": "ip-172-31-41-223",
+  "kernel": "7.0.0-1017-aws",
+  "python": "3.12.3",
+  "model": "/home/ubuntu/w/wt/w2-cuda/models/llama-3.2-1b-q8_0.gguf",
+  "model_sha256_first16MiB": "a628563cc816b1b46f79973339ca18db623d2f88a970d9885a9742ec4b9352f6",
+  "args": {
+   "vllm": "/home/ubuntu/w/vllm",
+   "model": "models/llama-3.2-1b-q8_0.gguf",
+   "out": "/home/ubuntu/w/bench-llama-3.2-1b-q8_0-1301",
+   "server": [
+    "davros:./davros",
+    "davros-cuda:./davros"
+   ],
+   "cpus": "",
+   "threads": 4,
+   "parallel": 16,
+   "ctx": 2048,
+   "concurrency": "1,4,16",
+   "requests": 32,
+   "input_len": 512,
+   "output_len": 128,
+   "rounds": 2,
+   "seed": 7,
+   "gpu": true,
+   "hf_model": "",
+   "davros_args": "",
+   "prefix_len": 0
+  },
+  "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+  "servers": {
+   "davros": {
+    "binary": "/home/ubuntu/w/wt/w2-cuda/davros",
+    "version": [
+     "davros v0.2.0-498-g30f3a1f0-dirty",
+     "SIMD backend (this CPU): AVX2",
+     "libxtc 2.2.0"
+    ]
+   },
+   "davros-cuda": {
+    "binary": "/home/ubuntu/w/wt/w2-cuda/davros",
+    "version": [
+     "davros v0.2.0-498-g30f3a1f0-dirty",
+     "SIMD backend (this CPU): AVX2",
+     "libxtc 2.2.0"
+    ]
+   }
+  },
+  "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           48 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  4\nOn-line CPU(s) list:                     0-3\nVendor ID:                               AuthenticAMD\nModel name:                              AMD EPYC 7R13 Processor\nCPU family:                              25\nModel:                                   1\nThread(s) per core:                      2\nCore(s) per socket:                      2\nSocket(s):                               1\nStepping:                                1\nBogoMIPS:                                5300.00\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid extd_apicid aperfmperf tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy cr8_legacy abm sse4a misalignsse 3dnowprefetch topoext ssbd ibrs ibpb stibp vmmcall fsgsbase bmi1 avx2 smep bmi2 invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 clzero xsaveerptr rdpru wbnoinvd arat npt nrip_save vaes vpclmulqdq rdpid\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               64 KiB (2 instances)\nL1i cache:                               64 KiB (2 instances)\nL2 cache:                                1 MiB (2 instances)\nL3 cache:                                8 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-3\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Mitigation; Safe RET\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Retpolines; IBPB conditional; IBRS_FW; STIBP always-on; RSB filling; PBRSB-eIBRS Not affected; BHI Not affected\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Mitigation; Clear CPU buffers\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected\n",
+  "loadavg_start": "0.41 0.97 1.02 1/262 29661",
+  "gpu": "NVIDIA L4, 595.112.07, 23034 MiB, 2040 MHz",
+  "loadavg_end": "0.45 0.77 0.93 1/262 32446"
+ },
+ "results": [
+  {
+   "concurrency": 1,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 28.780568743000913,
+   "output_tok_s": 142.318243832346,
+   "request_s": 1.1118612799402032,
+   "ttft_ms": {
+    "mean": 69.55179662497812,
+    "median": 71.6449889996511,
+    "p99": 74.10493799943652
+   },
+   "tpot_ms": {
+    "mean": 6.531302805858039,
+    "median": 6.534686677166358,
+    "p99": 6.6282954881956355
+   },
+   "itl_ms": {
+    "mean": 6.480277002687274,
+    "median": 6.520549500237394,
+    "p99": 7.0935960011411225
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.12,
+    "gpu_util_pct_mean": 91.5,
+    "gpu_mem_util_pct_mean": 90.4,
+    "gpu_samples": 225,
+    "davros_device_busy_frac": 0.062,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.062,
+    "davros_gpu_busy_frac": 0.911,
+    "davros_idle_with_work_frac": 0.0021,
+    "davros_gpu_step_gap_ms_mean": 0.595
+   },
+   "server": "davros",
+   "round": 0,
+   "peak_rss_mib": 2911.5
+  },
+  {
+   "concurrency": 4,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 9.578011462001086,
+   "output_tok_s": 427.6461785674501,
+   "request_s": 3.3409857700582037,
+   "ttft_ms": {
+    "mean": 124.65406278118962,
+    "median": 124.35985499996605,
+    "p99": 262.8892619995895
+   },
+   "tpot_ms": {
+    "mean": 8.423747889764407,
+    "median": 8.44070507873838,
+    "p99": 8.697479629926255
+   },
+   "itl_ms": {
+    "mean": 8.357937359375622,
+    "median": 7.538220999776968,
+    "p99": 31.54270400045789
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.32,
+    "gpu_util_pct_mean": 89.6,
+    "gpu_mem_util_pct_mean": 73.1,
+    "gpu_samples": 76,
+    "davros_device_busy_frac": 0.088,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.088,
+    "davros_gpu_busy_frac": 0.891,
+    "davros_idle_with_work_frac": 0.0016,
+    "davros_gpu_step_gap_ms_mean": 1.064
+   },
+   "server": "davros",
+   "round": 0,
+   "peak_rss_mib": 2911.5
+  },
+  {
+   "concurrency": 16,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 4.704138267001326,
+   "output_tok_s": 870.7227057360737,
+   "request_s": 6.802521138563076,
+   "ttft_ms": {
+    "mean": 366.1486138437908,
+    "median": 166.90638149975712,
+    "p99": 1115.4427629990096
+   },
+   "tpot_ms": {
+    "mean": 15.121149041830696,
+    "median": 16.35532374803006,
+    "p99": 16.782245976381407
+   },
+   "itl_ms": {
+    "mean": 15.003015064941394,
+    "median": 11.240046999773767,
+    "p99": 34.772535000229254
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.4,
+    "gpu_util_pct_mean": 85.4,
+    "gpu_mem_util_pct_mean": 51.3,
+    "gpu_samples": 38,
+    "davros_device_busy_frac": 0.11,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.11,
+    "davros_gpu_busy_frac": 0.861,
+    "davros_idle_with_work_frac": 0.0009,
+    "davros_gpu_step_gap_ms_mean": 2.137
+   },
+   "server": "davros",
+   "round": 0,
+   "peak_rss_mib": 2912.4
+  },
+  {
+   "concurrency": 1,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 28.11353907800003,
+   "output_tok_s": 145.69492615767055,
+   "request_s": 1.1382416106068012,
+   "ttft_ms": {
+    "mean": 53.875157343838964,
+    "median": 53.46439100048883,
+    "p99": 57.39452200032247
+   },
+   "tpot_ms": {
+    "mean": 6.490395636318695,
+    "median": 6.4864760944956075,
+    "p99": 6.568965433061964
+   },
+   "itl_ms": {
+    "mean": 6.439689420409955,
+    "median": 6.46784150012536,
+    "p99": 7.103695999830961
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.14,
+    "gpu_util_pct_mean": 91.0,
+    "gpu_mem_util_pct_mean": 94.8,
+    "gpu_samples": 213,
+    "davros_device_busy_frac": 0.068,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.068,
+    "davros_gpu_busy_frac": 0.913,
+    "davros_idle_with_work_frac": 0.0021,
+    "davros_gpu_step_gap_ms_mean": 0.588
+   },
+   "server": "davros-cuda",
+   "round": 0,
+   "peak_rss_mib": 2903.5
+  },
+  {
+   "concurrency": 4,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 8.909020496999801,
+   "output_tok_s": 459.75873569708,
+   "request_s": 3.5918651226334375,
+   "ttft_ms": {
+    "mean": 96.86433140632289,
+    "median": 96.47430250061007,
+    "p99": 203.4446140005457
+   },
+   "tpot_ms": {
+    "mean": 7.9847022138283785,
+    "median": 7.991228913379306,
+    "p99": 8.215377874016776
+   },
+   "itl_ms": {
+    "mean": 7.922321727782844,
+    "median": 7.3412659994573914,
+    "p99": 25.30365399979928
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.32,
+    "gpu_util_pct_mean": 89.4,
+    "gpu_mem_util_pct_mean": 85.8,
+    "gpu_samples": 69,
+    "davros_device_busy_frac": 0.097,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.097,
+    "davros_gpu_busy_frac": 0.888,
+    "davros_idle_with_work_frac": 0.0016,
+    "davros_gpu_step_gap_ms_mean": 0.91
+   },
+   "server": "davros-cuda",
+   "round": 0,
+   "peak_rss_mib": 2909.2
+  },
+  {
+   "concurrency": 16,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 4.414475151999795,
+   "output_tok_s": 927.8566214478468,
+   "request_s": 7.248879855061303,
+   "ttft_ms": {
+    "mean": 286.65439946883,
+    "median": 133.9895744995374,
+    "p99": 873.751656999957
+   },
+   "tpot_ms": {
+    "mean": 14.575980104083786,
+    "median": 15.280592964571287,
+    "p99": 15.779468535433484
+   },
+   "itl_ms": {
+    "mean": 14.46210525952063,
+    "median": 12.133036000705033,
+    "p99": 29.00924699861207
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.45,
+    "gpu_util_pct_mean": 84.7,
+    "gpu_mem_util_pct_mean": 64.9,
+    "gpu_samples": 35,
+    "davros_device_busy_frac": 0.138,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.138,
+    "davros_gpu_busy_frac": 0.865,
+    "davros_idle_with_work_frac": 0.001,
+    "davros_gpu_step_gap_ms_mean": 2.174
+   },
+   "server": "davros-cuda",
+   "round": 0,
+   "peak_rss_mib": 2931.6
+  },
+  {
+   "concurrency": 1,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 28.182311545999255,
+   "output_tok_s": 145.33939110404398,
+   "request_s": 1.1354639930003436,
+   "ttft_ms": {
+    "mean": 54.16423734379805,
+    "median": 54.08359000011842,
+    "p99": 57.73989699991944
+   },
+   "tpot_ms": {
+    "mean": 6.505573369586398,
+    "median": 6.506085598422627,
+    "p99": 6.576929874026114
+   },
+   "itl_ms": {
+    "mean": 6.454748577636504,
+    "median": 6.487972499598982,
+    "p99": 7.124686999304686
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.14,
+    "gpu_util_pct_mean": 91.0,
+    "gpu_mem_util_pct_mean": 94.5,
+    "gpu_samples": 214,
+    "davros_device_busy_frac": 0.067,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.067,
+    "davros_gpu_busy_frac": 0.91,
+    "davros_idle_with_work_frac": 0.0021,
+    "davros_gpu_step_gap_ms_mean": 0.587
+   },
+   "server": "davros-cuda",
+   "round": 1,
+   "peak_rss_mib": 2904.8
+  },
+  {
+   "concurrency": 4,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 8.948622093999802,
+   "output_tok_s": 457.724100646337,
+   "request_s": 3.5759695362995076,
+   "ttft_ms": {
+    "mean": 96.84404612477238,
+    "median": 96.42078349952499,
+    "p99": 203.56006200017873
+   },
+   "tpot_ms": {
+    "mean": 8.022733991388248,
+    "median": 8.022998527555652,
+    "p99": 8.2280150472368
+   },
+   "itl_ms": {
+    "mean": 7.960056382080527,
+    "median": 7.373962000201573,
+    "p99": 25.376707999384962
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.34,
+    "gpu_util_pct_mean": 87.4,
+    "gpu_mem_util_pct_mean": 83.5,
+    "gpu_samples": 69,
+    "davros_device_busy_frac": 0.103,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.103,
+    "davros_gpu_busy_frac": 0.887,
+    "davros_idle_with_work_frac": 0.0017,
+    "davros_gpu_step_gap_ms_mean": 1.05
+   },
+   "server": "davros-cuda",
+   "round": 1,
+   "peak_rss_mib": 2910.4
+  },
+  {
+   "concurrency": 16,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 4.380180822998227,
+   "output_tok_s": 935.1212120042785,
+   "request_s": 7.305634468783426,
+   "ttft_ms": {
+    "mean": 284.53920215622475,
+    "median": 130.90329600072437,
+    "p99": 868.8883909999277
+   },
+   "tpot_ms": {
+    "mean": 14.467538877953055,
+    "median": 15.21242602756695,
+    "p99": 15.580229732279797
+   },
+   "itl_ms": {
+    "mean": 14.354511230469047,
+    "median": 12.042425000799994,
+    "p99": 28.6795499996515
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.46,
+    "gpu_util_pct_mean": 85.7,
+    "gpu_mem_util_pct_mean": 66.4,
+    "gpu_samples": 35,
+    "davros_device_busy_frac": 0.141,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.141,
+    "davros_gpu_busy_frac": 0.86,
+    "davros_idle_with_work_frac": 0.001,
+    "davros_gpu_step_gap_ms_mean": 2.034
+   },
+   "server": "davros-cuda",
+   "round": 1,
+   "peak_rss_mib": 2932.9
+  },
+  {
+   "concurrency": 1,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 28.739391630000682,
+   "output_tok_s": 142.52215400844597,
+   "request_s": 1.113454328190984,
+   "ttft_ms": {
+    "mean": 69.11548884380636,
+    "median": 72.02602799952729,
+    "p99": 73.07226500051911
+   },
+   "tpot_ms": {
+    "mean": 6.525138807824633,
+    "median": 6.524689413386722,
+    "p99": 6.600082236225602
+   },
+   "itl_ms": {
+    "mean": 6.474161160888503,
+    "median": 6.508098000267637,
+    "p99": 7.131537000532262
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.12,
+    "gpu_util_pct_mean": 91.5,
+    "gpu_mem_util_pct_mean": 91.2,
+    "gpu_samples": 225,
+    "davros_device_busy_frac": 0.061,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.061,
+    "davros_gpu_busy_frac": 0.911,
+    "davros_idle_with_work_frac": 0.0021,
+    "davros_gpu_step_gap_ms_mean": 0.591
+   },
+   "server": "davros",
+   "round": 1,
+   "peak_rss_mib": 2881.5
+  },
+  {
+   "concurrency": 4,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 9.56437018500037,
+   "output_tok_s": 428.2561131336889,
+   "request_s": 3.3457508838569447,
+   "ttft_ms": {
+    "mean": 125.31703643742276,
+    "median": 124.8092159994485,
+    "p99": 264.47250899946084
+   },
+   "tpot_ms": {
+    "mean": 8.404767270178581,
+    "median": 8.430669078741515,
+    "p99": 8.662637377954267
+   },
+   "itl_ms": {
+    "mean": 8.339105025880311,
+    "median": 7.471689499652712,
+    "p99": 31.692898999608587
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.31,
+    "gpu_util_pct_mean": 87.9,
+    "gpu_mem_util_pct_mean": 76.3,
+    "gpu_samples": 76,
+    "davros_device_busy_frac": 0.084,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.084,
+    "davros_gpu_busy_frac": 0.892,
+    "davros_idle_with_work_frac": 0.0015,
+    "davros_gpu_step_gap_ms_mean": 1.038
+   },
+   "server": "davros",
+   "round": 1,
+   "peak_rss_mib": 2881.5
+  },
+  {
+   "concurrency": 16,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 4.699431670000195,
+   "output_tok_s": 871.5947560526677,
+   "request_s": 6.809334031661466,
+   "ttft_ms": {
+    "mean": 365.85942337489996,
+    "median": 167.60724899995694,
+    "p99": 1116.5885390000767
+   },
+   "tpot_ms": {
+    "mean": 15.104681449556898,
+    "median": 16.343440480312445,
+    "p99": 16.76269577164501
+   },
+   "itl_ms": {
+    "mean": 14.986676125732235,
+    "median": 11.125385500236007,
+    "p99": 34.995831998458016
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.39,
+    "gpu_util_pct_mean": 88.4,
+    "gpu_mem_util_pct_mean": 53.3,
+    "gpu_samples": 38,
+    "davros_device_busy_frac": 0.106,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.106,
+    "davros_gpu_busy_frac": 0.863,
+    "davros_idle_with_work_frac": 0.001,
+    "davros_gpu_step_gap_ms_mean": 2.208
+   },
+   "server": "davros",
+   "round": 1,
+   "peak_rss_mib": 2882.8
+  }
+ ]
+}

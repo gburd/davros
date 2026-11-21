@@ -612,6 +612,32 @@ if(DAVROS_VULKAN)
     target_link_libraries(davros-vulkan PRIVATE Vulkan::Vulkan Threads::Threads ${DAVROS_LIBM})
 endif()
 
+# `-DDAVROS_CUDA=ON` (Makefile: CUDA=1): the module davros-cuda.so beside
+# the binary (src/cuda/; never part of the binary), linked against the CUDA runtime and cuBLAS (CMake 3.18+ and a
+# CUDA toolkit; CMAKE_CUDA_ARCHITECTURES picks the GPUs, default native).
+option(DAVROS_CUDA "Build the CUDA GPU backend (--device cuda)" OFF)
+if(DAVROS_CUDA)
+    cmake_minimum_required(VERSION 3.18)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES native)
+    endif()
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    # The device code once, without the tests' sanitizer flags (nvcc's
+    # host compiler would need their runtime); the module and the tests
+    # that drive cu_model link it.
+    add_library(davros-cuda-kernels OBJECT src/cuda/cu_kernels.cu)
+    set_target_properties(davros-cuda-kernels PROPERTIES CUDA_VISIBILITY_PRESET hidden
+                          POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17)
+    add_library(davros-cuda MODULE src/cuda/cu_backend.c src/cuda/cu_model.c
+                $<TARGET_OBJECTS:davros-cuda-kernels>)
+    set_target_properties(davros-cuda PROPERTIES PREFIX "" SUFFIX ".so"
+                          C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
+                          LINKER_LANGUAGE CXX LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    target_compile_definitions(davros-cuda PRIVATE DAVROS_HAS_CUDA)
+    target_link_libraries(davros-cuda PRIVATE CUDA::cudart CUDA::cublas Threads::Threads ${DAVROS_LIBM})
+endif()
+
 # tools/npu_roundtrip (make npu-roundtrip): the NPU through Level Zero, a
 # command-queue round trip, not inference. Needs only the Level Zero headers;
 # the loader is opened at run time.
@@ -632,6 +658,9 @@ target_link_libraries(davros PRIVATE xtc Threads::Threads ${DAVROS_LIBM} ${CMAKE
 set_target_properties(davros PROPERTIES ENABLE_EXPORTS ON)
 if(DAVROS_VULKAN)
     add_dependencies(davros davros-vulkan)   # the module beside the binary
+endif()
+if(DAVROS_CUDA)
+    add_dependencies(davros davros-cuda)
 endif()
 
 # Portable multiversioning (mirrors the Makefile `dist` per-file ISA rules):
@@ -721,6 +750,15 @@ if(ENABLE_TESTS)
             target_compile_definitions(${VK_TEST} PRIVATE DAVROS_HAS_VULKAN)
             target_include_directories(${VK_TEST} PRIVATE ${VK_SHADERS_INC})
             target_link_libraries(${VK_TEST} PRIVATE Vulkan::Vulkan)
+        endforeach()
+    endif()
+    # The CUDA tests drive cu_model directly, likewise.
+    if(DAVROS_CUDA)
+        foreach(CU_TEST test_cu_model test_cu_prefill)
+            target_sources(${CU_TEST} PRIVATE src/cuda/cu_backend.c src/cuda/cu_model.c
+                           $<TARGET_OBJECTS:davros-cuda-kernels>)
+            target_compile_definitions(${CU_TEST} PRIVATE DAVROS_HAS_CUDA)
+            target_link_libraries(${CU_TEST} PRIVATE CUDA::cudart CUDA::cublas)
         endforeach()
     endif()
 

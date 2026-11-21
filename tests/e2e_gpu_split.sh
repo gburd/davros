@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/e2e_gpu_split.sh — a server with the model split between the CPU
-# and the GPU (--device vulkan --gpu-layers N, 2026-11-15) answers like a
+# and the GPU (--device vulkan or cuda, --gpu-layers N, 2026-11-15) answers like a
 # CPU server. Checks:
 #   - the golden prompt's reply names Paris;
 #   - the reply equals a CPU-only server's, token for token (greedy; use an
@@ -25,12 +25,15 @@
 #     davros_placement_requests_total counts 8;
 #   - auto on llvmpipe (a GPU much slower than the CPU) serves on the CPU
 #     alone, unless --gpu-layers all is given.
-# Skips (exit 0) when ./davros has no Vulkan module or device.
+# Skips (exit 0) when ./davros has no module or device for E2E_DEVICE.
+# E2E_DEVICE=cuda (2026-11-21) runs the same checks on davros-cuda.so;
+# the llvmpipe checks are Vulkan's only.
 # Usage: tests/e2e_gpu_split.sh <model.gguf> [gpu-layers, default 12]
 set -u
 MODEL="${1:?usage: e2e_gpu_split.sh <model.gguf> [gpu-layers]}"
 GL="${2:-12}"
 BIN="./davros"
+DEV="${E2E_DEVICE:-vulkan}"
 PORT=$((23000 + $$ % 10000))
 TMP=$(mktemp -d)
 n_pass=0; n_fail=0
@@ -44,8 +47,10 @@ stop_server() {
 trap 'stop_server; rm -rf "$TMP"' EXIT
 
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release VULKAN=1' first)" >&2; exit 1; }
-if ! "$BIN" --list-devices > "$TMP/devices.txt" 2>&1; then
-    echo "  (skipped: $(tail -1 "$TMP/devices.txt"))"
+"$BIN" --list-devices > "$TMP/devices.txt" 2>&1
+want=$([ "$DEV" = cuda ] && echo CUDA || echo Vulkan)
+if ! grep -q "^[0-9]* $want device" "$TMP/devices.txt"; then
+    echo "  (skipped: $(grep -m1 "^No $want" "$TMP/devices.txt" || echo "no $want device"))"
     exit 0
 fi
 
@@ -78,7 +83,7 @@ start_server || exit 1
 ref=$(ask)
 stop_server
 
-start_server --device vulkan --gpu-layers "$GL" || exit 1
+start_server --device "$DEV" --gpu-layers "$GL" || exit 1
 got=$(ask)
 case "$got" in
     *Paris*) pass "split server: the golden prompt names Paris" ;;
@@ -91,7 +96,7 @@ else
     echo "    cpu:   $ref"
     echo "    split: $got"
 fi
-if [ "$(device)" = "vulkan $GL" ]; then pass "/v1/config device: vulkan, gpu_layers $GL"
+if [ "$(device)" = "$DEV $GL" ]; then pass "/v1/config device: $DEV, gpu_layers $GL"
 else fail "/v1/config device: $(device)"; fi
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics.txt"
 if grep -q '^davros_gpu_busy_seconds_total{' "$TMP/metrics.txt"; then
@@ -113,7 +118,7 @@ else
     fail "no [GPU] split line in the log"
 fi
 
-start_server --device vulkan --gpu-layers 0 || exit 1
+start_server --device "$DEV" --gpu-layers 0 || exit 1
 if [ "$(device)" = "cpu 0" ]; then pass "--gpu-layers 0: served on the CPU"
 else fail "--gpu-layers 0: device $(device)"; fi
 case "$(ask)" in
@@ -122,7 +127,7 @@ case "$(ask)" in
 esac
 stop_server
 
-TINY=(--device vulkan --gpu-layers "$GL" --kv-ram-fraction 0.0001)
+TINY=(--device "$DEV" --gpu-layers "$GL" --kv-ram-fraction 0.0001)
 start_server "${TINY[@]}" --parallel 2 || exit 1
 ctx=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
       python3 -c 'import json,sys; print(json.load(sys.stdin)["model"]["context_length"])')
@@ -173,13 +178,13 @@ for t in ts: t.join()
 print("\n".join(o if o is not None else "<no reply>" for o in out))
 PY
 }
-start_server --device vulkan --gpu-layers "$GL" --parallel 8 $ROWS16 --placement single || exit 1
+start_server --device "$DEV" --gpu-layers "$GL" --parallel 8 $ROWS16 --placement single || exit 1
 serial=$(ask8)
 stop_server
 # --placement layers: auto runs the pipeline only from the request count
 # its startup probe gives (up to 8 on floki's RTX), so these 8 short
 # requests might never fill group 1.
-start_server --device vulkan --gpu-layers "$GL" --parallel 8 $ROWS16 --placement layers || exit 1
+start_server --device "$DEV" --gpu-layers "$GL" --parallel 8 $ROWS16 --placement layers || exit 1
 piped=$(ask8)
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics8.txt"
 stop_server
@@ -197,13 +202,13 @@ else
     fail "pipeline device busy: $(grep '^davros_device_busy' "$TMP/metrics8.txt")"
 fi
 
-start_server --device vulkan --parallel 8 $ROWS16 --placement single || exit 1
+start_server --device "$DEV" --parallel 8 $ROWS16 --placement single || exit 1
 gpu8=$(ask8)
 stop_server
 start_server --parallel 8 $ROWS16 || exit 1
 cpu8=$(ask8)
 stop_server
-start_server --device vulkan --parallel 8 $ROWS16 --placement data || exit 1
+start_server --device "$DEV" --parallel 8 $ROWS16 --placement data || exit 1
 data8=$(ask8)
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics-data.txt"
 stop_server
@@ -227,7 +232,7 @@ fi
 # software device, is far slower than davros's CPU path on any host, so
 # auto serves on the CPU alone; with --gpu-layers all the model stays on
 # it (beside the CPU's own copy or alone). Skipped without llvmpipe.
-LVP=$(sed -n 's/^\([0-9]*\): llvmpipe.*/\1/p' "$TMP/devices.txt" | head -1)
+LVP=$([ "$DEV" = vulkan ] && sed -n 's/^\([0-9]*\): llvmpipe.*/\1/p' "$TMP/devices.txt" | head -1)
 if [ -n "$LVP" ]; then
     start_server --device "vulkan:$LVP" --parallel 4 || exit 1
     mode=$(curl -s "http://127.0.0.1:$PORT/v1/config" |

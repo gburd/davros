@@ -175,6 +175,31 @@
 - Test: test_unicode (every split point, byte tokens, invalid bytes, partial tail, jb_str),
   `tests/e2e_utf8.sh` (strict decoding of chat/completions/messages/responses streams,
   max_tokens 1..24, logprobs bytes, a CJK stop string) on SmolLM2-1.7B and Qwen2.5-1.5B.
+### 2026-11-21 — CUDA backend module, davros-cuda.so (wip/w2-cuda, ROADMAP 5.5)
+
+- `src/cuda/`: `cu_backend.c` (the module's `DvBackendOps`, ABI 6, no ABI change),
+  `cu_model.c` (device, waiter thread, upload, step recording, CUDA graphs),
+  `cu_kernels.cu` (nvcc). `make CUDA=1 [CUDA_HOME=..] [CUDA_ARCH=sm_89]`, CMake
+  `-DDAVROS_CUDA=ON`; `--device cuda[:N]`; `--list-devices` lists CUDA after Vulkan.
+- Weights: F16 and Q8_0 as stored (Q8_0 split into int8 quants then f16 scales), Q4_K and
+  Q6_K as the Vulkan module keeps them, Q4_0/Q4_1/Q5_0/Q5_1/Q5_K/Q3_K/Q2_K converted to Q8_0
+  (`backend/to_q8_0.h`, the header form of `vk_to_q8_0` with `DvHost.dequant` passed in). F16
+  copies of every quantized weight for cuBLAS while device memory allows (else dequantized per
+  GEMM into a scratch).
+- Projections: Q8_0 on 8-bit activations (dp4a, Vulkan matvec_q8's shape, 8 warps per block,
+  batch invariant) up to 16 rows, cuBLAS GemmEx (f16 in, f32 accumulate) from 17; other types
+  a f32-activation GEMV below 8 rows, cuBLAS from 8.
+- Attention over an F16 KV cache: decode rows one block per (row, KV head), split-K in fixed
+  chunks per model (max_seq / 32, >= 128) for steps up to 16 rows; prompt runs (>= 4 rows of one
+  slot at consecutive positions, the Vulkan plan) on a wmma flash kernel in 64-row blocks (head
+  widths 64 and 128).
+- Completion: a waiter thread per device in `cudaEventSynchronize` on the step's end event
+  signals an eventfd, the fence the device worker waits on. Steps of up to 64 rows replay a
+  CUDA graph per (rows, wanted rows, run blocks, rest rows).
+- L4, 512 in / 128 out, c1/4/16: SmolLM2-1.7B Q8_0 103/302/550 (Vulkan 101/286/530, vLLM BF16
+  67/228/591), Llama-3.2-1B Q8_0 147/459/947 (Vulkan 142/428/871, vLLM 95/343/1057).
+  Report docs/reports/serve-l4-cuda-2026-11-21.md, data benchmark_results/serve_cuda_2026-11-21.
+- tools/bench_serve.py: a `davros-cuda` server kind.
 
 ### 2026-11-20 — CPU kernels: ARM NEON for every hot quant, native K-quants (wip/w1-cpu)
 

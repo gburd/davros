@@ -112,6 +112,18 @@
 - Prevention: text that crosses a token boundary is bytes until it is whole characters;
   test every text path with a non-ASCII prompt and a strict decoder.
 
+### 2026-11-21 — A CUDA tile change checked on one head width broke the other
+
+- wip/w2-cuda widened the prompt attention's K/V tiles from 32 to 64 positions and measured it
+  on SmolLM2 (head width 64) only. At head width 128 the block needs 107 KiB of shared memory,
+  above an L4's 99 KiB per block: `cudaFuncSetAttribute` failed and every prompt step of a
+  Qwen3 failed to queue ("invalid argument"). Caught by the next test_cu_model run on
+  Qwen3-0.6B; never merged.
+- Fix: 64-position tiles at width 64, 32 at 128 (b9954728); a refused size prints what it asked
+  for, and a failed step prints the CUDA error.
+- Prevention: after a kernel shape change, run test_cu_model on a model of every head width the
+  kernel takes (SmolLM2-135M for 64, Qwen3-0.6B for 128).
+
 ### 2026-11-21 — Keeping a type native on the CPU took it off the GPU
 
 - wip/w1-cpu kept Q4_0, Q4_1, Q5_K, Q3_K and Q2_K projections in their file format instead of

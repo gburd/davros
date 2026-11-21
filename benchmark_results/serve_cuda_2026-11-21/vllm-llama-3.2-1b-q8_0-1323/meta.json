@@ -1,0 +1,53 @@
+{
+ "date_utc": "2026-11-21T13:23:59Z",
+ "host": "ip-172-31-41-223",
+ "kernel": "7.0.0-1017-aws",
+ "python": "3.12.3",
+ "model": "/home/ubuntu/w/wt/w2-cuda/models/llama-3.2-1b-q8_0.gguf",
+ "model_sha256_first16MiB": "a628563cc816b1b46f79973339ca18db623d2f88a970d9885a9742ec4b9352f6",
+ "args": {
+  "vllm": "/home/ubuntu/w/vllm",
+  "model": "models/llama-3.2-1b-q8_0.gguf",
+  "out": "/home/ubuntu/w/bench-vllm-llama-3.2-1b-q8_0-1323",
+  "server": [
+   "davros-cuda:./davros",
+   "vllm:vllm/vllm-openai:latest"
+  ],
+  "cpus": "",
+  "threads": 4,
+  "parallel": 16,
+  "ctx": 2048,
+  "concurrency": "1,4,16",
+  "requests": 32,
+  "input_len": 512,
+  "output_len": 128,
+  "rounds": 1,
+  "seed": 7,
+  "gpu": true,
+  "hf_model": "/home/ubuntu/w/hf/Llama-3.2-1B-Instruct",
+  "davros_args": "",
+  "prefix_len": 0
+ },
+ "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+ "servers": {
+  "davros-cuda": {
+   "binary": "/home/ubuntu/w/wt/w2-cuda/davros",
+   "version": [
+    "davros v0.2.0-499-gb9954728-dirty",
+    "SIMD backend (this CPU): AVX2",
+    "libxtc 2.2.0"
+   ]
+  },
+  "vllm": {
+   "image": "vllm/vllm-openai:latest",
+   "version": [
+    "sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1 2026-11-16T04:49:56.979422945Z"
+   ],
+   "hf_model": "/home/ubuntu/w/hf/Llama-3.2-1B-Instruct"
+  }
+ },
+ "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           48 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  4\nOn-line CPU(s) list:                     0-3\nVendor ID:                               AuthenticAMD\nModel name:                              AMD EPYC 7R13 Processor\nCPU family:                              25\nModel:                                   1\nThread(s) per core:                      2\nCore(s) per socket:                      2\nSocket(s):                               1\nStepping:                                1\nBogoMIPS:                                5300.00\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid extd_apicid aperfmperf tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy cr8_legacy abm sse4a misalignsse 3dnowprefetch topoext ssbd ibrs ibpb stibp vmmcall fsgsbase bmi1 avx2 smep bmi2 invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 clzero xsaveerptr rdpru wbnoinvd arat npt nrip_save vaes vpclmulqdq rdpid\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               64 KiB (2 instances)\nL1i cache:                               64 KiB (2 instances)\nL2 cache:                                1 MiB (2 instances)\nL3 cache:                                8 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-3\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Mitigation; Safe RET\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Retpolines; IBPB conditional; IBRS_FW; STIBP always-on; RSB filling; PBRSB-eIBRS Not affected; BHI Not affected\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Mitigation; Clear CPU buffers\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected\n",
+ "loadavg_start": "0.40 1.43 2.12 1/272 37172",
+ "gpu": "NVIDIA L4, 595.112.07, 23034 MiB, 2040 MHz",
+ "loadavg_end": "0.68 1.07 1.84 1/274 39065"
+}
