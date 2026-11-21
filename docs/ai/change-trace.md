@@ -1,7 +1,7 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-20. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
 ### 2026-11-20 — CPU kernels: ARM NEON for every hot quant, native K-quants (wip/w1-cpu)
@@ -19,6 +19,11 @@
   flushed subnormal fp16 scales (junk Qwen2.5 Q4_K_M output on ARM): fixed and tested.
 - `make dist` carries the VNNI forms of the Q8_0-activation kernels (target attributes,
   q8_0_act_vnni.inc), picked at run time.
+- GPU: the upload converts the projection types the shaders do not read (Q4_0, Q4_1, Q5_0,
+  Q5_1, Q5_K, Q3_K, Q2_K) to Q8_0 (`vk_to_q8_0`; Q4_0/Q5_0 exact, the others requantized from
+  `DvHost.dequant`), so keeping them native on the CPU does not take them off the GPU;
+  `DV_BACKEND_ABI` 5 -> 6. Q5_K (zero-copy on master since w1-models) runs matmul_kq.c's
+  integer kernel; `parallel_matmul_q5k` has no caller left.
 - Q4_0, Q4_1 (q8_0_act.c) and Q5_K, Q3_K, Q2_K (new math/matmul_kq.c) stay zero-copy instead
   of an F32 copy at load (`WEIGHT_TYPE_Q4_0/Q4_1/Q5K/Q3K/Q2K`): SmolLM2-1.7B Q2_K 7.4 -> 1.1 GB
   RSS and 8.8 -> 46.7 tok/s on floki (llama.cpp 51.1).
