@@ -5,6 +5,21 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-21.
 
+### 2026-11-21 — Streamed text split UTF-8 characters
+
+- The generation session delivered each token's decoded bytes as they came. Byte-level BPE
+  tokens (SmolLM2, Qwen2.5) often end inside a character, so an emoji went out as `F0 9F` in
+  one SSE chunk and the rest in later ones: every such chunk's JSON string was invalid UTF-8.
+  Python clients threw UnicodeDecodeError; lenient ones showed `果和。果和。` for a CJK reply.
+  A body cut by `max_tokens` mid-character was invalid too. No e2e test had non-ASCII output.
+  Found in the w2-spec review (R1).
+- Fix: `TnUtf8Hold` (tokenizer/unicode.h) in `gen_session.c` holds an incomplete trailing
+  character until the next token, ahead of the stop matcher; the end flushes it as U+FFFD.
+  `jb_str` replaces malformed UTF-8 as a backstop. `tests/e2e_utf8.sh` decodes every chunk
+  strictly on CJK and emoji prompts.
+- Prevention: text that crosses a token boundary is bytes until it is whole characters;
+  test every text path with a non-ASCII prompt and a strict decoder.
+
 ### 2026-11-21 — Keeping a type native on the CPU took it off the GPU
 
 - wip/w1-cpu kept Q4_0, Q4_1, Q5_K, Q3_K and Q2_K projections in their file format instead of

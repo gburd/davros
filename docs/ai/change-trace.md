@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — Valid UTF-8 in every streamed chunk (wip/w2-utf8)
+
+- `TnUtf8Hold` / `tn_utf8_hold_emit` (tokenizer/unicode.c): incremental detokenization that
+  holds an incomplete trailing character back. `gen_session_consume` feeds each token's piece
+  through it before the stop matcher (`session_text`), `gen_session_end` flushes it; the
+  CLI's `--draft-model` loop (spec_decode.c) does the same. One place for every route.
+- `jb_str` writes U+FFFD for malformed UTF-8; logprobs token text shares `tn_utf8_sanitize`.
+- `davros_tokens_generated_total` counts the sessions' tokens, not text pieces (a held token
+  sends none).
+- Test: test_unicode (every split point, byte tokens, invalid bytes, partial tail, jb_str),
+  `tests/e2e_utf8.sh` (strict decoding of chat/completions/messages/responses streams,
+  max_tokens 1..24, logprobs bytes, a CJK stop string) on SmolLM2-1.7B and Qwen2.5-1.5B.
+
 ### 2026-11-20 — CPU kernels: ARM NEON for every hot quant, native K-quants (wip/w1-cpu)
 
 - aarch64 (wixa, Cortex-X1C, dotprod): NEON row dots for Q4_K, Q6_K, Q8_0, Q5_0, Q5_1, Q4_0,

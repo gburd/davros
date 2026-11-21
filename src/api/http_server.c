@@ -1395,7 +1395,6 @@ typedef struct ChatOut {
     DialectOut  *dl;
     char        *store_messages;
     long long    created;          /* "created": one value for every chunk of a stream */
-    long long    tokens_emitted;
     /* Serving metrics (xtc_clock_mono ns): arrival, start, first and last token. */
     int64_t      t_arrival, t_started, t_first, t_last;
     char         ok_headers[640];  /* extra_headers + X-Davros-Seed, for 200 responses */
@@ -1698,7 +1697,6 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
             if (ch->rs) reason_split_init(ch->rs, 1);
             continue;
         }
-        if (piece[0] == 'T') o->tokens_emitted++;   /* 'E': the echoed prompt, not a token */
         if (ch->rs && !o->client_gone) {
             reason_split_feed(ch->rs, piece + 2, n - 2);
             chat_out_reason_flush(o, idx);
@@ -1811,7 +1809,11 @@ static void chat_out_finish(ChatOut *o) {
         r.cache_eligible = job->use_cache;
         metrics_record_generation(&o->ctx->metrics, &r);
     }
-    metrics_add_tokens(&o->ctx->metrics, o->tokens_emitted);
+    /* The sessions' counts: a token that ends inside a character sends no
+     * text piece of its own (gen_session.c holds it for the next one). */
+    long long generated = 0;
+    for (int i = 0; i < o->n; i++) generated += o->ch[i].cj->job.stats.completion_tokens;
+    metrics_add_tokens(&o->ctx->metrics, generated);
     if (o->client_gone) return;
     if (failed && (!o->headers_sent || o->stream)) {
         if (chat_out_grammar_failed(o)) return;
