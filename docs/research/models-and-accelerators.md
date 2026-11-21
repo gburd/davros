@@ -135,7 +135,7 @@ was not run.
 | Gemma 1 (`gemma`), Gemma 3n (`gemma3n`) | refused | not implemented |
 | Embedding encoders (`bert`, `nomic-bert`), decoder embedders (Qwen3-Embedding, `pooling_type`) | **verified** 2026-11-20: cosine ≥ 0.9996 against llama-embedding (bge-small F16, nomic-embed-text Q8_0, Qwen3-Embedding-0.6B Q8_0) | `transformer/encoder.c`, `embed.c`; `POST /v1/embeddings`, `--embed`; CPU |
 | GPT-OSS (`gpt-oss`) | runs 2026-11-20 (gpt-oss-20b MXFP4): greedy = llama.cpp on 2 of 4 prompts, the rest part at near-ties; PPL vs llama.cpp with F32 KV: +0.27 % (ctx 256), +0.63 % (512), −1.7 % (1024) | MXFP4 experts (`transformer/mxfp4_dot.c`), sinks, SWA 128, biases, clamped SwiGLU, NEOX; CPU only |
-| Phi-3/3.5/4-mini (`phi3`) | **verified** 2026-11-20, PPL −0.47 % (Phi-3.5-mini Q4_K_M), −0.15 % (Phi-4-mini Q4_K_M), ctx 1024 | fused `attn_qkv` / gate+up split at load, partial rotary, LongRoPE, `rope.scaling.attn_factor`, `gpt-4o` pre-tokenizer (wip/w1-models); CPU only; PhiMoE refused |
+| Phi-3/3.5/4-mini (`phi3`) | **verified** 2026-11-20, PPL −0.47 % (Phi-3.5-mini Q4_K_M), −0.15 % (Phi-4-mini Q4_K_M), ctx 1024; greedy ids at `--ctx-size 512` (short factors, as llama.cpp's default n_ctx 512): Phi-4-mini 24/24 on 4/4 prompts, Phi-3.5-mini 3/4 | fused `attn_qkv` / gate+up split at load, partial rotary, LongRoPE, `rope.scaling.attn_factor`, `gpt-4o` pre-tokenizer (wip/w1-models); CPU only; PhiMoE refused |
 | Qwen2 / 2.5 (`qwen2`) | **verified**, PPL −0.49 % (0.5B Q8_0) | biases loaded since 2026-10-19 |
 | Qwen3 dense (`qwen3`) | **verified**, PPL −0.70 % (0.6B Q8_0) | wide-head path |
 | Qwen3-MoE (`qwen3moe`) | loads a synthetic fixture; real model untested | decision-log 2026-07-24 |
@@ -186,7 +186,7 @@ Any device backend has to handle all four, or they have to be unified first.
 | Linear scaling (`factor` without yarn) | yes (freq_scale = 1/factor, ext_factor 0) | `gguf_loader.c:300-301` |
 | Partial rotary (`rope.dimension_count < head_dim`) | Qwen3.5 and MLA only; the generic path rotates the whole head | `qwen35_attention.c:50-60` |
 | Per-dimension frequency factors (`rope_freqs.weight`, Llama 3.x) | no | llama.cpp ggml-cpu/ops.cpp:6189-6196 |
-| LongRoPE (Phi-3 `rope_factors_long/short`, chosen by context length) | yes: long set when the allocated context exceeds `rope.scaling.original_context_length` | llama.cpp phi3.cpp:54-55; llama-model.cpp:2899-2908; `qwen3moe_run_state.c` |
+| LongRoPE (Phi-3 `rope_factors_long/short`, chosen by context length) | yes: long set when the allocated context exceeds `rope.scaling.original_context_length` (4096 for Phi-3.5/Phi-4-mini). davros's default context comes from free RAM and is usually longer, so pass `--ctx-size 4096` or less for the short set; output on short prompts differs between the two. llama-server's default (the training context) also picks the long set | llama.cpp phi3.cpp:54-55; llama-model.cpp:2899-2908; `qwen3moe_run_state.c` |
 | M-RoPE / IMROPE (Qwen2-VL, Qwen3-VL, Qwen3.5) | text-only equivalent for Qwen3.5 (sections ignored); no multimodal positions | `qwen35_attention.c:50-56`; llama.cpp include/llama.h:84-91 |
 | NoPE layers (SmolLM3, Llama 4, Cohere2) | no | llama.cpp smollm3.cpp:5-7, llama4.cpp:26-27, cohere2.cpp:4-6 |
 | Separate SWA rope base (`rope.freq_base_swa`) | yes (Gemma 3) | llama.cpp gemma3.cpp:9; `TransformerWeights.rope_freq_swa` |
