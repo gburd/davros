@@ -6,7 +6,11 @@
  * models/smollm2-1.7b-q8_0.gguf) in one step, ROUNDS times after a warm-up,
  * and prints the median and the spread of the host's time and the GPU's
  * (timestamps: what clock changes between rounds do not hide); with DAVROS_VK_PROFILE=1 also the
- * per-kernel GPU times of the last round.
+ * per-kernel GPU times of the last round. DAVROS_VK_BENCH_DECODE=S (2026-11-20)
+ * times a decode step instead: S slots, one row each, at position
+ * DAVROS_VK_BENCH_CTX (default 512) after a prefill of that context, as
+ * a batched server step at concurrency S; DAVROS_VK_BENCH_CHUNK=c puts a
+ * c-row prompt chunk in place of the last slot's row (a mixed step).
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -35,10 +39,13 @@ static int cmp_d(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
-/* Times ROUNDS prefill steps of n rows on slot 0 from position 0. */
-static void bench(VkCtx *vk, LoadedModel *M, int n) {
+/* Times ROUNDS prefill steps of n rows on slot 0 from position 0; with
+ * slots > 0, ROUNDS decode steps of one row per slot at position ctx,
+ * each slot prefilled to ctx first. */
+static void bench(VkCtx *vk, LoadedModel *M, int n, int slots, int ctx) {
     char err[256] = "";
-    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 1, n, n, err, sizeof(err));
+    int ns = slots > 0 ? slots : 1, seq = slots > 0 ? ctx + 1 : n, rows = slots > 0 ? (ctx > ns ? ctx : ns) : n;
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, ns, seq, rows, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model");
     if (!g) { printf("  %s\n", err); return; }
     int *tk = (int *)malloc((size_t)n * sizeof(int)), *ps = (int *)malloc((size_t)n * sizeof(int));
@@ -47,6 +54,28 @@ static void bench(VkCtx *vk, LoadedModel *M, int n) {
     float *lg = (float *)malloc((size_t)M->config.vocab_size * sizeof(float));
     for (int i = 0; i < n; i++) { tk[i] = 1 + (i * 37) % 1000; ps[i] = i; }
     wt[n - 1] = 1;
+    if (slots > 0) {
+        /* Each slot's context, then the decode step's rows: one per slot. */
+        free(tk); free(ps); free(sl); free(wt);
+        tk = (int *)malloc((size_t)rows * sizeof(int)); ps = (int *)malloc((size_t)rows * sizeof(int));
+        sl = (int *)malloc((size_t)rows * sizeof(int)); wt = (unsigned char *)calloc((size_t)rows, 1);
+        for (int s = 0; s < ns; s++) {
+            for (int i = 0; i < ctx; i++) { tk[i] = 1 + (i * 37 + s) % 1000; ps[i] = i; sl[i] = s; }
+            TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, ctx, NULL) == 0, "context prefill");
+        }
+        for (int s = 0; s < ns; s++) { tk[s] = 7 + s; ps[s] = ctx; sl[s] = s; wt[s] = 1; }
+        n = ns;
+        /* DAVROS_VK_BENCH_CHUNK=c: the step also holds c prompt rows of the
+         * last slot from position 0, as the server's mixed steps do. */
+        const char *cs = getenv("DAVROS_VK_BENCH_CHUNK");
+        int chunk = cs ? atoi(cs) : 0;
+        if (chunk > 0 && ns > 1 && n + chunk <= rows) {
+            n = ns - 1;
+            for (int i = 0; i < chunk; i++) { tk[n] = 1 + i; ps[n] = i; sl[n] = ns - 1; wt[n] = i == chunk - 1; n++; }
+        }
+        free(lg);
+        lg = (float *)malloc((size_t)ns * M->config.vocab_size * sizeof(float));
+    }
     double t[ROUNDS], gt[ROUNDS];
     TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, lg) == 0, "warm-up step");
     if (vk_profiling(vk)) vk_model_profile_report(g, stderr);
@@ -61,8 +90,8 @@ static void bench(VkCtx *vk, LoadedModel *M, int n) {
     }
     qsort(t, ROUNDS, sizeof(double), cmp_d);
     qsort(gt, ROUNDS, sizeof(double), cmp_d);
-    printf("  prefill %d rows: median %.2f ms (min %.2f, max %.2f), %.0f tok/s; gpu median %.2f ms "
-           "(min %.2f, max %.2f)\n", n, t[ROUNDS / 2], t[0], t[ROUNDS - 1], n / t[ROUNDS / 2] * 1e3,
+    printf("  %s %d rows: median %.2f ms (min %.2f, max %.2f), %.0f tok/s; gpu median %.2f ms "
+           "(min %.2f, max %.2f)\n", slots > 0 ? "decode" : "prefill", n, t[ROUNDS / 2], t[0], t[ROUNDS - 1], n / t[ROUNDS / 2] * 1e3,
            gt[ROUNDS / 2], gt[0], gt[ROUNDS - 1]);
     if (vk_profiling(vk)) vk_model_profile_report(g, stdout);
     free(tk); free(ps); free(sl); free(wt); free(lg);
@@ -99,7 +128,10 @@ int main(void) {
     }
     const char *why = vk_model_supported(&M.config, &M.weights, &M.moe_config);
     if (why) printf("  (model not supported on the GPU: %s) skipped\n", why);
-    else bench(vk, &M, n);
+    else {
+        const char *ds = getenv("DAVROS_VK_BENCH_DECODE"), *cs = getenv("DAVROS_VK_BENCH_CTX");
+        bench(vk, &M, n, ds ? atoi(ds) : 0, cs ? atoi(cs) : 512);
+    }
     loaded_model_free(&M);
     threadpool_destroy(tp);
     vk_close(vk);

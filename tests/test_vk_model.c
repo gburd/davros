@@ -24,7 +24,8 @@
  * logit within KV16_MAX_DIFF of the CPU's. Part 9 checks batch invariance
  * on the default decode path (8-bit activations, F16 KV): a row's logits
  * in 16-row steps have the bits of its logits in 1-row steps. Part 10
- * runs a step mixing prompt runs (attn_rows) with a lone row (attn).
+ * runs a step mixing prompt runs (attn_rows) with a lone row (attn). Part
+ * 11 runs steps through the fence waiter (DAVROS_VK_FENCE_WAITER=1).
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -660,6 +661,36 @@ int main(void) {
         free(ref);
         vk_model_free(g8);
         vk_close(vk8);
+    }
+
+    /* 11. The fence waiter (2026-11-20; the path of drivers without
+     * SYNC_FD export, as on an L4): steps through vk_model_forward_begin /
+     * end on a context with the waiter forced on give the logits of the
+     * synchronous steps, bit for bit, and their fds become readable. */
+    if (same) {
+        setenv("DAVROS_VK_FENCE_WAITER", "1", 1);
+        setenv("DAVROS_VK_IDOT", "0", 1);   /* as vk (part 7 turned it on) */
+        VkCtx *vw = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+        unsetenv("DAVROS_VK_FENCE_WAITER");
+        VkModel *gw = vw ? vk_model_create(vw, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err)) : NULL;
+        VkModel *gs = vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err));
+        TEST_ASSERT(vw && gw && gs && vk_has_fence_fd(vw), "a context with the fence waiter");
+        float *a = (float *)malloc((size_t)V * sizeof(float)), *b = (float *)malloc((size_t)V * sizeof(float));
+        int fds = 0, same_bits = 1;
+        for (int p = 0; gw && gs && p < 24; p++) {
+            int slot = 0, fd = -1;
+            unsigned char want = 1;
+            TEST_ASSERT(vk_model_forward(gs, &seq[p], &p, &slot, &want, 1, a) == 0, "synchronous step");
+            TEST_ASSERT(vk_model_forward_begin(gw, &seq[p], &p, &slot, &want, 1, &fd) == 0, "waiter step begin");
+            if (fd >= 0) { fds++; TEST_ASSERT(dv_fence_wait(fd) == 0, "the waiter's fd becomes readable"); }
+            TEST_ASSERT(vk_model_forward_end(gw, b) == 0, "waiter step end");
+            same_bits &= memcmp(a, b, (size_t)V * sizeof(float)) == 0;
+        }
+        printf("  fence waiter: 24 steps, %d fds, logits %s\n", fds, same_bits ? "same bits" : "differ");
+        TEST_ASSERT(fds == 24, "every waiter step hands out an fd");
+        TEST_ASSERT(same_bits, "waiter steps give the synchronous steps' logits");
+        free(a); free(b);
+        vk_model_free(gw); vk_model_free(gs); vk_close(vw);
     }
 
     /* Parts 8 and 9 upload the model again: free this copy first. */

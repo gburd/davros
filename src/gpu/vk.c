@@ -4,6 +4,7 @@
 #include "gpu/vk.h"
 
 #include <vulkan/vulkan.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,12 @@
 #include <time.h>
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <pthread.h>
+#endif
+#if defined(__linux__)
+#include <sys/eventfd.h>
+#include <unistd.h>
 #endif
 
 #define VK_PROF_MAX 4096
@@ -61,6 +68,18 @@ struct VkCtx {
      * fiber on it: xtc_accel_wait_fence). */
     int              fence_fd_ok;
     PFN_vkGetFenceFdKHR get_fence_fd;
+#if defined(__linux__)
+    /* Without SYNC_FD export (NVIDIA's datacenter driver on an L4 offers
+     * OPAQUE_FD only, which is not pollable; 2026-11-20): a waiter thread
+     * of the module waits on the fence and signals an eventfd, the pollable
+     * fd vk_submit_async hands out. One step in flight: one slot. */
+    int              waiter_on;
+    pthread_t        waiter;
+    pthread_mutex_t  wmu;
+    pthread_cond_t   wcv;
+    int              wfd;           /* the armed step's eventfd (the waiter's copy), -1: none */
+    int              wstop;
+#endif
     VkPhysicalDeviceMemoryProperties mem;
     VkPhysicalDeviceProperties props;
     uint32_t         subgroup;
@@ -193,6 +212,89 @@ static int find_mem(const VkCtx *c, uint32_t type_bits, VkMemoryPropertyFlags wa
         if ((type_bits & (1u << i)) && (c->mem.memoryTypes[i].propertyFlags & want) == want) return (int)i;
     return -1;
 }
+
+#if defined(__linux__)
+/* The fence waiter (see VkCtx.waiter_on): takes each armed eventfd, waits
+ * for the context's fence, then makes the fd readable and closes its copy.
+ * The submitter collects only after the fd is readable, so the fence stays
+ * untouched (no reset, no resubmit) while the waiter waits on it. */
+static void *waiter_main(void *arg) {
+    VkCtx *c = (VkCtx *)arg;
+    pthread_mutex_lock(&c->wmu);
+    for (;;) {
+        while (c->wfd < 0 && !c->wstop) pthread_cond_wait(&c->wcv, &c->wmu);
+        if (c->wfd < 0) break;
+        int fd = c->wfd;
+        pthread_mutex_unlock(&c->wmu);
+        /* A device loss or a 60 s timeout signals too: the caller's collect
+         * then reads whatever the step left, as after a failed poll. */
+        (void)vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+        uint64_t one = 1;
+        ssize_t w;
+        do w = write(fd, &one, sizeof(one));
+        while (w < 0 && errno == EINTR);
+        close(fd);
+        pthread_mutex_lock(&c->wmu);
+        c->wfd = -1;
+        pthread_cond_broadcast(&c->wcv);
+    }
+    pthread_mutex_unlock(&c->wmu);
+    return NULL;
+}
+
+/* Starts the waiter where the fence cannot be exported as a sync_file
+ * (DAVROS_VK_FENCE_WAITER=0: never, the step waits in submit as before;
+ * =1: also where it can). */
+static void waiter_start(VkCtx *c) {
+    const char *e = getenv("DAVROS_VK_FENCE_WAITER");
+    c->wfd = -1;
+    if (e && e[0] == '0') return;
+    /* DAVROS_VK_FENCE_WAITER=1 uses the waiter even where SYNC_FD export
+     * works, so a test can run it on any device. */
+    if (e && e[0] == '1') c->fence_fd_ok = 0;
+    if (c->fence_fd_ok) return;
+    pthread_mutex_init(&c->wmu, NULL);
+    pthread_cond_init(&c->wcv, NULL);
+    if (pthread_create(&c->waiter, NULL, waiter_main, c) != 0) {
+        pthread_mutex_destroy(&c->wmu);
+        pthread_cond_destroy(&c->wcv);
+        return;
+    }
+    c->waiter_on = 1;
+}
+
+static void waiter_stop(VkCtx *c) {
+    if (!c->waiter_on) return;
+    pthread_mutex_lock(&c->wmu);
+    c->wstop = 1;
+    pthread_cond_broadcast(&c->wcv);
+    pthread_mutex_unlock(&c->wmu);
+    pthread_join(c->waiter, NULL);
+    pthread_mutex_destroy(&c->wmu);
+    pthread_cond_destroy(&c->wcv);
+    c->waiter_on = 0;
+}
+
+/* Arms the waiter for the step just submitted: an eventfd the caller owns
+ * (*fd_out) and the waiter's dup of it. Returns 0, or -1 (nothing armed:
+ * the caller waits itself). */
+static int waiter_arm(VkCtx *c, int *fd_out) {
+    int fd = eventfd(0, EFD_CLOEXEC);
+    if (fd < 0) return -1;
+    int mine = dup(fd);
+    if (mine < 0) { close(fd); return -1; }
+    pthread_mutex_lock(&c->wmu);
+    while (c->wfd >= 0) pthread_cond_wait(&c->wcv, &c->wmu);   /* the previous step's write */
+    c->wfd = mine;
+    pthread_cond_broadcast(&c->wcv);
+    pthread_mutex_unlock(&c->wmu);
+    *fd_out = fd;
+    return 0;
+}
+#else
+static void waiter_start(VkCtx *c) { (void)c; }
+static void waiter_stop(VkCtx *c) { (void)c; }
+#endif
 
 VkCtx *vk_open(int index, char *err, size_t err_cap) {
     VkCtx *c = (VkCtx *)calloc(1, sizeof(*c));
@@ -402,6 +504,7 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         c->get_fence_fd = (PFN_vkGetFenceFdKHR)vkGetDeviceProcAddr(c->dev, "vkGetFenceFdKHR");
         if (!c->get_fence_fd) c->fence_fd_ok = 0;
     }
+    waiter_start(c);
     if (c->props.limits.timestampComputeAndGraphics) {
         VkQueryPoolCreateInfo bqi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0,
                                       VK_QUERY_TYPE_TIMESTAMP, 2, 0 };
@@ -420,6 +523,7 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
 
 void vk_close(VkCtx *c) {
     if (!c) return;
+    waiter_stop(c);
     if (c->dev) vkDeviceWaitIdle(c->dev);
     if (c->staging) vk_buf_free(c, c->staging);
     if (c->fence) vkDestroyFence(c->dev, c->fence, NULL);
@@ -585,6 +689,13 @@ static int submit(VkCtx *c) {
         c->cur_entry = -1;
     }
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &c->cur, 0, NULL };
+#if defined(__linux__)
+    if (c->waiter_on) {   /* never reset the fence the waiter is waiting on */
+        pthread_mutex_lock(&c->wmu);
+        while (c->wfd >= 0) pthread_cond_wait(&c->wcv, &c->wmu);
+        pthread_mutex_unlock(&c->wmu);
+    }
+#endif
     vkResetFences(c->dev, 1, &c->fence);
     return vkQueueSubmit(c->queue, 1, &si, c->fence) == VK_SUCCESS ? 0 : -1;
 }
@@ -628,10 +739,24 @@ int vk_submit_wait(VkCtx *c) {
     return r == VK_SUCCESS ? 0 : -1;
 }
 
-int vk_has_fence_fd(const VkCtx *c) { return c && c->fence_fd_ok; }
+int vk_has_fence_fd(const VkCtx *c) {
+#if defined(__linux__)
+    if (c && c->waiter_on) return 1;
+#endif
+    return c && c->fence_fd_ok;
+}
 
 int vk_submit_async(VkCtx *c, int *fence_fd) {
     *fence_fd = -1;
+#if defined(__linux__)
+    if (!c->fence_fd_ok && c->waiter_on) {
+        if (submit(c) != 0) return -1;
+        if (waiter_arm(c, fence_fd) == 0) return 0;
+        VkResult r = vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+        if (r == VK_SUCCESS) collect_profile(c);
+        return r == VK_SUCCESS ? 0 : -1;
+    }
+#endif
     if (!c->fence_fd_ok) return vk_submit_wait(c);
     if (submit(c) != 0) return -1;
     /* SYNC_FD export has copy transference: the VkFence is reset by the

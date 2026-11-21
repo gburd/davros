@@ -151,7 +151,7 @@ build/vkmod/%.o: src/%.c
 # The sanitizer flags of a debug build go on the link too (the runtime is
 # the executable's).
 $(VK_MOD): $(VK_MOD_OBJS)
-	$(CC) -shared -o $@ $(VK_MOD_OBJS) $(filter -fsanitize=%,$(CFLAGS)) $(VK_LIBS) -lm
+	$(CC) -shared -o $@ $(VK_MOD_OBJS) $(filter -fsanitize=%,$(CFLAGS)) $(VK_LIBS) -pthread -lm
 
 # Library objects (all sources except cli/main.c)
 LIB_OBJS := $(filter-out build/cli/main.o, $(OBJS))

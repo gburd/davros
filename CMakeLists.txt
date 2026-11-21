@@ -570,7 +570,7 @@ if(DAVROS_VULKAN)
     endif()
     target_compile_definitions(davros-vulkan PRIVATE DAVROS_HAS_VULKAN)
     target_include_directories(davros-vulkan PRIVATE ${VK_SHADERS_INC})
-    target_link_libraries(davros-vulkan PRIVATE Vulkan::Vulkan ${DAVROS_LIBM})
+    target_link_libraries(davros-vulkan PRIVATE Vulkan::Vulkan Threads::Threads ${DAVROS_LIBM})
 endif()
 
 # tools/npu_roundtrip (make npu-roundtrip): the NPU through Level Zero, a
