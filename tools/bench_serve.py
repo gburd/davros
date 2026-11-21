@@ -137,6 +137,34 @@ def make_prompts(n, input_len, seed, tag="", prefix=""):
             for i in range(n)]
 
 
+CODE_SNIPPETS = [
+    "def total(items):\n    result = 0\n    for item in items:\n        if item.price > 0:\n"
+    "            result += item.price * item.count\n    return result\n",
+    "def find(users, name):\n    for user in users:\n        if user.name == name:\n"
+    "            return user\n    return None\n",
+    "class Stack:\n    def __init__(self):\n        self.items = []\n\n    def push(self, item):\n"
+    "        self.items.append(item)\n\n    def pop(self):\n        return self.items.pop()\n",
+    "def parse(line):\n    key, value = line.split('=', 1)\n    key = key.strip()\n"
+    "    value = value.strip()\n    return key, value\n",
+]
+
+
+def make_code_prompts(n, seed, tag=""):
+    """n code-editing prompts (--prompt-set code): a function, then the
+    request to write it again with one name changed, so most of the reply
+    repeats the prompt (the case prompt-lookup speculation is for). Each
+    (level, round) renames to its own word, so no prompt repeats."""
+    rng = random.Random(f"{seed}/{tag}")
+    names = "alpha beta gamma delta omega sigma kappa lambda theta zeta".split()
+    out = []
+    for i in range(n):
+        code = CODE_SNIPPETS[i % len(CODE_SNIPPETS)]
+        new = f"{rng.choice(names)}_{tag.replace('-', '')}{i}"
+        out.append(f"# Request {tag}{i}\n{code}\n# The same code with every variable and function "
+                   f"name given the prefix {new}_, otherwise unchanged:\n")
+    return out
+
+
 def shared_prefix(n_words, seed):
     """One fixed text of n_words words that every prompt of a run starts with
     (--prefix-len): a system prompt, so a server's prefix cache can reuse its
@@ -179,7 +207,7 @@ async def count_tokens(session, kind, base, text):
     return len(d.get("tokens", []))
 
 
-async def run_level(erf, kind, base, prompts, conc, output_len):
+async def run_level(erf, kind, base, prompts, conc, output_len, extra_body=None):
     import aiohttp
     fn = erf.async_request_openai_completions
     sem = asyncio.Semaphore(conc)
@@ -195,7 +223,8 @@ async def run_level(erf, kind, base, prompts, conc, output_len):
         async def one(p):
             async with sem:
                 inp = erf.RequestFuncInput(prompt=p, api_url=base + "/v1/completions", prompt_len=0,
-                                           output_len=output_len, model="m", ignore_eos=True)
+                                           output_len=output_len, model="m", ignore_eos=True,
+                                           extra_body=extra_body)
                 return await fn(inp, session)
         t0 = time.perf_counter()
         outs = await asyncio.gather(*(one(p) for p in prompts))
@@ -307,7 +336,8 @@ def scrape_davros(base):
     want = ("davros_device_busy_seconds_total", "davros_device_idle_with_work_seconds_total",
             "davros_gpu_busy_seconds_total", "davros_simd_pool_dispatch_seconds_total",
             "davros_simd_pool_barrier_seconds_total", "davros_gpu_step_gap_seconds_sum",
-            "davros_gpu_step_gap_seconds_count")
+            "davros_gpu_step_gap_seconds_count", "davros_spec_proposed_total",
+            "davros_spec_accepted_total")
     out = {}
     try:
         with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
@@ -342,7 +372,9 @@ def util_cell(rs):
             ("davros_gpu0_busy_frac", "gpu0 thread %.0f%%", 100),
             ("davros_cpu0_part_frac", "cpu part %.0f%%", 100), ("davros_gpu0_part_frac", "gpu part %.0f%%", 100),
             ("davros_idle_with_work_frac", "idle-w/work %.1f%%", 100), ("davros_gpu_step_gap_ms_mean", "gap %.2f ms", 1),
-            ("davros_simd_barrier_frac", "barrier %.0f%%", 100)]
+            ("davros_simd_barrier_frac", "barrier %.0f%%", 100),
+            ("davros_spec_accept_frac", "drafts kept %.0f%%", 100),
+            ("davros_spec_accepted_per_tok", "draft tokens %.0f%%", 100)]
     parts = []
     for k, fmt, scale in keys:
         vals = [r.get("util", {}).get(k) for r in rs]
@@ -371,6 +403,9 @@ def main():
     ap.add_argument("--gpu", action="store_true", help="model on the GPU for every server (davros --device vulkan, llama -ngl 99)")
     ap.add_argument("--hf-model", default="", help="Hugging Face checkpoint directory for the vllm/sglang/trtllm kinds")
     ap.add_argument("--davros-args", default="", help="extra davros flags, e.g. \"--placement data\"")
+    ap.add_argument("--prompt-set", default="random", choices=("random", "code"),
+                    help="random words (default) or code-editing prompts whose reply repeats the prompt")
+    ap.add_argument("--extra-body", default="", help='JSON merged into every request, e.g. \'{"speculative": true}\'')
     ap.add_argument("--prefix-len", type=int, default=0,
                     help="words of one shared system prompt before every prompt (prefix-cache runs)")
     a = ap.parse_args()
@@ -435,10 +470,14 @@ def main():
                 asyncio.run(run_level(erf, kind, base, warm, 1, 8))   # warm-up
                 for conc in levels:
                     # same prompts for every server in a round, new ones per level and round
-                    prompts = make_prompts(a.requests, a.input_len, a.seed, f"r{rnd}c{conc}-", prefix)
+                    if a.prompt_set == "code":
+                        prompts = make_code_prompts(a.requests, a.seed, f"r{rnd}c{conc}-")
+                    else:
+                        prompts = make_prompts(a.requests, a.input_len, a.seed, f"r{rnd}c{conc}-", prefix)
                     m0 = scrape_davros(base) if kind == "davros" else {}
                     with UtilSampler(proc.pid, a.gpu) as us:
-                        r = asyncio.run(run_level(erf, kind, base, prompts, conc, a.output_len))
+                        r = asyncio.run(run_level(erf, kind, base, prompts, conc, a.output_len,
+                                                  json.loads(a.extra_body) if a.extra_body else None))
                     r["util"] = us.result()
                     if kind == "davros":
                         m1 = scrape_davros(base)
@@ -451,6 +490,11 @@ def main():
                                 k = "davros_%s_%s_seconds_total" % (dev, what)
                                 if k in d:
                                     r["util"]["davros_%s_%s_frac" % (dev, what)] = round(d[k] / w, 3)
+                        if d.get("davros_spec_proposed_total"):
+                            r["util"]["davros_spec_accept_frac"] = round(
+                                d["davros_spec_accepted_total"] / d["davros_spec_proposed_total"], 3)
+                            r["util"]["davros_spec_accepted_per_tok"] = round(
+                                d["davros_spec_accepted_total"] / max(1, r["output_tok_s"] * r["wall_s"]), 3)
                         if "davros_gpu_busy_seconds_total" in d:
                             r["util"]["davros_gpu_busy_frac"] = round(d["davros_gpu_busy_seconds_total"] / w, 3)
                         if "davros_device_idle_with_work_seconds_total" in d:

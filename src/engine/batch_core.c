@@ -878,8 +878,11 @@ static int plan(BatchCore *bc, int gi) {
             if (n <= 0) { count[pick] = -1; continue; }
             int d = 0;
             if (pass == 0) {
+                /* Draft rows fill the step up to spec_max_rows: past it a
+                 * row costs more step time than its expected token saves. */
+                int lim = bc->opt.spec_max_rows > 0 && bc->opt.spec_max_rows < cap ? bc->opt.spec_max_rows : cap;
                 decoders--;
-                d = plan_drafts(bc, gr, pick, rows, cap - rows - 1 - decoders);
+                d = plan_drafts(bc, gr, pick, rows, lim - rows - 1 - decoders);
             }
             for (int k = 0; k < n + d; k++) {
                 gr->row_state[rows + k] = bc->slots[pick].s;
@@ -1480,6 +1483,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     }
     bc->slots = (Slot *)calloc((size_t)n, sizeof(Slot));
     if (bc->opt.spec_tokens < 0) bc->opt.spec_tokens = 0;
+    trace = getenv("DAVROS_SPEC_MAX_ROWS");   /* measuring the crossover */
+    if (trace && atoi(trace) > 0) bc->opt.spec_max_rows = atoi(trace);
     bc->logits_rows = n;   /* one per slot; draft rows grow it (step_cpu) */
     bc->logits = (float *)malloc((size_t)n * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */

@@ -111,6 +111,11 @@ typedef struct {
      * rows a job may add after its decode row in one step (its
      * GenerationParams.spec_tokens, up to this). 0: none. */
     int        spec_tokens;
+    /* Draft rows only while the step holds fewer rows than this (its
+     * decode rows still to plan counted): beyond it the rows cost more
+     * than they save (measured per device). 0: up to max_batch_rows.
+     * DAVROS_SPEC_MAX_ROWS overrides it. */
+    int        spec_max_rows;
 } BatchCoreOptions;
 
 /* 2026-11-17: 16 positions per block, as vLLM's CPU default; measured
