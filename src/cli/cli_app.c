@@ -34,6 +34,7 @@ struct CliApp {
     int           exit_code;
     unsigned long jobs;          /* public ids: "cli-<n>" */
     UpdateSvr    *update;        /* CliAppModel.update */
+    KvStore      *kv_store;      /* CliAppModel.kv_store */
     UpdateInfo   *update_info;
     int           update_checking;  /* a check was in flight when the mode returned */
 };
@@ -232,7 +233,7 @@ static int app_start(CliApp *app) {
     app->sh.loop = loop;
     app->sh.reg = xtc_app_registry(app->app);
     device_worker_set_loop(app->sh.device[0], loop);
-    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
     int n = 1;
     kids[0].name = kids[0].reg_name = "engine";
     kids[0].fn = engine_main;
@@ -245,6 +246,14 @@ static int app_start(CliApp *app) {
         kids[1].arg = &app->update->child;
         kids[1].policy = XTC_RESTART_TRANSIENT;
         n = 2;
+    }
+    if (app->kv_store && kvstore_enabled(app->kv_store)) {
+        kvstore_prepare(app->kv_store, app->sh.reg);
+        kids[n].name = kids[n].reg_name = "kvstore";
+        kids[n].fn = xtc_svr_child_main;
+        kids[n].arg = &app->kv_store->child;
+        kids[n].policy = XTC_RESTART_TRANSIENT;
+        n++;
     }
     xtc_pid_t pid;
     if (xtc_app_start(app->app, kids, n) != XTC_OK ||
@@ -271,6 +280,7 @@ int cli_app_run(const CliAppModel *m, CliModeFn mode, void *arg) {
     app->exit_code = 1;
     app->update = m->update_info ? m->update : NULL;
     app->update_info = m->update_info;
+    app->kv_store = m->kv_store;
     sh->device[0] = device_worker_start("cpu0");
     int ok = sh->device[0] && sigint_install() == 0 && app_start(app) == 0;
     if (ok) (void)xtc_app_run(app->app);

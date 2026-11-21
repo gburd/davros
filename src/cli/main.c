@@ -20,6 +20,9 @@
 #include "memory/mapped_file.h"
 #include "memory/aligned_alloc.h"
 #include "kv_cache/kv_strategy.h"
+#include "kv_cache/kvstore.h"
+#include "kv_cache/kv_quant_ops.h"
+#include "kv_cache/prompt_store.h"
 #include "threading/thread_pool.h"
 #include "threading/cpu_probe.h"
 #include "tokenizer/tokenizer.h"
@@ -455,6 +458,27 @@ static int one_shot_mode(CliApp *app, void *arg) {
         return 1;
     }
     return 0;
+}
+
+/* --kv-disk-dir for the REPL: a store keyed as the server keys it (the
+ * model file's name, the shape, the LoRA adapter), where the KV is F32
+ * generic rows (prompt_store_supported). Off otherwise (k disabled). */
+static void repl_kv_setup(KvStore *k, const CliArgs *a, const Config *p, const RunState *s,
+                          const MoEConfig *mc) {
+    KvDiskModel m;
+    memset(&m, 0, sizeof(m));
+    int ok = a->kv_disk_dir && *a->kv_disk_dir && s->key_cache && s->kv_type == KV_TYPE_F32 &&
+             prompt_store_supported(mc) && !dist_plan_active();
+    if (ok) {
+        const char *base = strrchr(a->model_path, '/');
+        kv_disk_model(&m, p, base ? base + 1 : a->model_path,
+                      s->active_lora ? (uint64_t)s->active_lora->id : 0);
+    } else if (a->kv_disk_dir && *a->kv_disk_dir) {
+        fprintf(stderr, "[kv-disk] --kv-disk-dir is ignored: this model's KV cache (or --kv-type) "
+                        "has no F32 rows to checkpoint\n");
+    }
+    (void)kvstore_init(k, ok ? a->kv_disk_dir : NULL, (uint64_t)a->kv_disk_mb << 20, &m,
+                       a->prompt_cache_min_tokens);
 }
 
 /* The REPL as the CLI app's mode. */
@@ -1295,13 +1319,13 @@ int main(int argc, char **argv) {
     /* Execution Mode */
     if (args.embed_text) {
         EmbedRun er = { &args, &p, &w, &mc, s, &t, tp, 1 };
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL };
         exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, embed_mode, &er) : 1;
     } else if (args.perplexity_file) {
         PplRun pr;
         memset(&pr, 0, sizeof(pr));
         pr.args = &args; pr.p = &p; pr.w = &w; pr.s = s; pr.mc = &mc; pr.t = &t; pr.tp = tp;
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL };
         exit_code = rt_err == 0 ? cli_app_run(&cm, perplexity_mode, &pr) : 1;
     } else if (args.watermark_detect) {
         /* Phase 33: offline watermark detection — tokenize the text with this
@@ -1456,14 +1480,21 @@ int main(int argc, char **argv) {
         printf("\n");
         OneShot os = { &args, &p, &w, s, &mc, &t, tp, draft_active ? &draft_model : NULL,
                        prm.loaded ? &prm : NULL, dist_active, { &args, &p, &w, s, &mc, &t, tp } };
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL, NULL };
         exit_code = rt_err == 0 ? cli_app_run(&cm, one_shot_mode, &os) : 1;
         printf("\n");
     } else {
         ReplRun rr = { &args, &p, &w, s, &mc, &t, tp, rag_ok ? &rag : NULL,
                        draft_active ? &draft_model : NULL, { &args, &p, &w, s, &mc, &t, tp } };
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL };
+        /* --kv-disk-dir: the REPL's /save and /load, and its turns'
+         * checkpoints, on the same store as the server's (ROADMAP 3.15). */
+        static KvStore repl_kv;
+        repl_kv_setup(&repl_kv, &args, &p, s, &mc);
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL,
+                           kvstore_enabled(&repl_kv) ? &repl_kv : NULL };
+        args.kv_store = cm.kv_store;
         exit_code = rt_err == 0 ? cli_app_run(&cm, repl_mode, &rr) : 1;
+        kvstore_fini(&repl_kv);
     }
 
     if (dist_active) dist_plan_close(&dist_plan);

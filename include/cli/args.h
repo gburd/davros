@@ -191,6 +191,7 @@ typedef struct {
     int    prompt_cache_min_tokens; /* --prompt-cache-min-tokens <N> (32)       */
     char  *kv_disk_dir;        /* --kv-disk-dir <dir>: KV checkpoints (ROADMAP 3.15) */
     int    kv_disk_mb;         /* --kv-disk-mb <N>: their budget (4096)           */
+    struct KvStore *kv_store;  /* the REPL's store when --kv-disk-dir applies (main.c) */
     bool   prompt_cache;       /* --prompt-cache on|off: server KV prefix reuse
                                   default (on)                                  */
 } CliArgs;

@@ -26,6 +26,7 @@
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer.h"
 #include "update/update_svr.h"
+#include "kv_cache/kvstore.h"
 
 typedef struct CliApp CliApp;
 
@@ -57,6 +58,9 @@ typedef struct {
      * it (its answer would have landed in the cache for the next run). */
     UpdateSvr                *update;
     UpdateInfo               *update_info;
+    /* The disk KV checkpoints (--kv-disk-dir, ROADMAP 3.15), or NULL: a
+     * kvstore_init'ed store run as the app's "kvstore" child. */
+    struct KvStore           *kv_store;
 } CliAppModel;
 
 /* Call davros_rt_init() first. Starts the app, runs mode(app, arg) on its request

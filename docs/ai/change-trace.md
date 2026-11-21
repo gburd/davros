@@ -303,6 +303,25 @@
   95/343/1057. Both builds `-dirty`; what was uncommitted is not recorded.
   Report docs/reports/serve-l4-cuda-2026-11-21.md, data benchmark_results/serve_cuda_2026-11-21.
 - tools/bench_serve.py: a `davros-cuda` server kind.
+### 2026-11-21 — Files through libxtc, disk KV checkpoints, a multi-turn REPL (wip/w2-io)
+
+- ROADMAP 2.12: `runtime/file_io.c` (whole-file read and atomic replace with xtc_fs + xtc_aio)
+  serves `--static-dir` files from the request proc (no blocking-pool hop; `pool_static` gone)
+  and the config saves, which now run on the "config" xtc_svr's own proc with kills masked per
+  save; `g_save_lock` is gone (the restarted-server overlap it guarded cannot happen when the
+  killed server finishes its save before it unwinds). The save fdatasyncs before the rename.
+- ROADMAP 3.15: `kv_cache/kv_disk.c` (one file per checkpoint: header with KV_DISK_ABI 1,
+  text, tokens, per-64-position hashes, F32 rows position-major; decaying hit counts, 6 h
+  half-life; shared-directory safe via temp+rename and mtime rescans) and `kv_cache/kvstore.c`
+  (the "kvstore" xtc_svr that owns it; static app child that waits for the engine's DOWN on a
+  drain). Hooks: gen_session (text-prefix token rebuild in prepare, load in start for
+  contiguous states, checkpoint once the prompt's last row is computed), batch_core
+  (`slot_load_disk` after the block-cache match on a paged slot), PromptStore eviction
+  spill, `EngineShared.on_drained` for shutdown checkpoints. Flags `--kv-disk-dir`,
+  `--kv-disk-mb`. Tests: test_kv_disk (51), tests/e2e_kv_disk.sh (16).
+- REPL: multi-turn (chat template renders the history, a prefix cache keeps the KV across
+  turns, `/clear`, oldest turns left out to fit the context with a notice), `/save` and
+  `/load` on the same store. tests/e2e_repl_session.sh (13).
 
 ### 2026-11-20 — CPU kernels: ARM NEON for every hot quant, native K-quants (wip/w1-cpu)
 
