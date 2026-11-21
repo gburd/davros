@@ -29,6 +29,12 @@
 - PPL against llama.cpp run with F32 KV (`-ctk f32 -ctv f32 -fa off`, as davros keeps it):
   +0.27 % (ctx 256), +0.63 % (512), −1.7 % (1024). llama.cpp's default F16 KV scores 2-7 %
   lower than either at those lengths on this model.
+- Follow-up: llama.cpp's own PPL on this model moves 2.6 % with its ubatch size (ctx 512, 2
+  chunks: 233.87 at -ub 512, 227.90 at -ub 1; davros 229.05). Top-5 log-probabilities after
+  127, 128, 129, 300, 600 and 1000 tokens: same top token everywhere, davros within about the
+  spread between llama.cpp's -ub 1 and -ub 512 runs, nothing that changes at the 128-token
+  window boundary. Treated as rounding (MXFP4 x Q8_0 activations, F32 accumulate order), not
+  a missing operation.
 
 ### 2026-11-20 — Phi-3/3.5/4 and the gpt-4o pre-tokenizer (wip/w1-models)
 
