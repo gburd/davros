@@ -1,0 +1,124 @@
+#ifndef DAVROS_KV_CACHE_KV_DISK_H
+#define DAVROS_KV_CACHE_KV_DISK_H
+
+/*
+ * kv_cache/kv_disk — the disk KV checkpoint store (ROADMAP 3.15, after
+ * ds4's ds4_kvstore; docs/research/ds4-dwarfstar.md §4.3-4.4).
+ *
+ * A checkpoint is the F32 K and V rows of a token sequence's positions
+ * [0, n) for every layer and KV head of the generic dense/GQA cache, with
+ * the tokens and, when known, the rendered text they encode. Each lives in
+ * a file of its own, <dir>/<16 hex digits>.dvkv, named by a hash of the
+ * model key and the text (or the tokens), and holds:
+ *
+ *   header (KvDiskHeader, fixed size; the payload ABI KV_DISK_ABI)
+ *   text   (text_len bytes, no NUL)
+ *   tokens (n_tokens int32)
+ *   chunk hashes (one uint64 per KV_DISK_CHUNK positions of the payload)
+ *   payload, from a 64-byte aligned offset: position-major, position p's
+ *     K rows ([layer][kv_head][head_dim]) then its V rows, so the first m
+ *     positions are one contiguous read.
+ *
+ * The header's meta_hash covers the text, the tokens and the chunk table;
+ * each chunk hash covers its positions' rows. A file whose magic, ABI,
+ * size or meta_hash is wrong is removed when the directory is scanned; a
+ * chunk whose hash is wrong is found when it is loaded, and the file is
+ * removed then. Files appear only by rename from a temp file of their own
+ * (".tmp-" prefix), so a reader never sees a half-written one, and two
+ * stores (two servers) can share a directory: each rescans it when the
+ * directory's mtime changes, and the byte budget covers every file in it.
+ *
+ * Each checkpoint counts its hits; a hit count decays with a half-life of
+ * KV_DISK_HALF_LIFE_S, and when a new checkpoint needs room the file with
+ * the lowest decayed count goes first (the oldest on a tie). A checkpoint
+ * whose tokens extend an older one of the same model replaces it.
+ *
+ * File I/O uses xtc_fs and xtc_aio: on a proc a read or write parks the
+ * fiber; off a loop it runs inline. Not thread-safe: one owner (the
+ * kvstore proc, kv_cache/kvstore.h) calls every function.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "core/config.h"
+#include "core/run_state.h"
+
+#define KV_DISK_ABI         1
+#define KV_DISK_CHUNK       64            /* positions per chunk hash */
+#define KV_DISK_HALF_LIFE_S (6 * 3600)
+
+/* The model a store serves: checkpoints of other models in the directory
+ * count against the budget but never match. */
+typedef struct {
+    uint64_t key;          /* identity of the weights (model id, shape, LoRA) */
+    int      n_layers;
+    int      n_kv_heads;
+    int      head_dim;
+} KvDiskModel;
+
+typedef enum {
+    KV_DISK_COLD = 1,      /* a cold prompt prefill */
+    KV_DISK_EVICT,         /* a prompt snapshot leaving memory */
+    KV_DISK_SHUTDOWN,      /* the server stopping */
+    KV_DISK_SESSION        /* a REPL turn */
+} KvDiskReason;
+
+/* A checkpoint to write. kv holds n_tokens positions in the payload layout
+ * (kv_disk_bytes_per_pos bytes each). text may be NULL. */
+typedef struct {
+    char   *text;
+    size_t  text_len;
+    int    *tokens;
+    int     n_tokens;
+    float  *kv;
+    int     reason;
+} KvDiskCkpt;
+
+typedef struct KvDisk KvDisk;
+
+typedef struct {
+    int       entries;     /* checkpoints of this model */
+    uint64_t  bytes;       /* every file in the directory */
+    long long writes, hits, misses, evictions, corrupt;
+} KvDiskStats;
+
+/* Bytes one position takes in the payload (K and V, every layer and head). */
+size_t kv_disk_bytes_per_pos(const KvDiskModel *m);
+
+/* Opens (creating) dir with a budget of budget_bytes for every file in it,
+ * and scans it. Returns 0, or -1 when dir cannot be created or read. */
+int  kv_disk_open(KvDisk **out, const char *dir, uint64_t budget_bytes, const KvDiskModel *m);
+void kv_disk_close(KvDisk *d);
+
+/* Writes c (now_s: seconds since the epoch), replacing checkpoints it
+ * extends and evicting others to fit. Returns 0, or -1 when it does not
+ * fit the budget or the write failed (nothing left behind). */
+int  kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s);
+
+/* The checkpoint sharing the longest token prefix with tokens[0..n),
+ * at most max positions of it: returns the match (0: none) and its id. */
+int  kv_disk_match_tokens(KvDisk *d, const int *tokens, int n, int max, int *id);
+
+/* The longest checkpoint whose text is a prefix of text[0..len): returns
+ * its token count (0: none), with a malloc'd copy of its tokens in *tokens
+ * and its text length in *text_len. */
+int  kv_disk_match_text(KvDisk *d, const char *text, size_t len, int **tokens, size_t *text_len);
+
+/* Reads positions [0, n) of checkpoint id into a malloc'd *kv (payload
+ * layout) and counts a hit. Returns 0; -1 when the file is gone or
+ * corrupt (it is removed and forgotten). */
+int  kv_disk_load(KvDisk *d, int id, int n, float **kv, int64_t now_s);
+
+void kv_disk_stats(const KvDisk *d, KvDiskStats *st);
+
+/* Payload rows to and from a RunState's generic F32 KV cache (contiguous
+ * or paged: kv_row), positions [from, to): gather fills kv (positions
+ * [0, to - from) of the payload), scatter writes them back. */
+void kv_disk_gather(const KvDiskModel *m, const RunState *s, int from, int to, float *kv);
+void kv_disk_scatter(const KvDiskModel *m, RunState *s, int from, int to, const float *kv);
+
+/* The model description for cfg (key: hash of id, the shape and extra). */
+void kv_disk_model(KvDiskModel *m, const Config *cfg, const char *id, uint64_t extra);
+
+#endif /* DAVROS_KV_CACHE_KV_DISK_H */
