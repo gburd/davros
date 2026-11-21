@@ -100,10 +100,13 @@ def server_cmd(kind, binary, model, port, threads, parallel, ctx, gpu=False, hf_
         if not hf_model:
             raise SystemExit(f"--server {kind} needs --hf-model (a local Hugging Face checkpoint)")
         return docker_cmd(kind, binary, hf_model, port, parallel, ctx)
-    if kind == "davros":
+    if kind in ("davros", "davros-cuda"):
+        # davros-cuda: the same binary with --device cuda (davros-cuda.so), so one
+        # run compares the two GPU modules.
+        dev = "cuda" if kind == "davros-cuda" else "vulkan"
         return [binary, "--model", model, "--server", "--port", str(port), "--threads", str(threads),
                 "--parallel", str(parallel), "--queue-size", "1024", "--web-ui", "off", "--metrics",
-                "--no-update-check", "--ctx-size", str(ctx)] + (["--device", "vulkan"] if gpu else []) + (extra or [])
+                "--no-update-check", "--ctx-size", str(ctx)] + (["--device", dev] if gpu else []) + (extra or [])
     if kind == "llama":
         return [binary, "-m", model, "--port", str(port), "-t", str(threads), "-np", str(parallel),
                 "-c", str(ctx * parallel), "--host", "127.0.0.1", "--no-webui"] + (["-ngl", "99"] if gpu else [])
@@ -389,7 +392,7 @@ def main():
     ap.add_argument("--vllm", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--server", action="append", required=True, help="kind:binary (davros|llama)")
+    ap.add_argument("--server", action="append", required=True, help="kind:binary (davros|davros-cuda|llama|vllm|sglang|trtllm)")
     ap.add_argument("--cpus", default="")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--parallel", type=int, default=4)
@@ -453,7 +456,7 @@ def main():
         for kind, binary in order:
             port = free_port()
             cmd = server_cmd(kind, binary, a.model, port, a.threads, a.parallel, a.ctx, a.gpu, a.hf_model,
-                             a.davros_args.split() if kind == "davros" else None)
+                             a.davros_args.split() if kind.startswith("davros") else None)
             if a.cpus and kind not in DOCKER_KINDS:
                 cmd = ["taskset", "-c", a.cpus] + cmd
             log = open(os.path.join(a.out, f"{kind}.log"), "a")
@@ -474,12 +477,12 @@ def main():
                         prompts = make_code_prompts(a.requests, a.seed, f"r{rnd}c{conc}-")
                     else:
                         prompts = make_prompts(a.requests, a.input_len, a.seed, f"r{rnd}c{conc}-", prefix)
-                    m0 = scrape_davros(base) if kind == "davros" else {}
+                    m0 = scrape_davros(base) if kind.startswith("davros") else {}
                     with UtilSampler(proc.pid, a.gpu) as us:
                         r = asyncio.run(run_level(erf, kind, base, prompts, conc, a.output_len,
                                                   json.loads(a.extra_body) if a.extra_body else None))
                     r["util"] = us.result()
-                    if kind == "davros":
+                    if kind.startswith("davros"):
                         m1 = scrape_davros(base)
                         d = {k: m1[k] - m0.get(k, 0.0) for k in m1}
                         w = us.wall
