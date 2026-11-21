@@ -9,8 +9,19 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include "api/static_assets.h"
+#include "runtime/xtc_rt.h"
+#include <sys/stat.h>
+
+static int mkdir_p_ok(const char *p) { return mkdir(p, 0700) == 0; }
+
+#include <xtc.h>
+#include <xtc_loop.h>
+#include <xtc_proc.h>
 
 #define PASS(name)  printf("[PASS] %s\n", name)
 #define FAIL(name, msg) do { printf("[FAIL] %s: %s\n", name, msg); g_failures++; } while(0)
@@ -92,6 +103,87 @@ static void test_normal_paths_still_allowed(void) {
     PASS("normal_paths_still_allowed");
 }
 
+/* --static-dir: a file read through xtc_aio (on a proc it parks the fiber)
+ * comes back whole, with its MIME type; a missing asset is a 404. */
+typedef struct { const char *dir; const char *path; int status; char resp[1 << 18]; size_t n; xtc_loop_t *loop; } DiskCase;
+
+static void disk_serve(DiskCase *dc) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { dc->status = -1; return; }
+    ServerConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.static_dir = (char *)dc->dir;
+    dc->status = static_assets_serve(sv[0], dc->path, &cfg, NULL);
+    close(sv[0]);
+    dc->n = 0;
+    ssize_t r;
+    while (dc->n < sizeof(dc->resp) - 1 && (r = read(sv[1], dc->resp + dc->n, sizeof(dc->resp) - 1 - dc->n)) > 0)
+        dc->n += (size_t)r;
+    dc->resp[dc->n] = '\0';
+    close(sv[1]);
+}
+
+static void disk_proc(void *arg) {
+    DiskCase *dc = (DiskCase *)arg;
+    disk_serve(dc);
+    (void)xtc_loop_stop(dc->loop);
+}
+
+static void test_disk_mode(void) {
+    char tdir[256];
+    const char *base = getenv("TMPDIR");
+    snprintf(tdir, sizeof(tdir), "%s/static-XXXXXX", base && *base ? base : "/tmp");
+    char *d = mkdtemp(tdir);
+    if (!d) { FAIL("disk_mode", "mkdtemp"); return; }
+    char p[512];
+    snprintf(p, sizeof(p), "%s/assets", d);
+    (void)mkdir_p_ok(p);
+    snprintf(p, sizeof(p), "%s/assets/app.js", d);
+    FILE *f = fopen(p, "wb");
+    if (!f) { FAIL("disk_mode", "write app.js"); return; }
+    for (int i = 0; i < 20000; i++) fputs("x=1;\n", f);   /* 100 000 bytes */
+    fclose(f);
+
+    static DiskCase dc;
+    dc.dir = d;
+    dc.path = "/assets/app.js";
+    disk_serve(&dc);   /* off a loop: the reads run inline */
+    int ok = dc.status == 200 && strstr(dc.resp, "Content-Type: application/javascript") &&
+             strstr(dc.resp, "Content-Length: 100000\r\n");
+    const char *body = strstr(dc.resp, "\r\n\r\n");
+    ok = ok && body && dc.n - (size_t)(body + 4 - dc.resp) == 100000 && strncmp(body + 4, "x=1;", 4) == 0;
+    if (!ok) FAIL("disk_mode", "off-loop read"); else PASS("disk_mode off a loop");
+
+    /* On a proc: xtc_aio parks the fiber (io_uring natively, or the pool). */
+    davros_rt_init();
+    xtc_loop_t *loop = NULL;
+    xtc_pid_t pid;
+    memset(dc.resp, 0, sizeof(dc.resp));
+    dc.status = 0;
+    if (xtc_loop_create(&loop) != XTC_OK) { FAIL("disk_mode", "loop"); return; }
+    dc.loop = loop;
+    (void)xtc_proc_spawn(loop, disk_proc, &dc, NULL, &pid);
+    (void)xtc_loop_run(loop);
+    xtc_loop_destroy(loop);
+    body = strstr(dc.resp, "\r\n\r\n");
+    ok = dc.status == 200 && body && dc.n - (size_t)(body + 4 - dc.resp) == 100000;
+    if (!ok) FAIL("disk_mode", "read on a proc"); else PASS("disk_mode on a proc");
+
+    dc.path = "/assets/missing.js";
+    disk_serve(&dc);
+    if (dc.status != 404 || !strstr(dc.resp, "404")) FAIL("disk_mode", "missing asset");
+    else PASS("disk_mode missing asset 404");
+    dc.path = "/assets";   /* a directory is not a file */
+    disk_serve(&dc);
+    if (dc.status != 404) FAIL("disk_mode", "directory"); else PASS("disk_mode directory 404");
+
+    remove(p);
+    snprintf(p, sizeof(p), "%s/assets", d);
+    rmdir(p);
+    rmdir(d);
+    davros_rt_shutdown();
+}
+
 int main(void) {
     printf("=== Phase 22.2 Static Assets Tests ===\n");
     test_exact_match_root();
@@ -101,6 +193,7 @@ int main(void) {
     test_empty_manifest_no_crash();
     test_path_traversal_rejected();
     test_normal_paths_still_allowed();
+    test_disk_mode();
 
     printf("\n");
     if (g_failures == 0) { printf("=== All static assets tests passed ===\n"); return 0; }

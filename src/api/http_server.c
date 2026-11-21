@@ -3187,14 +3187,6 @@ static char *read_request(Conn *c, size_t *total_out) {
     return buf;
 }
 
-static int pool_static(void *arg) {
-    void **a = (void **)arg;
-    Conn *c = (Conn *)a[0];
-    *(int *)a[3] = static_assets_serve_dl(c->fd, (const char *)a[1], &c->ctx->server_config,
-                                          (const char *)a[2], io_deadline(c->ctx));
-    return 0;
-}
-
 static void handle_connection(Conn *c) {
     ApiContext *ctx = c->ctx;
     size_t total = 0;
@@ -3311,14 +3303,9 @@ static void handle_connection(Conn *c) {
         /* Web UI (Phase 22.2): "/" and files under "/assets/", after every
          * API route so nothing above is shadowed. Other unmatched GETs fall
          * through here for client-side SPA routing. Files from --static-dir
-         * are read on the blocking pool. */
-        if (ctx->server_config.static_dir) {
-            void *a[4] = { c, req.path, extra_headers, &status };
-            if (run_on_pool(pool_static, a) != 0) status = pool_busy(c, extra_headers);
-        } else {
-            status = static_assets_serve_dl(c->fd, req.path, &ctx->server_config, extra_headers,
-                                            io_deadline(ctx));
-        }
+         * are read with xtc_aio, which parks this proc, not a pool thread. */
+        status = static_assets_serve_dl(c->fd, req.path, &ctx->server_config, extra_headers,
+                                        io_deadline(ctx));
     } else {
         status = 404;
         send_error_ex(c, 404, "Not found", extra_headers);
