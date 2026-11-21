@@ -432,7 +432,6 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
         }
     }
     if (gp->stats) gp->stats->cached_tokens = start_step;
-    g->start_step = start_step;
 
     /* prev_token at the start of step k is the token being forwarded at k
      * (for k >= 1) — see the end-of-step update in gen_session_consume. */
@@ -683,15 +682,14 @@ static int sampling_writes_logits(const GenSession *g, int below_min) {
 }
 
 /* Once the prompt's last row is in the KV (its logits about to be
- * sampled): when this session computed a good part of its prompt itself
- * (at least --prompt-cache-min-tokens positions and a quarter of the
- * prompt), the prompt's KV goes to the disk store, with the rendered text
- * when there is one. A checkpoint that extends an earlier one (the next
- * turn of a conversation) replaces it. Written now, not when the session
- * ends, so a request cut off by an engine restart finds it when retried. */
+ * sampled), the prompt's KV is offered to the disk store, with the
+ * rendered text when there is one; the store takes it when it adds enough
+ * to what it holds (kvstore_put_state). A checkpoint that extends an
+ * earlier one (a later turn of a conversation) replaces it. Offered now,
+ * not when the session ends, so a request cut off by an engine restart
+ * finds it when retried. */
 static void prompt_checkpoint(GenSession *g) {
-    int computed = g->n_prompt - g->start_step;
-    if (computed * 4 < g->n_prompt || g->pcache->n != g->n_prompt) return;
+    if (g->pcache->n != g->n_prompt) return;
     (void)kvstore_put_state(g->kvs, g->s, g->pcache->tokens, g->n_prompt, g->rendered,
                             g->rendered_len, g->rendered ? g->n_prompt : 0, KV_DISK_COLD);
 }

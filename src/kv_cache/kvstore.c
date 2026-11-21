@@ -16,8 +16,8 @@
  *   'P' cast: KvDiskCkpt * (the server owns it)
  *   'T' call: KvTextReq, reply KvTextRep
  *   'L' call: KvLoadReq, reply KvLoadRep
- *   'C' call: KvLoadReq (have, max unused), reply int: 1 when a checkpoint
- *       already holds all of tokens[0..n)
+ *   'C' call: KvLoadReq (have, max unused), reply int: the longest prefix
+ *       of tokens[0..n) a checkpoint holds
  * Pointers travel in the messages: client and server share the process,
  * and every call waits for its reply (no timeout), so what a request
  * points at outlives its handling. */
@@ -104,8 +104,8 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
         KvLoadReq r;
         memcpy(&r, req, sizeof(r));
         int id = -1;
-        int covered = k->disk && kv_disk_match_tokens(k->disk, r.tokens, r.n, r.n, &id) == r.n;
-        (void)xtc_svr_reply(call, &covered, sizeof(covered));
+        int held = k->disk ? kv_disk_match_tokens(k->disk, r.tokens, r.n, r.n, &id) : 0;
+        (void)xtc_svr_reply(call, &held, sizeof(held));
     } else {
         (void)xtc_svr_reply(call, NULL, 0);
     }
@@ -175,8 +175,8 @@ int kvstore_put(KvStore *k, KvDiskCkpt *c) {
     return 0;
 }
 
-/* 1 when a checkpoint already holds all of tokens[0..n). */
-static int covered(KvStore *k, xtc_pid_t pid, const int *tokens, int n) {
+/* The longest prefix of tokens[0..n) a checkpoint holds. */
+static int held_prefix(KvStore *k, xtc_pid_t pid, const int *tokens, int n) {
     KvLoadReq r = { 'C', tokens, n, 0, n };
     void *rep = NULL;
     size_t sz = 0;
@@ -194,7 +194,12 @@ int kvstore_put_state(KvStore *k, const RunState *s, const int *tokens, int n, c
     if (!s || !s->key_cache || s->kv_type != KV_TYPE_F32 || !tokens || !kvstore_enabled(k) ||
         n < k->min_tokens || !server(k, &pid))
         return -1;
-    if (covered(k, pid, tokens, n)) return 0;   /* nothing new: skip the copy */
+    /* Worth a write only when it adds enough to what the store holds; a
+     * prompt also only when that is a quarter of it, so a conversation's
+     * checkpoint is rewritten each time it grows by a quarter, not every
+     * turn (the rewrites cost O(conversation) in total). */
+    int held = held_prefix(k, pid, tokens, n), fresh = n - held;
+    if (fresh < k->min_tokens || (reason == KV_DISK_COLD && fresh * 4 < n)) return 0;
     KvDiskCkpt *c = (KvDiskCkpt *)calloc(1, sizeof(*c));
     if (!c) return -1;
     c->n_tokens = n;

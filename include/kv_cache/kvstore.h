@@ -65,8 +65,10 @@ void kvstore_prepare(KvStore *k, xtc_reg_t *reg);
 int  kvstore_put(KvStore *k, KvDiskCkpt *c);
 
 /* Builds a checkpoint of s's positions [0, n) (tokens, text may be NULL:
- * copied) and puts it, unless n < min_tokens or a checkpoint already holds
- * all of tokens[0..n) (asked first, so no copy is made). Returns 0 or -1. */
+ * copied) and puts it, unless it adds fewer than min_tokens positions to
+ * the longest prefix a checkpoint already holds, or (KV_DISK_COLD) less
+ * than a quarter of n (asked first, so no copy is made). Returns 0 (put
+ * or not needed) or -1. */
 int  kvstore_put_state(KvStore *k, const RunState *s, const int *tokens, int n, const char *text,
                        size_t text_len, int text_tokens, int reason);
 

@@ -94,6 +94,9 @@ clear_dir() { find "$DIR" -mindepth 1 -delete 2>/dev/null; }
 # 1. Cold server: the first request computes the prompt and writes a checkpoint.
 start "$PORT" "$TMP/a.log" || exit 1
 read -r cold_ms cold_sha < <(chat "$PORT" 1)
+curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c \
+    "import json,sys; f=json.load(sys.stdin)['features']; sys.exit(0 if f['kv_disk'] and f['kv_disk_mb']==4096 else 1)" &&
+    pass "/v1/config reports kv_disk and kv_disk_mb 4096" || fail "/v1/config features.kv_disk"
 w=$(disk "$PORT" writes)
 [ "$w" -ge 1 ] && pass "a cold prompt writes a checkpoint (writes=$w)" || fail "no checkpoint written ($w)"
 stop "$SPID"

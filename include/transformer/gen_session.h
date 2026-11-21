@@ -66,7 +66,6 @@ typedef struct {
     size_t rendered_len;
     int kv_loaded;                 /* positions loaded from the disk store */
     int kv_saved;                  /* the prompt's checkpoint was offered */
-    int start_step;                /* prompt positions reused at start */
     int cache_eligible;
 
     const char *prompt_text;       /* the prompt as given (borrowed) */

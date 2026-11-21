@@ -139,8 +139,11 @@ static int io_write(int fd, const void *buf, size_t n, uint64_t off) {
     return 0;
 }
 
+/* dir is under 1024 bytes (kv_disk_open) and a name under 32, so the
+ * callers' 1100-byte buffers hold every path; a longer one is cut to "". */
 static void entry_path(const KvDisk *d, const char *name, char *out, size_t cap) {
-    snprintf(out, cap, "%s/%s", d->dir, name);
+    int w = snprintf(out, cap, "%s/%s", d->dir, name);
+    if (w < 0 || (size_t)w >= cap) out[0] = '\0';
 }
 
 /* ── the index ───────────────────────────────────────────────────────── */

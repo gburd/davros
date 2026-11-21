@@ -370,6 +370,10 @@ char *api_config_json(const ApiContext *ctx) {
     jb_bool(&jb, ctx && ctx->server_config.prompt_cache_mb > 0 &&
                  (!ctx->moe_cfg || prompt_store_supported(ctx->moe_cfg)) &&
                  !(ctx->run_state && ctx->run_state->kv_type != KV_TYPE_F32));
+    /* --kv-disk-dir / --kv-disk-mb: checkpoints on disk (the path stays server-side). */
+    jb_raw(&jb, ","); jb_key(&jb, "kv_disk"); jb_bool(&jb, ctx && kvstore_enabled(&ctx->kv_store));
+    jb_raw(&jb, ","); jb_key(&jb, "kv_disk_mb");
+    jb_int(&jb, ctx && kvstore_enabled(&ctx->kv_store) ? (long long)(ctx->kv_store.budget >> 20) : 0);
     jb_raw(&jb, ","); jb_key(&jb, "metrics"); jb_bool(&jb, ctx && ctx->server_config.metrics.enabled);
     jb_raw(&jb, ","); jb_key(&jb, "system_prompt"); jb_bool(&jb, ctx && ctx->tok && ctx->tok->chat_template != NULL);
     jb_raw(&jb, ","); jb_key(&jb, "request_chat_template");
