@@ -19,7 +19,13 @@
  *      takes split attention) against the CPU;
  *   6. the model as two parts (layers split in half, hidden rows between
  *      them): the bits of the one-part model;
- *   7. the step's completion comes out as a pollable fd (the waiter).
+ *   7. the step's completion comes out as a pollable fd (the waiter);
+ *   8. Q8_0 on 8-bit activations (the default for GEMV steps): no
+ *      further from the F32 reference than the CPU's own 8-bit path;
+ *   9. batch invariance on that path: a row's logits in 16-row steps have
+ *      the bits of its logits in 1-row steps.
+ * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
+ * compare kernels at the CPU reference's precision.
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -151,6 +157,26 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
             (*ts[i])[l] = WEIGHT_TYPE_F32;
         }
     }
+    /* A K-quant head becomes a BF16 table on both sides (the CPU's K-quant
+     * head rounds activations to 8 bits; F16 holds a BF16 table exactly),
+     * so the comparison measures the projections, as test_vk_model's. */
+    if (w->wcls_raw && (w->wcls_raw_type == GGUF_TYPE_Q4_K || w->wcls_raw_type == GGUF_TYPE_Q6_K)) {
+        size_t e = (size_t)c->vocab_size * dim;
+        float *f = (float *)malloc(e * sizeof(float));
+        if (w->wcls_raw_type == GGUF_TYPE_Q6_K) gguf_dequant_q6_k(f, w->wcls_raw, e);
+        else gguf_dequant_q4_k(f, w->wcls_raw, e);
+        tn_u16 *bf = (tn_u16 *)malloc(e * sizeof(tn_u16));
+        for (size_t i = 0; i < e; i++) {
+            uint32_t u;
+            memcpy(&u, &f[i], 4);
+            bf[i] = (tn_u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        }
+        free(f);
+        w->wcls_raw = NULL;
+        w->wcls = bf;
+        R.wcls_raw = NULL;
+        R.wcls = bf;
+    }
     built = 1;
     printf("  (K-quant projections: the CPU reference runs them dequantized to F32)\n");
     return &R;
@@ -175,6 +201,8 @@ static void two_parts(CuDev *d, LoadedModel *M, CuModel *gm, const int *seq) {
     int L = M->config.n_layers, h = L / 2, V = M->config.vocab_size, dim = M->config.dim;
     CuModel *a = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, h, 1, 64, 16, err, sizeof(err));
     CuModel *b = a ? cu_model_create(d, &M->config, &M->weights, &M->moe_config, h, L, 1, 64, 16, err, sizeof(err)) : NULL;
+    cu_model_set_q8_activations(a, 0);
+    cu_model_set_q8_activations(b, 0);
     TEST_ASSERT(a && b, "two parts created");
     float *hid = (float *)malloc((size_t)16 * dim * sizeof(float));
     float *l2 = (float *)malloc((size_t)V * sizeof(float)), *l1 = (float *)malloc((size_t)V * sizeof(float));
@@ -266,6 +294,95 @@ static int greedy(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *toks, 
     return same;
 }
 
+/* KL(p || q) in nats for the softmax distributions of logits p and q. */
+static double kl_div(const float *p, const float *q, int n) {
+    double mp = p[0], mq = q[0], zp = 0, zq = 0, s = 0;
+    for (int i = 1; i < n; i++) { if (p[i] > mp) mp = p[i]; if (q[i] > mq) mq = q[i]; }
+    for (int i = 0; i < n; i++) { zp += exp(p[i] - mp); zq += exp(q[i] - mq); }
+    for (int i = 0; i < n; i++) {
+        double lp = p[i] - mp - log(zp), lq = q[i] - mq - log(zq);
+        s += exp(lp) * (lp - lq);
+    }
+    return s;
+}
+
+/* Part 8: Q8_0 on 8-bit activations, as test_vk_model part 7. Rounding
+ * activations to 8 bits moves logits by a few percent, and the rounding
+ * of one element flips with the last bit of its input, so the GPU and the
+ * CPU's 8-bit path drift apart; both are scored against the CPU's F32
+ * activations instead: the GPU's mean KL divergence must be within twice
+ * the CPU's, and most argmaxes the same. */
+static void q8_activations(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *seq) {
+    char err[256] = "";
+    int V = M->config.vocab_size;
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 1, 64, 1, err,
+                                 sizeof(err));
+    float *ref = (float *)malloc((size_t)24 * V * sizeof(float)), *gl = (float *)malloc((size_t)V * sizeof(float));
+    TEST_ASSERT(g && ref && gl, "upload the model (8-bit activations)");
+    if (!g || !ref || !gl) { free(ref); free(gl); cu_model_free(g); return; }
+    M->state->current_pos = 0;
+    for (int p = 0; p < 24; p++) memcpy(ref + (size_t)p * V, cpu_step(M, tp, seq[p], p), (size_t)V * sizeof(float));
+    double kl_cpu = 0, kl_gpu = 0;
+    int agree_cpu = 0, agree_gpu = 0;
+    tn_q8_0_f32_activations = 0;
+    M->state->current_pos = 0;
+    for (int p = 0; p < 24; p++) {
+        const float *c = cpu_step(M, tp, seq[p], p);
+        kl_cpu += kl_div(ref + (size_t)p * V, c, V) / 24;
+        agree_cpu += argmax(c, V) == argmax(ref + (size_t)p * V, V);
+    }
+    tn_q8_0_f32_activations = 1;
+    for (int p = 0; p < 24; p++) {
+        int slot = 0;
+        unsigned char want = 1;
+        TEST_ASSERT(fwd(g, &seq[p], &p, &slot, &want, 1, gl) == 0, "gpu 8-bit step");
+        kl_gpu += kl_div(ref + (size_t)p * V, gl, V) / 24;
+        agree_gpu += argmax(gl, V) == argmax(ref + (size_t)p * V, V);
+    }
+    printf("  8-bit activations vs F32: GPU mean KL %.2e nats, argmax %d/24; CPU 8-bit %.2e, %d/24\n", kl_gpu,
+           agree_gpu, kl_cpu, agree_cpu);
+    TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4, "8-bit activations: GPU within 2x the CPU 8-bit path's KL divergence");
+    TEST_ASSERT(agree_gpu >= 18, "8-bit activations: GPU argmax matches F32 at 18 of 24 positions or more");
+    free(ref); free(gl);
+    cu_model_free(g);
+}
+
+/* Part 9: 16 slots, each P tokens of its own, in 16-row steps, then each
+ * slot alone in 1-row steps: the same bits. */
+static void batch_invariance(CuDev *d, const LoadedModel *M) {
+    enum { S = 16, P = 12 };
+    char err[256] = "";
+    int V = M->config.vocab_size;
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, S, P, S, err,
+                                 sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model (16 slots)");
+    float *all = (float *)malloc((size_t)S * P * V * sizeof(float)), *one = (float *)malloc((size_t)V * sizeof(float));
+    if (!g || !all || !one) { free(all); free(one); cu_model_free(g); return; }
+    int tk[S], ps[S], sl[S];
+    unsigned char wt[S];
+    for (int p = 0; p < P; p++) {
+        for (int s = 0; s < S; s++) { tk[s] = 1 + (37 * s + 11 * p) % 1000; ps[s] = p; sl[s] = s; wt[s] = 1; }
+        TEST_ASSERT(fwd(g, tk, ps, sl, wt, S, all + (size_t)p * S * V) == 0, "gpu 16-row step");
+    }
+    int exact = 0;
+    double worst = 0;
+    for (int s = 0; s < S; s++)
+        for (int p = 0; p < P; p++) {
+            int t = 1 + (37 * s + 11 * p) % 1000;
+            unsigned char w1 = 1;
+            TEST_ASSERT(fwd(g, &t, &p, &s, &w1, 1, one) == 0, "gpu 1-row step");
+            const float *ref = all + ((size_t)p * S + s) * V;
+            double e = max_diff(one, ref, V);
+            if (e > worst) worst = e;
+            exact += memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
+        }
+    printf("  batch invariance: 16-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d bit-identical\n",
+           worst, exact, S * P);
+    TEST_ASSERT(exact == S * P, "batch invariance: 16-row and 1-row steps give the same bits");
+    free(all); free(one);
+    cu_model_free(g);
+}
+
 /* Parts 4 and 5: 24 rows with every row's logits, then a long context. */
 static void long_steps(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *seq, float *gl) {
     int V = M->config.vocab_size;
@@ -323,6 +440,7 @@ int main(void) {
     static LoadedModel M;
     TEST_ASSERT(load_gguf_model(&M, path, true, 0, tp, false) == TN_OK, "load model");
     const char *why = cu_model_supported(&M.config, &M.weights, &M.moe_config);
+    if (!why) (void)cpu_weights(&M);   /* before the upload: it changes a K-quant head */
     if (why) {
         printf("  (model not supported on CUDA: %s) skipped\n", why);
         loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
@@ -338,6 +456,7 @@ int main(void) {
         TEST_SUMMARY();
     }
     printf("  device memory: %.1f MB\n", (double)cu_model_device_bytes(gm) / 1e6);
+    cu_model_set_q8_activations(gm, 0);
     static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
     float *gl = (float *)malloc((size_t)24 * V * sizeof(float));
     single_rows(gm, &M, tp, toks, gl);
@@ -353,6 +472,12 @@ int main(void) {
     if (greedy(gm, &M, tp, toks, seq, gl)) {
         long_steps(gm, &M, tp, seq, gl);
         two_parts(d, &M, gm, seq);
+        if (M.weights.wq_type[0] == WEIGHT_TYPE_Q8_0) {
+            q8_activations(d, &M, tp, seq);
+            batch_invariance(d, &M);
+        } else {
+            printf("  (projections not Q8_0) 8-bit activation parts skipped\n");
+        }
     }
     free(gl);
     cu_model_free(gm);

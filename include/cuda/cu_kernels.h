@@ -35,6 +35,12 @@ enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4 };
 /* out[r][j] (+)= sum_i w[j][i] x[r][i] for rows r < rows, j < d, from f32
  * activations; acc: add into out (the residual add). */
 int cu_gemv(void *st, const void *w, int wt, const float *x, float *out, int n, int d, int rows, int acc);
+/* x [rows][n] to 8-bit blocks of 32 (d = amax / 127, round to nearest
+ * even, as the CPU's tn_quantize_q8_0_act) into xq: [rows][n] int8, then
+ * [rows][n / 32] float scales. */
+int cu_quant_q8(void *st, const float *x, void *xq, int n, int rows);
+/* cu_gemv for Q8_0 weights on cu_quant_q8 activations (integer dots). */
+int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d, int rows, int acc);
 /* Rows [j0, j0 + nrows) of weight w as [nrows][n] half into dst. */
 int cu_dequant_f16(void *st, const void *w, int wt, int n, int d, int j0, int nrows, void *dst);
 /* f32 [count] -> half [count] (activations for cuBLAS). */
@@ -57,13 +63,14 @@ int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, co
                 const int *slot, int rows, int nk, int hd, int max_seq, int layer, int n_layers);
 /* Causal attention of q [rows][nq][hd] over each row's slot, positions
  * 0..pos[r], into out [rows][nq][hd], one block per (row, KV head, split).
- * n_split > 1 splits each row's positions in n_split chunks (sized in the
- * kernel from the row's own length, so a recorded graph stays valid as the
- * context grows) with partials in part, [rows][nq][n_split][hd + 2]
- * floats. hd is 64, 128 or 256 and nq / nk at most 8 (cu_attn_ok). */
+ * n_split > 1: split s takes positions [s chunk, (s + 1) chunk) of each
+ * row (n_split x chunk must cover every row's context) with partials in
+ * part, [rows][nq][n_split][hd + 2] floats; a row's result then depends on
+ * chunk, not on n_split or the other rows. n_split 1: chunk is ignored.
+ * hd is 64, 128 or 256 and nq / nk at most 8 (cu_attn_ok). */
 int cu_attention(void *st, const float *q, const void *kc, const void *vc, const int *pos,
                  const int *slot, float *out, float *part, int rows, int nq, int nk, int hd, int max_seq,
-                 int layer, int n_layers, float scale, int n_split);
+                 int layer, int n_layers, float scale, int n_split, int chunk);
 int cu_attn_ok(int hd, int group);
 /* dst[i] = src[idx[i]] for i < count, rows of width floats. */
 int cu_gather_rows(void *st, const float *src, float *dst, const int *idx, int count, int width);

@@ -31,9 +31,14 @@
  * steps recur; larger mixed and prefill steps vary and launch directly). */
 #define CU_GRAPH_MAX_ROWS 64
 #define CU_GRAPH_CACHE 48
-/* Split-K attention: enough (row, KV head, split) blocks for two waves on
- * the device's multiprocessors, at most this many splits per row. */
+/* Split-K attention for GEMV-sized steps (up to CU_GEMV_MAX_ROWS rows):
+ * every row's positions in chunks of a fixed length per model (at least
+ * CU_ATTN_MIN_CHUNK, at most CU_ATTN_MAX_SPLIT chunks for max_seq), one
+ * block each, so a row's result does not depend on the step's other rows
+ * (batch invariance, test_cu_model part 9). Larger steps have rows enough
+ * for the device and run unsplit. */
 #define CU_ATTN_MAX_SPLIT 32
+#define CU_ATTN_MIN_CHUNK 128
 /* The cuBLAS workspace: set explicitly, so a graph capture never makes
  * cuBLAS allocate. */
 #define CU_BLAS_WS (32u << 20)
@@ -296,9 +301,12 @@ struct CuModel {
     float *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits, *attn_part;
     void *xh;                 /* F16 activations for cuBLAS [max_rows][widest input] */
     const float *xh_of;       /* the buffer xh holds, converted in this step; NULL: none */
+    void *xq;                 /* 8-bit activations (cu_quant_q8) [max_rows][widest], then scales */
+    const float *xq_of;       /* the buffer xq holds; NULL: none */
+    int q8_act;               /* Q8_0 GEMVs read 8-bit activations (default; tests turn it off) */
     void *wtmp;               /* F16 dequant scratch for a weight without a copy (NULL: none) */
     size_t wtmp_bytes;
-    int attn_split_max;       /* splits per row (1: never split) */
+    int attn_split, attn_chunk;   /* split attention's chunks per row and their length */
     /* Device meta: x rows (first part: embeddings), pos, slot, the wanted
      * rows' indexes; its pinned host twin is copied in at a step's start. */
     char *meta_d, *meta_h;
@@ -584,7 +592,7 @@ void cu_model_free(CuModel *m) {
     free(m->L);
     free_w(&m->cls);
     void *ps[] = { m->rms_final, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v, m->att, m->hb, m->hb2,
-                   m->logits, m->attn_part, m->xh, m->wtmp, m->meta_d };
+                   m->logits, m->attn_part, m->xh, m->xq, m->wtmp, m->meta_d };
     for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
     cudaFreeHost(m->meta_h);
     cudaFreeHost(m->out_h);
@@ -640,21 +648,22 @@ static int alloc_buffers(CuModel *m) {
     size_t wide = hid > dim ? hid : dim;
     if (qd > wide) wide = qd;
     m->xh = dev_alloc(m, R * wide * 2);
+    m->xq = dev_alloc(m, R * wide + R * (wide / 32) * 4);
     if (m->last) m->logits = (float *)dev_alloc(m, R * (size_t)m->vocab * 4);
-    /* A split only when rows x KV heads leave the device short of blocks. */
-    int target = 2 * m->dev->sms, split_rows = target / m->nk;
-    m->attn_split_max = split_rows >= 1 ? CU_ATTN_MAX_SPLIT : 1;
-    if (m->attn_split_max > 1) {
-        size_t rows = (size_t)(split_rows < m->max_rows ? split_rows : m->max_rows);
-        m->attn_part = (float *)dev_alloc(m, rows * (size_t)m->nq * CU_ATTN_MAX_SPLIT * (size_t)(m->hd + 2) * 4);
+    m->attn_chunk = (m->max_seq + CU_ATTN_MAX_SPLIT - 1) / CU_ATTN_MAX_SPLIT;
+    if (m->attn_chunk < CU_ATTN_MIN_CHUNK) m->attn_chunk = CU_ATTN_MIN_CHUNK;
+    m->attn_split = (m->max_seq + m->attn_chunk - 1) / m->attn_chunk;
+    if (m->attn_split > 1) {
+        size_t rows = R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS;
+        m->attn_part = (float *)dev_alloc(m, rows * (size_t)m->nq * (size_t)m->attn_split * (size_t)(m->hd + 2) * 4);
     }
     m->meta_bytes = R * dim * 4 + 3 * R * 4;
     m->meta_d = (char *)dev_alloc(m, m->meta_bytes);
     size_t out = R * (m->last ? (size_t)m->vocab : dim) * 4;
     if (cudaMallocHost((void **)&m->meta_h, m->meta_bytes) != cudaSuccess) m->meta_h = NULL;
     if (cudaMallocHost((void **)&m->out_h, out) != cudaSuccess) m->out_h = NULL;
-    return m->kc && m->vc && m->x && m->xb && m->q && m->k && m->v && m->att && m->hb && m->hb2 && m->xh &&
-           (!m->last || m->logits) && (m->attn_split_max == 1 || m->attn_part) && m->meta_d && m->meta_h &&
+    return m->kc && m->vc && m->x && m->xb && m->q && m->k && m->v && m->att && m->hb && m->hb2 && m->xh && m->xq &&
+           (!m->last || m->logits) && (m->attn_split == 1 || m->attn_part) && m->meta_d && m->meta_h &&
            m->out_h ? 0 : -1;
 }
 
@@ -681,7 +690,10 @@ CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *
     m->hd = head_width(cfg, mc); m->kv_dim = m->hd * m->nk; m->qd = m->hd * m->nq; m->vocab = cfg->vocab_size;
     m->l0 = l0; m->n_layers = l1 - l0; m->first = l0 == 0; m->last = l1 == cfg->n_layers;
     m->gemm_rows = CU_GEMM_ROWS;
+    if (getenv("DAVROS_CU_GEMM_ROWS")) m->gemm_rows = atoi(getenv("DAVROS_CU_GEMM_ROWS"));   /* tuning */
+    if (m->gemm_rows < 1) m->gemm_rows = CU_GEMM_ROWS;
     m->graphs_on = 1;
+    m->q8_act = !getenv("DAVROS_CU_Q8_F32");   /* tuning: F32 activations for Q8_0 */
     cudaSetDevice(d->index);
     m->L = (CuLayer *)calloc((size_t)m->n_layers, sizeof(CuLayer));
     if (!m->L) FAIL("out of memory");
@@ -714,6 +726,7 @@ size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
 
 void cu_model_set_gemm_rows(CuModel *m, int rows) { if (m) m->gemm_rows = rows > 0 ? rows : CU_GEMM_ROWS; }
 void cu_model_set_graphs(CuModel *m, int on) { if (m) m->graphs_on = on; }
+void cu_model_set_q8_activations(CuModel *m, int on) { if (m) m->q8_act = on; }
 
 void cu_model_graph_stats(const CuModel *m, unsigned long long *replays, unsigned long long *captures) {
     *replays = m ? m->graph_replays : 0;
@@ -726,11 +739,24 @@ void cu_model_graph_stats(const CuModel *m, unsigned long long *replays, unsigne
 
 /* out (+)= W . x for rows rows: cuBLAS over the F16 weights (converting x
  * to F16 once per input buffer: m->xh_of) from gemm_rows rows on, else the
- * GEMV over the stored weights. */
+ * GEMV over the stored weights; for Q8_0 weights on 8-bit activations
+ * (quantized once per input buffer: m->xq_of), as the CPU's Q8_0 path. */
 static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, int acc) {
     void *st = (void *)m->dev->stream;
     const void *wh = wt->h;
-    int gemm = rows >= m->gemm_rows && (wh || (m->wtmp && (size_t)wt->n * wt->d * 2 <= m->wtmp_bytes));
+    /* Q8_0 on 8-bit activations runs integer dots, which beat cuBLAS
+     * through CU_GEMV_MAX_ROWS rows. */
+    int min_rows = wt->wt == CU_WT_Q8_0 && m->q8_act && m->gemm_rows < CU_GEMV_MAX_ROWS + 1 ? CU_GEMV_MAX_ROWS + 1
+                 : m->gemm_rows;
+    int gemm = rows >= min_rows && (wh || (m->wtmp && (size_t)wt->n * wt->d * 2 <= m->wtmp_bytes));
+    if (!gemm && wt->wt == CU_WT_Q8_0 && m->q8_act) {
+        if (m->xq_of != x) {
+            CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
+            m->xq_of = x;
+        }
+        CHK(cu_gemv_q8(st, wt->q, m->xq, out, wt->n, wt->d, rows, acc));
+        return;
+    }
     if (!gemm) {
         CHK(cu_gemv(st, wt->q, wt->wt, x, out, wt->n, wt->d, rows, acc));
         return;
@@ -752,15 +778,6 @@ static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, 
         m->failed = 1;
 }
 
-/* Splits per row for attention on n rows: enough blocks for two waves. */
-static int attn_split(const CuModel *m, int n) {
-    if (m->attn_split_max <= 1 || !m->attn_part) return 1;
-    int target = 2 * m->dev->sms, have = n * m->nk;
-    if (have >= target || n > target / m->nk) return 1;
-    int s = (target + have - 1) / have;
-    return s > m->attn_split_max ? m->attn_split_max : s;
-}
-
 /* Queues one step of n rows (nw of them want logits) on the stream: the
  * meta copy in, every layer, the head or the hidden rows out. */
 static void record_step(CuModel *m, int n, int nw) {
@@ -776,11 +793,11 @@ static void record_step(CuModel *m, int n, int nw) {
         cudaMemcpyAsync(m->meta_d + (size_t)R * dim * 4, m->meta_h + (size_t)R * dim * 4, (size_t)3 * R * 4,
                         cudaMemcpyHostToDevice, s) != cudaSuccess)
         m->failed = 1;
-    int split = attn_split(m, n);
+    int split = n <= CU_GEMV_MAX_ROWS ? m->attn_split : 1;
     for (int l = 0; l < m->n_layers; l++) {
         const CuLayer *y = &m->L[l];
         CHK(cu_rmsnorm(st, m->x, y->rms_att, m->xb, dim, n, eps));
-        m->xh_of = NULL;
+        m->xh_of = m->xq_of = NULL;
         mm(m, &y->wq, m->xb, m->q, n, 0);
         mm(m, &y->wk, m->xb, m->k, n, 0);
         mm(m, &y->wv, m->xb, m->v, n, 0);
@@ -793,10 +810,10 @@ static void record_step(CuModel *m, int n, int nw) {
         CHK(cu_rope(st, m->q, m->k, pos, m->freq, n, m->nq, m->nk, m->hd, cfg->rope_layout, fs));
         CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, pos, slot, n, m->nk, m->hd, m->max_seq, l, m->n_layers));
         CHK(cu_attention(st, m->q, m->kc, m->vc, pos, slot, m->att, m->attn_part, n, m->nq, m->nk, m->hd,
-                         m->max_seq, l, m->n_layers, scale, split));
+                         m->max_seq, l, m->n_layers, scale, split, m->attn_chunk));
         mm(m, &y->wo, m->att, m->x, n, 1);
         CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, dim, n, eps));
-        m->xh_of = NULL;
+        m->xh_of = m->xq_of = NULL;
         mm(m, &y->w1, m->xb, m->hb, n, 0);
         mm(m, &y->w3, m->xb, m->hb2, n, 0);
         CHK(cu_act_mul(st, m->hb, m->hb2, (size_t)n * hid, cfg->act_type));
@@ -810,7 +827,7 @@ static void record_step(CuModel *m, int n, int nw) {
     if (nw == 0) return;
     CHK(cu_gather_rows(st, m->x, m->xb, idx, nw, dim));
     CHK(cu_rmsnorm(st, m->xb, m->rms_final, m->xb, dim, nw, eps));
-    m->xh_of = NULL;
+    m->xh_of = m->xq_of = NULL;
     mm(m, &m->cls, m->xb, m->logits, nw, 0);
     if (cudaMemcpyAsync(m->out_h, m->logits, (size_t)nw * m->vocab * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess)
         m->failed = 1;
