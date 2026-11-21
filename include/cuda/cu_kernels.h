@@ -63,6 +63,7 @@ int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, co
                 const int *slot, int rows, int nk, int hd, int max_seq, int layer, int n_layers);
 /* Causal attention of q [rows][nq][hd] over each row's slot, positions
  * 0..pos[r], into out [rows][nq][hd], one block per (row, KV head, split).
+ * rowmap (NULL: rows 0 .. rows - 1) lists the rows to do, rows of them.
  * n_split > 1: split s takes positions [s chunk, (s + 1) chunk) of each
  * row (n_split x chunk must cover every row's context) with partials in
  * part, [rows][nq][n_split][hd + 2] floats; a row's result then depends on
@@ -70,7 +71,16 @@ int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, co
  * hd is 64, 128 or 256 and nq / nk at most 8 (cu_attn_ok). */
 int cu_attention(void *st, const float *q, const void *kc, const void *vc, const int *pos,
                  const int *slot, float *out, float *part, int rows, int nq, int nk, int hd, int max_seq,
-                 int layer, int n_layers, float scale, int n_split, int chunk);
+                 int layer, int n_layers, float scale, int n_split, int chunk, const int *rowmap);
+/* Attention for prompt runs on tensor cores: blocks holds n_blocks (first
+ * row, rows) pairs, each up to CU_ATTN_RB rows of one slot at consecutive
+ * positions; K and V are read once per block instead of once per row.
+ * Head widths 64 and 128 (cu_attn_rows_ok). */
+#define CU_ATTN_RB 64
+int cu_attn_rows_ok(int hd);
+int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc, const int *pos,
+                      const int *slot, float *out, const int *blocks, int n_blocks, int nq, int nk, int hd,
+                      int max_seq, int layer, int n_layers, float scale);
 int cu_attn_ok(int hd, int group);
 /* dst[i] = src[idx[i]] for i < count, rows of width floats. */
 int cu_gather_rows(void *st, const float *src, float *dst, const int *idx, int count, int width);

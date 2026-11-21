@@ -506,18 +506,18 @@ __global__ void __launch_bounds__(ATTN_WARPS * 32)
 attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __half *__restrict__ vc,
             const int *__restrict__ pos, const int *__restrict__ slot, float *__restrict__ out,
             float *__restrict__ part, int nq, int nk, int max_seq, int layer, int n_layers, float scale,
-            int n_split, int chunk) {
+            int n_split, int chunk, const int *__restrict__ rowmap) {
     constexpr int CPR = HD / 8, PG = 32 / CPR;   /* 16-byte chunks per row; position groups */
     __shared__ float qs[GM][HD];
     __shared__ float wm[ATTN_WARPS][GM], wl[ATTN_WARPS][GM];
     __shared__ float wacc[ATTN_WARPS][GM][HD];
-    int r = blockIdx.x, kvh = blockIdx.y, sp = blockIdx.z;
+    int r = rowmap ? rowmap[blockIdx.x] : (int)blockIdx.x, kvh = blockIdx.y, sp = blockIdx.z;
     int G = nq / nk, lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
     int n_ctx = pos[r] + 1;
     int t_beg = n_split > 1 ? sp * chunk : 0, t_end = n_split > 1 ? min(n_ctx, t_beg + chunk) : n_ctx;
     if (t_beg >= n_ctx) {   /* past the row's context: an empty partial (block-uniform) */
         for (int i = threadIdx.x; i < G * HD; i += blockDim.x) {
-            float *pp = part + (((size_t)r * nq + kvh * G + i / HD) * n_split + sp) * (HD + 2);
+            float *pp = part + (((size_t)blockIdx.x * nq + kvh * G + i / HD) * n_split + sp) * (HD + 2);
             pp[i % HD] = 0.0f;
             if (i % HD == 0) { pp[HD] = NEG_BIG; pp[HD + 1] = 0.0f; }
         }
@@ -621,7 +621,7 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
         if (n_split == 1) {
             out[((size_t)r * nq + h) * HD + e] = A / L;
         } else {
-            float *pp = part + (((size_t)r * nq + h) * n_split + sp) * (HD + 2);
+            float *pp = part + (((size_t)blockIdx.x * nq + h) * n_split + sp) * (HD + 2);
             pp[e] = A;
             if (e == 0) { pp[HD] = M; pp[HD + 1] = L; }
         }
@@ -629,9 +629,9 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
 }
 
 /* Block per (row, head): the splits' partials into out. */
-__global__ void attn_reduce_kernel(const float *part, float *out, int nq, int hd, int n_split) {
-    int r = blockIdx.x, h = blockIdx.y;
-    const float *pp = part + ((size_t)r * nq + h) * n_split * (hd + 2);
+__global__ void attn_reduce_kernel(const float *part, float *out, int nq, int hd, int n_split, const int *rowmap) {
+    int r = rowmap ? rowmap[blockIdx.x] : (int)blockIdx.x, h = blockIdx.y;
+    const float *pp = part + ((size_t)blockIdx.x * nq + h) * n_split * (hd + 2);
     float M = NEG_BIG;
     for (int s = 0; s < n_split; s++) M = fmaxf(M, pp[(size_t)s * (hd + 2) + hd]);
     for (int e = threadIdx.x; e < hd; e += blockDim.x) {
@@ -649,39 +649,199 @@ __global__ void attn_reduce_kernel(const float *part, float *out, int nq, int hd
 template <int HD>
 static void attn_launch(dim3 g, cudaStream_t s, int G, const float *q, const __half *kc, const __half *vc,
                         const int *pos, const int *slot, float *out, float *part, int nq, int nk, int max_seq,
-                        int layer, int n_layers, float scale, int n_split, int chunk) {
+                        int layer, int n_layers, float scale, int n_split, int chunk, const int *rowmap) {
     if (G <= 1)
         attn_kernel<HD, 1><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, pos, slot, out, part, nq, nk, max_seq, layer,
-                                                         n_layers, scale, n_split, chunk);
+                                                         n_layers, scale, n_split, chunk, rowmap);
     else if (G <= 2)
         attn_kernel<HD, 2><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, pos, slot, out, part, nq, nk, max_seq, layer,
-                                                         n_layers, scale, n_split, chunk);
+                                                         n_layers, scale, n_split, chunk, rowmap);
     else if (G <= 4)
         attn_kernel<HD, 4><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, pos, slot, out, part, nq, nk, max_seq, layer,
-                                                         n_layers, scale, n_split, chunk);
+                                                         n_layers, scale, n_split, chunk, rowmap);
     else
         attn_kernel<HD, 8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, pos, slot, out, part, nq, nk, max_seq, layer,
-                                                         n_layers, scale, n_split, chunk);
+                                                         n_layers, scale, n_split, chunk, rowmap);
 }
 
 extern "C" int cu_attn_ok(int hd, int group) {
     return (hd == 64 || hd == 128 || hd == 256) && group >= 1 && group <= 8;
 }
 
+/*
+ * Attention for prompt runs on tensor cores (2026-11-21): one block of 4
+ * warps per (run block, query head), a run block being up to CU_ATTN_RB
+ * (64) rows of one slot at consecutive positions p0 .. p0 + nr - 1 (a
+ * prompt chunk); warp w owns rows 16w .. 16w + 15. The block stages tiles
+ * of AR_T positions of K and V in shared memory once for its 64 rows. Per
+ * tile a warp computes S = Q K^T (16 x AR_T, f16 inputs, f32 sums) with
+ * wmma, an online softmax over S's rows with the causal mask (row i sees
+ * positions 0 .. p0 + i), P in f16, and O += P V with wmma, O kept in
+ * shared memory in f32 so the softmax can rescale it. Q is scaled before
+ * its f16 rounding. Head widths 64 and 128.
+ */
+#include <mma.h>
+#define AR_WARPS 4
+#define AR_T 64
+template <int HD>
+static size_t attn_rows_smem(void) {
+    return (size_t)2 * AR_T * HD * 2 + (size_t)AR_WARPS * (16 * HD * 2 + 16 * AR_T * 4 + 16 * AR_T * 2 + 16 * HD * 4 + 3 * 16 * 4);
+}
+
+template <int HD>
+__global__ void __launch_bounds__(AR_WARPS * 32)
+attn_rows_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __half *__restrict__ vc,
+                 const int *__restrict__ pos, const int *__restrict__ slot, float *__restrict__ out,
+                 const int *__restrict__ blocks, int nq, int nk, int max_seq, int layer, int n_layers, float scale) {
+    using namespace nvcuda;
+    extern __shared__ __align__(32) unsigned char smem[];
+    __half *ks = (__half *)smem, *vs = ks + AR_T * HD;
+    int lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
+    unsigned char *mine = smem + (size_t)2 * AR_T * HD * 2 +
+                          (size_t)wi * (16 * HD * 2 + 16 * AR_T * 4 + 16 * AR_T * 2 + 16 * HD * 4 + 3 * 16 * 4);
+    __half *qs = (__half *)mine;
+    float *ss = (float *)(qs + 16 * HD);
+    __half *ps = (__half *)(ss + 16 * AR_T);
+    float *os = (float *)(ps + 16 * AR_T);
+    float *mrow = os + 16 * HD, *lrow = mrow + 16, *crow = lrow + 16;
+    int r0 = blocks[2 * blockIdx.x], nr = blocks[2 * blockIdx.x + 1], h = blockIdx.y;
+    int kvh = h / (nq / nk);
+    int p0 = pos[r0], n_ctx = p0 + nr;
+    int w0 = 16 * wi, wn = nr - w0 < 16 ? nr - w0 : 16;   /* this warp's rows; wn <= 0: none */
+    int w_last = p0 + w0 + wn - 1;                         /* the last position its rows see */
+    if (wn > 0) {
+        for (int i = lane; i < 16 * HD; i += 32) {
+            int rr = i / HD;
+            qs[i] = __float2half_rn(rr < wn ? q[((size_t)(r0 + w0 + rr) * nq + h) * HD + i % HD] * scale : 0.0f);
+            os[i] = 0.0f;
+        }
+        if (lane < 16) { mrow[lane] = NEG_BIG; lrow[lane] = 0.0f; }
+    }
+    size_t base = (((size_t)slot[r0] * n_layers + layer) * nk + kvh) * (size_t)max_seq * HD;
+    const __half *kb = kc + base, *vb = vc + base;
+    for (int t0 = 0; t0 < n_ctx; t0 += AR_T) {
+        int nt = min(AR_T, n_ctx - t0);
+        __syncthreads();
+        for (int i = threadIdx.x; i < AR_T * HD / 8; i += blockDim.x) {
+            int t = i / (HD / 8), c = i % (HD / 8);
+            uint4 z = make_uint4(0, 0, 0, 0);
+            ((uint4 *)ks)[i] = t < nt ? __ldg((const uint4 *)(kb + (size_t)(t0 + t) * HD) + c) : z;
+            ((uint4 *)vs)[i] = t < nt ? __ldg((const uint4 *)(vb + (size_t)(t0 + t) * HD) + c) : z;
+        }
+        __syncthreads();
+        if (wn <= 0 || t0 > w_last) continue;   /* warp-uniform */
+        /* S = Q K^T. */
+        for (int nb = 0; nb < AR_T / 16; nb++) {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> sf;
+            wmma::fill_fragment(sf, 0.0f);
+#pragma unroll
+            for (int kk = 0; kk < HD / 16; kk++) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qf;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kf;
+                wmma::load_matrix_sync(qf, qs + kk * 16, HD);
+                wmma::load_matrix_sync(kf, ks + nb * 16 * HD + kk * 16, HD);
+                wmma::mma_sync(sf, qf, kf, sf);
+            }
+            wmma::store_matrix_sync(ss + nb * 16, sf, AR_T, wmma::mem_row_major);
+        }
+        __syncwarp();
+        /* Online softmax: lanes 2i and 2i + 1 take row i, half the columns each. */
+        {
+            int rr = lane >> 1, c0 = (lane & 1) * (AR_T / 2), lim = p0 + w0 + rr;   /* row rr sees <= lim */
+            float mx = NEG_BIG;
+            for (int c = 0; c < AR_T / 2; c++) {
+                int t = t0 + c0 + c;
+                float v = t <= lim && c0 + c < nt ? ss[rr * AR_T + c0 + c] : NEG_BIG;
+                mx = fmaxf(mx, v);
+            }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            float mo = mrow[rr], mn = fmaxf(mo, mx), sum = 0.0f;
+            for (int c = 0; c < AR_T / 2; c++) {
+                int t = t0 + c0 + c;
+                float e = t <= lim && c0 + c < nt ? expf(ss[rr * AR_T + c0 + c] - mn) : 0.0f;
+                ps[rr * AR_T + c0 + c] = __float2half_rn(e);
+                sum += e;
+            }
+            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+            float corr = expf(mo - mn);
+            __syncwarp();
+            if ((lane & 1) == 0) { mrow[rr] = mn; lrow[rr] = lrow[rr] * corr + sum; crow[rr] = corr; }
+            __syncwarp();
+            for (int e = (lane & 1) * (HD / 2); e < (lane & 1) * (HD / 2) + HD / 2; e++) os[rr * HD + e] *= corr;
+        }
+        __syncwarp();
+        /* O += P V. */
+#pragma unroll
+        for (int nb = 0; nb < HD / 16; nb++) {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> of;
+            wmma::load_matrix_sync(of, os + nb * 16, HD, wmma::mem_row_major);
+#pragma unroll
+            for (int kk = 0; kk < AR_T / 16; kk++) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pf;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vf;
+                wmma::load_matrix_sync(pf, ps + kk * 16, AR_T);
+                wmma::load_matrix_sync(vf, vs + kk * 16 * HD + nb * 16, HD);
+                wmma::mma_sync(of, pf, vf, of);
+            }
+            wmma::store_matrix_sync(os + nb * 16, of, HD, wmma::mem_row_major);
+        }
+        __syncwarp();
+    }
+    if (wn <= 0) return;
+    __syncwarp();
+    for (int i = lane; i < wn * HD; i += 32) {
+        int rr = i / HD;
+        out[((size_t)(r0 + w0 + rr) * nq + h) * HD + i % HD] = os[i] / lrow[rr];
+    }
+}
+
 extern "C" int cu_attention(void *st, const float *q, const void *kc, const void *vc, const int *pos,
-                                  const int *slot, float *out, float *part, int rows, int nq, int nk, int hd,
-                                  int max_seq, int layer, int n_layers, float scale, int n_split, int chunk) {
+                            const int *slot, float *out, float *part, int rows, int nq, int nk, int hd,
+                            int max_seq, int layer, int n_layers, float scale, int n_split, int chunk,
+                            const int *rowmap) {
     int G = nq / nk;
     if (!cu_attn_ok(hd, G)) return -1;
+    if (rows <= 0) return 0;
     dim3 g((unsigned)rows, (unsigned)nk, (unsigned)n_split);
     const __half *k = (const __half *)kc, *v = (const __half *)vc;
-    if (hd == 64) attn_launch<64>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk);
-    else if (hd == 128) attn_launch<128>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk);
-    else attn_launch<256>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk);
+    if (hd == 64) attn_launch<64>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
+    else if (hd == 128) attn_launch<128>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
+    else attn_launch<256>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
     if (n_split > 1)
         attn_reduce_kernel<<<dim3((unsigned)rows, (unsigned)nq), (unsigned)(hd < 256 ? hd : 256), 0, ST(st)>>>(
-            part, out, nq, hd, n_split);
+            part, out, nq, hd, n_split, rowmap);
     return LAUNCHED();
+}
+
+extern "C" int cu_attn_rows_ok(int hd) { return hd == 64 || hd == 128; }
+
+template <int HD>
+static int attn_rows_launch(cudaStream_t s, dim3 g, const float *q, const __half *k, const __half *v, const int *pos,
+                            const int *slot, float *out, const int *blocks, int nq, int nk, int max_seq, int layer,
+                            int n_layers, float scale) {
+    static int attr_set;
+    size_t sm = attn_rows_smem<HD>();
+    if (!attr_set) {   /* above 48 KiB: opt in once per process */
+        if (cudaFuncSetAttribute(attn_rows_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) !=
+            cudaSuccess)
+            return -1;
+        attr_set = 1;
+    }
+    attn_rows_kernel<HD><<<g, AR_WARPS * 32, sm, s>>>(q, k, v, pos, slot, out, blocks, nq, nk, max_seq, layer,
+                                                     n_layers, scale);
+    return 0;
+}
+
+extern "C" int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc, const int *pos,
+                                 const int *slot, float *out, const int *blocks, int n_blocks, int nq, int nk,
+                                 int hd, int max_seq, int layer, int n_layers, float scale) {
+    if (n_blocks <= 0) return 0;
+    if (!cu_attn_rows_ok(hd)) return -1;
+    dim3 g((unsigned)n_blocks, (unsigned)nq);
+    const __half *k = (const __half *)kc, *v = (const __half *)vc;
+    int rc = hd == 64 ? attn_rows_launch<64>(ST(st), g, q, k, v, pos, slot, out, blocks, nq, nk, max_seq, layer, n_layers, scale)
+                      : attn_rows_launch<128>(ST(st), g, q, k, v, pos, slot, out, blocks, nq, nk, max_seq, layer, n_layers, scale);
+    return rc != 0 ? -1 : LAUNCHED();
 }
 
 __global__ void gather_rows_kernel(const float *src, float *dst, const int *idx, int width) {

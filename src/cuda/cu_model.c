@@ -40,6 +40,10 @@
  * for the device and run unsplit. */
 #define CU_ATTN_MAX_SPLIT 32
 #define CU_ATTN_MIN_CHUNK 128
+/* Runs of at least this many rows of one slot at consecutive positions (a
+ * prompt chunk) take cu_attention_rows; DAVROS_CU_ATTN_ROWS overrides (0:
+ * never). The Vulkan module's ATTN_ROWS_MIN. */
+#define CU_ATTN_ROWS_MIN 4
 /* The cuBLAS workspace: set explicitly, so a graph capture never makes
  * cuBLAS allocate. */
 #define CU_BLAS_WS (32u << 20)
@@ -308,6 +312,8 @@ struct CuModel {
     void *wtmp;               /* F16 dequant scratch for a weight without a copy (NULL: none) */
     size_t wtmp_bytes;
     int attn_split, attn_chunk;   /* split attention's chunks per row and their length */
+    int attn_rows_min;            /* shortest run for cu_attention_rows (0: never) */
+    int n_blocks, n_rest;         /* this step: run blocks, rows left to cu_attention (meta) */
     /* Device meta: x rows (first part: embeddings), pos, slot, the wanted
      * rows' indexes; its pinned host twin is copied in at a step's start. */
     char *meta_d, *meta_h;
@@ -642,7 +648,8 @@ static int alloc_buffers(CuModel *m) {
         size_t rows = R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS;
         m->attn_part = (float *)dev_alloc(m, rows * (size_t)m->nq * (size_t)m->attn_split * (size_t)(m->hd + 2) * 4);
     }
-    m->meta_bytes = R * dim * 4 + 3 * R * 4;
+    /* x rows, then pos, slot, idx (R each), run blocks (2R), the rest (R). */
+    m->meta_bytes = R * dim * 4 + 6 * R * 4;
     m->meta_d = (char *)dev_alloc(m, m->meta_bytes);
     size_t out = R * (m->last ? (size_t)m->vocab : dim) * 4;
     if (cudaMallocHost((void **)&m->meta_h, m->meta_bytes) != cudaSuccess) m->meta_h = NULL;
@@ -679,6 +686,7 @@ CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *
     if (m->gemm_rows < 1) m->gemm_rows = CU_GEMM_ROWS;
     m->graphs_on = 1;
     m->q8_act = !getenv("DAVROS_CU_Q8_F32");   /* tuning: F32 activations for Q8_0 */
+    m->attn_rows_min = getenv("DAVROS_CU_ATTN_ROWS") ? atoi(getenv("DAVROS_CU_ATTN_ROWS")) : CU_ATTN_ROWS_MIN;
     cudaSetDevice(d->index);
     m->L = (CuLayer *)calloc((size_t)m->n_layers, sizeof(CuLayer));
     if (!m->L) FAIL("out of memory");
@@ -773,12 +781,14 @@ static void record_step(CuModel *m, int n, int nw) {
     float scale = 1.0f / sqrtf((float)m->hd), eps = cfg->rms_norm_eps;
     float fs = cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f;
     const int *pos = (const int *)(m->meta_d + (size_t)R * dim * 4), *slot = pos + R, *idx = slot + R;
-    /* The rows (x, then pos, slot, idx: one copy of the used prefix of each). */
+    const int *blocks = idx + R, *rest = blocks + 2 * R;
+    /* The rows, then pos, slot, idx, blocks and the rest in one copy. */
     if (cudaMemcpyAsync(m->x, m->meta_h, (size_t)n * dim * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
-        cudaMemcpyAsync(m->meta_d + (size_t)R * dim * 4, m->meta_h + (size_t)R * dim * 4, (size_t)3 * R * 4,
+        cudaMemcpyAsync(m->meta_d + (size_t)R * dim * 4, m->meta_h + (size_t)R * dim * 4, (size_t)6 * R * 4,
                         cudaMemcpyHostToDevice, s) != cudaSuccess)
         m->failed = 1;
-    int split = n <= CU_GEMV_MAX_ROWS ? m->attn_split : 1;
+    int split = m->n_rest <= CU_GEMV_MAX_ROWS ? m->attn_split : 1;
+    const int *rmap = m->n_blocks > 0 ? rest : NULL;
     for (int l = 0; l < m->n_layers; l++) {
         const CuLayer *y = &m->L[l];
         CHK(cu_rmsnorm(st, m->x, y->rms_att, m->xb, dim, n, eps));
@@ -794,8 +804,10 @@ static void record_step(CuModel *m, int n, int nw) {
         if (y->qn) CHK(cu_qk_norm(st, m->q, m->k, y->qn, y->kn, n, m->nq, m->nk, m->hd, eps));
         CHK(cu_rope(st, m->q, m->k, pos, m->freq, n, m->nq, m->nk, m->hd, cfg->rope_layout, fs));
         CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, pos, slot, n, m->nk, m->hd, m->max_seq, l, m->n_layers));
-        CHK(cu_attention(st, m->q, m->kc, m->vc, pos, slot, m->att, m->attn_part, n, m->nq, m->nk, m->hd,
-                         m->max_seq, l, m->n_layers, scale, split, m->attn_chunk));
+        CHK(cu_attention_rows(st, m->q, m->kc, m->vc, pos, slot, m->att, blocks, m->n_blocks, m->nq, m->nk,
+                              m->hd, m->max_seq, l, m->n_layers, scale));
+        CHK(cu_attention(st, m->q, m->kc, m->vc, pos, slot, m->att, m->attn_part, m->n_rest, m->nq, m->nk,
+                         m->hd, m->max_seq, l, m->n_layers, scale, split, m->attn_chunk, rmap));
         mm(m, &y->wo, m->att, m->x, n, 1);
         CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, dim, n, eps));
         m->xh_of = m->xq_of = NULL;
@@ -818,11 +830,13 @@ static void record_step(CuModel *m, int n, int nw) {
         m->failed = 1;
 }
 
-/* The graph for (n, nw), captured on first use; NULL when the step should
+/* The graph for (n, nw) and the step's attention plan, captured on first use; NULL when the step should
  * launch directly (graphs off, a large step, or a capture failure). */
 static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
     if (!m->graphs_on || n > CU_GRAPH_MAX_ROWS) return NULL;
-    uint64_t key = ((uint64_t)n << 32) | (uint64_t)(unsigned)nw;
+    /* The recording's grids depend on (n, nw, run blocks, rest rows). */
+    uint64_t key = ((uint64_t)n << 48) | ((uint64_t)(unsigned)nw << 32) | ((uint64_t)(unsigned)m->n_blocks << 16) |
+                   (uint64_t)(unsigned)m->n_rest;
     int lru = 0;
     for (int i = 0; i < CU_GRAPH_CACHE; i++) {
         CuGraph *c = &m->graph[i];
@@ -855,6 +869,32 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
     return ex;
 }
 
+/* Splits a step's rows for attention: runs of at least attn_rows_min rows
+ * of one slot at consecutive positions go to cu_attention_rows in blocks
+ * of up to CU_ATTN_RB rows, as (first row, rows) pairs at map; every other
+ * row goes to cu_attention, listed at map + 2 max_rows. Sets n_blocks and
+ * n_rest. A step without runs lists every row: cu_attention gets no row
+ * map then (n_blocks 0), as before runs had their own kernel. */
+static void plan_attn_rows(CuModel *m, const int *pos, const int *slot, int n, int *map) {
+    int *rest = map + 2 * m->max_rows;
+    m->n_blocks = 0;
+    m->n_rest = 0;
+    for (int r = 0; r < n;) {
+        int e = r + 1;
+        while (e < n && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1) e++;
+        if (m->attn_rows_min > 0 && e - r >= m->attn_rows_min && cu_attn_rows_ok(m->hd)) {
+            for (int b = r; b < e; b += CU_ATTN_RB) {
+                map[2 * m->n_blocks] = b;
+                map[2 * m->n_blocks + 1] = e - b < CU_ATTN_RB ? e - b : CU_ATTN_RB;
+                m->n_blocks++;
+            }
+        } else {
+            for (int i = r; i < e; i++) rest[m->n_rest++] = i;
+        }
+        r = e;
+    }
+}
+
 int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     *fence_fd = -1;
     if (!m || !st || st->n <= 0 || st->n > m->max_rows || (m->first ? !st->tokens : !st->x)) return -1;
@@ -878,6 +918,7 @@ int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
         slotb[r] = st->slot[r];
         if (m->last && (!st->want || st->want[r])) idx[nw++] = r;
     }
+    plan_attn_rows(m, st->pos, st->slot, n, idx + R);
     cudaSetDevice(d->index);
     d->cur ^= 1;
     d->chained = d->collected;
