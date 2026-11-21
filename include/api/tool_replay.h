@@ -15,9 +15,14 @@
  * (the same ids, names, arguments and content), that message is rendered
  * as the sampled text, and the prompt continues the cached KV byte for byte.
  *
- * Nothing new reaches a prompt: a message is replaced only by the text that
- * encodes what the client sent, and only for the API key (owner) that made
- * the reply. The store is a ring of TOOL_REPLAY_MAX turns and
+ * A message is replaced only for the API key (owner) that made the reply
+ * (without --api-key every client is owner ""), and only by text sampled
+ * for it: the calls and content the client was given, plus whatever the tool
+ * parser left out of them (the text around a call's markup). A turn whose
+ * text holds a reasoning block (`</think>`) is not kept: templates differ
+ * on earlier reasoning (Qwen3 renders it only after the last user turn and
+ * only when the client sends it back; DeepSeek drops it), so the template
+ * renders such a turn. The store is a ring of TOOL_REPLAY_MAX turns and
  * TOOL_REPLAY_MAX_BYTES, oldest dropped first. Thread-safe.
  */
 
@@ -27,7 +32,8 @@
 #define TOOL_REPLAY_MAX_BYTES (16u << 20)
 
 /* Keeps one assistant turn: the text sampled (raw), the content the client
- * was given, and its calls (ids, names, compact arguments). */
+ * was given, and its calls (ids, names, compact arguments). Does nothing
+ * when raw holds a reasoning block. */
 void tool_replay_put(const char *owner, const char *raw, const char *content, const ToolCall *calls, int n);
 
 /* The messages (a JSON array) with every assistant message that matches a

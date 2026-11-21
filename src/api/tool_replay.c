@@ -64,7 +64,7 @@ static int turn_make(Turn *t, const char *owner, const char *raw, const char *co
 }
 
 void tool_replay_put(const char *owner, const char *raw, const char *content, const ToolCall *calls, int n) {
-    if (!raw || !calls || n <= 0) return;
+    if (!raw || !calls || n <= 0 || strstr(raw, "</think>")) return;
     Turn t;
     if (!turn_make(&t, owner, raw, content, calls, n)) return;
     if (t.bytes > TOOL_REPLAY_MAX_BYTES) { turn_free(&t); return; }

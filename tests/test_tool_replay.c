@@ -58,6 +58,20 @@ static void test_replay(void) {
     TEST_ASSERT(!out, "nothing after clear");
 }
 
+/* The template, not the replay, renders a turn that reasoned first. */
+static void test_reasoning_not_kept(void) {
+    tool_replay_clear();
+    ToolCall c = { (char *)"abcdefghi", (char *)"get_weather", (char *)"{\"city\":\"Paris\"}" };
+    char raw[256];
+    snprintf(raw, sizeof(raw), "<think>\nThe user wants Paris.\n</think>\n\n%s", RAW);
+    tool_replay_put("owner-a", raw, "", &c, 1);
+    int n = 0;
+    char *out = tool_replay_apply(history("abcdefghi", "{\"city\":\"Paris\"}", "null"), "owner-a", &n);
+    TEST_ASSERT(!out && n == 0, "a turn with a <think> block is not replayed");
+    free(out);
+    tool_replay_clear();
+}
+
 static void test_bounded(void) {
     tool_replay_clear();
     keep("");
@@ -77,6 +91,7 @@ static void test_bounded(void) {
 int main(void) {
     printf("=== tool-call replay ===\n");
     RUN_TEST(test_replay);
+    RUN_TEST(test_reasoning_not_kept);
     RUN_TEST(test_bounded);
     TEST_SUMMARY();
 }
