@@ -220,7 +220,8 @@ fi
 # each request's own text; the text is the sequential server's (greedy),
 # /v1/config says so, /metrics counts the drafts, and a request's
 # "speculative": false opts out (no drafts).
-start_server "$MODEL" --parallel "$N" --queue-size 8 --spec ngram --spec-tokens 4 || exit 1
+# shellcheck disable=SC2086  # E2E_PARALLEL_ARGS is a flag list
+start_server "$MODEL" --parallel "$N" --queue-size 8 --spec ngram --spec-tokens 4 ${E2E_PARALLEL_ARGS:-} || exit 1
 cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["spec"], p["spec_tokens"])')
 res=$(run_all spec seq "$N")
 m=$(curl -s "http://127.0.0.1:$PORT/metrics")
@@ -241,7 +242,8 @@ fi
 stop_server
 
 # A draft model (--draft-model, here the model itself): drafts by default,
-# /v1/config names it, the text is the sequential server's.
+# /v1/config names it, the text is the sequential server's. It drafts on
+# the CPU core only, so this runs without E2E_PARALLEL_ARGS.
 start_server "$MODEL" --parallel "$N" --queue-size 8 --draft-model "$MODEL" --spec-tokens 4 || exit 1
 cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["spec"], p["draft_model"] is not None)')
 res=$(run_all draft seq "$N")

@@ -28,6 +28,8 @@
 
 #define API_MAX_PARTS_CORE 4   /* parts per model (api_server.h API_MAX_PARTS) */
 #define BATCH_CORE_MAX_GROUPS 2
+/* Rows a device step may reach with draft rows (see plan). */
+#define BATCH_CORE_SPEC_DEVICE_ROWS 16
 
 typedef struct {
     RunState    *s;
@@ -984,6 +986,9 @@ static int plan(BatchCore *bc, int gi) {
     }
     if (decoders > max_seqs) decoders = max_seqs;
     if (drafters > decoders) drafters = decoders;
+    /* No room for a draft row on device parts: the policy is not asked
+     * (nor its exploring paid for). */
+    if (bc->opt.n_parts && decoders >= BATCH_CORE_SPEC_DEVICE_ROWS) drafters = 0;
     gr->spec_depth = drafters ? spec_policy_depth(&gr->spec, decoders, bc->opt.spec_tokens) : 0;
     if (gr->spec_depth > 0 && bc->opt.draft_cfg) draft_propose(bc, gi);
 
@@ -1011,7 +1016,13 @@ static int plan(BatchCore *bc, int gi) {
             int d = 0;
             if (pass == 0) {
                 decoders--;
-                if (gr->spec_depth > 0) d = plan_drafts(bc, gr, pick, rows, cap - rows - 1 - decoders);
+                /* On device parts, draft rows never take a step past
+                 * BATCH_CORE_SPEC_DEVICE_ROWS rows: up to there a row's
+                 * logits do not depend on the step's other rows (the
+                 * Vulkan kernels' guarantee), so drafts cannot change the
+                 * text. */
+                int lim = bc->opt.n_parts && cap > BATCH_CORE_SPEC_DEVICE_ROWS ? BATCH_CORE_SPEC_DEVICE_ROWS : cap;
+                if (gr->spec_depth > 0) d = plan_drafts(bc, gr, pick, rows, lim - rows - 1 - decoders);
             }
             for (int k = 0; k < n + d; k++) {
                 gr->row_state[rows + k] = bc->slots[pick].s;
