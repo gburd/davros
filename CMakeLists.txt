@@ -476,6 +476,7 @@ set(API_SOURCES
     src/engine/batch_core.c
     src/engine/placement.c
     src/engine/spec_ngram.c
+    src/engine/spec_policy.c
     src/engine/device_worker.c
 )
 

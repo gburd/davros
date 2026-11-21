@@ -109,13 +109,10 @@ typedef struct {
     int        max_seqs;
     /* Speculative decoding (ROADMAP 3.7, --spec-tokens): the most draft
      * rows a job may add after its decode row in one step (its
-     * GenerationParams.spec_tokens, up to this). 0: none. */
+     * GenerationParams.spec_tokens, up to this). Each step drafts as
+     * deep as pays on the measured step times and acceptance rates
+     * (engine/spec_policy.h), from none to this. 0: none. */
     int        spec_tokens;
-    /* Draft rows only while the step holds fewer rows than this (its
-     * decode rows still to plan counted): beyond it the rows cost more
-     * than they save (measured per device). 0: up to max_batch_rows.
-     * DAVROS_SPEC_MAX_ROWS overrides it. */
-    int        spec_max_rows;
     /* A draft model (--draft-model with --server, ROADMAP 3.7): when set,
      * draft tokens come from it instead of prompt lookup: each slot keeps
      * the draft's KV of its sequence, and at each step the draft catches

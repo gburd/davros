@@ -7,6 +7,7 @@
 #include "engine/batch_core.h"
 #include "engine/placement.h"
 #include "engine/spec_ngram.h"
+#include "engine/spec_policy.h"
 #include "transformer/forward.h"
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
@@ -49,6 +50,7 @@ typedef struct {
     PrefixCache  dpc;
     int         *dprop;        /* [opt.spec_tokens] */
     int          n_dprop, d_want, d_known;
+    int          sp_kept;      /* this step's drafts kept */
 } Slot;
 
 /* One group of active jobs (groups 2: the layer pipeline). Its step moves
@@ -91,6 +93,10 @@ typedef struct {
     double     t_plan;                     /* when the step in flight was planned (seconds) */
     double     last_secs;                  /* plan to collect of the last completed step */
     atomic_int n_jobs;                     /* active jobs in the group */
+    /* Speculative decoding: what drafting costs and gains on this group's
+     * device (engine/spec_policy.h), and the depth chosen for this step. */
+    SpecPolicy spec;
+    int        spec_depth;
 } Group;
 
 struct BatchCore {
@@ -661,6 +667,7 @@ static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, Ter
         gen_session_consume(g, lg);
     }
     if (accepted) atomic_fetch_add_explicit(&bc->spec_accepted, accepted, memory_order_relaxed);
+    bc->slots[gr->order[o]].sp_kept = accepted;   /* the slot's own field: no other task writes it */
 }
 
 typedef struct {
@@ -801,10 +808,10 @@ static int plan_blocks(BatchCore *bc, int gi, int pick, int first, int n, int *c
  * spec_tokens, no further than its last step (max_tokens), and no further
  * than its RunState's KV positions (and the draft model's), since a
  * position that wraps the sliding window would overwrite KV still in use. */
-static int spec_room(const BatchCore *bc, const Slot *sl, int pos, int room) {
+static int spec_room(const BatchCore *bc, const Group *gr, const Slot *sl, int pos, int room) {
     const GenSession *g = &sl->job->g;
     int k = bc->spec_ok ? g->gp->spec_tokens : 0;
-    if (k > bc->opt.spec_tokens) k = bc->opt.spec_tokens;
+    if (k > gr->spec_depth) k = gr->spec_depth;
     int left = g->total_steps - g->step - 1, kv = sl->s->max_seq_len - pos - 1;
     if (k > left) k = left;
     if (k > kv) k = kv;
@@ -832,7 +839,7 @@ static int spec_blocks(BatchCore *bc, Slot *sl, int pos, int n_draft) {
  * own tokens (engine/spec_ngram.h), up to `room`. Returns how many. */
 static int plan_drafts(BatchCore *bc, Group *gr, int pick, int at, int room) {
     Slot *sl = &bc->slots[pick];
-    int pos = gr->row_pos[at], k = spec_room(bc, sl, pos, room);
+    int pos = gr->row_pos[at], k = spec_room(bc, gr, sl, pos, room);
     if (k <= 0) return 0;
     int n_known, d;
     const int *known = gen_session_known_tokens(&sl->job->g, &n_known);
@@ -893,7 +900,7 @@ static void draft_propose(BatchCore *bc, int gi) {
             !gen_session_needs_logits(&sl->job->g)) continue;
         int tok, pos;
         (void)gen_session_input(&sl->job->g, &tok, &pos);
-        sl->d_want = spec_room(bc, sl, pos, cap);
+        sl->d_want = spec_room(bc, gr, sl, pos, cap);
         if (sl->d_want <= 0) continue;
         int nk;
         const int *known = gen_session_known_tokens(&sl->job->g, &nk);
@@ -963,15 +970,22 @@ static int plan(BatchCore *bc, int gi) {
     int *order = gr->order, *count = gr->count;
     int n_order = 0, rows = 0, max_seqs = bc->opt.max_seqs > 0 ? bc->opt.max_seqs : n_slots;
     memset(count, 0, (size_t)n_slots * sizeof(int));
-    /* Decode rows still to plan: draft rows never take one's place. */
-    int decoders = 0;
+    /* Decode rows still to plan: draft rows never take one's place. And
+     * the draft depth that pays for this many decoding slots. */
+    int decoders = 0, drafters = 0;
     for (int i = gr->s0; i < gr->s1; i++) {
-        const Slot *sl = &bc->slots[i];
+        Slot *sl = &bc->slots[i];
+        sl->sp_kept = 0;
         if (sl->job && atomic_load(&sl->job->group) == gi && !sl->job->g.done &&
-            gen_session_needs_logits(&sl->job->g)) decoders++;
+            gen_session_needs_logits(&sl->job->g)) {
+            decoders++;
+            drafters += bc->spec_ok && sl->job->g.gp->spec_tokens > 0;
+        }
     }
     if (decoders > max_seqs) decoders = max_seqs;
-    if (bc->opt.draft_cfg) draft_propose(bc, gi);
+    if (drafters > decoders) drafters = decoders;
+    gr->spec_depth = drafters ? spec_policy_depth(&gr->spec, decoders, bc->opt.spec_tokens) : 0;
+    if (gr->spec_depth > 0 && bc->opt.draft_cfg) draft_propose(bc, gi);
 
     /* Decode rows first (one each), so generation never waits behind a
      * long prompt; prefill chunks take what is left, oldest job first. */
@@ -996,11 +1010,8 @@ static int plan(BatchCore *bc, int gi) {
             if (n <= 0) { count[pick] = -1; continue; }
             int d = 0;
             if (pass == 0) {
-                /* Draft rows fill the step up to spec_max_rows: past it a
-                 * row costs more step time than its expected token saves. */
-                int lim = bc->opt.spec_max_rows > 0 && bc->opt.spec_max_rows < cap ? bc->opt.spec_max_rows : cap;
                 decoders--;
-                d = plan_drafts(bc, gr, pick, rows, lim - rows - 1 - decoders);
+                if (gr->spec_depth > 0) d = plan_drafts(bc, gr, pick, rows, cap - rows - 1 - decoders);
             }
             for (int k = 0; k < n + d; k++) {
                 gr->row_state[rows + k] = bc->slots[pick].s;
@@ -1018,6 +1029,18 @@ static int plan(BatchCore *bc, int gi) {
     gr->rows = rows;
     gr->n_order = rows ? n_order : 0;
     return gr->n_order;
+}
+
+/* After group gr's step was consumed: its time and each slot's drafts go
+ * to the group's policy (the boundary's thread, after every task). */
+static void spec_learn(BatchCore *bc, Group *gr) {
+    if (!bc->opt.spec_tokens) return;
+    /* Decode steps only (every row wants logits): a prompt chunk's time
+     * says nothing about drafting. */
+    for (int r = 0; r < gr->rows; r++) if (!gr->row_want[r]) return;
+    int tokens = gr->n_order;
+    for (int o = 0; o < gr->n_order; o++) tokens += bc->slots[gr->order[o]].sp_kept;
+    spec_policy_step(&gr->spec, gr->n_order, gr->spec_depth, tokens, gr->last_secs);
 }
 
 static void step_trace_report(void) {
@@ -1039,9 +1062,9 @@ static int part_device(const BatchCore *bc, int p) {
  * one-row batch and exactly what generate_ex runs. */
 static void step_cpu(BatchCore *bc) {
     Group *gr = &bc->grp[0];
+    double t0 = now_s();   /* from planning: a draft model's passes run in plan */
     if (plan(bc, 0) == 0) return;
     (void)xtc_tail_app(TAIL_STEP, (uint64_t)gr->rows);
-    double t0 = now_s();
     TernaryError err = TN_OK;
     float *single = NULL;
     /* Draft rows want logits too: room for every wanted row. */
@@ -1069,6 +1092,7 @@ static void step_cpu(BatchCore *bc) {
     gr->steps++;
     gr->last_rows = gr->rows;
     gr->last_secs = now_s() - t0;
+    if (err == TN_OK) spec_learn(bc, gr);
 }
 
 /* A part failed for group gi: the step stops, and the group's boundary
@@ -1109,6 +1133,7 @@ static void stage_collect(BatchCore *bc, int gi) {
         gr->steps++;
         gr->last_rows = gr->rows;
         gr->last_secs = now_s() - gr->t_plan;
+        if (err == TN_OK) spec_learn(bc, gr);
         if (bc->routes > 1 && gr->rows > 0 && gr->rows == gr->n_order && gr->rows <= gr->probe_rows) {
             /* measured / predicted, averaged over about 16 pure decode
              * steps (one row per job: the probe says nothing about prompt
@@ -1563,6 +1588,7 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
         gr->x = (float *)malloc((size_t)rows * (size_t)bc->cfg->dim * sizeof(float));
     gr->stage = gr->p1;
     scale_set(&gr->scale, 1.0);
+    spec_policy_init(&gr->spec);
     return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->part_slot &&
            gr->row_want && gr->row_spec && gr->order && gr->count && gr->row0 && gr->out0 &&
            (gr->p1 - gr->p0 <= 1 || gr->x);
@@ -1645,8 +1671,6 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     }
     bc->slots = (Slot *)calloc((size_t)n, sizeof(Slot));
     if (bc->opt.spec_tokens < 0) bc->opt.spec_tokens = 0;
-    trace = getenv("DAVROS_SPEC_MAX_ROWS");   /* measuring the crossover */
-    if (trace && atoi(trace) > 0) bc->opt.spec_max_rows = atoi(trace);
     bc->logits_rows = n;   /* one per slot; draft rows grow it (step_cpu) */
     bc->logits = (float *)malloc((size_t)n * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
