@@ -412,6 +412,21 @@ char *api_prompt_cache_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "misses");    jb_int(&jb, ps ? (long long)ps->misses : 0);
     jb_raw(&jb, ","); jb_key(&jb, "evictions"); jb_int(&jb, ps ? (long long)ps->evictions : 0);
     jb_raw(&jb, ","); jb_key(&jb, "live_tokens"); jb_int(&jb, ctx ? ctx->prefix_cache.n : 0);
-    jb_raw(&jb, "}");
+    /* ROADMAP 3.15: the disk KV checkpoints (--kv-disk-dir). */
+    const KvStore *k = ctx ? &ctx->kv_store : NULL;
+    int on = k && kvstore_enabled(k);
+    jb_raw(&jb, ","); jb_key(&jb, "disk"); jb_raw(&jb, "{");
+    jb_key(&jb, "enabled"); jb_bool(&jb, on);
+    jb_raw(&jb, ","); jb_key(&jb, "entries"); jb_int(&jb, on ? atomic_load(&k->entries) : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "bytes_used"); jb_int(&jb, on ? atomic_load(&k->bytes) : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "budget_bytes"); jb_int(&jb, on ? (long long)k->budget : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "writes"); jb_int(&jb, on ? atomic_load(&k->puts) : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "write_drops"); jb_int(&jb, on ? atomic_load(&k->put_drops) : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "loads"); jb_int(&jb, on ? atomic_load(&k->loads) : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "loaded_tokens"); jb_int(&jb, on ? atomic_load(&k->load_tokens) : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "text_hits"); jb_int(&jb, on ? atomic_load(&k->text_hits) : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "evictions"); jb_int(&jb, on ? atomic_load(&k->evictions) : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "corrupt_removed"); jb_int(&jb, on ? atomic_load(&k->corrupt) : 0);
+    jb_raw(&jb, "}}");
     return jb_finish(&jb);
 }

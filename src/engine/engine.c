@@ -1329,7 +1329,10 @@ void engine_main(void *arg) {
     publish(e);
     for (;;) {
         drain_inbox(e);
-        if (e->shutdown && !e->jobs && !e->admitting && device_quiet(e) && !atomic_load(&sh->inbox)) break;
+        if (e->shutdown && !e->jobs && !e->admitting && device_quiet(e) && !atomic_load(&sh->inbox)) {
+            if (sh->on_drained) sh->on_drained(sh);
+            break;
+        }
         if (e->room_retry) { e->room_retry = 0; resend_finished(e, XTC_PID_NONE, 0); }
         if (e->grant_skipped) { grant(e); report_positions(e); }
         if (e->pressure && device_quiet(e)) {

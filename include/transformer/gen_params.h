@@ -137,6 +137,12 @@ typedef struct {
      * core and exclusive jobs copy it to RunState.active_lora; the CLI
      * sets active_lora itself and leaves this NULL. */
     const struct LoRAWeights *lora;
+    /* ROADMAP 3.15: the disk KV checkpoint store (NULL: none). Consulted
+     * where prompt_store would be (F32 generic KV, prefix_cache set): a
+     * rendered-text prefix match rebuilds the prompt's tokens, a token
+     * prefix longer than the caches' loads K/V from disk, and a cold
+     * prefill writes a checkpoint at the end. */
+    struct KvStore *kv_store;
 
     /* Phase 30: accumulate GenerationStats.sum_logprob (costs one logits
      * copy + log-sum-exp per generated token; off by default). */

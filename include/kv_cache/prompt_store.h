@@ -47,6 +47,9 @@ typedef struct {
     unsigned long long clock;
     /* stats */
     unsigned long long hits, misses, evictions;
+    /* ROADMAP 3.15: where an entry the budget evicts goes (NULL: dropped).
+     * Entries a clear drops are not spilled. */
+    struct KvStore *spill;
 } PromptStore;
 
 /* budget_bytes 0 disables the store (every call becomes a no-op). */

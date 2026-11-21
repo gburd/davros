@@ -183,6 +183,10 @@ typedef struct EngineShared {
      * NULL = engine_default_on_hang. The server spills its xtc_tail ring
      * first; tests substitute their own. */
     void                    (*on_hang)(struct EngineShared *sh, int64_t ran_ns);
+    /* Called on the engine proc once a drain has finished every job and
+     * the devices are idle, before the engine returns (NULL: nothing). The
+     * server writes its shutdown KV checkpoints here (ROADMAP 3.15). */
+    void                    (*on_drained)(struct EngineShared *sh);
     EngineExclusiveFn         run_exclusive;
     void                     *run_exclusive_ud;
     /* libxtc scheduling class of the engine's GPU fence waiter (the

@@ -335,6 +335,28 @@ static int slot_grow(BatchCore *bc, Slot *sl, int n_pos) {
     return sl->n_blocks * bs;
 }
 
+/* Paged, a new job with use_cache: when the disk KV store holds more of
+ * its prompt than the block cache gave (`matched` positions), the slot
+ * takes blocks for that much (as many as are free), the checkpoint's rows
+ * are copied in after the cached ones, and the slot's prefix record says
+ * so (gen_session_kv_load). Returns the positions the slot now holds; the
+ * blocks it took and did not fill go back. Runs on the boundary thread and
+ * blocks it for the read: shortcut: the other slots' next step waits for
+ * it; upgrade by fetching from the engine proc before the job is added. */
+static int slot_load_disk(BatchCore *bc, Slot *sl, BatchCoreJob *job, int matched) {
+    if (!job->gp || !job->gp->kv_store) return matched;
+    int n_known;
+    (void)gen_session_known_tokens(&job->g, &n_known);
+    const int bs = bc->pool.block_size;
+    int have_blocks = sl->n_blocks;
+    int room = slot_grow(bc, sl, n_known - 1);
+    int m = gen_session_kv_load(&job->g, sl->s, sl->pc, matched, room);
+    int keep = (m + bs - 1) / bs;
+    if (keep < have_blocks) keep = have_blocks;
+    while (sl->n_blocks > keep) (void)kv_pool_unref(&bc->pool, sl->table[--sl->n_blocks]);
+    return m;
+}
+
 /* KV positions all slots would reserve if job started on slot idx. */
 static long long kv_after(const BatchCore *bc, int idx, const BatchCoreJob *job) {
     long long t = 0;
@@ -432,6 +454,7 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     sl->s->active_lora = job->gp->lora;   /* multi-LoRA: the slot runs its job's adapter */
     if (!job->use_cache) prefix_cache_reset(sl->pc);   /* KV is about to be overwritten */
     int matched = bc->paged && job->use_cache ? slot_match_blocks(bc, sl, job) : 0;
+    if (bc->paged && job->use_cache && !job->g.started) matched = slot_load_disk(bc, sl, job, matched);
     if (job->g.started) {   /* preempted: recompute what the cache does not hold */
         gen_session_rebind(&job->g, sl->s, job->use_cache ? sl->pc : NULL, matched);
     } else {
@@ -1474,6 +1497,13 @@ static void slot_forget(BatchCore *bc, Slot *sl) {
     else prefix_cache_reset(sl->pc);
 }
 
+int batch_core_slot_kv(BatchCore *bc, int i, RunState **s, PrefixCache **pc) {
+    if (!bc || bc->paged || bc->opt.n_parts || i < 0 || i >= bc->opt.n_slots) return -1;
+    *s = bc->slots[i].s;
+    *pc = bc->slots[i].pc;
+    return 0;
+}
+
 void batch_core_reset_caches(BatchCore *bc) {
     for (int i = 0; bc && i < bc->opt.n_slots; i++) slot_forget(bc, &bc->slots[i]);
     if (bc && bc->paged) kv_pool_forget_all(&bc->pool);
@@ -1486,11 +1516,13 @@ void batch_core_reset(BatchCore *bc) {
      * store, so drop the store link first: the caches are being discarded. */
     if (bc->staged) {
         bc->staged->g.pstore = NULL;
+        bc->staged->g.kvs = NULL;
         gen_session_end(&bc->staged->g);
         bc->staged = NULL;
     }
     for (BatchCoreJob *j = bc->pre_head; j; j = j->next) {   /* preempted: sessions open */
         j->g.pstore = NULL;
+        j->g.kvs = NULL;
         gen_session_end(&j->g);
     }
     bc->pre_head = bc->pre_tail = NULL;
@@ -1498,6 +1530,7 @@ void batch_core_reset(BatchCore *bc) {
         Slot *sl = &bc->slots[i];
         if (sl->job) {
             sl->job->g.pstore = NULL;
+            sl->job->g.kvs = NULL;
             gen_session_end(&sl->job->g);
             sl->job = NULL;
             sl->s->active_lora = NULL;   /* the job's adapter reference ends with it */

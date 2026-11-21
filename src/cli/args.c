@@ -208,6 +208,10 @@ void print_usage(const char *prog_name) {
     printf("                      chain instead of plain HTTP; needs --tls-key.\n");
     printf("  --tls-key <pem>     PEM private key of --tls-cert (unencrypted). Read at start;\n");
     printf("                      restart to rotate. The server listens on 127.0.0.1 only.\n");
+    printf("  --kv-disk-dir <dir> Keep prompt KV checkpoints in DIR, one file each, so a\n");
+    printf("                      restarted server (or another one on the same DIR)\n");
+    printf("                      skips re-reading prompts it has seen (default: off)\n");
+    printf("  --kv-disk-mb <N>    Disk budget for --kv-disk-dir in MiB (default 4096)\n");
     printf("  --static-dir <path> Serve the web UI from disk instead of the embedded\n");
     printf("                      bundle (dev mode, for iterating on webui/dist/).\n");
 
@@ -479,6 +483,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->prompt_cache = true;
     args->prompt_cache_mb = 256;
     args->prompt_cache_min_tokens = 32;
+    args->kv_disk_dir = NULL;
+    args->kv_disk_mb = 4096;
     args->ctx_size = 0;
     args->kv_type = 0;
     args->kv_offload_dir = NULL;
@@ -652,6 +658,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->prompt_cache_min_tokens = atoi(argv[++i]);
             if (args->prompt_cache_min_tokens < 1) {
                 fprintf(stderr, "Error: --prompt-cache-min-tokens must be >= 1\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--kv-disk-dir") == 0 && i + 1 < argc) {
+            args->kv_disk_dir = argv[++i];
+        } else if (strcmp(argv[i], "--kv-disk-mb") == 0 && i + 1 < argc) {
+            args->kv_disk_mb = atoi(argv[++i]);
+            if (args->kv_disk_mb < 1) {
+                fprintf(stderr, "Error: --kv-disk-mb must be >= 1\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--prompt-cache") == 0 && i + 1 < argc) {

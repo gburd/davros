@@ -1,0 +1,86 @@
+#ifndef DAVROS_KV_CACHE_KVSTORE_H
+#define DAVROS_KV_CACHE_KVSTORE_H
+
+/*
+ * kv_cache/kvstore — the "kvstore" xtc_svr that owns the disk KV checkpoint
+ * directory (--kv-disk-dir, --kv-disk-mb; ROADMAP 3.15).
+ *
+ * One supervised proc owns the KvDisk (kv_cache/kv_disk.h): every scan,
+ * read, write and eviction runs there, one at a time, with xtc_aio, so the
+ * loop never blocks on the directory and no lock guards it. A request is
+ * masked against kills for its whole run (a killed server finishes its
+ * write or read first), and each incarnation rescans the directory, so a
+ * restart loses nothing but the hit counts not yet written.
+ *
+ * Clients run on the device threads (plain OS threads: xtc_svr_call parks
+ * them on a notify until the reply) or on procs:
+ *   - kvstore_put: hand a checkpoint over (fire and forget, a cast); the
+ *     server frees it after the write;
+ *   - kvstore_text: the tokens of the longest checkpoint whose text is a
+ *     prefix of a rendered prompt;
+ *   - kvstore_load: the K/V of the checkpoint sharing the longest token
+ *     prefix, read in the server and copied into the caller's RunState by
+ *     the caller (it owns the state).
+ * With no server running (no --kv-disk-dir, or between incarnations) the
+ * calls do nothing and report a miss. On the app's drain the server stays
+ * until the engine proc is gone, so the engine's shutdown checkpoints are
+ * written: add it as a static child of the app beside "engine".
+ */
+
+#include "kv_cache/kv_disk.h"
+
+#include <xtc_reg.h>
+#include <xtc_svr.h>
+#include <stdatomic.h>
+#include <stdint.h>
+
+typedef struct KvStore {
+    char            dir[1024];
+    uint64_t        budget;
+    KvDiskModel     model;
+    int             min_tokens;   /* shortest sequence worth a checkpoint */
+    xtc_reg_t      *reg;          /* where the server is "kvstore" */
+    KvDisk         *disk;         /* the incarnation's; NULL between them */
+    uint64_t        engine_ref;   /* draining: the monitor on the engine */
+    xtc_svr_child_t child;
+    /* Counters for /metrics and /v1/prompt_cache (any thread). */
+    atomic_llong    puts, put_drops, loads, load_tokens, text_hits;
+    atomic_int      entries;
+    atomic_llong    bytes, evictions, corrupt;
+} KvStore;
+
+/* Before the app starts; dir NULL or "" leaves the store off (every call a
+ * no-op). Returns 0. */
+int  kvstore_init(KvStore *k, const char *dir, uint64_t budget_bytes, const KvDiskModel *m,
+                  int min_tokens);
+int  kvstore_enabled(const KvStore *k);
+
+/* In the app thread before xtc_app_start; then add a child
+ * { .fn = xtc_svr_child_main, .arg = &k->child, .reg_name = "kvstore" }
+ * (TRANSIENT) under a supervisor whose registry is reg. */
+void kvstore_prepare(KvStore *k, xtc_reg_t *reg);
+
+/* Hands checkpoint c to the server, which owns it from here (frees text,
+ * tokens and kv). Returns 0, or -1 when it was not taken (c is freed). */
+int  kvstore_put(KvStore *k, KvDiskCkpt *c);
+
+/* Builds a checkpoint of s's positions [0, n) (tokens, text may be NULL:
+ * copied) and puts it, unless n < min_tokens or a checkpoint already holds
+ * all of tokens[0..n) (asked first, so no copy is made). Returns 0 or -1. */
+int  kvstore_put_state(KvStore *k, const RunState *s, const int *tokens, int n, const char *text,
+                       size_t text_len, int text_tokens, int reason);
+
+/* The tokens the longest matching checkpoint's text encodes, as described
+ * in kv_disk_match_text. Returns their count (0: none). */
+int  kvstore_text(KvStore *k, const char *text, size_t len, int **tokens, size_t *text_len);
+
+/* Loads, into s's positions [have, m), the checkpoint sharing the longest
+ * prefix m of tokens[0..n) when m > have (at most max positions; s holds
+ * positions [0, have) of tokens already). Returns m, or have when nothing
+ * longer was loaded. */
+int  kvstore_load(KvStore *k, RunState *s, const int *tokens, int n, int have, int max);
+
+/* After the app is gone: frees what the last incarnation left. */
+void kvstore_fini(KvStore *k);
+
+#endif /* DAVROS_KV_CACHE_KVSTORE_H */

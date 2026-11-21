@@ -54,6 +54,8 @@ static const DavrosCfgKey g_schema[] = {
     { "kv-ram-fraction", DAVROS_CFG_FLOAT,  "memory", "Share of free RAM the KV cache may use (0 = default)", NULL, 0, 1, 0 },
     { "kv-offload",      DAVROS_CFG_STRING, "memory", "Directory for a disk-backed KV cache", NULL, 0, 0, 0 },
     { "prompt-cache-mb", DAVROS_CFG_INT,    "memory", "Prompt snapshot cache budget in MiB", NULL, 0, 1048576, 0 },
+    { "kv-disk-dir",     DAVROS_CFG_STRING, "memory", "Directory for prompt KV checkpoints that survive restarts", NULL, 0, 0, 0 },
+    { "kv-disk-mb",      DAVROS_CFG_INT,    "memory", "Disk budget for kv-disk-dir in MiB", NULL, 1, 16777216, 0 },
     /* generation defaults */
     { "max-tokens",      DAVROS_CFG_INT,    "generation", "Default tokens to generate", NULL, 1, 16777216, 0 },
     { "temperature",     DAVROS_CFG_FLOAT,  "generation", "Sampling temperature", NULL, 0, 10, 0 },

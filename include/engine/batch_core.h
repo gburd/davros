@@ -193,6 +193,12 @@ int batch_core_busy(const BatchCore *bc);
 /* Next finished job (its stats are filled), or NULL. Engine side, any time. */
 BatchCoreJob *batch_core_take_done(BatchCore *bc);
 
+/* Slot i's state and prefix record (what its KV holds), for slots that
+ * keep their KV between jobs (not paged: a paged slot's blocks go back to
+ * the pool when its job ends). Returns 0, or -1 for a paged core or an i
+ * out of range. Only while no device job runs. */
+int batch_core_slot_kv(BatchCore *bc, int i, RunState **s, PrefixCache **pc);
+
 /* Forget every slot's cached prefix. Only while the core is empty. */
 void batch_core_reset_caches(BatchCore *bc);
 

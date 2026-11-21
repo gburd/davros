@@ -1396,6 +1396,8 @@ int main(int argc, char **argv) {
         gbnf_memory_limit_set((size_t)args.grammar_memory_mb << 20);
         api_ctx.server_config.prompt_cache_mb = args.prompt_cache_mb;
         api_ctx.server_config.prompt_cache_min_tokens = args.prompt_cache_min_tokens;
+        api_ctx.server_config.kv_disk_dir = args.kv_disk_dir;
+        api_ctx.server_config.kv_disk_mb = args.kv_disk_mb;
         api_ctx.server_config.max_tokens_limit =
             (args.max_tokens_limit > 0 && args.max_tokens_limit < p.seq_len)
                 ? args.max_tokens_limit : p.seq_len;

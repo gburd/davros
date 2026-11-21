@@ -57,8 +57,9 @@ static int put(KvDisk *d, const KvDiskModel *m, int base, int n, const char *tex
     for (int i = 0; i < n; i++) toks[i] = base + i;
     float *kv = (float *)malloc((size_t)n * kv_disk_bytes_per_pos(m));
     kv_disk_gather(m, &s, 0, n, kv);
-    KvDiskCkpt c = { (char *)text, text ? strlen(text) : 0, toks, n, kv, KV_DISK_COLD };
+    KvDiskCkpt c = { (char *)text, text ? strlen(text) : 0, text ? n - n / 4 : 0, toks, n, kv, KV_DISK_COLD };
     int rc = kv_disk_put(d, &c, now);
+    if (c.text != text) free(c.text);   /* taken over from a replaced checkpoint */
     free(kv);
     return rc;
 }
@@ -147,8 +148,8 @@ static void test_roundtrip_and_reopen(void) {
     TEST_ASSERT(loads(d, &m, 500, 100, 100, 1), "the reopened store loads the checkpoint");
     int *tk = NULL;
     size_t tl = 0;
-    TEST_ASSERT(kv_disk_match_text(d, "hello world, again", 18, &tk, &tl) == 100 && tl == 11 &&
-                tk && tk[0] == 500 && tk[99] == 599, "text prefix: the checkpoint's tokens");
+    TEST_ASSERT(kv_disk_match_text(d, "hello world, again", 18, &tk, &tl) == 75 && tl == 11 &&
+                tk && tk[0] == 500 && tk[74] == 574, "text prefix: the tokens its text encodes");
     free(tk);
     TEST_ASSERT(kv_disk_match_text(d, "hello", 5, &tk, &tl) == 0, "a shorter text does not match");
     KvDiskModel other = model(8);
@@ -161,6 +162,11 @@ static void test_roundtrip_and_reopen(void) {
     fill(2, 150);
     TEST_ASSERT(put(d, &m, 500, 150, "hello world, more", 20) == 0, "put an extension");
     TEST_ASSERT_EQ(files(), 1, "the extension replaced the older checkpoint");
+    fill(2, 200);
+    TEST_ASSERT(put(d, &m, 500, 200, NULL, 30) == 0, "put a longer one without text (a shutdown)");
+    TEST_ASSERT(kv_disk_match_text(d, "hello world, more and more", 26, &tk, &tl) == 113 && tl == 17,
+                "it keeps the text of the one it replaced, and that text's tokens");
+    free(tk);
     TEST_ASSERT(loads(d, &m, 500, 150, 150, 2), "the extension's rows");
     kv_disk_close(d);
     clear_dir();

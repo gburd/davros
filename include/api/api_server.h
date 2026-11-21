@@ -38,6 +38,7 @@
 #include "engine/model_registry.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
+#include "kv_cache/kvstore.h"
 #include "update/update_svr.h"
 #include "api/config_writer.h"
 #include <xtc_orc.h>
@@ -93,6 +94,9 @@ typedef struct {
      * --prompt-cache-mb). Lazily initialised with prefix_cache. */
     PromptStore     prompt_store;
     int             prompt_store_ready;
+    /* ROADMAP 3.15: the disk KV checkpoints (--kv-disk-dir) and their
+     * "kvstore" server, a static child of the app beside "engine". */
+    KvStore         kv_store;
     /* Phase 23 stage 2b: --parallel, what it ended up running: slots, and
      * why fewer than requested. */
     int             parallel_slots;

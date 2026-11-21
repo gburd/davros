@@ -117,6 +117,10 @@
 #include "engine/spec_policy.h"
 #include "engine/device_worker.h"
 #include "kv_cache/kv_strategy.h"
+#include "kv_cache/kvstore.h"
+#include "kv_cache/kv_quant_ops.h"
+#include "core/lora.h"
+#include "distributed/dist_plan.h"
 #include "multimodal/vision_pipeline.h"
 #include "transformer/generate.h"
 #include "core/debug.h"
@@ -1770,6 +1774,8 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     } else if (chat_job_steering(cj, ctx, why) != 0) {
         return 400;
     }
+    /* ROADMAP 3.15: the disk checkpoints, for jobs that reuse cached KV. */
+    job->gp.kv_store = job->use_cache && kvstore_enabled(&ctx->kv_store) ? &ctx->kv_store : NULL;
     char id[40];
     if (make_id(id, sizeof(id)) != 0) {
         *why = "No random source for the request id";
@@ -3974,7 +3980,7 @@ static int app_prepare(ApiContext *ctx) {
      * supervisor names every incarnation of the engine and the listener in
      * the app registry (reg_name) and drops the name when it dies; the
      * app's own reaper drops the names procs put with XTC_REG_MONITOR. */
-    xtc_child_spec_t kids[4 + DAVROS_ENGINES_MAX];
+    xtc_child_spec_t kids[5 + DAVROS_ENGINES_MAX];
     for (int i = 0; i < (int)(sizeof(kids) / sizeof(kids[0])); i++) kids[i] = (xtc_child_spec_t)XTC_CHILD_SPEC_INIT;
     int n_kids = 2;
     kids[KID_ENGINE].name = kids[KID_ENGINE].reg_name = "engine";
@@ -4029,6 +4035,18 @@ static int app_prepare(ApiContext *ctx) {
         if (ctx->server_config.debug_endpoints) debug_tail_start();
         else (void)debug_tail_from_env();   /* XTC_TAIL_ENABLE: spilled at exit */
         kids[n_kids++] = services_spec(ctx, loop);
+        if (kvstore_enabled(&ctx->kv_store)) {
+            /* The disk KV checkpoints' owner (ROADMAP 3.15). A static child
+             * of the app, so the drain reaches it, and it waits there for
+             * the engine's shutdown checkpoints. */
+            kvstore_prepare(&ctx->kv_store, ctx->engine.reg);
+            kids[n_kids].name = kids[n_kids].reg_name = "kvstore";
+            kids[n_kids].fn = xtc_svr_child_main;
+            kids[n_kids].arg = &ctx->kv_store.child;
+            kids[n_kids].policy = XTC_RESTART_TRANSIENT;
+            kids[n_kids].sched_class = ctx->cls_background;
+            n_kids++;
+        }
     }
     if (ok) ok = xtc_app_start(app, kids, n_kids) == XTC_OK;
     /* libxtc watches the process's own cgroup v2 memory.pressure, else
@@ -4098,6 +4116,47 @@ static void tls_ctx_free(ApiContext *ctx) {
 
 /* Everything before the app: the socket, the gate, caches, the engine's
  * tables, the batch core and the device threads. */
+/* --kv-disk-dir: the store, keyed by the model and the LoRA adapter (a
+ * checkpoint of one is wrong for another). Snapshots, which copy F32 rows,
+ * are what it holds: off where they are (MLA, Qwen3, hybrid, SSM, --kv-type
+ * i8/i4, --remote-layers). */
+static void kv_store_setup(ApiContext *ctx) {
+    const ServerConfig *sc = &ctx->server_config;
+    int ok = sc->kv_disk_dir && *sc->kv_disk_dir && sc->kv_disk_mb > 0 && ctx->run_state &&
+             ctx->run_state->kv_type == KV_TYPE_F32 && ctx->run_state->key_cache &&
+             (!ctx->moe_cfg || prompt_store_supported(ctx->moe_cfg)) && !dist_plan_active();
+    KvDiskModel m;
+    memset(&m, 0, sizeof(m));
+    if (ok) {
+        const LoRAWeights *l = ctx->run_state->active_lora;
+        kv_disk_model(&m, ctx->cfg, sc->model_id, l ? (uint64_t)l->id : 0);
+    } else if (sc->kv_disk_dir && *sc->kv_disk_dir) {
+        DLOG_WARN("[kv-disk] --kv-disk-dir is ignored: this model's KV cache (or --kv-type, or "
+                  "--remote-layers) has no F32 rows to checkpoint");
+    }
+    (void)kvstore_init(&ctx->kv_store, ok ? sc->kv_disk_dir : NULL,
+                       (uint64_t)(sc->kv_disk_mb > 0 ? sc->kv_disk_mb : 0) << 20, &m,
+                       sc->prompt_cache_min_tokens);
+    ctx->prompt_store.spill = kvstore_enabled(&ctx->kv_store) ? &ctx->kv_store : NULL;
+}
+
+/* The engine has drained (every job finished, the devices idle): the KV
+ * each slot still holds goes to the disk store, so the next server finds
+ * it (ROADMAP 3.15). Runs on the engine proc; the kvstore server stays up
+ * until the engine is gone, so these puts are written. */
+static void on_engine_drained(EngineShared *sh) {
+    ApiContext *ctx = (ApiContext *)sh->run_exclusive_ud;
+    KvStore *k = &ctx->kv_store;
+    const PrefixCache *pc = &ctx->prefix_cache;
+    if (pc->n > 0) (void)kvstore_put_state(k, ctx->run_state, pc->tokens, pc->n, NULL, 0, 0, KV_DISK_SHUTDOWN);
+    for (int i = 1; sh->core; i++) {   /* slot 0 is the engine's own state, above */
+        RunState *s = NULL;
+        PrefixCache *spc = NULL;
+        if (batch_core_slot_kv(sh->core, i, &s, &spc) != 0) break;
+        if (spc->n > 0) (void)kvstore_put_state(k, s, spc->tokens, spc->n, NULL, 0, 0, KV_DISK_SHUTDOWN);
+    }
+}
+
 static TernaryError server_setup(int port, ApiContext *ctx) {
     if (!ctx) return TN_ERR_INVALID_ARGS;
 
@@ -4179,6 +4238,7 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     }
 
     config_writer_init(&ctx->config_writer, ctx);
+    kv_store_setup(ctx);
 
     EngineShared *sh = &ctx->engine;
     sh->cfg = ctx->cfg;
@@ -4194,6 +4254,7 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     sh->step_timeout_s = ctx->server_config.step_timeout_s;
     if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
     if (!sh->on_hang) sh->on_hang = on_engine_hang;
+    if (kvstore_enabled(&ctx->kv_store)) sh->on_drained = on_engine_drained;
     TernaryError pe = engines_plan(ctx);
     if (pe == TN_OK) {
         start_parallel(ctx);
@@ -4622,6 +4683,7 @@ static void server_teardown(ApiContext *ctx) {
         prompt_store_free(&ctx->prompt_store);
         ctx->prompt_store_ready = 0;
     }
+    kvstore_fini(&ctx->kv_store);
     server_config_free(&ctx->server_config);
     metrics_fini(&ctx->metrics);
     lora_registry_fini(&ctx->loras);   /* no job holds an adapter any more */

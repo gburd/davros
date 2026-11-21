@@ -1,4 +1,6 @@
 #include "kv_cache/prompt_store.h"
+#include "kv_cache/kvstore.h"
+#include "kv_cache/kv_quant_ops.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -103,11 +105,24 @@ int prompt_store_restore(PromptStore *ps, const Config *cfg, RunState *s,
     return best_len;
 }
 
+/* An evicted entry to the disk store: its packed rows are the contiguous
+ * KV layout of a state whose context is the entry's length. */
+static void spill(PromptStore *ps, const PromptStoreEntry *e) {
+    RunState s;
+    memset(&s, 0, sizeof(s));
+    s.key_cache = e->k;
+    s.value_cache = e->v;
+    s.max_seq_len = e->len;
+    s.kv_type = KV_TYPE_F32;
+    (void)kvstore_put_state(ps->spill, &s, e->tokens, e->len, NULL, 0, 0, KV_DISK_EVICT);
+}
+
 static int evict_lru(PromptStore *ps) {
     if (ps->n == 0) return 0;
     int victim = 0;
     for (int i = 1; i < ps->n; i++)
         if (ps->entries[i].last_used < ps->entries[victim].last_used) victim = i;
+    if (ps->spill) spill(ps, &ps->entries[victim]);
     remove_at(ps, victim);
     ps->evictions++;
     return 1;

@@ -23,6 +23,8 @@
 #include "reasoning/thought_filter.h"
 #include "memory/safe_alloc.h"
 #include "core/debug.h"
+#include "kv_cache/kvstore.h"
+#include "kv_cache/kv_quant_ops.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,6 +71,33 @@ static char *render_structured(GenSession *g, const char *tmpl, const char *bos,
  * Returns 0, or -1 when there is nothing to generate. */
 static int reasoning_budget_prepare(GenSession *g);
 static int prompt_think_open(const GenSession *g);
+
+/* Tokenizes a chat-rendered prompt into g->prompt_tokens. With a disk KV
+ * store, a checkpoint whose text is a prefix of it supplies the leading
+ * tokens as that checkpoint has them, and only the rest of the text is
+ * tokenized (ds4 §4.4): the tokens of a whole text may merge across the
+ * checkpoint's boundary, and its KV is for its own tokens. SentencePiece
+ * vocabularies that add a space before text at a fragment start would
+ * tokenize the suffix differently on its own, so they always encode the
+ * whole text. Returns the token count, or -1. */
+static int encode_rendered(GenSession *g, const char *text, size_t len) {
+    Tokenizer *tok = g->tok;
+    const int cap = g->cfg->seq_len;
+    int *head = NULL;
+    size_t head_len = 0;
+    int n_head = 0;
+    if (g->gp->kv_store && !(tok->vocab_type == TN_VOCAB_SPM && tok->add_space_prefix))
+        n_head = kvstore_text(g->gp->kv_store, text, len, &head, &head_len);
+    if (n_head <= 0 || n_head > cap || head_len >= len) {
+        free(head);
+        return tokenizer_encode(tok, text, len, g->prompt_tokens, cap);
+    }
+    memcpy(g->prompt_tokens, head, (size_t)n_head * sizeof(int));
+    free(head);
+    int n_tail = tokenizer_encode(tok, text + head_len, len - head_len, g->prompt_tokens + n_head,
+                                  cap - n_head);
+    return n_tail < 0 ? -1 : n_head + n_tail;
+}
 
 static int build_prompt(GenSession *g, const char *prompt) {
     const Config *cfg = g->cfg;
@@ -160,13 +189,17 @@ static int build_prompt(GenSession *g, const char *prompt) {
         }
 
         t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-        n_prompt = tokenizer_encode(tok, formatted, strlen(formatted),
-                                    g->prompt_tokens, cfg->seq_len);
+        n_prompt = encode_rendered(g, formatted, strlen(formatted));
         if (t_step) {
             tn_step_timing_add(TN_STEP_1_TOKENIZATION,
                                tn_step_timing_now_ns() - t_step);
         }
-        free(formatted);
+        if (n_prompt >= 0 && gp->kv_store) {
+            g->rendered = formatted;   /* for the cold-prefill checkpoint (gen_session_end) */
+            g->rendered_len = strlen(formatted);
+        } else {
+            free(formatted);
+        }
 
         if (n_prompt < 0) {
             report_encode_failure("chat-formatted prompt", cfg->seq_len);
@@ -322,6 +355,29 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
     return 0;
 }
 
+/* 1 when the disk store applies to a session on s with pcache: the
+ * generic F32 KV (what a checkpoint holds), all layers local. */
+static int kv_disk_applies(const GenSession *g, const RunState *s, const PrefixCache *pcache) {
+    return g->gp->kv_store && pcache && pcache->tokens && s && s->key_cache &&
+           s->kv_type == KV_TYPE_F32 && prompt_store_supported(g->mc) && !moe_is_recurrent(g->mc) &&
+           s->current_pos == 0 && !dist_plan_active();
+}
+
+int gen_session_kv_load(GenSession *g, RunState *s, PrefixCache *pcache, int have, int max) {
+    if (g->started || g->n_prompt < 2 || !kv_disk_applies(g, s, pcache)) return have;
+    /* The last prompt token is always computed (its logits seed the first
+     * sample), and positions must fit the state and its prefix record. */
+    if (max > g->n_prompt - 1) max = g->n_prompt - 1;
+    if (max > s->max_seq_len) max = s->max_seq_len;
+    if (max > pcache->capacity) max = pcache->capacity;
+    int m = kvstore_load(g->gp->kv_store, s, g->prompt_tokens, g->n_prompt, have, max);
+    if (m <= have) return have;
+    prefix_cache_reset(pcache);
+    for (int p = 0; p < m; p++) prefix_cache_set(pcache, p, g->prompt_tokens[p]);
+    g->kv_loaded = m;
+    return m;
+}
+
 int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptStore *pstore) {
     if (!g->prompt_tokens || g->started) return -1;
     const Config *cfg = g->cfg;
@@ -351,6 +407,7 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
      * layers' KV, while each worker still holds the KV of the last prompt it saw. */
     g->pstore = (g->pcache && prompt_store_supported(mc) && s->key_cache && !dist_plan_active())
                 ? pstore : NULL;
+    g->kvs = kv_disk_applies(g, s, pcache) ? gp->kv_store : NULL;
     int start_step = 0;
     g->cache_eligible = g->pcache && g->pos_offset == 0 && !moe_is_recurrent(mc);
     if (g->pcache) {
@@ -365,6 +422,9 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
             /* Phase 26: a stored snapshot may share more than the live KV. */
             if (g->pstore)
                 lcp = prompt_store_restore(g->pstore, cfg, s, g->pcache, g->prompt_tokens, n_prompt, lcp);
+            /* ROADMAP 3.15: and a disk checkpoint more than either. A paged
+             * state's caller loads before start, into blocks it holds. */
+            if (g->kvs && !s->kv_table) lcp = gen_session_kv_load(g, s, g->pcache, lcp, s->max_seq_len);
             start_step = lcp < n_prompt - 1 ? lcp : n_prompt - 1;
             prefix_cache_truncate(g->pcache, start_step);
         } else {
@@ -372,6 +432,7 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
         }
     }
     if (gp->stats) gp->stats->cached_tokens = start_step;
+    g->start_step = start_step;
 
     /* prev_token at the start of step k is the token being forwarded at k
      * (for k >= 1) — see the end-of-step update in gen_session_consume. */
@@ -621,6 +682,20 @@ static int sampling_writes_logits(const GenSession *g, int below_min) {
            sampler_penalties_active(g->ss) || !(g->ss->temperature < 1e-6f);
 }
 
+/* Once the prompt's last row is in the KV (its logits about to be
+ * sampled): when this session computed a good part of its prompt itself
+ * (at least --prompt-cache-min-tokens positions and a quarter of the
+ * prompt), the prompt's KV goes to the disk store, with the rendered text
+ * when there is one. A checkpoint that extends an earlier one (the next
+ * turn of a conversation) replaces it. Written now, not when the session
+ * ends, so a request cut off by an engine restart finds it when retried. */
+static void prompt_checkpoint(GenSession *g) {
+    int computed = g->n_prompt - g->start_step;
+    if (computed * 4 < g->n_prompt || g->pcache->n != g->n_prompt) return;
+    (void)kvstore_put_state(g->kvs, g->s, g->pcache->tokens, g->n_prompt, g->rendered,
+                            g->rendered_len, g->rendered ? g->n_prompt : 0, KV_DISK_COLD);
+}
+
 int gen_session_consume(GenSession *g, float *logits) {
     if (g->done) return 0;
     const Config *cfg = g->cfg;
@@ -643,6 +718,10 @@ int gen_session_consume(GenSession *g, float *logits) {
         return 0;
     }
     if (g->pcache && g->pos_offset == 0) prefix_cache_set(g->pcache, abs_pos, token);
+    if (g->kvs && g->cache_eligible && step == n_prompt - 1 && !g->kv_saved) {
+        g->kv_saved = 1;
+        prompt_checkpoint(g);
+    }
 
     /* Echo with logprobs: prompt token k's log-probability comes from row
      * k - 1's logits (the first has none); these logits are untouched. */
@@ -823,6 +902,8 @@ void gen_session_end(GenSession *g) {
         else stop_matcher_flush(&g->stop, g->callback, g->userdata);
         if (g->pstore && g->cache_eligible) prompt_store_save(g->pstore, g->cfg, g->s, g->pcache);
     }
+    free(g->rendered);
+    g->rendered = NULL;
     stop_matcher_free(&g->stop);
     free(g->gen_history);
     free(g->raw_logits);

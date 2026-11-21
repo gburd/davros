@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# tests/e2e_kv_disk.sh — disk KV checkpoints (--kv-disk-dir, ROADMAP 3.15):
+#   - a server writes a checkpoint for a long prompt; a NEW server on the same
+#     directory answers the same request with the prompt's KV loaded from disk
+#     (TTFT drops) and the same reply;
+#   - the next turn of that conversation (its rendered text extends the
+#     checkpoint's) reuses it in a third server, with the reply a cold server
+#     gives;
+#   - with --parallel 4 (the paged pool) the restarted server loads it too;
+#   - a corrupt and a wrong-ABI file are removed at startup; the rest load;
+#   - two servers on one directory at once: one loads the other's checkpoint;
+#   - --kv-disk-mb holds the directory under its budget;
+#   - after the engine proc crashes and restarts in the same server (its
+#     in-memory caches reset), the prompt loads from disk again.
+# Usage: tests/e2e_kv_disk.sh <model.gguf>
+set -u
+MODEL="${1:?usage: e2e_kv_disk.sh <model.gguf>}"
+BIN="./davros"
+PORT="${E2E_PORT:-8099}"
+PORT2=$((PORT + 1))
+TMP=$(mktemp -d)
+DIR="$TMP/kv"
+n_pass=0
+n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+PIDS=""
+cleanup() {
+    for p in $PIDS; do kill -9 "$p" 2>/dev/null; done
+    find "$TMP" -mindepth 1 -delete 2>/dev/null
+    rmdir "$TMP" 2>/dev/null
+}
+trap cleanup EXIT
+
+# start <port> <log> [flags...]: a server on DIR; its pid in $SPID.
+start() {
+    local port=$1 log=$2
+    shift 2
+    timeout 600 "$BIN" --model "$MODEL" --port "$port" --server --web-ui off --no-update-check \
+        --threads 4 --kv-disk-dir "$DIR" "$@" >"$log" 2>&1 &
+    SPID=$!
+    PIDS="$PIDS $SPID"
+    for _ in $(seq 1 240); do
+        curl -s -o /dev/null "http://127.0.0.1:$port/health" 2>/dev/null && return 0
+        sleep 0.5
+    done
+    fail "server on $port did not start"
+    return 1
+}
+stop() {
+    kill -TERM "$1" 2>/dev/null
+    wait "$1" 2>/dev/null
+}
+
+# chat <port> <turns>: one greedy streamed request; prints "ttft_ms sha".
+chat() {
+    python3 - "$1" "$2" <<'PY'
+import hashlib, json, sys, time, urllib.request
+port, turns = sys.argv[1], int(sys.argv[2])
+SYSTEM = "You are a careful assistant. " + " ".join(
+    f"Rule {i}: answer precisely and briefly." for i in range(60))
+msgs = [{"role": "system", "content": SYSTEM},
+        {"role": "user", "content": "Explain what a CPU cache is."}]
+if turns == 2:
+    msgs += [{"role": "assistant", "content": "A CPU cache is a small fast memory next to the cores."},
+             {"role": "user", "content": "Why is it faster than RAM?"}]
+body = json.dumps({"messages": msgs, "temperature": 0, "max_tokens": 24, "stream": True}).encode()
+req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", body,
+                             {"Content-Type": "application/json"})
+t0 = time.time()
+ttft = None
+text = ""
+with urllib.request.urlopen(req) as r:
+    for line in r:
+        line = line.decode().strip()
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        for c in json.loads(line[6:]).get("choices", []):
+            piece = c.get("delta", {}).get("content")
+            if piece:
+                if ttft is None:
+                    ttft = time.time() - t0
+                text += piece
+print(int((ttft or 0) * 1000), hashlib.sha1(text.encode()).hexdigest()[:12])
+PY
+}
+# disk <port> <field>: a counter from /v1/prompt_cache "disk".
+disk() {
+    curl -s "http://127.0.0.1:$1/v1/prompt_cache" |
+        python3 -c "import json,sys; print(json.load(sys.stdin)['disk']['$2'])"
+}
+clear_dir() { find "$DIR" -mindepth 1 -delete 2>/dev/null; }
+
+# 1. Cold server: the first request computes the prompt and writes a checkpoint.
+start "$PORT" "$TMP/a.log" || exit 1
+read -r cold_ms cold_sha < <(chat "$PORT" 1)
+w=$(disk "$PORT" writes)
+[ "$w" -ge 1 ] && pass "a cold prompt writes a checkpoint (writes=$w)" || fail "no checkpoint written ($w)"
+stop "$SPID"
+nf=$(find "$DIR" -name '*.dvkv' | wc -l)
+[ "$nf" -ge 1 ] && pass "the checkpoint is on disk after shutdown ($nf files)" || fail "no files in $DIR"
+
+# 2. A new server: the same request loads the prompt's KV from disk.
+start "$PORT" "$TMP/b.log" || exit 1
+read -r warm_ms warm_sha < <(chat "$PORT" 1)
+lt=$(disk "$PORT" loaded_tokens)
+[ "$lt" -ge 400 ] && pass "a restarted server loads the prompt from disk ($lt tokens)" || fail "loaded_tokens=$lt"
+[ "$warm_sha" = "$cold_sha" ] && pass "the reply is identical ($warm_sha)" || fail "reply differs: $cold_sha vs $warm_sha"
+[ "$warm_ms" -lt "$cold_ms" ] && pass "TTFT drops: ${cold_ms} ms cold, ${warm_ms} ms from disk" ||
+    fail "TTFT ${cold_ms} ms cold, ${warm_ms} ms from disk"
+stop "$SPID"
+
+# 3. The next turn (its text extends the checkpoint's) in a third server,
+# against the reply of a server that reuses nothing.
+start "$PORT" "$TMP/c.log" || exit 1
+read -r _ t2_sha < <(chat "$PORT" 2)
+th=$(disk "$PORT" text_hits)
+lt=$(disk "$PORT" loaded_tokens)
+[ "$th" -ge 1 ] && [ "$lt" -ge 400 ] && pass "the next turn reuses it by text prefix (text_hits=$th, $lt tokens)" ||
+    fail "next turn: text_hits=$th loaded=$lt"
+stop "$SPID"
+start "$PORT" "$TMP/c2.log" --prompt-cache off || exit 1
+read -r _ t2_ref < <(chat "$PORT" 2)
+stop "$SPID"
+[ "$t2_sha" = "$t2_ref" ] && pass "the reused turn's reply equals a cold one ($t2_sha)" ||
+    fail "turn 2 differs: $t2_sha vs $t2_ref"
+
+# 4. --parallel 4 (paged pool) after a restart.
+start "$PORT" "$TMP/d.log" --parallel 4 || exit 1
+read -r _ p_sha < <(chat "$PORT" 1)
+lt=$(disk "$PORT" loaded_tokens)
+[ "$lt" -ge 400 ] && [ "$p_sha" = "$cold_sha" ] && pass "--parallel 4 loads it into pool blocks, same reply ($lt tokens)" ||
+    fail "--parallel: loaded=$lt sha=$p_sha"
+stop "$SPID"
+
+# 5. Corrupt and wrong-ABI files are removed; the good ones still load.
+first=$(find "$DIR" -name '*.dvkv' | head -1)
+cp "$first" "$DIR/00000000000000aa.dvkv"
+printf '\x63\x00\x00\x00' | dd of="$DIR/00000000000000aa.dvkv" bs=1 seek=8 conv=notrunc 2>/dev/null
+cp "$first" "$DIR/00000000000000bb.dvkv"
+printf 'garbage' | dd of="$DIR/00000000000000bb.dvkv" bs=1 seek=100 conv=notrunc 2>/dev/null
+start "$PORT" "$TMP/e.log" || exit 1
+read -r _ e_sha < <(chat "$PORT" 1)
+[ ! -e "$DIR/00000000000000aa.dvkv" ] && [ ! -e "$DIR/00000000000000bb.dvkv" ] &&
+    pass "a wrong-ABI and a corrupt file were removed" || fail "bad files left: $(ls "$DIR")"
+lt=$(disk "$PORT" loaded_tokens)
+[ "$e_sha" = "$cold_sha" ] && [ "$lt" -ge 400 ] && pass "the good checkpoint still loads" ||
+    fail "after the bad files: sha=$e_sha loaded=$lt"
+grep -q "removed .*not a valid checkpoint" "$TMP/e.log" && pass "the removal is logged" || fail "no log line"
+stop "$SPID"
+
+# 6. Two servers on one directory: B loads what A wrote while both run.
+clear_dir
+start "$PORT" "$TMP/f.log" || exit 1
+A=$SPID
+start "$PORT2" "$TMP/g.log" || exit 1
+B=$SPID
+read -r _ a_sha < <(chat "$PORT" 1)
+sleep 1
+read -r _ b_sha < <(chat "$PORT2" 1)
+lt=$(disk "$PORT2" loaded_tokens)
+[ "$lt" -ge 400 ] && [ "$a_sha" = "$b_sha" ] && pass "a second server on the directory loads the first's checkpoint" ||
+    fail "two servers: loaded=$lt"
+stop "$A"
+stop "$B"
+if find "$DIR" -name '.tmp-*' | grep -q .; then fail "temp files left in $DIR"; else pass "no temp files left"; fi
+
+# 7. The budget: --kv-disk-mb 1 cannot hold a checkpoint of this prompt.
+clear_dir
+start "$PORT" "$TMP/h.log" --kv-disk-mb 1 || exit 1
+chat "$PORT" 1 >/dev/null
+used=$(disk "$PORT" bytes_used)
+[ "$used" -le $((1 << 20)) ] && pass "--kv-disk-mb 1 keeps the directory within 1 MiB ($used bytes)" ||
+    fail "over budget: $used bytes"
+stop "$SPID"
+
+# 8. An engine restart inside one server: the caches it resets are refilled
+# from disk, not by a prefill.
+clear_dir
+export DAVROS_TEST_FAULT=engine DAVROS_FAULT_GUARD=1
+start "$PORT" "$TMP/i.log" || exit 1
+unset DAVROS_TEST_FAULT DAVROS_FAULT_GUARD
+read -r _ r1_sha < <(chat "$PORT" 1)
+curl -s -m 60 -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+    -d '{"messages":[{"role":"user","content":"Say hi. @@davros-crash-engine@@"}],"max_tokens":8,"temperature":0}'
+for _ in $(seq 1 60); do
+    curl -s "http://127.0.0.1:$PORT/metrics" | grep -q '^davros_engine_restarts_total 1$' && break
+    sleep 0.5
+done
+lt0=$(disk "$PORT" loaded_tokens)
+read -r _ r2_sha < <(chat "$PORT" 1)
+lt1=$(disk "$PORT" loaded_tokens)
+[ $((lt1 - lt0)) -ge 400 ] && [ "$r1_sha" = "$r2_sha" ] &&
+    pass "after an engine restart the prompt loads from disk ($((lt1 - lt0)) tokens), same reply" ||
+    fail "engine restart: loaded $lt0 -> $lt1, sha $r1_sha vs $r2_sha"
+stop "$SPID"
+
+echo "=== e2e_kv_disk: $n_pass passed, $n_fail failed ==="
+[ "$n_fail" -eq 0 ]

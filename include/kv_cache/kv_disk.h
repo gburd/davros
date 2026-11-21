@@ -65,10 +65,13 @@ typedef enum {
 } KvDiskReason;
 
 /* A checkpoint to write. kv holds n_tokens positions in the payload layout
- * (kv_disk_bytes_per_pos bytes each). text may be NULL. */
+ * (kv_disk_bytes_per_pos bytes each). text (may be NULL) is the rendered
+ * text tokens[0..text_tokens) encode: a prompt's checkpoint also holds the
+ * reply's positions after it. */
 typedef struct {
     char   *text;
     size_t  text_len;
+    int     text_tokens;
     int    *tokens;
     int     n_tokens;
     float  *kv;
@@ -92,17 +95,19 @@ int  kv_disk_open(KvDisk **out, const char *dir, uint64_t budget_bytes, const Kv
 void kv_disk_close(KvDisk *d);
 
 /* Writes c (now_s: seconds since the epoch), replacing checkpoints it
- * extends and evicting others to fit. Returns 0, or -1 when it does not
- * fit the budget or the write failed (nothing left behind). */
-int  kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s);
+ * extends and evicting others to fit. A c without text takes over the
+ * text of a checkpoint it replaces (c->text then points at a malloc'd
+ * copy the caller frees, as it would its own). Returns 0, or -1 when it
+ * does not fit the budget or the write failed (nothing left behind). */
+int  kv_disk_put(KvDisk *d, KvDiskCkpt *c, int64_t now_s);
 
 /* The checkpoint sharing the longest token prefix with tokens[0..n),
  * at most max positions of it: returns the match (0: none) and its id. */
 int  kv_disk_match_tokens(KvDisk *d, const int *tokens, int n, int max, int *id);
 
 /* The longest checkpoint whose text is a prefix of text[0..len): returns
- * its token count (0: none), with a malloc'd copy of its tokens in *tokens
- * and its text length in *text_len. */
+ * the number of tokens its text encodes (0: none), with a malloc'd copy of
+ * them in *tokens and the text's length in *text_len. */
 int  kv_disk_match_text(KvDisk *d, const char *text, size_t len, int **tokens, size_t *text_len);
 
 /* Reads positions [0, n) of checkpoint id into a malloc'd *kv (payload

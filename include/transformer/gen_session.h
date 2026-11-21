@@ -61,6 +61,12 @@ typedef struct {
     double sum_logprob, step_lse;
     PrefixCache *pcache;
     PromptStore *pstore;
+    struct KvStore *kvs;           /* gp->kv_store where it applies (gen_session_start) */
+    char *rendered;                /* the chat-rendered prompt text (kvs only), or NULL */
+    size_t rendered_len;
+    int kv_loaded;                 /* positions loaded from the disk store */
+    int kv_saved;                  /* the prompt's checkpoint was offered */
+    int start_step;                /* prompt positions reused at start */
     int cache_eligible;
 
     const char *prompt_text;       /* the prompt as given (borrowed) */
@@ -102,6 +108,15 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
                         const char *prompt, const GenerationParams *gp,
                         TokenCallback callback, void *userdata);
 int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptStore *pstore);
+
+/* ROADMAP 3.15, between prepare and start: when the disk KV store
+ * (gp->kv_store) holds a longer prefix of the prompt than the `have`
+ * positions s already holds (at most max positions), loads it into s and
+ * pcache and returns its length; else returns have. gen_session_start
+ * calls it for a contiguous state; a paged state's owner (the batch core)
+ * calls it once the slot holds blocks for max positions. Blocks the
+ * calling thread for the read. */
+int gen_session_kv_load(GenSession *g, RunState *s, PrefixCache *pcache, int have, int max);
 
 /* 1 and the token/position to forward next, or 0 when the session is done. */
 int gen_session_input(const GenSession *g, int *token, int *pos);

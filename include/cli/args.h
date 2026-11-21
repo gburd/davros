@@ -189,6 +189,8 @@ typedef struct {
     float  kv_ram_fraction;    /* --kv-ram-fraction <f>: KV RAM budget (0=0.60) */
     int    prompt_cache_mb;    /* --prompt-cache-mb <N>: Phase 26 store (256)   */
     int    prompt_cache_min_tokens; /* --prompt-cache-min-tokens <N> (32)       */
+    char  *kv_disk_dir;        /* --kv-disk-dir <dir>: KV checkpoints (ROADMAP 3.15) */
+    int    kv_disk_mb;         /* --kv-disk-mb <N>: their budget (4096)           */
     bool   prompt_cache;       /* --prompt-cache on|off: server KV prefix reuse
                                   default (on)                                  */
 } CliArgs;

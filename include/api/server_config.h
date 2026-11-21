@@ -94,6 +94,8 @@ typedef struct {
     int              prompt_cache; /* --prompt-cache on|off: default for KV prefix reuse (1) */
     int              prompt_cache_mb;         /* --prompt-cache-mb: Phase 26 snapshot budget (0 = off) */
     int              prompt_cache_min_tokens; /* --prompt-cache-min-tokens: shortest stored sequence */
+    const char      *kv_disk_dir;             /* --kv-disk-dir: KV checkpoints on disk (NULL: off) */
+    int              kv_disk_mb;              /* --kv-disk-mb: their budget */
     int              queue_size;      /* --queue-size: requests that may wait for the slot (0 = 429) */
     int              queue_timeout_s; /* --queue-timeout: seconds a queued request waits */
     int              client_timeout_s; /* --client-timeout: seconds a client may stall a read or write */
