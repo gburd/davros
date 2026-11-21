@@ -19,65 +19,46 @@
  */
 typedef void (*tn_task_fn)(void *arg, int thread_id, int start, int end);
 
+typedef struct xtc_notify TpNotify;   /* libxtc's xtc_notify_t (<xtc_sync.h>) */
+
+/* One worker's parking state, a cache line of its own. */
+typedef struct {
+    TpNotify  *wake;     /* the dispatcher signals it while `parked` is set */
+    atomic_int parked;   /* 1 while the worker sleeps (or is about to) on `wake` */
+    char       pad[64 - sizeof(void *) - sizeof(atomic_int)];
+} TpWorker;
+
 /**
  * Thread pool for parallel work distribution.
  *
- * Threads are created once at initialization and reused across all
- * dispatches. No per-call pthread_create overhead.
+ * N-1 OS threads plus the dispatching thread. A dispatch cuts its items
+ * into chunks that every participant claims from one counter, so a thread
+ * that lost its core simply claims fewer; the dispatch waits only for the
+ * workers that joined it (see thread_pool.c for the gate protocol).
  */
 typedef struct {
     pthread_t *threads;
-    pthread_mutex_t mutex;
-    pthread_cond_t cond_work;   /* wake sleeping workers */
-    pthread_cond_t cond_done;   /* wake sleeping dispatcher */
-    int num_threads;
+    TpWorker  *workers;      /* [num_workers] */
+    TpNotify  *done;         /* the last leaving worker wakes a parked dispatcher */
+    int num_threads;         /* participants: num_workers + the dispatcher */
+    int num_workers;         /* OS threads, num_threads - 1 */
+    long long spin_ns;       /* poll this long before parking; 0 when all HT siblings are in use */
+    void *worker_args;       /* [num_workers] thread start arguments */
 
-    /* Task parameters — written by dispatcher before epoch increment */
+    /* The current dispatch: written by the dispatcher before it opens the gate. */
     tn_task_fn task_fn;
     void *task_arg;
-    int task_total;
+    int task_total, task_chunk, task_nchunks;
+    atomic_int next;         /* the next unclaimed chunk */
 
-    /* Spinlock-based dispatch (lock-free hot path).
-     *
-     * spin_epoch: dispatcher increments this (release) to trigger workers.
-     *   Workers spin until their cached epoch differs, then execute.
-     * spin_claimed: atomic counter — each worker claims its slice index.
-     * spin_remaining: decremented by each completing worker.
-     *   Dispatcher spins until it reaches 0.
-     *
-     * Hybrid fallback: after SPIN_LIMIT idle spins, workers/dispatcher
-     * fall back to condition variables so idle periods don't burn 100% CPU.
-     */
-    atomic_uint spin_epoch;
-    atomic_int  spin_claimed;
-    atomic_int  spin_remaining;
+    /* epoch << 32 | TP_GATE_CLOSED | joined workers still running. */
+    atomic_ullong gate;
+    atomic_int    caller_parked;
+    atomic_bool   shutdown;
 
-    /* K-5: caller-participates design.
-     * num_threads  = total parallelism (N slices of work, indices 0..N-1)
-     * num_workers  = N-1 OS threads (indices 0..N-2)
-     * Calling thread (main/dispatcher) executes slice N-1 directly.
-     * Total OS threads on HW = N, not N+1 — oversubscription eliminated. */
-    int num_workers;     /* = num_threads - 1; OS threads actually created */
-    int physical_cores;  /* distinct (physical_id, core_id) pairs on this CPU */
-
-    /*
-     * When n_threads >= physical_cores * 2 (all HT siblings active),
-     * spinning wastes occupied HW slots. Set to true to make both
-     * workers and dispatcher go straight to pthread_cond_wait instead
-     * of spinning. Eliminates T=8 collapse under background system load.
-     */
-    bool use_blocking_wait;
-
-    /* Legacy fields — kept for shutdown signaling only */
-    unsigned int dispatch_epoch; /* mirrors spin_epoch for compatibility */
-    /* atomic: read by worker_entry's lock-free spin path without holding
-     * tp->mutex (2026-09-18 TSan finding — was a plain bool, a real data
-     * race with threadpool_destroy's mutex-protected write; see mistakes.md). */
-    atomic_bool shutdown;
-
-    /* Load accounting (2026-11-13, /metrics davros_simd_pool_*): wall time
-     * inside threadpool_dispatch, the part of it the caller spent waiting
-     * for workers after its own slice (barrier imbalance), and dispatches.
+    /* Load accounting (/metrics davros_simd_pool_*): wall time inside
+     * threadpool_dispatch, the part of it the caller spent waiting for
+     * joined workers after the last chunk was claimed, and dispatches.
      * Written by the caller thread only; read from any thread. */
     atomic_llong dispatch_ns;
     atomic_llong barrier_ns;
@@ -97,8 +78,11 @@ ThreadPool *threadpool_create(int n);
 /**
  * Dispatch work across the pool.
  *
- * Divides 'total' work items evenly among threads, calls fn for each slice,
- * and blocks until all threads complete.
+ * Calls fn on consecutive chunks [start, end) that cover 0..total once,
+ * from whichever participants claim them, and returns when every chunk is
+ * done. fn must not depend on which thread or chunk computes an item;
+ * thread_id (0..num_threads-1) is unique among concurrent calls, so it can
+ * index per-thread scratch.
  *
  * @param tp    Thread pool
  * @param fn    Task function called by each worker
@@ -108,19 +92,14 @@ ThreadPool *threadpool_create(int n);
 void threadpool_dispatch(ThreadPool *tp, tn_task_fn fn, void *arg, int total);
 
 /**
- * Dynamic variant (2026-10-21): fn is called on consecutive chunks of
- * `chunk` items ([start, end) with end - start <= chunk) that the pool
- * slices claim from a shared atomic counter until `total` is covered, so a
- * slice delayed by the OS/VM does not hold up the whole dispatch. fn must be
- * a pure per-item task (each item's result independent of which slice or
- * chunk computes it) — true for every row-parallel GEMV. thread_id is the
- * claiming slice. chunk <= 0 picks threadpool_chunk_size(tp, total). tp may
- * be NULL (runs fn(arg, 0, 0, total) inline).
+ * threadpool_dispatch with chunks of `chunk` items (the last may be
+ * shorter). chunk <= 0 picks threadpool_chunk_size(tp, total). tp may be
+ * NULL (runs fn(arg, 0, 0, total) inline).
  */
 void threadpool_dispatch_chunked(ThreadPool *tp, tn_task_fn fn, void *arg,
                                  int total, int chunk);
 
-/** ~8 chunks per slice, a multiple of 8 items, at least 8. */
+/** About TP_CHUNKS_PER_THREAD chunks per thread; a multiple of 8 items once that is >= 8. */
 int threadpool_chunk_size(const ThreadPool *tp, int total);
 
 /**

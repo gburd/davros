@@ -4,21 +4,58 @@
 #include <stdio.h>
 #include <string.h>
 #include <xtc.h>
+#include <xtc_sync.h>
 
 /*
- * How many times a WORKER spins with CPU_RELAX() before falling back to
- * pthread_cond_wait. During active inference, dispatches arrive every
- * ~170 µs (at 19 tok/s with ~300 matmuls/token). Workers spin briefly
- * between dispatches to avoid kernel wakeup latency.
+ * The SIMD pool: N-1 OS worker threads plus the dispatching thread, which
+ * works too (so N threads on N cores, never N+1).
  *
- * At 4 GHz, _mm_pause adds ~10–40 cycles → SPIN_LIMIT = 40 000 ≈ 160 µs.
- * Workers spin for up to 160 µs, then sleep until next cond_broadcast.
+ * A dispatch cuts its items into chunks (about TP_CHUNKS_PER_THREAD per
+ * thread) that every participant claims from one atomic counter. A thread
+ * that runs slowly or late, because another process shares its core, claims
+ * fewer chunks instead of holding up a fixed slice of its own. Measured
+ * 2026-11-21 on arnold (8 threads in 8 cores, one busy loop on one of them):
+ * the old fixed-slice pool, which waited for every worker at a spin barrier,
+ * fell from 14.2 to 4.0 tok/s on SmolLM2-1.7B and from 87 to 2.8 on
+ * SmolLM2-135M.
  *
- * When use_blocking_wait is true (n_threads >= physical_cores * 2),
- * SPIN_LIMIT is effectively 0 — workers and dispatcher go straight to
- * cond_var to avoid burning HW slots that are already fully subscribed.
+ * The gate. The dispatcher waits only for workers that joined the dispatch,
+ * never for one that has not woken up yet. `gate` packs the dispatch epoch
+ * (high 32 bits), TP_GATE_CLOSED and the count of joined workers still
+ * inside the dispatch. The dispatcher publishes the task, then stores a new
+ * epoch with the gate open and the count 0. A worker that sees the new epoch
+ * joins with a CAS that bumps the count only while the gate is open and the
+ * epoch is unchanged, claims chunks until none are left, and leaves by
+ * decrementing the count. When the dispatcher finds no chunk left to claim
+ * it closes the gate (no more joins) and waits for the count to reach 0. A
+ * worker that wakes after the close skips the dispatch: every chunk is
+ * already claimed. The task fields are only read by joined workers, so the
+ * next dispatch may overwrite them once the count is 0.
+ *
+ * Waiting. Between dispatches a worker polls the gate for up to
+ * spin_ns, then parks on its own xtc_notify; the dispatcher wakes parked
+ * workers after opening the gate. The dispatcher's own wait for the joined
+ * workers polls the same way, then parks on `done`. A worker that parks
+ * quickly uses little CPU, so on a shared core the kernel runs it soon after
+ * the wake (a sleeper's lag credit), and the chunk claim keeps whatever it
+ * misses from stalling the others. Both park hand-offs are Dekker-style
+ * (store own flag, then load the other side's word, all seq_cst), so a wake
+ * is never lost; a stray stored signal only costs one extra gate check.
  */
-#define SPIN_LIMIT 40000
+
+#define TP_GATE_CLOSED (1ull << 31)
+#define TP_GATE_COUNT  (TP_GATE_CLOSED - 1)
+#define TP_GATE_EPOCH(g) ((unsigned)((g) >> 32))
+
+/* Chunks per participant: more lets the others absorb a slow thread's
+ * share, fewer saves claims. Overridable with DAVROS_POOL_CHUNKS (A/B aid). */
+#define TP_CHUNKS_PER_THREAD 8
+/* Poll budget before parking: one decode step's gaps between dispatches
+ * are a few microseconds, a step boundary much longer. Overridable with
+ * DAVROS_POOL_SPIN_US (A/B aid). */
+#define TP_SPIN_US 50
+/* Polls between clock reads while spinning. */
+#define TP_SPIN_CLOCK_EVERY 64
 
 /*
  * Count distinct (physical_id, core_id) pairs from /proc/cpuinfo.
@@ -61,126 +98,138 @@ static int detect_physical_cores(void) {
 #  include <immintrin.h>
 #  define CPU_RELAX() _mm_pause()
 #elif defined(__aarch64__) && defined(__GNUC__)
-/* isb stalls for tens of cycles, like x86 pause; an empty body made
- * SPIN_LIMIT a few microseconds on ARM, so workers slept on the condvar
- * between the matmuls of one token and paid a futex wake for each. */
+/* isb stalls for tens of cycles, like x86 pause; an empty body made the
+ * spin a few microseconds on ARM, so workers slept on the condvar between
+ * the matmuls of one token and paid a futex wake for each. */
 #  define CPU_RELAX() __asm__ __volatile__("isb" ::: "memory")
 #else
 #  define CPU_RELAX() do {} while(0)
 #endif
 
+/* A positive integer from the environment, else `def`. */
+static int env_int(const char *name, int def) {
+    const char *e = getenv(name);
+    if (!e || !*e) return def;
+    int v = atoi(e);
+    return v >= 0 ? v : def;
+}
+
+static int tp_chunks_per_thread(void) {
+    static int v = -1;
+    if (v < 0) {
+        int c = env_int("DAVROS_POOL_CHUNKS", TP_CHUNKS_PER_THREAD);
+        v = c > 0 ? c : 1;
+    }
+    return v;
+}
+
 /*
- * K-5: Caller-participates thread pool.
- *
- * Root cause of T=7/T=8 oversubscription cliff:
- *   Old design: N workers + 1 spinning dispatcher = N+1 threads on N HW slots.
- *   At T=7 (8 logical CPUs): 8 threads fighting for 8 HW slots → OS preempts.
- *   At T=8: 9 threads on 8 HW slots → severe context-switch storm.
- *
- * Fix: create only N-1 OS worker threads. The calling (main) thread executes
- * the Nth work slice directly in threadpool_dispatch(). Total = N threads,
- * exactly matching N hardware slots. No wasted spinning dispatcher.
- *
- *   T=1: 0 OS workers, caller does all work (no thread overhead)
- *   T=4: 3 OS workers + caller = 4 threads on 4 physical cores
- *   T=8: 7 OS workers + caller = 8 threads on 8 logical cores (perfect fit)
- *
- * Worker threads handle slices 0..N-2 via atomic claim.
- * Caller always handles slice N-1.
+ * Poll until done(tp, arg) holds or tp->spin_ns passes. Returns 1 if it
+ * holds. The clock is read every TP_SPIN_CLOCK_EVERY polls only.
  */
+static int spin_until(const ThreadPool *tp, int (*done)(const ThreadPool *, unsigned),
+                      unsigned arg) {
+    if (tp->spin_ns <= 0) return done(tp, arg);
+    long long deadline = (long long)xtc_clock_mono() + tp->spin_ns;
+    for (;;) {
+        for (int i = 0; i < TP_SPIN_CLOCK_EVERY; i++) {
+            if (done(tp, arg)) return 1;
+            CPU_RELAX();
+        }
+        if ((long long)xtc_clock_mono() >= deadline) return done(tp, arg);
+    }
+}
+
+/* A new dispatch (or shutdown) since epoch `seen`. */
+static int gate_moved(const ThreadPool *tp, unsigned seen) {
+    ThreadPool *p = (ThreadPool *)tp;
+    return atomic_load(&p->shutdown) || TP_GATE_EPOCH(atomic_load(&p->gate)) != seen;
+}
+
+/* The joined workers of epoch `epoch` have all left. */
+static int gate_drained(const ThreadPool *tp, unsigned epoch) {
+    (void)epoch;
+    ThreadPool *p = (ThreadPool *)tp;
+    return (atomic_load(&p->gate) & TP_GATE_COUNT) == 0;
+}
+
+/* Claim and run chunks of the current dispatch until none are left. */
+static void run_chunks(ThreadPool *tp, int thread_id) {
+    const int total = tp->task_total, chunk = tp->task_chunk, nchunks = tp->task_nchunks;
+    for (;;) {
+        int k = atomic_fetch_add_explicit(&tp->next, 1, memory_order_relaxed);
+        if (k >= nchunks) return;
+        int start = k * chunk;
+        int end = total - start < chunk ? total : start + chunk;
+        tp->task_fn(tp->task_arg, thread_id, start, end);
+    }
+}
+
+/* Join epoch `epoch` if its gate is still open; 1 if joined. */
+static int gate_join(ThreadPool *tp, unsigned epoch) {
+    unsigned long long g = atomic_load_explicit(&tp->gate, memory_order_relaxed);
+    for (;;) {
+        if (TP_GATE_EPOCH(g) != epoch || (g & TP_GATE_CLOSED)) return 0;
+        if (atomic_compare_exchange_weak_explicit(&tp->gate, &g, g + 1, memory_order_acquire,
+                                                  memory_order_relaxed))
+            return 1;
+    }
+}
+
+/* Leave a joined dispatch; the last one out wakes a parked dispatcher. */
+static void gate_leave(ThreadPool *tp) {
+    unsigned long long g = atomic_fetch_sub(&tp->gate, 1ull) - 1;
+    if ((g & TP_GATE_COUNT) == 0 && (g & TP_GATE_CLOSED) &&
+        atomic_exchange(&tp->caller_parked, 0))
+        (void)xtc_notify_signal(tp->done);
+}
+
+typedef struct {
+    ThreadPool *tp;
+    int         id;
+} TpWorkerArg;
+
 static void *worker_entry(void *opaque) {
-    ThreadPool *tp = (ThreadPool *)opaque;
-    unsigned int last_epoch = 0;
+    TpWorkerArg *wa = (TpWorkerArg *)opaque;
+    ThreadPool *tp = wa->tp;
+    const int id = wa->id;
+    TpWorker *self = &tp->workers[id];
+    unsigned seen = 0;
 
     for (;;) {
-        /* ── Phase 1: Wait for a new dispatch ───────────────────────── */
-        if (tp->use_blocking_wait) {
-            /*
-             * Fully subscribed mode (n_threads >= physical_cores * 2):
-             * Skip spin loop entirely — go straight to cond_wait.
-             * Spinning when HW slots are already saturated wastes cycles
-             * and causes priority inversion vs the caller's work slice.
-             */
-            pthread_mutex_lock(&tp->mutex);
-            while (!atomic_load_explicit(&tp->shutdown, memory_order_acquire) &&
-                   atomic_load_explicit(&tp->spin_epoch,
-                                        memory_order_acquire) == last_epoch) {
-                pthread_cond_wait(&tp->cond_work, &tp->mutex);
+        /* Wait for a new epoch: poll, then park. */
+        while (!spin_until(tp, gate_moved, seen)) {
+            atomic_store(&self->parked, 1);
+            if (gate_moved(tp, seen)) {
+                atomic_store(&self->parked, 0);
+                break;
             }
-            if (!atomic_load_explicit(&tp->shutdown, memory_order_acquire)) {
-                last_epoch = atomic_load_explicit(&tp->spin_epoch,
-                                                  memory_order_relaxed);
-            }
-            pthread_mutex_unlock(&tp->mutex);
-        } else {
-            int spins = 0;
-            for (;;) {
-                if (atomic_load_explicit(&tp->shutdown, memory_order_acquire)) return NULL;
-                unsigned int cur = atomic_load_explicit(&tp->spin_epoch,
-                                                        memory_order_acquire);
-                if (cur != last_epoch) {
-                    last_epoch = cur;
-                    break;
-                }
-                if (++spins < SPIN_LIMIT) {
-                    CPU_RELAX();
-                } else {
-                    /* Fall back to OS sleep to avoid burning CPU when idle */
-                    pthread_mutex_lock(&tp->mutex);
-                    while (!atomic_load_explicit(&tp->shutdown, memory_order_acquire) &&
-                           atomic_load_explicit(&tp->spin_epoch,
-                                                memory_order_acquire) == last_epoch) {
-                        pthread_cond_wait(&tp->cond_work, &tp->mutex);
-                    }
-                    if (!atomic_load_explicit(&tp->shutdown, memory_order_acquire)) {
-                        last_epoch = atomic_load_explicit(&tp->spin_epoch,
-                                                          memory_order_relaxed);
-                    }
-                    pthread_mutex_unlock(&tp->mutex);
-                    break;
-                }
-            }
+            (void)xtc_notify_wait(self->wake, -1);
         }
         if (atomic_load_explicit(&tp->shutdown, memory_order_acquire)) return NULL;
-
-        /* ── Phase 2: Atomically claim a slice index (0..N-2) ────────── */
-        int idx      = atomic_fetch_add_explicit(&tp->spin_claimed, 1,
-                                                  memory_order_relaxed);
-        int total    = tp->task_total;
-        int nthreads = tp->num_threads;
-        tn_task_fn fn = tp->task_fn;
-        void *arg     = tp->task_arg;
-
-        /* Compute row range [start, end) for this thread */
-        int chunk     = total / nthreads;
-        int remainder = total % nthreads;
-        int start, end;
-        if (idx < remainder) {
-            start = idx * (chunk + 1);
-            end   = start + chunk + 1;
-        } else {
-            start = remainder * (chunk + 1) + (idx - remainder) * chunk;
-            end   = start + chunk;
-        }
-
-        /* ── Phase 3: Execute ───────────────────────────────────────── */
-        if (start < total && fn) {
-            fn(arg, idx, start, end);
-        }
-
-        /* ── Phase 4: Signal completion ─────────────────────────────── */
-        int rem = atomic_fetch_sub_explicit(&tp->spin_remaining, 1,
-                                             memory_order_acq_rel);
-        if (rem == 1) {
-            /*
-             * Last worker: wake the caller in case it fell back to
-             * cond_var sleep (rare — only when tasks are very slow).
-             */
-            pthread_mutex_lock(&tp->mutex);
-            pthread_cond_signal(&tp->cond_done);
-            pthread_mutex_unlock(&tp->mutex);
-        }
+        seen = TP_GATE_EPOCH(atomic_load_explicit(&tp->gate, memory_order_relaxed));
+        if (!gate_join(tp, seen)) continue;
+        run_chunks(tp, id);
+        gate_leave(tp);
     }
+}
+
+/* Free what threadpool_create made; the workers have been joined. */
+static void tp_free(ThreadPool *tp) {
+    if (tp->workers)
+        for (int i = 0; i < tp->num_workers; i++) xtc_notify_destroy(tp->workers[i].wake);
+    xtc_notify_destroy(tp->done);
+    free(tp->workers);
+    free(tp->worker_args);
+    free(tp->threads);
+    free(tp);
+}
+
+/* Stop and join the first `started` workers. */
+static void tp_stop(ThreadPool *tp, int started) {
+    atomic_store(&tp->shutdown, true);
+    for (int i = 0; i < started; i++) (void)xtc_notify_signal(tp->workers[i].wake);
+    for (int i = 0; i < started; i++) pthread_join(tp->threads[i], NULL);
 }
 
 ThreadPool *threadpool_create(int n) {
@@ -188,76 +237,50 @@ ThreadPool *threadpool_create(int n) {
 
     ThreadPool *tp = calloc(1, sizeof(ThreadPool));
     if (!tp) return NULL;
-
     tp->num_threads = n;
-    tp->num_workers = n - 1; /* OS threads; caller handles the Nth slice */
-    atomic_store_explicit(&tp->shutdown, false, memory_order_relaxed);
-    tp->task_fn     = NULL;
+    tp->num_workers = n - 1;
 
-    /*
-     * K-5 blocking-wait mode: when thread count >= physical_cores * 2
-     * (i.e., using both HyperThreading siblings on every physical core),
-     * spin-waiting burns occupied HW slots instead of yielding them.
-     * Switch workers and dispatcher to immediate cond_wait in that case.
-     */
-    int phys = detect_physical_cores();
-    tp->physical_cores    = phys;
-    tp->use_blocking_wait = (n >= phys * 2);
+    /* When the pool uses every hardware thread (both HT siblings of each
+     * core), a poll steals a slot a sibling is computing on: park at once. */
+    tp->spin_ns = n >= detect_physical_cores() * 2
+                      ? 0 : (long long)env_int("DAVROS_POOL_SPIN_US", TP_SPIN_US) * 1000;
+    atomic_init(&tp->gate, 0);
+    atomic_init(&tp->next, 0);
+    atomic_init(&tp->caller_parked, 0);
+    atomic_init(&tp->shutdown, false);
+    atomic_init(&tp->dispatch_ns, 0);
+    atomic_init(&tp->barrier_ns, 0);
+    atomic_init(&tp->dispatches, 0);
 
-    atomic_store(&tp->spin_epoch,     0u);
-    atomic_store(&tp->spin_claimed,   0);
-    atomic_store(&tp->spin_remaining, 0);
-
-    if (pthread_mutex_init(&tp->mutex, NULL) != 0) {
-        free(tp);
+    size_t nw = (size_t)(n > 1 ? n - 1 : 1);
+    tp->threads = malloc(sizeof(pthread_t) * nw);
+    tp->workers = calloc(nw, sizeof(TpWorker));
+    tp->worker_args = calloc(nw, sizeof(TpWorkerArg));
+    if (!tp->threads || !tp->workers || !tp->worker_args ||
+        xtc_notify_create(&tp->done) != XTC_OK) {
+        tp->num_workers = 0;
+        tp_free(tp);
         return NULL;
     }
-    if (pthread_cond_init(&tp->cond_work, NULL) != 0) {
-        pthread_mutex_destroy(&tp->mutex);
-        free(tp);
-        return NULL;
-    }
-    if (pthread_cond_init(&tp->cond_done, NULL) != 0) {
-        pthread_cond_destroy(&tp->cond_work);
-        pthread_mutex_destroy(&tp->mutex);
-        free(tp);
-        return NULL;
-    }
-
-    /* Allocate thread array (may be 0 for n=1 — malloc(0) is valid in C99) */
-    tp->threads = malloc(sizeof(pthread_t) * (size_t)(n > 1 ? n - 1 : 1));
-    if (!tp->threads) {
-        pthread_cond_destroy(&tp->cond_done);
-        pthread_cond_destroy(&tp->cond_work);
-        pthread_mutex_destroy(&tp->mutex);
-        free(tp);
-        return NULL;
-    }
-
     for (int i = 0; i < tp->num_workers; i++) {
-        if (pthread_create(&tp->threads[i], NULL, worker_entry, tp) != 0) {
-            /* Shut down threads created so far */
-            pthread_mutex_lock(&tp->mutex);
-            atomic_store_explicit(&tp->shutdown, true, memory_order_release);
-            pthread_cond_broadcast(&tp->cond_work);
-            pthread_mutex_unlock(&tp->mutex);
-            for (int j = 0; j < i; j++) {
-                pthread_join(tp->threads[j], NULL);
-            }
-            free(tp->threads);
-            pthread_cond_destroy(&tp->cond_done);
-            pthread_cond_destroy(&tp->cond_work);
-            pthread_mutex_destroy(&tp->mutex);
-            free(tp);
+        if (xtc_notify_create(&tp->workers[i].wake) != XTC_OK) {
+            tp->num_workers = i;
+            tp_free(tp);
+            return NULL;
+        }
+        atomic_init(&tp->workers[i].parked, 0);
+    }
+    TpWorkerArg *args = (TpWorkerArg *)tp->worker_args;
+    for (int i = 0; i < tp->num_workers; i++) {
+        args[i].tp = tp;
+        args[i].id = i;
+        if (pthread_create(&tp->threads[i], NULL, worker_entry, &args[i]) != 0) {
+            tp_stop(tp, i);
+            tp_free(tp);
             return NULL;
         }
     }
-
     return tp;
-}
-
-static long long tp_now_ns(void) {
-    return (long long)xtc_clock_mono();
 }
 
 void threadpool_load(const ThreadPool *tp, long long *dispatch_ns, long long *barrier_ns,
@@ -267,150 +290,62 @@ void threadpool_load(const ThreadPool *tp, long long *dispatch_ns, long long *ba
     *dispatches = tp ? atomic_load(&((ThreadPool *)tp)->dispatches) : 0;
 }
 
-void threadpool_dispatch(ThreadPool *tp, tn_task_fn fn, void *arg, int total) {
-    if (!tp || !fn || total <= 0) return;
-
-    int n         = tp->num_threads;
-    int n_workers = tp->num_workers; /* n - 1 */
-    long long t_begin = tp_now_ns();
-
-    /*
-     * Write task parameters BEFORE incrementing spin_epoch.
-     * The release fence ensures workers see these writes after they
-     * observe the new epoch via their acquire load.
-     */
-    tp->task_fn    = fn;
-    tp->task_arg   = arg;
-    tp->task_total = total;
-    atomic_store_explicit(&tp->spin_claimed,   0,        memory_order_relaxed);
-    atomic_store_explicit(&tp->spin_remaining, n_workers, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
-
-    if (n_workers > 0) {
-        /* Increment epoch — workers spin-watching this will wake immediately */
-        atomic_fetch_add_explicit(&tp->spin_epoch, 1u, memory_order_release);
-        /* Also broadcast to wake any workers that fell back to cond_var sleep */
-        pthread_mutex_lock(&tp->mutex);
-        tp->dispatch_epoch++;
-        pthread_cond_broadcast(&tp->cond_work);
-        pthread_mutex_unlock(&tp->mutex);
-    }
-
-    /*
-     * K-5: Caller executes slice N-1 in parallel with the N-1 workers.
-     * No spinning waste — this thread does useful computation instead.
-     */
-    {
-        int idx       = n - 1;
-        int chunk     = total / n;
-        int remainder = total % n;
-        int start, end;
-        if (idx < remainder) {
-            start = idx * (chunk + 1);
-            end   = start + chunk + 1;
-        } else {
-            start = remainder * (chunk + 1) + (idx - remainder) * chunk;
-            end   = start + chunk;
-        }
-        if (start < total) {
-            fn(arg, idx, start, end);
-        }
-    }
-    long long t_own = tp_now_ns();
-
-    /* Wait for N-1 workers to finish */
-    if (n_workers > 0) {
-        if (tp->use_blocking_wait) {
-            /*
-             * Fully-subscribed mode: go straight to cond_wait.
-             * Workers signal cond_done when spin_remaining hits 0.
-             */
-            pthread_mutex_lock(&tp->mutex);
-            while (atomic_load_explicit(&tp->spin_remaining,
-                                        memory_order_acquire) > 0) {
-                pthread_cond_wait(&tp->cond_done, &tp->mutex);
-            }
-            pthread_mutex_unlock(&tp->mutex);
-        } else {
-            int spins = 0;
-            while (atomic_load_explicit(&tp->spin_remaining, memory_order_acquire) > 0) {
-                if (++spins < SPIN_LIMIT) {
-                    CPU_RELAX();
-                } else {
-                    pthread_mutex_lock(&tp->mutex);
-                    while (atomic_load_explicit(&tp->spin_remaining,
-                                                memory_order_acquire) > 0) {
-                        pthread_cond_wait(&tp->cond_done, &tp->mutex);
-                    }
-                    pthread_mutex_unlock(&tp->mutex);
-                    break;
-                }
-            }
-        }
-    }
-    long long t_end = tp_now_ns();
-    atomic_fetch_add_explicit(&tp->dispatch_ns, t_end - t_begin, memory_order_relaxed);
-    atomic_fetch_add_explicit(&tp->barrier_ns, t_end - t_own, memory_order_relaxed);
-    atomic_fetch_add_explicit(&tp->dispatches, 1, memory_order_relaxed);
-}
-
-/* ── Dynamic chunked dispatch (2026-10-21) ────────────────────────────────── */
-typedef struct {
-    tn_task_fn fn;
-    void      *arg;
-    int        total, chunk;
-    atomic_int next;
-} TpChunkedArgs;
-
-static void tp_chunked_trampoline(void *opaque, int thread_id, int start, int end) {
-    (void)start; (void)end;
-    TpChunkedArgs *c = (TpChunkedArgs *)opaque;
-    for (;;) {
-        int k  = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
-        long s = (long)k * c->chunk;
-        if (s >= c->total) break;
-        int e = (int)(s + c->chunk < c->total ? s + c->chunk : c->total);
-        c->fn(c->arg, thread_id, (int)s, e);
-    }
-}
-
 int threadpool_chunk_size(const ThreadPool *tp, int total) {
     int nt = tp ? tp->num_threads : 1;
-    int c = total / (nt * 8);
-    c = (c + 7) & ~7;
-    return c < 8 ? 8 : c;
+    int c = (total + nt * tp_chunks_per_thread() - 1) / (nt * tp_chunks_per_thread());
+    if (c >= 8) c = (c + 7) & ~7;  /* whole SIMD row groups */
+    return c < 1 ? 1 : c;
 }
 
 void threadpool_dispatch_chunked(ThreadPool *tp, tn_task_fn fn, void *arg,
                                  int total, int chunk) {
     if (!fn || total <= 0) return;
     if (!tp || tp->num_threads <= 1) { fn(arg, 0, 0, total); return; }
-    TpChunkedArgs c;
-    c.fn = fn; c.arg = arg; c.total = total;
-    c.chunk = chunk > 0 ? chunk : threadpool_chunk_size(tp, total);
-    atomic_init(&c.next, 0);
-    /* threadpool_dispatch's release fence publishes c; its completion wait
-     * orders every fn() write before we return. */
-    threadpool_dispatch(tp, tp_chunked_trampoline, &c, tp->num_threads);
+    if (chunk <= 0) chunk = threadpool_chunk_size(tp, total);
+    long long t_begin = (long long)xtc_clock_mono();
+
+    /* Publish the task, then open the gate of a new epoch. */
+    tp->task_fn = fn;
+    tp->task_arg = arg;
+    tp->task_total = total;
+    tp->task_chunk = chunk;
+    tp->task_nchunks = (int)(((long)total + chunk - 1) / chunk);
+    atomic_store_explicit(&tp->next, 0, memory_order_relaxed);
+    unsigned epoch = TP_GATE_EPOCH(atomic_load_explicit(&tp->gate, memory_order_relaxed)) + 1;
+    atomic_store(&tp->gate, (unsigned long long)epoch << 32);
+    for (int i = 0; i < tp->num_workers; i++)
+        if (atomic_load(&tp->workers[i].parked) && atomic_exchange(&tp->workers[i].parked, 0))
+            (void)xtc_notify_signal(tp->workers[i].wake);
+
+    /* Work alongside, then close the gate and wait for the joined workers. */
+    run_chunks(tp, tp->num_threads - 1);
+    long long t_own = (long long)xtc_clock_mono();
+    atomic_fetch_or(&tp->gate, TP_GATE_CLOSED);
+    while (!spin_until(tp, gate_drained, epoch)) {
+        atomic_store(&tp->caller_parked, 1);
+        if (gate_drained(tp, epoch)) {
+            atomic_store(&tp->caller_parked, 0);
+            break;
+        }
+        (void)xtc_notify_wait(tp->done, -1);
+    }
+    /* A signal left stored by a worker that saw us parked just before we
+     * found the count at 0 only makes a later park return early: every
+     * park sits in a loop that re-tests its condition. */
+
+    long long t_end = (long long)xtc_clock_mono();
+    atomic_fetch_add_explicit(&tp->dispatch_ns, t_end - t_begin, memory_order_relaxed);
+    atomic_fetch_add_explicit(&tp->barrier_ns, t_end - t_own, memory_order_relaxed);
+    atomic_fetch_add_explicit(&tp->dispatches, 1, memory_order_relaxed);
+}
+
+void threadpool_dispatch(ThreadPool *tp, tn_task_fn fn, void *arg, int total) {
+    if (!tp || !fn || total <= 0) return;
+    threadpool_dispatch_chunked(tp, fn, arg, total, 0);
 }
 
 void threadpool_destroy(ThreadPool *tp) {
     if (!tp) return;
-
-    pthread_mutex_lock(&tp->mutex);
-    atomic_store_explicit(&tp->shutdown, true, memory_order_release);
-    pthread_cond_broadcast(&tp->cond_work);
-    pthread_mutex_unlock(&tp->mutex);
-
-    for (int i = 0; i < tp->num_workers; i++) {
-        pthread_join(tp->threads[i], NULL);
-    }
-
-    free(tp->threads);
-    pthread_cond_destroy(&tp->cond_done);
-    pthread_cond_destroy(&tp->cond_work);
-    pthread_mutex_destroy(&tp->mutex);
-    free(tp);
+    tp_stop(tp, tp->num_workers);
+    tp_free(tp);
 }
-
-
