@@ -52,6 +52,14 @@ typedef struct {
     const float *rope_factors_long;   /* LongRoPE: frequency factors used instead of
                                          rope_freq_factors when a sequence's context exceeds
                                          rope_orig_ctx_len (llama.cpp's rule); into the mmap */
+    /* Embedding models (2026-11-20): "<arch>.pooling_type" (ENC_POOL_*,
+     * transformer/encoder.h; 0 = the file has none: not an embedder), and
+     * whether the model is a bidirectional encoder (bert, nomic-bert) that
+     * cannot generate text. */
+    int   pooling;
+    int   is_encoder;
+    int   sep_token_id;    /* tokenizer.ggml.seperator_token_id (WordPiece [SEP]), -1 = none */
+    int   add_eos_token;   /* tokenizer.ggml.add_eos_token (Qwen3-Embedding: EOS ends the text) */
 } Config;
 
 /* True when layer l attends over a sliding window (cfg->swa_window > 0). */

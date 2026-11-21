@@ -343,6 +343,8 @@ set(TRANSFORMER_SOURCES
     src/transformer/latent_moe.c
     src/transformer/nemotron_h.c
     src/transformer/mxfp4_dot.c
+    src/transformer/encoder.c
+    src/transformer/embed.c
 )
 
 set(SAMPLING_SOURCES

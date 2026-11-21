@@ -13,6 +13,7 @@
 #include "core/unpack.h"
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
+#include "transformer/encoder.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -270,7 +271,7 @@ static float *norm_to_f32(const GGUFHeader *hdr, const char *name,
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "nemotron_h_moe",
-    "gemma2", "gemma3", "phi3", "gpt-oss", "bitnet*", NULL
+    "gemma2", "gemma3", "phi3", "gpt-oss", "bert", "nomic-bert", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -294,6 +295,11 @@ static int arch_is_gemma(const char *arch) {
  * LongRoPE). */
 static int arch_wide_attention(const char *arch) {
     return arch_is_gemma(arch) || strcmp(arch, "phi3") == 0 || strcmp(arch, "gpt-oss") == 0;
+}
+
+/* Bidirectional encoders (embedding models only, transformer/encoder.h). */
+static int arch_is_encoder(const char *arch) {
+    return strcmp(arch, "bert") == 0 || strcmp(arch, "nomic-bert") == 0;
 }
 
 /* Architectures loaded by the generic dense path of weights_from_gguf(). */
@@ -638,6 +644,22 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         cfg->rms_norm_eps = gguf_meta_f32(hdr, eps_key, 1e-5f);
         if (cfg->rms_norm_eps <= 0.0f || cfg->rms_norm_eps > 1e-3f)
             cfg->rms_norm_eps = 1e-5f; /* sanity clamp */
+    }
+    /* Embedding models: pooling type; encoders take LayerNorm's epsilon
+     * (layer_norm_epsilon, 1e-12 for BERT) instead of the RMSNorm one. */
+    {
+        char pk[128];
+        snprintf(pk, sizeof(pk), "%s.pooling_type", hdr->arch);
+        cfg->pooling = (int)gguf_meta_u32(hdr, pk, 0);
+        cfg->is_encoder = arch_is_encoder(hdr->arch);
+        cfg->sep_token_id = (int)gguf_meta_u32(hdr, "tokenizer.ggml.seperator_token_id", (uint32_t)-1);
+        const GGUFMeta *ae = gguf_meta_find(hdr, "tokenizer.ggml.add_eos_token");
+        cfg->add_eos_token = ae && ae->val_type == GGUF_VAL_BOOL && ae->val.boolean;
+        if (cfg->is_encoder) {
+            snprintf(pk, sizeof(pk), "%s.attention.layer_norm_epsilon", hdr->arch);
+            cfg->rms_norm_eps = gguf_meta_f32(hdr, pk, 1e-12f);
+            if (cfg->pooling < ENC_POOL_MEAN || cfg->pooling > ENC_POOL_LAST) cfg->pooling = ENC_POOL_MEAN;
+        }
     }
 
     /* ── YaRN RoPE scaling parameters ─────────────────────────────────── */
@@ -2233,6 +2255,136 @@ static int fused_rows(GGUFTensor *v, const GGUFTensor *t, int row0, int n_rows) 
     return 1;
 }
 
+/* One encoder projection: rows x cols, zero-copy in the dense kernels'
+ * types (load_proj_typed), with its optional F32 bias "<base>.bias". */
+static TernaryError enc_linear_load(const GGUFHeader *hdr, GGUFWeightStore *store, int l,
+                                    const char *base, int rows, int cols, EncLinear *out) {
+    char nb[128];
+    snprintf(nb, sizeof(nb), "blk.%d.%s.weight", l, base);
+    TernaryError e = load_proj_typed(hdr, store, nb, rows, cols, (tn_i8 **)&out->w, &out->type);
+    if (e != TN_OK) return e;
+    snprintf(nb, sizeof(nb), "blk.%d.%s.bias", l, base);
+    out->b = NULL;
+    if (gguf_find_tensor(hdr, nb)) {
+        out->b = norm_to_f32(hdr, nb, (size_t)rows, store);
+        if (!out->b) return TN_ERR_INVALID_WEIGHTS;
+    }
+    return TN_OK;
+}
+
+/* "<name>.weight" and "<name>.bias" norm pair of length n (both required). */
+static TernaryError enc_norm_load(const GGUFHeader *hdr, GGUFWeightStore *store, const char *name,
+                                  int n, const float **wo, const float **bo) {
+    char nb[160];
+    snprintf(nb, sizeof(nb), "%s.weight", name);
+    *wo = norm_to_f32(hdr, nb, (size_t)n, store);
+    snprintf(nb, sizeof(nb), "%s.bias", name);
+    *bo = norm_to_f32(hdr, nb, (size_t)n, store);
+    return *wo && *bo ? TN_OK : TN_ERR_INVALID_WEIGHTS;
+}
+
+/* bert / nomic-bert (llama.cpp src/models/bert.cpp, nomic-bert.cpp
+ * load_arch_tensors): token embedding (decoded to F32), token-type row 0,
+ * position rows (bert) or RoPE (nomic-bert), embedding LayerNorm; per
+ * layer Q/K/V (or one fused attn_qkv), output, two LayerNorms, FFN with an
+ * optional gate. Builds w->enc; the decoder fields stay empty. */
+static TernaryError weights_from_gguf_encoder(TransformerWeights *w, const Config *cfg,
+                                              const GGUFHeader *hdr, GGUFWeightStore *store) {
+    const int dim = cfg->dim, ff = cfg->hidden_dim, nl = cfg->n_layers;
+    if (cfg->n_kv_heads != cfg->n_heads || dim % cfg->n_heads != 0) {
+        fprintf(stderr, "[gguf_loader] %s: grouped KV heads or a head width other than dim/heads "
+                        "are not supported for encoders\n", hdr->arch);
+        return TN_ERR_UNSUPPORTED;
+    }
+    EncoderWeights *ew = (EncoderWeights *)calloc(1, sizeof(*ew));
+    if (!ew) return TN_ERR_OOM;
+    ew->layers = (EncLayer *)calloc((size_t)nl, sizeof(EncLayer));
+    if (!ew->layers) { free(ew); return TN_ERR_OOM; }
+    w->enc = ew;   /* freed with w from here on */
+    ew->n_layers = nl; ew->dim = dim; ew->n_heads = cfg->n_heads; ew->ff = ff;
+    ew->vocab = cfg->vocab_size; ew->eps = cfg->rms_norm_eps;
+    ew->rope = strcmp(hdr->arch, "nomic-bert") == 0;
+    ew->rope_theta = cfg->rope_theta;
+
+    /* Step 1: the embedding tables and their LayerNorm. */
+    const GGUFTensor *te = gguf_find_tensor(hdr, "token_embd.weight");
+    if (!te || !tensor_table_ok(te, (uint64_t)dim, (uint64_t)cfg->vocab_size))
+        return TN_ERR_INVALID_WEIGHTS;
+    ew->tok_embd = tensor_decode_f32(te, (size_t)dim * (size_t)cfg->vocab_size, store);
+    if (!ew->tok_embd) return TN_ERR_INVALID_WEIGHTS;
+    const GGUFTensor *tt = gguf_find_tensor(hdr, "token_types.weight");
+    if (tt) {
+        const float *types = tensor_decode_f32(tt, tensor_elems(tt), store);
+        if (!types || tt->dims[0] != (uint64_t)dim) return TN_ERR_INVALID_WEIGHTS;
+        ew->type_row0 = types;
+    }
+    if (!ew->rope) {
+        const GGUFTensor *tp = gguf_find_tensor(hdr, "position_embd.weight");
+        if (!tp || tp->n_dims != 2 || tp->dims[0] != (uint64_t)dim) {
+            fprintf(stderr, "[gguf_loader] %s: missing or malformed position_embd.weight\n", hdr->arch);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        ew->n_pos = (int)tp->dims[1];
+        ew->pos_embd = tensor_decode_f32(tp, tensor_elems(tp), store);
+        if (!ew->pos_embd) return TN_ERR_INVALID_WEIGHTS;
+    }
+    TernaryError e = enc_norm_load(hdr, store, "token_embd_norm", dim, &ew->embd_norm_w, &ew->embd_norm_b);
+    if (e != TN_OK) return e;
+
+    /* Step 2: the layers. */
+    char nb[128];
+    for (int l = 0; l < nl; l++) {
+        EncLayer *L = &ew->layers[l];
+        snprintf(nb, sizeof(nb), "blk.%d.attn_qkv.weight", l);
+        const GGUFTensor *fq = gguf_find_tensor(hdr, nb);
+        if (fq) {
+            GGUFTensor vq, vk, vv;
+            if (!tensor_shape_ok(fq, (uint64_t)dim, 3u * (uint64_t)dim) ||
+                !fused_rows(&vq, fq, 0, dim) || !fused_rows(&vk, fq, dim, dim) ||
+                !fused_rows(&vv, fq, 2 * dim, dim))
+                return TN_ERR_INVALID_WEIGHTS;
+            EncLinear *dst[3] = { &L->q, &L->k, &L->v };
+            const GGUFTensor *src[3] = { &vq, &vk, &vv };
+            for (int i = 0; i < 3; i++) {
+                if (src[i]->type == GGUF_TYPE_F32 || src[i]->type == GGUF_TYPE_F16 ||
+                    src[i]->type == GGUF_TYPE_Q8_0) {
+                    dst[i]->w = (const tn_i8 *)src[i]->data;
+                    dst[i]->type = src[i]->type == GGUF_TYPE_F32 ? WEIGHT_TYPE_F32
+                                 : src[i]->type == GGUF_TYPE_F16 ? WEIGHT_TYPE_F16 : WEIGHT_TYPE_Q8_0;
+                } else {
+                    float *f = tensor_decode_f32(src[i], (size_t)dim * (size_t)dim, store);
+                    if (!f) return TN_ERR_INVALID_WEIGHTS;
+                    dst[i]->w = (const tn_i8 *)f;
+                    dst[i]->type = WEIGHT_TYPE_F32;
+                }
+            }
+        } else if ((e = enc_linear_load(hdr, store, l, "attn_q", dim, dim, &L->q)) != TN_OK ||
+                   (e = enc_linear_load(hdr, store, l, "attn_k", dim, dim, &L->k)) != TN_OK ||
+                   (e = enc_linear_load(hdr, store, l, "attn_v", dim, dim, &L->v)) != TN_OK) {
+            return e;
+        }
+        if ((e = enc_linear_load(hdr, store, l, "attn_output", dim, dim, &L->o)) != TN_OK ||
+            (e = enc_linear_load(hdr, store, l, "ffn_up", ff, dim, &L->up)) != TN_OK ||
+            (e = enc_linear_load(hdr, store, l, "ffn_down", dim, ff, &L->down)) != TN_OK)
+            return e;
+        snprintf(nb, sizeof(nb), "blk.%d.ffn_gate.weight", l);
+        if (gguf_find_tensor(hdr, nb) &&
+            (e = enc_linear_load(hdr, store, l, "ffn_gate", ff, dim, &L->gate)) != TN_OK)
+            return e;
+        if (ew->rope && !L->gate.w) {
+            fprintf(stderr, "[gguf_loader] nomic-bert: layer %d has no ffn_gate\n", l);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        snprintf(nb, sizeof(nb), "blk.%d.attn_output_norm", l);
+        if ((e = enc_norm_load(hdr, store, nb, dim, &L->attn_norm_w, &L->attn_norm_b)) != TN_OK) return e;
+        snprintf(nb, sizeof(nb), "blk.%d.layer_output_norm", l);
+        if ((e = enc_norm_load(hdr, store, nb, dim, &L->out_norm_w, &L->out_norm_b)) != TN_OK) return e;
+    }
+    printf("[GGUF] Weights loaded (%d layers, arch=%s, encoder, pooling %d)\n", nl, hdr->arch,
+           cfg->pooling);
+    return TN_OK;
+}
+
 static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *cfg,
                                            const GGUFHeader *hdr, GGUFWeightStore **store_out) {
     GGUFWeightStore *store = store_alloc();
@@ -2260,6 +2412,8 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         if (e != TN_OK) return e;
         return weights_from_gguf_nemotron_h(w, cfg, hdr, &mc, store);
     }
+
+    if (arch_is_encoder(hdr->arch)) return weights_from_gguf_encoder(w, cfg, hdr, store);
 
     /* Phase 22-SSM: Mamba (pure state-space model). */
     if (strcmp(hdr->arch, "mamba") == 0) {

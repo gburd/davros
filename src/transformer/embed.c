@@ -1,0 +1,89 @@
+/*
+ * embed.c — text embeddings from a loaded model (2026-11-20). See
+ * include/transformer/embed.h.
+ */
+#include "transformer/embed.h"
+#include "transformer/encoder.h"
+#include "transformer/forward.h"
+#include "kv_cache/sliding_window.h"
+#include "math/simd_dispatch.h"
+#include "speculative/spec_scratch.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Rows per decoder forward pass over a text. */
+#define EMBED_CHUNK 128
+
+int embed_supported(const Config *cfg, const TransformerWeights *w) {
+    if (!cfg || !w) return 0;
+    if (cfg->is_encoder) return w->enc != NULL;
+    return cfg->pooling >= ENC_POOL_MEAN && cfg->pooling <= ENC_POOL_LAST;
+}
+
+int embed_tokenize(const Config *cfg, Tokenizer *tok, const char *text, size_t len, int *ids, int cap) {
+    if (!cfg || !tok || !text || !ids || cap < 3) return -1;
+    int n = 0;
+    /* llama.cpp tokenizes with add_special: BOS ([CLS]) where the vocab
+     * adds one, then [SEP] for WordPiece or EOS where add_eos_token says. */
+    const int bos = tok->add_bos_token ? (cfg->bos_token_id >= 0 ? cfg->bos_token_id : tok->bos_token_id) : -1;
+    if (bos >= 0) ids[n++] = bos;
+    int k = tokenizer_encode(tok, text, len, ids + n, cap - n - 1);
+    if (k < 0) return -1;
+    n += k;
+    const int tail = cfg->is_encoder ? cfg->sep_token_id : (cfg->add_eos_token ? cfg->eos_token_id : -1);
+    if (tail >= 0) ids[n++] = tail;
+    return n;
+}
+
+static void l2_normalize(float *v, int n) {
+    double ss = 0.0;
+    for (int i = 0; i < n; i++) ss += (double)v[i] * v[i];
+    const float inv = ss > 0.0 ? (float)(1.0 / sqrt(ss)) : 0.0f;
+    for (int i = 0; i < n; i++) v[i] *= inv;
+}
+
+/* Decoder: the causal pass in chunks of rows, every row's final-norm
+ * hidden state pooled (mean, first or last). */
+static TernaryError embed_decoder(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                                  RunState *s, const int *ids, int n, float *out, ThreadPool *tp) {
+    const int dim = cfg->dim;
+    if (!s || n > s->max_seq_len || !transformer_forward_multi_supported(w, mc)) return TN_ERR_UNSUPPORTED;
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    const int chunk = n < EMBED_CHUNK ? n : EMBED_CHUNK;
+    if (spec_batch_scratch_alloc(&sb, cfg, chunk) != TN_OK) return TN_ERR_OOM;
+    int pos[EMBED_CHUNK];
+    RunState *st[EMBED_CHUNK];
+    for (int k = 0; k < chunk; k++) st[k] = s;
+    sw_init(&s->sw, s->max_seq_len, 0);
+    s->current_pos = 0;
+    memset(out, 0, (size_t)dim * sizeof(float));
+    TernaryError e = TN_OK;
+    for (int p0 = 0; p0 < n && e == TN_OK; p0 += chunk) {
+        const int m = n - p0 < chunk ? n - p0 : chunk;
+        for (int k = 0; k < m; k++) pos[k] = p0 + k;
+        e = transformer_forward_multi_rows(ids + p0, NULL, pos, st, m, 0, NULL, cfg, w, &sb, mc, tp, NULL);
+        for (int k = 0; e == TN_OK && k < m; k++) {
+            const int p = p0 + k;
+            const int take = cfg->pooling == ENC_POOL_MEAN || (cfg->pooling == ENC_POOL_CLS && p == 0) ||
+                             (cfg->pooling == ENC_POOL_LAST && p == n - 1);
+            if (!take) continue;
+            float *xk = sb.x + (size_t)k * dim;
+            if (w->rms_final_weight) tn_rmsnorm(xk, xk, w->rms_final_weight, dim, cfg->rms_norm_eps);
+            tn_vec_add(out, out, xk, dim);
+        }
+    }
+    spec_batch_scratch_free(&sb);
+    if (e == TN_OK && cfg->pooling == ENC_POOL_MEAN) tn_vec_scale(out, 1.0f / (float)n, dim);
+    return e;
+}
+
+TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                       RunState *s, const int *ids, int n, float *out, ThreadPool *tp) {
+    if (!embed_supported(cfg, w) || !ids || n <= 0 || !out) return TN_ERR_INVALID_ARGS;
+    TernaryError e = cfg->is_encoder ? encoder_embed(w->enc, ids, n, cfg->pooling, out, tp)
+                                     : embed_decoder(cfg, w, mc, s, ids, n, out, tp);
+    if (e == TN_OK) l2_normalize(out, cfg->dim);
+    return e;
+}

@@ -1,0 +1,37 @@
+#ifndef TN_EMBED_H
+#define TN_EMBED_H
+
+/*
+ * embed — one text's embedding vector from a loaded model (2026-11-20).
+ *
+ * An encoder (bert, nomic-bert: Config.is_encoder) runs encoder_embed() on
+ * the text's tokens (WordPiece adds [CLS] and [SEP], as llama.cpp's
+ * tokenizer with add_special does). A decoder with a pooling type
+ * (Qwen3-Embedding: "last") runs the causal forward pass over the tokens
+ * and pools its final-norm hidden states. The vector is L2-normalized, as
+ * llama.cpp's server returns /v1/embeddings (embd_normalize 2).
+ */
+
+#include "core/config.h"
+#include "core/error.h"
+#include "core/moe_config.h"
+#include "core/run_state.h"
+#include "core/weights.h"
+#include "threading/thread_pool.h"
+#include "tokenizer/tokenizer.h"
+
+/* 1 when the model can produce embeddings (an encoder, or a pooling type). */
+int embed_supported(const Config *cfg, const TransformerWeights *w);
+
+/* Token ids of text as the embedding forward pass takes them, into ids
+ * (cap entries). Returns the count, or -1. */
+int embed_tokenize(const Config *cfg, Tokenizer *tok, const char *text, size_t len, int *ids, int cap);
+
+/* The embedding of ids[0..n) into out (cfg->dim floats), L2-normalized.
+ * s is the decoder's RunState (unused for encoders); its KV is overwritten.
+ * Returns TN_OK, TN_ERR_INVALID_ARGS (empty, too long for the context) or
+ * TN_ERR_OOM / TN_ERR_UNSUPPORTED. */
+TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                       RunState *s, const int *ids, int n, float *out, ThreadPool *tp);
+
+#endif /* TN_EMBED_H */

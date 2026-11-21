@@ -1570,6 +1570,158 @@ static void test_phi3_matches_reference(void) {
     }
 }
 
+
+/* ── BERT encoder ─────────────────────────────────────────────────────── */
+
+#include "transformer/encoder.h"
+#include "transformer/embed.h"
+
+static void tensor_f32_fill(GGUFHeader *h, const char *name, uint64_t ne0, uint64_t ne1, float bias, int salt) {
+    tensor_f32(h, name, ne0, ne1);
+    GGUFTensor *ts = &h->tensors[h->n_tensors - 1];
+    float *d = (float *)ts->data;
+    for (uint64_t k = 0; k < ne0 * (ne1 ? ne1 : 1); k++) d[k] = bias + 0.3f * sinf(0.7f * (float)k + 1.1f * (float)salt);
+}
+
+/* 1-layer bert, dim 8, 2 heads, ffn 16, vocab 6, 8 positions; nomic: RoPE,
+ * fused QKV and SwiGLU instead of position rows and GELU. */
+static GGUFHeader *build_bert(int nomic) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "%s", nomic ? "nomic-bert" : "bert");
+    meta_arch_u32(h, "embedding_length", D);
+    meta_arch_u32(h, "block_count", 1);
+    meta_arch_u32(h, "attention.head_count", H);
+    meta_arch_u32(h, "feed_forward_length", FF);
+    meta_arch_u32(h, "pooling_type", nomic ? ENC_POOL_MEAN : ENC_POOL_CLS);
+    int s = 0;
+    tensor_f32_fill(h, "token_embd.weight", D, V, 0.0f, s++);
+    tensor_f32_fill(h, "token_types.weight", D, 2, 0.0f, s++);
+    if (!nomic) tensor_f32_fill(h, "position_embd.weight", D, 8, 0.0f, s++);
+    tensor_f32_fill(h, "token_embd_norm.weight", D, 0, 1.0f, s++);
+    tensor_f32_fill(h, "token_embd_norm.bias", D, 0, 0.0f, s++);
+    if (nomic) {
+        tensor_f32_fill(h, "blk.0.attn_qkv.weight", D, 3 * D, 0.0f, s++);
+        tensor_f32_fill(h, "blk.0.ffn_gate.weight", D, FF, 0.0f, s++);
+    } else {
+        const char *n[] = { "attn_q", "attn_k", "attn_v" };
+        char b[64];
+        for (int i = 0; i < 3; i++) {
+            snprintf(b, sizeof(b), "blk.0.%s.weight", n[i]); tensor_f32_fill(h, b, D, D, 0.0f, s++);
+            snprintf(b, sizeof(b), "blk.0.%s.bias", n[i]);   tensor_f32_fill(h, b, D, 0, 0.0f, s++);
+        }
+        tensor_f32_fill(h, "blk.0.attn_output.bias", D, 0, 0.0f, s++);
+        tensor_f32_fill(h, "blk.0.ffn_up.bias", FF, 0, 0.0f, s++);
+        tensor_f32_fill(h, "blk.0.ffn_down.bias", D, 0, 0.0f, s++);
+    }
+    tensor_f32_fill(h, "blk.0.attn_output.weight", D, D, 0.0f, s++);
+    tensor_f32_fill(h, "blk.0.ffn_up.weight", D, FF, 0.0f, s++);
+    tensor_f32_fill(h, "blk.0.ffn_down.weight", FF, D, 0.0f, s++);
+    tensor_f32_fill(h, "blk.0.attn_output_norm.weight", D, 0, 1.0f, s++);
+    tensor_f32_fill(h, "blk.0.attn_output_norm.bias", D, 0, 0.0f, s++);
+    tensor_f32_fill(h, "blk.0.layer_output_norm.weight", D, 0, 1.0f, s++);
+    tensor_f32_fill(h, "blk.0.layer_output_norm.bias", D, 0, 0.0f, s++);
+    return h;
+}
+
+static void ref_ln(float *x, const float *w, const float *b, int n) {
+    float m = 0, v = 0;
+    for (int i = 0; i < n; i++) m += x[i];
+    m /= n;
+    for (int i = 0; i < n; i++) v += (x[i] - m) * (x[i] - m);
+    v /= n;
+    for (int i = 0; i < n; i++) x[i] = (x[i] - m) / sqrtf(v + 1e-12f) * w[i] + b[i];
+}
+
+static void ref_lin(float *o, const float *x, GGUFHeader *h, const char *w, const char *b, int n, int d, int row0) {
+    ref_matvec(o, x, tdata(h, w) + (size_t)row0 * n, n, d);
+    if (b && find_mut(h, b)) for (int i = 0; i < d; i++) o[i] += tdata(h, b)[i];
+}
+
+/* Scalar llama.cpp bert.cpp graph for tokens 1..n, pooled and L2-normed. */
+static void ref_bert(GGUFHeader *h, int nomic, int n, float *out) {
+    enum { MAXN = 6 };
+    float x[MAXN][D], q[MAXN][D], k[MAXN][D], v[MAXN][D], o[MAXN][D], t[D], fu[FF], fg[FF];
+    const int hd = D / H;
+    for (int p = 0; p < n; p++) {
+        for (int i = 0; i < D; i++)
+            x[p][i] = tdata(h, "token_embd.weight")[(p + 1) * D + i] + tdata(h, "token_types.weight")[i] +
+                      (nomic ? 0.0f : tdata(h, "position_embd.weight")[p * D + i]);
+        ref_ln(x[p], tdata(h, "token_embd_norm.weight"), tdata(h, "token_embd_norm.bias"), D);
+    }
+    for (int p = 0; p < n; p++) {
+        if (nomic) {
+            ref_lin(q[p], x[p], h, "blk.0.attn_qkv.weight", NULL, D, D, 0);
+            ref_lin(k[p], x[p], h, "blk.0.attn_qkv.weight", NULL, D, D, D);
+            ref_lin(v[p], x[p], h, "blk.0.attn_qkv.weight", NULL, D, D, 2 * D);
+            for (int hh = 0; hh < H; hh++) { ref_rope_neox(q[p] + hh * hd, hd, p, 10000.0f); ref_rope_neox(k[p] + hh * hd, hd, p, 10000.0f); }
+        } else {
+            ref_lin(q[p], x[p], h, "blk.0.attn_q.weight", "blk.0.attn_q.bias", D, D, 0);
+            ref_lin(k[p], x[p], h, "blk.0.attn_k.weight", "blk.0.attn_k.bias", D, D, 0);
+            ref_lin(v[p], x[p], h, "blk.0.attn_v.weight", "blk.0.attn_v.bias", D, D, 0);
+        }
+    }
+    for (int p = 0; p < n; p++)
+        for (int hh = 0; hh < H; hh++) {
+            float a[MAXN], mx = -1e30f, sum = 0;
+            for (int j = 0; j < n; j++) {
+                float sc = 0;
+                for (int i = 0; i < hd; i++) sc += q[p][hh * hd + i] * k[j][hh * hd + i];
+                a[j] = sc / sqrtf((float)hd);
+                if (a[j] > mx) mx = a[j];
+            }
+            for (int j = 0; j < n; j++) { a[j] = expf(a[j] - mx); sum += a[j]; }
+            for (int i = 0; i < hd; i++) {
+                float acc = 0;
+                for (int j = 0; j < n; j++) acc += a[j] / sum * v[j][hh * hd + i];
+                o[p][hh * hd + i] = acc;
+            }
+        }
+    for (int p = 0; p < n; p++) {
+        ref_lin(t, o[p], h, "blk.0.attn_output.weight", "blk.0.attn_output.bias", D, D, 0);
+        for (int i = 0; i < D; i++) x[p][i] += t[i];
+        ref_ln(x[p], tdata(h, "blk.0.attn_output_norm.weight"), tdata(h, "blk.0.attn_output_norm.bias"), D);
+        ref_lin(fu, x[p], h, "blk.0.ffn_up.weight", "blk.0.ffn_up.bias", D, FF, 0);
+        if (nomic) {
+            ref_lin(fg, x[p], h, "blk.0.ffn_gate.weight", NULL, D, FF, 0);
+            for (int i = 0; i < FF; i++) fu[i] *= fg[i] / (1.0f + expf(-fg[i]));
+        } else {
+            for (int i = 0; i < FF; i++) fu[i] = ref_gelu(fu[i]);
+        }
+        ref_lin(t, fu, h, "blk.0.ffn_down.weight", "blk.0.ffn_down.bias", FF, D, 0);
+        for (int i = 0; i < D; i++) x[p][i] += t[i];
+        ref_ln(x[p], tdata(h, "blk.0.layer_output_norm.weight"), tdata(h, "blk.0.layer_output_norm.bias"), D);
+    }
+    float ss = 0;
+    for (int i = 0; i < D; i++) {
+        float acc = 0;
+        if (nomic) { for (int p = 0; p < n; p++) acc += x[p][i]; acc /= n; } else acc = x[0][i];
+        out[i] = acc;
+        ss += acc * acc;
+    }
+    for (int i = 0; i < D; i++) out[i] /= sqrtf(ss);
+}
+
+static void test_bert_encoder_matches_reference(void) {
+    for (int nomic = 0; nomic < 2; nomic++) {
+        GGUFHeader *h = build_bert(nomic);
+        Loaded L;
+        TernaryError le = load(h, &L);
+        TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0 && L.cfg.is_encoder &&
+                    embed_supported(&L.cfg, &L.w), nomic ? "nomic-bert fixture loads" : "bert fixture loads");
+        if (le != TN_OK) { unload(&L, h); continue; }
+        const int ids[5] = { 1, 2, 3, 4, 5 };
+        float ref[8], got[8], d = 0.0f;
+        ref_bert(h, nomic, 5, ref);
+        TEST_ASSERT(embed_ids(&L.cfg, &L.w, &L.mc, NULL, ids, 5, got, NULL) == TN_OK, "encoder runs");
+        for (int i = 0; i < D; i++) d = fmaxf(d, fabsf(got[i] - ref[i]));
+        char msg[96];
+        snprintf(msg, sizeof(msg), "%s embedding matches the reference (%.3g)", h->arch, (double)d);
+        TEST_ASSERT(d < 1e-4f, msg);
+        unload(&L, h);
+    }
+}
+
 int main(void) {
     tn_simd_init();
     RUN_TEST(test_llama_fixture_loads);
@@ -1604,5 +1756,6 @@ int main(void) {
     RUN_TEST(test_nemotron_h_layer_kinds);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_phi3_matches_reference);
+    RUN_TEST(test_bert_encoder_matches_reference);
     TEST_SUMMARY();
 }
