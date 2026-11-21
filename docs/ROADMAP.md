@@ -129,7 +129,7 @@ report §2.1) or plan item that adds it.
 | Safetensors and Hugging Face checkpoints, FP8, AWQ, GPTQ, NVFP4 | no; GGUF only | 5.10 |
 | GGUF quants without a fused kernel (Q4_0, Q4_1, Q5_K, Q3_K, Q2_K, IQ*, BF16 weights) | load as F32 copies (4–8× the memory) | B23 |
 | Any model on ARM with k-quants or legacy quants | runs scalar kernels | B23 (NEON) |
-| Anything except dense F32/F16/Q8_0 attention models on the GPU | refused by `vk_model_supported` | 5.2 |
+| On the GPU: shared-expert MoE (DeepSeek), MLA, Qwen3.5, Mamba, IQ quants, the 2026-11-20 families (Gemma, Phi, GPT-OSS) | refused by `vk_model_supported` (dense F32/F16/Q8_0/Q4_K/Q6_K, Qwen3 and routed-expert MoE run) | 5.2 |
 
 ds4 runs four families in seven fixed shapes, all MoE models with 42 GiB or more of resident
 weights (ds4 report §2).
