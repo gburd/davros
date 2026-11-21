@@ -84,6 +84,10 @@ Tested end to end:
 | Mamba-130m | F16 GGUF |
 | Mixtral-8x7B-Instruct-v0.1 | Q4_K_M GGUF |
 | Llama-3.2-1B-Instruct | Q8_0 GGUF |
+| Gemma 2 2B, Gemma 3 1B | Q8_0 GGUF |
+| Phi-3.5-mini, Phi-4-mini | Q4_K_M GGUF (pass `--ctx-size 4096` or less for LongRoPE's short factors) |
+| GPT-OSS 20B | MXFP4 GGUF |
+| bge-small-en-v1.5, nomic-embed-text-v1.5, Qwen3-Embedding-0.6B | F16 / Q8_0 GGUF, for `/v1/embeddings` and `--embed` |
 | NVIDIA Nemotron-3.5-Bolt-74B-A9B-24GB (Nemotron-H: Mamba-2, attention and latent MoE) | NVIDIA's GGUF (NVFP4, IQ2_XXS, Q8_0); CPU, one request at a time |
 
 Other models with these architectures load the same way; Qwen3-30B-A3B (Qwen3-MoE) was checked
@@ -122,6 +126,8 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
 - Tool calling (`tools`, `tool_choice`) for Qwen, Llama 3 and Mistral chat formats, and
   `response_format` `json_schema` (output constrained by a grammar built from the schema);
   `--grammar-memory-mb` bounds the memory all requests' grammars use
+- `POST /v1/embeddings` for embedding models (bge, nomic-embed, Qwen3-Embedding), at most 2048
+  inputs and 65536 tokens per request; `--embed` prints a text's vector
 - OpenAI `/v1/responses` (with `previous_response_id`) and Anthropic `/v1/messages`; a stored
   response is read back only by its random id and with the API key that stored it
 - Thinking models: the `<think>` block comes back as `reasoning_content`

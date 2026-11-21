@@ -81,7 +81,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Tools, reasoning parsers | Y | Y | Y | Y | Y | Y (tools: Qwen, Llama 3, Mistral formats; `<think>` as `reasoning_content`) | 3.4, 3.10 |
 | `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
 | `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | Y (no exact tool-call replay) | 3.12 |
-| Embeddings, rerank | Y | Y | Y | Y | N | N | 5.9 |
+| Embeddings, rerank | Y | Y | Y | Y | N | P (embeddings; no rerank) | 5.9 |
 | Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | CLI only | 3.7 |
 | Multi-LoRA per request | Y | Y | Y | P | N | one adapter | 3.8 |
 | Multi-model serving | N | N | N | Y (router) | N | N | 3.14 |
@@ -113,17 +113,20 @@ report §2.1) or plan item that adds it.
 | Mistral 7B v0.1 | loads; its sliding window is not applied | B6 |
 | Mixtral | runs (2026-11-16; Mixtral-8x7B-Instruct Q4_K_M wikitext PPL 5.0864, llama.cpp 5.0870); `--parallel` batched since 2026-11-16 | |
 | Qwen2-MoE, OLMoE, Granite-MoE, MiniMax-M2 | refused (own arch strings) | B13 for each arch |
-| Gemma 1/2/3, Gemma 3n/4 | refused | B6–B9; per-layer embeddings for 3n/4 |
-| Phi-2/3/3.5/4-mini | refused | B5, B11 (LongRoPE), B10 for Phi-2 |
+| Gemma 2/3 | runs on the CPU (2026-11-21; wikitext PPL +0.09% / +0.28% of llama.cpp) | GPU path |
+| Gemma 1, Gemma 3n/4 | refused | per-layer embeddings for 3n/4 |
+| Phi-3/3.5/4-mini | runs on the CPU (2026-11-21; PPL -0.47% / -0.15%) | GPU path |
+| Phi-2, PhiMoE | refused | B10 for Phi-2; MoE routing for PhiMoE |
 | Command-R, Cohere2, Granite, OLMo2/3, SmolLM3, Falcon, StarCoder2 | refused (unknown arch) | B7, B8, B10, B11 |
-| GPT-OSS 20B/120B | refused | B6, B9, B12, B13, B16 (MXFP4) |
+| GPT-OSS 20B/120B | runs on the CPU (2026-11-21; MXFP4 experts, sinks, sliding window; PPL +0.27% at 256-token chunks, +0.63% / -1.7% at 512 / 1024) | GPU path |
 | DeepSeek-V2 (full), V3, R1, Kimi-K2, and any current conversion of V2-Lite | refused (split `k_b`/`v_b` or `q_lora`) | B14a, B14b, B15 |
 | DeepSeek-V3.2 and V4 Flash/PRO/V4.1 (sparse attention, hyper-connections, Engram) | refused | ds4 report §2; after B14 (5.9) |
 | GLM-4.5/4.6, GLM 5.x | refused | B11, B13, B14a; DSA and KDA layers for GLM 5 (5.9) |
 | Qwen3-Next, Qwen3.5/3.6 in any quant but PrismML Q2_0, Qwen3.8 | refused | B19; block-sparse attention and n-gram embeddings for 3.8 (5.9) |
 | NVIDIA Nemotron-H (`nemotron_h_moe`, e.g. Nemotron-3.5-Bolt-74B-A9B-24GB) | runs on the CPU, one request at a time (2026-11-17: greedy ids equal llama.cpp's, wikitext-2 PPL 5.8403 against 5.8368; floki 12 threads decode 6.34 tok/s against 6.88, prefill 9.35 against 14.63) | GPU path; batching (3.1); a multi-token IQ2_XXS expert kernel for prefill |
 | Mamba-2 alone, Falcon-H1, Granite-4 hybrid, Zamba2, Jamba, RWKV, LFM2 | refused | their own layer schedules on the Mamba-2 mixer (B17 done for Nemotron-H), B18, short-conv |
-| BERT, bge, nomic, ModernBERT and every embedding or rerank model | refused | B20 |
+| BERT, bge, nomic-bert, Qwen3-Embedding | run on the CPU for `/v1/embeddings` (2026-11-21; cosine >= 0.9996 against llama-embedding) | |
+| ModernBERT, rerank models | refused | B20 |
 | Vision-language (Qwen2.5/3-VL, Gemma 3, Pixtral, LLaVA via `mmproj`) | only the old vision path, which has to be rewritten | B21 |
 | Whisper and audio models | no | B22 |
 | Safetensors and Hugging Face checkpoints, FP8, AWQ, GPTQ, NVFP4 | no; GGUF only | 5.10 |
@@ -195,7 +198,11 @@ After it, the order follows the measured gaps.
    Qwen3, Mixtral and Qwen3-MoE serve `--parallel` batched; **MLA and Mamba 2026-11-18**.)
    Qwen3.5's linear attention and the Nemotron-H hybrid stack still serve one request at a time.
 5. **Model coverage** (5.9): Gemma, Phi, GPT-OSS
-   and embeddings, then DeepSeek-V3 and newer.
+   and embeddings, then DeepSeek-V3 and newer. (**2026-11-21**: Gemma 2/3, Phi-3/3.5/4-mini,
+   GPT-OSS (MXFP4), BERT/nomic-bert and Qwen3-Embedding on the CPU, perplexity within 0.5% of
+   llama.cpp except GPT-OSS at 512/1024-token chunks; `/v1/embeddings` and `--embed`. Open:
+   DeepSeek-V3, Gemma 1/3n, PhiMoE, GPU paths for these families, embeddings batched with other
+   work.)
 6. **API surface** (3.4, 3.5, 3.10, 3.12): embeddings, reasoning, Responses and Anthropic
    Messages. (`logprobs`, `n`, `logit_bias` done 2026-11-16; tools and JSON schema done
    2026-11-17.)

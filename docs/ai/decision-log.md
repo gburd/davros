@@ -4,6 +4,22 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-21 — Wave 1: the CLI on the engine, new families, embeddings, GPU coverage
+
+- Every CLI mode runs on a libxtc app through the server's engine and device worker
+  (`cli/cli_app.c`); the duplicate generation loops are deleted. `/agent` keeps BOS at the start
+  of its conversation whatever `add_bos_token` says (its pre-engine behaviour), and its token
+  budget counts generated tokens only. Ctrl-C is seen between forward passes, so one press
+  stops a prefill or `--perplexity` too.
+- Gemma, Phi-3 and GPT-OSS use the independent-head-width attention of `qwen3moe_attention.c`.
+  LongRoPE picks its factor set from the allocated context, as llama.cpp does, so a comparison
+  must use the same `--ctx-size`.
+- Embedding requests are exclusive engine jobs, capped at 2048 inputs and 65536 tokens (or the
+  context), cancelled when the client hangs up; a server on an encoder model answers 501 to
+  text generation. Batching embeddings with other work is open.
+- Backend ABI 5 (`DvPartSpec.mc`); the Vulkan module runs a fence-waiter thread for drivers that
+  export no pollable fence (the L4's), and a failed wait fails the step's rows.
+
 ### 2026-11-19 — Owner: 256 tokens per batched pass on a GPU; deepseek reasoning stays default
 
 - Unset `--max-batched-tokens` resolves to 256 when `--device` names a GPU and 128 otherwise
