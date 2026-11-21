@@ -8,9 +8,10 @@
  * Supported: the generic dense path (Llama, SmolLM2, Qwen2/3-dense, Mistral)
  * with F32, F16, Q8_0, Q4_K or Q6_K projection weights (2026-11-19: the
  * K-quants, as a Q4_K_M file has them), Qwen3's per-head QK-norm and head
- * width, plain RoPE (NORM or NEOX, no
- * YaRN), optional Q/K/V bias, SiLU or ReLU^2 gate. Everything else stays on
- * the CPU (vk_model_supported says why).
+ * width, routed-expert MoE FFNs in every layer (Mixtral, Qwen3-MoE; no
+ * shared experts), plain RoPE (NORM or NEOX, no YaRN), optional Q/K/V bias,
+ * SiLU or ReLU^2 gate. Everything else stays on the CPU (vk_model_supported
+ * says why).
  *
  * Weights are uploaded once. Each slot (a concurrent sequence, the batch
  * core's slots) owns an F16 KV cache on the device (F32 with DAVROS_VK_KV=f32):
