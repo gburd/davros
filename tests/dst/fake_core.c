@@ -17,7 +17,7 @@
  * submit until the job's work has returned, so batch_core_run takes no
  * virtual time, and the device job lasts until its completion's seeded due
  * time (xtc_sim_external_begin). A device job therefore holds its group
- * from batch_core_run until its worker is idle again (fake_core_device[d]),
+ * from batch_core_run until its worker is idle again (fake_core_bind's dev[d]),
  * which is what the engine must respect.
  *
  * Paged KV with preemption (2026-11-17, ROADMAP 3.3c): with
@@ -72,7 +72,6 @@ atomic_int fake_core_violations, fake_core_early_fences;
 long long fake_core_fences;   /* GPU stages left in flight */
 int fake_core_fence_on;       /* this run's GPU stages fence */
 /* The engine's device workers, set by tests/dst/engine.c for each run. */
-DeviceWorker *fake_core_device[2];
 
 typedef struct { BatchCoreJob *job; int emitted, held; unsigned long long admit_seq; } FakeSlot;
 
@@ -105,7 +104,15 @@ struct BatchCore {
     int              pool, pool_free;  /* blocks; pool 0: no paged KV */
     unsigned long long seq;
     long long        preemptions;
+    DeviceWorker    *dev[2];         /* its engine's devices (fake_core_bind) */
 };
+
+/* The device workers of the engine that runs bc: with --engines N each
+ * engine has its own (tests/dst/engine.c). */
+void fake_core_bind(BatchCore *bc, DeviceWorker *const dev[2]) {
+    bc->dev[0] = dev[0];
+    bc->dev[1] = dev[1];
+}
 
 static void violation(void) { atomic_fetch_add(&fake_core_violations, 1); }
 
@@ -125,6 +132,19 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w, Run
     return bc;
 }
 
+/* The fake core whose readiness schedule an fd number carries. The engine
+ * closes a fence's read end before the group's collect ends the stage
+ * here, so with --engines 2 another engine's next pipe can take the same
+ * number in between; only the owner may withdraw the schedule. */
+#define FENCE_FD_MAX 1024
+static const BatchCore *g_fence_owner[FENCE_FD_MAX];
+
+static void fence_withdraw(const BatchCore *bc, int fd) {
+    if (fd < 0 || fd >= FENCE_FD_MAX || g_fence_owner[fd] != bc) return;
+    (void)xtc_sim_fd_ready_at(fd, 0, 0);
+    g_fence_owner[fd] = NULL;
+}
+
 /* Ends group g's stage in flight (collect or reset): before its fence was
  * due is a breach. The read end is the engine's; the write end and the
  * readiness schedule are ours. */
@@ -132,7 +152,7 @@ static void end_fence(BatchCore *bc, int g) {
     FakeGroup *gr = &bc->grp[g];
     if (!gr->in_flight) return;
     if (xtc_clock_mono() < gr->fence_due) atomic_fetch_add(&fake_core_early_fences, 1);
-    (void)xtc_sim_fd_ready_at(gr->fence_rd, 0, 0);
+    fence_withdraw(bc, gr->fence_rd);
     close(gr->fence_wr);
     gr->in_flight = 0;
     bc->part1_holder = -1;
@@ -145,12 +165,18 @@ static int begin_fence(BatchCore *bc, int g, int *fd) {
     FakeGroup *gr = &bc->grp[g];
     int p[2];
     if (!fake_core_fence_on || pipe(p) != 0) return -1;
+    if (p[0] >= FENCE_FD_MAX) {
+        close(p[0]);
+        close(p[1]);
+        return -1;
+    }
     gr->fence_due = xtc_clock_mono() + (int64_t)(1 + xtc_sim_rand(3)) * MS;
     if (xtc_sim_fd_ready_at(p[0], gr->fence_due, XTC_IO_READABLE) != XTC_OK) {
         close(p[0]);
         close(p[1]);
         return -1;
     }
+    g_fence_owner[p[0]] = bc;
     gr->fence_rd = *fd = p[0];
     gr->fence_wr = p[1];
     gr->in_flight = 1;
@@ -162,7 +188,7 @@ static int begin_fence(BatchCore *bc, int g, int *fd) {
 void batch_core_destroy(BatchCore *bc) {
     if (!bc) return;
     for (int g = 0; g < 2; g++)
-        if (bc->grp[g].in_flight) { (void)xtc_sim_fd_ready_at(bc->grp[g].fence_rd, 0, 0); close(bc->grp[g].fence_wr); }
+        if (bc->grp[g].in_flight) { fence_withdraw(bc, bc->grp[g].fence_rd); close(bc->grp[g].fence_wr); }
     free(bc);
 }
 
@@ -316,7 +342,7 @@ static size_t out_total(const BatchCore *bc, int g) {
 /* 1 while device d's last job ran group g and its worker is not idle: the
  * engine has not had that job's DONE, so the group is still that job's. */
 static int held(const BatchCore *bc, int g, int d) {
-    return bc->dev_group[d] == g && !device_worker_idle(fake_core_device[d]);
+    return bc->dev_group[d] == g && !device_worker_idle(bc->dev[d]);
 }
 
 /* The engine took a held group's pieces. */
@@ -402,7 +428,7 @@ void batch_core_reset_caches(BatchCore *bc) { (void)bc; }
 
 void batch_core_reset(BatchCore *bc) {
     if (!bc) return;
-    if (!device_worker_idle(fake_core_device[0]) || !device_worker_idle(fake_core_device[1])) violation();
+    if (!device_worker_idle(bc->dev[0]) || !device_worker_idle(bc->dev[1])) violation();
     for (int g = 0; g < 2; g++) end_fence(bc, g);
     memset(bc->slot, 0, sizeof(bc->slot));
     bc->dev_group[0] = bc->dev_group[1] = -1;

@@ -165,7 +165,8 @@ typedef struct EngineShared {
     xtc_loop_t               *loop;
     /* The app registry (xtc_app_registry). The supervisor names each
      * engine incarnation "engine" (its child spec's reg_name); the engine
-     * names its fence waiter "gpu-fence" (XTC_REG_MONITOR: the app's reaper
+     * names its fence waiter "gpu-fence" ("<reg_name>.gpu-fence" for the
+     * others of --engines N; XTC_REG_MONITOR: the app's reaper
      * drops a dead one's name). Requests find the engine by name
      * (engine_lookup). NULL (tests without an app registry): `pid` below
      * is used instead. */
@@ -173,6 +174,7 @@ typedef struct EngineShared {
     /* The name its supervisor gives it in reg: "engine" when NULL. With
      * --engines N the others are "engine1" .. "engine<N-1>". */
     const char               *reg_name;
+    char                      fence_name[40];  /* its GPU fence waiter's name (engine.c fence_name) */
     int                       capacity;      /* units: --parallel slots, >= 1 */
     int                       max_waiting;   /* --queue-size (0 = 429 when busy) */
     int                       queue_timeout_s;

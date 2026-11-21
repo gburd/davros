@@ -75,6 +75,13 @@
  * engine did not send: it failed at capacity 8, and at 1-3 on seed
  * 0xd467e1bb89bbe2cd, with the engine's own order right.
  *
+ * --engines 2 (2026-11-21, ROADMAP 3.9): in half the runs two engines run
+ * side by side as http_server.c runs them, children "engine" and "engine1"
+ * of one supervisor, each with its own devices and fake core; requests go
+ * to them in turn and the chaos proc kills either. Every invariant holds
+ * per engine; I4 compares grant orders within one engine, I5 sums both
+ * engines' restarts.
+ *
  * Usage: dst_engine [n_seeds] [base_seed]   (exit 1 on the first failure,
  * printing the seed; rerun with that seed as base and n_seeds 1 to replay)
  */
@@ -133,7 +140,7 @@ static void fp_add(uint64_t a, uint64_t b) {
 extern atomic_int fake_core_violations, fake_core_early_fences;   /* tests/dst/fake_core.c */
 extern long long fake_core_fences;
 extern int fake_core_fence_on;
-extern DeviceWorker *fake_core_device[2];
+void fake_core_bind(BatchCore *bc, DeviceWorker *const dev[2]);   /* tests/dst/fake_core.c */
 
 /* Device jobs submitted (engine fiber) and run with their completion
  * handed to libxtc (device threads). */
@@ -199,6 +206,7 @@ typedef struct {
     int        rejected_restart;
     int        got_pieces;         /* pieces received (batched: one per token) */
     uint8_t    answer;             /* ENGINE_DONE or ENGINE_REJECTED, the first received */
+    EngineShared *sh;              /* the engine it goes to (--engines N: idx % n) */
 } Req;
 
 static Req g_req[MAX_REQ];
@@ -206,7 +214,13 @@ static int g_n_req;
 static atomic_int g_admit_seq, g_start_seq;
 static atomic_int g_reqs_done;
 static atomic_int g_kills_hit;
-static EngineShared SH;
+/* The engines: one, or two in the runs that take --engines 2 (engine_count),
+ * each with its own devices, fake core and supervisor child ("engine",
+ * "engine1"), as http_server.c runs them. */
+#define MAX_ENG 2
+static EngineShared E[MAX_ENG];
+static int g_n_eng;
+static const char *const ENG_NAME[MAX_ENG] = { "engine", "engine1" };
 static xtc_app_t *g_app;
 
 static void req_free(EngineJob *job) {
@@ -270,13 +284,13 @@ static void request_main(void *arg) {
     r->job.requester = xtc_self();
     xtc_pid_t eng = XTC_PID_NONE;
     for (int i = 0; i < 1000 && xtc_pid_is_none(eng); i++) {
-        eng = xtc_atomic_pid_load(&SH.pid);
+        eng = xtc_atomic_pid_load(&r->sh->pid);
         if (xtc_pid_is_none(eng)) (void)xtc_proc_sleep(1 * MS);
     }
     uint64_t ref;
     (void)xtc_monitor(eng, &ref);
     r->admit_order = atomic_fetch_add(&g_admit_seq, 1);
-    if (engine_admit(&SH, &r->job) != 0) { r->alive = 0; atomic_fetch_add(&g_reqs_done, 1); return; }
+    if (engine_admit(r->sh, &r->job) != 0) { r->alive = 0; atomic_fetch_add(&g_reqs_done, 1); return; }
     fp_add(1, (uint64_t)r->idx);
 
     int64_t start = xtc_clock_mono();
@@ -318,7 +332,7 @@ static void request_main(void *arg) {
         if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) {
             xtc_free(msg);
             if (xtc_pid_eq(di.pid, eng)) {
-                eng = engine_wait_restart(&SH, eng, 5000 * MS);
+                eng = engine_wait_restart(r->sh, eng, 5000 * MS);
                 if (xtc_pid_is_none(eng)) { atomic_fetch_add(&g_reqs_done, 1); return; }
             }
             continue;
@@ -371,12 +385,16 @@ static void chaos_main(void *arg) {
         /* Sometimes the GPU fence waiter instead: the engine must hand the
          * fence it holds to a new one. */
         xtc_pid_t w = XTC_PID_NONE;
-        if (draw(3) == 0 && xtc_reg_get(SH.reg, "gpu-fence", &w) == XTC_OK && xtc_exit_pid(w, 99) == XTC_OK) {
+        EngineShared *sh = &E[g_n_eng > 1 ? (int)draw((uint64_t)g_n_eng) : 0];
+        char wname[48];
+        snprintf(wname, sizeof(wname), "%s%s", sh->reg_name ? sh->reg_name : "",
+                 sh->reg_name ? ".gpu-fence" : "gpu-fence");
+        if (draw(3) == 0 && xtc_reg_get(sh->reg, wname, &w) == XTC_OK && xtc_exit_pid(w, 99) == XTC_OK) {
             g_waiter_kills++;
             fp_add(8, (uint64_t)k);
             continue;
         }
-        xtc_pid_t p = xtc_atomic_pid_load(&SH.pid);
+        xtc_pid_t p = xtc_atomic_pid_load(&sh->pid);
         if (!xtc_pid_is_none(p) && xtc_exit_pid(p, 99) == XTC_OK) {
             atomic_fetch_add(&g_kills_hit, 1);
             fp_add(7, (uint64_t)k);
@@ -399,7 +417,18 @@ static void coordinator_main(void *arg) {
 typedef struct { int ok; uint64_t fp; char why[160]; } RunResult;
 
 static long long g_preemptions, g_device_jobs;
-static int g_paged_runs, g_fenced_runs;
+static int g_paged_runs, g_fenced_runs, g_two_engine_runs;
+
+/* --engines 2 in half the runs (2026-11-21, ROADMAP 3.9): the requests go
+ * to the two engines in turn, each engine with its own devices and fake
+ * core; the chaos proc kills either. A hash of the seed rather than an APP
+ * draw, so the one-engine runs keep the draws, and the schedules, of the
+ * seeds named in docs/ai/mistakes.md. */
+static int engine_count(uint64_t seed) {
+    uint64_t h = (seed ^ 0xE9C1EULL) * 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 31;
+    return (h >> 7) & 1 ? 2 : 1;
+}
 
 static RunResult run_one(uint64_t seed) {
     RunResult res;
@@ -425,12 +454,18 @@ static RunResult run_one(uint64_t seed) {
     for (int k = 0; k < N_SITES; k++) (void)xtc_inject_attach(SITES[k], site_yield, NULL);
     (void)xtc_inject_attach("davros.device.submitted", device_submitted, NULL);
     (void)xtc_inject_attach("davros.device.completed", device_completed, NULL);
-    memset(&SH, 0, sizeof(SH));
-    SH.capacity = 1 + (int)draw(3);                 /* units */
-    SH.max_waiting = (int)draw(6);                  /* 0 = 429 when busy */
-    SH.queue_timeout_s = 1 + (int)draw(3);
-    SH.run_exclusive = run_exclusive;
-    for (int d = 0; d < 2; d++) fake_core_device[d] = SH.device[d] = device_worker_start(d ? "gpu0" : "cpu0");
+    memset(E, 0, sizeof(E));
+    g_n_eng = engine_count(seed);
+    E[0].capacity = 1 + (int)draw(3);                 /* units */
+    E[0].max_waiting = (int)draw(6);                  /* 0 = 429 when busy */
+    E[0].queue_timeout_s = 1 + (int)draw(3);
+    E[0].run_exclusive = run_exclusive;
+    for (int k = 1; k < g_n_eng; k++) {
+        E[k] = E[0];
+        E[k].reg_name = ENG_NAME[k];
+    }
+    for (int k = 0; k < g_n_eng; k++)
+        for (int d = 0; d < 2; d++) E[k].device[d] = device_worker_start(d ? "gpu0" : "cpu0");
     g_n_req = 6 + (int)draw(MAX_REQ - 6);
     g_kills = (int)draw(3);
     /* Paged runs (half): 8 slots, mostly batched requests of 16-30 pieces,
@@ -439,6 +474,7 @@ static RunResult run_one(uint64_t seed) {
     for (int i = 0; i < g_n_req; i++) {
         Req *r = &g_req[i];
         r->idx = i;
+        r->sh = &E[i % g_n_eng];
         r->job.kind = draw(paged ? 8 : 2) ? ENGINE_JOB_BATCHED : ENGINE_JOB_EXCLUSIVE;
         snprintf(r->job.public_id, sizeof(r->job.public_id), "r%d", i);
         gen_params_default(&r->job.gp);
@@ -458,10 +494,14 @@ static RunResult run_one(uint64_t seed) {
      * 8 slots, blocks for 3 requests of 30 pieces (31 blocks each). */
     BatchCoreOptions bo;
     memset(&bo, 0, sizeof(bo));
-    if (paged) { SH.capacity = 8; bo.kv_budget_tokens = 3 * 31; }
-    bo.n_slots = SH.capacity;
+    if (paged) { E[0].capacity = 8; bo.kv_budget_tokens = 3 * 31; }
+    bo.n_slots = E[0].capacity;
     bo.groups = 2;
-    SH.core = batch_core_create(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &bo);
+    for (int k = 0; k < g_n_eng; k++) {
+        E[k].capacity = E[0].capacity;
+        E[k].core = batch_core_create(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &bo);
+        fake_core_bind(E[k].core, E[k].device);
+    }
 
     xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     xtc_sup_opts_t so = XTC_SUP_OPTS_INIT;
@@ -470,24 +510,30 @@ static RunResult run_one(uint64_t seed) {
     so.max_restarts = 100;
     so.period_ns = 60LL * 1000 * MS;
     ao.sup = &so;
-    xtc_child_spec_t kids[1] = { XTC_CHILD_SPEC_INIT };
-    kids[0].name = kids[0].reg_name = "engine"; kids[0].fn = engine_main; kids[0].arg = &SH;
-    kids[0].policy = XTC_RESTART_TRANSIENT; kids[0].mailbox_cap = 65536; kids[0].loop = 0;
-    if (!SH.device[0] || !SH.device[1] || xtc_app_create(&ao, &g_app) != XTC_OK) {
+    xtc_child_spec_t kids[MAX_ENG] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    int devs_ok = 1;
+    for (int k = 0; k < g_n_eng; k++) {
+        kids[k].name = kids[k].reg_name = ENG_NAME[k]; kids[k].fn = engine_main; kids[k].arg = &E[k];
+        kids[k].policy = XTC_RESTART_TRANSIENT; kids[k].mailbox_cap = 65536; kids[k].loop = 0;
+        devs_ok &= E[k].device[0] && E[k].device[1] && E[k].core;
+    }
+    if (!devs_ok || xtc_app_create(&ao, &g_app) != XTC_OK) {
         snprintf(res.why, sizeof(res.why), "app or device workers failed to start");
         return res;
     }
     /* As the server: the workers' completion fibers and the GPU fence
      * waiter run on the engine's loop. */
-    for (int d = 0; d < 2; d++) device_worker_set_loop(SH.device[d], xtc_app_loop(g_app));
-    SH.loop = xtc_app_loop(g_app);
-    if (xtc_app_start(g_app, kids, 1) != XTC_OK) {
+    for (int k = 0; k < g_n_eng; k++) {
+        for (int d = 0; d < 2; d++) device_worker_set_loop(E[k].device[d], xtc_app_loop(g_app));
+        E[k].loop = xtc_app_loop(g_app);
+    }
+    if (xtc_app_start(g_app, kids, g_n_eng) != XTC_OK) {
         snprintf(res.why, sizeof(res.why), "app start failed");
         return res;
     }
     /* As the server: the supervisor names each engine "engine", and a
      * request whose engine died waits for the next name (engine_wait_restart). */
-    SH.reg = xtc_app_registry(g_app);
+    for (int k = 0; k < g_n_eng; k++) E[k].reg = xtc_app_registry(g_app);
     xtc_loop_t *l1 = xtc_exec_loop(xtc_app_exec(g_app), 1), *l2 = xtc_exec_loop(xtc_app_exec(g_app), 2);
     for (int i = 0; i < g_n_req; i++) {
         xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
@@ -497,13 +543,18 @@ static RunResult run_one(uint64_t seed) {
     (void)xtc_proc_spawn(xtc_app_loop(g_app), chaos_main, NULL, NULL, NULL);
     (void)xtc_proc_spawn(xtc_app_loop(g_app), coordinator_main, NULL, NULL, NULL);
     int rc = xtc_sim_exec_run(xtc_app_exec(g_app), seed, 20000000);
-    int restarts = -1;   /* the engine is child 0 */
-    (void)xtc_sup_child_restarts(xtc_app_supervisor(g_app), 0, &restarts);
+    int restarts = 0;   /* engine k is child k */
+    for (int k = 0; k < g_n_eng; k++) {
+        int n = -1000;
+        (void)xtc_sup_child_restarts(xtc_app_supervisor(g_app), k, &n);
+        restarts += n;
+    }
     fp_add(11, xtc_sim_state_hash(xtc_app_exec(g_app)));   /* the runtime's own state */
-    for (int d = 0; d < 2; d++) device_worker_set_loop(SH.device[d], NULL);
+    for (int k = 0; k < g_n_eng; k++)
+        for (int d = 0; d < 2; d++) device_worker_set_loop(E[k].device[d], NULL);
     xtc_app_destroy(g_app);
     g_app = NULL;
-    SH.reg = NULL;
+    for (int k = 0; k < g_n_eng; k++) E[k].reg = NULL;
     for (int i = 0; i < xtc_sim_buggify_reached_count(); i++) {
         char name[64];
         int on = 0;
@@ -516,12 +567,17 @@ static RunResult run_one(uint64_t seed) {
     (void)xtc_inject_detach("davros.device.submitted");
     (void)xtc_inject_detach("davros.device.completed");
     xtc_sim_deactivate();
-    int dev_idle0 = device_worker_idle(SH.device[0]), dev_idle1 = device_worker_idle(SH.device[1]);
-    int dev_idle = dev_idle0 && dev_idle1;
-    for (int d = 0; d < 2; d++) {
-        device_worker_stop_join(SH.device[d]);
-        fake_core_device[d] = SH.device[d] = NULL;
+    int dev_idle0 = 1, dev_idle1 = 1;
+    for (int k = 0; k < g_n_eng; k++) {
+        dev_idle0 &= device_worker_idle(E[k].device[0]);
+        dev_idle1 &= device_worker_idle(E[k].device[1]);
     }
+    int dev_idle = dev_idle0 && dev_idle1;
+    for (int k = 0; k < g_n_eng; k++)
+        for (int d = 0; d < 2; d++) {
+            device_worker_stop_join(E[k].device[d]);
+            E[k].device[d] = NULL;
+        }
 
     /* ── Invariants ── */
     res.fp = g_fp;
@@ -530,16 +586,16 @@ static RunResult run_one(uint64_t seed) {
         snprintf(res.why, sizeof(res.why), "a device job's DONE was never delivered (cpu0 %s, gpu0 %s, "
                  "%d jobs, kills %d, restarts %d, shutdown %d, engine pid %s)",
                  dev_idle0 ? "idle" : "busy", dev_idle1 ? "idle" : "busy", g_dev_submitted,
-                 atomic_load(&g_kills_hit), restarts, atomic_load(&SH.shutdown),
-                 xtc_pid_is_none(xtc_atomic_pid_load(&SH.pid)) ? "none" : "set");
+                 atomic_load(&g_kills_hit), restarts, atomic_load(&E[0].shutdown),
+                 xtc_pid_is_none(xtc_atomic_pid_load(&E[0].pid)) ? "none" : "set");
         goto out;
     }
     for (int i = 0; i < g_n_req; i++) {
         Req *r = &g_req[i];
         int t = atomic_load(&r->terminals), f = atomic_load(&r->freed);
         if (r->alive && t != 1) {
-            snprintf(res.why, sizeof(res.why), "I1: r%d got %d answers (script %d, queued %d started %d finishing %d, reqs_done %d/%d, kills %d)",
-                     i, t, r->script, r->job.queued, r->job.started, r->job.finishing,
+            snprintf(res.why, sizeof(res.why), "I1: r%d got %d answers (script %d, kind %d, engine %d of %d, queued %d started %d finishing %d, reqs_done %d/%d, kills %d)",
+                     i, t, r->script, (int)r->job.kind, (int)(r->sh - E), g_n_eng, r->job.queued, r->job.started, r->job.finishing,
                      atomic_load(&g_reqs_done), g_n_req, atomic_load(&g_kills_hit));
             goto out;
         }
@@ -566,11 +622,12 @@ static RunResult run_one(uint64_t seed) {
                  atomic_load(&fake_core_violations));
         goto out;
     }
-    if (atomic_load(&SH.in_use) != 0 || atomic_load(&SH.waiting) != 0) {
-        snprintf(res.why, sizeof(res.why), "I3: in_use %d waiting %d at the end",
-                 atomic_load(&SH.in_use), atomic_load(&SH.waiting));
-        goto out;
-    }
+    for (int k = 0; k < g_n_eng; k++)
+        if (atomic_load(&E[k].in_use) != 0 || atomic_load(&E[k].waiting) != 0) {
+            snprintf(res.why, sizeof(res.why), "I3: engine %d in_use %d waiting %d at the end", k,
+                     atomic_load(&E[k].in_use), atomic_load(&E[k].waiting));
+            goto out;
+        }
     if (restarts != atomic_load(&g_kills_hit)) {
         snprintf(res.why, sizeof(res.why), "I5: %d restarts for %d kills", restarts,
                  atomic_load(&g_kills_hit));
@@ -585,8 +642,8 @@ static RunResult run_one(uint64_t seed) {
             for (int b = 0; b < g_n_req; b++) {
                 Req *x = &g_req[a], *y = &g_req[b];
                 long long gx = x->job.grant_seq, gy = y->job.grant_seq;
-                long long ax = x->job.admit_seq, ay = y->job.admit_seq;
-                if (!gx || !gy || x->script != SCRIPT_WAIT || y->script != SCRIPT_WAIT || gx < gy) continue;
+                long long ax = x->job.admit_seq, ay = y->job.admit_seq;   /* per engine */
+                if (!gx || !gy || x->sh != y->sh || x->script != SCRIPT_WAIT || y->script != SCRIPT_WAIT || gx < gy) continue;
                 int px = x->job.priority, py = y->job.priority;
                 if (ax < ay && px <= py) {
                     snprintf(res.why, sizeof(res.why), "I4: r%d (priority %d) admitted before r%d (priority %d) "
@@ -602,12 +659,15 @@ static RunResult run_one(uint64_t seed) {
     }
     res.ok = 1;
 out:
-    g_preemptions += batch_core_preemptions(SH.core);
+    g_two_engine_runs += g_n_eng > 1;
+    for (int k = 0; k < g_n_eng; k++) g_preemptions += batch_core_preemptions(E[k].core);
     g_paged_runs += bo.kv_budget_tokens > 0;
     g_fenced_runs += fake_core_fence_on;
     g_device_jobs += g_dev_submitted;
-    engine_shared_fini(&SH);
-    batch_core_destroy(SH.core);
+    for (int k = 0; k < g_n_eng; k++) {
+        engine_shared_fini(&E[k]);
+        batch_core_destroy(E[k].core);
+    }
     return res;
 }
 
@@ -643,6 +703,7 @@ int main(int argc, char **argv) {
     printf("  GPU fence path: %d of %d runs fenced, %lld stages in flight, %lld fence waiters killed\n",
            g_fenced_runs, n, fake_core_fences, g_waiter_kills);
     printf("  exclusive jobs: %lld run, %lld stopped by a cancel mid-run\n", g_excl_runs, g_excl_mid_stops);
+    printf("  --engines 2: %d of %d runs\n", g_two_engine_runs, n);
     printf("  paged KV: %d runs with a pool for 3 of 8 requests, %lld preemptions\n", g_paged_runs, g_preemptions);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);

@@ -356,12 +356,13 @@ static void report_positions(Engine *e) {
     }
 }
 
-/* EngineJob.admit_seq and grant_seq: engine thread only; across incarnations. */
-static long long g_job_seq;
+/* EngineJob.admit_seq and grant_seq, across incarnations; atomic because
+ * the engines of --engines N share it (each engine's order stays monotonic). */
+static atomic_llong g_job_seq;
 
 static void start_job(Engine *e, EngineJob *job) {
     job->started = 1;
-    job->grant_seq = ++g_job_seq;
+    job->grant_seq = atomic_fetch_add(&g_job_seq, 1) + 1;
     e->in_use += job->units;
     (void)send_job_msg(job->requester, ENGINE_STARTED, job);
     if (job->kind == ENGINE_JOB_EXCLUSIVE) {
@@ -529,6 +530,14 @@ static int fence_path(const EngineShared *sh) {
     return g_accel_waits;
 }
 
+/* The fence waiter's registry name: "gpu-fence", or "<engine name>.gpu-fence"
+ * for the extra engines of --engines N. */
+static const char *fence_name(EngineShared *sh) {
+    if (!sh->reg_name) return "gpu-fence";
+    if (!sh->fence_name[0]) snprintf(sh->fence_name, sizeof(sh->fence_name), "%s.gpu-fence", sh->reg_name);
+    return sh->fence_name;
+}
+
 /* Hands the pending fence to the waiter (spawned on first use and after it
  * died). Returns 0, or -1 when no waiter could be started: the caller then
  * waits for the fence on this proc (xtc_accel_wait_fence parks the engine,
@@ -546,7 +555,7 @@ static int send_fence(Engine *e) {
         }
         /* Not a supervised child, so not named by a supervisor: the app's
          * reaper drops the name when the waiter dies. */
-        if (sh->reg) (void)xtc_reg_put(sh->reg, "gpu-fence", e->waiter, NULL, XTC_REG_MONITOR);
+        if (sh->reg) (void)xtc_reg_put(sh->reg, fence_name(sh), e->waiter, NULL, XTC_REG_MONITOR);
     }
     EngineFenceMsg m = { ENGINE_FENCE_WAIT, e->fence_fd, e->fence_tag, 0 };
     if (xtc_send(e->waiter, &m, sizeof(m)) != XTC_OK) return -1;
@@ -827,7 +836,7 @@ static void on_admit(Engine *e, EngineJob *job) {
     if (job->kind == ENGINE_JOB_BATCHED && !sh->core) job->kind = ENGINE_JOB_EXCLUSIVE;
     list_push(e, job);
     if (e->shutdown) { reject(e, job, 503, "Server is shutting down"); return; }
-    job->admit_seq = ++g_job_seq;
+    job->admit_seq = atomic_fetch_add(&g_job_seq, 1) + 1;
     uint64_t ref;
     (void)xtc_monitor(job->requester, &ref);   /* DOWN: the request proc died */
 
@@ -884,7 +893,7 @@ static void on_down(Engine *e, xtc_pid_t pid) {
          * still ours: start a new waiter and hand it the same fence. Its
          * name goes first: the reaper drops it on its own copy of this
          * DOWN, which may not have run yet. */
-        if (e->sh->reg) (void)xtc_reg_del(e->sh->reg, "gpu-fence", pid);
+        if (e->sh->reg) (void)xtc_reg_del(e->sh->reg, fence_name(e->sh), pid);
         e->waiter = XTC_PID_NONE;
         if (e->fence_pending && e->fence_sent) {
             e->fence_sent = 0;

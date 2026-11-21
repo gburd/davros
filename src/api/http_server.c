@@ -420,8 +420,8 @@ static xtc_pid_t engine_pid(ApiContext *ctx) {
  * needs of its own. The model's weights and tokenizer are shared. */
 typedef struct ApiEngine {
     EngineShared sh;
-    char         name[16];     /* "engine<k>", its registry name */
-    char         dev[16];      /* "cpu<k>", its device thread */
+    char         name[24];     /* "engine<k>", its registry name */
+    char         dev[24];      /* "cpu<k>", its device thread */
     RunState     slot0;
     int          slot0_ok;
     PrefixCache  cache;
