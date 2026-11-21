@@ -11,6 +11,7 @@
 #     within --client-timeout; /health still answers over TLS meanwhile;
 #   - a client that connects and sends nothing is closed after
 #     --client-timeout (the handshake has the read deadline);
+#   - a shutdown while a client is mid-handshake leaks no session;
 #   - a certificate that does not match its key, and a missing file, stop
 #     the server at start with an error naming the files.
 # Skips (exit 0) when the binary has no TLS (`make TLS=0`, or no OpenSSL).
@@ -167,6 +168,25 @@ code=$(curl -s "${CA[@]}" -o /dev/null -w '%{http_code}' "$H/health")
 [ "$code" = 200 ] && pass "the server still answers after both" || fail "/health after: $code"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; rc=$?; SERVER_PID=
 [ "$rc" = 0 ] && pass "SIGTERM: exits 0" || fail "SIGTERM: exit $rc"
+
+# 4b. A shutdown while a client is mid-handshake kills its request proc in
+#     the handshake: the session is freed (a debug build's LeakSanitizer
+#     reports nothing) and the server exits 0.
+start_server --tls-cert "$TMP/a.crt" --tls-key "$TMP/a.key" --client-timeout 60 \
+    || fail "the TLS server did not start again"
+python3 - "$PORT" <<'PY' &
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+s.sendall(b"\x16\x03\x01")   # the start of a ClientHello, then nothing
+time.sleep(20)
+PY
+HALF=$!
+sleep 1
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; rc=$?; SERVER_PID=
+kill "$HALF" 2>/dev/null; wait "$HALF" 2>/dev/null
+[ "$rc" = 0 ] && ! grep -q "LeakSanitizer" "$TMP/server.log" \
+    && pass "SIGTERM mid-handshake: exits 0, no leaked session" \
+    || { fail "SIGTERM mid-handshake: exit $rc"; grep -A12 "LeakSanitizer" "$TMP/server.log" | head -20; }
 
 # 5. A certificate that does not match its key, and a missing key, stop the
 #    start with an error that names the files.

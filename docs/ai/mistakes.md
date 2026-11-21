@@ -5,6 +5,18 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-21.
 
+### 2026-11-21 — A request killed mid-handshake leaked its TLS session
+
+- `conn_tls_accept` attached the session to the fd table only after the handshake, and the
+  request proc's recovery hook frees only an attached one, so a kill while the handshake
+  parked (shutdown, the connection drain) leaked the SSL object, still live when the server
+  freed the TLS context. Found in review (F4).
+- Fix: attach before the handshake, detach and free on its failure. e2e_tls stops the server
+  with a client mid-handshake; LeakSanitizer reported 21848 bytes from `xtc_tls_handshake`
+  before, nothing now.
+- Prevention: anything a proc holds across a park must be reachable from its recovery hook
+  from the moment it exists.
+
 ### 2026-11-21 — The hang-up check cancelled TLS streams on a partial record
 
 - While a job ran, the request fiber took a readable socket as "data or EOF" and read it with

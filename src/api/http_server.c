@@ -3086,8 +3086,10 @@ static void request_main(void *arg) {
     /* --tls-cert: the handshake runs here, on the connection's own proc,
      * within --client-timeout; a client that is not TLS fails it and is
      * closed. */
-    if (ctx->tls && xtc_proc_recovery_track(request_tls_release, c) == XTC_OK)
+    if (ctx->tls && xtc_proc_recovery_track(request_tls_release, c) == XTC_OK) {
+        c->tls = 1;   /* the session is attached while the handshake parks */
         c->tls = conn_tls_accept(ctx->tls, c->fd, io_deadline(ctx)) == 0;
+    }
     if (!ctx->tls || c->tls) handle_connection(c);
     c->finished = 1;
     if (sc) xtc_scope_leave(sc);

@@ -168,9 +168,15 @@ static int op_write(xtc_tls_t *t, void *buf, size_t len, size_t *out_n) {
 int conn_tls_accept(struct xtc_tls_ctx *ctx, int fd, int64_t deadline_ns) {
     xtc_tls_t *t = NULL;
     if (xtc_tls_create(ctx, fd, &t) != XTC_OK) return -1;
-    size_t n = 0;
-    if (tls_drive(t, fd, op_handshake, NULL, 0, &n, deadline_ns) != XTC_OK || tls_attach(fd, t) != 0) {
+    /* Attached before the handshake parks, so a kill meanwhile frees it
+     * through conn_tls_close (the request proc's recovery hook). */
+    if (tls_attach(fd, t) != 0) {
         xtc_tls_destroy(t);
+        return -1;
+    }
+    size_t n = 0;
+    if (tls_drive(t, fd, op_handshake, NULL, 0, &n, deadline_ns) != XTC_OK) {
+        xtc_tls_destroy(tls_detach(fd));
         return -1;
     }
     return 0;
