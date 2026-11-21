@@ -15,6 +15,10 @@
   tiles with 64-wide k slices. L4, SmolLM2-1.7B Q8_0, 512-row step 90.2 -> 72.7 ms GPU; TTFT
   c1 104 -> 89 ms (llama.cpp Vulkan 129, CUDA engines 43).
 - test_vk_prefill (DAVROS_VK_BENCH=1) times a prefill step; test_vk_model part 10 (mixed runs).
+- Review fixes (2026-11-21): the fence waiter waits without a cap and a failed wait fails the
+  step (vk_submit_collect -1, end NULL); vk_model_create_range refuses a MoE or wide-head Qwen3
+  model without its MoEConfig; the waiter blocks process signals; attn_rows threshold per model;
+  test_vk_model checks the Q4_K x8 unpack against the loader's repack.
 ### 2026-11-21 — Review fixes on wip/w1-cli
 
 - One Ctrl-C stops a prefill and `--perplexity`: `GenerationParams.abort` and
