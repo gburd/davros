@@ -8,8 +8,10 @@
  *
  * Each input line is {"custom_id", "method": "POST", "url", "body"} with url
  * /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/responses or
- * /v1/messages. The server runs in this process on a loopback port nobody
- * else knows (port 0, the kernel's choice), and every line goes to it as an
+ * /v1/messages. The server runs in this process on a loopback port (port 0,
+ * the kernel's choice) that answers only those five routes, and only with
+ * a random API key made for the run (other local users can reach the port
+ * but get 401; config writes are off). Every line goes to it as an
  * ordinary request, --parallel lines at a time, so a batch line is answered
  * exactly as the same request to `davros --server` would be (batched with
  * --parallel N). Each output line is

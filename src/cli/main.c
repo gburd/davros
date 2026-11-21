@@ -416,7 +416,8 @@ int main(int argc, char **argv) {
         args.server_mode = 1;
         args.web_ui_mode = WEBUI_MODE_OFF;
         args.tls_cert = args.tls_key = NULL;   /* its own loopback client speaks plain HTTP */
-        args.api_key = NULL;
+        args.api_key = NULL;                   /* batch_cmd_run makes a key for the run */
+        args.no_update_check = true;
     }
     /* Diagnostics go through libxtc's logger from here on (core/log.h);
      * an atexit handler writes what is left in its ring. */

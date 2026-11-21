@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-21.
 
+### 2026-11-21 — `davros batch` opened an unauthenticated server to every local user
+
+- The batch run serves its lines through an in-process server on an ephemeral 127.0.0.1 port.
+  It cleared `--api-key` (its own client sent none) and kept every route, so for the length
+  of the run any local user could generate on it, read stored responses, and
+  `POST /v1/config/defaults` to rewrite the invoking user's config file. Found in review (F1).
+- Fix: batch_cmd_run sets a random 256-bit key from `tn_os_random` that only its senders
+  send, turns config writes and the update check off, and the server answers only the five
+  batch routes and `/health` (`batch_routes_only`). e2e_ops checks that another client gets
+  401 on generate and config write mid-run.
+- Prevention: a private in-process listener on a shared port still needs auth; "nobody
+  knows the port" is not access control (`ss -ltn` lists it).
+
 ### 2026-11-21 — A server that could not start exited 0
 
 - `davros --server` printed "Failed to start API server" (a busy port, and now a bad
@@ -12,6 +25,7 @@
   tests/e2e_tls.sh's bad-certificate check.
 - Fix: main.c sets exit code 1 when `api_server_run`/`api_server_start` fails.
 - Prevention: an e2e check of a refused start tests the exit code, not only the message.
+
 ### 2026-11-21 — Streamed text split UTF-8 characters
 
 - The generation session delivered each token's decoded bytes as they came. Byte-level BPE

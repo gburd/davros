@@ -161,6 +161,34 @@ PY
 )
 [ "$rc" = 0 ] && [ "$r" = ok ] && pass "davros batch: 5 lines in order, 200/400 bodies, per-line errors" \
     || { fail "davros batch: rc $rc, $r"; tail -3 "$TMP/batch.log"; }
+# Another local client cannot use the batch run's loopback server: no key, no
+# generation and no config write (a slow batch keeps the server up meanwhile).
+for i in $(seq 1 24); do
+    echo '{"custom_id":"s-'$i'","method":"POST","url":"/v1/completions","body":{"prompt":"Once upon a time","max_tokens":64,"temperature":0}}'
+done > "$TMP/slow.jsonl"
+timeout 300 $BIN batch "$TMP/slow.jsonl" "$TMP/slow.out" --model "$MODEL" --threads 4 \
+    --no-update-check > "$TMP/slow.log" 2>&1 &
+BPID=$!
+BPORT=
+for _ in $(seq 1 240); do
+    DPID=$(pgrep -P "$BPID" | head -1)   # davros, under timeout
+    [ -n "$DPID" ] && BPORT=$(ss -ltnpH 2>/dev/null | grep "pid=$DPID," | sed -n 's/.*127\.0\.0\.1:\([0-9]*\) .*/\1/p' | head -1)
+    [ -n "$BPORT" ] && curl -s -o /dev/null "http://127.0.0.1:$BPORT/health" && break
+    sleep 0.25
+done
+if [ -z "$BPORT" ]; then
+    fail "the batch run's listener was not found"
+else
+    gen=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+          -d '{"prompt":"Hi","max_tokens":2}' "http://127.0.0.1:$BPORT/v1/completions")
+    cfg=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+          -d '{"key":"temperature","value":0.5}' "http://127.0.0.1:$BPORT/v1/config/defaults")
+    [ "$gen" = 401 ] && [ "$cfg" = 401 ] && pass "another client gets 401 from the batch server (generate, config)" \
+        || fail "another client reached the batch server: generate $gen, config write $cfg"
+fi
+wait "$BPID"; brc=$?
+[ "$brc" = 0 ] && [ "$(wc -l < "$TMP/slow.out")" = 24 ] && pass "the slow batch still completes: 24 lines" \
+    || fail "the slow batch: rc $brc"
 $BIN batch "$TMP/missing.jsonl" "$TMP/o.jsonl" --model "$MODEL" --no-update-check > /dev/null 2>&1 \
     && fail "a missing batch file exited 0" || pass "a missing batch file exits non-zero"
 

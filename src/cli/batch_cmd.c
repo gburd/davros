@@ -5,6 +5,7 @@
 #include "api/conn_io.h"
 #include "api/json_value.h"
 #include "api/json_write.h"
+#include "core/os_random.h"
 #include "core/text_file.h"
 #include "distributed/tensor_rpc.h"
 #include "runtime/xtc_rt.h"
@@ -63,16 +64,9 @@ typedef struct {
     int             n;
     int             next;       /* the next line to send, under mu */
     int             port;
+    const char     *key;        /* the run's API key, which only these senders know */
     pthread_mutex_t mu;
 } BatchRun;
-
-static int url_known(const char *u) {
-    static const char *const ok[] = { "/v1/chat/completions", "/v1/completions", "/v1/embeddings",
-                                      "/v1/responses", "/v1/messages" };
-    for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++)
-        if (strcmp(u, ok[i]) == 0) return 1;
-    return 0;
-}
 
 /* Fills custom_id, url and body from the line, or sets error. */
 static void parse_line(BatchLine *b) {
@@ -83,7 +77,7 @@ static void parse_line(BatchLine *b) {
     const JsonValue *u = json_value_get(v, "url"), *body = json_value_get(v, "body");
     if (id) b->custom_id = json_value_dump(id);
     if (!m || !json_value_is_str(m, "POST")) b->error = "method must be \"POST\"";
-    else if (!u || u->type != JV_STR || !url_known(u->s))
+    else if (!u || u->type != JV_STR || !api_batch_route(u->s))
         b->error = "url must be /v1/chat/completions, /v1/completions, /v1/embeddings, "
                    "/v1/responses or /v1/messages";
     else if (!body || body->type != JV_OBJ) b->error = "body must be an object";
@@ -98,14 +92,15 @@ static void parse_line(BatchLine *b) {
 /* POSTs the line to the server and reads the whole reply (the server
  * closes the connection after it). Returns 0 with status and reply_body
  * set, or -1. */
-static int post_line(BatchLine *b, int port) {
+static int post_line(BatchLine *b, int port, const char *key) {
     int fd = -1;
     if (rpc_connect("127.0.0.1", port, &fd) != TN_OK) return -1;
     size_t blen = strlen(b->body);
-    char hdr[256];
+    char hdr[384];
     int hl = snprintf(hdr, sizeof(hdr),
                       "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
-                      "Content-Length: %zu\r\nConnection: close\r\n\r\n", b->url, blen);
+                      "Authorization: Bearer %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                      b->url, key, blen);
     int ok = conn_write_all(fd, hdr, (size_t)hl, 0) == 0 && conn_write_all(fd, b->body, blen, 0) == 0;
     size_t cap = 64 * 1024, len = 0;
     char *buf = ok ? (char *)malloc(cap) : NULL;
@@ -146,7 +141,7 @@ static void *sender_main(void *arg) {
         pthread_mutex_unlock(&r->mu);
         if (i < 0) return NULL;
         BatchLine *b = &r->lines[i];
-        if (!b->error && post_line(b, r->port) != 0) b->error = "the server did not answer";
+        if (!b->error && post_line(b, r->port, r->key) != 0) b->error = "the server did not answer";
     }
 }
 
@@ -242,8 +237,25 @@ int batch_cmd_run(ApiContext *ctx, const char *in_path, const char *out_path, in
     r.n = split_lines(buf, &r.lines);
     if (r.n < 0) { free(buf); fprintf(stderr, "Error: out of memory\n"); return 1; }
     for (int i = 0; i < r.n; i++) parse_line(&r.lines[i]);
+    /* The loopback port is open to every local user for the run: requests
+     * need a random key only this process knows, and the server answers
+     * only the generation routes (no config writes, no admin routes). */
+    unsigned char rnd[32];
+    char key[2 * sizeof(rnd) + 1];
+    if (tn_os_random(rnd, sizeof(rnd)) != 0) {
+        free(r.lines);
+        free(buf);
+        fprintf(stderr, "Error: no random source for the batch server's key\n");
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(rnd); i++) snprintf(key + 2 * i, 3, "%02x", rnd[i]);
+    free(ctx->server_config.auth.api_key);
+    ctx->server_config.auth.api_key = strdup(key);
+    ctx->server_config.allow_config_write = 0;
+    ctx->server_config.batch_routes_only = 1;
+    r.key = key;
     int rc = 1;
-    TernaryError e = api_server_start(0, ctx);
+    TernaryError e = ctx->server_config.auth.api_key ? api_server_start(0, ctx) : TN_ERR_OOM;
     if (e != TN_OK) {
         fprintf(stderr, "Error: the batch server did not start: %s\n", tn_error_str(e));
     } else {

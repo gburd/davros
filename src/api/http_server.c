@@ -2809,6 +2809,11 @@ static void handle_connection(Conn *c) {
     /* ── Route dispatch ──────────────────────────────────────────────────── */
     int status = 200;
     int get = strcmp(req.method, "GET") == 0, post = strcmp(req.method, "POST") == 0;
+    if (ctx->server_config.batch_routes_only && !is_health && !(post && api_batch_route(req.path))) {
+        metrics_record_request(&ctx->metrics, 404);
+        send_error_ex(c, 404, "davros batch serves only its generation routes", extra_headers);
+        return;
+    }
     if (get && strcmp(req.path, "/v1/models") == 0) {
         handle_get_models(c, ctx, extra_headers);
     } else if (get && strcmp(req.path, "/v1/config") == 0) {
@@ -3745,6 +3750,14 @@ TernaryError api_server_run(int port, ApiContext *ctx) {
     return TN_OK;
 }
 #endif
+
+int api_batch_route(const char *path) {
+    static const char *const ok[] = { "/v1/chat/completions", "/v1/completions", "/v1/embeddings",
+                                      "/v1/responses", "/v1/messages" };
+    for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++)
+        if (strcmp(path, ok[i]) == 0) return 1;
+    return 0;
+}
 
 TernaryError api_server_start(int port, ApiContext *ctx) {
     TernaryError e = server_setup(port, ctx);
