@@ -5,7 +5,6 @@
 #include "api/config_endpoint.h"
 
 #include <xtc.h>
-#include <xtc_blocking.h>
 #include <xtc_inject.h>
 #include <xtc_proc.h>
 
@@ -15,62 +14,34 @@
 /* SAVE request: 'S' then the JSON body (NUL-terminated). Reply: int status,
  * then the JSON reply (NUL-terminated). */
 
-typedef struct { const ApiContext *ctx; const char *body; int status; char *json; } SaveJob;
-
-static int run_save(void *arg) {
-    SaveJob *j = (SaveJob *)arg;
-    XTC_INJECTION_POINT("davros.config.save");   /* tests: a slow save */
-    j->json = api_config_save(j->ctx, j->body, &j->status);   /* file read, temp write, rename */
-    return 0;
-}
-
-static void free_save_job(void *arg) {
-    SaveJob *j = (SaveJob *)arg;
-    free(j->json);
-    free(j);
-}
-
-/* One save at a time: the server parks in xtc_blocking_run, so the next
- * SAVE waits in the mailbox until this one has renamed its file. A kill
- * during the save is held until the call returns and then unwinds the
- * server from there; the job (and the reply the pool thread built) is on
- * the heap and freed by a scope, since a finalizer runs after this frame
- * is gone. */
+/* One save at a time, on this proc: the file I/O goes through xtc_aio
+ * (api_config_save), so the proc parks on each read and write while the
+ * loop runs other procs, and the next SAVE waits in the mailbox until this
+ * one has renamed its file. Kills are masked for the whole call: a kill
+ * during a save is held until the reply is sent and then unwinds the
+ * server, so a save is never cut off between its temp-file write and the
+ * rename, and nothing it allocated outlives the frame. */
 static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call) {
     ConfigWriter *w = (ConfigWriter *)state;
     const char *r = (const char *)req;
     if (sz < 2 || r[0] != 'S' || r[sz - 1] != '\0') { (void)xtc_svr_reply(call, NULL, 0); return XTC_SVR_CONTINUE; }
-    SaveJob *j = (SaveJob *)calloc(1, sizeof(*j));
-    if (!j) { (void)xtc_svr_reply(call, NULL, 0); return XTC_SVR_CONTINUE; }
-    j->ctx = (const ApiContext *)w->ctx;
-    j->body = r + 1;
-    j->status = 500;
-    xtc_scope_t *sc = xtc_scope_enter();
-    if (sc && xtc_scope_defer(sc, free_save_job, j) != XTC_OK) { xtc_scope_leave(sc); sc = NULL; }
-    int res = 0;
-    int rc = xtc_blocking_run(run_save, j, &res);
-    char *json = j->json;
-    int status = j->status;
-    j->json = NULL;   /* ours from here */
-    if (sc) xtc_scope_leave(sc);   /* frees j */
-    else free_save_job(j);
-    if (rc != XTC_OK || !json) {
-        free(json);
-        (void)xtc_svr_reply(call, NULL, 0);   /* the pool refused it, or OOM: the route answers 503 */
-        return XTC_SVR_CONTINUE;
-    }
-    w->saves++;
-    size_t n = strlen(json) + 1;
-    char *rep = (char *)malloc(sizeof(int) + n);
+    (void)xtc_mask_enter();
+    XTC_INJECTION_POINT("davros.config.save");   /* tests: a slow save */
+    int status = 500;
+    char *json = api_config_save((const ApiContext *)w->ctx, r + 1, &status);
+    size_t n = json ? strlen(json) + 1 : 0;
+    char *rep = json ? (char *)malloc(sizeof(int) + n) : NULL;
     if (rep) {
+        w->saves++;
         memcpy(rep, &status, sizeof(int));
         memcpy(rep + sizeof(int), json, n);
         (void)xtc_svr_reply(call, rep, sizeof(int) + n);
     } else {
-        (void)xtc_svr_reply(call, NULL, 0);
+        (void)xtc_svr_reply(call, NULL, 0);   /* OOM: the route answers 503 */
     }
     free(rep);
     free(json);
+    (void)xtc_mask_leave();   /* a kill held during the save unwinds here */
     return XTC_SVR_CONTINUE;
 }
 

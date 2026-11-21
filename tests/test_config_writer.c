@@ -10,10 +10,10 @@
  *     atomic and no writer shares a temp file), and no temp file is left;
  *   - killing the server (an xtc_svr_child_main child named "config"): the
  *     supervisor restarts it, names the new one, and the next save works;
- *   - killing the server during a 3 s save (kills are masked on the blocking
- *     pool): no second server starts until that save returns, and both the
- *     slow save and the next one land in the file (no lost update);
- *   - the app drains while a save is still on the pool: the pool is joined
+ *   - killing the server during a 3 s save (kills are masked for a save):
+ *     no second server starts until that save returns, and both the slow
+ *     save and the next one land in the file (no lost update);
+ *   - the app drains while a save is still running: it is waited for
  *     before the app is destroyed (ASan: no use-after-free), and the files
  *     the saves leave are mode 0600.
  */
@@ -105,16 +105,16 @@ static void *reader(void *arg) {
     return NULL;
 }
 
-/* davros.config.save: the next save sleeps g_slow_ms on the pool thread. */
+/* davros.config.save: the next save takes g_slow_ms. */
 static atomic_int g_slow_ms;
 static void slow_save(const char *name, void *user) {
     (void)name;
     (void)user;
     int ms = atomic_exchange(&g_slow_ms, 0);
-    if (ms > 0) {
-        struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
-        nanosleep(&ts, NULL);
-    }
+    /* The save runs on the server's proc: park it (the loop keeps running
+     * the other procs) for the whole time, a kill notwithstanding. */
+    int64_t until = xtc_clock_mono() + (int64_t)ms * 1000000LL;
+    while (ms > 0 && xtc_clock_mono() < until) (void)xtc_proc_sleep(until - xtc_clock_mono());
 }
 
 static void save_key(void *arg) {   /* body as arg; counts like saver */
@@ -201,14 +201,14 @@ static void driver(void *arg) {
     (void)xtc_sup_child_restarts(xtc_app_supervisor(APP), 0, &restarts);
     TEST_ASSERT_EQ(restarts, 1, "restart counted");
 
-    /* Kill the server while a save sleeps 3 s on the pool. */
+    /* Kill the server while a save takes 3 s. */
     atomic_store(&g_done, 0);
     atomic_store(&g_ok, 0);
     atomic_store(&g_slow_ms, 3000);
     static char slow_body[] = "{\"key\":\"top_k\",\"value\":77}";
     static char next_body[] = "{\"key\":\"seed\",\"value\":4242}";
     (void)xtc_proc_spawn(loop, save_key, slow_body, NULL, &p);
-    (void)xtc_proc_sleep(300LL * 1000000LL);    /* the save is on the pool */
+    (void)xtc_proc_sleep(300LL * 1000000LL);    /* the save is running */
     old = server_pid(XTC_PID_NONE, 0);
     int64_t t_kill = xtc_clock_mono();
     TEST_ASSERT(xtc_exit_pid(old, 9) == XTC_OK, "kill the config server mid-save");
@@ -225,7 +225,7 @@ static void driver(void *arg) {
                 "the slow save and the next one both landed (no lost update)");
     davros_config_free(&c);
 
-    /* Leave a 1.5 s save on the pool for the drain (stopper). */
+    /* Leave a 1.5 s save running for the drain (stopper). */
     atomic_store(&g_slow_ms, 1500);
     static char last_body[] = "{\"key\":\"min_p\",\"value\":0.05}";
     (void)xtc_proc_spawn(loop, save_key, last_body, NULL, &p);
@@ -285,7 +285,7 @@ int main(void) {
     pthread_create(&st, NULL, stopper, NULL);
     (void)xtc_app_run(APP);
     pthread_join(st, NULL);
-    xtc_app_destroy(APP);   /* waits for the save still parked on the pool */
+    xtc_app_destroy(APP);   /* after the drain: no save left */
     (void)xtc_inject_detach("davros.config.save");
     TEST_ASSERT_EQ(mode_of(g_path), 0600, "the saved config file is mode 0600");
     free(CTX);

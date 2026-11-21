@@ -41,8 +41,9 @@ int api_config_write_allowed(const char *content_type, const char *origin,
                              const char *host, const CorsConfig *cors);
 
 /* Returns a heap JSON body (caller frees) and sets *status (200/400/403/500).
- * Reads, changes and writes the file under a process-wide lock. The
- * server calls it only from the "config" xtc_svr (api/config_writer.h). */
+ * Reads, changes and writes the file (xtc_aio; a temp file renamed into
+ * place). Saves must not overlap: the server calls it only from the
+ * "config" xtc_svr (api/config_writer.h), which runs one at a time. */
 char *api_config_save(const ApiContext *ctx, const char *json_body, int *status);
 
 #endif /* TN_CONFIG_ENDPOINT_H */

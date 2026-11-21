@@ -7,10 +7,12 @@
  * docs/design/libxtc-architecture.md §3.2, message table row 15).
  *
  * The server takes one SAVE at a time and runs api_config_save (read the
- * file, change one key, write a temp file, rename) on the blocking pool, so
- * concurrent saves are serialised by the server's mailbox instead of a lock,
- * and the loop never does file I/O. The server is a supervised child
- * itself (xtc_svr_child_main with ConfigWriter.child, reg_name "config"),
+ * file, change one key, write a temp file, rename) on its own proc with
+ * xtc_aio, so concurrent saves are serialised by the server's mailbox
+ * instead of a lock, the loop never blocks in file I/O, and a save holds no
+ * blocking-pool thread while the I/O is native (io_uring). A kill during a
+ * save takes effect once the save has replied. The server is a supervised
+ * child itself (xtc_svr_child_main with ConfigWriter.child, reg_name "config"),
  * TRANSIENT: restarted after a crash, not after the clean return that ends
  * a drain.
  */
@@ -36,7 +38,7 @@ void config_writer_prepare(ConfigWriter *w, xtc_reg_t *reg);
 
 /* From a proc: one save (body is the request's JSON). Returns the heap JSON
  * reply (caller frees) and *status, or NULL when the server did not answer
- * within timeout_ns (restarting, or the pool refused the call: 503). */
+ * within timeout_ns (restarting, or out of memory: 503). */
 char *config_writer_save(ConfigWriter *w, const char *body, int64_t timeout_ns, int *status);
 
 #endif /* DAVROS_API_CONFIG_WRITER_H */

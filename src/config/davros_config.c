@@ -470,6 +470,14 @@ static void mkdir_parents(const char *path) {
 }
 #endif
 
+void davros_config_mkdir_parents(const char *path) {
+#if TN_POSIX
+    if (path) mkdir_parents(path);
+#else
+    (void)path;
+#endif
+}
+
 int davros_config_save(const DavrosConfig *c, const char *path) {
     if (!c || !path) return -1;
     char *text = davros_config_format(c);

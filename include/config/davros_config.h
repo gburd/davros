@@ -96,6 +96,9 @@ char *davros_config_format(const DavrosConfig *c);
 /* Atomic write (tmp + rename), parent dirs created, mode 0600 (may hold an
  * API key). Returns 0 or -1. */
 int davros_config_save(const DavrosConfig *c, const char *path);
+/* Creates path's missing parent directories, mode 0700 (POSIX; a no-op
+ * elsewhere). For writers that do their own file I/O (api_config_save). */
+void davros_config_mkdir_parents(const char *path);
 
 /* Overlays DAVROS_* environment variables (getenv). Returns values applied. */
 int davros_config_apply_env(DavrosConfig *c, void (*warn)(const char *msg));
