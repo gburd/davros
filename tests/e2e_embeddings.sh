@@ -7,7 +7,8 @@
 #     in order, each vector L2-normalized and equal to that input's
 #     `davros --embed` vector; base64 decodes to the same floats;
 #     dimensions 64 keeps the first 64 renormalized; bad fields get 400
-#     naming the field.
+#     naming the field; an encoder refuses text generation (CLI exit 1,
+#     server 501) and keeps serving embeddings.
 # Usage: tests/e2e_embeddings.sh <chat-model.gguf>
 set -u
 MODEL="${1:?usage: e2e_embeddings.sh <model.gguf>}"
@@ -74,6 +75,26 @@ PY
         grep -q "\"param\":\"$field\"" "$TMP/bad.out" && [ "$code" = 400 ] \
             && pass "400 names $field: $body" || fail "400 names $field: $body ($code $(cat "$TMP/bad.out"))"
     done
+    # An encoder (bert, nomic-bert) cannot generate: --prompt and --perplexity
+    # exit 1 naming it, the text routes answer 501, and the server keeps
+    # serving embeddings. A decoder embedder (Qwen3-Embedding) generates.
+    $BIN --model "$DAVROS_EMBED_MODEL" --prompt hi --max-tokens 1 --no-update-check > "$TMP/gen.log" 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        [ "$rc" -eq 1 ] && grep -q "embedding model" "$TMP/gen.log" && pass "encoder: --prompt refused, exit 1" \
+            || fail "encoder: --prompt refused (rc $rc)"
+        $BIN --model "$DAVROS_EMBED_MODEL" --perplexity "$TMP/cli.txt" --no-update-check > /dev/null 2>&1
+        rc=$?
+        [ "$rc" -eq 1 ] && pass "encoder: --perplexity exit 1" || fail "encoder: --perplexity exit 1 (rc $rc)"
+        for route in chat/completions completions; do
+            code=$(curl -s -o "$TMP/gen.out" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/$route" \
+                   -H "Content-Type: application/json" \
+                   -d '{"messages":[{"role":"user","content":"hi"}],"prompt":"hi","max_tokens":4}')
+            [ "$code" = 501 ] && pass "encoder: /v1/$route 501" || fail "encoder: /v1/$route 501 ($code)"
+        done
+        [ "$(post after '{"input":"still here"}')" = 200 ] && pass "encoder: embeddings after 501" \
+            || fail "encoder: embeddings after 501"
+    fi
     stop
 fi
 echo "=== $n_pass passed, $n_fail failed ==="

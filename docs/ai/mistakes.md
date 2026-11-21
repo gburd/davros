@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-20.
 
+### 2026-11-21 — An encoder model crashed on any text-generation request
+
+- `weights_from_gguf_encoder` fills only `TransformerWeights.enc`; nothing refused
+  generation for `Config.is_encoder`, so `/v1/chat/completions`, `/v1/completions`,
+  `--prompt` and `--perplexity` on bge-small reached `embed_token` with NULL decoder weights
+  and segfaulted (one unauthenticated request took the server down). Found in review of
+  wip/w1-models.
+- Fix: `handle_chat_completions` answers 501 for an encoder (every chat dialect goes
+  through it); the CLI exits 1 before any generation mode unless `--embed`, `--server` or
+  `--watermark-detect`. `e2e_embeddings.sh` checks both and that embeddings still work.
+- Prevention: a model kind that loads only part of `TransformerWeights` needs a refusal at
+  every entry that reads the other part, written with the loader change.
+
 ### 2026-11-20 — YaRN models without a log multiplier got DeepSeek's RoPE amplitude
 
 - `config_from_gguf` set `rope_yarn_attn_factor = 1 / (1 + 0.1 ln f)` for every YaRN file,

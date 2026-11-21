@@ -2169,6 +2169,11 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                                     ApiContext *ctx, const char *extra_headers, int completions,
                                     int dialect) {
     int64_t t_arrival = xtc_clock_mono();   /* TTFT / e2e start: the body is read */
+    if (ctx->cfg->is_encoder) {
+        /* An encoder holds no decoder weights (gguf_loader.c). */
+        send_error_ex(c, 501, "This model only produces embeddings (POST /v1/embeddings)", extra_headers);
+        return;
+    }
     /* Everything below that the proc holds across a park hangs off c (body,
      * c->chat with the jobs and the reply text, c->out): request_release
      * frees it on every exit, so the early returns free nothing here. */

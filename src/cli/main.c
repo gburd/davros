@@ -1054,6 +1054,15 @@ int main(int argc, char **argv) {
                ci->l1d_bytes / 1024, ci->l2_bytes / 1024, tn_cache_source_name(ci->source));
     }
 
+    /* An encoder (bert, nomic-bert) loads only its encoder weights: every
+     * generation path would read the empty decoder fields. */
+    if (p.is_encoder && !args.embed_text && !args.server_mode && !args.watermark_detect) {
+        fprintf(stderr, "Error: this is an embedding model (%s); it cannot generate text. "
+                "Use --embed <text> or --server (POST /v1/embeddings)\n", gguf_hdr.arch);
+        exit_code = 1;
+        goto cleanup_after_run;
+    }
+
     /* Phase 28.1: --plan-layers prints a RAM-proportional split and exits. */
     if (args.plan_layers) {
         long long ram[DIST_MAX_NODES];
