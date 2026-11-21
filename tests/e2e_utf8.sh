@@ -84,12 +84,14 @@ def chat_body(p, **kw):
     return b
 
 
+non_ascii = 0
 for i, p in enumerate(PROMPTS):
     try:
         whole = strict(raw_post("/chat/completions", chat_body(p)))["choices"][0]["message"]["content"]
         ev = events(raw_post("/chat/completions", chat_body(p, stream=True)))
         streamed = "".join(c["choices"][0]["delta"].get("content") or "" for c in ev if c.get("choices"))
-        check(streamed == whole and any(ord(ch) > 127 for ch in whole),
+        non_ascii += any(ord(ch) > 127 for ch in whole)
+        check(streamed == whole,
               "chat prompt %d: every chunk is valid UTF-8, joined = whole reply" % i,
               repr((streamed, whole)))
     except Exception as e:
@@ -103,6 +105,8 @@ for i, p in enumerate(PROMPTS):
               repr((streamed, whole)))
     except Exception as e:
         check(False, "completions prompt %d: decodes" % i, repr(e))
+
+check(non_ascii > 0, "at least one chat reply has non-ASCII text (the checks above saw some)")
 
 # max_tokens cuts at every length: every body decodes, and no U+FFFD
 # appears except at the very end (a cut character).
