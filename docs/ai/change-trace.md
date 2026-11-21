@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — `--engines N`: engines side by side, routed by prefix hash (wip/w2-pool)
+
+- `src/api/http_server.c`: `ApiEngine` (EngineShared + run state, prefix cache, prompt store,
+  SIMD pool, device thread cpu<k>) for engines 1..N-1, each a TRANSIENT child named
+  `engine<k>`. `engine_for_job()` picks the engine per job (batched: `engine_by_prefix`, the
+  first user message's hash; exclusive: engine 0); the request keeps it in `ChatOut.esh` for
+  cancels and restart waits. /ready, cancel-by-id, cache clear and memory pressure visit
+  every engine; restarts sum. CPU models served batched only.
+- `src/engine/engine.c`: `g_core_submit` moved into `Engine` (one cpu0 per engine);
+  `EngineShared.reg_name` names the engine (`engine_name()`), the fence waiter
+  `<name>.gpu-fence`.
+- `tests/dst/engine.c`: two engines in half the seeds. `tests/dst/fake_core.c`: only the fake
+  core that scheduled an fd's readiness withdraws it (fd numbers reuse across engines).
+- Measured on single-socket hosts: no throughput gain (floki c16 60-76 vs 66-117 tok/s,
+  SmolLM2-135M); its case is a NUMA host, not measured here.
+
 ### 2026-11-21 — SIMD pool: chunk claims, join gate, spin then park (wip/w2-pool)
 
 - `src/threading/thread_pool.c`: every dispatch is about 8 chunks per thread claimed from

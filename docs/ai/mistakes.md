@@ -138,6 +138,20 @@
 - Prevention: a load-time layout choice must check that the layout has a fast kernel on the
   build that chooses it.
 
+### 2026-11-21 — The DST fake core erased another engine's fence schedule by fd number
+
+- `tests/dst/fake_core.c` withdrew a GPU stage's fence readiness (`xtc_sim_fd_ready_at(fd,
+  0, 0)`) when the stage ended, but the engine had already closed that read end; with two
+  engines (wip/w2-pool) the other engine's next pipe took the same fd number in between,
+  and the withdrawal cancelled its live schedule: its waiter parked forever (seed
+  0x538454127be3d998, a batched request never answered). A fault in the fake, not the engine.
+- Also on the way: I first "confirmed" the failure flaky with 32 passing sweeps that ran the
+  stale one-engine binary (a `git stash pop` without a rebuild).
+- Fix: the fake core records which core scheduled each fd and only that one withdraws it.
+- Prevention: a simulated resource keyed by an fd number belongs to whoever created it, and
+  must be released before the fd is closed or checked against its owner. Rebuild after
+  every stash pop before believing a sweep.
+
 ### 2026-11-21 — One /v1/embeddings request could hold the engine for minutes
 
 - The request had no cap on its total tokens, ran as an exclusive job, and

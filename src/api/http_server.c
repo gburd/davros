@@ -440,17 +440,25 @@ static EngineShared *engine_at(ApiContext *ctx, int k) {
     return k == 0 ? &ctx->engine : &ctx->xeng[k - 1].sh;
 }
 
-/* The engine a job goes to. A batched job goes to the engine its first
- * user message hashes to, so every turn of a conversation finds its prefix
- * in one engine's cache. Exclusive jobs (best-of, tree search, images,
- * embeddings) use the server's own run state, so they run on engine 0. */
-static EngineShared *engine_for_job(ApiContext *ctx, const EngineJob *job) {
-    int n = engines_n(ctx);
-    if (n == 1 || job->kind != ENGINE_JOB_BATCHED) return &ctx->engine;
+/* The engine among n whose cache most likely holds the job's prefix: the
+ * one its first user message hashes to, so every turn of a conversation
+ * lands on one engine. */
+static int engine_by_prefix(const EngineJob *job, int n) {
     const char *key = job->prompt;
     for (int i = 0; i < job->gp.n_messages && job->gp.contents; i++)
         if (job->gp.roles && strcmp(job->gp.roles[i], "user") == 0) { key = job->gp.contents[i]; break; }
-    return engine_at(ctx, (int)(rng_seed_from_string(key) % (unsigned long long)n));
+    return (int)(rng_seed_from_string(key) % (unsigned long long)n);
+}
+
+/* The engine a job goes to: every admission asks this, and the job's
+ * cancels and restart waits follow its answer, so a different policy (per
+ * model, per load) goes here. Exclusive jobs (best-of, tree search, images,
+ * embeddings) use the server's own run state, so they run on engine 0;
+ * batched ones go by prefix. */
+static EngineShared *engine_for_job(ApiContext *ctx, const EngineJob *job) {
+    int n = engines_n(ctx);
+    if (n == 1 || job->kind != ENGINE_JOB_BATCHED) return &ctx->engine;
+    return engine_at(ctx, engine_by_prefix(job, n));
 }
 
 /* The engine's position in app_thread_main's child array. */
@@ -2986,13 +2994,14 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
     job->requester = xtc_self();
     snprintf(job->public_id, sizeof(job->public_id), "embd-%llx", (unsigned long long)xtc_clock_mono());
     gen_params_default(&job->gp);
-    xtc_pid_t eng = engine_pid(ctx);
+    EngineShared *esh = engine_for_job(ctx, job);
+    xtc_pid_t eng = engine_lookup(esh);
     uint64_t eref = 0;
     if (xtc_pid_is_none(eng) && atomic_load(&ctx->running))
-        eng = engine_wait_restart(&ctx->engine, XTC_PID_NONE, ENGINE_RESTART_WAIT_NS);
+        eng = engine_wait_restart(esh, XTC_PID_NONE, ENGINE_RESTART_WAIT_NS);
     else if (!xtc_pid_is_none(eng) && xtc_monitor(eng, &eref) != XTC_OK)
         eng = XTC_PID_NONE;
-    if (!atomic_load(&ctx->running) || xtc_pid_is_none(eng) || engine_admit(&ctx->engine, job) != 0) {
+    if (!atomic_load(&ctx->running) || xtc_pid_is_none(eng) || engine_admit(esh, job) != 0) {
         if (eref) (void)xtc_demonitor(eref, XTC_DEMONITOR_FLUSH);
         api_embeddings_free(ej);
         send_error_ex(c, 503, "Server is shutting down", extra_headers);
@@ -3028,7 +3037,7 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
             uint8_t kind = sz ? ((uint8_t *)m)[0] : 0;
             if (xtc_down_decode_ex(m, sz, &di) == XTC_OK) {
                 if (xtc_pid_eq(di.pid, eng)) {
-                    eng = engine_wait_restart(&ctx->engine, eng, ENGINE_RESTART_WAIT_NS);
+                    eng = engine_wait_restart(esh, eng, ENGINE_RESTART_WAIT_NS);
                     if (xtc_pid_is_none(eng)) got = -1;
                 }
             } else if ((kind == ENGINE_DONE || kind == ENGINE_REJECTED) && sz >= sizeof(EngineJobMsg) &&
