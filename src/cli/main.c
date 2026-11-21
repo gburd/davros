@@ -1030,6 +1030,8 @@ int main(int argc, char **argv) {
     RagContext rag;
     memset(&rag, 0, sizeof(rag));
     int rag_ok = 0;
+    SteerSet steer;   /* --control-vector (loaded below) */
+    memset(&steer, 0, sizeof(steer));
 
     if (args.memory_db_path) {
         TernaryError err = vector_db_open(&rag.db, args.memory_db_path, p.dim);
@@ -1064,6 +1066,33 @@ int main(int argc, char **argv) {
         printf("Attention: %s kernel (tile %d), heads parallel from %d ctx; L1d %d KiB, L2 %d KiB (%s)\n",
                attn_kernel_name(attn_kernel_get()), attn_tile_get(), attn_parallel_min_ctx_get(),
                ci->l1d_bytes / 1024, ci->l2_bytes / 1024, tn_cache_source_name(ci->source));
+    }
+
+    /* ROADMAP 3.16: --control-vector files, the default steering of every
+     * generation (args_fill_gen_params) and the vectors a server request
+     * may pick by name. The CPU forward pass applies them; a model that
+     * runs elsewhere would silently ignore them, so those are refused. */
+    if (args.n_cvec > 0) {
+        const char *nosteer = mc.is_nemotron_h ? "nemotron_h_moe models"
+                            : (mc.has_linear_attn || mc.has_mla || w.q35_is_q2_0_model) ? "this architecture"
+                            : args.remote_layers ? "--remote-layers"
+                            : (args.device && strcmp(args.device, "cpu") != 0) ? "--device" : NULL;
+        const char *paths[STEER_MAX_VECTORS];
+        for (int i = 0; i < args.n_cvec; i++) paths[i] = args.cvec_path[i];
+        if (nosteer) {
+            fprintf(stderr, "Error: --control-vector is not supported with %s yet (the CPU forward "
+                            "pass of llama-style, Qwen, Gemma and Phi models applies it)\n", nosteer);
+            exit_code = 1;
+            goto cleanup_after_run;
+        }
+        if (steer_set_load(&steer, paths, args.cvec_scale, args.n_cvec, p.n_layers, p.dim, args.cvec_l0,
+                           args.cvec_l1) != TN_OK) {
+            exit_code = 1;
+            goto cleanup_after_run;
+        }
+        args.steer = &steer;
+        fprintf(stderr, "[steer] %d control vector%s, layers %d-%d\n", steer.n, steer.n == 1 ? "" : "s",
+                steer.l0, steer.l1);
     }
 
     /* An encoder (bert, nomic-bert) loads only its encoder weights: every
@@ -1219,6 +1248,7 @@ int main(int argc, char **argv) {
         /* Generation flags become the server-side defaults every request
          * (and the web UI, via GET /v1/config) starts from. */
         args_fill_gen_params(&args, &api_ctx.server_config.gen_defaults);
+        api_ctx.server_config.steer = args.steer;
         /* Phase 30: --mcts* are the request defaults; --prm the judge. */
         api_ctx.server_config.mcts = args.mcts;
         api_ctx.server_config.mcts_max = args.mcts_max;
@@ -1335,6 +1365,7 @@ int main(int argc, char **argv) {
 
 cleanup_after_run:
     /* Cleanup */
+    steer_set_free(&steer);
     if (draft_active) draft_model_free(&draft_model);
     prm_free(&prm);
     if (lora_active) lora_free(&lora);

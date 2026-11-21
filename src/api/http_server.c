@@ -1190,6 +1190,34 @@ static int chat_job_tool_grammar(ChatJob *cj, char *err, size_t err_size) {
 /* Builds the engine job from a parsed request: generation settings, prompt
  * (or the message list for the model's own template), batching. Returns 0,
  * or an HTTP status with *why set. */
+/* "steering": one of the server's control vectors by name, with the
+ * request's scale, mode and layers, in place of the default (a vector of
+ * null: none). Steered KV is cached apart (the cache salt). Returns 0, or
+ * -1 with *why for an unknown vector. */
+static int chat_job_steering(ChatJob *cj, const ApiContext *ctx, const char **why) {
+    const ChatRequest *req = &cj->req;
+    EngineJob *job = &cj->job;
+    if (req->has_steering) {
+        const SteerSet *set = ctx->server_config.steer;
+        SteerUse u = { NULL, req->steer_scale, req->steer_project ? STEER_PROJECT : STEER_ADD,
+                       set ? set->l0 : 0, set ? set->l1 : -1 };
+        if (req->steer_vector[0]) {
+            u.v = steer_set_find(set, req->steer_vector);
+            if (!u.v) {
+                cj->why_param = "steering";
+                *why = set && set->n ? "steering.vector is not one of the server's --control-vector files "
+                                       "(GET /v1/config lists them)"
+                                     : "steering needs the server started with --control-vector";
+                return -1;
+            }
+        }
+        if (req->steer_l0 >= 0) { u.l0 = req->steer_l0; u.l1 = req->steer_l1; }
+        job->gp.steer = u;
+    }
+    job->gp.cache_salt ^= steer_use_key(&job->gp.steer);
+    return 0;
+}
+
 static int chat_job_build(ChatJob *cj, const char **why) {
     ApiContext *ctx = cj->ctx;
     ChatRequest *req = &cj->req;
@@ -1328,6 +1356,7 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     if (job->gp.echo && job->gp.token_logprobs) job->use_cache = 0;
     job->gp.cache_salt = req->cache_salt;
     job->priority = req->priority;
+    if (chat_job_steering(cj, ctx, why) != 0) return 400;
     char id[40];
     if (make_id(id, sizeof(id)) != 0) {
         *why = "No random source for the request id";

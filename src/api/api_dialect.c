@@ -51,7 +51,7 @@ static void copy_extensions(JsonBuf *jb, const JsonValue *req) {
     static const char *const keys[] = {
         "chat_template_kwargs", "reasoning_format", "reasoning_budget_tokens", "thinking_budget_tokens",
         "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "cache_prompt",
-        "priority", "cache_salt",
+        "priority", "cache_salt", "steering",
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) copy_member(jb, req, keys[i], keys[i]);
 }

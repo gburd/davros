@@ -16,6 +16,7 @@
 #include "sampling/watermark.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
+#include "transformer/steering.h"
 
 #define GEN_MAX_STOP 8
 
@@ -124,6 +125,12 @@ typedef struct {
     /* "cache_salt" key (0 = none): cached KV written under another salt is
      * not reused, in the prefix record, the snapshots and the block cache. */
     unsigned long long cache_salt;
+    /* Activation steering for this generation (the server's default or the
+     * request's "steering"); v NULL = none. The session puts it on its
+     * RunState for its rows. The server mixes steer_use_key() into
+     * cache_salt, so KV computed under one steering is not reused under
+     * another. */
+    SteerUse    steer;
 
     /* Phase 30: accumulate GenerationStats.sum_logprob (costs one logits
      * copy + log-sum-exp per generated token; off by default). */

@@ -139,6 +139,15 @@ typedef struct {
     /* "cache_salt" (vLLM): a hash of it joins the prefix-cache key, so only
      * requests with the same salt share cached KV; 0 = no salt. */
     unsigned long long cache_salt;
+    /* "steering": {"vector", "scale", "mode", "layers": [a, b]} (ROADMAP
+     * 3.16): one of the server's --control-vector files by name, in place of
+     * the default; "vector": null or absent = no steering. has_steering 0:
+     * the server's default applies. */
+    int           has_steering;
+    char          steer_vector[64];
+    float         steer_scale;     /* 1 when absent */
+    int           steer_project;   /* "mode": "project" (ds4) instead of "add" */
+    int           steer_l0, steer_l1;  /* -1 = the server's range */
     /* "response_format": {"type": "json_schema", "json_schema": {"name",
      * "schema", "strict"}}: the schema as sent (heap JSON text), or NULL.
      * The server compiles it to a grammar before admission. */

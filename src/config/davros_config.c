@@ -30,6 +30,8 @@ static const DavrosCfgKey g_schema[] = {
     { "chat-template-file", DAVROS_CFG_STRING, "model", "Jinja chat template that replaces the model's own", NULL, 0, 0, 0 },
     { "chat-format",     DAVROS_CFG_STRING, "model", "Prompt format for models without a chat template", NULL, 0, 0, 0 },
     { "lora",            DAVROS_CFG_STRING, "model", "LoRA adapter to apply", NULL, 0, 0, 0 },
+    { "control-vector",  DAVROS_CFG_LIST,   "model", "Control vector GGUF files added after their layers (scale 1)", NULL, 0, 0, 0 },
+    { "control-vector-scaled", DAVROS_CFG_LIST, "model", "Control vectors as FILE:SCALE", NULL, 0, 0, 0 },
     { "draft-model",     DAVROS_CFG_STRING, "model", "Draft model for speculative decoding", NULL, 0, 0, 0 },
     { "spec-length",     DAVROS_CFG_INT,    "model", "Draft tokens per speculative step", NULL, 1, 64, 0 },
     /* hardware */

@@ -111,6 +111,8 @@ typedef struct {
     MctsOptions      mcts;        /* Phase 30: --mcts* defaults every request starts from */
     int              mcts_max;    /* --mcts-max: per-request simulation cap (0 = search disabled) */
     const char      *prm_model;   /* basename of --prm, NULL when steps are self-scored */
+    const SteerSet  *steer;       /* --control-vector files (main's; NULL = none): the default
+                                     is in gen_defaults.steer, requests pick one by name */
 } ServerConfig;
 
 /* Zero-initialise. Must be called before use. */

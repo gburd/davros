@@ -4,6 +4,7 @@
 #include "core/config.h"
 #include "core/error.h"
 #include "core/lora.h"
+#include "transformer/steering.h"
 #include "kv_cache/sliding_window.h"
 #include <stdbool.h>
 
@@ -117,6 +118,10 @@ typedef struct {
    * draft model's own state, every test) simply never sets this and pays
    * zero cost. */
   const LoRAWeights *active_lora;
+  /* Activation steering applied after each layer of this RunState's rows
+   * (transformer/steering.h); set from GenerationParams.steer when a
+   * session binds the state. Zeroed = none. */
+  SteerUse steer;
   /* Phase 22-SSM: Mamba recurrent state (MoEConfig.is_ssm), NULL otherwise.
    * Allocated by mamba_state_alloc() after run_state_alloc*(); released by
    * run_state_free(). */

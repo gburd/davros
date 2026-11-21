@@ -246,6 +246,13 @@ void print_usage(const char *prog_name) {
     printf("                      generic dense/GQA attention/FFN path only -- not MLA,\n");
     printf("                      Qwen3-MoE, Qwen3.5/3.6 hybrid, or MoE-FFN layers.\n");
 
+    printf("\nActivation steering (llama.cpp control vectors, GGUF direction.N tensors):\n");
+    printf("  --control-vector <f[,f...]>   Add each control vector after its layer, scale 1.\n");
+    printf("  --control-vector-scaled <f:s[,f:s...]>  The same with scale s each (repeatable).\n");
+    printf("  --control-vector-layer-range <a> <b>  Apply them to layers a..b only (0-based,\n");
+    printf("                      inclusive; default: every layer). Server requests may pick\n");
+    printf("                      one by name with \"steering\": {\"vector\", \"scale\", \"mode\"}.\n");
+
     printf("\nOutput:\n");
     printf("  --color <mode>      Color output: auto (default), always, never.\n");
     printf("                      auto respects the NO_COLOR env var and disables\n");
@@ -274,6 +281,42 @@ void print_usage(const char *prog_name) {
     printf("  %s --model models/smollm2.gguf --prompt \"What is the capital of France?\"\n", prog_name);
     printf("  %s --model models/smollm2.gguf --threads 4          # interactive REPL\n", prog_name);
     printf("  %s --model models/smollm2.gguf --server --port 8080 --cors --cors-origin \"*\"\n", prog_name);
+}
+
+/* Adds the comma-separated control vectors of list, each "file" (scale 1)
+ * or, when scaled, "file:scale". Returns 0, or -1 (printed). */
+static int add_cvecs(CliArgs *args, const char *list, int scaled) {
+    const char *p = list;
+    while (*p) {
+        const char *e = strchr(p, ',');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (args->n_cvec >= STEER_MAX_VECTORS) {
+            fprintf(stderr, "Error: at most %d control vectors\n", STEER_MAX_VECTORS);
+            return -1;
+        }
+        char item[512];
+        if (n == 0 || n >= sizeof(item)) {
+            fprintf(stderr, "Error: --control-vector%s: empty or too long entry\n", scaled ? "-scaled" : "");
+            return -1;
+        }
+        memcpy(item, p, n);
+        item[n] = '\0';
+        float scale = 1.0f;
+        if (scaled) {
+            char *colon = strrchr(item, ':'), *end = NULL;
+            if (colon) scale = strtof(colon + 1, &end);
+            if (!colon || end == colon + 1 || *end) {
+                fprintf(stderr, "Error: --control-vector-scaled wants FILE:SCALE, got '%s'\n", item);
+                return -1;
+            }
+            *colon = '\0';
+        }
+        snprintf(args->cvec_path[args->n_cvec], sizeof(args->cvec_path[0]), "%s", item);
+        args->cvec_scale[args->n_cvec++] = scale;
+        p += n;
+        if (*p == ',') p++;
+    }
+    return 0;
 }
 
 TernaryError parse_args(CliArgs *args, int argc, char **argv) {
@@ -328,6 +371,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->static_dir = NULL;
     args->tls_cert = NULL;
     args->tls_key = NULL;
+    args->cvec_l0 = args->cvec_l1 = -1;
     args->web_ui_mode = WEBUI_MODE_AUTO;
     args->color_mode = TN_COLOR_AUTO;
     args->draft_model_path = NULL; /* disabled by default -- the ONLY way to enable
@@ -847,6 +891,17 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 fprintf(stderr, "Error: --spec-length must be a positive integer\n");
                 return TN_ERR_INVALID_CONFIG;
             }
+        } else if (strcmp(argv[i], "--control-vector") == 0 && i + 1 < argc) {
+            if (add_cvecs(args, argv[++i], 0) != 0) return TN_ERR_INVALID_CONFIG;
+        } else if (strcmp(argv[i], "--control-vector-scaled") == 0 && i + 1 < argc) {
+            if (add_cvecs(args, argv[++i], 1) != 0) return TN_ERR_INVALID_CONFIG;
+        } else if (strcmp(argv[i], "--control-vector-layer-range") == 0 && i + 2 < argc) {
+            args->cvec_l0 = atoi(argv[++i]);
+            args->cvec_l1 = atoi(argv[++i]);
+            if (args->cvec_l0 < 0 || args->cvec_l1 < args->cvec_l0) {
+                fprintf(stderr, "Error: --control-vector-layer-range wants 0 <= START <= END\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
         } else if (strcmp(argv[i], "--lora") == 0 && i + 1 < argc) {
             args->lora_path = argv[++i];
         } else if (strcmp(argv[i], "--color") == 0 && i + 1 < argc) {
@@ -960,6 +1015,7 @@ void args_fill_gen_params(const CliArgs *args, GenerationParams *gp) {
     gp->system_prompt = args->system_prompt;
     for (int i = 0; i < args->n_stop && i < GEN_MAX_STOP; i++) gp->stop[i] = args->stop[i];
     gp->n_stop = args->n_stop < GEN_MAX_STOP ? args->n_stop : GEN_MAX_STOP;
+    gp->steer = steer_set_default(args->steer);
     gp->watermark.enabled = args->watermark;
     gp->watermark.key     = watermark_key_from_string(args->watermark_key);
     gp->watermark.gamma   = args->watermark_gamma;

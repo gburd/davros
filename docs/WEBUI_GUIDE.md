@@ -170,8 +170,13 @@ Chat completion requests accept, besides `messages`/`stream`/`max_tokens`/`tempe
 `penalty_last_n`, `seed`, `stop` (string or array), `response_format: {"type":"json_object"}` (the reply is then one JSON object or array: it starts with `{` or `[` and ends at the matching bracket)
 `watermark: {"enabled", "key", "gamma", "delta"}`, `cache_prompt` (default from
 `--prompt-cache`, on) and `best_of` (default `--best-of`, capped by `--best-of-max`; the response
-then includes a `best_of` object with each candidate's score), and `stream_options:
-{"include_usage": true}`. A request without `seed` (and a server without `--seed`) samples
+then includes a `best_of` object with each candidate's score), `stream_options:
+{"include_usage": true}`, `priority` (lower starts first when requests wait; default 0),
+`cache_salt` (only requests with the same salt reuse each other's cached prompt) and
+`steering: {"vector", "scale", "mode", "layers"}` (one of the server's `--control-vector` files
+by name; `"mode": "project"` removes the component along the direction instead of adding it;
+`"vector": null` turns the server's default steering off). Replies carry llama.cpp's `timings`
+beside `usage`. A request without `seed` (and a server without `--seed`) samples
 with a seed of its own, reported in the `X-Davros-Seed` response header; send it back as
 `seed` to repeat the output. Omitted fields use the server defaults (the CLI flags); unknown
 fields are ignored. Fields davros does not support get `400` with `error.param` naming

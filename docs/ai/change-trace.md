@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — Activation steering (wip/w2-serve, ROADMAP 3.16)
+
+- transformer/steering.{h,c}: llama.cpp control-vector GGUFs (`direction.N` F32 1-D, N 1..n_layers,
+  applied after 0-based layer N as llama.cpp's build_cvec), a SteerSet (each file unscaled plus
+  the scaled sum = the default), SteerUse {vector, scale, add|project, layer range}.
+  `y -= scale * d * dot(d, y) / dot(d, d)` for project (ds4's form, normalised so any d works).
+- forward.c: `steer_apply` after each layer in transformer_forward, _forward_batch and
+  _forward_multi_rows (per row, from that row's RunState.steer). A null or scale-0 use returns
+  before touching the row. RunState.steer is set by gen_session_start/_rebind from
+  GenerationParams.steer and cleared by gen_session_end.
+- Server: request `"steering"` resolves against ServerConfig.steer by name
+  (chat_job_steering); `steer_use_key` is XORed into cache_salt, so steered KV never serves an
+  unsteered prompt (prefix record, snapshots, block cache all key on the salt).
+- Refused where the CPU forward pass does not run every layer: --device, --remote-layers, MLA,
+  linear attention (Qwen3.5), Q2_0 Qwen3.5, Nemotron-H.
+- Decode A/B on floki (SmolLM2-1.7B Q8_0, 8 pinned threads, 6 rounds): 25.84 sd 0.64 master vs
+  25.91 sd 1.24 tok/s with the hooks and no vector.
+- tests/test_steering.c (32), tests/e2e_steering.sh (11); planted: the batched per-row apply
+  removed, the --parallel and CLI checks fail.
+
 ### 2026-11-21 — Server operations: timings, /load, priority, cache_salt, davros batch (wip/w2-serve, ROADMAP 3.17)
 
 - `timings` (RespTimings in sse_stream.h): from the request proc's ENGINE_STARTED and first/last

@@ -83,6 +83,16 @@ typedef struct {
     char *lora_path;          /* --lora <path>: .lora.bin adapter. NULL (default) =
                                   disabled -- the ONLY way to enable a LoRA adapter;
                                   never a default/embedded path.                    */
+    /* ROADMAP 3.16: llama.cpp control vectors. --control-vector F[,F...]
+     * (scale 1) and --control-vector-scaled F:S[,F:S...] (repeatable);
+     * --control-vector-layer-range A B (inclusive, 0-based; default every
+     * layer). Paths are copied (a comma list is split). */
+    char   cvec_path[STEER_MAX_VECTORS][512];
+    float  cvec_scale[STEER_MAX_VECTORS];
+    int    n_cvec;
+    int    cvec_l0, cvec_l1;   /* -1 = default */
+    const SteerSet *steer;     /* main: the loaded vectors (NULL = none); their sum is the
+                                  default args_fill_gen_params puts in every generation */
     /* Sampler chain + generation knobs (sampling/sampler_chain.h). In
      * --server mode these become the server-side defaults every API
      * request (and the web UI) starts from and may override. */

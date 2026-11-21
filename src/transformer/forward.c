@@ -136,6 +136,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       if (g_profile_enabled) lb = prof_now();
       ffn_forward(s, w, cfg, mc, l, tp);
       }
+      steer_apply(&s->steer, l, s->x, 1);
       if (g_profile_enabled) { int64_t lc = prof_now(); g_prof_attn_only_ns += (lb - la); g_prof_ffn_only_ns += (lc - lb); }
       DBG_DUMP(l, "l_out", s->x, dim);
       if (g_tn_verbose) {
@@ -403,6 +404,7 @@ TernaryError transformer_forward_batch(const int *tokens, int pos, int n_tokens,
     if (err != TN_OK) return err;
     err = ffn_forward_batch(s, sb, w, cfg, mc, l, n_tokens, tp);
     if (err != TN_OK) return err;
+    steer_apply(&s->steer, l, sb->x, n_tokens);
   }
 
   forward_rows_logits(sb, w, cfg, n_tokens, tp, logits_out);
@@ -468,15 +470,17 @@ TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in
   }
   if (x_in && x_in != sb->x) memcpy(sb->x, x_in, (size_t)n_tokens * dim * sizeof(float));
   for (int l = 0; l < cfg->n_layers; l++) {
+    TernaryError err = TN_OK;
     if (mc && mc->is_ssm) {
-      TernaryError err = mamba_block_forward_rows(sb, states, pos_arr, n_tokens, w->mamba, cfg, l, tp);
-      if (err != TN_OK) return err;
-      continue;
+      err = mamba_block_forward_rows(sb, states, pos_arr, n_tokens, w->mamba, cfg, l, tp);
+    } else {
+      err = attention_forward_multi(states, pos_arr, sb, w, cfg, mc, l, n_tokens, tp);
+      if (err == TN_OK) err = ffn_forward_batch(states[0], sb, w, cfg, mc, l, n_tokens, tp);
     }
-    TernaryError err = attention_forward_multi(states, pos_arr, sb, w, cfg, mc, l, n_tokens, tp);
     if (err != TN_OK) return err;
-    err = ffn_forward_batch(states[0], sb, w, cfg, mc, l, n_tokens, tp);
-    if (err != TN_OK) return err;
+    /* Each row has its own sequence's steering (rows of one sequence are
+     * adjacent, but nothing here relies on it). */
+    for (int k = 0; k < n_tokens; k++) steer_apply(&states[k]->steer, l, sb->x + (size_t)k * dim, 1);
   }
   if (!head) return TN_OK;
   /* 2026-10-22: rows that only feed the KV cache (all but the last row of a

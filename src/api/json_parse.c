@@ -561,6 +561,64 @@ static void invalid(ChatRequest *req, const char *field, const char *why) {
     if (!req->invalid) { req->invalid = field; req->invalid_why = why; }
 }
 
+/* "steering": null, or {"vector": name|null, "scale": n, "mode":
+ * "add"|"project", "layers": [a, b]}. A wrong member type marks the request
+ * invalid (400 naming "steering"). */
+static TernaryError parse_steering(const char **pp, ChatRequest *req) {
+    const char *p = *pp;
+    skip_ws(&p);
+    req->has_steering = 1;
+    req->steer_scale = 1.0f;
+    req->steer_l0 = req->steer_l1 = -1;
+    req->steer_vector[0] = '\0';
+    if (strncmp(p, "null", 4) == 0) { *pp = p + 4; return TN_OK; }
+    if (*p != '{') {
+        invalid(req, "steering", "steering must be an object or null");
+        skip_value(&p);
+        *pp = p;
+        return TN_OK;
+    }
+    p++;
+    while (*p) {
+        skip_ws(&p);
+        if (*p == '}') break;
+        char k[16];
+        if (!parse_string(&p, k, sizeof(k)) || !expect_char(&p, ':')) return TN_ERR_JSON_PARSE;
+        skip_ws(&p);
+        if (strcmp(k, "vector") == 0 && strncmp(p, "null", 4) == 0) {
+            p += 4;
+        } else if (strcmp(k, "vector") == 0 && *p == '"') {
+            if (!parse_string(&p, req->steer_vector, sizeof(req->steer_vector))) return TN_ERR_JSON_PARSE;
+        } else if (strcmp(k, "scale") == 0 && (*p == '-' || (*p >= '0' && *p <= '9'))) {
+            req->steer_scale = (float)parse_number(&p);
+        } else if (strcmp(k, "mode") == 0 && *p == '"') {
+            char m[16];
+            if (!parse_string(&p, m, sizeof(m))) return TN_ERR_JSON_PARSE;
+            if (strcmp(m, "project") == 0) req->steer_project = 1;
+            else if (strcmp(m, "add") != 0) invalid(req, "steering", "steering.mode must be \"add\" or \"project\"");
+        } else if (strcmp(k, "layers") == 0 && *p == '[') {
+            p++;
+            skip_ws(&p);
+            req->steer_l0 = parse_int(&p);
+            if (!expect_char(&p, ',')) return TN_ERR_JSON_PARSE;
+            skip_ws(&p);
+            req->steer_l1 = parse_int(&p);
+            if (!expect_char(&p, ']')) return TN_ERR_JSON_PARSE;
+            if (req->steer_l0 < 0 || req->steer_l1 < req->steer_l0)
+                invalid(req, "steering", "steering.layers must be [start, end] with 0 <= start <= end");
+        } else {
+            invalid(req, "steering", "steering takes vector (a name), scale, mode and layers");
+            skip_value(&p);
+        }
+        skip_ws(&p);
+        if (*p == ',') p++;
+    }
+    if (*p != '}') return TN_ERR_JSON_PARSE;
+    *pp = p + 1;
+    return TN_OK;
+}
+
+
 /* 1 when the value at *p is an empty array or object ([] / {}); does not
  * consume it. */
 static int value_is_empty(const char *p) {
@@ -834,6 +892,9 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
         } else if (strcmp(key, "best_of") == 0) {
             req->best_of = parse_int(&p);
             req->set_mask |= CHAT_SET_BEST_OF;
+        } else if (strcmp(key, "steering") == 0) {
+            TernaryError err = parse_steering(&p, req);
+            if (err != TN_OK) return err;
         } else if (strcmp(key, "mcts") == 0) {
             skip_ws(&p);
             if (*p == '{') {

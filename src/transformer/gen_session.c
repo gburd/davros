@@ -329,6 +329,7 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
     const GenerationParams *gp = g->gp;
     int n_prompt = g->n_prompt;
     g->s = s;
+    s->steer = g->gp->steer;   /* this session's rows; gen_session_end takes it off */
 
     /* pos_offset: skip over any vision tokens already pre-filled in the KV cache */
     g->pos_offset = s->current_pos;
@@ -439,6 +440,7 @@ int gen_session_row_wants(const GenSession *g, int k) {
 
 void gen_session_rebind(GenSession *g, RunState *s, PrefixCache *pcache, int kv_valid) {
     g->s = s;
+    s->steer = g->gp->steer;
     g->pcache = pcache;
     sw_init(&s->sw, s->max_seq_len, g->n_prompt + g->pos_offset);
     /* Preempted mid-prompt with more of the prompt cached than it had
@@ -830,6 +832,7 @@ void gen_session_end(GenSession *g) {
     g->gen_history = NULL; g->raw_logits = NULL; g->prompt_tokens = NULL; g->chat_stops = NULL;
     g->gbnf = NULL;
     if (!g->started) return;
+    memset(&g->s->steer, 0, sizeof(g->s->steer));   /* the next user of the state starts unsteered */
 
     /* Report throughput to stderr (does not interfere with callback output) */
     double tok_per_sec = 0.0;
