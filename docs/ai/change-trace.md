@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — Multi-LoRA per request (wip/w2-mm, ROADMAP 3.8)
+
+- `engine/lora_registry`: named, refcounted adapters (`--lora name=path`, `POST /v1/lora/load`
+  from `--lora-dir`, `/v1/lora/unload`, `GET /v1/lora`). A request resolves its adapter in
+  `chat_job_build` (`api_lora_resolve`: `lora` field, then `model` "<x>:<name>" or "<name>",
+  then the default) and holds the reference until `chat_job_free`; `GenerationParams.lora`
+  carries it to the batch core (`start_job` sets the slot's `RunState.active_lora`) and to
+  exclusive jobs.
+- Batched forward passes: `SpecBatchScratch.row_lora[k]` from each row's RunState;
+  `lora_apply_rows` (math/lora_matmul.c) groups rows by adapter, one A and one B pass per
+  adapter, each B row read once for the group. Same per-row dot products as `lora_apply`.
+- KV reuse keyed by adapter: the block hash `extra` is the job's adapter id (was slot 0's),
+  `PrefixCache.lora_id` and `PromptStoreEntry.lora_id` record the adapter KV was computed
+  with; `gen_session_start` resets a record from another adapter, `pick_slot` counts no match.
+- Tests: test_forward_batch mixed-adapter multi step, test_lora_registry, tests/e2e_lora.sh
+  (10 checks on SmolLM2-135M with seeded random adapters).
+
 ### 2026-11-21 — `--engines N`: engines side by side, routed by prefix hash (wip/w2-pool)
 
 - `src/api/http_server.c`: `ApiEngine` (EngineShared + run state, prefix cache, prompt store,

@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# e2e_lora.sh — multi-LoRA serving (ROADMAP 3.8) over real sockets. Two
+# seeded random adapters for the model plus the base model: each request's
+# text is the same when the three run concurrently in one batch as when
+# each runs alone, the same on a sequential server, and differs between
+# adapters. Also: "model": "<model>:<name>" and "lora" pick the adapter, an
+# unknown "lora" is 404, /v1/models lists adapters, run-time load from
+# --lora-dir (a path outside it refused) and unload, also while a request
+# runs on the adapter.
+#
+# Usage: tests/e2e_lora.sh <dense-model.gguf>   Not part of `make test`.
+set -u
+
+MODEL="${1:?usage: e2e_lora.sh <dense-model.gguf>}"
+BIN="./davros"
+PORT="${E2E_PORT:-8099}"
+URL="http://127.0.0.1:$PORT"
+
+n_pass=0
+n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+
+[ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release' first)" >&2; exit 1; }
+TMP=$(mktemp -d)
+SERVER_PID=
+stop_server() {
+    [ -n "$SERVER_PID" ] && { kill -TERM "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; }
+    SERVER_PID=
+}
+trap 'stop_server; find "$TMP" -mindepth 0 -delete' EXIT
+
+start_server() {   # extra args...
+    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off "$@" > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 120); do
+        curl -s -o /dev/null "$URL/health" 2>/dev/null && return 0
+        kill -0 "$SERVER_PID" 2>/dev/null || break
+        sleep 0.5
+    done
+    fail "server never became ready: $(tail -3 "$TMP/server.log")"
+    return 1
+}
+
+# The model's shape: /v1/models has the attention shape, the startup
+# banner the FFN width.
+start_server || exit 1
+SHAPE=$(curl -s "$URL/v1/models" | python3 -c '
+import json,sys; m=json.load(sys.stdin)["data"][0]
+print(m["n_layers"], m["dim"], m["n_heads"], m["n_kv_heads"])')
+stop_server
+HIDDEN=$(grep -o 'hidden_dim: [0-9]*' "$TMP/server.log" | head -1 | grep -o '[0-9]*$')
+
+# mk_lora out seed: a rank-8 adapter on q, v and down, F16 values in
+# [-0.06, 0.06) from a seeded generator.
+mk_lora() {
+    # shellcheck disable=SC2086  # SHAPE is four numbers
+    python3 - "$1" "$2" $SHAPE "$HIDDEN" <<'PY'
+import random, struct, sys
+out, seed = sys.argv[1], int(sys.argv[2])
+L, dim, nh, nkv, hid = map(int, sys.argv[3:8])
+kv = dim // nh * nkv
+rank, mask = 8, (1 << 0) | (1 << 2) | (1 << 6)
+rnd = random.Random(seed)
+def blk(n): return struct.pack("<%de" % n, *[rnd.uniform(-0.06, 0.06) for _ in range(n)])
+with open(out, "wb") as f:
+    f.write(struct.pack("<IIiifiiiii", 0x41524F4C, 1, L, rank, 16.0, dim, hid, mask, kv, dim) + b"\0" * 24)
+    for n, d in ((dim, dim), (dim, kv), (hid, dim)):   # q, v, down
+        for _ in range(L): f.write(blk(rank * n) + blk(d * rank))
+PY
+}
+mkdir -p "$TMP/loras"
+mk_lora "$TMP/loras/alpha.lora.bin" 1 && mk_lora "$TMP/loras/beta.lora.bin" 2 && mk_lora "$TMP/gamma.lora.bin" 3 \
+    || { fail "could not write test adapters (shape: $SHAPE hidden $HIDDEN)"; exit 1; }
+
+body() {   # i model [extra json]
+    printf '{"model":"%s","messages":[{"role":"user","content":"Name %d animals that live in water."}],"max_tokens":32,"temperature":0%s}' \
+        "$2" "$1" "${3:-}"
+}
+content() {
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["choices"][0]["message"]["content"], end="")' "$1" 2>/dev/null
+}
+ask() {   # out i model [extra]
+    curl -s -o "$TMP/$1.json" -w '%{http_code}' -X POST "$URL/v1/chat/completions" \
+        -H "Content-Type: application/json" -d "$(body "$2" "$3" "${4:-}")"
+}
+LORAS=(--lora "alpha=$TMP/loras/alpha.lora.bin" --lora "beta=$TMP/loras/beta.lora.bin")
+NAMES=(base alpha beta)
+
+# --- Sequential server: the reference, one request at a time. ---
+start_server "${LORAS[@]}" || exit 1
+for k in 0 1 2; do ask "seq$k" 1 "${NAMES[$k]}" > /dev/null; done
+stop_server
+
+# --- Parallel server. ---
+start_server --parallel 6 --queue-size 8 --lora-dir "$TMP/loras" "${LORAS[@]}" || exit 1
+for k in 0 1 2; do ask "one$k" 1 "${NAMES[$k]}" > /dev/null; done
+pids=
+for r in 1 2; do for k in 0 1 2; do ask "mix$r$k" 1 "${NAMES[$k]}" > "$TMP/mix$r$k.code" & pids="$pids $!"; done; done
+# shellcheck disable=SC2086  # a list of pids
+wait $pids
+same=1 codes=1
+for r in 1 2; do for k in 0 1 2; do
+    [ "$(cat "$TMP/mix$r$k.code")" = 200 ] || codes=0
+    [ "$(content "$TMP/mix$r$k.json")" = "$(content "$TMP/one$k.json")" ] || {
+        same=0; echo "    ${NAMES[$k]}: alone=$(content "$TMP/one$k.json" | head -c 70)"
+        echo "    ${NAMES[$k]}: mixed=$(content "$TMP/mix$r$k.json" | head -c 70)"; }
+done; done
+[ $codes = 1 ] && [ $same = 1 ] && pass "base + two adapters in one batch: each text equals its request alone" \
+    || fail "mixed batch: codes ok=$codes, same text=$same"
+s=1; for k in 0 1 2; do [ "$(content "$TMP/one$k.json")" = "$(content "$TMP/seq$k.json")" ] || s=0; done
+[ $s = 1 ] && pass "parallel server gives the sequential server's text per adapter" || fail "parallel vs sequential text differs"
+a=$(content "$TMP/one0.json") b=$(content "$TMP/one1.json") c=$(content "$TMP/one2.json")
+[ -n "$a" ] && [ "$a" != "$b" ] && [ "$a" != "$c" ] && [ "$b" != "$c" ] \
+    && pass "base, alpha and beta give three different texts" || fail "adapters do not change the text"
+
+ID=$(curl -s "$URL/v1/models" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
+ask m1 1 "$ID:beta" > /dev/null
+ask m2 1 "$ID" ',"lora":"alpha"' > /dev/null
+[ "$(content "$TMP/m1.json")" = "$c" ] && [ "$(content "$TMP/m2.json")" = "$b" ] \
+    && pass "\"model\": \"<id>:beta\" and \"lora\": \"alpha\" pick those adapters" || fail "model:name / lora field"
+code=$(ask m3 1 "$ID" ',"lora":"nope"')
+[ "$code" = 404 ] && pass "unknown \"lora\" answers 404" || fail "unknown lora answered $code"
+ids=$(curl -s "$URL/v1/models" | python3 -c 'import json,sys; print(" ".join(sorted(m["id"] for m in json.load(sys.stdin)["data"][1:])))')
+[ "$ids" = "alpha beta" ] && pass "/v1/models lists the adapters" || fail "/v1/models adapters: $ids"
+
+# Run-time load and unload.
+post() { curl -s -o "$TMP/post.json" -w '%{http_code}' -X POST "$URL$1" -H "Content-Type: application/json" -d "$2"; }
+c1=$(post /v1/lora/load '{"name":"gamma","path":"../gamma.lora.bin"}')
+cp "$TMP/gamma.lora.bin" "$TMP/loras/"
+c2=$(post /v1/lora/load '{"name":"gamma","path":"gamma.lora.bin"}')
+c3=$(post /v1/lora/load '{"name":"gamma","path":"gamma.lora.bin"}')
+[ "$c1$c2$c3" = 400200409 ] && pass "load: outside --lora-dir 400, load 200, same name again 409" || fail "load codes $c1 $c2 $c3"
+ask g1 1 gamma > /dev/null
+g=$(content "$TMP/g1.json")
+[ -n "$g" ] && [ "$g" != "$a" ] && [ "$g" != "$b" ] && pass "a run-time adapter serves requests" || fail "gamma text: $g"
+# Unload while a long request runs on it: the request finishes normally.
+curl -s -o "$TMP/long.json" -X POST "$URL/v1/chat/completions" -H "Content-Type: application/json" \
+    -d '{"model":"gamma","messages":[{"role":"user","content":"Tell a long story."}],"max_tokens":200,"ignore_eos":true,"temperature":0}' &
+LP=$!
+sleep 0.5
+c4=$(post /v1/lora/unload '{"name":"gamma"}')
+wait $LP
+toks=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["usage"]["completion_tokens"])' "$TMP/long.json" 2>/dev/null)
+c5=$(ask g2 1 "$ID" ',"lora":"gamma"')
+[ "$c4" = 200 ] && [ "${toks:-0}" = 200 ] && [ "$c5" = 404 ] \
+    && pass "unload while a request runs: it finishes (200 tokens), later requests 404" \
+    || fail "unload under load: unload $c4, tokens ${toks:-none}, after $c5"
+kill -0 "$SERVER_PID" 2>/dev/null && pass "server still up" || fail "server died: $(tail -3 "$TMP/server.log")"
+stop_server
+
+echo "e2e_lora: $n_pass passed, $n_fail failed"
+[ "$n_fail" -eq 0 ]
