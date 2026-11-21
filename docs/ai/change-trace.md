@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-19. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — Review fixes on wip/w1-cli
+
+- One Ctrl-C stops a prefill and `--perplexity`: `GenerationParams.abort` and
+  `PplOptions.abort` (the job's cancel, set by `cli_job_run`) are read before every forward
+  pass; a cancelled perplexity prints no estimate and exits 130. `tests/e2e_cli_cancel.sh` 4/4.
+- `/agent` feeds the conversation as token ids with BOS first (`prompt_ids`), as its own loop
+  did; without BOS (add_bos_token false on Qwen2.5 and SmolLM2) rounds no longer stopped where
+  master's did. `golden_regression` checks one round's text.
+- `davros_rt_init()` runs before the hardware probe, so the probe's use of the blocking pool no
+  longer fixes the pool's size before `DAVROS_BLOCKING_POOL` applies. `golden_regression`
+  checks it.
+- Probe on floki under the bench lock, 6 rounds: master 61.7 GB/s, branch 59.4 GB/s (-3.7%).
+  CLI decode A/B Qwen2.5-1.5B: 30.06 vs 29.96 tok/s (noise).
+
 ### 2026-11-19 — Every CLI mode on a libxtc app with the engine (ROADMAP 2.8, wip/w1-cli)
 
 - `src/cli/cli_app.c` (new): the CLI's xtc_app on the main thread, with the supervised `engine`
