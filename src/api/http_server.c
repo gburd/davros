@@ -116,6 +116,7 @@
 #include "transformer/generate.h"
 #include "core/debug.h"
 #include "api/debug_endpoints.h"
+#include "api/embeddings.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -968,8 +969,9 @@ static int exclusive_abort(void *ud) {
 }
 
 static void run_exclusive(EngineJob *job, void *ud) {
-    ChatJob *cj = (ChatJob *)job;
     ApiContext *ctx = (ApiContext *)ud;
+    if (api_embeddings_is_job(job)) { api_embeddings_run(job, ctx); return; }
+    ChatJob *cj = (ChatJob *)job;
     ChatRequest *req = &cj->req;
     GenerationParams *gp = &job->gp;
 
@@ -1745,6 +1747,8 @@ static int dialect_stream_error(ChatOut *o, const char *why, const char *type, c
 }
 
 static void send_invalid(Conn *c, const char *param, const char *why, const char *extra_headers);
+static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
+                             const char *extra_headers);
 static void send_invalid_status(Conn *c, int status, const char *param, const char *why,
                                 const char *extra_headers);
 
@@ -2706,6 +2710,8 @@ static void handle_connection(Conn *c) {
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_RESPONSES);
     } else if (post && strcmp(req.path, "/v1/messages") == 0) {
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_MESSAGES);
+    } else if (post && strcmp(req.path, "/v1/embeddings") == 0) {
+        status = handle_embeddings(c, req.body, req.body_len, ctx, extra_headers);
     } else if (post && strcmp(req.path, "/tokenize") == 0) {
         status = handle_tokenize(c, req.body, req.body_len, ctx, extra_headers, 0);
     } else if (post && strcmp(req.path, "/detokenize") == 0) {
@@ -2729,6 +2735,73 @@ static void handle_connection(Conn *c) {
         send_error_ex(c, 404, "Not found", extra_headers);
     }
     metrics_record_request(&ctx->metrics, status);
+}
+
+/* POST /v1/embeddings (api/embeddings.h): parse and tokenize here, run
+ * every input as one exclusive engine job, answer from here. 2026-11-20. */
+static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
+                             const char *extra_headers) {
+    int status = 400;
+    const char *why = NULL, *param = NULL;
+    EmbedJob *ej = api_embeddings_parse(ctx, body, body_len, &status, &why, &param);
+    if (!ej) {
+        if (status == 400) send_invalid(c, param, why, extra_headers);
+        else send_error_ex(c, status, why, extra_headers);
+        return status;
+    }
+    EngineJob *job = api_embeddings_job(ej);
+    job->requester = xtc_self();
+    snprintf(job->public_id, sizeof(job->public_id), "embd-%llx", (unsigned long long)xtc_clock_mono());
+    gen_params_default(&job->gp);
+    xtc_pid_t eng = engine_pid(ctx);
+    uint64_t eref = 0;
+    if (xtc_pid_is_none(eng) && atomic_load(&ctx->running))
+        eng = engine_wait_restart(&ctx->engine, XTC_PID_NONE, ENGINE_RESTART_WAIT_NS);
+    else if (!xtc_pid_is_none(eng) && xtc_monitor(eng, &eref) != XTC_OK)
+        eng = XTC_PID_NONE;
+    if (!atomic_load(&ctx->running) || xtc_pid_is_none(eng) || engine_admit(&ctx->engine, job) != 0) {
+        if (eref) (void)xtc_demonitor(eref, XTC_DEMONITOR_FLUSH);
+        api_embeddings_free(ej);
+        send_error_ex(c, 503, "Server is shutting down", extra_headers);
+        return 503;
+    }
+    /* Wait for the job to come back (DONE or REJECTED); follow a restart.
+     * shortcut: a client that hangs up is not noticed until the job ends
+     * (embedding a batch takes milliseconds to seconds); poll the socket
+     * as the chat path does if long batches show up. */
+    int got = 0;
+    while (!got) {
+        void *m = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&m, &sz, -1) != XTC_OK) break;
+        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        uint8_t kind = sz ? ((uint8_t *)m)[0] : 0;
+        if (xtc_down_decode_ex(m, sz, &di) == XTC_OK) {
+            if (xtc_pid_eq(di.pid, eng)) {
+                eng = engine_wait_restart(&ctx->engine, eng, ENGINE_RESTART_WAIT_NS);
+                if (xtc_pid_is_none(eng)) got = -1;
+            }
+        } else if ((kind == ENGINE_DONE || kind == ENGINE_REJECTED) && sz >= sizeof(EngineJobMsg) &&
+                   ((EngineJobMsg *)m)->job == job) {
+            got = kind == ENGINE_DONE ? 1 : 2;
+        }
+        xtc_free(m);
+    }
+    if (eref) (void)xtc_demonitor(eref, XTC_DEMONITOR_FLUSH);
+    if (got <= 0) {   /* shortcut: no engine came back; its job is leaked, the process is stopping */
+        send_error_ex(c, 503, "Engine unavailable", extra_headers);
+        return 503;
+    }
+    if (got == 2) {
+        status = job->reject_status ? job->reject_status : 503;
+        send_error_ex(c, status, job->reject_why ? job->reject_why : "Rejected", extra_headers);
+        api_embeddings_free(ej);
+        return status;
+    }
+    char *json = api_embeddings_reply(ctx, ej, &status);
+    api_embeddings_free(ej);
+    send_json_heap(c, status, json, extra_headers);
+    return status;
 }
 
 static int match_handback(const void *data, size_t size, void *ud) {

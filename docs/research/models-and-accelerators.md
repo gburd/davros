@@ -133,6 +133,7 @@ was not run.
 | Mixtral (`llama` + experts) | fails: `missing tensor blk.0.ffn_gate.weight` (from code) | generic loader has no MoE |
 | Gemma 2/3 (`gemma2`, `gemma3`) | **verified** 2026-11-20, PPL +0.09 % (Gemma 2 2B Q8_0), +0.28 % (Gemma 3 1B Q8_0), ctx 1024 | embedding scale, GeGLU, post-norms, soft-caps, SWA layers and `rope.freq_base_swa` (wip/w1-models); CPU only |
 | Gemma 1 (`gemma`), Gemma 3n (`gemma3n`) | refused | not implemented |
+| Embedding encoders (`bert`, `nomic-bert`), decoder embedders (Qwen3-Embedding, `pooling_type`) | **verified** 2026-11-20: cosine ≥ 0.9996 against llama-embedding (bge-small F16, nomic-embed-text Q8_0, Qwen3-Embedding-0.6B Q8_0) | `transformer/encoder.c`, `embed.c`; `POST /v1/embeddings`, `--embed`; CPU |
 | GPT-OSS (`gpt-oss`) | runs 2026-11-20 (gpt-oss-20b MXFP4): greedy = llama.cpp on 2 of 4 prompts, the rest part at near-ties; PPL vs llama.cpp with F32 KV: +0.27 % (ctx 256), +0.63 % (512), −1.7 % (1024) | MXFP4 experts (`transformer/mxfp4_dot.c`), sinks, SWA 128, biases, clamped SwiGLU, NEOX; CPU only |
 | Phi-3/3.5/4-mini (`phi3`) | **verified** 2026-11-20, PPL −0.47 % (Phi-3.5-mini Q4_K_M), −0.15 % (Phi-4-mini Q4_K_M), ctx 1024 | fused `attn_qkv` / gate+up split at load, partial rotary, LongRoPE, `rope.scaling.attn_factor`, `gpt-4o` pre-tokenizer (wip/w1-models); CPU only; PhiMoE refused |
 | Qwen2 / 2.5 (`qwen2`) | **verified**, PPL −0.49 % (0.5B Q8_0) | biases loaded since 2026-10-19 |

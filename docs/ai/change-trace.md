@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-20 — Embeddings: encoders, pooling, /v1/embeddings, --embed (wip/w1-models)
+
+- `bert` / `nomic-bert` load into `TransformerWeights.enc` (`weights_from_gguf_encoder`),
+  run by `transformer/encoder.c` (one batch per sequence, full attention, LayerNorm, GELU or
+  SwiGLU, mean/CLS/last pooling). `transformer/embed.c`: tokenize with [CLS]/[SEP] or EOS
+  (`Config.sep_token_id`, `add_eos_token`), encoder or decoder (`Config.pooling`, batched
+  causal pass with head 0, final norm), L2 norm.
+- `POST /v1/embeddings` (`api/embeddings.c`): parsed and tokenized on the request proc, all
+  inputs one exclusive engine job (run_exclusive dispatches on `job->request`), reply
+  built on the request proc; base64, dimensions (renormalized). `--embed` in cli/main.c
+  through `cli_job_run`. `tests/e2e_embeddings.sh` (needs `DAVROS_EMBED_MODEL` for more
+  than the 501 check).
+
 ### 2026-11-20 — GPT-OSS (wip/w1-models)
 
 - `gpt-oss` on the generic loader + wide-head attention: Q/K/V and output biases, attention

@@ -1,5 +1,6 @@
 #include "api/config_endpoint.h"
 #include "api/api_info.h"
+#include "transformer/embed.h"
 #include <string.h>
 #include "api/json_write.h"
 #include "api/chat_compile.h"
@@ -234,6 +235,9 @@ char *api_config_json(const ApiContext *ctx) {
     jb_bool(&jb, ctx && ctx->tok && tool_template_reads_tools(ctx->tok->chat_template));
     jb_raw(&jb, ","); jb_key(&jb, "watermark"); jb_bool(&jb, 1);
     jb_raw(&jb, ","); jb_key(&jb, "vision"); jb_bool(&jb, vision_enabled(ctx));
+    /* POST /v1/embeddings answers (an encoder, or a GGUF with a pooling type). */
+    jb_raw(&jb, ","); jb_key(&jb, "embeddings");
+    jb_bool(&jb, ctx && embed_supported(ctx->cfg, ctx->weights));
     jb_raw(&jb, ","); jb_key(&jb, "cancel"); jb_bool(&jb, 1);
     jb_raw(&jb, ","); jb_key(&jb, "best_of"); jb_bool(&jb, ctx && ctx->server_config.best_of_max > 1);
     jb_raw(&jb, ","); jb_key(&jb, "mcts"); jb_bool(&jb, ctx && ctx->server_config.mcts_max > 0);

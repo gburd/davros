@@ -1,0 +1,215 @@
+/*
+ * api/embeddings.c — POST /v1/embeddings. See api/embeddings.h.
+ */
+#include "api/embeddings.h"
+#include "api/json_value.h"
+#include "api/json_write.h"
+#include "transformer/embed.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* job.request of an embeddings job points here (run_exclusive tells the
+ * kinds of exclusive jobs apart by it). */
+static const char k_embed_tag = 'E';
+
+struct EmbedJob {
+    EngineJob    job;        /* first: the engine hands back &job */
+    int          n;          /* inputs */
+    int        **ids;        /* [n] token ids of each input */
+    int         *lens;       /* [n] */
+    float       *vecs;       /* [n][dim], filled on the device thread */
+    int          dim, out_dim, base64, total_tokens;
+    TernaryError err;
+};
+
+EngineJob *api_embeddings_job(EmbedJob *ej) { return &ej->job; }
+
+int api_embeddings_is_job(const EngineJob *job) { return job && job->request == &k_embed_tag; }
+
+void api_embeddings_free(EmbedJob *ej) {
+    if (!ej) return;
+    for (int i = 0; ej->ids && i < ej->n; i++) free(ej->ids[i]);
+    free(ej->ids);
+    free(ej->lens);
+    free(ej->vecs);
+    free(ej);
+}
+
+static void embed_free_fn(EngineJob *job) { api_embeddings_free((EmbedJob *)job); }
+
+/* One input (a string or an array of ids) into ej->ids[i]. Returns NULL or why. */
+static const char *take_input(const ApiContext *ctx, EmbedJob *ej, int i, const JsonValue *v) {
+    const int max = ctx->cfg->seq_len;
+    if (v->type == JV_STR) {
+        const int cap = (int)v->len + 4;
+        ej->ids[i] = (int *)malloc((size_t)cap * sizeof(int));
+        if (!ej->ids[i]) return "out of memory";
+        ej->lens[i] = embed_tokenize(ctx->cfg, ctx->tok, v->s, v->len, ej->ids[i], cap);
+        if (ej->lens[i] <= 0) return "an input could not be tokenized (empty string?)";
+    } else if (v->type == JV_ARR && v->n > 0) {
+        ej->ids[i] = (int *)malloc((size_t)v->n * sizeof(int));
+        if (!ej->ids[i]) return "out of memory";
+        for (int k = 0; k < v->n; k++) {
+            char *end = NULL;
+            long t = v->v[k].type == JV_NUM ? strtol(v->v[k].s, &end, 10) : -1;
+            if (v->v[k].type != JV_NUM || (end && *end) || t < 0 || t >= ctx->cfg->vocab_size)
+                return "token ids must be integers inside the vocabulary";
+            ej->ids[i][k] = (int)t;
+        }
+        ej->lens[i] = v->n;
+    } else {
+        return "'input' must be a string, an array of strings, or token ids";
+    }
+    if (ej->lens[i] > max) return "an input is longer than the model's context";
+    ej->total_tokens += ej->lens[i];
+    return NULL;
+}
+
+/* The fields other than input: encoding_format and dimensions. */
+static const char *take_options(const JsonValue *root, EmbedJob *ej, const char **param) {
+    const JsonValue *fmt = json_value_get(root, "encoding_format");
+    if (fmt && !json_value_is_str(fmt, "float") && !json_value_is_str(fmt, "base64")) {
+        *param = "encoding_format";
+        return "encoding_format must be \"float\" or \"base64\"";
+    }
+    ej->base64 = fmt && json_value_is_str(fmt, "base64");
+    const JsonValue *dm = json_value_get(root, "dimensions");
+    ej->out_dim = ej->dim;
+    if (dm && dm->type != JV_NULL) {
+        char *end = NULL;
+        long d = dm->type == JV_NUM ? strtol(dm->s, &end, 10) : 0;
+        if (dm->type != JV_NUM || (end && *end) || d < 1 || d > ej->dim) {
+            *param = "dimensions";
+            return "dimensions must be an integer from 1 to the model's embedding width";
+        }
+        ej->out_dim = (int)d;
+    }
+    return NULL;
+}
+
+EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t len,
+                               int *status, const char **why, const char **param) {
+    *status = 400;
+    *param = "input";
+    if (!embed_supported(ctx->cfg, ctx->weights)) {
+        *status = 501;
+        *why = "This model has no embedding output (it is neither an encoder nor has a pooling_type)";
+        return NULL;
+    }
+    char err[96];
+    JsonValue *root = json_value_parse(body, len, NULL, err, sizeof(err));
+    if (!root || root->type != JV_OBJ) { json_value_free(root); *why = "body must be a JSON object"; return NULL; }
+    const JsonValue *in = json_value_get(root, "input");
+    /* One input: a string, or one array of ids. Several: an array of those. */
+    int single = in && (in->type == JV_STR || (in->type == JV_ARR && in->n > 0 && in->v[0].type == JV_NUM));
+    int n = !in ? 0 : single ? 1 : in->type == JV_ARR ? in->n : 0;
+    if (n <= 0 || n > EMBED_MAX_INPUTS) {
+        json_value_free(root);
+        *why = n > EMBED_MAX_INPUTS ? "too many inputs" : "'input' must be a non-empty string or array";
+        return NULL;
+    }
+    EmbedJob *ej = (EmbedJob *)calloc(1, sizeof(*ej));
+    if (ej) {
+        ej->n = n;
+        ej->dim = ctx->cfg->dim;
+        ej->ids = (int **)calloc((size_t)n, sizeof(int *));
+        ej->lens = (int *)calloc((size_t)n, sizeof(int));
+        ej->vecs = (float *)malloc((size_t)n * (size_t)ej->dim * sizeof(float));
+    }
+    const char *bad = !ej || !ej->ids || !ej->lens || !ej->vecs ? "out of memory" : NULL;
+    for (int i = 0; !bad && i < n; i++) bad = take_input(ctx, ej, i, single ? in : &in->v[i]);
+    if (!bad) bad = take_options(root, ej, param);
+    json_value_free(root);
+    if (bad) {
+        *status = strcmp(bad, "out of memory") == 0 ? 500 : 400;
+        *why = bad;
+        api_embeddings_free(ej);
+        return NULL;
+    }
+    ej->job.kind = ENGINE_JOB_EXCLUSIVE;
+    ej->job.request = (void *)&k_embed_tag;
+    ej->job.free_fn = embed_free_fn;
+    ej->err = TN_ERR_UNSUPPORTED;
+    *status = 200;
+    return ej;
+}
+
+void api_embeddings_run(EngineJob *job, ApiContext *ctx) {
+    EmbedJob *ej = (EmbedJob *)job;
+    ej->err = TN_OK;
+    for (int i = 0; i < ej->n && ej->err == TN_OK; i++) {
+        if (engine_job_cancelled(job)) { ej->err = TN_ERR_INVALID_ARGS; break; }
+        ej->err = embed_ids(ctx->cfg, ctx->weights, ctx->moe_cfg, ctx->run_state, ej->ids[i],
+                            ej->lens[i], ej->vecs + (size_t)i * ej->dim, ctx->tp);
+    }
+    /* The decoder path overwrote the KV the prefix cache describes. */
+    prefix_cache_reset(&ctx->prefix_cache);
+    job->stats.finish_reason = ej->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+}
+
+static void b64(JsonBuf *jb, const unsigned char *p, size_t n) {
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char q[5] = { 0 };
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        q[0] = T[v >> 18 & 63]; q[1] = T[v >> 12 & 63];
+        q[2] = i + 1 < n ? T[v >> 6 & 63] : '=';
+        q[3] = i + 2 < n ? T[v & 63] : '=';
+        jb_raw(jb, q);
+    }
+}
+
+char *api_embeddings_reply(const ApiContext *ctx, EmbedJob *ej, int *status) {
+    if (ej->err != TN_OK) {
+        *status = 500;
+        JsonBuf eb;
+        jb_init(&eb);
+        jb_raw(&eb, "{\"error\":{\"message\":\"embedding failed\",\"type\":\"server_error\"}}");
+        return jb_finish(&eb);
+    }
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"object\":\"list\",\"data\":[");
+    float *v = (float *)malloc((size_t)ej->out_dim * sizeof(float));
+    for (int i = 0; v && i < ej->n; i++) {
+        /* A shortened vector is renormalized (OpenAI's dimensions). */
+        memcpy(v, ej->vecs + (size_t)i * ej->dim, (size_t)ej->out_dim * sizeof(float));
+        if (ej->out_dim < ej->dim) {
+            double ss = 0.0;
+            for (int k = 0; k < ej->out_dim; k++) ss += (double)v[k] * v[k];
+            const float inv = ss > 0.0 ? (float)(1.0 / sqrt(ss)) : 0.0f;
+            for (int k = 0; k < ej->out_dim; k++) v[k] *= inv;
+        }
+        jb_raw(&jb, i ? ",{\"object\":\"embedding\",\"index\":" : "{\"object\":\"embedding\",\"index\":");
+        jb_int(&jb, i);
+        jb_raw(&jb, ",\"embedding\":");
+        if (ej->base64) {
+            jb_raw(&jb, "\"");
+            b64(&jb, (const unsigned char *)v, (size_t)ej->out_dim * sizeof(float));   /* little-endian hosts */
+            jb_raw(&jb, "\"");
+        } else {
+            jb_raw(&jb, "[");
+            char num[24];
+            for (int k = 0; k < ej->out_dim; k++) {
+                snprintf(num, sizeof(num), "%s%.8g", k ? "," : "", (double)v[k]);
+                jb_raw(&jb, num);
+            }
+            jb_raw(&jb, "]");
+        }
+        jb_raw(&jb, "}");
+    }
+    free(v);
+    jb_raw(&jb, "],\"model\":");
+    jb_str(&jb, ctx->server_config.model_id ? ctx->server_config.model_id : "local");
+    jb_raw(&jb, ",\"usage\":{\"prompt_tokens\":");
+    jb_int(&jb, ej->total_tokens);
+    jb_raw(&jb, ",\"total_tokens\":");
+    jb_int(&jb, ej->total_tokens);
+    jb_raw(&jb, "}}");
+    char *out = jb_finish(&jb);
+    *status = out ? 200 : 500;
+    return out;
+}

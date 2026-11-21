@@ -100,6 +100,8 @@ static const char OPENAPI_DOCS_HTML[] =
 
 /* More paths, between parts 1 and 2 (each part stays under C99's limit). */
 static const char OPENAPI_JSON_3[] =
+    "\"/v1/embeddings\":{\"post\":{\"summary\":\"Embeddings (OpenAI shape): {input: string, strings or token ids, encoding_format float|base64, dimensions} -> {object list, data [{index, embedding}], usage}\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Bad input, encoding_format or dimensions\"},\"501\":{\"description\":\"The model has no embedding output\"}}}},"
     "\"/v1/responses\":{\"post\":{\"summary\":\"OpenAI Responses: input (string or items), instructions, tools, tool_choice, "
       "max_output_tokens, text.format, previous_response_id (the last 256 stored responses), stream (response.* events)\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request (error.param)\"}}}},"

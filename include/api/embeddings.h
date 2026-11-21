@@ -1,0 +1,47 @@
+#ifndef DAVROS_API_EMBEDDINGS_H
+#define DAVROS_API_EMBEDDINGS_H
+
+/*
+ * embeddings — POST /v1/embeddings (2026-11-20), OpenAI's shape:
+ *
+ *   {"input": "text" | ["text", ...] | [id, ...] | [[id, ...], ...],
+ *    "model": ignored, "encoding_format": "float" (default) | "base64",
+ *    "dimensions": N (keep the first N, renormalized; Matryoshka models)}
+ *   -> {"object": "list", "data": [{"object": "embedding", "index": i,
+ *       "embedding": [...] | "<base64 of little-endian float32>"}],
+ *       "model": "...", "usage": {"prompt_tokens": n, "total_tokens": n}}
+ *
+ * The request is parsed and tokenized on the request proc; all inputs then
+ * run as one exclusive engine job on the device thread (the model's
+ * RunState and thread pool are the job's), and the reply is built back on
+ * the request proc.
+ */
+
+#include "api/api_server.h"
+#include "engine/engine.h"
+
+/* Inputs of one request, at most. */
+#define EMBED_MAX_INPUTS 2048
+
+typedef struct EmbedJob EmbedJob;
+
+/* Parses body into a job for the engine. NULL with *status / *why / *param
+ * set (400 for a bad request, 501 when the model has no embedding output, 500). */
+EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t len,
+                               int *status, const char **why, const char **param);
+
+EngineJob *api_embeddings_job(EmbedJob *ej);
+
+/* 1 when job is an embeddings job (run_exclusive dispatches on it). */
+int api_embeddings_is_job(const EngineJob *job);
+
+/* Device thread: computes every input's vector. */
+void api_embeddings_run(EngineJob *job, ApiContext *ctx);
+
+/* The reply body once the job is DONE (heap), *status 200, or an error
+ * body with *status 400/500. */
+char *api_embeddings_reply(const ApiContext *ctx, EmbedJob *ej, int *status);
+
+void api_embeddings_free(EmbedJob *ej);
+
+#endif /* DAVROS_API_EMBEDDINGS_H */

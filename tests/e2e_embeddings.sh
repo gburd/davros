@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2015  # pass and fail always succeed: A && pass || fail is if-then-else
+# tests/e2e_embeddings.sh — POST /v1/embeddings (2026-11-20).
+#   - with a chat model (the argument): 501, since it has no pooling type;
+#   - with an embedding model (DAVROS_EMBED_MODEL, a bert / nomic-bert /
+#     pooling GGUF; skipped when unset): a batch of three inputs comes back
+#     in order, each vector L2-normalized and equal to that input's
+#     `davros --embed` vector; base64 decodes to the same floats;
+#     dimensions 64 keeps the first 64 renormalized; bad fields get 400
+#     naming the field.
+# Usage: tests/e2e_embeddings.sh <chat-model.gguf>
+set -u
+MODEL="${1:?usage: e2e_embeddings.sh <model.gguf>}"
+BIN="./davros"
+PY="${PYTHON:-python3}"
+TMP=$(mktemp -d)
+n_pass=0; n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+SERVER_PID=
+cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; find "$TMP" -mindepth 0 -delete 2>/dev/null; }
+trap cleanup EXIT
+
+start() {
+    PORT=$((24000 + RANDOM % 10000))
+    $BIN --model "$1" --port "$PORT" --server --web-ui off --no-update-check > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 240); do
+        curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
+        sleep 0.5
+    done
+    return 1
+}
+stop() { kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=; }
+post() { curl -s -o "$TMP/$1.out" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/embeddings" \
+              -H "Content-Type: application/json" -d "$2"; }
+
+start "$MODEL" || fail "chat model server starts"
+[ "$(post chat '{"input":"hi"}')" = 501 ] && pass "chat model: 501" || fail "chat model: 501"
+stop
+
+if [ -z "${DAVROS_EMBED_MODEL:-}" ] || [ ! -f "$DAVROS_EMBED_MODEL" ]; then
+    echo "  (DAVROS_EMBED_MODEL not set: embedding checks skipped)"
+else
+    start "$DAVROS_EMBED_MODEL" || fail "embedding server starts"
+    T1='Hello world'; T2='The capital of France is Paris.'; T3='quantum chromodynamics'
+    [ "$(post batch "{\"input\":[\"$T1\",\"$T2\",\"$T3\"]}")" = 200 ] && pass "batch: 200" || fail "batch: 200"
+    $BIN --model "$DAVROS_EMBED_MODEL" --embed "$T1"$'\n'"$T2"$'\n'"$T3" --no-update-check 2>/dev/null \
+        | grep -E '^-?[0-9]' > "$TMP/cli.txt"
+    [ "$(post b64 "{\"input\":\"$T1\",\"encoding_format\":\"base64\"}")" = 200 ] && pass "base64: 200" || fail "base64: 200"
+    [ "$(post dim "{\"input\":\"$T1\",\"dimensions\":64}")" = 200 ] && pass "dimensions: 200" || fail "dimensions: 200"
+    r=$("$PY" - "$TMP" <<'PY'
+import base64, json, math, struct, sys
+d = sys.argv[1]
+a = json.load(open(d + '/batch.out'))
+ref = [[float(x) for x in l.split()] for l in open(d + '/cli.txt')]
+cos = lambda u, v: sum(x * y for x, y in zip(u, v)) / math.sqrt(sum(x * x for x in u) * sum(y * y for y in v))
+ok = a['object'] == 'list' and [e['index'] for e in a['data']] == [0, 1, 2] and a['usage']['prompt_tokens'] > 0
+ok = ok and len(ref) == 3 and all(cos(e['embedding'], r) > 0.99999 for e, r in zip(a['data'], ref))
+ok = ok and all(abs(sum(x * x for x in e['embedding']) - 1) < 1e-4 for e in a['data'])
+raw = base64.b64decode(json.load(open(d + '/b64.out'))['data'][0]['embedding'])
+v = struct.unpack('<%df' % (len(raw) // 4), raw)
+ok = ok and len(v) == len(ref[0]) and cos(v, ref[0]) > 0.99999
+e = json.load(open(d + '/dim.out'))['data'][0]['embedding']
+ok = ok and len(e) == 64 and abs(sum(x * x for x in e) - 1) < 1e-4 and cos(e, ref[0][:64]) > 0.99999
+print('ok' if ok else 'bad')
+PY
+)
+    [ "$r" = ok ] && pass "vectors: order, norm, equal to --embed, base64, dimensions" || fail "vectors ($r)"
+    for spec in 'input:{"input":[]}' 'dimensions:{"input":"x","dimensions":0}' \
+                'encoding_format:{"input":"x","encoding_format":"hex"}' 'input:{"input":[1000000000]}'; do
+        field=${spec%%:*}; body=${spec#*:}
+        code=$(post bad "$body")
+        grep -q "\"param\":\"$field\"" "$TMP/bad.out" && [ "$code" = 400 ] \
+            && pass "400 names $field: $body" || fail "400 names $field: $body ($code $(cat "$TMP/bad.out"))"
+    done
+    stop
+fi
+echo "=== $n_pass passed, $n_fail failed ==="
+[ "$n_fail" -eq 0 ]
