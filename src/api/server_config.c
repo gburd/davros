@@ -60,6 +60,8 @@ void server_config_free(ServerConfig *sc) {
     sc->tls_cert = NULL;
     free(sc->tls_key);
     sc->tls_key = NULL;
+    free(sc->lora_dir);
+    sc->lora_dir = NULL;
     free(sc->vision_path);
     sc->vision_path = NULL;
     free(sc->proj_path);

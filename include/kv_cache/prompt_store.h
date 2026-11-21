@@ -36,6 +36,7 @@ typedef struct {
     size_t   bytes;
     unsigned long long last_used;
     unsigned long long salt;   /* the live record's cache_salt when it was saved */
+    unsigned long long lora_id;   /* RunState.active_lora's id when saved (0: none) */
 } PromptStoreEntry;
 
 typedef struct {
@@ -60,6 +61,8 @@ int prompt_store_supported(const MoEConfig *mc);
 /* Bytes one cached token costs (K+V, all layers). */
 size_t prompt_store_bytes_per_token(const Config *cfg);
 
+/* Entries match only a RunState running the adapter they were saved with
+ * (s->active_lora). */
 /* If an entry saved under live->salt shares a longer prefix with
  * tokens[0..n) than `live_match` (the live PrefixCache's match), copy its first `lcp` positions into the
  * RunState, rewrite `live` to those tokens and return lcp; else return

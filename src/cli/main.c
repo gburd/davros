@@ -219,6 +219,52 @@ typedef struct {
 
 static int job_aborted(void *job) { return engine_job_cancelled((EngineJob *)job); }
 
+/* The base model's LoRA shape: Qwen3 (QK-norm path) has head_dim from GGUF
+ * key_length, so its Q is n_heads*head_dim wide, not dim (Phase 19-B,
+ * 2026-10-19). */
+static void lora_shape(const Config *p, const MoEConfig *mc, int *q_dim, int *kv_dim) {
+    int lhd = (mc->has_qk_norm && mc->attn_head_dim > 0) ? mc->attn_head_dim : 0;
+    *q_dim = lhd ? p->n_heads * lhd : p->dim;
+    *kv_dim = lhd ? p->n_kv_heads * lhd : config_kv_dim(p);
+}
+
+/* --server: the adapters requests pick from (multi-LoRA, ROADMAP 3.8). A
+ * bare --lora path is the default adapter, named after its file; each
+ * --lora name=path is loaded under its name. Returns 0, or -1 (said why). */
+static int server_loras(ApiContext *ctx, const CliArgs *a, const Config *p, const MoEConfig *mc) {
+    int q_dim, kv_dim;
+    lora_shape(p, mc, &q_dim, &kv_dim);
+    if (lora_registry_init(&ctx->loras, p->dim, q_dim, kv_dim, p->hidden_dim, p->n_layers) != 0) {
+        fprintf(stderr, "Error: could not set up the LoRA adapters\n");
+        return -1;
+    }
+    char why[160];
+    if (a->lora_path) {
+        const char *base = strrchr(a->lora_path, '/');
+        char name[LORA_NAME_MAX];
+        snprintf(name, sizeof(name), "%s", base ? base + 1 : a->lora_path);
+        char *dot = strstr(name, ".lora.bin");
+        if (dot) *dot = '\0';
+        if (lora_registry_load(&ctx->loras, name, a->lora_path, 1, why, sizeof(why)) != 0) {
+            fprintf(stderr, "Error: --lora %s: %s\n", a->lora_path, why);
+            return -1;
+        }
+        printf("[lora] %s: default adapter (%s)\n", name, a->lora_path);
+    }
+    for (int i = 0; i < a->num_loras; i++) {
+        char name[LORA_NAME_MAX];
+        const char *eq = strchr(a->lora_spec[i], '=');
+        size_t n = (size_t)(eq - a->lora_spec[i]);
+        snprintf(name, sizeof(name), "%.*s", (int)(n < sizeof(name) ? n : sizeof(name) - 1), a->lora_spec[i]);
+        if (n >= sizeof(name) || lora_registry_load(&ctx->loras, name, eq + 1, 0, why, sizeof(why)) != 0) {
+            fprintf(stderr, "Error: --lora %s: %s\n", a->lora_spec[i], n >= sizeof(name) ? "name too long" : why);
+            return -1;
+        }
+        printf("[lora] %s: %s\n", name, eq + 1);
+    }
+    return 0;
+}
+
 static void embed_job(EngineJob *job, void *arg) {
     EmbedRun *er = (EmbedRun *)arg;
     const char *text = er->args->embed_text;
@@ -662,7 +708,7 @@ int main(int argc, char **argv) {
                             : args.remote_layers ? "--remote-layers"
                             : args.rpc_worker_port > 0 ? "--rpc-worker"
                             : args.draft_model_path ? "--draft-model"
-                            : args.lora_path ? "--lora"
+                            : args.lora_path || args.num_loras ? "--lora"
                             : (args.device && strcmp(args.device, "cpu") != 0) ? "--device" : NULL;
         if (nemo_no) {
             fprintf(stderr, "Error: %s is not supported for nemotron_h_moe models yet; they run "
@@ -1000,12 +1046,15 @@ int main(int argc, char **argv) {
      * architectures. */
     LoRAWeights lora;
     bool lora_active = false;
-    if (args.lora_path) {
-        /* Qwen3 (QK-norm path) has head_dim from GGUF key_length, so its Q
-         * is n_heads*head_dim wide, not dim (Phase 19-B, 2026-10-19). */
-        int lhd = (mc.has_qk_norm && mc.attn_head_dim > 0) ? mc.attn_head_dim : 0;
-        int l_q_dim = lhd ? p.n_heads * lhd : p.dim;
-        int l_kv_dim = lhd ? p.n_kv_heads * lhd : config_kv_dim(&p);
+    if (args.num_loras && !args.server_mode) {
+        fprintf(stderr, "Error: --lora name=path serves named adapters with --server; "
+                        "without it give one --lora <path>\n");
+        return 1;
+    }
+    /* --server loads its adapters into the API's registry (server_loras). */
+    if (args.lora_path && !args.server_mode) {
+        int l_q_dim, l_kv_dim;
+        lora_shape(&p, &mc, &l_q_dim, &l_kv_dim);
         if (lora_load_ex(&lora, args.lora_path, p.dim, l_q_dim, l_kv_dim, p.hidden_dim, p.n_layers) != TN_OK) {
             fprintf(stderr, "Error: failed to load --lora '%s'.\n", args.lora_path);
             if (draft_active) draft_model_free(&draft_model);
@@ -1234,6 +1283,8 @@ int main(int argc, char **argv) {
         /* Phase 21: Start OpenAI-compatible API server */
         ApiContext api_ctx;
         api_context_init(&api_ctx, &p, &w, s, &mc, &t, tp);
+        if (server_loras(&api_ctx, &args, &p, &mc) != 0) return 1;
+        if (args.lora_dir) api_ctx.server_config.lora_dir = strdup(args.lora_dir);
         {
             UpdateOptions uo;   /* the "update" xtc_svr's settings; it reads the cache file now */
             args_fill_update_options(&args, &uo);

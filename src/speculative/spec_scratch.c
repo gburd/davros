@@ -1,6 +1,7 @@
 #include "speculative/spec_scratch.h"
 #include "core/platform.h"
 #include "memory/aligned_alloc.h"
+#include <stdlib.h>
 #include <string.h>
 
 TernaryError spec_batch_scratch_alloc(SpecBatchScratch *sb, const Config *cfg, int n_tokens) {
@@ -23,8 +24,9 @@ TernaryError spec_batch_scratch_alloc(SpecBatchScratch *sb, const Config *cfg, i
     sb->hb     = (float *)tn_aligned_calloc(hidden_count, sizeof(float), TN_SIMD_ALIGN);
     sb->hb2    = (float *)tn_aligned_calloc(hidden_count, sizeof(float), TN_SIMD_ALIGN);
     sb->q      = (float *)tn_aligned_calloc(dim_count, sizeof(float), TN_SIMD_ALIGN);
+    sb->row_lora = (const struct LoRAWeights **)calloc(nt, sizeof(*sb->row_lora));
 
-    if (!sb->x || !sb->xb || !sb->xb2 || !sb->hb || !sb->hb2 || !sb->q) {
+    if (!sb->x || !sb->xb || !sb->xb2 || !sb->hb || !sb->hb2 || !sb->q || !sb->row_lora) {
         spec_batch_scratch_free(sb);
         return TN_ERR_OOM;
     }
@@ -39,5 +41,6 @@ void spec_batch_scratch_free(SpecBatchScratch *sb) {
     tn_aligned_free(sb->hb);
     tn_aligned_free(sb->hb2);
     tn_aligned_free(sb->q);
+    free(sb->row_lora);
     memset(sb, 0, sizeof(*sb));
 }

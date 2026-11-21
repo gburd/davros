@@ -276,6 +276,63 @@ static void test_dense_batch_matches_sequential_with_lora(void) {
     free_dense_ternary_model(&w);
 }
 
+/* Multi-LoRA (ROADMAP 3.8, 2026-11-21): one multi-sequence step whose rows
+ * run two different adapters and the base model gives each row the logits
+ * its sequence gets alone with its own adapter. */
+static LoRAWeights test_lora(const Config *cfg, unsigned seed) {
+    int kv_dim = config_kv_dim(cfg);
+    LoRAWeights l;
+    memset(&l, 0, sizeof(l));
+    l.n_layers = cfg->n_layers; l.rank = 2; l.alpha = 4.0f; l.id = seed;
+    l.dim = cfg->dim; l.hidden_dim = cfg->hidden_dim;
+    l.q = lora_modules(cfg->n_layers, cfg->dim, cfg->dim, 2, seed + 1);
+    l.v = lora_modules(cfg->n_layers, cfg->dim, kv_dim, 2, seed + 3);
+    l.down = lora_modules(cfg->n_layers, cfg->hidden_dim, cfg->dim, 2, seed + 7);
+    return l;
+}
+
+static void test_lora_free(LoRAWeights *l, int n_layers) {
+    lora_modules_free(l->q, n_layers); lora_modules_free(l->v, n_layers);
+    lora_modules_free(l->down, n_layers);
+}
+
+static void test_forward_multi_mixed_lora(void) {
+    tn_simd_init();
+    Config cfg;
+    TransformerWeights w;
+    build_dense_ternary_model(&cfg, &w);
+    LoRAWeights la = test_lora(&cfg, 10), lb = test_lora(&cfg, 40);
+    const LoRAWeights *row_l[4] = { &la, NULL, &lb, &la };
+    int tokens[4] = {5, 6, 2, 7}, pos[4] = {0, 0, 0, 0};
+    RunState ref[4], mul[4];
+    float want[4][D_VOCAB], base[D_VOCAB];
+    for (int i = 0; i < 4; i++) {
+        run_state_alloc(&ref[i], &cfg, cfg.seq_len); sw_init(&ref[i].sw, cfg.seq_len, 0);
+        run_state_alloc(&mul[i], &cfg, cfg.seq_len); sw_init(&mul[i].sw, cfg.seq_len, 0);
+        ref[i].active_lora = mul[i].active_lora = row_l[i];
+        memcpy(want[i], transformer_forward(tokens[i], 0, &cfg, &w, &ref[i], NULL, NULL), sizeof(want[i]));
+    }
+    ref[3].active_lora = &lb;   /* the same token under the other adapter differs */
+    memcpy(base, transformer_forward(tokens[3], 0, &cfg, &w, &ref[3], NULL, NULL), sizeof(base));
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, 4) == TN_OK, "scratch for 4 rows");
+    RunState *st[4] = {&mul[0], &mul[1], &mul[2], &mul[3]};
+    float got[4][D_VOCAB];
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, st, 4, &cfg, &w, &sb, NULL, NULL,
+                                          (float *)got) == TN_OK, "mixed-adapter step");
+    int ok = 1, differs = 0;
+    for (int k = 0; k < 4; k++)
+        for (int i = 0; i < D_VOCAB; i++)
+            if (fabsf(want[k][i] - got[k][i]) > TOL) ok = 0;
+    for (int i = 0; i < D_VOCAB; i++) if (fabsf(base[i] - want[3][i]) > 1e-4f) differs = 1;
+    TEST_ASSERT(differs, "two adapters give different logits for one token");
+    TEST_ASSERT(ok, "each row gets its own adapter's logits in a mixed step");
+    spec_batch_scratch_free(&sb);
+    for (int i = 0; i < 4; i++) { run_state_free(&ref[i]); run_state_free(&mul[i]); }
+    test_lora_free(&la, cfg.n_layers); test_lora_free(&lb, cfg.n_layers);
+    free_dense_ternary_model(&w);
+}
+
 /* Phase 23 (2026-10-19): one multi-sequence step == per-sequence sequential
  * forwards. Sequences A and B continue their own histories with one decode
  * row each while C prefills two tokens in the same step (rows sharing a state). */
@@ -962,6 +1019,7 @@ int main(void) {
     RUN_TEST(test_dense_batch_matches_sequential);
     RUN_TEST(test_dense_batch_matches_sequential_with_lora);
     RUN_TEST(test_forward_multi_matches_sequential);
+    RUN_TEST(test_forward_multi_mixed_lora);
     RUN_TEST(test_paged_matches_contiguous);
     RUN_TEST(test_paged_matches_contiguous_i8);
     RUN_TEST(test_mla_batch_matches_sequential);

@@ -353,6 +353,12 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
                 ? pstore : NULL;
     int start_step = 0;
     g->cache_eligible = g->pcache && g->pos_offset == 0 && !moe_is_recurrent(mc);
+    /* KV recorded under another adapter (or the base model) is not ours. */
+    const unsigned long long lid = s->active_lora ? s->active_lora->id : 0;
+    if (g->pcache && g->pcache->lora_id != lid) {
+        prefix_cache_reset(g->pcache);
+        g->pcache->lora_id = lid;
+    }
     if (g->pcache) {
         if (g->pcache->salt != g->gp->cache_salt) {   /* another tenant's KV: share nothing */
             prefix_cache_reset(g->pcache);

@@ -184,9 +184,9 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
         tn_dense_matmul_dispatch_batch(sb->hb2, sb->xb, w->w3[layer], w->w3_type[layer],
                                         dim, hidden_dim, n_tokens, tp);
     }
-    if (s->active_lora) {      /* Phase 19: gate/up deltas, as the single-token path */
-        lora_apply_batch(sb->hb,  sb->xb, lora_mod(s->active_lora->gate, layer), dim, hidden_dim, n_tokens, tp);
-        lora_apply_batch(sb->hb2, sb->xb, lora_mod(s->active_lora->up,   layer), dim, hidden_dim, n_tokens, tp);
+    if (sb->any_lora) {      /* Phase 19: gate/up deltas, as the single-token path */
+        lora_apply_rows(sb->hb,  sb->xb, sb->row_lora, LORA_TARGET_GATE, layer, dim, hidden_dim, n_tokens, tp);
+        lora_apply_rows(sb->hb2, sb->xb, sb->row_lora, LORA_TARGET_UP,   layer, dim, hidden_dim, n_tokens, tp);
     }
 
     /* Activation + SwiGLU gate: purely elementwise, so one call spanning
@@ -209,8 +209,8 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
         tn_dense_matmul_dispatch_batch(sb->xb, sb->hb, w->w2[layer], w->w2_type[layer],
                                         hidden_dim, dim, n_tokens, tp);
     }
-    if (s->active_lora)
-        lora_apply_batch(sb->xb, sb->hb, lora_mod(s->active_lora->down, layer), hidden_dim, dim, n_tokens, tp);
+    if (sb->any_lora)
+        lora_apply_rows(sb->xb, sb->hb, sb->row_lora, LORA_TARGET_DOWN, layer, hidden_dim, dim, n_tokens, tp);
     for (int k = 0; w->rms_post_ffn_weight && w->rms_post_ffn_weight[layer] && k < n_tokens; k++)
         tn_rmsnorm(sb->xb + (size_t)k * dim, sb->xb + (size_t)k * dim, w->rms_post_ffn_weight[layer],
                    dim, cfg->rms_norm_eps);

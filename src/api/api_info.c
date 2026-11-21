@@ -78,7 +78,18 @@ char *api_models_json(const ApiContext *ctx) {
     jb_init(&jb);
     jb_raw(&jb, "{\"object\":\"list\",\"data\":[{");
     model_meta(&jb, ctx);
-    jb_raw(&jb, "}]}");
+    jb_raw(&jb, "}");
+    /* Each LoRA adapter is a model a request may name (vLLM's listing). */
+    LoraRegistry *lr = ctx ? (LoraRegistry *)&ctx->loras : NULL;
+    char name[LORA_NAME_MAX];
+    for (int i = 0; lr && lora_registry_name(lr, i, name, sizeof(name), NULL) == 0; i++) {
+        jb_raw(&jb, ",{"); jb_key(&jb, "id"); jb_str(&jb, name);
+        jb_raw(&jb, ","); jb_key(&jb, "object"); jb_str(&jb, "model");
+        jb_raw(&jb, ","); jb_key(&jb, "owned_by"); jb_str(&jb, "davros");
+        jb_raw(&jb, ","); jb_key(&jb, "parent"); jb_str(&jb, model_id(ctx));
+        jb_raw(&jb, "}");
+    }
+    jb_raw(&jb, "]}");
     return jb_finish(&jb);
 }
 
@@ -266,6 +277,10 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, "]");
     jb_raw(&jb, ","); jb_key(&jb, "max_connections");
     jb_int(&jb, ctx ? ctx->server_config.max_connections : DAVROS_MAX_CONNECTIONS_DEFAULT);
+    jb_raw(&jb, ","); jb_key(&jb, "lora"); jb_raw(&jb, "{");
+    jb_key(&jb, "adapters"); jb_int(&jb, ctx ? lora_registry_count((LoraRegistry *)&ctx->loras) : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "runtime_load"); jb_bool(&jb, ctx && ctx->server_config.lora_dir);
+    jb_raw(&jb, "}");
     jb_raw(&jb, ","); jb_key(&jb, "step_timeout_s");
     jb_int(&jb, ctx ? ctx->server_config.step_timeout_s : DAVROS_STEP_TIMEOUT_DEFAULT);
     /* Phase 23 stage 2b: requests served at once, what was asked for, and

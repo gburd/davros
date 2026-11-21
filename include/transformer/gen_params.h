@@ -132,6 +132,13 @@ typedef struct {
      * another. */
     SteerUse    steer;
 
+    /* The LoRA adapter this request runs (multi-LoRA serving, ROADMAP 3.8),
+     * or NULL for the base model. Borrowed: the server holds a reference
+     * for the request's life (engine/lora_registry.h). The server's batch
+     * core and exclusive jobs copy it to RunState.active_lora; the CLI
+     * sets active_lora itself and leaves this NULL. */
+    const struct LoRAWeights *lora;
+
     /* Phase 30: accumulate GenerationStats.sum_logprob (costs one logits
      * copy + log-sum-exp per generated token; off by default). */
     bool compute_logprobs;

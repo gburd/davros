@@ -42,7 +42,7 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
  * dense/GQA path. Its N-wide Q/K/V scratch is allocated per call, not taken
  * from SpecBatchScratch, since q_width/kv_width are independent of
  * dim/hidden_dim (see qwen3moe_attention_forward()). Every state must have
- * qwen3moe_run_state_alloc() state and share one active_lora.
+ * qwen3moe_run_state_alloc() state; each row's adapter is sb->row_lora[k].
  */
 TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int *pos_arr,
                                               SpecBatchScratch *sb,

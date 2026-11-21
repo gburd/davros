@@ -98,6 +98,7 @@
 #include "reasoning/mcts.h"
 #include "api/json_fields.h"
 #include "api/tokenize_endpoint.h"
+#include "api/lora_endpoint.h"
 #include "sampling/rng.h"
 #include "sampling/logprob.h"
 #include "core/os_random.h"
@@ -556,6 +557,27 @@ static int handle_tokenize(Conn *c, const char *body_start, size_t body_len, Api
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
     PoolCall pc = { ctx, body, 500, NULL, detok };
     int busy = run_on_pool(pool_tokenize, &pc);
+    free_body(c);
+    if (busy) return pool_busy(c, extra_headers);
+    send_json_heap(c, pc.status, pc.json, extra_headers);
+    return pc.status;
+}
+
+/* POST /v1/lora/load (unload = 0) and /v1/lora/unload: a load reads the
+ * file on the blocking pool. */
+static int pool_lora(void *arg) {
+    PoolCall *p = (PoolCall *)arg;
+    ApiContext *ctx = (ApiContext *)p->ctx;
+    p->json = p->force ? api_lora_unload(ctx, p->body, &p->status) : api_lora_load(ctx, p->body, &p->status);
+    return 0;
+}
+
+static int handle_lora(Conn *c, const char *body_start, size_t body_len, ApiContext *ctx,
+                       const char *extra_headers, int unload) {
+    char *body = copy_body(c, body_start, body_len);
+    if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
+    PoolCall pc = { ctx, body, 500, NULL, unload };
+    int busy = unload ? (pool_lora(&pc), 0) : run_on_pool(pool_lora, &pc);
     free_body(c);
     if (busy) return pool_busy(c, extra_headers);
     send_json_heap(c, pc.status, pc.json, extra_headers);
@@ -1177,10 +1199,12 @@ typedef struct {
     const char  *why_param;         /* the field a 400 from chat_job_build names, or NULL */
     const char  *owner;             /* Conn.owner: whose replayed tool turns it may use */
     int          tool_replayed;     /* assistant tool-call turns rendered from their sampled text */
+    const LoRAWeights *lora;        /* the adapter's reference (job.gp.lora), or NULL */
 } ChatJob;
 
 static void chat_job_free(EngineJob *job) {
     ChatJob *cj = (ChatJob *)job;
+    lora_registry_release(&cj->ctx->loras, cj->lora);
     grammar_ref_release(cj->grammar);
     free(cj->tools_json);
     free(cj->messages_json);
@@ -1228,6 +1252,7 @@ static void run_exclusive(EngineJob *job, void *ud) {
      * never reset — after one image request (vision prefill advances it) every
      * later text request silently started after the stale image prefix.) */
     ctx->run_state->current_pos = 0;
+    ctx->run_state->active_lora = gp->lora;
 
     /* Phase 22.2: image upload via the web UI's image_url content parts —
      * inject the vision pipeline into the KV cache before generating. An image
@@ -1322,6 +1347,7 @@ static void run_exclusive(EngineJob *job, void *ud) {
         generate_ex(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg,
                     ctx->tok, ctx->tp, job->prompt, gp, exclusive_piece, job);
     }
+    ctx->run_state->active_lora = NULL;   /* the reference ends with the job */
 }
 
 /* Tools on the template path: the tools are checked and offered to the
@@ -1460,6 +1486,9 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     /* Resolve generation settings: server defaults (CLI flags) overlaid with
      * whatever the client sent, clamped to valid ranges. */
     request_params_resolve(req, &ctx->server_config.gen_defaults, api_max_tokens_limit(ctx), &job->gp);
+    int lst = api_lora_resolve(ctx, req, &cj->lora, why);
+    if (lst) { cj->why_param = "lora"; return lst; }
+    job->gp.lora = cj->lora;
     /* Per-request templates only when the operator allows them. */
     if (!ctx->server_config.allow_request_template) job->gp.chat_template = NULL;
     /* Every piece comes framed (chat_out_pieces); logprobs per endpoint:
@@ -3034,6 +3063,12 @@ static void handle_connection(Conn *c) {
         handle_prompt_cache_stats(c, ctx, extra_headers);
     } else if (post && strcmp(req.path, "/v1/prompt_cache/clear") == 0) {
         status = handle_prompt_cache_clear(c, ctx, extra_headers);
+    } else if (get && strcmp(req.path, "/v1/lora") == 0) {
+        send_json_heap(c, 200, api_lora_list(ctx), extra_headers);
+    } else if (post && strcmp(req.path, "/v1/lora/load") == 0) {
+        status = handle_lora(c, req.body, req.body_len, ctx, extra_headers, 0);
+    } else if (post && strcmp(req.path, "/v1/lora/unload") == 0) {
+        status = handle_lora(c, req.body, req.body_len, ctx, extra_headers, 1);
     } else if (post && strcmp(req.path, "/v1/watermark/detect") == 0) {
         status = handle_watermark_detect(c, req.body, req.body_len, ctx, extra_headers);
     } else if (is_health) {
@@ -4347,4 +4382,5 @@ static void server_teardown(ApiContext *ctx) {
     }
     server_config_free(&ctx->server_config);
     metrics_fini(&ctx->metrics);
+    lora_registry_fini(&ctx->loras);   /* no job holds an adapter any more */
 }

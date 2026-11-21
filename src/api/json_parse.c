@@ -847,6 +847,9 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
         if (strcmp(key, "model") == 0) {
             if (!parse_string(&p, req->model, sizeof(req->model)))
                 return TN_ERR_JSON_PARSE;
+        } else if (strcmp(key, "lora") == 0) {
+            if (!parse_string(&p, req->lora, sizeof(req->lora)))
+                return TN_ERR_JSON_PARSE;
         } else if (strcmp(key, "messages") == 0) {
             const char *start = p;
             TernaryError err = parse_messages(&p, req);

@@ -65,6 +65,9 @@ typedef struct {
 /* ── Parsed request from POST /v1/chat/completions ──────────────────────── */
 typedef struct {
     char          model[CHAT_MAX_MODEL_LEN];
+    /* "lora": the LoRA adapter's name ("": none named; the "model" field
+     * may name one too, api_lora_resolve). */
+    char          lora[CHAT_MAX_MODEL_LEN];
     ChatMessage   messages[CHAT_MAX_MESSAGES];
     int           num_messages;
     float         temperature;          /* default 1.0  */

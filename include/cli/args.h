@@ -11,6 +11,7 @@
 #include "update/update_check.h"
 
 #define CLI_MAX_CORS_ORIGINS 16
+#define CLI_MAX_LORAS 16
 
 /* --gpu-layers without a number: not given (auto may split the model by
  * layers), or all (the whole model on the GPU, which auto must keep). */
@@ -82,9 +83,14 @@ typedef struct {
     int   spec_ngram;         /* --spec auto|ngram|off: -1 (auto, default), 1, 0:
                                   whether the server's requests draft by prompt lookup */
     /* Phase 19: LoRA adapters */
-    char *lora_path;          /* --lora <path>: .lora.bin adapter. NULL (default) =
-                                  disabled -- the ONLY way to enable a LoRA adapter;
-                                  never a default/embedded path.                    */
+    char *lora_path;          /* --lora <path>: .lora.bin adapter every request runs
+                                  (the first unnamed --lora). NULL (default) = none. */
+    /* --lora name=path (repeatable): adapters the server loads by name; a
+     * request picks one with "model": "<base>:<name>", "<name>" or "lora".
+     * lora_spec[i] points into argv ("name=path" or "path"). */
+    char *lora_spec[CLI_MAX_LORAS];
+    int   num_loras;
+    char *lora_dir;           /* --lora-dir <dir>: POST /v1/lora/load reads from here */
     /* ROADMAP 3.16: llama.cpp control vectors. --control-vector F[,F...]
      * (scale 1) and --control-vector-scaled F:S[,F:S...] (repeatable);
      * --control-vector-layer-range A B (inclusive, 0-based; default every

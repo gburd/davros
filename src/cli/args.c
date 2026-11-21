@@ -255,11 +255,18 @@ void print_usage(const char *prog_name) {
     printf("                      (true or false) itself\n");
 
     printf("\nLoRA adapters:\n");
-    printf("  --lora <path>       Path to a .lora.bin adapter. Disabled by default --\n");
-    printf("                      this is the ONLY way to enable a LoRA adapter; there\n");
-    printf("                      is no default/embedded adapter. The adapter must have\n");
+    printf("  --lora <path>       Path to a .lora.bin adapter every request runs. Disabled\n");
+    printf("                      by default. The adapter must have\n");
     printf("                      been built for this exact base model (n_layers, dim,\n");
-    printf("                      hidden_dim all checked at load time). v1 scope: the\n");
+    printf("                      hidden_dim all checked at load time).\n");
+    printf("  --lora <name>=<path> With --server, repeatable (up to %d): load an adapter\n", CLI_MAX_LORAS);
+    printf("                      under a name; a request picks it with \"model\":\n");
+    printf("                      \"<model>:<name>\" or \"<name>\", or \"lora\": \"<name>\", and\n");
+    printf("                      requests with different adapters share a batch. More at\n");
+    printf("                      run time: POST /v1/lora/load {\"name\",\"path\"}, /v1/lora/unload.\n");
+    printf("  --lora-dir <dir>    With --server: POST /v1/lora/load may load .lora.bin files\n");
+    printf("                      from this directory (by file name). Unset: refused.\n");
+    printf("                      Scope: the\n");
     printf("                      generic dense/GQA attention/FFN path only -- not MLA,\n");
     printf("                      Qwen3-MoE, Qwen3.5/3.6 hybrid, or MoE-FFN layers.\n");
 
@@ -948,7 +955,23 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--lora") == 0 && i + 1 < argc) {
-            args->lora_path = argv[++i];
+            /* "path" is the adapter every request runs; "name=path" a named
+             * one (a path holding '=' needs a name: "name=a=b.lora.bin"). */
+            const char *v = argv[++i];
+            const char *eq = strchr(v, '=');
+            if (!eq) {
+                args->lora_path = argv[i];   /* the last one wins (a flag overrides the config file) */
+            } else if (eq == v || eq[1] == '\0') {
+                fprintf(stderr, "Error: --lora %s: expected <name>=<path>\n", v);
+                return TN_ERR_INVALID_CONFIG;
+            } else if (args->num_loras >= CLI_MAX_LORAS) {
+                fprintf(stderr, "Error: too many --lora adapters (max %d)\n", CLI_MAX_LORAS);
+                return TN_ERR_INVALID_CONFIG;
+            } else {
+                args->lora_spec[args->num_loras++] = argv[i];
+            }
+        } else if (strcmp(argv[i], "--lora-dir") == 0 && i + 1 < argc) {
+            args->lora_dir = argv[++i];
         } else if (strcmp(argv[i], "--color") == 0 && i + 1 < argc) {
             const char *mode = argv[++i];
             if (strcmp(mode, "auto") != 0 && strcmp(mode, "always") != 0 && strcmp(mode, "never") != 0) {

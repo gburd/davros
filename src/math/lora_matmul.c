@@ -1,6 +1,9 @@
 #include "math/lora_matmul.h"
 #include "math/simd_dispatch.h"
+#include "core/platform.h"
+#include "memory/thread_buf.h"
 #include <stdlib.h>
+#include <string.h>
 
 /*
  * lora_apply() computes out += scale * (B @ (A @ x)) in two small steps:
@@ -62,9 +65,79 @@ void lora_apply(float *out, const float *x, const LoRAModule *mod,
     free(tmp);
 }
 
-void lora_apply_batch(float *out, const float *x, const LoRAModule *mod,
-                      int n, int d, int n_tokens, ThreadPool *tp) {
-    if (!mod || mod->rank == 0) return;
-    for (int k = 0; k < n_tokens; k++)
-        lora_apply(out + (size_t)k * d, x + (size_t)k * n, mod, n, d, tp);
+/* lora_apply_rows(): the rows that share one adapter form a group, and each
+ * group runs as one low-rank GEMM: tmp[j][r] = dot(A_r, x_j) for every row
+ * j of the group, then out_j[i] += scale * dot(B_i, tmp[j]) with each B row
+ * read once for all of the group's rows. Each row gets the same dot products
+ * lora_apply() would give it alone, so a row's output does not depend on
+ * which other adapters share the step. */
+
+typedef struct {
+    float       *out;
+    const float *x;
+    const float *tmp;
+    const float *A, *B;
+    const int   *rows;
+    int          n_rows, rank, n, d;
+    float        scale;
+    float       *tmp_out;
+} LoraRowsArgs;
+
+/* A step: task index t is (row j = t / rank, rank r = t % rank). */
+static void lora_rows_a_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    LoraRowsArgs *a = (LoraRowsArgs *)arg;
+    for (int t = start; t < end; t++) {
+        int j = t / a->rank, r = t % a->rank;
+        a->tmp_out[t] = tn_vec_dot(a->A + (size_t)r * a->n, a->x + (size_t)a->rows[j] * a->n, a->n);
+    }
+}
+
+/* B step: task index i is an output row, for every row of the group. */
+static void lora_rows_b_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    LoraRowsArgs *a = (LoraRowsArgs *)arg;
+    for (int i = start; i < end; i++) {
+        const float *b_row = a->B + (size_t)i * a->rank;
+        for (int j = 0; j < a->n_rows; j++)
+            a->out[(size_t)a->rows[j] * a->d + i] +=
+                a->scale * tn_vec_dot(b_row, a->tmp + (size_t)j * a->rank, a->rank);
+    }
+}
+
+/* One group: rows[0..n_rows) all run module mod. */
+static void lora_rows_group(float *out, const float *x, const LoRAModule *mod, const int *rows,
+                            int n_rows, int n, int d, float *tmp, ThreadPool *tp) {
+    LoraRowsArgs a = { .out = out, .x = x, .tmp = tmp, .A = mod->A, .B = mod->B, .rows = rows,
+                       .n_rows = n_rows, .rank = mod->rank, .n = n, .d = d, .scale = mod->scale,
+                       .tmp_out = tmp };
+    int total_a = n_rows * mod->rank;
+    /* One row's rank dot products are too few to be worth a dispatch
+     * (lora_apply() runs them directly too). */
+    if (!tp || n_rows == 1) lora_rows_a_task(&a, 0, 0, total_a);
+    else threadpool_dispatch(tp, lora_rows_a_task, &a, total_a);
+    if (!tp) lora_rows_b_task(&a, 0, 0, d);
+    else threadpool_dispatch(tp, lora_rows_b_task, &a, d);
+}
+
+void lora_apply_rows(float *out, const float *x, const LoRAWeights *const *row_lora,
+                     LoRaTargetBit target, int layer, int n, int d, int n_rows, ThreadPool *tp) {
+    static TN_THREAD_LOCAL TnThreadBuf s_rows, s_seen, s_tmp;
+    if (!row_lora || n_rows <= 0) return;
+    int *rows = (int *)tn_thread_buf(&s_rows, (size_t)n_rows * sizeof(int));
+    unsigned char *seen = (unsigned char *)tn_thread_buf(&s_seen, (size_t)n_rows);
+    if (!rows || !seen) return; /* OOM: skip the correction rather than crash generation */
+    memset(seen, 0, (size_t)n_rows);
+    for (int k = 0; k < n_rows; k++) {
+        if (seen[k] || !row_lora[k]) continue;
+        const LoRAWeights *l = row_lora[k];
+        int g = 0;
+        for (int j = k; j < n_rows; j++)
+            if (row_lora[j] == l) { rows[g++] = j; seen[j] = 1; }
+        const LoRAModule *mod = lora_target(l, target, layer);
+        if (!mod || mod->rank == 0) continue;
+        float *tmp = (float *)tn_thread_buf(&s_tmp, (size_t)g * mod->rank * sizeof(float));
+        if (!tmp) return;
+        lora_rows_group(out, x, mod, rows, g, n, d, tmp, tp);
+    }
 }

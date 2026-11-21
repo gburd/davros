@@ -34,6 +34,7 @@
 #include "api/metrics.h"
 #include "api/engine_route.h"
 #include "engine/engine.h"
+#include "engine/lora_registry.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
 #include "update/update_svr.h"
@@ -162,6 +163,11 @@ typedef struct {
     /* The "update" xtc_svr (GET /v1/update); main sets it up with
      * update_svr_init. Zero = no update checker. */
     UpdateSvr        update;
+    /* LoRA adapters requests pick by name (--lora name=path, POST
+     * /v1/lora/load). main sets it up with lora_registry_init before the
+     * server starts (zero: no adapters, every lookup NULL); the server
+     * frees it at shutdown. */
+    LoraRegistry     loras;
     /* The "config" xtc_svr: POST /v1/config/defaults, one save at a time.
      * Set up by api_server_start. */
     ConfigWriter     config_writer;

@@ -473,8 +473,8 @@ static void rows_heads_task(void *arg, int thread_id, int start, int end) {
  * states[k] at position pos_arr[k] (Phase 23, 2026-10-19). One sequence's
  * consecutive tokens (speculative verify) and one token from each of several
  * sequences (continuous batching) are the same computation: weight matmuls
- * batched over all rows, KV writes then reads per row in its own cache. All
- * states share one adapter (states[0]->active_lora). */
+ * batched over all rows, KV writes then reads per row in its own cache. Each
+ * row's LoRA adapter is sb->row_lora[k]. */
 static TernaryError attention_forward_rows(RunState *const *states, const int *pos_arr,
                                            SpecBatchScratch *sb,
                                            const TransformerWeights *w, const Config *cfg,
@@ -528,12 +528,11 @@ static TernaryError attention_forward_rows(RunState *const *states, const int *p
     tn_dense_matmul_dispatch_batch(v_buf_all, sb->xb, w->wv[layer], w->wv_type[layer],
                                     dim, kv_dim, n_tokens, tp);
   }
-  /* Phase 19: same LoRA deltas as the single-token path, per row. */
-  const RunState *s0 = states[0];   /* the adapter is shared by every sequence in a step */
-  if (s0->active_lora) {
-    lora_apply_batch(sb->q,     sb->xb, lora_mod(s0->active_lora->q, layer), dim, dim,    n_tokens, tp);
-    lora_apply_batch(k_buf_all, sb->xb, lora_mod(s0->active_lora->k, layer), dim, kv_dim, n_tokens, tp);
-    lora_apply_batch(v_buf_all, sb->xb, lora_mod(s0->active_lora->v, layer), dim, kv_dim, n_tokens, tp);
+  /* Phase 19: same LoRA deltas as the single-token path, each row its own adapter. */
+  if (sb->any_lora) {
+    lora_apply_rows(sb->q,     sb->xb, sb->row_lora, LORA_TARGET_Q, layer, dim, dim,    n_tokens, tp);
+    lora_apply_rows(k_buf_all, sb->xb, sb->row_lora, LORA_TARGET_K, layer, dim, kv_dim, n_tokens, tp);
+    lora_apply_rows(v_buf_all, sb->xb, sb->row_lora, LORA_TARGET_V, layer, dim, kv_dim, n_tokens, tp);
   }
   if (t_step) {
       tn_step_timing_add(TN_STEP_5_Q_PROJECTION,
@@ -655,8 +654,8 @@ static TernaryError attention_forward_rows(RunState *const *states, const int *p
     tn_dense_matmul_dispatch_batch(sb->xb2, sb->xb, w->wo[layer], w->wo_type[layer],
                                     dim, dim, n_tokens, tp);
   }
-  if (s0->active_lora)
-    lora_apply_batch(sb->xb2, sb->xb, lora_mod(s0->active_lora->o, layer), dim, dim, n_tokens, tp);
+  if (sb->any_lora)
+    lora_apply_rows(sb->xb2, sb->xb, sb->row_lora, LORA_TARGET_O, layer, dim, dim, n_tokens, tp);
 
   /* Residual: elementwise, so one call over the full n_tokens*dim span is
    * equivalent to n_tokens per-row calls (row boundaries don't matter for

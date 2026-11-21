@@ -383,6 +383,9 @@ TernaryError transformer_forward_batch(const int *tokens, int pos, int n_tokens,
   }
 
   int dim = cfg->dim;
+  /* One sequence: every row runs its adapter. */
+  for (int k = 0; k < n_tokens; k++) sb->row_lora[k] = s->active_lora;
+  sb->any_lora = s->active_lora != NULL;
 
   /* Step 1: embed all tokens into sb->x */
   for (int k = 0; k < n_tokens; k++) {
@@ -458,7 +461,10 @@ TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in
   if (n_tokens > sb->n_tokens) return TN_ERR_INVALID_ARGS;
   if (!transformer_forward_multi_supported(w, mc)) return TN_ERR_UNSUPPORTED;
   int dim = cfg->dim;
+  sb->any_lora = 0;
   for (int k = 0; k < n_tokens; k++) {
+    sb->row_lora[k] = states[k]->active_lora;   /* multi-LoRA: each sequence its own adapter */
+    sb->any_lora |= sb->row_lora[k] != NULL;
     if (states[k]->sw.window_size == 0) sw_init(&states[k]->sw, states[k]->max_seq_len, 0);
     if (pos_arr[k] < 0 || pos_arr[k] >= states[k]->max_seq_len) return TN_ERR_INVALID_ARGS;
     if (!tokens) continue;

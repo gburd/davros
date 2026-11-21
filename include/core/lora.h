@@ -73,7 +73,7 @@ typedef struct {
     float        scale; /* alpha / rank, precomputed at load time */
 } LoRAModule;
 
-typedef struct {
+typedef struct LoRAWeights {
     int   n_layers;
     int   rank;
     float alpha;
@@ -103,6 +103,24 @@ typedef struct {
  * directly, which would be undefined behavior when `lora->q == NULL`. */
 static inline const LoRAModule *lora_mod(const LoRAModule *arr, int layer) {
     return arr ? &arr[layer] : NULL;
+}
+
+/* The module of target t at layer, or NULL when the adapter has no such
+ * target (or l is NULL). */
+static inline const LoRAModule *lora_target(const LoRAWeights *l, LoRaTargetBit t, int layer) {
+    if (!l) return NULL;
+    const LoRAModule *a = NULL;
+    switch (t) {
+    case LORA_TARGET_Q:    a = l->q;    break;
+    case LORA_TARGET_K:    a = l->k;    break;
+    case LORA_TARGET_V:    a = l->v;    break;
+    case LORA_TARGET_O:    a = l->o;    break;
+    case LORA_TARGET_GATE: a = l->gate; break;
+    case LORA_TARGET_UP:   a = l->up;   break;
+    case LORA_TARGET_DOWN: a = l->down; break;
+    default: break;
+    }
+    return lora_mod(a, layer);
 }
 
 /* Loads path (a .lora.bin file) into *lora. dim/kv_dim/hidden_dim/n_layers

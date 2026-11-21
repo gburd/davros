@@ -33,6 +33,11 @@ typedef struct {
     float *hb;      /* [n_tokens][hidden_dim] FFN gate; doubles as MLA kv_full/q_full */
     float *hb2;      /* [n_tokens][hidden_dim] FFN up; doubles as v_buf / MLA kv-compress */
     float *q;       /* [n_tokens][dim]        query projections (all heads) */
+    /* Each row's LoRA adapter (NULL: the base model), set by the batched
+     * forward passes from their rows' RunState.active_lora before the
+     * layers run; any_lora 0 when every row is NULL. */
+    const struct LoRAWeights **row_lora;   /* [n_tokens] */
+    int any_lora;
     /* No logits buffer here: transformer_forward_batch() always writes the
      * classifier output to its own explicit `logits_out` parameter (a
      * separate caller-owned [n_tokens][vocab_size] buffer, per

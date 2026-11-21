@@ -429,7 +429,6 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     int kv_mul   = n_heads / n_kv_h;
     int q_width  = n_heads * head_dim;
     int kv_width = n_kv_h  * head_dim;
-    const RunState *s0 = states[0];   /* the adapter is shared by every sequence in a step */
 
     float *q_buf_all = (float *)malloc((size_t)n_tokens * q_width * sizeof(float));
     float *k_buf_all = (float *)malloc((size_t)n_tokens * kv_width * sizeof(float));
@@ -471,10 +470,10 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
         tn_dense_matmul_dispatch_batch(v_buf_all, sb->xb, w->wv[layer], w->wv_type[layer],
                                         dim, kv_width, n_tokens, tp);
     }
-    if (s0->active_lora) {
-        lora_apply_batch(q_buf_all, sb->xb, lora_mod(s0->active_lora->q, layer), dim, q_width,  n_tokens, tp);
-        lora_apply_batch(k_buf_all, sb->xb, lora_mod(s0->active_lora->k, layer), dim, kv_width, n_tokens, tp);
-        lora_apply_batch(v_buf_all, sb->xb, lora_mod(s0->active_lora->v, layer), dim, kv_width, n_tokens, tp);
+    if (sb->any_lora) {
+        lora_apply_rows(q_buf_all, sb->xb, sb->row_lora, LORA_TARGET_Q, layer, dim, q_width,  n_tokens, tp);
+        lora_apply_rows(k_buf_all, sb->xb, sb->row_lora, LORA_TARGET_K, layer, dim, kv_width, n_tokens, tp);
+        lora_apply_rows(v_buf_all, sb->xb, sb->row_lora, LORA_TARGET_V, layer, dim, kv_width, n_tokens, tp);
     }
     for (int k = 0; w->bq && w->bq[layer] && k < n_tokens; k++) {
         q3_add_bias(q_buf_all + (size_t)k * q_width, w->bq[layer], q_width);
@@ -558,8 +557,8 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
         tn_dense_matmul_dispatch_batch(sb->xb, attn_concat_all, w->wo[layer], w->wo_type[layer],
                                         q_width, dim, n_tokens, tp);
     }
-    if (s0->active_lora)
-        lora_apply_batch(sb->xb, attn_concat_all, lora_mod(s0->active_lora->o, layer), q_width, dim, n_tokens, tp);
+    if (sb->any_lora)
+        lora_apply_rows(sb->xb, attn_concat_all, sb->row_lora, LORA_TARGET_O, layer, q_width, dim, n_tokens, tp);
     for (int k = 0; w->bo && w->bo[layer] && k < n_tokens; k++)
         q3_add_bias(sb->xb + (size_t)k * dim, w->bo[layer], dim);
     for (int k = 0; w->rms_post_att_weight && w->rms_post_att_weight[layer] && k < n_tokens; k++)

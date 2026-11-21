@@ -254,20 +254,26 @@ static void slot_release_kv(BatchCore *bc, Slot *sl) {
     (void)slot_free_kv(bc, sl);
 }
 
-/* The block prefix cache's extra key: the id of the LoRA adapter every
- * slot runs (one per core; 0: none), mixed with the job's cache_salt so a
- * block registered under one salt is never found under another. */
-static uint64_t cache_extra(const BatchCore *bc, const BatchCoreJob *job) {
-    const LoRAWeights *l = bc->slots[0].s->active_lora;
+/* The id of the LoRA adapter job runs (0: the base model). */
+static uint64_t job_lora_id(const BatchCoreJob *job) {
+    const LoRAWeights *l = job->gp ? job->gp->lora : NULL;
+    return l ? (uint64_t)l->id : 0;
+}
+
+/* The block prefix cache's extra key: the job's adapter id mixed with its
+ * cache_salt, so a block registered under one adapter or salt is never
+ * found under another. */
+static uint64_t cache_extra(const BatchCoreJob *job) {
     uint64_t salt = job && job->gp ? job->gp->cache_salt : 0;
-    return (l ? (uint64_t)l->id : 0) ^ (salt * 0x9E3779B97F4A7C15ULL);
+    return job_lora_id(job) ^ (salt * 0x9E3779B97F4A7C15ULL);
 }
 
 /* How much of job's prompt slot sl's prefix record can give it: none when
- * the record was written under another cache_salt. */
+ * the record was written under another cache_salt or adapter. */
 static int slot_match(const Slot *sl, const BatchCoreJob *job) {
     if (!job->use_cache || !sl->pc) return 0;
     if (sl->pc->salt != (job->gp ? job->gp->cache_salt : 0)) return 0;
+    if (sl->pc->lora_id != job_lora_id(job)) return 0;
     return prefix_cache_match(sl->pc, job->g.prompt_tokens, job->g.n_prompt);
 }
 
@@ -280,7 +286,7 @@ static int slot_match_blocks(BatchCore *bc, Slot *sl, const BatchCoreJob *job) {
     int n_known;
     const int bs = bc->pool.block_size, *tok = gen_session_known_tokens(&job->g, &n_known);
     const int max = (n_known - 1) / bs;
-    const uint64_t extra = cache_extra(bc, job);
+    const uint64_t extra = cache_extra(job);
     uint64_t h = 0;
     int i = 0;
     for (; i < max; i++) {
@@ -295,6 +301,7 @@ static int slot_match_blocks(BatchCore *bc, Slot *sl, const BatchCoreJob *job) {
     memcpy(sl->pc->tokens, tok, (size_t)i * bs * sizeof(int));
     sl->pc->n = i * bs;
     sl->pc->salt = job->gp ? job->gp->cache_salt : 0;   /* the blocks matched under it */
+    sl->pc->lora_id = job_lora_id(job);
     return i * bs;
 }
 
@@ -313,7 +320,7 @@ static long long blocks_to_start(const BatchCore *bc, const BatchCoreJob *job) {
 static void slot_register_blocks(BatchCore *bc, Slot *sl) {
     if (!sl->job || !sl->job->use_cache || !sl->job->g.pcache) return;
     const int bs = bc->pool.block_size, full = sl->pc->n / bs;
-    const uint64_t extra = cache_extra(bc, sl->job);
+    const uint64_t extra = cache_extra(sl->job);
     for (int i = sl->n_hashed; i < full && i < sl->n_blocks; i++) {
         const int *tok = sl->pc->tokens + (size_t)i * bs;
         uint64_t h = kv_pool_hash(i ? sl->bhash[i - 1] : 0, tok, bs, extra);
@@ -438,6 +445,7 @@ static int slot_group(const BatchCore *bc, int idx) {
 static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     Slot *sl = &bc->slots[idx];
     sl->s->current_pos = 0;       /* every request is a fresh conversation */
+    sl->s->active_lora = job->gp->lora;   /* multi-LoRA: the slot runs its job's adapter */
     if (!job->use_cache) prefix_cache_reset(sl->pc);   /* KV is about to be overwritten */
     int matched = bc->paged && job->use_cache ? slot_match_blocks(bc, sl, job) : 0;
     if (job->g.started) {   /* preempted: recompute what the cache does not hold */
@@ -728,6 +736,7 @@ static void preempt(BatchCore *bc, int idx) {
     (void)slot_free_kv(bc, sl);
     prefix_cache_reset(sl->pc);
     sl->job = NULL;
+    sl->s->active_lora = NULL;
     int g = atomic_load(&j->group);
     if (g >= 0) atomic_fetch_sub(&bc->grp[g].n_jobs, 1);
     atomic_store(&j->group, -1);
@@ -1228,6 +1237,7 @@ static void finish_done(BatchCore *bc) {
         BatchCoreJob *j = sl->job;
         gen_session_end(&j->g);               /* flush, snapshot, stats */
         sl->job = NULL;
+        sl->s->active_lora = NULL;   /* the job's adapter reference ends with it */
         slot_job_ended(bc, sl);
         int g = atomic_load(&j->group);
         if (g >= 0) atomic_fetch_sub(&bc->grp[g].n_jobs, 1);
@@ -1312,6 +1322,7 @@ static int boundary(BatchCore *bc, int gi) {
         BatchCoreJob *j = sl->job;
         gen_session_end(&j->g);               /* flush, snapshot, stats */
         sl->job = NULL;
+        sl->s->active_lora = NULL;   /* the job's adapter reference ends with it */
         slot_job_ended(bc, sl);
         atomic_fetch_sub(&bc->grp[gi].n_jobs, 1);
         atomic_fetch_sub(&bc->n_active, 1);
@@ -1505,6 +1516,7 @@ void batch_core_reset(BatchCore *bc) {
             sl->job->g.pstore = NULL;
             gen_session_end(&sl->job->g);
             sl->job = NULL;
+            sl->s->active_lora = NULL;   /* the job's adapter reference ends with it */
         }
         slot_forget(bc, sl);
         sl->s->current_pos = 0;
@@ -1738,7 +1750,6 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         if (bc->paged) ok = slot_attach(bc, sl, slot0->max_seq_len) == TN_OK;
         else ok = run_state_alloc_model(sl->s, cfg, mc, slot0->max_seq_len) == TN_OK;
         if (!ok) { free(sl->s); sl->s = NULL; break; }
-        sl->s->active_lora = slot0->active_lora;   /* one adapter for every sequence */
         prefix_cache_init(&sl->own_pc, sl->s->max_seq_len);
         sl->pc = &sl->own_pc;
     }

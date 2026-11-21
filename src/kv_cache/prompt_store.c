@@ -76,8 +76,10 @@ int prompt_store_restore(PromptStore *ps, const Config *cfg, RunState *s,
     if (!ps || ps->budget_bytes == 0 || !cfg || !s || !live || !live->tokens || !tokens)
         return live_match;
     int best = -1, best_len = live_match;
+    const unsigned long long lid = s->active_lora ? s->active_lora->id : 0;
     for (int i = 0; i < ps->n; i++) {
         if (ps->entries[i].salt != live->salt) continue;   /* another tenant's */
+        if (ps->entries[i].lora_id != lid) continue;
         int m = lcp(ps->entries[i].tokens, ps->entries[i].len, tokens, n);
         if (m > best_len) { best_len = m; best = i; }
     }
@@ -123,9 +125,10 @@ void prompt_store_save(PromptStore *ps, const Config *cfg, const RunState *s,
 
     /* Drop entries this sequence supersedes (same conversation, shorter), and
      * skip the save entirely if an identical/longer entry already covers it. */
+    const unsigned long long lid = s->active_lora ? s->active_lora->id : 0;
     for (int i = 0; i < ps->n;) {
         PromptStoreEntry *e = &ps->entries[i];
-        if (e->salt != live->salt) { i++; continue; }
+        if (e->salt != live->salt || e->lora_id != lid) { i++; continue; }
         int m = lcp(e->tokens, e->len, live->tokens, len);
         if (m == len && e->len >= len) { e->last_used = ++ps->clock; return; }
         if (m == e->len) { remove_at(ps, i); continue; }
@@ -153,6 +156,7 @@ void prompt_store_save(PromptStore *ps, const Config *cfg, const RunState *s,
     e.salt = live->salt;
     e.bytes = bytes;
     e.last_used = ++ps->clock;
+    e.lora_id = lid;
     ps->entries[ps->n++] = e;
     ps->bytes_used += bytes;
 }

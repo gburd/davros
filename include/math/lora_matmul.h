@@ -23,10 +23,14 @@
 void lora_apply(float *out, const float *x, const LoRAModule *mod,
                  int n, int d, ThreadPool *tp);
 
-/* lora_apply() on each of n_tokens rows (out row stride d, x row stride n):
- * the batched speculative-decoding verify pass (2026-10-19 — it skipped the
- * adapter, so --lora + --draft-model verified against the base model). */
-void lora_apply_batch(float *out, const float *x, const LoRAModule *mod,
-                      int n, int d, int n_tokens, ThreadPool *tp);
+/* Row k of n_rows (out row stride d, x row stride n) gets the correction
+ * of row_lora[k]'s `target` module at `layer`, as lora_apply() would give
+ * it; rows with a NULL adapter, or whose adapter lacks the target, are left
+ * alone. Rows sharing an adapter run together (one A and one B pass per
+ * adapter), so a step may mix adapters and the base model (multi-LoRA
+ * batching, ROADMAP 3.8). row_lora NULL: a no-op. Scratch is per calling
+ * thread (memory/thread_buf.h). */
+void lora_apply_rows(float *out, const float *x, const LoRAWeights *const *row_lora,
+                     LoRaTargetBit target, int layer, int n, int d, int n_rows, ThreadPool *tp);
 
 #endif /* TN_LORA_MATMUL_H */

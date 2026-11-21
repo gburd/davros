@@ -1,0 +1,168 @@
+/*
+ * engine/lora_registry.c — see engine/lora_registry.h.
+ */
+#include "engine/lora_registry.h"
+
+#include <xtc.h>
+#include <xtc_sync.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct LoraEntry {
+    LoRAWeights w;              /* first: a LoRAWeights * is its entry */
+    char        name[LORA_NAME_MAX];
+    int         refs;           /* requests holding it, + 1 while listed */
+    LoraEntry  *next;
+};
+
+static void lock(LoraRegistry *r) { (void)xtc_amutex_lock(r->mu, -1); }
+static void unlock(LoraRegistry *r) { (void)xtc_amutex_unlock(r->mu); }
+
+static void entry_free(LoraEntry *e) {
+    lora_free(&e->w);
+    free(e);
+}
+
+/* Drops one reference (under the lock); returns the entry when that was
+ * the last, for the caller to free outside the lock. */
+static LoraEntry *unref_locked(LoraEntry *e) {
+    return --e->refs == 0 ? e : NULL;
+}
+
+int lora_registry_init(LoraRegistry *r, int dim, int q_dim, int kv_dim, int hidden_dim,
+                       int n_layers) {
+    memset(r, 0, sizeof(*r));
+    r->dim = dim; r->q_dim = q_dim; r->kv_dim = kv_dim;
+    r->hidden_dim = hidden_dim; r->n_layers = n_layers;
+    return xtc_amutex_create(&r->mu) == XTC_OK ? 0 : -1;
+}
+
+void lora_registry_fini(LoraRegistry *r) {
+    if (!r) return;
+    for (LoraEntry *e = r->list, *nx; e; e = nx) {
+        nx = e->next;
+        entry_free(e);
+    }
+    if (r->mu) xtc_amutex_destroy(r->mu);
+    memset(r, 0, sizeof(*r));
+}
+
+static int name_ok(const char *name) {
+    size_t n = name ? strlen(name) : 0;
+    if (n == 0 || n >= LORA_NAME_MAX) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = name[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                 c == '.' || c == '_' || c == '-';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static LoraEntry *find_locked(LoraRegistry *r, const char *name) {
+    for (LoraEntry *e = r->list; e; e = e->next)
+        if (strcmp(e->name, name) == 0) return e;
+    return NULL;
+}
+
+int lora_registry_load(LoraRegistry *r, const char *name, const char *path, int as_default,
+                       char *why, size_t why_cap) {
+    char dummy[8];
+    if (!why) { why = dummy; why_cap = sizeof(dummy); }
+    if (!name_ok(name)) {
+        snprintf(why, why_cap, "adapter names are 1-%d characters of letters, digits, '.', '_' "
+                 "and '-'", LORA_NAME_MAX - 1);
+        return -2;
+    }
+    /* Step 1: refuse a taken name before reading the file. */
+    lock(r);
+    int taken = find_locked(r, name) != NULL;
+    unlock(r);
+    if (taken) { snprintf(why, why_cap, "an adapter named %s is already loaded", name); return -3; }
+
+    /* Step 2: read it, outside the lock (it can be hundreds of MB). */
+    LoraEntry *e = (LoraEntry *)calloc(1, sizeof(*e));
+    if (!e) { snprintf(why, why_cap, "out of memory"); return -1; }
+    if (lora_load_ex(&e->w, path, r->dim, r->q_dim, r->kv_dim, r->hidden_dim, r->n_layers) != TN_OK) {
+        free(e);
+        snprintf(why, why_cap, "could not load the adapter (not a .lora.bin file for this model; "
+                 "the server log says why)");
+        return -1;
+    }
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    e->refs = 1;
+
+    /* Step 3: publish it, unless a concurrent load took the name. */
+    lock(r);
+    if (find_locked(r, name)) {
+        unlock(r);
+        entry_free(e);
+        snprintf(why, why_cap, "an adapter named %s is already loaded", name);
+        return -3;
+    }
+    e->next = r->list;
+    r->list = e;
+    r->n++;
+    if (as_default) r->def = e;
+    unlock(r);
+    return 0;
+}
+
+int lora_registry_unload(LoraRegistry *r, const char *name) {
+    if (!name) return -1;
+    LoraEntry *gone = NULL;
+    lock(r);
+    for (LoraEntry **pp = &r->list; *pp; pp = &(*pp)->next) {
+        LoraEntry *e = *pp;
+        if (strcmp(e->name, name) != 0) continue;
+        *pp = e->next;
+        r->n--;
+        if (r->def == e) r->def = NULL;
+        gone = unref_locked(e);
+        unlock(r);
+        if (gone) entry_free(gone);
+        return 0;
+    }
+    unlock(r);
+    return -1;
+}
+
+const LoRAWeights *lora_registry_acquire(LoraRegistry *r, const char *name) {
+    if (!r || !r->mu) return NULL;
+    lock(r);
+    LoraEntry *e = name ? find_locked(r, name) : r->def;
+    if (e) e->refs++;
+    unlock(r);
+    return e ? &e->w : NULL;
+}
+
+void lora_registry_release(LoraRegistry *r, const LoRAWeights *w) {
+    if (!r || !w) return;
+    LoraEntry *e = (LoraEntry *)(void *)w;   /* w is the entry's first member */
+    lock(r);
+    LoraEntry *gone = unref_locked(e);
+    unlock(r);
+    if (gone) entry_free(gone);
+}
+
+int lora_registry_count(LoraRegistry *r) {
+    if (!r || !r->mu) return 0;
+    lock(r);
+    int n = r->n;
+    unlock(r);
+    return n;
+}
+
+int lora_registry_name(LoraRegistry *r, int i, char *buf, size_t cap, int *is_default) {
+    if (!r || !r->mu) return -1;
+    lock(r);
+    LoraEntry *e = r->list;
+    for (int k = 0; e && k < i; k++) e = e->next;
+    if (e) {
+        snprintf(buf, cap, "%s", e->name);
+        if (is_default) *is_default = e == r->def;
+    }
+    unlock(r);
+    return e ? 0 : -1;
+}

@@ -659,7 +659,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         fprintf(stderr, "Error: --device %s: %s\n", o->device, err);
         return -1;
     }
-    if (ctx->run_state && ctx->run_state->active_lora) {
+    if (lora_registry_count(&ctx->loras) > 0) {
         fprintf(stderr, "Error: --device %s: --lora adapters run on the CPU only so far\n", o->device);
         return -1;
     }

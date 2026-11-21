@@ -61,7 +61,8 @@ TernaryError attention_forward_batch(RunState *s, SpecBatchScratch *sb,
  * — row k belongs to states[k] at position pos_arr[k] (its K/V are written to
  * and read from states[k]'s own cache). Weight matmuls are batched over all
  * rows. Generic dense/GQA and Qwen3 QK-norm models (TN_ERR_UNSUPPORTED for
- * MLA and hybrid/recurrent); every state must share the same active_lora.
+ * MLA and hybrid/recurrent); row k's LoRA adapter is sb->row_lora[k]
+ * (transformer_forward_multi_rows sets it from states[k]->active_lora).
  */
 TernaryError attention_forward_multi(RunState *const *states, const int *pos_arr,
                                      SpecBatchScratch *sb, const TransformerWeights *w,
