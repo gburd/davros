@@ -56,6 +56,10 @@ void server_config_free(ServerConfig *sc) {
     sc->auth.api_key = NULL;
     free(sc->static_dir);
     sc->static_dir = NULL;
+    free(sc->tls_cert);
+    sc->tls_cert = NULL;
+    free(sc->tls_key);
+    sc->tls_key = NULL;
     free(sc->vision_path);
     sc->vision_path = NULL;
     free(sc->proj_path);

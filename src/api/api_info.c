@@ -253,6 +253,7 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "grammar_memory_mb");
     jb_int(&jb, ctx ? ctx->server_config.grammar_memory_mb : DAVROS_GRAMMAR_MEMORY_MB_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "grammar_memory_used_bytes"); jb_int(&jb, (long long)gbnf_memory_used());
+    jb_raw(&jb, ","); jb_key(&jb, "tls"); jb_bool(&jb, ctx && ctx->tls);
     jb_raw(&jb, ","); jb_key(&jb, "max_connections");
     jb_int(&jb, ctx ? ctx->server_config.max_connections : DAVROS_MAX_CONNECTIONS_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "step_timeout_s");

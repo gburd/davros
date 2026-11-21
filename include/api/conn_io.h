@@ -27,4 +27,25 @@ long conn_read_some(int fd, void *buf, size_t cap, int64_t deadline_ns);
  * deadline passing first. */
 int conn_write_all(int fd, const void *buf, size_t len, int64_t deadline_ns);
 
+/*
+ * TLS (--tls-cert/--tls-key, 2026-11-21): a socket with a TLS session
+ * attached is read and written through libxtc's xtc_tls by the same two calls
+ * above, so every writer (the SSE streams, static assets on the blocking
+ * pool) works unchanged. The sessions are kept in a table by fd.
+ */
+struct xtc_tls_ctx;
+
+/* Runs the server side of the handshake on fd (a fiber parks while the
+ * socket is not ready), then attaches the session to fd. Returns 0, or -1
+ * when the handshake fails (not TLS, a bad peer) or the deadline passes. */
+int conn_tls_accept(struct xtc_tls_ctx *ctx, int fd, int64_t deadline_ns);
+
+/* Sends close_notify without waiting for the peer's, frees fd's session and
+ * detaches it. Call before closing fd; a no-op for a plain socket. */
+void conn_tls_close(int fd);
+
+/* 1 when libxtc was built with a TLS backend (the Makefile asks for OpenSSL
+ * when its headers are found), else 0. */
+int conn_tls_available(void);
+
 #endif /* DAVROS_API_CONN_IO_H */

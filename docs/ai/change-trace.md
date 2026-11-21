@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — HTTPS with libxtc xtc_tls (wip/w2-serve, ROADMAP 3.19)
+
+- Makefile: libxtc configured `--with-tls=openssl` when `pkg-config openssl` finds it (`TLS=auto`;
+  `TLS=0` off, `TLS=1` required); the libdir goes in the rpath (Nix). `make dist` keeps
+  `--with-tls=none` (`DIST_TLS=0`) so the release binary needs no libssl.
+- conn_io: a table of `xtc_tls_t` by fd. `conn_read_some`/`conn_write_all` go through the session
+  when one is attached, so the SSE writers and static assets (blocking pool) need no change;
+  `conn_tls_accept` runs the handshake on the request proc with the `--client-timeout` deadline,
+  parking with `xtc_proc_wait_fd` on the direction `xtc_tls_wants_write` names.
+- http_server: the context is made in server_setup (bad pair: start fails), each request proc
+  handshakes before reading; the session is freed before the fd closes, on the normal path and
+  through `xtc_proc_recovery_track` after a fault or kill. Keep-alive stays off (Connection: close),
+  so each request pays a handshake.
+- tests/e2e_tls.sh (11 checks). main.c: a failed start exits 1.
 ### 2026-11-21 — Valid UTF-8 in every streamed chunk (wip/w2-utf8)
 
 - `TnUtf8Hold` / `tn_utf8_hold_emit` (tokenizer/unicode.c): incremental detokenization that

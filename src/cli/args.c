@@ -193,6 +193,9 @@ void print_usage(const char *prog_name) {
     printf("                      With --parallel it also bounds the idle blocks the\n");
     printf("                      KV block cache keeps (0: idle blocks are reused first).\n");
     printf("  --prompt-cache-min-tokens <N> Shortest sequence worth storing (default 32)\n");
+    printf("  --tls-cert <pem>    Serve HTTPS (TLS 1.2+) on --port with this PEM certificate\n");
+    printf("                      chain instead of plain HTTP; needs --tls-key.\n");
+    printf("  --tls-key <pem>     PEM private key of --tls-cert.\n");
     printf("  --static-dir <path> Serve the web UI from disk instead of the embedded\n");
     printf("                      bundle (dev mode, for iterating on webui/dist/).\n");
 
@@ -321,6 +324,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->metrics_enabled = false;
     args->debug_endpoints = false;
     args->static_dir = NULL;
+    args->tls_cert = NULL;
+    args->tls_key = NULL;
     args->web_ui_mode = WEBUI_MODE_AUTO;
     args->color_mode = TN_COLOR_AUTO;
     args->draft_model_path = NULL; /* disabled by default -- the ONLY way to enable
@@ -817,6 +822,10 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->metrics_enabled = true;
         } else if (strcmp(argv[i], "--debug-endpoints") == 0) {
             args->debug_endpoints = true;
+        } else if (strcmp(argv[i], "--tls-cert") == 0 && i + 1 < argc) {
+            args->tls_cert = argv[++i];
+        } else if (strcmp(argv[i], "--tls-key") == 0 && i + 1 < argc) {
+            args->tls_key = argv[++i];
         } else if (strcmp(argv[i], "--static-dir") == 0 && i + 1 < argc) {
             args->static_dir = argv[++i];
         } else if (strcmp(argv[i], "--web-ui") == 0 && i + 1 < argc) {
@@ -897,6 +906,10 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     if (!args->model_path) {
         fprintf(stderr, "Error: --model <path> is required.\n");
         print_usage(argv[0]);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (!args->tls_cert != !args->tls_key) {
+        fprintf(stderr, "Error: --tls-cert and --tls-key go together\n");
         return TN_ERR_INVALID_CONFIG;
     }
     if (args->device && strcmp(args->device, "cpu") != 0 && !args->server_mode) {

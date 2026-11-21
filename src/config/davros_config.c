@@ -69,6 +69,8 @@ static const DavrosCfgKey g_schema[] = {
     { "cors-origin",     DAVROS_CFG_LIST,   "server", "Allowed CORS origins", NULL, 0, 0, 0 },
     { "api-key",         DAVROS_CFG_STRING, "server", "Require this bearer token", NULL, 0, 0, 1 },
     { "metrics",         DAVROS_CFG_BOOL,   "server", "Expose /metrics", NULL, 0, 0, 0 },
+    { "tls-cert",        DAVROS_CFG_STRING, "server", "Serve HTTPS with this PEM certificate chain (with tls-key)", NULL, 0, 0, 0 },
+    { "tls-key",         DAVROS_CFG_STRING, "server", "PEM private key of tls-cert", NULL, 0, 0, 0 },
     { "debug-endpoints", DAVROS_CFG_BOOL,   "server", "Expose /debug/{procs,loops,trace,runtime,tail,dump} (libxtc runtime state)", NULL, 0, 0, 0 },
     { "queue-size",      DAVROS_CFG_INT,    "server", "Requests that may wait for the generation slot", NULL, 0, 1048576, 0 },
     { "queue-timeout",   DAVROS_CFG_INT,    "server", "Seconds a queued request waits", NULL, 0, 86400, 0 },

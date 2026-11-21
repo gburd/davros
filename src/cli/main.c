@@ -1249,6 +1249,10 @@ int main(int argc, char **argv) {
             (args.max_tokens_limit > 0 && args.max_tokens_limit < p.seq_len)
                 ? args.max_tokens_limit : p.seq_len;
         if (args.static_dir) api_ctx.server_config.static_dir = strdup(args.static_dir);
+        if (args.tls_cert) {
+            api_ctx.server_config.tls_cert = strdup(args.tls_cert);
+            api_ctx.server_config.tls_key = strdup(args.tls_key);
+        }
         if (args.vision_path && args.proj_path) {
             api_ctx.server_config.vision_path = strdup(args.vision_path);
             api_ctx.server_config.proj_path   = strdup(args.proj_path);
@@ -1283,6 +1287,7 @@ int main(int argc, char **argv) {
         if (api_err != TN_OK) {
             fprintf(stderr, "Error: Failed to start API server on port %d: %s\n",
                     args.server_port, tn_error_str(api_err));
+            exit_code = 1;
         }
         device_teardown(&api_ctx);   /* after the engine stopped */
         davros_rt_shutdown();

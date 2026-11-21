@@ -5,6 +5,13 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-21.
 
+### 2026-11-21 — A server that could not start exited 0
+
+- `davros --server` printed "Failed to start API server" (a busy port, and now a bad
+  `--tls-cert`) and returned 0, so a service manager or script saw success. Found writing
+  tests/e2e_tls.sh's bad-certificate check.
+- Fix: main.c sets exit code 1 when `api_server_run`/`api_server_start` fails.
+- Prevention: an e2e check of a refused start tests the exit code, not only the message.
 ### 2026-11-21 — Streamed text split UTF-8 characters
 
 - The generation session delivered each token's decoded bytes as they came. Byte-level BPE

@@ -132,6 +132,7 @@
 #include <xtc_res.h>
 #include <xtc_slab.h>
 #include <xtc_sync.h>
+#include <xtc_tls.h>
 
 #include <unistd.h>
 #include <pthread.h>
@@ -188,6 +189,7 @@ typedef struct {
     ApiContext *ctx;
     int64_t     dl;
     int         finished;       /* handle_connection returned (not unwound) */
+    int         tls;            /* a TLS session is attached to fd (conn_io) */
     /* The request's public id ("chatcmpl-...", "cmpl-...") once known, ""
      * before. xtc_proc_userdata() of the request proc points here, so any
      * code on the proc can name the request (req_log). */
@@ -2907,6 +2909,15 @@ static void request_exited(void *arg) {
     free(c);
 }
 
+/* Recovery-tracked: frees the connection's TLS session before libxtc closes
+ * the tracked fd (LIFO) after a fault or a kill. On the normal path
+ * request_main has already freed it, and this does nothing. */
+static void request_tls_release(void *arg) {
+    Conn *c = (Conn *)arg;
+    if (c->tls) conn_tls_close(c->fd);
+    c->tls = 0;
+}
+
 static void request_main(void *arg) {
     Conn *c = (Conn *)arg;
     ApiContext *ctx = c->ctx;
@@ -2928,10 +2939,16 @@ static void request_main(void *arg) {
     /* Recovery runs LIFO: this scope's finalizer before the fd close. */
     xtc_scope_t *sc = xtc_scope_enter();
     if (sc && xtc_scope_defer(sc, request_release, c) != XTC_OK) { xtc_scope_leave(sc); sc = NULL; }
-    handle_connection(c);
+    /* --tls-cert: the handshake runs here, on the connection's own proc,
+     * within --client-timeout; a client that is not TLS fails it and is
+     * closed. */
+    if (ctx->tls && xtc_proc_recovery_track(request_tls_release, c) == XTC_OK)
+        c->tls = conn_tls_accept(ctx->tls, c->fd, io_deadline(ctx)) == 0;
+    if (!ctx->tls || c->tls) handle_connection(c);
     c->finished = 1;
     if (sc) xtc_scope_leave(sc);
     else request_release(c);    /* no scope (registry full): the normal path still frees */
+    request_tls_release(c);
     (void)xtc_proc_recovery_untrack_fd(c->fd);
     xtc_net_close(c->fd);
     if (!hooked) request_exited(c);
@@ -3421,6 +3438,12 @@ void api_context_init(ApiContext *ctx,
 
 static void start_parallel(ApiContext *ctx);
 
+/* After the last connection: xtc_tls_ctx_destroy needs every session gone. */
+static void tls_ctx_free(ApiContext *ctx) {
+    xtc_tls_ctx_destroy(ctx->tls);
+    ctx->tls = NULL;
+}
+
 /* Everything before the app: the socket, the gate, caches, the engine's
  * tables, the batch core and the device threads. */
 static TernaryError server_setup(int port, ApiContext *ctx) {
@@ -3447,17 +3470,44 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     mcaps.mem_bytes = 0;
     (void)xtc_res_init(&ctx->req_mem, &mcaps);
 
+    /* --tls-cert/--tls-key: loaded here so a bad or mismatched pair stops
+     * the start with an error instead of failing every handshake. */
+    if (ctx->server_config.tls_cert && !ctx->tls) {
+        if (!conn_tls_available()) {
+            fprintf(stderr, "Error: --tls-cert: this build has no TLS (rebuild with OpenSSL's "
+                            "headers installed, or make TLS=1)\n");
+            (void)xtc_res_attach_net(NULL);
+            return TN_ERR_UNSUPPORTED;
+        }
+        xtc_tls_opts_t topts = XTC_TLS_OPTS_INIT;
+        topts.cert_file = ctx->server_config.tls_cert;
+        topts.key_file = ctx->server_config.tls_key;
+        topts.min_version = XTC_TLS_VER_12;
+        topts.alpn_protos = "\x08http/1.1";
+        int trc = xtc_tls_ctx_create(XTC_TLS_SERVER, &topts, &ctx->tls);
+        if (trc != XTC_OK) {
+            fprintf(stderr, "Error: --tls-cert %s / --tls-key %s: %s (want a PEM certificate "
+                            "chain and its matching PEM private key)\n",
+                    ctx->server_config.tls_cert, ctx->server_config.tls_key, xtc_strerror(trc));
+            ctx->tls = NULL;
+            (void)xtc_res_attach_net(NULL);
+            return TN_ERR_INVALID_ARGS;
+        }
+    }
+
     /* Bind to loopback only — not exposed to the network. Bound here, on the
      * caller's thread, so a busy port is reported synchronously. */
     xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
     int fd = -1;
     int rc = xtc_net_listen(XTC_NET_INET, "127.0.0.1", port, &to, &fd);
     if (rc != XTC_OK) {
+        tls_ctx_free(ctx);
         (void)xtc_res_attach_net(NULL);
         return rc == XTC_E_INVAL ? TN_ERR_SOCKET_BIND : TN_ERR_SOCKET_CREATE;
     }
     ctx->server_fd = fd;
     if (xtc_gate_create(&ctx->req_gate) != XTC_OK) {
+        tls_ctx_free(ctx);
         xtc_net_close(ctx->server_fd);
         ctx->server_fd = -1;
         (void)xtc_res_attach_net(NULL);
@@ -3495,6 +3545,7 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     start_parallel(ctx);
     sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
     if (start_devices(ctx) != 0) {
+        tls_ctx_free(ctx);
         xtc_gate_destroy(ctx->req_gate);
         ctx->req_gate = NULL;
         xtc_net_close(ctx->server_fd);
@@ -3515,6 +3566,7 @@ static void setup_undo(ApiContext *ctx) {
     stop_devices(ctx);
     xtc_gate_destroy(ctx->req_gate);
     ctx->req_gate = NULL;
+    tls_ctx_free(ctx);
     xtc_net_close(ctx->server_fd);
     ctx->server_fd = -1;
     (void)xtc_res_attach_net(NULL);
@@ -3593,18 +3645,19 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
 }
 
 static void print_endpoints(int port, const ApiContext *ctx) {
-    printf("[API] Server listening on http://127.0.0.1:%d\n", port);
+    const char *sch = ctx->tls ? "https" : "http";
+    printf("[API] Server listening on %s://127.0.0.1:%d\n", sch, port);
     printf("[API] Endpoints:\n");
-    printf("[API]   GET  http://127.0.0.1:%d/v1/models\n", port);
-    printf("[API]   POST http://127.0.0.1:%d/v1/chat/completions\n", port);
-    printf("[API]   POST http://127.0.0.1:%d/v1/chat/completions/cancel\n", port);
-    printf("[API]   GET  http://127.0.0.1:%d/health\n", port);
-    printf("[API]   GET  http://127.0.0.1:%d/docs\n", port);
+    printf("[API]   GET  %s://127.0.0.1:%d/v1/models\n", sch, port);
+    printf("[API]   POST %s://127.0.0.1:%d/v1/chat/completions\n", sch, port);
+    printf("[API]   POST %s://127.0.0.1:%d/v1/chat/completions/cancel\n", sch, port);
+    printf("[API]   GET  %s://127.0.0.1:%d/health\n", sch, port);
+    printf("[API]   GET  %s://127.0.0.1:%d/docs\n", sch, port);
     if (ctx->server_config.web_ui != WEBUI_MODE_OFF)
-        printf("[API]   GET  http://127.0.0.1:%d/  (web chat UI%s)\n", port,
+        printf("[API]   GET  %s://127.0.0.1:%d/  (web chat UI%s)\n", sch, port,
                ctx->server_config.static_dir ? ", served from disk" : "");
     if (ctx->server_config.metrics.enabled)
-        printf("[API]   GET  http://127.0.0.1:%d/metrics\n", port);
+        printf("[API]   GET  %s://127.0.0.1:%d/metrics\n", sch, port);
     if (ctx->server_config.cors.enabled)
         printf("[API]   CORS enabled (%d allowed origin%s)\n", ctx->server_config.cors.num_origins,
                ctx->server_config.cors.num_origins == 1 ? "" : "s");
@@ -3722,6 +3775,7 @@ static void server_teardown(ApiContext *ctx) {
     /* No proc is left to enter or leave it. */
     xtc_gate_destroy(ctx->req_gate);
     ctx->req_gate = NULL;
+    tls_ctx_free(ctx);   /* no connection is left either */
     /* No fiber is left, so the device thread finishes its job (if any) and
      * stops before main frees the model: the 2026-10-22 shutdown
      * use-after-free cannot happen. */

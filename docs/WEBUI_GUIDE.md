@@ -260,7 +260,9 @@ engine mailbox depth and loop stalls; the most connections open at once
 both from libxtc's socket accountant. Each connection is served on its own; up to
 `--max-connections` (default 256) are open at once and more wait until one closes. A connection
 whose client sends nothing, or reads nothing of a reply, for `--client-timeout` seconds (default
-30) is closed. On SIGINT/SIGTERM the server stops generating: running requests end with
+30) is closed. With `--tls-cert cert.pem --tls-key key.pem` the server answers HTTPS
+(TLS 1.2+) on the same port instead of HTTP; the handshake has the same `--client-timeout`, and
+a plain-HTTP client on that port is closed without an answer. On SIGINT/SIGTERM the server stops generating: running requests end with
 `finish_reason: cancelled` and the text so far, and queued ones get `503`.
 
 If the scheduler crashes, the server restarts it without dropping connections: requests that

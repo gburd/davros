@@ -68,6 +68,8 @@ typedef struct {
     int           debug_endpoints;
     WebUiMode     web_ui;
     char         *static_dir;  /* --static-dir: serve UI from disk instead of the embedded bundle */
+    char         *tls_cert;    /* --tls-cert: PEM certificate chain; set = HTTPS only */
+    char         *tls_key;     /* --tls-key: PEM private key of tls_cert */
     /* Phase 22.2: image uploads via the web UI's image_url content parts.
      * Mirrors CliArgs.vision_path/proj_path — NULL means vision is disabled
      * for --server mode, matching the CLI's own --image/--vision/--proj

@@ -167,7 +167,27 @@ XTC_LIB   := $(XTC_BUILD)/libxtc.a
 # --with-accel=auto (Linux): xtc_accel_wait_fence parks the engine's
 # fence-waiter proc on the GPU step's sync_file. Without it (other OSes) the
 # call is XTC_E_NOSYS and the device thread waits for the GPU itself.
-XTC_CONF  := --with-tls=none $(if $(filter Linux,$(UNAME_S)),--with-accel=auto --with-io-backend=epoll,--with-accel=no)
+XTC_CONF  := $(if $(filter Linux,$(UNAME_S)),--with-accel=auto --with-io-backend=epoll,--with-accel=no)
+# HTTPS (--tls-cert/--tls-key): libxtc's xtc_tls on OpenSSL, when pkg-config
+# finds it (TLS=auto); TLS=0 builds without it, TLS=1 fails without it. The
+# libdir goes in the rpath for hosts (Nix) whose loader does not search it.
+TLS ?= auto
+ifeq ($(TLS),0)
+TLS_ON :=
+else
+TLS_ON := $(shell pkg-config --exists openssl 2>/dev/null && echo 1)
+ifeq ($(TLS)$(TLS_ON),1)
+$(error TLS=1 but pkg-config cannot find openssl (set PKG_CONFIG_PATH, or TLS=0))
+endif
+endif
+ifeq ($(TLS_ON),1)
+TLS_CPPFLAGS := $(shell pkg-config --cflags openssl)
+TLS_LIBDIR   := $(shell pkg-config --variable=libdir openssl)
+TLS_LIBS     := $(shell pkg-config --libs openssl) $(if $(TLS_LIBDIR),-Wl$(comma)-rpath$(comma)$(TLS_LIBDIR))
+XTC_CONF     += --with-tls=openssl
+else
+XTC_CONF     += --with-tls=none
+endif
 # make XTC_SCHED_POLICY=1: libxtc with --enable-sched-policy (xtc_batch,
 # xtc_sched lane policies). It changes the run queue's pop path of every
 # loop, so it stays off until measured (docs/reports/libxtc-sched-policy-*).
@@ -178,14 +198,15 @@ endif
 XTC_INC   := -isystem $(XTC_SRC)/src/inc -isystem $(XTC_BUILD)
 XTC_CFLAGS = $(filter-out -std=% -W% -I% -D% -MMD -MP -isystem $(XTC_SRC)/src/inc $(XTC_BUILD),$(CFLAGS))
 CFLAGS_COMMON += $(XTC_INC)
-LDFLAGS_XTC = $(XTC_LIB)
+LDFLAGS_XTC = $(XTC_LIB) $(TLS_LIBS)
 
 $(XTC_SRC)/dist/configure:
 	@echo "libxtc sources missing: run  git submodule update --init third_party/libxtc" >&2; exit 1
 
 $(XTC_LIB): $(XTC_SRC)/dist/configure
 	@mkdir -p $(XTC_BUILD)
-	cd $(XTC_BUILD) && CC="$(CC)" CFLAGS="$(XTC_CFLAGS)" LDFLAGS="$(filter -fsanitize=%,$(XTC_CFLAGS))" \
+	cd $(XTC_BUILD) && CC="$(CC)" CFLAGS="$(XTC_CFLAGS)" CPPFLAGS="$(TLS_CPPFLAGS)" \
+	    LDFLAGS="$(filter -fsanitize=%,$(XTC_CFLAGS)) $(TLS_LIBS)" \
 	    $(abspath $(XTC_SRC))/dist/configure $(XTC_CONF) > configure.log 2>&1 || \
 	    { tail -20 configure.log >&2; exit 1; }
 	$(MAKE) -C $(XTC_BUILD) libxtc.a > $(XTC_BUILD)/make.log 2>&1 || { tail -20 $(XTC_BUILD)/make.log >&2; exit 1; }
@@ -224,7 +245,7 @@ BUILD_STAMP := build/.variant
 HOST_ISA := $(shell $(CC) -march=native -dM -E - </dev/null 2>/dev/null | \
 	grep -E '__(AVX|SSE|FMA|F16C|BMI|AMX|ARM_FEATURE)' | sort | cksum | cut -d' ' -f1)
 VARIANT_ID = $(1) cc=$(notdir $(CC)) cxx=$(notdir $(CXX)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) \
-	sched=$(XTC_SCHED_POLICY)
+	sched=$(XTC_SCHED_POLICY) tls=$(TLS_ON)
 define ensure_variant
 	@mkdir -p build
 	@if [ -f $(BUILD_STAMP) ] && [ "$$(cat $(BUILD_STAMP))" != "$(call VARIANT_ID,$(1))" ]; then \
@@ -247,9 +268,13 @@ debug:
 # Forces the VNNI per-file flags ON (the build host may lack VNNI) and compiles
 # simd_dispatch.c with all branches present; runtime CPUID dispatch keeps it safe
 # on CPUs that lack a given tier. See the per-file ISA rules below.
+# TLS=$(DIST_TLS): the released binary does not link libssl by default, so it
+# runs on a stock image without OpenSSL (the release's verify-clean job);
+# packagers that ship OpenSSL build with DIST_TLS=auto.
+DIST_TLS ?= 0
 dist:
 	$(call ensure_variant,dist)
-	$(MAKE) CFLAGS="$(CFLAGS_DIST)" CXXFLAGS="$(CXXFLAGS_DIST)" LDFLAGS="$(LDFLAGS_DIST)" \
+	$(MAKE) CFLAGS="$(CFLAGS_DIST)" CXXFLAGS="$(CXXFLAGS_DIST)" LDFLAGS="$(LDFLAGS_DIST)" TLS=$(DIST_TLS) \
 	        _HAS_AVXVNNI=1 _HAS_AVX512VNNI=1 DISPATCH_DEFS=-DTN_FORCE_DISPATCH_ALL all
 
 # Build all object files without linking (useful when main.c doesn't exist yet)
