@@ -37,19 +37,25 @@
 #define Q5_1_BYTES 24
 #define Q8_0_BYTES 34
 
-/* 256-bit vpdpbusd: the EVEX form needs AVX512VNNI + AVX512VL, the VEX
- * form AVX-VNNI (Alder Lake and later client cores, no AVX-512; 2026-11-20).
- * Both compute the same thing; tn_q8_0_act_vnni_ok() checks that the CPU
- * has the one compiled in. */
-#if TN_HAS_AVX2 && TN_HAS_AVX512VNNI && defined(__AVX512VL__)
+/* 256-bit vpdpbusd comes in two encodings: EVEX (AVX512VNNI + AVX512VL) and
+ * VEX (AVX-VNNI: Alder Lake and later client cores, which lack AVX-512).
+ * Both compute the same thing.  The kernels that use it carry their ISA in a
+ * target attribute (q8_0_act_vnni.inc, compiled once per encoding), so a
+ * build at the AVX2 baseline (`make dist`) has them too, and
+ * tn_q8_0_act_vnni_ok() picks the one the CPU runs. */
+#if TN_HAS_AVX2 && defined(__x86_64__) && \
+    ((defined(__clang__) && __clang_major__ >= (defined(__apple_build_version__) ? 13 : 12)) || \
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
 #  define Q8A_HAS_VNNI 1
-#  define q8a_dpbusd(acc, u, s) _mm256_dpbusd_epi32((acc), (u), (s))
-#elif TN_HAS_AVX2 && TN_HAS_AVXVNNI
-#  define Q8A_HAS_VNNI 2
-#  define q8a_dpbusd(acc, u, s) _mm256_dpbusd_avx_epi32((acc), (u), (s))
 #else
 #  define Q8A_HAS_VNNI 0
 #endif
+#define Q8A_VNNI_EVEX 1
+#define Q8A_VNNI_VEX  2
+
+/* Rows x tokens of Q8_0 dots per register tile (Q8T_R x Q8T_T accumulators). */
+#define Q8T_R 4
+#define Q8T_T 4
 
 static inline float q8a_f16(const uint8_t *p) {
     uint16_t h;
@@ -88,7 +94,10 @@ int tn_q8_0_act_vnni_ok(void) {
         env = (e && e[0] == '0') ? 0 : 1;
     }
     const TnCpuFeatures *f = tn_cpu_features_detect();
-    return (env && (Q8A_HAS_VNNI == 1 ? f->avx512vnni : f->avx_vnni)) ? 1 : 0;
+    if (!env) return 0;
+    if (f->avx512vnni) return Q8A_VNNI_EVEX;
+    if (f->avx_vnni) return Q8A_VNNI_VEX;
+    return 0;
 #else
     return 0;
 #endif
@@ -177,6 +186,36 @@ static inline float q8a_hsum8(__m256 v) {
 static inline __m256i q8a_dot_us(__m256i u, __m256i s) {
     return _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1));
 }
+static inline int32_t q8a_hsum_i32(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    return _mm_cvtsi128_si32(s);
+}
+/* 8 int32 vectors -> one vector of their 8 horizontal sums, in order. */
+static inline __m256i q8a_reduce8(const __m256i v[8]) {
+    const __m256i ab = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+    const __m256i cd = _mm256_hadd_epi32(_mm256_hadd_epi32(v[4], v[5]), _mm256_hadd_epi32(v[6], v[7]));
+    return _mm256_add_epi32(_mm256_permute2x128_si256(ab, cd, 0x20),
+                            _mm256_permute2x128_si256(ab, cd, 0x31));
+}
+#endif
+
+#if Q8A_HAS_VNNI
+#  define Q8A_VNNI_FN(name) q8a_##name##_evex
+#  define Q8A_VNNI_TARGET __attribute__((target("avx512vnni,avx512vl,avx2,fma,f16c")))
+#  define Q8A_DPBUSD(acc, u, s) _mm256_dpbusd_epi32((acc), (u), (s))
+#  include "q8_0_act_vnni.inc"
+#  undef Q8A_VNNI_FN
+#  undef Q8A_VNNI_TARGET
+#  undef Q8A_DPBUSD
+#  define Q8A_VNNI_FN(name) q8a_##name##_vex
+#  define Q8A_VNNI_TARGET __attribute__((target("avxvnni,avx2,fma,f16c")))
+#  define Q8A_DPBUSD(acc, u, s) _mm256_dpbusd_avx_epi32((acc), (u), (s))
+#  include "q8_0_act_vnni.inc"
+#  undef Q8A_VNNI_FN
+#  undef Q8A_VNNI_TARGET
+#  undef Q8A_DPBUSD
 #endif
 
 /* ── NEON helpers (2026-11-20) ─────────────────────────────────────────────
@@ -281,24 +320,11 @@ float tn_dot_q4_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
 float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
 #if TN_HAS_AVX2
     __m256 acc = _mm256_setzero_ps();
-    float corr = 0.0f;
 #  if Q8A_HAS_VNNI
-    if (vnni) {
-        const __m256i hb = _mm256_set1_epi8(0x10);
-        for (int b = 0; b < nb; b++) {
-            const uint8_t *blk = row + (size_t)b * Q5_0_BYTES;
-            const float dw = q8a_f16(blk);
-            const __m256i u = _mm256_or_si256(q8a_nibbles32(blk + 6),
-                                              _mm256_and_si256(q8a_bits32(blk + 2), hb));
-            const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
-            const __m256i p = q8a_dpbusd(_mm256_setzero_si256(), u, qa);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * a[b].d), _mm256_cvtepi32_ps(p), acc);
-            corr += dw * a[b].s;
-        }
-        return q8a_hsum8(acc) - 16.0f * corr;
-    }
+    if (vnni == Q8A_VNNI_EVEX) return q8a_dot_q5_0_evex(row, a, nb);
+    if (vnni == Q8A_VNNI_VEX)  return q8a_dot_q5_0_vex(row, a, nb);
 #  endif
-    (void)vnni; (void)corr;
+    (void)vnni;
     const __m256i hf = _mm256_set1_epi8((char)0xF0);
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * Q5_0_BYTES;
@@ -342,6 +368,10 @@ float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
 float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
     float mins = 0.0f;
 #if TN_HAS_AVX2
+#  if Q8A_HAS_VNNI
+    if (vnni == Q8A_VNNI_EVEX) return q8a_dot_q5_1_evex(row, a, nb);
+    if (vnni == Q8A_VNNI_VEX)  return q8a_dot_q5_1_vex(row, a, nb);
+#  endif
     __m256 acc = _mm256_setzero_ps();
     const __m256i hb = _mm256_set1_epi8(0x10);
     for (int b = 0; b < nb; b++) {
@@ -350,12 +380,7 @@ float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
         const __m256i u = _mm256_or_si256(q8a_nibbles32(blk + 8),
                                           _mm256_and_si256(q8a_bits32(blk + 4), hb));
         const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
-        __m256i p;
-#  if Q8A_HAS_VNNI
-        if (vnni) p = q8a_dpbusd(_mm256_setzero_si256(), u, qa);
-        else
-#  endif
-        p = q8a_dot_us(u, qa);
+        const __m256i p = q8a_dot_us(u, qa);
         acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * a[b].d), _mm256_cvtepi32_ps(p), acc);
         mins += mw * a[b].s;
     }
@@ -396,30 +421,21 @@ float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
  * the same bits, so a token's result does not depend on the kernel or the
  * batch that computed it. (The per-lane float accumulation before this is
  * not reproducible by a tile kernel that reduces per block.) */
-#if TN_HAS_AVX2
-static inline int32_t q8a_hsum_i32(__m256i v) {
-    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
-    return _mm_cvtsi128_si32(s);
-}
-#endif
 
 float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
     float acc = 0.0f;
 #if TN_HAS_AVX2
+#  if Q8A_HAS_VNNI
+    if (vnni == Q8A_VNNI_EVEX) return q8a_dot_q8_0_evex(row, a, nb);
+    if (vnni == Q8A_VNNI_VEX)  return q8a_dot_q8_0_vex(row, a, nb);
+#  endif
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * Q8_0_BYTES;
         const __m256i qw = _mm256_loadu_si256((const __m256i *)(blk + 2));
         const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
         const __m256i ax = _mm256_sign_epi8(qw, qw);
         const __m256i sy = _mm256_sign_epi8(qa, qw);
-        __m256i p;
-#  if Q8A_HAS_VNNI
-        if (vnni) p = q8a_dpbusd(_mm256_setzero_si256(), ax, sy);
-        else
-#  endif
-        p = q8a_dot_us(ax, sy);
+        const __m256i p = q8a_dot_us(ax, sy);
         acc = fmaf(q8a_f16(blk) * a[b].d, (float)q8a_hsum_i32(p), acc);
     }
 #else
@@ -457,21 +473,15 @@ typedef struct {
  * per row and block, in tn_dot_q8_0_q8_0's order (bit-identical to it). */
 static void q8_0_rows4(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBlock *a,
                        int nb, int vnni, float *out) {
+#  if Q8A_HAS_VNNI
+    if (vnni == Q8A_VNNI_EVEX) { q8a_rows4_evex(row0, row_bytes, a, nb, out); return; }
+    if (vnni == Q8A_VNNI_VEX)  { q8a_rows4_vex(row0, row_bytes, a, nb, out); return; }
+#  endif
     __m128 acc = _mm_setzero_ps();
     for (int b = 0; b < nb; b++) {
         const uint8_t *bk = row0 + (size_t)b * Q8_0_BYTES;
         const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
         __m256i p[4];
-#  if Q8A_HAS_VNNI
-        if (vnni) {
-            const __m256i off = _mm256_set1_epi8((char)0x80);
-            const __m256i nc = _mm256_sub_epi32(_mm256_setzero_si256(),
-                                                q8a_dpbusd(_mm256_setzero_si256(), off, qa));
-            for (int r = 0; r < 4; r++)
-                p[r] = q8a_dpbusd(nc, _mm256_xor_si256(
-                           _mm256_loadu_si256((const __m256i *)(bk + (size_t)r * row_bytes + 2)), off), qa);
-        } else
-#  endif
         for (int r = 0; r < 4; r++) {
             const __m256i qw = _mm256_loadu_si256((const __m256i *)(bk + (size_t)r * row_bytes + 2));
             p[r] = q8a_dot_us(_mm256_sign_epi8(qw, qw), _mm256_sign_epi8(qa, qw));
@@ -632,30 +642,22 @@ static void q8a_amx_task(void *arg, int thread_id, int start, int end) {
     tn_q8_0_amx_end();
 }
 
-/* Rows x tokens of Q8_0 dots per register tile (Q8T_R x Q8T_T accumulators). */
-#define Q8T_R 4
-#define Q8T_T 4
-
 #if TN_HAS_AVX2
-/* 8 int32 vectors -> one vector of their 8 horizontal sums, in order. */
-static inline __m256i q8a_reduce8(const __m256i v[8]) {
-    const __m256i ab = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
-    const __m256i cd = _mm256_hadd_epi32(_mm256_hadd_epi32(v[4], v[5]), _mm256_hadd_epi32(v[6], v[7]));
-    return _mm256_add_epi32(_mm256_permute2x128_si256(ab, cd, 0x20),
-                            _mm256_permute2x128_si256(ab, cd, 0x31));
-}
-
 /* Q8T_R weight rows x Q8T_T tokens of tn_dot_q8_0_q8_0 at once (2026-11-11):
  * each weight block is loaded, its scale converted and its sign/offset form
  * made once for Q8T_T tokens, and each activation block once for Q8T_R rows.
  * Block-exact (2026-11-14): the 16 pairs' int32 block sums are reduced
  * across lanes per block (two reduce8), then scaled with one fma per pair
  * and block, in tn_dot_q8_0_q8_0's order, so each result is bit-identical
- * to it. The VNNI form offsets the weights to unsigned (w ^ 0x80 = w + 128)
- * and starts each dpbusd at -128 * the activation lane sums, which leaves
- * the exact signed sum without the per-pair sign step. */
+ * to it. The VNNI form (q8_0_act_vnni.inc) offsets the weights to unsigned
+ * (w ^ 0x80 = w + 128) and starts each dpbusd at -128 * the activation lane
+ * sums, which leaves the exact signed sum without the per-pair sign step. */
 static void q8_0_tile(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBlock *act0,
                       int nb, int vnni, float *out, size_t out_stride) {
+#  if Q8A_HAS_VNNI
+    if (vnni == Q8A_VNNI_EVEX) { q8a_tile_evex(row0, row_bytes, act0, nb, out, out_stride); return; }
+    if (vnni == Q8A_VNNI_VEX)  { q8a_tile_vex(row0, row_bytes, act0, nb, out, out_stride); return; }
+#  endif
     /* Pair (r, t) is lane 4 * (r % 2) + t of acc[r / 2]. */
     __m256 acc[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
     for (int b = 0; b < nb; b++) {
@@ -671,19 +673,6 @@ static void q8_0_tile(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBloc
             da[t] = ab->d;
             qa[t] = _mm256_loadu_si256((const __m256i *)ab->qs);
         }
-#  if Q8A_HAS_VNNI
-        if (vnni) {
-            const __m256i off = _mm256_set1_epi8((char)0x80);
-            __m256i nc[Q8T_T];
-            for (int t = 0; t < Q8T_T; t++)
-                nc[t] = _mm256_sub_epi32(_mm256_setzero_si256(),
-                                         q8a_dpbusd(_mm256_setzero_si256(), off, qa[t]));
-            for (int r = 0; r < Q8T_R; r++) {
-                const __m256i uw = _mm256_xor_si256(qw[r], off);
-                for (int t = 0; t < Q8T_T; t++) p[r * Q8T_T + t] = q8a_dpbusd(nc[t], uw, qa[t]);
-            }
-        } else
-#  endif
         for (int r = 0; r < Q8T_R; r++) {
             const __m256i ax = _mm256_sign_epi8(qw[r], qw[r]);
             for (int t = 0; t < Q8T_T; t++) p[r * Q8T_T + t] = q8a_dot_us(ax, _mm256_sign_epi8(qa[t], qw[r]));

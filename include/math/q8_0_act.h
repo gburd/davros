@@ -37,16 +37,17 @@ typedef struct {
 void tn_quantize_q8_0_act(TnQ8_0ActBlock *out, const float *x, int n_blocks);
 
 /* Row dots: row = n_blocks weight blocks of the named GGUF type.
- * vnni != 0 selects the AVX-512 VNNI (256-bit, EVEX) path when it was
- * compiled in; callers pass tn_q8_0_act_vnni_ok() evaluated on the main
- * thread (the runtime-verified CPU flag — see cpu_features.c). */
+ * vnni selects the vpdpbusd path: callers pass tn_q8_0_act_vnni_ok()
+ * evaluated on the main thread (0 = AVX2/NEON/scalar; otherwise which
+ * encoding, EVEX or VEX, the CPU runs), never a value of their own. */
 float tn_dot_q4_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
 float tn_dot_q4_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
 float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
 float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
 float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
 
-/* 1 when the VNNI paths above are compiled in AND the CPU verified them. */
+/* Nonzero when the VNNI paths above are compiled in and the CPU runs one of
+ * them (the value names the encoding); 0 otherwise. */
 int tn_q8_0_act_vnni_ok(void);
 
 /* out[d] = W x for a d x n weight of GGUF type gguf_type (GGUF_TYPE_Q4_0,

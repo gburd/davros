@@ -17,6 +17,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- The released (`make dist`) x86-64 binary runs the Q8_0, Q5_0 and Q5_1 integer kernels with VNNI (AVX-VNNI or AVX-512 VNNI) when the CPU has it, as a `-march=native` build does; before, only native builds had those forms. A 501-token SmolLM2-1.7B Q8_0 prompt on 6 P-cores of an i7-12800H: 3.8-4.9 s instead of 4.3-7.3 s.
 - Q2_K, Q3_K and Q5_K projection weights stay in the file's format and run integer kernels instead of being expanded to F32 at load: SmolLM2-1.7B Q2_K takes 1.1 GB of RAM instead of 7.4 GB and decodes at 46.7 tok/s instead of 8.8 on floki (Q3_K_M: 1.6 GB instead of 5.6, 41.1 tok/s instead of 13.3).
 - Q4_0 and Q4_1 projection weights stay in the file's format and run integer kernels instead of being expanded to F32 at load: Qwen2.5-0.5B Q4_0 takes 1.2 GB of RAM instead of 2.6 GB and decodes about 3x faster (floki 33.5 to 100 tok/s, Cortex-X1C 19.3 to 62.5).
 - On ARM (aarch64), Q4_K and Q6_K weights run NEON integer kernels instead of scalar loops, F16 weights a NEON kernel (SmolLM2-135M F16 decode 22.8 to 58.5 tok/s), and the thread pool's workers spin between the steps of a token instead of sleeping: Qwen2.5-1.5B Q4_K_M decode on a Cortex-X1C (4 threads) went from 2.6 to 21.6 tok/s, SmolLM2-1.7B Q8_0 from 14.7 to 16.5, and a 501-token SmolLM2-1.7B Q8_0 prompt is processed at 65 tok/s instead of 39.

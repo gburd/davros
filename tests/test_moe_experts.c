@@ -118,9 +118,10 @@ static void test_q8_0_act_dots(void) {
             TEST_ASSERT(qok, "Q8_0 activation quantization within half a step");
             double ref = ref_dot(row, type, a, nb);
             for (int v = 0; v < 2; v++) {
-                float got = type == GGUF_TYPE_Q5_0 ? tn_dot_q5_0_q8_0(row, a, nb, v)
-                          : type == GGUF_TYPE_Q5_1 ? tn_dot_q5_1_q8_0(row, a, nb, v)
-                          :                          tn_dot_q8_0_q8_0(row, a, nb, v);
+                const int vn = v ? tn_q8_0_act_vnni_ok() : 0;
+                float got = type == GGUF_TYPE_Q5_0 ? tn_dot_q5_0_q8_0(row, a, nb, vn)
+                          : type == GGUF_TYPE_Q5_1 ? tn_dot_q5_1_q8_0(row, a, nb, vn)
+                          :                          tn_dot_q8_0_q8_0(row, a, nb, vn);
                 TEST_ASSERT(fabs(got - ref) <= 1e-5 * (1.0 + fabs(ref)),
                             v ? "VNNI row dot matches integer reference"
                               : "AVX2/scalar row dot matches integer reference");
