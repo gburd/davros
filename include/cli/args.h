@@ -36,6 +36,7 @@ typedef struct {
     bool ignore_eos;          /* --ignore-eos: generate exactly --max-tokens */
     int  rope_layout;         /* --rope-layout auto|norm|neox: -1 = from GGUF arch */
     char *perplexity_file;    /* --perplexity <file>: evaluate PPL, then exit */
+    char *embed_text;         /* --embed <text>: print each line's embedding, then exit */
     int  ppl_ctx;             /* --ppl-ctx <n>: tokens per chunk (512) */
     int  ppl_chunks;          /* --ppl-chunks <n>: 0 = all */
     bool verbose;

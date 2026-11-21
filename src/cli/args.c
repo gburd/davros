@@ -68,6 +68,9 @@ void print_usage(const char *prog_name) {
     printf("                      llama-perplexity method: chunks of --ppl-ctx tokens\n");
     printf("                      (default 512), second half of each chunk scored;\n");
     printf("                      --ppl-chunks N limits the chunk count).\n");
+    printf("  --embed <text>      Print the embedding of each line of text (embedding models:\n");
+    printf("                      bert, nomic-bert, a GGUF with pooling_type), one line of\n");
+    printf("                      L2-normalized floats per input, then exit.\n");
     printf("  --ignore-eos        Never sample end-of-sequence: generate exactly --max-tokens\n");
     printf("                      (fixed-length benchmarks; server default, per-request too).\n");
     printf("  --raw-prompt        Feed --prompt verbatim (BOS + text) instead of wrapping it in\n");
@@ -292,6 +295,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->ignore_eos = false;
     args->rope_layout = -1;
     args->perplexity_file = NULL;
+    args->embed_text = NULL;
     args->ppl_ctx = 512;
     args->ppl_chunks = 0;
     args->verbose = false;
@@ -446,6 +450,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->watermark_delta = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--perplexity") == 0 && i + 1 < argc) {
             args->perplexity_file = argv[++i];
+        } else if (strcmp(argv[i], "--embed") == 0 && i + 1 < argc) {
+            args->embed_text = argv[++i];
         } else if (strcmp(argv[i], "--ppl-ctx") == 0 && i + 1 < argc) {
             args->ppl_ctx = atoi(argv[++i]);
             if (args->ppl_ctx < 4) {

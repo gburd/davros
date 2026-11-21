@@ -42,6 +42,7 @@
 #include "update/update_svr.h"
 #include "math/rope.h"
 #include "eval/perplexity.h"
+#include "transformer/embed.h"
 #include "cli/model_load.h"
 #include "cli/repl.h"
 #include "cli/progress.h"
@@ -199,6 +200,60 @@ static int perplexity_mode(CliApp *app, void *arg) {
     free(text);
     free(toks);
     return rc;
+}
+
+/* --embed: each line of the text embedded as one engine job, the vectors
+ * printed one line each (llama-embedding's raw output, embd_normalize 2). */
+typedef struct {
+    const CliArgs *args;
+    const Config *p;
+    const TransformerWeights *w;
+    const MoEConfig *mc;
+    RunState *s;
+    Tokenizer *t;
+    ThreadPool *tp;
+    int rc;
+} EmbedRun;
+
+static void embed_job(EngineJob *job, void *arg) {
+    EmbedRun *er = (EmbedRun *)arg;
+    const char *text = er->args->embed_text;
+    const int cap = (int)strlen(text) + 4;
+    int *ids = (int *)malloc((size_t)cap * sizeof(int));
+    float *v = (float *)malloc((size_t)er->p->dim * sizeof(float));
+    char *line = (char *)malloc((size_t)er->p->dim * 16 + 2);
+    er->rc = ids && v && line ? 0 : 1;
+    for (const char *s0 = text; er->rc == 0 && *s0;) {
+        const char *nl = strchr(s0, '\n');
+        size_t len = nl ? (size_t)(nl - s0) : strlen(s0);
+        int n = embed_tokenize(er->p, er->t, s0, len, ids, cap);
+        if (n <= 0 || embed_ids(er->p, er->w, er->mc, er->s, ids, n, v, er->tp) != TN_OK) {
+            er->rc = 1;
+            break;
+        }
+        size_t at = 0;
+        for (int i = 0; i < er->p->dim; i++)
+            at += (size_t)snprintf(line + at, 16, "%s%.6f", i ? " " : "", (double)v[i]);
+        line[at++] = '\n';
+        line[at] = '\0';
+        (void)cli_job_emit(line, job);
+        s0 += len + (nl ? 1 : 0);
+    }
+    free(ids); free(v); free(line);
+    job->stats.finish_reason = er->rc == 0 ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+}
+
+static int embed_mode(CliApp *app, void *arg) {
+    EmbedRun *er = (EmbedRun *)arg;
+    if (!embed_supported(er->p, er->w)) {
+        fprintf(stderr, "Error: this model has no embedding output (no pooling_type)\n");
+        return 1;
+    }
+    if (cli_job_run(app, embed_job, er, NULL, stdout_piece, NULL, NULL) != 0 || er->rc != 0) {
+        fprintf(stderr, "Error: could not embed the text\n");
+        return 1;
+    }
+    return 0;
 }
 
 /* --image: the vision pipeline as the mode's first engine job (it runs the
@@ -1087,7 +1142,7 @@ int main(int argc, char **argv) {
     UpdateInfo update_info;
     memset(&update_info, 0, sizeof(update_info));
     int update_notice = 0;
-    if (!args.watermark_detect && !args.perplexity_file && !args.server_mode &&
+    if (!args.watermark_detect && !args.perplexity_file && !args.embed_text && !args.server_mode &&
         isatty(fileno(stderr))) {
         UpdateOptions uo;
         args_fill_update_options(&args, &uo);
@@ -1096,7 +1151,11 @@ int main(int argc, char **argv) {
     }
 
     /* Execution Mode */
-    if (args.perplexity_file) {
+    if (args.embed_text) {
+        EmbedRun er = { &args, &p, &w, &mc, s, &t, tp, 1 };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL };
+        exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, embed_mode, &er) : 1;
+    } else if (args.perplexity_file) {
         PplRun pr;
         memset(&pr, 0, sizeof(pr));
         pr.args = &args; pr.p = &p; pr.w = &w; pr.s = s; pr.mc = &mc; pr.t = &t; pr.tp = tp;
