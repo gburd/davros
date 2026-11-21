@@ -17,6 +17,10 @@
 - Embedding requests are exclusive engine jobs, capped at 2048 inputs and 65536 tokens (or the
   context), cancelled when the client hangs up; a server on an encoder model answers 501 to
   text generation. Batching embeddings with other work is open.
+- Backend ABI 6: `DvHost.dequant` gives the module the host's dequantizer, so the GPU converts
+  the CPU-native quants (Q4_0, Q4_1, Q5_x, Q3_K, Q2_K) to Q8_0 at upload without linking
+  gguf_quant.c; Q4_K as the target was rejected because it is exact only for Q4_K sources.
+  The Q4_K x8 repack and the VNNI kernels are chosen at run time, so the dist binary has them.
 - Backend ABI 5 (`DvPartSpec.mc`); the Vulkan module runs a fence-waiter thread for drivers that
   export no pollable fence (the L4's), and a failed wait fails the step's rows.
 

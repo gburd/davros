@@ -114,7 +114,8 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
 - The fastest SIMD path picked at startup: AVX-512 VNNI, AVX-512, AVX-VNNI, AVX2, ARM NEON/dotprod
   or scalar
 - A Vulkan GPU backend for the server (`--device vulkan`, built with `make VULKAN=1`): dense
-  models with F32, F16, Q8_0, Q4_K or Q6_K weights (Q4_K_M files run whole on the GPU), Qwen3, and
+  models with F32, F16, Q8_0, Q4_K or Q6_K weights (Q4_K_M files run whole on the GPU; Q4_0,
+  Q4_1, Q5_0, Q5_1, Q5_K, Q3_K and Q2_K are converted to Q8_0 at upload), Qwen3, and
   routed-expert MoE (Mixtral, Qwen3-MoE); `--list-devices` shows the GPUs. It is a module,
   `davros-vulkan.so`, loaded from beside the binary (or an absolute directory in
   `DAVROS_BACKEND_PATH`), so `davros` itself needs no Vulkan library. `--gpu-layers N` runs the

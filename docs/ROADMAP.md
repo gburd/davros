@@ -130,9 +130,9 @@ report §2.1) or plan item that adds it.
 | Vision-language (Qwen2.5/3-VL, Gemma 3, Pixtral, LLaVA via `mmproj`) | only the old vision path, which has to be rewritten | B21 |
 | Whisper and audio models | no | B22 |
 | Safetensors and Hugging Face checkpoints, FP8, AWQ, GPTQ, NVFP4 | no; GGUF only | 5.10 |
-| GGUF quants without a fused kernel (Q4_0, Q4_1, Q5_K, Q3_K, Q2_K, IQ*, BF16 weights) | load as F32 copies (4–8× the memory) | B23 |
-| Any model on ARM with k-quants or legacy quants | runs scalar kernels | B23 (NEON) |
-| On the GPU: shared-expert MoE (DeepSeek), MLA, Qwen3.5, Mamba, IQ quants, the 2026-11-20 families (Gemma, Phi, GPT-OSS) | refused by `vk_model_supported` (dense F32/F16/Q8_0/Q4_K/Q6_K, Qwen3 and routed-expert MoE run) | 5.2 |
+| GGUF quants without a fused kernel (IQ* except IQ2_XXS, BF16 weights) | load as F32 copies (4–8× the memory); Q4_0, Q4_1, Q5_K, Q3_K and Q2_K run natively since 2026-11-21 (Qwen2.5-0.5B Q4_0 on floki 38 → 134 tok/s) | B23 |
+| ARM | NEON dotprod kernels for every legacy and k-quant since 2026-11-21 (wixa Qwen2.5-0.5B Q4_0 11 → 63 tok/s) | i8mm/SVE |
+| On the GPU: shared-expert MoE (DeepSeek), MLA, Qwen3.5, Mamba, IQ quants, the 2026-11-20 families (Gemma, Phi, GPT-OSS) | refused by `vk_model_supported` (dense F32/F16/Q8_0/Q4_K/Q6_K, and Q4_0/Q4_1/Q5_x/Q3_K/Q2_K converted to Q8_0 at upload; Qwen3 and routed-expert MoE run) | 5.2 |
 
 ds4 runs four families in seven fixed shapes, all MoE models with 42 GiB or more of resident
 weights (ds4 report §2).
