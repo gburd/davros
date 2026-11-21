@@ -219,7 +219,7 @@ __global__ void __launch_bounds__(GEMV_WARPS * 32)
 gemv_q8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, float *__restrict__ out, int n,
                int d, int rows, int rows_all, int r0, int acc) {
     constexpr int CNT = R * WR;
-    __shared__ int4 xs[R][Q8_KC][2];
+    __shared__ int4 xs[R][2][Q8_KC];   /* [row][half][block]: lane-consecutive 16-byte loads */
     __shared__ float xss[R][Q8_KC];
     int lane = threadIdx.x & 31;
     int j0 = (blockIdx.x * GEMV_WARPS + (threadIdx.x >> 5)) * WR;
@@ -232,20 +232,9 @@ gemv_q8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, flo
     for (int i = 0; i < CNT; i++) v[i] = 0.0f;
     for (int kb0 = 0; kb0 < nb; kb0 += Q8_KC) {
         int kn = min(Q8_KC, nb - kb0);
-        __syncthreads();
-        for (int e = threadIdx.x; e < R * Q8_KC * 2; e += blockDim.x) {
-            int r = e / (Q8_KC * 2), bb = (e / 2) % Q8_KC, hf = e % 2;
-            int4 q = make_int4(0, 0, 0, 0);
-            if (r < rows && bb < kn) q = *(const int4 *)(xr + (size_t)r * n + (size_t)(kb0 + bb) * 32 + hf * 16);
-            xs[r][bb][hf] = q;
-        }
-        for (int e = threadIdx.x; e < R * Q8_KC; e += blockDim.x) {
-            int r = e / Q8_KC, bb = e % Q8_KC;
-            xss[r][bb] = r < rows && bb < kn ? xsc[(size_t)r * nb + kb0 + bb] : 0.0f;
-        }
-        __syncthreads();
-        if (lane >= kn) continue;
-        int b = kb0 + lane;
+        /* This lane's weight blocks first: their loads are in flight
+         * while the block stages the activations. */
+        int b = kb0 + (lane < kn ? lane : 0);
         int4 w0[WR], w1[WR];
         float sw[WR];
 #pragma unroll
@@ -256,10 +245,23 @@ gemv_q8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, flo
             w1[k] = __ldg(wp + 1);
             sw[k] = __half2float(__ldg(wsc + (size_t)j * nb + b));
         }
+        __syncthreads();
+        for (int e = threadIdx.x; e < R * Q8_KC * 2; e += blockDim.x) {
+            int r = e / (Q8_KC * 2), hf = (e / Q8_KC) % 2, bb = e % Q8_KC;
+            int4 q = make_int4(0, 0, 0, 0);
+            if (r < rows && bb < kn) q = *(const int4 *)(xr + (size_t)r * n + (size_t)(kb0 + bb) * 32 + hf * 16);
+            xs[r][hf][bb] = q;
+        }
+        for (int e = threadIdx.x; e < R * Q8_KC; e += blockDim.x) {
+            int r = e / Q8_KC, bb = e % Q8_KC;
+            xss[r][bb] = r < rows && bb < kn ? xsc[(size_t)r * nb + kb0 + bb] : 0.0f;
+        }
+        __syncthreads();
+        if (lane >= kn) continue;
 #pragma unroll
         for (int r = 0; r < R; r++) {
             if (r >= rows) continue;
-            int4 a0 = xs[r][lane][0], a1 = xs[r][lane][1];
+            int4 a0 = xs[r][0][lane], a1 = xs[r][1][lane];
             float sx = xss[r][lane];
 #pragma unroll
             for (int k = 0; k < WR; k++) {
@@ -485,7 +487,10 @@ extern "C" int cu_kv_store(void *st, const float *k, const float *v, void *kc, v
  * Attention, one block per (row, KV head, split): the block's warps take
  * tiles of 32 positions in turn, lane l scoring position t0 + l against
  * every query head of the group (K read once per group), with an online
- * softmax per warp; values are added with each lane owning HD / 32 dims.
+ * softmax per warp. For the values a lane owns 8 dims (chunk dc of the
+ * row) of every PG-th position of the tile (position group pg), so each
+ * of its loads is 16 contiguous bytes and independent of the others; the
+ * position groups' sums meet in shuffles at the end.
  * The warps meet in shared memory at the end. With n_split > 1 split s
  * takes positions [s chunk, (s + 1) chunk) and writes (acc, max, sum)
  * partials that attn_reduce_kernel combines; a split past the row's
@@ -496,31 +501,13 @@ extern "C" int cu_kv_store(void *st, const float *k, const float *v, void *kc, v
 #define ATTN_WARPS 4
 #define NEG_BIG (-1e30f)
 
-template <int HD>
-static __device__ __forceinline__ void load_v(const __half *row, int lane, float *v) {
-    constexpr int DPL = HD / 32;
-    const __half *p = row + lane * DPL;
-    if (DPL == 2) {
-        float2 a = __half22float2(*(const __half2 *)p);
-        v[0] = a.x; v[1] = a.y;
-    } else if (DPL == 4) {
-        uint2 u = *(const uint2 *)p;
-        float4 a = h2x2(u.x, u.y);
-        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
-    } else {
-        uint4 u = *(const uint4 *)p;
-        float4 a = h2x2(u.x, u.y), b = h2x2(u.z, u.w);
-        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
-    }
-}
-
 template <int HD, int GM>
 __global__ void __launch_bounds__(ATTN_WARPS * 32)
 attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __half *__restrict__ vc,
             const int *__restrict__ pos, const int *__restrict__ slot, float *__restrict__ out,
             float *__restrict__ part, int nq, int nk, int max_seq, int layer, int n_layers, float scale,
             int n_split, int chunk) {
-    constexpr int DPL = HD / 32;
+    constexpr int CPR = HD / 8, PG = 32 / CPR;   /* 16-byte chunks per row; position groups */
     __shared__ float qs[GM][HD];
     __shared__ float wm[ATTN_WARPS][GM], wl[ATTN_WARPS][GM];
     __shared__ float wacc[ATTN_WARPS][GM][HD];
@@ -543,12 +530,13 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
     __syncthreads();
     size_t base = (((size_t)slot[r] * n_layers + layer) * nk + kvh) * (size_t)max_seq * HD;
     const __half *kb = kc + base, *vb = vc + base;
-    float m[GM], l[GM], acc[GM][DPL];
+    int pg = lane / CPR, dc = lane % CPR;
+    float m[GM], l[GM], acc[GM][8];
 #pragma unroll
     for (int g = 0; g < GM; g++) {
         m[g] = NEG_BIG; l[g] = 0.0f;
 #pragma unroll
-        for (int e = 0; e < DPL; e++) acc[g][e] = 0.0f;
+        for (int e = 0; e < 8; e++) acc[g][e] = 0.0f;
     }
     for (int t0 = t_beg + wi * 32; t0 < t_end; t0 += ATTN_WARPS * 32) {
         int t = t0 + lane, valid = t < t_end;
@@ -557,9 +545,9 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
         for (int g = 0; g < GM; g++) sc[g] = 0.0f;
         if (valid) {
             const uint4 *kr = (const uint4 *)(kb + (size_t)t * HD);
-#pragma unroll 4
+#pragma unroll 8
             for (int c = 0; c < HD / 8; c++) {
-                uint4 u = kr[c];
+                uint4 u = __ldg(kr + c);
                 float4 a = h2x2(u.x, u.y), b = h2x2(u.z, u.w);
 #pragma unroll
                 for (int g = 0; g < GM; g++) {
@@ -582,27 +570,42 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
             l[g] = l[g] * corr + warp_sum(p[g]);
             m[g] = mn;
 #pragma unroll
-            for (int e = 0; e < DPL; e++) acc[g][e] *= corr;
+            for (int e = 0; e < 8; e++) acc[g][e] *= corr;
         }
-        int nt = min(32, t_end - t0);
-        for (int i = 0; i < nt; i++) {
-            float v[DPL];
-            load_v<HD>(vb + (size_t)(t0 + i) * HD, lane, v);
+        /* Positions past the tile's end hold whatever the cache held (never
+         * written: maybe NaN), so they are not loaded: 0 * NaN is NaN. */
+        uint4 vv[CPR];
+#pragma unroll
+        for (int i = 0; i < CPR; i++) {
+            int t = t0 + pg + PG * i;
+            vv[i] = t < t_end ? __ldg((const uint4 *)(vb + (size_t)t * HD + dc * 8)) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int i = 0; i < CPR; i++) {
+            float4 a = h2x2(vv[i].x, vv[i].y), b = h2x2(vv[i].z, vv[i].w);
 #pragma unroll
             for (int g = 0; g < GM; g++) {
                 if (g >= G) continue;
-                float pi = __shfl_sync(0xffffffffu, p[g], i);
-#pragma unroll
-                for (int e = 0; e < DPL; e++) acc[g][e] += pi * v[e];
+                float pi = __shfl_sync(0xffffffffu, p[g], pg + PG * i);
+                acc[g][0] += pi * a.x; acc[g][1] += pi * a.y; acc[g][2] += pi * a.z; acc[g][3] += pi * a.w;
+                acc[g][4] += pi * b.x; acc[g][5] += pi * b.y; acc[g][6] += pi * b.z; acc[g][7] += pi * b.w;
             }
         }
     }
+    /* The position groups' sums: lanes dc, dc + CPR, ... hold dims dc * 8 .. + 7. */
+#pragma unroll
+    for (int o = CPR; o < 32; o <<= 1)
+#pragma unroll
+        for (int g = 0; g < GM; g++)
+#pragma unroll
+            for (int e = 0; e < 8; e++) acc[g][e] += __shfl_xor_sync(0xffffffffu, acc[g][e], o);
     if (lane == 0)
         for (int g = 0; g < GM; g++) { wm[wi][g] = m[g]; wl[wi][g] = l[g]; }
+    if (pg == 0)
 #pragma unroll
-    for (int g = 0; g < GM; g++)
+        for (int g = 0; g < GM; g++)
 #pragma unroll
-        for (int e = 0; e < DPL; e++) wacc[wi][g][lane * DPL + e] = acc[g][e];
+            for (int e = 0; e < 8; e++) wacc[wi][g][dc * 8 + e] = acc[g][e];
     __syncthreads();
     for (int i = threadIdx.x; i < G * HD; i += blockDim.x) {
         int g = i / HD, e = i % HD;
