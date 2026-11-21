@@ -52,6 +52,18 @@ Step times from `tests/test_cu_prefill.c` (`DAVROS_CU_BENCH=1`), GPU time, SmolL
 | decode, 16 rows, context 512 | 18.2 ms | 16.4 ms |
 | decode, 16 rows, context 16 | 11.4 ms | |
 
+Qwen2.5-7B-Instruct (GPU time, context 512 for decode; not served through bench_serve):
+
+| step | Q4_K_M CUDA | Q4_K_M Vulkan | Q8_0 CUDA | Q8_0 Vulkan |
+|---|---|---|---|---|
+| prefill, 512 rows | 189 ms | 258 ms | 192 ms | 277 ms |
+| decode, 1 row | 23.8 ms | 24.2 ms | 31.7 ms | 32.1 ms |
+| decode, 16 rows | 63.0 ms | 59.2 ms | 41.7 ms | 38.6 ms |
+
+Qwen2.5-7B Q8_0 fits the L4 whole with `--device cuda --parallel 4` (22.4 GB with the F16
+copies cuBLAS reads; the rest of the layers' copies are skipped when memory runs short) and
+answers the golden prompt.
+
 At 16 rows and context 512 the step is the Q8_0 GEMV (59 us per dispatch at 4 warps per block,
 about 170 GB/s of the L4's 300; not profiled again at 8) and decode attention (300 us per layer). The Vulkan module's attention is faster there
 (285 us per layer at 16 rows); its GEMV slower (51 us per dispatch with a different shape). In
