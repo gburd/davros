@@ -17,6 +17,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- `/agent` in the REPL samples with the CLI's flags (`--temperature`, `--top-p`, `--top-k`, `--seed`, penalties) as `--prompt` does; before, it used its own sampler with a time-based seed and ignored them.
 - `--perplexity` scores each chunk in batched passes of 64 tokens through the prompt path instead of one token at a time, for the models the batched forward runs (every model but Qwen3.5, Nemotron-H, which has its own row path, and runs with `--remote-layers`): Qwen2.5-1.5B Q8_0, 4 chunks of 256 tokens on 8 threads of an i7-12800H takes 22.9 s instead of 43.6 s, with the same PPL.
 - Ctrl-C during a CLI `--prompt` generation stops the generation and keeps the text printed so far (exit 0); a second Ctrl-C ends the process as before. The CLI now runs its generation on the same supervised engine and device thread as `--server`.
 - The server's stderr lines start with the seconds since boot and a level (`[12.345678901] WARN  [engine] ...`); a script that matched a line by its first character (`^\[engine\]`) must allow the prefix. CLI runs print as before.

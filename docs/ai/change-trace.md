@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-19. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-19 — Every CLI mode on a libxtc app with the engine (ROADMAP 2.8, wip/w1-cli)
+
+- `src/cli/cli_app.c` (new): the CLI's xtc_app on the main thread, with the supervised `engine`
+  proc, a cpu0 device worker and (TTY runs) the "update" xtc_svr; the mode runs on a request
+  proc and every forward pass is an exclusive engine job (`cli_job_run`, `cli_job_emit`).
+  `--prompt` (plain, best-of, MCTS, speculative), the REPL (stdin on the blocking pool),
+  `/agent`, `--perplexity` and the `--image` prefill all go through it.
+- Ctrl-C during a CLI generation cancels it through the engine (`ENGINE_CANCEL`) and keeps the
+  text; a second press ends the process. `tests/e2e_cli_cancel.sh`.
+- `/agent` lost its own forward-and-sample loop: each round is a `generate_ex` job with a
+  prefix cache, cancelled at a closed tag; tool output and memories are appended as text.
+- `update_cli.c` and its loop thread are gone; `generate()`, `generate_with_callback()`,
+  `generate_params()` and `speculative_generate()` are gone (no callers).
+- `--server` on POSIX: `api_server_run` runs the app on the main thread with
+  `xtc_app_drain_on_signal`; main's `pause()` loop is gone (`AppStart` stays for Windows and
+  the tests' `api_server_start`).
+- `--perplexity` batches each chunk through `transformer_forward_multi_ex` (64 rows, scored rows
+  only): Qwen2.5-1.5B Q8_0 4 x 256 on floki 8 threads 43.6 s -> 22.9 s, same PPL.
+- The DRAM bandwidth probe runs on the blocking pool (48 thread creations per probe -> 0).
+
 ### 2026-11-19 — L4 and c7i benchmark on libxtc 2.2 (docs/reports/serve-l4-c7i-2026-11-19.md)
 
 - AWS "breakfast" account, us-east-2: g6.xlarge (L4) then c7i.8xlarge, one at a time, both

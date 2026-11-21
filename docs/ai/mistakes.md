@@ -5,6 +5,16 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-19.
 
+### 2026-11-19 — `/agent` sampled with its own loop, ignoring the CLI's sampler flags
+
+- `run_agent_loop` had its own forward and sampling loop: argmax, top-p or a CDF walk with a
+  time seed, so `--seed`, `--top-k`, `--min-p`, penalties and `--ignore-eos` did nothing in
+  `/agent`, and tool output was injected with one `transformer_forward` per token. Found while
+  moving every CLI mode onto the engine (wip/w1-cli).
+- Fix: each agent round is a `generate_ex` engine job with the CLI's `GenerationParams`.
+- Prevention: a new generation path goes through `generate_ex` / the engine; never a private
+  sampler loop.
+
 ### 2026-11-19 — The CMake DST target linked the real batch core
 
 - `cmake -DDAVROS_DST=ON` built `dst_engine` from `tests/dst/engine.c` and every library source,
