@@ -16,6 +16,7 @@
 #include <pthread.h>
 #endif
 #if defined(__linux__)
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 #endif
@@ -262,7 +263,17 @@ static void waiter_start(VkCtx *c) {
     if (c->fence_fd_ok) return;
     pthread_mutex_init(&c->wmu, NULL);
     pthread_cond_init(&c->wcv, NULL);
-    if (pthread_create(&c->waiter, NULL, waiter_main, c) != 0) {
+    /* The mask of davros_rt_thread_create (runtime/thread_mask.c, which the
+     * module does not link): process signals go to davros' own threads,
+     * faults stay on the faulting thread. */
+    sigset_t mask, old;
+    sigfillset(&mask);
+    static const int keep[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT };
+    for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) sigdelset(&mask, keep[i]);
+    pthread_sigmask(SIG_SETMASK, &mask, &old);
+    int rc = pthread_create(&c->waiter, NULL, waiter_main, c);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (rc != 0) {
         pthread_mutex_destroy(&c->wmu);
         pthread_cond_destroy(&c->wcv);
         return;
