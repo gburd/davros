@@ -282,6 +282,7 @@ char *api_config_json(const ApiContext *ctx) {
     jb_str(&jb, ctx && ctx->spec_draft ? "draft" : ctx && ctx->server_config.spec_ngram ? "ngram" : "off");
     jb_raw(&jb, ","); jb_key(&jb, "draft_model"); jb_str(&jb, ctx && ctx->spec_draft ? ctx->draft_name : NULL);
     jb_raw(&jb, ","); jb_key(&jb, "spec_tokens"); jb_int(&jb, ctx ? ctx->server_config.spec_tokens : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "engines"); jb_int(&jb, ctx && ctx->xeng ? ctx->n_engines : 1);
     jb_raw(&jb, ","); jb_key(&jb, "kv_budget_tokens"); jb_int(&jb, ctx ? ctx->parallel_kv_budget : 0);
     jb_raw(&jb, ","); jb_key(&jb, "kv_block_tokens"); jb_int(&jb, ctx ? ctx->parallel_kv_block : 0);
     jb_raw(&jb, ","); jb_key(&jb, "max"); jb_int(&jb, DAVROS_PARALLEL_MAX);

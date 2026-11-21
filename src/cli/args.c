@@ -179,6 +179,12 @@ void print_usage(const char *prog_name) {
     printf("                      --parallel-batch is the same)\n");
     printf("  --max-seqs <N>      Requests that get tokens in one batched pass, at most;\n");
     printf("                      oldest first, the others wait (default: 0 = all of --parallel)\n");
+    printf("  --engines <N>       Run N engines, each with its own scheduler, device thread,\n");
+    printf("                      SIMD pool and KV cache, restarted on its own; a request goes\n");
+    printf("                      to the engine its first user message hashes to, so a\n");
+    printf("                      conversation's prefix stays cached (default: 1; max %d;\n", DAVROS_ENGINES_MAX);
+    printf("                      CPU models served with --parallel >= 2)\n");
+    printf("  --engine-threads <N> SIMD pool threads per engine (default: --threads / --engines)\n");
     printf("  --ui-title <name>   Brand name shown in the web UI (default: davros)\n");
     printf("  --ui-logo <m>       ascii (default: the block wordmark of --ui-title, as in the\n");
     printf("                      terminal banner; falls back to text for other letters) | text\n");
@@ -427,6 +433,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->parallel = 1;
     args->parallel_batch = 0;   /* unset: 128, or 256 with a GPU device (main.c) */
     args->max_seqs = 0;
+    args->engines = 1;
+    args->engine_threads = 0;
     args->best_of_max = BEST_OF_MAX_DEFAULT;
     args->max_n = CHAT_MAX_N_DEFAULT;
     args->reasoning_format = REASONING_FORMAT_DEEPSEEK;
@@ -682,6 +690,18 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->parallel_batch = atoi(argv[++i]);
             if (args->parallel_batch < 1 || args->parallel_batch > DAVROS_PARALLEL_BATCH_MAX) {
                 fprintf(stderr, "Error: %s must be 1..%d\n", flag, DAVROS_PARALLEL_BATCH_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--engines") == 0 && i + 1 < argc) {
+            args->engines = atoi(argv[++i]);
+            if (args->engines < 1 || args->engines > DAVROS_ENGINES_MAX) {
+                fprintf(stderr, "Error: --engines must be 1..%d\n", DAVROS_ENGINES_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--engine-threads") == 0 && i + 1 < argc) {
+            args->engine_threads = atoi(argv[++i]);
+            if (args->engine_threads < 0 || args->engine_threads > 1024) {
+                fprintf(stderr, "Error: --engine-threads must be 0..1024\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--max-seqs") == 0 && i + 1 < argc) {

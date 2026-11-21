@@ -411,26 +411,71 @@ static void handle_prompt_cache_stats(Conn *c, ApiContext *ctx, const char *extr
     send_json_heap(c, 200, api_prompt_cache_json(ctx), extra_headers);
 }
 
+/* "engine" in the app registry (engine_lookup). */
+static xtc_pid_t engine_pid(ApiContext *ctx) {
+    return engine_lookup(&ctx->engine);
+}
+
+/* --engines N: an engine beside ctx->engine, with everything a batch core
+ * needs of its own. The model's weights and tokenizer are shared. */
+typedef struct ApiEngine {
+    EngineShared sh;
+    char         name[16];     /* "engine<k>", its registry name */
+    char         dev[16];      /* "cpu<k>", its device thread */
+    RunState     slot0;
+    int          slot0_ok;
+    PrefixCache  cache;
+    PromptStore  store;
+    ThreadPool  *tp;
+    int          kid;          /* its index among the app's children */
+} ApiEngine;
+
+/* Engines serving requests: 1 + the extra ones. */
+static int engines_n(const ApiContext *ctx) {
+    return ctx->xeng ? ctx->n_engines : 1;
+}
+
+/* Engine k (0 = ctx->engine). */
+static EngineShared *engine_at(ApiContext *ctx, int k) {
+    return k == 0 ? &ctx->engine : &ctx->xeng[k - 1].sh;
+}
+
+/* The engine a job goes to. A batched job goes to the engine its first
+ * user message hashes to, so every turn of a conversation finds its prefix
+ * in one engine's cache. Exclusive jobs (best-of, tree search, images,
+ * embeddings) use the server's own run state, so they run on engine 0. */
+static EngineShared *engine_for_job(ApiContext *ctx, const EngineJob *job) {
+    int n = engines_n(ctx);
+    if (n == 1 || job->kind != ENGINE_JOB_BATCHED) return &ctx->engine;
+    const char *key = job->prompt;
+    for (int i = 0; i < job->gp.n_messages && job->gp.contents; i++)
+        if (job->gp.roles && strcmp(job->gp.roles[i], "user") == 0) { key = job->gp.contents[i]; break; }
+    return engine_at(ctx, (int)(rng_seed_from_string(key) % (unsigned long long)n));
+}
+
 /* The engine's position in app_thread_main's child array. */
 #define KID_ENGINE 0
 
 /* Engine restarts, as the app's supervisor counts them. */
 static int engine_restarts(const ApiContext *ctx) {
-    int n = 0;
-    if (ctx->app) (void)xtc_sup_child_restarts(xtc_app_supervisor(ctx->app), KID_ENGINE, &n);
-    return n;
-}
-
-/* "engine" in the app registry (engine_lookup). */
-static xtc_pid_t engine_pid(ApiContext *ctx) {
-    return engine_lookup(&ctx->engine);
+    int n = 0, total = 0;
+    if (!ctx->app) return 0;
+    (void)xtc_sup_child_restarts(xtc_app_supervisor(ctx->app), KID_ENGINE, &total);
+    for (int k = 1; ctx->xeng && k < ctx->n_engines; k++) {
+        n = 0;
+        (void)xtc_sup_child_restarts(xtc_app_supervisor(ctx->app), ctx->xeng[k - 1].kid, &n);
+        total += n;
+    }
+    return total;
 }
 
 /* POST /v1/prompt_cache/clear — drops every snapshot and the live prefix
  * record. The engine does it only when no generation holds or waits for it
  * (429 otherwise, same as a second chat request). */
 static int handle_prompt_cache_clear(Conn *c, ApiContext *ctx, const char *extra_headers) {
-    int ok = engine_call(&ctx->engine, ENGINE_CLEAR_CACHES, NULL, 5LL * 1000 * 1000 * 1000);
+    int ok = 1;
+    for (int k = 0; k < engines_n(ctx) && ok == 1; k++)
+        ok = engine_call(engine_at(ctx, k), ENGINE_CLEAR_CACHES, NULL, 5LL * 1000 * 1000 * 1000);
     if (ok != 1) {
         send_error_ex(c, ok < 0 ? 503 : 429, ok < 0 ? "Engine unavailable" : "A generation is in flight",
                       extra_headers);
@@ -527,10 +572,12 @@ static void handle_health(Conn *c, const char *extra_headers) {
 /* GET /ready — 200 while the engine accepts work; 503 while it restarts or
  * the server drains (P3). /health stays the liveness check. */
 static int handle_ready(Conn *c, ApiContext *ctx, const char *extra_headers) {
-    int up = atomic_load(&ctx->running) && !atomic_load(&ctx->engine.shutdown) &&
-             !atomic_load(&ctx->engine.hung) &&
-             !xtc_pid_is_none(engine_pid(ctx)) &&
-             !atomic_load(&ctx->engine.recovering);
+    int up = atomic_load(&ctx->running);
+    for (int k = 0; k < engines_n(ctx) && up; k++) {
+        EngineShared *sh = engine_at(ctx, k);
+        up = !atomic_load(&sh->shutdown) && !atomic_load(&sh->hung) &&
+             !xtc_pid_is_none(engine_lookup(sh)) && !atomic_load(&sh->recovering);
+    }
     if (up) {
         send_response_ex(c, 200, "application/json", "{\"status\":\"ready\"}", 0, extra_headers);
         return 200;
@@ -912,7 +959,9 @@ static void handle_cancel(Conn *c, const char *body_start, size_t body_len,
         return;
     }
     free_body(c);
-    int matched = engine_call(&ctx->engine, ENGINE_CANCEL_BY_ID, id, 5LL * 1000 * 1000 * 1000);
+    int matched = 0;
+    for (int k = 0; k < engines_n(ctx) && matched != 1; k++)
+        matched = engine_call(engine_at(ctx, k), ENGINE_CANCEL_BY_ID, id, 5LL * 1000 * 1000 * 1000);
     if (matched == 1) {
         metrics_record_cancel(&ctx->metrics);
         send_response_ex(c, 200, "application/json", "{\"cancelled\":true}", 0, extra_headers);
@@ -1483,6 +1532,7 @@ typedef struct {
 typedef struct ChatOut {
     Conn        *c;
     ApiContext  *ctx;
+    EngineShared *esh;             /* the engine its jobs go to (engine_for_job) */
     ChatChoice  *ch;               /* prompts x n choices */
     int          n;
     int          n_prompts;        /* /v1/completions prompts (1 for chat) */
@@ -1646,7 +1696,7 @@ static void cancel_own_jobs(ChatOut *o) {
         m.reply_to = xtc_self();
         snprintf(m.public_id, sizeof(m.public_id), "%s", o->ch[i].cj->job.public_id);
         m.job = &o->ch[i].cj->job;
-        (void)xtc_send(engine_pid(o->ctx), &m, sizeof(m));
+        (void)xtc_send(engine_lookup(o->esh), &m, sizeof(m));
     }
 }
 
@@ -2179,7 +2229,7 @@ static int admit_choices(ChatOut *o, int cap) {
         if (ch->finished || ch->job_state == CJ_ENGINE) continue;
         ch->cj->job.reject_status = 0;      /* a choice refused with 429 earlier goes again */
         ch->cj->job.reject_why = NULL;
-        if (engine_admit(&o->ctx->engine, &ch->cj->job) != 0) return -1;
+        if (engine_admit(o->esh, &ch->cj->job) != 0) return -1;
         ch->job_state = CJ_ENGINE;          /* until DONE / REJECTED hands it back */
         ch->admitted = 1;
         o->in_flight++;
@@ -2455,12 +2505,13 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     snprintf(c->id, sizeof(c->id), "%s", cj->job.public_id);   /* xtc_proc_userdata */
     (void)xtc_proc_set_label(c->id);   /* /debug/procs, xtc_dump, the tail's LABEL event */
 
-    xtc_pid_t eng = engine_pid(ctx);
+    o->esh = engine_for_job(ctx, &cj->job);
+    xtc_pid_t eng = engine_lookup(o->esh);
     uint64_t eref = 0;
     /* No engine yet (it has not started), or a dead one (it is restarting:
      * the monitor's immediate DOWN sends us after the new one below). */
     if (xtc_pid_is_none(eng) && atomic_load(&ctx->running))
-        eng = engine_wait_restart(&ctx->engine, XTC_PID_NONE, ENGINE_RESTART_WAIT_NS);
+        eng = engine_wait_restart(o->esh, XTC_PID_NONE, ENGINE_RESTART_WAIT_NS);
     else if (!xtc_pid_is_none(eng) && xtc_monitor(eng, &eref) != XTC_OK)
         eng = XTC_PID_NONE;
     /* Monitored first: a DOWN of this engine then reaches us even if it dies
@@ -2472,7 +2523,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     }
     /* Choices in flight at once: a batched job takes one unit, so up to the
      * engine's units run together; an exclusive one takes them all. */
-    int cap = cj->job.kind == ENGINE_JOB_BATCHED && ctx->engine.capacity > 1 ? ctx->engine.capacity : 1;
+    int cap = cj->job.kind == ENGINE_JOB_BATCHED && o->esh->capacity > 1 ? o->esh->capacity : 1;
 
     o->t_arrival = t_arrival;
     snprintf(o->ok_headers, sizeof(o->ok_headers), "%sX-Davros-Seed: %lld\r\n",
@@ -2541,7 +2592,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                     /* The engine went down holding our jobs. Its successor
                      * finds them in the shared tables and hands them back
                      * (P3), so follow the restart. */
-                    eng = engine_wait_restart(&ctx->engine, eng, ENGINE_RESTART_WAIT_NS);
+                    eng = engine_wait_restart(o->esh, eng, ENGINE_RESTART_WAIT_NS);
                     if (xtc_pid_is_none(eng)) {
                         /* shortcut: the jobs the engine holds are leaked
                          * (request_release leaves them): no engine came back
@@ -3253,7 +3304,8 @@ static void on_mem_pressure(int level, void *user) {
     (void)level;
     ApiContext *ctx = (ApiContext *)user;
     uint8_t m = ENGINE_MEM_PRESSURE;
-    (void)xtc_send(engine_pid(ctx), &m, 1);   /* a full mailbox: the next event retries; any thread may look up */
+    for (int k = 0; k < engines_n(ctx); k++)
+        (void)xtc_send(engine_lookup(engine_at(ctx, k)), &m, 1);   /* a full mailbox: the next event retries; any thread may look up */
 }
 
 /* --step-timeout: spill the scheduler trace, then the engine's default
@@ -3357,6 +3409,15 @@ static void guard_main(void *arg) {
     }
 }
 
+static void free_engines(ApiContext *ctx);
+static void free_engine(ApiContext *ctx, ApiEngine *x);
+static int start_engines(ApiContext *ctx);
+
+/* The app (and its registry) is gone: no engine may look names up in it. */
+static void engines_reg_clear(ApiContext *ctx) {
+    for (int k = 0; k < engines_n(ctx); k++) engine_at(ctx, k)->reg = NULL;
+}
+
 /* The device threads (engine.h EngineShared.device): cpu0 always, gpu0
  * when an accelerator holds the batch core's last part. Returns 0, or -1
  * with none left running. */
@@ -3374,8 +3435,11 @@ static int start_devices(ApiContext *ctx) {
 }
 
 static void set_devices_loop(ApiContext *ctx, xtc_loop_t *loop) {
-    for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
-        if (ctx->engine.device[d]) device_worker_set_loop(ctx->engine.device[d], loop);
+    for (int k = 0; k < engines_n(ctx); k++) {
+        EngineShared *sh = engine_at(ctx, k);
+        for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
+            if (sh->device[d]) device_worker_set_loop(sh->device[d], loop);
+    }
 }
 
 static void stop_devices(ApiContext *ctx) {
@@ -3383,6 +3447,7 @@ static void stop_devices(ApiContext *ctx) {
         device_worker_stop_join(ctx->engine.device[d]);
         ctx->engine.device[d] = NULL;
     }
+    free_engines(ctx);
 }
 
 /* Restarts of the update and config servers spend this subtree's budget,
@@ -3505,7 +3570,8 @@ static int app_prepare(ApiContext *ctx) {
      * supervisor names every incarnation of the engine and the listener in
      * the app registry (reg_name) and drops the name when it dies; the
      * app's own reaper drops the names procs put with XTC_REG_MONITOR. */
-    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    xtc_child_spec_t kids[3 + DAVROS_ENGINES_MAX];
+    for (int i = 0; i < (int)(sizeof(kids) / sizeof(kids[0])); i++) kids[i] = (xtc_child_spec_t)XTC_CHILD_SPEC_INIT;
     int n_kids = 2;
     kids[KID_ENGINE].name = kids[KID_ENGINE].reg_name = "engine";
     kids[KID_ENGINE].fn = engine_main;
@@ -3534,6 +3600,19 @@ static int app_prepare(ApiContext *ctx) {
         set_devices_loop(ctx, loop);   /* completion fibers run here */
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
         ctx->engine.reg = xtc_app_registry(app);
+        /* --engines N: each extra engine a TRANSIENT child of its own, so
+         * one that crashes restarts alone and its requests follow it. */
+        for (int k = 1; k < engines_n(ctx); k++) {
+            ApiEngine *x = &ctx->xeng[k - 1];
+            xtc_child_spec_t e = kids[KID_ENGINE];
+            e.name = e.reg_name = x->name;
+            e.arg = &x->sh;
+            x->sh.sched_class = ctx->cls_stream;
+            x->sh.loop = loop;
+            x->sh.reg = ctx->engine.reg;
+            x->kid = n_kids;
+            kids[n_kids++] = e;
+        }
         if (ctx->server_config.debug_endpoints) debug_tail_start();
         else (void)debug_tail_from_env();   /* XTC_TAIL_ENABLE: spilled at exit */
         kids[n_kids++] = services_spec(ctx, loop);
@@ -3704,7 +3783,8 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     if (!sh->on_hang) sh->on_hang = on_engine_hang;
     start_parallel(ctx);
     sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
-    if (start_devices(ctx) != 0) {
+    if (start_devices(ctx) != 0 || start_engines(ctx) != 0) {
+        stop_devices(ctx);
         tls_ctx_free(ctx);
         xtc_gate_destroy(ctx->req_gate);
         ctx->req_gate = NULL;
@@ -3745,7 +3825,7 @@ TernaryError api_server_run(int port, ApiContext *ctx) {
         set_devices_loop(ctx, NULL);
         if (ctx->app) xtc_app_destroy(ctx->app);
         ctx->app = NULL;
-        ctx->engine.reg = NULL;
+        engines_reg_clear(ctx);
         setup_undo(ctx);
         return TN_ERR_THREAD_CREATE;
     }
@@ -3798,7 +3878,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
             set_devices_loop(ctx, NULL);
             if (ctx->app) xtc_app_destroy(ctx->app);
             ctx->app = NULL;
-            ctx->engine.reg = NULL;
+            engines_reg_clear(ctx);
         }
     }
     pthread_cond_destroy(&as.cv);
@@ -3936,6 +4016,91 @@ static void start_parallel(ApiContext *ctx) {
                ctx->parallel_note ? "" : " (batched)");
 }
 
+/* --engines N: engines 1..N-1, each a CPU batch core of --parallel slots on
+ * its own run state, caches, SIMD pool (engine_threads) and device thread
+ * cpu<k>. Only for a model on the CPU that runs batched (start_parallel made
+ * engine 0's core); otherwise, or when engine k cannot be made, the server
+ * serves with the engines it has and says so. Returns -1 only when out of
+ * memory for the table. */
+static int start_engines(ApiContext *ctx) {
+    int n = ctx->n_engines;
+    if (n <= 1) return 0;
+    if (ctx->n_parts || !ctx->engine.core) {
+        DLOG_WARN("[API] --engines {}: one engine only (it needs a CPU model served batched, "
+                  "--parallel >= 2)", n);
+        return 0;
+    }
+    ctx->xeng = (ApiEngine *)calloc((size_t)(n - 1), sizeof(ApiEngine));
+    if (!ctx->xeng) return -1;
+    int want = ctx->parallel_slots, rows = ctx->server_config.parallel_batch;
+    if (rows < want) rows = want;
+    for (int k = 1; k < n; k++) {
+        ApiEngine *x = &ctx->xeng[k - 1];
+        EngineShared *sh = &x->sh;
+        snprintf(x->name, sizeof(x->name), "engine%d", k);
+        snprintf(x->dev, sizeof(x->dev), "cpu%d", k);
+        int ok = run_state_alloc_model(&x->slot0, ctx->cfg, ctx->moe_cfg, ctx->run_state->max_seq_len) == TN_OK;
+        x->slot0_ok = ok;
+        ok = ok && prefix_cache_init(&x->cache, ctx->run_state->max_seq_len) == 0;
+        prompt_store_init(&x->store, (size_t)(ctx->server_config.prompt_cache_mb > 0
+                                              ? ctx->server_config.prompt_cache_mb : 0) * 1024u * 1024u,
+                          ctx->server_config.prompt_cache_min_tokens);
+        x->slot0.active_lora = ctx->run_state->active_lora;
+        if (ok) x->tp = threadpool_create(ctx->engine_threads > 0 ? ctx->engine_threads : ctx->tp->num_threads);
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = want; o.max_batch_rows = rows; o.groups = 1;
+        o.kv_budget_tokens = ctx->parallel_kv_budget;
+        o.max_seqs = ctx->server_config.max_seqs;
+        if (x->tp)
+            sh->core = batch_core_create(ctx->cfg, ctx->weights, &x->slot0, &x->cache, &x->store,
+                                         ctx->moe_cfg, ctx->tok, x->tp, &o);
+        if (sh->core) sh->device[0] = device_worker_start(x->dev);
+        if (!sh->device[0]) {
+            DLOG_ERROR("[API] --engines {}: engine {} could not be set up (out of memory?); "
+                       "serving with {}", n, k, k);
+            free_engine(ctx, x);
+            ctx->n_engines = k;
+            if (k == 1) { free(ctx->xeng); ctx->xeng = NULL; }
+            return 0;
+        }
+        sh->cfg = ctx->cfg; sh->w = ctx->weights; sh->mc = ctx->moe_cfg; sh->tok = ctx->tok;
+        sh->tp = x->tp; sh->slot0 = &x->slot0; sh->slot0_cache = &x->cache; sh->pstore = &x->store;
+        sh->max_waiting = ctx->engine.max_waiting;
+        sh->queue_timeout_s = ctx->engine.queue_timeout_s;
+        sh->step_timeout_s = ctx->engine.step_timeout_s;
+        sh->run_exclusive = ctx->engine.run_exclusive;
+        sh->run_exclusive_ud = ctx->engine.run_exclusive_ud;
+        sh->on_hang = ctx->engine.on_hang;
+        sh->capacity = ctx->engine.capacity;
+        sh->reg_name = x->name;
+    }
+    printf("[API] Engines: %d, each %d request%s at once on %d threads\n", n, want,
+           want == 1 ? "" : "s", ctx->xeng[0].tp->num_threads);
+    return 0;
+}
+
+/* Frees one extra engine (its device thread is stopped here). */
+static void free_engine(ApiContext *ctx, ApiEngine *x) {
+    device_worker_stop_join(x->sh.device[0]);
+    x->sh.device[0] = NULL;
+    batch_core_destroy(x->sh.core);
+    x->sh.core = NULL;
+    engine_shared_fini(&x->sh);
+    threadpool_destroy(x->tp);
+    if (x->slot0_ok) run_state_free_model(&x->slot0, ctx->cfg, ctx->moe_cfg);
+    prefix_cache_free(&x->cache);
+    prompt_store_free(&x->store);
+}
+
+/* Frees what start_engines made. After the app has stopped. */
+static void free_engines(ApiContext *ctx) {
+    if (!ctx->xeng) return;
+    for (int k = 1; k < ctx->n_engines; k++) free_engine(ctx, &ctx->xeng[k - 1]);
+    free(ctx->xeng);
+    ctx->xeng = NULL;
+}
+
 void api_server_stop(ApiContext *ctx) {
     if (!ctx || !ctx->app_thread_started) return;
     atomic_store(&ctx->running, 0);
@@ -3963,7 +4128,7 @@ static void server_teardown(ApiContext *ctx) {
      * check) before it frees the loop (libxtc 2.2.0, report 17). */
     if (ctx->app) xtc_app_destroy(ctx->app);   /* and its registry */
     ctx->app = NULL;
-    ctx->engine.reg = NULL;
+    engines_reg_clear(ctx);
     /* No proc is left to enter or leave it. */
     xtc_gate_destroy(ctx->req_gate);
     ctx->req_gate = NULL;

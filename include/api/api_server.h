@@ -62,6 +62,16 @@ typedef struct {
     /* The engine proc's state: admission queue counters, the device worker,
      * the batch core (--parallel). Set up by api_server_start. */
     EngineShared    engine;
+    /* --engines N (ROADMAP 3.9): engines 1..N-1 beside `engine`, each with
+     * its own device thread (cpu<k>), SIMD pool of engine_threads, KV and
+     * caches, restarted on its own by the app's supervisor. A batched
+     * request goes to the engine its first messages hash to, so a
+     * conversation's prefix stays in one engine's cache; exclusive jobs
+     * (best-of, tree search, images, embeddings) run on `engine`. Set by
+     * main before api_server_start; 0 or 1 = one engine. */
+    int             n_engines;
+    int             engine_threads;
+    struct ApiEngine *xeng;           /* [n_engines - 1], made by api_server_start */
     /* Phase 21.5: which tokens currently sit in run_state's KV cache, so the
      * next request can skip its shared prefix. Used by exclusive jobs on the
      * device thread; process-lifetime like the rest. */

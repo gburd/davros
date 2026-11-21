@@ -27,6 +27,8 @@
 #define DAVROS_PARALLEL_BATCH_MAX      4096
 /* --spec-tokens bound (ROADMAP 3.7): draft tokens per step or round. */
 #define SPEC_TOKENS_MAX                64
+/* --engines (ROADMAP 3.9): engines (device thread, SIMD pool, KV) at most. */
+#define DAVROS_ENGINES_MAX             16
 /* 2026-11-09 (libxtc P1): --client-timeout and --max-connections. */
 #define DAVROS_CLIENT_TIMEOUT_DEFAULT  30
 #define DAVROS_CLIENT_TIMEOUT_MAX      86400

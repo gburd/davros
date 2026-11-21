@@ -71,6 +71,11 @@ static int decision_site(const char *name, unsigned *flip) {
 #define ENGINE_SLOW_CLIENT_BYTES (1u << 20)
 
 /* Lives in EngineShared.state, so it survives an engine restart. */
+/* A batch core job (device thread d): batch_core_run for group g. With
+ * may_fence, a GPU stage it begins is left in flight and its fence fd comes
+ * back in fd (in_flight 1); the engine reads cs after the DONE. */
+typedef struct { BatchCore *core; int g, d, may_fence, fd, in_flight; } CoreSubmit;
+
 typedef struct EngineState {
     EngineShared *sh;
     int           incarnation;     /* engine_main runs so far */
@@ -122,6 +127,10 @@ typedef struct EngineState {
      * when the engine finds the device idle while it has work for it, read
      * when it next submits. */
     int64_t       idle_since[ENGINE_MAX_DEVICES];   /* xtc_clock_mono, or 0 */
+    /* Each device's core job, one at a time per device. Here, not in a
+     * file-scope array, because every engine of --engines N has its own
+     * cpu0. */
+    CoreSubmit    core_submit[ENGINE_MAX_DEVICES];
 } Engine;
 
 /* A device job's tag: a sequence number and the device it ran on, so a
@@ -470,11 +479,6 @@ static void device_run_exclusive(void *arg) {
     job->eng->run_exclusive(job, job->eng->run_exclusive_ud);
 }
 
-/* A batch core job (device thread d): batch_core_run for group g. With
- * may_fence, a GPU stage it begins is left in flight and its fence fd comes
- * back in fd (in_flight 1); the engine reads cs after the DONE. */
-typedef struct { BatchCore *core; int g, d, may_fence, fd, in_flight; } CoreSubmit;
-static CoreSubmit g_core_submit[ENGINE_MAX_DEVICES];   /* one job per device at a time */
 
 static void device_run_core(void *arg) {
     CoreSubmit *cs = (CoreSubmit *)arg;
@@ -550,7 +554,7 @@ static int send_fence(Engine *e) {
     return 0;
 }
 
-/* Device d's core job left a begun stage in g_core_submit[d] (fd,
+/* Device d's core job left a begun stage in e->core_submit[d] (fd,
  * in_flight). Take it into Engine state, which survives a restart. Called
  * first thing on the job's DONE, and by a restarted engine for a DONE its
  * predecessor died before handling: until then nobody owns the fence and
@@ -559,7 +563,7 @@ static int send_fence(Engine *e) {
  * next vkBeginCommandBuffer met a pending command buffer). Returns 1 if a
  * step was adopted. */
 static int adopt_submitted_step(Engine *e, int d) {
-    CoreSubmit *cs = &g_core_submit[d];
+    CoreSubmit *cs = &e->core_submit[d];
     if (!cs->in_flight) return 0;
     /* One fence at a time: only the GPU part fences, and one group's step
      * holds a part at a time (batch_core part_held). */
@@ -647,7 +651,7 @@ static void kick_device(Engine *e) {
                 (e->fence_pending && e->fence_group == g)) continue;
             int collect = 0, d = batch_core_next(sh->core, g, &collect);
             if (d < 0 || e->dev[d].busy || collect != (pass == 0)) continue;
-            CoreSubmit *cs = &g_core_submit[d];
+            CoreSubmit *cs = &e->core_submit[d];
             cs->core = sh->core;
             cs->g = g;
             cs->d = d;
@@ -1079,7 +1083,7 @@ static void begin_recovery(Engine *e) {
     /* A device whose job finished while the predecessor died: its DONE
      * went to the dead engine. A core job may have left a GPU stage in
      * flight: adopt it here (the device thread is done with the job, so
-     * g_core_submit is stable). A device still running keeps its flags:
+     * e->core_submit is stable). A device still running keeps its flags:
      * its DONE comes here (set_owner above). */
     for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
         if (!dev_present(sh, d) || !e->dev[d].busy) continue;
@@ -1124,7 +1128,7 @@ static void finish_recovery(Engine *e) {
      * stage in flight that nobody adopted: wait it out before the reset
      * frees its rows. */
     for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
-        CoreSubmit *cs = &g_core_submit[d];
+        CoreSubmit *cs = &e->core_submit[d];
         if (!cs->in_flight) continue;
         (void)xtc_accel_wait_fence(cs->fd, -1);
         close(cs->fd);
@@ -1172,9 +1176,13 @@ static void finish_recovery(Engine *e) {
     publish(e);
 }
 
+const char *engine_name(const EngineShared *sh) {
+    return sh->reg_name ? sh->reg_name : "engine";
+}
+
 xtc_pid_t engine_lookup(EngineShared *sh) {
     xtc_pid_t p = XTC_PID_NONE;
-    if (sh->reg && xtc_reg_get(sh->reg, "engine", &p) == XTC_OK) return p;
+    if (sh->reg && xtc_reg_get(sh->reg, engine_name(sh), &p) == XTC_OK) return p;
     /* No name: between incarnations (the supervisor dropped the dead
      * one's), or no app registry. The last published pid is then the dead
      * engine's, which callers already handle (a failed send, an immediate
@@ -1290,7 +1298,7 @@ xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_n
         xtc_pid_t p = XTC_PID_NONE;
         uint64_t ref;
         if (atomic_load(&sh->shutdown) ||
-            xtc_reg_whereis_wait(sh->reg, "engine", not_pid, left > 0 ? left : 0, &p) != XTC_OK)
+            xtc_reg_whereis_wait(sh->reg, engine_name(sh), not_pid, left > 0 ? left : 0, &p) != XTC_OK)
             return XTC_PID_NONE;
         if (xtc_monitor(p, &ref) == XTC_OK) return p;
         not_pid = p;

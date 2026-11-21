@@ -170,6 +170,9 @@ typedef struct EngineShared {
      * (engine_lookup). NULL (tests without an app registry): `pid` below
      * is used instead. */
     xtc_reg_t                *reg;
+    /* The name its supervisor gives it in reg: "engine" when NULL. With
+     * --engines N the others are "engine1" .. "engine<N-1>". */
+    const char               *reg_name;
     int                       capacity;      /* units: --parallel slots, >= 1 */
     int                       max_waiting;   /* --queue-size (0 = 429 when busy) */
     int                       queue_timeout_s;
@@ -247,7 +250,10 @@ int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_
  * engine has shut down, or without an app registry. */
 xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_ns);
 
-/* The engine's pid: xtc_reg_get(sh->reg, "engine"), else the last pid
+/* The engine's registry name (EngineShared.reg_name, "engine" by default). */
+const char *engine_name(const EngineShared *sh);
+
+/* The engine's pid: xtc_reg_get(sh->reg, engine_name(sh)), else the last pid
  * the engine published (sh->pid): between a crash and the restart that is
  * the dead engine's, which a send or xtc_monitor reports at once.
  * XTC_PID_NONE only before the first engine started. Any thread. */
