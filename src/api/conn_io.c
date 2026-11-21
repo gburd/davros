@@ -192,6 +192,15 @@ static long tls_read_some(xtc_tls_t *t, int fd, void *buf, size_t cap, int64_t d
     return tls_drive(t, fd, op_read, buf, cap, &n, deadline_ns) == XTC_OK ? (long)n : -1;
 }
 
+/* One read attempt: the count, 0 at close_notify, -1 on error, or
+ * CONN_NO_DATA when the session has no whole record of data yet. */
+static long tls_probe(xtc_tls_t *t, void *buf, size_t cap) {
+    size_t n = 0;
+    int rc = xtc_tls_read(t, buf, cap, &n);
+    if (rc == XTC_E_AGAIN) return CONN_NO_DATA;
+    return rc == XTC_OK ? (long)n : -1;
+}
+
 static int tls_write_all(xtc_tls_t *t, int fd, const char *p, size_t len, int64_t deadline_ns) {
     while (len > 0) {
         size_t n = 0;
@@ -207,6 +216,10 @@ static int tls_write_all(xtc_tls_t *t, int fd, const char *p, size_t len, int64_
 static xtc_tls_t *tls_of(int fd) { (void)fd; return NULL; }
 static long tls_read_some(xtc_tls_t *t, int fd, void *buf, size_t cap, int64_t deadline_ns) {
     (void)t; (void)fd; (void)buf; (void)cap; (void)deadline_ns;
+    return -1;
+}
+static long tls_probe(xtc_tls_t *t, void *buf, size_t cap) {
+    (void)t; (void)buf; (void)cap;
     return -1;
 }
 static int tls_write_all(xtc_tls_t *t, int fd, const char *p, size_t len, int64_t deadline_ns) {
@@ -237,6 +250,17 @@ long conn_read_some(int fd, void *buf, size_t cap, int64_t deadline_ns) {
         if (sock_interrupted()) continue;
         if (!sock_would_block()) return -1;
         if (wait_ready(fd, 0, deadline_ns) != 0) return -1;
+    }
+}
+
+long conn_probe(int fd, void *buf, size_t cap) {
+    xtc_tls_t *t = tls_of(fd);
+    if (t) return tls_probe(t, buf, cap);
+    for (;;) {
+        long n = sock_read(fd, buf, cap);
+        if (n >= 0) return n;
+        if (sock_interrupted()) continue;
+        return sock_would_block() ? CONN_NO_DATA : -1;
     }
 }
 

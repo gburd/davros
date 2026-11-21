@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-21.
 
+### 2026-11-21 — The hang-up check cancelled TLS streams on a partial record
+
+- While a job ran, the request fiber took a readable socket as "data or EOF" and read it with
+  a 1 s deadline; `<= 0` meant the client left. On TLS a readable socket can hold part of a
+  record or a KeyUpdate: `xtc_tls_read` said "again", conn_io parked mail-blind for 1 s (no
+  SSE pieces went out), then returned -1 and the stream was cancelled. Found in review (F3).
+- Fix: `conn_probe()` reads once without parking and returns `CONN_NO_DATA` for "nothing whole
+  yet"; both probes (chat, embeddings) treat only 0 and errors as gone. e2e_tls sends one
+  record split over 3 s mid-stream and expects the whole stream.
+- Prevention: over TLS, socket readiness is not data readiness; a probe never parks.
+
 ### 2026-11-21 — `davros batch` opened an unauthenticated server to every local user
 
 - The batch run serves its lines through an in-process server on an ephemeral 127.0.0.1 port.

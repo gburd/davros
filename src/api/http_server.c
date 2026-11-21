@@ -2507,8 +2507,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                                : xtc_proc_wait_fd(c->fd, XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR, -1, &rev);
         if (rc == XTC_OK && (rev & (XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR))) {
             char tmp[256];
-            long nr = conn_read_some(c->fd, tmp, sizeof(tmp), conn_deadline(1));
-            if (nr <= 0 || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {   /* EOF: the client left */
+            long nr = conn_probe(c->fd, tmp, sizeof(tmp));
+            if ((nr != CONN_NO_DATA && nr <= 0) || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {   /* gone */
                 o->client_gone = 1;
                 cancel_own_jobs(o);
             }
@@ -2926,8 +2926,8 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
                       : xtc_proc_wait_fd(c->fd, XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR, -1, &rev);
         if (rc == XTC_OK && (rev & (XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR))) {
             char tmp[256];
-            long nr = conn_read_some(c->fd, tmp, sizeof(tmp), conn_deadline(1));
-            if (nr <= 0 || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {   /* EOF: the client left */
+            long nr = conn_probe(c->fd, tmp, sizeof(tmp));
+            if ((nr != CONN_NO_DATA && nr <= 0) || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {   /* gone */
                 gone = 1;
                 atomic_store(&job->cancel, 1);
                 EngineCancelMsg cm;

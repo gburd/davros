@@ -23,6 +23,16 @@ int64_t conn_deadline(int timeout_s);
  * on error or when the deadline passes first. */
 long conn_read_some(int fd, void *buf, size_t cap, int64_t deadline_ns);
 
+/* conn_probe's result when the client is still there but sent no
+ * application data yet (nothing to read, or only part of a TLS record, a
+ * KeyUpdate or another post-handshake message). */
+#define CONN_NO_DATA (-2L)
+
+/* One non-blocking read for a "did the client hang up?" check while a job
+ * runs: the count (> 0), 0 at end of stream, -1 on error, or CONN_NO_DATA.
+ * Never parks. */
+long conn_probe(int fd, void *buf, size_t cap);
+
 /* Writes all len bytes. Returns 0, or -1 on error, a closed peer, or the
  * deadline passing first. */
 int conn_write_all(int fd, const void *buf, size_t len, int64_t deadline_ns);

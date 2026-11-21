@@ -4,6 +4,8 @@
 #   - a self-signed certificate made here: curl --cacert gets /health and a
 #     chat answer ("Paris") over HTTPS;
 #   - a streamed chat over TLS: SSE chunks and [DONE];
+#   - a client that sends part of a TLS record mid-stream (the rest 3 s
+#     later) still gets the whole stream;
 #   - curl without the CA refuses the certificate;
 #   - a plain-HTTP client on the TLS port gets no answer and is closed
 #     within --client-timeout; /health still answers over TLS meanwhile;
@@ -70,6 +72,51 @@ curl -s -N "${CA[@]}" -X POST "$H/v1/chat/completions" -H "Content-Type: applica
 chunks=$(grep -c '^data: {' "$TMP/stream.txt")
 [ "$chunks" -ge 3 ] && grep -q '^data: \[DONE\]' "$TMP/stream.txt" \
     && pass "a streamed chat over TLS: $chunks chunks and [DONE]" || fail "stream: $chunks chunks"
+
+# 2b. A client that sends one TLS record split over 3 s mid-stream (the
+#     socket is readable, but no whole record is there) keeps its stream:
+#     the hang-up check must not read that as the client leaving.
+python3 - "$PORT" > "$TMP/split.out" 2>&1 <<'PY'
+import json, socket, ssl, sys, time
+port = int(sys.argv[1])
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+obj = ctx.wrap_bio(inc, out, server_hostname="127.0.0.1")
+s = socket.create_connection(("127.0.0.1", port))
+def pump():
+    d = out.read()
+    if d: s.sendall(d)
+while True:
+    try: obj.do_handshake(); break
+    except ssl.SSLWantReadError:
+        pump(); inc.write(s.recv(65536))
+pump()
+body = json.dumps({"messages": [{"role": "user", "content": "Count from 1 to 200."}], "max_tokens": 64,
+                   "ignore_eos": True, "stream": True, "temperature": 0})
+obj.write(("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+           "Content-Length: %d\r\n\r\n%s" % (len(body), body)).encode())
+pump()
+s.settimeout(0.2); got = b""; t0 = time.time(); pending = b""; sent = False; ts = 0
+while time.time() - t0 < 120 and b"[DONE]" not in got:
+    if not sent and got.count(b"data:") >= 3:
+        obj.write(b"\n"); rec = out.read(); s.sendall(rec[:3]); pending = rec[3:]; sent = True; ts = time.time()
+    if pending and time.time() - ts > 3: s.sendall(pending); pending = b""
+    try: d = s.recv(65536)
+    except socket.timeout: continue
+    if not d: break
+    inc.write(d)
+    try:
+        while True:
+            c = obj.read(65536)
+            if not c: break
+            got += c
+    except (ssl.SSLWantReadError, ssl.SSLZeroReturnError): pass
+print(sent, got.count(b"data: {"), b"[DONE]" in got)
+PY
+read -r sent n done < "$TMP/split.out"
+[ "$sent" = True ] && [ "$done" = True ] && [ "$n" -ge 60 ] \
+    && pass "a TLS record split over 3 s mid-stream: $n chunks and [DONE]" \
+    || fail "split record: $(tail -2 "$TMP/split.out")"
 
 # 3. The certificate is checked: curl without the CA refuses it.
 curl -s -o /dev/null "$H/health" && fail "curl accepted an unknown CA" \
