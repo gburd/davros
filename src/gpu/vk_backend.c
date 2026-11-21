@@ -77,11 +77,15 @@ static void vb_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned lon
     vk_busy(ctx(d), busy_ns, steps);
 }
 
+static int vb_same_kernel_rows(const DvPart *p, int rows) {
+    return vk_model_same_kernel_rows(model(p), rows);
+}
+
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "vulkan",
     vb_list, vb_open, vb_close, vb_device_name, vb_device_memory,
     vb_supported, vb_part_create, vb_part_free, vb_part_memory, vb_kv_bytes_per_pos,
-    vb_begin, vb_end, vb_set_attention, vb_attention, vb_busy,
+    vb_begin, vb_end, vb_set_attention, vb_attention, vb_busy, vb_same_kernel_rows,
 };
 
 #if defined(_WIN32)

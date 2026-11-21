@@ -28,8 +28,6 @@
 
 #define API_MAX_PARTS_CORE 4   /* parts per model (api_server.h API_MAX_PARTS) */
 #define BATCH_CORE_MAX_GROUPS 2
-/* Rows a device step may reach with draft rows (see plan). */
-#define BATCH_CORE_SPEC_DEVICE_ROWS 16
 
 typedef struct {
     RunState    *s;
@@ -964,6 +962,28 @@ static void spec_trim(BatchCore *bc, Slot *sl) {
         (void)kv_pool_unref(&bc->pool, sl->table[--sl->n_blocks]);
 }
 
+/* The most rows a step of group gr may have with draft rows, when it has
+ * `decoders` decode rows and (prefill) jobs reading their prompts. Draft
+ * rows must not change any other row's output, or the text would differ
+ * from a run without them (ROADMAP 3.18). The CPU's batched pass gives a
+ * row the same bits at any row count: the step's row cap. A device part
+ * keeps a row's bits only while every kernel stays the one the step runs
+ * without drafts (DvBackendOps.same_kernel_rows, the least over the
+ * group's parts); and a prompt chunk is sized by the rows left after the
+ * decode rows, so with a job reading its prompt a device step drafts
+ * nothing (a smaller chunk would run other kernels for that prompt). */
+static int spec_row_limit(const BatchCore *bc, const Group *gr, int decoders, int prefill) {
+    int cap = bc->opt.max_batch_rows;
+    if (!bc->opt.n_parts || decoders < 1) return cap;
+    if (prefill) return decoders;
+    int lim = cap;
+    for (int p = gr->p0; p < gr->p1; p++) {
+        int r = bc->opt.ops[p]->same_kernel_rows(bc->opt.part[p], decoders);
+        if (r < lim) lim = r;
+    }
+    return lim;
+}
+
 /* Plans group gi's rows. Returns the number of slots in its order[] (0: no
  * rows). */
 static int plan(BatchCore *bc, int gi) {
@@ -974,21 +994,24 @@ static int plan(BatchCore *bc, int gi) {
     memset(count, 0, (size_t)n_slots * sizeof(int));
     /* Decode rows still to plan: draft rows never take one's place. And
      * the draft depth that pays for this many decoding slots. */
-    int decoders = 0, drafters = 0;
+    int decoders = 0, drafters = 0, prefill = 0;
     for (int i = gr->s0; i < gr->s1; i++) {
         Slot *sl = &bc->slots[i];
         sl->sp_kept = 0;
-        if (sl->job && atomic_load(&sl->job->group) == gi && !sl->job->g.done &&
-            gen_session_needs_logits(&sl->job->g)) {
+        if (!sl->job || atomic_load(&sl->job->group) != gi || sl->job->g.done) continue;
+        if (gen_session_needs_logits(&sl->job->g)) {
             decoders++;
             drafters += bc->spec_ok && sl->job->g.gp->spec_tokens > 0;
+        } else {
+            prefill = 1;
         }
     }
     if (decoders > max_seqs) decoders = max_seqs;
     if (drafters > decoders) drafters = decoders;
-    /* No room for a draft row on device parts: the policy is not asked
-     * (nor its exploring paid for). */
-    if (bc->opt.n_parts && decoders >= BATCH_CORE_SPEC_DEVICE_ROWS) drafters = 0;
+    int lim = spec_row_limit(bc, gr, decoders, prefill);
+    /* No room for a draft row: the policy is not asked (nor its exploring
+     * paid for). */
+    if (lim <= decoders) drafters = 0;
     gr->spec_depth = drafters ? spec_policy_depth(&gr->spec, decoders, bc->opt.spec_tokens) : 0;
     if (gr->spec_depth > 0 && bc->opt.draft_cfg) draft_propose(bc, gi);
 
@@ -1016,12 +1039,6 @@ static int plan(BatchCore *bc, int gi) {
             int d = 0;
             if (pass == 0) {
                 decoders--;
-                /* On device parts, draft rows never take a step past
-                 * BATCH_CORE_SPEC_DEVICE_ROWS rows: up to there a row's
-                 * logits do not depend on the step's other rows (the
-                 * Vulkan kernels' guarantee), so drafts cannot change the
-                 * text. */
-                int lim = bc->opt.n_parts && cap > BATCH_CORE_SPEC_DEVICE_ROWS ? BATCH_CORE_SPEC_DEVICE_ROWS : cap;
                 if (gr->spec_depth > 0) d = plan_drafts(bc, gr, pick, rows, lim - rows - 1 - decoders);
             }
             for (int k = 0; k < n + d; k++) {
@@ -1172,7 +1189,7 @@ static int stage_begin(BatchCore *bc, int gi, int *fd) {
     Group *gr = &bc->grp[gi];
     int p = gr->stage;
     DvStep st = { gr->rows, p == gr->p0 ? gr->row_tok : NULL, p == gr->p0 ? NULL : gr->x, gr->row_pos,
-                  gr->part_slot, p == gr->p1 - 1 ? gr->row_want : NULL };
+                  gr->part_slot, gr->row_want };
     *fd = -1;
     if (bc->opt.ops[p]->begin(bc->opt.part[p], &st, fd) != 0) {
         stage_failed(bc, gi);

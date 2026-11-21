@@ -187,11 +187,16 @@ static void cpu_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned lo
     *steps = d ? atomic_load_explicit(&d->steps, memory_order_relaxed) : 0;
 }
 
+/* The batched CPU forward pass gives a row the same bits at any row count. */
+static int cpu_same_kernel_rows(const DvPart *p, int rows) {
+    return p && rows < p->spec.max_rows ? p->spec.max_rows : rows;
+}
+
 static const DvBackendOps g_cpu_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "cpu",
     cpu_list, cpu_open, cpu_close, cpu_device_name, cpu_device_memory,
     cpu_supported, cpu_part_create, cpu_part_free, cpu_part_memory, cpu_kv_bytes_per_pos,
-    cpu_begin, cpu_end, cpu_set_attention, cpu_attention, cpu_busy,
+    cpu_begin, cpu_end, cpu_set_attention, cpu_attention, cpu_busy, cpu_same_kernel_rows,
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

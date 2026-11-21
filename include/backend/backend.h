@@ -44,7 +44,7 @@
  * layout or meaning; a module built for another ABI is refused. The model
  * structs the ops read (Config, TransformerWeights, MoEConfig) change
  * far more often than anyone would bump this: DvBuild covers them. */
-#define DV_BACKEND_ABI 6
+#define DV_BACKEND_ABI 7
 #define DV_BACKEND_ENTRY_SYMBOL "davros_backend_entry"
 
 /* The build a binary or module comes from: the davros version string
@@ -119,8 +119,9 @@ typedef struct {
     const float         *x;       /* [n][dim] hidden states from the previous part */
     const int           *pos;     /* [n] position of each row */
     const int           *slot;    /* [n] KV slot of each row */
-    const unsigned char *want;    /* [n] the last part only: rows whose logits are
-                                   * returned (NULL: every row) */
+    const unsigned char *want;    /* [n] rows whose logits are wanted (NULL: every
+                                   * row): the last part returns them, every part
+                                   * may choose kernels by them */
 } DvStep;
 
 typedef enum { DV_ATTN_HEAD = 0, DV_ATTN_GQA = 1 } DvAttention;
@@ -174,6 +175,12 @@ typedef struct {
     /* Device time inside steps and the number of steps, since part_create. */
     void        (*busy)(const DvDevice *d, unsigned long long *busy_ns,
                         unsigned long long *steps);
+
+    /* The most rows (rows .. max_rows) a step of the part may have and
+     * still run every kernel a step of `rows` rows runs, so each row gets
+     * the bits it gets in the smaller step: how far draft rows may grow a
+     * decode step without changing its text (ROADMAP 3.18). ABI 7. */
+    int         (*same_kernel_rows)(const DvPart *p, int rows);
 } DvBackendOps;
 
 /* The function a module exports under DV_BACKEND_ENTRY_SYMBOL. Returns its

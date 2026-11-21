@@ -91,8 +91,9 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
                            const unsigned char *want, int n, int *fence_fd);
 int vk_model_forward_end(VkModel *m, float *logits);
 /* begin for any part: tokens when the part starts at layer 0, else x
- * ([n][dim] hidden states from the part before). want is used by the part
- * that ends the model only. */
+ * ([n][dim] hidden states from the part before). want: the rows whose
+ * logits the step returns (the part that ends the model) and whose
+ * attention always takes attn.comp (every part); NULL: every row. */
 int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, const int *pos,
                              const int *slot, const unsigned char *want, int n, int *fence_fd);
 /* end without the copy (2026-11-15): the step's logits rows in place, in the
@@ -101,6 +102,14 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
  * vk_model_forward_begin. A part that does not end the model: its hidden
  * states, [n][dim]. */
 float *vk_model_forward_end_view(VkModel *m);
+
+/* The most rows (rows .. max_rows) a step may have and still run every
+ * kernel a step of `rows` rows runs (DvBackendOps.same_kernel_rows). Each
+ * kernel gives a row the same bits at any row count; attention takes
+ * attn.comp for every row that wants logits, and GQA split-K cuts every
+ * row's context at the same positions, so only the matmuls' switches (by
+ * weight type and row count) bound it. */
+int vk_model_same_kernel_rows(const VkModel *m, int rows);
 
 /* Bytes of device memory the model holds (weights + KV + scratch). */
 size_t vk_model_device_bytes(const VkModel *m);

@@ -25,7 +25,8 @@
  * on the default decode path (8-bit activations, F16 KV): a row's logits
  * in 16-row steps have the bits of its logits in 1-row steps. Part 10
  * runs a step mixing prompt runs (attn_rows) with a lone row (attn). Part
- * 11 runs steps through the fence waiter (DAVROS_VK_FENCE_WAITER=1).
+ * 11 runs steps through the fence waiter (DAVROS_VK_FENCE_WAITER=1). Part
+ * 12: a decode row's logits keep their bits when draft rows join its step.
  * First, without a device: the Q4_K x8 unpack against the loader's repack.
  */
 #include "test_harness.h"
@@ -441,6 +442,65 @@ static void part10_mixed_runs(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const i
     free(ref0); free(ref1); free(gl);
     vk_model_free(g);
 }
+/* Part 12: draft rows do not change other rows (ROADMAP 3.7/3.18,
+ * 2026-11-21). On the server's default kernels (integer dots where the
+ * device has them, F16 KV), k decode rows (k slots at one position) run
+ * alone, then again with draft rows after slot 0's decode row, as many as
+ * vk_model_same_kernel_rows allows (at most 8). Each decode row's logits
+ * must have the same bits in both steps, with the per-head attention and
+ * with the GQA split-K kernel. Before the fix the decode row and three
+ * drafts formed a run for attn_rows.comp, and the GQA split followed the
+ * step's row count, so the bits differed. */
+static void part12_drafts(LoadedModel *M) {
+    enum { S = 3, P = 300, R = 32 };   /* P: three 128-position chunks, where the old GQA split followed n */
+    char err[256] = "";
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    int V = M->config.vocab_size;
+    unsetenv("DAVROS_VK_IDOT");
+    unsetenv("DAVROS_VK_KV");
+    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    VkModel *g = vk ? vk_model_create(vk, &M->config, &M->weights, &M->moe_config, S, 2 * P, R, err, sizeof(err)) : NULL;
+    setenv("DAVROS_VK_IDOT", "0", 1);
+    setenv("DAVROS_VK_KV", "f32", 1);
+    TEST_ASSERT(g != NULL, "upload the model (drafts)");
+    float *a = (float *)malloc((size_t)R * V * sizeof(float)), *b = (float *)malloc((size_t)R * V * sizeof(float));
+    int tk[R], ps[R], sl[R];
+    unsigned char wt[R];
+    for (int kind = 0; g && a && b && kind < 2; kind++) {
+        if (vk_model_set_attention(g, kind == 0 ? VK_ATTN_HEAD : VK_ATTN_GQA) != 0) continue;
+        const char *what = kind == 0 ? "per-head attention" : "GQA split-K";
+        /* Each slot's prompt: P rows, the last one wanting logits. */
+        for (int s = 0; s < S; s++) {
+            for (int i0 = 0; i0 < P; i0 += R) {
+                int n = P - i0 < R ? P - i0 : R;
+                for (int i = 0; i < n; i++) { tk[i] = 1 + (31 * (i0 + i) + 7 * s) % 900; ps[i] = i0 + i; sl[i] = s; wt[i] = i0 + i == P - 1; }
+                TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, a) == 0, "drafts: prompt step");
+            }
+        }
+        for (int k = 1; k <= S; k += S - 1) {
+            int lim = vk_model_same_kernel_rows(g, k), d = lim - k > 8 ? 8 : lim - k;
+            if (d < 1) { printf("  drafts (%s, %d rows): no room for a draft row\n", what, k); continue; }
+            for (int s = 0; s < k; s++) { tk[s] = 500 + s; ps[s] = P; sl[s] = s; wt[s] = 1; }
+            TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, k, a) == 0, "drafts: decode step alone");
+            /* Slot 0's decode row, its d drafts, then the other slots' rows. */
+            int n = 0;
+            for (int s = 0; s < k; s++) {
+                tk[n] = 500 + s; ps[n] = P; sl[n] = s; wt[n] = 1; n++;
+                for (int j = 1; s == 0 && j <= d; j++) { tk[n] = 600 + j; ps[n] = P + j; sl[n] = 0; wt[n] = 1; n++; }
+            }
+            TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, b) == 0, "drafts: decode step with drafts");
+            int same = 1;
+            for (int s = 0; s < k; s++)
+                same &= memcmp(a + (size_t)s * V, b + (size_t)(s == 0 ? 0 : s + d) * V, (size_t)V * sizeof(float)) == 0;
+            printf("  drafts (%s): %d decode rows alone and with %d drafts (step of %d, limit %d): %s\n", what, k,
+                   d, n, lim, same ? "same bits" : "DIFFER");
+            TEST_ASSERT(same, "a decode row's logits do not depend on draft rows in its step");
+        }
+    }
+    free(a); free(b);
+    vk_model_free(g);
+    vk_close(vk);
+}
 /* vk_q4k_unpack_x8 inverts the loader's tn_q4k_repack_x8 byte for byte on
  * random data (24 rows of 512): the model parts compare the GPU against a
  * CPU reference that unpacks through the same function, so they cannot see
@@ -827,6 +887,7 @@ int main(void) {
         part10_mixed_runs(vk, &M, tp, toks, seq);
         part8_kv16(vk, &M, tp, toks);
         part9_batch_invariance(&M);
+        part12_drafts(&M);
     }
 
     free(gl);

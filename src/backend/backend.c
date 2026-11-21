@@ -276,7 +276,6 @@ int dv_parts_begin(const DvBackendOps *const *ops, DvPart *const *part, int n, c
     DvStep st = *s;
     for (int i = 0; i < n; i++) {
         int fd = -1;
-        st.want = i == n - 1 ? s->want : NULL;
         if (ops[i]->begin(part[i], &st, &fd) != 0) return -1;
         if (i == n - 1) {
             *fence_fd = fd;

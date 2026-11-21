@@ -117,7 +117,9 @@ struct VkModel {
     VkBuf *xq;                            /* 8-bit activations [rows][n] int8, then [rows][n/32] f32 scales */
     const VkBuf *xq_of;                   /* the buffer xq holds, quantized in this step; NULL: none */
     VkBuf *attn_part;                     /* split-K partials [max_rows][nq][ATTN_MAX_SPLIT][hd + 2] */
-    int attn_split;                       /* chunks per row for the GQA kernel (0 = no split) */
+    int attn_split;                       /* chunks per row for the GQA kernel (0 = no split, -1 auto) */
+    int attn_chunk;                       /* auto split-K: positions per chunk, fixed per model */
+    unsigned wt_mask;                     /* 1 << the shader weight types the part's matmuls use */
     int attn_kind;                        /* VK_ATTN_HEAD or VK_ATTN_GQA */
     int attn_rows_min;                    /* shortest run for attn_rows.comp (0: never) */
     int pending_nw;                       /* logits rows (last part) or hidden rows of the submitted step */
@@ -692,6 +694,13 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         if (!m->p_attn_rows) FAIL("could not create the compute pipelines");
     }
     m->attn_split = -1;   /* auto */
+    /* Auto split-K cuts every row's context at the same positions, chunks
+     * of attn_chunk, whatever the step's other rows: a row's partials and
+     * their sum are then its own (chunks past its context add zeros). The
+     * smallest multiple of 128 positions (one tile) that keeps a whole
+     * context within ATTN_MAX_SPLIT chunks. */
+    m->attn_chunk = 128;
+    while (m->attn_chunk * ATTN_MAX_SPLIT < max_seq) m->attn_chunk += 128;
     if (getenv("DAVROS_VK_ATTN_SPLIT")) m->attn_split = atoi(getenv("DAVROS_VK_ATTN_SPLIT"));
     vk_pipe_set_name(m->p_attn_gqa, "attn_gqa");
     m->attn_kind = VK_ATTN_HEAD;
@@ -754,6 +763,8 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         if (kn) y->kn = upload(m, kn, (size_t)m->hd * 4);
         if (w->bk && w->bk[l]) y->bk = upload(m, w->bk[l], (size_t)kvd * 4);
         if (w->bv && w->bv[l]) y->bv = upload(m, w->bv[l], (size_t)kvd * 4);
+        m->wt_mask |= 1u << y->tq | 1u << y->tk | 1u << y->tv | 1u << y->to;
+        if (m->ne == 0) m->wt_mask |= 1u << y->t1 | 1u << y->t2 | 1u << y->t3;   /* experts: moe_mm, one kernel */
         if (!y->wq || !y->wk || !y->wv || !y->wo || (m->ne == 0 && (!y->w1 || !y->w2 || !y->w3)) ||
             !y->rms_att || !y->rms_ffn ||
             (qn && !y->qn) || (kn && !y->kn))
@@ -776,6 +787,7 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
             m->wcls = upload_cls(m);
             m->tcls = WT_F16;
         }
+        m->wt_mask |= 1u << m->tcls;
         if (!m->rms_final || !m->wcls) FAIL("out of device memory uploading the classifier");
     }
     float *fr = (float *)malloc((size_t)(m->hd / 2) * sizeof(float));
@@ -873,24 +885,59 @@ static void quant_x(VkModel *m, const VkBuf *x, int n, int rows, int q8) {
     m->xq_of = x;
 }
 
+/* The kernel mm() runs for a step of `rows` rows with weights of type wt
+ * (Q8_0 meaning: activations quantized by quant_x). Each kernel gives a
+ * row the same bits whatever the step's other rows; a step that crosses
+ * from one kernel to the next does not (vk_model_same_kernel_rows). */
+enum { MM_Q8, MM_VEC, MM_CM_S, MM_CM, MM_TILED };
+static int mm_kernel(const VkModel *m, int wt, int rows) {
+    if (wt == WT_Q8_0 && m->p_quant && rows <= MV_ROWS_Q8) return MM_Q8;
+    if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16)) return MM_VEC;
+    if (m->p_matmul_cm && rows <= CM_SMALL_ROWS) return MM_CM_S;
+    return m->p_matmul_cm ? MM_CM : MM_TILED;
+}
+
 static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d, int rows, int acc) {
     PMatmul p = { vk_buf_addr(w), vk_buf_addr(x), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
                   (uint32_t)rows, (uint32_t)wt, (uint32_t)acc, 0 };
-    if (wt == WT_Q8_0 && m->xq_of == x) {
+    switch (mm_kernel(m, wt == WT_Q8_0 && m->xq_of == x ? WT_Q8_0 : WT_F32, rows)) {
+    case MM_Q8: {
         int i = 0;
         while ((1 << i) < rows) i++;
         uint32_t per_wg = m->mvq_wr[i] * (MVQ_LOCAL / m->mvq_sg);
         p.x = vk_buf_addr(m->xq);
         vk_dispatch(m->vk, m->p_matvec_q8[i], &p, ((uint32_t)d + per_wg - 1) / per_wg, 1, 1);
-    } else if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16))
+        break;
+    }
+    case MM_VEC:
         vk_dispatch(m->vk, m->p_matvec, &p, (d + m->rpw - 1) / m->rpw, 1, 1);
-    else if (m->p_matmul_cm && rows <= CM_SMALL_ROWS)
+        break;
+    case MM_CM_S:
         vk_dispatch(m->vk, m->p_matmul_cm_s, &p, (uint32_t)(d + 63) / 64, (uint32_t)(rows + 15) / 16, 1);
-    else if (m->p_matmul_cm)
+        break;
+    case MM_CM:
         vk_dispatch(m->vk, m->p_matmul_cm, &p, ((uint32_t)d + m->cm_bn - 1) / m->cm_bn,
                     ((uint32_t)rows + m->cm_bm - 1) / m->cm_bm, 1);
-    else
+        break;
+    default:
         vk_dispatch(m->vk, m->p_matmul, &p, (uint32_t)(d + 63) / 64, (uint32_t)(rows + 63) / 64, 1);
+    }
+}
+
+/* Whether every matmul of the part runs the same kernel at a and at b
+ * rows: the weight types it holds (wt_mask), and the MoE router's f32
+ * matvec up to 16 rows. */
+static int same_kernels(const VkModel *m, int a, int b) {
+    for (int wt = WT_F32; wt <= WT_Q6K; wt++)
+        if ((m->wt_mask >> wt & 1u) && mm_kernel(m, wt, a) != mm_kernel(m, wt, b)) return 0;
+    return m->ne == 0 || (a <= 16) == (b <= 16);
+}
+
+int vk_model_same_kernel_rows(const VkModel *m, int rows) {
+    if (!m || rows < 1) return rows;
+    int r = rows;
+    while (r < m->max_rows && same_kernels(m, rows, r + 1)) r++;
+    return r;
 }
 
 static void add_bias(VkModel *m, VkBuf *x, VkBuf *b, int rows, int width) {
@@ -1087,10 +1134,11 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
 /* The command-buffer cache key of a step (vk_begin_cached): the model,
  * rows, attention kind and split. 0 (record, do not keep) unless every row
  * wants logits, since the logits gather depends on the want pattern, and
- * with split-K attention, whose chunk length follows the context (push
- * constant) and so changes every step. */
+ * with a split-K count set by DAVROS_VK_ATTN_SPLIT, whose chunk length
+ * follows the context (push constant) and so changes every step; the
+ * automatic split's chunk is fixed. */
 static uint64_t step_key(const VkModel *m, int n, const unsigned char *want, int split, int chunk) {
-    if (n <= 0 || n > 0xffff || split > 1 || chunk != 0) return 0;
+    if (n <= 0 || n > 0xffff || (split > 1 && chunk != m->attn_chunk)) return 0;
     for (int r = 0; m->last && want && r < n; r++)
         if (!want[r]) return 0;
     return (1ull << 63) | ((uint64_t)(m->attn_kind == VK_ATTN_GQA) << 62) |
@@ -1101,18 +1149,22 @@ static uint64_t step_key(const VkModel *m, int n, const unsigned char *want, int
  * least m->attn_rows_min rows of one slot at consecutive positions (a prompt
  * chunk) go to attn_rows in blocks of up to ROWS_QB rows, as (first row,
  * rows) pairs at map; every other row goes to attn, listed after the
- * blocks at map + 2 * max_rows. Sets m->n_blocks (0: no runs, attn takes
- * every row in order, as it did before blocks) and m->n_rest. The step's
- * recording depends on the split, so a step with blocks is not kept in the
- * command-buffer cache. */
-static void plan_attn_rows(VkModel *m, const int *pos, const int *slot, int n, int *map) {
+ * blocks at map + 2 * max_rows. A run ends after a row that wants logits
+ * (want NULL: every row does): a prompt chunk's last row still closes its
+ * run, but a decode row starts one of its own, so it takes attn whether or
+ * not draft rows (which want logits too) follow it. Sets m->n_blocks (0:
+ * no runs, attn takes every row in order, as it did before blocks) and
+ * m->n_rest. The step's recording depends on the split, so a step with
+ * blocks is not kept in the command-buffer cache. */
+static void plan_attn_rows(VkModel *m, const int *pos, const int *slot, const unsigned char *want, int n,
+                           int *map) {
     int *rest = map + 2 * m->max_rows;
     m->n_blocks = 0;
     m->n_rest = 0;
-    if (!m->p_attn_rows || m->attn_kind != VK_ATTN_HEAD || m->attn_rows_min <= 0) return;
+    if (!m->p_attn_rows || m->attn_kind != VK_ATTN_HEAD || m->attn_rows_min <= 0 || !want) return;
     for (int r = 0; r < n;) {
         int e = r + 1;
-        while (e < n && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1) e++;
+        while (e < n && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1 && !want[e - 1]) e++;
         if (e - r >= m->attn_rows_min) {
             for (int b = r; b < e; b += ROWS_QB) {
                 map[2 * m->n_blocks] = b;
@@ -1135,7 +1187,6 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
                              const int *slot, const unsigned char *want, int n, int *fence_fd) {
     *fence_fd = -1;
     if (!m || n <= 0 || n > m->max_rows || (m->first ? !tokens : !x)) return -1;
-    if (!m->last) want = NULL;
     m->pending_nw = 0;
     int dim = m->dim;
     /* Host side: embeddings (or the previous part's rows), positions, slots
@@ -1156,20 +1207,26 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     }
     uint64_t pos_addr = vk_buf_addr(m->meta) + (uint64_t)m->max_rows * dim * 4;
     uint64_t slot_addr = pos_addr + (uint64_t)m->max_rows * 4;
-    plan_attn_rows(m, pos, slot, n, slotb + m->max_rows);
+    plan_attn_rows(m, pos, slot, want, n, slotb + m->max_rows);
 
-    /* GQA split-K: enough (row, KV head, chunk) workgroups to cover the GPU
-     * (about 4 x 32 = 128 workgroups), chunks of at least 128 positions
-     * (one tile), at most ATTN_MAX_SPLIT. Sized by the longest row. */
+    /* GQA split-K: auto, fixed chunks of attn_chunk positions, as many as
+     * the longest row needs, so a row's split does not depend on the
+     * step's other rows. DAVROS_VK_ATTN_SPLIT=k (tuning): k chunks sized by
+     * the longest row, at least 128 positions each. */
     int split = 0, chunk = 0;
-    if (m->attn_kind == VK_ATTN_GQA) {
+    if (m->attn_kind == VK_ATTN_GQA && m->attn_split != 0) {
         int max_ctx = 0;
         for (int r = 0; r < n; r++) if (pos[r] + 1 > max_ctx) max_ctx = pos[r] + 1;
-        int want = m->attn_split >= 0 ? m->attn_split : (128 + n * m->nk - 1) / (n * m->nk);
-        int by_len = (max_ctx + 127) / 128;
-        split = want < by_len ? want : by_len;
-        if (split > ATTN_MAX_SPLIT) split = ATTN_MAX_SPLIT;
-        if (split > 1) chunk = (max_ctx + split - 1) / split;
+        if (m->attn_split < 0) {
+            chunk = m->attn_chunk;
+            split = (max_ctx + chunk - 1) / chunk;
+        } else {
+            int by_len = (max_ctx + 127) / 128;
+            split = m->attn_split < by_len ? m->attn_split : by_len;
+            if (split > ATTN_MAX_SPLIT) split = ATTN_MAX_SPLIT;
+            chunk = (max_ctx + split - 1) / split;
+        }
+        if (split <= 1) split = chunk = 0;
     }
     /* Steps where every row wants logits (decode) recur with the same
      * recording: replay it instead of recording 400 dispatches again. */
