@@ -204,7 +204,6 @@ static int tls_write_all(xtc_tls_t *t, int fd, const char *p, size_t len, int64_
 #else
 /* libxtc without a TLS backend (--with-tls=none, MSVC): no session is ever
  * attached; the server refuses --tls-cert at start (conn_tls_available). */
-typedef struct xtc_tls xtc_tls_t;
 static xtc_tls_t *tls_of(int fd) { (void)fd; return NULL; }
 static long tls_read_some(xtc_tls_t *t, int fd, void *buf, size_t cap, int64_t deadline_ns) {
     (void)t; (void)fd; (void)buf; (void)cap; (void)deadline_ns;
