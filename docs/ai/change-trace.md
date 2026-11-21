@@ -64,6 +64,7 @@
 - Checked: `test_gemma_matches_reference` (scalar reference, single token and batched), PPL
   within 0.3 % of llama.cpp 7d7f028 on both, prompt ids equal, greedy ids equal until a
   near-tie on most prompts (see notes).
+
 ### 2026-11-20 — Vulkan: more models on the GPU, faster prefill (wip/w1-vk)
 
 - K-quants (Q4_K, Q6_K; kquant.glsl) in matvec, matmul and matmul_cm; Q4_K_M files run whole on
