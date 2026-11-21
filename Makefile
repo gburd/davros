@@ -349,7 +349,7 @@ AVX2_TUS := math/ternary_matmul_avx2 math/ternary_matmul_packed_avx2 \
             math/elementwise_avx2 math/rmsnorm_avx2 math/softmax_avx2 \
             core/unpack_avx2 \
             math/matmul_q4k math/matmul_q4k_x8 math/matmul_q2k math/matmul_q8_0 \
-            math/matmul_q5_0 math/matmul_q5_1 math/matmul_q5k math/matmul_q2_0 \
+            math/matmul_q5_0 math/matmul_q5_1 math/matmul_q2_0 \
             math/matmul_f16 math/quantize_i8 math/parallel_matmul math/matmul_q6k \
             math/q8_0_act math/kvq4_avx2 math/matmul_nvfp4 math/matmul_iq2xxs \
             math/matmul_kq

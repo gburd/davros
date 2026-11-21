@@ -248,7 +248,6 @@ set(MATH_SOURCES
     src/math/matmul_q5_0.c
     src/math/matmul_q5_1.c
     src/math/matmul_q8_0.c
-    src/math/matmul_q5k.c
     src/math/matmul_q6k.c
     src/math/matmul_kq.c
     src/math/q8_0_act.c
@@ -611,7 +610,7 @@ if(DAVROS_DIST AND NOT MSVC)
         src/math/elementwise_avx2.c src/math/rmsnorm_avx2.c src/math/softmax_avx2.c
         src/core/unpack_avx2.c
         src/math/matmul_q4k.c src/math/matmul_q4k_x8.c src/math/matmul_q2k.c src/math/matmul_q8_0.c
-        src/math/matmul_q5_0.c src/math/matmul_q5_1.c src/math/matmul_q5k.c src/math/matmul_q6k.c
+        src/math/matmul_q5_0.c src/math/matmul_q5_1.c src/math/matmul_q6k.c
         src/math/matmul_f16.c src/math/quantize_i8.c src/math/parallel_matmul.c
         src/math/q8_0_act.c src/math/kvq4_avx2.c src/math/matmul_nvfp4.c src/math/matmul_iq2xxs.c
         src/math/matmul_kq.c)
