@@ -1,0 +1,202 @@
+/**
+ * test_model_registry.c — engine/model_registry (multi-model serving and hot
+ * swap, 2026-11-21): names, the memory budget with LRU eviction and pinning,
+ * unload and swap while a request holds the model (unloaded only after it
+ * lets go and a grace period passes), keep-alive expiry, and readers on
+ * several threads during repeated swaps never see an unloaded model.
+ *
+ * The loader is a fake: a "model" is a small struct whose cost is parsed
+ * from the path ("m:<bytes>"). Unloaded models are poisoned and kept until
+ * the end, so a reader that touched one after its unload is caught.
+ */
+#include "engine/model_registry.h"
+#include "test_harness.h"
+
+#include <xtc_rcu.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LIVE 0x11115u
+#define DEAD 0xdeadu
+
+typedef struct FakeModel {
+    atomic_uint       magic;
+    char              path[64];
+    struct FakeModel *next_dead;
+} FakeModel;
+
+static atomic_int g_live;
+static FakeModel *g_dead;
+static pthread_mutex_t g_dead_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void *fake_load(void *ud, const char *path, size_t *bytes, char *why, size_t cap) {
+    (void)ud;
+    unsigned long n = 0;
+    if (sscanf(path, "m:%lu", &n) != 1) { snprintf(why, cap, "no such file"); return NULL; }
+    FakeModel *m = (FakeModel *)calloc(1, sizeof(*m));
+    atomic_init(&m->magic, LIVE);
+    snprintf(m->path, sizeof(m->path), "%s", path);
+    *bytes = n;
+    atomic_fetch_add(&g_live, 1);
+    return m;
+}
+
+static void fake_unload(void *ud, void *p) {
+    (void)ud;
+    FakeModel *m = (FakeModel *)p;
+    atomic_store(&m->magic, DEAD);
+    pthread_mutex_lock(&g_dead_mu);
+    m->next_dead = g_dead;
+    g_dead = m;
+    pthread_mutex_unlock(&g_dead_mu);
+    atomic_fetch_sub(&g_live, 1);
+}
+
+static void free_dead(void) {
+    while (g_dead) { FakeModel *n = g_dead->next_dead; free(g_dead); g_dead = n; }
+}
+
+static const ModelLoaderOps k_ops = { fake_load, fake_unload, NULL, NULL };
+
+static FakeModel *fm(ModelEntry *e) { return (FakeModel *)model_registry_model(e); }
+
+static void test_names_and_unload_while_held(void) {
+    ModelRegistry r;
+    TEST_ASSERT(model_registry_init(&r, &k_ops, 0) == MODEL_REG_OK, "init");
+    char why[160];
+    TEST_ASSERT(model_registry_load(&r, "a", "m:10", 0, why, sizeof(why)) == MODEL_REG_OK, "load a");
+    TEST_ASSERT(model_registry_load(&r, "b", "m:20", 0, why, sizeof(why)) == MODEL_REG_OK, "load b");
+    TEST_ASSERT(model_registry_load(&r, "a", "m:10", 0, why, sizeof(why)) == MODEL_REG_E_TAKEN, "taken");
+    TEST_ASSERT(model_registry_load(&r, "x/y", "m:1", 0, why, sizeof(why)) == MODEL_REG_E_NAME, "bad name");
+    TEST_ASSERT(model_registry_load(&r, "c", "nofile", 0, why, sizeof(why)) == MODEL_REG_E_LOAD, "load error");
+    TEST_ASSERT(atomic_load(&r.used_bytes) == 30, "30 bytes in use");
+
+    ModelEntry *a = model_registry_acquire(&r, "a");
+    TEST_ASSERT(a && strcmp(fm(a)->path, "m:10") == 0, "acquire a");
+    TEST_ASSERT(model_registry_acquire(&r, "zz") == NULL, "unknown name");
+    ModelInfo li[4];
+    TEST_ASSERT(model_registry_list(&r, li, 4) == 2 && li[0].active == 1 && li[1].active == 0, "list states");
+
+    TEST_ASSERT(model_registry_unload(&r, "a") == 0, "unload a while held");
+    TEST_ASSERT(model_registry_acquire(&r, "a") == NULL, "a gone by name");
+    model_registry_reclaim(&r);
+    TEST_ASSERT(atomic_load(&fm(a)->magic) == LIVE && atomic_load(&g_live) == 2,
+                "a stays loaded while a request holds it");
+    model_registry_release(a);
+    TEST_ASSERT(atomic_load(&g_live) == 2, "not unloaded before a grace period");
+    model_registry_reclaim(&r);
+    TEST_ASSERT(atomic_load(&g_live) == 1 && atomic_load(&r.used_bytes) == 20,
+                "a unloaded after the release and a grace period");
+    TEST_ASSERT(model_registry_unload(&r, "a") == -1, "second unload: not found");
+    model_registry_fini(&r);
+    TEST_ASSERT(atomic_load(&g_live) == 0, "fini unloads everything");
+}
+
+static void test_budget_lru_pinned(void) {
+    ModelRegistry r;
+    TEST_ASSERT(model_registry_init(&r, &k_ops, 100) == MODEL_REG_OK, "init with budget 100");
+    char why[160];
+    TEST_ASSERT(model_registry_load(&r, "p", "m:40", MODEL_REG_PINNED, why, sizeof(why)) == 0, "pinned p");
+    TEST_ASSERT(model_registry_load(&r, "a", "m:30", 0, why, sizeof(why)) == 0, "a");
+    TEST_ASSERT(model_registry_load(&r, "b", "m:30", 0, why, sizeof(why)) == 0, "b");
+    model_registry_release(model_registry_acquire(&r, "a"));   /* a used after b: b is the LRU */
+    TEST_ASSERT(model_registry_load(&r, "c", "m:30", 0, why, sizeof(why)) == 0, "c evicts one");
+    ModelEntry *b = model_registry_acquire(&r, "b"), *a = model_registry_acquire(&r, "a");
+    TEST_ASSERT(!b && a, "the least recently used (b) went, a stayed");
+    TEST_ASSERT(atomic_load(&r.used_bytes) <= 100 && atomic_load(&r.evictions) == 1, "within budget");
+    /* a held, p pinned: only c may go; 60 does not fit even then. */
+    TEST_ASSERT(model_registry_load(&r, "d", "m:60", 0, why, sizeof(why)) == MODEL_REG_E_BUDGET,
+                "too big while the others are held or pinned: refused");
+    ModelEntry *p = model_registry_acquire(&r, "p");
+    TEST_ASSERT(p != NULL, "pinned model never evicted");
+    model_registry_release(p);
+    model_registry_release(a);
+    TEST_ASSERT(model_registry_load(&r, "d", "m:60", 0, why, sizeof(why)) == 0, "fits once a is idle");
+    TEST_ASSERT(atomic_load(&r.used_bytes) <= 100, "within budget after eviction");
+    model_registry_fini(&r);
+    TEST_ASSERT(atomic_load(&g_live) == 0, "all unloaded");
+}
+
+static void test_swap_and_expire(void) {
+    ModelRegistry r;
+    TEST_ASSERT(model_registry_init(&r, &k_ops, 0) == MODEL_REG_OK, "init");
+    char why[160];
+    TEST_ASSERT(model_registry_load(&r, "m", "m:1", 0, why, sizeof(why)) == 0, "load m v1");
+    ModelEntry *old = model_registry_acquire(&r, "m");
+    TEST_ASSERT(model_registry_load(&r, "m", "m:2", MODEL_REG_REPLACE, why, sizeof(why)) == 0, "swap to v2");
+    ModelEntry *nw = model_registry_acquire(&r, "m");
+    TEST_ASSERT(strcmp(fm(old)->path, "m:1") == 0 && strcmp(fm(nw)->path, "m:2") == 0,
+                "the holder keeps v1, new lookups get v2");
+    model_registry_release(old);
+    model_registry_reclaim(&r);
+    TEST_ASSERT(atomic_load(&g_live) == 1, "v1 unloaded after its last holder");
+    model_registry_release(nw);
+
+    int64_t t0 = xtc_clock_mono();
+    TEST_ASSERT(model_registry_expire(&r, t0, 60LL * 1000000000) == 0, "used just now: kept");
+    TEST_ASSERT(model_registry_expire(&r, t0 + 61LL * 1000000000, 60LL * 1000000000) == 1,
+                "idle past keep-alive: expired");
+    model_registry_reclaim(&r);
+    TEST_ASSERT(atomic_load(&g_live) == 0, "expired model unloaded");
+    model_registry_fini(&r);
+}
+
+/* Readers on several threads take and drop the model while a writer swaps
+ * it and reclaims; a held model must always be live. */
+typedef struct { ModelRegistry *r; atomic_int *stop; int bad, got; } ReaderArg;
+
+static void *reader(void *p) {
+    ReaderArg *a = (ReaderArg *)p;
+    while (!atomic_load(a->stop)) {
+        ModelEntry *e = model_registry_acquire(a->r, "m");
+        if (!e) continue;
+        a->got++;
+        for (int k = 0; k < 50; k++)
+            if (atomic_load(&fm(e)->magic) != LIVE) a->bad++;
+        model_registry_release(e);
+    }
+    return NULL;
+}
+
+static void test_swap_under_readers(void) {
+    ModelRegistry r;
+    TEST_ASSERT(model_registry_init(&r, &k_ops, 0) == MODEL_REG_OK, "init");
+    char why[160];
+    TEST_ASSERT(model_registry_load(&r, "m", "m:1", 0, why, sizeof(why)) == 0, "load m");
+    atomic_int stop;
+    atomic_init(&stop, 0);
+    enum { NR = 4 };
+    pthread_t th[NR];
+    ReaderArg ra[NR];
+    for (int i = 0; i < NR; i++) {
+        ra[i] = (ReaderArg){ &r, &stop, 0, 0 };
+        pthread_create(&th[i], NULL, reader, &ra[i]);
+    }
+    for (int i = 0; i < 300; i++) {
+        char path[32];
+        snprintf(path, sizeof(path), "m:%d", 2 + i);
+        (void)model_registry_load(&r, "m", path, MODEL_REG_REPLACE, why, sizeof(why));
+        if (i % 10 == 9) model_registry_reclaim(&r);
+    }
+    atomic_store(&stop, 1);
+    int bad = 0, got = 0;
+    for (int i = 0; i < NR; i++) { pthread_join(th[i], NULL); bad += ra[i].bad; got += ra[i].got; }
+    model_registry_reclaim(&r);
+    TEST_ASSERT(got > 0, "readers took the model");
+    TEST_ASSERT(bad == 0, "no reader saw an unloaded model during 300 swaps");
+    TEST_ASSERT(atomic_load(&g_live) == 1, "every swapped-out model was unloaded");
+    model_registry_fini(&r);
+    TEST_ASSERT(atomic_load(&g_live) == 0, "all unloaded");
+}
+
+int main(void) {
+    RUN_TEST(test_names_and_unload_while_held);
+    RUN_TEST(test_budget_lru_pinned);
+    RUN_TEST(test_swap_and_expire);
+    RUN_TEST(test_swap_under_readers);
+    free_dead();
+    TEST_SUMMARY();
+}

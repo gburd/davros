@@ -477,6 +477,7 @@ set(API_SOURCES
     src/engine/engine.c
     src/engine/batch_core.c
     src/engine/lora_registry.c
+    src/engine/model_registry.c
     src/engine/placement.c
     src/engine/spec_ngram.c
     src/engine/spec_policy.c
