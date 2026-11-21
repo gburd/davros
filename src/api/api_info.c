@@ -1,5 +1,6 @@
 #include "api/config_endpoint.h"
 #include "api/api_info.h"
+#include "api/conn_io.h"
 #include "transformer/embed.h"
 #include <string.h>
 #include "api/json_write.h"
@@ -254,6 +255,7 @@ char *api_config_json(const ApiContext *ctx) {
     jb_int(&jb, ctx ? ctx->server_config.grammar_memory_mb : DAVROS_GRAMMAR_MEMORY_MB_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "grammar_memory_used_bytes"); jb_int(&jb, (long long)gbnf_memory_used());
     jb_raw(&jb, ","); jb_key(&jb, "tls"); jb_bool(&jb, ctx && ctx->tls);
+    jb_raw(&jb, ","); jb_key(&jb, "tls_available"); jb_bool(&jb, conn_tls_available());
     /* --control-vector: the names a request's "steering" may pick. */
     jb_raw(&jb, ","); jb_key(&jb, "control_vectors"); jb_raw(&jb, "[");
     const SteerSet *cvs = ctx ? ctx->server_config.steer : NULL;

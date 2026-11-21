@@ -50,7 +50,10 @@ start_server() {
 
 # 0. A build without TLS refuses --tls-cert: skip.
 if ! start_server --tls-cert "$TMP/a.crt" --tls-key "$TMP/a.key" --client-timeout 2; then
-    if grep -q "this build has no TLS" "$TMP/server.log"; then echo "SKIP: built without TLS"; exit 0; fi
+    if grep -q "this build has no TLS" "$TMP/server.log"; then
+        $BIN --version | grep -q "^TLS (--tls-cert): none" || { echo "  [FAIL] --version: no TLS line"; exit 1; }
+        echo "SKIP: built without TLS (--version says so)"; exit 0
+    fi
     fail "the TLS server did not start"; tail -5 "$TMP/server.log"
     echo "RESULT: $n_pass passed, $n_fail failed"; exit 1
 fi
@@ -58,6 +61,11 @@ grep -q "https://127.0.0.1:$PORT" "$TMP/server.log" && pass "the banner says htt
     || fail "banner: $(grep -m1 listening "$TMP/server.log")"
 H="https://127.0.0.1:$PORT"
 CA=(--cacert "$TMP/a.crt")
+$BIN --version | grep -q "^TLS (--tls-cert): openssl" && pass "--version says the build has TLS" \
+    || fail "--version: $($BIN --version | grep TLS)"
+curl -s "${CA[@]}" "$H/v1/config" | python3 -c '
+import json, sys; f = json.load(sys.stdin)["features"]; sys.exit(0 if f["tls"] and f["tls_available"] else 1)' \
+    && pass "/v1/config: tls and tls_available" || fail "/v1/config tls fields"
 
 # 1. A chat over HTTPS, verified against the test's CA.
 body='{"messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":16,"temperature":0}'

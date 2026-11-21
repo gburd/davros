@@ -25,6 +25,7 @@
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
 #include "cli/config_cmd.h"
+#include "api/conn_io.h"
 #include "cli/batch_cmd.h"
 #include "cli/args.h"
 #include "transformer/attn_tiled.h"
@@ -440,6 +441,7 @@ int main(int argc, char **argv) {
         printf("davros %s\n", DAVROS_VERSION_STR);
         printf("SIMD backend (this CPU): %s\n", tn_simd_init());
         printf("libxtc %s\n", davros_rt_version());
+        printf("TLS (--tls-cert): %s\n", conn_tls_available() ? "openssl" : "none (built without OpenSSL)");
         return 0;
     }
 

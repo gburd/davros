@@ -105,7 +105,31 @@ set(XTC_SRC ${CMAKE_SOURCE_DIR}/third_party/libxtc)
 if(NOT EXISTS ${XTC_SRC}/dist/configure)
     message(FATAL_ERROR "libxtc sources missing: run  git submodule update --init third_party/libxtc")
 endif()
-set(XTC_CONF --with-tls=none)
+# HTTPS (--tls-cert/--tls-key): libxtc's xtc_tls on OpenSSL when pkg-config
+# finds it, as the Makefile's TLS=auto; -DDAVROS_TLS=OFF builds without it.
+# MSVC's libxtc has no TLS backend.
+option(DAVROS_TLS "HTTPS through libxtc xtc_tls on OpenSSL, when pkg-config finds it" ON)
+set(XTC_TLS_CPPFLAGS "")
+set(XTC_TLS_LDFLAGS "")
+if(DAVROS_TLS AND NOT MSVC)
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(DAVROS_OPENSSL QUIET openssl)
+    endif()
+endif()
+if(DAVROS_OPENSSL_FOUND)
+    set(XTC_CONF --with-tls=openssl)
+    foreach(d ${DAVROS_OPENSSL_INCLUDE_DIRS})
+        string(APPEND XTC_TLS_CPPFLAGS " -I${d}")
+    endforeach()
+    foreach(d ${DAVROS_OPENSSL_LIBRARY_DIRS})
+        string(APPEND XTC_TLS_LDFLAGS " -L${d}")
+    endforeach()
+    message(STATUS "davros: HTTPS on OpenSSL ${DAVROS_OPENSSL_VERSION}")
+else()
+    set(XTC_CONF --with-tls=none)
+    message(STATUS "davros: no HTTPS (OpenSSL not found by pkg-config, or DAVROS_TLS=OFF)")
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # xtc_accel_wait_fence for the GPU step's sync_file (engine fence waiter).
     list(APPEND XTC_CONF --with-accel=auto --with-io-backend=epoll)
@@ -122,7 +146,8 @@ function(davros_add_libxtc name cflags)
     ExternalProject_Add(${name}_build
         SOURCE_DIR ${XTC_SRC}
         BINARY_DIR ${bin}
-        CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER} "CFLAGS=${cflags}" "LDFLAGS=${ARGN}"
+        CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER} "CFLAGS=${cflags}"
+                          "CPPFLAGS=${XTC_TLS_CPPFLAGS}" "LDFLAGS=${ARGN}${XTC_TLS_LDFLAGS}"
                           ${XTC_SRC}/dist/configure ${conf}
         BUILD_COMMAND make libxtc.a
         INSTALL_COMMAND ""
@@ -133,6 +158,9 @@ function(davros_add_libxtc name cflags)
         INTERFACE_INCLUDE_DIRECTORIES "${XTC_SRC}/src/inc;${bin}"
         INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${XTC_SRC}/src/inc;${bin}")
     add_dependencies(${name} ${name}_build)
+    if(DAVROS_OPENSSL_FOUND)
+        set_target_properties(${name} PROPERTIES INTERFACE_LINK_LIBRARIES "${DAVROS_OPENSSL_LINK_LIBRARIES}")
+    endif()
 endfunction()
 if(MSVC)
     # MSVC has no configure/make: the static library from the sources
@@ -703,7 +731,8 @@ if(ENABLE_TESTS)
     if(DAVROS_DST AND NOT MSVC)
         set(XTC_SIM_PREFIX ${CMAKE_BINARY_DIR}/xtc_sim-inst)
         set(XTC_SIM_CONF ${XTC_CONF})
-        list(FILTER XTC_SIM_CONF EXCLUDE REGEX "^--with-io-backend=")
+        list(FILTER XTC_SIM_CONF EXCLUDE REGEX "^--with-(io-backend|tls)=")
+        list(APPEND XTC_SIM_CONF --with-tls=none)
         ExternalProject_Add(xtc_sim_build
             SOURCE_DIR ${XTC_SRC}
             BINARY_DIR ${CMAKE_BINARY_DIR}/xtc_sim

@@ -53,6 +53,15 @@ compilers), `make`, and `curl` or `wget`. The build compiles the libxtc runtime 
 `git submodule update --init third_party/libxtc`. Build targets are listed in the
 [README](../README.md#build).
 
+HTTPS (`--tls-cert`, `--tls-key`) needs OpenSSL 3 at build time. `make` and CMake both find
+it with `pkg-config openssl` (install `libssl-dev`, `openssl-devel`, or put Nix's
+`openssl.dev` on `PKG_CONFIG_PATH`) and build without it when it is missing; `make TLS=1`
+fails instead, and `make TLS=0` or `cmake -DDAVROS_TLS=OFF` leaves it out. The released
+binaries (`make dist`) have no HTTPS, so they need no libssl; build with
+`make dist DIST_TLS=auto` to include it. `davros --version` prints `TLS (--tls-cert): openssl`
+or `none`, and `GET /v1/config` reports it as `features.tls_available`. The MSVC build has no
+TLS.
+
 ## Guided setup and persistent settings
 
 `davros config` walks you through five plain-language steps (model,
