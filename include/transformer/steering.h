@@ -66,7 +66,7 @@ void steer_vec_free(SteerVec *v);
 
 /* Loads each of paths[i] with scales[i] into set and builds the sum; the
  * layer range [l0, l1] (l1 < 0 = the last layer). Names repeat as file
- * name, file name#2 ... Returns TN_OK or the first load error (set freed). */
+ * name, file name#02 ... Returns TN_OK or the first load error (set freed). */
 TernaryError steer_set_load(SteerSet *set, const char *const *paths, const float *scales, int n,
                             int n_layers, int dim, int l0, int l1);
 void steer_set_free(SteerSet *set);

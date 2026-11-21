@@ -101,7 +101,7 @@ static void test_set(void) {
     const float scales[3] = { 2.0f, -1.0f, 1.0f };
     SteerSet set;
     TEST_ASSERT_EQ(steer_set_load(&set, paths, scales, 3, LAYERS, DIM, 0, -1), TN_OK, "load three");
-    TEST_ASSERT(steer_set_find(&set, "cvec_s") && steer_set_find(&set, "cvec_s#2") &&
+    TEST_ASSERT(steer_set_find(&set, "cvec_s") && steer_set_find(&set, "cvec_s#02") &&
                 steer_set_find(&set, "cvec_t"), "names are unique");
     TEST_ASSERT_FLOAT_EQ(set.sum.v[DIM + 0], 3.0f, 1e-6f, "the default is the scaled sum");
     TEST_ASSERT_FLOAT_EQ(set.sum.v[DIM + 1], -1.0f, 1e-6f, "with negative scales");

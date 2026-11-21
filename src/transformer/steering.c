@@ -118,8 +118,9 @@ static void unique_name(SteerSet *set, int i) {
     SteerVec *v = &set->vec[i];
     char base[64];
     snprintf(base, sizeof(base), "%s", v->name);
-    for (int k = 2; steer_set_find(set, v->name) != v; k++)
-        snprintf(v->name, sizeof(v->name), "%.52s#%d", base, k);
+    /* k <= STEER_MAX_VECTORS: two digits, so the name always fits. */
+    for (unsigned k = 2; k <= STEER_MAX_VECTORS && steer_set_find(set, v->name) != v; k++)
+        snprintf(v->name, sizeof(v->name), "%.52s#%02u", base, k % 100u);
 }
 
 TernaryError steer_set_load(SteerSet *set, const char *const *paths, const float *scales, int n,
