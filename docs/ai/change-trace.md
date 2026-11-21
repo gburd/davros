@@ -20,6 +20,13 @@
   with; `gen_session_start` resets a record from another adapter, `pick_slot` counts no match.
 - Tests: test_forward_batch mixed-adapter multi step, test_lora_registry, tests/e2e_lora.sh
   (10 checks on SmolLM2-135M with seeded random adapters).
+- `engine/model_registry` (not wired yet, waits for wip/w2-pool's engine routing): named models
+  through loader callbacks, lock-free lookups on an RCU-published immutable table, refcounted
+  entries retired with `xtc_rcu_retire`, a memory budget with LRU eviction of idle unpinned
+  models, swap (`MODEL_REG_REPLACE`) and keep-alive expiry. xtc_rcu on floki: read-side 2.8 ns
+  on an OS thread; synchronize under 1 us without long readers, the length of a reader's step
+  with one (it spins). test_model_registry 43/43, including 4 reader threads during 300 swaps.
+
 
 ### 2026-11-21 — `--engines N`: engines side by side, routed by prefix hash (wip/w2-pool)
 
