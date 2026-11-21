@@ -9,6 +9,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -214,15 +215,18 @@ extern "C" int cu_quant_q8(void *st, const float *x, void *xq, int n, int rows) 
  * lane sums its blocks in the same order, so a row's result does not
  * depend on the other rows of the step (batch invariant). */
 #define Q8_KC 32
+#ifndef Q8_WARPS
+#define Q8_WARPS 8   /* warps per block: they share the staged activations */
+#endif
 template <int R, int WR>
-__global__ void __launch_bounds__(GEMV_WARPS * 32)
+__global__ void __launch_bounds__(Q8_WARPS * 32)
 gemv_q8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, float *__restrict__ out, int n,
                int d, int rows, int rows_all, int r0, int acc) {
     constexpr int CNT = R * WR;
     __shared__ int4 xs[R][2][Q8_KC];   /* [row][half][block]: lane-consecutive 16-byte loads */
     __shared__ float xss[R][Q8_KC];
     int lane = threadIdx.x & 31;
-    int j0 = (blockIdx.x * GEMV_WARPS + (threadIdx.x >> 5)) * WR;
+    int j0 = (blockIdx.x * Q8_WARPS + (threadIdx.x >> 5)) * WR;
     const __half *wsc = (const __half *)(w + (size_t)d * n);
     const float *xsc = (const float *)(xq + (size_t)rows_all * n) + (size_t)r0 * (n / 32);
     const int8_t *xr = xq + (size_t)r0 * n;
@@ -316,8 +320,8 @@ static int g_q8_wr_read;
 template <int R>
 static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8_t *x, float *out, int n, int d,
                            int nr, int rows, int r0, int acc) {
-    dim3 b(GEMV_WARPS * 32);
-    unsigned g = (unsigned)((d + GEMV_WARPS * wr - 1) / (GEMV_WARPS * wr));
+    dim3 b(Q8_WARPS * 32);
+    unsigned g = (unsigned)((d + Q8_WARPS * wr - 1) / (Q8_WARPS * wr));
     if (wr == 1) gemv_q8_kernel<R, 1><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
     else if (wr == 2) gemv_q8_kernel<R, 2><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
     else gemv_q8_kernel<R, 4><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
@@ -682,7 +686,9 @@ extern "C" int cu_attn_ok(int hd, int group) {
  */
 #include <mma.h>
 #define AR_WARPS 4
-#define AR_T 64
+/* Positions per K/V tile: 64 for head width 64; 32 for 128, whose 64-wide
+ * tiles would need 107 KiB of shared memory (an L4 gives a block 99). */
+#define AR_T (HD == 64 ? 64 : 32)
 template <int HD>
 static size_t attn_rows_smem(void) {
     return (size_t)2 * AR_T * HD * 2 + (size_t)AR_WARPS * (16 * HD * 2 + 16 * AR_T * 4 + 16 * AR_T * 2 + 16 * HD * 4 + 3 * 16 * 4);
@@ -822,9 +828,12 @@ static int attn_rows_launch(cudaStream_t s, dim3 g, const float *q, const __half
     static int attr_set;
     size_t sm = attn_rows_smem<HD>();
     if (!attr_set) {   /* above 48 KiB: opt in once per process */
-        if (cudaFuncSetAttribute(attn_rows_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) !=
-            cudaSuccess)
+        cudaError_t e = cudaFuncSetAttribute(attn_rows_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+        if (e != cudaSuccess) {
+            fprintf(stderr, "[cuda] attention needs %zu bytes of shared memory per block: %s\n", sm,
+                    cudaGetErrorString(e));
             return -1;
+        }
         attr_set = 1;
     }
     attn_rows_kernel<HD><<<g, AR_WARPS * 32, sm, s>>>(q, k, v, pos, slot, out, blocks, nq, nk, max_seq, layer,

@@ -934,7 +934,8 @@ int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     if (cudaEventRecord(d->ev_end[d->cur], d->stream) != cudaSuccess) m->failed = 1;
     if (m->failed) {
         cudaStreamSynchronize(d->stream);
-        (void)cudaGetLastError();
+        cudaError_t e = cudaGetLastError();
+        fprintf(stderr, "[cuda] step of %d rows failed to queue: %s\n", n, cudaGetErrorString(e));
         return -1;
     }
     m->pending = 1;
