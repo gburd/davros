@@ -53,6 +53,15 @@ typedef struct {
 void tn_q4k_repack_x8(TnQ4KX8Block *out, const uint8_t *rows[8], int n_blocks);
 
 /*
+ * tn_q4k_x8_has_simd — 1 when this binary's x8 kernels have their SIMD form
+ * and the running CPU can execute it, else 0. The loader repacks Q4_K into
+ * the x8 layout only then: the portable form is slower than the row kernel.
+ * It asks here, not with its own TN_HAS_AVX2, because `make dist` builds
+ * this file with -mavx2 but the loader at the x86-64-v2 baseline.
+ */
+int tn_q4k_x8_has_simd(void);
+
+/*
  * parallel_matmul_q4k_x8_preq — GEMV against x8-repacked Q4_K weights.
  *
  *   out:      float[d]              — output vector (d must be a multiple of 8)

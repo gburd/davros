@@ -15,6 +15,7 @@
 
 #include "math/matmul_q4k_x8.h"
 #include "math/matmul_q4k.h"
+#include "math/cpu_features.h"
 #include "test_harness.h"
 
 #include <stdint.h>
@@ -245,6 +246,17 @@ static void test_random_vs_row_kernel(void) {
     run_random_case(35, 8, 3u);
 }
 
+/* The loader repacks only when tn_q4k_x8_has_simd(); on x86-64 every build
+ * (dist included, where this file gets -mavx2) must say yes on an AVX2 CPU. */
+static void test_has_simd_matches_cpu(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    TEST_ASSERT(tn_q4k_x8_has_simd() == (tn_cpu_features_detect()->avx2 ? 1 : 0),
+                "tn_q4k_x8_has_simd() follows the CPU's AVX2 flag");
+#else
+    TEST_ASSERT(tn_q4k_x8_has_simd() == 0, "no SIMD x8 kernel off x86");
+#endif
+}
+
 int main(void) {
     RUN_TEST(test_one_group);
     RUN_TEST(test_few_blocks);
@@ -252,5 +264,6 @@ int main(void) {
     RUN_TEST(test_real_attn_dim);
     RUN_TEST(test_real_ffn_hidden_dim);
     RUN_TEST(test_random_vs_row_kernel);
+    RUN_TEST(test_has_simd_matches_cpu);
     TEST_SUMMARY();
 }

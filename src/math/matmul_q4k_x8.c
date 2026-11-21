@@ -28,6 +28,7 @@
 #include "math/matmul_q4k_x8.h"
 #include "core/f16.h"
 #include "core/platform.h"
+#include "math/cpu_features.h"
 #include <string.h>
 
 #if TN_HAS_AVX2
@@ -35,6 +36,14 @@
 #endif
 
 #define Q4K_BYTES 144
+
+int tn_q4k_x8_has_simd(void) {
+#if TN_HAS_AVX2
+    return tn_cpu_features_detect()->avx2 ? 1 : 0;
+#else
+    return 0;
+#endif
+}
 
 /* ── Repack: 8 rows' raw Q4_K bytes -> interleaved TnQ4KX8Block ─────────────
  * Byte-exact port of make_block_q4_Kx8(..., blck_size_interleave=8). */

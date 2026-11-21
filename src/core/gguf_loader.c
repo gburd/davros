@@ -2688,11 +2688,11 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         /* Zero-copy: F32 data lives in mmap for model lifetime */          \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_F32;                                    \
-    } else if (TN_HAS_AVX2 && _t->type == GGUF_TYPE_Q4_K &&               \
+    } else if (_t->type == GGUF_TYPE_Q4_K && tn_q4k_x8_has_simd() &&        \
                _n_elems % 256 == 0 && (size_t)(n_inner) % 256 == 0 &&      \
                (size_t)(d_rows) % 8 == 0) {                                 \
-        /* Only the AVX2 build has a SIMD kernel for the x8 layout; the     \
-         * others run the row kernel on the raw bytes (below). */           \
+        /* Only where the x8 kernel runs its SIMD form; elsewhere the row   \
+         * kernel runs on the raw bytes (below). */                         \
         /* Repack into the x8-interleaved layout once, at load time (not    \
          * per-token) — real multi-row SIMD-lane GEMV, matching llama.cpp's \
          * actual technique rather than an approximation of it. */          \
@@ -2903,12 +2903,19 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
      * ternary path; a mix of ternary and float projections has no kernel
      * path, so it is refused rather than misdispatched. */
     {
-        int n_tern = 0, n_proj = 0;
+        int n_tern = 0, n_proj = 0, n_x8 = 0;
         for (int l = 0; l < nl; l++) {
             const int t7[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                                 w->w1_type[l], w->w2_type[l], w->w3_type[l] };
-            for (int k = 0; k < 7; k++) { n_proj++; n_tern += (t7[k] == WEIGHT_TYPE_TERNARY); }
+            for (int k = 0; k < 7; k++) {
+                n_proj++;
+                n_tern += (t7[k] == WEIGHT_TYPE_TERNARY);
+                n_x8   += (t7[k] == WEIGHT_TYPE_Q4K_X8);
+            }
         }
+        /* Names the kernel a Q4_K file runs (the dist smoke test reads it). */
+        if (n_x8)
+            printf("[GGUF] Q4_K: %d projections repacked for the x8 kernel\n", n_x8);
         if (n_tern && n_tern != n_proj) {
             fprintf(stderr, "[gguf_loader] mixed I2_S and non-ternary projections are not supported\n");
             return TN_ERR_UNSUPPORTED;

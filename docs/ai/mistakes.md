@@ -27,9 +27,14 @@
   `test_q4k_x8_matmul` passed because its synthetic blocks only had normal scales.
 - Fix: the scalar x8 kernel calls `tn_f16_to_f32` (core/f16.h), and the test adds random
   blocks, half of them with subnormal scales, against `parallel_matmul_q4k_preq`. The loader
-  still repacks only in AVX2 builds (the scalar form is slower than the row kernel).
+  repacks only where `tn_q4k_x8_has_simd()` (matmul_q4k_x8.c, run-time CPU check) says the
+  SIMD form runs; a first version gated on `TN_HAS_AVX2` in the loader's own TU, which is 0
+  in `make dist` (loader at x86-64-v2, kernel at -mavx2), so the release binary lost the x8
+  kernel on every AVX2 CPU.
 - Prevention: every kernel form, scalar included, has a test against the reference on random
   data including subnormal scales; a private f16 decoder is a bug (the 2026-11-11 entry fixed
+  ten of them and missed this one). A kernel choice made outside the kernel's TU asks the
+  kernel's TU, never a compile-time macro of its own.
   ten of them and missed this one).
   every build, but the x8 GEMV's non-AVX2 form is a per-element scalar de-interleave, slower
   than the scalar row dot: on ARM every Q4_K_M model ran it (2.6 tok/s against llama.cpp's
