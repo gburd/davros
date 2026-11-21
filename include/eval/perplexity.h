@@ -18,10 +18,15 @@
 #include "core/weights.h"
 #include "threading/thread_pool.h"
 
+#include <stdatomic.h>
+
 typedef struct {
     int n_ctx;       /* tokens per chunk (default 512, capped at the context size) */
     int max_chunks;  /* 0 = every full chunk in the stream */
     int bos_token;   /* < 0: keep the stream's own first token */
+    /* Non-NULL: the run stops once it reads non-zero, checked before every
+     * forward pass (PplResult.cancelled). Borrowed (an engine job's cancel). */
+    const atomic_int *abort;
 } PplOptions;
 
 typedef struct {
@@ -30,6 +35,7 @@ typedef struct {
     int    n_scored;       /* scored tokens */
     int    n_chunks;
     double seconds;
+    int    cancelled;      /* opt->abort stopped the run: the result is partial */
 } PplResult;
 
 /* Called after each chunk with the running result (may be NULL). */

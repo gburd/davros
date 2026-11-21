@@ -12,7 +12,7 @@
 
 /**
  * Phase 18 (speculative decoding), Stage 5: draft/verify/accept-reject
- * generation loop. Signatures mirror generate()/generate_with_callback()
+ * generation loop. Signatures mirror the old generate()/generate_with_callback()
  * (transformer/generate.h) plus a DraftModel and spec_length.
  *
  * Per round: the draft model proposes spec_length candidate tokens one at
@@ -33,18 +33,12 @@
  *   - A prompt continuing from a nonzero s->current_pos (e.g. vision
  *     prefill via vision_pipeline_run()): the draft model has no matching
  *     prefix in its own KV cache, so the two models' position spaces would
- *     diverge. Refused at startup; use plain generate_with_callback()
+ *     diverge. Refused at startup; use plain generate_ex()
  *     instead for that case.
  *   - json_mode: grammar-constrained decoding is not wired into the
  *     draft/accept-reject loop this pass -- passing json_mode=true prints
  *     a warning and proceeds with plain temperature/top_p sampling.
  */
-void speculative_generate(const Config *cfg, const TransformerWeights *w, RunState *s,
-                           const MoEConfig *mc, Tokenizer *tok, ThreadPool *tp,
-                           const char *prompt, int max_tokens, float temperature,
-                           float top_p, bool json_mode,
-                           DraftModel *draft, int spec_length);
-
 void speculative_generate_with_callback(const Config *cfg, const TransformerWeights *w,
                                          RunState *s, const MoEConfig *mc,
                                          Tokenizer *tok, ThreadPool *tp, const char *prompt,

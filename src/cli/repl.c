@@ -3,6 +3,7 @@
 #include "cli/color.h"
 #include "cli/live_stats.h"
 #include "cli/md_render.h"
+#include "cli/cli_app.h"
 #include "transformer/generate.h"
 #include "speculative/spec_decode.h"
 #include "agent/agent_loop.h"
@@ -15,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#include <xtc_blocking.h>
 
 #define MAX_REPL_LINE 4096
 
@@ -57,12 +60,87 @@ static void print_memory_list(RagContext *rag) {
     }
 }
 
-void run_repl(Config *p, TransformerWeights *w,
+/* Every forward pass of a REPL line runs on the engine's device thread as an
+ * exclusive job (cli/cli_app.h); the REPL's own proc only reads lines and
+ * renders text. ReplWork names what the job does. */
+typedef enum { RW_GENERATE, RW_RETRIEVE, RW_SEARCH, RW_SAVE } ReplWorkKind;
+
+typedef struct {
+    ReplWorkKind        kind;
+    const char         *text;
+    Config             *p;
+    TransformerWeights *w;
+    const MoEConfig    *mc;
+    RunState           *s;
+    Tokenizer          *t;
+    ThreadPool         *tp;
+    CliArgs            *args;
+    RagContext         *rag;
+    DraftModel         *draft;
+    int                 rc;           /* RW_RETRIEVE / RW_SAVE / RW_SEARCH result */
+    MemoryResult        results[5];
+} ReplWork;
+
+static void repl_job(EngineJob *job, void *arg) {
+    ReplWork *rw = (ReplWork *)arg;
+    CliArgs *a = rw->args;
+    job->stats.finish_reason = GEN_FINISH_STOP;
+    switch (rw->kind) {
+    case RW_GENERATE:
+        if (rw->draft)
+            speculative_generate_with_callback(rw->p, rw->w, rw->s, rw->mc, rw->t, rw->tp, rw->text,
+                                                a->max_tokens, a->temperature, a->top_p, a->json_mode,
+                                                rw->draft, a->spec_length, cli_job_emit, job);
+        else
+            generate_ex(rw->p, rw->w, rw->s, rw->mc, rw->t, rw->tp, rw->text, &job->gp, cli_job_emit, job);
+        break;
+    case RW_RETRIEVE:
+        rw->rc = auto_retrieve_and_inject(rw->text, &rw->rag->db, rw->p, rw->w, rw->s, &rw->rag->emb,
+                                          rw->t, rw->tp);
+        break;
+    case RW_SEARCH:
+        rw->rc = memory_search(&rw->rag->db, rw->text, rw->p, rw->w, &rw->rag->emb, rw->t, rw->tp,
+                               rw->results, 5);
+        break;
+    case RW_SAVE:
+        rw->rc = auto_save_memory(rw->text, &rw->rag->db, rw->p, rw->w, &rw->rag->emb, rw->t, rw->tp);
+        break;
+    }
+}
+
+/* Runs one ReplWork as an engine job; pieces go to on_piece. */
+static void repl_run(CliApp *app, ReplWork *rw, ReplWorkKind kind, const char *text,
+                     CliPieceFn on_piece, void *ud) {
+    GenerationParams gp;
+    args_fill_gen_params(rw->args, &gp);
+    rw->kind = kind;
+    rw->text = text;
+    rw->rc = -1;
+    if (cli_job_run(app, repl_job, rw, &gp, on_piece, ud, NULL) != 0)
+        fprintf(stderr, "[REPL] the engine did not run the request\n");
+}
+
+static int repl_piece(const char *piece, void *ud) {
+    return repl_token_callback(piece, ud);
+}
+
+/* fgets on the blocking pool: the REPL's proc parks instead of holding the
+ * loop while the user types. */
+typedef struct { char *buf; int cap; } LineRead;
+
+static int read_line(void *arg) {
+    LineRead *lr = (LineRead *)arg;
+    return fgets(lr->buf, lr->cap, stdin) != NULL;
+}
+
+void run_repl(CliApp *app, Config *p, TransformerWeights *w,
               const MoEConfig *mc,
-              VisionConfig *vc, VisionWeights *vw, VisionProjector *vp,
               RunState *s, Tokenizer *t, ThreadPool *tp,
               CliArgs *args, RagContext *rag, DraftModel *draft) {
-    (void)vc; (void)vw; (void)vp; /* multimodal stubs — unused */
+    ReplWork rw;
+    memset(&rw, 0, sizeof(rw));
+    rw.p = p; rw.w = w; rw.mc = mc; rw.s = s; rw.t = t; rw.tp = tp;
+    rw.args = args; rw.rag = rag; rw.draft = draft;
 
     char line[MAX_REPL_LINE];
     printf("\n--- davros Interactive REPL ---\n");
@@ -78,7 +156,10 @@ void run_repl(Config *p, TransformerWeights *w,
             break;
         }
         printf("\n> ");
-        if (!fgets(line, sizeof(line), stdin)) {
+        fflush(stdout);
+        LineRead lr = { line, (int)sizeof(line) };
+        int got = 0;
+        if (xtc_blocking_run(read_line, &lr, &got) != XTC_OK || !got) {
             break;
         }
 
@@ -136,9 +217,9 @@ void run_repl(Config *p, TransformerWeights *w,
                 printf("[Memory] RAG not enabled.\n");
             } else {
                 const char *query = line + 15;
-                MemoryResult results[5];
-                int n = memory_search(&rag->db, query, p, w, &rag->emb, t, tp,
-                                      results, 5);
+                repl_run(app, &rw, RW_SEARCH, query, NULL, NULL);
+                int n = rw.rc;
+                const MemoryResult *results = rw.results;
                 if (n <= 0) {
                     printf("[Memory] No results for: %s\n", query);
                 } else {
@@ -158,8 +239,8 @@ void run_repl(Config *p, TransformerWeights *w,
                 printf("[Memory] RAG not enabled (pass --memory-db <path> to enable).\n");
             } else {
                 const char *save_text = line + 13;
-                int ret = auto_save_memory(save_text, &rag->db, p, w,
-                                           &rag->emb, t, tp);
+                repl_run(app, &rw, RW_SAVE, save_text, NULL, NULL);
+                int ret = rw.rc;
                 if (ret == 0)
                     printf("[Memory] Saved: \"%s\"\n", save_text);
                 else if (ret == 1)
@@ -173,15 +254,17 @@ void run_repl(Config *p, TransformerWeights *w,
         /* /agent <prompt> */
         if (strncmp(line, "/agent ", 7) == 0 || strcmp(line, "/agent") == 0) {
             const char *agent_prompt = (strncmp(line, "/agent ", 7) == 0) ? (line + 7) : "";
-            run_agent_loop(agent_prompt, p, w, s, t, tp,
-                           args->max_tokens, args->temperature, args->top_p, rag);
+            GenerationParams agp;
+            args_fill_gen_params(args, &agp);
+            AgentModel am = { p, w, mc, s, t, tp, &agp, args->max_tokens, rag };
+            (void)run_agent_loop(app, &am, agent_prompt);
             continue;
         }
 
         /* Standard generation — optionally prepend retrieved memories */
         if (rag && rag->enabled) {
-            int injected = auto_retrieve_and_inject(line, &rag->db, p, w, s,
-                                                    &rag->emb, t, tp);
+            repl_run(app, &rw, RW_RETRIEVE, line, NULL, NULL);
+            int injected = rw.rc;
             if (injected > 0 && args->verbose) {
                 printf("[Memory] Injected %d tokens of relevant context.\n", injected);
             }
@@ -197,16 +280,7 @@ void run_repl(Config *p, TransformerWeights *w,
         rc.color_enabled = color_enabled;
 
         int64_t start_time = timer_now_us();
-        if (draft) {
-            speculative_generate_with_callback(p, w, s, mc, t, tp, line,
-                                                args->max_tokens, args->temperature, args->top_p,
-                                                args->json_mode, draft, args->spec_length,
-                                                repl_token_callback, &rc);
-        } else {
-            GenerationParams gp;
-            args_fill_gen_params(args, &gp);
-            generate_ex(p, w, s, mc, t, tp, line, &gp, repl_token_callback, &rc);
-        }
+        repl_run(app, &rw, RW_GENERATE, line, repl_piece, &rc);
         md_render_flush(&rc.md);
         if (rc.is_tty && rc.live.count >= 2) fprintf(stderr, "\n"); /* move past the live tok/s line */
         md_render_free(&rc.md);

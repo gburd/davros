@@ -8,13 +8,13 @@
 #include "tokenizer/tokenizer.h"
 #include "threading/thread_pool.h"
 #include "cli/args.h"
-#include "multimodal/vision_encoder.h"
-#include "multimodal/vision_projector.h"
+#include "cli/cli_app.h"
 #include "rag/rag_context.h"  /* Phase 15 */
 #include "speculative/draft_model.h"  /* Phase 18 */
 
 /**
- * Run the interactive Read-Eval-Print-Loop (REPL).
+ * Run the interactive Read-Eval-Print-Loop (REPL), on the CLI app's request
+ * proc (cli/cli_app.h): every forward pass runs as an engine job.
  *
  * @param mc     MoE config — NULL or zero-init for dense models.
  * @param rag    Optional RAG context (Phase 15).  Pass NULL to disable memory.
@@ -22,9 +22,8 @@
  *               Pass NULL to use plain generation (the default —
  *               speculative decoding is opt-in only via --draft-model).
  */
-void run_repl(Config *p, TransformerWeights *w,
+void run_repl(CliApp *app, Config *p, TransformerWeights *w,
               const MoEConfig *mc,
-              VisionConfig *vc, VisionWeights *vw, VisionProjector *vp,
               RunState *s, Tokenizer *t, ThreadPool *tp,
               CliArgs *args, RagContext *rag, DraftModel *draft);
 

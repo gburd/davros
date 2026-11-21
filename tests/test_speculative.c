@@ -303,9 +303,13 @@ static void test_speculative_greedy_matches_plain_generation(void) {
     TEST_ASSERT(run_state_alloc(&s_plain, &verifier_cfg, verifier_cfg.seq_len) == TN_OK,
                 "plain run_state_alloc");
     CaptureCtx plain_out; plain_out.len = 0; plain_out.buf[0] = '\0';
-    generate_with_callback(&verifier_cfg, &verifier_w, &s_plain, &mc, &tok, NULL, prompt,
-                            max_tokens, /*temperature=*/0.0f, /*top_p=*/1.0f, /*json_mode=*/false,
-                            capture_callback, &plain_out);
+    GenerationParams gp;
+    gen_params_default(&gp);
+    gp.max_tokens = max_tokens;
+    gp.sampler.temperature = 0.0f;   /* greedy */
+    gp.sampler.top_p = 1.0f;
+    generate_ex(&verifier_cfg, &verifier_w, &s_plain, &mc, &tok, NULL, prompt, &gp,
+                capture_callback, &plain_out);
     run_state_free(&s_plain);
 
     /* ── Speculative: same verifier weights, a differently-seeded draft ── */

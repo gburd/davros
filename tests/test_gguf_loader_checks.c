@@ -1163,7 +1163,7 @@ static void test_nemotron_h_layer_kinds(void) {
                 const float *lg = transformer_forward(ptoks[j], j, &L.cfg, &L.w, &s, &L.mc, NULL);
                 if (j >= 4) nll += ppl_token_nll(lg, V, ptoks[j + 1]);
             }
-            PplOptions po = { 8, 0, -1 };
+            PplOptions po = { 8, 0, -1, NULL };
             PplResult pr;
             TEST_ASSERT(perplexity_eval(ptoks, 8, &po, &L.cfg, &L.w, &s, &L.mc, NULL, NULL, NULL, &pr) == TN_OK &&
                         pr.n_scored == 3 && fabs(pr.mean_nll - nll / 3) < 1e-5,

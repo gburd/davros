@@ -1,8 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>   /* pause() for --server mode */
-#include <signal.h>   /* SIGINT/SIGTERM graceful-shutdown handler, --server mode */
+#include <unistd.h>
+#include <signal.h>   /* SIGTERM for the Windows --server wait */
 #if defined(_WIN32)
 #include <windows.h>  /* SetConsoleCtrlHandler for --server mode */
 #endif
@@ -40,7 +40,6 @@
 #include "distributed/dist_worker.h"
 #include "update/update_check.h"
 #include "update/update_svr.h"
-#include "update/update_cli.h"
 #include "math/rope.h"
 #include "eval/perplexity.h"
 #include "cli/model_load.h"
@@ -48,6 +47,7 @@
 #include "cli/progress.h"
 #include "cli/banner.h"
 #include "cli/color.h"
+#include "cli/cli_app.h"
 #include "transformer/generate.h"
 #include "transformer/forward.h"
 #include "speculative/draft_model.h"
@@ -81,23 +81,11 @@
 #define DAVROS_STRINGIFY(x) DAVROS_STRINGIFY2(x)
 #define DAVROS_VERSION_STR DAVROS_STRINGIFY(DAVROS_VERSION)
 
-/* --server mode graceful shutdown: set only by handle_shutdown_signal (the
- * only async-signal-safe thing to do in a handler is set a sig_atomic_t
- * flag), polled by the main thread's wait loop below. Scoped to --server
- * mode only — installed right before the blocking wait, not at process
- * start, so REPL/one-shot Ctrl+C behavior (immediate kill, default
- * disposition) is unchanged. */
-static volatile sig_atomic_t g_shutdown_requested = 0;
-
-/* stdout sink for one-shot CLI generation paths that take a TokenCallback. */
-static int stdout_piece_callback(const char *piece, void *userdata) {
-    (void)userdata;
-    fputs(piece, stdout);
-    fflush(stdout);
-    return 0;
-}
 
 #if defined(_WIN32)
+/* --server graceful shutdown on Windows: set by the console handler. */
+static volatile sig_atomic_t g_shutdown_requested = 0;
+
 /* Windows has no SIGTERM and no pause(): Ctrl-C, Ctrl-Break and closing
  * the console arrive as console control events on a thread of their own.
  * The handler sets the same flag and wakes the main thread, which returns
@@ -125,83 +113,227 @@ static void wait_for_shutdown(void) {
     signal(SIGTERM, handle_sigterm);
     while (!g_shutdown_requested) WaitForSingleObject(g_shutdown_event, INFINITE);
 }
-#else
-static void handle_shutdown_signal(int sig) {
-    (void)sig;
-    g_shutdown_requested = 1;
-}
-
-/* Graceful shutdown: previously a bare pause() with no signal handler
- * installed meant SIGINT/SIGTERM used the default disposition (terminate
- * immediately) — pause() never actually returns under default disposition,
- * so api_server_stop() and all of main()'s later cleanup (tokenizer_free,
- * gguf_header_free, mapped_file_close, etc.) were unreachable dead code in
- * server mode. Installing a handler makes the signal "caught" instead of
- * fatal, which is what makes pause() return. */
-static void wait_for_shutdown(void) {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = handle_shutdown_signal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-
-    /* Loop (not a single pause()) so a signal that arrived between
-     * installing the handler and the first pause() call — setting the flag
-     * before we ever wait — is still honored immediately rather than
-     * requiring a second signal. */
-    while (!g_shutdown_requested) {
-        pause();
-    }
-}
 #endif
 
 /* --perplexity: tokenize the file (BOS-prefixed, no chat template), score it
- * like llama-perplexity and print running + final PPL. */
-static void ppl_progress(int chunk, const PplResult *r, void *user) {
-    (void)user;
-    printf("[%d]%.4f,", chunk + 1, r->ppl);
-    fflush(stdout);
+ * like llama-perplexity and print running + final PPL. The scoring runs as
+ * one engine job (cli/cli_app.h); its progress comes back as text pieces. */
+typedef struct {
+    const CliArgs            *args;
+    const Config             *p;
+    const TransformerWeights *w;
+    RunState                 *s;
+    const MoEConfig          *mc;
+    Tokenizer                *t;
+    ThreadPool               *tp;
+    int                      *toks;
+    int                       n;
+    PplOptions                opt;
+    TernaryError              err;
+    PplResult                 r;
+} PplRun;
+
+/* Device thread: the running estimate after each chunk, for the mode's proc. */
+static void ppl_progress(int chunk, const PplResult *r, void *job) {
+    char piece[64];
+    snprintf(piece, sizeof(piece), "[%d]%.4f,", chunk + 1, r->ppl);
+    (void)cli_job_emit(piece, job);
 }
 
-/* Returns 0 when a result was printed, 1 otherwise (the exit code). */
-static int run_perplexity(const CliArgs *args, const Config *p, const TransformerWeights *w,
-                          RunState *s, const MoEConfig *mc, Tokenizer *t, ThreadPool *tp) {
+static void ppl_job(EngineJob *job, void *arg) {
+    PplRun *pr = (PplRun *)arg;
+    pr->opt.abort = &job->cancel;   /* Ctrl-C: stop at the next pass, not the end of the file */
+    pr->err = perplexity_eval(pr->toks, pr->n, &pr->opt, pr->p, pr->w, pr->s, pr->mc, pr->tp,
+                              ppl_progress, job, &pr->r);
+    job->stats.finish_reason = pr->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+}
+
+static int stdout_piece(const char *piece, void *ud);
+
+/* The mode's proc. Returns 0 when a result was printed, 130 when Ctrl-C
+ * cancelled the run, 1 otherwise (the exit code). */
+static int perplexity_mode(CliApp *app, void *arg) {
+    PplRun *pr = (PplRun *)arg;
+    const CliArgs *args = pr->args;
     size_t rd = 0;
     char *text = tn_read_text_file(args->perplexity_file, (size_t)64 << 20, &rd);
     if (!text) { fprintf(stderr, "Error: cannot read %s (must be 1 B..64 MiB)\n", args->perplexity_file); return 1; }
     int *toks = (int *)malloc((rd + 2) * sizeof(int));
     if (!toks) { free(text); return 1; }
     int rc = 1;
-    int bos = !t->add_bos_token ? -1 : (p->bos_token_id >= 0 ? p->bos_token_id : t->bos_token_id);
+    const Tokenizer *t = pr->t;
+    int bos = !t->add_bos_token ? -1 : (pr->p->bos_token_id >= 0 ? pr->p->bos_token_id : t->bos_token_id);
     int n = 0;
     if (bos >= 0) toks[n++] = bos;
-    int k = tokenizer_encode(t, text, rd, toks + n, (int)rd + 1);
+    int k = tokenizer_encode(pr->t, text, rd, toks + n, (int)rd + 1);
     if (k < 0) {
         fprintf(stderr, "Error: could not tokenize %s\n", args->perplexity_file);
     } else {
         n += k;
-        PplOptions opt = { args->ppl_ctx, args->ppl_chunks, bos };
-        PplResult r;
+        PplOptions opt = { args->ppl_ctx, args->ppl_chunks, bos, NULL };
         printf("perplexity: %d tokens, n_ctx %d, %d chunk(s)\n", n,
-               opt.n_ctx < s->max_seq_len ? opt.n_ctx : s->max_seq_len,
+               opt.n_ctx < pr->s->max_seq_len ? opt.n_ctx : pr->s->max_seq_len,
                args->ppl_chunks > 0 && args->ppl_chunks < n / opt.n_ctx ? args->ppl_chunks : n / opt.n_ctx);
-        TernaryError e = perplexity_eval(toks, n, &opt, p, w, s, mc, tp, ppl_progress, NULL, &r);
-        if (e == TN_ERR_SOCKET_CREATE) {
+        fflush(stdout);
+        pr->toks = toks;
+        pr->n = n;
+        pr->opt = opt;
+        pr->err = TN_ERR_UNSUPPORTED;
+        memset(&pr->r, 0, sizeof(pr->r));
+        if (cli_job_run(app, ppl_job, pr, NULL, stdout_piece, NULL, NULL) != 0) {
+            fprintf(stderr, "\nError: the engine did not run the perplexity job\n");
+        } else if (pr->r.cancelled) {
+            fprintf(stderr, "\nperplexity: cancelled after %d chunk(s); no result\n", pr->r.n_chunks);
+            rc = 130;
+        } else if (pr->err == TN_ERR_SOCKET_CREATE) {
             fprintf(stderr, "\nError: a --remote-layers worker failed after %d chunk(s); no result\n",
-                    r.n_chunks);
-        } else if (e != TN_OK) {
+                    pr->r.n_chunks);
+        } else if (pr->err != TN_OK) {
             fprintf(stderr, "\nError: perplexity needs at least --ppl-ctx (%d) tokens\n", opt.n_ctx);
         } else {
             printf("\nFinal estimate: PPL = %.4f +/- %.5f  (%d tokens scored, %d chunks, %.1f s)\n",
-                   r.ppl, r.ppl_err, r.n_scored, r.n_chunks, r.seconds);
+                   pr->r.ppl, pr->r.ppl_err, pr->r.n_scored, pr->r.n_chunks, pr->r.seconds);
             rc = 0;
         }
     }
     free(text);
     free(toks);
     return rc;
+}
+
+/* --image: the vision pipeline as the mode's first engine job (it runs the
+ * model to prefill the image into the KV cache), before the text that
+ * follows it. args->prompt becomes the prompt with the chat prefix the
+ * pipeline fed in stripped. */
+typedef struct {
+    CliArgs                  *args;
+    Config                   *p;
+    TransformerWeights       *w;
+    RunState                 *s;
+    const MoEConfig          *mc;
+    Tokenizer                *t;
+    ThreadPool               *tp;
+} VisionRun;
+
+static void vision_job(EngineJob *job, void *arg) {
+    VisionRun *v = (VisionRun *)arg;
+    static char vis_prompt_buf[8192];
+    const char *stripped_prompt = v->args->prompt;
+    vision_pipeline_run(v->args->image_path, v->args->vision_path, v->args->proj_path,
+                        v->p, v->w, v->s, v->mc, v->t, v->tp,
+                        v->args->prompt, vis_prompt_buf, sizeof(vis_prompt_buf), &stripped_prompt);
+    v->args->prompt = (char *)stripped_prompt;
+    job->stats.finish_reason = engine_job_cancelled(job) ? GEN_FINISH_CANCELLED : GEN_FINISH_STOP;
+}
+
+/* Returns 1 when Ctrl-C cancelled the image prefill (the vision encoder
+ * runs to its end; the press is seen when it returns), else 0. */
+static int run_vision(CliApp *app, VisionRun *v) {
+    GenerationStats st;
+    memset(&st, 0, sizeof(st));
+    if (!v->args->image_path) return 0;
+    if (cli_job_run(app, vision_job, v, NULL, NULL, NULL, &st) != 0)
+        fprintf(stderr, "Error: the engine did not run the image prefill; text only\n");
+    return st.finish_reason == GEN_FINISH_CANCELLED;
+}
+
+/* --prompt: one generation through the engine (cli/cli_app.h). The job
+ * runs on the device thread; its text comes back to the mode's proc, which
+ * writes it to stdout. */
+typedef struct {
+    CliArgs                  *args;
+    const Config             *p;
+    const TransformerWeights *w;
+    RunState                 *s;
+    const MoEConfig          *mc;
+    Tokenizer                *t;
+    ThreadPool               *tp;
+    DraftModel               *draft;   /* --draft-model, or NULL */
+    PrmModel                 *prm;     /* --prm, or NULL */
+    int                       dist_active;
+    VisionRun                 vision;
+} OneShot;
+
+static int job_aborted(void *job) { return engine_job_cancelled((EngineJob *)job); }
+
+/* Device thread: the generation --prompt asked for, as main ran it before. */
+static void one_shot_job(EngineJob *job, void *arg) {
+    OneShot *o = (OneShot *)arg;
+    CliArgs *a = o->args;
+    if (o->draft) {
+        speculative_generate_with_callback(o->p, o->w, o->s, o->mc, o->t, o->tp, a->prompt,
+                                            a->max_tokens, a->temperature, a->top_p, a->json_mode,
+                                            o->draft, a->spec_length, cli_job_emit, job);
+        (void)cli_job_emit("\n", job);
+    } else if (a->mcts.simulations > 0) {
+        MctsResult mr;
+        TernaryError me = generate_mcts(o->p, o->w, o->s, o->mc, o->t, o->tp, a->prompt, a->prompt,
+                                        &job->gp, &a->mcts, o->prm, cli_job_emit, job, job_aborted, &mr);
+        (void)cli_job_emit("\n", job);
+        fprintf(stderr, "[mcts] %d simulations, %d nodes, %d-step path (value %.3f, %s), %d search tokens%s\n",
+                mr.simulations, mr.nodes, mr.steps, (double)mr.path_value,
+                mr.used_prm ? "PRM" : "self-scored", mr.tokens_total, me == TN_OK ? "" : " (failed)");
+        job->stats.finish_reason = GEN_FINISH_STOP;
+    } else if (a->best_of > 1) {
+        BestOfResult br;
+        generate_best_of(o->p, o->w, o->s, o->mc, o->t, o->tp, a->prompt, &job->gp, a->best_of,
+                         BEST_OF_SCORE_MEAN_LOGPROB, cli_job_emit, job, job_aborted, &br);
+        (void)cli_job_emit("\n", job);
+        fprintf(stderr, "[best-of] %d candidates, chose #%d (mean log-prob %.3f)\n",
+                br.n, br.chosen, br.chosen >= 0 ? br.scores[br.chosen] : 0.0);
+        job->stats.finish_reason = GEN_FINISH_STOP;
+    } else {
+        generate_ex(o->p, o->w, o->s, o->mc, o->t, o->tp, a->prompt, &job->gp, cli_job_emit, job);
+        (void)cli_job_emit("\n", job);
+    }
+}
+
+static int stdout_piece(const char *piece, void *ud) {
+    (void)ud;
+    fputs(piece, stdout);
+    fflush(stdout);
+    return 0;
+}
+
+/* The mode's proc: one job, then the exit code. */
+static int one_shot_mode(CliApp *app, void *arg) {
+    OneShot *o = (OneShot *)arg;
+    GenerationParams gp;
+    GenerationStats st;
+    memset(&st, 0, sizeof(st));
+    if (run_vision(app, &o->vision)) return 130;
+    args_fill_gen_params(o->args, &gp);
+    if (cli_job_run(app, one_shot_job, o, &gp, stdout_piece, NULL, &st) != 0) {
+        fprintf(stderr, "Error: the engine did not run the generation\n");
+        return 1;
+    }
+    if (st.finish_reason == GEN_FINISH_ERROR) {
+        fprintf(stderr, "Error: generation failed after %d token(s)%s\n",
+                st.completion_tokens, o->dist_active ? " (a --remote-layers worker failed)" : "");
+        return 1;
+    }
+    return 0;
+}
+
+/* The REPL as the CLI app's mode. */
+typedef struct {
+    CliArgs            *args;
+    Config             *p;
+    TransformerWeights *w;
+    RunState           *s;
+    const MoEConfig    *mc;
+    Tokenizer          *t;
+    ThreadPool         *tp;
+    RagContext         *rag;
+    DraftModel         *draft;
+    VisionRun           vision;
+} ReplRun;
+
+static int repl_mode(CliApp *app, void *arg) {
+    ReplRun *r = (ReplRun *)arg;
+    (void)run_vision(app, &r->vision);   /* cancelled: the REPL starts without the image */
+    run_repl(app, r->p, r->w, r->mc, r->s, r->t, r->tp, r->args, r->rag, r->draft);
+    return dist_plan_failed() ? 1 : 0;
 }
 
 int main(int argc, char **argv) {
@@ -328,6 +460,10 @@ int main(int argc, char **argv) {
      * The DRAM bandwidth comes from a per-host cache (core/bw_cache.h);
      * --calibrate re-measures it along with everything else. */
     if (args.calibrate) setenv("DAVROS_BW_REPROBE", "1", 1);
+    /* The libxtc runtime first: the bandwidth probe runs on its blocking
+     * pool, whose size is fixed at the pool's first use (DAVROS_BLOCKING_POOL). */
+    int rt_err = davros_rt_init();
+    if (rt_err != 0) fprintf(stderr, "Error: libxtc runtime init failed (%d)\n", rt_err);
     const TnHardwareProfile *hw = tn_hardware_profile_init();
 
     /* ── Calibration ────────────────────────────────────────────────────── */
@@ -851,16 +987,6 @@ int main(int argc, char **argv) {
 
     /* ── Phase 34: Vision pipeline (extracted to multimodal/vision_pipeline.c
      * in Phase 22.2 so the HTTP API can reuse it for image_url uploads) ──── */
-    static char vis_prompt_buf[8192];
-    if (args.image_path) {
-        const char *stripped_prompt = args.prompt;
-        vision_pipeline_run(args.image_path, args.vision_path, args.proj_path,
-                            &p, &w, s, &mc, &t, tp,
-                            args.prompt, vis_prompt_buf, sizeof(vis_prompt_buf),
-                            &stripped_prompt);
-        args.prompt = (char *)stripped_prompt;
-    }
-
     /* Phase 27: attention kernel + head-parallel threshold (tile size from L1d). */
     attn_kernel_configure(args.attn_kernel ? (AttnKernel)attn_kernel_parse(args.attn_kernel)
                                            : ATTN_KERNEL_STANDARD,
@@ -912,7 +1038,7 @@ int main(int argc, char **argv) {
         } else {
             DistWorkerOpts wo = { args.rpc_worker_port, !args.rpc_bind_all, a, b,
                                   args.client_timeout_s, &p, &w, s, &mc, tp };
-            if (davros_rt_init() != 0 || dist_worker_run(&wo) != TN_OK) exit_code = 1;
+            if (rt_err != 0 || dist_worker_run(&wo) != TN_OK) exit_code = 1;
             davros_rt_shutdown();
         }
         args.prompt = NULL;
@@ -954,20 +1080,28 @@ int main(int argc, char **argv) {
         dist_active = 1;
     }
 
-    /* Phase 38: background update check — CLI only when a person is watching
-     * stderr. The same "update" xtc_svr as the server's (api_server_start),
-     * on a small libxtc app of its own (update_cli.h). Never blocks. */
+    /* Phase 38: background update check for --prompt and the REPL, only
+     * when a person is watching stderr: the same "update" xtc_svr as the
+     * server's, a child of the CLI's app (cli_app.h). Never blocks. */
+    static UpdateSvr cli_update;
+    UpdateInfo update_info;
+    memset(&update_info, 0, sizeof(update_info));
     int update_notice = 0;
     if (!args.watermark_detect && !args.perplexity_file && !args.server_mode &&
-        isatty(fileno(stderr)) && davros_rt_init() == 0) {
+        isatty(fileno(stderr))) {
         UpdateOptions uo;
         args_fill_update_options(&args, &uo);
-        update_notice = update_cli_start(&uo, DAVROS_VERSION_STR) == 0;
+        update_notice = !update_checks_disabled(&uo);
+        if (update_notice) update_svr_init(&cli_update, &uo, DAVROS_VERSION_STR);
     }
 
     /* Execution Mode */
     if (args.perplexity_file) {
-        exit_code = run_perplexity(&args, &p, &w, s, &mc, &t, tp);
+        PplRun pr;
+        memset(&pr, 0, sizeof(pr));
+        pr.args = &args; pr.p = &p; pr.w = &w; pr.s = s; pr.mc = &mc; pr.t = &t; pr.tp = tp;
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL };
+        exit_code = rt_err == 0 ? cli_app_run(&cm, perplexity_mode, &pr) : 1;
     } else if (args.watermark_detect) {
         /* Phase 33: offline watermark detection — tokenize the text with this
          * model's tokenizer and score it with the configured key/gamma. */
@@ -982,11 +1116,8 @@ int main(int argc, char **argv) {
                    wr.z_score >= WATERMARK_DETECT_Z_THRESHOLD ? "WATERMARKED" : "not detected");
         }
     } else if (args.server_mode) {
-        /* libxtc runtime (design P0): process-wide settings before any app. */
-        int rt_err = davros_rt_init();
-        if (rt_err != 0)
-            fprintf(stderr, "Warning: libxtc runtime init failed (%d)\n", rt_err);
-
+        /* The libxtc runtime (design P0) started before the hardware probe;
+         * the server runs without it when it failed (said above). */
         /* Phase 21: Start OpenAI-compatible API server */
         ApiContext api_ctx;
         api_context_init(&api_ctx, &p, &w, s, &mc, &t, tp);
@@ -1066,11 +1197,9 @@ int main(int argc, char **argv) {
             if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
         }
 
+#if defined(_WIN32)
         TernaryError api_err = api_server_start(args.server_port, &api_ctx);
-        if (api_err != TN_OK) {
-            fprintf(stderr, "Error: Failed to start API server on port %d: %s\n",
-                    args.server_port, tn_error_str(api_err));
-        } else {
+        if (api_err == TN_OK) {
             printf("Press Ctrl+C to stop.\n");
             /* Block the main thread; the listener runs on its own thread. */
             wait_for_shutdown();
@@ -1078,65 +1207,39 @@ int main(int argc, char **argv) {
             if (atomic_load(&api_ctx.app_failed)) exit_code = 1;   /* not a requested stop */
             api_server_stop(&api_ctx);
         }
+#else
+        /* The app runs on this thread; SIGINT/SIGTERM drain it. */
+        TernaryError api_err = api_server_run(args.server_port, &api_ctx);
+        if (api_err == TN_OK && atomic_load(&api_ctx.app_failed)) exit_code = 1;   /* not a requested stop */
+#endif
+        if (api_err != TN_OK) {
+            fprintf(stderr, "Error: Failed to start API server on port %d: %s\n",
+                    args.server_port, tn_error_str(api_err));
+        }
         device_teardown(&api_ctx);   /* after the engine stopped */
         davros_rt_shutdown();
     } else if (args.prompt) {
         printf("\n");
-        if (draft_active) {
-            speculative_generate(&p, &w, s, &mc, &t, tp, args.prompt, args.max_tokens,
-                                  args.temperature, args.top_p, args.json_mode,
-                                  &draft_model, args.spec_length);
-        } else {
-            GenerationParams gp;
-            args_fill_gen_params(&args, &gp);
-            if (args.mcts.simulations > 0) {
-                MctsResult mr;
-                TernaryError me = generate_mcts(&p, &w, s, &mc, &t, tp, args.prompt, args.prompt, &gp,
-                                                &args.mcts, prm.loaded ? &prm : NULL,
-                                                stdout_piece_callback, NULL, NULL, &mr);
-                printf("\n");
-                fprintf(stderr, "[mcts] %d simulations, %d nodes, %d-step path (value %.3f, %s), %d search tokens%s\n",
-                        mr.simulations, mr.nodes, mr.steps, (double)mr.path_value,
-                        mr.used_prm ? "PRM" : "self-scored", mr.tokens_total,
-                        me == TN_OK ? "" : " (failed)");
-            } else if (args.best_of > 1) {
-                BestOfResult br;
-                generate_best_of(&p, &w, s, &mc, &t, tp, args.prompt, &gp, args.best_of,
-                                 BEST_OF_SCORE_MEAN_LOGPROB, stdout_piece_callback, NULL, NULL, &br);
-                printf("\n");
-                fprintf(stderr, "[best-of] %d candidates, chose #%d (mean log-prob %.3f)\n",
-                        br.n, br.chosen, br.chosen >= 0 ? br.scores[br.chosen] : 0.0);
-            } else {
-                GenerationStats st;
-                memset(&st, 0, sizeof(st));
-                gp.stats = &st;
-                generate_params(&p, &w, s, &mc, &t, tp, args.prompt, &gp);
-                if (st.finish_reason == GEN_FINISH_ERROR) {
-                    fprintf(stderr, "Error: generation failed after %d token(s)%s\n",
-                            st.completion_tokens, dist_active ? " (a --remote-layers worker failed)" : "");
-                    exit_code = 1;
-                }
-            }
-        }
+        OneShot os = { &args, &p, &w, s, &mc, &t, tp, draft_active ? &draft_model : NULL,
+                       prm.loaded ? &prm : NULL, dist_active, { &args, &p, &w, s, &mc, &t, tp } };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL };
+        exit_code = rt_err == 0 ? cli_app_run(&cm, one_shot_mode, &os) : 1;
         printf("\n");
     } else {
-        run_repl(&p, &w, &mc, NULL, NULL, NULL, s, &t, tp, &args, rag_ok ? &rag : NULL,
-                 draft_active ? &draft_model : NULL);
-        if (dist_plan_failed()) exit_code = 1;
+        ReplRun rr = { &args, &p, &w, s, &mc, &t, tp, rag_ok ? &rag : NULL,
+                       draft_active ? &draft_model : NULL, { &args, &p, &w, s, &mc, &t, tp } };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL };
+        exit_code = rt_err == 0 ? cli_app_run(&cm, repl_mode, &rr) : 1;
     }
 
     if (dist_active) dist_plan_close(&dist_plan);
 
-    /* Phase 38: one line after the output, from the cached/background result
-     * (an in-flight check is not waited for — it lands in the cache for next
-     * time, and its thread ends with the process). */
+    /* Phase 38: one line after the output, from the update server's last
+     * answer (the cache, or a check that finished during the run). */
     if (update_notice) {
-        UpdateInfo ui;
         char notice[512];
-        int stopped = update_cli_finish(&ui);
-        update_format_notice(&ui, notice, sizeof(notice));
+        update_format_notice(&update_info, notice, sizeof(notice));
         if (notice[0]) fprintf(stderr, "\n%s", notice);
-        if (stopped) davros_rt_shutdown();
     }
 
 cleanup_after_run:

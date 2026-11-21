@@ -392,6 +392,7 @@ set(REASONING_SOURCES
 
 set(CLI_SOURCES
     src/cli/args.c
+    src/cli/cli_app.c
     src/cli/config_cmd.c
     src/cli/model_catalog.c
     src/config/davros_config.c
@@ -482,7 +483,6 @@ set(UPDATE_SOURCES
     src/update/release_links.c
     src/update/semver.c
     src/update/update_check.c
-    src/update/update_cli.c
     src/update/update_svr.c
 )
 

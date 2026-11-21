@@ -3,13 +3,13 @@
  * and precedence (incl. git-describe builds), release selection from a GitHub
  * /releases payload (drafts, channels), cache round trip + freshness, opt-outs,
  * error back-off keeping the last good answer, the CLI's checker (the
- * "update" xtc_svr on an app of its own, update_cli.h), and input validation.
+ * "update" xtc_svr as a child of the CLI app, cli/cli_app.h), and input validation.
  * Network is replaced by a fake fetcher. Part of TSAN_TESTS.
  */
 #include "test_harness.h"
 #include "update/semver.h"
 #include "update/update_check.h"
-#include "update/update_cli.h"
+#include "cli/cli_app.h"
 #include "api/json_fields.h"
 #include "runtime/xtc_rt.h"
 #include <stdio.h>
@@ -203,6 +203,25 @@ static void test_check_and_cache(void) {
     TEST_ASSERT(notice[0] == '\0', "silent when up to date");
 }
 
+/* The CLI app's mode: waits wait_ms (the user's generation), then returns. */
+static int g_mode_wait_ms;
+static int idle_mode(CliApp *app, void *arg) {
+    (void)app; (void)arg;
+    if (g_mode_wait_ms > 0) (void)xtc_proc_sleep((int64_t)g_mode_wait_ms * 1000000LL);
+    return 7;
+}
+
+/* One CLI run with the update server: its answer when the mode returned. */
+static int cli_run(const UpdateOptions *o, UpdateInfo *u) {
+    static UpdateSvr svr;
+    update_svr_init(&svr, o, "v0.1.0");
+    CliAppModel m;
+    memset(&m, 0, sizeof(m));
+    m.update = &svr;
+    m.update_info = u;
+    return cli_app_run(&m, idle_mode, NULL);
+}
+
 static void test_cli_checker(void) {
     UpdateOptions o;
     UpdateInfo u;
@@ -213,33 +232,34 @@ static void test_cli_checker(void) {
     g_fetches = 0; g_fail = 0; g_delay_ms = 300;
     TEST_ASSERT_EQ(davros_rt_init(), 0, "runtime");
 
-    /* Stale cache: the check starts at once; finishing while it waits on
-     * the network leaves the checker running and says nothing. */
-    TEST_ASSERT_EQ(update_cli_start(&o, "v0.1.0"), 0, "checker started");
-    TEST_ASSERT_EQ(update_cli_start(&o, "v0.1.0"), -1, "one per process");
-    TEST_ASSERT_EQ(update_cli_finish(&u), 0, "a check in flight is not waited for");
+    /* Stale cache: the check starts at once. A run that ends while it waits
+     * on the network says nothing and does not wait for it. */
+    g_mode_wait_ms = 0;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    TEST_ASSERT_EQ(cli_run(&o, &u), 7, "the mode's exit code");
+    clock_gettime(CLOCK_MONOTONIC, &t1);
     TEST_ASSERT_EQ(u.status, UPDATE_STATUS_UNKNOWN, "no answer yet");
-    int stopped = 0;
-    for (int i = 0; i < 100 && !stopped; i++) {
+    TEST_ASSERT((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 250,
+                "the check in flight is not waited for");
+    for (int i = 0; i < 40 && g_fetches == 0; i++) {
         struct timespec ts = { 0, 50L * 1000000L };
         nanosleep(&ts, NULL);
-        stopped = update_cli_finish(&u);
     }
-    TEST_ASSERT(stopped, "stopped once the check finished");
+    TEST_ASSERT_EQ(g_fetches, 1, "it fetched in the background");
+
+    /* A run long enough for the check: its answer. */
+    unlink(o.cache_path);
+    g_mode_wait_ms = 800;
+    TEST_ASSERT_EQ(cli_run(&o, &u), 7, "second run");
     TEST_ASSERT_EQ(u.status, UPDATE_STATUS_AVAILABLE, "the check's answer");
-    TEST_ASSERT_EQ(g_fetches, 1, "one fetch");
-    TEST_ASSERT_EQ(update_cli_finish(&u), 1, "finish after stop: nothing to do");
+    TEST_ASSERT_EQ(g_fetches, 2, "one fetch more");
 
-    /* Fresh cache: answered from it, no fetch, stopped at once. */
-    TEST_ASSERT_EQ(update_cli_start(&o, "v0.1.0"), 0, "second run");
-    TEST_ASSERT_EQ(update_cli_finish(&u), 1, "nothing in flight: stopped at once");
+    /* Fresh cache: answered from it, no fetch. */
+    g_mode_wait_ms = 0;
+    TEST_ASSERT_EQ(cli_run(&o, &u), 7, "third run");
     TEST_ASSERT(u.from_cache && u.status == UPDATE_STATUS_AVAILABLE, "cached answer without network");
-    TEST_ASSERT_EQ(g_fetches, 1, "still one fetch");
-
-    o.enabled = 0;
-    TEST_ASSERT_EQ(update_cli_start(&o, "v0.1.0"), -1, "--no-update-check: no checker");
-    TEST_ASSERT_EQ(update_cli_finish(&u), 1, "and nothing to stop");
-    TEST_ASSERT_EQ(g_fetches, 1, "disabled never fetches");
+    TEST_ASSERT_EQ(g_fetches, 2, "still two fetches");
     g_delay_ms = 0;
     davros_rt_shutdown();
     update_set_fetcher(NULL);

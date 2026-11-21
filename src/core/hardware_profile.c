@@ -75,9 +75,8 @@ static int64_t bw_now_ns(void) {
  * 3 passes, best aggregate result returned.
  */
 
-#if TN_POSIX
-#include <pthread.h>
-#endif
+#include <xtc_blocking.h>
+#include <xtc_future.h>
 
 /* Shared by the POSIX multi-threaded probe and the single-threaded
  * fallback — no pthread dependency in the pass function itself. */
@@ -116,7 +115,6 @@ static volatile uint64_t g_bw_probe_sink;
  *    vectorize and the core overlap misses; the volatile sink store
  *    happens once per pass, outside the timed loop.
  */
-#if TN_POSIX
 /* First-touch of a probe buffer, run on the probing thread itself so the
  * page faults are taken in parallel (single-threaded touching of the old
  * 2 GB buffer cost up to 15 s on VMs; 2026-10-19). */
@@ -126,7 +124,6 @@ static void *bw_touch_fn(void *arg) {
     for (size_t j = 0; j < a->size; j += 4096) m[j] = (unsigned char)j;
     return NULL;
 }
-#endif
 
 static void *bw_thread_fn(void *arg) {
     BwThreadArg *a = (BwThreadArg *)arg;
@@ -143,6 +140,40 @@ static void *bw_thread_fn(void *arg) {
     a->sink = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7;
     a->gbps = (elapsed > 0) ? (double)a->size / (double)elapsed : 0.0;
     return NULL;
+}
+
+/* One probe step on n threads at once: fn(&args[i]) for every i on the
+ * libxtc blocking pool (2026-11-19, ROADMAP 2.8: no threads of the probe's
+ * own), waiting for all. Returns how many ran there; the rest (the pool
+ * refused them) the caller ran itself, one after another. */
+typedef struct { void *(*fn)(void *); BwThreadArg *arg; xtc_promise_t *done; } BwJob;
+
+static int bw_job_main(void *arg) {
+    BwJob *j = (BwJob *)arg;
+    (void)j->fn(j->arg);
+    (void)xtc_promise_set(j->done, 0, XTC_OK);
+    return 0;
+}
+
+static int bw_run_all(void *(*fn)(void *), BwThreadArg *args, int n) {
+    BwJob jobs[8];
+    xtc_future_t *fut[8];
+    int on_pool = 0;
+    for (int i = 0; i < n; i++) {
+        jobs[i].fn = fn;
+        jobs[i].arg = &args[i];
+        fut[i] = NULL;
+        if (xtc_future_create(&jobs[i].done, &fut[i]) != XTC_OK) fut[i] = NULL;
+        if (fut[i] && xtc_blocking_submit(bw_job_main, &jobs[i]) == XTC_OK) {
+            on_pool++;
+            continue;
+        }
+        if (fut[i]) { xtc_promise_destroy(jobs[i].done); (void)xtc_future_wait(fut[i], NULL, -1); fut[i] = NULL; }
+        (void)fn(&args[i]);
+    }
+    for (int i = 0; i < n; i++)
+        if (fut[i]) (void)xtc_future_wait(fut[i], NULL, -1);
+    return on_pool;
 }
 
 /* Forward declaration — defined below after /proc/cpuinfo parsing */
@@ -169,9 +200,7 @@ static double probe_dram_bandwidth(void) {
     size_t per_thread = (total / (size_t)n_threads) & ~(size_t)4095;
     if (per_thread < 4096) return 0.0;
 
-#if TN_POSIX
     BwThreadArg args[8];
-    pthread_t threads[8];
 
     /* Allocate, then touch all pages from the probing threads */
     for (int i = 0; i < n_threads; i++) {
@@ -183,29 +212,25 @@ static double probe_dram_bandwidth(void) {
     }
 
     if (n_threads == 0) return 0.0;
-    for (int i = 0; i < n_threads; i++)
-        pthread_create(&threads[i], NULL, bw_touch_fn, &args[i]);
-    for (int i = 0; i < n_threads; i++)
-        pthread_join(threads[i], NULL);
+    (void)bw_run_all(bw_touch_fn, args, n_threads);
 
     /* Measure WALL TIME for all threads to complete ONE pass each — true
-     * aggregate bandwidth including bus contention (plus a small
-     * thread-create/join overhead, which biases slightly conservative).
+     * aggregate bandwidth including bus contention (plus a small hand-off
+     * overhead to the pool's threads, which biases slightly conservative).
      * 5 rounds, best kept (the buffers are smaller than they used to be). */
     size_t total_bytes = per_thread * (size_t)n_threads;
     double best_gbps = 0.0;
 
     for (int pass = 0; pass < 5; pass++) {
         int64_t wall_t0 = bw_now_ns();
-        for (int i = 0; i < n_threads; i++)
-            pthread_create(&threads[i], NULL, bw_thread_fn, &args[i]);
-        for (int i = 0; i < n_threads; i++)
-            pthread_join(threads[i], NULL);
+        int parallel = bw_run_all(bw_thread_fn, args, n_threads) == n_threads;
         int64_t wall_elapsed = bw_now_ns() - wall_t0;
         for (int i = 0; i < n_threads; i++)
             g_bw_probe_sink += args[i].sink;   /* single-threaded fold */
 
-        if (wall_elapsed > 0) {
+        /* A pass the pool did not run in parallel measured one thread at a
+         * time: not the aggregate. */
+        if (parallel && wall_elapsed > 0) {
             double gbps = (double)total_bytes / (double)wall_elapsed;
             if (gbps > best_gbps) best_gbps = gbps;
         }
@@ -214,24 +239,6 @@ static double probe_dram_bandwidth(void) {
     for (int i = 0; i < n_threads; i++)
         free((void *)args[i].buf);
     return best_gbps;
-#else
-    /* Fallback: single-threaded probe (same one-pass-per-round
-     * multi-accumulator read as bw_thread_fn — see its comment). */
-    unsigned char *buf = (unsigned char *)malloc(per_thread);
-    if (!buf) return 0.0;
-    for (size_t i = 0; i < per_thread; i += 4096)
-        buf[i] = (unsigned char)i;
-
-    double best = 0.0;
-    for (int pass = 0; pass < 3; pass++) {
-        BwThreadArg a = { .buf = buf, .size = per_thread, .gbps = 0.0, .sink = 0 };
-        bw_thread_fn(&a);
-        g_bw_probe_sink += a.sink;   /* keep the reads observable here too */
-        if (a.gbps > best) best = a.gbps;
-    }
-    free(buf);
-    return best;
-#endif
 }
 
 /* ── Physical core count (duplicated lite version for profile) ─────── */

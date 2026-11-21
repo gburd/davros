@@ -122,7 +122,7 @@ void update_info_initial(const UpdateOptions *o, const char *current, UpdateInfo
 int update_should_start(const UpdateOptions *o, const UpdateInfo *info, int force, long long now);
 
 /* Background checks run in the "update" xtc_svr (update/update_svr.h): the
- * server's, and an interactive CLI run's (update/update_cli.h). */
+ * server's, and an interactive CLI run's (cli/cli_app.h). */
 
 /* One-line notice for stderr, or "" when nothing to say. */
 void update_format_notice(const UpdateInfo *in, char *buf, size_t n);

@@ -4,6 +4,40 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — Review fixes on wip/w1-cli
+
+- One Ctrl-C stops a prefill and `--perplexity`: `GenerationParams.abort` and
+  `PplOptions.abort` (the job's cancel, set by `cli_job_run`) are read before every forward
+  pass; a cancelled perplexity prints no estimate and exits 130. `tests/e2e_cli_cancel.sh` 4/4.
+- `/agent` feeds the conversation as token ids with BOS first (`prompt_ids`), as its own loop
+  did; without BOS (add_bos_token false on Qwen2.5 and SmolLM2) rounds no longer stopped where
+  master's did. `golden_regression` checks one round's text.
+- `davros_rt_init()` runs before the hardware probe, so the probe's use of the blocking pool no
+  longer fixes the pool's size before `DAVROS_BLOCKING_POOL` applies. `golden_regression`
+  checks it.
+- Probe on floki under the bench lock, 6 rounds: master 61.7 GB/s, branch 59.4 GB/s (-3.7%).
+  CLI decode A/B Qwen2.5-1.5B: 30.06 vs 29.96 tok/s (noise).
+
+### 2026-11-19 — Every CLI mode on a libxtc app with the engine (ROADMAP 2.8, wip/w1-cli)
+
+- `src/cli/cli_app.c` (new): the CLI's xtc_app on the main thread, with the supervised `engine`
+  proc, a cpu0 device worker and (TTY runs) the "update" xtc_svr; the mode runs on a request
+  proc and every forward pass is an exclusive engine job (`cli_job_run`, `cli_job_emit`).
+  `--prompt` (plain, best-of, MCTS, speculative), the REPL (stdin on the blocking pool),
+  `/agent`, `--perplexity` and the `--image` prefill all go through it.
+- Ctrl-C during a CLI generation cancels it through the engine (`ENGINE_CANCEL`) and keeps the
+  text; a second press ends the process. `tests/e2e_cli_cancel.sh`.
+- `/agent` lost its own forward-and-sample loop: each round is a `generate_ex` job with a
+  prefix cache, cancelled at a closed tag; tool output and memories are appended as text.
+- `update_cli.c` and its loop thread are gone; `generate()`, `generate_with_callback()`,
+  `generate_params()` and `speculative_generate()` are gone (no callers).
+- `--server` on POSIX: `api_server_run` runs the app on the main thread with
+  `xtc_app_drain_on_signal`; main's `pause()` loop is gone (`AppStart` stays for Windows and
+  the tests' `api_server_start`).
+- `--perplexity` batches each chunk through `transformer_forward_multi_ex` (64 rows, scored rows
+  only): Qwen2.5-1.5B Q8_0 4 x 256 on floki 8 threads 43.6 s -> 22.9 s, same PPL.
+- The DRAM bandwidth probe runs on the blocking pool (48 thread creations per probe -> 0).
+
 ### 2026-11-20 — Where the GPU's step gap goes; top-p in fewer passes (ROADMAP 5.2, 3.6, wip/w1-gpu-sched)
 
 - The c16 GPU gap on floki's RTX (SmolLM2-1.7B Q8_0, 3.2-3.5 ms at a clean host) was sampling

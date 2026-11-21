@@ -18,7 +18,7 @@
  * starts from the last answer. The server is a supervised child itself
  * (xtc_svr_child_main with UpdateSvr.child, reg_name "update"); requests
  * find it by that name (update_svr_get). An interactive CLI run uses it too
- * (update/update_cli.h).
+ * (cli/cli_app.h).
  */
 
 #include "update/update_check.h"
