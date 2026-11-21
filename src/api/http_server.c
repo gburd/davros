@@ -740,6 +740,23 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                              (double)atomic_load(&ctx->engine.idle_with_work_ns[d]) / 1e9);
                 len = strlen(buf);
             }
+            /* --engines N: engine k's device thread, cpu<k>. */
+            for (int e = 1; e < engines_n(ctx) && len < METRICS_CAP; e++) {
+                ApiEngine *x = &ctx->xeng[e - 1];
+                int64_t busy_ns = 0, jobs = 0;
+                device_worker_busy(x->sh.device[0], &busy_ns, &jobs);
+                if (k == 0)
+                    snprintf(buf + len, METRICS_CAP - len, "davros_device_busy_seconds_total{device=\"%s\"} %.6f\n",
+                             x->dev, (double)busy_ns / 1e9);
+                else if (k == 1)
+                    snprintf(buf + len, METRICS_CAP - len, "davros_device_jobs_total{device=\"%s\"} %lld\n",
+                             x->dev, (long long)jobs);
+                else
+                    snprintf(buf + len, METRICS_CAP - len,
+                             "davros_device_idle_with_work_seconds_total{device=\"%s\"} %.6f\n", x->dev,
+                             (double)atomic_load(&x->sh.idle_with_work_ns[0]) / 1e9);
+                len = strlen(buf);
+            }
         }
         len = strlen(buf);
         long long pool_ns = 0, pool_barrier_ns = 0, pool_n = 0;

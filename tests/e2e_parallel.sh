@@ -4,8 +4,10 @@
 # byte-for-byte the text a sequential server gives, that a whole-engine
 # request (best_of) waits its turn among them, that the cancel endpoint
 # stops only the request it names, that /v1/config and /metrics publish the
-# slots, that --spec ngram gives the same text, and that a model the
-# batched forward cannot run falls back to sequential with a reason.
+# slots, that --spec ngram gives the same text, that a model the batched
+# forward cannot run falls back to sequential with a reason, and that
+# --engines 2 serves the same text from both engines and keeps a repeated
+# prompt on the engine that cached it.
 #
 # Usage: tests/e2e_parallel.sh <dense-model.gguf> [recurrent-model.gguf]
 # Requires real downloaded models; not part of `make test`.
@@ -276,6 +278,32 @@ if [ "$blk" = "16" ] && [ "${mapped:-0}" -gt 0 ] && [ "$res" = "1 1" ]; then
     pass "--kv-offload: the KV pool (16-token blocks) is a file in the offload dir; $N requests, the sequential text"
 else
     fail "--kv-offload: kv_block_tokens '$blk' (want 16), mappings in the dir ${mapped:-0}, all 200 and same text '$res'"
+fi
+stop_server
+
+# --- --engines 2 (ROADMAP 3.9): two engines, each its own device thread and
+# pool. Every request gets the sequential text, both engines run some of
+# them (davros_device_jobs_total cpu0 and cpu1), and a conversation's second
+# turn finds its prefix in the engine that served the first.
+start_server "$MODEL" --parallel "$N" --queue-size 8 --engines 2 || exit 1
+eng=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["engines"])')
+res=$(run_all eng seq "$N")
+jobs=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk -F'[ "]' '/^davros_device_jobs_total\{device="cpu[01]"/{if ($(NF) > 0) n++} END{print n+0}')
+if [ "$eng" = "2" ] && [ "$res" = "1 1" ] && [ "$jobs" = "2" ]; then
+    pass "--engines 2: $N requests, the sequential text, both engines (cpu0, cpu1) ran jobs"
+else
+    fail "--engines 2: /v1/config engines '$eng', all 200 and same text '$res', engines that ran jobs $jobs of 2"
+fi
+LONGQ="Read this list carefully: $(seq -s ' ' 1 160). Which number comes after 41?"
+for t in 1 2; do
+    curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$LONGQ\"}],\"max_tokens\":16,\"temperature\":0}" > "$TMP/eng-pc$t.json"
+done
+cached=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["usage"]["prompt_tokens_details"]["cached_tokens"])' "$TMP/eng-pc2.json" 2>/dev/null)
+if [ "${cached:-0}" -gt 100 ]; then
+    pass "--engines 2: a repeated prompt goes to the engine that cached it (cached_tokens $cached)"
+else
+    fail "--engines 2: repeated prompt cached_tokens ${cached:-none}"
 fi
 stop_server
 
