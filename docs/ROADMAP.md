@@ -526,6 +526,13 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
 18. **Batch invariance as a contract:** output identical whatever else is in the batch, on
     every kernel and device (the Q8_0 kernels are block-exact since 2026-11-14; Q5_0/Q5_1 and
     the GPU are not yet). A test runs each request alone and mixed. (M)
+    (**2026-11-21**, w2-spec review: on Vulkan a step's row count picks the attention kernel and
+    the GQA split-K, and non-Q8_0 weight kernels switch at 5 rows, so a request's text depends on
+    what else is in the step; the w2-spec fix branch works on it. `--placement auto` may also
+    choose data mode from start-up timings with a thin margin (Q4_K_M on floki: 171 against 197
+    tok/s under load), and CPU-served requests give different text from GPU-served ones, so two
+    runs of one server can differ. Text that is the same from run to run needs a fixed
+    `--placement`; a placement decision that does not move with probe noise is open.)
 19. **TLS** with `xtc_tls`, when the owner puts it in scope (decision 2026-11-08). (S)
 
 Not planned: prefill/decode disaggregation across machines (vLLM documents that it does not
