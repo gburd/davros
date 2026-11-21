@@ -1,4 +1,5 @@
 #include "api/json_write.h"
+#include "tokenizer/unicode.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,15 @@ void jb_str(JsonBuf *jb, const char *s) {
     jb_append(jb, "\"", 1);
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
         char esc[8];
+        if (*p >= 0x80) {
+            /* JSON text is UTF-8: a malformed sequence goes out as U+FFFD. */
+            uint32_t cp;
+            size_t adv = tn_utf8_next((const char *)p, strnlen((const char *)p, 4), &cp);
+            if (cp == TN_UNI_REPLACEMENT) jb_append(jb, "\xEF\xBF\xBD", 3);
+            else jb_append(jb, (const char *)p, adv);
+            p += adv - 1;
+            continue;
+        }
         switch (*p) {
             case '"':  jb_append(jb, "\\\"", 2); break;
             case '\\': jb_append(jb, "\\\\", 2); break;

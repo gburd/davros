@@ -14,6 +14,7 @@
 #include "speculative/accept_reject.h"
 #include "speculative/spec_scratch.h"
 #include "tokenizer/chat_template.h"
+#include "tokenizer/unicode.h"
 #include "transformer/forward.h"
 #include "transformer/moe_ffn.h"
 
@@ -192,6 +193,8 @@ void speculative_generate_with_callback(const Config *cfg, const TransformerWeig
     int tokens_generated = 0;
     int64_t gen_start_us = 0;
     int stop = 0;
+    TnUtf8Hold utf8;   /* whole characters only reach the callback */
+    memset(&utf8, 0, sizeof(utf8));
 
     while (!stop && tokens_generated < max_tokens && pos + spec_length < cfg->seq_len
            && pos + spec_length < draft->state->max_seq_len) {
@@ -251,7 +254,7 @@ void speculative_generate_with_callback(const Config *cfg, const TransformerWeig
             if (tokens_generated == 0) gen_start_us = timer_now_us();
             const char *piece = tokenizer_decode(tok, prev_token, emitted);
             int stop_requested = 0;
-            if (piece && callback) stop_requested = callback(piece, userdata);
+            if (piece) stop_requested = tn_utf8_hold_emit(&utf8, piece, 0, callback, userdata);
             prev_token = emitted;
             tokens_generated++;
             if (stop_requested || tokens_generated >= max_tokens) { stop = 1; break; }
@@ -272,6 +275,7 @@ void speculative_generate_with_callback(const Config *cfg, const TransformerWeig
         }
     }
 
+    (void)tn_utf8_hold_emit(&utf8, NULL, 1, callback, userdata);
     free(draft_tokens);
     free(draft_logits_buf);
     free(verify_check_logits);

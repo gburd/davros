@@ -470,6 +470,18 @@ static int tagged_emit(const char *text, void *ud) {
     return rc;
 }
 
+/* Delivers a token's text, whole characters only (the session's TnUtf8Hold
+ * keeps an incomplete one back): to the stop-string matcher, or straight to
+ * the reader during the first min_tokens tokens, where stop strings are not
+ * searched for. Returns 1 when generation must end. */
+static int session_text(const char *text, void *ud) {
+    GenSession *g = (GenSession *)ud;
+    StopEmitFn emit = g->gp->piece_tag ? tagged_emit : g->callback;
+    void *emit_ud = g->gp->piece_tag ? (void *)g : g->userdata;
+    if (g->tokens_generated < g->gp->min_tokens) return emit && emit(text, emit_ud) != 0;
+    return stop_matcher_feed(&g->stop, text, emit, emit_ud);
+}
+
 /* Sends the "L<tag>id lp[ id lp]..." record for token `id` under the raw
  * logits in lg (log-sum-exp lse); lg NULL: "id nan", a token with no
  * log-probability (gen_params.h). */
@@ -771,13 +783,7 @@ int gen_session_consume(GenSession *g, float *logits) {
         if (tagged && gp->token_logprobs && raw)
             stop_requested = emit_logprob_record(g, g->next, raw, g->step_lse);
         const char *piece = tokenizer_decode(tok, g->prev_token, g->next);
-        StopEmitFn emit = tagged ? tagged_emit : g->callback;
-        void *emit_ud = tagged ? (void *)g : g->userdata;
-        if (piece && !stop_requested) {
-            /* Stop strings are searched for only after min_tokens tokens. */
-            if (g->tokens_generated < gp->min_tokens) stop_requested = emit && emit(piece, emit_ud) != 0;
-            else stop_requested = stop_matcher_feed(&g->stop, piece, emit, emit_ud);
-        }
+        if (piece && !stop_requested) stop_requested = tn_utf8_hold_emit(&g->utf8, piece, 0, session_text, g);
         if (g->gen_history && g->n_history < g->max_tokens) g->gen_history[g->n_history++] = g->next;
         if (raw) g->sum_logprob += (double)raw[g->next] - g->step_lse;
         g->tokens_generated++;
@@ -804,6 +810,7 @@ int gen_session_consume(GenSession *g, float *logits) {
 void gen_session_end(GenSession *g) {
     const GenerationParams *gp = g->gp;
     if (g->started) {
+        (void)tn_utf8_hold_emit(&g->utf8, NULL, 1, session_text, g);
         if (gp && gp->piece_tag) stop_matcher_flush(&g->stop, tagged_emit, g);
         else stop_matcher_flush(&g->stop, g->callback, g->userdata);
         if (g->pstore && g->cache_eligible) prompt_store_save(g->pstore, g->cfg, g->s, g->pcache);

@@ -23,6 +23,7 @@
 
 #include "transformer/generate.h"
 #include "transformer/stop_seq.h"
+#include "tokenizer/unicode.h"
 #include "sampling/fsm.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
@@ -44,6 +45,7 @@ typedef struct {
     const WatermarkConfig *wm;
     int max_tokens;
     int json_mode;
+    TnUtf8Hold utf8;               /* an incomplete character held for the next token */
     StopMatcher stop;
     FSMState json_fsm;
     struct GbnfState *gbnf;        /* gp->grammar's state for this generation, or NULL */

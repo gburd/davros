@@ -49,4 +49,44 @@ int tn_utf8_encode(uint32_t cp, char *out);
  * high nibble only, as llama.cpp's unicode_len_utf8(). */
 size_t tn_utf8_len(unsigned char lead);
 
+/* Decodes the character at s[0..n) (n > 0) into *cp and returns its byte
+ * length. A malformed sequence gives U+FFFD and spans its lead byte plus the
+ * continuation bytes that lead announced (Python's errors="replace" for a
+ * cut-off character). */
+size_t tn_utf8_next(const char *s, size_t n, uint32_t *cp);
+
+/* Copies s[0..n) to out with every malformed sequence replaced by U+FFFD
+ * (tn_utf8_next), NUL-terminates it and returns its length. NB: out needs
+ * room for 3 * n + 1 bytes. */
+size_t tn_utf8_sanitize(const char *s, size_t n, char *out);
+
+/* Length (0-3) of the incomplete character that ends s[0..n): a lead byte
+ * C2..F4 followed by fewer continuation bytes than it announces, which the
+ * next bytes may complete. 0 when s ends on a whole or malformed one. */
+size_t tn_utf8_partial_tail(const char *s, size_t n);
+
+/* Incremental detokenization: byte-level BPE tokens can end inside a
+ * character, so text streamed token by token holds back an incomplete
+ * trailing character until the next token completes it (llama.cpp's
+ * validate_utf8, vLLM's incremental detokenizer). Zero-initialize. */
+typedef struct {
+    char   b[4];   /* the held bytes of one incomplete character */
+    size_t n;
+} TnUtf8Hold;
+
+/* Writes to out the valid UTF-8 that the held bytes plus s[0..n) give, with
+ * an incomplete trailing character held back for the next call and every
+ * malformed sequence replaced by U+FFFD; final (the end of the text) flushes
+ * the held bytes, an incomplete character becoming U+FFFD. Returns the
+ * length written (0 when everything is held). NB: out needs room for
+ * 3 * (n + 4) + 1 bytes. */
+size_t tn_utf8_hold_feed(TnUtf8Hold *h, const char *s, size_t n, int final, char *out);
+
+typedef int (*TnUtf8EmitFn)(const char *text, void *userdata);
+
+/* tn_utf8_hold_feed() on the string s (NULL: empty), then emit(text, ud)
+ * when it gave any text. Returns emit's verdict, 0 when nothing went out,
+ * or 1 out of memory. */
+int tn_utf8_hold_emit(TnUtf8Hold *h, const char *s, int final, TnUtf8EmitFn emit, void *ud);
+
 #endif /* TN_UNICODE_H */

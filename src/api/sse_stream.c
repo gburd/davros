@@ -57,19 +57,7 @@ static void token_text(const Tokenizer *tok, int id, char *raw, char *text) {
     if (n > 511) n = 511;
     memcpy(raw, piece, n);
     raw[n] = '\0';
-    size_t o = 0;
-    for (size_t i = 0; i < n;) {
-        size_t adv = 1;
-        uint32_t cp = tn_utf8_decode(raw + i, n - i, &adv);
-        /* A cut-off sequence is one U+FFFD with its continuation bytes, as
-         * Python's decode(errors="replace") gives it. */
-        if (cp == TN_UNI_REPLACEMENT && adv == 1)
-            for (size_t want = tn_utf8_len((unsigned char)raw[i]);
-                 adv < want && i + adv < n && ((unsigned char)raw[i + adv] & 0xC0) == 0x80; adv++) {}
-        o += (size_t)tn_utf8_encode(cp, text + o);
-        i += adv;
-    }
-    text[o] = '\0';
+    (void)tn_utf8_sanitize(raw, n, text);
 }
 
 static long utf8_codepoints(const char *s) {
