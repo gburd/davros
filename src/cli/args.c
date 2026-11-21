@@ -197,7 +197,8 @@ void print_usage(const char *prog_name) {
     printf("  --prompt-cache-min-tokens <N> Shortest sequence worth storing (default 32)\n");
     printf("  --tls-cert <pem>    Serve HTTPS (TLS 1.2+) on --port with this PEM certificate\n");
     printf("                      chain instead of plain HTTP; needs --tls-key.\n");
-    printf("  --tls-key <pem>     PEM private key of --tls-cert.\n");
+    printf("  --tls-key <pem>     PEM private key of --tls-cert (unencrypted). Read at start;\n");
+    printf("                      restart to rotate. The server listens on 127.0.0.1 only.\n");
     printf("  --static-dir <path> Serve the web UI from disk instead of the embedded\n");
     printf("                      bundle (dev mode, for iterating on webui/dist/).\n");
 

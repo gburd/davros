@@ -3633,7 +3633,7 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         int trc = xtc_tls_ctx_create(XTC_TLS_SERVER, &topts, &ctx->tls);
         if (trc != XTC_OK) {
             fprintf(stderr, "Error: --tls-cert %s / --tls-key %s: %s (want a PEM certificate "
-                            "chain and its matching PEM private key)\n",
+                            "chain and its matching, unencrypted PEM private key)\n",
                     ctx->server_config.tls_cert, ctx->server_config.tls_key, xtc_strerror(trc));
             ctx->tls = NULL;
             (void)xtc_res_attach_net(NULL);

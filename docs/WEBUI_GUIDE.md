@@ -275,7 +275,12 @@ both from libxtc's socket accountant. Each connection is served on its own; up t
 whose client sends nothing, or reads nothing of a reply, for `--client-timeout` seconds (default
 30) is closed. With `--tls-cert cert.pem --tls-key key.pem` the server answers HTTPS
 (TLS 1.2+) on the same port instead of HTTP; the handshake has the same `--client-timeout`, and
-a plain-HTTP client on that port is closed without an answer. On SIGINT/SIGTERM the server stops generating: running requests end with
+a plain-HTTP client on that port is closed without an answer. The server listens on 127.0.0.1
+only, with or without TLS (there is no bind-address option), so HTTPS protects local traffic,
+e.g., behind `ssh -L`. The key must be an unencrypted PEM file (there is no passphrase prompt);
+keep it mode 0600. The certificate and key are read once at start: restart the server to
+rotate them. A build without OpenSSL refuses `--tls-cert` (see
+[INSTALL.md](INSTALL.md#build-from-source)). On SIGINT/SIGTERM the server stops generating: running requests end with
 `finish_reason: cancelled` and the text so far, and queued ones get `503`.
 
 If the scheduler crashes, the server restarts it without dropping connections: requests that
