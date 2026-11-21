@@ -17,6 +17,8 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- With `--device vulkan` on a driver that cannot hand out a pollable fence (NVIDIA's datacenter driver, e.g. on an L4), the GPU device thread no longer blocks for the whole of each step: a waiter thread in the Vulkan module waits for the GPU and wakes the engine, as SYNC_FD drivers already did. On an L4 the `gpu0` thread is busy 6-9% of the time instead of 98-99%; throughput is unchanged (the GPU is the limit). `DAVROS_VK_FENCE_WAITER=0` turns it off.
+
 - Prompts process faster on a GPU with `--device vulkan`: a prompt chunk's attention reads each key and value once for 16 of its tokens instead of once per token, and the prompt matrix multiplications use larger tiles. On an NVIDIA L4, the time to first token of a 500-token prompt on SmolLM2-1.7B Q8_0 goes from 103 to 88 ms (llama.cpp's Vulkan server: 129 ms); one 512-token prompt step on the GPU from 90 to 72 ms.
 
 - `/agent` in the REPL samples with the CLI's flags (`--temperature`, `--top-p`, `--top-k`, `--seed`, penalties) as `--prompt` does; before, it used its own sampler with a time-based seed and ignored them.
