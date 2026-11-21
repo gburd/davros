@@ -338,6 +338,25 @@ static int map_anthropic_message(JsonBuf *jb, int *n, const JsonValue *m, const 
     return 0;
 }
 
+/* Anthropic "thinking": {"type": "enabled", "budget_tokens": N} is the
+ * reasoning budget (N thinking tokens, then "</think>" is forced);
+ * {"type": "disabled"} a budget of 0. A davros reasoning_budget_tokens in
+ * the same body comes later in the chat body and wins. */
+static int map_thinking(JsonBuf *jb, const JsonValue *req, const char **param, char *err, size_t err_size) {
+    const JsonValue *t = json_value_get(req, "thinking");
+    if (!t || t->type == JV_NULL) return 0;
+    const char *type = str_of(t, "type");
+    if (t->type != JV_OBJ || !(strcmp(type, "enabled") == 0 || strcmp(type, "disabled") == 0))
+        return fail(err, err_size, param, "thinking", "thinking must be {\"type\": \"enabled\", "
+                    "\"budget_tokens\": N} or {\"type\": \"disabled\"}");
+    if (strcmp(type, "disabled") == 0) { jb_raw(jb, ",\"reasoning_budget_tokens\":0"); return 0; }
+    const JsonValue *b = json_value_get(t, "budget_tokens");
+    if (!b || b->type != JV_NUM || atof(b->s) < 0 || atof(b->s) > 16777216)
+        return fail(err, err_size, param, "thinking", "thinking.budget_tokens must be 0..16777216");
+    jb_raw(jb, ",\"reasoning_budget_tokens\":"); jb_int(jb, (long long)atof(b->s));
+    return 0;
+}
+
 char *dialect_messages_to_chat(const char *body, int *stream, const char **param, char *err, size_t err_size) {
     JsonValue *req = json_value_parse(body, strlen(body), NULL, NULL, 0);
     if (!req || req->type != JV_OBJ) {
@@ -371,6 +390,7 @@ char *dialect_messages_to_chat(const char *body, int *stream, const char **param
     copy_member(&jb, req, "top_k", "top_k");
     copy_member(&jb, req, "stop_sequences", "stop");
     copy_member(&jb, req, "seed", "seed");
+    if (rc == 0) rc = map_thinking(&jb, req, param, err, err_size);
     copy_extensions(&jb, req);
     jb_raw(&jb, *stream ? ",\"stream\":true}" : "}");
     json_value_free(req);
@@ -835,6 +855,16 @@ char *dialect_out_tool_call(DialectOut *d, const char *call_id, const char *name
     return after_begin(d, call_events, k, NULL);
 }
 
+char *dialect_out_response_json(DialectOut *d, const char *finish, int pt, int ct, int cached) {
+    if (!finish) finish = "stop";
+    int incomplete = strcmp(finish, "length") == 0;
+    JsonBuf out;
+    jb_init(&out);
+    resp_object(&out, d, incomplete ? "incomplete" : "completed", incomplete ? "max_output_tokens" : NULL,
+                pt, ct, cached);
+    return jb_finish(&out);
+}
+
 char *dialect_out_end(DialectOut *d, const char *finish, int pt, int ct, int cached) {
     if (!finish) finish = "stop";
     JsonBuf out; jb_init(&out); jb_raw(&out, "");
@@ -933,6 +963,7 @@ typedef struct {
     char   id[64];
     char   owner[65];             /* auth_request_owner of the request that stored it */
     char  *messages;
+    char  *response;              /* the response object, or NULL */
     size_t bytes;
 } StoreEntry;
 
@@ -945,16 +976,17 @@ static void store_drop_oldest(void) {
     StoreEntry *e = &g_store[g_store_head];
     g_store_bytes -= e->bytes;
     free(e->messages);
+    free(e->response);
     memset(e, 0, sizeof(*e));
     g_store_head = (g_store_head + 1) % RESP_STORE_MAX;
     g_store_n--;
 }
 
-void resp_store_put(const char *id, const char *owner, const char *messages_json) {
-    size_t bytes = strlen(messages_json) + 1;
+void resp_store_put(const char *id, const char *owner, const char *messages_json, const char *response_json) {
+    size_t bytes = strlen(messages_json) + 1 + (response_json ? strlen(response_json) + 1 : 0);
     if (bytes > RESP_STORE_MAX_BYTES) return;   /* one conversation larger than the store: not kept */
-    char *copy = strdup(messages_json);
-    if (!copy) return;
+    char *copy = strdup(messages_json), *resp = response_json ? strdup(response_json) : NULL;
+    if (!copy || (response_json && !resp)) { free(copy); free(resp); return; }
     pthread_mutex_lock(&g_store_mu);
     while (g_store_n > 0 && (g_store_n == RESP_STORE_MAX || g_store_bytes + bytes > RESP_STORE_MAX_BYTES))
         store_drop_oldest();
@@ -962,23 +994,32 @@ void resp_store_put(const char *id, const char *owner, const char *messages_json
     snprintf(e->id, sizeof(e->id), "%s", id);
     snprintf(e->owner, sizeof(e->owner), "%s", owner ? owner : "");
     e->messages = copy;
+    e->response = resp;
     e->bytes = bytes;
     g_store_bytes += bytes;
     g_store_n++;
     pthread_mutex_unlock(&g_store_mu);
 }
 
-char *resp_store_get(const char *id, const char *owner) {
+/* A copy of the entry's messages (what 0) or response (what 1). */
+static char *store_get(const char *id, const char *owner, int what) {
     char *out = NULL;
     if (!owner) owner = "";
     pthread_mutex_lock(&g_store_mu);
-    for (int k = 0; k < g_store_n && !out; k++) {
+    for (int k = 0; k < g_store_n; k++) {
         const StoreEntry *e = &g_store[(g_store_head + k) % RESP_STORE_MAX];
-        if (strcmp(e->id, id) == 0 && strcmp(e->owner, owner) == 0) out = strdup(e->messages);
+        if (strcmp(e->id, id) != 0 || strcmp(e->owner, owner) != 0) continue;
+        const char *s = what ? e->response : e->messages;
+        out = s ? strdup(s) : NULL;
+        break;
     }
     pthread_mutex_unlock(&g_store_mu);
     return out;
 }
+
+char *resp_store_get(const char *id, const char *owner) { return store_get(id, owner, 0); }
+
+char *resp_store_get_response(const char *id, const char *owner) { return store_get(id, owner, 1); }
 
 void resp_store_clear(void) {
     pthread_mutex_lock(&g_store_mu);

@@ -288,7 +288,7 @@ static void test_store(void) {
     char id[32];
     for (int i = 0; i < RESP_STORE_MAX + 10; i++) {
         snprintf(id, sizeof(id), "resp-%d", i);
-        resp_store_put(id, NULL, "[]");
+        resp_store_put(id, NULL, "[]", NULL);
     }
     char *first = resp_store_get("resp-0", NULL), *kept = resp_store_get("resp-10", ""), *last = NULL;
     snprintf(id, sizeof(id), "resp-%d", RESP_STORE_MAX + 9);
@@ -301,9 +301,9 @@ static void test_store(void) {
     memset(big, 'x', half);
     big[half] = '\0';
     resp_store_clear();
-    resp_store_put("a", NULL, big);
-    resp_store_put("b", NULL, big);
-    resp_store_put("c", NULL, big);
+    resp_store_put("a", NULL, big, NULL);
+    resp_store_put("b", NULL, big, NULL);
+    resp_store_put("c", NULL, big, NULL);
     char *a = resp_store_get("a", NULL), *b = resp_store_get("b", NULL), *c = resp_store_get("c", NULL);
     TEST_ASSERT(!a && b && c, "the store stays under RESP_STORE_MAX_BYTES");
     free(a); free(b); free(c);
@@ -327,12 +327,16 @@ static void test_store_owner(void) {
     auth_request_owner(&auth, "Bearer k1", none);
     TEST_ASSERT(none[0] == '\0', "no server key: every request owns \"\"");
     resp_store_clear();
-    resp_store_put("resp-a", k1, "[{\"role\":\"user\",\"content\":\"secret\"}]");
+    resp_store_put("resp-a", k1, "[{\"role\":\"user\",\"content\":\"secret\"}]", "{\"id\":\"resp-a\"}");
     char *mine = resp_store_get("resp-a", k1), *theirs = resp_store_get("resp-a", k2);
     char *anon = resp_store_get("resp-a", NULL);
     TEST_ASSERT(mine && strstr(mine, "secret"), "the storing key reads its conversation");
     TEST_ASSERT(!theirs && !anon, "another key, or none, does not");
     free(mine); free(theirs); free(anon);
+    /* GET /v1/responses/{id}: the response object, under the same owner rule. */
+    char *r1 = resp_store_get_response("resp-a", k1), *r2 = resp_store_get_response("resp-a", k2);
+    TEST_ASSERT(r1 && strcmp(r1, "{\"id\":\"resp-a\"}") == 0 && !r2, "the response object, to its owner only");
+    free(r1); free(r2);
     resp_store_clear();
 }
 

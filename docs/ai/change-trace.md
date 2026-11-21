@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — Responses by id, Anthropic thinking budget, exact tool-call replay (wip/w2-serve, ROADMAP 3.12)
+
+- resp_store keeps the response object beside the conversation (`dialect_out_response_json`,
+  the non-streamed body's shape); `GET /v1/responses/{id}` reads it under the owner rule.
+- `map_thinking` (api_dialect.c): Anthropic thinking -> `reasoning_budget_tokens` in the chat
+  body; a request's own `reasoning_budget_tokens` comes later in that body and wins.
+- api/tool_replay.{h,c}: a ring (1024 turns, 16 MB) of {owner, sampled text, content shown,
+  calls}. ChatChoice collects the 'T' pieces (raw) and the content the ToolStream released;
+  chat_out_choice_done puts a turn with calls. chat_job_tools swaps each assistant message
+  whose calls (id, name, compact arguments) and content match a turn of the same owner for
+  {"role": "assistant", "content": raw} before the template renders. ds4 keeps an id map per
+  call; matching the whole turn instead keeps the substitution exact (the sampled text holds
+  the turn's other text too) and needs no new id format.
+- tests/test_tool_replay.c (10), tests/e2e_replay.sh (10, Qwen2.5-1.5B on floki); planted:
+  replay off, the 2-call check fails (365 instead of 406 cached).
+
 ### 2026-11-21 — Activation steering (wip/w2-serve, ROADMAP 3.16)
 
 - transformer/steering.{h,c}: llama.cpp control-vector GGUFs (`direction.N` F32 1-D, N 1..n_layers,

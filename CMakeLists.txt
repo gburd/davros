@@ -432,6 +432,7 @@ set(API_SOURCES
     src/api/json_schema.c
     src/api/grammar_ref.c
     src/api/tool_calls.c
+    src/api/tool_replay.c
     src/api/reasoning_split.c
     src/api/api_dialect.c
     src/api/request_params.c

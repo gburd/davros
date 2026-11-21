@@ -140,7 +140,8 @@ the CLI.
 | `POST /v1/chat/completions` | OpenAI-compatible chat completion (streaming via SSE, or full JSON) |
 | `POST /v1/chat/completions/cancel` | Cancel the in-flight generation |
 | `POST /v1/responses` | OpenAI Responses (`client.responses.create`), run as a chat completion: `input`, `instructions`, function `tools`, `tool_choice`, `max_output_tokens`, `text.format`, `previous_response_id`; streamed as `response.*` events |
-| `POST /v1/messages` | Anthropic Messages, run as a chat completion: `system`, `messages` with text, `tool_use` and `tool_result` blocks, `tools`, `tool_choice`, `max_tokens`, `stop_sequences`; streamed as `message_start` .. `message_stop` events |
+| `GET /v1/responses/{id}` | A stored Responses reply, as it finished (also a streamed one); `404` for an unknown id or another API key's |
+| `POST /v1/messages` | Anthropic Messages, run as a chat completion: `system`, `messages` with text, `tool_use` and `tool_result` blocks, `tools`, `tool_choice`, `max_tokens`, `stop_sequences`, `thinking` (`budget_tokens` is the reasoning budget, `disabled` a budget of 0); streamed as `message_start` .. `message_stop` events |
 | `GET /v1/models` | Model metadata (file name, context length, layers, dims, vision/MoE flags) |
 | `GET /v1/config` | Server generation defaults, valid ranges, feature flags, UI title; `config` = where each default comes from (`sources`: default/file/env/cli), the config file `path` and whether the UI may save (`writable`) |
 | `POST /v1/config/defaults` | `{key, value}` or `{key, unset: true}` → save one default (a `/v1/config` defaults name, or `ui_title`) to the `davros config` file for the next start. Needs `Content-Type: application/json` from the server's own origin (or a CORS-allowed one); off with `--no-config-write` |
@@ -236,8 +237,15 @@ back into their own shapes; the sampling fields of either API that davros has (`
 `reasoning` output item (`response.reasoning_text.delta` events) or a `thinking` content block.
 A Responses reply is stored unless the request sends `"store": false`: the server keeps the last
 256 conversations (at most 64 MB, oldest dropped first) in memory, so `previous_response_id`
-continues one of them; an id it no longer holds gets `400` naming the field. Built-in tools (web
-search, file search) and `n` are refused with `400`.
+continues one of them and `GET /v1/responses/{id}` returns it; an id it no longer holds gets
+`404` naming the field. Built-in tools (web search, file search) and `n` are refused with `400`.
+
+When a reply calls tools, the server keeps the text the model sampled for that turn (the last
+1024 turns, 16 MB) under its call ids. A later request whose history carries that assistant turn
+back unchanged (the same ids, names, arguments and content, on any of the three APIs) gets the
+turn rendered as the sampled text instead of the template's re-rendering of the JSON, so its
+prompt continues the cached KV of the earlier turn. A turn is replayed only for the API key that
+made it.
 
 CORS (`--cors`, `--cors-origin <origin>`, repeatable or `*`) and API-key auth (`--api-key
 <key>`, checked via `Authorization: Bearer <key>`) are both **off by default** — enable them

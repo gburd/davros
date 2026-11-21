@@ -107,8 +107,10 @@ static const char OPENAPI_JSON_3[] =
     "\"/v1/responses\":{\"post\":{\"summary\":\"OpenAI Responses: input (string or items), instructions, tools, tool_choice, "
       "max_output_tokens, text.format, previous_response_id (the last 256 stored responses), stream (response.* events)\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request (error.param)\"}}}},"
+    "\"/v1/responses/{id}\":{\"get\":{\"summary\":\"A stored response (store, the default), as it finished\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"404\":{\"description\":\"Unknown, dropped, or another API key's\"}}}},"
     "\"/v1/messages\":{\"post\":{\"summary\":\"Anthropic Messages: system, messages (text, tool_use, tool_result blocks), "
-      "tools, tool_choice, max_tokens (required), stop_sequences, stream (message_start .. message_stop events)\","
+      "tools, tool_choice, max_tokens (required), stop_sequences, thinking {type enabled, budget_tokens} or {type disabled}, stream (message_start .. message_stop events)\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request (error.param)\"}}}},"
 "";
 

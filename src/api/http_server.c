@@ -103,6 +103,7 @@
 #include "api/json_write.h"
 #include "api/grammar_ref.h"
 #include "api/tool_calls.h"
+#include "api/tool_replay.h"
 #include "api/reasoning_split.h"
 #include "api/api_dialect.h"
 #include "api/json_value.h"
@@ -537,6 +538,22 @@ static int handle_ready(Conn *c, ApiContext *ctx, const char *extra_headers) {
     return 503;
 }
 
+/* GET /v1/responses/{id}: a stored response (OpenAI's "store", the
+ * default), as it finished; 404 for an unknown id, one dropped from the
+ * store, or one stored under another API key (one answer for all three). */
+static int handle_get_response(Conn *c, const char *id, const char *extra_headers) {
+    char *json = id[0] ? resp_store_get_response(id, c->owner) : NULL;
+    if (!json) {
+        char err[160];
+        snprintf(err, sizeof(err), "response %.64s was not found (davros keeps the last %d stored responses)", id,
+                 RESP_STORE_MAX);
+        send_error_ex(c, 404, err, extra_headers);
+        return 404;
+    }
+    send_json_heap(c, 200, json, extra_headers);
+    return 200;
+}
+
 /* GET /load[?max_waiting=N] — for a load balancer: what the engine runs and
  * holds, 200 while a new request would start soon and 503 when it would
  * not (the engine is not ready, more than N requests wait (default: the
@@ -965,6 +982,8 @@ typedef struct {
     int          tool_fmt;
     char         why[256];          /* a 400's message built for this request */
     const char  *why_param;         /* the field a 400 from chat_job_build names, or NULL */
+    const char  *owner;             /* Conn.owner: whose replayed tool turns it may use */
+    int          tool_replayed;     /* assistant tool-call turns rendered from their sampled text */
 } ChatJob;
 
 static void chat_job_free(EngineJob *job) {
@@ -1155,6 +1174,10 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
     cj->messages_json = tool_messages_json(req->messages_json ? req->messages_json : "[]",
                                            job->gp.system_prompt, e, sizeof(e));
     if (!cj->messages_json) { snprintf(err, err_cap, "%s", e); *why = err; cj->why_param = "messages"; return 400; }
+    /* Exact replay (api/tool_replay.h): assistant tool-call turns this
+     * server sampled go back into the prompt as the text it sampled. */
+    char *replayed = tool_replay_apply(cj->messages_json, cj->owner, &cj->tool_replayed);
+    if (replayed) { free(cj->messages_json); cj->messages_json = replayed; }
     job->gp.messages_json = cj->messages_json;
     if (!offer) return 0;
     job->gp.tools_json = cj->tools_json;
@@ -1429,6 +1452,11 @@ typedef struct {
      * calls already streamed. NULL without tools. */
     ToolStream  *ts;
     int          calls_sent;
+    /* With tools: the text sampled (raw) and the content the client was
+     * given (tcontent), kept for exact replay when the reply calls tools
+     * (api/tool_replay.h). raw_over: the reply outgrew TOOL_REPLAY_RAW_MAX. */
+    JsonBuf      raw, tcontent;
+    int          raw_over;
     /* reasoning_format deepseek: the reply's <think> block goes out as
      * reasoning_content (racc: the whole reply's), the rest as content.
      * NULL when the format is none or the endpoint is /v1/completions. */
@@ -1658,10 +1686,25 @@ static int dialect_write(ChatOut *o, char *ev) {
 
 /* Sends (or accumulates) what a choice's ToolStream has ready: content,
  * then each call completed since the last time, as its own delta. */
+/* Appends text to a replay buffer, or gives up on replay for the choice
+ * (*over) once it passes TOOL_REPLAY_RAW_MAX. */
+#define TOOL_REPLAY_RAW_MAX (1u << 20)
+static void chat_out_keep(JsonBuf *b, int *over, const char *text, size_t n) {
+    if (b->len + n > TOOL_REPLAY_RAW_MAX) { *over = 1; return; }
+    char *t = (char *)malloc(n + 1);
+    if (!t) { *over = 1; return; }
+    memcpy(t, text, n);
+    t[n] = '\0';
+    jb_raw(b, t);
+    free(t);
+    if (b->err) *over = 1;
+}
+
 static void chat_out_tool_flush(ChatOut *o, int idx) {
     ChatChoice *ch = &o->ch[idx];
     if (ch->ts->oom) { o->client_gone = 1; cancel_own_jobs(o); return; }
     char *content = tool_stream_take_content(ch->ts);
+    if (content && !ch->raw_over) chat_out_keep(&ch->tcontent, &ch->raw_over, content, strlen(content));
     if (o->dl) {
         if (content) (void)dialect_write(o, dialect_out_text(o->dl, content));
         for (; !o->client_gone && ch->calls_sent < ch->ts->n_calls; ch->calls_sent++) {
@@ -1776,6 +1819,7 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
             if (ch->rs) reason_split_init(ch->rs, 1);
             continue;
         }
+        if (piece[0] == 'T' && ch->ts && !ch->raw_over) chat_out_keep(&ch->raw, &ch->raw_over, piece + 2, n - 2);
         if (ch->rs && !o->client_gone) {
             reason_split_feed(ch->rs, piece + 2, n - 2);
             chat_out_reason_flush(o, idx);
@@ -1795,8 +1839,14 @@ static void chat_out_choice_done(ChatOut *o, int idx) {
         chat_out_reason_flush(o, idx);
     }
     if (o->ch[idx].ts && !o->client_gone && !o->ch[idx].failed) {
-        tool_stream_finish(o->ch[idx].ts);
+        ChatChoice *ch = &o->ch[idx];
+        tool_stream_finish(ch->ts);
         chat_out_tool_flush(o, idx);
+        /* The reply called tools: keep what was sampled, so the client's
+         * next turn can carry it back byte for byte. */
+        if (ch->ts->n_calls > 0 && !ch->raw_over && ch->raw.buf)
+            tool_replay_put(o->c->owner, ch->raw.buf, ch->tcontent.buf ? ch->tcontent.buf : "", ch->ts->calls,
+                            ch->ts->n_calls);
     }
     if (o->dl || !o->stream || o->client_gone || o->ch[idx].failed) return;
     int all = 1;
@@ -1917,9 +1967,12 @@ static void chat_out_finish(ChatOut *o) {
         if (o->store_messages && !failed) {
             char *mine = dialect_out_as_messages(o->dl);
             char *all = mine ? dialect_join_arrays(o->store_messages, mine) : NULL;
-            if (all) resp_store_put(head->job.public_id, o->c->owner, all);
+            char *resp = dialect_out_response_json(o->dl, choice_finish(&o->ch[0]), s0->prompt_tokens,
+                                                   s0->completion_tokens, s0->cached_tokens);
+            if (all) resp_store_put(head->job.public_id, o->c->owner, all, resp);
             free(mine);
             free(all);
+            free(resp);
         }
         if (o->stream) {
             (void)dialect_write(o, ev);
@@ -2077,10 +2130,11 @@ static void request_check(ChatRequest *req, int completions, int vocab) {
 }
 
 /* A ChatJob for one choice of this request, its request not parsed yet. */
-static ChatJob *chat_job_new(ApiContext *ctx, int completions) {
+static ChatJob *chat_job_new(ApiContext *ctx, int completions, const char *owner) {
     ChatJob *cj = (ChatJob *)calloc(1, sizeof(*cj));
     if (!cj) return NULL;
     cj->ctx = ctx;
+    cj->owner = owner;
     cj->completions = completions;
     chat_request_init(&cj->req);
     return cj;
@@ -2266,7 +2320,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     if (o && o->ch && dialect != DIALECT_CHAT &&
         dialect_body(c, o, dialect, &body, &body_len, extra_headers, prev_id, sizeof(prev_id)) != 0)
         return;
-    ChatJob *cj = o && o->ch ? chat_job_new(ctx, completions) : NULL;
+    ChatJob *cj = o && o->ch ? chat_job_new(ctx, completions, c->owner) : NULL;
     if (!cj) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     cj->dialect = dialect;
     o->c = c; o->ctx = ctx; o->extra_headers = extra_headers;
@@ -2357,7 +2411,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
      * parallel sampling) and its own piece tag. */
     int total = n * o->n_prompts;
     for (int i = 1; i < total; i++) {
-        ChatJob *ci = chat_job_new(ctx, completions);
+        ChatJob *ci = chat_job_new(ctx, completions, c->owner);
         if (!ci) { send_error_ex(c, 500, "OOM", extra_headers); return; }
         ci->dialect = dialect;
         o->ch[i].cj = ci;
@@ -2796,6 +2850,8 @@ static void handle_connection(Conn *c) {
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_CHAT);
     } else if (post && strcmp(req.path, "/v1/completions") == 0) {
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 1, DIALECT_CHAT);
+    } else if (get && strncmp(req.path, "/v1/responses/", 14) == 0) {
+        status = handle_get_response(c, req.path + 14, extra_headers);
     } else if (post && strcmp(req.path, "/v1/responses") == 0) {
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_RESPONSES);
     } else if (post && strcmp(req.path, "/v1/messages") == 0) {
@@ -2950,6 +3006,8 @@ static void request_release(void *arg) {
             lp_list_free(&ch->lp);
             if (ch->ts) tool_stream_free(ch->ts);
             free(ch->ts);
+            jb_free(&ch->raw);
+            jb_free(&ch->tcontent);
             if (ch->rs) reason_split_free(ch->rs);
             free(ch->rs);
             free(ch->racc);

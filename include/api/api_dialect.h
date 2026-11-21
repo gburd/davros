@@ -85,13 +85,21 @@ char *dialect_out_error(DialectOut *d, const char *type, const char *message, co
  * store. Heap, NULL out of memory. */
 char *dialect_out_as_messages(const DialectOut *d);
 
-/* The store for previous_response_id. Thread-safe. owner: the
- * auth_request_owner() of the request ("" or NULL when the server has no
- * API key). */
-void  resp_store_put(const char *id, const char *owner, const char *messages_json);
+/* Responses: the finished response object (as GET /v1/responses/{id}
+ * returns it, also after a stream), with the finish and usage of
+ * dialect_out_end. Heap, NULL out of memory. */
+char *dialect_out_response_json(DialectOut *d, const char *finish, int prompt_tokens, int completion_tokens,
+                                int cached_tokens);
+
+/* The store for previous_response_id and GET /v1/responses/{id}.
+ * Thread-safe. owner: the auth_request_owner() of the request ("" or NULL
+ * when the server has no API key). response_json may be NULL. */
+void  resp_store_put(const char *id, const char *owner, const char *messages_json, const char *response_json);
 /* A heap copy of the conversation stored under id by owner, or NULL (no
  * such id, or another key's). */
 char *resp_store_get(const char *id, const char *owner);
+/* A heap copy of the response object stored under id by owner, or NULL. */
+char *resp_store_get_response(const char *id, const char *owner);
 void  resp_store_clear(void);
 
 /* Joins two JSON arrays of messages into one (heap, NULL out of memory). */
