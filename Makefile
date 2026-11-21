@@ -127,9 +127,16 @@ build/gpu/%.spv: src/gpu/shaders/%.comp src/gpu/shaders/common.glsl src/gpu/shad
 	@mkdir -p $(dir $@)
 	$(GLSLC) --target-env=vulkan1.2 $(if $(findstring _cm,$*),,-O) -Isrc/gpu/shaders -o $@ $<
 
-build/gpu/vk_shaders.c build/gpu/gpu/vk_shaders.h: $(patsubst src/gpu/shaders/%.comp,build/gpu/%.spv,$(SHADERS)) tools/spv_to_c.py
+# One rule writes both files. A two-target rule ('a.c a.h: ...') is two
+# rules to make: under -j it ran twice at once, and one run truncated
+# vk_shaders.c while the other compiled it (an empty object, then undefined
+# VKS_* symbols at link). The header follows the .c.
+build/gpu/vk_shaders.c: $(patsubst src/gpu/shaders/%.comp,build/gpu/%.spv,$(SHADERS)) tools/spv_to_c.py
 	@mkdir -p build/gpu/gpu
 	python3 tools/spv_to_c.py build/gpu/vk_shaders.c build/gpu/gpu/vk_shaders.h $(filter %.spv,$^)
+
+build/gpu/gpu/vk_shaders.h: build/gpu/vk_shaders.c
+	@:
 
 build/vkmod/gpu/vk_shaders.o: build/gpu/vk_shaders.c
 	@mkdir -p $(dir $@)

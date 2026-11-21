@@ -5,6 +5,16 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-20.
 
+### 2026-11-20 — Two-target Makefile rule raced under -j
+
+- `build/gpu/vk_shaders.c build/gpu/gpu/vk_shaders.h: ...` is two rules in GNU make; under
+  `make -j8 test VULKAN=1` both ran spv_to_c.py at once and one truncated vk_shaders.c while the
+  other compiled it: an empty object, then undefined `VKS_*` at every Vulkan link. It hit the
+  ASan Vulkan build on floki after a release -> debug switch (master too, by timing).
+- Fix: one rule makes vk_shaders.c and writes the header; the header depends on it.
+- Prevention: a generator that writes several files gets one target (or a grouped `&:` target
+  on make >= 4.3), never a plain multi-target rule.
+
 ### 2026-11-20 — A guarded buffer load crashed llvmpipe
 
 - attn.comp read its new row map under `if (p.rowmap != 0) r = rowmap[r]`. llvmpipe (Mesa
