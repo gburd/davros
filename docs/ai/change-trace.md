@@ -1,8 +1,36 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-19. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-20. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-20 — Where the GPU's step gap goes; top-p in fewer passes (ROADMAP 5.2, 3.6, wip/w1-gpu-sched)
+
+- The c16 GPU gap on floki's RTX (SmolLM2-1.7B Q8_0, 3.2-3.5 ms at a clean host) was sampling
+  and submit: `DAVROS_STEP_TRACE` (now also the sessions' summed sampling time) gave consume
+  2.2-2.4 ms (16 sessions x ~514 us of top-p on a 4-thread pool), begin 0.4-0.6 ms, boundary
+  0.05 ms, plan 0.003 ms. Planning step N+1 while step N runs cannot save more than 0.1 ms, and
+  its decode rows need step N's tokens, so it was not built.
+- Top-p (c65067b, dc91c03): one bucket pass instead of up to nine threshold passes, buckets
+  counted in the exp pass from each weight's exponent bits, branch-free filter, vectorised max.
+  The token is the full sort's (test_top_p_matches_full_sort, 1200 draws). 49152 logits, one
+  core: 456-578 -> 121-211 us per call.
+- L4 (g6.xlarge, 58-59 C, 2040 MHz): c1/c4/c16 101.3/280.5/517.3 tok/s against master's
+  99.9/276.3/506.9; c16 TPOT 28.6 vs 29.1 ms; consume per step 1285 vs 1956 us. The L4's
+  driver (595.112) exports no SYNC_FD fence (only OPAQUE_FD), so every step there waits on the
+  gpu0 thread and `davros_gpu_step_gap_seconds` stays empty; the GPU is 92-94% busy at c16
+  and the host is about 2 ms of a 28 ms step. The rest of the gap to the CUDA engines
+  (22-24 ms TPOT) is the GPU kernels.
+- TTFT tail: the c16 p99 equals the first burst's prefill. On the L4, 16 x 512 prompt tokens
+  at once with 2 output tokens: p99 1735/1519/1460/1432 ms at `--max-batched-tokens`
+  256/512/1024/2048 for SmolLM2-1.7B, 7627-8139 ms for Qwen2.5-7B (prefill compute-bound,
+  ~1.07k tok/s at every size). The mixed c16 run's p99 (1799 ms at 256) is within 4% of the pure
+  burst, so prefill-first admission can win at most that; not built. A larger step helps the
+  small model (512: c16 p99 1799 -> 1534 ms, TPOT 28.6 -> 27.7, tok/s 517 -> 531) and not
+  the 7B.
+- arnold (GTX 1050 Ti on NVK, slower than the CPU): `--placement auto` serves on the CPU alone
+  for SmolLM2-1.7B (probe GPU 240/1291 ms at 1/16 rows, CPU 67/256 ms), equal to `--device`
+  unset within noise (c1/c4/c16 7.1/10.9/10.7 vs 6.5/10.8/10.9 tok/s, load 8-10).
 
 ### 2026-11-19 — L4 and c7i benchmark on libxtc 2.2 (docs/reports/serve-l4-c7i-2026-11-19.md)
 
