@@ -1,8 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>   /* pause() for --server mode */
-#include <signal.h>   /* SIGINT/SIGTERM graceful-shutdown handler, --server mode */
+#include <unistd.h>
+#include <signal.h>   /* SIGTERM for the Windows --server wait */
 #if defined(_WIN32)
 #include <windows.h>  /* SetConsoleCtrlHandler for --server mode */
 #endif
@@ -81,15 +81,11 @@
 #define DAVROS_STRINGIFY(x) DAVROS_STRINGIFY2(x)
 #define DAVROS_VERSION_STR DAVROS_STRINGIFY(DAVROS_VERSION)
 
-/* --server mode graceful shutdown: set only by handle_shutdown_signal (the
- * only async-signal-safe thing to do in a handler is set a sig_atomic_t
- * flag), polled by the main thread's wait loop below. Scoped to --server
- * mode only — installed right before the blocking wait, not at process
- * start, so REPL/one-shot Ctrl+C behavior (immediate kill, default
- * disposition) is unchanged. */
-static volatile sig_atomic_t g_shutdown_requested = 0;
 
 #if defined(_WIN32)
+/* --server graceful shutdown on Windows: set by the console handler. */
+static volatile sig_atomic_t g_shutdown_requested = 0;
+
 /* Windows has no SIGTERM and no pause(): Ctrl-C, Ctrl-Break and closing
  * the console arrive as console control events on a thread of their own.
  * The handler sets the same flag and wakes the main thread, which returns
@@ -116,36 +112,6 @@ static void wait_for_shutdown(void) {
     SetConsoleCtrlHandler(handle_console_ctrl, TRUE);
     signal(SIGTERM, handle_sigterm);
     while (!g_shutdown_requested) WaitForSingleObject(g_shutdown_event, INFINITE);
-}
-#else
-static void handle_shutdown_signal(int sig) {
-    (void)sig;
-    g_shutdown_requested = 1;
-}
-
-/* Graceful shutdown: previously a bare pause() with no signal handler
- * installed meant SIGINT/SIGTERM used the default disposition (terminate
- * immediately) — pause() never actually returns under default disposition,
- * so api_server_stop() and all of main()'s later cleanup (tokenizer_free,
- * gguf_header_free, mapped_file_close, etc.) were unreachable dead code in
- * server mode. Installing a handler makes the signal "caught" instead of
- * fatal, which is what makes pause() return. */
-static void wait_for_shutdown(void) {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = handle_shutdown_signal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-
-    /* Loop (not a single pause()) so a signal that arrived between
-     * installing the handler and the first pause() call — setting the flag
-     * before we ever wait — is still honored immediately rather than
-     * requiring a second signal. */
-    while (!g_shutdown_requested) {
-        pause();
-    }
 }
 #endif
 
@@ -1195,17 +1161,24 @@ int main(int argc, char **argv) {
             if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
         }
 
+#if defined(_WIN32)
         TernaryError api_err = api_server_start(args.server_port, &api_ctx);
-        if (api_err != TN_OK) {
-            fprintf(stderr, "Error: Failed to start API server on port %d: %s\n",
-                    args.server_port, tn_error_str(api_err));
-        } else {
+        if (api_err == TN_OK) {
             printf("Press Ctrl+C to stop.\n");
             /* Block the main thread; the listener runs on its own thread. */
             wait_for_shutdown();
             printf("\nShutting down...\n");
             if (atomic_load(&api_ctx.app_failed)) exit_code = 1;   /* not a requested stop */
             api_server_stop(&api_ctx);
+        }
+#else
+        /* The app runs on this thread; SIGINT/SIGTERM drain it. */
+        TernaryError api_err = api_server_run(args.server_port, &api_ctx);
+        if (api_err == TN_OK && atomic_load(&api_ctx.app_failed)) exit_code = 1;   /* not a requested stop */
+#endif
+        if (api_err != TN_OK) {
+            fprintf(stderr, "Error: Failed to start API server on port %d: %s\n",
+                    args.server_port, tn_error_str(api_err));
         }
         device_teardown(&api_ctx);   /* after the engine stopped */
         davros_rt_shutdown();

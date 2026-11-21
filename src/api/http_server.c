@@ -3207,9 +3207,9 @@ static xtc_child_spec_t services_spec(ApiContext *ctx, xtc_loop_t *loop) {
     return spec;
 }
 
-static void *app_thread_main(void *arg) {
-    AppStart *as = (AppStart *)arg;
-    ApiContext *ctx = as->ctx;
+/* Creates and starts the server's app on the calling thread, which then
+ * runs its loop (xtc_app_run). Returns 1, or 0 when it could not start. */
+static int app_prepare(ApiContext *ctx) {
     xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     xtc_sup_opts_t so = XTC_SUP_OPTS_INIT;
     ao.name = "davros";
@@ -3267,12 +3267,19 @@ static void *app_thread_main(void *arg) {
         (prc = xtc_slab_pressure_create(NULL, on_mem_pressure, ctx, &ctx->pressure)) != XTC_OK)
         DLOG_WARN("[API] memory-pressure listener unavailable ({}); the prompt cache is not "
                   "shrunk under host memory pressure", xtc_strerror(prc));
+    return ok;
+}
+
+static void *app_thread_main(void *arg) {
+    AppStart *as = (AppStart *)arg;
+    ApiContext *ctx = as->ctx;
+    int ok = app_prepare(ctx);
     pthread_mutex_lock(&as->mu);
     as->ready = ok ? 1 : -1;
     pthread_cond_broadcast(&as->cv);
     pthread_mutex_unlock(&as->mu);
     if (ok) {
-        (void)xtc_app_run(app);   /* until api_server_stop drains it */
+        (void)xtc_app_run(ctx->app);   /* until api_server_stop drains it */
         if (atomic_load(&ctx->running)) {
             /* Not a drain: the supervisor gave up (too many restarts). Wake
              * main's shutdown wait so the process shuts down and exits 1. */
@@ -3310,7 +3317,9 @@ void api_context_init(ApiContext *ctx,
 
 static void start_parallel(ApiContext *ctx);
 
-TernaryError api_server_start(int port, ApiContext *ctx) {
+/* Everything before the app: the socket, the gate, caches, the engine's
+ * tables, the batch core and the device threads. */
+static TernaryError server_setup(int port, ApiContext *ctx) {
     if (!ctx) return TN_ERR_INVALID_ARGS;
 
     /* 2026-07-15: a client that disconnects mid-response would otherwise
@@ -3390,6 +3399,61 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
         return TN_ERR_THREAD_CREATE;
     }
 
+    return TN_OK;
+}
+
+static void print_endpoints(int port, const ApiContext *ctx);
+static void server_teardown(ApiContext *ctx);
+
+/* Undoes server_setup when no app ran. */
+static void setup_undo(ApiContext *ctx) {
+    atomic_store(&ctx->running, 0);
+    stop_devices(ctx);
+    xtc_gate_destroy(ctx->req_gate);
+    ctx->req_gate = NULL;
+    xtc_net_close(ctx->server_fd);
+    ctx->server_fd = -1;
+    (void)xtc_res_attach_net(NULL);
+}
+
+#if !defined(_WIN32)
+TernaryError api_server_run(int port, ApiContext *ctx) {
+    TernaryError e = server_setup(port, ctx);
+    if (e != TN_OK) return e;
+    atomic_store(&ctx->running, 1);
+    /* SIGINT/SIGTERM drain the app (libxtc's self-pipe handler and watcher
+     * proc), so no thread waits for signals. */
+    xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
+    if (!app_prepare(ctx) ||
+        xtc_app_drain_on_signal(ctx->app, SHUTDOWN_DRAIN_NS, SHUTDOWN_FORCE_NS, &rep) != XTC_OK) {
+        set_devices_loop(ctx, NULL);
+        if (ctx->app) xtc_app_destroy(ctx->app);
+        ctx->app = NULL;
+        ctx->engine.reg = NULL;
+        setup_undo(ctx);
+        return TN_ERR_THREAD_CREATE;
+    }
+    print_endpoints(port, ctx);
+    printf("Press Ctrl+C to stop.\n");
+    fflush(stdout);
+    (void)xtc_app_run(ctx->app);   /* until a signal's drain, or the supervisor gives up */
+    /* A signal's drain fills the report before xtc_app_run returns; an empty
+     * one means the supervisor gave up (too many restarts). */
+    if (rep.n_children == 0) {
+        DLOG_ERROR("[API] the server's supervisor gave up after repeated crashes; stopping");
+        atomic_store(&ctx->app_failed, 1);
+    }
+    printf("\nShutting down...\n");
+    atomic_store(&ctx->running, 0);
+    if (ctx->pressure) { xtc_slab_pressure_destroy(ctx->pressure); ctx->pressure = NULL; }
+    server_teardown(ctx);
+    return TN_OK;
+}
+#endif
+
+TernaryError api_server_start(int port, ApiContext *ctx) {
+    TernaryError e = server_setup(port, ctx);
+    if (e != TN_OK) return e;
     atomic_store(&ctx->running, 1);
     AppStart as;
     memset(&as, 0, sizeof(as));
@@ -3416,17 +3480,15 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
     pthread_cond_destroy(&as.cv);
     pthread_mutex_destroy(&as.mu);
     if (!ok) {
-        atomic_store(&ctx->running, 0);
-        stop_devices(ctx);
-        xtc_gate_destroy(ctx->req_gate);
-        ctx->req_gate = NULL;
-        xtc_net_close(ctx->server_fd);
-        ctx->server_fd = -1;
-        (void)xtc_res_attach_net(NULL);
+        setup_undo(ctx);
         return TN_ERR_THREAD_CREATE;
     }
     ctx->app_thread_started = 1;
+    print_endpoints(port, ctx);
+    return TN_OK;
+}
 
+static void print_endpoints(int port, const ApiContext *ctx) {
     printf("[API] Server listening on http://127.0.0.1:%d\n", port);
     printf("[API] Endpoints:\n");
     printf("[API]   GET  http://127.0.0.1:%d/v1/models\n", port);
@@ -3444,7 +3506,6 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
                ctx->server_config.cors.num_origins == 1 ? "" : "s");
     if (ctx->server_config.auth.api_key)
         printf("[API]   Auth enabled (Authorization: Bearer <key> required)\n");
-    return TN_OK;
 }
 
 /* Phase 23 stage 2b: --parallel N > 1 builds the batch core when the model
@@ -3537,8 +3598,14 @@ void api_server_stop(ApiContext *ctx) {
     if (ctx->app) (void)xtc_app_shutdown(ctx->app, SHUTDOWN_DRAIN_NS, SHUTDOWN_FORCE_NS, &rep);
     if (ctx->pressure) { xtc_slab_pressure_destroy(ctx->pressure); ctx->pressure = NULL; }
     pthread_join(ctx->app_thread, NULL);
-    (void)debug_tail_spill("shutdown");   /* the scheduler trace up to the drain */
     ctx->app_thread_started = 0;
+    server_teardown(ctx);
+}
+
+/* After the app's loop stopped: frees the app and everything server_setup
+ * made. */
+static void server_teardown(ApiContext *ctx) {
+    (void)debug_tail_spill("shutdown");   /* the scheduler trace up to the drain */
     /* The loop is stopped: a device job finishing from here reports on its
      * own thread (and nobody takes it), not through a fiber on a loop
      * about to be freed. */

@@ -159,6 +159,13 @@ void api_context_init(ApiContext *ctx,
  * Returns TN_OK on success or an error code. */
 TernaryError api_server_start(int port, ApiContext *ctx);
 
+/* POSIX: binds, starts the app and runs its loop on the calling thread
+ * until SIGINT or SIGTERM drains it (xtc_app_drain_on_signal) or its
+ * supervisor gives up (ctx->app_failed), then stops and frees the server as
+ * api_server_stop does. Returns TN_OK after a run, or an error when the
+ * server could not start. */
+TernaryError api_server_run(int port, ApiContext *ctx);
+
 /* Signal the server to stop accepting new connections and
  * wait for the listener thread to exit. */
 void api_server_stop(ApiContext *ctx);
