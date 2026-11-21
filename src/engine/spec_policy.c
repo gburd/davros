@@ -8,7 +8,7 @@
 /* The weight of a new step in its average, and how often a step explores
  * a depth next to the best. */
 #define RATE_ALPHA 0.1
-#define EXPLORE 8
+#define EXPLORE 32
 
 void spec_policy_init(SpecPolicy *p) {
     memset(p, 0, sizeof(*p));
