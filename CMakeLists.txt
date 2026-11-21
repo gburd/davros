@@ -336,6 +336,7 @@ set(THREADING_SOURCES
     src/threading/cache_probe.c
     src/runtime/xtc_rt.c
     src/runtime/thread_mask.c
+    src/runtime/file_io.c
     src/runtime/rt_stats.c
 )
 

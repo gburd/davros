@@ -9,12 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "runtime/file_io.h"
 #include <xtc.h>
-#include <xtc_aio.h>
 #include <xtc_fs.h>
 
-/* Bytes per xtc_aio_pread (its length is 32 bits). */
-#define STATIC_READ_CHUNK ((size_t)1 << 20)
+/* The largest file --static-dir serves (it is read whole into memory). */
+#define STATIC_MAX_BYTES ((size_t)256 << 20)
 
 static const char *mime_for_path(const char *path) {
     if (strcmp(path, "/") == 0) return "text/html";
@@ -76,30 +76,6 @@ static void serve_404(int fd, const char *extra_headers, int64_t dl) {
 
 /* ── Disk mode (--static-dir) ─────────────────────────────────────────────── */
 
-/* Reads all of the open file fd into a malloc'd *out (*len bytes). The
- * reads go through xtc_aio, so on a request fiber they park it (io_uring
- * natively, else the blocking pool) and the loop serves other requests
- * meanwhile; off a loop they run inline. Returns 0, or -1 (nothing
- * allocated) for a directory, a read error or a file that changed size. */
-static int read_whole(int fd, char **out, size_t *len) {
-    int64_t size = 0;
-    if (xtc_fs_fsize(fd, &size) != XTC_OK || size < 0 || (uint64_t)size > SIZE_MAX - 1) return -1;
-    char *buf = (char *)malloc((size_t)size + 1);
-    if (!buf) return -1;
-    size_t done = 0;
-    while (done < (size_t)size) {
-        size_t want = (size_t)size - done;
-        if (want > STATIC_READ_CHUNK) want = STATIC_READ_CHUNK;
-        int r = xtc_aio_pread(fd, buf + done, (uint32_t)want, (int64_t)done);
-        if (r <= 0) break;   /* error, or the file shrank */
-        done += (size_t)r;
-    }
-    if (done != (size_t)size) { free(buf); return -1; }
-    *out = buf;
-    *len = done;
-    return 0;
-}
-
 static int serve_from_disk(int fd, const char *static_dir, const char *path,
                             const char *extra_headers, int64_t dl) {
     char fs_path[1024];
@@ -113,6 +89,8 @@ static int serve_from_disk(int fd, const char *static_dir, const char *path,
         snprintf(fs_path, sizeof(fs_path), "%s%s", static_dir, path);
     }
 
+    /* Read with xtc_aio (runtime/file_io.h): on the request proc a read
+     * parks it, not a blocking-pool thread. */
     int f = -1;
     if (xtc_fs_open(fs_path, XTC_FS_READ, &f) != XTC_OK && !is_asset_path(path)) {
         /* SPA fallback: unknown top-level route -> index.html */
@@ -121,7 +99,7 @@ static int serve_from_disk(int fd, const char *static_dir, const char *path,
     }
     char *buf = NULL;
     size_t got = 0;
-    if (f < 0 || read_whole(f, &buf, &got) != 0) {
+    if (f < 0 || davros_file_read_fd(f, STATIC_MAX_BYTES, &buf, &got) != 0) {
         if (f >= 0) (void)xtc_fs_close(f);
         serve_404(fd, extra_headers, dl);
         return 404;

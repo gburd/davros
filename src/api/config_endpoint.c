@@ -12,9 +12,7 @@
 #include <string.h>
 #include "core/compat.h"
 
-#include <xtc.h>
-#include <xtc_aio.h>
-#include <xtc_fs.h>
+#include "runtime/file_io.h"
 
 /* /v1/config JSON names ↔ config keys (the CLI flag names). */
 static const struct { const char *json, *key; } g_map[] = {
@@ -96,60 +94,8 @@ static char *error_body(const char *msg, int status, int *out_status) {
     return jb_finish(&jb);
 }
 
-/* Bytes per xtc_aio op (its length is 32 bits), and the largest config
- * file read (davros_config_load's cap). */
-#define CFG_IO_CHUNK ((size_t)1 << 20)
+/* The largest config file read (davros_config_load's cap). */
 #define CFG_MAX_BYTES ((size_t)4 << 20)
-
-/* Reads the config file into a malloc'd NUL-terminated *out. A missing
- * file is an empty one. Reads go through xtc_aio: on the "config" proc
- * they park it (io_uring natively, else the blocking pool); off a loop
- * (tests) they run inline. Returns 0 or -1. */
-static int cfg_read(const char *path, char **out) {
-    int fd = -1, rc = xtc_fs_open(path, XTC_FS_READ, &fd);
-    if (rc == XTC_E_NOTFOUND) { *out = strdup(""); return *out ? 0 : -1; }
-    if (rc != XTC_OK) return -1;
-    int64_t size = 0;
-    char *buf = NULL;
-    if (xtc_fs_fsize(fd, &size) == XTC_OK && size >= 0 && (size_t)size <= CFG_MAX_BYTES)
-        buf = (char *)malloc((size_t)size + 1);
-    size_t done = 0;
-    while (buf && done < (size_t)size) {
-        size_t want = (size_t)size - done < CFG_IO_CHUNK ? (size_t)size - done : CFG_IO_CHUNK;
-        int r = xtc_aio_pread(fd, buf + done, (uint32_t)want, (int64_t)done);
-        if (r <= 0) break;
-        done += (size_t)r;
-    }
-    (void)xtc_fs_close(fd);
-    if (!buf || done != (size_t)size) { free(buf); return -1; }
-    buf[done] = '\0';
-    *out = buf;
-    return 0;
-}
-
-/* Replaces path with text: a temp file of its own beside it (mkstemp, mode
- * 0600: it may hold an API key), written and synced through xtc_aio, then
- * renamed over path, so a reader sees the old file or the new one whole.
- * Returns 0 or -1 (the temp file removed). */
-static int cfg_write(const char *path, const char *text) {
-    char tmp[1100];
-    if ((size_t)snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path) >= sizeof(tmp)) return -1;
-    davros_config_mkdir_parents(path);
-    int fd = -1;
-    if (xtc_fs_mkstemp(tmp, &fd) != XTC_OK) return -1;
-    size_t len = strlen(text), done = 0;
-    int ok = 1;
-    while (ok && done < len) {
-        size_t want = len - done < CFG_IO_CHUNK ? len - done : CFG_IO_CHUNK;
-        int r = xtc_aio_pwrite(fd, text + done, (uint32_t)want, (int64_t)done);
-        if (r <= 0) ok = 0;
-        else done += (size_t)r;
-    }
-    ok = ok && xtc_aio_fdatasync(fd) == 0;
-    ok = xtc_fs_close(fd) == XTC_OK && ok;
-    if (!ok || xtc_fs_rename(tmp, path) != XTC_OK) { (void)xtc_fs_unlink(tmp); return -1; }
-    return 0;
-}
 
 /* One read -> change -> write of the file. The server runs it only on the
  * "config" proc (api/config_writer.h), one save at a time, so saves never
@@ -197,11 +143,15 @@ char *api_config_save(const ApiContext *ctx, const char *json_body, int *status)
     const char *path = davros_config_active_path();
     DavrosConfig c;
     char *text = NULL;
-    if (davros_config_init(&c) != 0 || cfg_read(path, &text) != 0) {
+    /* The file I/O goes through xtc_aio (runtime/file_io.h): on the
+     * "config" proc it parks the proc, not a blocking-pool thread. A
+     * missing file is an empty one. */
+    int rd = davros_config_init(&c) == 0 ? davros_file_read(path, CFG_MAX_BYTES, &text, NULL) : -1;
+    if (rd < 0) {
         snprintf(err, sizeof(err), "cannot read %s", path);
         rc = 500;
     } else {
-        (void)davros_config_parse(&c, text, NULL);
+        if (text) (void)davros_config_parse(&c, text, NULL);
         if (unset || (n_items == 0 && !scalar)) {
             davros_config_unset(&c, key);
         } else if (scalar) {
@@ -214,7 +164,8 @@ char *api_config_save(const ApiContext *ctx, const char *json_body, int *status)
     }
     free(text);
     char *out = rc ? NULL : davros_config_format(&c);
-    if (!rc && (!out || cfg_write(path, out) != 0)) {
+    if (!rc) davros_config_mkdir_parents(path);
+    if (!rc && (!out || davros_file_replace(path, out, strlen(out)) != 0)) {
         snprintf(err, sizeof(err), "cannot write %s", path);
         rc = 500;
     }
