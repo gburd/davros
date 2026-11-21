@@ -202,6 +202,15 @@
 - Prevention: after a kernel shape change, run test_cu_model on a model of every head width the
   kernel takes (SmolLM2-135M for 64, Qwen3-0.6B for 128).
 
+### 2026-11-21 — A commit message described a hunk the commit did not carry
+
+- 4591f0cd said "/v1/config server.kv_disk / kv_disk_mb"; the edit that added them had failed
+  (the search text joined two lines that are one line in api_info.c) and the script that ran
+  it printed nothing, so the commit went out without it. Found while writing the CHANGELOG line,
+  fixed in 6250d1ca with an e2e check of `features.kv_disk`.
+- Prevention: a scripted edit asserts that its search text is present (the later ones did); a
+  claim in a commit message gets a test that reads it back, here an e2e line on `/v1/config`.
+
 ### 2026-11-21 — Keeping a type native on the CPU took it off the GPU
 
 - wip/w1-cpu kept Q4_0, Q4_1, Q5_K, Q3_K and Q2_K projections in their file format instead of
