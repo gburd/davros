@@ -397,6 +397,7 @@ set(REASONING_SOURCES
 set(CLI_SOURCES
     src/cli/args.c
     src/cli/cli_app.c
+    src/cli/batch_cmd.c
     src/cli/config_cmd.c
     src/cli/model_catalog.c
     src/config/davros_config.c

@@ -294,6 +294,8 @@ static void test_resp_json_shapes(void) {
     char *chunk = resp_json(&d);
     d.with_usage = 1;
     d.n_choices = 0;
+    RespTimings tm = { 2, 1, 2, 50.0, 0.0 };
+    d.timings = &tm;
     char *usage = resp_json(&d);
     int ok = whole && chunk && usage &&
              strcmp(whole, "{\"id\":\"chatcmpl-x\",\"object\":\"chat.completion\",\"created\":7,"
@@ -303,7 +305,10 @@ static void test_resp_json_shapes(void) {
                     "\"prompt_tokens_details\":{\"cached_tokens\":0}}}") == 0 &&
              strncmp(chunk, "data: {", 7) == 0 && strstr(chunk, "\"chat.completion.chunk\"") &&
              strstr(chunk, "\"delta\":{\"content\":\"say") && strstr(chunk, "\"finish_reason\":null}]}\n\n") &&
-             strstr(usage, "\"choices\":[],\"usage\":{\"prompt_tokens\":3");
+             strstr(usage, "\"choices\":[],\"usage\":{\"prompt_tokens\":3") &&
+             strstr(usage, "\"timings\":{\"cache_n\":1,\"prompt_n\":2,\"prompt_ms\":50,"
+                           "\"prompt_per_second\":40,\"predicted_n\":2,\"predicted_ms\":0,"
+                           "\"predicted_per_second\":0}}");
     if (!ok) printf("    whole=%s\n    chunk=%s    usage=%s", whole, chunk, usage);
     free(whole); free(chunk); free(usage);
     if (ok) PASS("resp_json_shapes"); else FAIL("resp_json_shapes", "see above");

@@ -577,7 +577,8 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 # (DAVROS_DST_INJECT_BUG=n) and requires the sweep to catch it (bug 8: a
 # ROOM message resends nothing, so a hand-back to a full mailbox waits forever; bug 9: a GPU
 # stage is collected without waiting for its fence; bug 10: kick_device rotates its first
-# group per call, which starves a group in the runs without fences); bug 7 is in
+# group per call, which starves a group in the runs without fences; bug 11: the queue
+# ignores "priority"); bug 7 is in
 # tests/dst/fake_core.c (a preempted job is dropped).
 DST_SEEDS   ?= 200
 # Outside build/: ensure_variant wipes build/ on a variant switch, and the
@@ -596,7 +597,7 @@ DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200
 # The objects that include libxtc headers are rebuilt against the sim build
 # (engine) or left out (server, runtime): the rest never see xtc_config.h.
 DST_OBJS    := $(filter-out build/engine/engine.o build/engine/device_worker.o build/api/http_server.o \
-               build/api/conn_io.o build/runtime/xtc_rt.o build/engine/batch_core.o,$(LIB_OBJS))
+               build/api/conn_io.o build/runtime/xtc_rt.o build/engine/batch_core.o build/cli/batch_cmd.o,$(LIB_OBJS))
 
 # Accel support as in the real build (Linux), so the engine's GPU fence
 # waiter parks in xtc_accel_wait_fence on the fake core's fences. A change
@@ -635,7 +636,7 @@ test-objs:
 check-dst: $(DST_BUILD)/engine_bug0
 	$(DST_BUILD)/engine_bug0 $(DST_SEEDS)
 
-DST_BUGS := 1 2 3 4 5 6 7 8 9 10
+DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \

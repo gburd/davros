@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — Server operations: timings, /load, priority, cache_salt, davros batch (wip/w2-serve, ROADMAP 3.17)
+
+- `timings` (RespTimings in sse_stream.h): from the request proc's ENGINE_STARTED and first/last
+  piece times; prompt_n excludes cached tokens.
+- `GET /load` (http_server.c handle_load): EngineShared in_use/waiting/kv_committed and the
+  parallel KV budget; 503 when waiting > max_waiting or the queue is full. Open like /ready.
+- `priority`: EngineJob.priority; engine.c queue_push inserts after every job of the same or a
+  lower value (tail check first, so all-0 traffic is the old FIFO). The DST's I4 is now "by
+  priority, FIFO within one" using EngineJob.admit_seq (new, same counter as grant_seq); half the
+  seeds draw priorities 0-2 (a hash of the seed, so the APP draws stay put). Planted bug 11
+  (priority ignored) is caught; 300 seeds pass.
+- `cache_salt`: SHA-256 of the string, first 8 bytes (GenerationParams.cache_salt). The live
+  PrefixCache records the salt that wrote it (gen_session_start resets it on a change), prompt
+  snapshots match only their own salt, and the block cache mixes the salt into its exact-compared
+  extra key (cache_extra) so blocks never cross salts; pick_slot only counts a slot's prefix
+  under the same salt.
+- `davros batch` (cli/batch_cmd.c): main sets up the server as for --server, then
+  api_server_start on port 0 (the kernel's free port, read back with getsockname) and
+  --parallel client threads POST the lines over loopback; outputs in input order. Reusing the
+  HTTP path keeps every endpoint's validation and shape identical to the server's.
+- tests/e2e_ops.sh (9 checks); planted: priority forced to 0, the salt checks removed: the
+  priority and both cache_salt checks fail.
+
 ### 2026-11-21 — HTTPS with libxtc xtc_tls (wip/w2-serve, ROADMAP 3.19)
 
 - Makefile: libxtc configured `--with-tls=openssl` when `pkg-config openssl` finds it (`TLS=auto`;

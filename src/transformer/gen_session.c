@@ -353,6 +353,10 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
     int start_step = 0;
     g->cache_eligible = g->pcache && g->pos_offset == 0 && !moe_is_recurrent(mc);
     if (g->pcache) {
+        if (g->pcache->salt != g->gp->cache_salt) {   /* another tenant's KV: share nothing */
+            prefix_cache_reset(g->pcache);
+            g->pcache->salt = g->gp->cache_salt;
+        }
         if (g->cache_eligible && n_prompt > 1) {
             int lcp = prefix_cache_match(g->pcache, g->prompt_tokens, n_prompt);
             /* Phase 26: a stored snapshot may share more than the live KV. */

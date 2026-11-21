@@ -121,6 +121,9 @@ typedef struct {
     /* Phase 26: multi-entry snapshot store consulted when the live prefix
      * cache matches less than a stored sequence. Requires prefix_cache. */
     PromptStore *prompt_store;
+    /* "cache_salt" key (0 = none): cached KV written under another salt is
+     * not reused, in the prefix record, the snapshots and the block cache. */
+    unsigned long long cache_salt;
 
     /* Phase 30: accumulate GenerationStats.sum_logprob (costs one logits
      * copy + log-sum-exp per generated token; off by default). */

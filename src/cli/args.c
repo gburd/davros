@@ -14,6 +14,8 @@
 
 void print_usage(const char *prog_name) {
     printf("Usage: %s [options]\n", prog_name);
+    printf("       %s batch <in.jsonl> <out.jsonl> [options]  (OpenAI batch file through the\n"
+           "       server's engine; server options apply, --parallel lines at a time)\n", prog_name);
     printf("       %s config        set up defaults interactively (davros config --help)\n", prog_name);
     printf("Saved settings (davros config) and DAVROS_<KEY> environment variables act as defaults;\n"
            "flags given here override them. --no-config ignores both.\n");

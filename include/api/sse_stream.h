@@ -62,6 +62,15 @@ typedef struct {
     long              *text_offset;
 } RespChoice;
 
+/* llama.cpp's "timings" object, next to the usage: the prompt tokens run
+ * (not those reused from the cache) and the ms from the request's start on
+ * the engine to its first token, then the tokens after the first and the ms
+ * they took. */
+typedef struct {
+    int    prompt_n, cache_n, predicted_n;
+    double prompt_ms, predicted_ms;
+} RespTimings;
+
 typedef struct {
     const char       *id;            /* "chatcmpl-..." / "cmpl-..." */
     const char       *model;
@@ -74,6 +83,7 @@ typedef struct {
     int               with_usage;
     int               sse;           /* wrap as one SSE event: "data: " ... "\n\n" */
     int               prompt_tokens, completion_tokens, cached_tokens;
+    const RespTimings *timings;      /* with the usage; NULL = none */
 } RespDesc;
 
 /* The body as a heap string (caller frees), or NULL out of memory. */

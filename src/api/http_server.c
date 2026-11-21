@@ -537,6 +537,40 @@ static int handle_ready(Conn *c, ApiContext *ctx, const char *extra_headers) {
     return 503;
 }
 
+/* GET /load[?max_waiting=N] — for a load balancer: what the engine runs and
+ * holds, 200 while a new request would start soon and 503 when it would
+ * not (the engine is not ready, more than N requests wait (default: the
+ * --parallel slots), or the queue is full, so a request would get 429).
+ * Open like /health and /ready. */
+static int handle_load(Conn *c, ApiContext *ctx, const char *query, const char *extra_headers) {
+    EngineShared *sh = &ctx->engine;
+    int slots = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
+    int running = atomic_load(&sh->in_use), waiting = atomic_load(&sh->waiting);
+    long long kv_used = atomic_load(&sh->kv_committed), kv_budget = ctx->parallel_kv_budget;
+    int max_waiting = slots;
+    const char *q = query ? strstr(query, "max_waiting=") : NULL;
+    if (q) max_waiting = atoi(q + 12);
+    int ready = atomic_load(&ctx->running) && !atomic_load(&sh->shutdown) && !atomic_load(&sh->hung) &&
+                !xtc_pid_is_none(engine_pid(ctx)) && !atomic_load(&sh->recovering);
+    int full = running >= slots && waiting >= sh->max_waiting;
+    const char *status = !ready ? "unavailable" : (waiting > max_waiting || full) ? "busy" : "ok";
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"status\":"); jb_str(&jb, status);
+    jb_raw(&jb, ",\"running\":"); jb_int(&jb, running);
+    jb_raw(&jb, ",\"waiting\":"); jb_int(&jb, waiting);
+    jb_raw(&jb, ",\"slots\":"); jb_int(&jb, slots);
+    jb_raw(&jb, ",\"queue_size\":"); jb_int(&jb, sh->max_waiting);
+    jb_raw(&jb, ",\"max_waiting\":"); jb_int(&jb, max_waiting);
+    jb_raw(&jb, ",\"kv_used_tokens\":"); jb_int(&jb, kv_used);
+    jb_raw(&jb, ",\"kv_budget_tokens\":"); jb_int(&jb, kv_budget);
+    jb_raw(&jb, ",\"kv_use\":"); jb_num(&jb, kv_budget > 0 ? (double)kv_used / (double)kv_budget : 0.0);
+    jb_raw(&jb, "}");
+    int code = strcmp(status, "ok") == 0 ? 200 : 503;
+    send_json_heap(c, code, jb_finish(&jb), extra_headers);
+    return code;
+}
+
 static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_headers) {
     /* Heap, not the 256 KiB fiber stack, and not static: sending can park
      * this proc on a slow client while another scrape runs. */
@@ -1292,6 +1326,8 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     job->use_cache = (req->set_mask & CHAT_SET_CACHE_PROMPT) ? req->cache_prompt
                                                              : ctx->server_config.prompt_cache;
     if (job->gp.echo && job->gp.token_logprobs) job->use_cache = 0;
+    job->gp.cache_salt = req->cache_salt;
+    job->priority = req->priority;
     char id[40];
     if (make_id(id, sizeof(id)) != 0) {
         *why = "No random source for the request id";
@@ -1475,6 +1511,18 @@ static char *chat_out_json_ex(ChatOut *o, int only, const char *text, const char
             break;
         }
     for (int i = 0; usage && i < o->n; i++) d.completion_tokens += o->ch[i].cj->job.stats.completion_tokens;
+    /* timings (llama.cpp): prompt from the engine's start to the first
+     * token, generation from there to the last; times on this proc. */
+    RespTimings tm;
+    memset(&tm, 0, sizeof(tm));
+    if (usage && o->t_started && o->t_first >= o->t_started) {
+        tm.cache_n = d.cached_tokens;
+        tm.prompt_n = d.prompt_tokens - d.cached_tokens;
+        tm.prompt_ms = (double)(o->t_first - o->t_started) / 1e6;
+        tm.predicted_n = d.completion_tokens;
+        tm.predicted_ms = (double)(o->t_last - o->t_first) / 1e6;
+        d.timings = &tm;
+    }
     char *json = nc < 0 ? NULL : resp_json(&d);
     for (int i = 0; i < o->n; i++) free(calls[i]);
     free(calls);
@@ -2660,11 +2708,13 @@ static void handle_connection(Conn *c) {
     }
     int is_health = (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/health") == 0);
     int is_ready = (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/ready") == 0);
+    int is_load = strcmp(req.method, "GET") == 0 && strncmp(req.path, "/load", 5) == 0 &&
+                  (req.path[5] == '\0' || req.path[5] == '?');
     if (strcmp(req.method, "OPTIONS") == 0) {
         send_response_ex(c, 204, "text/plain", NULL, 0, extra_headers);
         return;
     }
-    if (!is_health && !is_ready &&
+    if (!is_health && !is_ready && !is_load &&
         !auth_check_request(&ctx->server_config.auth,
                             req.has_authorization ? req.authorization : NULL)) {
         metrics_record_request(&ctx->metrics, 401);
@@ -2698,6 +2748,8 @@ static void handle_connection(Conn *c) {
         handle_health(c, extra_headers);
     } else if (is_ready) {
         status = handle_ready(c, ctx, extra_headers);
+    } else if (is_load) {
+        status = handle_load(c, ctx, req.path + 5, extra_headers);
     } else if (get && strcmp(req.path, "/metrics") == 0) {
         if (ctx->server_config.metrics.enabled) {
             handle_get_metrics(c, ctx, extra_headers);
@@ -3640,7 +3692,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
         return TN_ERR_THREAD_CREATE;
     }
     ctx->app_thread_started = 1;
-    print_endpoints(port, ctx);
+    if (port != 0) print_endpoints(port, ctx);   /* 0: davros batch's private port */
     return TN_OK;
 }
 

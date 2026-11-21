@@ -180,6 +180,21 @@ static void choice_json(JsonBuf *jb, const RespDesc *d, const RespChoice *c) {
     jb_raw(jb, "}");
 }
 
+/* ,"timings":{...} with llama.cpp's field names; a rate is 0 when its
+ * time is. */
+static void timings_json(JsonBuf *jb, const RespTimings *t) {
+    jb_raw(jb, ",\"timings\":{\"cache_n\":"); jb_int(jb, t->cache_n);
+    jb_raw(jb, ",\"prompt_n\":"); jb_int(jb, t->prompt_n);
+    jb_raw(jb, ",\"prompt_ms\":"); jb_num(jb, t->prompt_ms);
+    jb_raw(jb, ",\"prompt_per_second\":");
+    jb_num(jb, t->prompt_ms > 0 ? t->prompt_n * 1000.0 / t->prompt_ms : 0.0);
+    jb_raw(jb, ",\"predicted_n\":"); jb_int(jb, t->predicted_n);
+    jb_raw(jb, ",\"predicted_ms\":"); jb_num(jb, t->predicted_ms);
+    jb_raw(jb, ",\"predicted_per_second\":");
+    jb_num(jb, t->predicted_ms > 0 ? t->predicted_n * 1000.0 / t->predicted_ms : 0.0);
+    jb_raw(jb, "}");
+}
+
 char *resp_json(const RespDesc *d) {
     JsonBuf jb;
     jb_init(&jb);
@@ -202,6 +217,7 @@ char *resp_json(const RespDesc *d) {
         jb_raw(&jb, ",\"prompt_tokens_details\":{\"cached_tokens\":"); jb_int(&jb, d->cached_tokens);
         jb_raw(&jb, "}}");
     }
+    if (d->with_usage && d->timings) timings_json(&jb, d->timings);
     jb_raw(&jb, d->sse ? "}\n\n" : "}");
     return jb_finish(&jb);
 }

@@ -35,6 +35,7 @@
 #include "api/json_fields.h"
 #include "api/reasoning_split.h"
 #include "core/error.h"
+#include "core/sha256.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -170,6 +171,20 @@ static char *parse_string_heap(const char **p) {
         return NULL;
     }
     return buf;
+}
+
+/* A cache_salt's 64-bit key: the first 8 bytes of its SHA-256, so a tenant
+ * cannot pick a salt whose key equals another's without knowing that salt.
+ * Never 0 (0 means no salt). */
+static unsigned long long cache_salt_hash(const char *salt) {
+    Sha256 h;
+    unsigned char d[32];
+    sha256_init(&h);
+    sha256_update(&h, salt, strlen(salt));
+    sha256_final(&h, d);
+    unsigned long long k = 0;
+    for (int i = 0; i < 8; i++) k = (k << 8) | d[i];
+    return k ? k : 1;
 }
 
 /* Parse a JSON number and return its double value. Advances *p. */
@@ -918,6 +933,13 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
         } else if (strcmp(key, "min_tokens") == 0) {
             req->min_tokens = parse_int(&p);
             req->set_mask |= CHAT_SET_MIN_TOKENS;
+        } else if (strcmp(key, "priority") == 0) {
+            req->priority = parse_int(&p);
+        } else if (strcmp(key, "cache_salt") == 0) {
+            char *salt = parse_string_heap(&p);
+            if (!salt) return TN_ERR_JSON_PARSE;
+            req->cache_salt = salt[0] ? cache_salt_hash(salt) : 0;
+            free(salt);
         } else if (strcmp(key, "chat_template_kwargs") == 0) {
             if (*p != '{') {
                 invalid(req, "chat_template_kwargs", "chat_template_kwargs must be an object");

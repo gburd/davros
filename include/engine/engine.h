@@ -92,6 +92,7 @@ struct EngineJob {
     GenerationParams  gp;                /* gp.stats points at .stats below */
     GenerationStats   stats;
     int               use_cache;
+    int               priority;          /* "priority": lower starts first; FIFO within one (0) */
     int               best_of;           /* > 1: best-of-N (exclusive) */
     MctsOptions       mcts;              /* simulations > 0: tree search (exclusive) */
     BestOfResult      best_of_result;
@@ -106,7 +107,7 @@ struct EngineJob {
     struct EngineShared *eng;
     atomic_int        cancel;            /* cancel, client gone, shutdown */
     int               units;
-    int               queued;            /* waiting in the FIFO */
+    int               queued;            /* waiting in the queue */
     int               reject_status;     /* 429 | 503 with ENGINE_REJECTED */
     const char       *reject_why;
     int64_t           deadline_ns;       /* queue timeout (xtc_clock_mono), 0 = none */
@@ -120,10 +121,13 @@ struct EngineJob {
     uint8_t           hb_kind;           /* ENGINE_DONE or ENGINE_REJECTED, once finishing */
     uint64_t          room_ref;          /* finishing, its mailbox full: the xtc_send_notify ref, 0 = none */
     int               started;           /* granted (holds units) */
-    long long         grant_seq;         /* 1, 2, ... in the order the engine granted jobs */
+    /* One sequence for both events: the engine admitted the job (it was
+     * queued or started) at admit_seq and granted it at grant_seq. */
+    long long         admit_seq;
+    long long         grant_seq;
     EngineJob        *inbox_next;        /* EngineShared.inbox link (engine_admit) */
     EngineJob        *next;              /* engine's job list */
-    EngineJob        *qnext;             /* FIFO queue */
+    EngineJob        *qnext;             /* queue: by priority, then admission */
 };
 
 typedef struct { uint8_t kind; EngineJob *job; } EngineJobMsg;

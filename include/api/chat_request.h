@@ -135,6 +135,10 @@ typedef struct {
     int          *stop_ids;
     int           n_stop_ids;
     int           min_tokens;       /* "min_tokens" (CHAT_SET_MIN_TOKENS) */
+    int           priority;         /* "priority": admission order, lower first (vLLM); 0 */
+    /* "cache_salt" (vLLM): a hash of it joins the prefix-cache key, so only
+     * requests with the same salt share cached KV; 0 = no salt. */
+    unsigned long long cache_salt;
     /* "response_format": {"type": "json_schema", "json_schema": {"name",
      * "schema", "strict"}}: the schema as sent (heap JSON text), or NULL.
      * The server compiles it to a grammar before admission. */

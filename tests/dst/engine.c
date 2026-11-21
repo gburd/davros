@@ -35,8 +35,13 @@
  *      the engine (free_fn) or handed back (an answer in its mailbox: then
  *      the request owned it), never both; no live request's job was freed;
  *   I3 units and the queue are back to 0 (in_use, waiting);
- *   I4 jobs started in the order they were admitted (strict FIFO), except
- *      across an engine restart, which rejects what was running;
+ *   I4 jobs started in the order of their "priority" (lower first), and in
+ *      the order they were admitted within one priority: a job the engine
+ *      admitted before another of the same or a higher value started
+ *      first, and so did a job of a lower value admitted while the other
+ *      still waited; except across an engine restart, which rejects what
+ *      was running. In half the runs every request has priority 0 (strict
+ *      FIFO), in the others one of 0, 1 and 2;
  *   I5 restarts counted == kills that hit a live engine;
  *   I6 a job never ran on the device after its answer was delivered;
  *   I7 the fake core saw no breach of its contract (a group run by both
@@ -63,8 +68,9 @@
  * has 8 slots and a block pool sized for 3 of 8 batched requests at their
  * longest, so running requests are preempted and resumed; I1, I3 and I8
  * must still hold (every admitted job finishes, with all its pieces).
- * I4 compares the engine's grant order (EngineJob.grant_seq) with the
- * admission order. It used to compare the order the requests received
+ * I4 compares the engine's grant order (EngineJob.grant_seq) with its
+ * admission order (EngineJob.admit_seq, the same sequence). It used to
+ * compare the order the requests received
  * ENGINE_STARTED in, which requests on two loops read in an order the
  * engine did not send: it failed at capacity 8, and at 1-3 on seed
  * 0xd467e1bb89bbe2cd, with the engine's own order right.
@@ -246,6 +252,17 @@ static int cancel_piece(uint64_t seed, int idx, int pieces) {
     h ^= h >> 31;
     if (pieces < 2 || (h & 3) == 0) return 0;
     return 1 + (int)((h >> 2) % (uint64_t)(pieces - 1));
+}
+
+/* A request's priority: 0 for every request in half the seeds, else 0, 1 or
+ * 2. A hash of the seed, like cancel_piece, so the APP draws stay put. */
+static int request_priority(uint64_t seed, int idx) {
+    uint64_t h = (seed ^ 0x5DEECE66DULL) * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 29;
+    if ((h & 1) == 0) return 0;
+    h += (uint64_t)(idx + 1) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 31)) * 0x94D049BB133111EBULL;
+    return (int)((h >> 7) % 3);
 }
 
 static void request_main(void *arg) {
@@ -433,6 +450,7 @@ static RunResult run_one(uint64_t seed) {
         r->delay_ns = (int64_t)(1 + draw(200)) * MS;
         if ((r->script == SCRIPT_CANCEL || r->script == SCRIPT_EXIT) && r->job.kind == ENGINE_JOB_EXCLUSIVE)
             r->cancel_at = cancel_piece(seed, i, r->pieces);
+        r->job.priority = request_priority(seed, i);
     }
     fake_core_fence_on = (int)draw(2);
     /* The fake batch core (tests/dst/fake_core.c): two parts, part p on
@@ -559,16 +577,25 @@ static RunResult run_one(uint64_t seed) {
         goto out;
     }
     if (atomic_load(&g_kills_hit) == 0) {
-        /* I4: with no restart, the engine grants jobs in admission order
-         * (among the jobs it granted). */
+        /* I4: with no restart, the engine grants jobs by priority, then in
+         * admission order (among the jobs it granted). x must start before
+         * y when x came first and y's value is not lower, or when x's value
+         * is lower and x came while y still waited. */
         for (int a = 0; a < g_n_req; a++)
             for (int b = 0; b < g_n_req; b++) {
                 Req *x = &g_req[a], *y = &g_req[b];
                 long long gx = x->job.grant_seq, gy = y->job.grant_seq;
-                if (!gx || !gy) continue;
-                if (x->admit_order < y->admit_order && gx > gy &&
-                    x->script == SCRIPT_WAIT && y->script == SCRIPT_WAIT) {
-                    snprintf(res.why, sizeof(res.why), "I4: r%d admitted before r%d but started after", a, b);
+                long long ax = x->job.admit_seq, ay = y->job.admit_seq;
+                if (!gx || !gy || x->script != SCRIPT_WAIT || y->script != SCRIPT_WAIT || gx < gy) continue;
+                int px = x->job.priority, py = y->job.priority;
+                if (ax < ay && px <= py) {
+                    snprintf(res.why, sizeof(res.why), "I4: r%d (priority %d) admitted before r%d (priority %d) "
+                             "but started after", a, px, b, py);
+                    goto out;
+                }
+                if (px < py && ax < gy) {
+                    snprintf(res.why, sizeof(res.why), "I4: r%d (priority %d) waited behind r%d (priority %d)",
+                             a, px, b, py);
                     goto out;
                 }
             }

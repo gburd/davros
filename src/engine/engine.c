@@ -46,6 +46,7 @@
 #define DST_BUG_ROOM_IGNORED       8   /* a ROOM message does not resend the waiting hand-backs */
 #define DST_BUG_FENCE_SKIPPED      9   /* a GPU stage in flight is collected without its fence */
 #define DST_BUG_KICK_PER_CALL     10   /* kick_device rotates its first group per call, not per submit */
+#define DST_BUG_PRIORITY_IGNORED  11   /* queue_push appends at the tail whatever the priority */
 
 /* Decision sites (ROADMAP Stage 2.6, 2026-11-11). Each is an xtc_inject
  * point (tests attach a callback: a fault, a delay, a kill of this proc) and
@@ -76,7 +77,7 @@ typedef struct EngineState {
     int           recovering;      /* restarted; waiting for the device to go idle */
     void         *cur_msg;         /* being handled; freed by the next incarnation if we die */
     EngineJob    *jobs;            /* every admitted job (queued, running, finishing) */
-    EngineJob    *q_head, *q_tail; /* FIFO of queued jobs */
+    EngineJob    *q_head, *q_tail; /* queued jobs: by priority, FIFO within one */
     int           n_waiting;
     int           in_use;
     EngineJob    *exclusive;       /* granted exclusive job, NULL if none */
@@ -218,12 +219,22 @@ static void queue_remove(Engine *e, EngineJob *job) {
     CRIT_END();
 }
 
+/* Queues job after every job of its priority or a lower value (vLLM's
+ * order: a lower "priority" starts first), so the queue stays sorted and
+ * FIFO within one priority. Requests that all leave priority at 0 queue as
+ * a plain FIFO, walking nothing (the tail check). */
 static void queue_push(Engine *e, EngineJob *job) {
     CRIT_BEGIN();
     job->queued = 1;
     job->qnext = NULL;
-    if (e->q_tail) e->q_tail->qnext = job; else e->q_head = job;
-    e->q_tail = job;
+    EngineJob *prev = NULL;
+    if (e->q_tail && (e->q_tail->priority <= job->priority || DAVROS_DST_BUG(DST_BUG_PRIORITY_IGNORED)))
+        prev = e->q_tail;
+    else
+        for (EngineJob *it = e->q_head; it && it->priority <= job->priority; it = it->qnext) prev = it;
+    job->qnext = prev ? prev->qnext : e->q_head;
+    if (prev) prev->qnext = job; else e->q_head = job;
+    if (!job->qnext) e->q_tail = job;
     e->n_waiting++;
     CRIT_END();
 }
@@ -336,10 +347,12 @@ static void report_positions(Engine *e) {
     }
 }
 
+/* EngineJob.admit_seq and grant_seq: engine thread only; across incarnations. */
+static long long g_job_seq;
+
 static void start_job(Engine *e, EngineJob *job) {
-    static long long grants;   /* engine thread only; across incarnations */
     job->started = 1;
-    job->grant_seq = ++grants;
+    job->grant_seq = ++g_job_seq;
     e->in_use += job->units;
     (void)send_job_msg(job->requester, ENGINE_STARTED, job);
     if (job->kind == ENGINE_JOB_EXCLUSIVE) {
@@ -810,6 +823,7 @@ static void on_admit(Engine *e, EngineJob *job) {
     if (job->kind == ENGINE_JOB_BATCHED && !sh->core) job->kind = ENGINE_JOB_EXCLUSIVE;
     list_push(e, job);
     if (e->shutdown) { reject(e, job, 503, "Server is shutting down"); return; }
+    job->admit_seq = ++g_job_seq;
     uint64_t ref;
     (void)xtc_monitor(job->requester, &ref);   /* DOWN: the request proc died */
 

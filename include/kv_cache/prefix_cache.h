@@ -24,6 +24,7 @@ typedef struct {
     int *tokens;   /* tokens[i] = token whose K/V is stored at position i */
     int  n;        /* valid record length */
     int  capacity; /* KV window size; positions >= capacity invalidate */
+    unsigned long long salt; /* cache_salt of the request that wrote the record (0 = none) */
 } PrefixCache;
 
 /* Allocates room for `capacity` positions. Returns 0 on success, -1 on OOM

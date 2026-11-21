@@ -25,6 +25,7 @@
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
 #include "cli/config_cmd.h"
+#include "cli/batch_cmd.h"
 #include "cli/args.h"
 #include "transformer/attn_tiled.h"
 #include "threading/cache_probe.h"
@@ -401,10 +402,21 @@ int main(int argc, char **argv) {
      * reads it (and DAVROS_* env) as defaults placed before the user's flags. */
     if (argc > 1 && strcmp(argv[1], "config") == 0)
         return davros_config_command(argc - 1, argv + 1);
+    /* `davros batch in out ...`: the server's setup, then the batch file
+     * instead of the listener (cli/batch_cmd.h). */
+    const char *batch_in = NULL, *batch_out = NULL;
+    int batch = batch_cmd_take_args(&argc, argv, &batch_in, &batch_out);
+    if (batch < 0) return 1;
     argc = davros_config_prepare_argv(argc, argv, &argv);
     CliArgs args;
     if (parse_args(&args, argc, argv) != TN_OK) {
         return 1;
+    }
+    if (batch) {
+        args.server_mode = 1;
+        args.web_ui_mode = WEBUI_MODE_OFF;
+        args.tls_cert = args.tls_key = NULL;   /* its own loopback client speaks plain HTTP */
+        args.api_key = NULL;
     }
     /* Diagnostics go through libxtc's logger from here on (core/log.h);
      * an atexit handler writes what is left in its ring. */
@@ -1270,8 +1282,10 @@ int main(int argc, char **argv) {
         }
 
 #if defined(_WIN32)
-        TernaryError api_err = api_server_start(args.server_port, &api_ctx);
-        if (api_err == TN_OK) {
+        TernaryError api_err = TN_OK;
+        if (batch) exit_code = batch_cmd_run(&api_ctx, batch_in, batch_out, args.parallel);
+        else api_err = api_server_start(args.server_port, &api_ctx);
+        if (!batch && api_err == TN_OK) {
             printf("Press Ctrl+C to stop.\n");
             /* Block the main thread; the listener runs on its own thread. */
             wait_for_shutdown();
@@ -1281,7 +1295,11 @@ int main(int argc, char **argv) {
         }
 #else
         /* The app runs on this thread; SIGINT/SIGTERM drain it. */
-        TernaryError api_err = api_server_run(args.server_port, &api_ctx);
+        TernaryError api_err = TN_OK;
+        if (batch)
+            exit_code = batch_cmd_run(&api_ctx, batch_in, batch_out, args.parallel);
+        else
+            api_err = api_server_run(args.server_port, &api_ctx);
         if (api_err == TN_OK && atomic_load(&api_ctx.app_failed)) exit_code = 1;   /* not a requested stop */
 #endif
         if (api_err != TN_OK) {
