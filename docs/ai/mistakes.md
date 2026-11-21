@@ -18,9 +18,19 @@
   every architecture a relax instruction, and compare a new platform against llama.cpp on the
   same host before tuning kernels.
 
-### 2026-11-20 — Q4_K was repacked for a kernel only AVX2 has
+### 2026-11-20 — The portable Q4_K x8 kernel gave wrong output (ARM Q4_K_M junk)
 
 - The loader repacked every Q4_K projection with 8-row-aligned output into the x8 layout on
+  every build. The x8 GEMV's non-AVX2 form had a private fp16 decode that flushed subnormal
+  `d`/`dmin` to zero; Qwen2.5 Q4_K_M files have many, so on ARM Qwen2.5-1.5B Q4_K_M gave
+  perplexity 2.8 million and junk text (it was also slow: 2.6 tok/s against llama.cpp's 26).
+  `test_q4k_x8_matmul` passed because its synthetic blocks only had normal scales.
+- Fix: the scalar x8 kernel calls `tn_f16_to_f32` (core/f16.h), and the test adds random
+  blocks, half of them with subnormal scales, against `parallel_matmul_q4k_preq`. The loader
+  still repacks only in AVX2 builds (the scalar form is slower than the row kernel).
+- Prevention: every kernel form, scalar included, has a test against the reference on random
+  data including subnormal scales; a private f16 decoder is a bug (the 2026-11-11 entry fixed
+  ten of them and missed this one).
   every build, but the x8 GEMV's non-AVX2 form is a per-element scalar de-interleave, slower
   than the scalar row dot: on ARM every Q4_K_M model ran it (2.6 tok/s against llama.cpp's
   26). Fix: repack only when `TN_HAS_AVX2`.

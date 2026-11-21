@@ -14,6 +14,7 @@
  */
 
 #include "math/matmul_q4k_x8.h"
+#include "math/matmul_q4k.h"
 #include "test_harness.h"
 
 #include <stdint.h>
@@ -186,11 +187,70 @@ static void test_two_groups(void)       { run_case(2,  16, "n=512 (2 blocks), 2 
 static void test_real_attn_dim(void)    { run_case(16, 8,  "n=4096 (16 blocks, real attn dim), 1 group"); }
 static void test_real_ffn_hidden_dim(void) { run_case(48, 16, "n=12288 (48 blocks, real ffn hidden_dim), 2 groups"); }
 
+/* Random weight bytes (any scale/min bits, normal or subnormal fp16 d and
+ * dmin) and random activations, checked against the plain Q4_K row kernel on the same raw
+ * rows: the x8 layout must give the row kernel's answer for any block. */
+static void run_random_case(int n_blocks, int d, unsigned seed) {
+    size_t row_bytes = (size_t)n_blocks * Q4K_BYTES;
+    int groups = d / 8;
+    uint8_t *w = (uint8_t *)malloc(row_bytes * (size_t)d);
+    float *x = (float *)malloc((size_t)n_blocks * 256 * sizeof(float));
+    TnQ8KActBlock *acts = (TnQ8KActBlock *)malloc((size_t)n_blocks * sizeof(TnQ8KActBlock));
+    TnQ4KX8Block *repacked = (TnQ4KX8Block *)malloc((size_t)groups * n_blocks * sizeof(TnQ4KX8Block));
+    float *out = (float *)malloc((size_t)d * sizeof(float));
+    float *ref = (float *)malloc((size_t)d * sizeof(float));
+
+    srand(seed);
+    for (size_t i = 0; i < row_bytes * (size_t)d; i++)
+        w[i] = (uint8_t)(rand() & 0xFF);
+    for (int r = 0; r < d; r++) {
+        for (int b = 0; b < n_blocks; b++) {
+            uint8_t *blk = w + (size_t)r * row_bytes + (size_t)b * Q4K_BYTES;
+            /* Half the scales subnormal: Qwen2.5 files are full of them. */
+            uint16_t d_h = (rand() & 1) ? (uint16_t)(1 + rand() % 0x3ff)
+                                        : f32_to_fp16(0.001f + (float)(rand() % 1000) * 1e-5f);
+            uint16_t m_h = (rand() & 1) ? (uint16_t)(1 + rand() % 0x3ff)
+                                        : f32_to_fp16((float)(rand() % 1000) * 1e-5f);
+            memcpy(blk, &d_h, 2);
+            memcpy(blk + 2, &m_h, 2);
+        }
+    }
+    for (int i = 0; i < n_blocks * 256; i++)
+        x[i] = (float)(rand() % 2001 - 1000) / 250.0f;
+    tn_quantize_q8k(acts, x, n_blocks);
+
+    for (int g = 0; g < groups; g++) {
+        const uint8_t *rows[8];
+        for (int i = 0; i < 8; i++)
+            rows[i] = w + (size_t)(g * 8 + i) * row_bytes;
+        tn_q4k_repack_x8(repacked + (size_t)g * n_blocks, rows, n_blocks);
+    }
+    parallel_matmul_q4k_preq(ref, acts, w, n_blocks * 256, d, NULL);
+    parallel_matmul_q4k_x8_preq(out, acts, repacked, n_blocks, d, NULL);
+
+    for (int r = 0; r < d; r++) {
+        float scale = fabsf(ref[r]) > 1.0f ? fabsf(ref[r]) : 1.0f;
+        float rel_err = fabsf(out[r] - ref[r]) / scale;
+        char msg[160];
+        snprintf(msg, sizeof(msg), "random n_blocks=%d row %d: x8=%.6f row=%.6f",
+                 n_blocks, r, out[r], ref[r]);
+        TEST_ASSERT(rel_err < 1e-3f, msg);
+    }
+    free(w); free(x); free(acts); free(repacked); free(out); free(ref);
+}
+
+static void test_random_vs_row_kernel(void) {
+    run_random_case(1, 8, 1u);
+    run_random_case(6, 16, 2u);
+    run_random_case(35, 8, 3u);
+}
+
 int main(void) {
     RUN_TEST(test_one_group);
     RUN_TEST(test_few_blocks);
     RUN_TEST(test_two_groups);
     RUN_TEST(test_real_attn_dim);
     RUN_TEST(test_real_ffn_hidden_dim);
+    RUN_TEST(test_random_vs_row_kernel);
     TEST_SUMMARY();
 }

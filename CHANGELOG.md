@@ -180,6 +180,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- Q4_K_M models on CPUs without AVX2 (ARM, and x86 builds below AVX2) gave wrong output: the x8-repacked Q4_K kernel's portable form read a subnormal fp16 scale as zero, and Qwen2.5 files have many (Qwen2.5-1.5B Q4_K_M on aarch64: perplexity 2.8 million and junk text before, "Paris." now).
 - A model with YaRN RoPE scaling and no `rope.scaling.yarn_log_multiplier` (GPT-OSS) now rotates with the amplitude llama.cpp uses (1 + 0.1 ln factor); davros applied DeepSeek-V2's, which is 1 for every file. DeepSeek-V2 is unchanged.
 - `GET /v1/config` no longer lists `tools` under features for a model whose chat template never reads the `tools` variable (bartowski's Mistral-7B-Instruct-v0.3 GGUF carries the template from before tool calls): the tools never reached the prompt, so such a model could not call them. The server now says so in its log the first time a request offers tools, and suggests `--chat-template-file` with a template that renders them (Mistral's own, as llama.cpp ships in `models/templates/`). Mistral-7B-Instruct-v0.3 with that template passes the same tool checks as Qwen3 and Llama 3.2, whole and streamed.
 - A crash on the server's compute or loop thread (an `abort()`) prints libxtc's crash banner, backtrace and proc listing again; the threads were created with SIGABRT blocked, so the process died without them.

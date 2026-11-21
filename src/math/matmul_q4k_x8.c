@@ -26,6 +26,7 @@
  */
 
 #include "math/matmul_q4k_x8.h"
+#include "core/f16.h"
 #include "core/platform.h"
 #include <string.h>
 
@@ -380,9 +381,10 @@ static void gemm8_q4k_x8_q8k_tokens(float *out, size_t out_stride, const TnQ8KAc
 #else
 /* Scalar fallback (ARM / no-AVX2 builds): de-interleave and compute each of
  * the 8 rows independently with the standard Q4_K x Q8K formula. Not
- * performance-critical (this repack format is only selected on AVX2 hosts
- * at load time — see gguf_loader.c), just needs to be correct so the
- * project compiles and runs everywhere.
+ * performance-critical (the loader repacks only where the x8 kernel has a
+ * SIMD form), but it must match the row kernel bit for bit in its inputs:
+ * until 2026-11-21 it flushed subnormal fp16 d/dmin to zero, and every
+ * Qwen2.5 Q4_K_M file gave junk on ARM.
  *
  * Sub-block index i (0..7) maps to original group g=i/2, half=i%2 (0=low
  * nibble, 1=high nibble) — both halves of a sub-block pair read the SAME
@@ -404,21 +406,8 @@ static void gemv8_q4k_x8_q8k(float *out8, const TnQ8KActBlock *acts,
             const TnQ4KX8Block *bb = b_ptr + b;
             const TnQ8KActBlock *act = acts + b;
 
-            float d_w, dmin_w;
-            {
-                uint16_t h = bb->d[r];
-                uint32_t sign = (uint32_t)(h >> 15) << 31;
-                uint32_t exp  = (h >> 10) & 0x1f;
-                uint32_t bits = exp == 0 ? sign
-                    : sign | ((exp + 112u) << 23) | ((uint32_t)(h & 0x3ff) << 13);
-                memcpy(&d_w, &bits, 4);
-                h = bb->dmin[r];
-                sign = (uint32_t)(h >> 15) << 31;
-                exp  = (h >> 10) & 0x1f;
-                bits = exp == 0 ? sign
-                    : sign | ((exp + 112u) << 23) | ((uint32_t)(h & 0x3ff) << 13);
-                memcpy(&dmin_w, &bits, 4);
-            }
+            const float d_w    = tn_f16_to_f32(bb->d[r]);
+            const float dmin_w = tn_f16_to_f32(bb->dmin[r]);
 
             int32_t int_dot = 0, int_min = 0;
             for (int i = 0; i < 8; i++) {
