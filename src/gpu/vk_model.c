@@ -494,6 +494,12 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         if (err && err_cap) snprintf(err, err_cap, "bad layer range %d-%d", l0, l1 - 1);
         return NULL;
     }
+    /* A caller that lost the MoEConfig (a DvPartSpec built without .mc)
+     * would size Qwen3's heads as dim/n_heads and skip the experts. */
+    if (!mc && (w->moe_gate_w || (w->qwen3moe_attn_q_norm && w->qwen3moe_attn_q_norm[l0]))) {
+        if (err && err_cap) snprintf(err, err_cap, "this model needs its MoEConfig (DvPartSpec.mc)");
+        return NULL;
+    }
     VkModel *m = (VkModel *)calloc(1, sizeof(*m));
     if (!m) return NULL;
     m->vk = vk; m->cfg = cfg; m->w = w;

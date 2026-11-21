@@ -663,6 +663,13 @@ int main(void) {
         vk_close(vk8);
     }
 
+    /* A model that needs its MoEConfig is refused without one. */
+    if (M.moe_config.is_moe || M.moe_config.has_qk_norm) {
+        VkModel *nm = vk_model_create(vk, &M.config, &M.weights, NULL, 1, 64, 1, err, sizeof(err));
+        TEST_ASSERT(nm == NULL, "a MoE or Qwen3 model without its MoEConfig is refused");
+        vk_model_free(nm);
+    }
+
     /* 11. The fence waiter (2026-11-20; the path of drivers without
      * SYNC_FD export, as on an L4): steps through vk_model_forward_begin /
      * end on a context with the waiter forced on give the logits of the
