@@ -176,7 +176,8 @@ then includes a `best_of` object with each candidate's score), `stream_options:
 `cache_salt` (only requests with the same salt reuse each other's cached prompt) and
 `steering: {"vector", "scale", "mode", "layers"}` (one of the server's `--control-vector` files
 by name; `"mode": "project"` removes the component along the direction instead of adding it;
-`"vector": null` turns the server's default steering off). Replies carry llama.cpp's `timings`
+`"vector": null` turns the server's default steering off; `scale` is a finite number in
+[-1000, 1000]). Replies carry llama.cpp's `timings`
 beside `usage`. A request without `seed` (and a server without `--seed`) samples
 with a seed of its own, reported in the `X-Davros-Seed` response header; send it back as
 `seed` to repeat the output. Omitted fields use the server defaults (the CLI flags); unknown

@@ -25,6 +25,9 @@
 #include <stdint.h>
 
 #define STEER_MAX_VECTORS 16
+/* Largest |scale| a control vector or a request's steering may use: past it
+ * every steered row overflows to inf/NaN. llama.cpp's examples use 0.5..8. */
+#define STEER_MAX_SCALE 1000.0f
 
 typedef enum { STEER_ADD = 0, STEER_PROJECT = 1 } SteerMode;
 

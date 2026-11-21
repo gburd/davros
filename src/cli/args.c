@@ -306,8 +306,9 @@ static int add_cvecs(CliArgs *args, const char *list, int scaled) {
         if (scaled) {
             char *colon = strrchr(item, ':'), *end = NULL;
             if (colon) scale = strtof(colon + 1, &end);
-            if (!colon || end == colon + 1 || *end) {
-                fprintf(stderr, "Error: --control-vector-scaled wants FILE:SCALE, got '%s'\n", item);
+            if (!colon || end == colon + 1 || *end || !(scale >= -STEER_MAX_SCALE && scale <= STEER_MAX_SCALE)) {
+                fprintf(stderr, "Error: --control-vector-scaled wants FILE:SCALE with a finite SCALE in "
+                                "[-1000, 1000], got '%s'\n", item);
                 return -1;
             }
             *colon = '\0';

@@ -9,8 +9,8 @@
 #   - steered and unsteered KV are cached apart (cached_tokens 0 across);
 #   - with --parallel 2, a steered and an unsteered request at once each
 #     equal their sequential replies (per-row steering in the batched pass);
-#   - an unknown vector is a 400 naming "steering"; GET /v1/config lists
-#     the vectors.
+#   - an unknown vector and a non-finite scale are a 400 naming "steering"
+#     (f:inf is refused at start); GET /v1/config lists the vectors.
 # Usage: tests/e2e_steering.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_steering.sh <model.gguf>}"
@@ -76,6 +76,11 @@ ask req8 ',"steering":{"vector":"calm","scale":8}' > /dev/null
 code=$(ask nope ',"steering":{"vector":"nope"}')
 [ "$code" = 400 ] && grep -q '"param":"steering"' "$TMP/nope.json" && pass "an unknown vector is a 400 naming steering" \
     || fail "unknown vector: $code $(cat "$TMP/nope.json")"
+code=$(curl -s -o "$TMP/inf.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+    -H "Content-Type: application/json" \
+    -d '{"messages":[{"role":"user","content":"Hi"}],"max_tokens":4,"steering":{"vector":"calm","scale":1e999}}')
+[ "$code" = 400 ] && grep -q '"param":"steering"' "$TMP/inf.json" && pass "a non-finite scale is a 400 naming steering" \
+    || fail "scale 1e999: $code $(head -c 200 "$TMP/inf.json")"
 ask proj ',"steering":{"vector":"calm","scale":1,"mode":"project"}' > /dev/null
 same base proj && fail "project mode changed nothing" || pass "project mode changes the reply"
 stop_server
@@ -121,6 +126,8 @@ a=$(cli); b=$(cli --control-vector-scaled "$CV:0"); c=$(cli --control-vector-sca
 [ "$a" = "$b" ] && [ "$a" != "$c" ] && pass "CLI: scale 0 is no vector, scale 8 differs" || fail "CLI: '$a' / '$b' / '$c'"
 $BIN --model "$MODEL" --prompt x --control-vector "$TMP/none.gguf" --no-update-check > "$TMP/bad.log" 2>&1 \
     && fail "a missing control vector ran" || pass "a missing control vector stops the run"
+$BIN --model "$MODEL" --prompt x --control-vector-scaled "$CV:inf" --no-update-check > "$TMP/inf.log" 2>&1 \
+    && fail "--control-vector-scaled f:inf ran" || pass "--control-vector-scaled f:inf is refused"
 
 echo "RESULT: $n_pass passed, $n_fail failed"
 [ "$n_fail" -eq 0 ]

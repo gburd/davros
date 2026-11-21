@@ -36,6 +36,7 @@
 #include "api/reasoning_split.h"
 #include "core/error.h"
 #include "core/sha256.h"
+#include "transformer/steering.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -590,7 +591,11 @@ static TernaryError parse_steering(const char **pp, ChatRequest *req) {
         } else if (strcmp(k, "vector") == 0 && *p == '"') {
             if (!parse_string(&p, req->steer_vector, sizeof(req->steer_vector))) return TN_ERR_JSON_PARSE;
         } else if (strcmp(k, "scale") == 0 && (*p == '-' || (*p >= '0' && *p <= '9'))) {
-            req->steer_scale = (float)parse_number(&p);
+            double sc = parse_number(&p);
+            if (!(sc >= -STEER_MAX_SCALE && sc <= STEER_MAX_SCALE))   /* NaN fails too */
+                invalid(req, "steering", "steering.scale must be a finite number in [-1000, 1000]");
+            else
+                req->steer_scale = (float)sc;
         } else if (strcmp(k, "mode") == 0 && *p == '"') {
             char m[16];
             if (!parse_string(&p, m, sizeof(m))) return TN_ERR_JSON_PARSE;
