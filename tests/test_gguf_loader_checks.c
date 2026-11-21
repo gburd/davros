@@ -1297,8 +1297,9 @@ static void ref_rope_neox(float *v, int hd, int pos, float theta) {
  * scores * 1/sqrt(head) soft-capped (Gemma 2), causal plus window on
  * sliding layers, post-attention norm, residual, GeGLU FFN, post-FFN norm,
  * residual; output norm, tied BF16 head, final soft-cap (Gemma 2).
+ * sinks (NULL = none) adds one logit per head to its softmax sum (GPT-OSS).
  * Logits of the last of n_pos tokens 1, 2, ... */
-static void ref_gemma(GGUFHeader *h, int g3, int n_pos, float *logits) {
+static void ref_gemma(GGUFHeader *h, int g3, int n_pos, const float *sinks, float *logits) {
     enum { MAXP = 8 };
     static float kc[GL][MAXP][KVH * GHD], vc[GL][MAXP][KVH * GHD];
     float x[D], xb[D], q[H * GHD], o[H * GHD], fa[FF], fb[FF], tmp[D];
@@ -1324,7 +1325,7 @@ static void ref_gemma(GGUFHeader *h, int g3, int n_pos, float *logits) {
             ref_rope_neox(kc[l][pos], GHD, pos, theta);
             const int t0 = swa && pos + 1 > GWIN ? pos + 1 - GWIN : 0;
             for (int hh = 0; hh < H; hh++) {
-                float att[MAXP], mx = -1e30f, sum = 0.0f;
+                float att[MAXP], mx = sinks ? sinks[hh] : -1e30f, sum = 0.0f;
                 for (int tt = t0; tt <= pos; tt++) {
                     float sc = 0.0f;
                     for (int i = 0; i < GHD; i++) sc += q[hh * GHD + i] * kc[l][tt][i];
@@ -1333,6 +1334,7 @@ static void ref_gemma(GGUFHeader *h, int g3, int n_pos, float *logits) {
                     att[tt] = sc;
                     if (sc > mx) mx = sc;
                 }
+                if (sinks) sum = expf(sinks[hh] - mx);
                 for (int tt = t0; tt <= pos; tt++) { att[tt] = expf(att[tt] - mx); sum += att[tt]; }
                 for (int i = 0; i < GHD; i++) {
                     float acc = 0.0f;
@@ -1361,63 +1363,76 @@ static void ref_gemma(GGUFHeader *h, int g3, int n_pos, float *logits) {
     }
 }
 
-/* Gemma 2 and Gemma 3 load and match the scalar reference over 5 tokens
- * (past the window of 2) one token at a time, and the batched rows path
- * (prefill of all 5 in one call) gives the same last logits. */
-static void test_gemma_matches_reference(void) {
-    const char *archs[] = { "gemma2", "gemma3" };
-    for (int a = 0; a < 2; a++) {
-        const int g3 = a == 1, NP = 5;
-        GGUFHeader *h = build_gemma(archs[a]);
-        Loaded L;
-        char msg[128];
-        snprintf(msg, sizeof(msg), "%s fixture loads, every tensor used", archs[a]);
-        TernaryError le = load(h, &L);
-        TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0, msg);
-        if (le != TN_OK) { unload(&L, h); continue; }
-        TEST_ASSERT(L.cfg.act_type == 2 && L.mc.has_qk_norm && L.mc.attn_head_dim == GHD &&
-                    config_layer_is_swa(&L.cfg, 0) && !config_layer_is_swa(&L.cfg, 1),
-                    "GeGLU, wide-head attention, layer 0 sliding and layer 1 global");
-        float ref[V], maxr = 0.0f, d1 = 0.0f, d2 = 0.0f;
-        ref_gemma(h, g3, NP, ref);
-        for (int v = 0; v < V; v++) if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
-        L.cfg.seq_len = 8;
-        RunState s;
-        int ran = 0;
-        if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
-            float *lg = NULL;
-            for (int pos = 0; pos < NP; pos++)
-                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
-            for (int v = 0; lg && v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
-            ran = lg != NULL;
-            run_state_free_model(&s, &L.cfg, &L.mc);
-        }
-        snprintf(msg, sizeof(msg), "%s one token at a time matches the reference (%.3g of %.3g)",
-                 archs[a], (double)d1, (double)maxr);
-        TEST_ASSERT(ran && maxr > 0.0f && d1 <= 1e-4f * maxr + 1e-6f, msg);
-
-        SpecBatchScratch sb;
-        memset(&sb, 0, sizeof(sb));
-        ran = 0;
-        if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK &&
-            spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
-            int toks[5] = { 1, 2, 3, 4, 5 }, pos[5] = { 0, 1, 2, 3, 4 };
-            RunState *st[5] = { &s, &s, &s, &s, &s };
-            unsigned char want[5] = { 0, 0, 0, 0, 1 };
-            float lg[V];
-            ran = transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc,
-                                               NULL, lg) == TN_OK;
-            for (int v = 0; ran && v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
-            run_state_free_model(&s, &L.cfg, &L.mc);
-        }
-        spec_batch_scratch_free(&sb);
-        snprintf(msg, sizeof(msg), "%s batched prefill matches the reference (%.3g)", archs[a],
-                 (double)d2);
-        TEST_ASSERT(ran && d2 <= 1e-4f * maxr + 1e-6f, msg);
-        unload(&L, h);
+/* One Gemma fixture (arch) loads and matches the scalar reference over 5
+ * tokens (past the window of 2) one token at a time, and the batched rows
+ * path (prefill of all 5 in one call) gives the same last logits. With
+ * sinks (one per head) every layer's softmax takes them, as GPT-OSS's
+ * attn_sinks: one token at a time runs one head per item, the batched
+ * prefill a whole KV group per item, so both must index the sinks by head. */
+static void check_gemma(const char *arch, const float *sinks) {
+    const int g3 = strcmp(arch, "gemma3") == 0, NP = 5;
+    const char *tag = sinks ? " with sinks" : "";
+    GGUFHeader *h = build_gemma(arch);
+    Loaded L;
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s fixture loads, every tensor used", arch);
+    TernaryError le = load(h, &L);
+    TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0, msg);
+    if (le != TN_OK) { unload(&L, h); return; }
+    TEST_ASSERT(L.cfg.act_type == 2 && L.mc.has_qk_norm && L.mc.attn_head_dim == GHD &&
+                config_layer_is_swa(&L.cfg, 0) && !config_layer_is_swa(&L.cfg, 1),
+                "GeGLU, wide-head attention, layer 0 sliding and layer 1 global");
+    for (int l = 0; sinks && l < GL; l++) L.w.attn_sinks[l] = (float *)sinks;
+    float ref[V], maxr = 0.0f, d1 = 0.0f, d2 = 0.0f;
+    ref_gemma(h, g3, NP, sinks, ref);
+    for (int v = 0; v < V; v++) if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
+    L.cfg.seq_len = 8;
+    RunState s;
+    int ran = 0;
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
+        float *lg = NULL;
+        for (int pos = 0; pos < NP; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        for (int v = 0; lg && v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
+        ran = lg != NULL;
+        run_state_free_model(&s, &L.cfg, &L.mc);
     }
+    snprintf(msg, sizeof(msg), "%s%s one token at a time matches the reference (%.3g of %.3g)",
+             arch, tag, (double)d1, (double)maxr);
+    TEST_ASSERT(ran && maxr > 0.0f && d1 <= 1e-4f * maxr + 1e-6f, msg);
+
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    ran = 0;
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK &&
+        spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
+        int toks[5] = { 1, 2, 3, 4, 5 }, pos[5] = { 0, 1, 2, 3, 4 };
+        RunState *st[5] = { &s, &s, &s, &s, &s };
+        unsigned char want[5] = { 0, 0, 0, 0, 1 };
+        float lg[V];
+        ran = transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc,
+                                           NULL, lg) == TN_OK;
+        for (int v = 0; ran && v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    spec_batch_scratch_free(&sb);
+    snprintf(msg, sizeof(msg), "%s%s batched prefill matches the reference (%.3g)", arch, tag,
+             (double)d2);
+    TEST_ASSERT(ran && d2 <= 1e-4f * maxr + 1e-6f, msg);
+    for (int l = 0; sinks && l < GL; l++) L.w.attn_sinks[l] = NULL;
+    unload(&L, h);
 }
 
+static void test_gemma_matches_reference(void) {
+    check_gemma("gemma2", NULL);
+    check_gemma("gemma3", NULL);
+}
+
+/* Attention sinks, a different logit per head, on the Gemma 3 fixture. */
+static void test_attention_sinks_per_head(void) {
+    static const float sinks[H] = { 0.8f, -1.5f };
+    check_gemma("gemma3", sinks);
+}
 
 /* ── Phi-3 ─────────────────────────────────────────────────────────────── */
 
@@ -1755,6 +1770,7 @@ int main(void) {
     RUN_TEST(test_q8_0_projections_zero_copy);
     RUN_TEST(test_nemotron_h_layer_kinds);
     RUN_TEST(test_gemma_matches_reference);
+    RUN_TEST(test_attention_sinks_per_head);
     RUN_TEST(test_phi3_matches_reference);
     RUN_TEST(test_bert_encoder_matches_reference);
     TEST_SUMMARY();
