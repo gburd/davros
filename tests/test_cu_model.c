@@ -23,8 +23,9 @@
  *   7. the step's completion comes out as a pollable fd (the waiter);
  *   8. Q8_0 on 8-bit activations (the default for GEMV steps): no
  *      further from the F32 reference than the CPU's own 8-bit path;
- *   9. batch invariance on that path: a row's logits in 16-row steps have
- *      the bits of its logits in 1-row steps.
+ *   9. batch invariance as far as cu_model_same_kernel_rows says (16
+ *      rows on the Q8_0 path, 7 where cuBLAS takes 8): a row's logits
+ *      in S-row steps have the bits of its logits in 1-row steps.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -226,7 +227,7 @@ static void two_parts(CuDev *d, LoadedModel *M, CuModel *gm, const int *seq) {
     for (int i = 0; i < 16; i++) { ps[i] = i; sl[i] = 0; sl1[i] = 1; }
     wt[15] = 1;
     if (same) {
-        DvStep s1 = { 16, seq, NULL, ps, sl, NULL };
+        DvStep s1 = { 16, seq, NULL, ps, sl, wt };   /* every part gets the step's want mask */
         TEST_ASSERT(cu_model_forward(a, &s1, hid) == 0, "first part's step");
         DvStep s2 = { 16, NULL, hid, ps, sl, wt };
         TEST_ASSERT(cu_model_forward(b, &s2, l2) == 0, "second part's step");
@@ -373,22 +374,29 @@ static int all_q8(const TransformerWeights *w, int n_layers) {
     return 1;
 }
 
-/* Part 9: 16 slots, each P tokens of its own, in 16-row steps, then each
- * slot alone in 1-row steps: the same bits. */
+/* Part 9: batch invariance as far as the module promises it
+ * (cu_model_same_kernel_rows, what speculative drafts rely on): S slots,
+ * each P tokens of its own, in S-row steps, then each slot alone in 1-row
+ * steps: the same bits. S is the row count a 1-row step may grow to, at
+ * most 16 (Q8_0: 16; weights that take cuBLAS from 8 rows: 7). */
 static void batch_invariance(CuDev *d, const LoadedModel *M) {
-    enum { S = 16, P = 12 };
+    enum { S_MAX = 16, P = 12 };
     char err[256] = "";
     int V = M->config.vocab_size;
-    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, S, P, S, err,
-                                 sizeof(err));
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, S_MAX, P,
+                                 S_MAX, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model (16 slots)");
-    float *all = (float *)malloc((size_t)S * P * V * sizeof(float)), *one = (float *)malloc((size_t)V * sizeof(float));
-    if (!g || !all || !one) { free(all); free(one); cu_model_free(g); return; }
-    int tk[S], ps[S], sl[S];
-    unsigned char wt[S];
+    float *all = (float *)malloc((size_t)S_MAX * P * V * sizeof(float)), *one = (float *)malloc((size_t)V * sizeof(float));
+    if (!g || !all || !one) { printf("  %s\n", err); free(all); free(one); cu_model_free(g); return; }
+    int S = cu_model_same_kernel_rows(g, 1);
+    printf("  same kernels from 1 row up to %d rows\n", S);
+    TEST_ASSERT(S >= 1 && S <= S_MAX, "same_kernel_rows within the part's rows");
+    if (all_q8(&M->weights, M->config.n_layers)) TEST_ASSERT(S == S_MAX, "Q8_0: the same kernels up to 16 rows");
+    int tk[S_MAX], ps[S_MAX], sl[S_MAX];
+    unsigned char wt[S_MAX];
     for (int p = 0; p < P; p++) {
         for (int s = 0; s < S; s++) { tk[s] = 1 + (37 * s + 11 * p) % 1000; ps[s] = p; sl[s] = s; wt[s] = 1; }
-        TEST_ASSERT(fwd(g, tk, ps, sl, wt, S, all + (size_t)p * S * V) == 0, "gpu 16-row step");
+        TEST_ASSERT(fwd(g, tk, ps, sl, wt, S, all + (size_t)p * S * V) == 0, "gpu S-row step");
     }
     int exact = 0;
     double worst = 0;
@@ -402,9 +410,9 @@ static void batch_invariance(CuDev *d, const LoadedModel *M) {
             if (e > worst) worst = e;
             exact += memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
         }
-    printf("  batch invariance: 16-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d bit-identical\n",
-           worst, exact, S * P);
-    TEST_ASSERT(exact == S * P, "batch invariance: 16-row and 1-row steps give the same bits");
+    printf("  batch invariance: %d-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d bit-identical\n",
+           S, worst, exact, S * P);
+    TEST_ASSERT(exact == S * P, "batch invariance: S-row and 1-row steps give the same bits");
     free(all); free(one);
     cu_model_free(g);
 }
@@ -502,12 +510,7 @@ int main(void) {
             q8_activations(d, &M, tp, seq);
         else
             printf("  (projections not Q8_0) 8-bit activations skipped\n");
-        /* Only the Q8_0 path is batch invariant: other weights take
-         * cuBLAS from 8 rows on. */
-        if (all_q8(&M.weights, M.config.n_layers))
-            batch_invariance(d, &M);
-        else
-            printf("  (projections or head not all on the Q8_0 path) batch invariance skipped\n");
+        batch_invariance(d, &M);
     }
     free(gl);
     cu_model_free(gm);

@@ -12,6 +12,7 @@
 #include <cuda_runtime_api.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -734,14 +735,20 @@ void cu_model_graph_stats(const CuModel *m, unsigned long long *replays, unsigne
  * to F16 once per input buffer: m->xh_of) from gemm_rows rows on, else the
  * GEMV over the stored weights; for Q8_0 weights on 8-bit activations
  * (quantized once per input buffer: m->xq_of), as the CPU's Q8_0 path. */
+/* The fewest rows at which mm() takes cuBLAS for weight wt; INT_MAX: never
+ * (no F16 copy and no wtmp room for it). */
+static int gemm_from(const CuModel *m, const CuW *wt) {
+    if (!wt->h && !(m->wtmp && (size_t)wt->n * wt->d * 2 <= m->wtmp_bytes)) return INT_MAX;
+    /* Q8_0 on 8-bit activations runs integer dots, which beat cuBLAS
+     * through CU_GEMV_MAX_ROWS rows. */
+    if (wt->wt == CU_WT_Q8_0 && m->q8_act && m->gemm_rows < CU_GEMV_MAX_ROWS + 1) return CU_GEMV_MAX_ROWS + 1;
+    return m->gemm_rows;
+}
+
 static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, int acc) {
     void *st = (void *)m->dev->stream;
     const void *wh = wt->h;
-    /* Q8_0 on 8-bit activations runs integer dots, which beat cuBLAS
-     * through CU_GEMV_MAX_ROWS rows. */
-    int min_rows = wt->wt == CU_WT_Q8_0 && m->q8_act && m->gemm_rows < CU_GEMV_MAX_ROWS + 1 ? CU_GEMV_MAX_ROWS + 1
-                 : m->gemm_rows;
-    int gemm = rows >= min_rows && (wh || (m->wtmp && (size_t)wt->n * wt->d * 2 <= m->wtmp_bytes));
+    int gemm = rows >= gemm_from(m, wt);
     if (!gemm && wt->wt == CU_WT_Q8_0 && m->q8_act) {
         if (m->xq_of != x) {
             CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
@@ -875,13 +882,17 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
  * row goes to cu_attention, listed at map + 2 max_rows. Sets n_blocks and
  * n_rest. A step without runs lists every row: cu_attention gets no row
  * map then (n_blocks 0), as before runs had their own kernel. */
-static void plan_attn_rows(CuModel *m, const int *pos, const int *slot, int n, int *map) {
+static void plan_attn_rows(CuModel *m, const int *pos, const int *slot, const unsigned char *want, int n,
+                           int *map) {
     int *rest = map + 2 * m->max_rows;
     m->n_blocks = 0;
     m->n_rest = 0;
     for (int r = 0; r < n;) {
         int e = r + 1;
-        while (e < n && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1) e++;
+        /* A run ends after a row that wants logits (want NULL: every row
+         * does): a decode row and the draft rows after it stay on
+         * cu_attention, the kernel the decode row runs without drafts. */
+        while (e < n && want && !want[e - 1] && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1) e++;
         if (m->attn_rows_min > 0 && e - r >= m->attn_rows_min && cu_attn_rows_ok(m->hd)) {
             for (int b = r; b < e; b += CU_ATTN_RB) {
                 map[2 * m->n_blocks] = b;
@@ -893,6 +904,29 @@ static void plan_attn_rows(CuModel *m, const int *pos, const int *slot, int n, i
         }
         r = e;
     }
+}
+
+/* The most rows (rows .. max_rows) a step may have and still run every
+ * kernel a step of `rows` decode rows runs (DvBackendOps.same_kernel_rows):
+ * the GEMVs are batch invariant up to the first weight that switches to
+ * cuBLAS (whose bits depend on the shape, so a step already on it may not
+ * grow), and split attention holds while the step has at most
+ * CU_GEMV_MAX_ROWS rows for cu_attention. */
+int cu_model_same_kernel_rows(const CuModel *m, int rows) {
+    if (!m || rows < 1) return rows;
+    int g = m->last ? gemm_from(m, &m->cls) : INT_MAX;
+    for (int l = 0; l < m->n_layers; l++) {
+        const CuLayer *y = &m->L[l];
+        const CuW *ws[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
+        for (int j = 0; j < 7; j++) {
+            int f = gemm_from(m, ws[j]);
+            if (f < g) g = f;
+        }
+    }
+    if (rows >= g) return rows;
+    int lim = g - 1 < m->max_rows ? g - 1 : m->max_rows;
+    if (m->attn_split > 1 && rows <= CU_GEMV_MAX_ROWS && lim > CU_GEMV_MAX_ROWS) lim = CU_GEMV_MAX_ROWS;
+    return lim > rows ? lim : rows;
 }
 
 int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
@@ -918,7 +952,7 @@ int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
         slotb[r] = st->slot[r];
         if (m->last && (!st->want || st->want[r])) idx[nw++] = r;
     }
-    plan_attn_rows(m, st->pos, st->slot, n, idx + R);
+    plan_attn_rows(m, st->pos, st->slot, st->want, n, idx + R);
     cudaSetDevice(d->index);
     d->cur ^= 1;
     d->chained = d->collected;

@@ -9,7 +9,9 @@
 # probe, 2026-11-21): greedy with repetition, presence and frequency
 # penalties, and a CJK and emoji prompt (multibyte characters across token
 # boundaries, the streamed text held back to whole characters).
-# Skips (exit 0) without a Vulkan module or device.
+# Skips (exit 0) without a Vulkan module or device. E2E_DEVICE=cuda runs
+# the same cases on davros-cuda.so with 8 draft tokens a step (the server's
+# most): its kernels switch at 8 rows (cuBLAS), which 1 + 5 rows never reach.
 # Usage: tests/e2e_gpu_spec.sh <model.gguf> [device index, default: the
 # first discrete GPU]
 set -u
@@ -28,12 +30,15 @@ stop_server() {
 }
 trap 'stop_server; rm -rf "$TMP"' EXIT
 
+KIND="${E2E_DEVICE:-vulkan}"
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release VULKAN=1' first)" >&2; exit 1; }
-if ! "$BIN" --list-devices > "$TMP/devices.txt" 2>&1; then
-    echo "  (skipped: $(tail -1 "$TMP/devices.txt"))"
+"$BIN" --list-devices > "$TMP/devices.txt" 2>&1
+want=$([ "$KIND" = cuda ] && echo CUDA || echo Vulkan)
+if ! grep -q "^[0-9]* $want device" "$TMP/devices.txt"; then
+    echo "  (skipped: $(grep -m1 "^No $want" "$TMP/devices.txt" || echo "no $want device"))"
     exit 0
 fi
-DEVICE="vulkan${DEV:+:$DEV}"
+DEVICE="$KIND${DEV:+:$DEV}"
 
 start_server() {   # extra args...
     timeout 900 "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check \
@@ -82,10 +87,10 @@ mode=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
        python3 -c 'import json,sys; f=json.load(sys.stdin)["features"]; print(f["device"]["kind"], f["placement"]["mode"])')
 run_cases "$TMP/off.txt"
 stop_server
-if [ "$mode" != "vulkan single" ]; then
-    fail "the reference server runs '$mode', want 'vulkan single'"
+if [ "$mode" != "$KIND single" ]; then
+    fail "the reference server runs '$mode', want '$KIND single'"
 fi
-start_server --spec ngram --spec-tokens 5 || exit 1
+start_server --spec ngram --spec-tokens "$([ "$KIND" = cuda ] && echo 8 || echo 5)" || exit 1
 run_cases "$TMP/ngram.txt"
 kept=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_accepted_total /{print $2}')
 stop_server

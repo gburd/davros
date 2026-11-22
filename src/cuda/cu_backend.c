@@ -66,11 +66,15 @@ static void cb_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned lon
     cu_dev_busy(dev(d), busy_ns, steps);
 }
 
+static int cb_same_kernel_rows(const DvPart *p, int rows) {
+    return cu_model_same_kernel_rows(model(p), rows);
+}
+
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "cuda",
     cb_list, cb_open, cb_close, cb_device_name, cb_device_memory,
     cb_supported, cb_part_create, cb_part_free, cb_part_memory, cb_kv_bytes_per_pos,
-    cb_begin, cb_end, cb_set_attention, cb_attention, cb_busy,
+    cb_begin, cb_end, cb_set_attention, cb_attention, cb_busy, cb_same_kernel_rows,
 };
 
 __attribute__((visibility("default")))

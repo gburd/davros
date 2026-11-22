@@ -69,6 +69,9 @@ size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
  * begin; NULL when no row wanted logits or on a device error. */
 int cu_model_begin(CuModel *m, const DvStep *s, int *fence_fd);
 float *cu_model_end(CuModel *m);
+/* How far a step of `rows` decode rows may grow and run the same kernels
+ * (DvBackendOps.same_kernel_rows, backend/backend.h). */
+int cu_model_same_kernel_rows(const CuModel *m, int rows);
 /* begin, a wait on its fd, and end, copying the result into out (NULL:
  * discard). Returns 0 or -1. For tests. */
 int cu_model_forward(CuModel *m, const DvStep *s, float *out);
