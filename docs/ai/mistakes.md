@@ -31,6 +31,7 @@
   frees it and gives the registry its bytes back, and a load waiting for room waits for that.
 - Prevention: never wait on a thread for work that needs that thread's loop; a callback that
   may run on the loop must not block. Count memory as freed when it is freed.
+
 ### 2026-11-22 — CUDA module: one device's limits assumed (copies, shared memory, F16 range)
 
 - wip/w2-cuda review (F4, F6, F9): the F16 weight copies for cuBLAS filled the device to

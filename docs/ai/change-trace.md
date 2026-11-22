@@ -259,6 +259,7 @@
 - Test: test_unicode (every split point, byte tokens, invalid bytes, partial tail, jb_str),
   `tests/e2e_utf8.sh` (strict decoding of chat/completions/messages/responses streams,
   max_tokens 1..24, logprobs bytes, a CJK stop string) on SmolLM2-1.7B and Qwen2.5-1.5B.
+
 ### 2026-11-22 — CUDA module review fixes (wip/w2-cuda)
 
 - Rebased on master 0f7c8ed1 (ABI 7). `cu_model_same_kernel_rows`: the GEMVs hold until the
