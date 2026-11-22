@@ -162,6 +162,15 @@ def messages_checks():
     st, e = post("/messages", {"model": "m", "messages": ask})
     check(st == 400 and "max_tokens" in json.dumps(e), "no max_tokens: 400 naming it", repr((st, e)))
 
+    # The chat route's davros extensions reach the chat parser here too, so
+    # a bad one is a 400 naming it (they were dropped before: a 200 that
+    # silently ignored them).
+    one = [{"role": "user", "content": "Say OK."}]
+    st, e = post("/messages", {"model": "m", "max_tokens": 4, "min_tokens": -1, "messages": one})
+    check(st == 400 and "min_tokens" in json.dumps(e), "min_tokens -1: 400 naming it", repr((st, e)))
+    st, e = post("/messages", {"model": "m", "max_tokens": 4, "speculative": "yes", "messages": one})
+    check(st == 400 and "speculative" in json.dumps(e), "speculative not a boolean: 400 naming it", repr((st, e)))
+
 
 def main():
     what = sys.argv[1:] or ["responses", "messages"]

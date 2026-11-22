@@ -9,14 +9,15 @@
  *              items), instructions -> a system message, tools (flat
  *              {"type":"function","name","description","parameters"}) ->
  *              chat tools, tool_choice, max_output_tokens -> max_tokens,
- *              temperature, top_p, parallel_tool_calls, stream, store,
- *              previous_response_id, text.format json_schema/json_object ->
- *              response_format.
+ *              temperature, top_p, top_k, parallel_tool_calls, seed, stream,
+ *              store, previous_response_id, text.format
+ *              json_schema/json_object -> response_format.
  *   Messages   system (a string or text blocks), messages (string content or
  *              blocks: text, tool_use, tool_result), tools ({name,
  *              description, input_schema}), tool_choice (auto, any, tool,
  *              none), max_tokens, temperature, top_p, top_k, stop_sequences,
- *              stream.
+ *              seed, thinking, stream.
+ *   Both       the chat route's davros extensions (copy_extensions).
  */
 #include "api/api_dialect.h"
 #include "api/json_value.h"
@@ -46,13 +47,19 @@ static void copy_member(JsonBuf *jb, const JsonValue *req, const char *from, con
 
 /* Fields that mean the same on every endpoint: "model" and "lora" (which
  * pick the LoRA adapter, api_lora_resolve), template variables, the
- * reasoning controls, the sampling fields neither API names, and the
- * scheduling and cache keys. chat_request_parse reads each once. */
+ * reasoning controls, the sampling, decoding and search fields neither
+ * API names (davros's and vLLM's extensions), and the scheduling and cache
+ * keys. chat_request_parse reads each once, so each is validated as on
+ * /v1/chat/completions: none is dropped. Not here: "n" (neither API has
+ * choices; refused) and "response_format" (Responses maps text.format to
+ * it). */
 static void copy_extensions(JsonBuf *jb, const JsonValue *req) {
     static const char *const keys[] = {
         "model", "lora",
         "chat_template_kwargs", "reasoning_format", "reasoning_budget_tokens", "thinking_budget_tokens",
-        "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "cache_prompt",
+        "min_p", "repetition_penalty", "repeat_penalty", "presence_penalty", "frequency_penalty",
+        "repeat_last_n", "penalty_last_n", "logit_bias", "stop_token_ids", "min_tokens", "ignore_eos",
+        "speculative", "watermark", "best_of", "mcts", "cache_prompt",
         "priority", "cache_salt", "steering",
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) copy_member(jb, req, keys[i], keys[i]);
@@ -281,6 +288,7 @@ char *dialect_responses_to_chat(const char *body, const char *prev_messages, int
     copy_member(&jb, req, "max_output_tokens", "max_tokens");
     copy_member(&jb, req, "temperature", "temperature");
     copy_member(&jb, req, "top_p", "top_p");
+    copy_member(&jb, req, "top_k", "top_k");
     copy_member(&jb, req, "parallel_tool_calls", "parallel_tool_calls");
     copy_member(&jb, req, "seed", "seed");
     copy_extensions(&jb, req);

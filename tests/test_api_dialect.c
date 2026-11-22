@@ -36,7 +36,7 @@ static void test_responses_request(void) {
         "\"instructions\":\"You are davros.\",\"max_output_tokens\":7,\"stream\":true,"
         "\"tools\":[{\"type\":\"function\",\"name\":\"w\",\"parameters\":{\"type\":\"object\"}}],"
         "\"tool_choice\":\"required\",\"text\":{\"format\":{\"type\":\"json_object\"}},"
-        "\"chat_template_kwargs\":{\"enable_thinking\":false}}",
+        "\"chat_template_kwargs\":{\"enable_thinking\":false},\"top_k\":5,\"speculative\":true,\"min_tokens\":1}",
         NULL, &stream, &store, prev, sizeof(prev), &param, err, sizeof(err));
     JsonValue *c = parse(chat);
     TEST_ASSERT(c != NULL, "responses: a chat body");
@@ -59,6 +59,8 @@ static void test_responses_request(void) {
     TEST_ASSERT(json_value_is_str(json_value_get(json_value_get(c, "response_format"), "type"), "json_object"),
                 "text.format -> response_format");
     TEST_ASSERT(json_value_get(c, "chat_template_kwargs") != NULL, "davros extensions pass through");
+    TEST_ASSERT(json_value_get(c, "top_k") && json_value_get(c, "speculative") && json_value_get(c, "min_tokens"),
+                "top_k, speculative and min_tokens pass through");
     json_value_free(c);
     free(chat);
 
@@ -104,7 +106,8 @@ static void test_messages_request(void) {
         "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu1\","
         "\"content\":[{\"type\":\"text\",\"text\":\"sunny\"}]}]}],"
         "\"tools\":[{\"name\":\"w\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"tool\",\"name\":\"w\"},"
-        "\"model\":\"base:alpha\",\"lora\":\"beta\",\"cache_salt\":\"t1\",\"priority\":-1,\"steering\":{\"vector\":null}}",
+        "\"model\":\"base:alpha\",\"lora\":\"beta\",\"cache_salt\":\"t1\",\"priority\":-1,\"steering\":{\"vector\":null},"
+        "\"speculative\":false,\"min_tokens\":2,\"logit_bias\":{\"5\":-100},\"stop_token_ids\":[7]}",
         &stream, &param, err, sizeof(err));
     JsonValue *c = parse(chat);
     TEST_ASSERT(c && !stream, "messages: a chat body");
@@ -123,6 +126,9 @@ static void test_messages_request(void) {
                 json_value_is_str(json_value_get(c, "cache_salt"), "t1") &&
                 json_value_get(c, "priority") && json_value_get(c, "steering"),
                 "model, lora, cache_salt, priority and steering carry over");
+    TEST_ASSERT(json_value_get(c, "speculative") && json_value_get(c, "min_tokens") &&
+                json_value_get(c, "logit_bias") && json_value_get(c, "stop_token_ids"),
+                "speculative, min_tokens, logit_bias and stop_token_ids carry over");
     const JsonValue *tc = json_value_get(c, "tool_choice");
     TEST_ASSERT(tc && json_value_is_str(json_value_get(json_value_get(tc, "function"), "name"), "w"),
                 "tool_choice tool -> a named function");
