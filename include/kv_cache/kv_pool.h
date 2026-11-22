@@ -35,8 +35,8 @@
  * its key: the block before it in the sequence (and that block's
  * generation), its block_size token ids and the request's KvKey (adapter,
  * cache_salt, steering: kv_cache/kv_key.h). Lookup goes by a chained hash
- * of those (parent hash, tokens, KvKey), and a hit is checked against the whole key, so a
- * hash collision never returns another prefix's KV. A registered block
+ * of those (parent hash, tokens, KvKey), and a hit is checked against the
+ * whole key, so a hash collision never returns another prefix's KV. A registered block
  * that is freed stays findable until kv_pool_alloc hands it out again
  * (oldest freed first: an LRU of cached blocks), when its registration and
  * its generation's children are dropped; kv_pool_take revives it.
