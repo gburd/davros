@@ -16,7 +16,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
-#include <strings.h>
+#include "core/compat.h"   /* strcasecmp on MSVC */
 
 typedef enum {
     CAT_TOKEN_EMBD, CAT_OUTPUT, CAT_ATTN_Q, CAT_ATTN_K, CAT_ATTN_V, CAT_ATTN_QKV,

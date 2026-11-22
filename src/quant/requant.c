@@ -21,12 +21,12 @@
 #include "quant/imatrix.h"
 #include "quant/kquant.h"
 #include "quant/qsrc.h"
+#include "threading/cpu_probe.h"
 #include "threading/thread_pool.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #define GGML_QNT_VERSION 2   /* llama.cpp ggml.h */
 
@@ -192,7 +192,7 @@ done:
 
 static int write_tensors(const RequantOptions *o, const Plan *p, int n, const ImatSet *im,
                          GgufWriter *w, size_t *total_in, size_t *total_out) {
-    int threads = o->threads > 0 ? o->threads : (int)sysconf(_SC_NPROCESSORS_ONLN);
+    int threads = o->threads > 0 ? o->threads : tn_get_optimal_thread_count();
     ThreadPool *tp = threads > 1 ? threadpool_create(threads) : NULL;
     int rc = 0;
     for (int i = 0; i < n && rc == 0; i++) {
@@ -253,7 +253,7 @@ int requant_run(const RequantOptions *o) {
             w.failed = 1;
         }
         rc = gw_finish(&w) == 0 ? 0 : 1;
-        if (rc != 0) unlink(o->out_path);
+        if (rc != 0) remove(o->out_path);
     }
     if (rc == 0) {
         printf("model size  = %8.2f MiB\nquant size  = %8.2f MiB\n", tin / 1048576.0, tout / 1048576.0);

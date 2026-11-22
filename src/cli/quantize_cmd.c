@@ -24,7 +24,7 @@ static void usage(void) {
            "  --imatrix <file>           importance matrix (llama.cpp GGUF or .dat imatrix)\n"
            "  --pure                     every quantized tensor gets TYPE (no mix)\n"
            "  --allow-requantize         allow a quantized source tensor to be requantized\n"
-           "  --threads <N>              quantize on N threads (default: every CPU)\n");
+           "  --threads <N>              quantize on N threads (default: as --threads 0)\n");
 }
 
 int quantize_cmd_wanted(int argc, char **argv) {
