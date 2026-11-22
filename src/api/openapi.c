@@ -102,7 +102,7 @@ static const char OPENAPI_DOCS_HTML[] =
 
 /* More paths, between parts 1 and 2 (each part stays under C99's limit). */
 static const char OPENAPI_JSON_3[] =
-    "\"/v1/lora\":{\"get\":{\"summary\":\"Loaded LoRA adapters: {object: list, data: [{id, default}]}; a request picks one by model <model>:<id>, <id>, or field lora\","
+    "\"/v1/lora\":{\"get\":{\"summary\":\"Loaded LoRA adapters: {object: list, data: [{id, default, sha256}]}; a request picks one by model <model>:<id>, <id>, or field lora\","
       "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
     "\"/v1/lora/load\":{\"post\":{\"summary\":\"Load a .lora.bin adapter: {name, path}, path a file name in --lora-dir\","
       "\"responses\":{\"200\":{\"description\":\"Loaded\"},\"400\":{\"description\":\"Bad name or path, or the file does not fit the model\"},\"403\":{\"description\":\"No --lora-dir\"},\"409\":{\"description\":\"Name taken, --lora-max reached, or no adapters here (--device)\"}}}},"

@@ -54,7 +54,8 @@ static void test_registry(void) {
 
     const LoRAWeights *sql = lora_registry_acquire(&r, "sql");
     const LoRAWeights *def = lora_registry_acquire(&r, NULL);
-    TEST_ASSERT(sql && def && sql != def && sql->id != def->id, "two adapters, distinct ids");
+    TEST_ASSERT(sql && def && sql != def && sql->id == def->id,
+                "one file under two names: two adapters, one content id (their KV is shared)");
     TEST_ASSERT(lora_registry_acquire(&r, "missing") == NULL, "unknown name");
 
     /* Unload while held: the name goes now, the weights when released. */

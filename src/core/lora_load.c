@@ -1,7 +1,7 @@
 #include "core/lora.h"
 #include "core/f16.h"
+#include "core/sha256.h"
 #include "memory/mapped_file.h"
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,8 +64,18 @@ static void free_module_array(LoRAModule *arr, int n_layers) {
     free(arr);
 }
 
-/* The last adapter id handed out (LoRAWeights.id). */
-static atomic_ullong g_lora_ids;
+/* LoRAWeights.id and .sha256 from the file's bytes. */
+static void content_id(LoRAWeights *lora, const void *data, size_t size) {
+    Sha256 h;
+    unsigned char d[32];
+    sha256_init(&h);
+    sha256_update(&h, data, size);
+    sha256_final(&h, d);
+    sha256_to_hex(d, lora->sha256);
+    unsigned long long id = 0;
+    for (int i = 0; i < 8; i++) id = id << 8 | d[i];
+    lora->id = id ? id : 1;
+}
 
 TernaryError lora_load(LoRAWeights *lora, const char *path,
                         int dim, int kv_dim, int hidden_dim, int n_layers) {
@@ -127,7 +137,7 @@ TernaryError lora_load_ex(LoRAWeights *lora, const char *path, int dim, int q_di
         goto fail;
     }
 
-    lora->id         = atomic_fetch_add(&g_lora_ids, 1) + 1;
+    content_id(lora, d, sz);
     lora->n_layers   = n_layers;
     lora->rank       = rank;
     lora->alpha      = alpha;

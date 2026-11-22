@@ -74,8 +74,10 @@ void lora_registry_release(LoraRegistry *r, const LoRAWeights *w);
 
 /* Adapters loaded now. */
 int  lora_registry_count(LoraRegistry *r);
-/* Name of the i-th loaded adapter (0 <= i < count) into buf, and whether
- * it is the default. Returns 0, or -1 past the end. */
-int  lora_registry_name(LoraRegistry *r, int i, char *buf, size_t cap, int *is_default);
+/* Name of the i-th loaded adapter (0 <= i < count) into buf, whether it
+ * is the default, and (sha256 not NULL) its file's SHA-256 in hex.
+ * Returns 0, or -1 past the end. */
+int  lora_registry_name(LoraRegistry *r, int i, char *buf, size_t cap, int *is_default,
+                        char sha256[65]);
 
 #endif /* DAVROS_ENGINE_LORA_REGISTRY_H */

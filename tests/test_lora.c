@@ -13,6 +13,7 @@
 
 #include "core/config.h"
 #include "core/lora.h"
+#include "core/sha256.h"
 #include "core/run_state.h"
 #include "core/weights.h"
 #include "math/lora_matmul.h"
@@ -217,16 +218,28 @@ static void test_lora_load_roundtrip(void) {
   const LoRAModule *k_mod = lora_mod(lora.k, 0);
   TEST_ASSERT(k_mod == NULL, "lora_mod on a NULL array returns NULL, never UB");
 
-  /* The KV block cache keys prefixes by the adapter's id (2026-11-17): an
-   * adapter loaded again into the same struct, at the same address, must
-   * not look like the one before it. */
+  /* Every KV cache keys by the adapter's id (2026-11-21: its content, so a
+   * checkpoint kept across restarts finds the same adapter whatever order
+   * adapters load in). The same file gets the same id; a file differing
+   * in one weight gets another, even loaded into the same struct. */
   unsigned long long first_id = lora.id;
   TEST_ASSERT(first_id != 0, "a loaded adapter has an id (0 means none)");
+  TEST_ASSERT(strlen(lora.sha256) == 64, "the file's SHA-256 in hex");
+  char hex[65];
+  TEST_ASSERT(sha256_file_hex(path, hex) == 0 && strcmp(hex, lora.sha256) == 0,
+              "sha256 is the file's");
   lora_free(&lora);
   TEST_ASSERT(lora.q == NULL, "lora_free zeroes the struct");
   TEST_ASSERT(lora_load(&lora, path, dim, /*kv_dim=*/dim, hidden_dim, n_layers) == TN_OK,
               "the same file loads again into the same struct");
-  TEST_ASSERT(lora.id != 0 && lora.id != first_id, "the reload gets a new id");
+  TEST_ASSERT(lora.id == first_id, "the same file, the same id");
+  lora_free(&lora);
+  q_b[0] += 0.25f;
+  write_synthetic_lora_bin(path, n_layers, rank, alpha, dim, /*kv_dim=*/dim, hidden_dim,
+                            1 << LORA_TARGET_Q, q_a, q_b);
+  TEST_ASSERT(lora_load(&lora, path, dim, /*kv_dim=*/dim, hidden_dim, n_layers) == TN_OK,
+              "a changed file loads into the same struct");
+  TEST_ASSERT(lora.id != 0 && lora.id != first_id, "one changed weight, another id");
   lora_free(&lora);
 
   remove(path);

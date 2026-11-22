@@ -179,7 +179,8 @@ int lora_registry_count(LoraRegistry *r) {
     return n;
 }
 
-int lora_registry_name(LoraRegistry *r, int i, char *buf, size_t cap, int *is_default) {
+int lora_registry_name(LoraRegistry *r, int i, char *buf, size_t cap, int *is_default,
+                       char sha256[65]) {
     if (!r || !r->mu) return -1;
     lock(r);
     LoraEntry *e = r->list;
@@ -187,6 +188,7 @@ int lora_registry_name(LoraRegistry *r, int i, char *buf, size_t cap, int *is_de
     if (e) {
         snprintf(buf, cap, "%s", e->name);
         if (is_default) *is_default = e == r->def;
+        if (sha256) memcpy(sha256, e->w.sha256, 65);
     }
     unlock(r);
     return e ? 0 : -1;

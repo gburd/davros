@@ -79,10 +79,16 @@ typedef struct LoRAWeights {
     float alpha;
     int   dim;
     int   hidden_dim;
-    /* Set by lora_load(): a number no other adapter loaded by this process
-     * has (from 1). The KV block cache keys prefixes by it: an address can
-     * be reused by the next adapter, an id is not. */
+    /* Set by lora_load(): the adapter's content identity, the first 8
+     * bytes of the file's SHA-256 (sha256, hex) read big-endian, never 0
+     * (0 is the base model). The file holds alpha and rank, so the id
+     * covers the scale too. Every KV cache keys by it: the block cache, the
+     * slot and prompt-store records, and anything kept across restarts. An
+     * address can be reused by another adapter, an id only by the same
+     * weights; the same file loaded twice (or after a restart) gets the
+     * same id, and its KV is valid for both. */
     unsigned long long id;
+    char  sha256[65];
 
     /* One array per target module, length n_layers each. A module array is
      * NULL entirely when that target wasn't in the adapter's target_mask --

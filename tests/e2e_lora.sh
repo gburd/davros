@@ -123,6 +123,9 @@ code=$(ask m3 1 "$ID" ',"lora":"nope"')
 [ "$code" = 404 ] && pass "unknown \"lora\" answers 404" || fail "unknown lora answered $code"
 ids=$(curl -s "$URL/v1/models" | python3 -c 'import json,sys; print(" ".join(sorted(m["id"] for m in json.load(sys.stdin)["data"][1:])))')
 [ "$ids" = "alpha beta" ] && pass "/v1/models lists the adapters" || fail "/v1/models adapters: $ids"
+want=$(sha256sum "$TMP/loras/alpha.lora.bin" | cut -d' ' -f1)
+got=$(curl -s "$URL/v1/lora" | python3 -c 'import json,sys; print([m["sha256"] for m in json.load(sys.stdin)["data"] if m["id"]=="alpha"][0])')
+[ "$got" = "$want" ] && pass "GET /v1/lora reports each file's SHA-256" || fail "sha256 $got, file $want"
 
 # Run-time load and unload.
 post() { curl -s -o "$TMP/post.json" -w '%{http_code}' -X POST "$URL$1" -H "Content-Type: application/json" -d "$2"; }

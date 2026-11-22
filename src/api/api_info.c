@@ -82,7 +82,7 @@ char *api_models_json(const ApiContext *ctx) {
     /* Each LoRA adapter is a model a request may name (vLLM's listing). */
     LoraRegistry *lr = ctx ? (LoraRegistry *)&ctx->loras : NULL;
     char name[LORA_NAME_MAX];
-    for (int i = 0; lr && lora_registry_name(lr, i, name, sizeof(name), NULL) == 0; i++) {
+    for (int i = 0; lr && lora_registry_name(lr, i, name, sizeof(name), NULL, NULL) == 0; i++) {
         jb_raw(&jb, ",{"); jb_key(&jb, "id"); jb_str(&jb, name);
         jb_raw(&jb, ","); jb_key(&jb, "object"); jb_str(&jb, "model");
         jb_raw(&jb, ","); jb_key(&jb, "owned_by"); jb_str(&jb, "davros");

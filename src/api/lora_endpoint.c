@@ -106,14 +106,16 @@ char *api_lora_list(ApiContext *ctx) {
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{\"object\":\"list\",\"data\":[");
-    char name[LORA_NAME_MAX];
+    char name[LORA_NAME_MAX], sha[65];
     int def = 0;
-    for (int i = 0; lora_registry_name(&ctx->loras, i, name, sizeof(name), &def) == 0; i++) {
+    for (int i = 0; lora_registry_name(&ctx->loras, i, name, sizeof(name), &def, sha) == 0; i++) {
         if (i) jb_raw(&jb, ",");
         jb_raw(&jb, "{\"id\":");
         jb_str(&jb, name);
         jb_raw(&jb, ",\"object\":\"lora\",\"default\":");
         jb_bool(&jb, def);
+        jb_raw(&jb, ",\"sha256\":");
+        jb_str(&jb, sha);
         jb_raw(&jb, "}");
     }
     jb_raw(&jb, "]}");

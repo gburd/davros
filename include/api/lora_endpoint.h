@@ -20,7 +20,8 @@
  * --lora-max N caps the adapters loaded at once (startup and run time); a
  * load past it answers 409. Every file comes from --lora-dir, which the
  * operator fills, so N times the largest file there bounds the memory.
- * GET  /v1/lora        {"object":"list","data":[{"id","default"}...]}
+ * GET  /v1/lora        {"object":"list","data":[{"id","default","sha256"}...]}:
+ *                      sha256 is the file's, what KV caches key the adapter by
  */
 
 #include "api/api_server.h"
