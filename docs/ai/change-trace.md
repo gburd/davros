@@ -175,6 +175,22 @@
 - Test: test_unicode (every split point, byte tokens, invalid bytes, partial tail, jb_str),
   `tests/e2e_utf8.sh` (strict decoding of chat/completions/messages/responses streams,
   max_tokens 1..24, logprobs bytes, a CJK stop string) on SmolLM2-1.7B and Qwen2.5-1.5B.
+### 2026-11-22 — CUDA module review fixes (wip/w2-cuda)
+
+- Rebased on master 0f7c8ed1 (ABI 7). `cu_model_same_kernel_rows`: the GEMVs hold until the
+  first weight's cuBLAS switch (`gemm_from`: 8 rows, Q8_0 on 8-bit activations 17; no copy
+  and no wtmp room: never), split attention to 16 rows; `plan_attn_rows` ends a run after a
+  row that wants logits. test_cu_model part 9 at that row count (Q8_0 16, K-quants 7);
+  `tests/e2e_gpu_spec.sh` E2E_DEVICE=cuda (8 draft tokens).
+- `make_f16_copies`: budget free/2 - 512 MiB, `DAVROS_CU_F16_COPIES_MB`; a `[GPU]` line per
+  part (weights, copies of all, KV and scratch); `cu_model_memory()`.
+- `cu_attn_rows_setup(optin)` at `cu_dev_open` (`CuDev.attn_rows`), `DAVROS_CU_SMEM_LIMIT`
+  for tests (part 10), `cu_model_run_blocks()`; the per-process `attr_set` static is gone.
+- `f32_to_f16_kernel` clamps (part 11). `cu_kernels_check()` + compute >= 7.0 at open;
+  `#error` below sm_70; `CUDA_ARCH_FLAGS`. e2e_engine_restart pipeline mode: E2E_DEVICE.
+- SmolLM2-1.7B Q4_K_M prefill 512 on the RTX 3070 Ti: all copies 100.7 ms, capped 102.1,
+  none 113.
+
 ### 2026-11-21 — CUDA backend module, davros-cuda.so (wip/w2-cuda, ROADMAP 5.5)
 
 - `src/cuda/`: `cu_backend.c` (the module's `DvBackendOps`, ABI 6, no ABI change),

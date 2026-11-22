@@ -5,6 +5,21 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-22.
 
+### 2026-11-22 — CUDA module: one device's limits assumed (copies, shared memory, F16 range)
+
+- wip/w2-cuda review (F4, F6, F9): the F16 weight copies for cuBLAS filled the device to
+  within 512 MiB (SmolLM2-1.7B Q4_K_M 4.5 GB for a 1.06 GB file), so a second part, model or
+  process failed to load; the tensor-core prompt attention needs 65-77 KiB of shared memory
+  per block, more than Turing's 64 KiB, so a T4 accepted a model and failed every prefill;
+  the F16 rounding of cuBLAS inputs was not saturated (the KV store's was), so an activation
+  past 65504 became inf and the GEMM NaN.
+- Fix: copies capped at half the free memory (`DAVROS_CU_F16_COPIES_MB`); the opt-in limit
+  read at open with a fallback to the one-row kernel; the conversion clamps to +-65504.
+- Prevention: size optional device caches against what is left and leave room for the next
+  tenant; read every per-device limit a kernel depends on at open and test the fallback with
+  a forced limit; a conversion to a narrower type saturates wherever it happens, not only in
+  the place a bug was first seen.
+
 ### 2026-11-21 — --engines N: N KV budgets, threads split before the fallback, hash-only routing
 
 - wip/w2-pool's `--engines N` (review F1, F3, F5): every engine sized its KV pool from the
