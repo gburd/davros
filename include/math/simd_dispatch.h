@@ -27,6 +27,15 @@ typedef void (*tn_softmax_fn)(float *x, int size);
 typedef void (*tn_matmul_packed_fn)(float *out, const float *x, const tn_u8 *packed_w,
                                      int n, int d, const float *scales, int group_size);
 
+/* A packed ternary backend split in two, so a parallel matmul quantizes x
+ * once per dispatch and every chunk runs the row loop on it: quant fills
+ * q_x[n] and *sum_qx and returns the scale (0 for a zero x); preq is the row
+ * loop. NULL for backends that work on F32 activations. n <= 16384. */
+typedef float (*tn_matmul_packed_quant_fn)(const float *x, int8_t *q_x, int n, int32_t *sum_qx);
+typedef void  (*tn_matmul_packed_preq_fn)(float *out, const int8_t *q_x, float act_scale,
+                                          int32_t sum_qx, const tn_u8 *packed_w, int n, int d,
+                                          const float *scales, int group_size);
+
 /* Ternary block unpacker function pointer type (Phase 10) */
 typedef void (*tn_unpack_fn)(tn_i8 *out, const tn_u8 *packed, int count);
 
@@ -43,6 +52,8 @@ typedef void  (*tn_vec_saxpy_fn)(float *out, float scale, const float *v, int n)
 /* Global dispatch table */
 extern tn_matmul_fn         tn_ternary_matmul;
 extern tn_matmul_packed_fn  tn_ternary_matmul_packed;
+extern tn_matmul_packed_quant_fn tn_ternary_packed_quant;   /* NULL or with ..._preq */
+extern tn_matmul_packed_preq_fn  tn_ternary_packed_preq;
 extern tn_unpack_fn         tn_unpack_block;
 extern tn_rmsnorm_fn        tn_rmsnorm;
 extern tn_softmax_fn        tn_softmax;

@@ -50,27 +50,19 @@ static inline __m128i unpack8_to_wenc_u8(const tn_u8 *row, int j)
     return i8;
 }
 
-void ternary_matmul_packed_avx_vnni(float *out, const float *x, const tn_u8 *packed_w,
-                                     int n, int d, const float *scales, int group_size)
+/*
+ * ternary_matmul_packed_avx_vnni() on activations quantized by
+ * ternary_matmul_packed_avx_vnni_quant(), so a parallel matmul quantizes once per
+ * dispatch, not once per chunk.
+ */
+void ternary_matmul_packed_avx_vnni_preq(float *out, const int8_t *q_x, float act_scale,
+                                         int32_t sum_qx, const tn_u8 *packed_w, int n, int d,
+                                         const float *scales, int group_size)
 {
-    if (n > TN_AVXVNNI_MAX_N) {
-        /* Fallback to plain AVX2 float kernel */
-        extern void ternary_matmul_packed_avx2(float*, const float*, const tn_u8*,
-                                                int, int, const float*, int);
-        ternary_matmul_packed_avx2(out, x, packed_w, n, d, scales, group_size);
-        return;
-    }
-
-    /* Quantize activations once (reused for all d rows) */
-    int8_t  q_x[TN_AVXVNNI_MAX_N];
-    float   act_scale = quantize_row_to_i8_avx2(x, q_x, n);
-
     if (act_scale == 0.0f) {
         memset(out, 0, (size_t)d * sizeof(float));
         return;
     }
-
-    int32_t sum_qx = sum_i8(q_x, n);
 
     size_t row_bytes = ((size_t)n + 3) >> 2;
 
@@ -186,6 +178,33 @@ void ternary_matmul_packed_avx_vnni(float *out, const float *x, const tn_u8 *pac
             out[i] = total;
         }
     }
+}
+
+/* x to int8 for ternary_matmul_packed_avx_vnni_preq(): returns the scale (0 for a
+ * zero x) and sets *sum_qx, the bias correction. n <= TN_AVXVNNI_MAX_N. */
+float ternary_matmul_packed_avx_vnni_quant(const float *x, int8_t *q_x, int n, int32_t *sum_qx)
+{
+    float act_scale = quantize_row_to_i8_avx2(x, q_x, n);
+    *sum_qx = act_scale != 0.0f ? sum_i8(q_x, n) : 0;
+    return act_scale;
+}
+
+void ternary_matmul_packed_avx_vnni(float *out, const float *x, const tn_u8 *packed_w,
+                                     int n, int d, const float *scales, int group_size)
+{
+    if (n > TN_AVXVNNI_MAX_N) {
+        /* Fallback to plain AVX2 float kernel */
+        extern void ternary_matmul_packed_avx2(float*, const float*, const tn_u8*,
+                                                int, int, const float*, int);
+        ternary_matmul_packed_avx2(out, x, packed_w, n, d, scales, group_size);
+        return;
+    }
+
+    int8_t  q_x[TN_AVXVNNI_MAX_N];
+    int32_t sum_qx = 0;
+    float   act_scale = ternary_matmul_packed_avx_vnni_quant(x, q_x, n, &sum_qx);
+    ternary_matmul_packed_avx_vnni_preq(out, q_x, act_scale, sum_qx, packed_w, n, d, scales,
+                                        group_size);
 }
 
 #endif /* TN_HAS_AVXVNNI */

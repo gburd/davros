@@ -53,29 +53,20 @@ static inline int8x16_t unpack16_to_i8(const tn_u8 *row, int j)
     return vld1q_s8(buf);
 }
 
-void ternary_matmul_packed_dotprod(float *out, const float *x, const tn_u8 *packed_w,
-                                    int n, int d, const float *scales, int group_size)
+/*
+ * ternary_matmul_packed_dotprod() on activations quantized by
+ * ternary_matmul_packed_dotprod_quant(), so a parallel matmul quantizes once per
+ * dispatch, not once per chunk.
+ */
+void ternary_matmul_packed_dotprod_preq(float *out, const int8_t *q_x, float act_scale,
+                                        int32_t sum_qx, const tn_u8 *packed_w, int n, int d,
+                                        const float *scales, int group_size)
 {
-    if (n > TN_DOTPROD_MAX_N) {
-        /* Fallback to portable scalar kernel when n exceeds dotprod buffer.
-         * ternary_matmul_packed() handles all input sizes correctly on
-         * all platforms (x86, ARM, etc.) — no platform-specific symbol. */
-        extern void ternary_matmul_packed(float*, const float*, const tn_u8*,
-                                          int, int, const float*, int);
-        ternary_matmul_packed(out, x, packed_w, n, d, scales, group_size);
-        return;
-    }
-
-    /* Quantize activations once (reused for all d rows) */
-    int8_t  q_x[TN_DOTPROD_MAX_N];
-    float   act_scale = quantize_row_to_i8(x, q_x, n);
-
+    (void)sum_qx;   /* signed x signed: no bias correction */
     if (act_scale == 0.0f) {
         memset(out, 0, (size_t)d * sizeof(float));
         return;
     }
-
-    /* NOTE: No sum_qx needed — ARM vdotq_s32 is signed×signed, exact dot product. */
 
     size_t row_bytes = ((size_t)n + 3) >> 2;
 
@@ -151,6 +142,34 @@ void ternary_matmul_packed_dotprod(float *out, const float *x, const tn_u8 *pack
             out[i] = total;
         }
     }
+}
+
+/* x to int8 for ternary_matmul_packed_dotprod_preq(): returns the scale (0 for a
+ * zero x); *sum_qx is 0 (signed x signed needs no bias correction). n <= TN_DOTPROD_MAX_N. */
+float ternary_matmul_packed_dotprod_quant(const float *x, int8_t *q_x, int n, int32_t *sum_qx)
+{
+    *sum_qx = 0;
+    return quantize_row_to_i8(x, q_x, n);
+}
+
+void ternary_matmul_packed_dotprod(float *out, const float *x, const tn_u8 *packed_w,
+                                    int n, int d, const float *scales, int group_size)
+{
+    if (n > TN_DOTPROD_MAX_N) {
+        /* Fallback to portable scalar kernel when n exceeds dotprod buffer.
+         * ternary_matmul_packed() handles all input sizes correctly on
+         * all platforms (x86, ARM, etc.) — no platform-specific symbol. */
+        extern void ternary_matmul_packed(float*, const float*, const tn_u8*,
+                                          int, int, const float*, int);
+        ternary_matmul_packed(out, x, packed_w, n, d, scales, group_size);
+        return;
+    }
+
+    int8_t  q_x[TN_DOTPROD_MAX_N];
+    int32_t sum_qx = 0;
+    float   act_scale = ternary_matmul_packed_dotprod_quant(x, q_x, n, &sum_qx);
+    ternary_matmul_packed_dotprod_preq(out, q_x, act_scale, sum_qx, packed_w, n, d, scales,
+                                       group_size);
 }
 
 #endif /* TN_HAS_ARM_DOTPROD */

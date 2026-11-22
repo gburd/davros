@@ -4,6 +4,7 @@
 #include "math/parallel_matmul.h"
 #include "math/simd_dispatch.h"
 #include "math/ternary_matmul.h"
+#include "math/ternary_matmul_packed.h"
 #include "memory/aligned_alloc.h"
 #include "core/platform.h"
 #include <stdatomic.h>
@@ -401,6 +402,57 @@ static void test_threadpool_slow_thread_sheds_work(void) {
     threadpool_destroy(tp);
 }
 
+/*
+ * Packed ternary matmul on the pool: the same bits as one call of the
+ * backend's kernel, and on an int8 backend (AVX-VNNI, ARM dotprod) x is
+ * quantized once per dispatch, not once per chunk (the kernel itself is
+ * never called).
+ */
+static atomic_int g_quant_calls, g_kernel_calls;
+static tn_matmul_packed_quant_fn g_real_quant;
+static tn_matmul_packed_fn g_real_kernel;
+static float counting_quant(const float *x, int8_t *q_x, int n, int32_t *sum_qx) {
+    atomic_fetch_add(&g_quant_calls, 1);
+    return g_real_quant(x, q_x, n, sum_qx);
+}
+static void counting_kernel(float *out, const float *x, const tn_u8 *w, int n, int d,
+                            const float *scales, int group_size) {
+    atomic_fetch_add(&g_kernel_calls, 1);
+    g_real_kernel(out, x, w, n, d, scales, group_size);
+}
+
+static void test_parallel_packed_quantizes_once(void) {
+    enum { N = 512, D = 1024 };
+    float scale = 0.75f;
+    static float x[N], ref[D], par[D];
+    static tn_u8 w[D * (N / 4)];
+    for (int i = 0; i < N; i++) x[i] = (float)((i * 37) % 23) / 11.0f - 1.0f;
+    for (int i = 0; i < D * (N / 4); i++) {   /* four 2-bit codes in 0..2 */
+        unsigned v = (unsigned)i * 2654435761u;
+        w[i] = (tn_u8)(((v >> 3) % 3) | ((v >> 9) % 3) << 2 | ((v >> 15) % 3) << 4 |
+                       ((v >> 21) % 3) << 6);
+    }
+    tn_ternary_matmul_packed(ref, x, w, N, D, &scale, 0);
+    ThreadPool *tp = threadpool_create(4);
+    TEST_ASSERT(tp != NULL, "packed once: pool created");
+    if (!tp) return;
+    g_real_quant = tn_ternary_packed_quant;
+    g_real_kernel = tn_ternary_matmul_packed;
+    atomic_init(&g_quant_calls, 0);
+    atomic_init(&g_kernel_calls, 0);
+    if (g_real_quant) tn_ternary_packed_quant = counting_quant;
+    tn_ternary_matmul_packed = counting_kernel;
+    parallel_ternary_matmul_packed(par, x, w, N, D, scale, tp);
+    tn_ternary_packed_quant = g_real_quant;
+    tn_ternary_matmul_packed = g_real_kernel;
+    TEST_ASSERT(memcmp(ref, par, sizeof(ref)) == 0, "packed once: same bits as one kernel call");
+    if (g_real_quant) {
+        TEST_ASSERT(atomic_load(&g_quant_calls) == 1, "packed once: x quantized once per dispatch");
+        TEST_ASSERT(atomic_load(&g_kernel_calls) == 0, "packed once: no chunk re-quantizes x");
+    }
+    threadpool_destroy(tp);
+}
+
 int main(void) {
     /* Initialize SIMD dispatch (needed for parallel_matmul) */
     tn_simd_init();
@@ -418,6 +470,7 @@ int main(void) {
     RUN_TEST(test_threadpool_stress_varying_sizes);
     RUN_TEST(test_parallel_matmul_repeated);
     RUN_TEST(test_threadpool_slow_thread_sheds_work);
+    RUN_TEST(test_parallel_packed_quantizes_once);
 
     TEST_SUMMARY();
 }

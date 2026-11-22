@@ -128,6 +128,8 @@ extern void ternary_matmul_packed_neon(float *out, const float *x,
  */
 tn_matmul_fn         tn_ternary_matmul        = NULL;
 tn_matmul_packed_fn  tn_ternary_matmul_packed = NULL;
+tn_matmul_packed_quant_fn tn_ternary_packed_quant = NULL;
+tn_matmul_packed_preq_fn  tn_ternary_packed_preq  = NULL;
 tn_unpack_fn         tn_unpack_block          = NULL;
 tn_rmsnorm_fn        tn_rmsnorm               = NULL;
 tn_softmax_fn        tn_softmax               = NULL;
@@ -249,6 +251,8 @@ const char *tn_simd_init(void) {
      * TN_FORCE_BACKEND skips upper tiers to reach a specific backend.
      */
 
+    tn_ternary_packed_quant = NULL;   /* set only by the int8 tiers that split */
+    tn_ternary_packed_preq = NULL;
 #if TN_HAS_AVX512VNNI
     if (!force_scalar && !force_avx2 && !force_avx512f && !force_vnni256 && cpu->avx512vnni) {
         tn_ternary_matmul_packed = ternary_matmul_packed_vnni;
@@ -266,6 +270,8 @@ const char *tn_simd_init(void) {
 #if TN_HAS_AVXVNNI
     if (!force_scalar && !force_avx2 && !force_avx512f && !force_vnni256 && cpu->avx_vnni) {
         tn_ternary_matmul_packed = ternary_matmul_packed_avx_vnni;
+        tn_ternary_packed_quant = ternary_matmul_packed_avx_vnni_quant;
+        tn_ternary_packed_preq = ternary_matmul_packed_avx_vnni_preq;
         g_backend_name = "AVX-VNNI";
         return g_backend_name;
     }
@@ -290,6 +296,8 @@ const char *tn_simd_init(void) {
 #if TN_HAS_ARM_DOTPROD
     if (!force_scalar && cpu->arm_dotprod) {
         tn_ternary_matmul_packed = ternary_matmul_packed_dotprod;
+        tn_ternary_packed_quant = ternary_matmul_packed_dotprod_quant;
+        tn_ternary_packed_preq = ternary_matmul_packed_dotprod_preq;
         g_backend_name = "NEON+dotprod";
         return g_backend_name;
     }

@@ -94,12 +94,11 @@ typedef struct {
     const tn_u8 *w;
     int n, d;
     float scale;
-#if TN_HAS_AVX512VNNI
-    /* K-4 R-3: pre-quantised activations (non-NULL when VNNI path is active) */
+    /* x quantized once by the dispatcher: the AVX-512 VNNI preq kernel, or
+     * the backend's tn_ternary_packed_preq (q_x NULL: neither). */
     const int8_t *q_x;
     float         act_scale;
     int32_t       sum_qx;
-#endif
 } ParallelMatmulPackedArgs;
 
 static void matmul_packed_task(void *arg, int thread_id, int start, int end) {
@@ -124,6 +123,11 @@ static void matmul_packed_task(void *arg, int thread_id, int start, int end) {
         return;
     }
 #endif
+    if (a->q_x && tn_ternary_packed_preq) {
+        tn_ternary_packed_preq(a->out + start, a->q_x, a->act_scale, a->sum_qx,
+                               a->w + (size_t)start * row_bytes, a->n, slice_rows, &a->scale, 0);
+        return;
+    }
 
     tn_ternary_matmul_packed(
         a->out + start,
@@ -164,6 +168,17 @@ void parallel_ternary_matmul_packed(float *out, const float *x, const tn_u8 *w,
             q_x = q_x_buf;
         }
     }
+#else
+    /* The other int8 backends quantize x inside the kernel: once here
+     * instead of once per chunk (about 8 per thread). */
+    int8_t q_x_buf[16384];
+    int8_t *q_x = NULL;
+    float act_scale = 0.0f;
+    int32_t sum_qx = 0;
+    if (tn_ternary_packed_quant && n <= 16384) {
+        act_scale = tn_ternary_packed_quant(x, q_x_buf, n, &sum_qx);
+        q_x = q_x_buf;
+    }
 #endif
 
     ParallelMatmulPackedArgs args = {
@@ -173,11 +188,9 @@ void parallel_ternary_matmul_packed(float *out, const float *x, const tn_u8 *w,
         .n = n,
         .d = d,
         .scale = scale,
-#if TN_HAS_AVX512VNNI
         .q_x = q_x,
         .act_scale = act_scale,
         .sum_qx = sum_qx
-#endif
     };
 
     threadpool_dispatch(tp, matmul_packed_task, &args, d);

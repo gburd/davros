@@ -73,6 +73,11 @@ void ternary_matmul_packed_vnni_preq(float *out,
  */
 void ternary_matmul_packed_avx_vnni(float *out, const float *x, const tn_u8 *packed_w,
                                      int n, int d, const float *scales, int group_size);
+/* Its two halves (simd_dispatch.h tn_matmul_packed_quant_fn / _preq_fn). */
+float ternary_matmul_packed_avx_vnni_quant(const float *x, int8_t *q_x, int n, int32_t *sum_qx);
+void ternary_matmul_packed_avx_vnni_preq(float *out, const int8_t *q_x, float act_scale,
+                                         int32_t sum_qx, const tn_u8 *packed_w, int n, int d,
+                                         const float *scales, int group_size);
 
 /**
  * ARM dotprod variant: SDOT int8, 16 MACs/cycle (K-1c).
@@ -81,6 +86,11 @@ void ternary_matmul_packed_avx_vnni(float *out, const float *x, const tn_u8 *pac
  */
 void ternary_matmul_packed_dotprod(float *out, const float *x, const tn_u8 *packed_w,
                                     int n, int d, const float *scales, int group_size);
+/* Its two halves (simd_dispatch.h tn_matmul_packed_quant_fn / _preq_fn). */
+float ternary_matmul_packed_dotprod_quant(const float *x, int8_t *q_x, int n, int32_t *sum_qx);
+void ternary_matmul_packed_dotprod_preq(float *out, const int8_t *q_x, float act_scale,
+                                        int32_t sum_qx, const tn_u8 *packed_w, int n, int d,
+                                        const float *scales, int group_size);
 
 /**
  * Plain ARM NEON variant: float32 vectorized add/sub, 4 MACs/cycle.
