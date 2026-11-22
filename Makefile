@@ -263,7 +263,7 @@ TEST_BINS := $(patsubst tests/%.c, build/tests/%, $(TEST_SRCS))
 
 TARGET = davros
 
-.PHONY: all clean debug release dist test run-tests test-tsan coverage objs demo webui-bundle screenshots npu-roundtrip
+.PHONY: all clean debug release dist test run-tests test-tsan coverage objs demo webui-bundle screenshots npu-roundtrip src-compare
 
 all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD))
 
@@ -750,6 +750,17 @@ build/tools/bench_full: $(LIB_OBJS) $(XTC_LIB) tools/bench_full.c
 	@mkdir -p build/tools
 	$(CC) $(CFLAGS_RELEASE) -mavx512vnni -mavxvnni -o $@ \
 	    tools/bench_full.c $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
+
+# Two sources of one model (a .gguf, a Hugging Face directory) load the same
+# model: equal token ids, greedy ids and logits within --tol.
+#   make src-compare SRC_A=<a> SRC_B=<b>
+build/tools/src_compare: $(LIB_OBJS) $(XTC_LIB) tools/src_compare.c
+	@mkdir -p build/tools
+	$(CC) $(CFLAGS_RELEASE) -o build/tools/src_compare.o -c tools/src_compare.c
+	$(CXX) -o $@ build/tools/src_compare.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
+
+src-compare: build/tools/src_compare
+	build/tools/src_compare $(SRC_A) $(SRC_B)
 
 # Grammar-mask step time on a real vocabulary (old decode vs trie walk vs
 # GBNF): make bench-grammar BENCH_MODEL=models/smollm2.gguf
