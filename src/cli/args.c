@@ -266,6 +266,10 @@ void print_usage(const char *prog_name) {
     printf("                      run time: POST /v1/lora/load {\"name\",\"path\"}, /v1/lora/unload.\n");
     printf("  --lora-dir <dir>    With --server: POST /v1/lora/load may load .lora.bin files\n");
     printf("                      from this directory (by file name). Unset: refused.\n");
+    printf("                      Adapters given with --lora stay loaded (unload: 409).\n");
+    printf("  --lora-max <N>      With --server: adapters loaded at once, startup and run\n");
+    printf("                      time together (default %d); a load past it answers 409.\n",
+           DAVROS_LORA_MAX_DEFAULT);
     printf("                      Scope: the\n");
     printf("                      generic dense/GQA attention/FFN path only -- not MLA,\n");
     printf("                      Qwen3-MoE, Qwen3.5/3.6 hybrid, or MoE-FFN layers.\n");
@@ -450,6 +454,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->reasoning_format = REASONING_FORMAT_DEEPSEEK;
     args->reasoning_budget = -1;
     args->grammar_memory_mb = DAVROS_GRAMMAR_MEMORY_MB_DEFAULT;
+    args->lora_max = DAVROS_LORA_MAX_DEFAULT;
     memset(&args->mcts, 0, sizeof(args->mcts));
     args->mcts_max = 64;
     args->prm_path = args->prm_format = args->prm_good = args->prm_bad = NULL;
@@ -972,6 +977,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--lora-dir") == 0 && i + 1 < argc) {
             args->lora_dir = argv[++i];
+        } else if (strcmp(argv[i], "--lora-max") == 0 && i + 1 < argc) {
+            char *end;
+            long v = strtol(argv[++i], &end, 10);
+            if (*end || v < 1 || v > DAVROS_LORA_MAX_MAX) {
+                fprintf(stderr, "Error: --lora-max must be 1..%d\n", DAVROS_LORA_MAX_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+            args->lora_max = (int)v;
         } else if (strcmp(argv[i], "--color") == 0 && i + 1 < argc) {
             const char *mode = argv[++i];
             if (strcmp(mode, "auto") != 0 && strcmp(mode, "always") != 0 && strcmp(mode, "never") != 0) {

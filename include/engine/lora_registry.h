@@ -33,6 +33,7 @@ typedef struct {
     LoraEntry *list;           /* loaded, findable by name */
     LoraEntry *def;            /* the default adapter, or NULL */
     int        n;              /* entries in list */
+    int        max;            /* adapters loaded at once (--lora-max); 0: no cap */
     const char *refuse;        /* why this server takes no adapter (lora_registry_refuse), or NULL */
 } LoraRegistry;
 
@@ -49,15 +50,21 @@ void lora_registry_fini(LoraRegistry *r);
  * both load through lora_registry_load, so both are refused alike. */
 void lora_registry_refuse(LoraRegistry *r, const char *why);
 
+enum {
+    LORA_REG_DEFAULT = 1u << 0,   /* requests that name no adapter run it */
+    LORA_REG_PINNED  = 1u << 1    /* lora_registry_unload refuses it (startup adapters) */
+};
+
 /* Loads path under name (1..LORA_NAME_MAX-1 bytes of [A-Za-z0-9._-]);
- * as_default makes it the default adapter. Returns 0, -1 when the file
+ * flags: LORA_REG_*. Returns 0, -1 when the file
  * cannot be loaded or does not fit the base model, -2 for a bad name, -3
  * when the name is taken, -4 when the registry refuses adapters
- * (lora_registry_refuse). why (when not NULL) gets a message. */
-int  lora_registry_load(LoraRegistry *r, const char *name, const char *path, int as_default,
+ * (lora_registry_refuse), -5 when max adapters are loaded. why (when not
+ * NULL) gets a message. */
+int  lora_registry_load(LoraRegistry *r, const char *name, const char *path, unsigned flags,
                         char *why, size_t why_cap);
 /* Removes name; its weights go when the last reference does. Returns 0,
- * or -1 when no adapter has that name. */
+ * -1 when no adapter has that name, -2 when it is pinned. */
 int  lora_registry_unload(LoraRegistry *r, const char *name);
 
 /* A reference to the adapter called name (NULL name: the default), or

@@ -12,6 +12,8 @@
 
 #define CLI_MAX_CORS_ORIGINS 16
 #define CLI_MAX_LORAS 16
+#define DAVROS_LORA_MAX_DEFAULT 32   /* --lora-max */
+#define DAVROS_LORA_MAX_MAX 1024
 
 /* --gpu-layers without a number: not given (auto may split the model by
  * layers), or all (the whole model on the GPU, which auto must keep). */
@@ -91,6 +93,7 @@ typedef struct {
     char *lora_spec[CLI_MAX_LORAS];
     int   num_loras;
     char *lora_dir;           /* --lora-dir <dir>: POST /v1/lora/load reads from here */
+    int   lora_max;           /* --lora-max <N>: adapters loaded at once (DAVROS_LORA_MAX_DEFAULT) */
     /* ROADMAP 3.16: llama.cpp control vectors. --control-vector F[,F...]
      * (scale 1) and --control-vector-scaled F:S[,F:S...] (repeatable);
      * --control-vector-layer-range A B (inclusive, 0-based; default every

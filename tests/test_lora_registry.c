@@ -48,7 +48,8 @@ static void test_registry(void) {
     TEST_ASSERT(lora_registry_load(&r, "sql", a, 0, why, sizeof(why)) == -3, "taken name refused");
     TEST_ASSERT(lora_registry_load(&r, "bad/name", a, 0, why, sizeof(why)) == -2, "bad name refused");
     TEST_ASSERT(lora_registry_load(&r, "other", b, 0, why, sizeof(why)) == -1, "wrong shape refused");
-    TEST_ASSERT(lora_registry_load(&r, "chat", a, 1, why, sizeof(why)) == 0, "load chat as default");
+    TEST_ASSERT(lora_registry_load(&r, "chat", a, LORA_REG_DEFAULT, why, sizeof(why)) == 0,
+                "load chat as default");
     TEST_ASSERT(lora_registry_count(&r) == 2, "two adapters");
 
     const LoRAWeights *sql = lora_registry_acquire(&r, "sql");
@@ -68,11 +69,25 @@ static void test_registry(void) {
     lora_registry_release(&r, def);
     TEST_ASSERT(lora_registry_count(&r) == 0, "empty");
 
+    /* --lora-max: a load past the cap is refused; a pinned (startup)
+     * adapter cannot be unloaded and counts against the cap. */
+    r.max = 2;
+    TEST_ASSERT(lora_registry_load(&r, "boot", a, LORA_REG_DEFAULT | LORA_REG_PINNED, why,
+                                   sizeof(why)) == 0, "pinned default");
+    TEST_ASSERT(lora_registry_load(&r, "x1", a, 0, why, sizeof(why)) == 0, "second of two");
+    TEST_ASSERT(lora_registry_load(&r, "x2", a, 0, why, sizeof(why)) == -5, "third refused at max 2");
+    TEST_ASSERT(lora_registry_unload(&r, "boot") == -2, "pinned adapter stays");
+    const LoRAWeights *still = lora_registry_acquire(&r, NULL);
+    TEST_ASSERT(still != NULL, "the pinned default still serves");
+    lora_registry_release(&r, still);
+    TEST_ASSERT(lora_registry_unload(&r, "x1") == 0, "unpinned unload");
+    TEST_ASSERT(lora_registry_load(&r, "x2", a, 0, why, sizeof(why)) == 0, "room again after an unload");
+
     /* A server whose forward passes apply no adapter refuses every load. */
     lora_registry_refuse(&r, "runs on a GPU");
     TEST_ASSERT(lora_registry_load(&r, "late", a, 0, why, sizeof(why)) == -4 &&
                 strcmp(why, "runs on a GPU") == 0, "refused registry: load refused with its reason");
-    TEST_ASSERT(lora_registry_count(&r) == 0, "nothing loaded after a refusal");
+    TEST_ASSERT(lora_registry_count(&r) == 2, "nothing loaded after a refusal");
     lora_registry_fini(&r);
     unlink(a); unlink(b);
 }

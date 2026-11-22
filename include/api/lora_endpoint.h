@@ -16,6 +16,10 @@
  *                      ".."); 403 without --lora-dir. Runs on the blocking
  *                      pool (the file can be large).
  * POST /v1/lora/unload {"name": "..."}: requests running it finish with it.
+ *                      Adapters loaded at startup (--lora) stay: 409.
+ * --lora-max N caps the adapters loaded at once (startup and run time); a
+ * load past it answers 409. Every file comes from --lora-dir, which the
+ * operator fills, so N times the largest file there bounds the memory.
  * GET  /v1/lora        {"object":"list","data":[{"id","default"}...]}
  */
 

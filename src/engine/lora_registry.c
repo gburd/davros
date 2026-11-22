@@ -13,6 +13,7 @@ struct LoraEntry {
     LoRAWeights w;              /* first: a LoRAWeights * is its entry */
     char        name[LORA_NAME_MAX];
     int         refs;           /* requests holding it, + 1 while listed */
+    int         pinned;         /* LORA_REG_PINNED: never unloaded */
     LoraEntry  *next;
 };
 
@@ -72,7 +73,15 @@ void lora_registry_refuse(LoraRegistry *r, const char *why) {
     unlock(r);
 }
 
-int lora_registry_load(LoraRegistry *r, const char *name, const char *path, int as_default,
+/* Under the lock: why the next adapter would exceed r->max, or 0. */
+static int full_locked(LoraRegistry *r, char *why, size_t why_cap) {
+    if (r->max <= 0 || r->n < r->max) return 0;
+    snprintf(why, why_cap, "%d LoRA adapters are loaded, the most --lora-max allows; unload one "
+             "first", r->n);
+    return 1;
+}
+
+int lora_registry_load(LoraRegistry *r, const char *name, const char *path, unsigned flags,
                        char *why, size_t why_cap) {
     char dummy[8];
     if (!why) { why = dummy; why_cap = sizeof(dummy); }
@@ -85,11 +94,13 @@ int lora_registry_load(LoraRegistry *r, const char *name, const char *path, int 
                  "and '-'", LORA_NAME_MAX - 1);
         return -2;
     }
-    /* Step 1: refuse a taken name before reading the file. */
+    /* Step 1: refuse a taken name or a full registry before reading the file. */
     lock(r);
     int taken = find_locked(r, name) != NULL;
+    int full = !taken && full_locked(r, why, why_cap);
     unlock(r);
     if (taken) { snprintf(why, why_cap, "an adapter named %s is already loaded", name); return -3; }
+    if (full) return -5;
 
     /* Step 2: read it, outside the lock (it can be hundreds of MB). */
     LoraEntry *e = (LoraEntry *)calloc(1, sizeof(*e));
@@ -102,19 +113,22 @@ int lora_registry_load(LoraRegistry *r, const char *name, const char *path, int 
     }
     snprintf(e->name, sizeof(e->name), "%s", name);
     e->refs = 1;
+    e->pinned = (flags & LORA_REG_PINNED) != 0;
 
-    /* Step 3: publish it, unless a concurrent load took the name. */
+    /* Step 3: publish it, unless a concurrent load took the name or the
+     * last free place. */
     lock(r);
-    if (find_locked(r, name)) {
+    int rc = find_locked(r, name) ? -3 : full_locked(r, why, why_cap) ? -5 : 0;
+    if (rc != 0) {
         unlock(r);
         entry_free(e);
-        snprintf(why, why_cap, "an adapter named %s is already loaded", name);
-        return -3;
+        if (rc == -3) snprintf(why, why_cap, "an adapter named %s is already loaded", name);
+        return rc;
     }
     e->next = r->list;
     r->list = e;
     r->n++;
-    if (as_default) r->def = e;
+    if (flags & LORA_REG_DEFAULT) r->def = e;
     unlock(r);
     return 0;
 }
@@ -126,6 +140,7 @@ int lora_registry_unload(LoraRegistry *r, const char *name) {
     for (LoraEntry **pp = &r->list; *pp; pp = &(*pp)->next) {
         LoraEntry *e = *pp;
         if (strcmp(e->name, name) != 0) continue;
+        if (e->pinned) { unlock(r); return -2; }
         *pp = e->next;
         r->n--;
         if (r->def == e) r->def = NULL;

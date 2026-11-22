@@ -280,6 +280,7 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "lora"); jb_raw(&jb, "{");
     jb_key(&jb, "adapters"); jb_int(&jb, ctx ? lora_registry_count((LoraRegistry *)&ctx->loras) : 0);
     jb_raw(&jb, ","); jb_key(&jb, "runtime_load"); jb_bool(&jb, ctx && ctx->server_config.lora_dir);
+    jb_raw(&jb, ","); jb_key(&jb, "max"); jb_int(&jb, ctx ? ctx->loras.max : 0);
     jb_raw(&jb, "}");
     jb_raw(&jb, ","); jb_key(&jb, "step_timeout_s");
     jb_int(&jb, ctx ? ctx->server_config.step_timeout_s : DAVROS_STEP_TIMEOUT_DEFAULT);

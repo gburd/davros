@@ -33,6 +33,7 @@ static const DavrosCfgKey g_schema[] = {
     { "control-vector-scaled", DAVROS_CFG_LIST, "model", "Control vectors as FILE:SCALE", NULL, 0, 0, 0 },
     { "lora",            DAVROS_CFG_LIST,   "model", "LoRA adapters: a path every request runs, or name=path (the server loads each; requests pick one)", NULL, 0, 0, 0 },
     { "lora-dir",        DAVROS_CFG_STRING, "model", "Directory POST /v1/lora/load reads adapters from (unset: run-time loads refused)", NULL, 0, 0, 0 },
+    { "lora-max",        DAVROS_CFG_INT,    "model", "LoRA adapters loaded at once, startup and run time together (default 32)", NULL, 1, 1024, 0 },
     { "draft-model",     DAVROS_CFG_STRING, "model", "Draft model for speculative decoding", NULL, 0, 0, 0 },
     { "spec-length",     DAVROS_CFG_INT,    "model", "Draft tokens per speculative step", NULL, 1, SPEC_TOKENS_MAX, 0 },
     /* hardware */

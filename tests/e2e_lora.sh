@@ -93,7 +93,7 @@ for k in 0 1 2; do ask "seq$k" 1 "${NAMES[$k]}" > /dev/null; done
 stop_server
 
 # --- Parallel server. ---
-start_server --parallel 6 --queue-size 8 --lora-dir "$TMP/loras" "${LORAS[@]}" || exit 1
+start_server --parallel 6 --queue-size 8 --lora-dir "$TMP/loras" --lora-max 3 "${LORAS[@]}" || exit 1
 for k in 0 1 2; do ask "one$k" 1 "${NAMES[$k]}" > /dev/null; done
 pids=
 for r in 1 2; do for k in 0 1 2; do ask "mix$r$k" 1 "${NAMES[$k]}" > "$TMP/mix$r$k.code" & pids="$pids $!"; done; done
@@ -131,6 +131,10 @@ cp "$TMP/gamma.lora.bin" "$TMP/loras/"
 c2=$(post /v1/lora/load '{"name":"gamma","path":"gamma.lora.bin"}')
 c3=$(post /v1/lora/load '{"name":"gamma","path":"gamma.lora.bin"}')
 [ "$c1$c2$c3" = 400200409 ] && pass "load: outside --lora-dir 400, load 200, same name again 409" || fail "load codes $c1 $c2 $c3"
+c7=$(post /v1/lora/load '{"name":"delta","path":"alpha.lora.bin"}')
+c8=$(post /v1/lora/unload '{"name":"alpha"}')
+[ "$c7$c8" = 409409 ] && pass "--lora-max 3 refuses a fourth (409); a startup adapter stays (unload 409)" \
+    || fail "cap/pinned codes $c7 $c8"
 ask g1 1 gamma > /dev/null
 g=$(content "$TMP/g1.json")
 [ -n "$g" ] && [ "$g" != "$a" ] && [ "$g" != "$b" ] && pass "a run-time adapter serves requests" || fail "gamma text: $g"

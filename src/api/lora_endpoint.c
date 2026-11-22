@@ -73,7 +73,7 @@ char *api_lora_load(ApiContext *ctx, const char *body, int *status) {
         char path[4096], why[160];
         snprintf(path, sizeof(path), "%s/%s", dir, file);
         int rc = lora_registry_load(&ctx->loras, name, path, 0, why, sizeof(why));
-        *status = rc == 0 ? 200 : rc == -3 || rc == -4 ? 409 : 400;
+        *status = rc == 0 ? 200 : rc == -3 || rc == -4 || rc == -5 ? 409 : 400;
         out = rc == 0 ? ok_body(name) : error_body(why, "invalid_request_error");
     }
     free(name);
@@ -84,10 +84,14 @@ char *api_lora_load(ApiContext *ctx, const char *body, int *status) {
 char *api_lora_unload(ApiContext *ctx, const char *body, int *status) {
     char *name = json_field_string(body, "name");
     char *out;
+    int rc = name ? lora_registry_unload(&ctx->loras, name) : 0;
     if (!name) {
         *status = 400;
         out = error_body("expected {\"name\": \"...\"}", "invalid_request_error");
-    } else if (lora_registry_unload(&ctx->loras, name) != 0) {
+    } else if (rc == -2) {
+        *status = 409;
+        out = error_body("adapters loaded at startup (--lora) stay loaded", "invalid_request_error");
+    } else if (rc != 0) {
         *status = 404;
         out = error_body("no LoRA adapter of that name is loaded", "not_found_error");
     } else {

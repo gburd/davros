@@ -238,6 +238,7 @@ static int server_loras(ApiContext *ctx, const CliArgs *a, const Config *p, cons
         fprintf(stderr, "Error: could not set up the LoRA adapters\n");
         return -1;
     }
+    ctx->loras.max = a->lora_max;
     char why[160];
     if (a->lora_path) {
         const char *base = strrchr(a->lora_path, '/');
@@ -245,7 +246,8 @@ static int server_loras(ApiContext *ctx, const CliArgs *a, const Config *p, cons
         snprintf(name, sizeof(name), "%s", base ? base + 1 : a->lora_path);
         char *dot = strstr(name, ".lora.bin");
         if (dot) *dot = '\0';
-        if (lora_registry_load(&ctx->loras, name, a->lora_path, 1, why, sizeof(why)) != 0) {
+        if (lora_registry_load(&ctx->loras, name, a->lora_path, LORA_REG_DEFAULT | LORA_REG_PINNED, why,
+                               sizeof(why)) != 0) {
             fprintf(stderr, "Error: --lora %s: %s\n", a->lora_path, why);
             return -1;
         }
@@ -256,7 +258,8 @@ static int server_loras(ApiContext *ctx, const CliArgs *a, const Config *p, cons
         const char *eq = strchr(a->lora_spec[i], '=');
         size_t n = (size_t)(eq - a->lora_spec[i]);
         snprintf(name, sizeof(name), "%.*s", (int)(n < sizeof(name) ? n : sizeof(name) - 1), a->lora_spec[i]);
-        if (n >= sizeof(name) || lora_registry_load(&ctx->loras, name, eq + 1, 0, why, sizeof(why)) != 0) {
+        if (n >= sizeof(name) ||
+            lora_registry_load(&ctx->loras, name, eq + 1, LORA_REG_PINNED, why, sizeof(why)) != 0) {
             fprintf(stderr, "Error: --lora %s: %s\n", a->lora_spec[i], n >= sizeof(name) ? "name too long" : why);
             return -1;
         }
