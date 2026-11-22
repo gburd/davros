@@ -78,6 +78,9 @@ void print_usage(const char *prog_name) {
     printf("  --raw-prompt        Feed --prompt verbatim (BOS + text) instead of wrapping it in\n");
     printf("                      the model's chat template -- plain completion, as\n");
     printf("                      llama-completion does (benchmarks, base models).\n");
+    printf("  --repl-single-turn  Answer each REPL line (or piped stdin line) on its own,\n");
+    printf("                      without the earlier turns (scripts; default: one\n");
+    printf("                      conversation).\n");
     printf("                      (grammar-masked sampling; physically cannot emit\n");
     printf("                      invalid JSON syntax, not just prompted to try)\n");
 
@@ -391,6 +394,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->enable_reasoning = false;
     args->json_mode = false;
     args->raw_prompt = false;
+    args->repl_single_turn = false;
     args->ignore_eos = false;
     args->rope_layout = -1;
     args->perplexity_file = NULL;
@@ -912,6 +916,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->json_mode = true;
         } else if (strcmp(argv[i], "--raw-prompt") == 0) {
             args->raw_prompt = true;
+        } else if (strcmp(argv[i], "--repl-single-turn") == 0) {
+            args->repl_single_turn = true;
         } else if (strcmp(argv[i], "--ignore-eos") == 0) {
             args->ignore_eos = true;
         } else if (strcmp(argv[i], "--verbose") == 0) {

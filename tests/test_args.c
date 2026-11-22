@@ -86,6 +86,14 @@ static void test_draft_model_flag_sets_path(void) {
     TEST_ASSERT(strcmp(args.draft_model_path, "draft.gguf") == 0, "draft_model_path value matches");
 }
 
+static void test_repl_single_turn(void) {
+    char *a0[] = {"prog", "--model", "m.gguf"};
+    char *a1[] = {"prog", "--model", "m.gguf", "--repl-single-turn"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && !args.repl_single_turn, "the REPL keeps one conversation");
+    TEST_ASSERT(parse_args(&args, 4, a1) == TN_OK && args.repl_single_turn, "--repl-single-turn");
+}
+
 static void test_draft_model_defaults_to_null(void) {
     char *argv[] = {"prog", "--model", "m.gguf"};
     CliArgs args;
@@ -197,5 +205,6 @@ int main(void) {
     RUN_TEST(test_max_n);
     RUN_TEST(test_max_batched_tokens_and_max_seqs);
     RUN_TEST(test_log_level);
+    RUN_TEST(test_repl_single_turn);
     TEST_SUMMARY();
 }

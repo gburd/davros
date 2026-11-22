@@ -68,6 +68,7 @@ static const DavrosCfgKey g_schema[] = {
     { "repeat-last-n",   DAVROS_CFG_INT,    "generation", "Tokens considered by the penalties (-1 = all)", NULL, -1, 1048576, 0 },
     { "seed",            DAVROS_CFG_INT,    "generation", "Sampling seed (-1 = random)", NULL, -1, 9.2e18, 0 },
     { "system-prompt",   DAVROS_CFG_STRING, "generation", "Default system prompt", NULL, 0, 0, 0 },
+    { "repl-single-turn", DAVROS_CFG_BOOL,  "generation", "REPL: answer each line on its own, without earlier turns", NULL, 0, 0, 0 },
     { "stop",            DAVROS_CFG_LIST,   "generation", "Stop sequences", NULL, 0, 0, 0 },
     { "color",           DAVROS_CFG_STRING, "generation", "Terminal colour", "auto|always|never", 0, 0, 0 },
     { "log-level",       DAVROS_CFG_STRING, "generation", "Diagnostics on stderr at this level and above", "error|warn|info|debug", 0, 0, 0 },

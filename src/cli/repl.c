@@ -352,9 +352,10 @@ void run_repl(CliApp *app, Config *p, TransformerWeights *w,
     rw.p = p; rw.w = w; rw.mc = mc; rw.s = s; rw.t = t; rw.tp = tp;
     rw.args = args; rw.rag = rag; rw.draft = draft;
     /* A conversation needs a chat template to render its turns; raw
-     * prompts and --raw-prompt keep one line per prompt. */
+     * prompts, --raw-prompt and --repl-single-turn keep one line per
+     * prompt. */
     static ReplSession sess;
-    int multi_turn = t->chat_template && !args->raw_prompt && !draft;
+    int multi_turn = t->chat_template && !args->raw_prompt && !args->repl_single_turn && !draft;
     if (multi_turn && prefix_cache_init(&sess.pc, s->max_seq_len) == 0) rw.sess = &sess;
 
     char line[MAX_REPL_LINE];

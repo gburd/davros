@@ -10,7 +10,9 @@
 #     that prefills the whole conversation (no full prefill);
 #   - when the history would pass the context, the oldest turns are left
 #     out with a notice and the REPL goes on;
-#   - a bad name and a missing session are refused.
+#   - --repl-single-turn answers each piped line on its own;
+#   - a bad name (a relative or absolute path) and a missing session are
+#     refused, and nothing is written outside the sessions directory.
 # Usage: tests/e2e_repl_session.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_repl_session.sh <model.gguf>}"
@@ -57,6 +59,12 @@ repl "$TMP/ref.out" "$SYSTEM_TURN" "$Q2"
 ref=$(reply "$TMP/ref.out" 2)
 echo "$ref" | grep -qi zebulon && pass "the second turn sees the first: $ref" ||
     fail "the second turn lost the first: '$ref'"
+
+# 1a. --repl-single-turn: the second line does not see the first.
+REPL_ARGS="--repl-single-turn" repl "$TMP/one.out" "$SYSTEM_TURN" "$Q2"
+one=$(reply "$TMP/one.out" 2)
+[ -n "$one" ] && ! echo "$one" | grep -qi zebulon && pass "--repl-single-turn answers each line alone: $one" ||
+    fail "--repl-single-turn kept the first turn: '$one'"
 
 # 1b. /clear forgets it.
 repl "$TMP/clr.out" "$SYSTEM_TURN" "/clear" "$Q2"
@@ -109,8 +117,11 @@ grep -q "\[Session\] left out the [0-9]* oldest messages to fit the 512-token co
     fail "no reply after the drop"
 
 # 4. Bad names and missing sessions.
-repl "$TMP/c.out" "/save ../x" "/load nope"
-grep -q "name: letters" "$TMP/c.out" && pass "a path in the name is refused" || fail "bad name accepted"
+repl "$TMP/c.out" "$SYSTEM_TURN" "/save ../../esc1" "/save $TMP/esc2" "/load ../x" "/load nope"
+[ "$(grep -c "name: letters" "$TMP/c.out")" -eq 3 ] && pass "relative and absolute paths in a name are refused" ||
+    fail "bad names accepted: $(grep -c "name: letters" "$TMP/c.out") of 3 refused"
+if find "$TMP" -name 'esc*' | grep -q .; then fail "a session escaped: $(find "$TMP" -name 'esc*')"; else
+    pass "nothing written outside $DIR/sessions"; fi
 grep -q "no session 'nope'" "$TMP/c.out" && pass "a missing session is reported" || fail "missing session"
 
 echo "=== e2e_repl_session: $n_pass passed, $n_fail failed ==="
