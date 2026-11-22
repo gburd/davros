@@ -7,6 +7,7 @@
 #include "cuda/cu_kernels.h"
 
 #include <cuda_fp16.h>
+#include <mutex>
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -321,7 +322,16 @@ gemv_q8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, flo
 /* Weight rows per warp by input rows (DAVROS_CU_Q8_WR="a,b,c,d,e" for
  * R = 1, 2, 4, 8, 16 overrides, each 1, 2 or 4: tuning). */
 static int g_q8_wr[5] = { 1, 4, 4, 1, 2 };   /* L4 sweep, SmolLM2-1.7B, 2026-11-21 */
-static int g_q8_wr_read;
+
+static void q8_wr_read(void) {
+    const char *e = getenv("DAVROS_CU_Q8_WR");
+    for (int i = 0; e && *e && i < 5; i++) {
+        int v = atoi(e);
+        if (v == 1 || v == 2 || v == 4) g_q8_wr[i] = v;
+        e = strchr(e, ',');
+        e = e ? e + 1 : "";
+    }
+}
 
 template <int R>
 static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8_t *x, float *out, int n, int d,
@@ -334,16 +344,8 @@ static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8
 }
 
 extern "C" int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d, int rows, int acc) {
-    if (!g_q8_wr_read) {
-        g_q8_wr_read = 1;
-        const char *e = getenv("DAVROS_CU_Q8_WR");
-        for (int i = 0; e && *e && i < 5; i++) {
-            int v = atoi(e);
-            if (v == 1 || v == 2 || v == 4) g_q8_wr[i] = v;
-            e = strchr(e, ',');
-            e = e ? e + 1 : "";
-        }
-    }
+    static std::once_flag once;   /* two devices' threads may get here at once */
+    std::call_once(once, q8_wr_read);
     const uint8_t *wb = (const uint8_t *)w;
     const int8_t *x = (const int8_t *)xq;
     for (int r0 = 0; r0 < rows; r0 += CU_GEMV_MAX_ROWS) {

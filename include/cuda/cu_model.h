@@ -80,8 +80,6 @@ int cu_model_same_kernel_rows(const CuModel *m, int rows);
  * discard). Returns 0 or -1. For tests. */
 int cu_model_forward(CuModel *m, const DvStep *s, float *out);
 
-/* Tests: cuBLAS takes steps of at least rows rows (0: the default). */
-void cu_model_set_gemm_rows(CuModel *m, int rows);
 /* Tests: whether Q8_0 GEMVs round activations to 8 bits (on by default,
  * as the CPU's Q8_0 path; off: F32 activations). */
 void cu_model_set_q8_activations(CuModel *m, int on);

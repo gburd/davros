@@ -212,6 +212,10 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
         set_err(err, err_cap, "%s", "could not set up the CUDA stream, events or cuBLAS");
         if (d->blas) cublasDestroy(d->blas);
         cudaFree(d->blas_ws);
+        for (int i = 0; i < 2; i++) {
+            if (d->ev_start[i]) cudaEventDestroy(d->ev_start[i]);
+            if (d->ev_end[i]) cudaEventDestroy(d->ev_end[i]);
+        }
         if (d->stream) cudaStreamDestroy(d->stream);
         free(d);
         return NULL;
@@ -762,7 +766,6 @@ size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
     return (size_t)2 * (size_t)(l1 - l0) * (size_t)(head_width(cfg, mc) * cfg->n_kv_heads) * 2;
 }
 
-void cu_model_set_gemm_rows(CuModel *m, int rows) { if (m) m->gemm_rows = rows > 0 ? rows : CU_GEMM_ROWS; }
 void cu_model_set_graphs(CuModel *m, int on) { if (m) m->graphs_on = on; }
 void cu_model_set_q8_activations(CuModel *m, int on) { if (m) m->q8_act = on; }
 
