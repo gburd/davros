@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-22 — Served models: round-2 review fixes (wip/w2-mm)
+
+- Unload no longer waits: `ModelLoaderOps.unload` may return MODEL_UNLOAD_DEFERRED; the
+  served-model unload sends the engine its stop and parks the model on
+  `ApiContext.models_retired`; the engine's clean DOWN (root `on_child_down`) wakes the
+  keeper, whose sweep frees it (`served_models_collect`) and calls `model_registry_unloaded`.
+  Bytes stay counted (`used_bytes`, `pending_bytes`) until then; a load waiting for room
+  waits up to 10 s off the loop, calling `ops.collect`.
+- On-demand loads (`chat_job_model`) run on the blocking pool. The keeper is a TRANSIENT app
+  child ("models-keeper"); `ApiContext.models_gate` covers every model load/unload/sweep on
+  the pool and is drained in `server_teardown` before any model is freed.
+- Routing: a file in --models-dir that fails to load answers its 409/422; with served models
+  an unknown name is a 404 (`features.models.unknown_model`); token ids are checked against
+  the resolved model (`request_ids_check`).
+- `/load` models_running / models_waiting; dialects copy the chat route's extensions.
+- Tests: e2e_models 20 (budget-for-one eviction, SIGTERM during swaps xN, failed loads,
+  ids, /load), test_model_registry deferred unload, e2e_dialects extension 400s.
+
 ### 2026-11-22 — Several models in one server (wip/w2-mm, ROADMAP 2.13 / 3.14)
 
 - `api/served_model.{h,c}`: model_registry's loader. A model = LoadedModel + its tokenizer +
