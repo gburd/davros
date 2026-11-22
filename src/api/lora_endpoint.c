@@ -2,6 +2,7 @@
  * api/lora_endpoint.c — see api/lora_endpoint.h.
  */
 #include "api/lora_endpoint.h"
+#include "api/api_info.h"
 #include "api/json_fields.h"
 #include "api/json_write.h"
 
@@ -40,12 +41,15 @@ int api_lora_resolve(ApiContext *ctx, const ChatRequest *req, const LoRAWeights 
         *why = "no LoRA adapter of that name is loaded (GET /v1/lora lists them)";
         return 404;
     }
-    /* Step 2: "model": "<name>" or "<anything>:<name>". */
+    /* Step 2: "model": "<anything>:<name>" or "<name>". The served
+     * model's own id is the base model (vLLM's rule), not the default. */
     const char *m = req->model;
+    if (strcmp(m, api_model_id(ctx)) == 0) return 0;
     const char *colon = strrchr(m, ':');
     if (colon && colon[1]) *out = lora_registry_acquire(r, colon + 1);
     if (!*out && m[0]) *out = lora_registry_acquire(r, m);
-    /* Step 3: else the default adapter, if any. */
+    /* Step 3: any other "model" (clients send what they were configured
+     * with) runs the default adapter, if any. */
     if (!*out) *out = lora_registry_acquire(r, NULL);
     return 0;
 }

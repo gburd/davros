@@ -564,7 +564,8 @@ static int handle_tokenize(Conn *c, const char *body_start, size_t body_len, Api
 }
 
 /* POST /v1/lora/load (unload = 0) and /v1/lora/unload: a load reads the
- * file on the blocking pool. */
+ * file on the blocking pool; an unload only unlinks (the registry frees
+ * the weights on the pool). */
 static int pool_lora(void *arg) {
     PoolCall *p = (PoolCall *)arg;
     ApiContext *ctx = (ApiContext *)p->ctx;

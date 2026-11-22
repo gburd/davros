@@ -81,6 +81,28 @@ static int table_remove(ModelRegistry *r, int i) {
     return 0;
 }
 
+/* Under wmu: takes idle entry i (only the table's reference) out of the
+ * table and retires it. The table's reference is claimed first (refs 1 ->
+ * 0), which a lookup can no longer undo: a request that took the model
+ * since the caller looked keeps it, and this returns 0 so the caller picks
+ * another. Returns 1 when taken out, 0 when busy, -1 out of memory. */
+static int table_evict(ModelRegistry *r, int i) {
+    ModelTable *t = table_get(r);
+    ModelTable *n = table_new(t->n - 1);
+    if (!n) return -1;
+    ModelEntry *e = t->e[i];
+    int one = 1;
+    if (!atomic_compare_exchange_strong(&e->refs, &one, 0)) {
+        free(n);
+        return 0;
+    }
+    for (int k = 0, j = 0; k < t->n; k++)
+        if (k != i) n->e[j++] = t->e[k];
+    table_publish(r, n);
+    xtc_rcu_retire(e, entry_free_cb);
+    return 1;
+}
+
 int model_registry_init(ModelRegistry *r, const ModelLoaderOps *ops, size_t budget_bytes) {
     memset(r, 0, sizeof(*r));
     r->ops = *ops;
@@ -195,7 +217,9 @@ static int make_room(ModelRegistry *r, size_t need, const char *keep_name) {
             if (atomic_load(&r->used_bytes) == before) return 0;
             continue;
         }
-        if (table_remove(r, v) != 0) return 0;
+        int got = table_evict(r, v);
+        if (got < 0) return 0;
+        if (got == 0) continue;   /* a request took it: look again */
         atomic_fetch_add(&r->evictions, 1);
         model_registry_reclaim(r);
     }
@@ -297,7 +321,7 @@ int model_registry_expire(ModelRegistry *r, int64_t now_ns, int64_t keep_alive_n
     for (int i = 0; i < table_get(r)->n;) {
         const ModelEntry *e = table_get(r)->e[i];
         if (!e->pinned && atomic_load(&e->refs) == 1 &&
-            now_ns - atomic_load(&e->last_used_ns) >= keep_alive_ns && table_remove(r, i) == 0) {
+            now_ns - atomic_load(&e->last_used_ns) >= keep_alive_ns && table_evict(r, i) == 1) {
             n++;
             continue;
         }

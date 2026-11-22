@@ -36,10 +36,12 @@ int api_vocab_size(const ApiContext *ctx) {
     return n;
 }
 
-static const char *model_id(const ApiContext *ctx) {
+const char *api_model_id(const ApiContext *ctx) {
     const char *id = ctx ? ctx->server_config.model_id : NULL;
     return (id && id[0]) ? id : "local-model";
 }
+
+static const char *model_id(const ApiContext *ctx) { return api_model_id(ctx); }
 
 static int vision_enabled(const ApiContext *ctx) {
     return ctx && ctx->server_config.vision_path && ctx->server_config.proj_path;

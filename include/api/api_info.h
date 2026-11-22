@@ -29,4 +29,8 @@ int api_max_tokens_limit(const ApiContext *ctx);
  * embedding table has rows past the tokenizer's list). 0 without a model. */
 int api_vocab_size(const ApiContext *ctx);
 
+/* The id /v1/models reports for the served model (the file's basename, or
+ * "local-model"). */
+const char *api_model_id(const ApiContext *ctx);
+
 #endif /* TN_API_INFO_H */

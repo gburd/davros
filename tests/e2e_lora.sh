@@ -156,6 +156,16 @@ c5=$(ask g2 1 "$ID" ',"lora":"gamma"')
 kill -0 "$SERVER_PID" 2>/dev/null && pass "server still up" || fail "server died: $(tail -3 "$TMP/server.log")"
 stop_server
 
+# A default adapter (a bare --lora path): "model" naming the served model
+# runs the base model (vLLM), any other unknown "model" the default.
+start_server --lora "$TMP/loras/beta.lora.bin" || exit 1
+ask d1 1 "$ID" > /dev/null
+ask d2 1 "gpt-4o" > /dev/null
+[ "$(content "$TMP/d1.json")" = "$a" ] && [ "$(content "$TMP/d2.json")" = "$c" ] \
+    && pass "with a default adapter: \"model\": \"<id>\" is the base model, \"gpt-4o\" the default" \
+    || fail "default adapter: id gave $(content "$TMP/d1.json" | head -c 50), other gave $(content "$TMP/d2.json" | head -c 50)"
+stop_server
+
 # E2E_LORA_DEVICE=vulkan:1: a server whose model runs on the device applies
 # no adapter, so a run-time load is refused, as --lora at startup is.
 if [ -n "${E2E_LORA_DEVICE:-}" ]; then

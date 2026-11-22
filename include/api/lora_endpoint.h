@@ -6,10 +6,11 @@
  * 2026-11-21).
  *
  * A request picks its adapter by name, as vLLM does: "model": "<name>" or
- * "<served model>:<name>", or a "lora": "<name>" field. A "model" that names
- * no adapter (the served model's own id, "local", anything else) runs the
- * default adapter, if any: OpenAI clients send whatever model string they
- * were configured with. A "lora" name that is not loaded is a 404.
+ * "<served model>:<name>", or a "lora": "<name>" field. "model" equal to the
+ * served model's id (/v1/models) runs the base model, as in vLLM. Any other
+ * "model" that names no adapter ("local", "gpt-4o", ...) runs the default
+ * adapter, if any: OpenAI clients send whatever model string they were
+ * configured with. A "lora" name that is not loaded is a 404.
  *
  * POST /v1/lora/load   {"name": "...", "path": "<file>"}: loads a .lora.bin
  *                      file from --lora-dir (a bare file name: no '/', no

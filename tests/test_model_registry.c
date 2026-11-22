@@ -192,6 +192,52 @@ static void test_swap_under_readers(void) {
     TEST_ASSERT(atomic_load(&g_live) == 0, "all unloaded");
 }
 
+/* Readers keep taking and dropping a and b while loads of c each need
+ * exactly one of them evicted. A reader that takes the chosen model after
+ * the writer picked it must not make the writer evict the other one too
+ * (the taken model's bytes stay counted until its holder lets go). */
+typedef struct { ModelRegistry *r; atomic_int *stop; } HammerArg;
+
+static void *hammer(void *p) {
+    HammerArg *a = (HammerArg *)p;
+    unsigned k = 0;
+    while (!atomic_load(a->stop)) {
+        ModelEntry *e = model_registry_acquire(a->r, (k++ & 1) ? "a" : "b");
+        model_registry_release(e);
+    }
+    return NULL;
+}
+
+static void test_evict_under_readers(void) {
+    ModelRegistry r;
+    TEST_ASSERT(model_registry_init(&r, &k_ops, 20) == MODEL_REG_OK, "init with room for two");
+    char why[160];
+    atomic_int stop;
+    atomic_init(&stop, 0);
+    enum { NR = 3, ROUNDS = 2000 };
+    pthread_t th[NR];
+    HammerArg ha = { &r, &stop };
+    int extra = 0, refused = 0;
+    TEST_ASSERT(model_registry_load(&r, "a", "m:10", 0, why, sizeof(why)) == 0 &&
+                model_registry_load(&r, "b", "m:10", 0, why, sizeof(why)) == 0, "a and b");
+    for (int i = 0; i < NR; i++) pthread_create(&th[i], NULL, hammer, &ha);
+    for (int i = 0; i < ROUNDS; i++) {
+        long long ev = atomic_load(&r.evictions);
+        if (model_registry_load(&r, "c", "m:10", 0, why, sizeof(why)) != 0) { refused++; continue; }
+        if (atomic_load(&r.evictions) - ev > 1) extra++;
+        /* Put the evicted one back (c goes first to make room). */
+        (void)model_registry_unload(&r, "c");
+        model_registry_reclaim(&r);
+        (void)model_registry_load(&r, "a", "m:10", 0, why, sizeof(why));
+        (void)model_registry_load(&r, "b", "m:10", 0, why, sizeof(why));
+    }
+    atomic_store(&stop, 1);
+    for (int i = 0; i < NR; i++) pthread_join(th[i], NULL);
+    if (extra || refused) printf("    %d loads evicted two, %d refused\n", extra, refused);
+    TEST_ASSERT(extra == 0, "a load that needs one eviction never makes two");
+    model_registry_fini(&r);
+}
+
 /* Two threads reclaim at once (the server's keep-alive sweep and a load's
  * make_room). Each reclaim advances the xtc_rcu epoch twice; a lost
  * advance (two synchronizers' load + store interleaved) shows as a
@@ -226,6 +272,7 @@ int main(void) {
     RUN_TEST(test_budget_lru_pinned);
     RUN_TEST(test_swap_and_expire);
     RUN_TEST(test_swap_under_readers);
+    RUN_TEST(test_evict_under_readers);
     RUN_TEST(test_concurrent_reclaim);
     free_dead();
     TEST_SUMMARY();

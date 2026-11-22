@@ -4,6 +4,8 @@
 #include "engine/lora_registry.h"
 
 #include <xtc.h>
+#include <xtc_blocking.h>
+#include <xtc_proc.h>
 #include <xtc_sync.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +25,20 @@ static void unlock(LoraRegistry *r) { (void)xtc_amutex_unlock(r->mu); }
 static void entry_free(LoraEntry *e) {
     lora_free(&e->w);
     free(e);
+}
+
+static int entry_free_job(void *p) {
+    entry_free((LoraEntry *)p);
+    return 0;
+}
+
+/* Frees an entry nothing references. On a libxtc proc (the server loop)
+ * the free goes to the blocking pool: a rank-64 adapter on a 7B model is
+ * hundreds of MB of arrays. Off a loop, or when the pool refuses it, it is
+ * freed here. */
+static void entry_drop(LoraEntry *e) {
+    if (!xtc_pid_is_none(xtc_self()) && xtc_blocking_submit(entry_free_job, e) == XTC_OK) return;
+    entry_free(e);
 }
 
 /* Drops one reference (under the lock); returns the entry when that was
@@ -146,7 +162,7 @@ int lora_registry_unload(LoraRegistry *r, const char *name) {
         if (r->def == e) r->def = NULL;
         gone = unref_locked(e);
         unlock(r);
-        if (gone) entry_free(gone);
+        if (gone) entry_drop(gone);
         return 0;
     }
     unlock(r);
@@ -168,7 +184,7 @@ void lora_registry_release(LoraRegistry *r, const LoRAWeights *w) {
     lock(r);
     LoraEntry *gone = unref_locked(e);
     unlock(r);
-    if (gone) entry_free(gone);
+    if (gone) entry_drop(gone);
 }
 
 int lora_registry_count(LoraRegistry *r) {

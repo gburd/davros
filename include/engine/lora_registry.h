@@ -11,7 +11,9 @@
  * is freed, so the weights stay valid for every forward pass the job runs
  * (the device thread reads them through RunState.active_lora). Unloading
  * takes the name away at once (no new request finds it) and frees the
- * weights when the last request holding them lets go.
+ * weights when the last request holding them lets go: on the blocking pool
+ * when that happens on a libxtc proc, so the server loop never frees
+ * hundreds of MB.
  *
  * One adapter may be the default: requests that name none run it (a bare
  * `--lora path`, as before multi-LoRA). All functions are safe from any
