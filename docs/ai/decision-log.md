@@ -4,6 +4,20 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-22 — Wave 2 serving: TLS, priority, replay, batch
+
+- TLS through `xtc_tls`, linked when pkg-config finds OpenSSL; release binaries ship without it
+  (no libssl dependency), and `--version` and `/v1/config` (`tls_available`) say which.
+- `priority` is strict with no aging and any client may set it, as in vLLM; no clamp until
+  someone needs one.
+- Tool-call replay keeps a turn's sampled text, bounded and scoped to the API key; a turn that
+  reasoned is left to the chat template (Qwen3 renders earlier reasoning only when the client
+  sends it back, DeepSeek V3.1 drops it), at the cost of that turn's cache hit.
+- `davros batch` runs the in-process server under a random 256-bit key only its own client
+  sends, with config writes off, rather than an AF_UNIX socket: the listener and `conn_io` are
+  TCP-only, and a key also works on Windows.
+- `cache_salt` goes into a SHA-256, so a tenant cannot pick a salt that collides with another's.
+
 ### 2026-11-21 — Wave 1: the CLI on the engine, new families, embeddings, GPU coverage
 
 - Every CLI mode runs on a libxtc app through the server's engine and device worker

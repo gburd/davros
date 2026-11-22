@@ -131,6 +131,15 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   inputs and 65536 tokens per request; `--embed` prints a text's vector
 - OpenAI `/v1/responses` (with `previous_response_id`) and Anthropic `/v1/messages`; a stored
   response is read back only by its random id and with the API key that stored it
+  (`GET /v1/responses/{id}`); a tool call the model made is replayed byte for byte on the next
+  turn, so the prefix cache hits
+- HTTPS with `--tls-cert`/`--tls-key` in builds with OpenSSL 3 (release binaries have none;
+  `davros --version` says); the server listens on 127.0.0.1 only
+- Operations: `timings` in every response, `GET /load` for load balancers, request `priority`,
+  `cache_salt` to keep tenants' cached prompts apart, and `davros batch in.jsonl out.jsonl` for
+  OpenAI batch files
+- Activation steering on the CPU: llama.cpp control vectors (`--control-vector`) and a
+  per-request `steering` field
 - Thinking models: the `<think>` block comes back as `reasoning_content`
   (`--reasoning-format deepseek`, the default; `none` leaves it in `content`), and
   `--reasoning-budget N` closes it after N tokens

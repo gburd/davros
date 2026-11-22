@@ -98,7 +98,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Deterministic simulation, fault injection | N | N | N | N | N | Y | |
 | Bounded queue, connection cap, slow-client isolation | P | P | P | P | N | Y | |
 | Capability eval harness | P (lm-eval) | P | P | P (perplexity) | Y | P (perplexity, golden) | 1.8 |
-| Activation steering | N | N | N | Y (control vectors) | Y | N | 3.16 |
+| Activation steering | N | N | N | Y (control vectors) | Y | Y (control vectors, CPU) | 3.16 |
 
 ### Models davros cannot run yet
 
@@ -495,8 +495,10 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     prompt stays byte-identical and the prefix cache hits (ds4 §4.11). The map is bounded. (M)
     (**2026-11-18**: `/v1/responses` with `previous_response_id`, stored under 128-bit random
     ids and readable only with the API key that stored them, and `/v1/messages`, each failing
-    a stream in its own event shape. Open: exact tool-call replay, `GET /v1/responses/{id}`,
-    Anthropic's `thinking.budget_tokens` mapped to `--reasoning-budget`.)
+    a stream in its own event shape. **Done 2026-11-22**: exact tool-call replay (the sampled
+    text of a tool-call turn, bounded and scoped to the API key; turns that reasoned are left to
+    the chat template), `GET /v1/responses/{id}`, Anthropic `thinking.budget_tokens` mapped to the
+    reasoning budget.)
 13. (**reconnect and replay done 2026-11-15**, 60f1120: a dead or hung worker is reconnected
     with backoff for `--remote-retry-s`, the tokens so far are replayed, and the output equals an
     uninterrupted run's. Open: several prefill chunks in flight, 16/8-bit activations.)
@@ -519,10 +521,15 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     restart, slots reload from checkpoints instead of prefilling again. Extends 3.3b, and the
     REPL and `/agent` gain session save and resume on the same store. (M)
 16. **Activation steering:** llama.cpp-style control vectors and ds4's per-layer direction
-    (`y -= scale * d * dot(d, y)`), per request, without rebuilding the KV. (S)
+    (`y -= scale * d * dot(d, y)`), per request, without rebuilding the KV. (S) (**done
+    2026-11-22 on the CPU**: `--control-vector`, `--control-vector-scaled`, a layer range, add and
+    project modes, a per-request `steering` field; scale 0 equals no vector bit for bit. The GPU,
+    `--remote-layers`, MLA, Qwen3.5 and Nemotron-H refuse it.)
 17. **Operations:** per-request timing in the response, `/load` for load balancers, KV block
     events for an external router, a `davros batch` CLI for offline batch files, request
-    `priority`, `cache_salt` and `session_id`. (S each)
+    `priority`, `cache_salt` and `session_id`. (S each) (**2026-11-22**: `timings`, `GET /load`,
+    `priority` (strict, no aging, any client may set it), `cache_salt` in all three caches and
+    `davros batch` done. Open: KV block events, `session_id`.)
 18. **Batch invariance as a contract:** output identical whatever else is in the batch, on
     every kernel and device (the Q8_0 kernels are block-exact since 2026-11-14; Q5_0/Q5_1 and
     the GPU are not yet). A test runs each request alone and mixed. (M)
@@ -534,6 +541,11 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     runs of one server can differ. Text that is the same from run to run needs a fixed
     `--placement`; a placement decision that does not move with probe noise is open.)
 19. **TLS** with `xtc_tls`, when the owner puts it in scope (decision 2026-11-08). (S)
+    (**done 2026-11-22**: `--tls-cert`/`--tls-key`, TLS 1.2 and 1.3, SSE over TLS, the handshake
+    on the request fiber under `--client-timeout`; about 0.57 ms per handshake on floki, no c16
+    cost. Builds with OpenSSL when pkg-config finds it; release binaries ship without it and
+    `--version` says which. Open: keep-alive, kTLS, and a bind-address option so HTTPS is useful
+    off-host.)
 
 Not planned: prefill/decode disaggregation across machines (vLLM documents that it does not
 raise throughput; survey §1.1), expert parallel and elastic EP, TPU support. Splitting prefill
