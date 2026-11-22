@@ -120,6 +120,7 @@
   through `xtc_proc_recovery_track` after a fault or kill. Keep-alive stays off (Connection: close),
   so each request pays a handshake.
 - tests/e2e_tls.sh (11 checks). main.c: a failed start exits 1.
+
 ### 2026-11-21 — Valid UTF-8 in every streamed chunk (wip/w2-utf8)
 
 - `TnUtf8Hold` / `tn_utf8_hold_emit` (tokenizer/unicode.c): incremental detokenization that
@@ -158,6 +159,7 @@
   RSS and 8.8 -> 46.7 tok/s on floki (llama.cpp 51.1).
 - x86: the Q8_0 activation kernels use AVX-VNNI (VEX vpdpbusd) on CPUs without AVX-512
   (floki), and the Q8_0 tokens GEMM claims its tiles in chunks.
+
 ### 2026-11-20 — Embeddings: encoders, pooling, /v1/embeddings, --embed (wip/w1-models)
 
 - `bert` / `nomic-bert` load into `TransformerWeights.enc` (`weights_from_gguf_encoder`),

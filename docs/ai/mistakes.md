@@ -27,6 +27,7 @@
 - R3 (Q4_K_M "differs run to run on the RTX") was `--placement auto` choosing data mode in one
   run from start-up timings: that run served requests on the CPU. Pin `--placement single`
   in any GPU identity test.
+
 ### 2026-11-21 — A request killed mid-handshake leaked its TLS session
 
 - `conn_tls_accept` attached the session to the fd table only after the handshake, and the
@@ -136,6 +137,7 @@
   26). Fix: repack only when `TN_HAS_AVX2`.
 - Prevention: a load-time layout choice must check that the layout has a fast kernel on the
   build that chooses it.
+
 ### 2026-11-21 — One /v1/embeddings request could hold the engine for minutes
 
 - The request had no cap on its total tokens, ran as an exclusive job, and
