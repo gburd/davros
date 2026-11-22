@@ -307,6 +307,32 @@ else
 fi
 stop_server
 
+# --engines 2 x --parallel 4 has 8 slots: 6 requests at once must all run,
+# however their prefixes hash (a full engine sends the rest to the other),
+# with no queue to hide a refusal.
+start_server "$MODEL" --parallel 4 --engines 2 --threads 4 || exit 1
+codes=''
+for round in $(seq 1 10); do
+    pids=''
+    for i in $(seq 1 6); do
+        curl -s -o /dev/null -w '%{http_code}\n' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+            -H "Content-Type: application/json" \
+            -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Round $round question $i: name a colour\"}],\"max_tokens\":24,\"temperature\":0}" \
+            > "$TMP/rt$round-$i.code" &
+        pids="$pids $!"
+    done
+    # shellcheck disable=SC2086  # a list of pids
+    wait $pids
+    codes="$codes $(cat "$TMP"/rt"$round"-*.code | tr '\n' ' ')"
+done
+n200=$(echo "$codes" | tr ' ' '\n' | grep -c '^200$')
+if [ "$n200" = "60" ]; then
+    pass "--engines 2 x --parallel 4: 6 requests at once, 10 rounds, 60 x 200"
+else
+    fail "--engines 2 x --parallel 4: $n200 of 60 got 200 ($codes)"
+fi
+stop_server
+
 # --- Fallback: a model the batched forward cannot run stays sequential. ---
 if [ -n "$FALLBACK_MODEL" ]; then
     start_server "$FALLBACK_MODEL" --parallel $N || exit 1

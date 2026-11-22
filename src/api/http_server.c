@@ -440,25 +440,56 @@ static EngineShared *engine_at(ApiContext *ctx, int k) {
     return k == 0 ? &ctx->engine : &ctx->xeng[k - 1].sh;
 }
 
+/* The prefix key's length in bytes when there are no chat messages
+ * (/v1/completions, a model without a chat template): a rendered prompt
+ * starts with the system prompt and the first turn, which every later turn
+ * of the conversation repeats. */
+#define ENGINE_PREFIX_KEY_BYTES 512
+
 /* The engine among n whose cache most likely holds the job's prefix: the
- * one its first user message hashes to, so every turn of a conversation
- * lands on one engine. */
+ * one its first user message hashes to (or the first bytes of its prompt
+ * when there are no messages), so every turn of a conversation lands on
+ * one engine. */
 static int engine_by_prefix(const EngineJob *job, int n) {
-    const char *key = job->prompt;
     for (int i = 0; i < job->gp.n_messages && job->gp.contents; i++)
-        if (job->gp.roles && strcmp(job->gp.roles[i], "user") == 0) { key = job->gp.contents[i]; break; }
-    return (int)(rng_seed_from_string(key) % (unsigned long long)n);
+        if (job->gp.roles && strcmp(job->gp.roles[i], "user") == 0)
+            return (int)(rng_seed_from_string(job->gp.contents[i]) % (unsigned long long)n);
+    unsigned long long h = 1469598103934665603ULL;   /* FNV-1a */
+    for (int i = 0; job->prompt && job->prompt[i] && i < ENGINE_PREFIX_KEY_BYTES; i++)
+        h = (h ^ (unsigned char)job->prompt[i]) * 1099511628211ULL;
+    return (int)(h % (unsigned long long)n);
 }
 
-/* The engine a job goes to: every admission asks this, and the job's
- * cancels and restart waits follow its answer, so a different policy (per
- * model, per load) goes here. Exclusive jobs (best-of, tree search, images,
- * embeddings) use the server's own run state, so they run on engine 0;
- * batched ones go by prefix. */
-static EngineShared *engine_for_job(ApiContext *ctx, const EngineJob *job) {
+/*
+ * The engine a job goes to, as an index for engine_at(). Every admission
+ * asks this, and the job's cancels and restart waits follow its answer, so
+ * a different policy (per model, per load) goes here. Exclusive jobs
+ * (best-of, tree search, images, embeddings) use the server's own run
+ * state, so they run on engine 0. A batched one goes to the engine its
+ * prefix hashes to while that engine has a free slot for its `units`
+ * choices; otherwise to the least loaded engine (the hashed one on a tie),
+ * since a cache hit is worth less than a 429 or a wait in a queue while
+ * another engine idles. The units count as that engine's load until
+ * engine_unroute() gives them back; *units is set to 0 when nothing was
+ * charged (one engine, an exclusive job).
+ */
+static int engine_for_job(ApiContext *ctx, const EngineJob *job, int *units) {
     int n = engines_n(ctx);
-    if (n == 1 || job->kind != ENGINE_JOB_BATCHED) return &ctx->engine;
-    return engine_at(ctx, engine_by_prefix(job, n));
+    if (n == 1 || job->kind != ENGINE_JOB_BATCHED) { *units = 0; return 0; }
+    int h = engine_by_prefix(job, n), k = h;
+    if (atomic_load(&ctx->engine_load[h]) + *units > engine_at(ctx, h)->capacity) {
+        for (int i = 0; i < n; i++)
+            if (atomic_load(&ctx->engine_load[i]) < atomic_load(&ctx->engine_load[k])) k = i;
+        if (k != h) atomic_fetch_add(&ctx->engine_moved, 1);
+    }
+    atomic_fetch_add(&ctx->engine_load[k], *units);
+    atomic_fetch_add(&ctx->engine_routed[k], 1);
+    return k;
+}
+
+/* Gives back the units engine_for_job() charged to engine k. */
+static void engine_unroute(ApiContext *ctx, int k, int units) {
+    if (units > 0) atomic_fetch_sub(&ctx->engine_load[k], units);
 }
 
 /* The engine's position in app_thread_main's child array. */
@@ -1561,6 +1592,7 @@ typedef struct ChatOut {
     Conn        *c;
     ApiContext  *ctx;
     EngineShared *esh;             /* the engine its jobs go to (engine_for_job) */
+    int          eng_k, eng_units; /* its index and the load charged to it (engine_unroute) */
     ChatChoice  *ch;               /* prompts x n choices */
     int          n;
     int          n_prompts;        /* /v1/completions prompts (1 for chat) */
@@ -2533,7 +2565,9 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     snprintf(c->id, sizeof(c->id), "%s", cj->job.public_id);   /* xtc_proc_userdata */
     (void)xtc_proc_set_label(c->id);   /* /debug/procs, xtc_dump, the tail's LABEL event */
 
-    o->esh = engine_for_job(ctx, &cj->job);
+    o->eng_units = o->n;
+    o->eng_k = engine_for_job(ctx, &cj->job, &o->eng_units);
+    o->esh = engine_at(ctx, o->eng_k);
     xtc_pid_t eng = engine_lookup(o->esh);
     uint64_t eref = 0;
     /* No engine yet (it has not started), or a dead one (it is restarting:
@@ -2997,7 +3031,8 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
     job->requester = xtc_self();
     snprintf(job->public_id, sizeof(job->public_id), "embd-%llx", (unsigned long long)xtc_clock_mono());
     gen_params_default(&job->gp);
-    EngineShared *esh = engine_for_job(ctx, job);
+    int units = 0;
+    EngineShared *esh = engine_at(ctx, engine_for_job(ctx, job, &units));
     xtc_pid_t eng = engine_lookup(esh);
     uint64_t eref = 0;
     if (xtc_pid_is_none(eng) && atomic_load(&ctx->running))
@@ -3090,6 +3125,7 @@ static void request_release(void *arg) {
     Conn *c = (Conn *)arg;
     ChatOut *o = c->chat;
     if (o) {
+        if (o->esh) engine_unroute(o->ctx, o->eng_k, o->eng_units);
         if (o->msg) xtc_free(o->msg);
         for (int i = 0; o->ch && i < o->n; i++) {
             ChatChoice *ch = &o->ch[i];

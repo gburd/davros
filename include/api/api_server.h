@@ -72,6 +72,12 @@ typedef struct {
     int             n_engines;
     int             engine_threads;
     struct ApiEngine *xeng;           /* [n_engines - 1], made by api_server_start */
+    /* Choices each engine holds or queues, as the router counts them
+     * (engine_for_job reads it; the request adds its choices once routed
+     * and takes them off in request_release). */
+    atomic_int      engine_load[DAVROS_ENGINES_MAX];
+    atomic_llong    engine_routed[DAVROS_ENGINES_MAX];   /* requests routed, ever */
+    atomic_llong    engine_moved;     /* routed away from a full hashed engine */
     /* Phase 21.5: which tokens currently sit in run_state's KV cache, so the
      * next request can skip its shared prefix. Used by exclusive jobs on the
      * device thread; process-lifetime like the rest. */
