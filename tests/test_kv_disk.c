@@ -10,7 +10,8 @@
  *     the budget covers both;
  *   - a checkpoint matches only under its request key (adapter, salt), and
  *     only a model of the same file identity and RoPE settings; steered KV
- *     has no disk key.
+ *     has no disk key;
+ *   - puts waiting for the disk are capped in bytes (kvstore_reserve).
  */
 #include "test_harness.h"
 #include "kv_cache/kv_disk.h"
@@ -321,6 +322,24 @@ static void test_keys(void) {
     TEST_ASSERT(kvstore_key(st, &kst) != 0, "steered KV has no disk key (not persisted)");
 }
 
+static void test_inflight_cap(void) {
+    KvStore k;
+    KvDiskModel m = model(7);
+    kvstore_init(&k, g_dir, 1 << 20, &m, 1);
+    TEST_ASSERT(k.inflight_cap == KVSTORE_INFLIGHT_CAP, "the default cap");
+    k.inflight_cap = 100;
+    TEST_ASSERT(kvstore_reserve(&k, 500) == 0, "with nothing waiting one put is taken, whatever its size");
+    TEST_ASSERT(kvstore_reserve(&k, 10) != 0 && atomic_load(&k.put_drops) == 1,
+                "beyond the cap a put is dropped and counted");
+    kvstore_release(&k, 500);
+    TEST_ASSERT(kvstore_reserve(&k, 60) == 0 && kvstore_reserve(&k, 40) == 0, "up to the cap");
+    TEST_ASSERT(kvstore_reserve(&k, 1) != 0 && atomic_load(&k.put_drops) == 2, "one byte over");
+    kvstore_release(&k, 60);
+    TEST_ASSERT(kvstore_reserve(&k, 60) == 0, "a written put makes room");
+    TEST_ASSERT_EQ((int)atomic_load(&k.inflight), 100, "the bytes waiting");
+    kvstore_fini(&k);
+}
+
 int main(void) {
     const char *t = getenv("TMPDIR");
     snprintf(g_dir, sizeof(g_dir), "%s/kvdisk-XXXXXX", t && *t ? t : "/tmp");
@@ -330,6 +349,7 @@ int main(void) {
     test_corrupt();
     test_two_stores();
     test_keys();
+    test_inflight_cap();
     rmdir(g_dir);
     TEST_SUMMARY();
 }

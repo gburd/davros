@@ -47,6 +47,9 @@ static int on_init(void *state) {
     kv_disk_close(k->disk);   /* a killed predecessor's index (it ran no terminate) */
     k->disk = NULL;
     k->engine_ref = 0;
+    /* What a killed predecessor's mailbox held is gone with it, unwritten
+     * and unreleased. */
+    atomic_store(&k->inflight, 0);
     if (kv_disk_open(&k->disk, k->dir, k->budget, &k->model) != 0) {
         DLOG_ERROR("[kv-disk] cannot use {}: KV checkpoints are off", k->dir);
         k->disk = NULL;
@@ -72,6 +75,7 @@ static int on_cast(void *state, const void *msg, size_t sz) {
     (void)xtc_mask_enter();
     if (k->disk && kv_disk_put(k->disk, m.c, now_s()) == 0) atomic_fetch_add(&k->puts, 1);
     else atomic_fetch_add(&k->put_drops, 1);
+    kvstore_release(k, (uint64_t)m.c->n_tokens * kv_disk_bytes_per_pos(&k->model));
     ckpt_free(m.c);
     if (k->disk) publish(k);
     (void)xtc_mask_leave();
@@ -140,6 +144,7 @@ int kvstore_init(KvStore *k, const char *dir, uint64_t budget_bytes, const KvDis
     k->budget = budget_bytes;
     if (m) k->model = *m;
     k->min_tokens = min_tokens > 0 ? min_tokens : 1;
+    k->inflight_cap = KVSTORE_INFLIGHT_CAP;
     k->child.size = sizeof(k->child);
     k->child.cb = &g_cb;
     k->child.state = k;
@@ -154,12 +159,25 @@ static int server(KvStore *k, xtc_pid_t *pid) {
     return kvstore_enabled(k) && k->reg && xtc_reg_get(k->reg, "kvstore", pid) == XTC_OK;
 }
 
-int kvstore_put(KvStore *k, KvDiskCkpt *c) {
-    xtc_pid_t pid;
+int kvstore_reserve(KvStore *k, uint64_t bytes) {
+    long long before = atomic_fetch_add(&k->inflight, (long long)bytes);
+    if (before <= 0 || (uint64_t)before + bytes <= k->inflight_cap) return 0;
+    atomic_fetch_sub(&k->inflight, (long long)bytes);
+    atomic_fetch_add(&k->put_drops, 1);
+    return -1;
+}
+
+void kvstore_release(KvStore *k, uint64_t bytes) { atomic_fetch_sub(&k->inflight, (long long)bytes); }
+
+/* Hands checkpoint c, whose bytes are reserved, to the server pid, which
+ * owns it from here (writes it, frees it, releases the bytes). Returns 0,
+ * or -1 when it was not taken (c freed, bytes released). */
+static int put_ckpt(KvStore *k, xtc_pid_t pid, KvDiskCkpt *c, uint64_t bytes) {
     KvPutMsg m = { 'P', c };
-    if (!c || !server(k, &pid) || xtc_svr_cast(pid, &m, sizeof(m)) != XTC_OK) {
+    if (xtc_svr_cast(pid, &m, sizeof(m)) != XTC_OK) {
         ckpt_free(c);
-        if (k) atomic_fetch_add(&k->put_drops, 1);
+        kvstore_release(k, bytes);
+        atomic_fetch_add(&k->put_drops, 1);
         return -1;
     }
     return 0;
@@ -203,17 +221,21 @@ int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *token
      * turn (the rewrites cost O(conversation) in total). */
     int held = held_prefix(k, pid, dk, tokens, n), fresh = n - held;
     if (fresh < k->min_tokens || (reason == KV_DISK_COLD && fresh * 4 < n)) return 0;
+    /* A burst of cold prompts would otherwise hold a heap copy of each
+     * one's KV until the disk catches up. */
+    const uint64_t bytes = (uint64_t)n * kv_disk_bytes_per_pos(&k->model);
+    if (kvstore_reserve(k, bytes) != 0) return -1;
     KvDiskCkpt *c = (KvDiskCkpt *)calloc(1, sizeof(*c));
-    if (!c) return -1;
+    if (!c) { kvstore_release(k, bytes); return -1; }
     c->n_tokens = n;
     c->reason = reason;
     c->kv_key = dk;
     c->tokens = (int *)malloc((size_t)n * sizeof(int));
     c->kv = (float *)malloc((size_t)n * kv_disk_bytes_per_pos(&k->model));
-    if (!c->tokens || !c->kv) { ckpt_free(c); return -1; }
+    if (!c->tokens || !c->kv) { ckpt_free(c); kvstore_release(k, bytes); return -1; }
     memcpy(c->tokens, tokens, (size_t)n * sizeof(int));
     kv_disk_gather(&k->model, s, 0, n, c->kv);
-    return kvstore_put(k, c);
+    return put_ckpt(k, pid, c, bytes);
 }
 
 int kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max) {

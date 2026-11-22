@@ -14,8 +14,8 @@
  *
  * Clients run on the device threads (plain OS threads: xtc_svr_call parks
  * them on a notify until the reply) or on procs:
- *   - kvstore_put: hand a checkpoint over (fire and forget, a cast); the
- *     server frees it after the write;
+ *   - kvstore_put_state: hand a checkpoint over (fire and forget, a cast);
+ *     the server frees it after the write;
  *   - kvstore_load: the K/V of the checkpoint sharing the longest token
  *     prefix, read in the server and copied into the caller's RunState by
  *     the caller (it owns the state).
@@ -44,9 +44,17 @@ typedef struct KvStore {
     xtc_svr_child_t child;
     /* Counters for /metrics and /v1/prompt_cache (any thread). */
     atomic_llong    puts, put_drops, loads, load_tokens;
+    /* Bytes of checkpoints handed over and not yet written (kvstore_reserve). */
+    atomic_llong    inflight;
+    uint64_t        inflight_cap;   /* KVSTORE_INFLIGHT_CAP; tests may lower it */
     atomic_int      entries;
     atomic_llong    bytes, evictions, corrupt;
 } KvStore;
+
+/* Puts beyond this many bytes waiting for the disk are dropped (each one
+ * is a heap copy of the prompt's KV until it is written), except that one
+ * put is always taken when none waits. */
+#define KVSTORE_INFLIGHT_CAP ((uint64_t)1 << 30)
 
 /* Before the app starts; dir NULL or "" leaves the store off (every call a
  * no-op). Returns 0. */
@@ -59,9 +67,13 @@ int  kvstore_enabled(const KvStore *k);
  * (TRANSIENT) under a supervisor whose registry is reg. */
 void kvstore_prepare(KvStore *k, xtc_reg_t *reg);
 
-/* Hands checkpoint c to the server, which owns it from here (frees tokens
- * and kv). Returns 0, or -1 when it was not taken (c is freed). */
-int  kvstore_put(KvStore *k, KvDiskCkpt *c);
+/* Accounts for a put of `bytes` about to be handed to the server: returns
+ * 0 when it fits under inflight_cap (or nothing waits), else -1 with
+ * put_drops counted. kvstore_release gives the bytes back once the server
+ * has written (or dropped) the checkpoint. Any thread; kvstore_put_state
+ * calls both. */
+int  kvstore_reserve(KvStore *k, uint64_t bytes);
+void kvstore_release(KvStore *k, uint64_t bytes);
 
 /* The disk key of KV computed under key k (the adapter's file hash and the
  * cache_salt), in *out. Returns 0, or -1 when such KV must not be
@@ -72,8 +84,9 @@ int  kvstore_key(KvKey k, uint64_t *out);
 /* Builds a checkpoint of s's positions [0, n), computed under key (tokens
  * copied) and puts it, unless it adds fewer than min_tokens positions to
  * the longest prefix a checkpoint already holds, or (KV_DISK_COLD) less
- * than a quarter of n (asked first, so no copy is made). Returns 0 (put
- * or not needed) or -1. */
+ * than a quarter of n (asked first, so no copy is made). Dropped (-1, a
+ * put_drop) when the checkpoints waiting for the disk already hold
+ * inflight_cap bytes. Returns 0 (put or not needed) or -1. */
 int  kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *tokens, int n,
                        int reason);
 

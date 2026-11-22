@@ -342,7 +342,10 @@ static int slot_grow(BatchCore *bc, Slot *sl, int n_pos) {
  * so (gen_session_kv_load). Returns the positions the slot now holds; the
  * blocks it took and did not fill go back. Runs on the boundary thread and
  * blocks it for the read: shortcut: the other slots' next step waits for
- * it; upgrade by fetching from the engine proc before the job is added. */
+ * it; upgrade by fetching from the engine proc before the job is added.
+ * The write side does the same: a cold prompt's checkpoint
+ * (kvstore_put_state from gen_session_consume) copies the prompt's KV and
+ * asks the store what it holds on this thread too. */
 static int slot_load_disk(BatchCore *bc, Slot *sl, BatchCoreJob *job, int matched) {
     if (!job->gp || !job->gp->kv_store) return matched;
     int n_known;
