@@ -51,6 +51,7 @@ typedef struct {
     int         *dprop;        /* [opt.spec_tokens] */
     int          n_dprop, d_want, d_known;
     int          sp_kept;      /* this step's drafts kept */
+    int          sp_draft;     /* this step: the job may draft (the policy counts it) */
 } Slot;
 
 /* One group of active jobs (groups 2: the layer pipeline). Its step moves
@@ -97,6 +98,7 @@ typedef struct {
      * device (engine/spec_policy.h), and the depth chosen for this step. */
     SpecPolicy spec;
     int        spec_depth;
+    int        spec_n;                     /* this step's drafting jobs: the policy's bucket */
 } Group;
 
 struct BatchCore {
@@ -992,15 +994,19 @@ static int plan(BatchCore *bc, int gi) {
     int n_order = 0, rows = 0, max_seqs = bc->opt.max_seqs > 0 ? bc->opt.max_seqs : n_slots;
     memset(count, 0, (size_t)n_slots * sizeof(int));
     /* Decode rows still to plan: draft rows never take one's place. And
-     * the draft depth that pays for this many decoding slots. */
+     * the draft depth that pays for this many drafting slots (a request
+     * with "speculative": false adds the same rows at every depth, so the
+     * policy compares depths by the drafters' tokens alone). */
     int decoders = 0, drafters = 0, prefill = 0;
     for (int i = gr->s0; i < gr->s1; i++) {
         Slot *sl = &bc->slots[i];
         sl->sp_kept = 0;
+        sl->sp_draft = 0;
         if (!sl->job || atomic_load(&sl->job->group) != gi || sl->job->g.done) continue;
         if (gen_session_needs_logits(&sl->job->g)) {
             decoders++;
-            drafters += bc->spec_ok && sl->job->g.gp->spec_tokens > 0;
+            sl->sp_draft = bc->spec_ok && sl->job->g.gp->spec_tokens > 0;
+            drafters += sl->sp_draft;
         } else {
             prefill = 1;
         }
@@ -1011,7 +1017,8 @@ static int plan(BatchCore *bc, int gi) {
     /* No room for a draft row: the policy is not asked (nor its exploring
      * paid for). */
     if (lim <= decoders) drafters = 0;
-    gr->spec_depth = drafters ? spec_policy_depth(&gr->spec, decoders, bc->opt.spec_tokens) : 0;
+    gr->spec_n = drafters;
+    gr->spec_depth = drafters ? spec_policy_depth(&gr->spec, drafters, bc->opt.spec_tokens) : 0;
     if (gr->spec_depth > 0 && bc->opt.draft_cfg) draft_propose(bc, gi);
 
     /* Decode rows first (one each), so generation never waits behind a
@@ -1065,9 +1072,12 @@ static void spec_learn(BatchCore *bc, Group *gr) {
     /* Decode steps only (every row wants logits): a prompt chunk's time
      * says nothing about drafting. */
     for (int r = 0; r < gr->rows; r++) if (!gr->row_want[r]) return;
-    int tokens = gr->n_order;
-    for (int o = 0; o < gr->n_order; o++) tokens += bc->slots[gr->order[o]].sp_kept;
-    spec_policy_step(&gr->spec, gr->n_order, gr->spec_depth, tokens, gr->last_secs);
+    int tokens = 0;
+    for (int o = 0; o < gr->n_order; o++) {
+        const Slot *sl = &bc->slots[gr->order[o]];
+        if (sl->sp_draft) tokens += 1 + sl->sp_kept;
+    }
+    spec_policy_step(&gr->spec, gr->spec_n, gr->spec_depth, tokens, gr->last_secs);
 }
 
 static void step_trace_report(void) {

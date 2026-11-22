@@ -10,10 +10,11 @@
  * GPU step is not), the model, the number of requests and the text, and
  * no model of step time predicted it well (a one-row step runs another
  * kernel than a two-row one). So the policy measures instead: for each
- * bucket of decoding requests (1, 2, 3-4, 5-8, ..., 33-64) and each draft
+ * bucket of drafting requests (1, 2, 3-4, 5-8, ..., 33-64) and each draft
  * depth 0..k, a running average of the tokens per second that decode
- * steps at that depth produced (tokens: one per request plus the drafts
- * kept). Each step takes the best depth of its bucket; a depth not tried
+ * steps at that depth produced (tokens: one per drafting request plus the
+ * drafts kept; requests that do not draft add the same rows at every
+ * depth and are not counted). Each step takes the best depth of its bucket; a depth not tried
  * yet in the bucket is tried first, and every 32nd step tries a
  * depth next to the best one, so the averages follow the load and the
  * text.
