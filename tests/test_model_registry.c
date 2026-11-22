@@ -192,11 +192,41 @@ static void test_swap_under_readers(void) {
     TEST_ASSERT(atomic_load(&g_live) == 0, "all unloaded");
 }
 
+/* Two threads reclaim at once (the server's keep-alive sweep and a load's
+ * make_room). Each reclaim advances the xtc_rcu epoch twice; a lost
+ * advance (two synchronizers' load + store interleaved) shows as a
+ * shortfall, and a reader in the newer epoch could then have its objects
+ * freed under it. */
+typedef struct { ModelRegistry *r; int n; } ReclaimArg;
+
+static void *reclaimer(void *p) {
+    ReclaimArg *a = (ReclaimArg *)p;
+    for (int i = 0; i < a->n; i++) model_registry_reclaim(a->r);
+    return NULL;
+}
+
+static void test_concurrent_reclaim(void) {
+    ModelRegistry r;
+    TEST_ASSERT(model_registry_init(&r, &k_ops, 0) == MODEL_REG_OK, "init");
+    enum { NT = 4, N = 20000 };
+    uint64_t e0 = xtc_rcu_current_epoch();
+    pthread_t th[NT];
+    ReclaimArg ra = { &r, N };
+    for (int i = 0; i < NT; i++) pthread_create(&th[i], NULL, reclaimer, &ra);
+    for (int i = 0; i < NT; i++) pthread_join(th[i], NULL);
+    uint64_t adv = xtc_rcu_current_epoch() - e0;
+    if (adv != 2ull * NT * N) printf("    epoch advanced %llu, expected %llu\n",
+                                     (unsigned long long)adv, 2ull * NT * N);
+    TEST_ASSERT(adv == 2ull * NT * N, "every reclaim's two epoch advances happened");
+    model_registry_fini(&r);
+}
+
 int main(void) {
     RUN_TEST(test_names_and_unload_while_held);
     RUN_TEST(test_budget_lru_pinned);
     RUN_TEST(test_swap_and_expire);
     RUN_TEST(test_swap_under_readers);
+    RUN_TEST(test_concurrent_reclaim);
     free_dead();
     TEST_SUMMARY();
 }

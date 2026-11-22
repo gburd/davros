@@ -23,7 +23,8 @@
  *     same way, so a reader that found it in an old table never touches
  *     freed memory, and the model is unloaded only after the grace period.
  *   - Retired objects are freed by model_registry_reclaim(), which waits for
- *     two grace periods (xtc_rcu frees a retirement two epochs later). It
+ *     two grace periods (xtc_rcu frees a retirement two epochs later), one
+ *     caller at a time (see model_registry_reclaim in the .c). It
  *     spins until readers leave, so the server calls it off the loop (the
  *     blocking pool); loads call it themselves before they give up on the
  *     memory budget. NB: xtc_rcu has no grace-period callback, so a model
@@ -64,6 +65,7 @@ typedef struct {
     ModelLoaderOps ops;
     size_t         budget_bytes;
     struct xtc_amutex *wmu;          /* writers */
+    struct xtc_amutex *rmu;          /* model_registry_reclaim: one caller at a time */
     atomic_uintptr_t table;          /* struct ModelTable *, published (the -std=c99 build has no _Atomic(T *)) */
     atomic_llong   used_bytes;       /* loaded models' costs, until each is unloaded */
     atomic_llong   loads, unloads, evictions;

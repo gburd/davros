@@ -86,7 +86,9 @@ int model_registry_init(ModelRegistry *r, const ModelLoaderOps *ops, size_t budg
     r->ops = *ops;
     r->budget_bytes = budget_bytes;
     ModelTable *t = table_new(0);
-    if (!t || xtc_rcu_init() != XTC_OK || xtc_amutex_create(&r->wmu) != XTC_OK) {
+    if (!t || xtc_rcu_init() != XTC_OK || xtc_amutex_create(&r->wmu) != XTC_OK ||
+        xtc_amutex_create(&r->rmu) != XTC_OK) {
+        if (r->wmu) xtc_amutex_destroy(r->wmu);
         free(t);
         return MODEL_REG_E_NOMEM;
     }
@@ -105,15 +107,24 @@ void model_registry_fini(ModelRegistry *r) {
     model_registry_reclaim(r);
     free((void *)atomic_exchange(&r->table, (uintptr_t)0));
     xtc_amutex_destroy(r->wmu);
+    xtc_amutex_destroy(r->rmu);
     r->wmu = NULL;
+    r->rmu = NULL;
 }
 
 void model_registry_reclaim(ModelRegistry *r) {
-    (void)r;
-    /* xtc_rcu frees what was retired at epoch E once the epoch reaches
-     * E + 2, so two grace periods free everything retired before this call. */
+    /* NB: xtc_rcu_synchronize advances the epoch with a plain load and
+     * store (libxtc src/ptc/rcu.c, reported to libxtc as report 22), so two
+     * callers at once can lose an advance or move the epoch back, and then
+     * free a bucket a reader in the newer epoch still uses. make_room calls
+     * this under wmu and the server's keep-alive sweep without it: rmu
+     * makes every caller take turns. xtc_rcu frees what was retired at
+     * epoch E once the epoch reaches E + 2, so two grace periods free
+     * everything retired before this call. */
+    (void)xtc_amutex_lock(r->rmu, -1);
     xtc_rcu_synchronize();
     xtc_rcu_synchronize();
+    (void)xtc_amutex_unlock(r->rmu);
 }
 
 ModelEntry *model_registry_acquire(ModelRegistry *r, const char *name) {
