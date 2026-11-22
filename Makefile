@@ -159,10 +159,14 @@ $(VK_MOD): $(VK_MOD_OBJS)
 # (-fPIC, every symbol hidden but the entry) and src/cuda/*.cu (nvcc), linked
 # against the CUDA runtime and cuBLAS; the binary links neither. CUDA_HOME is
 # the toolkit (default /usr/local/cuda), CUDA_ARCH the nvcc -arch (default
-# native: the build host's GPU; e.g. sm_89 for an L4, or "all-major").
+# native: the build host's GPU; e.g. sm_89 for an L4; sm_70 or newer). For
+# several GPUs set CUDA_ARCH_FLAGS instead, e.g. "-gencode
+# arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86" (T4 and
+# Ampere); "all-major" does not build (it includes sm_50).
 CUDA      ?= 0
 CUDA_HOME ?= /usr/local/cuda
 CUDA_ARCH ?= native
+CUDA_ARCH_FLAGS ?= -arch=$(CUDA_ARCH)
 NVCC      ?= $(CUDA_HOME)/bin/nvcc
 CU_CFLAGS  = -DDAVROS_HAS_CUDA -isystem $(CUDA_HOME)/include
 CU_LIBS    = -L$(CUDA_HOME)/lib64 -Wl$(comma)-rpath$(comma)$(CUDA_HOME)/lib64 -lcublas -lcudart
@@ -173,7 +177,7 @@ CU_MOD_OBJS := $(patsubst src/%.c,build/cumod/%.o,$(wildcard src/cuda/*.c)) \
 # runtime in the module) and at -O3 in every variant.
 build/cumod/%.cu.o: src/%.cu include/cuda/cu_kernels.h
 	@mkdir -p $(dir $@)
-	$(NVCC) -std=c++17 -O3 -arch=$(CUDA_ARCH) -Iinclude -Xcompiler -fPIC,-fvisibility=hidden -c -o $@ $<
+	$(NVCC) -std=c++17 -O3 $(CUDA_ARCH_FLAGS) -Iinclude -Xcompiler -fPIC,-fvisibility=hidden -c -o $@ $<
 
 build/cumod/%.o: src/%.c
 	@mkdir -p $(dir $@)

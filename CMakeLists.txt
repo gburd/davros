@@ -614,7 +614,8 @@ endif()
 
 # `-DDAVROS_CUDA=ON` (Makefile: CUDA=1): the module davros-cuda.so beside
 # the binary (src/cuda/; never part of the binary), linked against the CUDA runtime and cuBLAS (CMake 3.18+ and a
-# CUDA toolkit; CMAKE_CUDA_ARCHITECTURES picks the GPUs, default native).
+# CUDA toolkit; CMAKE_CUDA_ARCHITECTURES picks the GPUs, default native, 70
+# or newer, e.g. "75;86" for a T4 and Ampere).
 option(DAVROS_CUDA "Build the CUDA GPU backend (--device cuda)" OFF)
 if(DAVROS_CUDA)
     cmake_minimum_required(VERSION 3.18)

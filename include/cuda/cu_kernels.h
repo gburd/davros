@@ -27,6 +27,10 @@
 extern "C" {
 #endif
 
+/* Whether the module holds code the current device runs (a build for
+ * sm_89 cannot run on sm_86): NULL, or the runtime's reason. */
+const char *cu_kernels_check(void);
+
 enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4 };
 
 /* Most rows one GEMV launch takes (cu_gemv loops over chunks of this). */

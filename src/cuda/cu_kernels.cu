@@ -13,6 +13,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* wmma (prompt attention) needs Volta; nvcc -arch=all-major includes
+ * older targets, which then fail with dozens of errors instead of this. */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#error "davros-cuda needs compute capability 7.0 or newer: build with CUDA_ARCH=sm_70 or later"
+#endif
+
 #define ST(s) ((cudaStream_t)(s))
 #define LAUNCHED() (cudaPeekAtLastError() == cudaSuccess ? 0 : -1)
 
@@ -669,6 +675,14 @@ static void attn_launch(dim3 g, cudaStream_t s, int G, const float *q, const __h
     else
         attn_kernel<HD, 8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, pos, slot, out, part, nq, nk, max_seq, layer,
                                                          n_layers, scale, n_split, chunk, rowmap);
+}
+
+extern "C" const char *cu_kernels_check(void) {
+    cudaFuncAttributes a;
+    cudaError_t e = cudaFuncGetAttributes(&a, rmsnorm_kernel);
+    if (e == cudaSuccess) return NULL;
+    (void)cudaGetLastError();
+    return cudaGetErrorString(e);
 }
 
 extern "C" int cu_attn_ok(int hd, int group) {

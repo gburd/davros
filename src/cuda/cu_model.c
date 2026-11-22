@@ -178,6 +178,14 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
         free(d);
         return NULL;
     }
+    const char *nokernel = p.major < 7 ? "compute capability below 7.0" : cu_kernels_check();
+    if (nokernel) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "%s (compute %d.%d) cannot run this davros-cuda.so: %s; rebuild with "
+                     "CUDA_ARCH=sm_%d%d", p.name, p.major, p.minor, nokernel, p.major, p.minor);
+        free(d);
+        return NULL;
+    }
     snprintf(d->name, sizeof(d->name), "%s", p.name);
     d->mem = p.totalGlobalMem;
     d->sms = p.multiProcessorCount;
