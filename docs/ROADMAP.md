@@ -343,11 +343,17 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     of decode on the CPU and is the reason a shared core costs 95% of throughput (3.11). Try
     libxtc's `xtc_barrier` and `xtc_notify` for the barrier and parking, and work split into
     more chunks than threads; keep whichever is faster on the A/B, and report the gap if
-    libxtc's primitive loses. (M)
+    libxtc's primitive loses. (M) (**done 2026-11-22**: chunk claims, 8 per thread; a join gate
+    so a dispatch waits only for workers that joined; a 300 us poll, 50 us for 1 s after a
+    thread sees it lost its core; then a park on a per-worker `xtc_notify`. `xtc_barrier`
+    measured 10x slower (no spin phase, a mutex and condvar per arrival): libxtc 21.1. Quiet
+    decode on floki, 6 rounds: 4 threads master 25.32 against 25.62 tok/s, 8 threads 29.09
+    against 30.44. BitNet b1.58 2B decode 11.68 to 16.17 tok/s at 8 threads on floki.)
 11. **Pinning and NUMA through libxtc.** Device and pool threads placed with
     `xtc_numa_node_of_cpu` and libxtc's thread affinity (`__os_thread_set_affinity` exists in
     the uninstalled `os_thread.h`; ask for a public call alongside U6); one engine per node for
-    `--engines N` (3.9). (S once the public call exists)
+    `--engines N` (3.9). (S once the public call exists) (**2026-11-22**: still no public
+    affinity call in libxtc main; `thread_mask.c` unchanged; blocked on 21.2.)
 12. **Files and I/O through libxtc.** Static assets, config saves, prompt-cache snapshots, the
     disk KV store (3.15) and SSD expert streaming (5.8) use `xtc_aio`, `xtc_fs` and
     `xtc_bdev`, so reads park a fiber instead of holding a blocking-pool thread. The epoll
@@ -372,7 +378,7 @@ work in this stage:
 
 | Thread or lock | Where | Why it is still there | Item |
 |---|---|---|---|
-| SIMD pool workers | `src/threading/thread_pool.c` | a 5–40 ms forward pass trips the 20 ms stall budget on a fiber; the barrier spins | 10 |
+| SIMD pool workers | `src/threading/thread_pool.c` | a 5–40 ms forward pass trips the 20 ms stall budget on a fiber; parking is `xtc_notify` since 2026-11-22, the spin and the chunk claims stay davros's (`xtc_barrier` measured 10x slower) | 10 |
 | Device thread | `src/engine/device_worker.c` | blocking kernel and driver calls; hand-off is already `xtc_notify` | 9 |
 | App thread for the server | `src/api/http_server.c` `AppStart` | `main` waits for signals; `xtc_app_drain_on_signal` replaces it | 8 |
 | Update-check loop thread | `src/update/update_cli.c` | the CLI is not a libxtc app yet | 8 |
@@ -486,7 +492,12 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    libxtc 21.1).)
 8. Multi-LoRA per request, adapter id in the block hash. (M)
 9. NUMA: `--engines N`, one engine proc + device thread + pool per node, a router proc by
-   prefix hash; each engine restarts on its own. (M)
+   prefix hash; each engine restarts on its own. (M) (**2026-11-22**: `--engines N` built: each
+   engine has its own threads, prompt cache and 1/N of the KV budget, restarts on its own, and
+   takes requests by prefix hash with load and priority fallbacks (`engine_for_job()`);
+   `/metrics` sums them plus `davros_engine_*{engine="k"}`. No throughput gain on single-socket
+   hosts. Open: pinning an engine to a node and per-node weights, blocked on libxtc 21.2; a
+   multi-socket measurement.)
 10. Reasoning-content parsing for thinking models. (S) (**done 2026-11-18**: `<think>` as
     `reasoning_content`, `--reasoning-format`, `--reasoning-budget`.)
 11. Degrade gracefully when a core is shared. Measured on werk 2026-11-10 (SmolLM2-135M
@@ -495,7 +506,9 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     for the thread that lost its core. Bounded spinning then parking, and work split into
     more chunks than threads (or stolen), should keep most of the throughput. A visible edge
     over llama.cpp on shared machines and VMs. Done when the same test keeps >= 70% of quiet
-    throughput. (M)
+    throughput. (M) (**done 2026-11-22**: with one busy loop on one of 8 pool cores, floki keeps
+    86-93% of quiet speed (Qwen2.5-1.5B 26.6 quiet, master 5.6, branch 24.0), arnold 81%
+    (SmolLM2-1.7B), wixa 100%.)
 12. **More API surfaces:** OpenAI `/v1/responses` (with `previous_response_id`), Anthropic
     `/v1/messages`, and exact tool-call replay. The server keeps the bytes it sampled for each
     tool call behind an unguessable id and reuses them when a client replays that id, so the

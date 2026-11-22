@@ -4,6 +4,15 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-22 — The SIMD pool and `--engines N`
+
+- The pool keeps its own spin and chunk claims and parks on `xtc_notify`, because `xtc_barrier`
+  measured 10x slower (libxtc 21.1). Its poll is 300 us between dispatches, dropping to 50 us for
+  1 s after a worker sees its clock jump by more than 200 us (another process took its core).
+- `--engines N` stays in with default 1, documented as having no measured gain on one socket;
+  NUMA pinning waits for a public affinity call (libxtc 21.2). Each engine gets 1/N of the KV
+  budget, and the server refuses to start when an engine cannot hold one whole context.
+
 ### 2026-11-22 — Server speculative decoding
 
 - A draft token is kept only when it equals the token the request's own sampler picks there,

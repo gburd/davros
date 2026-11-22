@@ -114,6 +114,9 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   reconnected and the conversation replayed (`--remote-retry-s`)
 - The fastest SIMD path picked at startup: AVX-512 VNNI, AVX-512, AVX-VNNI, AVX2, ARM NEON/dotprod
   or scalar
+- A CPU thread pool that keeps its speed when another process shares a core: work is split
+  into small chunks the free threads claim, so a thread that loses its core does not stall the
+  step (86-93% of quiet speed with one busy core on floki, where a barrier pool keeps about 25%)
 - A Vulkan GPU backend for the server (`--device vulkan`, built with `make VULKAN=1`): dense
   models with F32, F16, Q8_0, Q4_K or Q6_K weights (Q4_K_M files run whole on the GPU; Q4_0,
   Q4_1, Q5_0, Q5_1, Q5_K, Q3_K and Q2_K are converted to Q8_0 at upload), Qwen3, and
