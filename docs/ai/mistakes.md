@@ -45,6 +45,27 @@
 - Prevention: when a dispatch is cut finer, grep every task function for per-call setup
   (quantize, malloc, tables), and measure the gaps the poll must cover before choosing it.
 
+### 2026-11-22 — Adapter routing missed the Messages and Responses routes
+
+- `/v1/messages` and `/v1/responses` rebuild the request as a chat body and copied only
+  the fields they listed. Multi-LoRA added `"model"`/`"lora"` routing in chat_request_parse
+  but not to that list, so a Messages or Responses request naming an adapter ran the
+  default adapter or the base model. Found while rebasing wip/w2-mm onto wip/w2-serve's
+  `priority`/`cache_salt`/`steering`, which had been added to the list.
+- Fix: copy_extensions carries `model` and `lora`. Test: test_api_dialect, e2e_lora's
+  `/v1/messages` check.
+- Prevention: a new request field goes into copy_extensions in the same commit as its
+  parser, or the dialect routes silently lose it.
+
+### 2026-11-22 — Three cache keys checked three ways
+
+- After the rebase, adapter id, cache_salt and steering each decided KV reuse, through two
+  fields per cache, an XOR mix in the block hash, and steering XORed into cache_salt. A salt
+  equal to `salt ^ steer_use_key()` named a steered prompt's KV.
+- Fix: one KvKey (kv_cache/kv_key.h) compared and hashed whole in all three caches, built
+  only by gen_params_kv_key().
+- Prevention: inputs that change KV go into KvKey, never mixed into another field.
+
 ### 2026-11-21 — A run-time LoRA load reached a server that cannot apply it
 
 - `device_setup` refused `--device` only when adapters were loaded at startup. With

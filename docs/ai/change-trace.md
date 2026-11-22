@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-22 — wip/w2-mm on master: one KV cache key, routing on every route
+
+- `kv_cache/kv_key.h` KvKey {lora, salt, steer}; `gen_params_kv_key()`. PrefixCache.key,
+  PromptStoreEntry.key and the kv_pool block key (hash, register, lookup) replace the
+  separate salt/lora_id fields and the XOR mixes; cache_salt no longer carries steering.
+- api_dialect copy_extensions carries `model` and `lora` (Messages, Responses).
+- Draft rows (wip/w2-spec) use the slot's RunState, so they run under the job's adapter and
+  steering; e2e_lora covers `--spec ngram` and `--draft-model` with mixed adapters.
+
 ### 2026-11-21 — Multi-LoRA review fixes (wip/w2-mm)
 
 - `lora_registry_refuse`: a server whose forward passes apply no adapter (device parts,
