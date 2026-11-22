@@ -49,6 +49,7 @@
 #include "eval/perplexity.h"
 #include "transformer/embed.h"
 #include "cli/model_load.h"
+#include "cli/quantize_cmd.h"
 #include "api/served_model.h"
 #include "cli/repl.h"
 #include "cli/progress.h"
@@ -511,6 +512,7 @@ int main(int argc, char **argv) {
      * reads it (and DAVROS_* env) as defaults placed before the user's flags. */
     if (argc > 1 && strcmp(argv[1], "config") == 0)
         return davros_config_command(argc - 1, argv + 1);
+    if (quantize_cmd_wanted(argc, argv)) return quantize_cmd_run(argc, argv);
     /* `davros batch in out ...`: the server's setup, then the batch file
      * instead of the listener (cli/batch_cmd.h). */
     const char *batch_in = NULL, *batch_out = NULL;

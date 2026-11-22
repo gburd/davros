@@ -245,6 +245,11 @@ set(CORE_SOURCES
     src/core/log.c
     src/core/gguf_quant.c
     src/quant/kquant.c
+    src/quant/quant_mix.c
+    src/quant/gguf_write.c
+    src/quant/imatrix.c
+    src/quant/qsrc.c
+    src/quant/requant.c
     src/core/hardware_profile.c
     src/core/bw_cache.c
     src/core/sha256.c
@@ -433,6 +438,7 @@ set(CLI_SOURCES
     src/cli/args.c
     src/cli/cli_app.c
     src/cli/batch_cmd.c
+    src/cli/quantize_cmd.c
     src/cli/config_cmd.c
     src/cli/model_catalog.c
     src/config/davros_config.c
