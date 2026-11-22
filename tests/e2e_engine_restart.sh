@@ -36,8 +36,8 @@
 # (2026-11-16: a restart left the GPU part held by the group whose stage
 # was in flight; when that was group 1, every later request hung). A
 # fault on group 0's stage does not show the bug, hence three rounds;
-# test_engine's reset case covers group 1 every time. Skips without a
-# Vulkan device.
+# test_engine's reset case covers group 1 every time. E2E_DEVICE=cuda
+# runs it on davros-cuda.so. Skips without a device of that kind.
 set -u
 MODEL="${1:?usage: e2e_engine_restart.sh <model.gguf>}"
 BIN="./davros"
@@ -54,9 +54,16 @@ trap cleanup EXIT
 
 PIPE_ARGS=
 if [ "${E2E_MODE:-}" = pipeline ]; then
-    "$BIN" --list-devices > "$TMP/devices.txt" 2>&1 || { echo "  (skipped: $(tail -1 "$TMP/devices.txt"))"; exit 0; }
+    KIND=${E2E_DEVICE:-vulkan}
+    want=$([ "$KIND" = cuda ] && echo CUDA || echo Vulkan)
+    # --list-devices exits 0 when any GPU module has a device: look for this kind.
+    "$BIN" --list-devices > "$TMP/devices.txt" 2>&1
+    if ! grep -q "^[0-9]* $want device" "$TMP/devices.txt"; then
+        echo "  (skipped: $(grep -m1 "^No $want" "$TMP/devices.txt" || echo "no $want device"))"
+        exit 0
+    fi
     E2E_TEST_FAULT=fence
-    E2E_SERVER_ARGS=${E2E_SERVER_ARGS:---device vulkan --gpu-layers 12}
+    E2E_SERVER_ARGS=${E2E_SERVER_ARGS:---device $KIND --gpu-layers 12}
     PIPE_ARGS="--parallel 4 --placement layers --ctx-size 512"
 fi
 
