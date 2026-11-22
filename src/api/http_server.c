@@ -479,11 +479,14 @@ static int engine_restarts(const ApiContext *ctx) {
 
 /* POST /v1/prompt_cache/clear — drops every snapshot and the live prefix
  * record. The engine does it only when no generation holds or waits for it
- * (429 otherwise, same as a second chat request). */
+ * (429 otherwise, same as a second chat request). With --engines N every
+ * idle engine clears; the reply is 429 (or 503) if any one could not. */
 static int handle_prompt_cache_clear(Conn *c, ApiContext *ctx, const char *extra_headers) {
     int ok = 1;
-    for (int k = 0; k < engines_n(ctx) && ok == 1; k++)
-        ok = engine_call(engine_at(ctx, k), ENGINE_CLEAR_CACHES, NULL, 5LL * 1000 * 1000 * 1000);
+    for (int k = 0; k < engines_n(ctx); k++) {
+        int r = engine_call(engine_at(ctx, k), ENGINE_CLEAR_CACHES, NULL, 5LL * 1000 * 1000 * 1000);
+        if (r != 1 && ok >= 0) ok = r;
+    }
     if (ok != 1) {
         send_error_ex(c, ok < 0 ? 503 : 429, ok < 0 ? "Engine unavailable" : "A generation is in flight",
                       extra_headers);
