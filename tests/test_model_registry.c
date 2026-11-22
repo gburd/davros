@@ -44,7 +44,7 @@ static void *fake_load(void *ud, const char *path, size_t *bytes, char *why, siz
     return m;
 }
 
-static void fake_unload(void *ud, void *p) {
+static int fake_unload(void *ud, void *p) {
     (void)ud;
     FakeModel *m = (FakeModel *)p;
     atomic_store(&m->magic, DEAD);
@@ -53,13 +53,14 @@ static void fake_unload(void *ud, void *p) {
     g_dead = m;
     pthread_mutex_unlock(&g_dead_mu);
     atomic_fetch_sub(&g_live, 1);
+    return MODEL_UNLOAD_DONE;
 }
 
 static void free_dead(void) {
     while (g_dead) { FakeModel *n = g_dead->next_dead; free(g_dead); g_dead = n; }
 }
 
-static const ModelLoaderOps k_ops = { fake_load, fake_unload, NULL, NULL };
+static const ModelLoaderOps k_ops = { fake_load, fake_unload, NULL, NULL, NULL };
 
 static FakeModel *fm(ModelEntry *e) { return (FakeModel *)model_registry_model(e); }
 
@@ -267,6 +268,54 @@ static void test_concurrent_reclaim(void) {
     model_registry_fini(&r);
 }
 
+/* A loader whose unload finishes later (the server's: the engine must
+ * stop first): the bytes stay counted until model_registry_unloaded, so a
+ * load that needs them waits for collect, and is refused when it never
+ * frees them. */
+static int g_deferred_pending;
+static void *g_deferred_model;
+
+static int deferred_unload(void *ud, void *p) {
+    (void)ud;
+    if (g_deferred_pending) return fake_unload(NULL, p);   /* one at a time; the rest at once */
+    g_deferred_pending = 1;
+    g_deferred_model = p;
+    return MODEL_UNLOAD_DEFERRED;
+}
+
+static int deferred_collect(void *ud) {
+    ModelRegistry *r = (ModelRegistry *)ud;
+    if (!g_deferred_pending || !r) return 0;   /* r NULL: it never frees */
+    g_deferred_pending = 0;
+    (void)fake_unload(NULL, g_deferred_model);
+    model_registry_unloaded(r, 30);
+    return 1;
+}
+
+static void test_deferred_unload(void) {
+    ModelRegistry r;
+    ModelLoaderOps ops = { fake_load, deferred_unload, NULL, deferred_collect, NULL };
+    TEST_ASSERT(model_registry_init(&r, &ops, 50) == MODEL_REG_OK, "init with room for one");
+    r.ops.ud = &r;
+    char why[160];
+    TEST_ASSERT(model_registry_load(&r, "a", "m:30", 0, why, sizeof(why)) == 0, "a");
+    TEST_ASSERT(model_registry_load(&r, "b", "m:30", 0, why, sizeof(why)) == 0, "b evicts a");
+    TEST_ASSERT(atomic_load(&r.used_bytes) == 30 && atomic_load(&r.pending_bytes) == 0,
+                "a's bytes counted until its deferred unload finished");
+    TEST_ASSERT(atomic_load(&r.evictions) == 1 && atomic_load(&g_live) == 1, "one eviction, a freed");
+    /* Now collect never frees: the next load must not overcommit. */
+    r.ops.ud = NULL;
+    TEST_ASSERT(model_registry_load(&r, "c", "m:30", 0, why, sizeof(why)) == MODEL_REG_E_BUDGET,
+                "refused while the evicted model's bytes are not back");
+    TEST_ASSERT(atomic_load(&r.used_bytes) == 30 && atomic_load(&r.pending_bytes) == 30,
+                "b's bytes still counted, as pending");
+    r.ops.ud = &r;
+    TEST_ASSERT(model_registry_load(&r, "c", "m:30", 0, why, sizeof(why)) == 0, "fits once b is freed");
+    r.ops.unload = fake_unload;
+    model_registry_fini(&r);
+    TEST_ASSERT(atomic_load(&g_live) == 0, "all unloaded");
+}
+
 int main(void) {
     RUN_TEST(test_names_and_unload_while_held);
     RUN_TEST(test_budget_lru_pinned);
@@ -274,6 +323,7 @@ int main(void) {
     RUN_TEST(test_swap_under_readers);
     RUN_TEST(test_evict_under_readers);
     RUN_TEST(test_concurrent_reclaim);
+    RUN_TEST(test_deferred_unload);
     free_dead();
     TEST_SUMMARY();
 }

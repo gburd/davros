@@ -285,6 +285,7 @@ static int server_models(ApiContext *ctx, const CliArgs *a) {
         fprintf(stderr, "Error: could not set up the model registry\n");
         return -1;
     }
+    pthread_mutex_init(&ctx->models_mu, NULL);
     ctx->models_on = 1;
     ctx->keep_alive_ns = (long long)a->keep_alive_s * 1000000000LL;
     if (a->models_dir) ctx->models_dir = strdup(a->models_dir);

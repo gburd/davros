@@ -178,6 +178,10 @@ typedef struct {
     int              models_on;
     char            *models_dir;      /* --models-dir: loads by name read DIR/<name>.gguf */
     long long        keep_alive_ns;   /* --keep-alive: idle run-time models unload after it; 0 never */
+    /* Unloaded models whose engine has not stopped yet (served_model.c);
+     * models_mu guards the list. */
+    pthread_mutex_t  models_mu;
+    struct ServedModel *models_retired;
     /* The "config" xtc_svr: POST /v1/config/defaults, one save at a time.
      * Set up by api_server_start. */
     ConfigWriter     config_writer;

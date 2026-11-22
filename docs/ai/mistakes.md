@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-22.
 
+### 2026-11-22 — served models: a load on the loop, an unload that waited for the loop
+
+- wip/w2-mm's multi-model wiring (review 2, F2): a request naming a `--models-dir` model loaded
+  it inside the request proc, on the app's only loop. When the budget was full the load
+  evicted another model, and that unload waited up to 10 s for the evicted model's engine to
+  exit. The engine runs on the same loop, so it never could: every eviction froze the server
+  for 10 s and then leaked the model, and the registry subtracted its bytes anyway, so the
+  budget stopped nothing (alternating two names: RSS 1.7 GB to 15 GB in 20 requests).
+- Fix: the load runs on the blocking pool; unload only sends the engine its stop and parks
+  the model (MODEL_UNLOAD_DEFERRED); the engine's clean DOWN wakes the keeper, whose sweep
+  frees it and gives the registry its bytes back, and a load waiting for room waits for that.
+- Prevention: never wait on a thread for work that needs that thread's loop; a callback that
+  may run on the loop must not block. Count memory as freed when it is freed.
 ### 2026-11-22 — CUDA module: one device's limits assumed (copies, shared memory, F16 range)
 
 - wip/w2-cuda review (F4, F6, F9): the F16 weight copies for cuBLAS filled the device to

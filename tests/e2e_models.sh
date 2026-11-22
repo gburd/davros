@@ -7,6 +7,9 @@
 # server's own model (its tokenizer and template); a name in --models-dir loads on first use; unload while a
 # request runs waits for it; a swap ("replace": true) under 8 clients drops
 # no request; an idle run-time model unloads after --keep-alive and its
+# file is unmapped; with a memory budget that fits one run-time model, two
+# names alternating evict each other while /health answers within 100 ms,
+# every request gets its model's text, RSS stays bounded and the evicted
 # file is unmapped; the server stops cleanly.
 #
 # Usage: tests/e2e_models.sh <model.gguf> <second-model.gguf>
@@ -129,6 +132,8 @@ stop_server
 start_server --models-dir "$TMP/dir" --keep-alive 0 || exit 1
 r=$(run 1 '[["second",1]]')
 echo "$r" | grep -q '"second|1": "second::' && pass "a name in --models-dir loads on first request" || fail "on-demand load: $r"
+MODEL_BYTES=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
+print(max(m.get("bytes", 0) for m in json.load(sys.stdin)["data"]))')
 curl -s -o "$TMP/long.json" -X POST "$URL/v1/chat/completions" -H "Content-Type: application/json" \
     -d '{"model":"second","messages":[{"role":"user","content":"Tell a long story."}],"max_tokens":200,"ignore_eos":true,"temperature":0}' &
 LP=$!
@@ -166,6 +171,58 @@ names=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys; print(" ".join(m["id
 maps=$(grep -cE 'second.gguf|first.gguf|'"$(basename "$(realpath "$SECOND")")" "/proc/$DPID/maps" 2>/dev/null)
 [ -z "$names" ] && [ "${maps:-1}" = 0 ] && pass "idle run-time models unload after --keep-alive and are unmapped" \
     || fail "keep-alive: listed '$names', mappings ${maps:-?}"
+stop_server
+
+# 5. A budget for one run-time model (1.5 x the larger one's cost): 20
+#    requests alternating first and second each evict the other. The
+#    load runs on the blocking pool and the eviction never waits for an
+#    engine on the loop, so /health stays fast and the evicted model is
+#    freed (2026-11-22, review: the load ran on the loop, the eviction
+#    waited 10 s there for an engine that ran on that loop, then leaked it).
+MB=$(( MODEL_BYTES * 3 / 2 / 1048576 + 1 ))
+start_server --models-dir "$TMP/dir" --keep-alive 0 --models-memory-mb "$MB" || exit 1
+cat > "$TMP/evict.py" <<'PY'
+import json, sys, threading, time, urllib.request, urllib.error
+port, pid, ref = int(sys.argv[1]), int(sys.argv[2]), json.load(open(sys.argv[3]))
+U = f"http://127.0.0.1:{port}"
+def rss():
+    for l in open(f"/proc/{pid}/status"):
+        if l.startswith("VmRSS:"): return int(l.split()[1]) * 1024
+stop, worst = False, [0.0]
+def poll():
+    while not stop:
+        t = time.monotonic(); urllib.request.urlopen(U + "/health", timeout=30).read()
+        worst[0] = max(worst[0], time.monotonic() - t); time.sleep(0.02)
+th = threading.Thread(target=poll); th.start()
+bad, rs = [], []
+for k in range(20):
+    model, i = ("first", "second")[k % 2], k % 4 + 1
+    b = {"model": model, "messages": [{"role": "user", "content": f"Name {i} animals that live in water."}],
+         "max_tokens": 24, "temperature": 0}
+    req = urllib.request.Request(U + "/v1/chat/completions", json.dumps(b).encode(), {"Content-Type": "application/json"})
+    try:
+        r = json.load(urllib.request.urlopen(req, timeout=120))
+        got = r["model"] + "::" + r["choices"][0]["message"]["content"]
+    except urllib.error.HTTPError as e:
+        got = f"HTTP {e.code}"
+    if got != ref[f"{model}|{i}"]: bad.append((model, i, got[:60]))
+    rs.append(rss())
+stop = True; th.join()
+print(json.dumps({"bad": bad, "health_max": worst[0], "rss_first": max(rs[:2]), "rss_last": rs[-1]}))
+PY
+res=$($PY "$TMP/evict.py" "$PORT" "$SERVER_PID" "$TMP/seq.json")
+echo "    $res"
+$PY - "$res" "$MODEL_BYTES" <<'PY' && pass "a budget for one model, 20 alternating requests: each its model's text, /health < 100 ms, RSS bounded" \
+    || fail "evicting under a budget for one model"
+import json, sys
+r, mb = json.loads(sys.argv[1]), int(sys.argv[2])
+sys.exit(0 if not r["bad"] and r["health_max"] < 0.1 and r["rss_last"] < r["rss_first"] + mb else 1)
+PY
+# The last request ran "second" (k = 19); one more for "first" evicts it.
+run 1 '[["first",1]]' > /dev/null
+sleep 0.5
+maps=$(grep -c "$(basename "$(realpath "$SECOND")")" "/proc/$SERVER_PID/maps" 2>/dev/null)
+[ "${maps:-1}" = 0 ] && pass "the evicted model is unmapped" || fail "evicted model: mappings ${maps:-?}"
 stop_server
 [ "${RC:-1}" = 0 ] && pass "the server exits 0 after serving several models" || fail "exit status ${RC:-?}"
 

@@ -133,6 +133,7 @@
 #include <xtc_mctx.h>
 #include <xtc_net.h>
 #include <xtc_pg.h>
+#include <xtc_reg.h>
 #include <xtc_proc.h>
 #include <xtc_res.h>
 #include <xtc_slab.h>
@@ -1500,6 +1501,17 @@ static ModelView primary_view(ApiContext *ctx) {
     return v;
 }
 
+/* An on-demand load (--models-dir) on the blocking pool: it maps the file
+ * and builds the model's engine state, and room for it may wait for an
+ * evicted model's engine to stop, which runs on the loop. */
+typedef struct { ApiContext *ctx; const char *name; int status; char why[256]; } NamedLoad;
+
+static int pool_load_named(void *arg) {
+    NamedLoad *nl = (NamedLoad *)arg;
+    nl->status = api_models_load_named(nl->ctx, nl->name, NULL, nl->why, sizeof(nl->why));
+    return 0;
+}
+
 /* Which model the request's "model" names: a served model (by its name,
  * or, with --models-dir, a DIR/<name>.gguf loaded now), else the primary.
  * A served model's reference goes into cj->mref. Returns 0, or an HTTP
@@ -1510,8 +1522,14 @@ static int chat_job_model(ChatJob *cj, const char **why) {
     cj->mv = primary_view(ctx);
     if (!ctx->models_on || !cj->req.model[0]) return 0;
     cj->mref = model_registry_acquire(&ctx->models, cj->req.model);
-    if (!cj->mref && ctx->models_dir && api_models_load_named(ctx, cj->req.model, NULL, NULL, 0) == 0)
-        cj->mref = model_registry_acquire(&ctx->models, cj->req.model);
+    if (!cj->mref && ctx->models_dir) {
+        NamedLoad nl = { ctx, cj->req.model, 500, "" };
+        if (run_on_pool(pool_load_named, &nl) != 0) {
+            *why = "Server busy; retry the request";
+            return 503;
+        }
+        if (nl.status == 0) cj->mref = model_registry_acquire(&ctx->models, cj->req.model);
+    }
     if (!cj->mref) return 0;
     if (served_model_start(ctx, cj->mref) != 0) {
         *why = "the model's engine could not start";
@@ -3692,10 +3710,12 @@ static void guard_main(void *arg) {
 }
 
 /* Served models (--serve-model, --models-dir): every 5 s, or the
- * keep-alive's tenth if that is shorter, idle run-time models go
- * (--keep-alive) and what unloads retired is freed, on the blocking pool:
- * model_registry_reclaim waits for RCU grace periods, and xtc_rcu has no
- * grace-period callback (libxtc report 21.8). Ends with the server. */
+ * keep-alive's tenth if that is shorter, and whenever an unloaded model's
+ * engine stops (served_model_engine_down sends a byte), idle run-time
+ * models go (--keep-alive) and what unloads retired is freed, on the
+ * blocking pool: model_registry_reclaim waits for RCU grace periods, and
+ * xtc_rcu has no grace-period callback (libxtc report 21.8). Ends with
+ * the server. */
 static int pool_models_sweep(void *arg) {
     served_models_sweep((ApiContext *)arg);
     return 0;
@@ -3706,8 +3726,13 @@ static void models_keeper_main(void *arg) {
     long long period = 5LL * 1000 * 1000 * 1000;
     if (ctx->keep_alive_ns > 0 && ctx->keep_alive_ns / 10 < period) period = ctx->keep_alive_ns / 10;
     if (period < 10LL * 1000 * 1000) period = 10LL * 1000 * 1000;
+    (void)xtc_reg_put(xtc_app_registry(ctx->app), SERVED_MODELS_KEEPER, xtc_self(), NULL, XTC_REG_MONITOR);
     while (atomic_load(&ctx->running)) {
-        if (xtc_proc_sleep(period) != XTC_OK) return;   /* killed at shutdown */
+        void *msg = NULL;
+        size_t sz = 0;
+        int rc = xtc_recv(&msg, &sz, period);
+        if (rc == XTC_OK) xtc_free(msg);
+        else if (rc != XTC_E_AGAIN) break;
         if (atomic_load(&ctx->running)) (void)run_on_pool(pool_models_sweep, ctx);
     }
 }
@@ -3798,6 +3823,10 @@ static void on_root_child_down(xtc_supervisor_t *sup, const xtc_child_spec_t *sp
                                const xtc_down_info_t *d, void *user) {
     (void)sup;
     ApiContext *ctx = (ApiContext *)user;
+    if (spec->name && strncmp(spec->name, "model.", 6) == 0) {   /* a served model's engine */
+        served_model_engine_down(ctx, spec->arg, d->kind == XTC_DOWN_KIND_CLEAN);
+        return;
+    }
     if (!spec->name || strcmp(spec->name, "services") != 0) return;
     atomic_store(&ctx->services_up, 0);
     /* Clean: the drain. Killed: the root is stopping (a drain past its
@@ -3906,7 +3935,7 @@ static int app_prepare(ApiContext *ctx) {
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
         if (ok && ctx->models_on) {
             xtc_proc_opts_t ko = XTC_PROC_OPTS_INIT;
-            ko.name = "models-keeper";
+            ko.name = SERVED_MODELS_KEEPER;
             ko.sched_class = ctx->cls_background;
             ok = xtc_proc_spawn(loop, models_keeper_main, ctx, &ko, &gp) == XTC_OK;
         }
@@ -4517,8 +4546,7 @@ static void server_teardown(ApiContext *ctx) {
     lora_registry_fini(&ctx->loras);   /* no job holds an adapter any more */
     /* The app is gone (its supervisor killed the served engines): every
      * model's device thread and weights go now. */
-    if (ctx->models_on) model_registry_fini(&ctx->models);
-    ctx->models_on = 0;
+    served_models_fini(ctx);
     free(ctx->models_dir);
     ctx->models_dir = NULL;
 }

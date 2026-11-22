@@ -13,6 +13,7 @@
 #include "tokenizer/tokenizer_gguf.h"
 
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,11 @@ struct ServedModel {
     char          dev[32];                         /* its device thread's name */
     atomic_int    started;      /* 0 none, 1 starting or started, -1 failed */
     xtc_pid_t     first_pid;
+    size_t        bytes;        /* what the registry counts for it */
+    /* Unloaded, its engine stopping (ApiContext.models_retired): down once
+     * the engine's clean DOWN has been reported (served_model_engine_down). */
+    atomic_int    down;
+    struct ServedModel *next;
 };
 
 static atomic_int g_seq;
@@ -135,38 +141,86 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
     struct stat st;
     size_t file = stat(path, &st) == 0 ? (size_t)st.st_size : 0;
     *bytes = file + (size_t)kv * (size_t)prompt_store_bytes_per_token(cfg);
+    m->bytes = *bytes;
     return m;
 }
 
 /*
  * Unload callback: no request holds the model any more (the registry's
- * grace period has passed). Its engine gets the app's shutdown message,
- * drains (nothing is queued) and returns; TRANSIENT, the supervisor does
- * not restart it after a clean return. Then the device thread and the
- * weights go. Runs on the thread that called model_registry_reclaim (the
- * blocking pool, or main at shutdown after the app stopped).
+ * grace period has passed). A model whose engine never started, or whose
+ * app is gone (server shutdown: its supervisor stopped the engine), is
+ * freed now. Otherwise the engine gets the app's shutdown message and the
+ * model joins ctx->models_retired: the engine drains (nothing is queued)
+ * and returns, TRANSIENT, so the supervisor does not restart it, and its
+ * clean DOWN marks the model down (served_model_engine_down) for
+ * served_models_collect to free. Nothing here waits for the engine: it
+ * runs on the app's loop, and this may run on any thread (2026-11-22,
+ * review: a 10 s wait here on the loop thread stalled the whole server and
+ * then leaked the model). The registry counts the model's bytes until
+ * served_models_collect hands them back.
  */
-static void served_model_unload(void *ud, void *model) {
-    (void)ud;
+/* Asks m's engine to stop (it drains and returns). Lost when the engine is
+ * between incarnations or its mailbox is full; harmless when repeated. */
+static void engine_stop(ServedModel *m) {
+    xtc_pid_t p = engine_lookup(&m->sh);
+    if (!xtc_pid_is_none(p)) (void)xtc_send(p, XTC_APP_SHUTDOWN_MSG, sizeof(XTC_APP_SHUTDOWN_MSG));
+}
+
+static int served_model_unload(void *ud, void *model) {
+    ApiContext *ctx = (ApiContext *)ud;
     ServedModel *m = (ServedModel *)model;
-    /* After the app is gone (server shutdown) its supervisor has killed
-     * the engine already: nothing to stop. */
-    if (atomic_load(&m->started) == 1 && m->sh.reg && m->ctx->app) {
-        for (int i = 0; i < 2000; i++) {   /* 10 s: an engine drains in microseconds when idle */
-            xtc_pid_t p = engine_lookup(&m->sh);
-            if (xtc_pid_is_none(p)) break;
-            (void)xtc_send(p, XTC_APP_SHUTDOWN_MSG, sizeof(XTC_APP_SHUTDOWN_MSG));
-            struct timespec ts = { 0, 5 * 1000 * 1000 };
-            nanosleep(&ts, NULL);
-        }
-        if (!xtc_pid_is_none(engine_lookup(&m->sh))) {
-            /* shortcut: an engine that does not stop in 10 s keeps its model
-             * mapped (leaked) rather than freed under it; log it. */
-            DLOG_ERROR("[models] {}: the engine did not stop; its memory stays mapped", m->reg_name);
-            return;
-        }
+    if (atomic_load(&m->started) != 1 || !m->sh.reg || !ctx->app) {
+        if (m->sh.device[0]) device_worker_set_loop(m->sh.device[0], NULL);
+        served_free(m);
+        return MODEL_UNLOAD_DONE;
     }
-    served_free(m);
+    engine_stop(m);
+    pthread_mutex_lock(&ctx->models_mu);
+    m->next = ctx->models_retired;
+    ctx->models_retired = m;
+    pthread_mutex_unlock(&ctx->models_mu);
+    return MODEL_UNLOAD_DEFERRED;
+}
+
+/* NB: once down is set, served_models_collect (on the blocking pool) may
+ * free m at any time, the reg_name the supervisor's spec points to
+ * included. The supervisor reads nothing of the spec's strings after its
+ * on_child_down hook for a child it does not restart (libxtc sup.c
+ * __child_down), and a clean TRANSIENT exit is not restarted. */
+void served_model_engine_down(ApiContext *ctx, void *engine_arg, int clean) {
+    ServedModel *m = (ServedModel *)(void *)((char *)engine_arg - offsetof(ServedModel, sh));
+    if (!clean) return;   /* a crash: the supervisor restarts it, and collect stops the restart */
+    atomic_store(&m->down, 1);
+    xtc_pid_t k = XTC_PID_NONE;
+    uint8_t wake = 1;
+    if (ctx->engine.reg && xtc_reg_get(ctx->engine.reg, SERVED_MODELS_KEEPER, &k) == XTC_OK)
+        (void)xtc_send(k, &wake, 1);   /* lost when full: the next sweep collects it */
+}
+
+int served_models_collect(void *ud) {
+    ApiContext *ctx = (ApiContext *)ud;
+    ServedModel *done = NULL;
+    pthread_mutex_lock(&ctx->models_mu);
+    for (ServedModel **pp = &ctx->models_retired; *pp;) {
+        ServedModel *m = *pp;
+        if (atomic_load(&m->down)) {
+            *pp = m->next;
+            m->next = done;
+            done = m;
+            continue;
+        }
+        engine_stop(m);   /* again: a restart or a full mailbox may have lost the first */
+        pp = &m->next;
+    }
+    pthread_mutex_unlock(&ctx->models_mu);
+    while (done) {
+        ServedModel *nx = done->next;
+        size_t b = done->bytes;
+        served_free(done);
+        model_registry_unloaded(&ctx->models, b);
+        done = nx;
+    }
+    return atomic_load(&ctx->running);
 }
 
 static size_t served_model_estimate(void *ud, const char *path) {
@@ -176,7 +230,8 @@ static size_t served_model_estimate(void *ud, const char *path) {
 }
 
 ModelLoaderOps served_model_ops(ApiContext *ctx) {
-    ModelLoaderOps ops = { served_model_load, served_model_unload, served_model_estimate, ctx };
+    ModelLoaderOps ops = { served_model_load, served_model_unload, served_model_estimate,
+                           served_models_collect, ctx };
     return ops;
 }
 
@@ -352,6 +407,7 @@ void served_models_sweep(ApiContext *ctx) {
     if (!ctx->models_on) return;
     if (ctx->keep_alive_ns > 0) (void)model_registry_expire(&ctx->models, xtc_clock_mono(), ctx->keep_alive_ns);
     model_registry_reclaim(&ctx->models);
+    (void)served_models_collect(ctx);
 }
 
 void served_models_detach(ApiContext *ctx) {
@@ -366,4 +422,30 @@ void served_models_detach(ApiContext *ctx) {
         m->sh.reg = NULL;
         model_registry_release(e);
     }
+    pthread_mutex_lock(&ctx->models_mu);
+    for (ServedModel *m = ctx->models_retired; m; m = m->next) {
+        if (m->sh.device[0]) device_worker_set_loop(m->sh.device[0], NULL);
+        m->sh.reg = NULL;
+    }
+    pthread_mutex_unlock(&ctx->models_mu);
+}
+
+void served_models_fini(ApiContext *ctx) {
+    if (!ctx->models_on) return;
+    /* The app is gone, so is every engine: the retired models' memory goes
+     * now, then the registry's. */
+    pthread_mutex_lock(&ctx->models_mu);
+    ServedModel *m = ctx->models_retired;
+    ctx->models_retired = NULL;
+    pthread_mutex_unlock(&ctx->models_mu);
+    while (m) {
+        ServedModel *nx = m->next;
+        size_t b = m->bytes;
+        served_free(m);
+        model_registry_unloaded(&ctx->models, b);
+        m = nx;
+    }
+    model_registry_fini(&ctx->models);
+    pthread_mutex_destroy(&ctx->models_mu);
+    ctx->models_on = 0;
 }

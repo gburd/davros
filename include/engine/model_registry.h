@@ -33,9 +33,14 @@
  *     sweep does).
  *
  * Memory budget: budget_bytes (0: none) bounds the sum of the loaded
- * models' costs, counted until a model is actually unloaded. A load that
- * would exceed it first unloads idle models (no request holding them, not
- * pinned), least recently used first; if that is not enough, it is refused.
+ * models' costs, counted until a model is actually unloaded (a deferred
+ * unload counts until model_registry_unloaded). A load that would exceed
+ * it first unloads idle models (no request holding them, not pinned),
+ * least recently used first, and waits up to 10 s for deferred unloads to
+ * finish (calling ModelLoaderOps.collect); if that is not enough, it is
+ * refused. NB: that wait sleeps the calling thread, so a load that may
+ * evict runs off the loop; on a proc it does not wait at all, since a
+ * deferred unload may need the loop to finish.
  */
 
 #include <stdatomic.h>
@@ -49,12 +54,22 @@ typedef struct {
      * failure, with why. Called on the writer's thread without the
      * registry's table lock held by readers (they never wait for it). */
     void *(*load)(void *ud, const char *path, size_t *bytes, char *why, size_t why_cap);
-    /* Frees what load made. Called from model_registry_reclaim (or fini),
-     * after every reader has left. */
-    void  (*unload)(void *ud, void *model);
+    /* Frees what load made, or starts freeing it: MODEL_UNLOAD_DONE when
+     * it is gone, MODEL_UNLOAD_DEFERRED when the loader frees it later
+     * and then calls model_registry_unloaded with its cost (the bytes stay
+     * counted until then). Called from model_registry_reclaim (or fini),
+     * after every reader has left. NB: a model the registry never
+     * published (a load refused after its load callback) must be freed at
+     * once (MODEL_UNLOAD_DONE): nothing was started for it. */
+    int   (*unload)(void *ud, void *model);
     /* Optional: the cost load would report, before loading (e.g. the file
      * size), so the budget is checked before the work. 0: unknown. */
     size_t (*estimate)(void *ud, const char *path);
+    /* Optional: finishes the deferred unloads that can finish now (each
+     * calls model_registry_unloaded). A load waiting for room calls it
+     * while it waits, off the loop, under the writers' lock; 0 means the
+     * rest never will (the server is stopping): stop waiting. */
+    int   (*collect)(void *ud);
     void  *ud;
 } ModelLoaderOps;
 
@@ -68,6 +83,7 @@ typedef struct {
     struct xtc_amutex *rmu;          /* model_registry_reclaim: one caller at a time */
     atomic_uintptr_t table;          /* struct ModelTable *, published (the -std=c99 build has no _Atomic(T *)) */
     atomic_llong   used_bytes;       /* loaded models' costs, until each is unloaded */
+    atomic_llong   pending_bytes;    /* of those, models whose deferred unload has not finished */
     atomic_llong   loads, unloads, evictions;
 } ModelRegistry;
 
@@ -75,6 +91,8 @@ enum {
     MODEL_REG_PINNED  = 1u << 0,   /* never evicted for the budget */
     MODEL_REG_REPLACE = 1u << 1    /* a loaded model of this name is swapped out */
 };
+
+enum { MODEL_UNLOAD_DONE = 0, MODEL_UNLOAD_DEFERRED = 1 };
 
 enum {
     MODEL_REG_OK = 0,
@@ -119,6 +137,10 @@ ModelEntry *model_registry_acquire(ModelRegistry *r, const char *name);
 void        model_registry_release(ModelEntry *e);
 void       *model_registry_model(const ModelEntry *e);
 const char *model_registry_entry_name(const ModelEntry *e);
+
+/* A deferred unload (MODEL_UNLOAD_DEFERRED) finished: its bytes are free.
+ * Any thread. */
+void model_registry_unloaded(ModelRegistry *r, size_t bytes);
 
 /* Frees what earlier unloads, swaps and releases retired: waits for two
  * xtc_rcu grace periods. Blocks while a reader is inside a lookup. */

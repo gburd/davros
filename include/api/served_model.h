@@ -17,8 +17,14 @@
  * are its loader callbacks. A request takes a reference with
  * model_registry_acquire and holds it until its last job is freed, so a
  * model is unloaded (served_model_unload, after the registry's RCU grace
- * period) only when no request runs on it: unload stops the engine, joins
- * its device thread and frees the weights.
+ * period) only when no request runs on it. Unload never waits for the
+ * engine (which runs on the app's loop): it sends the engine the app's
+ * shutdown message and parks the model on ApiContext.models_retired; the
+ * engine's clean DOWN (served_model_engine_down) marks it, and
+ * served_models_collect (the keeper's sweep, or a load waiting for room)
+ * joins its device thread, frees the weights and gives the registry its
+ * bytes back. Every model load, unload and reclaim runs off the loop, on
+ * the blocking pool or on main.
  *
  * Limits, each refused with a clear message: the model must be one the
  * batch core serves (batch_core_supported) and runs on the CPU, with
@@ -80,11 +86,28 @@ char *api_models_unload(ApiContext *ctx, const char *body, int *status);
 void served_models_list(ApiContext *ctx, JsonBuf *jb);
 
 /* --keep-alive: unloads run-time models idle that long, then frees what
- * unloads retired (model_registry_reclaim). On the blocking pool. */
+ * unloads retired (model_registry_reclaim, served_models_collect). On the
+ * blocking pool. */
 void served_models_sweep(ApiContext *ctx);
+
+/* The registry name of the models-keeper proc, which the sweep runs on
+ * (http_server.c); a served engine's clean DOWN wakes it. */
+#define SERVED_MODELS_KEEPER "models-keeper"
+
+/* The supervisor's on_child_down for a served model's engine (spec.arg is
+ * engine_arg): clean = it returned (its unload's stop). Must not park. */
+void served_model_engine_down(ApiContext *ctx, void *engine_arg, int clean);
+
+/* Frees every retired model whose engine has stopped. Off the loop. ud is
+ * the ApiContext. Returns whether the server still runs. */
+int served_models_collect(void *ud);
 
 /* Before the app's loop is freed: no served model's device thread or
  * engine state refers to it or its registry any more. */
 void served_models_detach(ApiContext *ctx);
+
+/* After the app is gone: frees every model, retired or loaded, and the
+ * registry. */
+void served_models_fini(ApiContext *ctx);
 
 #endif /* DAVROS_API_SERVED_MODEL_H */

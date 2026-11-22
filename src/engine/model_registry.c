@@ -4,11 +4,13 @@
 #include "engine/model_registry.h"
 
 #include <xtc.h>
+#include <xtc_proc.h>
 #include <xtc_rcu.h>
 #include <xtc_sync.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 struct ModelEntry {
     ModelRegistry *r;
@@ -40,12 +42,34 @@ static ModelTable *table_new(int n) {
 /* xtc_rcu callbacks: run once no reader can still see the object. */
 static void table_free_cb(void *p) { free(p); }
 
+/* Unloads model: its bytes leave used_bytes now, or move to pending_bytes
+ * until the loader's model_registry_unloaded. */
+static void unload_model(ModelRegistry *r, void *model, size_t bytes) {
+    if (r->ops.unload(r->ops.ud, model) == MODEL_UNLOAD_DEFERRED) {
+        atomic_fetch_add(&r->pending_bytes, (long long)bytes);
+        return;
+    }
+    atomic_fetch_sub(&r->used_bytes, (long long)bytes);
+    atomic_fetch_add(&r->unloads, 1);
+}
+
+void model_registry_unloaded(ModelRegistry *r, size_t bytes) {
+    atomic_fetch_sub(&r->used_bytes, (long long)bytes);
+    atomic_fetch_sub(&r->pending_bytes, (long long)bytes);
+    atomic_fetch_add(&r->unloads, 1);
+}
+
+/* A model load made that was never published (no request saw it, its
+ * engine never started): the loader frees it at once. */
+static void unload_unpublished(ModelRegistry *r, ModelEntry *e) {
+    (void)r->ops.unload(r->ops.ud, e->model);
+    atomic_fetch_sub(&r->used_bytes, (long long)e->bytes);
+    free(e);
+}
+
 static void entry_free_cb(void *p) {
     ModelEntry *e = (ModelEntry *)p;
-    ModelRegistry *r = e->r;
-    r->ops.unload(r->ops.ud, e->model);
-    atomic_fetch_sub(&r->used_bytes, (long long)e->bytes);
-    atomic_fetch_add(&r->unloads, 1);
+    unload_model(e->r, e->model, e->bytes);
     free(e);
 }
 
@@ -199,6 +223,22 @@ static int lru_idle(const ModelTable *t, int keep) {
     return v;
 }
 
+/* Waits (up to 10 s) for a deferred unload to give its bytes back.
+ * Returns 1 when some did, 0 when none is pending, none finished, or the
+ * caller is a proc (a deferred unload may need its loop to finish). */
+static int wait_pending(ModelRegistry *r) {
+    long long p0 = atomic_load(&r->pending_bytes);
+    if (p0 <= 0 || !xtc_pid_is_none(xtc_self())) return 0;
+    for (int i = 0; i < 10000; i++) {
+        int more = r->ops.collect ? r->ops.collect(r->ops.ud) : 1;
+        if (atomic_load(&r->pending_bytes) < p0) return 1;
+        if (!more) return 0;
+        struct timespec ts = { 0, 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    return 0;
+}
+
 /* Under wmu: unloads idle models, least recently used first, until `need`
  * more bytes fit in the budget. keep_name: a model not to evict (the one a
  * swap replaces: it serves until the new one is up), or NULL. Returns 1
@@ -206,15 +246,24 @@ static int lru_idle(const ModelTable *t, int keep) {
 static int make_room(ModelRegistry *r, size_t need, const char *keep_name) {
     if (r->budget_bytes == 0) return 1;
     for (;;) {
-        if ((size_t)atomic_load(&r->used_bytes) + need <= r->budget_bytes) return 1;
+        long long used = atomic_load(&r->used_bytes), pend = atomic_load(&r->pending_bytes);
+        if ((size_t)used + need <= r->budget_bytes) return 1;
+        /* Enough is on its way out (deferred unloads): wait for it rather
+         * than evict more. */
+        if (pend > 0 && (size_t)(used - pend) + need <= r->budget_bytes) {
+            if (wait_pending(r)) continue;
+            return 0;
+        }
         ModelTable *t = table_get(r);
         int v = lru_idle(t, keep_name ? find(t, keep_name) : -1);
         if (v < 0) {
             /* Models already out of the table may still wait for their
-             * grace period: free them and look once more. */
-            long long before = atomic_load(&r->used_bytes);
+             * grace period, or for a deferred unload to finish: free or
+             * wait for them and look once more. */
             model_registry_reclaim(r);
-            if (atomic_load(&r->used_bytes) == before) return 0;
+            if (atomic_load(&r->used_bytes) == used && atomic_load(&r->pending_bytes) == pend &&
+                !wait_pending(r))
+                return 0;
             continue;
         }
         int got = table_evict(r, v);
@@ -279,9 +328,7 @@ int model_registry_load(ModelRegistry *r, const char *name, const char *path, un
     }
     atomic_fetch_add(&r->used_bytes, (long long)e->bytes);
     if (e->bytes > est && !make_room(r, 0, name)) {
-        r->ops.unload(r->ops.ud, e->model);
-        atomic_fetch_sub(&r->used_bytes, (long long)e->bytes);
-        free(e);
+        unload_unpublished(r, e);
         snprintf(why, why_cap, "not enough room in the model memory budget (%zu MiB) for %s",
                  r->budget_bytes >> 20, name);
         rc = MODEL_REG_E_BUDGET;
@@ -294,9 +341,7 @@ int model_registry_load(ModelRegistry *r, const char *name, const char *path, un
     atomic_init(&e->refs, 1);
     atomic_init(&e->last_used_ns, (long long)xtc_clock_mono());
     if (table_put(r, e, find(table_get(r), name)) != 0) {
-        r->ops.unload(r->ops.ud, e->model);
-        atomic_fetch_sub(&r->used_bytes, (long long)e->bytes);
-        free(e);
+        unload_unpublished(r, e);
         rc = MODEL_REG_E_NOMEM;
         goto out;
     }
