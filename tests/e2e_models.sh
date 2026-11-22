@@ -2,7 +2,8 @@
 # e2e_models.sh — several models in one server (ROADMAP 2.13 / 3.14) over
 # real sockets. The primary model plus a second one (--serve-model) and a
 # --models-dir: each request's "model" picks its model and gets the text
-# that model gives alone (interleaved, 8 at once); an unknown "model" is a
+# that model gives alone (interleaved, 8 at once); token ids are checked
+# against that model's vocabulary; an unknown "model" is a
 # 404 here (a one-model server runs it on --model); a served model's text equals the text it gives as a
 # server's own model (its tokenizer and template); a name in --models-dir loads on first use; unload while a
 # request runs waits for it; a swap ("replace": true) under 8 clients drops
@@ -123,6 +124,25 @@ sys.exit(1 if bad else 0)
 PY
 [ "$(lp second)" = "$(cat "$TMP/own_lp.txt")" ] && pass "logprobs name a served model's tokens with its own tokenizer" \
     || fail "logprobs tokens: served '$(lp second)' own '$(cat "$TMP/own_lp.txt")'"
+# Token ids are checked against the model the request runs: an id past
+# one model's vocabulary and inside the other's is a 400 on the first and
+# runs on the second (prompt, logit_bias and stop_token_ids alike).
+read -r VP VS <<<"$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
+d = {m["id"]: m for m in json.load(sys.stdin)["data"]}
+print(list(d.values())[0]["vocab_size"], d["second"]["vocab_size"])')"
+ID=$(( (VP < VS ? VP : VS) + 5 ))
+idreq() {   # model, prompt ids, extra JSON: the status
+    curl -s -o /dev/null -w '%{http_code}' "$URL/v1/completions" -H "Content-Type: application/json" \
+        -d "{\"model\":\"$1\",\"prompt\":[$2],\"max_tokens\":2${3:-}}"
+}
+P=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
+SMALL=$([ "$VP" -lt "$VS" ] && echo "$P" || echo second); LARGE=$([ "$VP" -lt "$VS" ] && echo second || echo "$P")
+r="$(idreq "$SMALL" "$ID") $(idreq "$LARGE" "$ID")"
+r="$r $(idreq "$SMALL" 1 ",\"logit_bias\":{\"$ID\":1}") $(idreq "$LARGE" 1 ",\"logit_bias\":{\"$ID\":1}")"
+r="$r $(idreq "$SMALL" 1 ",\"stop_token_ids\":[$ID]") $(idreq "$LARGE" 1 ",\"stop_token_ids\":[$ID]")"
+if [ "$VP" = "$VS" ]; then want="400 400 400 400 400 400"; else want="400 200 400 200 400 200"; fi
+[ "$r" = "$want" ] && pass "token ids are checked against the model the request runs (id $ID: $r)" \
+    || fail "id $ID ($P vocab $VP, second $VS): $r, want $want"
 cfg=$(curl -s "$URL/v1/config" | $PY -c 'import json,sys; m=json.load(sys.stdin)["features"]["models"]; print(m["enabled"], m["runtime_load"])')
 [ "$cfg" = "True False" ] && pass "/v1/config reports features.models" || fail "/v1/config models: $cfg"
 p=$(run 1 '[["gpt-4o",1]]' | $PY -c 'import json,sys; print(list(json.load(sys.stdin).values())[0].split("::")[0])')

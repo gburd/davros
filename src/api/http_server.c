@@ -2436,22 +2436,18 @@ static void api_test_fault_arm_if_marked(const char *body) {
         atomic_store(&g_fault_armed, 1);
 }
 
-/* Returns 0, or -1 with *why set (400 naming "prompt"). Token-id prompts are
- * checked here, before each choice takes its copy: ids below vocab, at most
- * max_len (the context) of them. */
-static int prompt_list_parse(const char *body, int vocab, int max_len, PromptList *pl, const char **why) {
+/* Returns 0, or -1 with *why set (400 naming "prompt"). Token-id prompts'
+ * ids and lengths need the model, which is not known yet: request_ids_check
+ * checks them once it is. */
+static int prompt_list_parse(const char *body, PromptList *pl, const char **why) {
     memset(pl, 0, sizeof(*pl));
     char *s = json_field_string(body, "prompt");
     if (s) { pl->text[0] = s; pl->n = 1; return 0; }
     int n = json_field_token_prompts(body, "prompt", pl->ids, pl->n_ids, CHAT_MAX_N);
     if (n > 0) {
         pl->n = n;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n; i++)
             if (pl->n_ids[i] == 0) { *why = "prompt is empty"; return -1; }
-            if (pl->n_ids[i] > max_len) { *why = PROMPT_TOO_LONG; return -1; }
-            for (int k = 0; k < pl->n_ids[i]; k++)
-                if (pl->ids[i][k] >= vocab) { *why = "prompt has a token id outside the vocabulary"; return -1; }
-        }
         return 0;
     }
     if (n == -2) { *why = "Too many prompts (the limit is 64)"; return -1; }
@@ -2485,14 +2481,39 @@ static int ids_in_vocab(const int *ids, int n, int vocab) {
     return 1;
 }
 
-/* Range and type checks that need the model or the endpoint (vLLM's
- * check_logprobs and SamplingParams validation): sets req->invalid. */
-static void request_check(ChatRequest *req, int completions, int vocab) {
+/* The vocabulary requests may name ids of: the smaller of the model's and
+ * its tokenizer's (api_vocab_size for the primary). */
+static int view_vocab(const ModelView *mv) {
+    int n = mv->cfg ? mv->cfg->vocab_size : 0;
+    if (mv->tok && mv->tok->vocab_size < n) n = mv->tok->vocab_size;
+    return n;
+}
+
+/* The checks of token ids against the model the request runs (chat_job_
+ * model resolved it): logit_bias and stop_token_ids ids, and token-id
+ * prompts' ids and lengths (pl: NULL or the list). Returns 0, or -1 with
+ * *param and *why set (a 400). */
+static int request_ids_check(const ChatJob *cj, const PromptList *pl, const char **param, const char **why) {
+    int vocab = view_vocab(&cj->mv);
+    const ChatRequest *req = &cj->req;
+    *param = NULL;
     if (!ids_in_vocab(req->bias_ids, req->n_bias, vocab))
-        req->invalid = "logit_bias", req->invalid_why = "logit_bias has a token id outside the vocabulary";
+        *param = "logit_bias", *why = "logit_bias has a token id outside the vocabulary";
     else if (!ids_in_vocab(req->stop_ids, req->n_stop_ids, vocab))
-        req->invalid = "stop_token_ids", req->invalid_why = "stop_token_ids has a token id outside the vocabulary";
-    else if (req->min_tokens < 0)
+        *param = "stop_token_ids", *why = "stop_token_ids has a token id outside the vocabulary";
+    for (int i = 0; !*param && pl && i < pl->n; i++) {
+        if (!pl->ids[i]) continue;
+        if (pl->n_ids[i] > (cj->mv.cfg ? cj->mv.cfg->seq_len : 0)) *param = "prompt", *why = PROMPT_TOO_LONG;
+        else if (!ids_in_vocab(pl->ids[i], pl->n_ids[i], vocab))
+            *param = "prompt", *why = "prompt has a token id outside the vocabulary";
+    }
+    return *param ? -1 : 0;
+}
+
+/* Range and type checks that need the endpoint (vLLM's check_logprobs and
+ * SamplingParams validation): sets req->invalid. */
+static void request_check(ChatRequest *req, int completions) {
+    if (req->min_tokens < 0)
         req->invalid = "min_tokens", req->invalid_why = "min_tokens must be >= 0";
     else if ((req->set_mask & CHAT_SET_MAX_TOKENS) && req->min_tokens > req->max_tokens)
         req->invalid = "min_tokens", req->invalid_why = "min_tokens must not exceed max_tokens";
@@ -2719,8 +2740,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     if (completions && prc == TN_OK) {
         o->prompts = (PromptList *)calloc(1, sizeof(PromptList));
         if (!o->prompts) { send_error_ex(c, 500, "OOM", extra_headers); return; }
-        prompt_bad = prompt_list_parse(body, api_vocab_size(ctx), ctx->cfg ? ctx->cfg->seq_len : 0,
-                                       o->prompts, &prompt_why) != 0;
+        prompt_bad = prompt_list_parse(body, o->prompts, &prompt_why) != 0;
         if (!prompt_bad) o->n_prompts = o->prompts->n;
         if (!prompt_bad && prompt_take(cj, o->prompts, 0) != 0) {
             send_error_ex(c, 500, "OOM", extra_headers);
@@ -2748,7 +2768,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         return;
     }
     if (!cj->req.invalid)
-        request_check(&cj->req, completions, api_vocab_size(ctx));
+        request_check(&cj->req, completions);
     if (!cj->req.invalid && (cj->req.n < 1 || cj->req.n > ctx->server_config.max_n))
         cj->req.invalid = "n", cj->req.invalid_why = "n must be between 1 and the server's --max-n";
     if (!cj->req.invalid && cj->req.n * o->n_prompts > CHAT_MAX_N)
@@ -2774,6 +2794,11 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     if (st != 0) {
         if (st >= 400 && st < 500 && cj->why_param) send_invalid_status(c, st, cj->why_param, why, extra_headers);
         else send_error_ex(c, st, why, extra_headers);
+        return;
+    }
+    const char *id_param = NULL;
+    if (request_ids_check(cj, completions ? o->prompts : NULL, &id_param, &why) != 0) {
+        send_invalid(c, id_param, why, extra_headers);
         return;
     }
     if (chat_job_grammar(c, cj, extra_headers) != 0) return;

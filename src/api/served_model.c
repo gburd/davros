@@ -399,6 +399,13 @@ void served_models_list(ApiContext *ctx, JsonBuf *jb) {
         jb_raw(jb, ","); jb_key(jb, "active"); jb_int(jb, info[i].active);
         jb_raw(jb, ","); jb_key(jb, "bytes"); jb_int(jb, (long long)info[i].bytes);
         jb_raw(jb, ","); jb_key(jb, "pinned"); jb_bool(jb, info[i].pinned);
+        ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);   /* NULL: unloaded since */
+        if (e) {
+            ModelView v = served_model_view(e);
+            jb_raw(jb, ","); jb_key(jb, "context_length"); jb_int(jb, v.cfg->seq_len);
+            jb_raw(jb, ","); jb_key(jb, "vocab_size"); jb_int(jb, v.cfg->vocab_size);
+            model_registry_release(e);
+        }
         jb_raw(jb, "}");
     }
 }
