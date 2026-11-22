@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-22 — Several models in one server (wip/w2-mm, ROADMAP 2.13 / 3.14)
+
+- `api/served_model.{h,c}`: model_registry's loader. A model = LoadedModel + its tokenizer +
+  one CPU batch core (--parallel slots, KV for one context each, at most 8192) + pool +
+  device thread + EngineShared; the engine is a dynamic TRANSIENT xtc_sup_add_child under
+  "model.<file>.<seq>", started by the first request that needs it. Unload (after the RCU
+  grace period): XTC_APP_SHUTDOWN_MSG to the engine, wait for its name to go, join, free.
+- Requests: `chat_job_model` resolves "model" before anything reads the model; ChatJob holds
+  `mref` and a `ModelView` used for templates, tool formats, control-token neutralising,
+  logprob token text and the reply's "model"; the job goes to the model's own engine.
+- Flags `--serve-model` (pinned), `--models-dir`, `--keep-alive` (models-keeper proc, sweep on
+  the blocking pool), `--models-memory-mb`; `POST /v1/models/load|unload`; `/v1/models`
+  state/active/bytes; `/v1/config` features.models.
+- Not a repeatable `--model`: the config file's `model` is merged before argv, so the CLI's
+  would add a model instead of replacing it.
+- Scope: CPU, batched only; no LoRA/steering/drafts/best_of/mcts/images on served models.
+- Tests: tests/e2e_models.sh (13), test_args served-model flags.
+
 ### 2026-11-22 — wip/w2-mm on master: one KV cache key, routing on every route
 
 - `kv_cache/kv_key.h` KvKey {lora, salt, steer}; `gen_params_kv_key()`. PrefixCache.key,
