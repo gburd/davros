@@ -196,8 +196,10 @@
 - Completion: a waiter thread per device in `cudaEventSynchronize` on the step's end event
   signals an eventfd, the fence the device worker waits on. Steps of up to 64 rows replay a
   CUDA graph per (rows, wanted rows, run blocks, rest rows).
-- L4, 512 in / 128 out, c1/4/16: SmolLM2-1.7B Q8_0 103/302/550 (Vulkan 101/286/530, vLLM BF16
-  67/228/591), Llama-3.2-1B Q8_0 147/459/947 (Vulkan 142/428/871, vLLM 95/343/1057).
+- L4, 512 in / 128 out, c1/4/16, same run (30f3a1f0, 2 rounds): SmolLM2-1.7B Q8_0 CUDA
+  103/300/540 vs Vulkan 101/286/530, Llama-3.2-1B Q8_0 146/459/932 vs 142/428/871. Against
+  vLLM BF16 (b9954728, 1 round): SmolLM2 103/302/550 vs 67/228/591, Llama 147/459/947 vs
+  95/343/1057. Both builds `-dirty`; what was uncommitted is not recorded.
   Report docs/reports/serve-l4-cuda-2026-11-21.md, data benchmark_results/serve_cuda_2026-11-21.
 - tools/bench_serve.py: a `davros-cuda` server kind.
 

@@ -33,10 +33,19 @@ two), and time to first token p50 at 1 / 16.
 | Llama-3.2-1B | vLLM (BF16) | 94.5 | 343.4 | 1056.9 | 30 / 258 |
 
 Every request completed in every run. davros's numbers between 30f3a1f0 and b9954728 differ by
-the Q8_0 GEMV's 8 warps per block (16-row decode step 12.1 to 11.4 ms on the GPU).
+the Q8_0 GEMV's 8 warps per block (16-row decode step 12.1 to 11.4 ms on the GPU). Compare the
+Vulkan and CUDA rows of one model with each other, and vLLM with the b9954728 row only: they
+come from different runs.
+
+Both builds were from trees with uncommitted changes (`meta.json`: `30f3a1f0-dirty`,
+`b9954728-dirty`), and what was uncommitted is not recorded. The module sources of the next
+commits differ from 30f3a1f0 by the Q8_0 GEMV's warps per block and the head-width-128 tile
+(b9954728; neither model here has head width 128), and from b9954728 by nothing (2555018c added
+CMake, tests and docs). So the runs correspond to those commits as closely as the record shows,
+not exactly.
 
 The CUDA module is 2-3% faster than the Vulkan module at one request, 5-7% at four and 2-7% at
-sixteen, and its time to first token is 20-25% lower. Against vLLM, davros leads at one and four
+sixteen, and its time to first token is 18-25% lower. Against vLLM, davros leads at one and four
 requests (1.5x and 1.3x: Q8_0 weights are half the bytes of BF16, and single-stream decode is a
 weight stream) and trails at sixteen by 7% (SmolLM2) and 10% (Llama). vLLM's time to first
 token at one request is about half of davros's.
