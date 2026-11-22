@@ -721,6 +721,17 @@ and a placement planner decides which device runs which layers and which rows.
     GPTQ repacked at load (models §2.3). (M)
 11. **Quantization tooling:** importance-matrix collection and a quantizer for
     mixed-precision recipes (ds4 §4.20, llama.cpp `llama-quantize`). (M, after 5.10)
+    Folded into 5.12.
+12. **Fit-to-host quantization (required, owner 2026-11-22).** At load, davros quantizes a
+    high-precision model (safetensors or a BF16/F16 GGUF) to fit the host's memory with the
+    least damage, the LookAtMyQuant method: a sensitivity per tensor and code (a LookAtMyQuant
+    measurement file, davros's own `--fit-measure`, or a fast importance-weighted proxy), a
+    knapsack under the budget placement leaves after KV and scratch, C quantizers, and the
+    result cached as a GGUF keyed by source and plan. Codes: davros's K-quants and Q8_0, and
+    LookAtMyQuant's trellis codes (tr1..tr4: an RHT of the input, a 12-bit bitshift trellis per
+    row) with new CPU, Vulkan and CUDA kernels and a C Viterbi encoder. Design:
+    [docs/design/fit-quantization.md](design/fit-quantization.md). Order: 5.10's safetensors
+    loading and the C K-quant quantizers; the fit mode; trellis codes; `--fit-measure`. (L)
 
 Done so far: Vulkan first cut (2026-11-11, `--device vulkan`): dense attention models with
 F32/F16/Q8_0 weights, the whole forward pass on the device behind the batch core, one KV

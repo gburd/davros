@@ -4,6 +4,14 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-22 — Owner: fit-to-host quantization is required
+
+- davros quantizes a high-precision model at load to fit the host (ROADMAP 5.12), using
+  LookAtMyQuant's method (per-tensor sensitivity, a knapsack under a budget) and its trellis
+  codes as new CPU, Vulkan and CUDA kernels. Prerequisites the owner named: a high-precision
+  source (safetensors loading, 5.10) and C quantizers for the K-quants. Design:
+  `docs/design/fit-quantization.md`.
+
 ### 2026-11-22 — The CUDA module
 
 - CUDA is a dlopen module like Vulkan (`davros-cuda.so`, the same `DvBackend` ABI), so the core
