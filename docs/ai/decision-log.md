@@ -4,6 +4,19 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-22 — The CUDA module
+
+- CUDA is a dlopen module like Vulkan (`davros-cuda.so`, the same `DvBackend` ABI), so the core
+  binary links no CUDA library.
+- Q8_0 runs on 8-bit activations up to 16 rows and cuBLAS from 17; other types use cuBLAS from 8
+  rows, through F16 copies of the weights capped at half the free device memory minus 512 MiB
+  (`DAVROS_CU_F16_COPIES_MB` lowers it), so a second part, model or process still fits.
+- Prompt attention falls back to the one-row kernel when the device's shared memory is too small
+  for the tensor-core kernel (Turing), rather than refusing the GPU: the T4 is the commonest
+  cloud GPU.
+- CUDA development runs on floki's RTX 3070 Ti with CUDA 12.9 from the nix store; EC2 only for
+  datacenter-GPU measurements.
+
 ### 2026-11-22 — The SIMD pool and `--engines N`
 
 - The pool keeps its own spin and chunk claims and parks on `xtc_notify`, because `xtc_barrier`

@@ -90,7 +90,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Layers split across CPU and GPU, both busy | N | N | N | P (run in turn) | N | P (`--placement`: pipeline or in turn, by a startup probe; the CPU part is the bottleneck on floki) | 5.4 |
 | MoE experts streamed from SSD | N | N | N | N (mmap) | Y | N | 5.8 |
 | NPU backends | P | Y (Ascend) | N | Y (CANN, OpenVINO, Hexagon) | N | N | 5.7 |
-| GPU backends | CUDA, ROCm, XPU, TPU | CUDA, ROCm, XPU, TPU, MPS | CUDA | CUDA, HIP, Metal, Vulkan, SYCL, … | Metal, CUDA, ROCm | Vulkan | 5.2, 5.5 |
+| GPU backends | CUDA, ROCm, XPU, TPU | CUDA, ROCm, XPU, TPU, MPS | CUDA | CUDA, HIP, Metal, Vulkan, SYCL, … | Metal, CUDA, ROCm | Vulkan, CUDA | 5.2, 5.5 |
 | Real CPU inference | P | P (AMX) | N | Y | N (reference only) | Y | 3.2, 4 |
 | Ternary / BitNet | N | N | N | Y (TQ1_0/TQ2_0) | N | Y | |
 | OS | Linux; macOS (CPU, experimental) | Linux; macOS (MLX) | Linux (Windows deprecated since 0.18) | Linux, macOS, Windows, BSD | macOS, Linux | Linux | 4 |
@@ -679,7 +679,15 @@ and a placement planner decides which device runs which layers and which rows.
    above 80% busy (floki's 7B: GPU 27-38%).
 5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
-   fence). (L)
+   fence). (L) (**2026-11-22**: `davros-cuda.so`, `make CUDA=1`, `--device cuda`: dense Llama-family
+   and Qwen3 models in F16, Q8_0, Q4_0/1, Q5_0/1 and Q2_K-Q6_K; cuBLAS for steps of 8+ rows, Q8_0
+   GEMV on 8-bit activations, tensor-core prompt attention with a one-row fallback for GPUs
+   with less shared memory (Turing), CUDA graphs for decode, an event waiter thread as the fence;
+   `same_kernel_rows` so speculation keeps the text; compute capability 7.0+. L4, SmolLM2-1.7B
+   Q8_0, output tok/s c1/c4/c16: CUDA 102.6/299.5/539.8 against Vulkan 100.7/286.1/529.5 in one run
+   ([report](reports/serve-l4-cuda-2026-11-21.md)); against vLLM (one round) ahead at c1 and c4,
+   7-10% behind at c16 (decode attention). Open: MoE, Gemma/Phi/GPT-OSS on CUDA, FP8/FP4, HIP,
+   the placement estimate counting device bytes rather than file bytes.)
 6. **Several GPUs:** layers placed over up to 16 devices from free memory, then tensor
    parallel inside pairs of GPUs with pipeline across pairs (ds4 §4.7, vLLM/SGLang TP). Later,
    tensor parallel between two hosts over RDMA with TCP fallback, the verbs library loaded with
