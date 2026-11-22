@@ -13,7 +13,8 @@
  *      KV16_MAX_DIFF of the CPU's range, same argmax;
  *   2. an 8-row prefill (cuBLAS, f16 inputs) of another slot: its last
  *      row against the CPU at position 7;
- *   3. 16 greedy tokens: the same ids; decode steps replay a CUDA graph,
+ *   3. 16 greedy tokens: the same ids (a near tie within the single-row
+ *      bound continues from the CPU's id); decode steps replay a CUDA graph,
  *      and a replayed step has the bits of one launched directly;
  *   4. a 24-row step wanting every row's logits (the gather);
  *   5. a long context (300 positions in 32-row steps, then one row, which
@@ -294,8 +295,18 @@ static int single_rows(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *t
     return same_top;
 }
 
+/* The CPU's logits of its argmax a and the GPU's pick b differ by less
+ * than the single-row bound of the range: a tie the bound allows either
+ * way (qwen2.5-0.5b q4_0: a 4e-4 gap at position 12). */
+static int near_tie(const float *cl, int V, int a, int b) {
+    float lo = cl[0], hi = cl[0];
+    for (int i = 1; i < V; i++) { if (cl[i] < lo) lo = cl[i]; if (cl[i] > hi) hi = cl[i]; }
+    return (double)cl[a] - cl[b] <= KV16_MAX_DIFF * (hi > lo ? hi - lo : 1);
+}
+
 /* Part 3: greedy decode from position 8 on slot 0, then the graph checks.
- * Returns whether the ids matched; seq gets the 24 tokens. */
+ * A near tie continues both from the CPU's id. Returns whether the ids
+ * matched; seq gets the 24 tokens. */
 static int greedy(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *toks, int *seq, float *gl) {
     int V = M->config.vocab_size, gt = argmax(M->state->logits, V), ct = gt, same = 1;
     memcpy(seq, toks, 8 * sizeof(int));
@@ -307,6 +318,11 @@ static int greedy(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *toks, 
         const float *c2 = cpu_step(M, tp, ct, p);
         gt = argmax(gl, V);
         ct = argmax(c2, V);
+        if (gt != ct && near_tie(c2, V, ct, gt)) {
+            printf("  near tie at position %d: gpu %d cpu %d (CPU logits %.6f / %.6f); both go on with %d\n", p,
+                   gt, ct, c2[ct], c2[gt], ct);
+            gt = ct;
+        }
         if (gt != ct) { same = 0; printf("  diverged at position %d: gpu %d cpu %d\n", p, gt, ct); break; }
     }
     TEST_ASSERT(same, "greedy decode: same 16 tokens on the GPU and the CPU");
@@ -539,7 +555,9 @@ int main(void) {
     cu_set_host(dv_backend_host());
     ThreadPool *tp = threadpool_create(4);
     static LoadedModel M;
-    TEST_ASSERT(load_gguf_model(&M, path, true, 0, tp, false) == TN_OK, "load model");
+    int loaded = load_gguf_model(&M, path, true, 0, tp, false) == TN_OK;
+    TEST_ASSERT(loaded, "load model");
+    if (!loaded) { threadpool_destroy(tp); cu_dev_close(d); TEST_SUMMARY(); }
     const char *why = cu_model_supported(&M.config, &M.weights, &M.moe_config);
     if (!why) (void)cpu_weights(&M);   /* before the upload: it changes a K-quant head */
     if (why) {
