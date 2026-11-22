@@ -111,6 +111,7 @@
 #include "tokenizer/vocab_trie.h"
 #include "engine/engine.h"
 #include "engine/batch_core.h"
+#include "engine/spec_policy.h"
 #include "engine/device_worker.h"
 #include "kv_cache/kv_strategy.h"
 #include "multimodal/vision_pipeline.h"
@@ -3847,6 +3848,13 @@ static void start_parallel(ApiContext *ctx) {
                              "(batched serving covers dense, Qwen3, MLA, Mamba and routed-expert "
                              "models; not Qwen3.5 or Nemotron-H)";
     } else if (want > 1 || ctx->n_parts) {
+        /* The batch core drafts at most SPEC_POLICY_MAX_DEPTH rows per job
+         * and step; the CLI's --draft-model loop takes up to 64. */
+        if (ctx->server_config.spec_tokens > SPEC_POLICY_MAX_DEPTH) {
+            printf("[spec] --spec-tokens %d: the server drafts at most %d tokens per step; using %d\n",
+                   ctx->server_config.spec_tokens, SPEC_POLICY_MAX_DEPTH, SPEC_POLICY_MAX_DEPTH);
+            ctx->server_config.spec_tokens = SPEC_POLICY_MAX_DEPTH;
+        }
         int rows = ctx->server_config.parallel_batch;
         if (rows < want) rows = want;    /* every slot needs a row per step */
         /* All slots share the KV budget one context was sized from, or the

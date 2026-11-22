@@ -84,7 +84,7 @@ static const DavrosCfgKey g_schema[] = {
     { "max-batched-tokens", DAVROS_CFG_INT, "server", "Tokens per batched forward pass (same as parallel-batch)", NULL, 1, DAVROS_PARALLEL_BATCH_MAX, 0 },
     { "max-seqs",        DAVROS_CFG_INT,    "server", "Requests that get tokens in one batched pass (0 = all)", NULL, 0, DAVROS_PARALLEL_MAX, 0 },
     { "spec",            DAVROS_CFG_STRING, "server", "Speculative decoding by prompt lookup for every request (--parallel; auto: with a GPU)", "auto|ngram|off", 0, 0, 0 },
-    { "spec-tokens",     DAVROS_CFG_INT,    "server", "Draft tokens per step (same as spec-length)", NULL, 1, SPEC_TOKENS_MAX, 0 },
+    { "spec-tokens",     DAVROS_CFG_INT,    "server", "Draft tokens per step (same as spec-length; the server uses at most 8)", NULL, 1, SPEC_TOKENS_MAX, 0 },
     { "max-tokens-limit", DAVROS_CFG_INT,   "server", "Per-request max_tokens cap (0 = context)", NULL, 0, 16777216, 0 },
     { "best-of-max",     DAVROS_CFG_INT,    "server", "Largest best_of a request may ask for", NULL, 1, BEST_OF_N_MAX, 0 },
     { "max-n",           DAVROS_CFG_INT,    "server", "Most choices (n) one request may ask for", NULL, 1, CHAT_MAX_N, 0 },

@@ -221,16 +221,17 @@ fi
 # /v1/config says so, /metrics counts the drafts, and a request's
 # "speculative": false opts out (no drafts).
 # shellcheck disable=SC2086  # E2E_PARALLEL_ARGS is a flag list
-start_server "$MODEL" --parallel "$N" --queue-size 8 --spec ngram --spec-tokens 4 ${E2E_PARALLEL_ARGS:-} || exit 1
+# --spec-tokens above the server's 8 is clamped to 8, with a notice.
+start_server "$MODEL" --parallel "$N" --queue-size 8 --spec ngram --spec-tokens 12 ${E2E_PARALLEL_ARGS:-} || exit 1
 cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["spec"], p["spec_tokens"])')
 res=$(run_all spec seq "$N")
 m=$(curl -s "http://127.0.0.1:$PORT/metrics")
 prop=$(echo "$m" | awk '/^davros_spec_proposed_total /{print $2}')
 acc=$(echo "$m" | awk '/^davros_spec_accepted_total /{print $2}')
-if [ "$cfg" = "ngram 4" ] && [ "$res" = "1 1" ] && [ "${prop:-0}" -gt 0 ] && [ "${acc:--1}" -ge 0 ]; then
+if [ "$cfg" = "ngram 8" ] && grep -q "drafts at most 8 tokens per step" "$TMP/server.log" && [ "$res" = "1 1" ] && [ "${prop:-0}" -gt 0 ] && [ "${acc:--1}" -ge 0 ]; then
     pass "--spec ngram: $N requests, the sequential text ($prop drafts, $acc accepted)"
 else
-    fail "--spec ngram: /v1/config '$cfg' (want 'ngram 4'), all 200 and same text '$res', drafts '${prop:-}' accepted '${acc:-}'"
+    fail "--spec ngram: /v1/config '$cfg' (want 'ngram 8' and the clamp notice), all 200 and same text '$res', drafts '${prop:-}' accepted '${acc:-}'"
 fi
 res=$(run_all nospec seq "$N" ',"speculative":false')
 prop2=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_proposed_total /{print $2}')

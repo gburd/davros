@@ -236,7 +236,8 @@ void print_usage(const char *prog_name) {
     printf("                      used as a draft). Not supported for linear-attention\n");
     printf("                      models (Qwen3.5/3.6 hybrid) -- refused at startup.\n");
     printf("  --spec-length <int> Tokens drafted per round (--draft-model) or per step\n");
-    printf("                      (--spec ngram); --spec-tokens is the same (default: 5)\n");
+    printf("                      (--spec ngram, at most 8 in the server); --spec-tokens is\n");
+    printf("                      the same (default: 5)\n");
     printf("  --spec <m>          auto (default) | ngram | off: with --server --parallel,\n");
     printf("                      requests draft tokens from their own text (prompt lookup)\n");
     printf("                      and keep those the model would have chosen, as many per\n");
