@@ -2,8 +2,8 @@
 # e2e_models.sh — several models in one server (ROADMAP 2.13 / 3.14) over
 # real sockets. The primary model plus a second one (--serve-model) and a
 # --models-dir: each request's "model" picks its model and gets the text
-# that model gives alone (interleaved, 8 at once); an unknown "model" runs
-# the primary; a served model's text equals the text it gives as a
+# that model gives alone (interleaved, 8 at once); an unknown "model" is a
+# 404 here (a one-model server runs it on --model); a served model's text equals the text it gives as a
 # server's own model (its tokenizer and template); a name in --models-dir loads on first use; unload while a
 # request runs waits for it; a swap ("replace": true) under 8 clients drops
 # no request; an idle run-time model unloads after --keep-alive and its
@@ -127,7 +127,13 @@ cfg=$(curl -s "$URL/v1/config" | $PY -c 'import json,sys; m=json.load(sys.stdin)
 [ "$cfg" = "True False" ] && pass "/v1/config reports features.models" || fail "/v1/config models: $cfg"
 p=$(run 1 '[["gpt-4o",1]]' | $PY -c 'import json,sys; print(list(json.load(sys.stdin).values())[0].split("::")[0])')
 want=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
-[ "$p" = "$want" ] && pass "an unknown \"model\" runs the primary ($p)" || fail "unknown model ran '$p', primary is '$want'"
+q=$(run 1 "[[\"$want\",1]]" | $PY -c 'import json,sys; print(list(json.load(sys.stdin).values())[0].split("::")[0])')
+[ "$p" = "HTTP 404" ] && [ "$q" = "$want" ] && pass "an unknown \"model\" is a 404; the primary's id runs the primary" \
+    || fail "unknown model answered '$p', the primary's id '$q'"
+stop_server
+start_server || exit 1
+p=$(run 1 '[["gpt-4o",1]]' | $PY -c 'import json,sys; print(list(json.load(sys.stdin).values())[0].split("::")[0])')
+[ "$p" = "$want" ] && pass "a one-model server runs any \"model\" on --model ($p)" || fail "one-model server answered '$p'"
 stop_server
 
 # 3. --models-dir: on-demand load, unload under a running request, swap
@@ -183,7 +189,27 @@ stop_server
 #    freed (2026-11-22, review: the load ran on the loop, the eviction
 #    waited 10 s there for an engine that ran on that loop, then leaked it).
 MB=$(( MODEL_BYTES * 3 / 2 / 1048576 + 1 ))
+printf 'not a gguf' > "$TMP/dir/junk.gguf"
 start_server --models-dir "$TMP/dir" --keep-alive 0 --models-memory-mb "$MB" || exit 1
+# A file in --models-dir that cannot load answers its own status, never
+# the primary's text: 422 for a file the server cannot run, 409 for one
+# that does not fit the budget while a request holds the other model.
+errof() {   # model: "status param"
+    curl -s -w ' %{http_code}' "$URL/v1/chat/completions" -H "Content-Type: application/json" -d "{\"model\":\"$1\",
+        \"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":2}" | $PY -c 'import json,sys
+t = sys.stdin.read(); b, c = t.rsplit(" ", 1)
+print(c, json.loads(b).get("error", {}).get("param"))'
+}
+j=$(errof junk)
+run 1 '[["first",1]]' > /dev/null   # loaded before the long request holds it
+curl -s -o /dev/null "$URL/v1/chat/completions" -H "Content-Type: application/json" \
+    -d '{"model":"first","messages":[{"role":"user","content":"Tell a long story."}],"max_tokens":300,"ignore_eos":true}' &
+LP=$!
+sleep 1
+b=$(errof second)
+wait $LP
+[ "$j" = "422 model" ] && [ "$b" = "409 model" ] && pass "a model in --models-dir that fails to load: 422 (bad file), 409 (budget), naming model" \
+    || fail "failed loads answered '$j' (junk), '$b' (over budget)"
 cat > "$TMP/evict.py" <<'PY'
 import json, sys, threading, time, urllib.request, urllib.error
 port, pid, ref = int(sys.argv[1]), int(sys.argv[2]), json.load(open(sys.argv[3]))

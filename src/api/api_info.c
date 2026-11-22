@@ -291,6 +291,9 @@ char *api_config_json(const ApiContext *ctx) {
     jb_key(&jb, "enabled"); jb_bool(&jb, ctx && ctx->models_on);
     jb_raw(&jb, ","); jb_key(&jb, "runtime_load"); jb_bool(&jb, ctx && ctx->models_dir);
     jb_raw(&jb, ","); jb_key(&jb, "keep_alive_s"); jb_int(&jb, ctx ? ctx->keep_alive_ns / 1000000000LL : 0);
+    /* What a "model" the server does not serve gets: a 404 when the server
+     * serves several (the client is choosing), else the primary model. */
+    jb_raw(&jb, ","); jb_key(&jb, "unknown_model"); jb_str(&jb, ctx && ctx->models_on ? "404" : "primary");
     jb_raw(&jb, ","); jb_key(&jb, "memory_mb");
     jb_int(&jb, ctx && ctx->models_on ? (long long)(ctx->models.budget_bytes >> 20) : 0);
     jb_raw(&jb, "}");

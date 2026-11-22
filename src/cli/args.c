@@ -274,7 +274,8 @@ void print_usage(const char *prog_name) {
     printf("                      generic dense/GQA attention/FFN path only -- not MLA,\n");
     printf("                      Qwen3-MoE, Qwen3.5/3.6 hybrid, or MoE-FFN layers.\n");
 
-    printf("\nSeveral models (--server; a request's \"model\" picks one, others run --model):\n");
+    printf("\nSeveral models (--server; a request's \"model\" picks one; with these flags a name\n");
+    printf("that is not served, not in --models-dir and not --model's answers 404):\n");
     printf("  --serve-model <name>=<path> Repeatable (up to %d): also serve this GGUF under\n",
            CLI_MAX_SERVED_MODELS);
     printf("                      name, on its own CPU engine of --parallel slots (2 or\n");

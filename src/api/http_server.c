@@ -1523,16 +1523,33 @@ static int pool_load_named(void *arg) {
     return 0;
 }
 
+/* 1 when name runs on the primary model: its id, or a LoRA adapter on it
+ * ("<adapter>" or "<anything>:<adapter>", api_lora_resolve). */
+static int primary_named(ApiContext *ctx, const char *name) {
+    if (strcmp(name, api_model_id(ctx)) == 0) return 1;
+    const char *colon = strrchr(name, ':');
+    const LoRAWeights *w = lora_registry_acquire(&ctx->loras, colon && colon[1] ? colon + 1 : name);
+    lora_registry_release(&ctx->loras, w);
+    return w != NULL;
+}
+
 /* Which model the request's "model" names: a served model (by its name,
  * or, with --models-dir, a DIR/<name>.gguf loaded now), else the primary.
- * A served model's reference goes into cj->mref. Returns 0, or an HTTP
- * status with *why: 503 when the model's engine cannot start, 400 for a
- * request a served model cannot run. */
+ * A served model's reference goes into cj->mref. With served models, a
+ * name that is none of them, no file in --models-dir and not the
+ * primary's (its id or an adapter's) is a 404, as OpenAI, vLLM and Ollama
+ * answer: the client is choosing among models. A server of one model
+ * runs any name (clients send what they were configured with). Returns 0,
+ * or an HTTP status with *why: 404 for an unknown name, the load's 409
+ * (memory budget) or 422 (a file the server cannot run) for a file in
+ * --models-dir that did not load, never another model's text; 503 when
+ * the model's engine cannot start or the pool is busy. */
 static int chat_job_model(ChatJob *cj, const char **why) {
     ApiContext *ctx = cj->ctx;
     cj->mv = primary_view(ctx);
     if (!ctx->models_on || !cj->req.model[0]) return 0;
     cj->mref = model_registry_acquire(&ctx->models, cj->req.model);
+    int st = 404;   /* the load's status: 404 (and 400, a name no file can have) = no such file */
     if (!cj->mref && ctx->models_dir) {
         NamedLoad nl = { ctx, cj->req.model, 500, "" };
         if (run_on_pool(pool_load_named, &nl) != 0) {
@@ -1540,8 +1557,22 @@ static int chat_job_model(ChatJob *cj, const char **why) {
             return 503;
         }
         if (nl.status == 0) cj->mref = model_registry_acquire(&ctx->models, cj->req.model);
+        st = nl.status == 400 ? 404 : nl.status;
+        snprintf(cj->why, sizeof(cj->why), "%s", nl.why);
     }
-    if (!cj->mref) return 0;
+    if (!cj->mref && st != 404 && st != 0) {
+        *why = cj->why;
+        return st;
+    }
+    /* An explicit "lora" runs on the primary, whatever "model" says
+     * (api_lora_resolve's step 1). */
+    if (!cj->mref && (cj->req.lora[0] || primary_named(ctx, cj->req.model))) return 0;
+    if (!cj->mref) {
+        snprintf(cj->why, sizeof(cj->why), "The model %.128s does not exist (GET /v1/models lists the models "
+                 "this server runs)", cj->req.model);
+        *why = cj->why;
+        return 404;
+    }
     if (served_model_start(ctx, cj->mref) != 0) {
         *why = "the model's engine could not start";
         return 503;
@@ -2741,7 +2772,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     const char *why = NULL;
     int st = chat_job_build(cj, &why);
     if (st != 0) {
-        if (st == 400 && cj->why_param) send_invalid(c, cj->why_param, why, extra_headers);
+        if (st >= 400 && st < 500 && cj->why_param) send_invalid_status(c, st, cj->why_param, why, extra_headers);
         else send_error_ex(c, st, why, extra_headers);
         return;
     }
