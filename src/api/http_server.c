@@ -77,6 +77,7 @@
 #include "api/config_endpoint.h"
 #include "runtime/xtc_rt.h"
 #include "api/api_server.h"
+#include "api/engine_route.h"
 #include "api/chat_request.h"
 #include "api/chat_compile.h"
 #include "api/sse_stream.h"
@@ -466,30 +467,34 @@ static int engine_by_prefix(const EngineJob *job, int n) {
  * a different policy (per model, per load) goes here. Exclusive jobs
  * (best-of, tree search, images, embeddings) use the server's own run
  * state, so they run on engine 0. A batched one goes to the engine its
- * prefix hashes to while that engine has a free slot for its `units`
- * choices; otherwise to the least loaded engine (the hashed one on a tie),
- * since a cache hit is worth less than a 429 or a wait in a queue while
- * another engine idles. The units count as that engine's load until
- * engine_unroute() gives them back; *units is set to 0 when nothing was
- * charged (one engine, an exclusive job).
+ * prefix hashes to while that engine has slots for its `units` choices;
+ * otherwise to the engine where it would start soonest for its "priority"
+ * (engine_route_pick), since a cache hit is worth less than a 429 or a
+ * wait in one queue while another engine could run it. The units count as
+ * that engine's load in the priority's bucket until engine_unroute() gives
+ * them back; *units is set to 0 when nothing was charged (one engine, an
+ * exclusive job).
  */
 static int engine_for_job(ApiContext *ctx, const EngineJob *job, int *units) {
     int n = engines_n(ctx);
     if (n == 1 || job->kind != ENGINE_JOB_BATCHED) { *units = 0; return 0; }
-    int h = engine_by_prefix(job, n), k = h;
-    if (atomic_load(&ctx->engine_load[h]) + *units > engine_at(ctx, h)->capacity) {
-        for (int i = 0; i < n; i++)
-            if (atomic_load(&ctx->engine_load[i]) < atomic_load(&ctx->engine_load[k])) k = i;
-        if (k != h) atomic_fetch_add(&ctx->engine_moved, 1);
+    int load[DAVROS_ENGINES_MAX][ENGINE_ROUTE_BUCKETS], cap[DAVROS_ENGINES_MAX];
+    for (int k = 0; k < n; k++) {
+        cap[k] = engine_at(ctx, k)->capacity;
+        for (int j = 0; j < ENGINE_ROUTE_BUCKETS; j++) load[k][j] = atomic_load(&ctx->engine_load[k][j]);
     }
-    atomic_fetch_add(&ctx->engine_load[k], *units);
+    int h = engine_by_prefix(job, n), b = engine_route_bucket(job->priority);
+    int k = engine_route_pick(n, (const int (*)[ENGINE_ROUTE_BUCKETS])load, cap, h, b, *units);
+    if (k != h) atomic_fetch_add(&ctx->engine_moved, 1);
+    atomic_fetch_add(&ctx->engine_load[k][b], *units);
     atomic_fetch_add(&ctx->engine_routed[k], 1);
     return k;
 }
 
-/* Gives back the units engine_for_job() charged to engine k. */
-static void engine_unroute(ApiContext *ctx, int k, int units) {
-    if (units > 0) atomic_fetch_sub(&ctx->engine_load[k], units);
+/* Gives back the units engine_for_job() charged to engine k for a job of
+ * that priority. */
+static void engine_unroute(ApiContext *ctx, int k, int priority, int units) {
+    if (units > 0) atomic_fetch_sub(&ctx->engine_load[k][engine_route_bucket(priority)], units);
 }
 
 /* The engine's position in app_thread_main's child array. */
@@ -708,15 +713,20 @@ static int handle_get_response(Conn *c, const char *id, const char *extra_header
  * Open like /health and /ready. */
 static int handle_load(Conn *c, ApiContext *ctx, const char *query, const char *extra_headers) {
     EngineShared *sh = &ctx->engine;
-    int slots = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
-    int running = atomic_load(&sh->in_use), waiting = atomic_load(&sh->waiting);
-    long long kv_used = atomic_load(&sh->kv_committed), kv_budget = ctx->parallel_kv_budget;
+    EngineTotals et = engine_totals(ctx);   /* --engines N: every engine's */
+    int slots = et.slots;
+    int running = et.in_use, waiting = et.waiting;
+    long long kv_used = et.kv_committed, kv_budget = ctx->parallel_kv_budget * engines_n(ctx);
     int max_waiting = slots;
     const char *q = query ? strstr(query, "max_waiting=") : NULL;
     if (q) max_waiting = atoi(q + 12);
-    int ready = atomic_load(&ctx->running) && !atomic_load(&sh->shutdown) && !atomic_load(&sh->hung) &&
-                !xtc_pid_is_none(engine_pid(ctx)) && !atomic_load(&sh->recovering);
-    int full = running >= slots && waiting >= sh->max_waiting;
+    int ready = atomic_load(&ctx->running);
+    for (int k = 0; k < engines_n(ctx) && ready; k++) {
+        EngineShared *ek = engine_at(ctx, k);
+        ready = !atomic_load(&ek->shutdown) && !atomic_load(&ek->hung) &&
+                !xtc_pid_is_none(engine_lookup(ek)) && !atomic_load(&ek->recovering);
+    }
+    int full = running >= slots && waiting >= sh->max_waiting * engines_n(ctx);
     const char *status = !ready ? "unavailable" : (waiting > max_waiting || full) ? "busy" : "ok";
     JsonBuf jb;
     jb_init(&jb);
@@ -724,7 +734,7 @@ static int handle_load(Conn *c, ApiContext *ctx, const char *query, const char *
     jb_raw(&jb, ",\"running\":"); jb_int(&jb, running);
     jb_raw(&jb, ",\"waiting\":"); jb_int(&jb, waiting);
     jb_raw(&jb, ",\"slots\":"); jb_int(&jb, slots);
-    jb_raw(&jb, ",\"queue_size\":"); jb_int(&jb, sh->max_waiting);
+    jb_raw(&jb, ",\"queue_size\":"); jb_int(&jb, sh->max_waiting * engines_n(ctx));
     jb_raw(&jb, ",\"max_waiting\":"); jb_int(&jb, max_waiting);
     jb_raw(&jb, ",\"kv_used_tokens\":"); jb_int(&jb, kv_used);
     jb_raw(&jb, ",\"kv_budget_tokens\":"); jb_int(&jb, kv_budget);
@@ -1659,7 +1669,7 @@ typedef struct ChatOut {
     Conn        *c;
     ApiContext  *ctx;
     EngineShared *esh;             /* the engine its jobs go to (engine_for_job) */
-    int          eng_k, eng_units; /* its index and the load charged to it (engine_unroute) */
+    int          eng_k, eng_units, eng_prio; /* its index, the load charged and its priority (engine_unroute) */
     ChatChoice  *ch;               /* prompts x n choices */
     int          n;
     int          n_prompts;        /* /v1/completions prompts (1 for chat) */
@@ -2633,6 +2643,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     (void)xtc_proc_set_label(c->id);   /* /debug/procs, xtc_dump, the tail's LABEL event */
 
     o->eng_units = o->n;
+    o->eng_prio = cj->job.priority;
     o->eng_k = engine_for_job(ctx, &cj->job, &o->eng_units);
     o->esh = engine_at(ctx, o->eng_k);
     xtc_pid_t eng = engine_lookup(o->esh);
@@ -3192,7 +3203,7 @@ static void request_release(void *arg) {
     Conn *c = (Conn *)arg;
     ChatOut *o = c->chat;
     if (o) {
-        if (o->esh) engine_unroute(o->ctx, o->eng_k, o->eng_units);
+        if (o->esh) engine_unroute(o->ctx, o->eng_k, o->eng_prio, o->eng_units);
         if (o->msg) xtc_free(o->msg);
         for (int i = 0; o->ch && i < o->n; i++) {
             ChatChoice *ch = &o->ch[i];

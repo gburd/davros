@@ -32,6 +32,7 @@
 #include "tokenizer/tokenizer.h"
 #include "api/server_config.h"
 #include "api/metrics.h"
+#include "api/engine_route.h"
 #include "engine/engine.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
@@ -75,10 +76,11 @@ typedef struct {
     int             engine_threads;
     struct ApiEngine *xeng;           /* [n_engines - 1], made by api_server_start */
     ThreadPool     *engine0_tp;       /* engine 0's batch core pool with N engines, else NULL */
-    /* Choices each engine holds or queues, as the router counts them
-     * (engine_for_job reads it; the request adds its choices once routed
-     * and takes them off in request_release). */
-    atomic_int      engine_load[DAVROS_ENGINES_MAX];
+    /* Choices each engine holds or queues, by priority bucket
+     * (api/engine_route.h), as the router counts them (engine_for_job reads
+     * it; the request adds its choices once routed and takes them off in
+     * request_release). */
+    atomic_int      engine_load[DAVROS_ENGINES_MAX][ENGINE_ROUTE_BUCKETS];
     atomic_llong    engine_routed[DAVROS_ENGINES_MAX];   /* requests routed, ever */
     atomic_llong    engine_moved;     /* routed away from a full hashed engine */
     /* Phase 21.5: which tokens currently sit in run_state's KV cache, so the
