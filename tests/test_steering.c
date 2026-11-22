@@ -15,6 +15,17 @@
 #define DIM 4
 #define LAYERS 3
 
+/* The directory the test writes its control vectors in: a fresh one under
+ * $TMPDIR, so the test runs from any working directory (make test, ctest). */
+static char g_dir[256];
+
+/* g_dir/name in a static buffer (one path in use at a time per slot). */
+static const char *tmp_path(int slot, const char *name) {
+    static char paths[3][320];
+    snprintf(paths[slot], sizeof(paths[slot]), "%s/%s", g_dir, name);
+    return paths[slot];
+}
+
 /* A control-vector GGUF: one F32 tensor per (name, values) pair. */
 typedef struct { const char *name; float v[DIM]; uint64_t dims; uint32_t type; } Dir;
 
@@ -54,9 +65,9 @@ static void test_add_and_project(void) {
      * tensors for layer 2 add up. */
     Dir d[3] = { { "direction.1", { 1, 0, 0, 0 }, 0, 0 }, { "direction.2", { 0, 2, 0, 0 }, 0, 0 },
                  { "direction.2", { 0, 1, 0, 0 }, 0, 0 } };
-    TEST_ASSERT_EQ(write_cvec("build/tests/cvec_a.gguf", d, 3), 0, "write the control vector");
+    TEST_ASSERT_EQ(write_cvec(tmp_path(0, "cvec_a.gguf"), d, 3), 0, "write the control vector");
     SteerVec v;
-    TEST_ASSERT_EQ(steer_vec_load(&v, "build/tests/cvec_a.gguf", LAYERS, DIM), TN_OK, "load it");
+    TEST_ASSERT_EQ(steer_vec_load(&v, tmp_path(0, "cvec_a.gguf"), LAYERS, DIM), TN_OK, "load it");
     TEST_ASSERT(strcmp(v.name, "cvec_a") == 0, "named after the file");
     TEST_ASSERT(!v.has[0] && v.has[1] && v.has[2], "rows after layers 1 and 2 only");
     TEST_ASSERT_FLOAT_EQ(v.v[2 * DIM + 1], 3.0f, 1e-6f, "two directions for one layer add up");
@@ -95,9 +106,9 @@ static void test_add_and_project(void) {
 static void test_set(void) {
     Dir a[1] = { { "direction.1", { 1, 0, 0, 0 }, 0, 0 } };
     Dir b[1] = { { "direction.1", { 0, 1, 0, 0 }, 0, 0 } };
-    TEST_ASSERT_EQ(write_cvec("build/tests/cvec_s.gguf", a, 1), 0, "write a");
-    TEST_ASSERT_EQ(write_cvec("build/tests/cvec_t.gguf", b, 1), 0, "write b");
-    const char *paths[3] = { "build/tests/cvec_s.gguf", "build/tests/cvec_t.gguf", "build/tests/cvec_s.gguf" };
+    TEST_ASSERT_EQ(write_cvec(tmp_path(0, "cvec_s.gguf"), a, 1), 0, "write a");
+    TEST_ASSERT_EQ(write_cvec(tmp_path(1, "cvec_t.gguf"), b, 1), 0, "write b");
+    const char *paths[3] = { tmp_path(0, "cvec_s.gguf"), tmp_path(1, "cvec_t.gguf"), tmp_path(0, "cvec_s.gguf") };
     const float scales[3] = { 2.0f, -1.0f, 1.0f };
     SteerSet set;
     TEST_ASSERT_EQ(steer_set_load(&set, paths, scales, 3, LAYERS, DIM, 0, -1), TN_OK, "load three");
@@ -119,16 +130,22 @@ static void test_refused(void) {
         { { "direction.1", { 0 }, 0, 1 }, "an F16 tensor" },
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-        TEST_ASSERT_EQ(write_cvec("build/tests/cvec_bad.gguf", &bad[i].d, 1), 0, "write");
+        TEST_ASSERT_EQ(write_cvec(tmp_path(2, "cvec_bad.gguf"), &bad[i].d, 1), 0, "write");
         SteerVec v;
-        TEST_ASSERT(steer_vec_load(&v, "build/tests/cvec_bad.gguf", LAYERS, DIM) != TN_OK, bad[i].what);
+        TEST_ASSERT(steer_vec_load(&v, tmp_path(2, "cvec_bad.gguf"), LAYERS, DIM) != TN_OK, bad[i].what);
     }
     SteerVec v;
-    TEST_ASSERT(steer_vec_load(&v, "build/tests/no_such_cvec.gguf", LAYERS, DIM) != TN_OK, "a missing file");
+    TEST_ASSERT(steer_vec_load(&v, tmp_path(2, "no_such_cvec.gguf"), LAYERS, DIM) != TN_OK, "a missing file");
 }
 
 int main(void) {
     printf("=== activation steering ===\n");
+    const char *tmp = getenv("TMPDIR");
+    snprintf(g_dir, sizeof(g_dir), "%s/davros_steering_XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(g_dir)) {
+        printf("  FAIL: mkdtemp %s\n", g_dir);
+        return 1;
+    }
     RUN_TEST(test_add_and_project);
     RUN_TEST(test_set);
     RUN_TEST(test_refused);

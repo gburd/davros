@@ -10,6 +10,7 @@
  * than patching upstream code (avoids merge friction on future updates). */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 #pragma GCC diagnostic pop

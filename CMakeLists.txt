@@ -719,9 +719,13 @@ if(ENABLE_TESTS)
         get_filename_component(TEST_NAME ${TEST_SRC} NAME_WE)
         add_executable(${TEST_NAME} ${TEST_SRC} ${LIB_SOURCES})
         target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
-        # Always build tests with debug flags for sanitizer coverage
+        # Always build tests with debug flags for sanitizer coverage. The
+        # build type's flags come first on the command line, so undo the two
+        # that a Release build adds and a test must not have: NDEBUG would
+        # compile every assert() away, and _FORTIFY_SOURCE needs -O.
         target_compile_options(${TEST_NAME} PRIVATE
-            $<$<NOT:$<C_COMPILER_ID:MSVC>>:-g -O0 -fsanitize=address -fsanitize=undefined>
+            $<$<NOT:$<C_COMPILER_ID:MSVC>>:-g -O0 -fsanitize=address -fsanitize=undefined -UNDEBUG -U_FORTIFY_SOURCE>
+            $<$<C_COMPILER_ID:MSVC>:/UNDEBUG>
         )
         target_link_options(${TEST_NAME} PRIVATE
             $<$<NOT:$<C_COMPILER_ID:MSVC>>:-fsanitize=address -fsanitize=undefined>
