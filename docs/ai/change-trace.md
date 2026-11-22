@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-22 — Disk KV checkpoints: review fixes (wip/w2-io)
+
+- `kv_store_setup` turns the store off with device parts (`ctx->n_parts`), with a notice.
+- Keys: `kv_disk_file_id()` (size, GGUF header/metadata/tensor infos, 64 sampled 4 KiB pages)
+  replaces the basename; `kv_disk_model()` hashes it with the shape and every RoPE field that
+  rotates K (theta, scaling, YaRN, layout, partial rotary, freq factors, LongRoPE choice).
+  Per checkpoint `kv_key` (header field) = `kvstore_key(KvKey)` of the adapter hash and salt;
+  steered KV has none (not written or loaded). Every put passes its rows' key (prefix record,
+  snapshot on spill, slot at shutdown, REPL session); served-model jobs skip the store.
+- The rendered-text match is gone (kvstore_text, kv_disk_match_text, stored text,
+  `text_hits`); KV_DISK_ABI 3 (header 96 bytes: model_key, kv_key, shape, tokens, chunks).
+- `KvStore.inflight` / `KVSTORE_INFLIGHT_CAP` (1 GiB): puts beyond it are put_drops.
+- `--repl-single-turn` (config `repl-single-turn`): one prompt per REPL line.
+- Tests: test_kv_disk 67, e2e_kv_disk 20 (salt, same-name model, "\n\n" turn 2, --device
+  leg), e2e_repl_session 15.
+
 ### 2026-11-22 — Served models: round-2 review fixes (wip/w2-mm)
 
 - Unload no longer waits: `ModelLoaderOps.unload` may return MODEL_UNLOAD_DEFERRED; the
@@ -314,8 +330,7 @@
   text, tokens, per-64-position hashes, F32 rows position-major; decaying hit counts, 6 h
   half-life; shared-directory safe via temp+rename and mtime rescans) and `kv_cache/kvstore.c`
   (the "kvstore" xtc_svr that owns it; static app child that waits for the engine's DOWN on a
-  drain). Hooks: gen_session (text-prefix token rebuild in prepare, load in start for
-  contiguous states, checkpoint once the prompt's last row is computed), batch_core
+  drain). Hooks: gen_session (load in start for contiguous states, checkpoint once the prompt's last row is computed), batch_core
   (`slot_load_disk` after the block-cache match on a paged slot), PromptStore eviction
   spill, `EngineShared.on_drained` for shutdown checkpoints. Flags `--kv-disk-dir`,
   `--kv-disk-mb`. Tests: test_kv_disk (51), tests/e2e_kv_disk.sh (16).

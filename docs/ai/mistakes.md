@@ -5,6 +5,26 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-22.
 
+### 2026-11-22 — disk KV checkpoints: GPU rows, a name-only key, a text seam
+
+- wip/w2-io review: three ways a `--kv-disk-dir` checkpoint gave a request KV that was not
+  its own. (1) A `--device` server's KV lives in the device parts, yet the store gathered the
+  host RunState's rows, which the GPU never writes: a CPU server on the same directory then
+  answered with garbage. (2) The key was the model file's basename, its shape and the
+  setup-time adapter, so two files named model.gguf of one shape, servers with different
+  adapters, and requests with different `cache_salt` loaded each other's KV; RoPE settings
+  were not in it. (3) A rendered-text prefix match rebuilt a prompt as the checkpoint's
+  tokens plus the rest encoded alone, and BPE merges across that seam ("\n" + "\n\n"), so
+  the request got other tokens and other text than without the store.
+- Fix: the store is off with device parts; the model key hashes the file (header plus
+  sampled weight pages) and every RoPE setting, and each checkpoint carries its request's
+  KvKey (steered KV is not persisted); the text match is gone (the token match finds the same
+  KV, and a correct text match needs a whole-text tokenization anyway).
+- Prevention: a persistent cache's key is everything that changes the bytes it stores,
+  derived from content, never from names, addresses or process-local counters; a cache of
+  host state is off wherever the state lives elsewhere. Splitting a text and tokenizing the
+  parts never equals tokenizing the whole unless the split sits at a special token.
+
 ### 2026-11-22 — served models: shutdown did not wait for the keeper's sweep
 
 - wip/w2-mm (review 2, shutdown leak): the models-keeper was a bare proc on the app's loop,
