@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-22.
 
+### 2026-11-22 — served models: shutdown did not wait for the keeper's sweep
+
+- wip/w2-mm (review 2, shutdown leak): the models-keeper was a bare proc on the app's loop,
+  not a supervised child. At SIGTERM the app's drain did not wait for it, so it could be
+  parked in its blocking-pool sweep when the loop stopped: LSan reported the pool call's
+  xtc_bracket scope, and once in 36 runs the six served models the sweep was freeing (6 GB of
+  KV pools). The new e2e case (SIGTERM during swaps, 20 runs under ASan) failed 6 of 20 on clang.
+- Fix: the keeper is a TRANSIENT child that returns on the drain message, so the drain waits
+  for a sweep in flight; every model load, unload and sweep on the pool runs inside
+  ApiContext.models_gate, which the teardown shuts and drains before it frees a model.
+- Prevention: anything that does work on the blocking pool for the server is a supervised
+  child (or inside a gate the teardown drains), never a bare proc the drain does not know.
+
 ### 2026-11-22 — served models: a load on the loop, an unload that waited for the loop
 
 - wip/w2-mm's multi-model wiring (review 2, F2): a request naming a `--models-dir` model loaded

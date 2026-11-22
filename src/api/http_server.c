@@ -133,7 +133,6 @@
 #include <xtc_mctx.h>
 #include <xtc_net.h>
 #include <xtc_pg.h>
-#include <xtc_reg.h>
 #include <xtc_proc.h>
 #include <xtc_res.h>
 #include <xtc_slab.h>
@@ -593,7 +592,13 @@ static int handle_lora(Conn *c, const char *body_start, size_t body_len, ApiCont
 static int pool_models(void *arg) {
     PoolCall *p = (PoolCall *)arg;
     ApiContext *ctx = (ApiContext *)p->ctx;
+    if (xtc_gate_enter(ctx->models_gate) != XTC_OK) {   /* the server is stopping */
+        p->status = 503;
+        p->json = strdup("{\"error\":{\"message\":\"Server is shutting down\",\"type\":\"server_error\"}}");
+        return 0;
+    }
     p->json = p->force ? api_models_unload(ctx, p->body, &p->status) : api_models_load(ctx, p->body, &p->status);
+    (void)xtc_gate_leave(ctx->models_gate);
     return 0;
 }
 
@@ -1508,7 +1513,13 @@ typedef struct { ApiContext *ctx; const char *name; int status; char why[256]; }
 
 static int pool_load_named(void *arg) {
     NamedLoad *nl = (NamedLoad *)arg;
+    if (xtc_gate_enter(nl->ctx->models_gate) != XTC_OK) {
+        nl->status = 503;
+        snprintf(nl->why, sizeof(nl->why), "Server is shutting down");
+        return 0;
+    }
     nl->status = api_models_load_named(nl->ctx, nl->name, NULL, nl->why, sizeof(nl->why));
+    (void)xtc_gate_leave(nl->ctx->models_gate);
     return 0;
 }
 
@@ -3714,10 +3725,17 @@ static void guard_main(void *arg) {
  * engine stops (served_model_engine_down sends a byte), idle run-time
  * models go (--keep-alive) and what unloads retired is freed, on the
  * blocking pool: model_registry_reclaim waits for RCU grace periods, and
- * xtc_rcu has no grace-period callback (libxtc report 21.8). Ends with
- * the server. */
+ * xtc_rcu has no grace-period callback (libxtc report 21.8). A TRANSIENT
+ * child of the app that returns on the drain message, so the app's
+ * shutdown waits for a sweep in flight (2026-11-22: as a bare proc it
+ * could be parked in the pool call when the loop stopped, and was freed
+ * with the call's bracket and the models it was freeing). Each sweep also
+ * runs inside ctx->models_gate, which the teardown drains. */
 static int pool_models_sweep(void *arg) {
-    served_models_sweep((ApiContext *)arg);
+    ApiContext *ctx = (ApiContext *)arg;
+    if (xtc_gate_enter(ctx->models_gate) != XTC_OK) return 0;
+    served_models_sweep(ctx);
+    (void)xtc_gate_leave(ctx->models_gate);
     return 0;
 }
 
@@ -3726,13 +3744,13 @@ static void models_keeper_main(void *arg) {
     long long period = 5LL * 1000 * 1000 * 1000;
     if (ctx->keep_alive_ns > 0 && ctx->keep_alive_ns / 10 < period) period = ctx->keep_alive_ns / 10;
     if (period < 10LL * 1000 * 1000) period = 10LL * 1000 * 1000;
-    (void)xtc_reg_put(xtc_app_registry(ctx->app), SERVED_MODELS_KEEPER, xtc_self(), NULL, XTC_REG_MONITOR);
     while (atomic_load(&ctx->running)) {
         void *msg = NULL;
         size_t sz = 0;
         int rc = xtc_recv(&msg, &sz, period);
+        int stop = rc == XTC_OK && xtc_app_is_shutdown_msg(msg, sz);
         if (rc == XTC_OK) xtc_free(msg);
-        else if (rc != XTC_E_AGAIN) break;
+        if (stop || (rc != XTC_OK && rc != XTC_E_AGAIN)) return;
         if (atomic_load(&ctx->running)) (void)run_on_pool(pool_models_sweep, ctx);
     }
 }
@@ -3904,7 +3922,7 @@ static int app_prepare(ApiContext *ctx) {
      * supervisor names every incarnation of the engine and the listener in
      * the app registry (reg_name) and drops the name when it dies; the
      * app's own reaper drops the names procs put with XTC_REG_MONITOR. */
-    xtc_child_spec_t kids[3 + DAVROS_ENGINES_MAX];
+    xtc_child_spec_t kids[4 + DAVROS_ENGINES_MAX];
     for (int i = 0; i < (int)(sizeof(kids) / sizeof(kids[0])); i++) kids[i] = (xtc_child_spec_t)XTC_CHILD_SPEC_INIT;
     int n_kids = 2;
     kids[KID_ENGINE].name = kids[KID_ENGINE].reg_name = "engine";
@@ -3933,11 +3951,14 @@ static int app_prepare(ApiContext *ctx) {
         ctx->engine.loop = loop;   /* the engine spawns its GPU fence waiter here */
         set_devices_loop(ctx, loop);   /* completion fibers run here */
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
-        if (ok && ctx->models_on) {
-            xtc_proc_opts_t ko = XTC_PROC_OPTS_INIT;
-            ko.name = SERVED_MODELS_KEEPER;
-            ko.sched_class = ctx->cls_background;
-            ok = xtc_proc_spawn(loop, models_keeper_main, ctx, &ko, &gp) == XTC_OK;
+        if (ctx->models_on) {
+            xtc_child_spec_t k = XTC_CHILD_SPEC_INIT;
+            k.name = k.reg_name = SERVED_MODELS_KEEPER;
+            k.fn = models_keeper_main;
+            k.arg = ctx;
+            k.policy = XTC_RESTART_TRANSIENT;
+            k.sched_class = ctx->cls_background;
+            kids[n_kids++] = k;
         }
         ctx->engine.reg = xtc_app_registry(app);
         /* --engines N: each extra engine a TRANSIENT child of its own, so
@@ -4512,6 +4533,14 @@ static void server_teardown(ApiContext *ctx) {
      * own thread (and nobody takes it), not through a fiber on a loop
      * about to be freed. */
     set_devices_loop(ctx, NULL);
+    /* Every model load, unload and sweep on the blocking pool has
+     * finished, and none starts (2026-11-22: a sweep still freeing models
+     * while the teardown ran left six served models' KV pools unfreed at
+     * exit). */
+    if (ctx->models_gate) {
+        (void)xtc_gate_shutdown(ctx->models_gate);
+        (void)xtc_gate_drain(ctx->models_gate, -1);
+    }
     served_models_detach(ctx);
     /* Waits for a proc still parked in xtc_blocking_run (a save, an update
      * check) before it frees the loop (libxtc 2.2.0, report 17). */

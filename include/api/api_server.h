@@ -178,6 +178,10 @@ typedef struct {
     int              models_on;
     char            *models_dir;      /* --models-dir: loads by name read DIR/<name>.gguf */
     long long        keep_alive_ns;   /* --keep-alive: idle run-time models unload after it; 0 never */
+    /* Entered by every model load, unload and sweep on the blocking pool:
+     * the server's teardown shuts and drains it before it frees any
+     * model, so none of them runs into the teardown. */
+    xtc_gate_t      *models_gate;
     /* Unloaded models whose engine has not stopped yet (served_model.c);
      * models_mu guards the list. */
     pthread_mutex_t  models_mu;

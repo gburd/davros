@@ -446,6 +446,8 @@ void served_models_fini(ApiContext *ctx) {
         m = nx;
     }
     model_registry_fini(&ctx->models);
+    xtc_gate_destroy(ctx->models_gate);
+    ctx->models_gate = NULL;
     pthread_mutex_destroy(&ctx->models_mu);
     ctx->models_on = 0;
 }

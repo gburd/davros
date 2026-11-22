@@ -281,7 +281,7 @@ static int server_models(ApiContext *ctx, const CliArgs *a) {
     }
     size_t budget = a->models_memory_mb > 0 ? (size_t)a->models_memory_mb << 20 : (size_t)tn_get_free_ram();
     ModelLoaderOps ops = served_model_ops(ctx);
-    if (model_registry_init(&ctx->models, &ops, budget) != 0) {
+    if (model_registry_init(&ctx->models, &ops, budget) != 0 || xtc_gate_create(&ctx->models_gate) != XTC_OK) {
         fprintf(stderr, "Error: could not set up the model registry\n");
         return -1;
     }

@@ -10,9 +10,12 @@
 # file is unmapped; with a memory budget that fits one run-time model, two
 # names alternating evict each other while /health answers within 100 ms,
 # every request gets its model's text, RSS stays bounded and the evicted
-# file is unmapped; the server stops cleanly.
+# file is unmapped; the server stops cleanly, also when SIGTERM arrives
+# during a swap and unload loop (E2E_MODELS_SIGTERM_RUNS times, default 1;
+# under ASan every run must end without a sanitizer report).
 #
 # Usage: tests/e2e_models.sh <model.gguf> <second-model.gguf>
+#   E2E_MODELS_SIGTERM_RUNS=N repeats the SIGTERM-during-swaps case.
 #   Not part of `make test`. Both GGUFs must be models the batched server
 #   runs (dense or Qwen3); they should differ in tokenizer or weights.
 set -u
@@ -225,6 +228,46 @@ maps=$(grep -c "$(basename "$(realpath "$SECOND")")" "/proc/$SERVER_PID/maps" 2>
 [ "${maps:-1}" = 0 ] && pass "the evicted model is unmapped" || fail "evicted model: mappings ${maps:-?}"
 stop_server
 [ "${RC:-1}" = 0 ] && pass "the server exits 0 after serving several models" || fail "exit status ${RC:-?}"
+
+# 6. SIGTERM while 4 clients run and a swapper replaces and unloads the
+#    model every 0.2 s (--keep-alive 1: the keeper sweeps every 0.1 s, so a
+#    sweep is often freeing a model when the signal comes). The server
+#    must exit 0 with no sanitizer report: shutdown waits for every model
+#    load, unload and sweep on the blocking pool before it frees the
+#    models (2026-11-22, review: one ASan run in 36 leaked six served
+#    models' KV pools with the keeper's sweep still running at exit).
+cat > "$TMP/swapper.py" <<'PY'
+import json, sys, threading, time, urllib.request, urllib.error
+U = f"http://127.0.0.1:{sys.argv[1]}"
+def post(path, body):
+    r = urllib.request.Request(U + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try: urllib.request.urlopen(r, timeout=60).read()
+    except Exception: pass
+def client():
+    while True:
+        post("/v1/chat/completions", {"model": "swap", "messages": [{"role": "user", "content": "Count to 5."}],
+                                      "max_tokens": 8, "temperature": 0})
+for _ in range(4): threading.Thread(target=client, daemon=True).start()
+k = 0
+while True:
+    post("/v1/models/load", {"name": "swap", "path": ("first.gguf", "second.gguf")[k % 2], "replace": True})
+    if k % 3 == 2: post("/v1/models/unload", {"name": "swap"})
+    k += 1; time.sleep(0.2)
+PY
+bad=0
+for i in $(seq 1 "${E2E_MODELS_SIGTERM_RUNS:-1}"); do
+    start_server --models-dir "$TMP/dir" --keep-alive 1 || exit 1
+    $PY "$TMP/swapper.py" "$PORT" > /dev/null 2>&1 & SWP=$!
+    sleep "$(( (i % 4) + 3 ))"
+    stop_server
+    kill "$SWP" 2>/dev/null; wait "$SWP" 2>/dev/null
+    if [ "${RC:-1}" != 0 ] || grep -qE "Sanitizer|runtime error" "$TMP/server.log"; then
+        bad=$((bad + 1))
+        echo "    run $i: exit ${RC:-?}"; grep -m3 -E -A8 "Sanitizer|runtime error" "$TMP/server.log"
+    fi
+done
+[ "$bad" = 0 ] && pass "SIGTERM during swaps and unloads: ${E2E_MODELS_SIGTERM_RUNS:-1} runs exit 0, no sanitizer report" \
+    || fail "SIGTERM during swaps: $bad of ${E2E_MODELS_SIGTERM_RUNS:-1} runs failed"
 
 echo "e2e_models: $n_pass passed, $n_fail failed"
 [ "$n_fail" -eq 0 ]
