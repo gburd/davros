@@ -1,0 +1,76 @@
+#ifndef TN_SRC_TENSOR_H
+#define TN_SRC_TENSOR_H
+
+/*
+ * core/src_tensor.h: a model's source tensors, whatever file they came from
+ * (ROADMAP 5.10, 5.12).
+ *
+ * A SrcModel is a GGUF file or a Hugging Face checkpoint directory
+ * (config.json, model.safetensors or model-*-of-*.safetensors with
+ * model.safetensors.index.json, tokenizer.json, tokenizer_config.json).
+ * Either way it presents the model as a GGUF reader would see the GGUF that
+ * llama.cpp's convert_hf_to_gguf.py writes for it:
+ *
+ *   - metadata under GGUF keys ("general.architecture", "<arch>.block_count",
+ *     "<arch>.attention.head_count", "tokenizer.ggml.tokens", ...), read with
+ *     the gguf_meta_*() functions on src_model_header();
+ *   - tensors under GGUF names ("blk.0.attn_q.weight"), dims[0] innermost;
+ *   - tensor data in the layout the GGUF holds: for the llama family
+ *     (llama, mistral, mixtral) attn_q and attn_k rows are permuted as
+ *     convert_hf_to_gguf.py's LlamaModel.permute does, so a quantizer or a
+ *     loader sees the same bytes from either source.
+ *
+ * The loader (cli/model_load.c) and the quantizer (quant/) both read models
+ * through this, so neither needs to know which kind of file it has.
+ */
+
+#include "core/error.h"
+#include "core/gguf_reader.h"
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+    SRC_KIND_GGUF = 0,        /* one .gguf file */
+    SRC_KIND_SAFETENSORS = 1  /* a Hugging Face checkpoint directory */
+} SrcKind;
+
+/* One tensor, as the GGUF of the model would hold it. Every pointer stays
+ * valid until src_model_close(). */
+typedef struct {
+    const char *name;       /* GGUF name ("blk.3.ffn_down.weight") */
+    int         dtype;      /* GGUFType: F32, F16 or BF16 from safetensors; any type from GGUF */
+    int         n_dims;     /* 1..4 */
+    uint64_t    dims[4];    /* dims[0] innermost (columns of a matrix), unused dims 1 */
+    const void *data;       /* size_bytes bytes */
+    size_t      size_bytes;
+} SrcTensor;
+
+typedef struct SrcModel SrcModel;
+
+/* Opens path: a directory is read as a Hugging Face checkpoint, anything else
+ * as a GGUF file. Prints the reason on stderr and returns an error when the
+ * files are malformed or hold something davros does not read (a dtype other
+ * than F32/F16/BF16, an architecture it has no mapping for). */
+TernaryError src_model_open(SrcModel **out, const char *path);
+
+/* Frees everything; NULL is a no-op. */
+void src_model_close(SrcModel *m);
+
+SrcKind src_model_kind(const SrcModel *m);
+
+/* "gguf" or "safetensors" (/v1/models, the log). */
+const char *src_kind_name(SrcKind k);
+
+/* The metadata and tensor table, GGUF-shaped (see the header comment).
+ * Owned by m. */
+const GGUFHeader *src_model_header(const SrcModel *m);
+
+/* Tensor count, and tensor i (0 <= i < count) into *out; 0 on success, -1
+ * when i is out of range. */
+size_t src_model_n_tensors(const SrcModel *m);
+int src_model_tensor(const SrcModel *m, size_t i, SrcTensor *out);
+
+/* 1 when path names a directory (the --model test for an HF checkpoint). */
+int src_path_is_dir(const char *path);
+
+#endif /* TN_SRC_TENSOR_H */
