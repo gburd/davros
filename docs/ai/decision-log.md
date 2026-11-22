@@ -4,6 +4,17 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-22 — Server speculative decoding
+
+- A draft token is kept only when it equals the token the request's own sampler picks there,
+  not by the rejection rule, so the text equals decoding without drafts exactly, sampled too.
+- `--spec auto` (the default) drafts by prompt lookup on GPU devices and not on the CPU, from
+  floki measurements: the GPU gains or ties at every concurrency; on the CPU chat prompts gain
+  nothing. `--spec-tokens` is clamped to 8 in the server.
+- On a GPU, drafts may grow a step only as far as every kernel stays the one the step runs
+  without them (`same_kernel_rows`, backend ABI 7). Full batch invariance was measured at
+  about 56% of c16 throughput and rejected.
+
 ### 2026-11-22 — Wave 2 serving: TLS, priority, replay, batch
 
 - TLS through `xtc_tls`, linked when pkg-config finds OpenSSL; release binaries ship without it

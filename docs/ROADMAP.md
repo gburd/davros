@@ -82,7 +82,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
 | `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | Y (no exact tool-call replay) | 3.12 |
 | Embeddings, rerank | Y | Y | Y | Y | N | P (embeddings; no rerank) | 5.9 |
-| Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | CLI only | 3.7 |
+| Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | Y (prompt lookup, draft model on the CPU) | 3.7 |
 | Multi-LoRA per request | Y | Y | Y | P | N | one adapter | 3.8 |
 | Multi-model serving | N | N | N | Y (router) | N | N | 3.14 |
 | Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | N | 5.6 |
@@ -476,7 +476,14 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    prompts (p99 50.1 s). On the GPU a larger step lowers both: RTX c16 `--max-batched-tokens`
    128/256/512 gave TTFT p99 3.5-4.5 / 2.7 / 2.5 s and TPOT p50 38-41 / 34.6 / 33.6-34.1 ms.
    Decision pending: a GPU default of 256 rows costs 100-311 MB more VRAM (scratch, logits).)
-7. n-gram/suffix speculative decoding in the server, then a draft model. (M)
+7. n-gram/suffix speculative decoding in the server, then a draft model. (M) (**done
+   2026-11-22**: prompt-lookup and draft-model speculation in the batch core; a draft is kept
+   only when it is the token the request samples, so the text is unchanged, greedy or sampled.
+   The depth per step is measured. `--spec auto`, the default, drafts by prompt lookup on GPU
+   devices. On floki's RTX 3070 Ti (SmolLM2-1.7B Q8_0, code prompts) output tok/s at c1/c4/c16
+   went 136/400/1008-1042 to 280-300/680-700/1016-1021; chat prompts 132/363-376/871 to
+   154/389-405/867. Open: a draft model beside device parts (needs a second compute pool,
+   libxtc 21.1).)
 8. Multi-LoRA per request, adapter id in the block hash. (M)
 9. NUMA: `--engines N`, one engine proc + device thread + pool per node, a router proc by
    prefix hash; each engine restarts on its own. (M)
@@ -540,6 +547,13 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     tok/s under load), and CPU-served requests give different text from GPU-served ones, so two
     runs of one server can differ. Text that is the same from run to run needs a fixed
     `--placement`; a placement decision that does not move with probe noise is open.)
+    (**2026-11-22**, w2-spec fix: draft rows never change another row's kernels or attention
+    split on the GPU; backend op `same_kernel_rows` (ABI 7) says how far a step may grow, so
+    Q4_K/Q6_K/F16/F32 draft up to 4 rows and Q8_0 up to 16; the GQA split is cut at fixed
+    positions per model. Full invariance at the kernel switch points costs about 56% (an f32
+    matvec at every decode row count: c16 520 to 220 tok/s on Q4_K_M), so it is not built: at c4,
+    a prompt chunk can still take a step past 16 rows and change other rows' text (3 of 96
+    responses between two runs).)
 19. **TLS** with `xtc_tls`, when the owner puts it in scope (decision 2026-11-08). (S)
     (**done 2026-11-22**: `--tls-cert`/`--tls-key`, TLS 1.2 and 1.3, SSE over TLS, the handshake
     on the request fiber under `--client-timeout`; about 0.57 ms per handshake on floki, no c16
