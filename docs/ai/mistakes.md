@@ -3,7 +3,32 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-21.
+> Last updated: 2026-11-22.
+
+### 2026-11-21 — --engines N: N KV budgets, threads split before the fallback, hash-only routing
+
+- wip/w2-pool's `--engines N` (review F1, F3, F5): every engine sized its KV pool from the
+  whole budget, so N engines promised N times the free RAM; main.c divided `--threads` by N
+  before the server knew it could run N engines, so a fallback to one engine (no
+  `--parallel`) ran on half the threads; and the router picked the engine from a prefix hash
+  alone, so 6 requests on `--parallel 4 --engines 2` got a 429 while the other engine idled.
+  Also on master: a server that failed to start exited 0.
+- Fix: `engines_plan()` decides before engine 0's core is made (threads, a pool per engine,
+  the KV budget / N with a refusal under one context each); `engine_for_job()` charges each
+  engine's load and leaves the hashed engine when it is full; exit 1 on a failed start.
+- Prevention: a resource split N ways is split where the N is final, and every shared budget
+  is divided, not copied; a router needs a load signal as well as an affinity key.
+
+### 2026-11-21 — Chunked pool claims multiplied per-call setup in the ternary kernels
+
+- The pool's 8 chunks per thread called the AVX-VNNI and ARM dotprod ternary kernels 8 times
+  per thread per dispatch, and each call quantized the whole activation again (review F7).
+  The 50 us poll before parking also cost 1.4-2.4% of quiet decode on ARM (F2): a third of
+  one step's gaps between dispatches last 32-256 us.
+- Fix: the two kernels split into `_quant` + `_preq` halves; the parallel path quantizes once
+  per dispatch. The pool polls 300 us, and 50 us for 1 s after a thread sees its clock jump.
+- Prevention: when a dispatch is cut finer, grep every task function for per-call setup
+  (quantize, malloc, tables), and measure the gaps the poll must cover before choosing it.
 
 ### 2026-11-21 — GPU draft rows changed the text of the rows beside them
 

@@ -1,7 +1,7 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-21. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
 ### 2026-11-21 — `--engines N`: engines side by side, routed by prefix hash (wip/w2-pool)
@@ -19,6 +19,21 @@
   core that scheduled an fd's readiness withdraws it (fd numbers reuse across engines).
 - Measured on single-socket hosts: no throughput gain (floki c16 60-76 vs 66-117 tok/s,
   SmolLM2-135M); its case is a NUMA host, not measured here.
+
+### 2026-11-22 — w2-pool review fixes (wip/w2-pool)
+
+- `src/threading/thread_pool.c`: poll budget 300 us (`TP_SPIN_US`); a thread whose clock
+  jumps by more than 200 us between two polls marks the pool contended (`contended_until`)
+  and every poll is 50 us for 1 s. Quiet decode level with master; busy core 93% of quiet.
+- `src/math/ternary_matmul_packed_{avx_vnni,dotprod}.c`: `_quant` + `_preq` halves,
+  published as `tn_ternary_packed_quant` / `tn_ternary_packed_preq`;
+  `parallel_ternary_matmul_packed` quantizes once per dispatch (BitNet).
+- `src/api/http_server.c`: `engines_plan()` (thread split, `engine0_tp`, KV budget / N,
+  refusal); `engine_for_job()` returns an index and charges `engine_load`, hashed engine
+  while it has room, else least loaded; `engine_unroute()` in `request_release`;
+  `/metrics` sums plus `davros_engine_*{engine="k"}`; `/v1/prompt_cache/clear` asks every
+  engine. `/v1/config`: `engine_threads`, `kv_budget_tokens_total`.
+- `src/cli/main.c`: no thread split; a failed server start exits 1.
 
 ### 2026-11-21 — SIMD pool: chunk claims, join gate, spin then park (wip/w2-pool)
 

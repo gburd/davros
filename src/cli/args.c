@@ -180,10 +180,11 @@ void print_usage(const char *prog_name) {
     printf("  --max-seqs <N>      Requests that get tokens in one batched pass, at most;\n");
     printf("                      oldest first, the others wait (default: 0 = all of --parallel)\n");
     printf("  --engines <N>       Run N engines, each with its own scheduler, device thread,\n");
-    printf("                      SIMD pool and KV cache, restarted on its own; a request goes\n");
-    printf("                      to the engine its first user message hashes to, so a\n");
-    printf("                      conversation's prefix stays cached (default: 1; max %d;\n", DAVROS_ENGINES_MAX);
-    printf("                      CPU models served with --parallel >= 2)\n");
+    printf("                      SIMD pool and 1/N of the KV budget, restarted on its own; a\n");
+    printf("                      request goes to the engine its first user message hashes to\n");
+    printf("                      while it has a free slot, else the least loaded (default: 1;\n");
+    printf("                      max %d; CPU models served with --parallel >= 2; no NUMA\n", DAVROS_ENGINES_MAX);
+    printf("                      pinning yet, so one engine is faster on one socket)\n");
     printf("  --engine-threads <N> SIMD pool threads per engine (default: --threads / --engines)\n");
     printf("  --ui-title <name>   Brand name shown in the web UI (default: davros)\n");
     printf("  --ui-logo <m>       ascii (default: the block wordmark of --ui-title, as in the\n");

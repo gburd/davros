@@ -256,8 +256,11 @@ a time; `--parallel N` lets up to N run together, batched into one forward pass 
 default 128, or 256 when `--device` names a GPU: every replying request's next token first, then chunks of waiting prompts, so a long
 prompt never makes one pass larger; `--max-seqs N` caps the requests one pass serves, oldest
 first). `--engines N` runs N such schedulers side by side, each with its own pool of
-`--engine-threads` threads and its own KV, a conversation always on the same one (for
-multi-socket hosts; on one socket a single engine with all the threads is faster). The requests share one pool of 16-token KV blocks sized by `--kv-ram-fraction`; a prompt
+`--engine-threads` threads, prompt cache and 1/N of the KV budget, restarted on its own; a
+conversation stays on one engine while it has a free slot, and goes to the least loaded one
+otherwise. Engines are not yet pinned to cores or NUMA nodes and share one copy of the weights,
+so on one socket a single engine with all the threads is faster. The supervisor's restart
+budget (5 a minute) covers every engine together. The requests share one pool of 16-token KV blocks sized by `--kv-ram-fraction`; a prompt
 reuses the blocks it shares with any earlier request, and when the pool runs out the most recently
 started request is paused and recomputed later (`davros_preemptions_total` in `/metrics`).
 With a GPU `--device` (`--spec auto`, the default) or `--spec ngram`, each request also drafts
