@@ -149,5 +149,16 @@ c5=$(ask g2 1 "$ID" ',"lora":"gamma"')
 kill -0 "$SERVER_PID" 2>/dev/null && pass "server still up" || fail "server died: $(tail -3 "$TMP/server.log")"
 stop_server
 
+# E2E_LORA_DEVICE=vulkan:1: a server whose model runs on the device applies
+# no adapter, so a run-time load is refused, as --lora at startup is.
+if [ -n "${E2E_LORA_DEVICE:-}" ]; then
+    start_server --parallel 4 --device "$E2E_LORA_DEVICE" --lora-dir "$TMP/loras" || exit 1
+    c6=$(post /v1/lora/load '{"name":"alpha","path":"alpha.lora.bin"}')
+    grep -q 'CPU only' "$TMP/post.json" && [ "$c6" = 409 ] \
+        && pass "--device $E2E_LORA_DEVICE: run-time load refused (409)" \
+        || fail "--device $E2E_LORA_DEVICE: load answered $c6 $(cat "$TMP/post.json")"
+    stop_server
+fi
+
 echo "e2e_lora: $n_pass passed, $n_fail failed"
 [ "$n_fail" -eq 0 ]

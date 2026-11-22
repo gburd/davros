@@ -67,6 +67,12 @@ static void test_registry(void) {
     TEST_ASSERT(lora_registry_acquire(&r, NULL) == NULL, "no default after its unload");
     lora_registry_release(&r, def);
     TEST_ASSERT(lora_registry_count(&r) == 0, "empty");
+
+    /* A server whose forward passes apply no adapter refuses every load. */
+    lora_registry_refuse(&r, "runs on a GPU");
+    TEST_ASSERT(lora_registry_load(&r, "late", a, 0, why, sizeof(why)) == -4 &&
+                strcmp(why, "runs on a GPU") == 0, "refused registry: load refused with its reason");
+    TEST_ASSERT(lora_registry_count(&r) == 0, "nothing loaded after a refusal");
     lora_registry_fini(&r);
     unlink(a); unlink(b);
 }

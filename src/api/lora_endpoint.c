@@ -73,7 +73,7 @@ char *api_lora_load(ApiContext *ctx, const char *body, int *status) {
         char path[4096], why[160];
         snprintf(path, sizeof(path), "%s/%s", dir, file);
         int rc = lora_registry_load(&ctx->loras, name, path, 0, why, sizeof(why));
-        *status = rc == 0 ? 200 : rc == -3 ? 409 : 400;
+        *status = rc == 0 ? 200 : rc == -3 || rc == -4 ? 409 : 400;
         out = rc == 0 ? ok_body(name) : error_body(why, "invalid_request_error");
     }
     free(name);

@@ -711,7 +711,14 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         pp.gl = plan_split(&pp, cpu, cfg, w, o->rows < 16 ? o->rows : 16, o->slots);
     pp.auto_pipe = is_auto && pp.gl < n_layers;
     ctx->placement = mode;
-    return build_parts(ctx, cfg, w, mc, max_seq, o, pp);
+    if (build_parts(ctx, cfg, w, mc, max_seq, o, pp) != 0) return -1;
+    /* The parts' forward passes apply no adapter (the GPU parts ignore
+     * active_lora, the CPU part's rows run on its own RunStates): a
+     * run-time load would serve base-model text on the batched path. */
+    if (ctx->n_parts > 0)
+        lora_registry_refuse(&ctx->loras, "LoRA adapters run on the CPU only so far; this server "
+                             "runs the model with --device");
+    return 0;
 }
 
 int device_list(void) {

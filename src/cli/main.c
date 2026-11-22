@@ -1284,6 +1284,11 @@ int main(int argc, char **argv) {
         ApiContext api_ctx;
         api_context_init(&api_ctx, &p, &w, s, &mc, &t, tp);
         if (server_loras(&api_ctx, &args, &p, &mc) != 0) return 1;
+        /* Startup --lora on these is refused above (nemo_no); refuse the
+         * run-time loads --lora-dir would allow as well. */
+        if (mc.is_nemotron_h)
+            lora_registry_refuse(&api_ctx.loras, "LoRA adapters are not supported for nemotron_h_moe "
+                                 "models yet");
         if (args.lora_dir) api_ctx.server_config.lora_dir = strdup(args.lora_dir);
         {
             UpdateOptions uo;   /* the "update" xtc_svr's settings; it reads the cache file now */

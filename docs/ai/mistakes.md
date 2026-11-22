@@ -45,6 +45,21 @@
 - Prevention: when a dispatch is cut finer, grep every task function for per-call setup
   (quantize, malloc, tables), and measure the gaps the poll must cover before choosing it.
 
+### 2026-11-21 — A run-time LoRA load reached a server that cannot apply it
+
+- `device_setup` refused `--device` only when adapters were loaded at startup. With
+  `--lora-dir` and none at startup, `POST /v1/lora/load` answered 200 on a GPU server; the
+  device parts ignore `active_lora`, so batched requests naming the adapter got base-model
+  text while exclusive ones (`best_of`, on the CPU RunState) got the adapter's. The
+  architecture check startup `--lora` makes (nemotron_h_moe) was skipped the same way.
+  Found in the w2-mm review (F1).
+- Fix: `lora_registry_refuse` records why a server takes no adapter; startup and run-time
+  loads both go through `lora_registry_load`, which refuses (409). `device_setup` sets it
+  once parts exist, main for nemotron_h_moe. `tests/e2e_lora.sh` with
+  `E2E_LORA_DEVICE=vulkan:1`.
+- Prevention: a check made at startup belongs where every path (flag, config, endpoint)
+  goes through, not in the flag's handler.
+
 ### 2026-11-21 — GPU draft rows changed the text of the rows beside them
 
 - `--spec auto` drafted on Vulkan devices on the strength of "a row's logits do not depend on

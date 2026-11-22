@@ -33,6 +33,7 @@ typedef struct {
     LoraEntry *list;           /* loaded, findable by name */
     LoraEntry *def;            /* the default adapter, or NULL */
     int        n;              /* entries in list */
+    const char *refuse;        /* why this server takes no adapter (lora_registry_refuse), or NULL */
 } LoraRegistry;
 
 /* Sets the base model's shape; no adapters. Returns 0, or -1 when the
@@ -42,10 +43,17 @@ int  lora_registry_init(LoraRegistry *r, int dim, int q_dim, int kv_dim, int hid
 /* Frees every adapter. No request may hold one. Safe on a zeroed registry. */
 void lora_registry_fini(LoraRegistry *r);
 
+/* From now on every load is refused with why (a static string): the
+ * server runs the model where adapters are not applied (device parts, an
+ * architecture without the LoRA path). Startup and POST /v1/lora/load
+ * both load through lora_registry_load, so both are refused alike. */
+void lora_registry_refuse(LoraRegistry *r, const char *why);
+
 /* Loads path under name (1..LORA_NAME_MAX-1 bytes of [A-Za-z0-9._-]);
  * as_default makes it the default adapter. Returns 0, -1 when the file
  * cannot be loaded or does not fit the base model, -2 for a bad name, -3
- * when the name is taken. why (when not NULL) gets a message. */
+ * when the name is taken, -4 when the registry refuses adapters
+ * (lora_registry_refuse). why (when not NULL) gets a message. */
 int  lora_registry_load(LoraRegistry *r, const char *name, const char *path, int as_default,
                         char *why, size_t why_cap);
 /* Removes name; its weights go when the last reference does. Returns 0,

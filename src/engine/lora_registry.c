@@ -66,10 +66,20 @@ static LoraEntry *find_locked(LoraRegistry *r, const char *name) {
     return NULL;
 }
 
+void lora_registry_refuse(LoraRegistry *r, const char *why) {
+    lock(r);
+    r->refuse = why;
+    unlock(r);
+}
+
 int lora_registry_load(LoraRegistry *r, const char *name, const char *path, int as_default,
                        char *why, size_t why_cap) {
     char dummy[8];
     if (!why) { why = dummy; why_cap = sizeof(dummy); }
+    lock(r);
+    const char *refuse = r->refuse;
+    unlock(r);
+    if (refuse) { snprintf(why, why_cap, "%s", refuse); return -4; }
     if (!name_ok(name)) {
         snprintf(why, why_cap, "adapter names are 1-%d characters of letters, digits, '.', '_' "
                  "and '-'", LORA_NAME_MAX - 1);
