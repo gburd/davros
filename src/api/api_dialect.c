@@ -44,11 +44,13 @@ static void copy_member(JsonBuf *jb, const JsonValue *req, const char *from, con
     free(t);
 }
 
-/* davros's own request fields, which mean the same on every endpoint:
- * template variables, the reasoning controls, and the sampling fields
- * neither API names. */
+/* Fields that mean the same on every endpoint: "model" and "lora" (which
+ * pick the LoRA adapter, api_lora_resolve), template variables, the
+ * reasoning controls, the sampling fields neither API names, and the
+ * scheduling and cache keys. chat_request_parse reads each once. */
 static void copy_extensions(JsonBuf *jb, const JsonValue *req) {
     static const char *const keys[] = {
+        "model", "lora",
         "chat_template_kwargs", "reasoning_format", "reasoning_budget_tokens", "thinking_budget_tokens",
         "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "cache_prompt",
         "priority", "cache_salt", "steering",

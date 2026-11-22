@@ -3,7 +3,8 @@
 # seeded random adapters for the model plus the base model: each request's
 # text is the same when the three run concurrently in one batch as when
 # each runs alone, the same on a sequential server, and differs between
-# adapters. Also: "model": "<model>:<name>" and "lora" pick the adapter, an
+# adapters, also with speculative drafts (--spec ngram, --draft-model).
+# Also: "model": "<model>:<name>" and "lora" pick the adapter, an
 # unknown "lora" is 404, /v1/models lists adapters, run-time load from
 # --lora-dir (a path outside it refused) and unload, also while a request
 # runs on the adapter.
@@ -119,6 +120,13 @@ ask m1 1 "$ID:beta" > /dev/null
 ask m2 1 "$ID" ',"lora":"alpha"' > /dev/null
 [ "$(content "$TMP/m1.json")" = "$c" ] && [ "$(content "$TMP/m2.json")" = "$b" ] \
     && pass "\"model\": \"<id>:beta\" and \"lora\": \"alpha\" pick those adapters" || fail "model:name / lora field"
+# /v1/messages carries "model" and "lora" to the chat request it becomes.
+msg_text() {   # model [extra]
+    curl -s -X POST "$URL/v1/messages" -H "Content-Type: application/json" \
+        -d "$(body 1 "$1" "${2:-}")" | python3 -c 'import json,sys; print(json.load(sys.stdin)["content"][0]["text"], end="")' 2>/dev/null
+}
+[ "$(msg_text beta)" = "$c" ] && [ "$(msg_text "$ID" ',"lora":"alpha"')" = "$b" ] \
+    && pass "/v1/messages: \"model\": \"beta\" and \"lora\": \"alpha\" pick those adapters" || fail "/v1/messages adapter routing"
 code=$(ask m3 1 "$ID" ',"lora":"nope"')
 [ "$code" = 404 ] && pass "unknown \"lora\" answers 404" || fail "unknown lora answered $code"
 ids=$(curl -s "$URL/v1/models" | python3 -c 'import json,sys; print(" ".join(sorted(m["id"] for m in json.load(sys.stdin)["data"][1:])))')
@@ -155,6 +163,28 @@ c5=$(ask g2 1 "$ID" ',"lora":"gamma"')
     || fail "unload under load: unload $c4, tokens ${toks:-none}, after $c5"
 kill -0 "$SERVER_PID" 2>/dev/null && pass "server still up" || fail "server died: $(tail -3 "$TMP/server.log")"
 stop_server
+
+# Speculative decoding: draft rows are verified under the row's own
+# adapter, so with prompt-lookup drafts (--spec ngram) and with a draft
+# model (the base model itself, which runs no adapter) the mixed batch
+# gives each request its text without drafts.
+spec_case() {   # label server-args...
+    local label=$1; shift
+    start_server --parallel 6 --queue-size 8 --metrics "$@" "${LORAS[@]}" || return 1
+    local pids='' same=1 k
+    for k in 0 1 2; do ask "sp$k" 1 "${NAMES[$k]}" ',"speculative":true' > /dev/null & pids="$pids $!"; done
+    # shellcheck disable=SC2086  # a list of pids
+    wait $pids
+    for k in 0 1 2; do [ "$(content "$TMP/sp$k.json")" = "$(content "$TMP/one$k.json")" ] || same=0; done
+    local prop
+    prop=$(curl -s "$URL/metrics" | awk '/^davros_spec_proposed_total /{print $2}')
+    [ $same = 1 ] && [ "${prop:-0}" != 0 ] \
+        && pass "$label: base + two adapters in one batch keep their text ($prop drafts)" \
+        || fail "$label: same text=$same, drafts=${prop:-none}"
+    stop_server
+}
+spec_case "--spec ngram" --spec ngram
+spec_case "--draft-model" --draft-model "$MODEL"
 
 # A default adapter (a bare --lora path): "model" naming the served model
 # runs the base model (vLLM), any other unknown "model" the default.

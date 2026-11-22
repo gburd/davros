@@ -103,7 +103,8 @@ static void test_messages_request(void) {
         "{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"w\",\"input\":{\"city\":\"Paris\"}}]},"
         "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu1\","
         "\"content\":[{\"type\":\"text\",\"text\":\"sunny\"}]}]}],"
-        "\"tools\":[{\"name\":\"w\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"tool\",\"name\":\"w\"}}",
+        "\"tools\":[{\"name\":\"w\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"tool\",\"name\":\"w\"},"
+        "\"model\":\"base:alpha\",\"lora\":\"beta\",\"cache_salt\":\"t1\",\"priority\":-1,\"steering\":{\"vector\":null}}",
         &stream, &param, err, sizeof(err));
     JsonValue *c = parse(chat);
     TEST_ASSERT(c && !stream, "messages: a chat body");
@@ -117,6 +118,11 @@ static void test_messages_request(void) {
     TEST_ASSERT(strcmp(msg_field(c, 4, "role"), "tool") == 0 && strcmp(msg_field(c, 4, "content"), "sunny") == 0,
                 "tool_result -> a tool message");
     TEST_ASSERT(json_value_get(c, "stop") != NULL, "stop_sequences -> stop");
+    TEST_ASSERT(json_value_is_str(json_value_get(c, "model"), "base:alpha") &&
+                json_value_is_str(json_value_get(c, "lora"), "beta") &&
+                json_value_is_str(json_value_get(c, "cache_salt"), "t1") &&
+                json_value_get(c, "priority") && json_value_get(c, "steering"),
+                "model, lora, cache_salt, priority and steering carry over");
     const JsonValue *tc = json_value_get(c, "tool_choice");
     TEST_ASSERT(tc && json_value_is_str(json_value_get(json_value_get(tc, "function"), "name"), "w"),
                 "tool_choice tool -> a named function");
