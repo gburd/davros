@@ -135,7 +135,8 @@ typedef struct {
      * or NULL for the base model. Borrowed: the server holds a reference
      * for the request's life (engine/lora_registry.h). The server's batch
      * core and exclusive jobs copy it to RunState.active_lora; the CLI
-     * sets active_lora itself and leaves this NULL. */
+     * sets active_lora itself, and the REPL puts the same adapter here so
+     * its caches key by it (KvKey.lora). */
     const struct LoRAWeights *lora;
     /* ROADMAP 3.15: the disk KV checkpoint store (NULL: none). Consulted
      * where prompt_store would be (F32 generic KV, prefix_cache set): a

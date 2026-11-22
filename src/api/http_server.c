@@ -1774,8 +1774,10 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     } else if (chat_job_steering(cj, ctx, why) != 0) {
         return 400;
     }
-    /* ROADMAP 3.15: the disk checkpoints, for jobs that reuse cached KV. */
-    job->gp.kv_store = job->use_cache && kvstore_enabled(&ctx->kv_store) ? &ctx->kv_store : NULL;
+    /* ROADMAP 3.15: the disk checkpoints, for jobs that reuse cached KV on
+     * the primary model (the store is keyed by its weights). */
+    job->gp.kv_store = job->use_cache && !cj->mref && kvstore_enabled(&ctx->kv_store)
+                     ? &ctx->kv_store : NULL;
     char id[40];
     if (make_id(id, sizeof(id)) != 0) {
         *why = "No random source for the request id";
@@ -4133,8 +4135,9 @@ static void kv_store_setup(ApiContext *ctx) {
     if (want && ctx->n_parts) {
         DLOG_WARN("[kv-disk] --kv-disk-dir is ignored with --device: the KV is on the device");
     } else if (ok) {
-        const LoRAWeights *l = ctx->run_state->active_lora;
-        kv_disk_model(&m, ctx->cfg, sc->model_id, l ? (uint64_t)l->id : 0);
+        /* The adapter is per request: each checkpoint carries its job's
+         * KvKey (kvstore_key), not one fixed at setup. */
+        kv_disk_model(&m, ctx->cfg, sc->kv_disk_weights_id, 0);
     } else if (sc->kv_disk_dir && *sc->kv_disk_dir) {
         DLOG_WARN("[kv-disk] --kv-disk-dir is ignored: this model's KV cache (or --kv-type, or "
                   "--remote-layers) has no F32 rows to checkpoint");
@@ -4153,12 +4156,16 @@ static void on_engine_drained(EngineShared *sh) {
     ApiContext *ctx = (ApiContext *)sh->run_exclusive_ud;
     KvStore *k = &ctx->kv_store;
     const PrefixCache *pc = &ctx->prefix_cache;
-    if (pc->n > 0) (void)kvstore_put_state(k, ctx->run_state, pc->tokens, pc->n, NULL, 0, 0, KV_DISK_SHUTDOWN);
+    if (pc->n > 0)
+        (void)kvstore_put_state(k, pc->key, ctx->run_state, pc->tokens, pc->n, NULL, 0, 0,
+                                KV_DISK_SHUTDOWN);
     for (int i = 1; sh->core; i++) {   /* slot 0 is the engine's own state, above */
         RunState *s = NULL;
         PrefixCache *spc = NULL;
         if (batch_core_slot_kv(sh->core, i, &s, &spc) != 0) break;
-        if (spc->n > 0) (void)kvstore_put_state(k, s, spc->tokens, spc->n, NULL, 0, 0, KV_DISK_SHUTDOWN);
+        if (spc->n > 0)
+            (void)kvstore_put_state(k, spc->key, s, spc->tokens, spc->n, NULL, 0, 0,
+                                    KV_DISK_SHUTDOWN);
     }
 }
 

@@ -257,6 +257,7 @@ static void repl_run(CliApp *app, ReplWork *rw, ReplWorkKind kind, const char *t
                      CliPieceFn on_piece, void *ud) {
     GenerationParams gp;
     args_fill_gen_params(rw->args, &gp);
+    gp.lora = rw->s->active_lora;   /* --lora: in the caches' KvKey, as the server keys it */
     ReplSession *ss = rw->sess;
     if (kind == RW_GENERATE && ss && ss->n > 0) {
         /* The whole conversation, rendered by the chat template; the KV the
@@ -301,7 +302,7 @@ static int repl_piece(const char *piece, void *ud) {
 static int session_checkpoint(ReplWork *rw) {
     ReplSession *ss = rw->sess;
     if (!ss || ss->pc.n <= 0 || !rw->args->kv_store) return -1;
-    return kvstore_put_state(rw->args->kv_store, rw->s, ss->pc.tokens, ss->pc.n, NULL, 0, 0,
+    return kvstore_put_state(rw->args->kv_store, ss->pc.key, rw->s, ss->pc.tokens, ss->pc.n, NULL, 0, 0,
                              KV_DISK_SESSION);
 }
 

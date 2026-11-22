@@ -28,6 +28,7 @@
  */
 
 #include "kv_cache/kv_disk.h"
+#include "kv_cache/kv_key.h"
 
 #include <xtc_reg.h>
 #include <xtc_svr.h>
@@ -64,23 +65,30 @@ void kvstore_prepare(KvStore *k, xtc_reg_t *reg);
  * tokens and kv). Returns 0, or -1 when it was not taken (c is freed). */
 int  kvstore_put(KvStore *k, KvDiskCkpt *c);
 
-/* Builds a checkpoint of s's positions [0, n) (tokens, text may be NULL:
- * copied) and puts it, unless it adds fewer than min_tokens positions to
+/* The disk key of KV computed under key k (the adapter's file hash and the
+ * cache_salt), in *out. Returns 0, or -1 when such KV must not be
+ * persisted: steering's key is the vector's address, which another
+ * process (or a reloaded vector) can reuse for other directions. */
+int  kvstore_key(KvKey k, uint64_t *out);
+
+/* Builds a checkpoint of s's positions [0, n), computed under key (tokens,
+ * text may be NULL: copied) and puts it, unless it adds fewer than min_tokens positions to
  * the longest prefix a checkpoint already holds, or (KV_DISK_COLD) less
  * than a quarter of n (asked first, so no copy is made). Returns 0 (put
  * or not needed) or -1. */
-int  kvstore_put_state(KvStore *k, const RunState *s, const int *tokens, int n, const char *text,
-                       size_t text_len, int text_tokens, int reason);
+int  kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *tokens, int n,
+                       const char *text, size_t text_len, int text_tokens, int reason);
 
-/* The tokens the longest matching checkpoint's text encodes, as described
- * in kv_disk_match_text. Returns their count (0: none). */
-int  kvstore_text(KvStore *k, const char *text, size_t len, int **tokens, size_t *text_len);
+/* The tokens the longest matching checkpoint under key's text encodes, as
+ * described in kv_disk_match_text. Returns their count (0: none). */
+int  kvstore_text(KvStore *k, KvKey key, const char *text, size_t len, int **tokens,
+                  size_t *text_len);
 
-/* Loads, into s's positions [have, m), the checkpoint sharing the longest
- * prefix m of tokens[0..n) when m > have (at most max positions; s holds
+/* Loads, into s's positions [have, m), the checkpoint under key sharing
+ * the longest prefix m of tokens[0..n) when m > have (at most max positions; s holds
  * positions [0, have) of tokens already). Returns m, or have when nothing
  * longer was loaded. */
-int  kvstore_load(KvStore *k, RunState *s, const int *tokens, int n, int have, int max);
+int  kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max);
 
 /* After the app is gone: frees what the last incarnation left. */
 void kvstore_fini(KvStore *k);

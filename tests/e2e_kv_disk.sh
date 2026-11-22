@@ -11,7 +11,10 @@
 #   - two servers on one directory at once: one loads the other's checkpoint;
 #   - --kv-disk-mb holds the directory under its budget;
 #   - after the engine proc crashes and restarts in the same server (its
-#     in-memory caches reset), the prompt loads from disk again.
+#     in-memory caches reset), the prompt loads from disk again;
+#   - a checkpoint is loaded only under its own cache_salt, and two model
+#     files of one name and shape never load each other's;
+#   - a --device server writes none (its KV is on the device).
 # Usage: tests/e2e_kv_disk.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_kv_disk.sh <model.gguf>}"
@@ -55,7 +58,7 @@ stop() {
 # chat <port> <turns>: one greedy streamed request; prints "ttft_ms sha".
 chat() {
     python3 - "$1" "$2" <<'PY'
-import hashlib, json, sys, time, urllib.request
+import hashlib, json, os, sys, time, urllib.request
 port, turns = sys.argv[1], int(sys.argv[2])
 SYSTEM = "You are a careful assistant. " + " ".join(
     f"Rule {i}: answer precisely and briefly." for i in range(60))
@@ -64,7 +67,10 @@ msgs = [{"role": "system", "content": SYSTEM},
 if turns == 2:
     msgs += [{"role": "assistant", "content": "A CPU cache is a small fast memory next to the cores."},
              {"role": "user", "content": "Why is it faster than RAM?"}]
-body = json.dumps({"messages": msgs, "temperature": 0, "max_tokens": 24, "stream": True}).encode()
+req = {"messages": msgs, "temperature": 0, "max_tokens": 24, "stream": True}
+if os.environ.get("CHAT_SALT"):
+    req["cache_salt"] = os.environ["CHAT_SALT"]
+body = json.dumps(req).encode()
 req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", body,
                              {"Content-Type": "application/json"})
 t0 = time.time()
@@ -198,7 +204,45 @@ lt1=$(disk "$PORT" loaded_tokens)
     fail "engine restart: loaded $lt0 -> $lt1, sha $r1_sha vs $r2_sha"
 stop "$SPID"
 
-# 9. A --device server keeps its KV on the device: it writes no checkpoint
+# 9. Keys: a request under another cache_salt loads nothing, its own salt
+# loads; two different files both named model.gguf (same shape: the F16
+# and the Q8_0 SmolLM2) never load each other's checkpoints.
+clear_dir
+start "$PORT" "$TMP/s.log" || exit 1
+CHAT_SALT=tenant-a chat "$PORT" 1 >/dev/null
+stop "$SPID"
+start "$PORT" "$TMP/s2.log" || exit 1
+CHAT_SALT=tenant-b chat "$PORT" 1 >/dev/null
+lb=$(disk "$PORT" loaded_tokens)
+CHAT_SALT=tenant-a chat "$PORT" 1 >/dev/null
+la=$(disk "$PORT" loaded_tokens)
+stop "$SPID"
+[ "$lb" -eq 0 ] && [ "$la" -ge 400 ] && pass "a checkpoint loads only under its cache_salt (other 0, own $la)" ||
+    fail "salt: another salt loaded $lb, its own $la"
+OTHER="${E2E_KV_OTHER_MODEL:-$(dirname "$MODEL")/smollm2.gguf}"
+if [ -f "$OTHER" ] && ! cmp -s "$OTHER" "$MODEL"; then
+    clear_dir
+    mkdir -p "$TMP/m1" "$TMP/m2"
+    ln -sf "$(readlink -f "$MODEL")" "$TMP/m1/model.gguf"
+    ln -sf "$(readlink -f "$OTHER")" "$TMP/m2/model.gguf"
+    M0=$MODEL
+    MODEL="$TMP/m1/model.gguf"
+    start "$PORT" "$TMP/m1.log" || exit 1
+    chat "$PORT" 1 >/dev/null
+    stop "$SPID"
+    MODEL="$TMP/m2/model.gguf"
+    start "$PORT" "$TMP/m2.log" || exit 1
+    chat "$PORT" 1 >/dev/null
+    lm=$(disk "$PORT" loaded_tokens)
+    stop "$SPID"
+    MODEL=$M0
+    [ "$lm" -eq 0 ] && pass "another file named model.gguf of the same shape loads nothing" ||
+        fail "same-named model loaded $lm tokens of the other's KV"
+else
+    echo "  (same-name check skipped: no second model at $OTHER)"
+fi
+
+# 10. A --device server keeps its KV on the device: it writes no checkpoint
 # (the host rows a checkpoint would copy were never written), and a CPU
 # server on the directory afterwards answers as a cold one does. Skipped
 # without a device (E2E_KV_DEVICE, default vulkan).

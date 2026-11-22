@@ -25,6 +25,7 @@ typedef struct {
     uint32_t abi;
     uint32_t header_bytes;
     uint64_t model_key;
+    uint64_t kv_key;         /* KvDiskCkpt.kv_key */
     int32_t  n_layers, n_kv_heads, head_dim, n_tokens;
     uint64_t text_len;
     int32_t  reason, text_tokens;   /* text_tokens: leading tokens the text encodes */
@@ -35,12 +36,13 @@ typedef struct {
     int64_t  hit_s;
 } KvDiskHeader;
 
-/* tests/test_kv_disk.c pokes the text at offset 96. */
-typedef char kv_disk_header_is_96_bytes[sizeof(KvDiskHeader) == 96 ? 1 : -1];
+/* tests/test_kv_disk.c pokes the text at offset 104. */
+typedef char kv_disk_header_is_104_bytes[sizeof(KvDiskHeader) == 104 ? 1 : -1];
 
 typedef struct {
     char     name[32];       /* file name in the directory */
     uint64_t model_key;
+    uint64_t kv_key;
     uint64_t bytes;          /* file size */
     int      n_tokens;
     int     *tokens;         /* this model's entries only, else NULL */
@@ -88,14 +90,59 @@ static uint64_t hash_fin(uint64_t h) {
 
 #define HASH_SEED 0xcbf29ce484222325ULL
 
-void kv_disk_model(KvDiskModel *m, const Config *cfg, const char *id, uint64_t extra) {
+#define KV_DISK_ID_SAMPLES 64
+#define KV_DISK_ID_PAGE    4096
+
+uint64_t kv_disk_file_id(const void *data, size_t size, size_t head_bytes) {
+    const char *b = (const char *)data;
+    uint64_t sz = size;
+    uint64_t h = hash_bytes(HASH_SEED, &sz, sizeof(sz));
+    if (!b) return hash_fin(h);
+    if (head_bytes > size) head_bytes = size;
+    h = hash_bytes(h, b, head_bytes);
+    /* The weights themselves, sampled: a fine-tune can keep every header
+     * byte (names, shapes, offsets) and change only tensor data.
+     * shortcut: an edit confined to bytes between the sampled pages keeps
+     * the id (a fine-tune or requant changes every tensor, so it does
+     * not); upgrade to a full-file hash cached beside the model if partial
+     * edits of weights in place ever matter. */
+    size_t rest = size - head_bytes;
+    for (int i = 0; rest > 0 && i < KV_DISK_ID_SAMPLES; i++) {
+        size_t off = head_bytes + rest / KV_DISK_ID_SAMPLES * (size_t)i;
+        size_t n = size - off < KV_DISK_ID_PAGE ? size - off : KV_DISK_ID_PAGE;
+        h = hash_bytes(h, b + off, n);
+    }
+    return hash_fin(h);
+}
+
+/* Hashes n floats of p (NULL: none) with their count. */
+static uint64_t hash_floats(uint64_t h, const float *p, int n) {
+    int k = p ? n : 0;
+    h = hash_bytes(h, &k, sizeof(k));
+    return k > 0 ? hash_bytes(h, p, (size_t)k * sizeof(float)) : h;
+}
+
+void kv_disk_model(KvDiskModel *m, const Config *cfg, uint64_t weights_id, uint64_t extra) {
     memset(m, 0, sizeof(*m));
     m->n_layers = cfg->n_layers;
     m->n_kv_heads = cfg->n_kv_heads > 0 ? cfg->n_kv_heads : cfg->n_heads;
     m->head_dim = config_head_dim(cfg);
-    uint64_t h = hash_bytes(HASH_SEED, id ? id : "", id ? strlen(id) : 0);
+    uint64_t h = hash_bytes(HASH_SEED, &weights_id, sizeof(weights_id));
     int32_t shape[5] = { cfg->dim, m->n_layers, m->n_kv_heads, m->head_dim, cfg->vocab_size };
     h = hash_bytes(h, shape, sizeof(shape));
+    /* What rotates a K row: flags (--rope-layout) or metadata can change
+     * any of these for the same file. LongRoPE picks its factor set by the
+     * context length, so that choice goes in too. */
+    const float rf[9] = { cfg->rope_theta, cfg->rope_freq_scale, cfg->rope_yarn_ext_factor,
+                          cfg->rope_yarn_attn_factor, cfg->rope_yarn_beta_fast,
+                          cfg->rope_yarn_beta_slow, cfg->rope_yarn_log_mul, cfg->rope_theta_swa,
+                          cfg->attn_scale };
+    const int32_t ri[5] = { cfg->rope_layout, cfg->rope_orig_ctx_len, cfg->rope_dim,
+                            cfg->swa_pattern,
+                            cfg->rope_factors_long && cfg->seq_len > cfg->rope_orig_ctx_len };
+    h = hash_bytes(h, rf, sizeof(rf));
+    h = hash_bytes(h, ri, sizeof(ri));
+    h = hash_floats(h, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
     h = hash_bytes(h, &extra, sizeof(extra));
     m->key = hash_fin(h);
 }
@@ -215,6 +262,7 @@ static int scan_one(KvDisk *d, const char *name, KvDiskEntry *e) {
         io_read(fd, &h, sizeof(h), 0) == 0 && header_ok(&h, (uint64_t)size)) {
         snprintf(e->name, sizeof(e->name), "%s", name);
         e->model_key = h.model_key;
+        e->kv_key = h.kv_key;
         e->bytes = (uint64_t)size;
         e->n_tokens = h.n_tokens;
         e->text_tokens = h.text_tokens;
@@ -342,7 +390,7 @@ static int lcp(const int *a, int na, const int *b, int nb) {
 static int make_room(KvDisk *d, KvDiskCkpt *c, uint64_t bytes, int64_t now_s) {
     for (int i = 0; i < d->n;) {
         KvDiskEntry *e = &d->e[i];
-        if (e->model_key != d->m.key) { i++; continue; }
+        if (e->model_key != d->m.key || e->kv_key != c->kv_key) { i++; continue; }
         int m = lcp(e->tokens, e->n_tokens, c->tokens, c->n_tokens);
         if (m == c->n_tokens && e->n_tokens >= c->n_tokens) return 1;
         if (m == e->n_tokens) {
@@ -369,9 +417,11 @@ static int make_room(KvDisk *d, KvDiskCkpt *c, uint64_t bytes, int64_t now_s) {
     return 0;
 }
 
-/* The file name: a hash of the model and the text (or the tokens). */
+/* The file name: a hash of the model, the request key and the text (or
+ * the tokens). */
 static void ckpt_name(const KvDisk *d, const KvDiskCkpt *c, char *out, size_t cap) {
     uint64_t h = hash_bytes(HASH_SEED, &d->m.key, sizeof(d->m.key));
+    h = hash_bytes(h, &c->kv_key, sizeof(c->kv_key));
     if (c->text && c->text_len) h = hash_bytes(h, c->text, c->text_len);
     else h = hash_bytes(h, c->tokens, (size_t)c->n_tokens * sizeof(int32_t));
     snprintf(out, cap, "%016llx" KV_DISK_SUFFIX, (unsigned long long)hash_fin(h));
@@ -395,6 +445,7 @@ static int write_file(KvDisk *d, const KvDiskCkpt *c, const char *name, int64_t 
     h.abi = KV_DISK_ABI;
     h.header_bytes = sizeof(h);
     h.model_key = d->m.key;
+    h.kv_key = c->kv_key;
     h.n_layers = d->m.n_layers; h.n_kv_heads = d->m.n_kv_heads; h.head_dim = d->m.head_dim;
     h.n_tokens = c->n_tokens;
     h.text_len = c->text ? c->text_len : 0;
@@ -456,13 +507,13 @@ int kv_disk_put(KvDisk *d, KvDiskCkpt *c, int64_t now_s) {
     return 0;
 }
 
-int kv_disk_match_tokens(KvDisk *d, const int *tokens, int n, int max, int *id) {
+int kv_disk_match_tokens(KvDisk *d, uint64_t kv_key, const int *tokens, int n, int max, int *id) {
     *id = -1;
     if (!d || !tokens || n < 1 || refresh(d) != 0) return 0;
     int best = 0;
     for (int i = 0; i < d->n; i++) {
         const KvDiskEntry *e = &d->e[i];
-        if (e->model_key != d->m.key) continue;
+        if (e->model_key != d->m.key || e->kv_key != kv_key) continue;
         int m = lcp(e->tokens, e->n_tokens, tokens, n);
         if (m > max) m = max;
         if (m > best) { best = m; *id = i; }
@@ -471,14 +522,15 @@ int kv_disk_match_tokens(KvDisk *d, const int *tokens, int n, int max, int *id) 
     return best;
 }
 
-int kv_disk_match_text(KvDisk *d, const char *text, size_t len, int **tokens, size_t *text_len) {
+int kv_disk_match_text(KvDisk *d, uint64_t kv_key, const char *text, size_t len, int **tokens,
+                       size_t *text_len) {
     *tokens = NULL;
     *text_len = 0;
     if (!d || !text || refresh(d) != 0) return 0;
     int best = -1;
     for (int i = 0; i < d->n; i++) {
         const KvDiskEntry *e = &d->e[i];
-        if (e->model_key != d->m.key || !e->text_len || e->text_len > len ||
+        if (e->model_key != d->m.key || e->kv_key != kv_key || !e->text_len || e->text_len > len ||
             memcmp(e->text, text, e->text_len) != 0)
             continue;
         if (best < 0 || e->text_len > d->e[best].text_len) best = i;

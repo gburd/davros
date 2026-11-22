@@ -461,18 +461,17 @@ static int one_shot_mode(CliApp *app, void *arg) {
 }
 
 /* --kv-disk-dir for the REPL: a store keyed as the server keys it (the
- * model file's name, the shape, the LoRA adapter), where the KV is F32
- * generic rows (prompt_store_supported). Off otherwise (k disabled). */
+ * model file's identity, the shape and RoPE; the --lora adapter goes in
+ * each checkpoint's KvKey, repl_run), where the KV is F32 generic rows
+ * (prompt_store_supported). Off otherwise (k disabled). */
 static void repl_kv_setup(KvStore *k, const CliArgs *a, const Config *p, const RunState *s,
-                          const MoEConfig *mc) {
+                          const MoEConfig *mc, uint64_t weights_id) {
     KvDiskModel m;
     memset(&m, 0, sizeof(m));
     int ok = a->kv_disk_dir && *a->kv_disk_dir && s->key_cache && s->kv_type == KV_TYPE_F32 &&
              prompt_store_supported(mc) && !dist_plan_active();
     if (ok) {
-        const char *base = strrchr(a->model_path, '/');
-        kv_disk_model(&m, p, base ? base + 1 : a->model_path,
-                      s->active_lora ? (uint64_t)s->active_lora->id : 0);
+        kv_disk_model(&m, p, weights_id, 0);
     } else if (a->kv_disk_dir && *a->kv_disk_dir) {
         fprintf(stderr, "[kv-disk] --kv-disk-dir is ignored: this model's KV cache (or --kv-type) "
                         "has no F32 rows to checkpoint\n");
@@ -976,6 +975,15 @@ int main(int argc, char **argv) {
         printf("RoPE layout: %s%s\n", rope_layout_name(p.rope_layout),
                args.rope_layout >= 0 ? " (--rope-layout)" : " (from model architecture)");
 
+    /* The disk KV store's identity of these weights (--kv-disk-dir): a
+     * GGUF's header, metadata and tensor infos plus sampled data pages. */
+    uint64_t kv_weights_id = 0;
+    if (args.kv_disk_dir && *args.kv_disk_dir) {
+        size_t head = is_gguf && gguf_hdr.data_region
+                    ? (size_t)((const char *)gguf_hdr.data_region - (const char *)mf.data) : 4096;
+        kv_weights_id = kv_disk_file_id(mf.data, mf.size, head);
+    }
+
     /* Tokenizer */
     Tokenizer t;
     memset(&t, 0, sizeof(t));
@@ -1422,6 +1430,7 @@ int main(int argc, char **argv) {
         api_ctx.server_config.prompt_cache_min_tokens = args.prompt_cache_min_tokens;
         api_ctx.server_config.kv_disk_dir = args.kv_disk_dir;
         api_ctx.server_config.kv_disk_mb = args.kv_disk_mb;
+        api_ctx.server_config.kv_disk_weights_id = kv_weights_id;
         api_ctx.server_config.max_tokens_limit =
             (args.max_tokens_limit > 0 && args.max_tokens_limit < p.seq_len)
                 ? args.max_tokens_limit : p.seq_len;
@@ -1489,7 +1498,7 @@ int main(int argc, char **argv) {
         /* --kv-disk-dir: the REPL's /save and /load, and its turns'
          * checkpoints, on the same store as the server's (ROADMAP 3.15). */
         static KvStore repl_kv;
-        repl_kv_setup(&repl_kv, &args, &p, s, &mc);
+        repl_kv_setup(&repl_kv, &args, &p, s, &mc, kv_weights_id);
         CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL,
                            kvstore_enabled(&repl_kv) ? &repl_kv : NULL };
         args.kv_store = cm.kv_store;

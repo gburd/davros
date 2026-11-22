@@ -44,14 +44,14 @@
 #include "core/config.h"
 #include "core/run_state.h"
 
-#define KV_DISK_ABI         1
+#define KV_DISK_ABI         2
 #define KV_DISK_CHUNK       64            /* positions per chunk hash */
 #define KV_DISK_HALF_LIFE_S (6 * 3600)
 
 /* The model a store serves: checkpoints of other models in the directory
  * count against the budget but never match. */
 typedef struct {
-    uint64_t key;          /* identity of the weights (model id, shape, LoRA) */
+    uint64_t key;          /* identity of the weights, RoPE settings and shape (kv_disk_model) */
     int      n_layers;
     int      n_kv_heads;
     int      head_dim;
@@ -69,13 +69,14 @@ typedef enum {
  * text tokens[0..text_tokens) encode: a prompt's checkpoint also holds the
  * reply's positions after it. */
 typedef struct {
-    char   *text;
-    size_t  text_len;
-    int     text_tokens;
-    int    *tokens;
-    int     n_tokens;
-    float  *kv;
-    int     reason;
+    char    *text;
+    size_t   text_len;
+    int      text_tokens;
+    int     *tokens;
+    int      n_tokens;
+    float   *kv;
+    int      reason;
+    uint64_t kv_key;       /* the request inputs the rows depend on (kvstore's disk_key); 0 = none */
 } KvDiskCkpt;
 
 typedef struct KvDisk KvDisk;
@@ -101,14 +102,17 @@ void kv_disk_close(KvDisk *d);
  * does not fit the budget or the write failed (nothing left behind). */
 int  kv_disk_put(KvDisk *d, KvDiskCkpt *c, int64_t now_s);
 
-/* The checkpoint sharing the longest token prefix with tokens[0..n),
- * at most max positions of it: returns the match (0: none) and its id. */
-int  kv_disk_match_tokens(KvDisk *d, const int *tokens, int n, int max, int *id);
+/* The checkpoint written under kv_key sharing the longest token prefix
+ * with tokens[0..n), at most max positions of it: returns the match (0:
+ * none) and its id. */
+int  kv_disk_match_tokens(KvDisk *d, uint64_t kv_key, const int *tokens, int n, int max, int *id);
 
-/* The longest checkpoint whose text is a prefix of text[0..len): returns
- * the number of tokens its text encodes (0: none), with a malloc'd copy of
- * them in *tokens and the text's length in *text_len. */
-int  kv_disk_match_text(KvDisk *d, const char *text, size_t len, int **tokens, size_t *text_len);
+/* The longest checkpoint written under kv_key whose text is a prefix of
+ * text[0..len): returns the number of tokens its text encodes (0: none),
+ * with a malloc'd copy of them in *tokens and the text's length in
+ * *text_len. */
+int  kv_disk_match_text(KvDisk *d, uint64_t kv_key, const char *text, size_t len, int **tokens,
+                        size_t *text_len);
 
 /* Reads positions [0, n) of checkpoint id into a malloc'd *kv (payload
  * layout) and counts a hit. Returns 0; -1 when the file is gone or
@@ -123,7 +127,18 @@ void kv_disk_stats(const KvDisk *d, KvDiskStats *st);
 void kv_disk_gather(const KvDiskModel *m, const RunState *s, int from, int to, float *kv);
 void kv_disk_scatter(const KvDiskModel *m, RunState *s, int from, int to, const float *kv);
 
-/* The model description for cfg (key: hash of id, the shape and extra). */
-void kv_disk_model(KvDiskModel *m, const Config *cfg, const char *id, uint64_t extra);
+/* An identity for the model file mapped at data[0..size): a hash of its
+ * size, its first head_bytes (a GGUF's header, metadata and tensor infos)
+ * and KV_DISK_ID_SAMPLES pages spread over the rest, so a file of another
+ * revision, quantization or fine-tune under the same name gets another id
+ * without reading the whole file. */
+uint64_t kv_disk_file_id(const void *data, size_t size, size_t head_bytes);
+
+/* The model description for cfg. Its key hashes weights_id (the file's
+ * kv_disk_file_id), extra (a CLI's --lora adapter id, else 0), the shape
+ * and every RoPE setting that changes a K row (theta, scaling, YaRN, the
+ * pair layout, partial rotary, frequency factors), so a checkpoint is
+ * matched only by the model and settings that would compute its rows. */
+void kv_disk_model(KvDiskModel *m, const Config *cfg, uint64_t weights_id, uint64_t extra);
 
 #endif /* DAVROS_KV_CACHE_KV_DISK_H */

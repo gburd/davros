@@ -87,7 +87,7 @@ static int encode_rendered(GenSession *g, const char *text, size_t len) {
     size_t head_len = 0;
     int n_head = 0;
     if (g->gp->kv_store && !(tok->vocab_type == TN_VOCAB_SPM && tok->add_space_prefix))
-        n_head = kvstore_text(g->gp->kv_store, text, len, &head, &head_len);
+        n_head = kvstore_text(g->gp->kv_store, gen_params_kv_key(g->gp), text, len, &head, &head_len);
     if (n_head <= 0 || n_head > cap || head_len >= len) {
         free(head);
         return tokenizer_encode(tok, text, len, g->prompt_tokens, cap);
@@ -370,7 +370,8 @@ int gen_session_kv_load(GenSession *g, RunState *s, PrefixCache *pcache, int hav
     if (max > g->n_prompt - 1) max = g->n_prompt - 1;
     if (max > s->max_seq_len) max = s->max_seq_len;
     if (max > pcache->capacity) max = pcache->capacity;
-    int m = kvstore_load(g->gp->kv_store, s, g->prompt_tokens, g->n_prompt, have, max);
+    int m = kvstore_load(g->gp->kv_store, gen_params_kv_key(g->gp), s, g->prompt_tokens, g->n_prompt,
+                         have, max);
     if (m <= have) return have;
     prefix_cache_reset(pcache);
     for (int p = 0; p < m; p++) prefix_cache_set(pcache, p, g->prompt_tokens[p]);
@@ -690,7 +691,7 @@ static int sampling_writes_logits(const GenSession *g, int below_min) {
  * finds it when retried. */
 static void prompt_checkpoint(GenSession *g) {
     if (g->pcache->n != g->n_prompt) return;
-    (void)kvstore_put_state(g->kvs, g->s, g->pcache->tokens, g->n_prompt, g->rendered,
+    (void)kvstore_put_state(g->kvs, g->pcache->key, g->s, g->pcache->tokens, g->n_prompt, g->rendered,
                             g->rendered_len, g->rendered ? g->n_prompt : 0, KV_DISK_COLD);
 }
 

@@ -96,6 +96,7 @@ typedef struct {
     int              prompt_cache_min_tokens; /* --prompt-cache-min-tokens: shortest stored sequence */
     const char      *kv_disk_dir;             /* --kv-disk-dir: KV checkpoints on disk (NULL: off) */
     int              kv_disk_mb;              /* --kv-disk-mb: their budget */
+    unsigned long long kv_disk_weights_id;    /* the model file's kv_disk_file_id (main.c) */
     int              queue_size;      /* --queue-size: requests that may wait for the slot (0 = 429) */
     int              queue_timeout_s; /* --queue-timeout: seconds a queued request waits */
     int              client_timeout_s; /* --client-timeout: seconds a client may stall a read or write */

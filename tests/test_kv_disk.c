@@ -8,10 +8,14 @@
  *   - a corrupt header, a wrong ABI and a corrupt payload are ignored and
  *     the files removed;
  *   - two stores on one directory: each sees the other's checkpoints, and
- *     the budget covers both.
+ *     the budget covers both;
+ *   - a checkpoint matches only under its request key (adapter, salt), and
+ *     only a model of the same file identity and RoPE settings; steered KV
+ *     has no disk key.
  */
 #include "test_harness.h"
 #include "kv_cache/kv_disk.h"
+#include "kv_cache/kvstore.h"
 
 #include <dirent.h>
 #include <stdio.h>
@@ -26,6 +30,7 @@
 #define MAXSEQ 256
 
 static char g_dir[512];
+static uint64_t g_put_key;   /* KvDiskCkpt.kv_key of put() */
 static float g_k[L * H * MAXSEQ * HD], g_v[L * H * MAXSEQ * HD];
 
 static KvDiskModel model(uint64_t key) {
@@ -57,7 +62,8 @@ static int put(KvDisk *d, const KvDiskModel *m, int base, int n, const char *tex
     for (int i = 0; i < n; i++) toks[i] = base + i;
     float *kv = (float *)malloc((size_t)n * kv_disk_bytes_per_pos(m));
     kv_disk_gather(m, &s, 0, n, kv);
-    KvDiskCkpt c = { (char *)text, text ? strlen(text) : 0, text ? n - n / 4 : 0, toks, n, kv, KV_DISK_COLD };
+    KvDiskCkpt c = { (char *)text, text ? strlen(text) : 0, text ? n - n / 4 : 0, toks, n, kv, KV_DISK_COLD,
+                     g_put_key };
     int rc = kv_disk_put(d, &c, now);
     if (c.text != text) free(c.text);   /* taken over from a replaced checkpoint */
     free(kv);
@@ -69,7 +75,7 @@ static int put(KvDisk *d, const KvDiskModel *m, int base, int n, const char *tex
 static int loads(KvDisk *d, const KvDiskModel *m, int base, int n, int want, int tag) {
     int toks[MAXSEQ], id = -1;
     for (int i = 0; i < n; i++) toks[i] = base + i;
-    int got = kv_disk_match_tokens(d, toks, n, MAXSEQ, &id);
+    int got = kv_disk_match_tokens(d, 0, toks, n, MAXSEQ, &id);
     if (got != want) return 0;
     float *kv = NULL;
     if (kv_disk_load(d, id, got, &kv, 1000) != 0) return 0;
@@ -141,21 +147,21 @@ static void test_roundtrip_and_reopen(void) {
     TEST_ASSERT(loads(d, &m, 500, 120, 100, 1), "a longer prompt matches all 100 positions, rows intact");
     TEST_ASSERT(loads(d, &m, 500, 30, 30, 1), "a shorter prompt matches its 30");
     int toks[3] = { 1, 2, 3 }, id;
-    TEST_ASSERT(kv_disk_match_tokens(d, toks, 3, MAXSEQ, &id) == 0, "a foreign prompt misses");
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, 3, MAXSEQ, &id) == 0, "a foreign prompt misses");
     kv_disk_close(d);
 
     TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "reopen (a restarted server)");
     TEST_ASSERT(loads(d, &m, 500, 100, 100, 1), "the reopened store loads the checkpoint");
     int *tk = NULL;
     size_t tl = 0;
-    TEST_ASSERT(kv_disk_match_text(d, "hello world, again", 18, &tk, &tl) == 75 && tl == 11 &&
+    TEST_ASSERT(kv_disk_match_text(d, 0, "hello world, again", 18, &tk, &tl) == 75 && tl == 11 &&
                 tk && tk[0] == 500 && tk[74] == 574, "text prefix: the tokens its text encodes");
     free(tk);
-    TEST_ASSERT(kv_disk_match_text(d, "hello", 5, &tk, &tl) == 0, "a shorter text does not match");
+    TEST_ASSERT(kv_disk_match_text(d, 0, "hello", 5, &tk, &tl) == 0, "a shorter text does not match");
     KvDiskModel other = model(8);
     KvDisk *d2 = NULL;
     TEST_ASSERT(kv_disk_open(&d2, g_dir, 1 << 20, &other) == 0, "another model's store");
-    TEST_ASSERT(kv_disk_match_tokens(d2, (int[]){ 500, 501 }, 2, MAXSEQ, &id) == 0,
+    TEST_ASSERT(kv_disk_match_tokens(d2, 0, (int[]){ 500, 501 }, 2, MAXSEQ, &id) == 0,
                 "another model never matches");
     kv_disk_close(d2);
 
@@ -164,7 +170,7 @@ static void test_roundtrip_and_reopen(void) {
     TEST_ASSERT_EQ(files(), 1, "the extension replaced the older checkpoint");
     fill(2, 200);
     TEST_ASSERT(put(d, &m, 500, 200, NULL, 30) == 0, "put a longer one without text (a shutdown)");
-    TEST_ASSERT(kv_disk_match_text(d, "hello world, more and more", 26, &tk, &tl) == 113 && tl == 17,
+    TEST_ASSERT(kv_disk_match_text(d, 0, "hello world, more and more", 26, &tk, &tl) == 113 && tl == 17,
                 "it keeps the text of the one it replaced, and that text's tokens");
     free(tk);
     TEST_ASSERT(loads(d, &m, 500, 150, 150, 2), "the extension's rows");
@@ -185,8 +191,8 @@ static void test_budget(void) {
     TEST_ASSERT(put(d, &m, 4000, 64, NULL, 103) == 0, "a fourth");
     TEST_ASSERT_EQ(files(), 3, "the budget holds three");
     int id;
-    TEST_ASSERT(kv_disk_match_tokens(d, (int[]){ 2000 }, 1, MAXSEQ, &id) == 0, "the never-hit one went");
-    TEST_ASSERT(kv_disk_match_tokens(d, (int[]){ 1000 }, 1, MAXSEQ, &id) == 1, "the hit ones stay");
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, (int[]){ 2000 }, 1, MAXSEQ, &id) == 0, "the never-hit one went");
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, (int[]){ 1000 }, 1, MAXSEQ, &id) == 1, "the hit ones stay");
     KvDiskStats st;
     kv_disk_stats(d, &st);
     TEST_ASSERT(st.evictions == 1 && st.entries == 3 && st.bytes <= 3 * one, "stats");
@@ -197,17 +203,17 @@ static void test_budget(void) {
     for (int i = 0; i < 64; i++) { t3[i] = 3000 + i; t4[i] = 4000 + i; }
     float *kv = NULL;
     int i3 = -1, i4 = -1;
-    (void)kv_disk_match_tokens(d, t3, 64, MAXSEQ, &i3);
+    (void)kv_disk_match_tokens(d, 0, t3, 64, MAXSEQ, &i3);
     TEST_ASSERT(kv_disk_load(d, i3, 64, &kv, later) == 0, "hit 3000 now");
     free(kv);
-    (void)kv_disk_match_tokens(d, t4, 64, MAXSEQ, &i4);
+    (void)kv_disk_match_tokens(d, 0, t4, 64, MAXSEQ, &i4);
     TEST_ASSERT(kv_disk_load(d, i4, 64, &kv, later) == 0, "hit 4000 now");
     free(kv);
     TEST_ASSERT(put(d, &m, 5000, 64, NULL, later) == 0, "a fifth, much later");
-    TEST_ASSERT(kv_disk_match_tokens(d, (int[]){ 1000 }, 1, MAXSEQ, &id) == 0,
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, (int[]){ 1000 }, 1, MAXSEQ, &id) == 0,
                 "old hits decayed: the most-hit checkpoint went");
-    TEST_ASSERT(kv_disk_match_tokens(d, (int[]){ 3000 }, 1, MAXSEQ, &id) == 1 &&
-                kv_disk_match_tokens(d, (int[]){ 4000 }, 1, MAXSEQ, &id) == 1, "the fresh hits stay");
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, (int[]){ 3000 }, 1, MAXSEQ, &id) == 1 &&
+                kv_disk_match_tokens(d, 0, (int[]){ 4000 }, 1, MAXSEQ, &id) == 1, "the fresh hits stay");
     TEST_ASSERT(put(d, &m, 6000, 64 * 4, NULL, later) != 0, "bigger than the budget: refused");
     kv_disk_close(d);
     clear_dir();
@@ -225,7 +231,7 @@ static void test_corrupt(void) {
     TEST_ASSERT_EQ(files(), 0, "the wrong-ABI file was removed");
     TEST_ASSERT(put(d, &m, 1, 100, "x", 1) == 0, "put again");
     kv_disk_close(d);
-    poke(96, "zz", 2);   /* the text, right after the 96-byte header */
+    poke(104, "zz", 2);   /* the text, right after the 104-byte header */
     TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open over a corrupt text");
     TEST_ASSERT_EQ(files(), 0, "the file whose meta hash fails was removed");
     TEST_ASSERT(put(d, &m, 1, 100, "x", 1) == 0, "put again");
@@ -240,13 +246,13 @@ static void test_corrupt(void) {
     int toks[100], id;
     for (int i = 0; i < 100; i++) toks[i] = 1 + i;
     float *kv = NULL;
-    TEST_ASSERT(kv_disk_match_tokens(d, toks, 100, MAXSEQ, &id) == 100, "the payload-corrupt file matches");
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, 100, MAXSEQ, &id) == 100, "the payload-corrupt file matches");
     TEST_ASSERT(kv_disk_load(d, id, 30, &kv, 2) == 0 && kv, "its intact first chunk loads");
     free(kv);
     kv = NULL;
     TEST_ASSERT(kv_disk_load(d, id, 100, &kv, 2) != 0 && !kv, "the corrupt last chunk fails the load");
     TEST_ASSERT_EQ(files(), 0, "and the file is removed");
-    TEST_ASSERT(kv_disk_match_tokens(d, toks, 100, MAXSEQ, &id) == 0, "and forgotten");
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, 100, MAXSEQ, &id) == 0, "and forgotten");
     KvDiskStats st;
     kv_disk_stats(d, &st);
     TEST_ASSERT_EQ((int)st.corrupt, 2, "this store removed two corrupt files (text, payload)");
@@ -271,11 +277,62 @@ static void test_two_stores(void) {
     TEST_ASSERT_EQ(files(), 2, "the shared budget holds two files across both stores");
     nap();
     int id;
-    TEST_ASSERT(kv_disk_match_tokens(b, (int[]){ 300 }, 1, MAXSEQ, &id) == 1, "b sees a's newest");
-    TEST_ASSERT(kv_disk_match_tokens(a, (int[]){ 100 }, 1, MAXSEQ, &id) == 1, "a hit one survives");
+    TEST_ASSERT(kv_disk_match_tokens(b, 0, (int[]){ 300 }, 1, MAXSEQ, &id) == 1, "b sees a's newest");
+    TEST_ASSERT(kv_disk_match_tokens(a, 0, (int[]){ 100 }, 1, MAXSEQ, &id) == 1, "a hit one survives");
     kv_disk_close(a);
     kv_disk_close(b);
     clear_dir();
+}
+
+static void test_keys(void) {
+    Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.dim = 8; cfg.n_layers = L; cfg.n_heads = H; cfg.n_kv_heads = H; cfg.vocab_size = 32;
+    cfg.rope_theta = 10000.0f;
+    KvDiskModel m, m2;
+    static char file_a[3 * 4096 * 70], file_b[sizeof(file_a)];
+    memset(file_a, 1, sizeof(file_a));
+    memcpy(file_b, file_a, sizeof(file_a));
+    file_b[4096 + 100] = 2;   /* one byte of a sampled weights page differs */
+    TEST_ASSERT(kv_disk_file_id(file_a, sizeof(file_a), 4096) !=
+                kv_disk_file_id(file_b, sizeof(file_b), 4096), "a weights byte changes the file id");
+    kv_disk_model(&m, &cfg, 11, 0);
+    cfg.rope_layout = 2;
+    kv_disk_model(&m2, &cfg, 11, 0);
+    TEST_ASSERT(m.key != m2.key, "--rope-layout changes the model key");
+    cfg.rope_layout = 0; cfg.rope_freq_scale = 0.5f;
+    kv_disk_model(&m2, &cfg, 11, 0);
+    TEST_ASSERT(m.key != m2.key, "the RoPE scaling changes the model key");
+    cfg.rope_freq_scale = 0;
+    kv_disk_model(&m2, &cfg, 12, 0);
+    TEST_ASSERT(m.key != m2.key, "another file id changes the model key");
+
+    KvDisk *d = NULL;
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open");
+    fill(6, 64);
+    g_put_key = 0xabc;
+    TEST_ASSERT(put(d, &m, 700, 64, "keyed", 1) == 0, "put under one request key");
+    g_put_key = 0;
+    int toks[64], id, *tk = NULL;
+    size_t tl = 0;
+    for (int i = 0; i < 64; i++) toks[i] = 700 + i;
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, 64, MAXSEQ, &id) == 0 &&
+                kv_disk_match_tokens(d, 0xabd, toks, 64, MAXSEQ, &id) == 0,
+                "another request key (none, or another adapter or salt) never matches its tokens");
+    TEST_ASSERT(kv_disk_match_text(d, 0, "keyed and more", 14, &tk, &tl) == 0, "nor its text");
+    TEST_ASSERT(kv_disk_match_tokens(d, 0xabc, toks, 64, MAXSEQ, &id) == 64, "its own key does");
+    fill(7, 64);
+    TEST_ASSERT(put(d, &m, 700, 64, "keyed", 2) == 0 && files() == 2,
+                "the same tokens unkeyed are another checkpoint, not a replacement");
+    kv_disk_close(d);
+    clear_dir();
+
+    KvKey base = { 0, 0, 0 }, ad = { 5, 0, 0 }, sa = { 0, 5, 0 }, st = { 0, 0, 9 };
+    uint64_t kb = 1, ka = 0, ks = 0, kst = 0;
+    TEST_ASSERT(kvstore_key(base, &kb) == 0 && kb == 0, "the base model, unsalted: disk key 0");
+    TEST_ASSERT(kvstore_key(ad, &ka) == 0 && kvstore_key(sa, &ks) == 0 && ka && ks && ka != ks,
+                "an adapter and a salt of the same value get different nonzero disk keys");
+    TEST_ASSERT(kvstore_key(st, &kst) != 0, "steered KV has no disk key (not persisted)");
 }
 
 int main(void) {
@@ -286,6 +343,7 @@ int main(void) {
     test_budget();
     test_corrupt();
     test_two_stores();
+    test_keys();
     rmdir(g_dir);
     TEST_SUMMARY();
 }
