@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# e2e_models.sh — several models in one server (ROADMAP 2.13 / 3.14) over
+# real sockets. The primary model plus a second one (--serve-model) and a
+# --models-dir: each request's "model" picks its model and gets the text
+# that model gives alone (interleaved, 8 at once); an unknown "model" runs
+# the primary; a served model's text equals the text it gives as a
+# server's own model (its tokenizer and template); a name in --models-dir loads on first use; unload while a
+# request runs waits for it; a swap ("replace": true) under 8 clients drops
+# no request; an idle run-time model unloads after --keep-alive and its
+# file is unmapped; the server stops cleanly.
+#
+# Usage: tests/e2e_models.sh <model.gguf> <second-model.gguf>
+#   Not part of `make test`. Both GGUFs must be models the batched server
+#   runs (dense or Qwen3); they should differ in tokenizer or weights.
+set -u
+
+MODEL="${1:?usage: e2e_models.sh <model.gguf> <second.gguf>}"
+SECOND="${2:?usage: e2e_models.sh <model.gguf> <second.gguf>}"
+BIN="./davros"
+PORT="${E2E_PORT:-8099}"
+URL="http://127.0.0.1:$PORT"
+PY="${PYTHON:-python3}"
+
+n_pass=0
+n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+
+[ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release' first)" >&2; exit 1; }
+TMP=$(mktemp -d)
+SERVER_PID=
+stop_server() {
+    [ -n "$SERVER_PID" ] && { kill -TERM "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID"; RC=$?; }
+    SERVER_PID=
+}
+trap 'stop_server; find "$TMP" -mindepth 0 -delete' EXIT
+mkdir -p "$TMP/dir"
+ln -s "$(realpath "$SECOND")" "$TMP/dir/second.gguf"
+ln -s "$(realpath "$MODEL")" "$TMP/dir/first.gguf"
+
+start_server() {   # extra args...
+    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --threads 4 \
+        --parallel 4 --queue-size 32 "$@" > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 240); do
+        curl -s -o /dev/null "$URL/health" 2>/dev/null && return 0
+        kill -0 "$SERVER_PID" 2>/dev/null || break
+        sleep 0.5
+    done
+    fail "server never became ready: $(tail -3 "$TMP/server.log")"
+    return 1
+}
+
+# The client: one request per (model, prompt) in a list, `conc` at once;
+# prints {"model|i": text} as JSON, or the status for a failed request.
+cat > "$TMP/client.py" <<'PY'
+import json, sys, urllib.request, concurrent.futures as cf
+port, conc, spec = int(sys.argv[1]), int(sys.argv[2]), json.loads(sys.argv[3])
+def one(job):
+    model, i = job
+    b = {"model": model, "messages": [{"role": "user", "content": f"Name {i} animals that live in water."}],
+         "max_tokens": 24, "temperature": 0}
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(b).encode(),
+                                 {"Content-Type": "application/json"})
+    try:
+        r = json.load(urllib.request.urlopen(req, timeout=300))
+        return f"{model}|{i}", r["model"] + "::" + r["choices"][0]["message"]["content"]
+    except urllib.error.HTTPError as e:
+        return f"{model}|{i}", f"HTTP {e.code}"
+with cf.ThreadPoolExecutor(conc) as ex:
+    print(json.dumps(dict(ex.map(one, [tuple(j) for j in spec]))))
+PY
+run() { $PY "$TMP/client.py" "$PORT" "$1" "$2"; }
+JOBS='[["first",1],["second",1],["first",2],["second",2],["first",3],["second",3],["first",4],["second",4]]'
+
+# 0. The second model as a server's own model: the text a served model
+#    must give (its own tokenizer and chat template, not the primary's).
+SAVE_MODEL=$MODEL; MODEL=$SECOND
+start_server || exit 1
+run 1 '[["any",1],["any",2]]' > "$TMP/own.json"
+lp() {   # model: the reply's tokens as logprobs names them (the reply side's tokenizer)
+    curl -s "$URL/v1/chat/completions" -H "Content-Type: application/json" -d "{\"model\":\"$1\",
+        \"messages\":[{\"role\":\"user\",\"content\":\"Say hello in French.\"}],\"max_tokens\":8,
+        \"temperature\":0,\"logprobs\":true}" | $PY -c 'import json,sys
+print("|".join(t["token"] for t in json.load(sys.stdin)["choices"][0]["logprobs"]["content"]))'
+}
+lp any > "$TMP/own_lp.txt"
+stop_server
+MODEL=$SAVE_MODEL
+
+# 1. Reference: each model alone, one request at a time.
+start_server --serve-model "first=$TMP/dir/first.gguf" --serve-model "second=$TMP/dir/second.gguf" || exit 1
+run 1 "$JOBS" > "$TMP/seq.json"
+# 2. Interleaved, 8 at once.
+run 8 "$JOBS" > "$TMP/mix.json"
+$PY - "$TMP/seq.json" "$TMP/mix.json" <<'PY' && pass "two models, 8 interleaved requests: each the text it gets alone" || fail "interleaved text differs"
+import json, sys
+a, b = (json.load(open(f)) for f in sys.argv[1:3])
+bad = [k for k in a if a[k] != b[k] or a[k].startswith("HTTP")]
+for k in bad: print("   ", k, "alone:", a[k][:60], "| mixed:", b[k][:60])
+sys.exit(1 if bad else 0)
+PY
+$PY - "$TMP/seq.json" <<'PY' && pass "replies name their model, and the two models answer differently" || fail "model names or texts"
+import json, sys
+a = json.load(open(sys.argv[1]))
+ok = all(v.startswith(k.split("|")[0] + "::") for k, v in a.items())
+ok = ok and any(a[f"first|{i}"].split("::")[1] != a[f"second|{i}"].split("::")[1] for i in range(1, 5))
+sys.exit(0 if ok else 1)
+PY
+$PY - "$TMP/own.json" "$TMP/seq.json" <<'PY' && pass "a served model gives the text it gives as a server's own model" \
+    || fail "served model text differs from the same model served alone"
+import json, sys
+own, seq = (json.load(open(f)) for f in sys.argv[1:3])
+bad = [i for i in (1, 2) if own[f"any|{i}"].split("::", 1)[1] != seq[f"second|{i}"].split("::", 1)[1]]
+for i in bad: print("    own:", own[f"any|{i}"][:70], "| served:", seq[f"second|{i}"][:70])
+sys.exit(1 if bad else 0)
+PY
+[ "$(lp second)" = "$(cat "$TMP/own_lp.txt")" ] && pass "logprobs name a served model's tokens with its own tokenizer" \
+    || fail "logprobs tokens: served '$(lp second)' own '$(cat "$TMP/own_lp.txt")'"
+cfg=$(curl -s "$URL/v1/config" | $PY -c 'import json,sys; m=json.load(sys.stdin)["features"]["models"]; print(m["enabled"], m["runtime_load"])')
+[ "$cfg" = "True False" ] && pass "/v1/config reports features.models" || fail "/v1/config models: $cfg"
+p=$(run 1 '[["gpt-4o",1]]' | $PY -c 'import json,sys; print(list(json.load(sys.stdin).values())[0].split("::")[0])')
+want=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
+[ "$p" = "$want" ] && pass "an unknown \"model\" runs the primary ($p)" || fail "unknown model ran '$p', primary is '$want'"
+stop_server
+
+# 3. --models-dir: on-demand load, unload under a running request, swap
+#    under load (keep-alive off, so nothing else unloads meanwhile).
+start_server --models-dir "$TMP/dir" --keep-alive 0 || exit 1
+r=$(run 1 '[["second",1]]')
+echo "$r" | grep -q '"second|1": "second::' && pass "a name in --models-dir loads on first request" || fail "on-demand load: $r"
+curl -s -o "$TMP/long.json" -X POST "$URL/v1/chat/completions" -H "Content-Type: application/json" \
+    -d '{"model":"second","messages":[{"role":"user","content":"Tell a long story."}],"max_tokens":200,"ignore_eos":true,"temperature":0}' &
+LP=$!
+sleep 0.5
+u=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/unload" -d '{"name":"second"}')
+wait $LP
+toks=$($PY -c 'import json,sys; print(json.load(open(sys.argv[1]))["usage"]["completion_tokens"])' "$TMP/long.json" 2>/dev/null)
+names=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys; print(" ".join(m["id"] for m in json.load(sys.stdin)["data"][1:]))')
+[ "$u" = 200 ] && [ "${toks:-0}" = 200 ] && [ -z "$names" ] \
+    && pass "unload while a request runs: it finishes (200 tokens), the model leaves /v1/models" \
+    || fail "unload under load: unload $u, tokens ${toks:-none}, listed '$names'"
+# Swap under 8 clients: "swap" serves first.gguf, then second.gguf under the same name.
+c=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/load" -d '{"name":"swap","path":"first.gguf"}')
+SW='['$(for i in $(seq 1 32); do printf '["swap",%d],' $((i % 4 + 1)); done | sed 's/,$//')']'
+run 8 "$SW" > "$TMP/swap.json" & CP=$!
+sleep 1
+s=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/load" -d '{"name":"swap","path":"second.gguf","replace":true}')
+wait $CP
+bad=$($PY -c 'import json,sys; print(sum(1 for v in json.load(open(sys.argv[1])).values() if v.startswith("HTTP")))' "$TMP/swap.json")
+[ "$c$s" = 200200 ] && [ "$bad" = 0 ] && pass "swap under 8 clients: 32 requests, none dropped" \
+    || fail "swap: load $c, replace $s, failed requests $bad"
+after=$(run 1 '[["swap",1]]' | $PY -c 'import json,sys; v=list(json.load(sys.stdin).values())[0]; print(v if not v.startswith("swap::") else v.split("::",1)[1])')
+ref=$($PY -c 'import json,sys; print(json.load(open(sys.argv[1]))["second|1"].split("::",1)[1])' "$TMP/seq.json")
+[ "$after" = "$ref" ] && pass "after the swap the name serves the new file's text" || fail "after swap: '$after' vs '$ref'"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/load" -d '{"name":"x","path":"../etc"}')
+[ "$code" = 400 ] && pass "a path outside --models-dir is refused (400)" || fail "outside path answered $code"
+stop_server
+
+# 4. --keep-alive 2: an idle run-time model unloads and its file is unmapped.
+start_server --models-dir "$TMP/dir" --keep-alive 2 || exit 1
+run 1 '[["second",1]]' > /dev/null
+DPID=$SERVER_PID
+sleep 6   # --keep-alive 2, sweep every 0.2 s
+names=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys; print(" ".join(m["id"] for m in json.load(sys.stdin)["data"][1:]))')
+maps=$(grep -cE 'second.gguf|first.gguf|'"$(basename "$(realpath "$SECOND")")" "/proc/$DPID/maps" 2>/dev/null)
+[ -z "$names" ] && [ "${maps:-1}" = 0 ] && pass "idle run-time models unload after --keep-alive and are unmapped" \
+    || fail "keep-alive: listed '$names', mappings ${maps:-?}"
+stop_server
+[ "${RC:-1}" = 0 ] && pass "the server exits 0 after serving several models" || fail "exit status ${RC:-?}"
+
+echo "e2e_models: $n_pass passed, $n_fail failed"
+[ "$n_fail" -eq 0 ]
