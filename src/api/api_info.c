@@ -286,6 +286,8 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "engine_threads");   /* each engine's batch pool */
     jb_int(&jb, ctx && ctx->engine0_tp ? ctx->engine0_tp->num_threads : ctx && ctx->tp ? ctx->tp->num_threads : 1);
     jb_raw(&jb, ","); jb_key(&jb, "kv_budget_tokens"); jb_int(&jb, ctx ? ctx->parallel_kv_budget : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "kv_budget_tokens_total");   /* every engine's pool */
+    jb_int(&jb, ctx ? ctx->parallel_kv_budget * (ctx->xeng ? ctx->n_engines : 1) : 0);
     jb_raw(&jb, ","); jb_key(&jb, "kv_block_tokens"); jb_int(&jb, ctx ? ctx->parallel_kv_block : 0);
     jb_raw(&jb, ","); jb_key(&jb, "max"); jb_int(&jb, DAVROS_PARALLEL_MAX);
     jb_raw(&jb, ","); jb_key(&jb, "batch_tokens_max"); jb_int(&jb, DAVROS_PARALLEL_BATCH_MAX);

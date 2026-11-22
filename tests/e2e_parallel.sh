@@ -345,6 +345,43 @@ else
 fi
 stop_server
 
+# N engines each need KV for a whole context: with a KV budget (a small
+# --kv-ram-fraction) that holds 1.5 contexts, --engines 2 refuses to start
+# and says why, and one engine starts.
+kvb=$(python3 - "$MODEL" <<'PY'
+import struct, sys
+# Bytes per KV position (F32 K and V, every layer) from the GGUF header.
+f = open(sys.argv[1], 'rb'); f.read(8); nt, nkv = struct.unpack('<QQ', f.read(16))
+def s(): (n,) = struct.unpack('<Q', f.read(8)); return f.read(n).decode()
+SZ = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+def v(t):
+    if t == 8: return s()
+    if t == 9:
+        (et,) = struct.unpack('<I', f.read(4)); (n,) = struct.unpack('<Q', f.read(8))
+        return [v(et) for _ in range(n)]
+    b = f.read(SZ[t]); return struct.unpack('<f', b)[0] if t == 6 else int.from_bytes(b, 'little')
+kv = {}
+for _ in range(nkv):
+    k = s(); (t,) = struct.unpack('<I', f.read(4)); kv[k] = v(t)
+a = kv['general.architecture']; L = kv[a + '.block_count']; H = kv[a + '.attention.head_count']
+KH = kv.get(a + '.attention.head_count_kv', H); D = kv[a + '.embedding_length'] // H
+print(L * KH * D * 4 * 2)
+PY
+)
+avail=$(awk '/MemAvailable/{print $2 * 1024}' /proc/meminfo)
+frac=$(python3 -c "print('%.6f' % (1.5 * 1024 * $kvb / $avail))")
+timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --parallel 2 --engines 2 \
+    --ctx-size 1024 --kv-ram-fraction "$frac" > "$TMP/kv2.log" 2>&1
+rc=$?
+start_server "$MODEL" --parallel 2 --ctx-size 1024 --kv-ram-fraction "$frac" && one=1 || one=0
+stop_server
+if [ "$rc" != 0 ] && [ "$rc" != 124 ] && grep -q "each engine needs KV for one whole context" "$TMP/kv2.log" &&
+    [ "$one" = 1 ]; then
+    pass "--engines 2 refuses a KV budget of 1.5 contexts (exit $rc, with the numbers); one engine starts"
+else
+    fail "--engines 2, KV for 1.5 contexts (--kv-ram-fraction $frac): exit $rc, one engine started $one; $(tail -2 "$TMP/kv2.log")"
+fi
+
 # --- Fallback: a model the batched forward cannot run stays sequential. ---
 if [ -n "$FALLBACK_MODEL" ]; then
     start_server "$FALLBACK_MODEL" --parallel $N || exit 1

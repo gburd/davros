@@ -3477,6 +3477,7 @@ static void guard_main(void *arg) {
 static void free_engines(ApiContext *ctx);
 static void free_engine(ApiContext *ctx, ApiEngine *x);
 static TernaryError engines_plan(ApiContext *ctx);
+static int engines_planned(const ApiContext *ctx);
 static TernaryError start_engines(ApiContext *ctx);
 
 /* The app (and its registry) is gone: no engine may look names up in it. */
@@ -4015,6 +4016,7 @@ static void start_parallel(ApiContext *ctx) {
          * larger pool --kv-ram-fraction of free memory holds. */
         long long budget = kv_strategy_budget_tokens(ctx->cfg, ctx->moe_cfg, tn_get_free_ram());
         if (budget < ctx->run_state->max_seq_len) budget = ctx->run_state->max_seq_len;
+        budget /= engines_planned(ctx);   /* --engines N: each its share (engines_plan) */
         BatchCoreOptions o;
         memset(&o, 0, sizeof(o));
         o.n_slots = want; o.max_batch_rows = rows; o.kv_budget_tokens = budget; o.groups = 1;
@@ -4098,7 +4100,9 @@ static void start_parallel(ApiContext *ctx) {
  * covers); otherwise the server warns and runs one engine on all of main's
  * threads. With N engines, engine 0's batch core gets a pool of its own
  * (engine0_tp) of --engine-threads, or main's threads / N; exclusive jobs
- * keep main's pool.
+ * keep main's pool. Each engine's KV pool gets 1/N of the budget
+ * (start_parallel), so N engines need N contexts of KV: TN_ERR_OOM, with
+ * the numbers, when the budget holds fewer.
  */
 static TernaryError engines_plan(ApiContext *ctx) {
     int n = ctx->n_engines;
@@ -4110,10 +4114,24 @@ static TernaryError engines_plan(ApiContext *ctx) {
         ctx->n_engines = 1;
         return TN_OK;
     }
+    long long ctx_len = ctx->run_state->max_seq_len;
+    long long budget = kv_strategy_budget_tokens(ctx->cfg, ctx->moe_cfg, tn_get_free_ram());
+    if (budget / n < ctx_len) {
+        DLOG_ERROR("[API] --engines {}: each engine needs KV for one whole context ({} tokens), "
+                   "but the KV budget holds {} tokens in all ({} per engine); use fewer engines, "
+                   "a smaller --ctx-size or a larger --kv-ram-fraction", n, ctx_len, budget,
+                   budget / n);
+        return TN_ERR_OOM;
+    }
     int t = ctx->engine_threads > 0 ? ctx->engine_threads : ctx->tp->num_threads / n;
     ctx->engine_threads = t < 1 ? 1 : t;
     ctx->engine0_tp = threadpool_create(ctx->engine_threads);
     return ctx->engine0_tp ? TN_OK : TN_ERR_THREAD_CREATE;
+}
+
+/* Engines the KV budget is shared by: n_engines once engines_plan() kept it. */
+static int engines_planned(const ApiContext *ctx) {
+    return ctx->engine0_tp ? ctx->n_engines : 1;
 }
 
 /*
@@ -4150,7 +4168,7 @@ static TernaryError start_engines(ApiContext *ctx) {
         BatchCoreOptions o;
         memset(&o, 0, sizeof(o));
         o.n_slots = want; o.max_batch_rows = rows; o.groups = 1;
-        o.kv_budget_tokens = ctx->parallel_kv_budget;
+        o.kv_budget_tokens = ctx->parallel_kv_budget;   /* engine 0's share */
         o.max_seqs = ctx->server_config.max_seqs;
         if (x->tp)
             sh->core = batch_core_create(ctx->cfg, ctx->weights, &x->slot0, &x->cache, &x->store,
@@ -4172,8 +4190,8 @@ static TernaryError start_engines(ApiContext *ctx) {
         sh->capacity = ctx->engine.capacity;
         sh->reg_name = x->name;
     }
-    printf("[API] Engines: %d, each %d request%s at once on %d threads\n", n,
-           want, want == 1 ? "" : "s", ctx->engine_threads);
+    printf("[API] Engines: %d, each %d request%s at once on %d threads, KV for %lld tokens\n", n,
+           want, want == 1 ? "" : "s", ctx->engine_threads, ctx->parallel_kv_budget);
     return TN_OK;
 }
 
