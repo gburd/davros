@@ -4119,15 +4119,20 @@ static void tls_ctx_free(ApiContext *ctx) {
 /* --kv-disk-dir: the store, keyed by the model and the LoRA adapter (a
  * checkpoint of one is wrong for another). Snapshots, which copy F32 rows,
  * are what it holds: off where they are (MLA, Qwen3, hybrid, SSM, --kv-type
- * i8/i4, --remote-layers). */
+ * i8/i4, --remote-layers). Off with --device too: the KV lives in the
+ * device parts, and the host RunState a checkpoint would copy holds rows
+ * the GPU never wrote. */
 static void kv_store_setup(ApiContext *ctx) {
     const ServerConfig *sc = &ctx->server_config;
-    int ok = sc->kv_disk_dir && *sc->kv_disk_dir && sc->kv_disk_mb > 0 && ctx->run_state &&
+    int want = sc->kv_disk_dir && *sc->kv_disk_dir && sc->kv_disk_mb > 0;
+    int ok = want && ctx->run_state && !ctx->n_parts &&
              ctx->run_state->kv_type == KV_TYPE_F32 && ctx->run_state->key_cache &&
              (!ctx->moe_cfg || prompt_store_supported(ctx->moe_cfg)) && !dist_plan_active();
     KvDiskModel m;
     memset(&m, 0, sizeof(m));
-    if (ok) {
+    if (want && ctx->n_parts) {
+        DLOG_WARN("[kv-disk] --kv-disk-dir is ignored with --device: the KV is on the device");
+    } else if (ok) {
         const LoRAWeights *l = ctx->run_state->active_lora;
         kv_disk_model(&m, ctx->cfg, sc->model_id, l ? (uint64_t)l->id : 0);
     } else if (sc->kv_disk_dir && *sc->kv_disk_dir) {

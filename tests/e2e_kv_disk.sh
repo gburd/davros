@@ -198,5 +198,28 @@ lt1=$(disk "$PORT" loaded_tokens)
     fail "engine restart: loaded $lt0 -> $lt1, sha $r1_sha vs $r2_sha"
 stop "$SPID"
 
+# 9. A --device server keeps its KV on the device: it writes no checkpoint
+# (the host rows a checkpoint would copy were never written), and a CPU
+# server on the directory afterwards answers as a cold one does. Skipped
+# without a device (E2E_KV_DEVICE, default vulkan).
+KDEV="${E2E_KV_DEVICE:-vulkan}"
+if "$BIN" --list-devices 2>&1 | grep -qi "^[0-9]* ${KDEV%%:*} device"; then
+    clear_dir
+    start "$PORT" "$TMP/j.log" --device "$KDEV" || exit 1
+    chat "$PORT" 1 >/dev/null
+    stop "$SPID"
+    nf=$(find "$DIR" -name '*.dvkv' | wc -l)
+    grep -q "ignored with --device" "$TMP/j.log" && [ "$nf" -eq 0 ] &&
+        pass "a --device $KDEV server writes no checkpoint, and says so" ||
+        fail "--device $KDEV: $nf checkpoint files, notice: $(grep -c 'ignored with --device' "$TMP/j.log")"
+    start "$PORT" "$TMP/k.log" || exit 1
+    read -r _ k_sha < <(chat "$PORT" 1)
+    stop "$SPID"
+    [ "$k_sha" = "$cold_sha" ] && pass "a CPU server on that directory answers as a cold one" ||
+        fail "CPU after --device: $k_sha vs $cold_sha"
+else
+    echo "  (--device $KDEV checks skipped: no $KDEV device)"
+fi
+
 echo "=== e2e_kv_disk: $n_pass passed, $n_fail failed ==="
 [ "$n_fail" -eq 0 ]
