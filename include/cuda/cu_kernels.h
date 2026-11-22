@@ -43,7 +43,8 @@ int cu_quant_q8(void *st, const float *x, void *xq, int n, int rows);
 int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d, int rows, int acc);
 /* Rows [j0, j0 + nrows) of weight w as [nrows][n] half into dst. */
 int cu_dequant_f16(void *st, const void *w, int wt, int n, int d, int j0, int nrows, void *dst);
-/* f32 [count] -> half [count] (activations for cuBLAS). */
+/* f32 [count] -> half [count] (activations for cuBLAS), saturated to
+ * +-65504. */
 int cu_f32_to_f16(void *st, const float *x, void *dst, size_t count);
 /* out[r] = x[r] / rms(x[r]) * w, rows of n. out may be x. */
 int cu_rmsnorm(void *st, const float *x, const float *w, float *out, int n, int rows, float eps);

@@ -373,9 +373,12 @@ extern "C" int cu_dequant_f16(void *st, const void *w, int wt, int n, int d, int
     return LAUNCHED();
 }
 
+/* Saturated, as kv_store_kernel's: an activation past F16's range (FFN
+ * down inputs of models with outlier channels) would become inf and the
+ * GEMM's output NaN. */
 __global__ void f32_to_f16_kernel(const float *x, __half *y, size_t count) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) y[i] = __float2half_rn(x[i]);
+    if (i < count) y[i] = __float2half_rn(fminf(fmaxf(x[i], -65504.0f), 65504.0f));
 }
 
 extern "C" int cu_f32_to_f16(void *st, const float *x, void *dst, size_t count) {

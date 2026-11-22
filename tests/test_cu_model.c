@@ -27,7 +27,8 @@
  *      rows on the Q8_0 path, 7 where cuBLAS takes 8): a row's logits
  *      in S-row steps have the bits of its logits in 1-row steps;
  *  10. a device limited to 64 KiB of shared memory per block (Turing):
- *      prompts fall back to the one-row attention kernel.
+ *      prompts fall back to the one-row attention kernel;
+ *  11. the F16 rounding of cuBLAS inputs saturates at +-65504.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -52,6 +53,7 @@
 #include <unistd.h>
 
 #if defined(DAVROS_HAS_CUDA)
+#include "cuda/cu_kernels.h"
 #include "cuda/cu_model.h"
 
 #include <cuda_runtime_api.h>
@@ -466,6 +468,22 @@ static void small_smem(const LoadedModel *M, const int *toks, const float *ref) 
     cu_dev_close(d);
 }
 
+/* Part 11: the F16 rounding of cuBLAS inputs saturates as the KV store
+ * does: 1e5 and -7e4 become +-65504, not inf. */
+static void f16_saturates(void) {
+    const float x[4] = { 1e5f, -7e4f, 65504.0f, 1.5f };
+    const uint16_t want[4] = { 0x7bff, 0xfbff, 0x7bff, 0x3e00 };
+    float *xd = NULL;
+    uint16_t *hd = NULL, h[4] = { 0 };
+    int ok = cudaMalloc((void **)&xd, sizeof(x)) == cudaSuccess && cudaMalloc((void **)&hd, sizeof(h)) == cudaSuccess &&
+             cudaMemcpy(xd, x, sizeof(x), cudaMemcpyHostToDevice) == cudaSuccess && cu_f32_to_f16(NULL, xd, hd, 4) == 0 &&
+             cudaMemcpy(h, hd, sizeof(h), cudaMemcpyDeviceToHost) == cudaSuccess;
+    TEST_ASSERT(ok && memcmp(h, want, sizeof(h)) == 0, "cuBLAS inputs above F16's range saturate to +-65504");
+    printf("  F16 conversion of 1e5, -7e4: 0x%04x 0x%04x (want 0x7bff 0xfbff)\n", h[0], h[1]);
+    cudaFree(xd);
+    cudaFree(hd);
+}
+
 /* Parts 4 and 5: 24 rows with every row's logits, then a long context. */
 static void long_steps(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *seq, float *gl) {
     int V = M->config.vocab_size;
@@ -552,6 +570,7 @@ int main(void) {
     double eb = rel_l2(gl, M.state->logits, V);
     printf("  8-row prefill (cuBLAS): relative L2 %.2e vs the CPU\n", eb);
     TEST_ASSERT(eb < GEMM_MAX_REL && argmax(gl, V) == argmax(M.state->logits, V), "8-row prefill matches the CPU");
+    f16_saturates();
     float *ref7 = (float *)malloc((size_t)V * sizeof(float));
     memcpy(ref7, M.state->logits, (size_t)V * sizeof(float));
     if (room_for_copy(gm, "64 KiB shared memory")) small_smem(&M, toks, ref7);
