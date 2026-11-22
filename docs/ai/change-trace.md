@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — Multi-LoRA review fixes (wip/w2-mm)
+
+- `lora_registry_refuse`: a server whose forward passes apply no adapter (device parts,
+  nemotron_h_moe) refuses every load, startup and `POST /v1/lora/load` alike (409).
+- `--lora-max N` (default 32) caps loaded adapters; `--lora` adapters are pinned
+  (`LORA_REG_PINNED`, unload 409). `lora_registry_load` takes `LORA_REG_*` flags.
+- `LoRAWeights.id` = first 8 bytes of the file's SHA-256 (`.sha256` kept, `GET /v1/lora`
+  reports it): stable across restarts and load order, so persisted KV can key on it.
+- `model_registry_reclaim` serialised on `rmu` (xtc_rcu_synchronize loses epoch advances
+  under concurrent callers: libxtc report 22, measured ~1.6% lost at 4 threads);
+  `table_evict` claims the table's reference with a CAS so a racing acquire cannot cause a
+  second eviction.
+- `"model"` equal to the served model's id runs the base model; adapters are freed on the
+  blocking pool when the last reference drops on a libxtc proc.
+
 ### 2026-11-21 — Multi-LoRA per request (wip/w2-mm, ROADMAP 3.8)
 
 - `engine/lora_registry`: named, refcounted adapters (`--lora name=path`, `POST /v1/lora/load`
