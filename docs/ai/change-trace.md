@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-21 — Draft rows keep every row's GPU kernels (wip/w2-spec review fixes)
+
+- `gpu/vk_model.c`: `plan_attn_rows` ends a run after a row that wants logits (prompt chunks
+  keep attn_rows, decode and draft rows take attn); `mm_kernel` names the matmul kernel per
+  weight type and row count, and `vk_model_same_kernel_rows` reports how far a step may grow
+  without changing any; the automatic GQA split uses fixed `attn_chunk` positions per model
+  (`DAVROS_VK_ATTN_SPLIT=k` keeps the count-based split); the split-K step is cacheable now.
+- `backend.h`: `DvBackendOps.same_kernel_rows` (ABI 6 -> 7); every part gets the step's want
+  mask. `engine/batch_core.c`: `spec_row_limit` replaces the fixed 16-row device cap; no drafts
+  on a device step with a prompt chunk; CPU logits sized once at create (R8); the policy
+  buckets and credits drafting requests only (R9). `api/http_server.c`: `--spec-tokens` above
+  8 clamps with a notice (R7).
+- Cost of full invariance instead (RTX, Q4_K_M): f32 matvec at all decode rows -57% at c16;
+  coopmat at all rows -56% at c1. Not taken.
+- Verified: test_vk_model part 12; e2e_gpu_spec on RTX and llvmpipe (Q8_0, Q4_K_M, F16,
+  Q5_K_M); RTX identity probe 0/96 at c1 for Q8_0 off/ngram/auto and Q4_K_M off/ngram.
+
 ### 2026-11-21 — Speculative decoding in the batch core (wip/w2-spec, ROADMAP 3.7)
 
 - `engine/batch_core.c`: a decoding job may add draft rows after its decode row in a step

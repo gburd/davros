@@ -5,6 +5,28 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-21.
 
+### 2026-11-21 — GPU draft rows changed the text of the rows beside them
+
+- `--spec auto` drafted on Vulkan devices on the strength of "a row's logits do not depend on
+  the step's other rows up to 16 rows". That held for Q8_0 matvecs only. A decode row plus 3
+  drafts formed a run of consecutive positions that `plan_attn_rows` sent to attn_rows.comp;
+  the GQA split-K count followed the step's row count; K-quant/F16/F32 matmuls switch kernels
+  at 5 rows on cooperative-matrix devices. So drafts changed greedy text on the RTX.
+- Why missed: the branch's tests ran the CPU path; the GPU e2e used greedy "count to N"
+  prompts with wide top-1 margins.
+- Fix: attn_rows runs end after a row that wants logits; the automatic GQA split uses fixed
+  chunks; `DvBackendOps.same_kernel_rows` bounds draft rows per step by the kernels' switch
+  points; no drafts on a device step that carries a prompt chunk. Test: test_vk_model part 12,
+  tests/e2e_gpu_spec.sh.
+- Prevention: an identity claim needs a test on every device kind it covers, with near-tie
+  cases (penalties, CJK), not only the CPU. Kernel-choice rules (by row count, by run shape)
+  are part of the batch-invariance contract: list them where the contract is stated.
+- Also found: the ASan test binaries on floki cannot load the NVIDIA ICD (the loader rejects
+  libGLX_nvidia.so under ASan), so `DAVROS_VK_DEVICE=1` in `make test` names llvmpipe there.
+  RTX checks go through the release server (e2e scripts).
+- R3 (Q4_K_M "differs run to run on the RTX") was `--placement auto` choosing data mode in one
+  run from start-up timings: that run served requests on the CPU. Pin `--placement single`
+  in any GPU identity test.
 ### 2026-11-21 — A request killed mid-handshake leaked its TLS session
 
 - `conn_tls_accept` attached the session to the fd table only after the handshake, and the
