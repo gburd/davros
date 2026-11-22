@@ -3476,7 +3476,8 @@ static void guard_main(void *arg) {
 
 static void free_engines(ApiContext *ctx);
 static void free_engine(ApiContext *ctx, ApiEngine *x);
-static int start_engines(ApiContext *ctx);
+static TernaryError engines_plan(ApiContext *ctx);
+static TernaryError start_engines(ApiContext *ctx);
 
 /* The app (and its registry) is gone: no engine may look names up in it. */
 static void engines_reg_clear(ApiContext *ctx) {
@@ -3846,17 +3847,25 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     sh->step_timeout_s = ctx->server_config.step_timeout_s;
     if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
     if (!sh->on_hang) sh->on_hang = on_engine_hang;
-    start_parallel(ctx);
-    sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
-    if (start_devices(ctx) != 0 || start_engines(ctx) != 0) {
+    TernaryError pe = engines_plan(ctx);
+    if (pe == TN_OK) {
+        start_parallel(ctx);
+        sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
+        pe = start_devices(ctx) != 0 ? TN_ERR_THREAD_CREATE : start_engines(ctx);
+    }
+    if (pe != TN_OK) {
         stop_devices(ctx);
         tls_ctx_free(ctx);
+        batch_core_destroy(sh->core);
+        sh->core = NULL;
+        threadpool_destroy(ctx->engine0_tp);
+        ctx->engine0_tp = NULL;
         xtc_gate_destroy(ctx->req_gate);
         ctx->req_gate = NULL;
         xtc_net_close(ctx->server_fd);
         ctx->server_fd = -1;
         (void)xtc_res_attach_net(NULL);
-        return TN_ERR_THREAD_CREATE;
+        return pe;
     }
 
     return TN_OK;
@@ -4053,8 +4062,9 @@ static void start_parallel(ApiContext *ctx) {
             }
         }
         ctx->engine.core = batch_core_create(ctx->cfg, ctx->weights, ctx->run_state,
-                                             &ctx->prefix_cache, &ctx->prompt_store,
-                                             ctx->moe_cfg, ctx->tok, ctx->tp, &o);
+                                             &ctx->prefix_cache, &ctx->prompt_store, ctx->moe_cfg,
+                                             ctx->tok, ctx->engine0_tp ? ctx->engine0_tp : ctx->tp,
+                                             &o);
         if (ctx->engine.core) {
             ctx->parallel_slots = want;
             /* Paged, the pool's positions; else the budget computed above. */
@@ -4081,22 +4091,47 @@ static void start_parallel(ApiContext *ctx) {
                ctx->parallel_note ? "" : " (batched)");
 }
 
-/* --engines N: engines 1..N-1, each a CPU batch core of --parallel slots on
- * its own run state, caches, SIMD pool (engine_threads) and device thread
- * cpu<k>. Only for a model on the CPU that runs batched (start_parallel made
- * engine 0's core); otherwise, or when engine k cannot be made, the server
- * serves with the engines it has and says so. Returns -1 only when out of
- * memory for the table. */
-static int start_engines(ApiContext *ctx) {
+/*
+ * --engines N, before engine 0's batch core is made: whether N engines can
+ * run, and on how many threads each. They need a CPU model served batched
+ * (--parallel >= 2, no device parts, an architecture batch_core_supported()
+ * covers); otherwise the server warns and runs one engine on all of main's
+ * threads. With N engines, engine 0's batch core gets a pool of its own
+ * (engine0_tp) of --engine-threads, or main's threads / N; exclusive jobs
+ * keep main's pool.
+ */
+static TernaryError engines_plan(ApiContext *ctx) {
     int n = ctx->n_engines;
-    if (n <= 1) return 0;
-    if (ctx->n_parts || !ctx->engine.core) {
-        DLOG_WARN("[API] --engines {}: one engine only (it needs a CPU model served batched, "
-                  "--parallel >= 2)", n);
-        return 0;
+    if (n <= 1) return TN_OK;
+    if (ctx->n_parts || ctx->server_config.parallel < 2 ||
+        !batch_core_supported(ctx->weights, ctx->moe_cfg)) {
+        DLOG_WARN("[API] --engines {}: one engine on all {} threads (several engines need a "
+                  "model on the CPU served batched, --parallel >= 2)", n, ctx->tp->num_threads);
+        ctx->n_engines = 1;
+        return TN_OK;
+    }
+    int t = ctx->engine_threads > 0 ? ctx->engine_threads : ctx->tp->num_threads / n;
+    ctx->engine_threads = t < 1 ? 1 : t;
+    ctx->engine0_tp = threadpool_create(ctx->engine_threads);
+    return ctx->engine0_tp ? TN_OK : TN_ERR_THREAD_CREATE;
+}
+
+/*
+ * --engines N: engines 1..N-1, each a CPU batch core of --parallel slots on
+ * its own run state, caches, SIMD pool (engine_threads) and device thread
+ * cpu<k>, after engines_plan() and engine 0's core. Fails the server's
+ * start when one cannot be made (TN_ERR_OOM): N engines were asked for.
+ */
+static TernaryError start_engines(ApiContext *ctx) {
+    int n = ctx->n_engines;
+    if (!ctx->engine0_tp) return TN_OK;
+    if (!ctx->engine.core) {   /* start_parallel could not make engine 0's core */
+        DLOG_ERROR("[API] --engines {}: engine 0 could not be set up ({})", n,
+                   ctx->parallel_note ? ctx->parallel_note : "out of memory?");
+        return TN_ERR_OOM;
     }
     ctx->xeng = (ApiEngine *)calloc((size_t)(n - 1), sizeof(ApiEngine));
-    if (!ctx->xeng) return -1;
+    if (!ctx->xeng) return TN_ERR_OOM;
     int want = ctx->parallel_slots, rows = ctx->server_config.parallel_batch;
     if (rows < want) rows = want;
     for (int k = 1; k < n; k++) {
@@ -4111,7 +4146,7 @@ static int start_engines(ApiContext *ctx) {
                                               ? ctx->server_config.prompt_cache_mb : 0) * 1024u * 1024u,
                           ctx->server_config.prompt_cache_min_tokens);
         x->slot0.active_lora = ctx->run_state->active_lora;
-        if (ok) x->tp = threadpool_create(ctx->engine_threads > 0 ? ctx->engine_threads : ctx->tp->num_threads);
+        if (ok) x->tp = threadpool_create(ctx->engine_threads);
         BatchCoreOptions o;
         memset(&o, 0, sizeof(o));
         o.n_slots = want; o.max_batch_rows = rows; o.groups = 1;
@@ -4122,12 +4157,9 @@ static int start_engines(ApiContext *ctx) {
                                          ctx->moe_cfg, ctx->tok, x->tp, &o);
         if (sh->core) sh->device[0] = device_worker_start(x->dev);
         if (!sh->device[0]) {
-            DLOG_ERROR("[API] --engines {}: engine {} could not be set up (out of memory?); "
-                       "serving with {}", n, k, k);
-            free_engine(ctx, x);
-            ctx->n_engines = k;
-            if (k == 1) { free(ctx->xeng); ctx->xeng = NULL; }
-            return 0;
+            DLOG_ERROR("[API] --engines {}: engine {} could not be set up (out of memory?)", n, k);
+            ctx->n_engines = k + 1;   /* free_engines frees 1..k */
+            return TN_ERR_OOM;
         }
         sh->cfg = ctx->cfg; sh->w = ctx->weights; sh->mc = ctx->moe_cfg; sh->tok = ctx->tok;
         sh->tp = x->tp; sh->slot0 = &x->slot0; sh->slot0_cache = &x->cache; sh->pstore = &x->store;
@@ -4140,9 +4172,9 @@ static int start_engines(ApiContext *ctx) {
         sh->capacity = ctx->engine.capacity;
         sh->reg_name = x->name;
     }
-    printf("[API] Engines: %d, each %d request%s at once on %d threads\n", n, want,
-           want == 1 ? "" : "s", ctx->xeng[0].tp->num_threads);
-    return 0;
+    printf("[API] Engines: %d, each %d request%s at once on %d threads\n", n,
+           want, want == 1 ? "" : "s", ctx->engine_threads);
+    return TN_OK;
 }
 
 /* Frees one extra engine (its device thread is stopped here). */
@@ -4204,6 +4236,8 @@ static void server_teardown(ApiContext *ctx) {
     stop_devices(ctx);
     batch_core_destroy(ctx->engine.core);
     ctx->engine.core = NULL;
+    threadpool_destroy(ctx->engine0_tp);   /* after the core that ran on it */
+    ctx->engine0_tp = NULL;
     engine_shared_fini(&ctx->engine);
     xtc_net_close(ctx->server_fd);
     ctx->server_fd = -1;

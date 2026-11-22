@@ -604,16 +604,7 @@ int main(int argc, char **argv) {
     } else {
         active_threads = hw->optimal_threads;
     }
-    /* --engines N (server): every engine gets a pool of its own, so the
-     * threads are split between them unless --engine-threads says. */
-    int engine_threads = 0;
-    if (args.server_mode && args.engines > 1) {
-        engine_threads = args.engine_threads > 0 ? args.engine_threads : active_threads / args.engines;
-        if (engine_threads < 1) engine_threads = 1;
-        active_threads = engine_threads;
-    }
-    printf("Active: %d threads%s | %s\n", active_threads,
-           engine_threads ? " per engine" : "", hw->summary);
+    printf("Active: %d threads | %s\n", active_threads, hw->summary);
 
     /* Create Thread Pool */
     ThreadPool *tp = threadpool_create(active_threads);
@@ -1298,7 +1289,7 @@ int main(int argc, char **argv) {
             api_ctx.draft_name = args.draft_model_path;
         }
         api_ctx.n_engines = args.engines;
-        api_ctx.engine_threads = engine_threads;
+        api_ctx.engine_threads = args.engine_threads;
         api_ctx.server_config.client_timeout_s = args.client_timeout_s;
         api_ctx.server_config.max_connections = args.max_connections;
         api_ctx.server_config.step_timeout_s = args.step_timeout_s;

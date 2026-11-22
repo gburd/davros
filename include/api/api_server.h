@@ -67,11 +67,14 @@ typedef struct {
      * caches, restarted on its own by the app's supervisor. A batched
      * request goes to the engine its first messages hash to, so a
      * conversation's prefix stays in one engine's cache; exclusive jobs
-     * (best-of, tree search, images, embeddings) run on `engine`. Set by
-     * main before api_server_start; 0 or 1 = one engine. */
+     * (best-of, tree search, images, embeddings) run on `engine`, on main's
+     * pool `tp`. n_engines and engine_threads (0: tp's threads / N) are set
+     * by main before api_server_start; 0 or 1 = one engine. When the server
+     * cannot run N engines it runs one on all of tp's threads. */
     int             n_engines;
     int             engine_threads;
     struct ApiEngine *xeng;           /* [n_engines - 1], made by api_server_start */
+    ThreadPool     *engine0_tp;       /* engine 0's batch core pool with N engines, else NULL */
     /* Choices each engine holds or queues, as the router counts them
      * (engine_for_job reads it; the request adds its choices once routed
      * and takes them off in request_release). */

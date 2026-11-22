@@ -326,10 +326,22 @@ for round in $(seq 1 10); do
     codes="$codes $(cat "$TMP"/rt"$round"-*.code | tr '\n' ' ')"
 done
 n200=$(echo "$codes" | tr ' ' '\n' | grep -c '^200$')
-if [ "$n200" = "60" ]; then
-    pass "--engines 2 x --parallel 4: 6 requests at once, 10 rounds, 60 x 200"
+cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin); q=p["features"]["parallel"]; print(q["engines"], q["engine_threads"], p["runtime"]["threads"])')
+if [ "$n200" = "60" ] && [ "$cfg" = "2 2 4" ]; then
+    pass "--engines 2 x --parallel 4: 6 requests at once, 10 rounds, 60 x 200; 2 threads each"
 else
-    fail "--engines 2 x --parallel 4: $n200 of 60 got 200 ($codes)"
+    fail "--engines 2 x --parallel 4: $n200 of 60 got 200 ($codes); engines, threads each, threads '$cfg'"
+fi
+stop_server
+
+# --engines 2 without --parallel runs one engine, and it keeps every thread.
+start_server "$MODEL" --engines 2 --threads 4 || exit 1
+cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin); q=p["features"]["parallel"]; print(q["engines"], q["engine_threads"], p["runtime"]["threads"])')
+grep -q "one engine on all 4 threads" "$TMP/server.log" && warned=1 || warned=0
+if [ "$cfg" = "1 4 4" ] && [ "$warned" = 1 ]; then
+    pass "--engines 2 without --parallel: one engine on all 4 threads, with a warning"
+else
+    fail "--engines 2 without --parallel: engines, threads each, threads '$cfg', warning $warned"
 fi
 stop_server
 
