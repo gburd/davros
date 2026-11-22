@@ -353,16 +353,12 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
                 ? pstore : NULL;
     int start_step = 0;
     g->cache_eligible = g->pcache && g->pos_offset == 0 && !moe_is_recurrent(mc);
-    /* KV recorded under another adapter (or the base model) is not ours. */
-    const unsigned long long lid = s->active_lora ? s->active_lora->id : 0;
-    if (g->pcache && g->pcache->lora_id != lid) {
-        prefix_cache_reset(g->pcache);
-        g->pcache->lora_id = lid;
-    }
     if (g->pcache) {
-        if (g->pcache->salt != g->gp->cache_salt) {   /* another tenant's KV: share nothing */
+        /* KV recorded under another adapter, salt or steering is not ours. */
+        const KvKey key = gen_params_kv_key(g->gp);
+        if (!kv_key_equal(g->pcache->key, key)) {
             prefix_cache_reset(g->pcache);
-            g->pcache->salt = g->gp->cache_salt;
+            g->pcache->key = key;
         }
         if (g->cache_eligible && n_prompt > 1) {
             int lcp = prefix_cache_match(g->pcache, g->prompt_tokens, n_prompt);

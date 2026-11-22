@@ -19,6 +19,8 @@ static Config small_cfg(void) {
     return c;
 }
 
+static const KvKey K0 = { 0, 0, 0 };
+
 static void test_alloc_free_refcount(void) {
     Config c = small_cfg();
     KvPool p;
@@ -83,31 +85,31 @@ static void test_prefix_cache(void) {
     KvPool p;
     TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 4 blocks of 4");
     static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t9[4] = { 9, 9, 9, 9 };
-    uint64_t h0 = kv_pool_hash(0, t0, 4, 0), h1 = kv_pool_hash(h0, t1, 4, 0);
-    TEST_ASSERT(h0 != h1 && h0 != kv_pool_hash(0, t0, 4, 7), "the hash covers tokens, parent and extra key");
+    uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0);
+    TEST_ASSERT(h0 != h1 && h0 != kv_pool_hash(0, t0, 4, (KvKey){ 7, 0, 0 }), "the hash covers tokens, parent and extra key");
     int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p);
-    kv_pool_register(&p, a, -1, h0, t0, 0);
-    kv_pool_register(&p, b, a, h1, t1, 0);
-    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, 0), a, "first block found");
-    TEST_ASSERT_EQ(kv_pool_lookup(&p, a, h1, t1, 0), b, "second block found under its parent");
-    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, 1), -1, "another adapter's key misses");
-    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h1, t1, 0), -1, "same tokens under another parent miss");
+    kv_pool_register(&p, a, -1, h0, t0, K0);
+    kv_pool_register(&p, b, a, h1, t1, K0);
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, K0), a, "first block found");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, a, h1, t1, K0), b, "second block found under its parent");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, (KvKey){ 1, 0, 0 }), -1, "another adapter's key misses");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h1, t1, K0), -1, "same tokens under another parent miss");
     /* A colliding hash with other tokens: registered beside, never returned
      * for the first key. */
     int d = kv_pool_alloc(&p);
-    kv_pool_register(&p, d, -1, h0, t9, 0);
-    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, 0), a, "a collision does not return the wrong block");
-    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t9, 0), d, "the colliding key finds its own block");
+    kv_pool_register(&p, d, -1, h0, t9, K0);
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, K0), a, "a collision does not return the wrong block");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t9, K0), d, "the colliding key finds its own block");
     /* Freed: d first, then b, then a (a sequence frees its tail first). */
     kv_pool_unref(&p, d); kv_pool_unref(&p, b); kv_pool_unref(&p, a);
     TEST_ASSERT_EQ(p.n_list[1], 3, "freed registered blocks wait on the cached list");
-    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, 0), a, "a freed block is still found");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, K0), a, "a freed block is still found");
     kv_pool_take(&p, a);
     TEST_ASSERT(p.ref[a] == 1 && p.n_list[1] == 2, "taking it revives it from the cached list");
     int e = kv_pool_alloc(&p);
     TEST_ASSERT(e != a && e != b && e != d, "a fresh block is used before a cached one");
     TEST_ASSERT_EQ(kv_pool_alloc(&p), d, "then the least recently freed cached block");
-    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t9, 0), -1, "an evicted block is no longer found");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t9, K0), -1, "an evicted block is no longer found");
     kv_pool_unref(&p, a);
     TEST_ASSERT_EQ(kv_pool_alloc(&p), b, "b was freed before a: evicted next");
     TEST_ASSERT_EQ(kv_pool_alloc(&p), a, "then a");
@@ -117,24 +119,47 @@ static void test_prefix_cache(void) {
     TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 4 blocks");
     p.keep_cached = 1;
     a = kv_pool_alloc(&p); b = kv_pool_alloc(&p);
-    kv_pool_register(&p, a, -1, h0, t0, 0);
-    kv_pool_register(&p, b, a, h1, t1, 0);
+    kv_pool_register(&p, a, -1, h0, t0, K0);
+    kv_pool_register(&p, b, a, h1, t1, K0);
     kv_pool_unref(&p, b); kv_pool_unref(&p, a);
     TEST_ASSERT_EQ(kv_pool_alloc(&p), b, "two cached, keep 1: the LRU cached block is reused");
     int fresh = kv_pool_alloc(&p);
     TEST_ASSERT(fresh != a && fresh != b, "one cached, keep 1: a never-used block");
-    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, 0), a, "the kept block is still found");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, K0), a, "the kept block is still found");
     kv_pool_free(&p);
     /* A parent evicted and handed out again while its child is still held:
      * the child must not be found under the parent's new contents. */
     TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 2 blocks");
     a = kv_pool_alloc(&p); b = kv_pool_alloc(&p);
-    kv_pool_register(&p, a, -1, h0, t0, 0);
-    kv_pool_register(&p, b, a, h1, t1, 0);
+    kv_pool_register(&p, a, -1, h0, t0, K0);
+    kv_pool_register(&p, b, a, h1, t1, K0);
     kv_pool_unref(&p, a);
     TEST_ASSERT_EQ(kv_pool_alloc(&p), a, "the parent is evicted and re-used");
-    kv_pool_register(&p, a, -1, h0, t0, 0);   /* the same tokens again, recomputed */
-    TEST_ASSERT_EQ(kv_pool_lookup(&p, a, h1, t1, 0), -1, "the old child is not found under the re-used parent");
+    kv_pool_register(&p, a, -1, h0, t0, K0);   /* the same tokens again, recomputed */
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, a, h1, t1, K0), -1, "the old child is not found under the re-used parent");
+    kv_pool_free(&p);
+}
+
+/* A block registered under one KvKey is found under that key only: each
+ * of adapter, cache_salt and steering, alone or in pairs, misses. */
+static void test_prefix_cache_kv_key(void) {
+    Config c = small_cfg();
+    KvPool p;
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 4 blocks");
+    static const int t0[4] = { 1, 2, 3, 4 };
+    const KvKey k = { 11, 22, 33 };
+    const KvKey other[] = { { 0, 22, 33 }, { 11, 0, 33 }, { 11, 22, 0 },
+                            { 12, 23, 33 }, { 12, 22, 34 }, { 11, 23, 34 }, { 0, 0, 0 } };
+    uint64_t h = kv_pool_hash(0, t0, 4, k);
+    int a = kv_pool_alloc(&p);
+    kv_pool_register(&p, a, -1, h, t0, k);
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h, t0, k), a, "found under its own key");
+    for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
+        TEST_ASSERT(kv_pool_hash(0, t0, 4, other[i]) != h, "the hash covers adapter, salt and steering");
+        TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, kv_pool_hash(0, t0, 4, other[i]), t0, other[i]), -1,
+                       "another adapter, salt or steering misses");
+        TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h, t0, other[i]), -1, "even on an equal hash");
+    }
     kv_pool_free(&p);
 }
 
@@ -142,5 +167,6 @@ int main(void) {
     RUN_TEST(test_alloc_free_refcount);
     RUN_TEST(test_table_walk);
     RUN_TEST(test_prefix_cache);
+    RUN_TEST(test_prefix_cache_kv_key);
     TEST_SUMMARY();
 }

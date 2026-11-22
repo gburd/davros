@@ -35,8 +35,7 @@ typedef struct {
     float   *v;
     size_t   bytes;
     unsigned long long last_used;
-    unsigned long long salt;   /* the live record's cache_salt when it was saved */
-    unsigned long long lora_id;   /* RunState.active_lora's id when saved (0: none) */
+    KvKey    key;   /* the live record's key when it was saved */
 } PromptStoreEntry;
 
 typedef struct {
@@ -61,9 +60,7 @@ int prompt_store_supported(const MoEConfig *mc);
 /* Bytes one cached token costs (K+V, all layers). */
 size_t prompt_store_bytes_per_token(const Config *cfg);
 
-/* Entries match only a RunState running the adapter they were saved with
- * (s->active_lora). */
-/* If an entry saved under live->salt shares a longer prefix with
+/* If an entry saved under live->key shares a longer prefix with
  * tokens[0..n) than `live_match` (the live PrefixCache's match), copy its first `lcp` positions into the
  * RunState, rewrite `live` to those tokens and return lcp; else return
  * live_match unchanged. Positions must fit in s->max_seq_len. */
@@ -71,7 +68,7 @@ int prompt_store_restore(PromptStore *ps, const Config *cfg, RunState *s,
                          PrefixCache *live, const int *tokens, int n, int live_match);
 
 /* Snapshot the live sequence (live->tokens[0..live->n)) from the RunState,
- * under live->salt. Replaces entries of that salt that are a prefix of it;
+ * under live->key. Replaces entries of that key that are a prefix of it;
  * evicts LRU entries to fit. */
 void prompt_store_save(PromptStore *ps, const Config *cfg, const RunState *s,
                        const PrefixCache *live);

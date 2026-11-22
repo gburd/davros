@@ -20,16 +20,16 @@
  * Standalone: depends only on libc.
  */
 
+#include "kv_cache/kv_key.h"
+
 typedef struct {
     int *tokens;   /* tokens[i] = token whose K/V is stored at position i */
     int  n;        /* valid record length */
     int  capacity; /* KV window size; positions >= capacity invalidate */
-    unsigned long long salt; /* cache_salt of the request that wrote the record (0 = none) */
-    /* LoRAWeights.id of the adapter the recorded KV was computed with (0:
-     * the base model): the same tokens under another adapter have other
-     * K/V, so a caller matches only when the ids agree (gen_session_start,
-     * batch_core pick_slot). */
-    unsigned long long lora_id;
+    /* The key the recorded KV was computed under: a caller matches the
+     * record only under an equal key (gen_session_start, batch_core
+     * slot_match). */
+    KvKey key;
 } PrefixCache;
 
 /* Allocates room for `capacity` positions. Returns 0 on success, -1 on OOM

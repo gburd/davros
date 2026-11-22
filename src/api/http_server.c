@@ -1435,7 +1435,7 @@ static int chat_job_tool_grammar(ChatJob *cj, char *err, size_t err_size) {
  * or an HTTP status with *why set. */
 /* "steering": one of the server's control vectors by name, with the
  * request's scale, mode and layers, in place of the default (a vector of
- * null: none). Steered KV is cached apart (the cache salt). Returns 0, or
+ * null: none). Steered KV is cached apart (KvKey.steer). Returns 0, or
  * -1 with *why for an unknown vector. */
 static int chat_job_steering(ChatJob *cj, const ApiContext *ctx, const char **why) {
     const ChatRequest *req = &cj->req;
@@ -1457,7 +1457,6 @@ static int chat_job_steering(ChatJob *cj, const ApiContext *ctx, const char **wh
         if (req->steer_l0 >= 0) { u.l0 = req->steer_l0; u.l1 = req->steer_l1; }
         job->gp.steer = u;
     }
-    job->gp.cache_salt ^= steer_use_key(&job->gp.steer);
     return 0;
 }
 

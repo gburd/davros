@@ -21,7 +21,7 @@ void kv_pool_free(KvPool *p) {
         tn_aligned_free(p->ks); tn_aligned_free(p->vs);
     }
     free(p->ref); free(p->prev); free(p->next); free(p->touched);
-    free(p->cached); free(p->hash); free(p->extra);
+    free(p->cached); free(p->hash); free(p->key);
     free(p->parent); free(p->parent_gen); free(p->gen);
     free(p->tokens); free(p->hnext); free(p->bucket);
     memset(p, 0, sizeof(*p));
@@ -124,14 +124,14 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec
     p->mask = n_bucket - 1;
     p->cached = (unsigned char *)calloc(nb, 1);
     p->hash = (uint64_t *)calloc(nb, sizeof(uint64_t));
-    p->extra = (uint64_t *)calloc(nb, sizeof(uint64_t));
+    p->key = (KvKey *)calloc(nb, sizeof(KvKey));
     p->parent = (int *)calloc(nb, sizeof(int));
     p->parent_gen = (int *)calloc(nb, sizeof(int));
     p->gen = (int *)calloc(nb, sizeof(int));
     p->tokens = (int *)calloc(nb * (size_t)block_size, sizeof(int));
     p->hnext = (int *)malloc(nb * sizeof(int));
     p->bucket = (int *)malloc((size_t)n_bucket * sizeof(int));
-    if (!p->ref || !p->touched || !p->prev || !p->next || !p->cached || !p->hash || !p->extra ||
+    if (!p->ref || !p->touched || !p->prev || !p->next || !p->cached || !p->hash || !p->key ||
         !p->parent || !p->parent_gen || !p->gen || !p->tokens || !p->hnext || !p->bucket) {
         kv_pool_free(p);
         return TN_ERR_OOM;
@@ -227,11 +227,13 @@ int kv_pool_unref(KvPool *p, int b) {
     return 0;
 }
 
-uint64_t kv_pool_hash(uint64_t parent_hash, const int *tokens, int n, uint64_t extra) {
+uint64_t kv_pool_hash(uint64_t parent_hash, const int *tokens, int n, KvKey key) {
     /* FNV-1a over the key's words, then a splitmix64 finish. */
     uint64_t h = 0xcbf29ce484222325ULL;
     h = (h ^ parent_hash) * 0x100000001b3ULL;
-    h = (h ^ extra) * 0x100000001b3ULL;
+    h = (h ^ key.lora) * 0x100000001b3ULL;
+    h = (h ^ key.salt) * 0x100000001b3ULL;
+    h = (h ^ key.steer) * 0x100000001b3ULL;
     for (int i = 0; i < n; i++) h = (h ^ (uint64_t)(uint32_t)tokens[i]) * 0x100000001b3ULL;
     h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
     h ^= h >> 27; h *= 0x94d049bb133111ebULL;
@@ -239,17 +241,17 @@ uint64_t kv_pool_hash(uint64_t parent_hash, const int *tokens, int n, uint64_t e
 }
 
 /* 1 when registered block b's key is (parent at its current generation,
- * tokens, extra). */
-static int key_equal(const KvPool *p, int b, int parent, const int *tokens, uint64_t extra) {
-    if (p->parent[b] != parent || p->extra[b] != extra) return 0;
+ * tokens, key). */
+static int key_equal(const KvPool *p, int b, int parent, const int *tokens, KvKey key) {
+    if (p->parent[b] != parent || !kv_key_equal(p->key[b], key)) return 0;
     if (parent >= 0 && p->parent_gen[b] != p->gen[parent]) return 0;
     return memcmp(p->tokens + (size_t)b * (size_t)p->block_size, tokens,
                   (size_t)p->block_size * sizeof(int)) == 0;
 }
 
-int kv_pool_lookup(const KvPool *p, int parent, uint64_t h, const int *tokens, uint64_t extra) {
+int kv_pool_lookup(const KvPool *p, int parent, uint64_t h, const int *tokens, KvKey key) {
     for (int b = p->bucket[h & p->mask]; b >= 0; b = p->hnext[b])
-        if (p->hash[b] == h && key_equal(p, b, parent, tokens, extra)) return b;
+        if (p->hash[b] == h && key_equal(p, b, parent, tokens, key)) return b;
     return -1;
 }
 
@@ -258,11 +260,11 @@ void kv_pool_take(KvPool *p, int b) {
     p->ref[b]++;
 }
 
-void kv_pool_register(KvPool *p, int b, int parent, uint64_t h, const int *tokens, uint64_t extra) {
-    if (p->cached[b] || kv_pool_lookup(p, parent, h, tokens, extra) >= 0) return;
+void kv_pool_register(KvPool *p, int b, int parent, uint64_t h, const int *tokens, KvKey key) {
+    if (p->cached[b] || kv_pool_lookup(p, parent, h, tokens, key) >= 0) return;
     p->cached[b] = 1;
     p->hash[b] = h;
-    p->extra[b] = extra;
+    p->key[b] = key;
     p->parent[b] = parent;
     p->parent_gen[b] = parent >= 0 ? p->gen[parent] : 0;
     memcpy(p->tokens + (size_t)b * (size_t)p->block_size, tokens, (size_t)p->block_size * sizeof(int));

@@ -254,26 +254,11 @@ static void slot_release_kv(BatchCore *bc, Slot *sl) {
     (void)slot_free_kv(bc, sl);
 }
 
-/* The id of the LoRA adapter job runs (0: the base model). */
-static uint64_t job_lora_id(const BatchCoreJob *job) {
-    const LoRAWeights *l = job->gp ? job->gp->lora : NULL;
-    return l ? (uint64_t)l->id : 0;
-}
-
-/* The block prefix cache's extra key: the job's adapter id mixed with its
- * cache_salt, so a block registered under one adapter or salt is never
- * found under another. */
-static uint64_t cache_extra(const BatchCoreJob *job) {
-    uint64_t salt = job && job->gp ? job->gp->cache_salt : 0;
-    return job_lora_id(job) ^ (salt * 0x9E3779B97F4A7C15ULL);
-}
-
 /* How much of job's prompt slot sl's prefix record can give it: none when
- * the record was written under another cache_salt or adapter. */
+ * the record was written under another KvKey (adapter, salt, steering). */
 static int slot_match(const Slot *sl, const BatchCoreJob *job) {
     if (!job->use_cache || !sl->pc) return 0;
-    if (sl->pc->salt != (job->gp ? job->gp->cache_salt : 0)) return 0;
-    if (sl->pc->lora_id != job_lora_id(job)) return 0;
+    if (!kv_key_equal(sl->pc->key, gen_params_kv_key(job->gp))) return 0;
     return prefix_cache_match(sl->pc, job->g.prompt_tokens, job->g.n_prompt);
 }
 
@@ -286,12 +271,12 @@ static int slot_match_blocks(BatchCore *bc, Slot *sl, const BatchCoreJob *job) {
     int n_known;
     const int bs = bc->pool.block_size, *tok = gen_session_known_tokens(&job->g, &n_known);
     const int max = (n_known - 1) / bs;
-    const uint64_t extra = cache_extra(job);
+    const KvKey key = gen_params_kv_key(job->gp);
     uint64_t h = 0;
     int i = 0;
     for (; i < max; i++) {
-        h = kv_pool_hash(h, tok + (size_t)i * bs, bs, extra);
-        int b = kv_pool_lookup(&bc->pool, i ? sl->table[i - 1] : -1, h, tok + (size_t)i * bs, extra);
+        h = kv_pool_hash(h, tok + (size_t)i * bs, bs, key);
+        int b = kv_pool_lookup(&bc->pool, i ? sl->table[i - 1] : -1, h, tok + (size_t)i * bs, key);
         if (b < 0) break;
         kv_pool_take(&bc->pool, b);
         sl->table[i] = b;
@@ -300,8 +285,7 @@ static int slot_match_blocks(BatchCore *bc, Slot *sl, const BatchCoreJob *job) {
     sl->n_blocks = sl->n_hashed = i;
     memcpy(sl->pc->tokens, tok, (size_t)i * bs * sizeof(int));
     sl->pc->n = i * bs;
-    sl->pc->salt = job->gp ? job->gp->cache_salt : 0;   /* the blocks matched under it */
-    sl->pc->lora_id = job_lora_id(job);
+    sl->pc->key = key;   /* the blocks matched under it */
     return i * bs;
 }
 
@@ -320,14 +304,14 @@ static long long blocks_to_start(const BatchCore *bc, const BatchCoreJob *job) {
 static void slot_register_blocks(BatchCore *bc, Slot *sl) {
     if (!sl->job || !sl->job->use_cache || !sl->job->g.pcache) return;
     const int bs = bc->pool.block_size, full = sl->pc->n / bs;
-    const uint64_t extra = cache_extra(sl->job);
+    const KvKey key = gen_params_kv_key(sl->job->gp);
     for (int i = sl->n_hashed; i < full && i < sl->n_blocks; i++) {
         const int *tok = sl->pc->tokens + (size_t)i * bs;
-        uint64_t h = kv_pool_hash(i ? sl->bhash[i - 1] : 0, tok, bs, extra);
+        uint64_t h = kv_pool_hash(i ? sl->bhash[i - 1] : 0, tok, bs, key);
         sl->bhash[i] = h;
         sl->n_hashed = i + 1;
         if (i == 0 || bc->pool.cached[sl->table[i - 1]])
-            kv_pool_register(&bc->pool, sl->table[i], i ? sl->table[i - 1] : -1, h, tok, extra);
+            kv_pool_register(&bc->pool, sl->table[i], i ? sl->table[i - 1] : -1, h, tok, key);
     }
 }
 

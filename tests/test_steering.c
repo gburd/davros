@@ -6,6 +6,8 @@
  */
 #include "test_harness.h"
 #include "transformer/steering.h"
+#include "transformer/gen_params.h"
+#include "core/lora.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -100,6 +102,19 @@ static void test_add_and_project(void) {
     TEST_ASSERT(steer_use_key(&u) != 0, "a steering has a cache key");
     u.scale = 0.0f;
     TEST_ASSERT_EQ(steer_use_key(&u), 0ULL, "scale 0 has none (shares the unsteered cache)");
+    /* The KV caches' key keeps adapter, salt and steering in their own
+     * fields: none can cancel another (they were XORed into one word). */
+    GenerationParams gp;
+    gen_params_default(&gp);
+    LoRAWeights lw;
+    memset(&lw, 0, sizeof(lw));
+    lw.id = 5;
+    u.scale = 1.0f;
+    gp.lora = &lw; gp.cache_salt = 7; gp.steer = u;
+    KvKey k = gen_params_kv_key(&gp);
+    TEST_ASSERT(k.lora == 5 && k.salt == 7 && k.steer == steer_use_key(&u), "kv key: adapter, salt, steering");
+    gp.cache_salt = 7 ^ steer_use_key(&u); gp.steer.v = NULL;
+    TEST_ASSERT(!kv_key_equal(gen_params_kv_key(&gp), k), "a salt equal to salt ^ steering is another key");
     steer_vec_free(&v);
 }
 

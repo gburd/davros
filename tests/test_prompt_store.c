@@ -122,11 +122,37 @@ static void test_disabled_and_scope(void) {
     prompt_store_free(&ps); prefix_cache_free(&pc);
 }
 
+/* A snapshot saved under one KvKey restores only under that key: each of
+ * adapter, cache_salt and steering, alone or in pairs, misses; and a save
+ * under another key does not supersede it. */
+static void test_kv_key_scope(void) {
+    Fixture f; fx_init(&f);
+    PrefixCache pc; prefix_cache_init(&pc, MAXSEQ);
+    PromptStore ps; prompt_store_init(&ps, 1 << 20, 2);
+    const KvKey k = { 11, 22, 33 };
+    const KvKey other[] = { { 0, 22, 33 }, { 11, 0, 33 }, { 11, 22, 0 },
+                            { 12, 23, 33 }, { 12, 22, 34 }, { 11, 23, 34 }, { 0, 0, 0 } };
+    int A[] = {1, 2, 3, 4, 5, 6}, q[] = {1, 2, 3, 4, 5, 6, 7};
+    fill(&f, &pc, A, 6, 1); pc.key = k; prompt_store_save(&ps, &f.cfg, &f.s, &pc);
+    for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
+        prefix_cache_reset(&pc); pc.key = other[i];
+        TEST_ASSERT_EQ(prompt_store_restore(&ps, &f.cfg, &f.s, &pc, q, 7, 0), 0,
+                       "another adapter, salt or steering restores nothing");
+    }
+    fill(&f, &pc, A, 6, 2); pc.key = other[0]; prompt_store_save(&ps, &f.cfg, &f.s, &pc);
+    TEST_ASSERT_EQ(ps.n, 2, "the same tokens under another key are a second entry");
+    prefix_cache_reset(&pc); pc.key = k;
+    TEST_ASSERT_EQ(prompt_store_restore(&ps, &f.cfg, &f.s, &pc, q, 7, 0), 6, "its own key restores it");
+    TEST_ASSERT(kv_matches(&f, 6, 1) && kv_key_equal(pc.key, k), "with its own KV");
+    prompt_store_free(&ps); prefix_cache_free(&pc);
+}
+
 int main(void) {
     printf("=== Prompt Store (Phase 26) Tests ===\n");
     RUN_TEST(test_save_restore_roundtrip);
     RUN_TEST(test_supersede_and_dedupe);
     RUN_TEST(test_budget_and_lru);
     RUN_TEST(test_disabled_and_scope);
+    RUN_TEST(test_kv_key_scope);
     TEST_SUMMARY();
 }

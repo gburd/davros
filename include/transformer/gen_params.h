@@ -123,13 +123,12 @@ typedef struct {
      * cache matches less than a stored sequence. Requires prefix_cache. */
     PromptStore *prompt_store;
     /* "cache_salt" key (0 = none): cached KV written under another salt is
-     * not reused, in the prefix record, the snapshots and the block cache. */
+     * not reused (KvKey.salt, gen_params_kv_key). */
     unsigned long long cache_salt;
     /* Activation steering for this generation (the server's default or the
      * request's "steering"); v NULL = none. The session puts it on its
-     * RunState for its rows. The server mixes steer_use_key() into
-     * cache_salt, so KV computed under one steering is not reused under
-     * another. */
+     * RunState for its rows; KV computed under one steering is not reused
+     * under another (KvKey.steer). */
     SteerUse    steer;
 
     /* The LoRA adapter this request runs (multi-LoRA serving, ROADMAP 3.8),
@@ -190,5 +189,9 @@ typedef struct {
 /* max_tokens 256, neutral sampler (sampler_settings_default), random seed,
  * no JSON mode, watermark disabled, no messages/system prompt/stop strings. */
 void gen_params_default(GenerationParams *gp);
+
+/* The KvKey of gp's generation: its adapter, cache_salt and steering. The
+ * one place that maps request inputs to the KV caches' key. */
+KvKey gen_params_kv_key(const GenerationParams *gp);
 
 #endif /* TN_GEN_PARAMS_H */

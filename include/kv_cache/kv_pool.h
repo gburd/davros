@@ -33,9 +33,9 @@
  *
  * Block prefix cache (ROADMAP 3.3b). A full block can be registered under
  * its key: the block before it in the sequence (and that block's
- * generation), its block_size token ids and an extra 64-bit key (the LoRA
- * adapter's identity). Lookup goes by a chained hash of those (parent
- * hash, tokens, extra), and a hit is checked against the whole key, so a
+ * generation), its block_size token ids and the request's KvKey (adapter,
+ * cache_salt, steering: kv_cache/kv_key.h). Lookup goes by a chained hash
+ * of those (parent hash, tokens, KvKey), and a hit is checked against the whole key, so a
  * hash collision never returns another prefix's KV. A registered block
  * that is freed stays findable until kv_pool_alloc hands it out again
  * (oldest freed first: an LRU of cached blocks), when its registration and
@@ -47,6 +47,7 @@
 #include "core/config.h"
 #include "core/error.h"
 #include "core/run_state.h"
+#include "kv_cache/kv_key.h"
 #include "memory/file_backed.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -74,7 +75,8 @@ typedef struct {
      * the key it was registered under, and a generation bumped each time
      * the block is handed out again (a child's key names its parent's). */
     unsigned char *cached;
-    uint64_t *hash, *extra;
+    uint64_t *hash;
+    KvKey    *key;
     int   *parent, *parent_gen, *gen;
     int   *tokens;           /* [n_blocks][block_size] */
     int   *hnext, *bucket;   /* hash chains: bucket[hash & mask] -> block -> hnext */
@@ -114,12 +116,12 @@ void kv_pool_ref(KvPool *p, int b);
 int  kv_pool_unref(KvPool *p, int b);
 
 /* The chained hash of a block: its parent's hash (0 for the first block),
- * its n token ids and the extra key. */
-uint64_t kv_pool_hash(uint64_t parent_hash, const int *tokens, int n, uint64_t extra);
+ * its n token ids and the KvKey. */
+uint64_t kv_pool_hash(uint64_t parent_hash, const int *tokens, int n, KvKey key);
 
 /* The registered block with this key (parent: the sequence's block before
  * it, -1 for the first; h: kv_pool_hash of the key), or -1. */
-int  kv_pool_lookup(const KvPool *p, int parent, uint64_t h, const int *tokens, uint64_t extra);
+int  kv_pool_lookup(const KvPool *p, int parent, uint64_t h, const int *tokens, KvKey key);
 
 /* Holds block b found by kv_pool_lookup: a free one leaves the free list
  * (reference count 1), a held one gains a holder. */
@@ -127,7 +129,7 @@ void kv_pool_take(KvPool *p, int b);
 
 /* Registers full block b (held) under its key; a no-op when a block with
  * the same key is registered already (b then stays private). */
-void kv_pool_register(KvPool *p, int b, int parent, uint64_t h, const int *tokens, uint64_t extra);
+void kv_pool_register(KvPool *p, int b, int parent, uint64_t h, const int *tokens, KvKey key);
 
 /* Drops every registration (the blocks stay as they are). */
 void kv_pool_forget_all(KvPool *p);
