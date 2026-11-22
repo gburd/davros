@@ -32,13 +32,22 @@
  * already claimed. The task fields are only read by joined workers, so the
  * next dispatch may overwrite them once the count is 0.
  *
- * Waiting. Between dispatches a worker polls the gate for up to
- * spin_ns, then parks on its own xtc_notify; the dispatcher wakes parked
- * workers after opening the gate. The dispatcher's own wait for the joined
- * workers polls the same way, then parks on `done`. A worker that parks
- * quickly uses little CPU, so on a shared core the kernel runs it soon after
- * the wake (a sleeper's lag credit), and the chunk claim keeps whatever it
- * misses from stalling the others. Both park hand-offs are Dekker-style
+ * Waiting. Between dispatches a worker polls the gate, then parks on its
+ * own xtc_notify; the dispatcher wakes parked workers after opening the
+ * gate. The dispatcher's own wait for the joined workers polls the same
+ * way, then parks on `done`. How long to poll depends on whether the pool's
+ * threads have their cores to themselves. While they do, a poll of
+ * spin_ns (TP_SPIN_US) covers the gaps between the dispatches of one
+ * decode step (on wixa, ARM, most are under 16 us but a third of a step's
+ * gaps last 32-256 us, and a 50 us poll parked and woke the workers for
+ * each: 1.4-2.4% of decode). Once a polling thread sees its own clock jump
+ * (TP_PREEMPT_US between two reads that are a few microseconds apart),
+ * something else ran on its core, and for TP_CONTENDED_MS every thread
+ * polls only TP_SPIN_SHORT_US. A thread that parks quickly uses little CPU,
+ * so on a shared core the kernel runs it soon after the wake (a sleeper's
+ * lag credit), and the chunk claim keeps whatever it misses from stalling
+ * the others; a thread that polls long competes with the other process for
+ * its core and loses that credit. Both park hand-offs are Dekker-style
  * (store own flag, then load the other side's word, all seq_cst), so a wake
  * is never lost; a stray stored signal only costs one extra gate check.
  */
@@ -50,10 +59,17 @@
 /* Chunks per participant: more lets the others absorb a slow thread's
  * share, fewer saves claims. Overridable with DAVROS_POOL_CHUNKS (A/B aid). */
 #define TP_CHUNKS_PER_THREAD 8
-/* Poll budget before parking: one decode step's gaps between dispatches
- * are a few microseconds, a step boundary much longer. Overridable with
- * DAVROS_POOL_SPIN_US (A/B aid). */
-#define TP_SPIN_US 50
+/* Poll budget before parking while the threads keep their cores: longer
+ * than a decode step's gaps between dispatches, shorter than the time
+ * between steps of a quiet server. Overridable with DAVROS_POOL_SPIN_US
+ * (A/B aid). */
+#define TP_SPIN_US 300
+/* The budget for TP_CONTENDED_MS after a polling thread lost its core. */
+#define TP_SPIN_SHORT_US 50
+#define TP_CONTENDED_MS 1000
+/* A gap this long between two clock reads of one poll loop (a few
+ * microseconds apart when the thread runs) means it was descheduled. */
+#define TP_PREEMPT_US 200
 /* Polls between clock reads while spinning. */
 #define TP_SPIN_CLOCK_EVERY 64
 
@@ -124,19 +140,34 @@ static int tp_chunks_per_thread(void) {
 }
 
 /*
- * Poll until done(tp, arg) holds or tp->spin_ns passes. Returns 1 if it
- * holds. The clock is read every TP_SPIN_CLOCK_EVERY polls only.
+ * Poll until done(tp, arg) holds or the poll budget passes: tp->spin_ns, or
+ * TP_SPIN_SHORT_US while the pool counts as contended. Returns 1 if it
+ * holds. The clock is read every TP_SPIN_CLOCK_EVERY polls only; a jump
+ * between two reads marks the pool contended (see the header).
  */
 static int spin_until(const ThreadPool *tp, int (*done)(const ThreadPool *, unsigned),
                       unsigned arg) {
     if (tp->spin_ns <= 0) return done(tp, arg);
-    long long deadline = (long long)xtc_clock_mono() + tp->spin_ns;
+    ThreadPool *p = (ThreadPool *)tp;
+    long long now = (long long)xtc_clock_mono();
+    long long spin = tp->spin_ns;
+    if (now < atomic_load_explicit(&p->contended_until, memory_order_relaxed) &&
+        spin > TP_SPIN_SHORT_US * 1000LL)
+        spin = TP_SPIN_SHORT_US * 1000LL;
+    long long deadline = now + spin;
     for (;;) {
         for (int i = 0; i < TP_SPIN_CLOCK_EVERY; i++) {
             if (done(tp, arg)) return 1;
             CPU_RELAX();
         }
-        if ((long long)xtc_clock_mono() >= deadline) return done(tp, arg);
+        long long t = (long long)xtc_clock_mono();
+        if (t - now > TP_PREEMPT_US * 1000LL) {   /* it lost its core: park now */
+            atomic_store_explicit(&p->contended_until, t + TP_CONTENDED_MS * 1000000LL,
+                                  memory_order_relaxed);
+            return done(tp, arg);
+        }
+        now = t;
+        if (now >= deadline) return done(tp, arg);
     }
 }
 
@@ -251,6 +282,7 @@ ThreadPool *threadpool_create(int n) {
     atomic_init(&tp->dispatch_ns, 0);
     atomic_init(&tp->barrier_ns, 0);
     atomic_init(&tp->dispatches, 0);
+    atomic_init(&tp->contended_until, 0);
 
     size_t nw = (size_t)(n > 1 ? n - 1 : 1);
     tp->threads = malloc(sizeof(pthread_t) * nw);

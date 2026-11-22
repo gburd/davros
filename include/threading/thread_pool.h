@@ -43,6 +43,7 @@ typedef struct {
     int num_threads;         /* participants: num_workers + the dispatcher */
     int num_workers;         /* OS threads, num_threads - 1 */
     long long spin_ns;       /* poll this long before parking; 0 when all HT siblings are in use */
+    atomic_llong contended_until;   /* xtc_clock_mono ns: poll briefly until then (thread_pool.c) */
     void *worker_args;       /* [num_workers] thread start arguments */
 
     /* The current dispatch: written by the dispatcher before it opens the gate. */
