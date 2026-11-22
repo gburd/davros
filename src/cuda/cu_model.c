@@ -60,6 +60,7 @@ struct CuDev {
     char             name[256];
     size_t           mem;
     int              sms;
+    unsigned         attn_rows;      /* head widths cu_attention_rows fits (cu_attn_rows_setup) */
     cudaStream_t     stream;
     cublasHandle_t   blas;
     void            *blas_ws;
@@ -180,6 +181,16 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     snprintf(d->name, sizeof(d->name), "%s", p.name);
     d->mem = p.totalGlobalMem;
     d->sms = p.multiProcessorCount;
+    /* DAVROS_CU_SMEM_LIMIT=bytes (tests) lowers the limit, as on a GPU
+     * with less shared memory per block, to exercise the fallback. */
+    int optin = (int)p.sharedMemPerBlockOptin;
+    const char *lim = getenv("DAVROS_CU_SMEM_LIMIT");
+    if (lim && *lim && atoi(lim) < optin) optin = atoi(lim);
+    d->attn_rows = cu_attn_rows_setup(optin);
+    if (d->attn_rows != (CU_ATTN_ROWS_HD64 | CU_ATTN_ROWS_HD128))
+        fprintf(stderr, "[cuda] %s: %d KiB of shared memory per block; prompts at head width %s run on the "
+                "one-row attention kernel\n", p.name, optin / 1024,
+                d->attn_rows == 0 ? "64 and 128" : d->attn_rows & CU_ATTN_ROWS_HD64 ? "128" : "64");
     int ok = cudaStreamCreateWithFlags(&d->stream, cudaStreamNonBlocking) == cudaSuccess;
     for (int i = 0; ok && i < 2; i++)
         ok = cudaEventCreate(&d->ev_start[i]) == cudaSuccess &&
@@ -324,6 +335,7 @@ struct CuModel {
     CuGraph graph[CU_GRAPH_CACHE];
     unsigned long graph_tick;
     unsigned long long graph_replays, graph_captures;
+    unsigned long long run_blocks;   /* run blocks sent to cu_attention_rows since create */
     int pending, pending_n;   /* a step in flight; its output rows */
     int failed;               /* a launch failed while queueing the step */
     size_t device_bytes;      /* everything below included */
@@ -751,6 +763,8 @@ void cu_model_graph_stats(const CuModel *m, unsigned long long *replays, unsigne
     *captures = m ? m->graph_captures : 0;
 }
 
+unsigned long long cu_model_run_blocks(const CuModel *m) { return m ? m->run_blocks : 0; }
+
 /* ── One step ─────────────────────────────────────────────────────────── */
 
 #define CHK(call) do { if ((call) != 0) m->failed = 1; } while (0)
@@ -917,7 +931,7 @@ static void plan_attn_rows(CuModel *m, const int *pos, const int *slot, const un
          * does): a decode row and the draft rows after it stay on
          * cu_attention, the kernel the decode row runs without drafts. */
         while (e < n && want && !want[e - 1] && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1) e++;
-        if (m->attn_rows_min > 0 && e - r >= m->attn_rows_min && cu_attn_rows_ok(m->hd)) {
+        if (m->attn_rows_min > 0 && e - r >= m->attn_rows_min && cu_attn_rows_ok(m->hd, m->dev->attn_rows)) {
             for (int b = r; b < e; b += CU_ATTN_RB) {
                 map[2 * m->n_blocks] = b;
                 map[2 * m->n_blocks + 1] = e - b < CU_ATTN_RB ? e - b : CU_ATTN_RB;
@@ -977,6 +991,7 @@ int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
         if (m->last && (!st->want || st->want[r])) idx[nw++] = r;
     }
     plan_attn_rows(m, st->pos, st->slot, st->want, n, idx + R);
+    m->run_blocks += (unsigned long long)m->n_blocks;
     cudaSetDevice(d->index);
     d->cur ^= 1;
     d->chained = d->collected;

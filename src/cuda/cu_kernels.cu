@@ -819,38 +819,46 @@ extern "C" int cu_attention(void *st, const float *q, const void *kc, const void
     return LAUNCHED();
 }
 
-extern "C" int cu_attn_rows_ok(int hd) { return hd == 64 || hd == 128; }
+/* Opts the current device in to the shared memory attn_rows_kernel<HD>
+ * needs (above the 48 KiB default) if smem_optin allows it. */
+template <int HD>
+static int attn_rows_fits(int smem_optin) {
+    size_t sm = attn_rows_smem<HD>();
+    if (sm > (size_t)smem_optin) return 0;
+    return cudaFuncSetAttribute(attn_rows_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) ==
+           cudaSuccess;
+}
+
+extern "C" unsigned cu_attn_rows_setup(int smem_optin) {
+    unsigned mask = 0;
+    if (attn_rows_fits<64>(smem_optin)) mask |= CU_ATTN_ROWS_HD64;
+    if (attn_rows_fits<128>(smem_optin)) mask |= CU_ATTN_ROWS_HD128;
+    (void)cudaGetLastError();   /* a refused attribute is an answer, not a sticky error */
+    return mask;
+}
+
+extern "C" int cu_attn_rows_ok(int hd, unsigned mask) {
+    return (hd == 64 && (mask & CU_ATTN_ROWS_HD64)) || (hd == 128 && (mask & CU_ATTN_ROWS_HD128));
+}
 
 template <int HD>
-static int attn_rows_launch(cudaStream_t s, dim3 g, const float *q, const __half *k, const __half *v, const int *pos,
-                            const int *slot, float *out, const int *blocks, int nq, int nk, int max_seq, int layer,
-                            int n_layers, float scale) {
-    static int attr_set;
-    size_t sm = attn_rows_smem<HD>();
-    if (!attr_set) {   /* above 48 KiB: opt in once per process */
-        cudaError_t e = cudaFuncSetAttribute(attn_rows_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
-        if (e != cudaSuccess) {
-            fprintf(stderr, "[cuda] attention needs %zu bytes of shared memory per block: %s\n", sm,
-                    cudaGetErrorString(e));
-            return -1;
-        }
-        attr_set = 1;
-    }
-    attn_rows_kernel<HD><<<g, AR_WARPS * 32, sm, s>>>(q, k, v, pos, slot, out, blocks, nq, nk, max_seq, layer,
-                                                     n_layers, scale);
-    return 0;
+static void attn_rows_launch(cudaStream_t s, dim3 g, const float *q, const __half *k, const __half *v, const int *pos,
+                             const int *slot, float *out, const int *blocks, int nq, int nk, int max_seq, int layer,
+                             int n_layers, float scale) {
+    attn_rows_kernel<HD><<<g, AR_WARPS * 32, attn_rows_smem<HD>(), s>>>(q, k, v, pos, slot, out, blocks, nq, nk,
+                                                                        max_seq, layer, n_layers, scale);
 }
 
 extern "C" int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc, const int *pos,
                                  const int *slot, float *out, const int *blocks, int n_blocks, int nq, int nk,
                                  int hd, int max_seq, int layer, int n_layers, float scale) {
     if (n_blocks <= 0) return 0;
-    if (!cu_attn_rows_ok(hd)) return -1;
+    if (hd != 64 && hd != 128) return -1;
     dim3 g((unsigned)n_blocks, (unsigned)nq);
     const __half *k = (const __half *)kc, *v = (const __half *)vc;
-    int rc = hd == 64 ? attn_rows_launch<64>(ST(st), g, q, k, v, pos, slot, out, blocks, nq, nk, max_seq, layer, n_layers, scale)
-                      : attn_rows_launch<128>(ST(st), g, q, k, v, pos, slot, out, blocks, nq, nk, max_seq, layer, n_layers, scale);
-    return rc != 0 ? -1 : LAUNCHED();
+    if (hd == 64) attn_rows_launch<64>(ST(st), g, q, k, v, pos, slot, out, blocks, nq, nk, max_seq, layer, n_layers, scale);
+    else attn_rows_launch<128>(ST(st), g, q, k, v, pos, slot, out, blocks, nq, nk, max_seq, layer, n_layers, scale);
+    return LAUNCHED();
 }
 
 __global__ void gather_rows_kernel(const float *src, float *dst, const int *idx, int width) {

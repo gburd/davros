@@ -75,9 +75,17 @@ int cu_attention(void *st, const float *q, const void *kc, const void *vc, const
 /* Attention for prompt runs on tensor cores: blocks holds n_blocks (first
  * row, rows) pairs, each up to CU_ATTN_RB rows of one slot at consecutive
  * positions; K and V are read once per block instead of once per row.
- * Head widths 64 and 128 (cu_attn_rows_ok). */
+ * Head widths 64 and 128, on a device whose per-block shared memory
+ * holds the kernel's tiles (cu_attn_rows_ok). */
 #define CU_ATTN_RB 64
-int cu_attn_rows_ok(int hd);
+enum { CU_ATTN_ROWS_HD64 = 1u, CU_ATTN_ROWS_HD128 = 2u };
+/* For the current device, which allows smem_optin bytes of shared memory
+ * per block (cudaDevAttrMaxSharedMemoryPerBlockOptin): opts the kernel in
+ * for each head width that fits and returns those as CU_ATTN_ROWS_* bits.
+ * Turing (64 KiB) fits neither; Ampere and Ada (99 KiB and up) both. */
+unsigned cu_attn_rows_setup(int smem_optin);
+/* Whether cu_attention_rows runs head width hd, given setup's mask. */
+int cu_attn_rows_ok(int hd, unsigned mask);
 int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc, const int *pos,
                       const int *slot, float *out, const int *blocks, int n_blocks, int nq, int nk, int hd,
                       int max_seq, int layer, int n_layers, float scale);

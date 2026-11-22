@@ -25,7 +25,9 @@
  *      further from the F32 reference than the CPU's own 8-bit path;
  *   9. batch invariance as far as cu_model_same_kernel_rows says (16
  *      rows on the Q8_0 path, 7 where cuBLAS takes 8): a row's logits
- *      in S-row steps have the bits of its logits in 1-row steps.
+ *      in S-row steps have the bits of its logits in 1-row steps;
+ *  10. a device limited to 64 KiB of shared memory per block (Turing):
+ *      prompts fall back to the one-row attention kernel.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -432,6 +434,38 @@ static void batch_invariance(CuDev *d, const LoadedModel *M) {
     cu_model_free(g);
 }
 
+/* Part 10: a device with Turing's 64 KiB of shared memory per block
+ * (DAVROS_CU_SMEM_LIMIT), which the tensor-core prompt attention does not
+ * fit: an 8-row prefill falls back to the one-row kernel and still matches
+ * the CPU (ref: its logits at position 7). */
+static void small_smem(const LoadedModel *M, const int *toks, const float *ref) {
+    char err[256] = "";
+    int V = M->config.vocab_size;
+    setenv("DAVROS_CU_SMEM_LIMIT", "65536", 1);
+    CuDev *d = cu_dev_open(getenv("DAVROS_CU_DEVICE") ? atoi(getenv("DAVROS_CU_DEVICE")) : -1, err, sizeof(err));
+    unsetenv("DAVROS_CU_SMEM_LIMIT");
+    CuModel *g = d ? cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 1, 64, 8,
+                                     err, sizeof(err)) : NULL;
+    float *gl = (float *)malloc((size_t)V * sizeof(float));
+    TEST_ASSERT(g && gl, "upload the model (64 KiB shared memory)");
+    if (g && gl) {
+        int ps[8], sl[8];
+        unsigned char wt[8];
+        for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 0; wt[i] = i == 7; }
+        cu_model_set_q8_activations(g, 0);
+        TEST_ASSERT(fwd(g, toks, ps, sl, wt, 8, gl) == 0, "8-row prefill with 64 KiB of shared memory");
+        TEST_ASSERT(cu_model_run_blocks(g) == 0, "64 KiB shared memory: no prompt run on the tensor-core kernel");
+        double e = rel_l2(gl, ref, V);
+        printf("  8-row prefill, 64 KiB shared memory (one-row attention): relative L2 %.2e vs the CPU\n", e);
+        TEST_ASSERT(e < GEMM_MAX_REL && argmax(gl, V) == argmax(ref, V), "64 KiB shared memory: matches the CPU");
+    } else {
+        printf("  %s\n", err);
+    }
+    free(gl);
+    cu_model_free(g);
+    cu_dev_close(d);
+}
+
 /* Parts 4 and 5: 24 rows with every row's logits, then a long context. */
 static void long_steps(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *seq, float *gl) {
     int V = M->config.vocab_size;
@@ -514,9 +548,14 @@ int main(void) {
     unsigned char want8[8];
     for (int i = 0; i < 8; i++) { pos8[i] = i; slot8[i] = 1; want8[i] = i == 7; }
     TEST_ASSERT(fwd(gm, toks, pos8, slot8, want8, 8, gl) == 0, "gpu prefill step");
+    TEST_ASSERT(cu_model_run_blocks(gm) > 0, "the 8-row prefill ran the tensor-core prompt attention");
     double eb = rel_l2(gl, M.state->logits, V);
     printf("  8-row prefill (cuBLAS): relative L2 %.2e vs the CPU\n", eb);
     TEST_ASSERT(eb < GEMM_MAX_REL && argmax(gl, V) == argmax(M.state->logits, V), "8-row prefill matches the CPU");
+    float *ref7 = (float *)malloc((size_t)V * sizeof(float));
+    memcpy(ref7, M.state->logits, (size_t)V * sizeof(float));
+    if (room_for_copy(gm, "64 KiB shared memory")) small_smem(&M, toks, ref7);
+    free(ref7);
     int seq[24];
     if (greedy(gm, &M, tp, toks, seq, gl)) {
         long_steps(gm, &M, tp, seq, gl);

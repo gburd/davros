@@ -89,5 +89,8 @@ void cu_model_set_q8_activations(CuModel *m, int on);
 void cu_model_set_graphs(CuModel *m, int on);
 /* Graph launches and captures since create. */
 void cu_model_graph_stats(const CuModel *m, unsigned long long *replays, unsigned long long *captures);
+/* Prompt-run blocks the steps sent to the tensor-core attention since
+ * create (tests: whether it ran). */
+unsigned long long cu_model_run_blocks(const CuModel *m);
 
 #endif /* DAVROS_CUDA_CU_MODEL_H */
