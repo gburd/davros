@@ -326,7 +326,10 @@ struct CuModel {
     unsigned long long graph_replays, graph_captures;
     int pending, pending_n;   /* a step in flight; its output rows */
     int failed;               /* a launch failed while queueing the step */
-    size_t device_bytes;
+    size_t device_bytes;      /* everything below included */
+    size_t weight_bytes;      /* the weights as stored */
+    size_t copies_bytes;      /* their F16 copies for cuBLAS (make_f16_copies) */
+    size_t copies_want;       /* the copies of every quantized weight */
 };
 
 static int head_width(const Config *cfg, const MoEConfig *mc) {
@@ -519,13 +522,20 @@ static int upload_cls(CuModel *m) {
     return rc;
 }
 
-/* F16 copies of the quantized weights for cuBLAS, while device memory
- * allows (they double or triple a quantized model's footprint): every
- * layer's in order, then the classifier, each only if free memory stays
- * above a reserve. A weight without one is dequantized into wtmp before a
- * GEMM; wtmp is sized for the largest projection without a copy. */
+/* F16 copies of the quantized weights for cuBLAS. They double or triple
+ * a quantized model's footprint, so they take at most half the device
+ * memory free once the part's own buffers exist (each part, model or
+ * process after this one finds at least the other half), less a 512 MiB
+ * reserve, and at most DAVROS_CU_F16_COPIES_MB MiB when that is set (0:
+ * none). Every layer's in order, then the classifier, while the budget
+ * lasts. A weight without one is dequantized into wtmp before a GEMM;
+ * wtmp is sized for the largest projection without a copy. */
 static void make_f16_copies(CuModel *m) {
     const size_t reserve = 512u << 20;
+    size_t fr = 0, tot = 0, budget = 0;
+    if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr / 2 > reserve) budget = fr / 2 - reserve;
+    const char *cap = getenv("DAVROS_CU_F16_COPIES_MB");
+    if (cap && *cap && (size_t)atoll(cap) * (1u << 20) < budget) budget = (size_t)atoll(cap) * (1u << 20);
     size_t need_tmp = 0;
     int all = 1;
     for (int i = 0; i <= m->n_layers; i++) {
@@ -543,13 +553,13 @@ static void make_f16_copies(CuModel *m) {
         for (int j = 0; j < k; j++) {
             CuW *o = ws[j];
             if (o->h) continue;
-            size_t bytes = (size_t)o->n * (size_t)o->d * 2, fr = 0, tot = 0;
+            size_t bytes = (size_t)o->n * (size_t)o->d * 2;
+            m->copies_want += bytes;
             void *p = NULL;
-            if (all && cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > bytes + reserve &&
-                cudaMalloc(&p, bytes) == cudaSuccess) {
+            if (all && m->copies_bytes + bytes <= budget && cudaMalloc(&p, bytes) == cudaSuccess) {
                 if (cu_dequant_f16(NULL, o->q, o->wt, o->n, o->d, 0, o->d, p) == 0) {
                     o->h = p;
-                    m->device_bytes += bytes;
+                    m->copies_bytes += bytes;
                     continue;
                 }
                 cudaFree(p);
@@ -559,6 +569,7 @@ static void make_f16_copies(CuModel *m) {
         }
     }
     cudaDeviceSynchronize();
+    m->device_bytes += m->copies_bytes;
     if (need_tmp > 0) {
         m->wtmp = dev_alloc(m, need_tmp);
         m->wtmp_bytes = m->wtmp ? need_tmp : 0;
@@ -702,9 +713,16 @@ CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *
     g_host->rope_freqs(fr, m->hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
     m->freq = (float *)dev_upload(m, fr, (size_t)(m->hd / 2) * 4);
     free(fr);
+    m->weight_bytes = m->device_bytes;
     if (!m->freq || alloc_buffers(m) != 0) FAIL("out of device memory (KV cache or scratch)");
     make_f16_copies(m);
     if (cudaDeviceSynchronize() != cudaSuccess) FAIL("a CUDA error while uploading the model");
+    /* The total is DvBackendOps.part_memory (device_setup's [GPU] line);
+     * this says what it holds. */
+    printf("[GPU] %s, layers %d-%d: weights %.2f GB, F16 copies for cuBLAS %.2f of %.2f GB, KV and scratch "
+           "%.2f GB\n", d->name, l0, l1 - 1, (double)m->weight_bytes / 1e9, (double)m->copies_bytes / 1e9,
+           (double)m->copies_want / 1e9,
+           (double)(m->device_bytes - m->weight_bytes - m->copies_bytes) / 1e9);
     atomic_store(&d->busy_ns, 0);
     atomic_store(&d->steps, 0);
     d->have_prev = 0;
@@ -712,6 +730,12 @@ CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *
 }
 
 size_t cu_model_device_bytes(const CuModel *m) { return m ? m->device_bytes : 0; }
+
+void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *copies_want) {
+    *weights = m ? m->weight_bytes : 0;
+    *copies = m ? m->copies_bytes : 0;
+    *copies_want = m ? m->copies_want : 0;
+}
 
 size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
     if (!cfg || l0 < 0 || l1 <= l0) return 0;

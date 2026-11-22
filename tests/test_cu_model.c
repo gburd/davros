@@ -52,6 +52,8 @@
 #if defined(DAVROS_HAS_CUDA)
 #include "cuda/cu_model.h"
 
+#include <cuda_runtime_api.h>
+
 /* ASan's protected shadow gap overlaps the address range the CUDA driver
  * maps; with it, cudaGetDeviceCount fails with out of memory (a known
  * ASan/CUDA conflict). The test binary is built with ASan (make test). */
@@ -203,6 +205,18 @@ static const float *cpu_step(LoadedModel *M, ThreadPool *tp, int tok, int pos) {
     return l;
 }
 
+/* Whether the device has room for another copy of gm's weights (parts 6,
+ * 8 and 9 make one beside gm); prints why not. A 7B model on an 8 GB card
+ * does not. */
+static int room_for_copy(const CuModel *gm, const char *what) {
+    size_t weights, copies, want, fr = 0, tot = 0;
+    cu_model_memory(gm, &weights, &copies, &want);
+    if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > weights + weights / 8) return 1;
+    printf("  (%.2f GB free, the weights take %.2f GB) %s skipped\n", (double)fr / 1e9, (double)weights / 1e9,
+           what);
+    return 0;
+}
+
 static int fwd(CuModel *g, const int *tk, const int *ps, const int *sl, const unsigned char *wt, int n, float *out) {
     DvStep s = { n, tk, NULL, ps, sl, wt };
     return cu_model_forward(g, &s, out);
@@ -219,6 +233,7 @@ static void two_parts(CuDev *d, LoadedModel *M, CuModel *gm, const int *seq) {
     cu_model_set_q8_activations(a, 0);
     cu_model_set_q8_activations(b, 0);
     TEST_ASSERT(a && b, "two parts created");
+    if (!a || !b) printf("  second part: %s\n", err);
     float *hid = (float *)malloc((size_t)16 * dim * sizeof(float));
     float *l2 = (float *)malloc((size_t)V * sizeof(float)), *l1 = (float *)malloc((size_t)V * sizeof(float));
     int same = a && b;
@@ -505,12 +520,12 @@ int main(void) {
     int seq[24];
     if (greedy(gm, &M, tp, toks, seq, gl)) {
         long_steps(gm, &M, tp, seq, gl);
-        two_parts(d, &M, gm, seq);
-        if (M.weights.wq_type[0] == WEIGHT_TYPE_Q8_0 || dv_q8_0_source_type(M.weights.wq_type[0]) >= 0)
-            q8_activations(d, &M, tp, seq);
-        else
+        if (room_for_copy(gm, "two parts")) two_parts(d, &M, gm, seq);
+        if (M.weights.wq_type[0] != WEIGHT_TYPE_Q8_0 && dv_q8_0_source_type(M.weights.wq_type[0]) < 0)
             printf("  (projections not Q8_0) 8-bit activations skipped\n");
-        batch_invariance(d, &M);
+        else if (room_for_copy(gm, "8-bit activations"))
+            q8_activations(d, &M, tp, seq);
+        if (room_for_copy(gm, "batch invariance")) batch_invariance(d, &M);
     }
     free(gl);
     cu_model_free(gm);

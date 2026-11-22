@@ -60,6 +60,10 @@ CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *
                          int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
 void cu_model_free(CuModel *m);
 size_t cu_model_device_bytes(const CuModel *m);
+/* Of those bytes: the weights as stored, and their F16 copies for cuBLAS
+ * (capped: cu_model.c make_f16_copies); copies_want is what copies of
+ * every quantized weight would take. */
+void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *copies_want);
 size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1);
 
 /* One step, as DvBackendOps begin/end (backend/backend.h): begin queues it
