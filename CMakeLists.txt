@@ -211,6 +211,8 @@ else()
     endif()
 
     set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -D_FORTIFY_SOURCE=2")
+    # quant/kquant.c rounds like llama.cpp's quantizers: no FMA contraction.
+    set_source_files_properties(src/quant/kquant.c PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
     set(CMAKE_C_FLAGS_DEBUG "-g -O0 -fsanitize=address -fsanitize=undefined")
     set(CMAKE_EXE_LINKER_FLAGS_DEBUG "-fsanitize=address -fsanitize=undefined")
     if(ENABLE_AVX2)
@@ -242,6 +244,7 @@ set(CORE_SOURCES
     src/core/error.c
     src/core/log.c
     src/core/gguf_quant.c
+    src/quant/kquant.c
     src/core/hardware_profile.c
     src/core/bw_cache.c
     src/core/sha256.c

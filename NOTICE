@@ -48,3 +48,10 @@ Full text: third_party/libxtc/LICENSE.
 
 Credit: algorithm design and reference implementation by tommyyliu
 (lut_mm, ternary_mm_avx512.cpp). C99 port by Project Zero contributors.
+
+---
+
+src/quant/kquant.c ports llama.cpp's quantizers (ggml/src/ggml-quants.c at
+commit 7d7f028, https://github.com/ggml-org/llama.cpp), MIT License,
+Copyright (c) 2023-2026 The ggml authors.  The full notice is in the file's
+header.

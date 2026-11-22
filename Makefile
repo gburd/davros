@@ -442,6 +442,12 @@ build/math/simd_dispatch.o: src/math/simd_dispatch.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DISPATCH_DEFS) -c -o $@ $<
 
+# quant/kquant.c must round like llama.cpp's quantizers (bit-identical
+# files): no a*b+c fused into an FMA, which -march=native would allow.
+build/quant/kquant.o: src/quant/kquant.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -ffp-contract=off -c -o $@ $<
+
 # Calibration decides which backends to benchmark from the same macros.
 build/core/calibration.o: src/core/calibration.c
 	@mkdir -p $(dir $@)
