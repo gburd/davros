@@ -767,7 +767,10 @@ static int handle_get_response(Conn *c, const char *id, const char *extra_header
  * holds, 200 while a new request would start soon and 503 when it would
  * not (the engine is not ready, more than N requests wait (default: the
  * --parallel slots), or the queue is full, so a request would get 429).
- * Open like /health and /ready. */
+ * The status and these counts are --model's engines'; served models'
+ * engines are summed apart (models_running, models_waiting), since a
+ * request for one does not wait on --model's. Open like /health and
+ * /ready. */
 static int handle_load(Conn *c, ApiContext *ctx, const char *query, const char *extra_headers) {
     EngineShared *sh = &ctx->engine;
     EngineTotals et = engine_totals(ctx);   /* --engines N: every engine's */
@@ -796,6 +799,12 @@ static int handle_load(Conn *c, ApiContext *ctx, const char *query, const char *
     jb_raw(&jb, ",\"kv_used_tokens\":"); jb_int(&jb, kv_used);
     jb_raw(&jb, ",\"kv_budget_tokens\":"); jb_int(&jb, kv_budget);
     jb_raw(&jb, ",\"kv_use\":"); jb_num(&jb, kv_budget > 0 ? (double)kv_used / (double)kv_budget : 0.0);
+    if (ctx->models_on) {
+        int mr = 0, mw = 0;
+        served_models_load(ctx, &mr, &mw);
+        jb_raw(&jb, ",\"models_running\":"); jb_int(&jb, mr);
+        jb_raw(&jb, ",\"models_waiting\":"); jb_int(&jb, mw);
+    }
     jb_raw(&jb, "}");
     int code = strcmp(status, "ok") == 0 ? 200 : 503;
     send_json_heap(c, code, jb_finish(&jb), extra_headers);

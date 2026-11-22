@@ -3,17 +3,20 @@
 # real sockets. The primary model plus a second one (--serve-model) and a
 # --models-dir: each request's "model" picks its model and gets the text
 # that model gives alone (interleaved, 8 at once); token ids are checked
-# against that model's vocabulary; an unknown "model" is a
-# 404 here (a one-model server runs it on --model); a served model's text equals the text it gives as a
-# server's own model (its tokenizer and template); a name in --models-dir loads on first use; unload while a
-# request runs waits for it; a swap ("replace": true) under 8 clients drops
-# no request; an idle run-time model unloads after --keep-alive and its
-# file is unmapped; with a memory budget that fits one run-time model, two
-# names alternating evict each other while /health answers within 100 ms,
-# every request gets its model's text, RSS stays bounded and the evicted
-# file is unmapped; the server stops cleanly, also when SIGTERM arrives
-# during a swap and unload loop (E2E_MODELS_SIGTERM_RUNS times, default 1;
-# under ASan every run must end without a sanitizer report).
+# against that model's vocabulary; an unknown "model" is a 404 here (a
+# one-model server runs it on --model); a served model's text equals the
+# text it gives as a server's own model (its tokenizer and template); a
+# name in --models-dir loads on first use, and one that fails to load
+# answers 409 or 422; unload while a request runs waits for it, and /load
+# counts that request in models_running; a swap ("replace": true) under 8
+# clients drops no request; an idle run-time model unloads after
+# --keep-alive and its file is unmapped; with a memory budget that fits
+# one run-time model, two names alternating evict each other while
+# /health answers within 100 ms, every request gets its model's text, RSS
+# stays bounded and the evicted file is unmapped; the server stops
+# cleanly, also when SIGTERM arrives during a swap and unload loop
+# (E2E_MODELS_SIGTERM_RUNS times, default 1; under ASan every run must end
+# without a sanitizer report).
 #
 # Usage: tests/e2e_models.sh <model.gguf> <second-model.gguf>
 #   E2E_MODELS_SIGTERM_RUNS=N repeats the SIGTERM-during-swaps case.
@@ -167,6 +170,7 @@ curl -s -o "$TMP/long.json" -X POST "$URL/v1/chat/completions" -H "Content-Type:
     -d '{"model":"second","messages":[{"role":"user","content":"Tell a long story."}],"max_tokens":200,"ignore_eos":true,"temperature":0}' &
 LP=$!
 sleep 0.5
+ld=$(curl -s "$URL/load" | $PY -c 'import json,sys; d=json.load(sys.stdin); print(d.get("models_running"), d["running"])')
 u=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/unload" -d '{"name":"second"}')
 wait $LP
 toks=$($PY -c 'import json,sys; print(json.load(open(sys.argv[1]))["usage"]["completion_tokens"])' "$TMP/long.json" 2>/dev/null)
@@ -174,6 +178,8 @@ names=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys; print(" ".join(m["id
 [ "$u" = 200 ] && [ "${toks:-0}" = 200 ] && [ -z "$names" ] \
     && pass "unload while a request runs: it finishes (200 tokens), the model leaves /v1/models" \
     || fail "unload under load: unload $u, tokens ${toks:-none}, listed '$names'"
+[ "$ld" = "1 0" ] && pass "/load counts a served model's running request in models_running, not running" \
+    || fail "/load while a served request ran: models_running running = '$ld'"
 # Swap under 8 clients: "swap" serves first.gguf, then second.gguf under the same name.
 c=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/load" -d '{"name":"swap","path":"first.gguf"}')
 SW='['$(for i in $(seq 1 32); do printf '["swap",%d],' $((i % 4 + 1)); done | sed 's/,$//')']'

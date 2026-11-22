@@ -82,7 +82,11 @@ const SteerVec *steer_set_find(const SteerSet *set, const char *name);
 SteerUse steer_set_default(const SteerSet *set);
 
 /* A key for what u changes (vector, scale, mode, layers): 0 when u changes
- * nothing, else a hash for the prefix-cache salt. */
+ * nothing, else a hash for the prefix-cache salt. NB: the vector part is
+ * the SteerVec's address, which names one vector only because vectors load
+ * once at startup and are never freed (no address is reused). A run-time
+ * load or unload of vectors must hash their content instead, and so must
+ * any cache kept across restarts (a disk KV store). */
 unsigned long long steer_use_key(const SteerUse *u);
 
 /* Applies u to n rows of x ([n][dim]) after layer l. */

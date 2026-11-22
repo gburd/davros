@@ -21,7 +21,7 @@
 typedef struct {
     unsigned long long lora;    /* LoRAWeights.id (the file's SHA-256), 0 = the base model */
     unsigned long long salt;    /* the request's cache_salt key, 0 = none */
-    unsigned long long steer;   /* steer_use_key() of its steering, 0 = unsteered */
+    unsigned long long steer;   /* steer_use_key() of its steering, 0 = unsteered; in-process only (see there) */
 } KvKey;
 
 /* 1 when a and b name the same KV: every field equal. */

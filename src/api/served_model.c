@@ -410,6 +410,21 @@ void served_models_list(ApiContext *ctx, JsonBuf *jb) {
     }
 }
 
+void served_models_load(ApiContext *ctx, int *running, int *waiting) {
+    *running = *waiting = 0;
+    if (!ctx->models_on) return;
+    ModelInfo info[32];
+    int n = model_registry_list(&ctx->models, info, 32);
+    for (int i = 0; i < n; i++) {
+        ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);   /* NULL: unloaded since */
+        if (!e) continue;
+        const EngineShared *sh = served_model_view(e).engine;
+        *running += atomic_load(&sh->in_use);
+        *waiting += atomic_load(&sh->waiting);
+        model_registry_release(e);
+    }
+}
+
 void served_models_sweep(ApiContext *ctx) {
     if (!ctx->models_on) return;
     if (ctx->keep_alive_ns > 0) (void)model_registry_expire(&ctx->models, xtc_clock_mono(), ctx->keep_alive_ns);

@@ -284,6 +284,7 @@ void print_usage(const char *prog_name) {
     printf("  --models-dir <dir>  A request for \"model\": \"<name>\" loads <dir>/<name>.gguf\n");
     printf("                      on first use; POST /v1/models/load {\"name\",\"path\"?,\n");
     printf("                      \"replace\"?} loads or swaps one, /v1/models/unload removes it\n");
+    printf("                      (any --api-key holder may: there is no separate key)\n");
     printf("  --keep-alive <s>    Run-time models idle this long unload (default %d; 0 never)\n",
            DAVROS_KEEP_ALIVE_DEFAULT_S);
     printf("  --models-memory-mb <N> Memory for the served models together (default 0: the\n");

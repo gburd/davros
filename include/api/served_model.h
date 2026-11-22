@@ -85,6 +85,10 @@ char *api_models_unload(ApiContext *ctx, const char *body, int *status);
  * jb. */
 void served_models_list(ApiContext *ctx, JsonBuf *jb);
 
+/* Slots in use and requests waiting over every served model's engine
+ * (GET /load). */
+void served_models_load(ApiContext *ctx, int *running, int *waiting);
+
 /* --keep-alive: unloads run-time models idle that long, then frees what
  * unloads retired (model_registry_reclaim, served_models_collect). On the
  * blocking pool. */
