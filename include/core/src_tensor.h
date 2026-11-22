@@ -70,7 +70,19 @@ const GGUFHeader *src_model_header(const SrcModel *m);
 size_t src_model_n_tensors(const SrcModel *m);
 int src_model_tensor(const SrcModel *m, size_t i, SrcTensor *out);
 
+/* Bytes of the files the model was read from (every shard). */
+size_t src_model_bytes(const SrcModel *m);
+
+/* For the loader: copies the header into *out and hands it the header's
+ * heap strings, so the caller frees *out with gguf_header_free() and still
+ * calls src_model_close(m) (after it, since tensor data stays in m). */
+void src_model_take_header(SrcModel *m, GGUFHeader *out);
+
 /* 1 when path names a directory (the --model test for an HF checkpoint). */
 int src_path_is_dir(const char *path);
+
+/* Bytes a model path holds: the file's size, or for a directory the sum of
+ * its *.safetensors files; 0 when unreadable. */
+size_t src_path_bytes(const char *path);
 
 #endif /* TN_SRC_TENSOR_H */

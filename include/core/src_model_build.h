@@ -1,0 +1,74 @@
+#ifndef TN_SRC_MODEL_BUILD_H
+#define TN_SRC_MODEL_BUILD_H
+
+/*
+ * core/src_model_build.h: the inside of a SrcModel (core/src_tensor.h), for
+ * the files that assemble one from a Hugging Face directory:
+ * core/src_model.c (the plumbing), core/hf_config.c (config.json and the
+ * tensor names) and tokenizer/hf_tokenizer.c (tokenizer.json). Nothing else
+ * includes this.
+ */
+
+#include "core/safetensors.h"
+#include "core/src_tensor.h"
+#include "api/json_value.h"
+#include "memory/mapped_file.h"
+
+struct SrcModel {
+    SrcKind     kind;
+    GGUFHeader *hdr;          /* heap (it is large) */
+    int         hdr_taken;    /* src_model_take_header() moved its strings out */
+    MappedFile  mf;           /* SRC_KIND_GGUF */
+    StFile     *shards;       /* SRC_KIND_SAFETENSORS */
+    int         n_shards;
+    void      **owned;        /* buffers the header points at: arrays, converted tensors */
+    size_t      n_owned, cap_owned;
+    size_t      bytes;        /* the source's file bytes (all shards) */
+};
+
+/* Keeps buf until src_model_close (NULL is passed through); NULL when the
+ * list cannot grow (buf is freed then). */
+void *src_own(SrcModel *m, void *buf);
+
+/* Metadata entries, under GGUF keys. 0 on success, -1 when the table is
+ * full or out of memory (with a message). */
+int src_meta_u32(SrcModel *m, const char *key, uint32_t v);
+int src_meta_f32(SrcModel *m, const char *key, float v);
+int src_meta_bool(SrcModel *m, const char *key, int v);
+int src_meta_str(SrcModel *m, const char *key, const char *s);
+/* An array of count elements of elem_type at data (in GGUF's own encoding:
+ * packed scalars, or [u64 len][bytes] strings), which m owns. */
+int src_meta_array(SrcModel *m, const char *key, GGUFValType elem_type, const void *data,
+                   uint64_t count);
+
+/* A tensor of a GGUF name; dims[0] innermost. 0 on success, -1 when the
+ * table is full or the name is too long (with a message). */
+int src_tensor_add(SrcModel *m, const char *name, int dtype, int n_dims, const uint64_t *dims,
+                   const void *data, size_t size_bytes);
+
+/* A growing [u64 len][bytes] string array (tokenizer.ggml.tokens / merges). */
+typedef struct {
+    uint8_t *b;
+    size_t   n, cap;
+    uint64_t count;
+} SrcStrArray;
+int src_strarr_push(SrcStrArray *a, const char *s, size_t len);
+
+/* The whole file at path, NUL-terminated (*len without the NUL), or NULL
+ * when it cannot be read or is larger than max bytes. */
+char *src_read_file(const char *path, size_t max, size_t *len);
+
+/* path parsed as one JSON document, or NULL with a message (missing files
+ * are silent when quiet_missing). */
+JsonValue *src_read_json(const char *path, int quiet_missing);
+
+/* config.json and the safetensors shards of dir -> metadata and tensors
+ * (core/hf_config.c). */
+TernaryError hf_config_build(SrcModel *m, const char *dir, const JsonValue *cfg);
+
+/* tokenizer.json + tokenizer_config.json of dir -> tokenizer.ggml.* metadata
+ * (tokenizer/hf_tokenizer.c). vocab_size is the model's (config.json). */
+TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *cfg,
+                                int vocab_size, const char *arch);
+
+#endif /* TN_SRC_MODEL_BUILD_H */

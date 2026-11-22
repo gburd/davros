@@ -611,8 +611,8 @@ int main(int argc, char **argv) {
      * a plain 4-byte read is all this decision needs. Done before the
      * hardware probe and first-run calibration (2026-10-22) so a wrong
      * --model path fails at once instead of after a minutes-long sweep. */
-    bool is_gguf = false;
-    {
+    bool is_gguf = src_path_is_dir(args.model_path); /* a Hugging Face directory */
+    if (!is_gguf) {
         FILE *magic_f = fopen(args.model_path, "rb");
         if (!magic_f) {
             fprintf(stderr, "Failed to open model file: %s\n", args.model_path);
@@ -748,6 +748,10 @@ int main(int argc, char **argv) {
     memset(&gguf_hdr, 0, sizeof(gguf_hdr));
     GGUFWeightStore *gguf_store = NULL;
     MappedFile mf;
+    memset(&mf, 0, sizeof(mf));
+    mf.fd = -1;
+    SrcModel *src = NULL;           /* the GGUF or safetensors files (LoadedModel.src) */
+    SrcKind src_kind = SRC_KIND_GGUF;
     RunState *s = NULL;
 
     if (is_gguf) {
@@ -763,7 +767,8 @@ int main(int argc, char **argv) {
         w = lm.weights;
         mc = lm.moe_config;
         s = lm.state;
-        mf = lm.mf;
+        src = lm.src;
+        src_kind = lm.src_kind;
         gguf_hdr = lm.gguf_hdr;
         gguf_store = lm.gguf_store;
         /* The Nemotron-H stack runs as one unit on the CPU (no per-layer
@@ -1090,6 +1095,7 @@ int main(int argc, char **argv) {
             weights_free_pointers(&w);
             if (gguf_store) weights_free_gguf(gguf_store);
             if (is_gguf) gguf_header_free(&gguf_hdr);
+            src_model_close(src);
             mapped_file_close(&mf);
             threadpool_destroy(tp);
             return 1;
@@ -1142,6 +1148,7 @@ int main(int argc, char **argv) {
             weights_free_pointers(&w);
             if (gguf_store) weights_free_gguf(gguf_store);
             if (is_gguf) gguf_header_free(&gguf_hdr);
+            src_model_close(src);
             mapped_file_close(&mf);
             threadpool_destroy(tp);
             return 1;
@@ -1395,8 +1402,14 @@ int main(int argc, char **argv) {
             api_ctx.server_config.prm_model = pb ? pb + 1 : args.prm_path;
         }
         {
-            const char *base = strrchr(args.model_path, '/');
-            api_ctx.server_config.model_id = strdup(base ? base + 1 : args.model_path);
+            /* A directory's id is its name: "dir/" ends in a slash. */
+            char *mp = strdup(args.model_path);
+            size_t ml = mp ? strlen(mp) : 0;
+            while (ml > 1 && mp[ml - 1] == '/') mp[--ml] = '\0';
+            const char *base = mp ? strrchr(mp, '/') : NULL;
+            api_ctx.server_config.model_id = mp ? strdup(base ? base + 1 : mp) : NULL;
+            free(mp);
+            api_ctx.server_config.model_source = src_kind_name(src_kind);
         }
         if (args.ui_title) api_ctx.server_config.ui_title = strdup(args.ui_title);
         api_ctx.server_config.ui_logo = args.ui_logo;
@@ -1556,6 +1569,7 @@ cleanup_after_run:
     weights_free_pointers(&w);
     if (gguf_store) weights_free_gguf(gguf_store);
     if (is_gguf) gguf_header_free(&gguf_hdr);
+    src_model_close(src);
     mapped_file_close(&mf);
     threadpool_destroy(tp);
 

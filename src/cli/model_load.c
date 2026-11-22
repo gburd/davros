@@ -28,27 +28,25 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
                * of this codebase's loader-style functions and in case a future weight
                * format needs it; not a dead parameter to remove. */
 
-    if (mapped_file_open(&out->mf, model_path) != TN_OK) {
-        fprintf(stderr, "Failed to map model file: %s\n", model_path);
-        return TN_ERR_FILE_OPEN;
-    }
-
-    if (is_primary) printf("Model format: GGUF\n");
-
-    /* 2026-11-10: each failure below returned TN_ERR_INVALID_ARGS, so the
-     * user read "Invalid arguments" for a malformed or unsupported file. */
-    TernaryError err = gguf_read_header(&out->gguf_hdr, out->mf.data, out->mf.size);
+    /* A .gguf file or a Hugging Face directory (core/src_tensor.h); either
+     * way the rest of the load reads a GGUF-shaped header. */
+    TernaryError err = src_model_open(&out->src, model_path);
     if (err != TN_OK) {
-        fprintf(stderr, "Failed to parse GGUF header.\n");
-        gguf_header_free(&out->gguf_hdr);
-        mapped_file_close(&out->mf);
+        fprintf(stderr, "Failed to open model: %s\n", model_path);
         return err;
     }
+    src_model_take_header(out->src, &out->gguf_hdr);
+    out->src_kind = src_model_kind(out->src);
+    out->src_bytes = src_model_bytes(out->src);
+    if (is_primary) printf("Model format: %s\n", out->src_kind == SRC_KIND_GGUF ? "GGUF"
+                                                   : "safetensors (Hugging Face directory)");
+
     err = config_from_gguf(&out->config, &out->gguf_hdr);
     if (err != TN_OK) {
         fprintf(stderr, "Failed to read config from GGUF metadata.\n");
         gguf_header_free(&out->gguf_hdr);
-        mapped_file_close(&out->mf);
+        src_model_close(out->src);
+        out->src = NULL;
         return err;
     }
     if (is_primary) config_print(&out->config);
@@ -64,7 +62,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
         if (err != TN_OK) {
             fprintf(stderr, "Failed to read MoE config from GGUF.\n");
             gguf_header_free(&out->gguf_hdr);
-            mapped_file_close(&out->mf);
+            src_model_close(out->src);
+            out->src = NULL;
             return err;
         }
         if (is_primary && (out->moe_config.is_moe || out->moe_config.has_mla ||
@@ -76,7 +75,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
     if (weights_alloc_pointers(&out->weights, &out->config) != TN_OK) {
         fprintf(stderr, "Failed to allocate weight pointers.\n");
         gguf_header_free(&out->gguf_hdr);
-        mapped_file_close(&out->mf);
+        src_model_close(out->src);
+        out->src = NULL;
         return TN_ERR_OOM;
     }
     /* For MoE GGUF models (DeepSeek-V2), allocate per-layer/expert arrays. */
@@ -86,7 +86,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
             moe_weights_free(&out->weights, &out->moe_config);
             weights_free_pointers(&out->weights);
             gguf_header_free(&out->gguf_hdr);
-            mapped_file_close(&out->mf);
+            src_model_close(out->src);
+            out->src = NULL;
             return TN_ERR_OOM;
         }
     }
@@ -96,7 +97,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
         if (out->moe_config.is_moe) moe_weights_free(&out->weights, &out->moe_config);
         weights_free_pointers(&out->weights);
         gguf_header_free(&out->gguf_hdr);
-        mapped_file_close(&out->mf);
+        src_model_close(out->src);
+        out->src = NULL;
         return err;
     }
 
@@ -119,7 +121,7 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
      * loaded alongside it must not overwrite the profiler's ceiling display
      * with its own (much smaller) bytes/token. */
     if (is_primary) {
-        double per_tok = (double)out->mf.size;
+        double per_tok = (double)out->src_bytes;
         double cls_bytes = 0.0;
         const TnHardwareProfile *hp_m = tn_hardware_profile_get();
         if (out->weights.q35_is_q2_0_model) {
@@ -188,7 +190,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
         weights_free_pointers(&out->weights);
         if (out->gguf_store) weights_free_gguf(out->gguf_store);
         gguf_header_free(&out->gguf_hdr);
-        mapped_file_close(&out->mf);
+        src_model_close(out->src);
+        out->src = NULL;
         return TN_ERR_OOM;
     }
 
@@ -208,7 +211,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
         weights_free_pointers(&out->weights);
         if (out->gguf_store) weights_free_gguf(out->gguf_store);
         gguf_header_free(&out->gguf_hdr);
-        mapped_file_close(&out->mf);
+        src_model_close(out->src);
+        out->src = NULL;
         return TN_ERR_OOM;
     }
 
@@ -223,7 +227,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
             weights_free_pointers(&out->weights);
             if (out->gguf_store) weights_free_gguf(out->gguf_store);
             gguf_header_free(&out->gguf_hdr);
-            mapped_file_close(&out->mf);
+            src_model_close(out->src);
+            out->src = NULL;
             return TN_ERR_OOM;
         }
     }
@@ -238,7 +243,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
             weights_free_pointers(&out->weights);
             if (out->gguf_store) weights_free_gguf(out->gguf_store);
             gguf_header_free(&out->gguf_hdr);
-            mapped_file_close(&out->mf);
+            src_model_close(out->src);
+            out->src = NULL;
             return TN_ERR_OOM;
         }
     }
@@ -255,7 +261,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
             weights_free_pointers(&out->weights);
             if (out->gguf_store) weights_free_gguf(out->gguf_store);
             gguf_header_free(&out->gguf_hdr);
-            mapped_file_close(&out->mf);
+            src_model_close(out->src);
+            out->src = NULL;
             return TN_ERR_OOM;
         }
     }
@@ -272,7 +279,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
             weights_free_pointers(&out->weights);
             if (out->gguf_store) weights_free_gguf(out->gguf_store);
             gguf_header_free(&out->gguf_hdr);
-            mapped_file_close(&out->mf);
+            src_model_close(out->src);
+            out->src = NULL;
             return TN_ERR_OOM;
         }
     }
@@ -290,7 +298,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
             weights_free_pointers(&out->weights);
             if (out->gguf_store) weights_free_gguf(out->gguf_store);
             gguf_header_free(&out->gguf_hdr);
-            mapped_file_close(&out->mf);
+            src_model_close(out->src);
+            out->src = NULL;
             return TN_ERR_OOM;
         }
     }
@@ -300,13 +309,10 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
 
 void loaded_model_free(LoadedModel *m) {
     if (!m->state) {
-        /* Nothing beyond this was ever allocated (either load_gguf_model()
-         * never returned TN_OK, or this is a zero-initialized LoadedModel
-         * the caller never attempted to load into) -- but the mmap may
-         * still be open if a caller manually populated `mf` without going
-         * through load_gguf_model(). mapped_file_close() is itself safe on
-         * a zeroed MappedFile (see its own doc comment / 2026-09-22 fix). */
-        mapped_file_close(&m->mf);
+        /* Nothing beyond this was ever allocated (load_gguf_model() never
+         * returned TN_OK, or a zero-initialized LoadedModel). */
+        src_model_close(m->src);
+        m->src = NULL;
         return;
     }
 
@@ -325,5 +331,6 @@ void loaded_model_free(LoadedModel *m) {
     weights_free_pointers(&m->weights);
     if (m->gguf_store) weights_free_gguf(m->gguf_store);
     gguf_header_free(&m->gguf_hdr);
-    mapped_file_close(&m->mf);
+    src_model_close(m->src);
+    m->src = NULL;
 }

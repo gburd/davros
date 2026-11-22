@@ -53,6 +53,8 @@ static void model_meta(JsonBuf *jb, const ApiContext *ctx) {
     jb_raw(jb, ",");  jb_key(jb, "object");   jb_str(jb, "model");
     jb_raw(jb, ",");  jb_key(jb, "owned_by"); jb_str(jb, "davros");
     jb_raw(jb, ",");  jb_key(jb, "vision");   jb_bool(jb, vision_enabled(ctx));
+    jb_raw(jb, ",");  jb_key(jb, "source");
+    jb_str(jb, ctx && ctx->server_config.model_source ? ctx->server_config.model_source : "gguf");
     if (ctx && ctx->cfg) {
         const Config *c = ctx->cfg;
         jb_raw(jb, ","); jb_key(jb, "context_length"); jb_int(jb, c->seq_len);

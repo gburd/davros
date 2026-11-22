@@ -270,6 +270,9 @@ set(CORE_SOURCES
     src/core/gguf_reader.c
     src/core/gguf_i2s.c
     src/core/gguf_loader.c
+    src/core/safetensors.c
+    src/core/src_model.c
+    src/core/hf_config.c
     src/core/lora_load.c
 )
 
@@ -356,6 +359,7 @@ set(TOKENIZER_SOURCES
     src/tokenizer/pretokenize.c
     src/tokenizer/tokenizer_decode.c
     src/tokenizer/tokenizer_gguf.c
+    src/tokenizer/hf_tokenizer.c
     src/tokenizer/tokenizer_index.c
     src/tokenizer/unicode.c
     src/tokenizer/vocab_trie.c

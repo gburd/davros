@@ -89,6 +89,7 @@ typedef struct {
     GenerationParams gen_defaults;
     int              max_tokens_limit;
     char            *model_id;  /* reported by /v1/models; main.c sets the model file's basename */
+    const char      *model_source; /* "gguf" or "safetensors" (/v1/models "source"); NULL = gguf */
     char            *ui_title;  /* --ui-title: web UI brand name (default "davros") */
     int              ui_logo;   /* --ui-logo: 0 = ascii block wordmark of ui_title (default), 1 = text */
     int              prompt_cache; /* --prompt-cache on|off: default for KV prefix reuse (1) */

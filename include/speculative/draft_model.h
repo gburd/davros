@@ -22,7 +22,7 @@ typedef struct {
     TransformerWeights weights;
     MoEConfig moe_config;
     RunState *state;
-    MappedFile mf;
+    SrcModel  *src;   /* the model files (cli/model_load.h LoadedModel.src) */
     GGUFHeader gguf_hdr;
     GGUFWeightStore *gguf_store;
     Tokenizer tokenizer; /* best-effort; token-ID-level accept/reject only needs

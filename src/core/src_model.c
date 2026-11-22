@@ -1,0 +1,289 @@
+/*
+ * core/src_model.c: SrcModel (core/src_tensor.h), the GGUF backend and the
+ * plumbing the Hugging Face backend (core/hf_config.c,
+ * tokenizer/hf_tokenizer.c) builds on.
+ *
+ * Both backends hand out a GGUFHeader. For a GGUF file it is the file's own;
+ * for a Hugging Face directory it is built here: metadata entries under the
+ * keys convert_hf_to_gguf.py writes, tensors under GGUF names whose data
+ * points into the mapped safetensors shards, or (for the few tensors the
+ * GGUF holds in another layout: permuted attn_q/attn_k, rope_freqs) into
+ * buffers this SrcModel owns.
+ *
+ * NB: the loader calls mapped_file_release() (MADV_DONTNEED) on some tensors
+ * it has converted (token_embd, output). That is only safe on a file
+ * mapping, so those tensors must always point into a shard, never into an
+ * owned buffer; hf_config.c never converts them.
+ */
+#include "core/src_model_build.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+/* ── Ownership and metadata ──────────────────────────────────────────────── */
+
+void *src_own(SrcModel *m, void *buf) {
+    if (!buf) return NULL;
+    if (m->n_owned == m->cap_owned) {
+        size_t cap = m->cap_owned ? m->cap_owned * 2 : 64;
+        void **n = (void **)realloc(m->owned, cap * sizeof(void *));
+        if (!n) { free(buf); return NULL; }
+        m->owned = n;
+        m->cap_owned = cap;
+    }
+    m->owned[m->n_owned++] = buf;
+    return buf;
+}
+
+/* The next free metadata entry with key set, or NULL (with a message). */
+static GGUFMeta *meta_new(SrcModel *m, const char *key, GGUFValType t) {
+    GGUFHeader *h = m->hdr;
+    if (h->n_meta >= GGUF_MAX_META_KEYS || strlen(key) >= GGUF_MAX_KEY_LEN) {
+        fprintf(stderr, "[src] metadata table full (or key too long) at '%s'\n", key);
+        return NULL;
+    }
+    GGUFMeta *e = &h->meta[h->n_meta++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->key, sizeof(e->key), "%s", key);
+    e->val_type = t;
+    return e;
+}
+
+int src_meta_u32(SrcModel *m, const char *key, uint32_t v) {
+    GGUFMeta *e = meta_new(m, key, GGUF_VAL_UINT32);
+    if (!e) return -1;
+    e->val.u32 = v;
+    return 0;
+}
+
+int src_meta_f32(SrcModel *m, const char *key, float v) {
+    GGUFMeta *e = meta_new(m, key, GGUF_VAL_FLOAT32);
+    if (!e) return -1;
+    e->val.f32 = v;
+    return 0;
+}
+
+int src_meta_bool(SrcModel *m, const char *key, int v) {
+    GGUFMeta *e = meta_new(m, key, GGUF_VAL_BOOL);
+    if (!e) return -1;
+    e->val.boolean = (uint8_t)(v != 0);
+    return 0;
+}
+
+int src_meta_str(SrcModel *m, const char *key, const char *s) {
+    size_t n = strlen(s);
+    char *c = (char *)malloc(n + 1);
+    if (!c) return -1;
+    memcpy(c, s, n + 1);
+    GGUFMeta *e = meta_new(m, key, GGUF_VAL_STRING);
+    if (!e) { free(c); return -1; }
+    /* Freed by gguf_header_free, as the reader's own copies are. */
+    e->val.string.str = c;
+    e->val.string.len = n;
+    if (strcmp(key, "general.architecture") == 0)
+        snprintf(m->hdr->arch, sizeof(m->hdr->arch), "%s", s);
+    return 0;
+}
+
+int src_meta_array(SrcModel *m, const char *key, GGUFValType elem_type, const void *data,
+                   uint64_t count) {
+    GGUFMeta *e = meta_new(m, key, GGUF_VAL_ARRAY);
+    if (!e) return -1;
+    e->val.array.elem_type = elem_type;
+    e->val.array.count = count;
+    e->val.array.data = data;
+    return 0;
+}
+
+int src_strarr_push(SrcStrArray *a, const char *s, size_t len) {
+    if (a->n + 8 + len > a->cap) {
+        size_t cap = (a->n + 8 + len) * 2 + 4096;
+        uint8_t *n = (uint8_t *)realloc(a->b, cap);
+        if (!n) return -1;
+        a->b = n;
+        a->cap = cap;
+    }
+    uint64_t l = len;
+    memcpy(a->b + a->n, &l, 8);  /* little-endian host (gguf_reader refuses others) */
+    memcpy(a->b + a->n + 8, s, len);
+    a->n += 8 + len;
+    a->count++;
+    return 0;
+}
+
+int src_tensor_add(SrcModel *m, const char *name, int dtype, int n_dims, const uint64_t *dims,
+                   const void *data, size_t size_bytes) {
+    GGUFHeader *h = m->hdr;
+    if (h->n_tensors >= GGUF_MAX_TENSORS || strlen(name) >= GGUF_MAX_KEY_LEN ||
+        n_dims < 1 || n_dims > 4) {
+        fprintf(stderr, "[src] cannot add tensor '%s' (table full, name too long or bad dims)\n",
+                name);
+        return -1;
+    }
+    GGUFTensor *t = &h->tensors[h->n_tensors++];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->n_dims = (uint32_t)n_dims;
+    for (int i = 0; i < 4; i++) t->dims[i] = i < n_dims ? dims[i] : 1;
+    t->type = (GGUFType)dtype;
+    t->data = data;
+    t->size_bytes = size_bytes;
+    return 0;
+}
+
+/* ── Files ───────────────────────────────────────────────────────────────── */
+
+char *src_read_file(const char *path, size_t max, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *buf = NULL;
+    long sz = -1;
+    if (fseek(f, 0, SEEK_END) == 0) sz = ftell(f);
+    if (sz >= 0 && (size_t)sz <= max && fseek(f, 0, SEEK_SET) == 0) {
+        buf = (char *)malloc((size_t)sz + 1);
+        if (buf && fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); buf = NULL; }
+        if (buf) { buf[sz] = '\0'; *len = (size_t)sz; }
+    } else if (sz >= 0) {
+        fprintf(stderr, "[src] %s is larger than %zu bytes\n", path, max);
+    }
+    fclose(f);
+    return buf;
+}
+
+JsonValue *src_read_json(const char *path, int quiet_missing) {
+    size_t len = 0;
+    char *text = src_read_file(path, 512u * 1024u * 1024u, &len);
+    if (!text) {
+        if (!quiet_missing || errno != ENOENT)
+            fprintf(stderr, "[src] cannot read %s\n", path);
+        return NULL;
+    }
+    char err[160] = "";
+    JsonValue *v = json_value_parse(text, len, NULL, err, sizeof(err));
+    free(text);
+    if (!v) fprintf(stderr, "[src] %s is not valid JSON: %s\n", path, err);
+    return v;
+}
+
+int src_path_is_dir(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int has_suffix(const char *s, const char *suf) {
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && strcmp(s + a - b, suf) == 0;
+}
+
+size_t src_path_bytes(const char *path) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return (size_t)st.st_size;
+    size_t total = 0;
+    DIR *d = opendir(path);
+    struct dirent *de;
+    while (d && (de = readdir(d)) != NULL) {
+        char p[4096];
+        if (!has_suffix(de->d_name, ".safetensors")) continue;
+        snprintf(p, sizeof(p), "%s/%s", path, de->d_name);
+        if (stat(p, &st) == 0) total += (size_t)st.st_size;
+    }
+    if (d) closedir(d);
+    return total;
+}
+
+/* ── Open / close ────────────────────────────────────────────────────────── */
+
+static TernaryError open_gguf(SrcModel *m, const char *path) {
+    TernaryError e = mapped_file_open(&m->mf, path);
+    if (e != TN_OK) {
+        fprintf(stderr, "Failed to map model file: %s\n", path);
+        return e;
+    }
+    m->bytes = m->mf.size;
+    return gguf_read_header(m->hdr, m->mf.data, m->mf.size);
+}
+
+static TernaryError open_hf(SrcModel *m, const char *dir) {
+    char p[4096];
+    snprintf(p, sizeof(p), "%s/config.json", dir);
+    JsonValue *cfg = src_read_json(p, 0);
+    if (!cfg || cfg->type != JV_OBJ) {
+        fprintf(stderr, "[src] %s: a Hugging Face model directory needs a config.json object\n",
+                dir);
+        json_value_free(cfg);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    m->hdr->version = 3;
+    m->hdr->alignment = GGUF_DEFAULT_ALIGNMENT;
+    TernaryError e = hf_config_build(m, dir, cfg);
+    if (e == TN_OK) {
+        const JsonValue *vs = json_value_get(cfg, "vocab_size");
+        int vocab = vs && vs->type == JV_NUM ? atoi(vs->s) : 0;
+        e = hf_tokenizer_build(m, dir, cfg, vocab, m->hdr->arch);
+    }
+    json_value_free(cfg);
+    return e;
+}
+
+TernaryError src_model_open(SrcModel **out, const char *path) {
+    *out = NULL;
+    SrcModel *m = (SrcModel *)calloc(1, sizeof(*m));
+    if (!m) return TN_ERR_OOM;
+    m->mf.fd = -1;
+    m->hdr = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    if (!m->hdr) { free(m); return TN_ERR_OOM; }
+    m->kind = src_path_is_dir(path) ? SRC_KIND_SAFETENSORS : SRC_KIND_GGUF;
+    TernaryError e = m->kind == SRC_KIND_GGUF ? open_gguf(m, path) : open_hf(m, path);
+    if (e != TN_OK) {
+        src_model_close(m);
+        return e;
+    }
+    *out = m;
+    return TN_OK;
+}
+
+void src_model_close(SrcModel *m) {
+    if (!m) return;
+    if (m->hdr && !m->hdr_taken) gguf_header_free(m->hdr);
+    free(m->hdr);
+    for (int i = 0; i < m->n_shards; i++) st_close(&m->shards[i]);
+    free(m->shards);
+    for (size_t i = 0; i < m->n_owned; i++) free(m->owned[i]);
+    free(m->owned);
+    mapped_file_close(&m->mf);
+    free(m);
+}
+
+/* ── Accessors ───────────────────────────────────────────────────────────── */
+
+SrcKind src_model_kind(const SrcModel *m) { return m->kind; }
+
+const char *src_kind_name(SrcKind k) { return k == SRC_KIND_SAFETENSORS ? "safetensors" : "gguf"; }
+
+const GGUFHeader *src_model_header(const SrcModel *m) { return m->hdr; }
+
+size_t src_model_bytes(const SrcModel *m) { return m->bytes; }
+
+size_t src_model_n_tensors(const SrcModel *m) { return (size_t)m->hdr->n_tensors; }
+
+int src_model_tensor(const SrcModel *m, size_t i, SrcTensor *out) {
+    if (i >= (size_t)m->hdr->n_tensors) return -1;
+    const GGUFTensor *t = &m->hdr->tensors[i];
+    out->name = t->name;
+    out->dtype = (int)t->type;
+    out->n_dims = (int)t->n_dims;
+    for (int k = 0; k < 4; k++) out->dims[k] = k < (int)t->n_dims ? t->dims[k] : 1;
+    out->data = t->data;
+    out->size_bytes = t->size_bytes;
+    return 0;
+}
+
+void src_model_take_header(SrcModel *m, GGUFHeader *out) {
+    memcpy(out, m->hdr, sizeof(*out));
+    m->hdr_taken = 1;
+}

@@ -40,7 +40,7 @@ TernaryError draft_model_load(DraftModel *dm, const char *draft_model_path,
     dm->weights     = lm.weights;
     dm->moe_config  = lm.moe_config;
     dm->state       = lm.state;
-    dm->mf          = lm.mf;
+    dm->src         = lm.src;
     dm->gguf_hdr    = lm.gguf_hdr;
     dm->gguf_store  = lm.gguf_store;
 
@@ -69,7 +69,7 @@ void draft_model_free(DraftModel *dm) {
     lm.weights    = dm->weights;
     lm.moe_config = dm->moe_config;
     lm.state      = dm->state;
-    lm.mf         = dm->mf;
+    lm.src        = dm->src;
     lm.gguf_hdr   = dm->gguf_hdr;
     lm.gguf_store = dm->gguf_store;
     loaded_model_free(&lm);

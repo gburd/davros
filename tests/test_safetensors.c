@@ -1,0 +1,338 @@
+/*
+ * test_safetensors.c: the safetensors header parser refuses hostile headers
+ * (core/safetensors.h), and a Hugging Face directory reads as the GGUF of it
+ * (core/src_tensor.h): GGUF names and keys, dims reversed, norms as F32,
+ * llama attn_q/attn_k rows permuted as convert_hf_to_gguf.py does, the
+ * tokenizer metadata, shards, and refusal of an unsupported dtype or
+ * model_type.
+ */
+#include "core/safetensors.h"
+#include "core/src_tensor.h"
+#include "core/gguf_reader.h"
+#include "test_harness.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ── Building safetensors bytes ──────────────────────────────────────────── */
+
+/* 8-byte length, json padded with spaces to a multiple of 8 (as the
+ * safetensors writer does), then data_len bytes of data. Heap; *n its size. */
+static uint8_t *st_bytes(const char *json, const void *data, size_t data_len, size_t *n) {
+    size_t jl = strlen(json), hl = (jl + 7) & ~(size_t)7;
+    *n = 8 + hl + data_len;
+    uint8_t *b = (uint8_t *)calloc(1, *n + 1);
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)((uint64_t)hl >> (8 * i));
+    memset(b + 8, ' ', hl);
+    memcpy(b + 8, json, jl);
+    if (data_len) memcpy(b + 8 + hl, data, data_len);
+    return b;
+}
+
+/* st_parse of json + data_len zero bytes; TN_OK or the error. */
+static TernaryError parse_json(const char *json, size_t data_len) {
+    uint8_t zero[64] = {0};
+    size_t n;
+    uint8_t *b = st_bytes(json, zero, data_len, &n);
+    StFile f;
+    memset(&f, 0, sizeof(f));
+    TernaryError e = st_parse(&f, b, n, "test");
+    free(f.e);
+    free(b);
+    return e;
+}
+
+static void test_valid_header(void) {
+    float d[6] = {1, 2, 3, 4, 5, 6};
+    size_t n;
+    uint8_t *b = st_bytes("{\"__metadata__\":{\"format\":\"pt\"},"
+                          "\"a\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[0,24]}}",
+                          d, sizeof(d), &n);
+    StFile f;
+    memset(&f, 0, sizeof(f));
+    TEST_ASSERT_EQ(st_parse(&f, b, n, "t"), TN_OK, "valid header parses");
+    TEST_ASSERT_EQ(f.n, 1, "metadata entry skipped");
+    TEST_ASSERT(f.n == 1 && f.e[0].shape[0] == 2 && f.e[0].shape[1] == 3 && f.e[0].n_dims == 2,
+                "shape read in file order");
+    TEST_ASSERT(f.n == 1 && f.e[0].dtype == GGUF_TYPE_F32 && f.e[0].size_bytes == 24, "dtype, size");
+    float x;
+    if (f.n == 1) memcpy(&x, (const uint8_t *)f.e[0].data + 20, 4);
+    TEST_ASSERT(f.n == 1 && x == 6.0f, "data points at the tensor bytes");
+    free(f.e);
+    free(b);
+}
+
+static void test_hostile_headers(void) {
+    /* Header length past the file / past the 100 MB cap / too short. */
+    uint8_t b[16] = {0};
+    StFile f;
+    memset(&f, 0, sizeof(f));
+    b[0] = 0xff; b[1] = 0xff; b[7] = 0x7f;
+    TEST_ASSERT(st_parse(&f, b, sizeof(b), "t") != TN_OK, "huge header length refused");
+    b[0] = 100; b[1] = 0; b[7] = 0;
+    TEST_ASSERT(st_parse(&f, b, sizeof(b), "t") != TN_OK, "header past the file refused");
+    TEST_ASSERT(st_parse(&f, b, 5, "t") != TN_OK, "file shorter than 8 bytes refused");
+    TEST_ASSERT(parse_json("[1,2]", 0) != TN_OK, "non-object header refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]", 8) != TN_OK,
+                "truncated JSON refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"I64\",\"shape\":[1],\"data_offsets\":[0,8]}}", 8) != TN_OK,
+                "unsupported dtype refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,8]}}", 8) != TN_OK,
+                "range shorter than the shape refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,16]}}", 8) != TN_OK,
+                "range past the data refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,0]}}", 8) != TN_OK,
+                "reversed range refused");
+    /* 2^32 * 2^32 elements wraps a 64-bit count; 2^62 F32 elements wrap the byte size. */
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[4294967296,4294967296],"
+                           "\"data_offsets\":[0,0]}}", 0) != TN_OK, "element count overflow refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[4611686018427387904],"
+                           "\"data_offsets\":[0,0]}}", 0) != TN_OK, "byte size overflow refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[1,1,1,1,1],\"data_offsets\":[0,4]}}", 4) != TN_OK,
+                "more than 4 dims refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[-1],\"data_offsets\":[0,4]}}", 4) != TN_OK,
+                "negative dim refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[1.5],\"data_offsets\":[0,4]}}", 4) != TN_OK,
+                "fractional dim refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[1]}}", 4) != TN_OK,
+                "missing data_offsets refused");
+    TEST_ASSERT(parse_json("{\"a\":5}", 0) != TN_OK, "non-object entry refused");
+}
+
+/* ── A synthetic Hugging Face directory ──────────────────────────────────── */
+
+static void write_file(const char *dir, const char *name, const void *b, size_t n) {
+    char p[1024];
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    FILE *f = fopen(p, "wb");
+    if (f) { fwrite(b, 1, n, f); fclose(f); }
+}
+
+static void write_text(const char *dir, const char *name, const char *s) {
+    write_file(dir, name, s, strlen(s));
+}
+
+/* BF16 of small integers (exact). */
+static uint16_t bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return (uint16_t)(u >> 16);
+}
+
+/* A llama model: dim 4, 2 heads of 2, 1 KV head, ffn 4, vocab 8, 1 layer;
+ * every weight element is its index within the tensor (BF16). */
+#define TD 4
+static const char *k_names[] = {
+    "model.embed_tokens.weight", "model.norm.weight", "model.layers.0.input_layernorm.weight",
+    "model.layers.0.post_attention_layernorm.weight", "model.layers.0.self_attn.q_proj.weight",
+    "model.layers.0.self_attn.k_proj.weight", "model.layers.0.self_attn.v_proj.weight",
+    "model.layers.0.self_attn.o_proj.weight", "model.layers.0.mlp.gate_proj.weight",
+    "model.layers.0.mlp.up_proj.weight", "model.layers.0.mlp.down_proj.weight",
+};
+static const int k_rows[] = { 8, 4, 4, 4, 4, 2, 2, 4, 4, 4, 4 };
+static const int k_cols[] = { 4, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4 };
+
+/* Writes the safetensors of tensors [lo, hi) to name; dtype "BF16" unless bad_dtype. */
+static void write_shard(const char *dir, const char *name, int lo, int hi, const char *dtype) {
+    char json[4096] = "{";
+    uint16_t data[512];
+    size_t off = 0;
+    for (int t = lo; t < hi; t++) {
+        int n = k_rows[t] * (k_cols[t] ? k_cols[t] : 1);
+        for (int i = 0; i < n; i++) data[off / 2 + (size_t)i] = bf16((float)i);
+        char e[256];
+        if (k_cols[t])
+            snprintf(e, sizeof(e), "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%d,%d],\"data_offsets\":[%zu,%zu]}",
+                     t > lo ? "," : "", k_names[t], dtype, k_rows[t], k_cols[t], off, off + 2 * (size_t)n);
+        else
+            snprintf(e, sizeof(e), "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%d],\"data_offsets\":[%zu,%zu]}",
+                     t > lo ? "," : "", k_names[t], dtype, k_rows[t], off, off + 2 * (size_t)n);
+        strcat(json, e);
+        off += 2 * (size_t)n;
+    }
+    strcat(json, "}");
+    size_t n;
+    uint8_t *b = st_bytes(json, data, off, &n);
+    write_file(dir, name, b, n);
+    free(b);
+}
+
+static const char *k_config =
+    "{\"architectures\":[\"LlamaForCausalLM\"],\"model_type\":\"llama\",\"hidden_size\":4,"
+    "\"intermediate_size\":4,\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+    "\"num_key_value_heads\":1,\"vocab_size\":8,\"rms_norm_eps\":1e-05,\"rope_theta\":10000,"
+    "\"max_position_embeddings\":64,\"tie_word_embeddings\":true,\"bos_token_id\":1,"
+    "\"eos_token_id\":2}";
+
+/* A byte-level BPE vocabulary of 6 + 2 added tokens. */
+static const char *k_tokenizer =
+    "{\"added_tokens\":[{\"id\":6,\"content\":\"<|im_start|>\",\"special\":true},"
+    "{\"id\":7,\"content\":\"<|im_end|>\",\"special\":true}],"
+    "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true},"
+    "\"post_processor\":{\"type\":\"ByteLevel\"},"
+    "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"ab\":2,\"\\u0120\":3,\"\\u0120a\":4,\"c\":5},"
+    "\"merges\":[[\"a\",\"b\"],\"\\u0120 a\"]}}";
+
+static const char *k_tok_config =
+    "{\"bos_token\":\"<|im_start|>\",\"eos_token\":\"<|im_end|>\","
+    "\"chat_template\":\"{{ messages }}\"}";
+
+/* A fresh directory under $TMPDIR. */
+static const char *make_dir(const char *name) {
+    const char *d = tn_test_tmp(name);
+    mkdir(d, 0700);
+    return d;
+}
+
+static void test_hf_directory(void) {
+    const char *dir = make_dir("davros_st_llama");
+    write_text(dir, "config.json", k_config);
+    write_text(dir, "tokenizer.json", k_tokenizer);
+    write_text(dir, "tokenizer_config.json", k_tok_config);
+    write_shard(dir, "model.safetensors", 0, 11, "BF16");
+    SrcModel *m = NULL;
+    TernaryError e = src_model_open(&m, dir);
+    TEST_ASSERT_EQ(e, TN_OK, "HF directory opens");
+    if (!m) return;
+    const GGUFHeader *h = src_model_header(m);
+    TEST_ASSERT_EQ(src_model_kind(m), SRC_KIND_SAFETENSORS, "kind");
+    TEST_ASSERT(strcmp(h->arch, "llama") == 0, "arch llama");
+    TEST_ASSERT_EQ(gguf_meta_u32(h, "llama.block_count", 0), 1u, "block_count");
+    TEST_ASSERT_EQ(gguf_meta_u32(h, "llama.attention.head_count_kv", 0), 1u, "head_count_kv");
+    TEST_ASSERT_EQ(gguf_meta_u32(h, "llama.attention.key_length", 0), 2u, "key_length");
+    TEST_ASSERT_EQ(gguf_meta_u32(h, "general.file_type", 99), 32u, "file_type BF16");
+    TEST_ASSERT_EQ(src_model_n_tensors(m), (size_t)11, "every tensor mapped");
+
+    const GGUFTensor *q = gguf_find_tensor(h, "blk.0.attn_q.weight");
+    TEST_ASSERT(q && q->type == GGUF_TYPE_BF16 && q->dims[0] == 4 && q->dims[1] == 4,
+                "attn_q: GGUF name, dims reversed, BF16 kept");
+    /* Heads 2 rows wide permute to themselves; test_llama_permute checks
+     * 4-row heads. */
+    const uint16_t *qd = q ? (const uint16_t *)q->data : NULL;
+    TEST_ASSERT(qd && qd[5] == bf16(5.0f), "attn_q data");
+    const GGUFTensor *n = gguf_find_tensor(h, "blk.0.attn_norm.weight");
+    TEST_ASSERT(n && n->type == GGUF_TYPE_F32 && n->n_dims == 1 && ((const float *)n->data)[3] == 3.0f,
+                "norm stored as F32");
+    TEST_ASSERT(!gguf_find_tensor(h, "output.weight"), "tied head: no output.weight");
+
+    SrcTensor st;
+    TEST_ASSERT(src_model_tensor(m, 0, &st) == 0 && st.name && st.data, "iterator");
+    TEST_ASSERT(src_model_tensor(m, 11, &st) == -1, "iterator end");
+
+    TEST_ASSERT_EQ(gguf_meta_array_count(h, "tokenizer.ggml.tokens"), 8u, "tokens");
+    TEST_ASSERT_EQ(gguf_meta_array_count(h, "tokenizer.ggml.merges"), 2u, "merges");
+    const char *pre = gguf_meta_str(h, "tokenizer.ggml.pre");
+    TEST_ASSERT(pre && strcmp(pre, "gpt-2") == 0, "pre-tokenizer named");
+    TEST_ASSERT_EQ(gguf_meta_u32(h, "tokenizer.ggml.bos_token_id", 99), 6u, "bos from added token");
+    TEST_ASSERT_EQ(gguf_meta_u32(h, "tokenizer.ggml.eos_token_id", 99), 7u, "eos from added token");
+    GGUFValType et;
+    const int32_t *tt = (const int32_t *)gguf_meta_array_data(h, "tokenizer.ggml.token_type", &et);
+    TEST_ASSERT(tt && et == GGUF_VAL_INT32 && tt[0] == 1 && tt[6] == 3, "token types");
+    /* Merge 0 is the [a, b] pair form. */
+    const uint8_t *mg = (const uint8_t *)gguf_meta_array_data(h, "tokenizer.ggml.merges", NULL);
+    TEST_ASSERT(mg && mg[0] == 3 && memcmp(mg + 8, "a b", 3) == 0, "pair merge joined by a space");
+    const GGUFMeta *ct = gguf_meta_find(h, "tokenizer.chat_template");
+    TEST_ASSERT(ct && strcmp(ct->val.string.str, "{{ messages }}") == 0, "chat template");
+    src_model_close(m);
+}
+
+/* attn_q of 1 head of 4 rows: GGUF row 2i+j is HF row j*2+i, i.e. HF rows
+ * [0,1,2,3] become [0,2,1,3]. */
+static void test_llama_permute(void) {
+    const char *dir = make_dir("davros_st_perm");
+    char cfg[1024];
+    snprintf(cfg, sizeof(cfg), "%s", k_config);
+    /* 1 head of width 4 (q 4 rows), 1 KV head (k 4 rows) */
+    char *p = strstr(cfg, "\"num_attention_heads\":2");
+    memcpy(p, "\"num_attention_heads\":1", strlen("\"num_attention_heads\":1"));
+    write_text(dir, "config.json", cfg);
+    char json[512];
+    uint16_t data[32];
+    for (int i = 0; i < 16; i++) data[i] = bf16((float)i);
+    for (int i = 0; i < 16; i++) data[16 + i] = bf16((float)(100 + i));
+    snprintf(json, sizeof(json),
+             "{\"model.layers.0.self_attn.q_proj.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],"
+             "\"data_offsets\":[0,32]},\"model.layers.0.self_attn.k_proj.weight\":{\"dtype\":"
+             "\"BF16\",\"shape\":[4,4],\"data_offsets\":[32,64]}}");
+    size_t n;
+    uint8_t *b = st_bytes(json, data, sizeof(data), &n);
+    write_file(dir, "model.safetensors", b, n);
+    free(b);
+    char tj[256];
+    snprintf(tj, sizeof(tj), "%s/tokenizer.json", dir);
+    unlink(tj);
+    SrcModel *m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "opens without a tokenizer");
+    if (!m) return;
+    const GGUFHeader *h = src_model_header(m);
+    const GGUFTensor *q = gguf_find_tensor(h, "blk.0.attn_q.weight");
+    const uint16_t *qd = q ? (const uint16_t *)q->data : NULL;
+    static const int want[4] = { 0, 2, 1, 3 };
+    int ok = qd != NULL;
+    for (int r = 0; ok && r < 4; r++) ok = qd[r * 4] == bf16((float)(want[r] * 4));
+    TEST_ASSERT(ok, "attn_q rows permuted [0,2,1,3]");
+    const GGUFTensor *k = gguf_find_tensor(h, "blk.0.attn_k.weight");
+    const uint16_t *kd = k ? (const uint16_t *)k->data : NULL;
+    ok = kd != NULL;
+    for (int r = 0; ok && r < 4; r++) ok = kd[r * 4 + 1] == bf16((float)(100 + want[r] * 4 + 1));
+    TEST_ASSERT(ok, "attn_k rows permuted by the KV heads");
+    src_model_close(m);
+}
+
+static void test_shards(void) {
+    const char *dir = make_dir("davros_st_shard");
+    write_text(dir, "config.json", k_config);
+    write_shard(dir, "model-00001-of-00002.safetensors", 0, 5, "BF16");
+    write_shard(dir, "model-00002-of-00002.safetensors", 5, 11, "BF16");
+    char idx[2048] = "{\"metadata\":{},\"weight_map\":{";
+    for (int t = 0; t < 11; t++) {
+        char e[160];
+        snprintf(e, sizeof(e), "%s\"%s\":\"model-0000%d-of-00002.safetensors\"", t ? "," : "",
+                 k_names[t], t < 5 ? 1 : 2);
+        strcat(idx, e);
+    }
+    strcat(idx, "}}");
+    write_text(dir, "model.safetensors.index.json", idx);
+    SrcModel *m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "sharded directory opens");
+    TEST_ASSERT(m && src_model_n_tensors(m) == 11, "tensors from both shards");
+    src_model_close(m);
+    write_text(dir, "model.safetensors.index.json",
+               "{\"weight_map\":{\"a\":\"../../etc/passwd\"}}");
+    m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "weight_map path outside the directory refused");
+}
+
+static void test_refusals(void) {
+    const char *dir = make_dir("davros_st_bad");
+    write_text(dir, "config.json", k_config);
+    write_shard(dir, "model.safetensors", 0, 11, "I8");
+    SrcModel *m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "I8 safetensors refused");
+    write_shard(dir, "model.safetensors", 0, 11, "BF16");
+    char cfg[1024];
+    snprintf(cfg, sizeof(cfg), "%s", k_config);
+    char *p = strstr(cfg, "\"llama\"");
+    memcpy(p, "\"bloom\"", 7);
+    write_text(dir, "config.json", cfg);
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "unknown model_type refused");
+    write_text(dir, "config.json", "{\"model_type\":\"llama\",\"hidden_size\":4}");
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "incomplete config refused");
+    write_text(dir, "config.json", "[1]");
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "non-object config refused");
+}
+
+int main(void) {
+    printf("=== safetensors / Hugging Face source tests ===\n");
+    RUN_TEST(test_valid_header);
+    RUN_TEST(test_hostile_headers);
+    RUN_TEST(test_hf_directory);
+    RUN_TEST(test_llama_permute);
+    RUN_TEST(test_shards);
+    RUN_TEST(test_refusals);
+    TEST_SUMMARY();
+}

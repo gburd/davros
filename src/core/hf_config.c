@@ -1,0 +1,400 @@
+/*
+ * core/hf_config.c: a Hugging Face checkpoint's config.json and safetensors
+ * shards as GGUF metadata and GGUF-named tensors (core/src_model_build.h).
+ *
+ * What is written follows llama.cpp's convert_hf_to_gguf.py (conversion/
+ * base.py TextModel.set_gguf_parameters, conversion/llama.py, qwen.py) and
+ * gguf-py's tensor_mapping.py, at llama.cpp 7d7f028:
+ *   - the <arch>.* keys from config.json;
+ *   - HF tensor names mapped to GGUF names, shapes reversed (dims[0]
+ *     innermost);
+ *   - 1-D tensors and norms as F32 (the converter stores them so);
+ *   - llama-family attn_q / attn_k rows permuted (LlamaModel.permute), since
+ *     the GGUF path runs llama with the NORM RoPE pair layout;
+ *   - Llama 3 "rope_type: llama3" scaling as an F32 rope_freqs.weight
+ *     (LlamaModel.generate_extra_tensors).
+ * Architectures: llama (SmolLM2, Llama 3.x), mistral (converted as llama),
+ * qwen2, qwen3. Others are refused by name.
+ */
+#include "core/src_model_build.h"
+#include "core/f16.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ── config.json values ──────────────────────────────────────────────────── */
+
+static const JsonValue *cfg_get(const JsonValue *cfg, const char *key) {
+    const JsonValue *v = json_value_get(cfg, key);
+    return v && v->type != JV_NULL ? v : NULL;
+}
+
+/* An integer member, or def when absent or not a number. */
+static long cfg_int(const JsonValue *cfg, const char *key, long def) {
+    const JsonValue *v = cfg_get(cfg, key);
+    return v && v->type == JV_NUM ? strtol(v->s, NULL, 10) : def;
+}
+
+static double cfg_num(const JsonValue *cfg, const char *key, double def) {
+    const JsonValue *v = cfg_get(cfg, key);
+    return v && v->type == JV_NUM ? strtod(v->s, NULL) : def;
+}
+
+/* ── Architectures ───────────────────────────────────────────────────────── */
+
+typedef struct {
+    const char *model_type;  /* config.json "model_type" */
+    const char *arch;        /* GGUF general.architecture */
+    int         permute_qk;  /* llama family: undo HF's RoPE row order */
+} HfArch;
+
+static const HfArch k_archs[] = {
+    { "llama",   "llama", 1 },
+    { "mistral", "llama", 1 },
+    { "qwen2",   "qwen2", 0 },
+    { "qwen3",   "qwen3", 0 },
+    { NULL, NULL, 0 }
+};
+
+static const HfArch *hf_arch_find(const char *model_type) {
+    for (int i = 0; k_archs[i].model_type; i++)
+        if (strcmp(k_archs[i].model_type, model_type) == 0) return &k_archs[i];
+    return NULL;
+}
+
+/* ── Tensor names ────────────────────────────────────────────────────────── */
+
+/* HF name -> GGUF name into out (cap bytes). 1 when mapped, 0 when the name
+ * is one the converter drops (rotary_emb.inv_freq), -1 when unknown. */
+static int hf_tensor_name(const char *hf, char *out, size_t cap) {
+    static const struct { const char *hf, *gguf; } top[] = {
+        { "model.embed_tokens.weight", "token_embd.weight" },
+        { "model.norm.weight",         "output_norm.weight" },
+        { "lm_head.weight",            "output.weight" },
+    };
+    static const struct { const char *hf, *gguf; } layer[] = {
+        { "input_layernorm.weight",          "attn_norm.weight" },
+        { "post_attention_layernorm.weight", "ffn_norm.weight" },
+        { "self_attn.q_proj.weight",         "attn_q.weight" },
+        { "self_attn.k_proj.weight",         "attn_k.weight" },
+        { "self_attn.v_proj.weight",         "attn_v.weight" },
+        { "self_attn.q_proj.bias",           "attn_q.bias" },
+        { "self_attn.k_proj.bias",           "attn_k.bias" },
+        { "self_attn.v_proj.bias",           "attn_v.bias" },
+        { "self_attn.o_proj.weight",         "attn_output.weight" },
+        { "self_attn.q_norm.weight",         "attn_q_norm.weight" },
+        { "self_attn.k_norm.weight",         "attn_k_norm.weight" },
+        { "mlp.gate_proj.weight",            "ffn_gate.weight" },
+        { "mlp.up_proj.weight",              "ffn_up.weight" },
+        { "mlp.down_proj.weight",            "ffn_down.weight" },
+    };
+    for (size_t i = 0; i < sizeof(top) / sizeof(top[0]); i++)
+        if (strcmp(hf, top[i].hf) == 0) { snprintf(out, cap, "%s", top[i].gguf); return 1; }
+    const char *pre = "model.layers.";
+    if (strncmp(hf, pre, strlen(pre)) != 0) return -1;
+    char *end = NULL;
+    long l = strtol(hf + strlen(pre), &end, 10);
+    if (end == hf + strlen(pre) || *end != '.' || l < 0 || l > 100000) return -1;
+    const char *rest = end + 1;
+    if (strstr(rest, "rotary_emb.inv_freq")) return 0;
+    for (size_t i = 0; i < sizeof(layer) / sizeof(layer[0]); i++)
+        if (strcmp(rest, layer[i].hf) == 0) {
+            snprintf(out, cap, "blk.%ld.%s", l, layer[i].gguf);
+            return 1;
+        }
+    return -1;
+}
+
+/* ── Element conversion ──────────────────────────────────────────────────── */
+
+static float elem_f32(const void *data, int dtype, size_t i) {
+    const uint8_t *b = (const uint8_t *)data;
+    if (dtype == GGUF_TYPE_F32) { float f; memcpy(&f, b + 4 * i, 4); return f; }
+    uint16_t h;
+    memcpy(&h, b + 2 * i, 2);
+    if (dtype == GGUF_TYPE_F16) return tn_f16_to_f32(h);
+    uint32_t bits = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+/* An F32 copy of n elements (owned by m), or NULL. */
+static float *to_f32(SrcModel *m, const void *data, int dtype, size_t n) {
+    float *f = (float *)src_own(m, malloc(n ? n * sizeof(float) : 1));
+    if (!f) return NULL;
+    for (size_t i = 0; i < n; i++) f[i] = elem_f32(data, dtype, i);
+    return f;
+}
+
+/* convert_hf_to_gguf.py LlamaModel.permute: the rows of each head (hd of
+ * them) go from [half 0 | half 1] to interleaved pairs, i.e. GGUF row
+ * h*hd + 2i + j is HF row h*hd + j*hd/2 + i. rows x row_bytes, owned by m. */
+static void *permute_rows(SrcModel *m, const void *data, uint64_t rows, size_t row_bytes,
+                          int n_head) {
+    if (n_head <= 0 || rows % (uint64_t)(2 * n_head) != 0) return NULL;
+    const uint64_t hd = rows / (uint64_t)n_head, half = hd / 2;
+    uint8_t *out = (uint8_t *)src_own(m, malloc((size_t)rows * row_bytes));
+    if (!out) return NULL;
+    const uint8_t *in = (const uint8_t *)data;
+    for (uint64_t h = 0; h < (uint64_t)n_head; h++)
+        for (uint64_t i = 0; i < half; i++)
+            for (uint64_t j = 0; j < 2; j++)
+                memcpy(out + (size_t)(h * hd + 2 * i + j) * row_bytes,
+                       in + (size_t)(h * hd + j * half + i) * row_bytes, row_bytes);
+    return out;
+}
+
+static size_t dtype_size(int dtype) { return dtype == GGUF_TYPE_F32 ? 4 : 2; }
+
+/* ── Shards ──────────────────────────────────────────────────────────────── */
+
+/* Opens the shard files: those model.safetensors.index.json's weight_map
+ * names (each once), or model.safetensors. */
+static TernaryError open_shards(SrcModel *m, const char *dir) {
+    char p[4096];
+    snprintf(p, sizeof(p), "%s/model.safetensors.index.json", dir);
+    JsonValue *idx = src_read_json(p, 1);
+    const JsonValue *wm = idx ? json_value_get(idx, "weight_map") : NULL;
+    if (idx && (!wm || wm->type != JV_OBJ)) {
+        fprintf(stderr, "[hf] %s has no weight_map object\n", p);
+        json_value_free(idx);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    int want = wm ? wm->n : 1;
+    m->shards = (StFile *)calloc((size_t)(want > 0 ? want : 1), sizeof(StFile));
+    if (!m->shards) { json_value_free(idx); return TN_ERR_OOM; }
+    TernaryError e = TN_OK;
+    for (int i = 0; i < want && e == TN_OK; i++) {
+        const char *file = "model.safetensors";
+        if (wm) {
+            if (wm->v[i].type != JV_STR || strchr(wm->v[i].s, '/') || wm->v[i].s[0] == '.') {
+                fprintf(stderr, "[hf] weight_map entry '%s' is not a file name in %s\n",
+                        wm->keys[i], dir);
+                e = TN_ERR_INVALID_WEIGHTS;
+                break;
+            }
+            file = wm->v[i].s;
+            int seen = 0;
+            for (int k = 0; k < i && !seen; k++)
+                seen = wm->v[k].type == JV_STR && strcmp(wm->v[k].s, file) == 0;
+            if (seen) continue;
+        }
+        snprintf(p, sizeof(p), "%s/%s", dir, file);
+        e = st_open(&m->shards[m->n_shards], p);
+        if (e == TN_OK) m->bytes += m->shards[m->n_shards++].mf.size;
+    }
+    json_value_free(idx);
+    return e;
+}
+
+/* ── Metadata ────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    const HfArch *arch;
+    int n_head, n_head_kv, n_embd, n_layer, head_dim;
+} HfShape;
+
+/* rope_scaling (or rope_parameters): linear and yarn as rope.scaling.*,
+ * llama3 as the rope_freqs tensor (added by add_rope_freqs). */
+static int meta_rope_scaling(SrcModel *m, const JsonValue *rs, const char *arch) {
+    char k[160];
+    const JsonValue *t = rs ? json_value_get(rs, "rope_type") : NULL;
+    if (!t) t = rs ? json_value_get(rs, "type") : NULL;
+    if (!t || t->type != JV_STR) return 0;
+    double factor = cfg_num(rs, "factor", 0.0);
+    if ((strcmp(t->s, "linear") == 0 || strcmp(t->s, "yarn") == 0) && factor > 0.0) {
+        snprintf(k, sizeof(k), "%s.rope.scaling.type", arch);
+        if (src_meta_str(m, k, t->s)) return -1;
+        snprintf(k, sizeof(k), "%s.rope.scaling.factor", arch);
+        if (src_meta_f32(m, k, (float)factor)) return -1;
+        long orig = cfg_int(rs, "original_max_position_embeddings", 0);
+        snprintf(k, sizeof(k), "%s.rope.scaling.original_context_length", arch);
+        if (strcmp(t->s, "yarn") == 0 && orig > 0 && src_meta_u32(m, k, (uint32_t)orig)) return -1;
+        return 0;
+    }
+    if (strcmp(t->s, "llama3") == 0 || strcmp(t->s, "default") == 0) return 0;
+    fprintf(stderr, "[hf] rope scaling type '%s' is not supported\n", t->s);
+    return -1;
+}
+
+static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape *s,
+                               const char *dir) {
+    const char *a = s->arch->arch;
+    char k[160];
+    int bad = src_meta_str(m, "general.architecture", a);
+    const char *base = strrchr(dir, '/');
+    bad |= src_meta_str(m, "general.name", base && base[1] ? base + 1 : dir);
+#define KEY(suffix) (snprintf(k, sizeof(k), "%s." suffix, a), k)
+    bad |= src_meta_u32(m, KEY("block_count"), (uint32_t)s->n_layer);
+    long ctx = cfg_int(cfg, "max_position_embeddings", 0);
+    if (ctx > 0) bad |= src_meta_u32(m, KEY("context_length"), (uint32_t)ctx);
+    bad |= src_meta_u32(m, KEY("embedding_length"), (uint32_t)s->n_embd);
+    bad |= src_meta_u32(m, KEY("feed_forward_length"),
+                        (uint32_t)cfg_int(cfg, "intermediate_size", 0));
+    bad |= src_meta_u32(m, KEY("attention.head_count"), (uint32_t)s->n_head);
+    bad |= src_meta_u32(m, KEY("attention.head_count_kv"), (uint32_t)s->n_head_kv);
+    bad |= src_meta_f32(m, KEY("rope.freq_base"), (float)cfg_num(cfg, "rope_theta", 10000.0));
+    bad |= src_meta_f32(m, KEY("attention.layer_norm_rms_epsilon"),
+                        (float)cfg_num(cfg, "rms_norm_eps", 1e-5));
+    bad |= src_meta_u32(m, KEY("attention.key_length"), (uint32_t)s->head_dim);
+    bad |= src_meta_u32(m, KEY("attention.value_length"), (uint32_t)s->head_dim);
+    bad |= src_meta_u32(m, KEY("vocab_size"), (uint32_t)cfg_int(cfg, "vocab_size", 0));
+    if (s->arch->permute_qk) bad |= src_meta_u32(m, KEY("rope.dimension_count"), (uint32_t)s->head_dim);
+#undef KEY
+    const JsonValue *rs = cfg_get(cfg, "rope_scaling");
+    if (!rs) rs = cfg_get(cfg, "rope_parameters");
+    if (rs && rs->type == JV_OBJ && meta_rope_scaling(m, rs, a)) bad = 1;
+    return bad ? TN_ERR_INVALID_CONFIG : TN_OK;
+}
+
+/* LlamaModel.generate_extra_tensors for rope_type llama3: one F32 factor per
+ * rotary pair, in float32 as torch computes it. */
+static TernaryError add_rope_freqs(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
+    const JsonValue *rs = cfg_get(cfg, "rope_scaling");
+    if (!rs) rs = cfg_get(cfg, "rope_parameters");
+    const JsonValue *t = rs && rs->type == JV_OBJ ? json_value_get(rs, "rope_type") : NULL;
+    if (!t || !json_value_is_str(t, "llama3")) return TN_OK;
+    const float base = (float)cfg_num(cfg, "rope_theta", 10000.0);
+    const float factor = (float)cfg_num(rs, "factor", 8.0);
+    const float lo = (float)cfg_num(rs, "low_freq_factor", 1.0);
+    const float hi = (float)cfg_num(rs, "high_freq_factor", 4.0);
+    const float old = (float)cfg_num(rs, "original_max_position_embeddings", 8192.0);
+    const int n = s->head_dim / 2;
+    float *f = (float *)src_own(m, malloc((size_t)(n > 0 ? n : 1) * sizeof(float)));
+    if (!f) return TN_ERR_OOM;
+    const float lo_wl = old / lo, hi_wl = old / hi;
+    for (int i = 0; i < n; i++) {
+        float freq = 1.0f / powf(base, (float)(2 * i) / (float)s->head_dim);
+        float wl = 6.283185307179586f / freq;
+        if (wl < hi_wl) f[i] = 1.0f;
+        else if (wl > lo_wl) f[i] = factor;
+        else {
+            float smooth = (old / wl - lo) / (hi - lo);
+            f[i] = 1.0f / ((1.0f - smooth) / factor + smooth);
+        }
+    }
+    uint64_t dims[1] = { (uint64_t)n };
+    return src_tensor_add(m, "rope_freqs.weight", GGUF_TYPE_F32, 1, dims, f,
+                          (size_t)n * sizeof(float)) ? TN_ERR_INVALID_WEIGHTS : TN_OK;
+}
+
+/* ── Tensors ─────────────────────────────────────────────────────────────── */
+
+static int ends_with(const char *s, const char *suf) {
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && strcmp(s + a - b, suf) == 0;
+}
+
+/* One shard entry as a GGUF tensor. */
+static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s) {
+    char name[GGUF_MAX_KEY_LEN];
+    int r = hf_tensor_name(e->name, name, sizeof(name));
+    if (r == 0) return TN_OK;
+    if (r < 0) {
+        fprintf(stderr, "[hf] tensor '%s' has no GGUF mapping for %s\n", e->name,
+                s->arch->model_type);
+        return TN_ERR_UNSUPPORTED;
+    }
+    if (e->n_dims < 1) {
+        fprintf(stderr, "[hf] tensor '%s' is a scalar\n", e->name);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    uint64_t dims[4] = { 1, 1, 1, 1 };
+    size_t n = 1;
+    for (int i = 0; i < e->n_dims; i++) {
+        dims[i] = e->shape[e->n_dims - 1 - i];
+        n *= (size_t)dims[i];
+    }
+    const void *data = e->data;
+    int dtype = e->dtype;
+    const size_t esz = dtype_size(dtype);
+    /* The converter stores 1-D tensors and norms as F32. */
+    if (e->n_dims == 1 || ends_with(name, "_norm.weight")) {
+        data = to_f32(m, e->data, e->dtype, n);
+        dtype = GGUF_TYPE_F32;
+        if (!data) return TN_ERR_OOM;
+    } else if (s->arch->permute_qk &&
+               (ends_with(name, ".attn_q.weight") || ends_with(name, ".attn_k.weight"))) {
+        int heads = ends_with(name, ".attn_q.weight") ? s->n_head : s->n_head_kv;
+        data = permute_rows(m, e->data, dims[1], (size_t)dims[0] * esz, heads);
+        if (!data) {
+            fprintf(stderr, "[hf] tensor '%s' rows do not split into %d heads\n", e->name, heads);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+    } else if ((uintptr_t)data % esz != 0) {
+        /* The loader releases the pages of the embedding and the head after
+         * converting them (mapped_file_release), which an owned copy must
+         * never see (core/src_model.c). */
+        if (strcmp(name, "token_embd.weight") == 0 || strcmp(name, "output.weight") == 0) {
+            fprintf(stderr, "[hf] tensor '%s' data is not aligned to its element size\n", e->name);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        void *c = src_own(m, malloc(e->size_bytes));
+        if (!c) return TN_ERR_OOM;
+        memcpy(c, e->data, e->size_bytes);
+        data = c;
+    }
+    if (gguf_find_tensor(m->hdr, name)) {
+        fprintf(stderr, "[hf] tensor '%s' appears twice\n", e->name);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    return src_tensor_add(m, name, dtype, e->n_dims, dims, data, n * dtype_size(dtype))
+               ? TN_ERR_INVALID_WEIGHTS : TN_OK;
+}
+
+/* general.file_type of the matrices: 32 BF16, 1 F16, 0 F32 (llama_ftype). */
+static uint32_t file_type(const SrcModel *m) {
+    for (uint64_t i = 0; i < m->hdr->n_tensors; i++) {
+        const GGUFTensor *t = &m->hdr->tensors[i];
+        if (t->n_dims < 2) continue;
+        if (t->type == GGUF_TYPE_BF16) return 32;
+        if (t->type == GGUF_TYPE_F16) return 1;
+    }
+    return 0;
+}
+
+/* ── Entry ───────────────────────────────────────────────────────────────── */
+
+static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
+    const JsonValue *mt = cfg_get(cfg, "model_type");
+    if (!mt || mt->type != JV_STR) {
+        fprintf(stderr, "[hf] config.json has no model_type\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    s->arch = hf_arch_find(mt->s);
+    if (!s->arch) {
+        fprintf(stderr, "[hf] model_type '%s' is not supported from safetensors yet (supported: "
+                        "llama, mistral, qwen2, qwen3); convert it to GGUF with llama.cpp's "
+                        "convert_hf_to_gguf.py\n", mt->s);
+        return TN_ERR_UNSUPPORTED;
+    }
+    s->n_embd = (int)cfg_int(cfg, "hidden_size", 0);
+    s->n_layer = (int)cfg_int(cfg, "num_hidden_layers", 0);
+    s->n_head = (int)cfg_int(cfg, "num_attention_heads", 0);
+    s->n_head_kv = (int)cfg_int(cfg, "num_key_value_heads", s->n_head);
+    s->head_dim = (int)cfg_int(cfg, "head_dim", s->n_head > 0 ? s->n_embd / s->n_head : 0);
+    if (s->n_embd <= 0 || s->n_layer <= 0 || s->n_head <= 0 || s->n_head_kv <= 0 ||
+        s->head_dim <= 0 || s->n_layer > 100000 || cfg_int(cfg, "vocab_size", 0) <= 0) {
+        fprintf(stderr, "[hf] config.json needs positive hidden_size, num_hidden_layers, "
+                        "num_attention_heads, num_key_value_heads and vocab_size\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    return TN_OK;
+}
+
+TernaryError hf_config_build(SrcModel *m, const char *dir, const JsonValue *cfg) {
+    HfShape s;
+    memset(&s, 0, sizeof(s));
+    TernaryError e = read_shape(&s, cfg);
+    if (e == TN_OK) e = open_shards(m, dir);
+    for (int i = 0; e == TN_OK && i < m->n_shards; i++)
+        for (int j = 0; e == TN_OK && j < m->shards[i].n; j++)
+            e = add_tensor(m, &m->shards[i].e[j], &s);
+    if (e == TN_OK) e = add_rope_freqs(m, cfg, &s);
+    if (e == TN_OK) e = write_meta(m, cfg, &s, dir);
+    if (e == TN_OK && src_meta_u32(m, "general.file_type", file_type(m))) e = TN_ERR_INVALID_CONFIG;
+    return e;
+}

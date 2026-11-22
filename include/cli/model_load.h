@@ -8,6 +8,7 @@
 #include "core/gguf_reader.h"
 #include "core/moe_config.h"
 #include "core/run_state.h"
+#include "core/src_tensor.h"
 #include "core/weights.h"
 #include "memory/mapped_file.h"
 #include "threading/thread_pool.h"
@@ -27,13 +28,17 @@ typedef struct {
     TransformerWeights weights;
     MoEConfig moe_config;
     RunState *state;
-    MappedFile mf;
+    SrcModel *src;      /* the model's files (mapped .gguf, or the safetensors shards); the
+                           tensor data of gguf_hdr points into it */
+    SrcKind   src_kind;
+    size_t    src_bytes; /* bytes of the model's files */
     GGUFHeader gguf_hdr;
     GGUFWeightStore *gguf_store; /* NULL if weights_from_gguf() didn't need one */
 } LoadedModel;
 
 /**
- * Loads a GGUF model end-to-end. Native (raw ternary `.bin`) models are NOT
+ * Loads a GGUF model end-to-end; model_path may also name a Hugging Face
+ * checkpoint directory (core/src_tensor.h), read as the GGUF of it. Native (raw ternary `.bin`) models are NOT
  * handled here — that format has no speculative-decoding draft-model use
  * case (Phase 18 targets GGUF-only draft models), so main()'s existing
  * native-`.bin` branch stays as its own separate inline path.

@@ -8,6 +8,7 @@
 #include "math/rope.h"
 #include "distributed/dist_plan.h"
 #include "core/log.h"
+#include "core/src_tensor.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1135,7 +1136,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
      * BOS/EOS token IDs) and are loaded automatically via tokenizer_load_from_gguf(). */
     if (!args->tokenizer_path) {
         const char *mp = args->model_path ? args->model_path : "";
-        int is_gguf = (strstr(mp, ".gguf") != NULL);
+        int is_gguf = (strstr(mp, ".gguf") != NULL) || src_path_is_dir(mp);
         if (!is_gguf) {
             fprintf(stderr, "Warning: --tokenizer <path> not provided. "
                     "Text generation will fail without a vocabulary file.\n");
