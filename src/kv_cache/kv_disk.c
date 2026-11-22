@@ -27,17 +27,16 @@ typedef struct {
     uint64_t model_key;
     uint64_t kv_key;         /* KvDiskCkpt.kv_key */
     int32_t  n_layers, n_kv_heads, head_dim, n_tokens;
-    uint64_t text_len;
-    int32_t  reason, text_tokens;   /* text_tokens: leading tokens the text encodes */
+    int32_t  reason, pad;
     int64_t  created_s;
     uint64_t payload_off;
-    uint64_t meta_hash;      /* text, tokens and chunk table */
+    uint64_t meta_hash;      /* tokens and chunk table */
     double   hit_score;      /* decayed hit count as of hit_s */
     int64_t  hit_s;
 } KvDiskHeader;
 
-/* tests/test_kv_disk.c pokes the text at offset 104. */
-typedef char kv_disk_header_is_104_bytes[sizeof(KvDiskHeader) == 104 ? 1 : -1];
+/* tests/test_kv_disk.c pokes the tokens at offset 96. */
+typedef char kv_disk_header_is_96_bytes[sizeof(KvDiskHeader) == 96 ? 1 : -1];
 
 typedef struct {
     char     name[32];       /* file name in the directory */
@@ -46,9 +45,6 @@ typedef struct {
     uint64_t bytes;          /* file size */
     int      n_tokens;
     int     *tokens;         /* this model's entries only, else NULL */
-    char    *text;           /* this model's entries only (NULL: none) */
-    size_t   text_len;
-    int      text_tokens;
     uint64_t payload_off;
     uint64_t *chunks;        /* this model's entries only */
     double   hit_score;
@@ -153,11 +149,8 @@ size_t kv_disk_bytes_per_pos(const KvDiskModel *m) {
 
 static int n_chunks(int n_tokens) { return (n_tokens + KV_DISK_CHUNK - 1) / KV_DISK_CHUNK; }
 
-static uint64_t meta_hash(const char *text, size_t text_len, int text_tokens, const int *tokens,
-                          int n, const uint64_t *chunks) {
-    uint64_t h = hash_bytes(HASH_SEED, text ? text : "", text ? text_len : 0);
-    h = hash_bytes(h, &text_tokens, sizeof(text_tokens));
-    h = hash_bytes(h, tokens, (size_t)n * sizeof(int32_t));
+static uint64_t meta_hash(const int *tokens, int n, const uint64_t *chunks) {
+    uint64_t h = hash_bytes(HASH_SEED, tokens, (size_t)n * sizeof(int32_t));
     h = hash_bytes(h, chunks, (size_t)n_chunks(n) * sizeof(uint64_t));
     return hash_fin(h);
 }
@@ -197,7 +190,6 @@ static void entry_path(const KvDisk *d, const char *name, char *out, size_t cap)
 
 static void entry_free(KvDiskEntry *e) {
     free(e->tokens);
-    free(e->text);
     free(e->chunks);
     memset(e, 0, sizeof(*e));
 }
@@ -238,8 +230,7 @@ static void drop_file(KvDisk *d, const char *name, const char *why) {
 static int header_ok(const KvDiskHeader *h, uint64_t file_bytes) {
     if (memcmp(h->magic, KV_DISK_MAGIC, 8) != 0 || h->abi != KV_DISK_ABI ||
         h->header_bytes != sizeof(KvDiskHeader) || h->n_tokens < 1 || h->n_layers < 1 ||
-        h->n_kv_heads < 1 || h->head_dim < 1 || h->text_len > ((uint64_t)1 << 30) ||
-        h->text_tokens < 0 || h->text_tokens > h->n_tokens || (h->text_len == 0) != (h->text_tokens == 0))
+        h->n_kv_heads < 1 || h->head_dim < 1)
         return 0;
     KvDiskModel m = { 0, h->n_layers, h->n_kv_heads, h->head_dim };
     uint64_t need = h->payload_off + (uint64_t)h->n_tokens * kv_disk_bytes_per_pos(&m);
@@ -265,30 +256,24 @@ static int scan_one(KvDisk *d, const char *name, KvDiskEntry *e) {
         e->kv_key = h.kv_key;
         e->bytes = (uint64_t)size;
         e->n_tokens = h.n_tokens;
-        e->text_tokens = h.text_tokens;
         e->payload_off = h.payload_off;
         e->hit_score = h.hit_score;
         e->hit_s = h.hit_s;
         e->created_s = h.created_s;
         rc = 1;
         if (h.model_key == d->m.key) {
-            /* Ours: keep the text, tokens and chunk table, verified. */
+            /* Ours: keep the tokens and chunk table, verified. */
             int nc = n_chunks(h.n_tokens);
-            e->text_len = (size_t)h.text_len;
-            e->text = (char *)malloc(e->text_len + 1);
             e->tokens = (int *)malloc((size_t)h.n_tokens * sizeof(int));
             e->chunks = (uint64_t *)malloc((size_t)nc * sizeof(uint64_t));
             uint64_t off = sizeof(h);
-            if (!e->text || !e->tokens || !e->chunks ||
-                io_read(fd, e->text, e->text_len, off) != 0 ||
-                io_read(fd, e->tokens, (size_t)h.n_tokens * sizeof(int), off + e->text_len) != 0 ||
+            if (!e->tokens || !e->chunks ||
+                io_read(fd, e->tokens, (size_t)h.n_tokens * sizeof(int), off) != 0 ||
                 io_read(fd, e->chunks, (size_t)nc * sizeof(uint64_t),
-                        off + e->text_len + (uint64_t)h.n_tokens * sizeof(int)) != 0 ||
-                meta_hash(e->text, e->text_len, e->text_tokens, e->tokens, e->n_tokens, e->chunks) != h.meta_hash) {
+                        off + (uint64_t)h.n_tokens * sizeof(int)) != 0 ||
+                meta_hash(e->tokens, e->n_tokens, e->chunks) != h.meta_hash) {
                 entry_free(e);
                 rc = -1;
-            } else {
-                e->text[e->text_len] = '\0';
             }
         }
     }
@@ -382,26 +367,16 @@ static int lcp(const int *a, int na, const int *b, int nb) {
     return i;
 }
 
-/* Makes room for `bytes` more: drops checkpoints of this model that c
- * extends (a c without text takes the text of the longest of them: its
- * tokens begin with the ones that text encodes); returns 1 when an
- * existing one already covers c (nothing to write), 0 when it fits now,
- * -1 when it cannot. */
-static int make_room(KvDisk *d, KvDiskCkpt *c, uint64_t bytes, int64_t now_s) {
+/* Makes room for `bytes` more: drops checkpoints of this model and key
+ * that c extends; returns 1 when an existing one already covers c
+ * (nothing to write), 0 when it fits now, -1 when it cannot. */
+static int make_room(KvDisk *d, const KvDiskCkpt *c, uint64_t bytes, int64_t now_s) {
     for (int i = 0; i < d->n;) {
         KvDiskEntry *e = &d->e[i];
         if (e->model_key != d->m.key || e->kv_key != c->kv_key) { i++; continue; }
         int m = lcp(e->tokens, e->n_tokens, c->tokens, c->n_tokens);
         if (m == c->n_tokens && e->n_tokens >= c->n_tokens) return 1;
         if (m == e->n_tokens) {
-            if (e->text_len && (!c->text || !c->text_len || c->text_tokens < e->text_tokens)) {
-                free(c->text);
-                c->text = e->text;   /* the entry's, about to be freed: moved */
-                c->text_len = e->text_len;
-                c->text_tokens = e->text_tokens;
-                e->text = NULL;
-                e->text_len = 0;
-            }
             remove_at(d, i);
             continue;
         }
@@ -417,13 +392,11 @@ static int make_room(KvDisk *d, KvDiskCkpt *c, uint64_t bytes, int64_t now_s) {
     return 0;
 }
 
-/* The file name: a hash of the model, the request key and the text (or
- * the tokens). */
+/* The file name: a hash of the model, the request key and the tokens. */
 static void ckpt_name(const KvDisk *d, const KvDiskCkpt *c, char *out, size_t cap) {
     uint64_t h = hash_bytes(HASH_SEED, &d->m.key, sizeof(d->m.key));
     h = hash_bytes(h, &c->kv_key, sizeof(c->kv_key));
-    if (c->text && c->text_len) h = hash_bytes(h, c->text, c->text_len);
-    else h = hash_bytes(h, c->tokens, (size_t)c->n_tokens * sizeof(int32_t));
+    h = hash_bytes(h, c->tokens, (size_t)c->n_tokens * sizeof(int32_t));
     snprintf(out, cap, "%016llx" KV_DISK_SUFFIX, (unsigned long long)hash_fin(h));
 }
 
@@ -448,15 +421,13 @@ static int write_file(KvDisk *d, const KvDiskCkpt *c, const char *name, int64_t 
     h.kv_key = c->kv_key;
     h.n_layers = d->m.n_layers; h.n_kv_heads = d->m.n_kv_heads; h.head_dim = d->m.head_dim;
     h.n_tokens = c->n_tokens;
-    h.text_len = c->text ? c->text_len : 0;
     h.reason = c->reason;
-    h.text_tokens = c->text && c->text_len ? c->text_tokens : 0;
     h.created_s = now_s;
     h.hit_s = now_s;
-    uint64_t meta = sizeof(h) + h.text_len + (uint64_t)c->n_tokens * sizeof(int32_t) +
+    uint64_t meta = sizeof(h) + (uint64_t)c->n_tokens * sizeof(int32_t) +
                     (uint64_t)nc * sizeof(uint64_t);
     h.payload_off = (meta + KV_DISK_ALIGN - 1) / KV_DISK_ALIGN * KV_DISK_ALIGN;
-    h.meta_hash = meta_hash(c->text, h.text_len, h.text_tokens, c->tokens, c->n_tokens, chunks);
+    h.meta_hash = meta_hash(c->tokens, c->n_tokens, chunks);
 
     char tmp[1100], path[1100];
     snprintf(tmp, sizeof(tmp), "%s/.tmp-XXXXXX", d->dir);
@@ -465,10 +436,9 @@ static int write_file(KvDisk *d, const KvDiskCkpt *c, const char *name, int64_t 
     if (xtc_fs_mkstemp(tmp, &fd) != XTC_OK) { free(chunks); return -1; }
     uint64_t off = sizeof(h);
     int ok = io_write(fd, &h, sizeof(h), 0) == 0 &&
-             io_write(fd, c->text ? c->text : "", h.text_len, off) == 0 &&
-             io_write(fd, c->tokens, (size_t)c->n_tokens * sizeof(int32_t), off + h.text_len) == 0 &&
+             io_write(fd, c->tokens, (size_t)c->n_tokens * sizeof(int32_t), off) == 0 &&
              io_write(fd, chunks, (size_t)nc * sizeof(uint64_t),
-                      off + h.text_len + (uint64_t)c->n_tokens * sizeof(int32_t)) == 0 &&
+                      off + (uint64_t)c->n_tokens * sizeof(int32_t)) == 0 &&
              io_write(fd, c->kv, (size_t)c->n_tokens * bpp, h.payload_off) == 0 &&
              xtc_aio_fdatasync(fd) == 0;
     ok = xtc_fs_close(fd) == XTC_OK && ok;
@@ -477,12 +447,11 @@ static int write_file(KvDisk *d, const KvDiskCkpt *c, const char *name, int64_t 
     return 0;
 }
 
-int kv_disk_put(KvDisk *d, KvDiskCkpt *c, int64_t now_s) {
+int kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s) {
     if (!d || !c || !c->tokens || c->n_tokens < 1 || !c->kv) return -1;
-    if (c->text && c->text_len && (c->text_tokens < 1 || c->text_tokens > c->n_tokens)) return -1;
     if (refresh(d) != 0) return -1;
     const int nc = n_chunks(c->n_tokens);
-    uint64_t meta = sizeof(KvDiskHeader) + (c->text ? c->text_len : 0) +
+    uint64_t meta = sizeof(KvDiskHeader) +
                     (uint64_t)c->n_tokens * sizeof(int32_t) + (uint64_t)nc * sizeof(uint64_t);
     uint64_t bytes = (meta + KV_DISK_ALIGN - 1) / KV_DISK_ALIGN * KV_DISK_ALIGN +
                      (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&d->m);
@@ -520,28 +489,6 @@ int kv_disk_match_tokens(KvDisk *d, uint64_t kv_key, const int *tokens, int n, i
     }
     if (!best) d->st.misses++;
     return best;
-}
-
-int kv_disk_match_text(KvDisk *d, uint64_t kv_key, const char *text, size_t len, int **tokens,
-                       size_t *text_len) {
-    *tokens = NULL;
-    *text_len = 0;
-    if (!d || !text || refresh(d) != 0) return 0;
-    int best = -1;
-    for (int i = 0; i < d->n; i++) {
-        const KvDiskEntry *e = &d->e[i];
-        if (e->model_key != d->m.key || e->kv_key != kv_key || !e->text_len || e->text_len > len ||
-            memcmp(e->text, text, e->text_len) != 0)
-            continue;
-        if (best < 0 || e->text_len > d->e[best].text_len) best = i;
-    }
-    if (best < 0) return 0;
-    const KvDiskEntry *e = &d->e[best];
-    *tokens = (int *)malloc((size_t)e->text_tokens * sizeof(int));
-    if (!*tokens) return 0;
-    memcpy(*tokens, e->tokens, (size_t)e->text_tokens * sizeof(int));
-    *text_len = e->text_len;
-    return e->text_tokens;
 }
 
 /* Counts a hit in entry e's header (best effort: another store may have

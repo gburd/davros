@@ -3,9 +3,10 @@
 #   - a server writes a checkpoint for a long prompt; a NEW server on the same
 #     directory answers the same request with the prompt's KV loaded from disk
 #     (TTFT drops) and the same reply;
-#   - the next turn of that conversation (its rendered text extends the
-#     checkpoint's) reuses it in a third server, with the reply a cold server
-#     gives;
+#   - the next turn of that conversation reuses its token prefix in a third
+#     server, with the reply a cold server gives, also when the assistant
+#     text starts with "\n\n" (BPE merges it with the template's "\n" across
+#     the end of the first prompt);
 #   - with --parallel 4 (the paged pool) the restarted server loads it too;
 #   - a corrupt and a wrong-ABI file are removed at startup; the rest load;
 #   - two servers on one directory at once: one loads the other's checkpoint;
@@ -65,7 +66,8 @@ SYSTEM = "You are a careful assistant. " + " ".join(
 msgs = [{"role": "system", "content": SYSTEM},
         {"role": "user", "content": "Explain what a CPU cache is."}]
 if turns == 2:
-    msgs += [{"role": "assistant", "content": "A CPU cache is a small fast memory next to the cores."},
+    reply = os.environ.get("CHAT_ASSIST", "A CPU cache is a small fast memory next to the cores.")
+    msgs += [{"role": "assistant", "content": reply.replace("\\n", "\n")},
              {"role": "user", "content": "Why is it faster than RAM?"}]
 req = {"messages": msgs, "temperature": 0, "max_tokens": 24, "stream": True}
 if os.environ.get("CHAT_SALT"):
@@ -119,20 +121,22 @@ lt=$(disk "$PORT" loaded_tokens)
     fail "TTFT ${cold_ms} ms cold, ${warm_ms} ms from disk"
 stop "$SPID"
 
-# 3. The next turn (its text extends the checkpoint's) in a third server,
-# against the reply of a server that reuses nothing.
-start "$PORT" "$TMP/c.log" || exit 1
-read -r _ t2_sha < <(chat "$PORT" 2)
-th=$(disk "$PORT" text_hits)
-lt=$(disk "$PORT" loaded_tokens)
-[ "$th" -ge 1 ] && [ "$lt" -ge 400 ] && pass "the next turn reuses it by text prefix (text_hits=$th, $lt tokens)" ||
-    fail "next turn: text_hits=$th loaded=$lt"
-stop "$SPID"
-start "$PORT" "$TMP/c2.log" --prompt-cache off || exit 1
-read -r _ t2_ref < <(chat "$PORT" 2)
-stop "$SPID"
-[ "$t2_sha" = "$t2_ref" ] && pass "the reused turn's reply equals a cold one ($t2_sha)" ||
-    fail "turn 2 differs: $t2_sha vs $t2_ref"
+# 3. The next turn in a third server, against the reply of a server that
+# reuses nothing; then the same with an assistant turn that starts "\n\n".
+for assist in "A CPU cache is a small fast memory next to the cores." '\n\nA cache is small.'; do
+    export CHAT_ASSIST="$assist"
+    start "$PORT" "$TMP/c.log" || exit 1
+    read -r _ t2_sha < <(chat "$PORT" 2)
+    lt=$(disk "$PORT" loaded_tokens)
+    stop "$SPID"
+    start "$PORT" "$TMP/c2.log" --prompt-cache off || exit 1
+    read -r _ t2_ref < <(chat "$PORT" 2)
+    stop "$SPID"
+    [ "$lt" -ge 400 ] && [ "$t2_sha" = "$t2_ref" ] &&
+        pass "the next turn (assistant '$assist') loads $lt tokens, reply equals a cold one ($t2_sha)" ||
+        fail "turn 2 (assistant '$assist'): loaded $lt, $t2_sha vs $t2_ref"
+done
+unset CHAT_ASSIST
 
 # 4. --parallel 4 (paged pool) after a restart.
 start "$PORT" "$TMP/d.log" --parallel 4 || exit 1

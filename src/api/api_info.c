@@ -428,7 +428,6 @@ char *api_prompt_cache_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "write_drops"); jb_int(&jb, on ? atomic_load(&k->put_drops) : 0);
     jb_raw(&jb, ","); jb_key(&jb, "loads"); jb_int(&jb, on ? atomic_load(&k->loads) : 0);
     jb_raw(&jb, ","); jb_key(&jb, "loaded_tokens"); jb_int(&jb, on ? atomic_load(&k->load_tokens) : 0);
-    jb_raw(&jb, ","); jb_key(&jb, "text_hits"); jb_int(&jb, on ? atomic_load(&k->text_hits) : 0);
     jb_raw(&jb, ","); jb_key(&jb, "evictions"); jb_int(&jb, on ? atomic_load(&k->evictions) : 0);
     jb_raw(&jb, ","); jb_key(&jb, "corrupt_removed"); jb_int(&jb, on ? atomic_load(&k->corrupt) : 0);
     jb_raw(&jb, "}}");

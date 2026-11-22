@@ -114,7 +114,7 @@ static void spill(PromptStore *ps, const PromptStoreEntry *e) {
     s.value_cache = e->v;
     s.max_seq_len = e->len;
     s.kv_type = KV_TYPE_F32;
-    (void)kvstore_put_state(ps->spill, e->key, &s, e->tokens, e->len, NULL, 0, 0, KV_DISK_EVICT);
+    (void)kvstore_put_state(ps->spill, e->key, &s, e->tokens, e->len, KV_DISK_EVICT);
 }
 
 static int evict_lru(PromptStore *ps) {

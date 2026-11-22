@@ -79,9 +79,7 @@ got=$(reply "$TMP/b.out" 2)
 [ "$got" = "$ref" ] && pass "the loaded session's next reply equals the reference" ||
     fail "after /load: '$got' vs '$ref'"
 # The uninterrupted REPL reuses its live KV for the second turn; /load must
-# bring back at least as much from disk. (It brings more: the checkpoint's
-# tokens plus a freshly tokenized suffix keep the tokens a whole-text
-# encode would merge across the end of the first prompt.)
+# bring back at least as much from disk.
 reused_of() { sed -n 's/^\[Session\] \([0-9]*\) of [0-9]* prompt tokens reused$/\1/p' "$1" | sed -n "${2}p"; }
 want=$(reused_of "$TMP/ref.out.err" 2)
 reused=$(reused_of "$TMP/b.out.err" 1)

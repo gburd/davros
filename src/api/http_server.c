@@ -4157,15 +4157,13 @@ static void on_engine_drained(EngineShared *sh) {
     KvStore *k = &ctx->kv_store;
     const PrefixCache *pc = &ctx->prefix_cache;
     if (pc->n > 0)
-        (void)kvstore_put_state(k, pc->key, ctx->run_state, pc->tokens, pc->n, NULL, 0, 0,
-                                KV_DISK_SHUTDOWN);
+        (void)kvstore_put_state(k, pc->key, ctx->run_state, pc->tokens, pc->n, KV_DISK_SHUTDOWN);
     for (int i = 1; sh->core; i++) {   /* slot 0 is the engine's own state, above */
         RunState *s = NULL;
         PrefixCache *spc = NULL;
         if (batch_core_slot_kv(sh->core, i, &s, &spc) != 0) break;
         if (spc->n > 0)
-            (void)kvstore_put_state(k, spc->key, s, spc->tokens, spc->n, NULL, 0, 0,
-                                    KV_DISK_SHUTDOWN);
+            (void)kvstore_put_state(k, spc->key, s, spc->tokens, spc->n, KV_DISK_SHUTDOWN);
     }
 }
 

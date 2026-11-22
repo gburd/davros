@@ -2,7 +2,6 @@
  * tests/test_kv_disk.c — the disk KV checkpoint store (kv_cache/kv_disk.h):
  *   - put, then a token-prefix match and a load give the same rows back,
  *     and a reopened store (a restarted server) finds them too;
- *   - a text-prefix match returns the checkpoint's tokens;
  *   - a checkpoint that extends an older one replaces it;
  *   - the byte budget evicts the lowest decayed hit count first;
  *   - a corrupt header, a wrong ABI and a corrupt payload are ignored and
@@ -56,16 +55,14 @@ static void fill(int tag, int n) {
 }
 
 /* A checkpoint of positions [0, n) of the cache, tokens base+i. */
-static int put(KvDisk *d, const KvDiskModel *m, int base, int n, const char *text, int64_t now) {
+static int put(KvDisk *d, const KvDiskModel *m, int base, int n, int64_t now) {
     RunState s = state(g_k, g_v);
     int toks[MAXSEQ];
     for (int i = 0; i < n; i++) toks[i] = base + i;
     float *kv = (float *)malloc((size_t)n * kv_disk_bytes_per_pos(m));
     kv_disk_gather(m, &s, 0, n, kv);
-    KvDiskCkpt c = { (char *)text, text ? strlen(text) : 0, text ? n - n / 4 : 0, toks, n, kv, KV_DISK_COLD,
-                     g_put_key };
+    KvDiskCkpt c = { toks, n, kv, KV_DISK_COLD, g_put_key };
     int rc = kv_disk_put(d, &c, now);
-    if (c.text != text) free(c.text);   /* taken over from a replaced checkpoint */
     free(kv);
     return rc;
 }
@@ -143,7 +140,7 @@ static void test_roundtrip_and_reopen(void) {
     KvDisk *d = NULL;
     TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open");
     fill(1, 100);
-    TEST_ASSERT(put(d, &m, 500, 100, "hello world", 10) == 0, "put 100 positions");
+    TEST_ASSERT(put(d, &m, 500, 100, 10) == 0, "put 100 positions");
     TEST_ASSERT(loads(d, &m, 500, 120, 100, 1), "a longer prompt matches all 100 positions, rows intact");
     TEST_ASSERT(loads(d, &m, 500, 30, 30, 1), "a shorter prompt matches its 30");
     int toks[3] = { 1, 2, 3 }, id;
@@ -152,12 +149,6 @@ static void test_roundtrip_and_reopen(void) {
 
     TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "reopen (a restarted server)");
     TEST_ASSERT(loads(d, &m, 500, 100, 100, 1), "the reopened store loads the checkpoint");
-    int *tk = NULL;
-    size_t tl = 0;
-    TEST_ASSERT(kv_disk_match_text(d, 0, "hello world, again", 18, &tk, &tl) == 75 && tl == 11 &&
-                tk && tk[0] == 500 && tk[74] == 574, "text prefix: the tokens its text encodes");
-    free(tk);
-    TEST_ASSERT(kv_disk_match_text(d, 0, "hello", 5, &tk, &tl) == 0, "a shorter text does not match");
     KvDiskModel other = model(8);
     KvDisk *d2 = NULL;
     TEST_ASSERT(kv_disk_open(&d2, g_dir, 1 << 20, &other) == 0, "another model's store");
@@ -166,13 +157,10 @@ static void test_roundtrip_and_reopen(void) {
     kv_disk_close(d2);
 
     fill(2, 150);
-    TEST_ASSERT(put(d, &m, 500, 150, "hello world, more", 20) == 0, "put an extension");
+    TEST_ASSERT(put(d, &m, 500, 150, 20) == 0, "put an extension");
     TEST_ASSERT_EQ(files(), 1, "the extension replaced the older checkpoint");
     fill(2, 200);
-    TEST_ASSERT(put(d, &m, 500, 200, NULL, 30) == 0, "put a longer one without text (a shutdown)");
-    TEST_ASSERT(kv_disk_match_text(d, 0, "hello world, more and more", 26, &tk, &tl) == 113 && tl == 17,
-                "it keeps the text of the one it replaced, and that text's tokens");
-    free(tk);
+    TEST_ASSERT(put(d, &m, 500, 200, 30) == 0 && files() == 1, "a longer one replaces it too");
     TEST_ASSERT(loads(d, &m, 500, 150, 150, 2), "the extension's rows");
     kv_disk_close(d);
     clear_dir();
@@ -184,11 +172,11 @@ static void test_budget(void) {
     KvDisk *d = NULL;
     TEST_ASSERT(kv_disk_open(&d, g_dir, 3 * one, &m) == 0, "open with room for 3");
     fill(3, 64);
-    TEST_ASSERT(put(d, &m, 1000, 64, NULL, 100) == 0 && put(d, &m, 2000, 64, NULL, 101) == 0 &&
-                put(d, &m, 3000, 64, NULL, 102) == 0, "three checkpoints");
+    TEST_ASSERT(put(d, &m, 1000, 64, 100) == 0 && put(d, &m, 2000, 64, 101) == 0 &&
+                put(d, &m, 3000, 64, 102) == 0, "three checkpoints");
     TEST_ASSERT(loads(d, &m, 1000, 64, 64, 3) && loads(d, &m, 1000, 64, 64, 3) &&
                 loads(d, &m, 3000, 64, 64, 3), "hits: 1000 twice, 3000 once, 2000 never");
-    TEST_ASSERT(put(d, &m, 4000, 64, NULL, 103) == 0, "a fourth");
+    TEST_ASSERT(put(d, &m, 4000, 64, 103) == 0, "a fourth");
     TEST_ASSERT_EQ(files(), 3, "the budget holds three");
     int id;
     TEST_ASSERT(kv_disk_match_tokens(d, 0, (int[]){ 2000 }, 1, MAXSEQ, &id) == 0, "the never-hit one went");
@@ -209,12 +197,12 @@ static void test_budget(void) {
     (void)kv_disk_match_tokens(d, 0, t4, 64, MAXSEQ, &i4);
     TEST_ASSERT(kv_disk_load(d, i4, 64, &kv, later) == 0, "hit 4000 now");
     free(kv);
-    TEST_ASSERT(put(d, &m, 5000, 64, NULL, later) == 0, "a fifth, much later");
+    TEST_ASSERT(put(d, &m, 5000, 64, later) == 0, "a fifth, much later");
     TEST_ASSERT(kv_disk_match_tokens(d, 0, (int[]){ 1000 }, 1, MAXSEQ, &id) == 0,
                 "old hits decayed: the most-hit checkpoint went");
     TEST_ASSERT(kv_disk_match_tokens(d, 0, (int[]){ 3000 }, 1, MAXSEQ, &id) == 1 &&
                 kv_disk_match_tokens(d, 0, (int[]){ 4000 }, 1, MAXSEQ, &id) == 1, "the fresh hits stay");
-    TEST_ASSERT(put(d, &m, 6000, 64 * 4, NULL, later) != 0, "bigger than the budget: refused");
+    TEST_ASSERT(put(d, &m, 6000, 64 * 4, later) != 0, "bigger than the budget: refused");
     kv_disk_close(d);
     clear_dir();
 }
@@ -223,18 +211,18 @@ static void test_corrupt(void) {
     KvDiskModel m = model(7);
     KvDisk *d = NULL;
     fill(4, 100);
-    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0 && put(d, &m, 1, 100, "x", 1) == 0, "put");
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0 && put(d, &m, 1, 100, 1) == 0, "put");
     kv_disk_close(d);
     uint32_t abi = 999;
     poke(8, &abi, sizeof(abi));   /* KvDiskHeader.abi */
     TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open over a wrong-ABI file");
     TEST_ASSERT_EQ(files(), 0, "the wrong-ABI file was removed");
-    TEST_ASSERT(put(d, &m, 1, 100, "x", 1) == 0, "put again");
+    TEST_ASSERT(put(d, &m, 1, 100, 1) == 0, "put again");
     kv_disk_close(d);
-    poke(104, "zz", 2);   /* the text, right after the 104-byte header */
-    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open over a corrupt text");
+    poke(96, "zz", 2);   /* the tokens, right after the 96-byte header */
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open over corrupt tokens");
     TEST_ASSERT_EQ(files(), 0, "the file whose meta hash fails was removed");
-    TEST_ASSERT(put(d, &m, 1, 100, "x", 1) == 0, "put again");
+    TEST_ASSERT(put(d, &m, 1, 100, 1) == 0, "put again");
     char p[1100];
     only_file(p, sizeof(p));
     FILE *f = fopen(p, "rb");
@@ -255,7 +243,7 @@ static void test_corrupt(void) {
     TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, 100, MAXSEQ, &id) == 0, "and forgotten");
     KvDiskStats st;
     kv_disk_stats(d, &st);
-    TEST_ASSERT_EQ((int)st.corrupt, 2, "this store removed two corrupt files (text, payload)");
+    TEST_ASSERT_EQ((int)st.corrupt, 2, "this store removed two corrupt files (tokens, payload)");
     kv_disk_close(d);
     clear_dir();
 }
@@ -267,13 +255,13 @@ static void test_two_stores(void) {
     TEST_ASSERT(kv_disk_open(&a, g_dir, 2 * one, &m) == 0 && kv_disk_open(&b, g_dir, 2 * one, &m) == 0,
                 "two stores on one directory");
     fill(5, 64);
-    TEST_ASSERT(put(a, &m, 100, 64, "from a", 1) == 0, "a writes");
+    TEST_ASSERT(put(a, &m, 100, 64, 1) == 0, "a writes");
     nap();
     TEST_ASSERT(loads(b, &m, 100, 64, 64, 5), "b loads a's checkpoint");
     nap();
-    TEST_ASSERT(put(b, &m, 200, 64, "from b", 2) == 0, "b writes");
+    TEST_ASSERT(put(b, &m, 200, 64, 2) == 0, "b writes");
     nap();
-    TEST_ASSERT(put(a, &m, 300, 64, "from a again", 3) == 0, "a writes a third");
+    TEST_ASSERT(put(a, &m, 300, 64, 3) == 0, "a writes a third");
     TEST_ASSERT_EQ(files(), 2, "the shared budget holds two files across both stores");
     nap();
     int id;
@@ -311,18 +299,16 @@ static void test_keys(void) {
     TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open");
     fill(6, 64);
     g_put_key = 0xabc;
-    TEST_ASSERT(put(d, &m, 700, 64, "keyed", 1) == 0, "put under one request key");
+    TEST_ASSERT(put(d, &m, 700, 64, 1) == 0, "put under one request key");
     g_put_key = 0;
-    int toks[64], id, *tk = NULL;
-    size_t tl = 0;
+    int toks[64], id;
     for (int i = 0; i < 64; i++) toks[i] = 700 + i;
     TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, 64, MAXSEQ, &id) == 0 &&
                 kv_disk_match_tokens(d, 0xabd, toks, 64, MAXSEQ, &id) == 0,
                 "another request key (none, or another adapter or salt) never matches its tokens");
-    TEST_ASSERT(kv_disk_match_text(d, 0, "keyed and more", 14, &tk, &tl) == 0, "nor its text");
     TEST_ASSERT(kv_disk_match_tokens(d, 0xabc, toks, 64, MAXSEQ, &id) == 64, "its own key does");
     fill(7, 64);
-    TEST_ASSERT(put(d, &m, 700, 64, "keyed", 2) == 0 && files() == 2,
+    TEST_ASSERT(put(d, &m, 700, 64, 2) == 0 && files() == 2,
                 "the same tokens unkeyed are another checkpoint, not a replacement");
     kv_disk_close(d);
     clear_dir();

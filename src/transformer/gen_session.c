@@ -72,33 +72,6 @@ static char *render_structured(GenSession *g, const char *tmpl, const char *bos,
 static int reasoning_budget_prepare(GenSession *g);
 static int prompt_think_open(const GenSession *g);
 
-/* Tokenizes a chat-rendered prompt into g->prompt_tokens. With a disk KV
- * store, a checkpoint whose text is a prefix of it supplies the leading
- * tokens as that checkpoint has them, and only the rest of the text is
- * tokenized (ds4 §4.4): the tokens of a whole text may merge across the
- * checkpoint's boundary, and its KV is for its own tokens. SentencePiece
- * vocabularies that add a space before text at a fragment start would
- * tokenize the suffix differently on its own, so they always encode the
- * whole text. Returns the token count, or -1. */
-static int encode_rendered(GenSession *g, const char *text, size_t len) {
-    Tokenizer *tok = g->tok;
-    const int cap = g->cfg->seq_len;
-    int *head = NULL;
-    size_t head_len = 0;
-    int n_head = 0;
-    if (g->gp->kv_store && !(tok->vocab_type == TN_VOCAB_SPM && tok->add_space_prefix))
-        n_head = kvstore_text(g->gp->kv_store, gen_params_kv_key(g->gp), text, len, &head, &head_len);
-    if (n_head <= 0 || n_head > cap || head_len >= len) {
-        free(head);
-        return tokenizer_encode(tok, text, len, g->prompt_tokens, cap);
-    }
-    memcpy(g->prompt_tokens, head, (size_t)n_head * sizeof(int));
-    free(head);
-    int n_tail = tokenizer_encode(tok, text + head_len, len - head_len, g->prompt_tokens + n_head,
-                                  cap - n_head);
-    return n_tail < 0 ? -1 : n_head + n_tail;
-}
-
 static int build_prompt(GenSession *g, const char *prompt) {
     const Config *cfg = g->cfg;
     const GenerationParams *gp = g->gp;
@@ -189,17 +162,13 @@ static int build_prompt(GenSession *g, const char *prompt) {
         }
 
         t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-        n_prompt = encode_rendered(g, formatted, strlen(formatted));
+        n_prompt = tokenizer_encode(tok, formatted, strlen(formatted),
+                                    g->prompt_tokens, cfg->seq_len);
         if (t_step) {
             tn_step_timing_add(TN_STEP_1_TOKENIZATION,
                                tn_step_timing_now_ns() - t_step);
         }
-        if (n_prompt >= 0 && gp->kv_store) {
-            g->rendered = formatted;   /* for the cold-prefill checkpoint (gen_session_end) */
-            g->rendered_len = strlen(formatted);
-        } else {
-            free(formatted);
-        }
+        free(formatted);
 
         if (n_prompt < 0) {
             report_encode_failure("chat-formatted prompt", cfg->seq_len);
@@ -683,16 +652,15 @@ static int sampling_writes_logits(const GenSession *g, int below_min) {
 }
 
 /* Once the prompt's last row is in the KV (its logits about to be
- * sampled), the prompt's KV is offered to the disk store, with the
- * rendered text when there is one; the store takes it when it adds enough
- * to what it holds (kvstore_put_state). A checkpoint that extends an
+ * sampled), the prompt's KV is offered to the disk store; the store takes
+ * it when it adds enough to what it holds (kvstore_put_state). A checkpoint that extends an
  * earlier one (a later turn of a conversation) replaces it. Offered now,
  * not when the session ends, so a request cut off by an engine restart
  * finds it when retried. */
 static void prompt_checkpoint(GenSession *g) {
     if (g->pcache->n != g->n_prompt) return;
-    (void)kvstore_put_state(g->kvs, g->pcache->key, g->s, g->pcache->tokens, g->n_prompt, g->rendered,
-                            g->rendered_len, g->rendered ? g->n_prompt : 0, KV_DISK_COLD);
+    (void)kvstore_put_state(g->kvs, g->pcache->key, g->s, g->pcache->tokens, g->n_prompt,
+                            KV_DISK_COLD);
 }
 
 int gen_session_consume(GenSession *g, float *logits) {
@@ -901,8 +869,6 @@ void gen_session_end(GenSession *g) {
         else stop_matcher_flush(&g->stop, g->callback, g->userdata);
         if (g->pstore && g->cache_eligible) prompt_store_save(g->pstore, g->cfg, g->s, g->pcache);
     }
-    free(g->rendered);
-    g->rendered = NULL;
     stop_matcher_free(&g->stop);
     free(g->gen_history);
     free(g->raw_logits);

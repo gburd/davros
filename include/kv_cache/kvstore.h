@@ -16,8 +16,6 @@
  * them on a notify until the reply) or on procs:
  *   - kvstore_put: hand a checkpoint over (fire and forget, a cast); the
  *     server frees it after the write;
- *   - kvstore_text: the tokens of the longest checkpoint whose text is a
- *     prefix of a rendered prompt;
  *   - kvstore_load: the K/V of the checkpoint sharing the longest token
  *     prefix, read in the server and copied into the caller's RunState by
  *     the caller (it owns the state).
@@ -45,7 +43,7 @@ typedef struct KvStore {
     uint64_t        engine_ref;   /* draining: the monitor on the engine */
     xtc_svr_child_t child;
     /* Counters for /metrics and /v1/prompt_cache (any thread). */
-    atomic_llong    puts, put_drops, loads, load_tokens, text_hits;
+    atomic_llong    puts, put_drops, loads, load_tokens;
     atomic_int      entries;
     atomic_llong    bytes, evictions, corrupt;
 } KvStore;
@@ -61,8 +59,8 @@ int  kvstore_enabled(const KvStore *k);
  * (TRANSIENT) under a supervisor whose registry is reg. */
 void kvstore_prepare(KvStore *k, xtc_reg_t *reg);
 
-/* Hands checkpoint c to the server, which owns it from here (frees text,
- * tokens and kv). Returns 0, or -1 when it was not taken (c is freed). */
+/* Hands checkpoint c to the server, which owns it from here (frees tokens
+ * and kv). Returns 0, or -1 when it was not taken (c is freed). */
 int  kvstore_put(KvStore *k, KvDiskCkpt *c);
 
 /* The disk key of KV computed under key k (the adapter's file hash and the
@@ -71,18 +69,14 @@ int  kvstore_put(KvStore *k, KvDiskCkpt *c);
  * process (or a reloaded vector) can reuse for other directions. */
 int  kvstore_key(KvKey k, uint64_t *out);
 
-/* Builds a checkpoint of s's positions [0, n), computed under key (tokens,
- * text may be NULL: copied) and puts it, unless it adds fewer than min_tokens positions to
+/* Builds a checkpoint of s's positions [0, n), computed under key (tokens
+ * copied) and puts it, unless it adds fewer than min_tokens positions to
  * the longest prefix a checkpoint already holds, or (KV_DISK_COLD) less
  * than a quarter of n (asked first, so no copy is made). Returns 0 (put
  * or not needed) or -1. */
 int  kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *tokens, int n,
-                       const char *text, size_t text_len, int text_tokens, int reason);
+                       int reason);
 
-/* The tokens the longest matching checkpoint under key's text encodes, as
- * described in kv_disk_match_text. Returns their count (0: none). */
-int  kvstore_text(KvStore *k, KvKey key, const char *text, size_t len, int **tokens,
-                  size_t *text_len);
 
 /* Loads, into s's positions [have, m), the checkpoint under key sharing
  * the longest prefix m of tokens[0..n) when m > have (at most max positions; s holds

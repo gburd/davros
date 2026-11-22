@@ -302,7 +302,7 @@ static int repl_piece(const char *piece, void *ud) {
 static int session_checkpoint(ReplWork *rw) {
     ReplSession *ss = rw->sess;
     if (!ss || ss->pc.n <= 0 || !rw->args->kv_store) return -1;
-    return kvstore_put_state(rw->args->kv_store, ss->pc.key, rw->s, ss->pc.tokens, ss->pc.n, NULL, 0, 0,
+    return kvstore_put_state(rw->args->kv_store, ss->pc.key, rw->s, ss->pc.tokens, ss->pc.n,
                              KV_DISK_SESSION);
 }
 

@@ -140,9 +140,8 @@ typedef struct {
     const struct LoRAWeights *lora;
     /* ROADMAP 3.15: the disk KV checkpoint store (NULL: none). Consulted
      * where prompt_store would be (F32 generic KV, prefix_cache set): a
-     * rendered-text prefix match rebuilds the prompt's tokens, a token
-     * prefix longer than the caches' loads K/V from disk, and a cold
-     * prefill writes a checkpoint at the end. */
+     * token prefix longer than the caches' loads K/V from disk, and a cold
+     * prefill writes a checkpoint once the prompt is computed. */
     struct KvStore *kv_store;
 
     /* Phase 30: accumulate GenerationStats.sum_logprob (costs one logits

@@ -14,7 +14,6 @@
 
 /* Requests (the first byte):
  *   'P' cast: KvDiskCkpt * (the server owns it)
- *   'T' call: KvTextReq, reply KvTextRep
  *   'L' call: KvLoadReq, reply KvLoadRep
  *   'C' call: KvLoadReq (have, max unused), reply int: the longest prefix
  *       of tokens[0..n) a checkpoint holds
@@ -22,14 +21,11 @@
  * and every call waits for its reply (no timeout), so what a request
  * points at outlives its handling. */
 typedef struct { char kind; KvDiskCkpt *c; } KvPutMsg;
-typedef struct { char kind; uint64_t key; const char *text; size_t len; } KvTextReq;
-typedef struct { int n; int *tokens; size_t text_len; } KvTextRep;
 typedef struct { char kind; uint64_t key; const int *tokens; int n, have, max; } KvLoadReq;
 typedef struct { int m; float *kv; } KvLoadRep;
 
 static void ckpt_free(KvDiskCkpt *c) {
     if (!c) return;
-    free(c->text);
     free(c->tokens);
     free(c->kv);
     free(c);
@@ -86,14 +82,7 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
     KvStore *k = (KvStore *)state;
     const char kind = sz ? ((const char *)req)[0] : 0;
     (void)xtc_mask_enter();
-    if (kind == 'T' && sz == sizeof(KvTextReq)) {
-        KvTextReq r;
-        memcpy(&r, req, sizeof(r));
-        KvTextRep rep = { 0, NULL, 0 };
-        if (k->disk)
-            rep.n = kv_disk_match_text(k->disk, r.key, r.text, r.len, &rep.tokens, &rep.text_len);
-        (void)xtc_svr_reply(call, &rep, sizeof(rep));
-    } else if (kind == 'L' && sz == sizeof(KvLoadReq)) {
+    if (kind == 'L' && sz == sizeof(KvLoadReq)) {
         KvLoadReq r;
         memcpy(&r, req, sizeof(r));
         KvLoadRep rep = { r.have, NULL };
@@ -202,7 +191,7 @@ static int held_prefix(KvStore *k, xtc_pid_t pid, uint64_t key, const int *token
 }
 
 int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *tokens, int n,
-                      const char *text, size_t text_len, int text_tokens, int reason) {
+                      int reason) {
     xtc_pid_t pid;
     uint64_t dk;
     if (!s || !s->key_cache || s->kv_type != KV_TYPE_F32 || !tokens || !kvstore_enabled(k) ||
@@ -221,39 +210,10 @@ int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *token
     c->kv_key = dk;
     c->tokens = (int *)malloc((size_t)n * sizeof(int));
     c->kv = (float *)malloc((size_t)n * kv_disk_bytes_per_pos(&k->model));
-    if (text && text_len && text_tokens > 0 && text_tokens <= n) {
-        c->text = (char *)malloc(text_len);
-        if (c->text) memcpy(c->text, text, text_len);
-        c->text_len = text_len;
-        c->text_tokens = text_tokens;
-    }
-    if (!c->tokens || !c->kv || (c->text_len && !c->text)) { ckpt_free(c); return -1; }
+    if (!c->tokens || !c->kv) { ckpt_free(c); return -1; }
     memcpy(c->tokens, tokens, (size_t)n * sizeof(int));
     kv_disk_gather(&k->model, s, 0, n, c->kv);
     return kvstore_put(k, c);
-}
-
-int kvstore_text(KvStore *k, KvKey key, const char *text, size_t len, int **tokens,
-                 size_t *text_len) {
-    *tokens = NULL;
-    *text_len = 0;
-    xtc_pid_t pid;
-    uint64_t dk;
-    if (!text || kvstore_key(key, &dk) != 0 || !server(k, &pid)) return 0;
-    KvTextReq r = { 'T', dk, text, len };
-    void *rep = NULL;
-    size_t sz = 0;
-    int n = 0;
-    if (xtc_svr_call(pid, &r, sizeof(r), &rep, &sz, -1) == XTC_OK && rep && sz == sizeof(KvTextRep)) {
-        KvTextRep t;
-        memcpy(&t, rep, sizeof(t));
-        n = t.n;
-        *tokens = t.tokens;
-        *text_len = t.text_len;
-        if (n > 0) atomic_fetch_add(&k->text_hits, 1);
-    }
-    xtc_free(rep);
-    return n;
 }
 
 int kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max) {

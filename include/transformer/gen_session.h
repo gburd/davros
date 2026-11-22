@@ -62,8 +62,6 @@ typedef struct {
     PrefixCache *pcache;
     PromptStore *pstore;
     struct KvStore *kvs;           /* gp->kv_store where it applies (gen_session_start) */
-    char *rendered;                /* the chat-rendered prompt text (kvs only), or NULL */
-    size_t rendered_len;
     int kv_loaded;                 /* positions loaded from the disk store */
     int kv_saved;                  /* the prompt's checkpoint was offered */
     int cache_eligible;

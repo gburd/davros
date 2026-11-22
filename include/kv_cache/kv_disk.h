@@ -7,19 +7,18 @@
  *
  * A checkpoint is the F32 K and V rows of a token sequence's positions
  * [0, n) for every layer and KV head of the generic dense/GQA cache, with
- * the tokens and, when known, the rendered text they encode. Each lives in
- * a file of its own, <dir>/<16 hex digits>.dvkv, named by a hash of the
- * model key and the text (or the tokens), and holds:
+ * the tokens. Each lives in a file of its own, <dir>/<16 hex digits>.dvkv,
+ * named by a hash of the model key, the request key and the tokens, and
+ * holds:
  *
  *   header (KvDiskHeader, fixed size; the payload ABI KV_DISK_ABI)
- *   text   (text_len bytes, no NUL)
  *   tokens (n_tokens int32)
  *   chunk hashes (one uint64 per KV_DISK_CHUNK positions of the payload)
  *   payload, from a 64-byte aligned offset: position-major, position p's
  *     K rows ([layer][kv_head][head_dim]) then its V rows, so the first m
  *     positions are one contiguous read.
  *
- * The header's meta_hash covers the text, the tokens and the chunk table;
+ * The header's meta_hash covers the tokens and the chunk table;
  * each chunk hash covers its positions' rows. A file whose magic, ABI,
  * size or meta_hash is wrong is removed when the directory is scanned; a
  * chunk whose hash is wrong is found when it is loaded, and the file is
@@ -44,7 +43,7 @@
 #include "core/config.h"
 #include "core/run_state.h"
 
-#define KV_DISK_ABI         2
+#define KV_DISK_ABI         3
 #define KV_DISK_CHUNK       64            /* positions per chunk hash */
 #define KV_DISK_HALF_LIFE_S (6 * 3600)
 
@@ -65,18 +64,13 @@ typedef enum {
 } KvDiskReason;
 
 /* A checkpoint to write. kv holds n_tokens positions in the payload layout
- * (kv_disk_bytes_per_pos bytes each). text (may be NULL) is the rendered
- * text tokens[0..text_tokens) encode: a prompt's checkpoint also holds the
- * reply's positions after it. */
+ * (kv_disk_bytes_per_pos bytes each). */
 typedef struct {
-    char    *text;
-    size_t   text_len;
-    int      text_tokens;
     int     *tokens;
     int      n_tokens;
     float   *kv;
     int      reason;
-    uint64_t kv_key;       /* the request inputs the rows depend on (kvstore's disk_key); 0 = none */
+    uint64_t kv_key;       /* the request inputs the rows depend on (kvstore_key); 0 = none */
 } KvDiskCkpt;
 
 typedef struct KvDisk KvDisk;
@@ -96,23 +90,14 @@ int  kv_disk_open(KvDisk **out, const char *dir, uint64_t budget_bytes, const Kv
 void kv_disk_close(KvDisk *d);
 
 /* Writes c (now_s: seconds since the epoch), replacing checkpoints it
- * extends and evicting others to fit. A c without text takes over the
- * text of a checkpoint it replaces (c->text then points at a malloc'd
- * copy the caller frees, as it would its own). Returns 0, or -1 when it
- * does not fit the budget or the write failed (nothing left behind). */
-int  kv_disk_put(KvDisk *d, KvDiskCkpt *c, int64_t now_s);
+ * extends and evicting others to fit. Returns 0, or -1 when it does not
+ * fit the budget or the write failed (nothing left behind). */
+int  kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s);
 
 /* The checkpoint written under kv_key sharing the longest token prefix
  * with tokens[0..n), at most max positions of it: returns the match (0:
  * none) and its id. */
 int  kv_disk_match_tokens(KvDisk *d, uint64_t kv_key, const int *tokens, int n, int max, int *id);
-
-/* The longest checkpoint written under kv_key whose text is a prefix of
- * text[0..len): returns the number of tokens its text encodes (0: none),
- * with a malloc'd copy of them in *tokens and the text's length in
- * *text_len. */
-int  kv_disk_match_text(KvDisk *d, uint64_t kv_key, const char *text, size_t len, int **tokens,
-                        size_t *text_len);
 
 /* Reads positions [0, n) of checkpoint id into a malloc'd *kv (payload
  * layout) and counts a hit. Returns 0; -1 when the file is gone or
