@@ -470,6 +470,7 @@ set(API_SOURCES
     src/api/tokenize_endpoint.c
     src/api/engine_route.c
     src/api/lora_endpoint.c
+    src/api/served_model.c
     src/api/debug_endpoints.c
     src/api/config_endpoint.c
     src/api/config_writer.c

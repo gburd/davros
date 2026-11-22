@@ -22,6 +22,25 @@ static void test_max_n(void) {
     TEST_ASSERT_EQ(parse_args(&args, 5, a3), TN_ERR_INVALID_CONFIG, "--max-n 65 is rejected");
 }
 
+/* Multi-model serving: --serve-model wants name=path; --keep-alive and
+ * --models-memory-mb take whole numbers >= 0. */
+static void test_served_models(void) {
+    char *a0[] = {"prog", "--model", "m.gguf"};
+    char *a1[] = {"prog", "--model", "m.gguf", "--serve-model", "q=q.gguf", "--serve-model", "s=s.gguf",
+                  "--models-dir", "/m", "--keep-alive", "0", "--models-memory-mb", "512"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--serve-model", "q.gguf"};
+    char *a3[] = {"prog", "--model", "m.gguf", "--keep-alive", "-1"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && args.num_serve_models == 0 && !args.models_dir &&
+                args.keep_alive_s == DAVROS_KEEP_ALIVE_DEFAULT_S && args.models_memory_mb == 0,
+                "served models: off by default, keep-alive 300 s");
+    TEST_ASSERT(parse_args(&args, 13, a1) == TN_OK && args.num_serve_models == 2 &&
+                strcmp(args.serve_model[1], "s=s.gguf") == 0 && strcmp(args.models_dir, "/m") == 0 &&
+                args.keep_alive_s == 0 && args.models_memory_mb == 512, "--serve-model x2, --models-dir, ...");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--serve-model without a name is rejected");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a3), TN_ERR_INVALID_CONFIG, "--keep-alive -1 is rejected");
+}
+
 /* ROADMAP 3.6 (2026-11-17): --max-batched-tokens is --parallel-batch's
  * vLLM name; --max-seqs caps the sequences per batched pass. */
 static void test_max_batched_tokens_and_max_seqs(void) {
@@ -163,6 +182,7 @@ static void test_placement(void) {
 }
 
 int main(void) {
+    RUN_TEST(test_served_models);
     RUN_TEST(test_gpu_layers);
     RUN_TEST(test_placement);
     RUN_TEST(test_draft_model_flag_sets_path);

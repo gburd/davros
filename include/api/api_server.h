@@ -35,6 +35,7 @@
 #include "api/engine_route.h"
 #include "engine/engine.h"
 #include "engine/lora_registry.h"
+#include "engine/model_registry.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
 #include "update/update_svr.h"
@@ -168,6 +169,15 @@ typedef struct {
      * server starts (zero: no adapters, every lookup NULL); the server
      * frees it at shutdown. */
     LoraRegistry     loras;
+    /* Models served beside the primary one, by name (--serve-model,
+     * --models-dir, POST /v1/models/load; api/served_model.h). main sets
+     * it up with model_registry_init and served_model_ops before the
+     * server starts (models_on 0: no other models, every request runs the
+     * primary); the server frees it at shutdown. */
+    ModelRegistry    models;
+    int              models_on;
+    char            *models_dir;      /* --models-dir: loads by name read DIR/<name>.gguf */
+    long long        keep_alive_ns;   /* --keep-alive: idle run-time models unload after it; 0 never */
     /* The "config" xtc_svr: POST /v1/config/defaults, one save at a time.
      * Set up by api_server_start. */
     ConfigWriter     config_writer;

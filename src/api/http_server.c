@@ -99,6 +99,7 @@
 #include "api/json_fields.h"
 #include "api/tokenize_endpoint.h"
 #include "api/lora_endpoint.h"
+#include "api/served_model.h"
 #include "sampling/rng.h"
 #include "sampling/logprob.h"
 #include "core/os_random.h"
@@ -579,6 +580,33 @@ static int handle_lora(Conn *c, const char *body_start, size_t body_len, ApiCont
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
     PoolCall pc = { ctx, body, 500, NULL, unload };
     int busy = unload ? (pool_lora(&pc), 0) : run_on_pool(pool_lora, &pc);
+    free_body(c);
+    if (busy) return pool_busy(c, extra_headers);
+    send_json_heap(c, pc.status, pc.json, extra_headers);
+    return pc.status;
+}
+
+/* POST /v1/models/load (unload = 0) and /v1/models/unload: both on the
+ * blocking pool (a load maps and reads a model; an unload's reclaim waits
+ * for an RCU grace period). Without models serving, 404. */
+static int pool_models(void *arg) {
+    PoolCall *p = (PoolCall *)arg;
+    ApiContext *ctx = (ApiContext *)p->ctx;
+    p->json = p->force ? api_models_unload(ctx, p->body, &p->status) : api_models_load(ctx, p->body, &p->status);
+    return 0;
+}
+
+static int handle_models(Conn *c, const char *body_start, size_t body_len, ApiContext *ctx,
+                         const char *extra_headers, int unload) {
+    if (!ctx->models_on) {
+        send_error_ex(c, 404, "This server serves one model (start it with --serve-model or --models-dir)",
+                      extra_headers);
+        return 404;
+    }
+    char *body = copy_body(c, body_start, body_len);
+    if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
+    PoolCall pc = { ctx, body, 500, NULL, unload };
+    int busy = run_on_pool(pool_models, &pc);
     free_body(c);
     if (busy) return pool_busy(c, extra_headers);
     send_json_heap(c, pc.status, pc.json, extra_headers);
@@ -1201,11 +1229,16 @@ typedef struct {
     const char  *owner;             /* Conn.owner: whose replayed tool turns it may use */
     int          tool_replayed;     /* assistant tool-call turns rendered from their sampled text */
     const LoRAWeights *lora;        /* the adapter's reference (job.gp.lora), or NULL */
+    /* The model the request runs: the primary, or a served model whose
+     * reference (mref) the job holds until chat_job_free. */
+    ModelView    mv;
+    ModelEntry  *mref;
 } ChatJob;
 
 static void chat_job_free(EngineJob *job) {
     ChatJob *cj = (ChatJob *)job;
     lora_registry_release(&cj->ctx->loras, cj->lora);
+    model_registry_release(cj->mref);
     grammar_ref_release(cj->grammar);
     free(cj->tools_json);
     free(cj->messages_json);
@@ -1389,7 +1422,7 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
         return 400;
     }
     if (!offer && !req->has_tool_turns) return 0;
-    const char *tmpl = job->gp.chat_template ? job->gp.chat_template : cj->ctx->tok->chat_template;
+    const char *tmpl = job->gp.chat_template ? job->gp.chat_template : cj->mv.tok->chat_template;
     char e[200];
     cj->messages_json = tool_messages_json(req->messages_json ? req->messages_json : "[]",
                                            job->gp.system_prompt, e, sizeof(e));
@@ -1401,7 +1434,7 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
     job->gp.messages_json = cj->messages_json;
     if (!offer) return 0;
     job->gp.tools_json = cj->tools_json;
-    cj->tool_fmt = (int)tool_format_detect(tmpl, cj->ctx->tok);
+    cj->tool_fmt = (int)tool_format_detect(tmpl, cj->mv.tok);
     /* A template that never reads `tools` (bartowski's Mistral-7B v0.3 GGUF
      * has the pre-tools one) renders the prompt without them, and the model
      * cannot know they exist; llama.cpp does the same. Say so once. */
@@ -1419,7 +1452,7 @@ static int chat_job_tool_grammar(ChatJob *cj, char *err, size_t err_size) {
     if (!cj->tool_fmt || (req->tool_choice != TOOL_CHOICE_REQUIRED && req->tool_choice != TOOL_CHOICE_NAMED))
         return 0;
     const char *only = req->tool_choice == TOOL_CHOICE_NAMED ? req->tool_choice_name : NULL;
-    const char *tmpl = cj->job.gp.chat_template ? cj->job.gp.chat_template : cj->ctx->tok->chat_template;
+    const char *tmpl = cj->job.gp.chat_template ? cj->job.gp.chat_template : cj->mv.tok->chat_template;
     int think = tmpl && strstr(tmpl, "<think>") != NULL;
     char *text = tool_grammar((ToolFormat)cj->tool_fmt, cj->tools_json, only,
                               req->parallel_tool_calls && !only, think, err, err_size);
@@ -1460,10 +1493,40 @@ static int chat_job_steering(ChatJob *cj, const ApiContext *ctx, const char **wh
     return 0;
 }
 
+/* The primary model as a ModelView: its id as the replies name it. */
+static ModelView primary_view(ApiContext *ctx) {
+    ModelView v = { ctx->cfg, ctx->weights, ctx->moe_cfg, ctx->tok, &ctx->engine,
+                    ctx->server_config.model_id ? ctx->server_config.model_id : "local" };
+    return v;
+}
+
+/* Which model the request's "model" names: a served model (by its name,
+ * or, with --models-dir, a DIR/<name>.gguf loaded now), else the primary.
+ * A served model's reference goes into cj->mref. Returns 0, or an HTTP
+ * status with *why: 503 when the model's engine cannot start, 400 for a
+ * request a served model cannot run. */
+static int chat_job_model(ChatJob *cj, const char **why) {
+    ApiContext *ctx = cj->ctx;
+    cj->mv = primary_view(ctx);
+    if (!ctx->models_on || !cj->req.model[0]) return 0;
+    cj->mref = model_registry_acquire(&ctx->models, cj->req.model);
+    if (!cj->mref && ctx->models_dir && api_models_load_named(ctx, cj->req.model, NULL, NULL, 0) == 0)
+        cj->mref = model_registry_acquire(&ctx->models, cj->req.model);
+    if (!cj->mref) return 0;
+    if (served_model_start(ctx, cj->mref) != 0) {
+        *why = "the model's engine could not start";
+        return 503;
+    }
+    cj->mv = served_model_view(cj->mref);
+    return 0;
+}
+
 static int chat_job_build(ChatJob *cj, const char **why) {
     ApiContext *ctx = cj->ctx;
     ChatRequest *req = &cj->req;
     EngineJob *job = &cj->job;
+    int mst = chat_job_model(cj, why);
+    if (mst) { cj->why_param = "model"; return mst; }
 
     /* Phase 30: best-of-N (server default --best-of, capped by --best-of-max)
      * and step-level tree search (server --mcts*, request "mcts"). */
@@ -1480,15 +1543,36 @@ static int chat_job_build(ChatJob *cj, const char **why) {
         DLOG_WARN("[vision] image_url provided but server has no --vision/--proj configured; ignoring image");
     /* Phase 23 stage 2b: plain chat requests share the engine through the
      * batch core (one unit each); the rest need all of it. */
-    job->kind = (ctx->engine.core && best_of <= 1 && job->mcts.simulations <= 0 && !(has_image && vision))
+    job->kind = (cj->mv.engine->core && best_of <= 1 && job->mcts.simulations <= 0 && !(has_image && vision))
                 ? ENGINE_JOB_BATCHED : ENGINE_JOB_EXCLUSIVE;
+    if (cj->mref && job->kind != ENGINE_JOB_BATCHED) {
+        *why = "best_of, mcts and images run on the primary model only";
+        cj->why_param = "model";
+        return 400;
+    }
 
     /* Resolve generation settings: server defaults (CLI flags) overlaid with
      * whatever the client sent, clamped to valid ranges. */
-    request_params_resolve(req, &ctx->server_config.gen_defaults, api_max_tokens_limit(ctx), &job->gp);
-    int lst = api_lora_resolve(ctx, req, &cj->lora, why);
-    if (lst) { cj->why_param = "lora"; return lst; }
-    job->gp.lora = cj->lora;
+    request_params_resolve(req, &ctx->server_config.gen_defaults,
+                           cj->mref ? cj->mv.cfg->seq_len : api_max_tokens_limit(ctx), &job->gp);
+    if (cj->mref) {
+        /* A served model runs no adapter, steering or draft rows (they are
+         * the primary's: their shapes and vectors are its own). */
+        if (req->lora[0]) {
+            *why = "LoRA adapters run on the primary model only";
+            cj->why_param = "lora";
+            return 400;
+        }
+        if (req->has_steering) {
+            *why = "steering runs on the primary model only";
+            cj->why_param = "steering";
+            return 400;
+        }
+    } else {
+        int lst = api_lora_resolve(ctx, req, &cj->lora, why);
+        if (lst) { cj->why_param = "lora"; return lst; }
+        job->gp.lora = cj->lora;
+    }
     /* Per-request templates only when the operator allows them. */
     if (!ctx->server_config.allow_request_template) job->gp.chat_template = NULL;
     /* Every piece comes framed (chat_out_pieces); logprobs per endpoint:
@@ -1522,7 +1606,7 @@ static int chat_job_build(ChatJob *cj, const char **why) {
             *why = "echo cannot be combined with best_of or mcts";
             return 400;
         }
-    } else if (ctx->tok->chat_template || job->gp.chat_template) {
+    } else if (cj->mv.tok->chat_template || job->gp.chat_template) {
         /* GGUF tokenizer: the model's own Jinja template renders the whole
          * conversation (system/user/assistant turns). 2026-10-18: this used
          * to forward only the last user message, silently dropping all
@@ -1573,13 +1657,13 @@ static int chat_job_build(ChatJob *cj, const char **why) {
         if (!compiled) { *why = "OOM"; return 500; }
         ChatTemplateType tmpl = ctx->server_config.chat_format >= 0
                                 ? (ChatTemplateType)ctx->server_config.chat_format
-                                : chat_template_detect_vocab(ctx->tok);
+                                : chat_template_detect_vocab(cj->mv.tok);
         /* Message text is content, never chat markup (prompt-injection
          * defence, 2026-10-22): neutralise control tokens before the
          * built-in formats wrap it in their own. Fails closed. */
         for (int i = 0; i < req->num_messages; i++) {
             if (!req->messages[i].content) continue;
-            char *safe = tokenizer_neutralize_control(ctx->tok, req->messages[i].content);
+            char *safe = tokenizer_neutralize_control(cj->mv.tok, req->messages[i].content);
             if (!safe) { free(compiled); *why = "OOM"; return 500; }
             free(req->messages[i].content);
             req->messages[i].content = safe;
@@ -1607,7 +1691,16 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     if (job->gp.echo && job->gp.token_logprobs) job->use_cache = 0;
     job->gp.cache_salt = req->cache_salt;
     job->priority = req->priority;
-    if (chat_job_steering(cj, ctx, why) != 0) return 400;
+    if (cj->mref) {
+        job->gp.steer.v = NULL;   /* the server's default vector has the primary's width */
+        if (job->kind != ENGINE_JOB_BATCHED) {   /* echo with logprobs runs exclusive */
+            *why = "echo with logprobs runs on the primary model only";
+            cj->why_param = "model";
+            return 400;
+        }
+    } else if (chat_job_steering(cj, ctx, why) != 0) {
+        return 400;
+    }
     char id[40];
     if (make_id(id, sizeof(id)) != 0) {
         *why = "No random source for the request id";
@@ -1774,12 +1867,12 @@ static char *chat_out_json_ex(ChatOut *o, int only, const char *text, const char
     RespDesc d;
     memset(&d, 0, sizeof(d));
     d.id = head->job.public_id;
-    d.model = head->ctx->server_config.model_id ? head->ctx->server_config.model_id : "local";
+    d.model = head->mv.id;
     d.created = o->created;
     d.completions = head->completions;
     d.chunk = chunk;
     d.sse = chunk;
-    d.tok = head->ctx->tok;
+    d.tok = head->mv.tok;
     d.choices = rc;
     d.n_choices = nc < 0 ? 0 : nc;
     d.with_usage = usage;
@@ -2448,12 +2541,12 @@ static int pool_grammar(void *arg) {
         if (r) {
             gc->cj->grammar = r;
             gc->cj->job.gp.grammar = r->grammar;
-            (void)tokenizer_vocab_trie(gc->cj->ctx->tok);
+            (void)tokenizer_vocab_trie(gc->cj->mv.tok);
         }
         return 0;
     }
     gc->failed_tools = chat_job_tool_grammar(gc->cj, gc->err, sizeof(gc->err)) != 0;
-    if (!gc->failed_tools) (void)tokenizer_vocab_trie(gc->cj->ctx->tok);
+    if (!gc->failed_tools) (void)tokenizer_vocab_trie(gc->cj->mv.tok);
     return 0;
 }
 
@@ -2673,8 +2766,16 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
 
     o->eng_units = o->n;
     o->eng_prio = cj->job.priority;
-    o->eng_k = engine_for_job(ctx, &cj->job, &o->eng_units);
-    o->esh = engine_at(ctx, o->eng_k);
+    if (cj->mref) {
+        /* A served model has one engine; the router's load counts are the
+         * primary's engines'. */
+        o->eng_units = 0;
+        o->eng_k = 0;
+        o->esh = cj->mv.engine;
+    } else {
+        o->eng_k = engine_for_job(ctx, &cj->job, &o->eng_units);
+        o->esh = engine_at(ctx, o->eng_k);
+    }
     xtc_pid_t eng = engine_lookup(o->esh);
     uint64_t eref = 0;
     /* No engine yet (it has not started), or a dead one (it is restarting:
@@ -2701,8 +2802,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     o->stream = cj->req.stream;
     o->include_usage = cj->req.include_usage;
     if (dialect != DIALECT_CHAT) {
-        DialectInfo di = { dialect, o->stream, cj->job.public_id,
-                           ctx->server_config.model_id ? ctx->server_config.model_id : "local", o->created,
+        DialectInfo di = { dialect, o->stream, cj->job.public_id, cj->mv.id, o->created,
                            prev_id[0] ? prev_id : NULL };
         o->dl = dialect_out_new(&di);
         if (!o->dl) { send_error_ex(c, 500, "OOM", extra_headers); return; }
@@ -3069,6 +3169,10 @@ static void handle_connection(Conn *c) {
         status = handle_lora(c, req.body, req.body_len, ctx, extra_headers, 0);
     } else if (post && strcmp(req.path, "/v1/lora/unload") == 0) {
         status = handle_lora(c, req.body, req.body_len, ctx, extra_headers, 1);
+    } else if (post && strcmp(req.path, "/v1/models/load") == 0) {
+        status = handle_models(c, req.body, req.body_len, ctx, extra_headers, 0);
+    } else if (post && strcmp(req.path, "/v1/models/unload") == 0) {
+        status = handle_models(c, req.body, req.body_len, ctx, extra_headers, 1);
     } else if (post && strcmp(req.path, "/v1/watermark/detect") == 0) {
         status = handle_watermark_detect(c, req.body, req.body_len, ctx, extra_headers);
     } else if (is_health) {
@@ -3587,6 +3691,27 @@ static void guard_main(void *arg) {
     }
 }
 
+/* Served models (--serve-model, --models-dir): every 5 s, or the
+ * keep-alive's tenth if that is shorter, idle run-time models go
+ * (--keep-alive) and what unloads retired is freed, on the blocking pool:
+ * model_registry_reclaim waits for RCU grace periods, and xtc_rcu has no
+ * grace-period callback (libxtc report 21.8). Ends with the server. */
+static int pool_models_sweep(void *arg) {
+    served_models_sweep((ApiContext *)arg);
+    return 0;
+}
+
+static void models_keeper_main(void *arg) {
+    ApiContext *ctx = (ApiContext *)arg;
+    long long period = 5LL * 1000 * 1000 * 1000;
+    if (ctx->keep_alive_ns > 0 && ctx->keep_alive_ns / 10 < period) period = ctx->keep_alive_ns / 10;
+    if (period < 10LL * 1000 * 1000) period = 10LL * 1000 * 1000;
+    while (atomic_load(&ctx->running)) {
+        if (xtc_proc_sleep(period) != XTC_OK) return;   /* killed at shutdown */
+        if (atomic_load(&ctx->running)) (void)run_on_pool(pool_models_sweep, ctx);
+    }
+}
+
 static void free_engines(ApiContext *ctx);
 static void free_engine(ApiContext *ctx, ApiEngine *x);
 static TernaryError engines_plan(ApiContext *ctx);
@@ -3779,6 +3904,12 @@ static int app_prepare(ApiContext *ctx) {
         ctx->engine.loop = loop;   /* the engine spawns its GPU fence waiter here */
         set_devices_loop(ctx, loop);   /* completion fibers run here */
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
+        if (ok && ctx->models_on) {
+            xtc_proc_opts_t ko = XTC_PROC_OPTS_INIT;
+            ko.name = "models-keeper";
+            ko.sched_class = ctx->cls_background;
+            ok = xtc_proc_spawn(loop, models_keeper_main, ctx, &ko, &gp) == XTC_OK;
+        }
         ctx->engine.reg = xtc_app_registry(app);
         /* --engines N: each extra engine a TRANSIENT child of its own, so
          * one that crashes restarts alone and its requests follow it. */
@@ -4352,6 +4483,7 @@ static void server_teardown(ApiContext *ctx) {
      * own thread (and nobody takes it), not through a fiber on a loop
      * about to be freed. */
     set_devices_loop(ctx, NULL);
+    served_models_detach(ctx);
     /* Waits for a proc still parked in xtc_blocking_run (a save, an update
      * check) before it frees the loop (libxtc 2.2.0, report 17). */
     if (ctx->app) xtc_app_destroy(ctx->app);   /* and its registry */
@@ -4383,4 +4515,10 @@ static void server_teardown(ApiContext *ctx) {
     server_config_free(&ctx->server_config);
     metrics_fini(&ctx->metrics);
     lora_registry_fini(&ctx->loras);   /* no job holds an adapter any more */
+    /* The app is gone (its supervisor killed the served engines): every
+     * model's device thread and weights go now. */
+    if (ctx->models_on) model_registry_fini(&ctx->models);
+    ctx->models_on = 0;
+    free(ctx->models_dir);
+    ctx->models_dir = NULL;
 }

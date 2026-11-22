@@ -21,6 +21,7 @@
 #include "core/log.h"
 #include <stdio.h>
 #include "math/simd_dispatch.h"
+#include "api/served_model.h"
 
 int api_max_tokens_limit(const ApiContext *ctx) {
     int ctx_len = (ctx && ctx->cfg) ? ctx->cfg->seq_len : 0;
@@ -91,6 +92,7 @@ char *api_models_json(const ApiContext *ctx) {
         jb_raw(&jb, ","); jb_key(&jb, "parent"); jb_str(&jb, model_id(ctx));
         jb_raw(&jb, "}");
     }
+    served_models_list((ApiContext *)ctx, &jb);
     jb_raw(&jb, "]}");
     return jb_finish(&jb);
 }
@@ -283,6 +285,14 @@ char *api_config_json(const ApiContext *ctx) {
     jb_key(&jb, "adapters"); jb_int(&jb, ctx ? lora_registry_count((LoraRegistry *)&ctx->loras) : 0);
     jb_raw(&jb, ","); jb_key(&jb, "runtime_load"); jb_bool(&jb, ctx && ctx->server_config.lora_dir);
     jb_raw(&jb, ","); jb_key(&jb, "max"); jb_int(&jb, ctx ? ctx->loras.max : 0);
+    jb_raw(&jb, "}");
+    /* Models served beside the primary (--serve-model, --models-dir). */
+    jb_raw(&jb, ","); jb_key(&jb, "models"); jb_raw(&jb, "{");
+    jb_key(&jb, "enabled"); jb_bool(&jb, ctx && ctx->models_on);
+    jb_raw(&jb, ","); jb_key(&jb, "runtime_load"); jb_bool(&jb, ctx && ctx->models_dir);
+    jb_raw(&jb, ","); jb_key(&jb, "keep_alive_s"); jb_int(&jb, ctx ? ctx->keep_alive_ns / 1000000000LL : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "memory_mb");
+    jb_int(&jb, ctx && ctx->models_on ? (long long)(ctx->models.budget_bytes >> 20) : 0);
     jb_raw(&jb, "}");
     jb_raw(&jb, ","); jb_key(&jb, "step_timeout_s");
     jb_int(&jb, ctx ? ctx->server_config.step_timeout_s : DAVROS_STEP_TIMEOUT_DEFAULT);

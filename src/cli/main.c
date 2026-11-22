@@ -46,6 +46,7 @@
 #include "eval/perplexity.h"
 #include "transformer/embed.h"
 #include "cli/model_load.h"
+#include "api/served_model.h"
 #include "cli/repl.h"
 #include "cli/progress.h"
 #include "cli/banner.h"
@@ -264,6 +265,40 @@ static int server_loras(ApiContext *ctx, const CliArgs *a, const Config *p, cons
             return -1;
         }
         printf("[lora] %s: %s\n", name, eq + 1);
+    }
+    return 0;
+}
+
+/* --serve-model, --models-dir, --keep-alive, --models-memory-mb: the
+ * served-model registry, and the --serve-model models loaded (pinned).
+ * Returns 0, or -1 after an error message. */
+static int server_models(ApiContext *ctx, const CliArgs *a) {
+    if (!a->num_serve_models && !a->models_dir) return 0;
+    if (a->parallel < 2) {
+        fprintf(stderr, "Error: --serve-model and --models-dir need --parallel 2 or more (each model "
+                        "runs on a batched CPU engine)\n");
+        return -1;
+    }
+    size_t budget = a->models_memory_mb > 0 ? (size_t)a->models_memory_mb << 20 : (size_t)tn_get_free_ram();
+    ModelLoaderOps ops = served_model_ops(ctx);
+    if (model_registry_init(&ctx->models, &ops, budget) != 0) {
+        fprintf(stderr, "Error: could not set up the model registry\n");
+        return -1;
+    }
+    ctx->models_on = 1;
+    ctx->keep_alive_ns = (long long)a->keep_alive_s * 1000000000LL;
+    if (a->models_dir) ctx->models_dir = strdup(a->models_dir);
+    for (int i = 0; i < a->num_serve_models; i++) {
+        char name[MODEL_NAME_MAX], why[256];
+        const char *eq = strchr(a->serve_model[i], '=');
+        size_t n = (size_t)(eq - a->serve_model[i]);
+        snprintf(name, sizeof(name), "%.*s", (int)(n < sizeof(name) ? n : sizeof(name) - 1), a->serve_model[i]);
+        if (n >= sizeof(name) ||
+            model_registry_load(&ctx->models, name, eq + 1, MODEL_REG_PINNED, why, sizeof(why)) != MODEL_REG_OK) {
+            fprintf(stderr, "Error: --serve-model %s: %s\n", a->serve_model[i], n >= sizeof(name) ? "name too long" : why);
+            return -1;
+        }
+        printf("[models] %s: %s\n", name, eq + 1);
     }
     return 0;
 }
@@ -1372,6 +1407,8 @@ int main(int argc, char **argv) {
             api_ctx.server_config.vision_path = strdup(args.vision_path);
             api_ctx.server_config.proj_path   = strdup(args.proj_path);
         }
+
+        if (server_models(&api_ctx, &args) != 0) return 1;
 
         /* --device vulkan: place the model's layers on the device (and the
          * CPU, with --gpu-layers) and give the server's batch core one KV

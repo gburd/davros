@@ -274,6 +274,21 @@ void print_usage(const char *prog_name) {
     printf("                      generic dense/GQA attention/FFN path only -- not MLA,\n");
     printf("                      Qwen3-MoE, Qwen3.5/3.6 hybrid, or MoE-FFN layers.\n");
 
+    printf("\nSeveral models (--server; a request's \"model\" picks one, others run --model):\n");
+    printf("  --serve-model <name>=<path> Repeatable (up to %d): also serve this GGUF under\n",
+           CLI_MAX_SERVED_MODELS);
+    printf("                      name, on its own CPU engine of --parallel slots (2 or\n");
+    printf("                      more); never unloaded. Batched requests only: no\n");
+    printf("                      best_of, mcts, images, LoRA or steering on it.\n");
+    printf("  --models-dir <dir>  A request for \"model\": \"<name>\" loads <dir>/<name>.gguf\n");
+    printf("                      on first use; POST /v1/models/load {\"name\",\"path\"?,\n");
+    printf("                      \"replace\"?} loads or swaps one, /v1/models/unload removes it\n");
+    printf("  --keep-alive <s>    Run-time models idle this long unload (default %d; 0 never)\n",
+           DAVROS_KEEP_ALIVE_DEFAULT_S);
+    printf("  --models-memory-mb <N> Memory for the served models together (default 0: the\n");
+    printf("                      free RAM at start); a load past it unloads idle ones\n");
+    printf("                      (least recently used) or answers 409\n");
+
     printf("\nActivation steering (llama.cpp control vectors, GGUF direction.N tensors):\n");
     printf("  --control-vector <f[,f...]>   Add each control vector after its layer, scale 1.\n");
     printf("  --control-vector-scaled <f:s[,f:s...]>  The same with scale s each (repeatable).\n");
@@ -455,6 +470,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->reasoning_budget = -1;
     args->grammar_memory_mb = DAVROS_GRAMMAR_MEMORY_MB_DEFAULT;
     args->lora_max = DAVROS_LORA_MAX_DEFAULT;
+    args->keep_alive_s = DAVROS_KEEP_ALIVE_DEFAULT_S;
     memset(&args->mcts, 0, sizeof(args->mcts));
     args->mcts_max = 64;
     args->prm_path = args->prm_format = args->prm_good = args->prm_bad = NULL;
@@ -985,6 +1001,31 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 return TN_ERR_INVALID_CONFIG;
             }
             args->lora_max = (int)v;
+        } else if (strcmp(argv[i], "--serve-model") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            const char *eq = strchr(v, '=');
+            if (!eq || eq == v || eq[1] == '\0') {
+                fprintf(stderr, "Error: --serve-model %s: expected <name>=<path>\n", v);
+                return TN_ERR_INVALID_CONFIG;
+            }
+            if (args->num_serve_models >= CLI_MAX_SERVED_MODELS) {
+                fprintf(stderr, "Error: too many --serve-model models (max %d)\n", CLI_MAX_SERVED_MODELS);
+                return TN_ERR_INVALID_CONFIG;
+            }
+            args->serve_model[args->num_serve_models++] = argv[i];
+        } else if (strcmp(argv[i], "--models-dir") == 0 && i + 1 < argc) {
+            args->models_dir = argv[++i];
+        } else if ((strcmp(argv[i], "--keep-alive") == 0 || strcmp(argv[i], "--models-memory-mb") == 0) &&
+                   i + 1 < argc) {
+            const char *flag = argv[i];
+            char *end;
+            long v = strtol(argv[++i], &end, 10);
+            if (*end || v < 0 || v > 100000000L) {
+                fprintf(stderr, "Error: %s wants a whole number >= 0\n", flag);
+                return TN_ERR_INVALID_CONFIG;
+            }
+            if (flag[2] == 'k') args->keep_alive_s = (int)v;
+            else args->models_memory_mb = (int)v;
         } else if (strcmp(argv[i], "--color") == 0 && i + 1 < argc) {
             const char *mode = argv[++i];
             if (strcmp(mode, "auto") != 0 && strcmp(mode, "always") != 0 && strcmp(mode, "never") != 0) {

@@ -1,0 +1,369 @@
+/*
+ * api/served_model.c — see api/served_model.h.
+ */
+#include "api/served_model.h"
+#include "api/json_fields.h"
+#include "cli/model_load.h"
+#include "core/log.h"
+#include "engine/batch_core.h"
+#include "engine/device_worker.h"
+#include "kv_cache/kv_strategy.h"
+#include "kv_cache/prefix_cache.h"
+#include "kv_cache/prompt_store.h"
+#include "tokenizer/tokenizer_gguf.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <xtc.h>
+#include <xtc_app.h>
+#include <xtc_orc.h>
+#include <xtc_proc.h>
+#include <xtc_reg.h>
+
+/* Contexts a served model gets per slot at most: its trained length, or
+ * this when the file names none longer (the primary sizes its own from
+ * free RAM; served models share what is left, so they stay modest). */
+#define SERVED_MODEL_CTX_MAX 8192
+
+struct ServedModel {
+    ApiContext   *ctx;
+    LoadedModel   lm;           /* weights, config and slot 0's run state */
+    Tokenizer     tok;
+    int           tok_ok;
+    PrefixCache   cache;
+    PromptStore   store;
+    ThreadPool   *tp;
+    EngineShared  sh;
+    char          reg_name[MODEL_NAME_MAX + 32];   /* "model.<file>.<seq>" */
+    char          dev[32];                         /* its device thread's name */
+    atomic_int    started;      /* 0 none, 1 starting or started, -1 failed */
+    xtc_pid_t     first_pid;
+};
+
+static atomic_int g_seq;
+
+/* Frees what served_model_load built, in reverse order. The engine must
+ * have stopped (or never started). */
+static void served_free(ServedModel *m) {
+    if (m->sh.device[0]) device_worker_stop_join(m->sh.device[0]);
+    batch_core_destroy(m->sh.core);
+    engine_shared_fini(&m->sh);
+    threadpool_destroy(m->tp);
+    prefix_cache_free(&m->cache);
+    prompt_store_free(&m->store);
+    if (m->tok_ok) tokenizer_free(&m->tok);
+    loaded_model_free(&m->lm);
+    free(m);
+}
+
+/*
+ * Loader callback: maps path, reads its tokenizer and builds the batch core
+ * and the device thread. The engine proc starts later, from a request proc
+ * (served_model_start), since this runs on the blocking pool. *bytes is the
+ * file size plus the KV the core may hold. NULL with why on failure.
+ */
+static void *served_model_load(void *ud, const char *path, size_t *bytes, char *why, size_t why_cap) {
+    ApiContext *ctx = (ApiContext *)ud;
+    ServedModel *m = (ServedModel *)calloc(1, sizeof(*m));
+    if (!m) { snprintf(why, why_cap, "out of memory"); return NULL; }
+    m->ctx = ctx;
+    /* Step 1: the weights, at the context the slots will use (the header
+     * is read first, so its trained length bounds the hint). */
+    if (load_gguf_model(&m->lm, path, false, SERVED_MODEL_CTX_MAX, ctx->tp, false) != TN_OK) {
+        snprintf(why, why_cap, "could not load %s as a GGUF model", path);
+        free(m);
+        return NULL;
+    }
+    Config *cfg = &m->lm.config;
+    const MoEConfig *mc = &m->lm.moe_config;
+    if (cfg->is_encoder || !batch_core_supported(&m->lm.weights, mc)) {
+        snprintf(why, why_cap, "%s: only models the batched server runs (dense, Qwen3, MLA, Mamba, "
+                 "routed experts) can be served beside the primary one", path);
+        served_free(m);
+        return NULL;
+    }
+    /* Step 2: the tokenizer the file carries. */
+    m->tok_ok = tokenizer_load_from_gguf(&m->tok, &m->lm.gguf_hdr) == TN_OK;
+    if (!m->tok_ok) {
+        snprintf(why, why_cap, "%s carries no tokenizer davros reads", path);
+        served_free(m);
+        return NULL;
+    }
+    /* Step 3: one batch core of --parallel slots on a pool of its own and a
+     * device thread. */
+    int slots = ctx->server_config.parallel;
+    int rows = ctx->server_config.parallel_batch > slots ? ctx->server_config.parallel_batch : slots;
+    int threads = ctx->engine_threads > 0 ? ctx->engine_threads : ctx->tp->num_threads;
+    m->tp = threadpool_create(threads);
+    int ok = m->tp && prefix_cache_init(&m->cache, m->lm.state->max_seq_len) == 0;
+    prompt_store_init(&m->store, 0, 0);
+    long long kv = (long long)slots * m->lm.state->max_seq_len;
+    if (ok) {
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = slots; o.max_batch_rows = rows; o.groups = 1;
+        o.kv_budget_tokens = kv;
+        o.max_seqs = ctx->server_config.max_seqs;
+        m->sh.core = batch_core_create(cfg, &m->lm.weights, m->lm.state, &m->cache, &m->store, mc,
+                                       &m->tok, m->tp, &o);
+    }
+    int seq = atomic_fetch_add(&g_seq, 1);
+    snprintf(m->dev, sizeof(m->dev), "model%d", seq);
+    if (m->sh.core) m->sh.device[0] = device_worker_start(m->dev);
+    if (!m->sh.device[0]) {
+        snprintf(why, why_cap, "%s: could not set up its engine (out of memory?)", path);
+        served_free(m);
+        return NULL;
+    }
+    /* Step 4: the engine's shared state, as start_engines sets an extra
+     * engine's. */
+    EngineShared *sh = &m->sh;
+    const char *base = strrchr(path, '/');
+    snprintf(m->reg_name, sizeof(m->reg_name), "model.%.*s.%d", MODEL_NAME_MAX, base ? base + 1 : path, seq);
+    sh->cfg = cfg; sh->w = &m->lm.weights; sh->mc = mc; sh->tok = &m->tok;
+    sh->tp = m->tp; sh->slot0 = m->lm.state; sh->slot0_cache = &m->cache; sh->pstore = &m->store;
+    sh->max_waiting = ctx->engine.max_waiting;
+    sh->queue_timeout_s = ctx->engine.queue_timeout_s;
+    sh->step_timeout_s = ctx->engine.step_timeout_s;
+    sh->on_hang = ctx->engine.on_hang;
+    sh->capacity = slots;
+    sh->reg_name = m->reg_name;
+    struct stat st;
+    size_t file = stat(path, &st) == 0 ? (size_t)st.st_size : 0;
+    *bytes = file + (size_t)kv * (size_t)prompt_store_bytes_per_token(cfg);
+    return m;
+}
+
+/*
+ * Unload callback: no request holds the model any more (the registry's
+ * grace period has passed). Its engine gets the app's shutdown message,
+ * drains (nothing is queued) and returns; TRANSIENT, the supervisor does
+ * not restart it after a clean return. Then the device thread and the
+ * weights go. Runs on the thread that called model_registry_reclaim (the
+ * blocking pool, or main at shutdown after the app stopped).
+ */
+static void served_model_unload(void *ud, void *model) {
+    (void)ud;
+    ServedModel *m = (ServedModel *)model;
+    /* After the app is gone (server shutdown) its supervisor has killed
+     * the engine already: nothing to stop. */
+    if (atomic_load(&m->started) == 1 && m->sh.reg && m->ctx->app) {
+        for (int i = 0; i < 2000; i++) {   /* 10 s: an engine drains in microseconds when idle */
+            xtc_pid_t p = engine_lookup(&m->sh);
+            if (xtc_pid_is_none(p)) break;
+            (void)xtc_send(p, XTC_APP_SHUTDOWN_MSG, sizeof(XTC_APP_SHUTDOWN_MSG));
+            struct timespec ts = { 0, 5 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        if (!xtc_pid_is_none(engine_lookup(&m->sh))) {
+            /* shortcut: an engine that does not stop in 10 s keeps its model
+             * mapped (leaked) rather than freed under it; log it. */
+            DLOG_ERROR("[models] {}: the engine did not stop; its memory stays mapped", m->reg_name);
+            return;
+        }
+    }
+    served_free(m);
+}
+
+static size_t served_model_estimate(void *ud, const char *path) {
+    (void)ud;
+    struct stat st;
+    return stat(path, &st) == 0 ? (size_t)st.st_size : 0;
+}
+
+ModelLoaderOps served_model_ops(ApiContext *ctx) {
+    ModelLoaderOps ops = { served_model_load, served_model_unload, served_model_estimate, ctx };
+    return ops;
+}
+
+ModelView served_model_view(const ModelEntry *e) {
+    const ServedModel *m = (const ServedModel *)model_registry_model(e);
+    ModelView v = { &m->lm.config, &m->lm.weights, &m->lm.moe_config, (Tokenizer *)&m->tok,
+                    (EngineShared *)&m->sh, model_registry_entry_name(e) };
+    return v;
+}
+
+int served_model_start(ApiContext *ctx, const ModelEntry *e) {
+    ServedModel *m = (ServedModel *)model_registry_model(e);
+    int expect = 0;
+    if (!atomic_compare_exchange_strong(&m->started, &expect, 1)) {
+        /* Started by another request, or failed: wait for the name. */
+        if (expect < 0) return -1;
+        xtc_pid_t p = XTC_PID_NONE;
+        while (!m->sh.reg) (void)xtc_proc_sleep(1000000LL);   /* the starter sets it first */
+        return xtc_reg_whereis_wait(m->sh.reg, m->reg_name, XTC_PID_NONE, 5LL * 1000 * 1000 * 1000, &p) ==
+               XTC_OK ? 0 : -1;
+    }
+    /* The app's loop and registry exist only now (a --serve-model model
+     * loads before the server starts). */
+    EngineShared *sh = &m->sh;
+    sh->loop = ctx->engine.loop;
+    sh->sched_class = ctx->engine.sched_class;
+    sh->reg = ctx->engine.reg;
+    device_worker_set_loop(sh->device[0], sh->loop);
+    xtc_child_spec_t spec = XTC_CHILD_SPEC_INIT;
+    spec.name = spec.reg_name = m->reg_name;
+    spec.fn = engine_main;
+    spec.arg = &m->sh;
+    spec.policy = XTC_RESTART_TRANSIENT;
+    spec.mailbox_cap = 65536;
+    spec.sched_class = ctx->engine.sched_class;
+    if (xtc_sup_add_child(xtc_app_supervisor(ctx->app), &spec, &m->first_pid) != XTC_OK) {
+        atomic_store(&m->started, -1);
+        DLOG_ERROR("[models] {}: could not start its engine", m->reg_name);
+        return -1;
+    }
+    xtc_pid_t p = XTC_PID_NONE;
+    return xtc_reg_whereis_wait(m->sh.reg, m->reg_name, XTC_PID_NONE, 5LL * 1000 * 1000 * 1000, &p) == XTC_OK
+           ? 0 : -1;
+}
+
+/* ── Loads by name, the endpoints, the listing and the sweep ──────────── */
+
+/* A file name --models-dir may serve: no directory parts. */
+static int bare_file(const char *f) {
+    return f && f[0] && !strchr(f, '/') && !strchr(f, '\\') && strcmp(f, ".") != 0 && strcmp(f, "..") != 0;
+}
+
+int api_models_load_named(ApiContext *ctx, const char *name, const char *file, char *why, size_t why_cap) {
+    char dummy[8];
+    if (!why) { why = dummy; why_cap = sizeof(dummy); }
+    if (!ctx->models_dir) {
+        snprintf(why, why_cap, "loading models at run time needs --models-dir");
+        return 403;
+    }
+    char fname[MODEL_NAME_MAX + 8];
+    if (!file) {
+        snprintf(fname, sizeof(fname), "%s.gguf", name);
+        file = fname;
+    }
+    if (!bare_file(name) || !bare_file(file)) {
+        snprintf(why, why_cap, "a model name and file are bare names in --models-dir (no '/')");
+        return 400;
+    }
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/%s", ctx->models_dir, file);
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        snprintf(why, why_cap, "no model file %s in --models-dir", file);
+        return 404;
+    }
+    int rc = model_registry_load(&ctx->models, name, path, 0, why, why_cap);
+    if (rc == MODEL_REG_E_TAKEN) return 0;   /* another request loaded it first */
+    return rc == MODEL_REG_OK ? 0 : rc == MODEL_REG_E_BUDGET ? 409 : rc == MODEL_REG_E_NAME ? 400 : 422;
+}
+
+static char *models_error(const char *msg) {
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"error\":{\"message\":");
+    jb_str(&jb, msg);
+    jb_raw(&jb, ",\"type\":\"invalid_request_error\"}}");
+    return jb_finish(&jb);
+}
+
+static char *models_ok(const char *name) {
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"id\":");
+    jb_str(&jb, name);
+    jb_raw(&jb, ",\"object\":\"model\"}");
+    return jb_finish(&jb);
+}
+
+char *api_models_load(ApiContext *ctx, const char *body, int *status) {
+    char *name = json_field_string(body, "name");
+    char *file = json_field_string(body, "path");
+    int replace = 0;
+    (void)json_field_bool(body, "replace", &replace);
+    char why[256] = "";
+    char *out;
+    if (!name || !name[0]) {
+        *status = 400;
+        out = models_error("expected {\"name\": \"...\", \"path\": \"<file in --models-dir>\"}");
+    } else if (replace) {
+        /* A swap: the new model under the same name; requests holding the
+         * old one finish with it (model_registry.h). */
+        char path[4096];
+        *status = !ctx->models_dir ? 403 : !bare_file(file ? file : name) ? 400 : 0;
+        if (*status == 0) {
+            snprintf(path, sizeof(path), "%s/%s%s", ctx->models_dir, file ? file : name, file ? "" : ".gguf");
+            int rc = model_registry_load(&ctx->models, name, path, MODEL_REG_REPLACE, why, sizeof(why));
+            *status = rc == MODEL_REG_OK ? 200 : rc == MODEL_REG_E_BUDGET ? 409 : 422;
+        } else {
+            snprintf(why, sizeof(why), "%s", *status == 403 ? "loading models at run time needs --models-dir"
+                                                         : "a model file is a bare name in --models-dir");
+        }
+        out = *status == 200 ? models_ok(name) : models_error(why);
+    } else {
+        ModelEntry *had = model_registry_acquire(&ctx->models, name);
+        model_registry_release(had);
+        int st = had ? 409 : api_models_load_named(ctx, name, file, why, sizeof(why));
+        if (had) snprintf(why, sizeof(why), "a model named %s is loaded (\"replace\": true swaps it)", name);
+        *status = st == 0 ? 200 : st;
+        out = st == 0 ? models_ok(name) : models_error(why);
+    }
+    free(name);
+    free(file);
+    return out;
+}
+
+char *api_models_unload(ApiContext *ctx, const char *body, int *status) {
+    char *name = json_field_string(body, "name");
+    char *out;
+    if (!name) {
+        *status = 400;
+        out = models_error("expected {\"name\": \"...\"}");
+    } else if (model_registry_unload(&ctx->models, name) != 0) {
+        *status = 404;
+        out = models_error("no model of that name is served (the primary model cannot be unloaded)");
+    } else {
+        /* Requests holding it finish first; the weights go at a later
+         * reclaim (the sweep, or the next load). */
+        model_registry_reclaim(&ctx->models);
+        *status = 200;
+        out = models_ok(name);
+    }
+    free(name);
+    return out;
+}
+
+void served_models_list(ApiContext *ctx, JsonBuf *jb) {
+    if (!ctx->models_on) return;
+    ModelInfo info[32];
+    int n = model_registry_list(&ctx->models, info, 32);
+    for (int i = 0; i < n; i++) {
+        jb_raw(jb, ",{"); jb_key(jb, "id"); jb_str(jb, info[i].name);
+        jb_raw(jb, ","); jb_key(jb, "object"); jb_str(jb, "model");
+        jb_raw(jb, ","); jb_key(jb, "owned_by"); jb_str(jb, "davros");
+        jb_raw(jb, ","); jb_key(jb, "state"); jb_str(jb, "loaded");
+        jb_raw(jb, ","); jb_key(jb, "active"); jb_int(jb, info[i].active);
+        jb_raw(jb, ","); jb_key(jb, "bytes"); jb_int(jb, (long long)info[i].bytes);
+        jb_raw(jb, ","); jb_key(jb, "pinned"); jb_bool(jb, info[i].pinned);
+        jb_raw(jb, "}");
+    }
+}
+
+void served_models_sweep(ApiContext *ctx) {
+    if (!ctx->models_on) return;
+    if (ctx->keep_alive_ns > 0) (void)model_registry_expire(&ctx->models, xtc_clock_mono(), ctx->keep_alive_ns);
+    model_registry_reclaim(&ctx->models);
+}
+
+void served_models_detach(ApiContext *ctx) {
+    if (!ctx->models_on) return;
+    ModelInfo info[32];
+    int n = model_registry_list(&ctx->models, info, 32);
+    for (int i = 0; i < n; i++) {
+        ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);
+        if (!e) continue;
+        ServedModel *m = (ServedModel *)model_registry_model(e);
+        if (m->sh.device[0]) device_worker_set_loop(m->sh.device[0], NULL);
+        m->sh.reg = NULL;
+        model_registry_release(e);
+    }
+}

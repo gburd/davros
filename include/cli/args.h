@@ -12,6 +12,8 @@
 
 #define CLI_MAX_CORS_ORIGINS 16
 #define CLI_MAX_LORAS 16
+#define CLI_MAX_SERVED_MODELS 8
+#define DAVROS_KEEP_ALIVE_DEFAULT_S 300
 #define DAVROS_LORA_MAX_DEFAULT 32   /* --lora-max */
 #define DAVROS_LORA_MAX_MAX 1024
 
@@ -94,6 +96,16 @@ typedef struct {
     int   num_loras;
     char *lora_dir;           /* --lora-dir <dir>: POST /v1/lora/load reads from here */
     int   lora_max;           /* --lora-max <N>: adapters loaded at once (DAVROS_LORA_MAX_DEFAULT) */
+    /* Models served beside --model (api/served_model.h): --serve-model
+     * name=path (repeatable; pinned, never evicted), --models-dir DIR
+     * (run-time loads and loads on first request by name), --keep-alive
+     * SECONDS (idle run-time models unload; 0 never) and
+     * --models-memory-mb (their budget; 0: free RAM at server start). */
+    char *serve_model[CLI_MAX_SERVED_MODELS];
+    int   num_serve_models;
+    char *models_dir;
+    int   keep_alive_s;
+    int   models_memory_mb;
     /* ROADMAP 3.16: llama.cpp control vectors. --control-vector F[,F...]
      * (scale 1) and --control-vector-scaled F:S[,F:S...] (repeatable);
      * --control-vector-layer-range A B (inclusive, 0-based; default every
