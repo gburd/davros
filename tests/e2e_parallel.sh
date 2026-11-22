@@ -309,7 +309,7 @@ stop_server
 
 # --engines 2 x --parallel 4 has 8 slots: 6 requests at once must all run,
 # however their prefixes hash (a full engine sends the rest to the other),
-# with no queue to hide a refusal.
+# with no queue to hide a refusal; and the metrics sum both engines.
 start_server "$MODEL" --parallel 4 --engines 2 --threads 4 || exit 1
 codes=''
 for round in $(seq 1 10); do
@@ -327,10 +327,11 @@ for round in $(seq 1 10); do
 done
 n200=$(echo "$codes" | tr ' ' '\n' | grep -c '^200$')
 cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin); q=p["features"]["parallel"]; print(q["engines"], q["engine_threads"], p["runtime"]["threads"])')
-if [ "$n200" = "60" ] && [ "$cfg" = "2 2 4" ]; then
-    pass "--engines 2 x --parallel 4: 6 requests at once, 10 rounds, 60 x 200; 2 threads each"
+met=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_generation_slots /{s=$2} /^davros_engine_routed_total/{r+=$2} END{print s, r}')
+if [ "$n200" = "60" ] && [ "$cfg" = "2 2 4" ] && [ "$met" = "8 60" ]; then
+    pass "--engines 2 x --parallel 4: 6 requests at once, 10 rounds, 60 x 200; 2 threads each; /metrics 8 slots, 60 routed"
 else
-    fail "--engines 2 x --parallel 4: $n200 of 60 got 200 ($codes); engines, threads each, threads '$cfg'"
+    fail "--engines 2 x --parallel 4: $n200 of 60 got 200 ($codes); engines, threads each, threads '$cfg'; slots, routed '$met'"
 fi
 stop_server
 

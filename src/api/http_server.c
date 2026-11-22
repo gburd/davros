@@ -611,6 +611,63 @@ static void handle_health(Conn *c, const char *extra_headers) {
     send_response_ex(c, 200, "application/json", "{\"status\":\"ok\"}", 0, extra_headers);
 }
 
+/* /metrics and /v1/config totals over the engines of --engines N. */
+typedef struct {
+    int       slots, in_use, waiting, pressure_drops;
+    long long kv_committed, preemptions, spec_proposed, spec_accepted;
+} EngineTotals;
+
+static EngineTotals engine_totals(ApiContext *ctx) {
+    EngineTotals t;
+    memset(&t, 0, sizeof(t));
+    for (int k = 0; k < engines_n(ctx); k++) {
+        EngineShared *sh = engine_at(ctx, k);
+        t.in_use += atomic_load(&sh->in_use);
+        t.waiting += atomic_load(&sh->waiting);
+        t.pressure_drops += atomic_load(&sh->pressure_drops);
+        t.kv_committed += (long long)atomic_load(&sh->kv_committed);
+        t.preemptions += batch_core_preemptions(sh->core);
+        t.spec_proposed += batch_core_spec_proposed(sh->core);
+        t.spec_accepted += batch_core_spec_accepted(sh->core);
+    }
+    t.slots = (ctx->parallel_slots > 0 ? ctx->parallel_slots : 1) * engines_n(ctx);
+    return t;
+}
+
+/* --engines N: each engine's slots in use, queue, KV and routed requests,
+ * as families with an "engine" label (libxtc has no metric labels of its
+ * own yet, report 21.6; the label is plain text here). Appends to buf. */
+static void metrics_engines(ApiContext *ctx, char *buf, size_t cap) {
+    static const char *const fam[5][2] = {
+        { "davros_engine_slots_busy", "Generation slots in use, per engine (--engines)." },
+        { "davros_engine_queue_waiting", "Chat requests waiting for a slot, per engine." },
+        { "davros_engine_kv_tokens", "KV positions held by the engine's slots." },
+        { "davros_engine_routed_total", "Requests the router sent to the engine." },
+        { "davros_engine_moved_total", "Requests routed away from the engine their prefix hashes to, because it was full." },
+    };
+    for (int f = 0; f < 5; f++) {
+        size_t len = strlen(buf);
+        if (len >= cap) return;
+        snprintf(buf + len, cap - len, "# HELP %s %s\n# TYPE %s %s\n", fam[f][0], fam[f][1],
+                 fam[f][0], f >= 3 ? "counter" : "gauge");
+        if (f == 4) {
+            len = strlen(buf);
+            if (len < cap)
+                snprintf(buf + len, cap - len, "%s %lld\n", fam[f][0],
+                         (long long)atomic_load(&ctx->engine_moved));
+            continue;
+        }
+        for (int k = 0; k < engines_n(ctx); k++) {
+            EngineShared *sh = engine_at(ctx, k);
+            long long v = f == 0 ? atomic_load(&sh->in_use) : f == 1 ? atomic_load(&sh->waiting)
+                        : f == 2 ? (long long)atomic_load(&sh->kv_committed)
+                        : (long long)atomic_load(&ctx->engine_routed[k]);
+            len = strlen(buf);
+            if (len < cap) snprintf(buf + len, cap - len, "%s{engine=\"%d\"} %lld\n", fam[f][0], k, v);
+        }
+    }
+}
+
 /* GET /ready — 200 while the engine accepts work; 503 while it restarts or
  * the server drains (P3). /health stays the liveness check. */
 static int handle_ready(Conn *c, ApiContext *ctx, const char *extra_headers) {
@@ -685,10 +742,12 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
     char *buf = c->out = (char *)malloc(METRICS_CAP);
     if (!buf) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     size_t n = metrics_render(&ctx->metrics, buf, METRICS_CAP);
-    /* Phase 23: generation slots (engine units) and the parallel KV. */
+    /* Phase 23: generation slots (engine units) and the parallel KV, summed
+     * over --engines N (per engine: davros_engine_* below). */
+    EngineTotals et = engine_totals(ctx);
     if (n < METRICS_CAP)
         snprintf(buf + n, METRICS_CAP - n,
-            "# HELP davros_generation_slots Requests the server generates at once (--parallel).\n"
+            "# HELP davros_generation_slots Requests the server generates at once (--parallel, times --engines).\n"
             "# TYPE davros_generation_slots gauge\n"
             "davros_generation_slots %d\n"
             "# HELP davros_generation_slots_busy Generation slots in use.\n"
@@ -736,24 +795,23 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_gpu_fence_waits_total GPU steps whose completion a proc waited for on the step's fence (libxtc xtc_accel_wait_fence).\n"
             "# TYPE davros_gpu_fence_waits_total counter\n"
             "davros_gpu_fence_waits_total %llu\n",
-            ctx->parallel_slots > 0 ? ctx->parallel_slots : 1,
-            atomic_load(&ctx->engine.in_use), atomic_load(&ctx->engine.waiting),
-            (long long)atomic_load(&ctx->engine.kv_committed),
-            batch_core_preemptions(ctx->engine.core),
-            batch_core_spec_proposed(ctx->engine.core), batch_core_spec_accepted(ctx->engine.core),
+            et.slots, et.in_use, et.waiting, et.kv_committed, et.preemptions,
+            et.spec_proposed, et.spec_accepted,
             (int)(xtc_res_used(&ctx->net_res, XTC_RES_FDS) > 0 ? xtc_res_used(&ctx->net_res, XTC_RES_FDS) - 1 : 0),
-            atomic_load(&ctx->engine.pressure_drops),
+            et.pressure_drops,
             ctx->pressure != NULL,
             engine_restarts(ctx),
             atomic_load(&ctx->services_up), atomic_load(&ctx->services_crashes),
             ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL,
             davros_log_dropped(),
             (unsigned long long)atomic_load(&ctx->engine.fence_waits));
+    size_t len = strlen(buf);
+    if (engines_n(ctx) > 1) metrics_engines(ctx, buf, METRICS_CAP);
     /* Each device thread's busy time (device_worker_busy): divided by wall
      * time, the share of time the device ran a job. cpu0 runs exclusive
      * jobs and a CPU batch core; gpu0, when there is one, the batch core of
      * a model whose last part is on the GPU. */
-    size_t len = strlen(buf);
+    len = strlen(buf);
     {
         static const char *const help[3] = {
             "# HELP davros_device_busy_seconds_total Seconds each device thread spent running device jobs (a GPU step's submit and collect, or a CPU forward pass).\n"
@@ -802,10 +860,19 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
         }
         len = strlen(buf);
         long long pool_ns = 0, pool_barrier_ns = 0, pool_n = 0;
-        threadpool_load(ctx->engine.tp, &pool_ns, &pool_barrier_ns, &pool_n);
+        for (int e = 0; e < engines_n(ctx); e++) {
+            long long a = 0, b = 0, d = 0;
+            threadpool_load(e == 0 ? ctx->engine.tp : ctx->xeng[e - 1].tp, &a, &b, &d);
+            if (e == 0 && ctx->engine0_tp) {   /* batched work; exclusive jobs ran on ctx->tp */
+                long long a0 = 0, b0 = 0, d0 = 0;
+                threadpool_load(ctx->engine0_tp, &a0, &b0, &d0);
+                a += a0; b += b0; d += d0;
+            }
+            pool_ns += a; pool_barrier_ns += b; pool_n += d;
+        }
         if ((!ctx->gpu_part || ctx->n_parts > 1) && pool_n > 0 && len < METRICS_CAP)
             snprintf(buf + len, METRICS_CAP - len,
-                "# HELP davros_simd_pool_dispatch_seconds_total Seconds inside SIMD-pool dispatches (matmuls and other parallel kernels on the CPU).\n"
+                "# HELP davros_simd_pool_dispatch_seconds_total Seconds inside SIMD-pool dispatches (matmuls and other parallel kernels on the CPU), every engine's pool.\n"
                 "# TYPE davros_simd_pool_dispatch_seconds_total counter\n"
                 "davros_simd_pool_dispatch_seconds_total %.6f\n"
                 "# HELP davros_simd_pool_barrier_seconds_total Of those, seconds the dispatching thread waited for the other workers after its own slice (load imbalance, a preempted worker).\n"
