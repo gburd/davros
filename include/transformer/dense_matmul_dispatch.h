@@ -131,10 +131,15 @@ static inline void tn_dense_matmul_dispatch_preq(float *out, const TnQ8KActBlock
  * win for those formats. Documented Phase 18-B follow-up, not silently
  * accepted -- see docs/architecture/IMPLEMENTATION_PLAN.md's Phase 18
  * section and docs/ai/decision-log.md. */
+/* --imatrix-collect (quant/imatrix_collect.h): sees the n_tokens input rows
+ * of n columns of every batched projection of weight w. NULL otherwise. */
+extern void (*tn_imatrix_hook)(const tn_i8 *w, const float *x, int n, int n_tokens);
+
 static inline void tn_dense_matmul_dispatch_batch(float *out, const float *x,
                                                     const tn_i8 *w, int wtype,
                                                     int n, int d, int n_tokens,
                                                     ThreadPool *tp) {
+    if (tn_imatrix_hook) tn_imatrix_hook(w, x, n, n_tokens);
     if (wtype == WEIGHT_TYPE_F16) {
         tn_matmul_f16_batch(out, x, (const tn_u16 *)w, n, d, n_tokens, tp);
         return;

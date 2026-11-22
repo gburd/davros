@@ -12,6 +12,7 @@
 #endif
 
 int tn_q8_0_f32_activations = 0;   /* see transformer/dense_matmul_dispatch.h */
+void (*tn_imatrix_hook)(const tn_i8 *w, const float *x, int n, int n_tokens) = NULL;
 
 /* K-4 R-3: Pre-quantised dispatch path for VNNI backend */
 #if TN_HAS_AVX512VNNI

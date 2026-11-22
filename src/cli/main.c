@@ -1318,7 +1318,7 @@ int main(int argc, char **argv) {
     UpdateInfo update_info;
     memset(&update_info, 0, sizeof(update_info));
     int update_notice = 0;
-    if (!args.watermark_detect && !args.perplexity_file && !args.embed_text && !args.server_mode &&
+    if (!args.watermark_detect && !args.perplexity_file && !args.imatrix_collect && !args.embed_text && !args.server_mode &&
         isatty(fileno(stderr))) {
         UpdateOptions uo;
         args_fill_update_options(&args, &uo);
@@ -1331,6 +1331,10 @@ int main(int argc, char **argv) {
         EmbedRun er = { &args, &p, &w, &mc, s, &t, tp, 1 };
         CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL };
         exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, embed_mode, &er) : 1;
+    } else if (args.imatrix_collect) {
+        ImatrixRun ir = { &args, &gguf_hdr, &p, &w, s, &mc, &t, tp, 1 };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL };
+        exit_code = rt_err == 0 ? cli_app_run(&cm, imatrix_collect_mode, &ir) : 1;
     } else if (args.perplexity_file) {
         PplRun pr;
         memset(&pr, 0, sizeof(pr));

@@ -45,6 +45,8 @@ typedef struct {
     char *embed_text;         /* --embed <text>: print each line's embedding, then exit */
     int  ppl_ctx;             /* --ppl-ctx <n>: tokens per chunk (512) */
     int  ppl_chunks;          /* --ppl-chunks <n>: 0 = all */
+    char *imatrix_collect;    /* --imatrix-collect <file>: measure an importance matrix, then exit */
+    char *imatrix_out;        /* --imatrix-out <file>: where it goes (default imatrix.gguf) */
     bool verbose;
     int  log_level;           /* --log-level error|warn|info|debug: an XTC_LOG_* level (info) */
     int seed;

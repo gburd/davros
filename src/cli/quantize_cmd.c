@@ -2,8 +2,11 @@
  * cli/quantize_cmd.c: see cli/quantize_cmd.h.
  */
 #include "cli/quantize_cmd.h"
+#include "core/text_file.h"
+#include "quant/imatrix_collect.h"
 #include "quant/quant_mix.h"
 #include "quant/requant.h"
+#include "tokenizer/tokenizer.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -94,4 +97,81 @@ int quantize_cmd_run(int argc, char **argv) {
     o.out_path = argv[3];
     if (parse(&o, argc, argv) != 0) return 1;
     return requant_run(&o);
+}
+
+/* ── --imatrix-collect ─────────────────────────────────────────────────── */
+
+typedef struct {
+    ImatrixRun *run;
+    const int *toks;
+    int n;
+    ImatSet set;
+    TernaryError err;
+} ImatJob;
+
+static void imat_progress(int chunk, void *job) {
+    char piece[32];
+    snprintf(piece, sizeof(piece), "[%d]", chunk + 1);
+    (void)cli_job_emit(piece, job);
+}
+
+/* Device thread: the whole measurement as one engine job. */
+static void imat_job(EngineJob *job, void *arg) {
+    ImatJob *ij = (ImatJob *)arg;
+    const ImatrixRun *r = ij->run;
+    const Tokenizer *t = r->t;
+    int bos = !t->add_bos_token ? -1 : (r->cfg->bos_token_id >= 0 ? r->cfg->bos_token_id : t->bos_token_id);
+    ImatCollectOptions o = { r->args->ppl_ctx, r->args->ppl_chunks, bos, r->args->imatrix_collect,
+                             &job->cancel };
+    ij->err = imatrix_collect(ij->toks, ij->n, &o, r->hdr, r->cfg, r->w, r->s, r->mc, r->tp,
+                              imat_progress, job, &ij->set);
+    job->stats.finish_reason = ij->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+}
+
+static int print_piece(const char *piece, void *ud) {
+    (void)ud;
+    fputs(piece, stdout);
+    fflush(stdout);
+    return 0;
+}
+
+int imatrix_collect_mode(CliApp *app, void *arg) {
+    ImatrixRun *r = (ImatrixRun *)arg;
+    const char *path = r->args->imatrix_collect;
+    const char *out = r->args->imatrix_out ? r->args->imatrix_out : "imatrix.gguf";
+    size_t rd = 0;
+    char *text = tn_read_text_file(path, (size_t)64 << 20, &rd);
+    if (!text) {
+        fprintf(stderr, "Error: cannot read %s (must be 1 B..64 MiB)\n", path);
+        return 1;
+    }
+    int *toks = malloc((rd + 2) * sizeof(int));
+    int rc = 1, n = 0;
+    ImatJob ij;
+    memset(&ij, 0, sizeof(ij));
+    ij.run = r;
+    ij.err = TN_ERR_UNSUPPORTED;
+    /* As llama-imatrix: the whole text tokenized with BOS, then chunked. */
+    if (toks && r->t->add_bos_token) {
+        int bos = r->cfg->bos_token_id >= 0 ? r->cfg->bos_token_id : r->t->bos_token_id;
+        if (bos >= 0) toks[n++] = bos;
+    }
+    int k = toks ? tokenizer_encode(r->t, text, rd, toks + n, (int)rd + 1) : -1;
+    if (k < 0) {
+        fprintf(stderr, "Error: could not tokenize %s\n", path);
+    } else {
+        ij.toks = toks;
+        ij.n = n + k;
+        printf("imatrix: %d tokens, chunks of %d\n", ij.n, r->args->ppl_ctx);
+        if (cli_job_run(app, imat_job, &ij, NULL, print_piece, NULL, NULL) != 0)
+            fprintf(stderr, "\nError: the engine did not run the imatrix job\n");
+        else if (ij.err == TN_OK && imat_save(&ij.set, out) == 0) {
+            printf("\nimatrix: %d chunks, %d matrices -> %s\n", ij.set.chunk_count, ij.set.n, out);
+            rc = 0;
+        }
+    }
+    imat_free(&ij.set);
+    free(toks);
+    free(text);
+    return rc;
 }
