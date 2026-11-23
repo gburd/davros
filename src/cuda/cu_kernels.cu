@@ -891,3 +891,154 @@ extern "C" int cu_gather_rows(void *st, const float *src, float *dst, const int 
     gather_rows_kernel<<<(unsigned)count, 256, 0, ST(st)>>>(src, dst, idx, width);
     return LAUNCHED();
 }
+
+/* ── Trellis codes (2026-11-23) ───────────────────────────────────────────
+ * LookAtMyQuant's row trellis codes (quant/trellis.h); the design of its
+ * CUDA decode kernels (runtime_cuda/inkling/gemv.py and matvec.ptx; MIT,
+ * Copyright (c) 2026 Shin Megami Boson; see NOTICE): a chunk of 8 columns
+ * reads one 64-bit window of the row's bit stream and takes each 12-bit
+ * state with fixed shifts; the table sits in shared memory. */
+
+/* The 64 stream bits of row (words long) from the word holding bit `bit`. */
+static __device__ __forceinline__ unsigned long long tr_window(const uint32_t *row, uint32_t words, uint32_t bit) {
+    uint32_t w = bit >> 5;
+    unsigned long long v = __ldg(row + w);
+    if (w + 1 < words) v |= (unsigned long long)__ldg(row + w + 1) << 32;
+    return v >> (bit & 31u);
+}
+
+/* out[r] = H (s .* x[r]) (quant/rht.h): a block per row, the row in shared
+ * memory (n floats, dynamic). For p > 2 each element of the [a][p] view
+ * first becomes sum_l row[l] B[j][l] in the CPU's order (bt = B^T, entries
+ * -1, 0 and 1: exact products), then the butterflies along a, as tr_rht:
+ * the CPU's bits. */
+__global__ void tr_rht_kernel(const float *x, float *out, const uint32_t *signs, const float *bt, int n, int a,
+                              int p, float norm) {
+    extern __shared__ float s[];
+    const float *xr = x + (size_t)blockIdx.x * n;
+    for (int e = threadIdx.x; e < n; e += blockDim.x) {
+        if (p > 2) {
+            int i = e / p, j = e % p;
+            float acc = 0.0f;
+            for (int l = 0; l < p; l++) {
+                int c = i * p + l;
+                float v = (signs[c >> 5] >> (c & 31)) & 1u ? -xr[c] : xr[c];
+                acc = __fadd_rn(acc, __fmul_rn(bt[l * p + j], v));
+            }
+            s[e] = acc;
+        } else {
+            s[e] = (signs[e >> 5] >> (e & 31)) & 1u ? -xr[e] : xr[e];
+        }
+    }
+    __syncthreads();
+    int rows = p <= 2 ? n : a, width = p <= 2 ? 1 : p;
+    for (int h = 1; h < rows; h <<= 1) {
+        int hw = h * width;
+        for (int q = threadIdx.x; q < n / 2; q += blockDim.x) {
+            int u = (q / hw) * 2 * hw + q % hw, v = u + hw;
+            float l = s[u], r = s[v];
+            s[u] = l + r;
+            s[v] = l - r;
+        }
+        __syncthreads();
+    }
+    float *o = out + (size_t)blockIdx.x * n;
+    for (int e = threadIdx.x; e < n; e += blockDim.x) o[e] = s[e] * norm;
+}
+
+extern "C" int cu_tr_rht(void *st, const float *x, float *out, const uint32_t *signs, const float *bt, int n,
+                         int a, int p, float norm, int rows) {
+    if ((size_t)n * 4 > 48 * 1024) return -1;   /* the static shared limit; davros's widths are far below */
+    tr_rht_kernel<<<(unsigned)rows, 256, (size_t)n * 4, ST(st)>>>(x, out, signs, bt, n, a, p, norm);
+    return LAUNCHED();
+}
+
+/* The trellis GEMV: a warp per weight row of one row group, lane L taking
+ * chunks L, L + 32, ...; R input rows per pass. The table is staged in
+ * shared memory by the block. Each lane sums its chunks in order and the
+ * warp sums lanes in a fixed tree, so a row's result does not depend on
+ * how many input rows the launch has (batch invariant). */
+#define TR_WARPS 8
+template <int R>
+__global__ void __launch_bounds__(TR_WARPS * 32)
+tr_gemv_kernel(const uint32_t *__restrict__ codes, const float *__restrict__ scales, const int *__restrict__ map,
+               const float *__restrict__ table, const float *__restrict__ x, float *__restrict__ out, int n, int d,
+               int k, int grows, int rows, int acc) {
+    __shared__ float tab[4096];
+    for (int i = threadIdx.x; i < 4096; i += blockDim.x) tab[i] = __ldg(table + i);
+    __syncthreads();
+    int lane = threadIdx.x & 31;
+    int j = blockIdx.x * TR_WARPS + (threadIdx.x >> 5);
+    if (j >= grows) return;
+    const uint32_t P = ((uint32_t)n + 31u) / 32u * 32u, words = P / 32u * (uint32_t)k;
+    const uint32_t *row = codes + (size_t)j * words;
+    float s[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) s[r] = 0.0f;
+    for (int c = lane; c < n / 8; c += 32) {
+        unsigned long long v = tr_window(row, words, (P - 8u - 8u * (uint32_t)c) * (uint32_t)k);
+        float wv[8];
+#pragma unroll
+        for (int i = 0; i < 8; i++) wv[i] = tab[(uint32_t)(v >> ((7 - i) * k)) & 4095u];
+#pragma unroll
+        for (int r = 0; r < R; r++)
+            if (r < rows) {
+                const float4 *xv = (const float4 *)(x + (size_t)r * n + (size_t)c * 8);
+                float4 a = xv[0], b = xv[1];
+                float t = wv[0] * a.x + wv[1] * a.y + wv[2] * a.z + wv[3] * a.w +
+                          wv[4] * b.x + wv[5] * b.y + wv[6] * b.z + wv[7] * b.w;
+                s[r] += t;
+            }
+    }
+#pragma unroll
+    for (int r = 0; r < R; r++) s[r] = warp_sum(s[r]);
+    if (lane < rows && lane < R) {
+        float v = 0.0f;
+#pragma unroll
+        for (int r = 0; r < R; r++) if (r == lane) v = s[r];
+        v *= __ldg(scales + j);
+        float *o = out + (size_t)lane * d + (map ? map[j] : j);
+        *o = acc ? *o + v : v;
+    }
+}
+
+extern "C" int cu_tr_gemv(void *st, const uint32_t *codes, const float *scales, const int *map, const float *table,
+                          const float *x, float *out, int n, int d, int k, int grows, int rows, int acc) {
+    dim3 g((unsigned)((grows + TR_WARPS - 1) / TR_WARPS)), b(TR_WARPS * 32);
+    for (int r0 = 0; r0 < rows; r0 += CU_GEMV_MAX_ROWS) {
+        int nr = rows - r0 < CU_GEMV_MAX_ROWS ? rows - r0 : CU_GEMV_MAX_ROWS;
+        const float *xr = x + (size_t)r0 * n;
+        float *o = out + (size_t)r0 * d;
+        if (nr == 1) tr_gemv_kernel<1><<<g, b, 0, ST(st)>>>(codes, scales, map, table, xr, o, n, d, k, grows, nr, acc);
+        else if (nr == 2) tr_gemv_kernel<2><<<g, b, 0, ST(st)>>>(codes, scales, map, table, xr, o, n, d, k, grows, nr, acc);
+        else if (nr <= 4) tr_gemv_kernel<4><<<g, b, 0, ST(st)>>>(codes, scales, map, table, xr, o, n, d, k, grows, nr, acc);
+        else if (nr <= 8) tr_gemv_kernel<8><<<g, b, 0, ST(st)>>>(codes, scales, map, table, xr, o, n, d, k, grows, nr, acc);
+        else tr_gemv_kernel<16><<<g, b, 0, ST(st)>>>(codes, scales, map, table, xr, o, n, d, k, grows, nr, acc);
+    }
+    return LAUNCHED();
+}
+
+/* Rows of one group to F16 at their matrix rows: dst[map(j)][c] =
+ * half(table[state] * scale[j]). Thread per 8-column chunk. */
+__global__ void tr_dequant_kernel(const uint32_t *codes, const float *scales, const int *map, const float *table,
+                                  int n, int k, int grows, __half *dst) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x, per = (size_t)n / 8;
+    if (i >= (size_t)grows * per) return;
+    int j = (int)(i / per), c = (int)(i % per);
+    const uint32_t P = ((uint32_t)n + 31u) / 32u * 32u, words = P / 32u * (uint32_t)k;
+    unsigned long long v = tr_window(codes + (size_t)j * words, words, (P - 8u - 8u * (uint32_t)c) * (uint32_t)k);
+    float s = scales[j];
+    __half2 *o = (__half2 *)(dst + (size_t)(map ? map[j] : j) * n + (size_t)c * 8);
+#pragma unroll
+    for (int q = 0; q < 4; q++)
+        o[q] = __floats2half2_rn(__ldg(table + ((uint32_t)(v >> ((7 - 2 * q) * k)) & 4095u)) * s,
+                                 __ldg(table + ((uint32_t)(v >> ((6 - 2 * q) * k)) & 4095u)) * s);
+}
+
+extern "C" int cu_tr_dequant_f16(void *st, const uint32_t *codes, const float *scales, const int *map,
+                                 const float *table, int n, int k, int grows, void *dst) {
+    size_t total = (size_t)grows * (size_t)(n / 8);
+    tr_dequant_kernel<<<(unsigned)((total + 255) / 256), 256, 0, ST(st)>>>(codes, scales, map, table, n, k, grows,
+                                                                          (__half *)dst);
+    return LAUNCHED();
+}

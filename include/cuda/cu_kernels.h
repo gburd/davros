@@ -95,6 +95,21 @@ int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc, 
                       const int *slot, float *out, const int *blocks, int n_blocks, int nq, int nk, int hd,
                       int max_seq, int layer, int n_layers, float scale);
 int cu_attn_ok(int hd, int group);
+/* Trellis codes (quant/trellis.h, 2026-11-23). x [rows][n] rotated into
+ * out [rows][n] (quant/rht.h tr_rht's bits): signs one bit a column, bt
+ * Paley's factor transposed for p > 2 (else NULL), norm (float)(1 /
+ * sqrt(n)). n * 4 bytes must fit a block's shared memory (48 KiB). */
+int cu_tr_rht(void *st, const float *x, float *out, const uint32_t *signs, const float *bt, int n, int a, int p,
+              float norm, int rows);
+/* out[r][map(j)] (+)= scale[j] sum_c table[state_jc] x[r][c] for the
+ * grows rows of one row group (map NULL: row j), x rotated. d: the
+ * matrix's rows (out's stride). n % 32 == 0. */
+int cu_tr_gemv(void *st, const uint32_t *codes, const float *scales, const int *map, const float *table,
+               const float *x, float *out, int n, int d, int k, int grows, int rows, int acc);
+/* One row group's rows as F16, dst[map(j)][c] = half(table[state] scale[j]). */
+int cu_tr_dequant_f16(void *st, const uint32_t *codes, const float *scales, const int *map, const float *table,
+                      int n, int k, int grows, void *dst);
+
 /* dst[i] = src[idx[i]] for i < count, rows of width floats. */
 int cu_gather_rows(void *st, const float *src, float *dst, const int *idx, int count, int width);
 

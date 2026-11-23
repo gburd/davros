@@ -7,6 +7,8 @@
 #include "backend/to_q8_0.h"
 #include "core/gguf_reader.h"
 #include "cuda/cu_kernels.h"
+#include "quant/rht.h"
+#include "quant/trellis.h"
 
 #include <cublas_v2.h>
 #include <cuda_runtime_api.h>
@@ -297,11 +299,25 @@ static int collect(CuDev *d) {
 
 /* ── Model ────────────────────────────────────────────────────────────── */
 
+/* A trellis matrix on the device (2026-11-23): one allocation (q) with the
+ * sign bits, Paley's B^T (p > 2) and per row group its codes, scales, row
+ * map and table, at these byte offsets. */
+typedef struct {
+    int a, p, n_groups;
+    float norm;               /* (float)(1 / sqrt(n)), as tr_rht */
+    int rot;                  /* matrices of one input with the same signs share a rotation id */
+    const uint32_t *host_signs;
+    size_t signs, bt;
+    struct { int k, rows, has_map; size_t codes, scales, map, table; } g[TR_MAX_GROUPS];
+} CuTr;
+
 /* One projection: the stored weights (q, of type wt) and the F16 form
- * cuBLAS reads (h: q itself for F16 weights, a copy, or NULL). */
+ * cuBLAS reads (h: q itself for F16 weights, a copy, or NULL); tr, for
+ * trellis weights (wt CU_WT_TR). */
 typedef struct {
     void *q, *h;
     int   wt, n, d;
+    CuTr *tr;
 } CuW;
 
 typedef struct {
@@ -354,6 +370,14 @@ struct CuModel {
     size_t weight_bytes;      /* the weights as stored */
     size_t copies_bytes;      /* their F16 copies for cuBLAS (make_f16_copies) */
     size_t copies_want;       /* the copies of every quantized weight */
+    /* Trellis projections: their rotated input [max_rows][tr_wide] (one
+     * buffer: the stream orders each rotation after the matmuls that read
+     * the one before), which buffer and rotation it holds in this step
+     * (xr_of NULL: none), and the next rotation id. */
+    float *xr;
+    const float *xr_of;
+    int xr_rot;
+    int tr_wide, tr_rot_next;
 };
 
 static int head_width(const Config *cfg, const MoEConfig *mc) {
@@ -367,9 +391,13 @@ static const float *qk_norm_w(const TransformerWeights *w, const MoEConfig *mc, 
     return std ? std[l] : NULL;
 }
 
+/* The trellis weight type: not a cu_gemv type, run by cu_tr_*. */
+#define CU_WT_TR 16
+
 static int map_type(int t) {
     if (dv_q8_0_source_type(t) >= 0) return CU_WT_Q8_0;   /* converted at upload (dv_to_q8_0) */
     switch (t) {
+    case WEIGHT_TYPE_TRELLIS: return CU_WT_TR;
     case WEIGHT_TYPE_F16: return CU_WT_F16;
     case WEIGHT_TYPE_Q8_0: return CU_WT_Q8_0;
     case WEIGHT_TYPE_Q4K: case WEIGHT_TYPE_Q4K_X8: return CU_WT_Q4K;
@@ -383,7 +411,8 @@ static const char *layer_unsupported(const TransformerWeights *w, int l) {
     const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                        w->w1_type[l], w->w2_type[l], w->w3_type[l] };
     for (int i = 0; i < 7; i++)
-        if (map_type(t[i]) < 0) return "only F16, Q8_0, Q4_0/1, Q5_0/1 and Q2_K-Q6_K projection weights run on CUDA so far";
+        if (map_type(t[i]) < 0)
+            return "only F16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis projection weights run on CUDA so far";
     if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
         return "sub-norms are not on the CUDA path yet";
     if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) || (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))
@@ -456,12 +485,69 @@ static void *dev_alloc(CuModel *m, size_t bytes) {
     return p;
 }
 
+/* A trellis matrix (the loader's TrMatrix) into o: one allocation, each
+ * part 16-byte aligned. rot: the id of an earlier matrix of the layer
+ * (prev[0..n_prev)) with the same width and signs, else a new one. 0 or -1. */
+static int upload_tr(CuModel *m, CuW *o, const TrMatrix *tm, CuW *const *prev, int n_prev) {
+    CuTr *t = (CuTr *)calloc(1, sizeof(*t));
+    if (!t) return -1;
+    o->tr = t;
+    t->n_groups = tm->n_groups;
+    t->norm = (float)(1.0 / sqrt((double)tm->n));
+    if (tr_rht_factor(tm->n, &t->a, &t->p) != 0) return -1;
+    const size_t sw = (size_t)(tm->n + 31) / 32;
+    t->rot = ++m->tr_rot_next;
+    for (int i = 0; i < n_prev; i++)
+        if (prev[i]->tr && prev[i]->n == tm->n && memcmp(prev[i]->tr->host_signs, tm->sign_bits, sw * 4) == 0)
+            t->rot = prev[i]->tr->rot;
+    t->host_signs = tm->sign_bits;
+    size_t at = 0;
+#define TR_PART(field, bytes) do { t->field = at; at += ((bytes) + 15) & ~(size_t)15; } while (0)
+    TR_PART(signs, sw * 4);
+    if (t->p > 2) TR_PART(bt, (size_t)t->p * t->p * 4);
+    for (int g = 0; g < tm->n_groups; g++) {
+        const TrGroup *gr = &tm->g[g];
+        t->g[g].k = gr->k;
+        t->g[g].rows = gr->rows;
+        t->g[g].has_map = gr->row_map != NULL;
+        TR_PART(g[g].codes, (size_t)gr->rows * tr_row_words(tm->n, gr->k) * 4);
+        TR_PART(g[g].scales, (size_t)gr->rows * 4);
+        if (gr->row_map) TR_PART(g[g].map, (size_t)gr->rows * 4);
+        TR_PART(g[g].table, (size_t)TR_STATES * 4);
+    }
+#undef TR_PART
+    unsigned char *h = (unsigned char *)calloc(1, at);
+    if (!h) return -1;
+    memcpy(h + t->signs, tm->sign_bits, sw * 4);
+    int ok = t->p <= 2 || tr_paley_t((float *)(void *)(h + t->bt), t->p - 1) == 0;
+    for (int g = 0; g < tm->n_groups; g++) {
+        const TrGroup *gr = &tm->g[g];
+        memcpy(h + t->g[g].codes, gr->codes, (size_t)gr->rows * tr_row_words(tm->n, gr->k) * 4);
+        memcpy(h + t->g[g].scales, gr->scales, (size_t)gr->rows * 4);
+        if (gr->row_map) memcpy(h + t->g[g].map, gr->row_map, (size_t)gr->rows * 4);
+        memcpy(h + t->g[g].table, gr->table, (size_t)TR_STATES * 4);
+    }
+    o->q = ok ? dev_upload(m, h, at) : NULL;
+    free(h);
+    if (o->q && o->n > m->tr_wide) m->tr_wide = o->n;
+    return o->q ? 0 : -1;
+}
+
 /* A weight of loader type t, d rows of n, in its device form (the header's
- * layouts). Returns 0 or -1. */
+ * layouts). Returns 0 or -1. prev: the layer's projections before this one
+ * (trellis matrices share rotations with them). */
+static int upload_weight_tr(CuModel *m, CuW *o, const void *src, int t, int n, int d, CuW *const *prev,
+                            int n_prev);
 static int upload_weight(CuModel *m, CuW *o, const void *src, int t, int n, int d) {
+    return upload_weight_tr(m, o, src, t, n, d, NULL, 0);
+}
+
+static int upload_weight_tr(CuModel *m, CuW *o, const void *src, int t, int n, int d, CuW *const *prev,
+                            int n_prev) {
     o->wt = map_type(t);
     o->n = n;
     o->d = d;
+    if (o->wt == CU_WT_TR) return upload_tr(m, o, (const TrMatrix *)src, prev, n_prev);
     size_t e = (size_t)n * (size_t)d;
     unsigned char *h = NULL;
     size_t bytes = 0;
@@ -546,6 +632,22 @@ static int upload_cls(CuModel *m) {
     return rc;
 }
 
+/* Weight o as [d][n] F16 into dst: cu_dequant_f16, or for trellis
+ * weights each row group at its rows (in the rotated basis). */
+static int dequant_w(void *st, const CuW *o, void *dst) {
+    if (o->wt != CU_WT_TR) return cu_dequant_f16(st, o->q, o->wt, o->n, o->d, 0, o->d, dst);
+    const CuTr *t = o->tr;
+    const char *b = (const char *)o->q;
+    for (int g = 0; g < t->n_groups; g++)
+        if (cu_tr_dequant_f16(st, (const uint32_t *)(const void *)(b + t->g[g].codes),
+                              (const float *)(const void *)(b + t->g[g].scales),
+                              t->g[g].has_map ? (const int *)(const void *)(b + t->g[g].map) : NULL,
+                              (const float *)(const void *)(b + t->g[g].table), o->n, t->g[g].k, t->g[g].rows,
+                              dst) != 0)
+            return -1;
+    return 0;
+}
+
 /* F16 copies of the quantized weights for cuBLAS. They double or triple
  * a quantized model's footprint, so they take at most half the device
  * memory free once the part's own buffers exist (each part, model or
@@ -581,7 +683,7 @@ static void make_f16_copies(CuModel *m) {
             m->copies_want += bytes;
             void *p = NULL;
             if (all && m->copies_bytes + bytes <= budget && cudaMalloc(&p, bytes) == cudaSuccess) {
-                if (cu_dequant_f16(NULL, o->q, o->wt, o->n, o->d, 0, o->d, p) == 0) {
+                if (dequant_w(NULL, o, p) == 0) {
                     o->h = p;
                     m->copies_bytes += bytes;
                     continue;
@@ -603,6 +705,7 @@ static void make_f16_copies(CuModel *m) {
 static void free_w(CuW *o) {
     if (o->h && o->h != o->q) cudaFree(o->h);
     cudaFree(o->q);
+    free(o->tr);
 }
 
 void cu_model_free(CuModel *m) {
@@ -619,7 +722,7 @@ void cu_model_free(CuModel *m) {
     free(m->L);
     free_w(&m->cls);
     void *ps[] = { m->rms_final, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v, m->att, m->hb, m->hb2,
-                   m->logits, m->attn_part, m->xh, m->xq, m->wtmp, m->meta_d };
+                   m->logits, m->attn_part, m->xh, m->xq, m->wtmp, m->meta_d, m->xr };
     for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
     cudaFreeHost(m->meta_h);
     cudaFreeHost(m->out_h);
@@ -634,11 +737,14 @@ void cu_model_free(CuModel *m) {
 static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     const TransformerWeights *w = m->w;
     int dim = m->dim, hid = m->hidden, kvd = m->kv_dim, qd = m->qd;
-    if (upload_weight(m, &y->wq, w->wq[l], w->wq_type[l], dim, qd) || upload_weight(m, &y->wk, w->wk[l], w->wk_type[l], dim, kvd) ||
-        upload_weight(m, &y->wv, w->wv[l], w->wv_type[l], dim, kvd) || upload_weight(m, &y->wo, w->wo[l], w->wo_type[l], qd, dim) ||
-        upload_weight(m, &y->w1, w->w1[l], w->w1_type[l], dim, hid) || upload_weight(m, &y->w2, w->w2[l], w->w2_type[l], hid, dim) ||
-        upload_weight(m, &y->w3, w->w3[l], w->w3_type[l], dim, hid))
-        return -1;
+    /* In CuLayer order (wq .. w3), so each sees the ones before it. */
+    CuW *const ws[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
+    const void *src[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
+    const int ty[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l],
+                        w->w2_type[l], w->w3_type[l] };
+    const int nn[7] = { dim, dim, dim, qd, dim, hid, dim }, dd[7] = { qd, kvd, kvd, dim, hid, dim, hid };
+    for (int i = 0; i < 7; i++)
+        if (upload_weight_tr(m, ws[i], src[i], ty[i], nn[i], dd[i], ws, i) != 0) return -1;
     y->rms_att = (float *)dev_upload(m, w->rms_att_weight[l], (size_t)dim * 4);
     y->rms_ffn = (float *)dev_upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
     if (!y->rms_att || !y->rms_ffn) return -1;
@@ -677,6 +783,7 @@ static int alloc_buffers(CuModel *m) {
     m->xh = dev_alloc(m, R * wide * 2);
     m->xq = dev_alloc(m, R * wide + R * (wide / 32) * 4);
     if (m->last) m->logits = (float *)dev_alloc(m, R * (size_t)m->vocab * 4);
+    if (m->tr_wide > 0) m->xr = (float *)dev_alloc(m, R * (size_t)m->tr_wide * 4);
     m->attn_chunk = (m->max_seq + CU_ATTN_MAX_SPLIT - 1) / CU_ATTN_MAX_SPLIT;
     if (m->attn_chunk < CU_ATTN_MIN_CHUNK) m->attn_chunk = CU_ATTN_MIN_CHUNK;
     m->attn_split = (m->max_seq + m->attn_chunk - 1) / m->attn_chunk;
@@ -691,6 +798,7 @@ static int alloc_buffers(CuModel *m) {
     if (cudaMallocHost((void **)&m->meta_h, m->meta_bytes) != cudaSuccess) m->meta_h = NULL;
     if (cudaMallocHost((void **)&m->out_h, out) != cudaSuccess) m->out_h = NULL;
     return m->kc && m->vc && m->x && m->xb && m->q && m->k && m->v && m->att && m->hb && m->hb2 && m->xh && m->xq &&
+           (m->tr_wide == 0 || m->xr) &&
            (!m->last || m->logits) && (m->attn_split == 1 || m->attn_part) && m->meta_d && m->meta_h &&
            m->out_h ? 0 : -1;
 }
@@ -794,10 +902,38 @@ static int gemm_from(const CuModel *m, const CuW *wt) {
     return m->gemm_rows;
 }
 
+/* A trellis weight's input: x rotated by its signs into m->xr, unless
+ * xr holds that already (xr_of, reset with xh_of at every new input). */
+static const float *tr_input(CuModel *m, const CuW *wt, const float *x, int rows) {
+    const CuTr *t = wt->tr;
+    if (m->xr_of == x && m->xr_rot == t->rot) return m->xr;
+    const char *b = (const char *)wt->q;
+    CHK(cu_tr_rht((void *)m->dev->stream, x, m->xr, (const uint32_t *)(const void *)(b + t->signs),
+                  t->p > 2 ? (const float *)(const void *)(b + t->bt) : NULL, wt->n, t->a, t->p, t->norm, rows));
+    if (m->xh_of == m->xr) m->xh_of = NULL;   /* its F16 copy is of the old rotation */
+    m->xr_of = x;
+    m->xr_rot = t->rot;
+    return m->xr;
+}
+
 static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, int acc) {
     void *st = (void *)m->dev->stream;
     const void *wh = wt->h;
     int gemm = rows >= gemm_from(m, wt);
+    if (wt->wt == CU_WT_TR) {
+        x = tr_input(m, wt, x, rows);
+        if (!gemm) {
+            const CuTr *t = wt->tr;
+            const char *b = (const char *)wt->q;
+            for (int g = 0; g < t->n_groups; g++)
+                CHK(cu_tr_gemv(st, (const uint32_t *)(const void *)(b + t->g[g].codes),
+                               (const float *)(const void *)(b + t->g[g].scales),
+                               t->g[g].has_map ? (const int *)(const void *)(b + t->g[g].map) : NULL,
+                               (const float *)(const void *)(b + t->g[g].table), x, out, wt->n, wt->d, t->g[g].k,
+                               t->g[g].rows, rows, acc));
+            return;
+        }
+    }
     if (!gemm && wt->wt == CU_WT_Q8_0 && m->q8_act) {
         if (m->xq_of != x) {
             CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
@@ -815,7 +951,7 @@ static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, 
         m->xh_of = x;
     }
     if (!wh) {
-        CHK(cu_dequant_f16(st, wt->q, wt->wt, wt->n, wt->d, 0, wt->d, m->wtmp));
+        CHK(dequant_w(st, wt, m->wtmp));
         wh = m->wtmp;
     }
     const float one = 1.0f, beta = acc ? 1.0f : 0.0f;
@@ -848,7 +984,7 @@ static void record_step(CuModel *m, int n, int nw) {
     for (int l = 0; l < m->n_layers; l++) {
         const CuLayer *y = &m->L[l];
         CHK(cu_rmsnorm(st, m->x, y->rms_att, m->xb, dim, n, eps));
-        m->xh_of = m->xq_of = NULL;
+        m->xh_of = m->xq_of = m->xr_of = NULL;
         mm(m, &y->wq, m->xb, m->q, n, 0);
         mm(m, &y->wk, m->xb, m->k, n, 0);
         mm(m, &y->wv, m->xb, m->v, n, 0);
@@ -866,7 +1002,7 @@ static void record_step(CuModel *m, int n, int nw) {
                          m->hd, m->max_seq, l, m->n_layers, scale, split, m->attn_chunk, rmap));
         mm(m, &y->wo, m->att, m->x, n, 1);
         CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, dim, n, eps));
-        m->xh_of = m->xq_of = NULL;
+        m->xh_of = m->xq_of = m->xr_of = NULL;
         mm(m, &y->w1, m->xb, m->hb, n, 0);
         mm(m, &y->w3, m->xb, m->hb2, n, 0);
         CHK(cu_act_mul(st, m->hb, m->hb2, (size_t)n * hid, cfg->act_type));
