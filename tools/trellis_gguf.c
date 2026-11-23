@@ -11,13 +11,30 @@
  * Build after `make release` (it links the release objects):
  *     cc -std=c99 -O3 -march=native -Iinclude -D_POSIX_C_SOURCE=200809L \
  *        -o build/tools/trellis_gguf tools/trellis_gguf.c \
- *        $(find build -name '*.o' -not -path 'build/tests/*' -not -name main.o) \
+ *        <every release object but build/cli/main.o and build/tests> \
  *        build/xtc/libxtc.a -lstdc++ -pthread -lm -ldl
- *     build/tools/trellis_gguf in-f16.gguf out.gguf <k> [threads]
+ *     build/tools/trellis_gguf in-f16.gguf out.gguf <k> [threads [calib.txt chunks]]
+ *
+ * With calib.txt, block LDLQ (tr_encode_ldlq): the source model runs over
+ * `chunks` chunks of 512 tokens of the text (BOS first) and each
+ * projection's input second moment H = sum x x^T is collected through
+ * tn_imatrix_hook; matrices that read one input share it.  shortcut: H
+ * comes from the full-precision model, not re-measured after each layer is
+ * quantized (LookAtMyQuant's "true sequential" order); fine for a first
+ * measurement, revisit in the fit mode.
  *
  * The source projections must be F32, F16 or BF16.
  */
+#include "cli/model_load.h"
 #include "core/gguf_quant.h"
+#include "core/text_file.h"
+#include "kv_cache/sliding_window.h"
+#include "math/simd_dispatch.h"
+#include "speculative/spec_scratch.h"
+#include "tokenizer/tokenizer.h"
+#include "tokenizer/tokenizer_gguf.h"
+#include "transformer/dense_matmul_dispatch.h"
+#include "transformer/forward.h"
 #include "core/gguf_reader.h"
 #include "core/f16.h"
 #include "memory/mapped_file.h"
@@ -105,6 +122,156 @@ typedef struct {
     int type;
 } OutTensor;
 
+/* ── H collection ───────────────────────────────────────────────────────── */
+
+/* One input of a layer: the projections that read it (by weight pointer)
+ * and H, n x n.  Per layer: attn (q, k, v), o, ffn (gate, up), down. */
+typedef struct {
+    const tn_i8 *w[3];
+    int n;
+    float *h;
+} HSlot;
+
+static HSlot *g_hs;
+static int g_n_hs;
+static ThreadPool *g_tp;
+
+typedef struct {
+    float *h;
+    const float *x;
+    int n, n_tokens;
+} HAdd;
+
+/* Rows a of the lower triangle: h[a][b] += sum_t x_t[a] x_t[b], b <= a. */
+static void h_add_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const HAdd *a = arg;
+    for (int r = start; r < end; r++) {
+        float *row = a->h + (size_t)r * a->n;
+        for (int t = 0; t < a->n_tokens; t++) {
+            const float *xt = a->x + (size_t)t * a->n;
+            const float xa = xt[r];
+            for (int b = 0; b <= r; b++) row[b] += xa * xt[b];
+        }
+    }
+}
+
+static void h_hook(const tn_i8 *w, const float *x, int n, int n_tokens) {
+    for (int i = 0; i < g_n_hs; i++) {
+        HSlot *s = &g_hs[i];
+        if (s->w[0] != w) continue;   /* the first reader of an input adds it once */
+        if (s->n != n) return;
+        HAdd a = { s->h, x, n, n_tokens };
+        threadpool_dispatch(g_tp, h_add_task, &a, n);
+        return;
+    }
+}
+
+/* Runs the model over the calibration text; fills g_hs (lower triangles,
+ * then mirrored).  0, or -1 with a message. */
+static int collect_h(const char *model_path, const char *calib, int chunks, ThreadPool *tp) {
+    LoadedModel lm;
+    if (load_gguf_model(&lm, model_path, false, 512, tp, false) != TN_OK) return -1;
+    const Config *c = &lm.config;
+    const TransformerWeights *w = &lm.weights;
+    if (!transformer_forward_multi_supported(w, &lm.moe_config) || lm.moe_config.is_moe) {
+        fprintf(stderr, "LDLQ needs a dense model on the batched forward\n");
+        return -1;
+    }
+    const int dim = c->dim, qd = c->n_heads * config_head_dim(c), hid = c->hidden_dim;
+    g_n_hs = 4 * c->n_layers;
+    g_hs = calloc((size_t)g_n_hs, sizeof(HSlot));
+    for (int l = 0; l < c->n_layers; l++) {
+        HSlot *s = g_hs + 4 * l;
+        s[0] = (HSlot){ { w->wq[l], w->wk[l], w->wv[l] }, dim, NULL };
+        s[1] = (HSlot){ { w->wo[l], NULL, NULL }, qd, NULL };
+        s[2] = (HSlot){ { w->w1[l], w->w3[l], NULL }, dim, NULL };
+        s[3] = (HSlot){ { w->w2[l], NULL, NULL }, hid, NULL };
+    }
+    for (int i = 0; i < g_n_hs; i++) {
+        g_hs[i].h = calloc((size_t)g_hs[i].n * g_hs[i].n, sizeof(float));
+        if (!g_hs[i].h) { fprintf(stderr, "out of memory for H\n"); return -1; }
+    }
+    Tokenizer t;
+    memset(&t, 0, sizeof(t));
+    size_t len = 0;
+    char *text = tn_read_text_file(calib, (size_t)64 << 20, &len);
+    if (!text || tokenizer_load_from_gguf(&t, &lm.gguf_hdr) != TN_OK) return -1;
+    const int n_ctx = 512;
+    /* Enough text for the chunks (a token is under 16 bytes), all of it tokenized. */
+    if (len > (size_t)chunks * n_ctx * 16) len = (size_t)chunks * n_ctx * 16;
+    int *toks = malloc(sizeof(int) * (len + 1));
+    const int got = tokenizer_encode(&t, text, len, toks, (int)len + 1);
+    if (got < chunks * n_ctx) chunks = got / n_ctx;
+    fprintf(stderr, "calibration: %d chunks of %d tokens (%d tokens read)\n", chunks, n_ctx, got);
+    const int bos = c->bos_token_id >= 0 ? c->bos_token_id : t.bos_token_id;
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    enum { ROWS = 64 };
+    if (spec_batch_scratch_alloc(&sb, c, ROWS) != TN_OK) return -1;
+    RunState *s = lm.state;
+    run_state_kv_reserve(s, c, n_ctx);
+    g_tp = tp;
+    tn_imatrix_hook = h_hook;
+    for (int ch = 0; ch < chunks; ch++) {
+        sw_init(&s->sw, s->max_seq_len, 0);
+        for (int j0 = 0; j0 < n_ctx; j0 += ROWS) {
+            int tok[ROWS], pos[ROWS];
+            RunState *st[ROWS];
+            unsigned char want[ROWS] = { 0 };
+            float dummy;
+            for (int k = 0; k < ROWS; k++) {
+                const int j = j0 + k;
+                tok[k] = j == 0 && bos >= 0 ? bos : toks[ch * n_ctx + j];
+                pos[k] = j;
+                st[k] = s;
+            }
+            const TernaryError fe = transformer_forward_multi_ex(tok, pos, st, ROWS, want, c, w,
+                                                                 &sb, &lm.moe_config, tp, &dummy);
+            if (fe != TN_OK) {
+                fprintf(stderr, "calibration forward failed: %s\n", tn_error_str(fe));
+                return -1;
+            }
+        }
+        fprintf(stderr, "\rcalibration chunk %d/%d", ch + 1, chunks);
+    }
+    fprintf(stderr, "\n");
+    tn_imatrix_hook = NULL;
+    for (int i = 0; i < g_n_hs; i++) {
+        double tr = 0.0;
+        for (int a = 0; a < g_hs[i].n; a++) tr += g_hs[i].h[(size_t)a * g_hs[i].n + a];
+        if (tr == 0.0) {
+            fprintf(stderr, "input %d of layer %d saw no rows (its projections did not run "
+                            "through the batched dispatch)\n", i % 4, i / 4);
+            return -1;
+        }
+    }
+    for (int i = 0; i < g_n_hs; i++) {
+        const int n = g_hs[i].n;
+        float *h = g_hs[i].h;
+        for (int a = 0; a < n; a++)
+            for (int b = a + 1; b < n; b++) h[(size_t)a * n + b] = h[(size_t)b * n + a];
+        for (int r = 0; r < 3; r++) g_hs[i].w[r] = NULL;   /* pointers die with the model */
+    }
+    spec_batch_scratch_free(&sb);
+    tokenizer_free(&t);
+    free(text);
+    free(toks);
+    loaded_model_free(&lm);
+    return 0;
+}
+
+/* The H slot of projection `name` (blk.L.role): 4 L + its input. */
+static int h_slot_of(const char *name) {
+    int l = atoi(name + 4);
+    const char *role = strchr(name + 4, '.') + 1;
+    if (!strncmp(role, "attn_q.", 7) || !strncmp(role, "attn_k.", 7) || !strncmp(role, "attn_v.", 7))
+        return 4 * l;
+    if (!strncmp(role, "attn_output.", 12)) return 4 * l + 1;
+    if (!strncmp(role, "ffn_gate.", 9) || !strncmp(role, "ffn_up.", 7)) return 4 * l + 2;
+    return 4 * l + 3;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s in.gguf out.gguf k [threads]\n", argv[0]);
@@ -117,7 +284,15 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cannot read %s\n", argv[1]);
         return 1;
     }
+    tn_simd_init();
     ThreadPool *tp = threadpool_create(threads);
+    const int ldlq = argc > 6;
+    if (ldlq && collect_h(argv[1], argv[5], atoi(argv[6]), tp) != 0) {
+        fprintf(stderr, "H collection failed\n");
+        return 1;
+    }
+    /* One environment per input, built at its first matrix. */
+    TrLdlqEnv *envs = ldlq ? calloc((size_t)g_n_hs, sizeof(TrLdlqEnv)) : NULL;
     OutTensor *out = calloc(g_hdr.n_tensors, sizeof(*out));
     double weights = 0.0, secs = 0.0, err = 0.0, ref = 0.0;
     for (uint64_t i = 0; i < g_hdr.n_tensors; i++) {
@@ -133,7 +308,24 @@ int main(int argc, char **argv) {
         struct timespec a, b;
         clock_gettime(CLOCK_MONOTONIC, &a);
         TrEncoded e;
-        if (tr_encode(&e, w, n, d, k, 0x5eed0000u + i, tp) != TN_OK) {
+        TernaryError er;
+        if (ldlq) {
+            const int hs = h_slot_of(t->name);
+            if (!envs[hs].u) {
+                const int hn = g_hs[hs].n;
+                if (hn != n ||
+                    tr_ldlq_env_init(&envs[hs], g_hs[hs].h, n, 0x5eed0000u + (uint64_t)hs, tp) != TN_OK) {
+                    fprintf(stderr, "%s: LDLQ environment failed\n", t->name);
+                    return 1;
+                }
+                free(g_hs[hs].h);
+                g_hs[hs].h = NULL;
+            }
+            er = tr_encode_ldlq(&e, w, d, k, &envs[hs], tp);
+        } else {
+            er = tr_encode(&e, w, n, d, k, 0x5eed0000u + i, tp);
+        }
+        if (er != TN_OK) {
             fprintf(stderr, "%s: encode failed (%d columns)\n", t->name, n);
             return 1;
         }

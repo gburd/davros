@@ -129,8 +129,8 @@ static void test_viterbi(void) {
         int cost_ok = 1, states_ok = 1, simd_ok = 1, path_ok = 1, read_ok = 1;
         const size_t rw = tr_row_words(n, k);
         for (int r = 0; r < TR_REF_ROWS; r++) {
-            const float c1 = tr_viterbi_row_scalar(x + r * n, n, k, tr_table(k), st, scr);
-            const float c2 = tr_viterbi_row(x + r * n, n, k, tr_table(k), st2, scr);
+            const float c1 = tr_viterbi_row_scalar(x + r * n, n, k, tr_table(k), 0, st, scr);
+            const float c2 = tr_viterbi_row(x + r * n, n, k, tr_table(k), 0, st2, scr);
             if (c1 != ref->cost[r]) cost_ok = 0;
             if (fnv_states(st, n) != ref->states_fnv[r]) states_ok = 0;
             if (c2 != c1 || memcmp(st, st2, sizeof(st)) != 0) simd_ok = 0;
@@ -312,6 +312,91 @@ static void test_gguf_type(void) {
     tr_encoded_free(&e);
 }
 
+/* tr(E H E^T) for E = W - decode(e), in the rotated basis where e lives:
+ * E' = W R^T - Wq' and Hr = R H R^T (R applied to H's rows, then to the
+ * rows of the transpose), so tr(E' Hr E'^T). */
+static double weighted_err(const float *w, const TrEncoded *e, const float *h, int n, int d) {
+    TrRhtPlan pl;
+    tr_rht_plan_init(&pl, n);
+    float *hr = malloc(sizeof(float) * (size_t)n * n), *q = malloc(sizeof(float) * (size_t)n);
+    float *row = malloc(sizeof(float) * (size_t)n), tmp[64];
+    memcpy(hr, h, sizeof(float) * (size_t)n * n);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < n; i++) tr_rht(&pl, hr + (size_t)i * n, e->m.sign_bits, tmp);
+        for (int i = 0; i < n; i++)
+            for (int j = i + 1; j < n; j++) {
+                const float t = hr[(size_t)i * n + j];
+                hr[(size_t)i * n + j] = hr[(size_t)j * n + i];
+                hr[(size_t)j * n + i] = t;
+            }
+    }
+    double tot = 0.0;
+    for (int r = 0; r < d; r++) {
+        memcpy(row, w + (size_t)r * n, sizeof(float) * (size_t)n);
+        tr_rht(&pl, row, e->m.sign_bits, tmp);
+        tr_decode_row(&e->m, 0, r, q);
+        for (int j = 0; j < n; j++) row[j] -= q[j];
+        for (int i = 0; i < n; i++) {
+            double hi = 0.0;
+            for (int j = 0; j < n; j++) hi += (double)hr[(size_t)i * n + j] * row[j];
+            tot += row[i] * hi;
+        }
+    }
+    free(hr); free(q); free(row);
+    tr_rht_plan_free(&pl);
+    return tot;
+}
+
+/* Block LDLQ against opgraph.codes.ldlq_words on the same W, H and signs:
+ * the same states, so the same H-weighted error (to float32 rounding of
+ * the error sum here), well below the unweighted encoder's. */
+static void test_ldlq(void) {
+    const int n = TR_REF_LDLQ_N, d = TR_REF_LDLQ_D, T = TR_REF_LDLQ_T;
+    float *x = malloc(sizeof(float) * (size_t)T * n), *w = malloc(sizeof(float) * (size_t)d * n);
+    float *h = calloc((size_t)n * n, sizeof(float));
+    double *hd = calloc((size_t)n * n, sizeof(double));
+    gauss(x, T * n, 11u);
+    for (int t = 0; t < T; t++)
+        for (int j = 0; j < n; j++) x[(size_t)t * n + j] = (float)((double)x[(size_t)t * n + j] * (1.0 + j % 7));
+    for (int t = 0; t < T; t++)
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++) hd[(size_t)i * n + j] += (double)x[(size_t)t * n + i] * x[(size_t)t * n + j];
+    for (size_t i = 0; i < (size_t)n * n; i++) h[i] = (float)hd[i];
+    gauss(w, d * n, 12u);
+    ThreadPool *tp = threadpool_create(3);
+    TrLdlqEnv env;
+    TEST_ASSERT(tr_ldlq_env_init(&env, h, n, 99, tp) == TN_OK, "LDLQ environment");
+    for (int c = 0; c < 4; c++) {
+        const TrRefLdlq *ref = &tr_ref_ldlq[c];
+        TrEncoded e, e1, ep;
+        TEST_ASSERT(tr_encode_ldlq(&e, w, d, ref->k, &env, tp) == TN_OK, "tr_encode_ldlq");
+        TEST_ASSERT(tr_encode_ldlq(&e1, w, d, ref->k, &env, NULL) == TN_OK, "on the caller");
+        tr_encode(&ep, w, n, d, ref->k, 99, NULL);
+        const double we = weighted_err(w, &e, h, n, d), wp = weighted_err(w, &ep, h, n, d);
+        int same = 0, total = 0, threads_same = 1;
+        float *q = malloc(sizeof(float) * (size_t)n), *q1 = malloc(sizeof(float) * (size_t)n);
+        for (int r = 0; r < d; r++) {
+            tr_decode_row(&e.m, 0, r, q);
+            tr_decode_row(&e1.m, 0, r, q1);
+            if (memcmp(q, q1, sizeof(float) * (size_t)n)) threads_same = 0;
+            const uint32_t *row = e.m.g[0].codes + (size_t)r * tr_row_words(n, ref->k);
+            for (int j = 0; j < n; j++, total++) same += tr_state(row, tr_padded(n), ref->k, j) == ref->states[r][j];
+        }
+        printf("  k=%d weighted err %.6g (LookAtMyQuant %.6g, without H %.6g / %.6g), states %d/%d\n",
+               ref->k, we, ref->werr, wp, ref->werr_rtn, same, total);
+        TEST_ASSERT(same == total, "every state equals ldlq_words'");
+        TEST_ASSERT(fabs(we - ref->werr) < 1e-4 * ref->werr, "weighted error equals ldlq_words'");
+        TEST_ASSERT(fabs(wp - ref->werr_rtn) < 1e-4 * ref->werr_rtn,
+                    "the plain encoder's weighted error equals ldlq_words(H=None)'s");
+        TEST_ASSERT(threads_same, "the result does not depend on the pool");
+        free(q); free(q1);
+        tr_encoded_free(&e); tr_encoded_free(&e1); tr_encoded_free(&ep);
+    }
+    tr_ldlq_env_free(&env);
+    threadpool_destroy(tp);
+    free(x); free(w); free(h); free(hd);
+}
+
 static void test_gemv_encode(void) {
     ThreadPool *tp = threadpool_create(4);
     double err[5] = { 0 };
@@ -338,5 +423,6 @@ int main(void) {
     RUN_TEST(test_gemv_encode);
     RUN_TEST(test_groups);
     RUN_TEST(test_gguf_type);
+    RUN_TEST(test_ldlq);
     TEST_SUMMARY();
 }

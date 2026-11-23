@@ -133,17 +133,18 @@ void tr_decode_row(const TrMatrix *m, int g, int r, float *out);
 
 /* ── Encoder (quant/trellis_enc.c) ──────────────────────────────────────── */
 
-/* The Viterbi search for one row x[0..n) from state 0 (RowTrellisCode with
- * no sweep): the path of least squared error to x, into states[0..n).
+/* The Viterbi search for one row x[0..n) after state `start` (0: a row's
+ * first column, RowTrellisCode with no sweep; else viterbi's `start`): the
+ * path of least squared error to x, into states[0..n).
  * scratch: tr_viterbi_scratch_bytes(n, k) bytes, 64-byte aligned.  Returns
  * the path's cost, sum (x_j - table[s_j])^2 as the search accumulates it in
  * float32 (opgraph.codes.viterbi's arithmetic).  Picks the SIMD kernel
  * (AVX2, NEON, else scalar). */
-float tr_viterbi_row(const float *x, int n, int k, const float *table, uint16_t *states,
-                     void *scratch);
+float tr_viterbi_row(const float *x, int n, int k, const float *table, unsigned start,
+                     uint16_t *states, void *scratch);
 /* The scalar kernel (tests compare it with the SIMD one). */
-float tr_viterbi_row_scalar(const float *x, int n, int k, const float *table, uint16_t *states,
-                            void *scratch);
+float tr_viterbi_row_scalar(const float *x, int n, int k, const float *table, unsigned start,
+                            uint16_t *states, void *scratch);
 size_t tr_viterbi_scratch_bytes(int n, int k);
 
 /* An encoded matrix that owns its buffers (codes, scales, signs). */
@@ -163,5 +164,33 @@ typedef struct {
 TernaryError tr_encode(TrEncoded *e, const float *w, int n, int d, int k, uint64_t sign_seed,
                        ThreadPool *tp);
 void tr_encoded_free(TrEncoded *e);
+
+/* ── Importance-weighted encoder (quant/trellis_ldlq.c) ─────────────────── */
+
+/* What block LDLQ needs of one input: the sign bits, U (the upper Cholesky
+ * factor of (R H R^T + 1% of its mean diagonal)^-1, n x n doubles) and the
+ * columns whose diagonal is 0.  Shared by every matrix that reads the same
+ * input (q, k and v; gate and up), as LookAtMyQuant shares one rotation. */
+typedef struct {
+    int n;
+    uint32_t *signs;
+    double *u;
+    unsigned char *dead;
+} TrLdlqEnv;
+
+/* From h, the inputs' second moment sum x x^T (n x n floats, row-major,
+ * symmetric) and a seed for the signs, factored on tp.  TN_OK, TN_ERR_OOM,
+ * TN_ERR_INVALID_CONFIG (no Hadamard construction for n), or
+ * TN_ERR_INVALID_WEIGHTS (h not finite). */
+TernaryError tr_ldlq_env_init(TrLdlqEnv *env, const float *h, int n, uint64_t sign_seed,
+                              ThreadPool *tp);
+void tr_ldlq_env_free(TrLdlqEnv *env);
+
+/* Encodes W (d rows of env->n floats) at k bits by block LDLQ (opgraph's
+ * ldlq_words with RowTrellisCode width 16, look 8): the error weighted by H
+ * instead of the plain squared error.  Rows in parallel on tp.  e->sq_err
+ * is the plain squared error in the rotated basis.  TN_OK, TN_ERR_OOM. */
+TernaryError tr_encode_ldlq(TrEncoded *e, const float *w, int d, int k, const TrLdlqEnv *env,
+                            ThreadPool *tp);
 
 #endif /* DAVROS_QUANT_TRELLIS_H */

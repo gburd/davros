@@ -15,7 +15,11 @@ libm), so only results are stored:
 - Viterbi: opgraph.codes.viterbi with a zero start (RowTrellisCode) on Gaussian rows, per k:
   each row's path cost (float32, recomputed from the states as torch's search sums it) and a
   hash of its states;
-- packing: compiler_artifact.pack_trellis of those states, hashed.
+- packing: compiler_artifact.pack_trellis of those states, hashed;
+- LDLQ: opgraph.codes.ldlq_words (RowTrellisCode width 16, look 8, input-only rotation) on a
+  Gaussian W with H = X^T X (X Gaussian with column scales, H rounded to float32 as the C test
+  holds it), the R_in signs replaced by tr_signs_from_seed's: the H-weighted error and the
+  states of each row.
 """
 
 import sys
@@ -110,6 +114,38 @@ def main():
         w(f"    {{ {k}, {{ " + ", ".join(f"{c:.9g}f" for c in costs) + " },\n      { "
           + ", ".join(f"0x{fnv(st[r].tolist()):016x}ull" for r in range(ROWS)) + " },\n"
           + f"      0x{fnv(np.asarray(packed).reshape(-1).tolist()):016x}ull }},\n")
+    w("};\n\n")
+    ldlq(w, C, torch)
+
+
+LDLQ_N, LDLQ_D, LDLQ_T = 160, 8, 96
+
+
+def ldlq(w, C, torch):
+    """block LDLQ reference: weighted error and states per k."""
+    n, d, T = LDLQ_N, LDLQ_D, LDLQ_T
+    signs = torch.tensor([-1.0 if b else 1.0 for b in splitmix_signs(n, 99)], dtype=torch.float64)
+    C.rht = lambda m, seed: C.hadamard(m) * signs[None, :]
+    col = torch.tensor([1.0 + (j % 7) for j in range(n)], dtype=torch.float64)
+    X = torch.tensor(gauss(11, T * n), dtype=torch.float64).reshape(T, n) * col[None, :]
+    H = (X.T @ X).to(torch.float32).double()
+    W = torch.tensor(gauss(12, d * n), dtype=torch.float64).reshape(d, n)
+    w(f"#define TR_REF_LDLQ_N {n}\n#define TR_REF_LDLQ_D {d}\n#define TR_REF_LDLQ_T {T}\n")
+    w("typedef struct { int k; double werr, werr_rtn; unsigned short states[TR_REF_LDLQ_D][TR_REF_LDLQ_N]; } TrRefLdlq;\n")
+    w("static const TrRefLdlq tr_ref_ldlq[4] = {\n")
+    for k in (1, 2, 3, 4):
+        code = C.RowTrellisCode(12, k, T=256, width=16, look=8)
+        net = C.ldlq_words([W], H, code, [5], incoherent=True, out_rot=False)[0]
+        E = W - net.matrix(dtype=torch.float64)
+        net0 = C.ldlq_words([W], None, C.RowTrellisCode(12, k, T=256, width=16, look=8), [5],
+                            incoherent=True, out_rot=False)[0]
+        E0 = W - net0.matrix(dtype=torch.float64)
+        v = code.values.double()
+        core = net.cores["W"].data
+        st = (core[..., None] - v[None, None, :]).abs().argmin(-1)
+        w(f"    {{ {k}, {float(torch.trace(E @ H @ E.T)):.17g}, {float(torch.trace(E0 @ H @ E0.T)):.17g},\n      {{ ")
+        w(",\n        ".join("{ " + ", ".join(str(int(x)) for x in st[r].tolist()) + " }" for r in range(d)))
+        w(" } },\n")
     w("};\n")
 
 

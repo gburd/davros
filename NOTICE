@@ -59,11 +59,11 @@ src/quant/kquant.c's header.
 
 ---
 
-src/quant/rht.c, src/quant/trellis.c, src/quant/trellis_enc.c,
+src/quant/rht.c, src/quant/trellis.c, src/quant/trellis_enc.c, src/quant/trellis_ldlq.c,
 src/quant/trellis_tables.inc, src/math/matmul_trellis.c, tools/trellis_tables.py
 and tools/trellis_ref.py port LookAtMyQuant's trellis codes, randomized
-Hadamard transform and packed format (opgraph/codes.py, compiler_artifact.py,
-runtime_mlx/fast_q35.py; https://github.com/ShinMegamiBoson/lookatmyquant at
+Hadamard transform and packed format (opgraph/codes.py, opgraph/syntax.py, opgraph/frame.py,
+compiler_artifact.py, runtime_mlx/fast_q35.py; https://github.com/ShinMegamiBoson/lookatmyquant at
 64716075), and src/quant/trellis_tables.inc holds its fitted value tables
 (cache/codes/trellis_L12_k{1,2,3,4}_T256_s0_ema.pt) as float32. LookAtMyQuant
 is licensed under the MIT License:

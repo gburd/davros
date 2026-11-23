@@ -40,10 +40,12 @@ size_t tr_viterbi_scratch_bytes(int n, int k) {
     return sizeof(float) * (2 * (size_t)TR_STATES + R + 16) + (size_t)n * R;
 }
 
-/* The first column from state 0: only states 0 .. 2^k - 1 are reachable. */
-static void first_cost(float *cost, float x0, const float *table, int nb) {
+/* The first column after state `start`: only ((start << k) | b) & 4095 are
+ * reachable (viterbi's `start`; 0 for a row's first column). */
+static void first_cost(float *cost, float x0, const float *table, int k, unsigned start) {
     for (int s = 0; s < TR_STATES; s++) cost[s] = INFINITY;
-    for (int s = 0; s < nb; s++) {
+    for (unsigned b = 0; b < (1u << k); b++) {
+        const unsigned s = ((start << k) | b) & (TR_STATES - 1u);
         const float d = x0 - table[s];
         cost[s] = d * d;
     }
@@ -65,12 +67,12 @@ static float backtrack(const float *cost, const uint8_t *back, int n, int k, uin
     return c;
 }
 
-float tr_viterbi_row_scalar(const float *x, int n, int k, const float *table, uint16_t *states,
-                            void *scratch) {
+float tr_viterbi_row_scalar(const float *x, int n, int k, const float *table, unsigned start,
+                            uint16_t *states, void *scratch) {
     const int nb = 1 << k, R = 1 << (TR_STATE_BITS - k);
     float *cost = scratch, *next = cost + TR_STATES, *best = next + TR_STATES;
     uint8_t *back = (uint8_t *)(best + R + 16);
-    first_cost(cost, x[0], table, nb);
+    first_cost(cost, x[0], table, k, start);
     for (int t = 1; t < n; t++) {
         uint8_t *bt = back + (size_t)t * R;
         for (int r = 0; r < R; r++) {
@@ -93,8 +95,8 @@ float tr_viterbi_row_scalar(const float *x, int n, int k, const float *table, ui
 }
 
 #if TN_HAS_AVX2
-static float viterbi_avx2(const float *x, int n, int k, const float *table, uint16_t *states,
-                          void *scratch) {
+static float viterbi_avx2(const float *x, int n, int k, const float *table, unsigned start,
+                          uint16_t *states, void *scratch) {
     const int nb = 1 << k, R = 1 << (TR_STATE_BITS - k);
     float *cost = scratch, *next = cost + TR_STATES, *best = next + TR_STATES;
     uint8_t *back = (uint8_t *)(best + R + 16);
@@ -102,7 +104,7 @@ static float viterbi_avx2(const float *x, int n, int k, const float *table, uint
     int lane[8];
     for (int j = 0; j < 8; j++) lane[j] = nb >= 8 ? 0 : j / nb;
     const __m256i expand = _mm256_loadu_si256((const __m256i *)lane);
-    first_cost(cost, x[0], table, nb);
+    first_cost(cost, x[0], table, k, start);
     for (int t = 1; t < n; t++) {
         uint8_t *bt = back + (size_t)t * R;
         for (int r = 0; r < R; r += 8) {
@@ -132,12 +134,12 @@ static float viterbi_avx2(const float *x, int n, int k, const float *table, uint
 #endif
 
 #if TN_HAS_NEON
-static float viterbi_neon(const float *x, int n, int k, const float *table, uint16_t *states,
-                          void *scratch) {
+static float viterbi_neon(const float *x, int n, int k, const float *table, unsigned start,
+                          uint16_t *states, void *scratch) {
     const int nb = 1 << k, R = 1 << (TR_STATE_BITS - k);
     float *cost = scratch, *next = cost + TR_STATES, *best = next + TR_STATES;
     uint8_t *back = (uint8_t *)(best + R + 16);
-    first_cost(cost, x[0], table, nb);
+    first_cost(cost, x[0], table, k, start);
     for (int t = 1; t < n; t++) {
         uint8_t *bt = back + (size_t)t * R;
         for (int r = 0; r < R; r += 4) {
@@ -172,14 +174,14 @@ static float viterbi_neon(const float *x, int n, int k, const float *table, uint
 }
 #endif
 
-float tr_viterbi_row(const float *x, int n, int k, const float *table, uint16_t *states,
-                     void *scratch) {
+float tr_viterbi_row(const float *x, int n, int k, const float *table, unsigned start,
+                     uint16_t *states, void *scratch) {
 #if TN_HAS_AVX2
-    return viterbi_avx2(x, n, k, table, states, scratch);
+    return viterbi_avx2(x, n, k, table, start, states, scratch);
 #elif TN_HAS_NEON
-    return viterbi_neon(x, n, k, table, states, scratch);
+    return viterbi_neon(x, n, k, table, start, states, scratch);
 #else
-    return tr_viterbi_row_scalar(x, n, k, table, states, scratch);
+    return tr_viterbi_row_scalar(x, n, k, table, start, states, scratch);
 #endif
 }
 
@@ -221,7 +223,7 @@ static void enc_task(void *arg, int thread_id, int start, int end) {
         float s = (float)sqrt(ss / a->n);
         if (!(s > 1e-12f)) s = 1e-12f;   /* codes.ldlq_words' clamp(min=1e-12) */
         for (int j = 0; j < a->n; j++) row[j] /= s;
-        const float c = tr_viterbi_row(row, a->n, a->k, a->table, st, base);
+        const float c = tr_viterbi_row(row, a->n, a->k, a->table, 0, st, base);
         a->scales[r] = s;
         a->row_err[r] = (double)s * s * c;
         if (tr_pack_row(a->codes + (size_t)r * tr_row_words(a->n, a->k), st, a->n, a->k) != 0)
