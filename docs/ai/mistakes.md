@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-23.
 
+### 2026-11-23 — HF pre-tokenizer recognized by pieces, not as a whole
+
+- wip/w3-src review (F4): tokenizer.json's pre_tokenizer was named from its ByteLevel entry
+  and its Split regex or Digits entry, wherever they sat; every other step and field was
+  ignored. A pipeline with an extra Punctuation step, ByteLevel add_prefix_space true, or a
+  Split with behavior Removed loaded and gave other ids than HF tokenizers, with no message.
+- Fix: the whole pre_tokenizer and normalizer must equal one of the pipelines davros
+  reproduces (every field checked); anything else is refused, naming the step.
+- Prevention: when recognizing an external configuration, match all of it against a known
+  list; a partial match accepts what the code does not implement.
+
 ### 2026-11-23 — a clean merge that zeroed the disk KV model id
 
 - wip/w3-src review (F1): the branch replaced `LoadedModel.mf` with a `SrcModel` and zeroed

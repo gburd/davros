@@ -14,9 +14,10 @@
  *
  * The converter names the pre-tokenizer (tokenizer.ggml.pre) by hashing the
  * token ids of a test string. davros cannot run the HF tokenizer, so it
- * names it from tokenizer.json's pre_tokenizer instead: the split regexes
- * of the pipelines davros has (tokenizer/pretokenize.c) are recognized
- * literally.
+ * names it from tokenizer.json's whole pre_tokenizer and normalizer
+ * instead, which must equal one of the pipelines davros has
+ * (tokenizer/pretokenize.c; k_pipelines), split regexes compared
+ * literally; anything else is refused.
  *
  * A directory with a tokenizer.model (a SentencePiece model: Llama 2,
  * Mistral, Gemma 2, Phi-3) is read the converter's way instead
@@ -66,47 +67,183 @@ static const JsonValue *pre_find(const JsonValue *p, const char *type) {
     return NULL;
 }
 
-/* tokenizer.ggml.pre for tokenizer.json's pre_tokenizer, or NULL (with a
- * message) when it is not one davros reproduces. */
-static const char *pre_name(const JsonValue *pre) {
-    const JsonValue *bl = pre_find(pre, "ByteLevel");
+/* The whole pre_tokenizer (and normalizer) of each byte-level BPE or
+ * SentencePiece-style BPE tokenizer.json davros reproduces, written as
+ * pre_sig() writes them. Only an exact match loads: a pipeline with an
+ * extra, missing or reconfigured step would tokenize differently from HF
+ * tokenizers with no message (an extra Punctuation step, ByteLevel's
+ * add_prefix_space, a Split that removes its matches). Decoders change
+ * the text of ids, never the ids, and are not checked.
+ *
+ * norm NULL: no normalizer, or NFC (Qwen). llama.cpp runs the converted
+ * GGUF without NFC too, so ids differ from HF only on input that is not
+ * already NFC. */
+static const struct {
+    const char *sig, *norm, *pre;
+} k_pipelines[] = {
+    { "Digits(individual_digits=1) ByteLevel(add_prefix_space=0,use_regex=1)", NULL, "smollm" },
+    { "ByteLevel(add_prefix_space=0,use_regex=1)", NULL, "gpt-2" },
+    { "Split(Regex=llama-bpe,Isolated,invert=0) ByteLevel(add_prefix_space=0,use_regex=0)", NULL,
+      "llama-bpe" },
+    { "Split(Regex=qwen2,Isolated,invert=0) ByteLevel(add_prefix_space=0,use_regex=0)", NULL,
+      "qwen2" },
+    { "Split(Regex=gpt-4o,Isolated,invert=0) ByteLevel(add_prefix_space=0,use_regex=0)", NULL,
+      "gpt-4o" },
     /* SentencePiece-style BPE in tokenizer.json (Gemma 3/4 without a
      * tokenizer.model): split after each space, spaces as U+2581 by the
      * normalizer, <0xHH> byte fallback. llama.cpp's hash names it gemma4
      * (or a vocabulary-specific alias with the same pipeline). */
-    const JsonValue *sp =
-        pre && pre->type == JV_OBJ && json_value_is_str(json_value_get(pre, "type"), "Split")
-            ? json_value_get(pre, "pattern")
-            : NULL;
-    if (!bl && sp && json_value_is_str(json_value_get(sp, "String"), " ") &&
-        json_value_is_str(json_value_get(pre, "behavior"), "MergedWithPrevious"))
-        return "gemma4";
-    if (!bl) {
-        fprintf(stderr, "[hf-tok] tokenizer.json: only byte-level BPE tokenizers are read from "
-                        "Hugging Face files so far\n");
-        return NULL;
+    { "Split(String= ,MergedWithPrevious,invert=0)", "Replace( =\xe2\x96\x81)", "gemma4" },
+};
+
+/* A growing signature string; full is set when it no longer fits. */
+typedef struct {
+    char s[1024];
+    size_t n;
+    int full;
+} Sig;
+
+static void sig_add(Sig *g, const char *s) {
+    size_t l = strlen(s);
+    if (g->n + l + 1 >= sizeof(g->s)) {
+        g->full = 1;
+        return;
     }
-    const JsonValue *split = pre_find(pre, "Split");
-    const JsonValue *digits = pre_find(pre, "Digits");
-    if (split) {
-        const JsonValue *pat = json_value_get(split, "pattern");
+    memcpy(g->s + g->n, s, l + 1);
+    g->n += l;
+}
+
+/* 1 when every key of o is one of keys (NULL-terminated); else names the
+ * first other key in g and returns 0. */
+static int keys_known(Sig *g, const JsonValue *o, const char *const *keys) {
+    for (int i = 0; i < o->n; i++) {
+        int ok = 0;
+        for (int k = 0; keys[k] && !ok; k++) ok = strcmp(o->keys[i], keys[k]) == 0;
+        if (!ok) {
+            sig_add(g, "{unknown field ");
+            sig_add(g, o->keys[i]);
+            sig_add(g, "}");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* A JSON bool field as "0"/"1"; def when absent; -1 (not a bool) as "?". */
+static const char *bool_field(const JsonValue *o, const char *key, int def) {
+    const JsonValue *v = json_value_get(o, key);
+    if (!v) return def ? "1" : "0";
+    return v->type != JV_BOOL ? "?" : v->b ? "1" : "0";
+}
+
+/* One pre-tokenizer step into g, in k_pipelines' form; Sequences flattened.
+ * An unknown type or field goes in as its name, so it matches nothing and
+ * the message shows it. HF's defaults stand for absent fields. */
+static void pre_sig(Sig *g, const JsonValue *p) {
+    const JsonValue *t = p && p->type == JV_OBJ ? json_value_get(p, "type") : NULL;
+    if (!t || t->type != JV_STR) {
+        sig_add(g, g->n ? " ?" : "?");
+        return;
+    }
+    if (strcmp(t->s, "Sequence") == 0) {
+        static const char *const k[] = { "type", "pretokenizers", NULL };
+        const JsonValue *seq = json_value_get(p, "pretokenizers");
+        if (!keys_known(g, p, k) || !seq || seq->type != JV_ARR) return;
+        for (int i = 0; i < seq->n; i++) pre_sig(g, &seq->v[i]);
+        return;
+    }
+    if (g->n) sig_add(g, " ");
+    sig_add(g, t->s);
+    if (strcmp(t->s, "ByteLevel") == 0) {
+        static const char *const k[] = { "type", "add_prefix_space", "trim_offsets", "use_regex",
+                                         NULL };
+        if (!keys_known(g, p, k)) return;
+        /* trim_offsets moves offsets only. */
+        sig_add(g, "(add_prefix_space=");
+        sig_add(g, bool_field(p, "add_prefix_space", 1));
+        sig_add(g, ",use_regex=");
+        sig_add(g, bool_field(p, "use_regex", 1));
+        sig_add(g, ")");
+    } else if (strcmp(t->s, "Digits") == 0) {
+        static const char *const k[] = { "type", "individual_digits", NULL };
+        if (!keys_known(g, p, k)) return;
+        sig_add(g, "(individual_digits=");
+        sig_add(g, bool_field(p, "individual_digits", 0));
+        sig_add(g, ")");
+    } else if (strcmp(t->s, "Split") == 0) {
+        static const char *const k[] = { "type", "pattern", "behavior", "invert", NULL };
+        if (!keys_known(g, p, k)) return;
+        const JsonValue *pat = json_value_get(p, "pattern");
         const JsonValue *rx = pat ? json_value_get(pat, "Regex") : NULL;
-        for (size_t i = 0;
-             rx && rx->type == JV_STR && i < sizeof(k_split_regex) / sizeof(k_split_regex[0]); i++)
-            if (strcmp(rx->s, k_split_regex[i].regex) == 0) return k_split_regex[i].pre;
-        fprintf(stderr,
-                "[hf-tok] tokenizer.json: the pre-tokenizer's split regex is not one "
-                "davros knows%s%s\n",
-                rx && rx->type == JV_STR ? ": " : "", rx && rx->type == JV_STR ? rx->s : "");
-        return NULL;
+        const JsonValue *str = pat ? json_value_get(pat, "String") : NULL;
+        const JsonValue *bh = json_value_get(p, "behavior");
+        sig_add(g, "(");
+        if (rx && rx->type == JV_STR) {
+            const char *name = NULL;
+            for (size_t i = 0; !name && i < sizeof(k_split_regex) / sizeof(k_split_regex[0]); i++)
+                if (strcmp(rx->s, k_split_regex[i].regex) == 0) name = k_split_regex[i].pre;
+            sig_add(g, "Regex=");
+            sig_add(g, name ? name : "{unknown regex}");
+        } else if (str && str->type == JV_STR) {
+            sig_add(g, "String=");
+            sig_add(g, str->s);
+        } else {
+            sig_add(g, "?");
+        }
+        sig_add(g, ",");
+        sig_add(g, bh && bh->type == JV_STR ? bh->s : "?");
+        sig_add(g, ",invert=");
+        sig_add(g, bool_field(p, "invert", 0));
+        sig_add(g, ")");
+    } else {
+        sig_add(g, "{unknown step}");
     }
-    const JsonValue *ur = json_value_get(bl, "use_regex");
-    int use_regex = !ur || ur->type != JV_BOOL || ur->b;
-    const JsonValue *ind = digits ? json_value_get(digits, "individual_digits") : NULL;
-    if (use_regex && digits && ind && ind->type == JV_BOOL && ind->b) return "smollm";
-    if (use_regex && !digits) return "gpt-2";
-    fprintf(stderr, "[hf-tok] tokenizer.json: this byte-level pre-tokenizer is not one davros "
-                    "knows\n");
+}
+
+/* The normalizer in k_pipelines' form: "" for none, NFC, or a Replace of a
+ * String; anything else by its type, so that it matches nothing. */
+static void norm_sig(Sig *g, const JsonValue *n) {
+    if (!n || n->type == JV_NULL) return;
+    const JsonValue *t = n->type == JV_OBJ ? json_value_get(n, "type") : NULL;
+    sig_add(g, t && t->type == JV_STR ? t->s : "?");
+    if (!json_value_is_str(t, "Replace")) return;
+    static const char *const k[] = { "type", "pattern", "content", NULL };
+    if (!keys_known(g, n, k)) return;
+    const JsonValue *pat = json_value_get(n, "pattern");
+    const JsonValue *str = pat ? json_value_get(pat, "String") : NULL;
+    const JsonValue *c = json_value_get(n, "content");
+    sig_add(g, "(");
+    sig_add(g, str && str->type == JV_STR ? str->s : "?");
+    sig_add(g, "=");
+    sig_add(g, c && c->type == JV_STR ? c->s : "?");
+    sig_add(g, ")");
+}
+
+/* tokenizer.ggml.pre for tokenizer.json's whole pre_tokenizer and
+ * normalizer, or NULL (with a message naming them) when they are not one of
+ * k_pipelines. */
+static const char *pre_name(const JsonValue *tj) {
+    Sig pre, norm;
+    memset(&pre, 0, sizeof(pre));
+    memset(&norm, 0, sizeof(norm));
+    pre_sig(&pre, json_value_get(tj, "pre_tokenizer"));
+    norm_sig(&norm, json_value_get(tj, "normalizer"));
+    for (size_t i = 0; !pre.full && !norm.full && i < sizeof(k_pipelines) / sizeof(k_pipelines[0]);
+         i++)
+        if (strcmp(pre.s, k_pipelines[i].sig) == 0 &&
+            (k_pipelines[i].norm ? strcmp(norm.s, k_pipelines[i].norm) == 0
+                                 : norm.s[0] == '\0' || strcmp(norm.s, "NFC") == 0))
+            return k_pipelines[i].pre;
+    fprintf(stderr,
+            "[hf-tok] tokenizer.json: pre-tokenizer [%s] with normalizer [%s] is not a pipeline "
+            "davros reproduces (it would give other token ids than HF tokenizers)\n",
+            pre.full ? "too long" : pre.s, norm.full ? "too long" : norm.s);
+    const JsonValue *rx = NULL;
+    const JsonValue *split = pre_find(json_value_get(tj, "pre_tokenizer"), "Split");
+    const JsonValue *pat = split ? json_value_get(split, "pattern") : NULL;
+    if (pat) rx = json_value_get(pat, "Regex");
+    if (strstr(pre.s, "{unknown regex}") && rx && rx->type == JV_STR)
+        fprintf(stderr, "[hf-tok] the split regex davros does not know: %s\n", rx->s);
     return NULL;
 }
 
@@ -795,7 +932,7 @@ TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *c
     if (!model || (!wpm && !json_value_is_str(json_value_get(model, "type"), "BPE"))) {
         fprintf(stderr, "[hf-tok] tokenizer.json: only BPE and WordPiece models are read so far\n");
         e = TN_ERR_TOKENIZER_LOAD;
-    } else if (!wpm && !(pre = pre_name(json_value_get(tj, "pre_tokenizer")))) {
+    } else if (!wpm && !(pre = pre_name(tj))) {
         e = TN_ERR_TOKENIZER_LOAD;
     }
     Vocab vb;

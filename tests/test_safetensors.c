@@ -505,6 +505,76 @@ static void test_model_id(void) {
     TEST_ASSERT(o != 0 && o != a, "another model (F16 weights) gets another id");
 }
 
+/* The tokenizer pre-tokenizer pipeline: known pipelines load under their
+ * llama.cpp names; one step added, dropped or reconfigured is refused (each
+ * of these gave other ids than HF tokenizers 0.22.2 when it loaded). */
+#define LLAMA_RX                                                                                   \
+    "\"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}{1,3}| "      \
+    "?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\""
+#define BL(aps, rx) "{\"type\":\"ByteLevel\",\"add_prefix_space\":" aps ",\"trim_offsets\":true," \
+                    "\"use_regex\":" rx "}"
+#define SPLIT(beh) "{\"type\":\"Split\",\"pattern\":{\"Regex\":" LLAMA_RX "},\"behavior\":\"" \
+                   beh "\",\"invert\":false}"
+#define DIGITS "{\"type\":\"Digits\",\"individual_digits\":true}"
+#define SEQ(a) "{\"type\":\"Sequence\",\"pretokenizers\":[" a "]}"
+
+/* src_model_open of the llama directory with pre_tokenizer pre and
+ * normalizer norm (JSON text); the tokenizer.ggml.pre it gets, "" when it
+ * is refused. */
+static const char *pre_of(const char *dir, const char *norm, const char *pre) {
+    static char got[64];
+    char tj[2048];
+    const char *at = strstr(k_tokenizer, "\"pre_tokenizer\"");
+    const char *end = strstr(k_tokenizer, ",\"post_processor\"");
+    snprintf(tj, sizeof(tj), "%.*s\"normalizer\":%s,\"pre_tokenizer\":%s%s",
+             (int)(at - k_tokenizer), k_tokenizer, norm, pre, end);
+    write_text(dir, "tokenizer.json", tj);
+    SrcModel *m = NULL;
+    got[0] = '\0';
+    if (src_model_open(&m, dir) == TN_OK) {
+        const char *p = gguf_meta_str(src_model_header(m), "tokenizer.ggml.pre");
+        snprintf(got, sizeof(got), "%s", p ? p : "(none)");
+    }
+    src_model_close(m);
+    return got;
+}
+
+static void test_pretokenizer_pipeline(void) {
+    const char *dir = make_dir("davros_st_pre");
+    write_text(dir, "config.json", k_config);
+    write_text(dir, "tokenizer_config.json", k_tok_config);
+    write_shard(dir, "model.safetensors", 0, 11, "BF16");
+    TEST_ASSERT(strcmp(pre_of(dir, "null", SEQ(DIGITS "," BL("false", "true"))), "smollm") == 0,
+                "SmolLM2 pipeline: smollm");
+    TEST_ASSERT(strcmp(pre_of(dir, "null", BL("false", "true")), "gpt-2") == 0,
+                "ByteLevel alone: gpt-2");
+    TEST_ASSERT(strcmp(pre_of(dir, "null", SEQ(SPLIT("Isolated") "," BL("false", "false"))),
+                       "llama-bpe") == 0,
+                "Llama 3 pipeline: llama-bpe");
+    TEST_ASSERT(strcmp(pre_of(dir, "{\"type\":\"NFC\"}",
+                              SEQ(SPLIT("Isolated") "," BL("false", "false"))),
+                       "llama-bpe") == 0,
+                "NFC normalizer accepted");
+
+    TEST_ASSERT(*pre_of(dir, "null",
+                        SEQ("{\"type\":\"Punctuation\",\"behavior\":\"Isolated\"}," DIGITS
+                            "," BL("false", "true"))) == '\0',
+                "extra Punctuation step refused");
+    TEST_ASSERT(*pre_of(dir, "null", SEQ(DIGITS "," BL("true", "true"))) == '\0',
+                "ByteLevel add_prefix_space true refused");
+    TEST_ASSERT(*pre_of(dir, "null", SEQ(SPLIT("Removed") "," BL("false", "false"))) == '\0',
+                "Split behavior Removed refused");
+    TEST_ASSERT(*pre_of(dir, "null",
+                        SEQ(SPLIT("Isolated") "," DIGITS "," BL("false", "false"))) == '\0',
+                "Llama Split + Digits refused");
+    TEST_ASSERT(*pre_of(dir, "{\"type\":\"Lowercase\"}", BL("false", "true")) == '\0',
+                "a Lowercase normalizer on byte-level BPE refused");
+    TEST_ASSERT(*pre_of(dir, "null",
+                        SEQ("{\"type\":\"Digits\",\"individual_digits\":true,\"x\":1},"
+                            BL("false", "true"))) == '\0',
+                "an unknown field refused");
+}
+
 static void test_refusals(void) {
     const char *dir = make_dir("davros_st_bad");
     write_text(dir, "config.json", k_config);
@@ -542,6 +612,7 @@ int main(void) {
     RUN_TEST(test_sentencepiece);
     RUN_TEST(test_gpt_oss_mxfp4);
     RUN_TEST(test_model_id);
+    RUN_TEST(test_pretokenizer_pipeline);
     RUN_TEST(test_refusals);
     TEST_SUMMARY();
 }
