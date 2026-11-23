@@ -60,7 +60,8 @@ static int compare_tokens(Tokenizer *ta, Tokenizer *tb) {
             bad = 1;
             for (int k = 0; k < na || k < nb; k++) {
                 if (k < na && k < nb && a[k] == b[k]) continue;
-                printf("  first difference at %d: %d vs %d\n", k, k < na ? a[k] : -1, k < nb ? b[k] : -1);
+                printf("  first difference at %d: %d vs %d\n", k, k < na ? a[k] : -1,
+                       k < nb ? b[k] : -1);
                 break;
             }
         }
@@ -88,12 +89,23 @@ static size_t array_bytes(const GGUFMeta *m) {
  * (the converter writes some keys as INT32 where davros writes UINT32). */
 static int meta_num(const GGUFMeta *m, double *out) {
     switch (m->val_type) {
-    case GGUF_VAL_UINT32:  *out = m->val.u32; return 1;
-    case GGUF_VAL_INT32:   *out = m->val.i32; return 1;
-    case GGUF_VAL_FLOAT32: *out = m->val.f32; return 1;
-    case GGUF_VAL_BOOL:    *out = m->val.boolean; return 1;
-    case GGUF_VAL_UINT64:  *out = (double)m->val.u64; return 1;
-    default: return 0;
+    case GGUF_VAL_UINT32:
+        *out = m->val.u32;
+        return 1;
+    case GGUF_VAL_INT32:
+        *out = m->val.i32;
+        return 1;
+    case GGUF_VAL_FLOAT32:
+        *out = m->val.f32;
+        return 1;
+    case GGUF_VAL_BOOL:
+        *out = m->val.boolean;
+        return 1;
+    case GGUF_VAL_UINT64:
+        *out = (double)m->val.u64;
+        return 1;
+    default:
+        return 0;
     }
 }
 
@@ -101,10 +113,11 @@ static int meta_num(const GGUFMeta *m, double *out) {
  * which do not change the model. */
 static int key_ignored(const char *k) {
     static const char *const pre[] = { "general.", "tokenizer.ggml.padding_token_id",
-                                       "tokenizer.ggml.clean_spaces", "tokenizer.ggml.add_sep_token",
-                                       NULL };
+                                       "tokenizer.ggml.clean_spaces",
+                                       "tokenizer.ggml.add_sep_token", NULL };
     if (!strcmp(k, "general.architecture") || !strcmp(k, "general.file_type")) return 0;
-    for (int i = 0; pre[i]; i++) if (!strncmp(k, pre[i], strlen(pre[i]))) return 1;
+    for (int i = 0; pre[i]; i++)
+        if (!strncmp(k, pre[i], strlen(pre[i]))) return 1;
     return 0;
 }
 
@@ -127,11 +140,12 @@ static int compare_headers(const GGUFHeader *a, const GGUFHeader *b) {
          * ids, davros by the pipeline; equal when davros runs the same one. */
         const char *tm = gguf_meta_str(b, "tokenizer.ggml.model");
         if (!strcmp(mb->key, "tokenizer.ggml.pre") && tm && strcmp(tm, "gpt2") != 0) {
-            same = 1;   /* only BPE reads it */
+            same = 1; /* only BPE reads it */
         } else if (!strcmp(mb->key, "tokenizer.ggml.pre") && ma->val_type == GGUF_VAL_STRING) {
             int fa, fb;
-            same = pretok_lookup(ma->val.string.str, &fa) == pretok_lookup(mb->val.string.str, &fb) &&
-                   fa == fb;
+            same =
+                pretok_lookup(ma->val.string.str, &fa) == pretok_lookup(mb->val.string.str, &fb) &&
+                fa == fb;
         } else if (mb->val_type == GGUF_VAL_STRING)
             same = ma->val_type == GGUF_VAL_STRING && ma->val.string.len == mb->val.string.len &&
                    !memcmp(ma->val.string.str, mb->val.string.str, mb->val.string.len);
@@ -156,7 +170,11 @@ static int compare_headers(const GGUFHeader *a, const GGUFHeader *b) {
         const GGUFTensor *tb = &b->tensors[i];
         const GGUFTensor *ta = gguf_find_tensor(a, tb->name);
         tensors++;
-        if (!ta) { printf("tensor %s: missing in A\n", tb->name); bad = 1; continue; }
+        if (!ta) {
+            printf("tensor %s: missing in A\n", tb->name);
+            bad = 1;
+            continue;
+        }
         int same = ta->type == tb->type && ta->n_dims == tb->n_dims &&
                    ta->size_bytes == tb->size_bytes && ta->data && tb->data;
         for (uint32_t d = 0; same && d < tb->n_dims; d++) same = ta->dims[d] == tb->dims[d];
@@ -181,7 +199,8 @@ static int compare_headers(const GGUFHeader *a, const GGUFHeader *b) {
 
 static int argmax(const float *x, int n) {
     int best = 0;
-    for (int i = 1; i < n; i++) if (x[i] > x[best]) best = i;
+    for (int i = 1; i < n; i++)
+        if (x[i] > x[best]) best = i;
     return best;
 }
 
@@ -199,7 +218,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--header-only")) header_only = 1;
     if (header_only) {
         SrcModel *sa = NULL, *sb = NULL;
-        if (src_model_open(&sa, argv[1]) != TN_OK || src_model_open(&sb, argv[2]) != TN_OK) return 1;
+        if (src_model_open(&sa, argv[1]) != TN_OK || src_model_open(&sb, argv[2]) != TN_OK)
+            return 1;
         int bad = compare_headers(src_model_header(sa), src_model_header(sb));
         printf("%s\n", bad ? "RESULT: DIFFER" : "RESULT: SAME");
         src_model_close(sa);
@@ -207,10 +227,14 @@ int main(int argc, char **argv) {
         return bad;
     }
     for (int i = 3; i + 1 < argc; i += 2) {
-        if (!strcmp(argv[i], "--tokens")) n_gen = atoi(argv[i + 1]);
-        else if (!strcmp(argv[i], "--tol")) tol = atof(argv[i + 1]);
-        else if (!strcmp(argv[i], "--threads")) threads = atoi(argv[i + 1]);
-        else if (!strcmp(argv[i], "--prompt")) prompt = argv[i + 1];
+        if (!strcmp(argv[i], "--tokens"))
+            n_gen = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--tol"))
+            tol = atof(argv[i + 1]);
+        else if (!strcmp(argv[i], "--threads"))
+            threads = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--prompt"))
+            prompt = argv[i + 1];
     }
     tn_simd_init();
     davros_rt_init();
@@ -243,8 +267,10 @@ int main(int argc, char **argv) {
     double max_abs = 0.0, max_logit = 0.0;
     int id_diff = 0;
     for (int pos = 0; pos < n + n_gen - 1 && pos < ctx - 1; pos++) {
-        float *la = transformer_forward(ids[pos], pos, &ma.config, &ma.weights, ma.state, &ma.moe_config, tp);
-        float *lb = transformer_forward(ids[pos], pos, &mb.config, &mb.weights, mb.state, &mb.moe_config, tp);
+        float *la = transformer_forward(ids[pos], pos, &ma.config, &ma.weights, ma.state,
+                                        &ma.moe_config, tp);
+        float *lb = transformer_forward(ids[pos], pos, &mb.config, &mb.weights, mb.state,
+                                        &mb.moe_config, tp);
         for (int v = 0; v < vocab; v++) {
             double d = fabs((double)la[v] - (double)lb[v]);
             if (d > max_abs) max_abs = d;
@@ -257,8 +283,9 @@ int main(int argc, char **argv) {
         }
     }
     double rel = max_logit > 0 ? max_abs / max_logit : 0.0;
-    printf("greedy: %d of %d ids differ; max |logit A - logit B| = %.6g (%.3g of max |logit| %.4g)\n",
-           id_diff, n_gen, max_abs, rel, max_logit);
+    printf(
+        "greedy: %d of %d ids differ; max |logit A - logit B| = %.6g (%.3g of max |logit| %.4g)\n",
+        id_diff, n_gen, max_abs, rel, max_logit);
     printf("text A:");
     for (int k = n; k < n + n_gen && k < ctx; k++) printf(" %d", ids[k]);
     printf("\n");

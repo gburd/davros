@@ -12,16 +12,31 @@
 
 /* "F32"/"F16"/"BF16" -> GGUFType, element size in *esz; -1 for any other. */
 static int st_dtype(const char *s, size_t *esz) {
-    if (strcmp(s, "F32") == 0)  { *esz = 4; return GGUF_TYPE_F32; }
-    if (strcmp(s, "F16") == 0)  { *esz = 2; return GGUF_TYPE_F16; }
-    if (strcmp(s, "BF16") == 0) { *esz = 2; return GGUF_TYPE_BF16; }
+    if (strcmp(s, "F32") == 0) {
+        *esz = 4;
+        return GGUF_TYPE_F32;
+    }
+    if (strcmp(s, "F16") == 0) {
+        *esz = 2;
+        return GGUF_TYPE_F16;
+    }
+    if (strcmp(s, "BF16") == 0) {
+        *esz = 2;
+        return GGUF_TYPE_BF16;
+    }
     /* GPT-OSS's MXFP4 expert blocks and scales; core/hf_config.c accepts
      * them only there. */
-    if (strcmp(s, "U8") == 0)   { *esz = 1; return GGUF_TYPE_I8; }
+    if (strcmp(s, "U8") == 0) {
+        *esz = 1;
+        return GGUF_TYPE_I8;
+    }
     /* Integer buffers (BERT's embeddings.position_ids): parsed so the
      * header is checked, never loaded (core/hf_config.c drops or refuses
      * them by name). */
-    if (strcmp(s, "I64") == 0)  { *esz = 8; return GGUF_TYPE_I64; }
+    if (strcmp(s, "I64") == 0) {
+        *esz = 8;
+        return GGUF_TYPE_I64;
+    }
     return -1;
 }
 
@@ -44,7 +59,8 @@ static int st_entry(StEntry *e, const char *name, const JsonValue *v, const uint
                     size_t data_size, const char *label) {
     memset(e, 0, sizeof(*e));
     if (strlen(name) >= ST_MAX_NAME) {
-        fprintf(stderr, "[safetensors] %s: tensor name longer than %d bytes\n", label, ST_MAX_NAME - 1);
+        fprintf(stderr, "[safetensors] %s: tensor name longer than %d bytes\n", label,
+                ST_MAX_NAME - 1);
         return 0;
     }
     snprintf(e->name, sizeof(e->name), "%s", name);
@@ -60,13 +76,15 @@ static int st_entry(StEntry *e, const char *name, const JsonValue *v, const uint
     size_t esz = 0;
     e->dtype = st_dtype(dt->s, &esz);
     if (e->dtype < 0) {
-        fprintf(stderr, "[safetensors] %s: tensor '%s' has dtype %s; davros reads F32, F16 and "
-                        "BF16 safetensors (U8 only as MXFP4 blocks, I64 only as BERT's position ids)\n", label, name, dt->s);
+        fprintf(stderr,
+                "[safetensors] %s: tensor '%s' has dtype %s; davros reads F32, F16 and "
+                "BF16 safetensors (U8 only as MXFP4 blocks, I64 only as BERT's position ids)\n",
+                label, name, dt->s);
         return 0;
     }
     if (sh->n > ST_MAX_DIMS) {
-        fprintf(stderr, "[safetensors] %s: tensor '%s' has %d dims (at most %d)\n",
-                label, name, sh->n, ST_MAX_DIMS);
+        fprintf(stderr, "[safetensors] %s: tensor '%s' has %d dims (at most %d)\n", label, name,
+                sh->n, ST_MAX_DIMS);
         return 0;
     }
     /* Step: the element count, checked against overflow at every factor. */
@@ -75,8 +93,8 @@ static int st_entry(StEntry *e, const char *name, const JsonValue *v, const uint
     for (int i = 0; i < sh->n; i++) {
         uint64_t d;
         if (!st_uint(&sh->v[i], &d) || (d && elems > UINT64_MAX / d)) {
-            fprintf(stderr, "[safetensors] %s: tensor '%s' has a bad or overflowing shape\n",
-                    label, name);
+            fprintf(stderr, "[safetensors] %s: tensor '%s' has a bad or overflowing shape\n", label,
+                    name);
             return 0;
         }
         e->shape[i] = d;
@@ -85,8 +103,10 @@ static int st_entry(StEntry *e, const char *name, const JsonValue *v, const uint
     uint64_t lo, hi;
     if (elems > UINT64_MAX / esz || !st_uint(&of->v[0], &lo) || !st_uint(&of->v[1], &hi) ||
         lo > hi || hi > data_size || hi - lo != elems * esz) {
-        fprintf(stderr, "[safetensors] %s: tensor '%s' byte range does not match its shape or "
-                        "lies outside the file\n", label, name);
+        fprintf(stderr,
+                "[safetensors] %s: tensor '%s' byte range does not match its shape or "
+                "lies outside the file\n",
+                label, name);
         return 0;
     }
     e->data = data + lo;
@@ -120,7 +140,10 @@ TernaryError st_parse(StFile *f, const void *buf, size_t size, const char *label
     const uint8_t *data = b + 8 + hlen;
     size_t data_size = size - 8 - (size_t)hlen;
     f->e = (StEntry *)calloc(root->n ? (size_t)root->n : 1, sizeof(StEntry));
-    if (!f->e) { json_value_free(root); return TN_ERR_OOM; }
+    if (!f->e) {
+        json_value_free(root);
+        return TN_ERR_OOM;
+    }
     for (int i = 0; i < root->n; i++) {
         if (strcmp(root->keys[i], "__metadata__") == 0) continue;
         if (root->v[i].type != JV_OBJ ||

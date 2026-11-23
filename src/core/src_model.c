@@ -31,7 +31,10 @@ void *src_own(SrcModel *m, void *buf) {
     if (m->n_owned == m->cap_owned) {
         size_t cap = m->cap_owned ? m->cap_owned * 2 : 64;
         void **n = (void **)realloc(m->owned, cap * sizeof(void *));
-        if (!n) { free(buf); return NULL; }
+        if (!n) {
+            free(buf);
+            return NULL;
+        }
         m->owned = n;
         m->cap_owned = cap;
     }
@@ -80,7 +83,10 @@ int src_meta_str(SrcModel *m, const char *key, const char *s) {
     if (!c) return -1;
     memcpy(c, s, n + 1);
     GGUFMeta *e = meta_new(m, key, GGUF_VAL_STRING);
-    if (!e) { free(c); return -1; }
+    if (!e) {
+        free(c);
+        return -1;
+    }
     /* Freed by gguf_header_free, as the reader's own copies are. */
     e->val.string.str = c;
     e->val.string.len = n;
@@ -108,7 +114,7 @@ int src_strarr_push(SrcStrArray *a, const char *s, size_t len) {
         a->cap = cap;
     }
     uint64_t l = len;
-    memcpy(a->b + a->n, &l, 8);  /* little-endian host (gguf_reader refuses others) */
+    memcpy(a->b + a->n, &l, 8); /* little-endian host (gguf_reader refuses others) */
     memcpy(a->b + a->n + 8, s, len);
     a->n += 8 + len;
     a->count++;
@@ -118,8 +124,8 @@ int src_strarr_push(SrcStrArray *a, const char *s, size_t len) {
 int src_tensor_add(SrcModel *m, const char *name, int dtype, int n_dims, const uint64_t *dims,
                    const void *data, size_t size_bytes) {
     GGUFHeader *h = m->hdr;
-    if (h->n_tensors >= GGUF_MAX_TENSORS || strlen(name) >= GGUF_MAX_KEY_LEN ||
-        n_dims < 1 || n_dims > 4) {
+    if (h->n_tensors >= GGUF_MAX_TENSORS || strlen(name) >= GGUF_MAX_KEY_LEN || n_dims < 1 ||
+        n_dims > 4) {
         fprintf(stderr, "[src] cannot add tensor '%s' (table full, name too long or bad dims)\n",
                 name);
         return -1;
@@ -145,8 +151,14 @@ char *src_read_file(const char *path, size_t max, size_t *len) {
     if (fseek(f, 0, SEEK_END) == 0) sz = ftell(f);
     if (sz >= 0 && (size_t)sz <= max && fseek(f, 0, SEEK_SET) == 0) {
         buf = (char *)malloc((size_t)sz + 1);
-        if (buf && fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); buf = NULL; }
-        if (buf) { buf[sz] = '\0'; *len = (size_t)sz; }
+        if (buf && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+            free(buf);
+            buf = NULL;
+        }
+        if (buf) {
+            buf[sz] = '\0';
+            *len = (size_t)sz;
+        }
     } else if (sz >= 0) {
         fprintf(stderr, "[src] %s is larger than %zu bytes\n", path, max);
     }
@@ -158,8 +170,7 @@ JsonValue *src_read_json(const char *path, int quiet_missing) {
     size_t len = 0;
     char *text = src_read_file(path, 512u * 1024u * 1024u, &len);
     if (!text) {
-        if (!quiet_missing || errno != ENOENT)
-            fprintf(stderr, "[src] cannot read %s\n", path);
+        if (!quiet_missing || errno != ENOENT) fprintf(stderr, "[src] cannot read %s\n", path);
         return NULL;
     }
     char err[160] = "";
@@ -236,7 +247,10 @@ TernaryError src_model_open(SrcModel **out, const char *path) {
     if (!m) return TN_ERR_OOM;
     m->mf.fd = -1;
     m->hdr = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
-    if (!m->hdr) { free(m); return TN_ERR_OOM; }
+    if (!m->hdr) {
+        free(m);
+        return TN_ERR_OOM;
+    }
     m->kind = src_path_is_dir(path) ? SRC_KIND_SAFETENSORS : SRC_KIND_GGUF;
     TernaryError e = m->kind == SRC_KIND_GGUF ? open_gguf(m, path) : open_hf(m, path);
     if (e != TN_OK) {

@@ -37,16 +37,21 @@ enum { TT_NORMAL = 1, TT_CONTROL = 3, TT_USER_DEFINED = 4, TT_UNUSED = 5 };
 
 /* The Split regexes of the pipelines davros runs, as tokenizer.json holds
  * them (the HF spelling, not llama.cpp's). */
-static const struct { const char *regex, *pre; } k_split_regex[] = {
+static const struct {
+    const char *regex, *pre;
+} k_split_regex[] = {
     { "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+"
-      "[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+", "llama-bpe" },
+      "[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+      "llama-bpe" },
     { "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+"
-      "[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+", "qwen2" },
+      "[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+      "qwen2" },
     /* o200k (GPT-OSS, GPT-4o) */
     { "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
       "(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+"
       "[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+"
-      "[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+", "gpt-4o" },
+      "[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+      "gpt-4o" },
 };
 
 /* A pre_tokenizer entry of type t, depth-first through Sequences. */
@@ -69,8 +74,10 @@ static const char *pre_name(const JsonValue *pre) {
      * tokenizer.model): split after each space, spaces as U+2581 by the
      * normalizer, <0xHH> byte fallback. llama.cpp's hash names it gemma4
      * (or a vocabulary-specific alias with the same pipeline). */
-    const JsonValue *sp = pre && pre->type == JV_OBJ && json_value_is_str(json_value_get(pre, "type"), "Split")
-                              ? json_value_get(pre, "pattern") : NULL;
+    const JsonValue *sp =
+        pre && pre->type == JV_OBJ && json_value_is_str(json_value_get(pre, "type"), "Split")
+            ? json_value_get(pre, "pattern")
+            : NULL;
     if (!bl && sp && json_value_is_str(json_value_get(sp, "String"), " ") &&
         json_value_is_str(json_value_get(pre, "behavior"), "MergedWithPrevious"))
         return "gemma4";
@@ -84,11 +91,13 @@ static const char *pre_name(const JsonValue *pre) {
     if (split) {
         const JsonValue *pat = json_value_get(split, "pattern");
         const JsonValue *rx = pat ? json_value_get(pat, "Regex") : NULL;
-        for (size_t i = 0; rx && rx->type == JV_STR && i < sizeof(k_split_regex) / sizeof(k_split_regex[0]); i++)
+        for (size_t i = 0;
+             rx && rx->type == JV_STR && i < sizeof(k_split_regex) / sizeof(k_split_regex[0]); i++)
             if (strcmp(rx->s, k_split_regex[i].regex) == 0) return k_split_regex[i].pre;
-        fprintf(stderr, "[hf-tok] tokenizer.json: the pre-tokenizer's split regex is not one "
-                        "davros knows%s%s\n", rx && rx->type == JV_STR ? ": " : "",
-                rx && rx->type == JV_STR ? rx->s : "");
+        fprintf(stderr,
+                "[hf-tok] tokenizer.json: the pre-tokenizer's split regex is not one "
+                "davros knows%s%s\n",
+                rx && rx->type == JV_STR ? ": " : "", rx && rx->type == JV_STR ? rx->s : "");
         return NULL;
     }
     const JsonValue *ur = json_value_get(bl, "use_regex");
@@ -106,7 +115,8 @@ static const char *pre_name(const JsonValue *pre) {
 /* conversion/base.py does_token_look_special. */
 static int looks_special(const char *s) {
     size_t n = strlen(s);
-    if (!strcmp(s, "<pad>") || !strcmp(s, "<mask>") || !strcmp(s, "<2mass>") || !strcmp(s, "[@BOS@]"))
+    if (!strcmp(s, "<pad>") || !strcmp(s, "<mask>") || !strcmp(s, "<2mass>") ||
+        !strcmp(s, "[@BOS@]"))
         return 1;
     if (n >= 4 && !strncmp(s, "<|", 2) && !strcmp(s + n - 2, "|>")) return 1;
     /* "<｜" ... "｜>" (fullwidth bar, deepseek-coder) */
@@ -116,9 +126,9 @@ static int looks_special(const char *s) {
 }
 
 typedef struct {
-    const char **tok;   /* [vocab] borrowed strings, NULL = a gap */
-    int32_t     *type;  /* [vocab] */
-    int          n;
+    const char **tok; /* [vocab] borrowed strings, NULL = a gap */
+    int32_t *type; /* [vocab] */
+    int n;
 } Vocab;
 
 /* id in [0, n) from a JSON number, or -1. */
@@ -137,8 +147,11 @@ static const char *unmetaspace(SrcModel *m, const char *s) {
     if (!o) return NULL;
     size_t n = 0;
     for (const char *p = s; *p; p++) {
-        if ((uint8_t)p[0] == 0xE2 && (uint8_t)p[1] == 0x96 && (uint8_t)p[2] == 0x81) { o[n++] = ' '; p += 2; }
-        else o[n++] = *p;
+        if ((uint8_t)p[0] == 0xE2 && (uint8_t)p[1] == 0x96 && (uint8_t)p[2] == 0x81) {
+            o[n++] = ' ';
+            p += 2;
+        } else
+            o[n++] = *p;
     }
     o[n] = '\0';
     return o;
@@ -156,8 +169,10 @@ static TernaryError vocab_fill(SrcModel *m, Vocab *vb, const JsonValue *tj) {
     for (int i = 0; i < vocab->n; i++) {
         int id = json_id(&vocab->v[i], vb->n);
         if (id < 0 || (vb->tok[id] && strcmp(vb->tok[id], vocab->keys[i]) != 0)) {
-            fprintf(stderr, "[hf-tok] tokenizer.json: token '%s' has an id that is out of range "
-                            "(vocab_size %d) or taken\n", vocab->keys[i], vb->n);
+            fprintf(stderr,
+                    "[hf-tok] tokenizer.json: token '%s' has an id that is out of range "
+                    "(vocab_size %d) or taken\n",
+                    vocab->keys[i], vb->n);
             return TN_ERR_TOKENIZER_LOAD;
         }
         vb->tok[id] = vocab->keys[i];
@@ -169,7 +184,8 @@ static TernaryError vocab_fill(SrcModel *m, Vocab *vb, const JsonValue *tj) {
         const JsonValue *c = json_value_get(a, "content");
         int id = json_id(json_value_get(a, "id"), vb->n);
         if (id < 0 || !c || c->type != JV_STR || strlen(c->s) != c->len) {
-            fprintf(stderr, "[hf-tok] tokenizer.json: added token %d has no usable id/content\n", i);
+            fprintf(stderr, "[hf-tok] tokenizer.json: added token %d has no usable id/content\n",
+                    i);
             return TN_ERR_TOKENIZER_LOAD;
         }
         const JsonValue *sp = json_value_get(a, "special");
@@ -193,7 +209,10 @@ static TernaryError write_vocab(SrcModel *m, const Vocab *vb) {
             s = pad;
             vb->type[i] = TT_UNUSED;
         }
-        if (src_strarr_push(&a, s, strlen(s))) { free(a.b); return TN_ERR_OOM; }
+        if (src_strarr_push(&a, s, strlen(s))) {
+            free(a.b);
+            return TN_ERR_OOM;
+        }
     }
     if (!src_own(m, a.b)) return TN_ERR_OOM;
     if (src_meta_array(m, "tokenizer.ggml.tokens", GGUF_VAL_STRING, a.b, a.count) ||
@@ -230,7 +249,10 @@ static TernaryError write_merges(SrcModel *m, const JsonValue *tj) {
         size_t need = 2 * (v->v[0].len + v->v[1].len) + 2;
         if (need > cap) {
             char *nb = (char *)realloc(buf, need);
-            if (!nb) { e = TN_ERR_OOM; break; }
+            if (!nb) {
+                e = TN_ERR_OOM;
+                break;
+            }
             buf = nb;
             cap = need;
         }
@@ -238,16 +260,23 @@ static TernaryError write_merges(SrcModel *m, const JsonValue *tj) {
         for (int p = 0; p < 2; p++) {
             if (p) buf[n++] = ' ';
             for (size_t k = 0; k < v->v[p].len; k++) {
-                if (v->v[p].s[k] == ' ') { buf[n++] = (char)0xC4; buf[n++] = (char)0xA0; }
-                else buf[n++] = v->v[p].s[k];
+                if (v->v[p].s[k] == ' ') {
+                    buf[n++] = (char)0xC4;
+                    buf[n++] = (char)0xA0;
+                } else
+                    buf[n++] = v->v[p].s[k];
             }
         }
         if (src_strarr_push(&a, buf, n)) e = TN_ERR_OOM;
     }
     free(buf);
-    if (e != TN_OK || !src_own(m, a.b)) { if (e != TN_OK) free(a.b); return e != TN_OK ? e : TN_ERR_OOM; }
+    if (e != TN_OK || !src_own(m, a.b)) {
+        if (e != TN_OK) free(a.b);
+        return e != TN_OK ? e : TN_ERR_OOM;
+    }
     return src_meta_array(m, "tokenizer.ggml.merges", GGUF_VAL_STRING, a.b, a.count)
-               ? TN_ERR_TOKENIZER_LOAD : TN_OK;
+               ? TN_ERR_TOKENIZER_LOAD
+               : TN_OK;
 }
 
 /* ── Special tokens ──────────────────────────────────────────────────────── */
@@ -256,8 +285,8 @@ static const char *const k_special_types[] = { "bos", "eos", "unk", "sep", "pad"
 #define N_SPECIAL 7
 
 typedef struct {
-    int id[N_SPECIAL];     /* -1 = unset */
-    int add_bos, add_eos;  /* -1 = unset */
+    int id[N_SPECIAL]; /* -1 = unset */
+    int add_bos, add_eos; /* -1 = unset */
 } Specials;
 
 /* The id of the added token whose content is s, or -1. */
@@ -281,7 +310,8 @@ static const char *config_token(const JsonValue *tc, const char *typ) {
 /* add_bos / add_eos from post_processor (SpecialVocab: ByteLevel defaults
  * both off; a TemplateProcessing whose single template starts with the BOS
  * token turns add_bos on, and one ending in the EOS token add_eos). */
-static void post_processor_adds(Specials *sp, const JsonValue *tj, const char *bos, const char *eos) {
+static void post_processor_adds(Specials *sp, const JsonValue *tj, const char *bos,
+                                const char *eos) {
     const JsonValue *pp = json_value_get(tj, "post_processor");
     if (!pp || pp->type != JV_OBJ) return;
     const JsonValue *procs = json_value_get(pp, "processors");
@@ -325,7 +355,11 @@ static TernaryError write_specials(SrcModel *m, const JsonValue *tj, const JsonV
             if (i == 0 && sp.add_bos < 0) sp.add_bos = add->b;
             if (i == 1 && sp.add_eos < 0) sp.add_eos = add->b;
         }
-        sp.id[i] = added_id(tj, i == 0 ? bos : i == 1 ? eos : config_token(tc, k_special_types[i]), n);
+        sp.id[i] = added_id(tj,
+                            i == 0   ? bos
+                            : i == 1 ? eos
+                                     : config_token(tc, k_special_types[i]),
+                            n);
         snprintf(k, sizeof(k), "%s_token_id", k_special_types[i]);
         if (sp.id[i] < 0) sp.id[i] = json_id(json_value_get(cfg, k), n);
     }
@@ -333,7 +367,7 @@ static TernaryError write_specials(SrcModel *m, const JsonValue *tj, const JsonV
      * vocabulary) never add BOS. */
     if (strcmp(arch, "llama") == 0 && n == 49152) sp.add_bos = 0;
     static const char *const keys[N_SPECIAL] = {
-        "tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id",
+        "tokenizer.ggml.bos_token_id",     "tokenizer.ggml.eos_token_id",
         "tokenizer.ggml.unknown_token_id", "tokenizer.ggml.seperator_token_id",
         "tokenizer.ggml.padding_token_id", "tokenizer.ggml.cls_token_id",
         "tokenizer.ggml.mask_token_id",
@@ -374,11 +408,15 @@ static TernaryError write_template(SrcModel *m, const char *dir, const JsonValue
 static void normalizer_flags(const JsonValue *n, int *nfc, int *lower, int *strip) {
     if (!n || n->type != JV_OBJ) return;
     const JsonValue *t = json_value_get(n, "type");
-    if (json_value_is_str(t, "NFC")) *nfc = 1;
-    else if (json_value_is_str(t, "Lowercase")) *lower = 1;
-    else if (json_value_is_str(t, "StripAccents")) *strip = 1;
+    if (json_value_is_str(t, "NFC"))
+        *nfc = 1;
+    else if (json_value_is_str(t, "Lowercase"))
+        *lower = 1;
+    else if (json_value_is_str(t, "StripAccents"))
+        *strip = 1;
     else if (json_value_is_str(t, "BertNormalizer")) {
-        const JsonValue *l = json_value_get(n, "lowercase"), *s = json_value_get(n, "strip_accents");
+        const JsonValue *l = json_value_get(n, "lowercase"),
+                        *s = json_value_get(n, "strip_accents");
         if (l && l->type == JV_BOOL) *lower = l->b;
         if (s && s->type == JV_BOOL) *strip = s->b;
     } else if (json_value_is_str(t, "Sequence")) {
@@ -414,11 +452,22 @@ static int pb_varint(const uint8_t **p, const uint8_t *end, uint64_t *v) {
 static int pb_skip(const uint8_t **p, const uint8_t *end, unsigned wt) {
     uint64_t v;
     switch (wt) {
-    case 0: return pb_varint(p, end, &v);
-    case 1: if (end - *p < 8) return 0; *p += 8; return 1;
-    case 5: if (end - *p < 4) return 0; *p += 4; return 1;
-    case 2: if (!pb_varint(p, end, &v) || v > (uint64_t)(end - *p)) return 0; *p += v; return 1;
-    default: return 0;
+    case 0:
+        return pb_varint(p, end, &v);
+    case 1:
+        if (end - *p < 8) return 0;
+        *p += 8;
+        return 1;
+    case 5:
+        if (end - *p < 4) return 0;
+        *p += 4;
+        return 1;
+    case 2:
+        if (!pb_varint(p, end, &v) || v > (uint64_t)(end - *p)) return 0;
+        *p += v;
+        return 1;
+    default:
+        return 0;
     }
 }
 
@@ -457,10 +506,10 @@ static int sp_piece(const uint8_t *p, const uint8_t *end, const uint8_t **piece,
 /* The SentencePiece vocabulary: tokens (owned strings), scores and types for
  * ids [0, n), padded as the converter pads ([PAD<i>], -10000, UNUSED). */
 typedef struct {
-    char   **tok;
-    float   *score;
+    char **tok;
+    float *score;
     int32_t *type;
-    int      n;
+    int n;
 } SpVocab;
 
 static void sp_free(SpVocab *v) {
@@ -468,7 +517,8 @@ static void sp_free(SpVocab *v) {
     free(v->tok);
 }
 
-static TernaryError sp_set(SpVocab *v, int id, const char *s, size_t len, float score, int32_t type) {
+static TernaryError sp_set(SpVocab *v, int id, const char *s, size_t len, float score,
+                           int32_t type) {
     char *c = (char *)malloc(len + 1);
     if (!c) return TN_ERR_OOM;
     memcpy(c, s, len);
@@ -493,17 +543,26 @@ static TernaryError sp_read_model(SpVocab *v, const char *path) {
     TernaryError e = TN_OK;
     while (p < end && e == TN_OK) {
         uint64_t key, n;
-        if (!pb_varint(&p, end, &key)) { e = TN_ERR_TOKENIZER_LOAD; break; }
+        if (!pb_varint(&p, end, &key)) {
+            e = TN_ERR_TOKENIZER_LOAD;
+            break;
+        }
         if ((key >> 3) != 1 || (key & 7) != 2) {
             if (!pb_skip(&p, end, (unsigned)(key & 7))) e = TN_ERR_TOKENIZER_LOAD;
             continue;
         }
-        if (!pb_varint(&p, end, &n) || n > (uint64_t)(end - p)) { e = TN_ERR_TOKENIZER_LOAD; break; }
+        if (!pb_varint(&p, end, &n) || n > (uint64_t)(end - p)) {
+            e = TN_ERR_TOKENIZER_LOAD;
+            break;
+        }
         const uint8_t *piece;
         size_t plen;
         float score;
         int32_t type;
-        if (!sp_piece(p, p + n, &piece, &plen, &score, &type)) { e = TN_ERR_TOKENIZER_LOAD; break; }
+        if (!sp_piece(p, p + n, &piece, &plen, &score, &type)) {
+            e = TN_ERR_TOKENIZER_LOAD;
+            break;
+        }
         p += n;
         /* Pieces past the model's vocab_size are dropped, as the converter does. */
         if (id < v->n) e = sp_set(v, id, (const char *)piece, plen, score, type);
@@ -556,8 +615,11 @@ static TernaryError sp_added_decoder(SpVocab *v, const JsonValue *tc, int phi3) 
         size_t n = 0;
         for (size_t k = 0; k < c->len; k++) {
             if (k + 2 < c->len && (uint8_t)c->s[k] == 0xE2 && (uint8_t)c->s[k + 1] == 0x96 &&
-                (uint8_t)c->s[k + 2] == 0x81) { t[n++] = ' '; k += 2; }
-            else t[n++] = c->s[k];
+                (uint8_t)c->s[k + 2] == 0x81) {
+                t[n++] = ' ';
+                k += 2;
+            } else
+                t[n++] = c->s[k];
         }
         e = sp_set(v, (int)id, t, n, -1000.0f, TT_USER_DEFINED);
         free(t);
@@ -582,16 +644,22 @@ static TernaryError sp_added_tokenizer_json(SpVocab *v, const JsonValue *tj) {
 
 /* tokenizer.ggml.* for a SentencePiece model (model "llama", pre "default",
  * no merges). */
-static TernaryError sp_build(SrcModel *m, const char *dir, const JsonValue *tj,
-                             const JsonValue *tc, int vocab_size, const char *arch) {
+static TernaryError sp_build(SrcModel *m, const char *dir, const JsonValue *tj, const JsonValue *tc,
+                             int vocab_size, const char *arch) {
     SpVocab v;
     memset(&v, 0, sizeof(v));
     v.n = vocab_size;
     v.tok = (char **)calloc((size_t)vocab_size, sizeof(char *));
     v.score = (float *)src_own(m, malloc((size_t)vocab_size * sizeof(float)));
     v.type = (int32_t *)src_own(m, malloc((size_t)vocab_size * sizeof(int32_t)));
-    if (!v.tok || !v.score || !v.type) { free(v.tok); return TN_ERR_OOM; }
-    for (int i = 0; i < vocab_size; i++) { v.score[i] = -10000.0f; v.type[i] = TT_UNUSED; }
+    if (!v.tok || !v.score || !v.type) {
+        free(v.tok);
+        return TN_ERR_OOM;
+    }
+    for (int i = 0; i < vocab_size; i++) {
+        v.score[i] = -10000.0f;
+        v.type[i] = TT_UNUSED;
+    }
     char p[4096];
     snprintf(p, sizeof(p), "%s/tokenizer.model", dir);
     const int phi3 = strcmp(arch, "phi3") == 0;
@@ -604,17 +672,25 @@ static TernaryError sp_build(SrcModel *m, const char *dir, const JsonValue *tj,
     for (int i = 0; e == TN_OK && i < vocab_size; i++) {
         char pad[32];
         const char *s = v.tok[i];
-        if (!s) { snprintf(pad, sizeof(pad), "[PAD%d]", i); s = pad; }
+        if (!s) {
+            snprintf(pad, sizeof(pad), "[PAD%d]", i);
+            s = pad;
+        }
         if (src_strarr_push(&a, s, strlen(s))) e = TN_ERR_OOM;
     }
     sp_free(&v);
-    if (e != TN_OK) { free(a.b); return e; }
+    if (e != TN_OK) {
+        free(a.b);
+        return e;
+    }
     if (!src_own(m, a.b)) return TN_ERR_OOM;
     if (src_meta_str(m, "tokenizer.ggml.model", "llama") ||
         src_meta_str(m, "tokenizer.ggml.pre", "default") ||
         src_meta_array(m, "tokenizer.ggml.tokens", GGUF_VAL_STRING, a.b, a.count) ||
-        src_meta_array(m, "tokenizer.ggml.scores", GGUF_VAL_FLOAT32, v.score, (uint64_t)vocab_size) ||
-        src_meta_array(m, "tokenizer.ggml.token_type", GGUF_VAL_INT32, v.type, (uint64_t)vocab_size))
+        src_meta_array(m, "tokenizer.ggml.scores", GGUF_VAL_FLOAT32, v.score,
+                       (uint64_t)vocab_size) ||
+        src_meta_array(m, "tokenizer.ggml.token_type", GGUF_VAL_INT32, v.type,
+                       (uint64_t)vocab_size))
         return TN_ERR_TOKENIZER_LOAD;
     return TN_OK;
 }
@@ -624,7 +700,8 @@ static TernaryError sp_build(SrcModel *m, const char *dir, const JsonValue *tj,
 static TernaryError write_space_prefix(SrcModel *m, const JsonValue *tc, const char *arch) {
     const JsonValue *aps = tc ? json_value_get(tc, "add_prefix_space") : NULL;
     int bad = 0;
-    if (strcmp(arch, "gemma2") == 0) bad = src_meta_bool(m, "tokenizer.ggml.add_space_prefix", 0);
+    if (strcmp(arch, "gemma2") == 0)
+        bad = src_meta_bool(m, "tokenizer.ggml.add_space_prefix", 0);
     else if (strcmp(arch, "llama") == 0 && aps && aps->type == JV_BOOL)
         bad = src_meta_bool(m, "tokenizer.ggml.add_space_prefix", aps->b);
     return bad ? TN_ERR_TOKENIZER_LOAD : TN_OK;
@@ -636,7 +713,7 @@ static TernaryError write_metaspace(SrcModel *m, const JsonValue *tj) {
     const JsonValue *ps = ms ? json_value_get(ms, "prepend_scheme") : NULL;
     if (!ps || ps->type != JV_STR) return TN_OK;
     return src_meta_str(m, "tokenizer.ggml.metaspace.prepend_scheme", ps->s) ? TN_ERR_TOKENIZER_LOAD
-                                                                              : TN_OK;
+                                                                             : TN_OK;
 }
 
 /* ── WordPiece (BERT) ────────────────────────────────────────────────────── */
@@ -661,8 +738,12 @@ static TernaryError wpm_build(SrcModel *m, Vocab *vb, const JsonValue *tj) {
         size_t len = strlen(t);
         char *o = (char *)src_own(m, malloc(len + 4));
         if (!o) return TN_ERR_OOM;
-        if (len >= 2 && t[0] == '#' && t[1] == '#') memcpy(o, t + 2, len - 1);
-        else { memcpy(o, "\xe2\x96\x81", 3); memcpy(o + 3, t, len + 1); }
+        if (len >= 2 && t[0] == '#' && t[1] == '#')
+            memcpy(o, t + 2, len - 1);
+        else {
+            memcpy(o, "\xe2\x96\x81", 3);
+            memcpy(o + 3, t, len + 1);
+        }
         vb->tok[i] = o;
     }
     if (e == TN_OK && (src_meta_str(m, "tokenizer.ggml.model", "bert") ||
@@ -674,14 +755,16 @@ static TernaryError wpm_build(SrcModel *m, Vocab *vb, const JsonValue *tj) {
 
 /* ── Entry ───────────────────────────────────────────────────────────────── */
 
-TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *cfg,
-                                int vocab_size, const char *arch) {
+TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *cfg, int vocab_size,
+                                const char *arch) {
     char p[4096];
     snprintf(p, sizeof(p), "%s/tokenizer.json", dir);
     JsonValue *tj = src_read_json(p, 1);
     if (!tj) {
-        fprintf(stderr, "[hf-tok] %s: no readable tokenizer.json; the model loads without a "
-                        "tokenizer\n", dir);
+        fprintf(stderr,
+                "[hf-tok] %s: no readable tokenizer.json; the model loads without a "
+                "tokenizer\n",
+                dir);
         return TN_OK;
     }
     snprintf(p, sizeof(p), "%s/tokenizer_config.json", dir);

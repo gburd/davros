@@ -35,7 +35,7 @@ static uint8_t *st_bytes(const char *json, const void *data, size_t data_len, si
 
 /* st_parse of json + data_len zero bytes; TN_OK or the error. */
 static TernaryError parse_json(const char *json, size_t data_len) {
-    uint8_t zero[64] = {0};
+    uint8_t zero[64] = { 0 };
     size_t n;
     uint8_t *b = st_bytes(json, zero, data_len, &n);
     StFile f;
@@ -47,7 +47,7 @@ static TernaryError parse_json(const char *json, size_t data_len) {
 }
 
 static void test_valid_header(void) {
-    float d[6] = {1, 2, 3, 4, 5, 6};
+    float d[6] = { 1, 2, 3, 4, 5, 6 };
     size_t n;
     uint8_t *b = st_bytes("{\"__metadata__\":{\"format\":\"pt\"},"
                           "\"a\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[0,24]}}",
@@ -58,7 +58,8 @@ static void test_valid_header(void) {
     TEST_ASSERT_EQ(f.n, 1, "metadata entry skipped");
     TEST_ASSERT(f.n == 1 && f.e[0].shape[0] == 2 && f.e[0].shape[1] == 3 && f.e[0].n_dims == 2,
                 "shape read in file order");
-    TEST_ASSERT(f.n == 1 && f.e[0].dtype == GGUF_TYPE_F32 && f.e[0].size_bytes == 24, "dtype, size");
+    TEST_ASSERT(f.n == 1 && f.e[0].dtype == GGUF_TYPE_F32 && f.e[0].size_bytes == 24,
+                "dtype, size");
     float x;
     if (f.n == 1) memcpy(&x, (const uint8_t *)f.e[0].data + 20, 4);
     TEST_ASSERT(f.n == 1 && x == 6.0f, "data points at the tensor bytes");
@@ -68,35 +69,52 @@ static void test_valid_header(void) {
 
 static void test_hostile_headers(void) {
     /* Header length past the file / past the 100 MB cap / too short. */
-    uint8_t b[16] = {0};
+    uint8_t b[16] = { 0 };
     StFile f;
     memset(&f, 0, sizeof(f));
-    b[0] = 0xff; b[1] = 0xff; b[7] = 0x7f;
+    b[0] = 0xff;
+    b[1] = 0xff;
+    b[7] = 0x7f;
     TEST_ASSERT(st_parse(&f, b, sizeof(b), "t") != TN_OK, "huge header length refused");
-    b[0] = 100; b[1] = 0; b[7] = 0;
+    b[0] = 100;
+    b[1] = 0;
+    b[7] = 0;
     TEST_ASSERT(st_parse(&f, b, sizeof(b), "t") != TN_OK, "header past the file refused");
     TEST_ASSERT(st_parse(&f, b, 5, "t") != TN_OK, "file shorter than 8 bytes refused");
     TEST_ASSERT(parse_json("[1,2]", 0) != TN_OK, "non-object header refused");
-    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]", 8) != TN_OK,
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]", 8) !=
+                    TN_OK,
                 "truncated JSON refused");
-    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[0,4]}}", 4) != TN_OK,
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[0,4]}}", 4) !=
+                    TN_OK,
                 "unsupported dtype refused");
-    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,8]}}", 8) != TN_OK,
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,8]}}", 8) !=
+                    TN_OK,
                 "range shorter than the shape refused");
-    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,16]}}", 8) != TN_OK,
-                "range past the data refused");
-    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,0]}}", 8) != TN_OK,
+    TEST_ASSERT(
+        parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,16]}}", 8) != TN_OK,
+        "range past the data refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,0]}}", 8) !=
+                    TN_OK,
                 "reversed range refused");
     /* 2^32 * 2^32 elements wraps a 64-bit count; 2^62 F32 elements wrap the byte size. */
     TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[4294967296,4294967296],"
-                           "\"data_offsets\":[0,0]}}", 0) != TN_OK, "element count overflow refused");
+                           "\"data_offsets\":[0,0]}}",
+                           0) != TN_OK,
+                "element count overflow refused");
     TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[4611686018427387904],"
-                           "\"data_offsets\":[0,0]}}", 0) != TN_OK, "byte size overflow refused");
-    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[1,1,1,1,1],\"data_offsets\":[0,4]}}", 4) != TN_OK,
-                "more than 4 dims refused");
-    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[-1],\"data_offsets\":[0,4]}}", 4) != TN_OK,
-                "negative dim refused");
-    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[1.5],\"data_offsets\":[0,4]}}", 4) != TN_OK,
+                           "\"data_offsets\":[0,0]}}",
+                           0) != TN_OK,
+                "byte size overflow refused");
+    TEST_ASSERT(
+        parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[1,1,1,1,1],\"data_offsets\":[0,4]}}", 4) !=
+            TN_OK,
+        "more than 4 dims refused");
+    TEST_ASSERT(
+        parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[-1],\"data_offsets\":[0,4]}}", 4) != TN_OK,
+        "negative dim refused");
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[1.5],\"data_offsets\":[0,4]}}",
+                           4) != TN_OK,
                 "fractional dim refused");
     TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[1]}}", 4) != TN_OK,
                 "missing data_offsets refused");
@@ -109,7 +127,10 @@ static void write_file(const char *dir, const char *name, const void *b, size_t 
     char p[1024];
     snprintf(p, sizeof(p), "%s/%s", dir, name);
     FILE *f = fopen(p, "wb");
-    if (f) { fwrite(b, 1, n, f); fclose(f); }
+    if (f) {
+        fwrite(b, 1, n, f);
+        fclose(f);
+    }
 }
 
 static void write_text(const char *dir, const char *name, const char *s) {
@@ -127,11 +148,17 @@ static uint16_t bf16(float f) {
  * every weight element is its index within the tensor (BF16). */
 #define TD 4
 static const char *k_names[] = {
-    "model.embed_tokens.weight", "model.norm.weight", "model.layers.0.input_layernorm.weight",
-    "model.layers.0.post_attention_layernorm.weight", "model.layers.0.self_attn.q_proj.weight",
-    "model.layers.0.self_attn.k_proj.weight", "model.layers.0.self_attn.v_proj.weight",
-    "model.layers.0.self_attn.o_proj.weight", "model.layers.0.mlp.gate_proj.weight",
-    "model.layers.0.mlp.up_proj.weight", "model.layers.0.mlp.down_proj.weight",
+    "model.embed_tokens.weight",
+    "model.norm.weight",
+    "model.layers.0.input_layernorm.weight",
+    "model.layers.0.post_attention_layernorm.weight",
+    "model.layers.0.self_attn.q_proj.weight",
+    "model.layers.0.self_attn.k_proj.weight",
+    "model.layers.0.self_attn.v_proj.weight",
+    "model.layers.0.self_attn.o_proj.weight",
+    "model.layers.0.mlp.gate_proj.weight",
+    "model.layers.0.mlp.up_proj.weight",
+    "model.layers.0.mlp.down_proj.weight",
 };
 static const int k_rows[] = { 8, 4, 4, 4, 4, 2, 2, 4, 4, 4, 4 };
 static const int k_cols[] = { 4, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4 };
@@ -146,10 +173,13 @@ static void write_shard(const char *dir, const char *name, int lo, int hi, const
         for (int i = 0; i < n; i++) data[off / 2 + (size_t)i] = bf16((float)i);
         char e[256];
         if (k_cols[t])
-            snprintf(e, sizeof(e), "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%d,%d],\"data_offsets\":[%zu,%zu]}",
-                     t > lo ? "," : "", k_names[t], dtype, k_rows[t], k_cols[t], off, off + 2 * (size_t)n);
+            snprintf(e, sizeof(e),
+                     "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%d,%d],\"data_offsets\":[%zu,%zu]}",
+                     t > lo ? "," : "", k_names[t], dtype, k_rows[t], k_cols[t], off,
+                     off + 2 * (size_t)n);
         else
-            snprintf(e, sizeof(e), "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%d],\"data_offsets\":[%zu,%zu]}",
+            snprintf(e, sizeof(e),
+                     "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%d],\"data_offsets\":[%zu,%zu]}",
                      t > lo ? "," : "", k_names[t], dtype, k_rows[t], off, off + 2 * (size_t)n);
         strcat(json, e);
         off += 2 * (size_t)n;
@@ -177,9 +207,8 @@ static const char *k_tokenizer =
     "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"ab\":2,\"\\u0120\":3,\"\\u0120a\":4,\"c\":5},"
     "\"merges\":[[\"a\",\"b\"],\"\\u0120 a\"]}}";
 
-static const char *k_tok_config =
-    "{\"bos_token\":\"<|im_start|>\",\"eos_token\":\"<|im_end|>\","
-    "\"chat_template\":\"{{ messages }}\"}";
+static const char *k_tok_config = "{\"bos_token\":\"<|im_start|>\",\"eos_token\":\"<|im_end|>\","
+                                  "\"chat_template\":\"{{ messages }}\"}";
 
 /* A fresh directory under $TMPDIR. */
 static const char *make_dir(const char *name) {
@@ -215,7 +244,8 @@ static void test_hf_directory(void) {
     const uint16_t *qd = q ? (const uint16_t *)q->data : NULL;
     TEST_ASSERT(qd && qd[5] == bf16(5.0f), "attn_q data");
     const GGUFTensor *n = gguf_find_tensor(h, "blk.0.attn_norm.weight");
-    TEST_ASSERT(n && n->type == GGUF_TYPE_F32 && n->n_dims == 1 && ((const float *)n->data)[3] == 3.0f,
+    TEST_ASSERT(n && n->type == GGUF_TYPE_F32 && n->n_dims == 1 &&
+                    ((const float *)n->data)[3] == 3.0f,
                 "norm stored as F32");
     TEST_ASSERT(!gguf_find_tensor(h, "output.weight"), "tied head: no output.weight");
 
@@ -304,17 +334,25 @@ static void test_shards(void) {
     write_text(dir, "model.safetensors.index.json",
                "{\"weight_map\":{\"a\":\"../../etc/passwd\"}}");
     m = NULL;
-    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "weight_map path outside the directory refused");
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m,
+                "weight_map path outside the directory refused");
 }
 
 /* A SentencePiece ModelProto: pieces (field 1) of {piece 1, score 2, type 3}. */
 static size_t sp_piece(uint8_t *o, const char *piece, float score, int type) {
     size_t n = 0, pl = strlen(piece);
     uint8_t m[64];
-    m[n++] = 0x0a; m[n++] = (uint8_t)pl; memcpy(m + n, piece, pl); n += pl;
-    m[n++] = 0x15; memcpy(m + n, &score, 4); n += 4;
-    m[n++] = 0x18; m[n++] = (uint8_t)type;
-    o[0] = 0x0a; o[1] = (uint8_t)n;
+    m[n++] = 0x0a;
+    m[n++] = (uint8_t)pl;
+    memcpy(m + n, piece, pl);
+    n += pl;
+    m[n++] = 0x15;
+    memcpy(m + n, &score, 4);
+    n += 4;
+    m[n++] = 0x18;
+    m[n++] = (uint8_t)type;
+    o[0] = 0x0a;
+    o[1] = (uint8_t)n;
     memcpy(o + 2, m, n);
     return n + 2;
 }
@@ -324,9 +362,10 @@ static size_t sp_piece(uint8_t *o, const char *piece, float score, int type) {
  * added_tokens_decoder. */
 static void test_sentencepiece(void) {
     const char *dir = make_dir("davros_st_spm");
-    write_text(dir, "config.json", k_config);   /* vocab_size 8 */
+    write_text(dir, "config.json", k_config); /* vocab_size 8 */
     write_shard(dir, "model.safetensors", 0, 11, "BF16");
-    write_text(dir, "tokenizer.json", "{\"model\":{\"type\":\"BPE\",\"vocab\":{}},\"added_tokens\":[]}");
+    write_text(dir, "tokenizer.json",
+               "{\"model\":{\"type\":\"BPE\",\"vocab\":{}},\"added_tokens\":[]}");
     write_text(dir, "tokenizer_config.json",
                "{\"bos_token\":\"<s>\",\"added_tokens_decoder\":{\"5\":{\"content\":\"<|x|>\","
                "\"special\":false}}}");
@@ -334,7 +373,10 @@ static void test_sentencepiece(void) {
     size_t n = 0;
     n += sp_piece(buf + n, "<unk>", 0.0f, 2);
     n += sp_piece(buf + n, "<s>", 0.0f, 3);
-    n += sp_piece(buf + n, "\xe2\x96\x81" "a", -1.5f, 1);
+    n += sp_piece(buf + n,
+                  "\xe2\x96\x81"
+                  "a",
+                  -1.5f, 1);
     n += sp_piece(buf + n, "b", -2.0f, 4);
     write_file(dir, "tokenizer.model", buf, n);
     SrcModel *m = NULL;
@@ -343,7 +385,8 @@ static void test_sentencepiece(void) {
     const GGUFHeader *h = src_model_header(m);
     const char *tm = gguf_meta_str(h, "tokenizer.ggml.model");
     TEST_ASSERT(tm && strcmp(tm, "llama") == 0, "model llama");
-    TEST_ASSERT_EQ(gguf_meta_array_count(h, "tokenizer.ggml.tokens"), 8u, "tokens padded to vocab_size");
+    TEST_ASSERT_EQ(gguf_meta_array_count(h, "tokenizer.ggml.tokens"), 8u,
+                   "tokens padded to vocab_size");
     const float *sc = (const float *)gguf_meta_array_data(h, "tokenizer.ggml.scores", NULL);
     const int32_t *tt = (const int32_t *)gguf_meta_array_data(h, "tokenizer.ggml.token_type", NULL);
     TEST_ASSERT(sc && sc[2] == -1.5f && sc[6] == -10000.0f, "scores, padding -10000");
@@ -371,14 +414,16 @@ static void test_gpt_oss_mxfp4(void) {
                "\"head_dim\":32,\"vocab_size\":8,\"num_local_experts\":1,\"num_experts_per_tok\":1,"
                "\"sliding_window\":128}");
     uint8_t data[2 * 16 + 2];
-    for (int i = 0; i < 16; i++) data[i] = (uint8_t)((i * 37 + 11) % 256);   /* gate row */
-    for (int i = 0; i < 16; i++) data[16 + i] = (uint8_t)i;                  /* up row */
-    data[32] = 120; data[33] = 127;                                          /* scales */
+    for (int i = 0; i < 16; i++) data[i] = (uint8_t)((i * 37 + 11) % 256); /* gate row */
+    for (int i = 0; i < 16; i++) data[16 + i] = (uint8_t)i; /* up row */
+    data[32] = 120;
+    data[33] = 127; /* scales */
     size_t n;
     uint8_t *b = st_bytes("{\"model.layers.0.mlp.experts.gate_up_proj_blocks\":{\"dtype\":\"U8\","
                           "\"shape\":[1,2,1,16],\"data_offsets\":[0,32]},"
                           "\"model.layers.0.mlp.experts.gate_up_proj_scales\":{\"dtype\":\"U8\","
-                          "\"shape\":[1,2,1],\"data_offsets\":[32,34]}}", data, sizeof(data), &n);
+                          "\"shape\":[1,2,1],\"data_offsets\":[32,34]}}",
+                          data, sizeof(data), &n);
     write_file(dir, "model.safetensors", b, n);
     free(b);
     SrcModel *m = NULL;
@@ -387,11 +432,14 @@ static void test_gpt_oss_mxfp4(void) {
     const GGUFHeader *h = src_model_header(m);
     const GGUFTensor *g = gguf_find_tensor(h, "blk.0.ffn_gate_exps.weight");
     const GGUFTensor *u = gguf_find_tensor(h, "blk.0.ffn_up_exps.weight");
-    static const uint8_t want[16] = { 59, 48, 128, 83, 213, 117, 42, 167, 127, 201, 196, 236, 25, 30, 110, 48 };
-    TEST_ASSERT(g && g->type == GGUF_TYPE_MXFP4 && g->dims[0] == 32 && g->dims[1] == 1 && g->dims[2] == 1 &&
-                g->size_bytes == 17, "gate: MXFP4 [32, 1, 1], one block");
+    static const uint8_t want[16] = { 59,  48,  128, 83,  213, 117, 42,  167,
+                                      127, 201, 196, 236, 25,  30,  110, 48 };
+    TEST_ASSERT(g && g->type == GGUF_TYPE_MXFP4 && g->dims[0] == 32 && g->dims[1] == 1 &&
+                    g->dims[2] == 1 && g->size_bytes == 17,
+                "gate: MXFP4 [32, 1, 1], one block");
     const uint8_t *gd = g ? (const uint8_t *)g->data : NULL;
-    TEST_ASSERT(gd && gd[0] == 120 && memcmp(gd + 1, want, 16) == 0, "gate block: scale, then torch's nibble layout");
+    TEST_ASSERT(gd && gd[0] == 120 && memcmp(gd + 1, want, 16) == 0,
+                "gate block: scale, then torch's nibble layout");
     const uint8_t *ud = u ? (const uint8_t *)u->data : NULL;
     TEST_ASSERT(ud && ud[0] == 127, "up: the odd row's scale");
     TEST_ASSERT_EQ(gguf_meta_u32(h, "general.file_type", 0), 38u, "file_type MXFP4");
@@ -417,7 +465,8 @@ static void test_refusals(void) {
     memmove(p + 40, p, strlen(p) + 1);
     memcpy(p, "\"num_experts\":2,\"num_experts_per_tok\":3,", 40);
     write_text(dir, "config.json", cfg);
-    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "num_experts_per_tok > num_experts refused");
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m,
+                "num_experts_per_tok > num_experts refused");
     write_text(dir, "config.json", "{\"model_type\":\"llama\",\"hidden_size\":4}");
     TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "incomplete config refused");
     write_text(dir, "config.json", "[1]");

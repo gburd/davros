@@ -56,27 +56,25 @@ static int cfg_bool_true(const JsonValue *cfg, const char *key) {
 enum { FAM_DENSE = 0, FAM_GEMMA2, FAM_GEMMA3, FAM_PHI3, FAM_GPT_OSS, FAM_BERT, FAM_NOMIC };
 
 typedef struct {
-    const char *model_type;  /* config.json "model_type" */
-    const char *arch;        /* GGUF general.architecture */
-    int         permute_qk;  /* llama family: undo HF's RoPE row order */
-    int         family;      /* FAM_*: per-family names and metadata */
+    const char *model_type; /* config.json "model_type" */
+    const char *arch; /* GGUF general.architecture */
+    int permute_qk; /* llama family: undo HF's RoPE row order */
+    int family; /* FAM_*: per-family names and metadata */
 } HfArch;
 
-static const HfArch k_archs[] = {
-    { "llama",       "llama",    1, FAM_DENSE },
-    { "mistral",     "llama",    1, FAM_DENSE },
-    { "mixtral",     "llama",    1, FAM_DENSE },
-    { "qwen2",       "qwen2",    0, FAM_DENSE },
-    { "qwen3",       "qwen3",    0, FAM_DENSE },
-    { "qwen3_moe",   "qwen3moe", 0, FAM_DENSE },
-    { "gemma2",      "gemma2",   0, FAM_GEMMA2 },
-    { "gemma3_text", "gemma3",   0, FAM_GEMMA3 },
-    { "phi3",        "phi3",     0, FAM_PHI3 },
-    { "gpt_oss",     "gpt-oss",  0, FAM_GPT_OSS },
-    { "bert",        "bert",     0, FAM_BERT },
-    { "nomic_bert",  "nomic-bert", 0, FAM_NOMIC },
-    { NULL, NULL, 0, 0 }
-};
+static const HfArch k_archs[] = { { "llama", "llama", 1, FAM_DENSE },
+                                  { "mistral", "llama", 1, FAM_DENSE },
+                                  { "mixtral", "llama", 1, FAM_DENSE },
+                                  { "qwen2", "qwen2", 0, FAM_DENSE },
+                                  { "qwen3", "qwen3", 0, FAM_DENSE },
+                                  { "qwen3_moe", "qwen3moe", 0, FAM_DENSE },
+                                  { "gemma2", "gemma2", 0, FAM_GEMMA2 },
+                                  { "gemma3_text", "gemma3", 0, FAM_GEMMA3 },
+                                  { "phi3", "phi3", 0, FAM_PHI3 },
+                                  { "gpt_oss", "gpt-oss", 0, FAM_GPT_OSS },
+                                  { "bert", "bert", 0, FAM_BERT },
+                                  { "nomic_bert", "nomic-bert", 0, FAM_NOMIC },
+                                  { NULL, NULL, 0, 0 } };
 
 static const HfArch *hf_arch_find(const char *model_type) {
     for (int i = 0; k_archs[i].model_type; i++)
@@ -97,7 +95,8 @@ static int hf_expert_name(const char *hf, long *layer, long *expert, int *which)
     if (end == hf + strlen(pre) || *end != '.' || *layer < 0 || *layer > 100000) return 0;
     const char *rest = end + 1;
     static const char *const prefixes[] = { "mlp.experts.", "block_sparse_moe.experts." };
-    static const char *const names[2][3] = { { "gate_proj.weight", "up_proj.weight", "down_proj.weight" },
+    static const char *const names[2][3] = { { "gate_proj.weight", "up_proj.weight",
+                                               "down_proj.weight" },
                                              { "w1.weight", "w3.weight", "w2.weight" } };
     for (int p = 0; p < 2; p++) {
         size_t n = strlen(prefixes[p]);
@@ -105,7 +104,10 @@ static int hf_expert_name(const char *hf, long *layer, long *expert, int *which)
         *expert = strtol(rest + n, &end, 10);
         if (end == rest + n || *end != '.' || *expert < 0 || *expert > 65535) return 0;
         for (int w = 0; w < 3; w++)
-            if (strcmp(end + 1, names[p][w]) == 0) { *which = w; return 1; }
+            if (strcmp(end + 1, names[p][w]) == 0) {
+                *which = w;
+                return 1;
+            }
     }
     return 0;
 }
@@ -114,45 +116,62 @@ static int hf_expert_name(const char *hf, long *layer, long *expert, int *which)
  * a "bert." prefix and gamma/beta suffixes are normalized first; the pooler
  * and the pretraining heads are dropped (0). */
 static int bert_tensor_name(const char *hf, char *out, size_t cap) {
-    static const struct { const char *hf, *gguf; } top[] = {
-        { "embeddings.word_embeddings",       "token_embd" },
+    static const struct {
+        const char *hf, *gguf;
+    } top[] = {
+        { "embeddings.word_embeddings", "token_embd" },
         { "embeddings.token_type_embeddings", "token_types" },
-        { "embeddings.position_embeddings",   "position_embd" },
-        { "embeddings.LayerNorm",             "token_embd_norm" },
-        { "emb_ln",                           "token_embd_norm" },
+        { "embeddings.position_embeddings", "position_embd" },
+        { "embeddings.LayerNorm", "token_embd_norm" },
+        { "emb_ln", "token_embd_norm" },
     };
-    static const struct { const char *hf, *gguf; } layer[] = {
+    static const struct {
+        const char *hf, *gguf;
+    } layer[] = {
         /* nomic-bert (encoder.layers.L.*) */
-        { "attn.Wqkv",                        "attn_qkv" },
-        { "attn.out_proj",                    "attn_output" },
-        { "mlp.fc11",                         "ffn_up" },
-        { "mlp.fc12",                         "ffn_gate" },
-        { "mlp.fc2",                          "ffn_down" },
-        { "norm1",                            "attn_output_norm" },
-        { "norm2",                            "layer_output_norm" },
+        { "attn.Wqkv", "attn_qkv" },
+        { "attn.out_proj", "attn_output" },
+        { "mlp.fc11", "ffn_up" },
+        { "mlp.fc12", "ffn_gate" },
+        { "mlp.fc2", "ffn_down" },
+        { "norm1", "attn_output_norm" },
+        { "norm2", "layer_output_norm" },
         /* bert (encoder.layer.L.*) */
-        { "attention.self.query",             "attn_q" },
-        { "attention.self.key",               "attn_k" },
-        { "attention.self.value",             "attn_v" },
-        { "attention.output.dense",           "attn_output" },
-        { "attention.output.LayerNorm",       "attn_output_norm" },
-        { "intermediate.dense",               "ffn_up" },
-        { "output.dense",                     "ffn_down" },
-        { "output.LayerNorm",                 "layer_output_norm" },
+        { "attention.self.query", "attn_q" },
+        { "attention.self.key", "attn_k" },
+        { "attention.self.value", "attn_v" },
+        { "attention.output.dense", "attn_output" },
+        { "attention.output.LayerNorm", "attn_output_norm" },
+        { "intermediate.dense", "ffn_up" },
+        { "output.dense", "ffn_down" },
+        { "output.LayerNorm", "layer_output_norm" },
     };
     char n[GGUF_MAX_KEY_LEN];
     snprintf(n, sizeof(n), "%s", strncmp(hf, "bert.", 5) == 0 ? hf + 5 : hf);
     size_t len = strlen(n);
     const char *suffix = NULL;
-    if (len > 6 && !strcmp(n + len - 6, ".gamma")) { n[len - 6] = '\0'; suffix = "weight"; }
-    else if (len > 5 && !strcmp(n + len - 5, ".beta")) { n[len - 5] = '\0'; suffix = "bias"; }
-    else if (len > 7 && !strcmp(n + len - 7, ".weight")) { n[len - 7] = '\0'; suffix = "weight"; }
-    else if (len > 5 && !strcmp(n + len - 5, ".bias")) { n[len - 5] = '\0'; suffix = "bias"; }
-    if (!strcmp(n, "embeddings.position_ids") || !strncmp(n, "pooler.", 7) || !strncmp(n, "cls.", 4))
+    if (len > 6 && !strcmp(n + len - 6, ".gamma")) {
+        n[len - 6] = '\0';
+        suffix = "weight";
+    } else if (len > 5 && !strcmp(n + len - 5, ".beta")) {
+        n[len - 5] = '\0';
+        suffix = "bias";
+    } else if (len > 7 && !strcmp(n + len - 7, ".weight")) {
+        n[len - 7] = '\0';
+        suffix = "weight";
+    } else if (len > 5 && !strcmp(n + len - 5, ".bias")) {
+        n[len - 5] = '\0';
+        suffix = "bias";
+    }
+    if (!strcmp(n, "embeddings.position_ids") || !strncmp(n, "pooler.", 7) ||
+        !strncmp(n, "cls.", 4))
         return 0;
     if (!suffix) return -1;
     for (size_t i = 0; i < sizeof(top) / sizeof(top[0]); i++)
-        if (!strcmp(n, top[i].hf)) { snprintf(out, cap, "%s.%s", top[i].gguf, suffix); return 1; }
+        if (!strcmp(n, top[i].hf)) {
+            snprintf(out, cap, "%s.%s", top[i].gguf, suffix);
+            return 1;
+        }
     const char *pre = strncmp(n, "encoder.layers.", 15) == 0 ? "encoder.layers." : "encoder.layer.";
     if (strncmp(n, pre, strlen(pre)) != 0) return -1;
     char *end = NULL;
@@ -171,33 +190,41 @@ static int bert_tensor_name(const char *hf, char *out, size_t cap) {
  * when unknown. Gemma's four norms per layer and Phi-3's fused projections
  * have names of their own (tensor_mapping.py). */
 static int hf_tensor_name(const char *hf, int family, char *out, size_t cap) {
-    static const struct { const char *hf, *gguf; } gemma[] = {
-        { "post_attention_layernorm.weight",  "post_attention_norm.weight" },
+    static const struct {
+        const char *hf, *gguf;
+    } gemma[] = {
+        { "post_attention_layernorm.weight", "post_attention_norm.weight" },
         { "pre_feedforward_layernorm.weight", "ffn_norm.weight" },
         { "post_feedforward_layernorm.weight", "post_ffw_norm.weight" },
     };
-    static const struct { const char *hf, *gguf; } phi3[] = {
+    static const struct {
+        const char *hf, *gguf;
+    } phi3[] = {
         { "self_attn.qkv_proj.weight", "attn_qkv.weight" },
-        { "mlp.gate_up_proj.weight",   "ffn_up.weight" },
+        { "mlp.gate_up_proj.weight", "ffn_up.weight" },
     };
-    static const struct { const char *hf, *gguf; } gpt_oss[] = {
+    static const struct {
+        const char *hf, *gguf;
+    } gpt_oss[] = {
         { "post_attention_layernorm.weight", "post_attention_norm.weight" },
-        { "self_attn.o_proj.bias",           "attn_output.bias" },
-        { "self_attn.sinks",                 "attn_sinks.weight" },
-        { "mlp.router.weight",               "ffn_gate_inp.weight" },
-        { "mlp.router.bias",                 "ffn_gate_inp.bias" },
-        { "mlp.experts.down_proj_bias",      "ffn_down_exps.bias" },
+        { "self_attn.o_proj.bias", "attn_output.bias" },
+        { "self_attn.sinks", "attn_sinks.weight" },
+        { "mlp.router.weight", "ffn_gate_inp.weight" },
+        { "mlp.router.bias", "ffn_gate_inp.bias" },
+        { "mlp.experts.down_proj_bias", "ffn_down_exps.bias" },
     };
     if (family == FAM_BERT || family == FAM_NOMIC) return bert_tensor_name(hf, out, cap);
     if (family == FAM_GEMMA2 && strcmp(hf, "lm_head.weight") == 0) return 0;
     const char *dot = strncmp(hf, "model.layers.", 13) == 0 ? strchr(hf + 13, '.') : NULL;
     for (size_t i = 0; dot && (family == FAM_GEMMA2 || family == FAM_GEMMA3) &&
-                       i < sizeof(gemma) / sizeof(gemma[0]); i++)
+                       i < sizeof(gemma) / sizeof(gemma[0]);
+         i++)
         if (strcmp(dot + 1, gemma[i].hf) == 0) {
             snprintf(out, cap, "blk.%ld.%s", strtol(hf + 13, NULL, 10), gemma[i].gguf);
             return 1;
         }
-    for (size_t i = 0; dot && family == FAM_GPT_OSS && i < sizeof(gpt_oss) / sizeof(gpt_oss[0]); i++)
+    for (size_t i = 0; dot && family == FAM_GPT_OSS && i < sizeof(gpt_oss) / sizeof(gpt_oss[0]);
+         i++)
         if (strcmp(dot + 1, gpt_oss[i].hf) == 0) {
             snprintf(out, cap, "blk.%ld.%s", strtol(hf + 13, NULL, 10), gpt_oss[i].gguf);
             return 1;
@@ -207,32 +234,39 @@ static int hf_tensor_name(const char *hf, int family, char *out, size_t cap) {
             snprintf(out, cap, "blk.%ld.%s", strtol(hf + 13, NULL, 10), phi3[i].gguf);
             return 1;
         }
-    static const struct { const char *hf, *gguf; } top[] = {
+    static const struct {
+        const char *hf, *gguf;
+    } top[] = {
         { "model.embed_tokens.weight", "token_embd.weight" },
-        { "model.norm.weight",         "output_norm.weight" },
-        { "lm_head.weight",            "output.weight" },
+        { "model.norm.weight", "output_norm.weight" },
+        { "lm_head.weight", "output.weight" },
     };
-    static const struct { const char *hf, *gguf; } layer[] = {
-        { "input_layernorm.weight",          "attn_norm.weight" },
+    static const struct {
+        const char *hf, *gguf;
+    } layer[] = {
+        { "input_layernorm.weight", "attn_norm.weight" },
         { "post_attention_layernorm.weight", "ffn_norm.weight" },
-        { "self_attn.q_proj.weight",         "attn_q.weight" },
-        { "self_attn.k_proj.weight",         "attn_k.weight" },
-        { "self_attn.v_proj.weight",         "attn_v.weight" },
-        { "self_attn.q_proj.bias",           "attn_q.bias" },
-        { "self_attn.k_proj.bias",           "attn_k.bias" },
-        { "self_attn.v_proj.bias",           "attn_v.bias" },
-        { "self_attn.o_proj.bias",           "attn_output.bias" },
-        { "self_attn.o_proj.weight",         "attn_output.weight" },
-        { "self_attn.q_norm.weight",         "attn_q_norm.weight" },
-        { "self_attn.k_norm.weight",         "attn_k_norm.weight" },
-        { "mlp.gate_proj.weight",            "ffn_gate.weight" },
-        { "mlp.up_proj.weight",              "ffn_up.weight" },
-        { "mlp.down_proj.weight",            "ffn_down.weight" },
-        { "mlp.gate.weight",                 "ffn_gate_inp.weight" },  /* qwen3_moe router */
-        { "block_sparse_moe.gate.weight",    "ffn_gate_inp.weight" },  /* mixtral router */
+        { "self_attn.q_proj.weight", "attn_q.weight" },
+        { "self_attn.k_proj.weight", "attn_k.weight" },
+        { "self_attn.v_proj.weight", "attn_v.weight" },
+        { "self_attn.q_proj.bias", "attn_q.bias" },
+        { "self_attn.k_proj.bias", "attn_k.bias" },
+        { "self_attn.v_proj.bias", "attn_v.bias" },
+        { "self_attn.o_proj.bias", "attn_output.bias" },
+        { "self_attn.o_proj.weight", "attn_output.weight" },
+        { "self_attn.q_norm.weight", "attn_q_norm.weight" },
+        { "self_attn.k_norm.weight", "attn_k_norm.weight" },
+        { "mlp.gate_proj.weight", "ffn_gate.weight" },
+        { "mlp.up_proj.weight", "ffn_up.weight" },
+        { "mlp.down_proj.weight", "ffn_down.weight" },
+        { "mlp.gate.weight", "ffn_gate_inp.weight" }, /* qwen3_moe router */
+        { "block_sparse_moe.gate.weight", "ffn_gate_inp.weight" }, /* mixtral router */
     };
     for (size_t i = 0; i < sizeof(top) / sizeof(top[0]); i++)
-        if (strcmp(hf, top[i].hf) == 0) { snprintf(out, cap, "%s", top[i].gguf); return 1; }
+        if (strcmp(hf, top[i].hf) == 0) {
+            snprintf(out, cap, "%s", top[i].gguf);
+            return 1;
+        }
     const char *pre = "model.layers.";
     if (strncmp(hf, pre, strlen(pre)) != 0) return -1;
     char *end = NULL;
@@ -252,7 +286,11 @@ static int hf_tensor_name(const char *hf, int family, char *out, size_t cap) {
 
 static float elem_f32(const void *data, int dtype, size_t i) {
     const uint8_t *b = (const uint8_t *)data;
-    if (dtype == GGUF_TYPE_F32) { float f; memcpy(&f, b + 4 * i, 4); return f; }
+    if (dtype == GGUF_TYPE_F32) {
+        float f;
+        memcpy(&f, b + 4 * i, 4);
+        return f;
+    }
     uint16_t h;
     memcpy(&h, b + 2 * i, 2);
     if (dtype == GGUF_TYPE_F16) return tn_f16_to_f32(h);
@@ -299,7 +337,7 @@ static float plus1(float x, int dtype) {
     uint32_t u;
     memcpy(&u, &y, 4);
     if (dtype == GGUF_TYPE_BF16) {
-        u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;   /* round to nearest even */
+        u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u; /* round to nearest even */
         memcpy(&y, &u, 4);
     } else if (dtype == GGUF_TYPE_F16) {
         y = tn_f16_to_f32(f32_to_f16(y));
@@ -350,7 +388,10 @@ static TernaryError open_shards(SrcModel *m, const char *dir) {
     }
     int want = wm ? wm->n : 1;
     m->shards = (StFile *)calloc((size_t)(want > 0 ? want : 1), sizeof(StFile));
-    if (!m->shards) { json_value_free(idx); return TN_ERR_OOM; }
+    if (!m->shards) {
+        json_value_free(idx);
+        return TN_ERR_OOM;
+    }
     TernaryError e = TN_OK;
     for (int i = 0; i < want && e == TN_OK; i++) {
         const char *file = "model.safetensors";
@@ -380,8 +421,8 @@ static TernaryError open_shards(SrcModel *m, const char *dir) {
 typedef struct {
     const HfArch *arch;
     int n_head, n_head_kv, n_embd, n_layer, head_dim;
-    int n_expert, n_expert_used;   /* 0 for a dense model */
-    long vocab;                    /* GGUF vocab rows: config.json vocab_size, or Gemma 3's
+    int n_expert, n_expert_used; /* 0 for a dense model */
+    long vocab; /* GGUF vocab rows: config.json vocab_size, or Gemma 3's
                                       tokenizer.json count when that is smaller */
 } HfShape;
 
@@ -406,8 +447,10 @@ static int meta_rope_scaling(SrcModel *m, const JsonValue *rs, const char *arch)
         snprintf(k, sizeof(k), "%s.rope.scaling.yarn_truncate", arch);
         if (tr && tr->type == JV_BOOL && src_meta_bool(m, k, tr->b)) return -1;
         static const char *const fl[][2] = {
-            { "extrapolation_factor", "yarn_ext_factor" }, { "attention_factor", "yarn_attn_factor" },
-            { "beta_fast", "yarn_beta_fast" }, { "beta_slow", "yarn_beta_slow" },
+            { "extrapolation_factor", "yarn_ext_factor" },
+            { "attention_factor", "yarn_attn_factor" },
+            { "beta_fast", "yarn_beta_fast" },
+            { "beta_slow", "yarn_beta_slow" },
         };
         for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); i++) {
             if (!cfg_get(rs, fl[i][0])) continue;
@@ -434,7 +477,8 @@ static const JsonValue *rope_params(const JsonValue *cfg) {
 static double rope_theta(const JsonValue *cfg, double def) {
     const JsonValue *rp = rope_params(cfg);
     const JsonValue *full = rp ? json_value_get(rp, "full_attention") : NULL;
-    if (full && full->type == JV_OBJ && cfg_get(full, "rope_theta")) return cfg_num(full, "rope_theta", def);
+    if (full && full->type == JV_OBJ && cfg_get(full, "rope_theta"))
+        return cfg_num(full, "rope_theta", def);
     if (rp && cfg_get(rp, "rope_theta")) return cfg_num(rp, "rope_theta", def);
     return cfg_num(cfg, "rope_theta", def);
 }
@@ -449,8 +493,8 @@ static int meta_common(SrcModel *m, const JsonValue *cfg, const HfShape *s, int 
     long ctx = cfg_int(cfg, "max_position_embeddings", 0);
     if (ctx > 0) bad |= src_meta_u32(m, KEY("context_length"), (uint32_t)ctx);
     bad |= src_meta_u32(m, KEY("embedding_length"), (uint32_t)s->n_embd);
-    bad |= src_meta_u32(m, KEY("feed_forward_length"),
-                        (uint32_t)cfg_int(cfg, "intermediate_size", 0));
+    bad |=
+        src_meta_u32(m, KEY("feed_forward_length"), (uint32_t)cfg_int(cfg, "intermediate_size", 0));
     bad |= src_meta_u32(m, KEY("attention.head_count"), (uint32_t)s->n_head);
     bad |= src_meta_u32(m, KEY("attention.head_count_kv"), (uint32_t)s->n_head_kv);
     /* Gemma2Model writes no RoPE base (the loader's default, 10000, is
@@ -469,7 +513,8 @@ static int meta_common(SrcModel *m, const JsonValue *cfg, const HfShape *s, int 
         bad |= src_meta_u32(m, KEY("attention.value_length"), (uint32_t)s->head_dim);
     }
     if (with_vocab) bad |= src_meta_u32(m, KEY("vocab_size"), (uint32_t)s->vocab);
-    if (s->arch->permute_qk) bad |= src_meta_u32(m, KEY("rope.dimension_count"), (uint32_t)s->head_dim);
+    if (s->arch->permute_qk)
+        bad |= src_meta_u32(m, KEY("rope.dimension_count"), (uint32_t)s->head_dim);
     if (s->n_expert > 0) {
         bad |= src_meta_u32(m, KEY("expert_count"), (uint32_t)s->n_expert);
         bad |= src_meta_u32(m, KEY("expert_used_count"), (uint32_t)s->n_expert_used);
@@ -494,7 +539,8 @@ static int meta_gemma(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
     if (s->arch->family == FAM_GEMMA2) {
         bad |= src_meta_f32(m, KEY("attn_logit_softcapping"), (float)asc);
         bad |= src_meta_f32(m, KEY("final_logit_softcapping"), (float)fsc);
-        bad |= src_meta_u32(m, KEY("attention.sliding_window"), (uint32_t)cfg_int(cfg, "sliding_window", 0));
+        bad |= src_meta_u32(m, KEY("attention.sliding_window"),
+                            (uint32_t)cfg_int(cfg, "sliding_window", 0));
     } else {
         if (asc != 0.0) {
             fprintf(stderr, "[hf] gemma3: attn_logit_softcapping is not expected\n");
@@ -502,7 +548,8 @@ static int meta_gemma(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
         }
         if (fsc != 0.0) bad |= src_meta_f32(m, KEY("final_logit_softcapping"), (float)fsc);
         if (cfg_int(cfg, "sliding_window_pattern", 0) != 1)
-            bad |= src_meta_u32(m, KEY("attention.sliding_window"), (uint32_t)cfg_int(cfg, "sliding_window", 0));
+            bad |= src_meta_u32(m, KEY("attention.sliding_window"),
+                                (uint32_t)cfg_int(cfg, "sliding_window", 0));
         const JsonValue *rp = rope_params(cfg);
         const JsonValue *sw = rp ? json_value_get(rp, "sliding_attention") : NULL;
         double local = sw && sw->type == JV_OBJ ? cfg_num(sw, "rope_theta", 0.0)
@@ -519,17 +566,20 @@ static int meta_phi3(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
     char k[160];
     int bad = 0;
     const JsonValue *rp = rope_params(cfg);
-    double rot = rp && cfg_get(rp, "partial_rotary_factor") ? cfg_num(rp, "partial_rotary_factor", 1.0)
-                                                         : cfg_num(cfg, "partial_rotary_factor", 1.0);
+    double rot = rp && cfg_get(rp, "partial_rotary_factor")
+                     ? cfg_num(rp, "partial_rotary_factor", 1.0)
+                     : cfg_num(cfg, "partial_rotary_factor", 1.0);
     long rope_dims = (long)(rot * s->n_embd) / s->n_head;
     long orig = rp && cfg_get(rp, "original_max_position_embeddings")
                     ? cfg_int(rp, "original_max_position_embeddings", 0)
                     : cfg_int(cfg, "original_max_position_embeddings", 0);
     long ctx = cfg_int(cfg, "max_position_embeddings", 0);
 #define KEY(suffix) (snprintf(k, sizeof(k), "phi3." suffix), k)
-    if (orig > 0) bad |= src_meta_u32(m, KEY("rope.scaling.original_context_length"), (uint32_t)orig);
+    if (orig > 0)
+        bad |= src_meta_u32(m, KEY("rope.scaling.original_context_length"), (uint32_t)orig);
     bad |= src_meta_u32(m, KEY("rope.dimension_count"), (uint32_t)rope_dims);
-    bad |= src_meta_u32(m, KEY("attention.sliding_window"), (uint32_t)cfg_int(cfg, "sliding_window", 0));
+    bad |= src_meta_u32(m, KEY("attention.sliding_window"),
+                        (uint32_t)cfg_int(cfg, "sliding_window", 0));
     const JsonValue *lf = rp ? json_value_get(rp, "long_factor") : NULL;
     const JsonValue *sf = rp ? json_value_get(rp, "short_factor") : NULL;
     if (lf && lf->type == JV_ARR && lf->n > 0) {
@@ -552,13 +602,16 @@ static int meta_phi3(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
             return 1;
         }
         const JsonValue *tabs[2] = { lf, sf };
-        static const char *const names[2] = { "rope_factors_long.weight", "rope_factors_short.weight" };
+        static const char *const names[2] = { "rope_factors_long.weight",
+                                              "rope_factors_short.weight" };
         for (int t2 = 0; t2 < 2; t2++) {
             float *f = (float *)src_own(m, malloc((size_t)lf->n * sizeof(float)));
             if (!f) return 1;
-            for (int i = 0; i < lf->n; i++) f[i] = (float)strtod(tabs[t2]->v[i].s ? tabs[t2]->v[i].s : "0", NULL);
+            for (int i = 0; i < lf->n; i++)
+                f[i] = (float)strtod(tabs[t2]->v[i].s ? tabs[t2]->v[i].s : "0", NULL);
             uint64_t dims[1] = { (uint64_t)lf->n };
-            bad |= src_tensor_add(m, names[t2], GGUF_TYPE_F32, 1, dims, f, (size_t)lf->n * sizeof(float));
+            bad |= src_tensor_add(m, names[t2], GGUF_TYPE_F32, 1, dims, f,
+                                  (size_t)lf->n * sizeof(float));
         }
     }
 #undef KEY
@@ -580,38 +633,50 @@ static int meta_bert(SrcModel *m, const JsonValue *cfg, const HfShape *s, const 
     long ctx = cfg_int(cfg, "max_position_embeddings", 0);
     if (nomic) {
         long np = cfg_int(cfg, "n_positions", 0), mtp = cfg_int(cfg, "max_trained_positions", 2048);
-        if (np == 8192 && mtp == 2048) ctx = 2048;
-        else if (np == 2048 && mtp == 2048) ctx = 512;
+        if (np == 8192 && mtp == 2048)
+            ctx = 2048;
+        else if (np == 2048 && mtp == 2048)
+            ctx = 512;
         else {
-            fprintf(stderr, "[hf] nomic_bert: n_positions %ld / max_trained_positions %ld not "
-                            "recognized\n", np, mtp);
+            fprintf(stderr,
+                    "[hf] nomic_bert: n_positions %ld / max_trained_positions %ld not "
+                    "recognized\n",
+                    np, mtp);
             return 1;
         }
-        if (cfg_int(cfg, "moe_every_n_layers", 0) || cfg_num(cfg, "rotary_emb_fraction", 1.0) != 1.0 ||
+        if (cfg_int(cfg, "moe_every_n_layers", 0) ||
+            cfg_num(cfg, "rotary_emb_fraction", 1.0) != 1.0 ||
             cfg_bool_true(cfg, "rotary_emb_interleaved") || cfg_bool_true(cfg, "prenorm")) {
-            fprintf(stderr, "[hf] nomic_bert: only the dense, post-norm, full-RoPE layout is read\n");
+            fprintf(stderr,
+                    "[hf] nomic_bert: only the dense, post-norm, full-RoPE layout is read\n");
             return 1;
         }
     }
     if (ctx > 0) bad |= src_meta_u32(m, KEY("context_length"), (uint32_t)ctx);
     bad |= src_meta_u32(m, KEY("embedding_length"), (uint32_t)s->n_embd);
-    bad |= src_meta_u32(m, KEY("feed_forward_length"), (uint32_t)cfg_int(cfg, "intermediate_size", 0));
+    bad |=
+        src_meta_u32(m, KEY("feed_forward_length"), (uint32_t)cfg_int(cfg, "intermediate_size", 0));
     bad |= src_meta_u32(m, KEY("attention.head_count"), (uint32_t)s->n_head);
-    if (nomic) bad |= src_meta_f32(m, KEY("rope.freq_base"), (float)rope_theta(cfg, cfg_num(cfg, "rotary_emb_base", 10000.0)));
-    bad |= src_meta_f32(m, KEY("attention.layer_norm_epsilon"), (float)cfg_num(cfg, "layer_norm_eps", 1e-12));
+    if (nomic)
+        bad |= src_meta_f32(m, KEY("rope.freq_base"),
+                            (float)rope_theta(cfg, cfg_num(cfg, "rotary_emb_base", 10000.0)));
+    bad |= src_meta_f32(m, KEY("attention.layer_norm_epsilon"),
+                        (float)cfg_num(cfg, "layer_norm_eps", 1e-12));
     if (cfg_get(cfg, "head_dim")) {
         bad |= src_meta_u32(m, KEY("attention.key_length"), (uint32_t)s->head_dim);
         bad |= src_meta_u32(m, KEY("attention.value_length"), (uint32_t)s->head_dim);
     }
     bad |= src_meta_bool(m, KEY("attention.causal"), 0);
-    bad |= src_meta_u32(m, "tokenizer.ggml.token_type_count", (uint32_t)cfg_int(cfg, "type_vocab_size", 1));
+    bad |= src_meta_u32(m, "tokenizer.ggml.token_type_count",
+                        (uint32_t)cfg_int(cfg, "type_vocab_size", 1));
     /* modules.json names the Pooling module's directory. */
     char p[4096];
     snprintf(p, sizeof(p), "%s/modules.json", dir);
     JsonValue *mods = src_read_json(p, 1);
     const char *pool_dir = NULL;
     for (int i = 0; mods && mods->type == JV_ARR && i < mods->n && !pool_dir; i++) {
-        const JsonValue *t = json_value_get(&mods->v[i], "type"), *pp = json_value_get(&mods->v[i], "path");
+        const JsonValue *t = json_value_get(&mods->v[i], "type"),
+                        *pp = json_value_get(&mods->v[i], "path");
         size_t tl = t && t->type == JV_STR ? t->len : 0;
         if (tl >= 7 && !strcmp(t->s + tl - 7, "Pooling") && pp && pp->type == JV_STR &&
             !strchr(pp->s, '/') && pp->s[0] != '.')
@@ -622,12 +687,21 @@ static int meta_bert(SrcModel *m, const JsonValue *cfg, const HfShape *s, const 
         JsonValue *pc = src_read_json(p, 0);
         const JsonValue *mode = pc ? json_value_get(pc, "pooling_mode") : NULL;
         uint32_t type = 0;
-        if (pc && cfg_get(pc, "pooling_mode_mean_tokens") && json_value_get(pc, "pooling_mode_mean_tokens")->b) type = 1;
-        else if (pc && cfg_get(pc, "pooling_mode_cls_token") && json_value_get(pc, "pooling_mode_cls_token")->b) type = 2;
-        else if (pc && cfg_get(pc, "pooling_mode_lasttoken") && json_value_get(pc, "pooling_mode_lasttoken")->b) type = 3;
-        else if (json_value_is_str(mode, "mean")) type = 1;
-        else if (json_value_is_str(mode, "cls")) type = 2;
-        else if (json_value_is_str(mode, "lasttoken")) type = 3;
+        if (pc && cfg_get(pc, "pooling_mode_mean_tokens") &&
+            json_value_get(pc, "pooling_mode_mean_tokens")->b)
+            type = 1;
+        else if (pc && cfg_get(pc, "pooling_mode_cls_token") &&
+                 json_value_get(pc, "pooling_mode_cls_token")->b)
+            type = 2;
+        else if (pc && cfg_get(pc, "pooling_mode_lasttoken") &&
+                 json_value_get(pc, "pooling_mode_lasttoken")->b)
+            type = 3;
+        else if (json_value_is_str(mode, "mean"))
+            type = 1;
+        else if (json_value_is_str(mode, "cls"))
+            type = 2;
+        else if (json_value_is_str(mode, "lasttoken"))
+            type = 3;
         json_value_free(pc);
         if (!type) {
             fprintf(stderr, "[hf] %s: only MEAN, CLS and LAST pooling are supported\n", p);
@@ -637,7 +711,7 @@ static int meta_bert(SrcModel *m, const JsonValue *cfg, const HfShape *s, const 
         }
     }
     json_value_free(mods);
-    if (nomic) return bad;   /* NomicBertModel: no classifier labels */
+    if (nomic) return bad; /* NomicBertModel: no classifier labels */
     /* id2label {"0": "LABEL_0"}: BertModel keeps a single default label
      * (only transformers' two-label default is dropped). */
     const JsonValue *labels = cfg_get(cfg, "id2label");
@@ -662,8 +736,10 @@ static int meta_bert(SrcModel *m, const JsonValue *cfg, const HfShape *s, const 
 /* GptOssModel.set_gguf_parameters: sliding window and the expert width;
  * yarn's truncate and beta keys (TextModel). */
 static int meta_gpt_oss(SrcModel *m, const JsonValue *cfg) {
-    int bad = src_meta_u32(m, "gpt-oss.attention.sliding_window", (uint32_t)cfg_int(cfg, "sliding_window", 0));
-    bad |= src_meta_u32(m, "gpt-oss.expert_feed_forward_length", (uint32_t)cfg_int(cfg, "intermediate_size", 0));
+    int bad = src_meta_u32(m, "gpt-oss.attention.sliding_window",
+                           (uint32_t)cfg_int(cfg, "sliding_window", 0));
+    bad |= src_meta_u32(m, "gpt-oss.expert_feed_forward_length",
+                        (uint32_t)cfg_int(cfg, "intermediate_size", 0));
     return bad;
 }
 
@@ -673,8 +749,10 @@ static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape 
     const char *base = strrchr(dir, '/');
     bad |= src_meta_str(m, "general.name", base && base[1] ? base + 1 : dir);
     const int fam = s->arch->family;
-    if (fam == FAM_BERT || fam == FAM_NOMIC) bad |= meta_bert(m, cfg, s, dir);
-    else bad |= meta_common(m, cfg, s, s->arch->permute_qk); /* LlamaModel writes vocab_size */
+    if (fam == FAM_BERT || fam == FAM_NOMIC)
+        bad |= meta_bert(m, cfg, s, dir);
+    else
+        bad |= meta_common(m, cfg, s, s->arch->permute_qk); /* LlamaModel writes vocab_size */
     if (fam == FAM_GEMMA2 || fam == FAM_GEMMA3) bad |= meta_gemma(m, cfg, s);
     if (fam == FAM_PHI3) bad |= meta_phi3(m, cfg, s);
     if (fam == FAM_GPT_OSS) bad |= meta_gpt_oss(m, cfg);
@@ -699,8 +777,10 @@ static TernaryError add_rope_freqs(SrcModel *m, const JsonValue *cfg, const HfSh
     for (int i = 0; i < n; i++) {
         float freq = 1.0f / powf(base, (float)(2 * i) / (float)s->head_dim);
         float wl = 6.283185307179586f / freq;
-        if (wl < hi_wl) f[i] = 1.0f;
-        else if (wl > lo_wl) f[i] = factor;
+        if (wl < hi_wl)
+            f[i] = 1.0f;
+        else if (wl > lo_wl)
+            f[i] = factor;
         else {
             float smooth = (old / wl - lo) / (hi - lo);
             f[i] = 1.0f / ((1.0f - smooth) / factor + smooth);
@@ -708,7 +788,9 @@ static TernaryError add_rope_freqs(SrcModel *m, const JsonValue *cfg, const HfSh
     }
     uint64_t dims[1] = { (uint64_t)n };
     return src_tensor_add(m, "rope_freqs.weight", GGUF_TYPE_F32, 1, dims, f,
-                          (size_t)n * sizeof(float)) ? TN_ERR_INVALID_WEIGHTS : TN_OK;
+                          (size_t)n * sizeof(float))
+               ? TN_ERR_INVALID_WEIGHTS
+               : TN_OK;
 }
 
 /* ── Tensors ─────────────────────────────────────────────────────────────── */
@@ -724,7 +806,7 @@ static int ends_with(const char *s, const char *suf) {
  * then stacked into blk.L.ffn_{gate,up,down}_exps.weight as the converter's
  * torch.stack does: expert e's matrix is slice e of the outermost dim. */
 typedef struct {
-    const StEntry **e;   /* [n_layer][3][n_expert] */
+    const StEntry **e; /* [n_layer][3][n_expert] */
     int n_layer, n_expert;
 } Experts;
 
@@ -743,8 +825,10 @@ static TernaryError stack_experts(SrcModel *m, Experts *x) {
                 const StEntry *ee = *expert_slot(x, l, w, e);
                 if (!ee || ee->dtype != e0->dtype || ee->n_dims != 2 ||
                     ee->shape[0] != e0->shape[0] || ee->shape[1] != e0->shape[1]) {
-                    fprintf(stderr, "[hf] layer %d: expert %d of %s is missing or differs in "
-                                    "shape or dtype\n", l, e, gguf[w]);
+                    fprintf(stderr,
+                            "[hf] layer %d: expert %d of %s is missing or differs in "
+                            "shape or dtype\n",
+                            l, e, gguf[w]);
                     return TN_ERR_INVALID_WEIGHTS;
                 }
             }
@@ -772,7 +856,7 @@ static TernaryError stack_experts(SrcModel *m, Experts *x) {
 static void mxfp4_repack(uint8_t *dst, const uint8_t *src) {
     for (int j = 0; j < 8; j++) {
         uint8_t a = src[j], b = src[8 + j];
-        dst[2 * j]     = (uint8_t)((a & 0x0F) | ((b & 0x0F) << 4));
+        dst[2 * j] = (uint8_t)((a & 0x0F) | ((b & 0x0F) << 4));
         dst[2 * j + 1] = (uint8_t)((a >> 4) | (b & 0xF0));
     }
 }
@@ -820,7 +904,8 @@ static TernaryError gate_up_bias_add(SrcModel *m, int l, const StEntry *e) {
         if (!f) return TN_ERR_OOM;
         for (uint64_t x = 0; x < ne; x++)
             for (uint64_t c = 0; c < ff; c++)
-                f[x * ff + c] = elem_f32(e->data, e->dtype, (size_t)(x * 2 * ff + 2 * c + (uint64_t)p));
+                f[x * ff + c] =
+                    elem_f32(e->data, e->dtype, (size_t)(x * 2 * ff + 2 * c + (uint64_t)p));
         char name[64];
         snprintf(name, sizeof(name), "blk.%d.%s", l, names[p]);
         uint64_t dims[2] = { ff, ne };
@@ -854,18 +939,21 @@ static int gpt_oss_expert(SrcModel *m, const StEntry *e, TernaryError *err) {
         *err = gate_up_bias_add(m, (int)l, e);
         return 1;
     }
-    if (!strcmp(rest, "mlp.experts.gate_up_proj_scales") || !strcmp(rest, "mlp.experts.down_proj_scales"))
+    if (!strcmp(rest, "mlp.experts.gate_up_proj_scales") ||
+        !strcmp(rest, "mlp.experts.down_proj_scales"))
         return 1;
     int gate_up = !strcmp(rest, "mlp.experts.gate_up_proj_blocks");
     if (!gate_up && strcmp(rest, "mlp.experts.down_proj_blocks")) {
         if (strstr(rest, "mlp.experts.") && strcmp(rest, "mlp.experts.down_proj_bias")) {
-            fprintf(stderr, "[hf] %s: only MXFP4 (_blocks/_scales) GPT-OSS experts are read\n", e->name);
+            fprintf(stderr, "[hf] %s: only MXFP4 (_blocks/_scales) GPT-OSS experts are read\n",
+                    e->name);
             *err = TN_ERR_UNSUPPORTED;
             return 1;
         }
         return 0;
     }
-    snprintf(other, sizeof(other), "%.*s_scales", (int)(strlen(e->name) - strlen("_blocks")), e->name);
+    snprintf(other, sizeof(other), "%.*s_scales", (int)(strlen(e->name) - strlen("_blocks")),
+             e->name);
     const StEntry *sc = shard_find(m, other);
     if (!sc) {
         fprintf(stderr, "[hf] %s has no %s\n", e->name, other);
@@ -894,8 +982,10 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
     if (e->dtype == GGUF_TYPE_I8 || e->dtype == GGUF_TYPE_I64) {
         /* Integer tensors: only names the converter drops pass. */
         if (hf_tensor_name(e->name, s->arch->family, name, sizeof(name)) == 0) return TN_OK;
-        fprintf(stderr, "[hf] tensor '%s' is an integer tensor, which davros reads only as GPT-OSS "
-                        "MXFP4 expert blocks\n", e->name);
+        fprintf(stderr,
+                "[hf] tensor '%s' is an integer tensor, which davros reads only as GPT-OSS "
+                "MXFP4 expert blocks\n",
+                e->name);
         return TN_ERR_UNSUPPORTED;
     }
     if (hf_expert_name(e->name, &el, &ee, &ew)) {
@@ -933,9 +1023,9 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
     const size_t esz = dtype_size(dtype);
     /* Gemma 3: the embedding loses the rows past the tokenizer's vocabulary
      * (Gemma3Model.modify_tensors); a row prefix of the shard's bytes. */
-    if (s->arch->family == FAM_GEMMA3 && (!strcmp(name, "token_embd.weight") ||
-                                          !strcmp(name, "output.weight")) &&
-        e->n_dims == 2 && (uint64_t)s->vocab < dims[1]) {
+    if (s->arch->family == FAM_GEMMA3 &&
+        (!strcmp(name, "token_embd.weight") || !strcmp(name, "output.weight")) && e->n_dims == 2 &&
+        (uint64_t)s->vocab < dims[1]) {
         dims[1] = (uint64_t)s->vocab;
         n = (size_t)dims[0] * (size_t)dims[1];
     }
@@ -943,9 +1033,9 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
      * biases as F32; Gemma's
      * norms hold w where the model multiplies by 1 + w, so it adds 1 (in the
      * source dtype, as torch does, then to F32). */
-    if (e->n_dims == 1 || ends_with(name, "_norm.weight") || ends_with(name, ".ffn_gate_inp.weight") ||
-        !strcmp(name, "position_embd.weight") || !strcmp(name, "token_types.weight") ||
-        ends_with(name, "_exps.bias")) {
+    if (e->n_dims == 1 || ends_with(name, "_norm.weight") ||
+        ends_with(name, ".ffn_gate_inp.weight") || !strcmp(name, "position_embd.weight") ||
+        !strcmp(name, "token_types.weight") || ends_with(name, "_exps.bias")) {
         int shift = (s->arch->family == FAM_GEMMA2 || s->arch->family == FAM_GEMMA3) &&
                     ends_with(name, "norm.weight");
         data = shift ? to_f32_plus1(m, e->data, e->dtype, n) : to_f32(m, e->data, e->dtype, n);
@@ -977,7 +1067,8 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
         return TN_ERR_INVALID_WEIGHTS;
     }
     return src_tensor_add(m, name, dtype, e->n_dims, dims, data, n * dtype_size(dtype))
-               ? TN_ERR_INVALID_WEIGHTS : TN_OK;
+               ? TN_ERR_INVALID_WEIGHTS
+               : TN_OK;
 }
 
 /* general.file_type of the matrices: 38 MXFP4 experts, 32 BF16, 1 F16,
@@ -1004,10 +1095,12 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
     }
     s->arch = hf_arch_find(mt->s);
     if (!s->arch) {
-        fprintf(stderr, "[hf] model_type '%s' is not supported from safetensors yet (supported: "
-                        "llama, mistral, mixtral, qwen2, qwen3, qwen3_moe, gemma2, gemma3_text, phi3, "
-                        "gpt_oss, bert, nomic_bert); convert it to GGUF "
-                        "with llama.cpp's convert_hf_to_gguf.py\n", mt->s);
+        fprintf(stderr,
+                "[hf] model_type '%s' is not supported from safetensors yet (supported: "
+                "llama, mistral, mixtral, qwen2, qwen3, qwen3_moe, gemma2, gemma3_text, phi3, "
+                "gpt_oss, bert, nomic_bert); convert it to GGUF "
+                "with llama.cpp's convert_hf_to_gguf.py\n",
+                mt->s);
         return TN_ERR_UNSUPPORTED;
     }
     s->n_embd = (int)cfg_int(cfg, "hidden_size", 0);
@@ -1023,10 +1116,10 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
         fprintf(stderr, "[hf] config.json: num_experts / num_experts_per_tok out of range\n");
         return TN_ERR_INVALID_CONFIG;
     }
-    if (s->n_expert > 0 && s->arch->family != FAM_GPT_OSS && (cfg_int(cfg, "decoder_sparse_step", 1) != 1 ||
-                            (cfg_get(cfg, "mlp_only_layers") &&
-                             cfg_get(cfg, "mlp_only_layers")->type == JV_ARR &&
-                             cfg_get(cfg, "mlp_only_layers")->n > 0))) {
+    if (s->n_expert > 0 && s->arch->family != FAM_GPT_OSS &&
+        (cfg_int(cfg, "decoder_sparse_step", 1) != 1 ||
+         (cfg_get(cfg, "mlp_only_layers") && cfg_get(cfg, "mlp_only_layers")->type == JV_ARR &&
+          cfg_get(cfg, "mlp_only_layers")->n > 0))) {
         fprintf(stderr, "[hf] config.json: dense layers between expert layers are not supported\n");
         return TN_ERR_UNSUPPORTED;
     }
