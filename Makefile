@@ -427,7 +427,7 @@ AVX512_OBJS := $(addprefix build/,$(addsuffix .o,$(AVX512_TUS)))
 
 $(AVX2_OBJS): build/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(ISA_AVX2) -c -o $@ $<
+	$(CC) $(CFLAGS) $(ISA_AVX2) $(if $(filter $*,$(NO_FMA_CONTRACT_TUS)),-ffp-contract=off) -c -o $@ $<
 
 $(AVX512_OBJS): build/%.o: src/%.c
 	@mkdir -p $(dir $@)
@@ -444,6 +444,13 @@ build/math/simd_dispatch.o: src/math/simd_dispatch.c
 
 # quant/kquant.c must round like llama.cpp's quantizers (bit-identical
 # files): no a*b+c fused into an FMA, which -march=native would allow.
+# The trellis encoder and decoder must too: the encoder matches
+# LookAtMyQuant's Viterbi and LDLQ bit for bit, and the decoder gives a row
+# the same bits at any batch size (speculation and --parallel rely on it).
+# -std=c99 already forbids contraction in gcc; -std=gnu99 (CMake) does not.
+NO_FMA_CONTRACT_TUS := math/matmul_trellis quant/rht quant/trellis_enc quant/trellis_ldlq \
+                       quant/trellis quant/trellis_hessian
+build/quant/trellis.o build/quant/trellis_hessian.o: CFLAGS += -ffp-contract=off
 build/quant/kquant.o: src/quant/kquant.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -ffp-contract=off -c -o $@ $<

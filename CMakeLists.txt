@@ -211,8 +211,13 @@ else()
     endif()
 
     set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -D_FORTIFY_SOURCE=2")
-    # quant/kquant.c rounds like llama.cpp's quantizers: no FMA contraction.
-    set_source_files_properties(src/quant/kquant.c PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+    # quant/kquant.c rounds like llama.cpp's quantizers, and the trellis code
+    # matches LookAtMyQuant bit for bit and gives a row the same bits at any
+    # batch size: no FMA contraction (gnu99 would allow it). Applied per
+    # target below, so the dist build's per-file ISA options are kept.
+    set(DAVROS_NO_FMA_CONTRACT_SRCS src/quant/kquant.c src/math/matmul_trellis.c src/quant/rht.c
+        src/quant/trellis_enc.c src/quant/trellis_ldlq.c src/quant/trellis.c
+        src/quant/trellis_hessian.c)
     set(CMAKE_C_FLAGS_DEBUG "-g -O0 -fsanitize=address -fsanitize=undefined")
     set(CMAKE_EXE_LINKER_FLAGS_DEBUG "-fsanitize=address -fsanitize=undefined")
     if(ENABLE_AVX2)
@@ -731,6 +736,11 @@ if(DAVROS_DIST AND NOT MSVC)
     set_source_files_properties(src/math/simd_dispatch.c src/core/calibration.c PROPERTIES
         COMPILE_DEFINITIONS "TN_FORCE_DISPATCH_ALL")
     target_link_options(davros PRIVATE -static-libstdc++ -static-libgcc)
+endif()
+if(NOT MSVC)
+    # After the dist block's set_source_files_properties, which would replace
+    # COMPILE_OPTIONS: append, so both the ISA flags and this one apply.
+    set_property(SOURCE ${DAVROS_NO_FMA_CONTRACT_SRCS} APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 
 # ---------------------------------------------------------------------------
