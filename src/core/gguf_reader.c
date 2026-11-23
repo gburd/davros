@@ -1,5 +1,6 @@
 #include "core/gguf_reader.h"
 #include "memory/aligned_alloc.h"
+#include "quant/trellis.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -207,7 +208,7 @@ static size_t gguf_type_align(GGUFType t) {
         case GGUF_TYPE_F32:  case GGUF_TYPE_I32:
         case GGUF_TYPE_Q4_1: case GGUF_TYPE_Q5_1: case GGUF_TYPE_Q8_1:
         case GGUF_TYPE_Q2_K: case GGUF_TYPE_Q4_K: case GGUF_TYPE_Q5_K:
-        case GGUF_TYPE_Q8_K: return 4;
+        case GGUF_TYPE_Q8_K: case GGUF_TYPE_DV_TRELLIS: return 4;
         case GGUF_TYPE_F16:  case GGUF_TYPE_BF16: case GGUF_TYPE_I16:
         case GGUF_TYPE_Q4_0: case GGUF_TYPE_Q5_0: case GGUF_TYPE_Q8_0:
         case GGUF_TYPE_Q2_0: case GGUF_TYPE_Q3_K: case GGUF_TYPE_Q6_K:
@@ -283,6 +284,16 @@ static int q2_0_size(const GGUFHeader *hdr, GGUFTensor *t, size_t align, size_t 
     t->q2_0_group = g64 ? 64 : 128;
     *out = g64 ? s64 : s128;
     return 0;
+}
+
+/* DV_TRELLIS (quant/trellis.h): the size is in the record itself, which
+ * tr_tensor_parse reads within the bytes up to the end of the data region.
+ * A malformed record is refused here, before any kernel sees it. */
+static int trellis_size(const GGUFHeader *hdr, const GGUFTensor *t, size_t *out) {
+    if (t->n_dims != 2 || t->offset > hdr->data_region_size) return -1;
+    const uint8_t *p = (const uint8_t *)hdr->data_region + t->offset;
+    return tr_tensor_parse(NULL, t->name, p, hdr->data_region_size - (size_t)t->offset,
+                           t->dims[0], t->dims[1], out) == TN_OK ? 0 : -1;
 }
 
 /* ── Vision tensor name patterns ────────────────────────────────────────── */
@@ -444,10 +455,13 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
         size_t sz = 0;
         /* Q2_0's byte size depends on its block layout (q2_0_size, which
          * needs the file's alignment); every other type has one size. */
-        int bad = t->type == GGUF_TYPE_Q2_0 ? q2_0_size(hdr, t, alignment, &sz) != 0
-                                             : tensor_size_bytes(t, &sz) != 0;
+        int bad;
+        if (t->type == GGUF_TYPE_Q2_0)            bad = q2_0_size(hdr, t, alignment, &sz) != 0;
+        else if (t->type == GGUF_TYPE_DV_TRELLIS) bad = trellis_size(hdr, t, &sz) != 0;
+        else                                      bad = tensor_size_bytes(t, &sz) != 0;
         if (bad) {
-            fprintf(stderr, "[gguf] tensor '%s': size in bytes overflows\n", t->name);
+            fprintf(stderr, "[gguf] tensor '%s': size in bytes overflows or the record is "
+                            "malformed\n", t->name);
             return TN_ERR_INVALID_WEIGHTS;
         }
         /* 2026-10-18: also require the whole tensor to fit. Only the start
@@ -600,6 +614,7 @@ const char *gguf_type_name(GGUFType t) {
         case GGUF_TYPE_Q2_0: return "Q2_0";
         case GGUF_TYPE_NVFP4: return "NVFP4";
         case GGUF_TYPE_MXFP4: return "MXFP4";
+        case GGUF_TYPE_DV_TRELLIS: return "DV_TRELLIS";
         case GGUF_TYPE_I8:   return "I8";
         case GGUF_TYPE_I16:  return "I16";
         case GGUF_TYPE_I32:  return "I32";

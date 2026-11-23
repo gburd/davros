@@ -26,13 +26,21 @@
  * symbol sits at bit (P - 1 - j) * k, and the 12 bits starting there are
  * state_j itself (bits past the row's end read 0).
  *
- * The GGUF types DV_TR1..DV_TR4 (core/gguf_reader.h) hold one such matrix
- * with dims [n, d] (n innermost) as four parts, in order:
- *     codes   d * P * k / 32 uint32, row after row
- *     scales  d float32
- *     signs   ceil(n / 32) uint32, bit j set when column j's sign is -1
- *     tail    uint32 table id (TR_TABLE_LAMQ_EMA), uint32 0 (reserved)
- * tr_tensor_bytes() gives the size.  Other GGUF readers refuse these types.
+ * The GGUF type DV_TRELLIS (core/gguf_reader.h, number 1000: above every
+ * llama.cpp type, so other readers refuse it) holds one matrix with dims
+ * [n, d] (n innermost) as little-endian uint32 words:
+ *     header   'DVTR' (0x52545644), version 1, n, d, n_groups, flags
+ *              (bit 0: groups carry row maps)
+ *     signs    ceil(n / 32) words, bit j set when column j's sign is -1
+ *     groups   n_groups x { k, rows, table (1: the built-in table for k;
+ *              0: 4096 float32 follow the group's scales), 0 }
+ *     then per group: [row map: rows words, with flag 0x1], codes
+ *              (rows * tr_row_words(n, k)), scales (rows float32),
+ *              [table: 4096 float32, when its table is 0]
+ * A matrix davros encodes has one group and the built-in table.
+ * LookAtMyQuant's files have up to eight groups of mixed k with their own
+ * tables (compiler_artifact.grouped_matrix_specs), so one self-describing
+ * type rather than one type a width.
  */
 
 #include "core/error.h"
@@ -46,9 +54,13 @@
 #define TR_MAX_K        4
 #define TR_MAX_GROUPS   8
 
-/* Table ids in a tensor's tail.  1: LookAtMyQuant's fitted table for this
- * k (cache/codes/trellis_L12_k<k>_T256_s0_ema.pt). */
-#define TR_TABLE_LAMQ_EMA 1u
+#define TR_MAGIC        0x52545644u   /* "DVTR" */
+#define TR_VERSION      1u
+#define TR_FLAG_ROW_MAP 1u
+/* A group's table: 1 is LookAtMyQuant's fitted table for its k
+ * (cache/codes/trellis_L12_k<k>_T256_s0_ema.pt); 0, its own, in the file. */
+#define TR_TABLE_OWN       0u
+#define TR_TABLE_LAMQ_EMA  1u
 
 /* The fitted table for k (1..4): 4096 float32 values, bit-exact with
  * LookAtMyQuant's float32 rounding of its file.  NULL for another k. */
@@ -60,9 +72,6 @@ static inline int tr_padded(int n) { return (n + 31) / 32 * 32; }
 /* uint32 words of one packed row of n columns at k bits. */
 static inline size_t tr_row_words(int n, int k) { return (size_t)tr_padded(n) / 32u * (size_t)k; }
 
-/* Bytes of a DV_TR<k> tensor of d rows and n columns; 0 when the shape is
- * empty or the size overflows size_t. */
-size_t tr_tensor_bytes(int k, uint64_t n, uint64_t d);
 
 /* One row group: rows that share a width and a table.  A matrix from davros
  * has one group; LookAtMyQuant's files have up to eight per matrix. */
@@ -84,11 +93,22 @@ typedef struct {
     TrGroup g[TR_MAX_GROUPS];
 } TrMatrix;
 
-/* Points m at a DV_TR<k> tensor's bytes (size bytes, d rows of n columns).
- * Checks the size and the table id.  TN_OK, else TN_ERR_INVALID_WEIGHTS
- * with the reason on stderr (name is for the message). */
-TernaryError tr_matrix_from_tensor(TrMatrix *m, const char *name, int k, int n, int d,
-                                   const void *data, size_t size);
+/* Parses a DV_TRELLIS tensor of d rows and n columns at p, of which avail
+ * bytes are readable: checks the header against the shape, every group
+ * (k, a table id, row counts summing to d, every row map entry < d and each
+ * row covered once), and that the parts fit in avail.  Sets *size to the
+ * tensor's bytes and, when m is non-NULL, points m into p.  TN_OK, else
+ * TN_ERR_INVALID_WEIGHTS with the reason on stderr (name: for the message).
+ * Does not check the codes (any bits are a valid path). */
+TernaryError tr_tensor_parse(TrMatrix *m, const char *name, const void *p, size_t avail,
+                             uint64_t n, uint64_t d, size_t *size);
+
+/* Bytes of the DV_TRELLIS form of m, 0 on overflow. */
+size_t tr_tensor_bytes(const TrMatrix *m);
+
+/* m as a DV_TRELLIS tensor into out (tr_tensor_bytes(m) bytes).  A group
+ * whose table is tr_table(k) is written as the built-in one. */
+void tr_tensor_write(const TrMatrix *m, void *out);
 
 /* The 12-bit state of column j of a packed row (j < n; padded columns P). */
 static inline unsigned tr_state(const uint32_t *row, int P, int k, int j) {
@@ -143,9 +163,5 @@ typedef struct {
 TernaryError tr_encode(TrEncoded *e, const float *w, int n, int d, int k, uint64_t sign_seed,
                        ThreadPool *tp);
 void tr_encoded_free(TrEncoded *e);
-
-/* The DV_TR<k> tensor bytes of a one-group matrix into out (tr_tensor_bytes
- * of them).  0, or -1 for a matrix with row maps or several groups. */
-int tr_tensor_write(const TrMatrix *m, void *out, size_t size);
 
 #endif /* DAVROS_QUANT_TRELLIS_H */

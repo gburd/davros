@@ -38,6 +38,10 @@
 #define WEIGHT_TYPE_Q4_1 13
 #define WEIGHT_TYPE_Q3K  14
 #define WEIGHT_TYPE_Q2K  15
+/* 2026-11-22: a GGUF_TYPE_DV_TRELLIS projection; the weight pointer is a
+ * const TrMatrix * (quant/trellis.h) into the mapped file, run by
+ * math/matmul_trellis.c. */
+#define WEIGHT_TYPE_TRELLIS 16
 
 /* Block size for the classifier INT8/INT4 quantization scale granularity
  * (weights_build_classifier_quant in weights.c, consumed by

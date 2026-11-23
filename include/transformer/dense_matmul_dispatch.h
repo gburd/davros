@@ -18,6 +18,7 @@
 #include "math/matmul_kq.h"
 #include "math/q8_0_act.h"
 #include "math/matmul_q8_0.h"
+#include "math/matmul_trellis.h"
 #include "core/gguf_reader.h"
 #include "math/batched_matmul.h"
 #include "threading/thread_pool.h"
@@ -85,6 +86,10 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
     case WEIGHT_TYPE_Q2K:
         parallel_matmul_kq_tokens(out, x, (const uint8_t *)w, tn_kq_gguf_type(wtype), n, d, 1, tp);
         break;
+    case WEIGHT_TYPE_TRELLIS:
+        /* n and d were checked against the matrix at load. */
+        tr_matmul(out, x, (const TrMatrix *)(const void *)w, 1, tp);
+        break;
     default: /* WEIGHT_TYPE_F32 */
         parallel_matmul_float32(out, x, (const float *)w, n, d, tp);
         break;
@@ -144,6 +149,9 @@ static inline void tn_dense_matmul_dispatch_batch(float *out, const float *x,
         tn_matmul_f16_batch(out, x, (const tn_u16 *)w, n, d, n_tokens, tp);
         return;
     }
+    if (wtype == WEIGHT_TYPE_TRELLIS &&
+        tr_matmul(out, x, (const TrMatrix *)(const void *)w, n_tokens, tp) == 0)
+        return;
     /* Phase 18-B: Q4_K and its x8-repacked form read the weights once per
      * batch too (bit-identical to the per-token loop below). */
     if (wtype == WEIGHT_TYPE_F32) {

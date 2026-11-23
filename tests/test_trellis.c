@@ -19,6 +19,7 @@
  *     a Gaussian matrix falls with k.
  */
 #include "test_harness.h"
+#include "core/gguf_reader.h"
 #include "core/sha256.h"
 #include "math/matmul_trellis.h"
 #include "memory/aligned_alloc.h"
@@ -160,13 +161,18 @@ static void check_gemv(int n, int d, int k, ThreadPool *tp, double *rel_err) {
     TrEncoded e;
     TEST_ASSERT(tr_encode(&e, w, n, d, k, 1234, tp) == TN_OK, "tr_encode");
     /* Through the tensor bytes, as a file would carry it. */
-    const size_t bytes = tr_tensor_bytes(k, (uint64_t)n, (uint64_t)d);
+    const size_t bytes = tr_tensor_bytes(&e.m);
     void *blob = tn_aligned_alloc(bytes, 64);
     TrMatrix m;
-    TEST_ASSERT(tr_tensor_write(&e.m, blob, bytes) == 0, "tr_tensor_write");
-    TEST_ASSERT(tr_matrix_from_tensor(&m, "t", k, n, d, blob, bytes - 4) != TN_OK,
-                "a short tensor is refused");
-    TEST_ASSERT(tr_matrix_from_tensor(&m, "t", k, n, d, blob, bytes) == TN_OK, "from tensor");
+    size_t got_size = 0;
+    tr_tensor_write(&e.m, blob);
+    TEST_ASSERT(tr_tensor_parse(&m, "t", blob, bytes - 4, (uint64_t)n, (uint64_t)d, &got_size)
+                != TN_OK, "a short tensor is refused");
+    TEST_ASSERT(tr_tensor_parse(&m, "t", blob, bytes, (uint64_t)n, (uint64_t)d + 1, &got_size)
+                != TN_OK, "a shape that differs from the header is refused");
+    TEST_ASSERT(tr_tensor_parse(&m, "t", blob, bytes, (uint64_t)n, (uint64_t)d, &got_size)
+                == TN_OK && got_size == bytes, "parse the written tensor");
+    TEST_ASSERT(m.g[0].table == tr_table(k), "the built-in table is referenced, not stored");
     /* The dense reference: W' = decode rows, y = W' (R x) in double. */
     TrRhtPlan pl;
     tr_rht_plan_init(&pl, n);
@@ -208,6 +214,104 @@ static void check_gemv(int n, int d, int k, ThreadPool *tp, double *rel_err) {
     tr_encoded_free(&e);
 }
 
+/* Two groups of different k, interleaved rows (row maps) and an own table,
+ * as LookAtMyQuant's files carry them: the GEMV and the tensor round trip
+ * put each row's result in its matrix row. */
+static void test_groups(void) {
+    const int n = 64, d = 6;
+    float w[6 * 64], x[64], table[TR_STATES];
+    gauss(w, d * n, 4242u);
+    gauss(x, n, 77u);
+    for (int s = 0; s < TR_STATES; s++) table[s] = tr_table(3)[s] * 0.5f;
+    TrEncoded a, b;
+    float wa[3 * 64], wb[3 * 64];
+    for (int i = 0; i < 3; i++) {   /* group a: rows 0, 2, 4; group b: 1, 3, 5 */
+        memcpy(wa + i * n, w + (2 * i) * n, sizeof(float) * n);
+        memcpy(wb + i * n, w + (2 * i + 1) * n, sizeof(float) * n);
+    }
+    TEST_ASSERT(tr_encode(&a, wa, n, 3, 2, 5, NULL) == TN_OK, "encode group a");
+    TEST_ASSERT(tr_encode(&b, wb, n, 3, 3, 5, NULL) == TN_OK, "encode group b");
+    const int32_t map_a[3] = { 0, 2, 4 }, map_b[3] = { 1, 3, 5 };
+    TrMatrix m = { n, d, a.signs, 2, { { 2, 3, a.codes, a.scales, map_a, tr_table(2) },
+                                       { 3, 3, b.codes, b.scales, map_b, table } } };
+    float y[6], ya[3], yb[3];
+    TEST_ASSERT(tr_matmul(y, x, &m, 1, NULL) == 0, "grouped GEMV");
+    tr_matmul(ya, x, &a.m, 1, NULL);
+    b.m.g[0].table = table;
+    tr_matmul(yb, x, &b.m, 1, NULL);
+    int ok = 1;
+    for (int i = 0; i < 3; i++) ok &= y[2 * i] == ya[i] && y[2 * i + 1] == yb[i];
+    TEST_ASSERT(ok, "each group's rows land in their matrix rows");
+    const size_t bytes = tr_tensor_bytes(&m);
+    uint32_t *blob = malloc(bytes);
+    tr_tensor_write(&m, blob);
+    TrMatrix p;
+    size_t sz;
+    TEST_ASSERT(tr_tensor_parse(&p, "g", blob, bytes, n, d, &sz) == TN_OK && sz == bytes,
+                "grouped tensor parses");
+    float y2[6];
+    tr_matmul(y2, x, &p, 1, NULL);
+    TEST_ASSERT(memcmp(y, y2, sizeof(y)) == 0 && p.g[1].table != tr_table(3),
+                "the parsed tensor gives the same product, with its own table");
+    /* A row covered twice is refused. */
+    const size_t map_b_at = 6 + 2 + 8 + 3 + 3 * tr_row_words(n, 2) + 3;
+    blob[map_b_at] = 0;
+    TEST_ASSERT(tr_tensor_parse(&p, "g", blob, bytes, n, d, &sz) != TN_OK,
+                "a row map covering a row twice is refused");
+    free(blob);
+    tr_encoded_free(&a);
+    tr_encoded_free(&b);
+}
+
+/* A one-tensor GGUF in memory with a DV_TRELLIS tensor of `bytes` bytes
+ * (cut short by `cut`): gguf_read_header sizes it from the record. */
+static TernaryError read_one(const void *blob, size_t bytes, size_t cut, int n, int d,
+                             GGUFHeader *hdr, unsigned char *file) {
+    unsigned char *p = file;
+    const uint32_t ver = 3, nd = 2, type = GGUF_TYPE_DV_TRELLIS;
+    const uint64_t nt = 1, nkv = 0, nl = 1, dims[2] = { (uint64_t)n, (uint64_t)d }, off = 0;
+    memcpy(p, "GGUF", 4); p += 4;
+    memcpy(p, &ver, 4); p += 4;
+    memcpy(p, &nt, 8); p += 8;
+    memcpy(p, &nkv, 8); p += 8;
+    memcpy(p, &nl, 8); p += 8;
+    *p++ = 'w';
+    memcpy(p, &nd, 4); p += 4;
+    memcpy(p, dims, 16); p += 16;
+    memcpy(p, &type, 4); p += 4;
+    memcpy(p, &off, 8); p += 8;
+    const size_t head = ((size_t)(p - file) + 31) / 32 * 32;
+    memset(p, 0, head - (size_t)(p - file));
+    memcpy(file + head, blob, bytes - cut);
+    return gguf_read_header(hdr, file, head + bytes - cut);
+}
+
+static void test_gguf_type(void) {
+    const int n = 96, d = 4;
+    float w[4 * 96];
+    gauss(w, n * d, 3u);
+    TrEncoded e;
+    TEST_ASSERT(tr_encode(&e, w, n, d, 4, 9, NULL) == TN_OK, "encode");
+    const size_t bytes = tr_tensor_bytes(&e.m);
+    void *blob = malloc(bytes);
+    tr_tensor_write(&e.m, blob);
+    unsigned char *file = tn_aligned_alloc(bytes + 256, 64);
+    static GGUFHeader hdr;
+    TEST_ASSERT(read_one(blob, bytes, 0, n, d, &hdr, file) == TN_OK &&
+                hdr.tensors[0].size_bytes == bytes, "the reader sizes a DV_TRELLIS tensor");
+    gguf_header_free(&hdr);
+    TEST_ASSERT(read_one(blob, bytes, 8, n, d, &hdr, file) != TN_OK,
+                "a truncated DV_TRELLIS record is refused by the reader");
+    gguf_header_free(&hdr);
+    TEST_ASSERT(read_one(blob, bytes, 0, n, d + 1, &hdr, file) != TN_OK,
+                "a record whose shape differs from the tensor's is refused");
+    gguf_header_free(&hdr);
+    TEST_ASSERT(strcmp(gguf_type_name(GGUF_TYPE_DV_TRELLIS), "DV_TRELLIS") == 0, "type name");
+    tn_aligned_free(file);
+    free(blob);
+    tr_encoded_free(&e);
+}
+
 static void test_gemv_encode(void) {
     ThreadPool *tp = threadpool_create(4);
     double err[5] = { 0 };
@@ -232,5 +336,7 @@ int main(void) {
     RUN_TEST(test_rht);
     RUN_TEST(test_viterbi);
     RUN_TEST(test_gemv_encode);
+    RUN_TEST(test_groups);
+    RUN_TEST(test_gguf_type);
     TEST_SUMMARY();
 }

@@ -14,6 +14,8 @@
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
 #include "transformer/encoder.h"
+#include "quant/rht.h"
+#include "quant/trellis.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -1306,6 +1308,28 @@ static TernaryError load_bf16_embedding_and_output(
     return TN_OK;
 }
 
+/* A DV_TRELLIS projection: its TrMatrix (pointing into the mapping) in the
+ * store, checked against the expected shape. */
+static TernaryError trellis_proj(const GGUFTensor *t, int d_rows, int n_inner,
+                                 GGUFWeightStore *store, tn_i8 **out, int *type_out) {
+    TrMatrix *m = (TrMatrix *)malloc(sizeof(*m));
+    if (!m) return TN_ERR_OOM;
+    size_t sz;
+    int a, p;
+    TernaryError e = tr_tensor_parse(m, t->name, t->data, t->size_bytes, (uint64_t)n_inner,
+                                     (uint64_t)d_rows, &sz);
+    if (e == TN_OK && tr_rht_factor(n_inner, &a, &p) != 0) {
+        fprintf(stderr, "[gguf_loader] trellis tensor '%s': no Hadamard construction for "
+                        "%d columns\n", t->name, n_inner);
+        e = TN_ERR_INVALID_WEIGHTS;
+    }
+    if (e == TN_OK && store_add(store, m) != 0) e = TN_ERR_OOM;
+    if (e != TN_OK) { free(m); return e; }
+    *out = (tn_i8 *)m;
+    *type_out = WEIGHT_TYPE_TRELLIS;
+    return TN_OK;
+}
+
 /* ── Typed zero-copy projection loader (shared) ──────────────────────────
  * F16/F32 zero-copy; Q4_K / Q6_K zero-copy when n_inner % 256 == 0;
  * Q5_0 / Q5_1 / Q8_0 zero-copy when n_inner % 32 == 0 (2026-10-21: run by
@@ -1325,6 +1349,8 @@ static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *stor
     if (!tensor_shape_ok(t, (uint64_t)n_inner, (uint64_t)d_rows)) return TN_ERR_INVALID_WEIGHTS;
     size_t n = (size_t)d_rows * (size_t)n_inner;
     const int k_ok = n_inner % 256 == 0, l_ok = n_inner % 32 == 0;
+    if (t->type == GGUF_TYPE_DV_TRELLIS)
+        return trellis_proj(t, d_rows, n_inner, store, out, type_out);
     if (t->type == GGUF_TYPE_F16) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_F16; }
     else if (t->type == GGUF_TYPE_F32) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_F32; }
     else if (t->type == GGUF_TYPE_Q4_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q4K; }
@@ -2680,6 +2706,10 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         mapped_file_release(_t->data, _t->size_bytes); /* raw I2_S unused now */ \
         (field)[l] = (tn_i8 *)_pk;                                         \
         (type_out)[l] = WEIGHT_TYPE_TERNARY;                                \
+    } else if (_t->type == GGUF_TYPE_DV_TRELLIS) {                          \
+        TernaryError _te = trellis_proj(_t, (d_rows), (n_inner), store,     \
+                                        &(field)[l], &(type_out)[l]);       \
+        if (_te != TN_OK) return _te;                                       \
     } else if (_t->type == GGUF_TYPE_F16) {                                 \
         /* Zero-copy: F16 data lives in mmap for model lifetime */          \
         (field)[l] = (tn_i8 *)_t->data;                                    \

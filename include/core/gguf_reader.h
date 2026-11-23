@@ -64,7 +64,11 @@ typedef enum {
     GGUF_TYPE_Q2_0   = 42, /* 2-bit block quant. Two layouts share this id: PrismML's
                                "Bonsai" releases use 128-element blocks (34 B), mainline ggml's
                                block_q2_0 uses 64-element blocks (18 B); see q2_0_group */
-    GGUF_TYPE_COUNT
+    GGUF_TYPE_COUNT,
+    /* davros's private types, numbered above every llama.cpp type so other
+     * readers refuse them rather than misread them. */
+    GGUF_TYPE_DV_TRELLIS = 1000, /* LookAtMyQuant row trellis codes, one matrix as a
+                                    self-describing record (quant/trellis.h) */
 } GGUFType;
 
 /* GGUF metadata value types */
