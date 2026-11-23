@@ -9,10 +9,14 @@
  *   2. runs greedy decoding of N tokens from a prompt on both, one token at
  *      a time, and reports the largest absolute logit difference and its
  *      size relative to the largest logit, and whether the greedy ids agree.
- * Exit 0 when the ids agree everywhere and the logit difference is within
- * --tol (relative to the logit range); 1 otherwise.
+ *   3. compares the two GGUF-shaped headers (core/src_tensor.h): every
+ *      metadata key of B (but general.* provenance keys) must be in A with
+ *      an equal value, and every tensor of B in A with the same type, dims
+ *      and bytes. With --header-only, steps 1 and 2 are skipped.
+ * Exit 0 when the ids agree everywhere, the logit difference is within
+ * --tol (relative to the logit range) and the headers agree; 1 otherwise.
  *
- * Usage: build/tools/src_compare <A> <B> [--tokens N] [--tol T] [--threads K]
+ * Usage: build/tools/src_compare <A> <B> [--tokens N] [--tol T] [--threads K] [--header-only]
  *        (make src-compare)
  */
 #include "cli/model_load.h"
@@ -63,6 +67,103 @@ static int compare_tokens(Tokenizer *ta, Tokenizer *tb) {
     return bad;
 }
 
+/* Bytes of an array element run, for comparing metadata arrays: strings
+ * are [u64 len][bytes] each. */
+static size_t array_bytes(const GGUFMeta *m) {
+    const uint8_t *p = (const uint8_t *)m->val.array.data;
+    static const size_t sz[] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8 };
+    if (m->val.array.elem_type != GGUF_VAL_STRING)
+        return (size_t)m->val.array.count * sz[m->val.array.elem_type];
+    size_t n = 0;
+    for (uint64_t i = 0; i < m->val.array.count; i++) {
+        uint64_t l;
+        memcpy(&l, p + n, 8);
+        n += 8 + (size_t)l;
+    }
+    return n;
+}
+
+/* Value of a scalar entry as a double, for numeric comparison across types
+ * (the converter writes some keys as INT32 where davros writes UINT32). */
+static int meta_num(const GGUFMeta *m, double *out) {
+    switch (m->val_type) {
+    case GGUF_VAL_UINT32:  *out = m->val.u32; return 1;
+    case GGUF_VAL_INT32:   *out = m->val.i32; return 1;
+    case GGUF_VAL_FLOAT32: *out = m->val.f32; return 1;
+    case GGUF_VAL_BOOL:    *out = m->val.boolean; return 1;
+    case GGUF_VAL_UINT64:  *out = (double)m->val.u64; return 1;
+    default: return 0;
+    }
+}
+
+/* Keys llama.cpp writes from the model card or for its own bookkeeping,
+ * which do not change the model. */
+static int key_ignored(const char *k) {
+    static const char *const pre[] = { "general.", "tokenizer.ggml.padding_token_id",
+                                       "tokenizer.ggml.clean_spaces", "tokenizer.ggml.add_sep_token",
+                                       NULL };
+    if (!strcmp(k, "general.architecture") || !strcmp(k, "general.file_type")) return 0;
+    for (int i = 0; pre[i]; i++) if (!strncmp(k, pre[i], strlen(pre[i]))) return 1;
+    return 0;
+}
+
+/* Header equality, B (the converter's GGUF) against A: 0 when equal. */
+static int compare_headers(const GGUFHeader *a, const GGUFHeader *b) {
+    int bad = 0, keys = 0, tensors = 0;
+    for (uint64_t i = 0; i < b->n_meta; i++) {
+        const GGUFMeta *mb = &b->meta[i];
+        if (key_ignored(mb->key)) continue;
+        keys++;
+        const GGUFMeta *ma = gguf_meta_find(a, mb->key);
+        double va, vb;
+        int same = 0;
+        if (!ma) {
+            printf("meta %s: missing in A\n", mb->key);
+            bad = 1;
+            continue;
+        }
+        if (mb->val_type == GGUF_VAL_STRING)
+            same = ma->val_type == GGUF_VAL_STRING && ma->val.string.len == mb->val.string.len &&
+                   !memcmp(ma->val.string.str, mb->val.string.str, mb->val.string.len);
+        else if (mb->val_type == GGUF_VAL_ARRAY)
+            same = ma->val_type == GGUF_VAL_ARRAY && ma->val.array.count == mb->val.array.count &&
+                   ma->val.array.elem_type == mb->val.array.elem_type &&
+                   array_bytes(ma) == array_bytes(mb) &&
+                   !memcmp(ma->val.array.data, mb->val.array.data, array_bytes(mb));
+        else
+            same = meta_num(ma, &va) && meta_num(mb, &vb) && va == vb;
+        if (!same) {
+            printf("meta %s: differs\n", mb->key);
+            bad = 1;
+        }
+    }
+    for (uint64_t i = 0; i < b->n_tensors; i++) {
+        const GGUFTensor *tb = &b->tensors[i];
+        const GGUFTensor *ta = gguf_find_tensor(a, tb->name);
+        tensors++;
+        if (!ta) { printf("tensor %s: missing in A\n", tb->name); bad = 1; continue; }
+        int same = ta->type == tb->type && ta->n_dims == tb->n_dims &&
+                   ta->size_bytes == tb->size_bytes && ta->data && tb->data;
+        for (uint32_t d = 0; same && d < tb->n_dims; d++) same = ta->dims[d] == tb->dims[d];
+        if (same) same = !memcmp(ta->data, tb->data, tb->size_bytes);
+        if (!same) {
+            printf("tensor %s: differs (A %s [%llu,%llu,%llu], B %s [%llu,%llu,%llu])\n", tb->name,
+                   gguf_type_name(ta->type), (unsigned long long)ta->dims[0],
+                   (unsigned long long)ta->dims[1], (unsigned long long)ta->dims[2],
+                   gguf_type_name(tb->type), (unsigned long long)tb->dims[0],
+                   (unsigned long long)tb->dims[1], (unsigned long long)tb->dims[2]);
+            bad = 1;
+        }
+    }
+    if (a->n_tensors != b->n_tensors) {
+        printf("tensor count: A %llu, B %llu\n", (unsigned long long)a->n_tensors,
+               (unsigned long long)b->n_tensors);
+        bad = 1;
+    }
+    printf("header: %d keys, %d tensors compared: %s\n", keys, tensors, bad ? "DIFFER" : "equal");
+    return bad;
+}
+
 static int argmax(const float *x, int n) {
     int best = 0;
     for (int i = 1; i < n; i++) if (x[i] > x[best]) best = i;
@@ -71,12 +172,25 @@ static int argmax(const float *x, int n) {
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <A> <B> [--tokens N] [--tol T] [--threads K]\n", argv[0]);
+        fprintf(stderr, "usage: %s <A> <B> [--tokens N] [--tol T] [--threads K] [--header-only]\n",
+                argv[0]);
         return 2;
     }
     int n_gen = 32, threads = 4;
     double tol = 1e-2;
     const char *prompt = "The history of the Roman Empire begins";
+    int header_only = 0;
+    for (int i = 3; i < argc; i++)
+        if (!strcmp(argv[i], "--header-only")) header_only = 1;
+    if (header_only) {
+        SrcModel *sa = NULL, *sb = NULL;
+        if (src_model_open(&sa, argv[1]) != TN_OK || src_model_open(&sb, argv[2]) != TN_OK) return 1;
+        int bad = compare_headers(src_model_header(sa), src_model_header(sb));
+        printf("%s\n", bad ? "RESULT: DIFFER" : "RESULT: SAME");
+        src_model_close(sa);
+        src_model_close(sb);
+        return bad;
+    }
     for (int i = 3; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--tokens")) n_gen = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--tol")) tol = atof(argv[i + 1]);
@@ -101,7 +215,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "tokenizer load failed\n");
         return 1;
     }
-    int bad = compare_tokens(&ta, &tb);
+    int bad = compare_headers(&ma.gguf_hdr, &mb.gguf_hdr);
+    bad |= compare_tokens(&ta, &tb);
     if (ma.config.vocab_size != mb.config.vocab_size) {
         printf("vocab sizes differ: %d vs %d\n", ma.config.vocab_size, mb.config.vocab_size);
         return 1;

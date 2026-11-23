@@ -327,6 +327,34 @@ static TernaryError write_template(SrcModel *m, const char *dir, const JsonValue
     return src_meta_str(m, "tokenizer.chat_template", ct->s) ? TN_ERR_TOKENIZER_LOAD : TN_OK;
 }
 
+/* SpecialVocab._parse_normalizer: NFC / Lowercase / StripAccents, alone, in
+ * a Sequence, or as BertNormalizer attributes. */
+static void normalizer_flags(const JsonValue *n, int *nfc, int *lower, int *strip) {
+    if (!n || n->type != JV_OBJ) return;
+    const JsonValue *t = json_value_get(n, "type");
+    if (json_value_is_str(t, "NFC")) *nfc = 1;
+    else if (json_value_is_str(t, "Lowercase")) *lower = 1;
+    else if (json_value_is_str(t, "StripAccents")) *strip = 1;
+    else if (json_value_is_str(t, "BertNormalizer")) {
+        const JsonValue *l = json_value_get(n, "lowercase"), *s = json_value_get(n, "strip_accents");
+        if (l && l->type == JV_BOOL) *lower = l->b;
+        if (s && s->type == JV_BOOL) *strip = s->b;
+    } else if (json_value_is_str(t, "Sequence")) {
+        const JsonValue *seq = json_value_get(n, "normalizers");
+        for (int i = 0; seq && seq->type == JV_ARR && i < seq->n; i++)
+            normalizer_flags(&seq->v[i], nfc, lower, strip);
+    }
+}
+
+static TernaryError write_normalizer(SrcModel *m, const JsonValue *tj) {
+    int nfc = -1, lower = -1, strip = -1, bad = 0;
+    normalizer_flags(json_value_get(tj, "normalizer"), &nfc, &lower, &strip);
+    if (nfc >= 0) bad |= src_meta_bool(m, "tokenizer.ggml.normalizer.nfc", nfc);
+    if (lower >= 0) bad |= src_meta_bool(m, "tokenizer.ggml.normalizer.lowercase", lower);
+    if (strip >= 0) bad |= src_meta_bool(m, "tokenizer.ggml.normalizer.strip_accents", strip);
+    return bad ? TN_ERR_TOKENIZER_LOAD : TN_OK;
+}
+
 /* ── Entry ───────────────────────────────────────────────────────────────── */
 
 TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *cfg,
@@ -366,6 +394,7 @@ TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *c
     if (e == TN_OK) e = write_merges(m, tj);
     if (e == TN_OK) e = write_specials(m, tj, tc, cfg, vocab_size, arch);
     if (e == TN_OK) e = write_template(m, dir, tc);
+    if (e == TN_OK) e = write_normalizer(m, tj);
     /* conversion/llama.py: a tokenizer_config.json add_prefix_space. */
     const JsonValue *aps = tc ? json_value_get(tc, "add_prefix_space") : NULL;
     if (e == TN_OK && strcmp(arch, "llama") == 0 && aps && aps->type == JV_BOOL &&
