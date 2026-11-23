@@ -5,6 +5,15 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-22.
 
+### 2026-11-22 — imatrix collector: pointers into an array that grows
+
+- wip/w3-quant (found before commit): the collector's hook slots held `ImatEntry *` from
+  `imat_get`, which reallocs the entry array as it grows; layers 0-17 of SmolLM2-135M then
+  counted into freed memory and their counts read 0 (layers 18-29 were right). Caught by the
+  comparison with llama-imatrix (128 of 210 entries differed).
+- Fix: the slots hold indices into the array.
+- Prevention: never keep a pointer into an array a later call can realloc; keep an index,
+  or build the array fully before taking pointers.
 ### 2026-11-22 — disk KV checkpoints: GPU rows, a name-only key, a text seam
 
 - wip/w2-io review: three ways a `--kv-disk-dir` checkpoint gave a request KV that was not

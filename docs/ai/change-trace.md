@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-22 — Quantizers, --quantize and --imatrix-collect (wip/w3-quant, ROADMAP 5.12 step 1)
+
+- What: `src/quant/kquant.c` (llama.cpp's Q4_0..Q8_0 and Q2_K..Q6_K quantizers, ported
+  text-for-text, built with `-ffp-contract=off`), `quant_mix.c` (llama-quant.cpp's type mixes),
+  `gguf_write.c` (gguf.cpp's layout), `imatrix.c` (GGUF and .dat imatrix files),
+  `requant.c` (llama_model_quantize_impl's order), `imatrix_collect.c` (a hook in
+  `tn_dense_matmul_dispatch_batch`, NULL outside the mode), `qsrc.c` (the source reader, the
+  calls of core/src_tensor.h on wip/w3-src; to be replaced by it), `src/cli/quantize_cmd.c`.
+- Why: the fit mode (docs/design/fit-quantization.md) needs to write every K-quant with
+  importance weights; bit-identity with llama-quantize makes the quantizers checkable.
+- Verified: whole output files byte-identical to llama-quantize for 15 types x mix/pure on
+  SmolLM2-135M, 3 on SmolLM2-1.7B, 6 each on Llama-3.2-1B and Qwen3-0.6B, with and without
+  imatrices (llama-imatrix's GGUF and .dat, and davros's own); test_kquant (golden SHA-256s
+  from llama.cpp), test_imatrix, tests/e2e_quantize.sh.
 ### 2026-11-22 — Disk KV checkpoints: review fixes (wip/w2-io)
 
 - `kv_store_setup` turns the store off with device parts (`ctx->n_parts`), with a notice.

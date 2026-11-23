@@ -52,6 +52,7 @@ Credit: algorithm design and reference implementation by tommyyliu
 ---
 
 src/quant/kquant.c ports llama.cpp's quantizers (ggml/src/ggml-quants.c at
-commit 7d7f028, https://github.com/ggml-org/llama.cpp), MIT License,
-Copyright (c) 2023-2026 The ggml authors.  The full notice is in the file's
-header.
+commit 7d7f028, https://github.com/ggml-org/llama.cpp), and
+src/quant/quant_mix.c its tensor type mixes (src/llama-quant.cpp), MIT
+License, Copyright (c) 2023-2026 The ggml authors.  The full notice is in
+src/quant/kquant.c's header.
