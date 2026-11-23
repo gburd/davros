@@ -1,0 +1,209 @@
+/*
+ * tests/test_fit.c: the fit mode's pieces (quant/fit.h, fit_proxy.h,
+ * fit_sens.h) on a small synthetic model written with quant/gguf_write.h:
+ *   - sizes parse ("6GB", "800MiB", bytes) and bad ones are refused;
+ *   - prices: disk is the file bytes; a tied quantized embedding in RAM is
+ *     its F32 lookup copy plus the head;
+ *   - the proxy's error falls as the type widens, and importance weights
+ *     move it toward the columns they weight;
+ *   - a plan stays within its budget, a larger budget gives less loss, and
+ *     a budget below the cheapest plan is refused;
+ *   - fit_write's file holds the plan's types and the davros.fit.* keys;
+ *   - LookAtMyQuant item and option names map to GGUF names and types;
+ *   - the cache key changes with the budget and the codes.
+ */
+#include "test_harness.h"
+#include "core/gguf_reader.h"
+#include "core/src_tensor.h"
+#include "quant/fit.h"
+#include "quant/fit_proxy.h"
+#include "quant/fit_sens.h"
+#include "quant/gguf_write.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define COLS 256
+#define ROWS 64
+
+static uint32_t g_rng = 12345;
+static float frand(void) {
+    g_rng = g_rng * 1664525u + 1013904223u;
+    return ((float)(g_rng >> 8) / 16777216.0f) * 2.0f - 1.0f;
+}
+
+/* A llama-shaped model of one layer: token_embd (tied, no output.weight),
+ * the seven projections, two norms.  ffn_down is 4x larger in magnitude. */
+static const char *write_model(void) {
+    static const char *names[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                                   "blk.0.attn_v.weight", "blk.0.attn_output.weight",
+                                   "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight",
+                                   "blk.0.ffn_down.weight", "token_embd.weight" };
+    const char *path = tn_test_tmp("fit_model.gguf");
+    GgufWriter w;
+    if (gw_init(&w, path) != 0) return NULL;
+    gw_kv_str(&w, "general.architecture", "llama");
+    gw_kv_u32(&w, "llama.block_count", 1);
+    uint64_t dm[2] = { COLS, ROWS }, dn[1] = { COLS };
+    for (int i = 0; i < 8; i++) gw_tensor(&w, names[i], 2, dm, GGUF_TYPE_F32, 0);
+    gw_tensor(&w, "blk.0.attn_norm.weight", 1, dn, GGUF_TYPE_F32, 0);
+    gw_tensor(&w, "output_norm.weight", 1, dn, GGUF_TYPE_F32, 0);
+    gw_begin(&w);
+    float *m = malloc(sizeof(float) * COLS * ROWS);
+    for (int i = 0; i < 8; i++) {
+        float s = strstr(names[i], "ffn_down") ? 4.0f : 1.0f;
+        for (int k = 0; k < COLS * ROWS; k++) m[k] = s * frand();
+        gw_tensor_data(&w, m, sizeof(float) * COLS * ROWS);
+    }
+    for (int k = 0; k < COLS; k++) m[k] = 1.0f;
+    gw_tensor_data(&w, m, sizeof(float) * COLS);
+    gw_tensor_data(&w, m, sizeof(float) * COLS);
+    free(m);
+    return gw_finish(&w) == 0 ? path : NULL;
+}
+
+static void test_sizes(void) {
+    int64_t v = 0;
+    TEST_ASSERT(fit_parse_size("6GB", &v) == 0 && v == 6000000000LL, "6GB");
+    TEST_ASSERT(fit_parse_size("800MiB", &v) == 0 && v == 800LL << 20, "800MiB");
+    TEST_ASSERT(fit_parse_size("270590336", &v) == 0 && v == 270590336LL, "bytes");
+    TEST_ASSERT(fit_parse_size("5.5GiB", &v) == 0 && v == (int64_t)(5.5 * 1073741824.0), "5.5GiB");
+    TEST_ASSERT(fit_parse_size("6TB", &v) != 0 && fit_parse_size("GB", &v) != 0 &&
+                fit_parse_size("-1GB", &v) != 0 && fit_parse_size("auto", &v) != 0, "bad sizes");
+}
+
+static void test_prices(void) {
+    SrcTensor t;
+    memset(&t, 0, sizeof(t));
+    t.name = "token_embd.weight";
+    t.n_dims = 2;
+    t.dims[0] = 256; t.dims[1] = 1000; t.dims[2] = t.dims[3] = 1;
+    uint64_t n = 256000, q8 = n / 32 * 34;
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q8_0, FIT_TARGET_DISK, 1) == q8, "disk: file bytes");
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q8_0, FIT_TARGET_RAM, 1) == 4 * n + q8,
+                "tied Q8_0 embedding in RAM: F32 copy + the raw head");
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q5_0, FIT_TARGET_RAM, 1) == 4 * n + 2 * n,
+                "tied Q5_0 embedding in RAM: F32 copy + a BF16 head");
+    t.name = "blk.0.ffn_up.weight";
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q3_K, FIT_TARGET_VRAM, 0) == q8,
+                "Q3_K on the GPU is held as Q8_0");
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q4_K, FIT_TARGET_VRAM, 0) == n / 256 * 144,
+                "Q4_K on the GPU as it is");
+}
+
+static void test_proxy_rel(void) {
+    float *x = malloc(sizeof(float) * COLS * 8), w[COLS];
+    for (int k = 0; k < COLS * 8; k++) x[k] = frand();
+    double q2 = fit_proxy_rel(GGUF_TYPE_Q2_K, x, 8, COLS, NULL);
+    double q4 = fit_proxy_rel(GGUF_TYPE_Q4_K, x, 8, COLS, NULL);
+    double q8 = fit_proxy_rel(GGUF_TYPE_Q8_0, x, 8, COLS, NULL);
+    printf("  rel: Q2_K %.3g  Q4_K %.3g  Q8_0 %.3g\n", q2, q4, q8);
+    TEST_ASSERT(q2 > q4 && q4 > q8 && q8 > 0 && q8 < 1e-3, "error falls as the type widens");
+    TEST_ASSERT(fit_proxy_rel(GGUF_TYPE_Q4_K, x, 8, 100, NULL) < 0, "a row that is not whole blocks");
+    for (int j = 0; j < COLS; j++) w[j] = j < 16 ? 100.0f : 0.01f;
+    double qw = fit_proxy_rel(GGUF_TYPE_Q4_K, x, 8, COLS, w);
+    TEST_ASSERT(qw > 0 && qw != q4, "importance weights change the error");
+    TEST_ASSERT(fit_proxy_prior("blk.0.attn_k.weight", 32) > fit_proxy_prior("blk.0.attn_output.weight", 32),
+                "attn_k matters more than attn_output (LookAtMyQuant's SmolLM2)");
+    free(x);
+}
+
+static void plan_and_check(SrcModel *m) {
+    FitItems it;
+    TEST_ASSERT(fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, -1) == 0, "items built");
+    TEST_ASSERT(it.n == 8 && it.tied, "8 items, tied embedding");
+    TEST_ASSERT(fit_proxy_losses(&it, m, NULL, NULL) == 0, "proxy losses");
+    uint64_t cost[2], small[2] = { 0, 0 }, big[2] = { 0, 0 };
+    double loss_small, loss_big;
+    /* Cheapest options: Q2_K everywhere but the embedding (floor Q6_K). */
+    small[0] = it.fixed[0] + 7 * (uint64_t)(ROWS * 84) + (uint64_t)ROWS * 210 + 1000;
+    TEST_ASSERT(fit_items_plan(&it, small, 1) == 0, "plan at a small budget");
+    fit_items_totals(&it, cost, &loss_small);
+    TEST_ASSERT(cost[0] <= small[0], "within the small budget");
+    for (int i = 0; i < it.n; i++)
+        if (strcmp(it.items[i].name, "token_embd.weight") == 0)
+            TEST_ASSERT(it.items[i].type[it.items[i].choice] == GGUF_TYPE_Q6_K,
+                        "the tied embedding (the head) stays at the Q6_K floor");
+    big[0] = small[0] * 3;
+    TEST_ASSERT(fit_items_plan(&it, big, 1) == 0, "plan at a large budget");
+    fit_items_totals(&it, cost, &loss_big);
+    TEST_ASSERT(cost[0] <= big[0] && loss_big < loss_small, "more room, less loss");
+    uint64_t tiny[2] = { 100, 0 };
+    TEST_ASSERT(fit_items_plan(&it, tiny, 1) != 0, "below the cheapest plan: refused");
+    /* The large plan to a file. */
+    (void)fit_items_plan(&it, big, 1);
+    FitKey k;
+    memset(&k, 0, sizeof(k));
+    k.budget[0] = big[0];
+    k.n_devices = 1;
+    k.gpu_from = -1;
+    snprintf(k.codes, sizeof(k.codes), "kquant");
+    const char *out = tn_test_tmp("fit_out.gguf");
+    FitWriteOptions wo = { tn_test_tmp("fit_model.gguf"), out, NULL, "proxy", &k, 1 };
+    TEST_ASSERT(fit_write(&wo, &it) == 0, "written");
+    SrcModel *f = NULL;
+    TEST_ASSERT(src_model_open(&f, out) == TN_OK, "the file opens");
+    if (f) {
+        const GGUFHeader *h = src_model_header(f);
+        int same = 1;
+        for (int i = 0; i < it.n; i++) {
+            const GGUFTensor *t = gguf_find_tensor(h, it.items[i].name);
+            same &= t && (int)t->type == it.items[i].type[it.items[i].choice];
+        }
+        TEST_ASSERT(same, "every tensor has the plan's type");
+        TEST_ASSERT(gguf_meta_u32(h, "davros.fit.version", 0) == FIT_QUANT_VERSION &&
+                    gguf_meta_find(h, "davros.fit.plan_id") != NULL, "davros.fit.* keys");
+        src_model_close(f);
+    }
+    fit_items_free(&it);
+}
+
+static void test_plan_and_file(void) {
+    const char *path = write_model();
+    TEST_ASSERT(path != NULL, "model written");
+    SrcModel *m = NULL;
+    TEST_ASSERT(path && src_model_open(&m, path) == TN_OK, "model opens");
+    if (m) plan_and_check(m);
+    src_model_close(m);
+}
+
+static void test_sens_names(void) {
+    char n[64];
+    int a = -1;
+    TEST_ASSERT(fit_sens_gguf_name("12.mlp.down_proj", n, sizeof(n)) == 0 &&
+                strcmp(n, "blk.12.ffn_down.weight") == 0, "12.mlp.down_proj");
+    TEST_ASSERT(fit_sens_gguf_name("0.self_attn.o_proj", n, sizeof(n)) == 0 &&
+                strcmp(n, "blk.0.attn_output.weight") == 0, "0.self_attn.o_proj");
+    TEST_ASSERT(fit_sens_gguf_name("embed.3", n, sizeof(n)) == 0 &&
+                strcmp(n, "token_embd.weight") == 0, "embed bucket");
+    TEST_ASSERT(fit_sens_gguf_name("3.linear_attn.out_proj", n, sizeof(n)) != 0, "unknown role");
+    TEST_ASSERT(fit_sens_option_type("Q4_K", &a) == GGUF_TYPE_Q4_K && a == 0, "a llama.cpp type");
+    TEST_ASSERT(fit_sens_option_type("tr3", &a) == GGUF_TYPE_Q3_K && a == 1, "a trellis code, marked");
+    TEST_ASSERT(fit_sens_option_type("IQ3_XXS", &a) < 0, "a type davros does not write");
+}
+
+static void test_cache_key(void) {
+    FitKey a;
+    memset(&a, 0, sizeof(a));
+    a.src_id = 7;
+    a.budget[0] = 1000;
+    snprintf(a.codes, sizeof(a.codes), "kquant");
+    FitKey b = a, c = a;
+    b.budget[0] = 1001;
+    snprintf(c.codes, sizeof(c.codes), "trellis");
+    TEST_ASSERT(fit_cache_key(&a) == fit_cache_key(&a), "stable");
+    TEST_ASSERT(fit_cache_key(&a) != fit_cache_key(&b) && fit_cache_key(&a) != fit_cache_key(&c),
+                "budget and codes change it");
+}
+
+int main(void) {
+    printf("=== quant/fit ===\n");
+    RUN_TEST(test_sizes);
+    RUN_TEST(test_prices);
+    RUN_TEST(test_proxy_rel);
+    RUN_TEST(test_plan_and_file);
+    RUN_TEST(test_sens_names);
+    RUN_TEST(test_cache_key);
+    TEST_SUMMARY();
+}

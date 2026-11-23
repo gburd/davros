@@ -126,6 +126,21 @@ void gw_kv_copy(GgufWriter *w, const GGUFMeta *m) {
     }
 }
 
+size_t gw_header_bytes(const GGUFHeader *h, int extra_kv_bytes) {
+    size_t n = 24 + (size_t)extra_kv_bytes;
+    for (uint64_t i = 0; i < h->n_meta; i++) {
+        const GGUFMeta *m = &h->meta[i];
+        n += 8 + strlen(m->key) + 4;
+        if (m->val_type == GGUF_VAL_STRING) n += 8 + (size_t)m->val.string.len;
+        else if (m->val_type == GGUF_VAL_ARRAY) n += 12 + array_bytes(m);
+        else n += scalar_bytes(m->val_type);
+    }
+    for (uint64_t i = 0; i < h->n_tensors; i++)
+        n += 8 + strlen(h->tensors[i].name) + 4 + 8 * h->tensors[i].n_dims + 12;
+    /* The header's padding and each tensor's, at most one alignment unit. */
+    return n + GGUF_DEFAULT_ALIGNMENT * ((size_t)h->n_tensors + 1);
+}
+
 size_t gw_tensor_bytes(int type, uint32_t n_dims, const uint64_t *dims) {
     if (n_dims < 1 || n_dims > 4) return 0;
     size_t row = kq_row_size(type, (int64_t)dims[0]);

@@ -52,8 +52,8 @@ int fit_codes_types(const char *codes, int *types);
 /* "kquant" ... for --help and errors. */
 const char *fit_codes_list(void);
 
-/* "6GB", "6000MB", "5.5GiB", "800MiB": bytes into *out.  GB and MB are
- * powers of ten, GiB and MiB of two.  0, or -1 when s is not a size. */
+/* "6GB", "6000MB", "5.5GiB", "800MiB", "270590336" (bytes, or with a B):
+ * bytes into *out.  GB and MB are powers of ten, GiB and MiB of two.  0, or -1 when s is not a size. */
 int fit_parse_size(const char *s, int64_t *out);
 
 /* Bytes tensor t costs as type on target: see the header comment.  tied:

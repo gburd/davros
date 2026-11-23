@@ -6,6 +6,7 @@
 #include "quant/fit.h"
 #include "core/gguf_reader.h"
 #include "kv_cache/kv_disk.h"
+#include "quant/gguf_write.h"
 #include "quant/kquant.h"
 #include "quant/quant_mix.h"
 #include "quant/requant.h"
@@ -69,7 +70,7 @@ int fit_parse_size(const char *s, int64_t *out) {
     double v = strtod(s, &end);
     static const struct { const char *u; double m; } units[] = {
         { "GB", 1e9 }, { "MB", 1e6 }, { "GiB", 1073741824.0 }, { "MiB", 1048576.0 },
-        { "G", 1e9 }, { "M", 1e6 },
+        { "G", 1e9 }, { "M", 1e6 }, { "B", 1 }, { "", 1 },
     };
     for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); i++)
         if (strcmp(end, units[i].u) == 0 && v > 0 && v * units[i].m < 9.0e18) {
@@ -190,6 +191,9 @@ int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int targ
     it->items = calloc(n ? n : 1, sizeof(FitItem));
     if (!it->items) return -1;
     it->tied = gguf_find_tensor(src_model_header(m), "output.weight") == NULL;
+    /* On disk the file's header (the tokenizer, mostly) counts too: 1 KiB
+     * covers the davros.fit.* keys fit_write adds. */
+    if (target == FIT_TARGET_DISK) it->fixed[0] += gw_header_bytes(src_model_header(m), 1024);
     for (size_t i = 0; i < n; i++) {
         SrcTensor t;
         src_model_tensor(m, i, &t);

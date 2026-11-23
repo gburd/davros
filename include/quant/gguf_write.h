@@ -75,6 +75,11 @@ int gw_tensor_part(GgufWriter *w, const void *data, size_t n);
 /* Closes the file.  0 if every write succeeded, else -1 (and a message). */
 int gw_finish(GgufWriter *w);
 
+/* An upper bound of the bytes a GGUF written from h's metadata and tensor
+ * table spends besides tensor data: the header, h's key-value pairs plus
+ * extra_kv_bytes of added ones, the tensor infos, and the padding. */
+size_t gw_header_bytes(const GGUFHeader *h, int extra_kv_bytes);
+
 /* Bytes of a tensor of this type and shape, 0 if the type is not one
  * quant/kquant.h writes or the shape does not fit its blocks. */
 size_t gw_tensor_bytes(int type, uint32_t n_dims, const uint64_t *dims);
