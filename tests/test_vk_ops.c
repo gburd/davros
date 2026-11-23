@@ -15,10 +15,18 @@
  * pipelines vk_model.c makes (1, 2, 4, 8 and 16 input rows per pass), and
  * batch invariance: a row's output is the same bits whichever of them ran
  * it, alone or with 15 other rows (2026-11-15).
+ * Trellis codes (2026-11-23): trellis_rht against tr_rht (same bits),
+ * trellis_mv against tr_matmul (float tolerance, and the same bits for a
+ * row alone or with 15 others), trellis_dq against tr_decode_row within
+ * one f16 step (GLSL leaves packHalf2x16's rounding to the device), for one row group and for two groups with row maps,
+ * at widths with and without Paley's factor.
  */
 #include "test_harness.h"
 #include "core/gguf_quant.h"
 #include "gpu/vk.h"
+#include "math/matmul_trellis.h"
+#include "quant/rht.h"
+#include "quant/trellis.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -265,6 +273,198 @@ static void test_matvec_q8(VkCtx *vk, VkPipe *pq, uint32_t sg) {
     }
     for (int i = 0; i < 5; i++) vk_pipe_free(vk, pv8[i]);
 }
+typedef struct { uint64_t x, out, signs, bt; uint32_t n, a, p, pad; float norm; } PTrRht;
+typedef struct { uint64_t codes, x, out, scales, rowmap, table; uint32_t n, d, rows, k, grows, accumulate; } PTrMv;
+typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grows; } PTrDq;
+
+/* A random d x n matrix encoded at k bits, as groups row groups: with two,
+ * rows alternate between them (row maps), the second at k - 1 bits (k = 1:
+ * also 1) with a table of its own (the k table negated), as LookAtMyQuant's
+ * mixed-width files have. The TrEncoded owns the codes; maps and the
+ * second group's parts live in tr_test_bufs. */
+static int32_t *tr_maps[2];
+static TrEncoded tr_enc2;
+static float tr_own_table[TR_STATES];
+static int tr_make(TrMatrix *m, TrEncoded *e, int n, int d, int k, int groups) {
+    float *w = (float *)malloc((size_t)n * d * 4);
+    for (size_t i = 0; i < (size_t)n * d; i++) w[i] = frand();
+    int rc = tr_encode(e, w, n, d, k, 77, NULL);
+    if (rc == TN_OK && groups == 2) rc = tr_encode(&tr_enc2, w, n, d, k > 1 ? k - 1 : 1, 77, NULL);
+    free(w);
+    if (rc != TN_OK) return -1;
+    *m = e->m;
+    if (groups == 1) return 0;
+    /* Group 0: the even rows from e; group 1: the odd rows from tr_enc2. */
+    const int k2 = tr_enc2.m.g[0].k;
+    const int h0 = (d + 1) / 2, h1 = d / 2;
+    uint32_t *c0 = (uint32_t *)malloc((size_t)h0 * tr_row_words(n, k) * 4);
+    uint32_t *c1 = (uint32_t *)malloc((size_t)h1 * tr_row_words(n, k2) * 4);
+    float *s0 = (float *)malloc((size_t)h0 * 4), *s1 = (float *)malloc((size_t)h1 * 4);
+    tr_maps[0] = (int32_t *)malloc((size_t)h0 * 4);
+    tr_maps[1] = (int32_t *)malloc((size_t)h1 * 4);
+    for (int r = 0; r < d; r++) {
+        const int g = r & 1, i = r / 2;
+        const TrEncoded *src = g ? &tr_enc2 : e;
+        const size_t rw = tr_row_words(n, src->m.g[0].k);
+        memcpy((g ? c1 : c0) + (size_t)i * rw, src->codes + (size_t)r * rw, rw * 4);
+        (g ? s1 : s0)[i] = src->scales[r];
+        tr_maps[g][i] = r;
+    }
+    const float *t2 = tr_table(k2);
+    for (int i = 0; i < TR_STATES; i++) tr_own_table[i] = -t2[i];
+    m->n_groups = 2;
+    m->g[0] = (TrGroup){ k, h0, c0, s0, tr_maps[0], tr_table(k) };
+    m->g[1] = (TrGroup){ k2, h1, c1, s1, tr_maps[1], tr_own_table };
+    return 0;
+}
+
+static void tr_free(TrMatrix *m, TrEncoded *e) {
+    if (m->n_groups == 2) {
+        for (int g = 0; g < 2; g++) {
+            free((void *)m->g[g].codes);
+            free((void *)m->g[g].scales);
+            free(tr_maps[g]);
+        }
+        tr_encoded_free(&tr_enc2);
+    }
+    tr_encoded_free(e);
+}
+
+/* An f16's value, subnormals included (from_f16 flushes them). */
+static float half_value(uint16_t h) {
+    const int e = (h >> 10) & 0x1f, mant = h & 0x3ff;
+    const float v = e == 0 ? ldexpf((float)mant, -24) : ldexpf((float)(mant | 0x400), e - 25);
+    return h & 0x8000u ? -v : v;
+}
+
+/* A buffer of bytes from src. */
+static VkBuf *tr_up(VkCtx *vk, const void *src, size_t bytes) {
+    VkBuf *b = vk_buf_new(vk, bytes, 0);
+    vk_upload(vk, b, 0, src, bytes);
+    return b;
+}
+
+static void test_trellis_one(VkCtx *vk, VkPipe *prht, VkPipe *pmv, VkPipe *pdq, int n, int d, int k, int groups) {
+    TrMatrix m;
+    TrEncoded e;
+    char what[128];
+    if (tr_make(&m, &e, n, d, k, groups) != 0) { TEST_ASSERT(0, "encode a trellis matrix"); return; }
+    enum { R = 16 };
+    float *x = (float *)malloc((size_t)R * n * 4), *xr = (float *)malloc((size_t)R * n * 4);
+    float *ref = (float *)malloc((size_t)R * d * 4), *o = (float *)malloc((size_t)R * d * 4);
+    float *o1 = (float *)malloc((size_t)d * 4), *tmp = (float *)malloc((size_t)n * 4);
+    for (int i = 0; i < R * n; i++) x[i] = frand();
+    /* The rotation: the GPU's bits against tr_rht's. */
+    TrRhtPlan pl;
+    tr_rht_plan_init(&pl, n);
+    memcpy(xr, x, (size_t)R * n * 4);
+    for (int r = 0; r < R; r++) tr_rht(&pl, xr + (size_t)r * n, m.sign_bits, tmp);
+    VkBuf *bx = tr_up(vk, x, (size_t)R * n * 4), *bxr = vk_buf_new(vk, (size_t)R * n * 4, 0);
+    VkBuf *bs = tr_up(vk, m.sign_bits, (size_t)(n + 31) / 32 * 4);
+    VkBuf *bb = pl.p > 2 ? tr_up(vk, pl.bt, (size_t)pl.p * pl.p * 4) : NULL;
+    PTrRht pr = { vk_buf_addr(bx), vk_buf_addr(bxr), vk_buf_addr(bs), vk_buf_addr(bb), (uint32_t)n,
+                  (uint32_t)pl.a, (uint32_t)pl.p, 0, (float)(1.0 / sqrt((double)n)) };
+    vk_begin(vk);
+    vk_dispatch(vk, prht, &pr, R, 1, 1);
+    vk_submit_wait(vk);
+    float *gr = (float *)malloc((size_t)R * n * 4);
+    vk_download(vk, bxr, 0, gr, (size_t)R * n * 4);
+    snprintf(what, sizeof(what), "trellis_rht n=%d (a %d, p %d): the bits of tr_rht", n, pl.a, pl.p);
+    TEST_ASSERT(memcmp(gr, xr, (size_t)R * n * 4) == 0, what);
+    free(gr);
+    /* Upload the codes of every group, then the GEMV at 16 rows and 1 row. */
+    VkBuf *bc[2], *bsc[2], *bm[2] = { NULL, NULL }, *bt[2];
+    for (int g = 0; g < m.n_groups; g++) {
+        bc[g] = tr_up(vk, m.g[g].codes, (size_t)m.g[g].rows * tr_row_words(n, m.g[g].k) * 4);
+        bsc[g] = tr_up(vk, m.g[g].scales, (size_t)m.g[g].rows * 4);
+        if (m.g[g].row_map) bm[g] = tr_up(vk, m.g[g].row_map, (size_t)m.g[g].rows * 4);
+        bt[g] = tr_up(vk, m.g[g].table, TR_STATES * 4);
+    }
+    tr_matmul(ref, x, &m, R, NULL);
+    VkBuf *bo = vk_buf_new(vk, (size_t)R * d * 4, 0);
+    for (int rows = R; rows >= 1; rows -= R - 1) {
+        vk_begin(vk);
+        for (int g = 0; g < m.n_groups; g++) {
+            PTrMv p = { vk_buf_addr(bc[g]), vk_buf_addr(bxr), vk_buf_addr(bo), vk_buf_addr(bsc[g]),
+                        vk_buf_addr(bm[g]), vk_buf_addr(bt[g]), (uint32_t)n, (uint32_t)d, (uint32_t)rows,
+                        (uint32_t)m.g[g].k, (uint32_t)m.g[g].rows, 0 };
+            uint32_t blocks = ((uint32_t)m.g[g].rows + 15) / 16;
+            vk_dispatch(vk, pmv, &p, blocks < 4 ? blocks : 4, 1, 1);   /* few workgroups: the block loop */
+        }
+        vk_submit_wait(vk);
+        if (rows == R) {
+            vk_download(vk, bo, 0, o, (size_t)R * d * 4);
+            double num = 0, den = 0;
+            for (int i = 0; i < R * d; i++) {
+                num += (double)(o[i] - ref[i]) * (o[i] - ref[i]);
+                den += (double)ref[i] * ref[i];
+            }
+            snprintf(what, sizeof(what), "trellis_mv n=%d d=%d k=%d groups=%d: rel L2 %.1e vs tr_matmul", n, d, k,
+                     groups, sqrt(num / den));
+            TEST_ASSERT(sqrt(num / den) < 1e-5, what);
+        } else {
+            vk_download(vk, bo, 0, o1, (size_t)d * 4);
+            snprintf(what, sizeof(what), "trellis_mv n=%d d=%d groups=%d: row 0 alone has its 16-row bits", n, d,
+                     groups);
+            TEST_ASSERT(memcmp(o1, o, (size_t)d * 4) == 0, what);
+        }
+    }
+    /* Dequantization: f16 of table[state] * scale, at the matrix row. */
+    uint16_t *h = (uint16_t *)malloc((size_t)n * d * 2);
+    VkBuf *bh = vk_buf_new(vk, (size_t)n * d * 2, 0);
+    vk_begin(vk);
+    for (int g = 0; g < m.n_groups; g++) {
+        PTrDq p = { vk_buf_addr(bc[g]), vk_buf_addr(bh), vk_buf_addr(bsc[g]), vk_buf_addr(bm[g]),
+                    vk_buf_addr(bt[g]), (uint32_t)n, (uint32_t)m.g[g].k, (uint32_t)m.g[g].rows };
+        uint32_t items = (uint32_t)m.g[g].rows * (uint32_t)(n / 8);
+        vk_dispatch(vk, pdq, &p, (items + 255) / 256, 1, 1);
+    }
+    vk_submit_wait(vk);
+    vk_download(vk, bh, 0, h, (size_t)n * d * 2);
+    int dq_ok = 1;
+    for (int g = 0; g < m.n_groups; g++)
+        for (int r = 0; r < m.g[g].rows; r++) {
+            const int row = m.g[g].row_map ? m.g[g].row_map[r] : r;
+            tr_decode_row(&m, g, r, tmp);
+            for (int j = 0; j < n; j++) {
+                /* One f16 step: 2^-10 relative, 2^-24 near zero. */
+                const float v = tmp[j], gv = half_value(h[(size_t)row * n + j]);
+                if (fabsf(gv - v) > fmaxf(fabsf(v) * (1.0f / 1024.0f), 1.0f / 16777216.0f)) dq_ok = 0;
+            }
+        }
+    snprintf(what, sizeof(what), "trellis_dq n=%d d=%d k=%d groups=%d: f16 of tr_decode_row", n, d, k, groups);
+    TEST_ASSERT(dq_ok, what);
+    vk_buf_free(vk, bh); vk_buf_free(vk, bo); vk_buf_free(vk, bx); vk_buf_free(vk, bxr); vk_buf_free(vk, bs);
+    vk_buf_free(vk, bb);
+    for (int g = 0; g < m.n_groups; g++) {
+        vk_buf_free(vk, bc[g]); vk_buf_free(vk, bsc[g]); vk_buf_free(vk, bm[g]); vk_buf_free(vk, bt[g]);
+    }
+    free(h); free(x); free(xr); free(ref); free(o); free(o1); free(tmp);
+    tr_rht_plan_free(&pl);
+    tr_free(&m, &e);
+}
+
+static void test_trellis(VkCtx *vk) {
+    const uint32_t rht_spec[2] = { 256, 1152 }, rht_glob[2] = { 256, 1 };
+    const uint32_t mv_spec[3] = { 256, 16, 4096 }, mv_glob[3] = { 256, 16, 1 }, dq_spec[1] = { 256 };
+    VkPipe *prht = vk_pipe_new(vk, VKS_TRELLIS_RHT, VKS_TRELLIS_RHT_LEN, sizeof(PTrRht), rht_spec, 2);
+    VkPipe *prg = vk_pipe_new(vk, VKS_TRELLIS_RHT, VKS_TRELLIS_RHT_LEN, sizeof(PTrRht), rht_glob, 2);
+    VkPipe *pmv = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, sizeof(PTrMv), mv_spec, 3);
+    VkPipe *pmg = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, sizeof(PTrMv), mv_glob, 3);
+    VkPipe *pdq = vk_pipe_new(vk, VKS_TRELLIS_DQ, VKS_TRELLIS_DQ_LEN, sizeof(PTrDq), dq_spec, 1);
+    TEST_ASSERT(prht && prg && pmv && pmg && pdq, "trellis pipelines");
+    if (!prht || !prg || !pmv || !pmg || !pdq) return;
+    /* 576 = 8 x 72 (Paley 71), 1152 = 16 x 72, 256 Sylvester; d not a
+     * multiple of the 16-row blocks. The table and the row in shared
+     * memory, then both from global memory (spec constants 1). */
+    static const int shapes[][4] = { { 576, 70, 3, 1 }, { 256, 37, 1, 1 }, { 1152, 45, 4, 2 }, { 576, 33, 2, 2 } };
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        test_trellis_one(vk, prht, pmv, pdq, shapes[i][0], shapes[i][1], shapes[i][2], shapes[i][3]);
+        test_trellis_one(vk, prg, pmg, pdq, shapes[i][0], shapes[i][1], shapes[i][2], shapes[i][3]);
+    }
+    vk_pipe_free(vk, prht); vk_pipe_free(vk, prg); vk_pipe_free(vk, pmv); vk_pipe_free(vk, pmg);
+    vk_pipe_free(vk, pdq);
+}
 #endif
 
 int main(void) {
@@ -331,6 +531,7 @@ int main(void) {
     } else {
         printf("  (no integer dot products or subgroup size control on this device) matvec_q8 skipped\n");
     }
+    test_trellis(vk);
     vk_pipe_free(vk, pv); vk_pipe_free(vk, pm); vk_pipe_free(vk, pc); vk_pipe_free(vk, ps);
     free(kq_deq);
     vk_close(vk);

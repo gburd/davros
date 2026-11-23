@@ -331,7 +331,9 @@ static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
  * order for every pass width). NB: F16 and F32 weights are not batch
  * invariant where the device has cooperative matrices: steps of more than
  * 4 rows take matmul_cm, which rounds activations to f16, and fewer take
- * matvec. Skipped for models whose projections are not all Q8_0, and on
+ * matvec. Trellis projections run trellis_mv up to 16 rows, which works
+ * per row too (2026-11-23). Skipped for models whose projections are not
+ * all Q8_0 or trellis, and on
  * devices without the 8-bit path (no integer dots or no subgroup size
  * control). */
 static void part9_batch_invariance(const LoadedModel *M) {
@@ -342,8 +344,8 @@ static void part9_batch_invariance(const LoadedModel *M) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < 7; i++)
-            if (t[i] != WEIGHT_TYPE_Q8_0) {
-                printf("  (projections not all Q8_0) batch invariance skipped\n");
+            if (t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_TRELLIS) {
+                printf("  (projections not all Q8_0 or trellis) batch invariance skipped\n");
                 return;
             }
     }
