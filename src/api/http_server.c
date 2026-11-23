@@ -491,6 +491,23 @@ static int engine_for_job(ApiContext *ctx, const EngineJob *job, int *units) {
     }
     int h = engine_by_prefix(job, n), b = engine_route_bucket(job->priority);
     int k = engine_route_pick(n, (const int (*)[ENGINE_ROUTE_BUCKETS])load, cap, h, b, *units);
+    /* --log-level debug: what the router saw for each engine (units charged,
+     * units of this priority or more urgent, slots), to diagnose a pick. */
+    if (davros_log_level() <= XTC_LOG_DEBUG) {
+        char seen[DAVROS_ENGINES_MAX * 16];
+        size_t off = 0;
+        for (int e = 0; e < n && off < sizeof(seen); e++) {
+            int all = 0, ahead = 0;
+            for (int j = 0; j < ENGINE_ROUTE_BUCKETS; j++) {
+                all += load[e][j];
+                if (j <= b) ahead += load[e][j];
+            }
+            off += (size_t)snprintf(seen + off, sizeof(seen) - off, " %d/%d/%d",
+                                    all, ahead, cap[e]);
+        }
+        DLOG_DEBUG("[route] {} priority {} -> engine {} (hashed {}; load/ahead/slots:{})",
+                   job->public_id, job->priority, k, h, seen);
+    }
     if (k != h) atomic_fetch_add(&ctx->engine_moved, 1);
     atomic_fetch_add(&ctx->engine_load[k][b], *units);
     atomic_fetch_add(&ctx->engine_routed[k], 1);

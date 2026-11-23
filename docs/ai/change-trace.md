@@ -1,8 +1,17 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-22. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-23. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-23 — --engines priority check: the real bound (wip/fix-engprio)
+
+- What: `engine_for_job()` logs a `[route]` debug line per pick (`--log-level debug`);
+  `tests/e2e_parallel.sh`'s `--engines 2` priority check asserts place <= 2 (before the two
+  queued on the urgent job's engine) instead of <= 1, and its queued jobs ask for 24 tokens.
+- Why: routing logs under load showed every pick a correct tie on current counts; place 2
+  comes from the other engine freeing its slots first, which the router cannot predict.
+- Verified: see the commit.
 
 ### 2026-11-22 — Quantizers, --quantize and --imatrix-collect (wip/w3-quant, ROADMAP 5.12 step 1)
 

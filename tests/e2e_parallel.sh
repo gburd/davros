@@ -347,9 +347,16 @@ fi
 stop_server
 
 # Priority across engines (--engines 2 --parallel 2): all 4 slots busy
-# with long requests, four of priority 0 queued, then one of -1. It must
-# start next on whichever engine frees first, so it finishes before at
-# least three of the four, wherever their prefixes hash. /load sums both.
+# with long requests, four of priority 0 queued (the router balances them,
+# two per engine), then one of -1. The urgent one ties on both engines (no
+# urgent work ahead anywhere), so it starts first on the engine it goes
+# to, but that engine may free its slots last: which engine finishes its
+# running work first depends on host load, which the router cannot see.
+# Then the other engine runs its two queued requests before the urgent one
+# starts. So the bound is: it finishes before the two queued on its own
+# engine, i.e., first, second or third of the queued. It asks for fewer
+# tokens than they do, so a start in the same step as one of them still
+# finishes first. /load sums both engines.
 start_server "$MODEL" --engines 2 --parallel 2 --queue-size 8 --threads 4 || exit 1
 prio=$(python3 - "$PORT" <<'PY'
 import json, sys, threading, time, urllib.request
@@ -374,7 +381,7 @@ ths = []
 for i, (name, prio, n) in enumerate([("hold%d" % j, 0, 160) for j in range(4)]):
     th = threading.Thread(target=run, args=(name, prio, n)); th.start(); ths.append(th); wait_for("running", i + 1)
 for i, name in enumerate(["a", "b", "c", "d"]):
-    th = threading.Thread(target=run, args=(name, 0, 8)); th.start(); ths.append(th); wait_for("waiting", i + 1)
+    th = threading.Thread(target=run, args=(name, 0, 24)); th.start(); ths.append(th); wait_for("waiting", i + 1)
 l = load()
 th = threading.Thread(target=run, args=("urgent", -1, 8)); th.start(); ths.append(th)
 [t.join() for t in ths]
@@ -383,8 +390,8 @@ print(l["running"], l["waiting"], l["slots"], rest.index("urgent"))
 PY
 )
 read -r p_run p_wait p_slots p_place <<< "$prio"
-if [ "${p_run:-}" = 4 ] && [ "${p_wait:-}" = 4 ] && [ "${p_slots:-}" = 4 ] && [ "${p_place:-9}" -le 1 ]; then
-    pass "--engines 2: priority -1 behind four queued priority 0 finishes first or second of them; /load 4 running, 4 waiting, 4 slots"
+if [ "${p_run:-}" = 4 ] && [ "${p_wait:-}" = 4 ] && [ "${p_slots:-}" = 4 ] && [ "${p_place:-9}" -le 2 ]; then
+    pass "--engines 2: priority -1 behind four queued priority 0 finishes before the two on its engine (place $p_place); /load 4 running, 4 waiting, 4 slots"
 else
     fail "--engines 2 priority: /load running, waiting, slots and urgent's place among the queued '$prio'"
 fi

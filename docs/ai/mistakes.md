@@ -3,7 +3,23 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-22.
+> Last updated: 2026-11-23.
+
+### 2026-11-23 — e2e_parallel: a priority bound the router cannot meet
+
+- wip/fix-engprio: the `--engines 2` priority check failed about 1 run in 3 on a loaded host
+  (urgent request third of the four queued). The routing log (`--log-level debug`, one
+  `[route]` line per job) showed every pick correct on current counts: both engines held 2
+  running + 2 queued priority 0, a tie, so the urgent job went to its hashed engine and
+  started first there. When the other engine freed its slots first, it ran its two queued
+  jobs before the urgent one could start. Which engine frees first depends on host load,
+  which the router cannot know, so the test's bound (first or second) was wrong.
+- Fix: the test asserts the real bound (finishes before the two queued on its own engine,
+  place <= 2) and gives the queued jobs more tokens than the urgent one, so a start in the
+  same step still finishes first. The planted queue bug (priority ignored) gives place 4.
+- Prevention: before tightening a cross-engine ordering assert, derive the bound from what
+  the router can see at decision time; wall-clock completion order of other engines is not
+  part of it.
 
 ### 2026-11-22 — imatrix collector: pointers into an array that grows
 
