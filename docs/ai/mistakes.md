@@ -5,6 +5,26 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-23.
 
+### 2026-11-23 — a planted-bug check left its build in place; the next measurements used it
+
+- wip/w3-trellis: to show the LDLQ test catches a wrong damping, the source was edited on the
+  remote copy, rebuilt, tested, then restored with `cp` and `touch`. The next ec2run rsync put
+  werk's older mtime back on the restored file, so make kept the planted object: four hours of
+  SmolLM2/Qwen perplexity runs used 2% damping, and test_trellis failed later for no visible
+  reason. (The same trap as the 2026-11-22 w2-mm-fix note in agent memory, from the other side.)
+- Fix: remeasured with a clean build; the planted-bug runs now go in a separate remote copy.
+- Prevention: plant bugs in a throwaway copy (its own ec2run worktree name), never in the copy
+  that later measurements build from; after one, `make clean` or delete the object.
+
+### 2026-11-23 — a calibration pass saw no rows: max_tokens counted, not text length
+
+- tools/trellis_gguf (since folded into --quantize --calib) sized tokenizer_encode's output to
+  the tokens it wanted, and tokenizer_encode returned an error for the longer text, so no chunk
+  ran and every H was zero; LDLQ then zeroed every weight (relative error 1.03). A second run
+  crashed in attention: the tool had not called tn_simd_init().
+- Fix: tokenize a bounded prefix of the text into a buffer sized to it; tn_simd_init() first;
+  trh_collect refuses an input that saw no rows.
+- Prevention: a measurement that can silently see nothing checks that it saw something.
 ### 2026-11-23 — HF pre-tokenizer recognized by pieces, not as a whole
 
 - wip/w3-src review (F4): tokenizer.json's pre_tokenizer was named from its ByteLevel entry

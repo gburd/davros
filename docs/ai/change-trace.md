@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-23 — LookAtMyQuant trellis codes on the CPU (wip/w3-trellis, ROADMAP 5.12 step 3)
+
+- `quant/trellis.{h,c}`: the four fitted tables (`trellis_tables.inc`, from the .pt files by
+  `tools/trellis_tables.py`, float32 bit patterns), pack_trellis's row layout, and the
+  `GGUF_TYPE_DV_TRELLIS` (1000) record: header, sign bits, up to 8 row groups (k, rows, optional
+  row map, codes, F32 scales, built-in or own table). One self-describing type, not DV_TR1..4:
+  LookAtMyQuant's files mix k and tables inside one matrix.
+- `quant/rht.{h,c}`: hadamard_factors' n = 2^a p (Sylvester x Paley), plans cached per width.
+- `quant/trellis_enc.c` (per-row Viterbi, float32 in torch's order) and `quant/trellis_ldlq.c`
+  (block LDLQ, width 16 look 8, lazy 128, 1% damping): both give LookAtMyQuant's exact states.
+- `math/matmul_trellis.c`: GEMV (8-column chunks from one 64-bit window, AVX2 gather, NEON lane
+  loads), batched rows decode once; `WEIGHT_TYPE_TRELLIS` (16) in the loader and the dense
+  dispatch. GPU modules refuse it (not in their map_type).
+- `--quantize --type TR1..TR4`, `--calib`, `--calib-chunks` (quant/requant.c,
+  quant/trellis_hessian.c measures H through tn_imatrix_hook, a layer range at a time).
+- `quant/lamq_artifact.c`: opgraph-packed-1 grouped trellis matrices into TrMatrix
+  (tests/assets/lamq_tiny, written by LookAtMyQuant's own code). No converter to GGUF yet.
 ### 2026-11-23 — HF directories: review fixes (wip/w3-src)
 
 - `src_model_id()`: the disk KV weights id from the SrcModel (GGUF: `kv_disk_file_id` of the

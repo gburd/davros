@@ -70,7 +70,7 @@ the codes minimize the plain error, which loses much more at 2 and 3 bits
 (SmolLM2-1.7B TR2: perplexity 10181 without, 17.0 with). The measurement
 holds n x n floats per input (SmolLM2-1.7B: 0.25 GiB a layer), so it runs a
 range of layers at a time, as many as a quarter of free RAM holds.
-Encoding is slow: SmolLM2-1.7B takes about 35 minutes on 16 threads.
+Encoding is slow: SmolLM2-1.7B takes about 50 minutes on 16 threads, and decode is about 4x slower than the K-quants for now (SmolLM2-1.7B TR3 7 tok/s against 27 for Q3_K_M).
 `--tensor-type name=TR2` sets one role; a tensor a trellis code cannot hold
 (a width with no Hadamard construction, a non-projection) falls back to
 Q8_0 and is reported.
