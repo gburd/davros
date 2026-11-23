@@ -1333,7 +1333,7 @@ int main(int argc, char **argv) {
         exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, embed_mode, &er) : 1;
     } else if (args.imatrix_collect) {
         ImatrixRun ir = { &args, &gguf_hdr, &p, &w, s, &mc, &t, tp, 1 };
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL };
         exit_code = rt_err == 0 ? cli_app_run(&cm, imatrix_collect_mode, &ir) : 1;
     } else if (args.perplexity_file) {
         PplRun pr;
