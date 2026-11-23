@@ -167,7 +167,7 @@ PY
 )
 nanhex=${off#* }; off=${off% *}
 if [ "$off" -ge 0 ] 2>/dev/null; then
-    printf '%s' "$nanhex" | xxd -r -p | dd of="$TMP/nan.gguf" bs=1 seek="$off" conv=notrunc status=none
+    printf '%s' "$nanhex" | sed 's/../\\x&/g' | xargs -0 printf '%b' | dd of="$TMP/nan.gguf" bs=1 seek="$off" conv=notrunc status=none
     refused "a NaN in the source" "$TMP/nan.gguf" "$TMP/x.gguf" --type Q4_K_M
     grep -q "not finite" "$TMP/bad.log" && pass "the NaN is named" || fail "the NaN is named"
 else
