@@ -1,59 +1,108 @@
 """Fit the fit mode's proxy priors (src/quant/fit_priors.inc) from LookAtMyQuant's
 published measurements (MIT, Copyright (c) 2026 Shin Megami Boson; see NOTICE).
 
-LookAtMyQuant's SmolLM2-360M measurement (results/batch/ccSensL*.json) records,
-for every linear matrix at every option, the KL it adds to the model's output
-("dkl") and the relative squared output error of the quantized matrix on the
-calibration inputs ("rel err").  davros's proxy computes the second (with the
-importance matrix as a diagonal of the input covariance) and needs the first, so
-the priors are the medians of dkl / rel err:
+The proxy (src/quant/fit_proxy.c) computes, per tensor and type, the importance-
+weighted relative squared error "rel" of davros's own quantizer.  A prior turns
+rel into a KL estimate.  LookAtMyQuant measured the KL each SmolLM2-360M matrix
+adds at each of its codes (results/batch/ccSensL*.json); this script pairs each
+davros type with the LookAtMyQuant code of the same nominal bits (Q2_K/tr2,
+Q3_K/tr3, Q4_K Q4_0/lm4, Q5_K Q5_0/lm5, Q6_K/lm6) and fits
 
-  role[r]   over the matrices of role r (GGUF names), every option;
-  depth[b]  over the matrices in eighth b of the stack, after the role factor.
+  role[r]   the median of KL / rel over the pairs of role r;
+  depth[b]  the median of KL / (rel * role) over the pairs in eighth b of the stack.
 
-The embedding (and an untied head) has no rel err in the files: its factor is
-the median, over the options both were measured at, of the whole table's KL
-(the sum over its frequency buckets, ccSensEmbKv.json) over the linear
-matrices' median rel err at that option, a rough stand-in.
+rel comes from tools/fit_proxy_dump run on SmolLM2-360M with priors of 1 (the
+dump prints rel and loss; only rel is used), committed as
+tools/fit_priors_smollm2_360m.txt.  --holdout fits on even layers and prints
+Spearman's rho on the odd ones.
 
-Usage: python3 tools/fit_priors.py <lookatmyquant>/results/batch > src/quant/fit_priors.inc
+The embedding's factor: the median, over the options both were measured at, of
+the whole table's KL (the sum over its frequency buckets, ccSensEmbKv.json) over
+the linears' median rel at the same nominal bits.
+
+Usage: python3 tools/fit_priors.py <lookatmyquant>/results/batch tools/fit_priors_smollm2_360m.txt \
+           [--holdout] > src/quant/fit_priors.inc
 """
 import glob
 import json
 import statistics
 import sys
 
-ROLES = {  # Hugging Face role -> GGUF role
-    "self_attn.q_proj": "attn_q", "self_attn.k_proj": "attn_k", "self_attn.v_proj": "attn_v",
-    "self_attn.o_proj": "attn_output", "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up",
-    "mlp.down_proj": "ffn_down",
-}
+ROLES = {"self_attn.q_proj": "attn_q", "self_attn.k_proj": "attn_k", "self_attn.v_proj": "attn_v",
+         "self_attn.o_proj": "attn_output", "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up",
+         "mlp.down_proj": "ffn_down"}
+PAIRS = [("Q2_K", "tr2"), ("Q3_K", "tr3"), ("Q4_K", "lm4"), ("Q5_K", "lm5"), ("Q6_K", "lm6"),
+         ("Q4_0", "lm4"), ("Q5_0", "lm5")]
 BINS = 8
 
 
-def main():
-    d = sys.argv[1]
-    recs = [r for f in sorted(glob.glob(d + "/ccSensL*.json")) for r in json.load(open(f))["records"]
-            if r.get("rel err", 0) > 0 and r["dkl"] > 0]
-    n_layers = 1 + max(r["layer"] for r in recs)
-    role = {ROLES[k]: statistics.median(r["dkl"] / r["rel err"] for r in recs if r["role"] == k)
-            for k in ROLES}
-    depth = []
-    for b in range(BINS):
-        v = [r["dkl"] / r["rel err"] / role[ROLES[r["role"]]] for r in recs
-             if min(BINS - 1, r["layer"] * BINS // n_layers) == b]
-        depth.append(statistics.median(v))
+def spearman(a, b):
+    def ranks(v):
+        r = [0.0] * len(v)
+        for k, i in enumerate(sorted(range(len(v)), key=lambda i: v[i])):
+            r[i] = float(k)
+        return r
+    ra, rb = ranks(a), ranks(b)
+    n = len(a)
+    ma, mb = sum(ra) / n, sum(rb) / n
+    num = sum((x - ma) * (y - mb) for x, y in zip(ra, rb))
+    return num / (sum((x - ma) ** 2 for x in ra) * sum((y - mb) ** 2 for y in rb)) ** 0.5
+
+
+def load(batch, dump):
     rel = {}
-    for r in recs:
-        rel.setdefault(r["option"], []).append(r["rel err"])
+    for line in open(dump):
+        name, t, r, _, _ = line.split()
+        rel[(name, t)] = float(r)
+    kl = {}
+    for f in sorted(glob.glob(batch + "/ccSensL*.json")):
+        for r in json.load(open(f))["records"]:
+            layer, role = r["item"].split(".", 1)
+            kl[(f"blk.{layer}.{ROLES[role]}.weight", r["option"])] = (r["dkl"], int(layer), ROLES[role])
+    rows = []
+    for t, code in PAIRS:
+        for (name, o), (d, layer, role) in kl.items():
+            if o == code and rel.get((name, t), 0) > 0 and d > 0:
+                rows.append({"t": t, "kl": d, "layer": layer, "role": role, "rel": rel[(name, t)]})
+    return rows, rel
+
+
+def fit(rows, n_layers):
+    role = {r: statistics.median(x["kl"] / x["rel"] for x in rows if x["role"] == r)
+            for r in ROLES.values()}
+    depth = [statistics.median(x["kl"] / x["rel"] / role[x["role"]] for x in rows
+                               if min(BINS - 1, x["layer"] * BINS // n_layers) == b) for b in range(BINS)]
+    return role, depth
+
+
+def predict(x, role, depth, n_layers):
+    return x["rel"] * role[x["role"]] * depth[min(BINS - 1, x["layer"] * BINS // n_layers)]
+
+
+def main():
+    batch, dump = sys.argv[1], sys.argv[2]
+    rows, rel = load(batch, dump)
+    n_layers = 1 + max(x["layer"] for x in rows)
+    if "--holdout" in sys.argv:
+        tr = [x for x in rows if x["layer"] % 2 == 0]
+        te = [x for x in rows if x["layer"] % 2 == 1]
+        role, depth = fit(tr, n_layers)
+        p = [predict(x, role, depth, n_layers) for x in te]
+        print(f"held-out (odd layers, {len(te)} pairs): rho {spearman(p, [x['kl'] for x in te]):.3f}")
+        for t, _ in PAIRS:
+            s = [(a, x["kl"]) for a, x in zip(p, te) if x["t"] == t]
+            print(f"  {t}: {len(s)} matrices, rho {spearman([a for a, _ in s], [b for _, b in s]):.3f}")
+        return
+    role, depth = fit(rows, n_layers)
     emb = {}
-    for r in json.load(open(d + "/ccSensEmbKv.json"))["records"]:
+    for r in json.load(open(batch + "/ccSensEmbKv.json"))["records"]:
         if r["kind"] == "embed":
             emb[r["option"]] = emb.get(r["option"], 0.0) + r["dkl"]
-    embed = statistics.median(emb[o] / statistics.median(rel[o]) for o in emb if o in rel and emb[o] > 0)
-    print("/* Generated by tools/fit_priors.py from LookAtMyQuant's SmolLM2-360M measurements")
-    print(f" * ({len(recs)} records, {n_layers} layers); do not edit. KL per unit of relative")
-    print(" * squared output error. */")
+    med = {c: statistics.median(x["rel"] for x in rows if x["t"] == t) for t, c in PAIRS}
+    embed = statistics.median(emb[c] / med[c] for c in med if emb.get(c, 0) > 0)
+    print("/* Generated by tools/fit_priors.py from LookAtMyQuant's SmolLM2-360M measurements and")
+    print(f" * davros's proxy on the same model ({len(rows)} pairs, {n_layers} layers); do not edit.")
+    print(" * KL per unit of the proxy's relative squared error. */")
     print("static const struct { const char *role; double k; } k_role_prior[] = {")
     for k in ROLES.values():
         print(f'    {{ "{k}", {role[k]:.6g} }},')

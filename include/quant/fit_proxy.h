@@ -14,7 +14,8 @@
  * the output error of the matrix on inputs whose columns are uncorrelated
  * with mean squares imatrix[j] (what llama.cpp's quantizers minimize).  The
  * loss is rel times a prior: KL per unit of rel for the tensor's role and
- * depth, fitted once from LookAtMyQuant's SmolLM2-360M measurements
+ * depth, fitted once by pairing this rel on SmolLM2-360M with the KL
+ * LookAtMyQuant measured for the same matrices at the code of the same bits
  * (tools/fit_priors.py, src/quant/fit_priors.inc).  A tensor with no
  * importance weights (the token embedding, the output head) uses 1 for
  * every column and the embedding prior.
