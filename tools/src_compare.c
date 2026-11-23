@@ -137,6 +137,11 @@ static int compare_headers(const GGUFHeader *a, const GGUFHeader *b) {
             bad = 1;
         }
     }
+    for (uint64_t i = 0; i < a->n_meta; i++)
+        if (!key_ignored(a->meta[i].key) && !gguf_meta_find(b, a->meta[i].key)) {
+            printf("meta %s: only in A\n", a->meta[i].key);
+            bad = 1;
+        }
     for (uint64_t i = 0; i < b->n_tensors; i++) {
         const GGUFTensor *tb = &b->tensors[i];
         const GGUFTensor *ta = gguf_find_tensor(a, tb->name);

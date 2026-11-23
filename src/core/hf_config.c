@@ -45,20 +45,26 @@ static double cfg_num(const JsonValue *cfg, const char *key, double def) {
 
 /* ── Architectures ───────────────────────────────────────────────────────── */
 
+enum { FAM_DENSE = 0, FAM_GEMMA2, FAM_GEMMA3, FAM_PHI3 };
+
 typedef struct {
     const char *model_type;  /* config.json "model_type" */
     const char *arch;        /* GGUF general.architecture */
     int         permute_qk;  /* llama family: undo HF's RoPE row order */
+    int         family;      /* FAM_*: per-family names and metadata */
 } HfArch;
 
 static const HfArch k_archs[] = {
-    { "llama",     "llama",    1 },
-    { "mistral",   "llama",    1 },
-    { "mixtral",   "llama",    1 },
-    { "qwen2",     "qwen2",    0 },
-    { "qwen3",     "qwen3",    0 },
-    { "qwen3_moe", "qwen3moe", 0 },
-    { NULL, NULL, 0 }
+    { "llama",       "llama",    1, FAM_DENSE },
+    { "mistral",     "llama",    1, FAM_DENSE },
+    { "mixtral",     "llama",    1, FAM_DENSE },
+    { "qwen2",       "qwen2",    0, FAM_DENSE },
+    { "qwen3",       "qwen3",    0, FAM_DENSE },
+    { "qwen3_moe",   "qwen3moe", 0, FAM_DENSE },
+    { "gemma2",      "gemma2",   0, FAM_GEMMA2 },
+    { "gemma3_text", "gemma3",   0, FAM_GEMMA3 },
+    { "phi3",        "phi3",     0, FAM_PHI3 },
+    { NULL, NULL, 0, 0 }
 };
 
 static const HfArch *hf_arch_find(const char *model_type) {
@@ -94,8 +100,32 @@ static int hf_expert_name(const char *hf, long *layer, long *expert, int *which)
 }
 
 /* HF name -> GGUF name into out (cap bytes). 1 when mapped, 0 when the name
- * is one the converter drops (rotary_emb.inv_freq), -1 when unknown. */
-static int hf_tensor_name(const char *hf, char *out, size_t cap) {
+ * is one the converter drops (rotary_emb.inv_freq; Gemma 2's lm_head), -1
+ * when unknown. Gemma's four norms per layer and Phi-3's fused projections
+ * have names of their own (tensor_mapping.py). */
+static int hf_tensor_name(const char *hf, int family, char *out, size_t cap) {
+    static const struct { const char *hf, *gguf; } gemma[] = {
+        { "post_attention_layernorm.weight",  "post_attention_norm.weight" },
+        { "pre_feedforward_layernorm.weight", "ffn_norm.weight" },
+        { "post_feedforward_layernorm.weight", "post_ffw_norm.weight" },
+    };
+    static const struct { const char *hf, *gguf; } phi3[] = {
+        { "self_attn.qkv_proj.weight", "attn_qkv.weight" },
+        { "mlp.gate_up_proj.weight",   "ffn_up.weight" },
+    };
+    if (family == FAM_GEMMA2 && strcmp(hf, "lm_head.weight") == 0) return 0;
+    const char *dot = strncmp(hf, "model.layers.", 13) == 0 ? strchr(hf + 13, '.') : NULL;
+    for (size_t i = 0; dot && (family == FAM_GEMMA2 || family == FAM_GEMMA3) &&
+                       i < sizeof(gemma) / sizeof(gemma[0]); i++)
+        if (strcmp(dot + 1, gemma[i].hf) == 0) {
+            snprintf(out, cap, "blk.%ld.%s", strtol(hf + 13, NULL, 10), gemma[i].gguf);
+            return 1;
+        }
+    for (size_t i = 0; dot && family == FAM_PHI3 && i < sizeof(phi3) / sizeof(phi3[0]); i++)
+        if (strcmp(dot + 1, phi3[i].hf) == 0) {
+            snprintf(out, cap, "blk.%ld.%s", strtol(hf + 13, NULL, 10), phi3[i].gguf);
+            return 1;
+        }
     static const struct { const char *hf, *gguf; } top[] = {
         { "model.embed_tokens.weight", "token_embd.weight" },
         { "model.norm.weight",         "output_norm.weight" },
@@ -150,11 +180,55 @@ static float elem_f32(const void *data, int dtype, size_t i) {
     return f;
 }
 
+/* IEEE half of f, round to nearest even (normal and subnormal results;
+ * the shifted norms never overflow). */
+static uint16_t f32_to_f16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t e = (int32_t)((u >> 23) & 0xff) - 127 + 15;
+    uint32_t man = u & 0x7fffffu;
+    if (e >= 31) return (uint16_t)(sign | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)sign;
+        man |= 0x800000u;
+        uint32_t shift = (uint32_t)(14 - e);
+        uint32_t h = man >> shift, rem = man & ((1u << shift) - 1), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (h & 1))) h++;
+        return (uint16_t)(sign | h);
+    }
+    uint32_t h = ((uint32_t)e << 10) | (man >> 13), rem = man & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1))) h++;
+    return (uint16_t)(sign | h);
+}
+
 /* An F32 copy of n elements (owned by m), or NULL. */
 static float *to_f32(SrcModel *m, const void *data, int dtype, size_t n) {
     float *f = (float *)src_own(m, malloc(n ? n * sizeof(float) : 1));
     if (!f) return NULL;
     for (size_t i = 0; i < n; i++) f[i] = elem_f32(data, dtype, i);
+    return f;
+}
+
+/* x + 1 rounded to the element's own type (torch adds in bf16/f16/f32),
+ * as F32. */
+static float plus1(float x, int dtype) {
+    float y = x + 1.0f;
+    uint32_t u;
+    memcpy(&u, &y, 4);
+    if (dtype == GGUF_TYPE_BF16) {
+        u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;   /* round to nearest even */
+        memcpy(&y, &u, 4);
+    } else if (dtype == GGUF_TYPE_F16) {
+        y = tn_f16_to_f32(f32_to_f16(y));
+    }
+    return y;
+}
+
+static float *to_f32_plus1(SrcModel *m, const void *data, int dtype, size_t n) {
+    float *f = (float *)src_own(m, malloc(n ? n * sizeof(float) : 1));
+    if (!f) return NULL;
+    for (size_t i = 0; i < n; i++) f[i] = plus1(elem_f32(data, dtype, i), dtype);
     return f;
 }
 
@@ -225,6 +299,8 @@ typedef struct {
     const HfArch *arch;
     int n_head, n_head_kv, n_embd, n_layer, head_dim;
     int n_expert, n_expert_used;   /* 0 for a dense model */
+    long vocab;                    /* GGUF vocab rows: config.json vocab_size, or Gemma 3's
+                                      tokenizer.json count when that is smaller */
 } HfShape;
 
 /* rope_scaling (or rope_parameters): linear and yarn as rope.scaling.*,
@@ -246,17 +322,33 @@ static int meta_rope_scaling(SrcModel *m, const JsonValue *rs, const char *arch)
         return 0;
     }
     if (strcmp(t->s, "llama3") == 0 || strcmp(t->s, "default") == 0) return 0;
+
     fprintf(stderr, "[hf] rope scaling type '%s' is not supported\n", t->s);
     return -1;
 }
 
-static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape *s,
-                               const char *dir) {
+/* The rope parameters object: rope_parameters, else rope_scaling, NULL when
+ * neither is an object (TextModel.__init__). */
+static const JsonValue *rope_params(const JsonValue *cfg) {
+    const JsonValue *rp = cfg_get(cfg, "rope_parameters");
+    if (!rp) rp = cfg_get(cfg, "rope_scaling");
+    return rp && rp->type == JV_OBJ ? rp : NULL;
+}
+
+/* rope_theta: rope_parameters.full_attention, rope_parameters, config.json. */
+static double rope_theta(const JsonValue *cfg, double def) {
+    const JsonValue *rp = rope_params(cfg);
+    const JsonValue *full = rp ? json_value_get(rp, "full_attention") : NULL;
+    if (full && full->type == JV_OBJ && cfg_get(full, "rope_theta")) return cfg_num(full, "rope_theta", def);
+    if (rp && cfg_get(rp, "rope_theta")) return cfg_num(rp, "rope_theta", def);
+    return cfg_num(cfg, "rope_theta", def);
+}
+
+/* The keys every family writes (TextModel.set_gguf_parameters). */
+static int meta_common(SrcModel *m, const JsonValue *cfg, const HfShape *s, int with_vocab) {
     const char *a = s->arch->arch;
     char k[160];
-    int bad = src_meta_str(m, "general.architecture", a);
-    const char *base = strrchr(dir, '/');
-    bad |= src_meta_str(m, "general.name", base && base[1] ? base + 1 : dir);
+    int bad = 0;
 #define KEY(suffix) (snprintf(k, sizeof(k), "%s." suffix, a), k)
     bad |= src_meta_u32(m, KEY("block_count"), (uint32_t)s->n_layer);
     long ctx = cfg_int(cfg, "max_position_embeddings", 0);
@@ -266,12 +358,22 @@ static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape 
                         (uint32_t)cfg_int(cfg, "intermediate_size", 0));
     bad |= src_meta_u32(m, KEY("attention.head_count"), (uint32_t)s->n_head);
     bad |= src_meta_u32(m, KEY("attention.head_count_kv"), (uint32_t)s->n_head_kv);
-    bad |= src_meta_f32(m, KEY("rope.freq_base"), (float)cfg_num(cfg, "rope_theta", 10000.0));
+    /* Gemma2Model writes no RoPE base (the loader's default, 10000, is
+     * Gemma 2's) and Phi3MiniModel no head width (dim / heads). */
+    const int fam = s->arch->family;
+    if (fam != FAM_GEMMA2)
+        bad |= src_meta_f32(m, KEY("rope.freq_base"), (float)rope_theta(cfg, 10000.0));
     bad |= src_meta_f32(m, KEY("attention.layer_norm_rms_epsilon"),
                         (float)cfg_num(cfg, "rms_norm_eps", 1e-5));
-    bad |= src_meta_u32(m, KEY("attention.key_length"), (uint32_t)s->head_dim);
-    bad |= src_meta_u32(m, KEY("attention.value_length"), (uint32_t)s->head_dim);
-    bad |= src_meta_u32(m, KEY("vocab_size"), (uint32_t)cfg_int(cfg, "vocab_size", 0));
+    /* TextModel writes the head width when the hparams have head_dim:
+     * transformers' LlamaConfig/MistralConfig default it, Qwen2Config does
+     * not (so qwen2 files get it only from config.json), Gemma always has
+     * it, Phi-3 never writes it. */
+    if (fam != FAM_PHI3 && (fam != FAM_DENSE || s->arch->permute_qk || cfg_get(cfg, "head_dim"))) {
+        bad |= src_meta_u32(m, KEY("attention.key_length"), (uint32_t)s->head_dim);
+        bad |= src_meta_u32(m, KEY("attention.value_length"), (uint32_t)s->head_dim);
+    }
+    if (with_vocab) bad |= src_meta_u32(m, KEY("vocab_size"), (uint32_t)s->vocab);
     if (s->arch->permute_qk) bad |= src_meta_u32(m, KEY("rope.dimension_count"), (uint32_t)s->head_dim);
     if (s->n_expert > 0) {
         bad |= src_meta_u32(m, KEY("expert_count"), (uint32_t)s->n_expert);
@@ -280,20 +382,113 @@ static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape 
         if (eff > 0) bad |= src_meta_u32(m, KEY("expert_feed_forward_length"), (uint32_t)eff);
     }
 #undef KEY
-    const JsonValue *rs = cfg_get(cfg, "rope_scaling");
-    if (!rs) rs = cfg_get(cfg, "rope_parameters");
-    if (rs && rs->type == JV_OBJ && meta_rope_scaling(m, rs, a)) bad = 1;
+    const JsonValue *rs = rope_params(cfg);
+    if (rs && fam != FAM_PHI3 && meta_rope_scaling(m, rs, a)) bad = 1;
+    return bad;
+}
+
+/* Gemma2Model / Gemma3Model.set_gguf_parameters: soft-caps and the sliding
+ * window (Gemma 3: the SWA layers' RoPE base too). */
+static int meta_gemma(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
+    const char *a = s->arch->arch;
+    char k[160];
+    int bad = 0;
+#define KEY(suffix) (snprintf(k, sizeof(k), "%s." suffix, a), k)
+    double asc = cfg_num(cfg, "attn_logit_softcapping", 0.0);
+    double fsc = cfg_num(cfg, "final_logit_softcapping", 0.0);
+    if (s->arch->family == FAM_GEMMA2) {
+        bad |= src_meta_f32(m, KEY("attn_logit_softcapping"), (float)asc);
+        bad |= src_meta_f32(m, KEY("final_logit_softcapping"), (float)fsc);
+        bad |= src_meta_u32(m, KEY("attention.sliding_window"), (uint32_t)cfg_int(cfg, "sliding_window", 0));
+    } else {
+        if (asc != 0.0) {
+            fprintf(stderr, "[hf] gemma3: attn_logit_softcapping is not expected\n");
+            return 1;
+        }
+        if (fsc != 0.0) bad |= src_meta_f32(m, KEY("final_logit_softcapping"), (float)fsc);
+        if (cfg_int(cfg, "sliding_window_pattern", 0) != 1)
+            bad |= src_meta_u32(m, KEY("attention.sliding_window"), (uint32_t)cfg_int(cfg, "sliding_window", 0));
+        const JsonValue *rp = rope_params(cfg);
+        const JsonValue *sw = rp ? json_value_get(rp, "sliding_attention") : NULL;
+        double local = sw && sw->type == JV_OBJ ? cfg_num(sw, "rope_theta", 0.0)
+                                                : cfg_num(cfg, "rope_local_base_freq", 0.0);
+        if (local > 0.0) bad |= src_meta_f32(m, KEY("rope.freq_base_swa"), (float)local);
+    }
+#undef KEY
+    return bad;
+}
+
+/* Phi3MiniModel.set_gguf_parameters and generate_extra_tensors: partial
+ * rotary, LongRoPE factor tables and their amplitude. */
+static int meta_phi3(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
+    char k[160];
+    int bad = 0;
+    const JsonValue *rp = rope_params(cfg);
+    double rot = rp && cfg_get(rp, "partial_rotary_factor") ? cfg_num(rp, "partial_rotary_factor", 1.0)
+                                                         : cfg_num(cfg, "partial_rotary_factor", 1.0);
+    long rope_dims = (long)(rot * s->n_embd) / s->n_head;
+    long orig = rp && cfg_get(rp, "original_max_position_embeddings")
+                    ? cfg_int(rp, "original_max_position_embeddings", 0)
+                    : cfg_int(cfg, "original_max_position_embeddings", 0);
+    long ctx = cfg_int(cfg, "max_position_embeddings", 0);
+#define KEY(suffix) (snprintf(k, sizeof(k), "phi3." suffix), k)
+    if (orig > 0) bad |= src_meta_u32(m, KEY("rope.scaling.original_context_length"), (uint32_t)orig);
+    bad |= src_meta_u32(m, KEY("rope.dimension_count"), (uint32_t)rope_dims);
+    bad |= src_meta_u32(m, KEY("attention.sliding_window"), (uint32_t)cfg_int(cfg, "sliding_window", 0));
+    const JsonValue *lf = rp ? json_value_get(rp, "long_factor") : NULL;
+    const JsonValue *sf = rp ? json_value_get(rp, "short_factor") : NULL;
+    if (lf && lf->type == JV_ARR && lf->n > 0) {
+        const JsonValue *t = json_value_get(rp, "rope_type");
+        if (!t) t = json_value_get(rp, "type");
+        double scale = orig > 0 ? (double)ctx / (double)orig : 1.0;
+        double af = 1.0;
+        if (json_value_is_str(t, "su") || json_value_is_str(t, "longrope"))
+            af = scale > 1.0 ? sqrt(1.0 + log(scale) / log((double)orig)) : 1.0;
+        else if (json_value_is_str(t, "yarn"))
+            af = scale > 1.0 ? 0.1 * log(scale) + 1.0 : 1.0;
+        else {
+            fprintf(stderr, "[hf] phi3: rope scaling type is not su, longrope or yarn\n");
+            return 1;
+        }
+        bad |= src_meta_f32(m, KEY("rope.scaling.attn_factor"), (float)af);
+        if (!sf || sf->type != JV_ARR || sf->n != lf->n || lf->n * 2 != rope_dims) {
+            fprintf(stderr, "[hf] phi3: long_factor/short_factor must each hold %ld values\n",
+                    rope_dims / 2);
+            return 1;
+        }
+        const JsonValue *tabs[2] = { lf, sf };
+        static const char *const names[2] = { "rope_factors_long.weight", "rope_factors_short.weight" };
+        for (int t2 = 0; t2 < 2; t2++) {
+            float *f = (float *)src_own(m, malloc((size_t)lf->n * sizeof(float)));
+            if (!f) return 1;
+            for (int i = 0; i < lf->n; i++) f[i] = (float)strtod(tabs[t2]->v[i].s ? tabs[t2]->v[i].s : "0", NULL);
+            uint64_t dims[1] = { (uint64_t)lf->n };
+            bad |= src_tensor_add(m, names[t2], GGUF_TYPE_F32, 1, dims, f, (size_t)lf->n * sizeof(float));
+        }
+    }
+#undef KEY
+    return bad;
+}
+
+static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape *s,
+                               const char *dir) {
+    int bad = src_meta_str(m, "general.architecture", s->arch->arch);
+    const char *base = strrchr(dir, '/');
+    bad |= src_meta_str(m, "general.name", base && base[1] ? base + 1 : dir);
+    const int fam = s->arch->family;
+    bad |= meta_common(m, cfg, s, s->arch->permute_qk); /* LlamaModel writes vocab_size */
+    if (fam == FAM_GEMMA2 || fam == FAM_GEMMA3) bad |= meta_gemma(m, cfg, s);
+    if (fam == FAM_PHI3) bad |= meta_phi3(m, cfg, s);
     return bad ? TN_ERR_INVALID_CONFIG : TN_OK;
 }
 
 /* LlamaModel.generate_extra_tensors for rope_type llama3: one F32 factor per
  * rotary pair, in float32 as torch computes it. */
 static TernaryError add_rope_freqs(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
-    const JsonValue *rs = cfg_get(cfg, "rope_scaling");
-    if (!rs) rs = cfg_get(cfg, "rope_parameters");
-    const JsonValue *t = rs && rs->type == JV_OBJ ? json_value_get(rs, "rope_type") : NULL;
+    const JsonValue *rs = rope_params(cfg);
+    const JsonValue *t = rs ? json_value_get(rs, "rope_type") : NULL;
     if (!t || !json_value_is_str(t, "llama3")) return TN_OK;
-    const float base = (float)cfg_num(cfg, "rope_theta", 10000.0);
+    const float base = (float)rope_theta(cfg, 10000.0);
     const float factor = (float)cfg_num(rs, "factor", 8.0);
     const float lo = (float)cfg_num(rs, "low_freq_factor", 1.0);
     const float hi = (float)cfg_num(rs, "high_freq_factor", 4.0);
@@ -387,7 +582,7 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
         *expert_slot(x, el, ew, ee) = e;
         return TN_OK;
     }
-    int r = hf_tensor_name(e->name, name, sizeof(name));
+    int r = hf_tensor_name(e->name, s->arch->family, name, sizeof(name));
     if (r == 0) return TN_OK;
     if (r < 0) {
         fprintf(stderr, "[hf] tensor '%s' has no GGUF mapping for %s\n", e->name,
@@ -407,9 +602,21 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
     const void *data = e->data;
     int dtype = e->dtype;
     const size_t esz = dtype_size(dtype);
-    /* The converter stores 1-D tensors, norms and routers as F32. */
+    /* Gemma 3: the embedding loses the rows past the tokenizer's vocabulary
+     * (Gemma3Model.modify_tensors); a row prefix of the shard's bytes. */
+    if (s->arch->family == FAM_GEMMA3 && (!strcmp(name, "token_embd.weight") ||
+                                          !strcmp(name, "output.weight")) &&
+        e->n_dims == 2 && (uint64_t)s->vocab < dims[1]) {
+        dims[1] = (uint64_t)s->vocab;
+        n = (size_t)dims[0] * (size_t)dims[1];
+    }
+    /* The converter stores 1-D tensors, norms and routers as F32; Gemma's
+     * norms hold w where the model multiplies by 1 + w, so it adds 1 (in the
+     * source dtype, as torch does, then to F32). */
     if (e->n_dims == 1 || ends_with(name, "_norm.weight") || ends_with(name, ".ffn_gate_inp.weight")) {
-        data = to_f32(m, e->data, e->dtype, n);
+        int shift = (s->arch->family == FAM_GEMMA2 || s->arch->family == FAM_GEMMA3) &&
+                    ends_with(name, "norm.weight");
+        data = shift ? to_f32_plus1(m, e->data, e->dtype, n) : to_f32(m, e->data, e->dtype, n);
         dtype = GGUF_TYPE_F32;
         if (!data) return TN_ERR_OOM;
     } else if (s->arch->permute_qk &&
@@ -472,6 +679,7 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
     s->n_head = (int)cfg_int(cfg, "num_attention_heads", 0);
     s->n_head_kv = (int)cfg_int(cfg, "num_key_value_heads", s->n_head);
     s->head_dim = (int)cfg_int(cfg, "head_dim", s->n_head > 0 ? s->n_embd / s->n_head : 0);
+    s->vocab = cfg_int(cfg, "vocab_size", 0);
     s->n_expert = (int)cfg_int(cfg, "num_local_experts", cfg_int(cfg, "num_experts", 0));
     s->n_expert_used = (int)cfg_int(cfg, "num_experts_per_tok", 0);
     if (s->n_expert < 0 || s->n_expert > 4096 ||

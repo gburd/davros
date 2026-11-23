@@ -307,6 +307,57 @@ static void test_shards(void) {
     TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "weight_map path outside the directory refused");
 }
 
+/* A SentencePiece ModelProto: pieces (field 1) of {piece 1, score 2, type 3}. */
+static size_t sp_piece(uint8_t *o, const char *piece, float score, int type) {
+    size_t n = 0, pl = strlen(piece);
+    uint8_t m[64];
+    m[n++] = 0x0a; m[n++] = (uint8_t)pl; memcpy(m + n, piece, pl); n += pl;
+    m[n++] = 0x15; memcpy(m + n, &score, 4); n += 4;
+    m[n++] = 0x18; m[n++] = (uint8_t)type;
+    o[0] = 0x0a; o[1] = (uint8_t)n;
+    memcpy(o + 2, m, n);
+    return n + 2;
+}
+
+/* tokenizer.model is read the converter's way: pieces, scores and types
+ * (USER_DEFINED read as NORMAL), padding to vocab_size, then
+ * added_tokens_decoder. */
+static void test_sentencepiece(void) {
+    const char *dir = make_dir("davros_st_spm");
+    write_text(dir, "config.json", k_config);   /* vocab_size 8 */
+    write_shard(dir, "model.safetensors", 0, 11, "BF16");
+    write_text(dir, "tokenizer.json", "{\"model\":{\"type\":\"BPE\",\"vocab\":{}},\"added_tokens\":[]}");
+    write_text(dir, "tokenizer_config.json",
+               "{\"bos_token\":\"<s>\",\"added_tokens_decoder\":{\"5\":{\"content\":\"<|x|>\","
+               "\"special\":false}}}");
+    uint8_t buf[256];
+    size_t n = 0;
+    n += sp_piece(buf + n, "<unk>", 0.0f, 2);
+    n += sp_piece(buf + n, "<s>", 0.0f, 3);
+    n += sp_piece(buf + n, "\xe2\x96\x81" "a", -1.5f, 1);
+    n += sp_piece(buf + n, "b", -2.0f, 4);
+    write_file(dir, "tokenizer.model", buf, n);
+    SrcModel *m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "SentencePiece directory opens");
+    if (!m) return;
+    const GGUFHeader *h = src_model_header(m);
+    const char *tm = gguf_meta_str(h, "tokenizer.ggml.model");
+    TEST_ASSERT(tm && strcmp(tm, "llama") == 0, "model llama");
+    TEST_ASSERT_EQ(gguf_meta_array_count(h, "tokenizer.ggml.tokens"), 8u, "tokens padded to vocab_size");
+    const float *sc = (const float *)gguf_meta_array_data(h, "tokenizer.ggml.scores", NULL);
+    const int32_t *tt = (const int32_t *)gguf_meta_array_data(h, "tokenizer.ggml.token_type", NULL);
+    TEST_ASSERT(sc && sc[2] == -1.5f && sc[6] == -10000.0f, "scores, padding -10000");
+    TEST_ASSERT(tt && tt[0] == 2 && tt[1] == 3 && tt[2] == 1 && tt[3] == 1 && tt[6] == 5,
+                "types: unknown, control, normal, user-defined read as normal, unused");
+    TEST_ASSERT(tt && tt[5] == 3, "added <|x|> looks special: control");
+    TEST_ASSERT_EQ(gguf_meta_u32(h, "tokenizer.ggml.bos_token_id", 99), 1u, "bos from config.json");
+    src_model_close(m);
+    /* A truncated protobuf is refused. */
+    write_file(dir, "tokenizer.model", buf, n - 3);
+    m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "truncated tokenizer.model refused");
+}
+
 static void test_refusals(void) {
     const char *dir = make_dir("davros_st_bad");
     write_text(dir, "config.json", k_config);
@@ -320,6 +371,13 @@ static void test_refusals(void) {
     memcpy(p, "\"bloom\"", 7);
     write_text(dir, "config.json", cfg);
     TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "unknown model_type refused");
+    /* A config whose expert count exceeds the layer table. */
+    snprintf(cfg, sizeof(cfg), "%s", k_config);
+    p = strstr(cfg, "\"tie_word_embeddings\"");
+    memmove(p + 40, p, strlen(p) + 1);
+    memcpy(p, "\"num_experts\":2,\"num_experts_per_tok\":3,", 40);
+    write_text(dir, "config.json", cfg);
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "num_experts_per_tok > num_experts refused");
     write_text(dir, "config.json", "{\"model_type\":\"llama\",\"hidden_size\":4}");
     TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "incomplete config refused");
     write_text(dir, "config.json", "[1]");
@@ -333,6 +391,7 @@ int main(void) {
     RUN_TEST(test_hf_directory);
     RUN_TEST(test_llama_permute);
     RUN_TEST(test_shards);
+    RUN_TEST(test_sentencepiece);
     RUN_TEST(test_refusals);
     TEST_SUMMARY();
 }
