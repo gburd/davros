@@ -48,6 +48,12 @@ gpt_oss and the bert and nomic_bert embedding models; any other is refused with 
 still be converted to GGUF with llama.cpp. A BF16 directory holds two bytes a weight: quantize it to
 GGUF for a smaller, faster model.
 
+A llama-family directory (llama, mistral, mixtral) takes more memory than its GGUF: the GGUF
+stores attn_q and attn_k with their rows reordered, so davros keeps a reordered copy of those two
+matrices for the model's life. For SmolLM2-1.7B in BF16 that is about 390 MB (peak RSS 10.07 GB
+from the directory, 9.67 GB from the BF16 GGUF). The F16 and F32 kernels read that copy in place,
+so it cannot be dropped after loading.
+
 ## Older releases
 
 v0.1.0 and v0.2.0 were released as Project Zero (binary `pz`, then `adaptive_ai_engine` in 0.1.0)
