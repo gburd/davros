@@ -15,7 +15,7 @@ static const char OPENAPI_JSON_1[] =
   "\"info\":{\"title\":\"davros API\",\"version\":\"1.0.0\","
     "\"description\":\"OpenAI-compatible local inference API.\"},"
   "\"paths\":{"
-    "\"/v1/models\":{\"get\":{\"summary\":\"List available models (with context length, layer/dim metadata and a vision flag)\","
+    "\"/v1/models\":{\"get\":{\"summary\":\"List available models (with context length, layer/dim metadata, a vision flag and the source kind: gguf or safetensors)\","
       "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
     "\"/v1/config\":{\"get\":{\"summary\":\"Server generation defaults, valid ranges and feature flags (drives the web UI)\","
       "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"

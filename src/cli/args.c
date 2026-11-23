@@ -22,7 +22,10 @@ void print_usage(const char *prog_name) {
            "flags given here override them. --no-config ignores both.\n");
 
     printf("\nModel & Generation:\n");
-    printf("  --model <path>      Path to the .bin/.gguf model file (required)\n");
+    printf("  --model <path>      Path to the .bin/.gguf model file, or a Hugging Face model\n");
+    printf("                      directory (config.json + *.safetensors + tokenizer.json:\n");
+    printf("                      llama, mistral, mixtral, qwen2, qwen3, qwen3_moe, gemma2,\n");
+    printf("                      gemma3, phi3, gpt_oss, bert, nomic_bert) (required)\n");
     printf("  --tokenizer <path>  Path to the tokenizer.bin file (optional for GGUF)\n");
     printf("  --prompt <string>   Initial prompt string (optional, starts REPL if omitted)\n");
     printf("  --temperature <val> Temperature for sampling (default: 0.7)\n");

@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-22 — Hugging Face safetensors directories as model sources (wip/w3-src, ROADMAP 5.10)
+
+- `include/core/src_tensor.h`: `SrcModel` (a .gguf or an HF directory) presented as the GGUF
+  convert_hf_to_gguf.py would write: a GGUF-shaped `GGUFHeader` (`src_model_header`), tensors as
+  `SrcTensor {name, dtype, n_dims, dims[4], data, size_bytes}` (`src_model_tensor`). The loader
+  (`load_gguf_model`) and the fit-mode quantizer read models through it. `LoadedModel` /
+  `DraftModel` hold `SrcModel *src` instead of a `MappedFile`.
+- `core/safetensors.c`: header parser (trust boundary: 100 MB cap, overflow-checked shapes and
+  ranges, F32/F16/BF16, U8 for MXFP4, I64 skipped). `core/src_model.c`: plumbing, GGUF backend.
+  `core/hf_config.c`: config.json -> `<arch>.*` keys per converter class, HF -> GGUF names,
+  norms/1-D as F32, llama q/k permute, rope_freqs (llama3), expert stacking (qwen3_moe,
+  mixtral), Gemma norm +1 and vocab trim, Phi-3 LongRoPE tables, GPT-OSS MXFP4 repack and
+  gate/up de-interleave, BERT/nomic names and pooling. `tokenizer/hf_tokenizer.c`:
+  tokenizer.ggml.* from tokenizer.json (BPE, WordPiece) or tokenizer.model (SentencePiece
+  protobuf); the BPE pre-tokenizer is named from the split regex, not llama.cpp's id hash.
+- Data that is copied: permuted q/k, stacked experts, MXFP4 blocks, F32 norms, misaligned
+  matrices; everything else points into the mapped shards (so BF16 runs with the GGUF path's
+  BF16 handling, unchanged).
+- Check: `tools/src_compare.c` (`make src-compare`) compares headers key by key and tensor by
+  tensor, tokenizer ids on 8 texts, and greedy logits; `tests/e2e_safetensors.sh`.
 ### 2026-11-23 — --engines priority check: the real bound (wip/fix-engprio)
 
 - What: `engine_for_job()` logs a `[route]` debug line per pick (`--log-level debug`);

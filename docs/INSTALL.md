@@ -29,6 +29,25 @@ The archive holds `davros`, `LICENSE`, `README.md` and `CHANGELOG.md`. Quantized
 an AVX2 CPU (Haswell, 2013+); BitNet ternary runs on any x86-64-v2 CPU, and AVX-512/VNNI is used
 automatically when present.
 
+## Hugging Face models
+
+`--model` also takes a Hugging Face model directory as downloaded from the hub (`config.json`,
+`model.safetensors` or the `model-*-of-*.safetensors` shards with `model.safetensors.index.json`,
+and `tokenizer.json` with `tokenizer_config.json`, or `tokenizer.model`). davros reads it as the
+GGUF that llama.cpp's `convert_hf_to_gguf.py` writes for it, so the model runs the same as that
+GGUF, with no conversion step:
+
+```bash
+./davros --model ~/models/SmolLM2-1.7B-Instruct --prompt "What is the capital of France?"
+./davros --model ~/models/SmolLM2-1.7B-Instruct --server      # /v1/models reports "source": "safetensors"
+```
+
+Weights may be BF16, F16 or F32 (GPT-OSS: its MXFP4 experts). The architectures read so far are
+llama (SmolLM2, Llama 3.x), mistral, mixtral, qwen2, qwen3, qwen3_moe, gemma2, gemma3, phi3,
+gpt_oss and the bert and nomic_bert embedding models; any other is refused with a message, and can
+still be converted to GGUF with llama.cpp. A BF16 directory holds two bytes a weight: quantize it to
+GGUF for a smaller, faster model.
+
 ## Older releases
 
 v0.1.0 and v0.2.0 were released as Project Zero (binary `pz`, then `adaptive_ai_engine` in 0.1.0)

@@ -8,6 +8,7 @@
 #include "backend/cpu_backend.h"
 #include "distributed/dist_plan.h"
 #include "kv_cache/kv_strategy.h"
+#include "core/src_tensor.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -27,16 +28,8 @@ static void parse_device(const char *device, char *name, size_t cap, int *index)
     *index = colon ? atoi(colon + 1) : -1;
 }
 
-static size_t file_bytes(const char *path) {
-    size_t bytes = 0;
-    FILE *f = fopen(path, "rb");
-    if (f && fseek(f, 0, SEEK_END) == 0) {
-        long sz = ftell(f);
-        bytes = sz > 0 ? (size_t)sz : 0;
-    }
-    if (f) fclose(f);
-    return bytes;
-}
+/* The model's bytes: a .gguf's size, or a Hugging Face directory's shards. */
+static size_t file_bytes(const char *path) { return src_path_bytes(path); }
 
 /* Halves the context until the accelerator part's KV (per_pos bytes per
  * position per slot, as the backend reports it) and its share of the
