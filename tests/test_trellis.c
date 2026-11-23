@@ -23,6 +23,7 @@
 #include "core/sha256.h"
 #include "math/matmul_trellis.h"
 #include "memory/aligned_alloc.h"
+#include "quant/lamq_artifact.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
 #include "threading/thread_pool.h"
@@ -397,6 +398,53 @@ static void test_ldlq(void) {
     free(x); free(w); free(h); free(hd);
 }
 
+/* tests/assets/lamq_tiny: an opgraph-packed-1 file LookAtMyQuant's own
+ * compiler_artifact.write_artifact wrote (tools/trellis_ref.py): one matrix
+ * of two row groups (k 2 and 3, interleaved rows, the second with its own
+ * table).  davros reads it without re-encoding: the decoded rows equal
+ * decode_rotated's bytes, W x equals LookAtMyQuant's product, and the
+ * DV_TRELLIS round trip keeps it. */
+static void test_lamq_artifact(void) {
+    LamqArtifact a;
+    TEST_ASSERT(lamq_open(&a, "tests/assets/lamq_tiny", 1) == TN_OK, "lamq_open");
+    TEST_ASSERT(a.n_matrices == 1 && a.n_unsupported == 0, "one grouped trellis matrix");
+    if (a.n_matrices != 1) { lamq_close(&a); return; }
+    const TrMatrix *m = &a.mat[0].m;
+    TEST_ASSERT(strcmp(a.mat[0].name, "model.layers.0.mlp.up_proj.weight") == 0, "its name");
+    TEST_ASSERT(m->n == TR_REF_LAMQ_N && m->d == TR_REF_LAMQ_D && m->n_groups == 2, "its shape");
+    float dec[TR_REF_LAMQ_D * TR_REF_LAMQ_N];
+    for (int g = 0; g < m->n_groups; g++)
+        for (int r = 0; r < m->g[g].rows; r++)
+            tr_decode_row(m, g, r, dec + (size_t)m->g[g].row_map[r] * m->n);
+    uint32_t bits[TR_REF_LAMQ_D * TR_REF_LAMQ_N];
+    memcpy(bits, dec, sizeof(bits));
+    TEST_ASSERT(fnv_u32(bits, TR_REF_LAMQ_D * TR_REF_LAMQ_N) == tr_ref_lamq_decoded_fnv,
+                "decoded rows equal compiler_artifact.decode_rotated, bit for bit");
+    float x[TR_REF_LAMQ_N], y[TR_REF_LAMQ_D];
+    gauss(x, TR_REF_LAMQ_N, 32u);
+    TEST_ASSERT(tr_matmul(y, x, m, 1, NULL) == 0, "GEMV on the file's matrix");
+    double worst = 0.0;
+    for (int r = 0; r < TR_REF_LAMQ_D; r++) {
+        const double e = fabs(y[r] - tr_ref_lamq_y[r]) / (1.0 + fabs(tr_ref_lamq_y[r]));
+        if (e > worst) worst = e;
+    }
+    TEST_ASSERT(worst < 1e-5, "W x equals LookAtMyQuant's (hadamard(n) diag(s) x, float64)");
+    const size_t bytes = tr_tensor_bytes(m);
+    void *blob = malloc(bytes);
+    tr_tensor_write(m, blob);
+    TrMatrix p;
+    size_t sz;
+    float y2[TR_REF_LAMQ_D];
+    TEST_ASSERT(tr_tensor_parse(&p, "lamq", blob, bytes, TR_REF_LAMQ_N, TR_REF_LAMQ_D, &sz) == TN_OK,
+                "as a DV_TRELLIS tensor");
+    tr_matmul(y2, x, &p, 1, NULL);
+    TEST_ASSERT(memcmp(y, y2, sizeof(y)) == 0, "the DV_TRELLIS copy gives the same product");
+    free(blob);
+    lamq_close(&a);
+    LamqArtifact b;
+    TEST_ASSERT(lamq_open(&b, "tests/assets", 1) != TN_OK, "a directory without a manifest is refused");
+}
+
 static void test_gemv_encode(void) {
     ThreadPool *tp = threadpool_create(4);
     double err[5] = { 0 };
@@ -424,5 +472,6 @@ int main(void) {
     RUN_TEST(test_groups);
     RUN_TEST(test_gguf_type);
     RUN_TEST(test_ldlq);
+    RUN_TEST(test_lamq_artifact);
     TEST_SUMMARY();
 }

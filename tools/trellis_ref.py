@@ -16,6 +16,10 @@ libm), so only results are stored:
   each row's path cost (float32, recomputed from the states as torch's search sums it) and a
   hash of its states;
 - packing: compiler_artifact.pack_trellis of those states, hashed;
+- an opgraph-packed-1 artifact (compiler_artifact.encode_entry + write_artifact) of one
+  grouped matrix, two row groups of k = 2 and 3 with interleaved rows, the second with a table
+  of its own, written to tests/assets/lamq_tiny/ (argv[2]); its decode_rotated bytes hashed and
+  W x for a Gaussian x (H diag(s) from opgraph.codes.hadamard), in float64;
 - LDLQ: opgraph.codes.ldlq_words (RowTrellisCode width 16, look 8, input-only rotation) on a
   Gaussian W with H = X^T X (X Gaussian with column scales, H rounded to float32 as the C test
   holds it), the R_in signs replaced by tr_signs_from_seed's: the H-weighted error and the
@@ -116,6 +120,8 @@ def main():
           + f"      0x{fnv(np.asarray(packed).reshape(-1).tolist()):016x}ull }},\n")
     w("};\n\n")
     ldlq(w, C, torch)
+    if len(sys.argv) > 2:
+        tiny_artifact(w, C, A, torch, np, sys.argv[2])
 
 
 LDLQ_N, LDLQ_D, LDLQ_T = 160, 8, 96
@@ -147,6 +153,36 @@ def ldlq(w, C, torch):
         w(",\n        ".join("{ " + ", ".join(str(int(x)) for x in st[r].tolist()) + " }" for r in range(d)))
         w(" } },\n")
     w("};\n")
+
+
+def tiny_artifact(w, C, A, torch, np, out):
+    """A two-group opgraph-packed-1 matrix and its product with x."""
+    d, n = 8, 96
+    W = torch.tensor(gauss(31, d * n), dtype=torch.float64).reshape(d, n)
+    rows = [[0, 2, 4, 6], [1, 3, 5, 7]]
+    bits = [2, 3]
+    tabs = [C.trellis_values(12, 2, 256).float(), (C.trellis_values(12, 3, 256) * 0.5).float()]
+    states = torch.zeros(d, n, dtype=torch.long)
+    scales = torch.zeros(d, dtype=torch.float32)
+    for g in range(2):
+        X = W[rows[g]]
+        s = X.pow(2).mean(1).sqrt()
+        st = C.viterbi(X / s[:, None], tabs[g].double(), 12, bits[g], start=torch.zeros(len(rows[g]), dtype=torch.long))
+        states[rows[g]] = st + g * 4096
+        scales[rows[g]] = s.float()
+    signs = np.array([-1 if b else 1 for b in splitmix_signs(n, 7)], dtype=np.int8)
+    entry = {"states": states.numpy(), "scales": scales.numpy(), "in_seed": 0,
+             "table": torch.cat(tabs).numpy(),
+             "row_groups": [{"rows": np.array(rows[g]), "bits": bits[g], "table_index": g} for g in range(2)]}
+    tensors, meta = A.encode_entry("model.layers.0.mlp.up_proj.weight", entry, signs=signs)
+    A.write_artifact(out, tensors, {"matrices": {"model.layers.0.mlp.up_proj.weight": meta}, "dense": []})
+    Wr = A.decode_rotated(tensors, meta)
+    x = torch.tensor(gauss(32, n), dtype=torch.float64)
+    R = C.hadamard(n) * torch.tensor(signs, dtype=torch.float64)[None, :]
+    y = torch.tensor(Wr, dtype=torch.float64) @ (R @ x)
+    w(f"#define TR_REF_LAMQ_D {d}\n#define TR_REF_LAMQ_N {n}\n")
+    w(f"static const unsigned long long tr_ref_lamq_decoded_fnv = 0x{fnv(np.ascontiguousarray(Wr).view(np.uint32).reshape(-1).tolist()):016x}ull;\n")
+    w("static const double tr_ref_lamq_y[TR_REF_LAMQ_D] = { " + ", ".join(f"{float(v):.17g}" for v in y) + " };\n")
 
 
 if __name__ == "__main__":

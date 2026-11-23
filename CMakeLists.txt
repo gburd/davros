@@ -541,6 +541,7 @@ set(BRAND_SOURCES
 )
 
 set(QUANT_SOURCES
+    src/quant/lamq_artifact.c
     src/quant/rht.c
     src/quant/trellis.c
     src/quant/trellis_enc.c
