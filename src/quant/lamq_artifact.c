@@ -77,47 +77,12 @@ static int want(const LTensor *t, const char *dtype, long long d0, long long d1)
     return !strcmp(t->dtype, dtype) && t->shape[0] == d0 && (d1 < 0 ? t->ndim == 1 : t->ndim == 2 && t->shape[1] == d1);
 }
 
-/* One grouped matrix into m; the converted sign bits and row maps go to
- * *own (grown).  0, 1 when it is not all trellis (skipped), -1 on error. */
-static int grouped(const JsonValue *mat, const char *name, const JsonValue *tensors,
-                   const MappedFile *blob, int verify, TrMatrix *m, unsigned char **own,
-                   size_t *own_len) {
-    const JsonValue *shape = json_value_get(mat, "shape"), *groups = json_value_get(mat, "groups");
-    const JsonValue *sname = json_value_get(mat, "signs");
-    if (!shape || shape->type != JV_ARR || shape->n != 2 || !groups || groups->type != JV_ARR ||
-        !sname || sname->type != JV_STR)
-        return fail("malformed grouped matrix", name);
-    const long long d = num(&shape->v[0]), n = num(&shape->v[1]);
-    if (d <= 0 || n <= 0 || groups->n < 1 || groups->n > TR_MAX_GROUPS)
-        return fail("bad matrix shape or group count", name);
-    for (int g = 0; g < groups->n; g++)
-        if (!json_value_is_str(json_value_get(&groups->v[g], "kind"), "trellis")) return 1;
-    memset(m, 0, sizeof(*m));
-    m->n = (int)n;
-    m->d = (int)d;
-    m->n_groups = groups->n;
-    /* What this matrix adds to *own: sign bits, then each group's row map. */
-    size_t add = sizeof(uint32_t) * (size_t)((n + 31) / 32);
-    for (int g = 0; g < groups->n; g++) add += sizeof(int32_t) * (size_t)num(json_value_get(&groups->v[g], "rows"));
-    unsigned char *grown = realloc(*own, *own_len + add);
-    if (!grown) return fail("out of memory", name);
-    *own = grown;
-    /* Offsets, not pointers: *own may move again; lamq_open fixes them up. */
-    const size_t base = *own_len;
-    *own_len += add;
-    LTensor st;
-    if (tensor(tensors, sname->s, blob, verify, &st) != 0) return -1;
-    if (!want(&st, "I8", n, -1)) return fail("signs must be I8 [columns]", name);
-    uint32_t *sb = (uint32_t *)(grown + base);
-    memset(sb, 0, sizeof(uint32_t) * (size_t)((n + 31) / 32));
-    for (long long j = 0; j < n; j++) {
-        const signed char s = (signed char)st.p[j];
-        if (s != 1 && s != -1) return fail("a sign is not +-1", name);
-        if (s < 0) sb[j >> 5] |= 1u << (j & 31);
-    }
-    m->sign_bits = (const uint32_t *)(uintptr_t)base;
-    size_t at = base + sizeof(uint32_t) * (size_t)((n + 31) / 32);
-    long long total = 0;
+/* The groups of one grouped matrix (rows already checked to sum to d):
+ * their tensors into m->g and their row maps into grown at offset at.
+ * seen[d] marks rows already placed. 0, or -1 on error. */
+static int group_rows(const JsonValue *groups, const char *name, const JsonValue *tensors,
+                      const MappedFile *blob, int verify, TrMatrix *m, unsigned char *grown,
+                      size_t at, long long d, long long n, unsigned char *seen) {
     for (int g = 0; g < groups->n; g++) {
         const JsonValue *gv = &groups->v[g];
         const JsonValue *key = json_value_get(gv, "key");
@@ -141,6 +106,8 @@ static int grouped(const JsonValue *mat, const char *name, const JsonValue *tens
         const uint32_t *src = (const uint32_t *)rt.p;
         for (long long i = 0; i < rows; i++) {
             if (src[i] >= (uint32_t)d) return fail("row index outside the matrix", name);
+            if (seen[src[i]]) return fail("a row is in two groups", name);
+            seen[src[i]] = 1;
             map[i] = (int32_t)src[i];
         }
         TrGroup *gr = &m->g[g];
@@ -151,10 +118,69 @@ static int grouped(const JsonValue *mat, const char *name, const JsonValue *tens
         gr->table = (const float *)tt.p;
         gr->row_map = (const int32_t *)(uintptr_t)at;
         at += sizeof(int32_t) * (size_t)rows;
-        total += rows;
     }
-    if (total != d) return fail("groups do not cover the matrix rows", name);
     return 0;
+}
+
+/* One grouped matrix into m; the converted sign bits and row maps go to
+ * *own (grown).  0, 1 when it is not all trellis (skipped), -1 on error. */
+static int grouped(const JsonValue *mat, const char *name, const JsonValue *tensors,
+                   const MappedFile *blob, int verify, TrMatrix *m, unsigned char **own,
+                   size_t *own_len) {
+    const JsonValue *shape = json_value_get(mat, "shape"), *groups = json_value_get(mat, "groups");
+    const JsonValue *sname = json_value_get(mat, "signs");
+    if (!shape || shape->type != JV_ARR || shape->n != 2 || !groups || groups->type != JV_ARR ||
+        !sname || sname->type != JV_STR)
+        return fail("malformed grouped matrix", name);
+    const long long d = num(&shape->v[0]), n = num(&shape->v[1]);
+    /* d rows of n columns index int32 row maps and int columns: bound both
+     * before any size below is computed from them. */
+    if (d <= 0 || n <= 0 || d > INT32_MAX || n > INT32_MAX || groups->n < 1 ||
+        groups->n > TR_MAX_GROUPS)
+        return fail("bad matrix shape or group count", name);
+    for (int g = 0; g < groups->n; g++)
+        if (!json_value_is_str(json_value_get(&groups->v[g], "kind"), "trellis")) return 1;
+    memset(m, 0, sizeof(*m));
+    m->n = (int)n;
+    m->d = (int)d;
+    m->n_groups = groups->n;
+    /* What this matrix adds to *own: sign bits, then each group's row map.
+     * Every group's rows are checked here, before they size the buffer the
+     * loop below writes: 1..d each, d in all. */
+    size_t add = sizeof(uint32_t) * (size_t)((n + 31) / 32);
+    long long sum_rows = 0;
+    for (int g = 0; g < groups->n; g++) {
+        const long long r = num(json_value_get(&groups->v[g], "rows"));
+        if (r <= 0 || r > d) return fail("a group's row count is outside the matrix", name);
+        sum_rows += r;
+        add += sizeof(int32_t) * (size_t)r;
+    }
+    if (sum_rows != d) return fail("groups do not cover the matrix rows", name);
+    unsigned char *grown = realloc(*own, *own_len + add);
+    if (!grown) return fail("out of memory", name);
+    *own = grown;
+    /* Offsets, not pointers: *own may move again; lamq_open fixes them up. */
+    const size_t base = *own_len;
+    *own_len += add;
+    LTensor st;
+    if (tensor(tensors, sname->s, blob, verify, &st) != 0) return -1;
+    if (!want(&st, "I8", n, -1)) return fail("signs must be I8 [columns]", name);
+    uint32_t *sb = (uint32_t *)(grown + base);
+    memset(sb, 0, sizeof(uint32_t) * (size_t)((n + 31) / 32));
+    for (long long j = 0; j < n; j++) {
+        const signed char s = (signed char)st.p[j];
+        if (s != 1 && s != -1) return fail("a sign is not +-1", name);
+        if (s < 0) sb[j >> 5] |= 1u << (j & 31);
+    }
+    m->sign_bits = (const uint32_t *)(uintptr_t)base;
+    size_t at = base + sizeof(uint32_t) * (size_t)((n + 31) / 32);
+    /* Each row in exactly one group (the sum is checked above, duplicates
+     * in group_rows). */
+    unsigned char *seen = calloc((size_t)d, 1);
+    if (!seen) return fail("out of memory", name);
+    const int rc = group_rows(groups, name, tensors, blob, verify, m, grown, at, d, n, seen);
+    free(seen);
+    return rc;
 }
 
 void lamq_close(LamqArtifact *a) {

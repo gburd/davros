@@ -19,6 +19,9 @@
  *     a Gaussian matrix falls with k.
  */
 #include "test_harness.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include "core/gguf_reader.h"
 #include "core/sha256.h"
 #include "math/matmul_trellis.h"
@@ -447,6 +450,66 @@ static void test_lamq_artifact(void) {
     TEST_ASSERT(lamq_open(&b, "tests/assets", 1) != TN_OK, "a directory without a manifest is refused");
 }
 
+/* A copy of tests/assets/lamq_tiny with its manifest's text `from`
+ * replaced by `to`, in a fresh directory under $TMPDIR: lamq_open must
+ * refuse it (review F3: a bad group row count sized a buffer before it was
+ * checked). */
+static void lamq_mutant_refused(const char *from, const char *to, const char *what) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[512], path[600];
+    snprintf(dir, sizeof(dir), "%s/davros_lamq_XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) { TEST_ASSERT(0, "mkdtemp"); return; }
+    FILE *f = fopen("tests/assets/lamq_tiny/artifact.json", "rb");
+    char text[8192];
+    size_t n = f ? fread(text, 1, sizeof(text) - 1, f) : 0;
+    if (f) fclose(f);
+    text[n] = '\0';
+    char *at = strstr(text, from);
+    TEST_ASSERT(at != NULL, what);
+    if (!at) return;
+    snprintf(path, sizeof(path), "%s/artifact.json", dir);
+    f = fopen(path, "wb");
+    fwrite(text, 1, (size_t)(at - text), f);
+    fputs(to, f);
+    fputs(at + strlen(from), f);
+    fclose(f);
+    snprintf(path, sizeof(path), "%s/weights.bin", dir);
+    FILE *in = fopen("tests/assets/lamq_tiny/weights.bin", "rb"), *out = fopen(path, "wb");
+    TEST_ASSERT(in && out, "copy the blob");
+    if (in && out) {
+        char buf[4096];
+        size_t k;
+        while ((k = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, k, out);
+    }
+    if (in) fclose(in);
+    if (out) fclose(out);
+    /* verify 0: the checksums would catch some mutants before the bound
+     * checks do, and a converter may skip them on a trusted file. */
+    LamqArtifact a;
+    TEST_ASSERT(lamq_open(&a, dir, 0) != TN_OK, what);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/artifact.json", dir);
+    unlink(path);
+    rmdir(dir);
+}
+
+static void test_lamq_refused(void) {
+    /* Group 0 has "rows": 4 of the matrix's 8. */
+    lamq_mutant_refused("\"rows\":4,\"start_state\"", "\"rows\":-1,\"start_state\"",
+                        "a negative group row count is refused");
+    /* Group 1 negative: the old reader sized the row-map buffer from the
+     * sum (one row short), then wrote group 0's map past it. */
+    lamq_mutant_refused("g1\",\"kind\":\"trellis\",\"padded_columns\":96,\"rows\":4",
+                        "g1\",\"kind\":\"trellis\",\"padded_columns\":96,\"rows\":-1",
+                        "a negative row count in a later group is refused (no overflow)");
+    lamq_mutant_refused("\"rows\":4,\"start_state\"", "\"rows\":4000000,\"start_state\"",
+                        "a group larger than the matrix is refused");
+    lamq_mutant_refused("\"rows\":4,\"start_state\"", "\"rows\":3,\"start_state\"",
+                        "groups that do not cover every row are refused");
+    lamq_mutant_refused("\"shape\":[8,96]", "\"shape\":[8,99999999999]",
+                        "a column count past int is refused");
+}
+
 /* --quantize --type TR<k>: which tensors get a trellis code. */
 static void test_mix(void) {
     int ft = -1;
@@ -507,6 +570,7 @@ int main(void) {
     RUN_TEST(test_gguf_type);
     RUN_TEST(test_ldlq);
     RUN_TEST(test_lamq_artifact);
+    RUN_TEST(test_lamq_refused);
     RUN_TEST(test_mix);
     TEST_SUMMARY();
 }
