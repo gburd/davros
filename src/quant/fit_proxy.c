@@ -55,6 +55,15 @@ double fit_proxy_rel(int type, const float *x, int64_t nrow, int64_t ncol, const
     return den > 0 ? num / den : 0;
 }
 
+void fit_proxy_monotone(FitItem *x) {
+    /* With a few columns of huge importance (Qwen2.5's ffn_down inputs),
+     * an importance-aware Q2_K can fit those columns exactly and score
+     * below Q3_K or Q6_K, which the measured KL does not bear out.
+     * Options are cheapest first. */
+    for (int o = x->n_opt - 2; o >= 0; o--)
+        if (x->opt[o].loss < x->opt[o + 1].loss) x->opt[o].loss = x->opt[o + 1].loss;
+}
+
 typedef struct {
     FitItems *it;
     const SrcModel *m;
@@ -122,6 +131,7 @@ static void proxy_task(void *arg, int tid, int start, int end) {
             if (rel < 0) j->failed = 1;
             x->opt[o].loss = rel < 0 ? 0 : rel * prior;
         }
+        fit_proxy_monotone(x);
         free(rows);
         free(w);
     }

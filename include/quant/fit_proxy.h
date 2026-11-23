@@ -18,7 +18,8 @@
  * LookAtMyQuant measured for the same matrices at the code of the same bits
  * (tools/fit_priors.py, src/quant/fit_priors.inc).  A tensor with no
  * importance weights (the token embedding, the output head) uses 1 for
- * every column and the embedding prior.
+ * every column and the embedding prior.  The losses are then made
+ * non-increasing in the type's size (a cheaper type never scores better).
  *
  * shortcut: rel is estimated on at most FIT_PROXY_ROWS evenly spaced rows
  * of each tensor (whole experts: the first rows of each); upgrade to every
@@ -43,5 +44,9 @@ double fit_proxy_prior(const char *name, int n_layers);
 /* rel of `type` on nrow x ncol F32 rows (weights w, NULL for ones); -1 when
  * the type does not fit.  Exposed for tests. */
 double fit_proxy_rel(int type, const float *x, int64_t nrow, int64_t ncol, const float *w);
+
+/* Raises each option's loss to at least that of the next dearer option, so
+ * a cheaper type never scores better (fit_proxy_losses calls it). */
+void fit_proxy_monotone(FitItem *x);
 
 #endif /* DAVROS_QUANT_FIT_PROXY_H */

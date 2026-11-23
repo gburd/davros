@@ -106,6 +106,15 @@ static void test_proxy_rel(void) {
     TEST_ASSERT(qw > 0 && qw != q4, "importance weights change the error");
     TEST_ASSERT(fit_proxy_prior("blk.0.attn_k.weight", 32) > fit_proxy_prior("blk.0.attn_output.weight", 32),
                 "attn_k matters more than attn_output (LookAtMyQuant's SmolLM2)");
+    /* Qwen2.5-1.5B's blk.1.ffn_down: Q2_K 3.5e-5 below Q3_K 1.3e-3. */
+    FitItem it;
+    memset(&it, 0, sizeof(it));
+    double l[4] = { 3.5e-5, 1.3e-3, 1.8e-6, 0 };
+    it.n_opt = 4;
+    for (int o = 0; o < 4; o++) it.opt[o].loss = l[o];
+    fit_proxy_monotone(&it);
+    TEST_ASSERT(it.opt[0].loss == 1.3e-3 && it.opt[1].loss == 1.3e-3 && it.opt[2].loss == 1.8e-6 &&
+                it.opt[3].loss == 0, "a cheaper type never scores better");
     free(x);
 }
 
@@ -114,6 +123,11 @@ static void plan_and_check(SrcModel *m) {
     TEST_ASSERT(fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, -1) == 0, "items built");
     TEST_ASSERT(it.n == 8 && it.tied, "8 items, tied embedding");
     TEST_ASSERT(fit_proxy_losses(&it, m, NULL, NULL) == 0, "proxy losses");
+    int mono = 1;
+    for (int i = 0; i < it.n; i++)
+        for (int o = 0; o + 1 < it.items[i].n_opt; o++)
+            mono &= it.items[i].opt[o].loss >= it.items[i].opt[o + 1].loss;
+    TEST_ASSERT(mono, "losses never rise with the type's size");
     uint64_t cost[2], small[2] = { 0, 0 }, big[2] = { 0, 0 };
     double loss_small, loss_big;
     /* Cheapest options: Q2_K everywhere but the embedding (floor Q6_K). */
