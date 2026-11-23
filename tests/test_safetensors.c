@@ -79,7 +79,7 @@ static void test_hostile_headers(void) {
     TEST_ASSERT(parse_json("[1,2]", 0) != TN_OK, "non-object header refused");
     TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]", 8) != TN_OK,
                 "truncated JSON refused");
-    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"I64\",\"shape\":[1],\"data_offsets\":[0,8]}}", 8) != TN_OK,
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[0,4]}}", 4) != TN_OK,
                 "unsupported dtype refused");
     TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,8]}}", 8) != TN_OK,
                 "range shorter than the shape refused");
