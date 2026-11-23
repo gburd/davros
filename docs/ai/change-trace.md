@@ -18,6 +18,7 @@
   SmolLM2-135M, 3 on SmolLM2-1.7B, 6 each on Llama-3.2-1B and Qwen3-0.6B, with and without
   imatrices (llama-imatrix's GGUF and .dat, and davros's own); test_kquant (golden SHA-256s
   from llama.cpp), test_imatrix, tests/e2e_quantize.sh.
+
 ### 2026-11-22 — Disk KV checkpoints: review fixes (wip/w2-io)
 
 - `kv_store_setup` turns the store off with device parts (`ctx->n_parts`), with a notice.
@@ -333,6 +334,7 @@
   95/343/1057. Both builds `-dirty`; what was uncommitted is not recorded.
   Report docs/reports/serve-l4-cuda-2026-11-21.md, data benchmark_results/serve_cuda_2026-11-21.
 - tools/bench_serve.py: a `davros-cuda` server kind.
+
 ### 2026-11-21 — Files through libxtc, disk KV checkpoints, a multi-turn REPL (wip/w2-io)
 
 - ROADMAP 2.12: `runtime/file_io.c` (whole-file read and atomic replace with xtc_fs + xtc_aio)

@@ -14,6 +14,7 @@
 - Fix: the slots hold indices into the array.
 - Prevention: never keep a pointer into an array a later call can realloc; keep an index,
   or build the array fully before taking pointers.
+
 ### 2026-11-22 — disk KV checkpoints: GPU rows, a name-only key, a text seam
 
 - wip/w2-io review: three ways a `--kv-disk-dir` checkpoint gave a request KV that was not
