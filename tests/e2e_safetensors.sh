@@ -51,10 +51,11 @@ start_server() {   # model; 0 when /health answers
     done
     return 1
 }
-chat() {   # -> assistant content
+chat() {   # -> reasoning (a thinking model's, e.g. Qwen3) and assistant content
     curl -s -X POST "$URL/v1/chat/completions" -H "Content-Type: application/json" \
         -d '{"messages":[{"role":"user","content":"Name three colors."}],"max_tokens":24,"temperature":0}' \
-        | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
+        | "$PY" -c 'import json,sys; m=json.load(sys.stdin)["choices"][0]["message"]
+print(m.get("reasoning_content") or "", m["content"])'
 }
 
 # 1. CLI: same greedy text.
@@ -76,7 +77,7 @@ if start_server "$HF/"; then
         || fail "/v1/models of the GGUF has no source gguf"
     cb=$(chat)
     stop_server
-    [ -n "$ca" ] && [ "$ca" = "$cb" ] && pass "server: same chat completion" \
+    [ -n "${ca// /}" ] && [ "$ca" = "$cb" ] && pass "server: same chat completion" \
         || fail "server: directory '$ca' vs GGUF '$cb'"
 else
     fail "server starts on a directory: $(tail -3 "$TMP/server.log")"
