@@ -21,6 +21,7 @@
   quant/trellis_hessian.c measures H through tn_imatrix_hook, a layer range at a time).
 - `quant/lamq_artifact.c`: opgraph-packed-1 grouped trellis matrices into TrMatrix
   (tests/assets/lamq_tiny, written by LookAtMyQuant's own code). No converter to GGUF yet.
+
 ### 2026-11-23 — HF directories: review fixes (wip/w3-src)
 
 - `src_model_id()`: the disk KV weights id from the SrcModel (GGUF: `kv_disk_file_id` of the

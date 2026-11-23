@@ -25,6 +25,7 @@
 - Fix: tokenize a bounded prefix of the text into a buffer sized to it; tn_simd_init() first;
   trh_collect refuses an input that saw no rows.
 - Prevention: a measurement that can silently see nothing checks that it saw something.
+
 ### 2026-11-23 — HF pre-tokenizer recognized by pieces, not as a whole
 
 - wip/w3-src review (F4): tokenizer.json's pre_tokenizer was named from its ByteLevel entry
