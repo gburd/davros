@@ -377,6 +377,10 @@ static size_t dtype_size(int dtype) { return dtype == GGUF_TYPE_F32 ? 4 : 2; }
 /* src_hf_shards callback: maps and parses one shard into m->shards. */
 static TernaryError open_one_shard(void *ud, const char *path) {
     SrcModel *m = (SrcModel *)ud;
+    if (!src_regular_file(path)) {
+        fprintf(stderr, "[hf] cannot read shard %s\n", path);
+        return TN_ERR_FILE_OPEN;
+    }
     TernaryError e = st_open(&m->shards[m->n_shards], path);
     if (e == TN_OK) m->bytes += m->shards[m->n_shards++].mf.size;
     return e;
@@ -409,7 +413,12 @@ static int meta_rope_scaling(SrcModel *m, const JsonValue *rs, const char *arch)
     if (!t) t = rs ? json_value_get(rs, "type") : NULL;
     if (!t || t->type != JV_STR) return 0;
     double factor = cfg_num(rs, "factor", 0.0);
-    if ((strcmp(t->s, "linear") == 0 || strcmp(t->s, "yarn") == 0) && factor > 0.0) {
+    if ((strcmp(t->s, "linear") == 0 || strcmp(t->s, "yarn") == 0) &&
+        (!(factor > 0.0) || !isfinite(factor))) {
+        fprintf(stderr, "[hf] rope_scaling %s needs a positive finite factor\n", t->s);
+        return -1;
+    }
+    if (strcmp(t->s, "linear") == 0 || strcmp(t->s, "yarn") == 0) {
         snprintf(k, sizeof(k), "%s.rope.scaling.type", arch);
         if (src_meta_str(m, k, t->s)) return -1;
         snprintf(k, sizeof(k), "%s.rope.scaling.factor", arch);
@@ -745,6 +754,13 @@ static TernaryError add_rope_freqs(SrcModel *m, const JsonValue *cfg, const HfSh
     const float lo = (float)cfg_num(rs, "low_freq_factor", 1.0);
     const float hi = (float)cfg_num(rs, "high_freq_factor", 4.0);
     const float old = (float)cfg_num(rs, "original_max_position_embeddings", 8192.0);
+    /* Llama3's formula divides by lo, hi, (hi - lo) and factor. */
+    if (!(factor > 0.0f) || !(lo > 0.0f) || !(hi > lo) || !(old > 0.0f) || !isfinite(factor) ||
+        !isfinite(hi) || !isfinite(old) || !isfinite(base) || !(base > 0.0f)) {
+        fprintf(stderr, "[hf] rope_scaling llama3 needs factor > 0, 0 < low_freq_factor < "
+                        "high_freq_factor and original_max_position_embeddings > 0 (finite)\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
     const int n = s->head_dim / 2;
     float *f = (float *)src_own(m, malloc((size_t)(n > 0 ? n : 1) * sizeof(float)));
     if (!f) return TN_ERR_OOM;
@@ -1104,7 +1120,22 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
                         "num_attention_heads, num_key_value_heads and vocab_size\n");
         return TN_ERR_INVALID_CONFIG;
     }
+    if (s->vocab > HF_MAX_VOCAB) {
+        fprintf(stderr, "[hf] config.json: vocab_size %ld is larger than davros reads (%ld)\n",
+                s->vocab, HF_MAX_VOCAB);
+        return TN_ERR_INVALID_CONFIG;
+    }
     return TN_OK;
+}
+
+/* vocab_size against the embedding: the tokenizer gets a token per id up
+ * to vocab_size, and ids past the embedding's rows have no vector. */
+static TernaryError check_vocab_rows(const SrcModel *m, const HfShape *s) {
+    const GGUFTensor *t = gguf_find_tensor(m->hdr, "token_embd.weight");
+    if (!t || t->n_dims != 2 || (uint64_t)s->vocab <= t->dims[1]) return TN_OK;
+    fprintf(stderr, "[hf] config.json: vocab_size %ld is larger than the embedding's %llu rows\n",
+            s->vocab, (unsigned long long)t->dims[1]);
+    return TN_ERR_INVALID_CONFIG;
 }
 
 TernaryError hf_config_build(SrcModel *m, const char *dir, const JsonValue *cfg) {
@@ -1125,6 +1156,7 @@ TernaryError hf_config_build(SrcModel *m, const char *dir, const JsonValue *cfg)
             e = add_tensor(m, &m->shards[i].e[j], &s, &x);
     if (e == TN_OK && x.e) e = stack_experts(m, &x);
     free(x.e);
+    if (e == TN_OK) e = check_vocab_rows(m, &s);
     if (e == TN_OK) e = add_rope_freqs(m, cfg, &s);
     if (e == TN_OK) e = write_meta(m, cfg, &s, dir);
     if (e == TN_OK && src_meta_u32(m, "general.file_type", file_type(m))) e = TN_ERR_INVALID_CONFIG;

@@ -16,6 +16,7 @@
  * owned buffer; hf_config.c never converts them.
  */
 #include "core/src_model_build.h"
+#include "core/platform.h"
 #include "kv_cache/kv_disk.h"
 
 #include <errno.h>
@@ -24,6 +25,9 @@
 #include <string.h>
 #include <xtc.h>
 #include <xtc_fs.h>
+#if TN_POSIX
+#include <sys/stat.h>
+#endif
 
 /* ── Ownership and metadata ──────────────────────────────────────────────── */
 
@@ -144,7 +148,26 @@ int src_tensor_add(SrcModel *m, const char *name, int dtype, int n_dims, const u
 
 /* ── Files ───────────────────────────────────────────────────────────────── */
 
+int src_regular_file(const char *path) {
+#if TN_POSIX
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (S_ISREG(st.st_mode)) return 1;
+#else
+    xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+    if (xtc_fs_stat(path, &st) != XTC_OK) {
+        errno = ENOENT;
+        return 0;
+    }
+    if (!st.is_dir) return 1;
+#endif
+    fprintf(stderr, "[src] %s is not a regular file\n", path);
+    errno = EINVAL;
+    return 0;
+}
+
 char *src_read_file(const char *path, size_t max, size_t *len) {
+    if (!src_regular_file(path)) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     char *buf = NULL;
@@ -302,8 +325,9 @@ static TernaryError open_hf(SrcModel *m, const char *dir) {
     m->hdr->alignment = GGUF_DEFAULT_ALIGNMENT;
     TernaryError e = hf_config_build(m, dir, cfg);
     if (e == TN_OK) {
+        /* read_shape (hf_config.c) checked it: 0 < vocab_size <= HF_MAX_VOCAB. */
         const JsonValue *vs = json_value_get(cfg, "vocab_size");
-        int vocab = vs && vs->type == JV_NUM ? atoi(vs->s) : 0;
+        int vocab = (int)strtol(vs->s, NULL, 10);
         e = hf_tokenizer_build(m, dir, cfg, vocab, m->hdr->arch);
     }
     if (e == TN_OK) e = hf_model_id(m, dir);

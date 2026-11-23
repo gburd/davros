@@ -126,6 +126,7 @@ static void test_hostile_headers(void) {
 static void write_file(const char *dir, const char *name, const void *b, size_t n) {
     char p[1024];
     snprintf(p, sizeof(p), "%s/%s", dir, name);
+    unlink(p); /* a FIFO left by an interrupted run would block fopen */
     FILE *f = fopen(p, "wb");
     if (f) {
         fwrite(b, 1, n, f);
@@ -602,6 +603,60 @@ static void test_refusals(void) {
     write_text(dir, "config.json", cfg);
     TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m,
                 "num_experts_per_tok > num_experts refused");
+    /* config.json values that would allocate without bound or divide by zero. */
+    static const char *const bad_cfg[][2] = {
+        { "\"vocab_size\":8", "\"vocab_size\":2000000000" },
+        { "\"vocab_size\":8", "\"vocab_size\":9" }, /* more ids than embedding rows */
+        { "\"rope_theta\":10000",
+          "\"rope_theta\":10000,\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8,"
+          "\"low_freq_factor\":1,\"high_freq_factor\":1}" },
+        { "\"rope_theta\":10000",
+          "\"rope_theta\":10000,\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":-1}" },
+        { "\"rope_theta\":10000",
+          "\"rope_theta\":10000,\"rope_scaling\":{\"rope_type\":\"linear\",\"factor\":0}" },
+    };
+    for (size_t i = 0; i < sizeof(bad_cfg) / sizeof(bad_cfg[0]); i++) {
+        char c2[1024];
+        const char *at = strstr(k_config, bad_cfg[i][0]);
+        snprintf(c2, sizeof(c2), "%.*s%s%s", (int)(at - k_config), k_config, bad_cfg[i][1],
+                 at + strlen(bad_cfg[i][0]));
+        write_text(dir, "config.json", c2);
+        m = NULL;
+        TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, bad_cfg[i][1]);
+        src_model_close(m);
+    }
+    /* A FIFO as a shard or a tokenizer file is refused, not opened (an
+     * open would wait for a writer forever). */
+    write_text(dir, "config.json", k_config);
+    char fp[1024];
+    snprintf(fp, sizeof(fp), "%s/model.safetensors", dir);
+    unlink(fp);
+    TEST_ASSERT(mkfifo(fp, 0600) == 0, "fifo made");
+    m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "a FIFO shard is refused");
+    src_model_close(m);
+    unlink(fp);
+    write_shard(dir, "model.safetensors", 0, 11, "BF16");
+    write_text(dir, "tokenizer.json", k_tokenizer);
+    snprintf(fp, sizeof(fp), "%s/tokenizer.model", dir);
+    TEST_ASSERT(mkfifo(fp, 0600) == 0, "fifo made");
+    m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "a FIFO tokenizer.model is refused");
+    src_model_close(m);
+    unlink(fp);
+    snprintf(fp, sizeof(fp), "%s/tokenizer.json", dir);
+    unlink(fp);
+    TEST_ASSERT(mkfifo(fp, 0600) == 0, "fifo made");
+    m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "a FIFO tokenizer.json is refused");
+    src_model_close(m);
+    unlink(fp);
+    write_text(dir, "tokenizer.json", k_tokenizer);
+    m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "loads again once the FIFOs are gone");
+    src_model_close(m);
+    m = NULL;
+
     write_text(dir, "config.json", "{\"model_type\":\"llama\",\"hidden_size\":4}");
     TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "incomplete config refused");
     write_text(dir, "config.json", "[1]");

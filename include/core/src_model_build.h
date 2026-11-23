@@ -55,8 +55,19 @@ typedef struct {
 } SrcStrArray;
 int src_strarr_push(SrcStrArray *a, const char *s, size_t len);
 
+/* The largest config.json vocab_size read (the largest real vocabularies
+ * hold about 262k tokens); a larger one is refused before the tokenizer
+ * allocates a string per id. */
+#define HF_MAX_VOCAB (1L << 22)
+
+/* 1 when path is a regular file. 0 with errno ENOENT when there is none,
+ * and 0 with a message when it is something else (a FIFO, whose open would
+ * block forever; a device; a directory). */
+int src_regular_file(const char *path);
+
 /* The whole file at path, NUL-terminated (*len without the NUL), or NULL
- * when it cannot be read or is larger than max bytes. */
+ * when it cannot be read, is not a regular file, or is larger than max
+ * bytes. */
 char *src_read_file(const char *path, size_t max, size_t *len);
 
 /* path parsed as one JSON document, or NULL with a message (missing files

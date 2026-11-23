@@ -27,6 +27,7 @@
  */
 #include "core/src_model_build.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -896,7 +897,9 @@ TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *c
                                 const char *arch) {
     char p[4096];
     snprintf(p, sizeof(p), "%s/tokenizer.json", dir);
+    errno = 0;
     JsonValue *tj = src_read_json(p, 1);
+    if (!tj && errno != ENOENT) return TN_ERR_TOKENIZER_LOAD; /* unreadable, not missing */
     if (!tj) {
         fprintf(stderr,
                 "[hf-tok] %s: no readable tokenizer.json; the model loads without a "
@@ -908,12 +911,17 @@ TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *c
     JsonValue *tc = src_read_json(p, 1);
     TernaryError e = TN_OK;
     snprintf(p, sizeof(p), "%s/tokenizer.model", dir);
-    FILE *spf = fopen(p, "rb");
-    if (spf) {
+    errno = 0;
+    const int has_spm = src_regular_file(p);
+    if (!has_spm && errno != ENOENT) {
+        json_value_free(tc);
+        json_value_free(tj);
+        return TN_ERR_TOKENIZER_LOAD;
+    }
+    if (has_spm) {
         /* The converter prefers tokenizer.model, except where a model class
          * reads tokenizer.json (Phi-4's GPT2Tokenizer). */
         const JsonValue *cls = tc ? json_value_get(tc, "tokenizer_class") : NULL;
-        fclose(spf);
         if (!json_value_is_str(cls, "GPT2Tokenizer")) {
             e = sp_build(m, dir, tj, tc, vocab_size, arch);
             if (e == TN_OK) e = write_specials(m, tj, tc, cfg, vocab_size, arch);
