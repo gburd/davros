@@ -294,6 +294,7 @@ set(MATH_SOURCES
     src/math/q8_0_amx.c
     src/math/matmul_nvfp4.c
     src/math/matmul_iq2xxs.c
+    src/math/matmul_trellis.c
     src/math/matmul_q2_0.c
     src/math/matmul_q2_0_vnni.c
     src/math/parallel_matmul.c
@@ -539,6 +540,12 @@ set(BRAND_SOURCES
     src/brand/block_font.c
 )
 
+set(QUANT_SOURCES
+    src/quant/rht.c
+    src/quant/trellis.c
+    src/quant/trellis_enc.c
+)
+
 set(UPDATE_SOURCES
     src/update/release_links.c
     src/update/semver.c
@@ -573,6 +580,7 @@ set(SOURCES
     ${DISTRIBUTED_SOURCES}
     ${UPDATE_SOURCES}
     ${BRAND_SOURCES}
+    ${QUANT_SOURCES}
     ${EVAL_SOURCES}
     ${BACKEND_SOURCES}
 )
@@ -698,7 +706,7 @@ if(DAVROS_DIST AND NOT MSVC)
         src/math/matmul_q5_0.c src/math/matmul_q5_1.c src/math/matmul_q6k.c
         src/math/matmul_f16.c src/math/quantize_i8.c src/math/parallel_matmul.c
         src/math/q8_0_act.c src/math/kvq4_avx2.c src/math/matmul_nvfp4.c src/math/matmul_iq2xxs.c
-        src/math/matmul_kq.c)
+        src/math/matmul_kq.c src/math/matmul_trellis.c src/quant/rht.c src/quant/trellis_enc.c)
     set(DAVROS_AVX512_SRCS
         src/math/ternary_matmul_packed_avx512.c src/math/ternary_matmul_lut_avx512bw.c
         src/math/elementwise_avx512.c
