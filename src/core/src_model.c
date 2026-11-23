@@ -22,7 +22,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <xtc.h>
+#include <xtc_fs.h>
 
 /* ── Ownership and metadata ──────────────────────────────────────────────── */
 
@@ -181,8 +182,8 @@ JsonValue *src_read_json(const char *path, int quiet_missing) {
 }
 
 int src_path_is_dir(const char *path) {
-    struct stat st;
-    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+    return path && xtc_fs_stat(path, &st) == XTC_OK && st.is_dir;
 }
 
 int src_hf_shards(const char *dir, SrcShardFn fn, void *ud) {
@@ -222,15 +223,15 @@ int src_hf_shards(const char *dir, SrcShardFn fn, void *ud) {
 
 /* src_hf_shards callback: adds the shard's size to *(size_t *)ud. */
 static TernaryError add_file_size(void *ud, const char *path) {
-    struct stat st;
-    if (stat(path, &st) == 0) *(size_t *)ud += (size_t)st.st_size;
+    xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+    if (xtc_fs_stat(path, &st) == XTC_OK) *(size_t *)ud += (size_t)st.bytes;
     return TN_OK;
 }
 
 size_t src_path_bytes(const char *path) {
-    struct stat st;
-    if (!path || stat(path, &st) != 0) return 0;
-    if (!S_ISDIR(st.st_mode)) return (size_t)st.st_size;
+    xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+    if (!path || xtc_fs_stat(path, &st) != XTC_OK) return 0;
+    if (!st.is_dir) return (size_t)st.bytes;
     size_t total = 0;
     (void)src_hf_shards(path, add_file_size, &total);
     return total;
@@ -314,7 +315,6 @@ TernaryError src_model_open(SrcModel **out, const char *path) {
     *out = NULL;
     SrcModel *m = (SrcModel *)calloc(1, sizeof(*m));
     if (!m) return TN_ERR_OOM;
-    m->mf.fd = -1;
     m->hdr = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
     if (!m->hdr) {
         free(m);
