@@ -15,6 +15,9 @@ static int st_dtype(const char *s, size_t *esz) {
     if (strcmp(s, "F32") == 0)  { *esz = 4; return GGUF_TYPE_F32; }
     if (strcmp(s, "F16") == 0)  { *esz = 2; return GGUF_TYPE_F16; }
     if (strcmp(s, "BF16") == 0) { *esz = 2; return GGUF_TYPE_BF16; }
+    /* GPT-OSS's MXFP4 expert blocks and scales; core/hf_config.c accepts
+     * them only there. */
+    if (strcmp(s, "U8") == 0)   { *esz = 1; return GGUF_TYPE_I8; }
     return -1;
 }
 
@@ -54,7 +57,7 @@ static int st_entry(StEntry *e, const char *name, const JsonValue *v, const uint
     e->dtype = st_dtype(dt->s, &esz);
     if (e->dtype < 0) {
         fprintf(stderr, "[safetensors] %s: tensor '%s' has dtype %s; davros reads F32, F16 and "
-                        "BF16 safetensors\n", label, name, dt->s);
+                        "BF16 safetensors (U8 only as MXFP4 blocks)\n", label, name, dt->s);
         return 0;
     }
     if (sh->n > ST_MAX_DIMS) {

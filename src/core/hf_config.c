@@ -15,7 +15,8 @@
  *     (LlamaModel.generate_extra_tensors).
  * Architectures: llama (SmolLM2, Llama 3.x), mistral and mixtral (converted
  * as llama), qwen2, qwen3, qwen3_moe (per-expert tensors stacked into
- * ffn_*_exps). Others are refused by name.
+ * ffn_*_exps), gemma2, gemma3 (text), phi3 and gpt_oss (MXFP4 expert
+ * blocks repacked to GGUF's MXFP4). Others are refused by name.
  */
 #include "core/src_model_build.h"
 #include "core/f16.h"
@@ -45,7 +46,7 @@ static double cfg_num(const JsonValue *cfg, const char *key, double def) {
 
 /* ── Architectures ───────────────────────────────────────────────────────── */
 
-enum { FAM_DENSE = 0, FAM_GEMMA2, FAM_GEMMA3, FAM_PHI3 };
+enum { FAM_DENSE = 0, FAM_GEMMA2, FAM_GEMMA3, FAM_PHI3, FAM_GPT_OSS };
 
 typedef struct {
     const char *model_type;  /* config.json "model_type" */
@@ -64,6 +65,7 @@ static const HfArch k_archs[] = {
     { "gemma2",      "gemma2",   0, FAM_GEMMA2 },
     { "gemma3_text", "gemma3",   0, FAM_GEMMA3 },
     { "phi3",        "phi3",     0, FAM_PHI3 },
+    { "gpt_oss",     "gpt-oss",  0, FAM_GPT_OSS },
     { NULL, NULL, 0, 0 }
 };
 
@@ -113,12 +115,25 @@ static int hf_tensor_name(const char *hf, int family, char *out, size_t cap) {
         { "self_attn.qkv_proj.weight", "attn_qkv.weight" },
         { "mlp.gate_up_proj.weight",   "ffn_up.weight" },
     };
+    static const struct { const char *hf, *gguf; } gpt_oss[] = {
+        { "post_attention_layernorm.weight", "post_attention_norm.weight" },
+        { "self_attn.o_proj.bias",           "attn_output.bias" },
+        { "self_attn.sinks",                 "attn_sinks.weight" },
+        { "mlp.router.weight",               "ffn_gate_inp.weight" },
+        { "mlp.router.bias",                 "ffn_gate_inp.bias" },
+        { "mlp.experts.down_proj_bias",      "ffn_down_exps.bias" },
+    };
     if (family == FAM_GEMMA2 && strcmp(hf, "lm_head.weight") == 0) return 0;
     const char *dot = strncmp(hf, "model.layers.", 13) == 0 ? strchr(hf + 13, '.') : NULL;
     for (size_t i = 0; dot && (family == FAM_GEMMA2 || family == FAM_GEMMA3) &&
                        i < sizeof(gemma) / sizeof(gemma[0]); i++)
         if (strcmp(dot + 1, gemma[i].hf) == 0) {
             snprintf(out, cap, "blk.%ld.%s", strtol(hf + 13, NULL, 10), gemma[i].gguf);
+            return 1;
+        }
+    for (size_t i = 0; dot && family == FAM_GPT_OSS && i < sizeof(gpt_oss) / sizeof(gpt_oss[0]); i++)
+        if (strcmp(dot + 1, gpt_oss[i].hf) == 0) {
+            snprintf(out, cap, "blk.%ld.%s", strtol(hf + 13, NULL, 10), gpt_oss[i].gguf);
             return 1;
         }
     for (size_t i = 0; dot && family == FAM_PHI3 && i < sizeof(phi3) / sizeof(phi3[0]); i++)
@@ -140,6 +155,7 @@ static int hf_tensor_name(const char *hf, int family, char *out, size_t cap) {
         { "self_attn.q_proj.bias",           "attn_q.bias" },
         { "self_attn.k_proj.bias",           "attn_k.bias" },
         { "self_attn.v_proj.bias",           "attn_v.bias" },
+        { "self_attn.o_proj.bias",           "attn_output.bias" },
         { "self_attn.o_proj.weight",         "attn_output.weight" },
         { "self_attn.q_norm.weight",         "attn_q_norm.weight" },
         { "self_attn.k_norm.weight",         "attn_k_norm.weight" },
@@ -316,9 +332,22 @@ static int meta_rope_scaling(SrcModel *m, const JsonValue *rs, const char *arch)
         if (src_meta_str(m, k, t->s)) return -1;
         snprintf(k, sizeof(k), "%s.rope.scaling.factor", arch);
         if (src_meta_f32(m, k, (float)factor)) return -1;
+        if (strcmp(t->s, "yarn") != 0) return 0;
         long orig = cfg_int(rs, "original_max_position_embeddings", 0);
         snprintf(k, sizeof(k), "%s.rope.scaling.original_context_length", arch);
-        if (strcmp(t->s, "yarn") == 0 && orig > 0 && src_meta_u32(m, k, (uint32_t)orig)) return -1;
+        if (orig > 0 && src_meta_u32(m, k, (uint32_t)orig)) return -1;
+        const JsonValue *tr = json_value_get(rs, "truncate");
+        snprintf(k, sizeof(k), "%s.rope.scaling.yarn_truncate", arch);
+        if (tr && tr->type == JV_BOOL && src_meta_bool(m, k, tr->b)) return -1;
+        static const char *const fl[][2] = {
+            { "extrapolation_factor", "yarn_ext_factor" }, { "attention_factor", "yarn_attn_factor" },
+            { "beta_fast", "yarn_beta_fast" }, { "beta_slow", "yarn_beta_slow" },
+        };
+        for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); i++) {
+            if (!cfg_get(rs, fl[i][0])) continue;
+            snprintf(k, sizeof(k), "%s.rope.scaling.%s", arch, fl[i][1]);
+            if (src_meta_f32(m, k, (float)cfg_num(rs, fl[i][0], 0.0))) return -1;
+        }
         return 0;
     }
     if (strcmp(t->s, "llama3") == 0 || strcmp(t->s, "default") == 0) return 0;
@@ -470,6 +499,14 @@ static int meta_phi3(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
     return bad;
 }
 
+/* GptOssModel.set_gguf_parameters: sliding window and the expert width;
+ * yarn's truncate and beta keys (TextModel). */
+static int meta_gpt_oss(SrcModel *m, const JsonValue *cfg) {
+    int bad = src_meta_u32(m, "gpt-oss.attention.sliding_window", (uint32_t)cfg_int(cfg, "sliding_window", 0));
+    bad |= src_meta_u32(m, "gpt-oss.expert_feed_forward_length", (uint32_t)cfg_int(cfg, "intermediate_size", 0));
+    return bad;
+}
+
 static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape *s,
                                const char *dir) {
     int bad = src_meta_str(m, "general.architecture", s->arch->arch);
@@ -479,6 +516,7 @@ static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape 
     bad |= meta_common(m, cfg, s, s->arch->permute_qk); /* LlamaModel writes vocab_size */
     if (fam == FAM_GEMMA2 || fam == FAM_GEMMA3) bad |= meta_gemma(m, cfg, s);
     if (fam == FAM_PHI3) bad |= meta_phi3(m, cfg, s);
+    if (fam == FAM_GPT_OSS) bad |= meta_gpt_oss(m, cfg);
     return bad ? TN_ERR_INVALID_CONFIG : TN_OK;
 }
 
@@ -564,11 +602,139 @@ static TernaryError stack_experts(SrcModel *m, Experts *x) {
     return TN_OK;
 }
 
+/* ── GPT-OSS MXFP4 experts ───────────────────────────────────────────────── */
+
+/* GptOssModel.transform_nibble_layout, per 16-byte block: GGUF's MXFP4 puts
+ * weights j and j+16 in byte j's low and high nibble; the checkpoint has
+ * weights 2j and 2j+1 in byte j. Byte 2j takes the low nibbles of bytes j
+ * and j+8, byte 2j+1 their high nibbles. */
+static void mxfp4_repack(uint8_t *dst, const uint8_t *src) {
+    for (int j = 0; j < 8; j++) {
+        uint8_t a = src[j], b = src[8 + j];
+        dst[2 * j]     = (uint8_t)((a & 0x0F) | ((b & 0x0F) << 4));
+        dst[2 * j + 1] = (uint8_t)((a >> 4) | (b & 0xF0));
+    }
+}
+
+/* The *_blocks [E, rows, nb, 16] and *_scales [E, rows, nb] of one
+ * projection as GGUF MXFP4 [nb*32, rows', E], keeping rows r with
+ * (r - first) % step == 0 (gate_up_proj interleaves gate and up rows:
+ * step 2, first 0 for gate, 1 for up; down_proj: step 1). Each 17-byte
+ * block is the E8M0 scale, then the repacked codes (GptOssModel.repack_mxfp4). */
+static TernaryError mxfp4_add(SrcModel *m, const char *name, const StEntry *bl, const StEntry *sc,
+                              int first, int step) {
+    if (bl->n_dims != 4 || sc->n_dims != 3 || bl->shape[3] != 16 || bl->dtype != GGUF_TYPE_I8 ||
+        sc->dtype != GGUF_TYPE_I8 || bl->shape[0] != sc->shape[0] || bl->shape[1] != sc->shape[1] ||
+        bl->shape[2] != sc->shape[2] || bl->shape[1] % (uint64_t)step != 0) {
+        fprintf(stderr, "[hf] %s: MXFP4 blocks/scales shapes do not match\n", bl->name);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    const uint64_t ne = bl->shape[0], rows = bl->shape[1], nb = bl->shape[2];
+    const uint64_t out_rows = rows / (uint64_t)step;
+    size_t bytes = (size_t)(ne * out_rows * nb * 17);
+    uint8_t *o = (uint8_t *)src_own(m, malloc(bytes ? bytes : 1));
+    if (!o) return TN_ERR_OOM;
+    const uint8_t *b = (const uint8_t *)bl->data, *s = (const uint8_t *)sc->data;
+    uint8_t *w = o;
+    for (uint64_t e = 0; e < ne; e++)
+        for (uint64_t r = (uint64_t)first; r < rows; r += (uint64_t)step)
+            for (uint64_t k = 0; k < nb; k++) {
+                size_t i = (size_t)((e * rows + r) * nb + k);
+                *w++ = s[i];
+                mxfp4_repack(w, b + i * 16);
+                w += 16;
+            }
+    uint64_t dims[3] = { nb * 32, out_rows, ne };
+    return src_tensor_add(m, name, GGUF_TYPE_MXFP4, 3, dims, o, bytes) ? TN_ERR_INVALID_WEIGHTS
+                                                                       : TN_OK;
+}
+
+/* gate_up_proj_bias [E, 2*ff] -> gate (even columns) and up (odd), F32. */
+static TernaryError gate_up_bias_add(SrcModel *m, int l, const StEntry *e) {
+    if (e->n_dims != 2 || e->shape[1] % 2 != 0) return TN_ERR_INVALID_WEIGHTS;
+    const uint64_t ne = e->shape[0], ff = e->shape[1] / 2;
+    static const char *const names[2] = { "ffn_gate_exps.bias", "ffn_up_exps.bias" };
+    for (int p = 0; p < 2; p++) {
+        float *f = (float *)src_own(m, malloc((size_t)(ne * ff) * sizeof(float) + 1));
+        if (!f) return TN_ERR_OOM;
+        for (uint64_t x = 0; x < ne; x++)
+            for (uint64_t c = 0; c < ff; c++)
+                f[x * ff + c] = elem_f32(e->data, e->dtype, (size_t)(x * 2 * ff + 2 * c + (uint64_t)p));
+        char name[64];
+        snprintf(name, sizeof(name), "blk.%d.%s", l, names[p]);
+        uint64_t dims[2] = { ff, ne };
+        if (src_tensor_add(m, name, GGUF_TYPE_F32, 2, dims, f, (size_t)(ne * ff) * sizeof(float)))
+            return TN_ERR_INVALID_WEIGHTS;
+    }
+    return TN_OK;
+}
+
+/* The shard entry of name, or NULL. */
+static const StEntry *shard_find(const SrcModel *m, const char *name) {
+    for (int i = 0; i < m->n_shards; i++)
+        for (int j = 0; j < m->shards[i].n; j++)
+            if (strcmp(m->shards[i].e[j].name, name) == 0) return &m->shards[i].e[j];
+    return NULL;
+}
+
+/* A GPT-OSS expert tensor (gate_up_proj_*, down_proj_blocks/scales): 1 and
+ * the tensors it makes when it is one (scales are consumed with their
+ * blocks), 0 otherwise. *err is set on failure. */
+static int gpt_oss_expert(SrcModel *m, const StEntry *e, TernaryError *err) {
+    *err = TN_OK;
+    const char *pre = "model.layers.";
+    if (strncmp(e->name, pre, strlen(pre)) != 0) return 0;
+    char *end = NULL;
+    long l = strtol(e->name + strlen(pre), &end, 10);
+    if (!end || *end != '.') return 0;
+    const char *rest = end + 1;
+    char name[96], other[GGUF_MAX_KEY_LEN];
+    if (!strcmp(rest, "mlp.experts.gate_up_proj_bias")) {
+        *err = gate_up_bias_add(m, (int)l, e);
+        return 1;
+    }
+    if (!strcmp(rest, "mlp.experts.gate_up_proj_scales") || !strcmp(rest, "mlp.experts.down_proj_scales"))
+        return 1;
+    int gate_up = !strcmp(rest, "mlp.experts.gate_up_proj_blocks");
+    if (!gate_up && strcmp(rest, "mlp.experts.down_proj_blocks")) {
+        if (strstr(rest, "mlp.experts.") && strcmp(rest, "mlp.experts.down_proj_bias")) {
+            fprintf(stderr, "[hf] %s: only MXFP4 (_blocks/_scales) GPT-OSS experts are read\n", e->name);
+            *err = TN_ERR_UNSUPPORTED;
+            return 1;
+        }
+        return 0;
+    }
+    snprintf(other, sizeof(other), "%.*s_scales", (int)(strlen(e->name) - strlen("_blocks")), e->name);
+    const StEntry *sc = shard_find(m, other);
+    if (!sc) {
+        fprintf(stderr, "[hf] %s has no %s\n", e->name, other);
+        *err = TN_ERR_INVALID_WEIGHTS;
+        return 1;
+    }
+    if (gate_up) {
+        snprintf(name, sizeof(name), "blk.%ld.ffn_gate_exps.weight", l);
+        *err = mxfp4_add(m, name, e, sc, 0, 2);
+        snprintf(name, sizeof(name), "blk.%ld.ffn_up_exps.weight", l);
+        if (*err == TN_OK) *err = mxfp4_add(m, name, e, sc, 1, 2);
+    } else {
+        snprintf(name, sizeof(name), "blk.%ld.ffn_down_exps.weight", l);
+        *err = mxfp4_add(m, name, e, sc, 0, 1);
+    }
+    return 1;
+}
+
 /* One shard entry as a GGUF tensor (experts go to x). */
 static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Experts *x) {
     char name[GGUF_MAX_KEY_LEN];
     long el, ee;
     int ew;
+    TernaryError ge;
+    if (s->arch->family == FAM_GPT_OSS && gpt_oss_expert(m, e, &ge)) return ge;
+    if (e->dtype == GGUF_TYPE_I8) {
+        fprintf(stderr, "[hf] tensor '%s' is U8, which davros reads only as GPT-OSS MXFP4 "
+                        "expert blocks\n", e->name);
+        return TN_ERR_UNSUPPORTED;
+    }
     if (hf_expert_name(e->name, &el, &ee, &ew)) {
         if (!x->e || el >= x->n_layer || ee >= x->n_expert) {
             fprintf(stderr, "[hf] expert tensor '%s' outside num_hidden_layers / num_experts\n",
@@ -610,10 +776,12 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
         dims[1] = (uint64_t)s->vocab;
         n = (size_t)dims[0] * (size_t)dims[1];
     }
-    /* The converter stores 1-D tensors, norms and routers as F32; Gemma's
+    /* The converter stores 1-D tensors, norms, routers and GPT-OSS's expert
+     * biases as F32; Gemma's
      * norms hold w where the model multiplies by 1 + w, so it adds 1 (in the
      * source dtype, as torch does, then to F32). */
-    if (e->n_dims == 1 || ends_with(name, "_norm.weight") || ends_with(name, ".ffn_gate_inp.weight")) {
+    if (e->n_dims == 1 || ends_with(name, "_norm.weight") || ends_with(name, ".ffn_gate_inp.weight") ||
+        ends_with(name, "_exps.bias")) {
         int shift = (s->arch->family == FAM_GEMMA2 || s->arch->family == FAM_GEMMA3) &&
                     ends_with(name, "norm.weight");
         data = shift ? to_f32_plus1(m, e->data, e->dtype, n) : to_f32(m, e->data, e->dtype, n);
@@ -648,8 +816,11 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
                ? TN_ERR_INVALID_WEIGHTS : TN_OK;
 }
 
-/* general.file_type of the matrices: 32 BF16, 1 F16, 0 F32 (llama_ftype). */
+/* general.file_type of the matrices: 38 MXFP4 experts, 32 BF16, 1 F16,
+ * 0 F32 (llama_ftype; GPT-OSS's converter writes MOSTLY_MXFP4). */
 static uint32_t file_type(const SrcModel *m) {
+    for (uint64_t i = 0; i < m->hdr->n_tensors; i++)
+        if (m->hdr->tensors[i].type == GGUF_TYPE_MXFP4) return 38;
     for (uint64_t i = 0; i < m->hdr->n_tensors; i++) {
         const GGUFTensor *t = &m->hdr->tensors[i];
         if (t->n_dims < 2) continue;
@@ -670,7 +841,8 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
     s->arch = hf_arch_find(mt->s);
     if (!s->arch) {
         fprintf(stderr, "[hf] model_type '%s' is not supported from safetensors yet (supported: "
-                        "llama, mistral, mixtral, qwen2, qwen3, qwen3_moe); convert it to GGUF "
+                        "llama, mistral, mixtral, qwen2, qwen3, qwen3_moe, gemma2, gemma3_text, phi3, "
+                        "gpt_oss); convert it to GGUF "
                         "with llama.cpp's convert_hf_to_gguf.py\n", mt->s);
         return TN_ERR_UNSUPPORTED;
     }
@@ -687,7 +859,7 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
         fprintf(stderr, "[hf] config.json: num_experts / num_experts_per_tok out of range\n");
         return TN_ERR_INVALID_CONFIG;
     }
-    if (s->n_expert > 0 && (cfg_int(cfg, "decoder_sparse_step", 1) != 1 ||
+    if (s->n_expert > 0 && s->arch->family != FAM_GPT_OSS && (cfg_int(cfg, "decoder_sparse_step", 1) != 1 ||
                             (cfg_get(cfg, "mlp_only_layers") &&
                              cfg_get(cfg, "mlp_only_layers")->type == JV_ARR &&
                              cfg_get(cfg, "mlp_only_layers")->n > 0))) {

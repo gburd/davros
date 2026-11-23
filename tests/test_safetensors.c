@@ -358,6 +358,46 @@ static void test_sentencepiece(void) {
     TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "truncated tokenizer.model refused");
 }
 
+/* GPT-OSS MXFP4 experts: gate_up_proj blocks/scales [E, 2*ff, nb, 16] /
+ * [E, 2*ff, nb] become ffn_gate_exps (even rows) and ffn_up_exps (odd)
+ * MXFP4 [nb*32, ff, E], each block the E8M0 scale and the 16 code bytes
+ * repacked. The expected bytes come from GptOssModel.transform_nibble_layout
+ * run in torch on the input below. */
+static void test_gpt_oss_mxfp4(void) {
+    const char *dir = make_dir("davros_st_gptoss");
+    write_text(dir, "config.json",
+               "{\"model_type\":\"gpt_oss\",\"hidden_size\":32,\"intermediate_size\":1,"
+               "\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,"
+               "\"head_dim\":32,\"vocab_size\":8,\"num_local_experts\":1,\"num_experts_per_tok\":1,"
+               "\"sliding_window\":128}");
+    uint8_t data[2 * 16 + 2];
+    for (int i = 0; i < 16; i++) data[i] = (uint8_t)((i * 37 + 11) % 256);   /* gate row */
+    for (int i = 0; i < 16; i++) data[16 + i] = (uint8_t)i;                  /* up row */
+    data[32] = 120; data[33] = 127;                                          /* scales */
+    size_t n;
+    uint8_t *b = st_bytes("{\"model.layers.0.mlp.experts.gate_up_proj_blocks\":{\"dtype\":\"U8\","
+                          "\"shape\":[1,2,1,16],\"data_offsets\":[0,32]},"
+                          "\"model.layers.0.mlp.experts.gate_up_proj_scales\":{\"dtype\":\"U8\","
+                          "\"shape\":[1,2,1],\"data_offsets\":[32,34]}}", data, sizeof(data), &n);
+    write_file(dir, "model.safetensors", b, n);
+    free(b);
+    SrcModel *m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "GPT-OSS MXFP4 directory opens");
+    if (!m) return;
+    const GGUFHeader *h = src_model_header(m);
+    const GGUFTensor *g = gguf_find_tensor(h, "blk.0.ffn_gate_exps.weight");
+    const GGUFTensor *u = gguf_find_tensor(h, "blk.0.ffn_up_exps.weight");
+    static const uint8_t want[16] = { 59, 48, 128, 83, 213, 117, 42, 167, 127, 201, 196, 236, 25, 30, 110, 48 };
+    TEST_ASSERT(g && g->type == GGUF_TYPE_MXFP4 && g->dims[0] == 32 && g->dims[1] == 1 && g->dims[2] == 1 &&
+                g->size_bytes == 17, "gate: MXFP4 [32, 1, 1], one block");
+    const uint8_t *gd = g ? (const uint8_t *)g->data : NULL;
+    TEST_ASSERT(gd && gd[0] == 120 && memcmp(gd + 1, want, 16) == 0, "gate block: scale, then torch's nibble layout");
+    const uint8_t *ud = u ? (const uint8_t *)u->data : NULL;
+    TEST_ASSERT(ud && ud[0] == 127, "up: the odd row's scale");
+    TEST_ASSERT_EQ(gguf_meta_u32(h, "general.file_type", 0), 38u, "file_type MXFP4");
+    src_model_close(m);
+}
+
 static void test_refusals(void) {
     const char *dir = make_dir("davros_st_bad");
     write_text(dir, "config.json", k_config);
@@ -392,6 +432,7 @@ int main(void) {
     RUN_TEST(test_llama_permute);
     RUN_TEST(test_shards);
     RUN_TEST(test_sentencepiece);
+    RUN_TEST(test_gpt_oss_mxfp4);
     RUN_TEST(test_refusals);
     TEST_SUMMARY();
 }
