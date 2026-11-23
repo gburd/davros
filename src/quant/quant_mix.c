@@ -12,6 +12,7 @@
 #include "quant/quant_mix.h"
 #include "core/gguf_reader.h"
 #include "quant/kquant.h"
+#include "quant/rht.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -61,7 +62,13 @@ static const struct { const char *name; int ftype; } g_ftypes[] = {
     { "Q4_K_M", QMIX_FTYPE_Q4_K_M }, { "Q5_K", QMIX_FTYPE_Q5_K_M },   { "Q5_K_S", QMIX_FTYPE_Q5_K_S },
     { "Q5_K_M", QMIX_FTYPE_Q5_K_M }, { "Q6_K", QMIX_FTYPE_Q6_K },     { "Q8_0", QMIX_FTYPE_Q8_0 },
     { "F16", QMIX_FTYPE_F16 },       { "BF16", QMIX_FTYPE_BF16 },     { "F32", QMIX_FTYPE_ALL_F32 },
+    { "TR1", QMIX_FTYPE_TR1 },       { "TR2", QMIX_FTYPE_TR2 },       { "TR3", QMIX_FTYPE_TR3 },
+    { "TR4", QMIX_FTYPE_TR4 },
 };
+
+int qmix_trellis_k(int type) {
+    return type >= QMIX_TYPE_TR(1) && type <= QMIX_TYPE_TR(4) ? type - QMIX_TYPE_TR(0) : 0;
+}
 
 int qmix_ftype_parse(const char *s, int *ftype, const char **canon) {
     for (size_t i = 0; i < sizeof(g_ftypes) / sizeof(g_ftypes[0]); i++)
@@ -74,6 +81,9 @@ int qmix_ftype_parse(const char *s, int *ftype, const char **canon) {
 }
 
 int qmix_type_parse(const char *s) {
+    if ((s[0] == 't' || s[0] == 'T') && (s[1] == 'r' || s[1] == 'R') && s[2] >= '1' && s[2] <= '4' &&
+        !s[3])
+        return QMIX_TYPE_TR(s[2] - '0');
     for (int t = 0; t < GGUF_TYPE_COUNT; t++) {
         const char *n = gguf_type_name((GGUFType)t);
         if (strcmp(n, "UNKNOWN") != 0 && strcasecmp(n, s) == 0)
@@ -97,6 +107,8 @@ int qmix_default_type(int ftype) {
     case QMIX_FTYPE_Q4_K_S: case QMIX_FTYPE_Q4_K_M: return GGUF_TYPE_Q4_K;
     case QMIX_FTYPE_Q5_K_S: case QMIX_FTYPE_Q5_K_M: return GGUF_TYPE_Q5_K;
     case QMIX_FTYPE_Q6_K: return GGUF_TYPE_Q6_K;
+    case QMIX_FTYPE_TR1: case QMIX_FTYPE_TR2: case QMIX_FTYPE_TR3: case QMIX_FTYPE_TR4:
+        return QMIX_TYPE_TR(ftype - QMIX_FTYPE_TR1 + 1);
     default: return -1;
     }
 }
@@ -274,13 +286,39 @@ static const QmixOverride *override_for(const QmixState *qs, const char *name) {
     return NULL;
 }
 
+/* Whether a trellis code can hold this tensor: a 2-D projection the
+ * loader runs as WEIGHT_TYPE_TRELLIS, of a width the RHT covers. */
+static int trellis_fits(const char *name, int n_dims, int64_t ne0) {
+    const Category c = category(name);
+    int a, p;
+    if (n_dims != 2 || ne0 > (1 << 24) || tr_rht_factor((int)ne0, &a, &p) != 0) return 0;
+    return c == CAT_ATTN_Q || c == CAT_ATTN_K || c == CAT_ATTN_V || c == CAT_ATTN_QKV ||
+           c == CAT_ATTN_OUTPUT || c == CAT_FFN_UP || c == CAT_FFN_GATE || c == CAT_FFN_DOWN;
+}
+
+/* A trellis type asked of a tensor (from the file type when `asked` is 0,
+ * an override when 1): kept, or the Q8_0 floor. */
+static int trellis_or_floor(QmixState *qs, const char *name, int n_dims, int64_t ne0, int t,
+                            int asked) {
+    if (trellis_fits(name, n_dims, ne0)) return t;
+    const int r = ne0 % 32 == 0 ? GGUF_TYPE_Q8_0 : GGUF_TYPE_F16;
+    const Category c = category(name);
+    /* The embedding and head take the floor by design (the file type's rule). */
+    if (!asked && (c == CAT_TOKEN_EMBD || c == CAT_OUTPUT)) return r;
+    fprintf(stderr, "[quantize] %s: a trellis code does not fit (%lld columns, or not a "
+                    "projection): %s\n", name, (long long)ne0, gguf_type_name((GGUFType)r));
+    qs->n_fallback++;
+    return r;
+}
+
 int qmix_tensor_type(QmixState *qs, const char *name, int n_dims, int64_t ne0, int cur_type) {
     if (!qmix_allows(name, n_dims)) return cur_type;
     int t = qmix_default_type(qs->ftype);
     if (!is_quantized(t)) return t;
     const QmixOverride *o = override_for(qs, name);
     if (o) t = o->type;
-    else if (!qs->pure) t = mix_type(qs, t, name, ne0, category(name));
+    else if (!qs->pure && !qmix_trellis_k(t)) t = mix_type(qs, t, name, ne0, category(name));
+    if (qmix_trellis_k(t)) return trellis_or_floor(qs, name, n_dims, ne0, t, o != NULL);
     return fallback(qs, name, ne0, t);
 }
 

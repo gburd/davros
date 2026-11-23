@@ -120,6 +120,11 @@ size_t tr_tensor_bytes(const TrMatrix *m) {
     return (size_t)b == b ? (size_t)b : 0;
 }
 
+size_t tr_tensor_bytes_encoded(int k, int n, int d) {
+    const TrMatrix m = { n, d, NULL, 1, { { k, d, NULL, NULL, NULL, tr_table(k) } } };
+    return k >= 1 && k <= TR_MAX_K && n > 0 && d > 0 ? tr_tensor_bytes(&m) : 0;
+}
+
 static uint32_t *put(uint32_t *o, const void *src, size_t words) {
     memcpy(o, src, words * 4);
     return o + words;

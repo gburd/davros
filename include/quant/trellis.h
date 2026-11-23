@@ -106,6 +106,10 @@ TernaryError tr_tensor_parse(TrMatrix *m, const char *name, const void *p, size_
 /* Bytes of the DV_TRELLIS form of m, 0 on overflow. */
 size_t tr_tensor_bytes(const TrMatrix *m);
 
+/* The same for a matrix the encoder writes (one group, the built-in table
+ * for k) of d rows and n columns, before encoding it.  0 on overflow. */
+size_t tr_tensor_bytes_encoded(int k, int n, int d);
+
 /* m as a DV_TRELLIS tensor into out (tr_tensor_bytes(m) bytes).  A group
  * whose table is tr_table(k) is written as the built-in one. */
 void tr_tensor_write(const TrMatrix *m, void *out);

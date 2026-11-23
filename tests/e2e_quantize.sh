@@ -2,6 +2,8 @@
 # shellcheck disable=SC2015  # pass and fail always succeed: A && pass || fail is if-then-else
 # tests/e2e_quantize.sh: davros --quantize and --imatrix-collect end to end.
 #   - an F16 model to Q8_0, Q4_K_M and Q6_K: each output loads and answers "Paris";
+#   - TR3 and TR4 (trellis codes, TR4 by block LDLQ on --calib) load and run, TR4
+#     answers "Paris", and TR3 is the same bytes with 1 thread and with 4;
 #   - the output is the same bytes with 1 thread and with 4;
 #   - --imatrix-collect writes an imatrix that --quantize reads back, and an
 #     imatrix changes a Q4_K tensor's bytes;
@@ -61,12 +63,39 @@ else
     fail "--quantize reads the imatrix ($(tail -1 "$TMP/imq.log"))"
 fi
 
+# Trellis codes (davros-only): TR3 per-row, and TR2 by block LDLQ on --calib.
+if $BIN --quantize "$MODEL" "$TMP/tr3.gguf" --type TR3 --threads 4 > "$TMP/tr3.log" 2>&1; then
+    grep -q "converting to TR3" "$TMP/tr3.log" && pass "TR3 codes the projections" ||
+        fail "TR3 codes the projections"
+    $BIN --model "$TMP/tr3.gguf" --prompt hi --max-tokens 2 --threads 2 --no-update-check \
+        > /dev/null 2>&1 && pass "TR3 output loads and runs" || fail "TR3 output loads and runs"
+    $BIN --quantize "$MODEL" "$TMP/tr3-1.gguf" --type TR3 --threads 1 > /dev/null 2>&1
+    cmp -s "$TMP/tr3.gguf" "$TMP/tr3-1.gguf" && pass "TR3: 1 and 4 threads write the same bytes" ||
+        fail "TR3: 1 and 4 threads write the same bytes"
+else
+    fail "TR3 quantize ($(tail -1 "$TMP/tr3.log"))"
+fi
+for _ in $(seq 1 30); do cat "$TMP/calib.txt"; done > "$TMP/calib-long.txt"
+if $BIN --quantize "$MODEL" "$TMP/tr4c.gguf" --type TR4 --calib "$TMP/calib-long.txt" \
+        --calib-chunks 2 --threads 4 > "$TMP/tr4c.log" 2>&1; then
+    grep -q "measuring H" "$TMP/tr4c.log" && pass "--calib measures the inputs" ||
+        fail "--calib measures the inputs"
+    paris "$TMP/tr4c.gguf" && pass "TR4 with --calib answers Paris" || fail "TR4 with --calib answers Paris"
+    $BIN --quantize "$MODEL" "$TMP/tr4c-1.gguf" --type TR4 --calib "$TMP/calib-long.txt" \
+        --calib-chunks 2 --threads 1 > /dev/null 2>&1
+    cmp -s "$TMP/tr4c.gguf" "$TMP/tr4c-1.gguf" && pass "TR4 --calib: 1 and 4 threads write the same bytes" ||
+        fail "TR4 --calib: 1 and 4 threads write the same bytes"
+else
+    fail "TR4 --calib quantize ($(tail -1 "$TMP/tr4c.log"))"
+fi
+
 refused() {   # refused <name> <args...>: exit non-zero with an Error line
     if $BIN --quantize "${@:2}" > "$TMP/bad.log" 2>&1; then fail "$1 refused"
     else grep -q "Error" "$TMP/bad.log" && pass "$1 refused" || fail "$1 refused with a message"; fi
 }
 refused "unknown type" "$MODEL" "$TMP/x.gguf" --type IQ2_XXS
 refused "missing --type" "$MODEL" "$TMP/x.gguf"
+refused "--calib on a text shorter than a chunk" "$MODEL" "$TMP/x.gguf" --type TR3 --calib "$TMP/calib.txt"
 refused "same input and output" "$MODEL" "$MODEL" --type Q8_0
 refused "quantized source" "$TMP/Q8_0.gguf" "$TMP/x.gguf" --type Q4_K_M
 # A NaN in an F16, BF16 or F32 source tensor: refused, no output written.

@@ -46,3 +46,31 @@ position 0 with BOS first. The file is llama.cpp's GGUF imatrix, so
 `llama-quantize --imatrix` reads it, and `--imatrix` reads llama-imatrix's
 GGUF and older `.dat` files. It measures dense models on the CPU; MoE
 experts are not measured yet.
+
+## Trellis codes (TR1..TR4)
+
+`--type TR1` .. `TR4` writes the attention and FFN projections as
+LookAtMyQuant's row trellis codes at 1 to 4 bits a weight (QTIP-style:
+the input columns are rotated by a randomized Hadamard transform, each row
+is a path through a 4096-state trellis that emits a value from a fixed
+table, plus one scale per row); the embedding and output head get Q8_0.
+These are davros-only tensor types (`DV_TRELLIS`): other GGUF readers,
+llama.cpp included, refuse the file. They run on the CPU; `--device
+vulkan` and `--device cuda` refuse them for now.
+
+```sh
+davros --quantize SmolLM2-1.7B-Instruct-f16.gguf smollm2-tr3.gguf --type TR3 \
+       --calib wiki.train.raw --calib-chunks 32
+```
+
+With `--calib text` each matrix is encoded by block LDLQ: the source
+model runs over `--calib-chunks` chunks of 512 tokens of the text and each
+projection's error is weighted by its inputs' second moments. Without it
+the codes minimize the plain error, which loses much more at 2 and 3 bits
+(SmolLM2-1.7B TR2: perplexity 10181 without, 17.0 with). The measurement
+holds n x n floats per input (SmolLM2-1.7B: 0.25 GiB a layer), so it runs a
+range of layers at a time, as many as a quarter of free RAM holds.
+Encoding is slow: SmolLM2-1.7B takes about 35 minutes on 16 threads.
+`--tensor-type name=TR2` sets one role; a tensor a trellis code cannot hold
+(a width with no Hadamard construction, a non-projection) falls back to
+Q8_0 and is reported.

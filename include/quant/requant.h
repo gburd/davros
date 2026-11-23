@@ -12,6 +12,7 @@
  */
 
 #include "quant/quant_mix.h"
+#include "quant/trellis_hessian.h"
 
 #define REQUANT_MAX_OVERRIDES 64
 
@@ -24,6 +25,10 @@ typedef struct {
     QmixOverride ov[REQUANT_MAX_OVERRIDES];
     int n_ov;
     int threads;                   /* 0: every online CPU */
+    /* Trellis tensors (TR1..TR4): with calib, block LDLQ on the inputs'
+     * second moments measured on its tokens (quant/trellis_hessian.h);
+     * NULL, the per-row MSE encoder.  Borrowed. */
+    const TrhSource *calib;
 } RequantOptions;
 
 /* Runs the conversion, printing one line per tensor.  0 on success, else 1

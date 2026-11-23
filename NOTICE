@@ -60,6 +60,7 @@ src/quant/kquant.c's header.
 ---
 
 src/quant/rht.c, src/quant/trellis.c, src/quant/trellis_enc.c, src/quant/trellis_ldlq.c,
+src/quant/lamq_artifact.c,
 src/quant/trellis_tables.inc, src/math/matmul_trellis.c, tools/trellis_tables.py
 and tools/trellis_ref.py port LookAtMyQuant's trellis codes, randomized
 Hadamard transform and packed format (opgraph/codes.py, opgraph/syntax.py, opgraph/frame.py,

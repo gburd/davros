@@ -2,7 +2,11 @@
  * cli/quantize_cmd.c: see cli/quantize_cmd.h.
  */
 #include "cli/quantize_cmd.h"
+#include "cli/model_load.h"
 #include "core/text_file.h"
+#include "math/simd_dispatch.h"
+#include "threading/cpu_probe.h"
+#include "tokenizer/tokenizer_gguf.h"
 #include "quant/imatrix_collect.h"
 #include "quant/quant_mix.h"
 #include "quant/requant.h"
@@ -19,12 +23,18 @@ static void usage(void) {
            "  llama-quantize for the same source, type, overrides and imatrix).\n"
            "  --type <TYPE>              Q4_K_M (= Q4_K), Q4_K_S, Q5_K_M (= Q5_K), Q5_K_S, Q6_K,\n"
            "                             Q3_K_S, Q3_K_M (= Q3_K), Q3_K_L, Q2_K, Q2_K_S, Q8_0,\n"
-           "                             Q4_0, Q4_1, Q5_0, Q5_1, F16, BF16, F32\n"
+           "                             Q4_0, Q4_1, Q5_0, Q5_1, F16, BF16, F32;\n"
+           "                             TR1, TR2, TR3, TR4: LookAtMyQuant trellis codes at 1-4\n"
+           "                             bits for the attention and FFN projections (Q8_0 for\n"
+           "                             the embedding and output head); davros-only files\n"
            "  --tensor-type <name=TYPE>  tensors whose name contains name get TYPE (repeatable)\n"
            "  --imatrix <file>           importance matrix (llama.cpp GGUF or .dat imatrix)\n"
            "  --pure                     every quantized tensor gets TYPE (no mix)\n"
            "  --allow-requantize         allow a quantized source tensor to be requantized\n"
-           "  --threads <N>              quantize on N threads (default: as --threads 0)\n");
+           "  --threads <N>              quantize on N threads (default: as --threads 0)\n"
+           "  --calib <text>             trellis types: encode by block LDLQ, weighting the\n"
+           "                             error by each projection's inputs on this text\n"
+           "  --calib-chunks <N>         chunks of 512 tokens of --calib to use (default 32)\n");
 }
 
 int quantize_cmd_wanted(int argc, char **argv) {
@@ -55,7 +65,12 @@ static int add_override(RequantOptions *o, char *arg) {
     return 0;
 }
 
-static int parse(RequantOptions *o, int argc, char **argv) {
+typedef struct {
+    const char *calib;
+    int chunks;
+} CalibArgs;
+
+static int parse(RequantOptions *o, CalibArgs *ca, int argc, char **argv) {
     const char *type = NULL;
     for (int i = 4; i < argc; i++) {
         int more = i + 1 < argc;
@@ -64,6 +79,8 @@ static int parse(RequantOptions *o, int argc, char **argv) {
         else if (strcmp(argv[i], "--threads") == 0 && more) o->threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--pure") == 0) o->pure = 1;
         else if (strcmp(argv[i], "--allow-requantize") == 0) o->allow_requantize = 1;
+        else if (strcmp(argv[i], "--calib") == 0 && more) ca->calib = argv[++i];
+        else if (strcmp(argv[i], "--calib-chunks") == 0 && more) ca->chunks = atoi(argv[++i]);
         else if (strcmp(argv[i], "--tensor-type") == 0 && more) {
             if (add_override(o, argv[++i]) != 0) return -1;
         } else {
@@ -83,6 +100,66 @@ static int parse(RequantOptions *o, int argc, char **argv) {
         fprintf(stderr, "Error: --threads must be >= 0\n");
         return -1;
     }
+    if (ca->chunks < 1 || ca->chunks > 4096) {
+        fprintf(stderr, "Error: --calib-chunks must be 1..4096\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* The source model, loaded to measure the calibration inputs. */
+typedef struct {
+    LoadedModel lm;
+    Tokenizer t;
+    int *toks;
+    ThreadPool *tp;
+    TrhSource src;
+} CalibModel;
+
+static void calib_free(CalibModel *c) {
+    tokenizer_free(&c->t);
+    free(c->toks);
+    if (c->tp) threadpool_destroy(c->tp);
+    loaded_model_free(&c->lm);
+}
+
+/* Loads o->in_path and tokenizes chunks * 512 tokens of the text.  0, or
+ * -1 with a message. */
+static int calib_load(CalibModel *c, const RequantOptions *o, const CalibArgs *ca) {
+    enum { N_CTX = 512 };
+    memset(c, 0, sizeof(*c));
+    tn_simd_init();
+    const int threads = o->threads > 0 ? o->threads : tn_get_optimal_thread_count();
+    c->tp = threads > 1 ? threadpool_create(threads) : NULL;
+    if (load_gguf_model(&c->lm, o->in_path, false, N_CTX, c->tp, false) != TN_OK) return -1;
+    if (tokenizer_load_from_gguf(&c->t, &c->lm.gguf_hdr) != TN_OK) {
+        fprintf(stderr, "Error: --calib: the source has no tokenizer\n");
+        return -1;
+    }
+    size_t len = 0;
+    char *text = tn_read_text_file(ca->calib, (size_t)64 << 20, &len);
+    if (!text) {
+        fprintf(stderr, "Error: cannot read %s (must be 1 B..64 MiB)\n", ca->calib);
+        return -1;
+    }
+    /* A token is rarely more than 16 bytes: read no more text than the chunks need. */
+    if (len > (size_t)ca->chunks * N_CTX * 16) len = (size_t)ca->chunks * N_CTX * 16;
+    c->toks = malloc(sizeof(int) * (len + 1));
+    const int got = c->toks ? tokenizer_encode(&c->t, text, len, c->toks, (int)len + 1) : -1;
+    free(text);
+    const int chunks = got < 0 ? 0 : (got / N_CTX < ca->chunks ? got / N_CTX : ca->chunks);
+    if (chunks < 1) {
+        fprintf(stderr, "Error: --calib %s has fewer than %d tokens\n", ca->calib, N_CTX);
+        return -1;
+    }
+    const Config *cfg = &c->lm.config;
+    c->src = (TrhSource){ cfg, &c->lm.weights, &c->lm.moe_config, c->lm.state, c->toks, N_CTX,
+                          chunks, cfg->bos_token_id >= 0 ? cfg->bos_token_id : c->t.bos_token_id };
+    if (!trh_supported(&c->src)) {
+        fprintf(stderr, "Error: --calib measures dense models on the batched CPU forward only\n");
+        return -1;
+    }
+    printf("calibration: %d chunks of %d tokens from %s\n", chunks, N_CTX, ca->calib);
     return 0;
 }
 
@@ -95,8 +172,17 @@ int quantize_cmd_run(int argc, char **argv) {
     memset(&o, 0, sizeof(o));
     o.in_path = argv[2];
     o.out_path = argv[3];
-    if (parse(&o, argc, argv) != 0) return 1;
-    return requant_run(&o);
+    CalibArgs ca = { NULL, 32 };
+    if (parse(&o, &ca, argc, argv) != 0) return 1;
+    if (!ca.calib) return requant_run(&o);
+    CalibModel cm;
+    int rc = 1;
+    if (calib_load(&cm, &o, &ca) == 0) {
+        o.calib = &cm.src;
+        rc = requant_run(&o);
+    }
+    calib_free(&cm);
+    return rc;
 }
 
 /* ── --imatrix-collect ─────────────────────────────────────────────────── */

@@ -24,6 +24,8 @@
 #include "math/matmul_trellis.h"
 #include "memory/aligned_alloc.h"
 #include "quant/lamq_artifact.h"
+#include "quant/quant_mix.h"
+#include "quant/trellis_hessian.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
 #include "threading/thread_pool.h"
@@ -445,6 +447,38 @@ static void test_lamq_artifact(void) {
     TEST_ASSERT(lamq_open(&b, "tests/assets", 1) != TN_OK, "a directory without a manifest is refused");
 }
 
+/* --quantize --type TR<k>: which tensors get a trellis code. */
+static void test_mix(void) {
+    int ft = -1;
+    TEST_ASSERT(qmix_ftype_parse("tr3", &ft, NULL) == 0 && ft == QMIX_FTYPE_TR3, "TR3 parses");
+    TEST_ASSERT(qmix_type_parse("TR2") == QMIX_TYPE_TR(2) && qmix_type_parse("tr5") < 0,
+                "--tensor-type takes TR1..TR4 only");
+    TEST_ASSERT(qmix_trellis_k(QMIX_TYPE_TR(4)) == 4 && qmix_trellis_k(GGUF_TYPE_Q4_K) == 0, "k");
+    QmixState qs;
+    memset(&qs, 0, sizeof(qs));
+    qs.ftype = QMIX_FTYPE_TR3;
+    const char *names[3];
+    names[0] = "token_embd.weight";
+    names[1] = "blk.0.attn_q.weight";
+    names[2] = "blk.0.ffn_down.weight";
+    qmix_prepare(&qs, names, 3);
+    TEST_ASSERT(qmix_tensor_type(&qs, "blk.0.attn_q.weight", 2, 576, GGUF_TYPE_F16) == QMIX_TYPE_TR(3),
+                "a projection gets TR3");
+    TEST_ASSERT(qmix_tensor_type(&qs, "blk.0.ffn_down.weight", 2, 1536, GGUF_TYPE_F16) ==
+                QMIX_TYPE_TR(3), "ffn_down (1536 = 128 * 12) gets TR3");
+    TEST_ASSERT(qmix_tensor_type(&qs, "token_embd.weight", 2, 576, GGUF_TYPE_F16) == GGUF_TYPE_Q8_0,
+                "the tied embedding gets the Q8_0 floor");
+    TEST_ASSERT(qs.n_fallback == 0, "the floor is not a fallback");
+    TEST_ASSERT(qmix_tensor_type(&qs, "blk.0.attn_k.weight", 2, 100, GGUF_TYPE_F16) == GGUF_TYPE_F16 &&
+                qs.n_fallback == 1, "a width with no Hadamard construction falls back");
+    TEST_ASSERT(qmix_tensor_type(&qs, "blk.0.attn_norm.weight", 1, 576, GGUF_TYPE_F32) == GGUF_TYPE_F32,
+                "norms stay");
+    int l = -1;
+    TEST_ASSERT(trh_input_of("blk.7.ffn_up.weight", &l) == 2 && l == 7, "ffn_up reads input 2");
+    TEST_ASSERT(trh_input_of("blk.3.attn_output.weight", &l) == 1 && l == 3, "o reads input 1");
+    TEST_ASSERT(trh_input_of("token_embd.weight", &l) < 0, "the embedding is no projection");
+}
+
 static void test_gemv_encode(void) {
     ThreadPool *tp = threadpool_create(4);
     double err[5] = { 0 };
@@ -473,5 +507,6 @@ int main(void) {
     RUN_TEST(test_gguf_type);
     RUN_TEST(test_ldlq);
     RUN_TEST(test_lamq_artifact);
+    RUN_TEST(test_mix);
     TEST_SUMMARY();
 }

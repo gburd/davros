@@ -22,8 +22,20 @@ enum {
     QMIX_FTYPE_Q8_0 = 7, QMIX_FTYPE_Q5_0 = 8, QMIX_FTYPE_Q5_1 = 9, QMIX_FTYPE_Q2_K = 10,
     QMIX_FTYPE_Q3_K_S = 11, QMIX_FTYPE_Q3_K_M = 12, QMIX_FTYPE_Q3_K_L = 13,
     QMIX_FTYPE_Q4_K_S = 14, QMIX_FTYPE_Q4_K_M = 15, QMIX_FTYPE_Q5_K_S = 16,
-    QMIX_FTYPE_Q5_K_M = 17, QMIX_FTYPE_Q6_K = 18, QMIX_FTYPE_Q2_K_S = 21, QMIX_FTYPE_BF16 = 32
+    QMIX_FTYPE_Q5_K_M = 17, QMIX_FTYPE_Q6_K = 18, QMIX_FTYPE_Q2_K_S = 21, QMIX_FTYPE_BF16 = 32,
+    /* davros's own: LookAtMyQuant trellis codes at k = 1..4 bits for the
+     * attention and FFN projections (quant/trellis.h), Q8_0 for the
+     * embedding and output head.  Numbered past llama.cpp's. */
+    QMIX_FTYPE_TR1 = 1001, QMIX_FTYPE_TR2 = 1002, QMIX_FTYPE_TR3 = 1003, QMIX_FTYPE_TR4 = 1004
 };
+
+/* A tensor type of the plan that is a trellis code at k bits: written as
+ * GGUF_TYPE_DV_TRELLIS (one group, the built-in table for k).  Never a
+ * GGUFType; qmix_trellis_k() tells them apart. */
+#define QMIX_TYPE_TR(k) (1100 + (k))
+
+/* k (1..4) of a QMIX_TYPE_TR type, else 0. */
+int qmix_trellis_k(int type);
 
 /* A --tensor-type override: tensors whose name matches pattern get type. */
 typedef struct {
@@ -51,8 +63,8 @@ typedef struct {
  * one davros writes. */
 int qmix_ftype_parse(const char *s, int *ftype, const char **canon);
 
-/* A GGUF type name (case-insensitive, "q8_0") to its GGUFType, -1 if
- * unknown or not one quant/kquant.h writes. */
+/* A GGUF type name (case-insensitive, "q8_0") to its GGUFType, or "TR1"..
+ * "TR4" to QMIX_TYPE_TR(k); -1 if unknown or not one davros writes. */
 int qmix_type_parse(const char *s);
 
 /* The default tensor type of a file type. */
@@ -71,7 +83,11 @@ int qmix_name_cmp(const char *a, const char *b);
 void qmix_prepare(QmixState *qs, const char *const *names, int n);
 
 /* The type tensor `name` (ne0 columns, GGUF type cur_type) is written as.
- * A tensor qmix_allows refuses keeps cur_type. */
+ * A tensor qmix_allows refuses keeps cur_type.  A trellis type goes only to
+ * a 2-D attention or FFN projection whose width has a Hadamard
+ * construction (quant/rht.h); anything else asked for one gets Q8_0 (F16
+ * when its rows are not whole Q8_0 blocks), counted as a fallback when an
+ * override asked for it. */
 int qmix_tensor_type(QmixState *qs, const char *name, int n_dims, int64_t ne0, int cur_type);
 
 /* Whether a tensor of this name and type needs importance weights

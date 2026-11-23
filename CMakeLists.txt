@@ -545,6 +545,7 @@ set(QUANT_SOURCES
     src/quant/rht.c
     src/quant/trellis.c
     src/quant/trellis_enc.c
+    src/quant/trellis_hessian.c
     src/quant/trellis_ldlq.c
 )
 

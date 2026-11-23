@@ -13,6 +13,12 @@
  *      (ggml_n_dims);
  *   3. each tensor's data: copied when its type is unchanged, else expanded
  *      to F32 and quantized with its importance weights.
+ *
+ * davros's trellis types (TR1..TR4, quant/trellis.h) are written as
+ * GGUF_TYPE_DV_TRELLIS by tr_encode, or with a calibration source by block
+ * LDLQ (tr_encode_ldlq): the second moments H of a range of layers are
+ * measured, the range's tensors encoded, then the next range.  q, k and v
+ * (and gate, up) read one input and share its rotation and H.
  */
 #include "quant/requant.h"
 #include "core/gguf_quant.h"
@@ -21,6 +27,8 @@
 #include "quant/imatrix.h"
 #include "quant/kquant.h"
 #include "quant/qsrc.h"
+#include "quant/trellis.h"
+#include "kv_cache/kv_strategy.h"
 #include "threading/cpu_probe.h"
 #include "threading/thread_pool.h"
 
@@ -37,6 +45,18 @@ typedef struct {
     int type;
     uint32_t n_dims;   /* ggml_n_dims of the source shape */
 } Plan;
+
+/* The GGUF type a plan type is written as. */
+static int file_type_of(int type) {
+    return qmix_trellis_k(type) ? GGUF_TYPE_DV_TRELLIS : type;
+}
+
+/* Bytes of a tensor of plan type `type`, 0 when the shape does not fit. */
+static size_t out_bytes_of(int type, uint32_t n_dims, const uint64_t *dims) {
+    const int k = qmix_trellis_k(type);
+    if (k) return n_dims == 2 ? tr_tensor_bytes_encoded(k, (int)dims[0], (int)dims[1]) : 0;
+    return gw_tensor_bytes(type, n_dims, dims);
+}
 
 static int cmp_plan(const void *a, const void *b) {
     return qmix_name_cmp(((const Plan *)a)->src.name, ((const Plan *)b)->src.name);
@@ -156,9 +176,104 @@ static int tensor_imatrix(const ImatSet *im, const Plan *p, float **qw) {
     return 0;
 }
 
+/* ── Trellis tensors ─────────────────────────────────────────────────────── */
+
+/* The calibration state of a run: H for a range of layers, and the LDLQ
+ * environment of each input of the current layer. */
+typedef struct {
+    const TrhSource *src;
+    float **h;                         /* [(l - l0) * TRH_PER_LAYER + i], or NULL */
+    int l0, l1;                        /* the layers h holds */
+    int env_layer;                     /* the layer env[] belongs to, -1 none */
+    TrLdlqEnv env[TRH_PER_LAYER];
+} TrCalib;
+
+static void calib_free_h(TrCalib *c) {
+    for (int k = 0; c->h && k < (c->l1 - c->l0) * TRH_PER_LAYER; k++) free(c->h[k]);
+    free(c->h);
+    c->h = NULL;
+}
+
+static void calib_free_env(TrCalib *c) {
+    for (int i = 0; i < TRH_PER_LAYER; i++) tr_ldlq_env_free(&c->env[i]);
+    c->env_layer = -1;
+}
+
+/* Layers per H pass: as many as a quarter of free RAM holds, at least one. */
+static int layers_per_pass(const Config *cfg) {
+    const long long free_ram = (long long)tn_get_free_ram();
+    const size_t one = trh_bytes(cfg, 0, 1);
+    long long n = one ? (free_ram / 4) / (long long)one : 1;
+    if (n < 1) n = 1;
+    return n > cfg->n_layers ? cfg->n_layers : (int)n;
+}
+
+/* The LDLQ environment of input i of layer l, measuring H when needed. */
+static const TrLdlqEnv *calib_env(TrCalib *c, int l, int i, ThreadPool *tp) {
+    if (c->env_layer != l) {
+        calib_free_env(c);
+        c->env_layer = l;
+    }
+    if (c->env[i].u) return &c->env[i];
+    if (!c->h || l < c->l0 || l >= c->l1) {
+        calib_free_h(c);
+        const int n = layers_per_pass(c->src->cfg);
+        c->l0 = l;
+        c->l1 = l + n > c->src->cfg->n_layers ? c->src->cfg->n_layers : l + n;
+        printf("\n[trellis] measuring H for layers %d-%d on %d chunks of %d tokens (%.1f GiB) ..\n",
+               c->l0, c->l1 - 1, c->src->n_chunks, c->src->n_ctx,
+               trh_bytes(c->src->cfg, c->l0, c->l1) / 1073741824.0);
+        fflush(stdout);
+        if (trh_collect(c->src, c->l0, c->l1, tp, &c->h) != TN_OK) {
+            fprintf(stderr, "Error: measuring the calibration inputs failed\n");
+            return NULL;
+        }
+    }
+    float **slot = &c->h[(l - c->l0) * TRH_PER_LAYER + i];
+    /* One sign seed per input, so the projections that share it share H's rotation. */
+    const TernaryError e = tr_ldlq_env_init(&c->env[i], *slot, trh_input_width(c->src->cfg, i),
+                                            0x7e115000u + (uint64_t)(l * TRH_PER_LAYER + i), tp);
+    free(*slot);
+    *slot = NULL;
+    if (e != TN_OK) {
+        fprintf(stderr, "Error: layer %d input %d: factoring H failed (%s)\n", l, i, tn_error_str(e));
+        return NULL;
+    }
+    return &c->env[i];
+}
+
+/* f (d rows of n floats) as a DV_TRELLIS tensor at k bits into q. */
+static int encode_trellis(const Plan *p, const float *f, int k, TrCalib *c, size_t index, void *q,
+                          size_t q_bytes, ThreadPool *tp) {
+    const int n = (int)p->src.dims[0], d = (int)p->src.dims[1];
+    TrEncoded e;
+    TernaryError er;
+    int layer = -1;
+    const int input = c->src ? trh_input_of(p->src.name, &layer) : -1;
+    if (input >= 0) {
+        const TrLdlqEnv *env = calib_env(c, layer, input, tp);
+        if (!env) return -1;
+        if (env->n != n) {
+            fprintf(stderr, "Error: %s: %d columns, its input has %d\n", p->src.name, n, env->n);
+            return -1;
+        }
+        er = tr_encode_ldlq(&e, f, d, k, env, tp);
+    } else {
+        er = tr_encode(&e, f, n, d, k, 0x7e110000u + (uint64_t)index, tp);
+    }
+    if (er != TN_OK) {
+        fprintf(stderr, "Error: %s: trellis encoding failed (%s)\n", p->src.name, tn_error_str(er));
+        return -1;
+    }
+    const int ok = tr_tensor_bytes(&e.m) == q_bytes;
+    if (ok) tr_tensor_write(&e.m, q);
+    tr_encoded_free(&e);
+    return ok ? 0 : -1;
+}
+
 /* Step 3 for one tensor whose type changes. */
 static int convert(const RequantOptions *o, const Plan *p, const ImatSet *im, GgufWriter *w,
-                   ThreadPool *tp) {
+                   ThreadPool *tp, TrCalib *calib, size_t index) {
     const QSrcTensor *s = &p->src;
     int quantized_src = s->dtype != GGUF_TYPE_F32 && s->dtype != GGUF_TYPE_F16 &&
                         s->dtype != GGUF_TYPE_BF16;
@@ -168,7 +283,7 @@ static int convert(const RequantOptions *o, const Plan *p, const ImatSet *im, Gg
         return -1;
     }
     size_t n = (size_t)(s->dims[0] * s->dims[1] * s->dims[2] * s->dims[3]);
-    size_t out_bytes = gw_tensor_bytes(p->type, p->n_dims, s->dims);
+    size_t out_bytes = out_bytes_of(p->type, p->n_dims, s->dims);
     float *f = malloc(sizeof(float) * n), *qw = NULL;
     void *q = malloc(out_bytes);
     int rc = -1;
@@ -187,13 +302,22 @@ static int convert(const RequantOptions *o, const Plan *p, const ImatSet *im, Gg
             goto done;
         }
     }
-    if (tensor_imatrix(im, p, &qw) != 0) goto done;
-    KqTensorArgs a = { p->type, f, q, (int64_t)(n / s->dims[0]), (int64_t)s->dims[0],
-                       (int64_t)s->dims[1], qw };
-    if (kq_quantize_tensor(&a, tp) != out_bytes) goto done;
+    if (qmix_trellis_k(p->type)) {
+        if (encode_trellis(p, f, qmix_trellis_k(p->type), calib, index, q, out_bytes, tp) != 0)
+            goto done;
+    } else {
+        if (tensor_imatrix(im, p, &qw) != 0) goto done;
+        KqTensorArgs a = { p->type, f, q, (int64_t)(n / s->dims[0]), (int64_t)s->dims[0],
+                           (int64_t)s->dims[1], qw };
+        if (kq_quantize_tensor(&a, tp) != out_bytes) goto done;
+    }
     rc = gw_tensor_data(w, q, out_bytes);
-    printf("converting to %s .. size = %8.2f MiB -> %8.2f MiB\n", gguf_type_name((GGUFType)p->type),
-           s->size_bytes / 1048576.0, out_bytes / 1048576.0);
+    if (qmix_trellis_k(p->type))
+        printf("converting to TR%d .. size = %8.2f MiB -> %8.2f MiB\n", qmix_trellis_k(p->type),
+               s->size_bytes / 1048576.0, out_bytes / 1048576.0);
+    else
+        printf("converting to %s .. size = %8.2f MiB -> %8.2f MiB\n",
+               gguf_type_name((GGUFType)p->type), s->size_bytes / 1048576.0, out_bytes / 1048576.0);
 done:
     free(f);
     free(q);
@@ -205,6 +329,10 @@ static int write_tensors(const RequantOptions *o, const Plan *p, int n, const Im
                          GgufWriter *w, size_t *total_in, size_t *total_out) {
     int threads = o->threads > 0 ? o->threads : tn_get_optimal_thread_count();
     ThreadPool *tp = threads > 1 ? threadpool_create(threads) : NULL;
+    TrCalib calib;
+    memset(&calib, 0, sizeof(calib));
+    calib.src = o->calib;
+    calib.env_layer = -1;
     int rc = 0;
     for (int i = 0; i < n && rc == 0; i++) {
         printf("[%4d/%4d] %-36s - [%5llu, %5llu, %5llu, %5llu], type = %6s, ", i + 1, n, p[i].src.name,
@@ -217,10 +345,12 @@ static int write_tensors(const RequantOptions *o, const Plan *p, int n, const Im
             rc = gw_tensor_data(w, p[i].src.data, p[i].src.size_bytes);
             *total_out += p[i].src.size_bytes;
         } else {
-            rc = convert(o, &p[i], im, w, tp);
-            *total_out += gw_tensor_bytes(p[i].type, p[i].n_dims, p[i].src.dims);
+            rc = convert(o, &p[i], im, w, tp, &calib, (size_t)i);
+            *total_out += out_bytes_of(p[i].type, p[i].n_dims, p[i].src.dims);
         }
     }
+    calib_free_env(&calib);
+    calib_free_h(&calib);
     if (tp) threadpool_destroy(tp);
     return rc;
 }
@@ -254,8 +384,10 @@ int requant_run(const RequantOptions *o) {
         write_meta(&w, qsrc_model_header(m), o, &im);
         int bad = 0;
         for (int i = 0; i < n && !bad; i++)
-            bad = gw_tensor(&w, p[i].src.name, p[i].n_dims, p[i].src.dims, p[i].type,
-                            p[i].type == p[i].src.dtype ? p[i].src.size_bytes : 0) != 0;
+            bad = gw_tensor(&w, p[i].src.name, p[i].n_dims, p[i].src.dims, file_type_of(p[i].type),
+                            p[i].type == p[i].src.dtype ? p[i].src.size_bytes
+                                                        : out_bytes_of(p[i].type, p[i].n_dims,
+                                                                       p[i].src.dims)) != 0;
         if (bad) {
             fprintf(stderr, "Error: a tensor's shape does not fit its type\n");
             w.failed = 1;
