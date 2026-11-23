@@ -40,6 +40,7 @@
   BF16 handling, unchanged).
 - Check: `tools/src_compare.c` (`make src-compare`) compares headers key by key and tensor by
   tensor, tokenizer ids on 8 texts, and greedy logits; `tests/e2e_safetensors.sh`.
+
 ### 2026-11-23 — --engines priority check: the real bound (wip/fix-engprio)
 
 - What: `engine_for_job()` logs a `[route]` debug line per pick (`--log-level debug`);

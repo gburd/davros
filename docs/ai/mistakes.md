@@ -27,6 +27,7 @@
   shard plus config.json and the tokenizer files), and main.c uses it.
 - Prevention: before rebasing a branch that removes or renames a struct field or a local's
   meaning, grep the new base for every user of it, even when the merge is clean.
+
 ### 2026-11-23 — e2e_parallel: a priority bound the router cannot meet
 
 - wip/fix-engprio: the `--engines 2` priority check failed about 1 run in 3 on a loaded host
