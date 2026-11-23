@@ -4,6 +4,17 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-22 — Disk KV checkpoints
+
+- Checkpoints are keyed by content: a hash of the model file (header plus sampled weight pages),
+  its shape and RoPE settings, plus each request's adapter hash and `cache_salt`. Steered
+  prompts are not persisted because the steering key is a vector's address.
+- The rendered-text prefix match (ds4's) was dropped: once the seam is cut after a special
+  token and checked at load it can only find what the token match finds, and doing it
+  correctly needs a full tokenization anyway.
+- The store is off with device parts until device KV can be read back.
+- The REPL is multi-turn by default; `--repl-single-turn` keeps one prompt per line for scripts.
+
 ### 2026-11-22 — Owner: fit-to-host quantization is required
 
 - davros quantizes a high-precision model at load to fit the host (ROADMAP 5.12), using

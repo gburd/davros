@@ -134,6 +134,9 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
 - Tool calling (`tools`, `tool_choice`) for Qwen, Llama 3 and Mistral chat formats, and
   `response_format` `json_schema` (output constrained by a grammar built from the schema);
   `--grammar-memory-mb` bounds the memory all requests' grammars use
+- Disk KV checkpoints (`--kv-disk-dir`, `--kv-disk-mb`) that survive restarts, so a long
+  conversation's next turn skips its prefill; the REPL keeps the conversation, with `/clear`,
+  `/save NAME` and `/load NAME`
 - `POST /v1/embeddings` for embedding models (bge, nomic-embed, Qwen3-Embedding), at most 2048
   inputs and 65536 tokens per request; `--embed` prints a text's vector
 - OpenAI `/v1/responses` (with `previous_response_id`) and Anthropic `/v1/messages`; a stored

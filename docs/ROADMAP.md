@@ -354,7 +354,11 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     the uninstalled `os_thread.h`; ask for a public call alongside U6); one engine per node for
     `--engines N` (3.9). (S once the public call exists) (**2026-11-22**: still no public
     affinity call in libxtc main; `thread_mask.c` unchanged; blocked on 21.2.)
-12. **Files and I/O through libxtc.** Static assets, config saves, prompt-cache snapshots, the
+12. **Files and I/O through libxtc.** (**2026-11-22**: static assets, config saves (the
+    `config` proc, no `g_save_lock`, `fdatasync` before the rename) and KV checkpoints use
+    `xtc_fs`/`xtc_aio`; `make XTC_IO_BACKEND=uring` builds libxtc on io_uring, measured no
+    faster than epoll here. Open: prompt-cache snapshot files, SSD expert streaming; gaps in
+    libxtc report 21.12.) Static assets, config saves, prompt-cache snapshots, the
     disk KV store (3.15) and SSD expert streaming (5.8) use `xtc_aio`, `xtc_fs` and
     `xtc_bdev`, so reads park a fiber instead of holding a blocking-pool thread. The epoll
     backend sends `xtc_aio` to the blocking pool; the io_uring backend (design P6) makes it
@@ -539,7 +543,17 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     prefix, a rendered-text prefix match rebuilds the prompt as the checkpoint's tokens plus a
     freshly tokenized suffix. A supervised `kvstore` proc owns the directory; after an engine
     restart, slots reload from checkpoints instead of prefilling again. Extends 3.3b, and the
-    REPL and `/agent` gain session save and resume on the same store. (M)
+    REPL and `/agent` gain session save and resume on the same store. (M) (**done 2026-11-22**,
+    `--kv-disk-dir`, `--kv-disk-mb`: one file per checkpoint, named by the model key, the
+    request key and the tokens; the next turn loads the longest checkpoint its tokens begin
+    with (a restarted SmolLM2-135M server: TTFT 1344 to 41 ms, same reply). The model key hashes
+    the model file (header and sampled weight pages), its shape and the RoPE settings; each
+    checkpoint carries its request's adapter hash and `cache_salt`; steered prompts are not
+    persisted. A supervised `kvstore` proc owns the directory; engine restarts reload from it;
+    the REPL is multi-turn with `/save` and `/load` (`--repl-single-turn` for scripts). The
+    rendered-text match was dropped: it could only find what the token match finds. Off with
+    `--device`, since the KV lives in the device parts. Open: device KV read back for
+    checkpoints, loading and writing off the device thread, `/agent` save and resume.)
 16. **Activation steering:** llama.cpp-style control vectors and ds4's per-layer direction
     (`y -= scale * d * dot(d, y)`), per request, without rebuilding the KV. (S) (**done
     2026-11-22 on the CPU**: `--control-vector`, `--control-vector-scaled`, a layer range, add and
