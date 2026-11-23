@@ -2,3 +2,5 @@ models/microsoft-bitnet-b1.58-2B-4T/*.safetensors filter=lfs diff=lfs merge=lfs 
 models/microsoft-bitnet-b1.58-2B-4T/*.bin filter=lfs diff=lfs merge=lfs -text
 *.bin filter=lfs diff=lfs merge=lfs -text
 *.gguf filter=lfs diff=lfs merge=lfs -text
+# Test fixtures stay plain git objects: a clone without git-lfs must run the tests.
+tests/assets/**/*.bin -filter -diff -merge -text
