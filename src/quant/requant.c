@@ -26,7 +26,7 @@
 #include "quant/gguf_write.h"
 #include "quant/imatrix.h"
 #include "quant/kquant.h"
-#include "quant/qsrc.h"
+#include "core/src_tensor.h"
 #include "quant/trellis.h"
 #include "kv_cache/kv_strategy.h"
 #include "threading/cpu_probe.h"
@@ -41,7 +41,7 @@
 
 /* One output tensor: its source and the type it gets. */
 typedef struct {
-    QSrcTensor src;
+    SrcTensor src;
     int type;
     uint32_t n_dims;   /* ggml_n_dims of the source shape */
 } Plan;
@@ -109,12 +109,12 @@ static void model_params(QmixState *qs, const GGUFHeader *h) {
 }
 
 /* Steps 1-2: the type of every tensor, sorted.  NULL on error. */
-static Plan *make_plan(const RequantOptions *o, const QSrcModel *m, QmixState *qs, int *n_out) {
-    int n = (int)qsrc_model_n_tensors(m);
+static Plan *make_plan(const RequantOptions *o, const SrcModel *m, QmixState *qs, int *n_out) {
+    int n = (int)src_model_n_tensors(m);
     Plan *p = calloc((size_t)(n ? n : 1), sizeof(Plan));
     const char **names = calloc((size_t)(n ? n : 1), sizeof(char *));
     if (!p || !names) { free(p); free(names); return NULL; }
-    for (int i = 0; i < n; i++) qsrc_model_tensor(m, (size_t)i, &p[i].src);
+    for (int i = 0; i < n; i++) src_model_tensor(m, (size_t)i, &p[i].src);
     qsort(p, (size_t)n, sizeof(Plan), cmp_plan);
     for (int i = 0; i < n; i++) names[i] = p[i].src.name;
     qmix_prepare(qs, names, n);
@@ -271,26 +271,28 @@ static int encode_trellis(const Plan *p, const float *f, int k, TrCalib *c, size
     return ok ? 0 : -1;
 }
 
-/* Step 3 for one tensor whose type changes. */
-static int convert(const RequantOptions *o, const Plan *p, const ImatSet *im, GgufWriter *w,
-                   ThreadPool *tp, TrCalib *calib, size_t index) {
-    const QSrcTensor *s = &p->src;
-    int quantized_src = s->dtype != GGUF_TYPE_F32 && s->dtype != GGUF_TYPE_F16 &&
-                        s->dtype != GGUF_TYPE_BF16;
-    if (quantized_src && !o->allow_requantize) {
-        fprintf(stderr, "Error: requantizing from type %s is disabled (--allow-requantize)\n",
-                gguf_type_name((GGUFType)s->dtype));
-        return -1;
-    }
-    size_t n = (size_t)(s->dims[0] * s->dims[1] * s->dims[2] * s->dims[3]);
-    size_t out_bytes = out_bytes_of(p->type, p->n_dims, s->dims);
-    float *f = malloc(sizeof(float) * n), *qw = NULL;
-    void *q = malloc(out_bytes);
-    int rc = -1;
-    if (!f || !q) goto done;
-    if (gguf_dequant(f, s->data, s->dtype, n) != 0) {
+/* Rows of F32 a slab holds at most (64 MiB), so converting a K-quant
+ * tensor needs bounded memory whatever its size (llama-quantize works in
+ * slabs too).  A trellis tensor is encoded whole: its encoder reads every
+ * row. */
+#define SLAB_ELEMS ((size_t)16 << 20)
+
+/* Rows per slab: whole experts of a 3-D tensor (each expert has its own
+ * importance weights), else rows, at least one of either. */
+static size_t slab_rows(const SrcTensor *s) {
+    size_t row = (size_t)s->dims[0];
+    size_t unit = s->dims[2] > 1 ? (size_t)s->dims[1] : 1;
+    size_t units = SLAB_ELEMS / (row * unit);
+    return (units ? units : 1) * unit;
+}
+
+/* Expands rows [r0, r0 + nr) of s to F32 in f and checks them.  0, or -1
+ * with a message. */
+static int slab_f32(const SrcTensor *s, size_t nrow, size_t r0, size_t nr, float *f) {
+    size_t row_bytes = s->size_bytes / nrow, n = nr * (size_t)s->dims[0];
+    if (gguf_dequant(f, (const char *)s->data + r0 * row_bytes, s->dtype, n) != 0) {
         fprintf(stderr, "Error: %s: no decoder for %s\n", s->name, gguf_type_name((GGUFType)s->dtype));
-        goto done;
+        return -1;
     }
     /* A NaN or Inf would quantize to an all-zero block without a word
      * (the release build skips the quantizers' asserts): refuse the tensor,
@@ -298,30 +300,83 @@ static int convert(const RequantOptions *o, const Plan *p, const ImatSet *im, Gg
     for (size_t i = 0; i < n; i++) {
         if (!isfinite(f[i])) {
             fprintf(stderr, "Error: %s: element %zu is not finite (%g); the source is damaged\n",
-                    s->name, i, (double)f[i]);
-            goto done;
+                    s->name, r0 * (size_t)s->dims[0] + i, (double)f[i]);
+            return -1;
         }
     }
-    if (qmix_trellis_k(p->type)) {
-        if (encode_trellis(p, f, qmix_trellis_k(p->type), calib, index, q, out_bytes, tp) != 0)
-            goto done;
-    } else {
-        if (tensor_imatrix(im, p, &qw) != 0) goto done;
-        KqTensorArgs a = { p->type, f, q, (int64_t)(n / s->dims[0]), (int64_t)s->dims[0],
-                           (int64_t)s->dims[1], qw };
-        if (kq_quantize_tensor(&a, tp) != out_bytes) goto done;
+    return 0;
+}
+
+/* A K-quant (or legacy) tensor, a slab of rows at a time. */
+static int convert_kquant(const Plan *p, const ImatSet *im, GgufWriter *w, ThreadPool *tp) {
+    const SrcTensor *s = &p->src;
+    size_t ne0 = (size_t)s->dims[0];
+    size_t nrow = (size_t)(s->dims[1] * s->dims[2] * s->dims[3]);
+    size_t per = slab_rows(s), out_row = kq_row_size(p->type, (int64_t)ne0);
+    float *f = malloc(sizeof(float) * per * ne0), *qw = NULL;
+    void *q = malloc(per * out_row);
+    int rc = -1;
+    if (!f || !q || out_row == 0) goto done;
+    if (tensor_imatrix(im, p, &qw) != 0) goto done;
+    for (size_t r0 = 0; r0 < nrow; r0 += per) {
+        size_t nr = nrow - r0 < per ? nrow - r0 : per;
+        if (slab_f32(s, nrow, r0, nr, f) != 0) goto done;
+        /* A 3-D tensor's slab starts on an expert: its weights follow. */
+        size_t expert = s->dims[2] > 1 ? r0 / (size_t)s->dims[1] : 0;
+        KqTensorArgs a = { p->type, f, q, (int64_t)nr, (int64_t)ne0, (int64_t)s->dims[1],
+                           qw ? qw + expert * ne0 : NULL };
+        if (kq_quantize_tensor(&a, tp) != nr * out_row) goto done;
+        if (gw_tensor_part(w, q, nr * out_row) != 0) goto done;
     }
-    rc = gw_tensor_data(w, q, out_bytes);
-    if (qmix_trellis_k(p->type))
-        printf("converting to TR%d .. size = %8.2f MiB -> %8.2f MiB\n", qmix_trellis_k(p->type),
-               s->size_bytes / 1048576.0, out_bytes / 1048576.0);
-    else
-        printf("converting to %s .. size = %8.2f MiB -> %8.2f MiB\n",
-               gguf_type_name((GGUFType)p->type), s->size_bytes / 1048576.0, out_bytes / 1048576.0);
+    rc = 0;
 done:
     free(f);
     free(q);
     free(qw);
+    return rc;
+}
+
+/* A trellis tensor, whole. */
+static int convert_trellis(const Plan *p, GgufWriter *w, ThreadPool *tp, TrCalib *calib,
+                           size_t index) {
+    const SrcTensor *s = &p->src;
+    size_t nrow = (size_t)(s->dims[1] * s->dims[2] * s->dims[3]);
+    size_t n = nrow * (size_t)s->dims[0];
+    size_t out_bytes = out_bytes_of(p->type, p->n_dims, s->dims);
+    float *f = malloc(sizeof(float) * n);
+    void *q = malloc(out_bytes);
+    int rc = -1;
+    if (f && q && slab_f32(s, nrow, 0, nrow, f) == 0 &&
+        encode_trellis(p, f, qmix_trellis_k(p->type), calib, index, q, out_bytes, tp) == 0)
+        rc = gw_tensor_data(w, q, out_bytes);
+    free(f);
+    free(q);
+    return rc;
+}
+
+/* Step 3 for one tensor whose type changes. */
+static int convert(const RequantOptions *o, const Plan *p, const ImatSet *im, GgufWriter *w,
+                   ThreadPool *tp, TrCalib *calib, size_t index) {
+    const SrcTensor *s = &p->src;
+    int quantized_src = s->dtype != GGUF_TYPE_F32 && s->dtype != GGUF_TYPE_F16 &&
+                        s->dtype != GGUF_TYPE_BF16;
+    if (quantized_src && !o->allow_requantize) {
+        fprintf(stderr, "Error: requantizing from type %s is disabled (--allow-requantize)\n",
+                gguf_type_name((GGUFType)s->dtype));
+        return -1;
+    }
+    const int k = qmix_trellis_k(p->type);
+    int rc = k ? convert_trellis(p, w, tp, calib, index) : convert_kquant(p, im, w, tp);
+    if (rc == 0) {
+        size_t out_bytes = out_bytes_of(p->type, p->n_dims, s->dims);
+        if (k)
+            printf("converting to TR%d .. size = %8.2f MiB -> %8.2f MiB\n", k,
+                   s->size_bytes / 1048576.0, out_bytes / 1048576.0);
+        else
+            printf("converting to %s .. size = %8.2f MiB -> %8.2f MiB\n",
+                   gguf_type_name((GGUFType)p->type), s->size_bytes / 1048576.0,
+                   out_bytes / 1048576.0);
+    }
     return rc;
 }
 
@@ -360,12 +415,12 @@ int requant_run(const RequantOptions *o) {
         fprintf(stderr, "Error: input and output files are the same: %s\n", o->in_path);
         return 1;
     }
-    QSrcModel *m = NULL;
-    if (qsrc_model_open(&m, o->in_path) != TN_OK) return 1;
+    SrcModel *m = NULL;
+    if (src_model_open(&m, o->in_path) != TN_OK) return 1;
     ImatSet im;
     memset(&im, 0, sizeof(im));
     if (o->imatrix_path && imat_load(&im, o->imatrix_path) != 0) {
-        qsrc_model_close(m);
+        src_model_close(m);
         return 1;
     }
     QmixState qs;
@@ -375,13 +430,13 @@ int requant_run(const RequantOptions *o) {
     qs.has_imatrix = o->imatrix_path != NULL;
     qs.ov = o->ov;
     qs.n_ov = o->n_ov;
-    model_params(&qs, qsrc_model_header(m));
+    model_params(&qs, src_model_header(m));
     int n = 0, rc = 1;
     size_t tin = 0, tout = 0;
     GgufWriter w;
     Plan *p = make_plan(o, m, &qs, &n);
     if (p && gw_init(&w, o->out_path) == 0) {
-        write_meta(&w, qsrc_model_header(m), o, &im);
+        write_meta(&w, src_model_header(m), o, &im);
         int bad = 0;
         for (int i = 0; i < n && !bad; i++)
             bad = gw_tensor(&w, p[i].src.name, p[i].n_dims, p[i].src.dims, file_type_of(p[i].type),
@@ -405,6 +460,6 @@ int requant_run(const RequantOptions *o) {
     }
     free(p);
     imat_free(&im);
-    qsrc_model_close(m);
+    src_model_close(m);
     return rc;
 }

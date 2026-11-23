@@ -7,6 +7,9 @@
  * davros writes from the same metadata, tensors and bytes is byte-identical
  * to llama-quantize's.
  *
+ * A general.alignment key (gw_kv_u32 or gw_kv_copy) sets the alignment the
+ * file is laid out with, so the key always describes the layout.
+ *
  * Use: gw_init, add the metadata (gw_kv_*) and every tensor's shape and type
  * (gw_tensor) in file order, gw_begin (writes the header), then
  * gw_tensor_data for each tensor in the same order, then gw_finish.
@@ -34,7 +37,8 @@ typedef struct {
     uint64_t n_kv;
     GwTensor *t;
     int n_t, cap_t, next;
-    size_t alignment;
+    size_t alignment;    /* GGUF_DEFAULT_ALIGNMENT, or a general.alignment key given first */
+    size_t cur;          /* bytes of tensor `next` written so far (gw_tensor_part) */
     int failed;          /* an allocation or write failed: gw_finish reports it */
 } GgufWriter;
 
@@ -61,6 +65,10 @@ int gw_begin(GgufWriter *w);
 
 /* Writes the next tensor's bytes (n must be its size) and its padding. */
 int gw_tensor_data(GgufWriter *w, const void *data, size_t n);
+
+/* Writes the next n bytes of the current tensor; the tensor is done (and
+ * padded) when its size has been written.  -1 past its end. */
+int gw_tensor_part(GgufWriter *w, const void *data, size_t n);
 
 /* Closes the file.  0 if every write succeeded, else -1 (and a message). */
 int gw_finish(GgufWriter *w);

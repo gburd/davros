@@ -253,7 +253,6 @@ set(CORE_SOURCES
     src/quant/quant_mix.c
     src/quant/gguf_write.c
     src/quant/imatrix.c
-    src/quant/qsrc.c
     src/quant/requant.c
     src/quant/imatrix_collect.c
     src/core/hardware_profile.c

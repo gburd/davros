@@ -46,7 +46,16 @@ static void kv_key(GgufWriter *w, const char *key, uint32_t type) {
     w->n_kv++;
 }
 
+/* A general.alignment the writer is given becomes the layout it writes, so
+ * the file declares the alignment its offsets use.  Must come before the
+ * first gw_tensor (offsets are computed there). */
+static void take_alignment(GgufWriter *w, const char *key, uint32_t v) {
+    if (strcmp(key, "general.alignment") == 0 && v > 0 && (v & (v - 1)) == 0 && w->n_t == 0)
+        w->alignment = v;
+}
+
 void gw_kv_u32(GgufWriter *w, const char *key, uint32_t v) {
+    take_alignment(w, key, v);
     kv_key(w, key, GGUF_VAL_UINT32);
     kv_u32(w, v);
 }
@@ -94,6 +103,7 @@ static size_t array_bytes(const GGUFMeta *m) {
 }
 
 void gw_kv_copy(GgufWriter *w, const GGUFMeta *m) {
+    if (m->val_type == GGUF_VAL_UINT32) take_alignment(w, m->key, m->val.u32);
     kv_key(w, m->key, (uint32_t)m->val_type);
     if (m->val_type == GGUF_VAL_STRING) {
         kv_strn(w, m->val.string.str, m->val.string.len);
@@ -177,15 +187,27 @@ int gw_begin(GgufWriter *w) {
     return w->failed ? -1 : 0;
 }
 
-int gw_tensor_data(GgufWriter *w, const void *data, size_t n) {
-    if (w->next >= w->n_t || n != w->t[w->next].size) {
+int gw_tensor_part(GgufWriter *w, const void *data, size_t n) {
+    if (w->next >= w->n_t || n > w->t[w->next].size - w->cur) {
         w->failed = 1;
         return -1;
     }
     out(w, data, n);
-    out_zeros(w, pad_to(n, w->alignment) - n);
-    w->next++;
+    w->cur += n;
+    if (w->cur == w->t[w->next].size) {
+        out_zeros(w, pad_to(w->cur, w->alignment) - w->cur);
+        w->cur = 0;
+        w->next++;
+    }
     return w->failed ? -1 : 0;
+}
+
+int gw_tensor_data(GgufWriter *w, const void *data, size_t n) {
+    if (w->next >= w->n_t || w->cur != 0 || n != w->t[w->next].size) {
+        w->failed = 1;
+        return -1;
+    }
+    return gw_tensor_part(w, data, n);
 }
 
 int gw_finish(GgufWriter *w) {

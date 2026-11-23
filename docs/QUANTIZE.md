@@ -10,8 +10,18 @@ output is byte-identical to `llama-quantize`'s (llama.cpp 7d7f028).
 davros --quantize SmolLM2-1.7B-Instruct-bf16.gguf smollm2-q4_k_m.gguf --type Q4_K_M
 ```
 
-The source is a GGUF in F32, F16 or BF16 (`convert_hf_to_gguf.py` writes
-one from a Hugging Face checkpoint). Options:
+The source is a GGUF in F32, F16 or BF16, or a Hugging Face checkpoint
+directory (safetensors, `config.json` and the tokenizer files):
+
+```sh
+davros --quantize SmolLM2-1.7B-Instruct/ smollm2-q4_k_m.gguf --type Q4_K_M
+```
+
+From a directory the tensors are the same bytes as llama-quantize writes
+from the BF16 GGUF `convert_hf_to_gguf.py` makes of it; the metadata lacks
+the converter's naming keys (`general.basename`, `general.size_label`, ...).
+Each tensor is converted a slab of rows at a time (64 MiB of F32), so the
+memory a run needs does not grow with the largest tensor. Options:
 
 | Option | Meaning |
 |---|---|

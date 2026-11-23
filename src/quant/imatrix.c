@@ -96,7 +96,7 @@ static int load_dat_entry(ImatSet *s, Rd *r) {
     char name[GGUF_MAX_KEY_LEN];
     if (rd(r, name, (size_t)len)) return -1;
     name[len] = '\0';
-    if (rd(r, &ncall, 4) || rd(r, &nval, 4) || nval < 1) return -1;
+    if (rd(r, &ncall, 4) || rd(r, &nval, 4) || nval < 1 || ncall < 0) return -1;
     ImatEntry *e = imat_get(s, name, nval, 1);
     if (!e || rd(r, e->in_sum2, sizeof(float) * (size_t)nval)) return -1;
     free(e->in_sum);
@@ -162,7 +162,13 @@ static int load_gguf_entry(ImatSet *s, const GGUFHeader *h, const GGUFTensor *t2
     if (!e) return -1;
     memcpy(e->in_sum2, t2->data, sizeof(float) * (size_t)nval);
     const float *c = (const float *)tc->data;
-    for (uint64_t j = 0; j < nmat; j++) e->counts[j] = lroundf(c[j]);
+    for (uint64_t j = 0; j < nmat; j++) {
+        if (!isfinite(c[j]) || c[j] < 0 || c[j] > 9.0e18f) {
+            fprintf(stderr, "Error: imatrix: count %g of %s is not a row count\n", (double)c[j], name);
+            return -1;
+        }
+        e->counts[j] = llroundf(c[j]);
+    }
     if (ts) {
         memcpy(e->in_sum, ts->data, sizeof(float) * (size_t)nval);
     } else {
@@ -225,8 +231,10 @@ int imat_load(ImatSet *s, const char *path) {
     mapped_file_close(&mf);
     for (int i = 0; rc == 0 && i < s->n; i++)
         for (int64_t j = 0; j < s->e[i].ne0 * s->e[i].n_mat; j++)
-            if (!isfinite(s->e[i].in_sum2[j])) {
-                fprintf(stderr, "Error: %s: non-finite value in %s\n", path, s->e[i].name);
+            /* Sums of squares: a negative one is as damaged as a NaN. */
+            if (!isfinite(s->e[i].in_sum2[j]) || s->e[i].in_sum2[j] < 0) {
+                fprintf(stderr, "Error: %s: non-finite or negative value in %s\n", path,
+                        s->e[i].name);
                 rc = -1;
                 break;
             }

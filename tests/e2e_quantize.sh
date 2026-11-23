@@ -10,7 +10,11 @@
 #   - bad arguments fail with a message (unknown type, missing --type, same in/out,
 #     a quantized source without --allow-requantize);
 #   - with LLAMA_QUANTIZE set (a llama-quantize binary of llama.cpp 7d7f028), each
-#     type's output is byte-identical to llama-quantize's.
+#     type's output is byte-identical to llama-quantize's;
+#   - with DAVROS_QUANT_HF (a Hugging Face directory) and DAVROS_QUANT_HF_GGUF
+#     (convert_hf_to_gguf.py's BF16 GGUF of it) set, --quantize reads the
+#     directory and its Q4_K_M output has the GGUF's tensor table and data (the
+#     metadata differs only in the converter's general.* naming keys).
 # Usage: tests/e2e_quantize.sh <f16-model.gguf>
 set -u
 MODEL="${1:?usage: e2e_quantize.sh <f16-model.gguf>}"
@@ -21,6 +25,28 @@ pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
 cleanup() { find "$TMP" -delete 2>/dev/null; }
 trap cleanup EXIT
+
+# SHA-256 of a GGUF's tensor infos and data (everything but the metadata).
+tensors_sha() { python3 - "$1" <<'PY'
+import hashlib, struct, sys
+f = open(sys.argv[1], 'rb'); rd = f.read
+u32 = lambda: struct.unpack('<I', rd(4))[0]; u64 = lambda: struct.unpack('<Q', rd(8))[0]
+def val(t):
+    sz = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    if t == 8: rd(u64())
+    elif t == 9:
+        et, n = u32(), u64()
+        for _ in range(n): val(et)
+    else: rd(sz[t])
+rd(8); nt, nk = u64(), u64()
+for _ in range(nk): rd(u64()); val(u32())
+h = hashlib.sha256()
+for _ in range(nt):
+    h.update(rd(u64())); nd = u32(); h.update(rd(8 * nd + 12))
+f.seek((f.tell() + 31) // 32 * 32); h.update(rd())
+print(h.hexdigest())
+PY
+}
 
 paris() {
     timeout 120 $BIN --model "$1" --prompt "What is the capital of France?" --max-tokens 16 \
@@ -87,6 +113,18 @@ if $BIN --quantize "$MODEL" "$TMP/tr4c.gguf" --type TR4 --calib "$TMP/calib-long
         fail "TR4 --calib: 1 and 4 threads write the same bytes"
 else
     fail "TR4 --calib quantize ($(tail -1 "$TMP/tr4c.log"))"
+fi
+if [ -n "${DAVROS_QUANT_HF:-}" ] && [ -n "${DAVROS_QUANT_HF_GGUF:-}" ]; then
+    if $BIN --quantize "$DAVROS_QUANT_HF" "$TMP/hf.gguf" --type Q4_K_M > "$TMP/hf.log" 2>&1; then
+        paris "$TMP/hf.gguf" && pass "an HF directory quantizes and answers Paris" ||
+            fail "an HF directory quantizes and answers Paris"
+        $BIN --quantize "$DAVROS_QUANT_HF_GGUF" "$TMP/gg.gguf" --type Q4_K_M > /dev/null 2>&1
+        [ "$(tensors_sha "$TMP/hf.gguf")" = "$(tensors_sha "$TMP/gg.gguf")" ] &&
+            pass "the HF directory's tensors equal its GGUF's" ||
+            fail "the HF directory's tensors equal its GGUF's"
+    else
+        fail "--quantize an HF directory ($(tail -1 "$TMP/hf.log"))"
+    fi
 fi
 
 refused() {   # refused <name> <args...>: exit non-zero with an Error line

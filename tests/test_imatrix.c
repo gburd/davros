@@ -98,9 +98,74 @@ static void test_dat(void) {
     TEST_ASSERT(imat_load(&r, tn_test_tmp("no-such-imatrix")) != 0, "a missing file is refused");
 }
 
+/* One-entry .dat with these values and ncall. */
+static void write_dat(const char *path, const float *v, int32_t nval, int32_t ncall) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    const char *name = "blk.1.ffn_up.weight";
+    put_i32(f, 1);
+    put_i32(f, (int32_t)strlen(name));
+    (void)fwrite(name, 1, strlen(name), f);
+    put_i32(f, ncall);
+    put_i32(f, nval);
+    (void)fwrite(v, 4, (size_t)nval, f);
+    fclose(f);
+}
+
+/* Damaged values a sum of squares or a row count cannot hold are refused:
+ * a negative in_sum2, a negative ncall, a NaN count in a GGUF imatrix. */
+static void test_damaged_values(void) {
+    const char *path = tn_test_tmp("imat_bad.dat");
+    ImatSet r;
+    float neg[2] = { 6.0f, -1.0f }, ok[2] = { 6.0f, 9.0f };
+    write_dat(path, neg, 2, 3);
+    TEST_ASSERT(imat_load(&r, path) != 0, "a negative sum of squares is refused");
+    write_dat(path, ok, 2, -3);
+    TEST_ASSERT(imat_load(&r, path) != 0, "a negative ncall is refused");
+
+    ImatSet s;
+    memset(&s, 0, sizeof(s));
+    ImatEntry *e = imat_get(&s, "blk.0.attn_q.weight", 2, 1);
+    TEST_ASSERT(e != NULL, "entry made");
+    if (!e) return;
+    e->in_sum2[0] = e->in_sum2[1] = 1.0f;
+    e->counts[0] = 12345;
+    char *ds = strdup("calib.txt");
+    s.datasets = &ds;
+    s.n_datasets = 1;
+    s.chunk_count = 1;
+    s.chunk_size = 512;
+    const char *gp = tn_test_tmp("imat_nan.gguf");
+    TEST_ASSERT(imat_save(&s, gp) == 0, "saved");
+    s.datasets = NULL;
+    s.n_datasets = 0;
+    free(ds);
+    imat_free(&s);
+    TEST_ASSERT(imat_load(&r, gp) == 0, "the good file loads");
+    imat_free(&r);
+    /* Replace the count 12345.0f with a NaN in place. */
+    FILE *f = fopen(gp, "r+b");
+    TEST_ASSERT(f != NULL, "reopened");
+    if (!f) return;
+    unsigned char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    float want = 12345.0f, nan = NAN;
+    int hit = 0;
+    for (size_t i = 0; i + 4 <= n && !hit; i++)
+        if (memcmp(buf + i, &want, 4) == 0) {
+            (void)fseek(f, (long)i, SEEK_SET);
+            (void)fwrite(&nan, 4, 1, f);
+            hit = 1;
+        }
+    fclose(f);
+    TEST_ASSERT(hit, "the count is in the file");
+    TEST_ASSERT(imat_load(&r, gp) != 0, "a NaN count is refused");
+}
+
 int main(void) {
     printf("=== quant/imatrix ===\n");
     RUN_TEST(test_gguf_round_trip);
     RUN_TEST(test_dat);
+    RUN_TEST(test_damaged_values);
     TEST_SUMMARY();
 }

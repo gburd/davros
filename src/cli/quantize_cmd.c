@@ -18,7 +18,7 @@
 #include <string.h>
 
 static void usage(void) {
-    printf("Usage: davros --quantize <in.gguf> <out.gguf> --type <TYPE> [options]\n"
+    printf("Usage: davros --quantize <in.gguf|hf-dir> <out.gguf> --type <TYPE> [options]\n"
            "  Writes a GGUF with llama.cpp's quantizers and mixes (byte-identical to\n"
            "  llama-quantize for the same source, type, overrides and imatrix).\n"
            "  --type <TYPE>              Q4_K_M (= Q4_K), Q4_K_S, Q5_K_M (= Q5_K), Q5_K_S, Q6_K,\n"
