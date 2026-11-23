@@ -732,7 +732,13 @@ and a placement planner decides which device runs which layers and which rows.
    - vision rewritten on llama.cpp's `mmproj` files (B21), then Whisper (B22).
    (L overall; each family S–M)
 10. **Formats beyond GGUF:** safetensors and `config.json`, FP8 and MXFP4 import, AWQ and
-    GPTQ repacked at load (models §2.3). (M)
+    GPTQ repacked at load (models §2.3). (M) (**2026-11-23, part 1 done**: `--model <dir>` loads a
+    Hugging Face directory (safetensors F32/F16/BF16, sharded or not, `config.json`,
+    `tokenizer.json`) as the GGUF llama.cpp's converter writes, header and tensor bytes equal on 12
+    pairs and identical output: llama, mistral, mixtral, qwen2, qwen3, qwen3_moe, gemma2, gemma3,
+    phi3, gpt_oss (MXFP4 repacked), bert, nomic_bert; also under `--serve-model` and `--models-dir`;
+    a pre-tokenizer pipeline davros does not reproduce exactly is refused. Open: FP8, AWQ, GPTQ,
+    BF16 kept as BF16 or F16 in memory instead of F32.)
 11. **Quantization tooling:** importance-matrix collection and a quantizer for
     mixed-precision recipes (ds4 §4.20, llama.cpp `llama-quantize`). (M, after 5.10)
     Folded into 5.12.
@@ -746,6 +752,9 @@ and a placement planner decides which device runs which layers and which rows.
     row) with new CPU, Vulkan and CUDA kernels and a C Viterbi encoder. Design:
     [docs/design/fit-quantization.md](design/fit-quantization.md). Order: 5.10's safetensors
     loading and the C K-quant quantizers; the fit mode; trellis codes; `--fit-measure`. (L)
+    (**2026-11-23**: step 1 done: safetensors sources (5.10) and C quantizers for Q4_0..Q8_0 and
+    Q2_K..Q6_K with importance weights, byte-identical to `llama-quantize`; `--quantize`,
+    `--imatrix-collect`. Trellis codes on the CPU under way.)
 
 Done so far: Vulkan first cut (2026-11-11, `--device vulkan`): dense attention models with
 F32/F16/Q8_0 weights, the whole forward pass on the device behind the batch core, one KV

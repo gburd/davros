@@ -4,6 +4,17 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-23 — Model sources and quantizers
+
+- Every model source is presented as a GGUF-shaped header plus `SrcTensor`s
+  (`core/src_tensor.h`), so the loader, tokenizer and quantizer read one shape; an HF
+  directory reads as the GGUF llama.cpp's converter writes.
+- The pre-tokenizer is named by matching `tokenizer.json`'s whole pipeline against known ones,
+  not llama.cpp's token-id hash (which needs the HF tokenizer library); anything else is
+  refused rather than approximated.
+- The quantizers are llama.cpp's algorithms, byte-identical to `llama-quantize`; `kquant.c` is
+  built with `-ffp-contract=off` because `-march=native` FMA fusion changes the bits.
+
 ### 2026-11-22 — Disk KV checkpoints
 
 - Checkpoints are keyed by content: a hash of the model file (header plus sampled weight pages),
