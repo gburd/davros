@@ -24,6 +24,7 @@
 #include "threading/cpu_probe.h"
 #include "threading/thread_pool.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -175,6 +176,16 @@ static int convert(const RequantOptions *o, const Plan *p, const ImatSet *im, Gg
     if (gguf_dequant(f, s->data, s->dtype, n) != 0) {
         fprintf(stderr, "Error: %s: no decoder for %s\n", s->name, gguf_type_name((GGUFType)s->dtype));
         goto done;
+    }
+    /* A NaN or Inf would quantize to an all-zero block without a word
+     * (the release build skips the quantizers' asserts): refuse the tensor,
+     * as llama-quantize refuses non-finite data. */
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(f[i])) {
+            fprintf(stderr, "Error: %s: element %zu is not finite (%g); the source is damaged\n",
+                    s->name, i, (double)f[i]);
+            goto done;
+        }
     }
     if (tensor_imatrix(im, p, &qw) != 0) goto done;
     KqTensorArgs a = { p->type, f, q, (int64_t)(n / s->dims[0]), (int64_t)s->dims[0],

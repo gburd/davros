@@ -69,6 +69,43 @@ refused "unknown type" "$MODEL" "$TMP/x.gguf" --type IQ2_XXS
 refused "missing --type" "$MODEL" "$TMP/x.gguf"
 refused "same input and output" "$MODEL" "$MODEL" --type Q8_0
 refused "quantized source" "$TMP/Q8_0.gguf" "$TMP/x.gguf" --type Q4_K_M
+# A NaN in an F16, BF16 or F32 source tensor: refused, no output written.
+cp "$MODEL" "$TMP/nan.gguf"
+off=$(python3 - "$TMP/nan.gguf" <<'PY'
+import struct, sys
+f = open(sys.argv[1], 'rb'); rd = lambda n: f.read(n)
+u32 = lambda: struct.unpack('<I', rd(4))[0]; u64 = lambda: struct.unpack('<Q', rd(8))[0]
+def s(): return rd(u64())
+def val(t):
+    sz = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    if t == 8: s()
+    elif t == 9:
+        et, n = u32(), u64()
+        for _ in range(n): val(et)
+    else: rd(sz[t])
+assert rd(4) == b'GGUF'; u32(); nt, nk = u64(), u64(); align = 32
+for _ in range(nk):
+    k = s(); t = u32()
+    if k == b'general.alignment': align = u32()
+    else: val(t)
+best = None
+for _ in range(nt):
+    name = s(); nd = u32(); dims = [u64() for _ in range(nd)]; t = u32(); o = u64()
+    if t in (0, 1, 30) and best is None and nd == 2 and dims[1] > 1: best = (o, t)   # a matrix: quantized, not copied
+data = (f.tell() + align - 1) // align * align
+nan = {0: '0000c07f', 1: '007e', 30: 'c07f'}
+print(f"{data + best[0]} {nan[best[1]]}" if best else "-1 x")
+
+PY
+)
+nanhex=${off#* }; off=${off% *}
+if [ "$off" -ge 0 ] 2>/dev/null; then
+    printf '%s' "$nanhex" | xxd -r -p | dd of="$TMP/nan.gguf" bs=1 seek="$off" conv=notrunc status=none
+    refused "a NaN in the source" "$TMP/nan.gguf" "$TMP/x.gguf" --type Q4_K_M
+    grep -q "not finite" "$TMP/bad.log" && pass "the NaN is named" || fail "the NaN is named"
+else
+    fail "a float block tensor to plant a NaN in"
+fi
 [ ! -e "$TMP/x.gguf" ] && pass "no partial output left" || fail "no partial output left"
 
 echo "e2e_quantize: $n_pass passed, $n_fail failed"
