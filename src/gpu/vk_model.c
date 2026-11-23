@@ -263,6 +263,14 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
                 t[i] != WEIGHT_TYPE_TRELLIS && vk_q8_0_source_type(t[i]) < 0)
                 return "only F32, F16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis projection "
                        "weights run on the GPU so far";
+        const void *ws[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
+        for (int i = 0; i < (mc && mc->is_moe ? 4 : 7); i++) {
+            int a, pp;
+            /* trellis_rht.comp gives each output of a Paley row a thread. */
+            if (t[i] == WEIGHT_TYPE_TRELLIS &&
+                (tr_rht_factor(((const TrMatrix *)ws[i])->n, &a, &pp) != 0 || pp > LOCAL))
+                return "a trellis matrix's Hadamard factor is wider than the GPU rotation takes";
+        }
     }
     if (!w->embd_f32 && !w->token_embedding_table) return "no embedding table";
     return NULL;

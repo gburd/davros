@@ -413,6 +413,15 @@ static const char *layer_unsupported(const TransformerWeights *w, int l) {
     for (int i = 0; i < 7; i++)
         if (map_type(t[i]) < 0)
             return "only F16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis projection weights run on CUDA so far";
+    const void *ws[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
+    for (int i = 0; i < 7; i++) {
+        int a, p;
+        /* cu_tr_rht: the row in 48 KiB of shared memory, a thread per Paley output. */
+        if (t[i] == WEIGHT_TYPE_TRELLIS &&
+            (tr_rht_factor(((const TrMatrix *)ws[i])->n, &a, &p) != 0 || p > 256 ||
+             ((const TrMatrix *)ws[i])->n > 12288))
+            return "a trellis matrix wider than the CUDA rotation takes";
+    }
     if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
         return "sub-norms are not on the CUDA path yet";
     if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) || (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))

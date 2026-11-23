@@ -907,30 +907,31 @@ static __device__ __forceinline__ unsigned long long tr_window(const uint32_t *r
     return v >> (bit & 31u);
 }
 
-/* out[r] = H (s .* x[r]) (quant/rht.h): a block per row, the row in shared
- * memory (n floats, dynamic). For p > 2 each element of the [a][p] view
- * first becomes sum_l row[l] B[j][l] in the CPU's order (bt = B^T, entries
- * -1, 0 and 1: exact products), then the butterflies along a, as tr_rht:
- * the CPU's bits. */
+/* out[r] = H (s .* x[r]) (quant/rht.h): a block per row, the signed row in
+ * shared memory (n floats, dynamic). For p > 2 each row of its [a][p] view
+ * then becomes sum_l row[l] B[j][l] in the CPU's order (bt = B^T, entries
+ * -1, 0 and 1: exact products), blockDim / p rows a pass, then the
+ * butterflies along a, as tr_rht: the CPU's bits. p <= blockDim. */
 __global__ void tr_rht_kernel(const float *x, float *out, const uint32_t *signs, const float *bt, int n, int a,
                               int p, float norm) {
     extern __shared__ float s[];
     const float *xr = x + (size_t)blockIdx.x * n;
-    for (int e = threadIdx.x; e < n; e += blockDim.x) {
-        if (p > 2) {
-            int i = e / p, j = e % p;
+    for (int e = threadIdx.x; e < n; e += blockDim.x)
+        s[e] = (__ldg(signs + (e >> 5)) >> (e & 31)) & 1u ? -xr[e] : xr[e];
+    __syncthreads();
+    if (p > 2) {
+        const int R = blockDim.x / p, i0 = threadIdx.x / p, j = threadIdx.x % p;
+        for (int base = 0; base < a; base += R) {
+            const int i = base + i0;
+            const bool live = i0 < R && i < a;
             float acc = 0.0f;
-            for (int l = 0; l < p; l++) {
-                int c = i * p + l;
-                float v = (signs[c >> 5] >> (c & 31)) & 1u ? -xr[c] : xr[c];
-                acc = __fadd_rn(acc, __fmul_rn(bt[l * p + j], v));
-            }
-            s[e] = acc;
-        } else {
-            s[e] = (signs[e >> 5] >> (e & 31)) & 1u ? -xr[e] : xr[e];
+            if (live)
+                for (int l = 0; l < p; l++) acc = __fadd_rn(acc, __fmul_rn(__ldg(bt + l * p + j), s[i * p + l]));
+            __syncthreads();
+            if (live) s[i * p + j] = acc;
+            __syncthreads();
         }
     }
-    __syncthreads();
     int rows = p <= 2 ? n : a, width = p <= 2 ? 1 : p;
     for (int h = 1; h < rows; h <<= 1) {
         int hw = h * width;
@@ -948,16 +949,18 @@ __global__ void tr_rht_kernel(const float *x, float *out, const uint32_t *signs,
 
 extern "C" int cu_tr_rht(void *st, const float *x, float *out, const uint32_t *signs, const float *bt, int n,
                          int a, int p, float norm, int rows) {
-    if ((size_t)n * 4 > 48 * 1024) return -1;   /* the static shared limit; davros's widths are far below */
+    /* The default dynamic shared limit, and a thread per Paley output. */
+    if ((size_t)n * 4 > 48 * 1024 || p > 256) return -1;
     tr_rht_kernel<<<(unsigned)rows, 256, (size_t)n * 4, ST(st)>>>(x, out, signs, bt, n, a, p, norm);
     return LAUNCHED();
 }
 
 /* The trellis GEMV: a warp per weight row of one row group, lane L taking
- * chunks L, L + 32, ...; R input rows per pass. The table is staged in
- * shared memory by the block. Each lane sums its chunks in order and the
- * warp sums lanes in a fixed tree, so a row's result does not depend on
- * how many input rows the launch has (batch invariant). */
+ * chunks L, L + 32, ...; R input rows per pass. The block stages the table
+ * in shared memory, then its warps stride over the group's rows. Each lane
+ * sums its chunks in order and the warp sums lanes in a fixed tree, so a
+ * row's result does not depend on how many input rows the launch has
+ * (batch invariant) or on the grid. */
 #define TR_WARPS 8
 template <int R>
 __global__ void __launch_bounds__(TR_WARPS * 32)
@@ -968,37 +971,37 @@ tr_gemv_kernel(const uint32_t *__restrict__ codes, const float *__restrict__ sca
     for (int i = threadIdx.x; i < 4096; i += blockDim.x) tab[i] = __ldg(table + i);
     __syncthreads();
     int lane = threadIdx.x & 31;
-    int j = blockIdx.x * TR_WARPS + (threadIdx.x >> 5);
-    if (j >= grows) return;
     const uint32_t P = ((uint32_t)n + 31u) / 32u * 32u, words = P / 32u * (uint32_t)k;
-    const uint32_t *row = codes + (size_t)j * words;
-    float s[R];
+    for (int j = blockIdx.x * TR_WARPS + (threadIdx.x >> 5); j < grows; j += gridDim.x * TR_WARPS) {
+        const uint32_t *row = codes + (size_t)j * words;
+        float s[R];
 #pragma unroll
-    for (int r = 0; r < R; r++) s[r] = 0.0f;
-    for (int c = lane; c < n / 8; c += 32) {
-        unsigned long long v = tr_window(row, words, (P - 8u - 8u * (uint32_t)c) * (uint32_t)k);
-        float wv[8];
+        for (int r = 0; r < R; r++) s[r] = 0.0f;
+        for (int c = lane; c < n / 8; c += 32) {
+            unsigned long long v = tr_window(row, words, (P - 8u - 8u * (uint32_t)c) * (uint32_t)k);
+            float wv[8];
 #pragma unroll
-        for (int i = 0; i < 8; i++) wv[i] = tab[(uint32_t)(v >> ((7 - i) * k)) & 4095u];
+            for (int i = 0; i < 8; i++) wv[i] = tab[(uint32_t)(v >> ((7 - i) * k)) & 4095u];
 #pragma unroll
-        for (int r = 0; r < R; r++)
-            if (r < rows) {
-                const float4 *xv = (const float4 *)(x + (size_t)r * n + (size_t)c * 8);
-                float4 a = xv[0], b = xv[1];
-                float t = wv[0] * a.x + wv[1] * a.y + wv[2] * a.z + wv[3] * a.w +
-                          wv[4] * b.x + wv[5] * b.y + wv[6] * b.z + wv[7] * b.w;
-                s[r] += t;
-            }
-    }
+            for (int r = 0; r < R; r++)
+                if (r < rows) {
+                    const float4 *xv = (const float4 *)(x + (size_t)r * n + (size_t)c * 8);
+                    float4 a = xv[0], b = xv[1];
+                    float t = wv[0] * a.x + wv[1] * a.y + wv[2] * a.z + wv[3] * a.w +
+                              wv[4] * b.x + wv[5] * b.y + wv[6] * b.z + wv[7] * b.w;
+                    s[r] += t;
+                }
+        }
 #pragma unroll
-    for (int r = 0; r < R; r++) s[r] = warp_sum(s[r]);
-    if (lane < rows && lane < R) {
-        float v = 0.0f;
+        for (int r = 0; r < R; r++) s[r] = warp_sum(s[r]);
+        if (lane < rows && lane < R) {
+            float v = 0.0f;
 #pragma unroll
-        for (int r = 0; r < R; r++) if (r == lane) v = s[r];
-        v *= __ldg(scales + j);
-        float *o = out + (size_t)lane * d + (map ? map[j] : j);
-        *o = acc ? *o + v : v;
+            for (int r = 0; r < R; r++) if (r == lane) v = s[r];
+            v *= __ldg(scales + j);
+            float *o = out + (size_t)lane * d + (map ? map[j] : j);
+            *o = acc ? *o + v : v;
+        }
     }
 }
 

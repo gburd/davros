@@ -3,10 +3,10 @@
 // (quant/rht.h, 2026-11-23): out[r] = H (s .* x[r]) with H = (A kron B) /
 // sqrt(n), n = a * p, A Sylvester's of order a, B Paley's of order p (p > 2;
 // for p <= 2, A kron B is Sylvester's of order n). One workgroup per input
-// row. For p > 2 each element of the [a][p] view is
-// first sum_l row[l] B[j][l], read from x in global memory with its sign
-// (bt: B transposed, bt[l * p + j] = B[j][l], as the CPU's plan); then the
-// butterflies along a on whole rows of p floats, as tr_rht does them.
+// row: the signed row into shared memory; for p > 2 each row of its [a][p]
+// view then becomes sum_l row[l] B[j][l] (bt: B transposed, bt[l * p + j]
+// = B[j][l], as the CPU's plan), several rows a pass; then the butterflies
+// along a on whole rows of p floats, as tr_rht does them.
 // Every product with B is exact (its entries are -1, 0 and 1) and the sums
 // run in the CPU's order, so the result has the CPU's bits. The row lives in
 // shared memory of SN floats (a spec constant: the widest trellis input of
@@ -35,28 +35,32 @@ void sync() {
     barrier();
 }
 
-float signed_x(F32Buf X, I32Buf S, uint j) {
-    float v = X.v[j];
-    return ((uint(S.v[j >> 5]) >> (j & 31u)) & 1u) != 0u ? -v : v;
-}
-
 void main() {
     uint lid = gl_LocalInvocationID.x;
     F32Buf X = F32Buf(p.x + uint64_t(gl_WorkGroupID.x) * p.n * 4u);
     CF32Buf O = CF32Buf(p.out_ + uint64_t(gl_WorkGroupID.x) * p.n * 4u);
     I32Buf S = I32Buf(p.signs);
-    if (p.p > 2u) {
-        F32Buf B = F32Buf(p.bt);
-        for (uint e = lid; e < p.n; e += LOCAL) {
-            uint i = e / p.p, j = e % p.p;
-            float acc = 0.0;
-            for (uint l = 0; l < p.p; l++) acc += B.v[l * p.p + j] * signed_x(X, S, i * p.p + l);
-            st(O, e, acc);
-        }
-    } else {
-        for (uint e = lid; e < p.n; e += LOCAL) st(O, e, signed_x(X, S, e));
+    for (uint e = lid; e < p.n; e += LOCAL) {
+        float v = X.v[e];
+        st(O, e, ((uint(S.v[e >> 5]) >> (e & 31u)) & 1u) != 0u ? -v : v);
     }
     sync();
+    if (p.p > 2u) {
+        // R rows of the [a][p] view a pass, a thread an output: its sum in
+        // a register, then every thread writes once the pass has read.
+        F32Buf B = F32Buf(p.bt);
+        uint R = LOCAL / p.p, i0 = lid / p.p, j = lid % p.p;
+        for (uint base = 0u; base < p.a; base += R) {
+            uint i = base + i0;
+            bool live = i0 < R && i < p.a;
+            float acc = 0.0;
+            if (live)
+                for (uint l = 0u; l < p.p; l++) acc += B.v[l * p.p + j] * ld(O, i * p.p + l);
+            sync();
+            if (live) st(O, i * p.p + j, acc);
+            sync();
+        }
+    }
     uint rows = p.p <= 2u ? p.n : p.a, width = p.p <= 2u ? 1u : p.p;
     for (uint h = 1u; h < rows; h <<= 1) {
         uint hw = h * width;
