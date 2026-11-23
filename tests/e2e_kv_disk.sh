@@ -16,6 +16,8 @@
 #   - a checkpoint is loaded only under its own cache_salt, and two model
 #     files of one name and shape never load each other's;
 #   - a --device server writes none (its KV is on the device).
+#   - with E2E_KV_HF, a Hugging Face directory and the GGUF never load each
+#     other's checkpoints.
 # Usage: tests/e2e_kv_disk.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_kv_disk.sh <model.gguf>}"
@@ -244,6 +246,32 @@ if [ -f "$OTHER" ] && ! cmp -s "$OTHER" "$MODEL"; then
         fail "same-named model loaded $lm tokens of the other's KV"
 else
     echo "  (same-name check skipped: no second model at $OTHER)"
+fi
+# The same check for a Hugging Face directory (E2E_KV_HF, a directory of
+# the same shape as $MODEL): it and the GGUF never load each other's KV,
+# and the directory loads its own (2026-11-23: after a rebase every model
+# got one id).
+if [ -f "${E2E_KV_HF:-}/config.json" ]; then
+    clear_dir
+    start "$PORT" "$TMP/h0.log" || exit 1
+    chat "$PORT" 1 >/dev/null
+    stop "$SPID"
+    M0=$MODEL
+    MODEL=$E2E_KV_HF
+    start "$PORT" "$TMP/h1.log" || exit 1
+    chat "$PORT" 1 >/dev/null
+    lh=$(disk "$PORT" loaded_tokens)
+    stop "$SPID"
+    start "$PORT" "$TMP/h2.log" || exit 1
+    chat "$PORT" 1 >/dev/null
+    lo=$(disk "$PORT" loaded_tokens)
+    stop "$SPID"
+    MODEL=$M0
+    [ "$lh" -eq 0 ] && [ "$lo" -ge 400 ] &&
+        pass "an HF directory loads none of the GGUF's KV and its own ($lo tokens)" ||
+        fail "HF directory: loaded $lh tokens of the GGUF's KV, $lo of its own"
+else
+    echo "  (HF directory check skipped: E2E_KV_HF not set)"
 fi
 
 # 10. A --device server keeps its KV on the device: it writes no checkpoint
