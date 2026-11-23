@@ -6,7 +6,10 @@
 #     "source":"safetensors" and the directory's name as the id, and a
 #     chat completion at temperature 0 equals the GGUF server's;
 #   - a directory with a broken safetensors header is refused: the CLI
-#     exits non-zero with a message, and the server does not start.
+#     exits non-zero with a message, and the server does not start;
+#   - with DAVROS_EMBED_HF (a BERT/nomic-bert Hugging Face directory) and
+#     DAVROS_EMBED_GGUF (its GGUF): `davros --embed` prints the same vectors
+#     from both.
 # Usage: tests/e2e_safetensors.sh <hf-dir> <same-model.gguf>
 #   (for example SmolLM2-135M-Instruct and its convert_hf_to_gguf.py BF16
 #   GGUF). Skips (exit 0) when the directory is not there.
@@ -89,6 +92,17 @@ out=$(timeout 60 "$BIN" --model "$TMP/bad" --prompt hi --max-tokens 1 --no-updat
     || fail "CLI on a broken header: exit $rc: $(echo "$out" | tail -2)"
 if start_server "$TMP/bad"; then fail "server started on a broken header"; else pass "server refuses a broken header"; fi
 stop_server
+
+# 4. An embedding model from a directory.
+if [ -n "${DAVROS_EMBED_HF:-}" ] && [ -f "${DAVROS_EMBED_HF}/config.json" ] && [ -f "${DAVROS_EMBED_GGUF:-}" ]; then
+    T='Hello world'$'\n''naïve café, 東京'
+    ea=$(timeout 120 "$BIN" --model "$DAVROS_EMBED_HF" --embed "$T" --threads 4 --no-update-check 2>/dev/null | grep -E '^-?[0-9]')
+    eb=$(timeout 120 "$BIN" --model "$DAVROS_EMBED_GGUF" --embed "$T" --threads 4 --no-update-check 2>/dev/null | grep -E '^-?[0-9]')
+    [ -n "$ea" ] && [ "$ea" = "$eb" ] && pass "--embed: directory and GGUF print the same vectors" \
+        || fail "--embed: directory and GGUF differ"
+else
+    echo "  (DAVROS_EMBED_HF / DAVROS_EMBED_GGUF not set: embedding check skipped)"
+fi
 
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" -eq 0 ]

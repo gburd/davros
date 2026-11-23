@@ -125,7 +125,10 @@ static int compare_headers(const GGUFHeader *a, const GGUFHeader *b) {
         }
         /* tokenizer.ggml.pre: llama.cpp names it by a hash of a vocabulary's
          * ids, davros by the pipeline; equal when davros runs the same one. */
-        if (!strcmp(mb->key, "tokenizer.ggml.pre") && ma->val_type == GGUF_VAL_STRING) {
+        const char *tm = gguf_meta_str(b, "tokenizer.ggml.model");
+        if (!strcmp(mb->key, "tokenizer.ggml.pre") && tm && strcmp(tm, "gpt2") != 0) {
+            same = 1;   /* only BPE reads it */
+        } else if (!strcmp(mb->key, "tokenizer.ggml.pre") && ma->val_type == GGUF_VAL_STRING) {
             int fa, fb;
             same = pretok_lookup(ma->val.string.str, &fa) == pretok_lookup(mb->val.string.str, &fb) &&
                    fa == fb;

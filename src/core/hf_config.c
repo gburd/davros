@@ -15,8 +15,9 @@
  *     (LlamaModel.generate_extra_tensors).
  * Architectures: llama (SmolLM2, Llama 3.x), mistral and mixtral (converted
  * as llama), qwen2, qwen3, qwen3_moe (per-expert tensors stacked into
- * ffn_*_exps), gemma2, gemma3 (text), phi3 and gpt_oss (MXFP4 expert
- * blocks repacked to GGUF's MXFP4). Others are refused by name.
+ * ffn_*_exps), gemma2, gemma3 (text), phi3, gpt_oss (MXFP4 expert
+ * blocks repacked to GGUF's MXFP4), and the bert and nomic_bert embedding
+ * encoders (conversion/bert.py). Others are refused by name.
  */
 #include "core/src_model_build.h"
 #include "core/f16.h"
@@ -44,9 +45,15 @@ static double cfg_num(const JsonValue *cfg, const char *key, double def) {
     return v && v->type == JV_NUM ? strtod(v->s, NULL) : def;
 }
 
+/* 1 when member key is the JSON value true. */
+static int cfg_bool_true(const JsonValue *cfg, const char *key) {
+    const JsonValue *v = cfg_get(cfg, key);
+    return v && v->type == JV_BOOL && v->b;
+}
+
 /* ── Architectures ───────────────────────────────────────────────────────── */
 
-enum { FAM_DENSE = 0, FAM_GEMMA2, FAM_GEMMA3, FAM_PHI3, FAM_GPT_OSS };
+enum { FAM_DENSE = 0, FAM_GEMMA2, FAM_GEMMA3, FAM_PHI3, FAM_GPT_OSS, FAM_BERT, FAM_NOMIC };
 
 typedef struct {
     const char *model_type;  /* config.json "model_type" */
@@ -66,6 +73,8 @@ static const HfArch k_archs[] = {
     { "gemma3_text", "gemma3",   0, FAM_GEMMA3 },
     { "phi3",        "phi3",     0, FAM_PHI3 },
     { "gpt_oss",     "gpt-oss",  0, FAM_GPT_OSS },
+    { "bert",        "bert",     0, FAM_BERT },
+    { "nomic_bert",  "nomic-bert", 0, FAM_NOMIC },
     { NULL, NULL, 0, 0 }
 };
 
@@ -101,6 +110,62 @@ static int hf_expert_name(const char *hf, long *layer, long *expert, int *which)
     return 0;
 }
 
+/* BertModel's names (conversion/bert.py filter_tensors, tensor_mapping.py):
+ * a "bert." prefix and gamma/beta suffixes are normalized first; the pooler
+ * and the pretraining heads are dropped (0). */
+static int bert_tensor_name(const char *hf, char *out, size_t cap) {
+    static const struct { const char *hf, *gguf; } top[] = {
+        { "embeddings.word_embeddings",       "token_embd" },
+        { "embeddings.token_type_embeddings", "token_types" },
+        { "embeddings.position_embeddings",   "position_embd" },
+        { "embeddings.LayerNorm",             "token_embd_norm" },
+        { "emb_ln",                           "token_embd_norm" },
+    };
+    static const struct { const char *hf, *gguf; } layer[] = {
+        /* nomic-bert (encoder.layers.L.*) */
+        { "attn.Wqkv",                        "attn_qkv" },
+        { "attn.out_proj",                    "attn_output" },
+        { "mlp.fc11",                         "ffn_up" },
+        { "mlp.fc12",                         "ffn_gate" },
+        { "mlp.fc2",                          "ffn_down" },
+        { "norm1",                            "attn_output_norm" },
+        { "norm2",                            "layer_output_norm" },
+        /* bert (encoder.layer.L.*) */
+        { "attention.self.query",             "attn_q" },
+        { "attention.self.key",               "attn_k" },
+        { "attention.self.value",             "attn_v" },
+        { "attention.output.dense",           "attn_output" },
+        { "attention.output.LayerNorm",       "attn_output_norm" },
+        { "intermediate.dense",               "ffn_up" },
+        { "output.dense",                     "ffn_down" },
+        { "output.LayerNorm",                 "layer_output_norm" },
+    };
+    char n[GGUF_MAX_KEY_LEN];
+    snprintf(n, sizeof(n), "%s", strncmp(hf, "bert.", 5) == 0 ? hf + 5 : hf);
+    size_t len = strlen(n);
+    const char *suffix = NULL;
+    if (len > 6 && !strcmp(n + len - 6, ".gamma")) { n[len - 6] = '\0'; suffix = "weight"; }
+    else if (len > 5 && !strcmp(n + len - 5, ".beta")) { n[len - 5] = '\0'; suffix = "bias"; }
+    else if (len > 7 && !strcmp(n + len - 7, ".weight")) { n[len - 7] = '\0'; suffix = "weight"; }
+    else if (len > 5 && !strcmp(n + len - 5, ".bias")) { n[len - 5] = '\0'; suffix = "bias"; }
+    if (!strcmp(n, "embeddings.position_ids") || !strncmp(n, "pooler.", 7) || !strncmp(n, "cls.", 4))
+        return 0;
+    if (!suffix) return -1;
+    for (size_t i = 0; i < sizeof(top) / sizeof(top[0]); i++)
+        if (!strcmp(n, top[i].hf)) { snprintf(out, cap, "%s.%s", top[i].gguf, suffix); return 1; }
+    const char *pre = strncmp(n, "encoder.layers.", 15) == 0 ? "encoder.layers." : "encoder.layer.";
+    if (strncmp(n, pre, strlen(pre)) != 0) return -1;
+    char *end = NULL;
+    long l = strtol(n + strlen(pre), &end, 10);
+    if (end == n + strlen(pre) || *end != '.' || l < 0 || l > 100000) return -1;
+    for (size_t i = 0; i < sizeof(layer) / sizeof(layer[0]); i++)
+        if (!strcmp(end + 1, layer[i].hf)) {
+            snprintf(out, cap, "blk.%ld.%s.%s", l, layer[i].gguf, suffix);
+            return 1;
+        }
+    return -1;
+}
+
 /* HF name -> GGUF name into out (cap bytes). 1 when mapped, 0 when the name
  * is one the converter drops (rotary_emb.inv_freq; Gemma 2's lm_head), -1
  * when unknown. Gemma's four norms per layer and Phi-3's fused projections
@@ -123,6 +188,7 @@ static int hf_tensor_name(const char *hf, int family, char *out, size_t cap) {
         { "mlp.router.bias",                 "ffn_gate_inp.bias" },
         { "mlp.experts.down_proj_bias",      "ffn_down_exps.bias" },
     };
+    if (family == FAM_BERT || family == FAM_NOMIC) return bert_tensor_name(hf, out, cap);
     if (family == FAM_GEMMA2 && strcmp(hf, "lm_head.weight") == 0) return 0;
     const char *dot = strncmp(hf, "model.layers.", 13) == 0 ? strchr(hf + 13, '.') : NULL;
     for (size_t i = 0; dot && (family == FAM_GEMMA2 || family == FAM_GEMMA3) &&
@@ -499,6 +565,100 @@ static int meta_phi3(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
     return bad;
 }
 
+/* BertModel.set_gguf_parameters: TextModel's keys a BERT config has
+ * (no KV head count, RoPE or RMS epsilon), non-causal attention, the
+ * sentence-transformers pooling type (_try_set_pooling_type), and the
+ * classifier labels when id2label is not transformers' default pair. */
+static int meta_bert(SrcModel *m, const JsonValue *cfg, const HfShape *s, const char *dir) {
+    const char *a = s->arch->arch;
+    const int nomic = s->arch->family == FAM_NOMIC;
+    char k[160];
+    int bad = 0;
+#define KEY(suffix) (snprintf(k, sizeof(k), "%s." suffix, a), k)
+    bad |= src_meta_u32(m, KEY("block_count"), (uint32_t)s->n_layer);
+    /* NomicBertModel: v1/v1.5 (n_positions 8192, trained 2048) get 2048. */
+    long ctx = cfg_int(cfg, "max_position_embeddings", 0);
+    if (nomic) {
+        long np = cfg_int(cfg, "n_positions", 0), mtp = cfg_int(cfg, "max_trained_positions", 2048);
+        if (np == 8192 && mtp == 2048) ctx = 2048;
+        else if (np == 2048 && mtp == 2048) ctx = 512;
+        else {
+            fprintf(stderr, "[hf] nomic_bert: n_positions %ld / max_trained_positions %ld not "
+                            "recognized\n", np, mtp);
+            return 1;
+        }
+        if (cfg_int(cfg, "moe_every_n_layers", 0) || cfg_num(cfg, "rotary_emb_fraction", 1.0) != 1.0 ||
+            cfg_bool_true(cfg, "rotary_emb_interleaved") || cfg_bool_true(cfg, "prenorm")) {
+            fprintf(stderr, "[hf] nomic_bert: only the dense, post-norm, full-RoPE layout is read\n");
+            return 1;
+        }
+    }
+    if (ctx > 0) bad |= src_meta_u32(m, KEY("context_length"), (uint32_t)ctx);
+    bad |= src_meta_u32(m, KEY("embedding_length"), (uint32_t)s->n_embd);
+    bad |= src_meta_u32(m, KEY("feed_forward_length"), (uint32_t)cfg_int(cfg, "intermediate_size", 0));
+    bad |= src_meta_u32(m, KEY("attention.head_count"), (uint32_t)s->n_head);
+    if (nomic) bad |= src_meta_f32(m, KEY("rope.freq_base"), (float)rope_theta(cfg, cfg_num(cfg, "rotary_emb_base", 10000.0)));
+    bad |= src_meta_f32(m, KEY("attention.layer_norm_epsilon"), (float)cfg_num(cfg, "layer_norm_eps", 1e-12));
+    if (cfg_get(cfg, "head_dim")) {
+        bad |= src_meta_u32(m, KEY("attention.key_length"), (uint32_t)s->head_dim);
+        bad |= src_meta_u32(m, KEY("attention.value_length"), (uint32_t)s->head_dim);
+    }
+    bad |= src_meta_bool(m, KEY("attention.causal"), 0);
+    bad |= src_meta_u32(m, "tokenizer.ggml.token_type_count", (uint32_t)cfg_int(cfg, "type_vocab_size", 1));
+    /* modules.json names the Pooling module's directory. */
+    char p[4096];
+    snprintf(p, sizeof(p), "%s/modules.json", dir);
+    JsonValue *mods = src_read_json(p, 1);
+    const char *pool_dir = NULL;
+    for (int i = 0; mods && mods->type == JV_ARR && i < mods->n && !pool_dir; i++) {
+        const JsonValue *t = json_value_get(&mods->v[i], "type"), *pp = json_value_get(&mods->v[i], "path");
+        size_t tl = t && t->type == JV_STR ? t->len : 0;
+        if (tl >= 7 && !strcmp(t->s + tl - 7, "Pooling") && pp && pp->type == JV_STR &&
+            !strchr(pp->s, '/') && pp->s[0] != '.')
+            pool_dir = pp->s;
+    }
+    if (pool_dir) {
+        snprintf(p, sizeof(p), "%s/%s/config.json", dir, pool_dir);
+        JsonValue *pc = src_read_json(p, 0);
+        const JsonValue *mode = pc ? json_value_get(pc, "pooling_mode") : NULL;
+        uint32_t type = 0;
+        if (pc && cfg_get(pc, "pooling_mode_mean_tokens") && json_value_get(pc, "pooling_mode_mean_tokens")->b) type = 1;
+        else if (pc && cfg_get(pc, "pooling_mode_cls_token") && json_value_get(pc, "pooling_mode_cls_token")->b) type = 2;
+        else if (pc && cfg_get(pc, "pooling_mode_lasttoken") && json_value_get(pc, "pooling_mode_lasttoken")->b) type = 3;
+        else if (json_value_is_str(mode, "mean")) type = 1;
+        else if (json_value_is_str(mode, "cls")) type = 2;
+        else if (json_value_is_str(mode, "lasttoken")) type = 3;
+        json_value_free(pc);
+        if (!type) {
+            fprintf(stderr, "[hf] %s: only MEAN, CLS and LAST pooling are supported\n", p);
+            bad = 1;
+        } else {
+            bad |= src_meta_u32(m, KEY("pooling_type"), type);
+        }
+    }
+    json_value_free(mods);
+    if (nomic) return bad;   /* NomicBertModel: no classifier labels */
+    /* id2label {"0": "LABEL_0"}: BertModel keeps a single default label
+     * (only transformers' two-label default is dropped). */
+    const JsonValue *labels = cfg_get(cfg, "id2label");
+    if (labels && labels->type == JV_OBJ && labels->n > 0 &&
+        !(labels->n == 2 && json_value_is_str(json_value_get(labels, "0"), "LABEL_0"))) {
+        SrcStrArray la;
+        memset(&la, 0, sizeof(la));
+        for (int i = 0; i < labels->n && !bad; i++) {
+            char key[16];
+            snprintf(key, sizeof(key), "%d", i);
+            const JsonValue *v = json_value_get(labels, key);
+            if (!v || v->type != JV_STR || src_strarr_push(&la, v->s, v->len)) bad = 1;
+        }
+        if (bad || !src_own(m, la.b) ||
+            src_meta_array(m, KEY("classifier.output_labels"), GGUF_VAL_STRING, la.b, la.count))
+            bad = 1;
+    }
+#undef KEY
+    return bad;
+}
+
 /* GptOssModel.set_gguf_parameters: sliding window and the expert width;
  * yarn's truncate and beta keys (TextModel). */
 static int meta_gpt_oss(SrcModel *m, const JsonValue *cfg) {
@@ -513,7 +673,8 @@ static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape 
     const char *base = strrchr(dir, '/');
     bad |= src_meta_str(m, "general.name", base && base[1] ? base + 1 : dir);
     const int fam = s->arch->family;
-    bad |= meta_common(m, cfg, s, s->arch->permute_qk); /* LlamaModel writes vocab_size */
+    if (fam == FAM_BERT || fam == FAM_NOMIC) bad |= meta_bert(m, cfg, s, dir);
+    else bad |= meta_common(m, cfg, s, s->arch->permute_qk); /* LlamaModel writes vocab_size */
     if (fam == FAM_GEMMA2 || fam == FAM_GEMMA3) bad |= meta_gemma(m, cfg, s);
     if (fam == FAM_PHI3) bad |= meta_phi3(m, cfg, s);
     if (fam == FAM_GPT_OSS) bad |= meta_gpt_oss(m, cfg);
@@ -730,9 +891,11 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
     int ew;
     TernaryError ge;
     if (s->arch->family == FAM_GPT_OSS && gpt_oss_expert(m, e, &ge)) return ge;
-    if (e->dtype == GGUF_TYPE_I8) {
-        fprintf(stderr, "[hf] tensor '%s' is U8, which davros reads only as GPT-OSS MXFP4 "
-                        "expert blocks\n", e->name);
+    if (e->dtype == GGUF_TYPE_I8 || e->dtype == GGUF_TYPE_I64) {
+        /* Integer tensors: only names the converter drops pass. */
+        if (hf_tensor_name(e->name, s->arch->family, name, sizeof(name)) == 0) return TN_OK;
+        fprintf(stderr, "[hf] tensor '%s' is an integer tensor, which davros reads only as GPT-OSS "
+                        "MXFP4 expert blocks\n", e->name);
         return TN_ERR_UNSUPPORTED;
     }
     if (hf_expert_name(e->name, &el, &ee, &ew)) {
@@ -781,6 +944,7 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
      * norms hold w where the model multiplies by 1 + w, so it adds 1 (in the
      * source dtype, as torch does, then to F32). */
     if (e->n_dims == 1 || ends_with(name, "_norm.weight") || ends_with(name, ".ffn_gate_inp.weight") ||
+        !strcmp(name, "position_embd.weight") || !strcmp(name, "token_types.weight") ||
         ends_with(name, "_exps.bias")) {
         int shift = (s->arch->family == FAM_GEMMA2 || s->arch->family == FAM_GEMMA3) &&
                     ends_with(name, "norm.weight");
@@ -842,7 +1006,7 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
     if (!s->arch) {
         fprintf(stderr, "[hf] model_type '%s' is not supported from safetensors yet (supported: "
                         "llama, mistral, mixtral, qwen2, qwen3, qwen3_moe, gemma2, gemma3_text, phi3, "
-                        "gpt_oss); convert it to GGUF "
+                        "gpt_oss, bert, nomic_bert); convert it to GGUF "
                         "with llama.cpp's convert_hf_to_gguf.py\n", mt->s);
         return TN_ERR_UNSUPPORTED;
     }

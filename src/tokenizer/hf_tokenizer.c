@@ -310,7 +310,12 @@ static TernaryError write_specials(SrcModel *m, const JsonValue *tj, const JsonV
     Specials sp;
     for (int i = 0; i < N_SPECIAL; i++) sp.id[i] = -1;
     sp.add_bos = sp.add_eos = -1;
-    post_processor_adds(&sp, tj, config_token(tc, "bos"), config_token(tc, "eos"));
+    /* SpecialVocab: no bos_token means the cls token, no eos_token the sep
+     * token (BERT). */
+    const char *bos = config_token(tc, "bos"), *eos = config_token(tc, "eos");
+    if (!bos) bos = config_token(tc, "cls");
+    if (!eos) eos = config_token(tc, "sep");
+    post_processor_adds(&sp, tj, bos, eos);
     char k[64];
     for (int i = 0; i < N_SPECIAL; i++) {
         /* tokenizer_config.json first, then config.json's <typ>_token_id. */
@@ -320,7 +325,7 @@ static TernaryError write_specials(SrcModel *m, const JsonValue *tj, const JsonV
             if (i == 0 && sp.add_bos < 0) sp.add_bos = add->b;
             if (i == 1 && sp.add_eos < 0) sp.add_eos = add->b;
         }
-        sp.id[i] = added_id(tj, config_token(tc, k_special_types[i]), n);
+        sp.id[i] = added_id(tj, i == 0 ? bos : i == 1 ? eos : config_token(tc, k_special_types[i]), n);
         snprintf(k, sizeof(k), "%s_token_id", k_special_types[i]);
         if (sp.id[i] < 0) sp.id[i] = json_id(json_value_get(cfg, k), n);
     }
@@ -334,8 +339,9 @@ static TernaryError write_specials(SrcModel *m, const JsonValue *tj, const JsonV
         "tokenizer.ggml.mask_token_id",
     };
     int bad = 0;
+    /* gguf-py has no writer for a cls token id: it is never written. */
     for (int i = 0; i < N_SPECIAL; i++)
-        if (sp.id[i] >= 0) bad |= src_meta_u32(m, keys[i], (uint32_t)sp.id[i]);
+        if (sp.id[i] >= 0 && i != 5) bad |= src_meta_u32(m, keys[i], (uint32_t)sp.id[i]);
     if (sp.add_bos >= 0) bad |= src_meta_bool(m, "tokenizer.ggml.add_bos_token", sp.add_bos);
     if (sp.add_eos >= 0) bad |= src_meta_bool(m, "tokenizer.ggml.add_eos_token", sp.add_eos);
     return bad ? TN_ERR_TOKENIZER_LOAD : TN_OK;
@@ -633,6 +639,39 @@ static TernaryError write_metaspace(SrcModel *m, const JsonValue *tj) {
                                                                               : TN_OK;
 }
 
+/* ── WordPiece (BERT) ────────────────────────────────────────────────────── */
+
+/* BertModel.set_vocab: the vocabulary in llama.cpp's "phantom space" form
+ * (CONTROL tokens as they are, "##x" as "x", any other "w" as U+2581 "w"),
+ * model "bert". Its pre-tokenizer name is not used for WordPiece. */
+static TernaryError wpm_build(SrcModel *m, Vocab *vb, const JsonValue *tj) {
+    TernaryError e = vocab_fill(m, vb, tj);
+    for (int i = 0; e == TN_OK && i < vb->n; i++) {
+        /* get_vocab_base pads first ([PAD<i>], UNUSED), so padding gets the
+         * phantom space too. */
+        if (!vb->tok[i]) {
+            char *pad = (char *)src_own(m, malloc(32));
+            if (!pad) return TN_ERR_OOM;
+            snprintf(pad, 32, "[PAD%d]", i);
+            vb->tok[i] = pad;
+            vb->type[i] = TT_UNUSED;
+        }
+        const char *t = vb->tok[i];
+        if (vb->type[i] == TT_CONTROL) continue;
+        size_t len = strlen(t);
+        char *o = (char *)src_own(m, malloc(len + 4));
+        if (!o) return TN_ERR_OOM;
+        if (len >= 2 && t[0] == '#' && t[1] == '#') memcpy(o, t + 2, len - 1);
+        else { memcpy(o, "\xe2\x96\x81", 3); memcpy(o + 3, t, len + 1); }
+        vb->tok[i] = o;
+    }
+    if (e == TN_OK && (src_meta_str(m, "tokenizer.ggml.model", "bert") ||
+                       src_meta_str(m, "tokenizer.ggml.pre", "default")))
+        e = TN_ERR_TOKENIZER_LOAD;
+    if (e == TN_OK) e = write_vocab(m, vb);
+    return e;
+}
+
 /* ── Entry ───────────────────────────────────────────────────────────────── */
 
 TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *cfg,
@@ -669,10 +708,11 @@ TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *c
     }
     const JsonValue *model = json_value_get(tj, "model");
     const char *pre = NULL;
-    if (!model || !json_value_is_str(json_value_get(model, "type"), "BPE")) {
-        fprintf(stderr, "[hf-tok] tokenizer.json: only BPE models are read so far\n");
+    const int wpm = model && json_value_is_str(json_value_get(model, "type"), "WordPiece");
+    if (!model || (!wpm && !json_value_is_str(json_value_get(model, "type"), "BPE"))) {
+        fprintf(stderr, "[hf-tok] tokenizer.json: only BPE and WordPiece models are read so far\n");
         e = TN_ERR_TOKENIZER_LOAD;
-    } else if (!(pre = pre_name(json_value_get(tj, "pre_tokenizer")))) {
+    } else if (!wpm && !(pre = pre_name(json_value_get(tj, "pre_tokenizer")))) {
         e = TN_ERR_TOKENIZER_LOAD;
     }
     Vocab vb;
@@ -683,12 +723,16 @@ TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *c
         vb.type = (int32_t *)src_own(m, calloc((size_t)vocab_size, sizeof(int32_t)));
         if (!vb.tok || !vb.type) e = TN_ERR_OOM;
     }
-    if (e == TN_OK) e = vocab_fill(m, &vb, tj);
-    if (e == TN_OK && (src_meta_str(m, "tokenizer.ggml.model", "gpt2") ||
-                       src_meta_str(m, "tokenizer.ggml.pre", pre)))
-        e = TN_ERR_TOKENIZER_LOAD;
-    if (e == TN_OK) e = write_vocab(m, &vb);
-    if (e == TN_OK) e = write_merges(m, tj);
+    if (e == TN_OK && wpm) {
+        e = wpm_build(m, &vb, tj);
+    } else if (e == TN_OK) {
+        e = vocab_fill(m, &vb, tj);
+        if (e == TN_OK && (src_meta_str(m, "tokenizer.ggml.model", "gpt2") ||
+                           src_meta_str(m, "tokenizer.ggml.pre", pre)))
+            e = TN_ERR_TOKENIZER_LOAD;
+        if (e == TN_OK) e = write_vocab(m, &vb);
+        if (e == TN_OK) e = write_merges(m, tj);
+    }
     if (e == TN_OK) e = write_specials(m, tj, tc, cfg, vocab_size, arch);
     if (e == TN_OK) e = write_template(m, dir, tc);
     if (e == TN_OK) e = write_normalizer(m, tj);
