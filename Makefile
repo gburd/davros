@@ -263,7 +263,7 @@ TEST_BINS := $(patsubst tests/%.c, build/tests/%, $(TEST_SRCS))
 
 TARGET = davros
 
-.PHONY: all clean debug release dist test run-tests test-tsan coverage objs demo webui-bundle screenshots npu-roundtrip src-compare
+.PHONY: all clean debug release dist test run-tests test-tsan coverage objs demo webui-bundle screenshots npu-roundtrip src-compare fit-proxy-dump
 
 all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD))
 
@@ -768,6 +768,16 @@ build/tools/src_compare: $(LIB_OBJS) $(XTC_LIB) tools/src_compare.c
 
 src-compare: build/tools/src_compare
 	build/tools/src_compare $(SRC_A) $(SRC_B)
+
+# The fit mode's proxy per tensor and type (docs/reports/fit-*.md):
+#   make fit-proxy-dump FIT_MODEL=<model> [FIT_IMATRIX=<imatrix.gguf>]
+build/tools/fit_proxy_dump: $(LIB_OBJS) $(XTC_LIB) tools/fit_proxy_dump.c
+	@mkdir -p build/tools
+	$(CC) $(CFLAGS_RELEASE) -o build/tools/fit_proxy_dump.o -c tools/fit_proxy_dump.c
+	$(CXX) -o $@ build/tools/fit_proxy_dump.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
+
+fit-proxy-dump: build/tools/fit_proxy_dump
+	build/tools/fit_proxy_dump $(FIT_MODEL) $(FIT_IMATRIX)
 
 # Grammar-mask step time on a real vocabulary (old decode vs trie walk vs
 # GBNF): make bench-grammar BENCH_MODEL=models/smollm2.gguf
