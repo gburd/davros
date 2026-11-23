@@ -1,0 +1,82 @@
+#version 450
+// Trellis-coded weights (quant/trellis.h) times rotated activations, for
+// small row counts (decode; 2026-11-23): out[r * d + map(j)] (+)= scale[j] *
+// sum_c table[state_jc] * xr[r][c] for row j of one row group. The design
+// of LookAtMyQuant's decode kernels (runtime_cuda/inkling/gemv.py; MIT,
+// Copyright (c) 2026 Shin Megami Boson; see NOTICE): a chunk of 8 columns
+// reads one window of the row's bit stream and takes each 12-bit state
+// with fixed shifts. A workgroup runs blocks of RPW rows; TPR = LOCAL / RPW
+// threads share a row, thread t taking chunks t, t + TPR, ..., and the row's
+// partial sums meet in shared memory as in matvec.comp. The group's table
+// (4096 floats) sits in shared memory when TABN is 4096 (1: read from
+// global memory through the cache). Input rows go NC at a time. A row's
+// result depends only on its own input row, so it is the same whatever
+// rows share the step (batch invariance). n % 32 == 0.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint RPW = 8;
+layout(constant_id = 2) const uint TABN = 4096;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t codes, x, out_, scales, rowmap, table;   // rowmap 0: rows in order
+    uint n, d, rows, k, grows, accumulate;            // d: matrix rows, grows: this group's
+} p;
+
+#define NC 8
+shared float tab[TABN];
+shared float part[NC][LOCAL];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    F32Buf T = F32Buf(p.table);
+    if (TABN > 1u) {
+        for (uint i = lid; i < 4096u; i += LOCAL) tab[i] = T.v[i];
+        barrier();
+    }
+    uint TPR = LOCAL / RPW;
+    uint rl = lid / TPR, t = lid % TPR;
+    uint P = (p.n + 31u) / 32u * 32u, words = P / 32u * p.k, nch = p.n / 8u;
+    F32Buf O = F32Buf(p.out_);
+    // Each workgroup takes row blocks wg, wg + groups, ...: few enough
+    // workgroups that loading the table is cheap against the codes.
+    for (uint b = gl_WorkGroupID.x; b * RPW < p.grows; b += gl_NumWorkGroups.x) {
+        uint j = b * RPW + rl;
+        bool live = j < p.grows;
+        uint jj = live ? j : p.grows - 1u;
+        I32Buf C = I32Buf(p.codes + uint64_t(jj) * words * 4u);
+        for (uint r0 = 0; r0 < p.rows; r0 += NC) {
+            uint nr = min(NC, p.rows - r0);
+            float acc[NC];
+            [[unroll]] for (uint r = 0; r < NC; r++) acc[r] = 0.0;
+            for (uint c = t; c < nch; c += TPR) {
+                uint bit = (P - 8u - 8u * c) * p.k, w = bit >> 5;
+                uint lo = uint(C.v[w]), hi = w + 1u < words ? uint(C.v[w + 1u]) : 0u;
+                uint64_t v = ((uint64_t(hi) << 32) | uint64_t(lo)) >> (bit & 31u);
+                float wv[8];
+                [[unroll]] for (uint i = 0; i < 8u; i++) {
+                    uint st = uint(v >> ((7u - i) * p.k)) & 4095u;
+                    wv[i] = TABN > 1u ? tab[st] : T.v[st];
+                }
+                vec4 w0 = vec4(wv[0], wv[1], wv[2], wv[3]), w1 = vec4(wv[4], wv[5], wv[6], wv[7]);
+                [[unroll]] for (uint r = 0; r < NC; r++) {
+                    if (r < nr) {
+                        V4Buf X = V4Buf(p.x + (uint64_t(r0 + r) * p.n + 8u * c) * 4u);
+                        acc[r] += dot(w0, X.v[0]) + dot(w1, X.v[1]);
+                    }
+                }
+            }
+            [[unroll]] for (uint r = 0; r < NC; r++) part[r][lid] = acc[r];
+            barrier();
+            if (t < nr && live) {                // thread t of the row finishes input row t
+                float s = 0.0;
+                uint t0 = rl * TPR;
+                for (uint i = 0; i < TPR; i++) s += part[t][t0 + i];
+                s *= F32Buf(p.scales).v[j];
+                uint row = p.rowmap != 0ul ? uint(I32Buf(p.rowmap).v[j]) : j;
+                uint o = (r0 + t) * p.d + row;
+                O.v[o] = p.accumulate != 0u ? O.v[o] + s : s;
+            }
+            barrier();
+        }
+    }
+}

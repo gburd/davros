@@ -563,6 +563,7 @@ void vk_subgroup_range(const VkCtx *c, uint32_t *min, uint32_t *max) {
     *max = c ? c->sg_max : 0;
 }
 size_t vk_device_local_bytes(const VkCtx *c) { return c ? c->local_bytes : 0; }
+uint32_t vk_shared_bytes(const VkCtx *c) { return c ? c->props.limits.maxComputeSharedMemorySize : 0; }
 
 VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible) {
     if (!c || bytes == 0) return NULL;

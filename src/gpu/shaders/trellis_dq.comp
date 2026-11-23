@@ -1,0 +1,31 @@
+#version 450
+// Trellis-coded weights (quant/trellis.h) to F16 in the rotated basis, for
+// the batched matmuls (prompt steps; 2026-11-23): row j of one row group,
+// out[map(j)][c] = f16(table[state_jc] * scale[j]), [d][n] halves. One
+// invocation per 8-column chunk. n % 32 == 0.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t codes, out_, scales, rowmap, table;   // rowmap 0: rows in order
+    uint n, k, grows;
+} p;
+
+void main() {
+    uint nch = p.n / 8u, id = gl_GlobalInvocationID.x;
+    if (id >= p.grows * nch) return;
+    uint j = id / nch, c = id % nch;
+    uint P = (p.n + 31u) / 32u * 32u, words = P / 32u * p.k;
+    I32Buf C = I32Buf(p.codes + uint64_t(j) * words * 4u);
+    F32Buf T = F32Buf(p.table);
+    uint bit = (P - 8u - 8u * c) * p.k, w = bit >> 5;
+    uint lo = uint(C.v[w]), hi = w + 1u < words ? uint(C.v[w + 1u]) : 0u;
+    uint64_t v = ((uint64_t(hi) << 32) | uint64_t(lo)) >> (bit & 31u);
+    float s = F32Buf(p.scales).v[j];
+    float wv[8];
+    [[unroll]] for (uint i = 0; i < 8u; i++) wv[i] = T.v[uint(v >> ((7u - i) * p.k)) & 4095u] * s;
+    uint row = p.rowmap != 0ul ? uint(I32Buf(p.rowmap).v[j]) : j;
+    U4Buf(p.out_ + (uint64_t(row) * p.n + 8u * c) * 2u).v[0] =
+        uvec4(packHalf2x16(vec2(wv[0], wv[1])), packHalf2x16(vec2(wv[2], wv[3])),
+              packHalf2x16(vec2(wv[4], wv[5])), packHalf2x16(vec2(wv[6], wv[7])));
+}

@@ -24,10 +24,58 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+
+/* The factorization and Paley's matrix are inline so the device modules,
+ * which link nothing of davros, build the same transform (2026-11-23). */
+static inline int tr_is_prime(int q) {
+    if (q < 2) return 0;
+    for (int d = 2; d * d <= q; d++)
+        if (q % d == 0) return 0;
+    return 1;
+}
 
 /* The factorization of n: *a (a power of two) and *p with n = a * p, p one
- * of 1, 2, q + 1.  0, or -1 when n has none (e.g. n odd and not q + 1). */
-int tr_rht_factor(int n, int *a, int *p);
+ * of 1, 2, q + 1.  0, or -1 when n has none (e.g. n odd and not q + 1).
+ * hadamard_factors' choice: the largest power of two whose cofactor p is 1,
+ * 2 or a Paley order (p - 1 prime, = 3 mod 4). */
+static inline int tr_rht_factor(int n, int *a, int *p) {
+    if (n <= 0) return -1;
+    int alpha = 0;
+    while ((2LL << alpha) <= n) alpha++;
+    for (; alpha >= 0; alpha--) {
+        const int pa = 1 << alpha;
+        if (n % pa) continue;
+        const int q = n / pa;
+        if (q == 1 || q == 2 || (tr_is_prime(q - 1) && (q - 1) % 4 == 3)) {
+            *a = pa;
+            *p = q;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* Paley's first construction of order q + 1, B = S + I (opgraph/codes.py
+ * _paley), stored transposed: bt[l * (q + 1) + j] = B[j][l].  0, or -1 when
+ * out of memory. */
+static inline int tr_paley_t(float *bt, int q) {
+    const int m = q + 1;
+    float *chi = (float *)malloc(sizeof(float) * (size_t)q);
+    if (!chi) return -1;
+    for (int d = 0; d < q; d++) chi[d] = d ? -1.0f : 0.0f;
+    for (long long x = 1; x < q; x++) chi[x * x % q] = 1.0f;
+    for (int j = 0; j < m; j++)
+        for (int l = 0; l < m; l++) {
+            float b;
+            if (j == 0)      b = 1.0f;    /* S[0][0] = 0 plus I, S[0][l] = 1 */
+            else if (l == 0) b = -1.0f;
+            else             b = chi[((l - j) % q + q) % q] + (j == l ? 1.0f : 0.0f);
+            bt[(size_t)l * m + j] = b;
+        }
+    free(chi);
+    return 0;
+}
 
 /* One width's transform, built once (B for p > 2) and shared by every
  * matrix of that input width.  Read-only after tr_rht_plan_init. */

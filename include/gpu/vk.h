@@ -48,6 +48,8 @@ int    vk_has_idot(const VkCtx *c);
  * work by lane use); 0, 0 where the device cannot (2026-11-15). */
 void   vk_subgroup_range(const VkCtx *c, uint32_t *min, uint32_t *max);
 size_t vk_device_local_bytes(const VkCtx *c);
+/* maxComputeSharedMemorySize: bytes of shared memory a workgroup may use. */
+uint32_t vk_shared_bytes(const VkCtx *c);
 
 /* Lists devices on stderr-style lines into buf: "i: name (type)". */
 int    vk_list_devices(char *buf, size_t cap);

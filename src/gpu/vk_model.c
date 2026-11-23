@@ -5,6 +5,8 @@
 
 #include "gpu/vk_shaders.h"
 #include "core/gguf_reader.h"
+#include "quant/rht.h"
+#include "quant/trellis.h"
 
 #include <errno.h>
 #include <math.h>
@@ -43,6 +45,9 @@ typedef struct { uint64_t x, y, wgt; uint32_t rows, dim, k; } PMoeCombine;
 #define MOE_MAXE 512    /* cnt[] in moe_sort.comp */
 typedef struct { uint64_t x, y; uint32_t n, m; } PAdd;
 typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
+typedef struct { uint64_t x, out, signs, bt; uint32_t n, a, p, pad; float norm; } PTrRht;
+typedef struct { uint64_t codes, x, out, scales, rowmap, table; uint32_t n, d, rows, k, grows, accumulate; } PTrMv;
+typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grows; } PTrDq;
 
 /* With cooperative matrices: matvec up to MV_ROWS_CM rows, the small
  * matmul_cm tile up to CM_SMALL_ROWS (DAVROS_VK_MV_ROWS / _CM_SMALL override,
@@ -68,8 +73,37 @@ static const uint32_t MVQ_WR[MVQ_N] = { 2, 1, 1, 4, 4 };
 #define MVQ_LOCAL 128
 #define MVQ_KC 32    /* KC in matvec_q8.comp: the same for every NC (batch invariance) */
 
-/* The shaders' weight types (PMatmul.wtype; kquant.glsl for 3 and 4). */
-enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2, WT_Q4K = 3, WT_Q6K = 4 };
+/* The shaders' weight types (PMatmul.wtype; kquant.glsl for 3 and 4).
+ * WT_TR, trellis codes, has kernels of its own (trellis_*.comp): it never
+ * reaches the matmul shaders' wtype. */
+enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2, WT_Q4K = 3, WT_Q6K = 4, WT_TR = 5 };
+
+/* Trellis projections (2026-11-23): steps of up to TR_MV_ROWS rows run
+ * trellis_mv.comp on the codes; larger ones dequantize the matrix to F16
+ * (trellis_dq.comp) and take the F16 matmuls. DAVROS_VK_TR_MV_ROWS
+ * overrides, for tuning. */
+static int TR_MV_ROWS = 16;
+/* trellis_mv.comp: weight rows per workgroup, and at most this many
+ * workgroups, each looping over row blocks so it loads the table into
+ * shared memory once. */
+#define TR_RPW 16
+#define TR_MAX_WG 256
+/* xr regions: the inputs of one phase (q, k, v; gate, up) rotate into
+ * their own, so their matmuls run without a barrier between them. */
+#define TR_REGIONS 3
+
+/* A trellis matrix on the device: one buffer holding the sign bits, B^T
+ * (Paley's factor, p > 2), and per row group its codes, scales, row map
+ * and table, at the byte offsets below. */
+typedef struct {
+    int n, d, a, p, n_groups;
+    float norm;               /* (float)(1 / sqrt(n)), as tr_rht */
+    int rot;                  /* matrices of one input with the same signs share a rotation id */
+    const uint32_t *host_signs;   /* the loader's sign bits (the weights outlive the model) */
+    size_t signs, bt;
+    struct { int k, rows, has_map; size_t codes, scales, map, table; } g[TR_MAX_GROUPS];
+    VkBuf *buf;
+} VkTr;
 
 typedef struct {
     VkBuf *wq, *wk, *wv, *wo, *w1, *w2, *w3;
@@ -82,6 +116,7 @@ typedef struct {
     VkBuf *router, *e1, *e2, *e3;
     int    te13, te2;             /* their shader weight types */
     size_t s13, s2;               /* bytes per expert */
+    VkTr *tr[7];                  /* trellis forms of q, k, v, o, 1, 2, 3 (NULL: not trellis) */
 } Layer;
 
 struct VkModel {
@@ -127,6 +162,14 @@ struct VkModel {
     uint32_t cm_bm, cm_bn;                /* p_matmul_cm's tile: input rows x weight rows */
     uint32_t rpw;                         /* weight rows per matvec workgroup */
     uint32_t gen;                         /* this model's number: part of its command-cache keys */
+    VkPipe *p_tr_rht, *p_tr_mv, *p_tr_dq; /* trellis models only */
+    VkBuf *xr;                            /* rotated activations: TR_REGIONS x [rows][tr_wide] */
+    int tr_wide;                          /* the widest trellis input (0: no trellis weights) */
+    int tr_region[7];                     /* this phase: the xr region of each projection */
+    VkBuf *trh;                           /* F16 dequant scratch for prompt steps (NULL: none) */
+    int trh_used;                         /* a matmul of this step read trh */
+    int tr_rot_next;
+    uint32_t tr_rpw;                      /* trellis_mv's weight rows per block */
     size_t device_bytes;
 };
 
@@ -217,9 +260,9 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
         for (int i = 0; i < (mc && mc->is_moe ? 4 : 7); i++)
             if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_Q8_0 &&
                 t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 && t[i] != WEIGHT_TYPE_Q6K &&
-                vk_q8_0_source_type(t[i]) < 0)
-                return "only F32, F16, Q8_0, Q4_0/1, Q5_0/1 and Q2_K-Q6_K projection weights run "
-                       "on the GPU so far";
+                t[i] != WEIGHT_TYPE_TRELLIS && vk_q8_0_source_type(t[i]) < 0)
+                return "only F32, F16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis projection "
+                       "weights run on the GPU so far";
     }
     if (!w->embd_f32 && !w->token_embedding_table) return "no embedding table";
     return NULL;
@@ -245,6 +288,7 @@ static int map_type(int t) {
     case WEIGHT_TYPE_Q8_0: return WT_Q8_0;
     case WEIGHT_TYPE_Q4K: case WEIGHT_TYPE_Q4K_X8: return WT_Q4K;
     case WEIGHT_TYPE_Q6K: return WT_Q6K;
+    case WEIGHT_TYPE_TRELLIS: return WT_TR;
     default: return WT_F32;
     }
 }
@@ -433,6 +477,57 @@ static VkBuf *upload(VkModel *m, const void *src, size_t bytes) {
     return b;
 }
 
+/* A trellis matrix (the loader's TrMatrix) in one device buffer, each part
+ * 16-byte aligned: the sign bits, B^T for p > 2 (as tr_rht_plan_init makes
+ * it), then per row group its codes, scales, row map and table. rot: the
+ * rotation id of an earlier matrix of the same width and signs (q, k and v
+ * of an LDLQ encode share one), else a new one. NULL on failure. */
+static VkTr *upload_tr(VkModel *m, const TrMatrix *tm, VkTr *const *prev, int n_prev) {
+    VkTr *t = (VkTr *)calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    t->n = tm->n;
+    t->d = tm->d;
+    t->n_groups = tm->n_groups;
+    t->norm = (float)(1.0 / sqrt((double)tm->n));
+    if (tr_rht_factor(tm->n, &t->a, &t->p) != 0) { free(t); return NULL; }
+    const size_t sw = (size_t)(tm->n + 31) / 32;
+    t->rot = ++m->tr_rot_next;
+    for (int i = 0; i < n_prev; i++)
+        if (prev[i] && prev[i]->n == t->n && memcmp(prev[i]->host_signs, tm->sign_bits, sw * 4) == 0)
+            t->rot = prev[i]->rot;
+    t->host_signs = tm->sign_bits;
+    size_t at = 0;
+#define TR_PART(field, bytes) do { t->field = at; at += ((bytes) + 15) & ~(size_t)15; } while (0)
+    TR_PART(signs, sw * 4);
+    if (t->p > 2) TR_PART(bt, (size_t)t->p * t->p * 4);
+    for (int g = 0; g < tm->n_groups; g++) {
+        const TrGroup *gr = &tm->g[g];
+        t->g[g].k = gr->k;
+        t->g[g].rows = gr->rows;
+        t->g[g].has_map = gr->row_map != NULL;
+        TR_PART(g[g].codes, (size_t)gr->rows * tr_row_words(tm->n, gr->k) * 4);
+        TR_PART(g[g].scales, (size_t)gr->rows * 4);
+        if (gr->row_map) TR_PART(g[g].map, (size_t)gr->rows * 4);
+        TR_PART(g[g].table, (size_t)TR_STATES * 4);
+    }
+#undef TR_PART
+    unsigned char *h = (unsigned char *)calloc(1, at);
+    if (!h) { free(t); return NULL; }
+    memcpy(h + t->signs, tm->sign_bits, sw * 4);
+    int ok = t->p <= 2 || tr_paley_t((float *)(void *)(h + t->bt), t->p - 1) == 0;
+    for (int g = 0; g < tm->n_groups; g++) {
+        const TrGroup *gr = &tm->g[g];
+        memcpy(h + t->g[g].codes, gr->codes, (size_t)gr->rows * tr_row_words(tm->n, gr->k) * 4);
+        memcpy(h + t->g[g].scales, gr->scales, (size_t)gr->rows * 4);
+        if (gr->row_map) memcpy(h + t->g[g].map, gr->row_map, (size_t)gr->rows * 4);
+        memcpy(h + t->g[g].table, gr->table, (size_t)TR_STATES * 4);
+    }
+    t->buf = ok ? upload(m, h, at) : NULL;
+    free(h);
+    if (!t->buf) { free(t); return NULL; }
+    return t;
+}
+
 /* One projection of the loader's type t as the shaders' type wt. */
 static VkBuf *upload_w(VkModel *m, const void *src, int t, int wt, int n, int d) {
     const int conv = vk_q8_0_source_type(t);
@@ -510,6 +605,14 @@ static VkBuf *upload_experts(VkModel *m, tn_i8 *const *ex, int gt, int ne, int n
     return b;
 }
 
+/* Projection i of layer y (q, k, v, o, 1, 2, 3): a trellis matrix keeps
+ * its VkTr in y->tr[i] and returns its buffer; the rest as upload_w. */
+static VkBuf *upload_proj(VkModel *m, Layer *y, int i, const void *src, int t, int wt, int n, int d) {
+    if (wt != WT_TR) return upload_w(m, src, t, wt, n, d);
+    y->tr[i] = upload_tr(m, (const TrMatrix *)src, y->tr, i);
+    return y->tr[i] ? y->tr[i]->buf : NULL;
+}
+
 static VkBuf *scratch(VkModel *m, size_t bytes) {
     VkBuf *b = vk_buf_new(m->vk, bytes, 0);
     if (b) m->device_bytes += bytes;
@@ -542,15 +645,17 @@ void vk_model_free(VkModel *m) {
         VkBuf *bs[] = { y->wq, y->wk, y->wv, y->wo, y->w1, y->w2, y->w3, y->rms_att, y->rms_ffn, y->bq, y->bk, y->bv,
                         y->qn, y->kn, y->router, y->e1, y->e2, y->e3 };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
+        for (int i = 0; i < 7; i++) free(y->tr[i]);   /* their buffers are wq .. w3 */
     }
     free(m->L);
     VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
                     m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->hidden_host,
                     m->meta, m->xq, m->rlog, m->pick, m->wgt, m->eid, m->exr, m->eer, m->eofs,
-                    m->eh, m->eh2, m->ey };
+                    m->eh, m->eh2, m->ey, m->xr, m->trh };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
-                     m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine };
+                     m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
+                     m->p_tr_rht, m->p_tr_mv, m->p_tr_dq };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
     free(m);
@@ -722,6 +827,34 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
             FAIL("could not create the MoE pipelines");
     }
     m->p_add    = vk_pipe_new(vk, VKS_ADD, VKS_ADD_LEN, 24, local, 1);
+    for (int l = l0; l < l1; l++) {
+        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                           w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+        const int nin[7] = { m->dim, m->dim, m->dim, m->qd, m->dim, m->hidden, m->dim };
+        for (int i = 0; i < 7; i++)
+            if (t[i] == WEIGHT_TYPE_TRELLIS && nin[i] > m->tr_wide) m->tr_wide = nin[i];
+    }
+    if (m->tr_wide > 0) {
+        if (getenv("DAVROS_VK_TR_MV_ROWS")) TR_MV_ROWS = atoi(getenv("DAVROS_VK_TR_MV_ROWS"));
+        /* The row in shared memory where it fits (beside the reductions'
+         * 256 bytes), else in the output row. */
+        const uint32_t sn = (uint32_t)m->tr_wide * 4u + 1024u <= vk_shared_bytes(vk) ? (uint32_t)m->tr_wide : 1u;
+        const uint32_t rht_spec[2] = { LOCAL, sn };
+        /* The table in shared memory where it fits beside part[8][LOCAL]. */
+        const uint32_t tabn = 4096u * 4u + 8u * LOCAL * 4u + 1024u <= vk_shared_bytes(vk) ? 4096u : 1u;
+        uint32_t rpw = TR_RPW;
+        if (getenv("DAVROS_VK_TR_RPW")) rpw = (uint32_t)atoi(getenv("DAVROS_VK_TR_RPW"));
+        if (rpw < 1 || rpw > LOCAL / 8 || (rpw & (rpw - 1))) rpw = TR_RPW;
+        m->tr_rpw = rpw;
+        const uint32_t mv_spec[3] = { LOCAL, rpw, tabn };
+        m->p_tr_rht = vk_pipe_new(vk, VKS_TRELLIS_RHT, VKS_TRELLIS_RHT_LEN, (uint32_t)sizeof(PTrRht), rht_spec, 2);
+        m->p_tr_mv = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, (uint32_t)sizeof(PTrMv), mv_spec, 3);
+        m->p_tr_dq = vk_pipe_new(vk, VKS_TRELLIS_DQ, VKS_TRELLIS_DQ_LEN, (uint32_t)sizeof(PTrDq), local, 1);
+        vk_pipe_set_name(m->p_tr_rht, "trellis_rht");
+        vk_pipe_set_name(m->p_tr_mv, "trellis_mv");
+        vk_pipe_set_name(m->p_tr_dq, "trellis_dq");
+        if (!m->p_tr_rht || !m->p_tr_mv || !m->p_tr_dq) FAIL("could not create the trellis pipelines");
+    }
     vk_pipe_set_name(m->p_matvec, "matvec");
     vk_pipe_set_name(m->p_matmul, "matmul"); vk_pipe_set_name(m->p_rms, "rmsnorm");
     vk_pipe_set_name(m->p_rope, "rope"); vk_pipe_set_name(m->p_kv, "kv_store");
@@ -737,10 +870,10 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         y->tq = map_type(w->wq_type[l]); y->tk = map_type(w->wk_type[l]); y->tv = map_type(w->wv_type[l]);
         y->to = map_type(w->wo_type[l]); y->t1 = map_type(w->w1_type[l]); y->t2 = map_type(w->w2_type[l]);
         y->t3 = map_type(w->w3_type[l]);
-        y->wq = upload_w(m, w->wq[l], w->wq_type[l], y->tq, dim, qd);
-        y->wk = upload_w(m, w->wk[l], w->wk_type[l], y->tk, dim, kvd);
-        y->wv = upload_w(m, w->wv[l], w->wv_type[l], y->tv, dim, kvd);
-        y->wo = upload_w(m, w->wo[l], w->wo_type[l], y->to, qd, dim);
+        y->wq = upload_proj(m, y, 0, w->wq[l], w->wq_type[l], y->tq, dim, qd);
+        y->wk = upload_proj(m, y, 1, w->wk[l], w->wk_type[l], y->tk, dim, kvd);
+        y->wv = upload_proj(m, y, 2, w->wv[l], w->wv_type[l], y->tv, dim, kvd);
+        y->wo = upload_proj(m, y, 3, w->wo[l], w->wo_type[l], y->to, qd, dim);
         if (m->ne > 0) {
             int g13 = w->expert_w13_quant_per_layer[l], g2 = w->expert_w2_quant_per_layer[l];
             y->te13 = expert_type(g13);
@@ -751,9 +884,9 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
             y->e2 = upload_experts(m, w->moe_w2[l], g2, m->ne, m->ehid, dim, &y->s2);
             if (!y->router || !y->e1 || !y->e2 || !y->e3) FAIL("out of device memory uploading the experts");
         } else {
-            y->w1 = upload_w(m, w->w1[l], w->w1_type[l], y->t1, dim, hid);
-            y->w2 = upload_w(m, w->w2[l], w->w2_type[l], y->t2, hid, dim);
-            y->w3 = upload_w(m, w->w3[l], w->w3_type[l], y->t3, dim, hid);
+            y->w1 = upload_proj(m, y, 4, w->w1[l], w->w1_type[l], y->t1, dim, hid);
+            y->w2 = upload_proj(m, y, 5, w->w2[l], w->w2_type[l], y->t2, hid, dim);
+            y->w3 = upload_proj(m, y, 6, w->w3[l], w->w3_type[l], y->t3, dim, hid);
         }
         y->rms_att = upload(m, w->rms_att_weight[l], (size_t)dim * 4);
         y->rms_ffn = upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
@@ -803,6 +936,21 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     m->k = scratch(m, R * kvd * 4); m->v = scratch(m, R * kvd * 4); m->att = scratch(m, R * (size_t)m->qd * 4);
     m->attn_part = scratch(m, R * (size_t)m->nq * ATTN_MAX_SPLIT * (size_t)(m->hd + 2) * 4);
     m->hb = scratch(m, R * hid * 4); m->hb2 = scratch(m, R * hid * 4);
+    if (m->tr_wide > 0) {
+        m->xr = scratch(m, TR_REGIONS * R * (size_t)m->tr_wide * 4);
+        if (!m->xr) FAIL("out of device memory (trellis scratch)");
+        /* Prompt steps dequantize one trellis matrix at a time to F16. */
+        size_t big = 0;
+        for (int i = 0; i < m->n_layers; i++)
+            for (int j = 0; j < 7; j++) {
+                const VkTr *t = m->L[i].tr[j];
+                if (t && (size_t)t->n * (size_t)t->d * 2 > big) big = (size_t)t->n * (size_t)t->d * 2;
+            }
+        if (max_rows > TR_MV_ROWS) {
+            m->trh = scratch(m, big);
+            if (!m->trh) FAIL("out of device memory (trellis scratch)");
+        }
+    }
     if (m->ne > 0) {
         /* Per (row, pick) entry: the expert's hidden pair and its output. */
         size_t E = R * (size_t)m->top_k;
@@ -866,6 +1014,7 @@ void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
+                     m->p_tr_rht, m->p_tr_mv, m->p_tr_dq,
                      m->p_matvec_q8[0], m->p_matvec_q8[1], m->p_matvec_q8[2], m->p_matvec_q8[3], m->p_matvec_q8[4] };
     vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
 }
@@ -889,8 +1038,10 @@ static void quant_x(VkModel *m, const VkBuf *x, int n, int rows, int q8) {
  * (Q8_0 meaning: activations quantized by quant_x). Each kernel gives a
  * row the same bits whatever the step's other rows; a step that crosses
  * from one kernel to the next does not (vk_model_same_kernel_rows). */
-enum { MM_Q8, MM_VEC, MM_CM_S, MM_CM, MM_TILED };
+enum { MM_Q8, MM_VEC, MM_CM_S, MM_CM, MM_TILED, MM_TR };
 static int mm_kernel(const VkModel *m, int wt, int rows) {
+    /* Trellis: its own kernel on the codes, else F16 tiles (mm_tr). */
+    if (wt == WT_TR) return rows <= TR_MV_ROWS ? MM_TR : mm_kernel(m, WT_F16, rows);
     if (wt == WT_Q8_0 && m->p_quant && rows <= MV_ROWS_Q8) return MM_Q8;
     if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16)) return MM_VEC;
     if (m->p_matmul_cm && rows <= CM_SMALL_ROWS) return MM_CM_S;
@@ -928,7 +1079,7 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
  * rows: the weight types it holds (wt_mask), and the MoE router's f32
  * matvec up to 16 rows. */
 static int same_kernels(const VkModel *m, int a, int b) {
-    for (int wt = WT_F32; wt <= WT_Q6K; wt++)
+    for (int wt = WT_F32; wt <= WT_TR; wt++)
         if ((m->wt_mask >> wt & 1u) && mm_kernel(m, wt, a) != mm_kernel(m, wt, b)) return 0;
     return m->ne == 0 || (a <= 16) == (b <= 16);
 }
@@ -938,6 +1089,85 @@ int vk_model_same_kernel_rows(const VkModel *m, int rows) {
     int r = rows;
     while (r < m->max_rows && same_kernels(m, rows, r + 1)) r++;
     return r;
+}
+
+/* Before the matmuls of one phase that read x (rows of n): rotates x for
+ * each trellis projection of y among idx[0..cnt) into an xr region of its
+ * own (one rotation for projections that share their signs), then a
+ * barrier. Sets m->tr_region for them. Call it after x is written, as
+ * quant_x. */
+static void tr_rotate(VkModel *m, const Layer *y, const int *idx, int cnt, const VkBuf *x, int n, int rows) {
+    int next = 0, any = 0;
+    for (int c = 0; c < cnt; c++) {
+        const VkTr *t = y->tr[idx[c]];
+        if (!t) continue;
+        int reg = -1;
+        for (int e = 0; e < c && reg < 0; e++)
+            if (y->tr[idx[e]] && y->tr[idx[e]]->rot == t->rot) reg = m->tr_region[idx[e]];
+        if (reg < 0) {
+            reg = next++;
+            PTrRht p = { vk_buf_addr(x), vk_buf_addr(m->xr) + (uint64_t)reg * m->max_rows * m->tr_wide * 4,
+                         vk_buf_addr(t->buf) + t->signs, t->p > 2 ? vk_buf_addr(t->buf) + t->bt : 0,
+                         (uint32_t)n, (uint32_t)t->a, (uint32_t)t->p, 0, t->norm };
+            vk_dispatch(m->vk, m->p_tr_rht, &p, (uint32_t)rows, 1, 1);
+            any = 1;
+        }
+        m->tr_region[idx[c]] = reg;
+    }
+    if (any) vk_barrier(m->vk);
+}
+
+/* out (+)= W xr for a trellis W, its input rotated by tr_rotate into
+ * region reg: trellis_mv per row group for few rows, else each group
+ * dequantized to F16 into trh (the previous matmul that read it finished
+ * first) and the F16 matmul. */
+static void mm_tr(VkModel *m, const VkTr *t, int reg, VkBuf *out, int rows, int acc) {
+    const uint64_t base = vk_buf_addr(t->buf);
+    const uint64_t xr = vk_buf_addr(m->xr) + (uint64_t)reg * m->max_rows * m->tr_wide * 4;
+    if (mm_kernel(m, WT_TR, rows) == MM_TR) {
+        for (int g = 0; g < t->n_groups; g++) {
+            PTrMv p = { base + t->g[g].codes, xr, vk_buf_addr(out), base + t->g[g].scales,
+                        t->g[g].has_map ? base + t->g[g].map : 0, base + t->g[g].table, (uint32_t)t->n,
+                        (uint32_t)t->d, (uint32_t)rows, (uint32_t)t->g[g].k, (uint32_t)t->g[g].rows,
+                        (uint32_t)acc };
+            uint32_t blocks = ((uint32_t)t->g[g].rows + m->tr_rpw - 1) / m->tr_rpw;
+            vk_dispatch(m->vk, m->p_tr_mv, &p, blocks < TR_MAX_WG ? blocks : TR_MAX_WG, 1, 1);
+        }
+        return;
+    }
+    if (m->trh_used) vk_barrier(m->vk);
+    for (int g = 0; g < t->n_groups; g++) {
+        PTrDq p = { base + t->g[g].codes, vk_buf_addr(m->trh), base + t->g[g].scales,
+                    t->g[g].has_map ? base + t->g[g].map : 0, base + t->g[g].table, (uint32_t)t->n,
+                    (uint32_t)t->g[g].k, (uint32_t)t->g[g].rows };
+        uint32_t items = (uint32_t)t->g[g].rows * (uint32_t)(t->n / 8);
+        vk_dispatch(m->vk, m->p_tr_dq, &p, (items + LOCAL - 1) / LOCAL, 1, 1);
+    }
+    vk_barrier(m->vk);
+    PMatmul p = { vk_buf_addr(m->trh), xr, vk_buf_addr(out), (uint32_t)t->n, (uint32_t)t->d,
+                  (uint32_t)rows, WT_F16, (uint32_t)acc, 0 };
+    switch (mm_kernel(m, WT_F16, rows)) {
+    case MM_CM_S:
+        vk_dispatch(m->vk, m->p_matmul_cm_s, &p, (uint32_t)(t->d + 63) / 64, (uint32_t)(rows + 15) / 16, 1);
+        break;
+    case MM_CM:
+        vk_dispatch(m->vk, m->p_matmul_cm, &p, ((uint32_t)t->d + m->cm_bn - 1) / m->cm_bn,
+                    ((uint32_t)rows + m->cm_bm - 1) / m->cm_bm, 1);
+        break;
+    case MM_VEC:
+        vk_dispatch(m->vk, m->p_matvec, &p, (t->d + m->rpw - 1) / m->rpw, 1, 1);
+        break;
+    default:
+        vk_dispatch(m->vk, m->p_matmul, &p, (uint32_t)(t->d + 63) / 64, (uint32_t)(rows + 63) / 64, 1);
+    }
+    m->trh_used = 1;
+}
+
+/* Projection i of layer y: the trellis path or mm(). */
+static void mmw(VkModel *m, const Layer *y, int i, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d, int rows,
+                int acc) {
+    if (y->tr[i]) mm_tr(m, y->tr[i], m->tr_region[i], out, rows, acc);
+    else mm(m, w, wt, x, out, n, d, rows, acc);
 }
 
 static void add_bias(VkModel *m, VkBuf *x, VkBuf *b, int rows, int width) {
@@ -1028,15 +1258,18 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
     float scale = 1.0f / sqrtf((float)m->hd);
     vk_copy(m->vk, m->meta, 0, m->x, 0, (size_t)n * dim * 4);
     vk_barrier(m->vk);
+    m->trh_used = 0;
+    static const int QKV[3] = { 0, 1, 2 }, O[1] = { 3 }, GU[2] = { 4, 6 }, DOWN[1] = { 5 };
     for (int l = 0; l < m->n_layers; l++) {
         Layer *y = &m->L[l];
         PRms pr = { vk_buf_addr(m->x), vk_buf_addr(y->rms_att), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_rms, &pr, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
         quant_x(m, m->xb, dim, n, y->tq == WT_Q8_0 || y->tk == WT_Q8_0 || y->tv == WT_Q8_0);
-        mm(m, y->wq, y->tq, m->xb, m->q, dim, qd, n, 0);
-        mm(m, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
-        mm(m, y->wv, y->tv, m->xb, m->v, dim, kvd, n, 0);
+        tr_rotate(m, y, QKV, 3, m->xb, dim, n);
+        mmw(m, y, 0, y->wq, y->tq, m->xb, m->q, dim, qd, n, 0);
+        mmw(m, y, 1, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
+        mmw(m, y, 2, y->wv, y->tv, m->xb, m->v, dim, kvd, n, 0);
         vk_barrier(m->vk);
         if (y->bq) { add_bias(m, m->q, y->bq, n, qd); add_bias(m, m->k, y->bk, n, kvd); add_bias(m, m->v, y->bv, n, kvd); vk_barrier(m->vk); }
         if (y->qn) {   /* both norms or neither (the loader's pair) */
@@ -1083,7 +1316,8 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         }
         vk_barrier(m->vk);
         quant_x(m, m->att, qd, n, y->to == WT_Q8_0);
-        mm(m, y->wo, y->to, m->att, m->x, qd, dim, n, 1);           /* x += wo . att */
+        tr_rotate(m, y, O, 1, m->att, qd, n);
+        mmw(m, y, 3, y->wo, y->to, m->att, m->x, qd, dim, n, 1);    /* x += wo . att */
         vk_barrier(m->vk);
         PRms pf = { vk_buf_addr(m->x), vk_buf_addr(y->rms_ffn), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);
@@ -1093,14 +1327,16 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             continue;
         }
         quant_x(m, m->xb, dim, n, y->t1 == WT_Q8_0 || y->t3 == WT_Q8_0);
-        mm(m, y->w1, y->t1, m->xb, m->hb, dim, hid, n, 0);
-        mm(m, y->w3, y->t3, m->xb, m->hb2, dim, hid, n, 0);
+        tr_rotate(m, y, GU, 2, m->xb, dim, n);
+        mmw(m, y, 4, y->w1, y->t1, m->xb, m->hb, dim, hid, n, 0);
+        mmw(m, y, 6, y->w3, y->t3, m->xb, m->hb2, dim, hid, n, 0);
         vk_barrier(m->vk);
         PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * hid), (uint32_t)cfg->act_type };
         vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * hid + LOCAL - 1) / LOCAL), 1, 1);
         vk_barrier(m->vk);
         quant_x(m, m->hb, hid, n, y->t2 == WT_Q8_0);
-        mm(m, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);            /* x += w2 . h */
+        tr_rotate(m, y, DOWN, 1, m->hb, hid, n);
+        mmw(m, y, 5, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);     /* x += w2 . h */
         vk_barrier(m->vk);
     }
     /* A part that does not end the model: its rows' hidden states out. */

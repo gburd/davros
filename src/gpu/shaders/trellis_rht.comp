@@ -1,0 +1,72 @@
+#version 450
+// The randomized Hadamard transform of trellis-coded weights' input
+// (quant/rht.h, 2026-11-23): out[r] = H (s .* x[r]) with H = (A kron B) /
+// sqrt(n), n = a * p, A Sylvester's of order a, B Paley's of order p (p > 2;
+// for p <= 2, A kron B is Sylvester's of order n). One workgroup per input
+// row. For p > 2 each element of the [a][p] view is
+// first sum_l row[l] B[j][l], read from x in global memory with its sign
+// (bt: B transposed, bt[l * p + j] = B[j][l], as the CPU's plan); then the
+// butterflies along a on whole rows of p floats, as tr_rht does them.
+// Every product with B is exact (its entries are -1, 0 and 1) and the sums
+// run in the CPU's order, so the result has the CPU's bits. The row lives in
+// shared memory of SN floats (a spec constant: the widest trellis input of
+// the model) when the device's shared memory holds it; with SN 1 the
+// butterflies run in the output row in global memory instead.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint SN = 2048;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t x, out_, signs, bt;
+    uint n, a, p, pad;
+    float norm;               // (float)(1 / sqrt((double)n)), as the CPU's
+} p;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CF32Buf { float v[]; };
+shared float s[SN];
+
+float ld(CF32Buf O, uint i) { return SN > 1u ? s[i] : O.v[i]; }
+void st(CF32Buf O, uint i, float v) {
+    if (SN > 1u) s[i] = v;
+    else O.v[i] = v;
+}
+void sync() {
+    if (SN == 1u) memoryBarrierBuffer();
+    barrier();
+}
+
+float signed_x(F32Buf X, I32Buf S, uint j) {
+    float v = X.v[j];
+    return ((uint(S.v[j >> 5]) >> (j & 31u)) & 1u) != 0u ? -v : v;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    F32Buf X = F32Buf(p.x + uint64_t(gl_WorkGroupID.x) * p.n * 4u);
+    CF32Buf O = CF32Buf(p.out_ + uint64_t(gl_WorkGroupID.x) * p.n * 4u);
+    I32Buf S = I32Buf(p.signs);
+    if (p.p > 2u) {
+        F32Buf B = F32Buf(p.bt);
+        for (uint e = lid; e < p.n; e += LOCAL) {
+            uint i = e / p.p, j = e % p.p;
+            float acc = 0.0;
+            for (uint l = 0; l < p.p; l++) acc += B.v[l * p.p + j] * signed_x(X, S, i * p.p + l);
+            st(O, e, acc);
+        }
+    } else {
+        for (uint e = lid; e < p.n; e += LOCAL) st(O, e, signed_x(X, S, e));
+    }
+    sync();
+    uint rows = p.p <= 2u ? p.n : p.a, width = p.p <= 2u ? 1u : p.p;
+    for (uint h = 1u; h < rows; h <<= 1) {
+        uint hw = h * width;
+        for (uint q = lid; q < p.n / 2u; q += LOCAL) {
+            uint u = (q / hw) * 2u * hw + q % hw, v = u + hw;
+            float a = ld(O, u), b = ld(O, v);
+            st(O, u, a + b);
+            st(O, v, a - b);
+        }
+        sync();
+    }
+    for (uint e = lid; e < p.n; e += LOCAL) O.v[e] = ld(O, e) * p.norm;
+}
