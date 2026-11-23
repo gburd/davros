@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-23 — The fit mode, --fit (wip/w3-fit, ROADMAP 5.12 step 2)
+
+- What: `src/quant/fit_plan.c` (LookAtMyQuant's knapsack), `fit.c` (items, prices per target
+  and device, floors, cache key, the file via requant's new `pick`/`meta` hooks, --fit-show),
+  `fit_proxy.c` (importance-weighted relative error x priors from `fit_priors.inc`, fitted by
+  `tools/fit_priors.py`), `fit_sens.c` (LookAtMyQuant JSON), `fit_calib.c` (built-in
+  calibration text), `src/cli/fit_cmd.c` (the mode: budget, cache, imatrix, plan, write),
+  `device_fit_budget` in `device_setup.c`, `features.fit` in /v1/config.
+- Why: the owner made load-time fit-to-host quantization required (docs/design/fit-quantization.md).
+- Verified: test_fit_plan (same choice as LookAtMyQuant's knapsack() on its SmolLM2-360M data),
+  test_fit, e2e_fit 14/14; measurements in docs/reports/fit-2026-11-23.md.
+
 ### 2026-11-23 — --quantize reads SrcModel (wip/w3-fit)
 
 - What: `quant/requant.c` opens its source with `src_model_open` (core/src_tensor.h), so a

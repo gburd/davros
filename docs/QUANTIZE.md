@@ -84,3 +84,58 @@ Encoding is slow: SmolLM2-1.7B takes about 50 minutes on 16 threads, and decode 
 `--tensor-type name=TR2` sets one role; a tensor a trellis code cannot hold
 (a width with no Hadamard construction, a non-projection) falls back to
 Q8_0 and is reported.
+
+## Fit a model to the host
+
+`--fit` quantizes a high-precision model at load so it fits a memory
+budget, choosing a type for every weight matrix with the least predicted
+damage (the method of LookAtMyQuant: measure each tensor's sensitivity,
+then pick types with a knapsack). The result is written once to a cache
+and reused on the next start.
+
+```sh
+davros --model SmolLM2-1.7B-Instruct/ --fit auto --server        # free RAM, less KV and a margin
+davros --model SmolLM2-1.7B-Instruct/ --fit 1.1GB --fit-target disk
+davros --fit-show ~/.cache/davros/fit/fit-1a2b3c4d5e6f7a8b.gguf     # print a fitted file's plan
+```
+
+The source is a BF16, F16 or F32 GGUF or a Hugging Face directory; a
+quantized source is refused (requantizing compounds the error).
+
+| Option | Meaning |
+|---|---|
+| `--fit auto\|SIZE` | the budget: `6GB`, `6000MB`, `5.5GiB`, a byte count; or `auto` |
+| `--fit-target ram\|vram\|disk` | what the budget counts: resident bytes in RAM (default), on the GPU, or the file's bytes |
+| `--fit-cache DIR` | where fitted files go (default `$XDG_CACHE_HOME/davros/fit`, else `~/.cache/davros/fit`) |
+| `--fit-sens FILE[,FILE]` | LookAtMyQuant measurement files (`compiler.py measure` or `gguf_compiler.py measure`) for the tensors they cover |
+| `--fit-imatrix FILE` | the importance matrix; by default one is measured at load on a built-in text and cached beside the plans |
+| `--fit-codes kquant` | the types to choose from: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, F16 (Q4_0..Q5_1 for rows that are not whole 256-blocks) |
+
+`auto` takes free RAM (or, with `--device`, 85% of the GPU's memory; with
+`--gpu-layers` below the layer count, a budget for each), less the KV
+cache of `--ctx-size` (default 4096) x `--parallel` positions at
+`--kv-type`, the logits and step buffers, and a 10% margin.
+
+The output head, and a tied token embedding (which is the head), keep at
+least Q6_K; an untied embedding at least Q4_K, as llama.cpp's mixes do.
+Norms and biases stay F32.
+
+Sensitivity: with `--fit-sens`, each tensor's KL from LookAtMyQuant's file.
+Its own codes (`lm4`, `tr3`, ...) are mapped to the K-quant of the same
+nominal bits, and `/v1/config` marks the plan `approximate`. Tensors the file
+does not cover, or all of them without `--fit-sens`, use davros's proxy: the
+importance-weighted relative squared error of quantizing the tensor at
+each type, times a per-role and per-depth prior fitted from LookAtMyQuant's
+SmolLM2-360M measurements (`tools/fit_priors.py`). The proxy quantizes every
+tensor at every type once, on all CPU threads.
+
+The cache file is named by a hash of the source's identity, the budget,
+the target, the code family, the sensitivity file, the importance matrix and
+the quantizer version, and is renamed into place only when complete. The plan
+is stored in the file's `davros.fit.*` keys. `GET /v1/config` reports it as
+`features.fit`: `budget`, `target`, `codes`, `sensitivity` (`proxy`,
+`lookatmyquant`, or `lookatmyquant+proxy`), `approximate`, `source`, `file`,
+`cached`, `plan` (tensors per type) and `seconds`.
+
+Measured quality against llama.cpp's stock mixes at the same file size:
+`docs/reports/fit-2026-11-23.md`.
