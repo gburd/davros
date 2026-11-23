@@ -754,7 +754,15 @@ and a placement planner decides which device runs which layers and which rows.
     loading and the C K-quant quantizers; the fit mode; trellis codes; `--fit-measure`. (L)
     (**2026-11-23**: step 1 done: safetensors sources (5.10) and C quantizers for Q4_0..Q8_0 and
     Q2_K..Q6_K with importance weights, byte-identical to `llama-quantize`; `--quantize`,
-    `--imatrix-collect`. Trellis codes on the CPU under way.)
+    `--imatrix-collect`. **Trellis codes on the CPU done** (one self-describing GGUF type
+    `DV_TRELLIS`: row groups of mixed widths with their own tables, as LookAtMyQuant's files hold;
+    `--quantize --type TR1..TR4 [--calib text]`; the encoder's states equal LookAtMyQuant's Viterbi
+    and LDLQ; scalar, AVX2 and NEON decode bit-identical and batch invariant). SmolLM2-1.7B: TR3
+    with `--calib` PPL 11.36 at 0.81 GB against Q3_K_M 11.20 at 0.86 GB; decode about 3-4x slower
+    than the K-quants (gather-bound: perf shows the table gather and bit extraction, and the
+    8192-wide `ffn_down` rotated input plus table fill L1). Next: the fit mode (running), GPU
+    kernels (Vulkan, CUDA), a faster CPU decode, AVX-512, and running LookAtMyQuant's published
+    files (needs its scalar Lloyd-Max groups and non-Q2_0 qwen35 weights).)
 
 Done so far: Vulkan first cut (2026-11-11, `--device vulkan`): dense attention models with
 F32/F16/Q8_0 weights, the whole forward pass on the device behind the batch core, one KV

@@ -4,6 +4,14 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-23 — Trellis codes
+
+- One self-describing GGUF type (`DV_TRELLIS`, 1000) instead of one type per width: LookAtMyQuant's
+  published file gives a matrix up to 8 row groups of mixed widths, each with its own table.
+- The trellis encoder and decoder build with `-ffp-contract=off`: the encoder matches
+  LookAtMyQuant bit for bit and the decoder is batch invariant only without FMA contraction.
+- The TR file types apply no llama.cpp `_M`/`_L` bumps; the fit planner chooses widths per tensor.
+
 ### 2026-11-23 — Model sources and quantizers
 
 - Every model source is presented as a GGUF-shaped header plus `SrcTensor`s
