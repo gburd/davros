@@ -2,12 +2,13 @@
  * matmul_trellis.c: trellis GEMV (math/matmul_trellis.h).
  *
  * A row's 8-column chunk starting at column j (j % 8 == 0) holds its
- * states in the stream bits [(P - 8 - j) k, (P - 1 - j) k + 12).  The low
- * end is a multiple of 8k bits, so it sits at offset 0, 8, 16 or 24 of its
- * 32-bit word, and the window is at most 7k + 12 + 24 = 64 bits (k = 3,
- * offset 24): one 64-bit read covers it.  Column j + i's state is that
- * read shifted right by offset + (7 - i) k, masked to 12 bits.  Bits past
- * the row's last word read 0 (the chunk at column 0 reaches past it).
+ * states in the stream bits [(P - 8 - j) k, (P - 1 - j) k + 12): at most
+ * 7k + 12 = 40 bits from a low end that is a multiple of 8k bits, so a
+ * whole byte.  One unaligned 64-bit load at byte (P - 8 - j) k / 8 covers
+ * the chunk (window_at); column j + i's state is that load shifted right
+ * by (7 - i) k, masked to 12 bits.  Bits past the row's last word read 0:
+ * the first chunks (columns below 64 / k - 8), whose load would run past
+ * the row, take the bounded read (window) instead.
  *
  * Every path accumulates, per row, one 8-lane sum over chunks (lane i
  * takes column j + i, multiply then add, no FMA, so the scalar reference
@@ -39,6 +40,22 @@ static inline uint64_t window(const uint32_t *row, unsigned words, unsigned bit)
     uint64_t v = row[w];
     if (w + 1 < words) v |= (uint64_t)row[w + 1] << 32;
     return v >> (bit & 31u);
+}
+
+/* The 64 stream bits from byte `byte` of the row, unaligned: window's bits
+ * where the row has 8 bytes left (little-endian, as every target). */
+static inline uint64_t window_at(const uint32_t *row, unsigned byte) {
+    uint64_t v;
+    memcpy(&v, (const unsigned char *)row + byte, sizeof(v));
+    return v;
+}
+
+/* The first chunk column from which window_at stays inside the row. */
+static inline int first_fast(int P, int k, int full) {
+    const unsigned row_bytes = (unsigned)P / 8u * (unsigned)k;
+    int j = 0;
+    while (j < full && (unsigned)(P - TR_CHUNK - j) * (unsigned)k / 8u + 8u > row_bytes) j += TR_CHUNK;
+    return j;
 }
 
 /* The lane fold and the tail, shared by every kernel. */
@@ -75,58 +92,105 @@ static float row_scalar(const uint32_t *row, int n, int k, const float *table, c
 }
 
 #if TN_HAS_AVX2
-/* Lane i's shift (7 - i) k, as two vectors of four 64-bit shifts. */
-typedef struct { __m256i lo, hi; } Shifts;
+/* Lane i's state is (v >> (7 - i) k) & 4095.  Lanes 0-3 read the low 32
+ * bits of v >> 4k shifted by (3 - i) k, lanes 4-7 the low 32 bits of v by
+ * (7 - i) k: each window is at most 3k + 12 = 24 bits, so one 32-bit
+ * variable shift does all eight. */
+typedef struct { __m256i sh, idx, mask; int k4; } Shifts;
 
 static inline Shifts shifts_for(int k) {
     Shifts s;
-    s.lo = _mm256_setr_epi64x(7 * k, 6 * k, 5 * k, 4 * k);
-    s.hi = _mm256_setr_epi64x(3 * k, 2 * k, 1 * k, 0);
+    s.sh = _mm256_setr_epi32(3 * k, 2 * k, k, 0, 3 * k, 2 * k, k, 0);
+    s.idx = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
+    s.mask = _mm256_set1_epi32(TR_STATES - 1);
+    s.k4 = 4 * k;
     return s;
 }
 
 /* The eight 12-bit states of the window v, lane i = column j + i. */
-static inline __m256i states8(uint64_t v, Shifts sh) {
-    const __m256i b = _mm256_set1_epi64x((long long)v);
-    const __m256i lo = _mm256_srlv_epi64(b, sh.lo), hi = _mm256_srlv_epi64(b, sh.hi);
-    /* The low halves: per 128-bit lane (i0, i1, i4, i5 | i2, i3, i6, i7). */
-    const __m256i ev = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(lo),
-                                                             _mm256_castsi256_ps(hi),
-                                                             _MM_SHUFFLE(2, 0, 2, 0)));
-    const __m256i order = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
-    return _mm256_and_si256(_mm256_permutevar8x32_epi32(ev, order),
-                            _mm256_set1_epi32(TR_STATES - 1));
+static inline __m256i states8(uint64_t v, const Shifts *sh) {
+    const uint64_t u = (v << 32) | (uint32_t)(v >> sh->k4);
+    const __m256i b = _mm256_permutevar8x32_epi32(_mm256_castsi128_si256(_mm_cvtsi64_si128((long long)u)),
+                                                  sh->idx);
+    return _mm256_and_si256(_mm256_srlv_epi32(b, sh->sh), sh->mask);
 }
 
 static inline void store_lanes(float lanes[8], __m256 acc) { _mm256_storeu_ps(lanes, acc); }
 
 static float row_avx2(const uint32_t *row, int n, int k, const float *table, const float *x,
                       float scale) {
-    const int P = tr_padded(n), full = n / TR_CHUNK * TR_CHUNK;
+    const int P = tr_padded(n), full = n / TR_CHUNK * TR_CHUNK, j0 = first_fast(P, k, full);
     const unsigned words = (unsigned)tr_row_words(n, k);
     const Shifts sh = shifts_for(k);
     __m256 acc = _mm256_setzero_ps();
-    for (int j = 0; j < full; j += TR_CHUNK) {
+    int j = 0;
+    for (; j < j0; j += TR_CHUNK) {
         const uint64_t v = window(row, words, (unsigned)(P - TR_CHUNK - j) * (unsigned)k);
-        const __m256 w = _mm256_i32gather_ps(table, states8(v, sh), 4);
+        const __m256 w = _mm256_i32gather_ps(table, states8(v, &sh), 4);
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(w, _mm256_loadu_ps(x + j)));
+    }
+    unsigned byte = (unsigned)(P - TR_CHUNK - j) * (unsigned)k / 8u;
+    for (; j < full; j += TR_CHUNK, byte -= (unsigned)k) {
+        const __m256 w = _mm256_i32gather_ps(table, states8(window_at(row, byte), &sh), 4);
         acc = _mm256_add_ps(acc, _mm256_mul_ps(w, _mm256_loadu_ps(x + j)));
     }
     float lanes[8], wt[TR_CHUNK];
     store_lanes(lanes, acc);
-    for (int j = full; j < n; j++) wt[j - full] = table[tr_state(row, P, k, j)];
+    for (j = full; j < n; j++) wt[j - full] = table[tr_state(row, P, k, j)];
     return finish(lanes, wt, x + full, n - full, scale);
+}
+
+/* Two rows of one group at once (the one-token path): the two gathers
+ * overlap and share each x load.  Each row's lanes take the products in
+ * row_avx2's order, so a row gets the bits it gets alone. */
+static void row2_avx2(const uint32_t *r0, const uint32_t *r1, int n, int k, const float *table,
+                      const float *x, float s0, float s1, float *y0, float *y1) {
+    const int P = tr_padded(n), full = n / TR_CHUNK * TR_CHUNK, j0 = first_fast(P, k, full);
+    const unsigned words = (unsigned)tr_row_words(n, k);
+    const Shifts sh = shifts_for(k);
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    int j = 0;
+    for (; j < j0; j += TR_CHUNK) {
+        const unsigned bit = (unsigned)(P - TR_CHUNK - j) * (unsigned)k;
+        const __m256 xv = _mm256_loadu_ps(x + j);
+        const __m256 w0 = _mm256_i32gather_ps(table, states8(window(r0, words, bit), &sh), 4);
+        const __m256 w1 = _mm256_i32gather_ps(table, states8(window(r1, words, bit), &sh), 4);
+        a0 = _mm256_add_ps(a0, _mm256_mul_ps(w0, xv));
+        a1 = _mm256_add_ps(a1, _mm256_mul_ps(w1, xv));
+    }
+    unsigned byte = (unsigned)(P - TR_CHUNK - j) * (unsigned)k / 8u;
+    for (; j < full; j += TR_CHUNK, byte -= (unsigned)k) {
+        const __m256 xv = _mm256_loadu_ps(x + j);
+        const __m256 w0 = _mm256_i32gather_ps(table, states8(window_at(r0, byte), &sh), 4);
+        const __m256 w1 = _mm256_i32gather_ps(table, states8(window_at(r1, byte), &sh), 4);
+        a0 = _mm256_add_ps(a0, _mm256_mul_ps(w0, xv));
+        a1 = _mm256_add_ps(a1, _mm256_mul_ps(w1, xv));
+    }
+    float l0[8], l1[8], t0[TR_CHUNK], t1[TR_CHUNK];
+    store_lanes(l0, a0);
+    store_lanes(l1, a1);
+    for (j = full; j < n; j++) {
+        t0[j - full] = table[tr_state(r0, P, k, j)];
+        t1[j - full] = table[tr_state(r1, P, k, j)];
+    }
+    *y0 = finish(l0, t0, x + full, n - full, s0);
+    *y1 = finish(l1, t1, x + full, n - full, s1);
 }
 
 /* One row's values, decoded (the batched path): w[j] = table[state_j]. */
 static void decode_avx2(const uint32_t *row, int n, int k, const float *table, float *w) {
-    const int P = tr_padded(n), full = n / TR_CHUNK * TR_CHUNK;
+    const int P = tr_padded(n), full = n / TR_CHUNK * TR_CHUNK, j0 = first_fast(P, k, full);
     const unsigned words = (unsigned)tr_row_words(n, k);
     const Shifts sh = shifts_for(k);
-    for (int j = 0; j < full; j += TR_CHUNK) {
+    int j = 0;
+    for (; j < j0; j += TR_CHUNK) {
         const uint64_t v = window(row, words, (unsigned)(P - TR_CHUNK - j) * (unsigned)k);
-        _mm256_storeu_ps(w + j, _mm256_i32gather_ps(table, states8(v, sh), 4));
+        _mm256_storeu_ps(w + j, _mm256_i32gather_ps(table, states8(v, &sh), 4));
     }
-    for (int j = full; j < n; j++) w[j] = table[tr_state(row, P, k, j)];
+    unsigned byte = (unsigned)(P - TR_CHUNK - j) * (unsigned)k / 8u;
+    for (; j < full; j += TR_CHUNK, byte -= (unsigned)k)
+        _mm256_storeu_ps(w + j, _mm256_i32gather_ps(table, states8(window_at(row, byte), &sh), 4));
+    for (j = full; j < n; j++) w[j] = table[tr_state(row, P, k, j)];
 }
 
 static float dot_decoded(const float *w, const float *x, int n, float scale) {
@@ -141,11 +205,12 @@ static float dot_decoded(const float *w, const float *x, int n, float scale) {
 #elif TN_HAS_NEON
 static float row_neon(const uint32_t *row, int n, int k, const float *table, const float *x,
                       float scale) {
-    const int P = tr_padded(n), full = n / TR_CHUNK * TR_CHUNK;
+    const int P = tr_padded(n), full = n / TR_CHUNK * TR_CHUNK, j0 = first_fast(P, k, full);
     const unsigned words = (unsigned)tr_row_words(n, k), mask = TR_STATES - 1u;
     float32x4_t a = vdupq_n_f32(0.0f), b = vdupq_n_f32(0.0f);
     for (int j = 0; j < full; j += TR_CHUNK) {
-        const uint64_t v = window(row, words, (unsigned)(P - TR_CHUNK - j) * (unsigned)k);
+        const unsigned bit = (unsigned)(P - TR_CHUNK - j) * (unsigned)k;
+        const uint64_t v = j < j0 ? window(row, words, bit) : window_at(row, bit / 8u);
         float32x4_t w0 = vdupq_n_f32(0.0f), w1 = vdupq_n_f32(0.0f);
         w0 = vld1q_lane_f32(table + ((v >> (7 * k)) & mask), w0, 0);
         w0 = vld1q_lane_f32(table + ((v >> (6 * k)) & mask), w0, 1);
@@ -166,10 +231,11 @@ static float row_neon(const uint32_t *row, int n, int k, const float *table, con
 }
 
 static void decode_neon(const uint32_t *row, int n, int k, const float *table, float *w) {
-    const int P = tr_padded(n), full = n / TR_CHUNK * TR_CHUNK;
+    const int P = tr_padded(n), full = n / TR_CHUNK * TR_CHUNK, j0 = first_fast(P, k, full);
     const unsigned words = (unsigned)tr_row_words(n, k), mask = TR_STATES - 1u;
     for (int j = 0; j < full; j += TR_CHUNK) {
-        const uint64_t v = window(row, words, (unsigned)(P - TR_CHUNK - j) * (unsigned)k);
+        const unsigned bit = (unsigned)(P - TR_CHUNK - j) * (unsigned)k;
+        const uint64_t v = j < j0 ? window(row, words, bit) : window_at(row, bit / 8u);
         for (int i = 0; i < TR_CHUNK; i++) w[j + i] = table[(v >> ((7 - i) * k)) & mask];
     }
     for (int j = full; j < n; j++) w[j] = table[tr_state(row, P, k, j)];
@@ -225,6 +291,15 @@ static void tr_task(void *arg, int thread_id, int start, int end) {
         const int r = it - base, orow = gr->row_map ? gr->row_map[r] : r;
         const uint32_t *row = gr->codes + (size_t)r * tr_row_words(n, gr->k);
         const float s = gr->scales[r];
+#if TN_HAS_AVX2
+        if (a->n_tokens == 1 && !a->scalar && it + 1 < end && r + 1 < gr->rows) {
+            const int orow1 = gr->row_map ? gr->row_map[r + 1] : r + 1;
+            row2_avx2(row, row + tr_row_words(n, gr->k), n, gr->k, gr->table, a->xr, s,
+                      gr->scales[r + 1], &a->out[orow], &a->out[orow1]);
+            it++;
+            continue;
+        }
+#endif
         if (a->n_tokens == 1) {
             float y;
             if (a->scalar) y = row_scalar(row, n, gr->k, gr->table, a->xr, s);

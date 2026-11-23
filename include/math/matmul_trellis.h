@@ -9,9 +9,10 @@
  * kernels (runtime_mlx/fast_q35.py, runtime_cuda/inkling/gemv.py; MIT,
  * Copyright (c) 2026 Shin Megami Boson; see NOTICE): a chunk of columns
  * reads one window of the stream and extracts each 12-bit state with fixed
- * shifts.  Here a chunk is 8 columns (AVX2: one 64-bit load, two variable
- * shifts, one 8-lane gather from the 16 KB table, which stays in L1),
- * 16 on AVX-512, 4 on NEON (no gather: lane loads).
+ * shifts.  Here a chunk is 8 columns: one unaligned 64-bit load of the
+ * stream, then (AVX2) one 32-bit variable shift and one 8-lane gather from
+ * the 16 KB table, two rows at a time so their gathers overlap, or (NEON)
+ * eight lane loads.
  *
  * Several tokens (prefill, batched decode): each row is decoded once to
  * F32 (tr_decode_row's values) and dotted with every token's rotated x, so
