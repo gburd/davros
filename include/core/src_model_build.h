@@ -63,6 +63,15 @@ char *src_read_file(const char *path, size_t max, size_t *len);
  * are silent when quiet_missing). */
 JsonValue *src_read_json(const char *path, int quiet_missing);
 
+/* The shard files of the HF directory dir: each file
+ * model.safetensors.index.json's weight_map names, once, in first-mention
+ * order, or model.safetensors without an index. Calls fn(ud, path) for each
+ * (fn NULL: only counts) and stops at the first error. Returns the count, or
+ * -1 (with a message) when the index is malformed, names a path that is not
+ * a bare file name in dir, or fn fails. */
+typedef TernaryError (*SrcShardFn)(void *ud, const char *path);
+int src_hf_shards(const char *dir, SrcShardFn fn, void *ud);
+
 /* config.json and the safetensors shards of dir -> metadata and tensors
  * (core/hf_config.c). */
 TernaryError hf_config_build(SrcModel *m, const char *dir, const JsonValue *cfg);

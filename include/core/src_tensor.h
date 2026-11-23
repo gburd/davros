@@ -90,7 +90,9 @@ void src_model_take_header(SrcModel *m, GGUFHeader *out);
 int src_path_is_dir(const char *path);
 
 /* Bytes a model path holds: the file's size, or for a directory the sum of
- * its *.safetensors files; 0 when unreadable. */
+ * the shard files the loader reads (model.safetensors.index.json's
+ * weight_map, else model.safetensors; a consolidated.safetensors beside
+ * them is not counted); 0 when unreadable. */
 size_t src_path_bytes(const char *path);
 
 #endif /* TN_SRC_TENSOR_H */

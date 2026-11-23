@@ -374,46 +374,21 @@ static size_t dtype_size(int dtype) { return dtype == GGUF_TYPE_F32 ? 4 : 2; }
 
 /* ── Shards ──────────────────────────────────────────────────────────────── */
 
-/* Opens the shard files: those model.safetensors.index.json's weight_map
- * names (each once), or model.safetensors. */
-static TernaryError open_shards(SrcModel *m, const char *dir) {
-    char p[4096];
-    snprintf(p, sizeof(p), "%s/model.safetensors.index.json", dir);
-    JsonValue *idx = src_read_json(p, 1);
-    const JsonValue *wm = idx ? json_value_get(idx, "weight_map") : NULL;
-    if (idx && (!wm || wm->type != JV_OBJ)) {
-        fprintf(stderr, "[hf] %s has no weight_map object\n", p);
-        json_value_free(idx);
-        return TN_ERR_INVALID_WEIGHTS;
-    }
-    int want = wm ? wm->n : 1;
-    m->shards = (StFile *)calloc((size_t)(want > 0 ? want : 1), sizeof(StFile));
-    if (!m->shards) {
-        json_value_free(idx);
-        return TN_ERR_OOM;
-    }
-    TernaryError e = TN_OK;
-    for (int i = 0; i < want && e == TN_OK; i++) {
-        const char *file = "model.safetensors";
-        if (wm) {
-            if (wm->v[i].type != JV_STR || strchr(wm->v[i].s, '/') || wm->v[i].s[0] == '.') {
-                fprintf(stderr, "[hf] weight_map entry '%s' is not a file name in %s\n",
-                        wm->keys[i], dir);
-                e = TN_ERR_INVALID_WEIGHTS;
-                break;
-            }
-            file = wm->v[i].s;
-            int seen = 0;
-            for (int k = 0; k < i && !seen; k++)
-                seen = wm->v[k].type == JV_STR && strcmp(wm->v[k].s, file) == 0;
-            if (seen) continue;
-        }
-        snprintf(p, sizeof(p), "%s/%s", dir, file);
-        e = st_open(&m->shards[m->n_shards], p);
-        if (e == TN_OK) m->bytes += m->shards[m->n_shards++].mf.size;
-    }
-    json_value_free(idx);
+/* src_hf_shards callback: maps and parses one shard into m->shards. */
+static TernaryError open_one_shard(void *ud, const char *path) {
+    SrcModel *m = (SrcModel *)ud;
+    TernaryError e = st_open(&m->shards[m->n_shards], path);
+    if (e == TN_OK) m->bytes += m->shards[m->n_shards++].mf.size;
     return e;
+}
+
+/* Opens the shard files src_hf_shards names. */
+static TernaryError open_shards(SrcModel *m, const char *dir) {
+    int n = src_hf_shards(dir, NULL, NULL);
+    if (n < 0) return TN_ERR_INVALID_WEIGHTS;
+    m->shards = (StFile *)calloc((size_t)(n > 0 ? n : 1), sizeof(StFile));
+    if (!m->shards) return TN_ERR_OOM;
+    return src_hf_shards(dir, open_one_shard, m) < 0 ? TN_ERR_INVALID_WEIGHTS : TN_OK;
 }
 
 /* ── Metadata ────────────────────────────────────────────────────────────── */

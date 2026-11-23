@@ -18,7 +18,6 @@
 #include "core/src_model_build.h"
 #include "kv_cache/kv_disk.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -186,9 +185,46 @@ int src_path_is_dir(const char *path) {
     return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-static int has_suffix(const char *s, const char *suf) {
-    size_t a = strlen(s), b = strlen(suf);
-    return a >= b && strcmp(s + a - b, suf) == 0;
+int src_hf_shards(const char *dir, SrcShardFn fn, void *ud) {
+    char p[4096];
+    snprintf(p, sizeof(p), "%s/model.safetensors.index.json", dir);
+    JsonValue *idx = src_read_json(p, 1);
+    const JsonValue *wm = idx ? json_value_get(idx, "weight_map") : NULL;
+    if (idx && (!wm || wm->type != JV_OBJ)) {
+        fprintf(stderr, "[hf] %s has no weight_map object\n", p);
+        json_value_free(idx);
+        return -1;
+    }
+    int want = wm ? wm->n : 1, count = 0, bad = 0;
+    for (int i = 0; i < want && !bad; i++) {
+        const char *file = "model.safetensors";
+        if (wm) {
+            const JsonValue *v = &wm->v[i];
+            if (v->type != JV_STR || strchr(v->s, '/') || strchr(v->s, '\\') || v->s[0] == '.') {
+                fprintf(stderr, "[hf] weight_map entry '%s' is not a file name in %s\n",
+                        wm->keys[i], dir);
+                bad = 1;
+                break;
+            }
+            file = v->s;
+            int seen = 0;
+            for (int k = 0; k < i && !seen; k++)
+                seen = wm->v[k].type == JV_STR && strcmp(wm->v[k].s, file) == 0;
+            if (seen) continue;
+        }
+        snprintf(p, sizeof(p), "%s/%s", dir, file);
+        if (fn && fn(ud, p) != TN_OK) bad = 1;
+        count++;
+    }
+    json_value_free(idx);
+    return bad ? -1 : count;
+}
+
+/* src_hf_shards callback: adds the shard's size to *(size_t *)ud. */
+static TernaryError add_file_size(void *ud, const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0) *(size_t *)ud += (size_t)st.st_size;
+    return TN_OK;
 }
 
 size_t src_path_bytes(const char *path) {
@@ -196,15 +232,7 @@ size_t src_path_bytes(const char *path) {
     if (!path || stat(path, &st) != 0) return 0;
     if (!S_ISDIR(st.st_mode)) return (size_t)st.st_size;
     size_t total = 0;
-    DIR *d = opendir(path);
-    struct dirent *de;
-    while (d && (de = readdir(d)) != NULL) {
-        char p[4096];
-        if (!has_suffix(de->d_name, ".safetensors")) continue;
-        snprintf(p, sizeof(p), "%s/%s", path, de->d_name);
-        if (stat(p, &st) == 0) total += (size_t)st.st_size;
-    }
-    if (d) closedir(d);
+    (void)src_hf_shards(path, add_file_size, &total);
     return total;
 }
 

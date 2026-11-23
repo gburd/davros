@@ -330,6 +330,12 @@ static void test_shards(void) {
     SrcModel *m = NULL;
     TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "sharded directory opens");
     TEST_ASSERT(m && src_model_n_tensors(m) == 11, "tensors from both shards");
+    /* A consolidated copy beside the shards (Mistral's repos) is not read,
+     * so placement must not count it either. */
+    size_t shard_bytes = m ? src_model_bytes(m) : 0;
+    write_shard(dir, "consolidated.safetensors", 0, 11, "BF16");
+    TEST_ASSERT(shard_bytes > 0 && src_path_bytes(dir) == shard_bytes,
+                "src_path_bytes counts only the indexed shards");
     src_model_close(m);
     write_text(dir, "model.safetensors.index.json",
                "{\"weight_map\":{\"a\":\"../../etc/passwd\"}}");
