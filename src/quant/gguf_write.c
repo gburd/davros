@@ -65,6 +65,16 @@ void gw_kv_i32(GgufWriter *w, const char *key, int32_t v) {
     kv_put(w, &v, 4);
 }
 
+void gw_kv_u64(GgufWriter *w, const char *key, uint64_t v) {
+    kv_key(w, key, GGUF_VAL_UINT64);
+    kv_u64(w, v);
+}
+
+void gw_kv_f32(GgufWriter *w, const char *key, float v) {
+    kv_key(w, key, GGUF_VAL_FLOAT32);
+    kv_put(w, &v, 4);
+}
+
 void gw_kv_str(GgufWriter *w, const char *key, const char *v) {
     kv_key(w, key, GGUF_VAL_STRING);
     kv_strn(w, v, strlen(v));

@@ -33,6 +33,21 @@ typedef struct {
 int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                  ThreadPool *tp, int max_seq, const DeviceSetupOptions *o);
 
+/* --fit auto (quant/fit.h): the bytes the weights may take on each device
+ * the run uses, before the model is loaded.  The run's other needs come off
+ * first: the KV of slots x ctx positions at --kv-type, the step scratch
+ * (logits of `rows` rows, FIT_SCRATCH_BYTES of buffers) and a 10% margin.
+ * On the CPU (device NULL or "cpu") budget[0] is that much of the free
+ * RAM; with a GPU device, budget[0] is the GPU's (85% of its memory, as
+ * fit_context counts) and *n_dev 1, or, with gpu_layers below the layer
+ * count, budget[0] the CPU's for layers [0, n - gpu_layers) and budget[1]
+ * the GPU's for the rest, *gpu_from = n - gpu_layers and *n_dev 2.
+ * Returns 0, or -1 with the reason printed. */
+#define FIT_SCRATCH_BYTES ((uint64_t)256 << 20)
+int device_fit_budget(const char *device, const Config *cfg, const MoEConfig *mc, int slots,
+                      int ctx, int rows, int gpu_layers, uint64_t budget[2], int *n_dev,
+                      int *gpu_from);
+
 /* Frees the parts and closes the devices. After the engine stopped. */
 void device_teardown(ApiContext *ctx);
 

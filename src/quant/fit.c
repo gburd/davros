@@ -1,0 +1,384 @@
+/*
+ * quant/fit.c: see quant/fit.h.  The items, their prices, the per-device
+ * plan, the cache key and the output file.  Sensitivities come from
+ * quant/fit_proxy.c or quant/fit_sens.c.
+ */
+#include "quant/fit.h"
+#include "core/gguf_reader.h"
+#include "kv_cache/kv_disk.h"
+#include "quant/kquant.h"
+#include "quant/quant_mix.h"
+#include "quant/requant.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ── Options and prices ──────────────────────────────────────────────── */
+
+/* A code family: its types for rows that are whole 256-blocks, and for
+ * rows that are only whole 32-blocks (llama.cpp's own fallbacks for the
+ * K-quants: Q2_K/Q3_K to Q4_0, Q4_K to Q5_0, Q5_K to Q5_1, Q6_K to Q8_0).
+ * Cheapest first.  The trellis codes join as another row of this table. */
+typedef struct {
+    const char *name;
+    int n256, t256[FIT_MAX_OPTIONS];
+    int n32, t32[FIT_MAX_OPTIONS];
+} FitCodes;
+
+static const FitCodes k_codes[] = {
+    { "kquant",
+      7, { GGUF_TYPE_Q2_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q4_K, GGUF_TYPE_Q5_K, GGUF_TYPE_Q6_K,
+           GGUF_TYPE_Q8_0, GGUF_TYPE_F16 },
+      6, { GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1, GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_1, GGUF_TYPE_Q8_0,
+           GGUF_TYPE_F16 } },
+};
+
+static const FitCodes *codes_find(const char *s) {
+    for (size_t i = 0; i < sizeof(k_codes) / sizeof(k_codes[0]); i++)
+        if (s && strcmp(s, k_codes[i].name) == 0) return &k_codes[i];
+    return NULL;
+}
+
+int fit_codes_types(const char *codes, int *types) {
+    const FitCodes *c = codes_find(codes);
+    if (!c) return -1;
+    memcpy(types, c->t256, sizeof(int) * (size_t)c->n256);
+    return c->n256;
+}
+
+const char *fit_codes_list(void) { return "kquant"; }
+
+int fit_target_parse(const char *s) {
+    if (!s) return -1;
+    if (strcmp(s, "ram") == 0) return FIT_TARGET_RAM;
+    if (strcmp(s, "vram") == 0) return FIT_TARGET_VRAM;
+    if (strcmp(s, "disk") == 0) return FIT_TARGET_DISK;
+    return -1;
+}
+
+const char *fit_target_name(int t) {
+    return t == FIT_TARGET_VRAM ? "vram" : t == FIT_TARGET_DISK ? "disk" : "ram";
+}
+
+int fit_parse_size(const char *s, int64_t *out) {
+    char *end = NULL;
+    if (!s || !isdigit((unsigned char)s[0])) return -1;
+    double v = strtod(s, &end);
+    static const struct { const char *u; double m; } units[] = {
+        { "GB", 1e9 }, { "MB", 1e6 }, { "GiB", 1073741824.0 }, { "MiB", 1048576.0 },
+        { "G", 1e9 }, { "M", 1e6 },
+    };
+    for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); i++)
+        if (strcmp(end, units[i].u) == 0 && v > 0 && v * units[i].m < 9.0e18) {
+            *out = (int64_t)(v * units[i].m);
+            return 0;
+        }
+    return -1;
+}
+
+static uint64_t n_elems(const SrcTensor *t) {
+    return t->dims[0] * t->dims[1] * t->dims[2] * t->dims[3];
+}
+
+static uint64_t file_bytes(const SrcTensor *t, int type) {
+    size_t row = kq_row_size(type, (int64_t)t->dims[0]);
+    return row ? (uint64_t)row * (n_elems(t) / t->dims[0]) : 0;
+}
+
+/* The GPU modules run Q4_K, Q6_K, Q8_0 and F16 as they are and convert
+ * the other block types to Q8_0 at upload (vk_model.c map_type). */
+static int gpu_resident_type(int type) {
+    switch (type) {
+    case GGUF_TYPE_Q4_K: case GGUF_TYPE_Q6_K: case GGUF_TYPE_Q8_0: case GGUF_TYPE_F16:
+        return type;
+    default:
+        return GGUF_TYPE_Q8_0;
+    }
+}
+
+/* A head the loader keeps in its own format (classifier_keep_raw), else
+ * it widens it to BF16 (CPU) or F16 (GPU). */
+static int head_raw(const SrcTensor *t, int type) {
+    if (type == GGUF_TYPE_Q8_0) return t->dims[0] % 32 == 0;
+    return (type == GGUF_TYPE_Q6_K || type == GGUF_TYPE_Q4_K) && t->dims[0] % 256 == 0;
+}
+
+uint64_t fit_price(const SrcTensor *t, int type, int target, int tied) {
+    uint64_t fb = file_bytes(t, type), n = n_elems(t);
+    if (fb == 0 || target == FIT_TARGET_DISK) return fb;
+    int embd = strcmp(t->name, "token_embd.weight") == 0;
+    int head = strcmp(t->name, "output.weight") == 0 || (embd && tied);
+    /* The head: kept in its own format when a kernel exists
+     * (classifier_keep_raw), else widened to BF16 on the CPU and F16 on
+     * the GPU. */
+    uint64_t head_bytes = head_raw(t, type) ? fb : 2 * n;
+    if (target == FIT_TARGET_VRAM) {
+        /* The token table stays on the host: on the GPU an embedding
+         * costs only the head it is, when tied (else its file bytes, an
+         * upper bound for a table the plan must still hold somewhere). */
+        if (embd) return tied ? head_bytes : fb;
+        if (head) return head_bytes;
+        return file_bytes(t, gpu_resident_type(type));
+    }
+    if (embd) {
+        /* gguf_loader.c: an F16 table becomes a BF16 copy; a quantized one
+         * an F32 copy for lookups plus the head (the mapped table itself
+         * when tied and a kernel reads it, else a BF16 copy).
+         * shortcut: Gemma's and GPT-OSS's raw Q8_0 tables (gemma_raw) are
+         * priced as the others; upgrade when the fit mode serves them. */
+        if (type == GGUF_TYPE_F16) return 2 * n;
+        return 4 * n + (tied && head_raw(t, type) ? fb : 2 * n);
+    }
+    if (head) return head_bytes;
+    return fb;
+}
+
+/* ── Items ───────────────────────────────────────────────────────────── */
+
+/* The types the loader reads a token embedding in (gguf_loader.c). */
+static int embd_type_ok(int type) {
+    return type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q5_K || type == GGUF_TYPE_Q6_K ||
+           type == GGUF_TYPE_Q8_0 || type == GGUF_TYPE_Q4_0 || type == GGUF_TYPE_Q5_0 ||
+           type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_F16;
+}
+
+/* Bits a weight, for the floors. */
+static double type_bpw(int type) {
+    int blk = kq_type_block(type);
+    return blk ? 8.0 * (double)kq_row_size(type, blk) / blk : 0;
+}
+
+/* The options of tensor t: the family's types that fit its rows, above the
+ * floor.  The output head and a tied embedding (which is the head) keep at
+ * least Q6_K's bits, an untied embedding Q4_K's, as llama.cpp's mixes do
+ * (Q4_K_M: output Q6_K, token_embd Q4_K). */
+static int item_options(FitItem *it, const SrcTensor *t, const FitCodes *c, int target, int tied) {
+    int embd = strcmp(t->name, "token_embd.weight") == 0;
+    int head = strcmp(t->name, "output.weight") == 0 || (embd && tied);
+    double floor = head ? type_bpw(GGUF_TYPE_Q6_K) : embd ? type_bpw(GGUF_TYPE_Q4_K) : 0;
+    const int *ty = t->dims[0] % 256 == 0 ? c->t256 : c->t32;
+    int nt = t->dims[0] % 256 == 0 ? c->n256 : c->n32;
+    it->n_opt = 0;
+    for (int k = 0; k < nt; k++) {
+        if (type_bpw(ty[k]) < floor - 1e-9 || (embd && !embd_type_ok(ty[k]))) continue;
+        uint64_t cost = fit_price(t, ty[k], target, tied);
+        if (cost == 0) continue;
+        it->type[it->n_opt] = ty[k];
+        it->opt[it->n_opt].cost = (double)cost;
+        it->opt[it->n_opt].loss = 0;
+        it->n_opt++;
+    }
+    return it->n_opt > 0 ? 0 : -1;
+}
+
+static int layer_of(const char *name) {
+    int l = -1;
+    return sscanf(name, "blk.%d.", &l) == 1 ? l : -1;
+}
+
+int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int target, int gpu_from) {
+    memset(it, 0, sizeof(*it));
+    const FitCodes *c = codes_find(codes);
+    if (!c) {
+        fprintf(stderr, "Error: --fit-codes %s: not one of %s\n", codes, fit_codes_list());
+        return -1;
+    }
+    size_t n = src_model_n_tensors(m);
+    it->items = calloc(n ? n : 1, sizeof(FitItem));
+    if (!it->items) return -1;
+    it->tied = gguf_find_tensor(src_model_header(m), "output.weight") == NULL;
+    for (size_t i = 0; i < n; i++) {
+        SrcTensor t;
+        src_model_tensor(m, i, &t);
+        int l = layer_of(t.name);
+        int dev = gpu_from >= 0 && (l >= gpu_from || strcmp(t.name, "output.weight") == 0) ? 1 : 0;
+        int nd = 1;
+        for (int d = 3; d >= 1; d--)
+            if (t.dims[d] > 1) { nd = d + 1; break; }
+        if (!qmix_allows(t.name, nd)) {
+            it->fixed[dev] += target == FIT_TARGET_DISK ? t.size_bytes : n_elems(&t) * 4;
+            continue;
+        }
+        FitItem *x = &it->items[it->n];
+        x->name = t.name;
+        x->device = dev;
+        if (item_options(x, &t, c, dev ? FIT_TARGET_VRAM : target, it->tied) != 0) {
+            fprintf(stderr, "Error: --fit: no %s type fits %s (%llu columns)\n", codes, t.name,
+                    (unsigned long long)t.dims[0]);
+            fit_items_free(it);
+            return -1;
+        }
+        it->n++;
+    }
+    return 0;
+}
+
+void fit_items_free(FitItems *it) {
+    free(it->items);
+    memset(it, 0, sizeof(*it));
+}
+
+/* The knapsack over the items of device d. */
+static int plan_device(FitItems *it, int d, uint64_t budget) {
+    int n = 0;
+    for (int i = 0; i < it->n; i++) n += it->items[i].device == d;
+    if (n == 0) return 0;
+    FitGroup *g = malloc(sizeof(FitGroup) * (size_t)n);
+    int *idx = malloc(sizeof(int) * (size_t)n), *choice = malloc(sizeof(int) * (size_t)n);
+    int rc = -1;
+    if (!g || !idx || !choice) goto done;
+    for (int i = 0, k = 0; i < it->n; i++)
+        if (it->items[i].device == d) {
+            g[k].opt = it->items[i].opt;
+            g[k].n_opt = it->items[i].n_opt;
+            idx[k++] = i;
+        }
+    double short_by = 0, room = (double)budget - (double)it->fixed[d];
+    rc = fit_knapsack(g, n, room, FIT_KNAPSACK_CELLS, choice, &short_by);
+    if (rc == -1)
+        fprintf(stderr, "Error: --fit: the budget%s is %.1f MB below the smallest plan\n",
+                d ? " of the GPU" : "", short_by / 1e6);
+    for (int k = 0; rc == 0 && k < n; k++) it->items[idx[k]].choice = choice[k];
+done:
+    free(g);
+    free(idx);
+    free(choice);
+    return rc == 0 ? 0 : -1;
+}
+
+int fit_items_plan(FitItems *it, const uint64_t budget[2], int n_devices) {
+    for (int d = 0; d < n_devices; d++)
+        if (plan_device(it, d, budget[d]) != 0) return -1;
+    return 0;
+}
+
+void fit_items_totals(const FitItems *it, uint64_t cost[2], double *loss) {
+    cost[0] = it->fixed[0];
+    cost[1] = it->fixed[1];
+    *loss = 0;
+    for (int i = 0; i < it->n; i++) {
+        const FitItem *x = &it->items[i];
+        cost[x->device] += (uint64_t)x->opt[x->choice].cost;
+        *loss += x->opt[x->choice].loss;
+    }
+}
+
+uint64_t fit_cache_key(const FitKey *k) {
+    /* Hashed field by field: the struct's padding is not part of it. */
+    uint64_t v[10] = { k->src_id, k->budget[0], k->budget[1], (uint64_t)k->target,
+                       (uint64_t)k->n_devices, (uint64_t)(int64_t)k->gpu_from, k->sens_id,
+                       k->imatrix_id, FIT_QUANT_VERSION, 0 };
+    char buf[sizeof(v) + sizeof(k->codes)];
+    memcpy(buf, v, sizeof(v));
+    memcpy(buf + sizeof(v), k->codes, sizeof(k->codes));
+    return kv_disk_file_id(buf, sizeof(buf), sizeof(buf));
+}
+
+/* ── The file ────────────────────────────────────────────────────────── */
+
+typedef struct {
+    const FitWriteOptions *o;
+    const FitItems *it;
+} FitWriteCtx;
+
+static int write_pick(void *ud, const char *name, int mix_type) {
+    const FitWriteCtx *c = ud;
+    for (int i = 0; i < c->it->n; i++)
+        if (strcmp(c->it->items[i].name, name) == 0)
+            return c->it->items[i].type[c->it->items[i].choice];
+    return mix_type;
+}
+
+/* A hash of the chosen types in item order: two runs with the same plan
+ * have the same id. */
+static uint64_t plan_id(const FitItems *it) {
+    int *t = malloc(sizeof(int) * (size_t)(it->n ? it->n : 1));
+    if (!t) return 0;
+    for (int i = 0; i < it->n; i++) t[i] = it->items[i].type[it->items[i].choice];
+    size_t n = sizeof(int) * (size_t)it->n;
+    uint64_t h = kv_disk_file_id(t, n, n);
+    free(t);
+    return h;
+}
+
+static void write_meta(void *ud, GgufWriter *w) {
+    const FitWriteCtx *c = ud;
+    uint64_t cost[2];
+    double loss;
+    fit_items_totals(c->it, cost, &loss);
+    gw_kv_u32(w, "davros.fit.version", FIT_QUANT_VERSION);
+    gw_kv_str(w, "davros.fit.target", fit_target_name(c->o->key->target));
+    gw_kv_str(w, "davros.fit.codes", c->o->key->codes);
+    gw_kv_str(w, "davros.fit.sensitivity", c->o->sens_kind);
+    gw_kv_u64(w, "davros.fit.budget", c->o->key->budget[0]);
+    gw_kv_u64(w, "davros.fit.budget_gpu", c->o->key->n_devices > 1 ? c->o->key->budget[1] : 0);
+    gw_kv_u64(w, "davros.fit.cost", cost[0]);
+    gw_kv_u64(w, "davros.fit.cost_gpu", cost[1]);
+    gw_kv_f32(w, "davros.fit.predicted_loss", (float)loss);
+    gw_kv_u64(w, "davros.fit.source_id", c->o->key->src_id);
+    gw_kv_u64(w, "davros.fit.plan_id", plan_id(c->it));
+    const char *b = strrchr(c->o->src_path, '/');
+    gw_kv_str(w, "davros.fit.source", b && b[1] ? b + 1 : c->o->src_path);
+}
+
+int fit_write(const FitWriteOptions *o, const FitItems *it) {
+    FitWriteCtx c = { o, it };
+    RequantOptions r;
+    memset(&r, 0, sizeof(r));
+    r.in_path = o->src_path;
+    r.out_path = o->out_path;
+    r.ftype = QMIX_FTYPE_Q4_K_M;   /* the mix is only the fallback for tensors not in the plan */
+    r.file_type = QMIX_FTYPE_Q4_K_M;
+    r.imatrix_path = o->imatrix_path;
+    r.threads = o->threads;
+    r.pick = write_pick;
+    r.meta = write_meta;
+    r.ud = &c;
+    r.quiet = 1;
+    return requant_run(&r) == 0 ? 0 : -1;
+}
+
+/* ── --fit-show ──────────────────────────────────────────────────────── */
+
+static void show_key(const GGUFHeader *h, const GGUFMeta *m) {
+    (void)h;
+    switch (m->val_type) {
+    case GGUF_VAL_STRING: printf("  %-28s %s\n", m->key, m->val.string.str); break;
+    case GGUF_VAL_UINT32: printf("  %-28s %u\n", m->key, m->val.u32); break;
+    case GGUF_VAL_UINT64: printf("  %-28s %llu\n", m->key, (unsigned long long)m->val.u64); break;
+    case GGUF_VAL_FLOAT32: printf("  %-28s %g\n", m->key, (double)m->val.f32); break;
+    default: break;
+    }
+}
+
+int fit_show(const char *path) {
+    SrcModel *m = NULL;
+    if (src_model_open(&m, path) != TN_OK) return 1;
+    const GGUFHeader *h = src_model_header(m);
+    if (!gguf_meta_find(h, "davros.fit.version")) {
+        fprintf(stderr, "Error: %s was not written by --fit (no davros.fit.* keys)\n", path);
+        src_model_close(m);
+        return 1;
+    }
+    printf("%s\n", path);
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strncmp(h->meta[i].key, "davros.fit.", 11) == 0) show_key(h, &h->meta[i]);
+    /* Tensors per type, then each quantized tensor's type. */
+    uint64_t bytes[64] = { 0 }, count[64] = { 0 };
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        unsigned t = (unsigned)h->tensors[i].type;
+        if (t < 64) { bytes[t] += h->tensors[i].size_bytes; count[t]++; }
+    }
+    for (unsigned t = 0; t < 64; t++)
+        if (count[t])
+            printf("  %-6s %4llu tensors %10.2f MB\n", gguf_type_name((GGUFType)t),
+                   (unsigned long long)count[t], (double)bytes[t] / 1e6);
+    for (uint64_t i = 0; i < h->n_tensors; i++)
+        if (h->tensors[i].n_dims >= 2)
+            printf("  %-40s %s\n", h->tensors[i].name, gguf_type_name(h->tensors[i].type));
+    src_model_close(m);
+    return 0;
+}

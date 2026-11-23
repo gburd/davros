@@ -299,6 +299,25 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "memory_mb");
     jb_int(&jb, ctx && ctx->models_on ? (long long)(ctx->models.budget_bytes >> 20) : 0);
     jb_raw(&jb, "}");
+    /* --fit: the budget, the source, the plan and what its sensitivities
+     * came from ("proxy": davros's estimate, labelled as such). */
+    jb_raw(&jb, ","); jb_key(&jb, "fit");
+    if (ctx && ctx->server_config.fit.on) {
+        const struct ServerFitInfo *f = &ctx->server_config.fit;
+        jb_raw(&jb, "{"); jb_key(&jb, "budget"); jb_str(&jb, f->budget);
+        jb_raw(&jb, ","); jb_key(&jb, "target"); jb_str(&jb, f->target);
+        jb_raw(&jb, ","); jb_key(&jb, "codes"); jb_str(&jb, f->codes);
+        jb_raw(&jb, ","); jb_key(&jb, "sensitivity"); jb_str(&jb, f->sensitivity);
+        jb_raw(&jb, ","); jb_key(&jb, "approximate"); jb_bool(&jb, f->approximate);
+        jb_raw(&jb, ","); jb_key(&jb, "source"); jb_str(&jb, f->source);
+        jb_raw(&jb, ","); jb_key(&jb, "file"); jb_str(&jb, f->file);
+        jb_raw(&jb, ","); jb_key(&jb, "cached"); jb_bool(&jb, f->cached);
+        jb_raw(&jb, ","); jb_key(&jb, "plan"); jb_str(&jb, f->plan);
+        jb_raw(&jb, ","); jb_key(&jb, "seconds"); jb_num(&jb, f->seconds);
+        jb_raw(&jb, "}");
+    } else {
+        jb_raw(&jb, "null");
+    }
     jb_raw(&jb, ","); jb_key(&jb, "step_timeout_s");
     jb_int(&jb, ctx ? ctx->server_config.step_timeout_s : DAVROS_STEP_TIMEOUT_DEFAULT);
     /* Phase 23 stage 2b: requests served at once, what was asked for, and

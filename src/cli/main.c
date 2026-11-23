@@ -49,6 +49,7 @@
 #include "eval/perplexity.h"
 #include "transformer/embed.h"
 #include "cli/model_load.h"
+#include "cli/fit_cmd.h"
 #include "cli/quantize_cmd.h"
 #include "api/served_model.h"
 #include "cli/repl.h"
@@ -513,6 +514,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "config") == 0)
         return davros_config_command(argc - 1, argv + 1);
     if (quantize_cmd_wanted(argc, argv)) return quantize_cmd_run(argc, argv);
+    if (fit_show_wanted(argc, argv)) return fit_show_run(argc, argv);
     /* `davros batch in out ...`: the server's setup, then the batch file
      * instead of the listener (cli/batch_cmd.h). */
     const char *batch_in = NULL, *batch_out = NULL;
@@ -720,6 +722,13 @@ int main(int argc, char **argv) {
     ThreadPool *tp = threadpool_create(active_threads);
     if (!tp) {
         fprintf(stderr, "Failed to create thread pool\n");
+        return 1;
+    }
+
+    /* --fit: the high-precision source becomes a cached GGUF that fits
+     * (cli/fit_cmd.h); from here on args.model_path names that file. */
+    if (fit_cmd_prepare(&args, tp) != 0) {
+        threadpool_destroy(tp);
         return 1;
     }
 
@@ -1399,14 +1408,30 @@ int main(int argc, char **argv) {
             api_ctx.server_config.prm_model = pb ? pb + 1 : args.prm_path;
         }
         {
-            /* A directory's id is its name: "dir/" ends in a slash. */
-            char *mp = strdup(args.model_path);
+            /* A directory's id is its name: "dir/" ends in a slash. A
+             * fitted model keeps its source's (--fit). */
+            char *mp = strdup(fit_cmd_info()->on ? fit_cmd_info()->source : args.model_path);
             size_t ml = mp ? strlen(mp) : 0;
             while (ml > 1 && mp[ml - 1] == '/') mp[--ml] = '\0';
             const char *base = mp ? strrchr(mp, '/') : NULL;
             api_ctx.server_config.model_id = mp ? strdup(base ? base + 1 : mp) : NULL;
             free(mp);
             api_ctx.server_config.model_source = src_kind_name(src_kind);
+            const FitInfo *fi = fit_cmd_info();
+            if (fi->on) {
+                struct ServerFitInfo *sf = &api_ctx.server_config.fit;
+                sf->on = 1;
+                sf->cached = fi->cached;
+                sf->approximate = fi->approximate;
+                sf->budget = fi->budget;
+                sf->target = fi->target;
+                sf->codes = fi->codes;
+                sf->sensitivity = fi->sensitivity;
+                sf->source = fi->source;
+                sf->file = fi->file;
+                sf->plan = fi->plan;
+                sf->seconds = fi->seconds;
+            }
         }
         if (args.ui_title) api_ctx.server_config.ui_title = strdup(args.ui_title);
         api_ctx.server_config.ui_logo = args.ui_logo;

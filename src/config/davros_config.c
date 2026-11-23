@@ -38,6 +38,12 @@ static const DavrosCfgKey g_schema[] = {
     { "models-memory-mb", DAVROS_CFG_INT,   "model", "Memory for served models together, MiB (0 = free RAM at start)", NULL, 0, 100000000, 0 },
     { "lora-dir",        DAVROS_CFG_STRING, "model", "Directory POST /v1/lora/load reads adapters from (unset: run-time loads refused)", NULL, 0, 0, 0 },
     { "lora-max",        DAVROS_CFG_INT,    "model", "LoRA adapters loaded at once, startup and run time together (default 32)", NULL, 1, 1024, 0 },
+    { "fit",             DAVROS_CFG_STRING, "model", "Quantize a high-precision model at load to fit: auto or a size (6GB)", NULL, 0, 0, 0 },
+    { "fit-target",      DAVROS_CFG_STRING, "model", "What the fit budget counts", "ram|vram|disk", 0, 0, 0 },
+    { "fit-cache",       DAVROS_CFG_STRING, "model", "Directory for fitted models", NULL, 0, 0, 0 },
+    { "fit-sens",        DAVROS_CFG_STRING, "model", "LookAtMyQuant measurement file(s) for the fit", NULL, 0, 0, 0 },
+    { "fit-imatrix",     DAVROS_CFG_STRING, "model", "Importance matrix for the fit", NULL, 0, 0, 0 },
+    { "fit-codes",       DAVROS_CFG_STRING, "model", "Types the fit chooses from", "kquant", 0, 0, 0 },
     { "draft-model",     DAVROS_CFG_STRING, "model", "Draft model for speculative decoding", NULL, 0, 0, 0 },
     { "spec-length",     DAVROS_CFG_INT,    "model", "Draft tokens per speculative step", NULL, 1, SPEC_TOKENS_MAX, 0 },
     /* hardware */

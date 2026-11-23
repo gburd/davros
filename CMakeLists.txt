@@ -255,6 +255,10 @@ set(CORE_SOURCES
     src/quant/imatrix.c
     src/quant/requant.c
     src/quant/fit_plan.c
+    src/quant/fit.c
+    src/quant/fit_proxy.c
+    src/quant/fit_sens.c
+    src/quant/fit_calib.c
     src/quant/imatrix_collect.c
     src/core/hardware_profile.c
     src/core/bw_cache.c
@@ -450,6 +454,7 @@ set(CLI_SOURCES
     src/cli/cli_app.c
     src/cli/batch_cmd.c
     src/cli/quantize_cmd.c
+    src/cli/fit_cmd.c
     src/cli/config_cmd.c
     src/cli/model_catalog.c
     src/config/davros_config.c

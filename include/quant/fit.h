@@ -1,0 +1,125 @@
+#ifndef DAVROS_QUANT_FIT_H
+#define DAVROS_QUANT_FIT_H
+
+/*
+ * quant/fit: the fit mode (docs/design/fit-quantization.md, ROADMAP 5.12):
+ * quantize a high-precision model so it fits a memory budget, choosing a
+ * type for every weight matrix with the least predicted damage, and cache
+ * the result.
+ *
+ *   1. items: every tensor quant/quant_mix.h quantizes; its options are the
+ *      code family's types (fit_codes_*) that fit its rows, less its floor
+ *      (the output head, and a tied token embedding, at least Q6_K);
+ *   2. prices: each option's bytes on the device the tensor runs on
+ *      (fit_price): the file bytes on disk; resident bytes in RAM or VRAM,
+ *      where the loaders expand some types (a quantized token embedding to
+ *      F32, the GPU modules Q2_K/Q3_K/Q5_K to Q8_0);
+ *   3. sensitivity: a LookAtMyQuant measurement file (quant/fit_sens.h) or
+ *      the proxy (quant/fit_proxy.h);
+ *   4. the plan: quant/fit_plan.h's knapsack, one per device;
+ *   5. the file: quant/requant.h with the plan's types, the plan in its
+ *      davros.fit.* metadata, written to the cache atomically.
+ *
+ * The cache is keyed by what determines the plan (fit_cache_key): the
+ * source's identity (src_model_id), the budget, the target, the code
+ * family, the sensitivity source and the importance matrix, and
+ * FIT_QUANT_VERSION.  The plan itself is known only after the costly steps,
+ * so it is stored in the file (davros.fit.plan_id), not in its name.
+ */
+
+#include "core/src_tensor.h"
+#include "quant/fit_plan.h"
+#include "quant/imatrix.h"
+#include "threading/thread_pool.h"
+
+#include <stdint.h>
+
+/* Bump when the quantizers, the proxy, the priors or the floors change
+ * what a plan or a file holds: old cache entries stop matching. */
+#define FIT_QUANT_VERSION 1
+
+typedef enum { FIT_TARGET_RAM = 0, FIT_TARGET_VRAM = 1, FIT_TARGET_DISK = 2 } FitTarget;
+
+/* "ram", "vram", "disk"; -1 for anything else. */
+int fit_target_parse(const char *s);
+const char *fit_target_name(int target);
+
+/* A code family's types (GGUFType) into types (FIT_MAX_OPTIONS of room),
+ * cheapest first; the count, or -1 for an unknown family.  Families:
+ * "kquant" (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, F16). */
+int fit_codes_types(const char *codes, int *types);
+
+/* "kquant" ... for --help and errors. */
+const char *fit_codes_list(void);
+
+/* "6GB", "6000MB", "5.5GiB", "800MiB": bytes into *out.  GB and MB are
+ * powers of ten, GiB and MiB of two.  0, or -1 when s is not a size. */
+int fit_parse_size(const char *s, int64_t *out);
+
+/* Bytes tensor t costs as type on target: see the header comment.  tied:
+ * the model has no output.weight (token_embd is also the head).  0 when the
+ * type does not fit the tensor's rows. */
+uint64_t fit_price(const SrcTensor *t, int type, int target, int tied);
+
+/* One tensor of the plan. */
+typedef struct {
+    const char *name;
+    int n_opt;
+    int type[FIT_MAX_OPTIONS];   /* GGUFType, cheapest first */
+    FitOption opt[FIT_MAX_OPTIONS];
+    int device;                  /* 0, or 1 for the GPU part of a layer split */
+    int choice;                  /* index into type after planning */
+    int measured;                /* the loss came from a measurement file */
+} FitItem;
+
+typedef struct {
+    FitItem *items;
+    int n;
+    uint64_t fixed[2];           /* bytes of the tensors that are not quantized, per device */
+    int tied;
+} FitItems;
+
+/* Every quantizable tensor of m with its options, priced on target; a
+ * tensor of layer >= gpu_from (and output.weight) is on device 1, priced as
+ * VRAM, when gpu_from >= 0.  Losses are zero until a sensitivity source fills them.
+ * 0, or -1 with a message. */
+int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int target, int gpu_from);
+void fit_items_free(FitItems *it);
+
+/* The knapsack per device: budget[d] bytes (fixed bytes included) for
+ * device d.  0, or -1 with a message (a budget below the cheapest plan). */
+int fit_items_plan(FitItems *it, const uint64_t budget[2], int n_devices);
+
+/* Sums of the chosen options: bytes per device (fixed included) and loss. */
+void fit_items_totals(const FitItems *it, uint64_t cost[2], double *loss);
+
+/* What determines a plan, hashed for the cache file's name. */
+typedef struct {
+    uint64_t src_id;           /* src_model_id() */
+    uint64_t budget[2];        /* bytes per device */
+    int target, n_devices, gpu_from;
+    char codes[16];
+    uint64_t sens_id;          /* content hash of --fit-sens, 0 for the proxy */
+    uint64_t imatrix_id;       /* content hash of the importance matrix, 0 for none */
+} FitKey;
+
+uint64_t fit_cache_key(const FitKey *k);
+
+/* Everything fit_write needs besides the items. */
+typedef struct {
+    const char *src_path, *out_path;  /* out_path is written via a temp file and renamed */
+    const char *imatrix_path;         /* NULL: no importance weights */
+    const char *sens_kind;            /* "proxy" or "lookatmyquant" */
+    const FitKey *key;
+    int threads;
+} FitWriteOptions;
+
+/* Quantizes the source to the plan (quant/requant.h) into out_path, the
+ * plan in the davros.fit.* keys.  0, or -1 with a message (no file left). */
+int fit_write(const FitWriteOptions *o, const FitItems *it);
+
+/* --fit-show: prints a fit file's plan (its davros.fit.* keys and the
+ * tensors per type).  The process exit code. */
+int fit_show(const char *path);
+
+#endif /* DAVROS_QUANT_FIT_H */

@@ -47,6 +47,14 @@ typedef struct {
     int  ppl_chunks;          /* --ppl-chunks <n>: 0 = all */
     char *imatrix_collect;    /* --imatrix-collect <file>: measure an importance matrix, then exit */
     char *imatrix_out;        /* --imatrix-out <file>: where it goes (default imatrix.gguf) */
+    /* --fit (quant/fit.h, cli/fit_cmd.h): quantize a high-precision --model
+     * to fit a budget at load. */
+    char *fit;                /* --fit auto|<size> (NULL = off) */
+    char *fit_target;         /* --fit-target ram|vram|disk (ram) */
+    char *fit_cache;          /* --fit-cache <dir> (XDG cache) */
+    char *fit_sens;           /* --fit-sens <json,...>: LookAtMyQuant measurements */
+    char *fit_imatrix;        /* --fit-imatrix <file> (measured on built-in text) */
+    char *fit_codes;          /* --fit-codes kquant (kquant) */
     bool verbose;
     int  log_level;           /* --log-level error|warn|info|debug: an XTC_LOG_* level (info) */
     int seed;

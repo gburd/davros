@@ -78,6 +78,20 @@ void print_usage(const char *prog_name) {
     printf("                      llama-imatrix does (chunks of --ppl-ctx tokens, --ppl-chunks\n");
     printf("                      N of them), write it to --imatrix-out <file> (default\n");
     printf("                      imatrix.gguf, llama.cpp's GGUF imatrix), then exit.\n");
+    printf("  --fit auto|<size>   Quantize a BF16/F16/F32 --model (a GGUF or a Hugging Face\n");
+    printf("                      directory) at load so it fits: <size> (6GB, 6000MB, 5.5GiB),\n");
+    printf("                      or auto (free RAM, or the GPU's memory with --device, less\n");
+    printf("                      the KV of --ctx-size x --parallel and a margin). Each tensor\n");
+    printf("                      gets the type with the least predicted damage; the result\n");
+    printf("                      is cached and reused (docs/QUANTIZE.md)\n");
+    printf("  --fit-target ram|vram|disk  What the budget counts (default ram: resident bytes)\n");
+    printf("  --fit-cache <dir>   Where fitted files go (default $XDG_CACHE_HOME/davros/fit)\n");
+    printf("  --fit-sens <json>   LookAtMyQuant measurement file(s), comma-separated, instead\n");
+    printf("                      of davros's proxy for the tensors they cover\n");
+    printf("  --fit-imatrix <f>   Importance matrix for the fit (default: measured at load on\n");
+    printf("                      a built-in text)\n");
+    printf("  --fit-codes kquant  The types the fit chooses from (Q2_K..Q8_0, F16)\n");
+    printf("  --fit-show <file>   Print a fitted file's plan, then exit (first argument)\n");
     printf("  --quantize <in> <out> --type <T>  Write a quantized GGUF, as llama-quantize\n");
     printf("                      does (first argument; davros --quantize --help).\n");
     printf("  --embed <text>      Print the embedding of each line of text (embedding models:\n");
@@ -415,6 +429,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->ppl_chunks = 0;
     args->imatrix_collect = NULL;
     args->imatrix_out = NULL;
+    args->fit = args->fit_target = args->fit_cache = NULL;
+    args->fit_sens = args->fit_imatrix = args->fit_codes = NULL;
     args->verbose = false;
     args->log_level = XTC_LOG_INFO;
     args->seed = -1;
@@ -581,6 +597,18 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->imatrix_collect = argv[++i];
         } else if (strcmp(argv[i], "--imatrix-out") == 0 && i + 1 < argc) {
             args->imatrix_out = argv[++i];
+        } else if (strcmp(argv[i], "--fit") == 0 && i + 1 < argc) {
+            args->fit = argv[++i];
+        } else if (strcmp(argv[i], "--fit-target") == 0 && i + 1 < argc) {
+            args->fit_target = argv[++i];
+        } else if (strcmp(argv[i], "--fit-cache") == 0 && i + 1 < argc) {
+            args->fit_cache = argv[++i];
+        } else if (strcmp(argv[i], "--fit-sens") == 0 && i + 1 < argc) {
+            args->fit_sens = argv[++i];
+        } else if (strcmp(argv[i], "--fit-imatrix") == 0 && i + 1 < argc) {
+            args->fit_imatrix = argv[++i];
+        } else if (strcmp(argv[i], "--fit-codes") == 0 && i + 1 < argc) {
+            args->fit_codes = argv[++i];
         } else if (strcmp(argv[i], "--embed") == 0 && i + 1 < argc) {
             args->embed_text = argv[++i];
         } else if (strcmp(argv[i], "--ppl-ctx") == 0 && i + 1 < argc) {

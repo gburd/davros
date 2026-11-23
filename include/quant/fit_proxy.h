@@ -1,0 +1,46 @@
+#ifndef DAVROS_QUANT_FIT_PROXY_H
+#define DAVROS_QUANT_FIT_PROXY_H
+
+/*
+ * quant/fit_proxy: the fit mode's cheap sensitivity, computed at load
+ * (docs/design/fit-quantization.md, "The mode" step 3c).
+ *
+ * For every item and option: quantize the tensor (quant/kquant.h, with its
+ * importance weights, as the output file will be) and take the relative
+ * weighted squared error
+ *
+ *     rel = sum_rows sum_j imatrix[j] (w_ij - q_ij)^2 / sum_rows sum_j imatrix[j] w_ij^2,
+ *
+ * the output error of the matrix on inputs whose columns are uncorrelated
+ * with mean squares imatrix[j] (what llama.cpp's quantizers minimize).  The
+ * loss is rel times a prior: KL per unit of rel for the tensor's role and
+ * depth, fitted once from LookAtMyQuant's SmolLM2-360M measurements
+ * (tools/fit_priors.py, src/quant/fit_priors.inc).  A tensor with no
+ * importance weights (the token embedding, the output head) uses 1 for
+ * every column and the embedding prior.
+ *
+ * shortcut: rel is estimated on at most FIT_PROXY_ROWS evenly spaced rows
+ * of each tensor (whole experts: the first rows of each); upgrade to every
+ * row when the measured ranking says the sample costs accuracy.
+ */
+
+#include "core/src_tensor.h"
+#include "quant/fit.h"
+#include "quant/imatrix.h"
+#include "threading/thread_pool.h"
+
+#define FIT_PROXY_ROWS 1024
+
+/* Fills every item's losses from m's tensors (im may be NULL).  Runs the
+ * items in parallel on tp.  0, or -1 with a message. */
+int fit_proxy_losses(FitItems *it, const SrcModel *m, const ImatSet *im, ThreadPool *tp);
+
+/* The prior for a tensor name in a model of n_layers layers (exposed for
+ * tests). */
+double fit_proxy_prior(const char *name, int n_layers);
+
+/* rel of `type` on nrow x ncol F32 rows (weights w, NULL for ones); -1 when
+ * the type does not fit.  Exposed for tests. */
+double fit_proxy_rel(int type, const float *x, int64_t nrow, int64_t ncol, const float *w);
+
+#endif /* DAVROS_QUANT_FIT_PROXY_H */

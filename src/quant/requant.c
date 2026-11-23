@@ -123,6 +123,8 @@ static Plan *make_plan(const RequantOptions *o, const SrcModel *m, QmixState *qs
         p[i].n_dims = ggml_n_dims(p[i].src.dims);
         p[i].type = qmix_tensor_type(qs, p[i].src.name, (int)p[i].n_dims, (int64_t)p[i].src.dims[0],
                                      p[i].src.dtype);
+        if (o->pick && qmix_allows(p[i].src.name, (int)p[i].n_dims))
+            p[i].type = o->pick(o->ud, p[i].src.name, p[i].type);
         if (!o->imatrix_path && qmix_allows(p[i].src.name, (int)p[i].n_dims) &&
             qmix_requires_imatrix(p[i].src.name, p[i].type, o->ftype)) {
             fprintf(stderr, "Error: this file type needs an importance matrix (--imatrix): %s\n",
@@ -139,7 +141,8 @@ static void write_meta(GgufWriter *w, const GGUFHeader *h, const RequantOptions 
     for (uint64_t i = 0; i < h->n_meta; i++)
         if (!skip_key(h->meta[i].key, o->imatrix_path != NULL)) gw_kv_copy(w, &h->meta[i]);
     gw_kv_u32(w, "general.quantization_version", GGML_QNT_VERSION);
-    gw_kv_u32(w, "general.file_type", (uint32_t)o->ftype);
+    gw_kv_u32(w, "general.file_type", (uint32_t)(o->file_type ? o->file_type : o->ftype));
+    if (o->meta) o->meta(o->ud, w);
     if (!o->imatrix_path) return;
     /* llama-quantize's kv overrides (strings are cut at 127 bytes there). */
     char v[128];
@@ -367,7 +370,7 @@ static int convert(const RequantOptions *o, const Plan *p, const ImatSet *im, Gg
     }
     const int k = qmix_trellis_k(p->type);
     int rc = k ? convert_trellis(p, w, tp, calib, index) : convert_kquant(p, im, w, tp);
-    if (rc == 0) {
+    if (rc == 0 && !o->quiet) {
         size_t out_bytes = out_bytes_of(p->type, p->n_dims, s->dims);
         if (k)
             printf("converting to TR%d .. size = %8.2f MiB -> %8.2f MiB\n", k,
@@ -390,13 +393,14 @@ static int write_tensors(const RequantOptions *o, const Plan *p, int n, const Im
     calib.env_layer = -1;
     int rc = 0;
     for (int i = 0; i < n && rc == 0; i++) {
-        printf("[%4d/%4d] %-36s - [%5llu, %5llu, %5llu, %5llu], type = %6s, ", i + 1, n, p[i].src.name,
+        if (!o->quiet)
+            printf("[%4d/%4d] %-36s - [%5llu, %5llu, %5llu, %5llu], type = %6s, ", i + 1, n, p[i].src.name,
                (unsigned long long)p[i].src.dims[0], (unsigned long long)p[i].src.dims[1],
                (unsigned long long)p[i].src.dims[2], (unsigned long long)p[i].src.dims[3],
                gguf_type_name((GGUFType)p[i].src.dtype));
         *total_in += p[i].src.size_bytes;
         if (p[i].type == p[i].src.dtype) {
-            printf("size = %8.3f MiB\n", p[i].src.size_bytes / 1048576.0);
+            if (!o->quiet) printf("size = %8.3f MiB\n", p[i].src.size_bytes / 1048576.0);
             rc = gw_tensor_data(w, p[i].src.data, p[i].src.size_bytes);
             *total_out += p[i].src.size_bytes;
         } else {
@@ -453,7 +457,7 @@ int requant_run(const RequantOptions *o) {
         rc = gw_finish(&w) == 0 ? 0 : 1;
         if (rc != 0) remove(o->out_path);
     }
-    if (rc == 0) {
+    if (rc == 0 && !o->quiet) {
         printf("model size  = %8.2f MiB\nquant size  = %8.2f MiB\n", tin / 1048576.0, tout / 1048576.0);
         if (qs.n_fallback > 0)
             printf("WARNING: %d of %d tensor(s) required fallback quantization\n", qs.n_fallback, n);

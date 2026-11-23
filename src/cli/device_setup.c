@@ -714,6 +714,55 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     return 0;
 }
 
+/* Free RAM less the CPU's share of the run (device_fit_budget). */
+static uint64_t ram_room(const Config *cfg, const MoEConfig *mc, int cpu_layers, int slots, int ctx,
+                         int rows) {
+    long long free_ram = tn_get_free_ram();
+    Config c = *cfg;
+    c.n_layers = cpu_layers;
+    double need = (double)slots * ctx * (double)kv_strategy_bytes_per_token(&c, mc) +
+                  (double)rows * cfg->vocab_size * 4.0 + (double)FIT_SCRATCH_BYTES;
+    double room = (double)free_ram * 0.9 - need;
+    return free_ram > 0 && room > 0 ? (uint64_t)room : 0;
+}
+
+int device_fit_budget(const char *device, const Config *cfg, const MoEConfig *mc, int slots,
+                      int ctx, int rows, int gpu_layers, uint64_t budget[2], int *n_dev,
+                      int *gpu_from) {
+    int n = cfg->n_layers;
+    budget[0] = budget[1] = 0;
+    *n_dev = 1;
+    *gpu_from = -1;
+    if (!device || strcmp(device, "cpu") == 0) {
+        budget[0] = ram_room(cfg, mc, n, slots, ctx, rows);
+        return 0;
+    }
+    char name[32], err[512] = "";
+    int index;
+    parse_device(device, name, sizeof(name), &index);
+    const DvBackendOps *ops = dv_backend_load(name, err, sizeof(err));
+    DvDevice *d = ops ? ops->open(index, err, sizeof(err)) : NULL;
+    if (!d) {
+        fprintf(stderr, "Error: --fit auto: --device %s: %s\n", device, err);
+        return -1;
+    }
+    int gl = gpu_layers < 0 || gpu_layers > n ? n : gpu_layers;
+    double room = (double)ops->device_memory(d) * 0.85 -
+                  (double)slots * ctx * (double)ops->kv_bytes_per_pos(d, cfg, mc, n - gl, n) -
+                  (double)rows * cfg->vocab_size * 4.0;
+    ops->close(d);
+    uint64_t gpu = room > 0 ? (uint64_t)room : 0;
+    if (gl < n) {
+        budget[0] = ram_room(cfg, mc, n - gl, slots, ctx, rows);
+        budget[1] = gpu;
+        *n_dev = 2;
+        *gpu_from = n - gl;
+    } else {
+        budget[0] = gpu;
+    }
+    return 0;
+}
+
 int device_list(void) {
     /* The kernel's view (libxtc xtc_accel_probe): DRM render nodes and
      * accel-subsystem NPUs, whose completion fences libxtc can wait on. */

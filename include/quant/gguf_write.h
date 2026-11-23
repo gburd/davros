@@ -47,6 +47,8 @@ int gw_init(GgufWriter *w, const char *path);
 
 void gw_kv_u32(GgufWriter *w, const char *key, uint32_t v);
 void gw_kv_i32(GgufWriter *w, const char *key, int32_t v);
+void gw_kv_u64(GgufWriter *w, const char *key, uint64_t v);
+void gw_kv_f32(GgufWriter *w, const char *key, float v);
 void gw_kv_str(GgufWriter *w, const char *key, const char *v);
 void gw_kv_str_array(GgufWriter *w, const char *key, const char *const *v, int n);
 
