@@ -7,6 +7,8 @@
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
 #include "quant/kquant.h"
+#include "quant/quant_mix.h"
+#include "quant/trellis.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -14,6 +16,11 @@
 #include <string.h>
 
 #include "fit_priors.inc"
+
+double fit_proxy_prior_of(const char *name, int type, int n_layers) {
+    double k = fit_proxy_prior(name, n_layers);
+    return qmix_trellis_k(type) ? k * k_trellis_prior[qmix_trellis_k(type)] : k;
+}
 
 double fit_proxy_prior(const char *name, int n_layers) {
     if (strcmp(name, "token_embd.weight") == 0 || strcmp(name, "output.weight") == 0)
@@ -35,7 +42,26 @@ double fit_proxy_prior(const char *name, int n_layers) {
     return k;
 }
 
+/* A trellis code's relative error: tr_encode on the rows, its squared
+ * error (in the rotated basis, which the orthonormal RHT leaves equal to
+ * the error in the original one) over the rows' energy.  Unweighted: the
+ * rotation mixes the columns the importance weights tell apart.
+ * shortcut: the per-row MSE encoder, not the LDLQ one --quantize --calib
+ * uses; upgrade when fit passes a calibration source to the writer. */
+static double trellis_rel(int k, const float *x, int64_t nrow, int64_t ncol) {
+    /* The Viterbi search costs ~100x a K-quant row: a quarter of the rows. */
+    if (nrow > FIT_PROXY_TRELLIS_ROWS) nrow = FIT_PROXY_TRELLIS_ROWS;
+    TrEncoded e;
+    if (tr_encode(&e, x, (int)ncol, (int)nrow, k, 0x7e110000u, NULL) != TN_OK) return -1;
+    double den = 0;
+    for (int64_t i = 0; i < nrow * ncol; i++) den += (double)x[i] * x[i];
+    double rel = den > 0 ? e.sq_err / den : 0;
+    tr_encoded_free(&e);
+    return rel;
+}
+
 double fit_proxy_rel(int type, const float *x, int64_t nrow, int64_t ncol, const float *w) {
+    if (qmix_trellis_k(type)) return trellis_rel(qmix_trellis_k(type), x, nrow, ncol);
     size_t row = kq_row_size(type, ncol);
     if (row == 0) return -1;
     void *q = malloc(row * (size_t)nrow);
@@ -124,8 +150,8 @@ static void proxy_task(void *arg, int tid, int start, int end) {
             free(w);
             continue;
         }
-        double prior = fit_proxy_prior(x->name, j->n_layers);
         for (int o = 0; o < x->n_opt; o++) {
+            double prior = fit_proxy_prior_of(x->name, x->type[o], j->n_layers);
             double rel = x->type[o] == GGUF_TYPE_F16 ? 0 :
                          fit_proxy_rel(x->type[o], rows, nrow, (int64_t)t.dims[0], w);
             if (rel < 0) j->failed = 1;

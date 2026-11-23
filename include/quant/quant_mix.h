@@ -37,6 +37,10 @@ enum {
 /* k (1..4) of a QMIX_TYPE_TR type, else 0. */
 int qmix_trellis_k(int type);
 
+/* Whether a trellis code can hold this tensor: a 2-D attention or FFN
+ * projection whose width the RHT covers. */
+int qmix_trellis_fits(const char *name, int n_dims, int64_t ne0);
+
 /* A --tensor-type override: tensors whose name matches pattern get type. */
 typedef struct {
     const char *pattern;   /* lowercased, as llama-quantize stores it */

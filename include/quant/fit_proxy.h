@@ -18,7 +18,10 @@
  * LookAtMyQuant measured for the same matrices at the code of the same bits
  * (tools/fit_priors.py, src/quant/fit_priors.inc).  A tensor with no
  * importance weights (the token embedding, the output head) uses 1 for
- * every column and the embedding prior.  The losses are then made
+ * every column and the embedding prior.  A trellis code (TR2..TR4, offered
+ * by --fit-codes trellis|all for CPU tensors) is measured by encoding the
+ * sampled rows with tr_encode; its plain relative error gets the role and
+ * depth prior times a factor per k (k_trellis_prior).  The losses are then made
  * non-increasing in the type's size (a cheaper type never scores better).
  *
  * shortcut: rel is estimated on at most FIT_PROXY_ROWS evenly spaced rows
@@ -32,6 +35,7 @@
 #include "threading/thread_pool.h"
 
 #define FIT_PROXY_ROWS 1024
+#define FIT_PROXY_TRELLIS_ROWS 256   /* of those, the first ones for a trellis code */
 
 /* Fills every item's losses from m's tensors (im may be NULL).  Runs the
  * items in parallel on tp.  0, or -1 with a message. */
@@ -40,6 +44,10 @@ int fit_proxy_losses(FitItems *it, const SrcModel *m, const ImatSet *im, ThreadP
 /* The prior for a tensor name in a model of n_layers layers (exposed for
  * tests). */
 double fit_proxy_prior(const char *name, int n_layers);
+
+/* The same for one type: a trellis code's error is unweighted (its
+ * rotation mixes the columns), so its prior has a factor of its own per k. */
+double fit_proxy_prior_of(const char *name, int type, int n_layers);
 
 /* rel of `type` on nrow x ncol F32 rows (weights w, NULL for ones); -1 when
  * the type does not fit.  Exposed for tests. */

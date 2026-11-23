@@ -288,7 +288,7 @@ static const QmixOverride *override_for(const QmixState *qs, const char *name) {
 
 /* Whether a trellis code can hold this tensor: a 2-D projection the
  * loader runs as WEIGHT_TYPE_TRELLIS, of a width the RHT covers. */
-static int trellis_fits(const char *name, int n_dims, int64_t ne0) {
+int qmix_trellis_fits(const char *name, int n_dims, int64_t ne0) {
     const Category c = category(name);
     int a, p;
     if (n_dims != 2 || ne0 > (1 << 24) || tr_rht_factor((int)ne0, &a, &p) != 0) return 0;
@@ -300,7 +300,7 @@ static int trellis_fits(const char *name, int n_dims, int64_t ne0) {
  * an override when 1): kept, or the Q8_0 floor. */
 static int trellis_or_floor(QmixState *qs, const char *name, int n_dims, int64_t ne0, int t,
                             int asked) {
-    if (trellis_fits(name, n_dims, ne0)) return t;
+    if (qmix_trellis_fits(name, n_dims, ne0)) return t;
     const int r = ne0 % 32 == 0 ? GGUF_TYPE_Q8_0 : GGUF_TYPE_F16;
     const Category c = category(name);
     /* The embedding and head take the floor by design (the file type's rule). */

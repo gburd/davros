@@ -13,3 +13,4 @@ static const struct { const char *role; double k; } k_role_prior[] = {
 static const double k_role_prior_other = 0.0212989;
 static const double k_depth_prior[8] = { 1.30271, 1.01685, 0.91941, 0.801534, 0.589411, 0.862708, 1.31914, 1.86993 };
 static const double k_embed_prior = 2.92436;
+static const double k_trellis_prior[5] = { 1, 1, 0.710227, 0.685379, 0.530641 };

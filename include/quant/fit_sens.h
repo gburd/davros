@@ -17,7 +17,8 @@
  * An option of an item the file has no value for takes the value of the
  * K-quant of its nominal bits (Q4_0, Q4_1 -> Q4_K; Q5_0, Q5_1 -> Q5_K),
  * else of the measured type with the nearest bits a weight.  An item the
- * file lacks keeps the proxy's loss.
+ * file lacks keeps the proxy's loss.  A trellis option TR<k> takes the KL
+ * at tr<k> as it is (the same code).
  */
 
 #include "quant/fit.h"

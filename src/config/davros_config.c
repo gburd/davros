@@ -43,7 +43,7 @@ static const DavrosCfgKey g_schema[] = {
     { "fit-cache",       DAVROS_CFG_STRING, "model", "Directory for fitted models", NULL, 0, 0, 0 },
     { "fit-sens",        DAVROS_CFG_STRING, "model", "LookAtMyQuant measurement file(s) for the fit", NULL, 0, 0, 0 },
     { "fit-imatrix",     DAVROS_CFG_STRING, "model", "Importance matrix for the fit", NULL, 0, 0, 0 },
-    { "fit-codes",       DAVROS_CFG_STRING, "model", "Types the fit chooses from", "kquant", 0, 0, 0 },
+    { "fit-codes",       DAVROS_CFG_STRING, "model", "Types the fit chooses from", "kquant|trellis|all", 0, 0, 0 },
     { "draft-model",     DAVROS_CFG_STRING, "model", "Draft model for speculative decoding", NULL, 0, 0, 0 },
     { "spec-length",     DAVROS_CFG_INT,    "model", "Draft tokens per speculative step", NULL, 1, SPEC_TOKENS_MAX, 0 },
     /* hardware */

@@ -90,7 +90,9 @@ void print_usage(const char *prog_name) {
     printf("                      of davros's proxy for the tensors they cover\n");
     printf("  --fit-imatrix <f>   Importance matrix for the fit (default: measured at load on\n");
     printf("                      a built-in text)\n");
-    printf("  --fit-codes kquant  The types the fit chooses from (Q2_K..Q8_0, F16)\n");
+    printf("  --fit-codes kquant|trellis|all  The types the fit chooses from: K-quants\n");
+    printf("                      (Q2_K..Q8_0, F16); trellis or all add TR2..TR4 for the\n");
+    printf("                      tensors that run on the CPU (smaller, ~3-4x slower to decode)\n");
     printf("  --fit-show <file>   Print a fitted file's plan, then exit (first argument)\n");
     printf("  --quantize <in> <out> --type <T>  Write a quantized GGUF, as llama-quantize\n");
     printf("                      does (first argument; davros --quantize --help).\n");

@@ -103,7 +103,15 @@ else
 fi
 stop_server
 
-# 6. Refusals, and nothing left behind.
+# 6. Trellis codes: --fit-codes all may choose them, and the model still runs.
+t4=$(timeout 900 "$BIN" --model "$HF" --fit "$B2" --fit-target disk --fit-cache "$C" --fit-codes all \
+    --prompt "What is the capital of France?" --max-tokens 12 --temperature 0 --threads 4 \
+    --no-update-check 2> /dev/null | tee "$TMP/run4.log" | sed -n '/^KV cache:/,/^\[gen\]/p' | grep -v '^KV cache:\|^\[gen\]')
+grep -q "\[fit\] plan:.*TR[234]" "$TMP/run4.log" && pass "--fit-codes all picks trellis codes" ||
+    fail "--fit-codes all picks trellis codes ($(grep '\[fit\] plan' "$TMP/run4.log"))"
+[ -n "$t4" ] && pass "the trellis plan runs ($t4)" || fail "the trellis plan runs"
+
+# 7. Refusals, and nothing left behind.
 refused() {   # name args... : exits non-zero with an Error line
     if timeout 120 "$BIN" "${@:2}" --prompt hi --max-tokens 1 --no-update-check > "$TMP/bad.log" 2>&1; then
         fail "$1 refused"

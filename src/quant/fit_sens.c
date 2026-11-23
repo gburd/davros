@@ -7,6 +7,7 @@
 #include "core/gguf_reader.h"
 #include "core/text_file.h"
 #include "quant/kquant.h"
+#include "quant/quant_mix.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -49,12 +50,22 @@ int fit_sens_option_type(const char *o, int *approx) {
 }
 
 /* Losses one item collected, by GGUFType (< 64). */
+/* Slots: GGUFTypes below 64, and SENS_TR + k for trellis TR<k>. */
+#define SENS_TR 64
+#define SENS_SLOTS 69
 typedef struct {
-    double loss[64];
-    unsigned char have[64];
+    double loss[SENS_SLOTS];
+    unsigned char have[SENS_SLOTS];
 } SensRow;
 
-static double bpw(int type) {
+static int slot_of(int type) {
+    if (qmix_trellis_k(type)) return SENS_TR + qmix_trellis_k(type);
+    return type >= 0 && type < SENS_TR ? type : -1;
+}
+
+static double bpw(int slot) {
+    if (slot > SENS_TR) return slot - SENS_TR;
+    int type = slot;
     if (type == GGUF_TYPE_F16) return 16;
     int blk = kq_type_block(type);
     return blk ? 8.0 * (double)kq_row_size(type, blk) / blk : 0;
@@ -70,12 +81,14 @@ static int nominal(int type) {
 }
 
 static double row_loss(const SensRow *r, int type) {
-    if (r->have[type]) return r->loss[type];
-    if (r->have[nominal(type)]) return r->loss[nominal(type)];
+    const int slot = slot_of(type);
+    if (slot < 0) return 0;
+    if (r->have[slot]) return r->loss[slot];
+    if (slot < SENS_TR && r->have[nominal(type)]) return r->loss[nominal(type)];
     double best = INFINITY, v = 0;
-    for (int t = 0; t < 64; t++)
-        if (r->have[t] && fabs(bpw(t) - bpw(type)) < best) {
-            best = fabs(bpw(t) - bpw(type));
+    for (int t = 0; t < SENS_SLOTS; t++)
+        if (r->have[t] && fabs(bpw(t) - bpw(slot)) < best) {
+            best = fabs(bpw(t) - bpw(slot));
             v = r->loss[t];
         }
     return v;
@@ -89,6 +102,19 @@ static int item_index(const FitItems *it, const char *name) {
 
 static double num(const JsonValue *v) {
     return v && v->type == JV_NUM ? strtod(v->s, NULL) : NAN;
+}
+
+/* One measured KL into slot t of item i: embedding buckets sum, else the
+ * smaller of two values that map to one slot wins. */
+static void add_value(SensRow *rows, int i, int t, double dkl, int bucket) {
+    SensRow *row = &rows[i];
+    if (dkl < 0) dkl = 0;
+    if (bucket && row->have[t] == 2) {
+        row->loss[t] += dkl;
+    } else if (!row->have[t] || dkl < row->loss[t]) {
+        row->loss[t] = dkl;
+        row->have[t] = bucket ? 2 : 1;
+    }
 }
 
 /* Adds one record to rows (one SensRow per item). Embedding buckets sum. */
@@ -106,16 +132,12 @@ static void add_record(const FitItems *it, SensRow *rows, const JsonValue *r, in
     if (opt->type == JV_STR) snprintf(obuf, sizeof(obuf), "%s", opt->s);
     else return;
     int a = 0, t = fit_sens_option_type(obuf, &a);
-    if (t < 0 || t >= 64) return;
-    if (dkl < 0) dkl = 0;
-    int bucket = strncmp(item->s, "embed.", 6) == 0;
-    SensRow *row = &rows[i];
-    if (bucket && row->have[t] == 2) {
-        row->loss[t] += dkl;
-    } else if (!row->have[t] || dkl < row->loss[t]) {
-        row->loss[t] = dkl;
-        row->have[t] = bucket ? 2 : 1;
-    }
+    /* A trellis code is also its own option, measured as it is. */
+    int tk = obuf[0] == 't' && obuf[1] == 'r' && obuf[2] >= '2' && obuf[2] <= '4' && !obuf[3]
+                 ? obuf[2] - '0' : 0;
+    if (tk) add_value(rows, i, SENS_TR + tk, dkl, strncmp(item->s, "embed.", 6) == 0);
+    if (t < 0 || t >= SENS_TR) return;
+    add_value(rows, i, t, dkl, strncmp(item->s, "embed.", 6) == 0);
     *approx |= a;
 }
 
@@ -153,7 +175,7 @@ int fit_sens_apply(FitItems *it, const char *files, int *approx, int *n_mapped) 
         rc = read_file(it, rows, p, approx);
     for (int i = 0; rc == 0 && i < it->n; i++) {
         int any = 0;
-        for (int t = 0; t < 64; t++) any |= rows[i].have[t];
+        for (int t = 0; t < SENS_SLOTS; t++) any |= rows[i].have[t];
         if (!any) continue;
         FitItem *x = &it->items[i];
         for (int o = 0; o < x->n_opt; o++) x->opt[o].loss = row_loss(&rows[i], x->type[o]);

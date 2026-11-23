@@ -109,7 +109,7 @@ quantized source is refused (requantizing compounds the error).
 | `--fit-cache DIR` | where fitted files go (default `$XDG_CACHE_HOME/davros/fit`, else `~/.cache/davros/fit`) |
 | `--fit-sens FILE[,FILE]` | LookAtMyQuant measurement files (`compiler.py measure` or `gguf_compiler.py measure`) for the tensors they cover |
 | `--fit-imatrix FILE` | the importance matrix; by default one is measured at load on a built-in text and cached beside the plans |
-| `--fit-codes kquant` | the types to choose from: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, F16 (Q4_0..Q5_1 for rows that are not whole 256-blocks) |
+| `--fit-codes kquant\|trellis\|all` | the types to choose from: `kquant` Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, F16 (Q4_0..Q5_1 for rows that are not whole 256-blocks); `trellis` and `all` (the same) add TR2, TR3 and TR4 for the projections that run on the CPU: the trellis codes decode on the CPU only and 3-4x slower than the K-quants |
 
 `auto` takes free RAM (or, with `--device`, 85% of the GPU's memory; with
 `--gpu-layers` below the layer count, a budget for each), less the KV

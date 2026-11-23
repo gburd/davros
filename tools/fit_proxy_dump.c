@@ -3,6 +3,8 @@
  * tensor and type of a model, for checking how it ranks tensors against
  * measured KL (docs/reports/fit-*.md).  One line per tensor and type:
  *   <gguf name> <type> <rel> <loss> <file bytes>
+ * (rel is the loss over the prior, so after the monotone clamp it can
+ * exceed the type's own error).
  * Usage: build/tools/fit_proxy_dump <model> [imatrix.gguf] [threads]
  *        (make fit-proxy-dump)
  */
@@ -11,6 +13,7 @@
 #include "quant/fit.h"
 #include "quant/fit_proxy.h"
 #include "quant/imatrix.h"
+#include "quant/quant_mix.h"
 #include "threading/thread_pool.h"
 
 #include <stdio.h>
@@ -30,7 +33,7 @@ int main(int argc, char **argv) {
     if (have_im && imat_load(&im, argv[2]) != 0) return 1;
     ThreadPool *tp = threadpool_create(argc > 3 ? atoi(argv[3]) : 8);
     FitItems it;
-    if (fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, -1) != 0 ||
+    if (fit_items_build(&it, m, "all", FIT_TARGET_DISK, -1) != 0 ||
         fit_proxy_losses(&it, m, have_im ? &im : NULL, tp) != 0)
         return 1;
     const GGUFHeader *h = src_model_header(m);
@@ -38,11 +41,15 @@ int main(int argc, char **argv) {
     snprintf(key, sizeof(key), "%s.block_count", h->arch);
     int nl = (int)gguf_meta_u32(h, key, 0);
     for (int i = 0; i < it.n; i++) {
-        double prior = fit_proxy_prior(it.items[i].name, nl);
-        for (int o = 0; o < it.items[i].n_opt; o++)
-            printf("%s %s %.6g %.6g %.0f\n", it.items[i].name,
-                   gguf_type_name((GGUFType)it.items[i].type[o]), it.items[i].opt[o].loss / prior,
+        for (int o = 0; o < it.items[i].n_opt; o++) {
+            int t = it.items[i].type[o];
+            char tn[16];
+            if (qmix_trellis_k(t)) snprintf(tn, sizeof(tn), "TR%d", qmix_trellis_k(t));
+            else snprintf(tn, sizeof(tn), "%s", gguf_type_name((GGUFType)t));
+            printf("%s %s %.6g %.6g %.0f\n", it.items[i].name, tn,
+                   it.items[i].opt[o].loss / fit_proxy_prior_of(it.items[i].name, t, nl),
                    it.items[i].opt[o].loss, it.items[i].opt[o].cost);
+        }
     }
     fit_items_free(&it);
     imat_free(&im);

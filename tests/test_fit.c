@@ -19,6 +19,7 @@
 #include "quant/fit_proxy.h"
 #include "quant/fit_sens.h"
 #include "quant/gguf_write.h"
+#include "quant/quant_mix.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -173,12 +174,39 @@ static void plan_and_check(SrcModel *m) {
     fit_items_free(&it);
 }
 
+/* Trellis options only with --fit-codes trellis|all, only for projections
+ * on the CPU, and never for the embedding. */
+static void test_trellis_options(SrcModel *m) {
+    FitItems k, a, g;
+    TEST_ASSERT(fit_items_build(&k, m, "kquant", FIT_TARGET_RAM, -1) == 0 &&
+                fit_items_build(&a, m, "all", FIT_TARGET_RAM, -1) == 0 &&
+                fit_items_build(&g, m, "all", FIT_TARGET_RAM, 0) == 0, "items built");
+    int tr_k = 0, tr_a = 0, tr_gpu = 0, tr_embd = 0, sorted = 1;
+    for (int i = 0; i < a.n; i++) {
+        for (int o = 0; o < k.items[i].n_opt; o++) tr_k += qmix_trellis_k(k.items[i].type[o]) != 0;
+        for (int o = 0; o < a.items[i].n_opt; o++) {
+            int tr = qmix_trellis_k(a.items[i].type[o]) != 0;
+            tr_a += tr;
+            tr_embd += tr && strcmp(a.items[i].name, "token_embd.weight") == 0;
+            if (o) sorted &= a.items[i].opt[o - 1].cost <= a.items[i].opt[o].cost;
+        }
+        for (int o = 0; o < g.items[i].n_opt; o++) tr_gpu += qmix_trellis_k(g.items[i].type[o]) != 0;
+    }
+    TEST_ASSERT(tr_k == 0 && tr_a == 7 * 3, "TR2..TR4 for the 7 projections with all, none with kquant");
+    TEST_ASSERT(tr_embd == 0 && tr_gpu == 0, "never the embedding, never a GPU tensor");
+    TEST_ASSERT(sorted, "options stay cheapest first");
+    fit_items_free(&k);
+    fit_items_free(&a);
+    fit_items_free(&g);
+}
+
 static void test_plan_and_file(void) {
     const char *path = write_model();
     TEST_ASSERT(path != NULL, "model written");
     SrcModel *m = NULL;
     TEST_ASSERT(path && src_model_open(&m, path) == TN_OK, "model opens");
     if (m) plan_and_check(m);
+    if (m) test_trellis_options(m);
     src_model_close(m);
 }
 

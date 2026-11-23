@@ -36,7 +36,7 @@
 
 /* Bump when the quantizers, the proxy, the priors or the floors change
  * what a plan or a file holds: old cache entries stop matching. */
-#define FIT_QUANT_VERSION 3
+#define FIT_QUANT_VERSION 4
 
 typedef enum { FIT_TARGET_RAM = 0, FIT_TARGET_VRAM = 1, FIT_TARGET_DISK = 2 } FitTarget;
 

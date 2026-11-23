@@ -20,8 +20,15 @@ The embedding's factor: the median, over the options both were measured at, of
 the whole table's KL (the sum over its frequency buckets, ccSensEmbKv.json) over
 the linears' median rel at the same nominal bits.
 
+The trellis factor per k: the median, over the matrices, of LookAtMyQuant's KL
+at tr<k> over davros's proxy loss at TR<k> with the role and depth priors
+(tools/fit_priors_smollm2_360m_trellis.txt, fit_proxy_dump with --fit-codes all
+and the trellis factors at 1).  These are the same codes, so the pairing is
+direct; the factor only scales the unweighted trellis error to the weighted
+K-quant one.
+
 Usage: python3 tools/fit_priors.py <lookatmyquant>/results/batch tools/fit_priors_smollm2_360m.txt \
-           [--holdout] > src/quant/fit_priors.inc
+           [--holdout] [--trellis tools/fit_priors_smollm2_360m_trellis.txt] > src/quant/fit_priors.inc
 """
 import glob
 import json
@@ -94,6 +101,7 @@ def main():
             print(f"  {t}: {len(s)} matrices, rho {spearman([a for a, _ in s], [b for _, b in s]):.3f}")
         return
     role, depth = fit(rows, n_layers)
+    kl_tr = {}
     emb = {}
     for r in json.load(open(batch + "/ccSensEmbKv.json"))["records"]:
         if r["kind"] == "embed":
@@ -110,6 +118,22 @@ def main():
     print(f"static const double k_role_prior_other = {statistics.median(role.values()):.6g};")
     print(f"static const double k_depth_prior[{BINS}] = {{ " + ", ".join(f"{x:.6g}" for x in depth) + " };")
     print(f"static const double k_embed_prior = {embed:.6g};")
+    tr = [1.0] * 5
+    if "--trellis" in sys.argv:
+        loss = {}
+        for line in open(sys.argv[sys.argv.index("--trellis") + 1]):
+            name, t, _, lo, _ = line.split()
+            loss[(name, t)] = float(lo)
+        for f in sorted(glob.glob(batch + "/ccSensL*.json")):
+            for r in json.load(open(f))["records"]:
+                layer, role = r["item"].split(".", 1)
+                r["gguf"] = f"blk.{layer}.{ROLES[role]}.weight"
+                kl_tr.setdefault(r["option"], []).append(r)
+        for k in (2, 3, 4):
+            v = [r["dkl"] / loss[(r["gguf"], f"TR{k}")] for r in kl_tr.get(f"tr{k}", [])
+                 if r["dkl"] > 0 and loss.get((r["gguf"], f"TR{k}"), 0) > 0]
+            tr[k] = statistics.median(v)
+    print("static const double k_trellis_prior[5] = { " + ", ".join(f"{x:.6g}" for x in tr) + " };")
 
 
 if __name__ == "__main__":

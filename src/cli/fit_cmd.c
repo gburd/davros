@@ -22,6 +22,7 @@
 #include "quant/fit_proxy.h"
 #include "quant/fit_sens.h"
 #include "quant/imatrix_collect.h"
+#include "quant/quant_mix.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
 
@@ -165,10 +166,11 @@ static int collect_imatrix(const char *src, const char *path, ThreadPool *tp) {
 /* ── Plan summary ────────────────────────────────────────────────────── */
 
 static void summarize(const FitItems *it) {
-    int count[64] = { 0 };
+    int count[64] = { 0 }, tr[5] = { 0 };
     for (int i = 0; i < it->n; i++) {
         int t = it->items[i].type[it->items[i].choice];
-        if (t >= 0 && t < 64) count[t]++;
+        if (qmix_trellis_k(t)) tr[qmix_trellis_k(t)]++;
+        else if (t >= 0 && t < 64) count[t]++;
     }
     size_t o = 0;
     g_info.plan[0] = '\0';
@@ -176,6 +178,10 @@ static void summarize(const FitItems *it) {
         if (count[t] && o < sizeof(g_info.plan))
             o += (size_t)snprintf(g_info.plan + o, sizeof(g_info.plan) - o, "%s%s %d", o ? ", " : "",
                                   gguf_type_name((GGUFType)t), count[t]);
+    for (int k = 1; k <= 4; k++)
+        if (tr[k] && o < sizeof(g_info.plan))
+            o += (size_t)snprintf(g_info.plan + o, sizeof(g_info.plan) - o, "%sTR%d %d", o ? ", " : "", k,
+                                  tr[k]);
 }
 
 /* Steps 5-6: sensitivities, plan, file. */
@@ -196,9 +202,9 @@ static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const 
         int mapped = 0;
         if (fit_sens_apply(&it, a->fit_sens, &g_info.approximate, &mapped) != 0) goto done;
         g_info.sensitivity = mapped == it.n ? "lookatmyquant" : "lookatmyquant+proxy";
-        printf("[fit] --fit-sens: %d of %d tensors measured by LookAtMyQuant%s; the rest from the "
-               "proxy\n", mapped, it.n, g_info.approximate ? " (its codes mapped to the nearest "
-               "K-quant)" : "");
+        printf("[fit] --fit-sens: %d of %d tensors measured by LookAtMyQuant%s%s\n", mapped, it.n,
+               g_info.approximate ? " (its codes mapped to the nearest K-quant)" : "",
+               mapped < it.n ? "; the rest from the proxy" : "");
     }
     if (fit_items_plan(&it, k->budget, k->n_devices) != 0) goto done;
     uint64_t cost[2];

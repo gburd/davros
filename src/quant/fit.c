@@ -10,6 +10,7 @@
 #include "quant/kquant.h"
 #include "quant/quant_mix.h"
 #include "quant/requant.h"
+#include "quant/trellis.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -22,19 +23,29 @@
 /* A code family: its types for rows that are whole 256-blocks, and for
  * rows that are only whole 32-blocks (llama.cpp's own fallbacks for the
  * K-quants: Q2_K/Q3_K to Q4_0, Q4_K to Q5_0, Q5_K to Q5_1, Q6_K to Q8_0).
- * Cheapest first.  The trellis codes join as another row of this table. */
+ * Cheapest first in bits, but K-quants and trellis types interleave after
+ * the trellis types are added (item_options sorts by price). */
 typedef struct {
     const char *name;
+    int trellis;      /* also TR2..TR4 for CPU tensors they fit */
     int n256, t256[FIT_MAX_OPTIONS];
     int n32, t32[FIT_MAX_OPTIONS];
 } FitCodes;
 
+#define KQ_256 7, { GGUF_TYPE_Q2_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q4_K, GGUF_TYPE_Q5_K, GGUF_TYPE_Q6_K, \
+                    GGUF_TYPE_Q8_0, GGUF_TYPE_F16 }
+#define KQ_32 6, { GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1, GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_1, GGUF_TYPE_Q8_0, \
+                   GGUF_TYPE_F16 }
+
+/* Trellis (LookAtMyQuant's codes, quant/trellis.h) decodes on the CPU only
+ * and 3-4x slower than the K-quants, so it is offered only when asked for
+ * (trellis, all) and only for tensors placed on the CPU.  "trellis" is
+ * "all": the tensors trellis cannot hold (the embedding, the head, rows
+ * the RHT does not cover) still need the K-quants. */
 static const FitCodes k_codes[] = {
-    { "kquant",
-      7, { GGUF_TYPE_Q2_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q4_K, GGUF_TYPE_Q5_K, GGUF_TYPE_Q6_K,
-           GGUF_TYPE_Q8_0, GGUF_TYPE_F16 },
-      6, { GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1, GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_1, GGUF_TYPE_Q8_0,
-           GGUF_TYPE_F16 } },
+    { "kquant", 0, KQ_256, KQ_32 },
+    { "trellis", 1, KQ_256, KQ_32 },
+    { "all", 1, KQ_256, KQ_32 },
 };
 
 static const FitCodes *codes_find(const char *s) {
@@ -50,7 +61,7 @@ int fit_codes_types(const char *codes, int *types) {
     return c->n256;
 }
 
-const char *fit_codes_list(void) { return "kquant"; }
+const char *fit_codes_list(void) { return "kquant, trellis, all"; }
 
 int fit_target_parse(const char *s) {
     if (!s) return -1;
@@ -85,6 +96,8 @@ static uint64_t n_elems(const SrcTensor *t) {
 }
 
 static uint64_t file_bytes(const SrcTensor *t, int type) {
+    const int k = qmix_trellis_k(type);
+    if (k) return t->n_dims == 2 ? tr_tensor_bytes_encoded(k, (int)t->dims[0], (int)t->dims[1]) : 0;
     size_t row = kq_row_size(type, (int64_t)t->dims[0]);
     return row ? (uint64_t)row * (n_elems(t) / t->dims[0]) : 0;
 }
@@ -146,8 +159,9 @@ static int embd_type_ok(int type) {
            type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_F16;
 }
 
-/* Bits a weight, for the floors. */
+/* Bits a weight, for the floors (a trellis code's nominal k). */
 static double type_bpw(int type) {
+    if (qmix_trellis_k(type)) return qmix_trellis_k(type);
     int blk = kq_type_block(type);
     return blk ? 8.0 * (double)kq_row_size(type, blk) / blk : 0;
 }
@@ -162,14 +176,26 @@ static int item_options(FitItem *it, const SrcTensor *t, const FitCodes *c, int 
     double floor = head ? type_bpw(GGUF_TYPE_Q6_K) : embd ? type_bpw(GGUF_TYPE_Q4_K) : 0;
     const int *ty = t->dims[0] % 256 == 0 ? c->t256 : c->t32;
     int nt = t->dims[0] % 256 == 0 ? c->n256 : c->n32;
+    int cand[FIT_MAX_OPTIONS], nc = 0;
+    for (int k = 0; k < nt; k++) cand[nc++] = ty[k];
+    if (c->trellis && target != FIT_TARGET_VRAM && !head && !embd &&
+        qmix_trellis_fits(t->name, t->n_dims, (int64_t)t->dims[0]))
+        for (int k = 2; k <= 4 && nc < FIT_MAX_OPTIONS; k++) cand[nc++] = QMIX_TYPE_TR(k);
     it->n_opt = 0;
-    for (int k = 0; k < nt; k++) {
-        if (type_bpw(ty[k]) < floor - 1e-9 || (embd && !embd_type_ok(ty[k]))) continue;
-        uint64_t cost = fit_price(t, ty[k], target, tied);
+    for (int k = 0; k < nc; k++) {
+        if (type_bpw(cand[k]) < floor - 1e-9 || (embd && !embd_type_ok(cand[k]))) continue;
+        uint64_t cost = fit_price(t, cand[k], target, tied);
         if (cost == 0) continue;
-        it->type[it->n_opt] = ty[k];
-        it->opt[it->n_opt].cost = (double)cost;
-        it->opt[it->n_opt].loss = 0;
+        /* Insert by price, so options stay cheapest first. */
+        int at = it->n_opt;
+        while (at > 0 && it->opt[at - 1].cost > (double)cost) {
+            it->type[at] = it->type[at - 1];
+            it->opt[at] = it->opt[at - 1];
+            at--;
+        }
+        it->type[at] = cand[k];
+        it->opt[at].cost = (double)cost;
+        it->opt[at].loss = 0;
         it->n_opt++;
     }
     return it->n_opt > 0 ? 0 : -1;
@@ -371,14 +397,17 @@ int fit_show(const char *path) {
     for (uint64_t i = 0; i < h->n_meta; i++)
         if (strncmp(h->meta[i].key, "davros.fit.", 11) == 0) show_key(h, &h->meta[i]);
     /* Tensors per type, then each quantized tensor's type. */
-    uint64_t bytes[64] = { 0 }, count[64] = { 0 };
+    /* Slot 64: DV_TRELLIS, whatever its k. */
+    uint64_t bytes[65] = { 0 }, count[65] = { 0 };
     for (uint64_t i = 0; i < h->n_tensors; i++) {
         unsigned t = (unsigned)h->tensors[i].type;
-        if (t < 64) { bytes[t] += h->tensors[i].size_bytes; count[t]++; }
+        if (t == GGUF_TYPE_DV_TRELLIS) t = 64;
+        if (t <= 64) { bytes[t] += h->tensors[i].size_bytes; count[t]++; }
     }
-    for (unsigned t = 0; t < 64; t++)
+    for (unsigned t = 0; t <= 64; t++)
         if (count[t])
-            printf("  %-6s %4llu tensors %10.2f MB\n", gguf_type_name((GGUFType)t),
+            printf("  %-10s %4llu tensors %10.2f MB\n",
+                   t == 64 ? "DV_TRELLIS" : gguf_type_name((GGUFType)t),
                    (unsigned long long)count[t], (double)bytes[t] / 1e6);
     for (uint64_t i = 0; i < h->n_tensors; i++)
         if (h->tensors[i].n_dims >= 2)
