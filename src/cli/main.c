@@ -982,14 +982,11 @@ int main(int argc, char **argv) {
         printf("RoPE layout: %s%s\n", rope_layout_name(p.rope_layout),
                args.rope_layout >= 0 ? " (--rope-layout)" : " (from model architecture)");
 
-    /* The disk KV store's identity of these weights (--kv-disk-dir): a
-     * GGUF's header, metadata and tensor infos plus sampled data pages. */
+    /* The disk KV store's identity of these weights (--kv-disk-dir): see
+     * src_model_id(); a native model's file is hashed the same way. */
     uint64_t kv_weights_id = 0;
-    if (args.kv_disk_dir && *args.kv_disk_dir) {
-        size_t head = is_gguf && gguf_hdr.data_region
-                    ? (size_t)((const char *)gguf_hdr.data_region - (const char *)mf.data) : 4096;
-        kv_weights_id = kv_disk_file_id(mf.data, mf.size, head);
-    }
+    if (args.kv_disk_dir && *args.kv_disk_dir)
+        kv_weights_id = src ? src_model_id(src) : kv_disk_file_id(mf.data, mf.size, 4096);
 
     /* Tokenizer */
     Tokenizer t;

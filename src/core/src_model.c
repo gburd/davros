@@ -16,6 +16,7 @@
  * owned buffer; hf_config.c never converts them.
  */
 #include "core/src_model_build.h"
+#include "kv_cache/kv_disk.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -216,7 +217,46 @@ static TernaryError open_gguf(SrcModel *m, const char *path) {
         return e;
     }
     m->bytes = m->mf.size;
-    return gguf_read_header(m->hdr, m->mf.data, m->mf.size);
+    e = gguf_read_header(m->hdr, m->mf.data, m->mf.size);
+    if (e != TN_OK) return e;
+    size_t head = m->hdr->data_region
+                ? (size_t)((const char *)m->hdr->data_region - (const char *)m->mf.data) : 4096;
+    m->id = kv_disk_file_id(m->mf.data, m->mf.size, head);
+    return TN_OK;
+}
+
+/* The files of an HF directory besides the shards that change what the
+ * model computes or how text becomes tokens. */
+static const char *const k_id_files[] = {
+    "config.json", "tokenizer.json", "tokenizer_config.json", "tokenizer.model",
+    "chat_template.jinja", "added_tokens.json",
+};
+
+/* The directory's identity: every shard's kv_disk_file_id (its size,
+ * safetensors header and sampled pages) and the whole of each k_id_files
+ * file, hashed together in a fixed order. */
+static TernaryError hf_model_id(SrcModel *m, const char *dir) {
+    enum { N_FILES = sizeof(k_id_files) / sizeof(k_id_files[0]) };
+    uint64_t *ids = (uint64_t *)calloc((size_t)m->n_shards + N_FILES, sizeof(uint64_t));
+    if (!ids) return TN_ERR_OOM;
+    for (int i = 0; i < m->n_shards; i++) {
+        const MappedFile *f = &m->shards[i].mf;
+        uint64_t hl = 0;
+        if (f->size >= 8) memcpy(&hl, f->data, 8); /* st_parse checked it fits */
+        ids[i] = kv_disk_file_id(f->data, f->size, (size_t)(8 + hl));
+    }
+    for (int i = 0; i < N_FILES; i++) {
+        char p[4096];
+        size_t len = 0;
+        snprintf(p, sizeof(p), "%s/%s", dir, k_id_files[i]);
+        char *text = src_read_file(p, 512u * 1024u * 1024u, &len);
+        ids[m->n_shards + i] = text ? kv_disk_file_id(text, len, len) : 0;
+        free(text);
+    }
+    size_t n = ((size_t)m->n_shards + N_FILES) * sizeof(uint64_t);
+    m->id = kv_disk_file_id(ids, n, n);
+    free(ids);
+    return TN_OK;
 }
 
 static TernaryError open_hf(SrcModel *m, const char *dir) {
@@ -237,6 +277,7 @@ static TernaryError open_hf(SrcModel *m, const char *dir) {
         int vocab = vs && vs->type == JV_NUM ? atoi(vs->s) : 0;
         e = hf_tokenizer_build(m, dir, cfg, vocab, m->hdr->arch);
     }
+    if (e == TN_OK) e = hf_model_id(m, dir);
     json_value_free(cfg);
     return e;
 }
@@ -282,6 +323,8 @@ const char *src_kind_name(SrcKind k) { return k == SRC_KIND_SAFETENSORS ? "safet
 const GGUFHeader *src_model_header(const SrcModel *m) { return m->hdr; }
 
 size_t src_model_bytes(const SrcModel *m) { return m->bytes; }
+
+uint64_t src_model_id(const SrcModel *m) { return m->id; }
 
 size_t src_model_n_tensors(const SrcModel *m) { return (size_t)m->hdr->n_tensors; }
 

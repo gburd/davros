@@ -24,6 +24,7 @@ struct SrcModel {
     void      **owned;        /* buffers the header points at: arrays, converted tensors */
     size_t      n_owned, cap_owned;
     size_t      bytes;        /* the source's file bytes (all shards) */
+    uint64_t    id;           /* src_model_id() */
 };
 
 /* Keeps buf until src_model_close (NULL is passed through); NULL when the

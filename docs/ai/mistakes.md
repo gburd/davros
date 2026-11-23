@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-23.
 
+### 2026-11-23 — a clean merge that zeroed the disk KV model id
+
+- wip/w3-src review (F1): the branch replaced `LoadedModel.mf` with a `SrcModel` and zeroed
+  main.c's local `mf` for GGUF models; master meanwhile gained `kv_disk_file_id(mf.data,
+  mf.size, ...)` on that local. The merge had no conflict in main.c and compiled, and every
+  model (GGUF or directory) then hashed to the same id, so two models of one shape would
+  load each other's saved KV.
+- Fix: `src_model_id()` gives the identity (a GGUF file as before; a directory hashes every
+  shard plus config.json and the tokenizer files), and main.c uses it.
+- Prevention: before rebasing a branch that removes or renames a struct field or a local's
+  meaning, grep the new base for every user of it, even when the merge is clean.
 ### 2026-11-23 — e2e_parallel: a priority bound the router cannot meet
 
 - wip/fix-engprio: the `--engines 2` priority check failed about 1 run in 3 on a loaded host

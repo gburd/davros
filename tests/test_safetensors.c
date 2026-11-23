@@ -446,6 +446,65 @@ static void test_gpt_oss_mxfp4(void) {
     src_model_close(m);
 }
 
+/* src_model_id: the same directory twice gives one id; another model, a
+ * changed shard byte, a changed config.json or tokenizer.json each give
+ * another (the disk KV store keys checkpoints on it). */
+static uint64_t dir_id(const char *dir) {
+    SrcModel *m = NULL;
+    uint64_t id = 0;
+    if (src_model_open(&m, dir) == TN_OK) id = src_model_id(m);
+    src_model_close(m);
+    return id;
+}
+
+static void test_model_id(void) {
+    const char *dir = make_dir("davros_st_id");
+    write_text(dir, "config.json", k_config);
+    write_text(dir, "tokenizer.json", k_tokenizer);
+    write_text(dir, "tokenizer_config.json", k_tok_config);
+    write_shard(dir, "model.safetensors", 0, 11, "BF16");
+    uint64_t a = dir_id(dir);
+    TEST_ASSERT(a != 0 && a == dir_id(dir), "same directory, same id");
+
+    char p[1024];
+    snprintf(p, sizeof(p), "%s/model.safetensors", dir);
+    FILE *f = fopen(p, "r+b");
+    TEST_ASSERT(f != NULL, "shard reopened");
+    if (!f) return;
+    fseek(f, -2, SEEK_END);
+    uint16_t v = bf16(77.0f);
+    fwrite(&v, 2, 1, f);
+    fclose(f);
+    uint64_t b = dir_id(dir);
+    TEST_ASSERT(b != 0 && b != a, "a changed shard byte changes the id");
+
+    write_shard(dir, "model.safetensors", 0, 11, "BF16");
+    TEST_ASSERT_EQ(dir_id(dir), a, "restored shard, original id");
+    char cfg[1024];
+    snprintf(cfg, sizeof(cfg), "%s", k_config);
+    char *q = strstr(cfg, "\"rope_theta\":10000");
+    memcpy(q, "\"rope_theta\":10001", strlen("\"rope_theta\":10001"));
+    write_text(dir, "config.json", cfg);
+    uint64_t c = dir_id(dir);
+    TEST_ASSERT(c != 0 && c != a, "a changed config.json changes the id");
+    write_text(dir, "config.json", k_config);
+    write_text(dir, "tokenizer_config.json",
+               "{\"bos_token\":\"<|im_start|>\",\"eos_token\":\"<|im_end|>\","
+               "\"chat_template\":\"{{ messages }}!\"}");
+    uint64_t t = dir_id(dir);
+    TEST_ASSERT(t != 0 && t != a, "a changed chat template changes the id");
+
+    const char *other = make_dir("davros_st_id2");
+    write_text(other, "config.json", k_config);
+    write_text(other, "tokenizer.json", k_tokenizer);
+    write_text(other, "tokenizer_config.json", k_tok_config);
+    write_shard(other, "model.safetensors", 0, 11, "BF16");
+    TEST_ASSERT_EQ(dir_id(other), a, "a copy of the files, the same id");
+    write_shard(other, "model.safetensors", 0, 11, "F16");
+    uint64_t o = dir_id(other);
+    TEST_ASSERT(o != 0 && o != a, "another model (F16 weights) gets another id");
+}
+
 static void test_refusals(void) {
     const char *dir = make_dir("davros_st_bad");
     write_text(dir, "config.json", k_config);
@@ -482,6 +541,7 @@ int main(void) {
     RUN_TEST(test_shards);
     RUN_TEST(test_sentencepiece);
     RUN_TEST(test_gpt_oss_mxfp4);
+    RUN_TEST(test_model_id);
     RUN_TEST(test_refusals);
     TEST_SUMMARY();
 }
