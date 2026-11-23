@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-23 — HF directories: review fixes (wip/w3-src)
+
+- `src_model_id()`: the disk KV weights id from the SrcModel (GGUF: `kv_disk_file_id` of the
+  file; directory: every shard plus config.json, tokenizer.json, tokenizer_config.json,
+  tokenizer.model, chat_template.jinja, added_tokens.json). main.c's id read a zeroed
+  MappedFile after the rebase (every model the same id).
+- `hf_tokenizer.c` `pre_name()`: the whole pre_tokenizer + normalizer as a signature
+  (`pre_sig`/`norm_sig`), matched exactly against `k_pipelines`; anything else refused.
+- `src_hf_shards()`: the shard list for the loader and `src_path_bytes()` (no directory glob).
+- `served_model.c`: charge `lm.src_bytes`, estimate `src_path_bytes()`; `--models-dir` resolves
+  `<name>.gguf` else `<name>/` with a config.json; reg_name drops trailing slashes.
+- `src_regular_file()` before every open (FIFO); `HF_MAX_VOCAB` and embedding-row check;
+  rope_scaling factor checks. `xtc_fs_stat` replaces stat/S_ISDIR (Windows).
+- Tests: test_safetensors 98 (model id, pipeline refusals, consolidated shard, FIFOs, vocab,
+  rope); e2e_models HF leg (`E2E_MODELS_HF`, `E2E_MODELS_HF_GGUF`).
+
 ### 2026-11-22 — Hugging Face safetensors directories as model sources (wip/w3-src, ROADMAP 5.10)
 
 - `include/core/src_tensor.h`: `SrcModel` (a .gguf or an HF directory) presented as the GGUF
