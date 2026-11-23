@@ -5,6 +5,7 @@
 #include "api/json_fields.h"
 #include "cli/model_load.h"
 #include "core/log.h"
+#include "core/src_tensor.h"
 #include "engine/batch_core.h"
 #include "engine/device_worker.h"
 #include "kv_cache/kv_strategy.h"
@@ -17,10 +18,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <xtc.h>
 #include <xtc_app.h>
+#include <xtc_fs.h>
 #include <xtc_orc.h>
 #include <xtc_proc.h>
 #include <xtc_reg.h>
@@ -70,7 +71,7 @@ static void served_free(ServedModel *m) {
  * Loader callback: maps path, reads its tokenizer and builds the batch core
  * and the device thread. The engine proc starts later, from a request proc
  * (served_model_start), since this runs on the blocking pool. *bytes is the
- * file size plus the KV the core may hold. NULL with why on failure.
+ * weights' file bytes plus the KV the core may hold. NULL with why on failure.
  */
 static void *served_model_load(void *ud, const char *path, size_t *bytes, char *why, size_t why_cap) {
     ApiContext *ctx = (ApiContext *)ud;
@@ -80,7 +81,7 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
     /* Step 1: the weights, at the context the slots will use (the header
      * is read first, so its trained length bounds the hint). */
     if (load_gguf_model(&m->lm, path, false, SERVED_MODEL_CTX_MAX, ctx->tp, false) != TN_OK) {
-        snprintf(why, why_cap, "could not load %s as a GGUF model", path);
+        snprintf(why, why_cap, "could not load %s as a model (a GGUF or a Hugging Face directory)", path);
         free(m);
         return NULL;
     }
@@ -128,8 +129,13 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
     /* Step 4: the engine's shared state, as start_engines sets an extra
      * engine's. */
     EngineShared *sh = &m->sh;
-    const char *base = strrchr(path, '/');
-    snprintf(m->reg_name, sizeof(m->reg_name), "model.%.*s.%d", MODEL_NAME_MAX, base ? base + 1 : path, seq);
+    /* The last path part, trailing slashes dropped ("dir/" names dir). */
+    size_t plen = strlen(path);
+    while (plen > 1 && path[plen - 1] == '/') plen--;
+    size_t bstart = plen;
+    while (bstart > 0 && path[bstart - 1] != '/') bstart--;
+    int blen = (int)(plen - bstart) < MODEL_NAME_MAX ? (int)(plen - bstart) : MODEL_NAME_MAX;
+    snprintf(m->reg_name, sizeof(m->reg_name), "model.%.*s.%d", blen, path + bstart, seq);
     sh->cfg = cfg; sh->w = &m->lm.weights; sh->mc = mc; sh->tok = &m->tok;
     sh->tp = m->tp; sh->slot0 = m->lm.state; sh->slot0_cache = &m->cache; sh->pstore = &m->store;
     sh->max_waiting = ctx->engine.max_waiting;
@@ -138,9 +144,8 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
     sh->on_hang = ctx->engine.on_hang;
     sh->capacity = slots;
     sh->reg_name = m->reg_name;
-    struct stat st;
-    size_t file = stat(path, &st) == 0 ? (size_t)st.st_size : 0;
-    *bytes = file + (size_t)kv * (size_t)prompt_store_bytes_per_token(cfg);
+    /* The weights' files: a GGUF, or every shard of an HF directory. */
+    *bytes = m->lm.src_bytes + (size_t)kv * (size_t)prompt_store_bytes_per_token(cfg);
     m->bytes = *bytes;
     return m;
 }
@@ -225,8 +230,7 @@ int served_models_collect(void *ud) {
 
 static size_t served_model_estimate(void *ud, const char *path) {
     (void)ud;
-    struct stat st;
-    return stat(path, &st) == 0 ? (size_t)st.st_size : 0;
+    return src_path_bytes(path);
 }
 
 ModelLoaderOps served_model_ops(ApiContext *ctx) {
@@ -284,6 +288,25 @@ static int bare_file(const char *f) {
     return f && f[0] && !strchr(f, '/') && !strchr(f, '\\') && strcmp(f, ".") != 0 && strcmp(f, "..") != 0;
 }
 
+/* The path of a --models-dir model: <dir>/<file> when file is given, else
+ * <dir>/<name>.gguf, else the Hugging Face directory <dir>/<name>/. Either
+ * must be a regular file or a directory with a config.json. 0 and path
+ * set, or -1 when there is none. */
+static int models_dir_path(const char *dir, const char *name, const char *file, char *path,
+                           size_t cap) {
+    xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+    char cfg[4200];
+    for (int i = file ? 1 : 0; i < 2; i++) {
+        if (i == 0) snprintf(path, cap, "%s/%s.gguf", dir, name);
+        else snprintf(path, cap, "%s/%s", dir, file ? file : name);
+        if (xtc_fs_stat(path, &st) != XTC_OK) continue;
+        if (!st.is_dir) return 0;
+        snprintf(cfg, sizeof(cfg), "%s/config.json", path);
+        if (xtc_fs_exists(cfg)) return 0;
+    }
+    return -1;
+}
+
 int api_models_load_named(ApiContext *ctx, const char *name, const char *file, char *why, size_t why_cap) {
     char dummy[8];
     if (!why) { why = dummy; why_cap = sizeof(dummy); }
@@ -291,20 +314,14 @@ int api_models_load_named(ApiContext *ctx, const char *name, const char *file, c
         snprintf(why, why_cap, "loading models at run time needs --models-dir");
         return 403;
     }
-    char fname[MODEL_NAME_MAX + 8];
-    if (!file) {
-        snprintf(fname, sizeof(fname), "%s.gguf", name);
-        file = fname;
-    }
-    if (!bare_file(name) || !bare_file(file)) {
+    if (!bare_file(name) || (file && !bare_file(file))) {
         snprintf(why, why_cap, "a model name and file are bare names in --models-dir (no '/')");
         return 400;
     }
     char path[4096];
-    snprintf(path, sizeof(path), "%s/%s", ctx->models_dir, file);
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
-        snprintf(why, why_cap, "no model file %s in --models-dir", file);
+    if (models_dir_path(ctx->models_dir, name, file, path, sizeof(path)) != 0) {
+        snprintf(why, why_cap, "no model %s in --models-dir (%s.gguf or a Hugging Face directory %s/)",
+                 file ? file : name, file ? file : name, file ? file : name);
         return 404;
     }
     int rc = model_registry_load(&ctx->models, name, path, 0, why, why_cap);
@@ -345,8 +362,10 @@ char *api_models_load(ApiContext *ctx, const char *body, int *status) {
          * old one finish with it (model_registry.h). */
         char path[4096];
         *status = !ctx->models_dir ? 403 : !bare_file(file ? file : name) ? 400 : 0;
-        if (*status == 0) {
-            snprintf(path, sizeof(path), "%s/%s%s", ctx->models_dir, file ? file : name, file ? "" : ".gguf");
+        if (*status == 0 && models_dir_path(ctx->models_dir, name, file, path, sizeof(path)) != 0) {
+            *status = 404;
+            snprintf(why, sizeof(why), "no model %s in --models-dir", file ? file : name);
+        } else if (*status == 0) {
             int rc = model_registry_load(&ctx->models, name, path, MODEL_REG_REPLACE, why, sizeof(why));
             *status = rc == MODEL_REG_OK ? 200 : rc == MODEL_REG_E_BUDGET ? 409 : 422;
         } else {

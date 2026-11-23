@@ -108,7 +108,7 @@ static const char OPENAPI_JSON_3[] =
       "\"responses\":{\"200\":{\"description\":\"Loaded\"},\"400\":{\"description\":\"Bad name or path, or the file does not fit the model\"},\"403\":{\"description\":\"No --lora-dir\"},\"409\":{\"description\":\"Name taken, --lora-max reached, or no adapters here (--device)\"}}}},"
     "\"/v1/lora/unload\":{\"post\":{\"summary\":\"Remove an adapter: {name}; requests running it finish with it\","
       "\"responses\":{\"200\":{\"description\":\"Removed\"},\"404\":{\"description\":\"No such adapter\"},\"409\":{\"description\":\"Loaded at startup (--lora)\"}}}},"
-    "\"/v1/models/load\":{\"post\":{\"summary\":\"Serve another model: {name, path?, replace?}, path a file in --models-dir (default <name>.gguf); replace swaps a loaded one. Behind --api-key only, like chat: every key holder may load, swap and unload\","
+    "\"/v1/models/load\":{\"post\":{\"summary\":\"Serve another model: {name, path?, replace?}, path a file or Hugging Face directory in --models-dir (default <name>.gguf, else the directory <name>); replace swaps a loaded one. Behind --api-key only, like chat: every key holder may load, swap and unload\","
       "\"responses\":{\"200\":{\"description\":\"Loaded\"},\"400\":{\"description\":\"Bad name or path\"},\"403\":{\"description\":\"No --models-dir\"},\"404\":{\"description\":\"No such file, or one model only\"},\"409\":{\"description\":\"Name taken, or over --models-memory-mb\"},\"422\":{\"description\":\"Not a model the batched server runs\"}}}},"
     "\"/v1/models/unload\":{\"post\":{\"summary\":\"Stop serving a model: {name}; requests running it finish with it\","
       "\"responses\":{\"200\":{\"description\":\"Removed\"},\"404\":{\"description\":\"No such model\"}}}},"

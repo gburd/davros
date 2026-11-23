@@ -1564,7 +1564,7 @@ static int primary_named(ApiContext *ctx, const char *name) {
 }
 
 /* Which model the request's "model" names: a served model (by its name,
- * or, with --models-dir, a DIR/<name>.gguf loaded now), else the primary.
+ * or, with --models-dir, a DIR/<name>.gguf or DIR/<name>/ loaded now), else the primary.
  * A served model's reference goes into cj->mref. With served models, a
  * name that is none of them, no file in --models-dir and not the
  * primary's (its id or an adapter's) is a 404, as OpenAI, vLLM and Ollama

@@ -16,7 +16,8 @@
 # stays bounded and the evicted file is unmapped; the server stops
 # cleanly, also when SIGTERM arrives during a swap and unload loop
 # (E2E_MODELS_SIGTERM_RUNS times, default 1; under ASan every run must end
-# without a sanitizer report).
+# without a sanitizer report). With E2E_MODELS_HF and E2E_MODELS_HF_GGUF, a
+# Hugging Face directory under --serve-model and in --models-dir.
 #
 # Usage: tests/e2e_models.sh <model.gguf> <second-model.gguf>
 #   E2E_MODELS_SIGTERM_RUNS=N repeats the SIGTERM-during-swaps case.
@@ -306,6 +307,39 @@ while True:
     if k % 3 == 2: post("/v1/models/unload", {"name": "swap"})
     k += 1; time.sleep(0.2)
 PY
+# 7. Hugging Face directories (E2E_MODELS_HF=<dir>, E2E_MODELS_HF_GGUF=<its
+#    GGUF>): --serve-model on a directory counts its shards' bytes, not the
+#    directory inode's, and a name in --models-dir loads <dir>/<name>/; both
+#    give the text the GGUF of the same model gives.
+if [ -f "${E2E_MODELS_HF:-}/config.json" ] && [ -f "${E2E_MODELS_HF_GGUF:-}" ]; then
+    ln -s "$(realpath "$E2E_MODELS_HF")" "$TMP/dir/hfdir"
+    ln -s "$(realpath "$E2E_MODELS_HF_GGUF")" "$TMP/dir/hfgguf.gguf"
+    shard=$(du -bLc "$E2E_MODELS_HF"/*.safetensors | tail -1 | cut -f1)
+    start_server --serve-model "pinned=$TMP/dir/hfdir/" --serve-model "pinnedg=$TMP/dir/hfgguf.gguf" \
+        --models-dir "$TMP/dir" --keep-alive 0 || exit 1
+    # The directory and its GGUF hold the same weights and get the same KV,
+    # so their charges differ by the GGUF's header only.
+    d=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
+b = {m["id"]: m.get("bytes", 0) for m in json.load(sys.stdin)["data"]}
+print(abs(b.get("pinned", 0) - b.get("pinnedg", 0)))')
+    run 1 '[["pinned",1],["hfdir",1],["hfgguf",1]]' > "$TMP/hf.json"
+    stop_server
+    [ -n "$d" ] && [ "$d" -lt $((shard / 10)) ] \
+        && pass "--serve-model on a directory is charged as its GGUF (differ by $d bytes)" \
+        || fail "--serve-model directory and GGUF charges differ by ${d:-?} bytes (shards $shard)"
+    $PY - "$TMP/hf.json" <<'PY' && pass "a directory under --serve-model and in --models-dir: the GGUF's text" \
+        || fail "HF directory text: $(cat "$TMP/hf.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+t = {k: v.split("::", 1)[-1] for k, v in d.items()}
+ok = not any(v.startswith("HTTP") for v in d.values()) and t["pinned|1"] == t["hfdir|1"] == t["hfgguf|1"]
+if not ok: print("   ", d)
+sys.exit(0 if ok else 1)
+PY
+else
+    echo "  (E2E_MODELS_HF / E2E_MODELS_HF_GGUF not set: directory checks skipped)"
+fi
+
 bad=0
 for i in $(seq 1 "${E2E_MODELS_SIGTERM_RUNS:-1}"); do
     start_server --models-dir "$TMP/dir" --keep-alive 1 || exit 1

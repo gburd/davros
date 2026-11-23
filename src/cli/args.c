@@ -293,14 +293,16 @@ void print_usage(const char *prog_name) {
 
     printf("\nSeveral models (--server; a request's \"model\" picks one; with these flags a name\n");
     printf("that is not served, not in --models-dir and not --model's answers 404):\n");
-    printf("  --serve-model <name>=<path> Repeatable (up to %d): also serve this GGUF under\n",
+    printf("  --serve-model <name>=<path> Repeatable (up to %d): also serve this GGUF or HF\n",
            CLI_MAX_SERVED_MODELS);
-    printf("                      name, on its own CPU engine of --parallel slots (2 or\n");
-    printf("                      more); never unloaded. Batched requests only: no\n");
-    printf("                      best_of, mcts, images, LoRA or steering on it.\n");
+    printf("                      directory under name, on its own CPU engine of\n");
+    printf("                      --parallel slots (2 or more); never unloaded. Batched\n");
+    printf("                      requests only: no best_of, mcts, images, LoRA or\n");
+    printf("                      steering on it.\n");
     printf("  --models-dir <dir>  A request for \"model\": \"<name>\" loads <dir>/<name>.gguf\n");
-    printf("                      on first use; POST /v1/models/load {\"name\",\"path\"?,\n");
-    printf("                      \"replace\"?} loads or swaps one, /v1/models/unload removes it\n");
+    printf("                      (else the HF directory <dir>/<name>/) on first use;\n");
+    printf("                      POST /v1/models/load {\"name\",\"path\"?, \"replace\"?}\n");
+    printf("                      loads or swaps one, /v1/models/unload removes it\n");
     printf("                      (any --api-key holder may: there is no separate key)\n");
     printf("  --keep-alive <s>    Run-time models idle this long unload (default %d; 0 never)\n",
            DAVROS_KEEP_ALIVE_DEFAULT_S);
