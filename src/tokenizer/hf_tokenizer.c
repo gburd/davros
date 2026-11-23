@@ -60,6 +60,15 @@ static const JsonValue *pre_find(const JsonValue *p, const char *type) {
  * message) when it is not one davros reproduces. */
 static const char *pre_name(const JsonValue *pre) {
     const JsonValue *bl = pre_find(pre, "ByteLevel");
+    /* SentencePiece-style BPE in tokenizer.json (Gemma 3/4 without a
+     * tokenizer.model): split after each space, spaces as U+2581 by the
+     * normalizer, <0xHH> byte fallback. llama.cpp's hash names it gemma4
+     * (or a vocabulary-specific alias with the same pipeline). */
+    const JsonValue *sp = pre && pre->type == JV_OBJ && json_value_is_str(json_value_get(pre, "type"), "Split")
+                              ? json_value_get(pre, "pattern") : NULL;
+    if (!bl && sp && json_value_is_str(json_value_get(sp, "String"), " ") &&
+        json_value_is_str(json_value_get(pre, "behavior"), "MergedWithPrevious"))
+        return "gemma4";
     if (!bl) {
         fprintf(stderr, "[hf-tok] tokenizer.json: only byte-level BPE tokenizers are read from "
                         "Hugging Face files so far\n");
@@ -115,8 +124,24 @@ static int json_id(const JsonValue *v, int n) {
     return end && *end == '\0' && id >= 0 && id < n ? (int)id : -1;
 }
 
-/* model.vocab and added_tokens into vb (strings borrowed from tj). */
-static TernaryError vocab_fill(Vocab *vb, const JsonValue *tj) {
+/* s with every U+2581 replaced by a space, owned by m (get_vocab_base's
+ * "pre-normalize user-defined spaces"). */
+static const char *unmetaspace(SrcModel *m, const char *s) {
+    if (!strstr(s, "\xe2\x96\x81")) return s;
+    char *o = (char *)src_own(m, malloc(strlen(s) + 1));
+    if (!o) return NULL;
+    size_t n = 0;
+    for (const char *p = s; *p; p++) {
+        if ((uint8_t)p[0] == 0xE2 && (uint8_t)p[1] == 0x96 && (uint8_t)p[2] == 0x81) { o[n++] = ' '; p += 2; }
+        else o[n++] = *p;
+    }
+    o[n] = '\0';
+    return o;
+}
+
+/* model.vocab and added_tokens into vb (strings borrowed from tj or owned
+ * by m). */
+static TernaryError vocab_fill(SrcModel *m, Vocab *vb, const JsonValue *tj) {
     const JsonValue *model = json_value_get(tj, "model");
     const JsonValue *vocab = model ? json_value_get(model, "vocab") : NULL;
     if (!vocab || vocab->type != JV_OBJ) {
@@ -144,8 +169,9 @@ static TernaryError vocab_fill(Vocab *vb, const JsonValue *tj) {
         }
         const JsonValue *sp = json_value_get(a, "special");
         int special = sp && sp->type == JV_BOOL && sp->b;
-        vb->tok[id] = c->s;
         vb->type[id] = special || looks_special(c->s) ? TT_CONTROL : TT_USER_DEFINED;
+        vb->tok[id] = vb->type[id] == TT_USER_DEFINED ? unmetaspace(m, c->s) : c->s;
+        if (!vb->tok[id]) return TN_ERR_OOM;
     }
     return TN_OK;
 }
@@ -652,7 +678,7 @@ TernaryError hf_tokenizer_build(SrcModel *m, const char *dir, const JsonValue *c
         vb.type = (int32_t *)src_own(m, calloc((size_t)vocab_size, sizeof(int32_t)));
         if (!vb.tok || !vb.type) e = TN_ERR_OOM;
     }
-    if (e == TN_OK) e = vocab_fill(&vb, tj);
+    if (e == TN_OK) e = vocab_fill(m, &vb, tj);
     if (e == TN_OK && (src_meta_str(m, "tokenizer.ggml.model", "gpt2") ||
                        src_meta_str(m, "tokenizer.ggml.pre", pre)))
         e = TN_ERR_TOKENIZER_LOAD;

@@ -25,6 +25,7 @@
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
+#include "tokenizer/pretokenize.h"
 #include "transformer/forward.h"
 
 #include <math.h>
@@ -122,7 +123,13 @@ static int compare_headers(const GGUFHeader *a, const GGUFHeader *b) {
             bad = 1;
             continue;
         }
-        if (mb->val_type == GGUF_VAL_STRING)
+        /* tokenizer.ggml.pre: llama.cpp names it by a hash of a vocabulary's
+         * ids, davros by the pipeline; equal when davros runs the same one. */
+        if (!strcmp(mb->key, "tokenizer.ggml.pre") && ma->val_type == GGUF_VAL_STRING) {
+            int fa, fb;
+            same = pretok_lookup(ma->val.string.str, &fa) == pretok_lookup(mb->val.string.str, &fb) &&
+                   fa == fb;
+        } else if (mb->val_type == GGUF_VAL_STRING)
             same = ma->val_type == GGUF_VAL_STRING && ma->val.string.len == mb->val.string.len &&
                    !memcmp(ma->val.string.str, mb->val.string.str, mb->val.string.len);
         else if (mb->val_type == GGUF_VAL_ARRAY)
