@@ -13,8 +13,9 @@
  *     the GGUF path runs llama with the NORM RoPE pair layout;
  *   - Llama 3 "rope_type: llama3" scaling as an F32 rope_freqs.weight
  *     (LlamaModel.generate_extra_tensors).
- * Architectures: llama (SmolLM2, Llama 3.x), mistral (converted as llama),
- * qwen2, qwen3. Others are refused by name.
+ * Architectures: llama (SmolLM2, Llama 3.x), mistral and mixtral (converted
+ * as llama), qwen2, qwen3, qwen3_moe (per-expert tensors stacked into
+ * ffn_*_exps). Others are refused by name.
  */
 #include "core/src_model_build.h"
 #include "core/f16.h"
@@ -51,10 +52,12 @@ typedef struct {
 } HfArch;
 
 static const HfArch k_archs[] = {
-    { "llama",   "llama", 1 },
-    { "mistral", "llama", 1 },
-    { "qwen2",   "qwen2", 0 },
-    { "qwen3",   "qwen3", 0 },
+    { "llama",     "llama",    1 },
+    { "mistral",   "llama",    1 },
+    { "mixtral",   "llama",    1 },
+    { "qwen2",     "qwen2",    0 },
+    { "qwen3",     "qwen3",    0 },
+    { "qwen3_moe", "qwen3moe", 0 },
     { NULL, NULL, 0 }
 };
 
@@ -65,6 +68,30 @@ static const HfArch *hf_arch_find(const char *model_type) {
 }
 
 /* ── Tensor names ────────────────────────────────────────────────────────── */
+
+/* A per-expert tensor "model.layers.L.mlp.experts.E.<gate|up|down>_proj.weight"
+ * (qwen3_moe) or "...block_sparse_moe.experts.E.<w1|w3|w2>.weight" (mixtral):
+ * 1 with *layer, *expert and *which (0 gate, 1 up, 2 down). */
+static int hf_expert_name(const char *hf, long *layer, long *expert, int *which) {
+    const char *pre = "model.layers.";
+    if (strncmp(hf, pre, strlen(pre)) != 0) return 0;
+    char *end = NULL;
+    *layer = strtol(hf + strlen(pre), &end, 10);
+    if (end == hf + strlen(pre) || *end != '.' || *layer < 0 || *layer > 100000) return 0;
+    const char *rest = end + 1;
+    static const char *const prefixes[] = { "mlp.experts.", "block_sparse_moe.experts." };
+    static const char *const names[2][3] = { { "gate_proj.weight", "up_proj.weight", "down_proj.weight" },
+                                             { "w1.weight", "w3.weight", "w2.weight" } };
+    for (int p = 0; p < 2; p++) {
+        size_t n = strlen(prefixes[p]);
+        if (strncmp(rest, prefixes[p], n) != 0) continue;
+        *expert = strtol(rest + n, &end, 10);
+        if (end == rest + n || *end != '.' || *expert < 0 || *expert > 65535) return 0;
+        for (int w = 0; w < 3; w++)
+            if (strcmp(end + 1, names[p][w]) == 0) { *which = w; return 1; }
+    }
+    return 0;
+}
 
 /* HF name -> GGUF name into out (cap bytes). 1 when mapped, 0 when the name
  * is one the converter drops (rotary_emb.inv_freq), -1 when unknown. */
@@ -89,6 +116,8 @@ static int hf_tensor_name(const char *hf, char *out, size_t cap) {
         { "mlp.gate_proj.weight",            "ffn_gate.weight" },
         { "mlp.up_proj.weight",              "ffn_up.weight" },
         { "mlp.down_proj.weight",            "ffn_down.weight" },
+        { "mlp.gate.weight",                 "ffn_gate_inp.weight" },  /* qwen3_moe router */
+        { "block_sparse_moe.gate.weight",    "ffn_gate_inp.weight" },  /* mixtral router */
     };
     for (size_t i = 0; i < sizeof(top) / sizeof(top[0]); i++)
         if (strcmp(hf, top[i].hf) == 0) { snprintf(out, cap, "%s", top[i].gguf); return 1; }
@@ -195,6 +224,7 @@ static TernaryError open_shards(SrcModel *m, const char *dir) {
 typedef struct {
     const HfArch *arch;
     int n_head, n_head_kv, n_embd, n_layer, head_dim;
+    int n_expert, n_expert_used;   /* 0 for a dense model */
 } HfShape;
 
 /* rope_scaling (or rope_parameters): linear and yarn as rope.scaling.*,
@@ -243,6 +273,12 @@ static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape 
     bad |= src_meta_u32(m, KEY("attention.value_length"), (uint32_t)s->head_dim);
     bad |= src_meta_u32(m, KEY("vocab_size"), (uint32_t)cfg_int(cfg, "vocab_size", 0));
     if (s->arch->permute_qk) bad |= src_meta_u32(m, KEY("rope.dimension_count"), (uint32_t)s->head_dim);
+    if (s->n_expert > 0) {
+        bad |= src_meta_u32(m, KEY("expert_count"), (uint32_t)s->n_expert);
+        bad |= src_meta_u32(m, KEY("expert_used_count"), (uint32_t)s->n_expert_used);
+        long eff = cfg_int(cfg, "moe_intermediate_size", 0);
+        if (eff > 0) bad |= src_meta_u32(m, KEY("expert_feed_forward_length"), (uint32_t)eff);
+    }
 #undef KEY
     const JsonValue *rs = cfg_get(cfg, "rope_scaling");
     if (!rs) rs = cfg_get(cfg, "rope_parameters");
@@ -288,9 +324,69 @@ static int ends_with(const char *s, const char *suf) {
     return a >= b && strcmp(s + a - b, suf) == 0;
 }
 
-/* One shard entry as a GGUF tensor. */
-static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s) {
+/* ── Experts ─────────────────────────────────────────────────────────────── */
+
+/* The per-expert tensors of a model, gathered by (layer, which, expert),
+ * then stacked into blk.L.ffn_{gate,up,down}_exps.weight as the converter's
+ * torch.stack does: expert e's matrix is slice e of the outermost dim. */
+typedef struct {
+    const StEntry **e;   /* [n_layer][3][n_expert] */
+    int n_layer, n_expert;
+} Experts;
+
+static const StEntry **expert_slot(Experts *x, long l, int w, long e) {
+    return &x->e[((size_t)l * 3 + (size_t)w) * (size_t)x->n_expert + (size_t)e];
+}
+
+static TernaryError stack_experts(SrcModel *m, Experts *x) {
+    static const char *const gguf[3] = { "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" };
+    for (int l = 0; l < x->n_layer; l++)
+        for (int w = 0; w < 3; w++) {
+            const StEntry *e0 = *expert_slot(x, l, w, 0);
+            if (!e0) continue;
+            /* Every expert of the layer: same dtype and shape, all present. */
+            for (int e = 1; e < x->n_expert; e++) {
+                const StEntry *ee = *expert_slot(x, l, w, e);
+                if (!ee || ee->dtype != e0->dtype || ee->n_dims != 2 ||
+                    ee->shape[0] != e0->shape[0] || ee->shape[1] != e0->shape[1]) {
+                    fprintf(stderr, "[hf] layer %d: expert %d of %s is missing or differs in "
+                                    "shape or dtype\n", l, e, gguf[w]);
+                    return TN_ERR_INVALID_WEIGHTS;
+                }
+            }
+            if (e0->n_dims != 2) return TN_ERR_INVALID_WEIGHTS;
+            size_t one = e0->size_bytes;
+            uint8_t *buf = (uint8_t *)src_own(m, malloc(one * (size_t)x->n_expert));
+            if (!buf) return TN_ERR_OOM;
+            for (int e = 0; e < x->n_expert; e++)
+                memcpy(buf + (size_t)e * one, (*expert_slot(x, l, w, e))->data, one);
+            uint64_t dims[3] = { e0->shape[1], e0->shape[0], (uint64_t)x->n_expert };
+            char name[64];
+            snprintf(name, sizeof(name), "blk.%d.%s.weight", l, gguf[w]);
+            if (src_tensor_add(m, name, e0->dtype, 3, dims, buf, one * (size_t)x->n_expert))
+                return TN_ERR_INVALID_WEIGHTS;
+        }
+    return TN_OK;
+}
+
+/* One shard entry as a GGUF tensor (experts go to x). */
+static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Experts *x) {
     char name[GGUF_MAX_KEY_LEN];
+    long el, ee;
+    int ew;
+    if (hf_expert_name(e->name, &el, &ee, &ew)) {
+        if (!x->e || el >= x->n_layer || ee >= x->n_expert) {
+            fprintf(stderr, "[hf] expert tensor '%s' outside num_hidden_layers / num_experts\n",
+                    e->name);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        if (*expert_slot(x, el, ew, ee)) {
+            fprintf(stderr, "[hf] tensor '%s' appears twice\n", e->name);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        *expert_slot(x, el, ew, ee) = e;
+        return TN_OK;
+    }
     int r = hf_tensor_name(e->name, name, sizeof(name));
     if (r == 0) return TN_OK;
     if (r < 0) {
@@ -311,8 +407,8 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s) 
     const void *data = e->data;
     int dtype = e->dtype;
     const size_t esz = dtype_size(dtype);
-    /* The converter stores 1-D tensors and norms as F32. */
-    if (e->n_dims == 1 || ends_with(name, "_norm.weight")) {
+    /* The converter stores 1-D tensors, norms and routers as F32. */
+    if (e->n_dims == 1 || ends_with(name, "_norm.weight") || ends_with(name, ".ffn_gate_inp.weight")) {
         data = to_f32(m, e->data, e->dtype, n);
         dtype = GGUF_TYPE_F32;
         if (!data) return TN_ERR_OOM;
@@ -367,8 +463,8 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
     s->arch = hf_arch_find(mt->s);
     if (!s->arch) {
         fprintf(stderr, "[hf] model_type '%s' is not supported from safetensors yet (supported: "
-                        "llama, mistral, qwen2, qwen3); convert it to GGUF with llama.cpp's "
-                        "convert_hf_to_gguf.py\n", mt->s);
+                        "llama, mistral, mixtral, qwen2, qwen3, qwen3_moe); convert it to GGUF "
+                        "with llama.cpp's convert_hf_to_gguf.py\n", mt->s);
         return TN_ERR_UNSUPPORTED;
     }
     s->n_embd = (int)cfg_int(cfg, "hidden_size", 0);
@@ -376,6 +472,20 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
     s->n_head = (int)cfg_int(cfg, "num_attention_heads", 0);
     s->n_head_kv = (int)cfg_int(cfg, "num_key_value_heads", s->n_head);
     s->head_dim = (int)cfg_int(cfg, "head_dim", s->n_head > 0 ? s->n_embd / s->n_head : 0);
+    s->n_expert = (int)cfg_int(cfg, "num_local_experts", cfg_int(cfg, "num_experts", 0));
+    s->n_expert_used = (int)cfg_int(cfg, "num_experts_per_tok", 0);
+    if (s->n_expert < 0 || s->n_expert > 4096 ||
+        (s->n_expert > 0 && (s->n_expert_used <= 0 || s->n_expert_used > s->n_expert))) {
+        fprintf(stderr, "[hf] config.json: num_experts / num_experts_per_tok out of range\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (s->n_expert > 0 && (cfg_int(cfg, "decoder_sparse_step", 1) != 1 ||
+                            (cfg_get(cfg, "mlp_only_layers") &&
+                             cfg_get(cfg, "mlp_only_layers")->type == JV_ARR &&
+                             cfg_get(cfg, "mlp_only_layers")->n > 0))) {
+        fprintf(stderr, "[hf] config.json: dense layers between expert layers are not supported\n");
+        return TN_ERR_UNSUPPORTED;
+    }
     if (s->n_embd <= 0 || s->n_layer <= 0 || s->n_head <= 0 || s->n_head_kv <= 0 ||
         s->head_dim <= 0 || s->n_layer > 100000 || cfg_int(cfg, "vocab_size", 0) <= 0) {
         fprintf(stderr, "[hf] config.json needs positive hidden_size, num_hidden_layers, "
@@ -388,11 +498,21 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
 TernaryError hf_config_build(SrcModel *m, const char *dir, const JsonValue *cfg) {
     HfShape s;
     memset(&s, 0, sizeof(s));
+    Experts x;
+    memset(&x, 0, sizeof(x));
     TernaryError e = read_shape(&s, cfg);
+    if (e == TN_OK && s.n_expert > 0) {
+        x.n_layer = s.n_layer;
+        x.n_expert = s.n_expert;
+        x.e = (const StEntry **)calloc((size_t)s.n_layer * 3 * (size_t)s.n_expert, sizeof(*x.e));
+        if (!x.e) e = TN_ERR_OOM;
+    }
     if (e == TN_OK) e = open_shards(m, dir);
     for (int i = 0; e == TN_OK && i < m->n_shards; i++)
         for (int j = 0; e == TN_OK && j < m->shards[i].n; j++)
-            e = add_tensor(m, &m->shards[i].e[j], &s);
+            e = add_tensor(m, &m->shards[i].e[j], &s, &x);
+    if (e == TN_OK && x.e) e = stack_experts(m, &x);
+    free(x.e);
     if (e == TN_OK) e = add_rope_freqs(m, cfg, &s);
     if (e == TN_OK) e = write_meta(m, cfg, &s, dir);
     if (e == TN_OK && src_meta_u32(m, "general.file_type", file_type(m))) e = TN_ERR_INVALID_CONFIG;
