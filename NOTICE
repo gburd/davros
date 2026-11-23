@@ -66,8 +66,14 @@ and tools/trellis_ref.py port LookAtMyQuant's trellis codes, randomized
 Hadamard transform and packed format (opgraph/codes.py, opgraph/syntax.py, opgraph/frame.py,
 compiler_artifact.py, runtime_mlx/fast_q35.py; https://github.com/ShinMegamiBoson/lookatmyquant at
 64716075), and src/quant/trellis_tables.inc holds its fitted value tables
-(cache/codes/trellis_L12_k{1,2,3,4}_T256_s0_ema.pt) as float32. LookAtMyQuant
-is licensed under the MIT License:
+(cache/codes/trellis_L12_k{1,2,3,4}_T256_s0_ema.pt) as float32.
+src/quant/fit_plan.c, src/quant/fit_proxy.c, src/quant/fit_sens.c,
+tools/fit_knapsack_ref.py and tools/fit_priors.py port LookAtMyQuant's
+knapsack allocation and read its measurement files (compiler.py: knapsack,
+price, allocate, fill_predictions; at 12c8f4b), and tests/fit_knapsack_gen.h,
+src/quant/fit_priors.inc and tools/fit_priors_smollm2_360m.txt derive from its
+published measurements (results/batch/ccSensL*.json, ccSensEmbKv.json).
+LookAtMyQuant is licensed under the MIT License:
 
   MIT License
 

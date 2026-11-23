@@ -254,6 +254,7 @@ set(CORE_SOURCES
     src/quant/gguf_write.c
     src/quant/imatrix.c
     src/quant/requant.c
+    src/quant/fit_plan.c
     src/quant/imatrix_collect.c
     src/core/hardware_profile.c
     src/core/bw_cache.c
