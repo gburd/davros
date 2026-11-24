@@ -26,7 +26,8 @@
  *      further from the F32 reference than the CPU's own 8-bit path;
  *   9. batch invariance as far as cu_model_same_kernel_rows says (16
  *      rows on the Q8_0 path, 7 where cuBLAS takes 8): a row's logits
- *      in S-row steps have the bits of its logits in 1-row steps;
+ *      in S-row steps have the bits of its logits in 1-row steps, and
+ *      the Q8_0 GEMV on int8 tensor cores has the bits of the dp4a one;
  *  10. a device limited to 16 KiB of shared memory per block, which the
  *      tensor-core prompt attention does not fit: prompts fall back to
  *      the one-row attention kernel;
@@ -449,6 +450,22 @@ static void batch_invariance(CuDev *d, const LoadedModel *M) {
     printf("  batch invariance: %d-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d bit-identical\n",
            S, worst, exact, S * P);
     TEST_ASSERT(exact == S * P, "batch invariance: S-row and 1-row steps give the same bits");
+    /* The Q8_0 GEMV's two kernels (dp4a, int8 tensor cores) at one row. */
+    int prev = cu_gemv_q8_mma_rows(1);
+    if (cu_gemv_q8_mma_rows(-1) == 1) {
+        int same = 0;
+        for (int p = 0; p < P; p++) {
+            int t = 1 + 11 * p, s = 0;
+            unsigned char w1 = 1;
+            TEST_ASSERT(fwd(g, &t, &p, &s, &w1, 1, one) == 0, "gpu 1-row step on tensor cores");
+            same += memcmp(one, all + (size_t)p * S * V, (size_t)V * sizeof(float)) == 0;
+        }
+        printf("  Q8_0 GEMV on tensor cores at 1 row: %d/%d bit-identical to dp4a\n", same, P);
+        TEST_ASSERT(same == P, "Q8_0 GEMV: tensor cores and dp4a give the same bits");
+    } else {
+        printf("  (no int8 tensor-core GEMV on this device) skipped\n");
+    }
+    cu_gemv_q8_mma_rows(prev > 0 ? prev : 0);
     free(all); free(one);
     cu_model_free(g);
 }

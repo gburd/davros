@@ -43,8 +43,15 @@ int cu_gemv(void *st, const void *w, int wt, const float *x, float *out, int n, 
  * even, as the CPU's tn_quantize_q8_0_act) into xq: [rows][n] int8, then
  * [rows][n / 32] float scales. */
 int cu_quant_q8(void *st, const float *x, void *xq, int n, int rows);
-/* cu_gemv for Q8_0 weights on cu_quant_q8 activations (integer dots). */
+/* cu_gemv for Q8_0 weights on cu_quant_q8 activations (integer dots):
+ * dp4a for few rows, int8 tensor cores from cu_gemv_q8_mma_rows rows on
+ * (compute 8.0 and newer). Both give the same bits, so a row's output
+ * does not depend on the step's row count. */
 int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d, int rows, int acc);
+/* Tests: sets the fewest rows that take the tensor cores (0: never; < 0
+ * leaves it) and returns the previous setting (-1: not set yet). A device
+ * without the kernel stays at 0. */
+int cu_gemv_q8_mma_rows(int min_rows);
 /* Rows [j0, j0 + nrows) of weight w as [nrows][n] half into dst. */
 int cu_dequant_f16(void *st, const void *w, int wt, int n, int d, int j0, int nrows, void *dst);
 /* f32 [count] -> half [count] (activations for cuBLAS), saturated to

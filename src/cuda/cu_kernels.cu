@@ -7,6 +7,7 @@
 #include "cuda/cu_kernels.h"
 
 #include <cuda_fp16.h>
+#include <atomic>
 #include <mutex>
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -319,6 +320,112 @@ gemv_q8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, flo
     }
 }
 
+/*
+ * The same product on int8 tensor cores (2026-11-24): mma.sync m16n8k32,
+ * a block of 16 weight rows by up to 8 (NT 1) or 16 (NT 2) input rows,
+ * one 32-element Q8_0 block per k step. Its result has the bits of
+ * gemv_q8_kernel's, so the two may be mixed by row count without changing
+ * any row's output (batch invariance, same_kernel_rows): a block's integer
+ * dot is exact in any order of its 32 products, and the float sums keep
+ * gemv_q8_kernel's order. That order, for each output, is 32 partials
+ * (partial c: blocks c, c + 32, ... ascending, each added as
+ * fma(dot, w scale * x scale, partial)), then the xor tree over partials
+ * c ^ 16, ^ 8, ^ 4, ^ 2, ^ 1 that its lane butterfly forms. Here warp w of
+ * the 8 owns partials w, w + 8, w + 16 and w + 24, combines the first two
+ * tree levels in registers and the last three through shared memory.
+ *
+ * Lane l's k slots in a fragment are bytes 8 (l % 4) .. + 7 of the block
+ * (a0/b0 the first four, a2/b1 the next) rather than the PTX order: the
+ * same permutation on both sides, so each lane loads 8 contiguous bytes
+ * per row.
+ */
+#define Q8M_WARPS 8
+
+static __device__ __forceinline__ void mma_s8(int d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void)d; (void)a; (void)b0; (void)b1;
+#endif
+}
+
+template <int NT>
+__global__ void __launch_bounds__(Q8M_WARPS * 32)
+gemv_q8_mma_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, float *__restrict__ out, int n,
+                   int d, int rows, int rows_all, int r0, int acc) {
+    __shared__ float red[Q8M_WARPS][16][8 * NT];
+    int lane = threadIdx.x & 31, wi = threadIdx.x >> 5, qr = lane >> 2, q4 = lane & 3;
+    int j0 = blockIdx.x * 16, nb = n / 32;
+    const __half *wsc = (const __half *)(w + (size_t)d * n);
+    const float *xsc = (const float *)(xq + (size_t)rows_all * n) + (size_t)r0 * (n / 32);
+    const int8_t *xr = xq + (size_t)r0 * n;
+    int ja = min(j0 + qr, d - 1), jb = min(j0 + qr + 8, d - 1);
+    const uint8_t *wa = w + (size_t)ja * n + q4 * 8, *wb = w + (size_t)jb * n + q4 * 8;
+    /* B: input row nt * 8 + qr (zeros past rows); C: input rows
+     * nt * 8 + 2 q4 and + 1. */
+    const int8_t *xb[NT];
+    int xok[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        int r = t * 8 + qr;
+        xok[t] = r < rows;
+        xb[t] = xr + (size_t)(xok[t] ? r : 0) * n + q4 * 8;
+    }
+    /* acc[c][t][i]: partial wi + 8 c, n tile t, C element i. */
+    float v[4][NT][4];
+#pragma unroll
+    for (int c = 0; c < 4; c++)
+#pragma unroll
+        for (int t = 0; t < NT; t++) v[c][t][0] = v[c][t][1] = v[c][t][2] = v[c][t][3] = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int b = b0 + wi + 8 * c;
+            if (b >= nb) continue;   /* warp-uniform */
+            uint2 ua = __ldg((const uint2 *)(wa + (size_t)b * 32)), ub = __ldg((const uint2 *)(wb + (size_t)b * 32));
+            uint32_t a[4] = { ua.x, ub.x, ua.y, ub.y };
+            float sa = __half2float(__ldg(wsc + (size_t)ja * nb + b)), sb = __half2float(__ldg(wsc + (size_t)jb * nb + b));
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                uint2 ux = xok[t] ? __ldg((const uint2 *)(xb[t] + (size_t)b * 32)) : make_uint2(0, 0);
+                int dd[4] = { 0, 0, 0, 0 };
+                mma_s8(dd, a, ux.x, ux.y);
+                int rc = t * 8 + q4 * 2;
+                float x0 = rc < rows ? __ldg(xsc + (size_t)rc * nb + b) : 0.0f;
+                float x1 = rc + 1 < rows ? __ldg(xsc + (size_t)(rc + 1) * nb + b) : 0.0f;
+                v[c][t][0] = __fmaf_rn((float)dd[0], __fmul_rn(sa, x0), v[c][t][0]);
+                v[c][t][1] = __fmaf_rn((float)dd[1], __fmul_rn(sa, x1), v[c][t][1]);
+                v[c][t][2] = __fmaf_rn((float)dd[2], __fmul_rn(sb, x0), v[c][t][2]);
+                v[c][t][3] = __fmaf_rn((float)dd[3], __fmul_rn(sb, x1), v[c][t][3]);
+            }
+        }
+    }
+    /* Tree levels ^16 (partials wi + 8c and wi + 8c + 16: c and c + 2)
+     * and ^8 (c 0 and 1), then the warps' sums meet in shared memory. */
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float x = (v[0][t][i] + v[2][t][i]) + (v[1][t][i] + v[3][t][i]);
+            red[wi][qr + (i >> 1) * 8][t * 8 + q4 * 2 + (i & 1)] = x;
+        }
+    __syncthreads();
+    for (int e = threadIdx.x; e < 16 * 8 * NT; e += blockDim.x) {
+        int jr = e / (8 * NT), rc = e % (8 * NT), j = j0 + jr;
+        if (rc >= rows || j >= d) continue;
+        float q[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) q[k] = red[k][jr][rc];
+        /* ^4, ^2, ^1 over the warps. */
+        float x = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+        float *o = out + (size_t)(r0 + rc) * d + j;
+        *o = acc ? *o + x : x;
+    }
+}
+
 /* Weight rows per warp by input rows (DAVROS_CU_Q8_WR="a,b,c,d,e" for
  * R = 1, 2, 4, 8, 16 overrides, each 1, 2 or 4: tuning). */
 static int g_q8_wr[5] = { 1, 4, 4, 1, 2 };   /* L4 sweep, SmolLM2-1.7B, 2026-11-21 */
@@ -343,15 +450,47 @@ static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8
     else gemv_q8_kernel<R, 4><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
 }
 
+/* Fewest rows of a chunk that take gemv_q8_mma_kernel (0: never), where
+ * the device runs it (compute 8.0 on); DAVROS_CU_Q8_MMA overrides
+ * (tuning). */
+#define Q8_MMA_ROWS_DEFAULT 5
+static std::atomic<int> g_q8_mma_rows{ -1 };
+
+static int q8_mma_usable(void) {
+    cudaFuncAttributes fa;
+    int ok = cudaFuncGetAttributes(&fa, gemv_q8_mma_kernel<1>) == cudaSuccess && fa.binaryVersion >= 80;
+    (void)cudaGetLastError();
+    return ok;
+}
+
+extern "C" int cu_gemv_q8_mma_rows(int min_rows) {
+    int prev = g_q8_mma_rows.load();
+    if (min_rows >= 0) g_q8_mma_rows.store(min_rows > 0 && q8_mma_usable() ? min_rows : 0);
+    return prev;
+}
+
+static void q8_once(void) {
+    q8_wr_read();
+    const char *e = getenv("DAVROS_CU_Q8_MMA");
+    int v = e && *e ? atoi(e) : Q8_MMA_ROWS_DEFAULT;
+    int expect = -1;   /* a test's setting stands */
+    g_q8_mma_rows.compare_exchange_strong(expect, v > 0 && q8_mma_usable() ? v : 0);
+}
+
 extern "C" int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d, int rows, int acc) {
     static std::once_flag once;   /* two devices' threads may get here at once */
-    std::call_once(once, q8_wr_read);
+    std::call_once(once, q8_once);
     const uint8_t *wb = (const uint8_t *)w;
     const int8_t *x = (const int8_t *)xq;
+    int mma_from = g_q8_mma_rows.load();
     for (int r0 = 0; r0 < rows; r0 += CU_GEMV_MAX_ROWS) {
         int nr = rows - r0 < CU_GEMV_MAX_ROWS ? rows - r0 : CU_GEMV_MAX_ROWS;
         cudaStream_t s = ST(st);
-        if (nr == 1) gemv_q8_launch<1>(g_q8_wr[0], s, wb, x, out, n, d, nr, rows, r0, acc);
+        if (mma_from > 0 && nr >= mma_from) {
+            dim3 g((unsigned)((d + 15) / 16)), b(Q8M_WARPS * 32);
+            if (nr <= 8) gemv_q8_mma_kernel<1><<<g, b, 0, s>>>(wb, x, out, n, d, nr, rows, r0, acc);
+            else gemv_q8_mma_kernel<2><<<g, b, 0, s>>>(wb, x, out, n, d, nr, rows, r0, acc);
+        } else if (nr == 1) gemv_q8_launch<1>(g_q8_wr[0], s, wb, x, out, n, d, nr, rows, r0, acc);
         else if (nr == 2) gemv_q8_launch<2>(g_q8_wr[1], s, wb, x, out, n, d, nr, rows, r0, acc);
         else if (nr <= 4) gemv_q8_launch<4>(g_q8_wr[2], s, wb, x, out, n, d, nr, rows, r0, acc);
         else if (nr <= 8) gemv_q8_launch<8>(g_q8_wr[3], s, wb, x, out, n, d, nr, rows, r0, acc);
