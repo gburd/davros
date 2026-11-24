@@ -1,13 +1,20 @@
 CC      ?= gcc
 CXX     ?= g++
-# On macOS, _DARWIN_C_SOURCE unlocks sysconf constants (e.g. _SC_NPROCESSORS_ONLN)
-# without conflicting with strict C99 mode.
+# Feature macros per OS. Every TU builds with -D_POSIX_C_SOURCE=200809L, which
+# hides the BSD/system extensions some files use (sysconf's _SC_NPROCESSORS_ONLN,
+# strcasestr, flock): each OS has its own macro to show them again without
+# leaving strict C99.
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 ifeq ($(UNAME_S),Darwin)
-    DARWIN_DEFS = -D_DARWIN_C_SOURCE
+    OS_DEFS = -D_DARWIN_C_SOURCE
+else ifeq ($(UNAME_S),FreeBSD)
+    # _XOPEN_SOURCE: libc++ headers use isascii(), an XSI function.
+    OS_DEFS = -D__BSD_VISIBLE=1 -D_XOPEN_SOURCE=700
+else ifeq ($(UNAME_S),SunOS)
+    OS_DEFS = -D__EXTENSIONS__
 else
-    DARWIN_DEFS =
+    OS_DEFS =
 endif
 # -MMD -MP: emit build/**.d header-dependency files (included at the bottom)
 # so editing a header rebuilds every object that includes it. 2026-10-18:
@@ -15,8 +22,8 @@ endif
 # inside ServerConfig) left stale objects with the old layout linked into the
 # binary/tests — caught as an ASan SEGV reading a shifted field offset.
 DEPFLAGS        = -MMD -MP
-CFLAGS_COMMON   = -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200809L $(DARWIN_DEFS) $(DEPFLAGS)
-CXXFLAGS_COMMON = -std=c++17 -Wall -Wextra -Iinclude -D_POSIX_C_SOURCE=200809L $(DARWIN_DEFS) $(DEPFLAGS)
+CFLAGS_COMMON   = -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200809L $(OS_DEFS) $(DEPFLAGS)
+CXXFLAGS_COMMON = -std=c++17 -Wall -Wextra -Iinclude -D_POSIX_C_SOURCE=200809L $(OS_DEFS) $(DEPFLAGS)
 # Version string baked into the binary (overridable; derived from git by default).
 # Used by --version and the startup banner; a #ifndef fallback in main.c covers
 # builds where it is not passed (e.g. plain `make debug`).
@@ -64,6 +71,13 @@ ifeq ($(UNAME_S),Linux)
 LDL = -ldl
 endif
 LDFLAGS += $(LDL)
+# POSIX timers (timer_create) live in librt on FreeBSD; illumos puts the
+# socket API in libsocket and libnsl.
+ifeq ($(UNAME_S),FreeBSD)
+LDFLAGS += -lrt
+else ifeq ($(UNAME_S),SunOS)
+LDFLAGS += -lrt -lsocket -lnsl
+endif
 
 # ── Portable distribution build (`make dist`) ──────────────────────────────
 # One binary that runs on any x86-64-v2 (~2009+) CPU yet lights up AVX2 /

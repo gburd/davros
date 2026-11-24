@@ -110,6 +110,11 @@ typedef struct { const char *dir; const char *path; int status; char resp[1 << 1
 static void disk_serve(DiskCase *dc) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { dc->status = -1; return; }
+    /* The whole response is written before it is read: the pair must hold
+     * it (FreeBSD's default is 64 KiB, Linux's about 200 KiB). */
+    int buf = 1 << 19;
+    (void)setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+    (void)setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
     ServerConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.static_dir = (char *)dc->dir;

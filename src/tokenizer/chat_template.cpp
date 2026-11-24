@@ -15,7 +15,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cctype>
 #include <climits>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -162,6 +164,66 @@ static size_t tn_rfind(const std::string& hay, const std::string& nee, size_t en
     std::string h(hay.rbegin() + (long)(hay.size() - end), hay.rend()), n(nee.rbegin(), nee.rend());
     size_t p = tn_find(h, n);
     return p == std::string::npos ? p : end - p - nee.size();
+}
+
+/* Parses a double from [first, last) with std::from_chars's grammar: an
+ * optional '-', then decimal digits with an optional fraction and exponent,
+ * "inf"/"infinity" or "nan" (case-insensitive, nan with an optional
+ * "(chars)"); no leading '+', whitespace or hex.  Returns the end of the
+ * number, or nullptr when there is none or it is out of range (overflow, or
+ * nonzero digits that round to zero), the cases from_chars reports as errors.
+ *
+ * Not from_chars itself: FreeBSD's libc++ (and others before LLVM 20) deletes
+ * the floating-point overloads.  strtod does the conversion, correctly rounded
+ * on every libc davros builds on, and the scan above fixes the extent so its
+ * wider grammar (hex, "+", whitespace) never applies.  The decimal point is
+ * swapped for the current locale's so a setlocale() elsewhere cannot change
+ * what a template's numbers mean. */
+static const char* tn_parse_double(const char* first, const char* last, double* out) {
+    const char* p = first;
+    if (p < last && *p == '-') p++;
+    auto word = [&](const char* w) {
+        size_t n = strlen(w);
+        if ((size_t)(last - p) < n) return false;
+        for (size_t i = 0; i < n; i++)
+            if (std::tolower((unsigned char)p[i]) != w[i]) return false;
+        p += n;
+        return true;
+    };
+    bool nonzero = false, special = false;
+    if (word("infinity") || word("inf")) {
+        special = true;
+    } else if (word("nan")) {
+        special = true;
+        const char* q = p;
+        if (q < last && *q == '(') {
+            q++;
+            while (q < last && (std::isalnum((unsigned char)*q) || *q == '_')) q++;
+            if (q < last && *q == ')') p = q + 1;
+        }
+    } else {
+        int digits = 0;
+        for (; p < last && *p >= '0' && *p <= '9'; p++, digits++) nonzero |= *p != '0';
+        if (p < last && *p == '.')
+            for (p++; p < last && *p >= '0' && *p <= '9'; p++, digits++) nonzero |= *p != '0';
+        if (digits == 0) return nullptr;
+        if (p < last && (*p == 'e' || *p == 'E')) {
+            const char* q = p + 1;
+            if (q < last && (*q == '+' || *q == '-')) q++;
+            if (q < last && *q >= '0' && *q <= '9') {
+                while (q < last && *q >= '0' && *q <= '9') q++;
+                p = q;
+            }
+        }
+    }
+    std::string buf(first, p);
+    const char* dp = localeconv()->decimal_point;
+    size_t dot = buf.find('.');
+    if (!special && dot != std::string::npos && dp && strcmp(dp, ".") != 0) buf.replace(dot, 1, dp);
+    double d = strtod(buf.c_str(), nullptr);
+    if (!special && (std::isinf(d) || (d == 0 && nonzero))) return nullptr;
+    *out = d;
+    return p;
 }
 
 static bool is_space_ch(unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
@@ -636,7 +698,7 @@ struct JsonParser {
             if (!isf && std::from_chars(s0, p, iv).ec == std::errc()) v = Value(iv);
             else {
                 double d = 0;
-                if (std::from_chars(s0, p, d).ec != std::errc()) bad("bad number");
+                if (!tn_parse_double(s0, p, &d)) bad("bad number");
                 v = Value(d);
             }
         } else bad("unexpected character");
@@ -871,7 +933,7 @@ static std::vector<Token> lex(const std::string& src_in) {
                 Token k; k.pos = (long)(at - base);
                 if (isf) {
                     k.type = TK::Float;
-                    if (std::from_chars(num.data(), num.data() + num.size(), k.fv).ec != std::errc())
+                    if (!tn_parse_double(num.data(), num.data() + num.size(), &k.fv))
                         fail("bad number", k.pos);
                 } else {
                     k.type = TK::Int;
@@ -2132,8 +2194,7 @@ static Value apply_filter(const std::string& f, const Value& v, const Args& a, l
             auto r = std::from_chars(b0, s.data() + s.size(), x);
             if (r.ec == std::errc() && r.ptr == s.data() + s.size()) return Value(x);
             double d;
-            auto r2 = std::from_chars(b0, s.data() + s.size(), d);
-            if (r2.ec == std::errc() && r2.ptr == s.data() + s.size() && std::isfinite(d) && std::fabs(d) < 9.2e18)
+            if (tn_parse_double(b0, s.data() + s.size(), &d) == s.data() + s.size() && std::isfinite(d) && std::fabs(d) < 9.2e18)
                 return Value((long long)d);
         }
         return Value(def);
@@ -2144,8 +2205,7 @@ static Value apply_filter(const std::string& f, const Value& v, const Args& a, l
         if (v.is_str()) {
             std::string s = tn_strip(v.s, nullptr, true, true);
             double d;
-            auto r = std::from_chars(s.data(), s.data() + s.size(), d);
-            if (r.ec == std::errc() && r.ptr == s.data() + s.size()) return Value(d);
+            if (tn_parse_double(s.data(), s.data() + s.size(), &d) == s.data() + s.size()) return Value(d);
         }
         return b[0] ? *b[0] : Value(0.0);
     }
