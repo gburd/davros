@@ -470,7 +470,7 @@ int fit_file_check(const char *path, uint64_t key, FitFileInfo *out) {
     uint64_t end = 0;
     for (uint64_t i = 0; i < h.n_tensors; i++) {
         if (!h.tensors[i].data) {
-            snprintf(out->why, sizeof(out->why), "tensor %s lies past the end (truncated?)",
+            snprintf(out->why, sizeof(out->why), "tensor %.120s lies past the end (truncated?)",
                      h.tensors[i].name);
             goto done;
         }

@@ -103,6 +103,8 @@ static void paley_rows(const TrRhtPlan *pl, float *x, float *tmp, int simd) {
             if (simd)
                 for (; j + 4 <= p; j += 4)
                     vst1q_f32(tmp + j, vfmaq_n_f32(vld1q_f32(tmp + j), vld1q_f32(b + j), r));
+#else
+            (void)simd;
 #endif
             for (; j < p; j++) tmp[j] += b[j] * r;
         }

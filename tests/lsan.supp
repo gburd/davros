@@ -1,0 +1,8 @@
+# LeakSanitizer suppressions for `make test`.
+#
+# libxtc's per-thread at-exit list hangs off a pthread key.  The main thread
+# never exits through pthread_exit, so the node is live at process exit,
+# reachable only through thread-specific data.  LSan scans TSD as a root on
+# x86-64 and aarch64 but not on riscv64 (gcc 15 and clang 21, 2026-11-24:
+# a five-line pthread_setspecific(malloc()) program reports a leak there).
+leak:__os_thread_atexit

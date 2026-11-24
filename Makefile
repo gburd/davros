@@ -16,6 +16,14 @@ else ifeq ($(UNAME_S),SunOS)
 else
     OS_DEFS =
 endif
+# The host's ISA.  gcc and clang have no -march=native on RISC-V: build for
+# RV64GC, which every riscv64 Linux runs, and let the vector kernels (their
+# own -march below) be chosen at run time.
+ifeq ($(UNAME_M),riscv64)
+    MARCH_NATIVE = -march=rv64gc
+else
+    MARCH_NATIVE = -march=native
+endif
 # -MMD -MP: emit build/**.d header-dependency files (included at the bottom)
 # so editing a header rebuilds every object that includes it. 2026-10-18:
 # without this, adding a field to a struct embedded elsewhere (GenerationParams
@@ -37,14 +45,14 @@ ifdef DAVROS_UPDATE_REPO
 DAVROS_VERSION_DEF += -DDAVROS_UPDATE_REPO=$(DAVROS_UPDATE_REPO)
 endif
 
-CFLAGS_RELEASE   = $(CFLAGS_COMMON)   -O3 -march=native -DNDEBUG $(DAVROS_VERSION_DEF)
-CFLAGS_DEBUG     = $(CFLAGS_COMMON)   -g -O0 -march=native -fsanitize=address -fsanitize=undefined -fno-sanitize-recover=undefined
-CXXFLAGS_RELEASE = $(CXXFLAGS_COMMON) -O3 -march=native -DNDEBUG $(DAVROS_VERSION_DEF)
-CXXFLAGS_DEBUG   = $(CXXFLAGS_COMMON) -g -O0 -march=native -fsanitize=address -fsanitize=undefined -fno-sanitize-recover=undefined
+CFLAGS_RELEASE   = $(CFLAGS_COMMON)   -O3 $(MARCH_NATIVE) -DNDEBUG $(DAVROS_VERSION_DEF)
+CFLAGS_DEBUG     = $(CFLAGS_COMMON)   -g -O0 $(MARCH_NATIVE) -fsanitize=address -fsanitize=undefined -fno-sanitize-recover=undefined
+CXXFLAGS_RELEASE = $(CXXFLAGS_COMMON) -O3 $(MARCH_NATIVE) -DNDEBUG $(DAVROS_VERSION_DEF)
+CXXFLAGS_DEBUG   = $(CXXFLAGS_COMMON) -g -O0 $(MARCH_NATIVE) -fsanitize=address -fsanitize=undefined -fno-sanitize-recover=undefined
 # TSan is incompatible with ASan/UBSan in the same binary, so it gets its own
 # variant (-O1: TSan docs recommend >-O0 for usable performance under load).
-CFLAGS_TSAN      = $(CFLAGS_COMMON)   -g -O1 -march=native -fsanitize=thread
-CXXFLAGS_TSAN    = $(CXXFLAGS_COMMON) -g -O1 -march=native -fsanitize=thread
+CFLAGS_TSAN      = $(CFLAGS_COMMON)   -g -O1 $(MARCH_NATIVE) -fsanitize=thread
+CXXFLAGS_TSAN    = $(CXXFLAGS_COMMON) -g -O1 $(MARCH_NATIVE) -fsanitize=thread
 LDFLAGS_TSAN     = -pthread -lm -fsanitize=thread $(LDL)
 # Coverage: instruments $(LIB_OBJS) only (via `test:`'s own default CFLAGS,
 # same trick as TSan) -- the individual tests/*.c driver files still compile
@@ -56,8 +64,8 @@ LDFLAGS_TSAN     = -pthread -lm -fsanitize=thread $(LDL)
 # (non-atomic) counter updates race and corrupt into negative counts under
 # real concurrent execution (confirmed: lcov "Unexpected negative count"
 # on thread_pool.c without this flag).
-CFLAGS_COVERAGE   = $(CFLAGS_COMMON)   -g -O0 -march=native --coverage -fprofile-update=atomic
-CXXFLAGS_COVERAGE = $(CXXFLAGS_COMMON) -g -O0 -march=native --coverage -fprofile-update=atomic
+CFLAGS_COVERAGE   = $(CFLAGS_COMMON)   -g -O0 $(MARCH_NATIVE) --coverage -fprofile-update=atomic
+CXXFLAGS_COVERAGE = $(CXXFLAGS_COMMON) -g -O0 $(MARCH_NATIVE) --coverage -fprofile-update=atomic
 LDFLAGS = -pthread -lm
 # Function names in libxtc's crash-dump backtrace (backtrace_symbols names
 # only symbols in the dynamic table: extern functions; static ones stay
@@ -296,7 +304,7 @@ all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(
 # ternary_matmul_packed_avx_vnni.o) or a gcc->clang switch on the same variant
 # silently reused objects built for the other configuration.
 BUILD_STAMP := build/.variant
-HOST_ISA := $(shell $(CC) -march=native -dM -E - </dev/null 2>/dev/null | \
+HOST_ISA := $(shell $(CC) $(MARCH_NATIVE) -dM -E - </dev/null 2>/dev/null | \
 	grep -E '__(AVX|SSE|FMA|F16C|BMI|AMX|ARM_FEATURE)' | sort | cksum | cut -d' ' -f1)
 VARIANT_ID = $(1) cc=$(notdir $(CC)) cxx=$(notdir $(CXX)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) cuda=$(CUDA) \
 	sched=$(XTC_SCHED_POLICY) tls=$(TLS_ON) io=$(XTC_IO_BACKEND)
@@ -633,7 +641,8 @@ test:
 
 run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD))
 	@echo "=== Running tests ==="
-	@for t in $(TEST_BINS); do echo "--- $$t ---"; $$t || exit 1; done
+	@for t in $(TEST_BINS); do echo "--- $$t ---"; \
+	    LSAN_OPTIONS="suppressions=$(CURDIR)/tests/lsan.supp:$$LSAN_OPTIONS" $$t || exit 1; done
 	@echo "=== All tests passed ==="
 
 # TS-5.3: TSan run, scoped to the highest-value concurrency surfaces (thread
@@ -838,9 +847,9 @@ clean:
 #
 # Note: pgo-run requires models/bitnet-b1.58-2B-4T.bin to be present.
 
-CFLAGS_PGO_GEN  = $(CFLAGS_COMMON) -O3 -march=native -DNDEBUG \
+CFLAGS_PGO_GEN  = $(CFLAGS_COMMON) -O3 $(MARCH_NATIVE) -DNDEBUG \
                   -fprofile-generate=pgo_profiles
-CFLAGS_PGO_USE  = $(CFLAGS_COMMON) -O3 -march=native -DNDEBUG \
+CFLAGS_PGO_USE  = $(CFLAGS_COMMON) -O3 $(MARCH_NATIVE) -DNDEBUG \
                   -fprofile-use=pgo_profiles -fprofile-correction \
                   -flto=auto -fno-fat-lto-objects
 LDFLAGS_LTO     = $(LDFLAGS) -flto=auto

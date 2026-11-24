@@ -25,7 +25,11 @@ static int reserve_blocks(int fd, off_t bytes) {
     }
     return ftruncate(fd, bytes) == 0 ? 0 : errno;
 #else
-    return posix_fallocate(fd, 0, bytes);
+    int rc = posix_fallocate(fd, 0, bytes);
+    /* ZFS (FreeBSD, illumos) refuses to preallocate: copy-on-write cannot
+     * promise the blocks ahead of a write anyway.  Size the file instead. */
+    if (rc == EOPNOTSUPP || rc == EINVAL) return ftruncate(fd, bytes) == 0 ? 0 : errno;
+    return rc;
 #endif
 }
 

@@ -194,6 +194,7 @@ int main(int argc, char **argv) {
     printf("\nStage 4: Vision Projector (MLP %d → %d)\n", VISION_DIM, LLM_DIM);
 
     VisionProjector proj;
+    memset(&proj, 0, sizeof(proj));   /* scale_factor 0: the 2-layer MLP */
     proj.vision_dim = VISION_DIM;
     proj.llm_dim    = LLM_DIM;
     proj.hidden_dim = LLM_DIM;   /* standard: hidden_dim == llm_dim */

@@ -34,9 +34,9 @@ static uint16_t f32_to_fp16(float f) {
     uint32_t exp   = ((u >> 23) & 0xFF);
     uint32_t mant  = u & 0x7FFFFF;
     if (exp >= 143) return (uint16_t)(sign | 0x7BFF);
-    /* Below the smallest normal half (2^-14) the 112 bias would wrap the
-     * exponent into the inf/NaN range: flush to zero. */
-    if (exp <= 112) return (uint16_t)sign;
+    if (exp <= 102) return (uint16_t)sign;
+    /* Below fp16's normal range: a subnormal (truncated), not exp - 112 < 0. */
+    if (exp <= 112) return (uint16_t)(sign | ((mant | 0x800000) >> (126 - exp)));
     return (uint16_t)(sign | ((exp - 112) << 10) | (mant >> 13));
 }
 
