@@ -97,8 +97,6 @@ static void jb_str_unmarked(JsonBuf *jb, const char *s, size_t n, const char *fr
         else t[o++] = s[i++];
     }
     t[o] = '\0';
-    /* jb_str stops at a NUL; JSON strings here hold none (json_value keeps
-     * an escaped \u0000, which no reference request carries). */
     jb_str(jb, t);
     free(t);
 }
@@ -300,6 +298,14 @@ static const char *so_options(SystemOneJob *sj, const char *id, SoQuestion *q, c
     return NULL;
 }
 
+/* 1 when a string anywhere in v (keys too) holds a NUL byte. */
+static int has_nul(const JsonValue *v) {
+    if (v->type == JV_STR) return strlen(v->s) != v->len;
+    for (int i = 0; (v->type == JV_ARR || v->type == JV_OBJ) && i < v->n; i++)
+        if (has_nul(&v->v[i])) return 1;
+    return 0;
+}
+
 /* One question: its type, options, and prompt. Returns NULL or why. */
 static const char *so_question(const ApiContext *ctx, SystemOneJob *sj, SoQuestion *q, const char *id,
                                const JsonValue *qv, const JsonValue *state) {
@@ -332,6 +338,9 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
     const JsonValue *qs = json_value_get(root, "questions");
     const JsonValue *files[2] = { json_value_get(root, "files"), json_value_get(root, "images") };
     if (!bad && (!state || state->type == JV_NULL)) bad = "\"state\" must be provided";
+    /* shortcut: the rendered prompt is a C string, so a U+0000 in the
+     * request is refused; llama.cpp keeps it as a character. */
+    if (!bad && (has_nul(state) || (qs && has_nul(qs)))) bad = "strings must not contain U+0000";
     if (!bad && (!qs || qs->type != JV_OBJ || qs->n == 0)) bad = "\"questions\" must be a non-empty object";
     if (!bad && qs->n > SYSTEMONE_MAX_QUESTIONS) bad = "too many questions (at most 64)";
     for (int i = 0; !bad && i < 2; i++)

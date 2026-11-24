@@ -215,6 +215,22 @@
   }
  ],
  [
+  200,
+  {
+   "model": "/scratch/davros/models/w4enc/typed-decisions-f32.gguf",
+   "answers": {
+    "q": {
+     "type": "noul",
+     "noul": 0.26916053070841517
+    }
+   },
+   "usage": {
+    "input_tokens": 44,
+    "output_tokens": 0
+   }
+  }
+ ],
+ [
   400,
   {
    "error": {

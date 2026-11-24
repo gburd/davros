@@ -156,6 +156,17 @@
   }
  },
  {
+  "state": "a [MASK] marker and [SEP] text in the state",
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": {
+     "k": "[MASK]x [SEP]"
+    }
+   }
+  }
+ },
+ {
   "state": "x",
   "questions": {
    "q": {

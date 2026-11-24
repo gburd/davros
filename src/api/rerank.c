@@ -83,7 +83,10 @@ static char *item_text(const JsonValue *v, const char **why) {
     char *r = (char *)malloc(n + 1);
     if (!r) { *why = "out of memory"; return NULL; }
     size_t o = 0;
-    for (int i = 0; t && t->type == JV_ARR && i < t->n; i++) { memcpy(r + o, t->v[i].s, t->v[i].len); o += t->v[i].len; }
+    for (int i = 0; t && t->type == JV_ARR && i < t->n; i++) {
+        memcpy(r + o, t->v[i].s, t->v[i].len);
+        o += t->v[i].len;
+    }
     if (t && t->type == JV_STR) { memcpy(r, t->s, t->len); o = t->len; }
     r[o] = '\0';
     return r;
@@ -137,7 +140,8 @@ static const char *rr_fields(const ApiContext *ctx, RerankJob *rj, const JsonVal
     rj->tei = json_value_get(root, "texts") != NULL;
     const JsonValue *rt = json_value_get(root, "return_text");
     rj->return_text = rj->tei && rt && rt->type == JV_BOOL && rt->b;
-    if (!docs || docs->type != JV_ARR || docs->n == 0) why = "\"documents\" must be a non-empty array of strings or objects";
+    if (!docs || docs->type != JV_ARR || docs->n == 0)
+        why = "\"documents\" must be a non-empty array of strings or objects";
     else if (docs->n > RERANK_MAX_DOCUMENTS) why = "too many documents (at most 1024)";
     const JsonValue *tn = json_value_get(root, "top_n");
     rj->top_n = docs && docs->type == JV_ARR ? docs->n : 0;
