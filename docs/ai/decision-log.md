@@ -4,6 +4,12 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-24 — Owner: track every coverage gap in the plan
+
+- Every capability davros lacks is listed in ROADMAP "What davros does not cover yet" with the
+  plan item that adds it; new items 3.20-3.26, 5.13-5.17 and Stage 4 items 5-6. Codeberg CI
+  (Stage 4 item 0) is set aside by the owner.
+
 ### 2026-11-24 — The fit mode
 
 - The proxy's role and depth priors are fitted to davros's own importance-weighted error

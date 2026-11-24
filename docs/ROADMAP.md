@@ -138,6 +138,34 @@ ds4 runs four families in seven fixed shapes, all MoE models with 42 GiB or more
 weights (ds4 report §2).
 It runs nothing davros runs today. davros, once 5.9 lands, should run ds4's models as well.
 
+### What davros does not cover yet, and where each is planned
+
+Everything below is missing today (2026-11-24); the right column is the plan item that adds
+it. "Not planned" is a decision, not a gap in this list.
+
+| Missing | Plan |
+|---|---|
+| Apple Metal; AMD HIP/ROCm; Intel SYCL/Level Zero | 5.3, 5.14 |
+| NPUs (Intel OpenVINO, AMD XDNA, Apple ANE) | 5.7 |
+| Several GPUs per model (layers over devices, tensor parallel); multi-host tensor parallel | 5.6 |
+| macOS, FreeBSD, illumos, riscv64 builds | Stage 4 items 1, 2, 4, 5 |
+| GPU paths on Windows and FreeBSD; Windows beyond the CPU with MSVC | Stage 4 items 3, 6 |
+| DeepSeek-V3/R1, Kimi-K2, GLM, Llama 4, Qwen3-Next, Gemma 1/3n/4, PhiMoE, Command-R, OLMo, Granite, Falcon, StarCoder2 | 5.9 (the cannot-run table above names each block) |
+| Mamba hybrids other than Nemotron-H (Falcon-H1, Granite-4, Zamba2, Jamba, RWKV, LFM2) | 5.9 (B17, B18) |
+| ModernBERT, rerankers, XLM-R and other encoders; laya's decision head | 5.13, 3.21, 3.22 |
+| Vision on `mmproj`; Whisper and audio | 5.16, 3.24 |
+| FP8, NVFP4, AWQ, GPTQ checkpoints; native IQ kernels; quantized KV on the GPU | 5.15 |
+| LoRA, steering, MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
+| `/v1/rerank`, `/v1/systemone`, audio endpoints | 3.21, 3.22, 3.24 |
+| HTTP keep-alive; a bind address for HTTPS off-host | 3.20 |
+| Regex/choice structured output; XGrammar-speed grammars | 3.23 |
+| An external KV-cache router; KV block events | 3.25 |
+| OTLP traces | 3.26 |
+| `davros eval` (capability regression harness); context-length speed sweep | 1.8, 1.9 |
+| `--fit-measure`; MoE in `--fit` and `--imatrix-collect` | 5.17 |
+| `--isolate-engine` (GPU driver in a child process) | 2.14 (libxtc report 21.5) |
+| Image generation; prefill/decode disaggregation across machines; TPUs; expert parallel | not planned |
+
 ## Done
 
 | Commit | Change |
@@ -587,6 +615,25 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     cost. Builds with OpenSSL when pkg-config finds it; release binaries ship without it and
     `--version` says which. Open: keep-alive, kTLS, and a bind-address option so HTTPS is useful
     off-host.)
+20. **HTTP keep-alive and `--host`.** Persistent connections (HTTP/1.1 keep-alive with a cap and
+    an idle deadline; a TLS session reused across requests) and a bind address (`--host`, with
+    `--api-key` required off loopback), so a client pays one handshake and HTTPS works off-host.
+    (S)
+21. **`/v1/rerank` and classifier heads.** Cross-encoder rerankers (bge-reranker, jina, gte,
+    Qwen3-Reranker) and sequence-classification heads on the encoder path, with llama.cpp's and
+    Cohere's request shapes; batched with other encoder work. Needs 5.13 for ModernBERT ones. (M)
+22. **Decision models and `/v1/systemone`** (laya, the owner's typed-decisions fine-tune; llama.cpp
+    `tools/server/server-decision.cpp`, TypeSafe API): the decision head on the encoder (5.13),
+    the `systemone` chat template, the typed-question request (choice, score, noul), refusal of
+    text generation. (M)
+23. **More structured output:** regex and choice constraints, and grammar compilation at the
+    speed of XGrammar's adaptive token masks for large vocabularies. (M)
+24. **Audio endpoints:** `/v1/audio/transcriptions` on Whisper (5.9, B22), then speech output if
+    a model family is added. (M, after B22)
+25. **An external KV-cache router interface:** KV block events (3.17 open) and a prefix-hash
+    API, so a router in front of several davros servers sends a request where its prefix is
+    cached (llm-d, SGLang router, Dynamo). (S–M)
+26. **OTLP export** of `xtc_trace` spans and request traces (2.15 open). (S)
 
 Not planned: prefill/decode disaggregation across machines (vLLM documents that it does not
 raise throughput; survey §1.1), expert parallel and elastic EP, TPU support. Splitting prefill
@@ -610,6 +657,10 @@ to follow.
    and MSVC), the console-control shutdown path, and a `CreateProcess` agent sandbox. Hosts:
    wina and wini. (M–L)
 4. riscv64 with RVV kernels for the hot quants. Hosts: rv and lixr (SpacemiT X1/A100). (M)
+5. macOS (arm64 and x86-64): the kqueue backend, the Accelerate-free CPU path, then Metal
+   (5.3, 5.14). (M)
+6. Each platform's GPU path: Vulkan on FreeBSD (nuc's Radeon) and Windows (Arc, wini/wixi), CUDA
+   on Windows, the NPU on wixi (5.7). (M)
 
 Solnix sparcv9 waits on the big-endian decision.
 
@@ -776,6 +827,22 @@ and a placement planner decides which device runs which layers and which rows.
     CPU-only runs): perplexity 19.2 against 23.4 at the Q2_K size on Llama-3.2-1B, decode 2.5x
     slower. Open: the fixed-size VRAM path on a large model and CUDA, MoE sources, the LDLQ
     encoder inside `--fit`, `--fit-measure`.)
+13. **Encoder families:** ModernBERT (pre-norm, bias-free, RoPE, alternating local/global
+    sliding attention with its own RoPE base, GeGLU or SwiGLU), the decision head of 3.22, and
+    rerankers (3.21); also XLM-R (bge-m3), Jina, NeoBERT, EuroBERT. Today the encoder runs
+    post-norm BERT and nomic-bert only; ModernBERT is refused. (M)
+14. **More GPU backends:** HIP/ROCm (from the CUDA sources), SYCL or Level Zero for Intel, and
+    Apple Metal (5.3). On every backend: LoRA, activation steering, quantized KV, MLA, Qwen3.5,
+    Mamba and the encoder path, which run on the CPU only today; MoE on CUDA. (L)
+15. **Quantized checkpoints and quant coverage:** FP8 (E4M3 with block or tensor scales),
+    NVFP4, AWQ and GPTQ checkpoints repacked at load (5.10); native kernels for the IQ types
+    (most are dequantized to F32 today); a quantized KV cache on the GPU. (M)
+16. **Multimodal beyond text:** vision on llama.cpp's `mmproj` projectors for Qwen2.5/3-VL,
+    Gemma 3, Pixtral and LLaVA (B21, replacing the old vision path); Whisper (B22); image
+    generation is not planned. (L)
+17. **`--fit-measure`:** davros's own per-tensor KL measurement (LookAtMyQuant's protocol) on the
+    CPU or GPU, cached next to the source, so the fit mode needs neither a GPU farm nor the
+    proxy; also MoE sources and the LDLQ encoder inside `--fit` (5.12 open). (M)
 
 Done so far: Vulkan first cut (2026-11-11, `--device vulkan`): dense attention models with
 F32/F16/Q8_0 weights, the whole forward pass on the device behind the batch core, one KV
