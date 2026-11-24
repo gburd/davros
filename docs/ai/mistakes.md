@@ -3,7 +3,21 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-23.
+> Last updated: 2026-11-24.
+
+### 2026-11-23 — fit priors fitted to the wrong error; an importance-aware Q2_K scored below Q3_K
+
+- wip/w3-fit: the proxy's first priors divided LookAtMyQuant's measured KL by *its* "rel err"
+  (the error of its incoherence-processed codes), while the proxy multiplies them by davros's
+  importance-weighted K-quant error. The role factors came out inverted (attn_k first, FFN
+  last) and the Q2_K plans starved ffn_down/ffn_up (SmolLM2-1.7B PPL 17.7 vs the stock 16.8).
+  Separately, on Qwen2.5-1.5B a few huge-importance columns let Q2_K's weighted error fall
+  below Q3_K's and Q6_K's, and the knapsack took Q2_K for three ffn_down matrices.
+- Fix: priors fitted against davros's own proxy error on the same matrices
+  (tools/fit_priors.py, held-out rho 0.884); losses clamped non-increasing in type size.
+- Prevention: a prior that converts a measured quantity must be fitted against the quantity the
+  code computes, never a look-alike from another tool; check a predictor for monotonicity in the
+  resource it trades against.
 
 ### 2026-11-23 — a planted-bug check left its build in place; the next measurements used it
 
