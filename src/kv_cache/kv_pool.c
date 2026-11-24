@@ -298,7 +298,6 @@ static int chain_of(const KvPool *p, int leaf, int *table, int *tokens) {
     for (int b = leaf; b >= 0 && n < p->n_blocks; b = p->parent[b]) {
         if (!p->cached[b] || !parent_live(p, b)) return 0;
         table[n++] = b;
-        if (p->parent[b] < 0) break;
     }
     for (int i = 0; i < n / 2; i++) {
         int t = table[i];

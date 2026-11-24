@@ -167,7 +167,8 @@ static void driver(void *arg) {
     wait_done(16);
     TEST_ASSERT_EQ(atomic_load(&g_ok), 16, "16 concurrent saves all succeed");
     TEST_ASSERT_EQ(CTX->config_writer.saves, 16, "the server ran 16 saves");
-    TEST_ASSERT_EQ(atomic_load(&g_dir_syncs), 16, "each save synced the directory after its rename");
+    TEST_ASSERT_EQ(atomic_load(&g_dir_syncs), 16,
+                   "each save synced the directory after its rename");
     DavrosConfig c;
     davros_config_init(&c);
     int loaded = davros_config_load(&c, g_path, NULL);

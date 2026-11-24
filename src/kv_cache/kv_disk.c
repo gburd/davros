@@ -369,7 +369,8 @@ static void temp_file(KvDisk *d, const char *name, int64_t now_ns) {
     xtc_fs_stat_t st = XTC_FS_STAT_INIT;
     if (!path[0] || xtc_fs_stat(path, &st) != XTC_OK || st.is_dir) return;
     if (now_ns - st.mtime_ns > (int64_t)KV_DISK_TMP_AGE_S * 1000000000LL) {
-        if (xtc_fs_unlink(path) == XTC_OK) DLOG_WARN("[kv-disk] removed {}: an orphaned temp file", name);
+        if (xtc_fs_unlink(path) == XTC_OK)
+            DLOG_WARN("[kv-disk] removed {}: an orphaned temp file", name);
         return;
     }
     d->tmp_bytes += st.bytes > 0 ? (uint64_t)st.bytes : 0;

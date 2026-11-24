@@ -23,10 +23,15 @@
  * payload offset or meta_hash is wrong, or that carries this model's key
  * with another shape or a token id outside its vocabulary, is removed when
  * the directory is scanned; a chunk whose hash is wrong is found when it
- * is loaded, and the file is removed then. Files appear only by rename from a temp file of their own
- * (".tmp-" prefix), so a reader never sees a half-written one, and two
- * stores (two servers) can share a directory: each rescans it when the
- * directory's mtime changes, and the byte budget covers every file in it.
+ * is loaded, and the file is removed then. Only regular files are opened
+ * (never through a symlink, never a FIFO). Files appear only by rename
+ * from a temp file of their own (".tmp-" prefix), so a reader never sees a
+ * half-written one; a temp file over an hour old is a crashed writer's and
+ * is removed. Two stores (two servers) can share a directory: each
+ * rescans it when the directory's mtime changes, the byte budget covers
+ * every file in it (temp files included), and after each write a store
+ * rescans and evicts until the directory fits, so two writers at once do
+ * not overshoot it.
  *
  * Each checkpoint counts its hits; a hit count decays with a half-life of
  * KV_DISK_HALF_LIFE_S, and when a new checkpoint needs room the file with

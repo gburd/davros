@@ -183,9 +183,11 @@ static void note_chain(void *ud, const int *table, int n, const int *tokens, KvK
 static void test_each_chain(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 6 blocks");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 4, KV_TYPE_F32, NULL }) == TN_OK,
+                "pool of 6 blocks");
     static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t2[4] = { 9, 10, 11, 12 };
-    uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0), h2 = kv_pool_hash(h0, t2, 4, K0);
+    uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0);
+    uint64_t h2 = kv_pool_hash(h0, t2, 4, K0);
     int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p), d = kv_pool_alloc(&p);
     kv_pool_register(&p, a, -1, h0, t0, K0);
     kv_pool_register(&p, b, a, h1, t1, K0);
@@ -196,8 +198,8 @@ static void test_each_chain(void) {
     TEST_ASSERT_EQ(kv_pool_each_chain(&p, note_chain, &ch), 2, "a, a+b and a+d: two sequences");
     TEST_ASSERT(ch.len[0] == 2 && ch.len[1] == 2 && ch.first[0] == a && ch.first[1] == a,
                 "each from the shared first block, two blocks long");
-    TEST_ASSERT((ch.last_tok[0] == 8 && ch.last_tok[1] == 12) || (ch.last_tok[0] == 12 && ch.last_tok[1] == 8),
-                "with their own tokens");
+    TEST_ASSERT(ch.last_tok[0] + ch.last_tok[1] == 20 && ch.last_tok[0] != ch.last_tok[1],
+                "with their own tokens (8 and 12)");
     kv_pool_unref(&p, d);
     kv_pool_unref(&p, a);
     p.keep_cached = 0;

@@ -388,7 +388,8 @@ static void plant(const char *name, size_t n, long age_s) {
     snprintf(p, sizeof(p), "%s/%s", g_dir, name);
     FILE *f = fopen(p, "wb");
     static char zero[4096];
-    for (size_t w = 0; f && w < n; w += sizeof(zero)) fwrite(zero, 1, n - w < sizeof(zero) ? n - w : sizeof(zero), f);
+    for (size_t w = 0; f && w < n; w += sizeof(zero))
+        fwrite(zero, 1, n - w < sizeof(zero) ? n - w : sizeof(zero), f);
     if (f) fclose(f);
     struct timespec ts[2];
     clock_gettime(CLOCK_REALTIME, &ts[0]);
@@ -461,8 +462,8 @@ static void test_concurrent_writers(void) {
     KvDiskModel m = model(7);
     size_t one = 64 * kv_disk_bytes_per_pos(&m) + 512;
     KvDisk *a = NULL, *b = NULL;
-    TEST_ASSERT(kv_disk_open(&a, g_dir, 2 * one, &m) == 0 && kv_disk_open(&b, g_dir, 2 * one, &m) == 0,
-                "two stores, room for two files");
+    TEST_ASSERT(kv_disk_open(&a, g_dir, 2 * one, &m) == 0 &&
+                kv_disk_open(&b, g_dir, 2 * one, &m) == 0, "two stores, room for two files");
     fill(11, 64);
     TEST_ASSERT(put(a, &m, 100, 64, 1) == 0, "a writes one");
     nap();
