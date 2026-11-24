@@ -811,9 +811,13 @@ and a placement planner decides which device runs which layers and which rows.
     and LDLQ; scalar, AVX2 and NEON decode bit-identical and batch invariant). SmolLM2-1.7B: TR3
     with `--calib` PPL 11.36 at 0.81 GB against Q3_K_M 11.20 at 0.86 GB; decode about 3-4x slower
     than the K-quants (gather-bound: perf shows the table gather and bit extraction, and the
-    8192-wide `ffn_down` rotated input plus table fill L1). Next: GPU kernels (Vulkan, CUDA;
-    on a branch), a faster CPU decode, AVX-512, and running LookAtMyQuant's published files
-    (needs its scalar Lloyd-Max groups and non-Q2_0 qwen35 weights).)
+    8192-wide `ffn_down` rotated input plus table fill L1). (**2026-11-24**: trellis runs on Vulkan
+    and CUDA, batch invariant, greedy text equal to the CPU's on every device tested; the CPU
+    decode is 21-31% faster (one 64-bit load per chunk, two rows a pass): SmolLM2-1.7B TR3 12.7
+    tok/s on the i7-12800H against 34.0 for Q3_K_M. RTX 3070 Ti GPU step time, one row: TR3 10.6
+    ms Vulkan, 12.3 CUDA, against 8.7 and 7.2 for Q3_K_M. Open: served throughput and prefill on a
+    fast GPU (an L4 run is under way), the NVK trap on the GTX 1050 Ti, CUDA's F16 copies of
+    trellis weights (up to 5x the weight bytes), AVX-512, and LookAtMyQuant's published files.))
     (**2026-11-24, step 2 done**: `--fit auto|SIZE` quantizes a GGUF or Hugging Face source at
     load to fit RAM or VRAM after KV, scratch and a 10% margin, caches the result (keyed on a
     budget step, the source, codes, sensitivity files and the quantizer version; checked before
