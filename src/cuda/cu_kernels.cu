@@ -694,6 +694,20 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
     }
     for (int t0 = t_beg + wi * 32; t0 < t_end; t0 += ATTN_WARPS * 32) {
         int t = t0 + lane, valid = t < t_end;
+        /* The tile's values are loaded before its scores are computed
+         * (they do not depend on them), so K and V are in flight together
+         * (VPRE; head width 256 would spill their registers). Positions
+         * past the tile's end hold whatever the cache held (never written:
+         * maybe NaN), so they are not loaded: 0 * NaN is NaN. */
+        constexpr bool VPRE = HD <= 128;
+        uint4 vv[CPR];
+        if (VPRE) {
+#pragma unroll
+            for (int i = 0; i < CPR; i++) {
+                int tv = t0 + pg + PG * i;
+                vv[i] = tv < t_end ? __ldg((const uint4 *)(vb + (size_t)tv * HD + dc * 8)) : make_uint4(0, 0, 0, 0);
+            }
+        }
         float sc[GM];
 #pragma unroll
         for (int g = 0; g < GM; g++) sc[g] = 0.0f;
@@ -726,13 +740,12 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
 #pragma unroll
             for (int e = 0; e < 8; e++) acc[g][e] *= corr;
         }
-        /* Positions past the tile's end hold whatever the cache held (never
-         * written: maybe NaN), so they are not loaded: 0 * NaN is NaN. */
-        uint4 vv[CPR];
+        if (!VPRE) {
 #pragma unroll
-        for (int i = 0; i < CPR; i++) {
-            int t = t0 + pg + PG * i;
-            vv[i] = t < t_end ? __ldg((const uint4 *)(vb + (size_t)t * HD + dc * 8)) : make_uint4(0, 0, 0, 0);
+            for (int i = 0; i < CPR; i++) {
+                int tv = t0 + pg + PG * i;
+                vv[i] = tv < t_end ? __ldg((const uint4 *)(vb + (size_t)tv * HD + dc * 8)) : make_uint4(0, 0, 0, 0);
+            }
         }
 #pragma unroll
         for (int i = 0; i < CPR; i++) {
