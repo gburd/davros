@@ -19,7 +19,8 @@
 #   - limits: a request over --encoder-max-tokens answers 400 at once, a
 #     request past half of --step-timeout stops with 503 and the server
 #     stays up, a client that hangs up frees the engine within 2 s;
-#     repeated keys count once (the last one sent).
+#     repeated keys count once (the last one sent); files / images not
+#     an array 400.
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
@@ -271,10 +272,14 @@ _, one, _ = post({"state": "s", "questions": {"b": {"type": "noul", "instruction
                                                "a": {"type": "noul", "instructions": "q"}}})
 if st != 200 or list(json.loads(body)["answers"]) != ["b", "a"] or json.loads(body)["answers"] != json.loads(one)["answers"]:
     bad.append(f"repeated question {st} {body[:120]}")
+q = {"a": {"type": "noul", "instructions": "p"}}
+for k, v in (("files", "x"), ("images", {"a": 1})):
+    st, body, _ = post({"state": "s", "questions": q, k: v})
+    if st != 400 or json.loads(body)["error"]["message"] != f'"{k}" must be an array': bad.append(f"{k} {st}")
 print("ok" if not bad else "bad " + "; ".join(bad))
 PY
 )
-    [ "$r" = ok ] && pass "systemone: over the token budget 400, repeated keys count once" \
+    [ "$r" = ok ] && pass "systemone: over the token budget 400, repeated keys count once, files not an array 400" \
         || fail "systemone limits ($r)"
     stop
 fi

@@ -356,12 +356,15 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
     const JsonValue *state = json_value_get(root, "state");
     const JsonValue *qs = json_value_get(root, "questions");
     const JsonValue *files[2] = { json_value_get(root, "files"), json_value_get(root, "images") };
+    static const char *const files_key[2] = { "\"files\" must be an array", "\"images\" must be an array" };
     if (!bad && (!state || state->type == JV_NULL)) bad = "\"state\" must be provided";
     /* shortcut: the rendered prompt is a C string, so a U+0000 in the
      * request is refused; llama.cpp keeps it as a character. */
     if (!bad && (has_nul(state) || (qs && has_nul(qs)))) bad = "strings must not contain U+0000";
     if (!bad && (!qs || qs->type != JV_OBJ || qs->n == 0)) bad = "\"questions\" must be a non-empty object";
     if (!bad && qs->n > SYSTEMONE_MAX_QUESTIONS) bad = "too many questions (at most 64)";
+    for (int i = 0; !bad && i < 2; i++)
+        if (files[i] && files[i]->type != JV_NULL && files[i]->type != JV_ARR) bad = files_key[i];
     for (int i = 0; !bad && i < 2; i++)
         if (files[i] && files[i]->type == JV_ARR && files[i]->n > 0) {
             *status = 501;
