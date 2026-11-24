@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-24 — encoder request bounds and tiled attention (wip/w4-enc review F2)
+
+- What: `encoder.c` attention in 16-query x 64-key tiles with an online softmax, K transposed
+  once per layer, inline exp; `EncRun` (pool + abort poll) replaces the `ThreadPool *` of
+  `encoder_embed/rank/decide`, polled between layers and per attention block.
+  `engine_job_limit_run` / `engine_job_should_stop` (engine.h): a deadline of half
+  `--step-timeout` for exclusive work. `--encoder-max-tokens` (args, `--help`,
+  `davros_config.c`, `/v1/config` `encoder_max_tokens`, server_config) checked in
+  `api_systemone_parse` / `api_rerank_parse`; a stopped run answers 503.
+- Why: review /scratch/davros/reviews/w4-enc.md F2 (one request hit the 300 s watchdog).
+- Verified: e2e_encoders 9/9 on arnold (budget 400 at once, 503 at 3 s with `--step-timeout 6`,
+  hang-up frees the engine within 2 s, server up); planted bugs fail it.
+
 ### 2026-11-24 — ModernBERT, /v1/systemone, /v1/rerank (wip/w4-enc, ROADMAP 5.13, 3.21, 3.22)
 
 - What: `src/transformer/encoder.c` split into `encoder_hidden()` plus `encoder_embed()`,

@@ -5,6 +5,21 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-24.
 
+### 2026-11-24 — one /v1/systemone or /v1/rerank request killed the server
+
+- Review of wip/w4-enc (F2): a valid request (64 questions of 255 options, or 64 documents of
+  7000 tokens) ran as one exclusive engine job with no size bound, checked for a cancel only
+  between batches, and passed the 300 s `--step-timeout`: the watchdog took the device for hung
+  and exited (status 70). The embeddings route had been bounded in its own review (2026-11-21);
+  the two new exclusive routes copied its shape but not its bound. The attention behind it ran
+  at memory speed (159 s for one 7000-token document, llama.cpp 30 s).
+- Fix: `--encoder-max-tokens` (8192) checked at parse time (400 naming the flag); the run gets a
+  deadline of half the step timeout (`engine_job_limit_run`) and polls it and the cancel flag
+  between layers and per attention block (`EncRun`); tiled attention with an online softmax.
+- Prevention: every exclusive job needs a size bound at parse time and a stop poll inside its
+  longest loop, and its test sends the largest request the parser accepts. A watchdog that
+  exits the process makes any unbounded job a remote kill switch.
+
 ### 2026-11-24 — a long GGUF string read with gguf_meta_str(); a reference taken with lossy attention
 
 - wip/w4-enc: the laya `tokenizer.chat_template.systemone` template (about 600 bytes) was read

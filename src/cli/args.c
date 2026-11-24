@@ -54,6 +54,9 @@ void print_usage(const char *prog_name) {
     printf("                      reasoning_content; none leaves it in the content\n");
     printf("  --reasoning-budget <N>  Server: thinking tokens before </think> is forced\n");
     printf("                      (-1 = no limit, the default; 0 = no thinking)\n");
+    printf("  --encoder-max-tokens <N>  Server: tokens one /v1/systemone or /v1/rerank request\n");
+    printf("                      may run, all questions or pairs together; more gets 400\n");
+    printf("                      (default %d, 0 = no limit)\n", DAVROS_ENCODER_MAX_TOKENS_DEFAULT);
     printf("  --grammar-memory-mb <N>  Server: memory all requests' grammars (json_schema,\n");
     printf("                      required tool calls) may hold together; past it a request\n");
     printf("                      gets 429 (default %d, 0 = no limit)\n", DAVROS_GRAMMAR_MEMORY_MB_DEFAULT);
@@ -504,6 +507,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->client_timeout_s = DAVROS_CLIENT_TIMEOUT_DEFAULT;
     args->max_connections = DAVROS_MAX_CONNECTIONS_DEFAULT;
     args->step_timeout_s = DAVROS_STEP_TIMEOUT_DEFAULT;
+    args->encoder_max_tokens = DAVROS_ENCODER_MAX_TOKENS_DEFAULT;
     args->parallel = 1;
     args->parallel_batch = 0;   /* unset: 128, or 256 with a GPU device (main.c) */
     args->max_seqs = 0;
@@ -915,6 +919,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 return TN_ERR_INVALID_CONFIG;
             }
             args->reasoning_budget = (int)v;
+        } else if (strcmp(argv[i], "--encoder-max-tokens") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!end || *end || v < 0 || v > DAVROS_ENCODER_MAX_TOKENS_MAX) {
+                fprintf(stderr, "Error: --encoder-max-tokens must be 0..%d\n", DAVROS_ENCODER_MAX_TOKENS_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+            args->encoder_max_tokens = (int)v;
         } else if (strcmp(argv[i], "--grammar-memory-mb") == 0 && i + 1 < argc) {
             char *end = NULL;
             long v = strtol(argv[++i], &end, 10);

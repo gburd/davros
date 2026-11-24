@@ -30,7 +30,10 @@ struct RerankJob {
     RrDoc       *d;
     int          tei, return_text, top_n;
     char        *model;  /* the request's "model", NULL: the server's id */
+    int          step_timeout_s;   /* the server's, for engine_job_limit_run */
     TernaryError err;
+    int          stopped;          /* ENGINE_STOP_* when the run was cut short */
+    char         why[256];
 };
 
 int api_rerank_supported(const ApiContext *ctx) {
@@ -162,11 +165,22 @@ static const char *rr_fields(const ApiContext *ctx, RerankJob *rj, const JsonVal
         if (!rj->d) why = "out of memory";
         rj->n = rj->d ? docs->n : 0;
     }
+    long long tokens = 0;
     for (int i = 0; !why && i < rj->n; i++) {
         rj->d[i].text = item_text(&docs->v[i], &why);
         if (rj->d[i].text) why = pair_tokens(ctx, query, &rj->d[i]);
+        tokens += rj->d[i].n_ids;
     }
     free(query);
+    /* The tokens every pair runs, against --encoder-max-tokens. */
+    const int cap = ctx->server_config.encoder_max_tokens;
+    if (!why && cap > 0 && tokens > cap) {
+        snprintf(rj->why, sizeof(rj->why),
+                 "\"documents\": the query and documents hold %lld tokens, more than one request "
+                 "may run (--encoder-max-tokens %d); send fewer or shorter documents",
+                 tokens, cap);
+        why = rj->why;
+    }
     return why;
 }
 
@@ -186,10 +200,14 @@ RerankJob *api_rerank_parse(const ApiContext *ctx, const char *body, size_t len,
     json_value_free(root);
     if (bad) {
         if (strcmp(bad, "out of memory") == 0) *status = 500;
-        *why = bad;
+        /* why outlives the job: it may be the job's own message. */
+        static TN_THREAD_LOCAL char msg[256];
+        snprintf(msg, sizeof(msg), "%s", bad);
+        *why = msg;
         api_rerank_free(rj);
         return NULL;
     }
+    rj->step_timeout_s = ctx->server_config.step_timeout_s;
     rj->job.kind = ENGINE_JOB_EXCLUSIVE;
     rj->job.request = (void *)&k_rerank_tag;
     rj->job.free_fn = rr_free_fn;
@@ -203,15 +221,19 @@ RerankJob *api_rerank_parse(const ApiContext *ctx, const char *body, size_t len,
 #define RR_BATCH_ROWS 4096
 #define RR_BATCH_SEQS 64
 
+static int rr_aborted(void *job) { return engine_job_should_stop((EngineJob *)job) != 0; }
+
 void api_rerank_run(EngineJob *job, ApiContext *ctx) {
     RerankJob *rj = (RerankJob *)job;
     const EncoderWeights *ew = ctx->weights->enc;
     const int n_out = ew->rank->n_out;
+    const EncRun run = { ctx->tp, rr_aborted, job };
     EncSeq seqs[RR_BATCH_SEQS];
     float *o = (float *)malloc((size_t)RR_BATCH_SEQS * (size_t)n_out * sizeof(float));
+    engine_job_limit_run(job, rj->step_timeout_s);
     rj->err = o ? TN_OK : TN_ERR_OOM;
     for (int i = 0; i < rj->n && rj->err == TN_OK;) {
-        if (engine_job_cancelled(job)) { rj->err = TN_ERR_INVALID_ARGS; break; }
+        if (engine_job_should_stop(job)) { rj->err = TN_ERR_INVALID_ARGS; break; }
         /* The pairs from i whose rows fit one batch (always one). */
         int k = 0, rows = 0;
         while (i + k < rj->n && k < RR_BATCH_SEQS && (k == 0 || rows + rj->d[i + k].n_ids <= RR_BATCH_ROWS)) {
@@ -219,11 +241,13 @@ void api_rerank_run(EngineJob *job, ApiContext *ctx) {
             rows += rj->d[i + k].n_ids;
             k++;
         }
-        rj->err = encoder_rank(ew, seqs, k, o, ctx->tp);
+        rj->err = encoder_rank(ew, seqs, k, o, &run);
         for (int j = 0; rj->err == TN_OK && j < k; j++) rj->d[i + j].score = o[(size_t)j * n_out];
         i += k;
     }
     free(o);
+    /* A pass the poll cut short says why; one that finished keeps its result. */
+    if (rj->err != TN_OK) rj->stopped = engine_job_should_stop(job);
     job->stats.finish_reason = rj->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
 }
 
@@ -237,7 +261,11 @@ char *api_rerank_reply(const ApiContext *ctx, RerankJob *rj, int *status) {
     JsonBuf jb;
     jb_init(&jb);
     if (rj->err != TN_OK) {
-        jb_raw(&jb, "{\"error\":{\"message\":\"reranking failed\",\"type\":\"server_error\"}}");
+        if (rj->stopped == ENGINE_STOP_DEADLINE) *status = 503;
+        jb_raw(&jb, rj->stopped == ENGINE_STOP_DEADLINE
+                    ? "{\"error\":{\"message\":\"the request ran past half of --step-timeout and was "
+                      "stopped; send fewer or shorter documents\",\"type\":\"server_error\"}}"
+                    : "{\"error\":{\"message\":\"reranking failed\",\"type\":\"server_error\"}}");
         return jb_finish(&jb);
     }
     RrDoc **order = (RrDoc **)malloc((size_t)rj->n * sizeof(RrDoc *));

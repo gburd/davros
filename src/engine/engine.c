@@ -197,6 +197,16 @@ int engine_job_piece(EngineJob *job, const char *piece) {
 
 int engine_job_cancelled(EngineJob *job) { return atomic_load(&job->cancel) != 0; }
 
+void engine_job_limit_run(EngineJob *job, int step_timeout_s) {
+    job->run_deadline_ns = step_timeout_s > 0 ? xtc_clock_mono() + (int64_t)step_timeout_s * 500000000LL : 0;
+}
+
+int engine_job_should_stop(EngineJob *job) {
+    if (atomic_load(&job->cancel)) return ENGINE_STOP_CANCELLED;
+    if (job->run_deadline_ns && xtc_clock_mono() > job->run_deadline_ns) return ENGINE_STOP_DEADLINE;
+    return 0;
+}
+
 /* ── Job list and queue ───────────────────────────────────────────────── */
 
 static void list_push(Engine *e, EngineJob *job) {

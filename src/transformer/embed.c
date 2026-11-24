@@ -85,7 +85,8 @@ TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoE
                        RunState *s, const int *ids, int n, float *out, ThreadPool *tp,
                        EmbedAbortFn aborted, void *abort_arg) {
     if (!embed_supported(cfg, w) || !ids || n <= 0 || !out) return TN_ERR_INVALID_ARGS;
-    TernaryError e = cfg->is_encoder ? encoder_embed(w->enc, ids, n, cfg->pooling, out, tp)
+    const EncRun run = { tp, aborted, abort_arg };
+    TernaryError e = cfg->is_encoder ? encoder_embed(w->enc, ids, n, cfg->pooling, out, &run)
                                      : embed_decoder(cfg, w, mc, s, ids, n, out, tp, aborted, abort_arg);
     if (e == TN_OK) l2_normalize(out, cfg->dim);
     return e;

@@ -42,7 +42,9 @@ struct SystemOneJob {
     EngineJob    job;    /* first: the engine hands back &job */
     int          n;
     SoQuestion  *q;
+    int          step_timeout_s;   /* the server's, for engine_job_limit_run */
     TernaryError err;
+    int          stopped;          /* ENGINE_STOP_* when the run was cut short */
     char         why[256];
 };
 
@@ -324,6 +326,20 @@ static const char *so_question(const ApiContext *ctx, SystemOneJob *sj, SoQuesti
     return bad ? bad : so_prompt(ctx, q, instr, state, descs);
 }
 
+/* The tokens every question runs, against --encoder-max-tokens. Returns
+ * NULL or why (in sj->why). */
+static const char *so_budget(const ApiContext *ctx, SystemOneJob *sj) {
+    const int cap = ctx->server_config.encoder_max_tokens;
+    long long tokens = 0;
+    for (int i = 0; i < sj->n; i++) tokens += sj->q[i].n_ids;
+    if (cap <= 0 || tokens <= cap) return NULL;
+    snprintf(sj->why, sizeof(sj->why),
+             "\"questions\": the questions hold %lld tokens, more than one request may run "
+             "(--encoder-max-tokens %d); send fewer or shorter questions",
+             tokens, cap);
+    return sj->why;
+}
+
 SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_t len,
                                   int *status, const char **why) {
     *status = 501;
@@ -354,6 +370,7 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
         sj->n = sj->q ? qs->n : 0;
     }
     for (int i = 0; !bad && i < sj->n; i++) bad = so_question(ctx, sj, &sj->q[i], qs->keys[i], &qs->v[i], state);
+    if (!bad) bad = so_budget(ctx, sj);
     json_value_free(root);
     if (bad) {
         if (strcmp(bad, "out of memory") == 0) *status = 500;
@@ -364,6 +381,7 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
         api_systemone_free(sj);
         return NULL;
     }
+    sj->step_timeout_s = ctx->server_config.step_timeout_s;
     sj->job.kind = ENGINE_JOB_EXCLUSIVE;
     sj->job.request = (void *)&k_systemone_tag;
     sj->job.free_fn = so_free_fn;
@@ -376,12 +394,16 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
  * in one ubatch; several questions share one pass up to this many rows. */
 #define SO_BATCH_ROWS 4096
 
+static int so_aborted(void *job) { return engine_job_should_stop((EngineJob *)job) != 0; }
+
 void api_systemone_run(EngineJob *job, ApiContext *ctx) {
     SystemOneJob *sj = (SystemOneJob *)job;
     EncDecideSeq seqs[SYSTEMONE_MAX_QUESTIONS];
+    const EncRun run = { ctx->tp, so_aborted, job };
+    engine_job_limit_run(job, sj->step_timeout_s);
     sj->err = TN_OK;
     for (int i = 0; i < sj->n && sj->err == TN_OK;) {
-        if (engine_job_cancelled(job)) { sj->err = TN_ERR_INVALID_ARGS; break; }
+        if (engine_job_should_stop(job)) { sj->err = TN_ERR_INVALID_ARGS; break; }
         /* The questions from i whose rows fit one batch (always one). */
         int k = 0, rows = 0;
         while (i + k < sj->n && (k == 0 || rows + sj->q[i + k].n_ids <= SO_BATCH_ROWS)) {
@@ -390,9 +412,11 @@ void api_systemone_run(EngineJob *job, ApiContext *ctx) {
             rows += q->n_ids;
             k++;
         }
-        sj->err = encoder_decide(ctx->weights->enc, seqs, k, ctx->tp);
+        sj->err = encoder_decide(ctx->weights->enc, seqs, k, &run);
         i += k;
     }
+    /* A pass the poll cut short says why; one that finished keeps its result. */
+    if (sj->err != TN_OK) sj->stopped = engine_job_should_stop(job);
     job->stats.finish_reason = sj->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
 }
 
@@ -462,11 +486,14 @@ static void so_answer(JsonBuf *jb, const EncDecisionHead *d, const SoQuestion *q
 
 char *api_systemone_reply(const ApiContext *ctx, SystemOneJob *sj, int *status) {
     if (sj->err != TN_OK) {
-        *status = 500;
+        *status = sj->stopped == ENGINE_STOP_DEADLINE ? 503 : 500;
         JsonBuf eb;
         jb_init(&eb);
-        jb_raw(&eb, "{\"error\":{\"message\":\"the model could not evaluate the decision\","
-                    "\"type\":\"server_error\"}}");
+        jb_raw(&eb, sj->stopped == ENGINE_STOP_DEADLINE
+                    ? "{\"error\":{\"message\":\"the request ran past half of --step-timeout and was "
+                      "stopped; send fewer or shorter questions\",\"type\":\"server_error\"}}"
+                    : "{\"error\":{\"message\":\"the model could not evaluate the decision\","
+                      "\"type\":\"server_error\"}}");
         return jb_finish(&eb);
     }
     const EncDecisionHead *d = ctx->weights->enc->decision;

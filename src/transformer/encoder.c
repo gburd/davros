@@ -69,7 +69,16 @@ typedef struct {
     const int *lo, *hi;  /* row i attends to rows [lo[i], hi[i]): its own sequence */
     int n, dim, hd, n_heads;
     int half_window;     /* > 0: key j is seen from query i only when |i - j| <= half_window */
+    const EncRun *run;   /* polled per block: a stopped pass leaves the rest undone */
 } EncAttnArgs;
+
+/* 1 when run's abort poll says stop. The poll is sticky (a cancel flag or a
+ * passed deadline), so every thread and every later check sees the same. */
+static int enc_aborted(const EncRun *run) {
+    return run && run->aborted && run->aborted(run->abort_arg);
+}
+
+static ThreadPool *enc_tp(const EncRun *run) { return run ? run->tp : NULL; }
 
 /* Attention runs in tiles: a block of ENC_ATT_QB query rows of one head
  * walks the keys ENC_ATT_KB at a time with an online softmax, so each K
@@ -262,6 +271,7 @@ static void enc_attn_task(void *arg, int thread_id, int start, int end) {
     b.sum = b.mx + ENC_ATT_QB;
     b.spare = b.sum + ENC_ATT_QB;
     for (int it = start; it < end; it++) {
+        if (enc_aborted(a->run)) return;
         b.h = it % a->n_heads;
         b.i0 = (it / a->n_heads) * ENC_ATT_QB;
         b.nq = a->n - b.i0 < ENC_ATT_QB ? a->n - b.i0 : ENC_ATT_QB;
@@ -341,8 +351,9 @@ static TernaryError enc_scratch(EncScratch *s, const EncoderWeights *ew, const E
 /* Self-attention of layer L over the n rows of `in` into s->ao (before the
  * output projection), with RoPE from freq (NULL: none). */
 static void enc_attention(const EncoderWeights *ew, const EncLayer *L, const float *in, int n,
-                          const float *freq, int half_window, EncScratch *s, ThreadPool *tp) {
+                          const float *freq, int half_window, EncScratch *s, const EncRun *run) {
     const int dim = ew->dim, hd = dim / ew->n_heads;
+    ThreadPool *tp = enc_tp(run);
     const float corr[2] = { 0.0f, 0.0f };
     enc_linear(s->q, in, &L->q, dim, dim, n, tp);
     enc_linear(s->k, in, &L->k, dim, dim, n, tp);
@@ -351,7 +362,7 @@ static void enc_attention(const EncoderWeights *ew, const EncLayer *L, const flo
         apply_rope_ex(s->q + (size_t)k * dim, s->k + (size_t)k * dim, freq, hd, s->pos[k], ew->n_heads,
                       ew->n_heads, 1.0f, 0.0f, 1.0f, corr, ROPE_LAYOUT_NEOX);
     EncAttnArgs aa = { s->q, s->k, s->v, s->kt, s->ao, s->att, s->lo, s->hi, n, dim, hd, ew->n_heads,
-                       half_window };
+                       half_window, run };
     threadpool_dispatch_chunked(tp, enc_kt_task, &aa, ew->n_heads * enc_att_tiles(n), 1);
     const int blocks = (n + ENC_ATT_QB - 1) / ENC_ATT_QB;
     threadpool_dispatch_chunked(tp, enc_attn_task, &aa, blocks * ew->n_heads, 1);
@@ -393,9 +404,10 @@ static void enc_ffn(const EncLayer *L, int act, const float *in, int n, int dim,
 
 /* One post-norm bert / nomic-bert layer on s->x. */
 static void enc_layer_post(const EncoderWeights *ew, const EncLayer *L, int n, EncScratch *s,
-                           ThreadPool *tp) {
+                           const EncRun *run) {
     const int dim = ew->dim;
-    enc_attention(ew, L, s->x, n, ew->rope ? s->freq : NULL, 0, s, tp);
+    ThreadPool *tp = enc_tp(run);
+    enc_attention(ew, L, s->x, n, ew->rope ? s->freq : NULL, 0, s, run);
     enc_linear(s->q, s->ao, &L->o, dim, dim, n, tp);
     enc_add_rows(s->x, s->q, n, dim);
     enc_norm_rows(s->x, n, dim, L->attn_norm_w, L->attn_norm_b, ew->eps);
@@ -408,14 +420,15 @@ static void enc_layer_post(const EncoderWeights *ew, const EncLayer *L, int n, E
  * ModernBERT's encoder layers (RoPE, windows) and the decision head's
  * blocks (rope 0, full attention, ReLU) both run here. */
 static void enc_layer_pre(const EncoderWeights *ew, const EncLayer *L, int act, int rope, int n,
-                          EncScratch *s, ThreadPool *tp) {
+                          EncScratch *s, const EncRun *run) {
     const int dim = ew->dim;
+    ThreadPool *tp = enc_tp(run);
     const size_t nd = (size_t)n * dim;
     float *t = s->t;
     memcpy(t, s->x, nd * sizeof(float));
     if (L->attn_norm_w) enc_norm_rows(t, n, dim, L->attn_norm_w, L->attn_norm_b, ew->eps);
     const float *freq = !rope ? NULL : L->swa ? s->freq_swa : s->freq;
-    enc_attention(ew, L, t, n, freq, L->swa ? ew->swa_window / 2 : 0, s, tp);
+    enc_attention(ew, L, t, n, freq, L->swa ? ew->swa_window / 2 : 0, s, run);
     enc_linear(s->q, s->ao, &L->o, dim, dim, n, tp);
     enc_add_rows(s->x, s->q, n, dim);
     memcpy(s->ao, s->x, nd * sizeof(float));
@@ -434,9 +447,10 @@ static int enc_max_ff(const EncoderWeights *ew) {
 
 /* Embeddings, every encoder layer and the final norm over the sequences
  * one after the other (each attends only to itself): s->x holds their
- * final hidden rows afterwards. */
+ * final hidden rows afterwards. TN_ERR_INVALID_ARGS when run's abort poll
+ * stops it between layers. */
 static TernaryError encoder_hidden(const EncoderWeights *ew, const EncSeq *seqs, int n_seq, EncScratch *s,
-                                   ThreadPool *tp) {
+                                   const EncRun *run) {
     const int dim = ew->dim;
     if (!seqs || n_seq <= 0) return TN_ERR_INVALID_ARGS;
     for (int q = 0; q < n_seq; q++) {
@@ -444,7 +458,7 @@ static TernaryError encoder_hidden(const EncoderWeights *ew, const EncSeq *seqs,
         for (int k = 0; k < seqs[q].n; k++)
             if (seqs[q].tokens[k] < 0 || seqs[q].tokens[k] >= ew->vocab) return TN_ERR_INVALID_ARGS;
     }
-    TernaryError e = enc_scratch(s, ew, seqs, n_seq, enc_max_ff(ew), tp);
+    TernaryError e = enc_scratch(s, ew, seqs, n_seq, enc_max_ff(ew), enc_tp(run));
     if (e != TN_OK) return e;
     const int n = s->n;
 
@@ -460,9 +474,11 @@ static TernaryError encoder_hidden(const EncoderWeights *ew, const EncSeq *seqs,
 
     /* Step 2: the layers, then ModernBERT's final norm. */
     for (int l = 0; l < ew->n_layers; l++) {
-        if (ew->kind == ENC_KIND_MODERN) enc_layer_pre(ew, &ew->layers[l], ew->act, 1, n, s, tp);
-        else enc_layer_post(ew, &ew->layers[l], n, s, tp);
+        if (enc_aborted(run)) return TN_ERR_INVALID_ARGS;
+        if (ew->kind == ENC_KIND_MODERN) enc_layer_pre(ew, &ew->layers[l], ew->act, 1, n, s, run);
+        else enc_layer_post(ew, &ew->layers[l], n, s, run);
     }
+    if (enc_aborted(run)) return TN_ERR_INVALID_ARGS;
     if (ew->out_norm_w) enc_norm_rows(s->x, n, dim, ew->out_norm_w, NULL, ew->eps);
     return TN_OK;
 }
@@ -481,24 +497,25 @@ static void enc_pool(float *out, const float *x, int n, int dim, int pooling) {
 }
 
 TernaryError encoder_embed(const EncoderWeights *ew, const int *tokens, int n, int pooling,
-                           float *out, ThreadPool *tp) {
+                           float *out, const EncRun *run) {
     if (!out) return TN_ERR_INVALID_ARGS;
     EncScratch s;
     const EncSeq seq = { tokens, n };
-    TernaryError e = encoder_hidden(ew, &seq, 1, &s, tp);
+    TernaryError e = encoder_hidden(ew, &seq, 1, &s, run);
     if (e != TN_OK) return e;
     enc_pool(out, s.x, n, ew->dim, pooling);
     return TN_OK;
 }
 
 TernaryError encoder_rank(const EncoderWeights *ew, const EncSeq *seqs, int n_seq, float *out,
-                          ThreadPool *tp) {
+                          const EncRun *run) {
     const EncRankHead *r = ew ? ew->rank : NULL;
     if (!r || !r->cls_out.w) return TN_ERR_UNSUPPORTED;
     if (!out) return TN_ERR_INVALID_ARGS;
     EncScratch s;
-    TernaryError e = encoder_hidden(ew, seqs, n_seq, &s, tp);
+    TernaryError e = encoder_hidden(ew, seqs, n_seq, &s, run);
     if (e != TN_OK) return e;
+    ThreadPool *tp = enc_tp(run);
     const int dim = ew->dim;
     /* Step 1: pool each sequence into the rows of s.q (as many as sequences). */
     for (int q = 0, r0 = 0; q < n_seq; r0 += seqs[q].n, q++)
@@ -519,7 +536,8 @@ TernaryError encoder_rank(const EncoderWeights *ew, const EncSeq *seqs, int n_se
     return TN_OK;
 }
 
-TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, int n_seq, ThreadPool *tp) {
+TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, int n_seq,
+                            const EncRun *run) {
     const EncDecisionHead *d = ew ? ew->decision : NULL;
     if (!d) return TN_ERR_UNSUPPORTED;
     if (!seqs || n_seq <= 0 || n_seq > ENC_MAX_SEQS) return TN_ERR_INVALID_ARGS;
@@ -532,8 +550,9 @@ TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, 
         ss[q] = t->seq;
     }
     EncScratch s;
-    TernaryError e = encoder_hidden(ew, ss, n_seq, &s, tp);
+    TernaryError e = encoder_hidden(ew, ss, n_seq, &s, run);
     if (e != TN_OK) return e;
+    ThreadPool *tp = enc_tp(run);
     const int dim = ew->dim;
     /* Step 1: each sequence's question type row, then the head's blocks
      * (no RoPE, full attention within each sequence, ReLU). */
@@ -541,7 +560,10 @@ TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, 
         for (int k = 0; k < ss[q].n; k++)
             tn_vec_add(s.x + (size_t)(r0 + k) * dim, s.x + (size_t)(r0 + k) * dim,
                        d->type_rows + (size_t)seqs[q].qtype * dim, dim);
-    for (int l = 0; l < d->n_layers; l++) enc_layer_pre(ew, &d->layers[l], ENC_ACT_RELU, 0, s.n, &s, tp);
+    for (int l = 0; l < d->n_layers; l++) {
+        enc_layer_pre(ew, &d->layers[l], ENC_ACT_RELU, 0, s.n, &s, run);
+        if (enc_aborted(run)) return TN_ERR_INVALID_ARGS;
+    }
     /* Step 2: the scorer at the rows read. llama.cpp scores every row with
      * each type's head and the server reads column qtype at the markers;
      * the scorer is per row, so only those rows are computed here, all

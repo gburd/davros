@@ -1462,6 +1462,7 @@ int main(int argc, char **argv) {
         api_ctx.server_config.client_timeout_s = args.client_timeout_s;
         api_ctx.server_config.max_connections = args.max_connections;
         api_ctx.server_config.step_timeout_s = args.step_timeout_s;
+        api_ctx.server_config.encoder_max_tokens = args.encoder_max_tokens;
         api_ctx.server_config.best_of_max = args.best_of_max;
         api_ctx.server_config.max_n = args.max_n;
         api_ctx.server_config.reasoning_format = args.reasoning_format;

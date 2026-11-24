@@ -127,12 +127,27 @@ typedef struct EncoderWeights {
     EncRankHead *rank;            /* a classifier head (reranker), else NULL */
 } EncoderWeights;
 
+/* Polled by a running pass; nonzero stops it. Called from the thread pool's
+ * threads too (inside attention), so it must be thread-safe. */
+typedef int (*EncAbortFn)(void *arg);
+
+/* How a pass runs: its thread pool (NULL: the calling thread alone) and
+ * the abort poll (NULL: never), checked between layers and per attention
+ * block, so a stop takes effect within one block's time. A NULL EncRun is
+ * one thread, never stopped. */
+typedef struct {
+    ThreadPool *tp;
+    EncAbortFn  aborted;
+    void       *abort_arg;
+} EncRun;
+
 /* Encodes tokens[0..n) (n >= 1, n <= ew->n_pos for bert) and writes the
  * pooled, un-normalized vector (ew->dim floats) to out. pooling is one of
  * ENC_POOL_MEAN / CLS / LAST. Scratch is per calling thread. Returns TN_OK,
- * TN_ERR_INVALID_ARGS (bad token, too long) or TN_ERR_OOM. */
+ * TN_ERR_INVALID_ARGS (bad token, too long, or stopped by run->aborted) or
+ * TN_ERR_OOM. */
 TernaryError encoder_embed(const EncoderWeights *ew, const int *tokens, int n, int pooling,
-                           float *out, ThreadPool *tp);
+                           float *out, const EncRun *run);
 
 /* One sequence of a batch: tokens[0..n). The sequences of one call run
  * through every layer together (each weight read once for all their rows)
@@ -159,14 +174,15 @@ typedef struct {
  * ew->rank->n_out floats; the first of each is llama.cpp's rerank score).
  * TN_ERR_UNSUPPORTED without a rank head; otherwise as encoder_embed. */
 TernaryError encoder_rank(const EncoderWeights *ew, const EncSeq *seqs, int n_seq, float *out,
-                          ThreadPool *tp);
+                          const EncRun *run);
 
 /* The decision head of each question: seqs[q].out[i] is the score at row
  * seqs[q].rows[i], read from column qtype of the scorer's output, as
  * llama.cpp's server reads decision.column at the option markers. At most
  * ENC_MAX_SEQS questions. TN_ERR_UNSUPPORTED without a decision head;
  * otherwise as encoder_embed. */
-TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, int n_seq, ThreadPool *tp);
+TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, int n_seq,
+                            const EncRun *run);
 
 /* LayerNorm: out = (x - mean) / sqrt(var + eps) * w + b, over n values (w,
  * b may be NULL). */

@@ -275,6 +275,8 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "debug_endpoints");
     jb_bool(&jb, ctx && ctx->server_config.debug_endpoints);
     jb_raw(&jb, ","); jb_key(&jb, "log_level"); jb_str(&jb, davros_log_level_name(davros_log_level()));
+    jb_raw(&jb, ","); jb_key(&jb, "encoder_max_tokens");
+    jb_int(&jb, ctx ? ctx->server_config.encoder_max_tokens : DAVROS_ENCODER_MAX_TOKENS_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "grammar_memory_mb");
     jb_int(&jb, ctx ? ctx->server_config.grammar_memory_mb : DAVROS_GRAMMAR_MEMORY_MB_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "grammar_memory_used_bytes"); jb_int(&jb, (long long)gbnf_memory_used());

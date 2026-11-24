@@ -27,12 +27,15 @@ int embed_supported(const Config *cfg, const TransformerWeights *w);
  * (cap entries). Returns the count, or -1. */
 int embed_tokenize(const Config *cfg, Tokenizer *tok, const char *text, size_t len, int *ids, int cap);
 
-/* Polled between a decoder's passes; nonzero stops the embedding. */
+/* Polled between a decoder's passes and inside an encoder's (from the
+ * thread pool's threads too: it must be thread-safe); nonzero stops the
+ * embedding. */
 typedef int (*EmbedAbortFn)(void *arg);
 
 /* The embedding of ids[0..n) into out (cfg->dim floats), L2-normalized.
  * s is the decoder's RunState (unused for encoders); its KV is overwritten.
- * aborted (may be NULL) is polled between the decoder's 128-row passes.
+ * aborted (may be NULL) is polled between the decoder's 128-row passes and
+ * between an encoder's layers and attention blocks.
  * Returns TN_OK, TN_ERR_INVALID_ARGS (empty, too long for the context, or
  * aborted) or TN_ERR_OOM / TN_ERR_UNSUPPORTED. */
 TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,

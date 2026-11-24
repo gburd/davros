@@ -22,6 +22,18 @@ static void test_max_n(void) {
     TEST_ASSERT_EQ(parse_args(&args, 5, a3), TN_ERR_INVALID_CONFIG, "--max-n 65 is rejected");
 }
 
+/* --encoder-max-tokens: default 8192, 0 (no limit), and negatives refused. */
+static void test_encoder_max_tokens(void) {
+    char *a0[] = {"prog", "--model", "m.gguf"};
+    char *a1[] = {"prog", "--model", "m.gguf", "--encoder-max-tokens", "0"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--encoder-max-tokens", "-1"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && args.encoder_max_tokens == DAVROS_ENCODER_MAX_TOKENS_DEFAULT,
+                "--encoder-max-tokens default");
+    TEST_ASSERT(parse_args(&args, 5, a1) == TN_OK && args.encoder_max_tokens == 0, "--encoder-max-tokens 0");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--encoder-max-tokens -1 is rejected");
+}
+
 /* Multi-model serving: --serve-model wants name=path; --keep-alive and
  * --models-memory-mb take whole numbers >= 0. */
 static void test_served_models(void) {
@@ -190,6 +202,7 @@ static void test_placement(void) {
 }
 
 int main(void) {
+    RUN_TEST(test_encoder_max_tokens);
     RUN_TEST(test_served_models);
     RUN_TEST(test_gpu_layers);
     RUN_TEST(test_placement);

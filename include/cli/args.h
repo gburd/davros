@@ -168,6 +168,7 @@ typedef struct {
     int    client_timeout_s;   /* --client-timeout <s>: idle client limit (30)  */
     int    max_connections;    /* --max-connections <N>: open connections (256) */
     int    step_timeout_s;     /* --step-timeout <s>: hung device job limit (300; 0 = off) */
+    int    encoder_max_tokens; /* --encoder-max-tokens <N>: systemone / rerank request budget (8192; 0 = none) */
     int    parallel;           /* --parallel <N>: chat requests served at once (1) */
     int    parallel_batch;     /* --max-batched-tokens (--parallel-batch) <N>: rows per batched pass (128) */
     int    max_seqs;           /* --max-seqs <N>: sequences per batched pass (0 = all running) */

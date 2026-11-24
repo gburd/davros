@@ -2,7 +2,8 @@
 # shellcheck disable=SC2015  # pass and fail always succeed: A && pass || fail is if-then-else
 # tests/e2e_encoders.sh — ModernBERT, /v1/rerank and /v1/systemone against
 # llama.cpp (2026-11-24). The models are F32 GGUFs from llama.cpp's
-# converter; each check is skipped when its variable is unset:
+# converter; each section is skipped when its variable is unset, and the
+# script fails when all three are:
 #   DAVROS_MODERNBERT_EMBED   nomic-ai/modernbert-embed-base
 #   DAVROS_MODERNBERT_RERANK  Alibaba-NLP/gte-reranker-modernbert-base
 #   DAVROS_DECISION_MODEL     convaiinnovations/laya typed-decisions
@@ -14,7 +15,10 @@
 #     scores within 1e-3; a model without a rank head answers 501;
 #   - /v1/systemone: statuses and error messages equal, usage, choices,
 #     legends and key order equal, log probabilities within 1e-3 (up to
-#     their constant); chat 501; /v1/models output_modalities ["decisions"].
+#     their constant); chat 501; /v1/models output_modalities ["decisions"];
+#   - limits: a request over --encoder-max-tokens answers 400 at once, a
+#     request past half of --step-timeout stops with 503 and the server
+#     stays up, a client that hangs up frees the engine within 2 s.
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
@@ -28,9 +32,17 @@ SERVER_PID=
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; find "$TMP" -delete 2>/dev/null; }
 trap cleanup EXIT
 
+if [ -z "${DAVROS_MODERNBERT_EMBED:-}${DAVROS_MODERNBERT_RERANK:-}${DAVROS_DECISION_MODEL:-}" ]; then
+    echo "  [FAIL] no model: set DAVROS_MODERNBERT_EMBED, DAVROS_MODERNBERT_RERANK and/or DAVROS_DECISION_MODEL"
+    exit 1
+fi
+
+# start <model> [flags...]
 start() {
     PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
-    $BIN --model "$1" --port "$PORT" --server --web-ui off --no-update-check > "$TMP/server.log" 2>&1 &
+    local m=$1
+    shift
+    $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
@@ -114,6 +126,60 @@ PY
            -H "Content-Type: application/json" -d '{"documents":["a"]}')
     [ "$code" = 400 ] && grep -q '"query\\" must be provided' "$TMP/bad.out" && pass "rerank: no query 400" \
         || fail "rerank: no query 400 ($code $(cat "$TMP/bad.out"))"
+    r=$("$PY" - "$PORT" <<'PY'
+import json, sys, time, urllib.request, urllib.error
+port = sys.argv[1]
+def post(body, raw=None):
+    data = raw if raw is not None else json.dumps(body).encode()
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/rerank", data=data,
+                               headers={"Content-Type": "application/json"})
+    t = time.time()
+    try:
+        with urllib.request.urlopen(r, timeout=120) as f: return f.status, json.loads(f.read()), time.time() - t
+    except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}"), time.time() - t
+bad = []
+st, got, dt = post({"query": "q", "documents": ["word " * 7000] * 64})
+if st != 400 or "--encoder-max-tokens" not in got["error"]["message"] or dt > 10: bad.append(f"budget {st} {dt:.1f}")
+print("ok" if not bad else "bad " + "; ".join(bad))
+PY
+)
+    [ "$r" = ok ] && pass "rerank: over the token budget 400" \
+        || fail "rerank limits ($r)"
+    stop
+    # A long request past half of --step-timeout stops with 503; one whose
+    # client hangs up frees the engine; the server stays up either way.
+    start "$DAVROS_MODERNBERT_RERANK" --encoder-max-tokens 0 --step-timeout 6 || fail "rerank server starts"
+    r=$("$PY" - "$PORT" <<'PY'
+import json, socket, sys, time, urllib.request, urllib.error
+port = sys.argv[1]
+long_body = json.dumps({"query": "q", "documents": ["word " * 7000] * 4}).encode()
+def post(data):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/rerank", data=data,
+                               headers={"Content-Type": "application/json"})
+    t = time.time()
+    try:
+        with urllib.request.urlopen(r, timeout=120) as f: return f.status, f.read(), time.time() - t
+    except urllib.error.HTTPError as e: return e.code, e.read(), time.time() - t
+bad = []
+st, body, dt = post(long_body)
+if st != 503 or b"--step-timeout" not in body or not 2.5 < dt < 5.5: bad.append(f"deadline {st} {dt:.1f}")
+s = socket.create_connection(("127.0.0.1", int(port)))
+s.sendall(b"POST /v1/rerank HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+          b"Content-Length: %d\r\n\r\n" % len(long_body) + long_body)
+time.sleep(1.0)
+s.close()
+# The engine is busy (429) until the cancelled job stops: within 2 s.
+t0, st = time.time(), 0
+while time.time() - t0 < 4.0 and st != 200:
+    st, body, _ = post(json.dumps({"query": "q", "documents": ["a", "b"]}).encode())
+    if st != 200: time.sleep(0.05)
+if st != 200 or time.time() - t0 > 2.0: bad.append(f"after hang-up {st} {time.time() - t0:.1f}")
+print("ok" if not bad else "bad " + "; ".join(bad))
+PY
+)
+    [ "$r" = ok ] && pass "rerank: past half of --step-timeout 503, a hang-up frees the engine within 2 s" \
+        || fail "rerank deadline and cancel ($r)"
+    kill -0 "$SERVER_PID" 2>/dev/null && pass "rerank: the server is still up" || fail "rerank: the server exited"
     stop
     if have "${DAVROS_MODERNBERT_EMBED:-}"; then
         start "$DAVROS_MODERNBERT_EMBED"
@@ -173,6 +239,27 @@ PY
 )
     case "$r" in ok*) pass "systemone: answers and errors equal llama.cpp's (max score diff ${r#ok })" ;;
                  *) fail "systemone ($r)" ;; esac
+    r=$("$PY" - "$PORT" <<'PY'
+import json, sys, time, urllib.request, urllib.error
+port = sys.argv[1]
+def post(body, raw=None):
+    data = raw if raw is not None else json.dumps(body).encode()
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/systemone", data=data,
+                               headers={"Content-Type": "application/json"})
+    t = time.time()
+    try:
+        with urllib.request.urlopen(r, timeout=300) as f: return f.status, f.read(), time.time() - t
+    except urllib.error.HTTPError as e: return e.code, e.read(), time.time() - t
+bad = []
+big = {"state": "x", "questions": {f"q{j}": {"type": "choice", "instructions": "p",
+       "criteria": {f"o{i}": "d" * 50 for i in range(255)}} for j in range(64)}}
+st, body, dt = post(big)
+if st != 400 or b"--encoder-max-tokens" not in body or dt > 10: bad.append(f"budget {st} {dt:.1f}")
+print("ok" if not bad else "bad " + "; ".join(bad))
+PY
+)
+    [ "$r" = ok ] && pass "systemone: over the token budget 400" \
+        || fail "systemone limits ($r)"
     stop
 fi
 echo "=== $n_pass passed, $n_fail failed ==="

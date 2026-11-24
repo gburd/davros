@@ -111,6 +111,7 @@ struct EngineJob {
     int               reject_status;     /* 429 | 503 with ENGINE_REJECTED */
     const char       *reject_why;
     int64_t           deadline_ns;       /* queue timeout (xtc_clock_mono), 0 = none */
+    int64_t           run_deadline_ns;   /* exclusive work stops past this (xtc_clock_mono), 0 = none */
     int               last_position;
     BatchCoreJob      core;              /* batched jobs: the core's view */
     /* Exclusive pieces not yet delivered (device thread while running). */
@@ -272,6 +273,17 @@ int engine_job_piece(EngineJob *job, const char *piece);
 
 /* 1 when the job was cancelled (poll from long-running exclusive work). */
 int engine_job_cancelled(EngineJob *job);
+
+/* Exclusive work that must not outrun the hang watchdog (--step-timeout)
+ * calls engine_job_limit_run when it starts: the job may then run for half
+ * of step_timeout_s (no limit when it is 0). It polls
+ * engine_job_should_stop: 0 to go on, ENGINE_STOP_CANCELLED, or
+ * ENGINE_STOP_DEADLINE once that time has passed. The poll is safe from
+ * any thread (the thread pool's too). */
+#define ENGINE_STOP_CANCELLED 1
+#define ENGINE_STOP_DEADLINE  2
+void engine_job_limit_run(EngineJob *job, int step_timeout_s);
+int engine_job_should_stop(EngineJob *job);
 
 /* The hang watchdog's default: log, xtc_dump to stderr, _exit(70). */
 void engine_default_on_hang(EngineShared *sh, int64_t ran_ns);
