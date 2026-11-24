@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 struct ModelEntry {
     ModelRegistry *r;
@@ -233,8 +232,7 @@ static int wait_pending(ModelRegistry *r) {
         int more = r->ops.collect ? r->ops.collect(r->ops.ud) : 1;
         if (atomic_load(&r->pending_bytes) < p0) return 1;
         if (!more) return 0;
-        struct timespec ts = { 0, 1000 * 1000 };
-        nanosleep(&ts, NULL);
+        (void)xtc_thrd_sleep_ns(1000 * 1000);
     }
     return 0;
 }

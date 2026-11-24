@@ -67,8 +67,8 @@ void unpack_ternary_block_avx2(tn_i8 *out, const tn_u8 *packed, int count);
 /**
  * Returns the number of packed bytes needed for `count` ternary weights.
  */
-static inline size_t packed_bytes(int count) {
-    return ((size_t)count + 3) >> 2;  /* ceil(count / 4) */
+static inline size_t packed_bytes(size_t count) {
+    return (count + 3) >> 2;  /* ceil(count / 4) */
 }
 
 #endif /* TN_UNPACK_H */

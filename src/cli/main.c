@@ -758,7 +758,9 @@ int main(int argc, char **argv) {
     GGUFWeightStore *gguf_store = NULL;
     MappedFile mf;
     memset(&mf, 0, sizeof(mf));
+#ifndef _WIN32
     mf.fd = -1;
+#endif
     SrcModel *src = NULL;           /* the GGUF or safetensors files (LoadedModel.src) */
     SrcKind src_kind = SRC_KIND_GGUF;
     RunState *s = NULL;

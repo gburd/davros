@@ -551,9 +551,9 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
         } else if (strcmp(argv[i], "--proj") == 0 && i + 1 < argc) {
             args->proj_path = argv[++i];
         } else if (strcmp(argv[i], "--temperature") == 0 && i + 1 < argc) {
-            args->temperature = atof(argv[++i]);
+            args->temperature = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
-            args->top_p = atof(argv[++i]);
+            args->top_p = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
             args->max_tokens = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {

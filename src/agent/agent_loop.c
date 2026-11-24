@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/compat.h" /* strtok_r on MSVC */
+
 /*
  * The agent loop (2026-11-19, ROADMAP 2.8): the model writes text; when it
  * closes a tag (<exec>, <save_memory>, <search_memory>) the generation is

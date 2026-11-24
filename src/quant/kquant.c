@@ -169,7 +169,7 @@ static void quantize_row_q4_0_ref(const float * restrict x, block_q4_0 * restric
 
     assert(k % qk == 0);
 
-    const int nb = k / qk;
+    const int nb = (int)(k / qk);
 
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
@@ -206,7 +206,7 @@ static void quantize_row_q4_1_ref(const float * restrict x, block_q4_1 * restric
 
     assert(k % qk == 0);
 
-    const int nb = k / qk;
+    const int nb = (int)(k / qk);
 
     for (int i = 0; i < nb; i++) {
         float min = FLT_MAX;
@@ -243,7 +243,7 @@ static void quantize_row_q5_0_ref(const float * restrict x, block_q5_0 * restric
 
     assert(k % qk == 0);
 
-    const int nb = k / qk;
+    const int nb = (int)(k / qk);
 
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
@@ -287,7 +287,7 @@ static void quantize_row_q5_1_ref(const float * restrict x, block_q5_1 * restric
 
     assert(k % qk == 0);
 
-    const int nb = k / qk;
+    const int nb = (int)(k / qk);
 
     for (int i = 0; i < nb; i++) {
         float min = FLT_MAX;
@@ -329,7 +329,7 @@ static void quantize_row_q5_1_ref(const float * restrict x, block_q5_1 * restric
 // reference implementation for deterministic creation of model files
 static void quantize_row_q8_0_ref(const float * restrict x, block_q8_0 * restrict y, int64_t k) {
     assert(k % QK8_0 == 0);
-    const int nb = k / QK8_0;
+    const int nb = (int)(k / QK8_0);
 
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
@@ -347,7 +347,7 @@ static void quantize_row_q8_0_ref(const float * restrict x, block_q8_0 * restric
         for (int j = 0; j < QK8_0; ++j) {
             const float x0 = x[i*QK8_0 + j]*id;
 
-            y[i].qs[j] = roundf(x0);
+            y[i].qs[j] = (int8_t)roundf(x0);
         }
     }
 }
@@ -571,7 +571,7 @@ static inline void get_scale_min_k4(int j, const uint8_t * restrict q, uint8_t *
 
 static void quantize_row_q2_K_ref(const float * restrict x, block_q2_K * restrict y, int64_t k) {
     assert(k % QK_K == 0);
-    const int nb = k / QK_K;
+    const int nb = (int)(k / QK_K);
 
     uint8_t L[QK_K];
     uint8_t Laux[16];
@@ -860,7 +860,7 @@ static size_t quantize_q2_K(const float * restrict src, void * restrict dst, int
     else {
         char * qrow = (char *)dst;
         for (int64_t row = 0; row < nrow; ++row) {
-            quantize_row_q2_K_impl(src, (block_q2_K*)qrow, n_per_row, quant_weights);
+            quantize_row_q2_K_impl(src, (block_q2_K*)qrow, (int)n_per_row, quant_weights);
             src += n_per_row;
             qrow += row_size;
         }
@@ -872,7 +872,7 @@ static size_t quantize_q2_K(const float * restrict src, void * restrict dst, int
 
 static void quantize_row_q3_K_ref(const float * restrict x, block_q3_K * restrict y, int64_t k) {
     assert(k % QK_K == 0);
-    const int nb = k / QK_K;
+    const int nb = (int)(k / QK_K);
 
     int8_t L[QK_K];
     float scales[QK_K / 16];
@@ -947,7 +947,7 @@ static void quantize_row_q3_K_ref(const float * restrict x, block_q3_K * restric
 }
 static void quantize_row_q3_K_impl(const float * restrict x, block_q3_K * restrict y, int64_t n_per_row, const float * restrict quant_weights) {
     assert(n_per_row % QK_K == 0);
-    const int nb = n_per_row / QK_K;
+    const int nb = (int)(n_per_row / QK_K);
 
     int8_t L[QK_K];
     float scales[QK_K / 16];
@@ -1049,7 +1049,7 @@ static size_t quantize_q3_K(const float * restrict src, void * restrict dst, int
 
 static void quantize_row_q4_K_ref(const float * restrict x, block_q4_K * restrict y, int64_t k) {
     assert(k % QK_K == 0);
-    const int nb = k / QK_K;
+    const int nb = (int)(k / QK_K);
 
     uint8_t L[QK_K];
     uint8_t Laux[32];

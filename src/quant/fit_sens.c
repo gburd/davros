@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/compat.h" /* strtok_r on MSVC */
+
 static const struct {
     const char *hf, *gguf;
 } k_roles[] = {
