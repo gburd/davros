@@ -15,6 +15,7 @@
 - Why: review /scratch/davros/reviews/w2-io.md F5, F6, F7, F8, F10, F12.
 - Verified: test_kv_disk 112/112, test_kv_pool 69/69, test_config_writer 22/22,
   e2e_kv_disk 22/22 (arnold, clang).
+
 ### 2026-11-23 — trellis codes on Vulkan and CUDA, faster CPU decode (wip/w3-trgpu, ROADMAP 5.12)
 
 - Vulkan (`gpu/vk_model.c`, `shaders/trellis_{rht,mv,dq}.comp`): DV_TRELLIS matrices uploaded
