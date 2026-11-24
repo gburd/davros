@@ -897,7 +897,7 @@ extern "C" int cu_gather_rows(void *st, const float *src, float *dst, const int 
  * CUDA decode kernels (runtime_cuda/inkling/gemv.py and matvec.ptx; MIT,
  * Copyright (c) 2026 Shin Megami Boson; see NOTICE): a chunk of 8 columns
  * reads one 64-bit window of the row's bit stream and takes each 12-bit
- * state with fixed shifts; the table sits in shared memory. */
+ * state with fixed shifts. */
 
 /* The 64 stream bits of row (words long) from the word holding bit `bit`. */
 static __device__ __forceinline__ unsigned long long tr_window(const uint32_t *row, uint32_t words, uint32_t bit) {
@@ -947,29 +947,31 @@ __global__ void tr_rht_kernel(const float *x, float *out, const uint32_t *signs,
     for (int e = threadIdx.x; e < n; e += blockDim.x) o[e] = s[e] * norm;
 }
 
+#ifndef TR_RHT_THREADS
+#define TR_RHT_THREADS 576   /* RTX 3070 Ti sweep of 256, 576, 1024 (2026-11-23) */
+#endif
 extern "C" int cu_tr_rht(void *st, const float *x, float *out, const uint32_t *signs, const float *bt, int n,
                          int a, int p, float norm, int rows) {
     /* The default dynamic shared limit, and a thread per Paley output. */
-    if ((size_t)n * 4 > 48 * 1024 || p > 256) return -1;
-    tr_rht_kernel<<<(unsigned)rows, 256, (size_t)n * 4, ST(st)>>>(x, out, signs, bt, n, a, p, norm);
+    if ((size_t)n * 4 > 48 * 1024 || p > TR_RHT_THREADS) return -1;
+    tr_rht_kernel<<<(unsigned)rows, TR_RHT_THREADS, (size_t)n * 4, ST(st)>>>(x, out, signs, bt, n, a, p, norm);
     return LAUNCHED();
 }
 
 /* The trellis GEMV: a warp per weight row of one row group, lane L taking
- * chunks L, L + 32, ...; R input rows per pass. The block stages the table
- * in shared memory, then its warps stride over the group's rows. Each lane
- * sums its chunks in order and the warp sums lanes in a fixed tree, so a
- * row's result does not depend on how many input rows the launch has
- * (batch invariant) or on the grid. */
+ * chunks L, L + 32, ...; R input rows per pass, warps striding over the
+ * group's rows. The table is read through the read-only data cache: on an
+ * RTX 3070 Ti that beat staging it in shared memory per block by 20% of a
+ * SmolLM2-135M decode step (the 16 KiB copy per block cost more than the
+ * L1 misses it saved). Each lane sums its chunks in order and the warp sums
+ * lanes in a fixed tree, so a row's result does not depend on how many
+ * input rows the launch has (batch invariant) or on the grid. */
 #define TR_WARPS 8
 template <int R>
 __global__ void __launch_bounds__(TR_WARPS * 32)
 tr_gemv_kernel(const uint32_t *__restrict__ codes, const float *__restrict__ scales, const int *__restrict__ map,
                const float *__restrict__ table, const float *__restrict__ x, float *__restrict__ out, int n, int d,
                int k, int grows, int rows, int acc) {
-    __shared__ float tab[4096];
-    for (int i = threadIdx.x; i < 4096; i += blockDim.x) tab[i] = __ldg(table + i);
-    __syncthreads();
     int lane = threadIdx.x & 31;
     const uint32_t P = ((uint32_t)n + 31u) / 32u * 32u, words = P / 32u * (uint32_t)k;
     for (int j = blockIdx.x * TR_WARPS + (threadIdx.x >> 5); j < grows; j += gridDim.x * TR_WARPS) {
@@ -981,7 +983,7 @@ tr_gemv_kernel(const uint32_t *__restrict__ codes, const float *__restrict__ sca
             unsigned long long v = tr_window(row, words, (P - 8u - 8u * (uint32_t)c) * (uint32_t)k);
             float wv[8];
 #pragma unroll
-            for (int i = 0; i < 8; i++) wv[i] = tab[(uint32_t)(v >> ((7 - i) * k)) & 4095u];
+            for (int i = 0; i < 8; i++) wv[i] = __ldg(table + ((uint32_t)(v >> ((7 - i) * k)) & 4095u));
 #pragma unroll
             for (int r = 0; r < R; r++)
                 if (r < rows) {
