@@ -57,7 +57,7 @@ int davros_file_read(const char *path, size_t max_bytes, char **out, size_t *len
  * handle to sync, and NTFS journals the rename.
  * shortcut: raw open(2) of the directory, since xtc_fs_open has no
  * O_DIRECTORY; replace once libxtc can open a directory for fsync. */
-static int sync_parent(const char *path) {
+int davros_sync_parent(const char *path) {
 #if TN_POSIX
     char dir[1100];
     const char *slash = strrchr(path, '/');
@@ -96,6 +96,6 @@ int davros_file_replace(const char *path, const void *data, size_t len) {
     if (!ok || xtc_fs_rename(tmp, path) != XTC_OK) { (void)xtc_fs_unlink(tmp); return -1; }
     /* The new file is in place; a failed directory sync only weakens
      * durability, so it is not an error. */
-    (void)sync_parent(path);
+    (void)davros_sync_parent(path);
     return 0;
 }

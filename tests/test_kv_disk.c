@@ -26,6 +26,7 @@
 #include "kv_cache/kvstore.h"
 
 #include <xtc_inject.h>
+#include "core/platform.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -177,6 +178,33 @@ static void test_roundtrip_and_reopen(void) {
     TEST_ASSERT(loads(d, &m, 500, 150, 150, 2), "the extension's rows");
     kv_disk_close(d);
     clear_dir();
+}
+
+/* davros.file.dir_synced: one per directory fsync after a rename. */
+static int g_dir_syncs;
+static void count_dir_sync(const char *name, void *user) {
+    (void)name;
+    (void)user;
+    g_dir_syncs++;
+}
+
+/* A put syncs the directory after the rename, so a checkpoint whose put
+ * returned 0 survives a crash (libcmc 2.3.1 evaluation, F2). */
+static void test_dir_synced(void) {
+#if TN_POSIX
+    KvDiskModel m = model(9);
+    KvDisk *d = NULL;
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open");
+    TEST_ASSERT(xtc_inject_attach("davros.file.dir_synced", count_dir_sync, NULL) == XTC_OK,
+                "attach the directory-sync counter");
+    g_dir_syncs = 0;
+    fill(3, 40);
+    TEST_ASSERT(put(d, &m, 700, 40, 10) == 0, "put");
+    TEST_ASSERT(g_dir_syncs >= 1, "the put synced the directory after its rename");
+    (void)xtc_inject_detach("davros.file.dir_synced");
+    kv_disk_close(d);
+    clear_dir();
+#endif
 }
 
 static void test_budget(void) {
@@ -561,6 +589,7 @@ int main(void) {
     test_concurrent_writers();
     test_keys();
     test_inflight_cap();
+    test_dir_synced();
     rmdir(g_dir);
     TEST_SUMMARY();
 }

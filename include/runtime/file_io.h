@@ -29,4 +29,10 @@ int davros_file_read_fd(int fd, size_t max_bytes, char **out, size_t *len);
  * the rename holds. Returns 0, or -1 with the temp file removed. */
 int davros_file_replace(const char *path, const void *data, size_t len);
 
+/* Makes a rename into path's directory durable (fsyncs path's parent
+ * directory; POSIX only, a no-op elsewhere). 0, or -1 when the directory
+ * could not be opened or synced; callers treat -1 as weaker durability,
+ * not as a failed write. */
+int davros_sync_parent(const char *path);
+
 #endif /* DAVROS_RUNTIME_FILE_IO_H */

@@ -4,6 +4,7 @@
 #include "kv_cache/kv_disk.h"
 #include "core/log.h"
 #include "core/platform.h"
+#include "runtime/file_io.h"
 
 #include <xtc.h>
 #include <xtc_aio.h>
@@ -545,6 +546,9 @@ static int write_file(KvDisk *d, const KvDiskCkpt *c, const char *name, int64_t 
     ok = xtc_fs_close(fd) == XTC_OK && ok;
     free(chunks);
     if (!ok || xtc_fs_rename(tmp, path) != XTC_OK) { (void)xtc_fs_unlink(tmp); return -1; }
+    /* Without the directory sync a checkpoint whose put returned 0 can be
+     * gone after a crash (found by the libcmc 2.3.1 evaluation, F2). */
+    (void)davros_sync_parent(path);
     return 0;
 }
 
