@@ -126,6 +126,13 @@ static void test_q8_0_act_dots(void) {
                             v ? "VNNI row dot matches integer reference"
                               : "AVX2/scalar row dot matches integer reference");
             }
+#if TN_ARCH_RISCV
+            if (type == GGUF_TYPE_Q8_0 && tn_q8_0_act_vnni_ok()) {
+                float s0 = tn_dot_q8_0_q8_0(row, a, nb, 0);
+                float s1 = tn_dot_q8_0_q8_0(row, a, nb, tn_q8_0_act_vnni_ok());
+                TEST_ASSERT(memcmp(&s0, &s1, sizeof s0) == 0, "Q8_0 RVV dot == scalar dot (bits)");
+            }
+#endif
             free(row); free(x); free(a);
         }
     }
@@ -150,6 +157,12 @@ static void test_q4k_vnni_matches_avx2(void) {
         float d0 = tn_dot_q4k_row_q8k(row, a, nb, 0);
         float d1 = tn_dot_q4k_row_q8k(row, a, nb, 1);
         TEST_ASSERT(fabsf(d0 - d1) <= 1e-5f * (1.0f + fabsf(d0)), "Q4_K VNNI dot == AVX2 dot");
+#if TN_ARCH_RISCV
+        /* The RVV dot reproduces the scalar kernel's integer sums and float
+         * formula, so the two agree to the bit. */
+        if (tn_q4k_vnni_ok())
+            TEST_ASSERT(memcmp(&d0, &d1, sizeof d0) == 0, "Q4_K RVV dot == scalar dot (bits)");
+#endif
         free(row); free(x); free(a);
     }
 }

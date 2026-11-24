@@ -1,7 +1,12 @@
+/* _DEFAULT_SOURCE for syscall() (riscv_hwprobe) under strict -std=c99 on glibc. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include "math/cpu_features.h"
 #include "core/platform.h"
-#include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* ── x86-64 CPUID detection ───────────────────────────────────────────────── */
 #if TN_ARCH_X86
@@ -210,6 +215,29 @@ static void detect_arm_apple(TnCpuFeatures *f) {
 
 #endif /* TN_ARCH_ARM */
 
+/* ── RISC-V feature detection ─────────────────────────────────────────────── */
+#if TN_ARCH_RISCV && defined(__linux__)
+#include <sys/auxv.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#if defined(__NR_riscv_hwprobe)
+#include <asm/hwprobe.h>
+#endif
+
+/* riscv_hwprobe (Linux 6.4+) names the vector extensions; without it the V
+ * bit of AT_HWCAP still says whether the kernel enabled vectors. */
+static void detect_riscv_linux(TnCpuFeatures *f) {
+    f->rvv = (getauxval(AT_HWCAP) & (1UL << ('V' - 'A'))) != 0;
+#if defined(__NR_riscv_hwprobe) && defined(RISCV_HWPROBE_EXT_ZVFHMIN)
+    struct riscv_hwprobe p = { .key = RISCV_HWPROBE_KEY_IMA_EXT_0, .value = 0 };
+    if (syscall(__NR_riscv_hwprobe, &p, 1, 0, NULL, 0) == 0 && p.key >= 0) {
+        f->rvv = (p.value & RISCV_HWPROBE_IMA_V) != 0;
+        f->rvv_zvfhmin = f->rvv && (p.value & RISCV_HWPROBE_EXT_ZVFHMIN) != 0;
+    }
+#endif
+}
+#endif /* TN_ARCH_RISCV && __linux__ */
+
 /* ── Cached result ────────────────────────────────────────────────────────── */
 static TnCpuFeatures g_features;
 static bool          g_detected = false;
@@ -246,6 +274,10 @@ const TnCpuFeatures *tn_cpu_features_detect(void) {
 #  endif
 #endif
 
+#if TN_ARCH_RISCV && defined(__linux__)
+    detect_riscv_linux(&g_features);
+#endif
+
     /* Populate best_backend name */
     const char *name = tn_cpu_best_backend_name(&g_features);
     strncpy(g_features.best_backend, name, sizeof(g_features.best_backend) - 1);
@@ -266,7 +298,18 @@ const char *tn_cpu_best_backend_name(const TnCpuFeatures *f) {
     if (f->arm_dotprod) return "NEON+dotprod";
     if (f->neon)        return "NEON";
 
+    if (f->rvv)         return "RVV";
+
     return "Scalar";
+}
+
+bool tn_cpu_use_rvv(void) {
+    static int force_scalar = -1;
+    if (force_scalar < 0) {
+        const char *e = getenv("TN_FORCE_BACKEND");
+        force_scalar = e && strcmp(e, "scalar") == 0;
+    }
+    return tn_cpu_features_detect()->rvv && !force_scalar;
 }
 
 void tn_cpu_features_report(const TnCpuFeatures *f) {
@@ -293,6 +336,11 @@ void tn_cpu_features_report(const TnCpuFeatures *f) {
     printf("  SVE2         : %s\n", f->arm_sve2     ? "YES" : "no");
     printf("  BF16         : %s\n", f->arm_bf16     ? "YES" : "no");
     printf("  Apple Silicon: %s\n", f->apple_silicon? "YES" : "no");
+#endif
+#if TN_ARCH_RISCV
+    printf("  [RISC-V]\n");
+    printf("  V (RVV 1.0)  : %s\n", f->rvv         ? "YES" : "no");
+    printf("  Zvfhmin      : %s\n", f->rvv_zvfhmin ? "YES" : "no");
 #endif
     printf("  Best backend : %s\n", tn_cpu_best_backend_name(f));
 }

@@ -31,6 +31,7 @@
 #include "threading/thread_pool.h"
 #include "core/platform.h"
 #include "math/cpu_features.h"
+#include "math/matmul_rvv.h"
 #include "memory/thread_buf.h"
 #include <math.h>
 #include <stdint.h>
@@ -525,6 +526,8 @@ int tn_q4k_vnni_ok(void) {
         env = (e && e[0] == '0') ? 0 : 1;
     }
     return (env && tn_cpu_features_detect()->avx512vnni) ? 1 : 0;
+#elif TN_ARCH_RISCV
+    return tn_cpu_use_rvv() ? 1 : 0;   /* 1 = the RVV dot (matmul_rvv.c) */
 #else
     return 0;
 #endif
@@ -534,6 +537,8 @@ float tn_dot_q4k_row_q8k(const uint8_t *row_q4k, const TnQ8KActBlock *acts,
                          int n_blocks, int vnni) {
 #if Q4K_HAS_VNNI
     if (vnni) return dot_q4k_row_q8k_vnni(row_q4k, acts, n_blocks);
+#elif TN_ARCH_RISCV
+    if (vnni) return tn_rvv_dot_q4k_q8k(row_q4k, acts, n_blocks);
 #endif
     (void)vnni;
     return dot_q4k_row_q8k(row_q4k, acts, n_blocks);

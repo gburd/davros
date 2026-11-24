@@ -24,6 +24,14 @@ ifeq ($(UNAME_M),riscv64)
 else
     MARCH_NATIVE = -march=native
 endif
+# Sanitizers for `make debug`/`make test`/check-dst.  illumos gcc has no
+# ASan and no UBSan runtime: UBSan traps (SIGILL at the faulting
+# instruction, no runtime needed) and memory errors go unchecked there.
+ifeq ($(UNAME_S),SunOS)
+    SAN = -fsanitize=undefined -fsanitize-trap=undefined
+else
+    SAN = -fsanitize=address -fsanitize=undefined
+endif
 # -MMD -MP: emit build/**.d header-dependency files (included at the bottom)
 # so editing a header rebuilds every object that includes it. 2026-10-18:
 # without this, adding a field to a struct embedded elsewhere (GenerationParams
@@ -46,9 +54,9 @@ DAVROS_VERSION_DEF += -DDAVROS_UPDATE_REPO=$(DAVROS_UPDATE_REPO)
 endif
 
 CFLAGS_RELEASE   = $(CFLAGS_COMMON)   -O3 $(MARCH_NATIVE) -DNDEBUG $(DAVROS_VERSION_DEF)
-CFLAGS_DEBUG     = $(CFLAGS_COMMON)   -g -O0 $(MARCH_NATIVE) -fsanitize=address -fsanitize=undefined -fno-sanitize-recover=undefined
+CFLAGS_DEBUG     = $(CFLAGS_COMMON)   -g -O0 $(MARCH_NATIVE) $(SAN) -fno-sanitize-recover=undefined
 CXXFLAGS_RELEASE = $(CXXFLAGS_COMMON) -O3 $(MARCH_NATIVE) -DNDEBUG $(DAVROS_VERSION_DEF)
-CXXFLAGS_DEBUG   = $(CXXFLAGS_COMMON) -g -O0 $(MARCH_NATIVE) -fsanitize=address -fsanitize=undefined -fno-sanitize-recover=undefined
+CXXFLAGS_DEBUG   = $(CXXFLAGS_COMMON) -g -O0 $(MARCH_NATIVE) $(SAN) -fno-sanitize-recover=undefined
 # TSan is incompatible with ASan/UBSan in the same binary, so it gets its own
 # variant (-O1: TSan docs recommend >-O0 for usable performance under load).
 CFLAGS_TSAN      = $(CFLAGS_COMMON)   -g -O1 $(MARCH_NATIVE) -fsanitize=thread
@@ -324,7 +332,7 @@ release:
 
 debug:
 	$(call ensure_variant,debug)
-	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" LDFLAGS="$(LDFLAGS) -fsanitize=address -fsanitize=undefined" all
+	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" LDFLAGS="$(LDFLAGS) $(SAN)" all
 
 # Portable, statically-libstdc++/libgcc-linked x86-64 binary for distribution.
 # Forces the VNNI per-file flags ON (the build host may lack VNNI) and compiles
@@ -455,6 +463,14 @@ $(AVX512_OBJS): build/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(ISA_AVX512) -c -o $@ $<
 
+# RISC-V vector kernels: this file alone is built for RVV 1.0 with Zvfhmin;
+# its callers check tn_cpu_use_rvv() first.  Elsewhere it compiles empty.
+ifeq ($(UNAME_M),riscv64)
+build/math/matmul_rvv.o: src/math/matmul_rvv.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -march=rv64gcv_zvfhmin -c -o $@ $<
+endif
+
 # The dispatcher stays at the baseline ISA (no SIMD codegen in the always-run
 # startup path). In the dist build, DISPATCH_DEFS=-DTN_FORCE_DISPATCH_ALL makes
 # every runtime branch present even though this TU is compiled at x86-64-v2;
@@ -517,7 +533,7 @@ build/tests/test_simd_vnni: tests/test_simd_vnni.c $(LIB_OBJS) $(XTC_LIB)
 # 2026-10-18: without this, `make debug && make test` failed to link
 # test_api_server/test_q2k_matvec (undefined __asan_*/__ubsan_*); CI never hit
 # it only because it runs release -> test -> debug.
-SAN_LINK_FLAGS = $(if $(filter debug,$(shell cat $(BUILD_STAMP) 2>/dev/null)),-fsanitize=address -fsanitize=undefined)
+SAN_LINK_FLAGS = $(if $(filter debug,$(shell cat $(BUILD_STAMP) 2>/dev/null)),$(SAN))
 
 # test_api_server links C++ objects (chat_template.o) so must use g++ as linker.
 # Compile the C test source with release flags to avoid sanitizer symbol mismatches.
@@ -637,7 +653,7 @@ test-packed: build/tests/test_packed_weights
 test:
 	$(call ensure_variant,debug)
 	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" \
-	        LDFLAGS="$(LDFLAGS) -fsanitize=address -fsanitize=undefined" run-tests
+	        LDFLAGS="$(LDFLAGS) $(SAN)" run-tests
 
 run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD))
 	@echo "=== Running tests ==="
@@ -680,7 +696,7 @@ XTC_SIM_PREFIX := $(abspath $(DST_BUILD))/xtc-inst
 XTC_SIM_LIB := $(XTC_SIM_PREFIX)/lib/libxtc-sim.a
 XTC_SIM_PC  := PKG_CONFIG_PATH=$(XTC_SIM_PREFIX)/lib/pkgconfig pkg-config --static
 DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200809L -g -O1 \
-               -fsanitize=address -fsanitize=undefined
+               $(SAN)
 # The objects that include libxtc headers are rebuilt against the sim build
 # (engine) or left out (server, runtime): the rest never see xtc_config.h.
 DST_OBJS    := $(filter-out build/engine/engine.o build/engine/device_worker.o build/api/http_server.o \
@@ -697,8 +713,8 @@ $(XTC_SIM_BUILD)/conf.stamp: FORCE
 
 $(XTC_SIM_LIB): $(XTC_SRC)/dist/configure $(XTC_SIM_BUILD)/conf.stamp
 	@mkdir -p $(XTC_SIM_BUILD)
-	cd $(XTC_SIM_BUILD) && CC="$(CC)" CFLAGS="-g -O1 -fsanitize=address -fsanitize=undefined" \
-	    LDFLAGS="-fsanitize=address -fsanitize=undefined" \
+	cd $(XTC_SIM_BUILD) && CC="$(CC)" CFLAGS="-g -O1 $(SAN)" \
+	    LDFLAGS="$(SAN)" \
 	    $(abspath $(XTC_SRC))/dist/configure $(XTC_SIM_CONF) --prefix=$(XTC_SIM_PREFIX) \
 	    > configure.log 2>&1 || { tail -20 configure.log >&2; exit 1; }
 	$(MAKE) -C $(XTC_SIM_BUILD) install > $(XTC_SIM_BUILD)/make.log 2>&1 || { tail -20 $(XTC_SIM_BUILD)/make.log >&2; exit 1; }
@@ -710,7 +726,7 @@ DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c
 $(DST_BUILD)/engine_bug%: tests/dst/engine.c $(DST_XTC_SRCS) $(XTC_SIM_LIB) FORCE_DST_OBJS
 	$(CC) $(DST_CFLAGS) $$($(XTC_SIM_PC) --cflags xtc-sim) $(if $(filter-out 0,$*),-DDAVROS_DST_INJECT_BUG=$*) \
 	    -o $@ tests/dst/engine.c $(DST_XTC_SRCS) $(DST_OBJS) $$($(XTC_SIM_PC) --libs xtc-sim) \
-	    -pthread -lm $(LDL) -fsanitize=address -fsanitize=undefined -lstdc++
+	    -pthread -lm $(LDL) $(SAN) -lstdc++
 
 .PHONY: FORCE_DST_OBJS check-dst check-dst-bugs
 FORCE_DST_OBJS:

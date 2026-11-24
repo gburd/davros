@@ -1011,7 +1011,10 @@ int main(void) {
             SH.core = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
             SH.capacity = 2;
             SH.max_waiting = 16;
-            SH.queue_timeout_s = 120;
+            /* Four requests on two slots: the last waits for a whole
+             * request, which under ASan on a slow core (riscv64 at
+             * rv64gc) passes 120 s.  Bounded by REQ_WAIT_NS instead. */
+            SH.queue_timeout_s = (int)(REQ_WAIT_NS / 1000000000LL);
             SH.run_exclusive = fake_exclusive;
             SH.device[0] = device_worker_start("cpu0");
             TEST_ASSERT(SH.core != NULL, "batch core with 2 slots, 8-row steps, 64-token budget");

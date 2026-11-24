@@ -16,6 +16,7 @@
  *   x86-64 Linux/macOS/Windows : CPUID instruction via GCC __cpuid_count()
  *   ARM Linux                  : getauxval(AT_HWCAP / AT_HWCAP2)
  *   ARM macOS (Apple Silicon)  : sysctlbyname("hw.optional.arm.FEAT_*")
+ *   RISC-V Linux               : riscv_hwprobe(2), else getauxval(AT_HWCAP)
  */
 
 typedef struct {
@@ -35,6 +36,10 @@ typedef struct {
     bool arm_sve2;       /* SVE2 scalable vectors — Cortex-X4+, Apple M4+ */
     bool arm_bf16;       /* ARM BF16 — Cortex-A78+, Apple M2+ */
 
+    /* RISC-V features */
+    bool rvv;            /* V: RVV 1.0 vectors (VLEN >= 128) */
+    bool rvv_zvfhmin;    /* Zvfhmin: f16 <-> f32 vector conversion */
+
     /* Apple Silicon specific */
     bool apple_silicon;  /* True if running on Apple M-series */
 
@@ -48,6 +53,13 @@ typedef struct {
  * Returns pointer to a static TnCpuFeatures (no allocation).
  */
 const TnCpuFeatures *tn_cpu_features_detect(void);
+
+/*
+ * True when the RVV kernels (matmul_rvv.c) should run: the CPU has V and
+ * TN_FORCE_BACKEND is not "scalar" (the A/B switch, as for simd_dispatch).
+ * Always false off RISC-V.
+ */
+bool tn_cpu_use_rvv(void);
 
 /*
  * Print a formatted table of detected CPU features to stdout.

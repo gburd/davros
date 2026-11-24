@@ -301,6 +301,7 @@ set(MATH_SOURCES
     src/math/matmul_q5_1.c
     src/math/matmul_q8_0.c
     src/math/matmul_q6k.c
+    src/math/matmul_rvv.c
     src/math/matmul_kq.c
     src/math/q8_0_act.c
     src/math/q8_0_amx.c
@@ -770,6 +771,11 @@ if(NOT MSVC)
     # After the dist block's set_source_files_properties, which would replace
     # COMPILE_OPTIONS: append, so both the ISA flags and this one apply.
     set_property(SOURCE ${DAVROS_NO_FMA_CONTRACT_SRCS} APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
+# RISC-V: the vector kernels carry RVV 1.0 + Zvfhmin; the callers pick them
+# at run time (cpu_features.h tn_cpu_use_rvv).
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64" AND NOT MSVC)
+    set_property(SOURCE src/math/matmul_rvv.c APPEND PROPERTY COMPILE_OPTIONS -march=rv64gcv_zvfhmin)
 endif()
 
 # ---------------------------------------------------------------------------

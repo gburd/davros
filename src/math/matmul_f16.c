@@ -33,6 +33,8 @@
 
 #include "math/matmul_f16.h"
 #include "core/f16.h"
+#include "math/cpu_features.h"
+#include "math/matmul_rvv.h"
 #include "threading/thread_pool.h"
 #include "core/platform.h"
 #include <stdint.h>
@@ -54,6 +56,7 @@ typedef struct {
     const float *x;
     const tn_u16 *w;
     int n, d;
+    int rvv;            /* run tn_rvv_f16_rows (chosen on the dispatching thread) */
 } MatmulF16Args;
 
 static void matmul_f16_task(void *arg, int thread_id, int start, int end) {
@@ -184,6 +187,9 @@ static void matmul_f16_task(void *arg, int thread_id, int start, int end) {
     }
 
 #else
+#  if TN_ARCH_RISCV
+    if (a->rvv) { tn_rvv_f16_rows(a->out, a->x, a->w, a->n, start, end); return; }
+#  endif
     /* Scalar fallback */
     for (int i = start; i < end; i++) {
         const tn_u16 *row = a->w + (size_t)i * a->n;
@@ -198,7 +204,8 @@ static void matmul_f16_task(void *arg, int thread_id, int start, int end) {
 
 void parallel_matmul_f16(float *out, const float *x, const tn_u16 *w,
                           int n, int d, ThreadPool *tp) {
-    MatmulF16Args args = { .out = out, .x = x, .w = w, .n = n, .d = d };
+    MatmulF16Args args = { .out = out, .x = x, .w = w, .n = n, .d = d,
+                           .rvv = tn_cpu_use_rvv() && tn_cpu_features_detect()->rvv_zvfhmin };
     if (!tp) {
         matmul_f16_task(&args, 0, 0, d);
         return;

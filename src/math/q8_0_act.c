@@ -21,6 +21,7 @@
 #include "memory/aligned_alloc.h"
 #include "memory/thread_buf.h"
 #include "math/cpu_features.h"
+#include "math/matmul_rvv.h"
 #include "core/gguf_reader.h"
 #include <math.h>
 #include <stdlib.h>
@@ -52,6 +53,7 @@
 #endif
 #define Q8A_VNNI_EVEX 1
 #define Q8A_VNNI_VEX  2
+#define Q8A_RVV       3   /* RISC-V vectors (matmul_rvv.c): the Q8_0 dot only */
 
 /* Rows x tokens of Q8_0 dots per register tile (Q8T_R x Q8T_T accumulators). */
 #define Q8T_R 4
@@ -98,6 +100,8 @@ int tn_q8_0_act_vnni_ok(void) {
     if (f->avx512vnni) return Q8A_VNNI_EVEX;
     if (f->avx_vnni) return Q8A_VNNI_VEX;
     return 0;
+#elif TN_ARCH_RISCV
+    return tn_cpu_use_rvv() ? Q8A_RVV : 0;
 #else
     return 0;
 #endif
@@ -439,6 +443,9 @@ float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
         acc = fmaf(q8a_f16(blk) * a[b].d, (float)q8a_hsum_i32(p), acc);
     }
 #else
+#  if TN_ARCH_RISCV
+    if (vnni == Q8A_RVV) return tn_rvv_dot_q8_0_q8_0(row, a, nb);
+#  endif
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * Q8_0_BYTES;
         const int8_t *qw = (const int8_t *)(blk + 2);

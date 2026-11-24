@@ -161,6 +161,13 @@ typedef uint64_t tn_u64;
     #define TN_ARCH_X86 0
     #define TN_ARCH_ARM 0
 #endif
+/* RISC-V 64.  The base build is RV64GC; the vector kernels (matmul_rvv.c)
+ * are built for RVV 1.0 and chosen at run time (cpu_features.h). */
+#if defined(__riscv) && __riscv_xlen == 64
+    #define TN_ARCH_RISCV 1
+#else
+    #define TN_ARCH_RISCV 0
+#endif
 
 /* ── Portable software prefetch ───────────────────────────────────────────── */
 /* _mm_prefetch/_MM_HINT_T1 are x86-only (xmmintrin.h).  Use __builtin_prefetch
