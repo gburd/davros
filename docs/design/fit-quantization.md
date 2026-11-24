@@ -45,7 +45,7 @@ davros takes the method and the trellis format, in C, at load time:
 | LookAtMyQuant | davros |
 |---|---|
 | KL per item, measured on a GPU over hours | a **sensitivity table**: read from a LookAtMyQuant measurement file when given; otherwise computed at load by davros (cheap proxy, below), cached |
-| knapsack over options | the same knapsack in C (`src/quant/plan.c`), budget from the host |
+| knapsack over options | the same knapsack in C (`src/quant/fit_plan.c`), budget from the host |
 | llama.cpp types or its own codes | davros's native types (Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, F16) **and** trellis tr1..tr4 |
 | PyTorch quantizers | C quantizers: llama.cpp's reference K-quant quantizers ported, importance-weighted; a C Viterbi encoder for trellis |
 | packed file read by its runtimes | a GGUF with new tensor types for trellis rows, read by davros's CPU, Vulkan and CUDA kernels; also davros reads `opgraph-packed-1` files directly |
@@ -62,12 +62,12 @@ davros --model Qwen3-8B/            # a safetensors directory, BF16
 
 1. **Source.** The highest-precision weights available: safetensors (BF16/F16/F32) with
    `config.json` and the tokenizer files (ROADMAP 5.10), or a BF16/F16/F32 GGUF. A quantized
-   source is accepted only with a warning (requantizing compounds error) and only toward
-   larger or equal types unless `--fit-allow-requant`.
+   source is refused (requantizing compounds error); `--fit-allow-requant` is not built.
 2. **Budget.** `--fit auto` asks the placement code for what the run needs besides weights (KV
    for `--ctx-size` x `--parallel`, scratch, the compute buffers per device) and takes the rest
-   of the device's free memory, less a margin; with several devices, per device (the plan
-   prices each tensor on the device placement puts it on). `--fit 6GB` is an absolute budget.
+   of the device's free memory, less a margin (10% of free RAM); with several devices, per
+   device (the plan prices each tensor on the device placement puts it on). `--fit 6GB` is an
+   absolute budget, planned for the same devices.
    `--fit-target` picks what the budget counts (disk = stored bytes; ram/vram = resident).
 3. **Sensitivity.** In order of preference:
    a. a LookAtMyQuant measurement file (`--fit-sens`), mapped from HF names to GGUF names;
