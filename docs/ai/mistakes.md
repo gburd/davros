@@ -35,6 +35,17 @@
   code computes, never a look-alike from another tool; check a predictor for monotonicity in the
   resource it trades against.
 
+### 2026-11-24 — A GPU trap reported as a slow step (trellis on NVK)
+
+- **What happened:** the trellis GPU branch (d7829a01) recorded the GTX 1050 Ti / NVK failure as
+  "a 32-row step takes 1.8 s and hits nouveau's job timeout". The review timed the failing
+  steps at 9-12 s and found the kernel log full of `gr: TRAP ... SKED: REGISTER_COUNT
+  CTA_THREAD_DIMENSION_ZERO`, then a read fault at address 0: a GPU trap, not a slow kernel.
+  The same doc also called GPU step times "tok/s" served.
+- **Rule:** when a GPU test fails by timeout, read `dmesg` (or the driver's log) before naming
+  the cause, and time the failing step itself rather than quoting a benchmark's step. Label step
+  times as step times; served throughput is what `bench_serve` measures.
+
 ### 2026-11-23 — a restored shader stayed planted in the module; the server's text looked broken
 
 - wip/w3-trgpu: after planting two shader bugs to show test_vk_ops catches them, the shaders

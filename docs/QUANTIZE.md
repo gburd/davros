@@ -82,9 +82,17 @@ holds n x n floats per input (SmolLM2-1.7B: 0.25 GiB a layer), so it runs a
 range of layers at a time, as many as a quarter of free RAM holds.
 Encoding is slow: SmolLM2-1.7B takes about 50 minutes on 16 threads. Decode
 is slower than the K-quants: SmolLM2-1.7B TR3 12.7 tok/s on 8 threads of an
-i7-12800H against 34 for Q3_K_M; on an RTX 3070 Ti 94 tok/s (Vulkan) and 81
-(CUDA) for one request against 115 and 139 for Q3_K_M, and at 16 requests
-450 (Vulkan) and 675 (CUDA) against 671 and 679.
+i7-12800H against 34 for Q3_K_M. On an RTX 3070 Ti a one-row decode step takes
+10.6 ms of GPU time on Vulkan and 12.3 ms on CUDA against 8.7 and 7.2 for
+Q3_K_M, and a 16-row step 35.6 and 23.7 ms against 23.8 and 23.6. These are
+GPU step times, not served throughput, which has not been measured yet.
+On the GTX 1050 Ti under NVK (nouveau), long-context trellis steps trap the GPU
+(see below); the CPU, the other Vulkan devices tested and CUDA do not.
+Known problem on NVK (GTX 1050 Ti, nouveau): in `test_vk_model`'s long-context
+part, 32-row trellis steps take 9-12 s and then every step fails; the kernel log
+shows `gr: TRAP ... SKED: REGISTER_COUNT CTA_THREAD_DIMENSION_ZERO`, a read fault
+at address 0, then nouveau's job timeout. Q3_K_M under the same test does not
+trap. Short prompts complete. The cause is not yet found.
 `--tensor-type name=TR2` sets one role; a tensor a trellis code cannot hold
 (a width with no Hadamard construction, a non-projection) falls back to
 Q8_0 and is reported.
