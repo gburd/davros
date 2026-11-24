@@ -42,10 +42,14 @@ const FitInfo *fit_cmd_info(void) { return &g_info; }
  * each level created.  0, or -1 when no directory could be made. */
 static int cache_dir(const CliArgs *a, char *out, size_t cap) {
     const char *d;
-    if (a->fit_cache) snprintf(out, cap, "%s", a->fit_cache);
-    else if ((d = getenv("XDG_CACHE_HOME")) && *d) snprintf(out, cap, "%s/davros/fit", d);
-    else if ((d = getenv("HOME")) && *d) snprintf(out, cap, "%s/.cache/davros/fit", d);
-    else return -1;
+    if (a->fit_cache)
+        snprintf(out, cap, "%s", a->fit_cache);
+    else if ((d = getenv("XDG_CACHE_HOME")) && *d)
+        snprintf(out, cap, "%s/davros/fit", d);
+    else if ((d = getenv("HOME")) && *d)
+        snprintf(out, cap, "%s/.cache/davros/fit", d);
+    else
+        return -1;
     char p[1024];
     snprintf(p, sizeof(p), "%s", out);
     for (char *c = p + 1; *c; c++) {
@@ -83,8 +87,10 @@ static int source_ok(const SrcModel *m, const char *path) {
         int t = (int)h->tensors[i].type;
         if (h->tensors[i].n_dims >= 2 && t != GGUF_TYPE_F32 && t != GGUF_TYPE_F16 &&
             t != GGUF_TYPE_BF16) {
-            fprintf(stderr, "Error: --fit: %s holds %s tensors (%s); --fit quantizes a BF16, F16 "
-                    "or F32 source\n", path, gguf_type_name((GGUFType)t), h->tensors[i].name);
+            fprintf(stderr,
+                    "Error: --fit: %s holds %s tensors (%s); --fit quantizes a BF16, F16 "
+                    "or F32 source\n",
+                    path, gguf_type_name((GGUFType)t), h->tensors[i].name);
             return -1;
         }
     }
@@ -108,7 +114,7 @@ static int budget_of(const CliArgs *a, const SrcModel *m, FitKey *k) {
     }
     if (k->target == FIT_TARGET_DISK) {
         fprintf(stderr, "Error: --fit auto measures RAM or VRAM; with --fit-target disk give a "
-                "size\n");
+                        "size\n");
         return -1;
     }
     Config cfg;
@@ -118,7 +124,8 @@ static int budget_of(const CliArgs *a, const SrcModel *m, FitKey *k) {
         return -1;
     int ctx = a->ctx_size > 0 ? a->ctx_size : (cfg.seq_len < 4096 ? cfg.seq_len : 4096);
     int slots = a->server_mode && a->parallel > 0 ? a->parallel : 1;
-    int gl = a->gpu_layers == GPU_LAYERS_ALL || a->gpu_layers == GPU_LAYERS_UNSET ? -1 : a->gpu_layers;
+    int gl =
+        a->gpu_layers == GPU_LAYERS_ALL || a->gpu_layers == GPU_LAYERS_UNSET ? -1 : a->gpu_layers;
     const char *dev = k->target == FIT_TARGET_VRAM ? (a->device ? a->device : "vulkan") : a->device;
     if (device_fit_budget(dev, &cfg, &mc, slots, ctx, args_batch_tokens(a), gl, k->budget,
                           &k->n_devices, &k->gpu_from) != 0)
@@ -149,7 +156,8 @@ static int collect_imatrix(const char *src, const char *path, ThreadPool *tp) {
         if (t.add_bos_token && bos >= 0) toks[n++] = bos;
         int k = tokenizer_encode(&t, text, len, toks + n, (int)len + 1);
         int ctx = (n + k) / 2 < 512 ? (n + k) / 2 : 512;
-        ImatCollectOptions o = { ctx, 0, t.add_bos_token ? bos : -1, "davros fit calibration", NULL };
+        ImatCollectOptions o = { ctx, 0, t.add_bos_token ? bos : -1, "davros fit calibration",
+                                 NULL };
         ImatSet set;
         if (k > 0 && imatrix_collect(toks, n + k, &o, &lm.gguf_hdr, &lm.config, &lm.weights,
                                      lm.state, &lm.moe_config, tp, NULL, NULL, &set) == TN_OK) {
@@ -169,19 +177,21 @@ static void summarize(const FitItems *it) {
     int count[64] = { 0 }, tr[5] = { 0 };
     for (int i = 0; i < it->n; i++) {
         int t = it->items[i].type[it->items[i].choice];
-        if (qmix_trellis_k(t)) tr[qmix_trellis_k(t)]++;
-        else if (t >= 0 && t < 64) count[t]++;
+        if (qmix_trellis_k(t))
+            tr[qmix_trellis_k(t)]++;
+        else if (t >= 0 && t < 64)
+            count[t]++;
     }
     size_t o = 0;
     g_info.plan[0] = '\0';
     for (int t = 0; t < 64; t++)
         if (count[t] && o < sizeof(g_info.plan))
-            o += (size_t)snprintf(g_info.plan + o, sizeof(g_info.plan) - o, "%s%s %d", o ? ", " : "",
-                                  gguf_type_name((GGUFType)t), count[t]);
+            o += (size_t)snprintf(g_info.plan + o, sizeof(g_info.plan) - o, "%s%s %d",
+                                  o ? ", " : "", gguf_type_name((GGUFType)t), count[t]);
     for (int k = 1; k <= 4; k++)
         if (tr[k] && o < sizeof(g_info.plan))
-            o += (size_t)snprintf(g_info.plan + o, sizeof(g_info.plan) - o, "%sTR%d %d", o ? ", " : "", k,
-                                  tr[k]);
+            o += (size_t)snprintf(g_info.plan + o, sizeof(g_info.plan) - o, "%sTR%d %d",
+                                  o ? ", " : "", k, tr[k]);
 }
 
 /* Steps 5-6: sensitivities, plan, file. */
@@ -213,8 +223,8 @@ static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const 
     double loss;
     fit_items_totals(&it, cost, &loss);
     summarize(&it);
-    printf("[fit] plan: %s; %.2f GB%s, predicted KL %.4f (%s)\n", g_info.plan, (double)cost[0] / 1e9,
-           k->n_devices > 1 ? " + GPU" : "", loss, g_info.sensitivity);
+    printf("[fit] plan: %s; %.2f GB%s, predicted KL %.4f (%s)\n", g_info.plan,
+           (double)cost[0] / 1e9, k->n_devices > 1 ? " + GPU" : "", loss, g_info.sensitivity);
     /* A temp name of its own in the cache directory, so two runs planning
      * the same file at once never write into each other's. */
     char tmp[1200];
@@ -289,7 +299,7 @@ int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
         snprintf(imat, sizeof(imat), "%s/imatrix-%016llx.gguf", dir, (unsigned long long)k.src_id);
         if (!file_exists(imat) && collect_imatrix(a->model_path, imat, tp) != 0) {
             fprintf(stderr, "Error: --fit: could not measure an importance matrix (give one with "
-                    "--fit-imatrix)\n");
+                            "--fit-imatrix)\n");
             goto done;
         }
         im = imat;

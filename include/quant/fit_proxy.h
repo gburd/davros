@@ -35,7 +35,7 @@
 #include "threading/thread_pool.h"
 
 #define FIT_PROXY_ROWS 1024
-#define FIT_PROXY_TRELLIS_ROWS 256   /* of those, the first ones for a trellis code */
+#define FIT_PROXY_TRELLIS_ROWS 256 /* of those, the first ones for a trellis code */
 
 /* Fills every item's losses from m's tensors (im may be NULL).  Runs the
  * items in parallel on tp.  0, or -1 with a message. */

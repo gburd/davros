@@ -27,15 +27,21 @@
  * the trellis types are added (item_options sorts by price). */
 typedef struct {
     const char *name;
-    int trellis;      /* also TR2..TR4 for CPU tensors they fit */
+    int trellis; /* also TR2..TR4 for CPU tensors they fit */
     int n256, t256[FIT_MAX_OPTIONS];
     int n32, t32[FIT_MAX_OPTIONS];
 } FitCodes;
 
-#define KQ_256 7, { GGUF_TYPE_Q2_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q4_K, GGUF_TYPE_Q5_K, GGUF_TYPE_Q6_K, \
-                    GGUF_TYPE_Q8_0, GGUF_TYPE_F16 }
-#define KQ_32 6, { GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1, GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_1, GGUF_TYPE_Q8_0, \
-                   GGUF_TYPE_F16 }
+#define KQ_256                                                                          \
+    7, {                                                                                \
+        GGUF_TYPE_Q2_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q4_K, GGUF_TYPE_Q5_K, GGUF_TYPE_Q6_K, \
+            GGUF_TYPE_Q8_0, GGUF_TYPE_F16                                               \
+    }
+#define KQ_32                                                                           \
+    6, {                                                                                \
+        GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1, GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_1, GGUF_TYPE_Q8_0, \
+            GGUF_TYPE_F16                                                               \
+    }
 
 /* Trellis (LookAtMyQuant's codes, quant/trellis.h) decodes on the CPU only
  * and 3-4x slower than the K-quants, so it is offered only when asked for
@@ -79,9 +85,13 @@ int fit_parse_size(const char *s, int64_t *out) {
     char *end = NULL;
     if (!s || !isdigit((unsigned char)s[0])) return -1;
     double v = strtod(s, &end);
-    static const struct { const char *u; double m; } units[] = {
-        { "GB", 1e9 }, { "MB", 1e6 }, { "GiB", 1073741824.0 }, { "MiB", 1048576.0 },
-        { "G", 1e9 }, { "M", 1e6 }, { "B", 1 }, { "", 1 },
+    static const struct {
+        const char *u;
+        double m;
+    } units[] = {
+        { "GB", 1e9 },        { "MB", 1e6 }, { "GiB", 1073741824.0 },
+        { "MiB", 1048576.0 }, { "G", 1e9 },  { "M", 1e6 },
+        { "B", 1 },           { "", 1 },
     };
     for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); i++)
         if (strcmp(end, units[i].u) == 0 && v > 0 && v * units[i].m < 9.0e18) {
@@ -106,7 +116,10 @@ static uint64_t file_bytes(const SrcTensor *t, int type) {
  * the other block types to Q8_0 at upload (vk_model.c map_type). */
 static int gpu_resident_type(int type) {
     switch (type) {
-    case GGUF_TYPE_Q4_K: case GGUF_TYPE_Q6_K: case GGUF_TYPE_Q8_0: case GGUF_TYPE_F16:
+    case GGUF_TYPE_Q4_K:
+    case GGUF_TYPE_Q6_K:
+    case GGUF_TYPE_Q8_0:
+    case GGUF_TYPE_F16:
         return type;
     default:
         return GGUF_TYPE_Q8_0;
@@ -227,7 +240,10 @@ int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int targ
         int dev = gpu_from >= 0 && (l >= gpu_from || strcmp(t.name, "output.weight") == 0) ? 1 : 0;
         int nd = 1;
         for (int d = 3; d >= 1; d--)
-            if (t.dims[d] > 1) { nd = d + 1; break; }
+            if (t.dims[d] > 1) {
+                nd = d + 1;
+                break;
+            }
         if (!qmix_allows(t.name, nd)) {
             it->fixed[dev] += target == FIT_TARGET_DISK ? t.size_bytes : n_elems(&t) * 4;
             continue;
@@ -298,9 +314,16 @@ void fit_items_totals(const FitItems *it, uint64_t cost[2], double *loss) {
 
 uint64_t fit_cache_key(const FitKey *k) {
     /* Hashed field by field: the struct's padding is not part of it. */
-    uint64_t v[10] = { k->src_id, k->budget[0], k->budget[1], (uint64_t)k->target,
-                       (uint64_t)k->n_devices, (uint64_t)(int64_t)k->gpu_from, k->sens_id,
-                       k->imatrix_id, FIT_QUANT_VERSION, 0 };
+    uint64_t v[10] = { k->src_id,
+                       k->budget[0],
+                       k->budget[1],
+                       (uint64_t)k->target,
+                       (uint64_t)k->n_devices,
+                       (uint64_t)(int64_t)k->gpu_from,
+                       k->sens_id,
+                       k->imatrix_id,
+                       FIT_QUANT_VERSION,
+                       0 };
     char buf[sizeof(v) + sizeof(k->codes)];
     memcpy(buf, v, sizeof(v));
     memcpy(buf + sizeof(v), k->codes, sizeof(k->codes));
@@ -360,7 +383,7 @@ int fit_write(const FitWriteOptions *o, const FitItems *it) {
     memset(&r, 0, sizeof(r));
     r.in_path = o->src_path;
     r.out_path = o->out_path;
-    r.ftype = QMIX_FTYPE_Q4_K_M;   /* the mix is only the fallback for tensors not in the plan */
+    r.ftype = QMIX_FTYPE_Q4_K_M; /* the mix is only the fallback for tensors not in the plan */
     r.file_type = QMIX_FTYPE_Q4_K_M;
     r.imatrix_path = o->imatrix_path;
     r.threads = o->threads;
@@ -376,11 +399,20 @@ int fit_write(const FitWriteOptions *o, const FitItems *it) {
 static void show_key(const GGUFHeader *h, const GGUFMeta *m) {
     (void)h;
     switch (m->val_type) {
-    case GGUF_VAL_STRING: printf("  %-28s %s\n", m->key, m->val.string.str); break;
-    case GGUF_VAL_UINT32: printf("  %-28s %u\n", m->key, m->val.u32); break;
-    case GGUF_VAL_UINT64: printf("  %-28s %llu\n", m->key, (unsigned long long)m->val.u64); break;
-    case GGUF_VAL_FLOAT32: printf("  %-28s %g\n", m->key, (double)m->val.f32); break;
-    default: break;
+    case GGUF_VAL_STRING:
+        printf("  %-28s %s\n", m->key, m->val.string.str);
+        break;
+    case GGUF_VAL_UINT32:
+        printf("  %-28s %u\n", m->key, m->val.u32);
+        break;
+    case GGUF_VAL_UINT64:
+        printf("  %-28s %llu\n", m->key, (unsigned long long)m->val.u64);
+        break;
+    case GGUF_VAL_FLOAT32:
+        printf("  %-28s %g\n", m->key, (double)m->val.f32);
+        break;
+    default:
+        break;
     }
 }
 
@@ -402,7 +434,10 @@ int fit_show(const char *path) {
     for (uint64_t i = 0; i < h->n_tensors; i++) {
         unsigned t = (unsigned)h->tensors[i].type;
         if (t == GGUF_TYPE_DV_TRELLIS) t = 64;
-        if (t <= 64) { bytes[t] += h->tensors[i].size_bytes; count[t]++; }
+        if (t <= 64) {
+            bytes[t] += h->tensors[i].size_bytes;
+            count[t]++;
+        }
     }
     for (unsigned t = 0; t <= 64; t++)
         if (count[t])

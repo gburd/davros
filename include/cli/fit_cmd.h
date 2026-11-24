@@ -17,16 +17,16 @@
  * --fit is off). */
 typedef struct {
     int on;
-    char budget[128];          /* "auto: 5.21 GB of RAM" or "6.00 GB" */
-    const char *target;       /* "ram", "vram", "disk" */
+    char budget[128]; /* "auto: 5.21 GB of RAM" or "6.00 GB" */
+    const char *target; /* "ram", "vram", "disk" */
     const char *codes;
-    const char *sensitivity;  /* "proxy", "lookatmyquant", "lookatmyquant+proxy" */
-    int approximate;          /* LookAtMyQuant options mapped to the nearest K-quant */
-    char source[512];         /* the --model the user gave */
-    char file[1200];          /* the cached GGUF that runs */
-    int cached;               /* 1: found in the cache, 0: written by this run */
-    char plan[256];           /* "Q4_K 120, Q6_K 70, ..." */
-    double seconds;           /* time to plan and write (0 when cached) */
+    const char *sensitivity; /* "proxy", "lookatmyquant", "lookatmyquant+proxy" */
+    int approximate; /* LookAtMyQuant options mapped to the nearest K-quant */
+    char source[512]; /* the --model the user gave */
+    char file[1200]; /* the cached GGUF that runs */
+    int cached; /* 1: found in the cache, 0: written by this run */
+    char plan[256]; /* "Q4_K 120, Q6_K 70, ..." */
+    double seconds; /* time to plan and write (0 when cached) */
 } FitInfo;
 
 /* The run's fit, for /v1/config. */

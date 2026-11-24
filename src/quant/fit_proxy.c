@@ -11,6 +11,7 @@
 #include "quant/trellis.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,7 +96,7 @@ typedef struct {
     const SrcModel *m;
     const ImatSet *im;
     int n_layers;
-    int failed;           /* an item could not be measured (written by any thread; any value means failure) */
+    atomic_int failed; /* an item could not be measured (any thread sets it) */
 } ProxyJob;
 
 /* The tensor's sampled rows as F32 into *x (malloc'd), *nrow of them, and
@@ -123,7 +124,7 @@ static int sample_rows(const ProxyJob *j, const SrcTensor *t, float **x, int64_t
         float *all = malloc(sizeof(float) * (size_t)(e->ne0 * e->n_mat));
         if (!all) return -1;
         imat_weights(j->im, e, all);
-        *w = all;   /* the first expert's weights come first */
+        *w = all; /* the first expert's weights come first */
     }
     return 0;
 }
@@ -145,16 +146,17 @@ static void proxy_task(void *arg, int tid, int start, int end) {
         float *rows = NULL, *w = NULL;
         int64_t nrow = 0;
         if (find_tensor(j->m, x->name, &t) != 0 || sample_rows(j, &t, &rows, &nrow, &w) != 0) {
-            j->failed = 1;
+            atomic_store(&j->failed, 1);
             free(rows);
             free(w);
             continue;
         }
         for (int o = 0; o < x->n_opt; o++) {
             double prior = fit_proxy_prior_of(x->name, x->type[o], j->n_layers);
-            double rel = x->type[o] == GGUF_TYPE_F16 ? 0 :
-                         fit_proxy_rel(x->type[o], rows, nrow, (int64_t)t.dims[0], w);
-            if (rel < 0) j->failed = 1;
+            double rel = x->type[o] == GGUF_TYPE_F16
+                             ? 0
+                             : fit_proxy_rel(x->type[o], rows, nrow, (int64_t)t.dims[0], w);
+            if (rel < 0) atomic_store(&j->failed, 1);
             x->opt[o].loss = rel < 0 ? 0 : rel * prior;
         }
         fit_proxy_monotone(x);
@@ -167,9 +169,14 @@ int fit_proxy_losses(FitItems *it, const SrcModel *m, const ImatSet *im, ThreadP
     const GGUFHeader *h = src_model_header(m);
     char key[GGUF_MAX_KEY_LEN];
     snprintf(key, sizeof(key), "%s.block_count", h->arch);
-    ProxyJob j = { it, m, im, (int)gguf_meta_u32(h, key, 0), 0 };
+    ProxyJob j;
+    j.it = it;
+    j.m = m;
+    j.im = im;
+    j.n_layers = (int)gguf_meta_u32(h, key, 0);
+    atomic_init(&j.failed, 0);
     threadpool_dispatch_chunked(tp, proxy_task, &j, it->n, 1);
-    if (j.failed) {
+    if (atomic_load(&j.failed)) {
         fprintf(stderr, "Error: --fit: the proxy could not quantize every tensor\n");
         return -1;
     }

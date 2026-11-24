@@ -14,15 +14,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const struct { const char *hf, *gguf; } k_roles[] = {
+static const struct {
+    const char *hf, *gguf;
+} k_roles[] = {
     { "self_attn.q_proj", "attn_q" }, { "self_attn.k_proj", "attn_k" },
     { "self_attn.v_proj", "attn_v" }, { "self_attn.o_proj", "attn_output" },
-    { "mlp.gate_proj", "ffn_gate" }, { "mlp.up_proj", "ffn_up" },
+    { "mlp.gate_proj", "ffn_gate" },  { "mlp.up_proj", "ffn_up" },
     { "mlp.down_proj", "ffn_down" },
 };
 
 int fit_sens_gguf_name(const char *item, char *out, size_t cap) {
-    if (strncmp(item, "embed.", 6) == 0) return snprintf(out, cap, "token_embd.weight") < 0 ? -1 : 0;
+    if (strncmp(item, "embed.", 6) == 0)
+        return snprintf(out, cap, "token_embd.weight") < 0 ? -1 : 0;
     if (strncmp(item, "head.", 5) == 0) return snprintf(out, cap, "output.weight") < 0 ? -1 : 0;
     int l = -1, n = 0;
     if (sscanf(item, "%d.%n", &l, &n) != 1 || l < 0 || n == 0) return -1;
@@ -33,12 +36,15 @@ int fit_sens_gguf_name(const char *item, char *out, size_t cap) {
 }
 
 int fit_sens_option_type(const char *o, int *approx) {
-    static const struct { const char *name; int type, approx; } map[] = {
+    static const struct {
+        const char *name;
+        int type, approx;
+    } map[] = {
         { "Q2_K", GGUF_TYPE_Q2_K, 0 }, { "Q3_K", GGUF_TYPE_Q3_K, 0 }, { "Q4_K", GGUF_TYPE_Q4_K, 0 },
         { "Q5_K", GGUF_TYPE_Q5_K, 0 }, { "Q6_K", GGUF_TYPE_Q6_K, 0 }, { "Q8_0", GGUF_TYPE_Q8_0, 0 },
-        { "BF16", GGUF_TYPE_F16, 0 }, { "F16", GGUF_TYPE_F16, 0 }, { "fp16", GGUF_TYPE_F16, 0 },
-        { "tr2", GGUF_TYPE_Q2_K, 1 }, { "tr3", GGUF_TYPE_Q3_K, 1 }, { "tr4", GGUF_TYPE_Q4_K, 1 },
-        { "lm4", GGUF_TYPE_Q4_K, 1 }, { "lm5", GGUF_TYPE_Q5_K, 1 }, { "lm6", GGUF_TYPE_Q6_K, 1 },
+        { "BF16", GGUF_TYPE_F16, 0 },  { "F16", GGUF_TYPE_F16, 0 },   { "fp16", GGUF_TYPE_F16, 0 },
+        { "tr2", GGUF_TYPE_Q2_K, 1 },  { "tr3", GGUF_TYPE_Q3_K, 1 },  { "tr4", GGUF_TYPE_Q4_K, 1 },
+        { "lm4", GGUF_TYPE_Q4_K, 1 },  { "lm5", GGUF_TYPE_Q5_K, 1 },  { "lm6", GGUF_TYPE_Q6_K, 1 },
         { "lm8", GGUF_TYPE_Q8_0, 1 },
     };
     for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++)
@@ -74,9 +80,14 @@ static double bpw(int slot) {
 /* The K-quant a legacy 32-block type stands in for. */
 static int nominal(int type) {
     switch (type) {
-    case GGUF_TYPE_Q4_0: case GGUF_TYPE_Q4_1: return GGUF_TYPE_Q4_K;
-    case GGUF_TYPE_Q5_0: case GGUF_TYPE_Q5_1: return GGUF_TYPE_Q5_K;
-    default: return type;
+    case GGUF_TYPE_Q4_0:
+    case GGUF_TYPE_Q4_1:
+        return GGUF_TYPE_Q4_K;
+    case GGUF_TYPE_Q5_0:
+    case GGUF_TYPE_Q5_1:
+        return GGUF_TYPE_Q5_K;
+    default:
+        return type;
     }
 }
 
@@ -100,9 +111,7 @@ static int item_index(const FitItems *it, const char *name) {
     return -1;
 }
 
-static double num(const JsonValue *v) {
-    return v && v->type == JV_NUM ? strtod(v->s, NULL) : NAN;
-}
+static double num(const JsonValue *v) { return v && v->type == JV_NUM ? strtod(v->s, NULL) : NAN; }
 
 /* One measured KL into slot t of item i: embedding buckets sum, else the
  * smaller of two values that map to one slot wins. */
@@ -129,12 +138,15 @@ static void add_record(const FitItems *it, SensRow *rows, const JsonValue *r, in
     if (fit_sens_gguf_name(item->s, name, sizeof(name)) != 0) return;
     int i = item_index(it, name);
     if (i < 0) return;
-    if (opt->type == JV_STR) snprintf(obuf, sizeof(obuf), "%s", opt->s);
-    else return;
+    if (opt->type == JV_STR)
+        snprintf(obuf, sizeof(obuf), "%s", opt->s);
+    else
+        return;
     int a = 0, t = fit_sens_option_type(obuf, &a);
     /* A trellis code is also its own option, measured as it is. */
     int tk = obuf[0] == 't' && obuf[1] == 'r' && obuf[2] >= '2' && obuf[2] <= '4' && !obuf[3]
-                 ? obuf[2] - '0' : 0;
+                 ? obuf[2] - '0'
+                 : 0;
     if (tk) add_value(rows, i, SENS_TR + tk, dkl, strncmp(item->s, "embed.", 6) == 0);
     if (t < 0 || t >= SENS_TR) return;
     add_value(rows, i, t, dkl, strncmp(item->s, "embed.", 6) == 0);

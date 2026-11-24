@@ -53,7 +53,8 @@ int fit_codes_types(const char *codes, int *types);
 const char *fit_codes_list(void);
 
 /* "6GB", "6000MB", "5.5GiB", "800MiB", "270590336" (bytes, or with a B):
- * bytes into *out.  GB and MB are powers of ten, GiB and MiB of two.  0, or -1 when s is not a size. */
+ * bytes into *out.  GB and MB are powers of ten, GiB and MiB of two.  0, or
+ * -1 when s is not a size. */
 int fit_parse_size(const char *s, int64_t *out);
 
 /* Bytes tensor t costs as type on target: see the header comment.  tied:
@@ -65,17 +66,17 @@ uint64_t fit_price(const SrcTensor *t, int type, int target, int tied);
 typedef struct {
     const char *name;
     int n_opt;
-    int type[FIT_MAX_OPTIONS];   /* GGUFType, cheapest first */
+    int type[FIT_MAX_OPTIONS]; /* GGUFType, cheapest first */
     FitOption opt[FIT_MAX_OPTIONS];
-    int device;                  /* 0, or 1 for the GPU part of a layer split */
-    int choice;                  /* index into type after planning */
-    int measured;                /* the loss came from a measurement file */
+    int device; /* 0, or 1 for the GPU part of a layer split */
+    int choice; /* index into type after planning */
+    int measured; /* the loss came from a measurement file */
 } FitItem;
 
 typedef struct {
     FitItem *items;
     int n;
-    uint64_t fixed[2];           /* bytes of the tensors that are not quantized, per device */
+    uint64_t fixed[2]; /* bytes of the tensors that are not quantized, per device */
     int tied;
 } FitItems;
 
@@ -95,21 +96,21 @@ void fit_items_totals(const FitItems *it, uint64_t cost[2], double *loss);
 
 /* What determines a plan, hashed for the cache file's name. */
 typedef struct {
-    uint64_t src_id;           /* src_model_id() */
-    uint64_t budget[2];        /* bytes per device */
+    uint64_t src_id; /* src_model_id() */
+    uint64_t budget[2]; /* bytes per device */
     int target, n_devices, gpu_from;
     char codes[16];
-    uint64_t sens_id;          /* content hash of --fit-sens, 0 for the proxy */
-    uint64_t imatrix_id;       /* content hash of the importance matrix, 0 for none */
+    uint64_t sens_id; /* content hash of --fit-sens, 0 for the proxy */
+    uint64_t imatrix_id; /* content hash of the importance matrix, 0 for none */
 } FitKey;
 
 uint64_t fit_cache_key(const FitKey *k);
 
 /* Everything fit_write needs besides the items. */
 typedef struct {
-    const char *src_path, *out_path;  /* out_path is written via a temp file and renamed */
-    const char *imatrix_path;         /* NULL: no importance weights */
-    const char *sens_kind;            /* "proxy" or "lookatmyquant" */
+    const char *src_path, *out_path; /* out_path is written via a temp file and renamed */
+    const char *imatrix_path; /* NULL: no importance weights */
+    const char *sens_kind; /* "proxy" or "lookatmyquant" */
     const FitKey *key;
     int threads;
 } FitWriteOptions;
