@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-24 — CUDA decode GEMV on int8 tensor cores, FA2 prompt attention (wip/w4-cuda, ROADMAP 5.5)
+
+- What: `gemv_q8_mma_kernel` (mma.sync m16n8k32 s8, 16 weight rows x 8 or 16 input rows per
+  block) for Q8_0 chunks of 9-16 rows, the float sums in `gemv_q8_kernel`'s order so the bits
+  match (`cu_gemv_q8_mma_rows`, `DAVROS_CU_Q8_MMA`); `attn_rows_kernel` rewritten in
+  FlashAttention-2's shape (Q, S, P, O in mma.sync m16n8k16 fragments, ldmatrix.trans for V,
+  18/35 KiB of shared memory); `tests/test_cu_ops.c`; `e2e_gpu_split.sh` sets
+  `DAVROS_CU_GEMM_ROWS=17` for CUDA. A V prefetch in the decode attention was tried and
+  reverted (294 to 316 us per layer).
+- Why: the L4 c16 gap to vLLM (brief w4-cuda): the dp4a GEMV was issue bound (59 us per
+  dispatch), prompt attention 28% of prefill (640 us per layer).
+- Verified (L4): test_cu_ops 111/111; test_cu_model 310/310 (three Q8_0 models), 174/174 (F16,
+  Q4_K_M); GPU step A/B 6 rounds against 5c5a9012: prefill 512 -13.1% / -14.5%, 16-row decode
+  -9.9% / -9.7%, 1-8 rows +0.3-0.9%; e2e_gpu_split cuda 10/10; bench_serve 3 rounds.
+
 ### 2026-11-24 — FreeBSD, riscv64 and illumos builds; RVV kernels (wip/w4-plat)
 
 - What: Makefile per-OS block (`OS_DEFS`: `__BSD_VISIBLE` + `_XOPEN_SOURCE=700` on FreeBSD,
