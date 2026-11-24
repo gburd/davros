@@ -27,8 +27,9 @@
  *   9. batch invariance as far as cu_model_same_kernel_rows says (16
  *      rows on the Q8_0 path, 7 where cuBLAS takes 8): a row's logits
  *      in S-row steps have the bits of its logits in 1-row steps;
- *  10. a device limited to 64 KiB of shared memory per block (Turing):
- *      prompts fall back to the one-row attention kernel;
+ *  10. a device limited to 16 KiB of shared memory per block, which the
+ *      tensor-core prompt attention does not fit: prompts fall back to
+ *      the one-row attention kernel;
  *  11. the F16 rounding of cuBLAS inputs saturates at +-65504.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
@@ -452,30 +453,30 @@ static void batch_invariance(CuDev *d, const LoadedModel *M) {
     cu_model_free(g);
 }
 
-/* Part 10: a device with Turing's 64 KiB of shared memory per block
- * (DAVROS_CU_SMEM_LIMIT), which the tensor-core prompt attention does not
- * fit: an 8-row prefill falls back to the one-row kernel and still matches
+/* Part 10: a device with 16 KiB of shared memory per block
+ * (DAVROS_CU_SMEM_LIMIT), which the tensor-core prompt attention (18 KiB
+ * at head width 64) does not fit: an 8-row prefill falls back to the one-row kernel and still matches
  * the CPU (ref: its logits at position 7). */
 static void small_smem(const LoadedModel *M, const int *toks, const float *ref) {
     char err[256] = "";
     int V = M->config.vocab_size;
-    setenv("DAVROS_CU_SMEM_LIMIT", "65536", 1);
+    setenv("DAVROS_CU_SMEM_LIMIT", "16384", 1);
     CuDev *d = cu_dev_open(getenv("DAVROS_CU_DEVICE") ? atoi(getenv("DAVROS_CU_DEVICE")) : -1, err, sizeof(err));
     unsetenv("DAVROS_CU_SMEM_LIMIT");
     CuModel *g = d ? cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 1, 64, 8,
                                      err, sizeof(err)) : NULL;
     float *gl = (float *)malloc((size_t)V * sizeof(float));
-    TEST_ASSERT(g && gl, "upload the model (64 KiB shared memory)");
+    TEST_ASSERT(g && gl, "upload the model (16 KiB shared memory)");
     if (g && gl) {
         int ps[8], sl[8];
         unsigned char wt[8];
         for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 0; wt[i] = i == 7; }
         cu_model_set_q8_activations(g, 0);
-        TEST_ASSERT(fwd(g, toks, ps, sl, wt, 8, gl) == 0, "8-row prefill with 64 KiB of shared memory");
-        TEST_ASSERT(cu_model_run_blocks(g) == 0, "64 KiB shared memory: no prompt run on the tensor-core kernel");
+        TEST_ASSERT(fwd(g, toks, ps, sl, wt, 8, gl) == 0, "8-row prefill with 16 KiB of shared memory");
+        TEST_ASSERT(cu_model_run_blocks(g) == 0, "16 KiB shared memory: no prompt run on the tensor-core kernel");
         double e = rel_l2(gl, ref, V);
-        printf("  8-row prefill, 64 KiB shared memory (one-row attention): relative L2 %.2e vs the CPU\n", e);
-        TEST_ASSERT(e < GEMM_MAX_REL && argmax(gl, V) == argmax(ref, V), "64 KiB shared memory: matches the CPU");
+        printf("  8-row prefill, 16 KiB shared memory (one-row attention): relative L2 %.2e vs the CPU\n", e);
+        TEST_ASSERT(e < GEMM_MAX_REL && argmax(gl, V) == argmax(ref, V), "16 KiB shared memory: matches the CPU");
     } else {
         printf("  %s\n", err);
     }
@@ -591,7 +592,7 @@ int main(void) {
     f16_saturates();
     float *ref7 = (float *)malloc((size_t)V * sizeof(float));
     memcpy(ref7, M.state->logits, (size_t)V * sizeof(float));
-    if (room_for_copy(gm, "64 KiB shared memory")) small_smem(&M, toks, ref7);
+    if (room_for_copy(gm, "16 KiB shared memory")) small_smem(&M, toks, ref7);
     free(ref7);
     int seq[24];
     if (greedy(gm, &M, tp, toks, seq, gl)) {

@@ -692,25 +692,78 @@ extern "C" int cu_attn_ok(int hd, int group) {
 }
 
 /*
- * Attention for prompt runs on tensor cores (2026-11-21): one block of 4
- * warps per (run block, query head), a run block being up to CU_ATTN_RB
- * (64) rows of one slot at consecutive positions p0 .. p0 + nr - 1 (a
- * prompt chunk); warp w owns rows 16w .. 16w + 15. The block stages tiles
- * of AR_T positions of K and V in shared memory once for its 64 rows. Per
- * tile a warp computes S = Q K^T (16 x AR_T, f16 inputs, f32 sums) with
- * wmma, an online softmax over S's rows with the causal mask (row i sees
- * positions 0 .. p0 + i), P in f16, and O += P V with wmma, O kept in
- * shared memory in f32 so the softmax can rescale it. Q is scaled before
- * its f16 rounding. Head widths 64 and 128.
+ * Attention for prompt runs on tensor cores, FlashAttention-2's shape
+ * (2026-11-24): one block of 4 warps per (run block, query head), a run
+ * block being up to CU_ATTN_RB (64) rows of one slot at consecutive
+ * positions p0 .. p0 + nr - 1 (a prompt chunk); warp w owns rows
+ * 16w .. 16w + 15. The block stages tiles of AR_T positions of K and V in
+ * shared memory once for its 64 rows. Each warp keeps its Q, its scores S,
+ * its probabilities P and its output O in registers in the mma.sync
+ * m16n8k16 fragment layouts (f16 inputs, f32 sums): S = Q K^T, an online
+ * softmax over S's rows with the causal mask (row i sees positions
+ * 0 .. p0 + i), then O += P V, where P's accumulator fragments are already
+ * the A operand. A lane holds two rows (lane / 4 and lane / 4 + 8) and a
+ * quarter of their columns, so a row's max meets in two shuffles and its
+ * sum only at the end. Q is scaled before its f16 rounding.
+ *
+ * The tiles take 18 KiB (head width 64) or 35 KiB (128) of shared memory,
+ * under the 48 KiB every device gives a block, so several blocks share a
+ * multiprocessor and Turing runs it too. Head widths 64 and 128.
  */
-#include <mma.h>
 #define AR_WARPS 4
-/* Positions per K/V tile: 64 for head width 64; 32 for 128, whose 64-wide
- * tiles would need 107 KiB of shared memory (an L4 gives a block 99). */
-#define AR_T (HD == 64 ? 64 : 32)
+#define AR_T 64
+/* Halves per staged row: HD plus 8 of padding, so the 8 rows a fragment
+ * load touches start in different banks (and rows stay 16-byte aligned for
+ * ldmatrix). */
+#define AR_LD(HD) ((HD) + 8)
 template <int HD>
 static size_t attn_rows_smem(void) {
-    return (size_t)2 * AR_T * HD * 2 + (size_t)AR_WARPS * (16 * HD * 2 + 16 * AR_T * 4 + 16 * AR_T * 2 + 16 * HD * 4 + 3 * 16 * 4);
+    return (size_t)2 * AR_T * AR_LD(HD) * 2;
+}
+
+static __device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
+    __half2 h = __floats2half2_rn(lo, hi);
+    return *(uint32_t *)&h;
+}
+
+/* d += a b for one m16n8k16 tile: a 4 registers, b 2, d 4 floats. Turing
+ * has no k16 form: two m16n8k8, whose fragments are the halves of these
+ * (a[0], a[1] with b0; a[2], a[3] with b1). Volta has neither, nor
+ * ldmatrix: the kernel is empty there and cu_attn_rows_setup reports it
+ * unusable (AR_MMA_ARCH). */
+#define AR_MMA_ARCH 75
+static __device__ __forceinline__ void mma16816(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= AR_MMA_ARCH
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
+#else
+    (void)d; (void)a; (void)b0; (void)b1;
+#endif
+}
+
+/* Four 8x8 b16 matrices from shared memory, transposed: lanes 8i .. 8i + 7
+ * give the row addresses of matrix i. */
+static __device__ __forceinline__ void ldsm_x4_t(uint32_t r[4], const void *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= AR_MMA_ARCH
+    uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+#else
+    (void)p;
+    r[0] = r[1] = r[2] = r[3] = 0;
+#endif
 }
 
 template <int HD>
@@ -718,30 +771,37 @@ __global__ void __launch_bounds__(AR_WARPS * 32)
 attn_rows_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __half *__restrict__ vc,
                  const int *__restrict__ pos, const int *__restrict__ slot, float *__restrict__ out,
                  const int *__restrict__ blocks, int nq, int nk, int max_seq, int layer, int n_layers, float scale) {
-    using namespace nvcuda;
-    extern __shared__ __align__(32) unsigned char smem[];
-    __half *ks = (__half *)smem, *vs = ks + AR_T * HD;
-    int lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
-    unsigned char *mine = smem + (size_t)2 * AR_T * HD * 2 +
-                          (size_t)wi * (16 * HD * 2 + 16 * AR_T * 4 + 16 * AR_T * 2 + 16 * HD * 4 + 3 * 16 * 4);
-    __half *qs = (__half *)mine;
-    float *ss = (float *)(qs + 16 * HD);
-    __half *ps = (__half *)(ss + 16 * AR_T);
-    float *os = (float *)(ps + 16 * AR_T);
-    float *mrow = os + 16 * HD, *lrow = mrow + 16, *crow = lrow + 16;
+    constexpr int LD = AR_LD(HD), KC = HD / 16, NT = AR_T / 8, NO = HD / 8;
+    extern __shared__ __align__(16) unsigned char smem[];
+    __half *ks = (__half *)smem, *vs = ks + AR_T * LD;
+    int lane = threadIdx.x & 31, wi = threadIdx.x >> 5, qr = lane >> 2, qc = (lane & 3) * 2;
     int r0 = blocks[2 * blockIdx.x], nr = blocks[2 * blockIdx.x + 1], h = blockIdx.y;
     int kvh = h / (nq / nk);
     int p0 = pos[r0], n_ctx = p0 + nr;
     int w0 = 16 * wi, wn = nr - w0 < 16 ? nr - w0 : 16;   /* this warp's rows; wn <= 0: none */
     int w_last = p0 + w0 + wn - 1;                         /* the last position its rows see */
-    if (wn > 0) {
-        for (int i = lane; i < 16 * HD; i += 32) {
-            int rr = i / HD;
-            qs[i] = __float2half_rn(rr < wn ? q[((size_t)(r0 + w0 + rr) * nq + h) * HD + i % HD] * scale : 0.0f);
-            os[i] = 0.0f;
+    /* Q as A fragments: a[0] row qr cols qc, a[1] row qr + 8, a[2] and a[3]
+     * the same rows 8 columns on. Rows past wn are zeros. */
+    uint32_t qa[KC][4];
+#pragma unroll
+    for (int kk = 0; kk < KC; kk++) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int rr = qr + (i & 1) * 8, cc = kk * 16 + qc + (i >> 1) * 8;
+            float x0 = 0.0f, x1 = 0.0f;
+            if (rr < wn) {
+                const float *src = q + ((size_t)(r0 + w0 + rr) * nq + h) * HD + cc;
+                x0 = src[0] * scale;
+                x1 = src[1] * scale;
+            }
+            qa[kk][i] = pack_h2(x0, x1);
         }
-        if (lane < 16) { mrow[lane] = NEG_BIG; lrow[lane] = 0.0f; }
     }
+    float o[NO][4];
+#pragma unroll
+    for (int nb = 0; nb < NO; nb++) o[nb][0] = o[nb][1] = o[nb][2] = o[nb][3] = 0.0f;
+    float mrow[2] = { NEG_BIG, NEG_BIG }, lrow[2] = { 0.0f, 0.0f };
+    int lim[2] = { p0 + w0 + qr, p0 + w0 + qr + 8 };   /* row sees positions <= lim */
     size_t base = (((size_t)slot[r0] * n_layers + layer) * nk + kvh) * (size_t)max_seq * HD;
     const __half *kb = kc + base, *vb = vc + base;
     for (int t0 = 0; t0 < n_ctx; t0 += AR_T) {
@@ -750,73 +810,91 @@ attn_rows_kernel(const float *__restrict__ q, const __half *__restrict__ kc, con
         for (int i = threadIdx.x; i < AR_T * HD / 8; i += blockDim.x) {
             int t = i / (HD / 8), c = i % (HD / 8);
             uint4 z = make_uint4(0, 0, 0, 0);
-            ((uint4 *)ks)[i] = t < nt ? __ldg((const uint4 *)(kb + (size_t)(t0 + t) * HD) + c) : z;
-            ((uint4 *)vs)[i] = t < nt ? __ldg((const uint4 *)(vb + (size_t)(t0 + t) * HD) + c) : z;
+            *(uint4 *)(ks + t * LD + c * 8) = t < nt ? __ldg((const uint4 *)(kb + (size_t)(t0 + t) * HD) + c) : z;
+            *(uint4 *)(vs + t * LD + c * 8) = t < nt ? __ldg((const uint4 *)(vb + (size_t)(t0 + t) * HD) + c) : z;
         }
         __syncthreads();
         if (wn <= 0 || t0 > w_last) continue;   /* warp-uniform */
-        /* S = Q K^T. */
-        for (int nb = 0; nb < AR_T / 16; nb++) {
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> sf;
-            wmma::fill_fragment(sf, 0.0f);
+        /* S = Q K^T: B fragment (k dims, n positions) is K row-major, so
+         * b0 is two consecutive halves of position n's row. */
+        float s[NT][4];
 #pragma unroll
-            for (int kk = 0; kk < HD / 16; kk++) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qf;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kf;
-                wmma::load_matrix_sync(qf, qs + kk * 16, HD);
-                wmma::load_matrix_sync(kf, ks + nb * 16 * HD + kk * 16, HD);
-                wmma::mma_sync(sf, qf, kf, sf);
-            }
-            wmma::store_matrix_sync(ss + nb * 16, sf, AR_T, wmma::mem_row_major);
-        }
-        __syncwarp();
-        /* Online softmax: lanes 2i and 2i + 1 take row i, half the columns each. */
-        {
-            int rr = lane >> 1, c0 = (lane & 1) * (AR_T / 2), lim = p0 + w0 + rr;   /* row rr sees <= lim */
-            float mx = NEG_BIG;
-            for (int c = 0; c < AR_T / 2; c++) {
-                int t = t0 + c0 + c;
-                float v = t <= lim && c0 + c < nt ? ss[rr * AR_T + c0 + c] : NEG_BIG;
-                mx = fmaxf(mx, v);
-            }
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-            float mo = mrow[rr], mn = fmaxf(mo, mx), sum = 0.0f;
-            for (int c = 0; c < AR_T / 2; c++) {
-                int t = t0 + c0 + c;
-                float e = t <= lim && c0 + c < nt ? expf(ss[rr * AR_T + c0 + c] - mn) : 0.0f;
-                ps[rr * AR_T + c0 + c] = __float2half_rn(e);
-                sum += e;
-            }
-            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-            float corr = expf(mo - mn);
-            __syncwarp();
-            if ((lane & 1) == 0) { mrow[rr] = mn; lrow[rr] = lrow[rr] * corr + sum; crow[rr] = corr; }
-            __syncwarp();
-            for (int e = (lane & 1) * (HD / 2); e < (lane & 1) * (HD / 2) + HD / 2; e++) os[rr * HD + e] *= corr;
-        }
-        __syncwarp();
-        /* O += P V. */
+        for (int nb = 0; nb < NT; nb++) {
+            s[nb][0] = s[nb][1] = s[nb][2] = s[nb][3] = 0.0f;
+            const __half *kr = ks + (nb * 8 + qr) * LD + qc;
 #pragma unroll
-        for (int nb = 0; nb < HD / 16; nb++) {
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> of;
-            wmma::load_matrix_sync(of, os + nb * 16, HD, wmma::mem_row_major);
-#pragma unroll
-            for (int kk = 0; kk < AR_T / 16; kk++) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pf;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vf;
-                wmma::load_matrix_sync(pf, ps + kk * 16, AR_T);
-                wmma::load_matrix_sync(vf, vs + kk * 16 * HD + nb * 16, HD);
-                wmma::mma_sync(of, pf, vf, of);
-            }
-            wmma::store_matrix_sync(os + nb * 16, of, HD, wmma::mem_row_major);
+            for (int kk = 0; kk < KC; kk++)
+                mma16816(s[nb], qa[kk], *(const uint32_t *)(kr + kk * 16), *(const uint32_t *)(kr + kk * 16 + 8));
         }
-        __syncwarp();
+        /* The causal mask and the tile's end, then the online softmax. */
+        float mx[2] = { NEG_BIG, NEG_BIG };
+#pragma unroll
+        for (int nb = 0; nb < NT; nb++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                int t = t0 + nb * 8 + qc + (i & 1), hr = i >> 1;
+                if (t > lim[hr] || t >= n_ctx) s[nb][i] = NEG_BIG;
+                mx[hr] = fmaxf(mx[hr], s[nb][i]);
+            }
+        float corr[2];
+#pragma unroll
+        for (int hr = 0; hr < 2; hr++) {
+            mx[hr] = fmaxf(mx[hr], __shfl_xor_sync(0xffffffffu, mx[hr], 1));
+            mx[hr] = fmaxf(mx[hr], __shfl_xor_sync(0xffffffffu, mx[hr], 2));
+            float mn = fmaxf(mrow[hr], mx[hr]);
+            corr[hr] = expf(mrow[hr] - mn);
+            mrow[hr] = mn;
+            lrow[hr] *= corr[hr];
+        }
+        /* P, as A fragments of k16 chunks of positions: chunk j is n
+         * tiles 2j (a[0], a[1]) and 2j + 1 (a[2], a[3]). */
+        uint32_t pa[NT / 2][4];
+#pragma unroll
+        for (int nb = 0; nb < NT; nb++) {
+            float e[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                int hr = i >> 1;
+                e[i] = s[nb][i] == NEG_BIG ? 0.0f : expf(s[nb][i] - mrow[hr]);
+                lrow[hr] += e[i];
+            }
+            pa[nb / 2][(nb & 1) * 2 + 0] = pack_h2(e[0], e[1]);
+            pa[nb / 2][(nb & 1) * 2 + 1] = pack_h2(e[2], e[3]);
+        }
+#pragma unroll
+        for (int nb = 0; nb < NO; nb++) {
+            o[nb][0] *= corr[0]; o[nb][1] *= corr[0];
+            o[nb][2] *= corr[1]; o[nb][3] *= corr[1];
+        }
+        /* O += P V: B fragment (k positions, n dims) from V row-major
+         * through ldmatrix.trans, two n tiles per load. */
+#pragma unroll
+        for (int kk = 0; kk < NT / 2; kk++) {
+#pragma unroll
+            for (int nb = 0; nb < NO; nb += 2) {
+                uint32_t b[4];
+                int row = kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, col = nb * 8 + (lane >> 4) * 8;
+                ldsm_x4_t(b, vs + row * LD + col);
+                mma16816(o[nb], pa[kk], b[0], b[1]);
+                mma16816(o[nb + 1], pa[kk], b[2], b[3]);
+            }
+        }
     }
     if (wn <= 0) return;
-    __syncwarp();
-    for (int i = lane; i < wn * HD; i += 32) {
-        int rr = i / HD;
-        out[((size_t)(r0 + w0 + rr) * nq + h) * HD + i % HD] = os[i] / lrow[rr];
+#pragma unroll
+    for (int hr = 0; hr < 2; hr++) {
+        lrow[hr] += __shfl_xor_sync(0xffffffffu, lrow[hr], 1);
+        lrow[hr] += __shfl_xor_sync(0xffffffffu, lrow[hr], 2);
+    }
+#pragma unroll
+    for (int hr = 0; hr < 2; hr++) {
+        int rr = qr + hr * 8;
+        if (rr >= wn) continue;
+        float inv = 1.0f / lrow[hr];
+        float *dst = out + ((size_t)(r0 + w0 + rr) * nq + h) * HD + qc;
+#pragma unroll
+        for (int nb = 0; nb < NO; nb++)
+            *(float2 *)(dst + nb * 8) = make_float2(o[nb][hr * 2] * inv, o[nb][hr * 2 + 1] * inv);
     }
 }
 
@@ -843,6 +921,9 @@ extern "C" int cu_attention(void *st, const float *q, const void *kc, const void
 template <int HD>
 static int attn_rows_fits(int smem_optin) {
     size_t sm = attn_rows_smem<HD>();
+    cudaFuncAttributes fa;
+    if (cudaFuncGetAttributes(&fa, attn_rows_kernel<HD>) != cudaSuccess || fa.binaryVersion < AR_MMA_ARCH)
+        return 0;
     if (sm > (size_t)smem_optin) return 0;
     return cudaFuncSetAttribute(attn_rows_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) ==
            cudaSuccess;

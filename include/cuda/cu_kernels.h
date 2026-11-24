@@ -87,7 +87,8 @@ enum { CU_ATTN_ROWS_HD64 = 1u, CU_ATTN_ROWS_HD128 = 2u };
 /* For the current device, which allows smem_optin bytes of shared memory
  * per block (cudaDevAttrMaxSharedMemoryPerBlockOptin): opts the kernel in
  * for each head width that fits and returns those as CU_ATTN_ROWS_* bits.
- * Turing (64 KiB) fits neither; Ampere and Ada (99 KiB and up) both. */
+ * Head width 64 takes 18 KiB, 128 takes 34 KiB: every device from Volta
+ * on fits both. */
 unsigned cu_attn_rows_setup(int smem_optin);
 /* Whether cu_attention_rows runs head width hd, given setup's mask. */
 int cu_attn_rows_ok(int hd, unsigned mask);
