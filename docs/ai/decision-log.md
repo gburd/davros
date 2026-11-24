@@ -4,6 +4,15 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-24 — libcmc 2.3.1: adopt later
+
+- Re-evaluated against current davros (`/tmp/libcmc-reports/davros-evaluation-2.3.md`): most of the
+  1.1.0 blockers are closed, but the stock binary still cannot run under it (threaded processes
+  with kernel fds are refused; libxtc's loop wakes through a pipe; libxtc's fibers need sanitizer
+  hooks libcmc's race library lacks), so nothing it checks is the shipped binary. With throwaway
+  stubs it found two real davros bugs (a stale coordinator blocks the pipeline worker; the disk KV
+  store does not sync the directory after a rename). Revisit when its open asks land.
+
 ### 2026-11-24 — Owner: track every coverage gap in the plan
 
 - Every capability davros lacks is listed in ROADMAP "What davros does not cover yet" with the

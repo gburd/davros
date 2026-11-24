@@ -554,6 +554,12 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
 13. (**reconnect and replay done 2026-11-15**, 60f1120: a dead or hung worker is reconnected
     with backoff for `--remote-retry-s`, the tokens so far are replayed, and the output equals an
     uninterrupted run's. Open: several prefill chunks in flight, 16/8-bit activations.)
+    (**2026-11-24, found by the libcmc 2.3.1 evaluation, F1**: when a coordinator dies without
+    closing its connection (a host power loss), the worker still serves it, and a new coordinator
+    is refused "Busy" and exits because the startup connect does not retry. Needs a worker-side
+    liveness check (TCP keepalive or an idle deadline on the serving connection, freeing the
+    slot) and a retrying startup connect; reproduced natively with a stopped coordinator,
+    `/scratch/davros/libcmc-eval/2.3/exp2/busy.sh`.)
     **Pipeline parallel that recovers** (`--remote-layers`, ds4 §4.6). Reconnect a lost
     worker with backoff and replay the saved token prefix to rebuild its KV; today
     `dp->failed` is sticky and the run stops. Also: several prefill chunks in flight across
