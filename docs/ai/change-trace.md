@@ -56,6 +56,7 @@
 - Verified: HF directory -> Q4_K_M tensors equal llama-quantize's from the BF16 GGUF (SmolLM2-360M,
   tiny Qwen3-MoE, tiny GPT-OSS); GGUF sources still byte-identical (Q3_K_M/Q6_K/Q8_0/Q4_K_M/Q2_K);
   slab size 3000 elements still byte-identical (SmolLM2-135M, tiny Qwen3-MoE).
+
 ### 2026-11-23 — LookAtMyQuant trellis codes on the CPU (wip/w3-trellis, ROADMAP 5.12 step 3)
 
 - `quant/trellis.{h,c}`: the four fitted tables (`trellis_tables.inc`, from the .pt files by
