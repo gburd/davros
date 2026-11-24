@@ -760,9 +760,22 @@ and a placement planner decides which device runs which layers and which rows.
     and LDLQ; scalar, AVX2 and NEON decode bit-identical and batch invariant). SmolLM2-1.7B: TR3
     with `--calib` PPL 11.36 at 0.81 GB against Q3_K_M 11.20 at 0.86 GB; decode about 3-4x slower
     than the K-quants (gather-bound: perf shows the table gather and bit extraction, and the
-    8192-wide `ffn_down` rotated input plus table fill L1). Next: the fit mode (running), GPU
-    kernels (Vulkan, CUDA), a faster CPU decode, AVX-512, and running LookAtMyQuant's published
-    files (needs its scalar Lloyd-Max groups and non-Q2_0 qwen35 weights).)
+    8192-wide `ffn_down` rotated input plus table fill L1). Next: GPU kernels (Vulkan, CUDA;
+    on a branch), a faster CPU decode, AVX-512, and running LookAtMyQuant's published files
+    (needs its scalar Lloyd-Max groups and non-Q2_0 qwen35 weights).)
+    (**2026-11-24, step 2 done**: `--fit auto|SIZE` quantizes a GGUF or Hugging Face source at
+    load to fit RAM or VRAM after KV, scratch and a 10% margin, caches the result (keyed on a
+    budget step, the source, codes, sensitivity files and the quantizer version; checked before
+    use, rebuilt when damaged, bounded by `--fit-cache-mb`), and plans per device with `--device`.
+    Sensitivity from LookAtMyQuant measurement files (`--fit-sens`) or an importance-weighted
+    proxy (Spearman 0.884 against measured KL, held-out layers); the C knapsack makes
+    LookAtMyQuant's choices. Against llama.cpp's stock mixes at equal size it has lower KL in 9
+    of 12 cases (SmolLM2-360M Q2_K size 0.152 to 0.126; Llama-3.2-1B 0.726 to 0.498) and loses on
+    Llama-3.2-1B at Q3_K_M (+41%) and SmolLM2-1.7B at Q2_K (+9%);
+    [report](reports/fit-2026-11-23.md). Trellis codes are opt-in (`--fit-codes trellis|all`,
+    CPU-only runs): perplexity 19.2 against 23.4 at the Q2_K size on Llama-3.2-1B, decode 2.5x
+    slower. Open: the fixed-size VRAM path on a large model and CUDA, MoE sources, the LDLQ
+    encoder inside `--fit`, `--fit-measure`.)
 
 Done so far: Vulkan first cut (2026-11-11, `--device vulkan`): dense attention models with
 F32/F16/Q8_0 weights, the whole forward pass on the device behind the batch core, one KV

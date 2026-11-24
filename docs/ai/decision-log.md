@@ -4,6 +4,19 @@
 > Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-11-24 — The fit mode
+
+- The proxy's role and depth priors are fitted to davros's own importance-weighted error
+  against LookAtMyQuant's measured KL on SmolLM2-360M; they are a single-model fit, which is why
+  Llama-3.2-1B at the Q3_K_M size loses to the stock mix.
+- Trellis codes in `--fit` are opt-in: they decode about 2.5x slower; no tensor gets one while
+  a GPU is in the run.
+- The auto-fit cache is keyed on a budget step (16 between the cheapest and the largest plan),
+  not on the plan itself, which would need the proxy's losses (most of the startup time).
+- With `--device` and a fixed size, the size is shared between the devices of a split in a
+  fixed proportion, not by a joint knapsack.
+- Memory plans offer no F16 where Q8_0 fits, so a BF16 source is not rewritten at the same size.
+
 ### 2026-11-23 — Trellis codes
 
 - One self-describing GGUF type (`DV_TRELLIS`, 1000) instead of one type per width: LookAtMyQuant's
