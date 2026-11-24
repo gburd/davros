@@ -16,6 +16,11 @@
 #   - a checkpoint is loaded only under its own cache_salt, and two model
 #     files of one name and shape never load each other's;
 #   - a --device server writes none (its KV is on the device).
+#   - with --parallel 4 the shutdown checkpoint holds the reply's positions
+#     too (the block cache's sequences), not only the prompt's;
+#   - a FIFO, a directory and symlinks named *.dvkv in the directory are
+#     skipped: the server answers, loads its checkpoint, writes through no
+#     link, and SIGTERM ends it.
 #   - with E2E_KV_HF, a Hugging Face directory and the GGUF never load each
 #     other's checkpoints.
 # Usage: tests/e2e_kv_disk.sh <model.gguf>
@@ -296,6 +301,63 @@ if "$BIN" --list-devices 2>&1 | grep -qi "^[0-9]* ${KDEV%%:*} device"; then
 else
     echo "  (--device $KDEV checks skipped: no $KDEV device)"
 fi
+
+# 11. --parallel 4: at shutdown the block cache's sequences are written,
+# so the checkpoint covers the reply too (whole blocks of it).
+clear_dir
+start "$PORT" "$TMP/p.log" --parallel 4 || exit 1
+np=$(python3 - "$PORT" <<'PY'
+import json, sys, urllib.request
+port = sys.argv[1]
+SYSTEM = "You are a careful assistant. " + " ".join(
+    f"Rule {i}: answer precisely and briefly." for i in range(60))
+body = {"messages": [{"role": "system", "content": SYSTEM},
+                     {"role": "user", "content": "Explain what a CPU cache is."}],
+        "temperature": 0, "max_tokens": 96, "ignore_eos": True}
+req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                             json.dumps(body).encode(), {"Content-Type": "application/json"})
+print(json.load(urllib.request.urlopen(req))["usage"]["prompt_tokens"])
+PY
+)
+stop "$SPID"
+nt=$(python3 - "$DIR" <<'PY'
+import glob, struct, sys
+print(max([struct.unpack_from("<i", open(f, "rb").read(48), 44)[0]
+           for f in glob.glob(sys.argv[1] + "/*.dvkv")] or [0]))
+PY
+)
+[ "$nt" -ge $((np + 64)) ] && pass "--parallel 4 shutdown checkpoints the reply too ($nt positions, prompt $np)" ||
+    fail "--parallel 4 shutdown: longest checkpoint $nt positions, prompt $np"
+
+# 12. Names that are not regular files: the server skips them, answers,
+# loads its own checkpoint, writes through no link, and SIGTERM ends it.
+clear_dir
+start "$PORT" "$TMP/q.log" || exit 1
+read -r _ q_sha < <(chat "$PORT" 1)
+stop "$SPID"
+mkdir -p "$TMP/outside"
+victim=$(find "$DIR" -name '*.dvkv' | head -1)
+cp "$victim" "$TMP/outside/target.dvkv"
+mkfifo "$DIR/fifo.dvkv"
+mkdir "$DIR/dir.dvkv"
+ln -s "$DIR/loop.dvkv" "$DIR/loop.dvkv"
+ln -s "$TMP/outside/target.dvkv" "$DIR/0000000000000ccc.dvkv"
+sum0=$(cksum <"$TMP/outside/target.dvkv")
+start "$PORT" "$TMP/r.log" || exit 1
+read -r _ r_sha < <(chat "$PORT" 1)
+lt=$(disk "$PORT" loaded_tokens)
+[ "$lt" -ge 400 ] && [ "$r_sha" = "$q_sha" ] &&
+    pass "with a FIFO, a directory and symlinks named *.dvkv the server answers and loads ($lt tokens)" ||
+    fail "non-files in the directory: loaded $lt, sha $r_sha vs $q_sha"
+t0=$(date +%s)
+kill -TERM "$SPID"
+for _ in $(seq 1 60); do kill -0 "$SPID" 2>/dev/null || break; sleep 0.5; done
+if kill -0 "$SPID" 2>/dev/null; then fail "SIGTERM did not end the server in 30 s"; kill -9 "$SPID"
+else pass "SIGTERM ends it ($(($(date +%s) - t0)) s)"; fi
+wait "$SPID" 2>/dev/null
+[ "$(cksum <"$TMP/outside/target.dvkv")" = "$sum0" ] && [ -p "$DIR/fifo.dvkv" ] && [ -L "$DIR/0000000000000ccc.dvkv" ] &&
+    pass "the link's target was not written, the names were left alone" ||
+    fail "a non-file was touched: $(ls -la "$DIR")"
 
 echo "=== e2e_kv_disk: $n_pass passed, $n_fail failed ==="
 [ "$n_fail" -eq 0 ]

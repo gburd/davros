@@ -4169,12 +4169,21 @@ static void kv_store_setup(ApiContext *ctx) {
  * each slot still holds goes to the disk store, so the next server finds
  * it (ROADMAP 3.15). Runs on the engine proc; the kvstore server stays up
  * until the engine is gone, so these puts are written. */
+static void put_cached(void *ud, const RunState *s, const int *tokens, int n, KvKey key) {
+    (void)kvstore_put_state((KvStore *)ud, key, s, tokens, n, KV_DISK_SHUTDOWN);
+}
+
 static void on_engine_drained(EngineShared *sh) {
     ApiContext *ctx = (ApiContext *)sh->run_exclusive_ud;
     KvStore *k = &ctx->kv_store;
     const PrefixCache *pc = &ctx->prefix_cache;
     if (pc->n > 0)
         (void)kvstore_put_state(k, pc->key, ctx->run_state, pc->tokens, pc->n, KV_DISK_SHUTDOWN);
+    /* Paged (--parallel N): the slots gave their blocks back when their
+     * jobs ended; the block cache still holds each sequence's full
+     * blocks (a last partial block is not kept, so up to a block of
+     * positions is lost). */
+    if (batch_core_each_cached(sh->core, put_cached, k) >= 0) return;
     for (int i = 1; sh->core; i++) {   /* slot 0 is the engine's own state, above */
         RunState *s = NULL;
         PrefixCache *spc = NULL;

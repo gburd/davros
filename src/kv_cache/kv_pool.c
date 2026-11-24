@@ -284,6 +284,60 @@ void kv_pool_forget_all(KvPool *p) {
     for (unsigned i = 0; i <= p->mask; i++) p->bucket[i] = -1;
 }
 
+/* 1 when registered block b's parent link is live: no parent, or a
+ * registered parent at the generation b was registered under. */
+static int parent_live(const KvPool *p, int b) {
+    int up = p->parent[b];
+    return up < 0 || (p->cached[up] && p->parent_gen[b] == p->gen[up]);
+}
+
+/* Fills table[0..) with leaf's chain, first block first, and tokens with
+ * its ids. Returns the chain's length, or 0 when a link is stale. */
+static int chain_of(const KvPool *p, int leaf, int *table, int *tokens) {
+    int n = 0;
+    for (int b = leaf; b >= 0 && n < p->n_blocks; b = p->parent[b]) {
+        if (!p->cached[b] || !parent_live(p, b)) return 0;
+        table[n++] = b;
+        if (p->parent[b] < 0) break;
+    }
+    for (int i = 0; i < n / 2; i++) {
+        int t = table[i];
+        table[i] = table[n - 1 - i];
+        table[n - 1 - i] = t;
+    }
+    const size_t bs = (size_t)p->block_size;
+    for (int i = 0; i < n; i++)
+        memcpy(tokens + (size_t)i * bs, p->tokens + (size_t)table[i] * bs, bs * sizeof(int));
+    return n;
+}
+
+int kv_pool_each_chain(const KvPool *p, KvPoolChainFn fn, void *ud) {
+    const size_t nb = (size_t)p->n_blocks;
+    unsigned char *extended = (unsigned char *)calloc(nb, 1);
+    int *table = (int *)malloc(nb * sizeof(int));
+    int *tokens = (int *)malloc(nb * (size_t)p->block_size * sizeof(int));
+    int visited = -1;
+    if (extended && table && tokens) {
+        /* A block some live registered block names as its parent is not
+         * the end of a chain. */
+        for (int b = 0; b < p->n_blocks; b++)
+            if (p->cached[b] && p->parent[b] >= 0 && parent_live(p, b)) extended[p->parent[b]] = 1;
+        visited = 0;
+        for (int b = 0; b < p->n_blocks; b++) {
+            if (!p->cached[b] || extended[b]) continue;
+            int n = chain_of(p, b, table, tokens);
+            if (n > 0) {
+                fn(ud, table, n, tokens, p->key[b]);
+                visited++;
+            }
+        }
+    }
+    free(extended);
+    free(table);
+    free(tokens);
+    return visited;
+}
+
 void kv_pool_attach(const KvPool *p, RunState *s, const int *table) {
     s->kv_type = p->kv_type;
     s->kv_row_bytes = p->row_bytes;

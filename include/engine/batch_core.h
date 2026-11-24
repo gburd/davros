@@ -199,6 +199,13 @@ BatchCoreJob *batch_core_take_done(BatchCore *bc);
  * out of range. Only while no device job runs. */
 int batch_core_slot_kv(BatchCore *bc, int i, RunState **s, PrefixCache **pc);
 
+/* Paged: calls fn for each sequence the pool's block cache still holds
+ * (kv_pool_each_chain), with a state reading the chain's KV (positions
+ * [0, n)) and its n token ids. Returns the sequences visited, or -1 for a
+ * core that is not paged. Only while no device job runs. */
+typedef void (*BatchCoreKvFn)(void *ud, const RunState *s, const int *tokens, int n, KvKey key);
+int batch_core_each_cached(BatchCore *bc, BatchCoreKvFn fn, void *ud);
+
 /* Forget every slot's cached prefix. Only while the core is empty. */
 void batch_core_reset_caches(BatchCore *bc);
 

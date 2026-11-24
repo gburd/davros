@@ -1,7 +1,8 @@
 /*
  * tests/test_kv_pool.c — the paged KV pool (kv_cache/kv_pool.h, ROADMAP
  * 3.3a): block alloc/free, reference counts, free-list order, out of
- * blocks, and kv_row()'s walk through a block table.
+ * blocks, kv_row()'s walk through a block table, and the walk over the
+ * block cache's sequences (kv_pool_each_chain).
  */
 #include "test_harness.h"
 #include "kv_cache/kv_pool.h"
@@ -163,10 +164,54 @@ static void test_prefix_cache_kv_key(void) {
     kv_pool_free(&p);
 }
 
+typedef struct { int n, len[4], first[4], last_tok[4]; } Chains;
+
+static void note_chain(void *ud, const int *table, int n, const int *tokens, KvKey key) {
+    (void)key;
+    Chains *c = (Chains *)ud;
+    if (c->n < 4) {
+        c->len[c->n] = n;
+        c->first[c->n] = table[0];
+        c->last_tok[c->n] = tokens[n * 4 - 1];
+    }
+    c->n++;
+}
+
+/* Each cached sequence is visited once, in full: two sequences sharing a
+ * first block give two chains, a prefix of a longer one none of its own,
+ * and a child whose parent was handed out again is no chain. */
+static void test_each_chain(void) {
+    Config c = small_cfg();
+    KvPool p;
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 6 blocks");
+    static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t2[4] = { 9, 10, 11, 12 };
+    uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0), h2 = kv_pool_hash(h0, t2, 4, K0);
+    int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p), d = kv_pool_alloc(&p);
+    kv_pool_register(&p, a, -1, h0, t0, K0);
+    kv_pool_register(&p, b, a, h1, t1, K0);
+    kv_pool_register(&p, d, a, h2, t2, K0);
+    kv_pool_unref(&p, b);   /* free but still cached: still a sequence */
+    Chains ch;
+    memset(&ch, 0, sizeof(ch));
+    TEST_ASSERT_EQ(kv_pool_each_chain(&p, note_chain, &ch), 2, "a, a+b and a+d: two sequences");
+    TEST_ASSERT(ch.len[0] == 2 && ch.len[1] == 2 && ch.first[0] == a && ch.first[1] == a,
+                "each from the shared first block, two blocks long");
+    TEST_ASSERT((ch.last_tok[0] == 8 && ch.last_tok[1] == 12) || (ch.last_tok[0] == 12 && ch.last_tok[1] == 8),
+                "with their own tokens");
+    kv_pool_unref(&p, d);
+    kv_pool_unref(&p, a);
+    p.keep_cached = 0;
+    while (kv_pool_alloc(&p) != a) {}   /* a is handed out again: b and d lose their parent */
+    memset(&ch, 0, sizeof(ch));
+    TEST_ASSERT_EQ(kv_pool_each_chain(&p, note_chain, &ch), 0, "orphaned children are no sequence");
+    kv_pool_free(&p);
+}
+
 int main(void) {
     RUN_TEST(test_alloc_free_refcount);
     RUN_TEST(test_table_walk);
     RUN_TEST(test_prefix_cache);
     RUN_TEST(test_prefix_cache_kv_key);
+    RUN_TEST(test_each_chain);
     TEST_SUMMARY();
 }

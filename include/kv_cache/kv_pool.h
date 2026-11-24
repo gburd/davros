@@ -134,6 +134,16 @@ void kv_pool_register(KvPool *p, int b, int parent, uint64_t h, const int *token
 /* Drops every registration (the blocks stay as they are). */
 void kv_pool_forget_all(KvPool *p);
 
+/* What kv_pool_each_chain hands its callback: one registered chain, the
+ * block ids from the sequence's first block (table[0..n)), its n *
+ * block_size token ids and the KvKey it was registered under. */
+typedef void (*KvPoolChainFn)(void *ud, const int *table, int n, const int *tokens, KvKey key);
+
+/* Calls fn once for each registered chain that no registered block
+ * extends (each cached sequence, longest form), held or free. Returns the
+ * chains visited, or -1 when out of memory. */
+int  kv_pool_each_chain(const KvPool *p, KvPoolChainFn fn, void *ud);
+
 /* Points s's KV at the pool through table (blocks for positions
  * [0, n * block_size) once table holds n ids; owned by the caller). s must
  * have no KV of its own (run_state_alloc_ex with skip_kv_cache). */

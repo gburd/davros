@@ -1507,6 +1507,23 @@ int batch_core_slot_kv(BatchCore *bc, int i, RunState **s, PrefixCache **pc) {
     return 0;
 }
 
+typedef struct { BatchCore *bc; BatchCoreKvFn fn; void *ud; } EachCached;
+
+static void each_cached_chain(void *ud, const int *table, int n, const int *tokens, KvKey key) {
+    EachCached *ec = (EachCached *)ud;
+    RunState s;
+    memset(&s, 0, sizeof(s));
+    kv_pool_attach(&ec->bc->pool, &s, table);
+    s.max_seq_len = n * ec->bc->pool.block_size;
+    ec->fn(ec->ud, &s, tokens, s.max_seq_len, key);
+}
+
+int batch_core_each_cached(BatchCore *bc, BatchCoreKvFn fn, void *ud) {
+    if (!bc || !bc->paged || !fn) return -1;
+    EachCached ec = { bc, fn, ud };
+    return kv_pool_each_chain(&bc->pool, each_cached_chain, &ec);
+}
+
 void batch_core_reset_caches(BatchCore *bc) {
     for (int i = 0; bc && i < bc->opt.n_slots; i++) slot_forget(bc, &bc->slots[i]);
     if (bc && bc->paged) kv_pool_forget_all(&bc->pool);
