@@ -697,6 +697,22 @@ if(DAVROS_L0_INCLUDE)
     target_link_libraries(npu_roundtrip PRIVATE xtc Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
+# tools/ov_probe: the NPU go/no-go of docs/design/npu-openvino.md, a Q4_0
+# matmul compiled by OpenVINO for the NPU against davros's CPU kernel.
+# DAVROS_OPENVINO_DIR is the runtime directory of an OpenVINO archive
+# (include/, lib/intel64/Release/).
+set(DAVROS_OPENVINO_DIR "" CACHE PATH "OpenVINO runtime directory (builds ov_probe)")
+if(DAVROS_OPENVINO_DIR)
+    find_library(OPENVINO_C_LIB openvino_c PATHS ${DAVROS_OPENVINO_DIR}/lib/intel64/Release
+                 ${DAVROS_OPENVINO_DIR}/lib/intel64 ${DAVROS_OPENVINO_DIR}/lib NO_DEFAULT_PATH REQUIRED)
+    set(OV_PROBE_LIB_SOURCES ${SOURCES})
+    list(FILTER OV_PROBE_LIB_SOURCES EXCLUDE REGEX ".*cli/main\\.c$")
+    add_executable(ov_probe tools/ov_probe.c ${OV_PROBE_LIB_SOURCES})
+    target_include_directories(ov_probe PRIVATE ${DAVROS_OPENVINO_DIR}/include)
+    target_link_libraries(ov_probe PRIVATE ${OPENVINO_C_LIB} xtc Threads::Threads ${DAVROS_LIBM}
+                          ${CMAKE_DL_LIBS})
+endif()
+
 # ---------------------------------------------------------------------------
 # Main target
 # ---------------------------------------------------------------------------
