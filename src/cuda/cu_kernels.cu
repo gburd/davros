@@ -958,48 +958,69 @@ extern "C" int cu_tr_rht(void *st, const float *x, float *out, const uint32_t *s
     return LAUNCHED();
 }
 
-/* The trellis GEMV: a warp per weight row of one row group, lane L taking
- * chunks L, L + 32, ...; R input rows per pass, warps striding over the
- * group's rows. The table is read through the read-only data cache: on an
- * RTX 3070 Ti that beat staging it in shared memory per block by 20% of a
- * SmolLM2-135M decode step (the 16 KiB copy per block cost more than the
- * L1 misses it saved). Each lane sums its chunks in order and the warp sums
- * lanes in a fixed tree, so a row's result does not depend on how many
- * input rows the launch has (batch invariant) or on the grid. */
+/* The trellis GEMV: a warp per WR adjacent weight rows of one row group,
+ * lane L taking chunks L, L + 32, ... of all WR rows, so one load of x (32
+ * bytes a chunk, against 3 bytes of codes at k = 3) serves WR rows; R
+ * input rows per pass. The table is read through the read-only data
+ * cache: on an RTX 3070 Ti that beat staging it in shared memory per block
+ * by 20% of a SmolLM2-135M decode step (the 16 KiB copy per block cost
+ * more than the L1 misses it saved). Each lane sums a row's chunks in
+ * order and the warp sums lanes in a fixed tree, so a row's result does
+ * not depend on how many input rows the launch has (batch invariant). */
 #define TR_WARPS 8
+#ifndef TR_WR
+#define TR_WR 2
+#endif
 template <int R>
 __global__ void __launch_bounds__(TR_WARPS * 32)
 tr_gemv_kernel(const uint32_t *__restrict__ codes, const float *__restrict__ scales, const int *__restrict__ map,
                const float *__restrict__ table, const float *__restrict__ x, float *__restrict__ out, int n, int d,
                int k, int grows, int rows, int acc) {
     int lane = threadIdx.x & 31;
+    int j0 = (blockIdx.x * TR_WARPS + (threadIdx.x >> 5)) * TR_WR;
+    if (j0 >= grows) return;
     const uint32_t P = ((uint32_t)n + 31u) / 32u * 32u, words = P / 32u * (uint32_t)k;
-    for (int j = blockIdx.x * TR_WARPS + (threadIdx.x >> 5); j < grows; j += gridDim.x * TR_WARPS) {
-        const uint32_t *row = codes + (size_t)j * words;
-        float s[R];
+    float s[TR_WR][R];
 #pragma unroll
-        for (int r = 0; r < R; r++) s[r] = 0.0f;
-        for (int c = lane; c < n / 8; c += 32) {
-            unsigned long long v = tr_window(row, words, (P - 8u - 8u * (uint32_t)c) * (uint32_t)k);
+    for (int w = 0; w < TR_WR; w++)
+#pragma unroll
+        for (int r = 0; r < R; r++) s[w][r] = 0.0f;
+    for (int c = lane; c < n / 8; c += 32) {
+        float4 xa[R], xb[R];
+#pragma unroll
+        for (int r = 0; r < R; r++)
+            if (r < rows) {
+                const float4 *xv = (const float4 *)(x + (size_t)r * n + (size_t)c * 8);
+                xa[r] = xv[0];
+                xb[r] = xv[1];
+            }
+        const uint32_t bit = (P - 8u - 8u * (uint32_t)c) * (uint32_t)k;
+#pragma unroll
+        for (int w = 0; w < TR_WR; w++) {
+            const int j = min(j0 + w, grows - 1);
+            unsigned long long v = tr_window(codes + (size_t)j * words, words, bit);
             float wv[8];
 #pragma unroll
             for (int i = 0; i < 8; i++) wv[i] = __ldg(table + ((uint32_t)(v >> ((7 - i) * k)) & 4095u));
 #pragma unroll
             for (int r = 0; r < R; r++)
                 if (r < rows) {
-                    const float4 *xv = (const float4 *)(x + (size_t)r * n + (size_t)c * 8);
-                    float4 a = xv[0], b = xv[1];
+                    float4 a = xa[r], b = xb[r];
                     float t = wv[0] * a.x + wv[1] * a.y + wv[2] * a.z + wv[3] * a.w +
                               wv[4] * b.x + wv[5] * b.y + wv[6] * b.z + wv[7] * b.w;
-                    s[r] += t;
+                    s[w][r] += t;
                 }
         }
+    }
 #pragma unroll
-        for (int r = 0; r < R; r++) s[r] = warp_sum(s[r]);
-        if (lane < rows && lane < R) {
+    for (int w = 0; w < TR_WR; w++) {
+#pragma unroll
+        for (int r = 0; r < R; r++) s[w][r] = warp_sum(s[w][r]);
+        const int j = j0 + w;
+        if (j < grows && lane < rows && lane < R) {
             float v = 0.0f;
 #pragma unroll
-            for (int r = 0; r < R; r++) if (r == lane) v = s[r];
+            for (int r = 0; r < R; r++) if (r == lane) v = s[w][r];
             v *= __ldg(scales + j);
             float *o = out + (size_t)lane * d + (map ? map[j] : j);
             *o = acc ? *o + v : v;
@@ -1009,7 +1030,8 @@ tr_gemv_kernel(const uint32_t *__restrict__ codes, const float *__restrict__ sca
 
 extern "C" int cu_tr_gemv(void *st, const uint32_t *codes, const float *scales, const int *map, const float *table,
                           const float *x, float *out, int n, int d, int k, int grows, int rows, int acc) {
-    dim3 g((unsigned)((grows + TR_WARPS - 1) / TR_WARPS)), b(TR_WARPS * 32);
+    const int per = TR_WARPS * TR_WR;
+    dim3 g((unsigned)((grows + per - 1) / per)), b(TR_WARPS * 32);
     for (int r0 = 0; r0 < rows; r0 += CU_GEMV_MAX_ROWS) {
         int nr = rows - r0 < CU_GEMV_MAX_ROWS ? rows - r0 : CU_GEMV_MAX_ROWS;
         const float *xr = x + (size_t)r0 * n;
