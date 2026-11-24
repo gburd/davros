@@ -15,7 +15,8 @@
  *     save and the next one land in the file (no lost update);
  *   - the app drains while a save is still running: it is waited for
  *     before the app is destroyed (ASan: no use-after-free), and the files
- *     the saves leave are mode 0600.
+ *     the saves leave are mode 0600;
+ *   - each save fsyncs the config's directory after its rename (POSIX).
  */
 #include "test_harness.h"
 #include "api/api_server.h"
@@ -105,6 +106,14 @@ static void *reader(void *arg) {
     return NULL;
 }
 
+/* davros.file.dir_synced: one per directory fsync after a rename. */
+static atomic_int g_dir_syncs;
+static void count_dir_sync(const char *name, void *user) {
+    (void)name;
+    (void)user;
+    atomic_fetch_add(&g_dir_syncs, 1);
+}
+
 /* davros.config.save: the next save takes g_slow_ms. */
 static atomic_int g_slow_ms;
 static void slow_save(const char *name, void *user) {
@@ -158,6 +167,7 @@ static void driver(void *arg) {
     wait_done(16);
     TEST_ASSERT_EQ(atomic_load(&g_ok), 16, "16 concurrent saves all succeed");
     TEST_ASSERT_EQ(CTX->config_writer.saves, 16, "the server ran 16 saves");
+    TEST_ASSERT_EQ(atomic_load(&g_dir_syncs), 16, "each save synced the directory after its rename");
     DavrosConfig c;
     davros_config_init(&c);
     int loaded = davros_config_load(&c, g_path, NULL);
@@ -274,6 +284,8 @@ int main(void) {
     ao.sup = &so;
     TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
     TEST_ASSERT(xtc_inject_attach("davros.config.save", slow_save, NULL) == XTC_OK, "attach slow save");
+    TEST_ASSERT(xtc_inject_attach("davros.file.dir_synced", count_dir_sync, NULL) == XTC_OK,
+                "attach the directory-sync counter");
     config_writer_prepare(&CTX->config_writer, xtc_app_registry(APP));
     xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
     kids[0].name = kids[0].reg_name = "config";
@@ -287,6 +299,7 @@ int main(void) {
     pthread_join(st, NULL);
     xtc_app_destroy(APP);   /* after the drain: no save left */
     (void)xtc_inject_detach("davros.config.save");
+    (void)xtc_inject_detach("davros.file.dir_synced");
     TEST_ASSERT_EQ(mode_of(g_path), 0600, "the saved config file is mode 0600");
     free(CTX);
     davros_config_publish(NULL, NULL, 0);

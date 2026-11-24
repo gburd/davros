@@ -24,8 +24,9 @@ int davros_file_read_fd(int fd, size_t max_bytes, char **out, size_t *len);
 
 /* Replaces path with data[0..len): a temp file of its own beside it
  * (mkstemp, mode 0600), written and fdatasync'ed, then renamed over path,
- * so a reader sees the old file or the new one whole and a crash leaves
- * one of them. Returns 0, or -1 with the temp file removed. */
+ * and path's directory fsync'ed (POSIX), so a reader sees the old file or
+ * the new one whole, a crash leaves one of them, and after a power loss
+ * the rename holds. Returns 0, or -1 with the temp file removed. */
 int davros_file_replace(const char *path, const void *data, size_t len);
 
 #endif /* DAVROS_RUNTIME_FILE_IO_H */

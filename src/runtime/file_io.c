@@ -2,15 +2,22 @@
  * runtime/file_io.c — see runtime/file_io.h.
  */
 #include "runtime/file_io.h"
+#include "core/platform.h"
 
 #include <xtc.h>
 #include <xtc_aio.h>
 #include <xtc_fs.h>
+#include <xtc_inject.h>
 
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if TN_POSIX
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 /* Bytes per xtc_aio op: its length is 32 bits. */
 #define FILE_IO_CHUNK ((size_t)1 << 20)
@@ -45,6 +52,32 @@ int davros_file_read(const char *path, size_t max_bytes, char **out, size_t *len
     return rc;
 }
 
+/* Makes a rename into path's directory durable: without it a power loss
+ * can bring the old file back. POSIX only; Windows has no directory
+ * handle to sync, and NTFS journals the rename.
+ * shortcut: raw open(2) of the directory, since xtc_fs_open has no
+ * O_DIRECTORY; replace once libxtc can open a directory for fsync. */
+static int sync_parent(const char *path) {
+#if TN_POSIX
+    char dir[1100];
+    const char *slash = strrchr(path, '/');
+    size_t n = slash ? (size_t)(slash - path) : 0;
+    if (n >= sizeof(dir)) return -1;
+    if (slash && n == 0) n = 1;   /* a file in "/" */
+    memcpy(dir, slash ? path : ".", slash ? n : 1);
+    dir[slash ? n : 1] = '\0';
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = xtc_aio_fsync(fd) == 0 ? 0 : -1;
+    (void)close(fd);
+    if (rc == 0) XTC_INJECTION_POINT("davros.file.dir_synced");   /* tests count these */
+    return rc;
+#else
+    (void)path;
+    return 0;
+#endif
+}
+
 int davros_file_replace(const char *path, const void *data, size_t len) {
     char tmp[1100];
     if ((size_t)snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path) >= sizeof(tmp)) return -1;
@@ -61,5 +94,8 @@ int davros_file_replace(const char *path, const void *data, size_t len) {
     ok = ok && xtc_aio_fdatasync(fd) == 0;
     ok = xtc_fs_close(fd) == XTC_OK && ok;
     if (!ok || xtc_fs_rename(tmp, path) != XTC_OK) { (void)xtc_fs_unlink(tmp); return -1; }
+    /* The new file is in place; a failed directory sync only weakens
+     * durability, so it is not an error. */
+    (void)sync_parent(path);
     return 0;
 }
