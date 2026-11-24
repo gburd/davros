@@ -127,6 +127,7 @@
 #include "api/debug_endpoints.h"
 #include "api/embeddings.h"
 #include "api/systemone.h"
+#include "api/rerank.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -1315,6 +1316,7 @@ static void run_exclusive(EngineJob *job, void *ud) {
     ApiContext *ctx = (ApiContext *)ud;
     if (api_embeddings_is_job(job)) { api_embeddings_run(job, ctx); return; }
     if (api_systemone_is_job(job)) { api_systemone_run(job, ctx); return; }
+    if (api_rerank_is_job(job)) { api_rerank_run(job, ctx); return; }
     ChatJob *cj = (ChatJob *)job;
     ChatRequest *req = &cj->req;
     GenerationParams *gp = &job->gp;
@@ -2297,6 +2299,8 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
                              const char *extra_headers);
 static int handle_systemone(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
                             const char *extra_headers);
+static int handle_rerank(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
+                         const char *extra_headers);
 static void send_invalid_status(Conn *c, int status, const char *param, const char *why,
                                 const char *extra_headers);
 
@@ -3326,6 +3330,9 @@ static void handle_connection(Conn *c) {
         status = handle_embeddings(c, req.body, req.body_len, ctx, extra_headers);
     } else if (post && strcmp(req.path, "/v1/systemone") == 0) {
         status = handle_systemone(c, req.body, req.body_len, ctx, extra_headers);
+    } else if (post && (strcmp(req.path, "/v1/rerank") == 0 || strcmp(req.path, "/rerank") == 0 ||
+                        strcmp(req.path, "/v1/reranking") == 0 || strcmp(req.path, "/reranking") == 0)) {
+        status = handle_rerank(c, req.body, req.body_len, ctx, extra_headers);
     } else if (post && strcmp(req.path, "/tokenize") == 0) {
         status = handle_tokenize(c, req.body, req.body_len, ctx, extra_headers, 0);
     } else if (post && strcmp(req.path, "/detokenize") == 0) {
@@ -3472,6 +3479,30 @@ static int handle_systemone(Conn *c, const char *body, size_t body_len, ApiConte
     }
     char *json = api_systemone_reply(ctx, sj, &status);
     api_systemone_free(sj);
+    send_json_heap(c, status, json, extra_headers);
+    return status;
+}
+
+/* POST /v1/rerank (api/rerank.h), as /v1/embeddings. */
+static int handle_rerank(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
+                         const char *extra_headers) {
+    int status = 400;
+    const char *why = NULL;
+    RerankJob *rj = api_rerank_parse(ctx, body, body_len, &status, &why);
+    if (!rj) {
+        send_error_ex(c, status, why, extra_headers);
+        return status;
+    }
+    EngineJob *job = api_rerank_job(rj);
+    const int r = exclusive_wait(c, ctx, job, "rr", extra_headers);
+    if (r == -503) return 503;
+    if (r != 1) {
+        status = r == 2 ? (job->reject_status ? job->reject_status : 503) : r;
+        api_rerank_free(rj);
+        return status;
+    }
+    char *json = api_rerank_reply(ctx, rj, &status);
+    api_rerank_free(rj);
     send_json_heap(c, status, json, extra_headers);
     return status;
 }

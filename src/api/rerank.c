@@ -1,0 +1,252 @@
+/*
+ * api/rerank.c — POST /v1/rerank. See api/rerank.h; the reference is
+ * llama.cpp's tools/server (handle_rerank_impl, format_prompt_rerank,
+ * format_response_rerank) at 7d7f028.
+ */
+#include "api/rerank.h"
+#include "api/api_info.h"
+#include "api/json_value.h"
+#include "api/json_write.h"
+#include "transformer/encoder.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* job.request of a rerank job points here (run_exclusive tells the kinds
+ * of exclusive jobs apart by it). */
+static const char k_rerank_tag = 'R';
+
+typedef struct {
+    int   *ids;
+    int    n_ids;
+    char  *text;         /* the document, for TEI's return_text */
+    float  score;
+} RrDoc;
+
+struct RerankJob {
+    EngineJob    job;    /* first: the engine hands back &job */
+    int          n;
+    RrDoc       *d;
+    int          tei, return_text, top_n;
+    char        *model;  /* the request's "model", NULL: the server's id */
+    TernaryError err;
+};
+
+int api_rerank_supported(const ApiContext *ctx) {
+    return ctx && ctx->cfg && ctx->cfg->is_encoder && ctx->weights && ctx->weights->enc &&
+           ctx->weights->enc->rank;
+}
+
+EngineJob *api_rerank_job(RerankJob *rj) { return &rj->job; }
+
+int api_rerank_is_job(const EngineJob *job) { return job && job->request == &k_rerank_tag; }
+
+void api_rerank_free(RerankJob *rj) {
+    if (!rj) return;
+    for (int i = 0; rj->d && i < rj->n; i++) { free(rj->d[i].ids); free(rj->d[i].text); }
+    free(rj->d);
+    free(rj->model);
+    free(rj);
+}
+
+static void rr_free_fn(EngineJob *job) { api_rerank_free((RerankJob *)job); }
+
+/* An item's text (llama.cpp parse_item: a string, or {"text": string |
+ * [strings]}), heap. NULL with *why set. */
+static char *item_text(const JsonValue *v, const char **why) {
+    if (v->type == JV_STR) {
+        char *r = (char *)malloc(v->len + 1);
+        if (!r) { *why = "out of memory"; return NULL; }
+        memcpy(r, v->s, v->len + 1);
+        return r;
+    }
+    if (v->type != JV_OBJ) {
+        *why = "rerank input must be a string or an object of the form {\"text\": ..., \"image\": ...}";
+        return NULL;
+    }
+    const JsonValue *img = json_value_get(v, "image");
+    if (img && img->type != JV_NULL) { *why = "multimodal rerank input requires --mmproj"; return NULL; }
+    const JsonValue *t = json_value_get(v, "text");
+    size_t n = 0;
+    if (t && t->type == JV_ARR) {
+        for (int i = 0; i < t->n; i++) {
+            if (t->v[i].type != JV_STR) { *why = "\"text\" array elements must be strings"; return NULL; }
+            n += t->v[i].len;
+        }
+    } else if (t && t->type == JV_STR) {
+        n = t->len;
+    } else if (t && t->type != JV_NULL) {
+        *why = "\"text\" must be a string or an array of strings";
+        return NULL;
+    }
+    char *r = (char *)malloc(n + 1);
+    if (!r) { *why = "out of memory"; return NULL; }
+    size_t o = 0;
+    for (int i = 0; t && t->type == JV_ARR && i < t->n; i++) { memcpy(r + o, t->v[i].s, t->v[i].len); o += t->v[i].len; }
+    if (t && t->type == JV_STR) { memcpy(r, t->s, t->len); o = t->len; }
+    r[o] = '\0';
+    return r;
+}
+
+/* Appends text's tokens (no specials added; control tokens in the text
+ * stay text: llama.cpp tokenizes with parse_special false) to ids. */
+static int encode_plain(const ApiContext *ctx, const char *text, int *ids, int cap) {
+    char *safe = tokenizer_neutralize_control(ctx->tok, text);
+    if (!safe) return -1;
+    const int k = safe[0] ? tokenizer_encode(ctx->tok, safe, strlen(safe), ids, cap) : 0;
+    free(safe);
+    return k;
+}
+
+/* The pair's tokens (llama.cpp format_prompt_rerank without a rerank
+ * template): [BOS] query [EOS] [SEP] doc [EOS], each special where the
+ * vocab adds it (EOS falls back to SEP). Returns NULL or why. */
+static const char *pair_tokens(const ApiContext *ctx, const char *query, RrDoc *d) {
+    const Config *cfg = ctx->cfg;
+    const int bos = ctx->tok->add_bos_token ? cfg->bos_token_id : -1;
+    const int eos = cfg->add_eos_token ? (cfg->eos_token_id >= 0 ? cfg->eos_token_id : cfg->sep_token_id) : -1;
+    const int sep = cfg->add_sep_token ? cfg->sep_token_id : -1;
+    const size_t want = strlen(query) + strlen(d->text) + 8;
+    const int cap = want < (size_t)cfg->seq_len * 4 ? (int)want : cfg->seq_len * 4;
+    d->ids = (int *)malloc((size_t)cap * sizeof(int));
+    if (!d->ids) return "out of memory";
+    int n = 0, k;
+    if (bos >= 0) d->ids[n++] = bos;
+    if ((k = encode_plain(ctx, query, d->ids + n, cap - n - 3)) < 0) return "the query could not be tokenized";
+    n += k;
+    if (eos >= 0) d->ids[n++] = eos;
+    if (sep >= 0) d->ids[n++] = sep;
+    if ((k = encode_plain(ctx, d->text, d->ids + n, cap - n - 1)) < 0) return "a document could not be tokenized";
+    n += k;
+    if (eos >= 0) d->ids[n++] = eos;
+    d->n_ids = n;
+    if (n > cfg->seq_len) return "a query and document are longer than the model's context";
+    return NULL;
+}
+
+/* The request's fields into rj. Returns NULL or why. */
+static const char *rr_fields(const ApiContext *ctx, RerankJob *rj, const JsonValue *root) {
+    const JsonValue *q = json_value_get(root, "query");
+    if (!q) return "\"query\" must be provided";
+    const char *why = NULL;
+    char *query = item_text(q, &why);
+    if (!query) return why;
+    const JsonValue *docs = json_value_get(root, "documents");
+    if (!docs) docs = json_value_get(root, "texts");
+    rj->tei = json_value_get(root, "texts") != NULL;
+    const JsonValue *rt = json_value_get(root, "return_text");
+    rj->return_text = rj->tei && rt && rt->type == JV_BOOL && rt->b;
+    if (!docs || docs->type != JV_ARR || docs->n == 0) why = "\"documents\" must be a non-empty array of strings or objects";
+    else if (docs->n > RERANK_MAX_DOCUMENTS) why = "too many documents (at most 1024)";
+    const JsonValue *tn = json_value_get(root, "top_n");
+    rj->top_n = docs && docs->type == JV_ARR ? docs->n : 0;
+    if (!why && tn && tn->type != JV_NULL) {
+        char *end = NULL;
+        const long v = tn->type == JV_NUM ? strtol(tn->s, &end, 10) : -1;
+        if (tn->type != JV_NUM || (end && *end) || v < 0) why = "\"top_n\" must be >= 0";
+        else rj->top_n = v < rj->top_n ? (int)v : rj->top_n;
+    }
+    const JsonValue *m = json_value_get(root, "model");
+    if (!why && m && m->type == JV_STR) {
+        rj->model = (char *)malloc(m->len + 1);
+        if (rj->model) memcpy(rj->model, m->s, m->len + 1);
+        else why = "out of memory";
+    }
+    if (!why) {
+        rj->d = (RrDoc *)calloc((size_t)docs->n, sizeof(RrDoc));
+        if (!rj->d) why = "out of memory";
+        rj->n = rj->d ? docs->n : 0;
+    }
+    for (int i = 0; !why && i < rj->n; i++) {
+        rj->d[i].text = item_text(&docs->v[i], &why);
+        if (rj->d[i].text) why = pair_tokens(ctx, query, &rj->d[i]);
+    }
+    free(query);
+    return why;
+}
+
+RerankJob *api_rerank_parse(const ApiContext *ctx, const char *body, size_t len, int *status,
+                            const char **why) {
+    *status = 501;
+    if (!api_rerank_supported(ctx)) {
+        *why = "This server does not support reranking (the model has no classifier head)";
+        return NULL;
+    }
+    *status = 400;
+    char err[96];
+    JsonValue *root = json_value_parse(body, len, NULL, err, sizeof(err));
+    if (!root || root->type != JV_OBJ) { json_value_free(root); *why = "body must be a JSON object"; return NULL; }
+    RerankJob *rj = (RerankJob *)calloc(1, sizeof(*rj));
+    const char *bad = rj ? rr_fields(ctx, rj, root) : "out of memory";
+    json_value_free(root);
+    if (bad) {
+        if (strcmp(bad, "out of memory") == 0) *status = 500;
+        *why = bad;
+        api_rerank_free(rj);
+        return NULL;
+    }
+    rj->job.kind = ENGINE_JOB_EXCLUSIVE;
+    rj->job.request = (void *)&k_rerank_tag;
+    rj->job.free_fn = rr_free_fn;
+    rj->err = TN_ERR_UNSUPPORTED;
+    *status = 200;
+    return rj;
+}
+
+void api_rerank_run(EngineJob *job, ApiContext *ctx) {
+    RerankJob *rj = (RerankJob *)job;
+    const EncoderWeights *ew = ctx->weights->enc;
+    float out[16];
+    float *o = ew->rank->n_out <= 16 ? out : (float *)malloc((size_t)ew->rank->n_out * sizeof(float));
+    rj->err = o ? TN_OK : TN_ERR_OOM;
+    for (int i = 0; i < rj->n && rj->err == TN_OK; i++) {
+        if (engine_job_cancelled(job)) { rj->err = TN_ERR_INVALID_ARGS; break; }
+        rj->err = encoder_rank(ew, rj->d[i].ids, rj->d[i].n_ids, o, ctx->tp);
+        rj->d[i].score = o[0];
+    }
+    if (o != out) free(o);
+    job->stats.finish_reason = rj->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+}
+
+static int by_score(const void *a, const void *b) {
+    const RrDoc *x = *(const RrDoc *const *)a, *y = *(const RrDoc *const *)b;
+    return x->score < y->score ? 1 : x->score > y->score ? -1 : 0;
+}
+
+char *api_rerank_reply(const ApiContext *ctx, RerankJob *rj, int *status) {
+    *status = 500;
+    JsonBuf jb;
+    jb_init(&jb);
+    if (rj->err != TN_OK) {
+        jb_raw(&jb, "{\"error\":{\"message\":\"reranking failed\",\"type\":\"server_error\"}}");
+        return jb_finish(&jb);
+    }
+    RrDoc **order = (RrDoc **)malloc((size_t)rj->n * sizeof(RrDoc *));
+    if (!order) return NULL;
+    long long tokens = 0;
+    for (int i = 0; i < rj->n; i++) { order[i] = &rj->d[i]; tokens += rj->d[i].n_ids; }
+    /* llama.cpp std::sort, highest first; ties keep no particular order. */
+    qsort(order, (size_t)rj->n, sizeof(*order), by_score);
+    if (!rj->tei) {
+        jb_raw(&jb, "{\"model\":"); jb_str(&jb, rj->model ? rj->model : api_model_id(ctx));
+        jb_raw(&jb, ",\"object\":\"list\",\"usage\":{\"prompt_tokens\":"); jb_int(&jb, tokens);
+        jb_raw(&jb, ",\"total_tokens\":"); jb_int(&jb, tokens);
+        jb_raw(&jb, "},\"results\":");
+    }
+    jb_raw(&jb, "[");
+    char num[40];
+    for (int i = 0; i < rj->top_n; i++) {
+        jb_raw(&jb, i ? ",{\"index\":" : "{\"index\":");
+        jb_int(&jb, order[i] - rj->d);
+        snprintf(num, sizeof(num), rj->tei ? ",\"score\":%.9g" : ",\"relevance_score\":%.9g", (double)order[i]->score);
+        jb_raw(&jb, num);
+        if (rj->return_text) { jb_raw(&jb, ",\"text\":"); jb_str(&jb, order[i]->text); }
+        jb_raw(&jb, "}");
+    }
+    jb_raw(&jb, rj->tei ? "]" : "]}");
+    free(order);
+    char *out = jb_finish(&jb);
+    *status = out ? 200 : 500;
+    return out;
+}
