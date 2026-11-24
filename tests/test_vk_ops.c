@@ -446,11 +446,13 @@ static void test_trellis_one(VkCtx *vk, VkPipe *prht, VkPipe *pmv, VkPipe *pdq, 
 
 static void test_trellis(VkCtx *vk) {
     const uint32_t rht_spec[2] = { 256, 1152 }, rht_glob[2] = { 256, 1 };
-    const uint32_t mv_spec[3] = { 256, 16, 4096 }, mv_glob[3] = { 256, 16, 1 }, dq_spec[1] = { 256 };
+    /* As vk_model.c (table in shared memory, two rows a thread), then the
+     * table from global memory with one row a thread. */
+    const uint32_t mv_spec[4] = { 256, 16, 4096, 2 }, mv_glob[4] = { 256, 16, 1, 1 }, dq_spec[1] = { 256 };
     VkPipe *prht = vk_pipe_new(vk, VKS_TRELLIS_RHT, VKS_TRELLIS_RHT_LEN, sizeof(PTrRht), rht_spec, 2);
     VkPipe *prg = vk_pipe_new(vk, VKS_TRELLIS_RHT, VKS_TRELLIS_RHT_LEN, sizeof(PTrRht), rht_glob, 2);
-    VkPipe *pmv = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, sizeof(PTrMv), mv_spec, 3);
-    VkPipe *pmg = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, sizeof(PTrMv), mv_glob, 3);
+    VkPipe *pmv = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, sizeof(PTrMv), mv_spec, 4);
+    VkPipe *pmg = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, sizeof(PTrMv), mv_glob, 4);
     VkPipe *pdq = vk_pipe_new(vk, VKS_TRELLIS_DQ, VKS_TRELLIS_DQ_LEN, sizeof(PTrDq), dq_spec, 1);
     TEST_ASSERT(prht && prg && pmv && pmg && pdq, "trellis pipelines");
     if (!prht || !prg || !pmv || !pmg || !pdq) return;

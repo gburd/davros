@@ -88,6 +88,9 @@ static int TR_MV_ROWS = 16;
  * shared memory once. */
 #define TR_RPW 16
 #define TR_MAX_WG 256
+/* trellis_mv: adjacent weight rows a thread runs per load of x
+ * (DAVROS_VK_TR_WR overrides, for tuning). */
+#define TR_WR 2   /* RTX 3070 Ti: 1.7B TR3 decode 12.2 -> 10.6 ms (1 row), 48 -> 36 ms (16) */
 /* xr regions: the inputs of one phase (q, k, v; gate, up) rotate into
  * their own, so their matmuls run without a barrier between them. */
 #define TR_REGIONS 3
@@ -854,9 +857,12 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         if (getenv("DAVROS_VK_TR_RPW")) rpw = (uint32_t)atoi(getenv("DAVROS_VK_TR_RPW"));
         if (rpw < 1 || rpw > LOCAL / 8 || (rpw & (rpw - 1))) rpw = TR_RPW;
         m->tr_rpw = rpw;
-        const uint32_t mv_spec[3] = { LOCAL, rpw, tabn };
+        uint32_t wr = TR_WR;
+        if (getenv("DAVROS_VK_TR_WR")) wr = (uint32_t)atoi(getenv("DAVROS_VK_TR_WR"));
+        if (wr < 1 || wr > rpw || rpw % wr || LOCAL / (rpw / wr) < 8) wr = 1;
+        const uint32_t mv_spec[4] = { LOCAL, rpw, tabn, wr };
         m->p_tr_rht = vk_pipe_new(vk, VKS_TRELLIS_RHT, VKS_TRELLIS_RHT_LEN, (uint32_t)sizeof(PTrRht), rht_spec, 2);
-        m->p_tr_mv = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, (uint32_t)sizeof(PTrMv), mv_spec, 3);
+        m->p_tr_mv = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, (uint32_t)sizeof(PTrMv), mv_spec, 4);
         m->p_tr_dq = vk_pipe_new(vk, VKS_TRELLIS_DQ, VKS_TRELLIS_DQ_LEN, (uint32_t)sizeof(PTrDq), local, 1);
         vk_pipe_set_name(m->p_tr_rht, "trellis_rht");
         vk_pipe_set_name(m->p_tr_mv, "trellis_mv");
