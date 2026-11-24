@@ -144,6 +144,137 @@
   }
  ],
  [
+  200,
+  {
+   "model": "/scratch/davros/models/w4enc/typed-decisions-f32.gguf",
+   "answers": {
+    "cut": {
+     "type": "choice",
+     "choice": "opt1",
+     "probabilities": {
+      "opt0": 0.24229233827009572,
+      "opt1": 0.3292224448139218,
+      "opt2": 0.17237800809773238,
+      "opt3": 0.11647440297507926,
+      "opt4": 0.06534630532529162,
+      "opt5": 0.07428650051787918
+     },
+     "confidence": 0.1950669337767062
+    },
+    "cutq": {
+     "type": "noul",
+     "noul": 0.27169879366387983
+    },
+    "lvl": {
+     "type": "score",
+     "score": 0.8401976090200423,
+     "legend": {
+      "0": {
+       "level": 0,
+       "note": "none"
+      },
+      "1": {
+       "level": 1,
+       "note": "some"
+      },
+      "2": "lots"
+     },
+     "probabilities": {
+      "0": 0.4091779821707479,
+      "1": 0.34144642663846175,
+      "2": 0.24937559119079028
+     },
+     "confidence": 0.0
+    }
+   },
+   "usage": {
+    "input_tokens": 1557,
+    "output_tokens": 0
+   }
+  }
+ ],
+ [
+  200,
+  {
+   "model": "/scratch/davros/models/w4enc/typed-decisions-f32.gguf",
+   "answers": {
+    "cap": {
+     "type": "choice",
+     "choice": "damaged",
+     "probabilities": {
+      "damaged": 0.6119611661834481,
+      "late": 0.38803883381655196
+     },
+     "confidence": 0.22392233236689618
+    }
+   },
+   "usage": {
+    "input_tokens": 105,
+    "output_tokens": 0
+   }
+  }
+ ],
+ [
+  400,
+  {
+   "error": {
+    "code": 400,
+    "message": "questions.q: \"type\" must be one of: choice, score, noul",
+    "type": "invalid_request_error"
+   }
+  }
+ ],
+ [
+  400,
+  {
+   "error": {
+    "code": 400,
+    "message": "questions.q: \"criteria\" must be an array of 2 to 10 levels",
+    "type": "invalid_request_error"
+   }
+  }
+ ],
+ [
+  400,
+  {
+   "error": {
+    "code": 400,
+    "message": "questions.q: \"criteria\" must be a non-empty object",
+    "type": "invalid_request_error"
+   }
+  }
+ ],
+ [
+  400,
+  {
+   "error": {
+    "code": 400,
+    "message": "questions.q: \"instructions\" must be provided",
+    "type": "invalid_request_error"
+   }
+  }
+ ],
+ [
+  400,
+  {
+   "error": {
+    "code": 400,
+    "message": "\"questions\" must be a non-empty object",
+    "type": "invalid_request_error"
+   }
+  }
+ ],
+ [
+  400,
+  {
+   "error": {
+    "code": 400,
+    "message": "questions.q: \"criteria\" must be an object",
+    "type": "invalid_request_error"
+   }
+  }
+ ],
+ [
   501,
   {
    "error": {

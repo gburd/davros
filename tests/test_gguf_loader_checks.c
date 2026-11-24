@@ -1737,6 +1737,254 @@ static void test_bert_encoder_matches_reference(void) {
     }
 }
 
+/* ── ModernBERT, its rank head and the laya decision head ───────────── */
+
+#define MB_L    3      /* layers: 0 global, 1-2 windowed (pattern 3), or 2 + 1 decision block */
+#define MB_WIN  2      /* sliding_window: a position sees +-1 */
+#define MB_N    6      /* tokens */
+
+static void meta_str_set(GGUFHeader *h, const char *key, const char *v) {
+    GGUFMeta *m = &h->meta[h->n_meta++];
+    memset(m, 0, sizeof(*m));
+    snprintf(m->key, sizeof(m->key), "%s", key);
+    m->val_type = GGUF_VAL_STRING;
+    m->val.string.str = (char *)v;
+    m->val.string.len = strlen(v);
+}
+
+/* modern-bert, dim D, H heads, ffn FF, vocab V. decision: block MB_L-1
+ * is a decision block (with biases, a 4*D ReLU FFN), plus token_types (3
+ * rows) and the scorer; otherwise a rank head (cls, cls.norm, cls.output). */
+static GGUFHeader *build_modern(int decision) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "modern-bert");
+    meta_arch_u32(h, "embedding_length", D);
+    meta_arch_u32(h, "block_count", MB_L);
+    meta_arch_u32(h, "attention.head_count", H);
+    if (decision) {
+        /* As the converter writes a decision model: per layer, the head's 4 x dim last. */
+        const int32_t ffl[MB_L] = { FF, FF, 4 * D };
+        meta_arch_i32_array(h, "feed_forward_length", ffl, MB_L);
+    } else {
+        meta_arch_u32(h, "feed_forward_length", FF);
+    }
+    meta_arch_u32(h, "pooling_type", ENC_POOL_MEAN);
+    meta_arch_u32(h, "attention.sliding_window", MB_WIN);
+    meta_arch_u32(h, "attention.sliding_window_pattern", 3);
+    meta_f32(h, "rope.freq_base", 160000.0f);
+    meta_f32(h, "rope.freq_base_swa", 10000.0f);
+    meta_f32(h, "attention.layer_norm_epsilon", 1e-5f);
+    if (decision) {
+        meta_arch_u32(h, "decision.block_count", 1);
+        meta_arch_u32(h, "decision.max_head_tokens", 64);
+        meta_u32(h, "tokenizer.ggml.mask_token_id", 4);
+        meta_u32(h, "tokenizer.ggml.seperator_token_id", 5);
+        meta_str_set(h, "modern-bert.decision.type", "laya");
+        meta_str_set(h, "tokenizer.chat_template.systemone", "{{ state }}");
+    }
+    int s = 0;
+    char b[64];
+    tensor_f32_fill(h, "token_embd.weight", D, V, 0.0f, s++);
+    tensor_f32_fill(h, "token_embd_norm.weight", D, 0, 1.0f, s++);
+    tensor_f32_fill(h, "output_norm.weight", D, 0, 1.0f, s++);
+    const int n_enc = decision ? MB_L - 1 : MB_L;
+    for (int l = 0; l < n_enc; l++) {
+        if (l) { snprintf(b, sizeof(b), "blk.%d.attn_norm.weight", l); tensor_f32_fill(h, b, D, 0, 1.0f, s++); }
+        snprintf(b, sizeof(b), "blk.%d.attn_qkv.weight", l);    tensor_f32_fill(h, b, D, 3 * D, 0.0f, s++);
+        snprintf(b, sizeof(b), "blk.%d.attn_output.weight", l); tensor_f32_fill(h, b, D, D, 0.0f, s++);
+        snprintf(b, sizeof(b), "blk.%d.ffn_norm.weight", l);    tensor_f32_fill(h, b, D, 0, 1.0f, s++);
+        snprintf(b, sizeof(b), "blk.%d.ffn_up.weight", l);      tensor_f32_fill(h, b, D, 2 * FF, 0.0f, s++);
+        snprintf(b, sizeof(b), "blk.%d.ffn_down.weight", l);    tensor_f32_fill(h, b, FF, D, 0.0f, s++);
+    }
+    if (decision) {
+        const int l = MB_L - 1;
+        const char *nm[][3] = { { "attn_norm", "1", "0" }, { "ffn_norm", "1", "0" } };
+        for (int i = 0; i < 2; i++) {
+            snprintf(b, sizeof(b), "blk.%d.%s.weight", l, nm[i][0]); tensor_f32_fill(h, b, D, 0, 1.0f, s++);
+            snprintf(b, sizeof(b), "blk.%d.%s.bias", l, nm[i][0]);   tensor_f32_fill(h, b, D, 0, 0.0f, s++);
+        }
+        struct { const char *n; int rows, cols; } P[] = {
+            { "attn_qkv", 3 * D, D }, { "attn_output", D, D }, { "ffn_up", 4 * D, D }, { "ffn_down", D, 4 * D } };
+        for (int i = 0; i < 4; i++) {
+            snprintf(b, sizeof(b), "blk.%d.%s.weight", l, P[i].n); tensor_f32_fill(h, b, P[i].cols, P[i].rows, 0.0f, s++);
+            snprintf(b, sizeof(b), "blk.%d.%s.bias", l, P[i].n);   tensor_f32_fill(h, b, P[i].rows, 0, 0.0f, s++);
+        }
+        tensor_f32_fill(h, "token_types.weight", D, 3, 0.0f, s++);
+        tensor_f32_fill(h, "cls.norm.weight", D, 0, 1.0f, s++);
+        tensor_f32_fill(h, "cls.norm.bias", D, 0, 0.0f, s++);
+        tensor_f32_fill(h, "cls.bias", D, 0, 0.0f, s++);
+        tensor_f32_fill(h, "cls.output.bias", 1, 0, 0.0f, s++);
+    } else {
+        tensor_f32_fill(h, "cls.norm.weight", D, 0, 1.0f, s++);
+        tensor_f32_fill(h, "cls.output.bias", 1, 0, 0.0f, s++);
+    }
+    tensor_f32_fill(h, "cls.weight", D, D, 0.0f, s++);
+    tensor_f32_fill(h, "cls.output.weight", D, 1, 0.0f, s++);
+    return h;
+}
+
+static void mb_ln(float *x, const float *w, const float *b, int n) {
+    float m = 0, v = 0;
+    for (int i = 0; i < n; i++) m += x[i];
+    m /= n;
+    for (int i = 0; i < n; i++) v += (x[i] - m) * (x[i] - m);
+    v /= n;
+    for (int i = 0; i < n; i++) x[i] = (x[i] - m) / sqrtf(v + 1e-5f) * (w ? w[i] : 1.0f) + (b ? b[i] : 0.0f);
+}
+
+static const float *tdata_opt(GGUFHeader *h, const char *name) {
+    GGUFTensor *t = find_mut(h, name);
+    return t ? (const float *)t->data : NULL;
+}
+
+static float mb_gelu_erf(float v) { return 0.5f * v * (1.0f + erff(v / sqrtf(2.0f))); }
+
+/* One pre-norm block l of llama.cpp modern-bert.cpp on x[MB_N][D]: the
+ * encoder's (RoPE with the layer's base, window on l % 3 != 0, GeGLU) or
+ * the decision head's (biases, no RoPE, full attention, ReLU). */
+static void ref_mb_block(GGUFHeader *h, int l, int dec, float x[MB_N][D]) {
+    float t[MB_N][D], q[MB_N][D], k[MB_N][D], v[MB_N][D], o[MB_N][D], y[D];
+    const int hd = D / H, ff = dec ? 4 * D : FF, swa = !dec && l % 3 != 0;
+    char nw[64], nb[64];
+    float up[4 * 8 * 2];
+    for (int p = 0; p < MB_N; p++) {
+        memcpy(t[p], x[p], sizeof(t[p]));
+        snprintf(nw, sizeof(nw), "blk.%d.attn_norm.weight", l);
+        snprintf(nb, sizeof(nb), "blk.%d.attn_norm.bias", l);
+        if (tdata_opt(h, nw)) mb_ln(t[p], tdata(h, nw), tdata_opt(h, nb), D);
+        snprintf(nw, sizeof(nw), "blk.%d.attn_qkv.weight", l);
+        snprintf(nb, sizeof(nb), "blk.%d.attn_qkv.bias", l);
+        ref_matvec(q[p], t[p], tdata(h, nw), D, D);
+        ref_matvec(k[p], t[p], tdata(h, nw) + D * D, D, D);
+        ref_matvec(v[p], t[p], tdata(h, nw) + 2 * D * D, D, D);
+        for (int i = 0; dec && i < D; i++) {
+            q[p][i] += tdata(h, nb)[i]; k[p][i] += tdata(h, nb)[D + i]; v[p][i] += tdata(h, nb)[2 * D + i];
+        }
+        for (int hh = 0; !dec && hh < H; hh++) {
+            const float th = swa ? 10000.0f : 160000.0f;
+            ref_rope_neox(q[p] + hh * hd, hd, p, th);
+            ref_rope_neox(k[p] + hh * hd, hd, p, th);
+        }
+    }
+    for (int p = 0; p < MB_N; p++)
+        for (int hh = 0; hh < H; hh++) {
+            float a[MB_N], mx = -1e30f, sum = 0;
+            for (int j = 0; j < MB_N; j++) {
+                float sc = 0;
+                for (int i = 0; i < hd; i++) sc += q[p][hh * hd + i] * k[j][hh * hd + i];
+                a[j] = (swa && (j - p > MB_WIN / 2 || p - j > MB_WIN / 2)) ? -INFINITY : sc / sqrtf((float)hd);
+                if (a[j] > mx) mx = a[j];
+            }
+            for (int j = 0; j < MB_N; j++) { a[j] = expf(a[j] - mx); sum += a[j]; }
+            for (int i = 0; i < hd; i++) {
+                float acc = 0;
+                for (int j = 0; j < MB_N; j++) acc += a[j] / sum * v[j][hh * hd + i];
+                o[p][hh * hd + i] = acc;
+            }
+        }
+    for (int p = 0; p < MB_N; p++) {
+        snprintf(nw, sizeof(nw), "blk.%d.attn_output.weight", l);
+        snprintf(nb, sizeof(nb), "blk.%d.attn_output.bias", l);
+        ref_matvec(y, o[p], tdata(h, nw), D, D);
+        for (int i = 0; i < D; i++) x[p][i] += y[i] + (dec ? tdata(h, nb)[i] : 0.0f);
+        memcpy(t[p], x[p], sizeof(t[p]));
+        snprintf(nw, sizeof(nw), "blk.%d.ffn_norm.weight", l);
+        snprintf(nb, sizeof(nb), "blk.%d.ffn_norm.bias", l);
+        mb_ln(t[p], tdata(h, nw), tdata_opt(h, nb), D);
+        snprintf(nw, sizeof(nw), "blk.%d.ffn_up.weight", l);
+        snprintf(nb, sizeof(nb), "blk.%d.ffn_up.bias", l);
+        ref_matvec(up, t[p], tdata(h, nw), D, dec ? ff : 2 * ff);
+        for (int i = 0; i < ff; i++)
+            up[i] = dec ? fmaxf(up[i] + tdata(h, nb)[i], 0.0f) : mb_gelu_erf(up[i]) * up[ff + i];
+        snprintf(nw, sizeof(nw), "blk.%d.ffn_down.weight", l);
+        snprintf(nb, sizeof(nb), "blk.%d.ffn_down.bias", l);
+        ref_matvec(y, up, tdata(h, nw), ff, D);
+        for (int i = 0; i < D; i++) x[p][i] += y[i] + (dec ? tdata(h, nb)[i] : 0.0f);
+    }
+}
+
+/* llama.cpp modern-bert.cpp for tokens 0..MB_N-1: x[] after output_norm. */
+static void ref_mb_hidden(GGUFHeader *h, int n_enc, float x[MB_N][D]) {
+    for (int p = 0; p < MB_N; p++) {
+        memcpy(x[p], tdata(h, "token_embd.weight") + p % V * D, sizeof(x[p]));
+        mb_ln(x[p], tdata(h, "token_embd_norm.weight"), NULL, D);
+    }
+    for (int l = 0; l < n_enc; l++) ref_mb_block(h, l, 0, x);
+    for (int p = 0; p < MB_N; p++) mb_ln(x[p], tdata(h, "output_norm.weight"), NULL, D);
+}
+
+static void test_modern_bert_matches_reference(void) {
+    const int ids[MB_N] = { 0, 1, 2, 3, 4, 5 };
+    char msg[160];
+    /* Step 1: the embedding (mean, L2) and the rank head. */
+    GGUFHeader *h = build_modern(0);
+    Loaded L;
+    TernaryError le = load(h, &L);
+    TEST_ASSERT(le == TN_OK && L.cfg.is_encoder && L.w.enc && L.w.enc->rank && !L.w.enc->decision &&
+                weights_gguf_last_unused_count() == 0, "modern-bert fixture loads with a rank head");
+    if (le == TN_OK) {
+        float x[MB_N][D], ref[D], got[D], ss = 0, d = 0;
+        ref_mb_hidden(h, MB_L, x);
+        for (int i = 0; i < D; i++) {
+            ref[i] = 0;
+            for (int p = 0; p < MB_N; p++) ref[i] += x[p][i] / MB_N;
+            ss += ref[i] * ref[i];
+        }
+        TEST_ASSERT(embed_ids(&L.cfg, &L.w, &L.mc, NULL, ids, MB_N, got, NULL, NULL, NULL) == TN_OK, "runs");
+        for (int i = 0; i < D; i++) d = fmaxf(d, fabsf(got[i] - ref[i] / sqrtf(ss)));
+        snprintf(msg, sizeof(msg), "modern-bert embedding (windows, two RoPE bases) matches (%.3g)", (double)d);
+        TEST_ASSERT(d < 1e-5f, msg);
+        /* build_pooling RANK: mean, cls, GELU_erf, cls.norm (no bias), cls.output. */
+        float hcls[D], score = tdata(h, "cls.output.bias")[0], rs = 0;
+        ref_matvec(hcls, ref, tdata(h, "cls.weight"), D, D);
+        for (int i = 0; i < D; i++) hcls[i] = mb_gelu_erf(hcls[i]);
+        mb_ln(hcls, tdata(h, "cls.norm.weight"), NULL, D);
+        for (int i = 0; i < D; i++) score += hcls[i] * tdata(h, "cls.output.weight")[i];
+        TEST_ASSERT(encoder_rank(L.w.enc, ids, MB_N, &rs, NULL) == TN_OK, "rank runs");
+        snprintf(msg, sizeof(msg), "rank score matches (%.6g vs %.6g)", (double)rs, (double)score);
+        TEST_ASSERT(fabsf(rs - score) < 1e-5f, msg);
+    }
+    unload(&L, h);
+
+    /* Step 2: the decision head, type 1, read at rows 2 and 5. */
+    h = build_modern(1);
+    le = load(h, &L);
+    TEST_ASSERT(le == TN_OK && L.w.enc && L.w.enc->decision && L.w.enc->n_layers == MB_L - 1 &&
+                weights_gguf_last_unused_count() == 0, "modern-bert decision fixture loads");
+    if (le == TN_OK) {
+        float x[MB_N][D], ref[2], got[2], d = 0;
+        const int rows[2] = { 2, 5 };
+        ref_mb_hidden(h, MB_L - 1, x);
+        for (int p = 0; p < MB_N; p++)
+            for (int i = 0; i < D; i++) x[p][i] += tdata(h, "token_types.weight")[D + i];
+        ref_mb_block(h, MB_L - 1, 1, x);
+        for (int r = 0; r < 2; r++) {
+            float t[D], g[D];
+            memcpy(t, x[rows[r]], sizeof(t));
+            mb_ln(t, tdata(h, "cls.norm.weight"), tdata(h, "cls.norm.bias"), D);
+            ref_matvec(g, t, tdata(h, "cls.weight"), D, D);
+            ref[r] = tdata(h, "cls.output.bias")[0];
+            for (int i = 0; i < D; i++) ref[r] += mb_gelu_erf(g[i] + tdata(h, "cls.bias")[i]) * tdata(h, "cls.output.weight")[i];
+        }
+        TEST_ASSERT(encoder_decide(L.w.enc, ids, MB_N, 1, rows, 2, got, NULL) == TN_OK, "decide runs");
+        for (int r = 0; r < 2; r++) d = fmaxf(d, fabsf(got[r] - ref[r]));
+        snprintf(msg, sizeof(msg), "decision scores match the reference (%.3g)", (double)d);
+        TEST_ASSERT(d < 1e-5f, msg);
+        TEST_ASSERT(encoder_decide(L.w.enc, ids, MB_N, 3, rows, 2, got, NULL) == TN_ERR_INVALID_ARGS &&
+                    encoder_rank(L.w.enc, ids, MB_N, got, NULL) == TN_ERR_UNSUPPORTED,
+                    "a bad question type and a missing rank head are refused");
+    }
+    unload(&L, h);
+
+    /* Step 3: a decision file without the three token_types rows is refused. */
+    h = build_modern(1);
+    find_mut(h, "token_types.weight")->dims[1] = 2;
+    find_mut(h, "token_types.weight")->size_bytes = 2 * (size_t)D * sizeof(float);
+    TEST_ASSERT(load(h, &L) == TN_ERR_INVALID_WEIGHTS, "two token_types rows refused");
+    unload(&L, h);
+}
+
 int main(void) {
     tn_simd_init();
     RUN_TEST(test_llama_fixture_loads);
@@ -1773,5 +2021,6 @@ int main(void) {
     RUN_TEST(test_attention_sinks_per_head);
     RUN_TEST(test_phi3_matches_reference);
     RUN_TEST(test_bert_encoder_matches_reference);
+    RUN_TEST(test_modern_bert_matches_reference);
     TEST_SUMMARY();
 }

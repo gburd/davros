@@ -1,16 +1,216 @@
 [
-{"state": "Customer message: I was charged twice for my order last week and nobody has replied.",
- "questions": {
-  "route": {"type": "choice", "instructions": "Which team should handle this?", "criteria": {"billing": null, "shipping": null, "technical": null}},
-  "angry": {"type": "noul", "instructions": "Is the customer angry?"},
-  "urgency": {"type": "score", "instructions": "How urgent is this?", "criteria": ["can wait", "this week", "today", "right now"]}}},
-{"state": {"ticket": 4411, "body": "The app crashes when I open settings on Android 14.", "tier": "pro"},
- "questions": {
-  "kind": {"type": "choice", "instructions": {"task": "classify", "note": "pick the closest"}, "criteria": {"bug": "Something is broken", "feature": "A request for something new", "question": "The user asks how to do something", "praise": null, "spam": "Unwanted advertising"}},
-  "repro": {"type": "noul", "instructions": "Does the report contain enough detail to reproduce?", "criteria": {"true": "steps or device are given", "false": "no detail"}},
-  "sev": {"type": "score", "instructions": "Severity", "criteria": ["cosmetic", "minor", "major", "critical", "blocker", "outage"]}}},
-{"state": "ok",
- "questions": {"two": {"type": "choice", "instructions": "Yes or no? [MASK] should be ignored", "criteria": {"yes": null, "no": null}}}},
-{"state": "The quarterly report shows revenue up 12% year over year, with margins flat.",
- "questions": {"many": {"type": "choice", "instructions": "Which department wrote this?", "criteria": {"a": null, "b": null, "c": null, "d": null, "e": null, "f": null, "g": null, "h": null, "i": null, "j": null, "k": null, "l": null}}}}
+ {
+  "state": "Customer message: I was charged twice for my order last week and nobody has replied.",
+  "questions": {
+   "route": {
+    "type": "choice",
+    "instructions": "Which team should handle this?",
+    "criteria": {
+     "billing": null,
+     "shipping": null,
+     "technical": null
+    }
+   },
+   "angry": {
+    "type": "noul",
+    "instructions": "Is the customer angry?"
+   },
+   "urgency": {
+    "type": "score",
+    "instructions": "How urgent is this?",
+    "criteria": [
+     "can wait",
+     "this week",
+     "today",
+     "right now"
+    ]
+   }
+  }
+ },
+ {
+  "state": {
+   "ticket": 4411,
+   "body": "The app crashes when I open settings on Android 14.",
+   "tier": "pro"
+  },
+  "questions": {
+   "kind": {
+    "type": "choice",
+    "instructions": {
+     "task": "classify",
+     "note": "pick the closest"
+    },
+    "criteria": {
+     "bug": "Something is broken",
+     "feature": "A request for something new",
+     "question": "The user asks how to do something",
+     "praise": null,
+     "spam": "Unwanted advertising"
+    }
+   },
+   "repro": {
+    "type": "noul",
+    "instructions": "Does the report contain enough detail to reproduce?",
+    "criteria": {
+     "true": "steps or device are given",
+     "false": "no detail"
+    }
+   },
+   "sev": {
+    "type": "score",
+    "instructions": "Severity",
+    "criteria": [
+     "cosmetic",
+     "minor",
+     "major",
+     "critical",
+     "blocker",
+     "outage"
+    ]
+   }
+  }
+ },
+ {
+  "state": "ok",
+  "questions": {
+   "two": {
+    "type": "choice",
+    "instructions": "Yes or no? [MASK] should be ignored",
+    "criteria": {
+     "yes": null,
+     "no": null
+    }
+   }
+  }
+ },
+ {
+  "state": "The quarterly report shows revenue up 12% year over year, with margins flat.",
+  "questions": {
+   "many": {
+    "type": "choice",
+    "instructions": "Which department wrote this?",
+    "criteria": {
+     "a": null,
+     "b": null,
+     "c": null,
+     "d": null,
+     "e": null,
+     "f": null,
+     "g": null,
+     "h": null,
+     "i": null,
+     "j": null,
+     "k": null,
+     "l": null
+    }
+   }
+  }
+ },
+ {
+  "state": "short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long short state, but the question and the options are long ",
+  "questions": {
+   "cut": {
+    "type": "choice",
+    "instructions": "Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. ",
+    "criteria": {
+     "opt0": "this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget ",
+     "opt1": "this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget ",
+     "opt2": "this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget ",
+     "opt3": "this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget ",
+     "opt4": "this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget ",
+     "opt5": "this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget this option has a long description that keeps going with many words to pass the per option token budget "
+    }
+   },
+   "cutq": {
+    "type": "noul",
+    "instructions": "Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. Read the whole message carefully and decide. "
+   },
+   "lvl": {
+    "type": "score",
+    "instructions": "Rate it",
+    "criteria": [
+     {
+      "level": 0,
+      "note": "none"
+     },
+     {
+      "level": 1,
+      "note": "some"
+     },
+     "lots"
+    ]
+   }
+  }
+ },
+ {
+  "state": "The package arrived broken and the box was wet.",
+  "questions": {
+   "cap": {
+    "type": "choice",
+    "instructions": "What went wrong?",
+    "criteria": {
+     "damaged": "a long option description that has many many words so that it runs past the forty nine token cap a long option description that has many many words so that it runs past the forty nine token cap ",
+     "late": "a long option description that has many many words so that it runs past the forty nine token cap a long option description that has many many words so that it runs past the forty nine token cap "
+    }
+   }
+  }
+ },
+ {
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "maybe",
+    "instructions": "?"
+   }
+  }
+ },
+ {
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "score",
+    "instructions": "?",
+    "criteria": [
+     "one"
+    ]
+   }
+  }
+ },
+ {
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "choice",
+    "instructions": "?",
+    "criteria": {}
+   }
+  }
+ },
+ {
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "choice",
+    "criteria": {
+     "a": null
+    }
+   }
+  }
+ },
+ {
+  "state": "x",
+  "questions": []
+ },
+ {
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "?",
+    "criteria": [
+     "no"
+    ]
+   }
+  }
+ }
 ]
