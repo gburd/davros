@@ -662,6 +662,11 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         cfg->sep_token_id = (int)gguf_meta_u32(hdr, "tokenizer.ggml.seperator_token_id", (uint32_t)-1);
         const GGUFMeta *ae = gguf_meta_find(hdr, "tokenizer.ggml.add_eos_token");
         cfg->add_eos_token = ae && ae->val_type == GGUF_VAL_BOOL && ae->val.boolean;
+        /* llama.cpp's default is on for WordPiece, off otherwise. */
+        const GGUFMeta *as = gguf_meta_find(hdr, "tokenizer.ggml.add_sep_token");
+        const char *tm = gguf_meta_str(hdr, "tokenizer.ggml.model");
+        cfg->add_sep_token = as && as->val_type == GGUF_VAL_BOOL ? as->val.boolean
+                                                                  : tm && strcmp(tm, "bert") == 0;
         if (cfg->is_encoder) {
             snprintf(pk, sizeof(pk), "%s.attention.layer_norm_epsilon", hdr->arch);
             cfg->rms_norm_eps = gguf_meta_f32(hdr, pk, 1e-12f);
@@ -2447,6 +2452,46 @@ static TernaryError enc_decision_load(const GGUFHeader *hdr, GGUFWeightStore *st
     if (d->max_head_tokens <= 0) {
         fprintf(stderr, "[gguf_loader] decision model has no valid max_head_tokens\n");
         return TN_ERR_INVALID_CONFIG;
+    }
+    snprintf(nb, sizeof(nb), "%s.decision.type", hdr->arch);
+    const char *type = gguf_meta_str(hdr, nb);
+    if (!type || strcmp(type, "laya") != 0) {
+        fprintf(stderr, "[gguf_loader] unsupported decision model type: %s\n", type ? type : "(none)");
+        return TN_ERR_UNSUPPORTED;
+    }
+    d->mask_token_id = (int)gguf_meta_u32(hdr, "tokenizer.ggml.mask_token_id", (uint32_t)-1);
+    if (d->mask_token_id < 0 || d->mask_token_id >= ew->vocab || ew->vocab <= 0) {
+        fprintf(stderr, "[gguf_loader] decision model has no mask token\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    d->sep_token_id = (int)gguf_meta_u32(hdr, "tokenizer.ggml.seperator_token_id", (uint32_t)-1);
+    /* The whole string: gguf_meta_str() cuts at GGUF_MAX_KEY_LEN. */
+    const GGUFMeta *tm = gguf_meta_find(hdr, "tokenizer.chat_template.systemone");
+    const int has_tmpl = tm && tm->val_type == GGUF_VAL_STRING && tm->val.string.str;
+    if (d->sep_token_id < 0 || d->sep_token_id >= ew->vocab || !has_tmpl) {
+        fprintf(stderr, "[gguf_loader] decision model has no %s\n",
+                has_tmpl ? "sep token" : "\"systemone\" template");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    char *tc = (char *)malloc(tm->val.string.len + 1);
+    if (!tc) return TN_ERR_OOM;
+    memcpy(tc, tm->val.string.str, tm->val.string.len);
+    tc[tm->val.string.len] = '\0';
+    d->tmpl = tc;
+    /* The fitted temperatures (llama.cpp server_decision_context::init). */
+    snprintf(nb, sizeof(nb), "%s.decision.temperature.", hdr->arch);
+    const size_t pl = strlen(nb);
+    for (uint64_t i = 0; i < hdr->n_meta; i++) {
+        const GGUFMeta *m = &hdr->meta[i];
+        if (strncmp(m->key, nb, pl) != 0) continue;
+        const float t = m->val_type == GGUF_VAL_FLOAT32 ? m->val.f32 : -1.0f;
+        if (!(t > 0.0f) || strlen(m->key + pl) >= sizeof(d->temp_name[0]) ||
+            d->n_temps >= ENC_DECISION_MAX_TEMPS) {
+            fprintf(stderr, "[gguf_loader] invalid decision temperature: %s\n", m->key);
+            return TN_ERR_INVALID_CONFIG;
+        }
+        snprintf(d->temp_name[d->n_temps], sizeof(d->temp_name[0]), "%s", m->key + pl);
+        d->temp[d->n_temps++] = t;
     }
     TernaryError e;
     for (int i = 0; i < n_dec; i++) {

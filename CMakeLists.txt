@@ -495,6 +495,7 @@ set(API_SOURCES
     src/api/api_info.c
     src/api/watermark_endpoint.c
     src/api/embeddings.c
+    src/api/systemone.c
     src/api/tokenize_endpoint.c
     src/api/engine_route.c
     src/api/lora_endpoint.c

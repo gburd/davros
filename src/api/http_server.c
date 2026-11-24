@@ -126,6 +126,7 @@
 #include "core/debug.h"
 #include "api/debug_endpoints.h"
 #include "api/embeddings.h"
+#include "api/systemone.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -1313,6 +1314,7 @@ static int exclusive_abort(void *ud) {
 static void run_exclusive(EngineJob *job, void *ud) {
     ApiContext *ctx = (ApiContext *)ud;
     if (api_embeddings_is_job(job)) { api_embeddings_run(job, ctx); return; }
+    if (api_systemone_is_job(job)) { api_systemone_run(job, ctx); return; }
     ChatJob *cj = (ChatJob *)job;
     ChatRequest *req = &cj->req;
     GenerationParams *gp = &job->gp;
@@ -2293,6 +2295,8 @@ static int dialect_stream_error(ChatOut *o, const char *why, const char *type, c
 static void send_invalid(Conn *c, const char *param, const char *why, const char *extra_headers);
 static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
                              const char *extra_headers);
+static int handle_systemone(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
+                            const char *extra_headers);
 static void send_invalid_status(Conn *c, int status, const char *param, const char *why,
                                 const char *extra_headers);
 
@@ -2744,7 +2748,9 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     int64_t t_arrival = xtc_clock_mono();   /* TTFT / e2e start: the body is read */
     if (ctx->cfg && ctx->cfg->is_encoder) {
         /* An encoder holds no decoder weights (gguf_loader.c). */
-        send_error_ex(c, 501, "This model only produces embeddings (POST /v1/embeddings)", extra_headers);
+        send_error_ex(c, 501, api_systemone_supported(ctx)
+                                  ? "This model is a decision model without text generation, use /v1/systemone"
+                                  : "This model only produces embeddings (POST /v1/embeddings)", extra_headers);
         return;
     }
     /* Everything below that the proc holds across a park hangs off c (body,
@@ -3318,6 +3324,8 @@ static void handle_connection(Conn *c) {
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_MESSAGES);
     } else if (post && strcmp(req.path, "/v1/embeddings") == 0) {
         status = handle_embeddings(c, req.body, req.body_len, ctx, extra_headers);
+    } else if (post && strcmp(req.path, "/v1/systemone") == 0) {
+        status = handle_systemone(c, req.body, req.body_len, ctx, extra_headers);
     } else if (post && strcmp(req.path, "/tokenize") == 0) {
         status = handle_tokenize(c, req.body, req.body_len, ctx, extra_headers, 0);
     } else if (post && strcmp(req.path, "/detokenize") == 0) {
@@ -3338,21 +3346,19 @@ static void handle_connection(Conn *c) {
     metrics_record_request(&ctx->metrics, status);
 }
 
-/* POST /v1/embeddings (api/embeddings.h): parse and tokenize here, run
- * every input as one exclusive engine job, answer from here. 2026-11-20. */
-static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
-                             const char *extra_headers) {
-    int status = 400;
-    const char *why = NULL, *param = NULL;
-    EmbedJob *ej = api_embeddings_parse(ctx, body, body_len, &status, &why, &param);
-    if (!ej) {
-        if (status == 400) send_invalid(c, param, why, extra_headers);
-        else send_error_ex(c, status, why, extra_headers);
-        return status;
-    }
-    EngineJob *job = api_embeddings_job(ej);
+/* Admits an exclusive job (embeddings, systemone, rerank) to engine 0 and
+ * waits for it to come back, following a restart. A client that hangs up
+ * cancels the job (it stops before its next input); the engine still
+ * hands it back, and only then may it be freed. Returns 1 (DONE), 2
+ * (REJECTED: job->reject_status / reject_why), 499 (the client is gone:
+ * the caller frees the job and answers nothing), or 503 (shutting down or
+ * no engine: an error was sent; with no engine the job is leaked, since
+ * the process is stopping: -503, the caller must not free it); a 503
+ * before admission leaves the job to the caller. */
+static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *id_prefix,
+                          const char *extra_headers) {
     job->requester = xtc_self();
-    snprintf(job->public_id, sizeof(job->public_id), "embd-%llx", (unsigned long long)xtc_clock_mono());
+    snprintf(job->public_id, sizeof(job->public_id), "%s-%llx", id_prefix, (unsigned long long)xtc_clock_mono());
     gen_params_default(&job->gp);
     int units = 0;
     EngineShared *esh = engine_at(ctx, engine_for_job(ctx, job, &units));
@@ -3364,13 +3370,9 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
         eng = XTC_PID_NONE;
     if (!atomic_load(&ctx->running) || xtc_pid_is_none(eng) || engine_admit(esh, job) != 0) {
         if (eref) (void)xtc_demonitor(eref, XTC_DEMONITOR_FLUSH);
-        api_embeddings_free(ej);
         send_error_ex(c, 503, "Server is shutting down", extra_headers);
         return 503;
     }
-    /* Wait for the job to come back (DONE or REJECTED); follow a restart.
-     * A client that hangs up cancels the job (it stops before its next
-     * input); the engine still hands it back, and only then is it freed. */
     int got = 0, gone = 0;
     while (!got) {
         uint32_t rev = 0;
@@ -3412,20 +3414,64 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
     if (eref) (void)xtc_demonitor(eref, XTC_DEMONITOR_FLUSH);
     if (got <= 0) {   /* shortcut: no engine came back; its job is leaked, the process is stopping */
         send_error_ex(c, 503, "Engine unavailable", extra_headers);
-        return 503;
+        return -503;
     }
-    if (gone && got > 0) {
-        api_embeddings_free(ej);
-        return 499;   /* client closed the request */
-    }
+    if (gone) return 499;   /* client closed the request */
     if (got == 2) {
-        status = job->reject_status ? job->reject_status : 503;
+        const int status = job->reject_status ? job->reject_status : 503;
         send_error_ex(c, status, job->reject_why ? job->reject_why : "Rejected", extra_headers);
+        return 2;
+    }
+    return 1;
+}
+
+/* POST /v1/embeddings (api/embeddings.h): parse and tokenize here, run
+ * every input as one exclusive engine job, answer from here. 2026-11-20. */
+static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
+                             const char *extra_headers) {
+    int status = 400;
+    const char *why = NULL, *param = NULL;
+    EmbedJob *ej = api_embeddings_parse(ctx, body, body_len, &status, &why, &param);
+    if (!ej) {
+        if (status == 400) send_invalid(c, param, why, extra_headers);
+        else send_error_ex(c, status, why, extra_headers);
+        return status;
+    }
+    EngineJob *job = api_embeddings_job(ej);
+    const int r = exclusive_wait(c, ctx, job, "embd", extra_headers);
+    if (r == -503) return 503;   /* leaked with the stopping engine */
+    if (r != 1) {
+        status = r == 2 ? (job->reject_status ? job->reject_status : 503) : r;
         api_embeddings_free(ej);
         return status;
     }
     char *json = api_embeddings_reply(ctx, ej, &status);
     api_embeddings_free(ej);
+    send_json_heap(c, status, json, extra_headers);
+    return status;
+}
+
+/* POST /v1/systemone (api/systemone.h), as /v1/embeddings: parse, render
+ * and tokenize here, every question in one exclusive engine job. */
+static int handle_systemone(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
+                            const char *extra_headers) {
+    int status = 400;
+    const char *why = NULL;
+    SystemOneJob *sj = api_systemone_parse(ctx, body, body_len, &status, &why);
+    if (!sj) {
+        send_error_ex(c, status, why, extra_headers);
+        return status;
+    }
+    EngineJob *job = api_systemone_job(sj);
+    const int r = exclusive_wait(c, ctx, job, "so", extra_headers);
+    if (r == -503) return 503;
+    if (r != 1) {
+        status = r == 2 ? (job->reject_status ? job->reject_status : 503) : r;
+        api_systemone_free(sj);
+        return status;
+    }
+    char *json = api_systemone_reply(ctx, sj, &status);
+    api_systemone_free(sj);
     send_json_heap(c, status, json, extra_headers);
     return status;
 }

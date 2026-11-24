@@ -1,0 +1,469 @@
+/*
+ * api/systemone.c — POST /v1/systemone on a laya decision model. See
+ * api/systemone.h; the reference is llama.cpp's
+ * tools/server/server-decision.cpp (parse_questions, render,
+ * fill_task_laya, get_temperature, format_answer) at 7d7f028.
+ */
+#include "api/systemone.h"
+#include "api/api_info.h"
+#include "api/json_value.h"
+#include "api/json_write.h"
+#include "tokenizer/chat_template.h"
+#include "transformer/encoder.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* job.request of a systemone job points here (run_exclusive tells the
+ * kinds of exclusive jobs apart by it). */
+static const char k_systemone_tag = 'S';
+
+/* llama.cpp server_decision_context::max_option_tokens: the tokens of one
+ * option ([MASK] and its text) kept, before the budget shrinks them. */
+#define SO_MAX_OPTION_TOKENS 48
+
+enum { SO_CHOICE = 0, SO_SCORE = 1, SO_NOUL = 2 };   /* = the token_types rows */
+
+typedef struct {
+    char  *id;
+    int    type;
+    int    n_opt;
+    char **keys;         /* [n_opt] option keys ("false", "true" for noul) */
+    char **legend;       /* score: [n_opt] the level descriptions as JSON text */
+    int   *ids;          /* the prompt's tokens */
+    int    n_ids;
+    int   *markers;      /* [n_opt] rows of the [MASK] markers */
+    float *scores;       /* [n_opt] filled on the device thread */
+} SoQuestion;
+
+struct SystemOneJob {
+    EngineJob    job;    /* first: the engine hands back &job */
+    int          n;
+    SoQuestion  *q;
+    TernaryError err;
+    char         why[256];
+};
+
+int api_systemone_supported(const ApiContext *ctx) {
+    return ctx && ctx->cfg && ctx->cfg->is_encoder && ctx->weights && ctx->weights->enc &&
+           ctx->weights->enc->decision;
+}
+
+EngineJob *api_systemone_job(SystemOneJob *sj) { return &sj->job; }
+
+int api_systemone_is_job(const EngineJob *job) { return job && job->request == &k_systemone_tag; }
+
+static void q_free(SoQuestion *q) {
+    free(q->id);
+    for (int i = 0; q->keys && i < q->n_opt; i++) free(q->keys[i]);
+    for (int i = 0; q->legend && i < q->n_opt; i++) free(q->legend[i]);
+    free(q->keys);
+    free(q->legend);
+    free(q->ids);
+    free(q->markers);
+    free(q->scores);
+}
+
+void api_systemone_free(SystemOneJob *sj) {
+    if (!sj) return;
+    for (int i = 0; sj->q && i < sj->n; i++) q_free(&sj->q[i]);
+    free(sj->q);
+    free(sj);
+}
+
+static void so_free_fn(EngineJob *job) { api_systemone_free((SystemOneJob *)job); }
+
+static char *dup_n(const char *s, size_t n) {
+    char *r = (char *)malloc(n + 1);
+    if (r) { memcpy(r, s, n); r[n] = '\0'; }
+    return r;
+}
+
+/* Copy of v with every occurrence of `from` in its strings (keys too)
+ * replaced by a space, as compact JSON text: llama.cpp
+ * decision_replace_text(inp, text_marker, " "), so the input cannot hold
+ * the option marker. */
+static void jb_value_unmarked(JsonBuf *jb, const JsonValue *v, const char *from);
+
+static void jb_str_unmarked(JsonBuf *jb, const char *s, size_t n, const char *from) {
+    const size_t fl = strlen(from);
+    char *t = (char *)malloc(n + 1);
+    if (!t) { jb->err = 1; return; }
+    size_t o = 0;
+    for (size_t i = 0; i < n;) {
+        if (fl && i + fl <= n && memcmp(s + i, from, fl) == 0) { t[o++] = ' '; i += fl; }
+        else t[o++] = s[i++];
+    }
+    t[o] = '\0';
+    /* jb_str stops at a NUL; JSON strings here hold none (json_value keeps
+     * an escaped \u0000, which no reference request carries). */
+    jb_str(jb, t);
+    free(t);
+}
+
+static void jb_value_unmarked(JsonBuf *jb, const JsonValue *v, const char *from) {
+    switch (v->type) {
+    case JV_NULL: jb_raw(jb, "null"); break;
+    case JV_BOOL: jb_raw(jb, v->b ? "true" : "false"); break;
+    case JV_NUM:  jb_raw(jb, v->s); break;
+    case JV_STR:  jb_str_unmarked(jb, v->s, v->len, from); break;
+    case JV_ARR:
+    case JV_OBJ:
+        jb_raw(jb, v->type == JV_ARR ? "[" : "{");
+        for (int i = 0; i < v->n; i++) {
+            if (i) jb_raw(jb, ",");
+            if (v->type == JV_OBJ) { jb_str_unmarked(jb, v->keys[i], strlen(v->keys[i]), from); jb_raw(jb, ":"); }
+            jb_value_unmarked(jb, &v->v[i], from);
+        }
+        jb_raw(jb, v->type == JV_ARR ? "]" : "}");
+        break;
+    }
+}
+
+static const char *const k_type_name[3] = { "choice", "score", "noul" };
+
+/* The template's variables for one question (llama.cpp render: id, type,
+ * instructions, state, options [{key, description}], images []), as a
+ * JSON object with the marker text taken out of every string. */
+static char *render_vars(const SoQuestion *q, const JsonValue *instr, const JsonValue *state,
+                         const JsonValue *const *descs, const char *marker) {
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"id\":"); jb_str_unmarked(&jb, q->id, strlen(q->id), marker);
+    jb_raw(&jb, ",\"type\":"); jb_str(&jb, k_type_name[q->type]);
+    jb_raw(&jb, ",\"instructions\":"); jb_value_unmarked(&jb, instr, marker);
+    jb_raw(&jb, ",\"state\":"); jb_value_unmarked(&jb, state, marker);
+    jb_raw(&jb, ",\"options\":[");
+    for (int i = 0; i < q->n_opt; i++) {
+        jb_raw(&jb, i ? ",{\"key\":" : "{\"key\":");
+        jb_str_unmarked(&jb, q->keys[i], strlen(q->keys[i]), marker);
+        jb_raw(&jb, ",\"description\":");
+        if (descs[i]) jb_value_unmarked(&jb, descs[i], marker);
+        else jb_raw(&jb, "null");
+        jb_raw(&jb, "}");
+    }
+    jb_raw(&jb, "],\"images\":[]}");
+    return jb_finish(&jb);
+}
+
+/* llama.cpp fill_task_laya: the prompt is [cls] question [sep] ([marker]
+ * option)* [sep] state [sep]; each option is kept to
+ * SO_MAX_OPTION_TOKENS + 1 tokens, all of them shrunk evenly when they
+ * and 16 more exceed the head's budget, and the question cut to what is
+ * left (at least 8). Writes the markers' rows. Returns 0, or -1 when the
+ * prompt does not have that layout. */
+static int laya_cut(SoQuestion *q, const EncDecisionHead *d) {
+    int *t = q->ids, n = q->n_ids, m = 0;
+    int *mk = (int *)malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    if (!mk) return -1;
+    for (int i = 0; i < n; i++) if (t[i] == d->mask_token_id) mk[m++] = i;
+    if (m != q->n_opt || m == 0 || mk[0] < 2 || t[mk[0] - 1] != d->sep_token_id || t[n - 1] != d->sep_token_id) {
+        free(mk);
+        return -1;
+    }
+    const int head_end = mk[0] - 1;
+    int opts_end = mk[m - 1];
+    while (opts_end < n && t[opts_end] != d->sep_token_id) opts_end++;
+    if (opts_end + 1 >= n) { free(mk); return -1; }
+
+    /* Step 1: the option lengths under the budget. */
+    const size_t budget = (size_t)d->max_head_tokens;
+    int *len = (int *)malloc((size_t)m * sizeof(int));
+    int *out = (int *)malloc((size_t)n * sizeof(int));
+    if (!len || !out) { free(mk); free(len); free(out); return -1; }
+    size_t total = 0;
+    for (int i = 0; i < m; i++) {
+        const int full = (i + 1 < m ? mk[i + 1] : opts_end) - mk[i];
+        len[i] = full < SO_MAX_OPTION_TOKENS + 1 ? full : SO_MAX_OPTION_TOKENS + 1;
+        total += (size_t)len[i];
+    }
+    if (total + 16 > budget) {
+        size_t cap = (budget - (budget < 16 ? budget : 16)) / (size_t)m;
+        if (cap < 4) cap = 4;
+        total = 0;
+        for (int i = 0; i < m; i++) {
+            if ((size_t)len[i] > cap) len[i] = (int)cap;
+            total += (size_t)len[i];
+        }
+    }
+    size_t qmax = budget - (budget < total ? budget : total);
+    if (qmax < 8) qmax = 8;
+
+    /* Step 2: [cls], the question cut to qmax, [sep], the options, the rest. */
+    int o = 0;
+    out[o++] = t[0];
+    const int qend = (size_t)head_end < 1 + qmax ? head_end : (int)(1 + qmax);
+    for (int i = 1; i < qend; i++) out[o++] = t[i];
+    out[o++] = d->sep_token_id;
+    for (int i = 0; i < m; i++) {
+        q->markers[i] = o;
+        for (int k = 0; k < len[i]; k++) out[o++] = t[mk[i] + k];
+    }
+    for (int i = opts_end; i < n; i++) out[o++] = t[i];
+    free(mk);
+    free(len);
+    free(q->ids);
+    q->ids = out;
+    q->n_ids = o;
+    return 0;
+}
+
+/* Renders, tokenizes and cuts question q. Returns NULL or why. */
+static const char *so_prompt(const ApiContext *ctx, SoQuestion *q, const JsonValue *instr,
+                             const JsonValue *state, const JsonValue *const *descs) {
+    const EncDecisionHead *d = ctx->weights->enc->decision;
+    const char *marker = ctx->tok->vocab[d->mask_token_id];
+    char *vars = render_vars(q, instr, state, descs, marker);
+    if (!vars) return "out of memory";
+    ChatTemplateInput in;
+    memset(&in, 0, sizeof(in));
+    in.messages_json = "[]";
+    in.extra_json = vars;
+    char err[256];
+    char *prompt = chat_template_render(d->tmpl, &in, err, sizeof(err));
+    free(vars);
+    if (!prompt) {
+        fprintf(stderr, "[systemone] the template failed: %s\n", err);
+        return "the systemone template failed to render";
+    }
+    const size_t pl = strlen(prompt);
+    const int cap = (int)(pl + 8 < (size_t)ctx->cfg->seq_len * 4 ? pl + 8 : (size_t)ctx->cfg->seq_len * 4);
+    q->ids = (int *)malloc((size_t)cap * sizeof(int));
+    q->markers = (int *)malloc((size_t)q->n_opt * sizeof(int));
+    q->scores = (float *)calloc((size_t)q->n_opt, sizeof(float));
+    if (!q->ids || !q->markers || !q->scores) { free(prompt); return "out of memory"; }
+    q->n_ids = tokenizer_encode(ctx->tok, prompt, pl, q->ids, cap);
+    free(prompt);
+    if (q->n_ids <= 0) return "the prompt could not be tokenized";
+    if (laya_cut(q, d) != 0) return "unexpected layout of the decision prompt";
+    if (q->n_ids > ctx->cfg->seq_len) return "the prompt is longer than the model's context";
+    return NULL;
+}
+
+/* "1"-style key for score level i. */
+static char *level_key(int i) {
+    char b[16];
+    snprintf(b, sizeof(b), "%d", i);
+    return dup_n(b, strlen(b));
+}
+
+/* "questions.<id>: <msg>" into sj->why; returns sj->why. */
+static const char *q_err(SystemOneJob *sj, const char *id, const char *msg) {
+    snprintf(sj->why, sizeof(sj->why), "questions.%s: %s", id, msg);
+    return sj->why;
+}
+
+/* The options of q from its criteria (llama.cpp parse_questions, laya:
+ * noul is [false, true]). descs[i] points into the request. Returns NULL
+ * or why. */
+static const char *so_options(SystemOneJob *sj, const char *id, SoQuestion *q, const JsonValue *cr,
+                              const JsonValue **descs) {
+    int n = 2;
+    if (q->type == SO_CHOICE) {
+        if (!cr || cr->type != JV_OBJ || cr->n == 0) return q_err(sj, id, "\"criteria\" must be a non-empty object");
+        n = cr->n;
+    } else if (q->type == SO_SCORE) {
+        if (!cr || cr->type != JV_ARR || cr->n < 2 || cr->n > 10)
+            return q_err(sj, id, "\"criteria\" must be an array of 2 to 10 levels");
+        n = cr->n;
+    } else if (cr && cr->type != JV_NULL && cr->type != JV_OBJ) {
+        return q_err(sj, id, "\"criteria\" must be an object");
+    }
+    if (n > SYSTEMONE_MAX_OPTIONS) {
+        char m[96];
+        snprintf(m, sizeof(m), "too many options (%d), this model supports at most %d", n, SYSTEMONE_MAX_OPTIONS);
+        return q_err(sj, id, m);
+    }
+    q->n_opt = n;
+    q->keys = (char **)calloc((size_t)n, sizeof(char *));
+    q->legend = q->type == SO_SCORE ? (char **)calloc((size_t)n, sizeof(char *)) : NULL;
+    if (!q->keys || (q->type == SO_SCORE && !q->legend)) return "out of memory";
+    for (int i = 0; i < n; i++) {
+        if (q->type == SO_CHOICE) {
+            q->keys[i] = dup_n(cr->keys[i], strlen(cr->keys[i]));
+            descs[i] = cr->v[i].type == JV_NULL ? NULL : &cr->v[i];
+        } else if (q->type == SO_SCORE) {
+            q->keys[i] = level_key(i);
+            descs[i] = &cr->v[i];
+            q->legend[i] = json_value_dump(&cr->v[i]);
+            if (!q->legend[i]) return "out of memory";
+        } else {
+            const char *k = i == 0 ? "false" : "true";
+            q->keys[i] = dup_n(k, strlen(k));
+            const JsonValue *dv = cr && cr->type == JV_OBJ ? json_value_get(cr, k) : NULL;
+            descs[i] = dv && dv->type != JV_NULL ? dv : NULL;
+        }
+        if (!q->keys[i]) return "out of memory";
+    }
+    return NULL;
+}
+
+/* One question: its type, options, and prompt. Returns NULL or why. */
+static const char *so_question(const ApiContext *ctx, SystemOneJob *sj, SoQuestion *q, const char *id,
+                               const JsonValue *qv, const JsonValue *state) {
+    q->id = dup_n(id, strlen(id));
+    if (!q->id) return "out of memory";
+    if (qv->type != JV_OBJ) return q_err(sj, id, "must be an object");
+    const JsonValue *instr = json_value_get(qv, "instructions");
+    if (!instr || instr->type == JV_NULL) return q_err(sj, id, "\"instructions\" must be provided");
+    const JsonValue *tv = json_value_get(qv, "type");
+    q->type = -1;
+    for (int t = 0; tv && tv->type == JV_STR && t < 3; t++) if (strcmp(tv->s, k_type_name[t]) == 0) q->type = t;
+    if (q->type < 0) return q_err(sj, id, "\"type\" must be one of: choice, score, noul");
+    const JsonValue *descs[SYSTEMONE_MAX_OPTIONS];
+    const JsonValue *cr = json_value_get(qv, "criteria");
+    const char *bad = so_options(sj, id, q, cr, descs);
+    return bad ? bad : so_prompt(ctx, q, instr, state, descs);
+}
+
+SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_t len,
+                                  int *status, const char **why) {
+    *status = 501;
+    if (!api_systemone_supported(ctx)) { *why = "This model is not a decision model"; return NULL; }
+    *status = 400;
+    char err[96];
+    JsonValue *root = json_value_parse(body, len, NULL, err, sizeof(err));
+    if (!root || root->type != JV_OBJ) { json_value_free(root); *why = "body must be a JSON object"; return NULL; }
+    SystemOneJob *sj = (SystemOneJob *)calloc(1, sizeof(*sj));
+    const char *bad = !sj ? "out of memory" : NULL;
+    const JsonValue *state = json_value_get(root, "state");
+    const JsonValue *qs = json_value_get(root, "questions");
+    const JsonValue *files[2] = { json_value_get(root, "files"), json_value_get(root, "images") };
+    if (!bad && (!state || state->type == JV_NULL)) bad = "\"state\" must be provided";
+    if (!bad && (!qs || qs->type != JV_OBJ || qs->n == 0)) bad = "\"questions\" must be a non-empty object";
+    if (!bad && qs->n > SYSTEMONE_MAX_QUESTIONS) bad = "too many questions (at most 64)";
+    for (int i = 0; !bad && i < 2; i++)
+        if (files[i] && files[i]->type == JV_ARR && files[i]->n > 0) {
+            *status = 501;
+            bad = "This server does not support image input for decisions";
+        }
+    if (!bad) {
+        sj->q = (SoQuestion *)calloc((size_t)qs->n, sizeof(SoQuestion));
+        if (!sj->q) bad = "out of memory";
+        sj->n = sj->q ? qs->n : 0;
+    }
+    for (int i = 0; !bad && i < sj->n; i++) bad = so_question(ctx, sj, &sj->q[i], qs->keys[i], &qs->v[i], state);
+    json_value_free(root);
+    if (bad) {
+        if (strcmp(bad, "out of memory") == 0) *status = 500;
+        /* why outlives the job: it may be the job's own message. */
+        static TN_THREAD_LOCAL char msg[256];
+        snprintf(msg, sizeof(msg), "%s", bad);
+        *why = msg;
+        api_systemone_free(sj);
+        return NULL;
+    }
+    sj->job.kind = ENGINE_JOB_EXCLUSIVE;
+    sj->job.request = (void *)&k_systemone_tag;
+    sj->job.free_fn = so_free_fn;
+    sj->err = TN_ERR_UNSUPPORTED;
+    *status = 200;
+    return sj;
+}
+
+void api_systemone_run(EngineJob *job, ApiContext *ctx) {
+    SystemOneJob *sj = (SystemOneJob *)job;
+    sj->err = TN_OK;
+    for (int i = 0; i < sj->n && sj->err == TN_OK; i++) {
+        if (engine_job_cancelled(job)) { sj->err = TN_ERR_INVALID_ARGS; break; }
+        SoQuestion *q = &sj->q[i];
+        sj->err = encoder_decide(ctx->weights->enc, q->ids, q->n_ids, q->type, q->markers, q->n_opt,
+                                 q->scores, ctx->tp);
+    }
+    job->stats.finish_reason = sj->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+}
+
+/* llama.cpp get_temperature: "<type>.<bucket>", then "<type>", then 1. */
+static float so_temperature(const EncDecisionHead *d, const SoQuestion *q) {
+    const int n = q->n_opt;
+    const char *bucket = n <= 2 ? "2" : n <= 5 ? "3_5" : n <= 10 ? "6_10" : "11";
+    char name[2][32];
+    snprintf(name[0], sizeof(name[0]), "%s.%s", k_type_name[q->type], bucket);
+    snprintf(name[1], sizeof(name[1]), "%s", k_type_name[q->type]);
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < d->n_temps; i++)
+            if (strcmp(d->temp_name[i], name[k]) == 0) return d->temp[i];
+    return 1.0f;
+}
+
+/* Probabilities, then the answer object of question q (llama.cpp
+ * format_answer; the TypeSafe confidence formulas). */
+static void so_answer(JsonBuf *jb, const EncDecisionHead *d, const SoQuestion *q) {
+    const int n = q->n_opt;
+    double p[SYSTEMONE_MAX_OPTIONS], mx = -INFINITY, sum = 0.0;
+    const double temp = so_temperature(d, q);
+    for (int i = 0; i < n; i++) if (q->scores[i] > mx) mx = q->scores[i];
+    for (int i = 0; i < n; i++) { p[i] = exp(((double)q->scores[i] - mx) / temp); sum += p[i]; }
+    int best = 0;
+    for (int i = 0; i < n; i++) { p[i] /= sum; if (p[i] > p[best]) best = i; }
+    jb_raw(jb, "{\"type\":"); jb_str(jb, k_type_name[q->type]);
+    char num[40];
+    if (q->type == SO_NOUL) {
+        snprintf(num, sizeof(num), ",\"noul\":%.17g}", p[1]);
+        jb_raw(jb, num);
+        return;
+    }
+    double conf;
+    if (q->type == SO_CHOICE) {
+        const double u = 1.0 / n;
+        conf = n < 2 ? 1.0 : (p[best] - u) / (1.0 - u);
+        jb_raw(jb, ",\"choice\":"); jb_str(jb, q->keys[best]);
+    } else {
+        double score = 0.0, dist = 0.0, dist_u = 0.0;
+        for (int i = 0; i < n; i++) {
+            score += i * p[i];
+            dist += p[i] * fabs((double)i - best);
+            dist_u += fabs((double)i - (n - 1) / 2.0) / n;
+        }
+        conf = 1.0 - dist / dist_u;
+        snprintf(num, sizeof(num), ",\"score\":%.17g", score);
+        jb_raw(jb, num);
+        jb_raw(jb, ",\"legend\":{");
+        for (int i = 0; i < n; i++) {
+            if (i) jb_raw(jb, ",");
+            jb_key(jb, q->keys[i]);
+            jb_raw(jb, q->legend[i]);
+        }
+        jb_raw(jb, "}");
+    }
+    jb_raw(jb, ",\"probabilities\":{");
+    for (int i = 0; i < n; i++) {
+        if (i) jb_raw(jb, ",");
+        jb_key(jb, q->keys[i]);
+        snprintf(num, sizeof(num), "%.17g", p[i]);
+        jb_raw(jb, num);
+    }
+    snprintf(num, sizeof(num), "},\"confidence\":%.17g}", conf > 0.0 ? conf : 0.0);
+    jb_raw(jb, num);
+}
+
+char *api_systemone_reply(const ApiContext *ctx, SystemOneJob *sj, int *status) {
+    if (sj->err != TN_OK) {
+        *status = 500;
+        JsonBuf eb;
+        jb_init(&eb);
+        jb_raw(&eb, "{\"error\":{\"message\":\"the model could not evaluate the decision\","
+                    "\"type\":\"server_error\"}}");
+        return jb_finish(&eb);
+    }
+    const EncDecisionHead *d = ctx->weights->enc->decision;
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"model\":"); jb_str(&jb, api_model_id(ctx));
+    jb_raw(&jb, ",\"answers\":{");
+    long long tokens = 0;
+    for (int i = 0; i < sj->n; i++) {
+        if (i) jb_raw(&jb, ",");
+        jb_key(&jb, sj->q[i].id);
+        so_answer(&jb, d, &sj->q[i]);
+        tokens += sj->q[i].n_ids;
+    }
+    jb_raw(&jb, "},\"usage\":{\"input_tokens\":");
+    jb_int(&jb, tokens);
+    jb_raw(&jb, ",\"output_tokens\":0}}");
+    char *out = jb_finish(&jb);
+    *status = out ? 200 : 500;
+    return out;
+}

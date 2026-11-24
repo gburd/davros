@@ -1,5 +1,6 @@
 #include "api/config_endpoint.h"
 #include "api/api_info.h"
+#include "api/systemone.h"
 #include "api/conn_io.h"
 #include "transformer/embed.h"
 #include <string.h>
@@ -76,6 +77,12 @@ static void model_meta(JsonBuf *jb, const ApiContext *ctx) {
         jb_str(jb, chat_template_name((ChatTemplateType)ctx->server_config.chat_format));
     else jb_str(jb, chat_template_name(chat_template_detect_vocab(ctx ? ctx->tok : NULL)));
     jb_raw(jb, ","); jb_key(jb, "recurrent"); jb_bool(jb, ctx && moe_is_recurrent(ctx->moe_cfg));
+    /* llama.cpp's architecture object: a decision model outputs decisions
+     * (POST /v1/systemone); without decision metadata it is ["text"]. */
+    jb_raw(jb, ",\"architecture\":{\"input_modalities\":[\"text\"");
+    if (vision_enabled(ctx)) jb_raw(jb, ",\"image\"");
+    jb_raw(jb, api_systemone_supported(ctx) ? "],\"output_modalities\":[\"decisions\"]}"
+                                           : "],\"output_modalities\":[\"text\"]}");
 }
 
 char *api_models_json(const ApiContext *ctx) {

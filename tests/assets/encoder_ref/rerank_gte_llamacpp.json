@@ -11,19 +11,19 @@
    "results": [
     {
      "index": 0,
-     "relevance_score": 3.352494239807129
+     "relevance_score": 3.351768970489502
     },
     {
      "index": 2,
-     "relevance_score": 1.8840571641921997
+     "relevance_score": 1.8844245672225952
     },
     {
      "index": 1,
-     "relevance_score": 1.35988187789917
+     "relevance_score": 1.359833002090454
     },
     {
      "index": 3,
-     "relevance_score": -1.8134534358978271
+     "relevance_score": -1.8134514093399048
     }
    ]
   }
@@ -40,11 +40,11 @@
    "results": [
     {
      "index": 0,
-     "relevance_score": 2.380732536315918
+     "relevance_score": 2.380770206451416
     },
     {
      "index": 1,
-     "relevance_score": 1.1882354021072388
+     "relevance_score": 1.1879581212997437
     }
    ]
   }
@@ -54,12 +54,12 @@
   [
    {
     "index": 0,
-    "score": 1.6388030052185059,
+    "score": 1.639384388923645,
     "text": "Neural networks learn from data."
    },
    {
     "index": 1,
-    "score": -1.7681429386138916,
+    "score": -1.7682583332061768,
     "text": "I like to cook pasta."
    }
   ]

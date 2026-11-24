@@ -1,0 +1,64 @@
+#ifndef DAVROS_API_SYSTEMONE_H
+#define DAVROS_API_SYSTEMONE_H
+
+/*
+ * systemone — POST /v1/systemone (2026-11-24, ROADMAP 3.21): the TypeSafe
+ * System One API on a laya decision model, as llama.cpp's server answers
+ * it (tools/server/server-decision.cpp, the laya parts):
+ *
+ *   {"state": text | object | array,
+ *    "questions": {"<id>": {"type": "choice" | "score" | "noul",
+ *                           "instructions": text | object | array,
+ *                           "criteria": {option: description | null}   (choice)
+ *                                     | [level, ...]  2 to 10          (score)
+ *                                     | {"true": d, "false": d}        (noul, optional)}}}
+ *   -> {"model": "...", "answers": {"<id>": {"type": ..., ...}},
+ *       "usage": {"input_tokens": n, "output_tokens": 0}}
+ *
+ * Each question renders the model's "systemone" template ([CLS] type
+ * question: instructions [SEP] ([MASK] option)* [SEP] state [SEP]), is
+ * cut to the head's token budget the way the model was trained, and runs
+ * through the encoder and the decision head once (encoder_decide). The
+ * scores at the [MASK] markers are softmaxed with the fitted temperature;
+ * choice gets the best option and confidence, score the expected level,
+ * noul the probability of true.
+ *
+ * The request is parsed, rendered and tokenized on the request proc; all
+ * questions run as one exclusive engine job on the device thread; the
+ * reply is built back on the request proc. Images (files, images) are not
+ * supported by laya and are refused with 501.
+ */
+
+#include "api/api_server.h"
+#include "engine/engine.h"
+
+/* Questions of one request, at most (each is one forward pass). */
+#define SYSTEMONE_MAX_QUESTIONS 64
+/* Options of one choice question, at most (llama.cpp's laya limit). */
+#define SYSTEMONE_MAX_OPTIONS 255
+
+typedef struct SystemOneJob SystemOneJob;
+
+/* 1 when the model serves /v1/systemone (a decision model). */
+int api_systemone_supported(const ApiContext *ctx);
+
+/* Parses body into a job for the engine. NULL with *status / *why set
+ * (400 for a bad request, 501 when the model is not a decision model or
+ * the request has images, 500). */
+SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_t len,
+                                  int *status, const char **why);
+
+EngineJob *api_systemone_job(SystemOneJob *sj);
+
+/* 1 when job is a systemone job (run_exclusive dispatches on it). */
+int api_systemone_is_job(const EngineJob *job);
+
+/* Device thread: runs every question through the decision head. */
+void api_systemone_run(EngineJob *job, ApiContext *ctx);
+
+/* The reply body once the job is DONE (heap), *status 200 or 500. */
+char *api_systemone_reply(const ApiContext *ctx, SystemOneJob *sj, int *status);
+
+void api_systemone_free(SystemOneJob *sj);
+
+#endif /* DAVROS_API_SYSTEMONE_H */

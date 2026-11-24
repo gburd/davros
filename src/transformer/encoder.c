@@ -316,7 +316,10 @@ TernaryError encoder_decide(const EncoderWeights *ew, const int *tokens, int n, 
 
 void encoder_weights_free(EncoderWeights *ew) {
     if (!ew) return;
-    if (ew->decision) free(ew->decision->layers);
+    if (ew->decision) {
+        free(ew->decision->layers);
+        free((char *)ew->decision->tmpl);
+    }
     free(ew->decision);
     free(ew->rank);
     free(ew->layers);

@@ -57,6 +57,7 @@
 /* Decision question types: the token_types row each is evaluated with
  * (llama.cpp modern-bert.cpp N_DECISION_TYPES order). */
 #define ENC_DECISION_TYPES 3
+#define ENC_DECISION_MAX_TEMPS 32
 
 typedef struct {
     const tn_i8 *w;      /* rows x cols, row-major, type `type` (a WEIGHT_TYPE_*) */
@@ -82,6 +83,14 @@ typedef struct {
     const float *cls_norm_w, *cls_norm_b;
     EncLinear    cls, cls_out;                 /* cls_out: one row (the score of one type) */
     int          max_head_tokens;              /* decision.max_head_tokens */
+    int          mask_token_id;                /* the option marker (tokenizer.ggml.mask_token_id) */
+    int          sep_token_id;                 /* tokenizer.ggml.seperator_token_id */
+    const char  *tmpl;                         /* tokenizer.chat_template.systemone (owned by ew) */
+    /* "<arch>.decision.temperature.<name>": name is "<type>" or
+     * "<type>.<bucket>" (choice.3_5, noul.2, ...), in file order. */
+    int          n_temps;
+    char         temp_name[ENC_DECISION_MAX_TEMPS][32];
+    float        temp[ENC_DECISION_MAX_TEMPS];
 } EncDecisionHead;
 
 /* The sequence-classification head of a reranker (llama.cpp

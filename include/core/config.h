@@ -60,6 +60,7 @@ typedef struct {
     int   is_encoder;
     int   sep_token_id;    /* tokenizer.ggml.seperator_token_id (WordPiece [SEP]), -1 = none */
     int   add_eos_token;   /* tokenizer.ggml.add_eos_token (Qwen3-Embedding: EOS ends the text) */
+    int   add_sep_token;   /* tokenizer.ggml.add_sep_token: [SEP] between a rerank query and document */
 } Config;
 
 /* True when layer l attends over a sliding window (cfg->swa_window > 0). */
