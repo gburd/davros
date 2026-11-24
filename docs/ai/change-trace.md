@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-24 — disk KV store hardening (wip/w4-kvfs)
+
+- What: `kv_disk.c` `open_regular()` (lstat + `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` + fstat; Windows
+  attributes), shape/vocab/`payload_off` checks and `KV_DISK_MAX_DIM` 4096 caps
+  (`KvDiskModel.vocab`), `.tmp-*` older than an hour removed and younger counted
+  (`tmp_bytes`), rescan + evict after each rename (injection point `davros.kv_disk.put`);
+  `davros_file_replace` fsyncs the directory (`davros.file.dir_synced`); `kv_pool_each_chain` and
+  `batch_core_each_cached` so a paged core's drain writes every cached sequence.
+- Why: review /scratch/davros/reviews/w2-io.md F5, F6, F7, F8, F10, F12.
+- Verified: test_kv_disk 112/112, test_kv_pool 69/69, test_config_writer 22/22,
+  e2e_kv_disk 22/22 (arnold, clang).
 ### 2026-11-23 — trellis codes on Vulkan and CUDA, faster CPU decode (wip/w3-trgpu, ROADMAP 5.12)
 
 - Vulkan (`gpu/vk_model.c`, `shaders/trellis_{rht,mv,dq}.comp`): DV_TRELLIS matrices uploaded

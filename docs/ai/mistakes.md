@@ -5,6 +5,24 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-24.
 
+### 2026-11-24 — disk KV store trusted its directory
+
+- Review of wip/w2-io (F5-F8, F10, F12): `--kv-disk-dir` opened every `*.dvkv` name with
+  `xtc_fs_open`, so a FIFO blocked the kvstore proc's loop thread in `open()` forever (SIGTERM
+  did not end the server) and a symlink was followed and written through on a hit; a header
+  with this model's key was trusted for shape and token ids, and three 2^21 shape fields wrapped
+  the size check to 0; crash-orphaned `.tmp-*` files sat outside the budget forever; two
+  writers each saw room and overshot the budget; the config save never fsynced its directory;
+  and with `--parallel N` the shutdown checkpoint asked `batch_core_slot_kv`, which refuses a
+  paged core, so replies were never written.
+- Fix: `open_regular()` (lstat, `O_NOFOLLOW|O_NONBLOCK`, fstat same inode/size); shape, vocab,
+  `payload_off` and capped-shape checks; temp files over an hour removed, younger counted;
+  rescan and evict after each rename; directory fsync in `davros_file_replace`; the drain walks
+  the pool's cached chains (`kv_pool_each_chain`).
+- Prevention: a directory shared between processes is untrusted input: check the file kind
+  before opening, never follow links you will write, and bound every header field before
+  arithmetic. Test the shutdown path with each KV layout (contiguous and paged), not one.
+
 ### 2026-11-24 — --fit cache keyed on raw inputs; a size ignored --device
 
 - wip/w3-fit review (F1-F4): the cache key held `--fit auto`'s budget in bytes, which moves
