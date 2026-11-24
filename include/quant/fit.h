@@ -147,7 +147,7 @@ uint64_t fit_step_budget(int j, uint64_t lo, uint64_t hi);
 typedef struct {
     uint64_t cost[2]; /* davros.fit.cost, cost_gpu */
     char sensitivity[32]; /* davros.fit.sensitivity */
-    char why[160]; /* why the file is unusable */
+    char why[GGUF_MAX_KEY_LEN + 64]; /* why the file is unusable (may name a tensor) */
 } FitFileInfo;
 
 /* Checks a cached fit file before it is used: it parses as a GGUF, every
