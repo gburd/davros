@@ -3,6 +3,7 @@
  */
 #include "api/json_value.h"
 #include "api/json_write.h"
+#include "core/platform.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -244,6 +245,64 @@ void json_value_free(JsonValue *v) {
     if (!v) return;
     jv_clear(v);
     free(v);
+}
+
+/* qsort context for json_value_keep_last: one object's keys. */
+static TN_THREAD_LOCAL char **s_sort_keys;
+
+/* By key, then by position, so each key's members are adjacent and in order. */
+static int by_key_then_pos(const void *a, const void *b) {
+    const int i = *(const int *)a, j = *(const int *)b;
+    const int c = strcmp(s_sort_keys[i], s_sort_keys[j]);
+    return c ? c : (i > j) - (i < j);
+}
+
+/* json_value_keep_last on v's own members only. */
+static void keep_last_here(JsonValue *v) {
+    if (v->n < 2) return;
+    int *ord = (int *)malloc((size_t)v->n * sizeof(int));
+    char *dead = (char *)calloc((size_t)v->n, 1);
+    if (!ord || !dead) { free(ord); free(dead); return; }   /* shortcut: out of memory keeps the duplicates */
+    for (int i = 0; i < v->n; i++) ord[i] = i;
+    s_sort_keys = v->keys;
+    qsort(ord, (size_t)v->n, sizeof(int), by_key_then_pos);
+    s_sort_keys = NULL;
+    /* Step 1: in each run of one key, the first member takes the last
+     * value; the others are freed and marked. */
+    for (int a = 0; a < v->n;) {
+        int b = a + 1;
+        while (b < v->n && strcmp(v->keys[ord[a]], v->keys[ord[b]]) == 0) b++;
+        if (b - a > 1) {
+            const int first = ord[a], last = ord[b - 1];
+            jv_clear(&v->v[first]);
+            v->v[first] = v->v[last];
+            free(v->keys[last]);
+            dead[last] = 1;
+            for (int k = a + 1; k < b - 1; k++) {
+                jv_clear(&v->v[ord[k]]);
+                free(v->keys[ord[k]]);
+                dead[ord[k]] = 1;
+            }
+        }
+        a = b;
+    }
+    /* Step 2: close the gaps, keeping the order. */
+    int o = 0;
+    for (int i = 0; i < v->n; i++) {
+        if (dead[i]) continue;
+        v->v[o] = v->v[i];
+        v->keys[o] = v->keys[i];
+        o++;
+    }
+    v->n = o;
+    free(ord);
+    free(dead);
+}
+
+void json_value_keep_last(JsonValue *v) {
+    if (!v || (v->type != JV_OBJ && v->type != JV_ARR)) return;
+    if (v->type == JV_OBJ) keep_last_here(v);
+    for (int i = 0; i < v->n; i++) json_value_keep_last(&v->v[i]);
 }
 
 const JsonValue *json_value_get(const JsonValue *v, const char *key) {

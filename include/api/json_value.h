@@ -37,6 +37,12 @@ typedef struct JsonValue {
 JsonValue *json_value_parse(const char *text, size_t len, const char **end, char *err, size_t err_size);
 void json_value_free(JsonValue *v);
 
+/* Duplicate keys of every object in v (v and the objects nested in it)
+ * collapse into one member at the first one's position holding the last
+ * one's value, as nlohmann's ordered_json builds an object (llama.cpp's
+ * request parser). */
+void json_value_keep_last(JsonValue *v);
+
 /* Member `key` of an object, or NULL (also when v is not an object). */
 const JsonValue *json_value_get(const JsonValue *v, const char *key);
 

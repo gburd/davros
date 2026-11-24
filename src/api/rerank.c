@@ -195,6 +195,7 @@ RerankJob *api_rerank_parse(const ApiContext *ctx, const char *body, size_t len,
     char err[96];
     JsonValue *root = json_value_parse(body, len, NULL, err, sizeof(err));
     if (!root || root->type != JV_OBJ) { json_value_free(root); *why = "body must be a JSON object"; return NULL; }
+    json_value_keep_last(root);   /* a repeated key: the last one counts, as in llama.cpp */
     RerankJob *rj = (RerankJob *)calloc(1, sizeof(*rj));
     const char *bad = rj ? rr_fields(ctx, rj, root) : "out of memory";
     json_value_free(root);

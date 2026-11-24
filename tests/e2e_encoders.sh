@@ -18,7 +18,8 @@
 #     their constant); chat 501; /v1/models output_modalities ["decisions"];
 #   - limits: a request over --encoder-max-tokens answers 400 at once, a
 #     request past half of --step-timeout stops with 503 and the server
-#     stays up, a client that hangs up frees the engine within 2 s.
+#     stays up, a client that hangs up frees the engine within 2 s;
+#     repeated keys count once (the last one sent).
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
@@ -140,10 +141,12 @@ def post(body, raw=None):
 bad = []
 st, got, dt = post({"query": "q", "documents": ["word " * 7000] * 64})
 if st != 400 or "--encoder-max-tokens" not in got["error"]["message"] or dt > 10: bad.append(f"budget {st} {dt:.1f}")
+st, got, _ = post(None, raw=b'{"query":"q","documents":["a"],"documents":["x","y"]}')
+if st != 200 or len(got["results"]) != 2: bad.append(f"repeated key {st}")
 print("ok" if not bad else "bad " + "; ".join(bad))
 PY
 )
-    [ "$r" = ok ] && pass "rerank: over the token budget 400" \
+    [ "$r" = ok ] && pass "rerank: over the token budget 400, a repeated key counts once" \
         || fail "rerank limits ($r)"
     stop
     # A long request past half of --step-timeout stops with 503; one whose
@@ -255,10 +258,23 @@ big = {"state": "x", "questions": {f"q{j}": {"type": "choice", "instructions": "
        "criteria": {f"o{i}": "d" * 50 for i in range(255)}} for j in range(64)}}
 st, body, dt = post(big)
 if st != 400 or b"--encoder-max-tokens" not in body or dt > 10: bad.append(f"budget {st} {dt:.1f}")
+# Repeated keys: llama.cpp keeps the last (its JSON), so one option and one question each.
+st, body, _ = post(None, raw=b'{"state":"the sky is blue","questions":{"a":{"type":"choice",'
+                   b'"instructions":"colour?","criteria":{"red":null,"blue":null,"red":"the colour red"}}}}')
+_, one, _ = post({"state": "the sky is blue", "questions": {"a": {"type": "choice", "instructions": "colour?",
+                  "criteria": {"red": "the colour red", "blue": None}}}})
+if st != 200 or body.count(b'"red"') != 1 or json.loads(body)["answers"] != json.loads(one)["answers"]:
+    bad.append(f"repeated option {st} {body[:120]}")
+st, body, _ = post(None, raw=b'{"state":"s","questions":{"b":{"type":"noul","instructions":"p"},'
+                   b'"a":{"type":"noul","instructions":"q"},"b":{"type":"noul","instructions":"r"}}}')
+_, one, _ = post({"state": "s", "questions": {"b": {"type": "noul", "instructions": "r"},
+                                               "a": {"type": "noul", "instructions": "q"}}})
+if st != 200 or list(json.loads(body)["answers"]) != ["b", "a"] or json.loads(body)["answers"] != json.loads(one)["answers"]:
+    bad.append(f"repeated question {st} {body[:120]}")
 print("ok" if not bad else "bad " + "; ".join(bad))
 PY
 )
-    [ "$r" = ok ] && pass "systemone: over the token budget 400" \
+    [ "$r" = ok ] && pass "systemone: over the token budget 400, repeated keys count once" \
         || fail "systemone limits ($r)"
     stop
 fi

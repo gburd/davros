@@ -73,6 +73,22 @@ static void test_json_value(void) {
     JsonValue *w = json_value_parse(deep, sizeof(deep), NULL, err, sizeof(err));
     TEST_ASSERT(w == NULL && strstr(err, "nested"), "depth limit");
     json_value_free(w);
+    /* Repeated keys, as nlohmann's ordered_json: the first one's place, the
+     * last one's value, in nested objects and arrays too. */
+    const char *dup = "{\"b\":1,\"a\":{\"x\":1,\"x\":[{\"k\":1,\"k\":2}],\"y\":0,\"x\":3},\"b\":2,\"b\":{}}";
+    w = json_value_parse(dup, strlen(dup), NULL, err, sizeof(err));
+    json_value_keep_last(w);
+    d = json_value_dump(w);
+    TEST_ASSERT(d && strcmp(d, "{\"b\":{},\"a\":{\"x\":3,\"y\":0}}") == 0, "repeated keys keep the last");
+    free(d);
+    json_value_free(w);
+    const char *nest = "[{\"k\":1,\"k\":2},{\"q\":{\"z\":1,\"z\":[{\"m\":0,\"m\":1}]}}]";
+    w = json_value_parse(nest, strlen(nest), NULL, err, sizeof(err));
+    json_value_keep_last(w);
+    d = json_value_dump(w);
+    TEST_ASSERT(d && strcmp(d, "[{\"k\":2},{\"q\":{\"z\":[{\"m\":1}]}}]") == 0, "inside arrays too");
+    free(d);
+    json_value_free(w);
 }
 
 static void test_types(void) {
