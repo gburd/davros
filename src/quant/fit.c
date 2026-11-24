@@ -7,6 +7,7 @@
 #include "core/gguf_reader.h"
 #include "core/text_file.h"
 #include "kv_cache/kv_disk.h"
+#include "memory/mapped_file.h"
 #include "quant/gguf_write.h"
 #include "quant/kquant.h"
 #include "quant/quant_mix.h"
@@ -18,6 +19,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xtc.h>
+#include <xtc_fs.h>
 
 #include "core/compat.h" /* strtok_r on MSVC */
 
@@ -182,10 +185,6 @@ static double type_bpw(int type) {
     return blk ? 8.0 * (double)kq_row_size(type, blk) / blk : 0;
 }
 
-/* The options of tensor t: the family's types that fit its rows, above the
- * floor.  The output head and a tied embedding (which is the head) keep at
- * least Q6_K's bits, an untied embedding Q4_K's, as llama.cpp's mixes do
- * (Q4_K_M: output Q6_K, token_embd Q4_K). */
 /* The types vk_model.c's routed-expert shaders read (expert_type): an
  * expert tensor on the GPU gets only these. */
 static int gpu_expert_type_ok(int type) {
@@ -193,6 +192,10 @@ static int gpu_expert_type_ok(int type) {
            type == GGUF_TYPE_Q6_K;
 }
 
+/* The options of tensor t: the family's types that fit its rows, above the
+ * floor.  The output head and a tied embedding (which is the head) keep at
+ * least Q6_K's bits, an untied embedding Q4_K's, as llama.cpp's mixes do
+ * (Q4_K_M: output Q6_K, token_embd Q4_K). */
 static int item_options(FitItem *it, const SrcTensor *t, const FitCodes *c, int target, int tied) {
     int embd = strcmp(t->name, "token_embd.weight") == 0;
     int head = strcmp(t->name, "output.weight") == 0 || (embd && tied);
@@ -208,6 +211,12 @@ static int item_options(FitItem *it, const SrcTensor *t, const FitCodes *c, int 
     for (int k = 0; k < nc; k++) {
         if (type_bpw(cand[k]) < floor - 1e-9 || (embd && !embd_type_ok(cand[k]))) continue;
         if (it->gpu_types && strstr(t->name, "_exps") && !gpu_expert_type_ok(cand[k])) continue;
+        /* F16 doubles Q8_0's bytes for a loss Q8_0 already all but removes;
+         * in memory it is offered only to rows Q8_0 does not fit, so a large
+         * budget does not rewrite a BF16 source as an F16 copy of the same
+         * size.  --fit-target disk keeps it. */
+        if (cand[k] == GGUF_TYPE_F16 && target != FIT_TARGET_DISK && t->dims[0] % 32 == 0)
+            continue;
         uint64_t cost = fit_price(t, cand[k], target, tied);
         if (cost == 0) continue;
         /* Insert by price, so options stay cheapest first. */
@@ -276,25 +285,31 @@ int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int targ
     return 0;
 }
 
-int fit_items_split(const FitItems *it, uint64_t total, uint64_t budget[2]) {
-    /* Options are cheapest first, so the first is each tensor's least and
-     * the last its most.
-     * shortcut: a fixed share per device, not one knapsack over both;
-     * upgrade if split plans at a fixed size show a measurable loss. */
-    double lo[2] = { (double)it->fixed[0], (double)it->fixed[1] }, span[2] = { 0, 0 };
+void fit_items_bounds(const FitItems *it, uint64_t lo[2], uint64_t hi[2]) {
+    /* Options are cheapest first: the first is each tensor's least, the
+     * last its most. */
+    for (int d = 0; d < 2; d++) lo[d] = hi[d] = it->fixed[d];
     for (int i = 0; i < it->n; i++) {
         const FitItem *x = &it->items[i];
-        lo[x->device] += x->opt[0].cost;
-        span[x->device] += x->opt[x->n_opt - 1].cost - x->opt[0].cost;
+        lo[x->device] += (uint64_t)x->opt[0].cost;
+        hi[x->device] += (uint64_t)x->opt[x->n_opt - 1].cost;
     }
-    double room = (double)total - lo[0] - lo[1];
+}
+
+int fit_items_split(const FitItems *it, uint64_t total, uint64_t budget[2]) {
+    /* shortcut: a fixed share per device, not one knapsack over both;
+     * upgrade if split plans at a fixed size show a measurable loss. */
+    uint64_t lo[2], hi[2];
+    fit_items_bounds(it, lo, hi);
+    double room = (double)total - (double)lo[0] - (double)lo[1];
     if (room < 0) {
         fprintf(stderr, "Error: --fit: the budget is %.1f MB below the smallest plan\n",
                 -room / 1e6);
         return -1;
     }
-    double share = span[0] + span[1] > 0 ? span[0] / (span[0] + span[1]) : 0.5;
-    budget[0] = (uint64_t)(lo[0] + room * share);
+    double span0 = (double)(hi[0] - lo[0]), span1 = (double)(hi[1] - lo[1]);
+    double share = span0 + span1 > 0 ? span0 / (span0 + span1) : 0.5;
+    budget[0] = (uint64_t)((double)lo[0] + room * share);
     budget[1] = total - budget[0];
     return 0;
 }
@@ -407,6 +422,74 @@ int fit_files_id(const char *list, uint64_t *out) {
     return rc;
 }
 
+int fit_budget_step(uint64_t budget, uint64_t lo, uint64_t hi) {
+    if (budget < lo) return -1;
+    if (budget >= hi) return FIT_AUTO_STEPS;
+    uint64_t step = (hi - lo) / FIT_AUTO_STEPS;
+    if (step == 0) return FIT_AUTO_STEPS - 1;
+    uint64_t j = (budget - lo) / step;
+    return j >= FIT_AUTO_STEPS ? FIT_AUTO_STEPS - 1 : (int)j;
+}
+
+uint64_t fit_step_budget(int j, uint64_t lo, uint64_t hi) {
+    if (j >= FIT_AUTO_STEPS) return hi;
+    return lo + (uint64_t)j * ((hi - lo) / FIT_AUTO_STEPS);
+}
+
+static uint64_t meta_u64(const GGUFHeader *h, const char *key) {
+    const GGUFMeta *m = gguf_meta_find(h, key);
+    return m && m->val_type == GGUF_VAL_UINT64 ? m->val.u64 : 0;
+}
+
+int fit_file_check(const char *path, uint64_t key, FitFileInfo *out) {
+    memset(out, 0, sizeof(*out));
+    xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+    if (xtc_fs_stat(path, &st) != XTC_OK || st.is_dir) return -1;
+    MappedFile mf;
+    if (st.bytes == 0 || mapped_file_open(&mf, path) != TN_OK) {
+        snprintf(out->why, sizeof(out->why), "empty or unreadable");
+        return -2;
+    }
+    GGUFHeader h;
+    memset(&h, 0, sizeof(h));
+    int rc = -2;
+    if (mf.size < 4 || !gguf_magic_ok(mf.data) || gguf_read_header(&h, mf.data, mf.size) != TN_OK) {
+        snprintf(out->why, sizeof(out->why), "not a GGUF file");
+        goto done;
+    }
+    /* Every tensor inside the file, and the file no longer than its last
+     * tensor plus padding: a truncated copy, or a damaged tensor count that
+     * moves the data region, fails one of the two. */
+    uint64_t end = 0;
+    for (uint64_t i = 0; i < h.n_tensors; i++) {
+        if (!h.tensors[i].data) {
+            snprintf(out->why, sizeof(out->why), "tensor %s lies past the end (truncated?)",
+                     h.tensors[i].name);
+            goto done;
+        }
+        uint64_t e = h.tensors[i].offset + h.tensors[i].size_bytes;
+        if (e > end) end = e;
+    }
+    if (h.n_tensors == 0 || h.data_region_size - end >= h.alignment) {
+        snprintf(out->why, sizeof(out->why), "its tensors do not span the file");
+        goto done;
+    }
+    if (gguf_meta_u32(&h, "davros.fit.version", 0) != FIT_QUANT_VERSION ||
+        meta_u64(&h, "davros.fit.key") != key) {
+        snprintf(out->why, sizeof(out->why), "its davros.fit.version or davros.fit.key differ");
+        goto done;
+    }
+    out->cost[0] = meta_u64(&h, "davros.fit.cost");
+    out->cost[1] = meta_u64(&h, "davros.fit.cost_gpu");
+    const char *sens = gguf_meta_str(&h, "davros.fit.sensitivity");
+    snprintf(out->sensitivity, sizeof(out->sensitivity), "%s", sens ? sens : "proxy");
+    rc = 0;
+done:
+    gguf_header_free(&h);
+    mapped_file_close(&mf);
+    return rc;
+}
+
 /* ── The file ────────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -450,6 +533,7 @@ static void write_meta(void *ud, GgufWriter *w) {
     gw_kv_f32(w, "davros.fit.predicted_loss", (float)loss);
     gw_kv_u64(w, "davros.fit.source_id", c->o->key->src_id);
     gw_kv_u64(w, "davros.fit.plan_id", plan_id(c->it));
+    gw_kv_u64(w, "davros.fit.key", fit_cache_key(c->o->key));
     const char *b = strrchr(c->o->src_path, '/');
     gw_kv_str(w, "davros.fit.source", b && b[1] ? b + 1 : c->o->src_path);
 }

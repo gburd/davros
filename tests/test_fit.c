@@ -265,6 +265,70 @@ static void test_gpu_options(SrcModel *m) {
     fit_items_free(&s);
 }
 
+/* In RAM no tensor whose rows Q8_0 holds is offered F16 (it would rewrite
+ * a BF16 source at the same size); on disk F16 stays. */
+static void test_no_f16_in_ram(SrcModel *m) {
+    FitItems r, d;
+    TEST_ASSERT(fit_items_build(&r, m, "kquant", FIT_TARGET_RAM, -1) == 0 &&
+                    fit_items_build(&d, m, "kquant", FIT_TARGET_DISK, -1) == 0,
+                "items built");
+    int f16_ram = 0, f16_disk = 0;
+    for (int i = 0; i < r.n; i++) {
+        for (int o = 0; o < r.items[i].n_opt; o++) f16_ram += r.items[i].type[o] == GGUF_TYPE_F16;
+        for (int o = 0; o < d.items[i].n_opt; o++) f16_disk += d.items[i].type[o] == GGUF_TYPE_F16;
+    }
+    TEST_ASSERT(f16_ram == 0 && f16_disk == r.n, "F16 only on disk");
+    fit_items_free(&r);
+    fit_items_free(&d);
+}
+
+/* fit_file_check: a written file passes with its key and its cost; another
+ * key, a truncated copy and a zeroed header are refused. */
+static void test_file_check(SrcModel *m) {
+    FitItems it;
+    TEST_ASSERT(fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, -1) == 0, "items built");
+    uint64_t lo[2], hi[2];
+    fit_items_bounds(&it, lo, hi);
+    FitKey k;
+    memset(&k, 0, sizeof(k));
+    k.budget[0] = hi[0];
+    k.n_devices = 1;
+    k.gpu_from = -1;
+    k.target = FIT_TARGET_DISK;
+    snprintf(k.codes, sizeof(k.codes), "kquant");
+    TEST_ASSERT(fit_items_plan(&it, k.budget, 1) == 0, "planned");
+    const char *out = tn_test_tmp("fit_check.gguf"), *cut = tn_test_tmp("fit_check_cut.gguf");
+    FitWriteOptions wo = { tn_test_tmp("fit_model.gguf"), out, NULL, "lookatmyquant", &k, 1 };
+    TEST_ASSERT(fit_write(&wo, &it) == 0, "written");
+    FitFileInfo fi;
+    uint64_t key = fit_cache_key(&k), cost[2];
+    double loss;
+    fit_items_totals(&it, cost, &loss);
+    TEST_ASSERT(fit_file_check(out, key, &fi) == 0 && fi.cost[0] == cost[0] &&
+                    strcmp(fi.sensitivity, "lookatmyquant") == 0,
+                "the file passes, with its cost and sensitivity");
+    TEST_ASSERT(fit_file_check(out, key + 1, &fi) == -2, "another key: refused");
+    TEST_ASSERT(fit_file_check(tn_test_tmp("fit_none.gguf"), key, &fi) == -1, "no file");
+    FILE *f = fopen(out, "rb"), *g = fopen(cut, "wb");
+    long n = 0;
+    if (f && g) {
+        fseek(f, 0, SEEK_END);
+        n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        for (long i = 0; i < n / 2; i++) fputc(fgetc(f), g);
+    }
+    if (f) fclose(f);
+    if (g) fclose(g);
+    TEST_ASSERT(n > 0 && fit_file_check(cut, key, &fi) == -2, "a truncated copy: refused");
+    g = fopen(cut, "wb");
+    if (g) {
+        for (long i = 0; i < n; i++) fputc(0, g);
+        fclose(g);
+    }
+    TEST_ASSERT(fit_file_check(cut, key, &fi) == -2, "a zeroed copy: refused");
+    fit_items_free(&it);
+}
+
 static void test_plan_and_file(void) {
     const char *path = write_model();
     TEST_ASSERT(path != NULL, "model written");
@@ -273,6 +337,8 @@ static void test_plan_and_file(void) {
     if (m) plan_and_check(m);
     if (m) test_trellis_options(m);
     if (m) test_gpu_options(m);
+    if (m) test_no_f16_in_ram(m);
+    if (m) test_file_check(m);
     src_model_close(m);
 }
 
@@ -337,6 +403,21 @@ static void test_sens_id(void) {
     TEST_ASSERT(fit_files_id(bad, &x) != 0, "an unreadable file in the list fails");
 }
 
+/* --fit auto's steps: budgets a few MB apart share a step, the step's
+ * budget is never above the measured one, and below the cheapest plan is
+ * refused. */
+static void test_auto_steps(void) {
+    uint64_t lo = 100000000, hi = 260000000, step = (hi - lo) / FIT_AUTO_STEPS;
+    int a = fit_budget_step(lo + 5 * step + 3000000, lo, hi);
+    int b = fit_budget_step(lo + 5 * step + 4000000, lo, hi);
+    TEST_ASSERT(a == 5 && b == 5, "two budgets 1 MB apart share a step");
+    TEST_ASSERT(fit_step_budget(a, lo, hi) <= lo + 5 * step + 3000000, "the step fits the budget");
+    TEST_ASSERT(fit_budget_step(lo - 1, lo, hi) < 0, "below the cheapest plan");
+    TEST_ASSERT(fit_budget_step(hi * 50, lo, hi) == FIT_AUTO_STEPS &&
+                    fit_step_budget(FIT_AUTO_STEPS, lo, hi) == hi,
+                "ample room plans for the largest plan, whatever the free RAM");
+}
+
 int main(void) {
     printf("=== quant/fit ===\n");
     RUN_TEST(test_sizes);
@@ -346,5 +427,6 @@ int main(void) {
     RUN_TEST(test_sens_names);
     RUN_TEST(test_cache_key);
     RUN_TEST(test_sens_id);
+    RUN_TEST(test_auto_steps);
     TEST_SUMMARY();
 }

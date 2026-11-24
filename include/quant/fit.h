@@ -36,7 +36,7 @@
 
 /* Bump when the quantizers, the proxy, the priors or the floors change
  * what a plan or a file holds: old cache entries stop matching. */
-#define FIT_QUANT_VERSION 4
+#define FIT_QUANT_VERSION 5
 
 typedef enum { FIT_TARGET_RAM = 0, FIT_TARGET_VRAM = 1, FIT_TARGET_DISK = 2 } FitTarget;
 
@@ -97,6 +97,10 @@ typedef struct {
  * message. */
 int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int target, int gpu_from);
 
+/* The bytes of the cheapest (lo) and the dearest (hi) plan per device,
+ * fixed bytes included. */
+void fit_items_bounds(const FitItems *it, uint64_t lo[2], uint64_t hi[2]);
+
 /* An absolute budget of total bytes for a plan on two devices, as budget[d]
  * per device: each device gets its cheapest plan, and the room above both
  * is shared in proportion to what each device could still spend.  0, or -1
@@ -127,6 +131,30 @@ typedef struct {
 } FitKey;
 
 uint64_t fit_cache_key(const FitKey *k);
+
+/* --fit auto's budget moves with free RAM between two starts, so the plan
+ * is made for a budget rounded down to one of FIT_AUTO_STEPS steps between
+ * a device's cheapest plan lo and its dearest hi (fit_items_bounds), and
+ * two starts in the same step share a cache file.  fit_budget_step: the
+ * step of budget (FIT_AUTO_STEPS for budget >= hi), -1 below lo.
+ * fit_step_budget: the budget step j plans for. */
+#define FIT_AUTO_STEPS 16
+int fit_budget_step(uint64_t budget, uint64_t lo, uint64_t hi);
+uint64_t fit_step_budget(int j, uint64_t lo, uint64_t hi);
+
+/* What fit_file_check reads from a cached file. */
+typedef struct {
+    uint64_t cost[2]; /* davros.fit.cost, cost_gpu */
+    char sensitivity[32]; /* davros.fit.sensitivity */
+    char why[160]; /* why the file is unusable */
+} FitFileInfo;
+
+/* Checks a cached fit file before it is used: it parses as a GGUF, every
+ * tensor lies inside the file (a truncated copy fails), and it holds this
+ * FIT_QUANT_VERSION's davros.fit.* keys with davros.fit.key == key.  0 and
+ * *out filled; -1 when there is no file; -2 when it is unusable (out->why
+ * says why). */
+int fit_file_check(const char *path, uint64_t key, FitFileInfo *out);
 
 /* The identity of a comma-separated list of files (--fit-sens a,b): a hash
  * of each file's content, in order, into *out; 0 for a NULL list.  0, or -1

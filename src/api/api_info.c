@@ -314,6 +314,7 @@ char *api_config_json(const ApiContext *ctx) {
         jb_raw(&jb, ","); jb_key(&jb, "cached"); jb_bool(&jb, f->cached);
         jb_raw(&jb, ","); jb_key(&jb, "plan"); jb_str(&jb, f->plan);
         jb_raw(&jb, ","); jb_key(&jb, "seconds"); jb_num(&jb, f->seconds);
+        jb_raw(&jb, ","); jb_key(&jb, "cache_mb"); jb_int(&jb, f->cache_mb);
         jb_raw(&jb, "}");
     } else {
         jb_raw(&jb, "null");

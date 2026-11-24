@@ -41,6 +41,7 @@ static const DavrosCfgKey g_schema[] = {
     { "fit",             DAVROS_CFG_STRING, "model", "Quantize a high-precision model at load to fit: auto or a size (6GB)", NULL, 0, 0, 0 },
     { "fit-target",      DAVROS_CFG_STRING, "model", "What the fit budget counts", "ram|vram|disk", 0, 0, 0 },
     { "fit-cache",       DAVROS_CFG_STRING, "model", "Directory for fitted models", NULL, 0, 0, 0 },
+    { "fit-cache-mb",    DAVROS_CFG_INT,    "model", "MiB the fitted files may take (default 4x the source)", NULL, 1, 16777216, 0 },
     { "fit-sens",        DAVROS_CFG_STRING, "model", "LookAtMyQuant measurement file(s) for the fit", NULL, 0, 0, 0 },
     { "fit-imatrix",     DAVROS_CFG_STRING, "model", "Importance matrix for the fit", NULL, 0, 0, 0 },
     { "fit-codes",       DAVROS_CFG_STRING, "model", "Types the fit chooses from", "kquant|trellis|all", 0, 0, 0 },

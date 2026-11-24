@@ -12,6 +12,8 @@
 #     the file, cached) in /v1/config;
 #   - with FIT_DEVICE set (a GPU), an absolute budget with that --device plans no trellis
 #     code, whole and split, and the server answers;
+#   - --fit auto with free RAM (DAVROS_TEST_FREE_RAM) a few MB apart reuses one file; a
+#     truncated cached file is rebuilt; --fit-cache-mb evicts the least recently used;
 #   - a budget below the smallest plan, a quantized source and a bad size are
 #     refused with a message, and no file is left in the cache.
 # Usage: tests/e2e_fit.sh <hf-dir> <quantized.gguf>
@@ -136,6 +138,65 @@ if [ -n "${FIT_DEVICE:-}" ]; then
             fail "--device $FIT_DEVICE (gpu layers $gl): $(grep -E 'Error|\[fit\] plan' "$TMP/gpu-$gl.log" | head -2)"
     done
 fi
+
+# 6c. --fit auto reuses its file when free RAM moves (DAVROS_TEST_FREE_RAM stands in for it):
+#     two starts a few MB apart share one file; a damaged cached file is rebuilt; and
+#     --fit-cache-mb evicts the least recently used fitted file.
+CA="$TMP/cache-auto"
+auto_run() {   # free-ram log [extra args...]
+    local fr=$1 log=$2; shift 2
+    DAVROS_TEST_FREE_RAM=$fr timeout 600 "$BIN" --model "$HF" --fit auto --fit-cache "$CA" --ctx-size 512 \
+        --prompt "What is the capital of France?" --max-tokens 12 --temperature 0 --threads 4 \
+        --no-update-check "$@" > "$log" 2>&1
+}
+# Ample RAM first: the plan is the largest, whatever the free RAM. Its log gives the run's
+# needs (free x 0.9 less the budget) and the plan bounds, so a binding free RAM can be set.
+FRA=$((src_bytes * 4 + 2000000000))
+auto_run "$FRA" "$TMP/auto0.log"
+bl=$(grep -m1 '^\[fit\] budget .*step' "$TMP/auto0.log")
+bud=$(echo "$bl" | sed -n 's/^\[fit\] budget \([0-9.]*\) MB.*/\1/p')
+lo=$(echo "$bl" | sed -n 's/.*smallest plan \([0-9.]*\) MB.*/\1/p')
+hi=$(echo "$bl" | sed -n 's/.*largest \([0-9.]*\) MB.*/\1/p')
+# Free RAM whose budget lands in the middle of step 8, then 0.3 of a step lower (the same
+# step), then one step higher (step 9: no file of its own, so it takes step 8's).
+fr_for() {   # budget in steps above the smallest plan -> free RAM
+    awk -v f="$FRA" -v b="$bud" -v lo="$lo" -v hi="$hi" -v s="$1" \
+        'BEGIN { need = f * 0.9 - b * 1e6; printf "%d", ((lo + s * (hi - lo) / 16) * 1e6 + need) / 0.9 }'
+}
+FR1=$(fr_for 8.5)
+FR2=$(fr_for 8.2)
+FR3=$(fr_for 9.5)
+auto_run "$FR1" "$TMP/auto1.log"
+auto_run "$FR2" "$TMP/auto2.log"
+auto_run "$FR3" "$TMP/auto2b.log"
+na=$(find "$CA" -name 'fit-*.gguf' | wc -l)
+grep -q "\[fit\] wrote" "$TMP/auto1.log" && grep -q "\[fit\] cached" "$TMP/auto2.log" && [ "$na" -eq 2 ] &&
+    pass "--fit auto: free RAM within a step reuses one file" ||
+    fail "--fit auto reuses one file ($na files; $(grep -E '\[fit\] (budget|cached|wrote)|Error' "$TMP/auto2.log" | head -3))"
+grep -q "\[fit\] cached" "$TMP/auto2b.log" && [ "$na" -eq 2 ] &&
+    pass "--fit auto: one step more free RAM reuses the step below's file" ||
+    fail "one step more free RAM reuses the step below's file ($(grep -E '\[fit\] (budget|cached|wrote)|Error' "$TMP/auto2b.log" | head -3))"
+fa=$(grep -m1 -o '/[^ ]*fit-[^ ]*\.gguf' "$TMP/auto2.log")
+if [ -n "$fa" ] && [ -f "$fa" ]; then
+    head -c $(($(stat -c %s "$fa") / 2)) "$fa" > "$TMP/half" && mv "$TMP/half" "$fa"
+    t5=$(auto_run "$FR2" "$TMP/auto3.log"; sed -n '/^KV cache:/,/^\[gen\]/p' "$TMP/auto3.log" | grep -v '^KV cache:\|^\[gen\]')
+    grep -q "unusable.*rebuilding" "$TMP/auto3.log" && grep -q "\[fit\] wrote" "$TMP/auto3.log" &&
+        echo "$t5" | grep -q Paris && pass "a truncated cached file is rebuilt" ||
+        fail "a truncated cached file is rebuilt ($(grep -E 'Error|unusable|\[fit\] wrote' "$TMP/auto3.log" | head -2))"
+else
+    fail "a truncated cached file is rebuilt (no cached file named in the log)"
+fi
+[ -z "$(find "$CA" -name '*.tmp-*')" ] && [ "$(find "$CA" -name 'imatrix-*-v*.gguf' | wc -l)" -eq 1 ] &&
+    pass "one versioned imatrix, no temp files" || fail "one versioned imatrix, no temp files ($(ls "$CA"))"
+# A cap of one and a half of the largest file: writing a third file evicts the oldest,
+# never the one this run uses.
+big=$(find "$CA" -name 'fit-*.gguf' -exec stat -c %s {} + | sort -n | tail -1)
+auto_run "$FR2" "$TMP/auto4.log" --fit-codes all --fit-cache-mb $(( (big + big / 2) / 1048576 ))
+used=$(grep -m1 -o '/[^ ]*fit-[^ ]*-all-[^ ]*\.gguf' "$TMP/auto4.log")
+grep -q "\[fit\] evicted" "$TMP/auto4.log" && [ -n "$used" ] && [ -f "$used" ] &&
+    [ "$(find "$CA" -name 'fit-*.gguf' | wc -l)" -lt 3 ] &&
+    pass "--fit-cache-mb evicts the least recently used, keeps the one in use" ||
+    fail "--fit-cache-mb evicts ($(find "$CA" -name 'fit-*.gguf' | wc -l) files; $(grep -E 'evicted|Error' "$TMP/auto4.log" | head -2))"
 
 # 7. Refusals, and nothing left behind.
 refused() {   # name args... : exits non-zero with an Error line

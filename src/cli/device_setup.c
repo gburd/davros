@@ -717,7 +717,9 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
 /* Free RAM less the CPU's share of the run (device_fit_budget). */
 static uint64_t ram_room(const Config *cfg, const MoEConfig *mc, int cpu_layers, int slots, int ctx,
                          int rows) {
-    long long free_ram = tn_get_free_ram();
+    /* DAVROS_TEST_FREE_RAM (bytes): the e2e test's stand-in for free RAM. */
+    const char *fake = getenv("DAVROS_TEST_FREE_RAM");
+    long long free_ram = fake && *fake ? atoll(fake) : tn_get_free_ram();
     Config c = *cfg;
     c.n_layers = cpu_layers;
     double need = (double)slots * ctx * (double)kv_strategy_bytes_per_token(&c, mc) +

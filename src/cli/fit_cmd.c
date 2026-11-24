@@ -29,10 +29,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _MSC_VER
+#include <sys/utime.h>
+#define utime _utime
+#else
+#include <utime.h>
+#endif
 #include <xtc.h>
 #include <xtc_fs.h>
 
 static FitInfo g_info;
+
+/* --fit-cache-mb's default: the fitted files may take this many times the
+ * source's bytes. */
+#define FIT_CACHE_SOURCES 4
 
 const FitInfo *fit_cmd_info(void) { return &g_info; }
 
@@ -75,6 +85,63 @@ static uint64_t file_id(const char *path) {
 static int file_exists(const char *path) {
     xtc_fs_stat_t st = XTC_FS_STAT_INIT;
     return xtc_fs_stat(path, &st) == XTC_OK && !st.is_dir && st.bytes > 0;
+}
+
+/* Marks a cache file used now, for the eviction order.  Note that libxtc
+ * has no call to set a file's times, hence utime(). */
+static void touch(const char *path) { (void)utime(path, NULL); }
+
+/* ── Eviction ────────────────────────────────────────────────────────── */
+
+typedef struct {
+    char name[256];
+    int64_t bytes, mtime;
+} CacheEntry;
+
+static int by_mtime(const void *a, const void *b) {
+    const CacheEntry *x = a, *y = b;
+    return x->mtime < y->mtime ? -1 : x->mtime > y->mtime;
+}
+
+/* Removes the least recently used fitted files of dir until the fitted
+ * files there take at most cap bytes; keep (the file this run uses) stays. */
+static void evict(const char *dir, const char *keep, uint64_t cap) {
+    xtc_fs_dir_t *d = NULL;
+    if (xtc_fs_dir_open(dir, &d) != XTC_OK) return;
+    CacheEntry *e = NULL;
+    int n = 0, room = 0;
+    uint64_t total = 0;
+    const char *name;
+    char path[1400];
+    while (xtc_fs_dir_next(d, &name) == XTC_OK && name) {
+        size_t len = strlen(name);
+        if (strncmp(name, "fit-", 4) != 0 || len < 5 || len >= sizeof(e->name) ||
+            strcmp(name + len - 5, ".gguf") != 0)
+            continue;
+        xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+        snprintf(path, sizeof(path), "%s/%s", dir, name);
+        if (xtc_fs_stat(path, &st) != XTC_OK || st.is_dir) continue;
+        total += (uint64_t)st.bytes;
+        if (strcmp(path, keep) == 0) continue;
+        if (n == room) {
+            room = room ? room * 2 : 16;
+            CacheEntry *g = realloc(e, sizeof(*e) * (size_t)room);
+            if (!g) break;
+            e = g;
+        }
+        snprintf(e[n].name, sizeof(e[n].name), "%s", name);
+        e[n].bytes = st.bytes;
+        e[n++].mtime = st.mtime_ns;
+    }
+    xtc_fs_dir_close(d);
+    qsort(e, (size_t)n, sizeof(*e), by_mtime);
+    for (int i = 0; i < n && total > cap; i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, e[i].name);
+        if (xtc_fs_unlink(path) != XTC_OK) continue;
+        total -= (uint64_t)e[i].bytes;
+        printf("[fit] evicted %s (%.1f MB; --fit-cache-mb)\n", path, (double)e[i].bytes / 1e6);
+    }
+    free(e);
 }
 
 /* ── The source ──────────────────────────────────────────────────────── */
@@ -172,7 +239,17 @@ static int collect_imatrix(const char *src, const char *path, ThreadPool *tp) {
         ImatSet set;
         if (k > 0 && imatrix_collect(toks, n + k, &o, &lm.gguf_hdr, &lm.config, &lm.weights,
                                      lm.state, &lm.moe_config, tp, NULL, NULL, &set) == TN_OK) {
-            rc = imat_save(&set, path);
+            /* Through a temp name of its own and a rename, as the fitted
+             * file: a killed run or a full disk leaves no partial imatrix
+             * under the name later runs read. */
+            char tmp[1200];
+            int fd = -1;
+            snprintf(tmp, sizeof(tmp), "%s.tmp-XXXXXX", path);
+            if (xtc_fs_mkstemp(tmp, &fd) == XTC_OK) {
+                (void)xtc_fs_close(fd);
+                rc = imat_save(&set, tmp) == 0 && xtc_fs_rename(tmp, path) == XTC_OK ? 0 : -1;
+                if (rc != 0) (void)xtc_fs_unlink(tmp);
+            }
             imat_free(&set);
         }
     }
@@ -206,43 +283,46 @@ static void summarize(const FitItems *it) {
 }
 
 /* Steps 5-6: sensitivities, plan, file. */
-static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const char *imat,
-                          const char *out, ThreadPool *tp) {
-    FitItems it;
-    if (fit_items_build(&it, m, k->codes, k->target, k->gpu_from) != 0) return -1;
+typedef struct {
+    const char *imat, *out;
+} FitPaths;
+
+static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const FitPaths *fp,
+                          FitItems *it, ThreadPool *tp) {
+    const char *imat = fp->imat, *out = fp->out;
     ImatSet im;
     memset(&im, 0, sizeof(im));
     int rc = -1;
     double t0 = (double)xtc_clock_mono() / 1e9;
     if (imat && imat_load(&im, imat) != 0) goto done;
-    if (fit_proxy_losses(&it, m, imat ? &im : NULL, tp) != 0) goto done;
+    if (fit_proxy_losses(it, m, imat ? &im : NULL, tp) != 0) goto done;
     int n_opt = 0;
-    for (int i = 0; i < it.n; i++) n_opt += it.items[i].n_opt;
-    printf("[fit] proxy sensitivities of %d tensors, %d options: %.1f s\n", it.n, n_opt,
+    for (int i = 0; i < it->n; i++) n_opt += it->items[i].n_opt;
+    printf("[fit] proxy sensitivities of %d tensors, %d options: %.1f s\n", it->n, n_opt,
            (double)xtc_clock_mono() / 1e9 - t0);
     g_info.sensitivity = "proxy";
     if (a->fit_sens) {
         int mapped = 0;
-        if (fit_sens_apply(&it, a->fit_sens, &g_info.approximate, &mapped) != 0) goto done;
-        g_info.sensitivity = mapped == it.n ? "lookatmyquant" : "lookatmyquant+proxy";
-        printf("[fit] --fit-sens: %d of %d tensors measured by LookAtMyQuant%s%s\n", mapped, it.n,
+        if (fit_sens_apply(it, a->fit_sens, &g_info.approximate, &mapped) != 0) goto done;
+        g_info.sensitivity = mapped == it->n ? "lookatmyquant" : "lookatmyquant+proxy";
+        printf("[fit] --fit-sens: %d of %d tensors measured by LookAtMyQuant%s%s\n", mapped, it->n,
                g_info.approximate ? " (its codes mapped to the nearest K-quant)" : "",
-               mapped < it.n ? "; the rest from the proxy" : "");
+               mapped < it->n ? "; the rest from the proxy" : "");
     }
     uint64_t budget[2] = { k->budget[0], k->budget[1] };
     if (k->n_devices > 1 && strcmp(a->fit, "auto") != 0 &&
-        fit_items_split(&it, k->budget[0], budget) != 0)
+        fit_items_split(it, k->budget[0], budget) != 0)
         goto done;
-    if (fit_items_plan(&it, budget, k->n_devices) != 0 || fit_items_check(&it) != 0) goto done;
+    if (fit_items_plan(it, budget, k->n_devices) != 0 || fit_items_check(it) != 0) goto done;
     uint64_t cost[2];
     double loss;
-    fit_items_totals(&it, cost, &loss);
-    summarize(&it);
+    fit_items_totals(it, cost, &loss);
+    summarize(it);
     printf("[fit] plan: %s; %.2f GB%s, predicted KL %.4f (%s)\n", g_info.plan,
            (double)cost[0] / 1e9, k->n_devices > 1 ? " + GPU" : "", loss, g_info.sensitivity);
     /* A temp name of its own in the cache directory, so two runs planning
      * the same file at once never write into each other's. */
-    char tmp[1200];
+    char tmp[1500];
     int fd = -1;
     snprintf(tmp, sizeof(tmp), "%s.tmp-XXXXXX", out);
     if (xtc_fs_mkstemp(tmp, &fd) != XTC_OK) {
@@ -251,7 +331,7 @@ static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const 
     }
     (void)xtc_fs_close(fd);
     FitWriteOptions wo = { a->model_path, tmp, imat, g_info.sensitivity, k, a->num_threads };
-    if (fit_write(&wo, &it) != 0) goto done;
+    if (fit_write(&wo, it) != 0) goto done;
     if (xtc_fs_rename(tmp, out) != XTC_OK) {
         fprintf(stderr, "Error: --fit: cannot move %s to %s\n", tmp, out);
         (void)xtc_fs_unlink(tmp);
@@ -260,11 +340,140 @@ static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const 
     rc = 0;
 done:
     imat_free(&im);
-    fit_items_free(&it);
     return rc;
 }
 
 /* ── The mode ────────────────────────────────────────────────────────── */
+
+/* --fit auto: each device's budget rounded down to its step
+ * (fit_budget_step), so starts whose free memory differs by less than a
+ * step plan for the same bytes and share one cache file.  delta -1 or +1:
+ * one step lower or higher on every device that has one (the cache
+ * lookup's neighbours).  0, -1 when a budget is below the cheapest plan
+ * (with a message), or 1 when delta asks for a step no device has. */
+static int round_auto(FitKey *k, const uint64_t measured[2], const FitItems *it, int delta) {
+    uint64_t lo[2], hi[2];
+    fit_items_bounds(it, lo, hi);
+    int moved = 0;
+    for (int d = 0; d < k->n_devices; d++) {
+        int j = fit_budget_step(measured[d], lo[d], hi[d]);
+        if (j < 0) {
+            const char *what = d || k->target == FIT_TARGET_VRAM ? "VRAM" : "RAM";
+            fprintf(stderr,
+                    "Error: --fit auto: the budget of %.1f MB (free %s less the run's KV, "
+                    "scratch and a margin) is %.1f MB below the smallest plan\n",
+                    (double)measured[d] / 1e6, what, (double)(lo[d] - measured[d]) / 1e6);
+            return -1;
+        }
+        if ((delta < 0 && j > 0) || (delta > 0 && j < FIT_AUTO_STEPS)) {
+            j += delta;
+            moved = 1;
+        }
+        k->budget[d] = fit_step_budget(j, lo[d], hi[d]);
+        if (!delta)
+            printf("[fit] %s %.1f MB, step %d of %d: plans for %.1f MB (smallest plan %.1f MB, "
+                   "largest %.1f MB)\n",
+                   d ? "GPU budget" : "budget", (double)measured[d] / 1e6, j, FIT_AUTO_STEPS,
+                   (double)k->budget[d] / 1e6, (double)lo[d] / 1e6, (double)hi[d] / 1e6);
+    }
+    return delta && !moved ? 1 : 0;
+}
+
+/* The cache file's name: what a person tells plans apart by (the source,
+ * the target, the codes, the budget), then the key, which alone decides a
+ * hit. */
+static void cache_name(char *out, size_t cap, const char *dir, const CliArgs *a, const FitKey *k) {
+    char base[65];
+    const char *p = a->model_path;
+    size_t len = strlen(p);
+    while (len > 1 && p[len - 1] == '/') len--;
+    size_t start = len;
+    while (start > 0 && p[start - 1] != '/') start--;
+    size_t n = 0;
+    for (size_t i = start; i < len && n + 1 < sizeof(base); i++) {
+        char c = p[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                 c == '.' || c == '-' || c == '_';
+        base[n++] = ok ? c : '_';
+    }
+    base[n] = '\0';
+    if (n > 5 && strcmp(base + n - 5, ".gguf") == 0) base[n - 5] = '\0';
+    snprintf(out, cap, "%s/fit-%s-%s-%s-%lluMB-%016llx.gguf", dir, base, fit_target_name(k->target),
+             k->codes, (unsigned long long)((k->budget[0] + k->budget[1]) / 1000000),
+             (unsigned long long)fit_cache_key(k));
+}
+
+/* --fit auto with no file for its own step: a start whose free memory
+ * sits near a step's edge takes the plan of the step above when that file
+ * is within its measured budget (the plan's cost is in the file), else the
+ * step below's, which always fits, instead of writing a second file. */
+static void neighbour(const CliArgs *a, const char *dir, const uint64_t measured[2],
+                      const FitItems *it, FitKey *k, char *out, size_t cap) {
+    for (int delta = 1; delta >= -1; delta -= 2) {
+        FitKey n = *k;
+        char path[1400];
+        FitFileInfo info;
+        if (round_auto(&n, measured, it, delta) != 0) continue;
+        cache_name(path, sizeof(path), dir, a, &n);
+        if (fit_file_check(path, fit_cache_key(&n), &info) != 0) continue;
+        if (info.cost[0] > measured[0] || (k->n_devices > 1 && info.cost[1] > measured[1]))
+            continue;
+        *k = n;
+        snprintf(out, cap, "%s", path);
+        return;
+    }
+}
+
+/* The importance matrix: --fit-imatrix, else one measured on the built-in
+ * text, cached beside the plans by source and FIT_QUANT_VERSION (which
+ * covers the text and the forward pass that measures it).  0, or -1. */
+static int imatrix_path(const CliArgs *a, const char *dir, uint64_t src_id, char *out, size_t cap,
+                        ThreadPool *tp) {
+    if (a->fit_imatrix) {
+        snprintf(out, cap, "%s", a->fit_imatrix);
+        return 0;
+    }
+    snprintf(out, cap, "%s/imatrix-%016llx-v%d.gguf", dir, (unsigned long long)src_id,
+             FIT_QUANT_VERSION);
+    if (file_exists(out) || collect_imatrix(a->model_path, out, tp) == 0) return 0;
+    fprintf(stderr, "Error: --fit: could not measure an importance matrix (give one with "
+                    "--fit-imatrix)\n");
+    return -1;
+}
+
+/* The flags' target and codes into k.  0, or -1 with a message. */
+static int key_flags(const CliArgs *a, FitKey *k) {
+    k->target = a->fit_target ? fit_target_parse(a->fit_target) : FIT_TARGET_RAM;
+    snprintf(k->codes, sizeof(k->codes), "%s", a->fit_codes ? a->fit_codes : "kquant");
+    if (k->target < 0) {
+        fprintf(stderr, "Error: --fit-target %s: ram, vram or disk\n", a->fit_target);
+        return -1;
+    }
+    int types[FIT_MAX_OPTIONS];
+    if (fit_codes_types(k->codes, types) < 0) {
+        fprintf(stderr, "Error: --fit-codes %s: one of %s\n", k->codes, fit_codes_list());
+        return -1;
+    }
+    return 0;
+}
+
+/* A cached file for the key, checked (fit_file_check): 1 when it is used,
+ * 0 when there is none, or it was damaged and is removed to be rebuilt. */
+static int cache_hit(const char *out, const FitKey *k) {
+    static FitFileInfo info;
+    int r = fit_file_check(out, fit_cache_key(k), &info);
+    if (r == -2) {
+        printf("[fit] %s is unusable (%s): rebuilding it\n", out, info.why);
+        (void)xtc_fs_unlink(out);
+        return 0;
+    }
+    if (r != 0) return 0;
+    g_info.cached = 1;
+    g_info.sensitivity = info.sensitivity;
+    touch(out);
+    printf("[fit] cached: %s\n", out);
+    return 1;
+}
 
 int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
     if (!a->fit) return 0;
@@ -273,20 +482,18 @@ int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
     if (src_model_open(&m, a->model_path) != TN_OK) return -1;
     FitKey k;
     memset(&k, 0, sizeof(k));
+    FitItems it;
+    memset(&it, 0, sizeof(it));
     int rc = -1;
-    k.target = a->fit_target ? fit_target_parse(a->fit_target) : FIT_TARGET_RAM;
-    snprintf(k.codes, sizeof(k.codes), "%s", a->fit_codes ? a->fit_codes : "kquant");
-    if (k.target < 0) {
-        fprintf(stderr, "Error: --fit-target %s: ram, vram or disk\n", a->fit_target);
+    if (key_flags(a, &k) != 0 || source_ok(m, a->model_path) != 0 || budget_of(a, m, &k) != 0)
         goto done;
-    }
-    int types[FIT_MAX_OPTIONS];
-    if (fit_codes_types(k.codes, types) < 0) {
-        fprintf(stderr, "Error: --fit-codes %s: one of %s\n", k.codes, fit_codes_list());
-        goto done;
-    }
-    if (source_ok(m, a->model_path) != 0 || budget_of(a, m, &k) != 0) goto done;
-    char dir[1024], out[1100], imat[1100];
+    /* The items come before the key: an auto budget is rounded by their
+     * prices.  Building them is cheap; their losses are the costly part. */
+    if (fit_items_build(&it, m, k.codes, k.target, k.gpu_from) != 0) goto done;
+    int is_auto = strcmp(a->fit, "auto") == 0;
+    uint64_t measured[2] = { k.budget[0], k.budget[1] };
+    if (is_auto && round_auto(&k, measured, &it, 0) != 0) goto done;
+    char dir[1024], out[1400], imat[1100];
     if (cache_dir(a, dir, sizeof(dir)) != 0) {
         fprintf(stderr, "Error: --fit: no cache directory (--fit-cache DIR)\n");
         goto done;
@@ -294,36 +501,28 @@ int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
     k.src_id = src_model_id(m);
     if (fit_files_id(a->fit_sens, &k.sens_id) != 0) goto done;
     k.imatrix_id = file_id(a->fit_imatrix);
-    snprintf(out, sizeof(out), "%s/fit-%016llx.gguf", dir, (unsigned long long)fit_cache_key(&k));
+    cache_name(out, sizeof(out), dir, a, &k);
+    if (is_auto && !file_exists(out)) neighbour(a, dir, measured, &it, &k, out, sizeof(out));
     snprintf(g_info.source, sizeof(g_info.source), "%s", a->model_path);
     snprintf(g_info.file, sizeof(g_info.file), "%s", out);
     g_info.on = 1;
     g_info.target = fit_target_name(k.target);
     g_info.codes = a->fit_codes ? a->fit_codes : "kquant";
-    g_info.sensitivity = a->fit_sens ? "lookatmyquant" : "proxy";
-    if (file_exists(out)) {
-        g_info.cached = 1;
-        printf("[fit] cached: %s\n", out);
-        rc = 0;
-        goto done;
-    }
-    /* The importance matrix: given, cached beside the plans by source, or
-     * measured now. */
-    const char *im = a->fit_imatrix;
-    if (!im) {
-        snprintf(imat, sizeof(imat), "%s/imatrix-%016llx.gguf", dir, (unsigned long long)k.src_id);
-        if (!file_exists(imat) && collect_imatrix(a->model_path, imat, tp) != 0) {
-            fprintf(stderr, "Error: --fit: could not measure an importance matrix (give one with "
-                            "--fit-imatrix)\n");
+    if (!cache_hit(out, &k)) {
+        FitPaths fp = { imat, out };
+        if (imatrix_path(a, dir, k.src_id, imat, sizeof(imat), tp) != 0 ||
+            plan_and_write(a, m, &k, &fp, &it, tp) != 0)
             goto done;
-        }
-        im = imat;
+        g_info.seconds = (double)xtc_clock_mono() / 1e9 - t0;
+        printf("[fit] wrote %s in %.1f s\n", out, g_info.seconds);
     }
-    if (plan_and_write(a, m, &k, im, out, tp) != 0) goto done;
-    g_info.seconds = (double)xtc_clock_mono() / 1e9 - t0;
-    printf("[fit] wrote %s in %.1f s\n", out, g_info.seconds);
+    uint64_t cap = a->fit_cache_mb > 0 ? (uint64_t)a->fit_cache_mb << 20
+                                       : (uint64_t)src_model_bytes(m) * FIT_CACHE_SOURCES;
+    g_info.cache_mb = (long long)(cap >> 20);
+    evict(dir, out, cap);
     rc = 0;
 done:
+    fit_items_free(&it);
     src_model_close(m);
     if (rc == 0) {
         a->model_path = g_info.file;

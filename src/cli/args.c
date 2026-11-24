@@ -86,6 +86,8 @@ void print_usage(const char *prog_name) {
     printf("                      is cached and reused (docs/QUANTIZE.md)\n");
     printf("  --fit-target ram|vram|disk  What the budget counts (default ram: resident bytes)\n");
     printf("  --fit-cache <dir>   Where fitted files go (default $XDG_CACHE_HOME/davros/fit)\n");
+    printf("  --fit-cache-mb <N>  MiB the fitted files in the cache may take; the least\n");
+    printf("                      recently used go first (default 4x the source)\n");
     printf("  --fit-sens <json>   LookAtMyQuant measurement file(s), comma-separated, instead\n");
     printf("                      of davros's proxy for the tensors they cover\n");
     printf("  --fit-imatrix <f>   Importance matrix for the fit (default: measured at load on\n");
@@ -433,6 +435,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->imatrix_out = NULL;
     args->fit = args->fit_target = args->fit_cache = NULL;
     args->fit_sens = args->fit_imatrix = args->fit_codes = NULL;
+    args->fit_cache_mb = 0;
     args->verbose = false;
     args->log_level = XTC_LOG_INFO;
     args->seed = -1;
@@ -605,6 +608,12 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->fit_target = argv[++i];
         } else if (strcmp(argv[i], "--fit-cache") == 0 && i + 1 < argc) {
             args->fit_cache = argv[++i];
+        } else if (strcmp(argv[i], "--fit-cache-mb") == 0 && i + 1 < argc) {
+            args->fit_cache_mb = atoi(argv[++i]);
+            if (args->fit_cache_mb < 1) {
+                fprintf(stderr, "Error: --fit-cache-mb must be >= 1\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
         } else if (strcmp(argv[i], "--fit-sens") == 0 && i + 1 < argc) {
             args->fit_sens = argv[++i];
         } else if (strcmp(argv[i], "--fit-imatrix") == 0 && i + 1 < argc) {

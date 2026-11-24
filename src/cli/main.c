@@ -1431,6 +1431,7 @@ int main(int argc, char **argv) {
                 sf->file = fi->file;
                 sf->plan = fi->plan;
                 sf->seconds = fi->seconds;
+                sf->cache_mb = fi->cache_mb;
             }
         }
         if (args.ui_title) api_ctx.server_config.ui_title = strdup(args.ui_title);

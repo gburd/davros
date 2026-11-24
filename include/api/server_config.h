@@ -95,6 +95,7 @@ typedef struct {
         int         on, cached, approximate;
         const char *budget, *target, *codes, *sensitivity, *source, *file, *plan;
         double      seconds;
+        long long   cache_mb;
     } fit;
     char            *ui_title;  /* --ui-title: web UI brand name (default "davros") */
     int              ui_logo;   /* --ui-logo: 0 = ascii block wordmark of ui_title (default), 1 = text */

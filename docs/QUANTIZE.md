@@ -107,6 +107,7 @@ quantized source is refused (requantizing compounds the error).
 | `--fit auto\|SIZE` | the budget: `6GB`, `6000MB`, `5.5GiB`, a byte count; or `auto` |
 | `--fit-target ram\|vram\|disk` | what the budget counts: resident bytes in RAM (default), on the GPU, or the file's bytes |
 | `--fit-cache DIR` | where fitted files go (default `$XDG_CACHE_HOME/davros/fit`, else `~/.cache/davros/fit`) |
+| `--fit-cache-mb N` | MiB the fitted files in the cache may take, least recently used evicted first (default 4x the source) |
 | `--fit-sens FILE[,FILE]` | LookAtMyQuant measurement files (`compiler.py measure` or `gguf_compiler.py measure`) for the tensors they cover |
 | `--fit-imatrix FILE` | the importance matrix; by default one is measured at load on a built-in text and cached beside the plans |
 | `--fit-codes kquant\|trellis\|all` | the types to choose from: `kquant` Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, F16 (Q4_0..Q5_1 for rows that are not whole 256-blocks); `trellis` and `all` (the same) add TR2, TR3 and TR4 for the projections that run on the CPU: the trellis codes decode on the CPU only and 3-4x slower than the K-quants |
@@ -136,13 +137,32 @@ each type, times a per-role and per-depth prior fitted from LookAtMyQuant's
 SmolLM2-360M measurements (`tools/fit_priors.py`). The proxy quantizes every
 tensor at every type once, on all CPU threads.
 
-The cache file is named by a hash of the source's identity, the budget,
-the target, the code family, the sensitivity file, the importance matrix and
-the quantizer version, and is renamed into place only when complete. The plan
-is stored in the file's `davros.fit.*` keys. `GET /v1/config` reports it as
-`features.fit`: `budget`, `target`, `codes`, `sensitivity` (`proxy`,
-`lookatmyquant`, or `lookatmyquant+proxy`), `approximate`, `source`, `file`,
-`cached`, `plan` (tensors per type) and `seconds`.
+The cache file is named for the source, the target, the codes and the
+budget (`fit-SmolLM2-1.7B-Instruct-ram-kquant-1100MB-<key>.gguf`); the key,
+a hash of the source's identity, the budget, the target, the devices, the
+code family, the sensitivity files, the importance matrix and the quantizer
+version, alone decides a hit. A file is renamed into place only when
+complete, and checked before use (a GGUF whose tensors span the file, with
+this version's `davros.fit.key`); a damaged one is rebuilt with a `[fit]
+... unusable` line. The plan is stored in the file's `davros.fit.*` keys.
+
+`--fit auto`'s budget moves with free RAM, so it is rounded down to one of
+16 steps between the smallest and the largest plan, and a start whose
+budget lands in a step with no file of its own takes the file of the step
+above when that plan's cost fits, or of the step below. With ample room the
+plan is the largest one, whatever the free RAM. In RAM and VRAM the plan
+offers F16 only to rows Q8_0 does not fit, so a BF16 source is not rewritten
+at the same size (`--fit-target disk` keeps F16).
+
+`--fit-cache-mb N` caps what the fitted files in the cache take (default 4x
+the source); after each start the least recently used go first, never the
+one in use, each with a `[fit] evicted` line. The imatrix measured at load
+is cached as `imatrix-<source>-v<version>.gguf`, written through a temp file.
+
+`GET /v1/config` reports the fit as `features.fit`: `budget`, `target`,
+`codes`, `sensitivity` (`proxy`, `lookatmyquant`, or `lookatmyquant+proxy`;
+for a cached file, what the file holds), `approximate`, `source`, `file`,
+`cached`, `plan` (tensors per type), `seconds` and `cache_mb`.
 
 Measured quality against llama.cpp's stock mixes at the same file size:
 `docs/reports/fit-2026-11-23.md`.
