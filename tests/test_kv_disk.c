@@ -15,7 +15,7 @@
  *   - a temp file older than an hour (a crashed writer's) is removed at
  *     scan; a younger one counts toward the budget;
  *   - two stores on one directory: each sees the other's checkpoints, and
- *     the budget covers both;
+ *     the budget covers both, also when both write at once;
  *   - a checkpoint matches only under its request key (adapter, salt), and
  *     only a model of the same file identity and RoPE settings; steered KV
  *     has no disk key;
@@ -24,6 +24,8 @@
 #include "test_harness.h"
 #include "kv_cache/kv_disk.h"
 #include "kv_cache/kvstore.h"
+
+#include <xtc_inject.h>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -445,6 +447,38 @@ static void test_two_stores(void) {
     clear_dir();
 }
 
+/* The davros.kv_disk.put hook: store g_racer writes its own checkpoint
+ * while the hooked store is between its budget check and its write. */
+static KvDisk *g_racer;
+static void race_put(const char *name, void *ud) {
+    (void)name;
+    KvDisk *b = g_racer;
+    g_racer = NULL;   /* b's own put passes the same point */
+    if (b) TEST_ASSERT(put(b, (const KvDiskModel *)ud, 300, 64, 3) == 0, "b writes meanwhile");
+}
+
+static void test_concurrent_writers(void) {
+    KvDiskModel m = model(7);
+    size_t one = 64 * kv_disk_bytes_per_pos(&m) + 512;
+    KvDisk *a = NULL, *b = NULL;
+    TEST_ASSERT(kv_disk_open(&a, g_dir, 2 * one, &m) == 0 && kv_disk_open(&b, g_dir, 2 * one, &m) == 0,
+                "two stores, room for two files");
+    fill(11, 64);
+    TEST_ASSERT(put(a, &m, 100, 64, 1) == 0, "a writes one");
+    nap();
+    g_racer = b;
+    TEST_ASSERT(xtc_inject_attach("davros.kv_disk.put", race_put, &m) == XTC_OK, "attach");
+    TEST_ASSERT(put(a, &m, 200, 64, 2) == 0, "a writes a second, b a third at the same time");
+    (void)xtc_inject_detach("davros.kv_disk.put");
+    TEST_ASSERT_EQ(files(), 2, "the directory is back within the budget after both writes");
+    int id;
+    TEST_ASSERT(kv_disk_match_tokens(a, 0, (int[]){ 200 }, 1, MAXSEQ, &id) == 1,
+                "the writer kept the file it just wrote");
+    kv_disk_close(a);
+    kv_disk_close(b);
+    clear_dir();
+}
+
 static void test_keys(void) {
     Config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -523,6 +557,7 @@ int main(void) {
     test_not_files();
     test_temp_files();
     test_two_stores();
+    test_concurrent_writers();
     test_keys();
     test_inflight_cap();
     rmdir(g_dir);

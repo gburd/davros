@@ -8,6 +8,7 @@
 #include <xtc.h>
 #include <xtc_aio.h>
 #include <xtc_fs.h>
+#include <xtc_inject.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -449,11 +450,13 @@ static void remove_at(KvDisk *d, int i) {
     d->n--;
 }
 
-/* The entry to evict: the lowest decayed hit score, the oldest on a tie. */
-static int eviction_victim(const KvDisk *d, int64_t now_s) {
+/* The entry to evict other than the file named keep (NULL: none): the
+ * lowest decayed hit score, the oldest on a tie. */
+static int eviction_victim(const KvDisk *d, int64_t now_s, const char *keep) {
     int v = -1;
     double vs = 0;
     for (int i = 0; i < d->n; i++) {
+        if (keep && strcmp(d->e[i].name, keep) == 0) continue;
         double s = decayed(&d->e[i], now_s);
         if (v < 0 || s < vs || (s == vs && d->e[i].created_s < d->e[v].created_s)) { v = i; vs = s; }
     }
@@ -483,7 +486,7 @@ static int make_room(KvDisk *d, const KvDiskCkpt *c, uint64_t bytes, int64_t now
     }
     if (bytes > d->budget) return -1;
     while (total_bytes(d) + bytes > d->budget) {
-        int v = eviction_victim(d, now_s);
+        int v = eviction_victim(d, now_s, NULL);
         if (v < 0) return -1;
         remove_at(d, v);
         d->st.evictions++;
@@ -555,18 +558,22 @@ int kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s) {
     ckpt_name(d, c, name, sizeof(name));
     for (int i = 0; i < d->n; i++)   /* the same key: replaced by the rename */
         if (strcmp(d->e[i].name, name) == 0) { entry_free(&d->e[i]); d->e[i] = d->e[--d->n]; break; }
+    XTC_INJECTION_POINT("davros.kv_disk.put");   /* tests: another store writes meanwhile */
     if (write_file(d, c, name, now_s) != 0) return -1;
     d->st.writes++;
-    /* Index the new file here and take the directory's mtime, so this
-     * store's own writes and evictions cost no rescan (another store's
-     * still do: they move the mtime again).
-     * shortcut: a file another store renames in between these two steps is
-     * not seen until the directory changes again; upgrade to a rescan
-     * counter in the directory if stores sharing one get busy. */
-    KvDiskEntry e;
-    if (scan_one(d, name, &e) > 0 && index_push(d, &e) != 0) entry_free(&e);
-    xtc_fs_stat_t st = XTC_FS_STAT_INIT;
-    d->dir_mtime = xtc_fs_stat(d->dir, &st) == XTC_OK ? st.mtime_ns : -1;
+    /* Another store sharing the directory may have written while this one
+     * did, each having seen room for its own file only: rescan and evict
+     * (never the file just written) until the directory fits again. The
+     * rescan reads headers and token lists, small next to the payload
+     * just written. */
+    d->dir_mtime = -1;
+    if (refresh(d) != 0) return 0;
+    while (total_bytes(d) > d->budget) {
+        int v = eviction_victim(d, now_s, name);
+        if (v < 0) break;
+        remove_at(d, v);
+        d->st.evictions++;
+    }
     return 0;
 }
 
