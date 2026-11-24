@@ -821,9 +821,13 @@ and a placement planner decides which device runs which layers and which rows.
     and CUDA, batch invariant, greedy text equal to the CPU's on every device tested; the CPU
     decode is 21-31% faster (one 64-bit load per chunk, two rows a pass): SmolLM2-1.7B TR3 12.7
     tok/s on the i7-12800H against 34.0 for Q3_K_M. RTX 3070 Ti GPU step time, one row: TR3 10.6
-    ms Vulkan, 12.3 CUDA, against 8.7 and 7.2 for Q3_K_M. Open: served throughput and prefill on a
-    fast GPU (an L4 run is under way), the NVK trap on the GTX 1050 Ti, CUDA's F16 copies of
-    trellis weights (up to 5x the weight bytes), AVX-512, and LookAtMyQuant's published files.))
+    ms Vulkan, 12.3 CUDA, against 8.7 and 7.2 for Q3_K_M. On an L4
+    ([report](reports/trellis-gpu-l4-2026-11-24.md)), SmolLM2-1.7B served output tok/s c1/c4/c16:
+    TR3 Vulkan 100/245/356 and CUDA 98/252/466 against Q3_K_M 116/260/447 and 118/264/523, so TR3
+    serves 80% (Vulkan) and 89% (CUDA) of Q3_K_M at c16; a 512-token prefill takes 93/65 ms against
+    74/57; CUDA and Vulkan correct on sm_89, Qwen3 included. Open: the NVK trap on the GTX 1050 Ti,
+    CUDA's F16 copies of trellis weights (up to 5x the weight bytes), AVX-512, and LookAtMyQuant's
+    published files.))
     (**2026-11-24, step 2 done**: `--fit auto|SIZE` quantizes a GGUF or Hugging Face source at
     load to fit RAM or VRAM after KV, scratch and a 10% margin, caches the result (keyed on a
     budget step, the source, codes, sensitivity files and the quantizer version; checked before
