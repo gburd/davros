@@ -72,6 +72,13 @@ static void test_sizes(void) {
     TEST_ASSERT(fit_parse_size("800MiB", &v) == 0 && v == 800LL << 20, "800MiB");
     TEST_ASSERT(fit_parse_size("270590336", &v) == 0 && v == 270590336LL, "bytes");
     TEST_ASSERT(fit_parse_size("5.5GiB", &v) == 0 && v == (int64_t)(5.5 * 1073741824.0), "5.5GiB");
+    TEST_ASSERT(fit_parse_size("6gb", &v) == 0 && v == 6000000000LL &&
+                    fit_parse_size("6G", &v) == 0 && fit_parse_size("800mib", &v) == 0 &&
+                    v == 800LL << 20,
+                "units in any case");
+    TEST_ASSERT(fit_parse_size("0x10", &v) != 0 && fit_parse_size("1e3", &v) != 0 &&
+                    fit_parse_size("1.2.3GB", &v) != 0,
+                "no hex, no exponent");
     TEST_ASSERT(fit_parse_size("6TB", &v) != 0 && fit_parse_size("GB", &v) != 0 &&
                     fit_parse_size("-1GB", &v) != 0 && fit_parse_size("auto", &v) != 0,
                 "bad sizes");

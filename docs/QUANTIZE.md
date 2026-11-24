@@ -104,7 +104,7 @@ quantized source is refused (requantizing compounds the error).
 
 | Option | Meaning |
 |---|---|
-| `--fit auto\|SIZE` | the budget: `6GB`, `6000MB`, `5.5GiB`, a byte count; or `auto` |
+| `--fit auto\|SIZE` | the budget: `6GB`, `6gb`, `6G`, `6000MB`, `5.5GiB`, a byte count; or `auto` |
 | `--fit-target ram\|vram\|disk` | what the budget counts: resident bytes in RAM (default), on the GPU, or the file's bytes |
 | `--fit-cache DIR` | where fitted files go (default `$XDG_CACHE_HOME/davros/fit`, else `~/.cache/davros/fit`) |
 | `--fit-cache-mb N` | MiB the fitted files in the cache may take, least recently used evicted first (default 4x the source) |

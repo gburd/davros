@@ -22,7 +22,7 @@
 #include <xtc.h>
 #include <xtc_fs.h>
 
-#include "core/compat.h" /* strtok_r on MSVC */
+#include "core/compat.h" /* strtok_r, strcasecmp on MSVC */
 
 /* ── Options and prices ──────────────────────────────────────────────── */
 
@@ -90,7 +90,14 @@ const char *fit_target_name(int t) {
 int fit_parse_size(const char *s, int64_t *out) {
     char *end = NULL;
     if (!s || !isdigit((unsigned char)s[0])) return -1;
+    /* Digits and one decimal point only: strtod would also take hex
+     * ("0x10") and exponents ("1e3"). */
+    size_t n = 0;
+    int dots = 0;
+    while (isdigit((unsigned char)s[n]) || (s[n] == '.' && !dots++)) n++;
     double v = strtod(s, &end);
+    if (end != s + n) return -1;
+    /* Units in any case: 6gb, 6G and 6GB are the same. */
     static const struct {
         const char *u;
         double m;
@@ -100,7 +107,7 @@ int fit_parse_size(const char *s, int64_t *out) {
         { "B", 1 },           { "", 1 },
     };
     for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); i++)
-        if (strcmp(end, units[i].u) == 0 && v > 0 && v * units[i].m < 9.0e18) {
+        if (strcasecmp(end, units[i].u) == 0 && v > 0 && v * units[i].m < 9.0e18) {
             *out = (int64_t)(v * units[i].m);
             return 0;
         }
@@ -557,8 +564,7 @@ int fit_write(const FitWriteOptions *o, const FitItems *it) {
 
 /* ── --fit-show ──────────────────────────────────────────────────────── */
 
-static void show_key(const GGUFHeader *h, const GGUFMeta *m) {
-    (void)h;
+static void show_key(const GGUFMeta *m) {
     switch (m->val_type) {
     case GGUF_VAL_STRING:
         printf("  %-28s %s\n", m->key, m->val.string.str);
@@ -588,7 +594,7 @@ int fit_show(const char *path) {
     }
     printf("%s\n", path);
     for (uint64_t i = 0; i < h->n_meta; i++)
-        if (strncmp(h->meta[i].key, "davros.fit.", 11) == 0) show_key(h, &h->meta[i]);
+        if (strncmp(h->meta[i].key, "davros.fit.", 11) == 0) show_key(&h->meta[i]);
     /* Tensors per type, then each quantized tensor's type. */
     /* Slot 64: DV_TRELLIS, whatever its k. */
     uint64_t bytes[65] = { 0 }, count[65] = { 0 };
