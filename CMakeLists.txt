@@ -837,7 +837,7 @@ if(ENABLE_TESTS)
     endif()
     # The CUDA tests drive cu_model directly, likewise.
     if(DAVROS_CUDA)
-        foreach(CU_TEST test_cu_model test_cu_prefill)
+        foreach(CU_TEST test_cu_model test_cu_ops test_cu_prefill)
             target_sources(${CU_TEST} PRIVATE src/cuda/cu_backend.c src/cuda/cu_model.c
                            $<TARGET_OBJECTS:davros-cuda-kernels>)
             target_compile_definitions(${CU_TEST} PRIVATE DAVROS_HAS_CUDA)

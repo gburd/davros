@@ -1,0 +1,347 @@
+/*
+ * tests/test_cu_ops.c: the CUDA module's GEMV and attention kernels on
+ * synthetic data, without a model (2026-11-24). Needs a CUDA build (make
+ * CUDA=1) and an NVIDIA GPU; skipped otherwise. DAVROS_CU_DEVICE=n picks
+ * a device. Checked:
+ *   1. the Q8_0 GEMV (cu_gemv_q8) at every row count 1..16, on dp4a and
+ *      on int8 tensor cores (compute 8.0 on): every row has the bits of
+ *      the dp4a kernel's one-row result, with acc set too, and the
+ *      one-row result is within float rounding of a double reference;
+ *      d = 200 and 40 blocks per row are not multiples of the kernels'
+ *      tiles;
+ *   2. prompt attention on tensor cores (cu_attention_rows) at head
+ *      widths 64 and 128 against a double reference and against the
+ *      one-row kernel (cu_attention), for runs whose context is not a
+ *      multiple of the 64-position tile and a run split in three blocks;
+ *   3. the one-row kernel, unsplit and split (64-position chunks), at
+ *      head widths 64, 128 and 256, against the double reference.
+ * The KV cache has two slots and two layers and the rows use slot 1,
+ * layer 1, so the cache offsets are exercised.
+ */
+#include "test_harness.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(DAVROS_HAS_CUDA)
+#include "backend/to_q8_0.h"
+#include "cuda/cu_kernels.h"
+
+#include <cuda_runtime_api.h>
+
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "protect_shadow_gap=0"; }   /* see test_cu_model.c */
+
+/* Relative L2 bound for attention through F16 operands (Q, P rounded to
+ * F16 on the tensor cores): test_cu_model's GEMM_MAX_REL. */
+#define ATTN_MAX_REL 1e-2
+/* The one-row kernel works in F32 on F16 K and V. */
+#define ATTN1_MAX_REL 1e-4
+
+static uint64_t g_rng = 0x9e3779b97f4a7c15ull;
+
+/* Uniform in [-1, 1). */
+static float frand(void) {
+    g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17;
+    return (float)((g_rng >> 11) * (1.0 / 9007199254740992.0)) * 2.0f - 1.0f;
+}
+
+static float half_bits_to_float(uint16_t h) {
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ffu, u;
+    if (e == 0) {
+        float f = ldexpf((float)m, -24);
+        return s ? -f : f;
+    }
+    u = e == 31 ? s | 0x7f800000u | (m << 13) : s | ((e + 112) << 23) | (m << 13);
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static void *dev_copy(const void *h, size_t bytes) {
+    void *p = NULL;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) return NULL;
+    if (h && cudaMemcpy(p, h, bytes, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(p); return NULL; }
+    return p;
+}
+
+static double rel_l2(const float *a, const double *b, size_t n) {
+    double num = 0, den = 0;
+    for (size_t i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += b[i] * b[i]; }
+    return sqrt(num / (den > 0 ? den : 1));
+}
+
+static double rel_l2f(const float *a, const float *b, size_t n) {
+    double num = 0, den = 0;
+    for (size_t i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
+    return sqrt(num / (den > 0 ? den : 1));
+}
+
+/* ── Part 1: the Q8_0 GEMV ─────────────────────────────────────────────── */
+
+enum { GN = 1280, GD = 200, GR = 16 };
+
+/* out [rows][GD] of the GEMV over the first rows of x [GR][GN]: the
+ * activations quantized for exactly those rows (their layout depends on
+ * the row count). Returns 0 or -1. */
+static int gemv_rows(const void *w, const float *x_d, void *xq_d, float *out_d, float *out, int rows, int acc) {
+    if (cu_quant_q8(NULL, x_d, xq_d, GN, rows) != 0) return -1;
+    if (cu_gemv_q8(NULL, w, xq_d, out_d, GN, GD, rows, acc) != 0) return -1;
+    return cudaMemcpy(out, out_d, (size_t)rows * GD * 4, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
+}
+
+/* The double reference of one row: dequantized weights times the row's
+ * activations as cu_quant_q8 rounds them (amax / 127 per block). */
+static void gemv_ref(const int8_t *wq, const uint16_t *ws, const float *x, double *ref) {
+    for (int j = 0; j < GD; j++) {
+        double s = 0;
+        for (int b = 0; b < GN / 32; b++) {
+            float amax = 0;
+            for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(x[b * 32 + i]));
+            float id = amax > 0 ? 127.0f / amax : 0.0f, dx = amax / 127.0f;
+            double t = 0;
+            for (int i = 0; i < 32; i++) {
+                float v = x[b * 32 + i] * id;
+                int qx = (int)nearbyintf(v);
+                if (qx > 127) qx = 127;
+                if (qx < -127) qx = -127;
+                t += (double)wq[(size_t)j * GN + b * 32 + i] * qx;
+            }
+            s += t * half_bits_to_float(ws[(size_t)j * (GN / 32) + b]) * dx;
+        }
+        ref[j] = s;
+    }
+}
+
+static void gemv_parts(void) {
+    size_t wbytes = (size_t)GD * GN + (size_t)GD * (GN / 32) * 2;
+    unsigned char *wh = (unsigned char *)malloc(wbytes);
+    float *x = (float *)malloc((size_t)GR * GN * 4), *one = (float *)malloc((size_t)GR * GD * 4);
+    float *out = (float *)malloc((size_t)GR * GD * 4);
+    double *ref = (double *)malloc((size_t)GD * sizeof(double));
+    int8_t *wq = (int8_t *)wh;
+    uint16_t *ws = (uint16_t *)(wh + (size_t)GD * GN);
+    for (size_t i = 0; i < (size_t)GD * GN; i++) wq[i] = (int8_t)(int)(frand() * 127.0f);
+    for (size_t i = 0; i < (size_t)GD * (GN / 32); i++) ws[i] = dv_float_to_half(0.002f + 0.001f * frand());
+    for (size_t i = 0; i < (size_t)GR * GN; i++) x[i] = frand() * (1.0f + (float)(i % 7));
+    void *w_d = dev_copy(wh, wbytes);
+    float *x_d = (float *)dev_copy(x, (size_t)GR * GN * 4), *out_d = (float *)dev_copy(NULL, (size_t)GR * GD * 4);
+    void *xq_d = dev_copy(NULL, (size_t)GR * GN + (size_t)GR * (GN / 32) * 4);
+    TEST_ASSERT(w_d && x_d && out_d && xq_d, "GEMV buffers on the device");
+    if (!w_d || !x_d || !out_d || !xq_d) goto done;
+
+    /* The baseline: each row alone on dp4a. */
+    int prev = cu_gemv_q8_mma_rows(0);
+    for (int k = 0; k < GR; k++) {
+        int ok = cu_quant_q8(NULL, x_d + (size_t)k * GN, xq_d, GN, 1) == 0 &&
+                 cu_gemv_q8(NULL, w_d, xq_d, out_d, GN, GD, 1, 0) == 0 &&
+                 cudaMemcpy(one + (size_t)k * GD, out_d, GD * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        TEST_ASSERT(ok, "one-row dp4a GEMV");
+    }
+    double worst = 0;
+    for (int k = 0; k < GR; k++) {
+        gemv_ref(wq, ws, x + (size_t)k * GN, ref);
+        double e = rel_l2(one + (size_t)k * GD, ref, GD);
+        if (e > worst) worst = e;
+    }
+    printf("  Q8_0 GEMV one row vs the double reference: relative L2 %.2e\n", worst);
+    TEST_ASSERT(worst < 1e-5, "Q8_0 GEMV matches the double reference");
+
+    /* Every row count on each kernel: the baseline's bits. */
+    cu_gemv_q8_mma_rows(1);
+    int have_mma = cu_gemv_q8_mma_rows(-1) == 1;
+    for (int mode = 0; mode < 1 + have_mma; mode++) {
+        cu_gemv_q8_mma_rows(mode ? 1 : 0);
+        int same = 0, total = 0;
+        for (int r = 1; r <= GR; r++) {
+            TEST_ASSERT(gemv_rows(w_d, x_d, xq_d, out_d, out, r, 0) == 0, "GEMV step");
+            for (int k = 0; k < r; k++, total++)
+                same += memcmp(out + (size_t)k * GD, one + (size_t)k * GD, GD * 4) == 0;
+        }
+        printf("  Q8_0 GEMV %s, 1..16 rows: %d/%d rows bit-identical to one-row dp4a\n",
+               mode ? "on tensor cores" : "on dp4a", same, total);
+        TEST_ASSERT(same == total, mode ? "tensor-core GEMV: the one-row dp4a bits at every row count"
+                                        : "dp4a GEMV: the one-row bits at every row count");
+        /* acc: out = out + W x, from the baseline itself (exactly 2x). */
+        float *twice = (float *)malloc((size_t)GR * GD * 4);
+        TEST_ASSERT(cudaMemcpy(out_d, one, (size_t)GR * GD * 4, cudaMemcpyHostToDevice) == cudaSuccess,
+                    "acc input");
+        TEST_ASSERT(gemv_rows(w_d, x_d, xq_d, out_d, twice, GR, 1) == 0, "GEMV step with acc");
+        int ok = 1;
+        for (size_t i = 0; i < (size_t)GR * GD; i++) ok &= twice[i] == one[i] + one[i];
+        TEST_ASSERT(ok, mode ? "tensor-core GEMV adds into out (acc)" : "dp4a GEMV adds into out (acc)");
+        free(twice);
+    }
+    if (!have_mma) printf("  (no int8 tensor-core GEMV on this device) skipped\n");
+    cu_gemv_q8_mma_rows(prev > 0 ? prev : 0);
+done:
+    cudaFree(w_d); cudaFree(x_d); cudaFree(out_d); cudaFree(xq_d);
+    free(wh); free(x); free(one); free(out); free(ref);
+}
+
+/* ── Parts 2 and 3: attention ──────────────────────────────────────────── */
+
+enum { A_SLOTS = 2, A_LAYERS = 2, A_SEQ = 320, A_SLOT = 1, A_LAYER = 1 };
+
+typedef struct {
+    int hd, nq, nk;
+    uint16_t *kh, *vh;    /* the cache on the host, F16 bits */
+    void *kc, *vc;        /* and on the device */
+} AttnCase;
+
+static size_t kv_at(const AttnCase *c, int kvh, int t) {
+    return ((((size_t)A_SLOT * A_LAYERS + A_LAYER) * c->nk + kvh) * A_SEQ + t) * c->hd;
+}
+
+/* out [rows][nq][hd] for rows at positions pos[] of slot A_SLOT. */
+static void attn_ref(const AttnCase *c, const float *q, const int *pos, int rows, double *out) {
+    int G = c->nq / c->nk;
+    double scale = 1.0 / sqrt((double)c->hd);
+    double *sc = (double *)malloc((size_t)A_SEQ * sizeof(double));
+    for (int r = 0; r < rows; r++)
+        for (int h = 0; h < c->nq; h++) {
+            const float *qq = q + ((size_t)r * c->nq + h) * c->hd;
+            double mx = -1e300, sum = 0;
+            for (int t = 0; t <= pos[r]; t++) {
+                const uint16_t *k = c->kh + kv_at(c, h / G, t);
+                double s = 0;
+                for (int e = 0; e < c->hd; e++) s += (double)qq[e] * half_bits_to_float(k[e]);
+                sc[t] = s * scale;
+                if (sc[t] > mx) mx = sc[t];
+            }
+            for (int t = 0; t <= pos[r]; t++) { sc[t] = exp(sc[t] - mx); sum += sc[t]; }
+            double *o = out + ((size_t)r * c->nq + h) * c->hd;
+            for (int e = 0; e < c->hd; e++) o[e] = 0;
+            for (int t = 0; t <= pos[r]; t++) {
+                const uint16_t *v = c->vh + kv_at(c, h / G, t);
+                for (int e = 0; e < c->hd; e++) o[e] += sc[t] / sum * half_bits_to_float(v[e]);
+            }
+        }
+    free(sc);
+}
+
+static int attn_case_init(AttnCase *c, int hd, int nq, int nk) {
+    c->hd = hd; c->nq = nq; c->nk = nk;
+    size_t n = (size_t)A_SLOTS * A_LAYERS * nk * A_SEQ * hd;
+    c->kh = (uint16_t *)malloc(n * 2);
+    c->vh = (uint16_t *)malloc(n * 2);
+    if (!c->kh || !c->vh) return -1;
+    for (size_t i = 0; i < n; i++) { c->kh[i] = dv_float_to_half(frand()); c->vh[i] = dv_float_to_half(frand()); }
+    c->kc = dev_copy(c->kh, n * 2);
+    c->vc = dev_copy(c->vh, n * 2);
+    return c->kc && c->vc ? 0 : -1;
+}
+
+static void attn_case_free(AttnCase *c) {
+    free(c->kh); free(c->vh);
+    cudaFree(c->kc); cudaFree(c->vc);
+}
+
+/* One run of nr rows at positions p0 .. p0 + nr - 1 of slot A_SLOT:
+ * cu_attention_rows in blocks of up to CU_ATTN_RB rows, cu_attention
+ * unsplit and split, each against the double reference. */
+static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
+    size_t qn = (size_t)nr * c->nq * c->hd;
+    float *q = (float *)malloc(qn * 4), *o_rows = (float *)malloc(qn * 4), *o_one = (float *)malloc(qn * 4);
+    double *ref = (double *)malloc(qn * sizeof(double));
+    int *pos = (int *)malloc((size_t)nr * sizeof(int)), *slot = (int *)malloc((size_t)nr * sizeof(int));
+    int blocks[2 * 8], nb = 0;
+    for (size_t i = 0; i < qn; i++) q[i] = 2.0f * frand();
+    for (int r = 0; r < nr; r++) { pos[r] = p0 + r; slot[r] = A_SLOT; }
+    for (int b = 0; b < nr && nb < 8; b += CU_ATTN_RB, nb++) {
+        blocks[2 * nb] = b;
+        blocks[2 * nb + 1] = nr - b < CU_ATTN_RB ? nr - b : CU_ATTN_RB;
+    }
+    attn_ref(c, q, pos, nr, ref);
+    float scale = 1.0f / sqrtf((float)c->hd);
+    float *q_d = (float *)dev_copy(q, qn * 4), *o_d = (float *)dev_copy(NULL, qn * 4);
+    int *pos_d = (int *)dev_copy(pos, (size_t)nr * 4), *slot_d = (int *)dev_copy(slot, (size_t)nr * 4);
+    int *blk_d = (int *)dev_copy(blocks, sizeof(blocks));
+    enum { CHUNK = 64 };
+    int n_split = (A_SEQ + CHUNK - 1) / CHUNK;
+    float *part_d = (float *)dev_copy(NULL, (size_t)nr * c->nq * n_split * (c->hd + 2) * 4);
+    char what[160];
+    if (!q_d || !o_d || !pos_d || !slot_d || !blk_d || !part_d) {
+        TEST_ASSERT(0, "attention buffers on the device");
+        goto done;
+    }
+    if (cu_attn_rows_ok(c->hd, mask)) {
+        int ok = cu_attention_rows(NULL, q_d, c->kc, c->vc, pos_d, slot_d, o_d, blk_d, nb, c->nq, c->nk, c->hd,
+                                   A_SEQ, A_LAYER, A_LAYERS, scale) == 0 &&
+                 cudaMemcpy(o_rows, o_d, qn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        snprintf(what, sizeof(what), "prompt attention hd %d, rows %d..%d (%d blocks)", c->hd, p0, p0 + nr - 1, nb);
+        TEST_ASSERT(ok, what);
+        double e = rel_l2(o_rows, ref, qn);
+        printf("  %s: relative L2 %.2e vs the double reference\n", what, e);
+        TEST_ASSERT(ok && e < ATTN_MAX_REL, what);
+    } else if (c->hd <= 128) {
+        printf("  (prompt attention hd %d not on this device) skipped\n", c->hd);
+    }
+    for (int split = 0; split < 2; split++) {
+        int ns = split ? n_split : 1;
+        int ok = cu_attention(NULL, q_d, c->kc, c->vc, pos_d, slot_d, o_d, part_d, nr, c->nq, c->nk, c->hd, A_SEQ,
+                              A_LAYER, A_LAYERS, scale, ns, CHUNK, NULL) == 0 &&
+                 cudaMemcpy(o_one, o_d, qn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        snprintf(what, sizeof(what), "one-row attention hd %d G %d, rows %d..%d, %d split(s)", c->hd,
+                 c->nq / c->nk, p0, p0 + nr - 1, ns);
+        double e = ok ? rel_l2(o_one, ref, qn) : 1;
+        printf("  %s: relative L2 %.2e vs the double reference\n", what, e);
+        TEST_ASSERT(ok && e < ATTN1_MAX_REL, what);
+    }
+    if (cu_attn_rows_ok(c->hd, mask)) {
+        double e = rel_l2f(o_rows, o_one, qn);
+        printf("  prompt vs one-row attention hd %d: relative L2 %.2e\n", c->hd, e);
+        TEST_ASSERT(e < ATTN_MAX_REL, "prompt attention matches the one-row kernel");
+    }
+done:
+    cudaFree(q_d); cudaFree(o_d); cudaFree(pos_d); cudaFree(slot_d); cudaFree(blk_d); cudaFree(part_d);
+    free(q); free(o_rows); free(o_one); free(ref); free(pos); free(slot);
+}
+
+static void attn_parts(unsigned mask) {
+    static const int shapes[][3] = { { 64, 8, 2 }, { 128, 4, 2 }, { 256, 4, 1 } };   /* hd, nq, nk */
+    static const int runs[][2] = { { 0, 64 }, { 37, 50 }, { 100, 130 }, { 0, 5 } };    /* p0, rows */
+    for (size_t s = 0; s < sizeof(shapes) / sizeof(*shapes); s++) {
+        AttnCase c;
+        memset(&c, 0, sizeof(c));
+        int ok = attn_case_init(&c, shapes[s][0], shapes[s][1], shapes[s][2]) == 0;
+        TEST_ASSERT(ok, "attention cache on the device");
+        for (size_t r = 0; ok && r < sizeof(runs) / sizeof(*runs); r++) attn_run(&c, runs[r][0], runs[r][1], mask);
+        attn_case_free(&c);
+    }
+}
+#endif
+
+int main(void) {
+#if !defined(DAVROS_HAS_CUDA)
+    printf("  (built without CUDA: make CUDA=1) skipped\n");
+    TEST_SUMMARY();
+#else
+    int n = 0, dev = getenv("DAVROS_CU_DEVICE") ? atoi(getenv("DAVROS_CU_DEVICE")) : 0;
+    cudaError_t e = cudaGetDeviceCount(&n);
+    if (e != cudaSuccess || n <= dev) {
+        printf("  (no CUDA device: %s) skipped\n", e != cudaSuccess ? cudaGetErrorString(e) : "none");
+        TEST_SUMMARY();
+    }
+    const char *why = cudaSetDevice(dev) == cudaSuccess ? cu_kernels_check() : "cudaSetDevice failed";
+    if (why) { printf("  (this build cannot run on the device: %s) skipped\n", why); TEST_SUMMARY(); }
+    int major = 0, optin = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    unsigned mask = cu_attn_rows_setup(optin);
+    printf("  device %d: compute %d.x, %d KiB shared memory per block, prompt attention mask %u\n", dev, major,
+           optin / 1024, mask);
+    if (major >= 8) {
+        TEST_ASSERT(mask == (CU_ATTN_ROWS_HD64 | CU_ATTN_ROWS_HD128), "prompt attention runs both head widths");
+        int prev = cu_gemv_q8_mma_rows(1);
+        TEST_ASSERT(cu_gemv_q8_mma_rows(-1) == 1, "compute 8.0 on runs the int8 tensor-core GEMV");
+        cu_gemv_q8_mma_rows(prev > 0 ? prev : 0);
+    }
+    gemv_parts();
+    attn_parts(mask);
+    TEST_SUMMARY();
+#endif
+}

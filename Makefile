@@ -582,7 +582,7 @@ endif
 # objects (and the CUDA runtime); without it they build from the generic
 # rule and skip.
 ifeq ($(CUDA),1)
-CU_DIRECT_TESTS := build/tests/test_cu_model build/tests/test_cu_prefill
+CU_DIRECT_TESTS := build/tests/test_cu_model build/tests/test_cu_ops build/tests/test_cu_prefill
 $(CU_DIRECT_TESTS): build/tests/%: tests/%.c $(LIB_OBJS) $(XTC_LIB) $(CU_MOD_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_DEBUG) $(CU_CFLAGS) -MF $@.d -c -o $@.o $<
