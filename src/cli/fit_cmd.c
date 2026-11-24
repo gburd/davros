@@ -195,8 +195,10 @@ static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const 
     double t0 = (double)xtc_clock_mono() / 1e9;
     if (imat && imat_load(&im, imat) != 0) goto done;
     if (fit_proxy_losses(&it, m, imat ? &im : NULL, tp) != 0) goto done;
-    printf("[fit] proxy sensitivities of %d tensors x %d types: %.1f s\n", it.n,
-           it.n ? it.items[0].n_opt : 0, (double)xtc_clock_mono() / 1e9 - t0);
+    int n_opt = 0;
+    for (int i = 0; i < it.n; i++) n_opt += it.items[i].n_opt;
+    printf("[fit] proxy sensitivities of %d tensors, %d options: %.1f s\n", it.n, n_opt,
+           (double)xtc_clock_mono() / 1e9 - t0);
     g_info.sensitivity = "proxy";
     if (a->fit_sens) {
         int mapped = 0;
