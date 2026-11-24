@@ -273,7 +273,7 @@ static float *norm_to_f32(const GGUFHeader *hdr, const char *name,
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "nemotron_h_moe",
-    "gemma2", "gemma3", "phi3", "gpt-oss", "bert", "nomic-bert", "bitnet*", NULL
+    "gemma2", "gemma3", "phi3", "gpt-oss", "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -301,7 +301,8 @@ static int arch_wide_attention(const char *arch) {
 
 /* Bidirectional encoders (embedding models only, transformer/encoder.h). */
 static int arch_is_encoder(const char *arch) {
-    return strcmp(arch, "bert") == 0 || strcmp(arch, "nomic-bert") == 0;
+    return strcmp(arch, "bert") == 0 || strcmp(arch, "nomic-bert") == 0 ||
+           strcmp(arch, "modern-bert") == 0;
 }
 
 /* Architectures loaded by the generic dense path of weights_from_gguf(). */
@@ -529,6 +530,10 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * feed_forward_length = 0 in the file). Give the generic RunState a single
      * notional head (sized buffers stay valid; the KV cache is skipped for SSMs)
      * and size hb/hb2 by the SSM inner width so they are never zero-length. */
+    /* A laya decision model (modern-bert) lists one FFN width per layer:
+     * the encoder's, then the decision head's 4 x dim. */
+    if (strcmp(arch, "modern-bert") == 0 && gguf_meta_array_count(hdr, ffn_key) > 0)
+        cfg->hidden_dim = meta_array_max(hdr, ffn_key);
     if (strcmp(arch, "mamba") == 0) {
         char ik[128];
         snprintf(ik, sizeof(ik), "%s.ssm.inner_size", arch);
@@ -661,6 +666,16 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
             snprintf(pk, sizeof(pk), "%s.attention.layer_norm_epsilon", hdr->arch);
             cfg->rms_norm_eps = gguf_meta_f32(hdr, pk, 1e-12f);
             if (cfg->pooling < ENC_POOL_MEAN || cfg->pooling > ENC_POOL_LAST) cfg->pooling = ENC_POOL_MEAN;
+        }
+        if (strcmp(hdr->arch, "modern-bert") == 0) {
+            /* llama.cpp modern-bert.cpp: symmetric windows on every layer
+             * but each swa_pattern-th (from layer 0), their own RoPE base. */
+            snprintf(pk, sizeof(pk), "%s.attention.sliding_window", hdr->arch);
+            cfg->swa_window = (int)gguf_meta_u32(hdr, pk, 0);
+            snprintf(pk, sizeof(pk), "%s.attention.sliding_window_pattern", hdr->arch);
+            cfg->swa_pattern = (int)gguf_meta_u32(hdr, pk, 3);
+            snprintf(pk, sizeof(pk), "%s.rope.freq_base_swa", hdr->arch);
+            cfg->rope_theta_swa = gguf_meta_f32(hdr, pk, cfg->rope_theta);
         }
     }
 
@@ -2313,28 +2328,290 @@ static TernaryError enc_norm_load(const GGUFHeader *hdr, GGUFWeightStore *store,
     return *wo && *bo ? TN_OK : TN_ERR_INVALID_WEIGHTS;
 }
 
-/* bert / nomic-bert (llama.cpp src/models/bert.cpp, nomic-bert.cpp
- * load_arch_tensors): token embedding (decoded to F32), token-type row 0,
- * position rows (bert) or RoPE (nomic-bert), embedding LayerNorm; per
- * layer Q/K/V (or one fused attn_qkv), output, two LayerNorms, FFN with an
- * optional gate. Builds w->enc; the decoder fields stay empty. */
+/* An optional "<name>.weight" vector of length n (NULL when absent);
+ * TN_ERR_INVALID_WEIGHTS when present with another size. */
+static TernaryError enc_vec_opt(const GGUFHeader *hdr, GGUFWeightStore *store, const char *name,
+                                int n, const float **out) {
+    char nb[160];
+    snprintf(nb, sizeof(nb), "%s", name);
+    *out = NULL;
+    if (!gguf_find_tensor(hdr, nb)) return TN_OK;
+    *out = norm_to_f32(hdr, nb, (size_t)n, store);
+    return *out ? TN_OK : TN_ERR_INVALID_WEIGHTS;
+}
+
+/* A top-level projection "<name>.weight" (rows x cols) with its optional
+ * "<name>.bias"; out->w stays NULL when the weight is absent and
+ * !required. */
+static TernaryError enc_top_linear(const GGUFHeader *hdr, GGUFWeightStore *store, const char *name,
+                                   int rows, int cols, int required, EncLinear *out) {
+    char nb[128];
+    memset(out, 0, sizeof(*out));
+    snprintf(nb, sizeof(nb), "%s.weight", name);
+    if (!gguf_find_tensor(hdr, nb)) {
+        if (!required) return TN_OK;
+        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", nb);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    TernaryError e = load_proj_typed(hdr, store, nb, rows, cols, (tn_i8 **)&out->w, &out->type);
+    if (e != TN_OK) return e;
+    snprintf(nb, sizeof(nb), "%s.bias", name);
+    return enc_vec_opt(hdr, store, nb, rows, &out->b);
+}
+
+/* Layer l's fused attn_qkv (3 * dim rows) split into q, k and v, each in a
+ * dense kernel type or decoded to F32, with the split of "attn_qkv.bias"
+ * when the file has it. */
+static TernaryError enc_qkv_load(const GGUFHeader *hdr, GGUFWeightStore *store, int l, int dim,
+                                 EncLayer *L) {
+    char nb[128];
+    snprintf(nb, sizeof(nb), "blk.%d.attn_qkv.weight", l);
+    const GGUFTensor *fq = gguf_find_tensor(hdr, nb);
+    GGUFTensor vq, vk, vv;
+    if (!fq || !tensor_shape_ok(fq, (uint64_t)dim, 3u * (uint64_t)dim) ||
+        !fused_rows(&vq, fq, 0, dim) || !fused_rows(&vk, fq, dim, dim) || !fused_rows(&vv, fq, 2 * dim, dim))
+        return TN_ERR_INVALID_WEIGHTS;
+    EncLinear *dst[3] = { &L->q, &L->k, &L->v };
+    const GGUFTensor *src[3] = { &vq, &vk, &vv };
+    for (int i = 0; i < 3; i++) {
+        if (src[i]->type == GGUF_TYPE_F32 || src[i]->type == GGUF_TYPE_F16 || src[i]->type == GGUF_TYPE_Q8_0) {
+            dst[i]->w = (const tn_i8 *)src[i]->data;
+            dst[i]->type = src[i]->type == GGUF_TYPE_F32 ? WEIGHT_TYPE_F32
+                         : src[i]->type == GGUF_TYPE_F16 ? WEIGHT_TYPE_F16 : WEIGHT_TYPE_Q8_0;
+        } else {
+            float *f = tensor_decode_f32(src[i], (size_t)dim * (size_t)dim, store);
+            if (!f) return TN_ERR_INVALID_WEIGHTS;
+            dst[i]->w = (const tn_i8 *)f;
+            dst[i]->type = WEIGHT_TYPE_F32;
+        }
+    }
+    snprintf(nb, sizeof(nb), "blk.%d.attn_qkv.bias", l);
+    const float *b = NULL;
+    TernaryError e = enc_vec_opt(hdr, store, nb, 3 * dim, &b);
+    if (e != TN_OK) return e;
+    if (b) { L->q.b = b; L->k.b = b + dim; L->v.b = b + 2 * dim; }
+    return TN_OK;
+}
+
+/* modern-bert's encoder layers (llama.cpp modern-bert.cpp
+ * load_arch_tensors): optional attn_norm on layer 0, fused QKV, output,
+ * ffn_norm, a GLU up projection of 2 * ff rows and the down projection; no
+ * biases. Layer l is windowed unless l % swa_pattern == 0. */
+static TernaryError enc_modern_layers(const GGUFHeader *hdr, GGUFWeightStore *store,
+                                      const Config *cfg, EncoderWeights *ew) {
+    char nb[128];
+    const int dim = ew->dim;
+    char fk[128];
+    snprintf(fk, sizeof(fk), "%s.feed_forward_length", hdr->arch);
+    for (int l = 0; l < ew->n_layers; l++) {
+        EncLayer *L = &ew->layers[l];
+        const int ffl = meta_array_at(hdr, fk, l);
+        L->ff = ffl > 0 ? ffl : cfg->hidden_dim;
+        L->swa = ew->swa_window > 0 && (cfg->swa_pattern <= 0 || l % cfg->swa_pattern != 0);
+        snprintf(nb, sizeof(nb), "blk.%d.attn_norm.weight", l);
+        TernaryError e = enc_vec_opt(hdr, store, nb, dim, &L->attn_norm_w);
+        if (e != TN_OK) return e;
+        if (!L->attn_norm_w && l != 0) {
+            fprintf(stderr, "[gguf_loader] modern-bert: layer %d has no attn_norm\n", l);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        snprintf(nb, sizeof(nb), "blk.%d.ffn_norm.weight", l);
+        L->out_norm_w = norm_to_f32(hdr, nb, (size_t)dim, store);
+        if (!L->out_norm_w) return TN_ERR_INVALID_WEIGHTS;
+        if ((e = enc_qkv_load(hdr, store, l, dim, L)) != TN_OK ||
+            (e = enc_linear_load(hdr, store, l, "attn_output", dim, dim, &L->o)) != TN_OK ||
+            (e = enc_linear_load(hdr, store, l, "ffn_up", 2 * L->ff, dim, &L->up)) != TN_OK ||
+            (e = enc_linear_load(hdr, store, l, "ffn_down", dim, L->ff, &L->down)) != TN_OK)
+            return e;
+    }
+    return TN_OK;
+}
+
+/* The laya decision head (llama.cpp modern-bert.cpp): blocks
+ * [n_enc, n_enc + n_dec) are pre-norm with biases (attn_norm, attn_qkv,
+ * attn_output, ffn_norm, ffn_up, ffn_down), token_types holds one row per
+ * question type, and the scorer is cls_norm, cls and cls_output. */
+static TernaryError enc_decision_load(const GGUFHeader *hdr, GGUFWeightStore *store, int n_enc,
+                                      int n_dec, EncoderWeights *ew) {
+    const int dim = ew->dim;
+    char nb[128], fk[128];
+    EncDecisionHead *d = (EncDecisionHead *)calloc(1, sizeof(*d));
+    if (!d) return TN_ERR_OOM;
+    ew->decision = d;
+    d->layers = (EncLayer *)calloc((size_t)n_dec, sizeof(EncLayer));
+    if (!d->layers) return TN_ERR_OOM;
+    d->n_layers = n_dec;
+    snprintf(fk, sizeof(fk), "%s.feed_forward_length", hdr->arch);
+    snprintf(nb, sizeof(nb), "%s.decision.max_head_tokens", hdr->arch);
+    d->max_head_tokens = (int)gguf_meta_u32(hdr, nb, 0);
+    if (d->max_head_tokens <= 0) {
+        fprintf(stderr, "[gguf_loader] decision model has no valid max_head_tokens\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    TernaryError e;
+    for (int i = 0; i < n_dec; i++) {
+        const int l = n_enc + i;
+        EncLayer *L = &d->layers[i];
+        L->ff = meta_array_at(hdr, fk, l);
+        if (L->ff <= 0) L->ff = 4 * dim;
+        snprintf(nb, sizeof(nb), "blk.%d.attn_norm", l);
+        if ((e = enc_norm_load(hdr, store, nb, dim, &L->attn_norm_w, &L->attn_norm_b)) != TN_OK) return e;
+        snprintf(nb, sizeof(nb), "blk.%d.ffn_norm", l);
+        if ((e = enc_norm_load(hdr, store, nb, dim, &L->out_norm_w, &L->out_norm_b)) != TN_OK) return e;
+        if ((e = enc_qkv_load(hdr, store, l, dim, L)) != TN_OK ||
+            (e = enc_linear_load(hdr, store, l, "attn_output", dim, dim, &L->o)) != TN_OK ||
+            (e = enc_linear_load(hdr, store, l, "ffn_up", L->ff, dim, &L->up)) != TN_OK ||
+            (e = enc_linear_load(hdr, store, l, "ffn_down", dim, L->ff, &L->down)) != TN_OK)
+            return e;
+        if (!L->q.b || !L->o.b || !L->up.b || !L->down.b) {
+            fprintf(stderr, "[gguf_loader] decision block %d is missing a bias\n", l);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+    }
+    const GGUFTensor *tt = gguf_find_tensor(hdr, "token_types.weight");
+    if (!tt || !tensor_shape_ok(tt, (uint64_t)dim, ENC_DECISION_TYPES)) {
+        fprintf(stderr, "[gguf_loader] decision model must have one token type per question type\n");
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    d->type_rows = tensor_decode_f32(tt, (size_t)dim * ENC_DECISION_TYPES, store);
+    if (!d->type_rows) return TN_ERR_INVALID_WEIGHTS;
+    if ((e = enc_norm_load(hdr, store, "cls.norm", dim, &d->cls_norm_w, &d->cls_norm_b)) != TN_OK ||
+        (e = enc_top_linear(hdr, store, "cls", dim, dim, 1, &d->cls)) != TN_OK ||
+        (e = enc_top_linear(hdr, store, "cls.output", 1, dim, 1, &d->cls_out)) != TN_OK)
+        return e;
+    if (!d->cls.b || !d->cls_out.b) {
+        fprintf(stderr, "[gguf_loader] decision model is missing the scorer biases\n");
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    return TN_OK;
+}
+
+/* The classifier head of a reranker (llama.cpp build_pooling RANK):
+ * cls (+ bias), cls.norm (modern-bert, no bias) and cls.output. None of
+ * them in the file: no head (ew->rank stays NULL). */
+static TernaryError enc_rank_load(const GGUFHeader *hdr, GGUFWeightStore *store, EncoderWeights *ew) {
+    const int dim = ew->dim;
+    const GGUFTensor *co = gguf_find_tensor(hdr, "cls.output.weight");
+    if (!co) return TN_OK;
+    if (co->n_dims != 2 || co->dims[0] != (uint64_t)dim || co->dims[1] < 1 || co->dims[1] > 1024) {
+        fprintf(stderr, "[gguf_loader] cls.output.weight has a bad shape\n");
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    EncRankHead *r = (EncRankHead *)calloc(1, sizeof(*r));
+    if (!r) return TN_ERR_OOM;
+    ew->rank = r;
+    r->n_out = (int)co->dims[1];
+    char k[128];
+    snprintf(k, sizeof(k), "%s.classifier.pooling_type", hdr->arch);
+    r->pooling = (int)gguf_meta_u32(hdr, k, ew->kind == ENC_KIND_MODERN ? ENC_POOL_MEAN : ENC_POOL_CLS);
+    if (r->pooling != ENC_POOL_MEAN) r->pooling = ENC_POOL_CLS;
+    snprintf(k, sizeof(k), "%s.classifier.activation", hdr->arch);
+    const char *act = gguf_meta_str(hdr, k);
+    r->act = !act ? (ew->kind == ENC_KIND_MODERN ? ENC_RANK_ACT_GELU : ENC_RANK_ACT_TANH)
+           : strcmp(act, "gelu") == 0 ? ENC_RANK_ACT_GELU
+           : strcmp(act, "silu") == 0 ? ENC_RANK_ACT_SILU
+           : strcmp(act, "tanh") == 0 ? ENC_RANK_ACT_TANH : -1;
+    if (r->act < 0) {
+        fprintf(stderr, "[gguf_loader] unsupported classifier activation '%s'\n", act);
+        return TN_ERR_UNSUPPORTED;
+    }
+    TernaryError e;
+    if ((e = enc_top_linear(hdr, store, "cls", dim, dim, 0, &r->cls)) != TN_OK ||
+        (e = enc_top_linear(hdr, store, "cls.output", r->n_out, dim, 1, &r->cls_out)) != TN_OK ||
+        (e = enc_vec_opt(hdr, store, "cls.norm.weight", dim, &r->cls_norm_w)) != TN_OK ||
+        (e = enc_vec_opt(hdr, store, "cls.norm.bias", dim, &r->cls_norm_b)) != TN_OK)
+        return e;
+    return TN_OK;
+}
+
+
+/* The bert / nomic-bert layers (llama.cpp bert.cpp, nomic-bert.cpp
+ * load_arch_tensors): Q/K/V (or one fused attn_qkv), output, two
+ * LayerNorms, FFN with an optional gate. */
+static TernaryError enc_bert_layers(const GGUFHeader *hdr, GGUFWeightStore *store, EncoderWeights *ew) {
+    const int dim = ew->dim, ff = ew->ff;
+    char nb[128];
+    TernaryError e;
+    for (int l = 0; l < ew->n_layers; l++) {
+        EncLayer *L = &ew->layers[l];
+        L->ff = ff;
+        snprintf(nb, sizeof(nb), "blk.%d.attn_qkv.weight", l);
+        if (gguf_find_tensor(hdr, nb)) {
+            if ((e = enc_qkv_load(hdr, store, l, dim, L)) != TN_OK) return e;
+        } else if ((e = enc_linear_load(hdr, store, l, "attn_q", dim, dim, &L->q)) != TN_OK ||
+                   (e = enc_linear_load(hdr, store, l, "attn_k", dim, dim, &L->k)) != TN_OK ||
+                   (e = enc_linear_load(hdr, store, l, "attn_v", dim, dim, &L->v)) != TN_OK) {
+            return e;
+        }
+        if ((e = enc_linear_load(hdr, store, l, "attn_output", dim, dim, &L->o)) != TN_OK ||
+            (e = enc_linear_load(hdr, store, l, "ffn_up", ff, dim, &L->up)) != TN_OK ||
+            (e = enc_linear_load(hdr, store, l, "ffn_down", dim, ff, &L->down)) != TN_OK)
+            return e;
+        snprintf(nb, sizeof(nb), "blk.%d.ffn_gate.weight", l);
+        if (gguf_find_tensor(hdr, nb) &&
+            (e = enc_linear_load(hdr, store, l, "ffn_gate", ff, dim, &L->gate)) != TN_OK)
+            return e;
+        if (ew->kind == ENC_KIND_NOMIC && !L->gate.w) {
+            fprintf(stderr, "[gguf_loader] nomic-bert: layer %d has no ffn_gate\n", l);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        snprintf(nb, sizeof(nb), "blk.%d.attn_output_norm", l);
+        if ((e = enc_norm_load(hdr, store, nb, dim, &L->attn_norm_w, &L->attn_norm_b)) != TN_OK) return e;
+        snprintf(nb, sizeof(nb), "blk.%d.layer_output_norm", l);
+        if ((e = enc_norm_load(hdr, store, nb, dim, &L->out_norm_w, &L->out_norm_b)) != TN_OK) return e;
+    }
+    return TN_OK;
+}
+
+/* modern-bert's FFN activation from "<arch>.hidden_activation" (llama.cpp
+ * LLM_FFN_OP_TYPES_FROM_STRING; GeGLU with erf when absent), or -1. */
+static int enc_modern_act(const GGUFHeader *hdr) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.hidden_activation", hdr->arch);
+    const char *a = gguf_meta_str(hdr, k);
+    if (!a || strcmp(a, "gelu") == 0 || strcmp(a, "gelu_python") == 0) return ENC_ACT_GEGLU_ERF;
+    if (strcmp(a, "silu") == 0 || strcmp(a, "swish") == 0 || strcmp(a, "swiglu") == 0) return ENC_ACT_SWIGLU;
+    if (strncmp(a, "gelu", 4) == 0 || strcmp(a, "geglu") == 0) return ENC_ACT_GEGLU;
+    fprintf(stderr, "[gguf_loader] modern-bert: hidden_activation '%s' is not supported\n", a);
+    return -1;
+}
+
+/* bert / nomic-bert / modern-bert (llama.cpp src/models/bert.cpp,
+ * nomic-bert.cpp, modern-bert.cpp load_arch_tensors): token embedding
+ * (decoded to F32), token-type row 0 (bert, nomic-bert), position rows
+ * (bert) or RoPE, embedding LayerNorm, the layers, ModernBERT's
+ * output_norm, a laya decision head or a reranker's classifier head.
+ * Builds w->enc; the decoder fields stay empty. */
 static TernaryError weights_from_gguf_encoder(TransformerWeights *w, const Config *cfg,
                                               const GGUFHeader *hdr, GGUFWeightStore *store) {
-    const int dim = cfg->dim, ff = cfg->hidden_dim, nl = cfg->n_layers;
+    const int dim = cfg->dim, nl = cfg->n_layers;
     if (cfg->n_kv_heads != cfg->n_heads || dim % cfg->n_heads != 0) {
         fprintf(stderr, "[gguf_loader] %s: grouped KV heads or a head width other than dim/heads "
                         "are not supported for encoders\n", hdr->arch);
         return TN_ERR_UNSUPPORTED;
+    }
+    const int modern = strcmp(hdr->arch, "modern-bert") == 0;
+    char k[128];
+    snprintf(k, sizeof(k), "%s.decision.block_count", hdr->arch);
+    const int n_dec = modern ? (int)gguf_meta_u32(hdr, k, 0) : 0;
+    if (n_dec < 0 || n_dec >= nl) {
+        fprintf(stderr, "[gguf_loader] invalid number of decision blocks (%d of %d)\n", n_dec, nl);
+        return TN_ERR_INVALID_CONFIG;
     }
     EncoderWeights *ew = (EncoderWeights *)calloc(1, sizeof(*ew));
     if (!ew) return TN_ERR_OOM;
     ew->layers = (EncLayer *)calloc((size_t)nl, sizeof(EncLayer));
     if (!ew->layers) { free(ew); return TN_ERR_OOM; }
     w->enc = ew;   /* freed with w from here on */
-    ew->n_layers = nl; ew->dim = dim; ew->n_heads = cfg->n_heads; ew->ff = ff;
+    ew->n_layers = nl - n_dec; ew->dim = dim; ew->n_heads = cfg->n_heads; ew->ff = cfg->hidden_dim;
     ew->vocab = cfg->vocab_size; ew->eps = cfg->rms_norm_eps;
-    ew->rope = strcmp(hdr->arch, "nomic-bert") == 0;
+    ew->kind = modern ? ENC_KIND_MODERN : strcmp(hdr->arch, "nomic-bert") == 0 ? ENC_KIND_NOMIC : ENC_KIND_BERT;
+    ew->act = modern ? enc_modern_act(hdr) : ew->kind == ENC_KIND_NOMIC ? ENC_ACT_SWIGLU : ENC_ACT_GELU_TANH;
+    if (ew->act < 0) return TN_ERR_UNSUPPORTED;
+    ew->rope = ew->kind != ENC_KIND_BERT;
     ew->rope_theta = cfg->rope_theta;
+    ew->rope_theta_swa = modern ? cfg->rope_theta_swa : cfg->rope_theta;
+    ew->swa_window = modern ? cfg->swa_window : 0;
 
     /* Step 1: the embedding tables and their LayerNorm. */
     const GGUFTensor *te = gguf_find_tensor(hdr, "token_embd.weight");
@@ -2342,7 +2619,9 @@ static TernaryError weights_from_gguf_encoder(TransformerWeights *w, const Confi
         return TN_ERR_INVALID_WEIGHTS;
     ew->tok_embd = tensor_decode_f32(te, (size_t)dim * (size_t)cfg->vocab_size, store);
     if (!ew->tok_embd) return TN_ERR_INVALID_WEIGHTS;
-    const GGUFTensor *tt = gguf_find_tensor(hdr, "token_types.weight");
+    /* modern-bert adds no token type (build_inp_embd only); a decision
+     * model's token_types rows are its question types. */
+    const GGUFTensor *tt = modern ? NULL : gguf_find_tensor(hdr, "token_types.weight");
     if (tt) {
         const float *types = tensor_decode_f32(tt, tensor_elems(tt), store);
         if (!types || tt->dims[0] != (uint64_t)dim) return TN_ERR_INVALID_WEIGHTS;
@@ -2358,60 +2637,23 @@ static TernaryError weights_from_gguf_encoder(TransformerWeights *w, const Confi
         ew->pos_embd = tensor_decode_f32(tp, tensor_elems(tp), store);
         if (!ew->pos_embd) return TN_ERR_INVALID_WEIGHTS;
     }
-    TernaryError e = enc_norm_load(hdr, store, "token_embd_norm", dim, &ew->embd_norm_w, &ew->embd_norm_b);
-    if (e != TN_OK) return e;
-
-    /* Step 2: the layers. */
-    char nb[128];
-    for (int l = 0; l < nl; l++) {
-        EncLayer *L = &ew->layers[l];
-        snprintf(nb, sizeof(nb), "blk.%d.attn_qkv.weight", l);
-        const GGUFTensor *fq = gguf_find_tensor(hdr, nb);
-        if (fq) {
-            GGUFTensor vq, vk, vv;
-            if (!tensor_shape_ok(fq, (uint64_t)dim, 3u * (uint64_t)dim) ||
-                !fused_rows(&vq, fq, 0, dim) || !fused_rows(&vk, fq, dim, dim) ||
-                !fused_rows(&vv, fq, 2 * dim, dim))
-                return TN_ERR_INVALID_WEIGHTS;
-            EncLinear *dst[3] = { &L->q, &L->k, &L->v };
-            const GGUFTensor *src[3] = { &vq, &vk, &vv };
-            for (int i = 0; i < 3; i++) {
-                if (src[i]->type == GGUF_TYPE_F32 || src[i]->type == GGUF_TYPE_F16 ||
-                    src[i]->type == GGUF_TYPE_Q8_0) {
-                    dst[i]->w = (const tn_i8 *)src[i]->data;
-                    dst[i]->type = src[i]->type == GGUF_TYPE_F32 ? WEIGHT_TYPE_F32
-                                 : src[i]->type == GGUF_TYPE_F16 ? WEIGHT_TYPE_F16 : WEIGHT_TYPE_Q8_0;
-                } else {
-                    float *f = tensor_decode_f32(src[i], (size_t)dim * (size_t)dim, store);
-                    if (!f) return TN_ERR_INVALID_WEIGHTS;
-                    dst[i]->w = (const tn_i8 *)f;
-                    dst[i]->type = WEIGHT_TYPE_F32;
-                }
-            }
-        } else if ((e = enc_linear_load(hdr, store, l, "attn_q", dim, dim, &L->q)) != TN_OK ||
-                   (e = enc_linear_load(hdr, store, l, "attn_k", dim, dim, &L->k)) != TN_OK ||
-                   (e = enc_linear_load(hdr, store, l, "attn_v", dim, dim, &L->v)) != TN_OK) {
-            return e;
-        }
-        if ((e = enc_linear_load(hdr, store, l, "attn_output", dim, dim, &L->o)) != TN_OK ||
-            (e = enc_linear_load(hdr, store, l, "ffn_up", ff, dim, &L->up)) != TN_OK ||
-            (e = enc_linear_load(hdr, store, l, "ffn_down", dim, ff, &L->down)) != TN_OK)
-            return e;
-        snprintf(nb, sizeof(nb), "blk.%d.ffn_gate.weight", l);
-        if (gguf_find_tensor(hdr, nb) &&
-            (e = enc_linear_load(hdr, store, l, "ffn_gate", ff, dim, &L->gate)) != TN_OK)
-            return e;
-        if (ew->rope && !L->gate.w) {
-            fprintf(stderr, "[gguf_loader] nomic-bert: layer %d has no ffn_gate\n", l);
-            return TN_ERR_INVALID_WEIGHTS;
-        }
-        snprintf(nb, sizeof(nb), "blk.%d.attn_output_norm", l);
-        if ((e = enc_norm_load(hdr, store, nb, dim, &L->attn_norm_w, &L->attn_norm_b)) != TN_OK) return e;
-        snprintf(nb, sizeof(nb), "blk.%d.layer_output_norm", l);
-        if ((e = enc_norm_load(hdr, store, nb, dim, &L->out_norm_w, &L->out_norm_b)) != TN_OK) return e;
+    TernaryError e;
+    if (modern) {
+        ew->embd_norm_w = norm_to_f32(hdr, "token_embd_norm.weight", (size_t)dim, store);
+        ew->out_norm_w = norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
+        if (!ew->embd_norm_w || !ew->out_norm_w) return TN_ERR_INVALID_WEIGHTS;
+    } else if ((e = enc_norm_load(hdr, store, "token_embd_norm", dim, &ew->embd_norm_w,
+                                  &ew->embd_norm_b)) != TN_OK) {
+        return e;
     }
-    printf("[GGUF] Weights loaded (%d layers, arch=%s, encoder, pooling %d)\n", nl, hdr->arch,
-           cfg->pooling);
+
+    /* Step 2: the layers, then the heads. */
+    e = modern ? enc_modern_layers(hdr, store, cfg, ew) : enc_bert_layers(hdr, store, ew);
+    if (e == TN_OK && n_dec > 0) e = enc_decision_load(hdr, store, nl - n_dec, n_dec, ew);
+    else if (e == TN_OK) e = enc_rank_load(hdr, store, ew);
+    if (e != TN_OK) return e;
+    printf("[GGUF] Weights loaded (%d layers, arch=%s, encoder, pooling %d%s%s)\n", ew->n_layers,
+           hdr->arch, cfg->pooling, ew->decision ? ", decision head" : "", ew->rank ? ", rank head" : "");
     return TN_OK;
 }
 

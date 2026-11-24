@@ -2,16 +2,30 @@
 #define TN_ENCODER_H
 
 /*
- * encoder — bidirectional embedding models (2026-11-20, ROADMAP 5.9):
- * BERT-style encoders (GGUF "bert": bge, MiniLM, e5) and "nomic-bert"
- * (nomic-embed-text), as llama.cpp's src/models/bert.cpp builds them.
+ * encoder — bidirectional encoder models (2026-11-20, ROADMAP 5.9, 5.13):
+ * BERT-style encoders (GGUF "bert": bge, MiniLM, e5), "nomic-bert"
+ * (nomic-embed-text) and "modern-bert" (ModernBERT, its rerankers and the
+ * laya decision models), as llama.cpp's src/models/bert.cpp,
+ * nomic-bert.cpp and modern-bert.cpp build them.
  *
- * Per sequence of n tokens: token embedding + token-type row 0 (+ learned
- * position rows for bert), LayerNorm; per layer Q/K/V (with biases), full
- * attention over the whole sequence (RoPE first on nomic-bert), output
- * projection, residual, LayerNorm, FFN (GELU for bert, SwiGLU for
- * nomic-bert, biases where the file has them), residual, LayerNorm. The
- * hidden states are then pooled (mean, CLS or last) into one vector.
+ * bert / nomic-bert (post-norm): token embedding + token-type row 0 (+
+ * learned position rows for bert), LayerNorm; per layer Q/K/V (with
+ * biases), full attention over the whole sequence (RoPE first on
+ * nomic-bert), output projection, residual, LayerNorm, FFN (GELU for bert,
+ * SwiGLU for nomic-bert, biases where the file has them), residual,
+ * LayerNorm.
+ *
+ * modern-bert (pre-norm, no biases): token embedding, LayerNorm; per layer
+ * LayerNorm (none on layer 0 when the file has none), fused QKV, NEOX RoPE,
+ * attention that is global on every swa_pattern-th layer (from layer 0) and
+ * a symmetric window of swa_window/2 positions each side on the others,
+ * with their own RoPE base; residual, LayerNorm, GLU FFN (the up projection
+ * holds value then gate halves: GeGLU with exact-erf GELU, or SwiGLU),
+ * residual; a final output_norm.
+ *
+ * The hidden states are then pooled (mean, CLS or last) into one vector
+ * (encoder_embed), scored by the rank head (encoder_rank, /v1/rerank), or
+ * run through the decision head (encoder_decide, /v1/systemone).
  *
  * Decoder models used as embedders (Qwen3-Embedding, pooling "last") run
  * the normal causal forward pass instead: transformer_forward_hidden.
@@ -28,6 +42,22 @@
 #define ENC_POOL_CLS  2
 #define ENC_POOL_LAST 3
 
+/* Encoder families (EncoderWeights.kind). */
+#define ENC_KIND_BERT   0
+#define ENC_KIND_NOMIC  1
+#define ENC_KIND_MODERN 2
+
+/* FFN activations (EncoderWeights.act). */
+#define ENC_ACT_GELU_TANH 0   /* bert: GELU, tanh approximation, not gated */
+#define ENC_ACT_SWIGLU    1   /* SiLU(gate) * up */
+#define ENC_ACT_GEGLU_ERF 2   /* GELU_erf(value) * gate */
+#define ENC_ACT_GEGLU     3   /* GELU_tanh(value) * gate */
+#define ENC_ACT_RELU      4   /* the decision head: ReLU, not gated */
+
+/* Decision question types: the token_types row each is evaluated with
+ * (llama.cpp modern-bert.cpp N_DECISION_TYPES order). */
+#define ENC_DECISION_TYPES 3
+
 typedef struct {
     const tn_i8 *w;      /* rows x cols, row-major, type `type` (a WEIGHT_TYPE_*) */
     int          type;
@@ -35,21 +65,57 @@ typedef struct {
 } EncLinear;
 
 typedef struct {
-    EncLinear    q, k, v, o, up, gate, down;   /* gate.w NULL: not gated (GELU) */
-    const float *attn_norm_w, *attn_norm_b;    /* attn_output_norm (after the residual) */
-    const float *out_norm_w, *out_norm_b;      /* layer_output_norm */
+    EncLinear    q, k, v, o, up, gate, down;   /* gate.w NULL: not gated, or one fused GLU up */
+    const float *attn_norm_w, *attn_norm_b;    /* bert: after the residual; modern: before attention */
+    const float *out_norm_w, *out_norm_b;      /* bert: layer_output_norm; modern: ffn_norm */
+    int          ff;                           /* FFN width (the GLU's half for modern-bert) */
+    int          swa;                          /* modern-bert: 1 = windowed layer */
 } EncLayer;
+
+/* The laya decision head (llama.cpp build_decision_head): pre-norm blocks
+ * with biases, ReLU FFN and no positional encoding, then the scorer
+ * cls_norm -> cls -> GELU_erf -> cls_out (one score per question type). */
+typedef struct {
+    int          n_layers;
+    EncLayer    *layers;
+    const float *type_rows;                    /* [ENC_DECISION_TYPES][dim] */
+    const float *cls_norm_w, *cls_norm_b;
+    EncLinear    cls, cls_out;                 /* cls_out: one row (the score of one type) */
+    int          max_head_tokens;              /* decision.max_head_tokens */
+} EncDecisionHead;
+
+/* The sequence-classification head of a reranker (llama.cpp
+ * build_pooling, LLAMA_POOLING_TYPE_RANK): pool (mean or CLS), then cls ->
+ * activation -> cls_norm (each when present), then cls_out. */
+typedef struct {
+    int          pooling;                      /* ENC_POOL_MEAN or ENC_POOL_CLS */
+    int          act;                          /* ENC_RANK_ACT_* */
+    EncLinear    cls, cls_out;                 /* cls.w may be NULL; cls_out.w NULL: no head */
+    const float *cls_norm_w, *cls_norm_b;      /* may be NULL */
+    int          n_out;                        /* rows of cls_out */
+} EncRankHead;
+
+#define ENC_RANK_ACT_TANH 0
+#define ENC_RANK_ACT_GELU 1   /* exact erf ("gelu" in transformers) */
+#define ENC_RANK_ACT_SILU 2
 
 typedef struct EncoderWeights {
     int          n_layers, dim, n_heads, ff, vocab, n_pos;
-    int          rope;            /* 1: nomic-bert (NEOX RoPE, rope_theta); 0: position rows */
+    int          kind;            /* ENC_KIND_* */
+    int          act;             /* ENC_ACT_* */
+    int          rope;            /* 1: NEOX RoPE (nomic-bert, modern-bert); 0: position rows */
     float        rope_theta;
+    float        rope_theta_swa;  /* modern-bert: RoPE base of the windowed layers */
+    int          swa_window;      /* modern-bert: window width (a position sees +-swa_window/2) */
     float        eps;             /* layer_norm_epsilon */
     const float *tok_embd;        /* [vocab][dim] F32 (decoded at load, in the store) */
-    const float *type_row0;       /* [dim] token type 0, or NULL */
+    const float *type_row0;       /* [dim] token type 0, or NULL (not added on modern-bert) */
     const float *pos_embd;        /* [n_pos][dim] F32, or NULL */
     const float *embd_norm_w, *embd_norm_b;
+    const float *out_norm_w;      /* modern-bert output_norm, NULL otherwise */
     EncLayer    *layers;
+    EncDecisionHead *decision;    /* laya decision models, else NULL */
+    EncRankHead *rank;            /* a classifier head (reranker), else NULL */
 } EncoderWeights;
 
 /* Encodes tokens[0..n) (n >= 1, n <= ew->n_pos for bert) and writes the
@@ -59,7 +125,22 @@ typedef struct EncoderWeights {
 TernaryError encoder_embed(const EncoderWeights *ew, const int *tokens, int n, int pooling,
                            float *out, ThreadPool *tp);
 
-/* LayerNorm: out = (x - mean) / sqrt(var + eps) * w + b, over n values. */
+/* The rank head's scores (ew->rank->n_out floats, the first is llama.cpp's
+ * rerank score) of tokens[0..n) into out. TN_ERR_UNSUPPORTED without a rank
+ * head; otherwise as encoder_embed. */
+TernaryError encoder_rank(const EncoderWeights *ew, const int *tokens, int n, float *out,
+                          ThreadPool *tp);
+
+/* The decision head evaluated for question type `qtype` (0 choice, 1
+ * score, 2 noul): out[i] is the score at row rows[i] (n_rows of them, each
+ * in [0, n)), read from column qtype of the scorer's output, as llama.cpp's
+ * server reads decision.column at the option markers. TN_ERR_UNSUPPORTED
+ * without a decision head; otherwise as encoder_embed. */
+TernaryError encoder_decide(const EncoderWeights *ew, const int *tokens, int n, int qtype,
+                            const int *rows, int n_rows, float *out, ThreadPool *tp);
+
+/* LayerNorm: out = (x - mean) / sqrt(var + eps) * w + b, over n values (w,
+ * b may be NULL). */
 void encoder_layernorm(float *out, const float *x, const float *w, const float *b, int n, float eps);
 
 void encoder_weights_free(EncoderWeights *ew);
