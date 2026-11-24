@@ -9,6 +9,9 @@
  *     shape, a token id outside the vocabulary or a payload offset other
  *     than the end of the metadata, and headers whose shape would wrap the
  *     size arithmetic;
+ *   - a FIFO, a directory, a symlink (to a checkpoint outside, or a loop)
+ *     named *.dvkv are skipped, never opened through (a FIFO would block
+ *     the scan for good) and never written through on a hit;
  *   - two stores on one directory: each sees the other's checkpoints, and
  *     the budget covers both;
  *   - a checkpoint matches only under its request key (adapter, salt), and
@@ -21,6 +24,7 @@
 #include "kv_cache/kvstore.h"
 
 #include <dirent.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -320,6 +324,59 @@ static void test_hostile(void) {
     clear_dir();
 }
 
+/* Not regular files: each is skipped, left alone, and the scan does not
+ * block. */
+static void test_not_files(void) {
+    KvDiskModel m = model(7);
+    KvDisk *d = NULL;
+    char p[1100], out[1100], outdir[600];
+    snprintf(outdir, sizeof(outdir), "%s.out", g_dir);
+    TEST_ASSERT(mkdir(outdir, 0700) == 0, "a directory outside the store");
+    fill(9, 64);
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0 && put(d, &m, 1000, 64, 1) == 0, "put");
+    kv_disk_close(d);
+    /* The checkpoint moves outside; a link to it takes its name. */
+    only_file(p, sizeof(p));
+    snprintf(out, sizeof(out), "%s/moved.dvkv", outdir);
+    TEST_ASSERT(rename(p, out) == 0 && symlink(out, p) == 0, "a symlink to a checkpoint outside");
+    snprintf(p, sizeof(p), "%s/fifo.dvkv", g_dir);
+    TEST_ASSERT(mkfifo(p, 0600) == 0, "a FIFO");
+    snprintf(p, sizeof(p), "%s/loop.dvkv", g_dir);
+    TEST_ASSERT(symlink(p, p) == 0, "a symlink loop");
+    snprintf(p, sizeof(p), "%s/dir.dvkv", g_dir);
+    TEST_ASSERT(mkdir(p, 0700) == 0, "a directory");
+    alarm(30);   /* a FIFO open that blocks fails the test instead of hanging it */
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open over them");
+    int toks[64], id;
+    for (int i = 0; i < 64; i++) toks[i] = 1000 + i;
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, 64, MAXSEQ, &id) == 0,
+                "the linked checkpoint is not indexed");
+    TEST_ASSERT_EQ(files(), 4, "and nothing was removed");
+    kv_disk_close(d);
+    /* Indexed as a file, then swapped for a link before the load: the
+     * load refuses it and the target's header (hit count) is unchanged. */
+    clear_dir();
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0 && put(d, &m, 1000, 64, 1) == 0, "put");
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, 64, MAXSEQ, &id) == 64, "indexed");
+    only_file(p, sizeof(p));
+    TEST_ASSERT(rename(p, out) == 0 && symlink(out, p) == 0, "swapped for a link");
+    char before[96] = { 0 }, after[96] = { 1 };
+    FILE *f = fopen(out, "rb");
+    TEST_ASSERT(f && fread(before, 1, 96, f) == 96, "read the target's header");
+    if (f) fclose(f);
+    float *kv = NULL;
+    TEST_ASSERT(kv_disk_load(d, id, 64, &kv, 5000) != 0 && !kv, "the load refuses the link");
+    f = fopen(out, "rb");
+    TEST_ASSERT(f && fread(after, 1, 96, f) == 96 && memcmp(before, after, 96) == 0,
+                "the target's header was not written");
+    if (f) fclose(f);
+    alarm(0);
+    kv_disk_close(d);
+    clear_dir();
+    remove(out);
+    rmdir(outdir);
+}
+
 static void test_two_stores(void) {
     KvDiskModel m = model(7);
     size_t one = 64 * kv_disk_bytes_per_pos(&m) + 512;
@@ -419,6 +476,7 @@ int main(void) {
     test_budget();
     test_corrupt();
     test_hostile();
+    test_not_files();
     test_two_stores();
     test_keys();
     test_inflight_cap();

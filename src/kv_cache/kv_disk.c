@@ -3,6 +3,7 @@
  */
 #include "kv_cache/kv_disk.h"
 #include "core/log.h"
+#include "core/platform.h"
 
 #include <xtc.h>
 #include <xtc_aio.h>
@@ -12,6 +13,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if TN_WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define KV_DISK_MAGIC   "DVKVCKP1"
 #define KV_DISK_SUFFIX  ".dvkv"
@@ -188,6 +200,39 @@ static void entry_path(const KvDisk *d, const char *name, char *out, size_t cap)
     if (w < 0 || (size_t)w >= cap) out[0] = '\0';
 }
 
+/* Opens path, for reading (and writing when rw), only when it is a regular
+ * file of the directory itself: a FIFO would block the open forever, and
+ * a symlink would let a hit rewrite another file's header. Returns 0 with
+ * *fd, or -1 (skip the name).
+ * shortcut: raw open(2)/lstat(2) because xtc_fs has no O_NOFOLLOW, no
+ * O_NONBLOCK and no file kind (libxtc report 21.12); replace with
+ * xtc_fs_open flags once libxtc has them. */
+static int open_regular(const char *path, int rw, int *fd) {
+    *fd = -1;
+#if TN_WIN32
+    DWORD a = GetFileAttributesA(path);
+    if (a == INVALID_FILE_ATTRIBUTES ||
+        (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)))
+        return -1;
+    return xtc_fs_open(path, rw ? XTC_FS_READ | XTC_FS_WRITE : XTC_FS_READ, fd) == XTC_OK ? 0 : -1;
+#else
+    struct stat ls, fs;
+    if (lstat(path, &ls) != 0 || !S_ISREG(ls.st_mode)) return -1;
+    /* Between the lstat and the open the name can be swapped: O_NOFOLLOW
+     * refuses a link, O_NONBLOCK a FIFO, and the fstat that it is still
+     * the file the lstat saw. */
+    int f = open(path, (rw ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (f < 0) return -1;
+    if (fstat(f, &fs) != 0 || !S_ISREG(fs.st_mode) || fs.st_ino != ls.st_ino ||
+        fs.st_dev != ls.st_dev || fs.st_size != ls.st_size) {
+        (void)close(f);
+        return -1;
+    }
+    *fd = f;
+    return 0;
+#endif
+}
+
 /* ── the index ───────────────────────────────────────────────────────── */
 
 static void entry_free(KvDiskEntry *e) {
@@ -272,7 +317,7 @@ static int scan_one(KvDisk *d, const char *name, KvDiskEntry *e) {
     char path[1100];
     entry_path(d, name, path, sizeof(path));
     int fd = -1;
-    if (xtc_fs_open(path, XTC_FS_READ, &fd) != XTC_OK) return 0;   /* gone meanwhile */
+    if (open_regular(path, 0, &fd) != 0) return 0;   /* gone meanwhile, or not a file */
     int64_t size = 0;
     KvDiskHeader h;
     int rc = -1;
@@ -539,7 +584,7 @@ int kv_disk_load(KvDisk *d, int id, int n, float **kv, int64_t now_s) {
     char path[1100];
     entry_path(d, e->name, path, sizeof(path));
     int fd = -1;
-    if (xtc_fs_open(path, XTC_FS_READ | XTC_FS_WRITE, &fd) != XTC_OK) {
+    if (open_regular(path, 1, &fd) != 0) {
         entry_free(e);
         d->e[id] = d->e[--d->n];
         return -1;
