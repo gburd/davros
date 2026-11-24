@@ -20,7 +20,8 @@
 #     request past half of --step-timeout stops with 503 and the server
 #     stays up, a client that hangs up frees the engine within 2 s;
 #     repeated keys count once (the last one sent); files / images not
-#     an array 400.
+#     an array 400; a 1 MB instruction is cut and answered; a 1 MB rerank
+#     query is "longer than the model's context".
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
@@ -142,12 +143,14 @@ def post(body, raw=None):
 bad = []
 st, got, dt = post({"query": "q", "documents": ["word " * 7000] * 64})
 if st != 400 or "--encoder-max-tokens" not in got["error"]["message"] or dt > 10: bad.append(f"budget {st} {dt:.1f}")
+st, got, _ = post({"query": "word " * 200000, "documents": ["a"]})
+if st != 400 or "longer than the model's context" not in got["error"]["message"]: bad.append(f"1 MB query {st}")
 st, got, _ = post(None, raw=b'{"query":"q","documents":["a"],"documents":["x","y"]}')
 if st != 200 or len(got["results"]) != 2: bad.append(f"repeated key {st}")
 print("ok" if not bad else "bad " + "; ".join(bad))
 PY
 )
-    [ "$r" = ok ] && pass "rerank: over the token budget 400, a repeated key counts once" \
+    [ "$r" = ok ] && pass "rerank: over the token budget 400, a 1 MB query too long, a repeated key counts once" \
         || fail "rerank limits ($r)"
     stop
     # A long request past half of --step-timeout stops with 503; one whose
@@ -276,10 +279,13 @@ q = {"a": {"type": "noul", "instructions": "p"}}
 for k, v in (("files", "x"), ("images", {"a": 1})):
     st, body, _ = post({"state": "s", "questions": q, k: v})
     if st != 400 or json.loads(body)["error"]["message"] != f'"{k}" must be an array': bad.append(f"{k} {st}")
+# A 1 MB instruction is cut to the head's budget and answered, as llama.cpp does.
+st, body, _ = post({"state": "x", "questions": {"a": {"type": "noul", "instructions": "word " * 200000}}})
+if st != 200: bad.append(f"1 MB instruction {st} {body[:120]}")
 print("ok" if not bad else "bad " + "; ".join(bad))
 PY
 )
-    [ "$r" = ok ] && pass "systemone: over the token budget 400, repeated keys count once, files not an array 400" \
+    [ "$r" = ok ] && pass "systemone: over the token budget 400, repeated keys count once, files not an array 400, a 1 MB instruction" \
         || fail "systemone limits ($r)"
     stop
 fi

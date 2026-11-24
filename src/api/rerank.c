@@ -119,15 +119,19 @@ static const char *pair_tokens(const ApiContext *ctx, const char *query, RrDoc *
     if (!d->ids) return "out of memory";
     int n = 0, k;
     if (bos >= 0) d->ids[n++] = bos;
-    if ((k = encode_plain(ctx, query, d->ids + n, cap - n - 3)) < 0) return "the query could not be tokenized";
+    /* The buffer holds 4 x the context: text that overflows it is too long. */
+    static const char too_long[] = "a query and document are longer than the model's context";
+    if ((k = encode_plain(ctx, query, d->ids + n, cap - n - 3)) < 0)
+        return want > (size_t)cap ? too_long : "the query could not be tokenized";
     n += k;
     if (eos >= 0) d->ids[n++] = eos;
     if (sep >= 0) d->ids[n++] = sep;
-    if ((k = encode_plain(ctx, d->text, d->ids + n, cap - n - 1)) < 0) return "a document could not be tokenized";
+    if ((k = encode_plain(ctx, d->text, d->ids + n, cap - n - 1)) < 0)
+        return want > (size_t)cap ? too_long : "a document could not be tokenized";
     n += k;
     if (eos >= 0) d->ids[n++] = eos;
     d->n_ids = n;
-    if (n > cfg->seq_len) return "a query and document are longer than the model's context";
+    if (n > cfg->seq_len) return too_long;
     return NULL;
 }
 

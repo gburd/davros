@@ -205,7 +205,9 @@ static int laya_cut(SoQuestion *q, const EncDecisionHead *d) {
     free(mk);
     free(len);
     free(q->ids);
-    q->ids = out;
+    /* A long question was cut: give back what the full prompt took. */
+    int *fit = (int *)realloc(out, (size_t)o * sizeof(int));
+    q->ids = fit ? fit : out;
     q->n_ids = o;
     return 0;
 }
@@ -228,8 +230,11 @@ static const char *so_prompt(const ApiContext *ctx, SoQuestion *q, const JsonVal
         fprintf(stderr, "[systemone] the template failed: %s\n", err);
         return "the systemone template failed to render";
     }
+    /* The whole prompt is tokenized (a token covers at least one byte):
+     * laya_cut cuts a long question to the head's budget afterwards, as
+     * llama.cpp does, and only a state longer than the context is refused. */
     const size_t pl = strlen(prompt);
-    const int cap = (int)(pl + 8 < (size_t)ctx->cfg->seq_len * 4 ? pl + 8 : (size_t)ctx->cfg->seq_len * 4);
+    const int cap = (int)(pl + 8);
     q->ids = (int *)malloc((size_t)cap * sizeof(int));
     q->markers = (int *)malloc((size_t)q->n_opt * sizeof(int));
     q->scores = (float *)calloc((size_t)q->n_opt, sizeof(float));
