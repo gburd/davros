@@ -157,6 +157,14 @@ fi
 # exceed that, and a near-tie token then depends on the grouping (a
 # timing-dependent failure). 16 rows per step keeps every check inside it.
 ROWS16="--max-batched-tokens 16"
+# On CUDA that bound holds for Q8_0 only: F16 and K-quant projections take
+# cuBLAS from 8 rows (cu_model same_kernel_rows: 7), so the serial split's
+# 8-row steps and the pipeline's 4-row group steps run different kernels,
+# and a near tie flips (SmolLM2-1.7B Q4_K_M from davros --quantize failed 3
+# of 5 runs, 2026-11-24). DAVROS_CU_GEMM_ROWS=17 keeps every projection of
+# up to 16 rows on the GEMV for these comparisons. The engine promises
+# invariance only for draft rows (ROADMAP 3.18), not across groupings.
+[ "$DEV" = cuda ] && export DAVROS_CU_GEMM_ROWS=17
 ask8() {   # -> 8 replies, one per line, in request order (sent at once)
     python3 - "$PORT" <<'PY'
 import json, sys, threading, urllib.request

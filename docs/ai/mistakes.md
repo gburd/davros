@@ -5,6 +5,23 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-24.
 
+### 2026-11-24 — e2e_gpu_split assumed 16 invariant rows on CUDA for every weight type
+
+- The trellis L4 run saw `E2E_DEVICE=cuda tests/e2e_gpu_split.sh` fail in 1-2 of 3 runs on a
+  SmolLM2-1.7B Q4_K_M (master too): one of 8 `--placement layers` replies differed from the
+  `--placement single` reply. It was not a stream or event race. The test caps steps at 16
+  rows because the GPU kernels keep a row's bits up to 16, but on CUDA that holds for Q8_0
+  only: F16 and K-quant projections take cuBLAS from 8 rows (`cu_model_same_kernel_rows` 7).
+  The serial split ran 8-row steps on cuBLAS, the pipeline 4-row group steps on the GEMV, and a
+  near tie ("pulls everything with it" / "pulls everything") flipped. bartowski's Q4_K_M has no
+  such tie on these prompts and passed 5/5, which hid it; the davros-quantized file failed 3/5.
+  With `DAVROS_CU_GEMM_ROWS=17` master passed 10/10.
+- Fix: the test sets `DAVROS_CU_GEMM_ROWS=17` for CUDA (10/10 on the L4). Keeping K-quants on
+  the GEMV through 16 rows in serving was measured and rejected: 16-row decode 22.2 to 45.3 ms.
+- Prevention: a test that compares replies across step groupings must stay inside the bound
+  `same_kernel_rows` reports for the model it runs, not the best case of one weight type; and
+  run such a test on more than one quantization of the model.
+
 ### 2026-11-24 — tests that passed only because of Linux defaults (FreeBSD, riscv64, illumos)
 
 - First builds off Linux (wip/w4-plat). Test bugs that Linux hid: test_vision_e2e left
