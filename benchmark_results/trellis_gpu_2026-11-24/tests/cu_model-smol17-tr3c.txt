@@ -1,0 +1,38 @@
+[3/4] Preparing runtime...
+[cuda] NVIDIA L4: 64 KiB of shared memory per block; prompts at head width 64 and 128 run on the one-row attention kernel
+  device: NVIDIA L4, model /home/ubuntu/w/models/smol17-tr3c.gguf
+Model format: GGUF
+Model Configuration:
+  dim:        2048
+  hidden_dim: 8192
+  n_layers:   24
+  n_heads:    32
+  n_kv_heads: 32
+  vocab_size: 49152
+  seq_len:    8192
+  act_type:   0 (SiLU)
+  rope_theta: 130000.0
+  head_dim:   64
+  kv_dim:     2048
+[GGUF] Weights loaded (24 layers, arch=llama)
+KV cache: F32, max context: 8192 tokens (sizing tier: Quantized I8, RAM budget 60%)
+[GPU] NVIDIA L4, layers 0-23: weights 0.72 GB, F16 copies for cuBLAS 3.42 of 3.42 GB, KV and scratch 0.14 GB
+  device memory: 4277.6 MB
+  single rows: max |logit diff| 2.21e-04 of the range (bound 2e-03), argmax same
+  8-row prefill (cuBLAS): relative L2 4.84e-03 vs the CPU
+  F16 conversion of 1e5, -7e4: 0x7bff 0xfbff (want 0x7bff 0xfbff)
+[GPU] NVIDIA L4, layers 0-23: weights 0.72 GB, F16 copies for cuBLAS 3.42 of 3.42 GB, KV and scratch 0.02 GB
+  8-row prefill, 64 KiB shared memory (one-row attention): relative L2 1.78e-03 vs the CPU
+  CUDA graphs: 23 replays, 2 captures
+  24-row step (cuBLAS): relative L2 2.68e-03 vs the CPU
+  position 299 after 32-row steps: relative L2 5.37e-04 vs the CPU
+  one row at position 300 (split attention): max |logit diff| 2.41e-04 of the range
+[GPU] NVIDIA L4, layers 0-11: weights 0.30 GB, F16 copies for cuBLAS 1.61 of 1.61 GB, KV and scratch 0.01 GB
+[GPU] NVIDIA L4, layers 12-23: weights 0.41 GB, F16 copies for cuBLAS 1.81 of 1.81 GB, KV and scratch 0.01 GB
+  two parts (layers 0-11, 12-23): max |diff| 0.00e+00 of the range against one part
+  (projections not Q8_0) 8-bit activations skipped
+[GPU] NVIDIA L4, layers 0-23: weights 0.72 GB, F16 copies for cuBLAS 3.42 of 3.42 GB, KV and scratch 0.04 GB
+  same kernels from 1 row up to 7 rows
+  batch invariance: 7-row vs 1-row steps, max |logit diff| 0.00e+00 of the range, 84/84 bit-identical
+
+=== 161/161 tests passed ===

@@ -1,0 +1,11 @@
+  [PASS] list-penalties (plain): --spec ngram gives the --spec off text
+  [PASS] list-penalties (stream): --spec ngram gives the --spec off text
+  [PASS] cjk-greedy (plain): --spec ngram gives the --spec off text
+  [PASS] cjk-greedy (stream): --spec ngram gives the --spec off text
+  [PASS] cjk-penalties (plain): --spec ngram gives the --spec off text
+  [PASS] cjk-penalties (stream): --spec ngram gives the --spec off text
+  [PASS] cjk-seeded (plain): --spec ngram gives the --spec off text
+  [PASS] cjk-seeded (stream): --spec ngram gives the --spec off text
+  [PASS] drafts kept: 332
+
+=== 9 passed, 0 failed ===

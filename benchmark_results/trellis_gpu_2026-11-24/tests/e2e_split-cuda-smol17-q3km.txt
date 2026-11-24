@@ -1,0 +1,21 @@
+  [PASS] split server: the golden prompt names Paris
+  [PASS] split reply equals the CPU server's
+  [PASS] /v1/config device: cuda, gpu_layers 12
+  [PASS] /metrics davros_gpu_busy_seconds_total present
+  [PASS] /metrics part busy: davros_part_busy_seconds_total{device="cpu0",layers="0-11"} 1.128321 davros_part_busy_seconds_total{device="gpu0",layers="12-23"} 0.104615 
+  [PASS] the split is announced: [GPU] NVIDIA L4, layers 12-23: weights 0.79 GB, F16 copies for cuBLAS 1.81 of 1.81 GB, KV and scratch 0.90 GB
+  [PASS] --gpu-layers 0: served on the CPU
+  [PASS] --gpu-layers 0: Paris
+  [PASS] CPU part's KV within --kv-ram-fraction: [CPU] context per request 256 tokens (KV budget 0.10 GB for 2 requests)
+  [PASS] a CPU part whose KV cannot fit is refused
+  [FAIL] pipeline replies differ from the serial split's
+8c8
+< The sky is a vast, endless expanse of blue, a canvas painted with hues of cerulean and azure. It is a canvas that stretches from the
+---
+> The sky is a vast, endless expanse of blue, a canvas painted with hues of cerulean and azure. It is a canvas that stretches across the
+  [PASS] pipeline: both device threads busy: davros_device_busy_seconds_total{device="cpu0"} 10.244811 davros_device_busy_seconds_total{device="gpu0"} 0.555076 
+  [PASS] placement data: every reply is its device's (CPU or GPU server)
+  [PASS] placement data: probe logged, davros_placement_requests_total{device="cpu0"} 0 davros_placement_requests_total{device="gpu0"} 8 
+  (llvmpipe not listed: the slow-GPU checks skipped)
+
+=== 13 passed, 1 failed ===

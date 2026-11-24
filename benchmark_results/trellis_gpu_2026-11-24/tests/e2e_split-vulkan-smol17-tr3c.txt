@@ -1,0 +1,18 @@
+  [PASS] split server: the golden prompt names Paris
+  [PASS] split reply equals the CPU server's
+  [PASS] /v1/config device: vulkan, gpu_layers 12
+  [PASS] /metrics davros_gpu_busy_seconds_total present
+  [PASS] /metrics part busy: davros_part_busy_seconds_total{device="cpu0",layers="0-11"} 2.534961 davros_part_busy_seconds_total{device="gpu0",layers="12-23"} 0.036685 
+  [PASS] the split is announced: [GPU] NVIDIA L4: layers 12-23 on the device (1.48 GB), layers 0-11 on the CPU (1.61 GB), run as a pipeline
+  [PASS] --gpu-layers 0: served on the CPU
+  [PASS] --gpu-layers 0: Paris
+  [PASS] CPU part's KV within --kv-ram-fraction: [CPU] context per request 256 tokens (KV budget 0.10 GB for 2 requests)
+  [PASS] a CPU part whose KV cannot fit is refused
+  [PASS] pipeline: 8 concurrent replies equal the serial split's
+  [PASS] pipeline: both device threads busy: davros_device_busy_seconds_total{device="cpu0"} 25.643364 davros_device_busy_seconds_total{device="gpu0"} 1.036151 
+  [PASS] placement data: every reply is its device's (CPU or GPU server)
+  [PASS] placement data: probe logged, davros_placement_requests_total{device="cpu0"} 0 davros_placement_requests_total{device="gpu0"} 8 
+  [PASS] auto, a GPU slower than the CPU (llvmpipe): served on the CPU alone, the CPU's reply
+  [PASS] auto, --gpu-layers all on llvmpipe: the GPU keeps the model (['cpu0', 'gpu0'])
+
+=== 16 passed, 0 failed ===

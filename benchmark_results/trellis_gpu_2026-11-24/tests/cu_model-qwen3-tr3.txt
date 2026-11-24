@@ -1,0 +1,39 @@
+[3/4] Preparing runtime...
+[cuda] NVIDIA L4: 64 KiB of shared memory per block; prompts at head width 64 and 128 run on the one-row attention kernel
+  device: NVIDIA L4, model /home/ubuntu/w/models/qwen3-tr3.gguf
+Model format: GGUF
+Model Configuration:
+  dim:        1024
+  hidden_dim: 3072
+  n_layers:   28
+  n_heads:    16
+  n_kv_heads: 8
+  vocab_size: 151936
+  seq_len:    40960
+  act_type:   0 (SiLU)
+  rope_theta: 1000000.0
+  head_dim:   64
+  kv_dim:     512
+[MoE] Dense model (MoE disabled)
+[GGUF] Weights loaded (28 layers, arch=qwen3)
+KV cache: F32, max context: 35596 tokens (sizing tier: Quantized I8, RAM budget 60%)
+[GPU] NVIDIA L4, layers 0-27: weights 0.34 GB, F16 copies for cuBLAS 1.19 of 1.19 GB, KV and scratch 0.10 GB
+  device memory: 1623.2 MB
+  single rows: max |logit diff| 3.41e-04 of the range (bound 2e-03), argmax same
+  8-row prefill (cuBLAS): relative L2 1.36e-03 vs the CPU
+  F16 conversion of 1e5, -7e4: 0x7bff 0xfbff (want 0x7bff 0xfbff)
+[GPU] NVIDIA L4, layers 0-27: weights 0.34 GB, F16 copies for cuBLAS 1.19 of 1.19 GB, KV and scratch 0.01 GB
+  8-row prefill, 64 KiB shared memory (one-row attention): relative L2 1.37e-03 vs the CPU
+  CUDA graphs: 23 replays, 2 captures
+  24-row step (cuBLAS): relative L2 1.99e-03 vs the CPU
+  position 299 after 32-row steps: relative L2 1.09e-03 vs the CPU
+  one row at position 300 (split attention): max |logit diff| 5.12e-04 of the range
+[GPU] NVIDIA L4, layers 0-13: weights 0.09 GB, F16 copies for cuBLAS 0.44 of 0.44 GB, KV and scratch 0.01 GB
+[GPU] NVIDIA L4, layers 14-27: weights 0.25 GB, F16 copies for cuBLAS 0.75 of 0.75 GB, KV and scratch 0.01 GB
+  two parts (layers 0-13, 14-27): max |diff| 0.00e+00 of the range against one part
+  (projections not Q8_0) 8-bit activations skipped
+[GPU] NVIDIA L4, layers 0-27: weights 0.34 GB, F16 copies for cuBLAS 1.19 of 1.19 GB, KV and scratch 0.03 GB
+  same kernels from 1 row up to 7 rows
+  batch invariance: 7-row vs 1-row steps, max |logit diff| 0.00e+00 of the range, 84/84 bit-identical
+
+=== 161/161 tests passed ===

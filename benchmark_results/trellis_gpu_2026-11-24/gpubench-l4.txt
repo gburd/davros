@@ -1,0 +1,99 @@
+ 15:03:12 up  3:00,  1 user,  load average: 1.84, 2.60, 2.89
+NVIDIA L4, 595.112.07, 2040 MHz, 44
+1 smol17-tr3c c1 vulkan 8.70 cuda 9.10
+1 smol17-tr3c c4 vulkan 11.48 cuda 12.35
+1 smol17-tr3c c16 vulkan 28.59 cuda 22.84
+1 smol17-tr3c p512 vulkan 93.08 91.67 cuda 64.56 64.08
+1 smol17-tr4 c1 vulkan 8.85 cuda 9.48
+1 smol17-tr4 c4 vulkan 11.73 cuda 12.85
+1 smol17-tr4 c16 vulkan 28.97 cuda 23.33
+1 smol17-tr4 p512 vulkan 96.84 95.21 cuda 68.44 67.88
+1 smol17-q3km c1 vulkan 8.01 cuda 7.70
+1 smol17-q3km c4 vulkan 11.55 cuda 11.66
+1 smol17-q3km c16 vulkan 22.77 cuda 20.02
+1 smol17-q3km p512 vulkan 73.75 72.85 cuda 56.45 55.94
+1 smol17-q4km c1 vulkan 6.58 cuda 6.59
+1 smol17-q4km c4 vulkan 13.62 cuda 13.96
+1 smol17-q4km c16 vulkan 22.69 cuda 22.24
+1 smol17-q4km p512 vulkan 74.21 73.28 cuda 56.92 56.42
+2 smol17-tr3c c1 vulkan 8.70 cuda 9.15
+2 smol17-tr3c c4 vulkan 11.47 cuda 12.38
+2 smol17-tr3c c16 vulkan 28.77 cuda 22.85
+2 smol17-tr3c p512 vulkan 92.99 91.80 cuda 64.89 64.36
+2 smol17-tr4 c1 vulkan 8.89 cuda 9.61
+2 smol17-tr4 c4 vulkan 11.66 cuda 12.87
+2 smol17-tr4 c16 vulkan 29.13 cuda 23.38
+2 smol17-tr4 p512 vulkan 97.32 96.00 cuda 68.87 68.28
+2 smol17-q3km c1 vulkan 8.02 cuda 7.72
+2 smol17-q3km c4 vulkan 11.46 cuda 11.73
+2 smol17-q3km c16 vulkan 22.82 cuda 20.10
+2 smol17-q3km p512 vulkan 73.62 72.73 cuda 56.58 56.10
+2 smol17-q4km c1 vulkan 6.59 cuda 6.59
+2 smol17-q4km c4 vulkan 13.56 cuda 14.06
+2 smol17-q4km c16 vulkan 22.75 cuda 22.22
+2 smol17-q4km p512 vulkan 74.13 73.26 cuda 56.78 56.28
+3 smol17-tr3c c1 vulkan 8.79 cuda 9.10
+3 smol17-tr3c c4 vulkan 11.52 cuda 12.42
+3 smol17-tr3c c16 vulkan 28.74 cuda 22.86
+3 smol17-tr3c p512 vulkan 93.08 91.77 cuda 65.15 64.63
+3 smol17-tr4 c1 vulkan 9.00 cuda 9.62
+3 smol17-tr4 c4 vulkan 11.70 cuda 12.88
+3 smol17-tr4 c16 vulkan 28.97 cuda 23.38
+3 smol17-tr4 p512 vulkan 97.16 95.91 cuda 68.75 68.23
+3 smol17-q3km c1 vulkan 8.00 cuda 7.72
+3 smol17-q3km c4 vulkan 11.51 cuda 11.67
+3 smol17-q3km c16 vulkan 22.83 cuda 20.06
+3 smol17-q3km p512 vulkan 73.84 72.94 cuda 56.34 55.82
+3 smol17-q4km c1 vulkan 6.60 cuda 6.59
+3 smol17-q4km c4 vulkan 13.61 cuda 14.04
+3 smol17-q4km c16 vulkan 22.68 cuda 22.22
+3 smol17-q4km p512 vulkan 74.23 73.36 cuda 56.82 56.36
+4 smol17-tr3c c1 vulkan 8.77 cuda 9.17
+4 smol17-tr3c c4 vulkan 11.51 cuda 12.43
+4 smol17-tr3c c16 vulkan 28.88 cuda 22.85
+4 smol17-tr3c p512 vulkan 92.97 91.76 cuda 65.06 64.50
+4 smol17-tr4 c1 vulkan 8.98 cuda 9.69
+4 smol17-tr4 c4 vulkan 11.70 cuda 12.95
+4 smol17-tr4 c16 vulkan 29.18 cuda 23.37
+4 smol17-tr4 p512 vulkan 97.43 96.06 cuda 68.57 67.95
+4 smol17-q3km c1 vulkan 8.04 cuda 7.74
+4 smol17-q3km c4 vulkan 11.52 cuda 11.77
+4 smol17-q3km c16 vulkan 22.81 cuda 19.97
+4 smol17-q3km p512 vulkan 73.81 72.96 cuda 56.42 55.92
+4 smol17-q4km c1 vulkan 6.60 cuda 6.60
+4 smol17-q4km c4 vulkan 13.62 cuda 13.98
+4 smol17-q4km c16 vulkan 22.69 cuda 22.26
+4 smol17-q4km p512 vulkan 74.21 73.36 cuda 57.02 56.52
+5 smol17-tr3c c1 vulkan 8.67 cuda 9.13
+5 smol17-tr3c c4 vulkan 11.50 cuda 12.39
+5 smol17-tr3c c16 vulkan 28.79 cuda 22.85
+5 smol17-tr3c p512 vulkan 93.32 91.99 cuda 65.18 64.61
+5 smol17-tr4 c1 vulkan 8.93 cuda 9.53
+5 smol17-tr4 c4 vulkan 11.73 cuda 13.04
+5 smol17-tr4 c16 vulkan 28.97 cuda 23.37
+5 smol17-tr4 p512 vulkan 97.16 95.81 cuda 68.87 68.34
+5 smol17-q3km c1 vulkan 8.00 cuda 7.72
+5 smol17-q3km c4 vulkan 11.51 cuda 11.69
+5 smol17-q3km c16 vulkan 22.81 cuda 20.03
+5 smol17-q3km p512 vulkan 73.95 73.18 cuda 56.58 56.03
+5 smol17-q4km c1 vulkan 6.61 cuda 6.61
+5 smol17-q4km c4 vulkan 13.67 cuda 14.09
+5 smol17-q4km c16 vulkan 22.82 cuda 22.23
+5 smol17-q4km p512 vulkan 74.28 73.40 cuda 57.27 56.71
+6 smol17-tr3c c1 vulkan 8.78 cuda 9.30
+6 smol17-tr3c c4 vulkan 11.62 cuda 12.52
+6 smol17-tr3c c16 vulkan 28.83 cuda 22.89
+6 smol17-tr3c p512 vulkan 93.31 92.11 cuda 65.23 64.70
+6 smol17-tr4 c1 vulkan 8.98 cuda 9.69
+6 smol17-tr4 c4 vulkan 11.78 cuda 13.00
+6 smol17-tr4 c16 vulkan 29.26 cuda 23.38
+6 smol17-tr4 p512 vulkan 96.68 95.36 cuda 68.77 68.21
+6 smol17-q3km c1 vulkan 8.03 cuda 7.74
+6 smol17-q3km c4 vulkan 11.53 cuda 11.74
+6 smol17-q3km c16 vulkan 22.89 cuda 20.06
+6 smol17-q3km p512 vulkan 73.95 73.07 cuda 56.38 55.86
+6 smol17-q4km c1 vulkan 6.63 cuda 6.60
+6 smol17-q4km c4 vulkan 13.59 cuda 14.01
+6 smol17-q4km c16 vulkan 22.83 cuda 22.28
+6 smol17-q4km p512 vulkan 74.38 73.59 cuda 57.25 56.73
+ 15:18:35 up  3:15,  1 user,  load average: 0.84, 0.89, 1.54

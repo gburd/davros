@@ -1,0 +1,36 @@
+[3/4] Preparing runtime...
+  device: NVIDIA L4
+Model format: GGUF
+Model Configuration:
+  dim:        1024
+  hidden_dim: 3072
+  n_layers:   28
+  n_heads:    16
+  n_kv_heads: 8
+  vocab_size: 151936
+  seq_len:    40960
+  act_type:   0 (SiLU)
+  rope_theta: 1000000.0
+  head_dim:   64
+  kv_dim:     512
+[MoE] Dense model (MoE disabled)
+[GGUF] Weights loaded (28 layers, arch=qwen3)
+KV cache: F32, max context: 35807 tokens (sizing tier: Quantized I8, RAM budget 60%)
+  device memory: 539.0 MB
+  single rows: worst relative L2 2.60e-06, argmax same
+  batched prefill: relative L2 1.96e-06 vs the CPU
+  command-buffer cache: 23 replays, 1 recordings
+  24-row step (cooperative matrices, f16 inputs): relative L2 1.90e-03 vs the CPU
+  position 299 (three attention tiles): relative L2 7.05e-04 vs the CPU
+  GQA-grouped attention, position 299: relative L2 1.08e-03 vs the CPU
+  8-bit activations vs f32: GPU mean KL 1.33e-04 nats, argmax 24/24; CPU 8-bit 1.32e-04, 24/24
+  fence waiter: 24 steps, 24 fds, logits same bits
+  mixed runs and a lone row: lone row relative L2 7.72e-04, run's last row 1.37e-03 vs the CPU
+  (the CPU KV cache is not F32) F16 KV cache comparison skipped
+  batch invariance (8-bit activations, F16 KV): 16-row vs 1-row steps, max |logit diff| 0.00e+00 of the range, 192/192 steps bit-identical
+  drafts (per-head attention): 1 decode rows alone and with 8 drafts (step of 9, limit 16): same bits
+  drafts (per-head attention): 3 decode rows alone and with 8 drafts (step of 11, limit 16): same bits
+  drafts (GQA split-K): 1 decode rows alone and with 8 drafts (step of 9, limit 16): same bits
+  drafts (GQA split-K): 3 decode rows alone and with 8 drafts (step of 11, limit 16): same bits
+
+=== 496/496 tests passed ===
