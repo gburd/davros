@@ -707,10 +707,13 @@ if(DAVROS_OPENVINO_DIR)
                  ${DAVROS_OPENVINO_DIR}/lib/intel64 ${DAVROS_OPENVINO_DIR}/lib NO_DEFAULT_PATH REQUIRED)
     set(OV_PROBE_LIB_SOURCES ${SOURCES})
     list(FILTER OV_PROBE_LIB_SOURCES EXCLUDE REGEX ".*cli/main\\.c$")
-    add_executable(ov_probe tools/ov_probe.c ${OV_PROBE_LIB_SOURCES})
-    target_include_directories(ov_probe PRIVATE ${DAVROS_OPENVINO_DIR}/include)
-    target_link_libraries(ov_probe PRIVATE ${OPENVINO_C_LIB} xtc Threads::Threads ${DAVROS_LIBM}
-                          ${CMAKE_DL_LIBS})
+    # ov_prefill: a dense model's prefill as one OpenVINO graph, against the CPU.
+    foreach(OV_TOOL ov_probe ov_prefill)
+        add_executable(${OV_TOOL} tools/${OV_TOOL}.c tools/ov_ir.c ${OV_PROBE_LIB_SOURCES})
+        target_include_directories(${OV_TOOL} PRIVATE ${DAVROS_OPENVINO_DIR}/include)
+        target_link_libraries(${OV_TOOL} PRIVATE ${OPENVINO_C_LIB} xtc Threads::Threads
+                              ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
+    endforeach()
 endif()
 
 # ---------------------------------------------------------------------------
