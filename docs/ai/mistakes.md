@@ -35,6 +35,16 @@
   code computes, never a look-alike from another tool; check a predictor for monotonicity in the
   resource it trades against.
 
+### 2026-11-23 — a restored shader stayed planted in the module; the server's text looked broken
+
+- wip/w3-trgpu: after planting two shader bugs to show test_vk_ops catches them, the shaders
+  were restored and only the test binaries relinked (relbuild.sh). davros-vulkan.so still held
+  the planted SPIR-V, so a server run gave garbage text for a trellis model while every test
+  passed, and half an hour went to chasing a forward-pass bug that did not exist.
+- Fix: `make release VULKAN=1` after restoring; the text was right.
+- Prevention: after any planted-bug check, rebuild every artifact that embeds the file (the
+  module embeds the shaders), not only the test that showed the failure.
+
 ### 2026-11-23 — a planted-bug check left its build in place; the next measurements used it
 
 - wip/w3-trellis: to show the LDLQ test catches a wrong damping, the source was edited on the

@@ -65,8 +65,8 @@ the input columns are rotated by a randomized Hadamard transform, each row
 is a path through a 4096-state trellis that emits a value from a fixed
 table, plus one scale per row); the embedding and output head get Q8_0.
 These are davros-only tensor types (`DV_TRELLIS`): other GGUF readers,
-llama.cpp included, refuse the file. They run on the CPU; `--device
-vulkan` and `--device cuda` refuse them for now.
+llama.cpp included, refuse the file. They run on the CPU and, with
+`--device vulkan` or `--device cuda`, on the GPU.
 
 ```sh
 davros --quantize SmolLM2-1.7B-Instruct-f16.gguf smollm2-tr3.gguf --type TR3 \
@@ -80,7 +80,11 @@ the codes minimize the plain error, which loses much more at 2 and 3 bits
 (SmolLM2-1.7B TR2: perplexity 10181 without, 17.0 with). The measurement
 holds n x n floats per input (SmolLM2-1.7B: 0.25 GiB a layer), so it runs a
 range of layers at a time, as many as a quarter of free RAM holds.
-Encoding is slow: SmolLM2-1.7B takes about 50 minutes on 16 threads, and decode is about 4x slower than the K-quants for now (SmolLM2-1.7B TR3 7 tok/s against 27 for Q3_K_M).
+Encoding is slow: SmolLM2-1.7B takes about 50 minutes on 16 threads. Decode
+is slower than the K-quants: SmolLM2-1.7B TR3 12.7 tok/s on 8 threads of an
+i7-12800H against 34 for Q3_K_M; on an RTX 3070 Ti 94 tok/s (Vulkan) and 81
+(CUDA) for one request against 115 and 139 for Q3_K_M, and at 16 requests
+450 (Vulkan) and 675 (CUDA) against 671 and 679.
 `--tensor-type name=TR2` sets one role; a tensor a trellis code cannot hold
 (a width with no Hadamard construction, a non-projection) falls back to
 Q8_0 and is reported.

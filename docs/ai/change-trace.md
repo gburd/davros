@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-23 — trellis codes on Vulkan and CUDA, faster CPU decode (wip/w3-trgpu, ROADMAP 5.12)
+
+- Vulkan (`gpu/vk_model.c`, `shaders/trellis_{rht,mv,dq}.comp`): DV_TRELLIS matrices uploaded
+  as stored (one buffer: signs, Paley B^T, per group codes/scales/map/table). A phase's input
+  is rotated once per sign set into its own xr region (q/k/v share one when the signs match);
+  up to 16 rows trellis_mv (table in shared memory, 2 weight rows per x load, <= 256
+  workgroups looping over row blocks), more rows dequantize to F16 into one scratch matrix and
+  take matmul_cm. `same_kernel_rows` covers WT_TR through mm_kernel. Refusal removed.
+- CUDA (`cuda/cu_kernels.cu` cu_tr_rht/cu_tr_gemv/cu_tr_dequant_f16, `cu_model.c`): the same
+  layout; GEMV below gemm_rows (table via __ldg, 2 rows a warp), cuBLAS on F16 copies above.
+- `quant/rht.h`: tr_rht_factor and tr_paley_t are inline so the modules build the same B.
+- CPU (`math/matmul_trellis.c`): one unaligned 64-bit load per 8-column chunk (bounded read for
+  the first 1-4 chunks), states by one 32-bit variable shift, two rows a pass on the one-token
+  AVX2 path. Same bits as before.
+- Tried and not kept: F16 table on AVX2 (25-50% slower), 4 rows a pass, mixed gather + scalar
+  loads, table from global memory on Vulkan, staged table on CUDA, NC 16 in trellis_mv.
+
 ### 2026-11-24 — --fit review fixes (wip/w3-fit)
 
 - What: `fit_files_id` (every `--fit-sens` file in the key); one device route for `--fit
