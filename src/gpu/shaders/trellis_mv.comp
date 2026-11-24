@@ -64,9 +64,10 @@ void main() {
                     uint jj = min(j0 + w, p.grows - 1u);
                     I32Buf C = I32Buf(p.codes + uint64_t(jj) * words * 4u);
                     uint lo = uint(C.v[wi]), hi = wi + 1u < words ? uint(C.v[wi + 1u]) : 0u;
+                    uint64_t v = ((uint64_t(hi) << 32) | uint64_t(lo)) >> (bit & 31u);
                     float wv[8];
                     [[unroll]] for (uint i = 0; i < 8u; i++) {
-                        uint st = tr_state_at(lo, hi, (bit & 31u) + (7u - i) * p.k);
+                        uint st = uint(v >> ((7u - i) * p.k)) & 4095u;
                         wv[i] = TABN > 1u ? tab[st] : T.v[st];
                     }
                     vec4 w0 = vec4(wv[0], wv[1], wv[2], wv[3]), w1 = vec4(wv[4], wv[5], wv[6], wv[7]);

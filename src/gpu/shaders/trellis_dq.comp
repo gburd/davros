@@ -29,10 +29,11 @@ void main() {
         I32Buf C = I32Buf(p.codes + uint64_t(j) * words * 4u);
         uint bit = (P - 8u - 8u * c) * p.k, w = bit >> 5;
         uint lo = uint(C.v[w]), hi = w + 1u < words ? uint(C.v[w + 1u]) : 0u;
+        uint64_t v = ((uint64_t(hi) << 32) | uint64_t(lo)) >> (bit & 31u);
         float s = F32Buf(p.scales).v[j];
         float wv[8];
         [[unroll]] for (uint i = 0; i < 8u; i++) {
-            uint st = tr_state_at(lo, hi, (bit & 31u) + (7u - i) * p.k);
+            uint st = uint(v >> ((7u - i) * p.k)) & 4095u;
             wv[i] = (TABN > 1u ? tab[st] : T.v[st]) * s;
         }
         uint row = p.rowmap != 0ul ? uint(I32Buf(p.rowmap).v[j]) : j;

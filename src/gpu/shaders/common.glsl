@@ -65,11 +65,3 @@ float wg_max(float v) {
     barrier();
     return t;
 }
-
-// Trellis codes (quant/trellis.h): the 12-bit state at bit s of the 64-bit
-// window hi:lo, in 32-bit operations (GPUs without native 64-bit integers,
-// e.g. NVIDIA Pascal, emulate a uint64 shift with several instructions).
-uint tr_state_at(uint lo, uint hi, uint s) {
-    uint v = s >= 32u ? hi >> (s - 32u) : (s == 0u ? lo : (lo >> s) | (hi << (32u - s)));
-    return v & 4095u;
-}
