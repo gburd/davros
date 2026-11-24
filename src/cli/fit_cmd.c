@@ -99,20 +99,20 @@ static int source_ok(const SrcModel *m, const char *path) {
 
 /* ── The budget ──────────────────────────────────────────────────────── */
 
+/* The budget per device.  Both forms take the same device route: the
+ * device is opened (so a bad --device stops the run before any quantizing)
+ * and the layer split found (device_fit_budget), so every tensor is priced,
+ * and offered types, on the device it will run on.  --fit auto keeps the
+ * measured bytes per device; --fit <size> replaces them with its size, which
+ * plan_and_write shares between the devices of a split. */
 static int budget_of(const CliArgs *a, const SrcModel *m, FitKey *k) {
-    k->n_devices = 1;
-    k->gpu_from = -1;
-    if (strcmp(a->fit, "auto") != 0) {
-        int64_t v;
-        if (fit_parse_size(a->fit, &v) != 0) {
-            fprintf(stderr, "Error: --fit %s: a size (6GB, 6000MB, 5.5GiB) or auto\n", a->fit);
-            return -1;
-        }
-        k->budget[0] = (uint64_t)v;
-        snprintf(g_info.budget, sizeof(g_info.budget), "%.2f GB", (double)v / 1e9);
-        return 0;
+    int fixed = strcmp(a->fit, "auto") != 0;
+    int64_t v = 0;
+    if (fixed && fit_parse_size(a->fit, &v) != 0) {
+        fprintf(stderr, "Error: --fit %s: a size (6GB, 6000MB, 5.5GiB) or auto\n", a->fit);
+        return -1;
     }
-    if (k->target == FIT_TARGET_DISK) {
+    if (!fixed && k->target == FIT_TARGET_DISK) {
         fprintf(stderr, "Error: --fit auto measures RAM or VRAM; with --fit-target disk give a "
                         "size\n");
         return -1;
@@ -126,11 +126,22 @@ static int budget_of(const CliArgs *a, const SrcModel *m, FitKey *k) {
     int slots = a->server_mode && a->parallel > 0 ? a->parallel : 1;
     int gl =
         a->gpu_layers == GPU_LAYERS_ALL || a->gpu_layers == GPU_LAYERS_UNSET ? -1 : a->gpu_layers;
-    const char *dev = k->target == FIT_TARGET_VRAM ? (a->device ? a->device : "vulkan") : a->device;
+    /* auto with --fit-target vram measures a GPU even without --device; a
+     * size needs no measuring, so only a --device opens one. */
+    const char *dev = !fixed && k->target == FIT_TARGET_VRAM && !a->device ? "vulkan" : a->device;
     if (device_fit_budget(dev, &cfg, &mc, slots, ctx, args_batch_tokens(a), gl, k->budget,
                           &k->n_devices, &k->gpu_from) != 0)
         return -1;
-    if (k->n_devices == 1 && dev && strcmp(dev, "cpu") != 0) k->target = FIT_TARGET_VRAM;
+    int gpu = dev && strcmp(dev, "cpu") != 0;
+    if (gpu && k->n_devices == 1) k->gpu_from = FIT_GPU_ALL;
+    if (fixed) {
+        k->budget[0] = (uint64_t)v;
+        k->budget[1] = 0;
+        snprintf(g_info.budget, sizeof(g_info.budget), "%.2f GB%s", (double)v / 1e9,
+                 k->n_devices > 1 ? " (RAM and the GPU's together)" : gpu ? " (the GPU's)" : "");
+        return 0;
+    }
+    if (gpu && k->n_devices == 1) k->target = FIT_TARGET_VRAM;
     snprintf(g_info.budget, sizeof(g_info.budget), "auto: %.2f GB%s%s (%d x %d positions of KV)",
              (double)k->budget[0] / 1e9, k->n_devices > 1 ? " of RAM, " : "",
              k->n_devices > 1 ? "and the GPU's" : "", slots, ctx);
@@ -218,7 +229,11 @@ static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const 
                g_info.approximate ? " (its codes mapped to the nearest K-quant)" : "",
                mapped < it.n ? "; the rest from the proxy" : "");
     }
-    if (fit_items_plan(&it, k->budget, k->n_devices) != 0) goto done;
+    uint64_t budget[2] = { k->budget[0], k->budget[1] };
+    if (k->n_devices > 1 && strcmp(a->fit, "auto") != 0 &&
+        fit_items_split(&it, k->budget[0], budget) != 0)
+        goto done;
+    if (fit_items_plan(&it, budget, k->n_devices) != 0 || fit_items_check(&it) != 0) goto done;
     uint64_t cost[2];
     double loss;
     fit_items_totals(&it, cost, &loss);

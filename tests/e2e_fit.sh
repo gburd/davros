@@ -10,6 +10,8 @@
 #   - --fit-show prints the plan; --fit-show on a plain GGUF is refused;
 #   - the server with --fit reports features.fit (budget, sensitivity "proxy",
 #     the file, cached) in /v1/config;
+#   - with FIT_DEVICE set (a GPU), an absolute budget with that --device plans no trellis
+#     code, whole and split, and the server answers;
 #   - a budget below the smallest plan, a quantized source and a bad size are
 #     refused with a message, and no file is left in the cache.
 # Usage: tests/e2e_fit.sh <hf-dir> <quantized.gguf>
@@ -110,6 +112,30 @@ t4=$(timeout 900 "$BIN" --model "$HF" --fit "$B2" --fit-target disk --fit-cache 
 grep -q "\[fit\] plan:.*TR[234]" "$TMP/run4.log" && pass "--fit-codes all picks trellis codes" ||
     fail "--fit-codes all picks trellis codes ($(grep '\[fit\] plan' "$TMP/run4.log"))"
 [ -n "$t4" ] && pass "the trellis plan runs ($t4)" || fail "the trellis plan runs"
+
+# 6b. With FIT_DEVICE (a GPU, e.g. vulkan:1) and a VULKAN=1 build: an absolute budget with
+#     --fit-codes all and that device, all on the GPU and split with --gpu-layers, plans no
+#     trellis code (the GPU runs none) and the server answers.
+if [ -n "${FIT_DEVICE:-}" ]; then
+    for gl in all 10; do
+        ga=(); [ "$gl" != all ] && ga=(--gpu-layers "$gl")
+        timeout 900 "$BIN" --model "$HF" --fit "$B2" --fit-target disk --fit-cache "$C" --fit-codes all \
+            --device "$FIT_DEVICE" "${ga[@]}" --server --port "$PORT" --web-ui off --no-update-check \
+            --threads 4 > "$TMP/gpu-$gl.log" 2>&1 &
+        SERVER_PID=$!
+        for _ in $(seq 1 900); do
+            curl -s -o /dev/null "$URL/health" 2>/dev/null && break
+            kill -0 "$SERVER_PID" 2>/dev/null || break
+            sleep 1
+        done
+        r=$(curl -s "$URL/v1/chat/completions" -H 'content-type: application/json' \
+            -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":12,"temperature":0}')
+        stop_server
+        ! grep -q "\[fit\] plan:.*TR[234]" "$TMP/gpu-$gl.log" && echo "$r" | grep -q Paris &&
+            pass "--device $FIT_DEVICE (gpu layers $gl): no trellis, answers Paris" ||
+            fail "--device $FIT_DEVICE (gpu layers $gl): $(grep -E 'Error|\[fit\] plan' "$TMP/gpu-$gl.log" | head -2)"
+    done
+fi
 
 # 7. Refusals, and nothing left behind.
 refused() {   # name args... : exits non-zero with an Error line

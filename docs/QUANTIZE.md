@@ -114,7 +114,14 @@ quantized source is refused (requantizing compounds the error).
 `auto` takes free RAM (or, with `--device`, 85% of the GPU's memory; with
 `--gpu-layers` below the layer count, a budget for each), less the KV
 cache of `--ctx-size` (default 4096) x `--parallel` positions at
-`--kv-type`, the logits and step buffers, and a 10% margin.
+`--kv-type`, the logits and step buffers, and a margin of 10% of the free
+RAM.
+
+With `--device` a GPU, both forms plan for the device the tensors run on:
+each tensor is priced as that device holds it (the GPU holds Q2_K, Q3_K,
+Q5_K and Q4_0..Q5_1 as Q8_0), no tensor gets a trellis code (the GPU module
+refuses a model with any), and with `--gpu-layers` a size is shared
+between the CPU's layers and the GPU's.
 
 The output head, and a tied token embedding (which is the head), keep at
 least Q6_K; an untied embedding at least Q4_K, as llama.cpp's mixes do.

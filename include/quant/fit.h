@@ -69,6 +69,7 @@ typedef struct {
     int type[FIT_MAX_OPTIONS]; /* GGUFType, cheapest first */
     FitOption opt[FIT_MAX_OPTIONS];
     int device; /* 0, or 1 for the GPU part of a layer split */
+    int gpu_types; /* the run has a GPU: only types its module reads (see fit_items_build) */
     int choice; /* index into type after planning */
     int measured; /* the loss came from a measurement file */
 } FitItem;
@@ -80,16 +81,37 @@ typedef struct {
     int tied;
 } FitItems;
 
-/* Every quantizable tensor of m with its options, priced on target; a
- * tensor of layer >= gpu_from (and output.weight) is on device 1, priced as
- * VRAM, when gpu_from >= 0.  Losses are zero until a sensitivity source fills them.
- * 0, or -1 with a message. */
+/* fit_items_build's gpu_from for a run with every layer on one GPU (one
+ * budget, the GPU's). */
+#define FIT_GPU_ALL (-2)
+
+/* Every quantizable tensor of m with its options, priced on target.  With
+ * gpu_from >= 0 a tensor of layer >= gpu_from (and output.weight) is on
+ * device 1, the GPU; with FIT_GPU_ALL every tensor is on the GPU and on
+ * device 0; with -1 none is.  A tensor on the GPU is priced as VRAM (its
+ * file bytes when target is disk).  When the run has a GPU at all, no tensor
+ * is offered a trellis code and no routed expert a type the GPU's expert
+ * kernels do not read: the GPU module checks every layer's types before it
+ * takes any (vk_model_supported), the CPU part of a split included.  Losses
+ * are zero until a sensitivity source fills them.  0, or -1 with a
+ * message. */
 int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int target, int gpu_from);
+
+/* An absolute budget of total bytes for a plan on two devices, as budget[d]
+ * per device: each device gets its cheapest plan, and the room above both
+ * is shared in proportion to what each device could still spend.  0, or -1
+ * with a message when total is below the cheapest plan of both. */
+int fit_items_split(const FitItems *it, uint64_t total, uint64_t budget[2]);
 void fit_items_free(FitItems *it);
 
 /* The knapsack per device: budget[d] bytes (fixed bytes included) for
  * device d.  0, or -1 with a message (a budget below the cheapest plan). */
 int fit_items_plan(FitItems *it, const uint64_t budget[2], int n_devices);
+
+/* Refuses a plan the run's GPU cannot take: with a GPU in the run, a
+ * trellis code or an expert type its expert kernels do not read on any
+ * tensor.  0, or -1 naming the first such tensor. */
+int fit_items_check(const FitItems *it);
 
 /* Sums of the chosen options: bytes per device (fixed included) and loss. */
 void fit_items_totals(const FitItems *it, uint64_t cost[2], double *loss);

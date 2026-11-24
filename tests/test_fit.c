@@ -212,6 +212,59 @@ static void test_trellis_options(SrcModel *m) {
     fit_items_free(&g);
 }
 
+/* --fit <size> --device <gpu> (FIT_GPU_ALL, or a split): whatever the
+ * target, no trellis option when the run has a GPU, RAM prices are the
+ * GPU's, a trellis choice is refused, and a split budget gives each device
+ * at least its cheapest plan. */
+static void test_gpu_options(SrcModel *m) {
+    FitItems d, r, c;
+    TEST_ASSERT(fit_items_build(&d, m, "all", FIT_TARGET_DISK, FIT_GPU_ALL) == 0 &&
+                    fit_items_build(&r, m, "all", FIT_TARGET_RAM, FIT_GPU_ALL) == 0 &&
+                    fit_items_build(&c, m, "all", FIT_TARGET_RAM, -1) == 0,
+                "items built");
+    int tr = 0, q3_as_q8 = 0;
+    for (int i = 0; i < d.n; i++) {
+        for (int o = 0; o < d.items[i].n_opt; o++) tr += qmix_trellis_k(d.items[i].type[o]) != 0;
+        for (int o = 0; o < r.items[i].n_opt; o++)
+            if (r.items[i].type[o] == GGUF_TYPE_Q3_K)
+                q3_as_q8 = r.items[i].opt[o].cost == (double)(ROWS * COLS / 32 * 34);
+    }
+    TEST_ASSERT(tr == 0, "no trellis option on a GPU tensor, even with --fit-target disk");
+    TEST_ASSERT(q3_as_q8, "a GPU tensor's Q3_K is priced as the Q8_0 the GPU holds");
+    int at = -1;
+    for (int i = 0; i < c.n && at < 0; i++)
+        for (int o = 0; o < c.items[i].n_opt; o++)
+            if (qmix_trellis_k(c.items[i].type[o])) {
+                at = i;
+                c.items[i].choice = o;
+                break;
+            }
+    TEST_ASSERT(at >= 0 && fit_items_check(&c) == 0, "trellis on the CPU passes the check");
+    if (at >= 0) c.items[at].gpu_types = 1;
+    TEST_ASSERT(fit_items_check(&c) != 0, "trellis on a GPU tensor is refused");
+    FitItems s;
+    uint64_t b[2] = { 0, 0 };
+    /* gpu_from 1: the one layer stays on the CPU, only the run has a GPU. */
+    TEST_ASSERT(fit_items_build(&s, m, "all", FIT_TARGET_RAM, 1) == 0, "split items built");
+    int tr_split = 0;
+    for (int i = 0; i < s.n; i++)
+        for (int o = 0; o < s.items[i].n_opt; o++)
+            tr_split += qmix_trellis_k(s.items[i].type[o]) != 0;
+    TEST_ASSERT(tr_split == 0, "no trellis on the CPU layers of a split either");
+    fit_items_free(&s);
+    TEST_ASSERT(fit_items_build(&s, m, "kquant", FIT_TARGET_RAM, 0) == 0, "split items built");
+    uint64_t lo[2] = { s.fixed[0], s.fixed[1] };
+    for (int i = 0; i < s.n; i++) lo[s.items[i].device] += (uint64_t)s.items[i].opt[0].cost;
+    TEST_ASSERT(fit_items_split(&s, lo[0] + lo[1] + 100000, b) == 0 && b[0] >= lo[0] &&
+                    b[1] >= lo[1] && b[0] + b[1] == lo[0] + lo[1] + 100000,
+                "a split budget covers each device's cheapest plan");
+    TEST_ASSERT(fit_items_split(&s, lo[0] + lo[1] - 1, b) != 0, "below both: refused");
+    fit_items_free(&d);
+    fit_items_free(&r);
+    fit_items_free(&c);
+    fit_items_free(&s);
+}
+
 static void test_plan_and_file(void) {
     const char *path = write_model();
     TEST_ASSERT(path != NULL, "model written");
@@ -219,6 +272,7 @@ static void test_plan_and_file(void) {
     TEST_ASSERT(path && src_model_open(&m, path) == TN_OK, "model opens");
     if (m) plan_and_check(m);
     if (m) test_trellis_options(m);
+    if (m) test_gpu_options(m);
     src_model_close(m);
 }
 

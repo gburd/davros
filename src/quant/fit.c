@@ -186,6 +186,13 @@ static double type_bpw(int type) {
  * floor.  The output head and a tied embedding (which is the head) keep at
  * least Q6_K's bits, an untied embedding Q4_K's, as llama.cpp's mixes do
  * (Q4_K_M: output Q6_K, token_embd Q4_K). */
+/* The types vk_model.c's routed-expert shaders read (expert_type): an
+ * expert tensor on the GPU gets only these. */
+static int gpu_expert_type_ok(int type) {
+    return type == GGUF_TYPE_F16 || type == GGUF_TYPE_Q8_0 || type == GGUF_TYPE_Q4_K ||
+           type == GGUF_TYPE_Q6_K;
+}
+
 static int item_options(FitItem *it, const SrcTensor *t, const FitCodes *c, int target, int tied) {
     int embd = strcmp(t->name, "token_embd.weight") == 0;
     int head = strcmp(t->name, "output.weight") == 0 || (embd && tied);
@@ -194,12 +201,13 @@ static int item_options(FitItem *it, const SrcTensor *t, const FitCodes *c, int 
     int nt = t->dims[0] % 256 == 0 ? c->n256 : c->n32;
     int cand[FIT_MAX_OPTIONS], nc = 0;
     for (int k = 0; k < nt; k++) cand[nc++] = ty[k];
-    if (c->trellis && target != FIT_TARGET_VRAM && !head && !embd &&
+    if (c->trellis && !it->gpu_types && target != FIT_TARGET_VRAM && !head && !embd &&
         qmix_trellis_fits(t->name, t->n_dims, (int64_t)t->dims[0]))
         for (int k = 2; k <= 4 && nc < FIT_MAX_OPTIONS; k++) cand[nc++] = QMIX_TYPE_TR(k);
     it->n_opt = 0;
     for (int k = 0; k < nc; k++) {
         if (type_bpw(cand[k]) < floor - 1e-9 || (embd && !embd_type_ok(cand[k]))) continue;
+        if (it->gpu_types && strstr(t->name, "_exps") && !gpu_expert_type_ok(cand[k])) continue;
         uint64_t cost = fit_price(t, cand[k], target, tied);
         if (cost == 0) continue;
         /* Insert by price, so options stay cheapest first. */
@@ -254,7 +262,10 @@ int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int targ
         FitItem *x = &it->items[it->n];
         x->name = t.name;
         x->device = dev;
-        if (item_options(x, &t, c, dev ? FIT_TARGET_VRAM : target, it->tied) != 0) {
+        x->gpu_types = gpu_from != -1;
+        int on_gpu = dev || gpu_from == FIT_GPU_ALL;
+        int price_on = on_gpu && target != FIT_TARGET_DISK ? FIT_TARGET_VRAM : target;
+        if (item_options(x, &t, c, price_on, it->tied) != 0) {
             fprintf(stderr, "Error: --fit: no %s type fits %s (%llu columns)\n", codes, t.name,
                     (unsigned long long)t.dims[0]);
             fit_items_free(it);
@@ -262,6 +273,29 @@ int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int targ
         }
         it->n++;
     }
+    return 0;
+}
+
+int fit_items_split(const FitItems *it, uint64_t total, uint64_t budget[2]) {
+    /* Options are cheapest first, so the first is each tensor's least and
+     * the last its most.
+     * shortcut: a fixed share per device, not one knapsack over both;
+     * upgrade if split plans at a fixed size show a measurable loss. */
+    double lo[2] = { (double)it->fixed[0], (double)it->fixed[1] }, span[2] = { 0, 0 };
+    for (int i = 0; i < it->n; i++) {
+        const FitItem *x = &it->items[i];
+        lo[x->device] += x->opt[0].cost;
+        span[x->device] += x->opt[x->n_opt - 1].cost - x->opt[0].cost;
+    }
+    double room = (double)total - lo[0] - lo[1];
+    if (room < 0) {
+        fprintf(stderr, "Error: --fit: the budget is %.1f MB below the smallest plan\n",
+                -room / 1e6);
+        return -1;
+    }
+    double share = span[0] + span[1] > 0 ? span[0] / (span[0] + span[1]) : 0.5;
+    budget[0] = (uint64_t)(lo[0] + room * share);
+    budget[1] = total - budget[0];
     return 0;
 }
 
@@ -301,6 +335,20 @@ done:
 int fit_items_plan(FitItems *it, const uint64_t budget[2], int n_devices) {
     for (int d = 0; d < n_devices; d++)
         if (plan_device(it, d, budget[d]) != 0) return -1;
+    return 0;
+}
+
+int fit_items_check(const FitItems *it) {
+    for (int i = 0; i < it->n; i++) {
+        const FitItem *x = &it->items[i];
+        int t = x->type[x->choice];
+        if (!x->gpu_types) continue;
+        if (qmix_trellis_k(t) || (strstr(x->name, "_exps") && !gpu_expert_type_ok(t))) {
+            fprintf(stderr, "Error: --fit: the plan puts %s on %s, which the GPU does not run\n",
+                    qmix_trellis_k(t) ? "a trellis code" : gguf_type_name((GGUFType)t), x->name);
+            return -1;
+        }
+    }
     return 0;
 }
 
