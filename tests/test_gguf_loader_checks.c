@@ -27,6 +27,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "core/platform.h"
+#if TN_POSIX
+#include <unistd.h>
+#endif
 
 /* Tiny llama: dim D (8), 2 heads (head 4), 1 kv head, ffn 16, vocab 6, 1 layer. */
 static int D = 8;   /* 32 for the Q8_0 test (32-element blocks) */
@@ -137,6 +141,31 @@ static TernaryError load(GGUFHeader *h, Loaded *L) {
         L->moe_ok = 1;
     }
     return weights_from_gguf(&L->w, &L->cfg, h, &L->store);
+}
+
+/* load() with the loader's stderr captured into msg (POSIX; elsewhere
+ * msg stays empty). */
+static TernaryError load_capture(GGUFHeader *h, Loaded *L, char *msg, size_t msg_sz) {
+    msg[0] = '\0';
+#if TN_POSIX
+    int fds[2];
+    if (pipe(fds) != 0) return load(h, L);
+    fflush(stderr);
+    int saved = dup(2);
+    dup2(fds[1], 2);
+    TernaryError e = load(h, L);
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    close(fds[1]);
+    ssize_t r = read(fds[0], msg, msg_sz - 1);
+    msg[r > 0 ? r : 0] = '\0';
+    close(fds[0]);
+    return e;
+#else
+    (void)msg_sz;
+    return load(h, L);
+#endif
 }
 
 static void unload(Loaded *L, GGUFHeader *h) {
@@ -2005,6 +2034,24 @@ static void test_modern_bert_matches_reference(void) {
     find_mut(h, "token_types.weight")->dims[1] = 2;
     find_mut(h, "token_types.weight")->size_bytes = 2 * (size_t)D * sizeof(float);
     TEST_ASSERT(load(h, &L) == TN_ERR_INVALID_WEIGHTS, "two token_types rows refused");
+    unload(&L, h);
+
+    /* Step 4: the mistakes of a hand-converted fine-tune are refused with
+     * a message naming the cause: no decision.block_count (the head read
+     * as an encoder block), or a fused QKV missing in a head block. */
+    char out[512];
+    h = build_modern(1);
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strcmp(h->meta[i].key, "modern-bert.decision.block_count") == 0)
+            snprintf(h->meta[i].key, sizeof(h->meta[i].key), "modern-bert.unused");
+    TEST_ASSERT(load_capture(h, &L, out, sizeof(out)) == TN_ERR_INVALID_WEIGHTS &&
+                strstr(out, "decision.block_count missing"), "no decision.block_count: refused, named");
+    unload(&L, h);
+    h = build_modern(1);
+    GGUFTensor *qkv = find_mut(h, "blk.2.attn_qkv.weight");
+    snprintf(qkv->name, sizeof(qkv->name), "blk.2.attn_qkv_x.weight");
+    TEST_ASSERT(load_capture(h, &L, out, sizeof(out)) == TN_ERR_INVALID_WEIGHTS &&
+                strstr(out, "missing tensor 'blk.2.attn_qkv.weight'"), "no attn_qkv: refused, named");
     unload(&L, h);
 }
 

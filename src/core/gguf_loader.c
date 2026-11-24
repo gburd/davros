@@ -2373,7 +2373,11 @@ static TernaryError enc_qkv_load(const GGUFHeader *hdr, GGUFWeightStore *store, 
     snprintf(nb, sizeof(nb), "blk.%d.attn_qkv.weight", l);
     const GGUFTensor *fq = gguf_find_tensor(hdr, nb);
     GGUFTensor vq, vk, vv;
-    if (!fq || !tensor_shape_ok(fq, (uint64_t)dim, 3u * (uint64_t)dim) ||
+    if (!fq) {
+        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", nb);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (!tensor_shape_ok(fq, (uint64_t)dim, 3u * (uint64_t)dim) ||
         !fused_rows(&vq, fq, 0, dim) || !fused_rows(&vk, fq, dim, dim) || !fused_rows(&vv, fq, 2 * dim, dim))
         return TN_ERR_INVALID_WEIGHTS;
     EncLinear *dst[3] = { &L->q, &L->k, &L->v };
@@ -2423,6 +2427,21 @@ static TernaryError enc_modern_layers(const GGUFHeader *hdr, GGUFWeightStore *st
         snprintf(nb, sizeof(nb), "blk.%d.ffn_norm.weight", l);
         L->out_norm_w = norm_to_f32(hdr, nb, (size_t)dim, store);
         if (!L->out_norm_w) return TN_ERR_INVALID_WEIGHTS;
+        /* A decision head's blocks (ffn_up as wide as ffn_down, no GLU)
+         * read as encoder blocks, or one feed_forward_length for blocks of
+         * two widths: say which key makes them so. */
+        snprintf(nb, sizeof(nb), "blk.%d.ffn_up.weight", l);
+        const GGUFTensor *up = gguf_find_tensor(hdr, nb);
+        snprintf(nb, sizeof(nb), "blk.%d.ffn_down.weight", l);
+        const GGUFTensor *dn = gguf_find_tensor(hdr, nb);
+        if (up && dn && up->n_dims == 2 && dn->n_dims == 2 &&
+            (up->dims[1] != 2u * dn->dims[0] || dn->dims[0] != (uint64_t)L->ff)) {
+            fprintf(stderr, "[gguf_loader] blk.%d: ffn_up has %llu rows and ffn_down %llu columns, "
+                            "feed_forward_length says %d (a GLU needs 2 x): is %s.decision.block_count "
+                            "missing, or feed_forward_length not one value per block?\n",
+                    l, (unsigned long long)up->dims[1], (unsigned long long)dn->dims[0], L->ff, hdr->arch);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
         if ((e = enc_qkv_load(hdr, store, l, dim, L)) != TN_OK ||
             (e = enc_linear_load(hdr, store, l, "attn_output", dim, dim, &L->o)) != TN_OK ||
             (e = enc_linear_load(hdr, store, l, "ffn_up", 2 * L->ff, dim, &L->up)) != TN_OK ||
@@ -2499,6 +2518,14 @@ static TernaryError enc_decision_load(const GGUFHeader *hdr, GGUFWeightStore *st
         EncLayer *L = &d->layers[i];
         L->ff = meta_array_at(hdr, fk, l);
         if (L->ff <= 0) L->ff = 4 * dim;
+        snprintf(nb, sizeof(nb), "blk.%d.ffn_up.weight", l);
+        const GGUFTensor *up = gguf_find_tensor(hdr, nb);
+        if (up && up->n_dims == 2 && up->dims[1] != (uint64_t)L->ff) {
+            fprintf(stderr, "[gguf_loader] decision block %d: ffn_up has %llu rows, feed_forward_length "
+                            "says %d: is feed_forward_length not one value per block?\n",
+                    l, (unsigned long long)up->dims[1], L->ff);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
         snprintf(nb, sizeof(nb), "blk.%d.attn_norm", l);
         if ((e = enc_norm_load(hdr, store, nb, dim, &L->attn_norm_w, &L->attn_norm_b)) != TN_OK) return e;
         snprintf(nb, sizeof(nb), "blk.%d.ffn_norm", l);
