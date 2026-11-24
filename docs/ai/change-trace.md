@@ -1,8 +1,19 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-23. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-24. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-24 — --fit review fixes (wip/w3-fit)
+
+- What: `fit_files_id` (every `--fit-sens` file in the key); one device route for `--fit
+  <size>` and `auto` (`FIT_GPU_ALL`, `fit_items_split`, `fit_items_check`; no trellis when a GPU
+  is in the run); auto budget steps (`fit_budget_step`, `FIT_AUTO_STEPS` 16) with a neighbour
+  lookup; `fit_file_check` and rebuild; readable cache names with `davros.fit.key`;
+  `--fit-cache-mb` LRU eviction; imatrix via temp + rename, versioned name; no F16 in RAM/VRAM
+  plans; units in any case; `DAVROS_TEST_FREE_RAM` for the e2e. FIT_QUANT_VERSION 5.
+- Why: review /scratch/davros/reviews/w3-fit.md F1-F4 and its low items.
+- Verified: test_fit 77/77, e2e_fit 21/21 (+2 with `FIT_DEVICE=vulkan:1` on arnold's 1050 Ti).
 
 ### 2026-11-23 — The fit mode, --fit (wip/w3-fit, ROADMAP 5.12 step 2)
 

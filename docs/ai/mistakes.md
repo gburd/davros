@@ -5,6 +5,22 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-24.
 
+### 2026-11-24 — --fit cache keyed on raw inputs; a size ignored --device
+
+- wip/w3-fit review (F1-F4): the cache key held `--fit auto`'s budget in bytes, which moves
+  with MemAvailable, so every start re-quantized and wrote another model-sized file; the key
+  hashed `--fit-sens a,b` as one unreadable path (id 0, the proxy's); a cached file was used if
+  non-empty, so a truncated one failed every start; and `--fit <size>` skipped the device
+  route, so trellis codes reached a GPU run (the server refused the file it had just cached).
+  Also found while fixing: `vk_model_supported` checks every layer's types, so even the CPU
+  layers of a `--gpu-layers` split must not get trellis.
+- Fix: auto budgets rounded to 16 steps between the cheapest and the dearest plan, with a
+  neighbour-step lookup; every listed sens file hashed; files checked (span, `davros.fit.key`)
+  and rebuilt; one device route for both budget forms; no trellis whenever a GPU is in the run.
+- Prevention: a cache key holds only inputs that are stable between runs that should share an
+  entry; test the second start under a moved input, not the same command twice. Test a
+  combination of flags (a size and a device) through the path the other form takes.
+
 ### 2026-11-23 — fit priors fitted to the wrong error; an importance-aware Q2_K scored below Q3_K
 
 - wip/w3-fit: the proxy's first priors divided LookAtMyQuant's measured KL by *its* "rel err"
