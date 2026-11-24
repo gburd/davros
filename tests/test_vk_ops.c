@@ -17,8 +17,9 @@
  * it, alone or with 15 other rows (2026-11-15).
  * Trellis codes (2026-11-23): trellis_rht against tr_rht (same bits),
  * trellis_mv against tr_matmul (float tolerance, and the same bits for a
- * row alone or with 15 others), trellis_dq against tr_decode_row within
- * one f16 step (GLSL leaves packHalf2x16's rounding to the device), for one row group and for two groups with row maps,
+ * row alone or with 15 others), trellis_dq against tr_decode_row (within
+ * one f16 step as F16, the same bits as F32), for one row group and for
+ * two groups with row maps,
  * at widths with and without Paley's factor.
  */
 #include "test_harness.h"
@@ -275,7 +276,7 @@ static void test_matvec_q8(VkCtx *vk, VkPipe *pq, uint32_t sg) {
 }
 typedef struct { uint64_t x, out, signs, bt; uint32_t n, a, p, pad; float norm; } PTrRht;
 typedef struct { uint64_t codes, x, out, scales, rowmap, table; uint32_t n, d, rows, k, grows, accumulate; } PTrMv;
-typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grows; } PTrDq;
+typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grows, f32; } PTrDq;
 
 /* A random d x n matrix encoded at k bits, as groups row groups: with two,
  * rows alternate between them (row maps), the second at k - 1 bits (k = 1:
@@ -410,30 +411,41 @@ static void test_trellis_one(VkCtx *vk, VkPipe *prht, VkPipe *pmv, VkPipe *pdq, 
         }
     }
     /* Dequantization: f16 of table[state] * scale, at the matrix row. */
-    uint16_t *h = (uint16_t *)malloc((size_t)n * d * 2);
-    VkBuf *bh = vk_buf_new(vk, (size_t)n * d * 2, 0);
-    vk_begin(vk);
-    for (int g = 0; g < m.n_groups; g++) {
-        PTrDq p = { vk_buf_addr(bc[g]), vk_buf_addr(bh), vk_buf_addr(bsc[g]), vk_buf_addr(bm[g]),
-                    vk_buf_addr(bt[g]), (uint32_t)n, (uint32_t)m.g[g].k, (uint32_t)m.g[g].rows };
-        uint32_t items = (uint32_t)m.g[g].rows * (uint32_t)(n / 8);
-        vk_dispatch(vk, pdq, &p, (items + 255) / 256, 1, 1);
-    }
-    vk_submit_wait(vk);
-    vk_download(vk, bh, 0, h, (size_t)n * d * 2);
-    int dq_ok = 1;
-    for (int g = 0; g < m.n_groups; g++)
-        for (int r = 0; r < m.g[g].rows; r++) {
-            const int row = m.g[g].row_map ? m.g[g].row_map[r] : r;
-            tr_decode_row(&m, g, r, tmp);
-            for (int j = 0; j < n; j++) {
-                /* One f16 step: 2^-10 relative, 2^-24 near zero. */
-                const float v = tmp[j], gv = half_value(h[(size_t)row * n + j]);
-                if (fabsf(gv - v) > fmaxf(fabsf(v) * (1.0f / 1024.0f), 1.0f / 16777216.0f)) dq_ok = 0;
-            }
+    /* f16 (within one f16 step of tr_decode_row: GLSL leaves
+     * packHalf2x16's rounding to the device), then f32 (its bits). */
+    void *h = malloc((size_t)n * d * 4);
+    VkBuf *bh = vk_buf_new(vk, (size_t)n * d * 4, 0);
+    for (uint32_t f32 = 0; f32 < 2; f32++) {
+        vk_begin(vk);
+        for (int g = 0; g < m.n_groups; g++) {
+            PTrDq p = { vk_buf_addr(bc[g]), vk_buf_addr(bh), vk_buf_addr(bsc[g]), vk_buf_addr(bm[g]),
+                        vk_buf_addr(bt[g]), (uint32_t)n, (uint32_t)m.g[g].k, (uint32_t)m.g[g].rows, f32 };
+            uint32_t items = (uint32_t)m.g[g].rows * (uint32_t)(n / 8);
+            vk_dispatch(vk, pdq, &p, (items + 255) / 256 < 3 ? (items + 255) / 256 : 3, 1, 1);   /* the chunk loop */
         }
-    snprintf(what, sizeof(what), "trellis_dq n=%d d=%d k=%d groups=%d: f16 of tr_decode_row", n, d, k, groups);
-    TEST_ASSERT(dq_ok, what);
+        vk_submit_wait(vk);
+        vk_download(vk, bh, 0, h, (size_t)n * d * (f32 ? 4 : 2));
+        int dq_ok = 1;
+        for (int g = 0; g < m.n_groups; g++)
+            for (int r = 0; r < m.g[g].rows; r++) {
+                const int row = m.g[g].row_map ? m.g[g].row_map[r] : r;
+                tr_decode_row(&m, g, r, tmp);
+                for (int j = 0; j < n; j++) {
+                    const size_t i = (size_t)row * n + j;
+                    const float v = tmp[j];
+                    if (f32) {
+                        if (memcmp(&v, (const float *)h + i, 4) != 0) dq_ok = 0;
+                        continue;
+                    }
+                    /* One f16 step: 2^-10 relative, 2^-24 near zero. */
+                    const float gv = half_value(((const uint16_t *)h)[i]);
+                    if (fabsf(gv - v) > fmaxf(fabsf(v) * (1.0f / 1024.0f), 1.0f / 16777216.0f)) dq_ok = 0;
+                }
+            }
+        snprintf(what, sizeof(what), "trellis_dq n=%d d=%d k=%d groups=%d: %s of tr_decode_row", n, d, k, groups,
+                 f32 ? "the bits" : "f16");
+        TEST_ASSERT(dq_ok, what);
+    }
     vk_buf_free(vk, bh); vk_buf_free(vk, bo); vk_buf_free(vk, bx); vk_buf_free(vk, bxr); vk_buf_free(vk, bs);
     vk_buf_free(vk, bb);
     for (int g = 0; g < m.n_groups; g++) {
@@ -448,24 +460,27 @@ static void test_trellis(VkCtx *vk) {
     const uint32_t rht_spec[2] = { 256, 1152 }, rht_glob[2] = { 256, 1 };
     /* As vk_model.c (table in shared memory, two rows a thread), then the
      * table from global memory with one row a thread. */
-    const uint32_t mv_spec[4] = { 256, 16, 4096, 2 }, mv_glob[4] = { 256, 16, 1, 1 }, dq_spec[1] = { 256 };
+    const uint32_t mv_spec[4] = { 256, 16, 4096, 2 }, mv_glob[4] = { 256, 16, 1, 1 };
+    const uint32_t dq_spec[2] = { 256, 4096 }, dq_glob[2] = { 256, 1 };
     VkPipe *prht = vk_pipe_new(vk, VKS_TRELLIS_RHT, VKS_TRELLIS_RHT_LEN, sizeof(PTrRht), rht_spec, 2);
     VkPipe *prg = vk_pipe_new(vk, VKS_TRELLIS_RHT, VKS_TRELLIS_RHT_LEN, sizeof(PTrRht), rht_glob, 2);
     VkPipe *pmv = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, sizeof(PTrMv), mv_spec, 4);
     VkPipe *pmg = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, sizeof(PTrMv), mv_glob, 4);
-    VkPipe *pdq = vk_pipe_new(vk, VKS_TRELLIS_DQ, VKS_TRELLIS_DQ_LEN, sizeof(PTrDq), dq_spec, 1);
-    TEST_ASSERT(prht && prg && pmv && pmg && pdq, "trellis pipelines");
-    if (!prht || !prg || !pmv || !pmg || !pdq) return;
+    VkPipe *pdq = vk_pipe_new(vk, VKS_TRELLIS_DQ, VKS_TRELLIS_DQ_LEN, sizeof(PTrDq), dq_spec, 2);
+    VkPipe *pdg = vk_pipe_new(vk, VKS_TRELLIS_DQ, VKS_TRELLIS_DQ_LEN, sizeof(PTrDq), dq_glob, 2);
+    TEST_ASSERT(prht && prg && pmv && pmg && pdq && pdg, "trellis pipelines");
+    if (!prht || !prg || !pmv || !pmg || !pdq || !pdg) return;
     /* 576 = 8 x 72 (Paley 71), 1152 = 16 x 72, 256 Sylvester; d not a
      * multiple of the 16-row blocks. The table and the row in shared
      * memory, then both from global memory (spec constants 1). */
     static const int shapes[][4] = { { 576, 70, 3, 1 }, { 256, 37, 1, 1 }, { 1152, 45, 4, 2 }, { 576, 33, 2, 2 } };
     for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
         test_trellis_one(vk, prht, pmv, pdq, shapes[i][0], shapes[i][1], shapes[i][2], shapes[i][3]);
-        test_trellis_one(vk, prg, pmg, pdq, shapes[i][0], shapes[i][1], shapes[i][2], shapes[i][3]);
+        test_trellis_one(vk, prg, pmg, pdg, shapes[i][0], shapes[i][1], shapes[i][2], shapes[i][3]);
     }
     vk_pipe_free(vk, prht); vk_pipe_free(vk, prg); vk_pipe_free(vk, pmv); vk_pipe_free(vk, pmg);
     vk_pipe_free(vk, pdq);
+    vk_pipe_free(vk, pdg);
 }
 #endif
 

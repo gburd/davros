@@ -1,31 +1,49 @@
 #version 450
-// Trellis-coded weights (quant/trellis.h) to F16 in the rotated basis, for
-// the batched matmuls (prompt steps; 2026-11-23): row j of one row group,
-// out[map(j)][c] = f16(table[state_jc] * scale[j]), [d][n] halves. One
-// invocation per 8-column chunk. n % 32 == 0.
+// Trellis-coded weights (quant/trellis.h) in the rotated basis, for the
+// batched matmuls (prompt steps; 2026-11-23): row j of one row group,
+// out[map(j)][c] = table[state_jc] * scale[j], [d][n] halves (f32 0: for
+// the cooperative-matrix matmul, which rounds to f16 anyway) or floats (f32
+// 1: the f32 matmuls, which then see the CPU's values). An invocation does
+// 8-column chunks id, id + all invocations, ...: few enough workgroups that
+// each loads the table into shared memory (TABN 4096; 1: read it from
+// global memory) once for many chunks. n % 32 == 0.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint TABN = 4096;
+shared float tab[TABN];
 
 layout(push_constant, scalar) uniform P {
     uint64_t codes, out_, scales, rowmap, table;   // rowmap 0: rows in order
-    uint n, k, grows;
+    uint n, k, grows, f32;
 } p;
 
 void main() {
-    uint nch = p.n / 8u, id = gl_GlobalInvocationID.x;
-    if (id >= p.grows * nch) return;
-    uint j = id / nch, c = id % nch;
-    uint P = (p.n + 31u) / 32u * 32u, words = P / 32u * p.k;
-    I32Buf C = I32Buf(p.codes + uint64_t(j) * words * 4u);
     F32Buf T = F32Buf(p.table);
-    uint bit = (P - 8u - 8u * c) * p.k, w = bit >> 5;
-    uint lo = uint(C.v[w]), hi = w + 1u < words ? uint(C.v[w + 1u]) : 0u;
-    uint64_t v = ((uint64_t(hi) << 32) | uint64_t(lo)) >> (bit & 31u);
-    float s = F32Buf(p.scales).v[j];
-    float wv[8];
-    [[unroll]] for (uint i = 0; i < 8u; i++) wv[i] = T.v[uint(v >> ((7u - i) * p.k)) & 4095u] * s;
-    uint row = p.rowmap != 0ul ? uint(I32Buf(p.rowmap).v[j]) : j;
-    U4Buf(p.out_ + (uint64_t(row) * p.n + 8u * c) * 2u).v[0] =
-        uvec4(packHalf2x16(vec2(wv[0], wv[1])), packHalf2x16(vec2(wv[2], wv[3])),
-              packHalf2x16(vec2(wv[4], wv[5])), packHalf2x16(vec2(wv[6], wv[7])));
+    if (TABN > 1u) {
+        for (uint i = gl_LocalInvocationID.x; i < 4096u; i += LOCAL) tab[i] = T.v[i];
+        barrier();
+    }
+    uint nch = p.n / 8u, P = (p.n + 31u) / 32u * 32u, words = P / 32u * p.k;
+    for (uint id = gl_GlobalInvocationID.x; id < p.grows * nch; id += gl_NumWorkGroups.x * LOCAL) {
+        uint j = id / nch, c = id % nch;
+        I32Buf C = I32Buf(p.codes + uint64_t(j) * words * 4u);
+        uint bit = (P - 8u - 8u * c) * p.k, w = bit >> 5;
+        uint lo = uint(C.v[w]), hi = w + 1u < words ? uint(C.v[w + 1u]) : 0u;
+        float s = F32Buf(p.scales).v[j];
+        float wv[8];
+        [[unroll]] for (uint i = 0; i < 8u; i++) {
+            uint st = tr_state_at(lo, hi, (bit & 31u) + (7u - i) * p.k);
+            wv[i] = (TABN > 1u ? tab[st] : T.v[st]) * s;
+        }
+        uint row = p.rowmap != 0ul ? uint(I32Buf(p.rowmap).v[j]) : j;
+        if (p.f32 != 0u) {
+            V4Buf O = V4Buf(p.out_ + (uint64_t(row) * p.n + 8u * c) * 4u);
+            O.v[0] = vec4(wv[0], wv[1], wv[2], wv[3]);
+            O.v[1] = vec4(wv[4], wv[5], wv[6], wv[7]);
+        } else {
+            U4Buf(p.out_ + (uint64_t(row) * p.n + 8u * c) * 2u).v[0] =
+                uvec4(packHalf2x16(vec2(wv[0], wv[1])), packHalf2x16(vec2(wv[2], wv[3])),
+                      packHalf2x16(vec2(wv[4], wv[5])), packHalf2x16(vec2(wv[6], wv[7])));
+        }
+    }
 }

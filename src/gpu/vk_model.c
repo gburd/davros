@@ -47,7 +47,7 @@ typedef struct { uint64_t x, y; uint32_t n, m; } PAdd;
 typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
 typedef struct { uint64_t x, out, signs, bt; uint32_t n, a, p, pad; float norm; } PTrRht;
 typedef struct { uint64_t codes, x, out, scales, rowmap, table; uint32_t n, d, rows, k, grows, accumulate; } PTrMv;
-typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grows; } PTrDq;
+typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grows, f32; } PTrDq;
 
 /* With cooperative matrices: matvec up to MV_ROWS_CM rows, the small
  * matmul_cm tile up to CM_SMALL_ROWS (DAVROS_VK_MV_ROWS / _CM_SMALL override,
@@ -863,7 +863,8 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         const uint32_t mv_spec[4] = { LOCAL, rpw, tabn, wr };
         m->p_tr_rht = vk_pipe_new(vk, VKS_TRELLIS_RHT, VKS_TRELLIS_RHT_LEN, (uint32_t)sizeof(PTrRht), rht_spec, 2);
         m->p_tr_mv = vk_pipe_new(vk, VKS_TRELLIS_MV, VKS_TRELLIS_MV_LEN, (uint32_t)sizeof(PTrMv), mv_spec, 4);
-        m->p_tr_dq = vk_pipe_new(vk, VKS_TRELLIS_DQ, VKS_TRELLIS_DQ_LEN, (uint32_t)sizeof(PTrDq), local, 1);
+        const uint32_t dq_spec[2] = { LOCAL, tabn };
+        m->p_tr_dq = vk_pipe_new(vk, VKS_TRELLIS_DQ, VKS_TRELLIS_DQ_LEN, (uint32_t)sizeof(PTrDq), dq_spec, 2);
         vk_pipe_set_name(m->p_tr_rht, "trellis_rht");
         vk_pipe_set_name(m->p_tr_mv, "trellis_mv");
         vk_pipe_set_name(m->p_tr_dq, "trellis_dq");
@@ -953,12 +954,14 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     if (m->tr_wide > 0) {
         m->xr = scratch(m, TR_REGIONS * R * (size_t)m->tr_wide * 4);
         if (!m->xr) FAIL("out of device memory (trellis scratch)");
-        /* Prompt steps dequantize one trellis matrix at a time to F16. */
+        /* Prompt steps dequantize one trellis matrix at a time: to F16
+         * for matmul_cm, to F32 for the f32 matmuls (mm_tr). */
+        const size_t es = m->p_matmul_cm ? 2 : 4;
         size_t big = 0;
         for (int i = 0; i < m->n_layers; i++)
             for (int j = 0; j < 7; j++) {
                 const VkTr *t = m->L[i].tr[j];
-                if (t && (size_t)t->n * (size_t)t->d * 2 > big) big = (size_t)t->n * (size_t)t->d * 2;
+                if (t && (size_t)t->n * (size_t)t->d * es > big) big = (size_t)t->n * (size_t)t->d * es;
             }
         if (max_rows > TR_MV_ROWS) {
             m->trh = scratch(m, big);
@@ -1055,7 +1058,7 @@ static void quant_x(VkModel *m, const VkBuf *x, int n, int rows, int q8) {
 enum { MM_Q8, MM_VEC, MM_CM_S, MM_CM, MM_TILED, MM_TR };
 static int mm_kernel(const VkModel *m, int wt, int rows) {
     /* Trellis: its own kernel on the codes, else F16 tiles (mm_tr). */
-    if (wt == WT_TR) return rows <= TR_MV_ROWS ? MM_TR : mm_kernel(m, WT_F16, rows);
+    if (wt == WT_TR) return rows <= TR_MV_ROWS ? MM_TR : mm_kernel(m, m->p_matmul_cm ? WT_F16 : WT_F32, rows);
     if (wt == WT_Q8_0 && m->p_quant && rows <= MV_ROWS_Q8) return MM_Q8;
     if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16)) return MM_VEC;
     if (m->p_matmul_cm && rows <= CM_SMALL_ROWS) return MM_CM_S;
@@ -1133,8 +1136,11 @@ static void tr_rotate(VkModel *m, const Layer *y, const int *idx, int cnt, const
 
 /* out (+)= W xr for a trellis W, its input rotated by tr_rotate into
  * region reg: trellis_mv per row group for few rows, else each group
- * dequantized to F16 into trh (the previous matmul that read it finished
- * first) and the F16 matmul. */
+ * dequantized into trh (the previous matmul that read it finished first)
+ * and a matmul: F16 for cooperative matrices, which round their inputs to
+ * f16 anyway, else F32, so the f32 matmuls see the CPU's weights (with F16
+ * a 24-row Qwen3-0.6B TR3 step missed the CPU by 1e-3 on an Iris Xe and a
+ * UHD 630, and by 9e-6 with F32). */
 static void mm_tr(VkModel *m, const VkTr *t, int reg, VkBuf *out, int rows, int acc) {
     const uint64_t base = vk_buf_addr(t->buf);
     const uint64_t xr = vk_buf_addr(m->xr) + (uint64_t)reg * m->max_rows * m->tr_wide * 4;
@@ -1150,17 +1156,18 @@ static void mm_tr(VkModel *m, const VkTr *t, int reg, VkBuf *out, int rows, int 
         return;
     }
     if (m->trh_used) vk_barrier(m->vk);
+    const int wt = m->p_matmul_cm ? WT_F16 : WT_F32;
     for (int g = 0; g < t->n_groups; g++) {
         PTrDq p = { base + t->g[g].codes, vk_buf_addr(m->trh), base + t->g[g].scales,
                     t->g[g].has_map ? base + t->g[g].map : 0, base + t->g[g].table, (uint32_t)t->n,
-                    (uint32_t)t->g[g].k, (uint32_t)t->g[g].rows };
-        uint32_t items = (uint32_t)t->g[g].rows * (uint32_t)(t->n / 8);
-        vk_dispatch(m->vk, m->p_tr_dq, &p, (items + LOCAL - 1) / LOCAL, 1, 1);
+                    (uint32_t)t->g[g].k, (uint32_t)t->g[g].rows, (uint32_t)(wt == WT_F32) };
+        uint32_t items = (uint32_t)t->g[g].rows * (uint32_t)(t->n / 8), wgs = (items + LOCAL - 1) / LOCAL;
+        vk_dispatch(m->vk, m->p_tr_dq, &p, wgs < TR_MAX_WG ? wgs : TR_MAX_WG, 1, 1);
     }
     vk_barrier(m->vk);
     PMatmul p = { vk_buf_addr(m->trh), xr, vk_buf_addr(out), (uint32_t)t->n, (uint32_t)t->d,
-                  (uint32_t)rows, WT_F16, (uint32_t)acc, 0 };
-    switch (mm_kernel(m, WT_F16, rows)) {
+                  (uint32_t)rows, (uint32_t)wt, (uint32_t)acc, 0 };
+    switch (mm_kernel(m, wt, rows)) {
     case MM_CM_S:
         vk_dispatch(m->vk, m->p_matmul_cm_s, &p, (uint32_t)(t->d + 63) / 64, (uint32_t)(rows + 15) / 16, 1);
         break;
