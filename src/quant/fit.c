@@ -5,6 +5,7 @@
  */
 #include "quant/fit.h"
 #include "core/gguf_reader.h"
+#include "core/text_file.h"
 #include "kv_cache/kv_disk.h"
 #include "quant/gguf_write.h"
 #include "quant/kquant.h"
@@ -17,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "core/compat.h" /* strtok_r on MSVC */
 
 /* ── Options and prices ──────────────────────────────────────────────── */
 
@@ -328,6 +331,32 @@ uint64_t fit_cache_key(const FitKey *k) {
     memcpy(buf, v, sizeof(v));
     memcpy(buf + sizeof(v), k->codes, sizeof(k->codes));
     return kv_disk_file_id(buf, sizeof(buf), sizeof(buf));
+}
+
+int fit_files_id(const char *list, uint64_t *out) {
+    *out = 0;
+    if (!list) return 0;
+    char *copy = strdup(list);
+    if (!copy) return -1;
+    /* Each file's content hash, folded in order: a,b and b,a differ. */
+    uint64_t acc[2] = { 0, 0 };
+    int rc = 0;
+    for (char *save = NULL, *p = strtok_r(copy, ",", &save); p && rc == 0;
+         p = strtok_r(NULL, ",", &save)) {
+        size_t len = 0;
+        char *t = tn_read_text_file(p, (size_t)1 << 30, &len);
+        if (!t) {
+            fprintf(stderr, "Error: --fit: cannot read %s\n", p);
+            rc = -1;
+            break;
+        }
+        acc[1] = kv_disk_file_id(t, len, len);
+        free(t);
+        acc[0] = kv_disk_file_id(acc, sizeof(acc), sizeof(acc));
+    }
+    free(copy);
+    *out = rc == 0 ? acc[0] : 0;
+    return rc;
 }
 
 /* ── The file ────────────────────────────────────────────────────────── */

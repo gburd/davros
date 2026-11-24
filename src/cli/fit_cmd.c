@@ -277,7 +277,7 @@ int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
         goto done;
     }
     k.src_id = src_model_id(m);
-    k.sens_id = file_id(a->fit_sens);
+    if (fit_files_id(a->fit_sens, &k.sens_id) != 0) goto done;
     k.imatrix_id = file_id(a->fit_imatrix);
     snprintf(out, sizeof(out), "%s/fit-%016llx.gguf", dir, (unsigned long long)fit_cache_key(&k));
     snprintf(g_info.source, sizeof(g_info.source), "%s", a->model_path);

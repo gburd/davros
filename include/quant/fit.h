@@ -106,6 +106,11 @@ typedef struct {
 
 uint64_t fit_cache_key(const FitKey *k);
 
+/* The identity of a comma-separated list of files (--fit-sens a,b): a hash
+ * of each file's content, in order, into *out; 0 for a NULL list.  0, or -1
+ * with a message when a listed file cannot be read. */
+int fit_files_id(const char *list, uint64_t *out);
+
 /* Everything fit_write needs besides the items. */
 typedef struct {
     const char *src_path, *out_path; /* out_path is written via a temp file and renamed */

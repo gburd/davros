@@ -10,7 +10,8 @@
  *     a budget below the cheapest plan is refused;
  *   - fit_write's file holds the plan's types and the davros.fit.* keys;
  *   - LookAtMyQuant item and option names map to GGUF names and types;
- *   - the cache key changes with the budget and the codes.
+ *   - the cache key changes with the budget and the codes;
+ *   - a --fit-sens list's id covers every file in it, in order.
  */
 #include "test_harness.h"
 #include "core/gguf_reader.h"
@@ -22,6 +23,7 @@
 #include "quant/quant_mix.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -253,6 +255,34 @@ static void test_cache_key(void) {
                 "budget and codes change it");
 }
 
+static void write_text(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    TEST_ASSERT(f != NULL, "scratch file opens");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+
+/* --fit-sens names every file of its list in the key: no list, one file
+ * and two files give three ids, the order counts, an unreadable file fails. */
+static void test_sens_id(void) {
+    const char *a = tn_test_tmp("fit_sens_a.json"), *b = tn_test_tmp("fit_sens_b.json");
+    write_text(a, "{\"records\": [1]}");
+    write_text(b, "{\"records\": [2]}");
+    char ab[600], ba[600], bad[600];
+    snprintf(ab, sizeof(ab), "%s,%s", a, b);
+    snprintf(ba, sizeof(ba), "%s,%s", b, a);
+    snprintf(bad, sizeof(bad), "%s,%s.missing", a, a);
+    uint64_t none = 1, one = 0, two = 0, two_r = 0, x = 0;
+    TEST_ASSERT(fit_files_id(NULL, &none) == 0 && none == 0, "no list: 0");
+    TEST_ASSERT(fit_files_id(a, &one) == 0 && fit_files_id(ab, &two) == 0 &&
+                    fit_files_id(ba, &two_r) == 0,
+                "lists read");
+    TEST_ASSERT(one != 0 && two != 0 && one != two, "proxy, one file, two files: three ids");
+    TEST_ASSERT(two != two_r, "the order counts");
+    TEST_ASSERT(fit_files_id(bad, &x) != 0, "an unreadable file in the list fails");
+}
+
 int main(void) {
     printf("=== quant/fit ===\n");
     RUN_TEST(test_sizes);
@@ -261,5 +291,6 @@ int main(void) {
     RUN_TEST(test_plan_and_file);
     RUN_TEST(test_sens_names);
     RUN_TEST(test_cache_key);
+    RUN_TEST(test_sens_id);
     TEST_SUMMARY();
 }
