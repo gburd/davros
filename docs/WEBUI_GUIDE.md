@@ -142,6 +142,9 @@ the CLI.
 | `POST /v1/responses` | OpenAI Responses (`client.responses.create`), run as a chat completion: `input`, `instructions`, function `tools`, `tool_choice`, `max_output_tokens`, `text.format`, `previous_response_id`; streamed as `response.*` events |
 | `GET /v1/responses/{id}` | A stored Responses reply, as it finished (also a streamed one); `404` for an unknown id or another API key's |
 | `POST /v1/messages` | Anthropic Messages, run as a chat completion: `system`, `messages` with text, `tool_use` and `tool_result` blocks, `tools`, `tool_choice`, `max_tokens`, `stop_sequences`, `thinking` (`budget_tokens` is the reasoning budget, `disabled` a budget of 0); streamed as `message_start` .. `message_stop` events |
+| `POST /v1/embeddings` | OpenAI embeddings on an encoder or a decoder with a pooling type (see below) |
+| `POST /v1/systemone` | Decisions on a laya decision model: choices, scores and yes/no with probabilities (see below) |
+| `POST /v1/rerank` | Scores documents against a query on a reranker; also `/rerank`, `/v1/reranking`, `/reranking` (see below) |
 | `GET /v1/models` | Model metadata (file name, context length, layers, dims, vision/MoE flags) |
 | `GET /v1/config` | Server generation defaults, valid ranges, feature flags, UI title; `config` = where each default comes from (`sources`: default/file/env/cli), the config file `path` and whether the UI may save (`writable`) |
 | `POST /v1/config/defaults` | `{key, value}` or `{key, unset: true}` → save one default (a `/v1/config` defaults name, or `ui_title`) to the `davros config` file for the next start. Needs `Content-Type: application/json` from the server's own origin (or a CORS-allowed one); off with `--no-config-write` |
@@ -165,6 +168,61 @@ loglikelihood requests). Such a request runs alone, not batched. `suffix` gets `
 "add_special_tokens", "return_token_strs"}` → `{"count", "max_model_len", "tokens",
 "token_strs"}`) and `POST /detokenize` (`{"tokens"}` → `{"prompt"}`) use vLLM's shapes;
 `add_special_tokens` (default true) adds BOS when the model's tokenizer does.
+
+**Encoder models: embeddings, decisions and reranking.** An encoder GGUF (BERT, nomic-bert,
+ModernBERT) does not generate text: the chat and completion routes answer `501`. It serves one
+or more of these, depending on what the file holds:
+
+- `POST /v1/embeddings` on every encoder (and on a decoder whose GGUF has a pooling type, such
+  as Qwen3-Embedding): `{"input": "text" | ["text", ...] | [ids] | [[ids], ...],
+  "encoding_format": "float" | "base64", "dimensions": N}` returns L2-normalized vectors in
+  OpenAI's shape. One request takes at most 2048 inputs and 65536 tokens in all (or the context,
+  if longer).
+- `POST /v1/systemone` on a laya decision model (convaiinnovations/laya, or a fine-tune
+  converted with llama.cpp's `convert_hf_to_gguf.py`; `/v1/models` lists
+  `architecture.output_modalities` `["decisions"]`). It answers TypeSafe's System One request
+  as llama.cpp's server does:
+
+  ```json
+  {"state": "Customer message: I was charged twice and nobody has replied.",
+   "questions": {
+     "route":   {"type": "choice", "instructions": "Which team should handle this?",
+                 "criteria": {"billing": null, "shipping": null, "technical": null}},
+     "angry":   {"type": "noul", "instructions": "Is the customer angry?"},
+     "urgency": {"type": "score", "instructions": "How urgent is this?",
+                 "criteria": ["can wait", "this week", "today", "right now"]}}}
+  ```
+
+  `state` and `instructions` may be text, an object or an array. A `choice` question has an
+  object of options (a description or `null` each, at most 255), a `score` question an array of
+  2 to 10 levels, a `noul` (yes/no) question optional `{"true": ..., "false": ...}`
+  descriptions; at most 64 questions. Each answer gives `probabilities` per option and a
+  `confidence`; `choice` adds the best option, `score` the expected level and the `legend`,
+  `noul` the probability of yes. A repeated key counts once, the last one sent. Images
+  (`files`, `images`) get `501`, as laya does not take them.
+- `POST /v1/rerank` on a reranker (an encoder with a classifier head, such as
+  gte-reranker-modernbert-base): `{"query": "...", "documents": ["...", ...], "top_n": k}`
+  returns `results` of `index` and `relevance_score`, highest first (Jina and Cohere's shape);
+  `{"query": "...", "texts": [...], "return_text": true}` returns TEI's list of `index`,
+  `score` and `text`. Scores are the head's raw output, as llama.cpp returns them; no
+  `--reranking` flag is needed.
+
+The questions or pairs of one request run together as one job that holds the engine.
+`--encoder-max-tokens` (default 8192, 0 = no limit; `/v1/config` `encoder_max_tokens`) caps
+the tokens one `/v1/systemone` or `/v1/rerank` request may run, all its questions or pairs
+together; a request over it gets `400` naming the flag. A request that still runs past half of
+`--step-timeout` stops with `503`, and a client that hangs up stops its request. On an
+i7-8850H, a 3-question laya Q8_0 request takes about 1.2 s on 4 threads; on 6 threads a
+255-option question takes about 8 s and a 7000-token rerank document about 32 s. A long input
+costs more than its length suggests, because attention grows with its square.
+
+Against llama.cpp the answers agree to about 2e-6 in probability when llama.cpp runs with
+`-fa off`. Stock `llama-server` uses flash attention on the CPU, which rounds keys and values to
+F16: its own probabilities then move in the third decimal place and its rerank scores in the
+fourth, with the same choices and order. A quantized decision model moves the probabilities
+more than its choices: on laya typed-decisions, Q8_0 shifts log-probabilities by about 0.3
+from the F32 file and Q4_K_M by about 3, in davros and llama.cpp alike, with no choice changed
+on the 13 test requests; use the F16 or F32 file when the confidence numbers matter.
 
 Chat completion requests accept, besides `messages`/`stream`/`max_tokens`/`temperature`/`top_p`:
 `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`,
