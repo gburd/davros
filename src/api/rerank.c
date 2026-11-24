@@ -58,7 +58,11 @@ static void rr_free_fn(EngineJob *job) { api_rerank_free((RerankJob *)job); }
 /* An item's text (llama.cpp parse_item: a string, or {"text": string |
  * [strings]}), heap. NULL with *why set. */
 static char *item_text(const JsonValue *v, const char **why) {
+    static const char nul[] = "strings must not contain U+0000";
     if (v->type == JV_STR) {
+        /* shortcut: the pair is tokenized as a C string, so a U+0000 is
+         * refused; llama.cpp keeps it as a character. */
+        if (strlen(v->s) != v->len) { *why = nul; return NULL; }
         char *r = (char *)malloc(v->len + 1);
         if (!r) { *why = "out of memory"; return NULL; }
         memcpy(r, v->s, v->len + 1);
@@ -75,9 +79,11 @@ static char *item_text(const JsonValue *v, const char **why) {
     if (t && t->type == JV_ARR) {
         for (int i = 0; i < t->n; i++) {
             if (t->v[i].type != JV_STR) { *why = "\"text\" array elements must be strings"; return NULL; }
+            if (strlen(t->v[i].s) != t->v[i].len) { *why = nul; return NULL; }
             n += t->v[i].len;
         }
     } else if (t && t->type == JV_STR) {
+        if (strlen(t->s) != t->len) { *why = nul; return NULL; }
         n = t->len;
     } else if (t && t->type != JV_NULL) {
         *why = "\"text\" must be a string or an array of strings";

@@ -21,7 +21,7 @@
 #     stays up, a client that hangs up frees the engine within 2 s;
 #     repeated keys count once (the last one sent); files / images not
 #     an array 400; a 1 MB instruction is cut and answered; a 1 MB rerank
-#     query is "longer than the model's context".
+#     query is "longer than the model's context"; U+0000 in rerank 400.
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
@@ -145,12 +145,16 @@ st, got, dt = post({"query": "q", "documents": ["word " * 7000] * 64})
 if st != 400 or "--encoder-max-tokens" not in got["error"]["message"] or dt > 10: bad.append(f"budget {st} {dt:.1f}")
 st, got, _ = post({"query": "word " * 200000, "documents": ["a"]})
 if st != 400 or "longer than the model's context" not in got["error"]["message"]: bad.append(f"1 MB query {st}")
+for body in ({"query": "q", "documents": ["a\u0000b"]}, {"query": "q", "documents": [{"text": ["x", "a\u0000"]}]},
+             {"query": "a\u0000b", "documents": ["a"]}):
+    st, got, _ = post(body)
+    if st != 400 or "U+0000" not in got["error"]["message"]: bad.append(f"nul {st}")
 st, got, _ = post(None, raw=b'{"query":"q","documents":["a"],"documents":["x","y"]}')
 if st != 200 or len(got["results"]) != 2: bad.append(f"repeated key {st}")
 print("ok" if not bad else "bad " + "; ".join(bad))
 PY
 )
-    [ "$r" = ok ] && pass "rerank: over the token budget 400, a 1 MB query too long, a repeated key counts once" \
+    [ "$r" = ok ] && pass "rerank: over the token budget 400, a 1 MB query too long, U+0000 400, a repeated key counts once" \
         || fail "rerank limits ($r)"
     stop
     # A long request past half of --step-timeout stops with 503; one whose
