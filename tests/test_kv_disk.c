@@ -12,6 +12,8 @@
  *   - a FIFO, a directory, a symlink (to a checkpoint outside, or a loop)
  *     named *.dvkv are skipped, never opened through (a FIFO would block
  *     the scan for good) and never written through on a hit;
+ *   - a temp file older than an hour (a crashed writer's) is removed at
+ *     scan; a younger one counts toward the budget;
  *   - two stores on one directory: each sees the other's checkpoints, and
  *     the budget covers both;
  *   - a checkpoint matches only under its request key (adapter, salt), and
@@ -24,6 +26,7 @@
 #include "kv_cache/kvstore.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -377,6 +380,47 @@ static void test_not_files(void) {
     rmdir(outdir);
 }
 
+/* Writes n bytes to <dir>/name, its mtime age_s seconds ago. */
+static void plant(const char *name, size_t n, long age_s) {
+    char p[1100];
+    snprintf(p, sizeof(p), "%s/%s", g_dir, name);
+    FILE *f = fopen(p, "wb");
+    static char zero[4096];
+    for (size_t w = 0; f && w < n; w += sizeof(zero)) fwrite(zero, 1, n - w < sizeof(zero) ? n - w : sizeof(zero), f);
+    if (f) fclose(f);
+    struct timespec ts[2];
+    clock_gettime(CLOCK_REALTIME, &ts[0]);
+    ts[0].tv_sec -= age_s;
+    ts[1] = ts[0];
+    TEST_ASSERT(utimensat(AT_FDCWD, p, ts, 0) == 0, "set the planted file's mtime");
+}
+
+static int exists(const char *name) {
+    char p[1100];
+    snprintf(p, sizeof(p), "%s/%s", g_dir, name);
+    return access(p, F_OK) == 0;
+}
+
+static void test_temp_files(void) {
+    KvDiskModel m = model(7);
+    size_t one = 64 * kv_disk_bytes_per_pos(&m) + 512;
+    plant(".tmp-STALE1", 1000, 2 * 3600);
+    plant(".tmp-FRESH1", one, 60);
+    KvDisk *d = NULL;
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 2 * one, &m) == 0, "open over two temp files");
+    TEST_ASSERT(!exists(".tmp-STALE1"), "the two-hour-old temp file was removed");
+    TEST_ASSERT(exists(".tmp-FRESH1"), "the minute-old one is left (a write may be in flight)");
+    KvDiskStats st;
+    kv_disk_stats(d, &st);
+    TEST_ASSERT(st.bytes == one, "the fresh temp file counts toward the budget");
+    fill(10, 64);
+    TEST_ASSERT(put(d, &m, 100, 64, 1) == 0, "one checkpoint fits beside it");
+    TEST_ASSERT(put(d, &m, 200, 64, 2) == 0 && files() == 1,
+                "a second evicts the first: the temp file holds the other share");
+    kv_disk_close(d);
+    clear_dir();
+}
+
 static void test_two_stores(void) {
     KvDiskModel m = model(7);
     size_t one = 64 * kv_disk_bytes_per_pos(&m) + 512;
@@ -477,6 +521,7 @@ int main(void) {
     test_corrupt();
     test_hostile();
     test_not_files();
+    test_temp_files();
     test_two_stores();
     test_keys();
     test_inflight_cap();

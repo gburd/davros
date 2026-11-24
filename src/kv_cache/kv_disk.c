@@ -30,6 +30,8 @@
 #define KV_DISK_IO      ((size_t)1 << 26)   /* bytes per xtc_aio op (its length is 32 bits) */
 #define KV_DISK_ALIGN   64
 #define KV_DISK_MAX_DIM 4096                /* cap on each shape field of a header */
+#define KV_DISK_TMP     ".tmp-"
+#define KV_DISK_TMP_AGE_S 3600              /* a temp file this old has no live writer */
 
 /* The fixed-size header at offset 0. hit_score and hit_s are rewritten in
  * place on a hit; meta_hash does not cover them. */
@@ -70,6 +72,7 @@ struct KvDisk {
     KvDiskModel m;
     KvDiskEntry *e;
     int         n, cap;
+    uint64_t    tmp_bytes;   /* temp files of the last scan: writes in flight or orphans */
     int64_t     dir_mtime;   /* when the index was scanned; -1: never */
     KvDiskStats st;
 };
@@ -355,6 +358,22 @@ static int scan_one(KvDisk *d, const char *name, KvDiskEntry *e) {
     return rc;
 }
 
+/* A temp file of a write (this store's or another's). A crash between
+ * the temp file's creation and its rename leaves it for good, so one
+ * older than KV_DISK_TMP_AGE_S is removed; a younger one may be a write
+ * in flight and counts toward the budget until then. */
+static void temp_file(KvDisk *d, const char *name, int64_t now_ns) {
+    char path[1100];
+    entry_path(d, name, path, sizeof(path));
+    xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+    if (!path[0] || xtc_fs_stat(path, &st) != XTC_OK || st.is_dir) return;
+    if (now_ns - st.mtime_ns > (int64_t)KV_DISK_TMP_AGE_S * 1000000000LL) {
+        if (xtc_fs_unlink(path) == XTC_OK) DLOG_WARN("[kv-disk] removed {}: an orphaned temp file", name);
+        return;
+    }
+    d->tmp_bytes += st.bytes > 0 ? (uint64_t)st.bytes : 0;
+}
+
 /* Rescans the directory when its mtime moved (a write or removal, by this
  * store or another sharing the directory). Returns 0 or -1. */
 static int refresh(KvDisk *d) {
@@ -367,7 +386,13 @@ static int refresh(KvDisk *d) {
     const char *name = NULL;
     char bad[64][32];
     int n_bad = 0;
+    d->tmp_bytes = 0;
+    const int64_t now_ns = xtc_clock_real();
     while (xtc_fs_dir_next(dir, &name) == XTC_OK && name) {
+        if (strncmp(name, KV_DISK_TMP, strlen(KV_DISK_TMP)) == 0) {
+            temp_file(d, name, now_ns);
+            continue;
+        }
         KvDiskEntry e;
         int r = scan_one(d, name, &e);
         if (r > 0 && index_push(d, &e) != 0) entry_free(&e);
@@ -410,7 +435,7 @@ static double decayed(const KvDiskEntry *e, int64_t now_s) {
 }
 
 static uint64_t total_bytes(const KvDisk *d) {
-    uint64_t t = 0;
+    uint64_t t = d->tmp_bytes;
     for (int i = 0; i < d->n; i++) t += d->e[i].bytes;
     return t;
 }
@@ -502,7 +527,7 @@ static int write_file(KvDisk *d, const KvDiskCkpt *c, const char *name, int64_t 
     h.meta_hash = meta_hash(c->tokens, c->n_tokens, chunks);
 
     char tmp[1100], path[1100];
-    snprintf(tmp, sizeof(tmp), "%s/.tmp-XXXXXX", d->dir);
+    snprintf(tmp, sizeof(tmp), "%s/" KV_DISK_TMP "XXXXXX", d->dir);
     entry_path(d, name, path, sizeof(path));
     int fd = -1;
     if (xtc_fs_mkstemp(tmp, &fd) != XTC_OK) { free(chunks); return -1; }
