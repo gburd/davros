@@ -836,7 +836,11 @@ int main(void) {
     /* 11. The fence waiter (2026-11-20; the path of drivers without
      * SYNC_FD export, as on an L4): steps through vk_model_forward_begin /
      * end on a context with the waiter forced on give the logits of the
-     * synchronous steps, bit for bit, and their fds become readable. */
+     * synchronous steps, bit for bit, and their fds become readable.
+     * Windows has no pollable fence fd: the step waits in submit there. */
+#if defined(_WIN32)
+    printf("  (Windows: no fence fds) fence waiter skipped\n");
+#else
     if (same) {
         setenv("DAVROS_VK_FENCE_WAITER", "1", 1);
         setenv("DAVROS_VK_IDOT", "0", 1);   /* as vk (part 7 turned it on) */
@@ -882,6 +886,7 @@ int main(void) {
         free(a); free(b);
         vk_model_free(gw); vk_model_free(gs); vk_close(vw);
     }
+#endif
 
     /* Parts 8 and 9 upload the model again: free this copy first. */
     vk_model_free(gm);
