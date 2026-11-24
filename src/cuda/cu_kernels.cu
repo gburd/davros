@@ -453,7 +453,7 @@ static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8
 /* Fewest rows of a chunk that take gemv_q8_mma_kernel (0: never), where
  * the device runs it (compute 8.0 on); DAVROS_CU_Q8_MMA overrides
  * (tuning). */
-#define Q8_MMA_ROWS_DEFAULT 5
+#define Q8_MMA_ROWS_DEFAULT 9   /* L4 sweep 2026-11-24: dp4a wins through 8 rows, mma from 12 */
 static std::atomic<int> g_q8_mma_rows{ -1 };
 
 static int q8_mma_usable(void) {
