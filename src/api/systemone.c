@@ -363,14 +363,26 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
     return sj;
 }
 
+/* Rows of one encoder batch, at most: llama.cpp evaluates a laya prompt
+ * in one ubatch; several questions share one pass up to this many rows. */
+#define SO_BATCH_ROWS 4096
+
 void api_systemone_run(EngineJob *job, ApiContext *ctx) {
     SystemOneJob *sj = (SystemOneJob *)job;
+    EncDecideSeq seqs[SYSTEMONE_MAX_QUESTIONS];
     sj->err = TN_OK;
-    for (int i = 0; i < sj->n && sj->err == TN_OK; i++) {
+    for (int i = 0; i < sj->n && sj->err == TN_OK;) {
         if (engine_job_cancelled(job)) { sj->err = TN_ERR_INVALID_ARGS; break; }
-        SoQuestion *q = &sj->q[i];
-        sj->err = encoder_decide(ctx->weights->enc, q->ids, q->n_ids, q->type, q->markers, q->n_opt,
-                                 q->scores, ctx->tp);
+        /* The questions from i whose rows fit one batch (always one). */
+        int k = 0, rows = 0;
+        while (i + k < sj->n && (k == 0 || rows + sj->q[i + k].n_ids <= SO_BATCH_ROWS)) {
+            const SoQuestion *q = &sj->q[i + k];
+            seqs[k] = (EncDecideSeq){ { q->ids, q->n_ids }, q->type, q->markers, q->n_opt, q->scores };
+            rows += q->n_ids;
+            k++;
+        }
+        sj->err = encoder_decide(ctx->weights->enc, seqs, k, ctx->tp);
+        i += k;
     }
     job->stats.finish_reason = sj->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
 }

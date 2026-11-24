@@ -194,18 +194,32 @@ RerankJob *api_rerank_parse(const ApiContext *ctx, const char *body, size_t len,
     return rj;
 }
 
+/* Rows of one encoder batch, at most: the pairs share one pass up to
+ * this many rows (llama.cpp batches its rerank sequences the same way). */
+#define RR_BATCH_ROWS 4096
+#define RR_BATCH_SEQS 64
+
 void api_rerank_run(EngineJob *job, ApiContext *ctx) {
     RerankJob *rj = (RerankJob *)job;
     const EncoderWeights *ew = ctx->weights->enc;
-    float out[16];
-    float *o = ew->rank->n_out <= 16 ? out : (float *)malloc((size_t)ew->rank->n_out * sizeof(float));
+    const int n_out = ew->rank->n_out;
+    EncSeq seqs[RR_BATCH_SEQS];
+    float *o = (float *)malloc((size_t)RR_BATCH_SEQS * (size_t)n_out * sizeof(float));
     rj->err = o ? TN_OK : TN_ERR_OOM;
-    for (int i = 0; i < rj->n && rj->err == TN_OK; i++) {
+    for (int i = 0; i < rj->n && rj->err == TN_OK;) {
         if (engine_job_cancelled(job)) { rj->err = TN_ERR_INVALID_ARGS; break; }
-        rj->err = encoder_rank(ew, rj->d[i].ids, rj->d[i].n_ids, o, ctx->tp);
-        rj->d[i].score = o[0];
+        /* The pairs from i whose rows fit one batch (always one). */
+        int k = 0, rows = 0;
+        while (i + k < rj->n && k < RR_BATCH_SEQS && (k == 0 || rows + rj->d[i + k].n_ids <= RR_BATCH_ROWS)) {
+            seqs[k] = (EncSeq){ rj->d[i + k].ids, rj->d[i + k].n_ids };
+            rows += rj->d[i + k].n_ids;
+            k++;
+        }
+        rj->err = encoder_rank(ew, seqs, k, o, ctx->tp);
+        for (int j = 0; rj->err == TN_OK && j < k; j++) rj->d[i + j].score = o[(size_t)j * n_out];
+        i += k;
     }
-    if (o != out) free(o);
+    free(o);
     job->stats.finish_reason = rj->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
 }
 

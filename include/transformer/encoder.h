@@ -134,19 +134,39 @@ typedef struct EncoderWeights {
 TernaryError encoder_embed(const EncoderWeights *ew, const int *tokens, int n, int pooling,
                            float *out, ThreadPool *tp);
 
-/* The rank head's scores (ew->rank->n_out floats, the first is llama.cpp's
- * rerank score) of tokens[0..n) into out. TN_ERR_UNSUPPORTED without a rank
- * head; otherwise as encoder_embed. */
-TernaryError encoder_rank(const EncoderWeights *ew, const int *tokens, int n, float *out,
+/* One sequence of a batch: tokens[0..n). The sequences of one call run
+ * through every layer together (each weight read once for all their rows)
+ * and each attends only to itself, as llama.cpp's sequences of one ubatch. */
+typedef struct {
+    const int *tokens;
+    int        n;
+} EncSeq;
+
+/* A decision question: its sequence, its type (0 choice, 1 score, 2
+ * noul), and the rows (each in [0, seq.n)) whose scores go to out. */
+typedef struct {
+    EncSeq       seq;
+    int          qtype;
+    const int   *rows;
+    int          n_rows;
+    float       *out;
+} EncDecideSeq;
+
+/* Sequences of one encoder_decide call, at most. */
+#define ENC_MAX_SEQS 256
+
+/* The rank head's scores of n_seq sequences into out (n_seq x
+ * ew->rank->n_out floats; the first of each is llama.cpp's rerank score).
+ * TN_ERR_UNSUPPORTED without a rank head; otherwise as encoder_embed. */
+TernaryError encoder_rank(const EncoderWeights *ew, const EncSeq *seqs, int n_seq, float *out,
                           ThreadPool *tp);
 
-/* The decision head evaluated for question type `qtype` (0 choice, 1
- * score, 2 noul): out[i] is the score at row rows[i] (n_rows of them, each
- * in [0, n)), read from column qtype of the scorer's output, as llama.cpp's
- * server reads decision.column at the option markers. TN_ERR_UNSUPPORTED
- * without a decision head; otherwise as encoder_embed. */
-TernaryError encoder_decide(const EncoderWeights *ew, const int *tokens, int n, int qtype,
-                            const int *rows, int n_rows, float *out, ThreadPool *tp);
+/* The decision head of each question: seqs[q].out[i] is the score at row
+ * seqs[q].rows[i], read from column qtype of the scorer's output, as
+ * llama.cpp's server reads decision.column at the option markers. At most
+ * ENC_MAX_SEQS questions. TN_ERR_UNSUPPORTED without a decision head;
+ * otherwise as encoder_embed. */
+TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, int n_seq, ThreadPool *tp);
 
 /* LayerNorm: out = (x - mean) / sqrt(var + eps) * w + b, over n values (w,
  * b may be NULL). */

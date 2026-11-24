@@ -2538,14 +2538,16 @@ static TernaryError enc_rank_load(const GGUFHeader *hdr, GGUFWeightStore *store,
     const int dim = ew->dim;
     const GGUFTensor *co = gguf_find_tensor(hdr, "cls.output.weight");
     if (!co) return TN_OK;
-    if (co->n_dims != 2 || co->dims[0] != (uint64_t)dim || co->dims[1] < 1 || co->dims[1] > 1024) {
+    /* llama-quantize writes a one-row head as [dim], the converter as [dim, 1]. */
+    const uint64_t rows = co->n_dims == 1 ? 1 : co->n_dims == 2 ? co->dims[1] : 0;
+    if (co->dims[0] != (uint64_t)dim || rows < 1 || rows > 1024) {
         fprintf(stderr, "[gguf_loader] cls.output.weight has a bad shape\n");
         return TN_ERR_INVALID_WEIGHTS;
     }
     EncRankHead *r = (EncRankHead *)calloc(1, sizeof(*r));
     if (!r) return TN_ERR_OOM;
     ew->rank = r;
-    r->n_out = (int)co->dims[1];
+    r->n_out = (int)rows;
     char k[128];
     snprintf(k, sizeof(k), "%s.classifier.pooling_type", hdr->arch);
     r->pooling = (int)gguf_meta_u32(hdr, k, ew->kind == ENC_KIND_MODERN ? ENC_POOL_MEAN : ENC_POOL_CLS);

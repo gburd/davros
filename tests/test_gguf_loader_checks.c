@@ -1941,9 +1941,19 @@ static void test_modern_bert_matches_reference(void) {
         for (int i = 0; i < D; i++) hcls[i] = mb_gelu_erf(hcls[i]);
         mb_ln(hcls, tdata(h, "cls.norm.weight"), NULL, D);
         for (int i = 0; i < D; i++) score += hcls[i] * tdata(h, "cls.output.weight")[i];
-        TEST_ASSERT(encoder_rank(L.w.enc, ids, MB_N, &rs, NULL) == TN_OK, "rank runs");
+        const EncSeq one = { ids, MB_N };
+        TEST_ASSERT(encoder_rank(L.w.enc, &one, 1, &rs, NULL) == TN_OK, "rank runs");
         snprintf(msg, sizeof(msg), "rank score matches (%.6g vs %.6g)", (double)rs, (double)score);
         TEST_ASSERT(fabsf(rs - score) < 1e-5f, msg);
+        /* Three sequences in one batch, the middle one the fixture's: each
+         * attends only to itself, so its score is the same. */
+        const int ids2[3] = { 5, 4, 3 };
+        const EncSeq three[3] = { { ids2, 3 }, { ids, MB_N }, { ids2, 2 } };
+        float r3[3], r1[3];
+        int same = encoder_rank(L.w.enc, three, 3, r3, NULL) == TN_OK;
+        for (int q = 0; same && q < 3; q++)
+            same = encoder_rank(L.w.enc, &three[q], 1, &r1[q], NULL) == TN_OK && fabsf(r1[q] - r3[q]) < 1e-5f;
+        TEST_ASSERT(same, "batched rank scores equal one sequence at a time");
     }
     unload(&L, h);
 
@@ -1967,12 +1977,25 @@ static void test_modern_bert_matches_reference(void) {
             ref[r] = tdata(h, "cls.output.bias")[0];
             for (int i = 0; i < D; i++) ref[r] += mb_gelu_erf(g[i] + tdata(h, "cls.bias")[i]) * tdata(h, "cls.output.weight")[i];
         }
-        TEST_ASSERT(encoder_decide(L.w.enc, ids, MB_N, 1, rows, 2, got, NULL) == TN_OK, "decide runs");
+        /* The fixture's question between two others in one batch. */
+        const int ids2[4] = { 3, 1, 4, 1 }, rows2[1] = { 3 };
+        float o1[1], o2[1];
+        const EncDecideSeq qs[3] = { { { ids2, 4 }, 0, rows2, 1, o1 }, { { ids, MB_N }, 1, rows, 2, got },
+                                     { { ids2, 3 }, 2, rows2, 1, o2 } };
+        TEST_ASSERT(encoder_decide(L.w.enc, &qs[1], 1, NULL) == TN_OK, "decide runs");
         for (int r = 0; r < 2; r++) d = fmaxf(d, fabsf(got[r] - ref[r]));
         snprintf(msg, sizeof(msg), "decision scores match the reference (%.3g)", (double)d);
         TEST_ASSERT(d < 1e-5f, msg);
-        TEST_ASSERT(encoder_decide(L.w.enc, ids, MB_N, 3, rows, 2, got, NULL) == TN_ERR_INVALID_ARGS &&
-                    encoder_rank(L.w.enc, ids, MB_N, got, NULL) == TN_ERR_UNSUPPORTED,
+        const EncDecideSeq q3[3] = { qs[0], qs[1], { { ids2, 3 }, 2, rows, 1, o2 } };
+        d = 0;
+        TEST_ASSERT(encoder_decide(L.w.enc, q3, 3, NULL) == TN_OK, "batched decide runs");
+        for (int r = 0; r < 2; r++) d = fmaxf(d, fabsf(got[r] - ref[r]));
+        snprintf(msg, sizeof(msg), "batched decision scores match the reference (%.3g)", (double)d);
+        TEST_ASSERT(d < 1e-5f, msg);
+        const EncDecideSeq bad = { { ids, MB_N }, 3, rows, 2, got };
+        const EncSeq one = { ids, MB_N };
+        TEST_ASSERT(encoder_decide(L.w.enc, &bad, 1, NULL) == TN_ERR_INVALID_ARGS &&
+                    encoder_rank(L.w.enc, &one, 1, got, NULL) == TN_ERR_UNSUPPORTED,
                     "a bad question type and a missing rank head are refused");
     }
     unload(&L, h);
