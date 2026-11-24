@@ -1,0 +1,5 @@
+[
+{"query": "What is the capital of France?", "documents": ["Paris is the capital and largest city of France.", "Berlin is the capital of Germany.", "The Eiffel Tower is in Paris.", "Bananas are yellow."]},
+{"query": "how to bake bread", "documents": ["Mix flour, water, salt and yeast, knead, let it rise, then bake at 230 C.", "Bread is a staple food.", "The stock market fell today."], "top_n": 2},
+{"query": "machine learning", "texts": ["Neural networks learn from data.", "I like to cook pasta."], "return_text": true}
+]

@@ -1,0 +1,166 @@
+[
+ [
+  200,
+  {
+   "model": "/scratch/davros/models/w4enc/typed-decisions-f32.gguf",
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "billing",
+     "probabilities": {
+      "billing": 0.7903069031874139,
+      "shipping": 0.16028968040006436,
+      "technical": 0.049403416412521814
+     },
+     "confidence": 0.6854603547811209
+    },
+    "angry": {
+     "type": "noul",
+     "noul": 0.6912345480971162
+    },
+    "urgency": {
+     "type": "score",
+     "score": 1.8051862229127127,
+     "legend": {
+      "0": "can wait",
+      "1": "this week",
+      "2": "today",
+      "3": "right now"
+     },
+     "probabilities": {
+      "0": 0.04705652566964805,
+      "1": 0.4968714166278392,
+      "2": 0.05990136682266537,
+      "3": 0.3961706908798475
+     },
+     "confidence": 0.10070072574799149
+    }
+   },
+   "usage": {
+    "input_tokens": 136,
+    "output_tokens": 0
+   }
+  }
+ ],
+ [
+  200,
+  {
+   "model": "/scratch/davros/models/w4enc/typed-decisions-f32.gguf",
+   "answers": {
+    "kind": {
+     "type": "choice",
+     "choice": "bug",
+     "probabilities": {
+      "bug": 0.7205933632055137,
+      "feature": 0.09286581969817811,
+      "question": 0.09835911438082476,
+      "praise": 0.05393920242579601,
+      "spam": 0.03424250028968751
+     },
+     "confidence": 0.6507417040068921
+    },
+    "repro": {
+     "type": "noul",
+     "noul": 0.4921196407010969
+    },
+    "sev": {
+     "type": "score",
+     "score": 3.0826047812408666,
+     "legend": {
+      "0": "cosmetic",
+      "1": "minor",
+      "2": "major",
+      "3": "critical",
+      "4": "blocker",
+      "5": "outage"
+     },
+     "probabilities": {
+      "0": 0.04526821146527719,
+      "1": 0.08991869428020716,
+      "2": 0.25074888215096214,
+      "3": 0.10974487830415844,
+      "4": 0.35964298125071503,
+      "5": 0.14467635254867994
+     },
+     "confidence": 0.19550138409567164
+    }
+   },
+   "usage": {
+    "input_tokens": 205,
+    "output_tokens": 0
+   }
+  }
+ ],
+ [
+  200,
+  {
+   "model": "/scratch/davros/models/w4enc/typed-decisions-f32.gguf",
+   "answers": {
+    "two": {
+     "type": "choice",
+     "choice": "no",
+     "probabilities": {
+      "yes": 0.3851367104162403,
+      "no": 0.6148632895837597
+     },
+     "confidence": 0.22972657916751937
+    }
+   },
+   "usage": {
+    "input_tokens": 20,
+    "output_tokens": 0
+   }
+  }
+ ],
+ [
+  200,
+  {
+   "model": "/scratch/davros/models/w4enc/typed-decisions-f32.gguf",
+   "answers": {
+    "many": {
+     "type": "choice",
+     "choice": "b",
+     "probabilities": {
+      "a": 0.02158696462716612,
+      "b": 0.5389458307518836,
+      "c": 0.3155905255499254,
+      "d": 0.009915000742698094,
+      "e": 0.07897638333450677,
+      "f": 0.032938059283561714,
+      "g": 0.0006744426987653807,
+      "h": 1.4755399674726181e-05,
+      "i": 0.0005894670300253398,
+      "j": 9.436220197172098e-05,
+      "k": 1.2551992143785883e-06,
+      "l": 0.0006729531806066467
+     },
+     "confidence": 0.49703181536569124
+    }
+   },
+   "usage": {
+    "input_tokens": 52,
+    "output_tokens": 0
+   }
+  }
+ ],
+ [
+  501,
+  {
+   "error": {
+    "code": 501,
+    "message": "This model is a decision model without text generation, use /v1/systemone",
+    "type": "not_supported_error"
+   }
+  }
+ ],
+ [
+  400,
+  {
+   "error": {
+    "code": 400,
+    "message": "\"state\" must be provided",
+    "type": "invalid_request_error"
+   }
+  }
+ ]
+]
