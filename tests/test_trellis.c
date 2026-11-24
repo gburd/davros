@@ -455,9 +455,8 @@ static void test_lamq_artifact(void) {
  * refuse it (review F3: a bad group row count sized a buffer before it was
  * checked). */
 static void lamq_mutant_refused(const char *from, const char *to, const char *what) {
-    const char *tmp = getenv("TMPDIR");
     char dir[512], path[600];
-    snprintf(dir, sizeof(dir), "%s/davros_lamq_XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    snprintf(dir, sizeof(dir), "%s", tn_test_tmp("davros_lamq_XXXXXX"));
     if (!mkdtemp(dir)) { TEST_ASSERT(0, "mkdtemp"); return; }
     FILE *f = fopen("tests/assets/lamq_tiny/artifact.json", "rb");
     char text[8192];

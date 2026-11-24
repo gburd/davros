@@ -155,8 +155,7 @@ static void test_refused(void) {
 
 int main(void) {
     printf("=== activation steering ===\n");
-    const char *tmp = getenv("TMPDIR");
-    snprintf(g_dir, sizeof(g_dir), "%s/davros_steering_XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("davros_steering_XXXXXX"));
     if (!mkdtemp(g_dir)) {
         printf("  FAIL: mkdtemp %s\n", g_dir);
         return 1;

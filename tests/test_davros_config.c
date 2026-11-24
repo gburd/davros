@@ -91,7 +91,8 @@ static void test_round_trip_and_save(void) {
     davros_config_set(&c, "api-key", "s3cret", err, sizeof(err));
     davros_config_add(&c, "cors-origin", "http://a", err, sizeof(err));
     davros_config_add(&c, "cors-origin", "http://b", err, sizeof(err));
-    char dir[] = "/tmp/davros_cfg_test_XXXXXX";
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", tn_test_tmp("davros_cfg_test_XXXXXX"));
     TEST_ASSERT(mkdtemp(dir) != NULL, "temp dir");
     char path[256];
     snprintf(path, sizeof(path), "%s/sub/config.toml", dir);

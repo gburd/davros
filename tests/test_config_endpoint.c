@@ -13,8 +13,8 @@
 #include <string.h>
 #include <unistd.h>   /* mkdtemp on macOS */
 
-static char g_dir[] = "/tmp/davros_cfgep_XXXXXX";
-static char g_path[300];
+static char g_dir[512];
+static char g_path[600];
 
 static char *slurp(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -160,6 +160,7 @@ static void test_json_helpers(void) {
 
 int main(void) {
     printf("=== /v1/config sources + POST /v1/config/defaults (Phase 40.3) ===\n");
+    snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("davros_cfgep_XXXXXX"));
     if (!mkdtemp(g_dir)) { printf("cannot create temp dir\n"); return 1; }
     snprintf(g_path, sizeof(g_path), "%s/config.toml", g_dir);
     RUN_TEST(test_sources);

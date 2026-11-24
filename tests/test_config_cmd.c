@@ -19,7 +19,8 @@ static FILE *script(const char *text) {
 }
 
 static void test_wizard_save(void) {
-    char dir[] = "/tmp/davros_wiz_XXXXXX";
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", tn_test_tmp("davros_wiz_XXXXXX"));
     TEST_ASSERT(mkdtemp(dir) != NULL, "temp dir");
     char gguf[300];
     snprintf(gguf, sizeof(gguf), "%s/tiny.gguf", dir);

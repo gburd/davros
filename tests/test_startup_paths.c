@@ -24,7 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static char g_dir[64];
+static char g_dir[512];
 
 static void path_in_dir(char *buf, size_t n, const char *name) {
     snprintf(buf, n, "%s/%s", g_dir, name);
@@ -195,7 +195,7 @@ static void test_collect_eog(void) {
 
 int main(void) {
     printf("=== Startup paths (bw cache, text file, lazy calloc, EOG) ===\n");
-    snprintf(g_dir, sizeof(g_dir), "/tmp/davros_startup_test_XXXXXX");
+    snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("davros_startup_test_XXXXXX"));
     if (!mkdtemp(g_dir)) { printf("mkdtemp failed\n"); return 1; }
     RUN_TEST(test_bw_cache);
     RUN_TEST(test_text_file);

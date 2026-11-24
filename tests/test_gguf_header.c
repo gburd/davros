@@ -410,8 +410,7 @@ static void test_misaligned_tensor_data_refused(void) {
  * (which the CLI printed as "Invalid arguments"). */
 static void test_load_passes_error_through(void) {
     char dir[256];
-    const char *tmp = getenv("TMPDIR");
-    snprintf(dir, sizeof(dir), "%s/davros_gguf_hdr_XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    snprintf(dir, sizeof(dir), "%s", tn_test_tmp("davros_gguf_hdr_XXXXXX"));
     if (!mkdtemp(dir)) { TEST_ASSERT(0, "mkdtemp"); return; }
     static const uint64_t dims[1] = { 4 };
     static const struct { uint32_t version; size_t cut; TernaryError want; const char *what; } cases[] = {
