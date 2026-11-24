@@ -5,7 +5,10 @@
  *   - a checkpoint that extends an older one replaces it;
  *   - the byte budget evicts the lowest decayed hit count first;
  *   - a corrupt header, a wrong ABI and a corrupt payload are ignored and
- *     the files removed;
+ *     the files removed; so are files under this model's key with another
+ *     shape, a token id outside the vocabulary or a payload offset other
+ *     than the end of the metadata, and headers whose shape would wrap the
+ *     size arithmetic;
  *   - two stores on one directory: each sees the other's checkpoints, and
  *     the budget covers both;
  *   - a checkpoint matches only under its request key (adapter, salt), and
@@ -34,7 +37,7 @@ static uint64_t g_put_key;   /* KvDiskCkpt.kv_key of put() */
 static float g_k[L * H * MAXSEQ * HD], g_v[L * H * MAXSEQ * HD];
 
 static KvDiskModel model(uint64_t key) {
-    KvDiskModel m = { key, L, H, HD };
+    KvDiskModel m = { key, L, H, HD, 1 << 20 };
     return m;
 }
 
@@ -249,6 +252,74 @@ static void test_corrupt(void) {
     clear_dir();
 }
 
+/* The only file's size. */
+static long file_size(void) {
+    char p[1100];
+    only_file(p, sizeof(p));
+    FILE *f = fopen(p, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fclose(f);
+    return size;
+}
+
+static void resize(long n) {
+    char p[1100];
+    only_file(p, sizeof(p));
+    TEST_ASSERT(truncate(p, n) == 0, "resize the file");
+}
+
+/* Files that pass the hashes but not this model: each is removed at the
+ * next scan (shared directories are untrusted). */
+static void test_hostile(void) {
+    KvDiskModel m = model(7), thin = model(7), small = model(7);
+    thin.n_kv_heads = 1;   /* this model's key, another shape */
+    small.vocab = 100;     /* put() writes ids 1000.., outside it */
+    KvDisk *d = NULL;
+    fill(8, 64);
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &thin) == 0 && put(d, &thin, 1000, 64, 1) == 0,
+                "a file under this key with one KV head");
+    kv_disk_close(d);
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open with two KV heads");
+    TEST_ASSERT_EQ(files(), 0, "the wrong-shape file was removed");
+    TEST_ASSERT(put(d, &m, 1000, 64, 1) == 0, "put");
+    kv_disk_close(d);
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &small) == 0, "open with a 100-token vocabulary");
+    TEST_ASSERT_EQ(files(), 0, "the file with token ids >= vocab was removed");
+    kv_disk_close(d);
+
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0 && put(d, &m, 1000, 64, 1) == 0, "put");
+    kv_disk_close(d);
+    long size = file_size();
+    uint64_t off = 0;
+    char p[1100];
+    only_file(p, sizeof(p));
+    FILE *f = fopen(p, "rb");
+    fseek(f, 64, SEEK_SET);   /* KvDiskHeader.payload_off */
+    TEST_ASSERT(fread(&off, sizeof(off), 1, f) == 1, "read payload_off");
+    fclose(f);
+    off += 64;
+    poke(64, &off, sizeof(off));
+    resize(size + 64);   /* the size still adds up */
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open over a moved payload");
+    TEST_ASSERT_EQ(files(), 0, "a payload offset past the metadata's end was removed");
+    clear_dir();
+    TEST_ASSERT(put(d, &m, 1000, 64, 1) == 0, "put");
+    kv_disk_close(d);
+    /* 2 * 4 * 2^21^3 bytes per position is 2^66: 0 in 64 bits, so the
+     * file "fits" with no payload at all. */
+    int32_t huge[3] = { 1 << 21, 1 << 21, 1 << 21 };
+    poke(32, huge, sizeof(huge));   /* n_layers, n_kv_heads, head_dim */
+    off -= 64;
+    resize((long)off);
+    KvDiskModel other = model(9);
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &other) == 0, "open over a wrapping shape");
+    TEST_ASSERT_EQ(files(), 0, "a shape whose size wraps was removed");
+    kv_disk_close(d);
+    clear_dir();
+}
+
 static void test_two_stores(void) {
     KvDiskModel m = model(7);
     size_t one = 64 * kv_disk_bytes_per_pos(&m) + 512;
@@ -276,7 +347,7 @@ static void test_two_stores(void) {
 static void test_keys(void) {
     Config cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.dim = 8; cfg.n_layers = L; cfg.n_heads = H; cfg.n_kv_heads = H; cfg.vocab_size = 32;
+    cfg.dim = 8; cfg.n_layers = L; cfg.n_heads = H; cfg.n_kv_heads = H; cfg.vocab_size = 1024;
     cfg.rope_theta = 10000.0f;
     KvDiskModel m, m2;
     static char file_a[3 * 4096 * 70], file_b[sizeof(file_a)];
@@ -347,6 +418,7 @@ int main(void) {
     test_roundtrip_and_reopen();
     test_budget();
     test_corrupt();
+    test_hostile();
     test_two_stores();
     test_keys();
     test_inflight_cap();

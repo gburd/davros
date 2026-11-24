@@ -18,11 +18,12 @@
  *     K rows ([layer][kv_head][head_dim]) then its V rows, so the first m
  *     positions are one contiguous read.
  *
- * The header's meta_hash covers the tokens and the chunk table;
- * each chunk hash covers its positions' rows. A file whose magic, ABI,
- * size or meta_hash is wrong is removed when the directory is scanned; a
- * chunk whose hash is wrong is found when it is loaded, and the file is
- * removed then. Files appear only by rename from a temp file of their own
+ * The header's meta_hash covers the tokens and the chunk table; each
+ * chunk hash covers its positions' rows. A file whose magic, ABI, size,
+ * payload offset or meta_hash is wrong, or that carries this model's key
+ * with another shape or a token id outside its vocabulary, is removed when
+ * the directory is scanned; a chunk whose hash is wrong is found when it
+ * is loaded, and the file is removed then. Files appear only by rename from a temp file of their own
  * (".tmp-" prefix), so a reader never sees a half-written one, and two
  * stores (two servers) can share a directory: each rescans it when the
  * directory's mtime changes, and the byte budget covers every file in it.
@@ -54,6 +55,7 @@ typedef struct {
     int      n_layers;
     int      n_kv_heads;
     int      head_dim;
+    int      vocab;        /* token ids a checkpoint of this model may hold: [0, vocab) */
 } KvDiskModel;
 
 typedef enum {

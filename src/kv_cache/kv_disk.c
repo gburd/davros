@@ -17,6 +17,7 @@
 #define KV_DISK_SUFFIX  ".dvkv"
 #define KV_DISK_IO      ((size_t)1 << 26)   /* bytes per xtc_aio op (its length is 32 bits) */
 #define KV_DISK_ALIGN   64
+#define KV_DISK_MAX_DIM 4096                /* cap on each shape field of a header */
 
 /* The fixed-size header at offset 0. hit_score and hit_s are rewritten in
  * place on a hit; meta_hash does not cover them. */
@@ -123,6 +124,7 @@ void kv_disk_model(KvDiskModel *m, const Config *cfg, uint64_t weights_id, uint6
     m->n_layers = cfg->n_layers;
     m->n_kv_heads = cfg->n_kv_heads > 0 ? cfg->n_kv_heads : cfg->n_heads;
     m->head_dim = config_head_dim(cfg);
+    m->vocab = cfg->vocab_size;
     uint64_t h = hash_bytes(HASH_SEED, &weights_id, sizeof(weights_id));
     int32_t shape[5] = { cfg->dim, m->n_layers, m->n_kv_heads, m->head_dim, cfg->vocab_size };
     h = hash_bytes(h, shape, sizeof(shape));
@@ -225,16 +227,42 @@ static void drop_file(KvDisk *d, const char *name, const char *why) {
     }
 }
 
-/* Checks a header against the file size and the store's model. Returns 1
- * when the file is a checkpoint at all (any model), 0 when it is not. */
+/* The payload's offset in a file of n_tokens positions: the end of the
+ * header, tokens and chunk table, aligned up. */
+static uint64_t payload_offset(int n_tokens) {
+    uint64_t meta = sizeof(KvDiskHeader) + (uint64_t)n_tokens * sizeof(int32_t) +
+                    (uint64_t)n_chunks(n_tokens) * sizeof(uint64_t);
+    return (meta + KV_DISK_ALIGN - 1) / KV_DISK_ALIGN * KV_DISK_ALIGN;
+}
+
+/* Checks a header against the file size. Returns 1 when the file is a
+ * checkpoint at all (any model), 0 when it is not. The directory may be
+ * shared, so every field is untrusted: the shape is capped and the size
+ * arithmetic checked, so no crafted header can wrap it. */
 static int header_ok(const KvDiskHeader *h, uint64_t file_bytes) {
     if (memcmp(h->magic, KV_DISK_MAGIC, 8) != 0 || h->abi != KV_DISK_ABI ||
-        h->header_bytes != sizeof(KvDiskHeader) || h->n_tokens < 1 || h->n_layers < 1 ||
-        h->n_kv_heads < 1 || h->head_dim < 1)
+        h->header_bytes != sizeof(KvDiskHeader) || h->n_tokens < 1 ||
+        h->n_layers < 1 || h->n_layers > KV_DISK_MAX_DIM || h->n_kv_heads < 1 ||
+        h->n_kv_heads > KV_DISK_MAX_DIM || h->head_dim < 1 || h->head_dim > KV_DISK_MAX_DIM)
         return 0;
-    KvDiskModel m = { 0, h->n_layers, h->n_kv_heads, h->head_dim };
-    uint64_t need = h->payload_off + (uint64_t)h->n_tokens * kv_disk_bytes_per_pos(&m);
-    return h->payload_off >= sizeof(*h) && need == file_bytes;
+    KvDiskModel m = { 0, h->n_layers, h->n_kv_heads, h->head_dim, 0 };
+    const uint64_t bpp = kv_disk_bytes_per_pos(&m);   /* at most 2^39 with the caps */
+    if (h->payload_off != payload_offset(h->n_tokens) || h->payload_off > file_bytes ||
+        (uint64_t)h->n_tokens > (file_bytes - h->payload_off) / bpp)
+        return 0;
+    return h->payload_off + (uint64_t)h->n_tokens * bpp == file_bytes;
+}
+
+/* 1 when entry e, written under this store's model key, also has its
+ * shape and only token ids of its vocabulary: a file can carry the key
+ * and still be forged or written by a build that keyed differently. */
+static int entry_fits_model(const KvDisk *d, const KvDiskHeader *h, const int *tokens) {
+    if (h->n_layers != d->m.n_layers || h->n_kv_heads != d->m.n_kv_heads ||
+        h->head_dim != d->m.head_dim)
+        return 0;
+    for (int i = 0; i < h->n_tokens; i++)
+        if (tokens[i] < 0 || tokens[i] >= d->m.vocab) return 0;
+    return 1;
 }
 
 /* Reads one file into e. Returns 1 (indexed), 0 (not ours to index: a
@@ -271,7 +299,8 @@ static int scan_one(KvDisk *d, const char *name, KvDiskEntry *e) {
                 io_read(fd, e->tokens, (size_t)h.n_tokens * sizeof(int), off) != 0 ||
                 io_read(fd, e->chunks, (size_t)nc * sizeof(uint64_t),
                         off + (uint64_t)h.n_tokens * sizeof(int)) != 0 ||
-                meta_hash(e->tokens, e->n_tokens, e->chunks) != h.meta_hash) {
+                meta_hash(e->tokens, e->n_tokens, e->chunks) != h.meta_hash ||
+                !entry_fits_model(d, &h, e->tokens)) {
                 entry_free(e);
                 rc = -1;
             }
@@ -424,9 +453,7 @@ static int write_file(KvDisk *d, const KvDiskCkpt *c, const char *name, int64_t 
     h.reason = c->reason;
     h.created_s = now_s;
     h.hit_s = now_s;
-    uint64_t meta = sizeof(h) + (uint64_t)c->n_tokens * sizeof(int32_t) +
-                    (uint64_t)nc * sizeof(uint64_t);
-    h.payload_off = (meta + KV_DISK_ALIGN - 1) / KV_DISK_ALIGN * KV_DISK_ALIGN;
+    h.payload_off = payload_offset(c->n_tokens);
     h.meta_hash = meta_hash(c->tokens, c->n_tokens, chunks);
 
     char tmp[1100], path[1100];
@@ -450,10 +477,7 @@ static int write_file(KvDisk *d, const KvDiskCkpt *c, const char *name, int64_t 
 int kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s) {
     if (!d || !c || !c->tokens || c->n_tokens < 1 || !c->kv) return -1;
     if (refresh(d) != 0) return -1;
-    const int nc = n_chunks(c->n_tokens);
-    uint64_t meta = sizeof(KvDiskHeader) +
-                    (uint64_t)c->n_tokens * sizeof(int32_t) + (uint64_t)nc * sizeof(uint64_t);
-    uint64_t bytes = (meta + KV_DISK_ALIGN - 1) / KV_DISK_ALIGN * KV_DISK_ALIGN +
+    uint64_t bytes = payload_offset(c->n_tokens) +
                      (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&d->m);
     int room = make_room(d, c, bytes, now_s);
     if (room != 0) return room > 0 ? 0 : -1;
