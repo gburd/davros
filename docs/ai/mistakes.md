@@ -5,6 +5,21 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-24.
 
+### 2026-11-24 — a long GGUF string read with gguf_meta_str(); a reference taken with lossy attention
+
+- wip/w4-enc: the laya `tokenizer.chat_template.systemone` template (about 600 bytes) was read
+  with `gguf_meta_str()`, which copies into a 256-byte static buffer and cuts the rest; the
+  renderer then failed with "unterminated '{{'". Separately, the first llama.cpp references
+  were recorded with its default CPU flash attention, which rounds K and V to F16: its own
+  decision probabilities moved by 2e-3 between `-fa on` and `-fa off`, larger than any real
+  difference between davros and llama.cpp (2e-6 with `-fa off`).
+- Fix: the loader copies the string from the `GGUFMeta` entry (`val.string.len`), as the
+  tokenizer does for `chat_template`; references are re-recorded with `-fa off`.
+- Prevention: read any GGUF string that can exceed a key's length (templates, JSON) through
+  `gguf_meta_find()`; `gguf_meta_str()` is for short values only. Before trusting a reference,
+  vary the reference engine's own precision switches and check its spread is below the
+  tolerance you test.
+
 ### 2026-11-24 — disk KV store trusted its directory
 
 - Review of wip/w2-io (F5-F8, F10, F12): `--kv-disk-dir` opened every `*.dvkv` name with

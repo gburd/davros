@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-24 — ModernBERT, /v1/systemone, /v1/rerank (wip/w4-enc, ROADMAP 5.13, 3.21, 3.22)
+
+- What: `src/transformer/encoder.c` split into `encoder_hidden()` plus `encoder_embed()`,
+  `encoder_rank()` and `encoder_decide()`; ModernBERT layers (pre-norm, fused QKV, NEOX RoPE,
+  symmetric windows on every layer but each `sliding_window_pattern`-th, their own RoPE base,
+  fused GLU up projection, output_norm), the laya decision head (`EncDecisionHead`: pre-norm
+  blocks with biases and ReLU, the question type's token_types row, the scorer read only at the
+  marker rows) and the classifier head (`EncRankHead`). `gguf_loader.c`: `enc_modern_layers`,
+  `enc_decision_load` (decision.type laya, block_count, max_head_tokens, temperatures, mask/sep,
+  the whole systemone template), `enc_rank_load`, `enc_bert_layers` (the old bert loop),
+  `enc_qkv_load` shared. New `src/api/systemone.c` and `src/api/rerank.c`; `exclusive_wait()` in
+  http_server.c shared by embeddings, systemone and rerank; `architecture` in /v1/models;
+  `Config.add_sep_token`.
+- Why: the owner runs laya's typed-decisions model and a fine-tune of it; rerankers were the
+  other missing encoder route.
+- Verified: against llama.cpp 7d7f028 with `-fa off` on F32 GGUFs (tests/assets/encoder_ref):
+  modernbert-embed-base embeddings 6e-7, gte-reranker-modernbert-base scores 2e-6, laya
+  typed-decisions probabilities 2e-6 (log-prob 2e-5) over 12 requests including the truncation
+  paths and 7 error messages; test_gguf_loader_checks 163/163 (fixtures for the window, the
+  rank head and the decision head, three planted bugs caught); tests/e2e_encoders.sh 5/5.
+
 ### 2026-11-24 — disk KV store hardening (wip/w4-kvfs)
 
 - What: `kv_disk.c` `open_regular()` (lstat + `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` + fstat; Windows
