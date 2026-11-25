@@ -229,15 +229,16 @@ fi
 mkdir -p "$TMP/state/traces"
 for i in 0 1 2 3 4 5 6 7 8 9; do
     printf TRC > "$TMP/state/traces/xtc-tail-1-$i.d9"
-    touch -d "2026-01-0$((i % 9 + 1)) 00:00:0$i" "$TMP/state/traces/xtc-tail-1-$i.d9"
+    touch -t "2026010$((i % 9 + 1))0000.0$i" "$TMP/state/traces/xtc-tail-1-$i.d9"
 done
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 seg=$(ls -t "$TMP/state/traces"/xtc-tail-*.d9 2>/dev/null | head -1)
 [ -n "$seg" ] && [ "$(head -c 3 "$seg")" = "TRC" ] && grep -q "scheduler trace" "$TMP/server.log" \
     && pass "shutdown spills the scheduler trace to <state dir>/traces ($(wc -c < "$seg") bytes)" \
     || fail "no trace spilled at shutdown: $(ls "$TMP/state" 2>&1)"
-n_seg=$(ls "$TMP/state/traces"/xtc-tail-*.d9 | wc -l)
-modes=$(stat -c %a "$TMP/state/traces"/xtc-tail-*.d9 | sort -u | tr '\n' ' ')
+n_seg=$(ls "$TMP/state/traces"/xtc-tail-*.d9 | wc -l | tr -d " ")
+modes=$(python3 -c 'import os, sys; print(" ".join(sorted({"%o" % (os.stat(f).st_mode & 0o777) for f in sys.argv[1:]})) + " ")' \
+        "$TMP/state/traces"/xtc-tail-*.d9)
 [ "$n_seg" = 8 ] && [ "$modes" = "600 " ] && [ -e "$seg" ] \
     && pass "trace segments: newest 8 kept, mode 0600" || fail "trace segments: $n_seg kept, modes $modes"
 # The hang watchdog spills it too: one request is one device job without

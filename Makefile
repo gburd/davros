@@ -145,6 +145,12 @@ OBJS     := $(patsubst src/%.c,   build/%.o, $(SRCS)) \
 comma     := ,
 VULKAN    ?= 0
 GLSLC     ?= glslc
+# FreeBSD's packages (vulkan-headers, vulkan-loader) install under /usr/local,
+# which the base compiler does not search.
+ifeq ($(UNAME_S),FreeBSD)
+VK_HEADERS ?= /usr/local
+VK_LOADER  ?= /usr/local
+endif
 SHADERS   := $(wildcard src/gpu/shaders/*.comp)
 VK_CFLAGS  = -DDAVROS_HAS_VULKAN -Ibuild/gpu $(if $(VK_HEADERS),-I$(VK_HEADERS)/include)
 VK_LIBS    = $(if $(VK_LOADER),-L$(VK_LOADER)/lib -Wl$(comma)-rpath$(comma)$(VK_LOADER)/lib) -lvulkan
