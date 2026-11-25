@@ -272,9 +272,15 @@ stop_server
 mkdir -p "$TMP/kv"
 start_server "$MODEL" --parallel "$N" --queue-size 8 --kv-offload "$TMP/kv" || exit 1
 blk=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["kv_block_tokens"])')
-mapped=$(grep -c "$TMP/kv/davros-kv-" "/proc/$SERVER_PID/maps" 2>/dev/null)
+# The mapping is visible in Linux's /proc/<pid>/maps; elsewhere only the
+# block size and the replies are checked.
+if [ -r "/proc/$SERVER_PID/maps" ]; then
+    mapped=$(grep -c "$TMP/kv/davros-kv-" "/proc/$SERVER_PID/maps" 2>/dev/null)
+else
+    mapped="n/a"
+fi
 res=$(run_all off seq "$N")
-if [ "$blk" = "16" ] && [ "${mapped:-0}" -gt 0 ] && [ "$res" = "1 1" ]; then
+if [ "$blk" = "16" ] && { [ "$mapped" = "n/a" ] || [ "${mapped:-0}" -gt 0 ]; } && [ "$res" = "1 1" ]; then
     pass "--kv-offload: the KV pool (16-token blocks) is a file in the offload dir; $N requests, the sequential text"
 else
     fail "--kv-offload: kv_block_tokens '$blk' (want 16), mappings in the dir ${mapped:-0}, all 200 and same text '$res'"
@@ -420,6 +426,8 @@ KH = kv.get(a + '.attention.head_count_kv', H); D = kv[a + '.embedding_length'] 
 print(L * KH * D * 4 * 2)
 PY
 )
+# MemAvailable is Linux's: elsewhere this check is skipped.
+if [ -r /proc/meminfo ]; then
 avail=$(awk '/MemAvailable/{print $2 * 1024}' /proc/meminfo)
 frac=$(python3 -c "print('%.6f' % (1.5 * 1024 * $kvb / $avail))")
 timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --parallel 2 --engines 2 \
@@ -432,6 +440,9 @@ if [ "$rc" != 0 ] && [ "$rc" != 124 ] && grep -q "each engine needs KV for one w
     pass "--engines 2 refuses a KV budget of 1.5 contexts (exit $rc, with the numbers); one engine starts"
 else
     fail "--engines 2, KV for 1.5 contexts (--kv-ram-fraction $frac): exit $rc, one engine started $one; $(tail -2 "$TMP/kv2.log")"
+fi
+else
+    echo "  (skipped: --engines 2 KV refusal needs /proc/meminfo)"
 fi
 
 # --- Fallback: a model the batched forward cannot run stays sequential. ---

@@ -43,7 +43,7 @@ run_cli_json() {
         --seed "${JSON_SEED:-42}" --json 2>"$stderr_file" \
         | awk 'started{buf = buf == "" ? $0 : buf "\n" $0} NF==0 && !started{started=1} END{sub(/\n+$/, "", buf); print buf}')
     local n_generated
-    n_generated=$(grep -o '([0-9]* tokens)' "$stderr_file" | grep -o '[0-9]*' | tail -1)
+    n_generated=$(grep -oE '\([0-9]+ tokens\)' "$stderr_file" | grep -oE '[0-9]+' | tail -1)
     rm -f "$stderr_file"
     echo "$out"$'\x01'"${n_generated:-0}"
 }

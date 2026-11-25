@@ -1,5 +1,5 @@
 /*
- * matmul_rvv.c: RISC-V Vector (RVV 1.0) row kernels for Q8_0, Q4_K and F16
+ * matmul_rvv.c: RISC-V Vector (RVV 1.0) row kernels for Q8_0, Q4_K, Q6_K and F16
  * weights (2026-11-24).  See include/math/matmul_rvv.h for the contract.
  *
  * This file alone is compiled with -march=rv64gcv_zvfhmin (Makefile); the
@@ -101,6 +101,45 @@ float tn_rvv_dot_q4k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_block
         for (int j = 0; j < 8; j++)
             int_min += (int32_t)mn[j] * ((int32_t)act->bsums[2 * j] + (int32_t)act->bsums[2 * j + 1]);
         dot += d_a * (d_w * (float)int_dot - dmin_w * (float)int_min);
+    }
+    return dot;
+}
+
+/* Q6_K x Q8K.  Per half (128 elements) and part p (32 elements l = 0..31):
+ * the low 4 bits come from ql[l] (p 0, 2) or ql[l + 32] (p 1, 3), low or
+ * high nibble by p >= 2, the top 2 bits from qh[l] >> 2p; q - 32 times the
+ * activations, widened to i16 (|q a| <= 32 * 128), then each 16-element
+ * half of the run by its own scale.  The sub-block sums go through one
+ * reduction each so the int32 total is the scalar kernel's exactly. */
+float tn_rvv_dot_q6k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks) {
+    const size_t vl = __riscv_vsetvl_e8m1(16);
+    const vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
+    float dot = 0.0f;
+    for (int b = 0; b < n_blocks; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_Q6K_BYTES;
+        const int8_t *sc0 = (const int8_t *)(blk + 192);
+        uint16_t dh;
+        memcpy(&dh, blk + 208, 2);
+        int32_t isum = 0;
+        for (int h = 0; h < 2; h++) {
+            const uint8_t *ql = blk + 64 * h, *qh = blk + 128 + 32 * h;
+            const int8_t *ah = a[b].qs + 128 * h;
+            for (int part = 0; part < 4; part++) {
+                for (int half = 0; half < 2; half++) {
+                    const int l0 = 16 * half;
+                    vuint8m1_t lo = __riscv_vle8_v_u8m1(ql + l0 + ((part & 1) ? 32 : 0), vl);
+                    lo = part >= 2 ? __riscv_vsrl_vx_u8m1(lo, 4, vl) : __riscv_vand_vx_u8m1(lo, 0x0F, vl);
+                    vuint8m1_t hi = __riscv_vle8_v_u8m1(qh + l0, vl);
+                    hi = __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(hi, 2 * part, vl), 3, vl);
+                    const vuint8m1_t u = __riscv_vor_vv_u8m1(lo, __riscv_vsll_vx_u8m1(hi, 4, vl), vl);
+                    const vint8m1_t q = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(u), 32, vl);
+                    const vint16m2_t p = __riscv_vwmul_vv_i16m2(q, __riscv_vle8_v_i8m1(ah + 32 * part + l0, vl), vl);
+                    const int32_t s = __riscv_vmv_x_s_i32m1_i32(__riscv_vwredsum_vs_i16m2_i32m1(p, zero, vl));
+                    isum += s * sc0[8 * h + 2 * part + half];
+                }
+            }
+        }
+        dot += tn_f16_to_f32(dh) * a[b].d * (float)isum;
     }
     return dot;
 }

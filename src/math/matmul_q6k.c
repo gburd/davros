@@ -6,6 +6,8 @@
 #include <immintrin.h>
 #endif
 #include "math/neon_dot.h"
+#include "math/cpu_features.h"
+#include "math/matmul_rvv.h"
 
 /* Block layout (ggml block_q6_K): ql[128] low nibbles, qh[64] high 2-bit
  * pairs, scales[16] int8, d fp16. Element e of half h (0..127):
@@ -290,6 +292,9 @@ void tn_dot_q6k_row_q8k_multi(const uint8_t *row, const TnQ8KActBlock *const *ac
 }
 #else
 float tn_dot_q6k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks) {
+#if TN_ARCH_RISCV
+    if (tn_cpu_use_rvv()) return tn_rvv_dot_q6k_q8k(row, acts, n_blocks);
+#endif
     return tn_dot_q6k_row_q8k_scalar(row, acts, n_blocks);
 }
 
