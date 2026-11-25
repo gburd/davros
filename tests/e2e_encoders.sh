@@ -217,7 +217,8 @@ PY
     r=$("$PY" - "$PORT" <<'PY'
 import json, socket, sys, time, urllib.request, urllib.error
 port = sys.argv[1]
-long_body = json.dumps({"query": "q", "documents": ["word " * 7000] * 4}).encode()
+# 16 documents: long enough to pass the 3 s deadline on a GPU too.
+long_body = json.dumps({"query": "q", "documents": ["word " * 7000] * 16}).encode()
 def post(data):
     r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/rerank", data=data,
                                headers={"Content-Type": "application/json"})
