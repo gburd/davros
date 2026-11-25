@@ -128,7 +128,10 @@ case "$(ask)" in
 esac
 stop_server
 
-TINY=(--device "$DEV" --gpu-layers "$GL" --kv-ram-fraction 0.0001)
+# 1e-6 of free RAM stays under the one-context floor (512 positions) up to
+# about 14 TB free for SmolLM2-135M's 18 CPU layers (28 KB of KV a
+# position); 1e-4 did not on a 186 GB host (354 positions a slot).
+TINY=(--device "$DEV" --gpu-layers "$GL" --kv-ram-fraction 0.000001)
 start_server "${TINY[@]}" --parallel 2 || exit 1
 ctx=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
       python3 -c 'import json,sys; print(json.load(sys.stdin)["model"]["context_length"])')
