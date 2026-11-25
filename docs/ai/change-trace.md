@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-25 — Layers over several GPUs (wip/w5-mgpu, ROADMAP 5.6)
+
+- What: `--device` takes a comma list (`cuda:0,cuda:1`, `vulkan:0,vulkan:1`, `cpu` first then
+  GPUs; `args.c device_spec_ok`), `--gpu-layers n1,n2,...` one count per device
+  (`layer_list_parse`). `src/cli/device_multi.c device_setup_multi`: opens each device, sizes each
+  by `device_room` (w5-place's: `DvBackendOps.device_free`, free RAM for an integrated GPU),
+  probes two layer ranges per device for a cost line and splits with
+  `placement_split_n`; the pipeline's start from `placement_pipe_min_n`. `batch_core_run` leaves
+  only the last part's stage for the engine's fence (earlier GPU parts wait on their device
+  thread). `ENGINE_MAX_DEVICES` 17, `API_MAX_PARTS` 16, device tag 5 bits; `start_devices` one
+  thread per part (gpu0..gpuK). `/v1/config features.placement.parts`, per-GPU `/metrics`.
+- Why: one model on several GPUs (owner direction; ROADMAP 5.6).
+- Verified: test_placement 93/93, test_args 56/56, test_backend_load 31/31, test_engine 93/93
+  (three-part fenced phase), e2e_multi_gpu 9/9 on 2 and 4 T4 and on two HD 7970; serving A/B in
+  `docs/reports/multi-gpu-t4-tahiti-2026-11-25.md` (c16 two T4 1.6x one, four 2.2x on 7B; two
+  Tahiti 1.7x).
 ### 2026-11-26 — w5-fit review fixes: expert prior, Q2_K/Q3_K embeddings, measurement names (wip/w5-fit)
 
 - What: `fit_proxy_prior()` matches `_exps`/`_shexp` names (279e00c2); the generic loader decodes
