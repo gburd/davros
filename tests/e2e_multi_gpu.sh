@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# tests/e2e_multi_gpu.sh: a server with the model's layers over several
+# GPUs (--device a,b[,...], ROADMAP 5.6, 2026-11-25). Checks:
+#   - the golden prompt's reply names Paris and equals the first device's
+#     alone, token for token (greedy; the same kernels on every device of
+#     one kind, so the split moves only where hidden states are stored);
+#   - an explicit split (--gpu-layers n1,n2,...) lands as given in /v1/config
+#     features.placement.parts, devices gpu0, gpu1, ...;
+#   - /metrics reports each GPU's busy time (davros_gpu_busy_seconds_total
+#     and davros_part_busy_seconds_total per gpu<k>);
+#   - the measured split (no --gpu-layers) is logged and serves Paris;
+#   - the layer pipeline (--placement layers, two groups) gives 8
+#     concurrent greedy replies equal to --placement single's (the parts in
+#     turn), and every GPU's device thread ran jobs;
+#   - a split that does not sum to the model's layers is refused, and so
+#     is a list of counts without a device list.
+# E2E_DEVICES: the device list (default: the first two devices of
+# E2E_DEVICE's kind, vulkan or cuda, that --list-devices shows, llvmpipe
+# last: it is slow). Skips (exit 0) with fewer than two.
+# Usage: tests/e2e_multi_gpu.sh <model.gguf>
+set -u
+MODEL="${1:?usage: e2e_multi_gpu.sh <model.gguf>}"
+BIN="./davros"
+DEV="${E2E_DEVICE:-vulkan}"
+PORT=${E2E_PORT:-$((23000 + $$ % 10000))}
+TMP=$(mktemp -d)
+n_pass=0; n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+SERVER_PID=
+stop_server() {
+    [ -n "$SERVER_PID" ] && { kill -TERM "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; }
+    SERVER_PID=
+}
+trap 'stop_server; rm -rf "$TMP"' EXIT
+
+[ -x "$BIN" ] || { echo "FAIL: $BIN not found" >&2; exit 1; }
+"$BIN" --list-devices > "$TMP/devices.txt" 2>&1
+want=$([ "$DEV" = cuda ] && echo CUDA || echo Vulkan)
+if [ -z "${E2E_DEVICES:-}" ]; then
+    # This kind's section of --list-devices: "N <Kind> devices" then "i: name" lines.
+    idx=$(awk -v k="$want" '$2 == k && $3 ~ /^device/ { on = 1; next } on && /^[0-9]+: / { print } on && !/^[0-9]+: / { on = 0 }' \
+          "$TMP/devices.txt" | sort -t: -k2 | awk -F: '{ print ($2 ~ /llvmpipe/ ? "z" : "a") " " $1 }' | sort |
+          awk '{ print $2 }' | head -2)
+    [ "$(echo "$idx" | grep -c .)" -ge 2 ] || { echo "  (skipped: fewer than two $want devices)"; exit 0; }
+    E2E_DEVICES=$(echo "$idx" | sed "s/^/$DEV:/" | paste -sd, -)
+fi
+FIRST=${E2E_DEVICES%%,*}
+echo "  devices: $E2E_DEVICES"
+
+start_server() {   # extra args...
+    timeout 900 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check "$@" \
+        > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 600); do
+        curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
+        kill -0 "$SERVER_PID" 2>/dev/null || break
+        sleep 0.5
+    done
+    fail "server ($*) never became ready:"; tail -5 "$TMP/server.log"
+    return 1
+}
+ask() {
+    curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+        -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":24,"temperature":0}' |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"], end="")' 2>/dev/null
+}
+placement() {
+    curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c '
+import json, sys
+p = json.load(sys.stdin)["features"]["placement"]
+print(",".join(p["devices"]), ",".join(str(x["layers"]) for x in p.get("parts", [])))'
+}
+# 8 prompts at once; one reply per line, in request order.
+ask8() {
+    python3 - "$PORT" <<'PY'
+import json, sys, threading, urllib.request
+port = sys.argv[1]
+qs = ["What is the capital of France?", "Write one sentence about the sea.", "List three colours.",
+      "Explain gravity to a child in one sentence.", "Name a large animal.", "What is 2 + 2?",
+      "Say hello in Spanish.", "Describe the sky."]
+out = [None] * len(qs)
+def go(i):
+    body = json.dumps({"messages": [{"role": "user", "content": qs[i]}], "max_tokens": 32,
+                       "temperature": 0}).encode()
+    rq = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", body,
+                                {"Content-Type": "application/json"})
+    with urllib.request.urlopen(rq, timeout=600) as r:
+        out[i] = json.load(r)["choices"][0]["message"]["content"].replace("\n", " ")
+ts = [threading.Thread(target=go, args=(i,)) for i in range(len(qs))]
+for t in ts: t.start()
+for t in ts: t.join()
+print("\n".join(o if o is not None else "<no reply>" for o in out))
+PY
+}
+# The model's layer count, from its GGUF header (<arch>.block_count).
+N_LAYERS=$(python3 - "$MODEL" <<'PY'
+import struct, sys
+f = open(sys.argv[1], "rb"); f.read(8); nt, nkv = struct.unpack("<QQ", f.read(16))
+def s(): n, = struct.unpack("<Q", f.read(8)); return f.read(n).decode()
+def v(t):
+    if t in (0, 1, 7): return f.read(1)[0]
+    if t in (2, 3): return struct.unpack("<H", f.read(2))[0]
+    if t in (4, 5, 6): return struct.unpack("<I", f.read(4))[0]
+    if t == 8: return s()
+    if t == 9:
+        et, = struct.unpack("<I", f.read(4)); n, = struct.unpack("<Q", f.read(8)); [v(et) for _ in range(n)]; return None
+    return struct.unpack("<Q", f.read(8))[0]
+for _ in range(nkv):
+    k = s(); t, = struct.unpack("<I", f.read(4)); x = v(t)
+    if k.endswith(".block_count"): print(x); break
+PY
+)
+[ -n "$N_LAYERS" ] || { fail "no block_count in $MODEL"; exit 1; }
+# An explicit split: the layers shared out evenly, the first device one
+# more than its share (so the split differs from the measured one), the
+# remainder on the last; and what /v1/config should then report.
+ND=$(echo "$E2E_DEVICES" | tr ',' '\n' | grep -c .)
+SHARE=$((N_LAYERS / ND)); SPLIT=$((SHARE + 1)); LEFT=$((N_LAYERS - SPLIT))
+for _ in $(seq 2 $((ND - 1))); do SPLIT="$SPLIT,$SHARE"; LEFT=$((LEFT - SHARE)); done
+SPLIT="$SPLIT,$LEFT"
+GPUS=$(seq 0 $((ND - 1)) | sed 's/^/gpu/' | paste -sd, -)
+
+# Reference: the first device alone.
+start_server --device "$FIRST" --gpu-layers all --placement single || exit 1
+ref=$(ask)
+stop_server
+
+start_server --device "$E2E_DEVICES" --gpu-layers "$SPLIT" || exit 1
+got=$(ask)
+pl=$(placement)
+curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics.txt"
+stop_server
+case "$got" in
+    *Paris*) pass "layers over $E2E_DEVICES: the golden prompt names Paris" ;;
+    *) fail "layers over $E2E_DEVICES: reply $got" ;;
+esac
+if [ "$got" = "$ref" ]; then pass "the reply equals $FIRST alone"
+else fail "the reply differs from $FIRST alone"; echo "    one:  $ref"; echo "    list: $got"; fi
+if [ "$pl" = "$GPUS $SPLIT" ]; then pass "/v1/config placement: devices $GPUS, parts $SPLIT layers"
+else fail "/v1/config placement: $pl (want $GPUS $SPLIT)"; fi
+busy=$(sed -n 's/^davros_gpu_busy_seconds_total{device="gpu[0-9]*",[^}]*} //p' "$TMP/metrics.txt")
+if [ "$(echo "$busy" | grep -c .)" = "$ND" ] &&
+   python3 -c 'import sys; sys.exit(0 if all(float(x) > 0 for x in sys.argv[1:]) else 1)' $busy 2>/dev/null; then
+    pass "/metrics: every GPU busy ($(grep '^davros_gpu_busy' "$TMP/metrics.txt" | tr '\n' ' '))"
+else
+    fail "/metrics GPU busy: $(grep davros_gpu_busy "$TMP/metrics.txt")"
+fi
+
+start_server --device "$E2E_DEVICES" --parallel 4 || exit 1
+case "$(ask)" in
+    *Paris*) paris=1 ;;
+    *) paris=0 ;;
+esac
+stop_server
+if [ "$paris" = 1 ] && grep -q '^\[placement\] layers over the devices:' "$TMP/server.log"; then
+    pass "measured split: $(grep '^\[placement\] layers over the devices:' "$TMP/server.log")"
+else
+    fail "measured split: Paris $paris, $(grep '^\[placement\]' "$TMP/server.log" | tail -3)"
+fi
+
+# The pipeline against the parts in turn. 16 rows a step keeps every
+# step inside the rows a GPU kernel gives the same bits for (see
+# e2e_gpu_split.sh); CUDA's F16/K-quant cuBLAS switch needs 7. On CUDA
+# the prompt-run attention kernel (cu_attention_rows, from 4 rows of one
+# prompt) rounds differently from the one-row kernel, and the pipeline's
+# half groups cut prompts into other runs than the serial steps do, so a
+# near tie flips; that holds on one GPU split with the CPU as well (master,
+# T4, 2026-11-25). DAVROS_CU_ATTN_ROWS=0 keeps every row on the one-row
+# kernel for this comparison.
+ROWS="--max-batched-tokens 16"
+[ "$DEV" = cuda ] && ROWS="--max-batched-tokens 7"
+[ "$DEV" = cuda ] && export DAVROS_CU_ATTN_ROWS=0
+start_server --device "$E2E_DEVICES" --gpu-layers "$SPLIT" --parallel 8 $ROWS --placement single || exit 1
+serial=$(ask8)
+stop_server
+start_server --device "$E2E_DEVICES" --gpu-layers "$SPLIT" --parallel 8 $ROWS --placement layers || exit 1
+piped=$(ask8)
+curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics8.txt"
+stop_server
+unset DAVROS_CU_ATTN_ROWS
+if [ "$piped" = "$serial" ] && ! grep -q '<no reply>' <<< "$piped"; then
+    pass "pipeline over the GPUs: 8 concurrent replies equal the parts in turn"
+else
+    fail "pipeline replies differ from the parts in turn"
+    diff <(echo "$serial") <(echo "$piped") | head -8
+fi
+jobs=$(sed -n 's/^davros_device_jobs_total{device="gpu[0-9]*"} //p' "$TMP/metrics8.txt")
+if [ "$(echo "$jobs" | grep -c .)" = "$ND" ] && ! echo "$jobs" | grep -qx 0; then
+    pass "pipeline: each GPU's device thread ran jobs ($(echo "$jobs" | paste -sd' ' -))"
+else
+    fail "pipeline device jobs: $(grep '^davros_device_jobs' "$TMP/metrics8.txt" | tr '\n' ' ')"
+fi
+
+timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+    --device "$E2E_DEVICES" --gpu-layers "$(seq 1 "$ND" | sed 's/.*/1/' | paste -sd, -)" > "$TMP/bad.log" 2>&1
+rc=$?
+if [ "$rc" = 1 ] && grep -q 'one count per --device entry' "$TMP/bad.log"; then
+    pass "a split that does not sum to the layers is refused"
+else
+    fail "bad split: rc=$rc $(tail -2 "$TMP/bad.log")"
+fi
+timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+    --device "$FIRST" --gpu-layers "$SPLIT" > "$TMP/bad2.log" 2>&1
+rc=$?
+if [ "$rc" = 1 ] && grep -q 'needs a --device list' "$TMP/bad2.log"; then
+    pass "a list of counts with one device is refused"
+else
+    fail "counts with one device: rc=$rc $(tail -2 "$TMP/bad2.log")"
+fi
+
+echo ""
+echo "=== $n_pass passed, $n_fail failed ==="
+[ "$n_fail" -eq 0 ]

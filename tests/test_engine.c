@@ -47,6 +47,8 @@
 #include <xtc_app.h>
 #include <xtc_proc.h>
 
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -620,6 +622,8 @@ static void driver(void *arg) {
     xtc_app_stop(APP);
 }
 
+static int g_run_loop;   /* run_app gives SH the app's loop (the GPU fence path) */
+
 static void run_app(void) {
     xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     ao.no_tuning_check = 1;
@@ -632,7 +636,9 @@ static void run_app(void) {
     TEST_ASSERT(xtc_app_start(APP, kids, 2) == XTC_OK, "start");
     for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
         if (SH.device[d]) device_worker_set_loop(SH.device[d], xtc_app_loop(APP));
+    SH.loop = g_run_loop ? xtc_app_loop(APP) : NULL;
     xtc_app_run(APP);
+    SH.loop = NULL;
     for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
         if (SH.device[d]) device_worker_set_loop(SH.device[d], NULL);
     xtc_app_destroy(APP);
@@ -966,6 +972,105 @@ static void pipeline_phase(PrefixCache *pc) {
     threadpool_destroy(tp1);
 }
 
+/* A fence that signals FENCE_LATE_MS after begin, as a GPU's sync_file
+ * does once its step is done: a helper thread writes the pipe and closes
+ * its end. Every reader waits for it before closing the read end (the
+ * engine's waiter, dv_fence_wait), so the write never meets a closed pipe. */
+#define FENCE_LATE_MS 50
+static DvBackendOps g_late_ops;
+
+static void *late_signal(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    struct timespec ts = { 0, FENCE_LATE_MS * 1000000L };
+    nanosleep(&ts, NULL);
+    char one = 1;
+    if (write(fd, &one, 1) != 1) { /* the reader is gone: nothing to wake */ }
+    close(fd);
+    return NULL;
+}
+
+static int late_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    if (dv_backend_cpu()->begin(p, s, fence_fd) != 0) return -1;
+    int fds[2];
+    pthread_t th;
+    if (pipe(fds) != 0) return 0;       /* no fence: the step is done anyway */
+    if (pthread_create(&th, NULL, late_signal, (void *)(intptr_t)fds[1]) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return 0;
+    }
+    pthread_detach(th);
+    *fence_fd = fds[0];
+    return 0;
+}
+
+/* Several GPUs in a row (ROADMAP 5.6, 2026-11-25): three parts, the last
+ * two fenced (as two GPUs are) with fences that signal late, each on its
+ * own device thread, run as the two-group pipeline with the engine's fence
+ * path. The engine holds one fence at a time, and with two fenced parts
+ * one group's middle stage and the other's last would both be in flight:
+ * batch_core_run must leave only the last part's stage for the engine (an
+ * earlier one is waited for on its device thread), else
+ * adopt_submitted_step asserts and the process aborts. Every request
+ * finishes with the one-group text. */
+static void three_part_phase(PrefixCache *pc) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    g_late_ops = *cpu;
+    g_late_ops.begin = late_begin;
+    const DvBackendOps *ops[3] = { cpu, &g_late_ops, &g_late_ops };
+    DvDevice *dev[3] = { NULL, NULL, NULL };
+    DvPart *part[3] = { NULL, NULL, NULL };
+    ThreadPool *pools[3] = { TP, threadpool_create(2), threadpool_create(2) };
+    int device[3] = { 0, 1, 2 }, n = M.config.n_layers, b[4] = { 0, n / 3, 2 * n / 3, n };
+    char err[256] = "";
+    for (int i = 0; i < 3; i++) {
+        DvPartSpec spec = { b[i], b[i + 1], N_PIPE, 256, N_PIPE * 8, NULL };
+        cpu_backend_set_pool(pools[i]);
+        dev[i] = cpu->open(0, err, sizeof(err));
+        part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
+    }
+    TEST_ASSERT(part[0] && part[1] && part[2], "the model as three parts, the last two fenced");
+    if (part[0] && part[1] && part[2]) {
+        prefix_cache_init(pc, M.state->max_seq_len);
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = N_PIPE; o.max_batch_rows = N_PIPE * 8; o.ops = ops; o.part = part; o.n_parts = 3;
+        o.device = device; o.groups = 2;
+        memset(&SH, 0, sizeof(SH));
+        SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
+        SH.slot0 = M.state; SH.slot0_cache = pc;
+        SH.core = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
+        SH.capacity = N_PIPE;
+        SH.max_waiting = 16;
+        SH.queue_timeout_s = 120;
+        SH.run_exclusive = fake_exclusive;
+        for (int d = 0; d < 3; d++) SH.device[d] = device_worker_start(d ? (d == 1 ? "gpu0" : "gpu1") : "cpu0");
+        TEST_ASSERT(SH.core != NULL, "three parts: a pipeline core");
+        g_pipe_run = 1;
+        g_run_loop = 1;   /* the fence path: the engine's waiter parks on the last part's fences */
+        if (SH.core) { g_phase_rc = 2; run_app(); }
+        g_run_loop = 0;
+        int64_t ns, jobs[3];
+        for (int d = 0; d < 3; d++) device_worker_busy(SH.device[d], &ns, &jobs[d]);
+        TEST_ASSERT(jobs[0] > 0 && jobs[1] > 0 && jobs[2] > 0, "three parts: every device thread ran steps");
+        TEST_ASSERT(atomic_load(&SH.fence_waits) > 0, "three parts: the last part's stages went through the engine's fence waiter");
+        for (int d = 0; d < 3; d++) device_worker_stop_join(SH.device[d]);
+        engine_shared_fini(&SH);
+        batch_core_destroy(SH.core);
+        prefix_cache_free(pc);
+        int same_text = 1;
+        for (int i = 0; i < N_PIPE; i++) same_text &= strcmp(g_pipe_text[0][i], g_pipe_text[1][i]) == 0;
+        TEST_ASSERT(same_text, "three parts: greedy text == one group's, every request");
+    }
+    for (int i = 2; i >= 0; i--) {
+        if (part[i]) cpu->part_free(part[i]);
+        if (dev[i]) cpu->close(dev[i]);
+    }
+    cpu_backend_set_pool(NULL);
+    threadpool_destroy(pools[1]);
+    threadpool_destroy(pools[2]);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== engine (libxtc) ===\n");
@@ -1024,6 +1129,7 @@ int main(void) {
             batch_core_destroy(SH.core);
             prefix_cache_free(&pc);
             pipeline_phase(&pc);
+            three_part_phase(&pc);
         }
         if (T.vocab_size) tokenizer_free(&T);
         loaded_model_free(&M);
