@@ -94,7 +94,7 @@ static void test_round_trip_and_save(void) {
     char dir[512];
     snprintf(dir, sizeof(dir), "%s", tn_test_tmp("davros_cfg_test_XXXXXX"));
     TEST_ASSERT(mkdtemp(dir) != NULL, "temp dir");
-    char path[256];
+    char path[600];
     snprintf(path, sizeof(path), "%s/sub/config.toml", dir);
     TEST_ASSERT(davros_config_save(&c, path) == 0, "save creates parents");
 #if TN_POSIX
@@ -104,10 +104,10 @@ static void test_round_trip_and_save(void) {
     TEST_ASSERT(davros_config_load(&d, path, NULL) == 4, "load back 4 values");
     TEST_ASSERT(strcmp(davros_config_get(&d, "model")->v[0], "/models/a b \"q\".gguf") == 0, "string round trip");
     TEST_ASSERT(davros_config_get(&d, "cors-origin")->n == 2, "list round trip");
-    char missing[300];
+    char missing[600];
     snprintf(missing, sizeof(missing), "%s/none.toml", dir);
     TEST_ASSERT(davros_config_load(&d, missing, NULL) == 0, "missing file is not an error");
-    char cmd[300];
+    char cmd[600];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     if (system(cmd) != 0) printf("(cleanup failed)\n");
     davros_config_free(&c);

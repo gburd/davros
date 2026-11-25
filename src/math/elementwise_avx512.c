@@ -21,8 +21,10 @@
  *   where n = round(x/ln2)  (nearest integer)
  *         r = x - n*ln2      (|r| <= ln2/2 ≈ 0.347)
  *
- * Polynomial for exp(r) on [-0.347, 0.347] (degree-4 Taylor, max error < 5e-5):
- *   exp(r) ≈ 1 + r*(1 + r*(1/2 + r*(1/6 + r/24)))
+ * Polynomial for exp(r) on [-0.347, 0.347] (degree-6 Taylor, truncation error
+ * below 2e-7 relative, the size of float rounding):
+ *   exp(r) ≈ 1 + r*(1 + r*(1/2 + r*(1/6 + r*(1/24 + r*(1/120 + r/720)))))
+ * and r computed with ln2 split in two (Cody-Waite), so n*ln2 adds no error.
  *
  * Input clamped to [-87, 88], so that -126 <= n <= 127 and 2^n is a normal
  * float: at -88.38, n is -128 and the exponent bits below become those of
@@ -30,7 +32,8 @@
  * sigmoid saturates to 0/1 outside [-8, 8] anyway.
  */
 static inline __m512 avx512_exp_ps(__m512 x) {
-    const __m512 ln2     = _mm512_set1_ps(0.693147180559945f);
+    const __m512 ln2_hi  = _mm512_set1_ps(0.693359375f);      /* exact in 9 bits */
+    const __m512 ln2_lo  = _mm512_set1_ps(-2.12194440e-4f);
     const __m512 inv_ln2 = _mm512_set1_ps(1.44269504088896f);
     const __m512 max_x   = _mm512_set1_ps( 88.0f);
     const __m512 min_x   = _mm512_set1_ps(-87.0f);
@@ -44,11 +47,13 @@ static inline __m512 avx512_exp_ps(__m512 x) {
     __m512  n_f = _mm512_cvtepi32_ps(n);
 
     /* Reduced argument: r = x - n*ln2  (|r| <= ln2/2 ≈ 0.347) */
-    __m512 r = _mm512_fnmadd_ps(n_f, ln2, x);
+    __m512 r = _mm512_fnmadd_ps(n_f, ln2_hi, x);
+    r = _mm512_fnmadd_ps(n_f, ln2_lo, r);
 
-    /* Polynomial for exp(r): 1 + r*(1 + r*(0.5 + r*(1/6 + r/24)))
-     * Horner: p = 1/24; p = p*r + 1/6; p = p*r + 0.5; p = p*r + 1; p = p*r + 1 */
-    __m512 p = _mm512_set1_ps(1.0f / 24.0f);
+    /* Horner from the r^6 term down. */
+    __m512 p = _mm512_set1_ps(1.0f / 720.0f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 120.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 24.0f));
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 6.0f));
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));

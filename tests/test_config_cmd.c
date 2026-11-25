@@ -22,7 +22,7 @@ static void test_wizard_save(void) {
     char dir[512];
     snprintf(dir, sizeof(dir), "%s", tn_test_tmp("davros_wiz_XXXXXX"));
     TEST_ASSERT(mkdtemp(dir) != NULL, "temp dir");
-    char gguf[300];
+    char gguf[600];
     snprintf(gguf, sizeof(gguf), "%s/tiny.gguf", dir);
     FILE *g = fopen(gguf, "w");
     if (g) { fputs("x", g); fclose(g); }
@@ -53,7 +53,7 @@ static void test_wizard_save(void) {
     fclose(in);
     fclose(out);
     davros_config_free(&c);
-    char cmd[300];
+    char cmd[600];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     if (system(cmd) != 0) printf("(cleanup failed)\n");
 }
