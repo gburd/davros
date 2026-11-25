@@ -81,7 +81,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Tools, reasoning parsers | Y | Y | Y | Y | Y | Y (tools: Qwen, Llama 3, Mistral formats; `<think>` as `reasoning_content`) | 3.4, 3.10 |
 | `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
 | `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | Y (no exact tool-call replay) | 3.12 |
-| Embeddings, rerank | Y | Y | Y | Y | N | P (embeddings; no rerank) | 5.9 |
+| Embeddings, rerank | Y | Y | Y | Y | N | Y (CPU; no XLM-R rerankers yet) | 5.9 |
 | Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | Y (prompt lookup, draft model on the CPU) | 3.7 |
 | Multi-LoRA per request | Y | Y | Y | P | N | one adapter | 3.8 |
 | Multi-model serving | N | N | N | Y (router) | N | N | 3.14 |
@@ -126,7 +126,8 @@ report §2.1) or plan item that adds it.
 | NVIDIA Nemotron-H (`nemotron_h_moe`, e.g. Nemotron-3.5-Bolt-74B-A9B-24GB) | runs on the CPU, one request at a time (2026-11-17: greedy ids equal llama.cpp's, wikitext-2 PPL 5.8403 against 5.8368; floki 12 threads decode 6.34 tok/s against 6.88, prefill 9.35 against 14.63) | GPU path; batching (3.1); a multi-token IQ2_XXS expert kernel for prefill |
 | Mamba-2 alone, Falcon-H1, Granite-4 hybrid, Zamba2, Jamba, RWKV, LFM2 | refused | their own layer schedules on the Mamba-2 mixer (B17 done for Nemotron-H), B18, short-conv |
 | BERT, bge, nomic-bert, Qwen3-Embedding | run on the CPU for `/v1/embeddings` (2026-11-21; cosine >= 0.9996 against llama-embedding) | |
-| ModernBERT, rerank models | refused | B20 |
+| ModernBERT (embeddings, rerankers, laya decision models) | runs on the CPU (2026-11-25; within 6e-7 / 3e-6 / 1.3e-5 of llama.cpp `-fa off`) | GPU path |
+| XLM-R rerankers (bge-reranker-v2-m3), Jina, NeoBERT, EuroBERT | refused | 5.13 (XLM-R needs a SentencePiece-unigram tokenizer) |
 | Vision-language (Qwen2.5/3-VL, Gemma 3, Pixtral, LLaVA via `mmproj`) | only the old vision path, which has to be rewritten | B21 |
 | Whisper and audio models | no | B22 |
 | Safetensors and Hugging Face checkpoints, FP8, AWQ, GPTQ, NVFP4 | no; GGUF only | 5.10 |
@@ -152,11 +153,11 @@ it. "Not planned" is a decision, not a gap in this list.
 | GPU paths on Windows and FreeBSD; Windows beyond the CPU with MSVC | Stage 4 items 3, 6 |
 | DeepSeek-V3/R1, Kimi-K2, GLM, Llama 4, Qwen3-Next, Gemma 1/3n/4, PhiMoE, Command-R, OLMo, Granite, Falcon, StarCoder2 | 5.9 (the cannot-run table above names each block) |
 | Mamba hybrids other than Nemotron-H (Falcon-H1, Granite-4, Zamba2, Jamba, RWKV, LFM2) | 5.9 (B17, B18) |
-| ModernBERT, rerankers, XLM-R and other encoders; laya's decision head | 5.13, 3.21, 3.22 |
+| XLM-R and other encoders (ModernBERT, rerankers and laya's decision head done 2026-11-25) | 5.13 |
 | Vision on `mmproj`; Whisper and audio | 5.16, 3.24 |
 | FP8, NVFP4, AWQ, GPTQ checkpoints; native IQ kernels; quantized KV on the GPU | 5.15 |
 | LoRA, steering, MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
-| `/v1/rerank`, `/v1/systemone`, audio endpoints | 3.21, 3.22, 3.24 |
+| Audio endpoints (`/v1/rerank` and `/v1/systemone` done 2026-11-25) | 3.24 |
 | HTTP keep-alive; a bind address for HTTPS off-host | 3.20 |
 | Regex/choice structured output; XGrammar-speed grammars | 3.23 |
 | An external KV-cache router; KV block events | 3.25 |
@@ -627,11 +628,17 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     (S)
 21. **`/v1/rerank` and classifier heads.** Cross-encoder rerankers (bge-reranker, jina, gte,
     Qwen3-Reranker) and sequence-classification heads on the encoder path, with llama.cpp's and
-    Cohere's request shapes; batched with other encoder work. Needs 5.13 for ModernBERT ones. (M)
+    Cohere's request shapes; batched with other encoder work. Needs 5.13 for ModernBERT ones. (M) (**done 2026-11-25 for ModernBERT
+    rerankers**: `/v1/rerank` (also `/rerank`, `/v1/reranking`) in the Jina/Cohere and TEI shapes,
+    gte-reranker-modernbert-base within 2e-6 of llama.cpp. Open: XLM-R rerankers.)
 22. **Decision models and `/v1/systemone`** (laya, the owner's typed-decisions fine-tune; llama.cpp
     `tools/server/server-decision.cpp`, TypeSafe API): the decision head on the encoder (5.13),
     the `systemone` chat template, the typed-question request (choice, score, noul), refusal of
-    text generation. (M)
+    text generation. (M) (**done 2026-11-25**: the laya
+    decision head, the `systemone` template and typed questions; on laya's public `typed-decisions`
+    model status codes, choices, legends and error messages equal llama.cpp's over 13 recorded
+    requests, probabilities within 2e-5. `--encoder-max-tokens` (8192) bounds a request; a request
+    stops at its deadline or on hang-up. Other decision types (openjev, lev, kev, clef) refused.)
 23. **More structured output:** regex and choice constraints, and grammar compilation at the
     speed of XGrammar's adaptive token masks for large vocabularies. (M)
 24. **Audio endpoints:** `/v1/audio/transcriptions` on Whisper (5.9, B22), then speech output if
@@ -844,7 +851,11 @@ and a placement planner decides which device runs which layers and which rows.
 13. **Encoder families:** ModernBERT (pre-norm, bias-free, RoPE, alternating local/global
     sliding attention with its own RoPE base, GeGLU or SwiGLU), the decision head of 3.22, and
     rerankers (3.21); also XLM-R (bge-m3), Jina, NeoBERT, EuroBERT. Today the encoder runs
-    post-norm BERT and nomic-bert only; ModernBERT is refused. (M)
+    post-norm BERT and nomic-bert only; ModernBERT is refused. (M) (**2026-11-25: ModernBERT done** on the CPU with
+    tiled attention: a 7000-token rerank 159 to 32 s on 6 threads of an i7-8850H, llama.cpp 30 s.
+    Open: XLM-R, Jina, NeoBERT, EuroBERT, a GPU encoder path, a tiled F16/F32 GEMM for 8+ rows
+    (F16/F32 rerank is 2.5-3x slower than llama.cpp in the existing batched kernels), and
+    `/v1/embeddings` batching several inputs in one pass.)
 14. **More GPU backends:** HIP/ROCm (from the CUDA sources), SYCL or Level Zero for Intel, and
     Apple Metal (5.3). On every backend: LoRA, activation steering, quantized KV, MLA, Qwen3.5,
     Mamba and the encoder path, which run on the CPU only today; MoE on CUDA. (L)

@@ -144,6 +144,9 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
 - `--fit auto` (or `--fit 6GB`): quantize a high-precision model at load to fit the host, per
   tensor by sensitivity (the LookAtMyQuant method), cached after the first start:
   [docs/QUANTIZE.md](docs/QUANTIZE.md), [measurements](docs/reports/fit-2026-11-23.md)
+- `POST /v1/rerank` for cross-encoder rerankers and `POST /v1/systemone` for decision models
+  (laya's typed questions), both on ModernBERT and matching llama.cpp run with `-fa off` (stock
+  llama-server differs in the third decimal); `--encoder-max-tokens` bounds a request
 - `POST /v1/embeddings` for embedding models (bge, nomic-embed, Qwen3-Embedding), at most 2048
   inputs and 65536 tokens per request; `--embed` prints a text's vector
 - OpenAI `/v1/responses` (with `previous_response_id`) and Anthropic `/v1/messages`; a stored
