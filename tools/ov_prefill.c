@@ -23,6 +23,8 @@
  *   DAVROS_OV_PROFILE=1 compiles with PERF_COUNT and prints the device time
  *   per op type of the last run (where a chunk's time goes).
  *   DAVROS_OV_PRECISION=f16|f32 sets INFERENCE_PRECISION_HINT.
+ *   DAVROS_OV_CONFIG="KEY=VALUE,KEY=VALUE" passes more compile properties
+ *   (e.g. NPU_USE_NPUW=YES,NPUW_FOLD=YES).
  *
  * Exits 0 when the device's hidden states match (cosine > 0.999 per row, and
  * the same argmax with every layer), 1 otherwise, 77 when OpenVINO does not
@@ -544,21 +546,24 @@ int main(int argc, char **argv) {
     const char *cache = getenv("DAVROS_OV_CACHE") ? getenv("DAVROS_OV_CACHE") : "ov_cache";
     ov_compiled_model_t *cm = NULL;
     t0 = now_s();
+    /* The compile properties: the cache, then the optional ones. */
+    ov_property_t props[16];
+    size_t np = 0;
+    props[np].key = ov_property_key_cache_dir; props[np++].value = cache;
     const char *prec = getenv("DAVROS_OV_PRECISION");
     int prof = getenv("DAVROS_OV_PROFILE") != NULL;
-    /* The variadic list takes key/value pairs; the optional ones go last. */
-    if (prof && prec)
-        OV_OK(ov_core_compile_model(core, model, dev, 6, &cm, ov_property_key_cache_dir, cache,
-                                    ov_property_key_enable_profiling, "YES",
-                                    ov_property_key_hint_inference_precision, prec));
-    else if (prof)
-        OV_OK(ov_core_compile_model(core, model, dev, 4, &cm, ov_property_key_cache_dir, cache,
-                                    ov_property_key_enable_profiling, "YES"));
-    else if (prec)
-        OV_OK(ov_core_compile_model(core, model, dev, 4, &cm, ov_property_key_cache_dir, cache,
-                                    ov_property_key_hint_inference_precision, prec));
-    else
-        OV_OK(ov_core_compile_model(core, model, dev, 2, &cm, ov_property_key_cache_dir, cache));
+    if (prof) { props[np].key = ov_property_key_enable_profiling; props[np++].value = "YES"; }
+    if (prec) { props[np].key = ov_property_key_hint_inference_precision; props[np++].value = prec; }
+    static char extra[1024];
+    snprintf(extra, sizeof(extra), "%s", getenv("DAVROS_OV_CONFIG") ? getenv("DAVROS_OV_CONFIG") : "");
+    for (char *kv = strtok(extra, ","); kv && np < 16; kv = strtok(NULL, ",")) {
+        char *eq = strchr(kv, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        props[np].key = kv;
+        props[np++].value = eq + 1;
+    }
+    OV_OK(ov_core_compile_model_props(core, model, dev, np, props, &cm));
     printf("%s: compiled in %.2f s\n", dev, now_s() - t0);
     ov_infer_request_t *rq = NULL;
     OV_OK(ov_compiled_model_create_infer_request(cm, &rq));
