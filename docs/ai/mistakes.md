@@ -16,8 +16,10 @@
   near tie ("pulls everything with it" / "pulls everything") flipped. bartowski's Q4_K_M has no
   such tie on these prompts and passed 5/5, which hid it; the davros-quantized file failed 3/5.
   With `DAVROS_CU_GEMM_ROWS=17` master passed 10/10.
-- Fix: the test sets `DAVROS_CU_GEMM_ROWS=17` for CUDA (10/10 on the L4). Keeping K-quants on
-  the GEMV through 16 rows in serving was measured and rejected: 16-row decode 22.2 to 45.3 ms.
+- Fix: on CUDA the test caps steps at 7 rows (`--max-batched-tokens 7`, the `same_kernel_rows`
+  bound), so it runs the production kernels inside their invariant rows (the first form,
+  `DAVROS_CU_GEMM_ROWS=17`, gave 10/10 on the L4). Keeping K-quants on the GEMV through 16 rows
+  in serving was measured and rejected: 16-row decode 22.2 to 45.3 ms.
 - Prevention: a test that compares replies across step groupings must stay inside the bound
   `same_kernel_rows` reports for the model it runs, not the best case of one weight type; and
   run such a test on more than one quantization of the model.
