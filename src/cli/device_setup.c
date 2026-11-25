@@ -314,7 +314,7 @@ static uint64_t fit_key(const DvBackendOps *ops, DvDevice *gd, const DeviceSetup
     const TnHardwareProfile *hw = tn_hardware_profile_get();
     /* The CPU's speed depends on its kernels as well as its model. */
     snprintf(cpu, sizeof(cpu), "%s|%s|cls%d", model, tn_simd_backend_name(), hw ? (int)hw->classifier_fmt : -1);
-    ops->device_driver(gd, driver, sizeof(driver));
+    dv_device_driver(ops, gd, driver, sizeof(driver));
     PlacementKey k = { o->model_id, cpu, ops->device_name(gd), driver, ops->name, o->threads, o->slots,
                        o->rows, o->gpu_layers };
     return placement_cache_key(&k);

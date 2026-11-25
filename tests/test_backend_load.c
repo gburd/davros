@@ -9,7 +9,8 @@
  * davros-fake{abi,size,id}.so, next to this binary; CMake puts them in
  * test-modules/ and sets DAVROS_BACKEND_PATH) are refused with a message
  * naming what differs, and one built with this tree (davros-fakeok.so)
- * loads. The search skips relative DAVROS_BACKEND_PATH entries and goes on
+ * loads, and so does one of the oldest ABI the host still loads
+ * (davros-fakeold.so), its missing ops absent. The search skips relative DAVROS_BACKEND_PATH entries and goes on
  * past a module that does not load or refuses the host. With a model (DAVROS_TEST_MODEL or
  * models/smollm2-q8_0.gguf), a CPU part holding every layer gives the bits
  * of transformer_forward_multi_ex for the same rows, across two steps that
@@ -70,6 +71,18 @@ static void test_loader(void) {
     TEST_ASSERT(ok != NULL && strcmp(ok->name, "fake") == 0,
                 "a module built with this tree loads");
     if (!ok) printf("  same build: %s\n", err);
+    /* A module of the oldest ABI the host loads: its shorter table loads,
+     * and an op past its end reads as absent ("unknown" driver), not as
+     * whatever follows the table. */
+    err[0] = '\0';
+    const DvBackendOps *old = dv_backend_load("fakeold", err, sizeof(err));
+    TEST_ASSERT(old != NULL && old->abi == DV_BACKEND_ABI_MIN, "a module of an older ABI loads");
+    if (!old) printf("  older ABI: %s\n", err);
+    char drv[64] = "";
+    if (old) dv_device_driver(old, NULL, drv, sizeof(drv));
+    TEST_ASSERT(old && !dv_op_has(old, device_driver) && strcmp(drv, "unknown") == 0,
+                "its missing device_driver op: unknown");
+    TEST_ASSERT(ok && dv_op_has(cpu, device_driver), "this ABI's tables have the op");
 }
 
 /* Copies src to dst (or writes `bytes` there when src is NULL). Returns 0. */

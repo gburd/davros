@@ -86,6 +86,12 @@ static const DvHost g_host = {
 
 const DvHost *dv_backend_host(void) { return &g_host; }
 
+/* g_host as each older ABI a module may want (DV_BACKEND_ABI_MIN ..
+ * DV_BACKEND_ABI - 1), made on first use under g_lock: a module keeps the
+ * host pointer for its life. DvHost only grows, so the newer table serves
+ * every older reader. */
+static DvHost g_host_at[DV_BACKEND_ABI - DV_BACKEND_ABI_MIN + 1];
+
 static struct {
     char                name[32];
     const DvBackendOps *ops;
@@ -144,15 +150,30 @@ static const DvBackendOps *check_module(void *h, const char *path, char *err, si
     memcpy(&entry, &sym, sizeof(entry));   /* object to function pointer, as POSIX allows */
     char why[256] = "";
     const DvBackendOps *ops = entry(&g_host, DV_BACKEND_ABI, why, sizeof(why));
+    /* A module built for an older ABI checks for its own and refuses a
+     * newer host: offer each older one this host still serves, newest
+     * first. The reason kept is the first refusal's. */
+    for (int a = DV_BACKEND_ABI - 1; !ops && a >= DV_BACKEND_ABI_MIN; a--) {
+        DvHost *h = &g_host_at[a - DV_BACKEND_ABI_MIN];
+        *h = g_host;
+        h->abi = (uint32_t)a;
+        char older[256] = "";
+        ops = entry(h, (uint32_t)a, older, sizeof(older));
+    }
     if (!ops) {
         snprintf(err, cap, "%s refused this davros: %s", path,
                  why[0] ? why : "built for another backend ABI; rebuild the module");
         return NULL;
     }
-    if (ops->abi != DV_BACKEND_ABI || ops->size != sizeof(DvBackendOps)) {
-        snprintf(err, cap, "%s is built for backend ABI %u (size %u); this davros needs ABI %d "
-                 "(size %u): rebuild the module", path, ops->abi, ops->size, DV_BACKEND_ABI,
-                 (unsigned)sizeof(DvBackendOps));
+    /* An older table in DV_BACKEND_ABI_MIN .. DV_BACKEND_ABI is shorter:
+     * its missing ops read as absent (dv_op_has). */
+    int abi_ok = ops->abi >= DV_BACKEND_ABI_MIN && ops->abi <= DV_BACKEND_ABI;
+    int size_ok = ops->abi == DV_BACKEND_ABI ? ops->size == sizeof(DvBackendOps)
+                : ops->size >= DV_BACKEND_OPS_MIN_SIZE && ops->size < sizeof(DvBackendOps);
+    if (!abi_ok || !size_ok) {
+        snprintf(err, cap, "%s is built for backend ABI %u (size %u); this davros needs ABI %d to %d "
+                 "(size %u at %d): rebuild the module", path, ops->abi, ops->size, DV_BACKEND_ABI_MIN,
+                 DV_BACKEND_ABI, (unsigned)sizeof(DvBackendOps), DV_BACKEND_ABI);
         return NULL;
     }
     return ops;

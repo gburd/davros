@@ -45,6 +45,11 @@
  * structs the ops read (Config, TransformerWeights, MoEConfig) change
  * far more often than anyone would bump this: DvBuild covers them. */
 #define DV_BACKEND_ABI 8
+/* The oldest ops table this host still loads. From it on an ABI only
+ * appends ops to DvBackendOps and fields to DvHost, so a module built for
+ * an older one in that range loads, and an op past its table's size is
+ * absent (dv_op_has). */
+#define DV_BACKEND_ABI_MIN 7
 #define DV_BACKEND_ENTRY_SYMBOL "davros_backend_entry"
 
 /* The build a binary or module comes from: the davros version string
@@ -188,6 +193,22 @@ typedef struct {
     void        (*device_driver)(const DvDevice *d, char *buf, size_t cap);
 } DvBackendOps;
 
+/* 1 when ops' table (a module of an older ABI may have a shorter one)
+ * holds a non-NULL op `field`. */
+#define dv_op_has(ops, field) \
+    ((ops)->size >= offsetof(DvBackendOps, field) + sizeof((ops)->field) && (ops)->field != NULL)
+
+/* The size of the oldest table the host loads (DV_BACKEND_ABI_MIN): every
+ * op up to same_kernel_rows. */
+#define DV_BACKEND_OPS_MIN_SIZE (offsetof(DvBackendOps, same_kernel_rows) + sizeof(void (*)(void)))
+
+/* d's driver line (DvBackendOps.device_driver) into buf, or "unknown" when
+ * the module predates the op. */
+static inline void dv_device_driver(const DvBackendOps *ops, const DvDevice *d, char *buf, size_t cap) {
+    if (dv_op_has(ops, device_driver)) ops->device_driver(d, buf, cap);
+    else snprintf(buf, cap, "unknown");
+}
+
 /* The function a module exports under DV_BACKEND_ENTRY_SYMBOL. Returns its
  * ops, or NULL with the reason in err when it cannot serve this host
  * (dv_host_refused). */
@@ -199,7 +220,9 @@ typedef const DvBackendOps *(*DvBackendEntryFn)(const DvHost *host, uint32_t abi
  * Returns 0, or 1 with the reason in err, naming the field that differs. */
 static inline int dv_host_refused(const DvHost *host, uint32_t abi, const DvBuild *mine,
                                   char *err, size_t err_cap) {
-    if (abi != DV_BACKEND_ABI || !host || host->abi != DV_BACKEND_ABI || host->size < sizeof(DvHost)) {
+    /* A newer host loads this module (DV_BACKEND_ABI_MIN); an older one
+     * lacks what it was built for. */
+    if (abi < DV_BACKEND_ABI || !host || host->abi < DV_BACKEND_ABI || host->size < sizeof(DvHost)) {
         snprintf(err, err_cap, "built for backend ABI %d, this davros has %u: rebuild the module",
                  DV_BACKEND_ABI, (unsigned)abi);
         return 1;
