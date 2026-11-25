@@ -10,7 +10,7 @@
   block) for Q8_0 chunks of 9-16 rows, the float sums in `gemv_q8_kernel`'s order so the bits
   match (`cu_gemv_q8_mma_rows`, `DAVROS_CU_Q8_MMA`); `attn_rows_kernel` rewritten in
   FlashAttention-2's shape (Q, S, P, O in mma.sync m16n8k16 fragments, ldmatrix.trans for V,
-  18/35 KiB of shared memory); `tests/test_cu_ops.c`; `e2e_gpu_split.sh` sets
+  18/34 KiB of shared memory); `tests/test_cu_ops.c`; `e2e_gpu_split.sh` sets
   `DAVROS_CU_GEMM_ROWS=17` for CUDA. A V prefetch in the decode attention was tried and
   reverted (294 to 316 us per layer).
 - Why: the L4 c16 gap to vLLM (brief w4-cuda): the dp4a GEMV was issue bound (59 us per

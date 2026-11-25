@@ -15,8 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* wmma (prompt attention) needs Volta; nvcc -arch=all-major includes
- * older targets, which then fail with dozens of errors instead of this. */
+/* No kernel needs Volta itself (dp4a needs 6.1); 7.0 is the oldest
+ * generation davros supports, as README says and cu_dev_open refuses
+ * below. nvcc -arch=all-major includes sm_50, which has no dp4a and would
+ * fail with dozens of errors instead of this. */
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
 #error "davros-cuda needs compute capability 7.0 or newer: build with CUDA_ARCH=sm_70 or later"
 #endif
@@ -857,7 +859,7 @@ extern "C" int cu_attn_ok(int hd, int group) {
  * quarter of their columns, so a row's max meets in two shuffles and its
  * sum only at the end. Q is scaled before its f16 rounding.
  *
- * The tiles take 18 KiB (head width 64) or 35 KiB (128) of shared memory,
+ * The tiles take 18 KiB (head width 64) or 34 KiB (128) of shared memory,
  * under the 48 KiB every device gives a block, so several blocks share a
  * multiprocessor and Turing runs it too. Head widths 64 and 128.
  */
@@ -1069,8 +1071,9 @@ extern "C" int cu_attention(void *st, const float *q, const void *kc, const void
     return LAUNCHED();
 }
 
-/* Opts the current device in to the shared memory attn_rows_kernel<HD>
- * needs (above the 48 KiB default) if smem_optin allows it. */
+/* Whether the current device runs attn_rows_kernel<HD>: code for Turing
+ * or newer, and its tiles within smem_optin. They fit in the 48 KiB
+ * default; the attribute call only matters if the tiles grow past it. */
 template <int HD>
 static int attn_rows_fits(int smem_optin) {
     size_t sm = attn_rows_smem<HD>();
