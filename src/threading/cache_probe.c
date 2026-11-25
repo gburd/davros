@@ -83,6 +83,41 @@ static int probe_cpuid(CacheInfo *ci) {
 #endif
 }
 
+#if TN_WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+/* The data and unified caches Windows reports, by level: L1d and L2 as
+ * one core's, L3 as the largest shared one. Returns 1 when any was found. */
+static int probe_windows(CacheInfo *ci) {
+    DWORD len = 0;
+    (void)GetLogicalProcessorInformationEx(RelationCache, NULL, &len);
+    char *buf = len ? (char *)malloc(len) : NULL;
+    if (!buf) return 0;
+    int found = 0;
+    if (GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf,
+                                         &len)) {
+        for (DWORD off = 0; off < len;) {
+            PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX r = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+            const CACHE_RELATIONSHIP *c = &r->Cache;
+            if (c->Type != CacheInstruction) {
+                int bytes = (int)c->CacheSize;
+                if (c->Level == 1 && bytes > ci->l1d_bytes) ci->l1d_bytes = bytes;
+                if (c->Level == 2 && bytes > ci->l2_bytes) ci->l2_bytes = bytes;
+                if (c->Level == 3 && bytes > ci->l3_bytes) ci->l3_bytes = bytes;
+                if (c->LineSize) ci->line_bytes = c->LineSize;
+                found = 1;
+            }
+            off += r->Size;
+        }
+    }
+    free(buf);
+    return found;
+}
+#endif
+
 static CacheInfo g_cache;
 static int g_cache_ready;
 
@@ -92,6 +127,9 @@ const CacheInfo *tn_cache_info(void) {
     memset(&ci, 0, sizeof(ci));
     ci.line_bytes = CACHE_PROBE_FALLBACK_LINE;
     if (probe_sysfs(&ci)) ci.source = 1;
+#if TN_WIN32
+    else if (probe_windows(&ci)) ci.source = 3;
+#endif
     else {
         memset(&ci, 0, sizeof(ci));
         ci.line_bytes = CACHE_PROBE_FALLBACK_LINE;
@@ -112,5 +150,5 @@ int tn_cache_rows_fitting_l1(int row_bytes, double fraction) {
 }
 
 const char *tn_cache_source_name(int source) {
-    return source == 1 ? "sysfs" : source == 2 ? "cpuid" : "fallback";
+    return source == 1 ? "sysfs" : source == 2 ? "cpuid" : source == 3 ? "windows" : "fallback";
 }

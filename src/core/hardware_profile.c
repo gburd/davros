@@ -18,6 +18,12 @@
 #if defined(__linux__)
 #include <sys/sysinfo.h>
 #endif
+#if TN_WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 /*
  * Model constants for BitNet-b1.58-2B-4T:
@@ -305,6 +311,27 @@ static int count_logical_cores(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return (n > 0) ? (int)n : 1;
 }
+#elif TN_WIN32
+/* One RelationProcessorCore record per physical core. */
+static int count_physical_cores(void) {
+    DWORD len = 0;
+    (void)GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    char *buf = len ? (char *)malloc(len) : NULL;
+    if (!buf) return 0;
+    int n = 0;
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                         (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len))
+        for (DWORD off = 0; off < len;
+             off += ((PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off))->Size)
+            n++;
+    free(buf);
+    return n;
+}
+
+static int count_logical_cores(void) {
+    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    return n > 0 ? (int)n : 1;
+}
 #else
 static int count_physical_cores(void) { return 1; }
 static int count_logical_cores(void) { return 1; }
@@ -480,6 +507,11 @@ const TnHardwareProfile *tn_hardware_profile_init(void) {
             }
 #endif
         }
+    }
+#elif TN_WIN32
+    {
+        tn_i64 mem_avail = tn_get_free_ram();   /* GlobalMemoryStatusEx ullAvailPhys */
+        if (mem_avail > 0) g_profile.free_ram_bytes = (size_t)mem_avail;
     }
 #endif
 

@@ -118,6 +118,9 @@ static int detect_physical_cores(void) {
  * spin a few microseconds on ARM, so workers slept on the condvar between
  * the matmuls of one token and paid a futex wake for each. */
 #  define CPU_RELAX() __asm__ __volatile__("isb" ::: "memory")
+#elif defined(_M_ARM64)
+#  include <intrin.h>
+#  define CPU_RELAX() __isb(_ARM64_BARRIER_SY)   /* MSVC's form of the isb above */
 #else
 #  define CPU_RELAX() do {} while(0)
 #endif

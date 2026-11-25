@@ -16,7 +16,7 @@ typedef struct {
     int l2_bytes;
     long long l3_bytes;  /* can exceed 2 GiB-ish on big server parts; 0 = unknown */
     int line_bytes;
-    int source;          /* 0 = fallback, 1 = sysfs, 2 = cpuid */
+    int source;          /* 0 = fallback, 1 = sysfs, 2 = cpuid, 3 = windows */
 } CacheInfo;
 
 #define CACHE_PROBE_FALLBACK_L1D  (32 * 1024)

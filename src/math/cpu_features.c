@@ -234,6 +234,21 @@ static void detect_arm_apple(TnCpuFeatures *f) {
 }
 #endif /* TN_APPLE */
 
+#if TN_WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifndef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE 43
+#endif
+
+static void detect_arm_windows(TnCpuFeatures *f) {
+    f->neon        = true;   /* mandatory on ARM64 */
+    f->arm_dotprod = IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0;
+}
+#endif /* TN_WIN32 */
+
 #endif /* TN_ARCH_ARM */
 
 /* ── RISC-V feature detection ─────────────────────────────────────────────── */
@@ -293,6 +308,8 @@ const TnCpuFeatures *tn_cpu_features_detect(void) {
     detect_arm_apple(&g_features);
 #  elif TN_POSIX
     detect_arm_linux(&g_features);
+#  elif TN_WIN32
+    detect_arm_windows(&g_features);
 #  endif
 #endif
 
