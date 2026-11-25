@@ -318,6 +318,67 @@ static void waiter_start(VkCtx *c) { (void)c; }
 static void waiter_stop(VkCtx *c) { (void)c; }
 #endif
 
+#if defined(__linux__)
+/* Reads the first line of path into buf (newline dropped). 0, or -1. */
+static int read_line(const char *path, char *buf, size_t cap) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char *ok = fgets(buf, (int)cap, f);
+    fclose(f);
+    if (!ok) return -1;
+    buf[strcspn(buf, "\n")] = '\0';
+    return 0;
+}
+#endif
+
+int vk_runtime_pm_risk(const char *sysfs_root, unsigned domain, unsigned bus, unsigned dev,
+                       unsigned fn, char *why, size_t why_cap) {
+    if (why && why_cap) why[0] = '\0';
+#if defined(__linux__)
+    /* nouveau keeps its runtime-PM reference only inside each ioctl, and
+     * NVK waits on a step with none in flight, so a step that outlives the
+     * 5 s autosuspend can be suspended under it (2026-11-25, arnold). */
+    char dir[256], path[320], link[256], ctl[32];
+    snprintf(dir, sizeof(dir), "%s/bus/pci/devices/%04x:%02x:%02x.%x", sysfs_root, domain, bus, dev, fn);
+    snprintf(path, sizeof(path), "%s/driver", dir);
+    ssize_t n = readlink(path, link, sizeof(link) - 1);
+    if (n <= 0) return 0;
+    link[n] = '\0';
+    const char *drv = strrchr(link, '/');
+    drv = drv ? drv + 1 : link;
+    snprintf(path, sizeof(path), "%s/power/control", dir);
+    if (strcmp(drv, "nouveau") != 0 || read_line(path, ctl, sizeof(ctl)) != 0 || strcmp(ctl, "auto") != 0)
+        return 0;
+    if (why && why_cap)
+        snprintf(why, why_cap, "nouveau runtime power management is on (%s/power/control is \"auto\"): "
+                 "it powers the GPU down after 5 s without a driver call, even during a step, and "
+                 "moves its memory to system RAM; steps then run 2.5-7x slower, and nouveau kills "
+                 "one that runs past 10 s. Set power/control to \"on\" (as root) or boot with "
+                 "nouveau.runpm=0", dir);
+    return 1;
+#else
+    (void)sysfs_root; (void)domain; (void)bus; (void)dev; (void)fn;
+    return 0;
+#endif
+}
+
+/* The warning vk_runtime_pm_risk describes, on stderr, for the device
+ * just opened, once a process (--fit auto opens the device twice).
+ * VK_EXT_pci_bus_info finds the device in sysfs. */
+static void warn_runtime_pm(VkCtx *c) {
+    static atomic_int warned;
+    if (atomic_load(&warned) || !has_device_ext(c->phys, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) return;
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci;
+    memset(&pci, 0, sizeof(pci));
+    pci.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci, { 0 } };
+    vkGetPhysicalDeviceProperties2(c->phys, &p2);
+    char why[512];
+    if (vk_runtime_pm_risk("/sys", pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction, why, sizeof(why)) &&
+        atomic_exchange(&warned, 1) == 0)
+        fprintf(stderr, "[vulkan] warning: %s: %s\n", c->props.deviceName, why);
+}
+
 VkCtx *vk_open(int index, char *err, size_t err_cap) {
     VkCtx *c = (VkCtx *)calloc(1, sizeof(*c));
     if (!c) return NULL;
@@ -540,6 +601,7 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     }
     c->staging = vk_buf_new(c, STAGING_BYTES, VK_BUF_READBACK);   /* uploads and downloads */
     if (!c->staging) { set_err(err, err_cap, "staging buffer", VK_ERROR_OUT_OF_DEVICE_MEMORY); vk_close(c); return NULL; }
+    warn_runtime_pm(c);
     return c;
 }
 

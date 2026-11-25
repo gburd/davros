@@ -89,6 +89,26 @@
   AVX2 one, and run the CPU tests on an AVX-512 host when one is available. test_mamba2's decode
   test still fails on AVX-512 (4.4e-5 against a 1e-5 bound; 4.7e-7 on AVX2), from before this fix.
 
+### 2026-11-25 — a driver power-management bug blamed on the trellis kernels
+
+- The "NVK trellis trap" (ROADMAP 5.12) was recorded as trellis-specific: SmolLM2-1.7B TR3
+  failed `test_vk_model`'s long-context part on the GTX 1050 Ti while Q3_K_M passed. The cause
+  is nouveau's runtime PM (power/control `auto`, 5 s autosuspend): the test idled the GPU for
+  seconds while its ASan CPU reference ran; nouveau suspended it and evicted VRAM; steps then ran
+  2.5-7x slower, and a step that outlived the next autosuspend was suspended mid-job (kernel
+  stack: `pm_runtime_work` -> `nouveau_do_suspend` -> `nvkm_chan_remove`, then the FECS
+  timeout, the SKED TRAP lines and the read fault at 0). TR3's 1.8 s 32-row steps crossed the
+  10 s job timeout after a resume, Q3_K_M's 1 s steps did not; 256-row Q3_K_M steps did (12 s).
+  A process issuing one ioctl a second kept the GPU awake, and both ran at full speed.
+- A probe that kept triggering suspends left the GPU unresumable ("preinit failed with -110";
+  runtime_status `error`) until a reboot, on a shared host.
+- Fix: davros warns at Vulkan device open when the device is bound to nouveau with runtime PM
+  on; test_vk_model runs its long CPU references after the GPU steps.
+- Prevention: a GPU failure that only some weight types hit can still be the host; check the
+  device's power state (`power/runtime_status` over time) and the kernel stack, not only the
+  fault lines. Do not repeat a reproducer that drives a driver into an error path on a shared
+  GPU: once the cause is shown, stop.
+
 ### 2026-11-25 — the pipeline start-up connect treated Busy as final
 
 - libcmc 2.3 (F1): a coordinator that dies without a FIN keeps its `--rpc-worker` busy until

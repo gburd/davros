@@ -484,11 +484,61 @@ static void test_trellis(VkCtx *vk) {
 }
 #endif
 
+#if defined(DAVROS_HAS_VULKAN) && defined(__linux__)
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* Writes text to path (one line). */
+static void put(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (f) { fputs(text, f); fclose(f); }
+}
+
+/* vk_runtime_pm_risk against a planted sysfs tree: a nouveau device with
+ * power/control "auto" is the risk (2026-11-25: arnold's GTX 1050 Ti was
+ * runtime-suspended under long steps), "on", another driver or an absent
+ * device is not. */
+static void test_runtime_pm_risk(void) {
+    char root[512], d[600], p[700], why[512];
+    snprintf(root, sizeof(root), "%s", tn_test_tmp("davros_rpm_XXXXXX"));
+    if (!mkdtemp(root)) { TEST_ASSERT(0, "temp dir"); return; }
+    snprintf(d, sizeof(d), "%s/bus", root); mkdir(d, 0700);
+    snprintf(d, sizeof(d), "%s/bus/pci", root); mkdir(d, 0700);
+    snprintf(d, sizeof(d), "%s/bus/pci/devices", root); mkdir(d, 0700);
+    snprintf(d, sizeof(d), "%s/bus/pci/devices/0000:01:00.0", root); mkdir(d, 0700);
+    snprintf(p, sizeof(p), "%s/power", d); mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/power/control", d); put(p, "auto\n");
+    snprintf(p, sizeof(p), "%s/driver", d);
+    TEST_ASSERT(symlink("../../../../bus/pci/drivers/nouveau", p) == 0, "plant the driver link");
+    TEST_ASSERT(vk_runtime_pm_risk(root, 0, 1, 0, 0, why, sizeof(why)) == 1 && strstr(why, "power/control") &&
+                strstr(why, "nouveau.runpm=0"), "nouveau with runtime PM on: warned, with the fix");
+    TEST_ASSERT(vk_runtime_pm_risk(root, 0, 2, 0, 0, why, sizeof(why)) == 0, "no such device: no warning");
+    snprintf(p, sizeof(p), "%s/power/control", d); put(p, "on\n");
+    TEST_ASSERT(vk_runtime_pm_risk(root, 0, 1, 0, 0, why, sizeof(why)) == 0 && why[0] == '\0',
+                "nouveau with power/control on: no warning");
+    put(p, "auto\n");
+    snprintf(p, sizeof(p), "%s/driver", d); unlink(p);
+    TEST_ASSERT(symlink("../../../../bus/pci/drivers/i915", p) == 0, "plant another driver");
+    TEST_ASSERT(vk_runtime_pm_risk(root, 0, 1, 0, 0, why, sizeof(why)) == 0, "another driver: no warning");
+    unlink(p);
+    snprintf(p, sizeof(p), "%s/power/control", d); unlink(p);
+    snprintf(p, sizeof(p), "%s/power", d); rmdir(p);
+    rmdir(d);
+    snprintf(d, sizeof(d), "%s/bus/pci/devices", root); rmdir(d);
+    snprintf(d, sizeof(d), "%s/bus/pci", root); rmdir(d);
+    snprintf(d, sizeof(d), "%s/bus", root); rmdir(d);
+    rmdir(root);
+}
+#endif
+
 int main(void) {
 #if !defined(DAVROS_HAS_VULKAN)
     printf("  (built without Vulkan: make VULKAN=1) skipped\n");
     TEST_SUMMARY();
 #else
+#if defined(__linux__)
+    test_runtime_pm_risk();
+#endif
     char err[256] = "";
     const char *dv = getenv("DAVROS_VK_DEVICE");
     setenv("DAVROS_VK_IDOT", "1", 0);   /* the integer-dot kernels wherever the device has them */

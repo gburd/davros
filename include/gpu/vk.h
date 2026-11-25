@@ -31,6 +31,12 @@ typedef struct VkPipe VkPipe;
  * Returns NULL with a reason in err (may be NULL). */
 VkCtx *vk_open(int index, char *err, size_t err_cap);
 void   vk_close(VkCtx *c);
+/* 1 when the PCI device domain:bus:dev.fn under sysfs_root ("/sys") is
+ * bound to nouveau with runtime power management on (power/control
+ * "auto"), with the warning and its fix in why; else 0 (also off Linux).
+ * vk_open prints that warning on stderr for the device it opens. */
+int    vk_runtime_pm_risk(const char *sysfs_root, unsigned domain, unsigned bus, unsigned dev,
+                          unsigned fn, char *why, size_t why_cap);
 const char *vk_device_name(const VkCtx *c);
 int    vk_is_cpu_device(const VkCtx *c);   /* llvmpipe / SwiftShader */
 uint32_t vk_subgroup_size(const VkCtx *c);

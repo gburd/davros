@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-25 — nouveau runtime-PM warning; the NVK "trellis trap" explained (wip/w5-misc, ROADMAP 5.12)
+
+- What: `vk_runtime_pm_risk()` (gpu/vk.c) reads the opened device's sysfs entry (found with
+  VK_EXT_pci_bus_info): bound to nouveau with power/control `auto`, vk_open prints one warning
+  with the fix. test_vk_model runs parts 5/6 and 10's CPU references after their GPU steps.
+- Why: arnold's GTX 1050 Ti failures (gr TRAP SKED, read fault at 0, job timeout) were nouveau
+  runtime-suspending the GPU during and between steps; not a davros shader, not trellis.
+- Affected: `src/gpu/vk.c`, `include/gpu/vk.h`, `tests/test_vk_ops.c` (planted sysfs tree),
+  `tests/test_vk_model.c`, `docs/QUANTIZE.md`.
+
 ### 2026-11-25 — pipeline worker freed after a coordinator power loss (wip/w5-misc, ROADMAP 3.13 F1)
 
 - What: `dist_plan_connect()` retries a start-up connect that fails or is refused (Busy) with

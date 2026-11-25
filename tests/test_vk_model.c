@@ -28,6 +28,9 @@
  * 11 runs steps through the fence waiter (DAVROS_VK_FENCE_WAITER=1). Part
  * 12: a decode row's logits keep their bits when draft rows join its step.
  * First, without a device: the Q4_K x8 unpack against the loader's repack.
+ * Long CPU references run after their GPU steps, not between them: on a
+ * GPU whose driver powers it down when idle (nouveau's runtime PM, 5 s), a
+ * gap of seconds makes the next steps slower or fail (2026-11-25).
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -416,14 +419,6 @@ static void part10_mixed_runs(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const i
     float *ref0 = (float *)malloc((size_t)V * sizeof(float)), *ref1 = (float *)malloc((size_t)V * sizeof(float));
     float *gl = (float *)malloc((size_t)2 * V * sizeof(float));
     const int lone = 4649;
-    M->state->current_pos = 0;
-    for (int p = 0; p < 9; p++)
-        memcpy(ref0, transformer_forward(p < 8 ? toks[p] : lone, p, &M->config, cpu_weights(M), M->state,
-                                         &M->moe_config, tp), (size_t)V * sizeof(float));
-    M->state->current_pos = 0;
-    for (int p = 0; p < 20; p++)
-        memcpy(ref1, transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state, &M->moe_config, tp),
-               (size_t)V * sizeof(float));
     int tk[21], ps[21], sl[21];
     unsigned char wt[21];
     for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 0; wt[i] = 0; }
@@ -436,6 +431,15 @@ static void part10_mixed_runs(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const i
         wt[i] = i == 10 || i == 20;
     }
     TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, 21, gl) == 0, "gpu mixed step");
+    /* The CPU reference after the GPU steps, as in part 5. */
+    M->state->current_pos = 0;
+    for (int p = 0; p < 9; p++)
+        memcpy(ref0, transformer_forward(p < 8 ? toks[p] : lone, p, &M->config, cpu_weights(M), M->state,
+                                         &M->moe_config, tp), (size_t)V * sizeof(float));
+    M->state->current_pos = 0;
+    for (int p = 0; p < 20; p++)
+        memcpy(ref1, transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state, &M->moe_config, tp),
+               (size_t)V * sizeof(float));
     double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
     double e0 = rel_l2(gl, ref0, V), e1 = rel_l2(gl + V, ref1, V);
     printf("  mixed runs and a lone row: lone row relative L2 %.2e, run's last row %.2e vs the CPU\n", e0, e1);
@@ -739,28 +743,25 @@ int main(void) {
 
     /* 5. A long context: slot 0 continues from position 24 to 299 in
      * 32-row steps (attention over three 128-position tiles); its last
-     * logits against the CPU fed the same tokens one at a time. */
+     * logits against the CPU fed the same tokens one at a time.
+     * 6. The GQA-grouped attention kernel (one workgroup per KV head):
+     * slot 1 replays all 300 tokens in 32-row steps; its last logits must
+     * equal the CPU's at position 299 (the same history).
+     * The GPU steps of both run first, back to back, and the CPU reference
+     * after them: a GPU idle for 5 s while the CPU works (276 positions
+     * under ASan) is powered down by nouveau's runtime PM, and its steps
+     * then run slower or fail (2026-11-25, NVK on a GTX 1050 Ti). */
     if (same) {
         int tk[32], ps[32], s0[32];
         unsigned char wt[32];
-        const float *cl5 = NULL;
+        float *g5 = (float *)malloc((size_t)V * sizeof(float));
         for (int p0 = 24; p0 < 300; p0 += 32) {
             int n = 300 - p0 < 32 ? 300 - p0 : 32;
-            for (int i = 0; i < n; i++) {
-                tk[i] = 100 + (p0 + i) % 500; ps[i] = p0 + i; s0[i] = 0; wt[i] = i == n - 1;
-                cl5 = transformer_forward(tk[i], p0 + i, &M.config, cpu_weights(&M), M.state, &M.moe_config, tp);
-            }
-            TEST_ASSERT(vk_model_forward(gm, tk, ps, s0, wt, n, gl) == 0, "gpu long-context step");
+            for (int i = 0; i < n; i++) { tk[i] = 100 + (p0 + i) % 500; ps[i] = p0 + i; s0[i] = 0; wt[i] = i == n - 1; }
+            TEST_ASSERT(vk_model_forward(gm, tk, ps, s0, wt, n, g5) == 0, "gpu long-context step");
         }
-        double e5 = rel_l2(gl, cl5, V);
-        printf("  position 299 (three attention tiles): relative L2 %.2e vs the CPU\n", e5);
-        TEST_ASSERT(e5 < (vk_has_coopmat(vk) ? 1e-2 : 1e-3) && argmax(gl, V) == argmax(cl5, V),
-                    "long context (multi-tile attention) matches the CPU");
-
-        /* 6. The GQA-grouped attention kernel (one workgroup per KV head):
-         * slot 1 replays all 300 tokens in 32-row steps; its last logits
-         * must equal the CPU's at position 299 (cl5, the same history). */
-        if (vk_model_set_attention(gm, VK_ATTN_GQA) == 0) {
+        int gqa = vk_model_set_attention(gm, VK_ATTN_GQA) == 0;
+        if (gqa) {
             int seq300[300];
             for (int i = 0; i < 24; i++) seq300[i] = seq[i];
             for (int i = 24; i < 300; i++) seq300[i] = 100 + i % 500;
@@ -769,14 +770,23 @@ int main(void) {
                 for (int i = 0; i < n; i++) { tk[i] = seq300[p0 + i]; ps[i] = p0 + i; s0[i] = 1; wt[i] = i == n - 1; }
                 TEST_ASSERT(vk_model_forward(gm, tk, ps, s0, wt, n, gl) == 0, "gpu GQA attention step");
             }
+            vk_model_set_attention(gm, VK_ATTN_HEAD);
+        }
+        const float *cl5 = NULL;
+        for (int p = 24; p < 300; p++)
+            cl5 = transformer_forward(100 + p % 500, p, &M.config, cpu_weights(&M), M.state, &M.moe_config, tp);
+        double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
+        double e5 = rel_l2(g5, cl5, V);
+        printf("  position 299 (three attention tiles): relative L2 %.2e vs the CPU\n", e5);
+        TEST_ASSERT(e5 < bound && argmax(g5, V) == argmax(cl5, V), "long context (multi-tile attention) matches the CPU");
+        if (gqa) {
             double e6 = rel_l2(gl, cl5, V);
             printf("  GQA-grouped attention, position 299: relative L2 %.2e vs the CPU\n", e6);
-            TEST_ASSERT(e6 < (vk_has_coopmat(vk) ? 1e-2 : 1e-3) && argmax(gl, V) == argmax(cl5, V),
-                        "GQA-grouped attention matches the CPU");
-            vk_model_set_attention(gm, VK_ATTN_HEAD);
+            TEST_ASSERT(e6 < bound && argmax(gl, V) == argmax(cl5, V), "GQA-grouped attention matches the CPU");
         } else {
             printf("  (GQA-grouped attention: more than 8 query heads per KV head) skipped\n");
         }
+        free(g5);
     }
 
     /* 7. 8-bit activations: a second context with integer dots runs the 24
