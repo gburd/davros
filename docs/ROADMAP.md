@@ -616,6 +616,10 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     matvec at every decode row count: c16 520 to 220 tok/s on Q4_K_M), so it is not built: at c4,
     a prompt chunk can still take a step past 16 rows and change other rows' text (3 of 96
     responses between two runs).)
+    (**2026-11-24**: on CUDA, F16 and K-quant weights switch to cuBLAS at 8 rows
+    (`same_kernel_rows` 7), so with `--placement layers` or any batching their greedy text can
+    depend on which requests share a step; Q8_0 is invariant through 16 rows. Capping those steps
+    at 7 rows halves c16 decode on Q4_K_M (22 to 45 ms at 16 rows), so it is not the default.)
 19. **TLS** with `xtc_tls`, when the owner puts it in scope (decision 2026-11-08). (S)
     (**done 2026-11-22**: `--tls-cert`/`--tls-key`, TLS 1.2 and 1.3, SSE over TLS, the handshake
     on the request fiber under `--client-timeout`; about 0.57 ms per handshake on floki, no c16
@@ -779,13 +783,27 @@ and a placement planner decides which device runs which layers and which rows.
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
    fence). (L) (**2026-11-22**: `davros-cuda.so`, `make CUDA=1`, `--device cuda`: dense Llama-family
    and Qwen3 models in F16, Q8_0, Q4_0/1, Q5_0/1 and Q2_K-Q6_K; cuBLAS for steps of 8+ rows, Q8_0
-   GEMV on 8-bit activations, tensor-core prompt attention with a one-row fallback for GPUs
-   with less shared memory (Turing), CUDA graphs for decode, an event waiter thread as the fence;
+   GEMV on 8-bit activations, tensor-core prompt attention with a one-row fallback (Volta),
+   CUDA graphs for decode, an event waiter thread as the fence;
    `same_kernel_rows` so speculation keeps the text; compute capability 7.0+. L4, SmolLM2-1.7B
    Q8_0, output tok/s c1/c4/c16: CUDA 102.6/299.5/539.8 against Vulkan 100.7/286.1/529.5 in one run
    ([report](reports/serve-l4-cuda-2026-11-21.md)); against vLLM (one round) ahead at c1 and c4,
    7-10% behind at c16 (decode attention). Open: MoE, Gemma/Phi/GPT-OSS on CUDA, FP8/FP4, HIP,
    the placement estimate counting device bytes rather than file bytes.)
+   (**2026-11-24**: Q8_0 GEMV on int8 tensor cores (mma.sync m16n8k32) from 9 rows, bit-identical
+   to the dp4a kernel, so `same_kernel_rows` is unchanged; prompt attention in FlashAttention-2's
+   shape on mma.sync, 18/34 KiB of shared memory, so Turing runs it too (not yet run on a T4).
+   L4, 512 in / 128 out, 3 rounds: SmolLM2-1.7B Q8_0 c16 553 to 617 tok/s, Llama-3.2-1B 976 to
+   1102, vLLM BF16 592 and 1059; c1 TTFT 79 to 65 ms and 53 to 44 (vLLM 43 and 30); c16 TTFT p99
+   still about twice vLLM's ([report](reports/serve-l4-cuda-2026-11-24.md)). The tensor-core
+   kernels are chosen per device from the code's compiled architecture, and trap rather than
+   return zeros if chosen wrongly. **Owed on a GPU** (merged compiled only, 2026-11-25): a
+   PTX-only compute_75 build must report the tensor-core GEMV unavailable and pass test_cu_ops;
+   an sm_89 build must keep 136/136 tensor-core rows and test_cu_model 310/310 and 174/174;
+   e2e_gpu_split with `--max-batched-tokens 7` 10/10 on the davros-quantized Q4_K_M; the trellis
+   TR3 against Q3_K_M c16 rerun. Open: flash-decoding for many-row decode attention (16-row
+   decode is 46% attention), the c16 TTFT tail (chunked prefill interleaved with decode, 3.6),
+   F16/BF16 or int8 prefill GEMMs.)
 6. **Several GPUs:** layers placed over up to 16 devices from free memory, then tensor
    parallel inside pairs of GPUs with pipeline across pairs (ds4 §4.7, vLLM/SGLang TP). Later,
    tensor parallel between two hosts over RDMA with TCP fallback, the verbs library loaded with
