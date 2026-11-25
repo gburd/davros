@@ -18,6 +18,7 @@
   after); `--quantize` Q4_K_M/Q8_0/TR3 bytes equal arnold clang's; Arc 140V test_vk_ops
   148/148, test_vk_model 1.7B Q8_0 476/476 and Q4_K_M 270/270; NPU SmolLM2-135M Q8_0 whole
   model last-row argmax ' Paris' as the CPU (logits cosine 0.999995).
+
 ### 2026-11-24 — encoder request bounds and tiled attention (wip/w4-enc review F2)
 
 - What: `encoder.c` attention in 16-query x 64-key tiles with an online softmax, K transposed

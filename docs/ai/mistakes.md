@@ -22,6 +22,7 @@
   Windows compile before merge; a mingw `-fsyntax-only` pass (memory: w3-src) catches most of
   it. A test that draws random inputs must not depend on one libc's rand() for its coverage:
   check the input helper over its whole domain.
+
 ### 2026-11-24 — one /v1/systemone or /v1/rerank request killed the server
 
 - Review of wip/w4-enc (F2): a valid request (64 questions of 255 options, or 64 documents of
