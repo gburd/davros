@@ -15,6 +15,8 @@
 #     vectors are within 1e-5 of transformers float32 and 1e-3 of
 #     llama.cpp's, whose CPU GELU goes through F16 (2026-11-25;
 #     tests/assets/encoder_ref/embed_bge_small.json).
+# E2E_DEVICE (e.g. vulkan): the embedding model's servers run with
+# --device $E2E_DEVICE and must say the encoder is on the device.
 # Usage: tests/e2e_embeddings.sh <chat-model.gguf>
 set -u
 MODEL="${1:?usage: e2e_embeddings.sh <model.gguf>}"
@@ -28,15 +30,23 @@ SERVER_PID=
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; find "$TMP" -delete 2>/dev/null; }
 trap cleanup EXIT
 
-# start <model> [flags...]
+# start <model> [flags...]: the embedding model runs with --device
+# $E2E_DEVICE (when set), the chat model on the CPU.
 start() {
-    PORT=$((24000 + RANDOM % 10000))
-    local m=$1
+    PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
+    local m=$1 dev=
     shift
-    $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check "$@" > "$TMP/server.log" 2>&1 &
+    [ "$m" = "${DAVROS_EMBED_MODEL:-}" ] && dev=${E2E_DEVICE:-}
+    $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check \
+        ${dev:+--device "$dev"} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
-        curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
+        if curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null; then
+            [ -z "$dev" ] && return 0
+            grep -q "encoder on the device" "$TMP/server.log" && return 0
+            echo "  (the server did not put the encoder on $dev)"
+            return 1
+        fi
         sleep 0.5
     done
     return 1

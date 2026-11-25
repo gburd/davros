@@ -32,6 +32,9 @@
 #     order equal; the token budget, deadline and hang-up hold for it too;
 #     a GGUF with a tokenizer model davros lacks is refused at load, and so
 #     is an encoder whose tokenizer does not load (--embed and --server).
+# E2E_DEVICE (e.g. vulkan or vulkan:1): every server runs with --device
+# $E2E_DEVICE and must say the encoder is on the device; the same checks
+# and tolerances then hold for the GPU's layers.
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
@@ -56,10 +59,16 @@ start() {
     PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
     local m=$1
     shift
-    $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check "$@" > "$TMP/server.log" 2>&1 &
+    $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check \
+        ${E2E_DEVICE:+--device "$E2E_DEVICE"} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
-        curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
+        if curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null; then
+            [ -z "${E2E_DEVICE:-}" ] && return 0
+            grep -q "encoder on the device" "$TMP/server.log" && return 0
+            echo "  (the server did not put the encoder on $E2E_DEVICE)"
+            return 1
+        fi
         sleep 0.5
     done
     return 1
