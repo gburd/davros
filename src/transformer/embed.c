@@ -81,6 +81,41 @@ static TernaryError embed_decoder(const Config *cfg, const TransformerWeights *w
     return e;
 }
 
+/* Rows and sequences of one encoder pass, at most (the rerank batch's). */
+#define EMBED_BATCH_ROWS 4096
+#define EMBED_BATCH_SEQS 64
+
+TernaryError embed_ids_batch(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                             RunState *s, const int *const *ids, const int *lens, int n_in, float *out,
+                             ThreadPool *tp, EmbedAbortFn aborted, void *abort_arg) {
+    if (!embed_supported(cfg, w) || !ids || !lens || n_in <= 0 || !out) return TN_ERR_INVALID_ARGS;
+    TernaryError e = TN_OK;
+    if (!cfg->is_encoder) {
+        for (int i = 0; i < n_in && e == TN_OK; i++)
+            e = embed_ids(cfg, w, mc, s, ids[i], lens[i], out + (size_t)i * cfg->dim, tp, aborted, abort_arg);
+        return e;
+    }
+    /* Encoders: the inputs from i whose rows fit one pass (always one)
+     * share it, as /v1/rerank's pairs do. */
+    const EncRun run = { tp, aborted, abort_arg };
+    EncSeq seqs[EMBED_BATCH_SEQS];
+    for (int i = 0; i < n_in && e == TN_OK;) {
+        if (aborted && aborted(abort_arg)) return TN_ERR_INVALID_ARGS;
+        int k = 0, rows = 0;
+        while (i + k < n_in && k < EMBED_BATCH_SEQS && (k == 0 || rows + lens[i + k] <= EMBED_BATCH_ROWS)) {
+            if (!ids[i + k] || lens[i + k] <= 0) return TN_ERR_INVALID_ARGS;
+            seqs[k] = (EncSeq){ ids[i + k], lens[i + k] };
+            rows += lens[i + k];
+            k++;
+        }
+        float *o = out + (size_t)i * cfg->dim;
+        e = encoder_embed_seqs(w->enc, seqs, k, cfg->pooling, o, &run);
+        for (int j = 0; e == TN_OK && j < k; j++) l2_normalize(o + (size_t)j * cfg->dim, cfg->dim);
+        i += k;
+    }
+    return e;
+}
+
 TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                        RunState *s, const int *ids, int n, float *out, ThreadPool *tp,
                        EmbedAbortFn aborted, void *abort_arg) {

@@ -160,12 +160,9 @@ static int job_aborted(void *job) { return engine_job_should_stop((EngineJob *)j
 void api_embeddings_run(EngineJob *job, ApiContext *ctx) {
     EmbedJob *ej = (EmbedJob *)job;
     engine_job_limit_run(job, ej->step_timeout_s);
-    ej->err = TN_OK;
-    for (int i = 0; i < ej->n && ej->err == TN_OK; i++) {
-        if (engine_job_should_stop(job)) { ej->err = TN_ERR_INVALID_ARGS; break; }
-        ej->err = embed_ids(ctx->cfg, ctx->weights, ctx->moe_cfg, ctx->run_state, ej->ids[i],
-                            ej->lens[i], ej->vecs + (size_t)i * ej->dim, ctx->tp, job_aborted, job);
-    }
+    ej->err = embed_ids_batch(ctx->cfg, ctx->weights, ctx->moe_cfg, ctx->run_state,
+                              (const int *const *)ej->ids, ej->lens, ej->n, ej->vecs, ctx->tp,
+                              job_aborted, job);
     /* A pass the poll cut short says why; one that finished keeps its result. */
     if (ej->err != TN_OK) ej->stopped = engine_job_should_stop(job);
     /* The decoder path overwrote the KV the prefix cache describes. */

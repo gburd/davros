@@ -170,6 +170,11 @@ typedef struct {
 /* Sequences of one encoder_decide call, at most. */
 #define ENC_MAX_SEQS 256
 
+/* encoder_embed of n_seq sequences in one pass (each attends only to
+ * itself): sequence q's pooled vector into out + q * ew->dim. */
+TernaryError encoder_embed_seqs(const EncoderWeights *ew, const EncSeq *seqs, int n_seq, int pooling,
+                                float *out, const EncRun *run);
+
 /* The rank head's scores of n_seq sequences into out (n_seq x
  * ew->rank->n_out floats; the first of each is llama.cpp's rerank score).
  * TN_ERR_UNSUPPORTED without a rank head; otherwise as encoder_embed. */

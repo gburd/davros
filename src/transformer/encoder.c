@@ -543,15 +543,21 @@ static void enc_pool(float *out, const float *x, int n, int dim, int pooling) {
     }
 }
 
-TernaryError encoder_embed(const EncoderWeights *ew, const int *tokens, int n, int pooling,
-                           float *out, const EncRun *run) {
+TernaryError encoder_embed_seqs(const EncoderWeights *ew, const EncSeq *seqs, int n_seq, int pooling,
+                                float *out, const EncRun *run) {
     if (!out) return TN_ERR_INVALID_ARGS;
     EncScratch s;
-    const EncSeq seq = { tokens, n };
-    TernaryError e = encoder_hidden(ew, &seq, 1, &s, run);
+    TernaryError e = encoder_hidden(ew, seqs, n_seq, &s, run);
     if (e != TN_OK) return e;
-    enc_pool(out, s.x, n, ew->dim, pooling);
+    for (int q = 0, r0 = 0; q < n_seq; r0 += seqs[q].n, q++)
+        enc_pool(out + (size_t)q * ew->dim, s.x + (size_t)r0 * ew->dim, seqs[q].n, ew->dim, pooling);
     return TN_OK;
+}
+
+TernaryError encoder_embed(const EncoderWeights *ew, const int *tokens, int n, int pooling,
+                           float *out, const EncRun *run) {
+    const EncSeq seq = { tokens, n };
+    return encoder_embed_seqs(ew, &seq, 1, pooling, out, run);
 }
 
 TernaryError encoder_rank(const EncoderWeights *ew, const EncSeq *seqs, int n_seq, float *out,

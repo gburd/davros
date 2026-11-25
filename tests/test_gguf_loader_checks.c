@@ -2109,6 +2109,18 @@ static void test_modern_bert_matches_reference(void) {
         for (int q = 0; same && q < 3; q++)
             same = encoder_rank(L.w.enc, &three[q], 1, &r1[q], NULL) == TN_OK && fabsf(r1[q] - r3[q]) < 1e-5f;
         TEST_ASSERT(same, "batched rank scores equal one sequence at a time");
+        /* /v1/embeddings runs its inputs the same way. Key tiles start at
+         * the batch's row 0, so a sequence's online softmax may group its
+         * keys differently: a tolerance, not bits. */
+        const int *in3[3] = { ids2, ids, ids2 };
+        const int len3[3] = { 3, MB_N, 2 };
+        float e3[3][D], e1[D];
+        same = embed_ids_batch(&L.cfg, &L.w, &L.mc, NULL, in3, len3, 3, &e3[0][0], NULL, NULL, NULL) == TN_OK;
+        for (int q = 0; same && q < 3; q++) {
+            same = embed_ids(&L.cfg, &L.w, &L.mc, NULL, in3[q], len3[q], e1, NULL, NULL, NULL) == TN_OK;
+            for (int i = 0; same && i < D; i++) same = fabsf(e1[i] - e3[q][i]) < 1e-5f;
+        }
+        TEST_ASSERT(same, "batched embeddings equal one input at a time");
     }
     unload(&L, h);
 

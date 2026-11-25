@@ -42,4 +42,11 @@ TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoE
                        RunState *s, const int *ids, int n, float *out, ThreadPool *tp,
                        EmbedAbortFn aborted, void *abort_arg);
 
+/* embed_ids of n inputs (ids[i][0..lens[i])) into out + i * cfg->dim. An
+ * encoder runs up to 64 inputs of up to 4096 rows in total through one
+ * pass, each attending only to itself; a decoder runs them one by one. */
+TernaryError embed_ids_batch(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                             RunState *s, const int *const *ids, const int *lens, int n, float *out,
+                             ThreadPool *tp, EmbedAbortFn aborted, void *abort_arg);
+
 #endif /* TN_EMBED_H */
