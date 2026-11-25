@@ -375,6 +375,7 @@ set(TOKENIZER_SOURCES
     src/tokenizer/tokenizer_gguf.c
     src/tokenizer/hf_tokenizer.c
     src/tokenizer/tokenizer_index.c
+    src/tokenizer/tokenizer_ugm.c
     src/tokenizer/unicode.c
     src/tokenizer/vocab_trie.c
 )

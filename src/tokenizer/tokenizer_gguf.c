@@ -9,7 +9,8 @@
  *   "gemma4" → BPE over raw UTF-8, spaces as U+2581, <0xHH> byte tokens
  *   "llama"  → SPM: scores array gives log-prob weights
  *   "bert"   → WPM: greedy longest match, BERT normalization
- *   others   → ("t5", "rwkv", ...) not implemented: encoded as SPM, with a warning
+ *   "t5"     → UGM: Viterbi over piece scores (tokenizer_ugm.c)
+ *   others   → ("rwkv", ...) refused
  *
  * BPE merges go into a (left, right) -> rank table (tokenizer_index.c); the
  * encoders in tokenizer_encode.c follow llama.cpp's llama-vocab.cpp.
@@ -24,6 +25,7 @@
 #include "tokenizer/tokenizer_gguf.h"
 #include "tokenizer/pretokenize.h"
 #include "tokenizer/tokenizer_index.h"
+#include "tokenizer/tokenizer_ugm.h"
 #include "core/gguf_reader.h"
 #include <stdlib.h>
 #include <string.h>
@@ -121,12 +123,11 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
     if (is_bpe)                                t->vocab_type = TN_VOCAB_BPE;
     else if (strcmp(tok_model, "bert") == 0)   t->vocab_type = TN_VOCAB_WPM;
     else if (strcmp(tok_model, "llama") == 0)  t->vocab_type = TN_VOCAB_SPM;
+    else if (strcmp(tok_model, "t5") == 0)     t->vocab_type = TN_VOCAB_UGM;
     else {
-        /* t5 (Unigram), rwkv, plamo2, ...: not implemented; SentencePiece
-         * merges are the closest algorithm davros has. */
-        t->vocab_type = TN_VOCAB_SPM;
-        fprintf(stderr, "[gguf-tok] WARN: tokenizer '%s' is not supported; encoding as "
-                "SentencePiece (token ids will differ from the model's tokenizer)\n", tok_model);
+        /* rwkv, plamo2, ...: another algorithm would give other ids. */
+        fprintf(stderr, "[gguf-tok] ERROR: tokenizer '%s' is not supported\n", tok_model);
+        return TN_ERR_UNSUPPORTED;
     }
     t->unk_token_id = -1;
 
@@ -344,14 +345,19 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
         m = gguf_meta_find(hdr, "tokenizer.ggml.normalizer.strip_accents");
         t->wpm_strip_accents = (m && m->val_type == GGUF_VAL_BOOL) ? m->val.boolean != 0 : t->wpm_lowercase;
         uint32_t unk = gguf_meta_u32(hdr, "tokenizer.ggml.unknown_token_id",
-                                     t->vocab_type == TN_VOCAB_WPM ? 100u : (uint32_t)-1);
+                                     t->vocab_type == TN_VOCAB_WPM ? 100u
+                                     : t->vocab_type == TN_VOCAB_UGM ? 2u : (uint32_t)-1);
         t->unk_token_id = unk < (uint32_t)t->vocab_size ? (int)unk : -1;
     }
     /* Missing add_bos_token: llama.cpp adds BOS for SentencePiece/WordPiece
      * and for the BPE pre-tokenizers it flags (Llama-3, tekken); Gemma 4
      * always gets it. */
     if (t->add_bos_token < 0 || (pre_flags & PRETOK_F_GEMMA4))
-        t->add_bos_token = is_bpe ? (pre_flags & PRETOK_F_ADD_BOS) != 0 : 1;
+        t->add_bos_token = is_bpe ? (pre_flags & PRETOK_F_ADD_BOS) != 0 : t->vocab_type != TN_VOCAB_UGM;
+    if (t->vocab_type == TN_VOCAB_UGM) {
+        TernaryError ue = tn_ugm_build(t, hdr);
+        if (ue != TN_OK) { tokenizer_free(t); return ue; }
+    }
 
     tn_tables_build_bytes(t);
     if (t->n_special > 0 && tn_tables_build_specials(t) != TN_OK) { tokenizer_free(t); return TN_ERR_OOM; }

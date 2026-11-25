@@ -1052,6 +1052,17 @@ int main(int argc, char **argv) {
     } else if (is_gguf) {
         /* Phase 34.5: Auto-load tokenizer from GGUF when no external file given */
         TernaryError terr = tokenizer_load_from_gguf(&t, &gguf_hdr);
+        if (terr == TN_ERR_UNSUPPORTED) {
+            /* A tokenizer davros cannot run exactly: other ids than the model was trained on. */
+            fprintf(stderr, "Error: the model's tokenizer is not supported (see above).\n");
+            run_state_free(s);
+            free(s);
+            if (mc.is_moe) moe_weights_free(&w, &mc);
+            weights_free_pointers(&w);
+            mapped_file_close(&mf);
+            threadpool_destroy(tp);
+            return 1;
+        }
         if (terr != TN_OK) {
             fprintf(stderr, "[WARN] GGUF tokenizer load failed (err=%d). "
                     "Run with --tokenizer <path> to specify one.\n", (int)terr);

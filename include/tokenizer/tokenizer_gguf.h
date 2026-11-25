@@ -12,8 +12,8 @@
  *   "gemma4" → BPE over raw UTF-8 with U+2581 spaces (SentencePiece style)
  *   "llama"  → SPM (SentencePiece), uses tokenizer.ggml.scores
  *   "bert"   → WPM (WordPiece)
- *   others   → "t5" (Unigram), "rwkv", ...: not implemented, encoded as SPM
- *              with a warning
+ *   "t5"     → UGM (SentencePiece Unigram: XLM-RoBERTa, T5)
+ *   others   → "rwkv", ...: refused (TN_ERR_UNSUPPORTED)
  */
 
 #include "core/error.h"

@@ -146,7 +146,7 @@ const char *tokenizer_decode(Tokenizer *t, int prev_token, int token) {
    * spaces as U+2581 and raw UTF-8 otherwise (2026-11-10: they went through
    * the GPT-2 byte map, which left U+2581 in the text); only the U+2581 an
    * add_space_prefix put there is stripped, as llama.cpp's detokenize. */
-  int metaspace = t->vocab_type == TN_VOCAB_SPM || t->vocab_type == TN_VOCAB_WPM ||
+  int metaspace = t->vocab_type == TN_VOCAB_SPM || t->vocab_type == TN_VOCAB_WPM || t->vocab_type == TN_VOCAB_UGM ||
                   (t->vocab_type == TN_VOCAB_BPE && !t->byte_encode);
   if (t->bos_token_id >= 0 && prev_token == t->bos_token_id) {
     if (metaspace && strncmp(piece, "\xE2\x96\x81", 3) == 0) {

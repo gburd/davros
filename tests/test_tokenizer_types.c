@@ -2,7 +2,7 @@
  * tests/test_tokenizer_types.c — the GGUF vocabulary types on synthetic
  * vocabularies built in memory (no fixtures): SentencePiece ("llama"),
  * WordPiece ("bert"), SentencePiece-style BPE ("gemma4") and byte-level BPE
- * ("gpt2"). Checks merge order, the U+2581 space handling, <0xHH> byte
+ * ("gpt2") and SentencePiece Unigram ("t5"). Checks merge order, the U+2581 space handling, <0xHH> byte
  * fallback, WordPiece normalization and [UNK], special tokens, and that
  * decode(encode(x)) == x for each type (llama.cpp's detokenize rules).
  * llama.cpp's own test vectors run in test_tokenizer_vocab.c.
@@ -45,6 +45,10 @@ static void kv_f32s(Buf *g, const char *k, const float *v, int n) {
 }
 static void kv_i32s(Buf *g, const char *k, const int32_t *v, int n) {
     key(g, k, 9); put_u32(g, 5); put_u64(g, (uint64_t)n); put(g, v, (size_t)n * 4);
+}
+
+static void kv_u8s(Buf *g, const char *k, const uint8_t *v, int n) {
+    key(g, k, 9); put_u32(g, 0); put_u64(g, (uint64_t)n); put(g, v, (size_t)n);
 }
 
 static GGUFHeader g_hdr;
@@ -214,6 +218,79 @@ static void test_wpm(void) {
     tokenizer_free(&t);
 }
 
+/* ── SentencePiece Unigram (t5) ────────────────────────────────────────── */
+
+enum { U_BOS, U_PAD, U_EOS, U_UNK, U_SP, U_HELLO, U_HE, U_LLO, U_WORLD, U_A, U_B, U_H, U_E, U_L, U_O, U_X };
+static const char *const UGM_TOKS[] = { "<s>", "<pad>", "</s>", "<unk>", SP, SP "hello", SP "he", "llo",
+                                        SP "world", SP "a", SP "b", "h", "e", "l", "o", "<x>" };
+
+/* A precompiled charsmap with the one entry "X" -> "a b", in the XCDA
+ * layout llama.cpp walks: the root's BASE 1, so "X" (0x58) is node 0x59
+ * (LCHECK 0x58, LEAF, BASE 1), whose value node 0x58 holds replacement
+ * offset 0. The replacements follow the array. */
+static int ugm_charsmap(uint8_t *out) {
+    uint32_t a[300] = { 0 };
+    a[0] = 1u << 10;
+    a[0x59] = (1u << 10) | (1u << 8) | 0x58;
+    a[0x58] = 1u << 31;
+    const uint32_t blob = sizeof(a);
+    memcpy(out, &blob, 4);
+    memcpy(out + 4, a, sizeof(a));
+    memcpy(out + 4 + sizeof(a), "a b", 4);
+    return (int)(4 + sizeof(a) + 4);
+}
+
+/* merge_spaces: tokenizer.ggml.remove_extra_whitespaces; bad_map: the
+ * charsmap header claims more bytes than it has. */
+static int load_ugm(Tokenizer *t, const char *model, int merge_spaces, int bad_map) {
+    const float sc[] = { 0, 0, 0, 0, -6, -1, -2, -2, -1, -1, -1, -5, -5, -5, -5, 0 };
+    const int32_t ty[] = { 3, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4 };
+    uint8_t map[1300];
+    int nm = ugm_charsmap(map);
+    if (bad_map) map[1] = 0x10;
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", model);
+    kv_strs(&b, "tokenizer.ggml.tokens", UGM_TOKS, 16);
+    kv_f32s(&b, "tokenizer.ggml.scores", sc, 16);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, 16);
+    kv_u32(&b, "tokenizer.ggml.unknown_token_id", U_UNK);
+    kv_bool(&b, "tokenizer.ggml.add_space_prefix", 1);
+    kv_bool(&b, "tokenizer.ggml.remove_extra_whitespaces", merge_spaces);
+    kv_u8s(&b, "tokenizer.ggml.precompiled_charsmap", map, nm);
+    return load(t, &b);
+}
+
+static void test_ugm(void) {
+    Tokenizer t;
+    TEST_ASSERT(load_ugm(&t, "t5", 1, 0), "load Unigram vocab");
+    TEST_ASSERT(t.vocab_type == TN_VOCAB_UGM && t.add_bos_token == 0, "t5 model: Unigram, no BOS by default");
+    /* the best total score: "▁hello" (-1) over "▁he" "llo" (-4) */
+    EXPECT_IDS(&t, "hello world", U_HELLO, U_WORLD);
+    /* remove_extra_whitespaces: runs and the ends drop, every word gets "▁" */
+    EXPECT_IDS(&t, "  hello   world ", U_HELLO, U_WORLD);
+    /* code points without a piece are <unk>, a run of them one <unk> */
+    EXPECT_IDS(&t, "hezz", U_HE, U_UNK);
+    EXPECT_IDS(&t, "hez\xC3\xA9llo", U_HE, U_UNK, U_LLO);
+    /* the charsmap replaces "X" by "a b", whose space splits words */
+    EXPECT_IDS(&t, "X", U_A, U_B);
+    /* a user-defined piece is split off before the search, as a special */
+    EXPECT_IDS(&t, "he<x>", U_HE, U_X);
+    int none[4];
+    TEST_ASSERT(encode(&t, "   ", none) == 0, "whitespace only: no tokens");
+    TEST_ASSERT(strcmp(tokenizer_decode(&t, U_HELLO, U_WORLD), " world") == 0, "U+2581 decodes to a space");
+    tokenizer_free(&t);
+
+    /* spaces kept: each one is a "▁" of its own */
+    TEST_ASSERT(load_ugm(&t, "t5", 0, 0), "load Unigram vocab, spaces kept");
+    EXPECT_IDS(&t, "hello  world", U_HELLO, U_SP, U_WORLD);
+    tokenizer_free(&t);
+
+    TEST_ASSERT(!load_ugm(&t, "t5", 1, 1), "a charsmap longer than its data is refused");
+    tokenizer_free(&t);
+    TEST_ASSERT(!load_ugm(&t, "rwkv", 1, 0), "an unknown tokenizer model is refused");
+    tokenizer_free(&t);
+}
+
 /* ── BPE: SentencePiece style (gemma4) and byte level (gpt2) ───────────── */
 
 static void test_bpe_gemma4(void) {
@@ -374,6 +451,7 @@ int main(void) {
     printf("=== GGUF tokenizer types (synthetic vocabularies) ===\n");
     RUN_TEST(test_spm);
     RUN_TEST(test_wpm);
+    RUN_TEST(test_ugm);
     RUN_TEST(test_bpe_gemma4);
     RUN_TEST(test_bpe_byte_level);
     RUN_TEST(test_unknown_pre_tokenizer);
