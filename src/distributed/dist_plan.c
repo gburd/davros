@@ -123,6 +123,9 @@ static TernaryError connect_node(DistPlan *dp, RemoteNode *nd, int64_t deadline_
     return e;
 }
 
+static TernaryError reconnect(DistPlan *dp, RemoteNode *node, int64_t deadline_ns,
+                              char *why, size_t why_n);
+
 TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, ThreadPool *tp) {
     dp->dim = cfg->dim;
@@ -139,6 +142,16 @@ TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const Transforme
         if (!nd->scratch) return TN_ERR_OOM;
         char why[256];
         TernaryError e = connect_node(dp, nd, 0, why, sizeof(why));
+        /* A worker not up yet, or still holding a coordinator that died
+         * without closing its connection (it frees the slot once TCP
+         * keepalive or its --client-timeout gives up on that one), is
+         * waited for as a lost one is: libcmc finding F1, 2026-11-25. */
+        int final = e == TN_ERR_DIMENSION_MISMATCH || e == TN_ERR_INVALID_CONFIG;
+        if (e != TN_OK && !final && dp->retry_s > 0) {
+            fprintf(stderr, "[dist] %s; retrying for up to %d s\n", why, dp->retry_s);
+            int64_t deadline = xtc_clock_mono() + (int64_t)dp->retry_s * 1000 * 1000 * 1000;
+            e = reconnect(dp, nd, deadline, why, sizeof(why));
+        }
         if (e != TN_OK) {
             fprintf(stderr, "[dist] %s\n", why);
             return e;

@@ -24,6 +24,14 @@
 #define WORKER_DRAIN_NS (3LL * 1000 * 1000 * 1000)
 #define WORKER_FORCE_NS (1LL * 1000 * 1000 * 1000)
 enum { MSG_FORWARD = 'F', MSG_FORWARDED = 'f' };
+/* Keepalive on a coordinator's connection: the first probe after 4 s of
+ * silence, then one a second; 6 unanswered probes close it. libxtc sets
+ * the timings where the OS has TCP_KEEPIDLE (Linux, FreeBSD, illumos);
+ * elsewhere the OS default (2 h) applies and --client-timeout frees it. */
+#define WORKER_KEEPIDLE_S  4
+#define WORKER_KEEPINTVL_S 1
+#define WORKER_KEEPCNT     6
+#define WORKER_PEER_DEAD_S 10
 
 /* One FORWARD, from a connection proc to the compute proc and back. The
  * buffer and the socket are the connection's: it touches neither until the
@@ -235,6 +243,17 @@ static void listener_main(void *arg) {
         }
         xtc_tcp_opts_t co = XTC_TCP_OPTS_INIT;   /* nodelay: one small frame each way per token */
         co.reuseaddr = 0;
+        /* A coordinator whose host lost power sends no FIN: keepalive (and,
+         * for an unacknowledged reply, the user timeout) closes its
+         * connection in about WORKER_PEER_DEAD_S, so the slot frees for the
+         * next one well inside its default --remote-retry-s, whatever
+         * --client-timeout says. A coordinator that hangs on a live host
+         * still answers keepalive; --client-timeout drops that one. */
+        co.keepalive = 1;
+        co.keepidle_s = WORKER_KEEPIDLE_S;
+        co.keepintvl_s = WORKER_KEEPINTVL_S;
+        co.keepcnt = WORKER_KEEPCNT;
+        co.user_timeout_ms = WORKER_PEER_DEAD_S * 1000;
         (void)xtc_net_apply_tcp_opts(fd, &co);
         accept_one(wk, fd);
     }

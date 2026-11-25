@@ -254,7 +254,8 @@ void print_usage(const char *prog_name) {
 
     printf("\nDistributed layers (pipeline across processes/machines):\n");
     printf("  --rpc-worker <port> Serve a layer range for one coordinator at a time, until\n");
-    printf("                      SIGINT/SIGTERM. --client-timeout drops a silent one.\n");
+    printf("                      SIGINT/SIGTERM. --client-timeout drops a silent one, and\n");
+    printf("                      TCP keepalive one whose host is gone (about 10 s).\n");
     printf("  --layers <A-B>      Layers [A, B) this worker runs (with --rpc-worker).\n");
     printf("  --rpc-bind-all      Worker listens on all interfaces (default: 127.0.0.1 only;\n");
     printf("                      the protocol has no authentication -- trusted LANs only).\n");
@@ -262,7 +263,9 @@ void print_usage(const char *prog_name) {
     printf("                      layers on workers started with the same model file.\n");
     printf("  --remote-retry-s <s> When a worker is lost, reconnect for up to this many\n");
     printf("                      seconds and replay the tokens so far to rebuild its\n");
-    printf("                      cache, then go on (default: %d; 0 = stop at once).\n", DIST_RETRY_S_DEFAULT);
+    printf("                      cache, then go on; at start-up, wait as long for a\n");
+    printf("                      worker that is down or busy (default: %d; 0 = stop\n", DIST_RETRY_S_DEFAULT);
+    printf("                      at once).\n");
     printf("  --plan-layers <s>   Print a layer split proportional to each node's RAM in GB\n");
     printf("                      (e.g. 16,8,8 — first entry is this coordinator), then exit.\n");
 

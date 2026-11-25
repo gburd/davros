@@ -11,7 +11,10 @@
 #   - the libxtc worker (2026-11-14): serves a second run after the first
 #     disconnected; refuses a second coordinator while one is served; drops a
 #     coordinator that went silent past --client-timeout and serves the next;
-#     SIGTERM drains it and it exits 0;
+#     SIGTERM drains it and it exits 0; a coordinator stopped (SIGSTOP) or
+#     lost without a FIN (nft drop in a network namespace) is dropped by
+#     --client-timeout or TCP keepalive, and the next coordinator's start-up
+#     connect retries past "Busy" within --remote-retry-s (2026-11-25);
 #   - the REPL and its /agent loop stop on a dead worker and exit 1, and
 #     --memory-db is refused with --remote-layers (2026-11-15: they kept
 #     sampling the last good logits), and so is a server's --device vulkan
@@ -93,6 +96,35 @@ replace_worker() {
     start_worker
 }
 
+LONG=(--prompt "Tell me a long story." --max-tokens 400 --ignore-eos --temperature 0)
+
+# Run by the keepalive case under `unshare -rn`: a private loopback and nft.
+if [ -n "${E2E_RL_POWERLOSS:-}" ]; then
+    ip link set lo up || exit 1
+    start_worker --client-timeout 60 || { echo "worker did not start"; exit 1; }
+    $BIN "${COMMON[@]}" "${REMOTE0[@]}" "${LONG[@]}" > "$TMP/lost.out" 2>&1 &
+    lost_pid=$!
+    stop_after_text "$TMP/lost.out" "$lost_pid" 33 || echo "(the text did not appear)"
+    cport=$(ss -Htn state established "( dport = :$PORT )" | awk '{print $3}' | sed 's/.*://' | head -1)
+    nft add table inet e2e && nft add chain inet e2e out '{ type filter hook output priority 0; }' &&
+        nft add rule inet e2e out tcp sport "$cport" drop &&
+        nft add rule inet e2e out tcp dport "$cport" drop || { echo "nft failed"; exit 1; }
+    t0=$(date +%s%N)
+    timeout 40 $BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 25 \
+        --prompt "What is the capital of France?" --max-tokens 16 --temperature 0 \
+        > "$TMP/after_lost.out" 2>&1
+    rc=$?
+    ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    kill -9 "$lost_pid" 2>/dev/null; wait "$lost_pid" 2>/dev/null
+    if [ "$rc" = 0 ] && grep -q Paris "$TMP/after_lost.out"; then
+        echo "POWERLOSS PASS"
+    else
+        echo "POWERLOSS FAIL rc=$rc $(tail -c 300 "$TMP/after_lost.out")"
+    fi
+    echo "served after $ms ms"
+    exit 0
+fi
+
 start_worker || { echo "worker did not start: $(cat "$TMP/worker.log")"; exit 1; }
 $BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "What is the capital of France?" \
     --max-tokens 16 --temperature 0 > "$TMP/golden.out" 2>&1
@@ -116,11 +148,11 @@ $BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "Tell me a long story." --max-tokens
     --ignore-eos --temperature 0 > "$TMP/hold.out" 2>&1 &
 hold_pid=$!
 for _ in $(seq 1 600); do grep -q 'layers .* -> ' "$TMP/hold.out" && break; sleep 0.1; done
-$BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "Hi" --max-tokens 4 > "$TMP/second.out" 2>&1
+$BIN "${COMMON[@]}" "${REMOTE0[@]}" --prompt "Hi" --max-tokens 4 > "$TMP/second.out" 2>&1
 rc=$?
 wait "$hold_pid"; hold_rc=$?
 if [ "$rc" = 1 ] && [ "$hold_rc" = 0 ] && grep -q 'refused the connection: Busy' "$TMP/second.out"; then
-    pass "a second coordinator is refused while one is served; the first finishes"
+    pass "a second coordinator (--remote-retry-s 0) is refused while one is served; the first finishes"
 else
     fail "concurrent coordinator: second rc=$rc, first rc=$hold_rc $(tail -c 200 "$TMP/second.out")"
 fi
@@ -147,6 +179,37 @@ if [ "$rc" = 0 ] && grep -q Paris "$TMP/after_silent.out"; then
     pass "a silent coordinator is dropped after --client-timeout; the next is served"
 else
     fail "after a silent coordinator: rc=$rc $(tail -c 300 "$TMP/after_silent.out")"
+fi
+
+# A coordinator that stops answering mid-run (SIGSTOP) holds the worker
+# until --client-timeout (1 s here) drops it; a new coordinator's start-up
+# connect, refused "Busy" meanwhile, retries within --remote-retry-s and is
+# served (libcmc finding F1, 2026-11-25: it exited 1 at once).
+$BIN "${COMMON[@]}" "${REMOTE0[@]}" "${LONG[@]}" > "$TMP/stopped.out" 2>&1 &
+stopped_pid=$!
+stop_after_text "$TMP/stopped.out" "$stopped_pid" 33 || echo "  (the text did not appear)"
+timeout 30 $BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "What is the capital of France?" \
+    --max-tokens 16 --temperature 0 > "$TMP/after_stopped.out" 2>&1
+rc=$?
+kill -9 "$stopped_pid" 2>/dev/null; wait "$stopped_pid" 2>/dev/null
+if [ "$rc" = 0 ] && grep -q Paris "$TMP/after_stopped.out" &&
+   grep -q 'Busy serving another client; retrying' "$TMP/after_stopped.out"; then
+    pass "a stopped coordinator: the next one retries past Busy and is served"
+else
+    fail "after a stopped coordinator: rc=$rc $(tail -c 300 "$TMP/after_stopped.out")"
+fi
+# The same with the coordinator's host gone (no FIN, no ACK: power loss), in
+# a network namespace where nft drops its connection: TCP keepalive frees
+# the slot in about 10 s although --client-timeout is 60.
+if unshare -rn true 2>/dev/null && command -v nft > /dev/null && command -v ss > /dev/null; then
+    out=$(E2E_RL_POWERLOSS=1 unshare -rn bash "$0" "$MODEL" 2>&1)
+    if echo "$out" | grep -q '^POWERLOSS PASS'; then
+        pass "a coordinator lost without a FIN: keepalive frees the worker ($(echo "$out" | tail -1))"
+    else
+        fail "coordinator lost without a FIN: $(echo "$out" | tail -c 400)"
+    fi
+else
+    echo "  [SKIP] keepalive case: needs unshare -rn, nft and ss"
 fi
 
 # Perplexity: kill the worker after the second chunk.

@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-25 — pipeline worker freed after a coordinator power loss (wip/w5-misc, ROADMAP 3.13 F1)
+
+- What: `dist_plan_connect()` retries a start-up connect that fails or is refused (Busy) with
+  `reconnect()`'s backoff, within `--remote-retry-s` (a different model or range stays final);
+  the worker sets TCP keepalive (idle 4 s, interval 1 s, 6 probes) and TCP_USER_TIMEOUT 10 s on
+  each coordinator connection through `xtc_net_apply_tcp_opts`.
+- Why: libcmc 2.3 finding F1: after a coordinator died without a FIN, the worker kept the slot
+  until `--client-timeout`, and a new coordinator was refused and exited at once.
+- Affected: `src/distributed/dist_plan.c`, `src/distributed/dist_worker.c`, `--help`,
+  `davros_config.c`, `tests/e2e_remote_layers.sh` (a SIGSTOPped coordinator, and one whose
+  packets nft drops inside `unshare -rn`). Windows keeps the OS keepalive timings (libxtc applies
+  only SO_KEEPALIVE there).
 ### 2026-11-26 — w5-xlmr review fixes: embeddings budget, gcc 13 vectorization, tokenizer refusal
 
 - What: encoder `/v1/embeddings` counts all of a request's inputs against

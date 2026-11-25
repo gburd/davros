@@ -375,7 +375,7 @@ generation step that runs longer than `--step-timeout` seconds (default 300) mea
 is hung: the server logs its process state and exits with code 70 for the service manager to
 restart it. A server started with `--remote-layers` (Phase 28) shows a
 `dist N nodes` tag in the header; hover it for each node's layer range. `/v1/config` lists
-each node's `retry_s`, the seconds a lost worker is reconnected for (`--remote-retry-s`). `--kv-offload <dir>` (Phase 31)
+each node's `retry_s`, the seconds a lost worker is reconnected for, or a worker that is down or still busy is waited for at start-up (`--remote-retry-s`). `--kv-offload <dir>` (Phase 31)
 shows a `KV on disk` tag.
 
 **Server log.** The server writes its diagnostics to stderr, one line each:

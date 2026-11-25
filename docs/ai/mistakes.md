@@ -89,6 +89,16 @@
   AVX2 one, and run the CPU tests on an AVX-512 host when one is available. test_mamba2's decode
   test still fails on AVX-512 (4.4e-5 against a 1e-5 bound; 4.7e-7 on AVX2), from before this fix.
 
+### 2026-11-25 — the pipeline start-up connect treated Busy as final
+
+- libcmc 2.3 (F1): a coordinator that dies without a FIN keeps its `--rpc-worker` busy until
+  `--client-timeout`, and `dist_plan_connect()` exited on the new coordinator's first "Busy",
+  though `reconnect()` already retried Busy mid-run. Fix: the start-up connect uses the same
+  retry within `--remote-retry-s`, and the worker sets TCP keepalive so a vanished host's
+  connection closes in about 10 s.
+- Prevention: one connect policy for start-up and recovery; when a server holds a single slot
+  per client, check how the slot frees when the client vanishes silently.
+
 ### 2026-11-24 — e2e_gpu_split assumed 16 invariant rows on CUDA for every weight type
 
 - The trellis L4 run saw `E2E_DEVICE=cuda tests/e2e_gpu_split.sh` fail in 1-2 of 3 runs on a
