@@ -410,6 +410,24 @@ static void test_silu_avx2(void) {
 #endif
 }
 
+/* The dispatched SiLU (AVX-512's on an AVX-512 CPU) at large |x|, where an
+ * exp that builds 2^n from out-of-range exponent bits breaks: SiLU(x) is x
+ * from about 17 on, and Qwen3-0.6B's first position has gates above 88. */
+static void test_silu_dispatch_large(void) {
+    static const float xs[] = { 10.0f, 50.0f, 87.0f, 88.0f, 88.38f, 90.0f, 200.0f, 1e4f };
+    enum { NX = (int)(sizeof(xs) / sizeof(xs[0])), N = 4 * NX };   /* +-x, two 16-lane vectors */
+    float in[N], x[N], ref[N];
+    tn_simd_init();
+    for (int i = 0; i < N; i++) in[i] = x[i] = ref[i] = (i & 1 ? -1.0f : 1.0f) * xs[(i / 2) % NX];
+    silu(ref, N);
+    tn_silu(x, N);
+    int bad = -1;
+    for (int i = 0; i < N && bad < 0; i++)
+        if (fabsf(x[i] - ref[i]) > 1e-5f * fmaxf(1.0f, fabsf(ref[i]))) bad = i;
+    if (bad >= 0) printf("  silu(%g): %g, scalar %g\n", in[bad], x[bad], ref[bad]);
+    TEST_ASSERT(bad < 0, "dispatched silu matches scalar at |x| up to 1e4");
+}
+
 /* ---- SIMD Dispatch Init ---- */
 
 static void test_simd_dispatch_init(void) {
@@ -462,6 +480,7 @@ int main(void) {
     RUN_TEST(test_vec_scale_avx2);
     RUN_TEST(test_vec_dot_avx2);
     RUN_TEST(test_silu_avx2);
+    RUN_TEST(test_silu_dispatch_large);
 
     TEST_SUMMARY();
 }

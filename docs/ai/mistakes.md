@@ -3,7 +3,24 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-24.
+> Last updated: 2026-11-25.
+
+### 2026-11-25 — AVX-512 SiLU returned -0 for inputs of 88.38 and more
+
+- wip/w5-cudaver: test_cu_model on Qwen3-0.6B Q8_0 failed on the T4 host (Xeon 8259CL, AVX-512):
+  position 0's logits were 0.37 of the range from the GPU's and the argmax differed. The GPU was
+  right: with `TN_FORCE_BACKEND=avx2` the CPU agreed with it. `avx512_exp_ps` (the SiLU's exp)
+  clamped its input to [-88.376, 88.376]; at the low end n = round(x / ln 2) is -128, and
+  `(127 + n) << 23` is the bit pattern of -inf, so exp(-x) came out -inf and SiLU(x) = x / (1 -
+  inf) = -0 for every x >= 88.38. Qwen3-0.6B's first position has gate values that large. It went
+  unseen since the initial commit because the tests compare the AVX2 SiLU with the scalar one only
+  and the dev hosts used this wave (arnold, floki) have no AVX-512.
+- Fix: clamp to [-87, 88], so 2^n stays a normal float; test_simd checks the dispatched SiLU
+  against the scalar one at |x| up to 1e4 (fails on an AVX-512 host before the fix).
+- Prevention: a range-reduced exp must clamp so that n stays within the normal exponents
+  (-126..127), not to the float range of the result; test every dispatched kernel, not only the
+  AVX2 one, and run the CPU tests on an AVX-512 host when one is available. test_mamba2's decode
+  test still fails on AVX-512 (4.4e-5 against a 1e-5 bound; 4.7e-7 on AVX2), from before this fix.
 
 ### 2026-11-24 — e2e_gpu_split assumed 16 invariant rows on CUDA for every weight type
 

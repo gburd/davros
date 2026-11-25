@@ -219,6 +219,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- On CPUs with AVX-512 (Xeon Skylake-SP and later, Ice Lake and later, Zen 4), a SiLU input of 88.38 or more came out as -0 instead of itself, which corrupted the hidden state of models whose gate projections reach that range: Qwen3-0.6B Q8_0 picked a different first token than on AVX2 (logits off by 37% of their range at position 0). AVX2, ARM and the GPU backends were not affected.
 - `--kv-offload` works on ZFS (the default root file system of FreeBSD and illumos): ZFS refuses to preallocate the file, which made the offloaded KV pool fail to start; the file is now sized without preallocation there.
 
 - `/v1/responses` and `/v1/messages` no longer drop the davros request fields the chat route takes: `speculative`, `min_tokens`, `logit_bias`, `stop_token_ids`, `ignore_eos`, `repeat_last_n`, `repeat_penalty`, `watermark`, `best_of`, `mcts`, and `top_k` on Responses now apply there too, with the same checks (a bad value is a `400` naming the field).

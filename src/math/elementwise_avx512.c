@@ -24,14 +24,16 @@
  * Polynomial for exp(r) on [-0.347, 0.347] (degree-4 Taylor, max error < 5e-5):
  *   exp(r) ≈ 1 + r*(1 + r*(1/2 + r*(1/6 + r/24)))
  *
- * Input clamped to [-87.3, 88.7] to avoid subnormal/overflow in float32.
- * Sufficient for SiLU: sigmoid saturates to 0/1 outside [-8, 8] anyway.
+ * Input clamped to [-87, 88], so that -126 <= n <= 127 and 2^n is a normal
+ * float: at -88.38, n is -128 and the exponent bits below become those of
+ * -inf (SiLU then returned -0 for every x >= 88.38). Sufficient for SiLU:
+ * sigmoid saturates to 0/1 outside [-8, 8] anyway.
  */
 static inline __m512 avx512_exp_ps(__m512 x) {
     const __m512 ln2     = _mm512_set1_ps(0.693147180559945f);
     const __m512 inv_ln2 = _mm512_set1_ps(1.44269504088896f);
-    const __m512 max_x   = _mm512_set1_ps( 88.3762626647950f);
-    const __m512 min_x   = _mm512_set1_ps(-88.3762626647950f);
+    const __m512 max_x   = _mm512_set1_ps( 88.0f);
+    const __m512 min_x   = _mm512_set1_ps(-87.0f);
 
     /* Clamp to float32 exp range */
     x = _mm512_min_ps(_mm512_max_ps(x, min_x), max_x);
