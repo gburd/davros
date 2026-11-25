@@ -673,7 +673,11 @@ to follow.
 5. macOS (arm64 and x86-64): the kqueue backend, the Accelerate-free CPU path, then Metal
    (5.3, 5.14). (M)
 6. Each platform's GPU path: Vulkan on FreeBSD (nuc's Radeon) and Windows (Arc, wini/wixi), CUDA
-   on Windows, the NPU on wixi (5.7). (M)
+   on Windows, the NPU on wixi (5.7). (M) (**2026-11-24, Windows**: MSVC builds master with 0
+   warnings and `--quantize` writes the same bytes as on Linux; on wini's Arc 140V `test_vk_ops`
+   148/148 and `test_vk_model` pass, the server answers on the GPU, and SmolLM2-1.7B Q8_0 serves
+   154-157 tok/s at c16 against llama.cpp's Vulkan build 138-155. Open: the CPU A/B against
+   llama.cpp, the e2e scripts under Git Bash, 28 tests that do not compile on Windows, ARM64.)
 
 Solnix sparcv9 waits on the big-endian decision.
 
@@ -773,7 +777,13 @@ and a placement planner decides which device runs which layers and which rows.
 7. **NPUs.** Intel NPU through OpenVINO (wixi, Lunar Lake; floki has no NPU): static graphs with a
    fixed prefill chunk, Q4_0 (models §3.2). Used by the planner for prefill chunks and small
    models first. Then AMD XDNA (it has a pollable fence) and Apple's Neural Engine for
-   encoders. (M–L, experimental)
+   encoders. (M–L, experimental) (**2026-11-24**: on wini's Lunar Lake NPU through
+   OpenVINO 2026.4.1, `tools/ov_probe` runs a Q4_0 matmul (256 x 2048 -> 8192) in 3.27 ms against
+   davros's CPU 92.8 ms on 8 threads, relative error 2.6e-4; `tools/ov_prefill` runs SmolLM2-135M's
+   whole prefill as one static 256-row NPU graph with the CPU's top token (logits cosine
+   0.999995), 275 ms a chunk, first compile 673 s then cached;
+   [design](design/npu-openvino.md). Next: profile the graph, a graph taking the KV cache as input,
+   the `davros-openvino` module, prefill-only placement.)
 8. **SSD expert streaming** (ds4 §4.1). Bounded cache of routed experts in RAM or VRAM;
    misses read from the GGUF while the shared expert computes; layer N+1 prefetched while N
    runs during prefill; a hotlist profile preloads the cache at start. Whole-layer prefetch is
