@@ -85,9 +85,12 @@ temperature 0, pinned to the X100 cores (`taskset -c 0-7`):
 
 The 135M Q4_K_M file comes from davros's own `--quantize` of the F16 model. 180 of its 272
 tensors have rows that are not a multiple of 256, so they fell back to Q5_0, and after the Q4_K
-and Q6_K kernels, `tn_dot_q5_0_q8_0`'s scalar path takes 67% of its decode (perf). An RVV
-Q5_0/Q4_0 dot is the next kernel to write. lixr's idle load average is about 3 (the wifi IRQ
-thread); the spreads above are the measured ones.
+and Q6_K kernels, `tn_dot_q5_0_q8_0`'s scalar path takes 67% of its decode (perf). lixr's idle
+load average is about 3 (the wifi IRQ thread); the spreads above are the measured ones.
+
+Update 2026-11-25: every quant type now has an RVV kernel, and all of them run about twice as
+fast as the ones above (SmolLM2-1.7B Q4_K_M 7.4 tok/s, Q8_0 7.8 on 8 threads); see
+[rvv-2026-11-25.md](rvv-2026-11-25.md).
 
 ## What changed
 
