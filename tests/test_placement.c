@@ -328,6 +328,31 @@ static void test_pick_stable_noise(void) {
 
 /* The stable rule's comparisons on exact numbers. */
 static void test_pick_stable(void) {
+    /* arnold's UHD 630 with SmolLM2-135M F16 at --parallel 16, three logged
+     * rounds (ms at 1 and 16 rows, GPU then CPU, and the drags). The
+     * third round's concurrent run met a load spike (x1.61, x1.68): alone,
+     * it makes data 10% slower than the GPU and the one-round rule picks
+     * the GPU; the other two give data +40%. The median gain is 40% with a
+     * spread of 25%: data, on any start whose noisy round is one of three. */
+    static const double uhd[3][6] = { { 34.4, 230.4, 56.9, 334.4, 1.04, 1.20 },
+                                      { 34.1, 230.6, 58.3, 362.2, 1.04, 1.12 },
+                                      { 34.3, 230.4, 88.7, 341.6, 1.61, 1.68 } };
+    PlacementFit u[3];
+    for (int k = 0; k < 3; k++) {
+        const double *x = uhd[k];
+        PlacementFit f = { 16, 1, placement_cost_fit(1, x[0] / 1e3, 16, x[1] / 1e3),
+                           placement_cost_fit(1, x[2] / 1e3, 16, x[3] / 1e3), x[4], x[5], 0 };
+        u[k] = f;
+    }
+    PlacementChoice uc;
+    TEST_ASSERT_EQ(placement_pick_fit(&u[2], PLACEMENT_DATA_MARGIN, NULL, NULL), PLACEMENT_GPU,
+                   "UHD: the noisy round alone picks the GPU");
+    TEST_ASSERT_EQ(placement_pick_fit(&u[0], PLACEMENT_DATA_MARGIN, NULL, NULL), PLACEMENT_DATA,
+                   "UHD: a quiet round alone picks data");
+    TEST_ASSERT_EQ(placement_pick_stable(u, 3, PLACEMENT_DATA_MARGIN, &uc), PLACEMENT_DATA,
+                   "UHD: the three rounds pick data");
+    TEST_ASSERT(uc.data.gain > 0.39 && uc.data.gain < 0.41 && uc.data.spread > 0.24 && uc.data.spread < 0.26,
+                "UHD: median gain 40%, spread 25%");
     const double v[4] = { 3, 1, 4, 2 };
     TEST_ASSERT(placement_median(v, 4) == 2.5 && placement_median(v, 3) == 3 && placement_median(v, 1) == 3,
                 "median of even, odd and one");
