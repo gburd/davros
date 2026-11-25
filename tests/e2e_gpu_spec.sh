@@ -9,9 +9,10 @@
 # probe, 2026-11-21): greedy with repetition, presence and frequency
 # penalties, and a CJK and emoji prompt (multibyte characters across token
 # boundaries, the streamed text held back to whole characters).
-# Skips (exit 0) without a Vulkan module or device. E2E_DEVICE=cuda runs
-# the same cases on davros-cuda.so with 8 draft tokens a step (the server's
-# most): its kernels switch at 8 rows (cuBLAS), which 1 + 5 rows never reach.
+# Skips (exit 0) without a Vulkan module or device. E2E_DEVICE=cuda (or
+# hip) runs the same cases on davros-cuda.so (davros-hip.so) with 8 draft
+# tokens a step (the server's most): its kernels switch at 8 rows
+# (cuBLAS), which 1 + 5 rows never reach.
 # Usage: tests/e2e_gpu_spec.sh <model.gguf> [device index, default: the
 # first discrete GPU]
 set -u
@@ -33,7 +34,7 @@ trap 'stop_server; rm -rf "$TMP"' EXIT
 KIND="${E2E_DEVICE:-vulkan}"
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release VULKAN=1' first)" >&2; exit 1; }
 "$BIN" --list-devices > "$TMP/devices.txt" 2>&1
-want=$([ "$KIND" = cuda ] && echo CUDA || echo Vulkan)
+want=$(case $KIND in cuda) echo CUDA;; hip) echo HIP;; *) echo Vulkan;; esac)
 if ! grep -q "^[0-9]* $want device" "$TMP/devices.txt"; then
     echo "  (skipped: $(grep -m1 "^No $want" "$TMP/devices.txt" || echo "no $want device"))"
     exit 0
@@ -90,7 +91,7 @@ stop_server
 if [ "$mode" != "$KIND single" ]; then
     fail "the reference server runs '$mode', want '$KIND single'"
 fi
-start_server --spec ngram --spec-tokens "$([ "$KIND" = cuda ] && echo 8 || echo 5)" || exit 1
+start_server --spec ngram --spec-tokens "$([ "$KIND" = vulkan ] && echo 5 || echo 8)" || exit 1
 run_cases "$TMP/ngram.txt"
 kept=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_accepted_total /{print $2}')
 stop_server

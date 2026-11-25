@@ -26,8 +26,9 @@
 #   - auto on llvmpipe (a GPU much slower than the CPU) serves on the CPU
 #     alone, unless --gpu-layers all is given.
 # Skips (exit 0) when ./davros has no module or device for E2E_DEVICE.
-# E2E_DEVICE=cuda (2026-11-21) runs the same checks on davros-cuda.so;
-# the llvmpipe checks are Vulkan's only.
+# E2E_DEVICE=cuda (2026-11-21) runs the same checks on davros-cuda.so,
+# E2E_DEVICE=hip on davros-hip.so (the same sources); the llvmpipe checks
+# are Vulkan's only.
 # Usage: tests/e2e_gpu_split.sh <model.gguf> [gpu-layers, default 12]
 set -u
 MODEL="${1:?usage: e2e_gpu_split.sh <model.gguf> [gpu-layers]}"
@@ -48,7 +49,7 @@ trap 'stop_server; rm -rf "$TMP"' EXIT
 
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release VULKAN=1' first)" >&2; exit 1; }
 "$BIN" --list-devices > "$TMP/devices.txt" 2>&1
-want=$([ "$DEV" = cuda ] && echo CUDA || echo Vulkan)
+want=$(case $DEV in cuda) echo CUDA;; hip) echo HIP;; *) echo Vulkan;; esac)
 if ! grep -q "^[0-9]* $want device" "$TMP/devices.txt"; then
     echo "  (skipped: $(grep -m1 "^No $want" "$TMP/devices.txt" || echo "no $want device"))"
     exit 0
@@ -165,7 +166,7 @@ ROWS16="--max-batched-tokens 16"
 # for those weights, so CUDA steps hold at most 7 rows: the production
 # kernels, inside their invariant rows. The engine promises invariance
 # only for draft rows (ROADMAP 3.18), not across groupings.
-[ "$DEV" = cuda ] && ROWS16="--max-batched-tokens 7"
+[ "$DEV" = cuda ] || [ "$DEV" = hip ] && ROWS16="--max-batched-tokens 7"
 ask8() {   # -> 8 replies, one per line, in request order (sent at once)
     python3 - "$PORT" <<'PY'
 import json, sys, threading, urllib.request

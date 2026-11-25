@@ -37,7 +37,8 @@
 # was in flight; when that was group 1, every later request hung). A
 # fault on group 0's stage does not show the bug, hence three rounds;
 # test_engine's reset case covers group 1 every time. E2E_DEVICE=cuda
-# runs it on davros-cuda.so. Skips without a device of that kind.
+# runs it on davros-cuda.so, E2E_DEVICE=hip on davros-hip.so. Skips
+# without a device of that kind.
 set -u
 MODEL="${1:?usage: e2e_engine_restart.sh <model.gguf>}"
 BIN="./davros"
@@ -55,7 +56,7 @@ trap cleanup EXIT
 PIPE_ARGS=
 if [ "${E2E_MODE:-}" = pipeline ]; then
     KIND=${E2E_DEVICE:-vulkan}
-    want=$([ "$KIND" = cuda ] && echo CUDA || echo Vulkan)
+    want=$(case $KIND in cuda) echo CUDA;; hip) echo HIP;; *) echo Vulkan;; esac)
     # --list-devices exits 0 when any GPU module has a device: look for this kind.
     "$BIN" --list-devices > "$TMP/devices.txt" 2>&1
     if ! grep -q "^[0-9]* $want device" "$TMP/devices.txt"; then
