@@ -72,6 +72,22 @@
   `tools/rvv_vlen_check.c` under an x86-hosted qemu (Bianbu's riscv64 qemu-user 10.2.1
   miscomputes e8 mf2 ops).
 
+### 2026-11-25 — the FA2 prompt attention broke every Volta (sm_70) build
+
+- wip/w5-cudaver: a PTX-only build for compute 7.0 (CUDA 12.9; CUDA 13 dropped Volta) failed
+  to JIT on the T4 ("Feature '.m16n8k8' requires .target sm_75"), and `nvcc -arch=sm_70` failed
+  in ptxas. `mma16816()` and `ldsm_x4_t()` guarded their Turing forms with `__CUDA_ARCH__ >=
+  AR_MMA_ARCH`, but AR_MMA_ARCH is 75 in cudaFuncAttributes' form (as `code_arch()` compares
+  it) and `__CUDA_ARCH__` is 700 on Volta: the guard was always true, so the Volta code had the
+  Turing instructions instead of the empty `__trap()` bodies. The w4-cuda builds were sm_75,
+  sm_86 and sm_89 only, where the guard happens to be right.
+- Fix: the guards compare `__CUDA_ARCH__` with `AR_MMA_ARCH * 10`. test_cu_model's
+  "the 8-row prefill ran the tensor-core prompt attention" holds only where the code has the
+  kernel (it asserted it everywhere, which a Volta build could never pass).
+- Prevention: one constant must not stand for both scales; name the scale where it is
+  defined. Build the lowest architecture a module claims (README: 7.0) when its kernels gain an
+  architecture guard.
+
 ### 2026-11-25 — AVX-512 SiLU returned -0 for inputs of 88.38 and more
 
 - wip/w5-cudaver: test_cu_model on Qwen3-0.6B Q8_0 failed on the T4 host (Xeon 8259CL, AVX-512):

@@ -893,7 +893,8 @@ static __device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
  * has no k16 form: two m16n8k8, whose fragments are the halves of these
  * (a[0], a[1] with b0; a[2], a[3] with b1). Volta has neither, nor
  * ldmatrix: the kernel is empty there and cu_attn_rows_setup reports it
- * unusable (AR_MMA_ARCH). */
+ * unusable (AR_MMA_ARCH, in cudaFuncAttributes' 10 major + minor form;
+ * __CUDA_ARCH__ is ten times that). */
 #define AR_MMA_ARCH 75
 static __device__ __forceinline__ void mma16816(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -901,7 +902,7 @@ static __device__ __forceinline__ void mma16816(float d[4], const uint32_t a[4],
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= AR_MMA_ARCH
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= AR_MMA_ARCH * 10
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
@@ -919,7 +920,7 @@ static __device__ __forceinline__ void mma16816(float d[4], const uint32_t a[4],
 /* Four 8x8 b16 matrices from shared memory, transposed: lanes 8i .. 8i + 7
  * give the row addresses of matrix i. */
 static __device__ __forceinline__ void ldsm_x4_t(uint32_t r[4], const void *p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= AR_MMA_ARCH
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= AR_MMA_ARCH * 10
     uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])

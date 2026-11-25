@@ -601,7 +601,17 @@ int main(void) {
     unsigned char want8[8];
     for (int i = 0; i < 8; i++) { pos8[i] = i; slot8[i] = 1; want8[i] = i == 7; }
     TEST_ASSERT(fwd(gm, toks, pos8, slot8, want8, 8, gl) == 0, "gpu prefill step");
-    TEST_ASSERT(cu_model_run_blocks(gm) > 0, "the 8-row prefill ran the tensor-core prompt attention");
+    /* The tensor-core prompt attention runs where the loaded code has it
+     * (Turing or newer; not Volta, nor PTX for compute 7.0 alone). */
+    int cur = 0, optin = 0;
+    cudaGetDevice(&cur);
+    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, cur);
+    int hd = M.moe_config.has_qk_norm && M.moe_config.attn_head_dim > 0 ? M.moe_config.attn_head_dim
+                                                                       : M.config.dim / M.config.n_heads;
+    if (cu_attn_rows_ok(hd, cu_attn_rows_setup(optin)))
+        TEST_ASSERT(cu_model_run_blocks(gm) > 0, "the 8-row prefill ran the tensor-core prompt attention");
+    else
+        TEST_ASSERT(cu_model_run_blocks(gm) == 0, "no tensor-core prompt attention: the prefill ran without it");
     double eb = rel_l2(gl, M.state->logits, V);
     printf("  8-row prefill (cuBLAS): relative L2 %.2e vs the CPU\n", eb);
     TEST_ASSERT(eb < GEMM_MAX_REL && argmax(gl, V) == argmax(M.state->logits, V), "8-row prefill matches the CPU");
