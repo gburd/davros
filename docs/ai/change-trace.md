@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-24 — Windows again: MSVC, the Arc, the NPU through OpenVINO (wip/w4-win)
+
+- What: MSVC builds master again (MappedFile.fd, strtok_r without compat.h, nanosleep, the MSVC
+  libxtc target defines XTC_TLS_BACKEND_NONE so tls_none.c links, MSVC conversion warnings);
+  test_vk_prefill on xtc_clock_mono, test_vk_model part 11 skipped on Windows (no fence fds);
+  seven tests' temp dirs through tn_test_tmp; test_q4k_x8_matmul's fp16 helper. NPU:
+  `tools/ov_ir.c` (IR v11 writer), `tools/ov_probe.c` (Q4_0 matmul), `tools/ov_prefill.c`
+  (a dense model's prefill as one static graph), CMake `-DDAVROS_OPENVINO_DIR`;
+  `docs/design/npu-openvino.md`.
+- Why: ROADMAP Stage 4 items 3 and 6, 5.7 (brief w4-win).
+- Verified: wini MSVC davros 0 warnings, Paris; ctest 104/142 before the test fixes (+5
+  after); `--quantize` Q4_K_M/Q8_0/TR3 bytes equal arnold clang's; Arc 140V test_vk_ops
+  148/148, test_vk_model 1.7B Q8_0 476/476 and Q4_K_M 270/270; NPU SmolLM2-135M Q8_0 whole
+  model last-row argmax ' Paris' as the CPU (logits cosine 0.999995).
 ### 2026-11-24 — encoder request bounds and tiled attention (wip/w4-enc review F2)
 
 - What: `encoder.c` attention in 16-query x 64-key tiles with an online softmax, K transposed

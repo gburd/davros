@@ -1,13 +1,12 @@
 # The Intel NPU through OpenVINO: a `davros-openvino` backend module
 
-Status: design, 2026-11-24 (ROADMAP 5.7). Nothing here runs yet. The host is wini
-(Windows 11, Core Ultra 7 258V "Lunar Lake", Arc 140V 16 GB, Intel AI Boost NPU, 31.5 GB).
-wini's NPU driver is installed (Device Manager lists "Intel(R) AI Boost", status OK; the driver
-store holds `npu_level_zero_umd`, `npu_d3d12_umd` and the driver compiler), and
-`ze_loader.dll` sits in System32. OpenVINO is not installed: no `C:\Program Files\*OpenVINO*`,
-no `openvino*.dll` on the path.
+Status: 2026-11-24 (ROADMAP 5.7). The probe and a whole-model prefill graph run on the NPU
+(tools `ov_probe` and `ov_prefill`, "Measured" below); the backend module does not exist yet.
+The host is wini (Windows 11, Core Ultra 7 258V "Lunar Lake", Arc 140V 16 GB, Intel AI Boost
+NPU, 31.5 GB, NPU driver 1005540 as OpenVINO reports it). OpenVINO 2026.4.1 is unpacked under
+`C:\Users\gregb\dv4` as below; nothing else was installed.
 
-## Install for the owner (wini)
+## Install (wini, done 2026-11-24 with the owner's approval)
 
 The archive needs no installer and no admin rights. It unpacks to one directory, and the
 module finds its DLLs through that directory.
@@ -96,20 +95,20 @@ its own copy for decode.
 
 ### What the graph holds
 
-Version 1 keeps attention on the CPU. One graph per layer range holds only the dense work that
-does not depend on the KV cache: for each layer, `attn_norm -> QKV projections` and, after the
-CPU's attention, `O projection -> residual -> ffn_norm -> gate/up -> SiLU*mul -> down ->
-residual`. That needs two graphs per layer and a CPU hand-off between them, which costs a
-round trip per layer per chunk.
+What runs today (`tools/ov_prefill.c`): every layer of the range in one static graph for a chunk
+of C rows starting at position 0, attention included, with a causal mask and the RoPE tables as
+constants. The chunk is the whole context, so no KV enters the graph. This proves the ops, the
+weight pattern and the numerics; it serves only a first prompt chunk.
 
-Version 2 puts attention in the graph with the KV as explicit inputs: `K_past`, `V_past` of
+What a backend part needs puts the KV in the graph as explicit inputs: `K_past`, `V_past` of
 static shape `[n_kv_heads][P][head_dim]` for a fixed past capacity P, a mask input for the
-valid positions, and K and V of the chunk as outputs. The host writes the chunk's K and V into
-the KV of the device that decodes those layers. A prefill chunk then runs a whole layer range in
-one graph call. P must be fixed at compile time; one graph per power-of-two P (512 .. max_seq)
+valid positions, the positions as an input (RoPE computed in the graph), and K and V of the
+chunk as outputs. The host writes the chunk's K and V into the KV of the device that decodes
+those layers. P must be fixed at compile time; one graph per power-of-two P (512 .. max_seq)
 bounds the number of compiles.
 
-The first deliverable is version 1 for one layer, then the whole model for prefill.
+Splitting each layer into two graphs around a CPU attention (an earlier plan) is not needed: the
+NPU compiles the attention.
 
 ### Completion
 
@@ -142,18 +141,35 @@ The Arc 140V is also an OpenVINO device (`GPU.0`). The same module could compile
 graph for it; that is not the plan (davros's Vulkan module already runs the Arc for decode and
 prefill), but it gives a second check of the IR writer on a device with dynamic shapes.
 
+## Measured (wini, 2026-11-24)
+
+OpenVINO lists `CPU GPU NPU`. All runs at 8 CPU threads; while the first probe ran an MSVC
+build shared the host, so only the second probe row is a fair CPU number.
+
+| What | NPU | davros CPU | Other |
+|---|---|---|---|
+| Q4_0 matmul 256 x 2048 -> 8192 (`ov_probe`), quiet host | 3.27 ms median (2628 GOP/s), rel L2 2.6e-4 | 92.8 ms (93 GOP/s) | |
+| Same, during a build | 7.27 ms | 254 ms | Arc via OpenVINO 19.2 ms, OpenVINO CPU 23.9 ms |
+| SmolLM2-135M Q8_0, 1 layer, 256-row graph (`ov_prefill`) | compile 16 s; 17.2 ms per chunk; worst row cosine 1.000000 | | |
+| SmolLM2-135M Q8_0, 30 layers, 256-row graph | compile 673 s (first time; the blob cache serves later runs); 275 ms per chunk (930 rows/s); last-row argmax ' Paris' as the CPU, logits cosine 0.999995 | 5-row prompt 136 ms | OpenVINO CPU 85 ms per chunk |
+
+The go/no-go below passes on the matmul by 28x. The whole-model graph is slower per row than
+the projections alone suggest (930 rows/s against 78 000 for one matmul's rows): 4394 nodes,
+the f32 activations between ops and the attention's [heads][C][C] scores are the suspects, not
+measured yet. A 256-row SmolLM2-135M chunk on davros's CPU path has not been timed on the same
+build; that comparison decides whether the module is worth building for small models.
+
 ## Order of work and the go/no-go
 
-1. Probe: `tools/ov_probe.c` lists the OpenVINO devices and compiles one Q4_0 matmul
-   `[256, 2048] x [2048, 8192]` (SmolLM2-1.7B's FFN gate) for NPU from in-memory IR, then times
-   it against davros's CPU Q4_0 matmul on 256 rows, 8 threads. **Stop if the NPU is not at
-   least 2x the CPU at 256 rows:** it then cannot pay for the hand-off.
-2. One layer of SmolLM2-135M (projections and MLP, version 1) against the CPU forward of the
-   same layer: cosine similarity of the hidden states above 0.999 (Q4_0 weights on both sides).
-3. The whole model's prefill on the NPU (version 1, all layers), last-token logits against the
-   CPU: the same argmax at temperature 0 on the golden prompt, and prefill tok/s for a 256-token
-   chunk against the CPU.
-4. The module behind `--device openvino` for prefill only, then the placement path above.
+1. Done: `tools/ov_probe.c` compiles one Q4_0 matmul `[256, 2048] x [2048, 8192]`
+   (SmolLM2-1.7B's FFN gate) for the NPU from in-memory IR and times it against davros's CPU
+   Q4_0 matmul on 256 rows, 8 threads. The bar was 2x; it is 28x.
+2. Done: one layer of SmolLM2-135M Q8_0 against the CPU forward of the same layer.
+3. Done: the whole model's first chunk on the NPU, last-token logits against the CPU.
+4. Next: profile the whole-model graph (f16 activations, the scores), and time a 256-row CPU
+   prefill of the same model on the same build.
+5. The KV-input graph above, then the module behind `--device openvino` for prefill only, then
+   the placement path.
 
 ## Risks
 

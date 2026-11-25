@@ -5,6 +5,23 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-24.
 
+### 2026-11-24 — master stopped building with MSVC; a test fp16 helper wrapped to NaN
+
+- wip/w4-win: code merged after the Windows port broke the MSVC build. main.c set
+  `MappedFile.fd`, which the Windows struct does not have; agent_loop.c and fit_sens.c called
+  `strtok_r` without `core/compat.h`, which MSVC took as an implicit `int` function (a truncated
+  pointer on x64, warnings only); model_registry.c called `nanosleep`; the server linked
+  `xtc_tls_ctx_create`, which the MSVC libxtc target did not compile. None of it shows on Linux.
+- Separately, test_q4k_x8_matmul's `f32_to_fp16` flushed only float exponents <= 102, so values
+  between 2^-25 and 2^-14 wrapped into the half's inf/NaN range (1e-5 -> 0xffdd). glibc's
+  rand() never drew one for the test's seed; MSVC's did, and the test failed with NaN on both
+  kernels. Replaying MSVC's LCG on Linux reproduced it.
+- Fix: the four build fixes (compat.h, `xtc_thrd_sleep_ns`, `XTC_TLS_BACKEND_NONE`, the field
+  under `#ifndef _WIN32`); the helper flushes exponents <= 112.
+- Prevention: a POSIX-only call or a platform-specific struct field in common code needs a
+  Windows compile before merge; a mingw `-fsyntax-only` pass (memory: w3-src) catches most of
+  it. A test that draws random inputs must not depend on one libc's rand() for its coverage:
+  check the input helper over its whole domain.
 ### 2026-11-24 — one /v1/systemone or /v1/rerank request killed the server
 
 - Review of wip/w4-enc (F2): a valid request (64 questions of 255 options, or 64 documents of
