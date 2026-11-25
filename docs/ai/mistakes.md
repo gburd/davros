@@ -20,6 +20,7 @@
 - Prevention: memset every struct a test builds by hand; a test that writes before reading on
   one thread must size the buffer; e2e scripts use POSIX options or python3, never GNU-only
   flags. Run the suite on a second OS before calling a platform supported.
+
 ### 2026-11-24 — master stopped building with MSVC; a test fp16 helper wrapped to NaN
 
 - wip/w4-win: code merged after the Windows port broke the MSVC build. main.c set

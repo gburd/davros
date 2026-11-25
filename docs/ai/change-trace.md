@@ -16,6 +16,7 @@
   LSan does not scan TSD). Test and e2e portability fixes.
 - Why: ROADMAP Stage 4 items 2 and 4 (brief w4-plat).
 - Verified: see docs/reports/platforms-2026-11-24.md (nuc, lixr, lixi, arnold).
+
 ### 2026-11-24 — Windows again: MSVC, the Arc, the NPU through OpenVINO (wip/w4-win)
 
 - What: MSVC builds master again (MappedFile.fd, strtok_r without compat.h, nanosleep, the MSVC
