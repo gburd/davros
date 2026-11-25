@@ -33,6 +33,8 @@
 #include "core/platform.h"
 #if TN_POSIX
 #include <unistd.h>
+#else
+#include <io.h>
 #endif
 
 /* Tiny llama: dim D (8), 2 heads (head 4), 1 kv head, ffn 16, vocab 6, 1 layer. */
@@ -169,8 +171,21 @@ static TernaryError load_capture(GGUFHeader *h, Loaded *L, char *msg, size_t msg
     close(fds[0]);
     return e;
 #else
-    (void)msg_sz;
-    return load(h, L);
+    /* The CRT's stderr redirected into a temp file (no pipe() here). */
+    FILE *t = tmpfile();
+    if (!t) return load(h, L);
+    fflush(stderr);
+    int saved = _dup(2);
+    _dup2(_fileno(t), 2);
+    TernaryError e = load(h, L);
+    fflush(stderr);
+    _dup2(saved, 2);
+    _close(saved);
+    rewind(t);
+    size_t r = fread(msg, 1, msg_sz - 1, t);
+    msg[r] = '\0';
+    fclose(t);
+    return e;
 #endif
 }
 

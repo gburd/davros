@@ -59,7 +59,7 @@ typedef struct {
 static void placement_free(Placement *pl) {
     for (int i = pl->n - 1; i >= 0; i--) {
         pl->ops[i]->part_free(pl->part[i]);
-        pl->ops[i]->close(pl->dev[i]);
+        (pl->ops[i]->close)(pl->dev[i]);
     }
     pl->n = 0;
 }

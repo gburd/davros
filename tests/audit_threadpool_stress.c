@@ -28,7 +28,7 @@ static void aud_threadpool_stress(void) {
 
   printf("[Auditor] Running %d rapid-fire dispatches...\n", iterations);
   for (int i = 0; i < iterations; i++) {
-    threadpool_dispatch(tp, stress_task, &counter, 16);
+    threadpool_dispatch(tp, stress_task, (void *)&counter, 16);
   }
 
   printf("[Auditor] Final counter value: %d (Expected: %d)\n", atomic_load(&counter),

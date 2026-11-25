@@ -312,7 +312,10 @@ static long file_size(void) {
 static void resize(long n) {
     char p[1100];
     only_file(p, sizeof(p));
-    TEST_ASSERT(truncate(p, n) == 0, "resize the file");
+    int fd = -1;
+    TEST_ASSERT(xtc_fs_open(p, XTC_FS_READ | XTC_FS_WRITE, &fd) == XTC_OK &&
+                xtc_fs_ftruncate(fd, n) == XTC_OK, "resize the file");
+    if (fd >= 0) (void)xtc_fs_close(fd);
 }
 
 /* Files that pass the hashes but not this model: each is removed at the

@@ -404,8 +404,14 @@ static int refresh(KvDisk *d) {
     xtc_fs_dir_close(dir);
     for (int i = 0; i < n_bad; i++) drop_file(d, bad[i], "not a valid checkpoint (corrupt or another ABI)");
     /* The removals moved the mtime again: take it now, so they do not
-     * cost a second scan. */
-    if (xtc_fs_stat(d->dir, &st) == XTC_OK) d->dir_mtime = st.mtime_ns;
+     * cost a second scan. A whole-second mtime (libxtc's Windows stat) is
+     * not trusted until it is 2 s old: another store's write later in the
+     * same second would leave it unchanged, and this store would miss it. */
+    if (xtc_fs_stat(d->dir, &st) == XTC_OK) {
+        const int64_t s_ns = 1000000000LL;
+        int racy = st.mtime_ns % s_ns == 0 && xtc_clock_real() - st.mtime_ns < 2 * s_ns;
+        d->dir_mtime = racy ? -1 : st.mtime_ns;
+    }
     return 0;
 }
 

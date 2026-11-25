@@ -626,6 +626,7 @@ static void test_refusals(void) {
         TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, bad_cfg[i][1]);
         src_model_close(m);
     }
+#if !defined(_WIN32)   /* Windows has no FIFOs */
     /* A FIFO as a shard or a tokenizer file is refused, not opened (an
      * open would wait for a writer forever). */
     write_text(dir, "config.json", k_config);
@@ -656,6 +657,7 @@ static void test_refusals(void) {
     m = NULL;
     TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "loads again once the FIFOs are gone");
     src_model_close(m);
+#endif
     m = NULL;
 
     write_text(dir, "config.json", "{\"model_type\":\"llama\",\"hidden_size\":4}");
