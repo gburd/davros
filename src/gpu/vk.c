@@ -634,6 +634,10 @@ void vk_device_driver(const VkCtx *c, char *buf, size_t cap) {
 }
 
 int vk_is_cpu_device(const VkCtx *c) { return c && c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; }
+int vk_device_is_host_memory(const VkCtx *c) {
+    return c && (c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+                 c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+}
 uint32_t vk_subgroup_size(const VkCtx *c) { return c ? c->subgroup : 0; }
 int vk_has_coopmat(const VkCtx *c) { return c && c->coopmat; }
 int vk_has_idot(const VkCtx *c) { return c && c->idot; }

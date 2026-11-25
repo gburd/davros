@@ -82,6 +82,7 @@ static void test_loader(void) {
     if (old) dv_device_driver(old, NULL, drv, sizeof(drv));
     TEST_ASSERT(old && !dv_op_has(old, device_driver) && strcmp(drv, "unknown") == 0,
                 "its missing device_driver op: unknown");
+    TEST_ASSERT(old && dv_device_host_memory(old, NULL) == 0, "its missing device_host_memory op: 0");
     TEST_ASSERT(ok && dv_op_has(cpu, device_driver), "this ABI's tables have the op");
 }
 

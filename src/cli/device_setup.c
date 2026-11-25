@@ -35,6 +35,30 @@ static void parse_device(const char *device, char *name, size_t cap, int *index)
 /* The model's bytes: a .gguf's size, or a Hugging Face directory's shards. */
 static size_t file_bytes(const char *path) { return src_path_bytes(path); }
 
+/* The memory a part on (ops, d) may take: the device's own, or, for a
+ * device whose memory is the host's RAM (an integrated GPU, a software
+ * device: device_host_memory), the RAM the process may still take, cgroup
+ * limits included (tn_get_free_ram). Such a device's device_memory is its
+ * heap size, which can be most of the host's RAM however much of it is in
+ * use (2026-11-25: the UHD 630's heap reads 27.8 GB on a host with 62 GB,
+ * and auto sized 16 slots of KV into it and was killed in a 16 GB cgroup).
+ * the free RAM (free_ram). */
+static long long free_ram(void);
+static size_t device_room(const DvBackendOps *ops, DvDevice *d) {
+    size_t dev = ops->device_memory(d);
+    if (!dv_device_host_memory(ops, d)) return dev;
+    long long ram = free_ram();
+    return ram > 0 && (dev == 0 || (size_t)ram < dev) ? (size_t)ram : dev;
+}
+
+/* The RAM the process may still take (tn_get_free_ram: MemAvailable, or
+ * less under a cgroup limit). DAVROS_TEST_FREE_RAM (bytes) stands in for
+ * it in the e2e tests. */
+static long long free_ram(void) {
+    const char *fake = getenv("DAVROS_TEST_FREE_RAM");
+    return fake && *fake ? atoll(fake) : tn_get_free_ram();
+}
+
 /* Halves the context until the accelerator part's KV (per_pos bytes per
  * position per slot, as the backend reports it) and its share of the
  * weights fit in 85% of device memory. shortcut: the weights are estimated
@@ -60,11 +84,11 @@ static int fit_cpu_context(const Config *cfg, const MoEConfig *mc, int cpu_layer
                            int ctx_len, int host_ctx, double *bytes) {
     Config c = *cfg;
     c.n_layers = cpu_layers;
-    long long free_ram = tn_get_free_ram();
-    long long budget = kv_strategy_budget_tokens(&c, mc, free_ram);
+    long long ram = free_ram();
+    long long budget = kv_strategy_budget_tokens(&c, mc, ram);
     if (budget < host_ctx) budget = host_ctx;
     *bytes = (double)budget * (double)kv_strategy_bytes_per_token(&c, mc);
-    if (free_ram <= 0 || (long long)slots * ctx_len <= budget) return ctx_len;
+    if (ram <= 0 || (long long)slots * ctx_len <= budget) return ctx_len;
     long long fit = budget / slots;
     int floor = ctx_len < 256 ? ctx_len : 256;
     return fit < floor ? 0 : (int)fit;
@@ -340,7 +364,8 @@ static void entry_medians(PlacementEntry *e, const double g[][2], const double c
  * placement_pick_stable. 0 with *e filled, or -1 with the reason printed
  * (a part or a step failed). */
 static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const TransformerWeights *w,
-                     const MoEConfig *mc, const DeviceSetupOptions *o, int rows, PlacementEntry *e) {
+                     const MoEConfig *mc, const DeviceSetupOptions *o, int rows, int data_no_room,
+                     PlacementEntry *e) {
     const DvBackendOps *cpu = dv_backend_cpu(), *ops = ctx->part_ops[0];
     char err[256] = "";
     DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc };
@@ -349,7 +374,8 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
     double g[PLACEMENT_PROBE_ROUNDS][2], c[PLACEMENT_PROBE_ROUNDS][2];
     int n = 0;
     for (; cp && n < PLACEMENT_PROBE_ROUNDS; n++) {
-        PlacementFit r = { o->slots, o->gpu_layers == GPU_LAYERS_UNSET, { 0, 0 }, { 0, 0 }, 1.0, 1.0 };
+        PlacementFit r = { o->slots, o->gpu_layers == GPU_LAYERS_UNSET, { 0, 0 }, { 0, 0 }, 1.0, 1.0,
+                           data_no_room };
         if (probe_round(ops, ctx->parts[0], ctx->parts_slots, cp, cfg, rows, &r, g[n], c[n]) != 0) break;
         f[n] = r;
         printf("[placement] auto: round %d: decode step at 1 and %d rows: GPU %.1f / %.1f ms, CPU %.1f / "
@@ -379,30 +405,62 @@ static void log_cmp(const char *what, const PlacementCmp *c) {
            c->won ? "taken" : "not taken");
 }
 
+/* Whether data mode's CPU copy fits the RAM free now: the KV of --parallel
+ * requests of min(256, context) positions each (the least add_cpu_route
+ * cuts to), the logits of a step and FIT_SCRATCH_BYTES, within 90% of free
+ * RAM (free_ram, cgroup limits included). The weights are the mapped file,
+ * which the CPU already reads. *need and *room get the bytes. 1 when free
+ * RAM is unknown. */
+static int data_room(const Config *cfg, const MoEConfig *mc, const DeviceSetupOptions *o, double *need,
+                     double *room) {
+    long long ram = free_ram();
+    int pos = cfg->seq_len < 256 ? cfg->seq_len : 256;
+    *need = (double)o->slots * pos * (double)kv_strategy_bytes_per_token(cfg, mc) +
+            (double)o->rows * cfg->vocab_size * 4.0 + (double)FIT_SCRATCH_BYTES;
+    *room = ram > 0 ? (double)ram * 0.9 : 0;
+    return ram <= 0 || *need <= *room;
+}
+
 /* auto, a model whose weights fit the GPU, its part made (the only part):
  * which devices serve it. The decision comes from the placement cache
  * (engine/placement_cache.h) when it holds one for this model, host and
  * shape and --placement-reprobe is not given; else from probe_fit, and is
  * stored. Leaves the numbers in ctx's probe fields in data mode's part
  * order (CPU first) and the decision in ctx->auto_*. Logs both. A probe
- * that fails: PLACEMENT_GPU, with a warning. */
+ * that fails: PLACEMENT_GPU, with a warning.
+ * Data mode needs the CPU's copy's KV for --parallel requests in the RAM
+ * left once the GPU's part exists (an integrated GPU's part took its share
+ * of that RAM already): when not even 256 positions a request fit
+ * (data_room), data is not a choice, and a cached data decision falls back
+ * to the better device alone for this start. */
 static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const TransformerWeights *w,
                     const MoEConfig *mc, const DeviceSetupOptions *o) {
     const DvBackendOps *ops = ctx->part_ops[0];
     int rows = o->rows < 16 ? o->rows : 16;
     if (rows > o->slots) rows = o->slots;
     if (rows < 1) rows = 1;
+    double need = 0, room = 0;
+    int data_no_room = o->slots > 1 && !data_room(cfg, mc, o, &need, &room);
+    if (data_no_room)
+        printf("[placement] auto: not data: the CPU's copy needs %.2f GB for %d requests of 256 "
+               "positions, %.2f GB of RAM is free\n", need / 1e9, o->slots, room / 1e9);
     char dir[1024];
     int have_dir = o->model_id != 0 && placement_cache_dir(dir, sizeof(dir)) == 0;
     uint64_t key = have_dir ? fit_key(ops, ctx->part_dev[0], o) : 0;
     PlacementEntry e;
     double t0 = secs_now();
     int cached = have_dir && !o->reprobe && placement_cache_load(dir, key, &e);
-    if (!cached && probe_fit(ctx, cd, cfg, w, mc, o, rows, &e) != 0) return PLACEMENT_GPU;
+    if (!cached && probe_fit(ctx, cd, cfg, w, mc, o, rows, data_no_room, &e) != 0) return PLACEMENT_GPU;
     double probe_ms = cached ? 0 : (secs_now() - t0) * 1e3;
     if (!cached && have_dir && placement_cache_save(dir, key, &e) != 0)
         fprintf(stderr, "Warning: [placement] auto: could not write the decision to %s\n", dir);
-    const PlacementChoice *ch = &e.choice;
+    PlacementChoice *ch = &e.choice;
+    if (cached && data_no_room && ch->pick == PLACEMENT_DATA) {
+        ch->pick = ch->cpu.won ? PLACEMENT_CPU : PLACEMENT_GPU;
+        ch->data.won = 0;
+        printf("[placement] auto: the cached choice is data, which does not fit the RAM left now: the "
+               "faster device alone for this start\n");
+    }
     ctx->probe_rows = e.probe_rows;
     ctx->probe_t1[0] = e.t1[0]; ctx->probe_tn[0] = e.tn[0];
     ctx->probe_t1[1] = e.t1[1]; ctx->probe_tn[1] = e.tn[1];
@@ -571,7 +629,7 @@ static int plan_split(const PartPlan *pp, const DvBackendOps *cpu, const Config 
  * (device_setup's estimate). */
 static int gpu_layers_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                           const MoEConfig *mc, size_t file, int slots, int ctx_len) {
-    size_t dev = ops->device_memory(gd), room = dev * 85 / 100;
+    size_t dev = device_room(ops, gd), room = dev * 85 / 100;
     int n = cfg->n_layers;
     for (int g = n; g > 0; g--) {
         size_t weights = file / (size_t)n * (size_t)g;
@@ -632,7 +690,7 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     /* Step 1: one context per slot for both parts. */
     int ctx_len = max_seq;
     {
-        size_t dev = ops->device_memory(gd);
+        size_t dev = device_room(ops, gd);
         size_t weights = file_bytes(o->model_path) / (size_t)n_layers * (size_t)gl;
         /* The part with the last layer holds the whole classifier (F16, or
          * Q8_0 at about half that), which the layer share covers only when
@@ -811,15 +869,13 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
 /* Free RAM less the CPU's share of the run (device_fit_budget). */
 static uint64_t ram_room(const Config *cfg, const MoEConfig *mc, int cpu_layers, int slots, int ctx,
                          int rows) {
-    /* DAVROS_TEST_FREE_RAM (bytes): the e2e test's stand-in for free RAM. */
-    const char *fake = getenv("DAVROS_TEST_FREE_RAM");
-    long long free_ram = fake && *fake ? atoll(fake) : tn_get_free_ram();
+    long long ram = free_ram();
     Config c = *cfg;
     c.n_layers = cpu_layers;
     double need = (double)slots * ctx * (double)kv_strategy_bytes_per_token(&c, mc) +
                   (double)rows * cfg->vocab_size * 4.0 + (double)FIT_SCRATCH_BYTES;
-    double room = (double)free_ram * 0.9 - need;
-    return free_ram > 0 && room > 0 ? (uint64_t)room : 0;
+    double room = (double)ram * 0.9 - need;
+    return ram > 0 && room > 0 ? (uint64_t)room : 0;
 }
 
 int device_fit_budget(const char *device, const Config *cfg, const MoEConfig *mc, int slots,
@@ -843,7 +899,7 @@ int device_fit_budget(const char *device, const Config *cfg, const MoEConfig *mc
         return -1;
     }
     int gl = gpu_layers < 0 || gpu_layers > n ? n : gpu_layers;
-    double room = (double)ops->device_memory(d) * 0.85 -
+    double room = (double)device_room(ops, d) * 0.85 -
                   (double)slots * ctx * (double)ops->kv_bytes_per_pos(d, cfg, mc, n - gl, n) -
                   (double)rows * cfg->vocab_size * 4.0;
     ops->close(d);

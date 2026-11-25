@@ -42,6 +42,8 @@ const char *vk_device_name(const VkCtx *c);
  * device (VkPhysicalDeviceDriverProperties, Vulkan 1.2) into buf. */
 void   vk_device_driver(const VkCtx *c, char *buf, size_t cap);
 int    vk_is_cpu_device(const VkCtx *c);   /* llvmpipe / SwiftShader */
+/* An integrated or software device: its device-local heap is host RAM. */
+int    vk_device_is_host_memory(const VkCtx *c);
 uint32_t vk_subgroup_size(const VkCtx *c);
 /* 1 when matmul_cm.comp can run: VK_KHR_cooperative_matrix with 16x16x16
  * f16 x f16 -> f32 at subgroup scope, subgroups of 32. DAVROS_VK_NO_COOPMAT=1

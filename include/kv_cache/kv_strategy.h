@@ -114,9 +114,22 @@ void kv_strategy_print(const KVStrategyResult *r, int max_seq_len);
 const char *kv_strategy_name(KVStrategy s);
 
 /**
- * Probe available system RAM.
+ * Probe available system RAM: the host's (tn_get_host_free_ram) or, on
+ * Linux, the room left under the process's cgroup v2 memory limits when
+ * that is less (a container, a systemd scope with MemoryMax=).
  * Returns bytes of free RAM, or -1 on failure.
  */
 tn_i64 tn_get_free_ram(void);
+
+/* The host's available RAM alone (MemAvailable; GlobalMemoryStatusEx on
+ * Windows), or -1. */
+tn_i64 tn_get_host_free_ram(void);
+
+/* The room cgroup v2 limits leave a process in cgroup rel ("/a/b", from
+ * /proc/self/cgroup) under the hierarchy mounted at root: the least, over
+ * rel and each ancestor up to root that has a memory.max, of max - current
+ * plus its reclaimable page cache (memory.stat file - shmem). -1 when none
+ * has a limit, and off Linux. */
+tn_i64 tn_cgroup_mem_room(const char *root, const char *rel);
 
 #endif /* TN_KV_STRATEGY_H */

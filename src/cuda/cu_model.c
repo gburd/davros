@@ -272,6 +272,11 @@ void cu_dev_close(CuDev *d) {
 const char *cu_dev_name(const CuDev *d) { return d ? d->name : ""; }
 size_t cu_dev_memory(const CuDev *d) { return d ? d->mem : 0; }
 
+int cu_dev_integrated(const CuDev *d) {
+    int v = 0;
+    return d && cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, d->index) == cudaSuccess && v;
+}
+
 void cu_dev_driver(const CuDev *d, char *buf, size_t cap) {
     if (!cap) return;
     buf[0] = '\0';

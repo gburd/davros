@@ -191,6 +191,10 @@ typedef struct {
      * there is none, as for the CPU): a driver update changes a device's
      * speed, so --placement auto's cached decision is keyed by it. ABI 8. */
     void        (*device_driver)(const DvDevice *d, char *buf, size_t cap);
+    /* 1 when the device's memory is the host's RAM (an integrated GPU, a
+     * software device), so what a part holds there comes out of the RAM
+     * the host has free; 0 for a device with memory of its own. ABI 8. */
+    int         (*device_host_memory)(const DvDevice *d);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)
@@ -201,6 +205,12 @@ typedef struct {
 /* The size of the oldest table the host loads (DV_BACKEND_ABI_MIN): every
  * op up to same_kernel_rows. */
 #define DV_BACKEND_OPS_MIN_SIZE (offsetof(DvBackendOps, same_kernel_rows) + sizeof(void (*)(void)))
+
+/* Whether d's memory is host RAM (DvBackendOps.device_host_memory); 0
+ * when the module predates the op. */
+static inline int dv_device_host_memory(const DvBackendOps *ops, const DvDevice *d) {
+    return dv_op_has(ops, device_host_memory) ? ops->device_host_memory(d) : 0;
+}
 
 /* d's driver line (DvBackendOps.device_driver) into buf, or "unknown" when
  * the module predates the op. */

@@ -5,6 +5,7 @@
 #include "core/config.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if TN_POSIX
@@ -62,7 +63,95 @@
 #define SW_WINDOW_LARGE 1024
 #define SW_WINDOW_SMALL 512
 
+#if defined(__linux__)
+/* One "<key> <value>" of a cgroup's memory.stat, or -1. */
+static long long memory_stat(const char *dir, const char *key) {
+  char path[640], line[128];
+  snprintf(path, sizeof(path), "%s/memory.stat", dir);
+  FILE *f = fopen(path, "r");
+  if (!f) return -1;
+  long long v = -1;
+  size_t n = strlen(key);
+  while (v < 0 && fgets(line, sizeof(line), f))
+    if (strncmp(line, key, n) == 0 && line[n] == ' ') v = atoll(line + n + 1);
+  fclose(f);
+  return v;
+}
+
+/* One number from a cgroup file, or -1 ("max", missing). */
+static long long cgroup_num(const char *dir, const char *file) {
+  char path[640], buf[64];
+  snprintf(path, sizeof(path), "%s/%s", dir, file);
+  FILE *f = fopen(path, "r");
+  if (!f) return -1;
+  long long v = -1;
+  if (fgets(buf, sizeof(buf), f) && strncmp(buf, "max", 3) != 0) v = atoll(buf);
+  fclose(f);
+  return v;
+}
+
+/* The room the process's cgroup v2 ancestry leaves: the least, over its
+ * cgroup and every parent with a memory.max, of max - current + the
+ * cgroup's reclaimable page cache (memory.stat file - shmem; shmem, which
+ * holds an integrated GPU's buffers, is not reclaimable), so a cached model
+ * file counts as free, as in MemAvailable. -1 when no cgroup has a limit.
+ * A server in a container or a systemd scope with MemoryMax= is killed at
+ * that limit long before the host's MemAvailable runs out (2026-11-25:
+ * --placement auto in a 16 GB scope on a 62 GB host). */
+static tn_i64 cgroup_room(void) {
+  char rel[512] = "", line[600];
+  FILE *f = fopen("/proc/self/cgroup", "r");
+  if (!f) return -1;
+  while (fgets(line, sizeof(line), f))
+    if (strncmp(line, "0::", 3) == 0) {
+      snprintf(rel, sizeof(rel), "%s", line + 3);
+      rel[strcspn(rel, "\n")] = '\0';
+      break;
+    }
+  fclose(f);
+  return rel[0] ? tn_cgroup_mem_room("/sys/fs/cgroup", rel) : -1;
+}
+#endif
+
+tn_i64 tn_cgroup_mem_room(const char *root, const char *rel) {
+#if defined(__linux__)
+  tn_i64 room = -1;
+  char dir[600];
+  snprintf(dir, sizeof(dir), "%s%s", root, strcmp(rel, "/") == 0 ? "" : rel);
+  size_t root_len = strlen(root);
+  for (;;) {
+    long long max = cgroup_num(dir, "memory.max"), cur = cgroup_num(dir, "memory.current");
+    if (max > 0 && cur >= 0) {
+      long long file = memory_stat(dir, "file"), shmem = memory_stat(dir, "shmem");
+      long long cache = file > 0 ? file - (shmem > 0 ? shmem : 0) : 0;
+      long long r = max - cur + (cache > 0 ? cache : 0);
+      if (r < 0) r = 0;
+      if (r > max) r = max;
+      if (room < 0 || r < room) room = (tn_i64)r;
+    }
+    char *slash = strrchr(dir, '/');
+    if (strlen(dir) <= root_len || !slash || slash < dir + root_len) break;
+    *slash = '\0';
+  }
+  return room;
+#else
+  (void)root;
+  (void)rel;
+  return -1;
+#endif
+}
+
 tn_i64 tn_get_free_ram(void) {
+#if defined(__linux__)
+  tn_i64 avail = tn_get_host_free_ram();
+  tn_i64 room = cgroup_room();
+  return room >= 0 && (avail < 0 || room < avail) ? room : avail;
+#else
+  return tn_get_host_free_ram();
+#endif
+}
+
+tn_i64 tn_get_host_free_ram(void) {
 #if TN_POSIX
   /*
    * Use MemAvailable from /proc/meminfo, not _SC_AVPHYS_PAGES.

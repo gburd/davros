@@ -24,6 +24,11 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 #endif
+#include <stdio.h>
+#include <string.h>
+#if defined(__linux__)
+#include <sys/stat.h>
+#endif
 
 #include <math.h>
 #include <stdlib.h>
@@ -440,6 +445,8 @@ static void test_get_free_ram(void) {
   TEST_ASSERT(ram > 0, "tn_get_free_ram returns positive on Linux");
   /* Sanity: should be at least 100 MB on any reasonable system */
   TEST_ASSERT(ram > 100 * 1024 * 1024, "at least 100MB available");
+  tn_i64 host = tn_get_host_free_ram();
+  TEST_ASSERT(host > 0 && ram <= host, "free RAM never exceeds the host's");
 #if defined(__FreeBSD__)
   /* FreeBSD (2026-11-25): free RAM comes from the vm.stats free, inactive
    * and laundry page counts, and is never all of physical memory, which a
@@ -452,6 +459,54 @@ static void test_get_free_ram(void) {
   TEST_ASSERT(sysctlbyname("vm.stats.vm.v_free_count", &fc, &len, NULL, 0) == 0 && fc > 0,
               "vm.stats.vm.v_free_count reads");
   TEST_ASSERT(ram < phys, "FreeBSD: free RAM is less than physical RAM");
+#endif
+}
+
+#if defined(__linux__)
+/* Writes text to root/rel/name, the directories made. */
+static void put_cg(const char *root, const char *rel, const char *name, const char *text) {
+  char p[700];
+  snprintf(p, sizeof(p), "%s%s", root, rel);
+  for (char *c = p + strlen(root) + 1; *c; c++)
+    if (*c == '/') { *c = '\0'; mkdir(p, 0700); *c = '/'; }
+  mkdir(p, 0700);
+  snprintf(p, sizeof(p), "%s%s/%s", root, rel, name);
+  FILE *f = fopen(p, "w");
+  if (f) { fputs(text, f); fclose(f); }
+}
+#endif
+
+/* cgroup v2 limits (2026-11-25): a server in a systemd scope with
+ * MemoryMax=16G on a 62 GB host must see 16 GB less what the scope uses,
+ * not the host's MemAvailable. A fixture tree stands in for
+ * /sys/fs/cgroup. */
+static void test_cgroup_mem_room(void) {
+#if defined(__linux__)
+  char root[600];
+  snprintf(root, sizeof(root), "%s", tn_test_tmp("cg-fixture"));
+  mkdir(root, 0700);
+  /* The scope: 16 GiB max, 3 GiB current of which 1 GiB is page cache
+   * and 0.5 GiB of that shmem (an integrated GPU's buffers). Its parent:
+   * no limit. The slice above: 12 GiB max, 1 GiB current. */
+  put_cg(root, "/u.slice", "memory.max", "12884901888\n");
+  put_cg(root, "/u.slice", "memory.current", "1073741824\n");
+  put_cg(root, "/u.slice", "memory.stat", "anon 0\nfile 0\nshmem 0\n");
+  put_cg(root, "/u.slice/app", "memory.max", "max\n");
+  put_cg(root, "/u.slice/app", "memory.current", "3221225472\n");
+  put_cg(root, "/u.slice/app/s.scope", "memory.max", "17179869184\n");
+  put_cg(root, "/u.slice/app/s.scope", "memory.current", "3221225472\n");
+  put_cg(root, "/u.slice/app/s.scope", "memory.stat",
+         "anon 2147483648\nfile 1073741824\nshmem 536870912\n");
+  tn_i64 room = tn_cgroup_mem_room(root, "/u.slice/app/s.scope");
+  TEST_ASSERT(room == (tn_i64)11 * 1024 * 1024 * 1024, "the slice's 11 GiB left is the least");
+  put_cg(root, "/u.slice", "memory.max", "max\n");
+  room = tn_cgroup_mem_room(root, "/u.slice/app/s.scope");
+  TEST_ASSERT(room == (tn_i64)16 * 1024 * 1024 * 1024 - (tn_i64)3 * 1024 * 1024 * 1024 + 536870912,
+              "the scope: 16 - 3 GiB plus its reclaimable cache (file less shmem)");
+  put_cg(root, "/u.slice/app/s.scope", "memory.max", "max\n");
+  TEST_ASSERT(tn_cgroup_mem_room(root, "/u.slice/app/s.scope") == -1, "no limit anywhere: -1");
+#else
+  TEST_ASSERT(tn_cgroup_mem_room("/", "/") == -1, "no cgroups here: -1");
 #endif
 }
 
@@ -558,6 +613,7 @@ int main(void) {
   RUN_TEST(test_strategy_moe_head_dim_safety_cap);
   RUN_TEST(test_strategy_options);
   RUN_TEST(test_get_free_ram);
+  RUN_TEST(test_cgroup_mem_room);
 
   TEST_SUMMARY();
 }

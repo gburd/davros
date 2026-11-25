@@ -47,7 +47,7 @@ static void test_pick_fit(void) {
      * 10.8 ms + 0.65 ms a row, the CPU 34.7 ms at 1 row and 237.6 at 16.
      * The GPU alone, with a context cut to fit (master's behaviour). */
     PlacementFit rtx = { 32, 1, placement_cost_fit(1, 0.0108, 16, 0.0206),
-                         placement_cost_fit(1, 0.0347, 16, 0.2376), 1.09, 1.0 };
+                         placement_cost_fit(1, 0.0347, 16, 0.2376), 1.09, 1.0, 0 };
     TEST_ASSERT_EQ(placement_pick_fit(&rtx, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_GPU,
                    "RTX 1.7B c32: the GPU alone");
     TEST_ASSERT(tps[PLACEMENT_GPU] > 1000 && tps[PLACEMENT_CPU] < 100, "its rates");
@@ -56,7 +56,7 @@ static void test_pick_fit(void) {
      * the CPU's steps 8%. At 16 requests the CPU alone gives 36.6 tok/s,
      * the GPU 12.5, and 10 on the CPU with 6 on the GPU 41.8: data. */
     PlacementFit nvk = { 16, 1, placement_cost_fit(1, 0.240, 16, 1.284),
-                         placement_cost_fit(1, 0.0777, 16, 0.437), 1.0, 1.08 };
+                         placement_cost_fit(1, 0.0777, 16, 0.437), 1.0, 1.08, 0 };
     TEST_ASSERT_EQ(placement_pick_fit(&nvk, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_DATA,
                    "arnold 1.7B c16: data");
     TEST_ASSERT(fabs(tps[PLACEMENT_CPU] - 16 / 0.437) < 0.05 && fabs(tps[PLACEMENT_GPU] - 16 / 1.284) < 0.05,
@@ -80,12 +80,12 @@ static void test_pick_fit(void) {
                    "one request: the CPU alone (12.9 against 4.2 tok/s)");
     /* Two devices of about the same speed and no drag: data, with the
      * requests split about evenly. */
-    PlacementFit even = { 16, 1, { 0.020, 0.040 }, { 0.022, 0.040 }, 1.0, 1.0 };
+    PlacementFit even = { 16, 1, { 0.020, 0.040 }, { 0.022, 0.040 }, 1.0, 1.0, 0 };
     TEST_ASSERT_EQ(placement_pick_fit(&even, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_DATA, "even: data");
     TEST_ASSERT(m >= 6 && m <= 10, "even: about half the requests on the CPU");
     /* Data must beat the better device alone: a mix that beats the slow
      * GPU 3.5x but the CPU alone by 2% is the CPU alone. */
-    PlacementFit near = { 16, 1, { 0.080, 0.2 }, { 0.026, 0.02 }, 1.0, 1.25 };
+    PlacementFit near = { 16, 1, { 0.080, 0.2 }, { 0.026, 0.02 }, 1.0, 1.25, 0 };
     TEST_ASSERT_EQ(placement_pick_fit(&near, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_CPU,
                    "data over the slow GPU, not over the CPU: the CPU alone");
     TEST_ASSERT(tps[PLACEMENT_DATA] > tps[PLACEMENT_GPU] * 1.1 &&
@@ -286,7 +286,7 @@ static PlacementFit noisy_round(unsigned *seed, const double t[4], double noise,
         x[i] = t[i] * (1.0 + noise * (2.0 * u - 1.0));
     }
     PlacementFit f = { slots, 1, placement_cost_fit(1, x[0], 16, x[1]), placement_cost_fit(1, x[2], 16, x[3]),
-                       1.0, 1.0 };
+                       1.0, 1.0, 0 };
     return f;
 }
 
@@ -334,7 +334,7 @@ static void test_pick_stable(void) {
     /* arnold's 1.7B c16 (test_pick_fit): data 14% over the CPU alone,
      * which beats the GPU 3x; three equal rounds have no spread. */
     PlacementFit nvk = { 16, 1, placement_cost_fit(1, 0.240, 16, 1.284),
-                         placement_cost_fit(1, 0.0777, 16, 0.437), 1.0, 1.08 };
+                         placement_cost_fit(1, 0.0777, 16, 0.437), 1.0, 1.08, 0 };
     PlacementFit r[3] = { nvk, nvk, nvk };
     PlacementChoice c;
     TEST_ASSERT_EQ(placement_pick_stable(r, 3, PLACEMENT_DATA_MARGIN, &c), PLACEMENT_DATA, "arnold 1.7B: data");
@@ -352,6 +352,14 @@ static void test_pick_stable(void) {
                    "a noisy round: data's gain inside the band, the CPU alone");
     TEST_ASSERT(c.data.gain > 0.07 && c.data.gain < 0.09 && c.data.spread > 0.04 && !c.data.won,
                 "its gain and spread");
+    /* The CPU's copy does not fit the RAM left (data_no_room): never data,
+     * however much it would gain; the CPU alone still beats the GPU. */
+    for (int k = 0; k < 3; k++) { r[k] = nvk; r[k].data_no_room = 1; }
+    TEST_ASSERT_EQ(placement_pick_stable(r, 3, PLACEMENT_DATA_MARGIN, &c), PLACEMENT_CPU,
+                   "no room for data: the CPU alone");
+    TEST_ASSERT(c.data.a < 0, "data not compared");
+    TEST_ASSERT_EQ(placement_pick_fit(&r[0], PLACEMENT_DATA_MARGIN, NULL, NULL), PLACEMENT_CPU,
+                   "the one-round rule: not data either");
     /* cpu_ok 0 (an explicit --gpu-layers): no CPU comparison; one request:
      * no data comparison. */
     for (int k = 0; k < 3; k++) { r[k] = nvk; r[k].cpu_ok = 0; r[k].slots = 1; }
@@ -385,7 +393,7 @@ static void test_cache(void) {
     char got_dir[1024];
     TEST_ASSERT(placement_cache_dir(got_dir, sizeof(got_dir)) == 0, "the cache directory is made");
     PlacementFit nvk = { 4, 1, placement_cost_fit(1, 0.240, 4, 0.5), placement_cost_fit(1, 0.0777, 4, 0.13), 1.0,
-                         1.08 };
+                         1.08, 0 };
     PlacementFit r[3] = { nvk, nvk, nvk };
     PlacementEntry e, back;
     memset(&e, 0, sizeof(e));

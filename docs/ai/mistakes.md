@@ -108,6 +108,26 @@
 - Lesson: a fallback that reports a total as "free" is worse than an error; check what each
   platform's branch returns, not only that it compiles.
 
+### 2026-11-25 — --placement auto sized parts on an integrated GPU by its heap, not free RAM
+
+- On arnold's UHD 630 (i915, Vulkan heap 27.8 GB on a 62 GB host) `--placement auto` with
+  SmolLM2-1.7B Q8_0 and `--parallel 16` gave the GPU part 16 slots of 8192 positions of KV
+  (27 GB, all of it host RAM as shmem) and was OOM-killed in a systemd scope with MemoryMax 16G,
+  8G, 5G or 3G (SmolLM2-135M F16 at 3G too). Two estimates were wrong: `device_memory` of a
+  device whose memory is host RAM is its heap size, not what is free, and `tn_get_free_ram`
+  read the host's MemAvailable and ignored a cgroup's memory.max. Data mode's CPU copy was also
+  probed and chosen without checking that its KV fit what the GPU part left. On nuc (FreeBSD,
+  Radeon Vega M) a master restart loop at `--parallel 16` with 1.7B Q8_0 was killed twice and the
+  host dropped off the network: the same class of overcommit is the likely cause (not
+  confirmed: nuc stayed down).
+- Fix: `DvBackendOps.device_host_memory`; for such a device the placement code sizes parts by
+  free RAM (`device_room`); `tn_get_free_ram` takes the least room the process's cgroup v2
+  ancestry leaves (`tn_cgroup_mem_room`); plan_fit leaves data out when its CPU copy's KV for
+  `--parallel` requests of 256 positions does not fit (`data_room`), also for a cached data
+  decision. The branch survives every case above.
+- Lesson: a device's memory size and the host's RAM are one budget when the device is
+  integrated; and free memory means the process's limit, not the host's.
+
 ### 2026-11-25 — the FA2 prompt attention broke every Volta (sm_70) build
 
 - wip/w5-cudaver: a PTX-only build for compute 7.0 (CUDA 12.9; CUDA 13 dropped Volta) failed

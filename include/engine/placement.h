@@ -88,11 +88,14 @@ enum { PLACEMENT_GPU = 0, PLACEMENT_CPU = 1, PLACEMENT_DATA = 2 };
  * per row in per_layer (placement_mix_tps), measured alone; drag_gpu is how
  * much slower the GPU's steps ran with the CPU busy beside it, drag_cpu the
  * reverse (>= 1). slots: --parallel. cpu_ok: the CPU alone may be chosen
- * (not with an explicit --gpu-layers). */
+ * (not with an explicit --gpu-layers). data_no_room: data mode is not a
+ * choice, as the CPU's copy's KV for --parallel requests does not fit the
+ * RAM left (2026-11-25: an integrated GPU's memory is that RAM too). */
 typedef struct {
     int slots, cpu_ok;
     PlacementCost gpu, cpu;
     double drag_gpu, drag_cpu;
+    int data_no_room;   /* the CPU's copy's KV does not fit the host's RAM: never data */
 } PlacementFit;
 
 /* PLACEMENT_DATA when both devices serving their own requests at once
@@ -133,7 +136,7 @@ typedef struct {
  * exceeds margin plus the gains' spread (half their range): a gain the
  * probe cannot tell from its own noise is never taken. The simplest choice
  * is one device: the GPU, unless the CPU beats it (and f->cpu_ok); data
- * must beat that device (and slots > 1). On a gain inside the band the
+ * must beat that device (and slots > 1, and !data_no_room). On a gain inside the band the
  * simpler mode stays. Fills *out; returns out->pick. */
 int placement_pick_stable(const PlacementFit *rounds, int n, double margin, PlacementChoice *out);
 

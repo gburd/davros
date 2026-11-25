@@ -31,6 +31,7 @@ static void vb_close(DvDevice *d) { vk_close(ctx(d)); }
 static const char *vb_device_name(const DvDevice *d) { return vk_device_name(ctx(d)); }
 static size_t vb_device_memory(const DvDevice *d) { return vk_device_local_bytes(ctx(d)); }
 static void vb_device_driver(const DvDevice *d, char *buf, size_t cap) { vk_device_driver(ctx(d), buf, cap); }
+static int vb_device_host_memory(const DvDevice *d) { return vk_device_is_host_memory(ctx(d)); }
 
 static const char *vb_supported(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
                                 const MoEConfig *mc) {
@@ -87,7 +88,7 @@ static const DvBackendOps g_ops = {
     vb_list, vb_open, vb_close, vb_device_name, vb_device_memory,
     vb_supported, vb_part_create, vb_part_free, vb_part_memory, vb_kv_bytes_per_pos,
     vb_begin, vb_end, vb_set_attention, vb_attention, vb_busy, vb_same_kernel_rows,
-    vb_device_driver,
+    vb_device_driver, vb_device_host_memory,
 };
 
 #if defined(_WIN32)

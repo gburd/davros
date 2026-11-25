@@ -86,6 +86,7 @@ int placement_pick_fit(const PlacementFit *f, double margin, double tps[3], int 
     if (cpu_rows) *cpu_rows = m;
     int alone = f->cpu_ok && placement_pick_data(t[PLACEMENT_GPU], t[PLACEMENT_CPU], margin)
               ? PLACEMENT_CPU : PLACEMENT_GPU;
+    if (f->data_no_room) return alone;
     /* Data's mix has at least one request on the CPU and may have none on
      * the GPU: it must beat the better device alone, not only the GPU. */
     return placement_pick_data(t[alone], t[PLACEMENT_DATA], margin) ? PLACEMENT_DATA : alone;
@@ -148,7 +149,7 @@ int placement_pick_stable(const PlacementFit *rounds, int n, double margin, Plac
     const PlacementFit *f = &rounds[0];
     c.cpu = f->cpu_ok ? compare(t, n, PLACEMENT_CPU, PLACEMENT_GPU, margin) : none;
     int alone = c.cpu.won ? PLACEMENT_CPU : PLACEMENT_GPU;
-    c.data = f->slots > 1 ? compare(t, n, PLACEMENT_DATA, alone, margin) : none;
+    c.data = f->slots > 1 && !f->data_no_room ? compare(t, n, PLACEMENT_DATA, alone, margin) : none;
     c.pick = c.data.won ? PLACEMENT_DATA : alone;
     *out = c;
     return c.pick;

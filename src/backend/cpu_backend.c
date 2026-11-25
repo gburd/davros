@@ -197,12 +197,17 @@ static void cpu_device_driver(const DvDevice *d, char *buf, size_t cap) {
     if (cap) buf[0] = '\0';
 }
 
+static int cpu_device_host_memory(const DvDevice *d) {
+    (void)d;
+    return 1;
+}
+
 static const DvBackendOps g_cpu_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "cpu",
     cpu_list, cpu_open, cpu_close, cpu_device_name, cpu_device_memory,
     cpu_supported, cpu_part_create, cpu_part_free, cpu_part_memory, cpu_kv_bytes_per_pos,
     cpu_begin, cpu_end, cpu_set_attention, cpu_attention, cpu_busy, cpu_same_kernel_rows,
-    cpu_device_driver,
+    cpu_device_driver, cpu_device_host_memory,
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

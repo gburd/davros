@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-25 — --placement auto: a stable rule, a cached decision, memory per mode (wip/w5-place, ROADMAP 3.18)
+
+- What: `placement_pick_stable` (several probe rounds; a challenger wins on the median of its
+  per-round gains above margin + half their range; the simplest choice is one device);
+  `engine/placement_cache` (decision per model content id, CPU, device and driver line, threads,
+  `--parallel`, rows, `--gpu-layers`; `--placement-reprobe`); `/v1/config`
+  `features.placement.auto`; `DvBackendOps.device_driver` and `device_host_memory` (ABI + 1),
+  older-ABI modules load (`DV_BACKEND_ABI_MIN`, `dv_op_has`); memory: `device_room`,
+  `tn_cgroup_mem_room`, `data_room`.
+- Why: two starts of one server could pick data or one device from one noisy probe and serve
+  different text; auto could choose parts the host's RAM (or a cgroup limit) could not hold.
+- Not cached: the layer split and its pipeline probe (plan_split, plan_pipeline).
+
 ### 2026-11-25 — nouveau runtime-PM warning; the NVK "trellis trap" explained (wip/w5-misc, ROADMAP 5.12)
 
 - What: `vk_runtime_pm_risk()` (gpu/vk.c) reads the opened device's sysfs entry (found with
