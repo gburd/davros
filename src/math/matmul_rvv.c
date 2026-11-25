@@ -26,27 +26,7 @@
 #if TN_ARCH_RISCV && defined(__riscv_vector)
 #include <riscv_vector.h>
 
-#define Q8_0_BYTES 34
 #define Q4K_BYTES  144
-
-/* Q8_0 x Q8_0: per block, the exact int32 sum of 32 products, then the
- * scalar path's fmaf. */
-float tn_rvv_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks) {
-    const size_t vl = __riscv_vsetvl_e8m2(TN_Q8_0_BLOCK);
-    const vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
-    float acc = 0.0f;
-    for (int b = 0; b < n_blocks; b++) {
-        const uint8_t *blk = row + (size_t)b * Q8_0_BYTES;
-        const vint8m2_t qw = __riscv_vle8_v_i8m2((const int8_t *)(blk + 2), vl);
-        const vint8m2_t qa = __riscv_vle8_v_i8m2(a[b].qs, vl);
-        const vint16m4_t p = __riscv_vwmul_vv_i16m4(qw, qa, vl);
-        const int32_t si = __riscv_vmv_x_s_i32m1_i32(__riscv_vwredsum_vs_i16m4_i32m1(p, zero, vl));
-        uint16_t h;
-        memcpy(&h, blk, 2);
-        acc = fmaf(tn_f16_to_f32(h) * a[b].d, (float)si, acc);
-    }
-    return acc;
-}
 
 /* Q4_0 / Q4_1 / Q5_0 / Q5_1 x Q8_0 (2026-11-25).  A block's 16 code bytes
  * give elements 0..15 (low nibbles) and 16..31 (high nibbles); for Q5 the
@@ -54,19 +34,25 @@ float tn_rvv_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_bl
  * mask register (vlm: mask bit i is bit i % 8 of byte i / 8, the
  * little-endian u32's bit order).  The two 16-lane halves multiply their
  * activations into i16 (|q a| <= 31 * 128, and the sum of the two halves
- * fits i16 too), one widening reduction gives the scalar path's exact
- * int32 block sum, and the float update is q8_0_act.c's expression. */
+ * fits i16 too), and one widening reduction gives the scalar path's exact
+ * int32 block sum.
+ *
+ * The block sums of RVV_CHUNK blocks go to memory (vse32) and the float
+ * update, q8_0_act.c's expression in its block order, runs over them
+ * afterwards.  Moving each sum to a scalar register (vmv.x.s) instead
+ * stalls the scalar pipeline until the vector unit drains: on the X100
+ * that stall took more than half of the Q4_0 dot's time (perf), and the
+ * deferred form decodes SmolLM2-1.7B Q4_0 at 7.2 tok/s instead of 5.1. */
+#define RVV_CHUNK 8
+
+enum { RVV_Q4_0, RVV_Q4_1, RVV_Q5_0, RVV_Q5_1, RVV_Q8_0 };
+
 static inline vint16m2_t q4_rvv_pair(vint8m1_t lo, vint8m1_t hi, const int8_t *qa, size_t vl) {
     const vint16m2_t p = __riscv_vwmul_vv_i16m2(lo, __riscv_vle8_v_i8m1(qa, vl), vl);
     return __riscv_vwmacc_vv_i16m2(p, hi, __riscv_vle8_v_i8m1(qa + 16, vl), vl);
 }
 
-static inline int32_t q4_rvv_reduce(vint16m2_t p, size_t vl) {
-    const vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
-    return __riscv_vmv_x_s_i32m1_i32(__riscv_vwredsum_vs_i16m2_i32m1(p, zero, vl));
-}
-
-static inline float q4_rvv_f16(const uint8_t *p) {
+static inline float rvv_f16_at(const uint8_t *p) {
     uint16_t h;
     memcpy(&h, p, 2);
     return tn_f16_to_f32(h);
@@ -82,66 +68,81 @@ static inline void q5_rvv_codes(const uint8_t *qh, const uint8_t *qs, vuint8m1_t
     *hi = __riscv_vor_vx_u8m1_mu(m1, h, h, 0x10, vl);
 }
 
-float tn_rvv_dot_q4_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks) {
-    const size_t vl = __riscv_vsetvl_e8m1(16);
-    float sum = 0.0f;
-    for (int b = 0; b < n_blocks; b++) {
-        const uint8_t *blk = row + (size_t)b * 18;
-        const vuint8m1_t q = __riscv_vle8_v_u8m1(blk + 2, vl);
-        const vint8m1_t lo = __riscv_vsub_vx_i8m1(
-            __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vand_vx_u8m1(q, 0x0F, vl)), 8, vl);
-        const vint8m1_t hi = __riscv_vsub_vx_i8m1(
-            __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vsrl_vx_u8m1(q, 4, vl)), 8, vl);
-        const int32_t si = q4_rvv_reduce(q4_rvv_pair(lo, hi, a[b].qs, vl), vl);
-        sum += q4_rvv_f16(blk) * a[b].d * (float)si;
+/* The exact int32 sum of one block of type t against a, stored to *out. */
+static inline void rvv_block_sum32(int t, const uint8_t *blk, const int8_t *qa, int32_t *out) {
+    const vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
+    if (t == RVV_Q8_0) {
+        const size_t vl = __riscv_vsetvl_e8m2(32);
+        const vint16m4_t p = __riscv_vwmul_vv_i16m4(
+            __riscv_vle8_v_i8m2((const int8_t *)(blk + 2), vl), __riscv_vle8_v_i8m2(qa, vl), vl);
+        __riscv_vse32_v_i32m1(out, __riscv_vwredsum_vs_i16m4_i32m1(p, zero, vl), 1);
+        return;
     }
-    return sum;
+    const size_t vl = __riscv_vsetvl_e8m1(16);
+    vint8m1_t lo, hi;
+    if (t == RVV_Q4_0 || t == RVV_Q4_1) {
+        const vuint8m1_t q = __riscv_vle8_v_u8m1(blk + (t == RVV_Q4_0 ? 2 : 4), vl);
+        lo = __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vand_vx_u8m1(q, 0x0F, vl));
+        hi = __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vsrl_vx_u8m1(q, 4, vl));
+    } else {
+        const int q1 = t == RVV_Q5_1;
+        vuint8m1_t l, h;
+        q5_rvv_codes(blk + 2 + 2 * q1, blk + 6 + 2 * q1, &l, &h, vl);
+        lo = __riscv_vreinterpret_v_u8m1_i8m1(l);
+        hi = __riscv_vreinterpret_v_u8m1_i8m1(h);
+    }
+    if (t == RVV_Q4_0 || t == RVV_Q5_0) {
+        const int off = t == RVV_Q4_0 ? 8 : 16;
+        lo = __riscv_vsub_vx_i8m1(lo, off, vl);
+        hi = __riscv_vsub_vx_i8m1(hi, off, vl);
+    }
+    __riscv_vse32_v_i32m1(out, __riscv_vwredsum_vs_i16m2_i32m1(q4_rvv_pair(lo, hi, qa, vl), zero, vl), 1);
+}
+
+/* A row of type t (bb bytes a block) against a: the block sums a chunk at
+ * a time, then each block's float update in q8_0_act.c's form and order
+ * (Q8_0: fmaf; the others: sum += dw * da * si, plus the Q4_1/Q5_1 min
+ * term m * s in a sum of its own). */
+static inline float rvv_row_q8a(int t, size_t bb, const uint8_t *row, const TnQ8_0ActBlock *a,
+                                int n_blocks) {
+    int32_t si[RVV_CHUNK];
+    float sum = 0.0f, mins = 0.0f;
+    for (int b0 = 0; b0 < n_blocks; b0 += RVV_CHUNK) {
+        const int nk = n_blocks - b0 < RVV_CHUNK ? n_blocks - b0 : RVV_CHUNK;
+        for (int k = 0; k < nk; k++)
+            rvv_block_sum32(t, row + (size_t)(b0 + k) * bb, a[b0 + k].qs, si + k);
+        for (int k = 0; k < nk; k++) {
+            const uint8_t *blk = row + (size_t)(b0 + k) * bb;
+            const TnQ8_0ActBlock *ab = a + b0 + k;
+            if (t == RVV_Q8_0) {
+                sum = fmaf(rvv_f16_at(blk) * ab->d, (float)si[k], sum);
+                continue;
+            }
+            sum += rvv_f16_at(blk) * ab->d * (float)si[k];
+            if (t == RVV_Q4_1 || t == RVV_Q5_1) mins += rvv_f16_at(blk + 2) * ab->s;
+        }
+    }
+    return (t == RVV_Q4_1 || t == RVV_Q5_1) ? sum + mins : sum;
+}
+
+float tn_rvv_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks) {
+    return rvv_row_q8a(RVV_Q8_0, 34, row, a, n_blocks);
+}
+
+float tn_rvv_dot_q4_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks) {
+    return rvv_row_q8a(RVV_Q4_0, 18, row, a, n_blocks);
 }
 
 float tn_rvv_dot_q4_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks) {
-    const size_t vl = __riscv_vsetvl_e8m1(16);
-    float sum = 0.0f, mins = 0.0f;
-    for (int b = 0; b < n_blocks; b++) {
-        const uint8_t *blk = row + (size_t)b * 20;
-        const vuint8m1_t q = __riscv_vle8_v_u8m1(blk + 4, vl);
-        const vint8m1_t lo = __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vand_vx_u8m1(q, 0x0F, vl));
-        const vint8m1_t hi = __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vsrl_vx_u8m1(q, 4, vl));
-        const int32_t si = q4_rvv_reduce(q4_rvv_pair(lo, hi, a[b].qs, vl), vl);
-        sum += q4_rvv_f16(blk) * a[b].d * (float)si;
-        mins += q4_rvv_f16(blk + 2) * a[b].s;
-    }
-    return sum + mins;
+    return rvv_row_q8a(RVV_Q4_1, 20, row, a, n_blocks);
 }
 
 float tn_rvv_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks) {
-    const size_t vl = __riscv_vsetvl_e8m1(16);
-    float sum = 0.0f;
-    for (int b = 0; b < n_blocks; b++) {
-        const uint8_t *blk = row + (size_t)b * 22;
-        vuint8m1_t lo, hi;
-        q5_rvv_codes(blk + 2, blk + 6, &lo, &hi, vl);
-        const vint8m1_t l = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(lo), 16, vl);
-        const vint8m1_t h = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(hi), 16, vl);
-        const int32_t si = q4_rvv_reduce(q4_rvv_pair(l, h, a[b].qs, vl), vl);
-        sum += q4_rvv_f16(blk) * a[b].d * (float)si;
-    }
-    return sum;
+    return rvv_row_q8a(RVV_Q5_0, 22, row, a, n_blocks);
 }
 
 float tn_rvv_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks) {
-    const size_t vl = __riscv_vsetvl_e8m1(16);
-    float sum = 0.0f, mins = 0.0f;
-    for (int b = 0; b < n_blocks; b++) {
-        const uint8_t *blk = row + (size_t)b * 24;
-        vuint8m1_t lo, hi;
-        q5_rvv_codes(blk + 4, blk + 8, &lo, &hi, vl);
-        const int32_t si = q4_rvv_reduce(q4_rvv_pair(__riscv_vreinterpret_v_u8m1_i8m1(lo),
-                                                     __riscv_vreinterpret_v_u8m1_i8m1(hi),
-                                                     a[b].qs, vl), vl);
-        sum += q4_rvv_f16(blk) * a[b].d * (float)si;
-        mins += q4_rvv_f16(blk + 2) * a[b].s;
-    }
-    return sum + mins;
+    return rvv_row_q8a(RVV_Q5_1, 24, row, a, n_blocks);
 }
 
 /* matmul_q4k.c's half converter, kept identical (a -0 scale reads as +0)
