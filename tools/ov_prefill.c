@@ -19,6 +19,7 @@
  *
  *   ov_prefill <model.gguf> [layers|0=all] [chunk] [threads] [device] [prompt]
  *     defaults: all 256 8 NPU "The capital of France is"
+ *   DAVROS_OV_FILL=1 repeats the prompt to fill the chunk (a full-chunk timing).
  *
  * Exits 0 when the device's hidden states match (cosine > 0.999 per row, and
  * the same argmax with every layer), 1 otherwise, 77 when OpenVINO does not
@@ -405,6 +406,12 @@ int main(int argc, char **argv) {
     int *tok = (int *)malloc((size_t)C * sizeof(int));
     int n = tokenizer_encode(&tk, prompt, strlen(prompt), tok, C);
     if (n <= 0 || n > C) { fprintf(stderr, "prompt: %d tokens for a chunk of %d\n", n, C); return 1; }
+    /* DAVROS_OV_FILL=1: repeat the prompt's tokens to fill the chunk, so the
+     * CPU times the same C rows the device runs. */
+    if (getenv("DAVROS_OV_FILL")) {
+        for (int i = n; i < C; i++) tok[i] = tok[i % n];
+        n = C;
+    }
     Shape sh = { &M.gguf_hdr, &M.config, C, M.config.dim, M.config.n_heads, M.config.n_kv_heads,
                  M.config.dim / M.config.n_heads, M.config.hidden_dim, L, M.state->rope_freq };
     printf("model %s: %d layers (running %d), dim %d, heads %d/%d, ffn %d; prompt %d tokens, "
