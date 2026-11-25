@@ -107,7 +107,9 @@
 - Prevention: a GPU failure that only some weight types hit can still be the host; check the
   device's power state (`power/runtime_status` over time) and the kernel stack, not only the
   fault lines. Do not repeat a reproducer that drives a driver into an error path on a shared
-  GPU: once the cause is shown, stop.
+  GPU: once the cause is shown, stop. Name a GPU by its PCI path (`/dev/dri/by-path/`), never
+  by renderD number: after arnold's reboot the 1050 Ti moved from renderD129 to renderD128, a
+  keep-awake helper held the i915 instead, and the GPU failed a resume again.
 
 ### 2026-11-25 — the pipeline start-up connect treated Busy as final
 
