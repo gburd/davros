@@ -32,6 +32,22 @@ static void ffn_activate(float *x, int n, int act_type) {
     }
 }
 
+/* ffn_activate then hb *= hb2 over rows [start, end) of hidden_dim each. */
+typedef struct {
+    float       *hb;
+    const float *hb2;
+    int          hidden_dim, act_type;
+} FfnActArgs;
+
+static void ffn_act_rows_task(void *arg, int thread_id, int start, int end) {
+    const FfnActArgs *a = (const FfnActArgs *)arg;
+    (void)thread_id;
+    const size_t off = (size_t)start * a->hidden_dim;
+    const int len = (end - start) * a->hidden_dim;
+    ffn_activate(a->hb + off, len, a->act_type);
+    tn_vec_mul(a->hb + off, a->hb + off, a->hb2 + off, len);
+}
+
 void ffn_forward(RunState *s, const TransformerWeights *w,
                  const Config *cfg, const MoEConfig *mc,
                  int layer, ThreadPool *tp) {
@@ -189,11 +205,12 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
         lora_apply_rows(sb->hb2, sb->xb, sb->row_lora, LORA_TARGET_UP,   layer, dim, hidden_dim, n_tokens, tp);
     }
 
-    /* Activation + SwiGLU gate: purely elementwise, so one call spanning
-     * the full n_tokens*hidden_dim block is equivalent to n_tokens
-     * per-row calls. */
-    ffn_activate(sb->hb, n_tokens * hidden_dim, cfg->act_type);
-    tn_vec_mul(sb->hb, sb->hb, sb->hb2, n_tokens * hidden_dim);
+    /* Activation + SwiGLU gate: purely elementwise, so splitting the
+     * rows over the pool gives the same bits as one call. A decode step's
+     * few rows stay on this thread (a dispatch costs more than they do). */
+    FfnActArgs aa = { sb->hb, sb->hb2, hidden_dim, cfg->act_type };
+    if (n_tokens >= 8) threadpool_dispatch_chunked(tp, ffn_act_rows_task, &aa, n_tokens, 0);
+    else ffn_act_rows_task(&aa, 0, 0, n_tokens);
 
     if (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[layer]) {
         for (int k = 0; k < n_tokens; k++) {
