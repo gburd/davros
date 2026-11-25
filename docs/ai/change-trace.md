@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-24 — FreeBSD, riscv64 and illumos builds; RVV kernels (wip/w4-plat)
+
+- What: Makefile per-OS block (`OS_DEFS`: `__BSD_VISIBLE` + `_XOPEN_SOURCE=700` on FreeBSD,
+  `__EXTENSIONS__` on SunOS; `-lrt` / `-lrt -lsocket -lnsl`; `MARCH_NATIVE` = rv64gc on
+  riscv64; `SAN` = UBSan trap mode on SunOS; FreeBSD `VK_HEADERS`/`VK_LOADER` = /usr/local).
+  `tn_parse_double()` in chat_template.cpp (FreeBSD libc++ deletes float `from_chars`).
+  `file_backed.c` ftruncate fallback on ZFS. Vulkan fence waiter on FreeBSD (`VK_FENCE_WAITER`).
+  `src/math/matmul_rvv.c` (Q8_0, Q4_K, Q6_K bit-identical to scalar; F16), `tn_cpu_use_rvv()`
+  and riscv_hwprobe detection in cpu_features.c, `TN_ARCH_RISCV`. `tests/lsan.supp` (riscv64
+  LSan does not scan TSD). Test and e2e portability fixes.
+- Why: ROADMAP Stage 4 items 2 and 4 (brief w4-plat).
+- Verified: see docs/reports/platforms-2026-11-24.md (nuc, lixr, lixi, arnold).
 ### 2026-11-24 — Windows again: MSVC, the Arc, the NPU through OpenVINO (wip/w4-win)
 
 - What: MSVC builds master again (MappedFile.fd, strtok_r without compat.h, nanosleep, the MSVC

@@ -5,6 +5,21 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-24.
 
+### 2026-11-24 — tests that passed only because of Linux defaults (FreeBSD, riscv64, illumos)
+
+- First builds off Linux (wip/w4-plat). Test bugs that Linux hid: test_vision_e2e left
+  `VisionProjector.scale_factor` uninitialized (Linux stack held 0, FreeBSD's > 1: a heap
+  overflow); test_q4k_x8_matmul's `f32_to_fp16` wrote exponent 31 (NaN) for values below the
+  fp16 normal range, which FreeBSD's `rand()` reached; test_static_assets wrote 100 KB into a
+  socketpair before reading (FreeBSD's AF_UNIX buffer is 64 KiB: a hang). e2e scripts used GNU
+  tools (`grep -a`, `grep -o '[0-9]*'`, `stat -c`, `touch -d`, `paste -sd+` with no file,
+  `/proc/meminfo`, `/proc/<pid>/maps`). One product bug: `posix_fallocate` fails with
+  EOPNOTSUPP on ZFS, so `--kv-offload` could not start on FreeBSD/illumos.
+- Fix: zero the struct, emit the subnormal, size the socket buffers; POSIX forms in the e2e
+  scripts (procfs checks skip without procfs); ftruncate when ZFS refuses preallocation.
+- Prevention: memset every struct a test builds by hand; a test that writes before reading on
+  one thread must size the buffer; e2e scripts use POSIX options or python3, never GNU-only
+  flags. Run the suite on a second OS before calling a platform supported.
 ### 2026-11-24 — master stopped building with MSVC; a test fp16 helper wrapped to NaN
 
 - wip/w4-win: code merged after the Windows port broke the MSVC build. main.c set
