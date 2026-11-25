@@ -9,6 +9,8 @@
 # probe, 2026-11-21): greedy with repetition, presence and frequency
 # penalties, and a CJK and emoji prompt (multibyte characters across token
 # boundaries, the streamed text held back to whole characters).
+# reasoning_content (a thinking model's <think> block, e.g. Qwen3) must be
+# the same too, not only content.
 # Skips (exit 0) without a Vulkan module or device. E2E_DEVICE=cuda (or
 # hip) runs the same cases on davros-cuda.so (davros-hip.so) with 8 draft
 # tokens a step (the server's most): its kernels switch at 8 rows
@@ -72,14 +74,19 @@ for name, prompt, extra in cases:
         c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
         raw = c.getresponse().read()
         if not stream:
-            text = json.loads(raw)["choices"][0]["message"]["content"] or ""
+            msg = json.loads(raw)["choices"][0]["message"]
+            text = msg.get("content") or ""
+            think = msg.get("reasoning_content") or ""
         else:
-            text = ""
+            text = think = ""
             for line in raw.split(b"\n"):
                 if line.startswith(b"data: {"):
                     for ch in json.loads(line[6:]).get("choices", []):
                         text += ch.get("delta", {}).get("content") or ""
-        print(name, "stream" if stream else "plain", text.encode("utf-8").hex())
+                        think += ch.get("delta", {}).get("reasoning_content") or ""
+        # "-" for an empty field, so awk always sees four.
+        print(name, "stream" if stream else "plain", text.encode("utf-8").hex() or "-",
+              think.encode("utf-8").hex() or "-")
 EOF
 }
 
@@ -100,15 +107,25 @@ for f in off ngram; do
     n=$(wc -l < "$TMP/$f.txt")
     [ "$n" -eq 8 ] || fail "--spec $f: $n of 8 replies read (a reply that is not UTF-8 JSON?)"
 done
-while read -r name kind off; do
-    got=$(awk -v n="$name" -v k="$kind" '$1 == n && $2 == k {print $3}' "$TMP/ngram.txt")
-    if [ -n "$off" ] && [ "$got" = "$off" ]; then
-        pass "$name ($kind): --spec ngram gives the --spec off text"
+show() {   # label off-hex ngram-hex
+    python3 -c 'import sys
+h = lambda x: bytes.fromhex("" if x == "-" else x).decode("utf-8", "replace")[:200]
+print("    " + sys.argv[1] + " off:  ", h(sys.argv[2])); print("    " + sys.argv[1] + " ngram:", h(sys.argv[3]))' "$@"
+}
+n_think=0
+while read -r name kind off off_think; do
+    line=$(awk -v n="$name" -v k="$kind" '$1 == n && $2 == k {print $3, $4}' "$TMP/ngram.txt")
+    got=${line% *}; got_think=${line#* }
+    [ "$off_think" != "-" ] && n_think=$((n_think + 1))
+    if [ -n "$off" ] && [ "$got" = "$off" ] && [ "$got_think" = "$off_think" ]; then
+        pass "$name ($kind): --spec ngram gives the --spec off content and reasoning"
     else
         fail "$name ($kind): --spec ngram text differs from --spec off"
-        python3 -c 'import sys; print("    off:  ", bytes.fromhex(sys.argv[1]).decode("utf-8","replace")[:200]); print("    ngram:", bytes.fromhex(sys.argv[2]).decode("utf-8","replace")[:200])' "$off" "${got:-}"
+        [ "$got" = "$off" ] || show content "$off" "${got:--}"
+        [ "$got_think" = "$off_think" ] || show reasoning "$off_think" "${got_think:--}"
     fi
 done < "$TMP/off.txt"
+echo "  (reasoning_content compared in $n_think of 8 replies)"
 if [ "${kept:-0}" -gt 0 ] 2>/dev/null; then pass "drafts kept: $kept"; else fail "no drafts kept ('${kept:-}')"; fi
 
 echo ""
