@@ -96,20 +96,20 @@ static void test_q2k_one_row_2048(void) {
 
 /* Test 3: 4 output rows (matrix, in_dim=256, out_dim=4) */
 static void test_q2k_four_rows(void) {
-    const int OUT = 4, IN = 256;
+    const int OUT_ROWS = 4, IN_DIM = 256;
     uint8_t w[4 * Q2K_BYTES];
-    for (int r = 0; r < OUT; r++) make_q2k_block(w + r * Q2K_BYTES, r * 5 + 7);
+    for (int r = 0; r < OUT_ROWS; r++) make_q2k_block(w + r * Q2K_BYTES, r * 5 + 7);
 
     float inp[256];
-    for (int i = 0; i < IN; i++) inp[i] = cosf((float)i * 0.1f) * 0.5f;
+    for (int i = 0; i < IN_DIM; i++) inp[i] = cosf((float)i * 0.1f) * 0.5f;
 
     float ref[4], got[4];
-    for (int r = 0; r < OUT; r++)
-        ref[r] = ref_dot_q2k_row(w + r * Q2K_BYTES, inp, IN);
+    for (int r = 0; r < OUT_ROWS; r++)
+        ref[r] = ref_dot_q2k_row(w + r * Q2K_BYTES, inp, IN_DIM);
 
-    parallel_matvec_q2k(got, inp, w, IN, OUT, NULL);
+    parallel_matvec_q2k(got, inp, w, IN_DIM, OUT_ROWS, NULL);
 
-    for (int r = 0; r < OUT; r++) {
+    for (int r = 0; r < OUT_ROWS; r++) {
         char msg[64]; snprintf(msg, sizeof(msg), "row %d matches ref", r);
         TEST_ASSERT_FLOAT_EQ(got[r], ref[r], 1e-4f, msg);
     }

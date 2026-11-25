@@ -21,7 +21,7 @@
 #include <xtc_tail.h>
 #include <xtc_trace.h>
 
-#include <dirent.h>
+#include <xtc_fs.h>
 #include <stdatomic.h>
 
 #include <stdlib.h>
@@ -155,8 +155,9 @@ static void events_child(void *arg) {
 
 static void test_tail_spill(void) {
     char dir[256], traces[300], got[300];
-    const char *t = getenv("TMPDIR");
-    snprintf(dir, sizeof(dir), "%s/davros-spill-%d", (t && *t) ? t : "/tmp", (int)getpid());
+    char name[64];
+    snprintf(name, sizeof(name), "davros-spill-%d", (int)getpid());
+    snprintf(dir, sizeof(dir), "%s", tn_test_tmp(name));
     setenv("DAVROS_STATE_DIR", dir, 1);
     snprintf(traces, sizeof(traces), "%s/traces", dir);
     TEST_ASSERT(debug_traces_dir(got, sizeof(got)) == 0 && strcmp(got, traces) == 0, "state dir from DAVROS_STATE_DIR");
@@ -178,16 +179,18 @@ static void test_tail_spill(void) {
 
     TEST_ASSERT(xtc_tail_count() > 0, "the ring has events");
     TEST_ASSERT_EQ(debug_tail_spill("test"), 1, "spilled");
-    DIR *d = opendir(traces);
+    xtc_fs_dir_t *d = NULL;
     int files = 0;
-    struct dirent *e;
+    const char *e = NULL;
     char path[600] = "";
-    while (d && (e = readdir(d)))
-        if (strncmp(e->d_name, "xtc-tail-", 9) == 0) {
-            files++;
-            snprintf(path, sizeof(path), "%s/%s", traces, e->d_name);
-        }
-    if (d) closedir(d);
+    if (xtc_fs_dir_open(traces, &d) == XTC_OK) {
+        while (xtc_fs_dir_next(d, &e) == XTC_OK && e)
+            if (strncmp(e, "xtc-tail-", 9) == 0) {
+                files++;
+                snprintf(path, sizeof(path), "%s/%s", traces, e);
+            }
+        xtc_fs_dir_close(d);
+    }
     TEST_ASSERT_EQ(files, 1, "one dial9 segment in <state dir>/traces");
     FILE *f = path[0] ? fopen(path, "rb") : NULL;
     char magic[4] = { 0 };

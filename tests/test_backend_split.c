@@ -27,6 +27,7 @@
  * slots and positions differ (two sequences in one step).
  */
 #include "test_harness.h"
+#include <xtc.h>
 #include "backend/backend.h"
 #include "backend/cpu_backend.h"
 #include "cli/model_load.h"
@@ -80,7 +81,7 @@ static int place_n(Placement *pl, const DvBackendOps *ops, int l0, int l1, int s
     DvPart *p = why ? NULL : ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
     if (!p) {
         printf("  (%s layers %d-%d: %s)\n", ops->name, l0, l1 - 1, why ? why : err);
-        ops->close(d);
+        (ops->close)(d);
         return -1;
     }
     pl->ops[pl->n] = ops;
@@ -248,13 +249,11 @@ static void test_kv_bytes(const DvBackendOps *ops, int l0, int l1, const char *w
            l0, l1 - 1, per, mem[0], mem[1]);
     TEST_ASSERT(per > 0 && mem[0] > 0 && mem[1] - mem[0] == (size_t)2 * SEQ * per,
                 "kv_bytes_per_pos matches the KV the part allocates");
-    ops->close(d);
+    (ops->close)(d);
 }
 
 static double now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return (double)xtc_clock_mono() * 1e-9;
 }
 
 /* Decode tok/s of a placement at `rows` rows (one per slot), after a

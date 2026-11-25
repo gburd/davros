@@ -16,11 +16,27 @@
 #include "threading/thread_pool.h"
 #include "memory/mapped_file.h"
 
-#include <sys/wait.h>
+#include <xtc.h>
 
 /* --- Signal Recovery Infrastructure (Try-Catch in C) --- */
 static const char *g_current_test_name = "None";
 
+#if defined(_WIN32)
+/* No fork on Windows: each test runs in this process, so a crash ends the
+ * suite with a failing status instead of being reported and passed over,
+ * and ctest's timeout is the watchdog (libxtc's alarm() shim cannot be
+ * cancelled, so a per-test alarm would end a later test). */
+#define RUN_PROTECTED_TEST(test_fn, timeout_sec) do { \
+    g_current_test_name = #test_fn; \
+    printf("[EXEC] Running: %s (in process)...\n", g_current_test_name); \
+    (void)(timeout_sec); \
+    fflush(stdout); \
+    test_fn(); \
+    printf("[PASS] %s completed successfully.\n", g_current_test_name); \
+    fflush(stdout); \
+} while(0)
+#else
+#include <sys/wait.h>
 #define RUN_PROTECTED_TEST(test_fn, timeout_sec) do { \
     g_current_test_name = #test_fn; \
     printf("[EXEC] Running: %s (Timeout: %ds)...\n", g_current_test_name, timeout_sec); \
@@ -53,6 +69,7 @@ static const char *g_current_test_name = "None";
     } \
     fflush(stdout); \
 } while(0)
+#endif
 
 /* --- Forward Declarations for Internal Static Functions (White-Box) --- */
 static void swap_int(int *a, int *b) {
@@ -257,7 +274,7 @@ void* heartbeat_func(void* arg) {
     while(1) {
         printf("[WATCHDOG] Heartbeat: Current Test = %s\n", g_current_test_name);
         fflush(stdout);
-        sleep(1);
+        (void)xtc_thrd_sleep_ns(1000LL * 1000000LL);
     }
     return NULL;
 }

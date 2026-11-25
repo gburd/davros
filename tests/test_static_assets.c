@@ -11,17 +11,66 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #include "api/static_assets.h"
 #include "runtime/xtc_rt.h"
-#include <sys/stat.h>
-
-static int mkdir_p_ok(const char *p) { return mkdir(p, 0700) == 0; }
+#include "core/compat.h"
 
 #include <xtc.h>
+#include <xtc_fs.h>
 #include <xtc_loop.h>
+#include <xtc_net.h>
 #include <xtc_proc.h>
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#else
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+static int mkdir_p_ok(const char *p) { return xtc_fs_mkdir(p) == XTC_OK; }
+
+/* A connected stream pair: socketpair where there is one; on Windows a
+ * loopback TCP connection through xtc_net. Returns 0. */
+static int stream_pair(int sv[2]) {
+#if defined(_WIN32)
+    xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
+    int lfd = -1;
+    for (int port = 39100 + (int)(GetCurrentProcessId() % 400); port < 39900 && lfd < 0; port++)
+        if (xtc_net_listen(XTC_NET_INET, "127.0.0.1", port, &to, &lfd) == XTC_OK) {
+            if (xtc_net_dial(XTC_NET_INET, "127.0.0.1", port, &to, &sv[1]) != XTC_OK) return -1;
+        }
+    if (lfd < 0) return -1;
+    int rc = -1;
+    for (int i = 0; i < 500 && rc != XTC_OK; i++) {
+        rc = xtc_net_accept(lfd, &sv[0]);
+        if (rc != XTC_OK) Sleep(10);
+    }
+    xtc_net_close(lfd);
+    if (rc != XTC_OK) { xtc_net_close(sv[1]); return -1; }
+    u_long blocking = 0;   /* the test reads sv[1] to EOF */
+    (void)ioctlsocket((SOCKET)sv[1], FIONBIO, &blocking);
+    return 0;
+#else
+    return socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+#endif
+}
+
+static long pair_read(int fd, char *buf, size_t cap) {
+#if defined(_WIN32)
+    return recv((SOCKET)fd, buf, (int)cap, 0);
+#else
+    return (long)read(fd, buf, cap);
+#endif
+}
+
+static void pair_close(int fd) {
+#if defined(_WIN32)
+    xtc_net_close(fd);
+#else
+    close(fd);
+#endif
+}
 
 #define PASS(name)  printf("[PASS] %s\n", name)
 #define FAIL(name, msg) do { printf("[FAIL] %s: %s\n", name, msg); g_failures++; } while(0)
@@ -109,23 +158,23 @@ typedef struct { const char *dir; const char *path; int status; char resp[1 << 1
 
 static void disk_serve(DiskCase *dc) {
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { dc->status = -1; return; }
+    if (stream_pair(sv) != 0) { dc->status = -1; return; }
     /* The whole response is written before it is read: the pair must hold
      * it (FreeBSD's default is 64 KiB, Linux's about 200 KiB). */
     int buf = 1 << 19;
-    (void)setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
-    (void)setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+    (void)setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, (const char *)&buf, sizeof(buf));
+    (void)setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, (const char *)&buf, sizeof(buf));
     ServerConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.static_dir = (char *)dc->dir;
     dc->status = static_assets_serve(sv[0], dc->path, &cfg, NULL);
-    close(sv[0]);
+    pair_close(sv[0]);
     dc->n = 0;
-    ssize_t r;
-    while (dc->n < sizeof(dc->resp) - 1 && (r = read(sv[1], dc->resp + dc->n, sizeof(dc->resp) - 1 - dc->n)) > 0)
+    long r;
+    while (dc->n < sizeof(dc->resp) - 1 && (r = pair_read(sv[1], dc->resp + dc->n, sizeof(dc->resp) - 1 - dc->n)) > 0)
         dc->n += (size_t)r;
     dc->resp[dc->n] = '\0';
-    close(sv[1]);
+    pair_close(sv[1]);
 }
 
 static void disk_proc(void *arg) {
@@ -135,9 +184,9 @@ static void disk_proc(void *arg) {
 }
 
 static void test_disk_mode(void) {
-    char tdir[256];
-    const char *base = getenv("TMPDIR");
-    snprintf(tdir, sizeof(tdir), "%s/static-XXXXXX", base && *base ? base : "/tmp");
+    char tdir[256], base[200];
+    if (xtc_fs_tmpdir(base, sizeof(base)) != XTC_OK) snprintf(base, sizeof(base), "/tmp");
+    snprintf(tdir, sizeof(tdir), "%s/static-XXXXXX", base);
     char *d = mkdtemp(tdir);
     if (!d) { FAIL("disk_mode", "mkdtemp"); return; }
     char p[512];
@@ -184,8 +233,8 @@ static void test_disk_mode(void) {
 
     remove(p);
     snprintf(p, sizeof(p), "%s/assets", d);
-    rmdir(p);
-    rmdir(d);
+    (void)xtc_fs_rmdir(p);
+    (void)xtc_fs_rmdir(d);
     davros_rt_shutdown();
 }
 

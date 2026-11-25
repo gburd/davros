@@ -16,12 +16,51 @@
 
 static int g_failures = 0;
 
+/* A memory stream: open_memstream where libc has it; on Windows a
+ * tmpfile() that mem_close() reads back into a heap string. */
+typedef struct { FILE *f; char **buf; size_t *size; } MemOut;
+
+static FILE *mem_open(MemOut *m, char **buf, size_t *size) {
+    m->buf = buf;
+    m->size = size;
+#if defined(_WIN32)
+    m->f = tmpfile();
+#else
+    m->f = open_memstream(buf, size);
+#endif
+    return m->f;
+}
+
+/* *size so far (Windows: the file length after a flush). */
+static size_t mem_size(MemOut *m) {
+    fflush(m->f);
+#if defined(_WIN32)
+    long at = ftell(m->f);
+    return at > 0 ? (size_t)at : 0;
+#else
+    return *m->size;
+#endif
+}
+
+static void mem_close(MemOut *m) {
+#if defined(_WIN32)
+    size_t n = mem_size(m);
+    *m->buf = (char *)malloc(n + 1);
+    rewind(m->f);
+    size_t got = *m->buf ? fread(*m->buf, 1, n, m->f) : 0;
+    if (*m->buf) (*m->buf)[got] = '\0';
+    *m->size = got;
+#endif
+    fclose(m->f);
+}
+
 /* Feeds each piece in sequence, flushes, and returns the captured output
  * as a heap string the caller must free(). */
 static char *render_pieces(const char *const *pieces, int n, int color_enabled) {
     char *out_buf = NULL;
     size_t out_size = 0;
-    FILE *out = open_memstream(&out_buf, &out_size);
+    MemOut mo;
+    FILE *out = mem_open(&mo, &out_buf, &out_size);
 
     MdRenderState st;
     md_render_init(&st, out, color_enabled);
@@ -29,7 +68,7 @@ static char *render_pieces(const char *const *pieces, int n, int color_enabled) 
     md_render_flush(&st);
     md_render_free(&st);
 
-    fclose(out); /* finalizes out_buf/out_size */
+    mem_close(&mo); /* finalizes out_buf/out_size */
     return out_buf;
 }
 
@@ -136,37 +175,38 @@ static void test_unclosed_fence_eventually_flushes_without_waiting_for_end(void)
     big[sizeof(big) - 1] = '\0';
 
     char *out_buf = NULL; size_t out_size = 0;
-    FILE *out = open_memstream(&out_buf, &out_size);
+    MemOut mo;
+    FILE *out = mem_open(&mo, &out_buf, &out_size);
     MdRenderState st;
     md_render_init(&st, out, 0);
 
     md_render_feed(&st, "```");
     md_render_feed(&st, big); /* pushes the unclosed span past the safety threshold */
-    fflush(out);
     /* Without a call to md_render_flush(), the bulk of `big` should already
      * have been emitted once the safety valve tripped. */
-    if (out_size < sizeof(big) / 2) {
+    if (mem_size(&mo) < sizeof(big) / 2) {
         FAIL("unclosed_fence_eventually_flushes", "content did not stream before flush()");
     } else {
         PASS("unclosed_fence_eventually_flushes_without_waiting_for_end");
     }
     md_render_flush(&st);
     md_render_free(&st);
-    fclose(out);
+    mem_close(&mo);
     free(out_buf);
 }
 
 static void test_empty_and_null_piece_no_crash(void) {
     MdRenderState st;
     char *out_buf = NULL; size_t out_size = 0;
-    FILE *out = open_memstream(&out_buf, &out_size);
+    MemOut mo;
+    FILE *out = mem_open(&mo, &out_buf, &out_size);
     md_render_init(&st, out, 0);
     md_render_feed(&st, "");
     md_render_feed(&st, NULL);
     md_render_feed(&st, "ok");
     md_render_flush(&st);
     md_render_free(&st);
-    fclose(out);
+    mem_close(&mo);
     if (strcmp(out_buf, "ok") != 0) { FAIL("empty_and_null_piece_no_crash", out_buf); }
     else PASS("empty_and_null_piece_no_crash");
     free(out_buf);

@@ -18,8 +18,10 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 enum { WRITERS = 4, PER_WRITER = 20000 };
 
@@ -37,6 +39,7 @@ static int count_sink(void *user, xtc_log_level_t lvl, const char *buf, size_t l
     return 0;
 }
 
+#if !defined(_WIN32)
 /* Runs fn in a child whose stderr is a pipe, then exit(0); returns what
  * the child wrote to stderr (static buffer) and checks the exit status. */
 static const char *child_stderr(void (*fn)(void)) {
@@ -105,6 +108,8 @@ static void test_cli_mode(void) {
     if (strncmp(out, "before", 6) != 0) printf("  got: %s\n", out);
 }
 
+#endif /* !_WIN32 */
+
 static void *writer(void *arg) {
     int w = (int)(intptr_t)arg;
     for (int i = 0; i < PER_WRITER; i++) DLOG_INFO("[w] {{writer {} record {}}}", w, i);
@@ -164,8 +169,14 @@ static void test_levels(void) {
 
 int main(void) {
     printf("=== core/log ===\n");
+#if defined(_WIN32)
+    /* Both need a child process whose stderr the test reads (fork + pipe;
+     * libxtc's xtc_osproc is POSIX-only). */
+    printf("  (Windows: no fork) exit drain and CLI-mode ordering skipped\n");
+#else
     RUN_TEST(test_exit_drains);
     RUN_TEST(test_cli_mode);
+#endif
     RUN_TEST(test_writers_vs_drainer);
     RUN_TEST(test_stop_drains);
     RUN_TEST(test_levels);

@@ -5,6 +5,7 @@
  * generate_with_callback() in greedy mode.
  */
 #include "test_harness.h"
+#include <xtc_fs.h>
 #include "core/config.h"
 #include "core/moe_config.h"
 #include "core/run_state.h"
@@ -353,7 +354,7 @@ static void test_speculative_greedy_matches_plain_generation(void) {
  * e.g. in a fresh checkout that hasn't run `make demo` yet. */
 static void test_draft_model_vocab_mismatch_rejected(void) {
     const char *path = "models/smollm2.gguf";
-    if (access(path, F_OK) != 0) {
+    if (!xtc_fs_exists(path)) {
         printf("  (skipped: %s not present -- run `make demo` to fetch it)\n", path);
         return;
     }

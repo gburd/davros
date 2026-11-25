@@ -37,6 +37,9 @@
 
 /* Tiny llama: dim D (8), 2 heads (head 4), 1 kv head, ffn 16, vocab 6, 1 layer. */
 static int D = 8;   /* 32 for the Q8_0 test (32-element blocks) */
+/* The largest D a test sets: the reference forwards' row buffers are this
+ * wide (a fixed size: MSVC has no variable-length arrays). */
+#define DMAX 256
 #define H   2
 #define KVH 1
 #define FF  16
@@ -695,7 +698,7 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
     enum { MAXP = 4 };
     const int qw = H * hd, kw = KVH * hd;
     float kc[MAXP][KVH * 16], vc[MAXP][KVH * 16];
-    float x[D], xb[D], q[H * 16], o[H * 16], ffa[FF], ffb[FF], tmp[D];
+    float x[DMAX], xb[DMAX], q[H * 16], o[H * 16], ffa[FF], ffb[FF], tmp[DMAX];
     for (int pos = 0; pos < n_pos; pos++) {
         int tok = pos + 1;
         for (int i = 0; i < D; i++) x[i] = bf16_trunc(tdata(h, "token_embd.weight")[tok * D + i]);
@@ -1489,7 +1492,7 @@ static void ref_rope_neox(float *v, int hd, int pos, float theta) {
 static void ref_gemma(GGUFHeader *h, int g3, int n_pos, const float *sinks, float *logits) {
     enum { MAXP = 8 };
     static float kc[GL][MAXP][KVH * GHD], vc[GL][MAXP][KVH * GHD];
-    float x[D], xb[D], q[H * GHD], o[H * GHD], fa[FF], fb[FF], tmp[D];
+    float x[DMAX], xb[DMAX], q[H * GHD], o[H * GHD], fa[FF], fb[FF], tmp[DMAX];
     char n[64];
 #define TD(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tdata(h, n))
     for (int pos = 0; pos < n_pos; pos++) {
@@ -1673,7 +1676,7 @@ static GGUFHeader *build_phi3(void) {
  * FF rows (up). Logits of the last of n_pos tokens 1, 2, ... */
 static void ref_phi3(GGUFHeader *h, int n_pos, int long_ctx, float *logits) {
     enum { MAXP = 8 };
-    float kc[MAXP][PHD], vc[MAXP][PHD], x[D], xb[D], q[PHD], o[PHD], fa[FF], fb[FF], tmp[D];
+    float kc[MAXP][PHD], vc[MAXP][PHD], x[DMAX], xb[DMAX], q[PHD], o[PHD], fa[FF], fb[FF], tmp[DMAX];
     const float *qkv = tdata(h, "blk.0.attn_qkv.weight"), *up = tdata(h, "blk.0.ffn_up.weight");
     const float *ff = tdata(h, long_ctx ? "rope_factors_long.weight" : "rope_factors_short.weight");
     for (int pos = 0; pos < n_pos; pos++) {
@@ -1843,7 +1846,7 @@ static void ref_lin(float *o, const float *x, GGUFHeader *h, const char *w, cons
 /* Scalar llama.cpp bert.cpp graph for tokens 1..n, pooled and L2-normed. */
 static void ref_bert(GGUFHeader *h, int nomic, int n, float *out) {
     enum { MAXN = 6 };
-    float x[MAXN][D], q[MAXN][D], k[MAXN][D], v[MAXN][D], o[MAXN][D], t[D], fu[FF], fg[FF];
+    float x[MAXN][DMAX], q[MAXN][DMAX], k[MAXN][DMAX], v[MAXN][DMAX], o[MAXN][DMAX], t[DMAX], fu[FF], fg[FF];
     const int hd = D / H;
     for (int p = 0; p < n; p++) {
         for (int i = 0; i < D; i++)
@@ -2030,8 +2033,8 @@ static float mb_gelu_erf(float v) { return 0.5f * v * (1.0f + erff(v / sqrtf(2.0
 /* One pre-norm block l of llama.cpp modern-bert.cpp on x[MB_N][D]: the
  * encoder's (RoPE with the layer's base, window on l % 3 != 0, GeGLU) or
  * the decision head's (biases, no RoPE, full attention, ReLU). */
-static void ref_mb_block(GGUFHeader *h, int l, int dec, float x[MB_N][D]) {
-    float t[MB_N][D], q[MB_N][D], k[MB_N][D], v[MB_N][D], o[MB_N][D], y[D];
+static void ref_mb_block(GGUFHeader *h, int l, int dec, float x[MB_N][DMAX]) {
+    float t[MB_N][DMAX], q[MB_N][DMAX], k[MB_N][DMAX], v[MB_N][DMAX], o[MB_N][DMAX], y[DMAX];
     const int hd = D / H, ff = dec ? 4 * D : FF, swa = !dec && l % 3 != 0;
     char nw[64], nb[64];
     float up[4 * 8 * 2];
@@ -2092,9 +2095,9 @@ static void ref_mb_block(GGUFHeader *h, int l, int dec, float x[MB_N][D]) {
 }
 
 /* llama.cpp modern-bert.cpp for tokens 0..MB_N-1: x[] after output_norm. */
-static void ref_mb_hidden(GGUFHeader *h, int n_enc, float x[MB_N][D]) {
+static void ref_mb_hidden(GGUFHeader *h, int n_enc, float x[MB_N][DMAX]) {
     for (int p = 0; p < MB_N; p++) {
-        memcpy(x[p], tdata(h, "token_embd.weight") + p % V * D, sizeof(x[p]));
+        memcpy(x[p], tdata(h, "token_embd.weight") + p % V * D, (size_t)D * sizeof(float));
         mb_ln(x[p], tdata(h, "token_embd_norm.weight"), NULL, D);
     }
     for (int l = 0; l < n_enc; l++) ref_mb_block(h, l, 0, x);
@@ -2111,7 +2114,7 @@ static void test_modern_bert_matches_reference(void) {
     TEST_ASSERT(le == TN_OK && L.cfg.is_encoder && L.w.enc && L.w.enc->rank && !L.w.enc->decision &&
                 weights_gguf_last_unused_count() == 0, "modern-bert fixture loads with a rank head");
     if (le == TN_OK) {
-        float x[MB_N][D], ref[D], got[D], ss = 0, d = 0;
+        float x[MB_N][DMAX], ref[DMAX], got[DMAX], ss = 0, d = 0;
         ref_mb_hidden(h, MB_L, x);
         for (int i = 0; i < D; i++) {
             ref[i] = 0;
@@ -2123,7 +2126,7 @@ static void test_modern_bert_matches_reference(void) {
         snprintf(msg, sizeof(msg), "modern-bert embedding (windows, two RoPE bases) matches (%.3g)", (double)d);
         TEST_ASSERT(d < 1e-5f, msg);
         /* build_pooling RANK: mean, cls, GELU_erf, cls.norm (no bias), cls.output. */
-        float hcls[D], score = tdata(h, "cls.output.bias")[0], rs = 0;
+        float hcls[DMAX], score = tdata(h, "cls.output.bias")[0], rs = 0;
         ref_matvec(hcls, ref, tdata(h, "cls.weight"), D, D);
         for (int i = 0; i < D; i++) hcls[i] = mb_gelu_erf(hcls[i]);
         mb_ln(hcls, tdata(h, "cls.norm.weight"), NULL, D);
@@ -2165,14 +2168,14 @@ static void test_modern_bert_matches_reference(void) {
     TEST_ASSERT(le == TN_OK && L.w.enc && L.w.enc->decision && L.w.enc->n_layers == MB_L - 1 &&
                 weights_gguf_last_unused_count() == 0, "modern-bert decision fixture loads");
     if (le == TN_OK) {
-        float x[MB_N][D], ref[2], got[2], d = 0;
+        float x[MB_N][DMAX], ref[2], got[2], d = 0;
         const int rows[2] = { 2, 5 };
         ref_mb_hidden(h, MB_L - 1, x);
         for (int p = 0; p < MB_N; p++)
             for (int i = 0; i < D; i++) x[p][i] += tdata(h, "token_types.weight")[D + i];
         ref_mb_block(h, MB_L - 1, 1, x);
         for (int r = 0; r < 2; r++) {
-            float t[D], g[D];
+            float t[DMAX], g[DMAX];
             memcpy(t, x[rows[r]], sizeof(t));
             mb_ln(t, tdata(h, "cls.norm.weight"), tdata(h, "cls.norm.bias"), D);
             ref_matvec(g, t, tdata(h, "cls.weight"), D, D);

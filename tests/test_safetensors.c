@@ -10,6 +10,7 @@
 #include "core/src_tensor.h"
 #include "core/gguf_reader.h"
 #include "test_harness.h"
+#include <xtc_fs.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -214,7 +215,7 @@ static const char *k_tok_config = "{\"bos_token\":\"<|im_start|>\",\"eos_token\"
 /* A fresh directory under $TMPDIR. */
 static const char *make_dir(const char *name) {
     const char *d = tn_test_tmp(name);
-    mkdir(d, 0700);
+    (void)xtc_fs_mkdir(d);
     return d;
 }
 

@@ -59,18 +59,51 @@
 #include <xtc_res.h>
 #include <xtc_sync.h>
 
-#include <arpa/inet.h>
 #include <limits.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
+#endif
+
+/* The test's client sockets: Winsock calls on Windows (a socket is not a
+ * CRT fd there), the POSIX ones elsewhere. */
+#if defined(_WIN32)
+typedef WSAPOLLFD cli_pollfd;
+static int cli_poll(cli_pollfd *p, int ms) { return WSAPoll(p, 1, ms); }
+static long cli_read(int fd, char *buf, size_t n) { return recv((SOCKET)fd, buf, (int)n, 0); }
+static long cli_write(int fd, const char *buf, size_t n) { return send((SOCKET)fd, buf, (int)n, 0); }
+static void cli_close(int fd) { closesocket((SOCKET)fd); }
+static long test_pid(void) { return (long)GetCurrentProcessId(); }
+#else
+typedef struct pollfd cli_pollfd;
+static int cli_poll(cli_pollfd *p, int ms) { return poll(p, 1, ms); }
+static long cli_read(int fd, char *buf, size_t n) { return (long)read(fd, buf, n); }
+static long cli_write(int fd, const char *buf, size_t n) { return (long)write(fd, buf, n); }
+static void cli_close(int fd) { close(fd); }
+static long test_pid(void) { return (long)getpid(); }
+#endif
+
+/* A contained fault: the Windows guard is a vectored exception handler,
+ * which sees hardware exceptions, not CRT signals (test_engine_restart). */
+static void fault_now(void) {
+#if defined(_WIN32)
+    RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, NULL);
+#else
+    raise(SIGSEGV);
+#endif
+}
 
 static ApiContext CTX;
 static int g_port;
@@ -79,8 +112,7 @@ static const Config *g_cfg;
 static Tokenizer *g_tok;
 
 static void sleep_ms(int ms) {
-    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
-    nanosleep(&ts, NULL);
+    (void)xtc_thrd_sleep_ns((int64_t)ms * 1000000LL);
 }
 
 /* Device thread. "stubborn" in the prompt: ignore the cancel for 2.5 s;
@@ -125,20 +157,20 @@ static void server_up(int64_t drain_ns, int queue) {
     /* xtc_net_listen refuses port 0 (no kernel-chosen port): try a few. */
     TernaryError rc = TN_ERR_SOCKET_BIND;
     for (int i = 0; i < 50 && rc != TN_OK; i++) {
-        g_port = 30000 + (int)((getpid() * 7 + i * 131) % 20000);
+        g_port = 30000 + (int)((test_pid() * 7 + i * 131) % 20000);
         rc = api_server_start(g_port, &CTX);
     }
     TEST_ASSERT(rc == TN_OK, "server starts");
 }
 
 static int dial(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)g_port);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return -1; }
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { cli_close(fd); return -1; }
     return fd;
 }
 
@@ -151,7 +183,7 @@ static int post_completion_ex(const char *prompt, int stream) {
     int rl = snprintf(req, sizeof(req),
                       "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
                       "Content-Length: %d\r\n\r\n%s", bl, body);
-    if (write(fd, req, (size_t)rl) != rl) { close(fd); return -1; }
+    if (cli_write(fd, req, (size_t)rl) != rl) { cli_close(fd); return -1; }
     return fd;
 }
 
@@ -166,10 +198,13 @@ static int read_until(int fd, char *buf, size_t cap, size_t *len, const char *wa
         if (want && strstr(buf, want)) return 0;
         int64_t left = (end - xtc_clock_mono()) / 1000000LL;
         if (left <= 0) return 0;
-        struct pollfd p = { fd, POLLIN, 0 };
-        if (poll(&p, 1, (int)left) <= 0) return 0;
+        cli_pollfd p;
+        memset(&p, 0, sizeof(p));
+        p.fd = fd;
+        p.events = POLLIN;
+        if (cli_poll(&p, (int)left) <= 0) return 0;
         if (*len + 1 >= cap) *len = 0;               /* keep the tail only */
-        ssize_t n = read(fd, buf + *len, cap - 1 - *len);
+        long n = cli_read(fd, buf + *len, cap - 1 - *len);
         if (n <= 0) return 1;
         *len += (size_t)n;
     }
@@ -239,9 +274,9 @@ static void drain_finishes_streams(void) {
     TEST_ASSERT(eof, "its connection closed");
     TEST_ASSERT(read_until(idle, b_buf, sizeof(b_buf), &b_len, NULL, 2000) && b_len == 0,
                 "the idle connection was closed without a reply");
-    close(a);
-    close(q);
-    close(idle);
+    cli_close(a);
+    cli_close(q);
+    cli_close(idle);
 }
 
 static void drain_deadline_kills(void) {
@@ -265,7 +300,7 @@ static void drain_deadline_kills(void) {
     int eof = read_until(s, buf, sizeof(buf), &len, NULL, 2000);
     TEST_ASSERT(eof, "its connection closed");
     TEST_ASSERT(strstr(buf, "[DONE]") == NULL, "without [DONE]");
-    close(s);
+    cli_close(s);
 }
 
 /* ── Contained faults in a request proc ─────────────────────────────── */
@@ -279,7 +314,7 @@ static void segv_if_armed(const char *name, void *user) {
     if (!atomic_exchange(&g_armed, 0)) return;
     const char *id = (const char *)xtc_proc_userdata();   /* the request id on the proc */
     snprintf(g_seen_id, sizeof(g_seen_id), "%s", id ? id : "(none)");
-    raise(SIGSEGV);                                       /* contained: this request proc unwinds */
+    fault_now();                                          /* contained: this request proc unwinds */
 }
 
 /* On the third pieces message of a "short" (3-piece) job: wait until the
@@ -293,7 +328,7 @@ static void segv_after_done_queued(const char *name, void *user) {
     xtc_mailbox_stats_t st = XTC_MAILBOX_STATS_INIT;
     (void)xtc_proc_mailbox_stats(xtc_self(), &st);
     atomic_store(&g_done_queued, (int)st.depth);
-    raise(SIGSEGV);
+    fault_now();
 }
 
 static int connections(void) { return (int)xtc_gauge_read(CTX.metrics.active_connections); }
@@ -313,7 +348,7 @@ static int short_request_ok(void) {
     int fd = post_completion_ex("short", 0);
     if (fd < 0) return 0;
     int eof = read_until(fd, buf, sizeof(buf), &len, NULL, 5000);
-    close(fd);
+    cli_close(fd);
     return eof && strstr(buf, "HTTP/1.1 200") && strstr(buf, "\"text\":\" x x x\"");
 }
 
@@ -334,7 +369,7 @@ static void fault_while_engine_holds_job(void) {
     snprintf(want, sizeof(want), "%.*s", idp ? (int)strcspn(idp + 6, "\"") : 0, idp ? idp + 6 : "");
     TEST_ASSERT(want[0] && strcmp(g_seen_id, want) == 0,
                 "the faulting proc's xtc_proc_userdata is its request id (as in the stream)");
-    close(s);
+    cli_close(s);
     wait_connections(0);
     TEST_ASSERT_EQ(connections(), 0, "the faulted proc's at-exit hook ran");
     TEST_ASSERT(xtc_res_high(&CTX.req_mem, XTC_RES_MEM_BYTES) >= 8192,
@@ -359,7 +394,7 @@ static void fault_after_handback(void) {
     int eof = read_until(s, buf, sizeof(buf), &len, NULL, 5000);
     TEST_ASSERT(eof && atomic_load(&g_armed) == 0, "the proc faulted once the job was its own");
     TEST_ASSERT(len == 0, "nothing was sent");
-    close(s);
+    cli_close(s);
     wait_connections(0);
     TEST_ASSERT_EQ(connections(), 0, "the faulted proc's at-exit hook ran");
     TEST_ASSERT(short_request_ok(), "the server still serves");
@@ -384,7 +419,7 @@ static void fault_with_done_unread(void) {
     int eof = read_until(s, buf, sizeof(buf), &len, NULL, 5000);
     TEST_ASSERT(eof && atomic_load(&g_armed) == 0, "the proc faulted at its last piece");
     TEST_ASSERT(atomic_load(&g_done_queued) >= 1, "the engine's DONE was waiting in its mailbox");
-    close(s);
+    cli_close(s);
     wait_connections(0);
     for (int i = 0; i < 400 && atomic_load(&CTX.engine.in_use) != 0; i++) sleep_ms(5);
     TEST_ASSERT_EQ(atomic_load(&CTX.engine.in_use), 0, "the engine let go of the job");
@@ -403,8 +438,8 @@ static int post_read(const char *path, const char *body, char *buf, size_t cap) 
                       "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
                       "Content-Length: %zu\r\n\r\n%s", path, strlen(body), body);
     size_t len = 0;
-    int eof = write(fd, req, (size_t)rl) == rl && read_until(fd, buf, cap, &len, NULL, 5000);
-    close(fd);
+    int eof = cli_write(fd, req, (size_t)rl) == rl && read_until(fd, buf, cap, &len, NULL, 5000);
+    cli_close(fd);
     return eof;
 }
 

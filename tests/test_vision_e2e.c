@@ -18,6 +18,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <xtc.h>
 
 #include "multimodal/image_load.h"
 #include "multimodal/patch_extract.h"
@@ -29,9 +30,7 @@
 
 /* ── timing ─────────────────────────────────────────────────────────────── */
 static int64_t now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
+    return xtc_clock_mono() / 1000LL;
 }
 
 /* ── tiny random weight init ─────────────────────────────────────────────── */

@@ -16,10 +16,19 @@
 #include "core/weights.h"
 #include <xtc.h>
 #include <xtc_net.h>
-#include <poll.h>
 #include <pthread.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <winsock2.h>
+#define poll WSAPoll
+typedef WSAPOLLFD pollfd_t;
+typedef SOCKET sock_t;
+#else
+#include <poll.h>
+typedef struct pollfd pollfd_t;
+typedef int sock_t;
+#endif
 
 /* Bind the first free port in a small range so parallel runs don't collide. */
 static int listen_any(int *server_fd) {
@@ -31,7 +40,7 @@ static int listen_any(int *server_fd) {
 
 /* xtc_net's listen socket is non-blocking: wait for the connection. */
 static int accept_one(int server_fd, int *c) {
-    struct pollfd p = { server_fd, POLLIN, 0 };
+    pollfd_t p = { (sock_t)server_fd, POLLIN, 0 };
     if (poll(&p, 1, 5000) != 1) return -1;
     return xtc_net_accept(server_fd, c) == XTC_OK ? 0 : -1;
 }
@@ -93,8 +102,7 @@ static void *bad_magic_thread(void *arg) {
     int c = -1;
     if (accept_one(a->server_fd, &c) != 0) return NULL;
     RpcHeader h = { 0xDEADBEEFu, RPC_FORWARD, 0, 0 };
-    ssize_t n = write(c, &h, sizeof(h));
-    (void)n;
+    (void)conn_write_all(c, &h, sizeof(h), 0);   /* a socket on Windows: not write() */
     rpc_close(c);
     return NULL;
 }

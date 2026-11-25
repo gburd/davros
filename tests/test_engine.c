@@ -902,7 +902,7 @@ static void pipeline_phase(PrefixCache *pc) {
     if (part[0] && part[1]) rebalance_test(part, pc);
     for (int i = 1; i >= 0; i--) {
         if (part[i]) cpu->part_free(part[i]);
-        if (dev[i]) cpu->close(dev[i]);
+        if (dev[i]) (cpu->close)(dev[i]);
     }
 
     /* Data mode: two whole-model parts, each a route with N_PIPE slots on
@@ -967,7 +967,7 @@ static void pipeline_phase(PrefixCache *pc) {
     if (part[0] && part[1]) data_prefix_test(part, pc);
     for (int i = 1; i >= 0; i--) {
         if (part[i]) cpu->part_free(part[i]);
-        if (dev[i]) cpu->close(dev[i]);
+        if (dev[i]) (cpu->close)(dev[i]);
     }
     cpu_backend_set_pool(NULL);
     threadpool_destroy(tp1);

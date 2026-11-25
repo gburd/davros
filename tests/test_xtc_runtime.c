@@ -34,8 +34,19 @@ static long  deep_used;    /* bytes between deep_top and the deepest frame */
  * way. alloca, not arrays: under ASan, locals may live on its fake stack
  * (detect_stack_use_after_return), which would leave the fiber's own stack
  * untouched and nothing to reclaim. */
-static __attribute__((noinline)) int deep(void) {
-    volatile char *p = (volatile char *)__builtin_alloca(128 * 1024);
+#if defined(_MSC_VER)
+#include <malloc.h>
+#include <intrin.h>
+#define DEEP_NOINLINE __declspec(noinline)
+#define DEEP_ALLOCA(n) _alloca(n)
+#define FRAME_ADDRESS() _AddressOfReturnAddress()
+#else
+#define DEEP_NOINLINE __attribute__((noinline))
+#define DEEP_ALLOCA(n) __builtin_alloca(n)
+#define FRAME_ADDRESS() __builtin_frame_address(0)
+#endif
+static DEEP_NOINLINE int deep(void) {
+    volatile char *p = (volatile char *)DEEP_ALLOCA(128 * 1024);
     for (size_t i = 0; i < 128 * 1024; i += 1024) p[i] = (char)i;
     deep_used = (long)((char *)deep_top - (char *)p);
     return p[4096];
@@ -51,7 +62,7 @@ static void child(void *arg) {
     st->stack_size = xtc_runtime_get_stack_size();
     st->reclaim_on = xtc_runtime_get_stack_reclaim() > 0;
     st->reclaims_before = xtc_stack_reclaim_count();
-    deep_top = __builtin_frame_address(0);
+    deep_top = FRAME_ADDRESS();
     (void)deep();
     (void)xtc_proc_sleep(1000000LL);   /* park: the untouched-again tail is reclaimed */
     st->reclaims_after = xtc_stack_reclaim_count();
@@ -101,10 +112,16 @@ static void test_app_child_runs_with_davros_settings(void) {
     TEST_ASSERT(st.echo_ok, "mailbox round trip");
     TEST_ASSERT_EQ(st.blocking_rc, XTC_OK, "xtc_blocking_run");
     TEST_ASSERT_EQ(st.blocking_result, 49, "blocking pool ran the call");
+#if defined(_WIN32)
+    /* Win32 fibers have no stack reclaim (xtc_runtime_set_stack_reclaim is
+     * XTC_E_NOSYS there; davros_rt_init allows it). */
+    printf("  (Windows fibers: no stack reclaim) reclaim checks skipped\n");
+#else
     TEST_ASSERT(st.reclaim_on, "stack reclamation is on (davros_rt_init)");
     printf("  stack touched by deep(): %ld bytes; reclaims %llu -> %llu\n", st.depth_used,
            (unsigned long long)st.reclaims_before, (unsigned long long)st.reclaims_after);
     TEST_ASSERT(st.reclaims_after > st.reclaims_before, "a parked fiber gave its unused stack back");
+#endif
 }
 
 int main(void) {

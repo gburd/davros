@@ -49,11 +49,13 @@
 #include "transformer/forward.h"
 
 #include <math.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(DAVROS_HAS_CUDA)
+#include <poll.h>   /* the CUDA module is Linux-only */
 #include <unistd.h>
+#endif
 
 #if defined(DAVROS_HAS_CUDA)
 #include "cuda/cu_compat.h"

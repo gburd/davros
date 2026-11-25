@@ -15,6 +15,7 @@
 #include "core/gguf_reader.h"
 #include "memory/mapped_file.h"
 #include "test_harness.h"
+#include <xtc.h>
 #include <xtc_blocking.h>
 #include <xtc_runtime.h>
 #include <pthread.h>
@@ -370,14 +371,13 @@ static void test_prefetch_claimed_when_queued(void) {
     const TnVocabTrie *vt = tokenizer_vocab_trie(t);
     unsigned char allowed[N_PIECES];
     memset(allowed, 0, sizeof(allowed));
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int64_t t0 = xtc_clock_mono();
     int ok = st && gbnf_state_prefetch(st, vt) == 0 && gbnf_state_allowed(st, vt, allowed) == 0 &&
              allowed[0] && !allowed[1] && gbnf_state_accept(st, "{", 1) == 0 && gbnf_state_prefetch(st, vt) == 0;
     gbnf_state_free(st);   /* its last prefetch is still queued behind hold_pool */
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    int64_t t1 = xtc_clock_mono();
     int held = atomic_load(&g_hold) == 1;
-    double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    double ms = (double)(t1 - t0) / 1e6;
     TEST_ASSERT(ok && held, "the mask is walked inline and the state freed while the pool is held");
     printf("    with the pool held: %.1f ms\n", ms);
     atomic_store(&g_hold, 2);   /* the queued jobs run (and find nothing pending) */
@@ -495,12 +495,10 @@ static void test_fsm_mask_model(void) {
     fsm_init(&fsm);
     for (int k = 0; k < n && k < 6; k++) fsm_advance(&fsm, &t, k ? toks[k - 1] : -1, toks[k]);
     float *lg = (float *)malloc((size_t)t.vocab_size * sizeof(float));
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int64_t t0 = xtc_clock_mono();
     int reps = 50;
     for (int r = 0; r < reps; r++) fsm_compute_token_mask(&fsm, &t, toks[5], lg, t.vocab_size);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double us = ((double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec)) / 1e3 / reps;
+    double us = (double)(xtc_clock_mono() - t0) / 1e3 / reps;
     printf("  json_object mask, %d-token vocabulary, inside a string: %.1f us per step\n", t.vocab_size, us);
     free(lg);
     tokenizer_free(&t);

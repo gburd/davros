@@ -9,6 +9,15 @@
 #include "test_harness.h"
 #include "agent/cmd_exec.h"
 
+#if defined(_WIN32)
+/* The command tool refuses every command on Windows (agent/cmd_exec.c;
+ * test_cmd_exec checks that): no POSIX exec, path or rlimit policy to test. */
+int main(void) {
+    printf("=== %s: skipped (the command tool is off on Windows) ===\n", __FILE__);
+    return 0;
+}
+#else
+
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -247,3 +256,4 @@ int main(void) {
     RUN_TEST(test_argv0_tricks_blocked);
     TEST_SUMMARY();
 }
+#endif /* !_WIN32 */

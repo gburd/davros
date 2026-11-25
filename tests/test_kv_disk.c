@@ -28,14 +28,20 @@
 #include <xtc_inject.h>
 #include "core/platform.h"
 
-#include <dirent.h>
-#include <fcntl.h>
-#include <sys/stat.h>
+#include <xtc.h>
+#include <xtc_fs.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if TN_WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #define L 2
 #define H 2
@@ -104,38 +110,40 @@ static int loads(KvDisk *d, const KvDiskModel *m, int base, int n, int want, int
 }
 
 static void nap(void) {   /* a coarse directory mtime must move */
-    struct timespec ts = { 0, 20L * 1000000L };
-    nanosleep(&ts, NULL);
+    (void)xtc_thrd_sleep_ns(20LL * 1000000LL);
 }
 
 static int files(void) {
-    DIR *dd = opendir(g_dir);
+    xtc_fs_dir_t *dd = NULL;
+    const char *e = NULL;
     int n = 0;
-    struct dirent *e;
-    while (dd && (e = readdir(dd))) n += e->d_name[0] != '.';
-    if (dd) closedir(dd);
+    if (xtc_fs_dir_open(g_dir, &dd) != XTC_OK) return 0;
+    while (xtc_fs_dir_next(dd, &e) == XTC_OK && e) n += e[0] != '.';
+    xtc_fs_dir_close(dd);
     return n;
 }
 
 static void only_file(char *out, size_t cap) {
-    DIR *dd = opendir(g_dir);
-    struct dirent *e;
+    xtc_fs_dir_t *dd = NULL;
+    const char *e = NULL;
     out[0] = '\0';
-    while (dd && (e = readdir(dd)))
-        if (e->d_name[0] != '.') snprintf(out, cap, "%s/%s", g_dir, e->d_name);
-    if (dd) closedir(dd);
+    if (xtc_fs_dir_open(g_dir, &dd) != XTC_OK) return;
+    while (xtc_fs_dir_next(dd, &e) == XTC_OK && e)
+        if (e[0] != '.') snprintf(out, cap, "%s/%s", g_dir, e);
+    xtc_fs_dir_close(dd);
 }
 
 static void clear_dir(void) {
-    DIR *dd = opendir(g_dir);
-    struct dirent *e;
+    xtc_fs_dir_t *dd = NULL;
+    const char *e = NULL;
     char p[1100];
-    while (dd && (e = readdir(dd)))
-        if (e->d_name[0] != '.' || strncmp(e->d_name, ".tmp-", 5) == 0) {
-            snprintf(p, sizeof(p), "%s/%s", g_dir, e->d_name);
+    if (xtc_fs_dir_open(g_dir, &dd) != XTC_OK) return;
+    while (xtc_fs_dir_next(dd, &e) == XTC_OK && e)
+        if (e[0] != '.' || strncmp(e, ".tmp-", 5) == 0) {
+            snprintf(p, sizeof(p), "%s/%s", g_dir, e);
             remove(p);
         }
-    if (dd) closedir(dd);
+    xtc_fs_dir_close(dd);
 }
 
 /* Overwrites bytes of the only file at off. */
@@ -364,13 +372,26 @@ static void test_not_files(void) {
     KvDisk *d = NULL;
     char p[1100], out[1100], outdir[600];
     snprintf(outdir, sizeof(outdir), "%s.out", g_dir);
-    TEST_ASSERT(mkdir(outdir, 0700) == 0, "a directory outside the store");
+    TEST_ASSERT(xtc_fs_mkdir(outdir) == XTC_OK, "a directory outside the store");
     fill(9, 64);
     TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0 && put(d, &m, 1000, 64, 1) == 0, "put");
     kv_disk_close(d);
     /* The checkpoint moves outside; a link to it takes its name. */
     only_file(p, sizeof(p));
     snprintf(out, sizeof(out), "%s/moved.dvkv", outdir);
+#if TN_WIN32
+    /* Symlinks need a privilege on Windows and FIFOs do not exist: only
+     * the directory case runs. */
+    TEST_ASSERT(rename(p, out) == 0, "the checkpoint moved outside");
+    snprintf(p, sizeof(p), "%s/dir.dvkv", g_dir);
+    TEST_ASSERT(xtc_fs_mkdir(p) == XTC_OK, "a directory");
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open over it");
+    TEST_ASSERT_EQ(files(), 1, "and nothing was removed");
+    kv_disk_close(d);
+    (void)xtc_fs_rmdir(p);
+    remove(out);
+    (void)xtc_fs_rmdir(outdir);
+#else
     TEST_ASSERT(rename(p, out) == 0 && symlink(out, p) == 0, "a symlink to a checkpoint outside");
     snprintf(p, sizeof(p), "%s/fifo.dvkv", g_dir);
     TEST_ASSERT(mkfifo(p, 0600) == 0, "a FIFO");
@@ -408,6 +429,7 @@ static void test_not_files(void) {
     clear_dir();
     remove(out);
     rmdir(outdir);
+#endif
 }
 
 /* Writes n bytes to <dir>/name, its mtime age_s seconds ago. */
@@ -419,17 +441,32 @@ static void plant(const char *name, size_t n, long age_s) {
     for (size_t w = 0; f && w < n; w += sizeof(zero))
         fwrite(zero, 1, n - w < sizeof(zero) ? n - w : sizeof(zero), f);
     if (f) fclose(f);
+#if TN_WIN32
+    /* FILETIME: 100 ns ticks. */
+    HANDLE h = CreateFileA(p, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER t;
+    t.LowPart = now.dwLowDateTime;
+    t.HighPart = now.dwHighDateTime;
+    t.QuadPart -= (ULONGLONG)age_s * 10000000ULL;
+    FILETIME then = { t.LowPart, t.HighPart };
+    TEST_ASSERT(h != INVALID_HANDLE_VALUE && SetFileTime(h, NULL, &then, &then), "set the planted file's mtime");
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+#else
     struct timespec ts[2];
     clock_gettime(CLOCK_REALTIME, &ts[0]);
     ts[0].tv_sec -= age_s;
     ts[1] = ts[0];
     TEST_ASSERT(utimensat(AT_FDCWD, p, ts, 0) == 0, "set the planted file's mtime");
+#endif
 }
 
 static int exists(const char *name) {
     char p[1100];
     snprintf(p, sizeof(p), "%s/%s", g_dir, name);
-    return access(p, F_OK) == 0;
+    return xtc_fs_exists(p);
 }
 
 static void test_temp_files(void) {
@@ -580,8 +617,7 @@ static void test_inflight_cap(void) {
 }
 
 int main(void) {
-    const char *t = getenv("TMPDIR");
-    snprintf(g_dir, sizeof(g_dir), "%s/kvdisk-XXXXXX", t && *t ? t : "/tmp");
+    snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("kvdisk-XXXXXX"));
     if (!mkdtemp(g_dir)) { printf("mkdtemp failed\n"); return 1; }
     test_roundtrip_and_reopen();
     test_budget();
@@ -594,6 +630,6 @@ int main(void) {
     test_keys();
     test_inflight_cap();
     test_dir_synced();
-    rmdir(g_dir);
+    (void)xtc_fs_rmdir(g_dir);
     TEST_SUMMARY();
 }

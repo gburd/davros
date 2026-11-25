@@ -161,7 +161,7 @@ static void test_check_and_cache(void) {
     TEST_ASSERT(strstr(g_seen_url, UPDATE_DEFAULT_API_BASE "/repos/o/r/releases") == g_seen_url, "releases URL");
     TEST_ASSERT(strcmp(g_seen_ua, "davros/v0.1.0") == 0, "UA carries only the version");
     TEST_ASSERT_EQ(u.status, UPDATE_STATUS_AVAILABLE, "available");
-    TEST_ASSERT(access(o.cache_path, R_OK) == 0, "cache written (parent dirs created)");
+    TEST_ASSERT(xtc_fs_exists(o.cache_path), "cache written (parent dirs created)");
 
     TEST_ASSERT_EQ(update_check(&o, "v0.1.0", 0, &u), 0, "second check");
     TEST_ASSERT_EQ(g_fetches, 1, "served from cache within the interval");
@@ -235,12 +235,11 @@ static void test_cli_checker(void) {
     /* Stale cache: the check starts at once. A run that ends while it waits
      * on the network says nothing and does not wait for it. */
     g_mode_wait_ms = 0;
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int64_t t0 = xtc_clock_mono();
     TEST_ASSERT_EQ(cli_run(&o, &u), 7, "the mode's exit code");
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    int64_t t1 = xtc_clock_mono();
     TEST_ASSERT_EQ(u.status, UPDATE_STATUS_UNKNOWN, "no answer yet");
-    TEST_ASSERT((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 250,
+    TEST_ASSERT((t1 - t0) / 1000000 < 250,
                 "the check in flight is not waited for");
     for (int i = 0; i < 40 && g_fetches == 0; i++) {
         struct timespec ts = { 0, 50L * 1000000L };

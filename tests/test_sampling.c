@@ -112,8 +112,8 @@ static void test_argmax_matches_scalar(void) {
       for (int i = 0; i < n; i++) { s = s * 1103515245u + 12345u; l[i] = (float)((s >> 9) % 64) - 32.0f; }
       if (trial % 4 == 1) l[(s >> 3) % n] = 1000.0f;                 /* one max, anywhere */
       if (trial % 4 == 2) { l[n / 3] = 999.0f; l[n - 1] = 999.0f; }  /* ties: first wins */
-      if (trial % 4 == 3) { l[0] = 0.0f / 0.0f; }                    /* NaN at 0 */
-      if (trial % 5 == 0) l[(s >> 5) % n] = 0.0f / 0.0f;            /* NaN elsewhere */
+      if (trial % 4 == 3) { l[0] = NAN; }                           /* NaN at 0 */
+      if (trial % 5 == 0) l[(s >> 5) % n] = NAN;                  /* NaN elsewhere */
       if (sample_argmax(l, n) != argmax_ref(l, n)) bad++;
     }
   }

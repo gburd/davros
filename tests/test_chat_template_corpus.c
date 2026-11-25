@@ -10,7 +10,8 @@
 #include "tokenizer/chat_template.h"
 #include "test_harness.h"
 
-#include <dirent.h>
+#include <xtc.h>
+#include <xtc_fs.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,17 +74,17 @@ static int cmp_names(const void *a, const void *b) { return strcmp(*(char *const
 /* Every template that Jinja2 renders must render identically; the rest are
  * listed with the reason. */
 static void test_corpus_matches_jinja2(void) {
-    DIR *d = opendir(ASSETS);
-    TEST_ASSERT(d != NULL, "corpus directory " ASSETS " exists (run from the repo root)");
+    xtc_fs_dir_t *d = NULL;
+    TEST_ASSERT(xtc_fs_dir_open(ASSETS, &d) == XTC_OK, "corpus directory " ASSETS " exists (run from the repo root)");
     if (!d) return;
     char *names[256];
     int n = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL && n < 256) {
-        size_t l = strlen(e->d_name);
-        if (l > 6 && strcmp(e->d_name + l - 6, ".jinja") == 0) names[n++] = strdup(e->d_name);
+    const char *e = NULL;
+    while (n < 256 && xtc_fs_dir_next(d, &e) == XTC_OK && e) {
+        size_t l = strlen(e);
+        if (l > 6 && strcmp(e + l - 6, ".jinja") == 0) names[n++] = strdup(e);
     }
-    closedir(d);
+    xtc_fs_dir_close(d);
     qsort(names, (size_t)n, sizeof(names[0]), cmp_names);
     TEST_ASSERT(n == 75, "75 reference templates");
 

@@ -30,7 +30,6 @@
 #include <xtc_orc.h>
 #include <xtc_proc.h>
 
-#include <dirent.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -40,7 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static char g_dir[] = "/tmp/davros_cfgw_XXXXXX";
+static char g_dir[512];
 static char g_path[300];
 static ApiContext *CTX;
 static xtc_app_t *APP;
@@ -146,12 +145,13 @@ static void wait_done(int n) {
 }
 
 static int temp_files_left(void) {
-    DIR *d = opendir(g_dir);
+    xtc_fs_dir_t *d = NULL;
     int n = 0;
-    struct dirent *e;
-    while (d && (e = readdir(d)))
-        if (strncmp(e->d_name, "config.toml.", 12) == 0) n++;
-    if (d) closedir(d);
+    const char *e = NULL;
+    if (xtc_fs_dir_open(g_dir, &d) != XTC_OK) return 0;
+    while (xtc_fs_dir_next(d, &e) == XTC_OK && e)
+        if (strncmp(e, "config.toml.", 12) == 0) n++;
+    xtc_fs_dir_close(d);
     return n;
 }
 
@@ -167,8 +167,10 @@ static void driver(void *arg) {
     wait_done(16);
     TEST_ASSERT_EQ(atomic_load(&g_ok), 16, "16 concurrent saves all succeed");
     TEST_ASSERT_EQ(CTX->config_writer.saves, 16, "the server ran 16 saves");
+#if !defined(_WIN32)
     TEST_ASSERT_EQ(atomic_load(&g_dir_syncs), 16,
                    "each save synced the directory after its rename");
+#endif
     DavrosConfig c;
     davros_config_init(&c);
     int loaded = davros_config_load(&c, g_path, NULL);
@@ -248,8 +250,7 @@ static void driver(void *arg) {
 static void *stopper(void *arg) {
     (void)arg;
     for (int i = 0; i < 1200 && !atomic_load(&g_driver_done); i++) {
-        struct timespec ts = { 0, 50L * 1000000L };
-        nanosleep(&ts, NULL);
+        (void)xtc_thrd_sleep_ns(50LL * 1000000LL);
     }
     xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
     int rc = xtc_app_shutdown(APP, 5LL * 1000000000LL, 2LL * 1000000000LL, &rep);
@@ -257,14 +258,17 @@ static void *stopper(void *arg) {
     return NULL;
 }
 
+#if !defined(_WIN32)
 static int mode_of(const char *path) {
     struct stat st;
     return stat(path, &st) == 0 ? (int)(st.st_mode & 0777) : -1;
 }
+#endif
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== config writer as an xtc_svr ===\n");
+    snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("davros_cfgw_XXXXXX"));
     if (!mkdtemp(g_dir)) { printf("cannot create temp dir\n"); return 1; }
     snprintf(g_path, sizeof(g_path), "%s/config.toml", g_dir);
     memset(g_long[0], 'A', 4000);
@@ -301,7 +305,9 @@ int main(void) {
     xtc_app_destroy(APP);   /* after the drain: no save left */
     (void)xtc_inject_detach("davros.config.save");
     (void)xtc_inject_detach("davros.file.dir_synced");
+#if !defined(_WIN32)
     TEST_ASSERT_EQ(mode_of(g_path), 0600, "the saved config file is mode 0600");
+#endif
     free(CTX);
     davros_config_publish(NULL, NULL, 0);
     davros_config_free(&active);
