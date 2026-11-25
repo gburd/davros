@@ -402,6 +402,7 @@ char *api_config_json(const ApiContext *ctx) {
         jb_raw(&jb, ","); jb_key(&jb, "auto"); jb_raw(&jb, "{");
         jb_key(&jb, "choice"); jb_str(&jb, mode[c->pick]);
         jb_raw(&jb, ","); jb_key(&jb, "cached"); jb_bool(&jb, ctx->auto_cached);
+        jb_raw(&jb, ","); jb_key(&jb, "reprobe"); jb_bool(&jb, ctx->auto_reprobe);
         jb_raw(&jb, ","); jb_key(&jb, "probe_ms"); jb_num(&jb, ctx->auto_probe_ms);
         jb_raw(&jb, ","); jb_key(&jb, "rounds"); jb_int(&jb, c->rounds);
         jb_raw(&jb, ","); jb_key(&jb, "margin"); jb_num(&jb, PLACEMENT_DATA_MARGIN);

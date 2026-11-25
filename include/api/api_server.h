@@ -160,6 +160,7 @@ typedef struct {
      * such decision (a fixed --placement, a split, or no GPU). */
     int              auto_decided;
     int              auto_cached;    /* the decision came from the placement cache */
+    int              auto_reprobe;   /* --placement-reprobe: the cache was not read */
     double           auto_probe_ms;  /* the probe's wall time at this start (0 when cached) */
     PlacementChoice  auto_choice;
     const DvBackendOps *gpu_ops;

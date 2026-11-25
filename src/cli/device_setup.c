@@ -477,6 +477,7 @@ static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tran
     ctx->probe_drag[0] = e.drag[0]; ctx->probe_drag[1] = e.drag[1];
     ctx->auto_decided = 1;
     ctx->auto_cached = cached;
+    ctx->auto_reprobe = o->reprobe;
     ctx->auto_probe_ms = probe_ms;
     ctx->auto_choice = *ch;
     static const char *const what[3] = { "the GPU alone", "the CPU alone",
