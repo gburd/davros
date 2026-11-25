@@ -117,7 +117,7 @@ static PlacementCmp compare(double t[3][64], int n, int a, int b, double margin)
         if (r == 0 || g[r] > hi) hi = g[r];
     }
     PlacementCmp c = { a, b, placement_median(g, n), 0.5 * (hi - lo), 0, 0 };
-    c.need = margin + c.spread;
+    c.need = margin + (c.spread > PLACEMENT_NOISE_FLOOR ? c.spread : PLACEMENT_NOISE_FLOOR);
     c.won = c.gain > c.need;
     return c;
 }

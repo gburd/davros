@@ -115,7 +115,7 @@ typedef struct {
     int    a, b;        /* challenger and mode (PLACEMENT_*); a < 0: not compared */
     double gain;        /* median over the rounds of tps[a] / tps[b] - 1 */
     double spread;      /* half the range of those per-round gains */
-    double need;        /* the gain a had to exceed: margin + spread */
+    double need;        /* the gain a had to exceed: margin + max(spread, PLACEMENT_NOISE_FLOOR) */
     int    won;
 } PlacementCmp;
 
@@ -133,12 +133,21 @@ typedef struct {
  * placement_pick_fit's cost model; a challenger's gain over a mode is
  * taken per round (the two rates of one round share its host load, so the
  * ratio cancels most of it), and the challenger wins when the median gain
- * exceeds margin plus the gains' spread (half their range): a gain the
- * probe cannot tell from its own noise is never taken. The simplest choice
+ * exceeds margin plus the gains' spread (half their range), or plus
+ * PLACEMENT_NOISE_FLOOR when the spread is smaller: a gain the probe
+ * cannot tell from its own noise is never taken, and on a quiet host the
+ * bar does not move with the range of three samples. The simplest choice
  * is one device: the GPU, unless the CPU beats it (and f->cpu_ok); data
  * must beat that device (and slots > 1, and !data_no_room). On a gain inside the band the
  * simpler mode stays. Fills *out; returns out->pick. */
 int placement_pick_stable(const PlacementFit *rounds, int n, double margin, PlacementChoice *out);
+
+/* The least spread the stable rule assumes (2026-11-25): on a quiet T4 host
+ * a gain's start-to-start spread was 0.4% while the range of three rounds
+ * read 0.1-1.7%, so with the range alone the bar moved more than the gain
+ * and data won 8 of 10 starts at a gain of 11.6% (SmolLM2-1.7B Q4_K_M at
+ * 16 requests). */
+#define PLACEMENT_NOISE_FLOOR 0.03
 
 /* Probe rounds auto takes at a cold start (device_setup's plan_fit). */
 #define PLACEMENT_PROBE_ROUNDS 3

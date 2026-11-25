@@ -322,6 +322,20 @@ static void test_pick_stable_noise(void) {
            old_n[PLACEMENT_GPU], old_n[PLACEMENT_DATA], new_n[PLACEMENT_GPU], new_n[PLACEMENT_DATA],
            far_n[PLACEMENT_DATA]);
     TEST_ASSERT(old_n[PLACEMENT_GPU] > 0 && old_n[PLACEMENT_DATA] > 0, "the one-round rule flips near the margin");
+    /* A quiet host (the T4, SmolLM2-1.7B Q4_K_M at 16 requests): data 11.7%
+     * over the GPU, rounds within 0.5% of each other. The range of three
+     * rounds moved the bar more than that, and data won 8 of 10 starts;
+     * with the floor the bar is 13% on every start: the GPU alone. */
+    const double quiet[4] = { 0.020, 0.040, 0.025, 0.100 };
+    int quiet_n[3] = { 0, 0, 0 };
+    for (int s = 0; s < 1000; s++) {
+        PlacementFit r[PLACEMENT_PROBE_ROUNDS];
+        for (int k = 0; k < PLACEMENT_PROBE_ROUNDS; k++) r[k] = noisy_round(&seed, quiet, 0.005, 16);
+        PlacementChoice c;
+        quiet_n[placement_pick_stable(r, PLACEMENT_PROBE_ROUNDS, PLACEMENT_DATA_MARGIN, &c)]++;
+    }
+    printf("  quiet, data +11.7%%: stable GPU %d data %d\n", quiet_n[PLACEMENT_GPU], quiet_n[PLACEMENT_DATA]);
+    TEST_ASSERT_EQ(quiet_n[PLACEMENT_GPU], 1000, "a quiet host, a gain inside the floor: the GPU on every start");
     TEST_ASSERT_EQ(new_n[PLACEMENT_GPU], 1000, "the stable rule: the GPU alone on every start");
     TEST_ASSERT_EQ(far_n[PLACEMENT_DATA], 1000, "a clear gain: data on every start");
 }
@@ -364,8 +378,8 @@ static void test_pick_stable(void) {
     PlacementChoice c;
     TEST_ASSERT_EQ(placement_pick_stable(r, 3, PLACEMENT_DATA_MARGIN, &c), PLACEMENT_DATA, "arnold 1.7B: data");
     TEST_ASSERT(c.cpu.won && c.cpu.b == PLACEMENT_GPU && c.data.b == PLACEMENT_CPU && c.data.won &&
-                c.data.spread == 0 && fabs(c.data.need - PLACEMENT_DATA_MARGIN) < 1e-12,
-                "the CPU beat the GPU, data the CPU, no spread");
+                c.data.spread == 0 && fabs(c.data.need - PLACEMENT_DATA_MARGIN - PLACEMENT_NOISE_FLOOR) < 1e-12,
+                "the CPU beat the GPU, data the CPU, no spread: the floor");
     /* Two rounds whose GPU steps ran 50% and 30% slower (data then gains
      * 5% and 8% over the CPU): the median gain 8%, under the margin, the
      * CPU alone. */
