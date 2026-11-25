@@ -13,8 +13,12 @@
   XLM-R itself needed no new graph: llama.cpp's converter writes it as arch `bert` with the
   position rows already shifted past the padding offset.
 - Why: bge-m3 and bge-reranker-v2-m3 were refused or tokenized wrong (ROADMAP 5.13).
-- Verified (arnold): ids equal llama.cpp `/tokenize` on 97 texts; bge-m3 embeddings 2.6e-7 and
-  bge-reranker-v2-m3 scores 7.9e-6 from transformers float32; e2e_encoders XLM-R 6/6.
+- Verified (arnold): ids equal llama.cpp `/tokenize` on 97 texts; bge-m3 embeddings 1.5e-7 and
+  bge-reranker-v2-m3 scores 8.1e-6 from transformers float32 (F32 and F16 files); e2e_encoders
+  15/15, e2e_embeddings 18/18 (also wixa gcc). The vectorized erf GELU against the old tanh one,
+  6 interleaved rounds, 6 threads, benchlock: nuc (i7-8809G) bge-small 16 inputs 0.785 to
+  0.482 s, bge-reranker-v2-m3 F32 64 documents 36.0 to 28.2 s; wixa (Cortex-X1C, gcc) 0.511
+  to 0.453 s and 16 documents 20.29 to 19.79 s. arnold was at load 20-40 and is not measured.
 
 ### 2026-11-25 — RVV kernels for every quant type, at the X100's cost model (wip/w5-rvv)
 
