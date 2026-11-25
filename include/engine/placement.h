@@ -104,6 +104,46 @@ typedef struct {
  * on the CPU (may be NULL). */
 int placement_pick_fit(const PlacementFit *f, double margin, double tps[3], int *cpu_rows);
 
+/* auto's choice from several probe rounds (ROADMAP 3.18, 2026-11-25). One
+ * round is too noisy to decide on: two starts of one server measured gains
+ * on either side of PLACEMENT_DATA_MARGIN and served different text. */
+/* One comparison of the stable rule: a challenger against a mode. */
+typedef struct {
+    int    a, b;        /* challenger and mode (PLACEMENT_*); a < 0: not compared */
+    double gain;        /* median over the rounds of tps[a] / tps[b] - 1 */
+    double spread;      /* half the range of those per-round gains */
+    double need;        /* the gain a had to exceed: margin + spread */
+    int    won;
+} PlacementCmp;
+
+typedef struct {
+    int    pick;        /* PLACEMENT_GPU, PLACEMENT_CPU or PLACEMENT_DATA */
+    PlacementCmp cpu;   /* the CPU alone against the GPU alone (a < 0 when !cpu_ok) */
+    PlacementCmp data;  /* data against the better device alone (a < 0 when slots == 1) */
+    double tps[3];      /* each mode's median tokens per second over the rounds */
+    int    cpu_rows;    /* data: requests on the CPU, from the round of data's median rate */
+    int    rounds;      /* rounds the decision used */
+} PlacementChoice;
+
+/* The stable rule over n rounds of PlacementFit (1 <= n <= 64), each a
+ * probe of the same devices. In each round the modes' rates come from
+ * placement_pick_fit's cost model; a challenger's gain over a mode is
+ * taken per round (the two rates of one round share its host load, so the
+ * ratio cancels most of it), and the challenger wins when the median gain
+ * exceeds margin plus the gains' spread (half their range): a gain the
+ * probe cannot tell from its own noise is never taken. The simplest choice
+ * is one device: the GPU, unless the CPU beats it (and f->cpu_ok); data
+ * must beat that device (and slots > 1). On a gain inside the band the
+ * simpler mode stays. Fills *out; returns out->pick. */
+int placement_pick_stable(const PlacementFit *rounds, int n, double margin, PlacementChoice *out);
+
+/* Probe rounds auto takes at a cold start (device_setup's plan_fit). */
+#define PLACEMENT_PROBE_ROUNDS 3
+
+/* The median of v[0..n-1] (1 <= n <= 64; the mean of the middle two for an
+ * even n). v is not changed. */
+double placement_median(const double *v, int n);
+
 /* A split's step at `rows` rows: the pipeline's two groups of rows / 2
  * each run their CPU and GPU stages beside each other's, so a round of two
  * steps takes 2 x max(cpu(rows / 2), gpu(rows / 2)) and does what one

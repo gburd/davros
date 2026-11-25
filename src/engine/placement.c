@@ -3,7 +3,9 @@
  */
 #include "engine/placement.h"
 
+#include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 PlacementCost placement_cost_fit(int a, double t_a, int b, double t_b) {
     PlacementCost c = { 0.0, t_a };
@@ -87,6 +89,69 @@ int placement_pick_fit(const PlacementFit *f, double margin, double tps[3], int 
     /* Data's mix has at least one request on the CPU and may have none on
      * the GPU: it must beat the better device alone, not only the GPU. */
     return placement_pick_data(t[alone], t[PLACEMENT_DATA], margin) ? PLACEMENT_DATA : alone;
+}
+
+double placement_median(const double *v, int n) {
+    double s[64];
+    if (n > 64) n = 64;
+    /* Insertion sort of a copy: n is a handful of probe rounds. */
+    for (int i = 0; i < n; i++) {
+        int j = i;
+        while (j > 0 && s[j - 1] > v[i]) {
+            s[j] = s[j - 1];
+            j--;
+        }
+        s[j] = v[i];
+    }
+    return n % 2 ? s[n / 2] : 0.5 * (s[n / 2 - 1] + s[n / 2]);
+}
+
+/* Challenger a against mode b over the rounds' rates t[mode][round]: the
+ * median and spread of the per-round gains. */
+static PlacementCmp compare(double t[3][64], int n, int a, int b, double margin) {
+    double g[64], lo = 0, hi = 0;
+    for (int r = 0; r < n; r++) {
+        g[r] = t[b][r] > 0 ? t[a][r] / t[b][r] - 1.0 : 0.0;
+        if (r == 0 || g[r] < lo) lo = g[r];
+        if (r == 0 || g[r] > hi) hi = g[r];
+    }
+    PlacementCmp c = { a, b, placement_median(g, n), 0.5 * (hi - lo), 0, 0 };
+    c.need = margin + c.spread;
+    c.won = c.gain > c.need;
+    return c;
+}
+
+int placement_pick_stable(const PlacementFit *rounds, int n, double margin, PlacementChoice *out) {
+    double t[3][64];
+    int rows[64];
+    if (n > 64) n = 64;
+    if (n < 1) n = 1;
+    /* Step 1: each round's rates by placement_pick_fit's cost model. */
+    for (int r = 0; r < n; r++) {
+        double tps[3];
+        (void)placement_pick_fit(&rounds[r], margin, tps, &rows[r]);
+        for (int m = 0; m < 3; m++) t[m][r] = tps[m];
+    }
+    PlacementChoice c;
+    memset(&c, 0, sizeof(c));
+    c.rounds = n;
+    for (int m = 0; m < 3; m++) c.tps[m] = placement_median(t[m], n);
+    /* data's CPU share: the round whose data rate is nearest its median. */
+    int mid = 0;
+    for (int r = 1; r < n; r++)
+        if (fabs(t[PLACEMENT_DATA][r] - c.tps[PLACEMENT_DATA]) <
+            fabs(t[PLACEMENT_DATA][mid] - c.tps[PLACEMENT_DATA])) mid = r;
+    c.cpu_rows = rows[mid];
+    /* Step 2: the simplest choice (the GPU, or the CPU when it beats it),
+     * then data against that one. */
+    const PlacementCmp none = { -1, -1, 0, 0, 0, 0 };
+    const PlacementFit *f = &rounds[0];
+    c.cpu = f->cpu_ok ? compare(t, n, PLACEMENT_CPU, PLACEMENT_GPU, margin) : none;
+    int alone = c.cpu.won ? PLACEMENT_CPU : PLACEMENT_GPU;
+    c.data = f->slots > 1 ? compare(t, n, PLACEMENT_DATA, alone, margin) : none;
+    c.pick = c.data.won ? PLACEMENT_DATA : alone;
+    *out = c;
+    return c.pick;
 }
 
 double placement_mix_tps(int slots, PlacementCost gpu, PlacementCost cpu, int *cpu_rows) {
