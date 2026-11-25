@@ -169,6 +169,25 @@
   23/23 with all five models (the embeddings budget, deadline and tokenizer refusal included)
   and e2e_embeddings 18/18 on the t4 and wixa.
 
+### 2026-11-25 — encoder layers on Vulkan and CUDA (wip/w5-gpuenc, ROADMAP 5.13)
+
+- What: backend ABI 8 adds `enc_create`, `enc_free`, `enc_memory` and `enc_run` at the end of
+  `DvBackendOps` (`DvEncStep`: rows, sequence bounds, positions, layer range, abort poll); the
+  loader takes ABI 7 modules too (`DV_BACKEND_ABI_MIN`, `DV_HAS_OP`). `EncRun.dev`
+  (`EncDevice`) makes `encoder_hidden` and `encoder_decide` hand their layer loops to the device;
+  embeddings, final norm, pooling and the heads' scorers stay on the host. `device_setup`
+  routes an encoder to `encoder_setup` (no parts, no KV; `ApiContext.enc_dev`). Vulkan:
+  `gpu/vk_encoder.c` on the decoder's matmul shaders (`vk_weight_upload` split out of the
+  upload) plus `enc_ln`, `enc_ew`, `enc_rope`, `enc_attn.comp`. CUDA: `cuda/cu_encoder.c` on
+  cuBLAS (Sgemm for F32, GemmEx over F16 copies from `cu_weight_upload_f16`) plus `cu_enc_*` in
+  `cu_kernels.cu`. Both submit about 1e10 (Vulkan) or 4e10 (CUDA) flops at a time and poll the
+  abort between. `tests/test_enc_device.c` drives either module through `dv_backend_load`;
+  `e2e_encoders.sh` and `e2e_embeddings.sh` take `E2E_DEVICE`.
+- Why: ROADMAP 5.13 (the encoder ran on the CPU even with `--device`).
+- Verified: test_enc_device on UHD 630 (39/39, 7 models), 2x HD 7970 (23/23 each, F32/F16),
+  Vega M (43/43, 7 models), T4 (37/37, 6 models); e2e_encoders 9/9 and e2e_embeddings 17/17
+  with E2E_DEVICE on all four; A/B on nuc and the t4 in the commit messages and notes.
+
 ### 2026-11-25 — SentencePiece Unigram tokenizer and XLM-RoBERTa encoders (wip/w5-xlmr, ROADMAP 5.13, 3.21)
 
 - What: `src/tokenizer/tokenizer_ugm.c` (GGUF tokenizer model `t5`: llama.cpp's

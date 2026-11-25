@@ -140,9 +140,11 @@ void print_usage(const char *prog_name) {
     printf("                      --server. Vulkan: dense and routed-MoE models of F32,\n");
     printf("                      F16, legacy (Q4_0..Q8_0) and K-quant (Q2_K..Q6_K)\n");
     printf("                      weights; CUDA and HIP: dense Llama-family models of the\n");
-    printf("                      same weights. Needs a build with VULKAN=1, CUDA=1 or\n");
-    printf("                      HIP=1 and davros-vulkan.so, davros-cuda.so or\n");
-    printf("                      davros-hip.so next to the binary.\n");
+    printf("                      same weights; on any of them, an encoder's layers\n");
+    printf("                      (embeddings, rerank, systemone; one device). Needs a\n");
+    printf("                      build with VULKAN=1, CUDA=1 or HIP=1 and\n");
+    printf("                      davros-vulkan.so, davros-cuda.so or davros-hip.so next\n");
+    printf("                      to the binary.\n");
     printf("  --gpu-layers <n>    With a GPU --device: put the last n layers (and the output\n");
     printf("                      layer) on the GPU and the rest on the CPU; all puts the\n");
     printf("                      whole model on the GPU, 0 none (llama.cpp's -ngl). Not\n");
