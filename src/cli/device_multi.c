@@ -89,9 +89,7 @@ static int open_all(const char *list, const Config *cfg, const TransformerWeight
         parse_item(item[i], name, sizeof(name), &index);
         snprintf(d[i].spec, sizeof(d[i].spec), "%s", item[i]);
         for (int j = 0; j < i; j++)
-            if (strcmp(d[j].spec, item[i]) == 0 ||
-                (index < 0 && strncmp(d[j].spec, name, strlen(name)) == 0 && d[j].spec[strlen(name)] == ':' &&
-                 atoi(d[j].spec + strlen(name) + 1) == 0)) {
+            if (strcmp(d[j].spec, item[i]) == 0) {
                 fprintf(stderr, "Error: --device %s: %s is listed twice\n", list, item[i]);
                 close_all(d, i);
                 return -1;
@@ -119,13 +117,12 @@ static int open_all(const char *list, const Config *cfg, const TransformerWeight
             close_all(d, i + 1);
             return -1;
         }
-        /* Two indices that name one physical device (vulkan with no index
-         * is the first discrete GPU, which vulkan:1 may be too). */
-        for (int j = 0; j < i; j++)
-            if (d[j].ops == d[i].ops && strcmp(d[j].ops->device_name(d[j].dev), d[i].ops->device_name(d[i].dev)) == 0 &&
-                d[j].ops->device_memory(d[j].dev) == d[i].ops->device_memory(d[i].dev) && index < 0)
-                fprintf(stderr, "Warning: --device %s: %s may be the same device as %s; give indices "
-                        "(--list-devices)\n", list, item[i], d[j].spec);
+        /* An entry without an index is the backend's default device, which
+         * an indexed entry of the list may name too: two parts on one GPU
+         * work, but share its memory and time. */
+        if (index < 0 && !d[i].is_cpu)
+            fprintf(stderr, "Warning: --device %s: %s without an index is the default device, which "
+                    "another entry may name too; give indices (--list-devices)\n", list, item[i]);
     }
     *n_out = n;
     return 0;

@@ -393,7 +393,8 @@ char *api_config_json(const ApiContext *ctx) {
     for (int i = 0, k = 0; gpu && i < ctx->n_parts; i++) {
         char name[8];
         int cpu = strcmp(ctx->part_ops[i]->name, "cpu") == 0;
-        snprintf(name, sizeof(name), cpu ? "cpu0" : "gpu%d", ctx->multi_device ? k++ : 0);
+        if (cpu) snprintf(name, sizeof(name), "cpu0");
+        else snprintf(name, sizeof(name), "gpu%d", ctx->multi_device ? k++ : 0);
         if (i) jb_raw(&jb, ",");
         jb_str(&jb, name);
     }
