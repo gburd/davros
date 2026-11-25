@@ -12,13 +12,15 @@
  * changes a device's measured speed or the choice itself: the model's
  * content (the identity --kv-disk-dir and --fit use), the CPU and each
  * device's name and driver version, the thread count, --parallel, the rows
- * a step and --gpu-layers. --placement-reprobe measures again and replaces
- * the entry.
+ * a step, --gpu-layers and the rule's constants (margin, noise floor,
+ * rounds). --placement-reprobe measures again and replaces the entry.
  *
  * One file per key, "<dir>/<16 hex digits of the key>", one line of text:
- *   davros-placement 1 <key> <pick> <cpu_rows> <tps gpu> <tps cpu> <tps data>
- *       <cpu gain> <cpu need> <data vs> <data gain> <data need> <rounds> <t1 cpu> <tn cpu>
- *       <t1 gpu> <tn gpu> <drag gpu> <drag cpu> <probe rows>
+ *   davros-placement 1 <key> <pick> <cpu_rows> <rounds> <tps gpu> <tps cpu> <tps data>
+ *       <cpu comparison> <data comparison> <t1 cpu> <tn cpu> <t1 gpu> <tn gpu>
+ *       <drag gpu> <drag cpu> <probe rows>
+ * a comparison being "<a> <b> <gain> <spread> <need> <won>"; doubles as C99
+ * hex floats.
  * dir: $DAVROS_CACHE_DIR/placement, $XDG_CACHE_HOME/davros/placement or
  * ~/.cache/davros/placement.
  */
