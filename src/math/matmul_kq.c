@@ -21,7 +21,8 @@
  * mins weighted by the activation bsums), then the same float expression,
  * so scalar, AVX2 and NEON give the same bits.  Q3_K's signed codes are
  * taken as low + 4 * high (0..7) and the -4 comes off as 4 * bsums, which
- * cover exactly one 16-element sub-block each.
+ * cover exactly one 16-element sub-block each.  On RISC-V with vectors
+ * the block sums come from matmul_rvv.c (the same integers).
  */
 
 #include "math/matmul_kq.h"
@@ -31,6 +32,8 @@
 #include "memory/aligned_alloc.h"
 #include "memory/thread_buf.h"
 #include "math/neon_dot.h"
+#include "math/cpu_features.h"
+#include "math/matmul_rvv.h"
 #include <string.h>
 
 #if TN_HAS_AVX2
@@ -137,6 +140,9 @@ static int32_t q5k_block_dot(const uint8_t *qh, const uint8_t *qs, const uint8_t
     }
     return vaddvq_s32(acc);
 #else
+#  if TN_ARCH_RISCV
+    if (tn_cpu_use_rvv()) return tn_rvv_q5k_block_dot(qh, qs, sc, a);
+#  endif
     int32_t sum = 0;
     for (int g = 0; g < 4; g++)
         for (int i = 0; i < 32; i++) {
@@ -202,6 +208,9 @@ static int32_t q2plane_block_dot(const uint8_t *qs, const uint8_t *hm, const int
         }
     return vaddvq_s32(acc);
 #else
+#  if TN_ARCH_RISCV
+    if (tn_cpu_use_rvv()) return tn_rvv_q2plane_block_dot(qs, hm, s, a);
+#  endif
     int32_t sum = 0;
     for (int h = 0; h < 2; h++)
         for (int j = 0; j < 4; j++)

@@ -207,6 +207,19 @@ static void test_row_dots_match_reference(void) {
                 printf("    type %d row %d: %.9g vs reference %.9g\n", types[ti], r, got, want);
                 ok = 0;
             }
+#if TN_ARCH_RISCV
+            /* The RVV dots (matmul_rvv.c) sum the same integers in the same
+             * float expression as the scalar path: the same bits. */
+            float sc = types[ti] == GGUF_TYPE_Q8_0 ? tn_dot_q8_0_q8_0(row, acts, nb, 0)
+                     : types[ti] == GGUF_TYPE_Q5_0 ? tn_dot_q5_0_q8_0(row, acts, nb, 0)
+                     : types[ti] == GGUF_TYPE_Q5_1 ? tn_dot_q5_1_q8_0(row, acts, nb, 0)
+                     : types[ti] == GGUF_TYPE_Q4_0 ? tn_dot_q4_0_q8_0(row, acts, nb, 0)
+                     : tn_dot_q4_1_q8_0(row, acts, nb, 0);
+            if (memcmp(&sc, &got, sizeof sc) != 0) {
+                printf("    type %d row %d: vector %.9g vs scalar %.9g\n", types[ti], r, got, sc);
+                ok = 0;
+            }
+#endif
         }
         free(w);
     }

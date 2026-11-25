@@ -53,7 +53,7 @@
 #endif
 #define Q8A_VNNI_EVEX 1
 #define Q8A_VNNI_VEX  2
-#define Q8A_RVV       3   /* RISC-V vectors (matmul_rvv.c): the Q8_0 dot only */
+#define Q8A_RVV       3   /* RISC-V vectors (matmul_rvv.c) */
 
 /* Rows x tokens of Q8_0 dots per register tile (Q8T_R x Q8T_T accumulators). */
 #define Q8T_R 4
@@ -267,6 +267,9 @@ float tn_dot_q4_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
     }
     sum = q8a_hsum8(acc);
 #else
+#  if TN_ARCH_RISCV
+    if (vnni == Q8A_RVV) return tn_rvv_dot_q4_0_q8_0(row, a, nb);
+#  endif
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * Q4_0_BYTES;
         const uint8_t *qs = blk + 2;
@@ -301,6 +304,9 @@ float tn_dot_q4_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
     }
     sum = q8a_hsum8(acc);
 #else
+#  if TN_ARCH_RISCV
+    if (vnni == Q8A_RVV) return tn_rvv_dot_q4_1_q8_0(row, a, nb);
+#  endif
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * Q4_1_BYTES;
         const uint8_t *qs = blk + 4;
@@ -341,6 +347,9 @@ float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
     }
     return q8a_hsum8(acc);
 #else
+#  if TN_ARCH_RISCV
+    if (vnni == Q8A_RVV) return tn_rvv_dot_q5_0_q8_0(row, a, nb);
+#  endif
     (void)vnni;
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
@@ -391,6 +400,9 @@ float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
     (void)vnni;
     return q8a_hsum8(acc) + mins;
 #else
+#  if TN_ARCH_RISCV
+    if (vnni == Q8A_RVV) return tn_rvv_dot_q5_1_q8_0(row, a, nb);
+#  endif
     (void)vnni;
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {

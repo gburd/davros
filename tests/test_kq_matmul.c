@@ -7,6 +7,8 @@
  */
 #include "test_harness.h"
 #include "math/matmul_kq.h"
+#include "math/matmul_rvv.h"
+#include "math/cpu_features.h"
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
 #include "threading/thread_pool.h"
@@ -119,7 +121,64 @@ static void test_tokens_equal_row_dot(void) {
                 "unsupported type refused");
 }
 
+#if TN_ARCH_RISCV
+/* matmul_kq.c's scalar block sums, restated: the RVV block dots
+ * (matmul_rvv.c) must return exactly these integers. */
+static int32_t ref_q5k_block(const uint8_t *qh, const uint8_t *qs, const uint8_t *sc,
+                             const int8_t *a) {
+    int32_t sum = 0;
+    for (int g = 0; g < 4; g++)
+        for (int i = 0; i < 32; i++) {
+            const int lo = (qs[32 * g + i] & 0x0F) | (((qh[i] >> (2 * g)) & 1) << 4);
+            const int hi = (qs[32 * g + i] >> 4) | (((qh[i] >> (2 * g + 1)) & 1) << 4);
+            sum += sc[2 * g] * lo * a[64 * g + i] + sc[2 * g + 1] * hi * a[64 * g + 32 + i];
+        }
+    return sum;
+}
+
+static int32_t ref_q2plane_block(const uint8_t *qs, const uint8_t *hm, const int *s,
+                                 const int8_t *a) {
+    int32_t sum = 0;
+    for (int h = 0; h < 2; h++)
+        for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 32; i++) {
+                int u = (qs[32 * h + i] >> (2 * j)) & 3;
+                if (hm) u |= ((hm[i] >> (4 * h + j)) & 1) << 2;
+                sum += s[8 * h + 2 * j + i / 16] * u * a[128 * h + 32 * j + i];
+            }
+    return sum;
+}
+
+/* Random codes, scales at their extremes (63; -32 and 31) and activations
+ * of +-127: every block sum equals the reference. */
+static void test_rvv_block_dots(void) {
+    if (!tn_cpu_use_rvv()) { printf("    no RVV: skipped\n"); return; }
+    unsigned long long r; rng_seed(&r, 31337);
+    int ok5 = 1, ok3 = 1, ok2 = 1;
+    for (int it = 0; it < 200; it++) {
+        uint8_t qh[32], qs[128], sc[8];
+        int8_t a[256];
+        int s[16];
+        for (int i = 0; i < 32; i++) qh[i] = (uint8_t)(rng_float(&r) * 256.0f);
+        for (int i = 0; i < 128; i++) qs[i] = (uint8_t)(rng_float(&r) * 256.0f);
+        for (int i = 0; i < 8; i++) sc[i] = it % 2 ? 63 : (uint8_t)(rng_float(&r) * 64.0f);
+        for (int i = 0; i < 16; i++) s[i] = it % 2 ? (i % 2 ? 31 : -32) : (int)(rng_float(&r) * 64.0f) - 32;
+        for (int i = 0; i < 256; i++)
+            a[i] = it % 4 == 1 ? (int8_t)(i % 3 ? 127 : -127) : (int8_t)(rng_float(&r) * 255.0f - 127.0f);
+        ok5 &= tn_rvv_q5k_block_dot(qh, qs, sc, a) == ref_q5k_block(qh, qs, sc, a);
+        ok3 &= tn_rvv_q2plane_block_dot(qs, qh, s, a) == ref_q2plane_block(qs, qh, s, a);
+        ok2 &= tn_rvv_q2plane_block_dot(qs, NULL, s, a) == ref_q2plane_block(qs, NULL, s, a);
+    }
+    TEST_ASSERT(ok5, "Q5_K RVV block dot == scalar integer sum");
+    TEST_ASSERT(ok3, "Q3_K RVV block dot == scalar integer sum");
+    TEST_ASSERT(ok2, "Q2_K RVV block dot == scalar integer sum");
+}
+#endif
+
 int main(void) {
+#if TN_ARCH_RISCV
+    RUN_TEST(test_rvv_block_dots);
+#endif
     RUN_TEST(test_row_dots_match_dequant);
     RUN_TEST(test_tokens_equal_row_dot);
     TEST_SUMMARY();
