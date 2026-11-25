@@ -20,6 +20,9 @@
  *   ov_prefill <model.gguf> [layers|0=all] [chunk] [threads] [device] [prompt]
  *     defaults: all 256 8 NPU "The capital of France is"
  *   DAVROS_OV_FILL=1 repeats the prompt to fill the chunk (a full-chunk timing).
+ *   DAVROS_OV_PROFILE=1 compiles with PERF_COUNT and prints the device time
+ *   per op type of the last run (where a chunk's time goes).
+ *   DAVROS_OV_PRECISION=f16|f32 sets INFERENCE_PRECISION_HINT.
  *
  * Exits 0 when the device's hidden states match (cosine > 0.999 per row, and
  * the same argmax with every layer), 1 otherwise, 77 when OpenVINO does not
@@ -179,33 +182,62 @@ static int rmsnorm(OvIr *ir, const Shape *sh, int x, int64_t n, const char *gain
     return bin(ir, "Multiply", xn, vec_node(ir, sh, gain, n));
 }
 
-/* RoPE on [C][heads][HD] in davros's layouts: NORM rotates adjacent pairs
- * (2i, 2i+1), NEOX pairs (i, i + HD/2). cos and sin are [C][1][HD/2][1]. */
-static int rope(OvIr *ir, const Shape *sh, int x, int heads, int cs, int sn) {
-    const int64_t C = sh->C, half = sh->HD / 2;
+/* RoPE on [C][heads * HD] in davros's layouts: NORM rotates adjacent pairs
+ * (2i, 2i+1), NEOX pairs (i, i + HD/2). y = x * cos + rot(x) * sin, where
+ * rot(x) is x per head times a fixed [HD][HD] matrix of 0 and +-1 (rot) and
+ * cos, sin are [C][heads * HD] tables (each pair's angle in both of its
+ * places). The matmul runs on the NPU's DPU; the earlier gather, broadcast
+ * and concat form ran its eight multiplies on the DSP at 2 ms each, 96% of
+ * a layer's time (wini, 2026-11-25). */
+static int rope(OvIr *ir, const Shape *sh, int x, int heads, int rot, int cs, int sn) {
+    const int64_t C = sh->C, HD = sh->HD;
+    int64_t rows[2] = { C * heads, HD }, flat[2] = { C, (int64_t)heads * HD };
+    int in[2] = { reshape(ir, x, 2, rows), rot };
+    int r = ovir_op(ir, "MatMul", "opset1", "transpose_a=\"false\" transpose_b=\"false\"", 2, in,
+                    OVE_F32, 2, rows);
+    r = reshape(ir, r, 2, flat);
+    return bin(ir, "Add", bin(ir, "Multiply", x, cs), bin(ir, "Multiply", r, sn));
+}
+
+/* The [HD][HD] rotation rot(x) = x R of rope(): NORM y[2i] = -x[2i+1],
+ * y[2i+1] = x[2i]; NEOX y[i] = -x[i + HD/2], y[i + HD/2] = x[i]. */
+static int rope_rot(OvIr *ir, const Shape *sh) {
+    const int64_t HD = sh->HD, half = HD / 2;
+    float *R = (float *)calloc((size_t)(HD * HD), sizeof(float));
+    if (!R) { fprintf(stderr, "out of memory\n"); exit(1); }
+    for (int64_t i = 0; i < half; i++) {
+        int64_t a = sh->cfg->rope_layout == ROPE_LAYOUT_NEOX ? i : 2 * i;
+        int64_t b = sh->cfg->rope_layout == ROPE_LAYOUT_NEOX ? i + half : 2 * i + 1;
+        R[b * HD + a] = -1.0f;
+        R[a * HD + b] = 1.0f;
+    }
+    int64_t d[2] = { HD, HD };
+    int c = ovir_const(ir, OVE_F32, 2, d, R, (size_t)(HD * HD) * sizeof(float));
+    free(R);
+    return c;
+}
+
+/* cos (want_sin 0) or sin of each row's angles, [C][heads * HD], in the
+ * layout rope() reads: pair i's angle at both of its places in each head. */
+static int rope_table(OvIr *ir, const Shape *sh, int heads, int want_sin) {
+    const int64_t C = sh->C, HD = sh->HD, half = HD / 2, W = (int64_t)heads * HD;
+    float *t = (float *)malloc((size_t)(C * W) * sizeof(float));
+    if (!t) { fprintf(stderr, "out of memory\n"); exit(1); }
+    const float fs = sh->cfg->rope_freq_scale, af = sh->cfg->rope_yarn_attn_factor;
     int neox = sh->cfg->rope_layout == ROPE_LAYOUT_NEOX;
-    int64_t pairs[4] = { C, heads, half, 2 }, halves[4] = { C, heads, 2, half };
-    int64_t part[4] = { C, heads, half, 1 };
-    int v = reshape(ir, x, 4, neox ? halves : pairs);
-    if (neox) {
-        int64_t ord[4] = { 0, 1, 3, 2 };
-        v = transpose(ir, v, 4, ord);
-    }
-    int64_t i0 = 0, i1 = 1;
-    int g0[3] = { v, ovir_const_i64(ir, 1, &i0), ovir_scalar_i64(ir, 3) };
-    int g1[3] = { v, ovir_const_i64(ir, 1, &i1), ovir_scalar_i64(ir, 3) };
-    int e = ovir_op(ir, "Gather", "opset8", "batch_dims=\"0\"", 3, g0, OVE_F32, 4, part);
-    int o = ovir_op(ir, "Gather", "opset8", "batch_dims=\"0\"", 3, g1, OVE_F32, 4, part);
-    int e2 = bin(ir, "Subtract", bin(ir, "Multiply", e, cs), bin(ir, "Multiply", o, sn));
-    int o2 = bin(ir, "Add", bin(ir, "Multiply", e, sn), bin(ir, "Multiply", o, cs));
-    int cat[2] = { e2, o2 };
-    int r = ovir_op(ir, "Concat", "opset1", "axis=\"3\"", 2, cat, OVE_F32, 4, pairs);
-    if (neox) {
-        int64_t ord[4] = { 0, 1, 3, 2 };
-        r = transpose(ir, r, 4, ord);
-    }
-    int64_t flat[2] = { C, (int64_t)heads * sh->HD };
-    return reshape(ir, r, 2, flat);
+    for (int64_t p = 0; p < C; p++)
+        for (int64_t i = 0; i < half; i++) {
+            float th = fs * (float)p * sh->freq[i], v = (want_sin ? sinf(th) : cosf(th)) * af;
+            for (int64_t h = 0; h < heads; h++) {
+                float *row = t + p * W + h * HD;
+                row[neox ? i : 2 * i] = v;
+                row[neox ? i + half : 2 * i + 1] = v;
+            }
+        }
+    int64_t d[2] = { C, W };
+    int c = ovir_const(ir, OVE_F32, 2, d, t, (size_t)(C * W) * sizeof(float));
+    free(t);
+    return c;
 }
 
 /* Causal attention over the chunk: q [C][H*HD], k and v [C][KV*HD] ->
@@ -226,47 +258,34 @@ static int attention(OvIr *ir, const Shape *sh, int q, int k, int v, int mask) {
         in[1] = ovir_const_i64(ir, 4, rep);
         vh = reshape(ir, ovir_op(ir, "Tile", "opset1", "", 2, in, OVE_F32, 4, t4), 3, h3);
     }
-    int64_t sd[3] = { H, C, C }, od[3] = { H, C, HD };
-    int in[2] = { qh, kh };
-    int s = ovir_op(ir, "MatMul", "opset1", "transpose_a=\"false\" transpose_b=\"true\"", 2, in,
-                    OVE_F32, 3, sd);
+    /* opset13 ScaledDotProductAttention (q, k, v, the additive mask, the
+     * scale): one NPU kernel per layer; the 135M chunk ran in 27.7 ms
+     * against 31.2 with MatMul, Softmax and MatMul (wini, 2026-11-25). */
+    int64_t od[3] = { H, C, HD }, one = 1;
     float scale = sh->cfg->attn_scale > 0.0f ? sh->cfg->attn_scale : 1.0f / sqrtf((float)HD);
-    s = bin(ir, "Add", bin(ir, "Multiply", s, ovir_const_f32(ir, scale)), mask);
-    s = ovir_op(ir, "Softmax", "opset1", "axis=\"2\"", 1, &s, OVE_F32, 3, sd);
-    in[0] = s;
-    in[1] = vh;
-    int o = ovir_op(ir, "MatMul", "opset1", "transpose_a=\"false\" transpose_b=\"false\"", 2, in,
-                    OVE_F32, 3, od);
+    int sc = ovir_const(ir, OVE_F32, 1, &one, &scale, sizeof(scale));
+    int a5[5] = { qh, kh, vh, mask, sc };
+    int o = ovir_op(ir, "ScaledDotProductAttention", "opset13", "causal=\"false\"", 5, a5, OVE_F32, 3, od);
     int64_t flat[2] = { C, H * HD };
     return reshape(ir, transpose(ir, o, 3, ord), 2, flat);
 }
 
 /* Layers [0, L) of the model; the final norm too when L is every layer. */
 static void build(OvIr *ir, const Shape *sh) {
-    const int64_t C = sh->C, D = sh->D, half = sh->HD / 2;
+    const int64_t C = sh->C, D = sh->D;
     int64_t xd[2] = { C, D };
     int x = ovir_param(ir, "x", OVE_F32, 2, xd);
 
     /* Positions 0..C-1: RoPE tables and the causal mask, as constants. */
-    float *cs = (float *)malloc((size_t)(C * half) * sizeof(float));
-    float *sn = (float *)malloc((size_t)(C * half) * sizeof(float));
     float *mask = (float *)malloc((size_t)(C * C) * sizeof(float));
-    if (!cs || !sn || !mask) { fprintf(stderr, "out of memory\n"); exit(1); }
-    const float fs = sh->cfg->rope_freq_scale, af = sh->cfg->rope_yarn_attn_factor;
-    for (int64_t p = 0; p < C; p++)
-        for (int64_t i = 0; i < half; i++) {
-            float th = fs * (float)p * sh->freq[i];
-            cs[p * half + i] = cosf(th) * af;
-            sn[p * half + i] = sinf(th) * af;
-        }
+    if (!mask) { fprintf(stderr, "out of memory\n"); exit(1); }
     for (int64_t i = 0; i < C; i++)
         for (int64_t j = 0; j < C; j++) mask[i * C + j] = j <= i ? 0.0f : -30000.0f;
-    int64_t rd[4] = { C, 1, half, 1 }, md[2] = { C, C };
-    int ccs = ovir_const(ir, OVE_F32, 4, rd, cs, (size_t)(C * half) * sizeof(float));
-    int csn = ovir_const(ir, OVE_F32, 4, rd, sn, (size_t)(C * half) * sizeof(float));
+    int64_t md[2] = { C, C };
+    int rot = rope_rot(ir, sh);
+    int cq = rope_table(ir, sh, sh->H, 0), sq = rope_table(ir, sh, sh->H, 1);
+    int ck = rope_table(ir, sh, sh->KV, 0), sk = rope_table(ir, sh, sh->KV, 1);
     int cmask = ovir_const(ir, OVE_F32, 2, md, mask, (size_t)(C * C) * sizeof(float));
-    free(cs);
-    free(sn);
     free(mask);
 
     char n[96];
@@ -279,8 +298,8 @@ static void build(OvIr *ir, const Shape *sh) {
         int k = matmul_t(ir, h, weight_node(ir, sh, n), C, (int64_t)sh->KV * sh->HD);
         snprintf(n, sizeof(n), "blk.%d.attn_v.weight", l);
         int v = matmul_t(ir, h, weight_node(ir, sh, n), C, (int64_t)sh->KV * sh->HD);
-        q = rope(ir, sh, q, sh->H, ccs, csn);
-        k = rope(ir, sh, k, sh->KV, ccs, csn);
+        q = rope(ir, sh, q, sh->H, rot, cq, sq);
+        k = rope(ir, sh, k, sh->KV, rot, ck, sk);
         int a = attention(ir, sh, q, k, v, cmask);
         snprintf(n, sizeof(n), "blk.%d.attn_output.weight", l);
         x = bin(ir, "Add", x, matmul_t(ir, a, weight_node(ir, sh, n), C, D));
@@ -370,6 +389,85 @@ static double cpu_run(LoadedModel *M, const Shape *sh, const int *tok, int n, Th
     return t;
 }
 
+/* DAVROS_OV_PROFILE: the last run's device time summed per (op type,
+ * kernel), the 16 largest first. */
+typedef struct { char key[96]; long long us; int n; } ProfRow;
+
+static int prof_cmp(const void *a, const void *b) {
+    long long x = ((const ProfRow *)a)->us, y = ((const ProfRow *)b)->us;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* One executed node of the profile, for the slowest-nodes list. */
+typedef struct { long long us; const char *name, *type, *exec; } ProfNode;
+
+static int node_cmp(const void *a, const void *b) {
+    long long x = ((const ProfNode *)a)->us, y = ((const ProfNode *)b)->us;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* The slowest executed nodes, with the IR shape of the op a node name
+ * "l<id>" came from (ovir_op names its layers so). */
+static void print_slowest(const ov_profiling_info_list_t *pl, const OvIr *ir) {
+    ProfNode *v = (ProfNode *)calloc(pl->size + 1, sizeof(ProfNode));
+    int n = 0;
+    for (size_t i = 0; v && i < pl->size; i++) {
+        const ov_profiling_info_t *p = &pl->profiling_infos[i];
+        if (p->status != EXECUTED) continue;
+        ProfNode e = { p->real_time, p->node_name, p->node_type, p->exec_type };
+        v[n++] = e;
+    }
+    if (v) qsort(v, (size_t)n, sizeof(ProfNode), node_cmp);
+    for (int k = 0; k < n && k < 12; k++) {
+        char shape[96] = "";
+        int id = -1;
+        if (v[k].name && sscanf(v[k].name, "l%d", &id) == 1 && id >= 0 && id < ir->n_nodes) {
+            const OvIrNode *nd = &ir->nodes[id];
+            int len = 0;
+            for (int d = 0; d < nd->rank && len < (int)sizeof(shape) - 24; d++)
+                len += snprintf(shape + len, sizeof(shape) - (size_t)len, d ? "x%lld" : "[%lld",
+                                (long long)nd->dims[d]);
+            if (len) snprintf(shape + len, sizeof(shape) - (size_t)len, "]");
+        }
+        printf("  %8.3f ms  %-28.28s %s / %s %s\n", v[k].us / 1e3, v[k].name ? v[k].name : "?",
+               v[k].type ? v[k].type : "?", v[k].exec ? v[k].exec : "?", shape);
+    }
+    free(v);
+}
+
+static void print_profile(ov_infer_request_t *rq, const OvIr *ir) {
+    ov_profiling_info_list_t pl = { 0 };
+    if (ov_infer_request_get_profiling_info(rq, &pl) != OK) {
+        printf("profile: %s\n", ov_get_last_err_msg());
+        return;
+    }
+    ProfRow *r = (ProfRow *)calloc(pl.size + 1, sizeof(ProfRow));
+    int nr = 0;
+    long long total = 0;
+    for (size_t i = 0; r && i < pl.size; i++) {
+        const ov_profiling_info_t *p = &pl.profiling_infos[i];
+        if (p->status != EXECUTED) continue;
+        char key[96];
+        snprintf(key, sizeof(key), "%s / %s", p->node_type ? p->node_type : "?",
+                 p->exec_type ? p->exec_type : "?");
+        int k = 0;
+        while (k < nr && strcmp(r[k].key, key) != 0) k++;
+        if (k == nr) { snprintf(r[nr].key, sizeof(r[nr].key), "%s", key); nr++; }
+        r[k].us += p->real_time;
+        r[k].n++;
+        total += p->real_time;
+    }
+    if (r) qsort(r, (size_t)nr, sizeof(ProfRow), prof_cmp);
+    printf("profile: %zu nodes, %.2f ms device time in executed nodes\n", pl.size, total / 1e3);
+    for (int k = 0; k < nr && k < 16; k++)
+        printf("  %8.2f ms %5.1f%% %5d x  %s\n", r[k].us / 1e3, total ? 100.0 * r[k].us / total : 0.0,
+               r[k].n, r[k].key);
+    free(r);
+    printf("profile: the slowest nodes\n");
+    print_slowest(&pl, ir);
+    ov_profiling_info_list_free(&pl);
+}
+
 #define OV_OK(call)                                                                   \
     do {                                                                              \
         if ((call) != OK) {                                                           \
@@ -446,7 +544,21 @@ int main(int argc, char **argv) {
     const char *cache = getenv("DAVROS_OV_CACHE") ? getenv("DAVROS_OV_CACHE") : "ov_cache";
     ov_compiled_model_t *cm = NULL;
     t0 = now_s();
-    OV_OK(ov_core_compile_model(core, model, dev, 2, &cm, ov_property_key_cache_dir, cache));
+    const char *prec = getenv("DAVROS_OV_PRECISION");
+    int prof = getenv("DAVROS_OV_PROFILE") != NULL;
+    /* The variadic list takes key/value pairs; the optional ones go last. */
+    if (prof && prec)
+        OV_OK(ov_core_compile_model(core, model, dev, 6, &cm, ov_property_key_cache_dir, cache,
+                                    ov_property_key_enable_profiling, "YES",
+                                    ov_property_key_hint_inference_precision, prec));
+    else if (prof)
+        OV_OK(ov_core_compile_model(core, model, dev, 4, &cm, ov_property_key_cache_dir, cache,
+                                    ov_property_key_enable_profiling, "YES"));
+    else if (prec)
+        OV_OK(ov_core_compile_model(core, model, dev, 4, &cm, ov_property_key_cache_dir, cache,
+                                    ov_property_key_hint_inference_precision, prec));
+    else
+        OV_OK(ov_core_compile_model(core, model, dev, 2, &cm, ov_property_key_cache_dir, cache));
     printf("%s: compiled in %.2f s\n", dev, now_s() - t0);
     ov_infer_request_t *rq = NULL;
     OV_OK(ov_compiled_model_create_infer_request(cm, &rq));
@@ -473,6 +585,7 @@ int main(int argc, char **argv) {
     const float *dev_h = (const float *)yp;
     printf("%s: %d-row chunk in %.2f ms median (min %.2f): %.0f chunk rows/s, %.0f prompt tok/s\n",
            dev, C, tmed * 1e3, tmin * 1e3, C / tmed, n / tmed);
+    if (prof) print_profile(rq, &ir);
 
     /* davros's CPU forward over the same rows. */
     float *cpu_h = (float *)malloc((size_t)n * sh.D * sizeof(float));
