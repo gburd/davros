@@ -883,6 +883,9 @@ if(ENABLE_TESTS)
                            $<TARGET_OBJECTS:davros-hip-kernels>)
             target_compile_definitions(${CU_TEST} PRIVATE DAVROS_HAS_CUDA DAVROS_HIP __HIP_PLATFORM_AMD__)
             target_link_libraries(${CU_TEST} PRIVATE hip::host roc::hipblas)
+            # The host C++ compiler links (as the CUDA tests' does): a HIP
+            # link would not pull in UBSan's C++ runtime.
+            set_target_properties(${CU_TEST} PROPERTIES LINKER_LANGUAGE CXX)
         endforeach()
     endif()
 
