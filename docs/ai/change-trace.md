@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-25 — SentencePiece Unigram tokenizer and XLM-RoBERTa encoders (wip/w5-xlmr, ROADMAP 5.13, 3.21)
+
+- What: `src/tokenizer/tokenizer_ugm.c` (GGUF tokenizer model `t5`: llama.cpp's
+  `llm_tokenizer_ugm`, precompiled charsmap, Viterbi, `<unk>` runs merged); unknown tokenizer
+  models refused at load (were SentencePiece with a warning); bert FFN GELU erf instead of
+  tanh; XLM-R section of `tests/e2e_encoders.sh` with assets in `tests/assets/encoder_ref/`.
+  XLM-R itself needed no new graph: llama.cpp's converter writes it as arch `bert` with the
+  position rows already shifted past the padding offset.
+- Why: bge-m3 and bge-reranker-v2-m3 were refused or tokenized wrong (ROADMAP 5.13).
+- Verified (arnold): ids equal llama.cpp `/tokenize` on 97 texts; bge-m3 embeddings 2.6e-7 and
+  bge-reranker-v2-m3 scores 7.9e-6 from transformers float32; e2e_encoders XLM-R 6/6.
+
 ### 2026-11-25 — RVV kernels for every quant type, at the X100's cost model (wip/w5-rvv)
 
 - What: `src/math/matmul_rvv.c` gains Q4_0, Q4_1, Q5_0, Q5_1 row dots (one shared row loop,

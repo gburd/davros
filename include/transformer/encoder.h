@@ -48,7 +48,7 @@
 #define ENC_KIND_MODERN 2
 
 /* FFN activations (EncoderWeights.act). */
-#define ENC_ACT_GELU_TANH 0   /* bert: GELU, tanh approximation, not gated */
+#define ENC_ACT_GELU      0   /* bert: GELU with erf, not gated */
 #define ENC_ACT_SWIGLU    1   /* SiLU(gate) * up */
 #define ENC_ACT_GEGLU_ERF 2   /* GELU_erf(value) * gate */
 #define ENC_ACT_GEGLU     3   /* GELU_tanh(value) * gate */

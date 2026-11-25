@@ -9,7 +9,12 @@
 #     dimensions 64 keeps the first 64 renormalized; bad fields get 400
 #     naming the field; an encoder refuses text generation (CLI exit 1,
 #     server 501) and keeps serving embeddings; a request's tokens are
-#     capped, and one whose client hangs up stops.
+#     capped, and one whose client hangs up stops;
+#   - when DAVROS_EMBED_MODEL is bge-small-en-v1.5 (general.name "Bge Small
+#     En v1.5"): the token ids and usage equal llama.cpp 7d7f028's, the
+#     vectors are within 1e-5 of transformers float32 and 1e-3 of
+#     llama.cpp's, whose CPU GELU goes through F16 (2026-11-25;
+#     tests/assets/encoder_ref/embed_bge_small.json).
 # Usage: tests/e2e_embeddings.sh <chat-model.gguf>
 set -u
 MODEL="${1:?usage: e2e_embeddings.sh <model.gguf>}"
@@ -75,6 +80,28 @@ print('ok' if ok else 'bad')
 PY
 )
     [ "$r" = ok ] && pass "vectors: order, norm, equal to --embed, base64, dimensions" || fail "vectors ($r)"
+    r=$("$PY" - "$PORT" tests/assets/encoder_ref/embed_bge_small.json "$DAVROS_EMBED_MODEL" <<'PY'
+import json, sys, urllib.request
+port, ref = sys.argv[1], json.load(open(sys.argv[2]))
+with open(sys.argv[3], "rb") as f: head = f.read(1 << 16)
+if b"Bge Small En v1.5" not in head:   # general.name, early in the GGUF metadata
+    print("skip"); sys.exit()
+def get(path, body=None):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body and json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=120) as f: return json.loads(f.read())
+got = get("/v1/embeddings", {"input": ref["texts"]})
+toks = [get("/tokenize", {"prompt": t, "add_special_tokens": True})["tokens"] + [102] for t in ref["texts"]]
+vs = [e["embedding"] for e in got["data"]]
+hf = max(abs(a - b) for v, w in zip(vs, ref["hf"]) for a, b in zip(v, w))
+ll = max(abs(a - b) for v, w in zip(vs, ref["llamacpp"]) for a, b in zip(v, w))
+ok = toks == ref["tokens"] and got["usage"]["prompt_tokens"] == ref["usage"]["prompt_tokens"] and hf < 1e-5 and ll < 1e-3
+print(("ok" if ok else "bad %s" % toks) + " hf %.3g llama.cpp %.3g" % (hf, ll))
+PY
+)
+    case "$r" in skip) echo "  (not bge-small-en-v1.5: reference values skipped)" ;;
+                 ok*) pass "bge-small: ids and usage equal llama.cpp's, vectors (${r#ok })" ;;
+                 *) fail "bge-small reference ($r)" ;; esac
     for spec in 'input:{"input":[]}' 'dimensions:{"input":"x","dimensions":0}' \
                 'encoding_format:{"input":"x","encoding_format":"hex"}' 'input:{"input":[1000000000]}' \
                 'input:{"input":""}' 'input:{"input":["a",""]}'; do

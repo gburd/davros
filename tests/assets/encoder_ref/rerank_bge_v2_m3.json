@@ -1,0 +1,97 @@
+{
+"llamacpp": [
+[
+200,
+{
+"model": "/scratch/davros/models/w5xlmr/bge-reranker-v2-m3-f32.gguf",
+"object": "list",
+"usage": {
+"prompt_tokens": 73,
+"total_tokens": 73
+},
+"results": [
+{
+"index": 0,
+"relevance_score": 7.808386325836182
+},
+{
+"index": 2,
+"relevance_score": -1.4121763706207275
+},
+{
+"index": 1,
+"relevance_score": -5.459347724914551
+},
+{
+"index": 3,
+"relevance_score": -10.999588966369629
+}
+]
+}
+],
+[
+200,
+{
+"model": "/scratch/davros/models/w5xlmr/bge-reranker-v2-m3-f32.gguf",
+"object": "list",
+"usage": {
+"prompt_tokens": 84,
+"total_tokens": 84
+},
+"results": [
+{
+"index": 0,
+"relevance_score": 6.503220558166504
+},
+{
+"index": 1,
+"relevance_score": 0.5881210565567017
+},
+{
+"index": 2,
+"relevance_score": -2.699680805206299
+}
+]
+}
+],
+[
+200,
+[
+{
+"index": 2,
+"score": 1.422091007232666,
+"text": "تعلم الآلة فرع من الذكاء الاصطناعي"
+},
+{
+"index": 0,
+"score": -0.6343265175819397,
+"text": "Neural networks learn from data."
+},
+{
+"index": 1,
+"score": -11.027990341186523,
+"text": "I like to cook pasta."
+}
+]
+]
+],
+"hf": [
+[
+7.783903121948242,
+-5.464860916137695,
+-1.4193146228790283,
+-10.999666213989258
+],
+[
+6.485847473144531,
+0.600821852684021,
+-2.701214551925659,
+-11.005277633666992
+],
+[
+-0.6404621005058289,
+-11.0280179977417,
+1.418200969696045
+]
+]
+}

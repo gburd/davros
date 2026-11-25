@@ -1,0 +1,30 @@
+[
+ {
+  "query": "What is the capital of France?",
+  "documents": [
+   "Paris is the capital and largest city of France.",
+   "Berlin is the capital of Germany.",
+   "The Eiffel Tower is in Paris.",
+   "Bananas are yellow."
+  ]
+ },
+ {
+  "query": "什么是大熊猫？",
+  "documents": [
+   "大熊猫是一种熊科动物，主要分布在中国四川。",
+   "The giant panda is a bear species endemic to China.",
+   "Le panda géant est un ours.",
+   "東京は日本の首都です。"
+  ],
+  "top_n": 3
+ },
+ {
+  "query": "machine learning",
+  "texts": [
+   "Neural networks learn from data.",
+   "I like to cook pasta.",
+   "تعلم الآلة فرع من الذكاء الاصطناعي"
+  ],
+  "return_text": true
+ }
+]

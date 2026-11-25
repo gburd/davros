@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2015  # pass and fail always succeed: A && pass || fail is if-then-else
-# tests/e2e_encoders.sh — ModernBERT, /v1/rerank and /v1/systemone against
-# llama.cpp (2026-11-24). The models are F32 GGUFs from llama.cpp's
-# converter; each section is skipped when its variable is unset, and the
-# script fails when all three are:
+# tests/e2e_encoders.sh — ModernBERT, XLM-RoBERTa, /v1/rerank and
+# /v1/systemone against llama.cpp (2026-11-24, XLM-R 2026-11-25). The
+# models are F32 GGUFs from llama.cpp's converter; each section is skipped
+# when its variable is unset, and the script fails when all are:
 #   DAVROS_MODERNBERT_EMBED   nomic-ai/modernbert-embed-base
 #   DAVROS_MODERNBERT_RERANK  Alibaba-NLP/gte-reranker-modernbert-base
 #   DAVROS_DECISION_MODEL     convaiinnovations/laya typed-decisions
+#   DAVROS_XLMR_EMBED         BAAI/bge-m3
+#   DAVROS_XLMR_RERANK        BAAI/bge-reranker-v2-m3
 # The references are llama.cpp 7d7f028 (-fa off) outputs for the same
 # requests (tests/assets/encoder_ref/README.md):
 #   - davros --embed and /v1/embeddings: the token ids and counts llama.cpp
@@ -22,7 +24,13 @@
 #     hangs up frees the engine within 2 s;
 #     repeated keys count once (the last one sent); files / images not
 #     an array 400; a 1 MB instruction is cut and answered; a 1 MB rerank
-#     query is "longer than the model's context"; U+0000 in rerank 400.
+#     query is "longer than the model's context"; U+0000 in rerank 400;
+#   - XLM-R: the SentencePiece Unigram ids equal llama.cpp's /tokenize on
+#     97 texts; embeddings and rerank scores within 1e-5 of transformers
+#     float32 (llama.cpp's CPU GELU goes through F16, 5e-4 and 2.4e-2 away
+#     from both: its values only within 1e-3 and 5e-2), its ids, usage and
+#     order equal; the token budget, deadline and hang-up hold for it too;
+#     a GGUF with a tokenizer model davros lacks is refused at load.
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
@@ -36,8 +44,9 @@ SERVER_PID=
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; find "$TMP" -delete 2>/dev/null; }
 trap cleanup EXIT
 
-if [ -z "${DAVROS_MODERNBERT_EMBED:-}${DAVROS_MODERNBERT_RERANK:-}${DAVROS_DECISION_MODEL:-}" ]; then
-    echo "  [FAIL] no model: set DAVROS_MODERNBERT_EMBED, DAVROS_MODERNBERT_RERANK and/or DAVROS_DECISION_MODEL"
+if [ -z "${DAVROS_MODERNBERT_EMBED:-}${DAVROS_MODERNBERT_RERANK:-}${DAVROS_DECISION_MODEL:-}${DAVROS_XLMR_EMBED:-}${DAVROS_XLMR_RERANK:-}" ]; then
+    echo "  [FAIL] no model: set DAVROS_MODERNBERT_EMBED, DAVROS_MODERNBERT_RERANK, DAVROS_DECISION_MODEL," \
+         "DAVROS_XLMR_EMBED and/or DAVROS_XLMR_RERANK"
     exit 1
 fi
 
@@ -327,6 +336,123 @@ PY
     [ "$r" = ok ] && pass "systemone: over the token budget 400, repeated keys count once, files not an array 400, a 1 MB instruction" \
         || fail "systemone limits ($r)"
     stop
+fi
+# ── XLM-RoBERTa: bge-m3, bge-reranker-v2-m3 ─────────────────────────────────
+if ! have "${DAVROS_XLMR_EMBED:-}"; then
+    echo "  (DAVROS_XLMR_EMBED not set: XLM-R embedding checks skipped)"
+else
+    start "$DAVROS_XLMR_EMBED" || fail "XLM-R embedding server starts"
+    r=$("$PY" - "$PORT" "$REF" <<'PY'
+import json, sys, urllib.request
+port, ref = sys.argv[1], sys.argv[2]
+def post(path, body):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=300) as f: return json.loads(f.read())
+bad = [c["text"] for c in json.load(open(f"{ref}/tokenize_xlmr_llamacpp.json"))
+       if post("/tokenize", {"prompt": c["text"], "add_special_tokens": False})["tokens"] != c["ids"]]
+want = json.load(open(f"{ref}/embed_bge_m3.json"))
+texts = [l for l in open(f"{ref}/xlmr_embed_inputs.txt").read().split("\n") if l]
+got = post("/v1/embeddings", {"input": texts})
+toks = [[0] + post("/tokenize", {"prompt": t, "add_special_tokens": False})["tokens"] + [2] for t in texts]
+ok = not bad and toks == want["tokens"] and got["usage"]["prompt_tokens"] == want["usage"]["prompt_tokens"]
+vs = [e["embedding"] for e in got["data"]]
+hf = max(abs(a - b) for v, w in zip(vs, want["hf"]) for a, b in zip(v, w))
+ll = max(abs(a - b) for v, w in zip(vs, want["llamacpp"]) for a, b in zip(v, w))
+ok = ok and len(vs) == len(want["hf"]) and hf < 1e-5 and ll < 1e-3
+print(("ok" if ok else "bad tok %d %s" % (len(bad), bad[:2])) + " hf %.3g llama.cpp %.3g" % (hf, ll))
+PY
+)
+    case "$r" in ok*) pass "xlm-r: Unigram ids equal llama.cpp's on 97 texts, bge-m3 embeddings (${r#ok })" ;;
+                 *) fail "xlm-r embeddings ($r)" ;; esac
+    stop
+fi
+if ! have "${DAVROS_XLMR_RERANK:-}"; then
+    echo "  (DAVROS_XLMR_RERANK not set: XLM-R rerank checks skipped)"
+else
+    start "$DAVROS_XLMR_RERANK" || fail "XLM-R rerank server starts"
+    r=$("$PY" - "$PORT" "$REF" <<'PY'
+import json, sys, urllib.request
+port, ref = sys.argv[1], sys.argv[2]
+reqs = json.load(open(f"{ref}/xlmr_rerank_requests.json"))
+want = json.load(open(f"{ref}/rerank_bge_v2_m3.json"))
+ok, hf, ll = True, 0.0, 0.0
+for path, body, (_, w), h in zip(["/v1/rerank", "/rerank", "/v1/reranking"], reqs, want["llamacpp"], want["hf"]):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=120) as f: got = json.loads(f.read())
+    tei = isinstance(w, list)
+    gl, wl = (got, w) if tei else (got["results"], w["results"])
+    k = "score" if tei else "relevance_score"
+    ok = ok and (tei or got["usage"] == w["usage"]) and [x["index"] for x in gl] == [x["index"] for x in wl]
+    ok = ok and [x.get("text") for x in gl] == [x.get("text") for x in wl]
+    hf = max([hf] + [abs(x[k] - h[x["index"]]) for x in gl])
+    ll = max([ll] + [abs(a[k] - b[k]) for a, b in zip(gl, wl)])
+print(("ok" if ok and hf < 1e-5 and ll < 5e-2 else "bad") + " hf %.3g llama.cpp %.3g" % (hf, ll))
+PY
+)
+    case "$r" in ok*) pass "xlm-r: bge-reranker-v2-m3 order and usage equal llama.cpp's (${r#ok })" ;;
+                 *) fail "xlm-r rerank ($r)" ;; esac
+    "$PY" -c 'import json; print(json.dumps({"query": "q", "documents": ["word " * 4000] * 4}))' > "$TMP/big.json"
+    code=$(curl -s -o "$TMP/bad.out" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/rerank" \
+           -H "Content-Type: application/json" --data-binary @"$TMP/big.json")
+    [ "$code" = 400 ] && grep -q -- '--encoder-max-tokens' "$TMP/bad.out" && pass "xlm-r: over the token budget 400" \
+        || fail "xlm-r budget ($code $(head -c 200 "$TMP/bad.out"))"
+    stop
+    start "$DAVROS_XLMR_RERANK" --encoder-max-tokens 0 --step-timeout 6 || fail "XLM-R rerank server starts"
+    r=$("$PY" - "$PORT" 2>&1 <<'PY'
+import json, socket, sys, time, urllib.request, urllib.error
+port = sys.argv[1]
+long_body = json.dumps({"query": "q", "documents": ["word " * 4000] * 8}).encode()
+def post(data):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/rerank", data=data,
+                               headers={"Content-Type": "application/json"})
+    t = time.time()
+    try:
+        with urllib.request.urlopen(r, timeout=120) as f: return f.status, f.read(), time.time() - t
+    except urllib.error.HTTPError as e: return e.code, e.read(), time.time() - t
+bad = []
+st, body, dt = post(long_body)
+if st != 503 or b"--step-timeout" not in body or not 2.5 < dt < 5.5: bad.append(f"deadline {st} {dt:.1f}")
+s = socket.create_connection(("127.0.0.1", int(port)))
+s.sendall(b"POST /v1/rerank HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+          b"Content-Length: %d\r\n\r\n" % len(long_body) + long_body)
+time.sleep(1.0)
+s.close()
+t0, st = time.time(), 0
+while time.time() - t0 < 4.0 and st != 200:
+    st, body, _ = post(json.dumps({"query": "q", "documents": ["a", "b"]}).encode())
+    if st != 200: time.sleep(0.05)
+if st != 200 or time.time() - t0 > 2.0: bad.append(f"after hang-up {st} {time.time() - t0:.1f}")
+print("ok" if not bad else "bad " + "; ".join(bad))
+PY
+)
+    [ "$r" = ok ] && pass "xlm-r: past half of --step-timeout 503, a hang-up frees the engine within 2 s" \
+        || fail "xlm-r deadline and cancel ($(echo "$r" | tail -3))"
+    kill -0 "$SERVER_PID" 2>/dev/null && pass "xlm-r: the server is still up" \
+        || fail "xlm-r: the server exited ($(grep -v '^\[API\]' "$TMP/server.log" | tail -2))"
+    stop
+    # The same file with its tokenizer model renamed: refused at load, not
+    # encoded with another algorithm. The string is 2 bytes long in both.
+    "$PY" - "$DAVROS_XLMR_RERANK" "$TMP/bad-tok.gguf" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "rb") as f: head = bytearray(f.read(1 << 20))
+key = b"tokenizer.ggml.model"
+i = head.find(key) + len(key) + 4 + 8   # key, value type, string length
+assert head[i:i + 2] == b"t5"
+head[i:i + 2] = b"zz"
+with open(dst, "wb") as o:
+    o.write(head)
+    with open(src, "rb") as f:
+        f.seek(len(head))
+        while chunk := f.read(1 << 24): o.write(chunk)
+PY
+    out=$($BIN --model "$TMP/bad-tok.gguf" --embed "hello" --no-update-check 2>&1); rc=$?
+    [ $rc -ne 0 ] && echo "$out" | grep -q "tokenizer 'zz' is not supported" \
+        && pass "an unknown tokenizer model is refused at load (exit $rc)" \
+        || fail "unknown tokenizer model (exit $rc: $(echo "$out" | tail -2))"
+    find "$TMP" -name bad-tok.gguf -delete
 fi
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" -eq 0 ]

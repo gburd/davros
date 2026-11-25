@@ -2683,7 +2683,7 @@ static TernaryError weights_from_gguf_encoder(TransformerWeights *w, const Confi
     ew->n_layers = nl - n_dec; ew->dim = dim; ew->n_heads = cfg->n_heads; ew->ff = cfg->hidden_dim;
     ew->vocab = cfg->vocab_size; ew->eps = cfg->rms_norm_eps;
     ew->kind = modern ? ENC_KIND_MODERN : strcmp(hdr->arch, "nomic-bert") == 0 ? ENC_KIND_NOMIC : ENC_KIND_BERT;
-    ew->act = modern ? enc_modern_act(hdr) : ew->kind == ENC_KIND_NOMIC ? ENC_ACT_SWIGLU : ENC_ACT_GELU_TANH;
+    ew->act = modern ? enc_modern_act(hdr) : ew->kind == ENC_KIND_NOMIC ? ENC_ACT_SWIGLU : ENC_ACT_GELU;
     if (ew->act < 0) return TN_ERR_UNSUPPORTED;
     ew->rope = ew->kind != ENC_KIND_BERT;
     ew->rope_theta = cfg->rope_theta;

@@ -22,6 +22,22 @@
   in its longest loop) applies to the routes that existed before it too: when a fix adds a
   guard to some routes of one kind, list every route of that kind and check each.
 
+### 2026-11-25 — BERT encoders used the tanh GELU, and llama.cpp was taken as the reference
+
+- The bert path (bge-small, now XLM-R) ran its FFN with the tanh approximation of GELU, as
+  llama.cpp's graph names it (`LLM_FFN_GELU`). HF's `"hidden_act": "gelu"` is the exact erf
+  GELU, and llama.cpp's CPU `ggml_vec_gelu_f32` further rounds its input to F16 for a tanh
+  table (`GGML_GELU_FP16`). Measured on bge-m3 / bge-reranker-v2-m3 against transformers
+  float32: llama.cpp 5e-4 per embedding value and 2.4e-2 per rerank score; davros with tanh
+  3e-5 / 1e-3 from llama.cpp, so the same error. ModernBERT checks passed against llama.cpp
+  only because ModernBERT already used erf.
+- Fix: the non-gated bert FFN uses `enc_gelu_erf()`; davros is now 2e-7 / 8e-6 from
+  transformers. tests/e2e_encoders.sh checks XLM-R values against a recorded transformers
+  float32 reference and llama.cpp only for ids, usage, order and a loose bound.
+- Prevention: before calling an engine the reference for values, compare it once with the
+  framework the model was trained in. Matching another engine to 1e-3 can mean sharing its
+  approximation.
+
 ### 2026-11-26 — --imatrix-collect took attn_output's input width as the model's width
 
 - `build_slots` (quant/imatrix_collect.c) gave `attn_output.weight` `n_heads * dim / n_heads`

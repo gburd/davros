@@ -169,8 +169,8 @@ loglikelihood requests). Such a request runs alone, not batched. `suffix` gets `
 "token_strs"}`) and `POST /detokenize` (`{"tokens"}` → `{"prompt"}`) use vLLM's shapes;
 `add_special_tokens` (default true) adds BOS when the model's tokenizer does.
 
-**Encoder models: embeddings, decisions and reranking.** An encoder GGUF (BERT, nomic-bert,
-ModernBERT) does not generate text: the chat and completion routes answer `501`. It serves one
+**Encoder models: embeddings, decisions and reranking.** An encoder GGUF (BERT, XLM-RoBERTa,
+nomic-bert, ModernBERT) does not generate text: the chat and completion routes answer `501`. It serves one
 or more of these, depending on what the file holds:
 
 - `POST /v1/embeddings` on every encoder (and on a decoder whose GGUF has a pooling type, such
@@ -202,7 +202,7 @@ or more of these, depending on what the file holds:
   `noul` the probability of yes. A repeated key counts once, the last one sent. Images
   (`files`, `images`) get `501`, as laya does not take them.
 - `POST /v1/rerank` on a reranker (an encoder with a classifier head, such as
-  gte-reranker-modernbert-base): `{"query": "...", "documents": ["...", ...], "top_n": k}`
+  gte-reranker-modernbert-base or bge-reranker-v2-m3): `{"query": "...", "documents": ["...", ...], "top_n": k}`
   returns `results` of `index` and `relevance_score`, highest first (Jina and Cohere's shape);
   `{"query": "...", "texts": [...], "return_text": true}` returns TEI's list of `index`,
   `score` and `text`. Scores are the head's raw output, as llama.cpp returns them; no
@@ -218,7 +218,15 @@ on 4 threads; on 6 threads a 255-option question takes about 8 s and a 7000-toke
 document about 32 s. A long input costs more than its length suggests, because attention grows
 with its square.
 
-Against llama.cpp the answers agree to about 2e-6 in probability when llama.cpp runs with
+XLM-RoBERTa models (bge-m3, bge-reranker-v2-m3, converted with llama.cpp's
+`convert_hf_to_gguf.py`) carry a SentencePiece Unigram tokenizer, which davros runs as
+llama.cpp does, with the same token ids. BERT and XLM-RoBERTa vectors and scores follow
+transformers in float32 (within 3e-7 per embedding value and 1e-5 per rerank score on bge-m3,
+bge-small-en-v1.5 and bge-reranker-v2-m3). llama.cpp's CPU GELU rounds its input to F16, which
+puts its own values about 5e-4 per embedding value and up to 2.4e-2 per rerank score away
+from both, with the same order.
+
+Against llama.cpp the ModernBERT answers agree to about 2e-6 in probability when llama.cpp runs with
 `-fa off`. Stock `llama-server` uses flash attention on the CPU, which rounds keys and values to
 F16: its own probabilities then move in the third decimal place and its rerank scores in the
 fourth, with the same choices and order. A quantized decision model moves the probabilities

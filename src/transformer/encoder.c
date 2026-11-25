@@ -40,9 +40,54 @@ static float enc_gelu(float v) {
     return 0.5f * v * (1.0f + tanhf(0.79788456080286535587989211986876f * v * (1.0f + 0.044715f * v * v)));
 }
 
+/* exp(x) for x <= 0 (Cephes expf: x = n ln2 + f, a degree-5 polynomial
+ * in f, then n into the exponent bits). Within 2 ulp of expf and inline,
+ * so a loop over it vectorizes: libm's expf per score was a large part of
+ * the attention time at 7000 tokens. Values below -87 give exp(-87).
+ * n is x log2(e) rounded by truncating y - 0.5 (y <= 0): gcc does not
+ * vectorize floorf without -ffast-math, and over every float in [-87, 0]
+ * the two roundings give a different result for 10 of 1.1e9 inputs, with
+ * the same 8.3e-8 worst relative error. */
+static inline float enc_exp_neg(float x) {
+    x = x < -87.0f ? -87.0f : x;
+    const int32_t ni = (int32_t)(x * 1.44269504088896341f - 0.5f);
+    const float n = (float)ni;
+    const float f = x - n * 0.693359375f + n * 2.12194440e-4f;
+    float p = 1.9875691500e-4f;
+    p = p * f + 1.3981999507e-3f;
+    p = p * f + 8.3334519073e-3f;
+    p = p * f + 4.1665795894e-2f;
+    p = p * f + 1.6666665459e-1f;
+    p = p * f + 5.0000001201e-1f;
+    p = p * f * f + f + 1.0f;
+    const int32_t bits = (ni + 127) << 23;
+    float scale;
+    memcpy(&scale, &bits, sizeof(scale));
+    return p * scale;
+}
+
 /* GELU with the exact erf, as ggml_vec_gelu_erf_f32. */
 static float enc_gelu_erf(float v) {
     return 0.5f * v * (1.0f + erff(v * 0.70710678118654752440f));
+}
+
+/* GELU with erf as enc_gelu_erf(), in a form a loop over vectorizes:
+ * erf(|z|) = 1 - t P(t) exp(-z^2), t = 1 / (1 + 0.3275911 |z|)
+ * (Abramowitz and Stegun 7.1.26), and GELU = (v + |v| erf(|z|)) / 2 has
+ * no branch. libm's erff does not vectorize and cost 20 ns a value on an
+ * i7-8850H, against 2 ns here. The largest error is 4.7e-7 (at v = 4.0),
+ * libm erff's 4.5e-7. Only the bert FFN uses it: ModernBERT and the
+ * heads keep enc_gelu_erf(). */
+static inline float enc_gelu_erf_vec(float v) {
+    const float z = fabsf(v) * 0.70710678118654752440f;
+    const float t = 1.0f / (1.0f + 0.3275911f * z);
+    float p = 1.061405429f;
+    p = p * t - 1.453152027f;
+    p = p * t + 1.421413741f;
+    p = p * t - 0.284496736f;
+    p = p * t + 0.254829592f;
+    const float erfc = p * t * enc_exp_neg(-z * z);
+    return 0.5f * (v + fabsf(v) * (1.0f - erfc));
 }
 
 /* LayerNorm of each of n rows of width dim, in place (w, b may be NULL). */
@@ -151,26 +196,6 @@ typedef struct {
     float *sc, *acc, *mx, *sum;
     float *spare;        /* hd floats: the unused second row of a pair */
 } EncAttBlock;
-
-/* exp(x) for x <= 0 (Cephes expf: x = n ln2 + f, a degree-5 polynomial
- * in f, then n into the exponent bits). Within 2 ulp of expf and inline,
- * so a loop over it vectorizes: libm's expf per score was a large part of
- * the attention time at 7000 tokens. Values below -87 give exp(-87). */
-static inline float enc_exp_neg(float x) {
-    x = x < -87.0f ? -87.0f : x;
-    const float n = floorf(x * 1.44269504088896341f + 0.5f);
-    const float f = x - n * 0.693359375f + n * 2.12194440e-4f;
-    float p = 1.9875691500e-4f;
-    p = p * f + 1.3981999507e-3f;
-    p = p * f + 8.3334519073e-3f;
-    p = p * f + 4.1665795894e-2f;
-    p = p * f + 1.6666665459e-1f;
-    p = p * f + 5.0000001201e-1f;
-    p = p * f * f + f + 1.0f;
-    union { int32_t i; float f; } u;
-    u.i = ((int32_t)n + 127) << 23;
-    return p * u.f;
-}
 
 /* Columns of the P V register tile: two rows of 32 floats are eight
  * 8-wide accumulators on AVX2, which stay in registers. */
@@ -410,7 +435,10 @@ static void enc_ffn(const EncLayer *L, int act, const float *in, int n, int dim,
     } else if (act == ENC_ACT_RELU) {
         for (size_t i = 0; i < nf; i++) s->hu[i] = s->hu[i] > 0.0f ? s->hu[i] : 0.0f;
     } else {
-        for (size_t i = 0; i < nf; i++) s->hu[i] = enc_gelu(s->hu[i]);
+        /* HF's "gelu" (bert, XLM-R) is the exact erf one. llama.cpp's CPU
+         * GELU rounds its input to F16 for a tanh table instead, which moves
+         * bge-reranker-v2-m3 scores by up to 2.4e-2 from transformers'. */
+        for (size_t i = 0; i < nf; i++) s->hu[i] = enc_gelu_erf_vec(s->hu[i]);
     }
     enc_linear(s->q, s->hu, &L->down, ff, dim, n, run);
 }
