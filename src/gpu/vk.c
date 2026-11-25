@@ -15,10 +15,14 @@
 #else
 #include <pthread.h>
 #endif
-#if defined(__linux__)
+/* The fence waiter needs eventfd(2): Linux, and FreeBSD since 13. */
+#if defined(__linux__) || defined(__FreeBSD__)
+#define VK_FENCE_WAITER 1
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#else
+#define VK_FENCE_WAITER 0
 #endif
 
 #define VK_PROF_MAX 4096
@@ -69,7 +73,7 @@ struct VkCtx {
      * fiber on it: xtc_accel_wait_fence). */
     int              fence_fd_ok;
     PFN_vkGetFenceFdKHR get_fence_fd;
-#if defined(__linux__)
+#if VK_FENCE_WAITER
     /* Without SYNC_FD export (NVIDIA's datacenter driver on an L4 offers
      * OPAQUE_FD only, which is not pollable; 2026-11-20): a waiter thread
      * of the module waits on the fence and signals an eventfd, the pollable
@@ -216,7 +220,7 @@ static int find_mem(const VkCtx *c, uint32_t type_bits, VkMemoryPropertyFlags wa
     return -1;
 }
 
-#if defined(__linux__)
+#if VK_FENCE_WAITER
 /* The fence waiter (see VkCtx.waiter_on): takes each armed eventfd, waits
  * for the context's fence, then makes the fd readable and closes its copy.
  * The submitter collects only after the fd is readable, so the fence stays
@@ -708,7 +712,7 @@ static int submit(VkCtx *c) {
         c->cur_entry = -1;
     }
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &c->cur, 0, NULL };
-#if defined(__linux__)
+#if VK_FENCE_WAITER
     if (c->waiter_on) {   /* never reset the fence the waiter is waiting on */
         pthread_mutex_lock(&c->wmu);
         while (c->wfd >= 0) pthread_cond_wait(&c->wcv, &c->wmu);
@@ -759,7 +763,7 @@ int vk_submit_wait(VkCtx *c) {
 }
 
 int vk_has_fence_fd(const VkCtx *c) {
-#if defined(__linux__)
+#if VK_FENCE_WAITER
     if (c && c->waiter_on) return 1;
 #endif
     return c && c->fence_fd_ok;
@@ -767,7 +771,7 @@ int vk_has_fence_fd(const VkCtx *c) {
 
 int vk_submit_async(VkCtx *c, int *fence_fd) {
     *fence_fd = -1;
-#if defined(__linux__)
+#if VK_FENCE_WAITER
     if (!c->fence_fd_ok && c->waiter_on) {
         if (submit(c) != 0) return -1;
         if (waiter_arm(c, fence_fd) == 0) return 0;
@@ -797,7 +801,7 @@ int vk_submit_async(VkCtx *c, int *fence_fd) {
 
 int vk_submit_collect(VkCtx *c) {
     c->collected = 1;
-#if defined(__linux__)
+#if VK_FENCE_WAITER
     if (c->waiter_on) {
         pthread_mutex_lock(&c->wmu);
         int failed = c->wfailed;
@@ -811,7 +815,7 @@ int vk_submit_collect(VkCtx *c) {
 }
 
 void vk_test_fail_next_wait(VkCtx *c) {
-#if defined(__linux__)
+#if VK_FENCE_WAITER
     if (c->waiter_on) {
         pthread_mutex_lock(&c->wmu);
         c->wfail_next = 1;
