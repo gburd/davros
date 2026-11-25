@@ -14,6 +14,7 @@
 
 #include <xtc_rcu.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,14 +148,14 @@ static void test_swap_and_expire(void) {
 
 /* Readers on several threads take and drop the model while a writer swaps
  * it and reclaims; a held model must always be live. */
-typedef struct { ModelRegistry *r; atomic_int *stop; int bad, got; } ReaderArg;
+typedef struct { ModelRegistry *r; atomic_int *stop, *in; int bad, got; } ReaderArg;
 
 static void *reader(void *p) {
     ReaderArg *a = (ReaderArg *)p;
     while (!atomic_load(a->stop)) {
         ModelEntry *e = model_registry_acquire(a->r, "m");
         if (!e) continue;
-        a->got++;
+        if (a->got++ == 0) atomic_fetch_add(a->in, 1);
         for (int k = 0; k < 50; k++)
             if (atomic_load(&fm(e)->magic) != LIVE) a->bad++;
         model_registry_release(e);
@@ -167,15 +168,20 @@ static void test_swap_under_readers(void) {
     TEST_ASSERT(model_registry_init(&r, &k_ops, 0) == MODEL_REG_OK, "init");
     char why[160];
     TEST_ASSERT(model_registry_load(&r, "m", "m:1", 0, why, sizeof(why)) == 0, "load m");
-    atomic_int stop;
+    atomic_int stop, in;
     atomic_init(&stop, 0);
+    atomic_init(&in, 0);
     enum { NR = 4 };
     pthread_t th[NR];
     ReaderArg ra[NR];
     for (int i = 0; i < NR; i++) {
-        ra[i] = (ReaderArg){ &r, &stop, 0, 0 };
+        ra[i] = (ReaderArg){ &r, &stop, &in, 0, 0 };
         pthread_create(&th[i], NULL, reader, &ra[i]);
     }
+    /* The swaps race the readers only once every reader holds the model
+     * now and then: thread start is slow on Windows, where all 300 swaps
+     * once finished before a reader ran. */
+    while (atomic_load(&in) < NR) sched_yield();
     for (int i = 0; i < 300; i++) {
         char path[32];
         snprintf(path, sizeof(path), "m:%d", 2 + i);

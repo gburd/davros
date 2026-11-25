@@ -15,6 +15,7 @@
 /* A rank-1 adapter with only the Q target, every value 0 (F16 zero). */
 static void write_adapter(const char *path, int n_layers, int dim, int hidden) {
     FILE *f = fopen(path, "wb");
+    if (!f) { TEST_ASSERT(0, "write the adapter file"); return; }
     uint32_t hdr[16];
     memset(hdr, 0, sizeof(hdr));
     float alpha = 1.0f;
@@ -30,10 +31,9 @@ static void write_adapter(const char *path, int n_layers, int dim, int hidden) {
 }
 
 static void test_registry(void) {
-    const char *tmp = getenv("TMPDIR");
     char a[512], b[512];
-    snprintf(a, sizeof(a), "%s/davros-lora-a-XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
-    snprintf(b, sizeof(b), "%s/davros-lora-b-XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
+    snprintf(a, sizeof(a), "%s", tn_test_tmp("davros-lora-a-XXXXXX"));
+    snprintf(b, sizeof(b), "%s", tn_test_tmp("davros-lora-b-XXXXXX"));
     int fa = mkstemp(a), fb = mkstemp(b);
     TEST_ASSERT(fa >= 0 && fb >= 0, "temp files");
     close(fa); close(fb);
