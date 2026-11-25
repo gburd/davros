@@ -227,6 +227,35 @@ int placement_pick_pipeline(double c_half, double g_half, double c_full, double 
  * count, or 0 when it holds for none (the split runs serially). */
 int placement_pipe_min(const int *rows, const double *c, const double *g, int n, double margin);
 
+/* Several devices (ROADMAP 5.6, 2026-11-25): the layers of a model over k
+ * devices in a fixed order (part d holds the layers after part d - 1's).
+ * cost[d] is device d's step time for a layer range at the load, cap[d]
+ * the most layers its memory holds. layers[d] gets device d's count (0:
+ * the device is left out), summing to n, chosen to make the largest stage,
+ * max over d of cost[d](layers[d]), as small as it can be: the pipeline's
+ * step. The greedy that adds each layer to the device whose stage stays
+ * the shortest is optimal for that, because every stage cost grows with
+ * its layers (a ranged argument: while the counts are short of an optimum
+ * L*, some device has layers[d] < L*[d], and its next stage is at most the
+ * optimum's). Ties go to the earlier device. Returns 0 with *step the
+ * largest stage (may be NULL), or -1 when the caps hold fewer than n. */
+int placement_split_n(int n, int k, const PlacementCost *cost, const int *cap, int *layers,
+                      double *step);
+
+/* placement_pick_pipeline for k stages: two groups of rows / 2 each, so at
+ * most two stages run at once and a round of two steps takes the longer of
+ * 2 x the largest half stage and the sum of the half stages. half[d] and
+ * full[d]: stage d's seconds at rows / 2 and rows. 1 when the round beats
+ * one serial step, sum(full), by more than margin. k = 2 is
+ * placement_pick_pipeline. */
+int placement_pick_pipeline_n(int k, const double *half, const double *full, double margin);
+
+/* placement_pipe_min for k stages: t[i * k + d] is stage d's seconds at
+ * rows[i] rows (rows doubling from 1). The smallest rows[i] (i >= 1) from
+ * which placement_pick_pipeline_n holds for it and every larger count, or
+ * 0 for none. */
+int placement_pipe_min_n(const int *rows, const double *t, int n, int k, double margin);
+
 /* The margin auto asks of the pipeline over the split run serially. */
 #define PLACEMENT_PIPE_MARGIN 0.03
 

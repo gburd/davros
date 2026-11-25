@@ -629,7 +629,61 @@ static void test_heap_room(void) {
     TEST_ASSERT_EQ(placement_fit_positions(1e9, 2e9, kv, 1, 4096, 256), 0, "weights alone over the room: 0");
 }
 
+/* Several devices (5.6): arnold-like numbers, per layer of SmolLM2-1.7B
+ * at 4 rows: the GTX 1050 Ti on NVK 9 ms a layer + 20 ms, the UHD 630
+ * 14 ms + 10 ms, the CPU 3 ms + 2 ms. */
+static void test_split_n(void) {
+    PlacementCost c[3] = { { 0.009, 0.020 }, { 0.014, 0.010 }, { 0.003, 0.002 } };
+    int cap[3] = { 24, 24, 24 }, l[3];
+    double step = 0;
+    TEST_ASSERT_EQ(placement_split_n(24, 2, c, cap, l, &step), 0, "two GPUs hold 24 layers");
+    /* 14 x 9 + 20 = 146 ms against 10 x 14 + 10 = 150: the best max. */
+    TEST_ASSERT(l[0] == 14 && l[1] == 10, "two GPUs: 14 on the faster per layer, 10 on the other");
+    TEST_ASSERT(fabs(step - 0.150) < 1e-9, "its largest stage");
+    int best = 1000000;
+    for (int a = 0; a <= 24; a++) {
+        double t0 = a ? 20 + 9 * a : 0, t1 = 24 - a ? 10 + 14 * (24 - a) : 0;
+        int m = (int)(t0 > t1 ? t0 : t1);
+        if (m < best) best = m;
+    }
+    TEST_ASSERT_EQ((int)(step * 1000 + 0.5), best, "the greedy finds the exhaustive optimum");
+    cap[0] = 6;
+    TEST_ASSERT_EQ(placement_split_n(24, 2, c, cap, l, &step), 0, "a 6-layer cap");
+    TEST_ASSERT(l[0] == 6 && l[1] == 18, "the capped device is full, the other takes the rest");
+    cap[0] = 6; cap[1] = 6;
+    TEST_ASSERT_EQ(placement_split_n(24, 2, c, cap, l, &step), -1, "12 layers of room for 24: -1");
+    cap[0] = cap[1] = cap[2] = 24;
+    TEST_ASSERT_EQ(placement_split_n(24, 3, c, cap, l, &step), 0, "two GPUs and the CPU");
+    TEST_ASSERT(l[2] > l[0] && l[2] > l[1] && l[0] + l[1] + l[2] == 24,
+                "the fastest device (the CPU here) takes the most layers");
+    /* A device too slow to help is left out. */
+    PlacementCost slow[2] = { { 0.001, 0.0 }, { 0.050, 0.500 } };
+    TEST_ASSERT_EQ(placement_split_n(24, 2, slow, cap, l, &step), 0, "a slow second device");
+    TEST_ASSERT(l[0] == 24 && l[1] == 0, "a device whose one layer costs more than all on the other: 0");
+}
+
+static void test_pick_pipeline_n(void) {
+    /* k = 2 agrees with placement_pick_pipeline. */
+    const double h2[2] = { 0.020, 0.018 }, f2[2] = { 0.022, 0.020 };
+    TEST_ASSERT_EQ(placement_pick_pipeline_n(2, h2, f2, 0.03), placement_pick_pipeline(0.020, 0.018, 0.022, 0.020, 0.03),
+                   "two stages: as placement_pick_pipeline");
+    /* Three equal bandwidth-bound stages: a round is the sum of the halves
+     * (3 x 20 ms) against 3 x 20.5 ms serial: two groups overlap only two
+     * stages at a time, so 3 stages gain less than 2 do. */
+    const double h3[3] = { 0.020, 0.020, 0.020 }, f3[3] = { 0.0205, 0.0205, 0.0205 };
+    TEST_ASSERT(!placement_pick_pipeline_n(3, h3, f3, 0.03), "three stages, half rows nearly as slow: serial");
+    const double f3b[3] = { 0.035, 0.035, 0.035 };
+    TEST_ASSERT(placement_pick_pipeline_n(3, h3, f3b, 0.03), "three stages, rows cost time: the pipeline");
+    const double hz[3] = { 0.020, 0, 0.020 };
+    TEST_ASSERT(!placement_pick_pipeline_n(3, hz, f3b, 0.03), "a failed probe: serial");
+    static const int rows[3] = { 1, 2, 4 };
+    static const double t[9] = { 0.020, 0.020, 0.020, 0.0205, 0.0205, 0.0205, 0.035, 0.035, 0.035 };
+    TEST_ASSERT_EQ(placement_pipe_min_n(rows, t, 3, 3, 0.03), 4, "three stages: the pipeline from 4 requests");
+}
+
 int main(void) {
+    RUN_TEST(test_split_n);
+    RUN_TEST(test_pick_pipeline_n);
     RUN_TEST(test_heap_room);
     RUN_TEST(test_cache);
     RUN_TEST(test_pick_stable);

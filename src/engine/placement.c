@@ -298,3 +298,57 @@ int placement_pick_route_cached(int routes, const PlacementRoute *r, double wake
     if (c == p || (r[c].n == 0 && any_busy)) return p;
     return (r[c].next - r[c].tps) * wake_margin >= r[p].next - r[p].tps ? c : p;
 }
+
+int placement_split_n(int n, int k, const PlacementCost *cost, const int *cap, int *layers,
+                      double *step) {
+    long total = 0;
+    for (int d = 0; d < k; d++) {
+        layers[d] = 0;
+        total += cap[d] > 0 ? cap[d] : 0;
+    }
+    if (step) *step = 0;
+    if (k < 1 || total < n) return -1;
+    /* One layer at a time to the device whose stage stays the shortest. */
+    for (int l = 0; l < n; l++) {
+        int best = -1;
+        double best_t = 0;
+        for (int d = 0; d < k; d++) {
+            if (layers[d] >= cap[d]) continue;
+            double t = cost_at(cost[d], layers[d] + 1);
+            if (best < 0 || t < best_t) {
+                best = d;
+                best_t = t;
+            }
+        }
+        layers[best]++;
+    }
+    double worst = 0;
+    for (int d = 0; d < k; d++) {
+        double t = cost_at(cost[d], layers[d]);
+        if (t > worst) worst = t;
+    }
+    if (step) *step = worst;
+    return 0;
+}
+
+int placement_pick_pipeline_n(int k, const double *half, const double *full, double margin) {
+    double big = 0, sum_half = 0, serial = 0;
+    for (int d = 0; d < k; d++) {
+        if (half[d] <= 0) return 0;
+        if (half[d] > big) big = half[d];
+        sum_half += half[d];
+        serial += full[d];
+    }
+    double round = 2.0 * big > sum_half ? 2.0 * big : sum_half;
+    return k > 1 && round * (1.0 + margin) < serial;
+}
+
+int placement_pipe_min_n(const int *rows, const double *t, int n, int k, double margin) {
+    int min = 0;
+    for (int i = n - 1; i >= 1; i--) {
+        if (!placement_pick_pipeline_n(k, t + (size_t)(i - 1) * (size_t)k, t + (size_t)i * (size_t)k, margin))
+            break;
+        min = rows[i];
+    }
+    return min;
+}
