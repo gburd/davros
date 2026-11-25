@@ -38,7 +38,7 @@
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/forward.h"
 
-#include "ov_ir.h"
+#include "ov/ov_ir.h"
 
 #include <xtc.h>
 

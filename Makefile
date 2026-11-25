@@ -128,7 +128,7 @@ CXXFLAGS ?= $(CXXFLAGS_RELEASE)
 # Source discovery
 # src/gpu/ is the Vulkan module (davros-vulkan.so) and src/cuda/ the CUDA
 # module (davros-cuda.so), never part of the binary.
-SRCS     := $(filter-out src/gpu/% src/cuda/%,$(shell find src -name '*.c' 2>/dev/null))
+SRCS     := $(filter-out src/gpu/% src/cuda/% src/ov/%,$(shell find src -name '*.c' 2>/dev/null))
 CXX_SRCS := $(shell find src -name '*.cpp' 2>/dev/null)
 # The model kernels the forward pass calls directly; they choose their SIMD
 # path at compile time (see "Portable multiversioning" below). Their

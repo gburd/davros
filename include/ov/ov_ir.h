@@ -1,15 +1,17 @@
-#ifndef DAVROS_TOOLS_OV_IR_H
-#define DAVROS_TOOLS_OV_IR_H
+#ifndef DAVROS_OV_OV_IR_H
+#define DAVROS_OV_OV_IR_H
 
 /*
- * tools/ov_ir: writes an OpenVINO IR v11 model into memory, for
+ * ov/ov_ir: writes an OpenVINO IR v11 model into memory, for
  * ov_core_read_model_from_memory_buffer (docs/design/npu-openvino.md). The
- * OpenVINO C API cannot build a graph op by op, so the NPU tools describe
- * their graph here: every node has one output whose element type and static
- * shape the caller states, and constants are copied into one weights buffer
- * that the IR's Const layers point into by offset.
+ * OpenVINO C API cannot build a graph op by op, so the davros-openvino
+ * module and the NPU tools describe their graph here: every node has one
+ * output whose element type and static shape the caller states, and
+ * constants are copied into one weights buffer that the IR's Const layers
+ * point into by offset.
  *
- * Allocation failure aborts the process (these are tools, not the engine).
+ * Allocation failure sets oom; the calls after it do nothing and return a
+ * dummy node, and ovir_finish returns NULL, so a builder checks once.
  */
 
 #include <stddef.h>
@@ -33,6 +35,7 @@ typedef struct {
     size_t    w_n, w_cap;
     OvIrNode *nodes;
     int       n_nodes, nodes_cap;
+    int       oom;      /* an allocation failed: ovir_finish returns NULL */
 } OvIr;
 
 /* A Parameter (a model input) of the given type and shape. Returns its id. */
@@ -61,11 +64,12 @@ int ovir_op(OvIr *ir, const char *type, const char *opset, const char *attrs, in
 /* Marks node `in` as a model output. */
 void ovir_result(OvIr *ir, int in);
 
-/* The finished XML (caller frees) and its length. The weights stay in
+/* The finished XML (caller frees) and its length, or NULL after an
+ * allocation failure. The weights stay in
  * ir->w[0 .. ir->w_n); free them with ovir_free after the model is compiled
  * and no longer read. */
 char *ovir_finish(OvIr *ir, size_t *len);
 
 void ovir_free(OvIr *ir);
 
-#endif /* DAVROS_TOOLS_OV_IR_H */
+#endif /* DAVROS_OV_OV_IR_H */

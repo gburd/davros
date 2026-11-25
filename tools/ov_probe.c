@@ -26,7 +26,7 @@
 #include "math/simd_dispatch.h"
 #include "threading/thread_pool.h"
 
-#include "ov_ir.h"
+#include "ov/ov_ir.h"
 
 #include <xtc.h>
 

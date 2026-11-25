@@ -1,7 +1,7 @@
 /*
- * tools/ov_ir.c: the in-memory OpenVINO IR v11 writer (tools/ov_ir.h).
+ * ov/ov_ir.c: the in-memory OpenVINO IR v11 writer (ov/ov_ir.h).
  */
-#include "ov_ir.h"
+#include "ov/ov_ir.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -11,31 +11,40 @@
 static const char *const ET[] = { "f32", "f16", "i8", "u4", "i64" };
 static const char *const PREC[] = { "FP32", "FP16", "I8", "U4", "I64" };
 
+/* Grows p to hold need elements. NULL (p untouched, still owned by the
+ * caller) when realloc fails. */
 static void *grow(void *p, size_t *cap, size_t need, size_t elem) {
     if (need <= *cap) return p;
     size_t c = *cap ? *cap : 4096;
     while (c < need) c *= 2;
-    p = realloc(p, c * elem);
-    if (!p) { fprintf(stderr, "ov_ir: out of memory\n"); exit(1); }
+    void *q = realloc(p, c * elem);
+    if (!q) return NULL;
     *cap = c;
-    return p;
+    return q;
 }
 
-/* Appends printf output to one of the two XML strings. */
-static void put(char **s, size_t *n, size_t *cap, const char *fmt, ...) {
+/* Appends printf output to one of the two XML strings; on allocation
+ * failure sets *oom and appends nothing. */
+static void put(int *oom, char **s, size_t *n, size_t *cap, const char *fmt, ...) {
     for (;;) {
-        *s = (char *)grow(*s, cap, *n + 256, 1);
+        if (*oom) return;
+        char *g = (char *)grow(*s, cap, *n + 256, 1);
+        if (!g) { *oom = 1; return; }
+        *s = g;
         va_list ap;
         va_start(ap, fmt);
         int k = vsnprintf(*s + *n, *cap - *n, fmt, ap);
         va_end(ap);
-        if (k >= 0 && *n + (size_t)k < *cap) { *n += (size_t)k; return; }
-        *s = (char *)grow(*s, cap, *n + (size_t)k + 1, 1);
+        if (k < 0) { *oom = 1; return; }
+        if (*n + (size_t)k < *cap) { *n += (size_t)k; return; }
+        g = (char *)grow(*s, cap, *n + (size_t)k + 1, 1);
+        if (!g) { *oom = 1; return; }
+        *s = g;
     }
 }
 
-#define PUT_L(ir, ...) put(&(ir)->layers, &(ir)->layers_n, &(ir)->layers_cap, __VA_ARGS__)
-#define PUT_E(ir, ...) put(&(ir)->edges, &(ir)->edges_n, &(ir)->edges_cap, __VA_ARGS__)
+#define PUT_L(ir, ...) put(&(ir)->oom, &(ir)->layers, &(ir)->layers_n, &(ir)->layers_cap, __VA_ARGS__)
+#define PUT_E(ir, ...) put(&(ir)->oom, &(ir)->edges, &(ir)->edges_n, &(ir)->edges_cap, __VA_ARGS__)
 
 static void port(OvIr *ir, int id, OvElem e, int rank, const int64_t *dims) {
     PUT_L(ir, "<port id=\"%d\" precision=\"%s\">", id, PREC[e]);
@@ -43,10 +52,20 @@ static void port(OvIr *ir, int id, OvElem e, int rank, const int64_t *dims) {
     PUT_L(ir, "</port>");
 }
 
+/* A new node's id. After a failure (ir->oom) every call returns node 0,
+ * a dummy, so a builder may keep going and check ovir_finish once. */
 static int new_node(OvIr *ir, OvElem e, int rank, const int64_t *dims, int out_port) {
-    if (rank < 0 || rank > OVIR_MAX_RANK) { fprintf(stderr, "ov_ir: rank %d\n", rank); exit(1); }
+    if (rank < 0 || rank > OVIR_MAX_RANK) ir->oom = 1;
+    if (!ir->nodes) {
+        ir->nodes = (OvIrNode *)calloc(64, sizeof(OvIrNode));
+        if (!ir->nodes) { ir->oom = 1; return 0; }
+        ir->nodes_cap = 64;
+    }
+    if (ir->oom) return 0;
     size_t cap = (size_t)ir->nodes_cap;
-    ir->nodes = (OvIrNode *)grow(ir->nodes, &cap, (size_t)ir->n_nodes + 1, sizeof(OvIrNode));
+    OvIrNode *g = (OvIrNode *)grow(ir->nodes, &cap, (size_t)ir->n_nodes + 1, sizeof(OvIrNode));
+    if (!g) { ir->oom = 1; return 0; }
+    ir->nodes = g;
     ir->nodes_cap = (int)cap;
     OvIrNode *n = &ir->nodes[ir->n_nodes];
     memset(n, 0, sizeof(*n));
@@ -72,7 +91,12 @@ int ovir_const(OvIr *ir, OvElem e, int rank, const int64_t *dims, const void *da
                size_t bytes) {
     /* 64-byte aligned offsets, so every constant starts on a cache line. */
     size_t off = (ir->w_n + 63) & ~(size_t)63;
-    ir->w = (uint8_t *)grow(ir->w, &ir->w_cap, off + bytes, 1);
+    uint8_t *g = ir->oom ? NULL : (uint8_t *)grow(ir->w, &ir->w_cap, off + bytes, 1);
+    if (!g) {
+        ir->oom = 1;
+        return new_node(ir, e, rank, dims, 0);
+    }
+    ir->w = g;
     memset(ir->w + ir->w_n, 0, off - ir->w_n);
     memcpy(ir->w + off, data, bytes);
     ir->w_n = off + bytes;
@@ -131,14 +155,26 @@ void ovir_result(OvIr *ir, int in) {
 char *ovir_finish(OvIr *ir, size_t *len) {
     char *s = NULL;
     size_t n = 0, cap = 0;
-    put(&s, &n, &cap, "<?xml version=\"1.0\"?><net name=\"davros\" version=\"11\"><layers>");
-    s = (char *)grow(s, &cap, n + ir->layers_n + ir->edges_n + 64, 1);
+    int oom = ir->oom;
+    put(&oom, &s, &n, &cap, "<?xml version=\"1.0\"?><net name=\"davros\" version=\"11\"><layers>");
+    char *g = oom ? NULL : (char *)grow(s, &cap, n + ir->layers_n + ir->edges_n + 64, 1);
+    if (!g) {
+        free(s);
+        return NULL;
+    }
+    s = g;
     memcpy(s + n, ir->layers, ir->layers_n);
     n += ir->layers_n;
-    put(&s, &n, &cap, "</layers><edges>");
-    memcpy(s + n, ir->edges, ir->edges_n);
-    n += ir->edges_n;
-    put(&s, &n, &cap, "</edges></net>");
+    put(&oom, &s, &n, &cap, "</layers><edges>");
+    if (!oom) {
+        memcpy(s + n, ir->edges, ir->edges_n);
+        n += ir->edges_n;
+    }
+    put(&oom, &s, &n, &cap, "</edges></net>");
+    if (oom) {
+        free(s);
+        return NULL;
+    }
     *len = n;
     return s;
 }
