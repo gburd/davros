@@ -149,8 +149,8 @@ it. "Not planned" is a decision, not a gap in this list.
 | Apple Metal; AMD HIP/ROCm; Intel SYCL/Level Zero | 5.3, 5.14 |
 | NPUs (Intel OpenVINO, AMD XDNA, Apple ANE) | 5.7 |
 | Several GPUs per model (layers over devices, tensor parallel); multi-host tensor parallel | 5.6 |
-| macOS, FreeBSD, illumos, riscv64 builds | Stage 4 items 1, 2, 4, 5 |
-| GPU paths on Windows and FreeBSD; Windows beyond the CPU with MSVC | Stage 4 items 3, 6 |
+| macOS builds (FreeBSD, illumos and riscv64 done 2026-11-25) | Stage 4 items 1, 5 |
+| CUDA on Windows; the Windows e2e and POSIX-only tests (Vulkan on the Arc and FreeBSD's Radeon done) | Stage 4 items 3, 6 |
 | DeepSeek-V3/R1, Kimi-K2, GLM, Llama 4, Qwen3-Next, Gemma 1/3n/4, PhiMoE, Command-R, OLMo, Granite, Falcon, StarCoder2 | 5.9 (the cannot-run table above names each block) |
 | Mamba hybrids other than Nemotron-H (Falcon-H1, Granite-4, Zamba2, Jamba, RWKV, LFM2) | 5.9 (B17, B18) |
 | XLM-R and other encoders (ModernBERT, rerankers and laya's decision head done 2026-11-25) | 5.13 |
@@ -666,10 +666,21 @@ to follow.
    so ARM is not limited to ternary models. (M)
 2. FreeBSD and Solnix x86-64: feature macros, `gmake`, `-lsocket -lnsl`, the kqueue and event
    ports backends of libxtc. Hosts: nuc (FreeBSD, Radeon Vega M) and lixi (illumos, i9-12900H). (M)
+   (**done 2026-11-25**: plain `gmake` on both; `gmake test` passes 139 binaries on FreeBSD 15.1
+   with clang and ASan and on illumos with gcc under trapping UBSan (illumos gcc has no ASan);
+   every e2e passes, except golden_regression's `/agent` case on FreeBSD, whose libm rounds
+   `expf`/`sinf`/`powf` differently in the last bit and flips a near tie;
+   [report](reports/platforms-2026-11-24.md). Open: libxtc unpoisoning the fiber stack after
+   fault recovery under ASan (three test_server_procs cases skip under ASan on FreeBSD).)
 3. Windows: the thread pool, sockets and process spawn through libxtc (it builds with MinGW
    and MSVC), the console-control shutdown path, and a `CreateProcess` agent sandbox. Hosts:
    wina and wini. (M–L)
 4. riscv64 with RVV kernels for the hot quants. Hosts: rv and lixr (SpacemiT X1/A100). (M)
+   (**done 2026-11-25** on lixr: gcc and clang `make test` pass; RVV 1.0 kernels for Q8_0, Q4_K,
+   Q6_K (bit-identical to scalar) and F16, chosen at run time through riscv_hwprobe; 1.7B decode
+   on 8 cores Q8_0 2.77 to 6.00 tok/s, Q4_K_M 1.98 to 5.92. Open: a vector Q5_0/Q4_0 dot (67% of
+   decode on a `--quantize`d Q4_K_M, whose odd-width rows fall back to Q5_0); vector detection
+   off Linux.)
 5. macOS (arm64 and x86-64): the kqueue backend, the Accelerate-free CPU path, then Metal
    (5.3, 5.14). (M)
 6. Each platform's GPU path: Vulkan on FreeBSD (nuc's Radeon) and Windows (Arc, wini/wixi), CUDA
@@ -678,6 +689,11 @@ to follow.
    148/148 and `test_vk_model` pass, the server answers on the GPU, and SmolLM2-1.7B Q8_0 serves
    154-157 tok/s at c16 against llama.cpp's Vulkan build 138-155. Open: the CPU A/B against
    llama.cpp, the e2e scripts under Git Bash, 28 tests that do not compile on Windows, ARM64.)
+   (**2026-11-25, FreeBSD**: Vulkan on the nuc's Radeon Vega M (Mesa RADV) builds with plain
+   `gmake VULKAN=1`; test_vk_ops, test_vk_model, the server and e2e_gpu_split pass; 1.7B decode
+   GPU 34.4 / CPU 14.3 tok/s on Q8_0 and 40.1 / 24.2 on Q4_K_M. The engine waits for the GPU on
+   its device thread there, because libxtc's `xtc_accel_wait_fence` is Linux-only (a libxtc
+   gap: the sync-file fd is pollable on FreeBSD too).)
 
 Solnix sparcv9 waits on the big-endian decision.
 

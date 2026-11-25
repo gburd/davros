@@ -40,6 +40,11 @@ You need GCC or Clang (with its C++ compiler, for the chat-template parser), mak
 libm. GGUF models need a CPU with at least AVX2 on x86; BitNet runs on any x86-64-v2 CPU. Installer options, manual install and
 `davros config` (saved settings): [docs/INSTALL.md](docs/INSTALL.md).
 
+From source, davros builds and passes its tests on Linux (x86-64, aarch64, and riscv64 with
+vector kernels), FreeBSD 15 (clang, `gmake`; Vulkan through Mesa), illumos (gcc, `gmake`), and
+Windows (MSVC with CMake; Vulkan on Intel Arc, and `--quantize` writes the same bytes as on
+Linux). macOS is not tested yet. Details: [docs/reports/platforms-2026-11-24.md](docs/reports/platforms-2026-11-24.md).
+
 ## Benchmarks
 
 Decode speed in tokens per second, best of 3 runs, temperature 0, nothing else running on the
