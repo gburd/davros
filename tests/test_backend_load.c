@@ -9,8 +9,8 @@
  * davros-fake{abi,size,id}.so, next to this binary; CMake puts them in
  * test-modules/ and sets DAVROS_BACKEND_PATH) are refused with a message
  * naming what differs, and one built with this tree (davros-fakeok.so)
- * loads, and so does one of the oldest ABI the host still loads
- * (davros-fakeold.so), its missing ops absent. The search skips relative DAVROS_BACKEND_PATH entries and goes on
+ * loads, as does one of the oldest ABI the host loads (davros-fakeold.so,
+ * its missing ops absent). The search skips relative DAVROS_BACKEND_PATH entries and goes on
  * past a module that does not load or refuses the host. With a model (DAVROS_TEST_MODEL or
  * models/smollm2-q8_0.gguf), a CPU part holding every layer gives the bits
  * of transformer_forward_multi_ex for the same rows, across two steps that

@@ -347,7 +347,8 @@ static uint64_t fit_key(const DvBackendOps *ops, DvDevice *gd, const DeviceSetup
     tn_bw_cache_cpu_model(model, sizeof(model));
     const TnHardwareProfile *hw = tn_hardware_profile_get();
     /* The CPU's speed depends on its kernels as well as its model. */
-    snprintf(cpu, sizeof(cpu), "%s|%s|cls%d", model, tn_simd_backend_name(), hw ? (int)hw->classifier_fmt : -1);
+    snprintf(cpu, sizeof(cpu), "%s|%s|cls%d", model, tn_simd_backend_name(),
+             hw ? (int)hw->classifier_fmt : -1);
     dv_device_driver(ops, gd, driver, sizeof(driver));
     PlacementKey k = { o->model_id, cpu, ops->device_name(gd), driver, ops->name, o->threads, o->slots,
                        o->rows, o->gpu_layers };
@@ -386,7 +387,8 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
     for (; cp && n < PLACEMENT_PROBE_ROUNDS; n++) {
         PlacementFit r = { o->slots, o->gpu_layers == GPU_LAYERS_UNSET, { 0, 0 }, { 0, 0 }, 1.0, 1.0,
                            data_no_room };
-        if (probe_round(ops, ctx->parts[0], ctx->parts_slots, cp, cfg, rows, n > 0, &r, g[n], c[n]) != 0) break;
+        if (probe_round(ops, ctx->parts[0], ctx->parts_slots, cp, cfg, rows, n > 0, &r, g[n], c[n]) != 0)
+            break;
         f[n] = r;
         printf("[placement] auto: round %d: decode step at 1 and %d rows: GPU %.1f / %.1f ms, CPU %.1f / "
                "%.1f ms; both at once: GPU x%.2f, CPU x%.2f\n", n + 1, rows, g[n][0] * 1e3, g[n][1] * 1e3,
