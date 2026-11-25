@@ -183,17 +183,22 @@ static double probe_step(const DvBackendOps *ops, DvPart *p, int n_slots, int ro
 /* The best of 5 decode steps at `rows` rows, after two warm-ups. The
  * probe writes KV at positions 0..5 of the first slots, which every
  * request overwrites from position 0. */
-static double probe_best(const DvBackendOps *ops, DvPart *p, int n_slots, int rows,
-                         const Config *cfg, int first) {
+static double probe_steps(const DvBackendOps *ops, DvPart *p, int n_slots, int rows, const Config *cfg,
+                          int first, int warm, int timed) {
     double best = 0;
-    /* Two warm-ups: the first builds this row count's pipelines and
-     * buffers, the second lets an idle GPU clock up. */
-    for (int k = 0; k < 2; k++) (void)probe_step(ops, p, n_slots, rows, 0, cfg, first);
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < warm; k++) (void)probe_step(ops, p, n_slots, rows, 0, cfg, first);
+    for (int k = 0; k < timed; k++) {
         double t = probe_step(ops, p, n_slots, rows, 1 + k, cfg, first);
         if (t > 0 && (best == 0 || t < best)) best = t;
     }
     return best;
+}
+
+/* Two warm-ups: the first builds this row count's pipelines and buffers,
+ * the second lets an idle GPU clock up. */
+static double probe_best(const DvBackendOps *ops, DvPart *p, int n_slots, int rows,
+                         const Config *cfg, int first) {
+    return probe_steps(ops, p, n_slots, rows, cfg, first, 2, 5);
 }
 
 /* Data mode's probe: each part's decode step at 1 row and at `rows` rows,
@@ -309,16 +314,21 @@ typedef struct {
 /* One probe round of plan_fit: the GPU part gp and the CPU probe part cp
  * at `rows` rows and at 1, alone, and (rows > 1) both at once, into *f
  * (cost lines and drags) and the raw step seconds g[], c[] ([0] 1 row,
- * [1] `rows`). Returns 0, or -1 when a step failed. */
+ * [1] `rows`). The first round warms up as probe_best does (two steps
+ * untimed, the best of five); a later one finds the pipelines built and
+ * the clocks up and times the best of two. On a UHD 630 with SmolLM2-1.7B
+ * at 16 rows (2.3 s a GPU step) three rounds take about 1.6 times one
+ * round of the first kind. Returns 0, or -1 when a step failed. */
 static int probe_round(const DvBackendOps *ops, DvPart *gp, int gs, DvPart *cp, const Config *cfg,
-                       int rows, PlacementFit *f, double g[2], double c[2]) {
+                       int rows, int later, PlacementFit *f, double g[2], double c[2]) {
     const DvBackendOps *cpu = dv_backend_cpu();
     double both[2] = { 0, 0 };   /* [0] the CPU's step, [1] the GPU's, both running */
+    int warm = later ? 0 : 2, timed = later ? 2 : 5;
     /* R rows first: an idle GPU clocks up on them (probe_parts). */
-    g[1] = probe_best(ops, gp, gs, rows, cfg, 1);
-    g[0] = rows > 1 ? probe_best(ops, gp, gs, 1, cfg, 1) : g[1];
-    c[1] = probe_best(cpu, cp, 1, rows, cfg, 1);
-    c[0] = rows > 1 ? probe_best(cpu, cp, 1, 1, cfg, 1) : c[1];
+    g[1] = probe_steps(ops, gp, gs, rows, cfg, 1, warm, timed);
+    g[0] = rows > 1 ? probe_steps(ops, gp, gs, 1, cfg, 1, warm, timed) : g[1];
+    c[1] = probe_steps(cpu, cp, 1, rows, cfg, 1, warm, timed);
+    c[0] = rows > 1 ? probe_steps(cpu, cp, 1, 1, cfg, 1, warm, timed) : c[1];
     if (!g[0] || !g[1] || !c[0] || !c[1]) return -1;
     const DvBackendOps *po[2] = { cpu, ops };
     DvPart *pa[2] = { cp, gp };
@@ -376,7 +386,7 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
     for (; cp && n < PLACEMENT_PROBE_ROUNDS; n++) {
         PlacementFit r = { o->slots, o->gpu_layers == GPU_LAYERS_UNSET, { 0, 0 }, { 0, 0 }, 1.0, 1.0,
                            data_no_room };
-        if (probe_round(ops, ctx->parts[0], ctx->parts_slots, cp, cfg, rows, &r, g[n], c[n]) != 0) break;
+        if (probe_round(ops, ctx->parts[0], ctx->parts_slots, cp, cfg, rows, n > 0, &r, g[n], c[n]) != 0) break;
         f[n] = r;
         printf("[placement] auto: round %d: decode step at 1 and %d rows: GPU %.1f / %.1f ms, CPU %.1f / "
                "%.1f ms; both at once: GPU x%.2f, CPU x%.2f\n", n + 1, rows, g[n][0] * 1e3, g[n][1] * 1e3,

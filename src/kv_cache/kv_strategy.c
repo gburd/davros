@@ -99,17 +99,17 @@ static long long cgroup_num(const char *dir, const char *file) {
  * that limit long before the host's MemAvailable runs out (2026-11-25:
  * --placement auto in a 16 GB scope on a 62 GB host). */
 static tn_i64 cgroup_room(void) {
-  char rel[512] = "", line[600];
+  char line[512];
+  const char *rel = NULL;
   FILE *f = fopen("/proc/self/cgroup", "r");
   if (!f) return -1;
-  while (fgets(line, sizeof(line), f))
+  while (!rel && fgets(line, sizeof(line), f))
     if (strncmp(line, "0::", 3) == 0) {
-      snprintf(rel, sizeof(rel), "%s", line + 3);
-      rel[strcspn(rel, "\n")] = '\0';
-      break;
+      line[strcspn(line, "\n")] = '\0';
+      rel = line + 3;
     }
   fclose(f);
-  return rel[0] ? tn_cgroup_mem_room("/sys/fs/cgroup", rel) : -1;
+  return rel && rel[0] ? tn_cgroup_mem_room("/sys/fs/cgroup", rel) : -1;
 }
 #endif
 
