@@ -208,6 +208,7 @@ else()
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Wpedantic")
     # Elara Audit: Added OS-level stack protection, PIE, and Fortify Source
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fstack-protector-strong -fPIE")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fPIE")   # chat_template.cpp links into the PIE too
     # -z,relro,-z,now are Linux ld-only; macOS ld ignores / rejects them
     if(NOT APPLE)
         set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -pie -Wl,-z,relro,-z,now")
@@ -896,19 +897,24 @@ if(ENABLE_TESTS)
         davros_add_libxtc(xtc_asan "-g -O1 -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer"
                           "-fsanitize=address -fsanitize=undefined")
     endif()
+    # Always build tests with debug flags for sanitizer coverage. The
+    # build type's flags come first on the command line, so undo the two
+    # that a Release build adds and a test must not have: NDEBUG would
+    # compile every assert() away, and _FORTIFY_SOURCE needs -O.
+    set(TEST_COPTS
+        $<$<NOT:$<C_COMPILER_ID:MSVC>>:-g -O0 -fsanitize=address -fsanitize=undefined -UNDEBUG -U_FORTIFY_SOURCE>
+        $<$<C_COMPILER_ID:MSVC>:/UNDEBUG>)
+    # The library sources compile once for every test, not once per test
+    # (140 tests x 400 sources made the MSVC test build take hours).
+    add_library(davros_testlib OBJECT ${LIB_SOURCES})
+    target_compile_options(davros_testlib PRIVATE ${TEST_COPTS})
+    target_link_libraries(davros_testlib PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads)
     file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "tests/*.c")
     foreach(TEST_SRC ${TEST_SOURCES})
         get_filename_component(TEST_NAME ${TEST_SRC} NAME_WE)
-        add_executable(${TEST_NAME} ${TEST_SRC} ${LIB_SOURCES} ${DAVROS_KCOPY_OBJS})
+        add_executable(${TEST_NAME} ${TEST_SRC} $<TARGET_OBJECTS:davros_testlib> ${DAVROS_KCOPY_OBJS})
         target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
-        # Always build tests with debug flags for sanitizer coverage. The
-        # build type's flags come first on the command line, so undo the two
-        # that a Release build adds and a test must not have: NDEBUG would
-        # compile every assert() away, and _FORTIFY_SOURCE needs -O.
-        target_compile_options(${TEST_NAME} PRIVATE
-            $<$<NOT:$<C_COMPILER_ID:MSVC>>:-g -O0 -fsanitize=address -fsanitize=undefined -UNDEBUG -U_FORTIFY_SOURCE>
-            $<$<C_COMPILER_ID:MSVC>:/UNDEBUG>
-        )
+        target_compile_options(${TEST_NAME} PRIVATE ${TEST_COPTS})
         target_link_options(${TEST_NAME} PRIVATE
             $<$<NOT:$<C_COMPILER_ID:MSVC>>:-fsanitize=address -fsanitize=undefined>
         )
