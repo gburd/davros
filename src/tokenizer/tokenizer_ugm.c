@@ -179,6 +179,11 @@ TernaryError tn_ugm_build(Tokenizer *t, const GGUFHeader *hdr) {
         fprintf(stderr, "[gguf-tok] ERROR: Unigram tokenizer with NFC normalization is not supported\n");
         return TN_ERR_UNSUPPORTED;
     }
+    /* Every code point no piece covers becomes <unk>. */
+    if (t->unk_token_id < 0) {
+        fprintf(stderr, "[gguf-tok] ERROR: Unigram tokenizer without a valid tokenizer.ggml.unknown_token_id\n");
+        return TN_ERR_INVALID_ARGS;
+    }
     struct TnUgm *u = (struct TnUgm *)calloc(1, sizeof(*u));
     if (!u) return TN_ERR_OOM;
     t->ugm = u;

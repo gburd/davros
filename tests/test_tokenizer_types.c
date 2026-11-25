@@ -240,20 +240,20 @@ static int ugm_charsmap(uint8_t *out) {
     return (int)(4 + sizeof(a) + 4);
 }
 
-/* merge_spaces: tokenizer.ggml.remove_extra_whitespaces; bad_map: the
- * charsmap header claims more bytes than it has. */
+/* merge_spaces: tokenizer.ggml.remove_extra_whitespaces; bad_map: 1 = the
+ * charsmap header claims more bytes than it has, 2 = no valid <unk> id. */
 static int load_ugm(Tokenizer *t, const char *model, int merge_spaces, int bad_map) {
     const float sc[] = { 0, 0, 0, 0, -6, -1, -2, -2, -1, -1, -1, -5, -5, -5, -5, 0 };
     const int32_t ty[] = { 3, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4 };
     uint8_t map[1300];
     int nm = ugm_charsmap(map);
-    if (bad_map) map[1] = 0x10;
+    if (bad_map == 1) map[1] = 0x10;
     Buf b = { 0 };
     kv_str(&b, "tokenizer.ggml.model", model);
     kv_strs(&b, "tokenizer.ggml.tokens", UGM_TOKS, 16);
     kv_f32s(&b, "tokenizer.ggml.scores", sc, 16);
     kv_i32s(&b, "tokenizer.ggml.token_type", ty, 16);
-    kv_u32(&b, "tokenizer.ggml.unknown_token_id", U_UNK);
+    kv_u32(&b, "tokenizer.ggml.unknown_token_id", bad_map == 2 ? 999u : (uint32_t)U_UNK);
     kv_bool(&b, "tokenizer.ggml.add_space_prefix", 1);
     kv_bool(&b, "tokenizer.ggml.remove_extra_whitespaces", merge_spaces);
     kv_u8s(&b, "tokenizer.ggml.precompiled_charsmap", map, nm);
@@ -286,6 +286,8 @@ static void test_ugm(void) {
     tokenizer_free(&t);
 
     TEST_ASSERT(!load_ugm(&t, "t5", 1, 1), "a charsmap longer than its data is refused");
+    tokenizer_free(&t);
+    TEST_ASSERT(!load_ugm(&t, "t5", 1, 2), "an unknown token id outside the vocab is refused");
     tokenizer_free(&t);
     TEST_ASSERT(!load_ugm(&t, "rwkv", 1, 0), "an unknown tokenizer model is refused");
     tokenizer_free(&t);

@@ -25,7 +25,8 @@ struct TnUgm;
 
 /* Builds t->ugm from the GGUF metadata (the token types, the charsmap, the
  * whitespace options); t->vocab, t->vocab_scores and t->vocab_size must be
- * set. TN_ERR_INVALID_ARGS for a malformed charsmap, TN_ERR_UNSUPPORTED for
+ * set, and t->unk_token_id a token. TN_ERR_INVALID_ARGS for a malformed
+ * charsmap or no <unk>, TN_ERR_UNSUPPORTED for
  * a normalizer davros does not implement (NFC), TN_ERR_OOM. */
 TernaryError tn_ugm_build(Tokenizer *t, const GGUFHeader *hdr);
 
