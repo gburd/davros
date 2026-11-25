@@ -60,8 +60,8 @@ static inline void rvv_block_sum32(int t, const uint8_t *blk, const int8_t *qa, 
     if (t == RVV_Q8_0) {
         const size_t vl = __riscv_vsetvl_e8m1(32);
         for (size_t j = 0; j < 32; j += vl) {
-            const vint16m2_t p = __riscv_vwmul_vv_i16m2(
-                __riscv_vle8_v_i8m1((const int8_t *)(blk + 2 + j), vl), __riscv_vle8_v_i8m1(qa + j, vl), vl);
+            const vint8m1_t qw = __riscv_vle8_v_i8m1((const int8_t *)(blk + 2 + j), vl);
+            const vint16m2_t p = __riscv_vwmul_vv_i16m2(qw, __riscv_vle8_v_i8m1(qa + j, vl), vl);
             red = __riscv_vwredsum_vs_i16m2_i32m1(p, red, vl);
         }
         __riscv_vse32_v_i32m1(out, red, 1);
@@ -188,10 +188,14 @@ float tn_rvv_dot_q4k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_block
                 for (size_t j = 0, n; j < 32; j += n) {
                     n = __riscv_vsetvl_e8m1(32 - j);
                     const vuint8m1_t q = __riscv_vle8_v_u8m1(qs + g * 32 + j, n);
-                    const vint8m1_t lo = __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vand_vx_u8m1(q, 0x0F, n));
-                    const vint8m1_t hi = __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vsrl_vx_u8m1(q, 4, n));
-                    const vint16m2_t pl = __riscv_vwmul_vv_i16m2(lo, __riscv_vle8_v_i8m1(act->qs + g * 64 + j, n), n);
-                    const vint16m2_t ph = __riscv_vwmul_vv_i16m2(hi, __riscv_vle8_v_i8m1(act->qs + g * 64 + 32 + j, n), n);
+                    const int8_t *al = act->qs + g * 64 + j;
+                    const vint8m1_t lo =
+                        __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vand_vx_u8m1(q, 0x0F, n));
+                    const vint8m1_t hi =
+                        __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vsrl_vx_u8m1(q, 4, n));
+                    const vint16m2_t pl = __riscv_vwmul_vv_i16m2(lo, __riscv_vle8_v_i8m1(al, n), n);
+                    const vint16m2_t ph =
+                        __riscv_vwmul_vv_i16m2(hi, __riscv_vle8_v_i8m1(al + 32, n), n);
                     vacc = __riscv_vwmacc_vx_i32m4_tu(vacc, (int16_t)sc[2 * g], pl, n);
                     vacc = __riscv_vwmacc_vx_i32m4_tu(vacc, (int16_t)sc[2 * g + 1], ph, n);
                 }
@@ -207,7 +211,8 @@ float tn_rvv_dot_q4k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_block
             q4k_rvv_scales(blk + 4, sc, mn);
             int32_t int_min = 0;
             for (int j = 0; j < 8; j++)
-                int_min += (int32_t)mn[j] * ((int32_t)act->bsums[2 * j] + (int32_t)act->bsums[2 * j + 1]);
+                int_min += (int32_t)mn[j] *
+                           ((int32_t)act->bsums[2 * j] + (int32_t)act->bsums[2 * j + 1]);
             uint16_t d_bits, dmin_bits;
             memcpy(&d_bits, blk, 2);
             memcpy(&dmin_bits, blk + 2, 2);
@@ -245,12 +250,16 @@ float tn_rvv_dot_q6k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_block
                     for (int half = 0; half < 2; half++) {
                         const int l0 = 16 * half;
                         vuint8m1_t lo = __riscv_vle8_v_u8m1(ql + l0 + ((part & 1) ? 32 : 0), vl);
-                        lo = part >= 2 ? __riscv_vsrl_vx_u8m1(lo, 4, vl) : __riscv_vand_vx_u8m1(lo, 0x0F, vl);
+                        lo = part >= 2 ? __riscv_vsrl_vx_u8m1(lo, 4, vl)
+                                       : __riscv_vand_vx_u8m1(lo, 0x0F, vl);
                         vuint8m1_t hi = __riscv_vle8_v_u8m1(qh + l0, vl);
                         hi = __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(hi, 2 * part, vl), 3, vl);
-                        const vuint8m1_t u = __riscv_vor_vv_u8m1(lo, __riscv_vsll_vx_u8m1(hi, 4, vl), vl);
-                        const vint8m1_t q = __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(u), 32, vl);
-                        const vint16m2_t p = __riscv_vwmul_vv_i16m2(q, __riscv_vle8_v_i8m1(ah + 32 * part + l0, vl), vl);
+                        const vuint8m1_t u =
+                            __riscv_vor_vv_u8m1(lo, __riscv_vsll_vx_u8m1(hi, 4, vl), vl);
+                        const vint8m1_t q =
+                            __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(u), 32, vl);
+                        const vint8m1_t av = __riscv_vle8_v_i8m1(ah + 32 * part + l0, vl);
+                        const vint16m2_t p = __riscv_vwmul_vv_i16m2(q, av, vl);
                         vacc = __riscv_vwmacc_vx_i32m4(vacc, sc0[8 * h + 2 * part + half], p, vl);
                     }
                 }
@@ -270,61 +279,69 @@ float tn_rvv_dot_q6k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_block
  * sc[sub] * q * a, as matmul_kq.c's q5k_block_dot.  Q4_K's shape with the
  * fifth bit: bit 2g (low half of group g) or 2g + 1 (high half) of qh[i]
  * moved to bit 4.  Bounds: a product is at most 31 * 128 (i16), a lane at
- * most 8 * 63 * 3968 < 2^22 (i32). */
+ * most 8 * 63 * 3968 < 2^22 (i32).  Strips of up to 32 bytes at LMUL 1
+ * (one at VLEN 256). */
 int32_t tn_rvv_q5k_block_dot(const uint8_t *qh, const uint8_t *qs, const uint8_t *sc,
                              const int8_t *a) {
-    const size_t vl = __riscv_vsetvl_e8m2(32);
+    const size_t vl = __riscv_vsetvl_e8m1(32);
     const vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
-    const vuint8m2_t hb = __riscv_vle8_v_u8m2(qh, vl);
-    vint32m8_t vacc = __riscv_vmv_v_x_i32m8(0, vl);
-    for (int g = 0; g < 4; g++) {
-        const vuint8m2_t q = __riscv_vle8_v_u8m2(qs + 32 * g, vl);
-        const vuint8m2_t h0 = __riscv_vsll_vx_u8m2(
-            __riscv_vand_vx_u8m2(__riscv_vsrl_vx_u8m2(hb, 2 * g, vl), 1, vl), 4, vl);
-        const vuint8m2_t h1 = __riscv_vsll_vx_u8m2(
-            __riscv_vand_vx_u8m2(__riscv_vsrl_vx_u8m2(hb, 2 * g + 1, vl), 1, vl), 4, vl);
-        const vuint8m2_t lo = __riscv_vor_vv_u8m2(__riscv_vand_vx_u8m2(q, 0x0F, vl), h0, vl);
-        const vuint8m2_t hi = __riscv_vor_vv_u8m2(__riscv_vsrl_vx_u8m2(q, 4, vl), h1, vl);
-        const vint16m4_t pl = __riscv_vwmul_vv_i16m4(__riscv_vreinterpret_v_u8m2_i8m2(lo),
-                                                     __riscv_vle8_v_i8m2(a + 64 * g, vl), vl);
-        const vint16m4_t ph = __riscv_vwmul_vv_i16m4(__riscv_vreinterpret_v_u8m2_i8m2(hi),
-                                                     __riscv_vle8_v_i8m2(a + 64 * g + 32, vl), vl);
-        vacc = __riscv_vwmacc_vx_i32m8(vacc, (int16_t)sc[2 * g], pl, vl);
-        vacc = __riscv_vwmacc_vx_i32m8(vacc, (int16_t)sc[2 * g + 1], ph, vl);
+    vint32m4_t vacc = __riscv_vmv_v_x_i32m4(0, vl);
+    for (size_t j = 0; j < 32; j += vl) {
+        const vuint8m1_t hb = __riscv_vle8_v_u8m1(qh + j, vl);
+        for (int g = 0; g < 4; g++) {
+            const vuint8m1_t q = __riscv_vle8_v_u8m1(qs + 32 * g + j, vl);
+            const vuint8m1_t h0 = __riscv_vsll_vx_u8m1(
+                __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(hb, 2 * g, vl), 1, vl), 4, vl);
+            const vuint8m1_t h1 = __riscv_vsll_vx_u8m1(
+                __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(hb, 2 * g + 1, vl), 1, vl), 4, vl);
+            const vuint8m1_t lo = __riscv_vor_vv_u8m1(__riscv_vand_vx_u8m1(q, 0x0F, vl), h0, vl);
+            const vuint8m1_t hi = __riscv_vor_vv_u8m1(__riscv_vsrl_vx_u8m1(q, 4, vl), h1, vl);
+            const vint8m1_t al = __riscv_vle8_v_i8m1(a + 64 * g + j, vl);
+            const vint8m1_t ah = __riscv_vle8_v_i8m1(a + 64 * g + 32 + j, vl);
+            const vint16m2_t pl =
+                __riscv_vwmul_vv_i16m2(__riscv_vreinterpret_v_u8m1_i8m1(lo), al, vl);
+            const vint16m2_t ph =
+                __riscv_vwmul_vv_i16m2(__riscv_vreinterpret_v_u8m1_i8m1(hi), ah, vl);
+            vacc = __riscv_vwmacc_vx_i32m4(vacc, (int16_t)sc[2 * g], pl, vl);
+            vacc = __riscv_vwmacc_vx_i32m4(vacc, (int16_t)sc[2 * g + 1], ph, vl);
+        }
     }
-    return __riscv_vmv_x_s_i32m1_i32(__riscv_vredsum_vs_i32m8_i32m1(vacc, zero, vl));
+    return __riscv_vmv_x_s_i32m1_i32(__riscv_vredsum_vs_i32m4_i32m1(vacc, zero, vl));
 }
 
 /* Q3_K / Q2_K block (2026-11-25): the exact sum over 256 elements of
  * s[sub] * u * a, with u the 2-bit code plus 4 * the hmask bit when hm is
  * not NULL (0..7), as matmul_kq.c's q2plane_block_dot.  Each 16-element
- * sub-block is one 16-lane run, so its scale multiplies the run's i16
- * products into the i32 lanes (|u a| <= 7 * 128, |s| <= 32) and one
- * reduction ends the block. */
+ * sub-block is one strip of up to 16 lanes at LMUL 1/2 (one at VLEN 256
+ * and above), so its scale multiplies the strip's i16 products into the
+ * i32 lanes (|u a| <= 7 * 128, |s| <= 32) and one reduction ends the
+ * block.  (Q6_K stays at LMUL 1 with vl 16: at 1/2 it measured slower on
+ * the X100, 7.1 against 7.4 tok/s on SmolLM2-1.7B Q4_K_M.) */
 int32_t tn_rvv_q2plane_block_dot(const uint8_t *qs, const uint8_t *hm, const int *s,
                                  const int8_t *a) {
-    const size_t vl = __riscv_vsetvl_e8m1(16);
+    const size_t vl = __riscv_vsetvl_e8mf2(16);
     const vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
-    vint32m4_t vacc = __riscv_vmv_v_x_i32m4(0, vl);
-    for (int k = 0; k < 2; k++) {
-        const vuint8m1_t hb = hm ? __riscv_vle8_v_u8m1(hm + 16 * k, vl) : __riscv_vmv_v_x_u8m1(0, vl);
+    vint32m2_t vacc = __riscv_vmv_v_x_i32m2(0, vl);
+    for (int i0 = 0; i0 < 32; i0 += (int)vl) {
+        const vuint8mf2_t hb =
+            hm ? __riscv_vle8_v_u8mf2(hm + i0, vl) : __riscv_vmv_v_x_u8mf2(0, vl);
         for (int h = 0; h < 2; h++) {
-            const vuint8m1_t q = __riscv_vle8_v_u8m1(qs + 32 * h + 16 * k, vl);
+            const vuint8mf2_t q = __riscv_vle8_v_u8mf2(qs + 32 * h + i0, vl);
             for (int j = 0; j < 4; j++) {
-                vuint8m1_t u = __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(q, 2 * j, vl), 3, vl);
+                vuint8mf2_t u = __riscv_vand_vx_u8mf2(__riscv_vsrl_vx_u8mf2(q, 2 * j, vl), 3, vl);
                 if (hm) {
-                    const vuint8m1_t bit = __riscv_vand_vx_u8m1(
-                        __riscv_vsrl_vx_u8m1(hb, 4 * h + j, vl), 1, vl);
-                    u = __riscv_vor_vv_u8m1(u, __riscv_vsll_vx_u8m1(bit, 2, vl), vl);
+                    const vuint8mf2_t bit = __riscv_vand_vx_u8mf2(
+                        __riscv_vsrl_vx_u8mf2(hb, 4 * h + j, vl), 1, vl);
+                    u = __riscv_vor_vv_u8mf2(u, __riscv_vsll_vx_u8mf2(bit, 2, vl), vl);
                 }
-                const vint16m2_t p = __riscv_vwmul_vv_i16m2(
-                    __riscv_vreinterpret_v_u8m1_i8m1(u),
-                    __riscv_vle8_v_i8m1(a + 128 * h + 32 * j + 16 * k, vl), vl);
-                vacc = __riscv_vwmacc_vx_i32m4(vacc, (int16_t)s[8 * h + 2 * j + k], p, vl);
+                const vint16m1_t p = __riscv_vwmul_vv_i16m1(
+                    __riscv_vreinterpret_v_u8mf2_i8mf2(u),
+                    __riscv_vle8_v_i8mf2(a + 128 * h + 32 * j + i0, vl), vl);
+                vacc = __riscv_vwmacc_vx_i32m2(vacc, (int16_t)s[8 * h + 2 * j + i0 / 16], p, vl);
             }
         }
     }
-    return __riscv_vmv_x_s_i32m1_i32(__riscv_vredsum_vs_i32m4_i32m1(vacc, zero, vl));
+    return __riscv_vmv_x_s_i32m1_i32(__riscv_vredsum_vs_i32m2_i32m1(vacc, zero, vl));
 }
 
 /* F16 rows x F32 vector: halves widened with vfwcvt (Zvfhmin, exact for
