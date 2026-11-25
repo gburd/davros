@@ -34,6 +34,7 @@
 #include "api/metrics.h"
 #include "api/engine_route.h"
 #include "engine/engine.h"
+#include "engine/placement.h"
 #include "engine/lora_registry.h"
 #include "engine/model_registry.h"
 #include "kv_cache/prefix_cache.h"
@@ -154,6 +155,13 @@ typedef struct {
     int              probe_rows;
     int              parts_slots;  /* KV slots each part was created with (--parallel) */
     int              pipe_min_jobs;  /* layers: active requests from which the pipeline runs (0: from 2) */
+    /* --placement auto with a model that fits the GPU (ROADMAP 3.18): the
+     * stable rule's decision, for /v1/config. auto_decided 0: auto made no
+     * such decision (a fixed --placement, a split, or no GPU). */
+    int              auto_decided;
+    int              auto_cached;    /* the decision came from the placement cache */
+    double           auto_probe_ms;  /* the probe's wall time at this start (0 when cached) */
+    PlacementChoice  auto_choice;
     const DvBackendOps *gpu_ops;
     DvDevice        *gpu_dev;
     DvPart          *gpu_part;

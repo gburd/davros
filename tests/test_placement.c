@@ -4,6 +4,11 @@
  */
 #include "test_harness.h"
 #include "engine/placement.h"
+#include "engine/placement_cache.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include <math.h>
 
@@ -354,7 +359,59 @@ static void test_pick_stable(void) {
     TEST_ASSERT(c.cpu.a < 0 && c.data.a < 0, "no comparison made");
 }
 
+/* The placement cache: a saved decision comes back bit for bit under its
+ * key; another model, driver, thread count or --parallel is another key;
+ * a damaged file is a miss. */
+static void test_cache(void) {
+    PlacementKey k = { 0x1234, "Intel(R) Core(TM) i7-8850H|avx2|cls0", "NVIDIA GeForce GTX 1050 Ti",
+                       "NVK Mesa 25.2 1 api 4206592", "vulkan", 12, 4, 256, -1 };
+    uint64_t key = placement_cache_key(&k);
+    PlacementKey o = k;
+    o.model_id = 0x1235;
+    TEST_ASSERT(placement_cache_key(&o) != key, "another model: another key");
+    o = k; o.driver = "NVK Mesa 25.3 1 api 4206592";
+    TEST_ASSERT(placement_cache_key(&o) != key, "another driver: another key");
+    o = k; o.threads = 8;
+    TEST_ASSERT(placement_cache_key(&o) != key, "another thread count: another key");
+    o = k; o.slots = 16;
+    TEST_ASSERT(placement_cache_key(&o) != key, "another --parallel: another key");
+    o = k; o.device = "NVIDIA GeForce GTX 1050"; o.driver = " Ti NVK Mesa 25.2 1 api 4206592";
+    TEST_ASSERT(placement_cache_key(&o) != key, "a name boundary moved: another key");
+    TEST_ASSERT(placement_cache_key(&k) == key, "the same key twice");
+
+    char dir[600];
+    snprintf(dir, sizeof(dir), "%s", tn_test_tmp("placement-cache"));
+    setenv("DAVROS_CACHE_DIR", dir, 1);
+    char got_dir[1024];
+    TEST_ASSERT(placement_cache_dir(got_dir, sizeof(got_dir)) == 0, "the cache directory is made");
+    PlacementFit nvk = { 4, 1, placement_cost_fit(1, 0.240, 4, 0.5), placement_cost_fit(1, 0.0777, 4, 0.13), 1.0,
+                         1.08 };
+    PlacementFit r[3] = { nvk, nvk, nvk };
+    PlacementEntry e, back;
+    memset(&e, 0, sizeof(e));
+    (void)placement_pick_stable(r, 3, PLACEMENT_DATA_MARGIN, &e.choice);
+    e.t1[0] = 0.0777; e.tn[0] = 0.13; e.t1[1] = 0.240; e.tn[1] = 0.5; e.drag[0] = 1.0; e.drag[1] = 1.08;
+    e.probe_rows = 4;
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/%016llx", got_dir, (unsigned long long)key);
+    remove(path);
+    TEST_ASSERT(placement_cache_load(got_dir, key, &back) == 0, "nothing saved: a miss");
+    TEST_ASSERT(placement_cache_save(got_dir, key, &e) == 0, "saved");
+    memset(&back, 0, sizeof(back));
+    TEST_ASSERT(placement_cache_load(got_dir, key, &back) == 1, "a hit");
+    TEST_ASSERT(memcmp(&back.choice, &e.choice, sizeof(e.choice)) == 0 && back.t1[1] == e.t1[1] &&
+                back.tn[0] == e.tn[0] && back.drag[1] == e.drag[1] && back.probe_rows == 4,
+                "the entry comes back exactly");
+    TEST_ASSERT(placement_cache_load(got_dir, key ^ 1, &back) == 0, "another key: a miss");
+    FILE *f = fopen(path, "w");
+    if (f) { fputs("davros-placement 1 00000000 0 1\n", f); fclose(f); }
+    TEST_ASSERT(placement_cache_load(got_dir, key, &back) == 0, "a truncated file: a miss");
+    remove(path);
+    unsetenv("DAVROS_CACHE_DIR");
+}
+
 int main(void) {
+    RUN_TEST(test_cache);
     RUN_TEST(test_pick_stable);
     RUN_TEST(test_pick_stable_noise);
     RUN_TEST(test_route_step);

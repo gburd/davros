@@ -199,6 +199,10 @@ static void test_placement(void) {
     TEST_ASSERT(parse_args(&args, 5, a1) == TN_OK && strcmp(args.placement, "data") == 0, "--placement data");
     TEST_ASSERT(parse_args(&args, 5, a2) != TN_OK, "--placement rows is refused");
     TEST_ASSERT(parse_args(&args, 3, a3) == TN_OK && args.placement == NULL, "default: auto (NULL)");
+    TEST_ASSERT(!args.placement_reprobe, "default: the cached auto choice is used");
+    char *a4[] = {"prog", "--model", "m.gguf", "--placement-reprobe"};
+    TEST_ASSERT(parse_args(&args, 4, a4) == TN_OK && args.placement_reprobe && args.placement == NULL,
+                "--placement-reprobe");
 }
 
 int main(void) {

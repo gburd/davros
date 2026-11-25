@@ -21,6 +21,9 @@ typedef struct {
     int         slots;          /* --parallel */
     int         rows;           /* rows per step */
     const char *placement;      /* --placement auto|single|data|layers (NULL = auto) */
+    int         reprobe;        /* --placement-reprobe: measure again, replace the cached decision */
+    uint64_t    model_id;       /* the model's content identity (placement cache key; 0: no cache) */
+    int         threads;        /* the CPU thread pool's participants (placement cache key) */
 } DeviceSetupOptions;
 
 /* Opens the device and creates the parts on ctx (part_ops, part_dev, parts,

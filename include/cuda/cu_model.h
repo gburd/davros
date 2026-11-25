@@ -47,6 +47,8 @@ int cu_list_devices(char *buf, size_t cap);
 CuDev *cu_dev_open(int index, char *err, size_t err_cap);
 void cu_dev_close(CuDev *d);
 const char *cu_dev_name(const CuDev *d);
+/* "cuda driver <v> runtime <v> sm_<major><minor>" into buf. */
+void cu_dev_driver(const CuDev *d, char *buf, size_t cap);
 size_t cu_dev_memory(const CuDev *d);
 /* Device time inside steps and the number of steps since the last model
  * was created. */

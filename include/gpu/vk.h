@@ -38,6 +38,9 @@ void   vk_close(VkCtx *c);
 int    vk_runtime_pm_risk(const char *sysfs_root, unsigned domain, unsigned bus, unsigned dev,
                           unsigned fn, char *why, size_t why_cap);
 const char *vk_device_name(const VkCtx *c);
+/* "<driver name> <driver info> <driverVersion> api <apiVersion>" of the
+ * device (VkPhysicalDeviceDriverProperties, Vulkan 1.2) into buf. */
+void   vk_device_driver(const VkCtx *c, char *buf, size_t cap);
 int    vk_is_cpu_device(const VkCtx *c);   /* llvmpipe / SwiftShader */
 uint32_t vk_subgroup_size(const VkCtx *c);
 /* 1 when matmul_cm.comp can run: VK_KHR_cooperative_matrix with 16x16x16

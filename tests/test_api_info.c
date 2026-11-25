@@ -77,6 +77,24 @@ static void test_config_reflects_defaults_and_limits(void) {
                 strstr(jp, "\"note\":\"this model architecture runs one request at a time\""),
                 "parallel fallback: requested vs actual slots and the reason");
     free(jp);
+    /* auto's decision (ROADMAP 3.18): the choice, cache state, medians and
+     * each comparison with the gain it needed. */
+    ctx.auto_decided = 1;
+    ctx.auto_cached = 1;
+    ctx.auto_choice.pick = PLACEMENT_CPU;
+    ctx.auto_choice.rounds = 3;
+    ctx.auto_choice.tps[PLACEMENT_GPU] = 62; ctx.auto_choice.tps[PLACEMENT_CPU] = 138;
+    ctx.auto_choice.tps[PLACEMENT_DATA] = 120;
+    PlacementCmp cpu = { PLACEMENT_CPU, PLACEMENT_GPU, 1.25, 0.5, 0.6, 1 }, none = { -1, -1, 0, 0, 0, 0 };
+    ctx.auto_choice.cpu = cpu;
+    ctx.auto_choice.data = none;
+    char *ja = api_config_json(&ctx);
+    TEST_ASSERT(ja && strstr(ja, "\"auto\":{\"choice\":\"cpu\",\"cached\":true,\"probe_ms\":0,\"rounds\":3,"
+                                 "\"margin\":0.1,\"tok_per_s\":{\"gpu\":62,\"cpu\":138,\"data\":120},"
+                                 "\"comparisons\":[{\"mode\":\"cpu\",\"against\":\"gpu\",\"gain\":1.25,"
+                                 "\"spread\":0.5,\"needed\":0.6,\"taken\":true}]}"),
+                "placement.auto: the decision, its medians and the comparison made");
+    free(ja);
     free(ctx.server_config.ui_title);
     ctx.server_config.ui_title = strdup("davros");
     char *jl = api_config_json(&ctx);

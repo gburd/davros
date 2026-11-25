@@ -1,0 +1,110 @@
+/*
+ * engine/placement_cache.c: see engine/placement_cache.h.
+ */
+#include "engine/placement_cache.h"
+
+#include "kv_cache/kv_disk.h"
+#include "runtime/file_io.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xtc.h>
+#include <xtc_fs.h>
+
+#define PLACEMENT_CACHE_TAG "davros-placement 1"
+
+/* Appends s and its terminating NUL to buf at *len (cut at cap). */
+static void put_str(char *buf, size_t cap, size_t *len, const char *s) {
+    size_t n = strlen(s ? s : "") + 1;
+    if (*len + n > cap) n = cap - *len;
+    memcpy(buf + *len, s ? s : "", n);
+    *len += n;
+}
+
+uint64_t placement_cache_key(const PlacementKey *k) {
+    /* Field by field, strings with their NUL, so no two keys concatenate
+     * to the same bytes and the struct's padding stays out. */
+    char buf[2048];
+    size_t len = 0;
+    int64_t v[5] = { (int64_t)k->model_id, k->threads, k->slots, k->rows, k->gpu_layers };
+    memcpy(buf, v, sizeof(v));
+    len = sizeof(v);
+    put_str(buf, sizeof(buf), &len, k->cpu);
+    put_str(buf, sizeof(buf), &len, k->device);
+    put_str(buf, sizeof(buf), &len, k->driver);
+    put_str(buf, sizeof(buf), &len, k->backend);
+    return kv_disk_file_id(buf, len, len);
+}
+
+int placement_cache_dir(char *buf, size_t cap) {
+    const char *d;
+    int w;
+    if ((d = getenv("DAVROS_CACHE_DIR")) && *d) w = snprintf(buf, cap, "%s/placement", d);
+    else if ((d = getenv("XDG_CACHE_HOME")) && *d) w = snprintf(buf, cap, "%s/davros/placement", d);
+    else if ((d = getenv("HOME")) && *d) w = snprintf(buf, cap, "%s/.cache/davros/placement", d);
+    else return -1;
+    if (w < 0 || (size_t)w >= cap) return -1;
+    /* Each level, as fit_cmd's cache_dir does. */
+    for (char *c = buf + 1; *c; c++) {
+        if (*c != '/') continue;
+        *c = '\0';
+        (void)xtc_fs_mkdir(buf);
+        *c = '/';
+    }
+    (void)xtc_fs_mkdir(buf);
+    return 0;
+}
+
+static int entry_path(char *buf, size_t cap, const char *dir, uint64_t key) {
+    int w = snprintf(buf, cap, "%s/%016" PRIx64, dir, key);
+    return w < 0 || (size_t)w >= cap ? -1 : 0;
+}
+
+/* Doubles go out as C99 hex floats (%a): exact, so a reloaded decision
+ * prints and routes as the measured one did. */
+#define CMP_FMT " %d %d %a %a %a %d"
+#define CMP_OUT(c) (c).a, (c).b, (c).gain, (c).spread, (c).need, (c).won
+#define CMP_IN(c) &(c).a, &(c).b, &(c).gain, &(c).spread, &(c).need, &(c).won
+#define CMP_SCAN " %d %d %la %la %la %d"
+
+int placement_cache_save(const char *dir, uint64_t key, const PlacementEntry *e) {
+    char path[1024], line[1024];
+    if (entry_path(path, sizeof(path), dir, key) != 0) return -1;
+    const PlacementChoice *c = &e->choice;
+    int w = snprintf(line, sizeof(line),
+                     "%s %016" PRIx64 " %d %d %d %a %a %a" CMP_FMT CMP_FMT " %a %a %a %a %a %a %d\n",
+                     PLACEMENT_CACHE_TAG, key, c->pick, c->cpu_rows, c->rounds, c->tps[0], c->tps[1],
+                     c->tps[2], CMP_OUT(c->cpu), CMP_OUT(c->data), e->t1[0], e->tn[0], e->t1[1], e->tn[1],
+                     e->drag[0], e->drag[1], e->probe_rows);
+    if (w < 0 || (size_t)w >= sizeof(line)) return -1;
+    return davros_file_replace(path, line, (size_t)w);
+}
+
+int placement_cache_load(const char *dir, uint64_t key, PlacementEntry *e) {
+    char path[1024], *text = NULL;
+    if (entry_path(path, sizeof(path), dir, key) != 0) return 0;
+    if (davros_file_read(path, 4096, &text, NULL) != 0) return 0;
+    PlacementEntry x;
+    memset(&x, 0, sizeof(x));
+    PlacementChoice *c = &x.choice;
+    char tag[32] = "", ver[8] = "";
+    uint64_t k = 0;
+    int n = sscanf(text, "%31s %7s %" SCNx64 " %d %d %d %la %la %la" CMP_SCAN CMP_SCAN
+                   " %la %la %la %la %la %la %d",
+                   tag, ver, &k, &c->pick, &c->cpu_rows, &c->rounds, &c->tps[0], &c->tps[1], &c->tps[2],
+                   CMP_IN(c->cpu), CMP_IN(c->data), &x.t1[0], &x.tn[0], &x.t1[1], &x.tn[1], &x.drag[0],
+                   &x.drag[1], &x.probe_rows);
+    free(text);
+    char got[48];
+    snprintf(got, sizeof(got), "%s %s", tag, ver);
+    /* Another version, another key, a truncated or edited file: a miss, so
+     * the caller probes and rewrites it. */
+    if (n != 28 || strcmp(got, PLACEMENT_CACHE_TAG) != 0 || k != key || c->pick < PLACEMENT_GPU ||
+        c->pick > PLACEMENT_DATA || x.probe_rows < 1 || !(x.t1[0] > 0) || !(x.tn[0] > 0) ||
+        !(x.t1[1] > 0) || !(x.tn[1] > 0) || !(x.drag[0] >= 1) || !(x.drag[1] >= 1))
+        return 0;
+    *e = x;
+    return 1;
+}

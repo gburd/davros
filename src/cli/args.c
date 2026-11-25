@@ -141,6 +141,10 @@ void print_usage(const char *prog_name) {
     printf("                      alone, or the --gpu-layers split's parts in turn), data\n");
     printf("                      (each device holds the whole model and serves its own\n");
     printf("                      requests), layers (the split as a two-group pipeline).\n");
+    printf("                      auto's choice for a model that fits is cached per model,\n");
+    printf("                      host and --parallel ($XDG_CACHE_HOME/davros/placement).\n");
+    printf("  --placement-reprobe With --placement auto: measure the devices again instead\n");
+    printf("                      of using the cached choice, and cache the new one.\n");
     printf("  --list-devices      List the Vulkan, CUDA and HIP devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");
@@ -689,6 +693,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 fprintf(stderr, "Error: --gpu-layers must be a number of layers (0 or more) or all\n");
                 return TN_ERR_INVALID_CONFIG;
             }
+        } else if (strcmp(argv[i], "--placement-reprobe") == 0) {
+            args->placement_reprobe = true;
         } else if (strcmp(argv[i], "--placement") == 0 && i + 1 < argc) {
             args->placement = argv[++i];
             if (strcmp(args->placement, "auto") != 0 && strcmp(args->placement, "single") != 0 &&

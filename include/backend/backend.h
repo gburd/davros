@@ -44,7 +44,7 @@
  * layout or meaning; a module built for another ABI is refused. The model
  * structs the ops read (Config, TransformerWeights, MoEConfig) change
  * far more often than anyone would bump this: DvBuild covers them. */
-#define DV_BACKEND_ABI 7
+#define DV_BACKEND_ABI 8
 #define DV_BACKEND_ENTRY_SYMBOL "davros_backend_entry"
 
 /* The build a binary or module comes from: the davros version string
@@ -181,6 +181,11 @@ typedef struct {
      * the bits it gets in the smaller step: how far draft rows may grow a
      * decode step without changing its text (ROADMAP 3.18). ABI 7. */
     int         (*same_kernel_rows)(const DvPart *p, int rows);
+
+    /* The device's driver and its version as one line into buf ("" when
+     * there is none, as for the CPU): a driver update changes a device's
+     * speed, so --placement auto's cached decision is keyed by it. ABI 8. */
+    void        (*device_driver)(const DvDevice *d, char *buf, size_t cap);
 } DvBackendOps;
 
 /* The function a module exports under DV_BACKEND_ENTRY_SYMBOL. Returns its

@@ -1521,9 +1521,14 @@ int main(int argc, char **argv) {
          * region per --parallel request on each. */
         if (args.device && strcmp(args.device, "cpu") != 0) {
             int slots = args.parallel > 1 ? args.parallel : 1;
+            /* The model's content identity keys --placement auto's
+             * cached decision (the --kv-disk-dir id, computed here when
+             * that flag did not need it). */
+            uint64_t model_id = kv_weights_id ? kv_weights_id
+                              : src ? src_model_id(src) : kv_disk_file_id(mf.data, mf.size, 4096);
             DeviceSetupOptions dso = { args.device, args.gpu_layers, args.gpu_attention, args.model_path, slots,
                                        args.parallel_batch > slots ? args.parallel_batch : slots,
-                                       args.placement };
+                                       args.placement, args.placement_reprobe, model_id, tp->num_threads };
             if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
         }
 

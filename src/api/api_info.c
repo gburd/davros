@@ -393,7 +393,41 @@ char *api_config_json(const ApiContext *ctx) {
         if (i) jb_raw(&jb, ",");
         jb_str(&jb, strcmp(ctx->part_ops[i]->name, "cpu") == 0 ? "cpu0" : "gpu0");
     }
-    jb_raw(&jb, "]}");
+    jb_raw(&jb, "]");
+    /* auto's decision for a model that fits (ROADMAP 3.18): the medians of
+     * its probe rounds, each comparison and the gain it had to beat. */
+    if (ctx && ctx->auto_decided) {
+        static const char *const mode[3] = { "gpu", "cpu", "data" };
+        const PlacementChoice *c = &ctx->auto_choice;
+        jb_raw(&jb, ","); jb_key(&jb, "auto"); jb_raw(&jb, "{");
+        jb_key(&jb, "choice"); jb_str(&jb, mode[c->pick]);
+        jb_raw(&jb, ","); jb_key(&jb, "cached"); jb_bool(&jb, ctx->auto_cached);
+        jb_raw(&jb, ","); jb_key(&jb, "probe_ms"); jb_num(&jb, ctx->auto_probe_ms);
+        jb_raw(&jb, ","); jb_key(&jb, "rounds"); jb_int(&jb, c->rounds);
+        jb_raw(&jb, ","); jb_key(&jb, "margin"); jb_num(&jb, PLACEMENT_DATA_MARGIN);
+        jb_raw(&jb, ","); jb_key(&jb, "tok_per_s"); jb_raw(&jb, "{");
+        for (int m = 0; m < 3; m++) {
+            if (m) jb_raw(&jb, ",");
+            jb_key(&jb, mode[m]); jb_num(&jb, c->tps[m]);
+        }
+        jb_raw(&jb, "},"); jb_key(&jb, "comparisons"); jb_raw(&jb, "[");
+        const PlacementCmp *cmp[2] = { &c->cpu, &c->data };
+        int first = 1;
+        for (int k = 0; k < 2; k++) {
+            if (cmp[k]->a < 0) continue;
+            if (!first) jb_raw(&jb, ",");
+            first = 0;
+            jb_raw(&jb, "{"); jb_key(&jb, "mode"); jb_str(&jb, mode[cmp[k]->a]);
+            jb_raw(&jb, ","); jb_key(&jb, "against"); jb_str(&jb, mode[cmp[k]->b]);
+            jb_raw(&jb, ","); jb_key(&jb, "gain"); jb_num(&jb, cmp[k]->gain);
+            jb_raw(&jb, ","); jb_key(&jb, "spread"); jb_num(&jb, cmp[k]->spread);
+            jb_raw(&jb, ","); jb_key(&jb, "needed"); jb_num(&jb, cmp[k]->need);
+            jb_raw(&jb, ","); jb_key(&jb, "taken"); jb_bool(&jb, cmp[k]->won);
+            jb_raw(&jb, "}");
+        }
+        jb_raw(&jb, "]}");
+    }
+    jb_raw(&jb, "}");
     /* Recurrent linear-attention state cannot resume from a partial prefix. */
     jb_raw(&jb, ","); jb_key(&jb, "prompt_cache");
     jb_bool(&jb, !(ctx && moe_is_recurrent(ctx->moe_cfg)));

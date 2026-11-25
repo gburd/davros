@@ -272,6 +272,18 @@ void cu_dev_close(CuDev *d) {
 const char *cu_dev_name(const CuDev *d) { return d ? d->name : ""; }
 size_t cu_dev_memory(const CuDev *d) { return d ? d->mem : 0; }
 
+void cu_dev_driver(const CuDev *d, char *buf, size_t cap) {
+    if (!cap) return;
+    buf[0] = '\0';
+    if (!d) return;
+    int drv = 0, rt = 0, major = 0, minor = 0;
+    (void)cudaDriverGetVersion(&drv);
+    (void)cudaRuntimeGetVersion(&rt);
+    (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d->index);
+    (void)cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d->index);
+    snprintf(buf, cap, "cuda driver %d runtime %d sm_%d%d", drv, rt, major, minor);
+}
+
 void cu_dev_busy(const CuDev *d, unsigned long long *busy_ns, unsigned long long *steps) {
     *busy_ns = d ? atomic_load(&((CuDev *)d)->busy_ns) : 0;
     *steps = d ? atomic_load(&((CuDev *)d)->steps) : 0;

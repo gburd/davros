@@ -4,11 +4,15 @@
  */
 #include "cli/device_setup.h"
 #include "engine/placement.h"
+#include "engine/placement_cache.h"
 
 #include "backend/cpu_backend.h"
 #include "distributed/dist_plan.h"
 #include "kv_cache/kv_strategy.h"
+#include "core/bw_cache.h"
+#include "core/hardware_profile.h"
 #include "core/src_tensor.h"
+#include "math/simd_dispatch.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -278,64 +282,154 @@ typedef struct {
     const MoEConfig *mc;       /* the model's, for every DvPartSpec */
 } PartPlan;
 
-/* auto, a model whose weights fit the GPU, its part made (the only part):
- * which devices serve it. Probes the GPU part and a CPU probe part (the
- * whole model with one slot of 64 positions: review F10, no --parallel
- * slots of KV only to measure) at R = min(rows a step, 16, --parallel)
- * rows and at 1, alone and (R > 1) both at once, and asks
- * placement_pick_fit. Leaves the numbers in ctx's probe fields in data
- * mode's part order (CPU first). Logs them and the choice. A probe that
- * fails: PLACEMENT_GPU, with a warning. */
-static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const TransformerWeights *w,
-                    const MoEConfig *mc, const DeviceSetupOptions *o) {
+/* One probe round of plan_fit: the GPU part gp and the CPU probe part cp
+ * at `rows` rows and at 1, alone, and (rows > 1) both at once, into *f
+ * (cost lines and drags) and the raw step seconds g[], c[] ([0] 1 row,
+ * [1] `rows`). Returns 0, or -1 when a step failed. */
+static int probe_round(const DvBackendOps *ops, DvPart *gp, int gs, DvPart *cp, const Config *cfg,
+                       int rows, PlacementFit *f, double g[2], double c[2]) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    double both[2] = { 0, 0 };   /* [0] the CPU's step, [1] the GPU's, both running */
+    /* R rows first: an idle GPU clocks up on them (probe_parts). */
+    g[1] = probe_best(ops, gp, gs, rows, cfg, 1);
+    g[0] = rows > 1 ? probe_best(ops, gp, gs, 1, cfg, 1) : g[1];
+    c[1] = probe_best(cpu, cp, 1, rows, cfg, 1);
+    c[0] = rows > 1 ? probe_best(cpu, cp, 1, 1, cfg, 1) : c[1];
+    if (!g[0] || !g[1] || !c[0] || !c[1]) return -1;
+    const DvBackendOps *po[2] = { cpu, ops };
+    DvPart *pa[2] = { cp, gp };
+    const int ns[2] = { 1, gs };
+    if (rows > 1) probe_concurrent(po, pa, ns, cfg, rows, both);
+    f->gpu = placement_cost_fit(1, g[0], rows, g[1]);
+    f->cpu = placement_cost_fit(1, c[0], rows, c[1]);
+    f->drag_gpu = both[1] > g[1] ? both[1] / g[1] : 1.0;
+    f->drag_cpu = both[0] > c[1] ? both[0] / c[1] : 1.0;
+    return 0;
+}
+
+/* The placement cache's key for this start (engine/placement_cache.h). */
+static uint64_t fit_key(const DvBackendOps *ops, DvDevice *gd, const DeviceSetupOptions *o) {
+    char cpu[256], model[128], driver[512];
+    tn_bw_cache_cpu_model(model, sizeof(model));
+    const TnHardwareProfile *hw = tn_hardware_profile_get();
+    /* The CPU's speed depends on its kernels as well as its model. */
+    snprintf(cpu, sizeof(cpu), "%s|%s|cls%d", model, tn_simd_backend_name(), hw ? (int)hw->classifier_fmt : -1);
+    ops->device_driver(gd, driver, sizeof(driver));
+    PlacementKey k = { o->model_id, cpu, ops->device_name(gd), driver, ops->name, o->threads, o->slots,
+                       o->rows, o->gpu_layers };
+    return placement_cache_key(&k);
+}
+
+/* The rounds' median of each step time and drag into e (data mode's
+ * admission reads them through ctx's probe fields). */
+static void entry_medians(PlacementEntry *e, const double g[][2], const double c[][2],
+                          const PlacementFit *f, int n) {
+    double v[4][PLACEMENT_PROBE_ROUNDS], dg[PLACEMENT_PROBE_ROUNDS], dc[PLACEMENT_PROBE_ROUNDS];
+    for (int r = 0; r < n; r++) {
+        v[0][r] = c[r][0]; v[1][r] = c[r][1]; v[2][r] = g[r][0]; v[3][r] = g[r][1];
+        dg[r] = f[r].drag_gpu; dc[r] = f[r].drag_cpu;
+    }
+    e->t1[0] = placement_median(v[0], n); e->tn[0] = placement_median(v[1], n);
+    e->t1[1] = placement_median(v[2], n); e->tn[1] = placement_median(v[3], n);
+    e->drag[0] = placement_median(dg, n); e->drag[1] = placement_median(dc, n);
+}
+
+/* plan_fit's measurement: PLACEMENT_PROBE_ROUNDS rounds with a CPU probe
+ * part (the whole model with one slot of 64 positions: review F10, no
+ * --parallel slots of KV only to measure), at R rows and at 1, decided by
+ * placement_pick_stable. 0 with *e filled, or -1 with the reason printed
+ * (a part or a step failed). */
+static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const TransformerWeights *w,
+                     const MoEConfig *mc, const DeviceSetupOptions *o, int rows, PlacementEntry *e) {
     const DvBackendOps *cpu = dv_backend_cpu(), *ops = ctx->part_ops[0];
-    DvPart *gp = ctx->parts[0];
-    int gs = ctx->parts_slots, rows = o->rows < 16 ? o->rows : 16;
-    if (rows > o->slots) rows = o->slots;
-    if (rows < 1) rows = 1;
     char err[256] = "";
     DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc };
     DvPart *cp = cpu->part_create(cd, cfg, w, &spec, err, sizeof(err));
-    double g[2] = { 0, 0 }, c[2] = { 0, 0 }, both[2] = { 0, 0 };   /* [0]: 1 row, [1]: R rows */
-    if (cp) {
-        /* R rows first: an idle GPU clocks up on them (probe_parts). */
-        g[1] = probe_best(ops, gp, gs, rows, cfg, 1);
-        g[0] = rows > 1 ? probe_best(ops, gp, gs, 1, cfg, 1) : g[1];
-        c[1] = probe_best(cpu, cp, 1, rows, cfg, 1);
-        c[0] = rows > 1 ? probe_best(cpu, cp, 1, 1, cfg, 1) : c[1];
-        const DvBackendOps *po[2] = { cpu, ops };
-        DvPart *pa[2] = { cp, gp };
-        const int ns[2] = { 1, gs };
-        if (rows > 1 && g[1] > 0 && c[1] > 0) probe_concurrent(po, pa, ns, cfg, rows, both);
-        cpu->part_free(cp);
+    PlacementFit f[PLACEMENT_PROBE_ROUNDS];
+    double g[PLACEMENT_PROBE_ROUNDS][2], c[PLACEMENT_PROBE_ROUNDS][2];
+    int n = 0;
+    for (; cp && n < PLACEMENT_PROBE_ROUNDS; n++) {
+        PlacementFit r = { o->slots, o->gpu_layers == GPU_LAYERS_UNSET, { 0, 0 }, { 0, 0 }, 1.0, 1.0 };
+        if (probe_round(ops, ctx->parts[0], ctx->parts_slots, cp, cfg, rows, &r, g[n], c[n]) != 0) break;
+        f[n] = r;
+        printf("[placement] auto: round %d: decode step at 1 and %d rows: GPU %.1f / %.1f ms, CPU %.1f / "
+               "%.1f ms; both at once: GPU x%.2f, CPU x%.2f\n", n + 1, rows, g[n][0] * 1e3, g[n][1] * 1e3,
+               c[n][0] * 1e3, c[n][1] * 1e3, r.drag_gpu, r.drag_cpu);
     }
-    if (!g[0] || !g[1] || !c[0] || !c[1]) {
+    if (cp) cpu->part_free(cp);
+    if (n < PLACEMENT_PROBE_ROUNDS) {
         fprintf(stderr, "Warning: [placement] auto: could not probe the CPU beside the GPU (%s); the GPU "
                 "alone\n", err[0] ? err : "a probe step failed");
-        return PLACEMENT_GPU;
+        return -1;
     }
-    PlacementFit f = { o->slots, o->gpu_layers == GPU_LAYERS_UNSET, placement_cost_fit(1, g[0], rows, g[1]),
-                       placement_cost_fit(1, c[0], rows, c[1]), both[1] > g[1] ? both[1] / g[1] : 1.0,
-                       both[0] > c[1] ? both[0] / c[1] : 1.0 };
-    double tps[3];
-    int m = 0, pick = placement_pick_fit(&f, PLACEMENT_DATA_MARGIN, tps, &m);
-    ctx->probe_rows = rows;
-    ctx->probe_t1[0] = c[0]; ctx->probe_tn[0] = c[1];
-    ctx->probe_t1[1] = g[0]; ctx->probe_tn[1] = g[1];
-    ctx->probe_drag[0] = f.drag_gpu; ctx->probe_drag[1] = f.drag_cpu;
-    if (rows > 1)
-        printf("[placement] auto: decode step at 1 and %d rows: GPU %.1f / %.1f ms, CPU %.1f / %.1f ms; both "
-               "at once: GPU x%.2f, CPU x%.2f\n", rows, g[0] * 1e3, g[1] * 1e3, c[0] * 1e3, c[1] * 1e3,
-               f.drag_gpu, f.drag_cpu);
-    else
-        printf("[placement] auto: decode step at 1 row: GPU %.1f ms, CPU %.1f ms\n", g[0] * 1e3, c[0] * 1e3);
+    memset(e, 0, sizeof(*e));
+    (void)placement_pick_stable(f, n, PLACEMENT_DATA_MARGIN, &e->choice);
+    entry_medians(e, (const double (*)[2])g, (const double (*)[2])c, f, n);
+    e->probe_rows = rows;
+    return 0;
+}
+
+/* One comparison of the decision, for the log: "<a> <gain>% over <b>
+ * (needs > <need>%)". */
+static void log_cmp(const char *what, const PlacementCmp *c) {
+    static const char *const name[3] = { "the GPU alone", "the CPU alone", "data" };
+    if (c->a < 0) return;
+    printf("[placement] auto: %s: %s %+.1f%% over %s, spread %.1f%%, needs > %.1f%%: %s\n", what,
+           name[c->a], c->gain * 100, name[c->b], c->spread * 100, c->need * 100,
+           c->won ? "taken" : "not taken");
+}
+
+/* auto, a model whose weights fit the GPU, its part made (the only part):
+ * which devices serve it. The decision comes from the placement cache
+ * (engine/placement_cache.h) when it holds one for this model, host and
+ * shape and --placement-reprobe is not given; else from probe_fit, and is
+ * stored. Leaves the numbers in ctx's probe fields in data mode's part
+ * order (CPU first) and the decision in ctx->auto_*. Logs both. A probe
+ * that fails: PLACEMENT_GPU, with a warning. */
+static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const TransformerWeights *w,
+                    const MoEConfig *mc, const DeviceSetupOptions *o) {
+    const DvBackendOps *ops = ctx->part_ops[0];
+    int rows = o->rows < 16 ? o->rows : 16;
+    if (rows > o->slots) rows = o->slots;
+    if (rows < 1) rows = 1;
+    char dir[1024];
+    int have_dir = o->model_id != 0 && placement_cache_dir(dir, sizeof(dir)) == 0;
+    uint64_t key = have_dir ? fit_key(ops, ctx->part_dev[0], o) : 0;
+    PlacementEntry e;
+    double t0 = secs_now();
+    int cached = have_dir && !o->reprobe && placement_cache_load(dir, key, &e);
+    if (!cached && probe_fit(ctx, cd, cfg, w, mc, o, rows, &e) != 0) return PLACEMENT_GPU;
+    double probe_ms = cached ? 0 : (secs_now() - t0) * 1e3;
+    if (!cached && have_dir && placement_cache_save(dir, key, &e) != 0)
+        fprintf(stderr, "Warning: [placement] auto: could not write the decision to %s\n", dir);
+    const PlacementChoice *ch = &e.choice;
+    ctx->probe_rows = e.probe_rows;
+    ctx->probe_t1[0] = e.t1[0]; ctx->probe_tn[0] = e.tn[0];
+    ctx->probe_t1[1] = e.t1[1]; ctx->probe_tn[1] = e.tn[1];
+    ctx->probe_drag[0] = e.drag[0]; ctx->probe_drag[1] = e.drag[1];
+    ctx->auto_decided = 1;
+    ctx->auto_cached = cached;
+    ctx->auto_probe_ms = probe_ms;
+    ctx->auto_choice = *ch;
     static const char *const what[3] = { "the GPU alone", "the CPU alone",
                                          "data (each device serves its own requests)" };
+    if (cached)
+        printf("[placement] auto: decision from the cache (%s/%016llx; --placement-reprobe measures "
+               "again)\n", dir, (unsigned long long)key);
+    else
+        printf("[placement] auto: %d probe rounds in %.1f s\n", ch->rounds, probe_ms / 1e3);
     printf("[placement] auto: at %d request%s the GPU alone gives %.0f tok/s, the CPU alone %.0f", o->slots,
-           o->slots == 1 ? "" : "s", tps[PLACEMENT_GPU], tps[PLACEMENT_CPU]);
-    if (o->slots > 1) printf(", %d on the CPU and %d on the GPU %.0f", m, o->slots - m, tps[PLACEMENT_DATA]);
-    printf(": %s%s\n", what[pick], f.cpu_ok ? "" : " (--gpu-layers given: not the CPU alone)");
-    return pick;
+           o->slots == 1 ? "" : "s", ch->tps[PLACEMENT_GPU], ch->tps[PLACEMENT_CPU]);
+    if (o->slots > 1)
+        printf(", %d on the CPU and %d on the GPU %.0f", ch->cpu_rows, o->slots - ch->cpu_rows,
+               ch->tps[PLACEMENT_DATA]);
+    printf(" (medians)\n");
+    log_cmp("one device", &ch->cpu);
+    log_cmp("both devices", &ch->data);
+    int cpu_ok = o->gpu_layers == GPU_LAYERS_UNSET;
+    printf("[placement] auto: choice: %s%s\n", what[ch->pick], cpu_ok ? "" : " (--gpu-layers given: not the "
+           "CPU alone)");
+    return ch->pick;
 }
 
 /* auto chose data: the CPU's whole-model part, with --parallel slots of

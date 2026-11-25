@@ -620,6 +620,19 @@ void vk_close(VkCtx *c) {
 }
 
 const char *vk_device_name(const VkCtx *c) { return c ? c->props.deviceName : ""; }
+void vk_device_driver(const VkCtx *c, char *buf, size_t cap) {
+    if (!cap) return;
+    buf[0] = '\0';
+    if (!c) return;
+    VkPhysicalDeviceDriverProperties dp;
+    memset(&dp, 0, sizeof(dp));
+    dp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp, { 0 } };
+    vkGetPhysicalDeviceProperties2(c->phys, &p2);
+    snprintf(buf, cap, "%s %s %u api %u", dp.driverName, dp.driverInfo, (unsigned)c->props.driverVersion,
+             (unsigned)c->props.apiVersion);
+}
+
 int vk_is_cpu_device(const VkCtx *c) { return c && c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; }
 uint32_t vk_subgroup_size(const VkCtx *c) { return c ? c->subgroup : 0; }
 int vk_has_coopmat(const VkCtx *c) { return c && c->coopmat; }

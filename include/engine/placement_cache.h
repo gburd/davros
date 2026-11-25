@@ -1,0 +1,66 @@
+#ifndef DAVROS_ENGINE_PLACEMENT_CACHE_H
+#define DAVROS_ENGINE_PLACEMENT_CACHE_H
+
+/*
+ * engine/placement_cache: --placement auto's decision, kept on disk across
+ * restarts (ROADMAP 3.18, 2026-11-25).
+ *
+ * The stable rule (placement_pick_stable) costs several probe rounds at
+ * start-up, and even it can land on either side of a gain that sits on its
+ * band's edge. A restart of the same server on the same host reuses the
+ * decision instead: same choice, same text, no probe. The key is what
+ * changes a device's measured speed or the choice itself: the model's
+ * content (the identity --kv-disk-dir and --fit use), the CPU and each
+ * device's name and driver version, the thread count, --parallel, the rows
+ * a step and --gpu-layers. --placement-reprobe measures again and replaces
+ * the entry.
+ *
+ * One file per key, "<dir>/<16 hex digits of the key>", one line of text:
+ *   davros-placement 1 <key> <pick> <cpu_rows> <tps gpu> <tps cpu> <tps data>
+ *       <cpu gain> <cpu need> <data vs> <data gain> <data need> <rounds> <t1 cpu> <tn cpu>
+ *       <t1 gpu> <tn gpu> <drag gpu> <drag cpu> <probe rows>
+ * dir: $DAVROS_CACHE_DIR/placement, $XDG_CACHE_HOME/davros/placement or
+ * ~/.cache/davros/placement.
+ */
+
+#include "engine/placement.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* What the cache key covers. Strings are copied into the hash, not kept. */
+typedef struct {
+    uint64_t    model_id;     /* kv_disk_file_id of the model file, or src_model_id */
+    const char *cpu;          /* the CPU model name */
+    const char *device;       /* the accelerator's name */
+    const char *driver;       /* its DvBackendOps.device_driver line */
+    const char *backend;      /* "vulkan", "cuda" */
+    int         threads;      /* the CPU thread pool's participants */
+    int         slots;        /* --parallel */
+    int         rows;         /* rows a step */
+    int         gpu_layers;   /* --gpu-layers, or GPU_LAYERS_UNSET */
+} PlacementKey;
+
+/* What the cache keeps: the decision, its comparisons, and the probe
+ * numbers data mode's admission needs (ApiContext's probe fields). */
+typedef struct {
+    PlacementChoice choice;
+    double t1[2], tn[2];      /* step seconds at 1 and probe_rows rows; [0] the CPU, [1] the GPU */
+    double drag[2];           /* [0] how much the CPU slows the GPU, [1] the reverse */
+    int    probe_rows;
+} PlacementEntry;
+
+/* The key's 64-bit hash. */
+uint64_t placement_cache_key(const PlacementKey *k);
+
+/* The cache directory into buf (created, with its parents). 0, or -1 when
+ * there is no home or the directory cannot be made. */
+int placement_cache_dir(char *buf, size_t cap);
+
+/* 1 with *e filled when dir holds a well-formed entry for key, else 0. */
+int placement_cache_load(const char *dir, uint64_t key, PlacementEntry *e);
+
+/* Writes the entry for key (temp file and rename). 0 or -1. */
+int placement_cache_save(const char *dir, uint64_t key, const PlacementEntry *e);
+
+#endif /* DAVROS_ENGINE_PLACEMENT_CACHE_H */
