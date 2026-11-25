@@ -203,7 +203,7 @@ int main(void) {
     RUN_TEST(test_commit_and_release);
     RUN_TEST(test_kv_reserve);
     RUN_TEST(test_collect_eog);
-    char cmd[128];
+    char cmd[600];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
     if (system(cmd) != 0) printf("(cleanup of %s failed)\n", g_dir);
     TEST_SUMMARY();

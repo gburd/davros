@@ -92,7 +92,9 @@ echo "--- /agent: one round, the text master's agent loop wrote ---"
 out=$(printf '/agent The capital of France is\n/quit\n' |
       $BIN --model "$MODEL" --max-tokens 16 --temperature 0 --threads 4 --no-update-check 2>/dev/null |
       sed -n 's/^> //p' | head -1)
-check_contains "/agent round" "$out" "the city of Paris, a city of 2."
+# The words after "a city of" are a near tie that libm (FreeBSD) and the
+# exp polynomial (AVX-512) flip, so the check stops before them.
+check_contains "/agent round" "$out" "the city of Paris, a city of"
 
 echo "--- the runtime starts before the bandwidth probe uses its blocking pool ---"
 # A probe that used the pool first fixed its size, so DAVROS_BLOCKING_POOL
