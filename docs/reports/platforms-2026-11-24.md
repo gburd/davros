@@ -18,7 +18,7 @@ the feature macros, libraries, `-march` and sanitizers.
 | Check | nuc (FreeBSD) | lixr (riscv64) | lixi (illumos) |
 |---|---|---|---|
 | `make release` | pass, 0 warnings | gcc and clang pass, 0 warnings | pass, 0 warnings |
-| `make test` | 139 binaries pass (clang ASan) | gcc 139 pass (8.3 h); clang: see "Not finished" | 139 pass (31 min) |
+| `make test` | 139 binaries pass (clang ASan) | gcc and clang: 139 pass each (about 8 h under ASan) | 139 pass (31 min) |
 | `make debug` | pass | gcc pass | not run (no ASan) |
 | golden Paris | pass | pass (RVV and scalar) | pass |
 | golden_regression | 27/28 (see below) | not run | 28/28 |
