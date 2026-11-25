@@ -11,12 +11,15 @@
 #include "test_harness.h"
 #include "core/f16.h"
 #include "math/batched_matmul.h"
+#include "math/gemm_tiled.h"
+#include "threading/thread_pool.h"
 #include "math/parallel_matmul.h"
 #include "math/matmul_f16.h"
 #include "math/ternary_matmul_packed.h"
 #include "math/simd_dispatch.h"
 #include "core/unpack.h"
 #include "core/weights.h"
+#include "math/elementwise.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -264,6 +267,61 @@ static void test_batch_single_token_edge_case(void) {
     free(packed);
 }
 
+/* ── Tiled GEMM (8+ tokens): the same bits as one tn_vec_dot per pair ─────
+ * The CPU backend promises a row the same bits at any row count, so the
+ * tiled path must sum each pair as tn_vec_dot does. n = 83 runs the SIMD
+ * loop and a scalar tail; d = 13 and 11 tokens leave partial tiles; 70
+ * rows with a 3-thread pool give several row blocks. */
+#if TN_HAS_AVX2
+extern float vec_dot_avx2(const float *a, const float *b, int n);
+#endif
+
+static int tiled_case(int n, int d, int n_tokens, ThreadPool *tp, int f16) {
+    tn_u16 *w16 = (tn_u16 *)malloc((size_t)n * d * sizeof(tn_u16));
+    float *w32 = (float *)malloc((size_t)n * d * sizeof(float));
+    float *x = (float *)malloc((size_t)n_tokens * n * sizeof(float));
+    float *got = (float *)malloc((size_t)n_tokens * d * sizeof(float));
+    float *want = (float *)malloc((size_t)n_tokens * d * sizeof(float));
+    fill_f16_safe(w16, n * d, 4242);
+    for (int i = 0; i < n * d; i++) w32[i] = tn_f16_to_f32(w16[i]);
+    fill_floats(x, n_tokens * n, 4343);
+    if (f16) tn_matmul_f16_batch(got, x, w16, n, d, n_tokens, tp);
+    else     tn_matmul_f32_batch(got, x, w32, n, d, n_tokens, tp);
+    for (int t = 0; t < n_tokens; t++)
+        for (int i = 0; i < d; i++)
+            want[(size_t)t * d + i] = tn_vec_dot(w32 + (size_t)i * n, x + (size_t)t * n, n);
+    int same = memcmp(got, want, (size_t)n_tokens * d * sizeof(float)) == 0;
+    free(w16); free(w32); free(x); free(got); free(want);
+    return same;
+}
+
+static void test_tiled_gemm_same_bits(void) {
+    ThreadPool *tp = threadpool_create(3);
+    int ok = 1;
+    for (int f16 = 0; f16 < 2; f16++) {
+        ok &= tiled_case(83, 13, 11, NULL, f16);
+        ok &= tiled_case(83, 70, 8, tp, f16);
+        ok &= tiled_case(64, 70, 37, tp, f16);
+        ok &= tiled_case(5, 9, 9, NULL, f16);
+    }
+    TEST_ASSERT(ok, "F16/F32 batched matmul, 8+ tokens: same bits as tn_vec_dot per pair");
+    /* The tiled kernel must have run, or the comparison proved nothing. */
+#if TN_HAS_AVX2
+    if (tn_vec_dot == vec_dot_avx2) {
+#elif TN_HAS_NEON
+    if (tn_vec_dot == vec_dot) {
+#else
+    if (0) {
+#endif
+        float w[16] = { 1 }, x[8 * 16] = { 0 }, out[8];
+        TEST_ASSERT(tn_gemm_tiled_f32(out, x, w, 16, 1, 8, NULL) == 1,
+                    "the tiled kernel runs at 8 tokens on this build");
+        TEST_ASSERT(tn_gemm_tiled_f32(out, x, w, 16, 1, 7, NULL) == 0,
+                    "and leaves 7 tokens to the row kernel");
+    }
+    if (tp) threadpool_destroy(tp);
+}
+
 int main(void) {
     /* The 2026-09-24 SIMD rewrite of the batched kernels routes their
      * per-token dot products through tn_vec_dot (math/simd_dispatch.h), a
@@ -279,5 +337,6 @@ int main(void) {
     RUN_TEST(test_i8_batch_matches_single);
     RUN_TEST(test_i4_batch_matches_single);
     RUN_TEST(test_batch_single_token_edge_case);
+    RUN_TEST(test_tiled_gemm_same_bits);
     TEST_SUMMARY();
 }

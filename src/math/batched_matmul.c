@@ -1,4 +1,5 @@
 #include "math/batched_matmul.h"
+#include "math/gemm_tiled.h"
 #include "core/unpack.h"
 #include "math/simd_dispatch.h"
 #include "core/platform.h"
@@ -113,6 +114,7 @@ static void matmul_f32_batch_task(void *arg, int thread_id, int start, int end) 
 
 void tn_matmul_f32_batch(float *out, const float *x, const float *w,
                          int n, int d, int n_tokens, ThreadPool *tp) {
+    if (tn_gemm_tiled_f32(out, x, w, n, d, n_tokens, tp)) return;
     F32BatchArgs args = { out, x, w, n, d, n_tokens };
     if (!tp) { matmul_f32_batch_task(&args, 0, 0, d); return; }
     threadpool_dispatch(tp, matmul_f32_batch_task, &args, d);
