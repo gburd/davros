@@ -161,9 +161,8 @@ static void one_model(VkCtx *vk, const char *path, ThreadPool *tp) {
     const EncoderWeights *cw = &ref.ew;   /* the CPU reference's */
     char err[256] = "", msg[256];
     VkEnc *ge = vk_enc_create(vk, ew, err, sizeof(err));
-    snprintf(msg, sizeof(msg), "%s: upload the encoder (%s)", path, ge ? "ok" : err);
-    TEST_ASSERT(ge != NULL, msg);
-    if (!ge) { ref_free(&ref); loaded_model_free(&M); return; }
+    TEST_ASSERT(ge != NULL, "upload the encoder");
+    if (!ge) { printf("  %s: %s\n", path, err); ref_free(&ref); loaded_model_free(&M); return; }
     printf("  %s: %d layers, dim %d, device %.1f MB\n", path, ew->n_layers, ew->dim,
            (double)vk_enc_device_bytes(ge) / 1e6);
     const int f32 = ew->layers[0].q.type == WEIGHT_TYPE_F32;
