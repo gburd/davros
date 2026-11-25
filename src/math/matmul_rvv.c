@@ -42,9 +42,14 @@
  * deferred form decodes SmolLM2-1.7B Q4_0 at 7.2 tok/s instead of 5.1. */
 #define RVV_CHUNK 8
 
+/* The 32-element dots share one row loop keyed by type; always inlined so
+ * each dot gets its own copy with the type a constant, at -O0 too (the
+ * sanitizer test build, where a called form ran 2.2x master's dot). */
+#define RVV_INLINE static inline __attribute__((always_inline))
+
 enum { RVV_Q4_0, RVV_Q4_1, RVV_Q5_0, RVV_Q5_1, RVV_Q8_0 };
 
-static inline float rvv_f16_at(const uint8_t *p) {
+RVV_INLINE float rvv_f16_at(const uint8_t *p) {
     uint16_t h;
     memcpy(&h, p, 2);
     return tn_f16_to_f32(h);
@@ -55,7 +60,7 @@ static inline float rvv_f16_at(const uint8_t *p) {
  * strips of up to 16 lanes of each half at LMUL 1/2 (one strip each at
  * VLEN 256, two at VLEN 128); a strip's i16 products (both halves summed:
  * at most 2 * 31 * 128) widen into the running reduction. */
-static inline void rvv_block_sum32(int t, const uint8_t *blk, const int8_t *qa, int32_t *out) {
+RVV_INLINE void rvv_block_sum32(int t, const uint8_t *blk, const int8_t *qa, int32_t *out) {
     vint32m1_t red = __riscv_vmv_v_x_i32m1(0, 1);
     if (t == RVV_Q8_0) {
         const size_t vl = __riscv_vsetvl_e8m1(32);
@@ -100,7 +105,7 @@ static inline void rvv_block_sum32(int t, const uint8_t *blk, const int8_t *qa, 
  * a time, then each block's float update in q8_0_act.c's form and order
  * (Q8_0: fmaf; the others: sum += dw * da * si, plus the Q4_1/Q5_1 min
  * term m * s in a sum of its own). */
-static inline float rvv_row_q8a(int t, size_t bb, const uint8_t *row, const TnQ8_0ActBlock *a,
+RVV_INLINE float rvv_row_q8a(int t, size_t bb, const uint8_t *row, const TnQ8_0ActBlock *a,
                                 int n_blocks) {
     int32_t si[RVV_CHUNK];
     float sum = 0.0f, mins = 0.0f;
