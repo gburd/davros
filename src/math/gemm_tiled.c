@@ -11,8 +11,9 @@
  * weight load feeds TN FMAs and one activation load feeds TM.
  *
  * Summation order. Each accumulator is the one tn_vec_dot() keeps for that
- * pair (AVX2: one 8-lane chain; NEON: two 4-lane chains), reduced by the
- * same horizontal add and finished by the same scalar tail, so the result
+ * pair (AVX2: one 8-lane chain; NEON: two 4-lane chains; AVX-512: a
+ * 16-lane chain and an 8-lane step), reduced by the same horizontal adds
+ * and finished by the same scalar tail, so the result
  * has the same bits as tn_vec_dot(w row, x row). The tiling only changes
  * which pairs run side by side, never the order within a pair.
  *
@@ -43,9 +44,16 @@
 #if TN_HAS_AVX2
 extern float vec_dot_avx2(const float *a, const float *b, int n);
 #endif
+#if TN_HAS_AVX512
+extern float vec_dot_avx512(const float *a, const float *b, int n);
+#endif
 
-/* The tiled path's order is tn_vec_dot's only for the form it mirrors. */
-static int gt_matches_vec_dot(void) {
+/* Which tile sums a pair in tn_vec_dot's order: 1 the 8-lane AVX2 or the
+ * NEON form, 2 the AVX-512 form, 0 none (the caller keeps its kernel). */
+static int gt_form(void) {
+#if TN_HAS_AVX512
+    if (tn_vec_dot == vec_dot_avx512) return 2;
+#endif
 #if TN_HAS_AVX2
     return tn_vec_dot == vec_dot_avx2;
 #else
@@ -127,6 +135,48 @@ static inline void gt_tile(float *out, size_t ld, const float *const w[GT_TM],
         }
 }
 
+#if TN_HAS_AVX512
+/* gt_tile in vec_dot_avx512's order: a 16-lane chain reduced by
+ * _mm512_reduce_add_ps, then at most one 8-lane step whose horizontal sum
+ * is added even when the step does not run (as vec_dot_avx512 adds its
+ * zero acc8), then the scalar tail. */
+static inline void gt_tile512(float *out, size_t ld, const float *const w[GT_TM],
+                              const float *const x[GT_TN], int rm, int rn, int n) {
+    float r[GT_TN][GT_TM];
+    int j = 0;
+    __m512 acc[GT_TN][GT_TM];
+    for (int t = 0; t < GT_TN; t++)
+        for (int i = 0; i < GT_TM; i++) acc[t][i] = _mm512_setzero_ps();
+    for (; j + 15 < n; j += 16) {
+        __m512 xv[GT_TN];
+        for (int t = 0; t < GT_TN; t++) xv[t] = _mm512_loadu_ps(x[t] + j);
+        for (int i = 0; i < GT_TM; i++) {
+            const __m512 wv = _mm512_loadu_ps(w[i] + j);
+            for (int t = 0; t < GT_TN; t++) acc[t][i] = _mm512_fmadd_ps(wv, xv[t], acc[t][i]);
+        }
+    }
+    /* After the 16-lane loop at most one 8-lane step is left (n - j < 16). */
+    const int j8 = j + 8 <= n ? j : -1;
+    if (j8 >= 0) j += 8;
+    for (int t = 0; t < GT_TN; t++)
+        for (int i = 0; i < GT_TM; i++) {
+            r[t][i] = _mm512_reduce_add_ps(acc[t][i]);
+            __m256 a8 = _mm256_setzero_ps();
+            if (j8 >= 0)
+                a8 = _mm256_fmadd_ps(_mm256_loadu_ps(w[i] + j8), _mm256_loadu_ps(x[t] + j8), a8);
+            const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(a8), _mm256_extractf128_ps(a8, 1));
+            const __m128 s2 = _mm_add_ps(s4, _mm_movehdup_ps(s4));
+            r[t][i] += _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)));
+        }
+    for (int t = 0; t < rn; t++)
+        for (int i = 0; i < rm; i++) {
+            float s = r[t][i];
+            for (int k = j; k < n; k++) s += w[i][k] * x[t][k];
+            out[(size_t)t * ld + i] = s;
+        }
+}
+#endif
+
 typedef struct {
     float          *out;
     const float    *x;
@@ -134,6 +184,7 @@ typedef struct {
     const tn_u16   *w16;    /* F16 weights, or NULL */
     float          *scratch;   /* [threads][rb][n] F32 rows (F16 only) */
     int n, d, n_tokens, rb, tb;
+    int form;               /* gt_form() */
 } GemmArgs;
 
 /* count F16 weights as F32 into dst (exact, as every conversion here). */
@@ -174,7 +225,11 @@ static void gemm_task(void *arg, int thread_id, int start, int end) {
                     const int rn = t1 - t < GT_TN ? t1 - t : GT_TN;
                     const float *xp[GT_TN];
                     for (int q = 0; q < GT_TN; q++) xp[q] = a->x + (size_t)(t + (q < rn ? q : 0)) * n;
-                    gt_tile(a->out + (size_t)t * a->d + i, (size_t)a->d, wp, xp, rm, rn, n);
+                    float *o = a->out + (size_t)t * a->d + i;
+#if TN_HAS_AVX512
+                    if (a->form == 2) { gt_tile512(o, (size_t)a->d, wp, xp, rm, rn, n); continue; }
+#endif
+                    gt_tile(o, (size_t)a->d, wp, xp, rm, rn, n);
                 }
             }
         }
@@ -182,8 +237,8 @@ static void gemm_task(void *arg, int thread_id, int start, int end) {
 }
 
 static int gt_run(GemmArgs *a, ThreadPool *tp) {
-    if (a->n_tokens < TN_GEMM_TILED_MIN_TOKENS || a->n < 1 || a->d < 1 || !gt_matches_vec_dot())
-        return 0;
+    a->form = gt_form();
+    if (a->n_tokens < TN_GEMM_TILED_MIN_TOKENS || a->n < 1 || a->d < 1 || !a->form) return 0;
     const int threads = tp && tp->num_threads > 1 ? tp->num_threads : 1;
     a->rb = gt_row_block(a->n, a->d, threads);
     a->tb = gt_token_block(a->n);
@@ -202,13 +257,13 @@ static int gt_run(GemmArgs *a, ThreadPool *tp) {
 
 int tn_gemm_tiled_f32(float *out, const float *x, const float *w,
                       int n, int d, int n_tokens, ThreadPool *tp) {
-    GemmArgs a = { out, x, w, NULL, NULL, n, d, n_tokens, 0, 0 };
+    GemmArgs a = { out, x, w, NULL, NULL, n, d, n_tokens, 0, 0, 0 };
     return gt_run(&a, tp);
 }
 
 int tn_gemm_tiled_f16(float *out, const float *x, const tn_u16 *w,
                       int n, int d, int n_tokens, ThreadPool *tp) {
-    GemmArgs a = { out, x, NULL, w, NULL, n, d, n_tokens, 0, 0 };
+    GemmArgs a = { out, x, NULL, w, NULL, n, d, n_tokens, 0, 0, 0 };
     return gt_run(&a, tp);
 }
 

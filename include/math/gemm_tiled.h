@@ -16,7 +16,7 @@
  * same bits as from the row-at-a-time kernels at any token count: the CPU
  * backend promises that (cpu_backend.c cpu_same_kernel_rows). The tiled
  * path therefore runs only where tn_vec_dot() is the form it mirrors
- * (vec_dot_avx2 on x86, the NEON vec_dot on aarch64).
+ * (vec_dot_avx2 or vec_dot_avx512 on x86, the NEON vec_dot on aarch64).
  */
 
 #include "core/platform.h"

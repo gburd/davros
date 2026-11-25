@@ -276,6 +276,9 @@ static void test_batch_single_token_edge_case(void) {
 #if TN_HAS_AVX2
 extern float vec_dot_avx2(const float *a, const float *b, int n);
 #endif
+#if TN_HAS_AVX512
+extern float vec_dot_avx512(const float *a, const float *b, int n);
+#endif
 
 static int tiled_case(int n, int d, int n_tokens, ThreadPool *tp, int f16) {
     tn_u16 *w16 = (tn_u16 *)malloc((size_t)n * d * sizeof(tn_u16));
@@ -312,16 +315,21 @@ static void test_tiled_gemm_same_bits(void) {
         ok &= tiled_case(83, 70, 8, tp, f16);
         ok &= tiled_case(64, 70, 37, tp, f16);
         ok &= tiled_case(5, 9, 9, NULL, f16);
+        ok &= tiled_case(93, 12, 9, NULL, f16);   /* AVX-512: 16-lane loop, one 8-lane step, tail */
+        ok &= tiled_case(40, 12, 9, tp, f16);
     }
     TEST_ASSERT(ok, "F16/F32 batched matmul, 8+ tokens: same bits as tn_vec_dot per pair");
     /* The tiled kernel must have run, or the comparison proved nothing. */
-#if TN_HAS_AVX2
-    if (tn_vec_dot == vec_dot_avx2) {
-#elif TN_HAS_NEON
-    if (tn_vec_dot == vec_dot) {
-#else
-    if (0) {
+    int tiled_form = 0;
+#if TN_HAS_AVX512
+    tiled_form |= tn_vec_dot == vec_dot_avx512;
 #endif
+#if TN_HAS_AVX2
+    tiled_form |= tn_vec_dot == vec_dot_avx2;
+#elif TN_HAS_NEON
+    tiled_form |= tn_vec_dot == vec_dot;
+#endif
+    if (tiled_form) {
         float w[16] = { 1 }, x[8 * 16] = { 0 }, out[8];
         TEST_ASSERT(tn_gemm_tiled_f32(out, x, w, 16, 1, 8, NULL) == 1,
                     "the tiled kernel runs at 8 tokens on this build");

@@ -108,9 +108,10 @@
 - Why: the w4-enc review traced F16/F32 rerank at 2.5-3x llama.cpp to the row-at-a-time batched
   kernels (two loads per FMA); after the GEMM, a profile put the remaining gap in single-threaded
   activations (bge GELU 703 of 1030 ms) and LayerNorm.
-- Not covered: AVX-512 builds and `--simd scalar` keep the row kernel (no AVX-512 host to test a
-  tiled form that matches `vec_dot_avx512`); fewer than 8 rows keep it too (measured mixed on
-  wixa, 0.56-1.55x); decoder embedding models still run one input per pass.
+  An AVX-512 tile (`gt_tile512`) follows `vec_dot_avx512`'s order (16-lane chain, one 8-lane
+  step, tail), tested on the t4's Xeon 8259CL.
+- Not covered: `--simd scalar` keeps the row kernel; fewer than 8 rows keep it too (measured
+  mixed on wixa, 0.56-1.55x); decoder embedding models still run one input per pass.
 - Verified: test_batched_matmul (bits against `tn_vec_dot` per pair, plus a double-sum
   tolerance), test_gguf_loader_checks 169/169 (batched embeddings equal one at a time within
   1e-5); e2e_encoders 9/9 with the same max diffs from llama.cpp; nuc A/B 6 rounds against
