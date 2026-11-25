@@ -210,6 +210,20 @@
   defined. Build the lowest architecture a module claims (README: 7.0) when its kernels gain an
   architecture guard.
 
+### 2026-11-25 — the cu_attention_rows run split also flips greedy text across groupings on the T4
+
+- e2e_multi_gpu's pipeline comparison failed on two T4s (1 of 8 replies) inside the
+  7-row bound of the 2026-11-24 entry on e2e_gpu_split. It is not the device list: master gives the same with one T4
+  split with the CPU (`--device cuda:0 --gpu-layers 12 --parallel 8 --max-batched-tokens 7`,
+  1 of 8 replies in each of two runs). `cu_attention_rows` takes a prompt's runs of 4 or more
+  rows and rounds differently from `cu_attention`, and the pipeline's half groups cut a prompt
+  into other runs than the serial steps. With `DAVROS_CU_ATTN_ROWS=0` both agree.
+- Fix: the test compares with `DAVROS_CU_ATTN_ROWS=0` on CUDA. Not fixed in the kernel: making
+  the prompt-run kernel round as the one-row kernel does would cost its speed.
+- Prevention: `same_kernel_rows` bounds draft rows of one decode step; a test that compares
+  groupings of prompts also changes the prompt chunks, which no row bound covers. Compare
+  groupings only with every row on one kernel, or compare against the same grouping.
+
 ### 2026-11-25 — AVX-512 SiLU returned -0 for inputs of 88.38 and more
 
 - wip/w5-cudaver: test_cu_model on Qwen3-0.6B Q8_0 failed on the T4 host (Xeon 8259CL, AVX-512):
