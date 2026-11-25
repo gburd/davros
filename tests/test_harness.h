@@ -6,6 +6,8 @@
 #include <math.h>
 #include <string.h>
 #include "core/compat.h"   /* setenv, mkdtemp, ... on MSVC */
+#include <xtc.h>
+#include <xtc_fs.h>
 
 /* Not every test TU uses all three counters (e.g. audit-style files with
  * their own custom pass/fail output) — marked unused since this header
@@ -36,6 +38,26 @@ static const char *tn_test_tmp(const char *name) {
 #endif
     snprintf(b, sizeof(bufs[0]), "%s/%s", d && *d ? d : "/tmp", name);
     return b;
+}
+
+/* tn_test_rmtree(dir): removes a scratch directory a test made and
+ * everything under it (xtc_fs, so it works where there is no rm(1)).
+ * Returns 0, or -1 when something could not be removed. */
+static int tn_test_rmtree(const char *dir) TN_TEST_UNUSED;
+static int tn_test_rmtree(const char *dir) {
+    xtc_fs_dir_t *d = NULL;
+    if (xtc_fs_dir_open(dir, &d) != XTC_OK) return xtc_fs_unlink(dir) == XTC_OK ? 0 : -1;
+    int rc = 0;
+    const char *name = NULL;
+    while (xtc_fs_dir_next(d, &name) == XTC_OK && name) {
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/%s", dir, name);
+        xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+        if (xtc_fs_stat(p, &st) == XTC_OK && st.is_dir) rc |= tn_test_rmtree(p);
+        else if (xtc_fs_unlink(p) != XTC_OK) rc = -1;
+    }
+    xtc_fs_dir_close(d);
+    return xtc_fs_rmdir(dir) == XTC_OK && rc == 0 ? 0 : -1;
 }
 
 #define TEST_ASSERT(cond, msg) do { \

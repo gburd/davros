@@ -29,6 +29,12 @@ int davros_file_read_fd(int fd, size_t max_bytes, char **out, size_t *len);
  * the rename holds. Returns 0, or -1 with the temp file removed. */
 int davros_file_replace(const char *path, const void *data, size_t len);
 
+/* Creates path's missing parent directories, mode 0700 on POSIX (they may
+ * hold an API key); '/' and, on Windows, '\\' separate the parts. Errors
+ * are ignored: a later open of path reports a directory that could not be
+ * made. */
+void davros_mkdir_parents(const char *path);
+
 /* Makes a rename into path's directory durable (fsyncs path's parent
  * directory; POSIX only, a no-op elsewhere). 0, or -1 when the directory
  * could not be opened or synced; callers treat -1 as weaker durability,

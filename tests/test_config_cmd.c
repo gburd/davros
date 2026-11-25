@@ -53,9 +53,7 @@ static void test_wizard_save(void) {
     fclose(in);
     fclose(out);
     davros_config_free(&c);
-    char cmd[600];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
-    if (system(cmd) != 0) printf("(cleanup failed)\n");
+    if (tn_test_rmtree(dir) != 0) printf("(cleanup failed)\n");
 }
 
 static void test_wizard_cancel_and_eof(void) {
@@ -105,10 +103,11 @@ static void test_sha256_vectors(void) {
     for (size_t i = 0; m[i]; i++) sha256_update(&s, m + i, 1);   /* byte-at-a-time path */
     sha256_final(&s, d); sha256_to_hex(d, hex);
     TEST_ASSERT(strcmp(hex, two) == 0, "sha256(two-block message, byte by byte)");
-    FILE *f = fopen("/tmp/davros_sha_test.bin", "wb");
+    const char *shaf = tn_test_tmp("davros_sha_test.bin");
+    FILE *f = fopen(shaf, "wb");
     if (f) { fputs("abc", f); fclose(f); }
-    TEST_ASSERT(sha256_file_hex("/tmp/davros_sha_test.bin", hex) == 0 && strcmp(hex, abc) == 0, "sha256 of a file");
-    remove("/tmp/davros_sha_test.bin");
+    TEST_ASSERT(sha256_file_hex(shaf, hex) == 0 && strcmp(hex, abc) == 0, "sha256 of a file");
+    remove(shaf);
     TEST_ASSERT(sha256_file_hex("/nonexistent/x", hex) != 0, "missing file reported");
 }
 
@@ -123,7 +122,8 @@ static void test_catalog(void) {
                     "each starter model has an https URL, a SHA-256 and a file name");
     TEST_ASSERT(davros_model_recommend(cat, n, 64.0) == n - 1, "plenty of memory: the largest");
     TEST_ASSERT(davros_model_recommend(cat, n, 0.1) == 0, "almost no memory: the smallest");
-    FILE *f = fopen("/tmp/davros_cat_test.txt", "w");
+    const char *catf = tn_test_tmp("davros_cat_test.txt");
+    FILE *f = fopen(catf, "w");
     if (f) {
         fputs("# my catalog\n"
               "mine | My Model | 1234 | 1 | AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA | https://example.com/m.gguf | Mine.\n"
@@ -131,13 +131,13 @@ static void test_catalog(void) {
               "plain | Plain http | 1 | 1 | AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA | http://example.com/p.gguf | Bad.\n", f);
         fclose(f);
     }
-    setenv("DAVROS_MODEL_CATALOG", "/tmp/davros_cat_test.txt", 1);
+    setenv("DAVROS_MODEL_CATALOG", catf, 1);
     n = davros_model_catalog(cat, DAVROS_CATALOG_MAX, &src);
     TEST_ASSERT(n == 1 && strcmp(cat[0].id, "mine") == 0 && cat[0].bytes == 1234, "file replaces the list; invalid rows skipped");
     TEST_ASSERT(n == 1 && strcmp(cat[0].sha256, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == 0, "hash lower-cased");
     TEST_ASSERT(n == 1 && strcmp(cat[0].file, "mine-m.gguf") == 0, "file name prefixed with the id");
     unsetenv("DAVROS_MODEL_CATALOG");
-    remove("/tmp/davros_cat_test.txt");
+    remove(catf);
 }
 
 static int g_downloads;

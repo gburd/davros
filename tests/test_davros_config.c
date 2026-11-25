@@ -107,9 +107,7 @@ static void test_round_trip_and_save(void) {
     char missing[600];
     snprintf(missing, sizeof(missing), "%s/none.toml", dir);
     TEST_ASSERT(davros_config_load(&d, missing, NULL) == 0, "missing file is not an error");
-    char cmd[600];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
-    if (system(cmd) != 0) printf("(cleanup failed)\n");
+    if (tn_test_rmtree(dir) != 0) printf("(cleanup failed)\n");
     davros_config_free(&c);
     davros_config_free(&d);
 }
@@ -147,6 +145,17 @@ static void test_env_and_path(void) {
     setenv("XDG_CONFIG_HOME", "/cfg", 1);
     TEST_ASSERT(davros_config_path(p, sizeof(p)) == 0 && strcmp(p, "/cfg/davros/config.toml") == 0, "XDG");
     unsetenv("XDG_CONFIG_HOME");
+#if defined(_WIN32)
+    /* Windows has no HOME unless a shell sets one: %APPDATA% then. */
+    const char *home = getenv("HOME");
+    char saved_home[512] = "";
+    if (home) snprintf(saved_home, sizeof(saved_home), "%s", home);
+    unsetenv("HOME");
+    setenv("APPDATA", "C:/Users/u/AppData/Roaming", 1);
+    TEST_ASSERT(davros_config_path(p, sizeof(p)) == 0 &&
+                strcmp(p, "C:/Users/u/AppData/Roaming/davros/config.toml") == 0, "APPDATA without HOME");
+    if (saved_home[0]) setenv("HOME", saved_home, 1);
+#endif
     davros_config_free(&c);
 }
 

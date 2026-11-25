@@ -6,6 +6,7 @@
 #include "reasoning/best_of.h"     /* BEST_OF_N_MAX, shared with parse_args */
 #include "api/server_config.h"   /* DAVROS_PARALLEL_* bounds shared with parse_args */
 #include "distributed/dist_plan.h" /* DIST_RETRY_S_MAX */
+#include "runtime/file_io.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -13,10 +14,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if TN_POSIX
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 /* ── schema ───────────────────────────────────────────────────────────────
  * Settings worth persisting; each key is the CLI flag without "--", so the
@@ -139,6 +136,9 @@ int davros_config_path(char *buf, size_t n) {
     if ((d = getenv("DAVROS_CONFIG")) && *d) w = snprintf(buf, n, "%s", d);
     else if ((d = getenv("XDG_CONFIG_HOME")) && *d) w = snprintf(buf, n, "%s/davros/config.toml", d);
     else if ((d = getenv("HOME")) && *d) w = snprintf(buf, n, "%s/.config/davros/config.toml", d);
+#if defined(_WIN32)
+    else if ((d = getenv("APPDATA")) && *d) w = snprintf(buf, n, "%s/davros/config.toml", d);
+#endif
     else return -1;
     return (w < 0 || (size_t)w >= n) ? -1 : 0;
 }
@@ -470,54 +470,23 @@ fail:
     return NULL;
 }
 
-#if TN_POSIX
-static void mkdir_parents(const char *path) {
-    char tmp[1024];
-    snprintf(tmp, sizeof(tmp), "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = '\0';
-        mkdir(tmp, 0700);
-        *p = '/';
-    }
-}
-#endif
-
 void davros_config_mkdir_parents(const char *path) {
-#if TN_POSIX
-    if (path) mkdir_parents(path);
-#else
-    (void)path;
-#endif
+    davros_mkdir_parents(path);
 }
 
 int davros_config_save(const DavrosConfig *c, const char *path) {
     if (!c || !path) return -1;
     char *text = davros_config_format(c);
     if (!text) return -1;
-#if TN_POSIX
-    mkdir_parents(path);
-#endif
-    /* A temp file of its own: with a fixed "<path>.tmp", two writers (the
-     * server and `davros config set`, or two servers on one file) wrote the
-     * same temp file and one could rename the other's half-written one into
-     * place (2026-11-12). mkstemp creates it 0600 (it may hold an API key). */
-    char tmp[1100];
-    FILE *f = NULL;
-#if TN_POSIX
-    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
-    int fd = mkstemp(tmp);
-    if (fd >= 0 && !(f = fdopen(fd, "wb"))) { close(fd); remove(tmp); }
-#else
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    f = fopen(tmp, "wb");
-#endif
-    if (!f) { free(text); return -1; }
-    int ok = fputs(text, f) >= 0;
-    ok = (fclose(f) == 0) && ok;
+    davros_mkdir_parents(path);
+    /* A temp file of its own renamed over path (davros_file_replace): with a
+     * fixed "<path>.tmp", two writers (the server and `davros config set`,
+     * or two servers on one file) wrote the same temp file and one could
+     * rename the other's half-written one into place (2026-11-12). The temp
+     * file is 0600 on POSIX (it may hold an API key). */
+    int rc = davros_file_replace(path, text, strlen(text));
     free(text);
-    if (!ok || rename(tmp, path) != 0) { remove(tmp); return -1; }
-    return 0;
+    return rc;
 }
 
 /* ── environment + argv ───────────────────────────────────────────────── */

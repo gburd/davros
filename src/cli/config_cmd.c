@@ -7,8 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "kv_cache/kv_strategy.h"
+#include <xtc.h>
+#include <xtc_fs.h>
 #if TN_POSIX
-#include <dirent.h>
 #include <spawn.h>
 #include <unistd.h>
 extern char **environ;
@@ -63,23 +64,21 @@ static int cmd_list(const DavrosConfig *c, int all) {
     return 0;
 }
 
-#if TN_POSIX
 static int scan_models(const char *const *dirs, char found[][1024], int maxn) {
     int n = 0;
     for (int d = 0; dirs && dirs[d] && n < maxn; d++) {
-        DIR *dp = opendir(dirs[d]);
-        if (!dp) continue;
-        struct dirent *de;
-        while ((de = readdir(dp)) && n < maxn) {
-            size_t l = strlen(de->d_name);
-            if (l > 5 && strcmp(de->d_name + l - 5, ".gguf") == 0)
-                snprintf(found[n++], 1024, "%s/%s", dirs[d], de->d_name);
+        xtc_fs_dir_t *dp = NULL;
+        if (xtc_fs_dir_open(dirs[d], &dp) != XTC_OK) continue;
+        const char *name = NULL;
+        while (n < maxn && xtc_fs_dir_next(dp, &name) == XTC_OK && name) {
+            size_t l = strlen(name);
+            if (l > 5 && strcmp(name + l - 5, ".gguf") == 0)
+                snprintf(found[n++], 1024, "%s/%s", dirs[d], name);
         }
-        closedir(dp);
+        xtc_fs_dir_close(dp);
     }
     return n;
 }
-#endif
 
 /* Reads one line; returns 0 on EOF. Trailing newline stripped. */
 static int read_line(FILE *in, char *buf, size_t n) {
@@ -186,13 +185,8 @@ static int yes(const char *line, int dflt) {
 /* Step 1: model. Lists found files, then starter downloads; Enter keeps the
  * current model or takes the suggestion. Returns 0 on EOF. */
 static int ask_model(DavrosConfig *c, FILE *in, FILE *out, DavrosWizardOpts *o) {
-#if TN_POSIX
     static char found[32][1024];
     int nf = scan_models(o->model_dirs, found, 32);
-#else
-    static char found[1][1024];
-    int nf = 0;
-#endif
     int nc = o->catalog ? o->n_catalog : 0;
     int rec = nc > 0 ? davros_model_recommend(o->catalog, nc, o->free_ram_gb > 0 ? o->free_ram_gb : 1e9) : -1;
     explain(out, 0);

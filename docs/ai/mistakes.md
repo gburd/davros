@@ -382,6 +382,19 @@
   still failed the next one, 3 of 3 runs. A retry window equal to the other side's release
   timeout ties: give each attempt its own time, and make the default window outlast the release.
 
+### 2026-11-25 — config and cache saves were POSIX-only, so Windows could not save a config
+
+- `davros_config_save`, `tn_bw_cache_save` and `update_cache_save` each had their own
+  `mkdir_parents` under `#if TN_POSIX` and wrote a temp file then `rename()`d it. On Windows
+  the parents were never made, and the CRT's `rename()` fails when the target exists, so the
+  first save into a fresh profile and every later save failed; `test_davros_config` then
+  dereferenced the missing file (SegFault), and `davros_config_path` returned -1 without `HOME`.
+- Fix: one `davros_mkdir_parents` in runtime/file_io (both separators on Windows) and every
+  save through `davros_file_replace` (xtc_fs_rename replaces on Windows with MoveFileEx);
+  `%APPDATA%` / `%LOCALAPPDATA%` when `HOME` is unset. The wizard's model scan uses xtc_fs_dir.
+- Prevention: a file write goes through runtime/file_io, not `fopen` + `rename`; a
+  `#if TN_POSIX` around a save is a Windows bug unless the `#else` does the same job.
+
 ### 2026-11-24 — e2e_gpu_split assumed 16 invariant rows on CUDA for every weight type
 
 - The trellis L4 run saw `E2E_DEVICE=cuda tests/e2e_gpu_split.sh` fail in 1-2 of 3 runs on a

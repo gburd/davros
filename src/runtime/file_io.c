@@ -52,6 +52,30 @@ int davros_file_read(const char *path, size_t max_bytes, char **out, size_t *len
     return rc;
 }
 
+#if defined(_WIN32)
+#include <direct.h>
+static int is_sep(char c) { return c == '/' || c == '\\'; }
+static void mkdir_private(const char *p) { (void)_mkdir(p); }
+#else
+#include <sys/stat.h>
+static int is_sep(char c) { return c == '/'; }
+/* shortcut: mkdir(2), since xtc_fs_mkdir has no mode (0755); use it once
+ * it takes one. */
+static void mkdir_private(const char *p) { (void)mkdir(p, 0700); }
+#endif
+
+void davros_mkdir_parents(const char *path) {
+    char tmp[1100];
+    if (!path || (size_t)snprintf(tmp, sizeof(tmp), "%s", path) >= sizeof(tmp)) return;
+    for (char *p = tmp + 1; *p; p++) {
+        if (!is_sep(*p)) continue;
+        char c = *p;
+        *p = '\0';
+        mkdir_private(tmp);   /* "C:" or an existing directory fails harmlessly */
+        *p = c;
+    }
+}
+
 /* Makes a rename into path's directory durable: without it a power loss
  * can bring the old file back. POSIX only; Windows has no directory
  * handle to sync, and NTFS journals the rename.

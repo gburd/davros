@@ -274,8 +274,6 @@ int main(void) {
     RUN_TEST(test_validation_and_env);
     RUN_TEST(test_check_and_cache);
     RUN_TEST(test_cli_checker);
-    char cmd[300];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
-    if (system(cmd) != 0) { /* best effort */ }
+    if (tn_test_rmtree(g_dir) != 0) { /* best effort */ }
     TEST_SUMMARY();
 }

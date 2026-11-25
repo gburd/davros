@@ -2,6 +2,7 @@
 #include "update/semver.h"
 #include "api/json_fields.h"
 #include "core/platform.h"
+#include "runtime/file_io.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -196,6 +197,10 @@ int update_cache_path(const UpdateOptions *o, char *buf, size_t n) {
     if (d && *d) { snprintf(buf, n, "%s/davros/update-check", d); return 0; }
     d = getenv("HOME");
     if (d && *d) { snprintf(buf, n, "%s/.cache/davros/update-check", d); return 0; }
+#if defined(_WIN32)
+    d = getenv("LOCALAPPDATA");
+    if (d && *d) { snprintf(buf, n, "%s/davros/cache/update-check", d); return 0; }
+#endif
     return -1;
 }
 
@@ -223,19 +228,6 @@ int update_cache_load(const char *path, UpdateInfo *out) {
     return ok ? 0 : -1;
 }
 
-#if TN_POSIX
-static void mkdir_parents(const char *path) {
-    char tmp[512];
-    copy_str(tmp, sizeof(tmp), path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = '\0';
-        mkdir(tmp, 0700);
-        *p = '/';
-    }
-}
-#endif
-
 static void sanitize_line(char *dst, size_t n, const char *src) {
     size_t i = 0;
     for (; src && *src && i + 1 < n; src++)
@@ -245,33 +237,21 @@ static void sanitize_line(char *dst, size_t n, const char *src) {
 
 int update_cache_save(const char *path, const UpdateInfo *in) {
     if (!path || !in) return -1;
-#if TN_POSIX
-    mkdir_parents(path);
-#endif
-    /* A temp file of its own, not "<path>.tmp": the CLI and a server can
-     * save the cache at once (see davros_config_save, 2026-11-12). */
-    char tmp[600];
-    FILE *f = NULL;
-#if TN_POSIX
-    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
-    int fd = mkstemp(tmp);
-    if (fd >= 0 && !(f = fdopen(fd, "w"))) { close(fd); remove(tmp); }
-#else
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    f = fopen(tmp, "w");
-#endif
-    if (!f) return -1;
-    char latest[64], url[256], pub[32], err[96], repo[128];
+    char latest[64], url[256], pub[32], err[96], repo[128], text[1024];
     sanitize_line(latest, sizeof(latest), in->latest);
     sanitize_line(url, sizeof(url), in->url);
     sanitize_line(pub, sizeof(pub), in->published);
     sanitize_line(err, sizeof(err), in->error);
     sanitize_line(repo, sizeof(repo), in->repo);
-    fprintf(f, "checked_at=%lld\nlatest=%s\nurl=%s\npublished=%s\nprerelease=%d\nchannel=%d\nrepo=%s\nerror=%s\n",
-            in->checked_at, latest, url, pub, in->latest_prerelease, in->channel, repo, err);
-    int bad = ferror(f);
-    if (fclose(f) != 0 || bad) { remove(tmp); return -1; }
-    return rename(tmp, path) == 0 ? 0 : -1; /* atomic replace: readers never see a torn file */
+    int n = snprintf(text, sizeof(text),
+                     "checked_at=%lld\nlatest=%s\nurl=%s\npublished=%s\nprerelease=%d\nchannel=%d\nrepo=%s\nerror=%s\n",
+                     in->checked_at, latest, url, pub, in->latest_prerelease, in->channel, repo, err);
+    if (n < 0 || (size_t)n >= sizeof(text)) return -1;
+    davros_mkdir_parents(path);
+    /* A temp file of its own renamed over path, so the CLI and a server can
+     * save the cache at once and a reader never sees a torn file (see
+     * davros_config_save, 2026-11-12). */
+    return davros_file_replace(path, text, (size_t)n);
 }
 
 /* ---- transport ----------------------------------------------------------- */
