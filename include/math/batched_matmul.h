@@ -53,7 +53,9 @@ void tn_ternary_matmul_packed_batch(float *out, const float *x, const tn_u8 *pac
                                      int n, int d, float scale, int n_tokens, ThreadPool *tp);
 
 /**
- * F16 dense batched matmul.
+ * F16 dense batched matmul. From TN_GEMM_TILED_MIN_TOKENS tokens on AVX2 and
+ * NEON it runs the register-tiled GEMM (math/gemm_tiled.h), with the same
+ * bits as the row-at-a-time kernel; the F32 one below does the same.
  */
 void tn_matmul_f16_batch(float *out, const float *x, const tn_u16 *w,
                           int n, int d, int n_tokens, ThreadPool *tp);

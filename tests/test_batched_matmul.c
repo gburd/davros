@@ -269,7 +269,8 @@ static void test_batch_single_token_edge_case(void) {
 
 /* ── Tiled GEMM (8+ tokens): the same bits as one tn_vec_dot per pair ─────
  * The CPU backend promises a row the same bits at any row count, so the
- * tiled path must sum each pair as tn_vec_dot does. n = 83 runs the SIMD
+ * tiled path must sum each pair as tn_vec_dot does: bits, not a tolerance.
+ * A tolerance check against a double sum guards both. n = 83 runs the SIMD
  * loop and a scalar tail; d = 13 and 11 tokens leave partial tiles; 70
  * rows with a 3-thread pool give several row blocks. */
 #if TN_HAS_AVX2
@@ -291,6 +292,14 @@ static int tiled_case(int n, int d, int n_tokens, ThreadPool *tp, int f16) {
         for (int i = 0; i < d; i++)
             want[(size_t)t * d + i] = tn_vec_dot(w32 + (size_t)i * n, x + (size_t)t * n, n);
     int same = memcmp(got, want, (size_t)n_tokens * d * sizeof(float)) == 0;
+    /* And near a double-precision scalar sum, so the row path and the
+     * tiled one cannot agree on a wrong answer. */
+    for (int t = 0; same && t < n_tokens; t++)
+        for (int i = 0; same && i < d; i++) {
+            double ref = 0.0;
+            for (int j = 0; j < n; j++) ref += (double)w32[(size_t)i * n + j] * x[(size_t)t * n + j];
+            same = fabs((double)got[(size_t)t * d + i] - ref) <= TOL * (fabs(ref) + 1.0);
+        }
     free(w16); free(w32); free(x); free(got); free(want);
     return same;
 }

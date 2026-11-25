@@ -95,6 +95,27 @@
   1.52 -> 5.87, Q2_K 1.25 -> 6.41, Q8_0 5.97 -> 7.75; 1.6x to 2.6x llama.cpp 7d7f028's RVV build.
   Report: docs/reports/rvv-2026-11-25.md.
 
+### 2026-11-25 — Tiled F16/F32 GEMM from 8 rows; batched /v1/embeddings (wip/w5-gemm, ROADMAP 5.13)
+
+- What: `src/math/gemm_tiled.c` (`tn_gemm_tiled_f32` / `_f16`): 4 weight rows x 3 tokens of
+  register accumulators, row blocks of about 64 KiB (F16 converted once per block into per-thread
+  scratch), token blocks of about 96 KiB, called by `tn_matmul_f32_batch` / `tn_matmul_f16_batch`
+  from 8 rows when `tn_vec_dot` is `vec_dot_avx2` or the NEON `vec_dot` (each pair summed in that
+  function's order: same bits as before at any row count). `embed_ids_batch()` and
+  `encoder_embed_seqs()`: `/v1/embeddings` gives an encoder up to 64 inputs / 4096 rows per pass.
+  The encoder's FFN activation and LayerNorms, and the decoder's batched SwiGLU activation (8+
+  rows), run on the pool by rows.
+- Why: the w4-enc review traced F16/F32 rerank at 2.5-3x llama.cpp to the row-at-a-time batched
+  kernels (two loads per FMA); after the GEMM, a profile put the remaining gap in single-threaded
+  activations (bge GELU 703 of 1030 ms) and LayerNorm.
+- Not covered: AVX-512 builds and `--simd scalar` keep the row kernel (no AVX-512 host to test a
+  tiled form that matches `vec_dot_avx512`); fewer than 8 rows keep it too (measured mixed on
+  wixa, 0.56-1.55x); decoder embedding models still run one input per pass.
+- Verified: test_batched_matmul (bits against `tn_vec_dot` per pair, plus a double-sum
+  tolerance), test_gguf_loader_checks 169/169 (batched embeddings equal one at a time within
+  1e-5); e2e_encoders 9/9 with the same max diffs from llama.cpp; nuc A/B 6 rounds against
+  master and llama.cpp 7d7f028 (see the commit messages; summary in the CHANGELOG line).
+
 ### 2026-11-25 — HIP/ROCm module from the CUDA sources (wip/w5-hip, ROADMAP 5.5, 5.14)
 
 - What: `include/cuda/cu_compat.h` maps the CUDA runtime and cuBLAS names the module uses to
