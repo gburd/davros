@@ -21,9 +21,8 @@
 #include <time.h>
 
 #if defined(DAVROS_HAS_CUDA)
+#include "cuda/cu_compat.h"
 #include "cuda/cu_model.h"
-
-#include <cuda_profiler_api.h>
 
 const char *__asan_default_options(void);
 const char *__asan_default_options(void) { return "protect_shadow_gap=0"; }   /* see test_cu_model.c */
@@ -101,14 +100,14 @@ int main(void) {
     int n = rs ? atoi(rs) : 512;
     char err[256] = "";
     CuDev *d = cu_dev_open(-1, err, sizeof(err));
-    if (!d) { printf("  (no CUDA device: %s) skipped\n", err); TEST_SUMMARY(); }
+    if (!d) { printf("  (no " CU_API " device: %s) skipped\n", err); TEST_SUMMARY(); }
     printf("  device: %s, model %s\n", cu_dev_name(d), path);
     cu_set_host(dv_backend_host());
     ThreadPool *tp = threadpool_create(4);
     static LoadedModel M;
     TEST_ASSERT(load_gguf_model(&M, path, true, 0, tp, false) == TN_OK, "load model");
     const char *why = cu_model_supported(&M.config, &M.weights, &M.moe_config);
-    if (why) printf("  (model not supported on CUDA: %s) skipped\n", why);
+    if (why) printf("  (model not supported on " CU_API ": %s) skipped\n", why);
     else {
         const char *ds = getenv("DAVROS_CU_BENCH_DECODE"), *cs = getenv("DAVROS_CU_BENCH_CTX");
         bench(d, &M, n, ds ? atoi(ds) : 0, cs ? atoi(cs) : 512);

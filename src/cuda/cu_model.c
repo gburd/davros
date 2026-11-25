@@ -6,12 +6,10 @@
 #include "backend/q4k_x8.h"
 #include "backend/to_q8_0.h"
 #include "core/gguf_reader.h"
+#include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
-
-#include <cublas_v2.h>
-#include <cuda_runtime_api.h>
 
 #include <errno.h>
 #include <limits.h>
@@ -90,20 +88,32 @@ static void set_err(char *err, size_t cap, const char *fmt, const char *detail) 
     if (err && cap) snprintf(err, cap, fmt, detail);
 }
 
+/* The device's architecture as the build names it: "sm_89" (CUDA_ARCH) or
+ * "gfx90a" (HIP_ARCH; gcnArchName less its feature flags, ":sramecc+"). */
+static void dev_arch(const struct cudaDeviceProp *p, char *buf, size_t cap) {
+#if defined(DAVROS_HIP)
+    snprintf(buf, cap, "%.*s", (int)strcspn(p->gcnArchName, ":"), p->gcnArchName);
+#else
+    snprintf(buf, cap, "sm_%d%d", p->major, p->minor);
+#endif
+}
+
 int cu_list_devices(char *buf, size_t cap) {
     int n = 0;
     cudaError_t e = cudaGetDeviceCount(&n);
     if (buf && cap) buf[0] = '\0';
     if (e != cudaSuccess) {
-        if (buf && cap) snprintf(buf, cap, "no CUDA device: %s", cudaGetErrorString(e));
+        if (buf && cap) snprintf(buf, cap, "no " CU_API " device: %s", cudaGetErrorString(e));
         return -1;
     }
     size_t used = 0;
     for (int i = 0; i < n && buf && used < cap; i++) {
         struct cudaDeviceProp p;
         if (cudaGetDeviceProperties(&p, i) != cudaSuccess) continue;
-        int w = snprintf(buf + used, cap - used, "%d: %s (%.1f GB, compute %d.%d)\n", i, p.name,
-                         (double)p.totalGlobalMem / 1e9, p.major, p.minor);
+        char arch[64];
+        dev_arch(&p, arch, sizeof(arch));
+        int w = snprintf(buf + used, cap - used, "%d: %s (%.1f GB, %s)\n", i, p.name,
+                         (double)p.totalGlobalMem / 1e9, arch);
         if (w < 0) break;
         used += (size_t)w;
     }
@@ -164,12 +174,12 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     int n = 0;
     cudaError_t e = cudaGetDeviceCount(&n);
     if (e != cudaSuccess || n == 0) {
-        set_err(err, err_cap, "no CUDA device (%s)", e != cudaSuccess ? cudaGetErrorString(e) : "none found");
+        set_err(err, err_cap, "no " CU_API " device (%s)", e != cudaSuccess ? cudaGetErrorString(e) : "none found");
         return NULL;
     }
     if (index < 0) index = 0;
     if (index >= n) {
-        if (err && err_cap) snprintf(err, err_cap, "no CUDA device %d (%d found)", index, n);
+        if (err && err_cap) snprintf(err, err_cap, "no " CU_API " device %d (%d found)", index, n);
         return NULL;
     }
     CuDev *d = (CuDev *)calloc(1, sizeof(*d));
@@ -177,15 +187,21 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     d->index = index;
     struct cudaDeviceProp p;
     if (cudaSetDevice(index) != cudaSuccess || cudaGetDeviceProperties(&p, index) != cudaSuccess) {
-        set_err(err, err_cap, "%s", "could not open the CUDA device");
+        set_err(err, err_cap, "%s", "could not open the " CU_API " device");
         free(d);
         return NULL;
     }
+#if defined(DAVROS_HIP)
+    const char *nokernel = cu_kernels_check();   /* the module holds code for this gfx target */
+#else
     const char *nokernel = p.major < 7 ? "compute capability below 7.0" : cu_kernels_check();
+#endif
     if (nokernel) {
+        char arch[64];
+        dev_arch(&p, arch, sizeof(arch));
         if (err && err_cap)
-            snprintf(err, err_cap, "%s (compute %d.%d) cannot run this davros-cuda.so: %s; rebuild with "
-                     "CUDA_ARCH=sm_%d%d", p.name, p.major, p.minor, nokernel, p.major, p.minor);
+            snprintf(err, err_cap, "%s (%s) cannot run this davros-" CU_BACKEND_NAME ".so: %s; rebuild with "
+                     CU_ARCH_VAR "=%s", p.name, arch, nokernel, arch);
         free(d);
         return NULL;
     }
@@ -199,8 +215,8 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     if (lim && *lim && atoi(lim) < optin) optin = atoi(lim);
     d->attn_rows = cu_attn_rows_setup(optin);
     d->q8_mma = cu_gemv_q8_mma_usable();
-    if (d->attn_rows != (CU_ATTN_ROWS_HD64 | CU_ATTN_ROWS_HD128))
-        fprintf(stderr, "[cuda] %s: %d KiB of shared memory per block; prompts at head width %s run on the "
+    if (CU_TENSOR_CORES && d->attn_rows != (CU_ATTN_ROWS_HD64 | CU_ATTN_ROWS_HD128))
+        fprintf(stderr, CU_TAG " %s: %d KiB of shared memory per block; prompts at head width %s run on the "
                 "one-row attention kernel\n", p.name, optin / 1024,
                 d->attn_rows == 0 ? "64 and 128" : d->attn_rows & CU_ATTN_ROWS_HD64 ? "128" : "64");
     int ok = cudaStreamCreateWithFlags(&d->stream, cudaStreamNonBlocking) == cudaSuccess;
@@ -213,7 +229,7 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
          cublasSetWorkspace(d->blas, d->blas_ws, CU_BLAS_WS) == CUBLAS_STATUS_SUCCESS;
     ok = ok && waiter_start(d) == 0;
     if (!ok) {
-        set_err(err, err_cap, "%s", "could not set up the CUDA stream, events or cuBLAS");
+        set_err(err, err_cap, "%s", "could not set up the " CU_API " stream, events or cuBLAS");
         if (d->blas) cublasDestroy(d->blas);
         cudaFree(d->blas_ws);
         for (int i = 0; i < 2; i++) {
@@ -414,7 +430,7 @@ static const char *layer_unsupported(const TransformerWeights *w, int l) {
                        w->w1_type[l], w->w2_type[l], w->w3_type[l] };
     for (int i = 0; i < 7; i++)
         if (map_type(t[i]) < 0)
-            return "only F16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis projection weights run on CUDA so far";
+            return "only F16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis projection weights run on " CU_API " so far";
     const void *ws[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
     for (int i = 0; i < 7; i++) {
         int a, p;
@@ -422,37 +438,37 @@ static const char *layer_unsupported(const TransformerWeights *w, int l) {
         if (t[i] == WEIGHT_TYPE_TRELLIS &&
             (tr_rht_factor(((const TrMatrix *)ws[i])->n, &a, &p) != 0 || p > 256 ||
              ((const TrMatrix *)ws[i])->n > 12288))
-            return "a trellis matrix wider than the CUDA rotation takes";
+            return "a trellis matrix wider than the " CU_API " rotation takes";
     }
     if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
-        return "sub-norms are not on the CUDA path yet";
+        return "sub-norms are not on the " CU_API " path yet";
     if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) || (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))
-        return "post-norms (Gemma) are not on the CUDA path yet";
+        return "post-norms (Gemma) are not on the " CU_API " path yet";
     if ((w->bo && w->bo[l]) || (w->attn_sinks && w->attn_sinks[l]))
-        return "attention output bias and sinks (GPT-OSS) are not on the CUDA path yet";
+        return "attention output bias and sinks (GPT-OSS) are not on the " CU_API " path yet";
     return NULL;
 }
 
 const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
     if (!cfg || !w) return "no model";
-    if (!g_host || !g_host->dequant) return "the CUDA module was not given the host's helpers";
+    if (!g_host || !g_host->dequant) return "the " CU_API " module was not given the host's helpers";
     if (w->q35_is_q2_0_model || (mc && (moe_is_recurrent(mc) || mc->has_mla || mc->has_linear_attn || mc->is_ssm)))
-        return "only dense attention models run on CUDA so far";
-    if (mc && mc->is_moe) return "routed-expert (MoE) models are not on the CUDA path yet";
+        return "only dense attention models run on " CU_API " so far";
+    if (mc && mc->is_moe) return "routed-expert (MoE) models are not on the " CU_API " path yet";
     if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
     if (cfg->is_encoder) return "encoder models run on the CPU";
     int hd = head_width(cfg, mc);
     if (hd != cfg->dim / cfg->n_heads && !(mc && mc->has_qk_norm)) return "head width differs from dim/heads";
     if (cfg->rope_yarn_ext_factor != 0.0f || cfg->rope_factors_long || cfg->rope_dim > 0 ||
         (cfg->rope_yarn_attn_factor != 0.0f && cfg->rope_yarn_attn_factor != 1.0f))
-        return "YaRN, LongRoPE and partial RoPE are not on the CUDA path yet";
+        return "YaRN, LongRoPE and partial RoPE are not on the " CU_API " path yet";
     if (cfg->embd_scale != 0.0f || cfg->attn_softcap != 0.0f || cfg->final_softcap != 0.0f ||
         cfg->attn_scale != 0.0f || cfg->swa_window > 0)
-        return "Gemma's scales, soft caps and sliding windows are not on the CUDA path yet";
-    if (cfg->act_type != 0 && cfg->act_type != 1) return "only SiLU and ReLU^2 gates run on CUDA";
+        return "Gemma's scales, soft caps and sliding windows are not on the " CU_API " path yet";
+    if (cfg->act_type != 0 && cfg->act_type != 1) return "only SiLU and ReLU^2 gates run on " CU_API;
     if (cfg->n_heads % cfg->n_kv_heads) return "heads not a multiple of KV heads";
     if (!cu_attn_ok(hd, cfg->n_heads / cfg->n_kv_heads))
-        return "CUDA attention takes head widths 64, 128 and 256 with at most 8 query heads per KV head";
+        return CU_API " attention takes head widths 64, 128 and 256 with at most 8 query heads per KV head";
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
     for (int l = 0; l < cfg->n_layers; l++) {
         const char *why = layer_unsupported(w, l);
@@ -859,7 +875,7 @@ CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *
     m->weight_bytes = m->device_bytes;
     if (!m->freq || alloc_buffers(m) != 0) FAIL("out of device memory (KV cache or scratch)");
     make_f16_copies(m);
-    if (cudaDeviceSynchronize() != cudaSuccess) FAIL("a CUDA error while uploading the model");
+    if (cudaDeviceSynchronize() != cudaSuccess) FAIL("a " CU_API " error while uploading the model");
     /* The total is DvBackendOps.part_memory (device_setup's [GPU] line);
      * this says what it holds. */
     printf("[GPU] %s, layers %d-%d: weights %.2f GB, F16 copies for cuBLAS %.2f of %.2f GB, KV and scratch "
@@ -1166,7 +1182,7 @@ int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     if (m->failed) {
         cudaStreamSynchronize(d->stream);
         cudaError_t e = cudaGetLastError();
-        fprintf(stderr, "[cuda] step of %d rows failed to queue: %s\n", n, cudaGetErrorString(e));
+        fprintf(stderr, CU_TAG " step of %d rows failed to queue: %s\n", n, cudaGetErrorString(e));
         return -1;
     }
     m->pending = 1;

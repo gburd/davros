@@ -776,10 +776,10 @@ int device_list(void) {
     for (int i = 0; i < na && i < 16; i++)
         printf("  %s %s %s%s%s\n", ad[i].kind == XTC_ACCEL_KIND_NPU ? "npu" : "gpu", ad[i].name, ad[i].node,
                ad[i].driver[0] ? " driver " : "", ad[i].driver);
-    /* Then each GPU module's own view: --device vulkan:N and cuda:N index these. */
-    static const char *const mods[2][2] = { { "vulkan", "Vulkan" }, { "cuda", "CUDA" } };
+    /* Then each GPU module's own view: --device vulkan:N, cuda:N and hip:N index these. */
+    static const char *const mods[3][2] = { { "vulkan", "Vulkan" }, { "cuda", "CUDA" }, { "hip", "HIP" } };
     int found = 0;
-    for (int m = 0; m < 2; m++) {
+    for (int m = 0; m < 3; m++) {
         char err[512] = "", buf[4096] = "";
         const DvBackendOps *ops = dv_backend_load(mods[m][0], err, sizeof(err));
         int n = ops ? ops->list(buf, sizeof(buf)) : -1;

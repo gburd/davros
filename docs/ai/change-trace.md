@@ -1,8 +1,22 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-24. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-25. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-25 — HIP/ROCm module from the CUDA sources (wip/w5-hip, ROADMAP 5.5, 5.14)
+
+- What: `include/cuda/cu_compat.h` maps the CUDA runtime and cuBLAS names the module uses to
+  HIP's and hipBLAS's under `DAVROS_HIP`; `make HIP=1` (`HIP_ARCH`, `ROCM_PATH`) and CMake
+  `-DDAVROS_HIP=ON` build `build/davros-hip.so` from `src/cuda/` with hipcc; `--device hip[:N]`,
+  `--list-devices`. Shuffles go through `CU_SHFL_XOR`/`CU_SHFL` at width 32 (the kernels' warps
+  are 32 lanes; a wave64 holds two), `cu_dp4a` maps to sdot4/sudot4 or `v_dot4c`, the mma.sync
+  kernels report unusable on HIP (`CU_TENSOR_CORES` 0) and trap if launched. `src/cuda/hip_module.map`
+  exports only the entry (hipcc ignores -fvisibility for kernel handles).
+- Why: one source of truth for NVIDIA and AMD; a hipify-perl copy would be a second kernel tree.
+- Verified: hipcc (ROCm 7.2.4, podman on arnold) gfx90a, gfx942, gfx1100: module and the three
+  test_cu_* binaries 0 warnings, no register spills; nvcc 13.5 sm_75 + sm_89: 0 warnings, PTX
+  identical to the base. No AMD GPU: nothing has run under HIP.
 
 ### 2026-11-24 — CUDA decode GEMV on int8 tensor cores, FA2 prompt attention (wip/w4-cuda, ROADMAP 5.5)
 

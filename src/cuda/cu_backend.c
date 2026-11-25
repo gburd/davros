@@ -1,11 +1,14 @@
 /*
  * cuda/cu_backend.c: the CUDA device as a backend module (2026-11-21,
- * ROADMAP 5.5), davros-cuda.so (make CUDA=1). Its one exported symbol is
- * DV_BACKEND_ENTRY_SYMBOL; everything else is hidden (-fvisibility=hidden),
- * so the module links only libc, libm, the CUDA runtime and cuBLAS. A
- * device is a CuDev, a part a CuModel (cuda/cu_model.h).
+ * ROADMAP 5.5), davros-cuda.so (make CUDA=1); from the same sources the
+ * AMD device as davros-hip.so (make HIP=1, cuda/cu_compat.h). Its one
+ * exported symbol is DV_BACKEND_ENTRY_SYMBOL; everything else is hidden
+ * (-fvisibility=hidden), so the module links only libc, libm, the CUDA
+ * runtime and cuBLAS (HIP's and hipBLAS). A device is a CuDev, a part a
+ * CuModel (cuda/cu_model.h).
  */
 #include "backend/backend.h"
+#include "cuda/cu_compat.h"
 #include "cuda/cu_model.h"
 
 #include <stdint.h>
@@ -71,7 +74,7 @@ static int cb_same_kernel_rows(const DvPart *p, int rows) {
 }
 
 static const DvBackendOps g_ops = {
-    sizeof(DvBackendOps), DV_BACKEND_ABI, "cuda",
+    sizeof(DvBackendOps), DV_BACKEND_ABI, CU_BACKEND_NAME,
     cb_list, cb_open, cb_close, cb_device_name, cb_device_memory,
     cb_supported, cb_part_create, cb_part_free, cb_part_memory, cb_kv_bytes_per_pos,
     cb_begin, cb_end, cb_set_attention, cb_attention, cb_busy, cb_same_kernel_rows,

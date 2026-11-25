@@ -222,6 +222,36 @@ build/cumod/%.o: src/%.c
 $(CU_MOD): $(CU_MOD_OBJS)
 	$(CXX) -shared -o $@ $(CU_MOD_OBJS) $(filter -fsanitize=%,$(CFLAGS)) $(CU_LIBS) -pthread -lm
 
+# ── HIP backend module (2026-11-25, ROADMAP 5.5, 5.14) ──────────────────────
+# `make HIP=1` builds build/davros-hip.so (--device hip) for AMD GPUs from
+# the CUDA module's sources: hipcc compiles src/cuda/*.cu with DAVROS_HIP,
+# and include/cuda/cu_compat.h maps the CUDA runtime and cuBLAS names to
+# HIP's and hipBLAS's. ROCM_PATH is ROCm (default /opt/rocm), HIP_ARCH the
+# targets, one or more gfx names (default native: the build host's GPU;
+# e.g. "gfx90a gfx942" for MI210 and MI300, gfx1100 for an RX 7900).
+HIP       ?= 0
+ROCM_PATH ?= /opt/rocm
+HIP_ARCH  ?= native
+HIPCC     ?= $(ROCM_PATH)/bin/hipcc
+HIP_CFLAGS  = -DDAVROS_HIP -D__HIP_PLATFORM_AMD__ -isystem $(ROCM_PATH)/include
+HIP_LIBS    = -L$(ROCM_PATH)/lib -Wl$(comma)-rpath$(comma)$(ROCM_PATH)/lib -lhipblas -lamdhip64
+HIP_MOD     := build/davros-hip.so
+HIP_MOD_OBJS := $(patsubst src/%.c,build/hipmod/%.o,$(wildcard src/cuda/*.c)) \
+                $(patsubst src/%.cu,build/hipmod/%.cu.o,$(wildcard src/cuda/*.cu))
+# As the CUDA rule: device code without sanitizers, -O3 in every variant.
+build/hipmod/%.cu.o: src/%.cu include/cuda/cu_kernels.h include/cuda/cu_compat.h
+	@mkdir -p $(dir $@)
+	$(HIPCC) -x hip -std=c++17 -O3 $(addprefix --offload-arch=,$(HIP_ARCH)) -DDAVROS_HIP -Iinclude \
+		-fPIC -fvisibility=hidden -Wall -Wextra -c -o $@ $<
+
+build/hipmod/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fPIC -fvisibility=hidden $(HIP_CFLAGS) -c -o $@ $<
+
+$(HIP_MOD): $(HIP_MOD_OBJS) src/cuda/hip_module.map
+	$(CXX) -shared -o $@ $(HIP_MOD_OBJS) -Wl,--version-script=src/cuda/hip_module.map \
+		$(filter -fsanitize=%,$(CFLAGS)) $(HIP_LIBS) -pthread -lm
+
 # Library objects (all sources except cli/main.c)
 LIB_OBJS := $(filter-out build/cli/main.o, $(OBJS))
 
@@ -301,7 +331,7 @@ TARGET = davros
 
 .PHONY: all clean debug release dist test run-tests test-tsan coverage objs demo webui-bundle screenshots npu-roundtrip src-compare fit-proxy-dump
 
-all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD))
+all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD)) $(if $(filter 1,$(HIP)),$(HIP_MOD))
 
 # build/%.o is a shared path across release/debug/dist -- Make only tracks
 # file mtimes, not which CFLAGS produced an object, so switching variants
@@ -320,7 +350,7 @@ all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(
 BUILD_STAMP := build/.variant
 HOST_ISA := $(shell $(CC) $(MARCH_NATIVE) -dM -E - </dev/null 2>/dev/null | \
 	grep -E '__(AVX|SSE|FMA|F16C|BMI|AMX|ARM_FEATURE)' | sort | cksum | cut -d' ' -f1)
-VARIANT_ID = $(1) cc=$(notdir $(CC)) cxx=$(notdir $(CXX)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) cuda=$(CUDA) \
+VARIANT_ID = $(1) cc=$(notdir $(CC)) cxx=$(notdir $(CXX)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) cuda=$(CUDA) hip=$(HIP) \
 	sched=$(XTC_SCHED_POLICY) tls=$(TLS_ON) io=$(XTC_IO_BACKEND)
 define ensure_variant
 	@mkdir -p build
@@ -374,7 +404,7 @@ build/cli/main.o: $(VERSION_STAMP)
 # The host and the Vulkan module compare build ids (DV_BUILD_ID, backend.h):
 # both carry the current version, or a module would be refused after an
 # incremental build.
-build/backend/backend.o build/vkmod/gpu/vk_backend.o build/cumod/cuda/cu_backend.o: $(VERSION_STAMP)
+build/backend/backend.o build/vkmod/gpu/vk_backend.o build/cumod/cuda/cu_backend.o build/hipmod/cuda/cu_backend.o: $(VERSION_STAMP)
 .PHONY: FORCE
 FORCE:
 
@@ -587,6 +617,13 @@ $(CU_DIRECT_TESTS): build/tests/%: tests/%.c $(LIB_OBJS) $(XTC_LIB) $(CU_MOD_OBJ
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_DEBUG) $(CU_CFLAGS) -MF $@.d -c -o $@.o $<
 	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS_DEBUG)) -o $@ $@.o $(LIB_OBJS) $(CU_MOD_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) $(CU_LIBS)
+else ifeq ($(HIP),1)
+# With HIP=1 the same tests drive the HIP build of cu_model.
+CU_DIRECT_TESTS := build/tests/test_cu_model build/tests/test_cu_ops build/tests/test_cu_prefill
+$(CU_DIRECT_TESTS): build/tests/%: tests/%.c $(LIB_OBJS) $(XTC_LIB) $(HIP_MOD_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_DEBUG) -DDAVROS_HAS_CUDA $(HIP_CFLAGS) -MF $@.d -c -o $@.o $<
+	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS_DEBUG)) -o $@ $@.o $(LIB_OBJS) $(HIP_MOD_OBJS) $(LDFLAGS_XTC) $(LDFLAGS) $(HIP_LIBS)
 endif
 
 # Compiled as C, linked by the C++ driver: chat_template.o is C++, and clang's
@@ -661,7 +698,7 @@ test:
 	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" \
 	        LDFLAGS="$(LDFLAGS) $(SAN)" run-tests
 
-run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD))
+run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD)) $(if $(filter 1,$(HIP)),$(HIP_MOD))
 	@echo "=== Running tests ==="
 	@for t in $(TEST_BINS); do echo "--- $$t ---"; \
 	    LSAN_OPTIONS="suppressions=$(CURDIR)/tests/lsan.supp:$$LSAN_OPTIONS" $$t || exit 1; done
@@ -914,4 +951,5 @@ pgo-clean:
 	rm -rf pgo_profiles
 
 # Header dependency files written by $(DEPFLAGS) (absent on a clean tree).
--include $(OBJS:.o=.d) $(TEST_BINS:=.d) $(VK_MOD_OBJS:.o=.d) $(filter-out %.cu.o,$(CU_MOD_OBJS:.o=.d))
+-include $(OBJS:.o=.d) $(TEST_BINS:=.d) $(VK_MOD_OBJS:.o=.d) $(filter-out %.cu.o,$(CU_MOD_OBJS:.o=.d)) \
+	$(filter-out %.cu.o,$(HIP_MOD_OBJS:.o=.d))

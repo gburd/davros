@@ -1,0 +1,7 @@
+/* davros-hip.so exports its entry only. hipcc gives each kernel's host
+ * handle default visibility whatever -fvisibility says; the HIP runtime
+ * finds them by address, not by name. */
+{
+    global: davros_backend_entry;
+    local: *;
+};

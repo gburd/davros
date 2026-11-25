@@ -56,10 +56,9 @@
 #include <unistd.h>
 
 #if defined(DAVROS_HAS_CUDA)
+#include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
 #include "cuda/cu_model.h"
-
-#include <cuda_runtime_api.h>
 
 /* ASan's protected shadow gap overlaps the address range the CUDA driver
  * maps; with it, cudaGetDeviceCount fails with out of memory (a known
@@ -330,7 +329,7 @@ static int greedy(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *toks, 
     TEST_ASSERT(same, "greedy decode: same 16 tokens on the GPU and the CPU");
     unsigned long long rep, cap;
     cu_model_graph_stats(gm, &rep, &cap);
-    printf("  CUDA graphs: %llu replays, %llu captures\n", rep, cap);
+    printf("  " CU_API " graphs: %llu replays, %llu captures\n", rep, cap);
     TEST_ASSERT(rep >= 10, "decode steps replay a captured graph");
     /* Position 23 again, replayed, then launched directly: same bits (the
      * KV entry is rewritten with the same values both times). */
@@ -568,7 +567,7 @@ int main(void) {
     char err[256] = "";
     const char *dv = getenv("DAVROS_CU_DEVICE");
     CuDev *d = cu_dev_open(dv ? atoi(dv) : -1, err, sizeof(err));
-    if (!d) { printf("  (no CUDA device: %s) skipped\n", err); TEST_SUMMARY(); }
+    if (!d) { printf("  (no " CU_API " device: %s) skipped\n", err); TEST_SUMMARY(); }
     printf("  device: %s, model %s\n", cu_dev_name(d), path);
     cu_set_host(dv_backend_host());
     ThreadPool *tp = threadpool_create(4);
@@ -579,7 +578,7 @@ int main(void) {
     const char *why = cu_model_supported(&M.config, &M.weights, &M.moe_config);
     if (!why) (void)cpu_weights(&M);   /* before the upload: it changes a K-quant head */
     if (why) {
-        printf("  (model not supported on CUDA: %s) skipped\n", why);
+        printf("  (model not supported on " CU_API ": %s) skipped\n", why);
         loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
         TEST_SUMMARY();
     }

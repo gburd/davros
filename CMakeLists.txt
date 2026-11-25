@@ -687,6 +687,37 @@ if(DAVROS_CUDA)
     target_link_libraries(davros-cuda PRIVATE CUDA::cudart CUDA::cublas Threads::Threads ${DAVROS_LIBM})
 endif()
 
+# `-DDAVROS_HIP=ON` (Makefile: HIP=1): davros-hip.so for AMD GPUs from the
+# CUDA module's sources (include/cuda/cu_compat.h maps the names), linked
+# against the HIP runtime and hipBLAS (CMake 3.21+ and ROCm;
+# CMAKE_HIP_ARCHITECTURES picks the GPUs, default native, e.g.
+# "gfx90a;gfx942;gfx1100").
+option(DAVROS_HIP "Build the HIP GPU backend for AMD GPUs (--device hip)" OFF)
+if(DAVROS_HIP)
+    cmake_minimum_required(VERSION 3.21)
+    if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+        set(CMAKE_HIP_ARCHITECTURES native)
+    endif()
+    enable_language(HIP)
+    find_package(hip REQUIRED)
+    find_package(hipblas REQUIRED)
+    set_source_files_properties(src/cuda/cu_kernels.cu PROPERTIES LANGUAGE HIP)
+    add_library(davros-hip-kernels OBJECT src/cuda/cu_kernels.cu)
+    set_target_properties(davros-hip-kernels PROPERTIES HIP_VISIBILITY_PRESET hidden
+                          POSITION_INDEPENDENT_CODE ON HIP_STANDARD 17)
+    target_compile_definitions(davros-hip-kernels PRIVATE DAVROS_HIP)
+    target_link_libraries(davros-hip-kernels PRIVATE hip::device)
+    add_library(davros-hip MODULE src/cuda/cu_backend.c src/cuda/cu_model.c
+                $<TARGET_OBJECTS:davros-hip-kernels>)
+    set_target_properties(davros-hip PROPERTIES PREFIX "" SUFFIX ".so"
+                          C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
+                          LINKER_LANGUAGE CXX LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    target_compile_definitions(davros-hip PRIVATE DAVROS_HIP __HIP_PLATFORM_AMD__)
+    target_link_options(davros-hip PRIVATE
+                        "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/hip_module.map")
+    target_link_libraries(davros-hip PRIVATE hip::host roc::hipblas Threads::Threads ${DAVROS_LIBM})
+endif()
+
 # tools/npu_roundtrip (make npu-roundtrip): the NPU through Level Zero, a
 # command-queue round trip, not inference. Needs only the Level Zero headers;
 # the loader is opened at run time.
@@ -729,6 +760,9 @@ if(DAVROS_VULKAN)
 endif()
 if(DAVROS_CUDA)
     add_dependencies(davros davros-cuda)
+endif()
+if(DAVROS_HIP)
+    add_dependencies(davros davros-hip)
 endif()
 
 # Portable multiversioning (mirrors the Makefile `dist` per-file ISA rules):
@@ -842,6 +876,13 @@ if(ENABLE_TESTS)
                            $<TARGET_OBJECTS:davros-cuda-kernels>)
             target_compile_definitions(${CU_TEST} PRIVATE DAVROS_HAS_CUDA)
             target_link_libraries(${CU_TEST} PRIVATE CUDA::cudart CUDA::cublas)
+        endforeach()
+    elseif(DAVROS_HIP)
+        foreach(CU_TEST test_cu_model test_cu_ops test_cu_prefill)
+            target_sources(${CU_TEST} PRIVATE src/cuda/cu_backend.c src/cuda/cu_model.c
+                           $<TARGET_OBJECTS:davros-hip-kernels>)
+            target_compile_definitions(${CU_TEST} PRIVATE DAVROS_HAS_CUDA DAVROS_HIP __HIP_PLATFORM_AMD__)
+            target_link_libraries(${CU_TEST} PRIVATE hip::host roc::hipblas)
         endforeach()
     endif()
 

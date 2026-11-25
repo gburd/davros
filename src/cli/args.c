@@ -120,12 +120,14 @@ void print_usage(const char *prog_name) {
     printf("  --kv-ram-fraction <f> Share of free RAM the KV cache may use (default 0.60)\n");
     printf("  --device <d>        Where the model runs: cpu (default), vulkan (the first\n");
     printf("                      discrete GPU, else integrated), vulkan:N (device N; see\n");
-    printf("                      --list-devices), cuda or cuda:N (an NVIDIA GPU). With\n");
-    printf("                      --server. Vulkan: dense and routed-MoE models of F32,\n");
-    printf("                      F16, legacy (Q4_0..Q8_0) and K-quant (Q2_K..Q6_K)\n");
-    printf("                      weights; CUDA: dense Llama-family models of the same\n");
-    printf("                      weights. Needs a build with VULKAN=1 or CUDA=1 and\n");
-    printf("                      davros-vulkan.so or davros-cuda.so next to the binary.\n");
+    printf("                      --list-devices), cuda or cuda:N (an NVIDIA GPU), hip\n");
+    printf("                      or hip:N (an AMD GPU, ROCm). With --server. Vulkan:\n");
+    printf("                      dense and routed-MoE models of F32, F16, legacy\n");
+    printf("                      (Q4_0..Q8_0) and K-quant (Q2_K..Q6_K) weights; CUDA and\n");
+    printf("                      HIP: dense Llama-family models of the same weights.\n");
+    printf("                      Needs a build with VULKAN=1, CUDA=1 or HIP=1 and\n");
+    printf("                      davros-vulkan.so, davros-cuda.so or davros-hip.so next\n");
+    printf("                      to the binary.\n");
     printf("  --gpu-layers <n>    With a GPU --device: put the last n layers (and the output\n");
     printf("                      layer) on the GPU and the rest on the CPU; all puts the\n");
     printf("                      whole model on the GPU, 0 none (llama.cpp's -ngl). Not\n");
@@ -666,8 +668,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
         } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             args->device = argv[++i];
             if (strcmp(args->device, "cpu") != 0 && strncmp(args->device, "vulkan", 6) != 0 &&
-                strncmp(args->device, "cuda", 4) != 0) {
-                fprintf(stderr, "Error: --device must be cpu, vulkan, vulkan:N, cuda or cuda:N\n");
+                strncmp(args->device, "cuda", 4) != 0 && strncmp(args->device, "hip", 3) != 0) {
+                fprintf(stderr, "Error: --device must be cpu, vulkan, vulkan:N, cuda, cuda:N, hip or hip:N\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--gpu-layers") == 0 && i + 1 < argc) {

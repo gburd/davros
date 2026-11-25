@@ -28,9 +28,8 @@
 
 #if defined(DAVROS_HAS_CUDA)
 #include "backend/to_q8_0.h"
+#include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
-
-#include <cuda_runtime_api.h>
 
 const char *__asan_default_options(void);
 const char *__asan_default_options(void) { return "protect_shadow_gap=0"; }   /* see test_cu_model.c */
@@ -325,7 +324,7 @@ int main(void) {
     int n = 0, dev = getenv("DAVROS_CU_DEVICE") ? atoi(getenv("DAVROS_CU_DEVICE")) : 0;
     cudaError_t e = cudaGetDeviceCount(&n);
     if (e != cudaSuccess || n <= dev) {
-        printf("  (no CUDA device: %s) skipped\n", e != cudaSuccess ? cudaGetErrorString(e) : "none");
+        printf("  (no " CU_API " device: %s) skipped\n", e != cudaSuccess ? cudaGetErrorString(e) : "none");
         TEST_SUMMARY();
     }
     const char *why = cudaSetDevice(dev) == cudaSuccess ? cu_kernels_check() : "cudaSetDevice failed";
@@ -336,14 +335,17 @@ int main(void) {
     unsigned mask = cu_attn_rows_setup(optin);
     printf("  device %d: compute %d.x, %d KiB shared memory per block, prompt attention mask %u\n", dev, major,
            optin / 1024, mask);
-    if (major >= 8)
+    if (!CU_TENSOR_CORES)   /* HIP: major is the gfx generation, and the mma kernels are PTX */
+        TEST_ASSERT(mask == 0 && !cu_gemv_q8_mma_usable(), "HIP runs neither mma.sync kernel");
+    else if (major >= 8)
         TEST_ASSERT(mask == (CU_ATTN_ROWS_HD64 | CU_ATTN_ROWS_HD128), "prompt attention runs both head widths");
     /* The tensor-core GEMV needs code built for compute 8.0 or newer, not
      * only a new device: PTX for an older architecture JIT-compiles to a
      * kernel without the mma instructions. */
     int mma = cu_gemv_q8_mma_usable();
     printf("  int8 tensor-core GEMV: %s\n", mma ? "available" : "unavailable");
-    TEST_ASSERT(major >= 8 || !mma, "a device below compute 8.0 never runs the int8 tensor-core GEMV");
+    if (CU_TENSOR_CORES)
+        TEST_ASSERT(major >= 8 || !mma, "a device below compute 8.0 never runs the int8 tensor-core GEMV");
     gemv_parts();
     attn_parts(mask);
     TEST_SUMMARY();

@@ -5,11 +5,10 @@
  * keep the libm accuracy the CPU reference has.
  */
 #include "cuda/cu_kernels.h"
+#include "cuda/cu_compat.h"
 
-#include <cuda_fp16.h>
 #include <atomic>
 #include <mutex>
-#include <cuda_runtime.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,12 +26,12 @@
 #define LAUNCHED() (cudaPeekAtLastError() == cudaSuccess ? 0 : -1)
 
 static __device__ __forceinline__ float warp_sum(float v) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += CU_SHFL_XOR(v, o);
     return v;
 }
 
 static __device__ __forceinline__ float warp_max(float v) {
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, CU_SHFL_XOR(v, o));
     return v;
 }
 
@@ -279,10 +278,10 @@ gemv_q8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, flo
             float sx = xss[r][lane];
 #pragma unroll
             for (int k = 0; k < WR; k++) {
-                int t = __dp4a(w0[k].x, a0.x, 0);
-                t = __dp4a(w0[k].y, a0.y, t); t = __dp4a(w0[k].z, a0.z, t); t = __dp4a(w0[k].w, a0.w, t);
-                t = __dp4a(w1[k].x, a1.x, t); t = __dp4a(w1[k].y, a1.y, t);
-                t = __dp4a(w1[k].z, a1.z, t); t = __dp4a(w1[k].w, a1.w, t);
+                int t = cu_dp4a(w0[k].x, a0.x, 0);
+                t = cu_dp4a(w0[k].y, a0.y, t); t = cu_dp4a(w0[k].z, a0.z, t); t = cu_dp4a(w0[k].w, a0.w, t);
+                t = cu_dp4a(w1[k].x, a1.x, t); t = cu_dp4a(w1[k].y, a1.y, t);
+                t = cu_dp4a(w1[k].z, a1.z, t); t = cu_dp4a(w1[k].w, a1.w, t);
                 v[k * R + r] = __fmaf_rn((float)t, __fmul_rn(sw[k], sx), v[k * R + r]);
             }
         }
@@ -299,11 +298,11 @@ gemv_q8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, flo
 #pragma unroll
             for (int i = 0; i < (h >= 1 ? h : 1); i++) {
                 float send = up ? v[i] : v[i + h], keep = up ? v[i + h] : v[i];
-                v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+                v[i] = keep + CU_SHFL_XOR(send, o);
             }
             if (up) base += h;
         } else {
-            v[0] += __shfl_xor_sync(0xffffffffu, v[0], o);
+            v[0] += CU_SHFL_XOR(v[0], o);
         }
     }
     /* With fewer values than lanes, lanes that differ only in the low
@@ -351,7 +350,7 @@ static __device__ __forceinline__ void mma_s8(int d[4], const uint32_t a[4], uin
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
     (void)d; (void)a; (void)b0; (void)b1;
-    __trap();   /* selected without the code for it: fail the step, not zeros */
+    cu_trap();   /* selected without the code for it: fail the step, not zeros */
 #endif
 }
 
@@ -431,7 +430,13 @@ gemv_q8_mma_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
 
 /* Weight rows per warp by input rows (DAVROS_CU_Q8_WR="a,b,c,d,e" for
  * R = 1, 2, 4, 8, 16 overrides, each 1, 2 or 4: tuning). */
+#if defined(DAVROS_HIP)
+/* Not measured on AMD. 16 rows by 4: at 16 by 2 (32 values a lane) hipcc
+ * takes 504 VGPRs on gfx90a and gfx942 and spills 352; by 4 it takes 138. */
+static int g_q8_wr[5] = { 1, 4, 4, 1, 4 };
+#else
 static int g_q8_wr[5] = { 1, 4, 4, 1, 2 };   /* L4 sweep, SmolLM2-1.7B, 2026-11-21 */
+#endif
 
 static void q8_wr_read(void) {
     const char *e = getenv("DAVROS_CU_Q8_WR");
@@ -448,8 +453,10 @@ static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8
                            int nr, int rows, int r0, int acc) {
     dim3 b(Q8_WARPS * 32);
     unsigned g = (unsigned)((d + Q8_WARPS * wr - 1) / (Q8_WARPS * wr));
+    /* HIP: 16 rows by 2 spills (g_q8_wr), so it is not built and 2 means 4. */
+    constexpr bool by2 = CU_TENSOR_CORES || R < 16;
     if (wr == 1) gemv_q8_kernel<R, 1><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
-    else if (wr == 2) gemv_q8_kernel<R, 2><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
+    else if (wr == 2 && by2) gemv_q8_kernel<R, by2 ? 2 : 4><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
     else gemv_q8_kernel<R, 4><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
 }
 
@@ -470,6 +477,8 @@ static int code_arch(const cudaFuncAttributes *fa) {
 }
 
 extern "C" int cu_gemv_q8_mma_usable(void) {
+    /* HIP reports a gfx version here (90 for gfx90a), which would pass. */
+    if (!CU_TENSOR_CORES) return 0;
     cudaFuncAttributes fa;
     int ok = cudaFuncGetAttributes(&fa, gemv_q8_mma_kernel<1>) == cudaSuccess && code_arch(&fa) >= 80;
     (void)cudaGetLastError();
@@ -707,6 +716,7 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
         for (int e = 0; e < 8; e++) acc[g][e] = 0.0f;
     }
     for (int t0 = t_beg + wi * 32; t0 < t_end; t0 += ATTN_WARPS * 32) {
+        CU_NO_HOIST();   /* qs stays in shared memory */
         int t = t0 + lane, valid = t < t_end;
         float sc[GM];
 #pragma unroll
@@ -754,7 +764,7 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
 #pragma unroll
             for (int g = 0; g < GM; g++) {
                 if (g >= G) continue;
-                float pi = __shfl_sync(0xffffffffu, p[g], pg + PG * i);
+                float pi = CU_SHFL(p[g], pg + PG * i);
                 acc[g][0] += pi * a.x; acc[g][1] += pi * a.y; acc[g][2] += pi * a.z; acc[g][3] += pi * a.w;
                 acc[g][4] += pi * b.x; acc[g][5] += pi * b.y; acc[g][6] += pi * b.z; acc[g][7] += pi * b.w;
             }
@@ -766,7 +776,7 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
 #pragma unroll
         for (int g = 0; g < GM; g++)
 #pragma unroll
-            for (int e = 0; e < 8; e++) acc[g][e] += __shfl_xor_sync(0xffffffffu, acc[g][e], o);
+            for (int e = 0; e < 8; e++) acc[g][e] += CU_SHFL_XOR(acc[g][e], o);
     if (lane == 0)
         for (int g = 0; g < GM; g++) { wm[wi][g] = m[g]; wl[wi][g] = l[g]; }
     if (pg == 0)
@@ -902,7 +912,7 @@ static __device__ __forceinline__ void mma16816(float d[4], const uint32_t a[4],
                  : "r"(a[2]), "r"(a[3]), "r"(b1));
 #else
     (void)d; (void)a; (void)b0; (void)b1;
-    __trap();   /* as mma_s8 */
+    cu_trap();   /* as mma_s8 */
 #endif
 }
 
@@ -917,7 +927,7 @@ static __device__ __forceinline__ void ldsm_x4_t(uint32_t r[4], const void *p) {
 #else
     (void)p;
     r[0] = r[1] = r[2] = r[3] = 0;
-    __trap();   /* as mma_s8 */
+    cu_trap();   /* as mma_s8 */
 #endif
 }
 
@@ -994,8 +1004,8 @@ attn_rows_kernel(const float *__restrict__ q, const __half *__restrict__ kc, con
         float corr[2];
 #pragma unroll
         for (int hr = 0; hr < 2; hr++) {
-            mx[hr] = fmaxf(mx[hr], __shfl_xor_sync(0xffffffffu, mx[hr], 1));
-            mx[hr] = fmaxf(mx[hr], __shfl_xor_sync(0xffffffffu, mx[hr], 2));
+            mx[hr] = fmaxf(mx[hr], CU_SHFL_XOR(mx[hr], 1));
+            mx[hr] = fmaxf(mx[hr], CU_SHFL_XOR(mx[hr], 2));
             float mn = fmaxf(mrow[hr], mx[hr]);
             corr[hr] = expf(mrow[hr] - mn);
             mrow[hr] = mn;
@@ -1038,8 +1048,8 @@ attn_rows_kernel(const float *__restrict__ q, const __half *__restrict__ kc, con
     if (wn <= 0) return;
 #pragma unroll
     for (int hr = 0; hr < 2; hr++) {
-        lrow[hr] += __shfl_xor_sync(0xffffffffu, lrow[hr], 1);
-        lrow[hr] += __shfl_xor_sync(0xffffffffu, lrow[hr], 2);
+        lrow[hr] += CU_SHFL_XOR(lrow[hr], 1);
+        lrow[hr] += CU_SHFL_XOR(lrow[hr], 2);
     }
 #pragma unroll
     for (int hr = 0; hr < 2; hr++) {
@@ -1077,6 +1087,7 @@ extern "C" int cu_attention(void *st, const float *q, const void *kc, const void
 template <int HD>
 static int attn_rows_fits(int smem_optin) {
     size_t sm = attn_rows_smem<HD>();
+    if (!CU_TENSOR_CORES) return 0;   /* as cu_gemv_q8_mma_usable */
     cudaFuncAttributes fa;
     if (cudaFuncGetAttributes(&fa, attn_rows_kernel<HD>) != cudaSuccess || code_arch(&fa) < AR_MMA_ARCH)
         return 0;
