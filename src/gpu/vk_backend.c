@@ -85,7 +85,7 @@ static int vb_same_kernel_rows(const DvPart *p, int rows) {
     return vk_model_same_kernel_rows(model(p), rows);
 }
 
-static DvEnc *vb_enc_create(DvDevice *d, const struct EncoderWeights *ew, char *err, size_t err_cap) {
+static DvEnc *vb_enc_create(DvDevice *d, const EncoderWeights *ew, char *err, size_t err_cap) {
     return (DvEnc *)(void *)vk_enc_create(ctx(d), ew, err, err_cap);
 }
 

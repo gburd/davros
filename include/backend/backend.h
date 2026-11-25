@@ -34,6 +34,7 @@
 #include "core/config.h"
 #include "core/moe_config.h"
 #include "core/weights.h"
+#include "transformer/encoder.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -66,7 +67,6 @@
 typedef struct DvDevice DvDevice;   /* an opened device (backend-private) */
 typedef struct DvPart   DvPart;     /* one model layer range on a device (backend-private) */
 typedef struct DvEnc    DvEnc;      /* an encoder model's layers on a device (backend-private) */
-struct EncoderWeights;              /* transformer/encoder.h */
 
 /* What a binary or module was built against (DV_BUILD_THIS). A module reads
  * the host's model structs directly, so it runs only with the build it came
@@ -78,11 +78,14 @@ typedef struct {
     uint32_t    config_size;       /* sizeof(Config) */
     uint32_t    weights_size;      /* sizeof(TransformerWeights) */
     uint32_t    moe_config_size;   /* sizeof(MoEConfig) */
+    uint32_t    encoder_size;      /* sizeof(EncoderWeights), ABI 8 (enc_create reads it) */
+    uint32_t    enc_layer_size;    /* sizeof(EncLayer), ABI 8 */
     const char *id;                /* DV_BUILD_ID */
 } DvBuild;
 
 #define DV_BUILD_THIS { (uint32_t)sizeof(Config), (uint32_t)sizeof(TransformerWeights), \
-                        (uint32_t)sizeof(MoEConfig), DV_BUILD_ID }
+                        (uint32_t)sizeof(MoEConfig), (uint32_t)sizeof(EncoderWeights), \
+                        (uint32_t)sizeof(EncLayer), DV_BUILD_ID }
 
 /* What the host gives a module: its build, the few model-format helpers a
  * device needs to read the host's weights, and where its measurements go. */
@@ -222,7 +225,7 @@ typedef struct DvBackendOps {
      * layers of ew (encoder and decision head) uploaded to the device.
      * NULL with the reason in err; ew must outlive it. Scratch grows with
      * the longest run. */
-    DvEnc      *(*enc_create)(DvDevice *d, const struct EncoderWeights *ew, char *err, size_t err_cap);
+    DvEnc      *(*enc_create)(DvDevice *d, const EncoderWeights *ew, char *err, size_t err_cap);
     void        (*enc_free)(DvEnc *e);
     size_t      (*enc_memory)(const DvEnc *e);   /* device bytes it holds */
     /* Runs s's layers and waits for them. Returns 0 (s->x holds the
@@ -278,10 +281,13 @@ static inline int dv_host_refused(const DvHost *host, uint32_t abi, const DvBuil
         return 1;
     }
     const DvBuild *h = &host->build;
-    static const char *const name[3] = { "Config", "TransformerWeights", "MoEConfig" };
-    const uint32_t want[3] = { mine->config_size, mine->weights_size, mine->moe_config_size };
-    const uint32_t got[3] = { h->config_size, h->weights_size, h->moe_config_size };
-    for (int i = 0; i < 3; i++)
+    static const char *const name[5] = { "Config", "TransformerWeights", "MoEConfig", "EncoderWeights",
+                                         "EncLayer" };
+    const uint32_t want[5] = { mine->config_size, mine->weights_size, mine->moe_config_size, mine->encoder_size,
+                               mine->enc_layer_size };
+    const uint32_t got[5] = { h->config_size, h->weights_size, h->moe_config_size, h->encoder_size,
+                              h->enc_layer_size };
+    for (int i = 0; i < 5; i++)
         if (want[i] != got[i]) {
             snprintf(err, err_cap, "built against a %s of %u bytes, this davros has %u: rebuild "
                      "the module with this davros", name[i], (unsigned)want[i], (unsigned)got[i]);

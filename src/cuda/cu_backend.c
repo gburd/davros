@@ -77,7 +77,7 @@ static int cb_same_kernel_rows(const DvPart *p, int rows) {
     return cu_model_same_kernel_rows(model(p), rows);
 }
 
-static DvEnc *cb_enc_create(DvDevice *d, const struct EncoderWeights *ew, char *err, size_t err_cap) {
+static DvEnc *cb_enc_create(DvDevice *d, const EncoderWeights *ew, char *err, size_t err_cap) {
     return (DvEnc *)(void *)cu_enc_create(dev(d), ew, err, err_cap);
 }
 
