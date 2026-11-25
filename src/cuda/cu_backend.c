@@ -5,10 +5,11 @@
  * exported symbol is DV_BACKEND_ENTRY_SYMBOL; everything else is hidden
  * (-fvisibility=hidden), so the module links only libc, libm, the CUDA
  * runtime and cuBLAS (HIP's and hipBLAS). A device is a CuDev, a part a
- * CuModel (cuda/cu_model.h).
+ * CuModel (cuda/cu_model.h), an encoder a CuEnc (cuda/cu_encoder.h).
  */
 #include "backend/backend.h"
 #include "cuda/cu_compat.h"
+#include "cuda/cu_encoder.h"
 #include "cuda/cu_model.h"
 
 #include <stdint.h>
@@ -76,13 +77,22 @@ static int cb_same_kernel_rows(const DvPart *p, int rows) {
     return cu_model_same_kernel_rows(model(p), rows);
 }
 
+static DvEnc *cb_enc_create(DvDevice *d, const struct EncoderWeights *ew, char *err, size_t err_cap) {
+    return (DvEnc *)(void *)cu_enc_create(dev(d), ew, err, err_cap);
+}
+
+static CuEnc *enc(const DvEnc *e) { return (CuEnc *)(void *)(uintptr_t)e; }
+static void cb_enc_free(DvEnc *e) { cu_enc_free(enc(e)); }
+static size_t cb_enc_memory(const DvEnc *e) { return cu_enc_device_bytes(enc(e)); }
+static int cb_enc_run(DvEnc *e, const DvEncStep *s) { return cu_enc_run(enc(e), s); }
+
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, CU_BACKEND_NAME,
     cb_list, cb_open, cb_close, cb_device_name, cb_device_memory,
     cb_supported, cb_part_create, cb_part_free, cb_part_memory, cb_kv_bytes_per_pos,
     cb_begin, cb_end, cb_set_attention, cb_attention, cb_busy, cb_same_kernel_rows,
     cb_device_driver, cb_device_host_memory, cb_device_free,
-    NULL, NULL, NULL, NULL,
+    cb_enc_create, cb_enc_free, cb_enc_memory, cb_enc_run,
 };
 
 __attribute__((visibility("default")))

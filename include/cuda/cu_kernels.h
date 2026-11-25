@@ -124,6 +124,27 @@ int cu_tr_dequant_f16(void *st, const uint32_t *codes, const float *scales, cons
 /* dst[i] = src[idx[i]] for i < count, rows of width floats. */
 int cu_gather_rows(void *st, const float *src, float *dst, const int *idx, int count, int width);
 
+/* Encoders (2026-11-25, cuda/cu_encoder.h). LayerNorm of rows of x into
+ * out (out may be x; w, b NULL: none). */
+int cu_enc_layernorm(void *st, const float *x, const float *w, const float *b, float *out, int n, int rows,
+                     float eps);
+/* Element-wise over n elements of x: ADD x += y; BIAS x[i] += y[i % m];
+ * GELU (tanh) and RELU of x; MUL_SILU x *= silu(y); GLU x [rows][m] =
+ * act(y[r][i]) * y[r][m + i] from y [rows][2m] (sub 0 GELU tanh, 1 GELU
+ * erf, 2 SiLU), n = rows * m. */
+enum { CU_ENC_EW_ADD = 0, CU_ENC_EW_BIAS, CU_ENC_EW_GELU, CU_ENC_EW_RELU, CU_ENC_EW_MUL_SILU, CU_ENC_EW_GLU };
+int cu_enc_ew(void *st, float *x, const float *y, size_t n, int m, int op, int sub);
+/* NEOX RoPE of q, k [rows][nh][hd] at pos[r] from cs [position][hd / 2]
+ * (cos, sin) pairs. */
+int cu_enc_rope(void *st, float *q, float *k, const int *pos, const float *cs, int rows, int nh, int hd);
+/* Bidirectional attention of query blocks [blk0, blk0 + n_blk) (16 rows
+ * each) of n rows into out, rows [n][nh][hd]: row i sees keys j in
+ * [lo[i], hi[i]) and, with half_window > 0, |i - j| <= half_window.
+ * hd 32, 64 or 128 (cu_enc_attn_ok). */
+int cu_enc_attn_ok(int hd);
+int cu_enc_attention(void *st, const float *q, const float *k, const float *v, float *out, const int *lo,
+                     const int *hi, int n, int nh, int hd, int half_window, int blk0, int n_blk, float scale);
+
 #ifdef __cplusplus
 }
 #endif

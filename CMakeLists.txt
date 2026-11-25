@@ -687,7 +687,7 @@ if(DAVROS_CUDA)
     add_library(davros-cuda-kernels OBJECT src/cuda/cu_kernels.cu)
     set_target_properties(davros-cuda-kernels PROPERTIES CUDA_VISIBILITY_PRESET hidden
                           POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17)
-    add_library(davros-cuda MODULE src/cuda/cu_backend.c src/cuda/cu_model.c
+    add_library(davros-cuda MODULE src/cuda/cu_backend.c src/cuda/cu_model.c src/cuda/cu_encoder.c
                 $<TARGET_OBJECTS:davros-cuda-kernels>)
     set_target_properties(davros-cuda PROPERTIES PREFIX "" SUFFIX ".so"
                           C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
@@ -876,7 +876,7 @@ if(ENABLE_TESTS)
     # The Vulkan tests drive vk/vk_model directly: they link the module's
     # sources and libvulkan (without DAVROS_VULKAN they build and skip).
     if(DAVROS_VULKAN)
-        foreach(VK_TEST test_vk_model test_vk_ops test_vk_prefill test_vk_encoder)
+        foreach(VK_TEST test_vk_model test_vk_ops test_vk_prefill)
             target_sources(${VK_TEST} PRIVATE ${VK_MODULE_SOURCES})
             target_compile_definitions(${VK_TEST} PRIVATE DAVROS_HAS_VULKAN)
             target_include_directories(${VK_TEST} PRIVATE ${VK_SHADERS_INC})
@@ -886,7 +886,7 @@ if(ENABLE_TESTS)
     # The CUDA tests drive cu_model directly, likewise.
     if(DAVROS_CUDA)
         foreach(CU_TEST test_cu_model test_cu_ops test_cu_prefill)
-            target_sources(${CU_TEST} PRIVATE src/cuda/cu_backend.c src/cuda/cu_model.c
+            target_sources(${CU_TEST} PRIVATE src/cuda/cu_backend.c src/cuda/cu_model.c src/cuda/cu_encoder.c
                            $<TARGET_OBJECTS:davros-cuda-kernels>)
             target_compile_definitions(${CU_TEST} PRIVATE DAVROS_HAS_CUDA)
             target_link_libraries(${CU_TEST} PRIVATE CUDA::cudart CUDA::cublas)

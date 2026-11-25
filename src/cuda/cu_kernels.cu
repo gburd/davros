@@ -1318,3 +1318,220 @@ extern "C" int cu_tr_dequant_f16(void *st, const uint32_t *codes, const float *s
                                                                           (__half *)dst);
     return LAUNCHED();
 }
+
+/* ── Encoders (2026-11-25, ROADMAP 5.13) ──────────────────────────────────
+ * The kernels cuda/cu_encoder.c runs besides cu_gemv and cuBLAS; the same
+ * operations as the Vulkan module's enc_*.comp and the CPU's encoder.c. */
+
+__global__ void enc_ln_kernel(const float *x, const float *w, const float *b, float *out, int n, float eps) {
+    const float *xr = x + (size_t)blockIdx.x * n;
+    float *o = out + (size_t)blockIdx.x * n;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i];
+    const float mean = block_sum(s) / (float)n;
+    float v = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { float d = xr[i] - mean; v += d * d; }
+    const float inv = 1.0f / sqrtf(block_sum(v) / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float y = (xr[i] - mean) * inv;
+        if (w) y *= w[i];
+        if (b) y += b[i];
+        o[i] = y;
+    }
+}
+
+extern "C" int cu_enc_layernorm(void *st, const float *x, const float *w, const float *b, float *out, int n,
+                                int rows, float eps) {
+    if (rows <= 0) return 0;
+    enc_ln_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(x, w, b, out, n, eps);
+    return LAUNCHED();
+}
+
+static __device__ __forceinline__ float enc_gelu_tanh(float v) {
+    return 0.5f * v * (1.0f + tanhf(0.79788456080286535587989211986876f * v * (1.0f + 0.044715f * v * v)));
+}
+
+static __device__ __forceinline__ float enc_gelu_erf(float v) { return 0.5f * v * (1.0f + erff(v * 0.70710678118654752440f)); }
+
+/* op as CU_ENC_EW_*: element i of n. */
+__global__ void enc_ew_kernel(float *x, const float *y, size_t n, int m, int op, int sub) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    switch (op) {
+    case CU_ENC_EW_ADD: x[i] += y[i]; break;
+    case CU_ENC_EW_BIAS: x[i] += y[i % (size_t)m]; break;
+    case CU_ENC_EW_GELU: x[i] = enc_gelu_tanh(x[i]); break;
+    case CU_ENC_EW_RELU: x[i] = fmaxf(x[i], 0.0f); break;
+    case CU_ENC_EW_MUL_SILU: { float g = y[i]; x[i] *= g / (1.0f + expf(-g)); break; }
+    default: {   /* CU_ENC_EW_GLU: value half first */
+        size_t r = i / (size_t)m, c = i % (size_t)m, at = r * 2 * (size_t)m + c;
+        float a = y[at], g = y[at + (size_t)m];
+        float f = sub == 0 ? enc_gelu_tanh(a) : sub == 1 ? enc_gelu_erf(a) : a / (1.0f + expf(-a));
+        x[i] = f * g;
+    }
+    }
+}
+
+extern "C" int cu_enc_ew(void *st, float *x, const float *y, size_t n, int m, int op, int sub) {
+    if (n == 0) return 0;
+    enc_ew_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>(x, y, n, m, op, sub);
+    return LAUNCHED();
+}
+
+/* NEOX RoPE from the host's (cos, sin) table cs [position][hd / 2][2]. */
+__global__ void enc_rope_kernel(float *q, float *k, const int *pos, const float *cs, int nh, int hd) {
+    const int r = blockIdx.x, half_ = hd / 2, total = 2 * nh * half_;
+    const float *c = cs + (size_t)pos[r] * half_ * 2;
+    for (int t = threadIdx.x; t < total; t += blockDim.x) {
+        const int which = t / (nh * half_), h = (t / half_) % nh, i = t % half_;
+        float *v = (which ? k : q) + ((size_t)r * nh + h) * hd;
+        const float co = c[2 * i], si = c[2 * i + 1], v0 = v[i], v1 = v[i + half_];
+        v[i] = v0 * co - v1 * si;
+        v[i + half_] = v0 * si + v1 * co;
+    }
+}
+
+extern "C" int cu_enc_rope(void *st, float *q, float *k, const int *pos, const float *cs, int rows, int nh, int hd) {
+    if (rows <= 0) return 0;
+    enc_rope_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(q, k, pos, cs, nh, hd);
+    return LAUNCHED();
+}
+
+/* Bidirectional attention, one block per (QB query rows, head), as
+ * enc_attn.comp: each row's key range from lo, hi and the window, the
+ * block walking their union in tiles of TK keys staged in shared memory,
+ * an online softmax per row in f32. q, k, v, out [n][nh * HD]. */
+#define ENC_QB 16
+#define ENC_TK 32
+#define ENC_THREADS 256
+
+template <int HD>
+__global__ void __launch_bounds__(ENC_THREADS)
+enc_attn_kernel(const float *__restrict__ q, const float *__restrict__ k, const float *__restrict__ v,
+                float *__restrict__ out, const int *__restrict__ lo, const int *__restrict__ hi, int n, int nh,
+                int half_window, int blk0, float scale) {
+    constexpr int H4 = HD / 4, NO = (ENC_QB * H4 + ENC_THREADS - 1) / ENC_THREADS;
+    constexpr int SPT = ENC_QB * ENC_TK / ENC_THREADS;
+    __shared__ float4 Qs[ENC_QB * H4], Ks[H4 * ENC_TK], Vs[ENC_TK * H4];
+    __shared__ float S[ENC_QB * ENC_TK], Ms[ENC_QB], Cs[ENC_QB], Ls[ENC_QB];
+    __shared__ int R0[ENC_QB], R1[ENC_QB], U[2];
+    const int i0 = (blk0 + (int)blockIdx.x) * ENC_QB, h = blockIdx.y, tid = threadIdx.x;
+    const int nr = min(ENC_QB, n - i0), dim = nh * HD;
+    if (tid < ENC_QB) {
+        int a = 0, b = 0;
+        if (tid < nr) {
+            const int i = i0 + tid;
+            a = lo[i]; b = hi[i];
+            if (half_window > 0) { a = max(a, i - half_window); b = min(b, i + half_window + 1); }
+        }
+        R0[tid] = a; R1[tid] = b;
+        Ms[tid] = NEG_BIG; Ls[tid] = 0.0f;
+    }
+    for (int e = tid; e < ENC_QB * H4; e += ENC_THREADS) {
+        const int i = e / H4, d = e % H4;
+        float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (i < nr) {
+            x = ((const float4 *)(q + (size_t)(i0 + i) * dim + h * HD))[d];
+            x.x *= scale; x.y *= scale; x.z *= scale; x.w *= scale;
+        }
+        Qs[e] = x;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int a = R0[0], b = R1[0];
+        for (int i = 1; i < nr; i++) { a = min(a, R0[i]); b = max(b, R1[i]); }
+        U[0] = a; U[1] = b;
+    }
+    float4 acc[NO];
+#pragma unroll
+    for (int kk = 0; kk < NO; kk++) acc[kk] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    __syncthreads();
+    const int st = tid % ENC_TK, si = tid / ENC_TK;
+    for (int t0 = U[0]; t0 < U[1]; t0 += ENC_TK) {
+        const int nt = min(ENC_TK, U[1] - t0);
+        for (int e = tid; e < H4 * ENC_TK; e += ENC_THREADS) {
+            const int d = e / ENC_TK, t = e % ENC_TK, t2 = e / H4, d2 = e % H4;
+            const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            Ks[e] = t < nt ? ((const float4 *)(k + (size_t)(t0 + t) * dim + h * HD))[d] : z;
+            Vs[e] = t2 < nt ? ((const float4 *)(v + (size_t)(t0 + t2) * dim + h * HD))[d2] : z;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < SPT; kk++) {
+            const int i = si + kk * (ENC_THREADS / ENC_TK), j = t0 + st;
+            float s = 0.0f;
+#pragma unroll
+            for (int d = 0; d < H4; d++) {
+                const float4 a = Qs[i * H4 + d], b = Ks[d * ENC_TK + st];
+                s += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+            }
+            S[i * ENC_TK + st] = st < nt && j >= R0[i] && j < R1[i] ? s : NEG_BIG;
+        }
+        __syncthreads();
+        if (tid < ENC_QB) {
+            float mx = Ms[tid];
+            for (int t = 0; t < ENC_TK; t++) mx = fmaxf(mx, S[tid * ENC_TK + t]);
+            Cs[tid] = mx == NEG_BIG ? 1.0f : expf(Ms[tid] - mx);
+            Ms[tid] = mx;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < SPT; kk++) {
+            const int i = si + kk * (ENC_THREADS / ENC_TK);
+            const float s = S[i * ENC_TK + st];
+            S[i * ENC_TK + st] = s == NEG_BIG ? 0.0f : expf(s - Ms[i]);
+        }
+        __syncthreads();
+        if (tid < ENC_QB) {
+            float ls = 0.0f;
+            for (int t = 0; t < ENC_TK; t++) ls += S[tid * ENC_TK + t];
+            Ls[tid] = Ls[tid] * Cs[tid] + ls;
+        }
+#pragma unroll
+        for (int kk = 0; kk < NO; kk++) {
+            const int e = tid + kk * ENC_THREADS;
+            if (e < ENC_QB * H4) {
+                const int i = e / H4, d = e % H4;
+                const float c = Cs[i];
+                float4 a = make_float4(acc[kk].x * c, acc[kk].y * c, acc[kk].z * c, acc[kk].w * c);
+                for (int t = 0; t < ENC_TK; t++) {
+                    const float p = S[i * ENC_TK + t];
+                    const float4 b = Vs[t * H4 + d];
+                    a.x += p * b.x; a.y += p * b.y; a.z += p * b.z; a.w += p * b.w;
+                }
+                acc[kk] = a;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int kk = 0; kk < NO; kk++) {
+        const int e = tid + kk * ENC_THREADS;
+        if (e < ENC_QB * H4) {
+            const int i = e / H4, d = e % H4;
+            if (i < nr) {
+                const float l = Ls[i] > 0.0f ? 1.0f / Ls[i] : 0.0f;
+                ((float4 *)(out + (size_t)(i0 + i) * dim + h * HD))[d] =
+                    make_float4(acc[kk].x * l, acc[kk].y * l, acc[kk].z * l, acc[kk].w * l);
+            }
+        }
+    }
+}
+
+extern "C" int cu_enc_attn_ok(int hd) { return hd == 32 || hd == 64 || hd == 128; }
+
+extern "C" int cu_enc_attention(void *st, const float *q, const float *k, const float *v, float *out, const int *lo,
+                                const int *hi, int n, int nh, int hd, int half_window, int blk0, int n_blk,
+                                float scale) {
+    if (n_blk <= 0) return 0;
+    dim3 g((unsigned)n_blk, (unsigned)nh);
+    if (hd == 32)
+        enc_attn_kernel<32><<<g, ENC_THREADS, 0, ST(st)>>>(q, k, v, out, lo, hi, n, nh, half_window, blk0, scale);
+    else if (hd == 64)
+        enc_attn_kernel<64><<<g, ENC_THREADS, 0, ST(st)>>>(q, k, v, out, lo, hi, n, nh, half_window, blk0, scale);
+    else if (hd == 128)
+        enc_attn_kernel<128><<<g, ENC_THREADS, 0, ST(st)>>>(q, k, v, out, lo, hi, n, nh, half_window, blk0, scale);
+    else
+        return -1;
+    return LAUNCHED();
+}

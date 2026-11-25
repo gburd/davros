@@ -1,8 +1,10 @@
 /*
- * tests/test_vk_encoder.c — the encoder layers on a Vulkan device
- * (gpu/vk_encoder.h) against the CPU pass (transformer/encoder.c),
- * 2026-11-25. Needs a Vulkan build (make VULKAN=1); skipped otherwise. Any
- * device works (llvmpipe too). DAVROS_VK_DEVICE=n picks one.
+ * tests/test_enc_device.c — an encoder's layers on a GPU through its
+ * backend module's enc_* ops (backend/backend.h) against the CPU pass
+ * (transformer/encoder.c), 2026-11-25. DAVROS_TEST_ENC_DEVICE names the
+ * device as --device does (default vulkan; vulkan:1, cuda, cuda:0, ...);
+ * the module is found as the server finds it (DAVROS_BACKEND_PATH, e.g.
+ * $PWD/build). Skipped without the module, a device or models.
  *
  * Models: DAVROS_TEST_ENCODERS, a colon-separated list of encoder GGUFs
  * (bert, nomic-bert, modern-bert with a rank head, a laya decision model);
@@ -17,6 +19,9 @@
  *   - a 600-row sequence (several attention tiles and query blocks);
  *   - an abort poll that says stop at once: the run returns 1 and leaves
  *     the rows as they were.
+ * Tolerances: 2e-4 relative for F32 weights (every device keeps them in
+ * f32), 1e-2 for the others, which a device may run on f16 inputs
+ * (cooperative matrices, cuBLAS); scores ten times that, absolute.
  * The CPU reference takes F32 activations everywhere, so the difference is
  * the GPU's own rounding: Q8_0 through tn_q8_0_f32_activations, and the
  * types whose CPU kernels quantize activations (Q4_K, Q6_K, Q5_0, ...)
@@ -39,10 +44,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(DAVROS_HAS_VULKAN)
-#include "gpu/vk.h"
-#include "gpu/vk_encoder.h"
-#include "gpu/vk_model.h"
 
 /* Relative L2 distance of a from b over n values. */
 static double rel_l2(const float *a, const float *b, int n) {
@@ -51,15 +52,13 @@ static double rel_l2(const float *a, const float *b, int n) {
     return s > 0 ? sqrt(d / s) : sqrt(d);
 }
 
-/* f16 rounding of the cooperative-matrix path's inputs moves an embedding
- * by about 1e-3 relative; f32 kernels by about 1e-6. */
-#define ENC_TOL_F32 2e-4
-#define ENC_TOL_CM  1e-2
+/* The CUDA runtime maps device memory where ASan's shadow gap is; without
+ * this every cudaMalloc fails ("out of memory"), as in test_cu_model.c. */
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "protect_shadow_gap=0"; }
 
-/* The enc_run of the test's device (ops-shaped, as the server calls it). */
-static int run_dev(DvEnc *e, const DvEncStep *s) { return vk_enc_run((VkEnc *)(void *)e, s); }
-static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI, .name = "vk-test",
-                                    .enc_run = run_dev };
+#define ENC_TOL_F32 2e-4
+#define ENC_TOL_F16 1e-2
 
 static int stop_now(void *arg) { (void)arg; return 1; }
 
@@ -146,7 +145,7 @@ static void fill_ids(int *ids, int n, int vocab, int seed) {
     for (int i = 1; i < n; i++) { r = r * 1664525u + 1013904223u; ids[i] = (int)((r >> 8) % (unsigned)vocab); }
 }
 
-static void one_model(VkCtx *vk, const char *path, ThreadPool *tp) {
+static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, ThreadPool *tp) {
     static LoadedModel M;
     memset(&M, 0, sizeof(M));
     if (load_gguf_model(&M, path, true, 0, tp, false) != TN_OK || !M.config.is_encoder || !M.weights.enc) {
@@ -160,14 +159,13 @@ static void one_model(VkCtx *vk, const char *path, ThreadPool *tp) {
     ref_weights(&ref, ew);
     const EncoderWeights *cw = &ref.ew;   /* the CPU reference's */
     char err[256] = "", msg[256];
-    VkEnc *ge = vk_enc_create(vk, ew, err, sizeof(err));
+    DvEnc *ge = ops->enc_create(dv, ew, err, sizeof(err));
     TEST_ASSERT(ge != NULL, "upload the encoder");
     if (!ge) { printf("  %s: %s\n", path, err); ref_free(&ref); loaded_model_free(&M); return; }
     printf("  %s: %d layers, dim %d, device %.1f MB\n", path, ew->n_layers, ew->dim,
-           (double)vk_enc_device_bytes(ge) / 1e6);
-    const int f32 = ew->layers[0].q.type == WEIGHT_TYPE_F32;
-    const double tol = f32 || !vk_has_coopmat(vk) ? ENC_TOL_F32 : ENC_TOL_CM;
-    const EncDevice dev = { &g_ops, (DvEnc *)(void *)ge };
+           (double)ops->enc_memory(ge) / 1e6);
+    const double tol = ew->layers[0].q.type == WEIGHT_TYPE_F32 ? ENC_TOL_F32 : ENC_TOL_F16;
+    const EncDevice dev = { ops, ge };
     const EncRun cpu = { tp, NULL, NULL, NULL }, gpu = { tp, NULL, NULL, &dev };
     const int dim = ew->dim, max_n = ew->rope ? 600 : (ew->n_pos < 600 ? ew->n_pos : 600);
     int *ids = (int *)malloc((size_t)max_n * 3 * sizeof(int));
@@ -223,47 +221,52 @@ static void one_model(VkCtx *vk, const char *path, ThreadPool *tp) {
         for (int i = 0; i < n * dim; i++) x0[i] = x[i] = (float)((i * 37) % 101) / 101.0f - 0.5f;
         for (int i = 0; i < n; i++) { lo[i] = 0; hi[i] = n; pos[i] = i; }
         DvEncStep st = { n, x, lo, hi, pos, 0, 0, ew->n_layers, stop_now, NULL };
-        const int rc = vk_enc_run(ge, &st);
+        const int rc = ops->enc_run(ge, &st);
         TEST_ASSERT(rc == 1 && memcmp(x, x0, (size_t)n * dim * sizeof(float)) == 0,
                     "a stopped run returns 1 and leaves the rows as they were");
         DvEncStep bad = st;
         bad.l1 = ew->n_layers + 1;
-        TEST_ASSERT(vk_enc_run(ge, &bad) == -1, "a layer range past the model fails");
+        TEST_ASSERT(ops->enc_run(ge, &bad) == -1, "a layer range past the model fails");
         free(x); free(x0);
     }
     free(ids); free(a); free(b);
-    vk_enc_free(ge);
+    ops->enc_free(ge);
     ref_free(&ref);
     loaded_model_free(&M);
 }
-#endif
 
 int main(void) {
     tn_simd_init();
-#if !defined(DAVROS_HAS_VULKAN)
-    printf("  (built without Vulkan: make VULKAN=1) skipped\n");
-    TEST_SUMMARY();
-#else
     tn_q8_0_f32_activations = 1;
-    vk_model_set_host(dv_backend_host());
     const char *list = getenv("DAVROS_TEST_ENCODERS");
     if (!list || !*list) { printf("  (DAVROS_TEST_ENCODERS not set) skipped\n"); TEST_SUMMARY(); }
-    char err[256] = "";
-    const char *dv = getenv("DAVROS_VK_DEVICE");
-    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
-    if (!vk) { printf("  (no Vulkan device: %s) skipped\n", err); TEST_SUMMARY(); }
-    printf("  device: %s (cooperative matrices %s)\n", vk_device_name(vk), vk_has_coopmat(vk) ? "yes" : "no");
+    const char *want = getenv("DAVROS_TEST_ENC_DEVICE");
+    char name[32] = "vulkan", err[512] = "";
+    int index = -1;
+    if (want && *want) {
+        const char *colon = strchr(want, ':');
+        size_t n = colon ? (size_t)(colon - want) : strlen(want);
+        snprintf(name, sizeof(name), "%.*s", (int)(n < sizeof(name) ? n : sizeof(name) - 1), want);
+        if (colon) index = atoi(colon + 1);
+    }
+    const DvBackendOps *ops = dv_backend_load(name, err, sizeof(err));
+    if (!ops) { printf("  (no %s module: %s) skipped\n", name, err); TEST_SUMMARY(); }
+    TEST_ASSERT(dv_op_has(ops, enc_create) && dv_op_has(ops, enc_run) && dv_op_has(ops, enc_free) &&
+                dv_op_has(ops, enc_memory), "the module has the encoder ops");
+    if (!dv_op_has(ops, enc_create)) TEST_SUMMARY();
+    DvDevice *dv = ops->open(index, err, sizeof(err));
+    if (!dv) { printf("  (no %s device: %s) skipped\n", name, err); TEST_SUMMARY(); }
+    printf("  device: %s\n", ops->device_name(dv));
     ThreadPool *tp = threadpool_create(4);
     char *paths = strdup(list), *save = NULL;
     for (char *p = strtok_r(paths, ":", &save); p; p = strtok_r(NULL, ":", &save)) {
         FILE *f = fopen(p, "rb");
         if (!f) { printf("  (no file %s) skipped\n", p); continue; }
         fclose(f);
-        one_model(vk, p, tp);
+        one_model(ops, dv, p, tp);
     }
     free(paths);
     threadpool_destroy(tp);
-    vk_close(vk);
+    ops->close(dv);
     TEST_SUMMARY();
-#endif
 }

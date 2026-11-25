@@ -39,6 +39,8 @@ typedef struct CuModel CuModel;
  * sink), set once before the first model: by the module's entry, or by a
  * test that links the objects. host must outlive every model. */
 void cu_set_host(const DvHost *host);
+/* The helpers cu_set_host was given (NULL before). */
+const DvHost *cu_host(void);
 
 /* Devices, one "i: name (N GB)" line each, into buf. The count, or -1 when
  * the runtime is unusable (reason in buf). */
@@ -57,6 +59,20 @@ size_t cu_dev_memory(const CuDev *d);
 /* Device time inside steps and the number of steps since the last model
  * was created. */
 void cu_dev_busy(const CuDev *d, unsigned long long *busy_ns, unsigned long long *steps);
+
+/* For cuda/cu_encoder.c: the device's stream (a cudaStream_t) and cuBLAS
+ * handle (a cublasHandle_t), its CUDA index, and a run's device time into
+ * the busy counters (one step). */
+void *cu_dev_stream(const CuDev *d);
+void *cu_dev_blas(const CuDev *d);
+int   cu_dev_index(const CuDev *d);
+void  cu_dev_add_busy(CuDev *d, unsigned long long ns);
+/* A projection of loader type weight_type (F16, Q8_0, Q4_K, Q6_K or a type
+ * converted to Q8_0; not trellis or F32), d rows of n, as [d][n] F16 on
+ * the device (the stored type decoded there, as the decoder's F16 copies
+ * for cuBLAS), its bytes added to *total. NULL for another type or out of
+ * device memory. Current device: the caller's. */
+void *cu_weight_upload_f16(const void *src, int weight_type, int n, int d, size_t *total);
 
 const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc);
 /* Layers [l0, l1) of the model on d, KV for n_slots sequences of max_seq

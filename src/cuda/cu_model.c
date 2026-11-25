@@ -53,6 +53,8 @@ static const DvHost *g_host;
 
 void cu_set_host(const DvHost *host) { g_host = host; }
 
+const DvHost *cu_host(void) { return g_host; }
+
 /* ── Device ───────────────────────────────────────────────────────────── */
 
 struct CuDev {
@@ -484,7 +486,7 @@ const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, c
         return "only dense attention models run on " CU_API " so far";
     if (mc && mc->is_moe) return "routed-expert (MoE) models are not on the " CU_API " path yet";
     if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
-    if (cfg->is_encoder) return "encoder models run on the CPU";
+    if (cfg->is_encoder) return "encoder models run through enc_create (cuda/cu_encoder.h), not as parts";
     int hd = head_width(cfg, mc);
     if (hd != cfg->dim / cfg->n_heads && !(mc && mc->has_qk_norm)) return "head width differs from dim/heads";
     if (cfg->rope_yarn_ext_factor != 0.0f || cfg->rope_factors_long || cfg->rope_dim > 0 ||
@@ -597,29 +599,26 @@ static int upload_weight(CuModel *m, CuW *o, const void *src, int t, int n, int 
     return upload_weight_tr(m, o, src, t, n, d, NULL, 0);
 }
 
-static int upload_weight_tr(CuModel *m, CuW *o, const void *src, int t, int n, int d, CuW *const *prev,
-                            int n_prev) {
-    o->wt = map_type(t);
-    o->n = n;
-    o->d = d;
-    if (o->wt == CU_WT_TR) return upload_tr(m, o, (const TrMatrix *)src, prev, n_prev);
+/* A weight of loader type t (not trellis), d rows of n, in the device
+ * layout of shader type wt, its bytes added to *total. NULL on failure. */
+static void *upload_plain(const void *src, int t, int wt, int n, int d, size_t *total) {
     size_t e = (size_t)n * (size_t)d;
     unsigned char *h = NULL;
     size_t bytes = 0;
     const void *from = src;
-    if (o->wt == CU_WT_F16) {
+    if (wt == CU_WT_F16) {
         bytes = e * 2;
-    } else if (o->wt == CU_WT_Q8_0) {
+    } else if (wt == CU_WT_Q8_0) {
         size_t nb = (size_t)n / 32;
         bytes = e + (size_t)d * nb * 2;
         unsigned char *conv = NULL;
         const int st = dv_q8_0_source_type(t);
         if (st >= 0) {   /* another 32-element or K-quant type: Q8_0 blocks first */
             conv = (unsigned char *)malloc((size_t)d * nb * 34);
-            if (!conv || dv_to_q8_0(conv, src, st, n, d, g_host->dequant) != 0) { free(conv); return -1; }
+            if (!conv || dv_to_q8_0(conv, src, st, n, d, g_host->dequant) != 0) { free(conv); return NULL; }
         }
         h = (unsigned char *)malloc(bytes);
-        if (!h) { free(conv); return -1; }
+        if (!h) { free(conv); return NULL; }
         const unsigned char *s = conv ? conv : (const unsigned char *)src;
         for (size_t j = 0; j < (size_t)d; j++)
             for (size_t b = 0; b < nb; b++) {
@@ -628,18 +627,18 @@ static int upload_weight_tr(CuModel *m, CuW *o, const void *src, int t, int n, i
                 memcpy(h + j * (size_t)n + b * 32, blk + 2, 32);
             }
         free(conv);
-    } else if (o->wt == CU_WT_Q4K) {
+    } else if (wt == CU_WT_Q4K) {
         bytes = e / 256 * 144;
         if (t == WEIGHT_TYPE_Q4K_X8) {
             h = (unsigned char *)malloc(bytes);
-            if (!h) return -1;
+            if (!h) return NULL;
             dv_q4k_unpack_x8(h, (const unsigned char *)src, n, d);
         }
     } else {
         size_t nb = e / 256;
         bytes = nb * 212;
         h = (unsigned char *)malloc(bytes);
-        if (!h) return -1;
+        if (!h) return NULL;
         for (size_t i = 0; i < nb; i++) {
             const unsigned char *b = (const unsigned char *)src + i * 210;
             memcpy(h + i * 192, b, 192);
@@ -652,10 +651,56 @@ static int upload_weight_tr(CuModel *m, CuW *o, const void *src, int t, int n, i
         }
     }
     if (h) from = h;
-    o->q = dev_upload(m, from, bytes);
+    void *p = NULL;
+    if (cudaMalloc(&p, bytes) == cudaSuccess && cudaMemcpy(p, from, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(p);
+        p = NULL;
+    }
     free(h);
+    if (p) *total += bytes;
+    return p;
+}
+
+static int upload_weight_tr(CuModel *m, CuW *o, const void *src, int t, int n, int d, CuW *const *prev,
+                            int n_prev) {
+    o->wt = map_type(t);
+    o->n = n;
+    o->d = d;
+    if (o->wt == CU_WT_TR) return upload_tr(m, o, (const TrMatrix *)src, prev, n_prev);
+    o->q = upload_plain(src, t, o->wt, n, d, &m->device_bytes);
     if (o->wt == CU_WT_F16) o->h = o->q;
     return o->q ? 0 : -1;
+}
+
+void *cu_weight_upload_f16(const void *src, int weight_type, int n, int d, size_t *total) {
+    const int wt = map_type(weight_type);
+    if (wt < 0 || wt == CU_WT_TR) return NULL;
+    size_t qbytes = 0;
+    void *q = upload_plain(src, weight_type, wt, n, d, &qbytes);
+    if (!q || wt == CU_WT_F16) {
+        if (q) *total += qbytes;
+        return q;
+    }
+    void *h = NULL;
+    const size_t bytes = (size_t)n * (size_t)d * 2;
+    int ok = cudaMalloc(&h, bytes) == cudaSuccess && cu_dequant_f16(NULL, q, wt, n, d, 0, d, h) == 0 &&
+             cudaDeviceSynchronize() == cudaSuccess;
+    cudaFree(q);
+    if (!ok) {
+        cudaFree(h);
+        return NULL;
+    }
+    *total += bytes;
+    return h;
+}
+
+void *cu_dev_stream(const CuDev *d) { return d ? (void *)d->stream : NULL; }
+void *cu_dev_blas(const CuDev *d) { return d ? (void *)d->blas : NULL; }
+int cu_dev_index(const CuDev *d) { return d ? d->index : -1; }
+
+void cu_dev_add_busy(CuDev *d, unsigned long long ns) {
+    atomic_fetch_add(&d->busy_ns, ns);
+    atomic_fetch_add(&d->steps, 1);
 }
 
 /* The classifier: the loader's raw Q8_0 / K-quant head as stored, else
