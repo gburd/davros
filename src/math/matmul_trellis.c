@@ -42,6 +42,7 @@ static inline uint64_t window(const uint32_t *row, unsigned words, unsigned bit)
     return v >> (bit & 31u);
 }
 
+#if TN_HAS_AVX2 || TN_HAS_NEON
 /* The 64 stream bits from byte `byte` of the row, unaligned: window's bits
  * where the row has 8 bytes left (little-endian, as every target). */
 static inline uint64_t window_at(const uint32_t *row, unsigned byte) {
@@ -57,6 +58,7 @@ static inline int first_fast(int P, int k, int full) {
     while (j < full && (unsigned)(P - TR_CHUNK - j) * (unsigned)k / 8u + 8u > row_bytes) j += TR_CHUNK;
     return j;
 }
+#endif
 
 /* The lane fold and the tail, shared by every kernel. */
 static inline float finish(const float lanes[8], const float *wv_tail, const float *x_tail,
