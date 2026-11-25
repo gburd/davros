@@ -35,13 +35,6 @@ void encoder_layernorm(float *out, const float *x, const float *w, const float *
     }
 }
 
-/* out[n][rows] = x[n][cols] W^T + b. */
-static void enc_linear(float *out, const float *x, const EncLinear *L, int cols, int rows, int n,
-                       ThreadPool *tp) {
-    tn_dense_matmul_dispatch_batch(out, x, L->w, L->type, cols, rows, n, tp);
-    if (L->b)
-        for (int k = 0; k < n; k++) tn_vec_add(out + (size_t)k * rows, out + (size_t)k * rows, L->b, rows);
-}
 
 static float enc_gelu(float v) {
     return 0.5f * v * (1.0f + tanhf(0.79788456080286535587989211986876f * v * (1.0f + 0.044715f * v * v)));
@@ -79,6 +72,26 @@ static int enc_aborted(const EncRun *run) {
 }
 
 static ThreadPool *enc_tp(const EncRun *run) { return run ? run->tp : NULL; }
+
+/* Rows of one projection call between abort polls: a 7000-row FFN took
+ * 5 s on an 8-core aarch64 host in one call, longer than a short
+ * --step-timeout allows between polls. Rows are independent, so the split
+ * does not change the result; the weights are read once per chunk. */
+#define ENC_ROW_CHUNK 1024
+
+/* out[n][rows] = x[n][cols] W^T + b, in chunks of rows; stops early (the
+ * rest left undone) once run's abort poll says so. */
+static void enc_linear(float *out, const float *x, const EncLinear *L, int cols, int rows, int n,
+                       const EncRun *run) {
+    for (int k0 = 0; k0 < n; k0 += ENC_ROW_CHUNK) {
+        if (k0 && enc_aborted(run)) return;
+        const int m = n - k0 < ENC_ROW_CHUNK ? n - k0 : ENC_ROW_CHUNK;
+        tn_dense_matmul_dispatch_batch(out + (size_t)k0 * rows, x + (size_t)k0 * cols, L->w, L->type, cols,
+                                       rows, m, enc_tp(run));
+    }
+    if (L->b)
+        for (int k = 0; k < n; k++) tn_vec_add(out + (size_t)k * rows, out + (size_t)k * rows, L->b, rows);
+}
 
 /* Attention runs in tiles: a block of ENC_ATT_QB query rows of one head
  * walks the keys ENC_ATT_KB at a time with an online softmax, so each K
@@ -355,9 +368,9 @@ static void enc_attention(const EncoderWeights *ew, const EncLayer *L, const flo
     const int dim = ew->dim, hd = dim / ew->n_heads;
     ThreadPool *tp = enc_tp(run);
     const float corr[2] = { 0.0f, 0.0f };
-    enc_linear(s->q, in, &L->q, dim, dim, n, tp);
-    enc_linear(s->k, in, &L->k, dim, dim, n, tp);
-    enc_linear(s->v, in, &L->v, dim, dim, n, tp);
+    enc_linear(s->q, in, &L->q, dim, dim, n, run);
+    enc_linear(s->k, in, &L->k, dim, dim, n, run);
+    enc_linear(s->v, in, &L->v, dim, dim, n, run);
     for (int k = 0; freq && k < n; k++)
         apply_rope_ex(s->q + (size_t)k * dim, s->k + (size_t)k * dim, freq, hd, s->pos[k], ew->n_heads,
                       ew->n_heads, 1.0f, 0.0f, 1.0f, corr, ROPE_LAYOUT_NEOX);
@@ -370,13 +383,13 @@ static void enc_attention(const EncoderWeights *ew, const EncLayer *L, const flo
 
 /* The FFN of layer L on the n rows of `in` into s->q (dim wide). */
 static void enc_ffn(const EncLayer *L, int act, const float *in, int n, int dim, EncScratch *s,
-                    ThreadPool *tp) {
+                    const EncRun *run) {
     const int ff = L->ff;
     const size_t nf = (size_t)n * ff;
     if (act == ENC_ACT_GEGLU_ERF || act == ENC_ACT_GEGLU || (act == ENC_ACT_SWIGLU && !L->gate.w)) {
         /* modern-bert: one up projection of 2 * ff rows, value half first
          * (ggml_geglu / ggml_swiglu on the fused tensor, not swapped). */
-        enc_linear(s->hu, in, &L->up, dim, 2 * ff, n, tp);
+        enc_linear(s->hu, in, &L->up, dim, 2 * ff, n, run);
         for (int k = 0; k < n; k++) {
             const float *u = s->hu + (size_t)k * 2 * ff;
             float *o = s->hg + (size_t)k * ff;
@@ -386,12 +399,12 @@ static void enc_ffn(const EncLayer *L, int act, const float *in, int n, int dim,
                      : (act == ENC_ACT_GEGLU ? enc_gelu(a) : enc_gelu_erf(a)) * g;
             }
         }
-        enc_linear(s->q, s->hg, &L->down, ff, dim, n, tp);
+        enc_linear(s->q, s->hg, &L->down, ff, dim, n, run);
         return;
     }
-    enc_linear(s->hu, in, &L->up, dim, ff, n, tp);
+    enc_linear(s->hu, in, &L->up, dim, ff, n, run);
     if (L->gate.w) {
-        enc_linear(s->hg, in, &L->gate, dim, ff, n, tp);
+        enc_linear(s->hg, in, &L->gate, dim, ff, n, run);
         tn_silu(s->hg, (int)nf);
         tn_vec_mul(s->hu, s->hu, s->hg, (int)nf);
     } else if (act == ENC_ACT_RELU) {
@@ -399,19 +412,18 @@ static void enc_ffn(const EncLayer *L, int act, const float *in, int n, int dim,
     } else {
         for (size_t i = 0; i < nf; i++) s->hu[i] = enc_gelu(s->hu[i]);
     }
-    enc_linear(s->q, s->hu, &L->down, ff, dim, n, tp);
+    enc_linear(s->q, s->hu, &L->down, ff, dim, n, run);
 }
 
 /* One post-norm bert / nomic-bert layer on s->x. */
 static void enc_layer_post(const EncoderWeights *ew, const EncLayer *L, int n, EncScratch *s,
                            const EncRun *run) {
     const int dim = ew->dim;
-    ThreadPool *tp = enc_tp(run);
     enc_attention(ew, L, s->x, n, ew->rope ? s->freq : NULL, 0, s, run);
-    enc_linear(s->q, s->ao, &L->o, dim, dim, n, tp);
+    enc_linear(s->q, s->ao, &L->o, dim, dim, n, run);
     enc_add_rows(s->x, s->q, n, dim);
     enc_norm_rows(s->x, n, dim, L->attn_norm_w, L->attn_norm_b, ew->eps);
-    enc_ffn(L, ew->act, s->x, n, dim, s, tp);
+    enc_ffn(L, ew->act, s->x, n, dim, s, run);
     enc_add_rows(s->x, s->q, n, dim);
     enc_norm_rows(s->x, n, dim, L->out_norm_w, L->out_norm_b, ew->eps);
 }
@@ -422,18 +434,17 @@ static void enc_layer_post(const EncoderWeights *ew, const EncLayer *L, int n, E
 static void enc_layer_pre(const EncoderWeights *ew, const EncLayer *L, int act, int rope, int n,
                           EncScratch *s, const EncRun *run) {
     const int dim = ew->dim;
-    ThreadPool *tp = enc_tp(run);
     const size_t nd = (size_t)n * dim;
     float *t = s->t;
     memcpy(t, s->x, nd * sizeof(float));
     if (L->attn_norm_w) enc_norm_rows(t, n, dim, L->attn_norm_w, L->attn_norm_b, ew->eps);
     const float *freq = !rope ? NULL : L->swa ? s->freq_swa : s->freq;
     enc_attention(ew, L, t, n, freq, L->swa ? ew->swa_window / 2 : 0, s, run);
-    enc_linear(s->q, s->ao, &L->o, dim, dim, n, tp);
+    enc_linear(s->q, s->ao, &L->o, dim, dim, n, run);
     enc_add_rows(s->x, s->q, n, dim);
     memcpy(s->ao, s->x, nd * sizeof(float));
     enc_norm_rows(s->ao, n, dim, L->out_norm_w, L->out_norm_b, ew->eps);
-    enc_ffn(L, act, s->ao, n, dim, s, tp);
+    enc_ffn(L, act, s->ao, n, dim, s, run);
     enc_add_rows(s->x, s->q, n, dim);
 }
 
@@ -515,7 +526,6 @@ TernaryError encoder_rank(const EncoderWeights *ew, const EncSeq *seqs, int n_se
     EncScratch s;
     TernaryError e = encoder_hidden(ew, seqs, n_seq, &s, run);
     if (e != TN_OK) return e;
-    ThreadPool *tp = enc_tp(run);
     const int dim = ew->dim;
     /* Step 1: pool each sequence into the rows of s.q (as many as sequences). */
     for (int q = 0, r0 = 0; q < n_seq; r0 += seqs[q].n, q++)
@@ -523,7 +533,7 @@ TernaryError encoder_rank(const EncoderWeights *ew, const EncSeq *seqs, int n_se
     /* Step 2: cls -> activation -> cls_norm (llama.cpp's order), then cls_out. */
     float *p = s.q;
     if (r->cls.w) {
-        enc_linear(s.k, s.q, &r->cls, dim, dim, n_seq, tp);
+        enc_linear(s.k, s.q, &r->cls, dim, dim, n_seq, run);
         for (size_t i = 0; i < (size_t)n_seq * dim; i++) {
             const float h = s.k[i];
             s.k[i] = r->act == ENC_RANK_ACT_GELU ? enc_gelu_erf(h)
@@ -532,7 +542,7 @@ TernaryError encoder_rank(const EncoderWeights *ew, const EncSeq *seqs, int n_se
         if (r->cls_norm_w) enc_norm_rows(s.k, n_seq, dim, r->cls_norm_w, r->cls_norm_b, ew->eps);
         p = s.k;
     }
-    enc_linear(out, p, &r->cls_out, dim, r->n_out, n_seq, tp);
+    enc_linear(out, p, &r->cls_out, dim, r->n_out, n_seq, run);
     return TN_OK;
 }
 
@@ -552,7 +562,6 @@ TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, 
     EncScratch s;
     TernaryError e = encoder_hidden(ew, ss, n_seq, &s, run);
     if (e != TN_OK) return e;
-    ThreadPool *tp = enc_tp(run);
     const int dim = ew->dim;
     /* Step 1: each sequence's question type row, then the head's blocks
      * (no RoPE, full attention within each sequence, ReLU). */
@@ -573,9 +582,9 @@ TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, 
         for (int i = 0; i < seqs[q].n_rows; i++, m++)
             memcpy(s.t + (size_t)m * dim, s.x + (size_t)(r0 + seqs[q].rows[i]) * dim, (size_t)dim * sizeof(float));
     enc_norm_rows(s.t, m, dim, d->cls_norm_w, d->cls_norm_b, ew->eps);
-    enc_linear(s.q, s.t, &d->cls, dim, dim, m, tp);
+    enc_linear(s.q, s.t, &d->cls, dim, dim, m, run);
     for (size_t i = 0; i < (size_t)m * dim; i++) s.q[i] = enc_gelu_erf(s.q[i]);
-    enc_linear(s.k, s.q, &d->cls_out, dim, 1, m, tp);
+    enc_linear(s.k, s.q, &d->cls_out, dim, 1, m, run);
     for (int q = 0, k = 0; q < n_seq; q++)
         for (int i = 0; i < seqs[q].n_rows; i++, k++) seqs[q].out[i] = s.k[k];
     return TN_OK;
