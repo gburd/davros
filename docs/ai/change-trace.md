@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-25 — RVV kernels for every quant type, at the X100's cost model (wip/w5-rvv)
+
+- What: `src/math/matmul_rvv.c` gains Q4_0, Q4_1, Q5_0, Q5_1 row dots (one shared row loop,
+  `rvv_row_q8a`) and Q5_K, Q3_K/Q2_K block dots (`tn_rvv_q5k_block_dot`,
+  `tn_rvv_q2plane_block_dot`, called from matmul_kq.c's block-sum helpers). Every kernel stores
+  its block reductions to a stack array (vse32) and runs the float updates after them, and runs at
+  the smallest LMUL its data fills, strip-mined for VLEN 128 (Q6_K stays at m1, vl 16).
+  `tools/rvv_vlen_check.c` checks every integer dot at any VLEN under qemu.
+- Why: brief w5-rvv; Q5_0 took 67% of a davros-quantized Q4_K_M's decode. perf put 55% of the
+  Q4_0 dot on the stall after `vmv.x.s`, and a microbenchmark showed the X100 costs an op by LMUL,
+  not vl (e8 m2 vl 32: 0.40 s; m1 vl 32: 0.20 s; mf2 vl 16: 0.15 s).
+- Verified (lixr): unit tests bit-exact against scalar, planted bugs fail; rvv_vlen_check 0
+  mismatches at VLEN 128-1024 (gcc and clang, x86 qemu 10.2.2); A/B 6 rounds against master,
+  8 threads: SmolLM2-1.7B Q4_K_M 5.90 -> 7.43, Q4_0 3.29 -> 7.51, Q5_K_M 1.87 -> 6.87, Q3_K_M
+  1.52 -> 5.87, Q2_K 1.25 -> 6.41, Q8_0 5.97 -> 7.75; 1.6x to 2.6x llama.cpp 7d7f028's RVV build.
+  Report: docs/reports/rvv-2026-11-25.md.
 ### 2026-11-25 — HIP/ROCm module from the CUDA sources (wip/w5-hip, ROADMAP 5.5, 5.14)
 
 - What: `include/cuda/cu_compat.h` maps the CUDA runtime and cuBLAS names the module uses to

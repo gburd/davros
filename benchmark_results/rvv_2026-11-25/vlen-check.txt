@@ -1,0 +1,12 @@
+vc-gcc VLEN 128: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 0 Q6_K 0 -> ok
+vc-gcc VLEN 256: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 0 Q6_K 0 -> ok
+vc-gcc VLEN 512: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 0 Q6_K 0 -> ok
+vc-gcc VLEN 1024: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 0 Q6_K 0 -> ok
+vc-clang VLEN 128: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 0 Q6_K 0 -> ok
+vc-clang VLEN 256: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 0 Q6_K 0 -> ok
+vc-clang VLEN 512: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 0 Q6_K 0 -> ok
+vc-clang VLEN 1024: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 0 Q6_K 0 -> ok
+vc-gcc-plant VLEN 128: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 30 Q6_K 0 -> FAIL
+vc-gcc-plant VLEN 256: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 0 Q6_K 0 -> ok
+vc-gcc-plant VLEN 512: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 0 Q6_K 0 -> ok
+vc-gcc-plant VLEN 1024: Q4_0 0 Q4_1 0 Q5_0 0 Q5_1 0 Q8_0 0 Q5_K 0 Q3_K 0 Q2_K 0 Q4_K 0 Q6_K 0 -> ok

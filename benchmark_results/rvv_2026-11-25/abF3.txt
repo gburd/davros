@@ -1,0 +1,26 @@
+benchlock: lixr load average: 7.23, 9.94, 10.05
+smollm2-q4_k_m t=8 branch r=1 50.76
+smollm2-q4_k_m t=8 master r=1 23.73
+smollm2-q4_k_m t=8 branch r=2 50.30
+smollm2-q4_k_m t=8 master r=2 24.29
+smollm2-q4_k_m t=8 branch r=3 50.94
+smollm2-q4_k_m t=8 master r=3 23.87
+smollm2-q4_k_m t=8 branch r=4 50.79
+smollm2-q4_k_m t=8 master r=4 23.65
+smollm2-q4_k_m t=8 branch r=5 51.56
+smollm2-q4_k_m t=8 master r=5 23.90
+smollm2-q4_k_m t=8 branch r=6 51.35
+smollm2-q4_k_m t=8 master r=6 24.18
+smollm2-1.7b-q8_0 t=8 branch r=1 7.81
+smollm2-1.7b-q8_0 t=8 master r=1 5.97
+smollm2-1.7b-q8_0 t=8 branch r=2 7.75
+smollm2-1.7b-q8_0 t=8 master r=2 5.99
+smollm2-1.7b-q8_0 t=8 branch r=3 7.76
+smollm2-1.7b-q8_0 t=8 master r=3 5.97
+smollm2-1.7b-q8_0 t=8 branch r=4 7.72
+smollm2-1.7b-q8_0 t=8 master r=4 5.95
+smollm2-1.7b-q8_0 t=8 branch r=5 7.68
+smollm2-1.7b-q8_0 t=8 master r=5 5.99
+smollm2-1.7b-q8_0 t=8 branch r=6 7.78
+smollm2-1.7b-q8_0 t=8 master r=6 5.97
+benchlock: done, lixr load average: 10.60, 10.26, 10.15

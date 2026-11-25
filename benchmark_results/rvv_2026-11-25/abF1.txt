@@ -1,0 +1,39 @@
+benchlock: lixr load average: 4.71, 5.36, 5.62
+smollm2-1.7b-q4_k_m t=8 branch r=1 7.42
+smollm2-1.7b-q4_k_m t=8 master r=1 5.88
+smollm2-1.7b-q4_k_m t=8 branch r=2 7.36
+smollm2-1.7b-q4_k_m t=8 master r=2 5.87
+smollm2-1.7b-q4_k_m t=8 branch r=3 7.45
+smollm2-1.7b-q4_k_m t=8 master r=3 5.92
+smollm2-1.7b-q4_k_m t=8 branch r=4 7.43
+smollm2-1.7b-q4_k_m t=8 master r=4 5.93
+smollm2-1.7b-q4_k_m t=8 branch r=5 7.48
+smollm2-1.7b-q4_k_m t=8 master r=5 5.89
+smollm2-1.7b-q4_k_m t=8 branch r=6 7.47
+smollm2-1.7b-q4_k_m t=8 master r=6 5.92
+smollm2-1.7b-q4_k_m-davros t=8 branch r=1 7.48
+smollm2-1.7b-q4_k_m-davros t=8 master r=1 5.94
+smollm2-1.7b-q4_k_m-davros t=8 branch r=2 7.47
+smollm2-1.7b-q4_k_m-davros t=8 master r=2 5.93
+smollm2-1.7b-q4_k_m-davros t=8 branch r=3 7.44
+smollm2-1.7b-q4_k_m-davros t=8 master r=3 5.90
+smollm2-1.7b-q4_k_m-davros t=8 branch r=4 7.49
+smollm2-1.7b-q4_k_m-davros t=8 master r=4 5.94
+smollm2-1.7b-q4_k_m-davros t=8 branch r=5 7.46
+smollm2-1.7b-q4_k_m-davros t=8 master r=5 5.96
+smollm2-1.7b-q4_k_m-davros t=8 branch r=6 7.44
+smollm2-1.7b-q4_k_m-davros t=8 master r=6 5.94
+smollm2-1.7b-q4_0 t=8 branch r=1 7.51
+smollm2-1.7b-q4_0 t=8 master r=1 3.30
+smollm2-1.7b-q4_0 t=8 branch r=2 7.48
+smollm2-1.7b-q4_0 t=8 master r=2 3.28
+smollm2-1.7b-q4_0 t=8 branch r=3 7.55
+smollm2-1.7b-q4_0 t=8 master r=3 3.30
+smollm2-1.7b-q4_0 t=8 branch r=4 7.52
+smollm2-1.7b-q4_0 t=8 master r=4 3.30
+smollm2-1.7b-q4_0 t=8 branch r=5 7.52
+smollm2-1.7b-q4_0 t=8 master r=5 3.29
+smollm2-1.7b-q4_0 t=8 branch r=6 7.51
+smollm2-1.7b-q4_0 t=8 master r=6 3.29
+/scratch/davros/aws/benchlock.sh: line 13: syntax error near unexpected token `;;'
+/scratch/davros/aws/benchlock.sh: line 13: `    flock -w 5400 7 || { echo "benchlock: $O busy for 90 min"; exit 75; };;'

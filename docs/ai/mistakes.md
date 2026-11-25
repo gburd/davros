@@ -22,6 +22,22 @@
   `attn_head_dim`) is taken from there everywhere; a hook that drops calls whose shape does not
   match its entry should count them, so a silent skip shows up.
 
+### 2026-11-25 — RVV kernels sized their register groups for VLEN 128
+
+- The 2026-11-24 RVV kernels picked the LMUL that holds a block at VLEN 128, the RVV minimum
+  (e8 m2 for 32 bytes, m1 for 16), on the assumption that only vl matters for cost. The SpacemiT
+  X100 (VLEN 256) charges an instruction by its LMUL: e8 m2 at vl 32 took twice e8 m1 at vl 32
+  (0.40 s against 0.20 s per 1e8 widening multiply-accumulates). Half of every group was empty
+  and every vector op cost double. Each block also moved its reduction to a scalar register
+  (`vmv.x.s`), which stalls until the vector unit drains: 55% of the Q4_0 dot's samples.
+- Fix: run each kernel at the smallest group its data fills, strip-mined so VLEN 128 still works,
+  and store the reductions of eight blocks with vse32 before the float updates
+  (SmolLM2-1.7B Q4_K_M 5.9 to 7.4 tok/s, Q8_0 6.0 to 7.8 on 8 threads).
+- Prevention: on a new vector ISA, measure one op's cost at each (LMUL, vl) before choosing
+  shapes, and look for vector-to-scalar moves in the inner loop with `perf annotate`. Code that
+  strip-mines for a smaller VLEN than the host's needs a test at that VLEN:
+  `tools/rvv_vlen_check.c` under an x86-hosted qemu (Bianbu's riscv64 qemu-user 10.2.1
+  miscomputes e8 mf2 ops).
 ### 2026-11-25 — AVX-512 SiLU returned -0 for inputs of 88.38 and more
 
 - wip/w5-cudaver: test_cu_model on Qwen3-0.6B Q8_0 failed on the T4 host (Xeon 8259CL, AVX-512):
