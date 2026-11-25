@@ -63,6 +63,7 @@ struct CuDev {
     size_t           mem;
     int              sms;
     unsigned         attn_rows;      /* head widths cu_attention_rows fits (cu_attn_rows_setup) */
+    int              q8_mma;         /* runs the int8 tensor-core GEMV (cu_gemv_q8_mma_usable) */
     cudaStream_t     stream;
     cublasHandle_t   blas;
     void            *blas_ws;
@@ -197,6 +198,7 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     const char *lim = getenv("DAVROS_CU_SMEM_LIMIT");
     if (lim && *lim && atoi(lim) < optin) optin = atoi(lim);
     d->attn_rows = cu_attn_rows_setup(optin);
+    d->q8_mma = cu_gemv_q8_mma_usable();
     if (d->attn_rows != (CU_ATTN_ROWS_HD64 | CU_ATTN_ROWS_HD128))
         fprintf(stderr, "[cuda] %s: %d KiB of shared memory per block; prompts at head width %s run on the "
                 "one-row attention kernel\n", p.name, optin / 1024,
@@ -948,7 +950,7 @@ static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, 
             CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
             m->xq_of = x;
         }
-        CHK(cu_gemv_q8(st, wt->q, m->xq, out, wt->n, wt->d, rows, acc));
+        CHK(cu_gemv_q8(st, wt->q, m->xq, out, wt->n, wt->d, rows, acc, m->dev->q8_mma));
         return;
     }
     if (!gemm) {

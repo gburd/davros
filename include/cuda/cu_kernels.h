@@ -45,12 +45,15 @@ int cu_gemv(void *st, const void *w, int wt, const float *x, float *out, int n, 
 int cu_quant_q8(void *st, const float *x, void *xq, int n, int rows);
 /* cu_gemv for Q8_0 weights on cu_quant_q8 activations (integer dots):
  * dp4a for few rows, int8 tensor cores from cu_gemv_q8_mma_rows rows on
- * (compute 8.0 and newer). Both give the same bits, so a row's output
- * does not depend on the step's row count. */
-int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d, int rows, int acc);
+ * when mma is set (the device's cu_gemv_q8_mma_usable). Both give the same
+ * bits, so a row's output does not depend on the step's row count. */
+int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d, int rows, int acc, int mma);
+/* Whether the current device runs the int8 tensor-core GEMV: this build
+ * holds code for it compiled for compute 8.0 or newer. */
+int cu_gemv_q8_mma_usable(void);
 /* Tests: sets the fewest rows that take the tensor cores (0: never; < 0
- * leaves it) and returns the previous setting (-1: not set yet). A device
- * without the kernel stays at 0. */
+ * leaves it) and returns the previous setting (-1: not set yet). It applies
+ * only where cu_gemv_q8 gets mma set. */
 int cu_gemv_q8_mma_rows(int min_rows);
 /* Rows [j0, j0 + nrows) of weight w as [nrows][n] half into dst. */
 int cu_dequant_f16(void *st, const void *w, int wt, int n, int d, int j0, int nrows, void *dst);

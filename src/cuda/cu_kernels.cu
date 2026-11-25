@@ -451,9 +451,9 @@ static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8
     else gemv_q8_kernel<R, 4><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
 }
 
-/* Fewest rows of a chunk that take gemv_q8_mma_kernel (0: never), where
- * the device runs it (compute 8.0 on); DAVROS_CU_Q8_MMA overrides
- * (tuning). */
+/* Fewest rows of a chunk that take gemv_q8_mma_kernel (0: never) on a
+ * device that runs it (cu_gemv_q8_mma_usable, kept per device by the
+ * caller); DAVROS_CU_Q8_MMA overrides (tuning). */
 #define Q8_MMA_ROWS_DEFAULT 9   /* L4 sweep 2026-11-24: dp4a wins through 8 rows, mma from 12 */
 static std::atomic<int> g_q8_mma_rows{ -1 };
 
@@ -467,7 +467,7 @@ static int code_arch(const cudaFuncAttributes *fa) {
     return fa->ptxVersion < fa->binaryVersion ? fa->ptxVersion : fa->binaryVersion;
 }
 
-static int q8_mma_usable(void) {
+extern "C" int cu_gemv_q8_mma_usable(void) {
     cudaFuncAttributes fa;
     int ok = cudaFuncGetAttributes(&fa, gemv_q8_mma_kernel<1>) == cudaSuccess && code_arch(&fa) >= 80;
     (void)cudaGetLastError();
@@ -476,7 +476,7 @@ static int q8_mma_usable(void) {
 
 extern "C" int cu_gemv_q8_mma_rows(int min_rows) {
     int prev = g_q8_mma_rows.load();
-    if (min_rows >= 0) g_q8_mma_rows.store(min_rows > 0 && q8_mma_usable() ? min_rows : 0);
+    if (min_rows >= 0) g_q8_mma_rows.store(min_rows);
     return prev;
 }
 
@@ -485,15 +485,16 @@ static void q8_once(void) {
     const char *e = getenv("DAVROS_CU_Q8_MMA");
     int v = e && *e ? atoi(e) : Q8_MMA_ROWS_DEFAULT;
     int expect = -1;   /* a test's setting stands */
-    g_q8_mma_rows.compare_exchange_strong(expect, v > 0 && q8_mma_usable() ? v : 0);
+    g_q8_mma_rows.compare_exchange_strong(expect, v > 0 ? v : 0);
 }
 
-extern "C" int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d, int rows, int acc) {
+extern "C" int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d, int rows, int acc,
+                          int mma) {
     static std::once_flag once;   /* two devices' threads may get here at once */
     std::call_once(once, q8_once);
     const uint8_t *wb = (const uint8_t *)w;
     const int8_t *x = (const int8_t *)xq;
-    int mma_from = g_q8_mma_rows.load();
+    int mma_from = mma ? g_q8_mma_rows.load() : 0;
     for (int r0 = 0; r0 < rows; r0 += CU_GEMV_MAX_ROWS) {
         int nr = rows - r0 < CU_GEMV_MAX_ROWS ? rows - r0 : CU_GEMV_MAX_ROWS;
         cudaStream_t s = ST(st);

@@ -452,7 +452,7 @@ static void batch_invariance(CuDev *d, const LoadedModel *M) {
     TEST_ASSERT(exact == S * P, "batch invariance: S-row and 1-row steps give the same bits");
     /* The Q8_0 GEMV's two kernels (dp4a, int8 tensor cores) at one row. */
     int prev = cu_gemv_q8_mma_rows(1);
-    if (cu_gemv_q8_mma_rows(-1) == 1) {
+    if (cu_gemv_q8_mma_usable()) {
         int same = 0;
         for (int p = 0; p < P; p++) {
             int t = 1 + 11 * p, s = 0;

@@ -87,9 +87,11 @@ enum { GN = 1280, GD = 200, GR = 16 };
 /* out [rows][GD] of the GEMV over the first rows of x [GR][GN]: the
  * activations quantized for exactly those rows (their layout depends on
  * the row count). Returns 0 or -1. */
+static int g_mma;   /* the device runs the tensor-core GEMV (cu_gemv_q8_mma_usable) */
+
 static int gemv_rows(const void *w, const float *x_d, void *xq_d, float *out_d, float *out, int rows, int acc) {
     if (cu_quant_q8(NULL, x_d, xq_d, GN, rows) != 0) return -1;
-    if (cu_gemv_q8(NULL, w, xq_d, out_d, GN, GD, rows, acc) != 0) return -1;
+    if (cu_gemv_q8(NULL, w, xq_d, out_d, GN, GD, rows, acc, g_mma) != 0) return -1;
     return cudaMemcpy(out, out_d, (size_t)rows * GD * 4, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
 }
 
@@ -137,7 +139,7 @@ static void gemv_parts(void) {
     int prev = cu_gemv_q8_mma_rows(0);
     for (int k = 0; k < GR; k++) {
         int ok = cu_quant_q8(NULL, x_d + (size_t)k * GN, xq_d, GN, 1) == 0 &&
-                 cu_gemv_q8(NULL, w_d, xq_d, out_d, GN, GD, 1, 0) == 0 &&
+                 cu_gemv_q8(NULL, w_d, xq_d, out_d, GN, GD, 1, 0, 0) == 0 &&
                  cudaMemcpy(one + (size_t)k * GD, out_d, GD * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
         TEST_ASSERT(ok, "one-row dp4a GEMV");
     }
@@ -151,9 +153,9 @@ static void gemv_parts(void) {
     TEST_ASSERT(worst < 1e-5, "Q8_0 GEMV matches the double reference");
 
     /* Every row count on each kernel: the baseline's bits. */
-    cu_gemv_q8_mma_rows(1);
-    int have_mma = cu_gemv_q8_mma_rows(-1) == 1;
+    int have_mma = cu_gemv_q8_mma_usable();
     for (int mode = 0; mode < 1 + have_mma; mode++) {
+        g_mma = mode;
         cu_gemv_q8_mma_rows(mode ? 1 : 0);
         int same = 0, total = 0;
         for (int r = 1; r <= GR; r++) {
@@ -339,8 +341,7 @@ int main(void) {
     /* The tensor-core GEMV needs code built for compute 8.0 or newer, not
      * only a new device: PTX for an older architecture JIT-compiles to a
      * kernel without the mma instructions. */
-    int prev = cu_gemv_q8_mma_rows(1), mma = cu_gemv_q8_mma_rows(-1) == 1;
-    cu_gemv_q8_mma_rows(prev > 0 ? prev : 0);
+    int mma = cu_gemv_q8_mma_usable();
     printf("  int8 tensor-core GEMV: %s\n", mma ? "available" : "unavailable");
     TEST_ASSERT(major >= 8 || !mma, "a device below compute 8.0 never runs the int8 tensor-core GEMV");
     gemv_parts();
