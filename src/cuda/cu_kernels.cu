@@ -349,6 +349,7 @@ static __device__ __forceinline__ void mma_s8(int d[4], const uint32_t a[4], uin
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
     (void)d; (void)a; (void)b0; (void)b1;
+    __trap();   /* selected without the code for it: fail the step, not zeros */
 #endif
 }
 
@@ -456,9 +457,19 @@ static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8
 #define Q8_MMA_ROWS_DEFAULT 9   /* L4 sweep 2026-11-24: dp4a wins through 8 rows, mma from 12 */
 static std::atomic<int> g_q8_mma_rows{ -1 };
 
+/* The architecture the loaded code was compiled for, which is what the
+ * __CUDA_ARCH__ guards of the mma helpers test. After a PTX JIT,
+ * binaryVersion is the device's, so a module with only older PTX would
+ * pass a binaryVersion check with the helpers compiled empty; ptxVersion
+ * is the PTX's. The minimum errs toward off should an image report no
+ * PTX version. */
+static int code_arch(const cudaFuncAttributes *fa) {
+    return fa->ptxVersion < fa->binaryVersion ? fa->ptxVersion : fa->binaryVersion;
+}
+
 static int q8_mma_usable(void) {
     cudaFuncAttributes fa;
-    int ok = cudaFuncGetAttributes(&fa, gemv_q8_mma_kernel<1>) == cudaSuccess && fa.binaryVersion >= 80;
+    int ok = cudaFuncGetAttributes(&fa, gemv_q8_mma_kernel<1>) == cudaSuccess && code_arch(&fa) >= 80;
     (void)cudaGetLastError();
     return ok;
 }
@@ -888,6 +899,7 @@ static __device__ __forceinline__ void mma16816(float d[4], const uint32_t a[4],
                  : "r"(a[2]), "r"(a[3]), "r"(b1));
 #else
     (void)d; (void)a; (void)b0; (void)b1;
+    __trap();   /* as mma_s8 */
 #endif
 }
 
@@ -902,6 +914,7 @@ static __device__ __forceinline__ void ldsm_x4_t(uint32_t r[4], const void *p) {
 #else
     (void)p;
     r[0] = r[1] = r[2] = r[3] = 0;
+    __trap();   /* as mma_s8 */
 #endif
 }
 
@@ -1061,7 +1074,7 @@ template <int HD>
 static int attn_rows_fits(int smem_optin) {
     size_t sm = attn_rows_smem<HD>();
     cudaFuncAttributes fa;
-    if (cudaFuncGetAttributes(&fa, attn_rows_kernel<HD>) != cudaSuccess || fa.binaryVersion < AR_MMA_ARCH)
+    if (cudaFuncGetAttributes(&fa, attn_rows_kernel<HD>) != cudaSuccess || code_arch(&fa) < AR_MMA_ARCH)
         return 0;
     if (sm > (size_t)smem_optin) return 0;
     return cudaFuncSetAttribute(attn_rows_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) ==

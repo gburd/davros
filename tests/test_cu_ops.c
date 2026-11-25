@@ -334,12 +334,15 @@ int main(void) {
     unsigned mask = cu_attn_rows_setup(optin);
     printf("  device %d: compute %d.x, %d KiB shared memory per block, prompt attention mask %u\n", dev, major,
            optin / 1024, mask);
-    if (major >= 8) {
+    if (major >= 8)
         TEST_ASSERT(mask == (CU_ATTN_ROWS_HD64 | CU_ATTN_ROWS_HD128), "prompt attention runs both head widths");
-        int prev = cu_gemv_q8_mma_rows(1);
-        TEST_ASSERT(cu_gemv_q8_mma_rows(-1) == 1, "compute 8.0 on runs the int8 tensor-core GEMV");
-        cu_gemv_q8_mma_rows(prev > 0 ? prev : 0);
-    }
+    /* The tensor-core GEMV needs code built for compute 8.0 or newer, not
+     * only a new device: PTX for an older architecture JIT-compiles to a
+     * kernel without the mma instructions. */
+    int prev = cu_gemv_q8_mma_rows(1), mma = cu_gemv_q8_mma_rows(-1) == 1;
+    cu_gemv_q8_mma_rows(prev > 0 ? prev : 0);
+    printf("  int8 tensor-core GEMV: %s\n", mma ? "available" : "unavailable");
+    TEST_ASSERT(major >= 8 || !mma, "a device below compute 8.0 never runs the int8 tensor-core GEMV");
     gemv_parts();
     attn_parts(mask);
     TEST_SUMMARY();
