@@ -100,6 +100,7 @@ make release CUDA=1 [CUDA_HOME=/usr/local/cuda] [CUDA_ARCH=native]  # + build/da
 make release HIP=1 [ROCM_PATH=/opt/rocm] [HIP_ARCH="gfx90a gfx1100"]  # + build/davros-hip.so (cmake -DDAVROS_HIP=ON; untested on AMD hardware)
 ./davros --list-devices; ./davros --server --device vulkan --parallel 16 --model m.gguf
 ./davros --server --device vulkan --gpu-layers 12 --model m.gguf   # last 12 layers on the GPU, rest on the CPU
+./davros --server --device cuda:0,cuda:1 [--gpu-layers 13,11] --model m.gguf   # layers over two GPUs
 ./davros --version  # version + detected SIMD backend (no model needed)
 # Binary: `davros` (2026-11-08 fork rename; was `pz` in Project Zero, `adaptive_ai_engine` before).
 ./davros --model models/<m>.gguf --prompt "..." \
