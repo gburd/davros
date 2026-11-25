@@ -17,6 +17,10 @@
  *     Q8_0 (GEMM) and Q4_K/Q6_K (multi-vector K-quant dots) experts.
  *  6. The K-quant multi-vector row dots (one row, several activations)
  *     give each activation the single-row dot's bits.
+ *  7. Q5_K, Q3_K and Q2_K experts (what --fit writes) run in the fused
+ *     executor: they match an F32 reference of their dequantized weights
+ *     within the activation rounding, and rows at once give each row the
+ *     bits it gets alone.
  *  4. Router weighting options (MoEConfig gating / norm / scale): default =
  *     raw softmax probabilities (DeepSeek-V2-Lite), norm sums the selected
  *     weights to 1 (Qwen3-MoE), scale multiplies, sigmoid gating selects on
@@ -33,6 +37,8 @@
 #include "transformer/mxfp4_dot.h"
 #include "math/simd_dispatch.h"
 #include "core/gguf_reader.h"
+#include "core/gguf_quant.h"
+#include "quant/kquant.h"
 #include "threading/thread_pool.h"
 #include "sampling/rng.h"
 #include "transformer/moe_ffn.h"
@@ -611,6 +617,84 @@ static void test_router_opts(void) {
                 "selection bias does not enter the weight");
 }
 
+/* Q5_K, Q3_K and Q2_K experts: three experts of one type (gate, up and
+ * down), quantized from random floats by quant/kquant.h, two picks a row.
+ * Against the F32 reference of the dequantized weights, and n rows at once
+ * against each row alone. */
+static void test_kq_experts(void) {
+    enum { KD = 512, KH = 256, KE = 3, KR = 4, KP = 2 };
+    static const int types[3] = { GGUF_TYPE_Q5_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q2_K };
+    unsigned long long r; rng_seed(&r, 4141);
+    float *wf = (float *)malloc(sizeof(float) * KD * KH * KE * 3);
+    float *wd = (float *)malloc(sizeof(float) * KD * KH * KE * 3);
+    for (int t = 0; t < 3; t++) {
+        const int ty = types[t];
+        const size_t gr = kq_row_size(ty, KD), dr = kq_row_size(ty, KH);
+        uint8_t *g = (uint8_t *)malloc(gr * KH * KE), *u = (uint8_t *)malloc(gr * KH * KE);
+        uint8_t *dn = (uint8_t *)malloc(dr * KD * KE);
+        for (int i = 0; i < KD * KH * KE * 3; i++) wf[i] = (rng_float(&r) * 2.0f - 1.0f) * 0.06f;
+        const size_t ne = (size_t)KD * KH * KE;
+        kq_quantize_rows(ty, wf, g, (int64_t)KH * KE, KD, NULL);
+        kq_quantize_rows(ty, wf + ne, u, (int64_t)KH * KE, KD, NULL);
+        kq_quantize_rows(ty, wf + 2 * ne, dn, (int64_t)KD * KE, KH, NULL);
+        gguf_dequant(wd, g, ty, ne);
+        gguf_dequant(wd + ne, u, ty, ne);
+        gguf_dequant(wd + 2 * ne, dn, ty, ne);
+        TnMoEExpertJob ex[KE];
+        int ok = 1;
+        for (int e = 0; e < KE; e++) {
+            TnMoEExpertJob j = { g + (size_t)e * gr * KH, u + (size_t)e * gr * KH,
+                                 dn + (size_t)e * dr * KD, ty, ty, ty, KH, 1.0f, NULL, NULL, NULL };
+            ok &= moe_experts_job_ok(&j, KD);
+            ex[e] = j;
+        }
+        TEST_ASSERT(ok, "Q5_K / Q3_K / Q2_K expert jobs supported");
+        static float x[KR][KD], out[KR][KD], one[KD], ref[KD];
+        const int pick[KR][KP] = { { 0, 2 }, { 1, 0 }, { 2, 1 }, { 0, 1 } };
+        const float wgt[KR][KP] = { { 0.7f, 0.3f }, { 0.6f, 0.4f }, { 0.55f, 0.45f }, { 0.5f, 0.5f } };
+        for (int k = 0; k < KR; k++)
+            for (int i = 0; i < KD; i++) x[k][i] = rng_float(&r) * 2.0f - 1.0f;
+        memset(out, 0, sizeof(out));
+        TnMoERows rr = { &out[0][0], &x[0][0], KD, KD, KR, ex, KE, &pick[0][0], &wgt[0][0], KP };
+        TEST_ASSERT(moe_experts_forward_rows(&rr, KD, 0, NULL) == 0, "K-quant experts run");
+        float maxd = 0.0f, maxr = 0.0f;
+        int same = 1;
+        for (int k = 0; k < KR; k++) {
+            memset(one, 0, sizeof(one));
+            TnMoERows r1 = { one, x[k], KD, KD, 1, ex, KE, pick[k], wgt[k], KP };
+            same &= moe_experts_forward_rows(&r1, KD, 0, NULL) == 0 &&
+                    memcmp(one, out[k], sizeof(one)) == 0;
+            memset(ref, 0, sizeof(ref));
+            for (int p = 0; p < KP; p++) {
+                const int e = pick[k][p];
+                const float *wg = wd + (size_t)e * KH * KD, *wu = wg + ne;
+                const float *wn = wd + 2 * ne + (size_t)e * KD * KH;
+                float h[KH];
+                for (int o = 0; o < KH; o++) {
+                    float a = 0.0f, b = 0.0f;
+                    for (int i = 0; i < KD; i++) { a += wg[o * KD + i] * x[k][i]; b += wu[o * KD + i] * x[k][i]; }
+                    h[o] = a / (1.0f + expf(-a)) * b;
+                }
+                for (int o = 0; o < KD; o++) {
+                    float d = 0.0f;
+                    for (int i = 0; i < KH; i++) d += wn[o * KH + i] * h[i];
+                    ref[o] += wgt[k][p] * d;
+                }
+            }
+            for (int o = 0; o < KD; o++) {
+                maxr = fmaxf(maxr, fabsf(ref[o]));
+                maxd = fmaxf(maxd, fabsf(out[k][o] - ref[o]));
+            }
+        }
+        printf("  %s experts vs F32 reference: max |diff| %.3g of %.3g\n", gguf_type_name(ty),
+               (double)maxd, (double)maxr);
+        TEST_ASSERT(maxr > 0.0f && maxd <= 0.03f * maxr, "K-quant experts match the reference");
+        TEST_ASSERT(same, "K-quant experts: rows at once == each row alone (bits)");
+        free(g); free(u); free(dn);
+    }
+    free(wf); free(wd);
+}
+
 int main(void) {
     tn_simd_init();
     printf("=== MoE fused experts / Q8_0-activation kernels ===\n");
@@ -621,5 +705,6 @@ int main(void) {
     RUN_TEST(test_router_opts);
     RUN_TEST(test_ffn_rows_match_single);
     RUN_TEST(test_gpt_oss_experts);
+    RUN_TEST(test_kq_experts);
     TEST_SUMMARY();
 }
