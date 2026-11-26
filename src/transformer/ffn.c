@@ -32,7 +32,11 @@ static void ffn_activate(float *x, int n, int act_type) {
     }
 }
 
-/* ffn_activate then hb *= hb2 over rows [start, end) of hidden_dim each. */
+/* ffn_activate then hb *= hb2 over rows [start, end) of hidden_dim each,
+ * one call per row: a SIMD activation finishes a call with a scalar tail
+ * (silu_avx512 with expf), so a call over several rows would give a row's
+ * last values other bits than the single-token path does, by where the
+ * call starts. */
 typedef struct {
     float       *hb;
     const float *hb2;
@@ -41,11 +45,13 @@ typedef struct {
 
 static void ffn_act_rows_task(void *arg, int thread_id, int start, int end) {
     const FfnActArgs *a = (const FfnActArgs *)arg;
+    const int hd = a->hidden_dim;
     (void)thread_id;
-    const size_t off = (size_t)start * a->hidden_dim;
-    const int len = (end - start) * a->hidden_dim;
-    ffn_activate(a->hb + off, len, a->act_type);
-    tn_vec_mul(a->hb + off, a->hb + off, a->hb2 + off, len);
+    for (int k = start; k < end; k++) {
+        float *h = a->hb + (size_t)k * hd;
+        ffn_activate(h, hd, a->act_type);
+        tn_vec_mul(h, h, a->hb2 + (size_t)k * hd, hd);
+    }
 }
 
 void ffn_forward(RunState *s, const TransformerWeights *w,
@@ -205,9 +211,10 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
         lora_apply_rows(sb->hb2, sb->xb, sb->row_lora, LORA_TARGET_UP,   layer, dim, hidden_dim, n_tokens, tp);
     }
 
-    /* Activation + SwiGLU gate: purely elementwise, so splitting the
-     * rows over the pool gives the same bits as one call. A decode step's
-     * few rows stay on this thread (a dispatch costs more than they do). */
+    /* Activation + SwiGLU gate, each row computed alone, so a row's bits
+     * do not depend on the row count or the split over the pool. A decode
+     * step's few rows stay on this thread (a dispatch costs more than
+     * they do). */
     FfnActArgs aa = { sb->hb, sb->hb2, hidden_dim, cfg->act_type };
     if (n_tokens >= 8) threadpool_dispatch_chunked(tp, ffn_act_rows_task, &aa, n_tokens, 0);
     else ffn_act_rows_task(&aa, 0, 0, n_tokens);
