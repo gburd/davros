@@ -373,6 +373,13 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
                 "the whole model); use layers, single or auto\n");
         return -1;
     }
+    /* One count cannot say how a list shares the layers; "all" keeps
+     * meaning the measured split. */
+    if (o->layer_list_n == 0 && o->gpu_layers >= 0) {
+        fprintf(stderr, "Error: --gpu-layers %d with a device list: give one count per device "
+                "(n1,n2,...), or leave it out for a measured split\n", o->gpu_layers);
+        return -1;
+    }
     /* Step 1: open every device, then the split: --gpu-layers' list, or
      * measured. */
     if (open_all(o->device, cfg, w, mc, tp, d, &nd) != 0) return -1;

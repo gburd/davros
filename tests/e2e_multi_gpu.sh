@@ -13,7 +13,7 @@
 #     concurrent greedy replies equal to --placement single's (the parts in
 #     turn), and every GPU's device thread ran jobs;
 #   - a split that does not sum to the model's layers is refused, and so
-#     is a list of counts without a device list.
+#     are a list of counts without a device list and one count with one.
 # E2E_DEVICES: the device list (default: the first two devices of
 # E2E_DEVICE's kind, vulkan, cuda or hip, that --list-devices shows, llvmpipe
 # last: it is slow). Skips (exit 0) with fewer than two.
@@ -207,6 +207,15 @@ if [ "$rc" = 1 ] && grep -q 'needs a --device list' "$TMP/bad2.log"; then
     pass "a list of counts with one device is refused"
 else
     fail "counts with one device: rc=$rc $(tail -2 "$TMP/bad2.log")"
+fi
+
+timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+    --device "$E2E_DEVICES" --gpu-layers 6 > "$TMP/bad3.log" 2>&1
+rc=$?
+if [ "$rc" = 1 ] && grep -q 'with a device list: give one count per device' "$TMP/bad3.log"; then
+    pass "one count with a device list is refused"
+else
+    fail "one count with a device list: rc=$rc $(tail -2 "$TMP/bad3.log")"
 fi
 
 echo ""
