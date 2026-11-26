@@ -26,6 +26,14 @@
   `davros_config.c`, `tests/e2e_remote_layers.sh` (a SIGSTOPped coordinator, and one whose
   packets nft drops inside `unshare -rn`). Windows keeps the OS keepalive timings (libxtc applies
   only SO_KEEPALIVE there).
+- Review fixes (2026-11-26): each reconnect attempt gets at least 1 s and the backoff caps at
+  1 s (a worker freeing its slot as the window ended was never reached); the start-up wait is
+  35 s unless `--remote-retry-s` is given; one deadline covers the start-up from the first
+  attempt (a SYN-dropping host held it about 130 s, a hung peer for good) and "gave up after N s"
+  says when it ran out; a wrong handshake magic is named and final. e2e: the 3 s tie, a hung
+  worker at start-up, an SSH-banner peer, the keepalive case under `sudo -n ... setpriv` where
+  user namespaces are blocked, a TCP_USER_TIMEOUT check (nft drops the ACKs of a reply), and
+  the skip count in the summary line.
 ### 2026-11-26 — w5-xlmr review fixes: embeddings budget, gcc 13 vectorization, tokenizer refusal
 
 - What: encoder `/v1/embeddings` counts all of a request's inputs against
