@@ -28,6 +28,10 @@
 enum { TN_KCOPY_BASE = 1, TN_KCOPY_AVX2 = 2, TN_KCOPY_AVX512 = 3 };
 int tn_kernel_copy_level(void);
 
+/* "AVX-512", "AVX2" or "baseline" in the portable build; "native" (one
+ * copy, built for the build's flags) otherwise. */
+const char *tn_kernel_copy_name(void);
+
 /* True in a build without copies, and in the baseline copy: the one TU
  * copy that defines the kernel TUs' global variables. */
 #if !defined(TN_KERNEL_COPY) || TN_KERNEL_COPY == 1

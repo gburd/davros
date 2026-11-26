@@ -146,7 +146,8 @@ baseline|AVX2|AVX-512)
         *) echo "  [FAIL] TN_CPU_DISABLE=$off left the $got copy"; n_fail=$((n_fail + 1));;
         esac
     done;;
-*) echo "  [SKIP] one copy of the kernels (not a make dist binary)";;
+native) echo "  [SKIP] one copy of the kernels (not a make dist binary)";;
+*) echo "  [FAIL] --version printed no Model kernels line"; n_fail=$((n_fail + 1));;
 esac
 
 echo "--- JSON mode: syntactic validity ---"

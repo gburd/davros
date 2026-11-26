@@ -22,6 +22,7 @@
 #include "core/log.h"
 #include <stdio.h>
 #include "math/simd_dispatch.h"
+#include "math/kernel_copies.h"
 #include "api/served_model.h"
 
 int api_max_tokens_limit(const ApiContext *ctx) {
@@ -219,6 +220,7 @@ char *api_config_json(const ApiContext *ctx) {
         const CacheInfo *ci = tn_cache_info();
         jb_key(&jb, "runtime"); jb_raw(&jb, "{");
         jb_key(&jb, "simd"); jb_str(&jb, tn_simd_backend_name());
+        jb_raw(&jb, ","); jb_key(&jb, "model_kernels"); jb_str(&jb, tn_kernel_copy_name());
         jb_raw(&jb, ","); jb_key(&jb, "threads"); jb_int(&jb, ctx && ctx->tp ? ctx->tp->num_threads : 1);
         jb_raw(&jb, ","); jb_key(&jb, "kv_type");
         jb_str(&jb, !(ctx && ctx->run_state) ? "f32" : ctx->run_state->kv_type == KV_TYPE_I8 ? "i8"

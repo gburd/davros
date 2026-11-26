@@ -99,7 +99,8 @@ Design — **per-TU multiversioning** (leverages the existing `simd_dispatch`):
   three times: at the baseline, with the AVX2 flags and with the AVX-512 flags,
   renamed by `include/math/kernel_copies.h`. `src/math/kernel_dispatch.c`
   defines the public names and calls the copy the CPU runs, chosen once before
-  `main`. `davros --version` prints it (`Model kernels: AVX-512`), and
+  `main`. `davros --version` prints it (`Model kernels: AVX-512`), as do the
+  start-up `Active:` line and `GET /v1/config` (`runtime.model_kernels`), and
   `TN_CPU_DISABLE=avx512f` or `=avx2` steps it down for a test.
 - Before `main`, `src/core/isa_check.c` compares the features the build's
   global flags use with the CPU and exits 1 with a message naming any that are

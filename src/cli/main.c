@@ -557,9 +557,7 @@ int main(int argc, char **argv) {
         printf("SIMD backend (this CPU): %s\n", tn_simd_init());
         char isa[256];
         printf("Built for: %s\n", tn_isa_names(tn_isa_needed(), isa, (int)sizeof(isa)));
-        static const char *const copies[] = { "one copy, built for the flags above", "baseline",
-                                              "AVX2", "AVX-512" };
-        printf("Model kernels: %s\n", copies[tn_kernel_copy_level()]);
+        printf("Model kernels: %s\n", tn_kernel_copy_name());
         printf("libxtc %s\n", davros_rt_version());
         printf("TLS (--tls-cert): %s\n", conn_tls_available() ? "openssl" : "none (built without OpenSSL)");
         return 0;
@@ -724,7 +722,8 @@ int main(int argc, char **argv) {
     } else {
         active_threads = hw->optimal_threads;
     }
-    printf("Active: %d threads | %s\n", active_threads, hw->summary);
+    printf("Active: %d threads | %s | model kernels %s\n", active_threads, hw->summary,
+           tn_kernel_copy_name());
 
     /* Create Thread Pool */
     ThreadPool *tp = threadpool_create(active_threads);

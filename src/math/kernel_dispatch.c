@@ -16,6 +16,11 @@
  */
 #include "math/kernel_copies.h"
 
+const char *tn_kernel_copy_name(void) {
+    static const char *const names[] = { "native", "baseline", "AVX2", "AVX-512" };
+    return names[tn_kernel_copy_level()];
+}
+
 #if !defined(TN_KERNEL_DISPATCH)
 
 int tn_kernel_copy_level(void) { return 0; }
