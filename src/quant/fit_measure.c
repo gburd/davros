@@ -10,7 +10,9 @@
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
 #include "core/text_file.h"
+#include "kv_cache/kv_strategy.h"
 #include "kv_cache/sliding_window.h"
+#include "memory/aligned_alloc.h"
 #include "quant/kquant.h"
 #include "quant/quant_mix.h"
 #include "quant/trellis.h"
@@ -35,8 +37,37 @@ int fit_measure_supported(const FitMeasureSource *src) {
            !(src->mc && (src->mc->has_mla || src->mc->is_ssm));
 }
 
+/* The per-layer tensors slot_of() can swap: a dense projection or a
+ * stacked routed-expert tensor.  Anything else (a shared expert, Phi-3's
+ * fused attn_qkv, or its ffn_up, which holds the gate rows too and which
+ * the loader splits into two views) keeps the proxy. */
+static const char *const k_measured[] = {
+    "attn_q.weight",        "attn_k.weight",       "attn_v.weight",       "attn_output.weight",
+    "ffn_gate.weight",      "ffn_up.weight",       "ffn_down.weight",     "ffn_gate_exps.weight",
+    "ffn_up_exps.weight",   "ffn_down_exps.weight",
+};
+
 int fit_measure_item_ok(const char *name) {
-    return strncmp(name, "blk.", 4) == 0 && !strstr(name, "_shexp.");
+    int l = -1, off = 0;
+    if (sscanf(name, "blk.%d.%n", &l, &off) != 1 || off == 0 || l < 0) return 0;
+    for (size_t i = 0; i < sizeof(k_measured) / sizeof(k_measured[0]); i++)
+        if (strcmp(name + off, k_measured[i]) == 0) return 1;
+    return 0;
+}
+
+/* 1 when item x of it is measured: a name fit_measure_item_ok() takes,
+ * except an ffn_up of a layer with no ffn_gate (Phi-3: gate and up rows in
+ * one tensor, which the loader splits into two views, so swapping it
+ * whole into the up slot would measure the wrong rows). */
+static int item_measured(const FitItems *it, const FitItem *x) {
+    if (!fit_measure_item_ok(x->name)) return 0;
+    const char *s = strstr(x->name, ".ffn_up.weight");
+    if (!s) return 1;
+    char gate[GGUF_MAX_KEY_LEN];
+    snprintf(gate, sizeof(gate), "%.*s.ffn_gate.weight", (int)(s - x->name), x->name);
+    for (int k = 0; k < it->n; k++)
+        if (strcmp(it->items[k].name, gate) == 0) return 1;
+    return 0;
 }
 
 double fit_measure_kl(const float *ref, const float *q, int vocab) {
@@ -342,11 +373,28 @@ static TernaryError run_all(FmRun *r, int l0, int keep, ThreadPool *tp, double *
     return TN_OK;
 }
 
+TernaryError fit_measure_bytes(const FitMeasureSource *s, size_t *bytes) {
+    const Config *cfg = s->cfg;
+    size_t n_pos, p, x;
+    if (s->n_chunks < 1 || s->n_ctx < 1 || tn_size_mul_overflow((size_t)s->n_chunks,
+                                                                (size_t)s->n_ctx, &n_pos) ||
+        n_pos > (size_t)INT32_MAX ||
+        tn_size_mul3(n_pos, (size_t)cfg->vocab_size, sizeof(float), &p) ||
+        tn_size_mul4((size_t)cfg->n_layers, n_pos, (size_t)cfg->dim, sizeof(float), &x) ||
+        p > SIZE_MAX - x)
+        return TN_ERR_INVALID_ARGS;
+    *bytes = p + x;
+    return TN_OK;
+}
+
 static TernaryError run_init(FmRun *r, const FitMeasureSource *s, ThreadPool *tp) {
     memset(r, 0, sizeof(*r));
     r->src = s;
     const Config *cfg = s->cfg;
     const int L = cfg->n_layers, dim = cfg->dim, V = cfg->vocab_size;
+    size_t bytes = 0;
+    TernaryError e = fit_measure_bytes(s, &bytes);
+    if (e != TN_OK) return e;
     r->n_pos = s->n_chunks * s->n_ctx;
     r->x_in = calloc((size_t)L, sizeof(float *));
     r->p = malloc(sizeof(float) * (size_t)r->n_pos * (size_t)V);
@@ -360,7 +408,7 @@ static TernaryError run_init(FmRun *r, const FitMeasureSource *s, ThreadPool *tp
     }
     if (spec_batch_scratch_alloc(&r->sb, cfg, FM_ROWS) != TN_OK) return TN_ERR_OOM;
     run_state_kv_reserve(s->s, cfg, s->n_ctx);
-    TernaryError e = run_all(r, 0, 1, tp, NULL);
+    e = run_all(r, 0, 1, tp, NULL);
     if (e != TN_OK) return e;
     /* The floor: the whole model again with nothing quantized.  0 when the
      * forward pass gives the same bits a second time (it does on the CPU);
@@ -605,14 +653,14 @@ TernaryError fit_measure_run(const FitMeasureSource *src, const FitItems *it, Fi
     if (!fit_measure_supported(src)) return TN_ERR_UNSUPPORTED;
     int total = 0, done = 0;
     for (int i = 0; i < it->n; i++)
-        total += fit_measure_item_ok(it->items[i].name) && !set_has_item(set, it->items[i].name);
+        total += item_measured(it, &it->items[i]) && !set_has_item(set, it->items[i].name);
     if (total == 0) return TN_OK;
     FmRun r;
     const double t0 = (double)xtc_clock_mono() / 1e9;
     TernaryError e = run_init(&r, src, tp);
     for (int i = 0; e == TN_OK && i < it->n; i++) {
         const FitItem *x = &it->items[i];
-        if (!fit_measure_item_ok(x->name) || set_has_item(set, x->name)) continue;
+        if (!item_measured(it, x) || set_has_item(set, x->name)) continue;
         double kl[FIT_MAX_OPTIONS];
         for (int o = 0; e == TN_OK && o < x->n_opt; o++) {
             kl[o] = 0;

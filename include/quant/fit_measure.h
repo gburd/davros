@@ -67,6 +67,12 @@ typedef struct {
  * MoE models; not MLA, Mamba, Qwen3.5 or Nemotron-H). */
 int fit_measure_supported(const FitMeasureSource *src);
 
+/* The bytes fit_measure_run holds for the whole text: the reference
+ * distribution (positions x vocabulary floats) and every layer's input rows
+ * (layers x positions x width floats).  TN_OK, or TN_ERR_INVALID_ARGS when
+ * the size overflows or the positions pass INT32_MAX. */
+TernaryError fit_measure_bytes(const FitMeasureSource *src, size_t *bytes);
+
 /* One measurement. */
 typedef struct {
     char item[GGUF_MAX_KEY_LEN];
@@ -101,7 +107,9 @@ typedef void (*FitMeasureProgress)(int done, int total, const char *item, double
                                    double floor, void *user);
 
 /* Measures every option of every item of it that has no record in *set yet
- * (measurable items only: see the header comment), appending to *set and
+ * (measurable items only: see the header comment and fit_measure_item_ok;
+ * also not a layer's ffn_up when it has no ffn_gate, Phi-3's fused gate+up),
+ * appending to *set and
  * calling save(set) after each item.  A record for every option of an item
  * is written together, so an item is either complete or absent.  TN_OK,
  * TN_ERR_UNSUPPORTED, TN_ERR_OOM or the forward pass's error. */
@@ -109,8 +117,9 @@ TernaryError fit_measure_run(const FitMeasureSource *src, const FitItems *it, Fi
                              int (*save)(const FitMeasureSet *set, double floor, void *user),
                              FitMeasureProgress progress, void *user, ThreadPool *tp);
 
-/* 1 when fit_measure_run measures tensor name (not the embedding, the head
- * or a shared expert). */
+/* 1 when fit_measure_run measures tensor name: a layer's q, k, v, output,
+ * gate, up or down projection, or a stacked routed-expert tensor.  Not the
+ * embedding, the head, a shared expert or a fused tensor (attn_qkv). */
 int fit_measure_item_ok(const char *name);
 
 /* Sets the losses of it's options from set (a record per option of an item:

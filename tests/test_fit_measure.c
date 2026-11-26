@@ -8,7 +8,12 @@
  *     the swapped weights are restored after each option, and a second run
  *     over items already measured adds nothing (a resumed run);
  *   - the records and the floor round-trip through a file, and the records
- *     set the fit items' losses.
+ *     set the fit items' losses;
+ *   - on a written two-layer Mixtral (F32), a routed-expert item (gate with
+ *     up, and down) is measured, its KL falls with the type and the expert
+ *     pointers are restored; shared experts, fused tensors and Phi-3's fused
+ *     gate+up keep the proxy;
+ *   - the reference pass's bytes are checked for overflow.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -17,10 +22,12 @@
 #include "math/simd_dispatch.h"
 #include "quant/fit.h"
 #include "quant/fit_measure.h"
+#include "quant/gguf_write.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,10 +167,198 @@ static void test_measure_model(void) {
     threadpool_destroy(tp);
 }
 
+/* ── A mixture-of-experts item ───────────────────────────────────────── */
+
+#define MD 256 /* width */
+#define MF 256 /* expert width */
+#define MV 64  /* vocabulary */
+#define ME 4   /* experts, top 2 */
+
+static uint32_t g_rng = 4242;
+static float frand(void) {
+    g_rng = g_rng * 1664525u + 1013904223u;
+    return ((float)(g_rng >> 8) / 16777216.0f) * 2.0f - 1.0f;
+}
+
+static void put(GgufWriter *w, uint64_t n, float scale, int ones) {
+    float *b = malloc(sizeof(float) * n);
+    for (uint64_t i = 0; i < n; i++) b[i] = ones ? 1.0f : scale * frand();
+    gw_tensor_data(w, b, sizeof(float) * n);
+    free(b);
+}
+
+/* Two Mixtral layers (llama with stacked experts), F32: what --fit-measure
+ * loads from a high-precision MoE source. */
+static const char *write_moe(void) {
+    const char *path = tn_test_tmp("fit_measure_moe.gguf");
+    GgufWriter w;
+    if (gw_init(&w, path) != 0) return NULL;
+    gw_kv_str(&w, "general.architecture", "llama");
+    gw_kv_u32(&w, "llama.block_count", 2);
+    gw_kv_u32(&w, "llama.embedding_length", MD);
+    gw_kv_u32(&w, "llama.feed_forward_length", MF);
+    gw_kv_u32(&w, "llama.attention.head_count", 4);
+    gw_kv_u32(&w, "llama.attention.head_count_kv", 2);
+    gw_kv_u32(&w, "llama.context_length", 64);
+    gw_kv_u32(&w, "llama.expert_count", ME);
+    gw_kv_u32(&w, "llama.expert_used_count", 2);
+    gw_kv_f32(&w, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    uint64_t d2[2], d3[3] = { MD, MF, ME }, d1[1] = { MD };
+    d2[0] = MD; d2[1] = MV;
+    gw_tensor(&w, "token_embd.weight", 2, d2, GGUF_TYPE_F32, 0);
+    gw_tensor(&w, "output_norm.weight", 1, d1, GGUF_TYPE_F32, 0);
+    char n[64];
+    for (int l = 0; l < 2; l++) {
+        static const char *const sq[] = { "attn_q", "attn_k", "attn_v", "attn_output" };
+        snprintf(n, sizeof(n), "blk.%d.attn_norm.weight", l);
+        gw_tensor(&w, n, 1, d1, GGUF_TYPE_F32, 0);
+        snprintf(n, sizeof(n), "blk.%d.ffn_norm.weight", l);
+        gw_tensor(&w, n, 1, d1, GGUF_TYPE_F32, 0);
+        for (int i = 0; i < 4; i++) {
+            d2[0] = MD;
+            d2[1] = i == 1 || i == 2 ? MD / 2 : MD;
+            snprintf(n, sizeof(n), "blk.%d.%s.weight", l, sq[i]);
+            gw_tensor(&w, n, 2, d2, GGUF_TYPE_F32, 0);
+        }
+        d2[0] = MD;
+        d2[1] = ME;
+        snprintf(n, sizeof(n), "blk.%d.ffn_gate_inp.weight", l);
+        gw_tensor(&w, n, 2, d2, GGUF_TYPE_F32, 0);
+        static const char *const sx[] = { "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" };
+        for (int i = 0; i < 3; i++) {
+            snprintf(n, sizeof(n), "blk.%d.%s.weight", l, sx[i]);
+            gw_tensor(&w, n, 3, d3, GGUF_TYPE_F32, 0);
+        }
+    }
+    gw_begin(&w);
+    put(&w, (uint64_t)MD * MV, 2.0f, 0);
+    put(&w, MD, 0, 1);
+    for (int l = 0; l < 2; l++) {
+        put(&w, MD, 0, 1);
+        put(&w, MD, 0, 1);
+        put(&w, (uint64_t)MD * MD, 0.06f, 0);
+        put(&w, (uint64_t)MD * MD / 2, 0.06f, 0);
+        put(&w, (uint64_t)MD * MD / 2, 0.06f, 0);
+        put(&w, (uint64_t)MD * MD, 0.06f, 0);
+        put(&w, (uint64_t)MD * ME, 0.3f, 0);
+        /* Large enough that the experts move the logits, unlike the
+         * attention's 0.06. */
+        for (int i = 0; i < 3; i++) put(&w, (uint64_t)MD * MF * ME, 0.5f, 0);
+    }
+    return gw_finish(&w) == 0 ? path : NULL;
+}
+
+/* A routed-expert item: the gate item carries its layer's up tensor
+ * (FitItem.also), both are swapped in at one type, measured, and restored;
+ * the KL falls as the type widens.  A shared expert and a fused tensor are
+ * left to the proxy. */
+static void test_measure_moe(void) {
+    const char *path = write_moe();
+    TEST_ASSERT(path != NULL, "MoE model written");
+    if (!path) return;
+    ThreadPool *tp = threadpool_create(2);
+    static LoadedModel M;
+    memset(&M, 0, sizeof(M));
+    SrcModel *m = NULL;
+    TEST_ASSERT(src_model_open(&m, path) == TN_OK &&
+                    load_gguf_model(&M, path, false, 64, tp, false) == TN_OK && M.moe_config.is_moe,
+                "MoE model loads");
+    if (!m || !M.moe_config.is_moe) {
+        if (m) src_model_close(m);
+        threadpool_destroy(tp);
+        return;
+    }
+    int toks[64];
+    for (int i = 0; i < 64; i++) toks[i] = (i * 7 + 3) % MV;
+    FitMeasureSource src;
+    memset(&src, 0, sizeof(src));
+    src.cfg = &M.config;
+    src.w = &M.weights;
+    src.mc = &M.moe_config;
+    src.s = M.state;
+    src.src = m;
+    src.tokens = toks;
+    src.n_ctx = 32;
+    src.n_chunks = 2;
+    src.bos = -1;
+    FitItems all, it;
+    TEST_ASSERT(fit_items_build(&all, m, "kquant", FIT_TARGET_DISK, -1) == 0, "items built");
+    memset(&it, 0, sizeof(it));
+    it.items = calloc(2, sizeof(FitItem));
+    for (int i = 0; i < all.n; i++)
+        if (!strcmp(all.items[i].name, "blk.0.ffn_gate_exps.weight") ||
+            !strcmp(all.items[i].name, "blk.0.ffn_down_exps.weight"))
+            it.items[it.n++] = all.items[i];
+    TEST_ASSERT(it.n == 2 && it.items[0].also, "the gate item carries the up tensor");
+    TEST_ASSERT(fit_measure_supported(&src), "a Mixtral source can be measured");
+    tn_i8 *w1 = M.weights.moe_w1[0][1], *w3 = M.weights.moe_w3[0][1];
+    const int t13 = M.weights.expert_w13_quant_per_layer[0];
+    FitMeasureSet set;
+    memset(&set, 0, sizeof(set));
+    TEST_ASSERT(fit_measure_run(&src, &it, &set, NULL, NULL, NULL, tp) == TN_OK, "measured");
+    const double g2 = rec(&set, "blk.0.ffn_gate_exps.weight", GGUF_TYPE_Q2_K);
+    const double g8 = rec(&set, "blk.0.ffn_gate_exps.weight", GGUF_TYPE_Q8_0);
+    const double d2 = rec(&set, "blk.0.ffn_down_exps.weight", GGUF_TYPE_Q2_K);
+    const double d8 = rec(&set, "blk.0.ffn_down_exps.weight", GGUF_TYPE_Q8_0);
+    printf("  gate+up experts Q2_K %.4g Q8_0 %.4g; down experts Q2_K %.4g Q8_0 %.4g\n", g2, g8,
+           d2, d8);
+    TEST_ASSERT(g2 > g8 && g8 > 0 && d2 > d8 && d8 > 0, "the experts' KL falls as the type widens");
+    TEST_ASSERT(M.weights.moe_w1[0][1] == w1 && M.weights.moe_w3[0][1] == w3 &&
+                    M.weights.expert_w13_quant_per_layer[0] == t13,
+                "the experts' pointers and type are restored");
+    TEST_ASSERT(!fit_measure_item_ok("blk.0.ffn_gate_shexp.weight") &&
+                    !fit_measure_item_ok("blk.0.attn_qkv.weight") &&
+                    fit_measure_item_ok("blk.0.ffn_up_exps.weight"),
+                "shared experts and fused tensors keep the proxy");
+    /* Phi-3's layout, an ffn_up and no ffn_gate in a layer: left to the
+     * proxy, not swapped whole into the up slot (this model has no dense up
+     * slot, so a swap would fail the run). */
+    FitItems phi;
+    FitItem pi[1];
+    memset(&phi, 0, sizeof(phi));
+    memset(pi, 0, sizeof(pi));
+    pi[0].name = "blk.0.ffn_up.weight";
+    pi[0].n_opt = 1;
+    pi[0].type[0] = GGUF_TYPE_Q4_K;
+    phi.items = pi;
+    phi.n = 1;
+    const int had = set.n;
+    TEST_ASSERT(fit_measure_run(&src, &phi, &set, NULL, NULL, NULL, tp) == TN_OK && set.n == had,
+                "a fused gate+up tensor keeps the proxy");
+    fit_measure_set_free(&set);
+    free(it.items);
+    fit_items_free(&all);
+    loaded_model_free(&M);
+    src_model_close(m);
+    threadpool_destroy(tp);
+}
+
+/* The reference pass's bytes, checked: an overflowing text is refused. */
+static void test_measure_bytes(void) {
+    Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.n_layers = 28;
+    cfg.dim = 1024;
+    cfg.vocab_size = 151936;
+    FitMeasureSource src;
+    memset(&src, 0, sizeof(src));
+    src.cfg = &cfg;
+    src.n_ctx = 512;
+    src.n_chunks = 4;
+    size_t b = 0;
+    TEST_ASSERT(fit_measure_bytes(&src, &b) == TN_OK &&
+                    b == (size_t)2048 * 151936 * 4 + (size_t)28 * 2048 * 1024 * 4,
+                "Qwen3-MoE at 4 chunks: 1.24 GB of p, 0.23 GB of inputs");
+    src.n_chunks = 1 << 30;
+    TEST_ASSERT(fit_measure_bytes(&src, &b) != TN_OK, "2^39 positions refused");
+}
+
 int main(void) {
     tn_simd_init();
     printf("=== quant/fit_measure ===\n");
     RUN_TEST(test_kl);
     RUN_TEST(test_measure_model);
+    RUN_TEST(test_measure_moe);
+    RUN_TEST(test_measure_bytes);
     TEST_SUMMARY();
 }

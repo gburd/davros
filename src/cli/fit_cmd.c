@@ -17,6 +17,7 @@
 #include "core/gguf_loader.h"
 #include "core/text_file.h"
 #include "kv_cache/kv_disk.h"
+#include "kv_cache/kv_strategy.h"
 #include "quant/fit.h"
 #include "quant/fit_calib.h"
 #include "quant/fit_measure.h"
@@ -789,6 +790,22 @@ static int measure_tokens(const LoadedModel *lm, const char *path, int n_ctx, in
     return rc;
 }
 
+/* The reference pass keeps the whole text's distribution and every layer's
+ * inputs in RAM (fit_measure_bytes): refuse a text that would not fit in
+ * the free RAM the loaded model leaves.  0, or -1 with a message. */
+static int measure_fits(const FitMeasureSource *src) {
+    size_t need = 0;
+    const long long free_b = tn_get_free_ram();
+    const int ok = fit_measure_bytes(src, &need) == TN_OK;
+    if (ok && (free_b < 0 || need <= (size_t)free_b)) return 0;
+    fprintf(stderr,
+            "Error: --fit-measure: %d chunks of %d tokens hold %.1f GB for the reference pass, "
+            "%.1f GB of RAM is free; use fewer --ppl-chunks\n",
+            src->n_chunks, src->n_ctx, ok ? (double)need / 1e9 : INFINITY,
+            (double)(free_b > 0 ? free_b : 0) / 1e9);
+    return -1;
+}
+
 int fit_measure_mode(CliArgs *a, ThreadPool *tp) {
     SrcModel *m = NULL;
     if (src_model_open(&m, a->model_path) != TN_OK) return 1;
@@ -849,6 +866,7 @@ int fit_measure_mode(CliArgs *a, ThreadPool *tp) {
                         "MoE models only\n");
         goto done;
     }
+    if (measure_fits(&src) != 0) goto done;
     const char *base = strrchr(a->model_path, '/');
     /* The floor of the .partial until this run measures one: a run killed
      * after its last item's save and before the rename has nothing left to
