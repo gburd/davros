@@ -18,7 +18,11 @@
  *     the CPU's (absolute);
  *   - a 600-row sequence (several attention tiles and query blocks);
  *   - an abort poll that says stop at once: the run returns 1 and leaves
- *     the rows as they were.
+ *     the rows as they were;
+ *   - a run whose scratch allocation fails (DAVROS_TEST_ENC_OOM, which on
+ *     CUDA also leaves the runtime's last error set, as a real out of
+ *     memory does) fails, and the 9-row run after it gives the CPU's
+ *     embedding again.
  * Tolerances: 2e-4 relative for F32 weights (every device keeps them in
  * f32), 1e-2 for the others, which a device may run on f16 inputs
  * (cooperative matrices, cuBLAS); scores ten times that, absolute.
@@ -228,6 +232,19 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
         bad.l1 = ew->n_layers + 1;
         TEST_ASSERT(ops->enc_run(ge, &bad) == -1, "a layer range past the model fails");
         free(x); free(x0);
+    }
+    /* Step 4: one failed allocation does not fail the runs after it. */
+    fill_ids(ids, 9, ew->vocab, 7);
+    setenv("DAVROS_TEST_ENC_OOM", "1", 1);
+    const int failed = encoder_embed(ew, ids, 9, ENC_POOL_MEAN, b, &gpu) != TN_OK;
+    unsetenv("DAVROS_TEST_ENC_OOM");
+    TEST_ASSERT(failed, "a run whose scratch cannot be allocated fails");
+    {
+        int okc = encoder_embed(cw, ids, 9, ENC_POOL_MEAN, a, &cpu) == TN_OK;
+        int okg = encoder_embed(ew, ids, 9, ENC_POOL_MEAN, b, &gpu) == TN_OK;
+        const double d = okc && okg ? rel_l2(b, a, dim) : 1.0;
+        snprintf(msg, sizeof(msg), "after it, 9 rows give the CPU's embedding again (rel L2 %.3g)", d);
+        TEST_ASSERT(okc && okg && d < tol, msg);
     }
     free(ids); free(a); free(b);
     ops->enc_free(ge);

@@ -285,7 +285,10 @@ void cu_enc_free(CuEnc *e) {
     free(e);
 }
 
-#define FAIL(msg) do { if (err && err_cap) snprintf(err, err_cap, "%s", msg); cu_enc_free(e); return NULL; } while (0)
+/* A failed cudaMalloc or launch leaves the runtime's last error set, which
+ * every later launch's check sees (cu_kernels.cu LAUNCHED): cleared here. */
+#define FAIL(msg) do { if (err && err_cap) snprintf(err, err_cap, "%s", msg); cu_enc_free(e); \
+                       (void)cudaGetLastError(); return NULL; } while (0)
 
 CuEnc *cu_enc_create(CuDev *d, const EncoderWeights *ew, char *err, size_t err_cap) {
     if (!d || !ew || ew->n_heads <= 0) {
@@ -344,8 +347,18 @@ static int dmalloc(void *pp, size_t bytes) {
     return cudaMalloc((void **)pp, bytes) == cudaSuccess ? 0 : -1;
 }
 
-/* Scratch for n rows; 0, or -1 out of device memory. */
+/* Scratch for n rows; 0, or -1 out of device memory. DAVROS_TEST_ENC_OOM
+ * (test_enc_device) fails it as a real out of memory does: the scratch
+ * goes, and cudaMalloc is asked for more than any GPU holds, which sets
+ * the runtime's last error. */
 static int ensure_scratch(CuEnc *e, int n) {
+    const char *oom = getenv("DAVROS_TEST_ENC_OOM");
+    if (oom && *oom) {
+        free_scratch(e);
+        void *p = NULL;
+        if (cudaMalloc(&p, (size_t)1 << 60) == cudaSuccess) cudaFree(p);
+        return -1;
+    }
     if (n <= e->cap) return 0;
     free_scratch(e);
     const size_t nd = (size_t)n * e->dim * 4, nf = (size_t)n * e->ff_max * 4;
@@ -409,6 +422,16 @@ static void count_keys(const CuEnc *e, const DvEncStep *s, double *keys, double 
     }
 }
 
+/* A run that failed: one line on stderr with the step, its rows and the
+ * runtime's last error, which this clears, so that one out of memory or
+ * refused launch does not fail every run after it. Returns -1. */
+static int run_failed(const CuEnc *e, int n, const char *step) {
+    const cudaError_t err = cudaGetLastError();
+    fprintf(stderr, CU_TAG " %s: an encoder step of %d rows failed in %s: %s\n", cu_dev_name(e->dev), n, step,
+            err != cudaSuccess ? cudaGetErrorString(err) : "no " CU_API " error recorded");
+    return -1;
+}
+
 int cu_enc_run(CuEnc *e, const DvEncStep *s) {
     if (!e || !s || s->n <= 0 || !s->x || !s->lo || !s->hi || !s->pos) return -1;
     const int head = s->head != 0, nl = head ? e->n_d : e->n_l;
@@ -418,13 +441,14 @@ int cu_enc_run(CuEnc *e, const DvEncStep *s) {
     /* Step 1: scratch, the RoPE tables, the rows and their bounds. */
     int max_pos = 0;
     for (int i = 0; i < n; i++) if (s->pos[i] + 1 > max_pos) max_pos = s->pos[i] + 1;
-    if (ensure_scratch(e, n) != 0 || (e->ew->rope && !head && ensure_rope(e, max_pos) != 0)) return -1;
+    if (ensure_scratch(e, n) != 0 || (e->ew->rope && !head && ensure_rope(e, max_pos) != 0))
+        return run_failed(e, n, "the scratch (out of device memory)");
     const size_t nd = (size_t)n * e->dim * 4;
     if (cudaMemcpy(e->x, s->x, nd, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(e->meta, s->lo, (size_t)n * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(e->meta + e->cap, s->hi, (size_t)n * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(e->meta + 2 * e->cap, s->pos, (size_t)n * 4, cudaMemcpyHostToDevice) != cudaSuccess)
-        return -1;
+        return run_failed(e, n, "the rows' upload");
     double keys, keys_swa;
     count_keys(e, s, &keys, &keys_swa);
     /* Step 2: the layers, waited for in pieces. */
@@ -438,10 +462,12 @@ int cu_enc_run(CuEnc *e, const DvEncStep *s) {
     }
     cudaEventRecord(e->ev1, st);
     rec_wait(&r);
-    if (r.rc != 0) return r.rc;
+    if (r.rc == 1) return 1;
+    if (r.rc != 0) return run_failed(e, n, "the layers");
     float ms = 0.0f;
     if (cudaEventElapsedTime(&ms, e->ev0, e->ev1) == cudaSuccess && ms >= 0.0f)
         cu_dev_add_busy(e->dev, (unsigned long long)((double)ms * 1e6));
     /* Step 3: the rows back. */
-    return cudaMemcpy(s->x, e->x, nd, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
+    if (cudaMemcpy(s->x, e->x, nd, cudaMemcpyDeviceToHost) != cudaSuccess) return run_failed(e, n, "the rows' download");
+    return 0;
 }

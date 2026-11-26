@@ -413,8 +413,15 @@ VkEnc *vk_enc_create(VkCtx *vk, const EncoderWeights *ew, char *err, size_t err_
 
 size_t vk_enc_device_bytes(const VkEnc *e) { return e ? e->weight_bytes + e->scratch_bytes : 0; }
 
-/* Scratch for n rows; 0, or -1 out of device memory. */
+/* Scratch for n rows; 0, or -1 out of device memory. DAVROS_TEST_ENC_OOM
+ * (test_enc_device) fails it as out of memory: the scratch goes and none
+ * is made. */
 static int ensure_scratch(VkEnc *e, int n) {
+    const char *oom = getenv("DAVROS_TEST_ENC_OOM");
+    if (oom && *oom) {
+        free_scratch(e);
+        return -1;
+    }
     if (n <= e->cap) return 0;
     free_scratch(e);
     const size_t nd = (size_t)n * e->dim * 4, nf = (size_t)n * e->ff_max * 4;
@@ -476,6 +483,13 @@ static void count_keys(const VkEnc *e, const DvEncStep *s, double *keys, double 
     }
 }
 
+/* A run that failed: one line on stderr with the step and its rows, which
+ * the reply (a 500) does not carry. Returns -1. */
+static int run_failed(const VkEnc *e, int n, const char *step) {
+    fprintf(stderr, "[vulkan] %s: an encoder step of %d rows failed in %s\n", vk_device_name(e->vk), n, step);
+    return -1;
+}
+
 int vk_enc_run(VkEnc *e, const DvEncStep *s) {
     if (!e || !s || s->n <= 0 || !s->x || !s->lo || !s->hi || !s->pos) return -1;
     const int head = s->head != 0, nl = head ? e->n_d : e->n_l;
@@ -484,13 +498,14 @@ int vk_enc_run(VkEnc *e, const DvEncStep *s) {
     /* Step 1: scratch, the RoPE tables, the rows and their bounds. */
     int max_pos = 0;
     for (int i = 0; i < n; i++) if (s->pos[i] + 1 > max_pos) max_pos = s->pos[i] + 1;
-    if (ensure_scratch(e, n) != 0 || (e->ew->rope && !head && ensure_rope(e, max_pos) != 0)) return -1;
+    if (ensure_scratch(e, n) != 0 || (e->ew->rope && !head && ensure_rope(e, max_pos) != 0))
+        return run_failed(e, n, "the scratch (out of device memory)");
     const size_t nd = (size_t)n * e->dim * 4;
     if (vk_upload(e->vk, e->x, 0, s->x, nd) != 0 ||
         vk_upload(e->vk, e->meta, 0, s->lo, (size_t)n * 4) != 0 ||
         vk_upload(e->vk, e->meta, (size_t)e->cap * 4, s->hi, (size_t)n * 4) != 0 ||
         vk_upload(e->vk, e->meta, (size_t)e->cap * 8, s->pos, (size_t)n * 4) != 0)
-        return -1;
+        return run_failed(e, n, "the rows' upload");
     double keys, keys_swa;
     count_keys(e, s, &keys, &keys_swa);
     /* Step 2: the layers, submitted in pieces. */
@@ -501,7 +516,9 @@ int vk_enc_run(VkEnc *e, const DvEncStep *s) {
         else layer_post(&r, &e->L[l], n, keys);
     }
     rec_flush(&r);
-    if (r.rc != 0) return r.rc;
+    if (r.rc == 1) return 1;
+    if (r.rc != 0) return run_failed(e, n, "the layers");
     /* Step 3: the rows back. */
-    return vk_download(e->vk, e->x, 0, s->x, nd) == 0 ? 0 : -1;
+    if (vk_download(e->vk, e->x, 0, s->x, nd) != 0) return run_failed(e, n, "the rows' download");
+    return 0;
 }
