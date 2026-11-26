@@ -290,6 +290,9 @@ int dv_parts_begin(const DvBackendOps *const *ops, DvPart *const *part, int n, c
  * Linux has; elsewhere begin returns -1 and nothing calls this with an fd. */
 int dv_fence_wait(int fd);
 
+/* dv_fence_wait with a limit of timeout_ms (-1: none). */
+int dv_fence_wait_ms(int fd, int timeout_ms);
+
 /* The host table dv_backend_load hands a module (for tests that link a
  * backend's objects instead of loading it). */
 const DvHost *dv_backend_host(void);

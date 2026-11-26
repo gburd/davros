@@ -15,7 +15,8 @@
  * past a module that does not load or refuses the host. With a model (DAVROS_TEST_MODEL or
  * models/smollm2-q8_0.gguf), a CPU part holding every layer gives the bits
  * of transformer_forward_multi_ex for the same rows, across two steps that
- * mix two slots.
+ * mix two slots. dv_fence_wait_ms gives up at its limit and, with none,
+ * waits for a fence that signals late.
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -29,7 +30,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static void test_loader(void) {
@@ -266,10 +269,40 @@ static void test_cpu_whole_model(void) {
     threadpool_destroy(tp);
 }
 
+#if !defined(_WIN32)
+/* Writes one byte to the pipe *arg after 200 ms: a fence signalling late. */
+static void *late_signal(void *arg) {
+    struct timespec ts = { 0, 200 * 1000 * 1000 };
+    nanosleep(&ts, NULL);
+    char one = 1;
+    if (write(*(int *)arg, &one, 1) != 1) perror("late_signal");
+    return NULL;
+}
+
+/* dv_fence_wait_ms: a limit shorter than the step gives up (-1), and no
+ * limit (-1) waits for the signal, as the batch core's wait on an earlier
+ * GPU part needs. */
+static void test_fence_wait(void) {
+    int fds[2];
+    TEST_ASSERT(pipe(fds) == 0, "fence: a pipe");
+    TEST_ASSERT(dv_fence_wait_ms(fds[0], 20) == -1, "a fence that has not signalled times out at the limit");
+    close(fds[1]);
+    TEST_ASSERT(pipe(fds) == 0, "fence: a second pipe");
+    pthread_t t;
+    TEST_ASSERT(pthread_create(&t, NULL, late_signal, &fds[1]) == 0, "fence: the signalling thread");
+    TEST_ASSERT(dv_fence_wait_ms(fds[0], -1) == 0, "with no limit the wait lasts until the fence signals");
+    pthread_join(t, NULL);
+    close(fds[1]);
+}
+#endif
+
 int main(int argc, char **argv) {
     (void)argc;
     tn_simd_init();
     test_loader();
+#if !defined(_WIN32)
+    test_fence_wait();
+#endif
     /* The fake modules: in $DAVROS_BACKEND_PATH (CMake), else beside this
      * binary (make). */
     char mods[4096];

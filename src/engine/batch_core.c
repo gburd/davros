@@ -1423,9 +1423,13 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
         /* Only the last part's fence goes to the engine, which holds one
          * at a time: with GPU parts in a row (ROADMAP 5.6) the other group
          * may have its last stage in flight, so an earlier part's stage is
-         * waited for here, on its own device's thread. */
+         * waited for here, on its own device's thread. The wait has no
+         * limit, so the stage is never collected while the GPU still writes
+         * it: this device job stays busy, and the engine's --step-timeout
+         * watchdog (oldest_device_work) covers a hung GPU, as the fence
+         * waiter's limit does for the last part. */
         if (may_fence && gr->stage == p1) { *fence_fd = fd; return 1; }
-        (void)dv_fence_wait(fd);
+        (void)dv_fence_wait_ms(fd, -1);
     }
 }
 

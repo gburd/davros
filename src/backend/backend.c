@@ -285,18 +285,21 @@ const DvBackendOps *dv_backend_load(const char *name, char *err, size_t err_cap)
     return ops;
 }
 
-int dv_fence_wait(int fd) {
+int dv_fence_wait_ms(int fd, int timeout_ms) {
 #if defined(_WIN32)
+    (void)timeout_ms;
     return fd < 0 ? 0 : -1;
 #else
     struct pollfd pf = { fd, POLLIN, 0 };
     int r;
-    do r = poll(&pf, 1, 60 * 1000);
+    do r = poll(&pf, 1, timeout_ms);
     while (r < 0 && errno == EINTR);
     close(fd);
     return r > 0 ? 0 : -1;
 #endif
 }
+
+int dv_fence_wait(int fd) { return dv_fence_wait_ms(fd, 60 * 1000); }
 
 int dv_parts_begin(const DvBackendOps *const *ops, DvPart *const *part, int n, const DvStep *s,
                    int *fence_fd) {
