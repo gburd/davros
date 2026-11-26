@@ -16,7 +16,7 @@
  * rounds, the extra rounds' limit and band). --placement-reprobe measures again and replaces the entry.
  *
  * One file per key, "<dir>/<16 hex digits of the key>", one line of text:
- *   davros-placement 1 <key> <pick> <cpu_rows> <rounds> <tps gpu> <tps cpu> <tps data>
+ *   davros-placement 2 <key> <pick> <cpu_rows> <rounds> <tps gpu> <tps cpu> <tps data>
  *       <cpu comparison> <data comparison> <t1 cpu> <tn cpu> <t1 gpu> <tn gpu>
  *       <drag gpu> <drag cpu> <probe rows>
  * a comparison being "<a> <b> <gain> <spread> <need> <won>"; doubles as C99

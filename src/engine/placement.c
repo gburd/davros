@@ -161,18 +161,29 @@ int placement_pick_stable(const PlacementFit *rounds, int n, double margin, Plac
         (void)placement_pick_fit(&rounds[r], margin, tps, NULL);
         for (int m = 0; m < 3; m++) t[m][r] = tps[m];
     }
-    /* Step 2: the best round: every step time and drag at its least over
-     * the rounds. Another process can only slow a step, so the least is
-     * the devices' own speed; a burst that hit some rounds drops out. */
+    /* Step 2: the best round: every step time at its least over the
+     * rounds. Another process can only slow a step, so the least is the
+     * devices' own speed; a burst that hit some rounds drops out. */
     const PlacementFit *f = &rounds[0];
     int k = f->slots > 1 ? f->slots : 2;
     PlacementFit best = *f;
     best.gpu = line_min(rounds, n, 0, k);
     best.cpu = line_min(rounds, n, 1, k);
-    for (int r = 1; r < n; r++) {
-        if (rounds[r].drag_gpu < best.drag_gpu) best.drag_gpu = rounds[r].drag_gpu;
-        if (rounds[r].drag_cpu < best.drag_cpu) best.drag_cpu = rounds[r].drag_cpu;
+    /* Each drag is the least step beside the other device over the least
+     * step alone, both at k rows. The least drag of any round would pair
+     * one round's drag with another round's step alone: a burst in a
+     * round's alone phase reads as no drag, and every extra round would
+     * raise data's gain (w5-place review F1). */
+    double bg = -1, bc = -1;
+    for (int r = 0; r < n; r++) {
+        double g = rounds[r].drag_gpu * cost_at(rounds[r].gpu, k);
+        double c = rounds[r].drag_cpu * cost_at(rounds[r].cpu, k);
+        if (bg < 0 || g < bg) bg = g;
+        if (bc < 0 || c < bc) bc = c;
     }
+    double ga = cost_at(best.gpu, k), ca = cost_at(best.cpu, k);
+    best.drag_gpu = ga > 0 && bg > ga ? bg / ga : 1.0;
+    best.drag_cpu = ca > 0 && bc > ca ? bc / ca : 1.0;
     PlacementChoice c;
     memset(&c, 0, sizeof(c));
     c.rounds = n;

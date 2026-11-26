@@ -8,7 +8,8 @@
 
 - What: `placement_pick_stable`: 3 probe rounds, up to 7 while a deciding gain is within 2 median
   absolute deviations + 1% of its bar (`placement_more_rounds`); each mode rated on the best round
-  (every step time and drag at its least over the rounds); a challenger wins above a fixed bar,
+  (every step time at its least over the rounds, each drag the least step beside the other
+  device over that least step alone); a challenger wins above a fixed bar,
   margin + `PLACEMENT_NOISE_FLOOR` (13%); the simplest choice is one device.
   `engine/placement_cache` (decision per model content id, CPU model, SIMD backend and classifier,
   device name, backend and driver line, threads, `--parallel`, rows, `--gpu-layers` and the

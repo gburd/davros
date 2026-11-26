@@ -131,9 +131,10 @@ typedef struct {
 /* The stable rule over n rounds of PlacementFit (1 <= n <= 64), each a
  * probe of the same devices. The rates come from placement_pick_fit's
  * cost model on the best round: each device's step times at 1 and at
- * --parallel rows, and each drag, at their least over the rounds, since
- * another process can only slow a step (on arnold a worker's burst cut the
- * CPU's rate from 478 to 7 tok/s in some rounds). A challenger wins when
+ * --parallel rows at their least over the rounds, since another process
+ * can only slow a step (on arnold a worker's burst cut the CPU's rate from
+ * 478 to 7 tok/s in some rounds), and each drag as the least step beside
+ * the other device over that least step alone. A challenger wins when
  * its gain there exceeds a fixed bar, margin + PLACEMENT_NOISE_FLOOR: a
  * bar that grew with the rounds' range (the first form) jumped from 13% to
  * 240% on a start with one disturbed round, and the choice flipped with

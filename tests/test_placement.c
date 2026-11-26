@@ -389,8 +389,8 @@ static void test_pick_stable(void) {
      * third round's concurrent run met a load spike (x1.61, x1.68): alone,
      * it makes data 10% slower than the GPU and the one-round rule picks
      * the GPU; the other two give data +40%. The best round (each timing
-     * and drag at its least) gives data +43%: data, on any start whose noisy
-     * round is one of three. */
+     * at its least, each drag paired with it) gives data +40%: data, on any
+     * start whose noisy round is one of three. */
     static const double uhd[3][6] = { { 34.4, 230.4, 56.9, 334.4, 1.04, 1.20 },
                                       { 34.1, 230.6, 58.3, 362.2, 1.04, 1.12 },
                                       { 34.3, 230.4, 88.7, 341.6, 1.61, 1.68 } };
@@ -408,8 +408,8 @@ static void test_pick_stable(void) {
                    "UHD: a quiet round alone picks data");
     TEST_ASSERT_EQ(placement_pick_stable(u, 3, PLACEMENT_DATA_MARGIN, &uc), PLACEMENT_DATA,
                    "UHD: the three rounds pick data");
-    TEST_ASSERT(uc.data.gain > 0.42 && uc.data.gain < 0.44 && uc.data.spread < 0.01 &&
-                !placement_more_rounds(&uc.data), "UHD: gain 43% on the best round, far from the bar: no more rounds");
+    TEST_ASSERT(uc.data.gain > 0.38 && uc.data.gain < 0.44 && uc.data.spread < 0.01 &&
+                !placement_more_rounds(&uc.data), "UHD: gain 40% on the best round, far from the bar: no more rounds");
     const double v[4] = { 3, 1, 4, 2 };
     TEST_ASSERT(placement_median(v, 4) == 2.5 && placement_median(v, 3) == 3 && placement_median(v, 1) == 3,
                 "median of even, odd and one");
@@ -461,6 +461,33 @@ static void test_pick_stable(void) {
     TEST_ASSERT(c.cpu.a < 0 && c.data.a < 0, "no comparison made");
 }
 
+/* The stable rule's drags pair with a measured step (w5-place review F1).
+ * True rates: GPU 20/40 ms at 1/16 rows, CPU 22/60 ms, the CPU's step 84
+ * ms beside the GPU in every round (drag 1.4): data +10.7% over the GPU,
+ * under the 13% bar. Round 2 measured the CPU alone during a burst (78
+ * ms), so its drag reads 84 / 78 = 1.08. The least drag with round 1's
+ * least step alone made a concurrent CPU step nobody measured: data +18.6%,
+ * taken. */
+static void test_pick_stable_paired(void) {
+    const double t[4] = { 0.020, 0.040, 0.022, 0.060 };
+    PlacementFit r[3];
+    PlacementChoice c;
+    for (int k = 0; k < 3; k++) {
+        PlacementFit f = { 16, 1, placement_cost_fit(1, t[0], 16, t[1]), placement_cost_fit(1, t[2], 16, t[3]),
+                           1.0, 1.15, 0 };
+        r[k] = f;
+    }
+    TEST_ASSERT_EQ(placement_pick_stable(r, 3, PLACEMENT_DATA_MARGIN, &c), PLACEMENT_DATA,
+                   "three steady rounds, the CPU 15% slower beside the GPU: data +16%");
+    for (int k = 0; k < 3; k++) r[k].drag_cpu = 1.4;
+    r[1].cpu = placement_cost_fit(1, t[2] * 1.3, 16, t[3] * 1.3);
+    r[1].drag_cpu = 0.084 / 0.078;
+    int mixed = placement_pick_stable(r, 3, PLACEMENT_DATA_MARGIN, &c);
+    printf("  drag and step alone from different rounds: pick %d gain %.1f%%\n", mixed, c.data.gain * 100);
+    TEST_ASSERT_EQ(mixed, PLACEMENT_GPU, "a burst in one round's CPU alone phase: data at +10.7% not taken");
+    TEST_ASSERT(c.data.gain > 0.10 && c.data.gain < 0.115, "the gain of the concurrent step measured");
+}
+
 /* The placement cache: a saved decision comes back bit for bit under its
  * key; another model, driver, thread count or --parallel is another key;
  * a damaged file is a miss. */
@@ -506,7 +533,7 @@ static void test_cache(void) {
                 "the entry comes back exactly");
     TEST_ASSERT(placement_cache_load(got_dir, key ^ 1, &back) == 0, "another key: a miss");
     FILE *f = fopen(path, "w");
-    if (f) { fputs("davros-placement 1 00000000 0 1\n", f); fclose(f); }
+    if (f) { fputs("davros-placement 2 00000000 0 1\n", f); fclose(f); }
     TEST_ASSERT(placement_cache_load(got_dir, key, &back) == 0, "a truncated file: a miss");
     remove(path);
     unsetenv("DAVROS_CACHE_DIR");
@@ -543,6 +570,7 @@ int main(void) {
     RUN_TEST(test_heap_room);
     RUN_TEST(test_cache);
     RUN_TEST(test_pick_stable);
+    RUN_TEST(test_pick_stable_paired);
     RUN_TEST(test_pick_stable_noise);
     RUN_TEST(test_route_step);
     RUN_TEST(test_pick_route);

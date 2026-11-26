@@ -358,17 +358,22 @@ static uint64_t fit_key(const DvBackendOps *ops, DvDevice *gd, const DeviceSetup
     return placement_cache_key(&k);
 }
 
-/* Each step time and drag at its least over the rounds into e, as the
- * stable rule's best round takes them (data mode's admission reads them
- * through ctx's probe fields). */
+/* Each step time at its least over the rounds into e, and each drag as
+ * the least step beside the other device over the least step alone, as
+ * the stable rule's best round takes them (data mode's admission reads
+ * them through ctx's probe fields). */
 static void entry_best(PlacementEntry *e, const double g[][2], const double c[][2],
                        const PlacementFit *f, int n) {
+    double both[2] = { 0, 0 };
     for (int r = 0; r < n; r++) {
-        const double v[6] = { c[r][0], c[r][1], g[r][0], g[r][1], f[r].drag_gpu, f[r].drag_cpu };
-        double *out[6] = { &e->t1[0], &e->tn[0], &e->t1[1], &e->tn[1], &e->drag[0], &e->drag[1] };
+        const double v[6] = { c[r][0], c[r][1], g[r][0], g[r][1], f[r].drag_gpu * g[r][1],
+                              f[r].drag_cpu * c[r][1] };
+        double *out[6] = { &e->t1[0], &e->tn[0], &e->t1[1], &e->tn[1], &both[0], &both[1] };
         for (int i = 0; i < 6; i++)
             if (r == 0 || v[i] < *out[i]) *out[i] = v[i];
     }
+    e->drag[0] = both[0] > e->tn[1] ? both[0] / e->tn[1] : 1.0;
+    e->drag[1] = both[1] > e->tn[0] ? both[1] / e->tn[0] : 1.0;
 }
 
 /* plan_fit's measurement: probe rounds with a CPU probe part (the whole

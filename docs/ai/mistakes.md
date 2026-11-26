@@ -5,6 +5,23 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-26.
 
+### 2026-11-26 — the stable placement rule paired drags and steps from different rounds
+
+- `placement_pick_stable` (wip/w5-place) took each step time and each drag at its least over the
+  probe rounds, independently. A drag is a ratio, the concurrent step over the same round's step
+  alone, so a burst in one round's alone phase made that round's drag read near 1, and the rule
+  combined it with another round's fast step alone: a concurrent rate nobody measured. Every
+  extra round could only lower the drag, and `placement_more_rounds` adds rounds exactly when
+  data's gain sits near the bar, so the loop meant to settle a close call pushed it over. On the
+  T4 at `--parallel 16`, ten reprobed starts of SmolLM2-135M Q8_0 took the GPU 8 times and data
+  twice; in the logged starts that chose data, no single round measured more than 12.8% against
+  the 13% bar. Found by the branch's review.
+- Fix: each drag is the least concurrent step over the least step alone (both at `--parallel`
+  rows), in the rule and in the probe numbers data mode's admission reads; the cache tag is
+  `davros-placement 2`, so decisions taken under the old rule are probed again.
+- Lesson: a minimum over rounds is safe for a quantity another process can only raise (a step
+  time), not for a ratio of two such quantities; take the minimum of each measured time, then
+  form the ratio.
 ### 2026-11-26 — a row's bits depended on its batch; a dist build without the AVX-512 tile
 
 - Review of wip/w5-gemm. Two places on master gave a row other bits in a batch than alone,
