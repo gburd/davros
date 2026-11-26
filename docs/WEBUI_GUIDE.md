@@ -177,7 +177,7 @@ or more of these, depending on what the file holds:
   as Qwen3-Embedding): `{"input": "text" | ["text", ...] | [ids] | [[ids], ...],
   "encoding_format": "float" | "base64", "dimensions": N}` returns L2-normalized vectors in
   OpenAI's shape. One request takes at most 2048 inputs and 65536 tokens in all (or the context,
-  if longer).
+  if longer); on an encoder, `--encoder-max-tokens` (below) also bounds it.
 - `POST /v1/systemone` on a laya decision model (convaiinnovations/laya, or a fine-tune
   converted with llama.cpp's `convert_hf_to_gguf.py`; `/v1/models` lists
   `architecture.output_modalities` `["decisions"]`). It answers TypeSafe's System One request
@@ -207,14 +207,15 @@ or more of these, depending on what the file holds:
   `score` and `text`. Scores are the head's raw output, as llama.cpp returns them; no
   `--reranking` flag is needed.
 
-The questions or pairs of one request run together as one job that holds the engine.
+The questions, pairs or inputs of one request run together as one job that holds the engine.
 `--encoder-max-tokens` (default 8192, 0 = no limit; `/v1/config` `encoder_max_tokens`) caps
-the tokens one `/v1/systemone` or `/v1/rerank` request may run, all its questions or pairs
-together; a request over it gets `400` naming the flag. A request that still runs past half of
-`--step-timeout` stops with `503`, and a client that hangs up stops its request. On an
-i7-8850H, a 3-question laya Q8_0 request takes about 1.2 s on 4 threads; on 6 threads a
-255-option question takes about 8 s and a 7000-token rerank document about 32 s. A long input
-costs more than its length suggests, because attention grows with its square.
+the tokens one `/v1/systemone`, `/v1/rerank` or (on an encoder) `/v1/embeddings` request may
+run, all its questions, pairs or inputs together; a request over it gets `400` naming the flag.
+A request that still runs past half of `--step-timeout` stops with `503`, and a client that
+hangs up stops its request. On an i7-8850H, a 3-question laya Q8_0 request takes about 1.2 s
+on 4 threads; on 6 threads a 255-option question takes about 8 s and a 7000-token rerank
+document about 32 s. A long input costs more than its length suggests, because attention grows
+with its square.
 
 Against llama.cpp the answers agree to about 2e-6 in probability when llama.cpp runs with
 `-fa off`. Stock `llama-server` uses flash attention on the CPU, which rounds keys and values to

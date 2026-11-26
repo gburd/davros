@@ -5,6 +5,23 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-26.
 
+### 2026-11-26 — one /v1/embeddings request killed the server
+
+- Review of wip/w5-xlmr (F2): `{"input": ["word " * 8190] * 8}` on bge-m3 Q8_0 (65536 tokens,
+  the route's cap, each input within the context) ran as one exclusive engine job for more than
+  the 300 s `--step-timeout`; the hang watchdog took the device for hung and exited (status 70).
+  Reproduced on master with modernbert-embed-base at `--step-timeout 20`. The 2026-11-24 fix
+  gave `/v1/systemone` and `/v1/rerank` a token budget and a run deadline; `/v1/embeddings`,
+  the route they copied, kept only its 65536-token cap and the cancel poll.
+- Fix: on an encoder, the inputs of one request count against `--encoder-max-tokens` at parse
+  time (400 naming the flag); the run calls `engine_job_limit_run` and polls
+  `engine_job_should_stop` between inputs and inside the encoder, and answers 503 past half of
+  `--step-timeout`. tests/e2e_encoders.sh sends 8 x 4000 words: 400 at the default budget, 503
+  within 2.5-5.5 s at `--encoder-max-tokens 0 --step-timeout 6`, and the server stays up.
+- Prevention: the 2026-11-24 rule (every exclusive job gets a parse-time bound and a stop poll
+  in its longest loop) applies to the routes that existed before it too: when a fix adds a
+  guard to some routes of one kind, list every route of that kind and check each.
+
 ### 2026-11-26 — --imatrix-collect took attn_output's input width as the model's width
 
 - `build_slots` (quant/imatrix_collect.c) gave `attn_output.weight` `n_heads * dim / n_heads`

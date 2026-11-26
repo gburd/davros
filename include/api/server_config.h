@@ -43,8 +43,9 @@
  * default is the 300 s vLLM, SGLang and TensorRT-LLM use for the same check. */
 #define DAVROS_STEP_TIMEOUT_DEFAULT    300
 #define DAVROS_STEP_TIMEOUT_MAX        86400
-/* --encoder-max-tokens: the tokens one /v1/systemone or /v1/rerank request
- * may run, all its questions or pairs together (0 = no limit). The job
+/* --encoder-max-tokens: the tokens one /v1/systemone, /v1/rerank or (on an
+ * encoder) /v1/embeddings request may run, all its questions, pairs or
+ * inputs together (0 = no limit). The job
  * holds the engine while it runs; 8192 takes about a minute on a 6-thread
  * i7-8850H (laya Q8_0, 2026-11-24), a fifth of the default step timeout.
  * Past half the step timeout a running job stops anyway (503). */
@@ -117,7 +118,7 @@ typedef struct {
     int              client_timeout_s; /* --client-timeout: seconds a client may stall a read or write */
     int              max_connections;  /* --max-connections: open client connections at once */
     int              step_timeout_s;   /* --step-timeout: hung-device limit, 0 = off */
-    int              encoder_max_tokens; /* --encoder-max-tokens: systemone / rerank request budget, 0 = none */
+    int              encoder_max_tokens; /* --encoder-max-tokens: systemone / rerank / encoder embeddings request budget, 0 = none */
     int              parallel;        /* --parallel: chat requests served at once (1 = sequential) */
     int              parallel_batch;  /* --max-batched-tokens (--parallel-batch): rows per batched pass */
     int              max_seqs;        /* --max-seqs: sequences per batched pass (0 = every running one) */

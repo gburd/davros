@@ -22,7 +22,9 @@ struct EmbedJob {
     int         *lens;       /* [n] */
     float       *vecs;       /* [n][dim], filled on the device thread */
     int          dim, out_dim, base64, total_tokens;
+    int          step_timeout_s;   /* the server's, for engine_job_limit_run */
     TernaryError err;
+    int          stopped;          /* ENGINE_STOP_* when the run was cut short */
 };
 
 EngineJob *api_embeddings_job(EmbedJob *ej) { return &ej->job; }
@@ -126,12 +128,24 @@ EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t l
     for (int i = 0; !bad && i < n; i++) bad = take_input(ctx, ej, i, single ? in : &in->v[i]);
     if (!bad) bad = take_options(root, ej, param);
     json_value_free(root);
+    /* An encoder's inputs, all together, against --encoder-max-tokens (as
+     * /v1/rerank's pairs): its attention grows with the square of a length. */
+    static TN_THREAD_LOCAL char msg[192];
+    const int cap = ctx->server_config.encoder_max_tokens;
+    if (!bad && ctx->cfg->is_encoder && cap > 0 && ej->total_tokens > cap) {
+        snprintf(msg, sizeof(msg),
+                 "the inputs hold %d tokens, more than one request may run "
+                 "(--encoder-max-tokens %d); send fewer or shorter inputs",
+                 ej->total_tokens, cap);
+        bad = msg;
+    }
     if (bad) {
         *status = strcmp(bad, "out of memory") == 0 ? 500 : 400;
         *why = bad;
         api_embeddings_free(ej);
         return NULL;
     }
+    ej->step_timeout_s = ctx->server_config.step_timeout_s;
     ej->job.kind = ENGINE_JOB_EXCLUSIVE;
     ej->job.request = (void *)&k_embed_tag;
     ej->job.free_fn = embed_free_fn;
@@ -140,16 +154,19 @@ EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t l
     return ej;
 }
 
-static int job_aborted(void *job) { return engine_job_cancelled((EngineJob *)job); }
+static int job_aborted(void *job) { return engine_job_should_stop((EngineJob *)job) != 0; }
 
 void api_embeddings_run(EngineJob *job, ApiContext *ctx) {
     EmbedJob *ej = (EmbedJob *)job;
+    engine_job_limit_run(job, ej->step_timeout_s);
     ej->err = TN_OK;
     for (int i = 0; i < ej->n && ej->err == TN_OK; i++) {
-        if (engine_job_cancelled(job)) { ej->err = TN_ERR_INVALID_ARGS; break; }
+        if (engine_job_should_stop(job)) { ej->err = TN_ERR_INVALID_ARGS; break; }
         ej->err = embed_ids(ctx->cfg, ctx->weights, ctx->moe_cfg, ctx->run_state, ej->ids[i],
                             ej->lens[i], ej->vecs + (size_t)i * ej->dim, ctx->tp, job_aborted, job);
     }
+    /* A pass the poll cut short says why; one that finished keeps its result. */
+    if (ej->err != TN_OK) ej->stopped = engine_job_should_stop(job);
     /* The decoder path overwrote the KV the prefix cache describes. */
     prefix_cache_reset(&ctx->prefix_cache);
     job->stats.finish_reason = ej->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
@@ -169,10 +186,13 @@ static void b64(JsonBuf *jb, const unsigned char *p, size_t n) {
 
 char *api_embeddings_reply(const ApiContext *ctx, EmbedJob *ej, int *status) {
     if (ej->err != TN_OK) {
-        *status = 500;
+        *status = ej->stopped == ENGINE_STOP_DEADLINE ? 503 : 500;
         JsonBuf eb;
         jb_init(&eb);
-        jb_raw(&eb, "{\"error\":{\"message\":\"embedding failed\",\"type\":\"server_error\"}}");
+        jb_raw(&eb, ej->stopped == ENGINE_STOP_DEADLINE
+                    ? "{\"error\":{\"message\":\"the request ran past half of --step-timeout and was "
+                      "stopped; send fewer or shorter inputs\",\"type\":\"server_error\"}}"
+                    : "{\"error\":{\"message\":\"embedding failed\",\"type\":\"server_error\"}}");
         return jb_finish(&eb);
     }
     JsonBuf jb;

@@ -23,9 +23,12 @@ SERVER_PID=
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; find "$TMP" -delete 2>/dev/null; }
 trap cleanup EXIT
 
+# start <model> [flags...]
 start() {
     PORT=$((24000 + RANDOM % 10000))
-    $BIN --model "$1" --port "$PORT" --server --web-ui off --no-update-check > "$TMP/server.log" 2>&1 &
+    local m=$1
+    shift
+    $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
@@ -44,7 +47,10 @@ stop
 if [ -z "${DAVROS_EMBED_MODEL:-}" ] || [ ! -f "$DAVROS_EMBED_MODEL" ]; then
     echo "  (DAVROS_EMBED_MODEL not set: embedding checks skipped)"
 else
-    start "$DAVROS_EMBED_MODEL" || fail "embedding server starts"
+    # No --encoder-max-tokens budget here, so the 65536-token cap and the
+    # hang-up below are what a large request meets (e2e_encoders.sh checks
+    # the budget).
+    start "$DAVROS_EMBED_MODEL" --encoder-max-tokens 0 || fail "embedding server starts"
     T1='Hello world'; T2='The capital of France is Paris.'; T3='quantum chromodynamics'
     [ "$(post batch "{\"input\":[\"$T1\",\"$T2\",\"$T3\"]}")" = 200 ] && pass "batch: 200" || fail "batch: 200"
     $BIN --model "$DAVROS_EMBED_MODEL" --embed "$T1"$'\n'"$T2"$'\n'"$T3" --no-update-check 2>/dev/null \

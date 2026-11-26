@@ -54,8 +54,9 @@ void print_usage(const char *prog_name) {
     printf("                      reasoning_content; none leaves it in the content\n");
     printf("  --reasoning-budget <N>  Server: thinking tokens before </think> is forced\n");
     printf("                      (-1 = no limit, the default; 0 = no thinking)\n");
-    printf("  --encoder-max-tokens <N>  Server: tokens one /v1/systemone or /v1/rerank request\n");
-    printf("                      may run, all questions or pairs together; more gets 400\n");
+    printf("  --encoder-max-tokens <N>  Server: tokens one /v1/systemone, /v1/rerank or (on an\n");
+    printf("                      encoder) /v1/embeddings request may run, all questions,\n");
+    printf("                      pairs or inputs together; more gets 400\n");
     printf("                      (default %d, 0 = no limit)\n", DAVROS_ENCODER_MAX_TOKENS_DEFAULT);
     printf("  --grammar-memory-mb <N>  Server: memory all requests' grammars (json_schema,\n");
     printf("                      required tool calls) may hold together; past it a request\n");

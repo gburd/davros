@@ -16,9 +16,10 @@
 #   - /v1/systemone: statuses and error messages equal, usage, choices,
 #     legends and key order equal, log probabilities within 1e-3 (up to
 #     their constant); chat 501; /v1/models output_modalities ["decisions"];
-#   - limits: a request over --encoder-max-tokens answers 400 at once, a
-#     request past half of --step-timeout stops with 503 and the server
-#     stays up, a client that hangs up frees the engine within 2 s;
+#   - limits (rerank, systemone, embeddings): a request over
+#     --encoder-max-tokens answers 400 at once, a request past half of
+#     --step-timeout stops with 503 and the server stays up, a client that
+#     hangs up frees the engine within 2 s;
 #     repeated keys count once (the last one sent); files / images not
 #     an array 400; a 1 MB instruction is cut and answered; a 1 MB rerank
 #     query is "longer than the model's context"; U+0000 in rerank 400.
@@ -56,6 +57,39 @@ start() {
 stop() { kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=; }
 have() { [ -n "${1:-}" ] && [ -f "$1" ]; }
 
+# emb_limit <model> <label>, with <model>'s server running at the default
+# flags: /v1/embeddings over --encoder-max-tokens answers 400 naming it;
+# with no budget, a request past half of --step-timeout stops with 503 and
+# the server stays up (it exited 70 at the watchdog before, 2026-11-26).
+emb_limit() {
+    "$PY" -c 'import json; print(json.dumps({"input": ["word " * 4000] * 8}))' > "$TMP/emb-big.json"
+    code=$(curl -s -o "$TMP/bad.out" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/embeddings" \
+           -H "Content-Type: application/json" --data-binary @"$TMP/emb-big.json")
+    [ "$code" = 400 ] && grep -q -- '--encoder-max-tokens' "$TMP/bad.out" && pass "$2: embeddings over the token budget 400" \
+        || fail "$2: embeddings budget ($code $(head -c 200 "$TMP/bad.out"))"
+    stop
+    start "$1" --encoder-max-tokens 0 --step-timeout 6 || fail "$2: embedding server starts"
+    r=$("$PY" - "$PORT" "$TMP/emb-big.json" 2>&1 <<'PY'
+import sys, time, urllib.request, urllib.error
+port, body = sys.argv[1], open(sys.argv[2], "rb").read()
+r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/embeddings", data=body,
+                           headers={"Content-Type": "application/json"})
+t = time.time()
+try:
+    with urllib.request.urlopen(r, timeout=120) as f: st, out = f.status, f.read()
+except urllib.error.HTTPError as e: st, out = e.code, e.read()
+dt = time.time() - t
+ok = st == 503 and b"--step-timeout" in out and 2.5 < dt < 5.5
+print(("ok" if ok else "bad %d %s" % (st, out[:120])) + " %.1f s" % dt)
+PY
+)
+    case "$r" in ok*) pass "$2: embeddings past half of --step-timeout 503 (${r#ok })" ;;
+                 *) fail "$2: embeddings deadline ($(echo "$r" | tail -3))" ;; esac
+    kill -0 "$SERVER_PID" 2>/dev/null && pass "$2: the embedding server is still up" \
+        || fail "$2: the embedding server exited ($(grep -v '^\[API\]' "$TMP/server.log" | tail -2))"
+    stop
+}
+
 # ── ModernBERT embeddings ──────────────────────────────────────────────────
 if ! have "${DAVROS_MODERNBERT_EMBED:-}"; then
     echo "  (DAVROS_MODERNBERT_EMBED not set: embedding checks skipped)"
@@ -75,7 +109,7 @@ json.dump(post("/v1/embeddings", {"input": texts}), open(out, "w"))
 # davros /tokenize adds BOS only; the encoder's input also ends in [SEP].
 for t in texts: print(json.dumps(post("/tokenize", {"prompt": t, "add_special_tokens": False})["tokens"]))
 PY
-    stop
+    emb_limit "$DAVROS_MODERNBERT_EMBED" "modern-bert"
     r=$("$PY" - "$REF" "$TMP" <<'PY'
 import json, math, sys
 ref, d = sys.argv[1], sys.argv[2]
