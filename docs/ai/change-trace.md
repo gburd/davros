@@ -20,6 +20,7 @@
   8 threads: SmolLM2-1.7B Q4_K_M 5.90 -> 7.43, Q4_0 3.29 -> 7.51, Q5_K_M 1.87 -> 6.87, Q3_K_M
   1.52 -> 5.87, Q2_K 1.25 -> 6.41, Q8_0 5.97 -> 7.75; 1.6x to 2.6x llama.cpp 7d7f028's RVV build.
   Report: docs/reports/rvv-2026-11-25.md.
+
 ### 2026-11-25 — HIP/ROCm module from the CUDA sources (wip/w5-hip, ROADMAP 5.5, 5.14)
 
 - What: `include/cuda/cu_compat.h` maps the CUDA runtime and cuBLAS names the module uses to
