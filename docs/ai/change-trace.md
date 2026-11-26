@@ -11,8 +11,9 @@
   adds no backend op; it uses placement's ABI 8 `device_free` through `device_room`, which
   `size_rooms` now shares, so an integrated GPU in a list is sized by free RAM too; the fake
   "old" module plants `device_free` past its table as well as `device_driver` (F2, review
-  item 10 of w5-place). An earlier GPU part's fence is waited with `dv_fence_wait_ms(fd, -1)` (F3). One `--gpu-layers N`
-  with a list is refused (F5); duplicates are found by backend and index (`vulkan:00`, F7);
+  item 10 of w5-place). An earlier GPU part's fence is waited with `dv_fence_wait_ms(fd, -1)`
+  (F3). One `--gpu-layers N` with a list is refused (F5); duplicates are found by backend and
+  index (`vulkan:00`, F7);
   test_placement pins the tie rule (F8); `/v1/config` `gpu_layers` with a list is the GPU parts'
   total (F10). e2e_multi_gpu runs the defaults (measured split, auto, default batch, no
   environment) against the first device alone: one request on every backend, 8 concurrent on
@@ -21,7 +22,10 @@
 - Verified: t4 e2e_multi_gpu 11/11 on two and on four T4s, e2e_engine_restart pipeline 19/19 on
   three T4s; meh e2e_multi_gpu 12/12 three times (8 concurrent default replies over the
   pipeline equal one HD 7970's); test_placement 95/95 (the planted tie bug fails it),
-  test_backend_load 34/34, test_args 59/59, test_engine 93/93.
+  test_backend_load 34/34, test_args 59/59, test_engine 93/93. After the rebase onto w5-place:
+  arnold clang test_placement 153/153, test_backend_load 40/40, test_args 61/61, test_api_info
+  43/43, test_engine 93/93; e2e_gpu_split 18/18 on the UHD 630 (`E2E_DEVICE=vulkan:0`); meh
+  e2e_multi_gpu 12/12; t4 e2e_multi_gpu 11/11 on cuda:0,cuda:1.
 
 ### 2026-11-25 — Layers over several GPUs (wip/w5-mgpu, ROADMAP 5.6)
 
