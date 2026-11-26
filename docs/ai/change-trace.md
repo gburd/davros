@@ -34,6 +34,7 @@
   worker at start-up, an SSH-banner peer, the keepalive case under `sudo -n ... setpriv` where
   user namespaces are blocked, a TCP_USER_TIMEOUT check (nft drops the ACKs of a reply), and
   the skip count in the summary line.
+
 ### 2026-11-26 — w5-xlmr review fixes: embeddings budget, gcc 13 vectorization, tokenizer refusal
 
 - What: encoder `/v1/embeddings` counts all of a request's inputs against
