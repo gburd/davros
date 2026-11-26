@@ -32,6 +32,9 @@
  *   4. the same prompts twice (round 2 hits the cache);
  *   5. a short prompt sharing a long one's opening (under prefill_min_rows
  *      rows: it runs on the CPU and offers its blocks), then the long one;
+ *      and one over the floor (its one partial chunk on the device
+ *      registers the shared blocks first), then the long one twice: the
+ *      second reuses a whole chunk through the short one's blocks;
  *   6. a device that declines every chunk (its graphs compiling), then the
  *      same prompts once it is ready;
  *   7. a CPU-only core reuses as much as before (its cached-token counts
@@ -282,6 +285,15 @@ static void test_reuse(char prompts[N][2048]) {
     run(bc, 1, longp, after, cached, NULL);
     printf("  short (%d tokens) then long: the long one reused %d tokens\n", np[0], cached[0]);
     TEST_ASSERT(strcmp(after[0], lone[0]) == 0, "a short request first does not change the long one's text");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    bc = core(1, p, &pc, 32);
+    run(bc, 1, shortp, after, NULL, NULL);
+    run(bc, 1, longp, after, NULL, NULL);
+    run(bc, 1, longp, after, cached, np);
+    printf("  short on the device, long, long again: reused %d of %d tokens\n", cached[0], np[0]);
+    TEST_ASSERT(cached[0] == (np[0] - 1) / CHUNK * CHUNK, "the long one's chunk is cached past the short one's blocks");
+    TEST_ASSERT(strcmp(after[0], lone[0]) == 0, "and reusing it keeps the long one's text");
     batch_core_destroy(bc);
     prefix_cache_free(&pc);
 

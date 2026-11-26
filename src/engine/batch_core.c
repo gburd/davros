@@ -49,6 +49,10 @@ typedef struct {
      * KV are a cold run's (reused aligned blocks, then device chunks in
      * order); blocks past it are not offered to the block cache. */
     int          canon;
+    /* With a prefill device: the cached block that stands for the slot's
+     * block n_hashed - 1 (its own, or an equal one another slot registered
+     * first), the parent its next block registers under; -1 for none. */
+    int          chain;
     /* Draft model (opt.draft_cfg): the draft's KV of this slot's sequence,
      * the tokens it holds (dpc), and this step's proposal. */
     RunState    *ds;
@@ -262,6 +266,7 @@ static long long slot_free_kv(BatchCore *bc, Slot *sl) {
      * before its first ones. */
     for (int b = sl->n_blocks - 1; b >= 0; b--) (void)kv_pool_unref(&bc->pool, sl->table[b]);
     sl->n_blocks = sl->n_hashed = 0;
+    sl->chain = -1;
     return n;
 }
 
@@ -338,6 +343,7 @@ static int slot_match_blocks(BatchCore *bc, Slot *sl, const BatchCoreJob *job) {
     }
     while (dev_align(bc, i * bs) != i * bs) (void)kv_pool_unref(&bc->pool, sl->table[--i]);
     sl->n_blocks = sl->n_hashed = i;
+    sl->chain = i ? sl->table[i - 1] : -1;
     memcpy(sl->pc->tokens, tok, (size_t)i * bs * sizeof(int));
     sl->pc->n = i * bs;
     sl->pc->key = key;   /* the blocks matched under it */
@@ -370,6 +376,18 @@ static void slot_register_blocks(BatchCore *bc, Slot *sl) {
         uint64_t h = kv_pool_hash(i ? sl->bhash[i - 1] : 0, tok, bs, key);
         sl->bhash[i] = h;
         sl->n_hashed = i + 1;
+        if (dev_chunk(bc)) {
+            /* A block another slot registered first holds the same bits
+             * (canon: a device chunk's rows do not depend on the rows after
+             * them), so the chain goes on through it: this slot recomputed
+             * a prefix shorter than a chunk (dev_align) that a shorter
+             * prompt had cached. */
+            if (i && sl->chain < 0) continue;
+            int twin = kv_pool_lookup(&bc->pool, sl->chain, h, tok, key);
+            if (twin < 0) kv_pool_register(&bc->pool, sl->table[i], sl->chain, h, tok, key);
+            sl->chain = twin >= 0 ? twin : sl->table[i];
+            continue;
+        }
         if (i == 0 || bc->pool.cached[sl->table[i - 1]])
             kv_pool_register(&bc->pool, sl->table[i], i ? sl->table[i - 1] : -1, h, tok, key);
     }
@@ -1995,6 +2013,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         prefix_cache_init(&sl->own_pc, sl->s->max_seq_len);
         sl->pc = &sl->own_pc;
     }
+    for (int i = 0; ok && i < n; i++) bc->slots[i].chain = -1;
     if (ok && opt->draft_cfg) ok = draft_alloc(bc, slot0->max_seq_len) == TN_OK;
     if (ok && opt->prefill_ops) {
         if (opt->n_parts || opt->prefill_min_rows < 1 || opt->prefill_max_rows < opt->prefill_min_rows)
