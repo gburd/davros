@@ -33,6 +33,7 @@
 - Prevention: when `--quantize` gains a type mix, load each mix's output in the e2e, not only
   the types the default mix uses; two decode tables for one job (embedding switch,
   `tensor_decode_f32`) drift: use the shared one.
+
 ### 2026-11-26 — the stable placement rule paired drags and steps from different rounds
 
 - `placement_pick_stable` (wip/w5-place) took each step time and each drag at its least over the

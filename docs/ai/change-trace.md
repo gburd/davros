@@ -37,6 +37,7 @@
 - Verified: docs/reports/fit-moe-measure-2026-11-26.md (rho 0.909 against LookAtMyQuant; KL
   below the proxy at 3 budgets on SmolLM2-360M; MoE results); e2e_fit 25/25, e2e_quantize 22/22
   with a MoE source; test_fit_measure, test_fit, test_moe_experts; t4 matrix.
+
 ### 2026-11-25 — --placement auto: a stable rule, a cached decision, memory per mode (wip/w5-place, ROADMAP 3.18)
 
 - What: `placement_pick_stable`: 3 probe rounds, up to 7 while a deciding gain is within 2 median
