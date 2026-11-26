@@ -18,7 +18,9 @@
   15/15, e2e_embeddings 18/18 (also wixa gcc). The vectorized erf GELU against the old tanh one,
   6 interleaved rounds, 6 threads, benchlock: nuc (i7-8809G) bge-small 16 inputs 0.785 to
   0.482 s, bge-reranker-v2-m3 F32 64 documents 36.0 to 28.2 s; wixa (Cortex-X1C, gcc) 0.511
-  to 0.453 s and 16 documents 20.29 to 19.79 s. arnold was at load 20-40 and is not measured.
+  to 0.453 s and 16 documents 20.29 to 19.79 s; arnold (load 4-14 from other workers, noisy)
+  medians 0.879 to 0.720 s and 57.3 to 50.4 s, erf faster in 10 of 12 paired rounds. t4 matrix
+  (AVX-512): every leg passes but test_mamba2, which fails on master too (AVX-512 exp).
 
 ### 2026-11-25 — RVV kernels for every quant type, at the X100's cost model (wip/w5-rvv)
 
