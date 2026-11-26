@@ -78,7 +78,8 @@ void dist_plan_layers_by_ram(int n_layers, const long long *ram, int n_nodes,
  * deadline_ns bounds the connect and the handshake (0 = none). On failure
  * the socket is closed and `why` says what happened. TN_ERR_BUSY means the
  * worker serves another coordinator; TN_ERR_DIMENSION_MISMATCH and
- * TN_ERR_INVALID_CONFIG mean it serves another model or range. */
+ * TN_ERR_INVALID_CONFIG mean it serves another model or range, and
+ * TN_ERR_INVALID_MAGIC that the peer is not a davros worker. */
 static TernaryError connect_node(DistPlan *dp, RemoteNode *nd, int64_t deadline_ns,
                                  char *why, size_t why_n) {
     const Config *cfg = dp->cfg;
@@ -90,15 +91,20 @@ static TernaryError connect_node(DistPlan *dp, RemoteNode *nd, int64_t deadline_
     }
     RpcInfo info;
     RpcHeader h;
-    int ok = rpc_send_by(nd->fd, RPC_INFO, 0, NULL, 0, deadline_ns) == TN_OK &&
-             rpc_recv_by(nd->fd, &h, &info, sizeof(info) / 4, deadline_ns) == TN_OK;
-    if (ok && h.type == RPC_ERROR) {   /* e.g. TN_ERR_BUSY: it serves another coordinator */
+    TernaryError re = rpc_send_by(nd->fd, RPC_INFO, 0, NULL, 0, deadline_ns);
+    if (re == TN_OK) re = rpc_recv_by(nd->fd, &h, &info, sizeof(info) / 4, deadline_ns);
+    if (re == TN_ERR_INVALID_MAGIC) {
+        snprintf(why, why_n, "%s:%d is not a davros --rpc-worker (bad handshake magic)",
+                 nd->host, nd->port);
+        e = TN_ERR_INVALID_MAGIC;
+    } else if (re == TN_OK && h.type == RPC_ERROR) {   /* e.g. TN_ERR_BUSY */
         snprintf(why, why_n, "%s:%d refused the connection: %s", nd->host, nd->port,
                  tn_error_str((TernaryError)h.arg));
         e = (TernaryError)h.arg;
-    } else if (!ok || h.type != RPC_INFO || h.count != sizeof(info) / 4) {
+    } else if (re != TN_OK || h.type != RPC_INFO || h.count != sizeof(info) / 4) {
+        /* Closed or timed out: a worker starting or restarting; retried. */
         snprintf(why, why_n, "handshake with %s:%d failed", nd->host, nd->port);
-        e = TN_ERR_INVALID_MAGIC;
+        e = TN_ERR_SOCKET_CREATE;
     } else if (info.n_layers != cfg->n_layers || info.dim != cfg->dim ||
                info.vocab_size != cfg->vocab_size ||
                info.is_ssm != (dp->mc && dp->mc->is_ssm ? 1 : 0)) {
@@ -121,6 +127,13 @@ static TernaryError connect_node(DistPlan *dp, RemoteNode *nd, int64_t deadline_
         nd->fd = -1;
     }
     return e;
+}
+
+/* A connect_node() error that no retry changes: the peer is not a davros
+ * worker, or serves another model or range. */
+static int connect_final(TernaryError e) {
+    return e == TN_ERR_DIMENSION_MISMATCH || e == TN_ERR_INVALID_CONFIG ||
+           e == TN_ERR_INVALID_MAGIC;
 }
 
 static TernaryError reconnect(DistPlan *dp, RemoteNode *node, int64_t deadline_ns,
@@ -156,8 +169,7 @@ TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const Transforme
          * without closing its connection (it frees the slot once TCP
          * keepalive or its --client-timeout gives up on that one), is
          * waited for as a lost one is: libcmc finding F1, 2026-11-25. */
-        int final = e == TN_ERR_DIMENSION_MISMATCH || e == TN_ERR_INVALID_CONFIG;
-        if (e != TN_OK && !final && dp->startup_s > 0) {
+        if (e != TN_OK && !connect_final(e) && dp->startup_s > 0) {
             /* A first attempt that took the whole window (a hung peer) is
              * not retried. */
             int64_t left = deadline - xtc_clock_mono();
@@ -166,8 +178,7 @@ TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const Transforme
                         (long long)((left + NS_PER_S - 1) / NS_PER_S));
                 e = reconnect(dp, nd, deadline, why, sizeof(why));
             }
-            final = e == TN_ERR_DIMENSION_MISMATCH || e == TN_ERR_INVALID_CONFIG;
-            if (e != TN_OK && !final) {
+            if (e != TN_OK && !connect_final(e)) {
                 fprintf(stderr, "[dist] %s; gave up after %.1f s\n", why,
                         (double)(xtc_clock_mono() - t0) / 1e9);
                 return e;
@@ -232,8 +243,9 @@ static TernaryError send_forward(DistPlan *dp, RemoteNode *node, float *x, int p
 }
 
 /* Reconnects to `node` with backoff (100 ms doubling to 1 s) until it
- * answers the handshake or deadline_ns passes. A worker that serves another
- * model or range is final; one that is busy is retried (it may not have
+ * answers the handshake or deadline_ns passes. A peer that is not a davros
+ * worker, or serves another model or range, is final; one that is busy is
+ * retried (it may not have
  * seen the old connection close yet). Returns TN_OK or the last error. */
 static TernaryError reconnect(DistPlan *dp, RemoteNode *node, int64_t deadline_ns,
                               char *why, size_t why_n) {
@@ -251,7 +263,7 @@ static TernaryError reconnect(DistPlan *dp, RemoteNode *node, int64_t deadline_n
         int64_t floor_ns = xtc_clock_mono() + NS_PER_S;
         TernaryError e = connect_node(dp, node, deadline_ns > floor_ns ? deadline_ns : floor_ns,
                                       why, why_n);
-        if (e == TN_OK || e == TN_ERR_DIMENSION_MISMATCH || e == TN_ERR_INVALID_CONFIG) return e;
+        if (e == TN_OK || connect_final(e)) return e;
         int64_t left = deadline_ns - xtc_clock_mono();
         if (left <= 0) return e;
         (void)xtc_thrd_sleep_ns(backoff < left ? backoff : left);

@@ -408,6 +408,33 @@ else
     fail "hung worker at start-up: rc=$rc after $ms ms (124 = still waiting at 20 s) $(grep -h '\[dist\]' "$TMP/hung_start.out" | tail -2)"
 fi
 
+# Another service on the worker's port (it answers with a text banner, as
+# sshd does): named at once and not retried for the whole window.
+python3 - "$PORT" "$TMP/banner.ready" <<'PY' &
+import socket, sys
+srv = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+open(sys.argv[2], "w").close()
+srv.settimeout(20)
+c, _ = srv.accept()
+c.sendall(b"SSH-2.0-OpenSSH_9.6\r\n")
+c.recv(64)
+c.close()
+PY
+banner_pid=$!
+for _ in $(seq 1 50); do [ -e "$TMP/banner.ready" ] && break; sleep 0.1; done
+t0=$(date +%s%N)
+timeout 20 $BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 10 --prompt "Hi" --max-tokens 4 \
+    > "$TMP/banner.out" 2>&1
+rc=$?
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+kill "$banner_pid" 2>/dev/null; wait "$banner_pid" 2>/dev/null
+if [ "$rc" = 1 ] && [ "$ms" -lt 5000 ] && grep -q 'is not a davros --rpc-worker' "$TMP/banner.out" &&
+   ! grep -q 'retrying' "$TMP/banner.out"; then
+    pass "another service on the port: named, not retried ($ms ms)"
+else
+    fail "another service on the port: rc=$rc after $ms ms $(grep -h '\[dist\]' "$TMP/banner.out" | tail -2)"
+fi
+
 # Server: the worker dies before the request.
 start_worker || { echo "worker did not restart"; exit 1; }
 SPORT=$((PORT + 1))
