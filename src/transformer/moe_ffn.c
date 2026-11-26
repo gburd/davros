@@ -184,9 +184,9 @@ void moe_expert_tracking_free(void) {
  * per selected routed expert (+ the shared expert) whose weight types have
  * integer row-dot kernels, and runs them all in two thread-pool dispatches.
  * Sets *routed_done / *shared_done for the parts it handled; anything it
- * cannot handle (ternary .bin experts, Q2_K/Q3_K/IQ*, F32-dequantized shared
- * tensors) stays on the legacy path below. DAVROS_MOE_FUSED=0 forces the legacy
- * path (A/B and bisecting aid). */
+ * cannot handle (ternary .bin experts, Q4_0/Q4_1 and IQ* but IQ2_XXS) stays on
+ * the legacy path below. DAVROS_MOE_FUSED=0 forces the legacy path (A/B and
+ * bisecting aid). */
 /* Expert e's slice of a stacked [n_experts][n] bias of layer l (GPT-OSS),
  * or NULL when the model has none. */
 static const float *expert_bias(float *const *b, int l, int e, int n) {
@@ -288,9 +288,9 @@ static int rows_expert_table(TnMoEExpertJob *experts, const TransformerWeights *
     }
     if (mc->n_shared_experts <= 0 || !w->moe_shared_w1 || !w->moe_shared_w1[layer]) return ne;
     /* shortcut: a shared expert without fused types (no per-layer type
-     * arrays, or a type moe_experts has no dot for, e.g. DeepSeek-V2-Lite's
-     * Q5_K down in two layers) sends the whole layer row by row; add a
-     * Q5_K dot to moe_experts if those layers show up in a profile. */
+     * arrays, or a type moe_experts has no dot for, e.g. Q4_0) sends the
+     * whole layer row by row; add the dot to moe_experts if such a layer
+     * shows up in a profile. */
     if (!w->shared_w1_type_per_layer || !w->shared_w2_type_per_layer ||
         !w->shared_w3_type_per_layer)
         return 0;
