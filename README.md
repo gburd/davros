@@ -133,7 +133,8 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   `--placement auto` (the default) measures both devices at startup and picks the split, a CPU
   and GPU pipeline when that pays, or the whole model on the GPU
 - A CUDA backend (`--device cuda`, built with `make CUDA=1 CUDA_ARCH=sm_NN`, or
-  `CUDA_ARCH_FLAGS="-gencode ..."` for several GPUs; compute capability 7.0+), also a module
+  `CUDA_ARCH_FLAGS="-gencode ..."` for several GPUs; compute capability 7.0+, Volta with a CUDA
+  12 toolkit since CUDA 13 builds 7.5 and later), also a module
   (`davros-cuda.so`): the same dense models as Vulkan, cuBLAS for batched steps
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts

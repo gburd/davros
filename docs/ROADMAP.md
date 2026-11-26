@@ -812,16 +812,22 @@ and a placement planner decides which device runs which layers and which rows.
    the placement estimate counting device bytes rather than file bytes.)
    (**2026-11-24**: Q8_0 GEMV on int8 tensor cores (mma.sync m16n8k32) from 9 rows, bit-identical
    to the dp4a kernel, so `same_kernel_rows` is unchanged; prompt attention in FlashAttention-2's
-   shape on mma.sync, 18/34 KiB of shared memory, so Turing runs it too (not yet run on a T4).
+   shape on mma.sync, 18/34 KiB of shared memory, so Turing runs it too (run on a T4 2026-11-25:
+   the k8 path within 2.3e-4 of the double reference, test_cu_model 297/297 and 161/161).
    L4, 512 in / 128 out, 3 rounds: SmolLM2-1.7B Q8_0 c16 553 to 617 tok/s, Llama-3.2-1B 976 to
    1102, vLLM BF16 592 and 1059; c1 TTFT 79 to 65 ms and 53 to 44 (vLLM 43 and 30); c16 TTFT p99
    still about twice vLLM's ([report](reports/serve-l4-cuda-2026-11-24.md)). The tensor-core
    kernels are chosen per device from the code's compiled architecture, and trap rather than
-   return zeros if chosen wrongly. **Owed on a GPU** (merged compiled only, 2026-11-25): a
-   PTX-only compute_75 build must report the tensor-core GEMV unavailable and pass test_cu_ops;
-   an sm_89 build must keep 136/136 tensor-core rows and test_cu_model 310/310 and 174/174;
-   e2e_gpu_split with `--max-batched-tokens 7` 10/10 on the davros-quantized Q4_K_M; the trellis
-   TR3 against Q3_K_M c16 rerun. Open: flash-decoding for many-row decode attention (16-row
+   return zeros if chosen wrongly. On the T4 (2026-11-25, w5-cudaver): sm_75, PTX-only compute_75
+   (CUDA 13) and compute_70 (CUDA 12.9; CUDA 13 dropped Volta) builds pass test_cu_ops and
+   test_cu_model with the tensor-core GEMV reported unavailable and no trap; the Volta form of the
+   prompt-attention helpers was wrong and is fixed. **Owed on an Ampere-or-later GPU**: 136/136
+   tensor-core rows, test_cu_model 310/310 and 174/174 at sm_89; e2e_gpu_split 10/10 on the
+   davros-quantized Q4_K_M (3/3 so far); the CUDA e2e scripts (golden, e2e_gpu_spec, e2e_parallel
+   with `--device cuda`); the trellis TR3 against Q3_K_M c16 rerun; a vLLM run on the T4. CUDA
+   prompt attention is not batch invariant across groupings: a run of 4+ prompt rows takes the
+   tensor-core kernel (F16 Q and P), shorter runs the one-row F32 kernel, so e2e_gpu_split on
+   smollm2-q8_0 is 10/14 at the defaults (14/14 with `DAVROS_CU_ATTN_ROWS=0`). Open: flash-decoding for many-row decode attention (16-row
    decode is 46% attention), the c16 TTFT tail (chunked prefill interleaved with decode, 3.6),
    F16/BF16 or int8 prefill GEMMs.)
    (**2026-11-26, HIP**: `davros-hip.so` from the same sources, `make HIP=1 HIP_ARCH=gfx...` or
