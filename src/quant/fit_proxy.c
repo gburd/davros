@@ -99,34 +99,86 @@ typedef struct {
     atomic_int failed; /* an item could not be measured (any thread sets it) */
 } ProxyJob;
 
-/* The tensor's sampled rows as F32 into *x (malloc'd), *nrow of them, and
- * the importance weights of the expert those rows belong to into *w (NULL
- * when there are none). */
-static int sample_rows(const ProxyJob *j, const SrcTensor *t, float **x, int64_t *nrow, float **w) {
-    int64_t ncol = (int64_t)t->dims[0], total = (int64_t)(t->dims[1] * t->dims[2] * t->dims[3]);
-    int64_t n = total < FIT_PROXY_ROWS ? total : FIT_PROXY_ROWS;
-    /* A 3-D tensor: rows of the first expert, whose weights apply to them. */
-    int64_t span = t->dims[2] > 1 ? (int64_t)t->dims[1] : total;
-    if (n > span) n = span;
-    size_t row_bytes = t->size_bytes / (size_t)total;
-    *x = malloc(sizeof(float) * (size_t)(n * ncol));
-    *w = NULL;
-    if (!*x) return -1;
+/* Rows [r0, r0 + span) of t, n of them evenly spaced, as F32 into x
+ * (n * ncol floats).  0, or -1 for a type gguf_dequant does not read. */
+static int sample_span(const SrcTensor *t, int64_t r0, int64_t span, int64_t n, float *x) {
+    const int64_t ncol = (int64_t)t->dims[0];
+    const int64_t total = (int64_t)(t->dims[1] * t->dims[2] * t->dims[3]);
+    const size_t row_bytes = t->size_bytes / (size_t)total;
     for (int64_t k = 0; k < n; k++) {
-        int64_t r = k * span / n;
-        if (gguf_dequant(*x + k * ncol, (const char *)t->data + (size_t)r * row_bytes, t->dtype,
+        const int64_t r = r0 + k * span / n;
+        if (gguf_dequant(x + k * ncol, (const char *)t->data + (size_t)r * row_bytes, t->dtype,
                          (size_t)ncol) != 0)
             return -1;
     }
-    *nrow = n;
+    return 0;
+}
+
+/* One tensor's sample: n_mat matrices (the experts of a stacked 3-D tensor,
+ * else 1) of nrow rows each, the importance weights of each (NULL when the
+ * imatrix has none for the tensor), and each matrix's share of the loss
+ * (its routed rows over all, from the imatrix counts; equal shares
+ * without them). */
+typedef struct {
+    float *x, *w, *share;
+    int64_t nrow, ncol;
+    int n_mat;
+} Sample;
+
+static void sample_free(Sample *s) {
+    free(s->x);
+    free(s->w);
+    free(s->share);
+    memset(s, 0, sizeof(*s));
+}
+
+/* FIT_PROXY_ROWS rows in all, split evenly across the experts of a 3-D
+ * tensor (at least 32 each). */
+static int sample_rows(const ProxyJob *j, const SrcTensor *t, Sample *s) {
+    memset(s, 0, sizeof(*s));
+    s->ncol = (int64_t)t->dims[0];
+    s->n_mat = t->dims[2] > 1 ? (int)(t->dims[2] * t->dims[3]) : 1;
+    const int64_t span = s->n_mat > 1 ? (int64_t)t->dims[1]
+                                      : (int64_t)(t->dims[1] * t->dims[2] * t->dims[3]);
+    int64_t n = FIT_PROXY_ROWS / s->n_mat;
+    if (n < 32) n = 32;
+    s->nrow = n < span ? n : span;
+    s->x = malloc(sizeof(float) * (size_t)(s->nrow * s->ncol) * (size_t)s->n_mat);
+    s->share = malloc(sizeof(float) * (size_t)s->n_mat);
+    if (!s->x || !s->share) return -1;
+    for (int e = 0; e < s->n_mat; e++)
+        if (sample_span(t, (int64_t)e * span, span, s->nrow,
+                        s->x + (size_t)e * (size_t)(s->nrow * s->ncol)) != 0)
+            return -1;
     const ImatEntry *e = j->im ? imat_find(j->im, t->name) : NULL;
-    if (e && e->ne0 == ncol) {
-        float *all = malloc(sizeof(float) * (size_t)(e->ne0 * e->n_mat));
-        if (!all) return -1;
-        imat_weights(j->im, e, all);
-        *w = all; /* the first expert's weights come first */
+    double total = 0;
+    for (int m = 0; m < s->n_mat; m++) {
+        s->share[m] = e && e->n_mat == s->n_mat ? (float)e->counts[m] : 1.0f;
+        total += s->share[m];
+    }
+    /* No expert saw a row: equal shares. */
+    for (int m = 0; m < s->n_mat; m++)
+        s->share[m] = total > 0 ? (float)(s->share[m] / total) : 1.0f / (float)s->n_mat;
+    if (e && e->ne0 == s->ncol && e->n_mat == s->n_mat) {
+        s->w = malloc(sizeof(float) * (size_t)(e->ne0 * e->n_mat));
+        if (!s->w) return -1;
+        imat_weights(j->im, e, s->w);
     }
     return 0;
+}
+
+/* The proxy's rel for one option over a sample: each matrix's rel, weighted
+ * by its share.  -1 when the type does not fit. */
+static double sample_rel(int type, const Sample *s) {
+    double rel = 0;
+    for (int m = 0; m < s->n_mat; m++) {
+        if (s->share[m] <= 0) continue;
+        const double r = fit_proxy_rel(type, s->x + (size_t)m * (size_t)(s->nrow * s->ncol),
+                                       s->nrow, s->ncol, s->w ? s->w + (size_t)m * (size_t)s->ncol : NULL);
+        if (r < 0) return -1;
+        rel += s->share[m] * r;
+    }
+    return rel;
 }
 
 static int find_tensor(const SrcModel *m, const char *name, SrcTensor *t) {
@@ -143,25 +195,27 @@ static void proxy_task(void *arg, int tid, int start, int end) {
     for (int i = start; i < end; i++) {
         FitItem *x = &j->it->items[i];
         SrcTensor t;
-        float *rows = NULL, *w = NULL;
-        int64_t nrow = 0;
-        if (find_tensor(j->m, x->name, &t) != 0 || sample_rows(j, &t, &rows, &nrow, &w) != 0) {
-            atomic_store(&j->failed, 1);
-            free(rows);
-            free(w);
-            continue;
-        }
-        for (int o = 0; o < x->n_opt; o++) {
-            double prior = fit_proxy_prior_of(x->name, x->type[o], j->n_layers);
-            double rel = x->type[o] == GGUF_TYPE_F16
-                             ? 0
-                             : fit_proxy_rel(x->type[o], rows, nrow, (int64_t)t.dims[0], w);
-            if (rel < 0) atomic_store(&j->failed, 1);
+        Sample sm[2];
+        memset(sm, 0, sizeof(sm));
+        /* A gate item carries its layer's up tensor (FitItem.also): the
+         * error of the pair is the sum of the two. */
+        const int n_t = x->also ? 2 : 1;
+        int ok = 1;
+        for (int k = 0; k < n_t && ok; k++)
+            ok = find_tensor(j->m, k ? x->also : x->name, &t) == 0 && sample_rows(j, &t, &sm[k]) == 0;
+        for (int o = 0; ok && o < x->n_opt; o++) {
+            double prior = fit_proxy_prior_of(x->name, x->type[o], j->n_layers), rel = 0;
+            for (int k = 0; k < n_t && rel >= 0; k++) {
+                const double r = x->type[o] == GGUF_TYPE_F16 ? 0 : sample_rel(x->type[o], &sm[k]);
+                rel = r < 0 ? -1 : rel + r;
+            }
+            if (rel < 0) ok = 0;
             x->opt[o].loss = rel < 0 ? 0 : rel * prior;
         }
+        if (!ok) atomic_store(&j->failed, 1);
         fit_proxy_monotone(x);
-        free(rows);
-        free(w);
+        sample_free(&sm[0]);
+        sample_free(&sm[1]);
     }
 }
 

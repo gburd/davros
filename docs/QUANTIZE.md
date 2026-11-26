@@ -147,6 +147,15 @@ The output head, and a tied token embedding (which is the head), keep at
 least Q6_K; an untied embedding at least Q4_K, as llama.cpp's mixes do.
 Norms and biases stay F32.
 
+Mixture-of-experts models: each layer's routed experts are one stacked
+tensor per projection, so all experts of a layer share a type, and the
+layer's gate and up experts are planned as one choice (davros reads a
+layer only when the two match). The router (`ffn_gate_inp`) stays F32 and a
+shared expert (`ffn_*_shexp`) keeps at least Q6_K. The proxy scores each
+expert on its own rows and importance weights and weighs it by how often
+the router picked it on the calibration text, so a rarely used expert
+counts for less.
+
 Sensitivity: with `--fit-sens`, each tensor's KL from LookAtMyQuant's file.
 Its own codes (`lm4`, `tr3`, ...) are mapped to the K-quant of the same
 nominal bits, and `/v1/config` marks the plan `approximate`. Tensors the file

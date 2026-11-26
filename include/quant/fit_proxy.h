@@ -24,9 +24,17 @@
  * depth prior times a factor per k (k_trellis_prior).  The losses are then made
  * non-increasing in the type's size (a cheaper type never scores better).
  *
+ * A MoE layer's stacked expert tensor is scored expert by expert, each on
+ * its own rows and importance weights, and the experts' rel are weighted
+ * by router frequency: each expert's rows in the imatrix (its count) over
+ * the layer's (equal weights without counts), so an expert the text rarely
+ * routes to costs little.  A gate item that carries its layer's up tensor
+ * (FitItem.also) scores the sum of the two.
+ *
  * shortcut: rel is estimated on at most FIT_PROXY_ROWS evenly spaced rows
- * of each tensor (whole experts: the first rows of each); upgrade to every
- * row when the measured ranking says the sample costs accuracy.
+ * of each tensor (of a stacked expert tensor, FIT_PROXY_ROWS / experts of
+ * each expert, at least 32); upgrade to every row when the measured
+ * ranking says the sample costs accuracy.
  */
 
 #include "core/src_tensor.h"

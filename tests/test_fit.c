@@ -11,7 +11,10 @@
  *   - fit_write's file holds the plan's types and the davros.fit.* keys;
  *   - LookAtMyQuant item and option names map to GGUF names and types;
  *   - the cache key changes with the budget and the codes;
- *   - a --fit-sens list's id covers every file in it, in order.
+ *   - a --fit-sens list's id covers every file in it, in order;
+ *   - a MoE layer: gate and up experts are one item with one type, the
+ *     router stays F32, the shared expert keeps Q6_K, and the proxy weighs
+ *     each expert by its router frequency (the imatrix counts).
  */
 #include "test_harness.h"
 #include "core/gguf_reader.h"
@@ -22,6 +25,7 @@
 #include "quant/gguf_write.h"
 #include "quant/quant_mix.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -425,6 +429,157 @@ static void test_auto_steps(void) {
                 "ample room plans for the largest plan, whatever the free RAM");
 }
 
+/* A one-layer MoE model: EXP experts stacked in ffn_{gate,up,down}_exps,
+ * expert 0 heavy-tailed (a few large values in each row, which a 2-bit code
+ * holds badly) and the others uniform, a router, a shared expert, and a
+ * tied embedding. */
+#define EXP 4
+static float g_down_exps[COLS * ROWS * EXP]; /* the file's ffn_down_exps, for the expected loss */
+static const char *write_moe_model(void) {
+    const char *path = tn_test_tmp("fit_moe.gguf");
+    GgufWriter w;
+    if (gw_init(&w, path) != 0) return NULL;
+    gw_kv_str(&w, "general.architecture", "qwen3moe");
+    gw_kv_u32(&w, "qwen3moe.block_count", 1);
+    gw_kv_u32(&w, "qwen3moe.expert_count", EXP);
+    static const char *const ex[3] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
+                                       "blk.0.ffn_down_exps.weight" };
+    static const char *const sh[3] = { "blk.0.ffn_gate_shexp.weight", "blk.0.ffn_up_shexp.weight",
+                                       "blk.0.ffn_down_shexp.weight" };
+    uint64_t d3[3] = { COLS, ROWS, EXP }, d2[2] = { COLS, ROWS }, dr[2] = { COLS, EXP };
+    for (int i = 0; i < 3; i++) gw_tensor(&w, ex[i], 3, d3, GGUF_TYPE_F32, 0);
+    for (int i = 0; i < 3; i++) gw_tensor(&w, sh[i], 2, d2, GGUF_TYPE_F32, 0);
+    gw_tensor(&w, "blk.0.ffn_gate_inp.weight", 2, dr, GGUF_TYPE_F32, 0);
+    gw_tensor(&w, "token_embd.weight", 2, d2, GGUF_TYPE_F32, 0);
+    gw_begin(&w);
+    float *m = malloc(sizeof(float) * COLS * ROWS * EXP);
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0; k < COLS * ROWS * EXP; k++) {
+            float v = frand();
+            m[k] = k < COLS * ROWS ? v * v * v * (k % 37 == 0 ? 30.0f : 1.0f) : v;
+        }
+        if (i == 2) memcpy(g_down_exps, m, sizeof(g_down_exps));
+        gw_tensor_data(&w, m, sizeof(float) * COLS * ROWS * EXP);
+    }
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0; k < COLS * ROWS; k++) m[k] = frand();
+        gw_tensor_data(&w, m, sizeof(float) * COLS * ROWS);
+    }
+    for (int k = 0; k < COLS * EXP; k++) m[k] = frand();
+    gw_tensor_data(&w, m, sizeof(float) * COLS * EXP);
+    for (int k = 0; k < COLS * ROWS; k++) m[k] = frand();
+    gw_tensor_data(&w, m, sizeof(float) * COLS * ROWS);
+    free(m);
+    return gw_finish(&w) == 0 ? path : NULL;
+}
+
+/* An imatrix for the model whose expert e saw rows[e] rows (flat weights). */
+static void moe_imatrix(ImatSet *im, const int64_t *rows) {
+    memset(im, 0, sizeof(*im));
+    static const char *const ex[3] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
+                                       "blk.0.ffn_down_exps.weight" };
+    for (int i = 0; i < 3; i++) {
+        ImatEntry *e = imat_get(im, ex[i], COLS, EXP);
+        for (int x = 0; x < EXP; x++) {
+            e->counts[x] = rows[x];
+            for (int j = 0; j < COLS; j++) e->in_sum2[x * COLS + j] = (float)rows[x];
+        }
+    }
+}
+
+static double loss_of(const FitItems *it, const char *name, int type) {
+    for (int i = 0; i < it->n; i++)
+        if (strcmp(it->items[i].name, name) == 0)
+            for (int o = 0; o < it->items[i].n_opt; o++)
+                if (it->items[i].type[o] == type) return it->items[i].opt[o].loss;
+    return -1;
+}
+
+static void test_moe_items(void) {
+    const char *path = write_moe_model();
+    SrcModel *m = NULL;
+    TEST_ASSERT(path && src_model_open(&m, path) == TN_OK, "MoE model opens");
+    if (!m) return;
+    FitItems it;
+    TEST_ASSERT(fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, -1) == 0, "items built");
+    const FitItem *gate = NULL;
+    int up = 0, router = 0, sh_floor = 1;
+    for (int i = 0; i < it.n; i++) {
+        const FitItem *x = &it.items[i];
+        if (strcmp(x->name, "blk.0.ffn_gate_exps.weight") == 0) gate = x;
+        up |= strcmp(x->name, "blk.0.ffn_up_exps.weight") == 0;
+        router |= strstr(x->name, "ffn_gate_inp") != NULL;
+        if (strstr(x->name, "_shexp."))
+            for (int o = 0; o < x->n_opt; o++) sh_floor &= x->type[o] != GGUF_TYPE_Q4_K;
+    }
+    TEST_ASSERT(gate && gate->also && strcmp(gate->also, "blk.0.ffn_up_exps.weight") == 0 && !up,
+                "gate and up experts are one item");
+    TEST_ASSERT(gate && gate->opt[0].cost == 2.0 * (double)(COLS / 256 * 84 * ROWS * EXP),
+                "the item costs both tensors");
+    TEST_ASSERT(!router, "the router is not quantized");
+    TEST_ASSERT(sh_floor, "the shared expert keeps Q6_K's bits");
+    /* Router frequency: the loss is the prior times each expert's error
+     * weighted by its share of the routed rows, so it moves when expert 0
+     * (heavy-tailed, a different error from the others) goes from rare to
+     * often, by the amount the shares say. */
+    ImatSet rare, often;
+    const int64_t r_rare[EXP] = { 1, 100, 100, 100 }, r_often[EXP] = { 100, 1, 1, 1 };
+    moe_imatrix(&rare, r_rare);
+    moe_imatrix(&often, r_often);
+    TEST_ASSERT(fit_proxy_losses(&it, m, &rare, NULL) == 0, "proxy with expert 0 rare");
+    double l_rare = loss_of(&it, "blk.0.ffn_down_exps.weight", GGUF_TYPE_Q2_K);
+    TEST_ASSERT(fit_proxy_losses(&it, m, &often, NULL) == 0, "proxy with expert 0 often");
+    double l_often = loss_of(&it, "blk.0.ffn_down_exps.weight", GGUF_TYPE_Q2_K);
+    /* The imatrix's flat weights (1 per column), as the proxy passes them:
+     * the quantizers take another path with weights than without. */
+    double rel[EXP], prior = fit_proxy_prior_of("blk.0.ffn_down_exps.weight", GGUF_TYPE_Q2_K, 1);
+    float ones[COLS];
+    for (int j = 0; j < COLS; j++) ones[j] = 1.0f;
+    for (int e = 0; e < EXP; e++)
+        rel[e] = fit_proxy_rel(GGUF_TYPE_Q2_K, g_down_exps + e * COLS * ROWS, ROWS, COLS, ones);
+    double want_rare = 0, want_often = 0;
+    for (int e = 0; e < EXP; e++) {
+        want_rare += prior * rel[e] * (double)r_rare[e] / 301.0;
+        want_often += prior * rel[e] * (double)r_often[e] / 103.0;
+    }
+    printf("  ffn_down_exps Q2_K loss: expert 0 rare %.4g (want %.4g), often %.4g (want %.4g); "
+           "rel expert 0 %.4g, expert 1 %.4g\n", l_rare, want_rare, l_often, want_often, rel[0], rel[1]);
+    TEST_ASSERT(fabs(rel[0] - rel[1]) > 0.1 * rel[1], "expert 0's error differs from the others'");
+    TEST_ASSERT(fabs(l_rare - want_rare) < 1e-3 * want_rare &&
+                    fabs(l_often - want_often) < 1e-3 * want_often,
+                "an expert's error counts by its share of the routed rows");
+    /* Plan and write: gate and up get one type in the file. */
+    uint64_t lo[2], hi[2];
+    fit_items_bounds(&it, lo, hi);
+    uint64_t b[2] = { (lo[0] + hi[0]) / 2, 0 };
+    TEST_ASSERT(fit_items_plan(&it, b, 1) == 0, "planned");
+    FitKey k;
+    memset(&k, 0, sizeof(k));
+    k.budget[0] = b[0];
+    k.n_devices = 1;
+    k.gpu_from = -1;
+    snprintf(k.codes, sizeof(k.codes), "kquant");
+    const char *out = tn_test_tmp("fit_moe_out.gguf");
+    FitWriteOptions wo = { path, out, NULL, "proxy", &k, 1 };
+    TEST_ASSERT(fit_write(&wo, &it) == 0, "written");
+    SrcModel *f = NULL;
+    TEST_ASSERT(src_model_open(&f, out) == TN_OK, "the file opens");
+    if (f) {
+        const GGUFHeader *h = src_model_header(f);
+        const GGUFTensor *tg = gguf_find_tensor(h, "blk.0.ffn_gate_exps.weight");
+        const GGUFTensor *tu = gguf_find_tensor(h, "blk.0.ffn_up_exps.weight");
+        const GGUFTensor *tr = gguf_find_tensor(h, "blk.0.ffn_gate_inp.weight");
+        TEST_ASSERT(tg && tu && tg->type == tu->type && (int)tg->type == gate->type[gate->choice],
+                    "gate and up experts have the plan's one type");
+        TEST_ASSERT(tr && tr->type == GGUF_TYPE_F32, "the router is F32 in the file");
+        src_model_close(f);
+    }
+    imat_free(&rare);
+    imat_free(&often);
+    fit_items_free(&it);
+    src_model_close(m);
+}
+
 int main(void) {
     printf("=== quant/fit ===\n");
     RUN_TEST(test_sizes);
@@ -435,5 +590,6 @@ int main(void) {
     RUN_TEST(test_cache_key);
     RUN_TEST(test_sens_id);
     RUN_TEST(test_auto_steps);
+    RUN_TEST(test_moe_items);
     TEST_SUMMARY();
 }

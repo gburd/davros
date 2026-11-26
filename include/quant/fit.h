@@ -9,7 +9,11 @@
  *
  *   1. items: every tensor quant/quant_mix.h quantizes; its options are the
  *      code family's types (fit_codes_*) that fit its rows, less its floor
- *      (the output head, and a tied token embedding, at least Q6_K);
+ *      (the output head, a tied token embedding and a MoE layer's shared
+ *      expert at least Q6_K).  A MoE layer's routed experts are one stacked
+ *      tensor per projection, so every expert of a layer takes one type,
+ *      and its gate and up tensors are one item (FitItem.also); the router
+ *      (ffn_gate_inp) stays F32;
  *   2. prices: each option's bytes on the device the tensor runs on
  *      (fit_price): the file bytes on disk; resident bytes in RAM or VRAM,
  *      where the loaders expand some types (a quantized token embedding to
@@ -36,7 +40,7 @@
 
 /* Bump when the quantizers, the proxy, the priors or the floors change
  * what a plan or a file holds: old cache entries stop matching. */
-#define FIT_QUANT_VERSION 5
+#define FIT_QUANT_VERSION 6
 
 typedef enum { FIT_TARGET_RAM = 0, FIT_TARGET_VRAM = 1, FIT_TARGET_DISK = 2 } FitTarget;
 
@@ -63,9 +67,13 @@ int fit_parse_size(const char *s, int64_t *out);
  * type does not fit the tensor's rows. */
 uint64_t fit_price(const SrcTensor *t, int type, int target, int tied);
 
-/* One tensor of the plan. */
+/* One tensor of the plan, or two that must share a type. */
 typedef struct {
     const char *name;
+    /* A second tensor the plan gives the same type, its bytes in every
+     * option's cost: a MoE layer's ffn_up_exps beside its ffn_gate_exps
+     * (the loader requires one type for both).  NULL otherwise. */
+    const char *also;
     int n_opt;
     int type[FIT_MAX_OPTIONS]; /* GGUFType, cheapest first */
     FitOption opt[FIT_MAX_OPTIONS];

@@ -202,11 +202,13 @@ static int gpu_expert_type_ok(int type) {
 /* The options of tensor t: the family's types that fit its rows, above the
  * floor.  The output head and a tied embedding (which is the head) keep at
  * least Q6_K's bits, an untied embedding Q4_K's, as llama.cpp's mixes do
- * (Q4_K_M: output Q6_K, token_embd Q4_K). */
+ * (Q4_K_M: output Q6_K, token_embd Q4_K).  A MoE layer's shared expert
+ * (ffn_*_shexp), which every token runs, keeps Q6_K's too. */
 static int item_options(FitItem *it, const SrcTensor *t, const FitCodes *c, int target, int tied) {
     int embd = strcmp(t->name, "token_embd.weight") == 0;
     int head = strcmp(t->name, "output.weight") == 0 || (embd && tied);
-    double floor = head ? type_bpw(GGUF_TYPE_Q6_K) : embd ? type_bpw(GGUF_TYPE_Q4_K) : 0;
+    int shexp = strstr(t->name, "_shexp.") != NULL;
+    double floor = head || shexp ? type_bpw(GGUF_TYPE_Q6_K) : embd ? type_bpw(GGUF_TYPE_Q4_K) : 0;
     const int *ty = t->dims[0] % 256 == 0 ? c->t256 : c->t32;
     int nt = t->dims[0] % 256 == 0 ? c->n256 : c->n32;
     int cand[FIT_MAX_OPTIONS], nc = 0;
@@ -244,6 +246,42 @@ static int item_options(FitItem *it, const SrcTensor *t, const FitCodes *c, int 
 static int layer_of(const char *name) {
     int l = -1;
     return sscanf(name, "blk.%d.", &l) == 1 ? l : -1;
+}
+
+/* The index of the ffn_gate_exps item of the layer whose ffn_up_exps item
+ * is x, or -1. */
+static int gate_of(const FitItems *it, const FitItem *x) {
+    const char *s = strstr(x->name, ".ffn_up_exps.weight");
+    if (!s) return -1;
+    const size_t pre = (size_t)(s - x->name);
+    for (int k = 0; k < it->n; k++) {
+        const char *n = it->items[k].name;
+        if (strncmp(n, x->name, pre) == 0 && strcmp(n + pre, ".ffn_gate_exps.weight") == 0)
+            return k;
+    }
+    return -1;
+}
+
+/* Folds each layer's ffn_up_exps item into its ffn_gate_exps item: one type
+ * for both (gguf_loader.c refuses a layer whose two differ), both tensors'
+ * bytes in each option.  They have one shape, so one option list; a pair
+ * whose lists differ stays apart.  Two passes: mark, then compact. */
+static void join_gate_up(FitItems *it) {
+    for (int i = 0; i < it->n; i++) {
+        FitItem *x = &it->items[i];
+        const int k = gate_of(it, x);
+        FitItem *g = k >= 0 ? &it->items[k] : NULL;
+        int same = g && g->n_opt == x->n_opt && g->device == x->device && !g->also;
+        for (int o = 0; same && o < x->n_opt; o++) same = g->type[o] == x->type[o];
+        if (!same) continue;
+        for (int o = 0; o < x->n_opt; o++) g->opt[o].cost += x->opt[o].cost;
+        g->also = x->name;
+        x->n_opt = 0; /* folded: dropped below */
+    }
+    int out = 0;
+    for (int i = 0; i < it->n; i++)
+        if (it->items[i].n_opt > 0) it->items[out++] = it->items[i];
+    it->n = out;
 }
 
 int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int target, int gpu_from) {
@@ -289,6 +327,7 @@ int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int targ
         }
         it->n++;
     }
+    join_gate_up(it);
     return 0;
 }
 
@@ -506,9 +545,11 @@ typedef struct {
 
 static int write_pick(void *ud, const char *name, int mix_type) {
     const FitWriteCtx *c = ud;
-    for (int i = 0; i < c->it->n; i++)
-        if (strcmp(c->it->items[i].name, name) == 0)
-            return c->it->items[i].type[c->it->items[i].choice];
+    for (int i = 0; i < c->it->n; i++) {
+        const FitItem *x = &c->it->items[i];
+        if (strcmp(x->name, name) == 0 || (x->also && strcmp(x->also, name) == 0))
+            return x->type[x->choice];
+    }
     return mix_type;
 }
 
