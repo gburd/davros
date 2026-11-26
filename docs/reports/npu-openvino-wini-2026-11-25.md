@@ -43,10 +43,14 @@ a fresh server (`srvcmp.py`). Prefill is the server's own `timings.prompt_ms`; d
 | | 410 | 19 011 ms | 947 ms | 20x | 8.4 / 7.3 | yes |
 | | 710 | 33 577 ms | 1 196 ms | 28x | 7.9 / 7.2 | yes |
 
-The 210-token 1.7B prompt ended at once on both paths (an empty reply: the model's first token
-is end of text there) and is left out. SmolLM2-1.7B Q4_0 has no NPU row: its five graphs
-compile for 23-35 minutes each at idle priority, and the last two were not ready when this
-report was written (CPU rows: 5 301 ms at 70 tokens, 31 570 at 410, 55 261 at 710).
+| SmolLM2-1.7B Q4_0 | 70 | 5 301 ms | 739 ms | 7.2x | 10.8 / 9.9 | no (word 1) |
+| | 210 | 15 566 ms | 288 ms | 54x | 10.1 / 9.3 | no (word 1) |
+| | 410 | 31 570 ms | 1 045 ms | 30x | 8.9 / 9.3 | no (word 6) |
+| | 710 | 55 261 ms | 1 296 ms | 43x | 9.1 / 7.7 | no (word 9) |
+
+The 210-token 1.7B Q8_0 prompt ended at once on both paths (an empty reply: the model's first
+token is end of text there) and is left out. The 1.7B Q4_0 rows were taken last, after its
+graphs had compiled (23-35 minutes each at idle priority).
 
 The prefill numbers are the NPU's own speed: chunks of 256 rows at 26-31 ms for the 135M
 model and about 140 ms for the 1.7B (`ov_prefill`), plus the host's embedding, head and KV
@@ -55,8 +59,18 @@ copies. The 70-token prompts gain least because a 256-row graph runs 70 real row
 ## Text
 
 The NPU computes in f16 and rounds differently from the CPU, so greedy text changes where two
-tokens nearly tie. Of the 11 prompts that reached the NPU above, 3 kept the CPU's text and 8
-diverged, from the 5th to the 22nd word of the reply; every reply's first word was the same. In
+tokens nearly tie. Of the 11 Q8_0 and 135M Q4_0 prompts that reached the NPU, 3 kept the CPU's text and 8
+diverged from the 5th to the 22nd word of the reply. SmolLM2-1.7B Q4_0, measured last, kept
+none of its 4: two of them already differ in the first word (the CPU's reply starts with a
+blank line, the NPU's with "The"), the others at the 6th and 9th.
+
+Part of the difference is the CPU's, not the NPU's. The server's CPU kernels for Q8_0 and
+Q4_0 round each activation to 8 bits (Q8_0 blocks) before the dot product; the graph keeps
+activations in floating point. `ov_prefill` compares against the CPU with f32 activations where
+davros has that kernel (Q8_0: `tn_q8_0_f32_activations`), and there the OpenVINO CPU plugin
+matches it to a worst row cosine of 1.000000; for Q4_0, which has no such kernel, the same
+comparison gives 0.9994 (arnold). I have not measured how much of the text divergence each
+source causes. In
 `ov_prefill` the hidden states of every row match the CPU's with a worst cosine of 0.99998
 (135M) and the last-row logits with 0.999998 (1.7B). The 1.7B model kept its text more often
 (2 of 3) than the 135M (1 of 8 across Q8_0 and Q4_0). That fits a larger model having fewer
@@ -101,7 +115,12 @@ about 140 ms); the gain there is the prompt.
 |---|---|---|
 | SmolLM2-135M Q8_0 | 81-143 s | 4.6-5.1 s |
 | SmolLM2-1.7B Q8_0 | 815-986 s (full speed) | 15.7-21.5 s |
-| SmolLM2-1.7B Q4_0 | 1 372-2 084 s (idle priority, one thread) | not measured |
+| SmolLM2-1.7B Q4_0 | 1 372-2 084 s (idle priority, one thread) | 61-111 s each |
+
+Loading from the cache is not steady: later starts of the same cached graphs took 12-44 s a
+graph (135M) and 107-194 s (1.7B Q8_0). Each 1.7B blob is 2.7-3.1 GB (20 blobs, 30.4 GB in
+the cache after these runs), and Windows Defender's scanner used about 1.5 cores while they
+loaded; I suspect it scans each blob as it is read, but did not prove it.
 
 The server answers at once; until a chunk's graph is ready its prompt runs on the CPU
 (`davros_prefill_device_declined_rows_total`).
