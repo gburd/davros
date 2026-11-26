@@ -62,7 +62,9 @@ Output tok/s; TTFT p50 / p99 in ms.
   T4s hold 9.4 of them. That is why the serial split beats one T4 (140 against 119 tok/s) and the
   TTFT tail falls.
 - **Four GPUs give less than four times.** Two groups mean at most two of the four GPUs work at
-  any moment: each T4 was busy 44-45% of the time at c16 with four (`gpu part`), 89-96% with two.
+  any moment: at c16 with four, the first T4 was busy 44-45% of the time (`gpu part`, which
+  reads gpu0 only), and the four together 186-189% (`gpu-busy`, summed), 46-47% each on average;
+  with two, 89-96%.
   More groups (one per stage) is the next step to use all four.
 - **One request gains nothing** (c1: 100 against 103 tok/s, 32.4 against 38.2): a single sequence
   goes through the GPUs one after the other, and the hand-off between them through host memory

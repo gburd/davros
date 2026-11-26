@@ -5,7 +5,8 @@
 #     alone, token for token (greedy; the same kernels on every device of
 #     one kind, so the split moves only where hidden states are stored);
 #   - an explicit split (--gpu-layers n1,n2,...) lands as given in /v1/config
-#     features.placement.parts, devices gpu0, gpu1, ...;
+#     features.placement.parts, devices gpu0, gpu1, ..., gpu_layers all of
+#     them;
 #   - /metrics reports each GPU's busy time (davros_gpu_busy_seconds_total
 #     and davros_part_busy_seconds_total per gpu<k>);
 #   - the defaults a user gets (the measured split, --placement auto, the
@@ -75,7 +76,7 @@ placement() {
     curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c '
 import json, sys
 p = json.load(sys.stdin)["features"]["placement"]
-print(",".join(p["devices"]), ",".join(str(x["layers"]) for x in p.get("parts", [])))'
+print(",".join(p["devices"]), ",".join(str(x["layers"]) for x in p.get("parts", [])), p["gpu_layers"])'
 }
 # 8 prompts at once; one reply per line, in request order.
 ask8() {
@@ -143,8 +144,9 @@ case "$got" in
 esac
 if [ "$got" = "$ref" ]; then pass "the reply equals $FIRST alone"
 else fail "the reply differs from $FIRST alone"; echo "    one:  $ref"; echo "    list: $got"; fi
-if [ "$pl" = "$GPUS $SPLIT" ]; then pass "/v1/config placement: devices $GPUS, parts $SPLIT layers"
-else fail "/v1/config placement: $pl (want $GPUS $SPLIT)"; fi
+if [ "$pl" = "$GPUS $SPLIT $N_LAYERS" ]; then
+    pass "/v1/config placement: devices $GPUS, parts $SPLIT layers, gpu_layers $N_LAYERS"
+else fail "/v1/config placement: $pl (want $GPUS $SPLIT $N_LAYERS)"; fi
 busy=$(sed -n 's/^davros_gpu_busy_seconds_total{device="gpu[0-9]*",[^}]*} //p' "$TMP/metrics.txt")
 if [ "$(echo "$busy" | grep -c .)" = "$ND" ] &&
    python3 -c 'import sys; sys.exit(0 if all(float(x) > 0 for x in sys.argv[1:]) else 1)' $busy 2>/dev/null; then

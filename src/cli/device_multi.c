@@ -429,7 +429,8 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     ctx->gpu_dev = ctx->part_dev[g];
     ctx->gpu_part = ctx->parts[g];
     ctx->gpu_name = ctx->gpu_ops->device_name(ctx->gpu_dev);
-    ctx->gpu_layers = n - ctx->part_l0[g];
+    /* Every GPU part's layers: with a cpu-first list, all but the CPU's. */
+    ctx->gpu_layers = strcmp(ctx->part_ops[0]->name, "cpu") == 0 ? n - ctx->part_l0[1] : n;
     ctx->multi_device = 1;
     for (int p = 0; p < ctx->n_parts; p++) {
         int l1 = p == g ? n : ctx->part_l0[p + 1];

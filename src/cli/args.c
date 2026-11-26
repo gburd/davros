@@ -399,8 +399,6 @@ void print_usage(const char *prog_name) {
     printf("  %s --model models/smollm2.gguf --server --port 8080 --cors --cors-origin \"*\"\n", prog_name);
 }
 
-/* Adds the comma-separated control vectors of list, each "file" (scale 1)
- * or, when scaled, "file:scale". Returns 0, or -1 (printed). */
 /* One --device entry: cpu, vulkan, vulkan:N, cuda, cuda:N, hip or hip:N. */
 static int device_item_ok(const char *s, size_t len) {
     static const char *const names[4] = { "cpu", "vulkan", "cuda", "hip" };
@@ -442,6 +440,8 @@ int layer_list_parse(const char *s, int *layers, int cap) {
     return n;
 }
 
+/* Adds the comma-separated control vectors of list, each "file" (scale 1)
+ * or, when scaled, "file:scale". Returns 0, or -1 (printed). */
 static int add_cvecs(CliArgs *args, const char *list, int scaled) {
     const char *p = list;
     while (*p) {

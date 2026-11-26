@@ -55,7 +55,7 @@ static const DavrosCfgKey g_schema[] = {
     { "device",          DAVROS_CFG_STRING, "hardware", "Where the model runs: cpu, vulkan, vulkan:N, cuda, cuda:N, hip or hip:N, or a comma list of them (layers over the devices in list order)", NULL, 0, 0, 0 },
     { "gpu-layers",      DAVROS_CFG_STRING, "hardware", "Layers on the GPU with a GPU --device (a number, or all; with a --device list, one count per device: n1,n2,...)", NULL, 0, 0, 0 },
     { "gpu-attention",   DAVROS_CFG_STRING, "hardware", "GPU attention kernel", "head|gqa", 0, 0, 0 },
-    { "placement",       DAVROS_CFG_STRING, "hardware", "How the CPU and the GPU share the model with a GPU --device", "auto|single|data|layers", 0, 0, 0 },
+    { "placement",       DAVROS_CFG_STRING, "hardware", "How the devices share the model with a GPU --device or a device list", "auto|single|data|layers", 0, 0, 0 },
     { "placement-reprobe", DAVROS_CFG_BOOL, "hardware", "Measure the devices again, not auto's cached choice", NULL, 0, 0, 0 },
     /* memory / context */
     { "ctx-size",        DAVROS_CFG_INT,    "memory", "Context length in tokens (0 = sized from RAM)", NULL, 0, 16777216, 0 },

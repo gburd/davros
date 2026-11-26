@@ -171,7 +171,7 @@ typedef struct {
     DvDevice        *gpu_dev;
     DvPart          *gpu_part;
     const char      *gpu_name;
-    int              gpu_layers;   /* layers on gpu_part (0 without one) */
+    int              gpu_layers;   /* layers on GPU parts (gpu_part's, or a list's total; 0 without) */
     /* --draft-model with --server (ROADMAP 3.7): the draft model the batch
      * core proposes tokens with (main loads it; NULL: prompt lookup). */
     const Config             *draft_cfg;
