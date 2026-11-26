@@ -177,6 +177,10 @@ typedef struct {
     DvPart          *prefill_part;
     const char      *prefill_name;
     int              prefill_min_rows, prefill_max_rows;
+    /* What computes the prompts' KV on the device (its backend, name and
+     * driver line, hashed; never 0): GenerationParams.kv_dev of every
+     * request, so device-computed KV is cached apart from the CPU's. */
+    unsigned long long prefill_kv_key;
     const DvBackendOps *gpu_ops;
     DvDevice        *gpu_dev;
     DvPart          *gpu_part;

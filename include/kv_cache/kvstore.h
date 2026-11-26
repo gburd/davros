@@ -75,8 +75,8 @@ void kvstore_prepare(KvStore *k, xtc_reg_t *reg);
 int  kvstore_reserve(KvStore *k, uint64_t bytes);
 void kvstore_release(KvStore *k, uint64_t bytes);
 
-/* The disk key of KV computed under key k (the adapter's file hash and the
- * cache_salt), in *out. Returns 0, or -1 when such KV must not be
+/* The disk key of KV computed under key k (the adapter's file hash, the
+ * cache_salt and the prefill device), in *out. Returns 0, or -1 when such KV must not be
  * persisted: steering's key is the vector's address, which another
  * process (or a reloaded vector) can reuse for other directions. */
 int  kvstore_key(KvKey k, uint64_t *out);

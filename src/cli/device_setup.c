@@ -968,6 +968,15 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
     ctx->prefill_name = ops->device_name(d);
     ctx->prefill_max_rows = o->rows;
     ctx->prefill_min_rows = o->rows < PREFILL_MIN_ROWS_DEFAULT ? o->rows : PREFILL_MIN_ROWS_DEFAULT;
+    /* The KV the device computes is keyed by what computed it (KvKey.dev):
+     * the module, the device and its driver, and the chunk size, which
+     * decides which rows run together. FNV-1a. */
+    char drv[256] = "", id[512];
+    dv_device_driver(ops, d, drv, sizeof(drv));
+    snprintf(id, sizeof(id), "%s|%s|%s|%d", ops->name, ctx->prefill_name, drv, o->rows);
+    unsigned long long h = 0xcbf29ce484222325ULL;
+    for (const char *c = id; *c; c++) h = (h ^ (unsigned char)*c) * 0x100000001b3ULL;
+    ctx->prefill_kv_key = h ? h : 1;
     printf("[%s] %s: prompt chunks of %d to %d rows; the CPU decodes and runs the rest\n", ops->name,
            ctx->prefill_name, ctx->prefill_min_rows, ctx->prefill_max_rows);
     printf("[%s] greedy text can differ from a CPU-only server's after a prompt the device ran: "

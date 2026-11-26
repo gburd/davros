@@ -125,6 +125,10 @@ typedef struct {
     /* "cache_salt" key (0 = none): cached KV written under another salt is
      * not reused (KvKey.salt, gen_params_kv_key). */
     unsigned long long cache_salt;
+    /* The server's prefill device (--device openvino; 0 = none): prompt K/V
+     * it computed is cached under this key (KvKey.dev), so a CPU-only server
+     * never reads it from the disk store and the reverse. */
+    unsigned long long kv_dev;
     /* Activation steering for this generation (the server's default or the
      * request's "steering"); v NULL = none. The session puts it on its
      * RunState for its rows; KV computed under one steering is not reused
@@ -196,7 +200,8 @@ typedef struct {
  * no JSON mode, watermark disabled, no messages/system prompt/stop strings. */
 void gen_params_default(GenerationParams *gp);
 
-/* The KvKey of gp's generation: its adapter, cache_salt and steering. The
+/* The KvKey of gp's generation: its adapter, cache_salt, steering and the
+ * server's prefill device. The
  * one place that maps request inputs to the KV caches' key. */
 KvKey gen_params_kv_key(const GenerationParams *gp);
 

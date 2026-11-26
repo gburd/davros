@@ -216,6 +216,24 @@ static void ovb_close(DvDevice *d) {
 }
 
 static const char *ovb_device_name(const DvDevice *d) { return d->full; }
+
+/* The plugin's build and, where the device reports one (the NPU), its
+ * driver version: what decides the device's arithmetic, so the server keys
+ * the KV the device computes by it (GenerationParams.kv_dev). */
+static void ovb_device_driver(const DvDevice *d, char *buf, size_t cap) {
+    char plugin[128] = "", drv[64] = "";
+    ov_core_version_list_t vl = { 0 };
+    if (ov_core_get_versions_by_device_name(d->core, d->name, &vl) == OK && vl.size > 0 &&
+        vl.versions[0].version.buildNumber)
+        snprintf(plugin, sizeof(plugin), "%s", vl.versions[0].version.buildNumber);
+    ov_core_versions_free(&vl);
+    char *v = NULL;
+    if (ov_core_get_property(d->core, d->name, "NPU_DRIVER_VERSION", &v) == OK && v)
+        snprintf(drv, sizeof(drv), "%s", v);
+    if (v) ov_free(v);
+    snprintf(buf, cap, "OpenVINO %s%s%s", plugin[0] ? plugin : "unknown", drv[0] ? " driver " : "",
+             drv);
+}
 static size_t ovb_device_memory(const DvDevice *d) { (void)d; return 0; }   /* host RAM */
 
 static const char *ovb_supported(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
@@ -590,8 +608,8 @@ static const DvBackendOps g_ops = {
     ovb_list, ovb_open, ovb_close, ovb_device_name, ovb_device_memory,
     ovb_supported, ovb_part_create, ovb_part_free, ovb_part_memory, ovb_kv_bytes_per_pos,
     ovb_begin, ovb_end, ovb_set_attention, ovb_attention, ovb_busy, ovb_same_kernel_rows,
-    NULL, NULL, NULL,   /* device_driver, device_host_memory, device_free: placement's, not used */
-    NULL, NULL, NULL, NULL,   /* no encoder models */
+    ovb_device_driver, NULL, NULL,   /* device_host_memory, device_free: placement's, not used */
+    NULL, NULL, NULL, NULL,          /* no encoder models */
     ovb_prefill_begin, ovb_prefill_end,
 };
 

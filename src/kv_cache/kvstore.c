@@ -186,10 +186,11 @@ static int put_ckpt(KvStore *k, xtc_pid_t pid, KvDiskCkpt *c, uint64_t bytes) {
 int kvstore_key(KvKey k, uint64_t *out) {
     *out = 0;
     if (k.steer) return -1;
-    if (!k.lora && !k.salt) return 0;   /* the base model, unsalted: key 0 */
+    if (!k.lora && !k.salt && !k.dev) return 0;   /* the base model, unsalted, the CPU's: key 0 */
     uint64_t h = 0xcbf29ce484222325ULL;
     h = (h ^ k.lora) * 0x100000001b3ULL;
     h = (h ^ k.salt) * 0x100000001b3ULL;
+    if (k.dev) h = (h ^ k.dev) * 0x100000001b3ULL;   /* absent: a CPU key keeps its old value */
     h ^= h >> 29;
     *out = h ? h : 1;
     return 0;

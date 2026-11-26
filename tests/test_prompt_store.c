@@ -129,15 +129,16 @@ static void test_kv_key_scope(void) {
     Fixture f; fx_init(&f);
     PrefixCache pc; prefix_cache_init(&pc, MAXSEQ);
     PromptStore ps; prompt_store_init(&ps, 1 << 20, 2);
-    const KvKey k = { 11, 22, 33 };
-    const KvKey other[] = { { 0, 22, 33 }, { 11, 0, 33 }, { 11, 22, 0 },
-                            { 12, 23, 33 }, { 12, 22, 34 }, { 11, 23, 34 }, { 0, 0, 0 } };
+    const KvKey k = { 11, 22, 33, 0 };
+    const KvKey other[] = { { 0, 22, 33, 0 }, { 11, 0, 33, 0 }, { 11, 22, 0, 0 },
+                            { 12, 23, 33, 0 }, { 12, 22, 34, 0 }, { 11, 23, 34, 0 }, { 0, 0, 0, 0 },
+                            { 11, 22, 33, 44 } };
     int A[] = {1, 2, 3, 4, 5, 6}, q[] = {1, 2, 3, 4, 5, 6, 7};
     fill(&f, &pc, A, 6, 1); pc.key = k; prompt_store_save(&ps, &f.cfg, &f.s, &pc);
     for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
         prefix_cache_reset(&pc); pc.key = other[i];
         TEST_ASSERT_EQ(prompt_store_restore(&ps, &f.cfg, &f.s, &pc, q, 7, 0), 0,
-                       "another adapter, salt or steering restores nothing");
+                       "another adapter, salt, steering or prefill device restores nothing");
     }
     fill(&f, &pc, A, 6, 2); pc.key = other[0]; prompt_store_save(&ps, &f.cfg, &f.s, &pc);
     TEST_ASSERT_EQ(ps.n, 2, "the same tokens under another key are a second entry");

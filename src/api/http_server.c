@@ -1823,6 +1823,10 @@ static int chat_job_build(ChatJob *cj, const char **why) {
                                                              : ctx->server_config.prompt_cache;
     if (job->gp.echo && job->gp.token_logprobs) job->use_cache = 0;
     job->gp.cache_salt = req->cache_salt;
+    /* Prompts on the prefill device: the primary model's batched jobs only
+     * (an exclusive job runs on the CPU and keeps the CPU's key). */
+    job->gp.kv_dev = ctx->prefill_part && !cj->mref && job->kind == ENGINE_JOB_BATCHED
+                   ? ctx->prefill_kv_key : 0;
     job->priority = req->priority;
     if (cj->mref) {
         job->gp.steer.v = NULL;   /* the server's default vector has the primary's width */

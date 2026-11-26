@@ -234,6 +234,7 @@ uint64_t kv_pool_hash(uint64_t parent_hash, const int *tokens, int n, KvKey key)
     h = (h ^ key.lora) * 0x100000001b3ULL;
     h = (h ^ key.salt) * 0x100000001b3ULL;
     h = (h ^ key.steer) * 0x100000001b3ULL;
+    if (key.dev) h = (h ^ key.dev) * 0x100000001b3ULL;
     for (int i = 0; i < n; i++) h = (h ^ (uint64_t)(uint32_t)tokens[i]) * 0x100000001b3ULL;
     h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
     h ^= h >> 27; h *= 0x94d049bb133111ebULL;

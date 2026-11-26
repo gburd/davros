@@ -45,6 +45,10 @@ typedef struct {
      * blocks, which are full and offered to the pool's cache. */
     uint64_t    *bhash;
     int          n_hashed;
+    /* With a prefill device (dev_chunk): positions [0, canon) of the job's
+     * KV are a cold run's (reused aligned blocks, then device chunks in
+     * order); blocks past it are not offered to the block cache. */
+    int          canon;
     /* Draft model (opt.draft_cfg): the draft's KV of this slot's sequence,
      * the tokens it holds (dpc), and this step's proposal. */
     RunState    *ds;
@@ -266,12 +270,46 @@ static void slot_release_kv(BatchCore *bc, Slot *sl) {
     (void)slot_free_kv(bc, sl);
 }
 
+/* With a prefill device (opt.prefill_ops) a prompt's KV must come out the
+ * same whatever the caches held, or a cache hit would change a greedy
+ * request's answer: the device and the CPU round differently, and the
+ * device's bits for a row depend on the chunk it ran in. So cached KV is
+ * reused only up to a multiple of the device's chunk (prefill_max_rows):
+ * the prompt's chunks then start at the same positions as on a cold run
+ * and every row gets the bits it got the first time. 0: no device, any
+ * length is reused. */
+static int dev_chunk(const BatchCore *bc) {
+    return bc->opt.prefill_ops ? bc->opt.prefill_max_rows : 0;
+}
+
+/* m cached positions, cut to what a job may reuse (dev_chunk). */
+static int dev_align(const BatchCore *bc, int m) {
+    int c = dev_chunk(bc);
+    return c > 0 ? m - m % c : m;
+}
+
+/* Where a cold run of g's prompt stops computing on the prefill device:
+ * its chunks of prefill_max_rows from 0, the last one too when it has at
+ * least prefill_min_rows rows (device_chunk); the rest is the CPU's. */
+static int dev_cold_end(const BatchCore *bc, const GenSession *g) {
+    int a = dev_align(bc, g->n_prompt);
+    return g->n_prompt - a >= bc->opt.prefill_min_rows ? g->n_prompt : a;
+}
+
+/* Whether job reuses cached KV here. shortcut: contiguous KV with a
+ * prefill device reuses none (gen_session_start's own match would need
+ * dev_align too); the server's prefill device always runs paged. */
+static int job_cache(const BatchCore *bc, const BatchCoreJob *job) {
+    return job->use_cache && (bc->paged || !dev_chunk(bc));
+}
+
 /* How much of job's prompt slot sl's prefix record can give it: none when
- * the record was written under another KvKey (adapter, salt, steering). */
-static int slot_match(const Slot *sl, const BatchCoreJob *job) {
-    if (!job->use_cache || !sl->pc) return 0;
+ * the record was written under another KvKey (adapter, salt, steering,
+ * device). */
+static int slot_match(const BatchCore *bc, const Slot *sl, const BatchCoreJob *job) {
+    if (!job_cache(bc, job) || !sl->pc) return 0;
     if (!kv_key_equal(sl->pc->key, gen_params_kv_key(job->gp))) return 0;
-    return prefix_cache_match(sl->pc, job->g.prompt_tokens, job->g.n_prompt);
+    return dev_align(bc, prefix_cache_match(sl->pc, job->g.prompt_tokens, job->g.n_prompt));
 }
 
 /* Paged, at the start of a job that may use cached KV: the longest chain
@@ -282,7 +320,11 @@ static int slot_match(const Slot *sl, const BatchCoreJob *job) {
 static int slot_match_blocks(BatchCore *bc, Slot *sl, const BatchCoreJob *job) {
     int n_known;
     const int bs = bc->pool.block_size, *tok = gen_session_known_tokens(&job->g, &n_known);
-    const int max = (n_known - 1) / bs;
+    /* A prefill device's job reuses only prompt positions (a preempted
+     * one's generated rows were the CPU's) up to a chunk boundary. */
+    int lim = n_known - 1;
+    if (dev_chunk(bc) && lim > job->g.n_prompt) lim = job->g.n_prompt;
+    const int max = dev_align(bc, lim) / bs;
     const KvKey key = gen_params_kv_key(job->gp);
     uint64_t h = 0;
     int i = 0;
@@ -294,6 +336,7 @@ static int slot_match_blocks(BatchCore *bc, Slot *sl, const BatchCoreJob *job) {
         sl->table[i] = b;
         sl->bhash[i] = h;
     }
+    while (dev_align(bc, i * bs) != i * bs) (void)kv_pool_unref(&bc->pool, sl->table[--i]);
     sl->n_blocks = sl->n_hashed = i;
     memcpy(sl->pc->tokens, tok, (size_t)i * bs * sizeof(int));
     sl->pc->n = i * bs;
@@ -315,7 +358,12 @@ static long long blocks_to_start(const BatchCore *bc, const BatchCoreJob *job) {
  * stays private, and so do the blocks after it. */
 static void slot_register_blocks(BatchCore *bc, Slot *sl) {
     if (!sl->job || !sl->job->use_cache || !sl->job->g.pcache) return;
-    const int bs = bc->pool.block_size, full = sl->pc->n / bs;
+    const int bs = bc->pool.block_size;
+    int full = sl->pc->n / bs;
+    /* With a prefill device, the blocks a cold run fills alike only
+     * (canon): not a decode row's (the CPU's, where a later prompt's chunk
+     * would run on the device), nor rows the CPU ran for a declined chunk. */
+    if (dev_chunk(bc) && full > sl->canon / bs) full = sl->canon / bs;
     const KvKey key = gen_params_kv_key(sl->job->gp);
     for (int i = sl->n_hashed; i < full && i < sl->n_blocks; i++) {
         const int *tok = sl->pc->tokens + (size_t)i * bs;
@@ -366,6 +414,10 @@ static int slot_load_disk(BatchCore *bc, Slot *sl, BatchCoreJob *job, int matche
     int have_blocks = sl->n_blocks;
     int room = slot_grow(bc, sl, n_known - 1);
     int m = gen_session_kv_load(&job->g, sl->s, sl->pc, matched, room);
+    if (dev_align(bc, m) < m) {   /* a prefill device: up to a chunk boundary (dev_chunk) */
+        m = dev_align(bc, m);
+        prefix_cache_truncate(sl->pc, m);
+    }
     int keep = (m + bs - 1) / bs;
     if (keep < have_blocks) keep = have_blocks;
     while (sl->n_blocks > keep) (void)kv_pool_unref(&bc->pool, sl->table[--sl->n_blocks]);
@@ -400,7 +452,7 @@ static int pick_slot(const BatchCore *bc, int s0, int s1, const BatchCoreJob *jo
         const Slot *sl = &bc->slots[i];
         if (sl->job) continue;
         int held = sl->pc ? sl->pc->n : 0;
-        int m = slot_match(sl, job);
+        int m = slot_match(bc, sl, job);
         if (m > any_m || (m == any_m && sl->admit_seq < bc->slots[any].admit_seq)) { any = i; any_m = m; }
         if (held == 0) {
             if (empty < 0 && (budget <= 0 || kv_after(bc, i, job) <= budget)) empty = i;
@@ -409,7 +461,7 @@ static int pick_slot(const BatchCore *bc, int s0, int s1, const BatchCoreJob *jo
         if (2 * m >= held && m > keep_m) { keep = i; keep_m = m; }
     }
     int best = keep >= 0 ? keep : empty >= 0 ? empty : any;
-    *match_out = best == any ? any_m : best >= 0 ? slot_match(&bc->slots[best], job) : 0;
+    *match_out = best == any ? any_m : best >= 0 ? slot_match(bc, &bc->slots[best], job) : 0;
     return best;
 }
 
@@ -467,14 +519,15 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     Slot *sl = &bc->slots[idx];
     sl->s->current_pos = 0;       /* every request is a fresh conversation */
     sl->s->active_lora = job->gp->lora;   /* multi-LoRA: the slot runs its job's adapter */
-    if (!job->use_cache) prefix_cache_reset(sl->pc);   /* KV is about to be overwritten */
-    int matched = bc->paged && job->use_cache ? slot_match_blocks(bc, sl, job) : 0;
-    if (bc->paged && job->use_cache && !job->g.started) matched = slot_load_disk(bc, sl, job, matched);
+    const int uc = job_cache(bc, job);
+    if (!uc) prefix_cache_reset(sl->pc);   /* KV is about to be overwritten */
+    int matched = bc->paged && uc ? slot_match_blocks(bc, sl, job) : 0;
+    if (bc->paged && uc && !job->g.started) matched = slot_load_disk(bc, sl, job, matched);
+    sl->canon = matched;
     if (job->g.started) {   /* preempted: recompute what the cache does not hold */
-        gen_session_rebind(&job->g, sl->s, job->use_cache ? sl->pc : NULL, matched);
+        gen_session_rebind(&job->g, sl->s, uc ? sl->pc : NULL, matched);
     } else {
-        gen_session_start(&job->g, sl->s, job->use_cache ? sl->pc : NULL,
-                          job->use_cache ? bc->pstore : NULL);
+        gen_session_start(&job->g, sl->s, uc ? sl->pc : NULL, uc ? bc->pstore : NULL);
     }
     sl->job = job;
     sl->admit_seq = ++bc->seq;
@@ -1128,19 +1181,25 @@ static int part_device(const BatchCore *bc, int p) {
 /* Slot idx's next device chunk (prefill_begin_step's rule): its row
  * count, or 0 when the job's next rows are not a chunk the device takes
  * (not prompt rows, too few, or something the device does not run: a LoRA
- * adapter, steering, prompt logprobs, a preempted job's recompute, which
- * replays generated tokens). take: the chunk's rows into bc->pf_tok /
- * pf_pos and, paged, blocks for all of them (plan took blocks only for the
- * rows it planned); else only the count, nothing taken. */
+ * adapter, steering, prompt logprobs). The chunk starts at the job's next
+ * KV row: its next prompt row, or for a preempted job recomputing its KV
+ * the first row the cache did not hold (a chunk boundary, dev_align), so
+ * the recompute runs the chunks a cold run ran; it stops at the prompt's
+ * end (the generated rows were the CPU's, and the CPU recomputes them). take: the chunk's rows
+ * into bc->pf_tok / pf_pos and, paged, blocks for all of them (plan took
+ * blocks only for the rows it planned); else only the count, nothing
+ * taken. */
 static int device_chunk(BatchCore *bc, int idx, int take) {
     Slot *sl = &bc->slots[idx];
     const GenSession *g = &sl->job->g;
     const RunState *st = sl->s;
-    if (g->kv_pos != g->step || g->step >= g->n_prompt - 1 || st->active_lora ||
-        (st->steer.v && st->steer.scale != 0.0f) || gen_session_needs_logits(g))
+    const int pos = g->kv_pos;
+    if (pos >= g->n_prompt - 1 || st->active_lora || (st->steer.v && st->steer.scale != 0.0f) ||
+        gen_session_needs_logits(g))
         return 0;
-    int left = g->n_prompt - g->step, n = left < bc->opt.prefill_max_rows ? left : bc->opt.prefill_max_rows;
-    if (n < bc->opt.prefill_min_rows) return 0;
+    const int c = bc->opt.prefill_max_rows, left = g->n_prompt - pos;
+    int n = left < c ? left : c;
+    if (n < bc->opt.prefill_min_rows || (pos < g->step && pos + n > g->step)) return 0;
     if (!take) return n;
     n = gen_session_input_rows(g, bc->pf_tok, bc->pf_pos, n);
     if (n > 0 && bc->paged) {
@@ -1155,9 +1214,11 @@ static int device_chunk(BatchCore *bc, int idx, int take) {
  * so it is the oldest prompt's) runs that chunk there and leaves the step,
  * so the CPU runs the rest while the device runs the chunk. The chunk is
  * read from the session, not from the step's rows: the next
- * prefill_max_rows prompt rows, or the rest of the prompt, so where a
- * prompt's chunks fall depends on the request (and what the prefix cache
- * held) alone. A chunk shorter than prefill_min_rows stays with the CPU.
+ * prefill_max_rows prompt rows, or the rest of the prompt. Cached KV is
+ * reused only up to a multiple of prefill_max_rows (dev_align), so a
+ * prompt's chunks start at the same positions whatever the caches held,
+ * and once the device's graphs are ready its KV depends on the request
+ * alone. A chunk shorter than prefill_min_rows stays with the CPU.
  * Returns the slot index of the chunk begun, or -1 when none was (no
  * candidate, or the device declined: the CPU runs the planned rows).
  * *n_out gets its rows, *want_out whether its last row wants logits. */
@@ -1180,8 +1241,8 @@ static int prefill_begin_step(BatchCore *bc, Group *gr, PrefillDevRun *run, int 
     *want_out = gen_session_row_wants(&sl->job->g, n - 1);
     /* The chunk leaves the CPU's step, and so does every other job's
      * device chunk: it waits for the device (a later step) instead of
-     * running on the CPU, so which device computes a prompt's KV depends
-     * on the request alone. */
+     * running on the CPU, so which device computes a prompt's KV does not
+     * depend on what else the server runs. */
     int rows = gr->rows, n_order = gr->n_order;
     for (int k = n_order - 1; k >= 0; k--) {
         int idx = gr->order[k];
@@ -1213,6 +1274,12 @@ static void prefill_end_step(BatchCore *bc, PrefillDevRun *run, int idx, int n, 
         return;
     }
     atomic_fetch_add(&bc->prefill_rows, n);
+    /* The chunk a cold run has here (dev_chunk): canon grows; any other
+     * (after a declined chunk, or cut short by the pool) is not a cold
+     * run's, and nothing of the job goes to the disk store. */
+    const int c = dev_chunk(bc), rest = g->n_prompt - run->pos0, full = rest < c ? rest : c;
+    if (run->pos0 == sl->canon && run->pos0 % c == 0 && n == full) sl->canon = run->pos0 + n;
+    else g->kvs = NULL;
     for (int k = 0; k < n && !g->done; k++) gen_session_consume(g, k == n - 1 && want ? bc->pf_logits : NULL);
     if (bc->paged) {
         slot_register_blocks(bc, sl);
@@ -1231,6 +1298,14 @@ static void step_cpu(BatchCore *bc) {
     (void)xtc_tail_app(TAIL_STEP, (uint64_t)gr->rows);
     PrefillDevRun run;
     int pf_n = 0, pf_want = 0, pf = prefill_begin_step(bc, gr, &run, &pf_n, &pf_want);
+    /* A prefill device's job whose rows a cold run computes on the device
+     * run here (its chunk declined) no longer holds a cold run's KV: the
+     * disk store does not get it (and canon stops, so neither does the
+     * block cache). */
+    for (int o = 0; dev_chunk(bc) && o < gr->n_order; o++) {
+        GenSession *g = &bc->slots[gr->order[o]].job->g;
+        if (g->kv_pos < dev_cold_end(bc, g)) g->kvs = NULL;
+    }
     TernaryError err = TN_OK;
     float *single = NULL;
     /* A row left alone by the device's chunk keeps the batched kernels it

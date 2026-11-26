@@ -549,11 +549,15 @@ static void test_keys(void) {
     kv_disk_close(d);
     clear_dir();
 
-    KvKey base = { 0, 0, 0 }, ad = { 5, 0, 0 }, sa = { 0, 5, 0 }, st = { 0, 0, 9 };
-    uint64_t kb = 1, ka = 0, ks = 0, kst = 0;
+    KvKey base = { 0, 0, 0, 0 }, ad = { 5, 0, 0, 0 }, sa = { 0, 5, 0, 0 }, st = { 0, 0, 9, 0 };
+    KvKey dv = { 0, 0, 0, 5 }, dva = { 5, 0, 0, 5 };
+    uint64_t kb = 1, ka = 0, ks = 0, kst = 0, kd = 0, kda = 0;
     TEST_ASSERT(kvstore_key(base, &kb) == 0 && kb == 0, "the base model, unsalted: disk key 0");
     TEST_ASSERT(kvstore_key(ad, &ka) == 0 && kvstore_key(sa, &ks) == 0 && ka && ks && ka != ks,
                 "an adapter and a salt of the same value get different nonzero disk keys");
+    TEST_ASSERT(kvstore_key(dv, &kd) == 0 && kvstore_key(dva, &kda) == 0 && kd && kd != ka && kd != ks &&
+                kda != ka && kda != kd,
+                "a prefill device's KV gets a disk key of its own (a CPU-only server never reads it)");
     TEST_ASSERT(kvstore_key(st, &kst) != 0, "steered KV has no disk key (not persisted)");
 }
 

@@ -21,6 +21,21 @@
  *      counter);
  *   3. a device that drops its K and V (plants the bug the KV callbacks
  *      guard against): the text changes.
+ *
+ * Prefix reuse with a device (ROADMAP 5.7 review F2): a "skewed" fake
+ * device scales the K and V it writes by 1 + 2^-4, so its KV differs from
+ * the CPU's (more than an NPU's does: at 2^-6 case 5 no longer flips a
+ * token with the rule removed), and a prefix-cache hit that moved rows
+ * between the device and the CPU would change the text. One paged core
+ * with the block cache serves several rounds; each must equal the same
+ * prompts served cold on a fresh core:
+ *   4. the same prompts twice (round 2 hits the cache);
+ *   5. a short prompt sharing a long one's opening (under prefill_min_rows
+ *      rows: it runs on the CPU and offers its blocks), then the long one;
+ *   6. a device that declines every chunk (its graphs compiling), then the
+ *      same prompts once it is ready;
+ *   7. a CPU-only core reuses as much as before (its cached-token counts
+ *      are not cut to chunk boundaries).
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -46,7 +61,11 @@ static ThreadPool *TP;
 
 /* ── The fake prefill part ───────────────────────────────────────────── */
 
-enum { FAKE_OK = 0, FAKE_DECLINE = 1, FAKE_DROP_KV = 2 };
+enum { FAKE_OK = 0, FAKE_DECLINE = 1, FAKE_DROP_KV = 2, FAKE_SKEW = 3 };
+
+/* What FAKE_SKEW scales its K and V by: a power-of-two step, so the
+ * device's rows differ from the CPU's by the same factor every run. */
+#define SKEW (1.0f + 1.0f / 16.0f)
 
 struct DvPart {
     int              mode;
@@ -92,8 +111,10 @@ static const float *fake_end(DvPart *p) {
             const float *src = v ? p->rs.value_cache : p->rs.key_cache;
             for (int h = 0; h < p->n_kv; h++)
                 for (int r = 0; r < s->n; r++)
-                    memcpy(p->buf + ((size_t)h * CHUNK + r) * p->hd,
-                           src + kv_row(&p->rs, l, h, s->pos0 + r, p->n_kv) * p->hd, (size_t)p->hd * sizeof(float));
+                    for (int i = 0; i < p->hd; i++)
+                        p->buf[((size_t)h * CHUNK + r) * p->hd + i] =
+                            src[kv_row(&p->rs, l, h, s->pos0 + r, p->n_kv) * p->hd + i] *
+                            (p->mode == FAKE_SKEW ? SKEW : 1.0f);
             s->kv_put(s->ud, l, v, p->buf, CHUNK);
         }
     return p->out;
@@ -125,12 +146,10 @@ static void fake_free(DvPart *p) {
 
 /* ── Serving ─────────────────────────────────────────────────────────── */
 
-/* The four prompts through a core (paged or contiguous KV, with the part
- * or without), all at once; each one's text into text. */
-static void serve(int paged, DvPart *part, char prompts[N][2048], char text[N][1024], long long *rows,
-                  long long *declined) {
-    static PrefixCache pc;
-    prefix_cache_init(&pc, M.state->max_seq_len);
+/* A batch core of N slots, paged (KV blocks of 16, the block cache on) or
+ * contiguous, with part as its prefill device (NULL: none). */
+static BatchCore *core(int paged, DvPart *part, PrefixCache *pc, int min_rows) {
+    prefix_cache_init(pc, M.state->max_seq_len);
     BatchCoreOptions o;
     memset(&o, 0, sizeof(o));
     o.n_slots = N; o.max_batch_rows = 128; o.groups = 1;
@@ -138,17 +157,22 @@ static void serve(int paged, DvPart *part, char prompts[N][2048], char text[N][1
     if (part) {
         o.prefill_ops = &g_fake;
         o.prefill_part = part;
-        o.prefill_min_rows = 16;
+        o.prefill_min_rows = min_rows;
         o.prefill_max_rows = CHUNK;
     }
-    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
+    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
     TEST_ASSERT(bc != NULL, "batch core");
-    if (!bc) return;
+    return bc;
+}
+
+/* n prompts through bc, all at once, the prefix cache on; each one's text
+ * into text and the prompt tokens it reused into cached (may be NULL). */
+static void run(BatchCore *bc, int n, char prompts[][2048], char text[N][1024], int *cached, int *n_prompt) {
     static GenerationParams gp[N];
     static GenerationStats st[N];
     static BatchCoreJob jobs[N];
     static atomic_int ab[N];
-    for (int i = 0; i < N; i++) {
+    for (int i = 0; i < n; i++) {
         memset(&jobs[i], 0, sizeof(jobs[i]));
         gen_params_default(&gp[i]);
         gp[i].max_tokens = MAX_TOK;
@@ -159,28 +183,45 @@ static void serve(int paged, DvPart *part, char prompts[N][2048], char text[N][1
         jobs[i].prompt = prompts[i];
         jobs[i].gp = &gp[i];
         jobs[i].abort = &ab[i];
+        jobs[i].use_cache = 1;
         text[i][0] = '\0';
         batch_core_add(bc, &jobs[i]);
     }
     int finished = 0;
-    for (int it = 0; finished < N && it < 10000; it++) {
+    for (int it = 0; finished < n && it < 10000; it++) {
         batch_core_iterate(bc);
-        for (int i = 0; i < N; i++) {
+        for (int i = 0; i < n; i++) {
             BatchCoreJob *j = &jobs[i];
             size_t used = strlen(text[i]);
             for (size_t q = 0; q < j->out_len; q += strlen(j->out + q) + 1) {
-                size_t n = strlen(j->out + q);
-                if (used + n < 1024) { memcpy(text[i] + used, j->out + q, n + 1); used += n; }
+                size_t k = strlen(j->out + q);
+                if (used + k < 1024) { memcpy(text[i] + used, j->out + q, k + 1); used += k; }
             }
             j->out_len = 0;
             j->out_pieces = 0;
         }
         while (batch_core_take_done(bc)) finished++;
     }
-    TEST_ASSERT(finished == N, "every request finishes");
+    TEST_ASSERT(finished == n, "every request finishes");
+    for (int i = 0; i < n; i++) {
+        if (cached) cached[i] = st[i].cached_tokens;
+        if (n_prompt) n_prompt[i] = st[i].prompt_tokens;
+        free(jobs[i].out);
+        jobs[i].out = NULL;
+    }
+}
+
+/* The N prompts through a fresh core (paged or contiguous KV, with the
+ * part or without); each one's text into text, the device's rows and
+ * declined rows into *rows and *declined. */
+static void serve(int paged, DvPart *part, char prompts[N][2048], char text[N][1024], long long *rows,
+                  long long *declined) {
+    static PrefixCache pc;
+    BatchCore *bc = core(paged, part, &pc, 16);
+    if (!bc) return;
+    run(bc, N, prompts, text, NULL, NULL);
     *rows = batch_core_prefill_rows(bc);
     *declined = batch_core_prefill_declined(bc);
-    for (int i = 0; i < N; i++) free(jobs[i].out);
     batch_core_destroy(bc);
     prefix_cache_free(&pc);
 }
@@ -189,6 +230,89 @@ static int same(char a[N][1024], char b[N][1024]) {
     for (int i = 0; i < N; i++)
         if (strcmp(a[i], b[i]) != 0) return 0;
     return 1;
+}
+
+/* Cases 4-7 (the header), on paged cores with the device's floor at 32
+ * rows (the server's PREFILL_MIN_ROWS_DEFAULT) unless said. cold: the prompts on a
+ * fresh core with the same device, the text a cache hit must not change. */
+static void test_reuse(char prompts[N][2048]) {
+    static char cold[N][1024], warm[N][1024], cpu[N][1024];
+    static PrefixCache pc;
+    int cached[N], np[N];
+    DvPart *p = fake_part(FAKE_SKEW);
+    BatchCore *bc = core(1, p, &pc, 32);
+    run(bc, N, prompts, cold, NULL, NULL);
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    bc = core(1, NULL, &pc, 32);
+    run(bc, N, prompts, cpu, NULL, NULL);
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    TEST_ASSERT(!same(cold, cpu), "the skewed device's text differs from the CPU's (the check bites)");
+
+    /* 4. The same prompts twice on one core: round 2 reuses whole chunks
+     * only (prompt 0 owns its blocks: 128 of its prompt). */
+    bc = core(1, p, &pc, 32);
+    run(bc, N, prompts, warm, NULL, NULL);
+    TEST_ASSERT(same(cold, warm), "skewed device, round 1 == cold");
+    run(bc, N, prompts, warm, cached, np);
+    int whole = cached[0] == (np[0] - 1) / CHUNK * CHUNK && cached[0] > 0;
+    for (int i = 0; i < N; i++) whole &= cached[i] % CHUNK == 0;
+    printf("  repeat: round 2 reused %d %d %d %d of %d %d %d %d prompt tokens\n", cached[0], cached[1],
+           cached[2], cached[3], np[0], np[1], np[2], np[3]);
+    TEST_ASSERT(whole, "skewed device, round 2 reuses whole chunks only");
+    TEST_ASSERT(same(cold, warm), "skewed device, round 2 (cache hits) == cold");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+
+    /* 5. A short prompt that shares the long one's opening (its chat
+     * template and first words) and is under the floor, so the CPU runs it
+     * and offers its full blocks; then the long one: equal to the long one
+     * alone. The floor is 64 here: the template alone is over 32 tokens. */
+    static char shortp[N][2048], longp[N][2048], lone[N][1024], after[N][1024];
+    snprintf(shortp[0], sizeof(shortp[0]), "%.100s", prompts[0]);
+    memcpy(longp[0], prompts[0], sizeof(longp[0]));
+    bc = core(1, p, &pc, 64);
+    run(bc, 1, longp, lone, NULL, NULL);
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    bc = core(1, p, &pc, 64);
+    run(bc, 1, shortp, after, NULL, np);
+    TEST_ASSERT(np[0] > 32 && np[0] < 64, "the short prompt fills two blocks and stays under the floor");
+    run(bc, 1, longp, after, cached, NULL);
+    printf("  short (%d tokens) then long: the long one reused %d tokens\n", np[0], cached[0]);
+    TEST_ASSERT(strcmp(after[0], lone[0]) == 0, "a short request first does not change the long one's text");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+
+    /* 6. Every chunk declined (graphs compiling: the CPU runs the prompts),
+     * then the device ready: the same prompts equal a cold device run. */
+    bc = core(1, p, &pc, 32);
+    p->mode = FAKE_DECLINE;
+    run(bc, N, prompts, warm, NULL, NULL);
+    TEST_ASSERT(same(warm, cpu), "declined: the CPU's text");
+    p->mode = FAKE_SKEW;
+    run(bc, N, prompts, warm, NULL, NULL);
+    TEST_ASSERT(same(cold, warm), "declined, then ready: == a cold device run");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+
+    /* 7. Without a device, reuse is not cut to chunks: prompt 1 alone,
+     * twice, reuses every full block before its last row. With the device,
+     * the same run reuses one chunk. */
+    static char one[N][2048];
+    memcpy(one[0], prompts[1], sizeof(one[0]));
+    for (int dev = 0; dev < 2; dev++) {
+        bc = core(1, dev ? p : NULL, &pc, 32);
+        run(bc, 1, one, warm, NULL, NULL);
+        run(bc, 1, one, warm, cached, np);
+        int want = dev ? (np[0] - 1) / CHUNK * CHUNK : (np[0] - 1) / 16 * 16;
+        printf("  %s: prompt 1 again reused %d of %d tokens\n", dev ? "device" : "CPU only", cached[0], np[0]);
+        TEST_ASSERT(cached[0] == want, dev ? "device: reuse cut to the chunk" : "CPU only: every full block reused");
+        batch_core_destroy(bc);
+        prefix_cache_free(&pc);
+    }
+    fake_free(p);
 }
 
 int main(void) {
@@ -247,6 +371,8 @@ int main(void) {
     serve(1, p, prompts, got, &rows, &declined);
     fake_free(p);
     TEST_ASSERT(rows > 0 && !same(base, got), "a device that drops its KV changes the text (the check bites)");
+
+    test_reuse(prompts);
 
     tokenizer_free(&T);
     loaded_model_free(&M);
