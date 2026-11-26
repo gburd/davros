@@ -8,10 +8,15 @@
 #     features.placement.parts, devices gpu0, gpu1, ...;
 #   - /metrics reports each GPU's busy time (davros_gpu_busy_seconds_total
 #     and davros_part_busy_seconds_total per gpu<k>);
-#   - the measured split (no --gpu-layers) is logged and serves Paris;
+#   - the defaults a user gets (the measured split, --placement auto, the
+#     default batch, no kernel switch) at --parallel 8: the split is logged,
+#     one request's reply equals the first device's alone, and on Vulkan so
+#     do 8 concurrent replies;
 #   - the layer pipeline (--placement layers, two groups) gives 8
 #     concurrent greedy replies equal to --placement single's (the parts in
-#     turn), and every GPU's device thread ran jobs;
+#     turn) with the step rows and, on CUDA, the attention kernel held
+#     where the kernels give the same bits; every GPU's device thread ran
+#     jobs;
 #   - a split that does not sum to the model's layers is refused, and so
 #     are a list of counts without a device list, one count with one, and
 #     a device listed twice (vulkan:0,vulkan:00).
@@ -148,19 +153,43 @@ else
     fail "/metrics GPU busy: $(grep davros_gpu_busy "$TMP/metrics.txt")"
 fi
 
-start_server --device "$E2E_DEVICES" --parallel 4 || exit 1
-case "$(ask)" in
-    *Paris*) paris=1 ;;
-    *) paris=0 ;;
-esac
+# The configuration a user gets: the measured split, --placement auto, the
+# default --max-batched-tokens and no kernel switch, against the first
+# device alone. One request at a time, the reply equals it on every
+# backend. On Vulkan so do 8 concurrent replies through the pipeline. On
+# CUDA and HIP they need not: the prompt-run attention kernel
+# (cu_attention_rows) rounds differently from the one-row kernel, and
+# arrival decides how prompts are cut into runs, so 1-2 of 8 concurrent
+# greedy replies differ from one T4's (as on master's CPU+GPU split); the
+# kernel-controlled compare below covers the pipeline there.
+if [ "$DEV" = vulkan ]; then
+    start_server --device "$FIRST" --gpu-layers all --placement single --parallel 8 || exit 1
+    one8=$(ask8)
+    stop_server
+fi
+start_server --device "$E2E_DEVICES" --parallel 8 || exit 1
+got=$(ask)
+[ "$DEV" = vulkan ] && def8=$(ask8)
 stop_server
-if [ "$paris" = 1 ] && grep -q '^\[placement\] layers over the devices:' "$TMP/server.log"; then
-    pass "measured split: $(grep '^\[placement\] layers over the devices:' "$TMP/server.log")"
+mode=$(grep -E '^\[placement\] (single|layers) over' "$TMP/server.log" | tail -1)
+if [ "$got" = "$ref" ] && grep -q '^\[placement\] layers over the devices:' "$TMP/server.log"; then
+    pass "measured split, defaults: the reply equals $FIRST alone ($(grep '^\[placement\] layers over the devices:' "$TMP/server.log"); $mode)"
 else
-    fail "measured split: Paris $paris, $(grep '^\[placement\]' "$TMP/server.log" | tail -3)"
+    fail "measured split, defaults: $(grep '^\[placement\]' "$TMP/server.log" | tail -3)"
+    echo "    one:  $ref"; echo "    list: $got"
+fi
+if [ "$DEV" = vulkan ]; then
+    if [ "$def8" = "$one8" ] && ! grep -q '<no reply>' <<< "$def8"; then
+        pass "measured split, defaults: 8 concurrent replies equal $FIRST alone ($mode)"
+    else
+        fail "measured split, defaults: concurrent replies differ from $FIRST alone"
+        diff <(echo "$one8") <(echo "$def8") | head -8
+    fi
 fi
 
-# The pipeline against the parts in turn. 16 rows a step keeps every
+# The kernel-controlled check: the pipeline against the parts in turn,
+# with every step inside the rows the kernels give the same bits for. 16
+# rows a step keeps every
 # step inside the rows a GPU kernel gives the same bits for (see
 # e2e_gpu_split.sh); CUDA's F16/K-quant cuBLAS switch needs 7. On CUDA
 # the prompt-run attention kernel (cu_attention_rows, from 4 rows of one

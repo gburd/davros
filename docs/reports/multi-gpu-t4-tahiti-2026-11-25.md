@@ -75,15 +75,24 @@ Output tok/s; TTFT p50 / p99 in ms.
 
 ## Correctness
 
-- Greedy text over a device list equals the first device alone for the golden prompt
-  (`tests/e2e_multi_gpu.sh`: 9/9 on 2 T4s, on 4 T4s, and on the two HD 7970s). The split changes
-  only which device holds a layer; the kernels are the same on devices of one kind.
-- The pipeline's 8 concurrent greedy replies equal the parts in turn on meh's Tahitis as they
-  are. On CUDA they do so with `DAVROS_CU_ATTN_ROWS=0`: CUDA's prompt-run attention kernel
-  (`cu_attention_rows`, from 4 rows of one prompt) rounds differently from the one-row kernel, and
-  the pipeline's half groups cut prompts into other runs than the serial steps do. Master shows
-  the same with one T4 split against the CPU (`--device cuda:0 --gpu-layers 12`, 1 of 8 replies
-  differs in both of two runs), so this is not the device list's doing.
+- **One request at a time, greedy text over a device list equals the first device alone**, at the
+  defaults (measured split, `--placement auto`, default batch, no environment variables). The
+  split changes only which device holds a layer; the kernels are the same on devices of one kind.
+  `tests/e2e_multi_gpu.sh` checks it for the golden prompt with an explicit split and with the
+  measured one (2026-11-26: 11/11 on two T4s, 12/12 three times on the two HD 7970s).
+- **Concurrent requests on Vulkan:** at the defaults, 8 concurrent greedy replies through the
+  pipeline over the two HD 7970s equal one card's (`--placement single --parallel 8`), in three
+  of three runs.
+- **Concurrent requests on CUDA can differ from one GPU.** At the defaults, 1-2 of 8 concurrent
+  greedy replies over two T4s differ from one T4's, most often with the pipeline; one T4 alone
+  gave the same 8 replies in five of five runs (review, 2026-11-26). CUDA's prompt-run attention
+  kernel (`cu_attention_rows`, from 4 rows of one prompt) rounds differently from the one-row
+  kernel, and arrival decides how prompts are grouped into runs, so a near tie can flip. Master
+  shows the same with one T4 split against the CPU (`--device cuda:0 --gpu-layers 12`, 1 of 8
+  replies differs in both of two runs), so the device list makes it more frequent but did not
+  cause it. With every row on the one-row kernel (`DAVROS_CU_ATTN_ROWS=0`) and steps of at most 7
+  rows, the pipeline's 8 replies equal the parts run in turn; the e2e keeps that as the
+  kernel-controlled check. Making the two attention kernels agree is a kernel follow-up.
 
 ## Not measured, and why
 
