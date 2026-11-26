@@ -746,25 +746,6 @@ if(DAVROS_L0_INCLUDE)
     target_link_libraries(npu_roundtrip PRIVATE xtc Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
-# tools/ov_probe: the NPU go/no-go of docs/design/npu-openvino.md, a Q4_0
-# matmul compiled by OpenVINO for the NPU against davros's CPU kernel.
-# DAVROS_OPENVINO_DIR is the runtime directory of an OpenVINO archive
-# (include/, lib/intel64/Release/).
-set(DAVROS_OPENVINO_DIR "" CACHE PATH "OpenVINO runtime directory (builds ov_probe)")
-if(DAVROS_OPENVINO_DIR)
-    find_library(OPENVINO_C_LIB openvino_c PATHS ${DAVROS_OPENVINO_DIR}/lib/intel64/Release
-                 ${DAVROS_OPENVINO_DIR}/lib/intel64 ${DAVROS_OPENVINO_DIR}/lib NO_DEFAULT_PATH REQUIRED)
-    set(OV_PROBE_LIB_SOURCES ${SOURCES})
-    list(FILTER OV_PROBE_LIB_SOURCES EXCLUDE REGEX ".*cli/main\\.c$")
-    # ov_prefill: a dense model's prefill as one OpenVINO graph, against the CPU.
-    foreach(OV_TOOL ov_probe ov_prefill)
-        add_executable(${OV_TOOL} tools/${OV_TOOL}.c tools/ov_ir.c ${OV_PROBE_LIB_SOURCES})
-        target_include_directories(${OV_TOOL} PRIVATE ${DAVROS_OPENVINO_DIR}/include)
-        target_link_libraries(${OV_TOOL} PRIVATE ${OPENVINO_C_LIB} xtc Threads::Threads
-                              ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
-    endforeach()
-endif()
-
 # The model kernels the forward pass calls directly (the Makefile's
 # KERNEL_TUS): the portable build compiles each three times, at the baseline,
 # for AVX2 and for AVX-512, renamed by math/kernel_copies.h, and
@@ -791,6 +772,26 @@ if(DAVROS_DIST AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64)")
     endforeach()
     set_source_files_properties(src/math/kernel_dispatch.c PROPERTIES
         COMPILE_DEFINITIONS "TN_KERNEL_DISPATCH")
+endif()
+
+# tools/ov_probe: the NPU go/no-go of docs/design/npu-openvino.md, a Q4_0
+# matmul compiled by OpenVINO for the NPU against davros's CPU kernel.
+# DAVROS_OPENVINO_DIR is the runtime directory of an OpenVINO archive
+# (include/, lib/intel64/Release/).
+set(DAVROS_OPENVINO_DIR "" CACHE PATH "OpenVINO runtime directory (builds ov_probe)")
+if(DAVROS_OPENVINO_DIR)
+    find_library(OPENVINO_C_LIB openvino_c PATHS ${DAVROS_OPENVINO_DIR}/lib/intel64/Release
+                 ${DAVROS_OPENVINO_DIR}/lib/intel64 ${DAVROS_OPENVINO_DIR}/lib NO_DEFAULT_PATH REQUIRED)
+    set(OV_PROBE_LIB_SOURCES ${SOURCES})
+    list(FILTER OV_PROBE_LIB_SOURCES EXCLUDE REGEX ".*cli/main\\.c$")
+    # ov_prefill: a dense model's prefill as one OpenVINO graph, against the CPU.
+    foreach(OV_TOOL ov_probe ov_prefill)
+        add_executable(${OV_TOOL} tools/${OV_TOOL}.c tools/ov_ir.c ${OV_PROBE_LIB_SOURCES}
+                       ${DAVROS_KCOPY_OBJS})
+        target_include_directories(${OV_TOOL} PRIVATE ${DAVROS_OPENVINO_DIR}/include)
+        target_link_libraries(${OV_TOOL} PRIVATE ${OPENVINO_C_LIB} xtc Threads::Threads
+                              ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
+    endforeach()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -965,7 +966,8 @@ if(ENABLE_TESTS)
         set(DST_LIB_SOURCES ${LIB_SOURCES})
         list(FILTER DST_LIB_SOURCES EXCLUDE REGEX
              ".*/(api/http_server|runtime/xtc_rt|engine/batch_core|cli/batch_cmd)\\.c$")
-        add_executable(dst_engine tests/dst/engine.c tests/dst/fake_core.c ${DST_LIB_SOURCES})
+        add_executable(dst_engine tests/dst/engine.c tests/dst/fake_core.c ${DST_LIB_SOURCES}
+                       ${DAVROS_KCOPY_OBJS})
         target_link_libraries(dst_engine PRIVATE xtc_sim Threads::Threads m ${CMAKE_DL_LIBS})
         target_compile_options(dst_engine PRIVATE -g -O1 -fsanitize=address -fsanitize=undefined)
         target_link_options(dst_engine PRIVATE -fsanitize=address -fsanitize=undefined)
