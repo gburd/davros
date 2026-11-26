@@ -19,7 +19,8 @@
 #define MAX_WG 65535u      /* grid-stride kernels use at most this many workgroups */
 /* Work per command buffer: a run submits and waits after about this many
  * flops and polls its abort, so a stop lands within one submit (about
- * 20 ms on a Radeon Vega M, 0.2 s on a UHD 630). */
+ * 20 ms on a Radeon Vega M; 0.3 s on a UHD 630, up to 0.7 s on a busy
+ * host). */
 #define ENC_SUBMIT_FLOPS 1e10
 /* matvec up to this many rows (as vk_model.c without cooperative
  * matrices), the tiled matmuls beyond. */

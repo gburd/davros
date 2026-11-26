@@ -151,6 +151,8 @@ void print_usage(const char *prog_name) {
     printf("                      given: the whole model, unless --placement auto splits it.\n");
     printf("                      With a --device list: n1,n2,... layers per device, in\n");
     printf("                      order (not given: from free memory and a speed probe).\n");
+    printf("                      An encoder model runs whole on the GPU with any n but 0,\n");
+    printf("                      and on the CPU with 0.\n");
     printf("  --placement <p>     With a GPU --device, how the CPU and the GPU share the\n");
     printf("                      model: auto (default: when the model fits, the faster of\n");
     printf("                      the GPU and the CPU, or both serving their own requests,\n");
