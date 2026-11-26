@@ -32,9 +32,11 @@ float silu(float v) { return v / (1.0 + exp(-v)); }
 // GELU with erf as the CPU's bert FFN computes it (transformer/encoder.c
 // enc_gelu_erf_vec and enc_exp_neg): Abramowitz and Stegun 7.1.26 for
 // erf(|z|), exp(-z^2) by the same Cephes polynomial with n rounded by
-// truncating y - 0.5, the same operations in the same order, so the
-// device and the CPU differ only where their float units do. Within
-// 4.7e-7 of the exact GELU.
+// truncating y - 0.5, in the same order, so the device and the CPU
+// differ only where their float units do (the shader compiler may
+// contract to FMA). Within 4.7e-7 of the exact GELU. The clamp is max:
+// the CPU clamps the float's bits as an unsigned integer only so gcc 13
+// vectorizes its loop, and the two agree on every input but a NaN.
 float exp_neg_cephes(float x) {
     x = max(x, -87.0);
     int ni = int(x * 1.44269504088896341 - 0.5);

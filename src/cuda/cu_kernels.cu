@@ -1357,8 +1357,10 @@ static __device__ __forceinline__ float enc_gelu_erf(float v) { return 0.5f * v 
  * enc_gelu_erf_vec and enc_exp_neg; the Vulkan module's gelu_erf_bert):
  * Abramowitz and Stegun 7.1.26 for erf(|z|), exp(-z^2) by the same Cephes
  * polynomial with n rounded by truncating y - 0.5, in the same order, so
- * the device and the CPU differ only where their float units do. Within
- * 4.7e-7 of the exact GELU. */
+ * the device and the CPU differ only where their float units do (nvcc
+ * contracts to FMA). Within 4.7e-7 of the exact GELU. The clamp is fmaxf:
+ * the CPU clamps the float's bits as an unsigned integer only so gcc 13
+ * vectorizes its loop, and the two agree on every input but a NaN. */
 static __device__ __forceinline__ float enc_exp_neg_cephes(float x) {
     x = fmaxf(x, -87.0f);
     const int ni = (int)(x * 1.44269504088896341f - 0.5f);
