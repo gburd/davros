@@ -1,0 +1,189 @@
+{
+ "tag": "a-new-early",
+ "args": [
+  "--device",
+  "openvino",
+  "--metrics"
+ ],
+ "start_s": 1.0211617946624756,
+ "early": [
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    0,
+    70
+   ],
+   [
+    " The ship is a 19th century sailing vessel that is a 1",
+    0,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper and he is a very",
+    0,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    0,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    250
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to sea to find",
+    0,
+    295
+   ],
+   [
+    " The story is about a young girl who is a sailor who goes on a voyage",
+    0,
+    340
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    385
+   ]
+  ],
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    0,
+    70
+   ],
+   [
+    " The ship is a small, old ship that has been drifting in the harbor for",
+    0,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper and he is a very",
+    0,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    0,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    250
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    256,
+    295
+   ],
+   [
+    " The story is about a young girl who is a sailor who goes on a voyage",
+    0,
+    340
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    385
+   ]
+  ]
+ ],
+ "early_log_ready": 2,
+ "graphs_s": 14.319261312484741,
+ "repeat": [
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    0,
+    70
+   ],
+   [
+    " The ship is a small, old ship that has been drifting in the harbor for",
+    0,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper and he is a very",
+    0,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    0,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    250
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    256,
+    295
+   ],
+   [
+    " The story is about a young girl who is a sailor who goes on a voyage",
+    256,
+    340
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    256,
+    385
+   ]
+  ],
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    0,
+    70
+   ],
+   [
+    " The ship is a small, old ship that has been drifting in the harbor for",
+    0,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper and he is a very",
+    0,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    0,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    250
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    256,
+    295
+   ],
+   [
+    " The story is about a young girl who is a sailor who goes on a voyage",
+    256,
+    340
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    256,
+    385
+   ]
+  ]
+ ],
+ "metrics": [
+  "davros_prefill_device_seconds_total{name=\"Intel(R) Core(TM) i7-8850H CPU @ 2.60GHz\"} 7.084470",
+  "davros_prefill_device_chunks_total 27",
+  "davros_prefill_device_rows_total 3924",
+  "davros_prefill_device_declined_rows_total 1103"
+ ]
+}

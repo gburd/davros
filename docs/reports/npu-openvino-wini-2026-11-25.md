@@ -116,6 +116,48 @@ rows: time per output token falls from 116-124 ms to 43-54 ms (135M) and from 69
 302-309 ms (1.7B). At one request the decode speed is the CPU's either way (TPOT 20 ms and
 about 140 ms); the gain there is the prompt.
 
+## Prefix cache
+
+Before the fix, the same eight greedy completions (70 to 385 tokens, four at a time,
+`--parallel 4`) sent twice to a `--device openvino` server gave a different second answer on
+4 of 8, on the NPU and on OpenVINO's CPU plugin (arnold): the second round found the prompts'
+blocks cached and ran the rest, under the device's 32-row floor, on the CPU. Now cached KV is
+reused only in whole chunks of 256 (the design doc's "The prefix cache"). Files in
+[`cache/`](../../benchmark_results/npu_openvino_2026-11-25/cache/) (`f2srv.py`, `ttft.py`).
+
+| SmolLM2-135M Q8_0, `--parallel 4`, ctx 2048 | wini NPU before | wini NPU after | wini CPU only, before / after |
+|---|---|---|---|
+| repeat: round 2 text equal to round 1 | 4 of 8 | **8 of 8** | 8 of 8 / 8 of 8 |
+| repeat: tokens reused in round 2 | 64, 112, ... 384 | 0 (five under 256 tokens), 256 (three) | 64, 112, ... 384 both |
+| a 105-token chat, then a 424-token one with the same system prompt: reused | 96 | 0 | 96 / 96 |
+
+The long chat's text after the short one equals the long chat's text on its own in every run.
+On arnold's CPU plugin the same rows read: repeat 4 of 8 before, 8 of 8 after; and a server
+whose graphs were still compiling (its chunks declined, the CPU ran them) gave the CPU-only
+text on 7 of 8 and, once the graphs were ready, the same prompts gave the cold device text on
+8 of 8. A CPU-only server reuses exactly what master's does (the same counts on master
+`74dcfea0`, the branch before the fix and after it).
+
+The NPU itself repeated its results: in the repeat the five prompts under 256 tokens reuse
+nothing and run wholly on the NPU in both rounds, and their text matched on all five. I did not
+compare its output bits.
+
+Cost, a three-turn chat (a system prompt, a 230-word story, then two short follow-ups, each turn
+the whole history, 32 tokens out), both servers up at once, one request at a time, 3 rounds of 3
+conversations each, rounds alternating which server goes first, wini under the benchmark lock:
+
+| turn (prompt tokens) | before: reused, TTFT median (min-max) | after: reused, TTFT median (min-max) |
+|---|---|---|
+| 1 (337) | 96, 64 ms (53-194) | 0, 89 ms (82-180) |
+| 2 (359-388) | 336-368, 144 ms (118-211) | 256, 62 ms (57-86) |
+| 3 (385-441) | 352-416, 162 ms (69-196) | 256, 67 ms (56-83) |
+
+Turns 2 and 3 reuse less and still start sooner: the rows after the reused part are a device
+chunk now (about 130-185 rows on the NPU, under 30 ms), where before the 20-50 rows past the
+cached part ran on the CPU, which takes longer for them beside its decode. Turn 1 loses the 96
+template tokens it reused before (25 ms). The texts of the two servers agree on 7 of 27 turns:
+before the fix a turn's text depended on what the cache held.
+
 ## Startup
 
 | | first compile, a graph | five graphs from the blob cache |

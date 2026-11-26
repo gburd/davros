@@ -1,0 +1,134 @@
+{
+ "tag": "w-new-cpu",
+ "args": [
+  "--metrics"
+ ],
+ "start_s": 0.5465528964996338,
+ "graphs_s": 0.5465657711029053,
+ "repeat": [
+  [
+   [
+    " The ship is a small, fast, and fast ship that is very fast.",
+    0,
+    70
+   ],
+   [
+    " The ship is a 19th century sailing vessel that is a 1",
+    0,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper. He is a man",
+    0,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    0,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    250
+   ],
+   [
+    " The story of a man who is a sailor and a fisherman. He is a",
+    0,
+    295
+   ],
+   [
+    " The story is about a young woman who is a sailor who goes to sea to",
+    0,
+    340
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    385
+   ]
+  ],
+  [
+   [
+    " The ship is a small, fast, and fast ship that is very fast.",
+    64,
+    70
+   ],
+   [
+    " The ship is a 19th century sailing vessel that is a 1",
+    112,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper. He is a man",
+    144,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    192,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    240,
+    250
+   ],
+   [
+    " The story of a man who is a sailor and a fisherman. He is a",
+    288,
+    295
+   ],
+   [
+    " The story is about a young woman who is a sailor who goes to sea to",
+    336,
+    340
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    384,
+    385
+   ]
+  ]
+ ],
+ "shortlong": {
+  "short": [
+   "Hello! I'm a busy harbour town. I'm here to help you with your problems.",
+   0,
+   105,
+   0.754446268081665,
+   434.393
+  ],
+  "long": [
+   "The lighthouse keeper, a skilled and dedicated sailor, has been working tirelessly to keep the lighthouse safe from the storm. He",
+   96,
+   424,
+   2.0700318813323975,
+   1559.09
+  ]
+ },
+ "multiturn": [
+  [
+   "The end.",
+   96,
+   367,
+   1.2799031734466553,
+   1218.72
+  ],
+  [
+   "The keeper did nothing.",
+   368,
+   389,
+   0.37041401863098145,
+   131.96
+  ],
+  [
+   "The keeper's actions were nothing more than a routine task, and the end was a complete and utter failure.",
+   384,
+   415,
+   0.6353621482849121,
+   183.855
+  ]
+ ],
+ "metrics": []
+}

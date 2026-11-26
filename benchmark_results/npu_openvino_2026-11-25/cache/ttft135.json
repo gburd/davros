@@ -1,0 +1,766 @@
+{
+ "model": "C:\\Users\\gregb\\dv4\\models\\smollm2-q8_0.gguf",
+ "specs": [
+  "pre|C:\\Users\\gregb\\dv5-ov\\bldpre\\davros.exe|--device,openvino",
+  "new|C:\\Users\\gregb\\dv5-ov\\bld2\\davros.exe|--device,openvino"
+ ],
+ "rounds": [
+  {
+   "pre": [
+    [
+     {
+      "ttft": 0.19408178329467773,
+      "total": 0.24480748176574707,
+      "text": "The end.",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 3,
+       "total_tokens": 340,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       }
+      }
+     },
+     {
+      "ttft": 0.18452763557434082,
+      "total": 0.2708871364593506,
+      "text": "The keeper did nothing.",
+      "usage": {
+       "prompt_tokens": 359,
+       "completion_tokens": 5,
+       "total_tokens": 364,
+       "prompt_tokens_details": {
+        "cached_tokens": 336
+       }
+      }
+     },
+     {
+      "ttft": 0.13064360618591309,
+      "total": 0.632169246673584,
+      "text": "The keeper's actions were a result of the storm, but the storm itself was not the cause of the keeper's actions.",
+      "usage": {
+       "prompt_tokens": 385,
+       "completion_tokens": 25,
+       "total_tokens": 410,
+       "prompt_tokens_details": {
+        "cached_tokens": 352
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.07781267166137695,
+      "total": 0.7032527923583984,
+      "text": "The keeper keeper bell wave keeper lantern night harbour keeper wave lantern ship lantern night wave lantern ship lantern night wave lantern ship lantern night wave lantern ship lantern wave lantern ship",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 96
+       }
+      }
+     },
+     {
+      "ttft": 0.2110295295715332,
+      "total": 0.3814890384674072,
+      "text": "The keeper did not do anything.",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 7,
+       "total_tokens": 395,
+       "prompt_tokens_details": {
+        "cached_tokens": 368
+       }
+      }
+     },
+     {
+      "ttft": 0.0700993537902832,
+      "total": 0.6684527397155762,
+      "text": "The keeper kept the keeper keeper bell wave keeper lantern night harbour keeper wave lantern ship lantern night wave lantern ship lantern night wave lantern ship lantern night wave lantern ship lantern",
+      "usage": {
+       "prompt_tokens": 416,
+       "completion_tokens": 32,
+       "total_tokens": 448,
+       "prompt_tokens_details": {
+        "cached_tokens": 384
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.07970094680786133,
+      "total": 0.7529358863830566,
+      "text": "The storm is approaching, and the fog is gathering. The wind is picking up, and the waves are crashing against the shore. The storm is brewing, and",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 96
+       }
+      }
+     },
+     {
+      "ttft": 0.14713478088378906,
+      "total": 0.6021435260772705,
+      "text": "The keeper of the lighthouse, a sturdy man with years of experience, stood watch at the helm. He had been keeping the light on for years, and he",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 368
+       }
+      }
+     },
+     {
+      "ttft": 0.1710505485534668,
+      "total": 0.864532470703125,
+      "text": "The keeper of the lighthouse, a seasoned veteran, stood watch at the helm, keeping the light on for years, and was the one who helped keep the storm",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 32,
+       "total_tokens": 473,
+       "prompt_tokens_details": {
+        "cached_tokens": 416
+       }
+      }
+     }
+    ]
+   ],
+   "new": [
+    [
+     {
+      "ttft": 0.17957043647766113,
+      "total": 0.24201583862304688,
+      "text": "The end.",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 3,
+       "total_tokens": 340,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       }
+      }
+     },
+     {
+      "ttft": 0.061521291732788086,
+      "total": 0.15025115013122559,
+      "text": "The keeper did nothing.",
+      "usage": {
+       "prompt_tokens": 359,
+       "completion_tokens": 5,
+       "total_tokens": 364,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     },
+     {
+      "ttft": 0.08285140991210938,
+      "total": 0.8115696907043457,
+      "text": "The keeper's actions were a result of the storm, which caused the lighthouse to go dark, and the fog that rolled in, which made it difficult for the",
+      "usage": {
+       "prompt_tokens": 385,
+       "completion_tokens": 32,
+       "total_tokens": 417,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.0818946361541748,
+      "total": 0.6844344139099121,
+      "text": "The keeper keeper bell wave keeper lantern night harbour keeper wave lantern ship lantern night keeper fog tide ship storm wave fog lighthouse bell keeper reef keeper lantern keeper lantern keeper lantern",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       }
+      }
+     },
+     {
+      "ttft": 0.05723905563354492,
+      "total": 0.9532291889190674,
+      "text": "The keeper did not do anything. The keeper did not go to the lighthouse. The keeper did not go to the lighthouse. The keeper did not go to the",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     },
+     {
+      "ttft": 0.07715010643005371,
+      "total": 0.3451848030090332,
+      "text": "The keeper kept the lighthouse, and the keeper kept the lighthouse.",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 13,
+       "total_tokens": 454,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.08502888679504395,
+      "total": 0.6464552879333496,
+      "text": "The storm is approaching, and the fog is gathering. The wind is picking up, and the waves are crashing against the shore. The storm is brewing, and",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       }
+      }
+     },
+     {
+      "ttft": 0.08030128479003906,
+      "total": 0.6940853595733643,
+      "text": "The keeper of the lighthouse, a sturdy man with years of experience, stood watch at the helm. He had been keeping the light on for years, and he",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     },
+     {
+      "ttft": 0.06829524040222168,
+      "total": 0.7015533447265625,
+      "text": "The keeper of the lighthouse, a seasoned veteran, stood watch at the helm, keeping the light on for years, and was the one who triggered the storm.",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 32,
+       "total_tokens": 473,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     }
+    ]
+   ]
+  },
+  {
+   "new": [
+    [
+     {
+      "ttft": 0.08397579193115234,
+      "total": 0.6467537879943848,
+      "text": "The fog is rolling in, and the wind is picking up. The sky is a sickly yellow color, and the wind is howling like a pack of",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       }
+      }
+     },
+     {
+      "ttft": 0.06599950790405273,
+      "total": 0.6753489971160889,
+      "text": "The keeper was out on the deck, trying to keep the lantern burning, when the fog rolled in. He was trying to keep the lantern lit, but it",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     },
+     {
+      "ttft": 0.06655001640319824,
+      "total": 0.7210156917572021,
+      "text": "The keeper's lantern was out of action, and the fog was rolling in, making it difficult to see. The fog was rolling in, and the wind was",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 32,
+       "total_tokens": 473,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.10244464874267578,
+      "total": 0.692385196685791,
+      "text": "The fog is gathering over the horizon, and the wind is picking up, making it difficult to navigate the narrow channel between the lighthouse and the rocky shoreline. The",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       }
+      }
+     },
+     {
+      "ttft": 0.06465935707092285,
+      "total": 0.6653957366943359,
+      "text": "The keeper, a grizzled old salt with years of experience, stood at the helm of the lighthouse, his eyes scanning the horizon for any sign of the approaching",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     },
+     {
+      "ttft": 0.05634021759033203,
+      "total": 0.7486217021942139,
+      "text": "The keeper, a grizzled old salt with years of experience, stood at the helm of the lighthouse, his eyes scanning the horizon for any sign of the approaching",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 32,
+       "total_tokens": 473,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.0891413688659668,
+      "total": 0.6771478652954102,
+      "text": "The fog lantern rock wave wave storm wave night wave lighthouse wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       }
+      }
+     },
+     {
+      "ttft": 0.06150555610656738,
+      "total": 0.12323403358459473,
+      "text": "The keeper did nothing.",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 5,
+       "total_tokens": 393,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     },
+     {
+      "ttft": 0.055908918380737305,
+      "total": 0.5498042106628418,
+      "text": "The keeper of the lighthouse, a skilled and dedicated sailor, performed a routine task to keep the lighthouse safe and secure.",
+      "usage": {
+       "prompt_tokens": 414,
+       "completion_tokens": 24,
+       "total_tokens": 438,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     }
+    ]
+   ],
+   "pre": [
+    [
+     {
+      "ttft": 0.05262589454650879,
+      "total": 0.6487102508544922,
+      "text": "The fog is rolling in, and the wind is picking up. The sky is a sickly yellow color, and the wind is howling like a pack of",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 96
+       }
+      }
+     },
+     {
+      "ttft": 0.1438753604888916,
+      "total": 0.7262771129608154,
+      "text": "The keeper was out on the deck, trying to keep the ship's lights lit up, when he saw the fog roll in. He was a bit worried,",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 368
+       }
+      }
+     },
+     {
+      "ttft": 0.18408966064453125,
+      "total": 0.7441182136535645,
+      "text": "The keeper's ship was drifting in the fog, and he was trying to keep the lights lit up, but the fog was getting in the way.",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 30,
+       "total_tokens": 471,
+       "prompt_tokens_details": {
+        "cached_tokens": 416
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.05253100395202637,
+      "total": 0.7142879962921143,
+      "text": "The fog is gathering over the harbor, and the foghorn is on the lookout for any signs of a storm. The fog is heavy, and the wind is",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 96
+       }
+      }
+     },
+     {
+      "ttft": 0.1372203826904297,
+      "total": 0.782426118850708,
+      "text": "The keeper, a grizzled old salt, was on the lookout for any sign of a storm. He was on the lookout for any signs of a storm,",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 368
+       }
+      }
+     },
+     {
+      "ttft": 0.15844392776489258,
+      "total": 0.8350603580474854,
+      "text": "The keeper, a grizzled old salt, was on the lookout for any sign of a storm, and he was on the lookout for any signs of a storm",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 32,
+       "total_tokens": 473,
+       "prompt_tokens_details": {
+        "cached_tokens": 416
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.06190848350524902,
+      "total": 0.6651175022125244,
+      "text": "The fog lantern rock wave wave storm wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave wave",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 96
+       }
+      }
+     },
+     {
+      "ttft": 0.11840200424194336,
+      "total": 0.21375107765197754,
+      "text": "The keeper did nothing.",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 5,
+       "total_tokens": 393,
+       "prompt_tokens_details": {
+        "cached_tokens": 368
+       }
+      }
+     },
+     {
+      "ttft": 0.19582653045654297,
+      "total": 0.44868040084838867,
+      "text": "The keeper of the lighthouse, a seasoned sailor, did nothing.",
+      "usage": {
+       "prompt_tokens": 414,
+       "completion_tokens": 13,
+       "total_tokens": 427,
+       "prompt_tokens_details": {
+        "cached_tokens": 384
+       }
+      }
+     }
+    ]
+   ]
+  },
+  {
+   "pre": [
+    [
+     {
+      "ttft": 0.06431746482849121,
+      "total": 0.6450939178466797,
+      "text": "The lantern harbour ship bell lantern bell night storm harbour harbour rock keeper lantern wave lantern reef keeper reef lantern reef keeper reef lantern reef keeper reef lantern reef keeper reef lantern",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 96
+       }
+      }
+     },
+     {
+      "ttft": 0.13259077072143555,
+      "total": 0.7611212730407715,
+      "text": "The keeper did not do anything. The lantern harbour ship bell lantern bell night storm harbour harbour rock keeper lantern wave lantern reef keeper reef lantern reef keeper reef lantern reef",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 368
+       }
+      }
+     },
+     {
+      "ttft": 0.1624927520751953,
+      "total": 0.7576618194580078,
+      "text": "The lantern harbour ship bell lantern bell night storm harbour harbour rock keeper lantern wave lantern reef keeper reef lantern reef keeper reef lantern reef keeper reef lantern reef keeper reef lantern",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 32,
+       "total_tokens": 473,
+       "prompt_tokens_details": {
+        "cached_tokens": 416
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.059053659439086914,
+      "total": 0.6668219566345215,
+      "text": "The fog tide bell ship tide night ship wave lighthouse lighthouse harbour storm ship keeper lighthouse night fog lighthouse rock lighthouse reef lighthouse reef lighthouse reef lighthouse reef lighthouse reef lighthouse reef",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 96
+       }
+      }
+     },
+     {
+      "ttft": 0.1334843635559082,
+      "total": 0.24041461944580078,
+      "text": "The keeper did not do anything.",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 7,
+       "total_tokens": 395,
+       "prompt_tokens_details": {
+        "cached_tokens": 368
+       }
+      }
+     },
+     {
+      "ttft": 0.06895303726196289,
+      "total": 0.6374566555023193,
+      "text": "The keeper of the lighthouse, a skilled and dedicated sailor, performed a routine task to ensure the safety of the crew and the town.",
+      "usage": {
+       "prompt_tokens": 416,
+       "completion_tokens": 27,
+       "total_tokens": 443,
+       "prompt_tokens_details": {
+        "cached_tokens": 384
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.08333539962768555,
+      "total": 0.68955397605896,
+      "text": "The fog is gathering, and the storm is intensifying. The lighthouse keeper is preparing for the worst, but the fog is making it difficult to see the lantern",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 96
+       }
+      }
+     },
+     {
+      "ttft": 0.16093826293945312,
+      "total": 0.824373722076416,
+      "text": "The keeper is preparing for the worst, but the fog is making it difficult to see the lantern. The keeper is preparing for the worst, but the fog is",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 368
+       }
+      }
+     },
+     {
+      "ttft": 0.16690850257873535,
+      "total": 0.5770134925842285,
+      "text": "The keeper is preparing for the worst, but the fog is making it difficult to see the lantern.",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 20,
+       "total_tokens": 461,
+       "prompt_tokens_details": {
+        "cached_tokens": 416
+       }
+      }
+     }
+    ]
+   ],
+   "new": [
+    [
+     {
+      "ttft": 0.1072695255279541,
+      "total": 0.7510955333709717,
+      "text": "The lantern harbour ship bell lantern bell night storm harbour harbour rock keeper lantern keeper fog lighthouse rock tide night wave lantern rock wave lantern lighthouse keeper rock wave lantern lighthouse keeper",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       }
+      }
+     },
+     {
+      "ttft": 0.05997443199157715,
+      "total": 0.7756609916687012,
+      "text": "The keeper did not do anything. The lantern harbour ship bell lantern bell night storm harbour harbour rock keeper lantern keeper fog lighthouse rock tide night wave lantern rock wave lantern",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     },
+     {
+      "ttft": 0.06366753578186035,
+      "total": 0.6822545528411865,
+      "text": "The lantern harbour ship bell lantern bell night storm harbour harbour rock keeper lantern keeper fog lighthouse rock tide night wave lantern rock wave lantern lighthouse keeper lighthouse keeper lighthouse keeper lantern",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 32,
+       "total_tokens": 473,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.08434915542602539,
+      "total": 0.6626641750335693,
+      "text": "The fog tide bell ship tide night ship wave lighthouse lighthouse harbour storm ship keeper lighthouse night fog lighthouse rock lighthouse reef lighthouse reef lighthouse reef lighthouse reef lighthouse reef lighthouse reef",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       }
+      }
+     },
+     {
+      "ttft": 0.08614993095397949,
+      "total": 0.8107998371124268,
+      "text": "The keeper did not do anything. The fog tide bell ship tide night ship wave lighthouse lighthouse harbour storm ship keeper lighthouse night fog lighthouse rock lighthouse reef lighthouse reef lighthouse",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     },
+     {
+      "ttft": 0.06889963150024414,
+      "total": 0.6654930114746094,
+      "text": "The keeper of the fog tide bell ship tide night ship wave lighthouse lighthouse harbour storm ship keeper lighthouse night fog lighthouse rock lighthouse reef lighthouse reef lighthouse reef lighthouse reef lighthouse",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 32,
+       "total_tokens": 473,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     }
+    ],
+    [
+     {
+      "ttft": 0.08864331245422363,
+      "total": 0.6718237400054932,
+      "text": "The fog is gathering, and the storm is intensifying. The lighthouse keeper is on the lookout for any signs of the storm, but so far, nothing has",
+      "usage": {
+       "prompt_tokens": 337,
+       "completion_tokens": 32,
+       "total_tokens": 369,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       }
+      }
+     },
+     {
+      "ttft": 0.05680680274963379,
+      "total": 0.7193150520324707,
+      "text": "The keeper is on the lookout for any signs of the storm, but so far, nothing has been found. The fog is gathering, and the storm is intens",
+      "usage": {
+       "prompt_tokens": 388,
+       "completion_tokens": 32,
+       "total_tokens": 420,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     },
+     {
+      "ttft": 0.05621147155761719,
+      "total": 0.6628999710083008,
+      "text": "The lighthouse keeper is on the lookout for any signs of the storm, but so far, nothing has been found. The fog is gathering, and the storm is",
+      "usage": {
+       "prompt_tokens": 441,
+       "completion_tokens": 32,
+       "total_tokens": 473,
+       "prompt_tokens_details": {
+        "cached_tokens": 256
+       }
+      }
+     }
+    ]
+   ]
+  }
+ ],
+ "ready_s": 271.3681423664093
+}

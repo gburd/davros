@@ -1,0 +1,141 @@
+{
+ "tag": "w-pre-npu",
+ "args": [
+  "--device",
+  "openvino",
+  "--metrics"
+ ],
+ "start_s": 1.049635648727417,
+ "graphs_s": 213.26811122894287,
+ "repeat": [
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    0,
+    70
+   ],
+   [
+    " The ship is a small, sturdy vessel that is used for transporting goods and supplies",
+    0,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper and he is a very",
+    0,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    0,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea and finds",
+    0,
+    250
+   ],
+   [
+    " The story of a man who is a sailor and a fisherman. He is a",
+    0,
+    295
+   ],
+   [
+    " The story is about a young girl who is a sailor who goes on a voyage",
+    0,
+    340
+   ],
+   [
+    " The story of the story of the story of the story of the story of the",
+    0,
+    385
+   ]
+  ],
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    64,
+    70
+   ],
+   [
+    " The ship is a 19th century sailing vessel that is a 1",
+    112,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper. He is a man",
+    144,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    192,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    240,
+    250
+   ],
+   [
+    " The story of a man who is a sailor and a fisherman. He is a",
+    288,
+    295
+   ],
+   [
+    " The story is about a young girl who is a sailor who goes on a voyage",
+    336,
+    340
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    384,
+    385
+   ]
+  ]
+ ],
+ "shortlong": {
+  "short": [
+   "Hello! I'm a busy harbour town. I'm here to help you with your business. What can I do for",
+   0,
+   105,
+   0.4585587978363037,
+   30.2708
+  ],
+  "long": [
+   "The lighthouse keeper, a skilled and dedicated individual, is a key character in the story. He is a rock storm keeper",
+   96,
+   424,
+   0.7267971038818359,
+   161.027
+  ]
+ },
+ "multiturn": [
+  [
+   "The end.",
+   96,
+   367,
+   0.24244189262390137,
+   143.118
+  ],
+  [
+   "The keeper did nothing.",
+   368,
+   389,
+   0.16895461082458496,
+   100.367
+  ],
+  [
+   "The keeper's actions were nothing more than a routine task, and the end was a complete and utter failure.",
+   384,
+   415,
+   0.675257682800293,
+   135.89
+  ]
+ ],
+ "metrics": [
+  "davros_prefill_device_seconds_total{name=\"Intel(R) AI Boost\"} 0.772489",
+  "davros_prefill_device_chunks_total 15",
+  "davros_prefill_device_rows_total 2509",
+  "davros_prefill_device_declined_rows_total 0"
+ ]
+}

@@ -1,0 +1,132 @@
+{
+ "tag": "a-new2-cpu",
+ "args": [],
+ "start_s": 1.011958122253418,
+ "graphs_s": 1.0119915008544922,
+ "repeat": [
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    0,
+    70
+   ],
+   [
+    " The ship is a 19th century sailing vessel that is a 1",
+    0,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper and he is a very",
+    0,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    0,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    250
+   ],
+   [
+    " The story of a man who is a sailor who goes to sea and finds a",
+    0,
+    295
+   ],
+   [
+    " The story is about a young girl who is a sailor who goes on a voyage",
+    0,
+    340
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    385
+   ]
+  ],
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    64,
+    70
+   ],
+   [
+    " The ship is a 19th century sailing vessel that is a 1",
+    112,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper and he is a very",
+    144,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    192,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    240,
+    250
+   ],
+   [
+    " The story of a man who is a sailor who goes to sea and finds a",
+    288,
+    295
+   ],
+   [
+    " The story is about a young girl who is a sailor who goes on a voyage",
+    336,
+    340
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    384,
+    385
+   ]
+  ]
+ ],
+ "shortlong": {
+  "short": [
+   "Hello! I'm a harbour town. I'm here to help you with your business. What can I do for you",
+   0,
+   105,
+   0.3080449104309082,
+   154.075
+  ],
+  "long": [
+   "The lighthouse keeper, a skilled and dedicated individual, is a key character in the story. He is a rock storm keeper",
+   96,
+   424,
+   0.8270828723907471,
+   651.087
+  ]
+ },
+ "multiturn": [
+  [
+   "The end.",
+   96,
+   367,
+   0.5653460025787354,
+   537.183
+  ],
+  [
+   "The keeper did nothing.",
+   368,
+   389,
+   0.10528159141540527,
+   60.0558
+  ],
+  [
+   "The keeper's actions were nothing more than a routine task, and the end was a complete and utter failure.",
+   384,
+   415,
+   0.2838771343231201,
+   87.69
+  ]
+ ],
+ "metrics": []
+}

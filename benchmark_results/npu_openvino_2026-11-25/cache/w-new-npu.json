@@ -1,0 +1,141 @@
+{
+ "tag": "w-new-npu",
+ "args": [
+  "--device",
+  "openvino",
+  "--metrics"
+ ],
+ "start_s": 1.0441992282867432,
+ "graphs_s": 203.23248863220215,
+ "repeat": [
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    0,
+    70
+   ],
+   [
+    " The ship is a small, sturdy vessel that is used for transporting goods and supplies",
+    0,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper and he is a very",
+    0,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    0,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea and finds",
+    0,
+    250
+   ],
+   [
+    " The story of a man who is a sailor and a fisherman. He is a",
+    0,
+    295
+   ],
+   [
+    " The story is about a young girl who is a sailor who goes on a voyage",
+    0,
+    340
+   ],
+   [
+    " The story of the story of the story of the story of the story of the",
+    0,
+    385
+   ]
+  ],
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    0,
+    70
+   ],
+   [
+    " The ship is a small, sturdy vessel that is used for transporting goods and supplies",
+    0,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper and he is a very",
+    0,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    0,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea and finds",
+    0,
+    250
+   ],
+   [
+    " The story of a man who is a sailor and a fisherman. He is a",
+    256,
+    295
+   ],
+   [
+    " The story is about a young girl who is a sailor who goes on a voyage",
+    256,
+    340
+   ],
+   [
+    " The story of the story of the story of the story of the story of the",
+    256,
+    385
+   ]
+  ]
+ ],
+ "shortlong": {
+  "short": [
+   "Hello! I'm a busy harbour town. I'm here to help you with your business. What can I do for",
+   0,
+   105,
+   0.42624592781066895,
+   25.3608
+  ],
+  "long": [
+   "The lighthouse keeper, a skilled and dedicated individual, is responsible for maintaining the lighthouse's light and ensuring the safety of the",
+   0,
+   424,
+   0.5404374599456787,
+   71.3687
+  ]
+ },
+ "multiturn": [
+  [
+   "The end.",
+   0,
+   367,
+   0.2245018482208252,
+   71.6741
+  ],
+  [
+   "The keeper did nothing.",
+   256,
+   389,
+   0.23825454711914062,
+   45.0586
+  ],
+  [
+   "The keeper's actions were nothing more than a routine task, and the end was a complete and utter failure.",
+   256,
+   415,
+   0.6140177249908447,
+   44.6573
+  ]
+ ],
+ "metrics": [
+  "davros_prefill_device_seconds_total{name=\"Intel(R) AI Boost\"} 1.041591",
+  "davros_prefill_device_chunks_total 26",
+  "davros_prefill_device_rows_total 4060",
+  "davros_prefill_device_declined_rows_total 0"
+ ]
+}

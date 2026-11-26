@@ -116,9 +116,18 @@ what the code does.
   a `--device`) or the rest of its prompt to the device, if at least 32 rows, and the CPU runs
   the step's other rows (decode rows of other requests) at the same time; the device's chunk is
   collected after the CPU's rows. Other jobs' device chunks wait for a later step instead of
-  running on the CPU, so which device computes a prompt's KV depends on the request alone. A
-  request with a LoRA adapter, steering or prompt logprobs, and a preempted job's recompute,
-  stay on the CPU.
+  running on the CPU. A request with a LoRA adapter, steering or prompt logprobs stays on the
+  CPU.
+- **The prefix cache.** A row's bits depend on which device ran it and on the chunk it ran in,
+  so with a prefill device cached KV is reused only up to a multiple of the chunk C: a prompt's
+  chunks start at 0, C, 2C, ... on every run, cold or warm. The block cache gets only blocks a
+  cold run fills the same way (the slot's `canon`: reused aligned blocks, then each whole
+  device chunk in order); a declined chunk, decode rows and a chunk cut short by the pool stop
+  it, and such a job's KV skips the disk store too. A block another request registered first
+  stands in for the slot's own in the chain (a short prompt that shares a long one's opening).
+  A preempted job's prompt recompute runs on the device in the same chunks. `KvKey.dev` (a hash
+  of the module, device, driver line and C) keeps device KV apart from the CPU's in every cache,
+  the disk store included. The cost is reuse below one chunk: measured in the report.
 - **Text.** Greedy text can differ from a CPU-only server's, for two reasons. The larger one is
   the CPU's: its Q8_0 and Q4_0 kernels round each activation to 8 bits before the dot product,
   and the graph does not. On one 256-row SmolLM2-135M Q8_0 chunk the NPU's K and V are within a

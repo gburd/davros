@@ -1,0 +1,141 @@
+{
+ "tag": "a-pre-ov",
+ "args": [
+  "--device",
+  "openvino",
+  "--metrics"
+ ],
+ "start_s": 1.0134315490722656,
+ "graphs_s": 9.014411449432373,
+ "repeat": [
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    0,
+    70
+   ],
+   [
+    " The ship is a small, old ship that has been drifting in the harbor for",
+    0,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper and he is a very",
+    0,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    0,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    250
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    295
+   ],
+   [
+    " The story is about a young girl who is a sailor who goes on a voyage",
+    0,
+    340
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    0,
+    385
+   ]
+  ],
+  [
+   [
+    " The ship is a 19th century sailing ship that was built in the",
+    64,
+    70
+   ],
+   [
+    " The ship is a 19th century sailing vessel that was built for the",
+    112,
+    115
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper. He is a man",
+    144,
+    160
+   ],
+   [
+    " The story is about a man who is a fisherman who goes to the beach to",
+    192,
+    205
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    240,
+    250
+   ],
+   [
+    " The story is about a man who is a sailor who goes to sea to find",
+    288,
+    295
+   ],
+   [
+    " The story of a man who is a fisherman and a sailor. He is a",
+    336,
+    340
+   ],
+   [
+    " The story is about a man who is a lighthouse keeper. He is a man",
+    384,
+    385
+   ]
+  ]
+ ],
+ "shortlong": {
+  "short": [
+   "Hello! I'm a busy professional and I'm not sure how to answer this question. Can you please tell me what",
+   0,
+   105,
+   0.46591734886169434,
+   303.602
+  ],
+  "long": [
+   "The lighthouse keeper, a skilled and dedicated individual, is responsible for maintaining the lighthouse's light and ensuring the safety of the",
+   96,
+   424,
+   0.9417810440063477,
+   738.246
+  ]
+ },
+ "multiturn": [
+  [
+   "The end.",
+   96,
+   367,
+   0.4204678535461426,
+   393.527
+  ],
+  [
+   "The keeper did nothing.",
+   368,
+   389,
+   0.10478496551513672,
+   63.0372
+  ],
+  [
+   "The keeper's actions were nothing more than a routine task, and the end was a complete and utter failure.",
+   384,
+   415,
+   0.28263425827026367,
+   90.0542
+  ]
+ ],
+ "metrics": [
+  "davros_prefill_device_seconds_total{name=\"Intel(R) Core(TM) i7-8850H CPU @ 2.60GHz\"} 5.271600",
+  "davros_prefill_device_chunks_total 15",
+  "davros_prefill_device_rows_total 2509",
+  "davros_prefill_device_declined_rows_total 0"
+ ]
+}
