@@ -148,8 +148,8 @@ static const DvBackendOps *check_module(void *h, const char *path, char *err, si
     }
     DvBackendEntryFn entry;
     memcpy(&entry, &sym, sizeof(entry));   /* object to function pointer, as POSIX allows */
-    char why[256] = "";
-    const DvBackendOps *ops = entry(&g_host, DV_BACKEND_ABI, why, sizeof(why));
+    char why[320] = "";   /* a module's reason (256 at most) and the ABI note */
+    const DvBackendOps *ops = entry(&g_host, DV_BACKEND_ABI, why, 256);
     /* A module built for an older ABI checks for its own and refuses a
      * newer host: offer each older one this host still serves, newest
      * first. A module that refuses every offer says why at each; the
