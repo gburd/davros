@@ -163,7 +163,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | An external KV-cache router; KV block events | 3.25 |
 | OTLP traces | 3.26 |
 | `davros eval` (capability regression harness); context-length speed sweep | 1.8, 1.9 |
-| `--fit-measure`; MoE in `--fit` and `--imatrix-collect` | 5.17 |
+| A routing-fixed MoE measurement; MoE priors fitted per model (`--fit-measure` and MoE in `--fit` done 2026-11-26) | 5.17 |
 | `--isolate-engine` (GPU driver in a child process) | 2.14 (libxtc report 21.5) |
 | Image generation; prefill/decode disaggregation across machines; TPUs; expert parallel | not planned |
 
@@ -961,6 +961,19 @@ and a placement planner decides which device runs which layers and which rows.
 17. **`--fit-measure`:** davros's own per-tensor KL measurement (LookAtMyQuant's protocol) on the
     CPU or GPU, cached next to the source, so the fit mode needs neither a GPU farm nor the
     proxy; also MoE sources and the LDLQ encoder inside `--fit` (5.12 open). (M)
+    (**done 2026-11-26**: `--fit-measure` measures each tensor's KL when quantized alone, per
+    type, on the CPU, saved after every tensor and resumable, keyed by source, text, chunks and a
+    measurement version; on SmolLM2-360M it ranks tensors at Spearman 0.909 against LookAtMyQuant's
+    published numbers, and `--fit` planned from it has 11-24% less KL than from the proxy. MoE
+    sources plan in `--fit` (gate and up experts share a type, experts weighed by router frequency,
+    router F32, shared expert Q6_K or better) and beat llama.cpp's stock mixes on Qwen3-MOE-4x0.6B
+    at Q4_K_M, Q3_K_M and Q2_K size (KL 0.054/0.232/0.718 against 0.061/0.235/0.776) and on
+    TinyMixtral-4x248M; per-expert `--imatrix-collect`; Q5_K/Q3_K/Q2_K and float experts in the
+    fused kernels (4-6 to 90-100 tok/s on those expert types); davros reads Q2_K/Q3_K token
+    embeddings, so it loads its own `--quantize --type Q2_K` MoE output; `--fit-calib` encodes the
+    fit's trellis tensors by block LDLQ (opt-in). Open: a routing-fixed MoE measurement, and MoE
+    priors fitted per model: the dense-fitted prior over-feeds the experts on TinyMixtral at Q2_K
+    (0.138 against 0.121 before the prior fix, still below stock's 0.162).)
 
 Done so far: Vulkan first cut (2026-11-11, `--device vulkan`): dense attention models with
 F32/F16/Q8_0 weights, the whole forward pass on the device behind the batch core, one KV
