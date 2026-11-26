@@ -114,6 +114,7 @@
   6 threads; 9.7 without it).
 - Prevention: a type array that dispatches kernels describes the buffer it sits beside, never the
   file it came from; check every consumer when a loader converts on the way in.
+
 ### 2026-11-25 — RVV kernels sized their register groups for VLEN 128
 
 - The 2026-11-24 RVV kernels picked the LMUL that holds a block at VLEN 128, the RVV minimum
