@@ -26,15 +26,20 @@ double fit_proxy_prior_of(const char *name, int type, int n_layers) {
 double fit_proxy_prior(const char *name, int n_layers) {
     if (strcmp(name, "token_embd.weight") == 0 || strcmp(name, "output.weight") == 0)
         return k_embed_prior;
+    /* A MoE layer's routed (ffn_down_exps) and shared (ffn_down_shexp)
+     * experts take the prior of the projection they hold. */
+    static const char *const suffix[] = { ".", "_exps.", "_shexp." };
     double k = k_role_prior_other;
-    for (size_t i = 0; i < sizeof(k_role_prior) / sizeof(k_role_prior[0]); i++) {
-        char want[48];
-        snprintf(want, sizeof(want), ".%s.", k_role_prior[i].role);
-        if (strstr(name, want)) {
-            k = k_role_prior[i].k;
-            break;
+    int found = 0;
+    for (size_t i = 0; !found && i < sizeof(k_role_prior) / sizeof(k_role_prior[0]); i++)
+        for (size_t s = 0; !found && s < sizeof(suffix) / sizeof(suffix[0]); s++) {
+            char want[48];
+            snprintf(want, sizeof(want), ".%s%s", k_role_prior[i].role, suffix[s]);
+            if (strstr(name, want)) {
+                k = k_role_prior[i].k;
+                found = 1;
+            }
         }
-    }
     int l = -1;
     if (sscanf(name, "blk.%d.", &l) == 1 && n_layers > 0 && l >= 0) {
         int b = l * 8 / n_layers;
