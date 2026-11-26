@@ -14,16 +14,31 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if TN_ARCH_X86
-#include "core/x86_cpuid.h"
-
-/* Display names, one per TN_ISA_* bit in order; lower-case for
- * TN_CPU_DISABLE. */
+/* Display names, one per TN_ISA_* bit in order (TN_CPU_DISABLE matches
+ * them in any case, without dots). */
 static const char *const k_names[TN_ISA_COUNT] = {
     "SSE3", "SSSE3", "SSE4.1", "SSE4.2", "POPCNT", "AVX", "F16C", "FMA", "BMI1", "BMI2",
     "AVX2", "AVX512F", "AVX512DQ", "AVX512CD", "AVX512BW", "AVX512VL", "AVX512VNNI",
     "AVX512VBMI", "AVX512BF16", "AVX512FP16", "AVXVNNI",
 };
+
+const char *tn_isa_names(uint32_t mask, char *buf, int cap) {
+    int len = 0;
+    if (cap <= 0) return buf;
+    buf[0] = '\0';
+    for (int i = 0; i < TN_ISA_COUNT; i++) {
+        if (!(mask & (1u << i))) continue;
+        int w = snprintf(buf + len, (size_t)(cap - len), "%s%s", len ? ", " : "", k_names[i]);
+        if (w < 0 || w >= cap - len) break;
+        len += w;
+    }
+    if (!len) snprintf(buf, (size_t)cap, "none");
+    return buf;
+}
+
+#if TN_ARCH_X86
+#include "core/x86_cpuid.h"
+
 
 /* The AVX-family features need the OS to save the YMM (and for AVX-512 the
  * ZMM and opmask) registers: without that XCR0 state they fault even when
@@ -110,19 +125,6 @@ uint32_t tn_isa_cpu(void) {
     return m;
 }
 
-const char *tn_isa_names(uint32_t mask, char *buf, int cap) {
-    int len = 0;
-    if (cap <= 0) return buf;
-    buf[0] = '\0';
-    for (int i = 0; i < TN_ISA_COUNT; i++) {
-        if (!(mask & (1u << i))) continue;
-        int w = snprintf(buf + len, (size_t)(cap - len), "%s%s", len ? ", " : "", k_names[i]);
-        if (w < 0 || w >= cap - len) break;
-        len += w;
-    }
-    if (!len) snprintf(buf, (size_t)cap, "none");
-    return buf;
-}
 
 int tn_isa_check(char *msg, int cap) {
     uint32_t missing = tn_isa_needed() & ~tn_isa_cpu();
@@ -161,12 +163,6 @@ static void isa_check_at_start(void) { tn_isa_require(); }
 #else /* !TN_ARCH_X86 */
 
 uint32_t tn_isa_cpu(void) { return 0; }
-
-const char *tn_isa_names(uint32_t mask, char *buf, int cap) {
-    (void)mask;
-    if (cap > 0) snprintf(buf, (size_t)cap, "none");
-    return buf;
-}
 
 int tn_isa_check(char *msg, int cap) {
     (void)msg;
