@@ -594,7 +594,7 @@ build/tests/test_q2k_matvec: tests/test_q2k_matvec.c $(LIB_OBJS) $(XTC_LIB)
 # by another davros version, and one built with this tree, next to the test
 # binary that loads them (dv_backend_load looks in the executable's directory
 # first). Same version define as the library objects the test links.
-FAKE_MODS := $(patsubst %,build/tests/davros-fake%.so,abi size id ok old)
+FAKE_MODS := $(patsubst %,build/tests/davros-fake%.so,abi size id ok old oldid)
 build/tests/davros-fake%.so: tests/modules/backend_fake_module.c include/backend/backend.h \
                              include/core/config.h include/core/weights.h include/core/moe_config.h \
                              $(VERSION_STAMP)

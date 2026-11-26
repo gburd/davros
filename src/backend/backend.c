@@ -152,13 +152,21 @@ static const DvBackendOps *check_module(void *h, const char *path, char *err, si
     const DvBackendOps *ops = entry(&g_host, DV_BACKEND_ABI, why, sizeof(why));
     /* A module built for an older ABI checks for its own and refuses a
      * newer host: offer each older one this host still serves, newest
-     * first. The reason kept is the first refusal's. */
+     * first. A module that refuses every offer says why at each; the
+     * reason kept is the first one that is not about the ABI offered
+     * (another build, another struct size), which only a module of that
+     * older ABI can give, else the refusal of this host's own ABI. */
+    int why_abi = !ops;
     for (int a = DV_BACKEND_ABI - 1; !ops && a >= DV_BACKEND_ABI_MIN; a--) {
         DvHost *h = &g_host_at[a - DV_BACKEND_ABI_MIN];
         *h = g_host;
         h->abi = (uint32_t)a;
         char older[256] = "";
         ops = entry(h, (uint32_t)a, older, sizeof(older));
+        if (!ops && why_abi && older[0] && !strstr(older, "backend ABI")) {
+            snprintf(why, sizeof(why), "%s (it is a module of backend ABI %d)", older, a);
+            why_abi = 0;
+        }
     }
     if (!ops) {
         snprintf(err, cap, "%s refused this davros: %s", path,

@@ -11,7 +11,10 @@
  *         table that ends at same_kernel_rows and an entry that accepts
  *         only that ABI, as such a module's dv_host_refused did. Its
  *         device_driver slot holds an op past the table's size, which the
- *         host must not see.
+ *         host must not see;
+ *   oldid: built for DV_BACKEND_ABI_MIN by another davros version: it
+ *         refuses this host's ABI for the ABI, and the older ABI for the
+ *         build, which is the reason the host must report.
  * The size, id and ok modules check the host the way a real module does
  * (dv_host_refused).
  */
@@ -23,10 +26,11 @@
 #define FAKE_id   3
 #define FAKE_ok   4
 #define FAKE_old  5
+#define FAKE_oldid 6
 
 #if FAKE_KIND == FAKE_abi
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI + 1, .name = "fakeabi" };
-#elif FAKE_KIND == FAKE_old
+#elif FAKE_KIND == FAKE_old || FAKE_KIND == FAKE_oldid
 static void past_table(const DvDevice *d, char *buf, size_t cap) {
     (void)d;
     snprintf(buf, cap, "read past the table");
@@ -50,12 +54,18 @@ const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char 
 #if FAKE_KIND == FAKE_abi
     (void)host; (void)abi; (void)err; (void)err_cap; (void)mine;
     return &g_ops;
-#elif FAKE_KIND == FAKE_old
-    (void)mine;
+#elif FAKE_KIND == FAKE_old || FAKE_KIND == FAKE_oldid
     if (abi != DV_BACKEND_ABI_MIN || !host || host->abi != DV_BACKEND_ABI_MIN) {
         snprintf(err, err_cap, "built for backend ABI %d, this davros has %u", DV_BACKEND_ABI_MIN, (unsigned)abi);
         return NULL;
     }
+#if FAKE_KIND == FAKE_oldid
+    if (strcmp(host->build.id, "v0.0.1-other-build") != 0) {
+        snprintf(err, err_cap, "built by davros v0.0.1-other-build, this is davros %s", host->build.id);
+        return NULL;
+    }
+#endif
+    (void)mine;
     return &g_ops;
 #else
 #if FAKE_KIND == FAKE_size

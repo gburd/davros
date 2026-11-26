@@ -10,7 +10,8 @@
  * test-modules/ and sets DAVROS_BACKEND_PATH) are refused with a message
  * naming what differs, and one built with this tree (davros-fakeok.so)
  * loads, as does one of the oldest ABI the host loads (davros-fakeold.so,
- * its missing ops absent). The search skips relative DAVROS_BACKEND_PATH entries and goes on
+ * its missing ops absent); one of that ABI from another build
+ * (davros-fakeoldid.so) is refused naming the build. The search skips relative DAVROS_BACKEND_PATH entries and goes on
  * past a module that does not load or refuses the host. With a model (DAVROS_TEST_MODEL or
  * models/smollm2-q8_0.gguf), a CPU part holding every layer gives the bits
  * of transformer_forward_multi_ex for the same rows, across two steps that
@@ -83,6 +84,16 @@ static void test_loader(void) {
     TEST_ASSERT(old && !dv_op_has(old, device_driver) && strcmp(drv, "unknown") == 0,
                 "its missing device_driver op: unknown");
     TEST_ASSERT(old && dv_device_host_memory(old, NULL) == 0, "its missing device_host_memory op: 0");
+    /* One of that ABI from another build refuses both offers; the reason
+     * reported is the build, not "built for backend ABI <min>". */
+    err[0] = '\0';
+    TEST_ASSERT(dv_backend_load("fakeoldid", err, sizeof(err)) == NULL,
+                "an older-ABI module of another build is refused");
+    printf("  older ABI, other build: %s\n", err);
+    char abi_min[32];
+    snprintf(abi_min, sizeof(abi_min), "backend ABI %d", DV_BACKEND_ABI_MIN);
+    TEST_ASSERT(strstr(err, "v0.0.1-other-build") && strstr(err, abi_min) && !strstr(err, "this davros has"),
+                "the message names the other build");
     TEST_ASSERT(ok && dv_op_has(cpu, device_driver), "this ABI's tables have the op");
 }
 
