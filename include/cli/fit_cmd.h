@@ -20,7 +20,7 @@ typedef struct {
     char budget[128]; /* "auto: 5.21 GB of RAM" or "6.00 GB" */
     const char *target; /* "ram", "vram", "disk" */
     const char *codes;
-    const char *sensitivity; /* "proxy", "lookatmyquant", "lookatmyquant+proxy" */
+    const char *sensitivity; /* "proxy", "measured+proxy", "lookatmyquant", "lookatmyquant+proxy" */
     int approximate; /* LookAtMyQuant options mapped to the nearest K-quant */
     char source[512]; /* the --model the user gave */
     char file[1400]; /* the cached GGUF that runs */

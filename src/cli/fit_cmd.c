@@ -383,10 +383,14 @@ static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const 
                fp->measured, mapped, it->n);
     }
     if (a->fit_sens) {
-        int mapped = 0;
-        if (fit_sens_apply(it, a->fit_sens, &g_info.approximate, &mapped) != 0) goto done;
-        g_info.sensitivity = mapped == it->n ? "lookatmyquant" : "lookatmyquant+proxy";
-        printf("[fit] --fit-sens: %d of %d tensors measured by LookAtMyQuant%s%s\n", mapped, it->n,
+        int mapped = 0, own = 0;
+        if (fit_sens_apply(it, a->fit_sens, &g_info.approximate, &mapped, &own) != 0) goto done;
+        /* davros's own files never cover the embedding or the head. */
+        g_info.sensitivity = own                  ? "measured+proxy"
+                             : mapped == it->n    ? "lookatmyquant"
+                                                  : "lookatmyquant+proxy";
+        printf("[fit] --fit-sens: %d of %d tensors measured by %s%s%s\n", mapped, it->n,
+               own ? "davros --fit-measure" : "LookAtMyQuant",
                g_info.approximate ? " (its codes mapped to the nearest K-quant)" : "",
                mapped < it->n ? "; the rest from the proxy" : "");
     }
@@ -846,7 +850,10 @@ int fit_measure_mode(CliArgs *a, ThreadPool *tp) {
         goto done;
     }
     const char *base = strrchr(a->model_path, '/');
-    MeasureSave ms = { partial, base && base[1] ? base + 1 : a->model_path, &src, NAN };
+    /* The floor of the .partial until this run measures one: a run killed
+     * after its last item's save and before the rename has nothing left to
+     * measure. */
+    MeasureSave ms = { partial, base && base[1] ? base + 1 : a->model_path, &src, set.floor };
     printf("[fit-measure] %d tensors, %d chunks of %d tokens of %s -> %s\n", it.n, src.n_chunks,
            n_ctx, a->fit_measure, out);
     TernaryError e = fit_measure_run(&src, &it, &set, save_partial, measure_progress, &ms, tp);

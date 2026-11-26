@@ -29,8 +29,10 @@
 /* Reads files (a comma-separated list of JSON paths) and sets the loss of
  * every option of every item it can map.  *approx gets 1 when an option was
  * mapped from a LookAtMyQuant code rather than measured as that type.
- * *n_mapped: items the files covered.  0, or -1 with a message. */
-int fit_sens_apply(FitItems *it, const char *files, int *approx, int *n_mapped);
+ * *n_mapped: items the files covered.  *own: 1 when every file is davros's
+ * own (--fit-measure's "method"), so the plan is labelled as measured by
+ * davros rather than by LookAtMyQuant.  0, or -1 with a message. */
+int fit_sens_apply(FitItems *it, const char *files, int *approx, int *n_mapped, int *own);
 
 /* "12.mlp.down_proj" -> "blk.12.ffn_down.weight"; "embed.3" ->
  * "token_embd.weight"; 0, or -1 when the item names no GGUF tensor davros

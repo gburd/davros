@@ -382,17 +382,19 @@ static void test_sens_names(void) {
     const char *js = tn_test_tmp("fit_sens_davros.json");
     FILE *f = fopen(js, "w");
     if (f) {
-        fputs("{\"records\": [{\"item\": \"blk.0.attn_q.weight\", \"option\": \"Q4_0\", "
+        fputs("{\"method\": \"davros --fit-measure\", "
+              "\"records\": [{\"item\": \"blk.0.attn_q.weight\", \"option\": \"Q4_0\", "
               "\"dkl\": 0.25}, {\"item\": \"blk.0.attn_q.weight\", \"option\": \"TR3\", "
               "\"dkl\": 0.5}]}", f);
         fclose(f);
     }
-    int approx = 1, mapped = 0;
+    int approx = 1, mapped = 0, own = 0;
     TEST_ASSERT(path && src_model_open(&m, path) == TN_OK &&
                     fit_items_build(&it, m, "all", FIT_TARGET_DISK, -1) == 0,
                 "items built");
-    TEST_ASSERT(fit_sens_apply(&it, js, &approx, &mapped) == 0 && mapped == 1 && approx == 0,
+    TEST_ASSERT(fit_sens_apply(&it, js, &approx, &mapped, &own) == 0 && mapped == 1 && approx == 0,
                 "a --fit-measure file maps by GGUF name, not approximate");
+    TEST_ASSERT(own, "a --fit-measure file is davros's own measurement");
     double l4 = -1, l3 = -1;
     for (int i = 0; i < it.n; i++)
         if (!strcmp(it.items[i].name, "blk.0.attn_q.weight"))
@@ -401,6 +403,16 @@ static void test_sens_names(void) {
                 if (it.items[i].type[o] == QMIX_TYPE_TR(3)) l3 = it.items[i].opt[o].loss;
             }
     TEST_ASSERT(l4 == 0.25 && l3 == 0.5, "Q4_0's KL stands in for Q4_K; TR3 is its own");
+    /* LookAtMyQuant's files carry no davros "method". */
+    const char *lj = tn_test_tmp("fit_sens_lamq.json");
+    f = fopen(lj, "w");
+    if (f) {
+        fputs("{\"records\": [{\"item\": \"0.self_attn.q_proj\", \"option\": \"Q4_K\", "
+              "\"dkl\": 0.25}]}", f);
+        fclose(f);
+    }
+    TEST_ASSERT(fit_sens_apply(&it, lj, &approx, &mapped, &own) == 0 && mapped == 1 && !own,
+                "a LookAtMyQuant file is not davros's own");
     fit_items_free(&it);
     src_model_close(m);
 }

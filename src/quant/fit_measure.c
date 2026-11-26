@@ -84,8 +84,11 @@ static void type_label(int type, char *out, size_t cap) {
         snprintf(out, cap, "%s", gguf_type_name((GGUFType)type));
 }
 
+#define FM_FLOOR_KEY "kl floor (nothing quantized)"
+
 int fit_measure_load(FitMeasureSet *out, const char *path) {
     memset(out, 0, sizeof(*out));
+    out->floor = NAN;
     size_t len = 0;
     char *text = tn_read_text_file(path, (size_t)512 << 20, &len);
     if (!text) return -1;
@@ -93,6 +96,8 @@ int fit_measure_load(FitMeasureSet *out, const char *path) {
     free(text);
     const JsonValue *recs = v ? json_value_get(v, "records") : NULL;
     int rc = recs && recs->type == JV_ARR ? 0 : -1;
+    const JsonValue *fl = v ? json_value_get(v, FM_FLOOR_KEY) : NULL;
+    if (fl && fl->type == JV_NUM) out->floor = strtod(fl->s, NULL);
     for (int k = 0; rc == 0 && k < recs->n; k++) {
         const JsonValue *item = json_value_get(&recs->v[k], "item");
         const JsonValue *opt = json_value_get(&recs->v[k], "option");
@@ -126,7 +131,7 @@ int fit_measure_save(const FitMeasureSet *s, const char *path, const char *model
     jb_raw(&jb, ",");
     jb_int(&jb, src->n_ctx);
     jb_raw(&jb, "],");
-    jb_key(&jb, "kl floor (nothing quantized)");
+    jb_key(&jb, FM_FLOOR_KEY);
     jb_num(&jb, floor);
     jb_raw(&jb, ",");
     jb_key(&jb, "records");
@@ -608,7 +613,6 @@ TernaryError fit_measure_run(const FitMeasureSource *src, const FitItems *it, Fi
     for (int i = 0; e == TN_OK && i < it->n; i++) {
         const FitItem *x = &it->items[i];
         if (!fit_measure_item_ok(x->name) || set_has_item(set, x->name)) continue;
-        if (src->abort && atomic_load(src->abort)) break;
         double kl[FIT_MAX_OPTIONS];
         for (int o = 0; e == TN_OK && o < x->n_opt; o++) {
             kl[o] = 0;

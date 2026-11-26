@@ -7,7 +7,8 @@
  *   - one tensor's KL falls as its type widens (Q2_K > Q4_K > Q8_0 > 0),
  *     the swapped weights are restored after each option, and a second run
  *     over items already measured adds nothing (a resumed run);
- *   - the records round-trip through a file and set the fit items' losses.
+ *   - the records and the floor round-trip through a file, and the records
+ *     set the fit items' losses.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -139,6 +140,8 @@ static void test_measure_model(void) {
                            ? rec(&back, "blk.3.ffn_down.weight", GGUF_TYPE_Q4_K)
                            : -1;
     TEST_ASSERT(fabs(q4b - q4) <= 1e-8 * q4, "the records round-trip (9 digits)");
+    /* The floor too: a resume with nothing left to measure writes it back. */
+    TEST_ASSERT(fabs(back.floor - floor) <= 1e-5 * fabs(floor), "the floor round-trips");
     int mapped = 0;
     fit_measure_apply(&all, &back, &mapped);
     double l4 = -1;

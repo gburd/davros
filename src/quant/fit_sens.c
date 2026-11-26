@@ -169,7 +169,7 @@ static void add_record(const FitItems *it, SensRow *rows, const JsonValue *r, in
     *approx |= a;
 }
 
-static int read_file(const FitItems *it, SensRow *rows, const char *path, int *approx) {
+static int read_file(const FitItems *it, SensRow *rows, const char *path, int *approx, int *own) {
     size_t len = 0;
     char *text = tn_read_text_file(path, (size_t)512 << 20, &len);
     if (!text) {
@@ -186,21 +186,23 @@ static int read_file(const FitItems *it, SensRow *rows, const char *path, int *a
         json_value_free(v);
         return -1;
     }
+    *own &= json_value_is_str(json_value_get(v, "method"), "davros --fit-measure");
     for (int k = 0; k < recs->n; k++)
         if (recs->v[k].type == JV_OBJ) add_record(it, rows, &recs->v[k], approx);
     json_value_free(v);
     return 0;
 }
 
-int fit_sens_apply(FitItems *it, const char *files, int *approx, int *n_mapped) {
+int fit_sens_apply(FitItems *it, const char *files, int *approx, int *n_mapped, int *own) {
     *approx = 0;
     *n_mapped = 0;
+    *own = 1;
     SensRow *rows = calloc((size_t)(it->n ? it->n : 1), sizeof(SensRow));
     char *list = strdup(files);
     int rc = rows && list ? 0 : -1;
     for (char *save = NULL, *p = list ? strtok_r(list, ",", &save) : NULL; p && rc == 0;
          p = strtok_r(NULL, ",", &save))
-        rc = read_file(it, rows, p, approx);
+        rc = read_file(it, rows, p, approx, own);
     for (int i = 0; rc == 0 && i < it->n; i++) {
         int any = 0;
         for (int t = 0; t < SENS_SLOTS; t++) any |= rows[i].have[t];

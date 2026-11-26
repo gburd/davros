@@ -43,8 +43,6 @@
 #include "quant/imatrix.h"
 #include "threading/thread_pool.h"
 
-#include <stdatomic.h>
-
 /* Bump when the quantizers or the forward pass change what a measurement
  * holds: measurement files carry it in their name (cli/fit_cmd.c), so old
  * ones stop matching.  It is not FIT_QUANT_VERSION, which also moves with
@@ -63,7 +61,6 @@ typedef struct {
     const ImatSet *im;      /* importance weights for the quantizers; NULL for none */
     const int *tokens;      /* n_chunks * n_ctx */
     int n_ctx, n_chunks, bos;
-    const atomic_int *abort; /* non-NULL: stop between items when it reads non-zero */
 } FitMeasureSource;
 
 /* 1 when src can be measured: the batched CPU forward runs it (dense and GQA
@@ -80,13 +77,15 @@ typedef struct {
 typedef struct {
     FitMeasureRec *r;
     int n, cap;
+    double floor; /* the file's "kl floor", for fit_measure_load */
 } FitMeasureSet;
 
 void fit_measure_set_free(FitMeasureSet *s);
 
 /* The records of a measurement file (davros's or LookAtMyQuant's shape;
- * records with an option name davros does not know are skipped).  0, -1
- * when the file cannot be read (*out is then empty). */
+ * records with an option name davros does not know are skipped), and its
+ * KL floor (NAN when the file has none).  0, -1 when the file cannot be
+ * read (*out is then empty). */
 int fit_measure_load(FitMeasureSet *out, const char *path);
 
 /* Writes s as a measurement file through a temp name and a rename; header
@@ -105,8 +104,7 @@ typedef void (*FitMeasureProgress)(int done, int total, const char *item, double
  * (measurable items only: see the header comment), appending to *set and
  * calling save(set) after each item.  A record for every option of an item
  * is written together, so an item is either complete or absent.  TN_OK,
- * TN_ERR_UNSUPPORTED, TN_ERR_OOM or the forward pass's error; on abort
- * TN_OK with the items done so far. */
+ * TN_ERR_UNSUPPORTED, TN_ERR_OOM or the forward pass's error. */
 TernaryError fit_measure_run(const FitMeasureSource *src, const FitItems *it, FitMeasureSet *set,
                              int (*save)(const FitMeasureSet *set, double floor, void *user),
                              FitMeasureProgress progress, void *user, ThreadPool *tp);
