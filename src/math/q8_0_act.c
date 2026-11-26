@@ -431,6 +431,34 @@ float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
 }
 
 /* ── Q8_0 ─────────────────────────────────────────────────────────────────── */
+/* fmaf(a, b, c), correctly rounded, for builds without the FMA
+ * instruction (glibc's fmaf there is a software routine of ~40 ns, 2026-11-26
+ * on a Xeon E5 v2: more than the block's 32 multiply-adds).  The product of
+ * two floats is exact in a double; the sum p + c is formed with its rounding
+ * error (TwoSum), and when that error is not zero the sum's last bit is set
+ * (round to odd), so the one rounding to float gives fmaf's bits. */
+static inline float q8a_fmaf(float a, float b, float c) {
+#if defined(__FMA__) || TN_HAS_NEON || TN_ARCH_RISCV
+    return fmaf(a, b, c);
+#else
+    const double p = (double)a * (double)b, cd = (double)c;
+    const double s = p + cd;
+    const double t = s - p;
+    const double err = (p - (s - t)) + (cd - t);
+    uint64_t bits;
+    memcpy(&bits, &s, sizeof(bits));
+    /* err > 0 || err < 0, not err != 0: false for a NaN (an inf input). */
+    if ((err > 0.0 || err < 0.0) && !(bits & 1u)) {
+        /* s is even: moving it toward the exact sum by one ulp makes it odd. */
+        bits = (err > 0.0) == (s > 0.0) ? bits + 1u : bits - 1u;
+        double so;
+        memcpy(&so, &bits, sizeof(so));
+        return (float)so;
+    }
+    return (float)s;
+#endif
+}
+
 /* Block-exact (2026-11-14): sum over blocks, in order, of
  * fmaf(dw * da, (float)isum, acc), with isum the exact int32 dot of the
  * block. The 4x4 tile, the AMX tile (q8_0_amx.c) and the scalar path give
@@ -467,7 +495,7 @@ float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
         int32_t si = 0;
         for (int j = 0; j < TN_Q8_0_BLOCK; j++) si += qw[j] * a[b].qs[j];
 #  endif
-        acc = fmaf(q8a_f16(blk) * a[b].d, (float)si, acc);
+        acc = q8a_fmaf(q8a_f16(blk) * a[b].d, (float)si, acc);
     }
 #endif
     (void)vnni;

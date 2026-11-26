@@ -182,6 +182,47 @@ static double ref_dot(int type, const uint8_t *row, const TnQ8_0ActBlock *a, int
     return sum;
 }
 
+/* The Q8_0 row dot's float steps are fixed: per block, in order,
+ * acc = fmaf(dw * da, (float)isum, acc).  Every kernel (AVX2, VNNI, AMX, NEON,
+ * RVV, scalar) keeps them, and on a CPU without FMA the scalar path forms
+ * the fused multiply-add itself (2026-11-26): it must give libm's bits. */
+static void test_q8_0_dot_is_block_fmaf(void) {
+    const int n = 4096, d = 32, nb = n / 32;
+    const int vnni = tn_q8_0_act_vnni_ok();
+    size_t rb;
+    uint8_t *w = make_weights(GGUF_TYPE_Q8_0, n, d, 1, &rb);
+    float *x = (float *)malloc(sizeof(float) * (size_t)n);
+    TnQ8_0ActBlock *acts = (TnQ8_0ActBlock *)malloc(sizeof(TnQ8_0ActBlock) * (size_t)nb);
+    int bad = 0;
+    for (int trial = 0; trial < 8 && !bad; trial++) {
+        /* Mixed scales and signs, so the running sum cancels and the
+         * fused and the unfused forms differ in the last bit. */
+        for (int i = 0; i < n; i++)
+            x[i] = (float)((int)(rnd() % 20001) - 10000) / (i % 7 == 0 ? 3.0f : 977.0f);
+        tn_quantize_q8_0_act(acts, x, nb);
+        for (int r = 0; r < d && !bad; r++) {
+            const uint8_t *row = w + (size_t)r * rb;
+            float want = 0.0f;
+            for (int b = 0; b < nb; b++) {
+                const uint8_t *blk = row + (size_t)b * 34;
+                uint16_t h; memcpy(&h, blk, 2);
+                int32_t si = 0;
+                for (int j = 0; j < 32; j++) si += (int8_t)blk[2 + j] * acts[b].qs[j];
+                want = fmaf(tn_f16_to_f32(h) * acts[b].d, (float)si, want);
+            }
+            const float got = tn_dot_q8_0_q8_0(row, acts, nb, vnni);
+            if (memcmp(&got, &want, sizeof(got)) != 0) {
+                printf("    row %d: %.9g, block fmaf %.9g\n", r, got, want);
+                bad = 1;
+            }
+        }
+    }
+    free(acts);
+    free(x);
+    free(w);
+    TEST_ASSERT(!bad, "Q8_0 row dot == per-block fmaf, bit for bit");
+}
+
 static void test_row_dots_match_reference(void) {
     static const int types[] = { GGUF_TYPE_Q8_0, GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_1,
                                  GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1 };
@@ -228,6 +269,7 @@ static void test_row_dots_match_reference(void) {
 
 int main(void) {
     RUN_TEST(test_row_dots_match_reference);
+    RUN_TEST(test_q8_0_dot_is_block_fmaf);
     RUN_TEST(test_q8_0_tokens_bit_identical);
     RUN_TEST(test_q8_0_multi_bit_identical);
     RUN_TEST(test_q5_tokens_bit_identical);
