@@ -9,9 +9,11 @@
  * tn_cpu_use_rvv(), so a binary built here still runs on an RV64GC core
  * without vectors.
  *
- * The code is vector-length agnostic: every loop asks vsetvl for its length,
- * and the 32-byte groups of Q8_0 and Q4_K use LMUL=2 so they fit in one
- * register group at VLEN=128 (the RVV 1.0 minimum for application cores).
+ * The code is vector-length agnostic for VLEN >= 128 (the V extension's
+ * minimum; Zve* cores with less are not supported): every loop asks vsetvl
+ * for its length, each dot runs at the smallest LMUL its data fills at
+ * VLEN 256, and a 32-byte group that does not fit one register group at
+ * VLEN 128 runs as two strips there.
  * Integer partial sums are exact (widening multiplies into i16, widening
  * multiply-accumulates or reductions into i32), so the integer dots
  * reproduce the scalar kernels' integer sums and, with the same float
@@ -33,6 +35,9 @@
  * fifth bit of element j is bit j of the 32-bit qh, loaded straight into a
  * mask register.  The two halves multiply their activations into i16 and
  * widening reductions give the scalar path's exact int32 block sum.
+ *
+ * NB: a test of these dots needs rows longer than RVV_CHUNK blocks, or a
+ * bug in the second chunk's float updates goes unseen (a Q6_K one did).
  *
  * The block sums of RVV_CHUNK blocks go to memory (vse32) and the float
  * update, q8_0_act.c's expression in its block order, runs over them

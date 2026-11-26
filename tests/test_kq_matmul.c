@@ -162,9 +162,11 @@ static void test_rvv_block_dots(void) {
         for (int i = 0; i < 32; i++) qh[i] = (uint8_t)(rng_float(&r) * 256.0f);
         for (int i = 0; i < 128; i++) qs[i] = (uint8_t)(rng_float(&r) * 256.0f);
         for (int i = 0; i < 8; i++) sc[i] = it % 2 ? 63 : (uint8_t)(rng_float(&r) * 64.0f);
-        for (int i = 0; i < 16; i++) s[i] = it % 2 ? (i % 2 ? 31 : -32) : (int)(rng_float(&r) * 64.0f) - 32;
+        for (int i = 0; i < 16; i++)
+            s[i] = it % 2 ? (i % 2 ? 31 : -32) : (int)(rng_float(&r) * 64.0f) - 32;
         for (int i = 0; i < 256; i++)
-            a[i] = it % 4 == 1 ? (int8_t)(i % 3 ? 127 : -127) : (int8_t)(rng_float(&r) * 255.0f - 127.0f);
+            a[i] = it % 4 == 1 ? (int8_t)(i % 3 ? 127 : -127)
+                               : (int8_t)(rng_float(&r) * 255.0f - 127.0f);
         ok5 &= tn_rvv_q5k_block_dot(qh, qs, sc, a) == ref_q5k_block(qh, qs, sc, a);
         ok3 &= tn_rvv_q2plane_block_dot(qs, qh, s, a) == ref_q2plane_block(qs, qh, s, a);
         ok2 &= tn_rvv_q2plane_block_dot(qs, NULL, s, a) == ref_q2plane_block(qs, NULL, s, a);

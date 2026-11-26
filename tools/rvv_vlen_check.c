@@ -240,7 +240,7 @@ static float ref_q6k_row(const uint8_t *row, const TnQ8KActBlock *acts, int nb) 
 
 /* Rows of 3 blocks; one activation block has scale 0 (Q4_K skips it). */
 static void check_q4k_q6k(void) {
-    enum { KB = 3 };
+    enum { KB = 11 };   /* past one RVV_CHUNK of eight blocks */
     static uint8_t r4[KB * 144], r6[KB * 210];
     static TnQ8KActBlock act[KB];
     for (int it = 0; it < 30; it++) {

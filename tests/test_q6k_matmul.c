@@ -28,7 +28,8 @@ static void make_block(uint8_t *blk, unsigned long long *r) {
 
 static void test_row_dot(void) {
     unsigned long long r; rng_seed(&r, 606);
-    for (int nb = 1; nb <= 6; nb++) {
+    /* 17 blocks: past two RVV_CHUNKs of eight, whose float updates run per chunk. */
+    for (int nb = 1; nb <= 17; nb += nb < 6 ? 1 : 11) {
         int n = nb * 256;
         uint8_t *row = (uint8_t *)malloc((size_t)nb * TN_Q6K_BYTES);
         for (int b = 0; b < nb; b++) make_block(row + (size_t)b * TN_Q6K_BYTES, &r);
