@@ -13,7 +13,8 @@
 #     coordinator that went silent past --client-timeout and serves the next;
 #     SIGTERM drains it and it exits 0; a coordinator stopped (SIGSTOP) or
 #     lost without a FIN (nft drop in a network namespace) is dropped by
-#     --client-timeout or TCP keepalive, and the next coordinator's start-up
+#     --client-timeout or TCP keepalive, and one whose ACKs of a reply are
+#     lost by the TCP user timeout, and the next coordinator's start-up
 #     connect retries past "Busy" within --remote-retry-s (2026-11-25), also
 #     when that window ends as the worker's --client-timeout frees it, and by
 #     default for longer than the worker's default --client-timeout
@@ -36,9 +37,10 @@ MODEL="${1:?usage: e2e_remote_layers.sh <model.gguf>}"
 BIN="./davros"
 PORT=$((25000 + $$ % 10000))
 TMP=$(mktemp -d)
-n_pass=0; n_fail=0
+n_pass=0; n_fail=0; n_skip=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+skip() { echo "  [SKIP] $1"; n_skip=$((n_skip + 1)); }
 WORKER_PID=; SERVER_PID=
 cleanup() { [ -n "$WORKER_PID" ] && kill -9 "$WORKER_PID" 2>/dev/null
             [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
@@ -127,6 +129,53 @@ if [ -n "${E2E_RL_POWERLOSS:-}" ]; then
         echo "POWERLOSS FAIL rc=$rc $(tail -c 300 "$TMP/after_lost.out")"
     fi
     echo "served after $ms ms"
+    # The reply is delivered but no ACK reaches the worker (nft drops the
+    # coordinator's pure ACKs): keepalive sends no probe while data is
+    # unacknowledged, so only TCP_USER_TIMEOUT frees the slot, in about
+    # 10 s (review F4, 2026-11-26: the power-loss case above passes
+    # without it). A fake coordinator sends one FORWARD and polls the slot.
+    python3 - "$PORT" <<'PY'
+import socket, struct, subprocess, sys, time
+MAGIC = 0x31545644
+port = int(sys.argv[1])
+
+def frame(t, payload=b""):
+    return struct.pack("<IIiI", MAGIC, t, 0, len(payload) // 4) + payload
+
+def recv_n(s, n):
+    b = b""
+    while len(b) < n:
+        c = s.recv(n - len(b))
+        if not c:
+            raise ConnectionError("EOF")
+        b += c
+    return b
+
+def info(s):   # (frame type, INFO fields): type 1 = served, 3 = refused (Busy)
+    s.sendall(frame(1))
+    m, t, arg, cnt = struct.unpack("<IIiI", recv_n(s, 16))
+    return t, struct.unpack("<%di" % cnt, recv_n(s, 4 * cnt))
+
+def slot_free():
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as p:
+            return info(p)[0] == 1
+    except OSError:
+        return False
+
+s = socket.create_connection(("127.0.0.1", port))
+dim = info(s)[1][1]
+cport = s.getsockname()[1]
+for r in ("add table inet e2eack", "add chain inet e2eack out { type filter hook output priority 0; }",
+          "add rule inet e2eack out tcp sport %d ip length le 64 drop" % cport):
+    subprocess.run(["nft"] + r.split(), check=True)
+t0 = time.time()
+s.sendall(frame(2, struct.pack("<%df" % (dim + 1), *([0.01] * dim + [0.0]))))
+while time.time() - t0 < 20 and not slot_free():
+    time.sleep(0.5)
+took = time.time() - t0
+print("USERTIMEOUT %s: slot free after %.1f s" % ("PASS" if took < 15 else "FAIL", took))
+PY
     exit 0
 fi
 
@@ -226,16 +275,33 @@ else
 fi
 # The same with the coordinator's host gone (no FIN, no ACK: power loss), in
 # a network namespace where nft drops its connection: TCP keepalive frees
-# the slot in about 10 s although --client-timeout is 60.
-if unshare -rn true 2>/dev/null && command -v nft > /dev/null && command -v ss > /dev/null; then
-    out=$(E2E_RL_POWERLOSS=1 unshare -rn bash "$0" "$MODEL" 2>&1)
+# the slot in about 10 s although --client-timeout is 60. Where unprivileged
+# user namespaces are blocked (Ubuntu 24.04's AppArmor), passwordless sudo
+# makes the namespace and setpriv runs the case as this user with only
+# CAP_NET_ADMIN (HOME kept: without it davros starts first-run calibration).
+NS=()
+if unshare -rn true 2>/dev/null; then
+    NS=(unshare -rn)
+elif sudo -n true 2>/dev/null && command -v setpriv > /dev/null; then
+    NS=(sudo -n env HOME="$HOME" USER="$USER" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" unshare -n
+        setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups
+        --inh-caps=+net_admin --ambient-caps=+net_admin)
+fi
+if [ ${#NS[@]} -gt 0 ] && command -v nft > /dev/null && command -v ss > /dev/null; then
+    out=$("${NS[@]}" env E2E_RL_POWERLOSS=1 bash "$0" "$MODEL" 2>&1)
     if echo "$out" | grep -q '^POWERLOSS PASS'; then
-        pass "a coordinator lost without a FIN: keepalive frees the worker ($(echo "$out" | tail -1))"
+        pass "a coordinator lost without a FIN: keepalive frees the worker ($(echo "$out" | grep '^served after'))"
     else
-        fail "coordinator lost without a FIN: $(echo "$out" | tail -c 400)"
+        fail "coordinator lost without a FIN: $(echo "$out" | grep -v '^USERTIMEOUT' | tail -c 400)"
+    fi
+    if echo "$out" | grep -q '^USERTIMEOUT PASS'; then
+        pass "a reply whose ACKs are lost: the user timeout frees the worker ($(echo "$out" | grep -o 'slot free.*'))"
+    else
+        fail "ACKs of a reply lost: $(echo "$out" | grep '^USERTIMEOUT' || echo "$out" | tail -c 400)"
     fi
 else
-    echo "  [SKIP] keepalive case: needs unshare -rn, nft and ss"
+    skip "keepalive case: needs unshare -rn (or sudo -n and setpriv), nft and ss"
+    skip "user-timeout case: the same"
 fi
 
 # Perplexity: kill the worker after the second chunk.
@@ -461,5 +527,5 @@ for s in false true; do
 done
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 echo
-echo "=== $n_pass passed, $n_fail failed ==="
+echo "=== $n_pass passed, $n_fail failed$([ "$n_skip" -gt 0 ] && echo ", $n_skip skipped") ==="
 [ "$n_fail" = 0 ]
