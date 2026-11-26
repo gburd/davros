@@ -30,6 +30,14 @@
 #if TN_HAS_AVX2 || defined(__F16C__)
 #  include <immintrin.h>
 #endif
+/* Below AVX2, x86-64 builds with SSSE3 (the x86-64-v2 baseline has it) run
+ * the Q8_0 dots 16 bytes at a time: same sign trick, same int32 sums. */
+#if !TN_HAS_AVX2 && defined(__SSSE3__)
+#  include <tmmintrin.h>
+#  define Q8A_SSSE3 1
+#else
+#  define Q8A_SSSE3 0
+#endif
 #include "math/neon_dot.h"
 
 #define Q4_0_BYTES 18
@@ -107,6 +115,29 @@ int tn_q8_0_act_vnni_ok(void) {
 #endif
 }
 
+#if Q8A_SSSE3
+/* The exact int32 dot of 32 signed weight bytes with 32 activation bytes,
+ * as the AVX2 kernel forms it: |w| times sign(w) * a, in 16-byte halves. */
+static inline __m128i q8a_ssse3_dot16(__m128i w, __m128i a) {
+    const __m128i p = _mm_maddubs_epi16(_mm_sign_epi8(w, w), _mm_sign_epi8(a, w));
+    return _mm_madd_epi16(p, _mm_set1_epi16(1));
+}
+
+static inline int32_t q8a_ssse3_hsum(__m128i v) {
+    v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0x4E));
+    v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0xB1));
+    return _mm_cvtsi128_si32(v);
+}
+
+static inline int32_t q8a_ssse3_dot32(const int8_t *w, const int8_t *a) {
+    const __m128i s = _mm_add_epi32(
+        q8a_ssse3_dot16(_mm_loadu_si128((const __m128i *)w), _mm_loadu_si128((const __m128i *)a)),
+        q8a_ssse3_dot16(_mm_loadu_si128((const __m128i *)(w + 16)),
+                        _mm_loadu_si128((const __m128i *)(a + 16))));
+    return q8a_ssse3_hsum(s);
+}
+#endif
+
 /* ── Activation quantization ─────────────────────────────────────────────── */
 
 void tn_quantize_q8_0_act(TnQ8_0ActBlock *out, const float *x, int n_blocks) {
@@ -144,6 +175,34 @@ void tn_quantize_q8_0_act(TnQ8_0ActBlock *out, const float *x, int n_blocks) {
         _mm256_storeu_si256((__m256i *)o->qs, p);
         o->d = d;
         o->s = d * (float)sum;
+#elif Q8A_SSSE3
+        /* The scalar path below, four lanes at a time: cvtps rounds to
+         * nearest even as nearbyintf does, and |x * id| <= 127 needs no
+         * clamp. */
+        const __m128 sign = _mm_set1_ps(-0.0f);
+        __m128 v[8], m = _mm_setzero_ps();
+        for (int k = 0; k < 8; k++) {
+            v[k] = _mm_loadu_ps(xb + 4 * k);
+            m = _mm_max_ps(m, _mm_andnot_ps(sign, v[k]));
+        }
+        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+        const float amax = _mm_cvtss_f32(m);
+        const float d  = amax / 127.0f;
+        const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const __m128 vid = _mm_set1_ps(id);
+        __m128i q[8], isum = _mm_setzero_si128();
+        for (int k = 0; k < 8; k++) {
+            q[k] = _mm_cvtps_epi32(_mm_mul_ps(v[k], vid));
+            isum = _mm_add_epi32(isum, q[k]);
+        }
+        for (int h = 0; h < 2; h++) {
+            const __m128i lo = _mm_packs_epi32(q[4 * h], q[4 * h + 1]);
+            const __m128i hi = _mm_packs_epi32(q[4 * h + 2], q[4 * h + 3]);
+            _mm_storeu_si128((__m128i *)(o->qs + 16 * h), _mm_packs_epi16(lo, hi));
+        }
+        o->d = d;
+        o->s = d * (float)q8a_ssse3_hsum(isum);
 #else
         float amax = 0.0f;
         for (int i = 0; i < TN_Q8_0_BLOCK; i++) {
@@ -491,6 +550,8 @@ float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
         const int8_t *qw = (const int8_t *)(blk + 2);
 #  if TN_HAS_NEON
         const int32_t si = q8a_neon_dot32(vld1q_s8(qw), vld1q_s8(qw + 16), a[b].qs);
+#  elif Q8A_SSSE3
+        const int32_t si = q8a_ssse3_dot32(qw, a[b].qs);
 #  else
         int32_t si = 0;
         for (int j = 0; j < TN_Q8_0_BLOCK; j++) si += qw[j] * a[b].qs[j];
@@ -542,12 +603,39 @@ static void q8_0_rows4(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBlo
     (void)vnni;
     _mm_storeu_ps(out, acc);
 }
+#elif Q8A_SSSE3
+/* The SSSE3 form of the four-row dot: the activation block is loaded once
+ * for the four rows, their int32 sums are reduced together, and each row's
+ * sum is scaled with the block fmaf, so every row keeps
+ * tn_dot_q8_0_q8_0's bits. */
+static void q8_0_rows4(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBlock *a,
+                       int nb, int vnni, float *out) {
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    (void)vnni;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *bk = row0 + (size_t)b * Q8_0_BYTES;
+        const __m128i a0 = _mm_loadu_si128((const __m128i *)a[b].qs);
+        const __m128i a1 = _mm_loadu_si128((const __m128i *)(a[b].qs + 16));
+        __m128i p[4];
+        for (int r = 0; r < 4; r++) {
+            const uint8_t *w = bk + (size_t)r * row_bytes + 2;
+            p[r] = _mm_add_epi32(q8a_ssse3_dot16(_mm_loadu_si128((const __m128i *)w), a0),
+                                 q8a_ssse3_dot16(_mm_loadu_si128((const __m128i *)(w + 16)), a1));
+        }
+        int32_t s[4];
+        _mm_storeu_si128((__m128i *)s, _mm_hadd_epi32(_mm_hadd_epi32(p[0], p[1]),
+                                                      _mm_hadd_epi32(p[2], p[3])));
+        for (int r = 0; r < 4; r++)
+            acc[r] = q8a_fmaf(q8a_f16(bk + (size_t)r * row_bytes) * a[b].d, (float)s[r], acc[r]);
+    }
+    memcpy(out, acc, sizeof(acc));
+}
 #endif
 
 static void q8a_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const Q8AArgs *a = (const Q8AArgs *)arg;
-#if TN_HAS_AVX2
+#if TN_HAS_AVX2 || Q8A_SSSE3
     if (a->type == GGUF_TYPE_Q8_0)
         for (; start + 4 <= end; start += 4)
             q8_0_rows4(a->w + (size_t)start * a->row_bytes, a->row_bytes, a->acts,

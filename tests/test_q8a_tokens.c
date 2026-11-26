@@ -223,6 +223,44 @@ static void test_q8_0_dot_is_block_fmaf(void) {
     TEST_ASSERT(!bad, "Q8_0 row dot == per-block fmaf, bit for bit");
 }
 
+/* tn_quantize_q8_0_act against its definition: d = amax / 127, q =
+ * nearbyint(x * 127 / amax), s = d * sum(q).  Every SIMD form must give the
+ * scalar bits (the AVX2 one and, below AVX2, the SSSE3 one, 2026-11-26),
+ * including values that land halfway between two integers. */
+static void test_quantize_act_matches_scalar(void) {
+    enum { NB = 64 };
+    float x[NB * 32];
+    for (int i = 0; i < NB * 32; i++) x[i] = (float)((int)(rnd() % 20001) - 10000) / 77.0f;
+    for (int i = 0; i < 32; i++) x[i] = (float)(i - 16) * 0.5f;   /* q = 127 * k / 16: no halves */
+    for (int i = 0; i < 32; i++) x[32 + i] = (i == 0) ? 127.0f : (float)i + 0.5f; /* halves */
+    for (int i = 0; i < 32; i++) x[64 + i] = 0.0f;                  /* amax 0 */
+    TnQ8_0ActBlock got[NB];
+    tn_quantize_q8_0_act(got, x, NB);
+    int bad = 0;
+    for (int b = 0; b < NB && !bad; b++) {
+        const float *xb = x + 32 * b;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; i++) amax = fabsf(xb[i]) > amax ? fabsf(xb[i]) : amax;
+        const float d = amax / 127.0f, id = amax > 0.0f ? 127.0f / amax : 0.0f;
+        int sum = 0;
+        for (int i = 0; i < 32; i++) {
+            int q = (int)nearbyintf(xb[i] * id);
+            q = q > 127 ? 127 : q < -127 ? -127 : q;
+            sum += q;
+            if (got[b].qs[i] != q) {
+                printf("    block %d [%d]: %d, want %d\n", b, i, got[b].qs[i], q);
+                bad = 1;
+            }
+        }
+        const float s = d * (float)sum;
+        if (memcmp(&got[b].d, &d, sizeof(d)) != 0 || memcmp(&got[b].s, &s, sizeof(s)) != 0) {
+            printf("    block %d: d %.9g s %.9g, want %.9g %.9g\n", b, got[b].d, got[b].s, d, s);
+            bad = 1;
+        }
+    }
+    TEST_ASSERT(!bad, "tn_quantize_q8_0_act == its scalar definition, bit for bit");
+}
+
 static void test_row_dots_match_reference(void) {
     static const int types[] = { GGUF_TYPE_Q8_0, GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_1,
                                  GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1 };
@@ -269,6 +307,7 @@ static void test_row_dots_match_reference(void) {
 
 int main(void) {
     RUN_TEST(test_row_dots_match_reference);
+    RUN_TEST(test_quantize_act_matches_scalar);
     RUN_TEST(test_q8_0_dot_is_block_fmaf);
     RUN_TEST(test_q8_0_tokens_bit_identical);
     RUN_TEST(test_q8_0_multi_bit_identical);
