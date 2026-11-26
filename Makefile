@@ -493,10 +493,10 @@ build/math/ternary_matmul_packed_vnni256.o: src/math/ternary_matmul_packed_vnni2
 # So the bulk can compile at a portable baseline (DIST_MARCH) while AVX2 /
 # AVX-512 / VNNI still light up at runtime, each SIMD kernel TU carries its own
 # ISA flag here. The ops behind simd_dispatch's function pointers (ternary
-# matmul, rmsnorm, softmax, elementwise, unpack, KV int4) are chosen by cpu->*
-# checks, so they are only CALLED where supported: their TUs always get the
-# AVX2 / AVX-512 flags. These flags are additive and harmless under
-# -march=native.
+# matmul, rmsnorm, softmax, elementwise, unpack, KV int4, and the tiled GEMM's
+# tiles, picked by which tn_vec_dot it chose) are chosen by cpu->* checks, so
+# they are only CALLED where supported: their TUs always get the AVX2 /
+# AVX-512 flags. These flags are additive and harmless under -march=native.
 AVX2_TUS := math/ternary_matmul_avx2 math/ternary_matmul_packed_avx2 \
             math/elementwise_avx2 math/rmsnorm_avx2 math/softmax_avx2 \
             core/unpack_avx2 math/kvq4_avx2 math/gemm_tiled_avx2
