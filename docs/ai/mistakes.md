@@ -96,6 +96,24 @@
   `attn_head_dim`) is taken from there everywhere; a hook that drops calls whose shape does not
   match its entry should count them, so a silent skip shows up.
 
+### 2026-11-25 — DeepSeek-V2 shared experts recorded the file's type for an F32 copy
+
+- `DS_LOAD_SHEXP_HEAP` (gguf_loader.c) widens every shared-expert tensor that is not Q4_K to an
+  F32 heap copy, but it stored the tensor's file type in `shared_w*_type_per_layer`. moe_ffn.c's
+  own per-row path only tests for Q4_K and reads anything else as F32, so that was harmless
+  there; the fused executor (`rows_expert_table`, `moe_fused_try`) trusts the type and runs
+  `moe_experts_job_ok` on it. DeepSeek-V2-Lite-Chat Q4_K_M (second-state) has 12 Q6_K
+  `ffn_down_shexp`: on master 7dc7b65d the fused path read their F32 copies as Q6_K blocks and
+  the model answered "!!!!!!!!!!!!!!!" to "What is the capital of France?"
+  (`DAVROS_MOE_FUSED=0`: "Paris"). Nothing tests a DeepSeek-V2 file whose shared experts are
+  not all Q4_K, which hid it. wip/w5-fit's Q5_K dot would have sent Q5_K layers the same way.
+- Fix (wip/w5-shexp 2fca5599): the macro records what the field holds (Q4_K, or F32 for the
+  widened copy), and test_gguf_loader_checks runs a deepseek2 fixture with a Q6_K shared down
+  through the MoE FFN against an F32 reference (5.75e8 of 2.26 off before the fix). The same
+  file now answers "The capital of France is Paris." on the fused path (10.1 tok/s on arnold,
+  6 threads; 9.7 without it).
+- Prevention: a type array that dispatches kernels describes the buffer it sits beside, never the
+  file it came from; check every consumer when a loader converts on the way in.
 ### 2026-11-25 — RVV kernels sized their register groups for VLEN 128
 
 - The 2026-11-24 RVV kernels picked the LMUL that holds a block at VLEN 128, the RVV minimum
