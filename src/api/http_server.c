@@ -4694,10 +4694,13 @@ static void start_parallel(ApiContext *ctx) {
 static TernaryError engines_plan(ApiContext *ctx) {
     int n = ctx->n_engines;
     if (n <= 1) return TN_OK;
-    if (ctx->n_parts || ctx->server_config.parallel < 2 ||
+    /* A prefill device's part takes one chunk at a time and belongs to
+     * engine 0's core: engines 1..n-1 would run their prompts on the CPU. */
+    if (ctx->n_parts || ctx->prefill_part || ctx->server_config.parallel < 2 ||
         !batch_core_supported(ctx->weights, ctx->moe_cfg)) {
         DLOG_WARN("[API] --engines {}: one engine on all {} threads (several engines need a "
-                  "model on the CPU served batched, --parallel >= 2)", n, ctx->tp->num_threads);
+                  "model on the CPU served batched, --parallel >= 2, and no --device)", n,
+                  ctx->tp->num_threads);
         ctx->n_engines = 1;
         return TN_OK;
     }
