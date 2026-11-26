@@ -20,6 +20,16 @@
   before main, and exits 1 with a message naming what is missing. `TN_CPU_DISABLE=avx2,...`
   pretends the CPU lacks features (test_isa_check, golden_regression) and also masks
   `tn_cpu_features_detect()`.
+- Fix (step 2): the direct-call kernels (`KERNEL_TUS`) no longer get `-mavx2` in release and
+  debug builds: they follow `-march`, so a build on meh runs their scalar paths. `make dist`
+  compiles each three times (baseline, AVX2, AVX-512; `math/kernel_copies.h` renames them) and
+  `math/kernel_dispatch.c` calls the copy the CPU runs, chosen once before main.
+- Trap met on the way: a tree built before the change kept its `-mavx2` kernel objects (no
+  source changed, so make did not rebuild them) and still died, in `matmul_f16_task`. The build
+  stamp now records `kcopies=`, which forces one clean rebuild.
+- Prevention: a TU built with ISA flags beyond the build's own is reached only through a
+  run-time CPU check (simd_dispatch, the target-attribute VNNI/AMX kernels, the dist kernel
+  copies); a new direct-call kernel TU goes into `KERNEL_TUS` and `kernel_copies.h`.
 - Prevention: every TU built with ISA flags beyond the baseline is either reached only through a
   run-time CPU check or counted by the start-up check; a new kernel TU goes into `AVX2_TUS`
   (which isa_need.c is part of) or checks the CPU itself.

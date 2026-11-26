@@ -93,6 +93,17 @@ Design — **per-TU multiversioning** (leverages the existing `simd_dispatch`):
 - `src/math/simd_dispatch.c` stays at the baseline (no SIMD in the always-run
   startup path) but is compiled with `-DTN_FORCE_DISPATCH_ALL` so every runtime
   branch is present even though the dispatcher TU itself emits no AVX.
+- The model kernels the forward pass calls directly (the Makefile's
+  `KERNEL_TUS`: matmul_q*, matmul_f16, q8_0_act, parallel_matmul, ...) choose
+  their SIMD path at compile time, so the portable build compiles each of them
+  three times: at the baseline, with the AVX2 flags and with the AVX-512 flags,
+  renamed by `include/math/kernel_copies.h`. `src/math/kernel_dispatch.c`
+  defines the public names and calls the copy the CPU runs, chosen once before
+  `main`. `davros --version` prints it (`Model kernels: AVX-512`), and
+  `TN_CPU_DISABLE=avx512f` or `=avx2` steps it down for a test.
+- Before `main`, `src/core/isa_check.c` compares the features the build's
+  global flags use with the CPU and exits 1 with a message naming any that are
+  missing, instead of a `SIGILL` later.
 - Linking: `-static-libstdc++ -static-libgcc`, so the only runtime deps are
   `libc` / `libm` (verify with `ldd`). Built on `ubuntu-22.04` (glibc 2.35);
   runs on glibc ≥ 2.35.
@@ -104,9 +115,9 @@ Makefile remains canonical for releases).
 
 | Workload | Floor | Notes |
 |----------|-------|-------|
-| Start / `--version` / BitNet ternary text-gen | **x86-64-v2** (~2009+) | dispatcher + ternary path degrade to scalar below AVX2 |
-| Quantized / dense GGUF models (Q4_K, F16, …) | **AVX2** (Haswell 2013+) | the quant matmul kernels are compile-time AVX2-or-scalar and called directly |
-| Best throughput | AVX-512 / **VNNI** auto-detected | e.g. Ice Lake / Tiger Lake / Zen4 / Sapphire Rapids |
+| Every model (BitNet, GGUF quantized and dense) | **x86-64-v2** (~2009+) | below AVX2 every kernel runs its scalar path |
+| SIMD model kernels | **AVX2 + FMA + F16C** (Haswell 2013+) | the AVX2 copy of the direct-call kernels |
+| Best throughput | AVX-512 / **VNNI** auto-detected | the AVX-512 copy; VNNI and AMX kernels check the CPU themselves |
 
 AVX2 gives ~15× over scalar for ternary matmul, so the binary keeps full runtime
 dispatch — a scalar-only portable build would be unacceptably slow.
@@ -131,6 +142,7 @@ file ./davros                      # ELF x86-64
 ldd  ./davros                      # only libc/libm/ld (no libstdc++/libgcc)
 ./davros --version                 # prints version + detected backend, exit 0
 for b in scalar avx2 avx512f vnni; do TN_FORCE_BACKEND=$b ./davros --version; done
+for c in "" avx512f avx2; do TN_CPU_DISABLE=$c ./davros --version | grep 'Model kernels'; done
 
 # Real-model golden output (network permitting):
 curl -fsSL -o models/smollm2.gguf \

@@ -51,6 +51,7 @@
 #include "cli/model_load.h"
 #include "cli/fit_cmd.h"
 #include "core/isa_check.h"
+#include "math/kernel_copies.h"
 #include "cli/quantize_cmd.h"
 #include "api/served_model.h"
 #include "cli/repl.h"
@@ -556,6 +557,9 @@ int main(int argc, char **argv) {
         printf("SIMD backend (this CPU): %s\n", tn_simd_init());
         char isa[256];
         printf("Built for: %s\n", tn_isa_names(tn_isa_needed(), isa, (int)sizeof(isa)));
+        static const char *const copies[] = { "one copy, built for the flags above", "baseline",
+                                              "AVX2", "AVX-512" };
+        printf("Model kernels: %s\n", copies[tn_kernel_copy_level()]);
         printf("libxtc %s\n", davros_rt_version());
         printf("TLS (--tls-cert): %s\n", conn_tls_available() ? "openssl" : "none (built without OpenSSL)");
         return 0;

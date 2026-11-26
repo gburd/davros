@@ -1,9 +1,9 @@
 /*
  * core/isa_need.c: the features the compiler was told it may use for this
- * file.  It is built with the most demanding flags any TU in the binary gets
- * without a run-time check (the Makefile lists it with the AVX2 kernels), so
- * its macros are the binary's floor.  Kernels that check the CPU before they
- * run (VNNI, AMX, the target-attribute functions) do not count.
+ * file.  It is built with the build's global flags, which every TU gets; a
+ * TU built with more (the simd_dispatch kernels, VNNI, AMX, the portable
+ * build's kernel copies) runs only after a run-time check of the CPU.  So
+ * these macros are the binary's floor.
  */
 #include "core/isa_check.h"
 

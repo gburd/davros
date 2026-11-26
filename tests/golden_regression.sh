@@ -131,6 +131,24 @@ else
     fi
 fi
 
+echo "--- the portable build's kernel copies (make dist): each one answers ---"
+# A dist binary has three copies of the model kernels and runs the one for
+# the CPU; TN_CPU_DISABLE steps it down to the AVX2 copy and the baseline.
+copy=$($BIN --version 2>/dev/null | sed -n 's/^Model kernels: //p')
+case "$copy" in
+baseline|AVX2|AVX-512)
+    for off in "" avx512f avx2; do
+        got=$(TN_CPU_DISABLE="$off" $BIN --version 2>/dev/null | sed -n 's/^Model kernels: //p')
+        out=$(TN_CPU_DISABLE="$off" run_once "auto" "4" "The capital of France is" "")
+        check_contains "kernel copy $got (TN_CPU_DISABLE=$off)" "$out" "Paris"
+        case "$off:$got" in
+        avx2:baseline|avx512f:AVX2|avx512f:baseline|:*) ;;
+        *) echo "  [FAIL] TN_CPU_DISABLE=$off left the $got copy"; n_fail=$((n_fail + 1));;
+        esac
+    done;;
+*) echo "  [SKIP] one copy of the kernels (not a make dist binary)";;
+esac
+
 echo "--- JSON mode: syntactic validity ---"
 out=$(run_once "auto" "4" "Return a JSON object with a single key 'ok' set to true." "--json")
 if command -v python3 >/dev/null 2>&1; then

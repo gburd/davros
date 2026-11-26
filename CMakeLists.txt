@@ -320,6 +320,7 @@ set(MATH_SOURCES
     src/math/rmsnorm_avx512.c
     src/math/rope.c
     src/math/simd_dispatch.c
+    src/math/kernel_dispatch.c
     src/math/softmax.c
     src/math/softmax_avx2.c
     src/math/softmax_avx512.c
@@ -764,10 +765,38 @@ if(DAVROS_OPENVINO_DIR)
     endforeach()
 endif()
 
+# The model kernels the forward pass calls directly (the Makefile's
+# KERNEL_TUS): the portable build compiles each three times, at the baseline,
+# for AVX2 and for AVX-512, renamed by math/kernel_copies.h, and
+# math/kernel_dispatch.c calls the copy for the CPU.
+set(DAVROS_KERNEL_SRCS
+    src/math/matmul_q4k.c src/math/matmul_q4k_x8.c src/math/matmul_q2k.c src/math/matmul_q8_0.c
+    src/math/matmul_q5_0.c src/math/matmul_q5_1.c src/math/matmul_q2_0.c src/math/matmul_f16.c
+    src/math/quantize_i8.c src/math/parallel_matmul.c src/math/matmul_q6k.c src/math/q8_0_act.c
+    src/math/matmul_nvfp4.c src/math/matmul_iq2xxs.c src/math/matmul_kq.c src/math/matmul_trellis.c
+    src/quant/rht.c src/quant/trellis_enc.c src/quant/trellis_ldlq.c)
+set(DAVROS_KCOPY_OBJS "")
+if(DAVROS_DIST AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64)")
+    list(REMOVE_ITEM SOURCES ${DAVROS_KERNEL_SRCS})
+    set(DAVROS_KCOPY_ISA_1 "")
+    set(DAVROS_KCOPY_ISA_2 -mavx2 -mfma -mf16c)
+    set(DAVROS_KCOPY_ISA_3 -mavx2 -mfma -mf16c -mavx512f -mavx512bw -mavx512vl -mavx512dq)
+    foreach(KC 1 2 3)
+        add_library(davros_kcopy${KC} OBJECT ${DAVROS_KERNEL_SRCS})
+        target_link_libraries(davros_kcopy${KC} PRIVATE xtc)
+        target_compile_definitions(davros_kcopy${KC} PRIVATE TN_KERNEL_COPY=${KC})
+        target_compile_options(davros_kcopy${KC} PRIVATE ${DAVROS_KCOPY_ISA_${KC}}
+                               -include math/kernel_copies.h)
+        list(APPEND DAVROS_KCOPY_OBJS $<TARGET_OBJECTS:davros_kcopy${KC}>)
+    endforeach()
+    set_source_files_properties(src/math/kernel_dispatch.c PROPERTIES
+        COMPILE_DEFINITIONS "TN_KERNEL_DISPATCH")
+endif()
+
 # ---------------------------------------------------------------------------
 # Main target
 # ---------------------------------------------------------------------------
-add_executable(davros src/cli/main.c ${SOURCES})
+add_executable(davros src/cli/main.c ${SOURCES} ${DAVROS_KCOPY_OBJS})
 target_link_libraries(davros PRIVATE xtc Threads::Threads ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
 # Function names in libxtc's crash-dump backtrace (see the Makefile).
 set_target_properties(davros PROPERTIES ENABLE_EXPORTS ON)
@@ -789,13 +818,7 @@ if(DAVROS_DIST AND NOT MSVC)
     set(DAVROS_AVX2_SRCS
         src/math/ternary_matmul_avx2.c src/math/ternary_matmul_packed_avx2.c
         src/math/elementwise_avx2.c src/math/rmsnorm_avx2.c src/math/softmax_avx2.c
-        src/core/unpack_avx2.c
-        src/math/matmul_q4k.c src/math/matmul_q4k_x8.c src/math/matmul_q2k.c src/math/matmul_q8_0.c
-        src/math/matmul_q5_0.c src/math/matmul_q5_1.c src/math/matmul_q6k.c
-        src/math/matmul_f16.c src/math/gemm_tiled_avx2.c src/math/quantize_i8.c src/math/parallel_matmul.c
-        src/math/q8_0_act.c src/math/kvq4_avx2.c src/math/matmul_nvfp4.c src/math/matmul_iq2xxs.c
-        src/math/matmul_kq.c src/math/matmul_trellis.c src/quant/rht.c src/quant/trellis_enc.c
-        src/quant/trellis_ldlq.c src/core/isa_need.c)
+        src/core/unpack_avx2.c src/math/kvq4_avx2.c src/math/gemm_tiled_avx2.c)
     set(DAVROS_AVX512_SRCS
         src/math/ternary_matmul_packed_avx512.c src/math/ternary_matmul_lut_avx512bw.c
         src/math/elementwise_avx512.c src/math/gemm_tiled_avx512.c
@@ -850,7 +873,7 @@ if(ENABLE_TESTS)
     file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "tests/*.c")
     foreach(TEST_SRC ${TEST_SOURCES})
         get_filename_component(TEST_NAME ${TEST_SRC} NAME_WE)
-        add_executable(${TEST_NAME} ${TEST_SRC} ${LIB_SOURCES})
+        add_executable(${TEST_NAME} ${TEST_SRC} ${LIB_SOURCES} ${DAVROS_KCOPY_OBJS})
         target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
         # Always build tests with debug flags for sanitizer coverage. The
         # build type's flags come first on the command line, so undo the two

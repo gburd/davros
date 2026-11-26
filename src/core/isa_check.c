@@ -131,7 +131,8 @@ int tn_isa_check(char *msg, int cap) {
     snprintf(msg, (size_t)cap,
              "davros: this CPU lacks %s, which this build of davros uses (it was built for %s).\n"
              "Stopping here: the first such instruction would end the process with SIGILL.\n"
-             "Every x86 build of this version needs AVX2, FMA and F16C for its model kernels.\n",
+             "Run a davros built on this CPU (make release), or the portable build (make dist, "
+             "the released binary), which runs on any x86-64-v2 CPU.\n",
              tn_isa_names(missing, miss, (int)sizeof(miss)),
              tn_isa_names(tn_isa_needed(), built, (int)sizeof(built)));
     return -1;

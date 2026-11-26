@@ -38,6 +38,7 @@ static void test_disable_fires(void) {
     if (needs_avx2) {
         TEST_ASSERT(tn_isa_check(msg, (int)sizeof(msg)) == -1, "an AVX2 build refuses");
         TEST_ASSERT(strstr(msg, "lacks FMA, AVX2") != NULL, "the message names what is missing");
+        TEST_ASSERT(strstr(msg, "make dist") != NULL, "the message says what runs");
     }
     setenv("TN_CPU_DISABLE", "sse4.1", 1);
     TEST_ASSERT(!(tn_isa_cpu() & TN_ISA_SSE41), "dotted names parse");

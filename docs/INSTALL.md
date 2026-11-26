@@ -25,9 +25,9 @@ sha256sum -c --ignore-missing SHA256SUMS && tar xf $NAME.tar.gz && cd $NAME
 ./davros --model /path/to/model.gguf --prompt "What is the capital of France?"
 ```
 
-The archive holds `davros`, `LICENSE`, `README.md` and `CHANGELOG.md`. Quantized/dense GGUF models need
-an AVX2 CPU (Haswell, 2013+); BitNet ternary runs on any x86-64-v2 CPU, and AVX-512/VNNI is used
-automatically when present.
+The archive holds `davros`, `LICENSE`, `README.md` and `CHANGELOG.md`. Every model runs on any
+x86-64-v2 CPU; the SIMD kernels need AVX2, FMA and F16C (Haswell, 2013+), and below that the scalar
+ones run, several times slower. AVX-512 and VNNI are used automatically when present.
 
 ## Hugging Face models
 

@@ -21,7 +21,10 @@
 #  include <immintrin.h>
 #endif
 
+#include "math/kernel_copies.h"
+#if TN_KERNEL_OWNS_DATA
 const int8_t tn_kvalues_fp4[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+#endif
 
 float tn_dot_nvfp4_q8_0_scalar(const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
     float sum = 0.0f;

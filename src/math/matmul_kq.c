@@ -36,7 +36,7 @@
 #include "math/matmul_rvv.h"
 #include <string.h>
 
-#if TN_HAS_AVX2
+#if TN_HAS_AVX2 || defined(__F16C__)
 #  include <immintrin.h>
 #endif
 

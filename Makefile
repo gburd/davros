@@ -130,8 +130,26 @@ CXXFLAGS ?= $(CXXFLAGS_RELEASE)
 # module (davros-cuda.so), never part of the binary.
 SRCS     := $(filter-out src/gpu/% src/cuda/%,$(shell find src -name '*.c' 2>/dev/null))
 CXX_SRCS := $(shell find src -name '*.cpp' 2>/dev/null)
+# The model kernels the forward pass calls directly; they choose their SIMD
+# path at compile time (see "Portable multiversioning" below). Their
+# external functions are listed in include/math/kernel_copies.h.
+KERNEL_TUS := math/matmul_q4k math/matmul_q4k_x8 math/matmul_q2k math/matmul_q8_0 \
+              math/matmul_q5_0 math/matmul_q5_1 math/matmul_q2_0 math/matmul_f16 \
+              math/quantize_i8 math/parallel_matmul math/matmul_q6k math/q8_0_act \
+              math/matmul_nvfp4 math/matmul_iq2xxs math/matmul_kq math/matmul_trellis \
+              quant/rht quant/trellis_enc quant/trellis_ldlq
+KERNEL_OBJS := $(addprefix build/,$(addsuffix .o,$(KERNEL_TUS)))
+# KERNEL_COPIES=1 (set by `make dist` on x86-64): three copies of each.
+KERNEL_COPIES ?= 0
+KCOPY_OBJS_BASE   := $(addprefix build/,$(addsuffix .base.o,$(KERNEL_TUS)))
+KCOPY_OBJS_AVX2   := $(addprefix build/,$(addsuffix .avx2.o,$(KERNEL_TUS)))
+KCOPY_OBJS_AVX512 := $(addprefix build/,$(addsuffix .avx512.o,$(KERNEL_TUS)))
 OBJS     := $(patsubst src/%.c,   build/%.o, $(SRCS)) \
             $(patsubst src/%.cpp, build/%.o, $(CXX_SRCS))
+ifeq ($(KERNEL_COPIES),1)
+OBJS     := $(filter-out $(KERNEL_OBJS),$(OBJS)) \
+            $(KCOPY_OBJS_BASE) $(KCOPY_OBJS_AVX2) $(KCOPY_OBJS_AVX512)
+endif
 
 # ── Vulkan backend module (2026-11-11; a module since 2026-11-15) ────────────
 # `make VULKAN=1` builds build/davros-vulkan.so beside the binary: src/gpu/,
@@ -347,11 +365,14 @@ all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(
 # after a container restart: test_simd_vnni failed to link against a stale
 # ternary_matmul_packed_avx_vnni.o) or a gcc->clang switch on the same variant
 # silently reused objects built for the other configuration.
+# 2026-11-26: kcopies= records KERNEL_COPIES; its first appearance also
+# rebuilds trees whose kernel objects were built with -mavx2 on every host
+# (they SIGILL on a CPU without AVX2, and make would not rebuild them).
 BUILD_STAMP := build/.variant
 HOST_ISA := $(shell $(CC) $(MARCH_NATIVE) -dM -E - </dev/null 2>/dev/null | \
 	grep -E '__(AVX|SSE|FMA|F16C|BMI|AMX|ARM_FEATURE)' | sort | cksum | cut -d' ' -f1)
 VARIANT_ID = $(1) cc=$(notdir $(CC)) cxx=$(notdir $(CXX)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) cuda=$(CUDA) hip=$(HIP) \
-	sched=$(XTC_SCHED_POLICY) tls=$(TLS_ON) io=$(XTC_IO_BACKEND)
+	kcopies=$(if $(filter dist,$(1)),$(DIST_KERNEL_COPIES),$(KERNEL_COPIES)) sched=$(XTC_SCHED_POLICY) tls=$(TLS_ON) io=$(XTC_IO_BACKEND)
 define ensure_variant
 	@mkdir -p build
 	@if [ -f $(BUILD_STAMP) ] && [ "$$(cat $(BUILD_STAMP))" != "$(call VARIANT_ID,$(1))" ]; then \
@@ -378,10 +399,12 @@ debug:
 # runs on a stock image without OpenSSL (the release's verify-clean job);
 # packagers that ship OpenSSL build with DIST_TLS=auto.
 DIST_TLS ?= 0
+DIST_KERNEL_COPIES := $(if $(ISA_AVX2),1,0)
 dist:
 	$(call ensure_variant,dist)
 	$(MAKE) CFLAGS="$(CFLAGS_DIST)" CXXFLAGS="$(CXXFLAGS_DIST)" LDFLAGS="$(LDFLAGS_DIST)" TLS=$(DIST_TLS) \
-	        _HAS_AVXVNNI=1 _HAS_AVX512VNNI=1 DISPATCH_DEFS=-DTN_FORCE_DISPATCH_ALL all
+	        _HAS_AVXVNNI=1 _HAS_AVX512VNNI=1 DISPATCH_DEFS=-DTN_FORCE_DISPATCH_ALL \
+	        KERNEL_COPIES=$(DIST_KERNEL_COPIES) all
 
 # Build all object files without linking (useful when main.c doesn't exist yet)
 objs: $(OBJS) $(XTC_LIB)
@@ -469,22 +492,14 @@ build/math/ternary_matmul_packed_vnni256.o: src/math/ternary_matmul_packed_vnni2
 #
 # So the bulk can compile at a portable baseline (DIST_MARCH) while AVX2 /
 # AVX-512 / VNNI still light up at runtime, each SIMD kernel TU carries its own
-# ISA flag here. The runtime-dispatched ops (ternary matmul, rmsnorm, softmax,
-# elementwise, unpack) are guarded by cpu->* checks in simd_dispatch, so they
-# are only CALLED where supported. The directly-called quant kernels
-# (matmul_q*/matmul_f16/quantize_i8/parallel_matmul) have AVX2-or-scalar paths;
-# building them at AVX2 sets the effective floor for quantized/dense GGUF
-# models to AVX2 (BitNet-ternary text-gen still degrades to scalar at the
-# baseline). These flags are additive and harmless under -march=native.
+# ISA flag here. The ops behind simd_dispatch's function pointers (ternary
+# matmul, rmsnorm, softmax, elementwise, unpack, KV int4) are chosen by cpu->*
+# checks, so they are only CALLED where supported: their TUs always get the
+# AVX2 / AVX-512 flags. These flags are additive and harmless under
+# -march=native.
 AVX2_TUS := math/ternary_matmul_avx2 math/ternary_matmul_packed_avx2 \
             math/elementwise_avx2 math/rmsnorm_avx2 math/softmax_avx2 \
-            core/unpack_avx2 \
-            math/matmul_q4k math/matmul_q4k_x8 math/matmul_q2k math/matmul_q8_0 \
-            math/matmul_q5_0 math/matmul_q5_1 math/matmul_q2_0 \
-            math/matmul_f16 math/gemm_tiled_avx2 math/quantize_i8 math/parallel_matmul math/matmul_q6k \
-            math/q8_0_act math/kvq4_avx2 math/matmul_nvfp4 math/matmul_iq2xxs \
-            math/matmul_kq math/matmul_trellis quant/rht quant/trellis_enc quant/trellis_ldlq \
-            core/isa_need
+            core/unpack_avx2 math/kvq4_avx2 math/gemm_tiled_avx2
 AVX2_OBJS := $(addprefix build/,$(addsuffix .o,$(AVX2_TUS)))
 
 AVX512_TUS := math/ternary_matmul_packed_avx512 math/ternary_matmul_lut_avx512bw \
@@ -494,16 +509,46 @@ AVX512_OBJS := $(addprefix build/,$(addsuffix .o,$(AVX512_TUS)))
 
 $(AVX2_OBJS): build/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(ISA_AVX2) $(if $(filter $*,$(NO_FMA_CONTRACT_TUS)),-ffp-contract=off) -c -o $@ $<
+	$(CC) $(CFLAGS) $(ISA_AVX2) -c -o $@ $<
 
 $(AVX512_OBJS): build/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(ISA_AVX512) -c -o $@ $<
 
-# core/isa_need.c records the most demanding flags a TU gets without a
-# run-time check (it is in AVX2_TUS); core/isa_check.c compares them with the
+# The kernels the forward pass calls directly (KERNEL_TUS, listed with the
+# sources above) choose their SIMD path at compile time. A -march=native
+# build compiles them once, for the build host's CPU. The portable build
+# (KERNEL_COPIES=1, x86-64) compiles each three times, at the baseline, with
+# ISA_AVX2 and with ISA_AVX512, renamed by math/kernel_copies.h, and
+# math/kernel_dispatch.c calls the copy for the CPU it runs on.
+KCOPY_DEFS = -include math/kernel_copies.h -DTN_KERNEL_COPY=$(1)
+NO_CONTRACT = $(if $(filter $(1),$(NO_FMA_CONTRACT_TUS)),-ffp-contract=off)
+ifeq ($(KERNEL_COPIES),1)
+$(KCOPY_OBJS_BASE): build/%.base.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(call NO_CONTRACT,$*) $(call KCOPY_DEFS,1) -c -o $@ $<
+
+$(KCOPY_OBJS_AVX2): build/%.avx2.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(ISA_AVX2) $(call NO_CONTRACT,$*) $(call KCOPY_DEFS,2) -c -o $@ $<
+
+$(KCOPY_OBJS_AVX512): build/%.avx512.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(ISA_AVX512) $(call NO_CONTRACT,$*) $(call KCOPY_DEFS,3) -c -o $@ $<
+
+build/math/kernel_dispatch.o: src/math/kernel_dispatch.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DTN_KERNEL_DISPATCH -c -o $@ $<
+else
+$(KERNEL_OBJS): build/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(call NO_CONTRACT,$*) -c -o $@ $<
+endif
+
+# core/isa_need.c records the ISA the build's global flags allow (every TU
+# that gets more checks the CPU first); core/isa_check.c compares it with the
 # CPU before main, so it is built for plain x86-64 and runs on any x86 CPU.
-ifneq ($(filter x86_64,$(UNAME_M)),)
+ifneq ($(filter x86_64 amd64,$(UNAME_M)),)
 build/core/isa_check.o: src/core/isa_check.c
 	@mkdir -p $(dir $@)
 	$(CC) $(filter-out -march=% -mtune=%,$(CFLAGS)) -march=x86-64 -mtune=generic -mno-avx -c -o $@ $<
