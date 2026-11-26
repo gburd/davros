@@ -226,13 +226,16 @@ bge-small-en-v1.5 and bge-reranker-v2-m3). llama.cpp's CPU GELU rounds its input
 puts its own values about 5e-4 per embedding value and up to 2.4e-2 per rerank score away
 from both, with the same order.
 
-With `--device vulkan` or `--device cuda` an encoder's layers run on the GPU (the server prints
-`encoder on the device`; `/v1/config` `device` names it), and the limits above work the same
-way there. The embedding rows, the pooling and the heads' last projections stay on the CPU. A
-Radeon RX Vega M reranks 64 short documents with gte-reranker-modernbert-base Q8_0 in 0.58 s,
-against 4.4 s on its host's eight CPU threads, and one 2000-token document in 0.52 s, against
-3.1 s. F32 weights stay in f32 on the GPU. The others run with f16 inputs where the GPU has
-matrix units or uses cuBLAS, which moves an embedding by about 1e-3 relative to the CPU.
+With `--device vulkan`, `--device cuda` or `--device hip` (built, not yet run on an AMD GPU)
+an encoder's layers run on the GPU (the server prints `encoder on the device`; `/v1/config`
+`device` names it), and the limits above work the same way there. The embedding rows, the
+pooling and the heads' last projections stay on the CPU. A Radeon RX Vega M reranks 64 short
+documents with gte-reranker-modernbert-base Q8_0 in 0.58 s, against 4.4 s on its host's eight
+CPU threads, and one 2000-token document in 0.52 s, against 3.1 s. F32 weights stay in f32 on
+the GPU, where the sums run in another order: embeddings land within 3e-7 per value of the
+CPU's and rerank scores within 3e-5 (bge-reranker-v2-m3 1.5e-5 from transformers on a UHD
+630). The others run with f16 inputs where the GPU has matrix units or uses cuBLAS, which
+moves an embedding by about 1e-3 relative to the CPU.
 
 Against llama.cpp the ModernBERT answers agree to about 2e-6 in probability when llama.cpp runs with
 `-fa off`. Stock `llama-server` uses flash attention on the CPU, which rounds keys and values to

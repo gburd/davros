@@ -182,11 +182,18 @@
   cuBLAS (Sgemm for F32, GemmEx over F16 copies from `cu_weight_upload_f16`) plus `cu_enc_*` in
   `cu_kernels.cu`. Both submit about 1e10 (Vulkan) or 4e10 (CUDA) flops at a time and poll the
   abort between. `tests/test_enc_device.c` drives either module through `dv_backend_load`;
-  `e2e_encoders.sh` and `e2e_embeddings.sh` take `E2E_DEVICE`.
+  `e2e_encoders.sh` and `e2e_embeddings.sh` take `E2E_DEVICE`. Rebased on w5-xlmr: bert's FFN
+  GELU on the device is the CPU's erf (`enc_gelu_erf_vec`, `enc_exp_neg`, clamped with max where
+  the CPU clamps the bits); `cu_encoder.c` goes through `cu_compat.h`, so davros-hip.so carries it.
+  Under `E2E_DEVICE` the XLM-R rerank check against transformers takes 1e-4 (CPU 1e-5); the
+  device-against-CPU checks carry the GPU's correctness.
 - Why: ROADMAP 5.13 (the encoder ran on the CPU even with `--device`).
-- Verified: test_enc_device on UHD 630 (39/39, 7 models), 2x HD 7970 (23/23 each, F32/F16),
-  Vega M (43/43, 7 models), T4 (37/37, 6 models); e2e_encoders 9/9 and e2e_embeddings 17/17
-  with E2E_DEVICE on all four; A/B on nuc and the t4 in the commit messages and notes.
+- Verified (rebased on 00792b85): test_enc_device 56/56 over 9 models (bge-m3 and
+  bge-reranker-v2-m3 included) on the UHD 630 and the T4; e2e_encoders 28/28 and e2e_embeddings
+  18/18 with E2E_DEVICE on both (device against CPU: embeddings within 2.4e-7, rerank 2.3e-5,
+  systemone 2.6e-5; a tanh GELU planted on the device fails both); before the rebase 2x HD 7970
+  (23/23 each, F32/F16) and Vega M (43/43, 7 models); HIP compiles for gfx90a, gfx942, gfx1100
+  with no warnings and no spills, not run; A/B on nuc and the t4 in the commit messages and notes.
 
 ### 2026-11-25 — SentencePiece Unigram tokenizer and XLM-RoBERTa encoders (wip/w5-xlmr, ROADMAP 5.13, 3.21)
 
