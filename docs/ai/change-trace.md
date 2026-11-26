@@ -22,6 +22,15 @@
   the `--placement auto` probe with a Tahiti GPU; t4 gcc/clang matrix; t4 dist golden with each
   copy. meh decode, SmolLM2-1.7B Q8_0 12 threads: 2.1 to 10.8 tok/s; SmolLM2-135M F16: 12.7 to
   65 tok/s.
+- Review fixes (`/scratch/davros/reviews/w5-avx.md`): rebased on master 74dcfea0 (w5-gemm's
+  `gemm_tiled_avx2` in the reduced `AVX2_TUS`, `gemm_tiled_avx512` in `AVX512_TUS`; neither in
+  `KERNEL_TUS`); CMake links `${DAVROS_KCOPY_OBJS}` into dst_engine, ov_probe and ov_prefill and
+  builds isa_check.c without SSE3 and up; RELEASING.md says MSVC needs AVX2; the F16 GEMV test
+  runs at n = 91; a v2-only build that refuses says the CPU is below x86-64-v2. Also master's
+  CMake dst_engine links again (batch_cmd.c left out, as the Makefile does). Verified: arnold
+  clang matrix and release objdump against master (18 of 19 kernel TUs and the gemm_tiled TUs
+  identical; matmul_f16 differs only in parallel_matmul_f16); meh make dist golden, the AVX2
+  copy under qemu Haswell, `cmake -DDAVROS_DIST=ON -DDAVROS_DST=ON`.
 
 ### 2026-11-26 — w5-mgpu review fixes (F1-F5, F7, F8, F10)
 

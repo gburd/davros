@@ -35,6 +35,13 @@
 - Prevention: a TU built with ISA flags beyond the build's own is reached only through a
   run-time CPU check (simd_dispatch, the target-attribute VNNI/AMX kernels, the dist kernel
   copies); a new direct-call kernel TU goes into `KERNEL_TUS` and `kernel_copies.h`.
+- Review of the branch: CMake's `-DDAVROS_DST=ON` dst_engine and the OpenVINO tools did not get
+  the kernel copies (dst_engine failed to link; ov_probe linked the plain kernels beside the
+  wrappers), CMake's isa_check.c kept the SSE4.2 and POPCNT that the global `-mavx2` implies,
+  the released binary's refusal sent the user to itself, and no test ran the F16 GEMV's 8-wide
+  loop (n = 67 leaves 3 after the 32-wide loop). Lesson: a build change that moves sources
+  between lists must be checked in every target that copies those lists (`dst_engine`, the
+  tools), and a vector kernel's test width must leave a remainder for each inner loop.
 - Prevention: every TU built with ISA flags beyond the baseline is either reached only through a
   run-time CPU check or counted by the start-up check; a new kernel TU goes into `AVX2_TUS`
   (which isa_need.c is part of) or checks the CPU itself.
