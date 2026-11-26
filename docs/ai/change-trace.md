@@ -1,8 +1,33 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-25. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-26. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-26 — w5-xlmr review fixes: embeddings budget, gcc 13 vectorization, tokenizer refusal
+
+- What: encoder `/v1/embeddings` counts all of a request's inputs against
+  `--encoder-max-tokens` (400 naming the total, the cap and both remedies; Breaking: a batch of
+  short inputs over 8192 tokens was 200) and stops at half of `--step-timeout` with 503
+  (`src/api/embeddings.c`, two commits below the branch: a master bug, one request could make
+  the watchdog exit 70); `enc_exp_neg` clamps its input by the
+  float's bits, so gcc 13 vectorizes the attention exp and the bert GELU loops; `main.c`
+  refuses an encoder or Unigram model whose tokenizer fails to load; the CHANGELOG's stale
+  "XLM-R rerankers are not supported yet" is gone.
+- Why: the review of wip/w5-xlmr (F1-F4, `/scratch/davros/reviews/w5-xlmr.md`).
+- Verified (t4, Xeon 8259CL AVX-512, gcc 13.3): `-fopt-info-vec-optimized` reports both loops
+  vectorized (before: "control flow in loop"); the bit clamp equals the float clamp on every
+  float from -inf to 88 (0 of 3.26e9 differ; gcc 13 and clang 18). A/B against master's tanh
+  GELU, benchlock, 6 rotated rounds, 6 threads on idle cores: bge-small F32 16 inputs 0.900 s
+  to 0.436 (-51.5%), bge-reranker-v2-m3 F32 16 documents 7.653 to 5.781 s (-24.5%), faster in
+  6 of 6 rounds; the erf GELU before the clamp sat between (0.634 s, 6.670 s). wixa
+  (Cortex-X1C, gcc 14, which vectorized both loops already; benchlock from load 0.76, then
+  5.4-7.3 from the run's own 6 threads): bge-small 0.510 to 0.451 s (-11.5%, 6 of 6 rounds),
+  bge-reranker-v2-m3 20.14 to 19.85 s (-1.4%, sd 1.07, 4 of 6). These replace the arnold
+  figures in the entry below, which were taken at load 4-14 and are noise. t4 matrix (gcc and
+  clang release/test/debug, 142 test binaries each, golden 28/28, every e2e), e2e_encoders
+  23/23 with all five models (the embeddings budget, deadline and tokenizer refusal included)
+  and e2e_embeddings 18/18 on the t4 and wixa.
 
 ### 2026-11-25 — SentencePiece Unigram tokenizer and XLM-RoBERTa encoders (wip/w5-xlmr, ROADMAP 5.13, 3.21)
 
