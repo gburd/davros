@@ -113,9 +113,9 @@ int placement_pick_fit(const PlacementFit *f, double margin, double tps[3], int 
 /* One comparison of the stable rule: a challenger against a mode. */
 typedef struct {
     int    a, b;        /* challenger and mode (PLACEMENT_*); a < 0: not compared */
-    double gain;        /* median over the rounds of tps[a] / tps[b] - 1 */
-    double spread;      /* half the range of those per-round gains */
-    double need;        /* the gain a had to exceed: margin + max(spread, PLACEMENT_NOISE_FLOOR) */
+    double gain;        /* tps[a] / tps[b] - 1 on the best round's rates */
+    double spread;      /* the median absolute deviation of the per-round gains */
+    double need;        /* the gain a had to exceed: margin + PLACEMENT_NOISE_FLOOR */
     int    won;
 } PlacementCmp;
 
@@ -123,31 +123,44 @@ typedef struct {
     int    pick;        /* PLACEMENT_GPU, PLACEMENT_CPU or PLACEMENT_DATA */
     PlacementCmp cpu;   /* the CPU alone against the GPU alone (a < 0 when !cpu_ok) */
     PlacementCmp data;  /* data against the better device alone (a < 0 when slots == 1) */
-    double tps[3];      /* each mode's median tokens per second over the rounds */
-    int    cpu_rows;    /* data: requests on the CPU, from the round of data's median rate */
+    double tps[3];      /* each mode's tokens per second on the best round */
+    int    cpu_rows;    /* data: requests on the CPU on the best round */
     int    rounds;      /* rounds the decision used */
 } PlacementChoice;
 
 /* The stable rule over n rounds of PlacementFit (1 <= n <= 64), each a
- * probe of the same devices. In each round the modes' rates come from
- * placement_pick_fit's cost model; a challenger's gain over a mode is
- * taken per round (the two rates of one round share its host load, so the
- * ratio cancels most of it), and the challenger wins when the median gain
- * exceeds margin plus the gains' spread (half their range), or plus
- * PLACEMENT_NOISE_FLOOR when the spread is smaller: a gain the probe
- * cannot tell from its own noise is never taken, and on a quiet host the
- * bar does not move with the range of three samples. The simplest choice
- * is one device: the GPU, unless the CPU beats it (and f->cpu_ok); data
- * must beat that device (and slots > 1, and !data_no_room). On a gain inside the band the
- * simpler mode stays. Fills *out; returns out->pick. */
+ * probe of the same devices. The rates come from placement_pick_fit's
+ * cost model on the best round: each device's step times at 1 and at
+ * --parallel rows, and each drag, at their least over the rounds, since
+ * another process can only slow a step (on arnold a worker's burst cut the
+ * CPU's rate from 478 to 7 tok/s in some rounds). A challenger wins when
+ * its gain there exceeds a fixed bar, margin + PLACEMENT_NOISE_FLOOR: a
+ * bar that grew with the rounds' range (the first form) jumped from 13% to
+ * 240% on a start with one disturbed round, and the choice flipped with
+ * it. The per-round gains' median absolute deviation (spread) tells
+ * placement_more_rounds whether another round may still move the gain
+ * across the bar. The simplest choice is one device: the GPU, unless the
+ * CPU beats it (and f->cpu_ok); data must beat that device (and slots > 1,
+ * and !data_no_room). Fills *out; returns out->pick. */
 int placement_pick_stable(const PlacementFit *rounds, int n, double margin, PlacementChoice *out);
 
-/* The least spread the stable rule assumes (2026-11-25): on a quiet T4 host
- * a gain's start-to-start spread was 0.4% while the range of three rounds
- * read 0.1-1.7%, so with the range alone the bar moved more than the gain
- * and data won 8 of 10 starts at a gain of 11.6% (SmolLM2-1.7B Q4_K_M at
- * 16 requests). */
+/* The noise the stable rule's bar allows for above margin (2026-11-25): on
+ * a quiet T4 host data's gain over the GPU for SmolLM2-1.7B Q4_K_M at 16
+ * requests read 11.2-11.9% from start to start, so a 10% bar alone took
+ * data on some starts and the GPU on others. */
 #define PLACEMENT_NOISE_FLOOR 0.03
+
+/* 1 when c's median gain is within PLACEMENT_MORE_MADS median absolute
+ * deviations (plus PLACEMENT_MORE_SLACK) of its bar, so another round may
+ * still move it across: the probe takes rounds while this holds for a
+ * comparison that decides, up to PLACEMENT_PROBE_MAX. A gain far from its
+ * bar stops after PLACEMENT_PROBE_ROUNDS. */
+#define PLACEMENT_MORE_MADS  2.0
+#define PLACEMENT_MORE_SLACK 0.01
+int placement_more_rounds(const PlacementCmp *c);
+
+/* The most probe rounds a cold start takes (placement_more_rounds). */
+#define PLACEMENT_PROBE_MAX 7
 
 /* Probe rounds auto takes at a cold start (device_setup's plan_fit). */
 #define PLACEMENT_PROBE_ROUNDS 3

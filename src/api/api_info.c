@@ -394,7 +394,7 @@ char *api_config_json(const ApiContext *ctx) {
         jb_str(&jb, strcmp(ctx->part_ops[i]->name, "cpu") == 0 ? "cpu0" : "gpu0");
     }
     jb_raw(&jb, "]");
-    /* auto's decision for a model that fits (ROADMAP 3.18): the medians of
+    /* auto's decision for a model that fits (ROADMAP 3.18): the best of
      * its probe rounds, each comparison and the gain it had to beat. */
     if (ctx && ctx->auto_decided) {
         static const char *const mode[3] = { "gpu", "cpu", "data" };

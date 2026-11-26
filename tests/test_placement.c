@@ -290,6 +290,33 @@ static PlacementFit noisy_round(unsigned *seed, const double t[4], double noise,
     return f;
 }
 
+/* plan_fit's probe loop on synthetic rounds: PLACEMENT_PROBE_ROUNDS, then
+ * more up to PLACEMENT_PROBE_MAX while a deciding comparison is within its
+ * noise of the bar. Each round's timings are t scaled by noise, and with
+ * probability hit / 100 the CPU's are slower by 1-5x (another process's
+ * burst during the round). Returns the pick; *rounds gets the count. */
+static int probe_loop(unsigned *seed, const double t[4], double noise, int hit, int slots, int *rounds) {
+    PlacementFit r[PLACEMENT_PROBE_MAX];
+    PlacementChoice c;
+    int n = 0;
+    for (;;) {
+        r[n] = noisy_round(seed, t, noise, slots);
+        *seed = *seed * 1103515245u + 12345u;
+        if ((int)((*seed >> 8) % 100) < hit) {
+            double s = 1.0 + (double)((*seed >> 16) % 400) / 100.0;
+            r[n].cpu.per_layer *= s;
+            r[n].cpu.fixed *= s;
+        }
+        n++;
+        if (n < PLACEMENT_PROBE_ROUNDS) continue;
+        (void)placement_pick_stable(r, n, PLACEMENT_DATA_MARGIN, &c);
+        if (n == PLACEMENT_PROBE_MAX || (!placement_more_rounds(&c.cpu) && !placement_more_rounds(&c.data)))
+            break;
+    }
+    if (rounds) *rounds = n;
+    return c.pick;
+}
+
 /* ROADMAP 3.18: auto's choice must not move with probe noise. 1000 starts
  * of one host, each PLACEMENT_PROBE_ROUNDS noisy rounds of the same
  * devices. Near the margin (data 8.5% over the GPU alone at 16 requests,
@@ -338,6 +365,21 @@ static void test_pick_stable_noise(void) {
     TEST_ASSERT_EQ(quiet_n[PLACEMENT_GPU], 1000, "a quiet host, a gain inside the floor: the GPU on every start");
     TEST_ASSERT_EQ(new_n[PLACEMENT_GPU], 1000, "the stable rule: the GPU alone on every start");
     TEST_ASSERT_EQ(far_n[PLACEMENT_DATA], 1000, "a clear gain: data on every start");
+    /* arnold, a quiet host by its load average, where another worker's
+     * burst hit a third of the rounds' CPU steps (the CPU alone read 7 to
+     * 478 tok/s across ten starts of SmolLM2-135M). A clear gain (data 43%
+     * over the GPU) must not lose to those rounds: the first rule (bar =
+     * margin + half the range) picked the GPU on 2 of those 10 starts. */
+    const double clear[4] = { 0.020, 0.040, 0.020, 0.035 };
+    int clear_n[3] = { 0, 0, 0 }, extra = 0;
+    for (int s = 0; s < 1000; s++) {
+        int rounds = 0;
+        clear_n[probe_loop(&seed, clear, 0.06, 33, 16, &rounds)]++;
+        extra += rounds - PLACEMENT_PROBE_ROUNDS;
+    }
+    printf("  clear gain, CPU bursts in 1 of 3 rounds: data %d GPU %d of 1000, %.2f extra rounds a start\n",
+           clear_n[PLACEMENT_DATA], clear_n[PLACEMENT_GPU], extra / 1000.0);
+    TEST_ASSERT(clear_n[PLACEMENT_DATA] >= 950, "CPU bursts: data on at least 95% of starts");
 }
 
 /* The stable rule's comparisons on exact numbers. */
@@ -346,8 +388,9 @@ static void test_pick_stable(void) {
      * rounds (ms at 1 and 16 rows, GPU then CPU, and the drags). The
      * third round's concurrent run met a load spike (x1.61, x1.68): alone,
      * it makes data 10% slower than the GPU and the one-round rule picks
-     * the GPU; the other two give data +40%. The median gain is 40% with a
-     * spread of 25%: data, on any start whose noisy round is one of three. */
+     * the GPU; the other two give data +40%. The best round (each timing
+     * and drag at its least) gives data +43%: data, on any start whose noisy
+     * round is one of three. */
     static const double uhd[3][6] = { { 34.4, 230.4, 56.9, 334.4, 1.04, 1.20 },
                                       { 34.1, 230.6, 58.3, 362.2, 1.04, 1.12 },
                                       { 34.3, 230.4, 88.7, 341.6, 1.61, 1.68 } };
@@ -365,8 +408,8 @@ static void test_pick_stable(void) {
                    "UHD: a quiet round alone picks data");
     TEST_ASSERT_EQ(placement_pick_stable(u, 3, PLACEMENT_DATA_MARGIN, &uc), PLACEMENT_DATA,
                    "UHD: the three rounds pick data");
-    TEST_ASSERT(uc.data.gain > 0.39 && uc.data.gain < 0.41 && uc.data.spread > 0.24 && uc.data.spread < 0.26,
-                "UHD: median gain 40%, spread 25%");
+    TEST_ASSERT(uc.data.gain > 0.42 && uc.data.gain < 0.44 && uc.data.spread < 0.01 &&
+                !placement_more_rounds(&uc.data), "UHD: gain 43% on the best round, far from the bar: no more rounds");
     const double v[4] = { 3, 1, 4, 2 };
     TEST_ASSERT(placement_median(v, 4) == 2.5 && placement_median(v, 3) == 3 && placement_median(v, 1) == 3,
                 "median of even, odd and one");
@@ -380,17 +423,29 @@ static void test_pick_stable(void) {
     TEST_ASSERT(c.cpu.won && c.cpu.b == PLACEMENT_GPU && c.data.b == PLACEMENT_CPU && c.data.won &&
                 c.data.spread == 0 && fabs(c.data.need - PLACEMENT_DATA_MARGIN - PLACEMENT_NOISE_FLOOR) < 1e-12,
                 "the CPU beat the GPU, data the CPU, no spread: the floor");
-    /* Two rounds whose GPU steps ran 50% and 30% slower (data then gains
-     * 5% and 8% over the CPU): the median gain 8%, under the margin, the
-     * CPU alone. */
+    /* Two rounds whose GPU steps ran 50% and 30% slower (another process
+     * on the GPU): the best round is the first, data +14% over the CPU,
+     * over the 13% bar; the rounds disagree (5% and 8% in the slow ones),
+     * so the gain sits within their deviation of the bar: more rounds. */
     r[1].gpu.per_layer *= 1.5;
     r[1].gpu.fixed *= 1.5;
     r[2].gpu.per_layer *= 1.3;
     r[2].gpu.fixed *= 1.3;
+    TEST_ASSERT_EQ(placement_pick_stable(r, 3, PLACEMENT_DATA_MARGIN, &c), PLACEMENT_DATA,
+                   "slowed GPU rounds drop out of the best round: data");
+    TEST_ASSERT(c.data.gain > 0.13 && c.data.gain < 0.15 && c.data.spread > 0.02 &&
+                placement_more_rounds(&c.data), "a gain within two deviations of the bar: more rounds");
+    /* The GPU 30% slower in every round (its true speed): data gains 8%
+     * over the CPU, under the bar: the CPU alone. */
+    for (int k = 0; k < 3; k++) {
+        r[k] = nvk;
+        r[k].gpu.per_layer *= 1.3;
+        r[k].gpu.fixed *= 1.3;
+    }
     TEST_ASSERT_EQ(placement_pick_stable(r, 3, PLACEMENT_DATA_MARGIN, &c), PLACEMENT_CPU,
-                   "a noisy round: data's gain inside the band, the CPU alone");
-    TEST_ASSERT(c.data.gain > 0.07 && c.data.gain < 0.09 && c.data.spread > 0.04 && !c.data.won,
-                "its gain and spread");
+                   "data 8% over the CPU: the CPU alone");
+    TEST_ASSERT(c.data.gain > 0.07 && c.data.gain < 0.09 && !c.data.won && c.data.spread == 0,
+                "its gain, no spread");
     /* The CPU's copy does not fit the RAM left (data_no_room): never data,
      * however much it would gain; the CPU alone still beats the GPU. */
     for (int k = 0; k < 3; k++) { r[k] = nvk; r[k].data_no_room = 1; }

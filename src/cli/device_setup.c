@@ -355,25 +355,27 @@ static uint64_t fit_key(const DvBackendOps *ops, DvDevice *gd, const DeviceSetup
     return placement_cache_key(&k);
 }
 
-/* The rounds' median of each step time and drag into e (data mode's
- * admission reads them through ctx's probe fields). */
-static void entry_medians(PlacementEntry *e, const double g[][2], const double c[][2],
-                          const PlacementFit *f, int n) {
-    double v[4][PLACEMENT_PROBE_ROUNDS], dg[PLACEMENT_PROBE_ROUNDS], dc[PLACEMENT_PROBE_ROUNDS];
+/* Each step time and drag at its least over the rounds into e, as the
+ * stable rule's best round takes them (data mode's admission reads them
+ * through ctx's probe fields). */
+static void entry_best(PlacementEntry *e, const double g[][2], const double c[][2],
+                       const PlacementFit *f, int n) {
     for (int r = 0; r < n; r++) {
-        v[0][r] = c[r][0]; v[1][r] = c[r][1]; v[2][r] = g[r][0]; v[3][r] = g[r][1];
-        dg[r] = f[r].drag_gpu; dc[r] = f[r].drag_cpu;
+        const double v[6] = { c[r][0], c[r][1], g[r][0], g[r][1], f[r].drag_gpu, f[r].drag_cpu };
+        double *out[6] = { &e->t1[0], &e->tn[0], &e->t1[1], &e->tn[1], &e->drag[0], &e->drag[1] };
+        for (int i = 0; i < 6; i++)
+            if (r == 0 || v[i] < *out[i]) *out[i] = v[i];
     }
-    e->t1[0] = placement_median(v[0], n); e->tn[0] = placement_median(v[1], n);
-    e->t1[1] = placement_median(v[2], n); e->tn[1] = placement_median(v[3], n);
-    e->drag[0] = placement_median(dg, n); e->drag[1] = placement_median(dc, n);
 }
 
-/* plan_fit's measurement: PLACEMENT_PROBE_ROUNDS rounds with a CPU probe
- * part (the whole model with one slot of 64 positions: review F10, no
- * --parallel slots of KV only to measure), at R rows and at 1, decided by
- * placement_pick_stable. 0 with *e filled, or -1 with the reason printed
- * (a part or a step failed). */
+/* plan_fit's measurement: probe rounds with a CPU probe part (the whole
+ * model with one slot of 64 positions: review F10, no --parallel slots of
+ * KV only to measure), at R rows and at 1, decided by
+ * placement_pick_stable. PLACEMENT_PROBE_ROUNDS rounds, then more, up to
+ * PLACEMENT_PROBE_MAX, while a comparison that decides the choice sits
+ * within its noise of its bar (placement_more_rounds): the CPU against
+ * the GPU, and data against the device it is compared with. 0 with *e
+ * filled, or -1 with the reason printed (a part or a step failed). */
 static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const TransformerWeights *w,
                      const MoEConfig *mc, const DeviceSetupOptions *o, int rows, int data_no_room,
                      PlacementEntry *e) {
@@ -381,28 +383,33 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
     char err[256] = "";
     DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc };
     DvPart *cp = cpu->part_create(cd, cfg, w, &spec, err, sizeof(err));
-    PlacementFit f[PLACEMENT_PROBE_ROUNDS];
-    double g[PLACEMENT_PROBE_ROUNDS][2], c[PLACEMENT_PROBE_ROUNDS][2];
-    int n = 0;
-    for (; cp && n < PLACEMENT_PROBE_ROUNDS; n++) {
+    PlacementFit f[PLACEMENT_PROBE_MAX];
+    double g[PLACEMENT_PROBE_MAX][2], c[PLACEMENT_PROBE_MAX][2];
+    int n = 0, failed = !cp;
+    memset(e, 0, sizeof(*e));
+    while (!failed && n < PLACEMENT_PROBE_MAX) {
         PlacementFit r = { o->slots, o->gpu_layers == GPU_LAYERS_UNSET, { 0, 0 }, { 0, 0 }, 1.0, 1.0,
                            data_no_room };
-        if (probe_round(ops, ctx->parts[0], ctx->parts_slots, cp, cfg, rows, n > 0, &r, g[n], c[n]) != 0)
+        if (probe_round(ops, ctx->parts[0], ctx->parts_slots, cp, cfg, rows, n > 0, &r, g[n], c[n]) != 0) {
+            failed = 1;
             break;
+        }
         f[n] = r;
         printf("[placement] auto: round %d: decode step at 1 and %d rows: GPU %.1f / %.1f ms, CPU %.1f / "
                "%.1f ms; both at once: GPU x%.2f, CPU x%.2f\n", n + 1, rows, g[n][0] * 1e3, g[n][1] * 1e3,
                c[n][0] * 1e3, c[n][1] * 1e3, r.drag_gpu, r.drag_cpu);
+        n++;
+        if (n < PLACEMENT_PROBE_ROUNDS) continue;
+        (void)placement_pick_stable(f, n, PLACEMENT_DATA_MARGIN, &e->choice);
+        if (!placement_more_rounds(&e->choice.cpu) && !placement_more_rounds(&e->choice.data)) break;
     }
     if (cp) cpu->part_free(cp);
-    if (n < PLACEMENT_PROBE_ROUNDS) {
+    if (failed) {
         fprintf(stderr, "Warning: [placement] auto: could not probe the CPU beside the GPU (%s); the GPU "
                 "alone\n", err[0] ? err : "a probe step failed");
         return -1;
     }
-    memset(e, 0, sizeof(*e));
-    (void)placement_pick_stable(f, n, PLACEMENT_DATA_MARGIN, &e->choice);
-    entry_medians(e, (const double (*)[2])g, (const double (*)[2])c, f, n);
+    entry_best(e, (const double (*)[2])g, (const double (*)[2])c, f, n);
     e->probe_rows = rows;
     return 0;
 }
@@ -412,7 +419,7 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
 static void log_cmp(const char *what, const PlacementCmp *c) {
     static const char *const name[3] = { "the GPU alone", "the CPU alone", "data" };
     if (c->a < 0) return;
-    printf("[placement] auto: %s: %s %+.1f%% over %s, spread %.1f%%, needs > %.1f%%: %s\n", what,
+    printf("[placement] auto: %s: %s %+.1f%% over %s (rounds deviate %.1f%%), needs > %.1f%%: %s\n", what,
            name[c->a], c->gain * 100, name[c->b], c->spread * 100, c->need * 100,
            c->won ? "taken" : "not taken");
 }
@@ -494,7 +501,7 @@ static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tran
     if (o->slots > 1)
         printf(", %d on the CPU and %d on the GPU %.0f", ch->cpu_rows, o->slots - ch->cpu_rows,
                ch->tps[PLACEMENT_DATA]);
-    printf(" (medians)\n");
+    printf(" (best of %d rounds)\n", ch->rounds);
     log_cmp("one device", &ch->cpu);
     log_cmp("both devices", &ch->data);
     int cpu_ok = o->gpu_layers == GPU_LAYERS_UNSET;

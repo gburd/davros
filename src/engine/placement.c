@@ -107,49 +107,70 @@ double placement_median(const double *v, int n) {
     return n % 2 ? s[n / 2] : 0.5 * (s[n / 2 - 1] + s[n / 2]);
 }
 
-/* Challenger a against mode b over the rounds' rates t[mode][round]: the
- * median and spread of the per-round gains. */
-static PlacementCmp compare(double t[3][64], int n, int a, int b, double margin) {
-    double g[64], lo = 0, hi = 0;
-    for (int r = 0; r < n; r++) {
-        g[r] = t[b][r] > 0 ? t[a][r] / t[b][r] - 1.0 : 0.0;
-        if (r == 0 || g[r] < lo) lo = g[r];
-        if (r == 0 || g[r] > hi) hi = g[r];
+/* The line through each device's fastest step over the rounds at 1 row
+ * and at k rows (dev 0 the GPU, 1 the CPU). */
+static PlacementCost line_min(const PlacementFit *r, int n, int dev, int k) {
+    double t1 = -1, tk = -1;
+    for (int i = 0; i < n; i++) {
+        PlacementCost c = dev ? r[i].cpu : r[i].gpu;
+        double a = cost_at(c, 1), b = cost_at(c, k);
+        if (t1 < 0 || a < t1) t1 = a;
+        if (tk < 0 || b < tk) tk = b;
     }
-    PlacementCmp c = { a, b, placement_median(g, n), 0.5 * (hi - lo), 0, 0 };
-    c.need = margin + (c.spread > PLACEMENT_NOISE_FLOOR ? c.spread : PLACEMENT_NOISE_FLOOR);
+    return placement_cost_fit(1, t1, k, tk);
+}
+
+/* Challenger a against mode b: the gain on the best round's rates (tps)
+ * and the median absolute deviation of the per-round gains t[mode][round]
+ * about their median. */
+static PlacementCmp compare(const double tps[3], double t[3][64], int n, int a, int b, double margin) {
+    double g[64], dev[64];
+    for (int r = 0; r < n; r++) g[r] = t[b][r] > 0 ? t[a][r] / t[b][r] - 1.0 : 0.0;
+    double med = placement_median(g, n);
+    for (int r = 0; r < n; r++) dev[r] = fabs(g[r] - med);
+    double gain = tps[b] > 0 ? tps[a] / tps[b] - 1.0 : 0.0;
+    PlacementCmp c = { a, b, gain, placement_median(dev, n), margin + PLACEMENT_NOISE_FLOOR, 0 };
     c.won = c.gain > c.need;
     return c;
 }
 
+int placement_more_rounds(const PlacementCmp *c) {
+    return c->a >= 0 && fabs(c->gain - c->need) < PLACEMENT_MORE_MADS * c->spread + PLACEMENT_MORE_SLACK;
+}
+
 int placement_pick_stable(const PlacementFit *rounds, int n, double margin, PlacementChoice *out) {
     double t[3][64];
-    int rows[64];
     if (n > 64) n = 64;
     if (n < 1) n = 1;
-    /* Step 1: each round's rates by placement_pick_fit's cost model. */
+    /* Step 1: each round's rates by placement_pick_fit's cost model, for
+     * the spread. */
     for (int r = 0; r < n; r++) {
         double tps[3];
-        (void)placement_pick_fit(&rounds[r], margin, tps, &rows[r]);
+        (void)placement_pick_fit(&rounds[r], margin, tps, NULL);
         for (int m = 0; m < 3; m++) t[m][r] = tps[m];
+    }
+    /* Step 2: the best round: every step time and drag at its least over
+     * the rounds. Another process can only slow a step, so the least is
+     * the devices' own speed; a burst that hit some rounds drops out. */
+    const PlacementFit *f = &rounds[0];
+    int k = f->slots > 1 ? f->slots : 2;
+    PlacementFit best = *f;
+    best.gpu = line_min(rounds, n, 0, k);
+    best.cpu = line_min(rounds, n, 1, k);
+    for (int r = 1; r < n; r++) {
+        if (rounds[r].drag_gpu < best.drag_gpu) best.drag_gpu = rounds[r].drag_gpu;
+        if (rounds[r].drag_cpu < best.drag_cpu) best.drag_cpu = rounds[r].drag_cpu;
     }
     PlacementChoice c;
     memset(&c, 0, sizeof(c));
     c.rounds = n;
-    for (int m = 0; m < 3; m++) c.tps[m] = placement_median(t[m], n);
-    /* data's CPU share: the round whose data rate is nearest its median. */
-    int mid = 0;
-    for (int r = 1; r < n; r++)
-        if (fabs(t[PLACEMENT_DATA][r] - c.tps[PLACEMENT_DATA]) <
-            fabs(t[PLACEMENT_DATA][mid] - c.tps[PLACEMENT_DATA])) mid = r;
-    c.cpu_rows = rows[mid];
-    /* Step 2: the simplest choice (the GPU, or the CPU when it beats it),
+    (void)placement_pick_fit(&best, margin, c.tps, &c.cpu_rows);
+    /* Step 3: the simplest choice (the GPU, or the CPU when it beats it),
      * then data against that one. */
     const PlacementCmp none = { -1, -1, 0, 0, 0, 0 };
-    const PlacementFit *f = &rounds[0];
-    c.cpu = f->cpu_ok ? compare(t, n, PLACEMENT_CPU, PLACEMENT_GPU, margin) : none;
+    c.cpu = f->cpu_ok ? compare(c.tps, t, n, PLACEMENT_CPU, PLACEMENT_GPU, margin) : none;
     int alone = c.cpu.won ? PLACEMENT_CPU : PLACEMENT_GPU;
-    c.data = f->slots > 1 && !f->data_no_room ? compare(t, n, PLACEMENT_DATA, alone, margin) : none;
+    c.data = f->slots > 1 && !f->data_no_room ? compare(c.tps, t, n, PLACEMENT_DATA, alone, margin) : none;
     c.pick = c.data.won ? PLACEMENT_DATA : alone;
     *out = c;
     return c.pick;
