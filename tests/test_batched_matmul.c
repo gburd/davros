@@ -131,9 +131,11 @@ static void test_f16_batch_matches_single(void) {
 }
 
 /* ── F16 GEMV vs. a scalar reference (2026-11-20, NEON path) ────────────────
- * n = 67 runs the 16-wide loop, the 4-wide loop and the scalar tail. */
+ * n = 91 runs every loop of each form: the 32-wide, 8-wide and scalar-tail
+ * loops of AVX and AVX2, the 64-, 16- and 8-wide loops and the tail of
+ * AVX-512, and the 16-wide, 4-wide and tail loops of NEON. */
 static void test_f16_gemv_matches_reference(void) {
-    int n = 67, d = 5;
+    int n = 91, d = 5;
     tn_u16 *w = (tn_u16 *)malloc((size_t)n * d * sizeof(tn_u16));
     fill_f16_safe(w, n * d, 777);
     float *x = (float *)malloc((size_t)n * sizeof(float));
@@ -146,7 +148,7 @@ static void test_f16_gemv_matches_reference(void) {
         for (int j = 0; j < n; j++) ref += (double)tn_f16_to_f32(w[(size_t)i * n + j]) * x[j];
         if (fabs((double)out[i] - ref) > TOL * (fabs(ref) + 1.0)) all_match = 0;
     }
-    TEST_ASSERT(all_match, "F16 GEMV matches a scalar reference (n = 67)");
+    TEST_ASSERT(all_match, "F16 GEMV matches a scalar reference (n = 91)");
     free(w); free(x);
 }
 
