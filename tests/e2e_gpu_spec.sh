@@ -10,7 +10,10 @@
 # penalties, and a CJK and emoji prompt (multibyte characters across token
 # boundaries, the streamed text held back to whole characters).
 # reasoning_content (a thinking model's <think> block, e.g. Qwen3) must be
-# the same too, not only content.
+# the same too, not only content. One CJK case turns thinking off
+# (chat_template_kwargs), so a thinking model, whose other replies spend
+# their tokens on reasoning, still compares content; the run fails when no
+# reply had content.
 # Skips (exit 0) without a Vulkan module or device. E2E_DEVICE=cuda (or
 # hip) runs the same cases on davros-cuda.so (davros-hip.so) with 8 draft
 # tokens a step (the server's most): its kernels switch at 8 rows
@@ -65,8 +68,9 @@ port = int(sys.argv[1])
 LIST = "Repeat this list five times exactly: alpha, beta, gamma, delta, alpha, beta, gamma, delta."
 CJK = "请把下面这句话重复五遍：我喜欢吃苹果和香蕉。🍎🍌 我喜欢吃苹果和香蕉。🍎🍌"
 PEN = {"temperature": 0, "repetition_penalty": 1.3, "presence_penalty": 0.8, "frequency_penalty": 0.5}
+NOTHINK = {"temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
 cases = [("list-penalties", LIST, PEN), ("cjk-greedy", CJK, {"temperature": 0}), ("cjk-penalties", CJK, PEN),
-         ("cjk-seeded", CJK, {"temperature": 0.9, "top_p": 0.9, "seed": 7})]
+         ("cjk-seeded", CJK, {"temperature": 0.9, "top_p": 0.9, "seed": 7}), ("cjk-nothink", CJK, NOTHINK)]
 for name, prompt, extra in cases:
     for stream in (False, True):
         body = dict({"messages": [{"role": "user", "content": prompt}], "max_tokens": 120, "stream": stream}, **extra)
@@ -105,18 +109,19 @@ stop_server
 
 for f in off ngram; do
     n=$(wc -l < "$TMP/$f.txt")
-    [ "$n" -eq 8 ] || fail "--spec $f: $n of 8 replies read (a reply that is not UTF-8 JSON?)"
+    [ "$n" -eq 10 ] || fail "--spec $f: $n of 10 replies read (a reply that is not UTF-8 JSON?)"
 done
 show() {   # label off-hex ngram-hex
     python3 -c 'import sys
 h = lambda x: bytes.fromhex("" if x == "-" else x).decode("utf-8", "replace")[:200]
 print("    " + sys.argv[1] + " off:  ", h(sys.argv[2])); print("    " + sys.argv[1] + " ngram:", h(sys.argv[3]))' "$@"
 }
-n_think=0
+n_think=0; n_content=0
 while read -r name kind off off_think; do
     line=$(awk -v n="$name" -v k="$kind" '$1 == n && $2 == k {print $3, $4}' "$TMP/ngram.txt")
     got=${line% *}; got_think=${line#* }
     [ "$off_think" != "-" ] && n_think=$((n_think + 1))
+    [ "$off" != "-" ] && n_content=$((n_content + 1))
     if [ -n "$off" ] && [ "$got" = "$off" ] && [ "$got_think" = "$off_think" ]; then
         pass "$name ($kind): --spec ngram gives the --spec off content and reasoning"
     else
@@ -125,7 +130,12 @@ while read -r name kind off off_think; do
         [ "$got_think" = "$off_think" ] || show reasoning "$off_think" "${got_think:--}"
     fi
 done < "$TMP/off.txt"
-echo "  (reasoning_content compared in $n_think of 8 replies)"
+echo "  (reasoning_content compared in $n_think of 10 replies)"
+if [ "$n_content" -gt 0 ]; then
+    pass "content compared in $n_content of 10 replies"
+else
+    fail "no reply had content: only reasoning was compared"
+fi
 if [ "${kept:-0}" -gt 0 ] 2>/dev/null; then pass "drafts kept: $kept"; else fail "no drafts kept ('${kept:-}')"; fi
 
 echo ""
