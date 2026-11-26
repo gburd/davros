@@ -113,20 +113,22 @@
   activations (bge GELU 703 of 1030 ms) and LayerNorm.
   The AVX-512 tile follows `vec_dot_avx512`'s order (16-lane chain, one 8-lane step, tail),
   tested on the t4's Xeon 8259CL. The decoder's batched activation runs one row per call, so
-  silu_avx512's scalar tail does not make a row's bits depend on the row count.
+  silu_avx512's scalar tail does not make a row's bits depend on the row count. The encoder's
+  attention tiles each sequence's keys from its own first row, so a batched input or rerank
+  pair gets the bits it gets alone (before, a tile grid from the batch's row 0 moved values by
+  up to 2.1e-7).
 - Not covered: `--simd scalar` on x86 keeps the row kernel (on ARM `tn_vec_dot` is always the
   NEON `vec_dot`, so the tile runs there too, with the same bits); fewer than 8 rows keep it
   (measured mixed on wixa, 0.56-1.55x); decoder embedding models still run one input per pass.
   Rows wider than 8192 lose half the rate: from n = 4096 a row block is 4 rows and every block
   streams all of x (t4, 16 threads, F16, 512 tokens: 600-650 GFLOP/s up to n = 8192, 286 at
   n = 28672, master 88); blocking over n with the vector accumulators carried between blocks
-  would keep the bits. A batched `/v1/embeddings` input differs from the same input alone by
-  up to 2.1e-7 (attention key tiles start at multiples of 64 from the batch's first row).
-  `/v1/embeddings` batches keep the encoder scratch they grow (up to 4096 rows, about 145 MB at
+  would keep the bits. `/v1/embeddings` batches keep the encoder scratch they grow (up to 4096 rows, about 145 MB at
   dim 384 and ff 1536) for the device thread's life.
 - Verified: test_batched_matmul (bits against `tn_vec_dot` per pair, two token blocks, plus a
-  double-sum tolerance), test_gguf_loader_checks (batched embeddings equal one at a time within
-  1e-5); e2e_encoders with the same max diffs from llama.cpp; a 9600-shape bit sweep on the
+  double-sum tolerance), test_gguf_loader_checks (batched embeddings and rank scores equal one
+  at a time, bit for bit); embcmp 16/16 identical on bge-small, modernbert-embed and bge-m3;
+  e2e_encoders with the same max diffs from llama.cpp; a 9600-shape bit sweep on the
   dist objects (AVX-512 and AVX2 tiers) and on NEON; nuc and wixa A/B 6 rounds against master
   and llama.cpp 7d7f028 (see the commit messages; summary in the CHANGELOG line).
 
