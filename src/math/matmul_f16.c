@@ -40,9 +40,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#if TN_HAS_AVX512
-#  include <immintrin.h>
-#elif TN_HAS_AVX2
+#if TN_HAS_AVX512 || TN_HAS_AVX2 || (defined(__AVX__) && defined(__F16C__))
 #  include <immintrin.h>
 #elif TN_HAS_NEON
 #  include <arm_neon.h>
@@ -158,6 +156,36 @@ static void matmul_f16_task(void *arg, int thread_id, int start, int end) {
         for (; j < a->n; j++) {
             val += f16_to_f32_scalar(row[j]) * a->x[j];
         }
+        a->out[i] = val;
+    }
+
+#elif defined(__AVX__) && defined(__F16C__)
+    /* AVX with F16C but no FMA (Ivy Bridge, 2026-11-26): the AVX2 loop with
+     * a multiply and an add in place of each FMA. */
+    for (int i = start; i < end; i++) {
+        const tn_u16 *row = a->w + (size_t)i * a->n;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+        int j = 0;
+        for (; j + 31 < a->n; j += 32) {
+            const __m128i *h = (const __m128i *)&row[j];
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h)),
+                                                     _mm256_loadu_ps(&a->x[j])));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h + 1)),
+                                                     _mm256_loadu_ps(&a->x[j + 8])));
+            acc2 = _mm256_add_ps(acc2, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h + 2)),
+                                                     _mm256_loadu_ps(&a->x[j + 16])));
+            acc3 = _mm256_add_ps(acc3, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h + 3)),
+                                                     _mm256_loadu_ps(&a->x[j + 24])));
+        }
+        __m256 acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        for (; j + 7 < a->n; j += 8)
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_cvtph_ps(
+                                     _mm_loadu_si128((const __m128i *)&row[j])),
+                                     _mm256_loadu_ps(&a->x[j])));
+        __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+        s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        float val = _mm_cvtss_f32(_mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1)));
+        for (; j < a->n; j++) val += f16_to_f32_scalar(row[j]) * a->x[j];
         a->out[i] = val;
     }
 
