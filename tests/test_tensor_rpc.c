@@ -278,6 +278,7 @@ static int coordinator_setup(Coordinator *co, int port, int retry_s) {
     snprintf(spec, sizeof(spec), "127.0.0.1:%d@0-2", port);
     if (dist_plan_parse(&co->dp, spec, 2) != 0) return -1;
     co->dp.retry_s = retry_s;
+    co->dp.startup_s = retry_s;
     return dist_plan_connect(&co->dp, &co->cfg, &co->w, NULL, NULL) == TN_OK ? 0 : -1;
 }
 

@@ -263,9 +263,10 @@ void print_usage(const char *prog_name) {
     printf("                      layers on workers started with the same model file.\n");
     printf("  --remote-retry-s <s> When a worker is lost, reconnect for up to this many\n");
     printf("                      seconds and replay the tokens so far to rebuild its\n");
-    printf("                      cache, then go on; at start-up, wait as long for a\n");
-    printf("                      worker that is down or busy (default: %d; 0 = stop\n", DIST_RETRY_S_DEFAULT);
-    printf("                      at once).\n");
+    printf("                      cache, then go on (default: %d; 0 = stop at once).\n", DIST_RETRY_S_DEFAULT);
+    printf("                      At start-up, wait as long for a worker that is down\n");
+    printf("                      or busy (default: %d s, past a worker's default\n", DAVROS_CLIENT_TIMEOUT_DEFAULT + 5);
+    printf("                      --client-timeout; 0 = one attempt).\n");
     printf("  --plan-layers <s>   Print a layer split proportional to each node's RAM in GB\n");
     printf("                      (e.g. 16,8,8 — first entry is this coordinator), then exit.\n");
 
@@ -761,6 +762,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->remote_layers = argv[++i];
         } else if (strcmp(argv[i], "--remote-retry-s") == 0 && i + 1 < argc) {
             args->remote_retry_s = atoi(argv[++i]);
+            args->remote_retry_set = true;
             if (args->remote_retry_s < 0 || args->remote_retry_s > DIST_RETRY_S_MAX) {
                 fprintf(stderr, "Error: --remote-retry-s must be 0..%d seconds\n", DIST_RETRY_S_MAX);
                 return TN_ERR_INVALID_CONFIG;

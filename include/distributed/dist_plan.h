@@ -43,6 +43,9 @@ typedef struct {
     RemoteNode nodes[DIST_MAX_NODES];
     int        dim;
     int        retry_s;   /* --remote-retry-s: reconnect window, 0 = fail at once */
+    /* Seconds dist_plan_connect() waits for a worker that is down or busy
+     * (0 = one attempt). */
+    int        startup_s;
     /* --client-timeout: a FORWARD whose reply has not arrived after this
      * many seconds counts as a lost worker (a hung or partitioned host
      * never closes the connection). 0 = wait forever. */
@@ -72,7 +75,8 @@ void dist_plan_layers_by_ram(int n_layers, const long long *ram, int n_nodes,
 
 /* Connects to every node and validates its INFO handshake against cfg/mc.
  * Keeps cfg, w, mc and tp for replay after a reconnect: the plan serves this
- * one model (set dp->retry_s after dist_plan_parse, before this call). */
+ * one model (set dp->retry_s and startup_s after dist_plan_parse, before
+ * this call). */
 TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, ThreadPool *tp);
 void         dist_plan_close(DistPlan *dp);

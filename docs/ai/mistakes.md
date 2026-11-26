@@ -120,6 +120,10 @@
   connection closes in about 10 s.
 - Prevention: one connect policy for start-up and recovery; when a server holds a single slot
   per client, check how the slot frees when the client vanishes silently.
+- Review (2026-11-26): the start-up window equalled the worker's `--client-timeout` (both 30 s),
+  and the attempt made at the deadline got a deadline already past, so a stopped coordinator
+  still failed the next one, 3 of 3 runs. A retry window equal to the other side's release
+  timeout ties: give each attempt its own time, and make the default window outlast the release.
 
 ### 2026-11-24 — e2e_gpu_split assumed 16 invariant rows on CUDA for every weight type
 

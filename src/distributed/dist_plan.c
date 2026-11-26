@@ -126,6 +126,8 @@ static TernaryError connect_node(DistPlan *dp, RemoteNode *nd, int64_t deadline_
 static TernaryError reconnect(DistPlan *dp, RemoteNode *node, int64_t deadline_ns,
                               char *why, size_t why_n);
 
+#define NS_PER_S (1000LL * 1000 * 1000)
+
 TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, ThreadPool *tp) {
     dp->dim = cfg->dim;
@@ -147,9 +149,9 @@ TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const Transforme
          * keepalive or its --client-timeout gives up on that one), is
          * waited for as a lost one is: libcmc finding F1, 2026-11-25. */
         int final = e == TN_ERR_DIMENSION_MISMATCH || e == TN_ERR_INVALID_CONFIG;
-        if (e != TN_OK && !final && dp->retry_s > 0) {
-            fprintf(stderr, "[dist] %s; retrying for up to %d s\n", why, dp->retry_s);
-            int64_t deadline = xtc_clock_mono() + (int64_t)dp->retry_s * 1000 * 1000 * 1000;
+        if (e != TN_OK && !final && dp->startup_s > 0) {
+            fprintf(stderr, "[dist] %s; retrying for up to %d s\n", why, dp->startup_s);
+            int64_t deadline = xtc_clock_mono() + (int64_t)dp->startup_s * NS_PER_S;
             e = reconnect(dp, nd, deadline, why, sizeof(why));
         }
         if (e != TN_OK) {
@@ -210,18 +212,26 @@ static TernaryError send_forward(DistPlan *dp, RemoteNode *node, float *x, int p
     return e;
 }
 
-/* Reconnects to `node` with backoff (100 ms doubling to 5 s) until it
+/* Reconnects to `node` with backoff (100 ms doubling to 1 s) until it
  * answers the handshake or deadline_ns passes. A worker that serves another
  * model or range is final; one that is busy is retried (it may not have
  * seen the old connection close yet). Returns TN_OK or the last error. */
 static TernaryError reconnect(DistPlan *dp, RemoteNode *node, int64_t deadline_ns,
                               char *why, size_t why_n) {
-    const int64_t max_backoff = 5LL * 1000 * 1000 * 1000;
+    /* A 1 s cap reaches a worker within a second of its slot freeing. */
+    const int64_t max_backoff = NS_PER_S;
     int64_t backoff = 100LL * 1000 * 1000;
     rpc_close(node->fd);
     node->fd = -1;
     for (;;) {
-        TernaryError e = connect_node(dp, node, deadline_ns, why, why_n);
+        /* Each attempt gets at least 1 s for its connect and handshake, even
+         * past the deadline: the attempt made at the deadline otherwise
+         * failed before it began, and a worker freeing its slot then (its
+         * --client-timeout equal to this window) was never reached
+         * (review F1, 2026-11-26). */
+        int64_t floor_ns = xtc_clock_mono() + NS_PER_S;
+        TernaryError e = connect_node(dp, node, deadline_ns > floor_ns ? deadline_ns : floor_ns,
+                                      why, why_n);
         if (e == TN_OK || e == TN_ERR_DIMENSION_MISMATCH || e == TN_ERR_INVALID_CONFIG) return e;
         int64_t left = deadline_ns - xtc_clock_mono();
         if (left <= 0) return e;

@@ -1334,6 +1334,12 @@ int main(int argc, char **argv) {
         }
         int parsed = dist_plan_parse(&dist_plan, args.remote_layers, p.n_layers) == 0;
         dist_plan.retry_s = args.remote_retry_s;
+        /* Unless --remote-retry-s was given, the start-up wait outlasts a
+         * worker's default --client-timeout: a coordinator stopped while it
+         * held the worker frees the slot only then (review F1, 2026-11-26). */
+        int startup_floor_s = DAVROS_CLIENT_TIMEOUT_DEFAULT + 5;
+        dist_plan.startup_s = args.remote_retry_set || args.remote_retry_s >= startup_floor_s
+                                  ? args.remote_retry_s : startup_floor_s;
         dist_plan.step_timeout_s = args.client_timeout_s;
         if (!parsed || dist_plan_connect(&dist_plan, &p, &w, &mc, tp) != TN_OK) {
             fprintf(stderr, "Error: could not set up --remote-layers\n");

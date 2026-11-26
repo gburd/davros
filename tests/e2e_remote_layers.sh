@@ -14,7 +14,10 @@
 #     SIGTERM drains it and it exits 0; a coordinator stopped (SIGSTOP) or
 #     lost without a FIN (nft drop in a network namespace) is dropped by
 #     --client-timeout or TCP keepalive, and the next coordinator's start-up
-#     connect retries past "Busy" within --remote-retry-s (2026-11-25);
+#     connect retries past "Busy" within --remote-retry-s (2026-11-25), also
+#     when that window ends as the worker's --client-timeout frees it, and by
+#     default for longer than the worker's default --client-timeout
+#     (2026-11-26);
 #   - the REPL and its /agent loop stop on a dead worker and exit 1, and
 #     --memory-db is refused with --remote-layers (2026-11-15: they kept
 #     sampling the last good logits), and so is a server's --device vulkan
@@ -193,10 +196,31 @@ timeout 30 $BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "What is the capital of F
 rc=$?
 kill -9 "$stopped_pid" 2>/dev/null; wait "$stopped_pid" 2>/dev/null
 if [ "$rc" = 0 ] && grep -q Paris "$TMP/after_stopped.out" &&
-   grep -q 'Busy serving another client; retrying' "$TMP/after_stopped.out"; then
-    pass "a stopped coordinator: the next one retries past Busy and is served"
+   grep -q 'Busy serving another client; retrying for up to 35 s' "$TMP/after_stopped.out"; then
+    pass "a stopped coordinator: the next one retries past Busy (35 s by default) and is served"
 else
     fail "after a stopped coordinator: rc=$rc $(tail -c 300 "$TMP/after_stopped.out")"
+fi
+# The tie: the worker's --client-timeout frees the slot as the next
+# coordinator's --remote-retry-s ends, both 3 s. Its last attempt starts at
+# the deadline and still gets time to connect (review F1, 2026-11-26: that
+# attempt failed at once, and the coordinator exited 1 after 3.1 s).
+kill_worker
+start_worker --client-timeout 3 || { echo "worker did not restart"; exit 1; }
+$BIN "${COMMON[@]}" "${REMOTE0[@]}" "${LONG[@]}" > "$TMP/tie1.out" 2>&1 &
+stopped_pid=$!
+stop_after_text "$TMP/tie1.out" "$stopped_pid" 33 || echo "  (the text did not appear)"
+t0=$(date +%s%N)
+timeout 30 $BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 3 \
+    --prompt "What is the capital of France?" --max-tokens 16 --temperature 0 \
+    > "$TMP/tie2.out" 2>&1
+rc=$?
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+kill -9 "$stopped_pid" 2>/dev/null; wait "$stopped_pid" 2>/dev/null
+if [ "$rc" = 0 ] && grep -q Paris "$TMP/tie2.out"; then
+    pass "worker --client-timeout 3, next coordinator --remote-retry-s 3: served ($ms ms)"
+else
+    fail "the 3 s tie: rc=$rc after $ms ms $(grep -h '\[dist\]\|Error' "$TMP/tie2.out" | tail -3)"
 fi
 # The same with the coordinator's host gone (no FIN, no ACK: power loss), in
 # a network namespace where nft drops its connection: TCP keepalive frees
