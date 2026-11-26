@@ -61,6 +61,10 @@ const char *tn_isa_names(uint32_t mask, char *buf, int cap);
  * (what is missing, what runs instead) into msg and returns -1. */
 int tn_isa_check(char *msg, int cap);
 
+/* tn_isa_check() for the given needed set in place of tn_isa_needed(), so a
+ * test can check the message of a build other than its own. */
+int tn_isa_check_for(uint32_t needed, char *msg, int cap);
+
 /* tn_isa_check(); on failure prints its message to stderr and exits 1. */
 void tn_isa_require(void);
 

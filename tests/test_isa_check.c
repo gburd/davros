@@ -47,6 +47,24 @@ static void test_disable_fires(void) {
     unsetenv("TN_CPU_DISABLE");
 }
 
+/* A build that needs nothing above x86-64-v2 (the portable build) cannot
+ * send the user to the portable build. */
+static void test_message_below_v2(void) {
+    char msg[1024] = "";
+    const uint32_t v2 = TN_ISA_SSE3 | TN_ISA_SSSE3 | TN_ISA_SSE41 | TN_ISA_SSE42 | TN_ISA_POPCNT;
+    setenv("TN_CPU_DISABLE", "sse4.2,popcnt", 1);
+    TEST_ASSERT(tn_isa_check_for(v2, msg, (int)sizeof(msg)) == -1, "a v2 build refuses");
+    TEST_ASSERT(strstr(msg, "lacks SSE4.2, POPCNT") != NULL, "it names what is missing");
+    TEST_ASSERT(strstr(msg, "below x86-64-v2") != NULL, "it says the CPU is below the floor");
+    TEST_ASSERT(strstr(msg, "make dist") == NULL, "it does not point at the portable build");
+    setenv("TN_CPU_DISABLE", "avx2", 1);
+    TEST_ASSERT(tn_isa_check_for(v2 | TN_ISA_AVX2, msg, (int)sizeof(msg)) == -1,
+                "an AVX2 build refuses");
+    TEST_ASSERT(strstr(msg, "make dist") != NULL, "an AVX2 build points at the portable build");
+    TEST_ASSERT(strstr(msg, "below x86-64-v2") == NULL, "and does not call the CPU below v2");
+    unsetenv("TN_CPU_DISABLE");
+}
+
 /* The first call of tn_cpu_features_detect() caches its answer: this test
  * owns it, so it runs before anything else in the binary asks. */
 static void test_features_masked(void) {
@@ -63,6 +81,7 @@ int main(void) {
 #if TN_ARCH_X86
     RUN_TEST(test_features_masked);
     RUN_TEST(test_disable_fires);
+    RUN_TEST(test_message_below_v2);
 #endif
     RUN_TEST(test_this_cpu_passes);
     RUN_TEST(test_names);

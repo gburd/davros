@@ -126,19 +126,29 @@ uint32_t tn_isa_cpu(void) {
 }
 
 
-int tn_isa_check(char *msg, int cap) {
-    uint32_t missing = tn_isa_needed() & ~tn_isa_cpu();
+/* x86-64-v2: the portable build's floor, so the oldest CPU davros runs on. */
+#define ISA_X86_64_V2 (TN_ISA_SSE3 | TN_ISA_SSSE3 | TN_ISA_SSE41 | TN_ISA_SSE42 | TN_ISA_POPCNT)
+
+int tn_isa_check_for(uint32_t needed, char *msg, int cap) {
+    uint32_t missing = needed & ~tn_isa_cpu();
     if (!missing) return 0;
+    /* A build that needs nothing above x86-64-v2 (the portable build among
+     * them) has no other davros to point at. */
+    const char *advice = (needed & ~(uint32_t)ISA_X86_64_V2)
+        ? "Run a davros built on this CPU (make release), or the portable build (make dist, "
+          "the released binary), which runs on any x86-64-v2 CPU.\n"
+        : "This CPU is below x86-64-v2 (SSE4.2 and POPCNT), the oldest x86 level davros "
+          "supports.\n";
     char miss[256], built[256];
     snprintf(msg, (size_t)cap,
              "davros: this CPU lacks %s, which this build of davros uses (it was built for %s).\n"
-             "Stopping here: the first such instruction would end the process with SIGILL.\n"
-             "Run a davros built on this CPU (make release), or the portable build (make dist, "
-             "the released binary), which runs on any x86-64-v2 CPU.\n",
+             "Stopping here: the first such instruction would end the process with SIGILL.\n%s",
              tn_isa_names(missing, miss, (int)sizeof(miss)),
-             tn_isa_names(tn_isa_needed(), built, (int)sizeof(built)));
+             tn_isa_names(needed, built, (int)sizeof(built)), advice);
     return -1;
 }
+
+int tn_isa_check(char *msg, int cap) { return tn_isa_check_for(tn_isa_needed(), msg, cap); }
 
 void tn_isa_require(void) {
     char msg[1024];
@@ -164,11 +174,14 @@ static void isa_check_at_start(void) { tn_isa_require(); }
 
 uint32_t tn_isa_cpu(void) { return 0; }
 
-int tn_isa_check(char *msg, int cap) {
+int tn_isa_check_for(uint32_t needed, char *msg, int cap) {
+    (void)needed;
     (void)msg;
     (void)cap;
     return 0;
 }
+
+int tn_isa_check(char *msg, int cap) { return tn_isa_check_for(0, msg, cap); }
 
 void tn_isa_require(void) {}
 
