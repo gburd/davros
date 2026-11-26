@@ -970,6 +970,9 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
     ctx->prefill_min_rows = o->rows < PREFILL_MIN_ROWS_DEFAULT ? o->rows : PREFILL_MIN_ROWS_DEFAULT;
     printf("[%s] %s: prompt chunks of %d to %d rows; the CPU decodes and runs the rest\n", ops->name,
            ctx->prefill_name, ctx->prefill_min_rows, ctx->prefill_max_rows);
+    printf("[%s] greedy text can differ from a CPU-only server's after a prompt the device ran: "
+           "the CPU rounds activations to 8 bits, the device does not (an NPU computes in f16)\n",
+           ops->name);
     lora_registry_refuse(&ctx->loras, "LoRA adapters are not on the prefill device; this server "
                          "runs prompt chunks with --device");
     return 0;

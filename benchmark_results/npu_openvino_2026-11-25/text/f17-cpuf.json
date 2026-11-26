@@ -1,0 +1,84 @@
+{
+ "start_s": 1.0517568588256836,
+ "graphs_s": 1.0517661571502686,
+ "results": [
+  {
+   "text": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is",
+   "prompt_tokens": 5,
+   "secs": 5.908546209335327,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 1377.72,
+    "prompt_per_second": 3.6292,
+    "predicted_n": 24,
+    "predicted_ms": 4514.13,
+    "predicted_per_second": 5.31664
+   }
+  },
+  {
+   "text": " The story is about a ship that is caught in a storm. The ship is rocked by the waves and the lantern",
+   "prompt_tokens": 70,
+   "secs": 17.22021770477295,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 12603,
+    "prompt_per_second": 5.55425,
+    "predicted_n": 24,
+    "predicted_ms": 4588.46,
+    "predicted_per_second": 5.23051
+   }
+  },
+  {
+   "text": "\n\nThe story is about a keeper of a lighthouse who is trying to keep his ship safe from a storm. He",
+   "prompt_tokens": 210,
+   "secs": 43.297324895858765,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 208,
+    "prompt_ms": 38497,
+    "prompt_per_second": 5.40302,
+    "predicted_n": 24,
+    "predicted_ms": 4738.08,
+    "predicted_per_second": 5.06534
+   }
+  },
+  {
+   "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a ship comes to the harbor",
+   "prompt_tokens": 410,
+   "secs": 80.22624135017395,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 408,
+    "prompt_ms": 75292.8,
+    "prompt_per_second": 5.41884,
+    "predicted_n": 24,
+    "predicted_ms": 4858.05,
+    "predicted_per_second": 4.94026
+   }
+  },
+  {
+   "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a storm comes and the lighthouse",
+   "prompt_tokens": 710,
+   "secs": 136.33346581459045,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 708,
+    "prompt_ms": 131473,
+    "prompt_per_second": 5.38512,
+    "predicted_n": 24,
+    "predicted_ms": 4839.18,
+    "predicted_per_second": 4.95952
+   }
+  }
+ ],
+ "metrics": [],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": null
+ }
+}

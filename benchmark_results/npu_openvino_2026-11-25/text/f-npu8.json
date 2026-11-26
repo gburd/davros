@@ -1,0 +1,94 @@
+{
+ "start_s": 1.0672130584716797,
+ "graphs_s": 207.27174305915833,
+ "results": [
+  {
+   "text": " Paris. Paris is the largest city in France and the second most populous city in the European Union. Paris is known for",
+   "prompt_tokens": 5,
+   "secs": 0.42113184928894043,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 39.9406,
+    "prompt_per_second": 125.186,
+    "predicted_n": 24,
+    "predicted_ms": 362.7,
+    "predicted_per_second": 66.1703
+   }
+  },
+  {
+   "text": " The ship is a 19th century sailing ship that was built in the 1850s. The",
+   "prompt_tokens": 70,
+   "secs": 0.4888467788696289,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 78.9974,
+    "prompt_per_second": 886.105,
+    "predicted_n": 24,
+    "predicted_ms": 394.045,
+    "predicted_per_second": 60.9068
+   }
+  },
+  {
+   "text": " The ship is a small, small-sized, small-sized, small-sized, small-sized, small-",
+   "prompt_tokens": 210,
+   "secs": 0.42119884490966797,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 210,
+    "prompt_ms": 32.2731,
+    "prompt_per_second": 6506.97,
+    "predicted_n": 24,
+    "predicted_ms": 373.187,
+    "predicted_per_second": 64.311
+   }
+  },
+  {
+   "text": " The story is about a young woman who is a lighthouse keeper. She is a skilled lighthouse keeper who has been tasked to",
+   "prompt_tokens": 410,
+   "secs": 0.6277787685394287,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 410,
+    "prompt_ms": 124.659,
+    "prompt_per_second": 3288.96,
+    "predicted_n": 24,
+    "predicted_ms": 487.745,
+    "predicted_per_second": 49.206
+   }
+  },
+  {
+   "text": " The story is about a man who is a fisherman who goes to sea to find a shipwreck. He is a man",
+   "prompt_tokens": 710,
+   "secs": 0.7982010841369629,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 710,
+    "prompt_ms": 170.292,
+    "prompt_per_second": 4169.3,
+    "predicted_n": 24,
+    "predicted_ms": 610.86,
+    "predicted_per_second": 39.2889
+   }
+  }
+ ],
+ "metrics": [
+  "davros_prefill_device_seconds_total{name=\"Intel(R) AI Boost\"} 0.364558",
+  "davros_prefill_device_chunks_total 7",
+  "davros_prefill_device_rows_total 1400",
+  "davros_prefill_device_declined_rows_total 0"
+ ],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": {
+   "kind": "openvino",
+   "name": "Intel(R) AI Boost",
+   "min_rows": 32,
+   "max_rows": 256
+  }
+ }
+}

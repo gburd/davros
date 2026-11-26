@@ -1,0 +1,86 @@
+{
+ "start_s": 1.5605311393737793,
+ "graphs_s": 948.4985926151276,
+ "results": [
+  {
+   "text": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is",
+   "prompt_tokens": 5,
+   "secs": 5.577330112457275,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 974.752,
+    "prompt_per_second": 5.12951,
+    "predicted_n": 24,
+    "predicted_ms": 4600.34,
+    "predicted_per_second": 5.21701
+   }
+  },
+  {
+   "text": " The story is about a ship that is caught in a storm. The ship is rocked by the waves and the lantern",
+   "prompt_tokens": 70,
+   "secs": 5.488767862319946,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 1042.91,
+    "prompt_per_second": 67.1201,
+    "predicted_n": 24,
+    "predicted_ms": 4423.25,
+    "predicted_per_second": 5.42587
+   }
+  },
+  {
+   "text": "",
+   "prompt_tokens": 210,
+   "secs": 0.25510311126708984,
+   "timings": null
+  },
+  {
+   "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a ship comes to the harbor",
+   "prompt_tokens": 410,
+   "secs": 6.738861083984375,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 410,
+    "prompt_ms": 1693.51,
+    "prompt_per_second": 242.1,
+    "predicted_n": 24,
+    "predicted_ms": 5032.49,
+    "predicted_per_second": 4.76901
+   }
+  },
+  {
+   "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a storm comes and the lighthouse",
+   "prompt_tokens": 710,
+   "secs": 7.343783378601074,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 710,
+    "prompt_ms": 1971.08,
+    "prompt_per_second": 360.21,
+    "predicted_n": 24,
+    "predicted_ms": 5348.57,
+    "predicted_per_second": 4.48718
+   }
+  }
+ ],
+ "metrics": [
+  "davros_prefill_device_seconds_total{name=\"Intel(R) AI Boost\"} 4.475516",
+  "davros_prefill_device_chunks_total 7",
+  "davros_prefill_device_rows_total 1400",
+  "davros_prefill_device_declined_rows_total 0"
+ ],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": {
+   "kind": "openvino",
+   "name": "Intel(R) AI Boost",
+   "min_rows": 32,
+   "max_rows": 256
+  }
+ }
+}

@@ -1,0 +1,84 @@
+{
+ "start_s": 1.0101218223571777,
+ "graphs_s": 1.0101323127746582,
+ "results": [
+  {
+   "text": " Paris. Paris is the largest city in France and the capital of the French department of department FRANCE.\n\n",
+   "prompt_tokens": 5,
+   "secs": 0.18852806091308594,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 35.2025,
+    "prompt_per_second": 142.035,
+    "predicted_n": 24,
+    "predicted_ms": 152.591,
+    "predicted_per_second": 157.283
+   }
+  },
+  {
+   "text": " The ship is a 19th century sailing ship that was built in the 1850s. The",
+   "prompt_tokens": 70,
+   "secs": 0.2735464572906494,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 105.823,
+    "prompt_per_second": 661.48,
+    "predicted_n": 24,
+    "predicted_ms": 165.211,
+    "predicted_per_second": 145.269
+   }
+  },
+  {
+   "text": " The ship is a small, small-sized vessel that is used to transport people and goods. The ship is named the",
+   "prompt_tokens": 210,
+   "secs": 0.5405304431915283,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 208,
+    "prompt_ms": 352.379,
+    "prompt_per_second": 590.273,
+    "predicted_n": 24,
+    "predicted_ms": 181.014,
+    "predicted_per_second": 132.587
+   }
+  },
+  {
+   "text": " The story is about a young woman who is a lighthouse keeper. She is a skilled lighthouse keeper and she is very brave",
+   "prompt_tokens": 410,
+   "secs": 0.9754757881164551,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 408,
+    "prompt_ms": 756.949,
+    "prompt_per_second": 539.006,
+    "predicted_n": 24,
+    "predicted_ms": 202.123,
+    "predicted_per_second": 118.74
+   }
+  },
+  {
+   "text": " The story is about a man who is a fisherman who goes to sea to find a lost treasure. The story is about",
+   "prompt_tokens": 710,
+   "secs": 1.8867669105529785,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 708,
+    "prompt_ms": 1671.97,
+    "prompt_per_second": 423.452,
+    "predicted_n": 24,
+    "predicted_ms": 195.898,
+    "predicted_per_second": 122.512
+   }
+  }
+ ],
+ "metrics": [],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": null
+ }
+}

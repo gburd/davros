@@ -1,0 +1,101 @@
+model /scratch/davros/models-std/smollm2-q8_0.gguf: 30 layers, dim 576, heads 9/3, ffn 1536; prompt 256 tokens (256 + 0), chunk 256
+IR (C 256, P 0): 3788 nodes, 1295.8 KB of XML, 113.0 MB of weights, built in 0.08 s
+CPU: graph (C 256, P 0) compiled in 0.63 s
+CPU: chunk 1 (P 0, 256 rows) 339.79 ms median: 753 chunk rows/s
+cpu (davros, 4 threads): 256 rows in 1766.39 ms
+kvcmp device-vs-cpu_f32act layer  0: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer  1: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer  2: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer  3: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer  4: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer  5: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer  6: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer  7: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer  8: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer  9: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 10: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 11: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 12: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 13: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 14: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 15: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 16: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 17: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 18: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 19: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 20: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 21: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 22: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 23: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 24: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 25: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 26: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 27: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 28: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act layer 29: K worst 1.000000 mean 1.0000000 | V worst 1.000000 mean 1.0000000
+kvcmp device-vs-cpu_f32act: worst row cosine over all layers 1.000000
+kvcmp device-vs-cpu_q8act layer  0: K worst 0.999987 mean 0.9999945 | V worst 0.999821 mean 0.9999039
+kvcmp device-vs-cpu_q8act layer  1: K worst 0.999893 mean 0.9999607 | V worst 0.996073 mean 0.9994546
+kvcmp device-vs-cpu_q8act layer  2: K worst 0.999719 mean 0.9999430 | V worst 0.996269 mean 0.9996401
+kvcmp device-vs-cpu_q8act layer  3: K worst 0.999711 mean 0.9999275 | V worst 0.980358 mean 0.9994937
+kvcmp device-vs-cpu_q8act layer  4: K worst 0.999652 mean 0.9999288 | V worst 0.982035 mean 0.9995060
+kvcmp device-vs-cpu_q8act layer  5: K worst 0.999774 mean 0.9999322 | V worst 0.972608 mean 0.9992699
+kvcmp device-vs-cpu_q8act layer  6: K worst 0.999776 mean 0.9999360 | V worst 0.975106 mean 0.9993505
+kvcmp device-vs-cpu_q8act layer  7: K worst 0.999594 mean 0.9998811 | V worst 0.982756 mean 0.9993117
+kvcmp device-vs-cpu_q8act layer  8: K worst 0.999660 mean 0.9998822 | V worst 0.973598 mean 0.9990686
+kvcmp device-vs-cpu_q8act layer  9: K worst 0.999803 mean 0.9999284 | V worst 0.992085 mean 0.9992206
+kvcmp device-vs-cpu_q8act layer 10: K worst 0.999740 mean 0.9999324 | V worst 0.995632 mean 0.9991794
+kvcmp device-vs-cpu_q8act layer 11: K worst 0.999549 mean 0.9999428 | V worst 0.995289 mean 0.9990786
+kvcmp device-vs-cpu_q8act layer 12: K worst 0.999626 mean 0.9998744 | V worst 0.995717 mean 0.9988344
+kvcmp device-vs-cpu_q8act layer 13: K worst 0.999702 mean 0.9998846 | V worst 0.995117 mean 0.9983872
+kvcmp device-vs-cpu_q8act layer 14: K worst 0.999518 mean 0.9998375 | V worst 0.994699 mean 0.9988118
+kvcmp device-vs-cpu_q8act layer 15: K worst 0.999387 mean 0.9998609 | V worst 0.996524 mean 0.9986173
+kvcmp device-vs-cpu_q8act layer 16: K worst 0.999412 mean 0.9998605 | V worst 0.995758 mean 0.9985800
+kvcmp device-vs-cpu_q8act layer 17: K worst 0.999138 mean 0.9997709 | V worst 0.996006 mean 0.9987477
+kvcmp device-vs-cpu_q8act layer 18: K worst 0.998245 mean 0.9996855 | V worst 0.992996 mean 0.9988098
+kvcmp device-vs-cpu_q8act layer 19: K worst 0.999776 mean 0.9999047 | V worst 0.996411 mean 0.9990745
+kvcmp device-vs-cpu_q8act layer 20: K worst 0.999285 mean 0.9998050 | V worst 0.991682 mean 0.9990735
+kvcmp device-vs-cpu_q8act layer 21: K worst 0.999609 mean 0.9998657 | V worst 0.996014 mean 0.9987103
+kvcmp device-vs-cpu_q8act layer 22: K worst 0.999716 mean 0.9998819 | V worst 0.997397 mean 0.9991286
+kvcmp device-vs-cpu_q8act layer 23: K worst 0.999725 mean 0.9998906 | V worst 0.977936 mean 0.9991218
+kvcmp device-vs-cpu_q8act layer 24: K worst 0.999721 mean 0.9999071 | V worst 0.976567 mean 0.9992282
+kvcmp device-vs-cpu_q8act layer 25: K worst 0.999619 mean 0.9999287 | V worst 0.994701 mean 0.9991929
+kvcmp device-vs-cpu_q8act layer 26: K worst 0.999662 mean 0.9999269 | V worst 0.987122 mean 0.9990795
+kvcmp device-vs-cpu_q8act layer 27: K worst 0.999604 mean 0.9999345 | V worst 0.997229 mean 0.9992822
+kvcmp device-vs-cpu_q8act layer 28: K worst 0.999481 mean 0.9999176 | V worst 0.984753 mean 0.9990891
+kvcmp device-vs-cpu_q8act layer 29: K worst 0.999531 mean 0.9999205 | V worst 0.982525 mean 0.9991646
+kvcmp device-vs-cpu_q8act: worst row cosine over all layers 0.972608
+kvcmp cpu_f32act-vs-cpu_q8act layer  0: K worst 0.999987 mean 0.9999945 | V worst 0.999821 mean 0.9999039
+kvcmp cpu_f32act-vs-cpu_q8act layer  1: K worst 0.999893 mean 0.9999607 | V worst 0.996073 mean 0.9994546
+kvcmp cpu_f32act-vs-cpu_q8act layer  2: K worst 0.999719 mean 0.9999430 | V worst 0.996269 mean 0.9996401
+kvcmp cpu_f32act-vs-cpu_q8act layer  3: K worst 0.999711 mean 0.9999275 | V worst 0.980358 mean 0.9994937
+kvcmp cpu_f32act-vs-cpu_q8act layer  4: K worst 0.999652 mean 0.9999288 | V worst 0.982035 mean 0.9995060
+kvcmp cpu_f32act-vs-cpu_q8act layer  5: K worst 0.999774 mean 0.9999322 | V worst 0.972608 mean 0.9992699
+kvcmp cpu_f32act-vs-cpu_q8act layer  6: K worst 0.999776 mean 0.9999360 | V worst 0.975106 mean 0.9993505
+kvcmp cpu_f32act-vs-cpu_q8act layer  7: K worst 0.999594 mean 0.9998811 | V worst 0.982756 mean 0.9993117
+kvcmp cpu_f32act-vs-cpu_q8act layer  8: K worst 0.999660 mean 0.9998822 | V worst 0.973598 mean 0.9990686
+kvcmp cpu_f32act-vs-cpu_q8act layer  9: K worst 0.999803 mean 0.9999284 | V worst 0.992085 mean 0.9992206
+kvcmp cpu_f32act-vs-cpu_q8act layer 10: K worst 0.999740 mean 0.9999324 | V worst 0.995632 mean 0.9991794
+kvcmp cpu_f32act-vs-cpu_q8act layer 11: K worst 0.999549 mean 0.9999428 | V worst 0.995289 mean 0.9990786
+kvcmp cpu_f32act-vs-cpu_q8act layer 12: K worst 0.999626 mean 0.9998744 | V worst 0.995717 mean 0.9988344
+kvcmp cpu_f32act-vs-cpu_q8act layer 13: K worst 0.999702 mean 0.9998846 | V worst 0.995118 mean 0.9983872
+kvcmp cpu_f32act-vs-cpu_q8act layer 14: K worst 0.999518 mean 0.9998375 | V worst 0.994699 mean 0.9988118
+kvcmp cpu_f32act-vs-cpu_q8act layer 15: K worst 0.999387 mean 0.9998609 | V worst 0.996524 mean 0.9986173
+kvcmp cpu_f32act-vs-cpu_q8act layer 16: K worst 0.999412 mean 0.9998605 | V worst 0.995758 mean 0.9985800
+kvcmp cpu_f32act-vs-cpu_q8act layer 17: K worst 0.999138 mean 0.9997709 | V worst 0.996005 mean 0.9987477
+kvcmp cpu_f32act-vs-cpu_q8act layer 18: K worst 0.998245 mean 0.9996855 | V worst 0.992996 mean 0.9988098
+kvcmp cpu_f32act-vs-cpu_q8act layer 19: K worst 0.999776 mean 0.9999047 | V worst 0.996411 mean 0.9990745
+kvcmp cpu_f32act-vs-cpu_q8act layer 20: K worst 0.999285 mean 0.9998050 | V worst 0.991682 mean 0.9990735
+kvcmp cpu_f32act-vs-cpu_q8act layer 21: K worst 0.999609 mean 0.9998657 | V worst 0.996014 mean 0.9987103
+kvcmp cpu_f32act-vs-cpu_q8act layer 22: K worst 0.999716 mean 0.9998819 | V worst 0.997397 mean 0.9991286
+kvcmp cpu_f32act-vs-cpu_q8act layer 23: K worst 0.999725 mean 0.9998906 | V worst 0.977936 mean 0.9991218
+kvcmp cpu_f32act-vs-cpu_q8act layer 24: K worst 0.999721 mean 0.9999071 | V worst 0.976567 mean 0.9992282
+kvcmp cpu_f32act-vs-cpu_q8act layer 25: K worst 0.999619 mean 0.9999287 | V worst 0.994701 mean 0.9991929
+kvcmp cpu_f32act-vs-cpu_q8act layer 26: K worst 0.999662 mean 0.9999269 | V worst 0.987122 mean 0.9990795
+kvcmp cpu_f32act-vs-cpu_q8act layer 27: K worst 0.999604 mean 0.9999345 | V worst 0.997229 mean 0.9992822
+kvcmp cpu_f32act-vs-cpu_q8act layer 28: K worst 0.999481 mean 0.9999176 | V worst 0.984753 mean 0.9990891
+kvcmp cpu_f32act-vs-cpu_q8act layer 29: K worst 0.999531 mean 0.9999205 | V worst 0.982525 mean 0.9991646
+kvcmp cpu_f32act-vs-cpu_q8act: worst row cosine over all layers 0.972608
+kvcmp hidden: device-vs-cpu_q8act worst row cosine 0.998876; cpu_f32act-vs-cpu_q8act 0.998876
+chunk 1: hidden states worst cosine 1.000000, worst relative L2 6.55e-06; last-row logits cosine 1.000000, argmax CPU 3575 ' capital', cpu 3575 ' capital'
+MATCH

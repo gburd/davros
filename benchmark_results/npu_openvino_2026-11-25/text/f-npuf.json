@@ -1,0 +1,94 @@
+{
+ "start_s": 1.0507502555847168,
+ "graphs_s": 213.26178812980652,
+ "results": [
+  {
+   "text": " Paris. Paris is the largest city in France and the capital of the French department of department FRANCE. It is",
+   "prompt_tokens": 5,
+   "secs": 0.45507001876831055,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 46.6525,
+    "prompt_per_second": 107.175,
+    "predicted_n": 24,
+    "predicted_ms": 392.052,
+    "predicted_per_second": 61.2163
+   }
+  },
+  {
+   "text": " The ship is a 19th century sailing ship that was built in the 1850s. The",
+   "prompt_tokens": 70,
+   "secs": 0.5385375022888184,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 84.5775,
+    "prompt_per_second": 827.643,
+    "predicted_n": 24,
+    "predicted_ms": 439.738,
+    "predicted_per_second": 54.5779
+   }
+  },
+  {
+   "text": " The fog is a thick layer of fog that forms over the ocean. The fog is a thick layer of fog that forms",
+   "prompt_tokens": 210,
+   "secs": 0.431032657623291,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 210,
+    "prompt_ms": 33.2857,
+    "prompt_per_second": 6309.02,
+    "predicted_n": 24,
+    "predicted_ms": 388.714,
+    "predicted_per_second": 61.7421
+   }
+  },
+  {
+   "text": " The story is about a young woman who is a lighthouse keeper. She is a skilled lighthouse keeper and she is very brave",
+   "prompt_tokens": 410,
+   "secs": 0.6547398567199707,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 410,
+    "prompt_ms": 118.879,
+    "prompt_per_second": 3448.9,
+    "predicted_n": 24,
+    "predicted_ms": 518.858,
+    "predicted_per_second": 46.2554
+   }
+  },
+  {
+   "text": " The story is about a man who is a fisherman who goes to sea to find a lost treasure. He goes to the",
+   "prompt_tokens": 710,
+   "secs": 0.8061141967773438,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 710,
+    "prompt_ms": 168.345,
+    "prompt_per_second": 4217.52,
+    "predicted_n": 24,
+    "predicted_ms": 617.869,
+    "predicted_per_second": 38.8432
+   }
+  }
+ ],
+ "metrics": [
+  "davros_prefill_device_seconds_total{name=\"Intel(R) AI Boost\"} 0.362702",
+  "davros_prefill_device_chunks_total 7",
+  "davros_prefill_device_rows_total 1400",
+  "davros_prefill_device_declined_rows_total 0"
+ ],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": {
+   "kind": "openvino",
+   "name": "Intel(R) AI Boost",
+   "min_rows": 32,
+   "max_rows": 256
+  }
+ }
+}

@@ -117,9 +117,17 @@ what the code does.
   running on the CPU, so which device computes a prompt's KV depends on the request alone. A
   request with a LoRA adapter, steering or prompt logprobs, and a preempted job's recompute,
   stay on the CPU.
-- **Text.** The NPU computes in f16 and rounds differently from the CPU, so greedy text can
-  differ from the CPU's where two tokens nearly tie; the first token after the prompt matched
-  on every prompt measured, and short prompts (under 32 tokens) never reach the device.
+- **Text.** Greedy text can differ from a CPU-only server's, for two reasons. The larger one is
+  the CPU's: its Q8_0 and Q4_0 kernels round each activation to 8 bits before the dot product,
+  and the graph does not. On one 256-row SmolLM2-135M Q8_0 chunk the NPU's K and V are within a
+  worst row cosine of 0.99995 of the CPU's with unrounded activations
+  (`tn_q8_0_f32_activations`), while the CPU's own 8-bit path is 0.9727 from it; with
+  unrounded activations on the CPU the NPU server's text equals the CPU-only server's on 5 of 5
+  prompts (2 of 5 as shipped), and on 5 of 5 for Llama-3.2-1B Q8_0 with OpenVINO's CPU plugin.
+  The smaller one is the NPU's f16 (its plugin refuses an f32 precision hint): on SmolLM2-1.7B
+  Q8_0 3 of 4 prompts match either way, a different one differing, so there the f16 decides some
+  near ties too. Short prompts (under 32 tokens) never reach the device. Measurements:
+  `docs/reports/npu-openvino-wini-2026-11-25.md`.
 - **Completion.** `prefill_end` blocks the device thread in `ov_infer_request_wait_for`, as the
   plan below says for Windows; no fence fd.
 - **Compiling beside serving.** The NPU's compiler runs on the CPU. The compile thread runs at

@@ -58,25 +58,32 @@ copies. The 70-token prompts gain least because a 256-row graph runs 70 real row
 
 ## Text
 
-The NPU computes in f16 and rounds differently from the CPU, so greedy text changes where two
-tokens nearly tie. Of the 11 Q8_0 and 135M Q4_0 prompts that reached the NPU, 3 kept the CPU's text and 8
-diverged from the 5th to the 22nd word of the reply. SmolLM2-1.7B Q4_0, measured last, kept
-none of its 4: two of them already differ in the first word (the CPU's reply starts with a
-blank line, the NPU's with "The"), the others at the 6th and 9th.
+Greedy text after a prompt the NPU ran can differ from the CPU-only server's. Of the 11 Q8_0 and
+135M Q4_0 prompts above that reached the NPU, 3 kept the CPU's text and 8 diverged from the 5th
+to the 22nd word of the reply; SmolLM2-1.7B Q4_0 kept none of its 4.
 
-Part of the difference is the CPU's, not the NPU's. The server's CPU kernels for Q8_0 and
+Most of that difference is the CPU's, not the NPU's. The server's CPU kernels for Q8_0 and
 Q4_0 round each activation to 8 bits (Q8_0 blocks) before the dot product; the graph keeps
-activations in floating point. `ov_prefill` compares against the CPU with f32 activations where
-davros has that kernel (Q8_0: `tn_q8_0_f32_activations`), and there the OpenVINO CPU plugin
-matches it to a worst row cosine of 1.000000; for Q4_0, which has no such kernel, the same
-comparison gives 0.9994 (arnold). I have not measured how much of the text divergence each
-source causes. In
-`ov_prefill` the hidden states of every row match the CPU's with a worst cosine of 0.99998
-(135M) and the last-row logits with 0.999998 (1.7B). The 1.7B model kept its text more often
-(2 of 3) than the 135M (1 of 8 across Q8_0 and Q4_0). That fits a larger model having fewer
-near ties, but eleven prompts do not show it. The brief asked for greedy text equal to the
-CPU's; that does not hold on every prompt, and cannot on this NPU: asked for
-`INFERENCE_PRECISION_HINT` f32, the NPU plugin answers "Supported values: f16, i8".
+activations in floating point and the NPU computes in f16. The review measured the two sources
+apart (files in [`text/`](../../benchmark_results/npu_openvino_2026-11-25/text/)):
+
+| comparison, one 256-row SmolLM2-135M Q8_0 chunk, K and V of every layer | worst row cosine |
+|---|---|
+| NPU (wini) against the CPU with unrounded activations (`tn_q8_0_f32_activations`) | 0.999951 |
+| OpenVINO's CPU plugin (arnold) against the same | 1.000000 |
+| the server's CPU path (8-bit activations) against the same | 0.972608 |
+| NPU against the server's CPU path | 0.972676 |
+
+So the NPU's KV is about 550 times closer to the unrounded CPU than the server's own CPU path
+is. With the CPU's Q8_0 projections on unrounded activations in both servers, the five
+`srvcmp.py` prompts give the same text on 5 of 5 for SmolLM2-135M Q8_0 (wini NPU and arnold's
+CPU plugin; 2 of 5 as shipped) and for Llama-3.2-1B-Instruct Q8_0 (arnold's CPU plugin).
+SmolLM2-1.7B Q8_0 stays at 3 of 4 either way, but a different prompt differs (with unrounded
+activations the 210-token prompt's first token is end of text on the NPU and a newline on the
+CPU), so on the larger model the NPU's f16 decides some near ties too. The NPU plugin refuses an
+f32 precision hint ("Supported values: f16, i8"), so that part cannot be removed on this NPU.
+Q4_0 has no unrounded-activation kernel on the CPU; the same comparison through `ov_prefill`
+gives a hidden-state cosine of 0.9994 there (arnold), so the story is likely the same.
 
 ## Serving
 
