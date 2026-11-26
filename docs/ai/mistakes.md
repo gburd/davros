@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-26.
 
+### 2026-11-26 — a device list's earlier GPU part was read after a 60 s fence timeout
+
+- Review of wip/w5-mgpu (F3): with several GPU parts, batch_core_run waited for an earlier
+  part's fence with `dv_fence_wait()`, which gives up after 60 s, and then collected the part.
+  Vulkan's `vk_submit_collect` does not wait, so a step past 60 s (a large prefill chunk on a
+  slow GPU; `--step-timeout` is 300 s) would hand the next part hidden states the GPU was still
+  writing. `dv_fence_wait()`'s limit was written for probes and tests; on master a GPU part was
+  always its route's last, so the batch core reached that wait only without fences.
+- Fix: `dv_fence_wait_ms(fd, -1)` there; the device job stays busy, so the engine's hang
+  watchdog covers a GPU that never finishes. test_backend_load checks both the limit and no limit.
+- Prevention: when code moves a wait from one caller to another, check the timeout the helper
+  carries against the new caller's watchdog: a wait shorter than the watchdog must not be
+  followed by reading what it waited for.
 ### 2026-11-26 — MoE expert tensors took attn_k's prior; the test computed its answer with the same code
 
 - Review of wip/w5-fit (F1): `fit_proxy_prior()` found a tensor's role with `strstr(name,
