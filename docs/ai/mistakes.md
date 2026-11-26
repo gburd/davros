@@ -38,6 +38,7 @@
   strip-mines for a smaller VLEN than the host's needs a test at that VLEN:
   `tools/rvv_vlen_check.c` under an x86-hosted qemu (Bianbu's riscv64 qemu-user 10.2.1
   miscomputes e8 mf2 ops).
+
 ### 2026-11-25 — AVX-512 SiLU returned -0 for inputs of 88.38 and more
 
 - wip/w5-cudaver: test_cu_model on Qwen3-0.6B Q8_0 failed on the T4 host (Xeon 8259CL, AVX-512):
