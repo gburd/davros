@@ -13,7 +13,8 @@
  * content (the identity --kv-disk-dir and --fit use), the CPU and each
  * device's name and driver version, the thread count, --parallel, the rows
  * a step, --gpu-layers and the rule's constants (margin, noise floor,
- * rounds, the extra rounds' limit and band). --placement-reprobe measures again and replaces the entry.
+ * rounds, the extra rounds' limit, and their band's deviations and slack).
+ * --placement-reprobe measures again and replaces the entry.
  *
  * One file per key, "<dir>/<16 hex digits of the key>", one line of text:
  *   davros-placement 3 <key> <pick> <cpu_rows> <rounds> <tps gpu> <tps cpu> <tps data>

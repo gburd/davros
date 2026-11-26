@@ -35,8 +35,8 @@ uint64_t placement_cache_key(const PlacementKey *k) {
     size_t len = 0;
     int64_t v[5] = { (int64_t)k->model_id, k->threads, k->slots, k->rows, k->gpu_layers };
     /* The rule's constants: a decision taken under another rule is stale. */
-    double rule[5] = { PLACEMENT_DATA_MARGIN, PLACEMENT_NOISE_FLOOR, PLACEMENT_PROBE_ROUNDS,
-                       PLACEMENT_PROBE_MAX, PLACEMENT_MORE_MADS };
+    double rule[6] = { PLACEMENT_DATA_MARGIN, PLACEMENT_NOISE_FLOOR, PLACEMENT_PROBE_ROUNDS,
+                       PLACEMENT_PROBE_MAX, PLACEMENT_MORE_MADS, PLACEMENT_MORE_SLACK };
     memcpy(buf, v, sizeof(v));
     len = sizeof(v);
     memcpy(buf + len, rule, sizeof(rule));
