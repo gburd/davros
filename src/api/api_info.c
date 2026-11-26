@@ -316,6 +316,7 @@ char *api_config_json(const ApiContext *ctx) {
         jb_raw(&jb, "{"); jb_key(&jb, "budget"); jb_str(&jb, f->budget);
         jb_raw(&jb, ","); jb_key(&jb, "target"); jb_str(&jb, f->target);
         jb_raw(&jb, ","); jb_key(&jb, "codes"); jb_str(&jb, f->codes);
+        jb_raw(&jb, ","); jb_key(&jb, "calib"); jb_str(&jb, f->calib);
         jb_raw(&jb, ","); jb_key(&jb, "sensitivity"); jb_str(&jb, f->sensitivity);
         jb_raw(&jb, ","); jb_key(&jb, "approximate"); jb_bool(&jb, f->approximate);
         jb_raw(&jb, ","); jb_key(&jb, "source"); jb_str(&jb, f->source);

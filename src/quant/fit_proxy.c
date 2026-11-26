@@ -47,8 +47,9 @@ double fit_proxy_prior(const char *name, int n_layers) {
  * error (in the rotated basis, which the orthonormal RHT leaves equal to
  * the error in the original one) over the rows' energy.  Unweighted: the
  * rotation mixes the columns the importance weights tell apart.
- * shortcut: the per-row MSE encoder, not the LDLQ one --quantize --calib
- * uses; upgrade when fit passes a calibration source to the writer. */
+ * shortcut: scored with the per-row MSE encoder although fit_write encodes
+ * a dense model's trellis tensors by block LDLQ (lower output error);
+ * upgrade by measuring with LDLQ once the encoding cost allows it. */
 static double trellis_rel(int k, const float *x, int64_t nrow, int64_t ncol) {
     /* The Viterbi search costs ~100x a K-quant row: a quarter of the rows. */
     if (nrow > FIT_PROXY_TRELLIS_ROWS) nrow = FIT_PROXY_TRELLIS_ROWS;

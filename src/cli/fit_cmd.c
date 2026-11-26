@@ -24,6 +24,7 @@
 #include "quant/fit_sens.h"
 #include "quant/imatrix_collect.h"
 #include "quant/quant_mix.h"
+#include "quant/trellis_hessian.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
 
@@ -284,6 +285,72 @@ static void summarize(const FitItems *it) {
                                   o ? ", " : "", k, tr[k]);
 }
 
+/* ── Calibration for the trellis encoder ─────────────────────────────── */
+
+/* The source loaded with the built-in text's tokens, for block LDLQ. */
+typedef struct {
+    LoadedModel lm;
+    int *toks;
+    int loaded;
+    TrhSource src;
+} FitCalib;
+
+static void fit_calib_free(FitCalib *c) {
+    free(c->toks);
+    if (c->loaded) loaded_model_free(&c->lm);
+    memset(c, 0, sizeof(*c));
+}
+
+/* Chunks of 512 tokens of --fit-calib's text the LDLQ measurement takes,
+ * as --quantize --calib's default. */
+#define FIT_CALIB_CHUNKS 32
+
+/* 0 with c->src set, or -1 (the caller then encodes row by row): --fit-calib
+ * text, FIT_CALIB_CHUNKS chunks of 512 tokens. */
+static int fit_calib_load(FitCalib *c, const char *path, const char *calib, ThreadPool *tp) {
+    enum { N_CTX = 512 };
+    memset(c, 0, sizeof(*c));
+    size_t len = 0;
+    char *text = tn_read_text_file(calib, (size_t)64 << 20, &len);
+    if (!text) {
+        fprintf(stderr, "Error: --fit-calib: cannot read %s (must be 1 B..64 MiB)\n", calib);
+        return -1;
+    }
+    /* A token is rarely more than 16 bytes: no more text than the chunks need. */
+    if (len > (size_t)FIT_CALIB_CHUNKS * N_CTX * 16) len = (size_t)FIT_CALIB_CHUNKS * N_CTX * 16;
+    int n = -1, bos = -1;
+    Tokenizer t;
+    memset(&t, 0, sizeof(t));
+    if (load_gguf_model(&c->lm, path, false, N_CTX, tp, false) == TN_OK) {
+        c->loaded = 1;
+        c->toks = malloc(sizeof(int) * (len + 1));
+        if (c->toks && tokenizer_load_from_gguf(&t, &c->lm.gguf_hdr) == TN_OK)
+            n = tokenizer_encode(&t, text, len, c->toks, (int)len + 1);
+        bos = c->lm.config.bos_token_id >= 0 ? c->lm.config.bos_token_id : t.bos_token_id;
+    }
+    tokenizer_free(&t);
+    free(text);
+    const int chunks = n / N_CTX < FIT_CALIB_CHUNKS ? n / N_CTX : FIT_CALIB_CHUNKS;
+    c->src = (TrhSource){ &c->lm.config, &c->lm.weights, &c->lm.moe_config, c->lm.state, c->toks,
+                          N_CTX, chunks, bos };
+    if (!c->loaded || chunks < 1 || !trh_supported(&c->src)) {
+        fprintf(stderr, "Error: --fit-calib %s: %s\n", calib,
+                chunks < 1 ? "fewer than 512 tokens" : "the source cannot be measured (a dense "
+                                                       "model on the batched CPU forward only)");
+        fit_calib_free(c);
+        return -1;
+    }
+    printf("[fit] trellis tensors by block LDLQ on %d chunks of %d tokens of %s\n",
+           c->src.n_chunks, c->src.n_ctx, calib);
+    return 0;
+}
+
+static int plan_has_trellis(const FitItems *it) {
+    for (int i = 0; i < it->n; i++)
+        if (qmix_trellis_k(it->items[i].type[it->items[i].choice])) return 1;
+    return 0;
+}
+
 /* Steps 5-6: sensitivities, plan, file. */
 typedef struct {
     const char *imat, *out;
@@ -344,8 +411,19 @@ static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const 
         goto done;
     }
     (void)xtc_fs_close(fd);
-    FitWriteOptions wo = { a->model_path, tmp, imat, g_info.sensitivity, k, a->num_threads };
-    if (fit_write(&wo, it) != 0) goto done;
+    FitWriteOptions wo = { a->model_path, tmp, imat, g_info.sensitivity, k, a->num_threads, NULL };
+    /* Trellis tensors by block LDLQ on --fit-calib, as --quantize --calib;
+     * the per-row encoder without it. */
+    FitCalib fc;
+    memset(&fc, 0, sizeof(fc));
+    if (a->fit_calib && plan_has_trellis(it)) {
+        if (fit_calib_load(&fc, a->model_path, a->fit_calib, tp) != 0) goto done;
+        wo.calib = &fc.src;
+    }
+    rc = fit_write(&wo, it);
+    fit_calib_free(&fc);
+    if (rc != 0) goto done;
+    rc = -1;
     if (xtc_fs_rename(tmp, out) != XTC_OK) {
         fprintf(stderr, "Error: --fit: cannot move %s to %s\n", tmp, out);
         (void)xtc_fs_unlink(tmp);
@@ -573,6 +651,8 @@ int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
     const int have_m = measured_path(a, dir, k.src_id, k.imatrix_id, k.codes, meas,
                                      sizeof(meas)) == 0;
     k.sens_id ^= have_m ? file_id(meas) * 0x9e3779b97f4a7c15ull : 0;
+    /* --fit-calib changes a trellis plan's bytes. */
+    k.imatrix_id ^= a->fit_calib ? file_id(a->fit_calib) * 0xc2b2ae3d27d4eb4full : 0;
     cache_name(out, sizeof(out), dir, a, &k);
     if (is_auto && !file_exists(out)) neighbour(a, dir, measured, &it, &k, out, sizeof(out));
     snprintf(g_info.source, sizeof(g_info.source), "%s", a->model_path);

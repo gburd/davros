@@ -34,13 +34,14 @@
 #include "core/src_tensor.h"
 #include "quant/fit_plan.h"
 #include "quant/imatrix.h"
+#include "quant/trellis_hessian.h"
 #include "threading/thread_pool.h"
 
 #include <stdint.h>
 
 /* Bump when the quantizers, the proxy, the priors or the floors change
  * what a plan or a file holds: old cache entries stop matching. */
-#define FIT_QUANT_VERSION 6
+#define FIT_QUANT_VERSION 7
 
 typedef enum { FIT_TARGET_RAM = 0, FIT_TARGET_VRAM = 1, FIT_TARGET_DISK = 2 } FitTarget;
 
@@ -177,6 +178,10 @@ typedef struct {
     const char *sens_kind; /* "proxy" or "lookatmyquant" */
     const FitKey *key;
     int threads;
+    /* Trellis tensors of the plan by block LDLQ on these calibration inputs
+     * (quant/trellis_hessian.h, as --quantize --calib); NULL: the per-row
+     * encoder.  Borrowed. */
+    const TrhSource *calib;
 } FitWriteOptions;
 
 /* Quantizes the source to the plan (quant/requant.h) into out_path, the

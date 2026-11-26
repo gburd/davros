@@ -14,6 +14,8 @@
 #     code, whole and split, and the server answers;
 #   - --fit auto with free RAM (DAVROS_TEST_FREE_RAM) a few MB apart reuses one file; a
 #     truncated cached file is rebuilt; --fit-cache-mb evicts the least recently used;
+#   - --fit-codes all with --fit-calib encodes the trellis tensors by block LDLQ, into
+#     another cache file, and runs;
 #   - --fit-measure on a copy of the source writes its measurement next to it; a run
 #     killed partway resumes from its .partial file and measures only the rest; --fit
 #     then plans from it (sensitivity "measured+proxy") and answers Paris;
@@ -117,6 +119,15 @@ t4=$(timeout 900 "$BIN" --model "$HF" --fit "$B2" --fit-target disk --fit-cache 
 grep -q "\[fit\] plan:.*TR[234]" "$TMP/run4.log" && pass "--fit-codes all picks trellis codes" ||
     fail "--fit-codes all picks trellis codes ($(grep '\[fit\] plan' "$TMP/run4.log"))"
 [ -n "$t4" ] && pass "the trellis plan runs ($t4)" || fail "the trellis plan runs"
+# --fit-calib: the same plan, its trellis tensors by block LDLQ; another file (the text is in
+# the key), and it runs.
+for _ in $(seq 1 120); do echo "The river town woke slowly that spring. Fishing boats left before the light, and by the time the bakery opened the harbor smelled of salt and warm bread."; done > "$TMP/fcalib.txt"
+timeout 900 "$BIN" --model "$HF" --fit "$B2" --fit-target disk --fit-cache "$C" --fit-codes all \
+    --fit-calib "$TMP/fcalib.txt" --prompt "What is the capital of France?" --max-tokens 12 \
+    --temperature 0 --threads 4 --no-update-check > "$TMP/run4c.log" 2>&1
+grep -q "block LDLQ on" "$TMP/run4c.log" && grep -q "\[fit\] wrote" "$TMP/run4c.log" &&
+    grep -q "\[gen\]" "$TMP/run4c.log" && pass "--fit-calib encodes the trellis tensors by LDLQ and runs" ||
+    fail "--fit-calib ($(grep -E 'Error|LDLQ|\[fit\] (wrote|cached)' "$TMP/run4c.log" | head -3))"
 
 # 6b. With FIT_DEVICE (a GPU, e.g. vulkan:1) and a VULKAN=1 build: an absolute budget with
 #     --fit-codes all and that device, all on the GPU and split with --gpu-layers, plans no

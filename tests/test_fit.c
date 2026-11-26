@@ -174,7 +174,7 @@ static void plan_and_check(SrcModel *m) {
     k.gpu_from = -1;
     snprintf(k.codes, sizeof(k.codes), "kquant");
     const char *out = tn_test_tmp("fit_out.gguf");
-    FitWriteOptions wo = { tn_test_tmp("fit_model.gguf"), out, NULL, "proxy", &k, 1 };
+    FitWriteOptions wo = { tn_test_tmp("fit_model.gguf"), out, NULL, "proxy", &k, 1, NULL };
     TEST_ASSERT(fit_write(&wo, &it) == 0, "written");
     SrcModel *f = NULL;
     TEST_ASSERT(src_model_open(&f, out) == TN_OK, "the file opens");
@@ -309,7 +309,7 @@ static void test_file_check(SrcModel *m) {
     snprintf(k.codes, sizeof(k.codes), "kquant");
     TEST_ASSERT(fit_items_plan(&it, k.budget, 1) == 0, "planned");
     const char *out = tn_test_tmp("fit_check.gguf"), *cut = tn_test_tmp("fit_check_cut.gguf");
-    FitWriteOptions wo = { tn_test_tmp("fit_model.gguf"), out, NULL, "lookatmyquant", &k, 1 };
+    FitWriteOptions wo = { tn_test_tmp("fit_model.gguf"), out, NULL, "lookatmyquant", &k, 1, NULL };
     TEST_ASSERT(fit_write(&wo, &it) == 0, "written");
     FitFileInfo fi;
     uint64_t key = fit_cache_key(&k), cost[2];
@@ -560,7 +560,7 @@ static void test_moe_items(void) {
     k.gpu_from = -1;
     snprintf(k.codes, sizeof(k.codes), "kquant");
     const char *out = tn_test_tmp("fit_moe_out.gguf");
-    FitWriteOptions wo = { path, out, NULL, "proxy", &k, 1 };
+    FitWriteOptions wo = { path, out, NULL, "proxy", &k, 1, NULL };
     TEST_ASSERT(fit_write(&wo, &it) == 0, "written");
     SrcModel *f = NULL;
     TEST_ASSERT(src_model_open(&f, out) == TN_OK, "the file opens");

@@ -56,6 +56,7 @@ typedef struct {
     char *fit_imatrix;        /* --fit-imatrix <file> (measured on built-in text) */
     char *fit_codes;          /* --fit-codes kquant (kquant) */
     char *fit_measure;        /* --fit-measure <text>: measure each tensor's KL, then exit */
+    char *fit_calib;          /* --fit-calib <text>: trellis tensors by block LDLQ on it */
     int   fit_cache_mb;       /* --fit-cache-mb: MiB the fitted files may take (0: 4x the source) */
     bool verbose;
     int  log_level;           /* --log-level error|warn|info|debug: an XTC_LOG_* level (info) */

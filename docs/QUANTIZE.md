@@ -129,6 +129,7 @@ quantized source is refused (requantizing compounds the error).
 | `--fit-cache-mb N` | MiB the fitted files in the cache may take, least recently used evicted first (default 4x the source) |
 | `--fit-sens FILE[,FILE]` | LookAtMyQuant measurement files (`compiler.py measure` or `gguf_compiler.py measure`) for the tensors they cover |
 | `--fit-imatrix FILE` | the importance matrix; by default one is measured at load on a built-in text and cached beside the plans |
+| `--fit-calib TEXT` | encode the plan's trellis tensors by block LDLQ on 32 chunks of 512 tokens of the text, as `--quantize --calib` does (dense models; slower to write, lower error); without it they get the per-row encoder |
 | `--fit-codes kquant\|trellis\|all` | the types to choose from: `kquant` Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, F16 (Q4_0..Q5_1 for rows that are not whole 256-blocks); `trellis` and `all` (the same) add TR2, TR3 and TR4 for the projections that run on the CPU: the trellis codes decode on the CPU only and 3-4x slower than the K-quants |
 
 `auto` takes free RAM (or, with `--device`, 85% of the GPU's memory; with
@@ -190,7 +191,8 @@ one in use, each with a `[fit] evicted` line. The imatrix measured at load
 is cached as `imatrix-<source>-v<version>.gguf`, written through a temp file.
 
 `GET /v1/config` reports the fit as `features.fit`: `budget`, `target`,
-`codes`, `sensitivity` (`proxy`, `measured+proxy`, `lookatmyquant`, or
+`codes`, `calib` (the `--fit-calib` text, or null), `sensitivity` (`proxy`,
+`measured+proxy`, `lookatmyquant`, or
 `lookatmyquant+proxy`;
 for a cached file, what the file holds), `approximate`, `source`, `file`,
 `cached`, `plan` (tensors per type), `seconds` and `cache_mb`.

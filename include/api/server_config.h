@@ -102,6 +102,7 @@ typedef struct {
     struct ServerFitInfo {
         int         on, cached, approximate;
         const char *budget, *target, *codes, *sensitivity, *source, *file, *plan;
+        const char *calib;   /* --fit-calib's text (trellis tensors by block LDLQ), or NULL */
         double      seconds;
         long long   cache_mb;
     } fit;

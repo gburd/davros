@@ -596,6 +596,7 @@ int fit_write(const FitWriteOptions *o, const FitItems *it) {
     r.file_type = QMIX_FTYPE_Q4_K_M;
     r.imatrix_path = o->imatrix_path;
     r.threads = o->threads;
+    r.calib = o->calib;
     r.pick = write_pick;
     r.meta = write_meta;
     r.ud = &c;
