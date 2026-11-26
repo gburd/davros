@@ -1251,8 +1251,11 @@ static int prefill_begin_step(BatchCore *bc, Group *gr, PrefillDevRun *run, int 
     Slot *sl = &bc->slots[pick];
     int rc = prefill_dev_begin(run, o->prefill_ops, o->prefill_part, sl->s, bc->pf_tok, n, bc->pf_pos[0],
                                bc->cfg, bc->w);
-    if (rc == 1) {
-        atomic_fetch_add(&bc->prefill_declined, n);
+    if (rc != 0) {
+        /* Declined (1), or failed to start (-1: nothing was written): the
+         * CPU runs the rows plan() gave the job. */
+        if (rc < 0) DLOG_WARN("[parallel] the prefill device could not start a prompt chunk; the CPU runs it");
+        atomic_fetch_add(&bc->prefill_declined, gr->count[pick]);
         return -1;
     }
     *n_out = n;
@@ -1268,13 +1271,6 @@ static int prefill_begin_step(BatchCore *bc, Group *gr, PrefillDevRun *run, int 
     }
     gr->rows = rows;
     gr->n_order = n_order;
-    if (rc != 0) {
-        /* Failed to start: the job ends with an error at its next boundary. */
-        sl->job->g.finish = GEN_FINISH_ERROR;
-        sl->job->g.done = 1;
-        DLOG_ERROR("[parallel] the prefill device failed to start a prompt chunk");
-        return -1;
-    }
     return pick;
 }
 

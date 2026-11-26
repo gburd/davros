@@ -16,9 +16,10 @@
  * second chunk of a prompt reads the first one's KV from the host):
  *   1. the text equals the batch core without a device, contiguous and
  *      paged KV (rows reach the device: its row counter);
- *   2. a device that declines every chunk (its graphs "not compiled"):
- *      the text is unchanged and the CPU ran every row (the declined
- *      counter);
+ *   2. a device that declines every chunk (its graphs "not compiled"),
+ *      or fails to start every one: the text is unchanged and the CPU ran
+ *      every row (the declined counter counts the rows it ran, at most
+ *      the prompts' rows);
  *   3. a device that drops its K and V (plants the bug the KV callbacks
  *      guard against): the text changes.
  *
@@ -64,7 +65,7 @@ static ThreadPool *TP;
 
 /* ── The fake prefill part ───────────────────────────────────────────── */
 
-enum { FAKE_OK = 0, FAKE_DECLINE = 1, FAKE_DROP_KV = 2, FAKE_SKEW = 3 };
+enum { FAKE_OK = 0, FAKE_DECLINE = 1, FAKE_DROP_KV = 2, FAKE_SKEW = 3, FAKE_FAIL = 4 };
 
 /* What FAKE_SKEW scales its K and V by: a power-of-two step, so the
  * device's rows differ from the CPU's by the same factor every run. */
@@ -81,6 +82,7 @@ struct DvPart {
 
 static int fake_begin(DvPart *p, const DvPrefill *s) {
     if (p->mode == FAKE_DECLINE) return 1;
+    if (p->mode == FAKE_FAIL) return -1;
     const Config *cfg = &M.config;
     const int L = cfg->n_layers, ms = p->rs.max_seq_len;
     /* The past, through the host's callback, into the device's own KV. */
@@ -379,6 +381,13 @@ int main(void) {
     fake_free(p);
     TEST_ASSERT(rows == 0 && declined > 0, "a device that declines runs no rows; the CPU runs them");
     TEST_ASSERT(same(base, got), "declined chunks: text unchanged");
+    long long prompt_rows = 0;
+    for (int i = 0; i < N; i++) prompt_rows += (long long)strlen(prompts[i]);   /* > tokens */
+    TEST_ASSERT(declined <= prompt_rows, "the declined counter counts the rows the CPU ran");
+    p = fake_part(FAKE_FAIL);
+    serve(1, p, prompts, got, &rows, &declined);
+    fake_free(p);
+    TEST_ASSERT(rows == 0 && same(base, got), "a device that fails to start a chunk: the CPU runs it, text unchanged");
     p = fake_part(FAKE_DROP_KV);
     serve(1, p, prompts, got, &rows, &declined);
     fake_free(p);

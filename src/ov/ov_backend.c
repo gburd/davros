@@ -854,7 +854,12 @@ static const float *ovb_prefill_end(DvPart *p) {
     if (!g) return NULL;
     p->run = NULL;
     if (ov_infer_request_wait_for(g->rq, OVB_WAIT_MS) != OK) {
-        fprintf(stderr, "[openvino] %s: a prompt chunk did not finish: %s\n", p->d->name, ov_get_last_err_msg());
+        /* The request may still be running: this graph's inputs must not
+         * be written again, so its chunks go to the CPU from now on. */
+        atomic_store(&g->ready, 2);
+        fprintf(stderr, "[openvino] %s: a prompt chunk (past %d) did not finish in %d s (%s); that graph's "
+                "chunks run on the CPU from now on\n", p->d->name, g->P, OVB_WAIT_MS / 1000,
+                ov_get_last_err_msg());
         return NULL;
     }
     atomic_fetch_add(&p->d->busy_ns, now_ns() - p->t_begin);

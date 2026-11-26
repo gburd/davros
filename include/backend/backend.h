@@ -261,7 +261,8 @@ typedef struct DvBackendOps {
      * l1 the layer count and max_rows the largest chunk. prefill_begin
      * returns 0 when the chunk started, 1 when the part cannot take it now
      * (no graph compiled yet for its rows or past: run it elsewhere), -1 on
-     * failure. prefill_end waits for it, hands its K and V over (kv_put)
+     * failure (nothing of the chunk was written: the caller may run it
+     * elsewhere too). prefill_end waits for it, hands its K and V over (kv_put)
      * and returns the rows' hidden states after the last layer, before the
      * final norm, [n][dim], valid until the next begin; NULL on failure.
      * One chunk in flight per part. */
