@@ -847,9 +847,12 @@ if(NOT MSVC)
     set_property(SOURCE ${DAVROS_NO_FMA_CONTRACT_SRCS} APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 # The start-up ISA check runs before main on any x86-64 CPU (core/isa_check.h).
+# The -mno-* flags undo what ENABLE_AVX2's global -mavx2 implies, which a
+# later -march does not.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64)" AND NOT MSVC)
     set_property(SOURCE src/core/isa_check.c APPEND PROPERTY COMPILE_OPTIONS
-        -march=x86-64 -mtune=generic -mno-avx)
+        -march=x86-64 -mtune=generic -mno-avx -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2
+        -mno-popcnt)
 endif()
 # RISC-V: the vector kernels carry RVV 1.0 + Zvfhmin; the callers pick them
 # at run time (cpu_features.h tn_cpu_use_rvv).
