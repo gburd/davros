@@ -919,7 +919,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# TYPE davros_device_jobs_total counter\n",
             "# HELP davros_device_idle_with_work_seconds_total Seconds from the engine learning a device's step finished to its next submit, while requests waited or ran: the engine's own scheduling latency. On the GPU fence path it starts after the fence wake and the collect; davros_gpu_step_gap_seconds is the GPU's idle time.\n"
             "# TYPE davros_device_idle_with_work_seconds_total counter\n" };
-        char name[ENGINE_MAX_DEVICES][8];
+        char name[ENGINE_MAX_DEVICES][16];
         for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
             snprintf(name[d], sizeof(name[d]), d ? "gpu%d" : "cpu0", d - 1);
         for (int k = 0; k < 3; k++) {
