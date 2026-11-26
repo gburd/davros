@@ -15,7 +15,7 @@
   exports only the entry (hipcc ignores -fvisibility for kernel handles).
 - Why: one source of truth for NVIDIA and AMD; a hipify-perl copy would be a second kernel tree.
 - Verified: hipcc (ROCm 7.2.4, podman on arnold) gfx90a, gfx942, gfx1100: module and the three
-  test_cu_* binaries 0 warnings, no register spills; nvcc 13.5 sm_75 + sm_89: 0 warnings, PTX
+  test_cu_* binaries 0 warnings, no register spills (make; the CMake build at -O3 since the review); nvcc 13.5 sm_75 + sm_89: 0 warnings, PTX
   identical to the base. No AMD GPU: nothing has run under HIP.
 
 ### 2026-11-24 — CUDA decode GEMV on int8 tensor cores, FA2 prompt attention (wip/w4-cuda, ROADMAP 5.5)

@@ -140,7 +140,7 @@ void print_usage(const char *prog_name) {
     printf("                      alone, or the --gpu-layers split's parts in turn), data\n");
     printf("                      (each device holds the whole model and serves its own\n");
     printf("                      requests), layers (the split as a two-group pipeline).\n");
-    printf("  --list-devices      List the Vulkan and CUDA devices and exit.\n");
+    printf("  --list-devices      List the Vulkan, CUDA and HIP devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");
     printf("                      group; slower today, see docs/ROADMAP.md Stage 5).\n");

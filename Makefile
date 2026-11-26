@@ -211,7 +211,7 @@ CU_MOD_OBJS := $(patsubst src/%.c,build/cumod/%.o,$(wildcard src/cuda/*.c)) \
                $(patsubst src/%.cu,build/cumod/%.cu.o,$(wildcard src/cuda/*.cu))
 # Device code without sanitizers (nvcc's host compiler would need their
 # runtime in the module) and at -O3 in every variant.
-build/cumod/%.cu.o: src/%.cu include/cuda/cu_kernels.h
+build/cumod/%.cu.o: src/%.cu include/cuda/cu_kernels.h include/cuda/cu_compat.h
 	@mkdir -p $(dir $@)
 	$(NVCC) -std=c++17 -O3 $(CUDA_ARCH_FLAGS) -Iinclude -Xcompiler -fPIC,-fvisibility=hidden -c -o $@ $<
 

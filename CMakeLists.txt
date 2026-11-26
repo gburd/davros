@@ -699,6 +699,8 @@ if(DAVROS_HIP)
         set(CMAKE_HIP_ARCHITECTURES native)
     endif()
     enable_language(HIP)
+    # The ROCm images install under /opt/rocm, which CMake does not search.
+    list(APPEND CMAKE_PREFIX_PATH /opt/rocm $ENV{ROCM_PATH})
     find_package(hip REQUIRED)
     find_package(hipblas REQUIRED)
     set_source_files_properties(src/cuda/cu_kernels.cu PROPERTIES LANGUAGE HIP)
@@ -706,6 +708,9 @@ if(DAVROS_HIP)
     set_target_properties(davros-hip-kernels PROPERTIES HIP_VISIBILITY_PRESET hidden
                           POSITION_INDEPENDENT_CODE ON HIP_STANDARD 17)
     target_compile_definitions(davros-hip-kernels PRIVATE DAVROS_HIP)
+    # Device code at -O3 in every build type, as the Makefile does: amdclang has no
+    # optimisation default (-O0 spills thousands of registers), nvcc does.
+    target_compile_options(davros-hip-kernels PRIVATE -O3)
     target_link_libraries(davros-hip-kernels PRIVATE hip::device)
     add_library(davros-hip MODULE src/cuda/cu_backend.c src/cuda/cu_model.c
                 $<TARGET_OBJECTS:davros-hip-kernels>)

@@ -17,6 +17,11 @@
  *     is 32, never warpSize: a wave64 then holds two independent warps.
  *     HIP's _sync forms want a 64-bit mask equal to the active wave, so
  *     HIP uses the unmasked forms (every caller has its 32 lanes active).
+ *     NB: so a shuffle must run with all 32 lanes of its warp active:
+ *     HIP's ds_bpermute reads an inactive lane as undefined and nothing
+ *     checks a mask, where CUDA's 0xffffffff would fail. Every early exit
+ *     before a reduction in cu_kernels.cu is warp-uniform (gemv_kernel's
+ *     j, tr_gemv_kernel's j0, gemv_q8_kernel's continue); keep it so.
  *   - cu_dp4a: the 4 x int8 dot as one instruction where the target has
  *     it (sdot4 on gfx906/908/90a/942/950, sudot4 on RDNA3/4), else four
  *     multiplies. The integer result is exact either way.

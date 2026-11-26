@@ -227,6 +227,11 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     ok = ok && cudaMalloc(&d->blas_ws, CU_BLAS_WS) == cudaSuccess;
     ok = ok && cublasSetStream(d->blas, d->stream) == CUBLAS_STATUS_SUCCESS &&
          cublasSetWorkspace(d->blas, d->blas_ws, CU_BLAS_WS) == CUBLAS_STATUS_SUCCESS;
+#if defined(DAVROS_HIP)
+    /* rocBLAS before 5.0 (ROCm 6) defaults to atomics, which make its GEMMs depend on
+     * scheduling and break batch invariance; cuBLAS and rocBLAS 5+ do not use them. */
+    ok = ok && hipblasSetAtomicsMode(d->blas, HIPBLAS_ATOMICS_NOT_ALLOWED) == HIPBLAS_STATUS_SUCCESS;
+#endif
     ok = ok && waiter_start(d) == 0;
     if (!ok) {
         set_err(err, err_cap, "%s", "could not set up the " CU_API " stream, events or cuBLAS");
