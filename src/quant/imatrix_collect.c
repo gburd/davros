@@ -73,7 +73,10 @@ static int build_slots(ImatSet *s, const GGUFHeader *h, const Config *cfg,
                        const TransformerWeights *w, const MoEConfig *mc) {
     g_slots = calloc((size_t)cfg->n_layers * IC_PER_LAYER, sizeof(IcSlot));
     if (!g_slots) return -1;
-    int k = 0, dim = cfg->dim, q_cols = cfg->n_heads * config_head_dim(cfg);
+    /* attn_output's input: the heads' outputs, n_heads x the model's own
+     * head width (Qwen3: key_length 128, not dim / n_heads = 64). */
+    const int head = mc && mc->attn_head_dim > 0 ? mc->attn_head_dim : config_head_dim(cfg);
+    int k = 0, dim = cfg->dim, q_cols = cfg->n_heads * head;
     for (int l = 0; l < cfg->n_layers; l++) {
         int qkv = has_tensor(h, l, "attn_qkv.weight");
         int rc = add_slot(s, &k, w->wq[l], l, qkv ? "attn_qkv.weight" : "attn_q.weight", dim) |

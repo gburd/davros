@@ -3,7 +3,24 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-25.
+> Last updated: 2026-11-26.
+
+### 2026-11-26 — --imatrix-collect took attn_output's input width as the model's width
+
+- `build_slots` (quant/imatrix_collect.c) gave `attn_output.weight` `n_heads * dim / n_heads`
+  columns, which is the model's width. Qwen3's heads are `attention.key_length` wide (128 for
+  Qwen3-0.6B, whose dim / heads is 64), so the matrix reads 2048 inputs, not 1024. The hook
+  matched the slot by weight pointer and then skipped every call (`e->ne0 != n`), so the entry
+  stayed at 1024 columns of zeros with count 0, and both `--quantize --imatrix` and
+  `llama-quantize --imatrix` refused the file. Found when the fit mode's MoE measurement
+  (wip/w5-fit) ran on a Qwen3-MoE source. The SmolLM2/Llama/Qwen2.5 models every earlier test
+  used have dim / heads heads, which hid it.
+- Fix: the head width is `MoEConfig.attn_head_dim` when the model has one (what the loader
+  and the attention use). tests/test_imatrix_collect.c writes a qwen3 model with 2 x 256 heads
+  on a width of 256, checks the entry's columns, and quantizes with the file.
+- Prevention: a shape the forward pass gets from one place (the head width from
+  `attn_head_dim`) is taken from there everywhere; a hook that drops calls whose shape does not
+  match its entry should count them, so a silent skip shows up.
 
 ### 2026-11-25 — AVX-512 SiLU returned -0 for inputs of 88.38 and more
 
