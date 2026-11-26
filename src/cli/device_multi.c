@@ -88,12 +88,19 @@ static int open_all(const char *list, const Config *cfg, const TransformerWeight
         int index;
         parse_item(item[i], name, sizeof(name), &index);
         snprintf(d[i].spec, sizeof(d[i].spec), "%s", item[i]);
-        for (int j = 0; j < i; j++)
-            if (strcmp(d[j].spec, item[i]) == 0) {
+        /* By backend and index, so vulkan:0 and vulkan:00 are one device;
+         * an entry without an index gets the warning below instead (cpu
+         * can only come first). */
+        for (int j = 0; j < i; j++) {
+            char nj[32];
+            int ij;
+            parse_item(d[j].spec, nj, sizeof(nj), &ij);
+            if (index >= 0 && ij == index && strcmp(nj, name) == 0) {
                 fprintf(stderr, "Error: --device %s: %s is listed twice\n", list, item[i]);
                 close_all(d, i);
                 return -1;
             }
+        }
         d[i].is_cpu = strcmp(name, "cpu") == 0;
         if (d[i].is_cpu && i != 0) {
             /* The CPU embeds (layer 0 on the host is free) and its pool
