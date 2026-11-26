@@ -39,8 +39,13 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 /* Last: on Windows it defines BOOLEAN as its own enumerator, which breaks
@@ -122,6 +127,7 @@ struct DvDevice {
     char               name[64];      /* the OpenVINO device: "NPU", "GPU.0", "CPU" */
     char               full[160];     /* its full name */
     char               cache[1024];
+    int                compile_threads;   /* the device takes COMPILATION_NUM_THREADS (the NPU) */
     atomic_ullong      busy_ns, steps;
 };
 
@@ -195,6 +201,11 @@ static DvDevice *ovb_open(int index, char *err, size_t err_cap) {
         snprintf(d->full, sizeof(d->full), "%s", d->name);
     }
     cache_dir(d->cache, sizeof(d->cache));
+    char *sup = NULL;
+    if (ov_core_get_property(d->core, d->name, ov_property_key_supported_properties, &sup) == OK && sup) {
+        d->compile_threads = strstr(sup, "COMPILATION_NUM_THREADS") != NULL;
+        ov_free(sup);
+    }
     return d;
 }
 
@@ -283,10 +294,17 @@ static int compile_one(DvPart *p, Graph *g) {
         ov_err(err, sizeof(err), "read the graph");
         goto out;
     }
-    /* The cache directory is the only property: tools/ov_prefill compiles
-     * the same graph with the same one, so it can fill this cache ahead. */
-    ov_property_t prop = { ov_property_key_cache_dir, p->d->cache };
-    if (ov_core_compile_model_props(p->d->core, model, p->d->name, p->d->cache[0] ? 1 : 0, &prop, &g->cm) != OK) {
+    /* The cache directory, and at most COMPILATION_NUM_THREADS threads for
+     * the compiler (DAVROS_OV_COMPILE_THREADS, default 1): the NPU's
+     * compiler runs on the CPU's cores, and the CPU serves meanwhile. Only
+     * the cache directory enters the blob's key, so tools/ov_prefill (which
+     * sets no thread count) fills the same cache. */
+    const char *ct = getenv("DAVROS_OV_COMPILE_THREADS");
+    ov_property_t props[2];
+    size_t np = 0;
+    if (p->d->cache[0]) { props[np].key = ov_property_key_cache_dir; props[np++].value = p->d->cache; }
+    if (p->d->compile_threads) { props[np].key = "COMPILATION_NUM_THREADS"; props[np++].value = ct && *ct ? ct : "1"; }
+    if (ov_core_compile_model_props(p->d->core, model, p->d->name, np, props, &g->cm) != OK) {
         ov_err(err, sizeof(err), "compile");
         goto out;
     }
@@ -327,11 +345,19 @@ out:
     return rc;
 }
 
-/* The compile thread: every graph in order (smallest past first). */
+/* The compile thread: every graph in order (smallest past first), at the
+ * lowest priority, so the CPU's serving threads win the cores (a 15 minute
+ * SmolLM2-1.7B compile at normal priority slowed CPU decode from 8 to 0.12
+ * tok/s on a Core Ultra 7 258V). */
 #if defined(_WIN32)
 static DWORD WINAPI compile_main(LPVOID arg) {
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
 #else
 static void *compile_main(void *arg) {
+#if defined(__linux__)
+    /* Linux nice values are per thread. */
+    (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
+#endif
 #endif
     DvPart *p = (DvPart *)arg;
     for (int i = 0; i < p->n_graphs && !atomic_load(&p->stop); i++)
