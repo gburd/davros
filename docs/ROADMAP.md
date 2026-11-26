@@ -682,9 +682,14 @@ to follow.
 4. riscv64 with RVV kernels for the hot quants. Hosts: rv and lixr (SpacemiT X1/A100). (M)
    (**done 2026-11-25** on lixr: gcc and clang `make test` pass; RVV 1.0 kernels for Q8_0, Q4_K,
    Q6_K (bit-identical to scalar) and F16, chosen at run time through riscv_hwprobe; 1.7B decode
-   on 8 cores Q8_0 2.77 to 6.00 tok/s, Q4_K_M 1.98 to 5.92. Open: a vector Q5_0/Q4_0 dot (67% of
-   decode on a `--quantize`d Q4_K_M, whose odd-width rows fall back to Q5_0); vector detection
-   off Linux.)
+   on 8 cores Q8_0 2.77 to 6.00 tok/s, Q4_K_M 1.98 to 5.92.)
+   (**2026-11-26**: RVV 1.0 dots for every quant type (Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K,
+   Q5_K, Q6_K, Q3_K, Q2_K; bit-identical to scalar) and F16, at the smallest register group the
+   data fills and with deferred block-sum moves; SmolLM2-1.7B on lixr's 8 cores Q8_0 7.75 tok/s,
+   Q4_K_M 7.43, Q4_0 7.51, Q5_K_M 6.87, Q3_K_M 5.87, Q2_K 6.41: 1.25x to 5.1x master and 1.6x to
+   2.6x llama.cpp's RVV build ([report](reports/rvv-2026-11-25.md); A/B at load 5-10). VLEN 128,
+   512 and 1024 checked under qemu only. Open: vector detection off Linux; RISC-V multi-token
+   dots for prefill and batched decode; Q3_K's scalar scale decode.)
 5. macOS (arm64 and x86-64): the kqueue backend, the Accelerate-free CPU path, then Metal
    (5.3, 5.14). (M)
 6. Each platform's GPU path: Vulkan on FreeBSD (nuc's Radeon) and Windows (Arc, wini/wixi), CUDA
