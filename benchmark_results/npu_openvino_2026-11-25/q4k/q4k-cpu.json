@@ -1,0 +1,84 @@
+{
+ "start_s": 1.010335922241211,
+ "graphs_s": 1.010347604751587,
+ "results": [
+  {
+   "text": " Paris.\nThe capital of France is Paris.\n\nIn the first example, the two sentences are identical, so",
+   "prompt_tokens": 5,
+   "secs": 1.4246711730957031,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 86.8649,
+    "prompt_per_second": 57.5607,
+    "predicted_n": 24,
+    "predicted_ms": 1336.99,
+    "predicted_per_second": 17.9508
+   }
+  },
+  {
+   "text": " The story is about a ship that is caught in a storm. The ship is rocked by the waves and the ship",
+   "prompt_tokens": 70,
+   "secs": 2.5929384231567383,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 1119.21,
+    "prompt_per_second": 62.5442,
+    "predicted_n": 24,
+    "predicted_ms": 1447.08,
+    "predicted_per_second": 16.5851
+   }
+  },
+  {
+   "text": " A story about a keeper of a lighthouse who is keeping a ship safe from a storm.",
+   "prompt_tokens": 210,
+   "secs": 4.3000640869140625,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 208,
+    "prompt_ms": 3042.1,
+    "prompt_per_second": 68.3738,
+    "predicted_n": 18,
+    "predicted_ms": 1127.43,
+    "predicted_per_second": 15.9656
+   }
+  },
+  {
+   "text": " A lighthouse keeper is rocked by a storm. A ship is rocked by a storm. A ship is rocked",
+   "prompt_tokens": 410,
+   "secs": 6.889125823974609,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 408,
+    "prompt_ms": 5631.2,
+    "prompt_per_second": 72.4535,
+    "predicted_n": 24,
+    "predicted_ms": 1160.95,
+    "predicted_per_second": 20.6727
+   }
+  },
+  {
+   "text": " The story is about a lighthouse keeper who is responsible for guiding ships through a rocky harbor. The keeper is also responsible for",
+   "prompt_tokens": 710,
+   "secs": 14.176850080490112,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 708,
+    "prompt_ms": 12519.4,
+    "prompt_per_second": 56.5523,
+    "predicted_n": 24,
+    "predicted_ms": 1656.14,
+    "predicted_per_second": 14.4915
+   }
+  }
+ ],
+ "metrics": [],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": null
+ }
+}

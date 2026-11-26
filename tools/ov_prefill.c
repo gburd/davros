@@ -13,7 +13,10 @@
  *
  * Checked against davros's transformer_forward_multi_rows over the same
  * rows, in one step: per chunk the worst cosine of every row's hidden state
- * (after the last layer), and the last row's logits (argmax).
+ * (after the last layer), and the last row's logits (argmax). The reference
+ * runs F32 activations: Q8_0 on its F32-activation kernel, K-quant
+ * projections as the graph holds them (kquant_reference).
+ *   DAVROS_OV_REF_F32=1 makes the K-quant reference exact F32 instead.
  *
  *   ov_prefill <model.gguf> [chunks 1|2] [chunk] [threads] [device] [prompt]
  *     defaults: 2 256 8 NPU "The capital of France is"
@@ -28,6 +31,8 @@
  * argmax for each chunk), 1 otherwise, 77 when OpenVINO does not list the
  * device.
  */
+#include "backend/q4k_x8.h"
+#include "backend/to_q8_0.h"
 #include "cli/model_load.h"
 #include "core/gguf_quant.h"
 #include "math/simd_dispatch.h"
@@ -105,6 +110,64 @@ static void head_logits(const LoadedModel *M, const float *h_in, float *out) {
     }
     free(h);
     free(row);
+}
+
+/* The CPU's K-quant kernels (Q4_K, its x8 repack, Q6_K, Q5_K, Q3_K, Q2_K)
+ * round activations to 8 bits and have no F32-activation form. For a
+ * like-for-like reference their projections become the weights the graph
+ * holds (ov_graph.h: dequantized, then i8 blocks of 32 with an f16 scale,
+ * amax / 127), as Q8_0 for the CPU's F32-activation Q8_0 kernel; with
+ * DAVROS_OV_REF_F32=1 they become exact F32 instead, which also measures
+ * that requantization. The graph is built before this, from the loaded
+ * weights. Returns the number of projections converted. */
+static int kquant_reference(const Config *c, TransformerWeights *w) {
+    const int L = c->n_layers, dim = c->dim, hd = dim / c->n_heads;
+    const int qd = c->n_heads * hd, kvd = c->n_kv_heads * hd, hid = c->hidden_dim;
+    const int as_f32 = getenv("DAVROS_OV_REF_F32") != NULL;
+    tn_i8 **fs[7] = { w->wq, w->wk, w->wv, w->wo, w->w1, w->w2, w->w3 };
+    int *ts[7] = { w->wq_type, w->wk_type, w->wv_type, w->wo_type, w->w1_type, w->w2_type, w->w3_type };
+    const int ns[7] = { dim, dim, dim, qd, dim, hid, dim }, ds[7] = { qd, kvd, kvd, dim, hid, dim, hid };
+    int done = 0;
+    for (int i = 0; i < 7; i++)
+        for (int l = 0; l < L; l++) {
+            const int t = ts[i][l];
+            const int gt = t == WEIGHT_TYPE_Q4K || t == WEIGHT_TYPE_Q4K_X8 ? GGUF_TYPE_Q4_K
+                         : t == WEIGHT_TYPE_Q6K ? GGUF_TYPE_Q6_K : t == WEIGHT_TYPE_Q5K ? GGUF_TYPE_Q5_K
+                         : t == WEIGHT_TYPE_Q3K ? GGUF_TYPE_Q3_K : t == WEIGHT_TYPE_Q2K ? GGUF_TYPE_Q2_K : -1;
+            if (gt < 0) continue;
+            const size_t e = (size_t)ns[i] * ds[i];
+            float *f = (float *)malloc(e * sizeof(float));
+            unsigned char *rows = t == WEIGHT_TYPE_Q4K_X8 ? (unsigned char *)malloc(e / 256 * 144) : NULL;
+            if (!f || (t == WEIGHT_TYPE_Q4K_X8 && !rows)) { fprintf(stderr, "out of memory\n"); exit(1); }
+            if (rows) dv_q4k_unpack_x8(rows, (const unsigned char *)fs[i][l], ns[i], ds[i]);
+            if (gguf_dequant(f, rows ? (const void *)rows : (const void *)fs[i][l], gt, e) != 0) {
+                fprintf(stderr, "dequant\n");
+                exit(1);
+            }
+            free(rows);
+            /* shortcut: the old pointers and the copies leak; the tool exits after one comparison. */
+            if (as_f32) {
+                fs[i][l] = (tn_i8 *)f;
+                ts[i][l] = WEIGHT_TYPE_F32;
+            } else {
+                unsigned char *q = (unsigned char *)malloc(e / 32 * 34);
+                if (!q) { fprintf(stderr, "out of memory\n"); exit(1); }
+                for (size_t b = 0; b < e / 32; b++) {
+                    const float *x = f + b * 32;
+                    float amax = 0.0f;
+                    for (int k = 0; k < 32; k++) amax = fmaxf(amax, fabsf(x[k]));
+                    const float sc = amax / 127.0f, inv = sc != 0.0f ? 1.0f / sc : 0.0f;
+                    uint16_t h = dv_float_to_half(sc);
+                    memcpy(q + b * 34, &h, 2);
+                    for (int k = 0; k < 32; k++) q[b * 34 + 2 + k] = (unsigned char)(int8_t)roundf(x[k] * inv);
+                }
+                free(f);
+                fs[i][l] = (tn_i8 *)q;
+                ts[i][l] = WEIGHT_TYPE_Q8_0;
+            }
+            done++;
+        }
+    return done;
 }
 
 /* davros on the CPU: n rows at positions 0 .. n-1 through every layer, one
@@ -407,6 +470,9 @@ int main(int argc, char **argv) {
     }
 
     /* Step 4: davros's CPU over the same rows, and the comparison. */
+    int nf = kquant_reference(&M.config, &M.weights);
+    if (nf) printf("cpu reference: %d K-quant projections as %s\n", nf,
+                   getenv("DAVROS_OV_REF_F32") ? "exact F32" : "the graph's 8-bit blocks (Q8_0)");
     float *cpu_h = (float *)malloc((size_t)n * D * sizeof(float));
     double tc = cpu_run(&M, tok, n, tp, cpu_h);
     printf("cpu (davros, %d threads): %d rows in %.2f ms\n", threads, n, tc * 1e3);

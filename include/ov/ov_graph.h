@@ -25,7 +25,8 @@
  * Projections: Q8_0 keeps its codes (i8 and f16 scales), Q4_0 its nibbles
  * (u4, zero point 8, f16 scales), the NPU plugin's compressed matmul
  * patterns; every other type is dequantized and stored as i8 blocks of
- * 32 with an f16 scale (amax / 127).
+ * 32 with an f16 scale (amax / 127), Q4_K in the loader's x8 layout read
+ * back to rows first.
  */
 
 #include "core/config.h"

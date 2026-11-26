@@ -100,6 +100,8 @@ what the code does.
   Outputs: the hidden states and each layer's K (after RoPE) and V of the chunk. Q8_0 keeps its
   codes, Q4_0 its nibbles (u4, zero point 8); other types are dequantized through
   `DvHost.dequant` and stored as i8 blocks of 32 with an f16 scale (amax / 127), not as Q4_0.
+  Q4_K that the loader repacked for its x8 kernel (any AVX2 host) is read back to GGUF rows
+  first (`dv_q4k_unpack_x8`).
 - **One graph per past length.** P = 0 (a chunk at position 0), then C, 2C, 4C, ... below the
   context, and the context itself: a chunk at `pos0` runs on the smallest P >= `pos0` with the
   rest of the past masked. The graphs compile on a thread of the module, smallest first, into the

@@ -1,0 +1,86 @@
+{
+ "start_s": 2.018805503845215,
+ "graphs_s": 44.02620720863342,
+ "results": [
+  {
+   "text": " Paris.\nThe capital of France is Paris.\n\nIn the first example, the two sentences are identical, so",
+   "prompt_tokens": 5,
+   "secs": 1.4153079986572266,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 103.448,
+    "prompt_per_second": 48.3333,
+    "predicted_n": 24,
+    "predicted_ms": 1311,
+    "predicted_per_second": 18.3066
+   }
+  },
+  {
+   "text": " The story is about a ship that is caught in a storm. The ship is in danger of being rocked by the",
+   "prompt_tokens": 70,
+   "secs": 5.837101459503174,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 4568.44,
+    "prompt_per_second": 15.3225,
+    "predicted_n": 24,
+    "predicted_ms": 1267.87,
+    "predicted_per_second": 18.9294
+   }
+  },
+  {
+   "text": "",
+   "prompt_tokens": 210,
+   "secs": 4.392419099807739,
+   "timings": null
+  },
+  {
+   "text": " The story is about a lighthouse keeper who is responsible for keeping the light on the rock to guide ships through the fog.",
+   "prompt_tokens": 410,
+   "secs": 9.278033018112183,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 410,
+    "prompt_ms": 7982.52,
+    "prompt_per_second": 51.3623,
+    "predicted_n": 24,
+    "predicted_ms": 1294.71,
+    "predicted_per_second": 18.537
+   }
+  },
+  {
+   "text": " The story is about a lighthouse keeper who is responsible for keeping the light on the rocks. The lighthouse is called the rock",
+   "prompt_tokens": 710,
+   "secs": 17.99746298789978,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 710,
+    "prompt_ms": 16541.8,
+    "prompt_per_second": 42.9216,
+    "predicted_n": 24,
+    "predicted_ms": 1454.8,
+    "predicted_per_second": 16.4971
+   }
+  }
+ ],
+ "metrics": [
+  "davros_prefill_device_seconds_total{name=\"Intel(R) Core(TM) i7-8850H CPU @ 2.60GHz\"} 33.179925",
+  "davros_prefill_device_chunks_total 7",
+  "davros_prefill_device_rows_total 1400",
+  "davros_prefill_device_declined_rows_total 0"
+ ],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": {
+   "kind": "openvino",
+   "name": "Intel(R) Core(TM) i7-8850H CPU @ 2.60GHz",
+   "min_rows": 32,
+   "max_rows": 256
+  }
+ }
+}

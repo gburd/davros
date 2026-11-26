@@ -136,6 +136,14 @@ The server answers at once; until a chunk's graph is ready its prompt runs on th
 
 - Decode on the NPU, and splitting one step's prompt rows between the NPU and the CPU.
 - llama.cpp's OpenVINO backend on the same host: not installed on wini.
-- K-quant (Q4_K_M) models: the graph converts them to 8-bit blocks; not measured.
+- K-quant (Q4_K_M) models on the NPU. On x86 hosts with AVX2 the loader repacks Q4_K for its
+  x8 kernel; the graph reads those blocks back to rows and stores every K-quant projection as
+  i8 blocks of 32 with an f16 scale. Checked only on arnold with OpenVINO's CPU plugin,
+  SmolLM2-1.7B-Instruct Q4_K_M: `ov_prefill` (2 chunks of 256 rows) matches the CPU with the
+  graph's own 8-bit weights to a worst row cosine of 1.000000 and the exact Q4_K weights to
+  0.992 (row 0; the other rows 0.9998), and a server ran 7 chunks of the five `srvcmp.py`
+  prompts on the device; its text differs from the CPU-only server's on all 4 that reached
+  the device (files in [`q4k/`](../../benchmark_results/npu_openvino_2026-11-25/q4k/)), as
+  the CPU's K-quant kernels round activations to 8 bits.
 - Linux: the module was built and run against OpenVINO's CPU plugin on arnold (no Intel NPU
   there); the NPU on Linux is unmeasured.
