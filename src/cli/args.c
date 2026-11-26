@@ -395,6 +395,47 @@ void print_usage(const char *prog_name) {
 
 /* Adds the comma-separated control vectors of list, each "file" (scale 1)
  * or, when scaled, "file:scale". Returns 0, or -1 (printed). */
+/* One --device entry: cpu, vulkan, vulkan:N, cuda, cuda:N, hip or hip:N. */
+static int device_item_ok(const char *s, size_t len) {
+    static const char *const names[4] = { "cpu", "vulkan", "cuda", "hip" };
+    for (int k = 0; k < 4; k++) {
+        size_t n = strlen(names[k]);
+        if (len < n || strncmp(s, names[k], n) != 0) continue;
+        if (len == n) return 1;
+        if (k == 0 || s[n] != ':' || len == n + 1) return 0;
+        for (size_t i = n + 1; i < len; i++)
+            if (s[i] < '0' || s[i] > '9') return 0;
+        return len - n - 1 <= 3;
+    }
+    return 0;
+}
+
+int device_spec_ok(const char *s) {
+    int n = 0;
+    while (s && *s) {
+        const char *c = strchr(s, ',');
+        size_t len = c ? (size_t)(c - s) : strlen(s);
+        if (!device_item_ok(s, len) || ++n > 16) return 0;
+        if (n > 1 && len == 3 && strncmp(s, "cpu", 3) == 0) return 0;   /* cpu first, if listed */
+        if (c && !c[1]) return 0;
+        s = c ? c + 1 : NULL;
+    }
+    return n > 0;
+}
+
+int layer_list_parse(const char *s, int *layers, int cap) {
+    int n = 0;
+    while (s && *s) {
+        char *end = NULL;
+        long v = strtol(s, &end, 10);
+        if (end == s || v < 0 || v > 1000000 || n >= cap || (*end != ',' && *end != '\0')) return -1;
+        layers[n++] = (int)v;
+        if (*end == ',' && !end[1]) return -1;
+        s = *end ? end + 1 : NULL;
+    }
+    return n;
+}
+
 static int add_cvecs(CliArgs *args, const char *list, int scaled) {
     const char *p = list;
     while (*p) {
@@ -694,19 +735,24 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             args->device = argv[++i];
-            if (strcmp(args->device, "cpu") != 0 && strncmp(args->device, "vulkan", 6) != 0 &&
-                strncmp(args->device, "cuda", 4) != 0 && strncmp(args->device, "hip", 3) != 0) {
-                fprintf(stderr, "Error: --device must be cpu, vulkan, vulkan:N, cuda, cuda:N, hip or hip:N\n");
+            if (!device_spec_ok(args->device)) {
+                fprintf(stderr, "Error: --device must be cpu, vulkan, vulkan:N, cuda, cuda:N, hip or "
+                        "hip:N, or a comma list of 2 to 16 of them (cpu first, if listed)\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--gpu-layers") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
             char *end = NULL;
             long n = strtol(v, &end, 10);
+            args->gpu_layer_n = 0;
+            args->gpu_layers_str = v;
             if (strcmp(v, "all") == 0) args->gpu_layers = GPU_LAYERS_ALL;
             else if (end != v && *end == '\0' && n >= 0 && n <= 1000000) args->gpu_layers = (int)n;
+            else if (strchr(v, ',') && (args->gpu_layer_n = layer_list_parse(v, args->gpu_layer_list, 16)) > 1)
+                args->gpu_layers = GPU_LAYERS_UNSET;
             else {
-                fprintf(stderr, "Error: --gpu-layers must be a number of layers (0 or more) or all\n");
+                fprintf(stderr, "Error: --gpu-layers must be a number of layers (0 or more), all, or one "
+                        "count per --device list entry (n1,n2,...)\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--placement-reprobe") == 0) {

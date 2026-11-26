@@ -84,6 +84,8 @@ static void test_loader(void) {
     TEST_ASSERT(old && !dv_op_has(old, device_driver) && strcmp(drv, "unknown") == 0,
                 "its missing device_driver op: unknown");
     TEST_ASSERT(old && dv_device_host_memory(old, NULL) == 0, "its missing device_host_memory op: 0");
+    TEST_ASSERT(old && !dv_op_has(old, device_free) && dv_device_free(old, NULL) == 0,
+                "its missing device_free op: 0 (not known)");
     /* One of that ABI from another build refuses both offers; the reason
      * reported is the build, not "built for backend ABI <min>". */
     err[0] = '\0';

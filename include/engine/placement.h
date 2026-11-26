@@ -230,15 +230,18 @@ int placement_pipe_min(const int *rows, const double *c, const double *g, int n,
 /* Several devices (ROADMAP 5.6, 2026-11-25): the layers of a model over k
  * devices in a fixed order (part d holds the layers after part d - 1's).
  * cost[d] is device d's step time for a layer range at the load, cap[d]
- * the most layers its memory holds. layers[d] gets device d's count (0:
- * the device is left out), summing to n, chosen to make the largest stage,
+ * the most layers its memory holds. layers[d] holds on entry the fewest
+ * layers device d must take (0 or more; the device with the output layer
+ * keeps one), and gets its count (0: the device is left out), summing to
+ * n, chosen to make the largest stage,
  * max over d of cost[d](layers[d]), as small as it can be: the pipeline's
  * step. The greedy that adds each layer to the device whose stage stays
  * the shortest is optimal for that, because every stage cost grows with
  * its layers (a ranged argument: while the counts are short of an optimum
  * L*, some device has layers[d] < L*[d], and its next stage is at most the
  * optimum's). Ties go to the earlier device. Returns 0 with *step the
- * largest stage (may be NULL), or -1 when the caps hold fewer than n. */
+ * largest stage (may be NULL), or -1 when the caps hold fewer than n or a
+ * minimum exceeds its cap or the minimums exceed n. */
 int placement_split_n(int n, int k, const PlacementCost *cost, const int *cap, int *layers,
                       double *step);
 

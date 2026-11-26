@@ -24,7 +24,15 @@ typedef struct {
     int         reprobe;        /* --placement-reprobe: measure again, replace the cached decision */
     uint64_t    model_id;       /* the model's content identity (placement cache key; 0: no cache) */
     int         threads;        /* the CPU thread pool's participants (placement cache key) */
+    /* --gpu-layers n1,n2,...: layers per --device list entry, in order
+     * (layer_list_n 0: not given; device_setup_multi measures). */
+    const int  *layer_list;
+    int         layer_list_n;
+    const char *layer_list_str; /* as written, for messages */
 } DeviceSetupOptions;
+
+/* The most devices of one --device list (ROADMAP 5.6). */
+#define DEVICE_MULTI_MAX 16
 
 /* Opens the device and creates the parts on ctx (part_ops, part_dev, parts,
  * n_parts and the gpu_* fields). Shortens the context (cfg->seq_len,
@@ -35,6 +43,20 @@ typedef struct {
  * nothing is left open. */
 int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                  ThreadPool *tp, int max_seq, const DeviceSetupOptions *o);
+
+/* A --device list (ROADMAP 5.6, 2026-11-25): "vulkan:0,vulkan:1",
+ * "cuda:0,cuda:1,cuda:2,cuda:3" or "cpu,vulkan:0,...". The devices hold
+ * consecutive layer ranges in list order (cpu, when listed, first: it
+ * embeds), each keeps its layers' KV, the rows pass between them as host
+ * hidden states, and each part runs on its own device thread. The split
+ * is o->layer_list when given, else each device's free memory and its
+ * probed step time (placement_split_n). Mode: single (the parts in turn),
+ * layers (the two-group pipeline), auto (the pipeline from the request
+ * count placement_pipe_min_n gives, else single); data is refused.
+ * Called by device_setup for a list. Returns 0, or -1 with the reason
+ * printed and nothing left open. */
+int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                       ThreadPool *tp, int max_seq, const DeviceSetupOptions *o);
 
 /* --fit auto (quant/fit.h): the bytes the weights may take on each device
  * the run uses, before the model is loaded.  The run's other needs come off
@@ -50,6 +72,12 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
 int device_fit_budget(const char *device, const Config *cfg, const MoEConfig *mc, int slots,
                       int ctx, int rows, int gpu_layers, uint64_t budget[2], int *n_dev,
                       int *gpu_from);
+
+/* The bytes a part on (ops, d) may take before placement's 85% margin:
+ * the device's free bytes (its size when it cannot say), and no more than
+ * the RAM the process may still take for a device whose memory is host
+ * RAM (an integrated GPU). Shared by device_setup and device_setup_multi. */
+size_t device_room(const DvBackendOps *ops, DvDevice *d);
 
 /* Frees the parts and closes the devices. After the engine stopped. */
 void device_teardown(ApiContext *ctx);

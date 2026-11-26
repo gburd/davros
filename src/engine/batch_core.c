@@ -26,7 +26,7 @@
 #include <string.h>
 #include <xtc.h>
 
-#define API_MAX_PARTS_CORE 4   /* parts per model (api_server.h API_MAX_PARTS) */
+#define API_MAX_PARTS_CORE 16  /* parts per model (api_server.h API_MAX_PARTS) */
 #define BATCH_CORE_MAX_GROUPS 2
 
 typedef struct {
@@ -1420,7 +1420,11 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
             step_trace_report();
         }
         if (fd < 0) continue;                      /* finished on this thread: collect now */
-        if (may_fence) { *fence_fd = fd; return 1; }
+        /* Only the last part's fence goes to the engine, which holds one
+         * at a time: with GPU parts in a row (ROADMAP 5.6) the other group
+         * may have its last stage in flight, so an earlier part's stage is
+         * waited for here, on its own device's thread. */
+        if (may_fence && gr->stage == p1) { *fence_fd = fd; return 1; }
         (void)dv_fence_wait(fd);
     }
 }
@@ -1731,10 +1735,16 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     trace = getenv("DAVROS_STEP_TRACE");
     g_st.on = trace && trace[0] == '1' && bc->n_groups == 1;
     /* One group whose parts all run on one device thread (or the CPU
-     * forward pass itself): the pool is used from that thread only. */
+     * forward pass itself), or one route of parts none of which is the
+     * CPU's (GPUs only, ROADMAP 5.6: the boundary, on the last part's
+     * thread, is then the pool's only user): the pool is used from that
+     * thread only. */
     bc->pool_free = bc->n_groups == 1;
     for (int p = 1; p < opt->n_parts; p++)
         if (part_device(bc, p) != part_device(bc, 0)) bc->pool_free = 0;
+    int cpu_parts = 0;
+    for (int p = 0; p < opt->n_parts; p++) cpu_parts += strcmp(opt->ops[p]->name, "cpu") == 0;
+    if (opt->n_parts > 0 && cpu_parts == 0 && bc->routes == 1) bc->pool_free = 1;
     int n = opt->n_slots, rows = opt->max_batch_rows;
     for (int g = 0; g < bc->n_groups; g++) {
         Group *gr = &bc->grp[g];

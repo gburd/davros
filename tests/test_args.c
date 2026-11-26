@@ -190,6 +190,29 @@ static void test_gpu_layers(void) {
                 "unset and all are distinct, and neither is a layer count");
 }
 
+/* A --device list and --gpu-layers counts per entry (ROADMAP 5.6). */
+static void test_device_list(void) {
+    char *a1[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan:0,vulkan:1", "--gpu-layers", "20,10"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan:0,cpu"};
+    char *a3[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda:0,"};
+    char *a4[] = {"prog", "--model", "m.gguf", "--server", "--device", "cpu,cuda:0,cuda:1,cuda:2,cuda:3"};
+    char *a5[] = {"prog", "--model", "m.gguf", "--gpu-layers", "20,x"};
+    char *a6[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan:a"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 8, a1) == TN_OK && strcmp(args.device, "vulkan:0,vulkan:1") == 0 &&
+                args.gpu_layer_n == 2 && args.gpu_layer_list[0] == 20 && args.gpu_layer_list[1] == 10 &&
+                args.gpu_layers == GPU_LAYERS_UNSET, "--device a,b --gpu-layers 20,10");
+    TEST_ASSERT(parse_args(&args, 6, a2) != TN_OK, "cpu after a GPU in the list is refused");
+    TEST_ASSERT(parse_args(&args, 6, a3) != TN_OK, "an empty entry is refused");
+    TEST_ASSERT(parse_args(&args, 6, a4) == TN_OK, "cpu first, then four GPUs");
+    TEST_ASSERT(parse_args(&args, 5, a5) != TN_OK, "--gpu-layers 20,x is refused");
+    TEST_ASSERT(parse_args(&args, 6, a6) != TN_OK, "vulkan:a is refused");
+    int l[16];
+    TEST_ASSERT(layer_list_parse("1,2,3", l, 16) == 3 && l[2] == 3, "layer_list_parse");
+    TEST_ASSERT(layer_list_parse("1,2,", l, 16) == -1 && layer_list_parse("1,2", l, 1) == -1,
+                "a trailing comma or too many counts: -1");
+}
+
 /* --placement (2026-11-16): one of four modes, else an error; NULL by default. */
 static void test_placement(void) {
     char *a1[] = {"prog", "--model", "m.gguf", "--placement", "data"};
@@ -210,6 +233,7 @@ int main(void) {
     RUN_TEST(test_served_models);
     RUN_TEST(test_gpu_layers);
     RUN_TEST(test_placement);
+    RUN_TEST(test_device_list);
     RUN_TEST(test_draft_model_flag_sets_path);
     RUN_TEST(test_draft_model_defaults_to_null);
     RUN_TEST(test_spec_length_flag_sets_value);

@@ -200,6 +200,11 @@ typedef struct {
     const char *device;        /* --device cpu|vulkan[:N] (default cpu) */
     const char *gpu_attention; /* --gpu-attention head|gqa (default head) */
     int         gpu_layers;    /* --gpu-layers n|all: last n layers on the GPU (GPU_LAYERS_*) */
+    /* --gpu-layers n1,n2,...: layers per --device list entry (ROADMAP 5.6);
+     * gpu_layer_n 0: not a list. */
+    int         gpu_layer_list[16];
+    int         gpu_layer_n;
+    const char *gpu_layers_str;
     const char *placement;     /* --placement auto|single|data|layers (NULL = auto) */
     bool  placement_reprobe;   /* --placement-reprobe: measure again, not the cached decision */
     char  *kv_offload_dir;     /* --kv-offload <dir>: disk-backed KV (Phase 31) */
@@ -228,5 +233,14 @@ void args_fill_update_options(const CliArgs *args, UpdateOptions *o);
 
 // Print usage help
 void print_usage(const char *prog_name);
+
+/* A --device value: one entry (cpu, vulkan, vulkan:N, cuda, cuda:N) or a
+ * comma list of 2 to 16 (ROADMAP 5.6), cpu only first. 1 when valid. */
+int device_spec_ok(const char *s);
+
+/* A comma list of layer counts (--gpu-layers n1,n2,...) into
+ * layers[0 .. cap). Returns how many, or -1 when one is not a number of
+ * layers (0 .. 1000000) or there are more than cap. */
+int layer_list_parse(const char *s, int *layers, int cap);
 
 #endif // DAVROS_ARGS_H

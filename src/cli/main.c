@@ -1535,7 +1535,8 @@ int main(int argc, char **argv) {
                               : src ? src_model_id(src) : kv_disk_file_id(mf.data, mf.size, 4096);
             DeviceSetupOptions dso = { args.device, args.gpu_layers, args.gpu_attention, args.model_path, slots,
                                        args.parallel_batch > slots ? args.parallel_batch : slots,
-                                       args.placement, args.placement_reprobe, model_id, tp->num_threads };
+                                       args.placement, args.placement_reprobe, model_id, tp->num_threads,
+                                       args.gpu_layer_list, args.gpu_layer_n, args.gpu_layers_str };
             if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
         }
 

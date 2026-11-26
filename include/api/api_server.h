@@ -138,12 +138,16 @@ typedef struct {
      * --parallel); n_parts 0 = the CPU forward pass. gpu_ops / gpu_dev /
      * gpu_part are the accelerator part (the last one), which /metrics and
      * /v1/config describe; NULL when everything runs on the CPU. */
-#define API_MAX_PARTS 4
+#define API_MAX_PARTS 16
     const DvBackendOps *part_ops[API_MAX_PARTS];
     DvDevice        *part_dev[API_MAX_PARTS];
     DvPart          *parts[API_MAX_PARTS];
-    int              part_device[API_MAX_PARTS];   /* engine device (0 cpu0, 1 gpu0) per part */
+    int              part_device[API_MAX_PARTS];   /* engine device (0 cpu0, 1 + k gpu<k>) per part */
+    int              part_l0[API_MAX_PARTS];       /* first layer of each part (a --device list) */
     int              n_parts;
+    /* A --device list (ROADMAP 5.6): the parts are on several devices in
+     * list order, part_l0 their layer ranges; one device thread each. */
+    int              multi_device;
     /* --placement (2026-11-16, ROADMAP 5.4): "single" (the GPU alone, or a
      * --gpu-layers split run one part after the other), "layers" (the split
      * as a two-group pipeline) or "data" (parts[0] the whole model on the

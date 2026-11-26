@@ -63,9 +63,12 @@ typedef struct {
     const DvBackendOps *const *ops;
     DvPart *const *part;
     int       n_parts;
-    /* The engine device (0 cpu0, 1 gpu0) each part runs on (NULL: all on
-     * device 0), and the groups: 1, or 2 for the layer pipeline (parts on
-     * two devices). */
+    /* The engine device (0 cpu0, 1 + k gpu<k>) each part runs on (NULL:
+     * all on device 0), and the groups: 1, or 2 for the layer pipeline
+     * (parts on two or more devices: two groups run two stages at once).
+     * Only the last part's stage is left in flight for the engine's fence
+     * waiter (batch_core_run's may_fence); an earlier GPU part's fence is
+     * waited for on its own device thread. */
     const int *device;
     int       groups;
     /* groups 2: a new job joins group 1 only once this many jobs are

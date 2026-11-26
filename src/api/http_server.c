@@ -919,7 +919,9 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# TYPE davros_device_jobs_total counter\n",
             "# HELP davros_device_idle_with_work_seconds_total Seconds from the engine learning a device's step finished to its next submit, while requests waited or ran: the engine's own scheduling latency. On the GPU fence path it starts after the fence wake and the collect; davros_gpu_step_gap_seconds is the GPU's idle time.\n"
             "# TYPE davros_device_idle_with_work_seconds_total counter\n" };
-        static const char *const name[ENGINE_MAX_DEVICES] = { "cpu0", "gpu0" };
+        char name[ENGINE_MAX_DEVICES][8];
+        for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
+            snprintf(name[d], sizeof(name[d]), d ? "gpu%d" : "cpu0", d - 1);
         for (int k = 0; k < 3; k++) {
             if (len < METRICS_CAP) snprintf(buf + len, METRICS_CAP - len, "%s", help[k]);
             len = strlen(buf);
@@ -983,7 +985,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                 (double)pool_ns / 1e9, (double)pool_barrier_ns / 1e9, pool_n);
         len = strlen(buf);
         unsigned long long gpu_ns = 0, gpu_steps = 0;
-        if (ctx->gpu_part) ctx->gpu_ops->busy(ctx->gpu_dev, &gpu_ns, &gpu_steps);
+        if (ctx->gpu_part && !ctx->multi_device) ctx->gpu_ops->busy(ctx->gpu_dev, &gpu_ns, &gpu_steps);
         if (ctx->gpu_part && gpu_steps > 0 && len < METRICS_CAP)
             snprintf(buf + len, METRICS_CAP - len,
                 "# HELP davros_gpu_busy_seconds_total GPU time of the device's command buffers (timestamps at each submit's start and end).\n"
@@ -993,6 +995,21 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                 "# TYPE davros_gpu_submits_total counter\n"
                 "davros_gpu_submits_total{device=\"gpu0\"} %llu\n",
                 ctx->gpu_name ? ctx->gpu_name : "", (double)gpu_ns / 1e9, gpu_steps);
+        /* A --device list: every GPU's own time, gpu0 .. in layer order. */
+        if (ctx->multi_device && len < METRICS_CAP) {
+            snprintf(buf + len, METRICS_CAP - len,
+                "# HELP davros_gpu_busy_seconds_total GPU time of the device's command buffers (timestamps at each submit's start and end).\n"
+                "# TYPE davros_gpu_busy_seconds_total counter\n");
+            len = strlen(buf);
+            for (int i = 0, k = 0; i < ctx->n_parts && len < METRICS_CAP; i++) {
+                if (strcmp(ctx->part_ops[i]->name, "cpu") == 0) continue;
+                unsigned long long ns = 0, steps = 0;
+                ctx->part_ops[i]->busy(ctx->part_dev[i], &ns, &steps);
+                snprintf(buf + len, METRICS_CAP - len, "davros_gpu_busy_seconds_total{device=\"gpu%d\",name=\"%s\"} %.6f\n",
+                         k++, ctx->part_ops[i]->device_name(ctx->part_dev[i]), (double)ns / 1e9);
+                len = strlen(buf);
+            }
+        }
         len = strlen(buf);
         /* A split model: each part's own time, so the CPU/GPU balance of
          * --gpu-layers shows (the device thread's busy time above is both). */
@@ -1001,21 +1018,20 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                 "# HELP davros_part_busy_seconds_total Seconds each part of a split model (--gpu-layers) spent in its steps: the CPU part's forward pass, the GPU part's command buffers (GPU clock).\n"
                 "# TYPE davros_part_busy_seconds_total counter\n");
             len = strlen(buf);
-            int n_cpu = 0, n_gpu = 0, l0 = 0;
+            int n_cpu = 0, n_gpu = 0;
             for (int i = 0; i < ctx->n_parts && len < METRICS_CAP; i++) {
                 unsigned long long ns = 0, steps = 0;
                 ctx->part_ops[i]->busy(ctx->part_dev[i], &ns, &steps);
                 int cpu = strcmp(ctx->part_ops[i]->name, "cpu") == 0;
-                /* device_setup's split: the last part holds the last
-                 * gpu_layers; in data mode every part the whole model. */
+                /* Each part's range from its first layer to the next
+                 * part's; in data mode every part the whole model. */
                 int data = ctx->placement && strcmp(ctx->placement, "data") == 0;
-                if (data) l0 = 0;
-                int l1 = data || i == ctx->n_parts - 1 ? ctx->cfg->n_layers : ctx->cfg->n_layers - ctx->gpu_layers;
+                int l0 = data ? 0 : ctx->part_l0[i];
+                int l1 = data || i == ctx->n_parts - 1 ? ctx->cfg->n_layers : ctx->part_l0[i + 1];
                 snprintf(buf + len, METRICS_CAP - len,
                          "davros_part_busy_seconds_total{device=\"%s%d\",layers=\"%d-%d\"} %.6f\n",
                          cpu ? "cpu" : "gpu", cpu ? n_cpu++ : n_gpu++, l0, l1 - 1, (double)ns / 1e9);
                 len = strlen(buf);
-                l0 = l1;
             }
         }
     }
@@ -3926,11 +3942,21 @@ static void engines_reg_clear(ApiContext *ctx) {
 static int start_devices(ApiContext *ctx) {
     EngineShared *sh = &ctx->engine;
     sh->device[0] = device_worker_start("cpu0");
-    if (sh->device[0] && ctx->gpu_part && sh->core && batch_core_gpu(sh->core)) {
-        sh->device[1] = device_worker_start("gpu0");
-        if (!sh->device[1]) {
-            device_worker_stop_join(sh->device[0]);
-            sh->device[0] = NULL;
+    /* gpu0 .. gpu<k>: one thread per engine device the parts name
+     * (start_parallel's part_device), at least gpu0 for a GPU core. */
+    int top = ctx->gpu_part ? 1 : 0;
+    for (int i = 0; sh->core && batch_core_gpu(sh->core) && i < ctx->n_parts; i++)
+        if (ctx->part_device[i] > top) top = ctx->part_device[i];
+    if (!sh->core || !batch_core_gpu(sh->core)) top = 0;
+    for (int d = 1; sh->device[0] && d <= top && d < ENGINE_MAX_DEVICES; d++) {
+        char name[16];
+        snprintf(name, sizeof(name), "gpu%d", d - 1);
+        sh->device[d] = device_worker_start(name);
+        if (!sh->device[d]) {
+            for (int k = d - 1; k >= 0; k--) {
+                device_worker_stop_join(sh->device[k]);
+                sh->device[k] = NULL;
+            }
         }
     }
     return sh->device[0] ? 0 : -1;
@@ -4565,8 +4591,16 @@ static void start_parallel(ApiContext *ctx) {
             int data = ctx->placement && strcmp(ctx->placement, "data") == 0 && ctx->n_parts == 2;
             int pipeline = !data && ctx->n_parts > 1 && want > 1 &&
                            !(ctx->placement && strcmp(ctx->placement, "single") == 0);
-            for (int i = 0; i < ctx->n_parts; i++)
-                ctx->part_device[i] = (pipeline || data) && strcmp(ctx->part_ops[i]->name, "cpu") == 0 ? 0 : 1;
+            /* A --device list (ROADMAP 5.6): each GPU part its own thread
+             * (gpu0, gpu1, ... in layer order), the CPU's cpu0, whatever
+             * the mode: a single run steps the parts in turn, each on its
+             * device's thread, so a GPU's context is used from one thread. */
+            int gpu_k = 0;
+            for (int i = 0; i < ctx->n_parts; i++) {
+                int cpu = strcmp(ctx->part_ops[i]->name, "cpu") == 0;
+                if (ctx->multi_device) ctx->part_device[i] = cpu ? 0 : 1 + gpu_k++;
+                else ctx->part_device[i] = (pipeline || data) && cpu ? 0 : 1;
+            }
             o.device = ctx->part_device;
             o.groups = pipeline ? 2 : 1;
             o.pipe_min_jobs = ctx->pipe_min_jobs;

@@ -46,7 +46,7 @@ static size_t file_bytes(const char *path) { return src_path_bytes(path); }
  * was killed in a 16 GB cgroup); a discrete GPU's heap may be half used by
  * another process. */
 static long long free_ram(void);
-static size_t device_room(const DvBackendOps *ops, DvDevice *d) {
+size_t device_room(const DvBackendOps *ops, DvDevice *d) {
     PlacementHeap h = { (double)ops->device_memory(d), (double)dv_device_free(ops, d) };
     if (dv_device_host_memory(ops, d)) {
         long long ram = free_ram();
@@ -105,6 +105,7 @@ void device_teardown(ApiContext *ctx) {
         ctx->part_dev[i] = NULL;
     }
     ctx->n_parts = 0;
+    ctx->multi_device = 0;
     ctx->gpu_ops = NULL;
     ctx->gpu_dev = NULL;
     ctx->gpu_part = NULL;
@@ -126,6 +127,7 @@ static int add_part(ApiContext *ctx, const DvBackendOps *ops, DvDevice *d, const
     }
     int i = ctx->n_parts++;
     ctx->parts_slots = spec->n_slots;
+    ctx->part_l0[i] = spec->l0;
     ctx->part_ops[i] = ops;
     ctx->part_dev[i] = d;
     ctx->parts[i] = p;
@@ -858,16 +860,27 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         fprintf(stderr, "Error: --device %s cannot be combined with --remote-layers yet\n", o->device);
         return -1;
     }
+    if (lora_registry_count(&ctx->loras) > 0) {
+        fprintf(stderr, "Error: --device %s: --lora adapters run on the CPU only so far\n", o->device);
+        return -1;
+    }
+    /* A device list: layers over several devices (ROADMAP 5.6). */
+    if (strchr(o->device, ',')) {
+        if (device_setup_multi(ctx, cfg, w, mc, tp, max_seq, o) != 0) return -1;
+        lora_registry_refuse(&ctx->loras, "LoRA adapters run on the CPU only so far; this server "
+                             "runs the model with --device");
+        return 0;
+    }
+    if (o->layer_list_n > 1) {
+        fprintf(stderr, "Error: --gpu-layers %s: a list of counts needs a --device list\n", o->layer_list_str);
+        return -1;
+    }
     char name[32], err[512] = "";
     int index;
     parse_device(o->device, name, sizeof(name), &index);
     const DvBackendOps *ops = dv_backend_load(name, err, sizeof(err));
     if (!ops) {
         fprintf(stderr, "Error: --device %s: %s\n", o->device, err);
-        return -1;
-    }
-    if (lora_registry_count(&ctx->loras) > 0) {
-        fprintf(stderr, "Error: --device %s: --lora adapters run on the CPU only so far\n", o->device);
         return -1;
     }
     int n_layers = cfg->n_layers;
@@ -950,6 +963,11 @@ int device_fit_budget(const char *device, const Config *cfg, const MoEConfig *mc
     if (!device || strcmp(device, "cpu") == 0) {
         budget[0] = ram_room(cfg, mc, n, slots, ctx, rows);
         return 0;
+    }
+    if (strchr(device, ',')) {
+        fprintf(stderr, "Error: --fit auto with a --device list: not yet; quantize for one device "
+                "(--device <one>) or give --fit a size\n");
+        return -1;
     }
     char name[32], err[512] = "";
     int index;

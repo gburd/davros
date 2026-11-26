@@ -1,0 +1,436 @@
+/*
+ * cli/device_multi.c: a model's layers over several devices (ROADMAP 5.6,
+ * 2026-11-25). See cli/device_setup.h device_setup_multi.
+ *
+ * The devices of a --device list hold consecutive layer ranges in list
+ * order: the first takes layers [0, n0) and embeds the tokens, the last
+ * takes the final range and runs the output layer. Between devices a
+ * step's rows travel as hidden states in host memory (the backend ABI's
+ * DvStep.x), and each device keeps the KV of its own layers. The engine
+ * runs each part on its own device thread (cpu0, gpu0 .. gpuK) and the
+ * layer pipeline's two groups keep two of them busy at once.
+ *
+ * The split comes from --gpu-layers when it lists one count per device,
+ * else from each device's free memory (DvBackendOps.device_free) and a
+ * probe of its step time for two layer ranges at the load the server
+ * will run (placement_split_n). The whole thing stays out of
+ * --placement auto's choice logic: auto with a device list asks this file
+ * for the split and the pipeline's start, as device_setup does for one
+ * GPU.
+ */
+#include "cli/device_setup.h"
+#include "engine/placement.h"
+
+#include "backend/cpu_backend.h"
+#include "core/src_tensor.h"
+#include "kv_cache/kv_strategy.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xtc.h>
+
+/* One device of the list, opened. */
+typedef struct {
+    const DvBackendOps *ops;
+    DvDevice           *dev;
+    char                spec[40];   /* as written: "vulkan:1", "cpu" */
+    int                 is_cpu;
+    size_t              room;       /* bytes its weights and KV may take */
+} MultiDev;
+
+/* Splits a comma list into at most cap items (each into item[i], at most
+ * item_cap bytes). Returns the count, or -1 for an empty item or too many. */
+static int split_list(const char *s, char item[][40], int cap) {
+    int n = 0;
+    while (s && *s) {
+        const char *c = strchr(s, ',');
+        size_t len = c ? (size_t)(c - s) : strlen(s);
+        if (len == 0 || len >= 40 || n >= cap) return -1;
+        memcpy(item[n], s, len);
+        item[n][len] = '\0';
+        n++;
+        s = c ? c + 1 : NULL;
+        if (c && !*s) return -1;
+    }
+    return n;
+}
+
+/* The backend name and index of one item: "vulkan:1" -> vulkan, 1. */
+static void parse_item(const char *item, char *name, size_t cap, int *index) {
+    const char *colon = strchr(item, ':');
+    size_t n = colon ? (size_t)(colon - item) : strlen(item);
+    if (n >= cap) n = cap - 1;
+    memcpy(name, item, n);
+    name[n] = '\0';
+    *index = colon ? atoi(colon + 1) : -1;
+}
+
+static void close_all(MultiDev *d, int n) {
+    for (int i = n - 1; i >= 0; i--)
+        if (d[i].dev) d[i].ops->close(d[i].dev);
+}
+
+/* Opens every device of the list and checks each can run the model.
+ * Returns 0, or -1 with the reason printed and nothing left open. */
+static int open_all(const char *list, const Config *cfg, const TransformerWeights *w,
+                    const MoEConfig *mc, ThreadPool *tp, MultiDev *d, int *n_out) {
+    char item[DEVICE_MULTI_MAX][40];
+    int n = split_list(list, item, DEVICE_MULTI_MAX);
+    if (n < 2) {
+        fprintf(stderr, "Error: --device %s: a list of 2 to %d devices, separated by commas\n", list,
+                DEVICE_MULTI_MAX);
+        return -1;
+    }
+    memset(d, 0, (size_t)n * sizeof(*d));
+    for (int i = 0; i < n; i++) {
+        char name[32], err[512] = "";
+        int index;
+        parse_item(item[i], name, sizeof(name), &index);
+        snprintf(d[i].spec, sizeof(d[i].spec), "%s", item[i]);
+        for (int j = 0; j < i; j++)
+            if (strcmp(d[j].spec, item[i]) == 0 ||
+                (index < 0 && strncmp(d[j].spec, name, strlen(name)) == 0 && d[j].spec[strlen(name)] == ':' &&
+                 atoi(d[j].spec + strlen(name) + 1) == 0)) {
+                fprintf(stderr, "Error: --device %s: %s is listed twice\n", list, item[i]);
+                close_all(d, i);
+                return -1;
+            }
+        d[i].is_cpu = strcmp(name, "cpu") == 0;
+        if (d[i].is_cpu && i != 0) {
+            /* The CPU embeds (layer 0 on the host is free) and its pool
+             * belongs to one thread: first in the list or not at all. */
+            fprintf(stderr, "Error: --device %s: cpu goes first in a device list\n", list);
+            close_all(d, i);
+            return -1;
+        }
+        d[i].ops = d[i].is_cpu ? dv_backend_cpu() : dv_backend_load(name, err, sizeof(err));
+        if (!d[i].ops) {
+            fprintf(stderr, "Error: --device %s: %s\n", item[i], err);
+            close_all(d, i);
+            return -1;
+        }
+        if (d[i].is_cpu) cpu_backend_set_pool(tp);
+        d[i].dev = d[i].ops->open(d[i].is_cpu ? 0 : index, err, sizeof(err));
+        const char *why = d[i].dev ? d[i].ops->supported(d[i].dev, cfg, w, mc) : err;
+        if (!d[i].dev || why) {
+            fprintf(stderr, "Error: --device %s%s%s%s: %s\n", item[i], d[i].dev ? " (" : "",
+                    d[i].dev ? d[i].ops->device_name(d[i].dev) : "", d[i].dev ? ")" : "", why);
+            close_all(d, i + 1);
+            return -1;
+        }
+        /* Two indices that name one physical device (vulkan with no index
+         * is the first discrete GPU, which vulkan:1 may be too). */
+        for (int j = 0; j < i; j++)
+            if (d[j].ops == d[i].ops && strcmp(d[j].ops->device_name(d[j].dev), d[i].ops->device_name(d[i].dev)) == 0 &&
+                d[j].ops->device_memory(d[j].dev) == d[i].ops->device_memory(d[i].dev) && index < 0)
+                fprintf(stderr, "Warning: --device %s: %s may be the same device as %s; give indices "
+                        "(--list-devices)\n", list, item[i], d[j].spec);
+    }
+    *n_out = n;
+    return 0;
+}
+
+/* The bytes each device may give the model: 85% of its room (device_room:
+ * free memory, and free RAM for an integrated GPU; the CPU: unbounded
+ * here, its KV is checked against the host's budget when the part is
+ * made). */
+static void size_rooms(MultiDev *d, int n) {
+    for (int i = 0; i < n; i++) {
+        if (d[i].is_cpu) { d[i].room = (size_t)-1; continue; }
+        d[i].room = device_room(d[i].ops, d[i].dev) / 100 * 85;
+    }
+}
+
+/* The most layers device i holds with every request's KV of ctx positions
+ * (the weights estimated by the file's share, plus the classifier on the
+ * last device, as device_setup estimates). */
+static int layers_cap(const MultiDev *di, int last, const Config *cfg, const MoEConfig *mc,
+                      size_t file, int slots, int ctx) {
+    int n = cfg->n_layers;
+    if (di->is_cpu) return n;
+    size_t cls = last ? (size_t)cfg->vocab_size * (size_t)cfg->dim * 2 : 0;
+    for (int g = n; g > 0; g--) {
+        size_t weights = file / (size_t)n * (size_t)g + cls;
+        size_t kv = (size_t)slots * (size_t)ctx * di->ops->kv_bytes_per_pos(di->dev, cfg, mc, n - g, n);
+        if (weights + kv <= di->room) return g;
+    }
+    return 0;
+}
+
+static double secs_now(void) { return (double)xtc_clock_mono() * 1e-9; }
+
+/* One decode step of `rows` rows through a part (from layer 0 when first,
+ * else from zero hidden states), fence waited for: seconds, 0 on failure. */
+static double step_once(const DvBackendOps *ops, DvPart *p, int rows, int pos, const Config *cfg,
+                        int first) {
+    int tok[64], ps[64], sl[64];
+    if (rows > 64) rows = 64;
+    for (int r = 0; r < rows; r++) {
+        tok[r] = cfg->bos_token_id >= 0 ? cfg->bos_token_id : 1;
+        ps[r] = pos;
+        sl[r] = 0;
+    }
+    float *x = first ? NULL : (float *)calloc((size_t)rows * (size_t)cfg->dim, sizeof(float));
+    if (!first && !x) return 0;
+    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL };
+    double t0 = secs_now();
+    int fd = -1, ok = ops->begin(p, &st, &fd) == 0;
+    if (ok && fd >= 0) ok = dv_fence_wait(fd) == 0;
+    if (ok) ok = ops->end(p) != NULL;
+    double t = secs_now() - t0;
+    free(x);
+    return ok ? t : 0;
+}
+
+/* The best of 5 steps after 2 warm-ups (the first builds pipelines, the
+ * second lets an idle GPU clock up). Positions 0..6 of slot 0. */
+static double step_best(const DvBackendOps *ops, DvPart *p, int rows, const Config *cfg, int first) {
+    double best = 0;
+    for (int k = 0; k < 2; k++) (void)step_once(ops, p, rows, 0, cfg, first);
+    for (int k = 0; k < 5; k++) {
+        double t = step_once(ops, p, rows, 1 + k, cfg, first);
+        if (t <= 0) return 0;
+        if (best == 0 || t < best) best = t;
+    }
+    return best;
+}
+
+/* Device i's cost line at `rows` rows a step: a probe part of a and of b
+ * layers (one slot, 64 positions), each ending at the last layer when i
+ * is the last device (so it counts the classifier) and starting at layer
+ * 0 when i is the first (the embedding), fitted through the two times.
+ * Returns 0, or -1 with the reason in err. */
+static int probe_cost(const MultiDev *di, int first, int last, const Config *cfg,
+                      const TransformerWeights *w, const MoEConfig *mc, int rows, int a, int b,
+                      PlacementCost *c, char *err, size_t cap) {
+    int n = cfg->n_layers, len[2] = { a, b };
+    double t[2] = { 0, 0 };
+    for (int k = 0; k < 2; k++) {
+        int l0 = last ? n - len[k] : first ? 0 : (n - len[k]) / 2;
+        DvPartSpec s = { l0, l0 + len[k], 1, 64, rows, mc };
+        DvPart *p = di->ops->part_create(di->dev, cfg, w, &s, err, cap);
+        if (!p) return -1;
+        t[k] = step_best(di->ops, p, rows, cfg, l0 == 0);
+        di->ops->part_free(p);
+        if (t[k] <= 0) {
+            snprintf(err, cap, "a probe step failed");
+            return -1;
+        }
+    }
+    *c = placement_cost_fit(a, t[0], b, t[1]);
+    return 0;
+}
+
+/* The layer counts from measurement: each device's cost line at `rows`
+ * rows, its layer cap from free memory, then placement_split_n (the last
+ * device keeps at least one layer: it runs the output layer). Returns 0
+ * with layers[] set, or -1 with the reason printed. */
+static int plan_counts(const MultiDev *d, int nd, const Config *cfg, const TransformerWeights *w,
+                       const MoEConfig *mc, const DeviceSetupOptions *o, int ctx, int *layers) {
+    int n = cfg->n_layers, rows = o->rows < 16 ? o->rows : 16;
+    if (rows > o->slots) rows = o->slots;
+    if (rows < 1) rows = 1;
+    int a = n / 8 > 0 ? n / 8 : 1, b = n / 4 > a ? n / 4 : a + 1;
+    if (b > n) b = n;
+    PlacementCost cost[DEVICE_MULTI_MAX];
+    int cap[DEVICE_MULTI_MAX];
+    size_t file = src_path_bytes(o->model_path);
+    for (int i = 0; i < nd; i++) {
+        char err[256] = "";
+        cap[i] = layers_cap(&d[i], i == nd - 1, cfg, mc, file, o->slots, ctx);
+        if (a == b || probe_cost(&d[i], i == 0, i == nd - 1, cfg, w, mc, rows, a, b, &cost[i], err,
+                                 sizeof(err)) != 0) {
+            fprintf(stderr, "Error: --device %s: could not probe %s (%s); give the split with "
+                    "--gpu-layers n1,n2,...\n", o->device, d[i].spec, err[0] ? err : "too few layers");
+            return -1;
+        }
+        printf("[placement] %s (%s): %.2f ms a layer + %.2f ms at %d row%s a step; holds %d of %d layers\n",
+               d[i].spec, d[i].ops->device_name(d[i].dev), cost[i].per_layer * 1e3, cost[i].fixed * 1e3,
+               rows, rows == 1 ? "" : "s", cap[i], n);
+        layers[i] = i == nd - 1 ? 1 : 0;
+    }
+    double step = 0;
+    if (placement_split_n(n, nd, cost, cap, layers, &step) != 0) {
+        fprintf(stderr, "Error: --device %s: the devices hold too few of the %d layers with the KV of %d "
+                "request%s at %d positions; use a smaller --parallel or --ctx-size\n", o->device, n,
+                o->slots, o->slots == 1 ? "" : "s", ctx);
+        return -1;
+    }
+    printf("[placement] layers over the devices:");
+    for (int i = 0; i < nd; i++) printf(" %s %d", d[i].spec, layers[i]);
+    printf(" (largest stage %.1f ms at %d rows)\n", step * 1e3, rows);
+    return 0;
+}
+
+/* The context per request: halved until every device's KV for its layers
+ * and its weights fit its room, and the CPU's within the host's KV budget. */
+static int fit_ctx(const MultiDev *d, int nd, const int *layers, const Config *cfg, const MoEConfig *mc,
+                   size_t file, int slots, int ctx) {
+    int n = cfg->n_layers;
+    for (int i = 0, l0 = 0; i < nd; l0 += layers[i], i++) {
+        if (!layers[i]) continue;
+        int l1 = l0 + layers[i];
+        if (d[i].is_cpu) {
+            Config c = *cfg;
+            c.n_layers = layers[i];
+            long long budget = kv_strategy_budget_tokens(&c, mc, tn_get_free_ram());
+            while (ctx > 256 && budget > 0 && (long long)slots * ctx > budget) ctx /= 2;
+            continue;
+        }
+        size_t weights = file / (size_t)n * (size_t)layers[i] +
+                         (l1 == n ? (size_t)cfg->vocab_size * (size_t)cfg->dim * 2 : 0);
+        size_t room = d[i].room > weights ? d[i].room - weights : 0, per = d[i].ops->kv_bytes_per_pos(d[i].dev, cfg, mc, l0, l1);
+        while (ctx > 256 && (size_t)slots * (size_t)ctx * per > room) ctx /= 2;
+    }
+    return ctx;
+}
+
+/* Step seconds of the parts at `rows` rows, one stage each (the layer
+ * pipeline's probe): t[p]. Returns 0, or -1 when a step failed. */
+static int probe_stages(ApiContext *ctx, const Config *cfg, int rows, double *t) {
+    for (int p = 0; p < ctx->n_parts; p++) {
+        t[p] = step_best(ctx->part_ops[p], ctx->parts[p], rows, cfg, p == 0);
+        if (t[p] <= 0) return -1;
+    }
+    return 0;
+}
+
+/* From how many requests the two-group pipeline pays over the parts one
+ * after the other (placement_pipe_min_n at 1, 2, 4, ... rows): ctx's
+ * pipe_min_jobs and placement ("layers", or "single" when it never pays).
+ * --placement layers keeps the pipeline from 2 requests regardless. */
+static void plan_pipeline_n(ApiContext *ctx, const Config *cfg, const DeviceSetupOptions *o) {
+    int rows = o->rows < 16 ? o->rows : 16, r[8], n = 0, k = ctx->n_parts;
+    if (rows > o->slots) rows = o->slots;
+    double t[8 * DEVICE_MULTI_MAX];
+    int failed = 0;
+    for (int m = 1; m <= rows && n < 8 && !failed; m *= 2, n++) {
+        r[n] = m;
+        failed = probe_stages(ctx, cfg, m, t + (size_t)n * (size_t)k) != 0;
+    }
+    int is_layers = o->placement && strcmp(o->placement, "layers") == 0;
+    int min = failed || n < 2 ? 0 : placement_pipe_min_n(r, t, n, k, PLACEMENT_PIPE_MARGIN);
+    printf("[placement] stage ms at rows");
+    for (int i = 0; i < n && !failed; i++) {
+        printf(" %d:", r[i]);
+        for (int p = 0; p < k; p++) printf("%s%.1f", p ? "/" : " ", t[(size_t)i * (size_t)k + (size_t)p] * 1e3);
+    }
+    if (failed) printf(" (a probe step failed)");
+    if (is_layers) {
+        ctx->pipe_min_jobs = 0;
+        ctx->placement = "layers";
+        printf("; --placement layers: the pipeline from 2 requests\n");
+    } else if (min > 0) {
+        ctx->pipe_min_jobs = min;
+        ctx->placement = "layers";
+        printf("; the pipeline from %d request%s\n", min, min == 1 ? "" : "s");
+    } else {
+        ctx->pipe_min_jobs = 0;
+        ctx->placement = "single";
+        printf("; the pipeline never pays: the parts run one after the other\n");
+    }
+}
+
+/* Creates the parts in layer order; devices with no layers are closed.
+ * Returns 0, or -1 with everything closed. */
+static int make_parts(ApiContext *ctx, MultiDev *d, int nd, const int *layers, const Config *cfg,
+                      const TransformerWeights *w, const MoEConfig *mc, const DeviceSetupOptions *o, int ctx_len) {
+    int n = cfg->n_layers;
+    for (int i = 0, l0 = 0; i < nd; i++) {
+        if (!layers[i]) {
+            printf("[placement] %s takes no layers: left out\n", d[i].spec);
+            d[i].ops->close(d[i].dev);
+            d[i].dev = NULL;
+            continue;
+        }
+        DvPartSpec s = { l0, l0 + layers[i], o->slots, ctx_len, o->rows, mc };
+        char err[256] = "";
+        DvPart *p = d[i].ops->part_create(d[i].dev, cfg, w, &s, err, sizeof(err));
+        if (!p) {
+            fprintf(stderr, "Error: --device %s (%s, layers %d-%d): %s\n", d[i].spec,
+                    d[i].ops->device_name(d[i].dev), s.l0, s.l1 - 1, err);
+            close_all(d + i, nd - i);
+            device_teardown(ctx);
+            return -1;
+        }
+        int k = ctx->n_parts++;
+        ctx->part_ops[k] = d[i].ops;
+        ctx->part_dev[k] = d[i].dev;
+        ctx->parts[k] = p;
+        ctx->part_l0[k] = l0;
+        d[i].dev = NULL;   /* the part list owns it */
+        l0 += layers[i];
+        if (l0 == n) break;
+    }
+    ctx->parts_slots = o->slots;
+    return 0;
+}
+
+int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                       ThreadPool *tp, int max_seq, const DeviceSetupOptions *o) {
+    int n = cfg->n_layers, nd = 0, layers[DEVICE_MULTI_MAX];
+    MultiDev d[DEVICE_MULTI_MAX];
+    if (o->placement && strcmp(o->placement, "data") == 0) {
+        fprintf(stderr, "Error: --placement data with a device list: not yet (each device would need "
+                "the whole model); use layers, single or auto\n");
+        return -1;
+    }
+    /* Step 1: open every device, then the split: --gpu-layers' list, or
+     * measured. */
+    if (open_all(o->device, cfg, w, mc, tp, d, &nd) != 0) return -1;
+    size_rooms(d, nd);
+    size_t file = src_path_bytes(o->model_path);
+    int ctx_len = max_seq;
+    if (o->layer_list_n > 0) {
+        int sum = 0;
+        for (int i = 0; i < o->layer_list_n; i++) sum += o->layer_list[i];
+        if (o->layer_list_n != nd || sum != n || o->layer_list[nd - 1] == 0) {
+            fprintf(stderr, "Error: --gpu-layers %s: one count per --device entry (%d), summing to the "
+                    "model's %d layers, the last above 0\n", o->layer_list_str, nd, n);
+            close_all(d, nd);
+            return -1;
+        }
+        memcpy(layers, o->layer_list, (size_t)nd * sizeof(int));
+    } else {
+        int probe_ctx = max_seq < 1024 ? max_seq : 1024;
+        if (plan_counts(d, nd, cfg, w, mc, o, probe_ctx, layers) != 0) {
+            close_all(d, nd);
+            return -1;
+        }
+    }
+    /* Step 2: the context every device's KV allows, then the parts. */
+    ctx_len = fit_ctx(d, nd, layers, cfg, mc, file, o->slots, max_seq);
+    if (ctx_len < max_seq)
+        printf("[placement] context per request %d tokens (the devices' memory for %d request%s)\n", ctx_len,
+               o->slots, o->slots == 1 ? "" : "s");
+    if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
+    if (ctx->server_config.max_tokens_limit > ctx_len) ctx->server_config.max_tokens_limit = ctx_len;
+    if (make_parts(ctx, d, nd, layers, cfg, w, mc, o, ctx_len) != 0) return -1;
+    /* Step 3: the mode. single runs the parts in turn; layers and auto
+     * use the pipeline (auto from the probed request count). */
+    int is_single = o->placement && strcmp(o->placement, "single") == 0;
+    if (ctx->n_parts < 2) ctx->placement = "single";
+    else if (is_single || o->slots < 2) ctx->placement = "single";
+    else plan_pipeline_n(ctx, cfg, o);
+    int g = ctx->n_parts - 1;
+    ctx->gpu_ops = ctx->part_ops[g];
+    ctx->gpu_dev = ctx->part_dev[g];
+    ctx->gpu_part = ctx->parts[g];
+    ctx->gpu_name = ctx->gpu_ops->device_name(ctx->gpu_dev);
+    ctx->gpu_layers = n - ctx->part_l0[g];
+    ctx->multi_device = 1;
+    for (int p = 0; p < ctx->n_parts; p++) {
+        int l1 = p == g ? n : ctx->part_l0[p + 1];
+        printf("[GPU] %s: layers %d-%d (%.2f GB)\n", ctx->part_ops[p]->device_name(ctx->part_dev[p]),
+               ctx->part_l0[p], l1 - 1, (double)ctx->part_ops[p]->part_memory(ctx->parts[p]) / 1e9);
+    }
+    if (o->gpu_attention && strcmp(o->gpu_attention, "gqa") == 0)
+        for (int p = 0; p < ctx->n_parts; p++)
+            if (ctx->part_ops[p]->set_attention(ctx->parts[p], DV_ATTN_GQA) != 0)
+                fprintf(stderr, "Warning: --gpu-attention gqa: %s keeps head\n",
+                        ctx->part_ops[p]->device_name(ctx->part_dev[p]));
+    printf("[placement] %s over %d devices%s\n", ctx->placement, ctx->n_parts,
+           strcmp(ctx->placement, "layers") == 0 ? ", run as a pipeline" : "");
+    return 0;
+}

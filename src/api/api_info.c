@@ -390,9 +390,12 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "gpu_layers"); jb_int(&jb, gpu ? ctx->gpu_layers : 0);
     jb_raw(&jb, ","); jb_key(&jb, "devices"); jb_raw(&jb, "[");
     if (!gpu) jb_str(&jb, "cpu0");
-    for (int i = 0; gpu && i < ctx->n_parts; i++) {
+    for (int i = 0, k = 0; gpu && i < ctx->n_parts; i++) {
+        char name[8];
+        int cpu = strcmp(ctx->part_ops[i]->name, "cpu") == 0;
+        snprintf(name, sizeof(name), cpu ? "cpu0" : "gpu%d", ctx->multi_device ? k++ : 0);
         if (i) jb_raw(&jb, ",");
-        jb_str(&jb, strcmp(ctx->part_ops[i]->name, "cpu") == 0 ? "cpu0" : "gpu0");
+        jb_str(&jb, name);
     }
     jb_raw(&jb, "]");
     /* auto's decision for a model that fits (ROADMAP 3.18): the best of
@@ -429,6 +432,20 @@ char *api_config_json(const ApiContext *ctx) {
             jb_raw(&jb, "}");
         }
         jb_raw(&jb, "]}");
+    }
+    /* A --device list (ROADMAP 5.6): each part's device and layer range. */
+    if (gpu && ctx->multi_device) {
+        jb_raw(&jb, ","); jb_key(&jb, "parts"); jb_raw(&jb, "[");
+        for (int i = 0; i < ctx->n_parts; i++) {
+            int l1 = i == ctx->n_parts - 1 ? ctx->cfg->n_layers : ctx->part_l0[i + 1];
+            if (i) jb_raw(&jb, ",");
+            jb_raw(&jb, "{"); jb_key(&jb, "kind"); jb_str(&jb, ctx->part_ops[i]->name);
+            jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, ctx->part_ops[i]->device_name(ctx->part_dev[i]));
+            jb_raw(&jb, ","); jb_key(&jb, "layers"); jb_int(&jb, l1 - ctx->part_l0[i]);
+            jb_raw(&jb, ","); jb_key(&jb, "first_layer"); jb_int(&jb, ctx->part_l0[i]);
+            jb_raw(&jb, "}");
+        }
+        jb_raw(&jb, "]");
     }
     jb_raw(&jb, "}");
     /* Recurrent linear-attention state cannot resume from a partial prefix. */

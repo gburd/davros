@@ -113,7 +113,9 @@ typedef struct EngineState {
      * stage reports DONE with the stage in flight; the engine hands the
      * fence fd to the waiter proc; on ENGINE_FENCE_DONE the group's next
      * device job collects the stage (batch_core_next says where). One
-     * fence at a time: the model has one GPU part. */
+     * fence at a time: only the last part's stage is left in flight (a
+     * GPU part before it is waited for on its own device thread), and one
+     * group's step holds a part at a time. */
     int           fence_pending;   /* a group's stage is in flight; fence_fd valid */
     int           fence_fd;        /* owned here: closed after the waiter is done with it */
     int           fence_sent;      /* the waiter has the fd */
@@ -135,8 +137,8 @@ typedef struct EngineState {
 
 /* A device job's tag: a sequence number and the device it ran on, so a
  * DeviceDone says which device finished. */
-#define ENGINE_TAG(seq, dev)  (((uint64_t)(seq) << 2) | (uint64_t)(dev))
-#define ENGINE_TAG_DEVICE(t)  ((int)((t) & 3u))
+#define ENGINE_TAG(seq, dev)  (((uint64_t)(seq) << 5) | (uint64_t)(dev))
+#define ENGINE_TAG_DEVICE(t)  ((int)((t) & 31u))
 
 /* What a device job runs. */
 enum { DJ_NONE = 0, DJ_EXCLUSIVE, DJ_CORE };
@@ -584,8 +586,8 @@ static int send_fence(Engine *e) {
 static int adopt_submitted_step(Engine *e, int d) {
     CoreSubmit *cs = &e->core_submit[d];
     if (!cs->in_flight) return 0;
-    /* One fence at a time: only the GPU part fences, and one group's step
-     * holds a part at a time (batch_core part_held). */
+    /* One fence at a time: only the last part fences (batch_core_run),
+     * and one group's step holds a part at a time (batch_core part_held). */
     XTC_ASSERT_F(!e->fence_pending, "[engine] a second GPU stage in flight");
     CRIT_BEGIN();
     e->fence_pending = 1;

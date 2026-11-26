@@ -301,15 +301,18 @@ int placement_pick_route_cached(int routes, const PlacementRoute *r, double wake
 
 int placement_split_n(int n, int k, const PlacementCost *cost, const int *cap, int *layers,
                       double *step) {
-    long total = 0;
+    long total = 0, given = 0;
+    int bad = k < 1;
     for (int d = 0; d < k; d++) {
-        layers[d] = 0;
+        if (layers[d] < 0) layers[d] = 0;
+        bad |= layers[d] > cap[d];
+        given += layers[d];
         total += cap[d] > 0 ? cap[d] : 0;
     }
     if (step) *step = 0;
-    if (k < 1 || total < n) return -1;
+    if (bad || total < n || given > n) return -1;
     /* One layer at a time to the device whose stage stays the shortest. */
-    for (int l = 0; l < n; l++) {
+    for (long l = given; l < n; l++) {
         int best = -1;
         double best_t = 0;
         for (int d = 0; d < k; d++) {

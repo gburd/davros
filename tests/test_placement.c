@@ -634,7 +634,7 @@ static void test_heap_room(void) {
  * 14 ms + 10 ms, the CPU 3 ms + 2 ms. */
 static void test_split_n(void) {
     PlacementCost c[3] = { { 0.009, 0.020 }, { 0.014, 0.010 }, { 0.003, 0.002 } };
-    int cap[3] = { 24, 24, 24 }, l[3];
+    int cap[3] = { 24, 24, 24 }, l[3] = { 0, 0, 0 };
     double step = 0;
     TEST_ASSERT_EQ(placement_split_n(24, 2, c, cap, l, &step), 0, "two GPUs hold 24 layers");
     /* 14 x 9 + 20 = 146 ms against 10 x 14 + 10 = 150: the best max. */
@@ -648,18 +648,28 @@ static void test_split_n(void) {
     }
     TEST_ASSERT_EQ((int)(step * 1000 + 0.5), best, "the greedy finds the exhaustive optimum");
     cap[0] = 6;
+    l[0] = l[1] = 0;
     TEST_ASSERT_EQ(placement_split_n(24, 2, c, cap, l, &step), 0, "a 6-layer cap");
     TEST_ASSERT(l[0] == 6 && l[1] == 18, "the capped device is full, the other takes the rest");
     cap[0] = 6; cap[1] = 6;
+    l[0] = l[1] = 0;
     TEST_ASSERT_EQ(placement_split_n(24, 2, c, cap, l, &step), -1, "12 layers of room for 24: -1");
     cap[0] = cap[1] = cap[2] = 24;
+    l[0] = l[1] = l[2] = 0;
     TEST_ASSERT_EQ(placement_split_n(24, 3, c, cap, l, &step), 0, "two GPUs and the CPU");
     TEST_ASSERT(l[2] > l[0] && l[2] > l[1] && l[0] + l[1] + l[2] == 24,
                 "the fastest device (the CPU here) takes the most layers");
     /* A device too slow to help is left out. */
     PlacementCost slow[2] = { { 0.001, 0.0 }, { 0.050, 0.500 } };
+    l[0] = l[1] = 0;
     TEST_ASSERT_EQ(placement_split_n(24, 2, slow, cap, l, &step), 0, "a slow second device");
     TEST_ASSERT(l[0] == 24 && l[1] == 0, "a device whose one layer costs more than all on the other: 0");
+    /* The output layer's device keeps one layer however slow it is. */
+    l[0] = 0; l[1] = 1;
+    TEST_ASSERT_EQ(placement_split_n(24, 2, slow, cap, l, &step), 0, "a minimum of one on the last");
+    TEST_ASSERT(l[0] == 23 && l[1] == 1 && fabs(step - 0.550) < 1e-9, "the minimum kept, the rest by speed");
+    l[0] = 25; l[1] = 0;
+    TEST_ASSERT_EQ(placement_split_n(24, 2, slow, cap, l, &step), -1, "a minimum above the cap: -1");
 }
 
 static void test_pick_pipeline_n(void) {

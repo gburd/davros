@@ -154,9 +154,11 @@ typedef struct EngineShared {
     /* One worker thread per device (2026-11-16, ROADMAP 5.4). device[0] is
      * cpu0: exclusive jobs and a batch core on the CPU. device[1] is gpu0
      * (NULL: none): a batch core whose last part is an accelerator's runs
-     * there, so its submits never wait behind CPU work. The DeviceDone tag
-     * names the device (engine.c ENGINE_TAG). */
-#define ENGINE_MAX_DEVICES 2
+     * there, so its submits never wait behind CPU work. With several GPUs
+     * in the layer pipeline (ROADMAP 5.6), device[1 + k] is gpu<k>, the
+     * thread of the model's k-th GPU part. The DeviceDone tag names the
+     * device (engine.c ENGINE_TAG). */
+#define ENGINE_MAX_DEVICES 17
     DeviceWorker             *device[ENGINE_MAX_DEVICES];
     /* GPU steps (2026-11-12): the device thread submits and returns; a
      * fence-waiter proc on this loop parks on the step's sync_file with

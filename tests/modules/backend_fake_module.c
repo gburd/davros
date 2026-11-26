@@ -10,8 +10,8 @@
  *   old:  built for DV_BACKEND_ABI_MIN, the oldest ABI the host loads: a
  *         table that ends at same_kernel_rows and an entry that accepts
  *         only that ABI, as such a module's dv_host_refused did. Its
- *         device_driver slot holds an op past the table's size, which the
- *         host must not see;
+ *         device_driver and device_free slots hold ops past the table's
+ *         size, which the host must not see;
  *   oldid: built for DV_BACKEND_ABI_MIN by another davros version: it
  *         refuses this host's ABI for the ABI, and the older ABI for the
  *         build, which is the reason the host must report.
@@ -35,8 +35,10 @@ static void past_table(const DvDevice *d, char *buf, size_t cap) {
     (void)d;
     snprintf(buf, cap, "read past the table");
 }
+static size_t past_table_free(const DvDevice *d) { (void)d; return 12345; }
 static const DvBackendOps g_ops = { .size = (uint32_t)DV_BACKEND_OPS_MIN_SIZE, .abi = DV_BACKEND_ABI_MIN,
-                                    .name = "fakeold", .device_driver = past_table };
+                                    .name = "fakeold", .device_driver = past_table,
+                                    .device_free = past_table_free };
 #else
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI, .name = "fake" };
 #endif
