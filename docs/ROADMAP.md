@@ -620,6 +620,20 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     (`same_kernel_rows` 7), so with `--placement layers` or any batching their greedy text can
     depend on which requests share a step; Q8_0 is invariant through 16 rows. Capping those steps
     at 7 rows halves c16 decode on Q4_K_M (22 to 45 ms at 16 rows), so it is not the default.)
+    (**2026-11-26, w5-place**: `--placement auto` probes in 3 to 7 rounds and rates each mode on
+    its fastest measured steps, each drag paired with a measured step; a mode replaces one device
+    only above 13%, and a gain still within the rounds' noise of that bar after 7 rounds is a tie
+    that goes to one device. The decision is cached by model content, CPU, GPU and driver,
+    threads, `--parallel` and the rule's constants (`--placement-reprobe` measures again). GPU
+    parts are sized by the device's free memory (Vulkan memory budget, `cudaMemGetInfo`, free RAM
+    and cgroup limits for integrated GPUs), a mode that does not fit is refused at start, and auto
+    falls back to the CPU alone when its own split cannot fit. On a T4 at 16 requests SmolLM2-135M
+    Q8_0 and 1.7B Q4_K_M took the GPU alone on 10 of 10 fresh probes (master: data 10 of 10); master
+    was OOM-killed under 16 to 3 GB memory limits where the branch serves. Open: a time budget for
+    the extra rounds (78 s cold on the UHD 630), caching the layer split, CPU and GPU text equal in
+    data mode; e2e_gpu_split on CUDA fails 12/14 on one T4 on master (the CUDA prompt-attention
+    kernel rounds by prompt grouping; passes with `DAVROS_CU_ATTN_ROWS=0`), and the T4 matrix has
+    no CUDA build to see it.)
 19. **TLS** with `xtc_tls`, when the owner puts it in scope (decision 2026-11-08). (S)
     (**done 2026-11-22**: `--tls-cert`/`--tls-key`, TLS 1.2 and 1.3, SSE over TLS, the handshake
     on the request fiber under `--client-timeout`; about 0.57 ms per handshake on floki, no c16
