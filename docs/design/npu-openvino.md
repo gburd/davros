@@ -122,6 +122,12 @@ what the code does.
   on every prompt measured, and short prompts (under 32 tokens) never reach the device.
 - **Completion.** `prefill_end` blocks the device thread in `ov_infer_request_wait_for`, as the
   plan below says for Windows; no fence fd.
+- **Compiling beside serving.** The NPU's compiler runs on the CPU. The compile thread runs at
+  idle priority (nice 19 on Linux) and the compiler gets `COMPILATION_NUM_THREADS` 1
+  (`DAVROS_OV_COMPILE_THREADS` overrides) where the device lists the property: at normal
+  priority a SmolLM2-1.7B compile slowed the CPU's decode from about 8 to 0.12 tok/s and a
+  request ran past `--step-timeout`. At one compiler thread a 1.7B graph takes 23-35 minutes
+  (15 at full speed); a 135M graph about 90 s.
 
 ## The module (plan, 2026-11-24)
 
