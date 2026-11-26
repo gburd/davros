@@ -912,9 +912,14 @@ and a placement planner decides which device runs which layers and which rows.
     rerankers (3.21); also XLM-R (bge-m3), Jina, NeoBERT, EuroBERT. Today the encoder runs
     post-norm BERT and nomic-bert only; ModernBERT is refused. (M) (**2026-11-25: ModernBERT done** on the CPU with
     tiled attention: a 7000-token rerank 159 to 32 s on 6 threads of an i7-8850H, llama.cpp 30 s.
-    Open: Jina, NeoBERT, EuroBERT, a GPU encoder path, a tiled F16/F32 GEMM for 8+ rows
-    (F16/F32 rerank is 2.5-3x slower than llama.cpp in the existing batched kernels), and
-    `/v1/embeddings` batching several inputs in one pass.)
+    Open: Jina, NeoBERT, EuroBERT, a GPU encoder path.)
+    (**2026-11-26: tiled F16/F32 GEMM** from 8 rows on AVX2, AVX-512 and NEON, in the released
+    (dist) binary too, each output bit-identical to `tn_vec_dot`'s order; `/v1/embeddings` runs an
+    encoder's inputs in one pass, and a batched input is bit-identical to the same input alone
+    (per-sequence key tiles, rerank too). On a Cortex-X1C (4 threads) gte-reranker F16 on 64
+    documents 23.9 to 4.07 s (llama.cpp 4.40), bge-small F16 16 inputs 0.34 to 0.17 s (llama.cpp
+    0.20). Open: blocking over n for rows wider than 8192 (286 GFLOP/s at n = 28672 against 600 at
+    8192 on 16 Xeon threads).)
     (**2026-11-26: XLM-R done**: the SentencePiece Unigram tokenizer (GGUF `t5`, token ids equal
     to llama.cpp's on 97 texts) and XLM-RoBERTa on the bert path, for bge-m3 embeddings and
     bge-reranker-v2-m3 rerank; bert-family GELU is now exact erf, so values follow transformers
