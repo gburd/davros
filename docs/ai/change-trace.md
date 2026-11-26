@@ -15,18 +15,28 @@
   one device (`placement_tie`).
   `engine/placement_cache` (decision per model content id, CPU model, SIMD backend and classifier,
   device name, backend and driver line, threads, `--parallel`, rows, `--gpu-layers` and the
-  rule's constants; `--placement-reprobe`); `/v1/config` `features.placement.auto`.
+  rule's constants; `--placement-reprobe`; a loaded entry is checked field by field; a decision
+  taken with data left out for RAM is not stored); `/v1/config` `features.placement.auto`.
   `DvBackendOps.device_driver`, `device_host_memory`, `device_free` (ABI + 1); modules of
   `DV_BACKEND_ABI_MIN` .. the current ABI load (`dv_op_has`). Memory: `device_room` (the
   device's free bytes; free RAM for a host-memory device), `placement_heap_room`,
   `placement_fit_positions` (a mode whose weights and 256 positions a request do not fit is
-  refused), `tn_cgroup_mem_room`, `data_room`; FreeBSD free RAM from vm.stats (own commit).
+  refused; auto's own split whose CPU layers' KV does not fit serves on the CPU alone),
+  `tn_cgroup_mem_room`, `data_room`; FreeBSD free RAM from vm.stats (own commit). An older-ABI
+  module that refuses every offer is reported by its non-ABI reason (another build).
 - Why: two starts of one server could pick data or one device from one noisy probe and serve
   different text; auto could choose parts the host's RAM, a cgroup limit or the GPU's heap could
   not hold (arnold's UHD 630 OOM-killed; nuc's Vega M went down twice).
 - Tried and replaced: a bar of margin + half the rounds' range (flipped 8/2 on a quiet T4, where
   the range moved more than the gain, and on arnold where one burst-hit round raised the bar to
-  240%); the median gain (a burst in two of three rounds moves it).
+  240%); the median gain (a burst in two of three rounds moves it); each drag at its least over
+  the rounds apart from the step it divides (a burst in one round's alone phase read as no drag,
+  and extra rounds pushed near-bar gains over: 135M on the T4 took data 2 of 10, review F1).
+- Verified (T4 at --parallel 16, load 16-31): 135M Q8_0 and 1.7B Q4_K_M the GPU alone on 10 of
+  10 reprobed starts each (master data 10 of 10); before the tie rule, 135M was data 7 of 10 with
+  gains of 12.2-13.8% against the 13% bar. arnold UHD 630, MemoryMax=3G, 1.7B Q8_0 at 16
+  requests: auto serves on the CPU alone (16/16 replies, peak 1047 MiB).
+- Not done: a wall-clock budget for the extra rounds (review item 8).
 - Not cached: the layer split and its pipeline probe (plan_split, plan_pipeline).
 
 ### 2026-11-25 — nouveau runtime-PM warning; the NVK "trellis trap" explained (wip/w5-misc, ROADMAP 5.12)
