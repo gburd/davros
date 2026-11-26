@@ -145,7 +145,8 @@ refuses a model with any), and with `--gpu-layers` a size is shared
 between the CPU's layers and the GPU's.
 
 The output head, and a tied token embedding (which is the head), keep at
-least Q6_K; an untied embedding at least Q4_K, as llama.cpp's mixes do.
+least Q6_K, as llama.cpp's mixes do; an untied embedding may take any
+K-quant down to Q2_K, as llama.cpp's Q3_K_M and Q2_K mixes give it.
 Norms and biases stay F32.
 
 Mixture-of-experts models: each layer's routed experts are one stacked

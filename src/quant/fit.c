@@ -180,7 +180,8 @@ uint64_t fit_price(const SrcTensor *t, int type, int target, int tied) {
 
 /* The types the loader reads a token embedding in (gguf_loader.c). */
 static int embd_type_ok(int type) {
-    return type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q5_K || type == GGUF_TYPE_Q6_K ||
+    return type == GGUF_TYPE_Q2_K || type == GGUF_TYPE_Q3_K ||
+           type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q5_K || type == GGUF_TYPE_Q6_K ||
            type == GGUF_TYPE_Q8_0 || type == GGUF_TYPE_Q4_0 || type == GGUF_TYPE_Q5_0 ||
            type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_F16;
 }
@@ -201,14 +202,15 @@ static int gpu_expert_type_ok(int type) {
 
 /* The options of tensor t: the family's types that fit its rows, above the
  * floor.  The output head and a tied embedding (which is the head) keep at
- * least Q6_K's bits, an untied embedding Q4_K's, as llama.cpp's mixes do
- * (Q4_K_M: output Q6_K, token_embd Q4_K).  A MoE layer's shared expert
- * (ffn_*_shexp), which every token runs, keeps Q6_K's too. */
+ * least Q6_K's bits, as llama.cpp's mixes do (output Q6_K at every size);
+ * an untied embedding takes any type the loader reads (embd_type_ok), as
+ * llama.cpp's Q3_K_M and Q2_K give it Q3_K and Q2_K.  A MoE layer's shared
+ * expert (ffn_*_shexp), which every token runs, keeps Q6_K's bits too. */
 static int item_options(FitItem *it, const SrcTensor *t, const FitCodes *c, int target, int tied) {
     int embd = strcmp(t->name, "token_embd.weight") == 0;
     int head = strcmp(t->name, "output.weight") == 0 || (embd && tied);
     int shexp = strstr(t->name, "_shexp.") != NULL;
-    double floor = head || shexp ? type_bpw(GGUF_TYPE_Q6_K) : embd ? type_bpw(GGUF_TYPE_Q4_K) : 0;
+    double floor = head || shexp ? type_bpw(GGUF_TYPE_Q6_K) : 0;
     const int *ty = t->dims[0] % 256 == 0 ? c->t256 : c->t32;
     int nt = t->dims[0] % 256 == 0 ? c->n256 : c->n32;
     int cand[FIT_MAX_OPTIONS], nc = 0;

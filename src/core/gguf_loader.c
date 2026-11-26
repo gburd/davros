@@ -2890,7 +2890,8 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             mapped_file_release(t->data, t->size_bytes);
         } else if (t->type == GGUF_TYPE_Q4_K || t->type == GGUF_TYPE_Q8_0 ||
                    t->type == GGUF_TYPE_Q4_0 || t->type == GGUF_TYPE_Q5_0 ||
-                   t->type == GGUF_TYPE_Q5_1 ||
+                   t->type == GGUF_TYPE_Q5_1 || t->type == GGUF_TYPE_Q2_K ||
+                   t->type == GGUF_TYPE_Q3_K ||
                    t->type == GGUF_TYPE_Q5_K || t->type == GGUF_TYPE_Q6_K) {
             /* Dequantise → F32 kept as embd_f32 (exact llama.cpp path).
              * Also build BF16 copy for the classifier (wcls weight-tied). */
@@ -2903,6 +2904,8 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 case GGUF_TYPE_Q5_1: gguf_dequant_q5_1(ftmp, t->data, n); break;
                 case GGUF_TYPE_Q5_K: gguf_dequant_q5_k(ftmp, t->data, n); break;
                 case GGUF_TYPE_Q6_K: gguf_dequant_q6_k(ftmp, t->data, n); break;
+                case GGUF_TYPE_Q2_K: gguf_dequant_q2_k(ftmp, t->data, n); break;
+                case GGUF_TYPE_Q3_K: gguf_dequant_q3_k(ftmp, t->data, n); break;
                 default:             gguf_dequant_q4_0(ftmp, t->data, n); break;
             }
             /* Keep F32 buffer for embedding lookup — registered in store for cleanup */

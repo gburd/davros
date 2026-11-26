@@ -268,6 +268,38 @@ static void test_missing_data_fails(void) {
     unload(&L, h);
 }
 
+/* A Q2_K or Q3_K token embedding beside its own output.weight (what
+ * --quantize --type Q2_K and Q3_K_M write for an untied llama model) loads,
+ * and the lookup table holds the decoded rows.  Before 2026-11-26 the
+ * generic loader refused both ("unsupported embedding type"). */
+static void test_k_quant_embedding_loads(void) {
+    static const int types[2] = { GGUF_TYPE_Q2_K, GGUF_TYPE_Q3_K };
+    D = 256;
+    for (int i = 0; i < 2; i++) {
+        GGUFHeader *h = build_llama("llama", 0);
+        tensor_f32(h, "output.weight", D, V);
+        GGUFTensor *t = find_mut(h, "token_embd.weight");
+        const size_t n = (size_t)D * V, bytes = kq_row_size(types[i], D) * V;
+        float *want = (float *)malloc(n * sizeof(float));
+        uint8_t *q = (uint8_t *)malloc(bytes);
+        g_bufs[g_nbufs++] = want;
+        g_bufs[g_nbufs++] = q;
+        kq_quantize_rows(types[i], (const float *)t->data, q, V, D, NULL);
+        gguf_dequant(want, q, types[i], n);
+        t->type = (GGUFType)types[i];
+        t->data = q;
+        t->size_bytes = bytes;
+        Loaded L;
+        const int loaded = load(h, &L) == TN_OK;
+        TEST_ASSERT(loaded, types[i] == GGUF_TYPE_Q2_K ? "an untied Q2_K embedding loads"
+                                                       : "an untied Q3_K embedding loads");
+        TEST_ASSERT(loaded && L.w.embd_f32 && memcmp(L.w.embd_f32, want, n * sizeof(float)) == 0,
+                    "the lookup table holds the decoded rows");
+        unload(&L, h);
+    }
+    D = 8;
+}
+
 /* ── unused tensors ───────────────────────────────────────────────────── */
 
 static void test_unused_tensors_counted(void) {
@@ -2205,6 +2237,7 @@ int main(void) {
     RUN_TEST(test_wrong_embedding_shape_fails);
     RUN_TEST(test_embedding_rows_past_vocab_load);
     RUN_TEST(test_missing_data_fails);
+    RUN_TEST(test_k_quant_embedding_loads);
     RUN_TEST(test_unused_tensors_counted);
     RUN_TEST(test_rope_freqs_applied);
     RUN_TEST(test_rope_freqs_wrong_size_refused);

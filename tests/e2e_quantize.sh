@@ -13,7 +13,8 @@
 #     type's output is byte-identical to llama-quantize's;
 #   - with DAVROS_QUANT_MOE (a high-precision MoE model, e.g. TinyMixtral-4x248M's
 #     Hugging Face directory) set, --imatrix-collect measures every routed expert
-#     (each expert of each stacked ffn_*_exps tensor saw rows);
+#     (each expert of each stacked ffn_*_exps tensor saw rows), and its Q2_K output, whose
+#     untied embedding is Q2_K, loads and runs;
 #   - with DAVROS_QUANT_HF (a Hugging Face directory) and DAVROS_QUANT_HF_GGUF
 #     (convert_hf_to_gguf.py's BF16 GGUF of it) set, --quantize reads the
 #     directory and its Q4_K_M output has the GGUF's tensor table and data (the
@@ -128,6 +129,15 @@ if [ -n "${DAVROS_QUANT_MOE:-}" ]; then
             fail "--imatrix-collect measures every routed expert (${cov:-no coverage line})"
     else
         fail "--imatrix-collect on a MoE model ($(tail -1 "$TMP/im-moe.log"))"
+    fi
+    # llama.cpp's Q2_K mix gives an untied embedding Q2_K: davros must read its own output.
+    if $BIN --quantize "$DAVROS_QUANT_MOE" "$TMP/moe-q2k.gguf" --type Q2_K --threads 4 \
+            > "$TMP/moe-q2k.log" 2>&1; then
+        $BIN --model "$TMP/moe-q2k.gguf" --prompt hi --max-tokens 2 --threads 2 --no-update-check \
+            > "$TMP/moe-q2k.run" 2>&1 && pass "the MoE model's Q2_K output (Q2_K embedding) loads" ||
+            fail "the MoE model's Q2_K output loads ($(grep -m1 -E 'unsupported|Error' "$TMP/moe-q2k.run"))"
+    else
+        fail "--quantize a MoE model to Q2_K ($(tail -1 "$TMP/moe-q2k.log"))"
     fi
 fi
 if [ -n "${DAVROS_QUANT_HF:-}" ] && [ -n "${DAVROS_QUANT_HF_GGUF:-}" ]; then
