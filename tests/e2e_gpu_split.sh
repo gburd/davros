@@ -266,17 +266,19 @@ if [ -n "$LVP" ]; then
         *gpu0*) pass "auto, --gpu-layers all on llvmpipe: the GPU keeps the model ($devs)" ;;
         *) fail "auto, --gpu-layers all on llvmpipe: devices $devs" ;;
     esac
-    # The same with 64 MB of RAM free (DAVROS_TEST_FREE_RAM): the CPU's
-    # copy's KV for 4 requests does not fit, so data is not a choice
-    # (2026-11-25: auto picked modes that the host's RAM could not hold).
-    DAVROS_TEST_FREE_RAM=67108864 start_server --device "vulkan:$LVP" --parallel 4 --gpu-layers all || exit 1
+    # The same with 1.5 GB of RAM free (DAVROS_TEST_FREE_RAM): llvmpipe's
+    # part (its memory is host RAM: 1.15 GB of F32 weights and KV) fits,
+    # and the CPU's copy's KV for 4 requests does not fit what is left, so
+    # data is not a choice (2026-11-25: auto picked modes that the host's
+    # RAM could not hold).
+    DAVROS_TEST_FREE_RAM=1610612736 start_server --device "vulkan:$LVP" --parallel 4 --gpu-layers all || exit 1
     devs=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
            python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["placement"]["devices"])')
     stop_server
     if [ "$devs" = "['gpu0']" ] && grep -q '^\[placement\] auto: not data: ' "$TMP/server.log"; then
-        pass "auto, 64 MB of RAM free: not data, the GPU alone"
+        pass "auto, 1.5 GB of RAM free: not data, the GPU alone"
     else
-        fail "auto, 64 MB of RAM free: devices $devs, $(grep -c 'not data' "$TMP/server.log") 'not data' lines"
+        fail "auto, 1.5 GB of RAM free: devices $devs, $(grep -c 'not data' "$TMP/server.log") 'not data' lines"
     fi
 else
     echo "  (llvmpipe not listed: the slow-GPU checks skipped)"

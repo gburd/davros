@@ -430,16 +430,20 @@ static void log_cmp(const char *what, const PlacementCmp *c) {
 /* Whether data mode's CPU copy fits the RAM free now: the KV of --parallel
  * requests of min(256, context) positions each (the least add_cpu_route
  * cuts to), the logits of a step and FIT_SCRATCH_BYTES, within 90% of free
- * RAM (free_ram, cgroup limits included). The weights are the mapped file,
- * which the CPU already reads. *need and *room get the bytes. 1 when free
- * RAM is unknown. */
-static int data_room(const Config *cfg, const MoEConfig *mc, const DeviceSetupOptions *o, double *need,
-                     double *room) {
+ * RAM (free_ram, cgroup limits included). gpu_host: what the GPU's part
+ * holds in host RAM (an integrated or software device). The kernel's free
+ * count has it already, as the part exists; a pinned free RAM
+ * (DAVROS_TEST_FREE_RAM) does not, so it comes off that one. The weights
+ * are the mapped file, which the CPU already reads. *need and *room get
+ * the bytes. 1 when free RAM is unknown. */
+static int data_room(const Config *cfg, const MoEConfig *mc, const DeviceSetupOptions *o, double gpu_host,
+                     double *need, double *room) {
     long long ram = free_ram();
     int pos = cfg->seq_len < 256 ? cfg->seq_len : 256;
     *need = (double)o->slots * pos * (double)kv_strategy_bytes_per_token(cfg, mc) +
             (double)o->rows * cfg->vocab_size * 4.0 + (double)FIT_SCRATCH_BYTES;
-    *room = ram > 0 ? (double)ram * 0.9 : 0;
+    const char *pinned = getenv("DAVROS_TEST_FREE_RAM");
+    *room = ram > 0 ? (double)ram * 0.9 - (pinned && *pinned ? gpu_host : 0) : 0;
     return ram <= 0 || *need <= *room;
 }
 
@@ -462,7 +466,8 @@ static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tran
     if (rows > o->slots) rows = o->slots;
     if (rows < 1) rows = 1;
     double need = 0, room = 0;
-    int data_no_room = o->slots > 1 && !data_room(cfg, mc, o, &need, &room);
+    double gpu_host = dv_device_host_memory(ops, ctx->part_dev[0]) ? (double)ops->part_memory(ctx->parts[0]) : 0;
+    int data_no_room = o->slots > 1 && !data_room(cfg, mc, o, gpu_host, &need, &room);
     if (data_no_room)
         printf("[placement] auto: not data: the CPU's copy needs %.2f GB for %d requests of 256 "
                "positions, %.2f GB of RAM is free\n", need / 1e9, o->slots, room / 1e9);
