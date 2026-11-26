@@ -1,0 +1,180 @@
+{
+ "cpu": {
+  "start_s": 0.5444843769073486,
+  "graphs_s": 0.5444948673248291,
+  "results": [
+   {
+    "text": " the capital of the country.\n\nThe country is divided into 26 regions, each with its own capital and",
+    "prompt_tokens": 5,
+    "secs": 0.4104640483856201,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 5,
+     "prompt_ms": 53.8815,
+     "prompt_per_second": 92.7962,
+     "predicted_n": 24,
+     "predicted_ms": 340.242,
+     "predicted_per_second": 70.538
+    }
+   },
+   {
+    "text": " The storm was a massive storm that was a huge wave wave storm. The storm was a massive wave wave storm. The",
+    "prompt_tokens": 70,
+    "secs": 0.7269108295440674,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 70,
+     "prompt_ms": 406.966,
+     "prompt_per_second": 172.005,
+     "predicted_n": 24,
+     "predicted_ms": 277.742,
+     "predicted_per_second": 86.411
+    }
+   },
+   {
+    "text": " The fog is a very dark and mysterious storm that has been raging for a long time. It is a very dark and",
+    "prompt_tokens": 210,
+    "secs": 1.659364938735962,
+    "timings": {
+     "cache_n": 2,
+     "prompt_n": 208,
+     "prompt_ms": 1222.46,
+     "prompt_per_second": 170.149,
+     "predicted_n": 24,
+     "predicted_ms": 401.133,
+     "predicted_per_second": 59.8306
+    }
+   },
+   {
+    "text": " The story is about a man who is a lighthouse keeper. He is a man who has been on the job for a",
+    "prompt_tokens": 410,
+    "secs": 2.946868896484375,
+    "timings": {
+     "cache_n": 2,
+     "prompt_n": 408,
+     "prompt_ms": 2534.09,
+     "prompt_per_second": 161.005,
+     "predicted_n": 24,
+     "predicted_ms": 369.694,
+     "predicted_per_second": 64.9186
+    }
+   },
+   {
+    "text": " The author is a writer, and he is a writer. He is a writer. He is a writer. He is",
+    "prompt_tokens": 710,
+    "secs": 5.035315036773682,
+    "timings": {
+     "cache_n": 2,
+     "prompt_n": 708,
+     "prompt_ms": 4541.42,
+     "prompt_per_second": 155.898,
+     "predicted_n": 24,
+     "predicted_ms": 462.785,
+     "predicted_per_second": 51.8599
+    }
+   }
+  ],
+  "metrics": [],
+  "device": {
+   "kind": "cpu",
+   "name": null,
+   "attention": null,
+   "gpu_layers": 0,
+   "prefill": null
+  }
+ },
+ "npu": {
+  "start_s": 1.0526823997497559,
+  "graphs_s": 5.055942535400391,
+  "results": [
+   {
+    "text": " the capital of the country.\n\nThe country is divided into 26 regions, each with its own capital and",
+    "prompt_tokens": 5,
+    "secs": 0.3159146308898926,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 5,
+     "prompt_ms": 36.1559,
+     "prompt_per_second": 138.29,
+     "predicted_n": 24,
+     "predicted_ms": 271.465,
+     "predicted_per_second": 88.4092
+    }
+   },
+   {
+    "text": " The storm was a massive storm that was a huge wave wave wave wave wave wave wave wave wave wave wave wave wave wave",
+    "prompt_tokens": 70,
+    "secs": 0.4519367218017578,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 70,
+     "prompt_ms": 89.9397,
+     "prompt_per_second": 778.299,
+     "predicted_n": 24,
+     "predicted_ms": 344.35,
+     "predicted_per_second": 69.6965
+    }
+   },
+   {
+    "text": " The fog is a very dark and dampening atmosphere that is very damp and dark. The fog is a very dark and",
+    "prompt_tokens": 210,
+    "secs": 0.3608064651489258,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 210,
+     "prompt_ms": 30.0119,
+     "prompt_per_second": 6997.22,
+     "predicted_n": 24,
+     "predicted_ms": 312.11,
+     "predicted_per_second": 76.8961
+    }
+   },
+   {
+    "text": " The story is about a man who is a lighthouse keeper. He is a man who has been in the water for a",
+    "prompt_tokens": 410,
+    "secs": 0.4839804172515869,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 410,
+     "prompt_ms": 112.732,
+     "prompt_per_second": 3636.94,
+     "predicted_n": 24,
+     "predicted_ms": 353.264,
+     "predicted_per_second": 67.9378
+    }
+   },
+   {
+    "text": " The author is a writer and a poet.\n\nWhat is the author's name?",
+    "prompt_tokens": 710,
+    "secs": 0.5911924839019775,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 710,
+     "prompt_ms": 165.538,
+     "prompt_per_second": 4289.05,
+     "predicted_n": 18,
+     "predicted_ms": 387.28,
+     "predicted_per_second": 46.478
+    }
+   }
+  ],
+  "metrics": [
+   "davros_prefill_device_seconds_total{name=\"Intel(R) AI Boost\"} 0.362445",
+   "davros_prefill_device_chunks_total 7",
+   "davros_prefill_device_rows_total 1400",
+   "davros_prefill_device_declined_rows_total 0"
+  ],
+  "device": {
+   "kind": "cpu",
+   "name": null,
+   "attention": null,
+   "gpu_layers": 0,
+   "prefill": {
+    "kind": "openvino",
+    "name": "Intel(R) AI Boost",
+    "min_rows": 32,
+    "max_rows": 256
+   }
+  }
+ }
+}

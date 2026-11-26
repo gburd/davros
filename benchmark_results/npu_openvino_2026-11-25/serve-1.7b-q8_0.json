@@ -1,0 +1,126 @@
+{
+ "args": {
+  "server": [
+   "cpu:C:\\Users\\gregb\\dv5-ov\\bldov\\davros.exe",
+   "npu:C:\\Users\\gregb\\dv5-ov\\bldov\\davros.exe:--device,openvino"
+  ],
+  "model": "C:\\Users\\gregb\\dv4\\models\\smollm2-1.7b-q8_0.gguf",
+  "threads": 4,
+  "parallel": 4,
+  "ctx": 2048,
+  "levels": "1,4",
+  "input_len": 200,
+  "output_len": 32,
+  "rounds": 2,
+  "per_level": 1,
+  "min_req": 4,
+  "wait_log": "npu=5",
+  "out": "b17a.json"
+ },
+ "results": [
+  {
+   "concurrency": 1,
+   "requests": 4,
+   "completed": 4,
+   "errors": [],
+   "wall_s": 62.894,
+   "output_tok_s": 2.04,
+   "prompt_tokens": 832,
+   "ttft_ms_median": 11010.3,
+   "tpot_ms_median": 151.54,
+   "server": "cpu",
+   "round": 0
+  },
+  {
+   "concurrency": 4,
+   "requests": 4,
+   "completed": 4,
+   "errors": [],
+   "wall_s": 53.374,
+   "output_tok_s": 2.4,
+   "prompt_tokens": 832,
+   "ttft_ms_median": 29898.3,
+   "tpot_ms_median": 743.76,
+   "server": "cpu",
+   "round": 0
+  },
+  {
+   "concurrency": 1,
+   "requests": 4,
+   "completed": 4,
+   "errors": [],
+   "wall_s": 19.431,
+   "output_tok_s": 6.59,
+   "prompt_tokens": 832,
+   "ttft_ms_median": 275.9,
+   "tpot_ms_median": 138.06,
+   "server": "npu",
+   "round": 0
+  },
+  {
+   "concurrency": 4,
+   "requests": 4,
+   "completed": 4,
+   "errors": [],
+   "wall_s": 10.372,
+   "output_tok_s": 12.34,
+   "prompt_tokens": 832,
+   "ttft_ms_median": 637.4,
+   "tpot_ms_median": 302.27,
+   "server": "npu",
+   "round": 0
+  },
+  {
+   "concurrency": 1,
+   "requests": 4,
+   "completed": 4,
+   "errors": [],
+   "wall_s": 18.828,
+   "output_tok_s": 6.8,
+   "prompt_tokens": 832,
+   "ttft_ms_median": 257.5,
+   "tpot_ms_median": 133.01,
+   "server": "npu",
+   "round": 1
+  },
+  {
+   "concurrency": 4,
+   "requests": 4,
+   "completed": 4,
+   "errors": [],
+   "wall_s": 10.509,
+   "output_tok_s": 12.18,
+   "prompt_tokens": 832,
+   "ttft_ms_median": 595.9,
+   "tpot_ms_median": 309.33,
+   "server": "npu",
+   "round": 1
+  },
+  {
+   "concurrency": 1,
+   "requests": 4,
+   "completed": 4,
+   "errors": [],
+   "wall_s": 56.832,
+   "output_tok_s": 2.25,
+   "prompt_tokens": 832,
+   "ttft_ms_median": 9892.0,
+   "tpot_ms_median": 140.73,
+   "server": "cpu",
+   "round": 1
+  },
+  {
+   "concurrency": 4,
+   "requests": 4,
+   "completed": 4,
+   "errors": [],
+   "wall_s": 49.648,
+   "output_tok_s": 2.58,
+   "prompt_tokens": 832,
+   "ttft_ms_median": 27646.0,
+   "tpot_ms_median": 695.77,
+   "server": "cpu",
+   "round": 1
+  }
+ ]
+}

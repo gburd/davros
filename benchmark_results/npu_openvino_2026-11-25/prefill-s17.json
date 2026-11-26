@@ -1,0 +1,164 @@
+{
+ "cpu": {
+  "start_s": 1.0531721115112305,
+  "graphs_s": 1.0531845092773438,
+  "results": [
+   {
+    "text": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is",
+    "prompt_tokens": 5,
+    "secs": 3.493594169616699,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 5,
+     "prompt_ms": 739.041,
+     "prompt_per_second": 6.76553,
+     "predicted_n": 24,
+     "predicted_ms": 2738.7,
+     "predicted_per_second": 8.76329
+    }
+   },
+   {
+    "text": " The story is about a ship that is caught in a storm. The ship is rocked by the waves and the crew",
+    "prompt_tokens": 70,
+    "secs": 6.026994228363037,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 70,
+     "prompt_ms": 3247.39,
+     "prompt_per_second": 21.5557,
+     "predicted_n": 24,
+     "predicted_ms": 2730.33,
+     "predicted_per_second": 8.79014
+    }
+   },
+   {
+    "text": "",
+    "prompt_tokens": 210,
+    "secs": 9.406039237976074,
+    "timings": null
+   },
+   {
+    "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a ship comes to the harbor",
+    "prompt_tokens": 410,
+    "secs": 21.9881374835968,
+    "timings": {
+     "cache_n": 2,
+     "prompt_n": 408,
+     "prompt_ms": 19010.6,
+     "prompt_per_second": 21.4617,
+     "predicted_n": 24,
+     "predicted_ms": 2863.97,
+     "predicted_per_second": 8.37998
+    }
+   },
+   {
+    "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a storm comes and the lighthouse",
+    "prompt_tokens": 710,
+    "secs": 36.640790700912476,
+    "timings": {
+     "cache_n": 2,
+     "prompt_n": 708,
+     "prompt_ms": 33577.2,
+     "prompt_per_second": 21.0857,
+     "predicted_n": 24,
+     "predicted_ms": 3052.34,
+     "predicted_per_second": 7.86281
+    }
+   }
+  ],
+  "metrics": [],
+  "device": {
+   "kind": "cpu",
+   "name": null,
+   "attention": null,
+   "gpu_layers": 0,
+   "prefill": null
+  }
+ },
+ "npu": {
+  "start_s": 1.4781904220581055,
+  "graphs_s": 21.498865842819214,
+  "results": [
+   {
+    "text": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is",
+    "prompt_tokens": 5,
+    "secs": 3.2427542209625244,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 5,
+     "prompt_ms": 328.447,
+     "prompt_per_second": 15.2232,
+     "predicted_n": 24,
+     "predicted_ms": 2905.4,
+     "predicted_per_second": 8.26048
+    }
+   },
+   {
+    "text": " The story is about a ship that is caught in a storm. The ship is rocked by the waves and the lantern",
+    "prompt_tokens": 70,
+    "secs": 3.721083402633667,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 70,
+     "prompt_ms": 814.89,
+     "prompt_per_second": 85.9011,
+     "predicted_n": 24,
+     "predicted_ms": 2884.88,
+     "predicted_per_second": 8.31922
+    }
+   },
+   {
+    "text": "",
+    "prompt_tokens": 210,
+    "secs": 0.24006962776184082,
+    "timings": null
+   },
+   {
+    "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a ship comes to the harbor",
+    "prompt_tokens": 410,
+    "secs": 4.267664909362793,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 410,
+     "prompt_ms": 947.221,
+     "prompt_per_second": 432.845,
+     "predicted_n": 24,
+     "predicted_ms": 3295.99,
+     "predicted_per_second": 7.28158
+    }
+   },
+   {
+    "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a storm comes and the lighthouse",
+    "prompt_tokens": 710,
+    "secs": 4.565223217010498,
+    "timings": {
+     "cache_n": 0,
+     "prompt_n": 710,
+     "prompt_ms": 1195.93,
+     "prompt_per_second": 593.678,
+     "predicted_n": 24,
+     "predicted_ms": 3334.51,
+     "predicted_per_second": 7.19746
+    }
+   }
+  ],
+  "metrics": [
+   "davros_prefill_device_seconds_total{name=\"Intel(R) AI Boost\"} 2.952293",
+   "davros_prefill_device_chunks_total 7",
+   "davros_prefill_device_rows_total 1400",
+   "davros_prefill_device_declined_rows_total 0"
+  ],
+  "device": {
+   "kind": "cpu",
+   "name": null,
+   "attention": null,
+   "gpu_layers": 0,
+   "prefill": {
+    "kind": "openvino",
+    "name": "Intel(R) AI Boost",
+    "min_rows": 32,
+    "max_rows": 256
+   }
+  }
+ }
+}
