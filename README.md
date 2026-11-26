@@ -132,6 +132,8 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   last N layers on the GPU and the rest on the CPU, for a model that does not fit in GPU memory;
   `--placement auto` (the default) measures both devices at startup and picks the split, a CPU
   and GPU pipeline when that pays, or the whole model on the GPU
+- `--device cuda:0,cuda:1` (or `vulkan:0,vulkan:1`, `hip:...`, or a mix) places a model's layers over
+  several GPUs
 - A CUDA backend (`--device cuda`, built with `make CUDA=1 CUDA_ARCH=sm_NN`, or
   `CUDA_ARCH_FLAGS="-gencode ..."` for several GPUs; compute capability 7.0+, Volta with a CUDA
   12 toolkit since CUDA 13 builds 7.5 and later), also a module

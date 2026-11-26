@@ -843,6 +843,17 @@ and a placement planner decides which device runs which layers and which rows.
    parallel inside pairs of GPUs with pipeline across pairs (ds4 §4.7, vLLM/SGLang TP). Later,
    tensor parallel between two hosts over RDMA with TCP fallback, the verbs library loaded with
    `dlopen` (ds4 §4.5). One device thread per GPU; the loop sees only step completions. (L)
+   (**layers over several GPUs done 2026-11-26**: `--device cuda:0,cuda:1,...`, `vulkan:0,...`,
+   `hip:...` or mixed backends, up to 16; layers in list order sized from each device's free
+   memory and a probe, one device thread per GPU, KV with its layers, hidden states through host
+   memory; earlier GPU parts are waited for on their own threads with no time limit. At 16
+   requests two T4s serve 1.6x one (SmolLM2-1.7B and Qwen2.5-7B Q8_0), four 1.8x and 2.2x, two
+   Radeon HD 7970s 1.7x; one request gains nothing (about 5 ms a token per hand-off)
+   ([report](reports/multi-gpu-t4-tahiti-2026-11-25.md)). One request at a time gives the first
+   device's text; concurrent CUDA requests can differ in 1-2 of 8 (prompt-attention grouping).
+   Open: tensor parallel, more than two pipeline groups (each of four T4s is busy 45%), data mode
+   and `--fit auto` over a list, a warning when one device alone beats the list, per-GPU
+   `/metrics`, multi-host.)
 7. **NPUs.** Intel NPU through OpenVINO (wixi, Lunar Lake; floki has no NPU): static graphs with a
    fixed prefill chunk, Q4_0 (models §3.2). Used by the planner for prefill chunks and small
    models first. Then AMD XDNA (it has a pollable fence) and Apple's Neural Engine for
