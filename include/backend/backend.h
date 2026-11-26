@@ -227,7 +227,9 @@ typedef struct DvBackendOps {
     /* Encoder models (ABI 9; NULL where the backend runs none): the
      * layers of ew (encoder and decision head) uploaded to the device.
      * NULL with the reason in err; ew must outlive it. Scratch grows with
-     * the longest run. */
+     * the longest run. Without them (NULL, or an older module's shorter
+     * table) an encoder model refuses --device; nothing falls back to the
+     * CPU. */
     DvEnc      *(*enc_create)(DvDevice *d, const EncoderWeights *ew, char *err, size_t err_cap);
     void        (*enc_free)(DvEnc *e);
     size_t      (*enc_memory)(const DvEnc *e);   /* device bytes it holds */

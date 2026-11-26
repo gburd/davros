@@ -171,9 +171,13 @@
 
 ### 2026-11-25 — encoder layers on Vulkan and CUDA (wip/w5-gpuenc, ROADMAP 5.13)
 
-- What: backend ABI 8 adds `enc_create`, `enc_free`, `enc_memory` and `enc_run` at the end of
-  `DvBackendOps` (`DvEncStep`: rows, sequence bounds, positions, layer range, abort poll); the
-  loader takes ABI 7 modules too (`DV_BACKEND_ABI_MIN`, `DV_HAS_OP`). `EncRun.dev`
+- What: backend ABI 9 adds `enc_create`, `enc_free`, `enc_memory` and `enc_run` after ABI 8's
+  `device_free` (`DvEncStep`: rows, sequence bounds, positions, layer range, abort poll), and
+  `DvHost` gains `encoder_size` and `enc_layer_size` at its end, which `dv_host_refused`
+  compares as it does `DvBuild`'s sizes (`DvBuild` itself is unchanged). The loader takes an
+  ABI 7 or 8 module only from the same build (the build id check); `dv_op_has` finds no encoder
+  ops in one, and `encoder_setup` then refuses `--device` for an encoder model (the server
+  exits 1), naming the flag to drop; nothing falls back to the CPU. `EncRun.dev`
   (`EncDevice`) makes `encoder_hidden` and `encoder_decide` hand their layer loops to the device;
   embeddings, final norm, pooling and the heads' scorers stay on the host. `device_setup`
   routes an encoder to `encoder_setup` (no parts, no KV; `ApiContext.enc_dev`). Vulkan:
