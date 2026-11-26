@@ -18,7 +18,9 @@
 # E2E_DEVICE (e.g. vulkan): the embedding model's servers run with
 # --device $E2E_DEVICE and must say the encoder is on the device; the
 # vectors check against `davros --embed`, which runs on the CPU, so it
-# compares the device with the CPU (within 1e-4 per value).
+# compares the device with the CPU (within 1e-4 per value), and
+# davros_gpu_submits_total (--metrics) must grow across the batch request,
+# so the request ran on the device and not on the CPU behind it.
 # Usage: tests/e2e_embeddings.sh <chat-model.gguf>
 set -u
 MODEL="${1:?usage: e2e_embeddings.sh <model.gguf>}"
@@ -54,6 +56,10 @@ start() {
     return 1
 }
 stop() { kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=; }
+# The device's davros_gpu_submits_total (0 before its first submit, when /metrics omits it).
+gpu_submits() {
+    curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_gpu_submits_total/ { n = $2 } END { print n + 0 }'
+}
 post() { curl -s -o "$TMP/$1.out" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/embeddings" \
               -H "Content-Type: application/json" -d "$2"; }
 
@@ -67,9 +73,15 @@ else
     # No --encoder-max-tokens budget here, so the 65536-token cap and the
     # hang-up below are what a large request meets (e2e_encoders.sh checks
     # the budget).
-    start "$DAVROS_EMBED_MODEL" --encoder-max-tokens 0 || fail "embedding server starts"
+    start "$DAVROS_EMBED_MODEL" --encoder-max-tokens 0 ${E2E_DEVICE:+--metrics} || fail "embedding server starts"
     T1='Hello world'; T2='The capital of France is Paris.'; T3='quantum chromodynamics'
+    s0=$(gpu_submits)
     [ "$(post batch "{\"input\":[\"$T1\",\"$T2\",\"$T3\"]}")" = 200 ] && pass "batch: 200" || fail "batch: 200"
+    if [ -n "${E2E_DEVICE:-}" ]; then
+        s1=$(gpu_submits)
+        [ "$s1" -gt "$s0" ] && pass "batch ran on $E2E_DEVICE (davros_gpu_submits_total $s0 -> $s1)" \
+            || fail "batch ran on $E2E_DEVICE (davros_gpu_submits_total $s0 -> $s1)"
+    fi
     $BIN --model "$DAVROS_EMBED_MODEL" --embed "$T1"$'\n'"$T2"$'\n'"$T3" --no-update-check 2>/dev/null \
         | grep -E '^-?[0-9]' > "$TMP/cli.txt"
     [ "$(post b64 "{\"input\":\"$T1\",\"encoding_format\":\"base64\"}")" = 200 ] && pass "base64: 200" || fail "base64: 200"
