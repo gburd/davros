@@ -5,6 +5,29 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-26.
 
+### 2026-11-26 — a row's bits depended on its batch; a dist build without the AVX-512 tile
+
+- Review of wip/w5-gemm. Two places on master gave a row other bits in a batch than alone,
+  against the CPU's `same_kernel_rows` promise and the encoder's "each sequence attends only
+  to itself": (1) the decoder's batched FFN activation ran one `tn_silu` call over all rows,
+  and `silu_avx512` finishes a call with a scalar `expf` tail whose bits differ from the SIMD
+  lanes, so with `hidden_dim % 16 != 0` a row's last values moved with the row count;
+  (2) the encoder's attention laid 64-key tiles from the batch's row 0, so a rerank pair (and,
+  on the branch, a batched embedding) grouped its keys by its offset in the batch and moved by
+  up to 2.1e-7. On the branch itself, `gemm_tiled.c` sat in `AVX2_TUS`, so `make dist` (the
+  released binary) had no AVX-512 tile and AVX-512 CPUs ran the old row kernel, 4x slower,
+  while the CHANGELOG said AVX-512 was covered; the same file ran a VEX instruction before its
+  dispatch check.
+- Fix: the activation runs one row per call; each sequence gets its own key tiles and query
+  blocks; the AVX-512 tile has its own TU in `AVX512_TUS` and the dispatch stays at the
+  baseline ISA. Tests compare batched with alone by `memcmp`; a dist bit sweep covers both x86
+  tiers.
+- Prevention: a kernel that promises "the same bits at any row count" needs its row-count
+  independence tested with a width that is not a multiple of the widest vector, and a batch
+  test that puts a sequence at a non-tile-aligned offset. A kernel claimed for an ISA must be
+  checked in `make dist` (objdump of the object, a timing against the release build), not
+  only in `make release` with `-march=native`.
+
 ### 2026-11-26 — one /v1/embeddings request killed the server
 
 - Review of wip/w5-xlmr (F2): `{"input": ["word " * 8190] * 8}` on bge-m3 Q8_0 (65536 tokens,
