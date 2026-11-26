@@ -98,6 +98,12 @@ static int fit_cpu_context(const Config *cfg, const MoEConfig *mc, int cpu_layer
 }
 
 void device_teardown(ApiContext *ctx) {
+    if (ctx->enc_dev.enc) {
+        ctx->gpu_ops->enc_free(ctx->enc_dev.enc);
+        ctx->gpu_ops->close(ctx->gpu_dev);
+        ctx->enc_dev.enc = NULL;
+        ctx->enc_dev.ops = NULL;
+    }
     for (int i = ctx->n_parts - 1; i >= 0; i--) {
         ctx->part_ops[i]->part_free(ctx->parts[i]);
         ctx->part_ops[i]->close(ctx->part_dev[i]);
@@ -852,6 +858,43 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     return 0;
 }
 
+/* An encoder model (bert, nomic-bert, modern-bert): its layers on the
+ * device (DvBackendOps.enc_create), no parts and no KV. --gpu-layers and
+ * --placement have nothing to split: the encoder runs whole on the device
+ * (--gpu-layers 0: on the CPU). */
+static int encoder_setup(ApiContext *ctx, const DvBackendOps *ops, int index, const TransformerWeights *w,
+                         const DeviceSetupOptions *o) {
+    if (o->gpu_layers == 0) {
+        printf("[GPU] --gpu-layers 0: the encoder runs on the CPU\n");
+        return 0;
+    }
+    if (!dv_op_has(ops, enc_create) || !dv_op_has(ops, enc_run)) {
+        fprintf(stderr, "Error: --device %s: the %s module runs no encoder models; drop --device "
+                "(the CPU runs them)\n", o->device, ops->name);
+        return -1;
+    }
+    char err[256] = "";
+    DvDevice *d = ops->open(index, err, sizeof(err));
+    if (!d) {
+        fprintf(stderr, "Error: --device %s: %s\n", o->device, err);
+        return -1;
+    }
+    DvEnc *e = ops->enc_create(d, w->enc, err, sizeof(err));
+    if (!e) {
+        fprintf(stderr, "Error: --device %s (%s): %s\n", o->device, ops->device_name(d), err);
+        ops->close(d);
+        return -1;
+    }
+    ctx->enc_dev.ops = ops;
+    ctx->enc_dev.enc = e;
+    ctx->gpu_ops = ops;
+    ctx->gpu_dev = d;
+    ctx->gpu_name = ops->device_name(d);
+    ctx->gpu_layers = w->enc->n_layers + (w->enc->decision ? w->enc->decision->n_layers : 0);
+    printf("[GPU] %s: encoder on the device (%.2f GB)\n", ctx->gpu_name, (double)ops->enc_memory(e) / 1e9);
+    return 0;
+}
+
 int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                  ThreadPool *tp, int max_seq, const DeviceSetupOptions *o) {
     /* The batch core the parts run in has no remote ranges; the server
@@ -883,6 +926,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         fprintf(stderr, "Error: --device %s: %s\n", o->device, err);
         return -1;
     }
+    if (cfg->is_encoder) return encoder_setup(ctx, ops, index, w, o);
     int n_layers = cfg->n_layers;
     int gl = o->gpu_layers < 0 || o->gpu_layers > n_layers ? n_layers : o->gpu_layers;
     if (o->placement && strcmp(o->placement, "data") == 0 && gl < n_layers) {

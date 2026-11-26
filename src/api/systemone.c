@@ -410,7 +410,7 @@ static int so_aborted(void *job) { return engine_job_should_stop((EngineJob *)jo
 void api_systemone_run(EngineJob *job, ApiContext *ctx) {
     SystemOneJob *sj = (SystemOneJob *)job;
     EncDecideSeq seqs[SYSTEMONE_MAX_QUESTIONS];
-    const EncRun run = { ctx->tp, so_aborted, job };
+    const EncRun run = { ctx->tp, so_aborted, job, &ctx->enc_dev };
     engine_job_limit_run(job, sj->step_timeout_s);
     sj->err = TN_OK;
     for (int i = 0; i < sj->n && sj->err == TN_OK;) {

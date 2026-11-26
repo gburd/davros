@@ -238,7 +238,7 @@ void api_rerank_run(EngineJob *job, ApiContext *ctx) {
     RerankJob *rj = (RerankJob *)job;
     const EncoderWeights *ew = ctx->weights->enc;
     const int n_out = ew->rank->n_out;
-    const EncRun run = { ctx->tp, rr_aborted, job };
+    const EncRun run = { ctx->tp, rr_aborted, job, &ctx->enc_dev };
     EncSeq seqs[RR_BATCH_SEQS];
     float *o = (float *)malloc((size_t)RR_BATCH_SEQS * (size_t)n_out * sizeof(float));
     engine_job_limit_run(job, rj->step_timeout_s);

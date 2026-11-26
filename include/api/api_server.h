@@ -30,6 +30,7 @@
 #include "core/weights.h"
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer.h"
+#include "transformer/encoder.h"
 #include "api/server_config.h"
 #include "api/metrics.h"
 #include "api/engine_route.h"
@@ -172,6 +173,10 @@ typedef struct {
     DvPart          *gpu_part;
     const char      *gpu_name;
     int              gpu_layers;   /* layers on GPU parts (gpu_part's, or a list's total; 0 without) */
+    /* An encoder model with --device (2026-11-25, ROADMAP 5.13): its layers
+     * on gpu_dev (enc_dev.enc NULL: on the CPU). The embedding, rerank and
+     * systemone jobs run them through enc_dev; no parts are made. */
+    EncDevice        enc_dev;
     /* --draft-model with --server (ROADMAP 3.7): the draft model the batch
      * core proposes tokens with (main loads it; NULL: prompt lookup). */
     const Config             *draft_cfg;

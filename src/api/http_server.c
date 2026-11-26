@@ -985,8 +985,10 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                 (double)pool_ns / 1e9, (double)pool_barrier_ns / 1e9, pool_n);
         len = strlen(buf);
         unsigned long long gpu_ns = 0, gpu_steps = 0;
-        if (ctx->gpu_part && !ctx->multi_device) ctx->gpu_ops->busy(ctx->gpu_dev, &gpu_ns, &gpu_steps);
-        if (ctx->gpu_part && gpu_steps > 0 && len < METRICS_CAP)
+        /* An encoder on the device holds no parts. */
+        const int gpu_on = (ctx->gpu_part && !ctx->multi_device) || ctx->enc_dev.enc;
+        if (gpu_on) ctx->gpu_ops->busy(ctx->gpu_dev, &gpu_ns, &gpu_steps);
+        if (gpu_on && gpu_steps > 0 && len < METRICS_CAP)
             snprintf(buf + len, METRICS_CAP - len,
                 "# HELP davros_gpu_busy_seconds_total GPU time of the device's command buffers (timestamps at each submit's start and end).\n"
                 "# TYPE davros_gpu_busy_seconds_total counter\n"

@@ -8,6 +8,7 @@
  */
 #include "backend/backend.h"
 #include "gpu/vk.h"
+#include "gpu/vk_encoder.h"
 #include "gpu/vk_model.h"
 
 #include <stdio.h>
@@ -84,12 +85,22 @@ static int vb_same_kernel_rows(const DvPart *p, int rows) {
     return vk_model_same_kernel_rows(model(p), rows);
 }
 
+static DvEnc *vb_enc_create(DvDevice *d, const struct EncoderWeights *ew, char *err, size_t err_cap) {
+    return (DvEnc *)(void *)vk_enc_create(ctx(d), ew, err, err_cap);
+}
+
+static VkEnc *enc(const DvEnc *e) { return (VkEnc *)(void *)(uintptr_t)e; }
+static void vb_enc_free(DvEnc *e) { vk_enc_free(enc(e)); }
+static size_t vb_enc_memory(const DvEnc *e) { return vk_enc_device_bytes(enc(e)); }
+static int vb_enc_run(DvEnc *e, const DvEncStep *s) { return vk_enc_run(enc(e), s); }
+
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "vulkan",
     vb_list, vb_open, vb_close, vb_device_name, vb_device_memory,
     vb_supported, vb_part_create, vb_part_free, vb_part_memory, vb_kv_bytes_per_pos,
     vb_begin, vb_end, vb_set_attention, vb_attention, vb_busy, vb_same_kernel_rows,
     vb_device_driver, vb_device_host_memory, vb_device_free,
+    vb_enc_create, vb_enc_free, vb_enc_memory, vb_enc_run,
 };
 
 #if defined(_WIN32)

@@ -182,6 +182,8 @@ static const DvHost *g_host;
 
 void vk_model_set_host(const DvHost *host) { g_host = host; }
 
+const DvHost *vk_model_host(void) { return g_host; }
+
 /* The attention head width: the model's own (MoEConfig.attn_head_dim,
  * Qwen3 with key_length != dim/n_heads), else dim/n_heads. */
 static int head_width(const Config *cfg, const MoEConfig *mc) {
@@ -407,8 +409,9 @@ static unsigned char *q6k_split(const unsigned char *src, int n, int d, size_t *
 }
 
 /* Q8_0 [d rows][n/32 blocks of (f16 scale, 32 int8)] -> [d][n] int8 quants,
- * then [d][n/32] f16 scales: 16-byte aligned quant loads in the shaders. */
-static VkBuf *upload_q8_0(VkModel *m, const void *src, int n, int d) {
+ * then [d][n/32] f16 scales: 16-byte aligned quant loads in the shaders.
+ * The buffer's bytes are added to *total. */
+static VkBuf *upload_q8_0_to(VkCtx *vk, size_t *total, const void *src, int n, int d) {
     size_t nb = (size_t)n / 32, q = (size_t)n * d, bytes = q + (size_t)d * nb * 2;
     unsigned char *h = (unsigned char *)malloc(bytes);
     if (!h) return NULL;
@@ -419,11 +422,15 @@ static VkBuf *upload_q8_0(VkModel *m, const void *src, int n, int d) {
             memcpy(h + q + (j * nb + b) * 2, blk, 2);
             memcpy(h + j * (size_t)n + b * 32, blk + 2, 32);
         }
-    VkBuf *buf = vk_buf_new(m->vk, bytes, 0);
-    if (buf && vk_upload(m->vk, buf, 0, h, bytes) != 0) { vk_buf_free(m->vk, buf); buf = NULL; }
-    if (buf) m->device_bytes += bytes;
+    VkBuf *buf = vk_buf_new(vk, bytes, 0);
+    if (buf && vk_upload(vk, buf, 0, h, bytes) != 0) { vk_buf_free(vk, buf); buf = NULL; }
+    if (buf) *total += bytes;
     free(h);
     return buf;
+}
+
+static VkBuf *upload_q8_0(VkModel *m, const void *src, int n, int d) {
+    return upload_q8_0_to(m->vk, &m->device_bytes, src, n, d);
 }
 
 int vk_to_q8_0(unsigned char *dst, const void *src, int gguf_type, int n, int d) {
@@ -480,12 +487,16 @@ int vk_to_q8_0(unsigned char *dst, const void *src, int gguf_type, int n, int d)
     return 0;
 }
 
-static VkBuf *upload(VkModel *m, const void *src, size_t bytes) {
-    VkBuf *b = vk_buf_new(m->vk, bytes, 0);
+static VkBuf *upload_to(VkCtx *vk, size_t *total, const void *src, size_t bytes) {
+    VkBuf *b = vk_buf_new(vk, bytes, 0);
     if (!b) return NULL;
-    if (vk_upload(m->vk, b, 0, src, bytes) != 0) { vk_buf_free(m->vk, b); return NULL; }
-    m->device_bytes += bytes;
+    if (vk_upload(vk, b, 0, src, bytes) != 0) { vk_buf_free(vk, b); return NULL; }
+    *total += bytes;
     return b;
+}
+
+static VkBuf *upload(VkModel *m, const void *src, size_t bytes) {
+    return upload_to(m->vk, &m->device_bytes, src, bytes);
 }
 
 /* A trellis matrix (the loader's TrMatrix) in one device buffer, each part
@@ -539,24 +550,25 @@ static VkTr *upload_tr(VkModel *m, const TrMatrix *tm, VkTr *const *prev, int n_
     return t;
 }
 
-/* One projection of the loader's type t as the shaders' type wt. */
-static VkBuf *upload_w(VkModel *m, const void *src, int t, int wt, int n, int d) {
+/* One projection of the loader's type t as the shaders' type wt, its
+ * bytes added to *total. */
+static VkBuf *upload_w_to(VkCtx *vk, size_t *total, const void *src, int t, int wt, int n, int d) {
     const int conv = vk_q8_0_source_type(t);
     if (conv >= 0) {
         unsigned char *h = (unsigned char *)malloc((size_t)d * ((size_t)n / 32) * 34);
         if (!h) return NULL;
-        VkBuf *b = vk_to_q8_0(h, src, conv, n, d) == 0 ? upload_q8_0(m, h, n, d) : NULL;
+        VkBuf *b = vk_to_q8_0(h, src, conv, n, d) == 0 ? upload_q8_0_to(vk, total, h, n, d) : NULL;
         free(h);
         return b;
     }
-    if (wt == WT_Q8_0) return upload_q8_0(m, src, n, d);
-    if (t == WEIGHT_TYPE_Q4K) return upload(m, src, (size_t)d * (size_t)(n / 256) * 144);
+    if (wt == WT_Q8_0) return upload_q8_0_to(vk, total, src, n, d);
+    if (t == WEIGHT_TYPE_Q4K) return upload_to(vk, total, src, (size_t)d * (size_t)(n / 256) * 144);
     if (t == WEIGHT_TYPE_Q4K_X8) {
         size_t bytes = (size_t)d * (size_t)(n / 256) * 144;
         unsigned char *h = (unsigned char *)malloc(bytes);
         if (!h) return NULL;
         vk_q4k_unpack_x8(h, (const unsigned char *)src, n, d);
-        VkBuf *b = upload(m, h, bytes);
+        VkBuf *b = upload_to(vk, total, h, bytes);
         free(h);
         return b;
     }
@@ -564,11 +576,21 @@ static VkBuf *upload_w(VkModel *m, const void *src, int t, int wt, int n, int d)
         size_t bytes = 0;
         unsigned char *h = q6k_split((const unsigned char *)src, n, d, &bytes);
         if (!h) return NULL;
-        VkBuf *b = upload(m, h, bytes);
+        VkBuf *b = upload_to(vk, total, h, bytes);
         free(h);
         return b;
     }
-    return upload(m, src, weight_bytes(wt, n, d));
+    return upload_to(vk, total, src, weight_bytes(wt, n, d));
+}
+
+static VkBuf *upload_w(VkModel *m, const void *src, int t, int wt, int n, int d) {
+    return upload_w_to(m->vk, &m->device_bytes, src, t, wt, n, d);
+}
+
+VkBuf *vk_weight_upload(VkCtx *vk, const void *src, int weight_type, int n, int d, int *wt, size_t *total) {
+    *wt = map_type(weight_type);
+    if (*wt == WT_TR || (weight_type != WEIGHT_TYPE_F32 && *wt == WT_F32)) return NULL;
+    return upload_w_to(vk, total, src, weight_type, *wt, n, d);
 }
 
 /* The device bytes of one n x d weight of shader type wt (Q8_0 and Q6_K

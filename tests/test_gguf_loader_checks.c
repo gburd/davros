@@ -2151,7 +2151,7 @@ static void test_modern_bert_matches_reference(void) {
         const int *in4[4] = { ids2, ids70, ids, ids2 };
         const int len4[4] = { 3, 70, MB_N, 2 };
         float e4[4][D], e1[D];
-        same = embed_ids_batch(&L.cfg, &L.w, &L.mc, NULL, in4, len4, 4, &e4[0][0], NULL, NULL, NULL) == TN_OK;
+        same = embed_ids_batch(&L.cfg, &L.w, &L.mc, NULL, in4, len4, 4, &e4[0][0], NULL, NULL, NULL, NULL) == TN_OK;
         for (int q = 0; same && q < 4; q++)
             same = embed_ids(&L.cfg, &L.w, &L.mc, NULL, in4[q], len4[q], e1, NULL, NULL, NULL) == TN_OK &&
                    memcmp(e1, e4[q], sizeof(e1)) == 0;

@@ -374,11 +374,13 @@ char *api_config_json(const ApiContext *ctx) {
         jb_raw(&jb, "]");
     }
     jb_raw(&jb, ","); jb_key(&jb, "device"); jb_raw(&jb, "{");
-    int gpu = ctx && ctx->gpu_part;
+    /* An encoder on the device has no parts (device_setup encoder_setup). */
+    const int enc_gpu = ctx && ctx->enc_dev.enc;
+    int gpu = ctx && (ctx->gpu_part || enc_gpu);
     jb_key(&jb, "kind"); jb_str(&jb, gpu ? ctx->gpu_ops->name : "cpu");
     jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, gpu ? ctx->gpu_name : NULL);
     jb_raw(&jb, ","); jb_key(&jb, "attention");
-    jb_str(&jb, !gpu ? NULL : ctx->gpu_ops->attention(ctx->gpu_part) == DV_ATTN_GQA ? "gqa" : "head");
+    jb_str(&jb, !gpu || enc_gpu ? NULL : ctx->gpu_ops->attention(ctx->gpu_part) == DV_ATTN_GQA ? "gqa" : "head");
     jb_raw(&jb, ","); jb_key(&jb, "gpu_layers"); jb_int(&jb, gpu ? ctx->gpu_layers : 0);
     jb_raw(&jb, "}");
     /* --placement (ROADMAP 5.4): how the devices share the model. mode
@@ -390,6 +392,7 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "gpu_layers"); jb_int(&jb, gpu ? ctx->gpu_layers : 0);
     jb_raw(&jb, ","); jb_key(&jb, "devices"); jb_raw(&jb, "[");
     if (!gpu) jb_str(&jb, "cpu0");
+    if (enc_gpu) jb_str(&jb, "gpu0");
     for (int i = 0, k = 0; gpu && i < ctx->n_parts; i++) {
         char name[16];
         int cpu = strcmp(ctx->part_ops[i]->name, "cpu") == 0;

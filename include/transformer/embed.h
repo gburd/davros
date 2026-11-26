@@ -19,6 +19,7 @@
 #include "core/weights.h"
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer.h"
+#include "transformer/encoder.h"
 
 /* 1 when the model can produce embeddings (an encoder, or a pooling type). */
 int embed_supported(const Config *cfg, const TransformerWeights *w);
@@ -44,9 +45,10 @@ TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoE
 
 /* embed_ids of n inputs (ids[i][0..lens[i])) into out + i * cfg->dim. An
  * encoder runs up to 64 inputs of up to 4096 rows in total through one
- * pass, each attending only to itself; a decoder runs them one by one. */
+ * pass, each attending only to itself; a decoder runs them one by one.
+ * dev (NULL: the CPU) runs an encoder's layers (EncRun.dev). */
 TernaryError embed_ids_batch(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                              RunState *s, const int *const *ids, const int *lens, int n, float *out,
-                             ThreadPool *tp, EmbedAbortFn aborted, void *abort_arg);
+                             ThreadPool *tp, EmbedAbortFn aborted, void *abort_arg, const EncDevice *dev);
 
 #endif /* TN_EMBED_H */

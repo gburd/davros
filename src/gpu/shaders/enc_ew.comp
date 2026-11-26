@@ -1,0 +1,50 @@
+#version 450
+// Encoders (2026-11-25): the element-wise steps, grid-stride over n
+// elements of x (the host caps the workgroups).
+//   op 0: x += y                       (residual)
+//   op 1: x[i] += y[i % m]             (bias of width m)
+//   op 2: x = gelu_tanh(x)             (bert's FFN)
+//   op 3: x = max(x, 0)                (the decision head's FFN)
+//   op 4: x *= silu(y)                 (nomic-bert: up * SiLU(gate))
+//   op 5: x [rows][m] = act(y[r][i]) * y[r][m + i] from y [rows][2m] (the
+//         fused GLU, value half first); act: sub 0 GELU tanh, 1 GELU erf,
+//         2 SiLU. n is rows * m.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P { uint64_t x, y; uint n, m, op, sub; } p;
+
+float gelu_tanh(float v) {
+    float a = clamp(0.79788456080286535588 * v * (1.0 + 0.044715 * v * v), -15.0, 15.0);
+    return 0.5 * v * (1.0 + tanh(a));
+}
+// 1 + erf(v / sqrt 2), from erfc's Chebyshev fit (Numerical Recipes
+// erfcc, fractional error below 1.2e-7): erfc(|v| / sqrt 2) for v < 0, two
+// less it otherwise, so the negative tail keeps its relative precision.
+float one_plus_erf(float v) {
+    float z = abs(v) * 0.70710678118654752440, t = 1.0 / (1.0 + 0.5 * z);
+    float r = t * exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 +
+              t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 +
+              t * (-0.82215223 + t * 0.17087277)))))))));
+    return v >= 0.0 ? 2.0 - r : r;
+}
+float gelu_erf(float v) { return 0.5 * v * one_plus_erf(v); }
+float silu(float v) { return v / (1.0 + exp(-v)); }
+
+void main() {
+    F32Buf X = F32Buf(p.x), Y = F32Buf(p.y);
+    uint stride = gl_NumWorkGroups.x * LOCAL;
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += stride) {
+        if (p.op == 0u) X.v[i] += Y.v[i];
+        else if (p.op == 1u) X.v[i] += Y.v[i % p.m];
+        else if (p.op == 2u) X.v[i] = gelu_tanh(X.v[i]);
+        else if (p.op == 3u) X.v[i] = max(X.v[i], 0.0);
+        else if (p.op == 4u) X.v[i] *= silu(Y.v[i]);
+        else {
+            uint r = i / p.m, c = i % p.m;
+            uint at = r * 2u * p.m + c;
+            float a = Y.v[at], g = Y.v[at + p.m];
+            float f = p.sub == 0u ? gelu_tanh(a) : p.sub == 1u ? gelu_erf(a) : silu(a);
+            X.v[i] = f * g;
+        }
+    }
+}

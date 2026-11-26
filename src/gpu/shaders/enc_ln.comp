@@ -1,0 +1,27 @@
+#version 450
+// Encoders (2026-11-25): LayerNorm of each row of x [rows][n] into out
+// (out may be x): (x - mean) / sqrt(var + eps), times w and plus b where
+// set (w, b 0: none). One workgroup per row, grid-stride over rows; the
+// variance is of the deviations from the mean (two passes), as the CPU's
+// encoder_layernorm.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P { uint64_t x, w, b, out_; uint n, rows; float eps; } p;
+void main() {
+    F32Buf X = F32Buf(p.x), W = F32Buf(p.w), B = F32Buf(p.b), O = F32Buf(p.out_);
+    for (uint r = gl_WorkGroupID.x; r < p.rows; r += gl_NumWorkGroups.x) {
+        uint base = r * p.n;
+        float s = 0.0;
+        for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL) s += X.v[base + i];
+        float mean = wg_sum(s) / float(p.n);
+        float v = 0.0;
+        for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL) { float d = X.v[base + i] - mean; v += d * d; }
+        float inv = 1.0 / sqrt(wg_sum(v) / float(p.n) + p.eps);
+        for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL) {
+            float y = (X.v[base + i] - mean) * inv;
+            if (p.w != 0ul) y *= W.v[i];
+            if (p.b != 0ul) y += B.v[i];
+            O.v[base + i] = y;
+        }
+    }
+}

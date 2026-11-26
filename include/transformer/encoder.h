@@ -131,14 +131,26 @@ typedef struct EncoderWeights {
  * threads too (inside attention), so it must be thread-safe. */
 typedef int (*EncAbortFn)(void *arg);
 
-/* How a pass runs: its thread pool (NULL: the calling thread alone) and
- * the abort poll (NULL: never), checked between layers and per attention
- * block, so a stop takes effect within one block's time. A NULL EncRun is
- * one thread, never stopped. */
+/* The encoder's layers on a device (backend/backend.h enc_create): ops
+ * and its DvEnc. */
+struct DvBackendOps;
+struct DvEnc;
+typedef struct EncDevice {
+    const struct DvBackendOps *ops;
+    struct DvEnc              *enc;
+} EncDevice;
+
+/* How a pass runs: its thread pool (NULL: the calling thread alone), the
+ * abort poll (NULL: never), checked between layers and per attention
+ * block (on a device, between its submits), so a stop takes effect within
+ * one block's time, and the device that runs the layers (NULL: the CPU).
+ * The embeddings, the final norm, the pooling and the heads' scorers run
+ * on the CPU either way. A NULL EncRun is one thread, never stopped. */
 typedef struct {
-    ThreadPool *tp;
-    EncAbortFn  aborted;
-    void       *abort_arg;
+    ThreadPool      *tp;
+    EncAbortFn       aborted;
+    void            *abort_arg;
+    const EncDevice *dev;
 } EncRun;
 
 /* Encodes tokens[0..n) (n >= 1, n <= ew->n_pos for bert) and writes the

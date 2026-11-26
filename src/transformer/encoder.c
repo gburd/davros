@@ -11,6 +11,7 @@
  * mask positions more than swa_window/2 away).
  */
 #include "transformer/encoder.h"
+#include "backend/backend.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "math/rope.h"
 #include "math/simd_dispatch.h"
@@ -557,6 +558,18 @@ static void enc_layer_pre(const EncoderWeights *ew, const EncLayer *L, int act, 
     enc_add_rows(s->x, s->q, n, dim);
 }
 
+/* Layers [l0, l1) of the encoder (head 0) or the decision head (head 1)
+ * on run's device, in place on s->x. TN_OK, TN_ERR_INVALID_ARGS when the
+ * abort poll stopped it, TN_ERR_UNSUPPORTED when the device failed. */
+static TernaryError enc_dev_layers(const EncRun *run, EncScratch *s, int head, int l0, int l1) {
+    const EncDevice *d = run->dev;
+    DvEncStep st = { s->n, s->x, s->lo, s->hi, s->pos, head, l0, l1, run->aborted, run->abort_arg };
+    const int rc = d->ops->enc_run(d->enc, &st);
+    return rc == 0 ? TN_OK : rc == 1 ? TN_ERR_INVALID_ARGS : TN_ERR_UNSUPPORTED;
+}
+
+static int enc_on_dev(const EncRun *run) { return run && run->dev && run->dev->enc; }
+
 /* The widest FFN of the encoder layers and of the decision head. */
 static int enc_max_ff(const EncoderWeights *ew) {
     int ff = ew->ff;
@@ -593,7 +606,11 @@ static TernaryError encoder_hidden(const EncoderWeights *ew, const EncSeq *seqs,
         }
 
     /* Step 2: the layers, then ModernBERT's final norm. */
-    for (int l = 0; l < ew->n_layers; l++) {
+    if (enc_on_dev(run)) {
+        e = enc_dev_layers(run, s, 0, 0, ew->n_layers);
+        if (e != TN_OK) return e;
+    }
+    for (int l = 0; !enc_on_dev(run) && l < ew->n_layers; l++) {
         if (enc_aborted(run)) return TN_ERR_INVALID_ARGS;
         if (ew->kind == ENC_KIND_MODERN) enc_layer_pre(ew, &ew->layers[l], ew->act, 1, n, s, run);
         else enc_layer_post(ew, &ew->layers[l], n, s, run);
@@ -685,7 +702,11 @@ TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, 
         for (int k = 0; k < ss[q].n; k++)
             tn_vec_add(s.x + (size_t)(r0 + k) * dim, s.x + (size_t)(r0 + k) * dim,
                        d->type_rows + (size_t)seqs[q].qtype * dim, dim);
-    for (int l = 0; l < d->n_layers; l++) {
+    if (enc_on_dev(run)) {
+        e = enc_dev_layers(run, &s, 1, 0, d->n_layers);
+        if (e != TN_OK) return e;
+    }
+    for (int l = 0; !enc_on_dev(run) && l < d->n_layers; l++) {
         enc_layer_pre(ew, &d->layers[l], ENC_ACT_RELU, 0, s.n, &s, run);
         if (enc_aborted(run)) return TN_ERR_INVALID_ARGS;
     }

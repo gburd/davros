@@ -1,0 +1,26 @@
+#version 450
+// Encoders (2026-11-25): NEOX RoPE in place on q and k [rows][nh * hd] at
+// each row's position pos[r], from a table cs [position][hd / 2] of (cos,
+// sin) the host computes with its own cosf and sinf (the CPU's angles bit
+// for bit; a shader cos is loose far outside [-pi, pi]). Grid-stride over
+// (row, q or k, head, pair).
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P { uint64_t q, k, pos, cs; uint rows, nh, hd; } p;
+void main() {
+    F32Buf CS = F32Buf(p.cs);
+    I32Buf POS = I32Buf(p.pos);
+    uint half_ = p.hd / 2u, per_row = 2u * p.nh * half_;
+    uint total = p.rows * per_row, stride = gl_NumWorkGroups.x * LOCAL;
+    for (uint t = gl_GlobalInvocationID.x; t < total; t += stride) {
+        uint r = t / per_row, e = t % per_row;
+        uint which = e / (p.nh * half_), h = (e / half_) % p.nh, i = e % half_;
+        uint c = (uint(POS.v[r]) * half_ + i) * 2u;
+        float co = CS.v[c], si = CS.v[c + 1u];
+        uint base = r * p.nh * p.hd + h * p.hd;
+        F32Buf V = F32Buf(which == 0u ? p.q : p.k);
+        float v0 = V.v[base + i], v1 = V.v[base + i + half_];
+        V.v[base + i] = v0 * co - v1 * si;
+        V.v[base + i + half_] = v0 * si + v1 * co;
+    }
+}

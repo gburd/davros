@@ -1,0 +1,118 @@
+#version 450
+// Encoders (2026-11-25): bidirectional attention over the rows of one
+// step, one workgroup per (block of QB query rows, head), blocks blk0 on
+// (the host splits a long step's blocks over several submits). q, k, v and out
+// are [n][nh * HD] f32. Query row i sees key row j when lo[i] <= j < hi[i]
+// (its own sequence) and, with half_window > 0, |i - j| <= half_window
+// (ModernBERT's windowed layers). A block walks the union of its rows'
+// key ranges in tiles of TK keys staged in shared memory, each row keeping
+// an online softmax (running max, correction, sum) in f32; keys outside a
+// row's range weigh 0. HD (a spec constant) is a multiple of 4, at most
+// 128.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;                      // LOCAL = 256
+layout(constant_id = 1) const uint HD = 64;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, k, v, out_, lo, hi;
+    uint n, nh, half_window, blk0;
+    float scale;
+} p;
+#define QB 16u
+#define TK 32u
+#define NEG (-3.402823e38)
+const uint H4 = HD / 4u;
+const uint NO = (QB * H4 + LOCAL - 1u) / LOCAL;   // output vec4s per thread
+const uint SPT = QB * TK / LOCAL;                 // scores per thread
+shared vec4 Qs[QB * H4];
+shared vec4 Ks[H4 * TK];            // [d4][t]
+shared vec4 Vs[TK * H4];            // [t][d4]
+shared float S[QB * TK];
+shared float Ms[QB], Cs[QB], Ls[QB];
+shared int R0[QB], R1[QB];
+shared int U0, U1;
+
+void main() {
+    uint i0 = (p.blk0 + gl_WorkGroupID.x) * QB, h = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
+    uint nr = min(QB, p.n - i0), dim = p.nh * HD;
+    I32Buf LO = I32Buf(p.lo), HI = I32Buf(p.hi);
+    // Step 1: each row's key range, their union, the block's queries.
+    if (lid < QB) {
+        int a = 0, b = 0;
+        if (lid < nr) {
+            int i = int(i0 + lid);
+            a = LO.v[i]; b = HI.v[i];
+            if (p.half_window > 0u) { a = max(a, i - int(p.half_window)); b = min(b, i + int(p.half_window) + 1); }
+        }
+        R0[lid] = a; R1[lid] = b;
+        Ms[lid] = NEG; Ls[lid] = 0.0;
+    }
+    for (uint e = lid; e < QB * H4; e += LOCAL) {
+        uint i = e / H4, d = e % H4;
+        Qs[e] = i < nr ? V4Buf(p.q + (uint64_t(i0 + i) * dim + h * HD) * 4ul).v[d] * p.scale : vec4(0.0);
+    }
+    barrier();
+    if (lid == 0u) {
+        int a = R0[0], b = R1[0];
+        for (uint i = 1u; i < nr; i++) { a = min(a, R0[i]); b = max(b, R1[i]); }
+        U0 = a; U1 = b;
+    }
+    vec4 acc[NO];
+    [[unroll]] for (uint k = 0; k < NO; k++) acc[k] = vec4(0.0);
+    barrier();
+    uint st = lid % TK, si = lid / TK;
+    // Step 2: the key tiles.
+    for (int t0 = U0; t0 < U1; t0 += int(TK)) {
+        uint nt = min(TK, uint(U1 - t0));
+        for (uint e = lid; e < H4 * TK; e += LOCAL) {
+            uint d = e / TK, t = e % TK;
+            Ks[e] = t < nt ? V4Buf(p.k + (uint64_t(uint(t0) + t) * dim + h * HD) * 4ul).v[d] : vec4(0.0);
+            uint t2 = e / H4, d2 = e % H4;
+            Vs[e] = t2 < nt ? V4Buf(p.v + (uint64_t(uint(t0) + t2) * dim + h * HD) * 4ul).v[d2] : vec4(0.0);
+        }
+        barrier();
+        [[unroll]] for (uint k = 0; k < SPT; k++) {
+            uint i = si + k * (LOCAL / TK);
+            int j = t0 + int(st);
+            float s = 0.0;
+            [[unroll]] for (uint d = 0; d < H4; d++) s += dot(Qs[i * H4 + d], Ks[d * TK + st]);
+            S[i * TK + st] = st < nt && j >= R0[i] && j < R1[i] ? s : NEG;
+        }
+        barrier();
+        if (lid < QB) {
+            float mx = Ms[lid];
+            for (uint t = 0; t < TK; t++) mx = max(mx, S[lid * TK + t]);
+            Cs[lid] = mx == NEG ? 1.0 : exp(Ms[lid] - mx);
+            Ms[lid] = mx;
+        }
+        barrier();
+        [[unroll]] for (uint k = 0; k < SPT; k++) {
+            uint i = si + k * (LOCAL / TK);
+            float s = S[i * TK + st];
+            S[i * TK + st] = s == NEG ? 0.0 : exp(s - Ms[i]);
+        }
+        barrier();
+        if (lid < QB) {
+            float ls = 0.0;
+            for (uint t = 0; t < TK; t++) ls += S[lid * TK + t];
+            Ls[lid] = Ls[lid] * Cs[lid] + ls;
+        }
+        [[unroll]] for (uint k = 0; k < NO; k++) {
+            uint e = lid + k * LOCAL;
+            if (e < QB * H4) {
+                uint i = e / H4, d = e % H4;
+                vec4 a = acc[k] * Cs[i];
+                for (uint t = 0; t < TK; t++) a += S[i * TK + t] * Vs[t * H4 + d];
+                acc[k] = a;
+            }
+        }
+        barrier();
+    }
+    // Step 3: normalize and store.
+    [[unroll]] for (uint k = 0; k < NO; k++) {
+        uint e = lid + k * LOCAL;
+        if (e < QB * H4) {
+            uint i = e / H4, d = e % H4;
+            if (i < nr) V4Buf(p.out_ + (uint64_t(i0 + i) * dim + h * HD) * 4ul).v[d] = Ls[i] > 0.0 ? acc[k] / Ls[i] : vec4(0.0);
+        }
+    }
+}

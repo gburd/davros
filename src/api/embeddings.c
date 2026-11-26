@@ -162,7 +162,7 @@ void api_embeddings_run(EngineJob *job, ApiContext *ctx) {
     engine_job_limit_run(job, ej->step_timeout_s);
     ej->err = embed_ids_batch(ctx->cfg, ctx->weights, ctx->moe_cfg, ctx->run_state,
                               (const int *const *)ej->ids, ej->lens, ej->n, ej->vecs, ctx->tp,
-                              job_aborted, job);
+                              job_aborted, job, &ctx->enc_dev);
     /* A pass the poll cut short says why; one that finished keeps its result. */
     if (ej->err != TN_OK) ej->stopped = engine_job_should_stop(job);
     /* The decoder path overwrote the KV the prefix cache describes. */

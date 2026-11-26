@@ -214,6 +214,7 @@ static const DvBackendOps g_cpu_ops = {
     cpu_supported, cpu_part_create, cpu_part_free, cpu_part_memory, cpu_kv_bytes_per_pos,
     cpu_begin, cpu_end, cpu_set_attention, cpu_attention, cpu_busy, cpu_same_kernel_rows,
     cpu_device_driver, cpu_device_host_memory, cpu_device_free,
+    NULL, NULL, NULL, NULL,   /* encoders: the CPU pass (transformer/encoder.c) */
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

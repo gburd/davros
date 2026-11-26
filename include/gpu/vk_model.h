@@ -36,6 +36,8 @@ typedef struct VkModel VkModel;
  * the first vk_model_create: by the module's entry, or by a test that links
  * the objects. host must outlive every model. */
 void vk_model_set_host(const DvHost *host);
+/* The helpers vk_model_set_host was given (NULL before). */
+const DvHost *vk_model_host(void);
 
 /* Q4_K rows in the loader's x8-interleaved layout (TnQ4KX8Block, groups
  * of 8 rows, math/matmul_q4k_x8.h) back into GGUF Q4_K blocks, 144 bytes
@@ -54,6 +56,14 @@ int vk_q8_0_source_type(int weight_type);
  * dequantizer (vk_model_set_host first). Returns 0, or -1 for another type
  * or out of memory. The upload uses it; the tests too. */
 int vk_to_q8_0(unsigned char *dst, const void *src, int gguf_type, int n, int d);
+
+/* One n x d projection of loader type weight_type (a WEIGHT_TYPE_*: F32,
+ * F16, Q8_0, Q4_K, Q6_K, or a vk_q8_0_source_type) in the shaders' layout,
+ * as the decoder's upload makes it (the encoder's too, gpu/vk_encoder.h):
+ * *wt gets the matmul shaders' weight type (0 F32, 1 F16, 2 Q8_0, 3 Q4_K,
+ * 4 Q6_K) and *total the buffer's bytes added. NULL for another type
+ * (trellis) or out of device memory. */
+VkBuf *vk_weight_upload(VkCtx *vk, const void *src, int weight_type, int n, int d, int *wt, size_t *total);
 
 /* NULL when the model can be run on the device, else the reason. */
 const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc);

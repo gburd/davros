@@ -44,7 +44,7 @@
  * layout or meaning; a module built for another ABI is refused. The model
  * structs the ops read (Config, TransformerWeights, MoEConfig) change
  * far more often than anyone would bump this: DvBuild covers them. */
-#define DV_BACKEND_ABI 8
+#define DV_BACKEND_ABI 9
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -65,6 +65,8 @@
 
 typedef struct DvDevice DvDevice;   /* an opened device (backend-private) */
 typedef struct DvPart   DvPart;     /* one model layer range on a device (backend-private) */
+typedef struct DvEnc    DvEnc;      /* an encoder model's layers on a device (backend-private) */
+struct EncoderWeights;              /* transformer/encoder.h */
 
 /* What a binary or module was built against (DV_BUILD_THIS). A module reads
  * the host's model structs directly, so it runs only with the build it came
@@ -131,7 +133,23 @@ typedef struct {
 
 typedef enum { DV_ATTN_HEAD = 0, DV_ATTN_GQA = 1 } DvAttention;
 
+/* One run of an encoder's layers (enc_run, ABI 9): rows x [n][dim] of
+ * several sequences one after the other, run through layers [l0, l1) of
+ * the encoder (head 0) or of the decision head's blocks (head 1) in
+ * place. Row r attends to rows [lo[r], hi[r]) (its own sequence) and, on
+ * a windowed layer, only to those within the window; pos[r] is its
+ * position within its sequence (RoPE). aborted (NULL: never) is polled
+ * between the device's submits; it must be thread-safe and sticky. */
 typedef struct {
+    int          n;
+    float       *x;
+    const int   *lo, *hi, *pos;
+    int          head, l0, l1;
+    int        (*aborted)(void *arg);
+    void        *abort_arg;
+} DvEncStep;
+
+typedef struct DvBackendOps {
     uint32_t    size;             /* sizeof(DvBackendOps) */
     uint32_t    abi;              /* DV_BACKEND_ABI */
     const char *name;             /* "cpu", "vulkan" */
@@ -199,6 +217,18 @@ typedef struct {
      * cudaMemGetInfo; host RAM for the CPU), 0 when it cannot say: what a
      * caller sizes a part by before it creates it. ABI 8. */
     size_t      (*device_free)(const DvDevice *d);
+
+    /* Encoder models (ABI 9; NULL where the backend runs none): the
+     * layers of ew (encoder and decision head) uploaded to the device.
+     * NULL with the reason in err; ew must outlive it. Scratch grows with
+     * the longest run. */
+    DvEnc      *(*enc_create)(DvDevice *d, const struct EncoderWeights *ew, char *err, size_t err_cap);
+    void        (*enc_free)(DvEnc *e);
+    size_t      (*enc_memory)(const DvEnc *e);   /* device bytes it holds */
+    /* Runs s's layers and waits for them. Returns 0 (s->x holds the
+     * result), 1 when s->aborted stopped it, or -1 on a device error or
+     * out of device memory; s->x is unchanged unless it returns 0. */
+    int         (*enc_run)(DvEnc *e, const DvEncStep *s);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)

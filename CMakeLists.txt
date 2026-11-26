@@ -532,6 +532,7 @@ set(API_SOURCES
 set(GPU_SOURCES
     src/gpu/vk.c
     src/gpu/vk_model.c
+    src/gpu/vk_encoder.c
     src/gpu/vk_backend.c
 )
 
@@ -875,7 +876,7 @@ if(ENABLE_TESTS)
     # The Vulkan tests drive vk/vk_model directly: they link the module's
     # sources and libvulkan (without DAVROS_VULKAN they build and skip).
     if(DAVROS_VULKAN)
-        foreach(VK_TEST test_vk_model test_vk_ops test_vk_prefill)
+        foreach(VK_TEST test_vk_model test_vk_ops test_vk_prefill test_vk_encoder)
             target_sources(${VK_TEST} PRIVATE ${VK_MODULE_SOURCES})
             target_compile_definitions(${VK_TEST} PRIVATE DAVROS_HAS_VULKAN)
             target_include_directories(${VK_TEST} PRIVATE ${VK_SHADERS_INC})
