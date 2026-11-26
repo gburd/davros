@@ -567,16 +567,37 @@ static int cache_hit(const char *out, const FitKey *k) {
     return 1;
 }
 
-/* Where the measurement of a source goes: next to the source (a file
- * beside a GGUF, a file inside a Hugging Face directory), named by the
- * source's identity, the code family, the importance matrix, the text and
- * FIT_QUANT_VERSION, so another text or quantizer version measures afresh.
- * When the source's directory is not writable, the fit cache directory.
- * The text's id is 0 for the lookup --fit makes (any text). */
-static void measure_name(char *out, size_t cap, const char *dir, uint64_t src_id,
-                         const char *codes, uint64_t imat_id) {
-    snprintf(out, cap, "%s/davros-sens-%016llx-%s-%016llx-v%d.json", dir,
-             (unsigned long long)src_id, codes, (unsigned long long)imat_id, FIT_QUANT_VERSION);
+/* What a measurement file depends on, all of it in the file's name: the
+ * source's identity, the code family, the importance matrix, the
+ * calibration text's content and how much of it was run (--ppl-ctx,
+ * --ppl-chunks), and FIT_MEASURE_VERSION.  Another text or chunk count is
+ * another file, so a run never resumes, or reports complete, a measurement
+ * of something else. */
+typedef struct {
+    uint64_t src_id, imat_id, text_id;
+    const char *codes;
+    int n_ctx, n_chunks;
+} MeasureKey;
+
+/* The part of the name --fit matches on: any text, any chunks. */
+static void measure_prefix(char *out, size_t cap, const MeasureKey *mk) {
+    snprintf(out, cap, "davros-sens-%016llx-%s-%016llx-", (unsigned long long)mk->src_id,
+             mk->codes, (unsigned long long)mk->imat_id);
+}
+
+static void measure_suffix(char *out, size_t cap) {
+    snprintf(out, cap, "-m%d.json", FIT_MEASURE_VERSION);
+}
+
+/* Where the measurement mk goes in dir: next to the source (a file beside
+ * a GGUF, a file inside a Hugging Face directory), or the fit cache
+ * directory when the source's is not writable. */
+static void measure_name(char *out, size_t cap, const char *dir, const MeasureKey *mk) {
+    char pre[160], suf[32];
+    measure_prefix(pre, sizeof(pre), mk);
+    measure_suffix(suf, sizeof(suf));
+    snprintf(out, cap, "%s/%s%016llx-%dx%d%s", dir, pre, (unsigned long long)mk->text_id,
+             mk->n_chunks, mk->n_ctx, suf);
 }
 
 /* The directory a measurement of path lives in: path itself for a Hugging
@@ -603,20 +624,46 @@ static int dir_writable(const char *dir) {
     return 1;
 }
 
-/* A complete measurement of the source for --fit: in the source's
- * directory, else the cache.  "Complete" is a file without the .partial
- * suffix: fit_measure_mode renames it when the last item is in. */
-static int measured_path(const CliArgs *a, const char *cache, uint64_t src_id, uint64_t imat_id,
-                         const char *codes, char *out, size_t cap) {
-    char dir[1024];
-    source_dir(a->model_path, dir, sizeof(dir));
-    const char *dirs[2] = { dir, cache };
-    for (int i = 0; i < 2; i++) {
-        if (!dirs[i]) continue;
-        measure_name(out, cap, dirs[i], src_id, codes, imat_id);
-        if (file_exists(out)) return 0;
+/* The newest file of dir whose name starts with pre and ends with suf, if
+ * it is newer than *mtime: its path into out, its time into *mtime. */
+static void newest_in(const char *dir, const char *pre, const char *suf, char *out, size_t cap,
+                      int64_t *mtime) {
+    xtc_fs_dir_t *d = NULL;
+    if (!dir || xtc_fs_dir_open(dir, &d) != XTC_OK) return;
+    const size_t lp = strlen(pre), ls = strlen(suf);
+    const char *name;
+    while (xtc_fs_dir_next(d, &name) == XTC_OK && name) {
+        const size_t len = strlen(name);
+        if (len < lp + ls || strncmp(name, pre, lp) != 0 || strcmp(name + len - ls, suf) != 0)
+            continue;
+        char path[1400];
+        xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+        snprintf(path, sizeof(path), "%s/%s", dir, name);
+        if (xtc_fs_stat(path, &st) != XTC_OK || st.is_dir || st.bytes <= 0 ||
+            st.mtime_ns <= *mtime)
+            continue;
+        *mtime = st.mtime_ns;
+        snprintf(out, cap, "%s", path);
     }
-    return -1;
+    xtc_fs_dir_close(d);
+}
+
+/* The measurement --fit plans from: the newest complete --fit-measure file
+ * of the source, code family and importance matrix, on any text, in the
+ * source's directory or the cache.  "Complete" is a file without the
+ * .partial suffix: fit_measure_mode renames it when the last item is in.
+ * 0 with its path in out, or -1 when there is none. */
+static int measured_path(const CliArgs *a, const char *cache, const MeasureKey *mk, char *out,
+                         size_t cap) {
+    char dir[1024], pre[160], suf[32];
+    source_dir(a->model_path, dir, sizeof(dir));
+    measure_prefix(pre, sizeof(pre), mk);
+    measure_suffix(suf, sizeof(suf));
+    int64_t mtime = INT64_MIN;
+    out[0] = '\0';
+    newest_in(dir, pre, suf, out, cap, &mtime);
+    newest_in(cache, pre, suf, out, cap, &mtime);
+    return out[0] ? 0 : -1;
 }
 
 int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
@@ -648,8 +695,8 @@ int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
     /* A --fit-measure file of the source changes the plan: its content is
      * part of the key, as --fit-sens's is. */
     char meas[1400];
-    const int have_m = measured_path(a, dir, k.src_id, k.imatrix_id, k.codes, meas,
-                                     sizeof(meas)) == 0;
+    const MeasureKey mk = { k.src_id, k.imatrix_id, 0, k.codes, 0, 0 };
+    const int have_m = measured_path(a, dir, &mk, meas, sizeof(meas)) == 0;
     k.sens_id ^= have_m ? file_id(meas) * 0x9e3779b97f4a7c15ull : 0;
     /* --fit-calib changes a trellis plan's bytes. */
     k.imatrix_id ^= a->fit_calib ? file_id(a->fit_calib) * 0xc2b2ae3d27d4eb4full : 0;
@@ -765,8 +812,11 @@ int fit_measure_mode(CliArgs *a, ThreadPool *tp) {
     if (imatrix_path(a, cache, k.src_id, imat, sizeof(imat), tp) != 0 || imat_load(&im, imat) != 0)
         goto done;
     source_dir(a->model_path, dir, sizeof(dir));
-    measure_name(out, sizeof(out), dir_writable(dir) ? dir : cache, k.src_id, k.codes,
-                 file_id(a->fit_imatrix));
+    const int n_ctx = a->ppl_ctx > 0 ? a->ppl_ctx : 512;
+    const int n_chunks = a->ppl_chunks > 0 ? a->ppl_chunks : 2;
+    const MeasureKey mk = { k.src_id, file_id(a->fit_imatrix), file_id(a->fit_measure), k.codes,
+                            n_ctx, n_chunks };
+    measure_name(out, sizeof(out), dir_writable(dir) ? dir : cache, &mk);
     snprintf(partial, sizeof(partial), "%s.partial", out);
     if (file_exists(out)) {
         printf("[fit-measure] %s is complete\n", out);
@@ -776,13 +826,11 @@ int fit_measure_mode(CliArgs *a, ThreadPool *tp) {
     if (fit_measure_load(&set, partial) == 0)
         printf("[fit-measure] resuming %s: %d records\n", partial, set.n);
     printf("[fit-measure] loading %s\n", a->model_path);
-    const int n_ctx = a->ppl_ctx > 0 ? a->ppl_ctx : 512;
     if (load_gguf_model(&lm, a->model_path, false, n_ctx, tp, false) != TN_OK) goto done;
     loaded = 1;
     FitMeasureSource src;
     memset(&src, 0, sizeof(src));
-    if (measure_tokens(&lm, a->fit_measure, n_ctx, a->ppl_chunks > 0 ? a->ppl_chunks : 2, &toks,
-                       &src.n_chunks, &src.bos) != 0)
+    if (measure_tokens(&lm, a->fit_measure, n_ctx, n_chunks, &toks, &src.n_chunks, &src.bos) != 0)
         goto done;
     src.cfg = &lm.config;
     src.w = &lm.weights;

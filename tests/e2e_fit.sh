@@ -18,7 +18,8 @@
 #     another cache file, and runs;
 #   - --fit-measure on a copy of the source writes its measurement next to it; a run
 #     killed partway resumes from its .partial file and measures only the rest; --fit
-#     then plans from it (sensitivity "measured+proxy") and answers Paris;
+#     then plans from it (sensitivity "measured+proxy") and answers Paris; another
+#     calibration text starts a measurement of its own;
 #   - a budget below the smallest plan, a quantized source and a bad size are
 #     refused with a message, and no file is left in the cache.
 # Usage: tests/e2e_fit.sh <hf-dir> <quantized.gguf>
@@ -238,6 +239,25 @@ grep -q "resuming" "$TMP/meas2.log" && grep -q "\[fit-measure\] wrote" "$TMP/mea
     [ -n "$(find "$MS" -name 'davros-sens-*.json')" ] && [ -z "$(find "$MS" -name '*.partial')" ] &&
     pass "the resumed run measures the rest ($total items) and completes the file" ||
     fail "the resumed run completes ($(grep -E 'resuming|wrote|Error' "$TMP/meas2.log" | head -3))"
+# Another text is another measurement: it neither reports the first one complete nor
+# resumes it, and the same text still does.
+mrun > "$TMP/meas-same.log" 2>&1
+for _ in $(seq 1 40); do echo "Snow fell on the mountain pass, and the travellers waited by the fire."; done \
+    > "$TMP/mcalib2.txt"
+"$BIN" --model "$MS" --fit-measure "$TMP/mcalib2.txt" --ppl-ctx 64 --ppl-chunks 1 \
+    --fit-cache "$TMP/mcache" --threads 4 --no-update-check > "$TMP/meas4.log" 2>&1 &
+mpid=$!
+for _ in $(seq 1 600); do
+    grep -q "^\[fit-measure\] 1/" "$TMP/meas4.log" 2>/dev/null && break
+    kill -0 "$mpid" 2>/dev/null || break
+    sleep 0.2
+done
+kill -KILL "$mpid" 2>/dev/null; wait "$mpid" 2>/dev/null
+grep -q "is complete" "$TMP/meas-same.log" && ! grep -q -E "is complete|resuming" "$TMP/meas4.log" &&
+    grep -q "^\[fit-measure\] 1/" "$TMP/meas4.log" &&
+    [ "$(find "$MS" -name 'davros-sens-*.json.partial' | wc -l)" -eq 1 ] &&
+    pass "another text starts a measurement of its own" ||
+    fail "another text starts its own measurement ($(grep -E 'complete|resuming|Error' "$TMP/meas4.log" | head -2))"
 tm=$(timeout 600 "$BIN" --model "$MS" --fit "$B1" --fit-target disk --fit-cache "$TMP/mcache" \
         --prompt "What is the capital of France?" --max-tokens 12 --temperature 0 --threads 4 \
         --no-update-check 2> /dev/null | tee "$TMP/meas3.log" | sed -n '/^KV cache:/,/^\[gen\]/p')

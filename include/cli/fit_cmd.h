@@ -40,9 +40,9 @@ int fit_cmd_prepare(CliArgs *args, ThreadPool *tp);
 
 /* --fit-measure <text>: measures every tensor of the high-precision
  * --model (quant/fit_measure.h) and writes the measurement next to the
- * source (davros-sens-<source>-<codes>-<imatrix>-v<version>.json), where
- * --fit finds it; a stopped run resumes from its .partial file.  The
- * process exit code. */
+ * source (davros-sens-<source>-<codes>-<imatrix>-<text>-<chunks>x<ctx>-
+ * m<version>.json), where --fit finds it; a stopped run with the same text
+ * and chunks resumes from its .partial file.  The process exit code. */
 int fit_measure_mode(CliArgs *args, ThreadPool *tp);
 
 /* --fit-show <file> as a command (argv[1]); the exit code.  quantize_cmd-

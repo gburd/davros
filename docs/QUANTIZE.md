@@ -217,15 +217,18 @@ the KL floor (the KL of a rerun with nothing quantized; it is 0 to rounding
 on the CPU) and its progress.
 
 The result is a measurement file in LookAtMyQuant's record format
-(`davros-sens-<source>-<codes>-<imatrix>-v<version>.json`) next to the
-source (inside a Hugging Face directory, beside a GGUF), or in `--fit-cache`
-when that directory is not writable. It is written after every tensor as a
-`.partial` file: a run that is stopped resumes from it and measures only the
-tensors left, and the file is renamed when complete. `--fit` uses a complete
-file of its source, code family and importance matrix for the tensors it
-covers (the embedding, the head and shared experts keep the proxy) and says
-so in its log; the file's content is part of the cache key, so a new
-measurement makes a new plan. A file can also be given to `--fit-sens`.
+(`davros-sens-<source>-<codes>-<imatrix>-<text>-<chunks>x<ctx>-m<version>.json`,
+the text by its content) next to the source (inside a Hugging Face
+directory, beside a GGUF), or in `--fit-cache` when that directory is not
+writable. It is written after every tensor as a `.partial` file: a run that
+is stopped resumes from it and measures only the tensors left, and the file
+is renamed when complete. Another text, `--ppl-chunks` or `--ppl-ctx` is
+another file, measured from the start. `--fit` uses the newest complete
+file of its source, code family and importance matrix, on any text, for the
+tensors it covers (the embedding, the head and shared experts keep the
+proxy) and says so in its log; the file's content is part of the cache key,
+so a new measurement makes a new plan. A file can also be given to
+`--fit-sens`.
 
 Measured quality against llama.cpp's stock mixes at the same file size:
 `docs/reports/fit-2026-11-23.md`; `--fit-measure`, MoE sources and `--fit-calib`:

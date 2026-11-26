@@ -45,6 +45,13 @@
 
 #include <stdatomic.h>
 
+/* Bump when the quantizers or the forward pass change what a measurement
+ * holds: measurement files carry it in their name (cli/fit_cmd.c), so old
+ * ones stop matching.  It is not FIT_QUANT_VERSION, which also moves with
+ * the planner and the floors: a measurement takes hours, and a planner
+ * change leaves it valid. */
+#define FIT_MEASURE_VERSION 1
+
 /* The model to measure, as loaded from its source (BF16/F16/F32), and the
  * calibration text.  Borrowed. */
 typedef struct {
