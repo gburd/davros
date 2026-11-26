@@ -445,8 +445,11 @@ static void test_get_free_ram(void) {
   TEST_ASSERT(ram > 0, "tn_get_free_ram returns positive on Linux");
   /* Sanity: should be at least 100 MB on any reasonable system */
   TEST_ASSERT(ram > 100 * 1024 * 1024, "at least 100MB available");
+  /* The two reads take MemAvailable at different instants, and it moves
+   * between them (1 run in 40 on a busy host failed an exact ram <= host),
+   * so allow 5%; test_cgroup_mem_room checks the min() on fixtures. */
   tn_i64 host = tn_get_host_free_ram();
-  TEST_ASSERT(host > 0 && ram <= host, "free RAM never exceeds the host's");
+  TEST_ASSERT(host > 0 && ram <= host + host / 20, "free RAM does not exceed the host's");
 #if defined(__FreeBSD__)
   /* FreeBSD (2026-11-25): free RAM comes from the vm.stats free, inactive
    * and laundry page counts, and is never all of physical memory, which a
