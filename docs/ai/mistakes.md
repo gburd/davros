@@ -95,6 +95,19 @@
   `tools/rvv_vlen_check.c` under an x86-hosted qemu (Bianbu's riscv64 qemu-user 10.2.1
   miscomputes e8 mf2 ops).
 
+### 2026-11-25 — tn_get_free_ram returned all of physical memory on FreeBSD
+
+- On nuc (FreeBSD 15.1, 34 GB) `tn_get_free_ram` read no /proc/meminfo, found no
+  `_SC_AVPHYS_PAGES`, and fell through to `_SC_PHYS_PAGES` * page size: 34 GB free whatever was
+  in use. Every budget built on it (the KV context at load, `--fit auto`, the placement's CPU
+  part KV) assumed the whole machine. Found while nuc dropped off the network during
+  `--placement auto` starts at `--parallel 16` (wip/w5-place); whether this caused that is not
+  confirmed.
+- Fix: on FreeBSD sum `vm.stats.vm.v_free_count`, `v_inactive_count` and `v_laundry_count`;
+  test_kv_cache checks on FreeBSD that the counter reads and that free RAM is below physical RAM.
+- Lesson: a fallback that reports a total as "free" is worse than an error; check what each
+  platform's branch returns, not only that it compiles.
+
 ### 2026-11-25 — the FA2 prompt attention broke every Volta (sm_70) build
 
 - wip/w5-cudaver: a PTX-only build for compute 7.0 (CUDA 12.9; CUDA 13 dropped Volta) failed

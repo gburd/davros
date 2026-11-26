@@ -19,6 +19,12 @@
 #include "memory/aligned_alloc.h"
 #include "test_harness.h"
 
+#if defined(__FreeBSD__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+#endif
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -434,6 +440,19 @@ static void test_get_free_ram(void) {
   TEST_ASSERT(ram > 0, "tn_get_free_ram returns positive on Linux");
   /* Sanity: should be at least 100 MB on any reasonable system */
   TEST_ASSERT(ram > 100 * 1024 * 1024, "at least 100MB available");
+#if defined(__FreeBSD__)
+  /* FreeBSD (2026-11-25): free RAM comes from the vm.stats free, inactive
+   * and laundry page counts, and is never all of physical memory, which a
+   * running system with a kernel, wired pages and this process cannot
+   * have free. Before the fix it returned _SC_PHYS_PAGES * page size, and
+   * the second assertion failed. */
+  long long phys = (long long)sysconf(_SC_PHYS_PAGES) * (long long)sysconf(_SC_PAGESIZE);
+  unsigned int fc = 0;
+  size_t len = sizeof(fc);
+  TEST_ASSERT(sysctlbyname("vm.stats.vm.v_free_count", &fc, &len, NULL, 0) == 0 && fc > 0,
+              "vm.stats.vm.v_free_count reads");
+  TEST_ASSERT(ram < phys, "FreeBSD: free RAM is less than physical RAM");
+#endif
 }
 
 /* ================================================================

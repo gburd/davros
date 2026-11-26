@@ -10,6 +10,10 @@
 #if TN_POSIX
 #include <unistd.h>
 #endif
+#if defined(__FreeBSD__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#endif
 
 #if TN_WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -87,6 +91,25 @@ tn_i64 tn_get_free_ram(void) {
     }
     fclose(f);
   }
+#if defined(__FreeBSD__)
+  /* FreeBSD has no /proc/meminfo and no _SC_AVPHYS_PAGES, so the fallback
+   * below reported all of RAM as free (2026-11-25, FreeBSD 15.1: 8356000
+   * pages, 34 GB). Free, inactive and laundry pages are what the kernel
+   * hands to a new allocation, as MemAvailable counts. */
+  {
+    static const char *const names[3] = { "vm.stats.vm.v_free_count", "vm.stats.vm.v_inactive_count",
+                                          "vm.stats.vm.v_laundry_count" };
+    tn_i64 pages_avail = 0;
+    int got = 0;
+    for (int i = 0; i < 3; i++) {
+      unsigned int v = 0;   /* the vm.stats counters are u_int */
+      size_t len = sizeof(v);
+      if (sysctlbyname(names[i], &v, &len, NULL, 0) == 0) { pages_avail += (tn_i64)v; got++; }
+    }
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (got > 0 && page_size > 0) return pages_avail * (tn_i64)page_size;
+  }
+#endif
   /* Fallback: use page count * page size.
    * _SC_AVPHYS_PAGES (free pages) is Linux/glibc; on macOS use _SC_PHYS_PAGES
    * (total) as a conservative over-estimate — the vm_stat path above is the
