@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-26 — w5-fit review fixes: expert prior, Q2_K/Q3_K embeddings, measurement names (wip/w5-fit)
+
+- What: `fit_proxy_prior()` matches `_exps`/`_shexp` names (279e00c2); the generic loader decodes
+  Q2_K/Q3_K token embeddings and `--fit` may plan them for an untied embedding (9dd09326);
+  `--fit-measure` files are named by source, codes, imatrix, text, chunks x ctx and
+  FIT_MEASURE_VERSION 1, and `--fit` takes the newest (4011facb); `--fit-sens` labels davros's
+  own files "measured+proxy", the floor survives a resume with nothing left, the dead abort field
+  is gone (8ab58300); the reference pass is sized with `tn_size_mul*` and checked against free
+  RAM, only names `slot_of()` maps are measured, Phi-3's fused ffn_up keeps the proxy (97c056a8);
+  `--fit-calib` only for trellis plans, refused on MoE, warns on a short text, `davros.fit.ldlq`
+  for `/v1/config` (cdf52635). Report re-scored. FIT_QUANT_VERSION stays 7.
+- Why: review `/scratch/davros/reviews/w5-fit.md` (F1-F3, items 4-9).
+- Verified: Qwen3-MOE-4x0.6B now beats llama.cpp's mixes at Q4_K_M/Q3_K_M/Q2_K size (KL 0.0541,
+  0.2318, 0.7175 against 0.0613, 0.2351, 0.7760); TinyMixtral fits all below stock; e2e_fit 27/27,
+  test_fit 98/98, test_fit_measure 31/31, test_gguf_loader_checks 176/176; t4 matrix.
+
 ### 2026-11-26 — --fit-measure, MoE sources in --fit, per-expert imatrix, --fit-calib (wip/w5-fit, ROADMAP 5.12, 5.17)
 
 - What: `quant/fit_measure.c` (`--fit-measure`): LookAtMyQuant's per-tensor KL protocol on the

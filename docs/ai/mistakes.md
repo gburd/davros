@@ -5,6 +5,34 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-26.
 
+### 2026-11-26 — MoE expert tensors took attn_k's prior; the test computed its answer with the same code
+
+- Review of wip/w5-fit (F1): `fit_proxy_prior()` found a tensor's role with `strstr(name,
+  ".ffn_down.")`; `blk.N.ffn_down_exps.weight` and `*_shexp` names contain no role string, so
+  every MoE expert got `k_role_prior_other` (attn_k's 0.0213) instead of 0.044-0.070. The
+  knapsack starved the experts: Qwen3-MOE-4x0.6B lost to llama.cpp's Q4_K_M and Q3_K_M mixes,
+  and the report blamed the token embedding. test_moe_items built its expected loss through
+  `fit_proxy_prior_of()` itself, so it agreed with the bug.
+- Fix (279e00c2): the match takes `.<role>_exps.` and `.<role>_shexp.`; test_proxy_rel compares
+  the expert names' prior with the dense names' directly. Qwen3-MoE then beats the stock mixes
+  at all three sizes (with 9dd09326's embedding change at Q2_K).
+- Prevention: a test's expected value must not come from the function under test; compare
+  against a constant or a second, independent route (here: the dense name's prior). When a
+  measurement disagrees with expectations, check the inputs the planner saw (`--fit-show` per
+  role) before writing the explanation.
+
+### 2026-11-26 — davros refused Q2_K and Q3_K token embeddings, its own --quantize output included
+
+- The generic loader's embedding switch (gguf_loader.c) decoded Q4_K, Q5_K, Q6_K, Q8_0 and
+  Q4_0..Q5_1 only, while `tensor_decode_f32` (qwen3moe, deepseek2) also read Q2_K and Q3_K.
+  llama.cpp's Q2_K and Q3_K_M mixes give an untied embedding those types, so davros refused
+  those files, its own `--quantize --type Q2_K`/`Q3_K_M` of TinyMixtral-4x248M included; and
+  `--fit` kept an untied embedding at Q4_K or more to stay readable.
+- Fix (9dd09326): the switch decodes both, `embd_type_ok()` offers both, the untied floor goes.
+  test_k_quant_embedding_loads; e2e_quantize's MoE leg loads its own Q2_K file.
+- Prevention: when `--quantize` gains a type mix, load each mix's output in the e2e, not only
+  the types the default mix uses; two decode tables for one job (embedding switch,
+  `tensor_decode_f32`) drift: use the shared one.
 ### 2026-11-26 — the stable placement rule paired drags and steps from different rounds
 
 - `placement_pick_stable` (wip/w5-place) took each step time and each drag at its least over the

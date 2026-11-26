@@ -70,38 +70,65 @@ stock mix at the same bytes. (BF16: PPL 14.498 on these 20 chunks.)
 `--fit` now plans a layer's routed experts as one item per projection (the stacked tensor has one
 type), its gate and up experts as one choice (davros refuses a layer whose two differ), keeps the
 router F32 and a shared expert at least Q6_K, and weighs each expert's error by its share of the
-routed rows in the per-expert imatrix.
+routed rows in the per-expert imatrix. The expert tensors take the prior of the projection they
+hold (`ffn_down_exps` that of `ffn_down`), and an untied token embedding may go down to Q2_K,
+as in llama.cpp's Q2_K and Q3_K_M mixes.
+
+The tables below are scored after two fixes from the branch's review. Before them, the proxy
+gave every expert tensor attn_k's prior (`fit_proxy_prior()` did not recognise the `_exps` and
+`_shexp` names), which rated the experts' loss 1.9 to 3.3 times too low against attention, and
+`--fit` kept an untied embedding at Q4_K or more (the generic loader did not read a Q2_K or Q3_K
+embedding). The "before" columns are the numbers this branch first reported.
 
 **TinyMixtral-4x248M** (Isotonic/TinyMixtral-4x248M-MoE, Apache-2.0; 4 experts, top-2, 12 layers,
 F32). It is a merge of four small models, with PPL 1164 on wikitext: KL is the measure here.
-40 chunks:
+40 chunks; bold marks the best of the current columns:
 
-| size | stock mix | --fit (proxy) | --fit (measured) |
-|---|---|---|---|
-| Q4_K_M 430.1 MB | 0.02369 | 0.01654 | **0.01331** |
-| Q3_K_M 343.9 MB | 0.04792 | **0.03548** | 0.03792 |
-| Q2_K 269.6 MB | 0.16248 | 0.12100 | **0.10442** |
+| size | stock mix | --fit (proxy), before | --fit (proxy) | --fit (measured) |
+|---|---|---|---|---|
+| Q4_K_M 430.1 MB | 0.02369 | 0.01654 | 0.01526 | **0.01331** |
+| Q3_K_M 343.9 MB | 0.04792 | 0.03548 | **0.03558** | 0.03822 |
+| Q2_K 269.6 MB | 0.16248 | 0.12100 | 0.13757 | **0.10450** |
 
-Both fits beat the stock mix at every size (proxy by 30%, 26% and 26%). The measured plan wins at
-Q4_K_M and Q2_K and loses to the proxy's at Q3_K_M: it spends bytes on F16 attention matrices in
-layers 0-3, which an additive sum of single-tensor KLs rates highly, and takes Q2_K experts in
-layers 8-11.
+Every fit beats the stock mix at every size. The prior fix lowers the proxy's KL at Q4_K_M (8%),
+leaves Q3_K_M within noise, and raises it at Q2_K by 14% (still 15% below stock). At Q2_K the
+fixed prior moves bytes from attention to the experts: the q, k and v tensors go from Q3_K 4,
+Q4_K 14, Q5_K 18 to Q2_K 1, Q3_K 12, Q4_K 21, Q5_K 2, attn_output from Q4_K in 11 layers to
+Q3_K in 11, and two more expert tensors get Q3_K (32 of 36 stay Q2_K, against 34). This model's
+measurement suggests that is the wrong trade here: from Q2_K to Q3_K the measured KL gain of one
+attn_output (5.0e-3, 1M weights) or attn_v (4.6e-3, 0.26M) is as large as that of a layer's
+gate and up experts together (4.6e-3, 33.6M), at 1/32 and 1/128 of the bytes. The proxy's
+priors come from a dense model and cannot see that. The embedding is Q5_K in both plans:
+lowering its floor changed nothing for this model. The measured plans use the
+measurement for every projection, so the prior hardly moves them (Q4_K_M is the same file).
+
+The measured plan loses to the proxy's at Q3_K_M. This model's single-tensor KLs carry a floor
+that a dense model's do not: quantizing one tensor flips some routing decisions downstream, and
+the flips cost KL whatever the tensor's type. The measured Q8_0 KL of a tensor in layers 0-3 is
+2e-4 to 2e-3 (SmolLM2-360M: about 1e-6), falling to 1e-7 by layer 11, and 26 of the 72 items are
+not monotone in bits (SmolLM2-360M: 2 of 224). F16 scores 0 by definition, so the knapsack buys
+F16 in the early layers: the measured Q3_K_M plan has 8 F16 attention tensors. A measurement
+with routing fixed to the reference's picks (LookAtMyQuant's `--fix-routing`) would remove the
+floor; not done.
 
 **Qwen3-MOE-4x0.6B** (DavidAU/Qwen3-MOE-4x0.6B-2.4B-Writing-Thunder, Apache-2.0, 3.1 GB BF16; 28
 layers, 4 experts, top-2, an untied 151,936-token head). 20 chunks, base PPL 22.10:
 
-| size | stock mix | --fit (proxy) |
-|---|---|---|
-| Q4_K_M 964.7 MB | **0.06131** (22.68) | 0.06490 (22.83) |
-| Q3_K_M 791.3 MB | **0.23507** (26.53) | 0.25418 (27.15) |
-| Q2_K 634.7 MB | **0.77599** (41.31) | 0.97109 (47.74) |
+| size | stock mix | --fit (proxy), before | --fit (proxy) |
+|---|---|---|---|
+| Q4_K_M 964.7 MB | 0.06131 (22.68) | 0.06490 (22.83) | **0.05414** (22.79) |
+| Q3_K_M 791.3 MB | 0.23507 (26.53) | 0.25418 (27.15) | **0.23181** (25.85) |
+| Q2_K 634.7 MB | 0.77599 (41.31) | 0.97109 (47.74) | **0.71754** (38.96) |
 
-Here the proxy's fit loses at every size, by 6%, 8% and 25%. At Q2_K most of the gap is the
-token embedding: `--fit` keeps an untied embedding at least Q4_K (94 MB for this vocabulary),
-llama.cpp's Q2_K mix puts it at Q2_K (51 MB), and the fit pays for the 43 MB with Q2_K in every
-expert and in attn_q and attn_output. The floor follows llama.cpp's Q4_K_M rule, not its Q2_K
-one. A `--fit-measure` of this model did not finish: 168 items at about 150 s each while the
-t4 ran a full matrix, about 7 hours, and it was stopped (see the final report).
+The fit now beats the stock mix at every size, by 12%, 1.4% and 7.5%. Before, it lost at every
+size. At Q4_K_M and Q3_K_M the cause was the experts' prior: the embedding is Q4_K in llama.cpp's
+Q4_K_M mix too. With the prior fixed, the Q4_K_M plan gives the 84 expert tensors Q4_K 75 and
+Q5_K 9 (before: Q3_K 9, Q4_K 75) and the attention tensors Q4_K 33, Q5_K 65, Q6_K 14 (before:
+Q4_K 8, Q5_K 75, Q6_K 29). At Q2_K the budget was held by the embedding floor: `--fit` kept the
+untied embedding at Q4_K (87.5 MB for this vocabulary) where llama.cpp's Q2_K mix has Q2_K
+(51.0 MB). With the floor gone the plan puts it at Q3_K, and the rest of the budget goes to the
+experts and attention. A `--fit-measure` of this model did not finish: 168 items at about 150 s
+each while the t4 ran a full matrix, about 7 hours, and it was stopped.
 
 ## Block LDLQ for the fit's trellis tensors (--fit-calib)
 
@@ -129,4 +156,7 @@ other workers' builds and tests varied between slices.
 Scripts in `/scratch/davros/w5-fit/` (werk, copied to arnold and the t4): `measure_t4.sh` and
 `slices2.sh` (`--fit-measure` in resumable slices), `m360_fit.sh` (SmolLM2-360M fits and KL),
 `moe_step.sh` (MoE imatrix, stock files, fits, scoring in pieces), `ldlq_fit2.sh`
-(`--fit-calib`), `tools/rank.py` (the Spearman table).
+(`--fit-calib`), `tools/rank.py` (the Spearman table). The re-scored MoE tables after the review
+fixes: `fix/rescore.sh` and `fix/drive*.sh` there, each fit from a binary frozen at its commit
+(9dd09326 for the proxy columns, cdf52635 for the measured one; e1229ad0 and 279e00c2 to
+separate the two fixes at TinyMixtral Q2_K), logs in `fix/q3/` and `fix/tm/` on arnold.
