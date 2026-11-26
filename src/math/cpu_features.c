@@ -82,6 +82,7 @@ static void apply_isa_mask(TnCpuFeatures *f) {
     f->avx512bf16 = f->avx512bf16 && f->avx512f && (isa & TN_ISA_AVX512BF16);
     f->avx512fp16 = f->avx512fp16 && f->avx512f && (isa & TN_ISA_AVX512FP16);
     f->avx_vnni = f->avx_vnni && f->avx2 && (isa & TN_ISA_AVXVNNI);
+    f->avx_f16c = (isa & (TN_ISA_AVX | TN_ISA_F16C)) == (TN_ISA_AVX | TN_ISA_F16C);
 }
 
 #if TN_HAS_AVX512VBMI || TN_HAS_AVX512VNNI

@@ -40,7 +40,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#if TN_HAS_AVX512 || TN_HAS_AVX2 || (defined(__AVX__) && defined(__F16C__))
+#if TN_HAS_AVX512 || TN_HAS_AVX2
 #  include <immintrin.h>
 #elif TN_HAS_NEON
 #  include <arm_neon.h>
@@ -55,7 +55,50 @@ typedef struct {
     const tn_u16 *w;
     int n, d;
     int rvv;            /* run tn_rvv_f16_rows (chosen on the dispatching thread) */
+    int avx;            /* run f16_rows_avx (likewise) */
 } MatmulF16Args;
+
+/* x86 below AVX2 (the x86-64-v2 copy of make dist, a build on an Ivy
+ * Bridge): Ivy Bridge and later have AVX and F16C without FMA, and the
+ * scalar loop converts one half at a time, 4x slower there (2026-11-26).
+ * This loop carries its ISA in a target attribute, so it is compiled into
+ * the baseline build too and runs when the CPU has AVX and F16C: the AVX2
+ * loop below with a multiply and an add in place of each FMA. */
+#if !TN_HAS_AVX2 && TN_ARCH_X86 && (defined(__GNUC__) || defined(__clang__))
+#  include <immintrin.h>
+#  define F16_AVX 1
+__attribute__((target("avx,f16c")))
+static void f16_rows_avx(const MatmulF16Args *a, int start, int end) {
+    for (int i = start; i < end; i++) {
+        const tn_u16 *row = a->w + (size_t)i * a->n;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+        int j = 0;
+        for (; j + 31 < a->n; j += 32) {
+            const __m128i *h = (const __m128i *)&row[j];
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h)),
+                                                     _mm256_loadu_ps(&a->x[j])));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h + 1)),
+                                                     _mm256_loadu_ps(&a->x[j + 8])));
+            acc2 = _mm256_add_ps(acc2, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h + 2)),
+                                                     _mm256_loadu_ps(&a->x[j + 16])));
+            acc3 = _mm256_add_ps(acc3, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h + 3)),
+                                                     _mm256_loadu_ps(&a->x[j + 24])));
+        }
+        __m256 acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        for (; j + 7 < a->n; j += 8)
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_cvtph_ps(
+                                     _mm_loadu_si128((const __m128i *)&row[j])),
+                                     _mm256_loadu_ps(&a->x[j])));
+        __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+        s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        float val = _mm_cvtss_f32(_mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1)));
+        for (; j < a->n; j++) val += f16_to_f32_scalar(row[j]) * a->x[j];
+        a->out[i] = val;
+    }
+}
+#else
+#  define F16_AVX 0
+#endif
 
 static void matmul_f16_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
@@ -159,36 +202,6 @@ static void matmul_f16_task(void *arg, int thread_id, int start, int end) {
         a->out[i] = val;
     }
 
-#elif defined(__AVX__) && defined(__F16C__)
-    /* AVX with F16C but no FMA (Ivy Bridge, 2026-11-26): the AVX2 loop with
-     * a multiply and an add in place of each FMA. */
-    for (int i = start; i < end; i++) {
-        const tn_u16 *row = a->w + (size_t)i * a->n;
-        __m256 acc0 = _mm256_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
-        int j = 0;
-        for (; j + 31 < a->n; j += 32) {
-            const __m128i *h = (const __m128i *)&row[j];
-            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h)),
-                                                     _mm256_loadu_ps(&a->x[j])));
-            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h + 1)),
-                                                     _mm256_loadu_ps(&a->x[j + 8])));
-            acc2 = _mm256_add_ps(acc2, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h + 2)),
-                                                     _mm256_loadu_ps(&a->x[j + 16])));
-            acc3 = _mm256_add_ps(acc3, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(h + 3)),
-                                                     _mm256_loadu_ps(&a->x[j + 24])));
-        }
-        __m256 acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
-        for (; j + 7 < a->n; j += 8)
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_cvtph_ps(
-                                     _mm_loadu_si128((const __m128i *)&row[j])),
-                                     _mm256_loadu_ps(&a->x[j])));
-        __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
-        s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
-        float val = _mm_cvtss_f32(_mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1)));
-        for (; j < a->n; j++) val += f16_to_f32_scalar(row[j]) * a->x[j];
-        a->out[i] = val;
-    }
-
 #elif TN_HAS_NEON
     /* NEON (2026-11-20): the AVX2 layout with 4-wide vectors: four
      * independent accumulators over 16 elements (fcvtl widens the halves),
@@ -218,6 +231,9 @@ static void matmul_f16_task(void *arg, int thread_id, int start, int end) {
 #  if TN_ARCH_RISCV
     if (a->rvv) { tn_rvv_f16_rows(a->out, a->x, a->w, a->n, start, end); return; }
 #  endif
+#  if F16_AVX
+    if (a->avx) { f16_rows_avx(a, start, end); return; }
+#  endif
     /* Scalar fallback */
     for (int i = start; i < end; i++) {
         const tn_u16 *row = a->w + (size_t)i * a->n;
@@ -233,7 +249,8 @@ static void matmul_f16_task(void *arg, int thread_id, int start, int end) {
 void parallel_matmul_f16(float *out, const float *x, const tn_u16 *w,
                           int n, int d, ThreadPool *tp) {
     MatmulF16Args args = { .out = out, .x = x, .w = w, .n = n, .d = d,
-                           .rvv = tn_cpu_use_rvv() && tn_cpu_features_detect()->rvv_zvfhmin };
+                           .rvv = tn_cpu_use_rvv() && tn_cpu_features_detect()->rvv_zvfhmin,
+                           .avx = tn_cpu_features_detect()->avx_f16c };
     if (!tp) {
         matmul_f16_task(&args, 0, 0, d);
         return;

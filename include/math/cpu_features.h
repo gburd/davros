@@ -29,6 +29,7 @@ typedef struct {
     bool avx512fp16;     /* AVX-512 FP16 — Sapphire Rapids 2023+, Meteor Lake 2023+ */
     bool avx512bw;       /* AVX-512 BW (byte/word) — Skylake-X 2017+, required for vpermt2w */
     bool avx512vbmi;     /* AVX-512 VBMI (byte permute) — Ice Lake 2019+ */
+    bool avx_f16c;       /* AVX + F16C (Ivy Bridge 2012+), FMA or not */
 
     /* ARM features */
     bool neon;           /* NEON baseline — all ARMv8-A */
