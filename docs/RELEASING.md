@@ -123,6 +123,10 @@ Makefile remains canonical for releases).
 AVX2 gives ~15× over scalar for ternary matmul, so the binary keeps full runtime
 dispatch — a scalar-only portable build would be unacceptably slow.
 
+The start-up check and the kernel copies are for gcc and clang builds. An MSVC
+build (Windows x64) compiles every file, the check included, with CMake's
+`/arch:AVX2` (`ENABLE_AVX2`, on by default), so it runs only on CPUs with AVX2.
+
 ## Supported models (documented & verified)
 
 | Model | Format | Source | Golden output (`--temperature 0`) |
