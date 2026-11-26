@@ -121,6 +121,8 @@
 #define cublasDestroy hipblasDestroy
 #define cublasGemmEx hipblasGemmEx
 #define cublasHandle_t hipblasHandle_t
+#define cublasSgemm hipblasSgemm
+#define cublasStatus_t hipblasStatus_t
 #define cublasSetStream hipblasSetStream
 #define cublasSetWorkspace hipblasSetWorkspace
 

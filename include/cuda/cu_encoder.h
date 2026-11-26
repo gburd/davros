@@ -4,7 +4,8 @@
 /*
  * cuda/cu_encoder — an encoder model's layers (BERT, nomic-bert,
  * ModernBERT and the laya decision head's blocks; transformer/encoder.h)
- * on an NVIDIA GPU (2026-11-25, ROADMAP 5.13). The CUDA twin of
+ * on an NVIDIA GPU (2026-11-25, ROADMAP 5.13), and on an AMD GPU in
+ * davros-hip.so (cuda/cu_compat.h maps the names). The CUDA twin of
  * gpu/vk_encoder.h, with the same split: the host keeps the embeddings,
  * the final norm, the pooling and the heads' scorers; every layer runs
  * here.

@@ -4,10 +4,8 @@
  */
 #include "cuda/cu_encoder.h"
 
+#include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
-
-#include <cublas_v2.h>
-#include <cuda_runtime_api.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -226,8 +224,8 @@ static void up_lin(CuEnc *e, ELin *o, const EncLinear *src, int cols, int rows, 
     } else {
         o->w = cu_weight_upload_f16(src->w, src->type, cols, rows, &e->weight_bytes);
         if (!o->w) {
-            *why = src->type == WEIGHT_TYPE_TRELLIS ? "trellis weights are not on the CUDA encoder path"
-                                                    : "a weight type or size the CUDA encoder cannot upload";
+            *why = src->type == WEIGHT_TYPE_TRELLIS ? "trellis weights are not on the " CU_API " encoder path"
+                                                    : "a weight type or size the " CU_API " encoder cannot upload";
             *ok = 0;
             return;
         }
@@ -301,11 +299,11 @@ CuEnc *cu_enc_create(CuDev *d, const EncoderWeights *ew, char *err, size_t err_c
     cudaSetDevice(cu_dev_index(d));
     /* Step 1: what the kernels take. */
     if (e->hd * e->nh != e->dim || !cu_enc_attn_ok(e->hd))
-        FAIL("the CUDA encoder attention takes head widths 32, 64 and 128");
+        FAIL("the " CU_API " encoder attention takes head widths 32, 64 and 128");
     if (ew->rope && !cu_host())
-        FAIL("the CUDA module was not given the host's helpers");
+        FAIL("the " CU_API " module was not given the host's helpers");
     if (cudaEventCreate(&e->ev0) != cudaSuccess || cudaEventCreate(&e->ev1) != cudaSuccess)
-        FAIL("could not create CUDA events");
+        FAIL("could not create " CU_API " events");
     /* Step 2: the layers (a modern-bert GLU has a fused up of 2 * ff rows). */
     const int fused = ew->act == ENC_ACT_GEGLU_ERF || ew->act == ENC_ACT_GEGLU ||
                       (ew->act == ENC_ACT_SWIGLU && ew->n_layers > 0 && !ew->layers[0].gate.w);

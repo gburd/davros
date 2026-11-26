@@ -721,7 +721,7 @@ if(DAVROS_HIP)
     # optimisation default (-O0 spills thousands of registers), nvcc does.
     target_compile_options(davros-hip-kernels PRIVATE -O3)
     target_link_libraries(davros-hip-kernels PRIVATE hip::device)
-    add_library(davros-hip MODULE src/cuda/cu_backend.c src/cuda/cu_model.c
+    add_library(davros-hip MODULE src/cuda/cu_backend.c src/cuda/cu_model.c src/cuda/cu_encoder.c
                 $<TARGET_OBJECTS:davros-hip-kernels>)
     set_target_properties(davros-hip PROPERTIES PREFIX "" SUFFIX ".so"
                           C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
@@ -893,7 +893,7 @@ if(ENABLE_TESTS)
         endforeach()
     elseif(DAVROS_HIP)
         foreach(CU_TEST test_cu_model test_cu_ops test_cu_prefill)
-            target_sources(${CU_TEST} PRIVATE src/cuda/cu_backend.c src/cuda/cu_model.c
+            target_sources(${CU_TEST} PRIVATE src/cuda/cu_backend.c src/cuda/cu_model.c src/cuda/cu_encoder.c
                            $<TARGET_OBJECTS:davros-hip-kernels>)
             target_compile_definitions(${CU_TEST} PRIVATE DAVROS_HAS_CUDA DAVROS_HIP __HIP_PLATFORM_AMD__)
             target_link_libraries(${CU_TEST} PRIVATE hip::host roc::hipblas)
