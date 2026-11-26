@@ -1,49 +1,43 @@
 /*
- * tools/ov_prefill.c: a dense model's prefill on the Intel NPU through
- * OpenVINO, against davros's CPU forward pass (docs/design/npu-openvino.md
- * steps 2 and 3, ROADMAP 5.7).
+ * tools/ov_prefill.c: a dense model's prompt on the Intel NPU through
+ * OpenVINO, against davros's CPU forward pass (docs/design/npu-openvino.md,
+ * ROADMAP 5.7).
  *
- * The tool builds layers [0, L) of a Llama-style GGUF model (RMSNorm, RoPE,
- * GQA attention, SiLU MLP) as one static OpenVINO graph for a chunk of C rows
- * starting at position 0, and runs a prompt through it. The prompt is the
- * whole context, so attention needs no KV input: a causal mask over the chunk
- * is enough, and padding rows after the prompt touch no real row. Tokens are
- * embedded on the host (transformer_embed_token); the graph takes the
- * [C][dim] embeddings. Q8_0 projections enter the graph as their GGUF codes
- * (i8 and f16 scales, the NPU plugin's compressed-weight pattern); other
- * types are dequantized to f16.
+ * The tool builds the model's graph with ov/ov_graph (every layer, static
+ * shapes, the KV cache as inputs and outputs) for chunks of C rows and runs
+ * a prompt of up to 2C tokens through it: the first chunk at position 0 with
+ * no past (P = 0), the second at position C reading the first chunk's K and
+ * V (P = C), as the davros-openvino module runs prompt chunks. Tokens are
+ * embedded on the host; the hidden states come back before the final norm
+ * and the tool runs the head.
  *
- * Checked against davros's transformer_forward_multi_rows over the same rows
- * and layers: the relative L2 error and cosine of the hidden states, and with
- * L = every layer, the last row's logits (argmax and the decoded token).
+ * Checked against davros's transformer_forward_multi_rows over the same
+ * rows, in one step: per chunk the worst cosine of every row's hidden state
+ * (after the last layer), and the last row's logits (argmax).
  *
- *   ov_prefill <model.gguf> [layers|0=all] [chunk] [threads] [device] [prompt]
- *     defaults: all 256 8 NPU "The capital of France is"
- *   DAVROS_OV_FILL=1 repeats the prompt to fill the chunk (a full-chunk timing).
+ *   ov_prefill <model.gguf> [chunks 1|2] [chunk] [threads] [device] [prompt]
+ *     defaults: 2 256 8 NPU "The capital of France is"
+ *   DAVROS_OV_FILL=1 repeats the prompt to fill every chunk (full-chunk timing).
  *   DAVROS_OV_PROFILE=1 compiles with PERF_COUNT and prints the device time
- *   per op type of the last run (where a chunk's time goes).
+ *   per op type and the slowest nodes of the last chunk.
  *   DAVROS_OV_PRECISION=f16|f32 sets INFERENCE_PRECISION_HINT.
  *   DAVROS_OV_CONFIG="KEY=VALUE,KEY=VALUE" passes more compile properties
  *   (e.g. NPU_USE_NPUW=YES,NPUW_FOLD=YES).
  *
- * Exits 0 when the device's hidden states match (cosine > 0.999 per row, and
- * the same argmax with every layer), 1 otherwise, 77 when OpenVINO does not
- * list the device.
+ * Exits 0 when the device matches (worst row cosine > 0.999 and the same
+ * argmax for each chunk), 1 otherwise, 77 when OpenVINO does not list the
+ * device.
  */
-#include "backend/to_q8_0.h"
 #include "cli/model_load.h"
 #include "core/gguf_quant.h"
-#include "core/gguf_reader.h"
-#include "math/rope.h"
 #include "math/simd_dispatch.h"
+#include "ov/ov_graph.h"
 #include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/forward.h"
-
-#include "ov/ov_ir.h"
 
 #include <xtc.h>
 
@@ -58,268 +52,15 @@
 
 #define RUNS 5
 
-/* The model and the graph's shape. */
-typedef struct {
-    const GGUFHeader *hdr;
-    const Config     *cfg;
-    int C, D, H, KV, HD, F, L;
-    const float *freq;     /* [HD / 2] RoPE base frequencies */
-} Shape;
-
 static double now_s(void) { return (double)xtc_clock_mono() / 1e9; }
 
-/* Nonzero with a message when the tool cannot build this model. */
-static const char *unsupported(const LoadedModel *M) {
-    const Config *c = &M->config;
-    const MoEConfig *mc = &M->moe_config;
-    const TransformerWeights *w = &M->weights;
-    if (w->layers_are_ternary) return "ternary layers";
-    if (mc->num_experts > 0 || mc->has_mla || mc->has_linear_attn || mc->is_ssm)
-        return "not a dense attention model";
-    if (mc->has_qk_norm) return "QK-norm attention";
-    if (w->bq && w->bq[0]) return "attention biases";
-    if (c->act_type != 0) return "not a SiLU MLP";
-    if (c->rope_yarn_ext_factor != 0.0f || c->rope_freq_factors) return "YaRN or RoPE factors";
-    if (c->rope_dim && c->rope_dim != c->dim / c->n_heads) return "partial rotary";
-    if (c->swa_window || c->attn_softcap != 0.0f || c->embd_scale != 0.0f) return "Gemma features";
-    if (mc->attn_head_dim && mc->attn_head_dim != c->dim / c->n_heads) return "head dim != dim / heads";
-    return NULL;
-}
-
-/* A [rows][cols] GGUF weight as a [rows][cols] f32 graph node (y = x W^T
- * takes it with transpose_b). Q8_0 keeps its codes. */
-static int weight_node(OvIr *ir, const Shape *sh, const char *name) {
-    const GGUFTensor *t = gguf_find_tensor(sh->hdr, name);
-    if (!t) { fprintf(stderr, "missing tensor %s\n", name); exit(1); }
-    const int64_t K = (int64_t)t->dims[0], N = t->n_dims > 1 ? (int64_t)t->dims[1] : 1;
-    int64_t d2[2] = { N, K };
-    if (t->type == GGUF_TYPE_Q8_0) {
-        const int64_t nb = K / 32;
-        int8_t *q = (int8_t *)malloc((size_t)(N * K));
-        uint16_t *s = (uint16_t *)malloc((size_t)(N * nb) * 2);
-        if (!q || !s) { fprintf(stderr, "out of memory\n"); exit(1); }
-        const uint8_t *src = (const uint8_t *)t->data;
-        for (int64_t b = 0; b < N * nb; b++) {
-            memcpy(&s[b], src + b * 34, 2);
-            memcpy(q + b * 32, src + b * 34 + 2, 32);
-        }
-        int64_t d3[3] = { N, nb, 32 }, s3[3] = { N, nb, 1 };
-        int cq = ovir_const(ir, OVE_I8, 3, d3, q, (size_t)(N * K));
-        int cs = ovir_const(ir, OVE_F16, 3, s3, s, (size_t)(N * nb) * 2);
-        free(q);
-        free(s);
-        int h = ovir_op(ir, "Convert", "opset1", "destination_type=\"f16\"", 1, &cq, OVE_F16, 3, d3);
-        int in[2] = { h, cs };
-        h = ovir_op(ir, "Multiply", "opset1", "auto_broadcast=\"numpy\"", 2, in, OVE_F16, 3, d3);
-        in[0] = h;
-        in[1] = ovir_const_i64(ir, 2, d2);
-        h = ovir_op(ir, "Reshape", "opset1", "special_zero=\"false\"", 2, in, OVE_F16, 2, d2);
-        return ovir_op(ir, "Convert", "opset1", "destination_type=\"f32\"", 1, &h, OVE_F32, 2, d2);
-    }
-    float *f = (float *)malloc((size_t)(N * K) * sizeof(float));
-    uint16_t *h16 = (uint16_t *)malloc((size_t)(N * K) * 2);
-    if (!f || !h16 || gguf_dequant(f, t->data, (int)t->type, (size_t)(N * K)) != 0) {
-        fprintf(stderr, "cannot read %s (type %s)\n", name, gguf_type_name(t->type));
-        exit(1);
-    }
-    for (int64_t i = 0; i < N * K; i++) h16[i] = dv_float_to_half(f[i]);
-    int c = ovir_const(ir, OVE_F16, 2, d2, h16, (size_t)(N * K) * 2);
-    free(f);
-    free(h16);
-    return ovir_op(ir, "Convert", "opset1", "destination_type=\"f32\"", 1, &c, OVE_F32, 2, d2);
-}
-
-/* A [dim] f32 vector (norm gains). */
-static int vec_node(OvIr *ir, const Shape *sh, const char *name, int64_t n) {
-    const GGUFTensor *t = gguf_find_tensor(sh->hdr, name);
-    float *f = (float *)malloc((size_t)n * sizeof(float));
-    if (!t || !f || gguf_dequant(f, t->data, (int)t->type, (size_t)n) != 0) {
-        fprintf(stderr, "cannot read %s\n", name);
-        exit(1);
-    }
-    int c = ovir_const(ir, OVE_F32, 1, &n, f, (size_t)n * sizeof(float));
-    free(f);
-    return c;
-}
-
-/* Binary elementwise op with numpy broadcast; the output takes a's shape
- * unless out_dims is given. */
-static int bin(OvIr *ir, const char *type, int a, int b) {
-    int in[2] = { a, b };
-    const OvIrNode *n = &ir->nodes[a];
-    int64_t d[OVIR_MAX_RANK];
-    memcpy(d, n->dims, sizeof(d));
-    return ovir_op(ir, type, "opset1", "auto_broadcast=\"numpy\"", 2, in, OVE_F32, n->rank, d);
-}
-
-static int matmul_t(OvIr *ir, int x, int w, int64_t rows, int64_t cols) {
-    int in[2] = { x, w };
-    int64_t d[2] = { rows, cols };
-    return ovir_op(ir, "MatMul", "opset1", "transpose_a=\"false\" transpose_b=\"true\"", 2, in,
-                   OVE_F32, 2, d);
-}
-
-static int reshape(OvIr *ir, int x, int rank, const int64_t *dims) {
-    int in[2] = { x, ovir_const_i64(ir, rank, dims) };
-    return ovir_op(ir, "Reshape", "opset1", "special_zero=\"false\"", 2, in, OVE_F32, rank, dims);
-}
-
-static int transpose(OvIr *ir, int x, int rank, const int64_t *order) {
-    const OvIrNode *n = &ir->nodes[x];
-    int64_t d[OVIR_MAX_RANK];
-    for (int i = 0; i < rank; i++) d[i] = n->dims[order[i]];
-    int in[2] = { x, ovir_const_i64(ir, rank, order) };
-    return ovir_op(ir, "Transpose", "opset1", "", 2, in, OVE_F32, rank, d);
-}
-
-/* RMSNorm over the last axis of [C][n]: x / sqrt(mean(x^2) + eps) * g. */
-static int rmsnorm(OvIr *ir, const Shape *sh, int x, int64_t n, const char *gain) {
-    int sq = bin(ir, "Multiply", x, x);
-    int64_t one = 1, d[2] = { sh->C, 1 };
-    int in[2] = { sq, ovir_const_i64(ir, 1, &one) };
-    int ms = ovir_op(ir, "ReduceMean", "opset1", "keep_dims=\"true\"", 2, in, OVE_F32, 2, d);
-    ms = bin(ir, "Add", ms, ovir_const_f32(ir, sh->cfg->rms_norm_eps));
-    int r = ovir_op(ir, "Sqrt", "opset1", "", 1, &ms, OVE_F32, 2, d);
-    int xn = bin(ir, "Divide", x, r);
-    return bin(ir, "Multiply", xn, vec_node(ir, sh, gain, n));
-}
-
-/* RoPE on [C][heads * HD] in davros's layouts: NORM rotates adjacent pairs
- * (2i, 2i+1), NEOX pairs (i, i + HD/2). y = x * cos + rot(x) * sin, where
- * rot(x) is x per head times a fixed [HD][HD] matrix of 0 and +-1 (rot) and
- * cos, sin are [C][heads * HD] tables (each pair's angle in both of its
- * places). The matmul runs on the NPU's DPU; the earlier gather, broadcast
- * and concat form ran its eight multiplies on the DSP at 2 ms each, 96% of
- * a layer's time (wini, 2026-11-25). */
-static int rope(OvIr *ir, const Shape *sh, int x, int heads, int rot, int cs, int sn) {
-    const int64_t C = sh->C, HD = sh->HD;
-    int64_t rows[2] = { C * heads, HD }, flat[2] = { C, (int64_t)heads * HD };
-    int in[2] = { reshape(ir, x, 2, rows), rot };
-    int r = ovir_op(ir, "MatMul", "opset1", "transpose_a=\"false\" transpose_b=\"false\"", 2, in,
-                    OVE_F32, 2, rows);
-    r = reshape(ir, r, 2, flat);
-    return bin(ir, "Add", bin(ir, "Multiply", x, cs), bin(ir, "Multiply", r, sn));
-}
-
-/* The [HD][HD] rotation rot(x) = x R of rope(): NORM y[2i] = -x[2i+1],
- * y[2i+1] = x[2i]; NEOX y[i] = -x[i + HD/2], y[i + HD/2] = x[i]. */
-static int rope_rot(OvIr *ir, const Shape *sh) {
-    const int64_t HD = sh->HD, half = HD / 2;
-    float *R = (float *)calloc((size_t)(HD * HD), sizeof(float));
-    if (!R) { fprintf(stderr, "out of memory\n"); exit(1); }
-    for (int64_t i = 0; i < half; i++) {
-        int64_t a = sh->cfg->rope_layout == ROPE_LAYOUT_NEOX ? i : 2 * i;
-        int64_t b = sh->cfg->rope_layout == ROPE_LAYOUT_NEOX ? i + half : 2 * i + 1;
-        R[b * HD + a] = -1.0f;
-        R[a * HD + b] = 1.0f;
-    }
-    int64_t d[2] = { HD, HD };
-    int c = ovir_const(ir, OVE_F32, 2, d, R, (size_t)(HD * HD) * sizeof(float));
-    free(R);
-    return c;
-}
-
-/* cos (want_sin 0) or sin of each row's angles, [C][heads * HD], in the
- * layout rope() reads: pair i's angle at both of its places in each head. */
-static int rope_table(OvIr *ir, const Shape *sh, int heads, int want_sin) {
-    const int64_t C = sh->C, HD = sh->HD, half = HD / 2, W = (int64_t)heads * HD;
-    float *t = (float *)malloc((size_t)(C * W) * sizeof(float));
-    if (!t) { fprintf(stderr, "out of memory\n"); exit(1); }
-    const float fs = sh->cfg->rope_freq_scale, af = sh->cfg->rope_yarn_attn_factor;
-    int neox = sh->cfg->rope_layout == ROPE_LAYOUT_NEOX;
-    for (int64_t p = 0; p < C; p++)
-        for (int64_t i = 0; i < half; i++) {
-            float th = fs * (float)p * sh->freq[i], v = (want_sin ? sinf(th) : cosf(th)) * af;
-            for (int64_t h = 0; h < heads; h++) {
-                float *row = t + p * W + h * HD;
-                row[neox ? i : 2 * i] = v;
-                row[neox ? i + half : 2 * i + 1] = v;
-            }
-        }
-    int64_t d[2] = { C, W };
-    int c = ovir_const(ir, OVE_F32, 2, d, t, (size_t)(C * W) * sizeof(float));
-    free(t);
-    return c;
-}
-
-/* Causal attention over the chunk: q [C][H*HD], k and v [C][KV*HD] ->
- * [C][H*HD]. KV heads repeat for the query heads that share them (head h
- * reads KV head h / (H / KV), davros's GQA order). */
-static int attention(OvIr *ir, const Shape *sh, int q, int k, int v, int mask) {
-    const int64_t C = sh->C, H = sh->H, KV = sh->KV, HD = sh->HD, mul = H / KV;
-    int64_t q3[3] = { C, H, HD }, kv3[3] = { C, KV, HD }, ord[3] = { 1, 0, 2 };
-    int qh = transpose(ir, reshape(ir, q, 3, q3), 3, ord);        /* [H][C][HD] */
-    int kh = transpose(ir, reshape(ir, k, 3, kv3), 3, ord);       /* [KV][C][HD] */
-    int vh = transpose(ir, reshape(ir, v, 3, kv3), 3, ord);
-    if (mul > 1) {
-        int64_t k4[4] = { KV, 1, C, HD }, rep[4] = { 1, mul, 1, 1 }, t4[4] = { KV, mul, C, HD };
-        int64_t h3[3] = { H, C, HD };
-        int in[2] = { reshape(ir, kh, 4, k4), ovir_const_i64(ir, 4, rep) };
-        kh = reshape(ir, ovir_op(ir, "Tile", "opset1", "", 2, in, OVE_F32, 4, t4), 3, h3);
-        in[0] = reshape(ir, vh, 4, k4);
-        in[1] = ovir_const_i64(ir, 4, rep);
-        vh = reshape(ir, ovir_op(ir, "Tile", "opset1", "", 2, in, OVE_F32, 4, t4), 3, h3);
-    }
-    /* opset13 ScaledDotProductAttention (q, k, v, the additive mask, the
-     * scale): one NPU kernel per layer; the 135M chunk ran in 27.7 ms
-     * against 31.2 with MatMul, Softmax and MatMul (wini, 2026-11-25). */
-    int64_t od[3] = { H, C, HD }, one = 1;
-    float scale = sh->cfg->attn_scale > 0.0f ? sh->cfg->attn_scale : 1.0f / sqrtf((float)HD);
-    int sc = ovir_const(ir, OVE_F32, 1, &one, &scale, sizeof(scale));
-    int a5[5] = { qh, kh, vh, mask, sc };
-    int o = ovir_op(ir, "ScaledDotProductAttention", "opset13", "causal=\"false\"", 5, a5, OVE_F32, 3, od);
-    int64_t flat[2] = { C, H * HD };
-    return reshape(ir, transpose(ir, o, 3, ord), 2, flat);
-}
-
-/* Layers [0, L) of the model; the final norm too when L is every layer. */
-static void build(OvIr *ir, const Shape *sh) {
-    const int64_t C = sh->C, D = sh->D;
-    int64_t xd[2] = { C, D };
-    int x = ovir_param(ir, "x", OVE_F32, 2, xd);
-
-    /* Positions 0..C-1: RoPE tables and the causal mask, as constants. */
-    float *mask = (float *)malloc((size_t)(C * C) * sizeof(float));
-    if (!mask) { fprintf(stderr, "out of memory\n"); exit(1); }
-    for (int64_t i = 0; i < C; i++)
-        for (int64_t j = 0; j < C; j++) mask[i * C + j] = j <= i ? 0.0f : -30000.0f;
-    int64_t md[2] = { C, C };
-    int rot = rope_rot(ir, sh);
-    int cq = rope_table(ir, sh, sh->H, 0), sq = rope_table(ir, sh, sh->H, 1);
-    int ck = rope_table(ir, sh, sh->KV, 0), sk = rope_table(ir, sh, sh->KV, 1);
-    int cmask = ovir_const(ir, OVE_F32, 2, md, mask, (size_t)(C * C) * sizeof(float));
-    free(mask);
-
-    char n[96];
-    for (int l = 0; l < sh->L; l++) {
-        snprintf(n, sizeof(n), "blk.%d.attn_norm.weight", l);
-        int h = rmsnorm(ir, sh, x, D, n);
-        snprintf(n, sizeof(n), "blk.%d.attn_q.weight", l);
-        int q = matmul_t(ir, h, weight_node(ir, sh, n), C, (int64_t)sh->H * sh->HD);
-        snprintf(n, sizeof(n), "blk.%d.attn_k.weight", l);
-        int k = matmul_t(ir, h, weight_node(ir, sh, n), C, (int64_t)sh->KV * sh->HD);
-        snprintf(n, sizeof(n), "blk.%d.attn_v.weight", l);
-        int v = matmul_t(ir, h, weight_node(ir, sh, n), C, (int64_t)sh->KV * sh->HD);
-        q = rope(ir, sh, q, sh->H, rot, cq, sq);
-        k = rope(ir, sh, k, sh->KV, rot, ck, sk);
-        int a = attention(ir, sh, q, k, v, cmask);
-        snprintf(n, sizeof(n), "blk.%d.attn_output.weight", l);
-        x = bin(ir, "Add", x, matmul_t(ir, a, weight_node(ir, sh, n), C, D));
-
-        snprintf(n, sizeof(n), "blk.%d.ffn_norm.weight", l);
-        h = rmsnorm(ir, sh, x, D, n);
-        snprintf(n, sizeof(n), "blk.%d.ffn_gate.weight", l);
-        int g = matmul_t(ir, h, weight_node(ir, sh, n), C, sh->F);
-        int64_t gd[2] = { C, sh->F };
-        g = ovir_op(ir, "Swish", "opset4", "", 1, &g, OVE_F32, 2, gd);
-        snprintf(n, sizeof(n), "blk.%d.ffn_up.weight", l);
-        int u = matmul_t(ir, h, weight_node(ir, sh, n), C, sh->F);
-        snprintf(n, sizeof(n), "blk.%d.ffn_down.weight", l);
-        x = bin(ir, "Add", x, matmul_t(ir, bin(ir, "Multiply", g, u), weight_node(ir, sh, n), C, D));
-    }
-    if (sh->L == sh->cfg->n_layers) x = rmsnorm(ir, sh, x, D, "output_norm.weight");
-    ovir_result(ir, x);
-}
+#define OV_OK(call)                                                                   \
+    do {                                                                              \
+        if ((call) != OK) {                                                           \
+            fprintf(stderr, "%s failed: %s\n", #call, ov_get_last_err_msg());         \
+            exit(1);                                                                  \
+        }                                                                             \
+    } while (0)
 
 /* Per row: cosine and relative L2 of a against b. Returns the worst cosine. */
 static double compare(const float *a, const float *b, int rows, int D, double *worst_l2) {
@@ -344,12 +85,17 @@ static int argmax(const float *x, int n) {
     return b;
 }
 
-/* The last row's logits from a final-normed hidden state, with the head
- * dequantized to f32 (the output weight, or the tied embedding). */
-static void head_logits(const GGUFHeader *hdr, const float *h, int D, int V, float *out) {
-    const GGUFTensor *t = gguf_find_tensor(hdr, "output.weight");
-    if (!t) t = gguf_find_tensor(hdr, "token_embd.weight");
-    float *row = (float *)malloc((size_t)D * sizeof(float));
+/* The head on one hidden state h: final norm, then the classifier with the
+ * output weight (or the tied embedding) dequantized row by row. */
+static void head_logits(const LoadedModel *M, const float *h_in, float *out) {
+    const int D = M->config.dim, V = M->config.vocab_size;
+    float *h = (float *)malloc((size_t)D * sizeof(float)), *row = (float *)malloc((size_t)D * sizeof(float));
+    double ss = 0;
+    for (int i = 0; i < D; i++) ss += (double)h_in[i] * h_in[i];
+    float inv = 1.0f / sqrtf((float)(ss / D) + M->config.rms_norm_eps);
+    for (int i = 0; i < D; i++) h[i] = h_in[i] * inv * M->weights.rms_final_weight[i];
+    const GGUFTensor *t = gguf_find_tensor(&M->gguf_hdr, "output.weight");
+    if (!t) t = gguf_find_tensor(&M->gguf_hdr, "token_embd.weight");
     size_t rb = t->size_bytes / (size_t)V;   /* bytes per row; padding sits at the end */
     for (int v = 0; v < V; v++) {
         (void)gguf_dequant(row, (const uint8_t *)t->data + (size_t)v * rb, (int)t->type, (size_t)D);
@@ -357,37 +103,27 @@ static void head_logits(const GGUFHeader *hdr, const float *h, int D, int V, flo
         for (int i = 0; i < D; i++) acc += (double)row[i] * h[i];
         out[v] = (float)acc;
     }
+    free(h);
     free(row);
 }
 
-/* davros on the CPU: the same rows through layers [0, L) (head 0, hidden
- * states into sb->x) or, with every layer, the head for the last row. */
-static double cpu_run(LoadedModel *M, const Shape *sh, const int *tok, int n, ThreadPool *tp,
-                      float *hidden, float *logits) {
-    Config cfg = M->config;
-    cfg.n_layers = sh->L;
+/* davros on the CPU: n rows at positions 0 .. n-1 through every layer, one
+ * step; hidden states after the last layer into hidden ([n][dim]). */
+static double cpu_run(LoadedModel *M, const int *tok, int n, ThreadPool *tp, float *hidden) {
     SpecBatchScratch sb;
     memset(&sb, 0, sizeof(sb));
-    if (spec_batch_scratch_alloc(&sb, &cfg, n) != TN_OK) { fprintf(stderr, "scratch\n"); exit(1); }
+    if (spec_batch_scratch_alloc(&sb, &M->config, n) != TN_OK) { fprintf(stderr, "scratch\n"); exit(1); }
     RunState **st = (RunState **)malloc((size_t)n * sizeof(RunState *));
     int *pos = (int *)malloc((size_t)n * sizeof(int));
-    unsigned char *want = (unsigned char *)calloc((size_t)n, 1);
     for (int i = 0; i < n; i++) { st[i] = M->state; pos[i] = i; }
-    want[n - 1] = 1;
     double t0 = now_s();
-    TernaryError e = transformer_forward_multi_rows(tok, NULL, pos, st, n, 0, NULL, &cfg,
+    TernaryError e = transformer_forward_multi_rows(tok, NULL, pos, st, n, 0, NULL, &M->config,
                                                     &M->weights, &sb, &M->moe_config, tp, NULL);
     double t = now_s() - t0;
     if (e != TN_OK) { fprintf(stderr, "cpu forward: %s\n", tn_error_str(e)); exit(1); }
-    memcpy(hidden, sb.x, (size_t)n * sh->D * sizeof(float));
-    if (logits) {
-        /* Every layer: the head on the last row, as the engine runs it. */
-        e = transformer_forward_multi_rows(tok, NULL, pos, st, n, 1, want, &M->config,
-                                           &M->weights, &sb, &M->moe_config, tp, logits);
-        if (e != TN_OK) { fprintf(stderr, "cpu head: %s\n", tn_error_str(e)); exit(1); }
-    }
+    memcpy(hidden, sb.x, (size_t)n * M->config.dim * sizeof(float));
     spec_batch_scratch_free(&sb);
-    free(st); free(pos); free(want);
+    free(st); free(pos);
     return t;
 }
 
@@ -470,88 +206,46 @@ static void print_profile(ov_infer_request_t *rq, const OvIr *ir) {
     ov_profiling_info_list_free(&pl);
 }
 
-#define OV_OK(call)                                                                   \
-    do {                                                                              \
-        if ((call) != OK) {                                                           \
-            fprintf(stderr, "%s failed: %s\n", #call, ov_get_last_err_msg());         \
-            return 1;                                                                 \
-        }                                                                             \
-    } while (0)
 
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: ov_prefill <model.gguf> [layers] [chunk] [threads] [device] [prompt]\n");
-        return 1;
-    }
-    int L = argc > 2 ? atoi(argv[2]) : 0, C = argc > 3 ? atoi(argv[3]) : 256;
-    int threads = argc > 4 ? atoi(argv[4]) : 8;
-    const char *dev = argc > 5 ? argv[5] : "NPU";
-    const char *prompt = argc > 6 ? argv[6] : "The capital of France is";
-    tn_simd_init();
-    tn_q8_0_f32_activations = 1;   /* the device runs f32 activations; compare like for like */
+/* One compiled graph (C rows, P past positions) and its request. */
+typedef struct {
+    ov_model_t          *model;
+    ov_compiled_model_t *cm;
+    ov_infer_request_t  *rq;
+    ov_tensor_t         *wt;
+    OvIr                 ir;
+    double               compile_s;
+} Graph;
 
-    /* The model and the prompt's tokens. */
-    ThreadPool *tp = threadpool_create(threads);
-    static LoadedModel M;
-    memset(&M, 0, sizeof(M));
-    if (load_gguf_model(&M, argv[1], false, C + 8, tp, false) != TN_OK) {
-        fprintf(stderr, "cannot load %s\n", argv[1]);
-        return 1;
-    }
-    const char *why = unsupported(&M);
-    if (why) { printf("model not supported by ov_prefill: %s\n", why); return 1; }
-    if (L <= 0 || L > M.config.n_layers) L = M.config.n_layers;
-    static Tokenizer tk;
-    if (tokenizer_load_from_gguf(&tk, &M.gguf_hdr) != TN_OK) { fprintf(stderr, "tokenizer\n"); return 1; }
-    int *tok = (int *)malloc((size_t)C * sizeof(int));
-    int n = tokenizer_encode(&tk, prompt, strlen(prompt), tok, C);
-    if (n <= 0 || n > C) { fprintf(stderr, "prompt: %d tokens for a chunk of %d\n", n, C); return 1; }
-    /* DAVROS_OV_FILL=1: repeat the prompt's tokens to fill the chunk, so the
-     * CPU times the same C rows the device runs. */
-    if (getenv("DAVROS_OV_FILL")) {
-        for (int i = n; i < C; i++) tok[i] = tok[i % n];
-        n = C;
-    }
-    Shape sh = { &M.gguf_hdr, &M.config, C, M.config.dim, M.config.n_heads, M.config.n_kv_heads,
-                 M.config.dim / M.config.n_heads, M.config.hidden_dim, L, M.state->rope_freq };
-    printf("model %s: %d layers (running %d), dim %d, heads %d/%d, ffn %d; prompt %d tokens, "
-           "chunk %d\n", argv[1], M.config.n_layers, L, sh.D, sh.H, sh.KV, sh.F, n, C);
+static const char *g_dev;
 
-    /* The graph. */
-    OvIr ir;
-    memset(&ir, 0, sizeof(ir));
+/* Builds, reads and compiles the graph for (C, P) on g_dev. */
+static void graph_make(Graph *g, ov_core_t *core, const LoadedModel *M, int C, int P,
+                       const char *cache, int prof) {
+    char err[256] = "";
+    memset(g, 0, sizeof(*g));
     double t0 = now_s();
-    build(&ir, &sh);
+    if (ov_graph_build(&g->ir, &M->config, &M->weights, C, P, gguf_dequant, err, sizeof(err)) != 0) {
+        fprintf(stderr, "graph: %s\n", err);
+        exit(1);
+    }
     size_t xml_len = 0;
-    char *xml = ovir_finish(&ir, &xml_len);
-    printf("IR: %d nodes, %.1f KB of XML, %.1f MB of weights, built in %.2f s\n", ir.n_nodes,
-           xml_len / 1024.0, ir.w_n / 1e6, now_s() - t0);
-
-    /* OpenVINO: read, compile, run. */
-    ov_core_t *core = NULL;
-    OV_OK(ov_core_create(&core));
-    ov_available_devices_t devs = { 0 };
-    OV_OK(ov_core_get_available_devices(core, &devs));
-    int listed = 0;
-    for (size_t i = 0; i < devs.size; i++)
-        if (strncmp(devs.devices[i], dev, strlen(dev)) == 0) listed = 1;
-    if (!listed) { printf("%s not listed by OpenVINO\n", dev); return 77; }
-    int64_t wd = (int64_t)ir.w_n;
-    ov_shape_t ws, xs;
-    ov_tensor_t *wt = NULL, *xt = NULL, *yt = NULL;
+    char *xml = ovir_finish(&g->ir, &xml_len);
+    if (!xml) { fprintf(stderr, "graph: out of memory\n"); exit(1); }
+    printf("IR (C %d, P %d): %d nodes, %.1f KB of XML, %.1f MB of weights, built in %.2f s\n", C, P,
+           g->ir.n_nodes, xml_len / 1024.0, g->ir.w_n / 1e6, now_s() - t0);
+    int64_t wd = (int64_t)g->ir.w_n;
+    ov_shape_t ws;
     OV_OK(ov_shape_create(1, &wd, &ws));
-    OV_OK(ov_tensor_create_from_host_ptr(U8, ws, ir.w, &wt));
-    ov_model_t *model = NULL;
-    OV_OK(ov_core_read_model_from_memory_buffer(core, xml, xml_len, wt, &model));
-    const char *cache = getenv("DAVROS_OV_CACHE") ? getenv("DAVROS_OV_CACHE") : "ov_cache";
-    ov_compiled_model_t *cm = NULL;
-    t0 = now_s();
+    OV_OK(ov_tensor_create_from_host_ptr(U8, ws, g->ir.w, &g->wt));
+    ov_shape_free(&ws);
+    OV_OK(ov_core_read_model_from_memory_buffer(core, xml, xml_len, g->wt, &g->model));
+    free(xml);
     /* The compile properties: the cache, then the optional ones. */
     ov_property_t props[16];
     size_t np = 0;
     props[np].key = ov_property_key_cache_dir; props[np++].value = cache;
     const char *prec = getenv("DAVROS_OV_PRECISION");
-    int prof = getenv("DAVROS_OV_PROFILE") != NULL;
     if (prof) { props[np].key = ov_property_key_enable_profiling; props[np++].value = "YES"; }
     if (prec) { props[np].key = ov_property_key_hint_inference_precision; props[np++].value = prec; }
     static char extra[1024];
@@ -563,73 +257,183 @@ int main(int argc, char **argv) {
         props[np].key = kv;
         props[np++].value = eq + 1;
     }
-    OV_OK(ov_core_compile_model_props(core, model, dev, np, props, &cm));
-    printf("%s: compiled in %.2f s\n", dev, now_s() - t0);
-    ov_infer_request_t *rq = NULL;
-    OV_OK(ov_compiled_model_create_infer_request(cm, &rq));
-    float *x = (float *)calloc((size_t)C * sh.D, sizeof(float));
-    for (int i = 0; i < n; i++) transformer_embed_token(x + (size_t)i * sh.D, tok[i], &M.config, &M.weights);
-    int64_t xd[2] = { C, sh.D };
-    OV_OK(ov_shape_create(2, xd, &xs));
-    OV_OK(ov_tensor_create_from_host_ptr(F32, xs, x, &xt));
-    OV_OK(ov_infer_request_set_input_tensor_by_index(rq, 0, xt));
+    t0 = now_s();
+    OV_OK(ov_core_compile_model_props(core, g->model, g_dev, np, props, &g->cm));
+    g->compile_s = now_s() - t0;
+    printf("%s: graph (C %d, P %d) compiled in %.2f s\n", g_dev, C, P, g->compile_s);
+    OV_OK(ov_compiled_model_create_infer_request(g->cm, &g->rq));
+}
+
+static void graph_free(Graph *g) {
+    ov_infer_request_free(g->rq);
+    ov_compiled_model_free(g->cm);
+    ov_model_free(g->model);
+    ov_tensor_free(g->wt);
+    ovir_free(&g->ir);
+}
+
+/* Copies n floats into the request's input i. */
+static void set_input(ov_infer_request_t *rq, size_t i, const float *src, size_t n) {
+    ov_tensor_t *t = NULL;
+    void *p = NULL;
+    OV_OK(ov_infer_request_get_input_tensor_by_index(rq, i, &t));
+    OV_OK(ov_tensor_data(t, &p));
+    memcpy(p, src, n * sizeof(float));
+    ov_tensor_free(t);
+}
+
+/* The request's output i's data (valid until the next infer). */
+static float *output(ov_infer_request_t *rq, size_t i) {
+    ov_tensor_t *t = NULL;
+    void *p = NULL;
+    OV_OK(ov_infer_request_get_output_tensor_by_index(rq, i, &t));
+    OV_OK(ov_tensor_data(t, &p));
+    ov_tensor_free(t);
+    return (float *)p;
+}
+
+/* Runs chunk k (rows [k C, k C + n) of tok) through g, past K/V from kvp
+ * ([layers][2][KV][P][hd], NULL for P = 0); the hidden states into h
+ * ([C][dim]) and the chunk's K/V appended into kvp's next C positions
+ * when kv_out is not NULL ([layers][2][KV][C][hd]). Returns the median
+ * seconds of RUNS runs. */
+static double chunk_run(Graph *g, const LoadedModel *M, const int *tok, int C, int P, int pos0, int n,
+                        const float *kvp, float *h, float *kv_out) {
+    const Config *cfg = &M->config;
+    const int D = cfg->dim, hd = D / cfg->n_heads, L = cfg->n_layers;
+    const size_t qw = (size_t)cfg->n_heads * hd, kw = (size_t)cfg->n_kv_heads * hd;
+    float *x = (float *)calloc((size_t)C * D, sizeof(float));
+    float *cq = (float *)malloc((size_t)C * qw * sizeof(float)), *sq = (float *)malloc((size_t)C * qw * sizeof(float));
+    float *ck = (float *)malloc((size_t)C * kw * sizeof(float)), *sk = (float *)malloc((size_t)C * kw * sizeof(float));
+    float *mask = (float *)malloc((size_t)C * (P + C) * sizeof(float));
+    for (int i = 0; i < n; i++) transformer_embed_token(x + (size_t)i * D, tok[i], cfg, &M->weights);
+    ov_graph_rope(cfg, M->state->rope_freq, C, pos0, n, cq, sq, ck, sk);
+    ov_graph_mask(C, P, pos0, n, mask);
+    set_input(g->rq, OV_GRAPH_IN_X, x, (size_t)C * D);
+    set_input(g->rq, OV_GRAPH_IN_CQ, cq, (size_t)C * qw);
+    set_input(g->rq, OV_GRAPH_IN_SQ, sq, (size_t)C * qw);
+    set_input(g->rq, OV_GRAPH_IN_CK, ck, (size_t)C * kw);
+    set_input(g->rq, OV_GRAPH_IN_SK, sk, (size_t)C * kw);
+    set_input(g->rq, OV_GRAPH_IN_MASK, mask, (size_t)C * (P + C));
+    const size_t past = (size_t)cfg->n_kv_heads * P * hd;
+    for (int i = 0; P && i < 2 * L; i++) set_input(g->rq, OV_GRAPH_IN_PAST + (size_t)i, kvp + (size_t)i * past, past);
     double t[RUNS];
     for (int r = 0; r < RUNS; r++) {
         double a = now_s();
-        OV_OK(ov_infer_request_infer(rq));
+        OV_OK(ov_infer_request_infer(g->rq));
         t[r] = now_s() - a;
     }
-    double tmin = t[0], tmed;
-    for (int i = 1; i < RUNS; i++) if (t[i] < tmin) tmin = t[i];
     for (int i = 0; i < RUNS; i++)
         for (int j = i + 1; j < RUNS; j++) if (t[j] < t[i]) { double s = t[i]; t[i] = t[j]; t[j] = s; }
-    tmed = t[RUNS / 2];
-    OV_OK(ov_infer_request_get_output_tensor_by_index(rq, 0, &yt));
-    void *yp = NULL;
-    OV_OK(ov_tensor_data(yt, &yp));
-    const float *dev_h = (const float *)yp;
-    printf("%s: %d-row chunk in %.2f ms median (min %.2f): %.0f chunk rows/s, %.0f prompt tok/s\n",
-           dev, C, tmed * 1e3, tmin * 1e3, C / tmed, n / tmed);
-    if (prof) print_profile(rq, &ir);
+    memcpy(h, output(g->rq, 0), (size_t)C * D * sizeof(float));
+    for (int i = 0; kv_out && i < 2 * L; i++)
+        memcpy(kv_out + (size_t)i * cfg->n_kv_heads * C * hd, output(g->rq, 1 + (size_t)i),
+               (size_t)cfg->n_kv_heads * C * hd * sizeof(float));
+    free(x); free(cq); free(sq); free(ck); free(sk); free(mask);
+    return t[RUNS / 2];
+}
 
-    /* davros's CPU forward over the same rows. */
-    float *cpu_h = (float *)malloc((size_t)n * sh.D * sizeof(float));
-    int full = L == M.config.n_layers;
-    int V = M.config.vocab_size;
-    float *cpu_l = full ? (float *)malloc((size_t)V * sizeof(float)) : NULL;
-    double tc = cpu_run(&M, &sh, tok, n, tp, cpu_h, cpu_l);
-    printf("cpu (davros, %d threads): %d rows through %d layers in %.2f ms: %.0f tok/s\n",
-           threads, n, L, tc * 1e3, n / tc);
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: ov_prefill <model.gguf> [chunks 1|2] [chunk] [threads] [device] [prompt]\n");
+        return 1;
+    }
+    int chunks = argc > 2 ? atoi(argv[2]) : 2, C = argc > 3 ? atoi(argv[3]) : 256;
+    int threads = argc > 4 ? atoi(argv[4]) : 8;
+    g_dev = argc > 5 ? argv[5] : "NPU";
+    const char *prompt = argc > 6 ? argv[6] : "The capital of France is";
+    if (chunks != 1 && chunks != 2) chunks = 2;
+    tn_simd_init();
+    tn_q8_0_f32_activations = 1;   /* the device runs f32 activations; compare like for like */
+
+    /* Step 1: the model and the prompt's tokens. */
+    ThreadPool *tp = threadpool_create(threads);
+    static LoadedModel M;
+    memset(&M, 0, sizeof(M));
+    if (load_gguf_model(&M, argv[1], false, chunks * C + 8, tp, false) != TN_OK) {
+        fprintf(stderr, "cannot load %s\n", argv[1]);
+        return 1;
+    }
+    const char *why = ov_graph_supported(&M.config, &M.weights, &M.moe_config);
+    if (why) { printf("model not supported by the OpenVINO graph: %s\n", why); return 1; }
+    static Tokenizer tk;
+    if (tokenizer_load_from_gguf(&tk, &M.gguf_hdr) != TN_OK) { fprintf(stderr, "tokenizer\n"); return 1; }
+    int N = chunks * C;
+    int *tok = (int *)malloc((size_t)N * sizeof(int));
+    int n = tokenizer_encode(&tk, prompt, strlen(prompt), tok, N);
+    if (n <= 0) { fprintf(stderr, "prompt: no tokens\n"); return 1; }
+    if (getenv("DAVROS_OV_FILL")) {
+        for (int i = n; i < N; i++) tok[i] = tok[i % n];
+        n = N;
+    }
+    /* A short prompt in two chunks: the first chunk takes all but its last
+     * rows, so the second has something to attend to. */
+    int n1 = chunks == 1 ? (n < C ? n : C) : (n > C ? C : n - n / 2), n2 = n - n1;
+    if (chunks == 2 && (n2 < 1 || n2 > C)) { fprintf(stderr, "prompt: %d tokens for 2 x %d\n", n, C); return 1; }
+    if (chunks == 1) n = n1;
+    const int D = M.config.dim, V = M.config.vocab_size, L = M.config.n_layers;
+    const int hd = D / M.config.n_heads;
+    printf("model %s: %d layers, dim %d, heads %d/%d, ffn %d; prompt %d tokens (%d + %d), chunk %d\n",
+           argv[1], L, D, M.config.n_heads, M.config.n_kv_heads, M.config.hidden_dim, n, n1, n2, C);
+
+    /* Step 2: OpenVINO and the graphs: P = 0, and P = C for the second chunk. */
+    ov_core_t *core = NULL;
+    OV_OK(ov_core_create(&core));
+    ov_available_devices_t devs = { 0 };
+    OV_OK(ov_core_get_available_devices(core, &devs));
+    int listed = 0;
+    for (size_t i = 0; i < devs.size; i++)
+        if (strncmp(devs.devices[i], g_dev, strlen(g_dev)) == 0) listed = 1;
+    if (!listed) { printf("%s not listed by OpenVINO\n", g_dev); return 77; }
+    const char *cache = getenv("DAVROS_OV_CACHE") ? getenv("DAVROS_OV_CACHE") : "ov_cache";
+    int prof = getenv("DAVROS_OV_PROFILE") != NULL;
+    Graph g0, g1;
+    graph_make(&g0, core, &M, C, 0, cache, prof && chunks == 1);
+    if (chunks == 2) graph_make(&g1, core, &M, C, C, cache, prof);
+
+    /* Step 3: the chunks. The first one's K/V becomes the second's past
+     * (its first n1 positions; the rest, padding rows, is masked). */
+    const size_t kvc = (size_t)2 * L * M.config.n_kv_heads * C * hd;
+    float *h = (float *)malloc((size_t)N * D * sizeof(float));
+    float *kv = (float *)malloc(kvc * sizeof(float));
+    double t0 = chunk_run(&g0, &M, tok, C, 0, 0, n1, NULL, h, kv);
+    printf("%s: chunk 1 (P 0, %d rows) %.2f ms median: %.0f chunk rows/s\n", g_dev, n1, t0 * 1e3, C / t0);
+    if (chunks == 2) {
+        double t1 = chunk_run(&g1, &M, tok + n1, C, C, n1, n2, kv, h + (size_t)n1 * D, NULL);
+        printf("%s: chunk 2 (P %d, %d rows) %.2f ms median: %.0f chunk rows/s\n", g_dev, C, n2, t1 * 1e3, C / t1);
+        if (prof) print_profile(g1.rq, &g1.ir);
+    } else if (prof) {
+        print_profile(g0.rq, &g0.ir);
+    }
+
+    /* Step 4: davros's CPU over the same rows, and the comparison. */
+    float *cpu_h = (float *)malloc((size_t)n * D * sizeof(float));
+    double tc = cpu_run(&M, tok, n, tp, cpu_h);
+    printf("cpu (davros, %d threads): %d rows in %.2f ms\n", threads, n, tc * 1e3);
+    float *dl = (float *)malloc((size_t)V * sizeof(float)), *cl = (float *)malloc((size_t)V * sizeof(float));
     int ok = 1;
-    if (full) {
-        /* The CPU's sb.x is before the final norm; compare logits instead. */
-        float *dev_l = (float *)malloc((size_t)V * sizeof(float));
-        head_logits(&M.gguf_hdr, dev_h + (size_t)(n - 1) * sh.D, sh.D, V, dev_l);
-        double e2;
-        double c = compare(dev_l, cpu_l, 1, V, &e2);
-        int a = argmax(dev_l, V), b = argmax(cpu_l, V);
+    for (int k = 0; k < chunks; k++) {
+        int r0 = k ? n1 : 0, nr = k ? n2 : n1;
+        double e2, el2;
+        double c = compare(h + (size_t)r0 * D, cpu_h + (size_t)r0 * D, nr, D, &e2);
+        head_logits(&M, h + (size_t)(r0 + nr - 1) * D, dl);
+        head_logits(&M, cpu_h + (size_t)(r0 + nr - 1) * D, cl);
+        double lc = compare(dl, cl, 1, V, &el2);
+        int a = argmax(dl, V), b = argmax(cl, V);
         char ta[64], tb[64];
-        snprintf(ta, sizeof(ta), "%s", tokenizer_decode(&tk, tok[n - 1], a));
-        snprintf(tb, sizeof(tb), "%s", tokenizer_decode(&tk, tok[n - 1], b));
-        printf("last-row logits: cosine %.6f, relative L2 %.2e; argmax %s %d '%s', cpu %d '%s'\n",
-               c, e2, dev, a, ta, b, tb);
-        ok = a == b && c > 0.999;
-        free(dev_l);
-    } else {
-        double e2;
-        double c = compare(dev_h, cpu_h, n, sh.D, &e2);
-        printf("hidden states after %d layer(s), %d rows: worst cosine %.6f, worst relative L2 "
-               "%.2e\n", L, n, c, e2);
-        ok = c > 0.999;
+        snprintf(ta, sizeof(ta), "%s", tokenizer_decode(&tk, tok[r0 + nr - 1], a));
+        snprintf(tb, sizeof(tb), "%s", tokenizer_decode(&tk, tok[r0 + nr - 1], b));
+        printf("chunk %d: hidden states worst cosine %.6f, worst relative L2 %.2e; last-row logits "
+               "cosine %.6f, argmax %s %d '%s', cpu %d '%s'\n", k + 1, c, e2, lc, g_dev, a, ta, b, tb);
+        ok &= c > 0.999 && a == b;
     }
     printf("%s\n", ok ? "MATCH" : "MISMATCH");
 
-    ov_tensor_free(yt); ov_tensor_free(xt); ov_tensor_free(wt);
-    ov_shape_free(&xs); ov_shape_free(&ws);
-    ov_infer_request_free(rq); ov_compiled_model_free(cm); ov_model_free(model);
-    ov_available_devices_free(&devs); ov_core_free(core);
-    ovir_free(&ir);
-    free(xml); free(x); free(cpu_h); free(cpu_l); free(tok);
+    graph_free(&g0);
+    if (chunks == 2) graph_free(&g1);
+    ov_available_devices_free(&devs);
+    ov_core_free(core);
+    free(h); free(kv); free(cpu_h); free(dl); free(cl); free(tok);
     threadpool_destroy(tp);
     return ok ? 0 : 1;
 }
