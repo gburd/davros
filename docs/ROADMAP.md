@@ -146,7 +146,7 @@ it. "Not planned" is a decision, not a gap in this list.
 
 | Missing | Plan |
 |---|---|
-| Apple Metal; AMD HIP/ROCm; Intel SYCL/Level Zero | 5.3, 5.14 |
+| Apple Metal; Intel SYCL/Level Zero; a run of the HIP backend on AMD hardware (built 2026-11-26, untested) | 5.3, 5.5, 5.14 |
 | NPUs (Intel OpenVINO, AMD XDNA, Apple ANE) | 5.7 |
 | Several GPUs per model (layers over devices, tensor parallel); multi-host tensor parallel | 5.6 |
 | macOS builds (FreeBSD, illumos and riscv64 done 2026-11-25) | Stage 4 items 1, 5 |
@@ -804,6 +804,15 @@ and a placement planner decides which device runs which layers and which rows.
    TR3 against Q3_K_M c16 rerun. Open: flash-decoding for many-row decode attention (16-row
    decode is 46% attention), the c16 TTFT tail (chunked prefill interleaved with decode, 3.6),
    F16/BF16 or int8 prefill GEMMs.)
+   (**2026-11-26, HIP**: `davros-hip.so` from the same sources, `make HIP=1 HIP_ARCH=gfx...` or
+   CMake `-DDAVROS_HIP=ON`, `--device hip`; a name mapping (`include/cuda/cu_compat.h`), not a
+   hipified copy; 32-lane warps with width-32 shuffles, so a wave64 holds two; the mma.sync
+   kernels are off on HIP (Q8_0 on the dp4a GEMV through sdot4/sudot4, prompts on the one-row
+   attention kernel); hipBLAS for the GEMMs, atomics off. Built with 0 warnings and no register
+   spills for gfx90a, gfx942, gfx1100 and 13 more targets in a ROCm 7.2.4 container; **untested
+   on AMD hardware** (no ROCm host). CUDA output and SASS unchanged on the T4. Owed on an AMD
+   GPU: test_cu_ops, test_cu_model, the GPU e2e with `E2E_DEVICE=hip`, the wrong-gfx refusal, a
+   serving comparison with llama.cpp's HIP build. Open: MFMA/WMMA kernels, AMD tuning.)
 6. **Several GPUs:** layers placed over up to 16 devices from free memory, then tensor
    parallel inside pairs of GPUs with pipeline across pairs (ds4 §4.7, vLLM/SGLang TP). Later,
    tensor parallel between two hosts over RDMA with TCP fallback, the verbs library loaded with
