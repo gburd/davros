@@ -92,7 +92,7 @@ static void test_config_reflects_defaults_and_limits(void) {
     TEST_ASSERT(ja && strstr(ja, "\"auto\":{\"choice\":\"cpu\",\"cached\":true,\"reprobe\":false,\"probe_ms\":0,\"rounds\":3,"
                                  "\"margin\":0.1,\"tok_per_s\":{\"gpu\":62,\"cpu\":138,\"data\":120},"
                                  "\"comparisons\":[{\"mode\":\"cpu\",\"against\":\"gpu\",\"gain\":1.25,"
-                                 "\"spread\":0.5,\"needed\":0.6,\"taken\":true}]}"),
+                                 "\"spread\":0.5,\"needed\":0.6,\"taken\":true,\"tie\":false}]}"),
                 "placement.auto: the decision, its medians and the comparison made");
     free(ja);
     free(ctx.server_config.ui_title);

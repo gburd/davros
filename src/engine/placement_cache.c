@@ -13,9 +13,11 @@
 #include <xtc.h>
 #include <xtc_fs.h>
 
-/* 2: the rule's drags pair with a measured step (w5-place review F1); a
- * decision taken under the least-drag rule is probed again. */
-#define PLACEMENT_CACHE_TAG "davros-placement 2"
+/* A new version when the rule changes and its constants do not, so a
+ * decision taken under the old rule is probed again: 2, the drags pair
+ * with a measured step (w5-place review F1); 3, a gain on the bar after
+ * the most rounds is a tie. */
+#define PLACEMENT_CACHE_TAG "davros-placement 3"
 
 /* Appends s and its terminating NUL to buf at *len (cut at cap). */
 static void put_str(char *buf, size_t cap, size_t *len, const char *s) {

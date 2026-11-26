@@ -150,6 +150,23 @@ int placement_more_rounds(const PlacementCmp *c) {
     return c->a >= 0 && fabs(c->gain - c->need) < PLACEMENT_MORE_MADS * c->spread + PLACEMENT_MORE_SLACK;
 }
 
+double placement_tie_band(const PlacementCmp *c) {
+    /* Rounds that disagree by more than the floor were hit by bursts,
+     * which the best round's gain leaves out: not a tie. */
+    return fmin(PLACEMENT_MORE_MADS * c->spread + PLACEMENT_MORE_SLACK, PLACEMENT_NOISE_FLOOR);
+}
+
+int placement_tie(const PlacementCmp *c) {
+    return c->a >= 0 && !c->won && c->gain > c->need;
+}
+
+/* After the most rounds, a challenger over the bar by less than its tie
+ * band is a tie, and a tie goes to the simpler mode: another probe would
+ * land on either side of the bar. */
+static void settle_tie(PlacementCmp *c, int n) {
+    if (n >= PLACEMENT_PROBE_MAX && c->won && c->gain - c->need < placement_tie_band(c)) c->won = 0;
+}
+
 int placement_pick_stable(const PlacementFit *rounds, int n, double margin, PlacementChoice *out) {
     double t[3][64];
     if (n > 64) n = 64;
@@ -192,8 +209,10 @@ int placement_pick_stable(const PlacementFit *rounds, int n, double margin, Plac
      * then data against that one. */
     const PlacementCmp none = { -1, -1, 0, 0, 0, 0 };
     c.cpu = f->cpu_ok ? compare(c.tps, t, n, PLACEMENT_CPU, PLACEMENT_GPU, margin) : none;
+    settle_tie(&c.cpu, n);
     int alone = c.cpu.won ? PLACEMENT_CPU : PLACEMENT_GPU;
     c.data = f->slots > 1 && !f->data_no_room ? compare(c.tps, t, n, PLACEMENT_DATA, alone, margin) : none;
+    settle_tie(&c.data, n);
     c.pick = c.data.won ? PLACEMENT_DATA : alone;
     *out = c;
     return c.pick;

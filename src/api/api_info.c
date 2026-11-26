@@ -424,6 +424,7 @@ char *api_config_json(const ApiContext *ctx) {
             jb_raw(&jb, ","); jb_key(&jb, "spread"); jb_num(&jb, cmp[k]->spread);
             jb_raw(&jb, ","); jb_key(&jb, "needed"); jb_num(&jb, cmp[k]->need);
             jb_raw(&jb, ","); jb_key(&jb, "taken"); jb_bool(&jb, cmp[k]->won);
+            jb_raw(&jb, ","); jb_key(&jb, "tie"); jb_bool(&jb, placement_tie(cmp[k]));
             jb_raw(&jb, "}");
         }
         jb_raw(&jb, "]}");

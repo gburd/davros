@@ -488,6 +488,39 @@ static void test_pick_stable_paired(void) {
     TEST_ASSERT(c.data.gain > 0.10 && c.data.gain < 0.115, "the gain of the concurrent step measured");
 }
 
+/* A gain on the bar is a tie (the T4, SmolLM2-135M Q8_0 at --parallel 16:
+ * data 12.2-13.8% over the GPU on ten starts, the bar 13%). Seven rounds
+ * whose CPU step at 16 rows alternates 87 and 89 ms (data +13.3% and
+ * +12.9%) leave the best round over the bar but within its noise band:
+ * the GPU, called a tie. A gain clear of the band after seven rounds, or
+ * one the loop stopped on before seven, keeps the plain rule. */
+static void test_pick_stable_tie(void) {
+    PlacementFit r[PLACEMENT_PROBE_MAX];
+    PlacementChoice c;
+    for (int k = 0; k < PLACEMENT_PROBE_MAX; k++) {
+        double c16 = k % 2 ? 0.089 : 0.087;
+        PlacementFit f = { 16, 1, placement_cost_fit(1, 0.020, 16, 0.040), placement_cost_fit(1, 0.025, 16, c16),
+                           1.0, 1.0, 0 };
+        r[k] = f;
+    }
+    int pick = placement_pick_stable(r, PLACEMENT_PROBE_MAX, PLACEMENT_DATA_MARGIN, &c);
+    printf("  on the bar, %d rounds: pick %d gain %.1f%% band %.1f%%\n", c.rounds, pick, c.data.gain * 100,
+           placement_tie_band(&c.data) * 100);
+    TEST_ASSERT(c.data.gain > c.data.need && c.data.gain < c.data.need + placement_tie_band(&c.data),
+                "the gain is over the bar, in its tie band");
+    TEST_ASSERT_EQ(pick, PLACEMENT_GPU, "a tie after the most rounds: the GPU alone");
+    TEST_ASSERT(placement_tie(&c.data) && !placement_tie(&c.cpu), "data is the tie, the CPU lost outright");
+    /* Fewer rounds than the most: the loop would take another, so no tie
+     * yet; the gain over the bar is taken for now. */
+    TEST_ASSERT_EQ(placement_pick_stable(r, PLACEMENT_PROBE_ROUNDS, PLACEMENT_DATA_MARGIN, &c), PLACEMENT_DATA,
+                   "three rounds: not yet a tie");
+    /* Clear of the band (CPU 80 ms at 16 rows, data +14.3%): data. */
+    for (int k = 0; k < PLACEMENT_PROBE_MAX; k++) r[k].cpu = placement_cost_fit(1, 0.025, 16, 0.080);
+    TEST_ASSERT_EQ(placement_pick_stable(r, PLACEMENT_PROBE_MAX, PLACEMENT_DATA_MARGIN, &c), PLACEMENT_DATA,
+                   "clear of the band after seven rounds: data");
+    TEST_ASSERT(!placement_tie(&c.data), "no tie");
+}
+
 /* The placement cache: a saved decision comes back bit for bit under its
  * key; another model, driver, thread count or --parallel is another key;
  * a damaged file is a miss. */
@@ -533,7 +566,7 @@ static void test_cache(void) {
                 "the entry comes back exactly");
     TEST_ASSERT(placement_cache_load(got_dir, key ^ 1, &back) == 0, "another key: a miss");
     FILE *f = fopen(path, "w");
-    if (f) { fputs("davros-placement 2 00000000 0 1\n", f); fclose(f); }
+    if (f) { fputs("davros-placement 3 00000000 0 1\n", f); fclose(f); }
     TEST_ASSERT(placement_cache_load(got_dir, key, &back) == 0, "a truncated file: a miss");
     remove(path);
     unsetenv("DAVROS_CACHE_DIR");
@@ -571,6 +604,7 @@ int main(void) {
     RUN_TEST(test_cache);
     RUN_TEST(test_pick_stable);
     RUN_TEST(test_pick_stable_paired);
+    RUN_TEST(test_pick_stable_tie);
     RUN_TEST(test_pick_stable_noise);
     RUN_TEST(test_route_step);
     RUN_TEST(test_pick_route);

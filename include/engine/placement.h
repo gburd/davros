@@ -142,7 +142,11 @@ typedef struct {
  * placement_more_rounds whether another round may still move the gain
  * across the bar. The simplest choice is one device: the GPU, unless the
  * CPU beats it (and f->cpu_ok); data must beat that device (and slots > 1,
- * and !data_no_room). Fills *out; returns out->pick. */
+ * and !data_no_room). At PLACEMENT_PROBE_MAX rounds a challenger over the
+ * bar by less than its tie band (placement_tie_band) is a tie and is not
+ * taken (placement_tie): on the T4, SmolLM2-135M Q8_0 at --parallel 16 read
+ * data 12.2-13.8% over the GPU against the 13% bar over ten starts, so a
+ * fresh probe landed on either side. Fills *out; returns out->pick. */
 int placement_pick_stable(const PlacementFit *rounds, int n, double margin, PlacementChoice *out);
 
 /* The noise the stable rule's bar allows for above margin (2026-11-25): on
@@ -159,6 +163,16 @@ int placement_pick_stable(const PlacementFit *rounds, int n, double margin, Plac
 #define PLACEMENT_MORE_MADS  2.0
 #define PLACEMENT_MORE_SLACK 0.01
 int placement_more_rounds(const PlacementCmp *c);
+
+/* How far over its bar c's gain must be, after the most rounds, not to be
+ * a tie: the band placement_more_rounds uses, at most
+ * PLACEMENT_NOISE_FLOOR (CPU bursts on arnold spread the rounds' gains by
+ * tens of percent around a clear 43% win). */
+double placement_tie_band(const PlacementCmp *c);
+
+/* 1 when c's challenger gained more than its bar and was not taken: the
+ * stable rule called it a tie after the most rounds. */
+int placement_tie(const PlacementCmp *c);
 
 /* The most probe rounds a cold start takes (placement_more_rounds). */
 #define PLACEMENT_PROBE_MAX 7

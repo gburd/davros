@@ -430,6 +430,9 @@ static void log_cmp(const char *what, const PlacementCmp *c) {
     printf("[placement] auto: %s: %s %+.1f%% over %s (rounds deviate %.1f%%), needs > %.1f%%: %s\n", what,
            name[c->a], c->gain * 100, name[c->b], c->spread * 100, c->need * 100,
            c->won ? "taken" : "not taken");
+    if (placement_tie(c))
+        printf("[placement] auto: %s gains %.1f%% +- %.1f%%, within noise of the %.0f%% bar: %s\n",
+               name[c->a], c->gain * 100, placement_tie_band(c) * 100, c->need * 100, name[c->b]);
 }
 
 /* Whether data mode's CPU copy fits the RAM free now: the KV of --parallel

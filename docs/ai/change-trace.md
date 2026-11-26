@@ -10,7 +10,9 @@
   absolute deviations + 1% of its bar (`placement_more_rounds`); each mode rated on the best round
   (every step time at its least over the rounds, each drag the least step beside the other
   device over that least step alone); a challenger wins above a fixed bar,
-  margin + `PLACEMENT_NOISE_FLOOR` (13%); the simplest choice is one device.
+  margin + `PLACEMENT_NOISE_FLOOR` (13%); the simplest choice is one device; after 7 rounds a
+  gain over the bar by less than its band (2 deviations + 1%, at most 3%) is a tie and goes to
+  one device (`placement_tie`).
   `engine/placement_cache` (decision per model content id, CPU model, SIMD backend and classifier,
   device name, backend and driver line, threads, `--parallel`, rows, `--gpu-layers` and the
   rule's constants; `--placement-reprobe`); `/v1/config` `features.placement.auto`.
