@@ -317,6 +317,7 @@ static void test_tiled_gemm_same_bits(void) {
         ok &= tiled_case(5, 9, 9, NULL, f16);
         ok &= tiled_case(93, 12, 9, NULL, f16);   /* AVX-512: 16-lane loop, one 8-lane step, tail */
         ok &= tiled_case(40, 12, 9, tp, f16);
+        ok &= tiled_case(700, 13, 37, tp, f16);   /* 33 tokens a block: two token blocks */
     }
     TEST_ASSERT(ok, "F16/F32 batched matmul, 8+ tokens: same bits as tn_vec_dot per pair");
     /* The tiled kernel must have run, or the comparison proved nothing. */
