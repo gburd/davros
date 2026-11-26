@@ -19,6 +19,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 #include <xtc.h>
 #include <xtc_accel.h>
@@ -35,24 +36,39 @@ static void parse_device(const char *device, char *name, size_t cap, int *index)
 
 /* The device index of --device name:X: X itself when it is a number, else
  * the first of ops' devices (its list, "i: NAME ...") whose name starts
- * with X (openvino:NPU, openvino:GPU); index (-1, the default device) when
- * there is no suffix or no device matches (open then says why). */
+ * with X, in any case (openvino:NPU, openvino:npu, openvino:GPU); index
+ * (-1, the default device) when there is no suffix. -2 when X names no
+ * device: printed, with the devices there are. */
 static int device_index(const DvBackendOps *ops, const char *device, int index) {
     const char *colon = strchr(device, ':');
     if (!colon || (colon[1] >= '0' && colon[1] <= '9')) return index;
-    char buf[4096] = "";
-    if (ops->list(buf, sizeof(buf)) < 0) return index;
-    size_t want = strlen(colon + 1);
+    char buf[4096] = "", names[1024] = "";
+    if (ops->list(buf, sizeof(buf)) < 0) {
+        fprintf(stderr, "Error: --device %s: %s lists no devices: %s\n", device, ops->name, buf);
+        return -2;
+    }
+    size_t want = strlen(colon + 1), used = 0;
     for (char *line = buf; *line; ) {
         char *nl = strchr(line, '\n'), *sp = strchr(line, ' ');
         if (nl) *nl = '\0';
-        if (sp && strncmp(sp + 1, colon + 1, want) == 0) return atoi(line);
+        if (sp && strlen(sp + 1) >= want) {
+            int eq = 1;
+            for (size_t k = 0; k < want && eq; k++)
+                eq = tolower((unsigned char)sp[1 + k]) == tolower((unsigned char)colon[1 + k]);
+            if (eq) return atoi(line);
+        }
+        if (sp && used < sizeof(names)) {
+            const char *end = strchr(sp + 1, ' ');
+            int k = snprintf(names + used, sizeof(names) - used, "%s%.*s", used ? ", " : "",
+                             (int)(end ? end - sp - 1 : (long)strlen(sp + 1)), sp + 1);
+            if (k > 0) used += (size_t)k;
+        }
         if (!nl) break;
         line = nl + 1;
     }
-    fprintf(stderr, "Warning: --device %s: no %s device named %s; using its default\n", device, ops->name,
-            colon + 1);
-    return index;
+    fprintf(stderr, "Error: --device %s: %s has no device named %s (it has: %s)\n", device, ops->name,
+            colon + 1, names[0] ? names : "none");
+    return -2;
 }
 
 /* The model's bytes: a .gguf's size, or a Hugging Face directory's shards. */
@@ -948,13 +964,16 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
                 "prompt chunks beside the CPU\n", o->device, o->placement, ops->name);
         return -1;
     }
+    if (index == -2) return -1;   /* device_index said why */
+    /* The model's own refusal first (QK-norm, biases, ...), then the KV. */
+    DvDevice *d = open_checked(ops, index, cfg, w, mc, o->device);
+    if (!d) return -1;
     const char *why = prefill_dev_supported(ctx->run_state);
     if (why) {
         fprintf(stderr, "Error: --device %s: %s\n", o->device, why);
+        ops->close(d);
         return -1;
     }
-    DvDevice *d = open_checked(ops, index, cfg, w, mc, o->device);
-    if (!d) return -1;
     DvPartSpec spec = { 0, cfg->n_layers, 1, max_seq, o->rows, mc };
     DvPart *p = ops->part_create(d, cfg, w, &spec, err, sizeof(err));
     if (!p) {

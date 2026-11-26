@@ -30,6 +30,7 @@
 #include "backend/backend.h"
 #include "ov/ov_graph.h"
 
+#include <ctype.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -74,6 +75,13 @@ static unsigned long long now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
 #endif
+}
+
+/* 1 when a and b are the same name in any case ("npu" is "NPU"). */
+static int same_name(const char *a, const char *b) {
+    for (; *a && *b; a++, b++)
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+    return *a == *b;
 }
 
 static void set_err(char *err, size_t cap, const char *what) {
@@ -279,7 +287,8 @@ static int ovb_list(char *buf, size_t cap) {
 
 /* index -1: the NPU (the device this module is for); else OpenVINO's
  * device index (ovb_list). DAVROS_OV_DEVICE=<name> overrides both (CPU, GPU:
- * the same graph on another OpenVINO device, for checking). */
+ * the same graph on another OpenVINO device, for checking; the name in any
+ * case, said at start). */
 static DvDevice *ovb_open(int index, char *err, size_t err_cap) {
     DvDevice *d = (DvDevice *)calloc(1, sizeof(*d));
     if (!d) { set_err(err, err_cap, "out of memory"); return NULL; }
@@ -298,18 +307,21 @@ static DvDevice *ovb_open(int index, char *err, size_t err_cap) {
     const char *want = getenv("DAVROS_OV_DEVICE");
     for (size_t i = 0; i < devs.size && !d->name[0]; i++) {
         const char *n = devs.devices[i];
-        int pick = want && *want ? strcmp(n, want) == 0
+        int pick = want && *want ? same_name(n, want)
                  : index < 0 ? strncmp(n, "NPU", 3) == 0 : (size_t)index == i;
         if (pick) snprintf(d->name, sizeof(d->name), "%s", n);
     }
     ov_available_devices_free(&devs);
     if (!d->name[0]) {
-        snprintf(err, err_cap, "OpenVINO lists no %s device (openvino --list-devices shows what it has)",
+        snprintf(err, err_cap, "OpenVINO lists no %s device (davros --list-devices shows what it has)",
                  want && *want ? want : index < 0 ? "NPU" : "such");
         ov_core_free(d->core);
         free(d);
         return NULL;
     }
+    if (want && *want)
+        fprintf(stderr, "[openvino] DAVROS_OV_DEVICE=%s: using OpenVINO's %s device, not the one --device "
+                "names\n", want, d->name);
     char *full = NULL;
     if (ov_core_get_property(d->core, d->name, ov_property_key_device_full_name, &full) == OK && full) {
         snprintf(d->full, sizeof(d->full), "%s", full);

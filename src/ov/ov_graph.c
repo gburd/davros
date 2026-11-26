@@ -328,7 +328,8 @@ const char *ov_graph_supported(const Config *cfg, const TransformerWeights *w, c
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
     if ((cfg->dim / cfg->n_heads) % 2) return "odd head width";
     for (int l = 0; l < cfg->n_layers; l++) {
-        if ((w->bq && w->bq[l]) || (w->bo && w->bo[l])) return "attention biases";
+        if ((w->bq && w->bq[l]) || (w->bk && w->bk[l]) || (w->bv && w->bv[l]) || (w->bo && w->bo[l]))
+            return "attention biases";
         if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) ||
             (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]) ||
             (w->rms_post_att_weight && w->rms_post_att_weight[l]) ||
