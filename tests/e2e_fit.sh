@@ -15,7 +15,7 @@
 #   - --fit auto with free RAM (DAVROS_TEST_FREE_RAM) a few MB apart reuses one file; a
 #     truncated cached file is rebuilt; --fit-cache-mb evicts the least recently used;
 #   - --fit-codes all with --fit-calib encodes the trellis tensors by block LDLQ, into
-#     another cache file, and runs;
+#     another cache file, and runs; with --fit-codes kquant it changes nothing;
 #   - --fit-measure on a copy of the source writes its measurement next to it; a run
 #     killed partway resumes from its .partial file and measures only the rest; --fit
 #     then plans from it (sensitivity "measured+proxy") and answers Paris; another
@@ -129,6 +129,12 @@ timeout 900 "$BIN" --model "$HF" --fit "$B2" --fit-target disk --fit-cache "$C" 
 grep -q "block LDLQ on" "$TMP/run4c.log" && grep -q "\[fit\] wrote" "$TMP/run4c.log" &&
     grep -q "\[gen\]" "$TMP/run4c.log" && pass "--fit-calib encodes the trellis tensors by LDLQ and runs" ||
     fail "--fit-calib ($(grep -E 'Error|LDLQ|\[fit\] (wrote|cached)' "$TMP/run4c.log" | head -3))"
+# A K-quant plan has no trellis tensors: --fit-calib leaves it the file of section 1.
+timeout 600 "$BIN" --model "$HF" --fit "$B1" --fit-target disk --fit-cache "$C" --fit-calib "$TMP/fcalib.txt" \
+    --prompt hi --max-tokens 1 --threads 4 --no-update-check > "$TMP/run4k.log" 2>&1
+grep -q "\[fit\] cached" "$TMP/run4k.log" && grep -q "has no trellis tensors" "$TMP/run4k.log" &&
+    pass "--fit-calib on a K-quant plan uses the same file" ||
+    fail "--fit-calib on a K-quant plan ($(grep -E 'Error|\[fit\] (wrote|cached|--fit-calib)' "$TMP/run4k.log" | head -2))"
 
 # 6b. With FIT_DEVICE (a GPU, e.g. vulkan:1) and a VULKAN=1 build: an absolute budget with
 #     --fit-codes all and that device, all on the GPU and split with --gpu-layers, plans no

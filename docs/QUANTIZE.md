@@ -129,7 +129,7 @@ quantized source is refused (requantizing compounds the error).
 | `--fit-cache-mb N` | MiB the fitted files in the cache may take, least recently used evicted first (default 4x the source) |
 | `--fit-sens FILE[,FILE]` | LookAtMyQuant measurement files (`compiler.py measure` or `gguf_compiler.py measure`) for the tensors they cover |
 | `--fit-imatrix FILE` | the importance matrix; by default one is measured at load on a built-in text and cached beside the plans |
-| `--fit-calib TEXT` | encode the plan's trellis tensors by block LDLQ on 32 chunks of 512 tokens of the text, as `--quantize --calib` does (dense models; slower to write, lower error); without it they get the per-row encoder |
+| `--fit-calib TEXT` | encode the plan's trellis tensors by block LDLQ on 32 chunks of 512 tokens of the text, as `--quantize --calib` does; without it they get the per-row encoder. Dense models only (a MoE source is refused). Lower error, about 4x the write time (SmolLM2-360M: 805 s against 184 s). A text shorter than 32 chunks is used with a warning; on about 2 chunks LDLQ came out worse than the per-row encoder. Ignored, with a note, for `--fit-codes kquant` |
 | `--fit-codes kquant\|trellis\|all` | the types to choose from: `kquant` Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, F16 (Q4_0..Q5_1 for rows that are not whole 256-blocks); `trellis` and `all` (the same) add TR2, TR3 and TR4 for the projections that run on the CPU: the trellis codes decode on the CPU only and 3-4x slower than the K-quants |
 
 `auto` takes free RAM (or, with `--device`, 85% of the GPU's memory; with
@@ -192,7 +192,8 @@ one in use, each with a `[fit] evicted` line. The imatrix measured at load
 is cached as `imatrix-<source>-v<version>.gguf`, written through a temp file.
 
 `GET /v1/config` reports the fit as `features.fit`: `budget`, `target`,
-`codes`, `calib` (the `--fit-calib` text, or null), `sensitivity` (`proxy`,
+`codes`, `calib` (the `--fit-calib` text when the file's trellis tensors
+were encoded with it, else null), `sensitivity` (`proxy`,
 `measured+proxy`, `lookatmyquant`, or
 `lookatmyquant+proxy`;
 for a cached file, what the file holds), `approximate`, `source`, `file`,
@@ -211,7 +212,9 @@ tensor alone is quantized (as `--fit` writes it, with the importance
 matrix) and the rest stays at the source's precision, and the mean KL
 divergence of the model's next-token distribution from the source's is
 taken over every position of `--ppl-chunks N` (default 2) chunks of
-`--ppl-ctx` tokens (default 512) of the text. It runs on the CPU; each
+`--ppl-ctx` tokens (default 512) of the text. Use 4 or more: against
+LookAtMyQuant's SmolLM2-360M measurements, 1 chunk ranked the tensors at
+Spearman 0.899 overall and 0.547 at Q2_K, 4 chunks at 0.909 and 0.722. It runs on the CPU; each
 measurement reruns only the layers from the tensor's own. The run prints
 the KL floor (the KL of a rerun with nothing quantized; it is 0 to rounding
 on the CPU) and its progress.

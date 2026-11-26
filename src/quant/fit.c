@@ -531,6 +531,7 @@ int fit_file_check(const char *path, uint64_t key, FitFileInfo *out) {
     out->cost[1] = meta_u64(&h, "davros.fit.cost_gpu");
     const char *sens = gguf_meta_str(&h, "davros.fit.sensitivity");
     snprintf(out->sensitivity, sizeof(out->sensitivity), "%s", sens ? sens : "proxy");
+    out->calib = gguf_meta_u32(&h, "davros.fit.ldlq", 0) != 0;
     rc = 0;
 done:
     gguf_header_free(&h);
@@ -576,6 +577,7 @@ static void write_meta(void *ud, GgufWriter *w) {
     gw_kv_str(w, "davros.fit.target", fit_target_name(c->o->key->target));
     gw_kv_str(w, "davros.fit.codes", c->o->key->codes);
     gw_kv_str(w, "davros.fit.sensitivity", c->o->sens_kind);
+    if (c->o->calib) gw_kv_u32(w, "davros.fit.ldlq", 1);
     gw_kv_u64(w, "davros.fit.budget", c->o->key->budget[0]);
     gw_kv_u64(w, "davros.fit.budget_gpu", c->o->key->n_devices > 1 ? c->o->key->budget[1] : 0);
     gw_kv_u64(w, "davros.fit.cost", cost[0]);

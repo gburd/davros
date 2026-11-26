@@ -306,8 +306,9 @@ static void fit_calib_free(FitCalib *c) {
  * as --quantize --calib's default. */
 #define FIT_CALIB_CHUNKS 32
 
-/* 0 with c->src set, or -1 (the caller then encodes row by row): --fit-calib
- * text, FIT_CALIB_CHUNKS chunks of 512 tokens. */
+/* --fit-calib's text, FIT_CALIB_CHUNKS chunks of 512 tokens (fewer, with a
+ * warning, when the text is shorter).  0 with c->src set, or -1 with a
+ * message: the caller then fails the fit. */
 static int fit_calib_load(FitCalib *c, const char *path, const char *calib, ThreadPool *tp) {
     enum { N_CTX = 512 };
     memset(c, 0, sizeof(*c));
@@ -343,6 +344,9 @@ static int fit_calib_load(FitCalib *c, const char *path, const char *calib, Thre
     }
     printf("[fit] trellis tensors by block LDLQ on %d chunks of %d tokens of %s\n",
            c->src.n_chunks, c->src.n_ctx, calib);
+    if (chunks < FIT_CALIB_CHUNKS)
+        printf("[fit] warning: --fit-calib %s gives %d of %d chunks; on a short text LDLQ can "
+               "come out worse than the per-row encoder\n", calib, chunks, FIT_CALIB_CHUNKS);
     return 0;
 }
 
@@ -424,6 +428,7 @@ static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const 
     if (a->fit_calib && plan_has_trellis(it)) {
         if (fit_calib_load(&fc, a->model_path, a->fit_calib, tp) != 0) goto done;
         wo.calib = &fc.src;
+        g_info.calib = 1;
     }
     rc = fit_write(&wo, it);
     fit_calib_free(&fc);
@@ -567,6 +572,7 @@ static int cache_hit(const char *out, const FitKey *k) {
     if (r != 0) return 0;
     g_info.cached = 1;
     g_info.sensitivity = info.sensitivity;
+    g_info.calib = info.calib;
     touch(out);
     printf("[fit] cached: %s\n", out);
     return 1;
@@ -671,6 +677,12 @@ static int measured_path(const CliArgs *a, const char *cache, const MeasureKey *
     return out[0] ? 0 : -1;
 }
 
+static int items_have_experts(const FitItems *it) {
+    for (int i = 0; i < it->n; i++)
+        if (strstr(it->items[i].name, "_exps.")) return 1;
+    return 0;
+}
+
 int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
     if (!a->fit) return 0;
     double t0 = (double)xtc_clock_mono() / 1e9;
@@ -686,6 +698,11 @@ int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
     /* The items come before the key: an auto budget is rounded by their
      * prices.  Building them is cheap; their losses are the costly part. */
     if (fit_items_build(&it, m, k.codes, k.target, k.gpu_from) != 0) goto done;
+    if (a->fit_calib && items_have_experts(&it)) {
+        fprintf(stderr, "Error: --fit-calib: block LDLQ measures dense models only; this source "
+                        "has routed experts (drop --fit-calib)\n");
+        goto done;
+    }
     int is_auto = strcmp(a->fit, "auto") == 0;
     uint64_t measured[2] = { k.budget[0], k.budget[1] };
     if (is_auto && round_auto(&k, measured, &it, 0) != 0) goto done;
@@ -703,8 +720,11 @@ int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
     const MeasureKey mk = { k.src_id, k.imatrix_id, 0, k.codes, 0, 0 };
     const int have_m = measured_path(a, dir, &mk, meas, sizeof(meas)) == 0;
     k.sens_id ^= have_m ? file_id(meas) * 0x9e3779b97f4a7c15ull : 0;
-    /* --fit-calib changes a trellis plan's bytes. */
-    k.imatrix_id ^= a->fit_calib ? file_id(a->fit_calib) * 0xc2b2ae3d27d4eb4full : 0;
+    /* --fit-calib changes a trellis plan's bytes; a K-quant plan has none. */
+    const int calib = a->fit_calib && strcmp(k.codes, "kquant") != 0;
+    if (a->fit_calib && !calib)
+        printf("[fit] --fit-calib: --fit-codes kquant has no trellis tensors to encode\n");
+    k.imatrix_id ^= calib ? file_id(a->fit_calib) * 0xc2b2ae3d27d4eb4full : 0;
     cache_name(out, sizeof(out), dir, a, &k);
     if (is_auto && !file_exists(out)) neighbour(a, dir, measured, &it, &k, out, sizeof(out));
     snprintf(g_info.source, sizeof(g_info.source), "%s", a->model_path);

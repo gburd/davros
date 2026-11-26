@@ -1459,7 +1459,7 @@ int main(int argc, char **argv) {
                 sf->budget = fi->budget;
                 sf->target = fi->target;
                 sf->codes = fi->codes;
-                sf->calib = args.fit_calib;
+                sf->calib = fi->calib ? args.fit_calib : NULL;
                 sf->sensitivity = fi->sensitivity;
                 sf->source = fi->source;
                 sf->file = fi->file;

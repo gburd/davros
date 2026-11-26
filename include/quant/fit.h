@@ -156,6 +156,7 @@ uint64_t fit_step_budget(int j, uint64_t lo, uint64_t hi);
 typedef struct {
     uint64_t cost[2]; /* davros.fit.cost, cost_gpu */
     char sensitivity[32]; /* davros.fit.sensitivity */
+    int calib; /* davros.fit.ldlq: trellis tensors by block LDLQ (--fit-calib) */
     char why[GGUF_MAX_KEY_LEN + 64]; /* why the file is unusable (may name a tensor) */
 } FitFileInfo;
 

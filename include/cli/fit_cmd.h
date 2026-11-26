@@ -22,6 +22,7 @@ typedef struct {
     const char *codes;
     const char *sensitivity; /* "proxy", "measured+proxy", "lookatmyquant", "lookatmyquant+proxy" */
     int approximate; /* LookAtMyQuant options mapped to the nearest K-quant */
+    int calib; /* the file's trellis tensors were encoded by LDLQ on --fit-calib */
     char source[512]; /* the --model the user gave */
     char file[1400]; /* the cached GGUF that runs */
     int cached; /* 1: found in the cache, 0: written by this run */
