@@ -212,9 +212,9 @@
 
 ### 2026-11-25 — the cu_attention_rows run split also flips greedy text across groupings on the T4
 
-- e2e_multi_gpu's pipeline comparison failed on two T4s (1 of 8 replies) inside the
-  7-row bound of the 2026-11-24 entry on e2e_gpu_split. It is not the device list: master gives the same with one T4
-  split with the CPU (`--device cuda:0 --gpu-layers 12 --parallel 8 --max-batched-tokens 7`,
+- e2e_multi_gpu's pipeline comparison failed on two T4s (1 of 8 replies) inside the 7-row
+  bound of the 2026-11-24 e2e_gpu_split entry. It is not the device list: master gives the same
+  with one T4 split with the CPU (`--device cuda:0 --gpu-layers 12 --parallel 8 --max-batched-tokens 7`,
   1 of 8 replies in each of two runs). `cu_attention_rows` takes a prompt's runs of 4 or more
   rows and rounds differently from `cu_attention`, and the pipeline's half groups cut a prompt
   into other runs than the serial steps. With `DAVROS_CU_ATTN_ROWS=0` both agree.
