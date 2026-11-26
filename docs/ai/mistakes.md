@@ -18,6 +18,7 @@
 - Prevention: when code moves a wait from one caller to another, check the timeout the helper
   carries against the new caller's watchdog: a wait shorter than the watchdog must not be
   followed by reading what it waited for.
+
 ### 2026-11-26 — MoE expert tensors took attn_k's prior; the test computed its answer with the same code
 
 - Review of wip/w5-fit (F1): `fit_proxy_prior()` found a tensor's role with `strstr(name,

@@ -43,6 +43,7 @@
   (three-part fenced phase), e2e_multi_gpu 9/9 on 2 and 4 T4 and on two HD 7970; serving A/B in
   `docs/reports/multi-gpu-t4-tahiti-2026-11-25.md` (c16 two T4 1.6x one, four 2.2x on 7B; two
   Tahiti 1.7x).
+
 ### 2026-11-26 — w5-fit review fixes: expert prior, Q2_K/Q3_K embeddings, measurement names (wip/w5-fit)
 
 - What: `fit_proxy_prior()` matches `_exps`/`_shexp` names (279e00c2); the generic loader decodes
