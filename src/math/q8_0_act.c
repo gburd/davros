@@ -495,7 +495,9 @@ float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
  * on a Xeon E5 v2: more than the block's 32 multiply-adds).  The product of
  * two floats is exact in a double; the sum p + c is formed with its rounding
  * error (TwoSum), and when that error is not zero the sum's last bit is set
- * (round to odd), so the one rounding to float gives fmaf's bits. */
+ * (round to odd), so the one rounding to float gives fmaf's bits.  Only the
+ * paths below AVX2 call it. */
+#if !TN_HAS_AVX2
 static inline float q8a_fmaf(float a, float b, float c) {
 #if defined(__FMA__) || TN_HAS_NEON || TN_ARCH_RISCV
     return fmaf(a, b, c);
@@ -517,6 +519,7 @@ static inline float q8a_fmaf(float a, float b, float c) {
     return (float)s;
 #endif
 }
+#endif
 
 /* Block-exact (2026-11-14): sum over blocks, in order, of
  * fmaf(dw * da, (float)isum, acc), with isum the exact int32 dot of the
