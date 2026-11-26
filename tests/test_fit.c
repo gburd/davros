@@ -370,6 +370,34 @@ static void test_sens_names(void) {
     TEST_ASSERT(fit_sens_option_type("tr3", &a) == GGUF_TYPE_Q3_K && a == 1,
                 "a trellis code, marked");
     TEST_ASSERT(fit_sens_option_type("IQ3_XXS", &a) < 0, "a type davros does not write");
+    /* davros's own records: GGUF names and davros type names. */
+    const char *path = write_model();
+    SrcModel *m = NULL;
+    FitItems it;
+    const char *js = tn_test_tmp("fit_sens_davros.json");
+    FILE *f = fopen(js, "w");
+    if (f) {
+        fputs("{\"records\": [{\"item\": \"blk.0.attn_q.weight\", \"option\": \"Q4_0\", "
+              "\"dkl\": 0.25}, {\"item\": \"blk.0.attn_q.weight\", \"option\": \"TR3\", "
+              "\"dkl\": 0.5}]}", f);
+        fclose(f);
+    }
+    int approx = 1, mapped = 0;
+    TEST_ASSERT(path && src_model_open(&m, path) == TN_OK &&
+                    fit_items_build(&it, m, "all", FIT_TARGET_DISK, -1) == 0,
+                "items built");
+    TEST_ASSERT(fit_sens_apply(&it, js, &approx, &mapped) == 0 && mapped == 1 && approx == 0,
+                "a --fit-measure file maps by GGUF name, not approximate");
+    double l4 = -1, l3 = -1;
+    for (int i = 0; i < it.n; i++)
+        if (!strcmp(it.items[i].name, "blk.0.attn_q.weight"))
+            for (int o = 0; o < it.items[i].n_opt; o++) {
+                if (it.items[i].type[o] == GGUF_TYPE_Q4_K) l4 = it.items[i].opt[o].loss;
+                if (it.items[i].type[o] == QMIX_TYPE_TR(3)) l3 = it.items[i].opt[o].loss;
+            }
+    TEST_ASSERT(l4 == 0.25 && l3 == 0.5, "Q4_0's KL stands in for Q4_K; TR3 is its own");
+    fit_items_free(&it);
+    src_model_close(m);
 }
 
 static void test_cache_key(void) {

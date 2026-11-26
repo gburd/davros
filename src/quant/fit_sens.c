@@ -137,7 +137,12 @@ static void add_record(const FitItems *it, SensRow *rows, const JsonValue *r, in
         return;
     if (json_value_get(r, "predicted")) return;
     char name[GGUF_MAX_KEY_LEN], obuf[32];
-    if (fit_sens_gguf_name(item->s, name, sizeof(name)) != 0) return;
+    /* A GGUF name as it is (davros --fit-measure's records), else
+     * LookAtMyQuant's item name mapped. */
+    if (strncmp(item->s, "blk.", 4) == 0)
+        snprintf(name, sizeof(name), "%s", item->s);
+    else if (fit_sens_gguf_name(item->s, name, sizeof(name)) != 0)
+        return;
     int i = item_index(it, name);
     if (i < 0) return;
     if (opt->type == JV_STR)
@@ -145,6 +150,15 @@ static void add_record(const FitItems *it, SensRow *rows, const JsonValue *r, in
     else
         return;
     int a = 0, t = fit_sens_option_type(obuf, &a);
+    /* Any type davros writes, by its own name (Q4_0 .. Q5_1, TR2 .. TR4). */
+    if (t < 0) {
+        const int dt = qmix_type_parse(obuf);
+        if (qmix_trellis_k(dt)) {
+            add_value(rows, i, SENS_TR + qmix_trellis_k(dt), dkl, 0);
+            return;
+        }
+        t = dt;
+    }
     /* A trellis code is also its own option, measured as it is. */
     int tk = obuf[0] == 't' && obuf[1] == 'r' && obuf[2] >= '2' && obuf[2] <= '4' && !obuf[3]
                  ? obuf[2] - '0'
