@@ -156,7 +156,9 @@ expert on its own rows and importance weights and weighs it by how often
 the router picked it on the calibration text, so a rarely used expert
 counts for less.
 
-Sensitivity: with `--fit-sens`, each tensor's KL from LookAtMyQuant's file.
+Sensitivity, best first: davros's own measurement (`--fit-measure`, below)
+when the source has one; with `--fit-sens`, each tensor's KL from
+LookAtMyQuant's file.
 Its own codes (`lm4`, `tr3`, ...) are mapped to the K-quant of the same
 nominal bits, and `/v1/config` marks the plan `approximate`. Tensors the file
 does not cover, or all of them without `--fit-sens`, use davros's proxy: the
@@ -188,9 +190,39 @@ one in use, each with a `[fit] evicted` line. The imatrix measured at load
 is cached as `imatrix-<source>-v<version>.gguf`, written through a temp file.
 
 `GET /v1/config` reports the fit as `features.fit`: `budget`, `target`,
-`codes`, `sensitivity` (`proxy`, `lookatmyquant`, or `lookatmyquant+proxy`;
+`codes`, `sensitivity` (`proxy`, `measured+proxy`, `lookatmyquant`, or
+`lookatmyquant+proxy`;
 for a cached file, what the file holds), `approximate`, `source`, `file`,
 `cached`, `plan` (tensors per type), `seconds` and `cache_mb`.
+
+### Measure the sensitivities (`--fit-measure`)
+
+```sh
+davros --model SmolLM2-360M/ --fit-measure calibration.txt --ppl-chunks 4 --threads 12
+davros --model SmolLM2-360M/ --fit 230MB --fit-target disk     # plans from the measurement
+```
+
+`--fit-measure` measures what the proxy estimates, LookAtMyQuant's way: for
+every tensor the fit plans and every type `--fit-codes` offers it, that
+tensor alone is quantized (as `--fit` writes it, with the importance
+matrix) and the rest stays at the source's precision, and the mean KL
+divergence of the model's next-token distribution from the source's is
+taken over every position of `--ppl-chunks N` (default 2) chunks of
+`--ppl-ctx` tokens (default 512) of the text. It runs on the CPU; each
+measurement reruns only the layers from the tensor's own. The run prints
+the KL floor (the KL of a rerun with nothing quantized; it is 0 to rounding
+on the CPU) and its progress.
+
+The result is a measurement file in LookAtMyQuant's record format
+(`davros-sens-<source>-<codes>-<imatrix>-v<version>.json`) next to the
+source (inside a Hugging Face directory, beside a GGUF), or in `--fit-cache`
+when that directory is not writable. It is written after every tensor as a
+`.partial` file: a run that is stopped resumes from it and measures only the
+tensors left, and the file is renamed when complete. `--fit` uses a complete
+file of its source, code family and importance matrix for the tensors it
+covers (the embedding, the head and shared experts keep the proxy) and says
+so in its log; the file's content is part of the cache key, so a new
+measurement makes a new plan. A file can also be given to `--fit-sens`.
 
 Measured quality against llama.cpp's stock mixes at the same file size:
 `docs/reports/fit-2026-11-23.md`.

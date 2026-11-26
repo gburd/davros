@@ -19,6 +19,7 @@
 #include "kv_cache/kv_disk.h"
 #include "quant/fit.h"
 #include "quant/fit_calib.h"
+#include "quant/fit_measure.h"
 #include "quant/fit_proxy.h"
 #include "quant/fit_sens.h"
 #include "quant/imatrix_collect.h"
@@ -26,6 +27,7 @@
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -285,6 +287,7 @@ static void summarize(const FitItems *it) {
 /* Steps 5-6: sensitivities, plan, file. */
 typedef struct {
     const char *imat, *out;
+    const char *measured; /* a complete --fit-measure file of the source, or NULL */
 } FitPaths;
 
 static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const FitPaths *fp,
@@ -301,6 +304,17 @@ static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const 
     printf("[fit] proxy sensitivities of %d tensors, %d options: %.1f s\n", it->n, n_opt,
            (double)xtc_clock_mono() / 1e9 - t0);
     g_info.sensitivity = "proxy";
+    if (fp->measured) {
+        FitMeasureSet ms;
+        int mapped = 0;
+        if (fit_measure_load(&ms, fp->measured) == 0) {
+            fit_measure_apply(it, &ms, &mapped);
+            fit_measure_set_free(&ms);
+        }
+        g_info.sensitivity = mapped ? "measured+proxy" : "proxy";
+        printf("[fit] %s: %d of %d tensors measured (--fit-measure); the rest from the proxy\n",
+               fp->measured, mapped, it->n);
+    }
     if (a->fit_sens) {
         int mapped = 0;
         if (fit_sens_apply(it, a->fit_sens, &g_info.approximate, &mapped) != 0) goto done;
@@ -475,6 +489,58 @@ static int cache_hit(const char *out, const FitKey *k) {
     return 1;
 }
 
+/* Where the measurement of a source goes: next to the source (a file
+ * beside a GGUF, a file inside a Hugging Face directory), named by the
+ * source's identity, the code family, the importance matrix, the text and
+ * FIT_QUANT_VERSION, so another text or quantizer version measures afresh.
+ * When the source's directory is not writable, the fit cache directory.
+ * The text's id is 0 for the lookup --fit makes (any text). */
+static void measure_name(char *out, size_t cap, const char *dir, uint64_t src_id,
+                         const char *codes, uint64_t imat_id) {
+    snprintf(out, cap, "%s/davros-sens-%016llx-%s-%016llx-v%d.json", dir,
+             (unsigned long long)src_id, codes, (unsigned long long)imat_id, FIT_QUANT_VERSION);
+}
+
+/* The directory a measurement of path lives in: path itself for a Hugging
+ * Face directory, else the GGUF's directory. */
+static void source_dir(const char *path, char *out, size_t cap) {
+    if (src_path_is_dir(path)) {
+        snprintf(out, cap, "%s", path);
+        return;
+    }
+    const char *slash = strrchr(path, '/');
+    if (!slash)
+        snprintf(out, cap, ".");
+    else
+        snprintf(out, cap, "%.*s", (int)(slash - path), path);
+}
+
+static int dir_writable(const char *dir) {
+    char probe[1200];
+    int fd = -1;
+    snprintf(probe, sizeof(probe), "%s/.davros-probe-XXXXXX", dir);
+    if (xtc_fs_mkstemp(probe, &fd) != XTC_OK) return 0;
+    (void)xtc_fs_close(fd);
+    (void)xtc_fs_unlink(probe);
+    return 1;
+}
+
+/* A complete measurement of the source for --fit: in the source's
+ * directory, else the cache.  "Complete" is a file without the .partial
+ * suffix: fit_measure_mode renames it when the last item is in. */
+static int measured_path(const CliArgs *a, const char *cache, uint64_t src_id, uint64_t imat_id,
+                         const char *codes, char *out, size_t cap) {
+    char dir[1024];
+    source_dir(a->model_path, dir, sizeof(dir));
+    const char *dirs[2] = { dir, cache };
+    for (int i = 0; i < 2; i++) {
+        if (!dirs[i]) continue;
+        measure_name(out, cap, dirs[i], src_id, codes, imat_id);
+        if (file_exists(out)) return 0;
+    }
+    return -1;
+}
+
 int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
     if (!a->fit) return 0;
     double t0 = (double)xtc_clock_mono() / 1e9;
@@ -501,6 +567,12 @@ int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
     k.src_id = src_model_id(m);
     if (fit_files_id(a->fit_sens, &k.sens_id) != 0) goto done;
     k.imatrix_id = file_id(a->fit_imatrix);
+    /* A --fit-measure file of the source changes the plan: its content is
+     * part of the key, as --fit-sens's is. */
+    char meas[1400];
+    const int have_m = measured_path(a, dir, k.src_id, k.imatrix_id, k.codes, meas,
+                                     sizeof(meas)) == 0;
+    k.sens_id ^= have_m ? file_id(meas) * 0x9e3779b97f4a7c15ull : 0;
     cache_name(out, sizeof(out), dir, a, &k);
     if (is_auto && !file_exists(out)) neighbour(a, dir, measured, &it, &k, out, sizeof(out));
     snprintf(g_info.source, sizeof(g_info.source), "%s", a->model_path);
@@ -509,7 +581,7 @@ int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
     g_info.target = fit_target_name(k.target);
     g_info.codes = a->fit_codes ? a->fit_codes : "kquant";
     if (!cache_hit(out, &k)) {
-        FitPaths fp = { imat, out };
+        FitPaths fp = { imat, out, have_m ? meas : NULL };
         if (imatrix_path(a, dir, k.src_id, imat, sizeof(imat), tp) != 0 ||
             plan_and_write(a, m, &k, &fp, &it, tp) != 0)
             goto done;
@@ -529,6 +601,145 @@ done:
         printf("[fit] model: %s (%s, %s)\n", g_info.file, g_info.plan[0] ? g_info.plan : "cached",
                g_info.sensitivity);
     }
+    return rc;
+}
+
+
+/* ── --fit-measure ───────────────────────────────────────────────────── */
+
+typedef struct {
+    const char *path;      /* <file>.partial, renamed to <file> when complete */
+    const char *model;
+    const FitMeasureSource *src;
+    double floor;
+} MeasureSave;
+
+static int save_partial(const FitMeasureSet *set, double floor, void *user) {
+    MeasureSave *ms = user;
+    ms->floor = floor;
+    return fit_measure_save(set, ms->path, ms->model, ms->src, floor);
+}
+
+static void measure_progress(int done, int total, const char *item, double seconds, double floor,
+                             void *user) {
+    (void)user;
+    const double left = done > 0 ? seconds / done * (total - done) : 0;
+    if (done == 1) printf("[fit-measure] KL floor (nothing quantized): %.3g\n", floor);
+    printf("[fit-measure] %d/%d %s (%.0f s, about %.0f s left)\n", done, total, item, seconds, left);
+    fflush(stdout);
+}
+
+/* Tokenizes the text into chunks of n_ctx tokens (BOS first when the
+ * model adds one, as --perplexity). *n_chunks of them into *toks. */
+static int measure_tokens(const LoadedModel *lm, const char *path, int n_ctx, int want,
+                          int **toks, int *n_chunks, int *bos) {
+    Tokenizer t;
+    memset(&t, 0, sizeof(t));
+    size_t len = 0;
+    char *text = tn_read_text_file(path, (size_t)64 << 20, &len);
+    if (!text) {
+        fprintf(stderr, "Error: --fit-measure: cannot read %s (must be 1 B..64 MiB)\n", path);
+        return -1;
+    }
+    int rc = -1;
+    if (tokenizer_load_from_gguf(&t, &lm->gguf_hdr) == TN_OK) {
+        /* A token is rarely more than 16 bytes: no more text than the chunks need. */
+        if (len > (size_t)want * (size_t)n_ctx * 16) len = (size_t)want * (size_t)n_ctx * 16;
+        *toks = malloc(sizeof(int) * (len + 1));
+        const int got = *toks ? tokenizer_encode(&t, text, len, *toks, (int)len + 1) : -1;
+        *n_chunks = got < 0 ? 0 : got / n_ctx < want ? got / n_ctx : want;
+        *bos = !t.add_bos_token ? -1 : lm->config.bos_token_id >= 0 ? lm->config.bos_token_id
+                                                                    : t.bos_token_id;
+        if (*n_chunks >= 1) rc = 0;
+        else fprintf(stderr, "Error: --fit-measure: %s has fewer than %d tokens\n", path, n_ctx);
+    }
+    tokenizer_free(&t);
+    free(text);
+    return rc;
+}
+
+int fit_measure_mode(CliArgs *a, ThreadPool *tp) {
+    SrcModel *m = NULL;
+    if (src_model_open(&m, a->model_path) != TN_OK) return 1;
+    FitKey k;
+    memset(&k, 0, sizeof(k));
+    FitItems it;
+    memset(&it, 0, sizeof(it));
+    LoadedModel lm;
+    memset(&lm, 0, sizeof(lm));
+    ImatSet im;
+    memset(&im, 0, sizeof(im));
+    FitMeasureSet set;
+    memset(&set, 0, sizeof(set));
+    int *toks = NULL, rc = 1, loaded = 0;
+    char dir[1024], cache[1024], out[1400], partial[1420], imat[1100];
+    if (key_flags(a, &k) != 0 || source_ok(m, a->model_path) != 0) goto done;
+    /* Every tensor on the CPU, priced on disk: the options do not depend on
+     * a budget, and the fit later looks up each option it offers. */
+    if (fit_items_build(&it, m, k.codes, FIT_TARGET_DISK, -1) != 0) goto done;
+    if (cache_dir(a, cache, sizeof(cache)) != 0) {
+        fprintf(stderr, "Error: --fit-measure: no cache directory (--fit-cache DIR)\n");
+        goto done;
+    }
+    k.src_id = src_model_id(m);
+    if (imatrix_path(a, cache, k.src_id, imat, sizeof(imat), tp) != 0 || imat_load(&im, imat) != 0)
+        goto done;
+    source_dir(a->model_path, dir, sizeof(dir));
+    measure_name(out, sizeof(out), dir_writable(dir) ? dir : cache, k.src_id, k.codes,
+                 file_id(a->fit_imatrix));
+    snprintf(partial, sizeof(partial), "%s.partial", out);
+    if (file_exists(out)) {
+        printf("[fit-measure] %s is complete\n", out);
+        rc = 0;
+        goto done;
+    }
+    if (fit_measure_load(&set, partial) == 0)
+        printf("[fit-measure] resuming %s: %d records\n", partial, set.n);
+    printf("[fit-measure] loading %s\n", a->model_path);
+    const int n_ctx = a->ppl_ctx > 0 ? a->ppl_ctx : 512;
+    if (load_gguf_model(&lm, a->model_path, false, n_ctx, tp, false) != TN_OK) goto done;
+    loaded = 1;
+    FitMeasureSource src;
+    memset(&src, 0, sizeof(src));
+    if (measure_tokens(&lm, a->fit_measure, n_ctx, a->ppl_chunks > 0 ? a->ppl_chunks : 2, &toks,
+                       &src.n_chunks, &src.bos) != 0)
+        goto done;
+    src.cfg = &lm.config;
+    src.w = &lm.weights;
+    src.mc = &lm.moe_config;
+    src.s = lm.state;
+    src.src = m;
+    src.im = &im;
+    src.tokens = toks;
+    src.n_ctx = n_ctx;
+    if (!fit_measure_supported(&src)) {
+        fprintf(stderr, "Error: --fit-measure runs on the batched CPU forward of dense and GQA "
+                        "MoE models only\n");
+        goto done;
+    }
+    const char *base = strrchr(a->model_path, '/');
+    MeasureSave ms = { partial, base && base[1] ? base + 1 : a->model_path, &src, NAN };
+    printf("[fit-measure] %d tensors, %d chunks of %d tokens of %s -> %s\n", it.n, src.n_chunks,
+           n_ctx, a->fit_measure, out);
+    TernaryError e = fit_measure_run(&src, &it, &set, save_partial, measure_progress, &ms, tp);
+    if (e != TN_OK) {
+        fprintf(stderr, "Error: --fit-measure: %s\n", tn_error_str(e));
+        goto done;
+    }
+    if (fit_measure_save(&set, partial, ms.model, &src, ms.floor) != 0 ||
+        xtc_fs_rename(partial, out) != XTC_OK) {
+        fprintf(stderr, "Error: --fit-measure: cannot write %s\n", out);
+        goto done;
+    }
+    printf("[fit-measure] wrote %s (%d records)\n", out, set.n);
+    rc = 0;
+done:
+    fit_measure_set_free(&set);
+    free(toks);
+    imat_free(&im);
+    if (loaded) loaded_model_free(&lm);
+    fit_items_free(&it);
+    src_model_close(m);
     return rc;
 }
 

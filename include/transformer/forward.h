@@ -107,6 +107,22 @@ TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in
                                             SpecBatchScratch *sb, const MoEConfig *mc,
                                             ThreadPool *tp, float *logits_out);
 
+/* transformer_forward_multi_rows for layers [l0, l1) of the whole model's
+ * weights, with the layers' own indices (so MoE layers, which
+ * weights_layer_view does not shift, run too), from tokens (l0 == 0) or
+ * from x_in, the hidden states entering layer l0.  head 1: then the final
+ * norm and classifier (l0 == l1 runs the head alone on x_in).  With the same
+ * rows a step, layer by layer from captured inputs gives the bits one call
+ * over every layer gives.  The fit mode's measurement (quant/fit_measure.h)
+ * uses it to rerun a model from the layer a quantized tensor sits in. */
+TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
+                                        const int *pos_arr, RunState *const *states,
+                                        int n_tokens, int l0, int l1, int head,
+                                        const unsigned char *want_logits,
+                                        const Config *cfg, const TransformerWeights *w,
+                                        SpecBatchScratch *sb, const MoEConfig *mc,
+                                        ThreadPool *tp, float *logits_out);
+
 /* 1 when transformer_forward_multi() can run this model (generic dense/GQA
  * and Qwen3 QK-norm attention, dense or routed-expert FFN, local), 0 when
  * callers must stay sequential (MLA, linear attention, SSM, Q2_0 Qwen3.5).

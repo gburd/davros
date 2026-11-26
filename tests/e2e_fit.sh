@@ -14,6 +14,9 @@
 #     code, whole and split, and the server answers;
 #   - --fit auto with free RAM (DAVROS_TEST_FREE_RAM) a few MB apart reuses one file; a
 #     truncated cached file is rebuilt; --fit-cache-mb evicts the least recently used;
+#   - --fit-measure on a copy of the source writes its measurement next to it; a run
+#     killed partway resumes from its .partial file and measures only the rest; --fit
+#     then plans from it (sensitivity "measured+proxy") and answers Paris;
 #   - a budget below the smallest plan, a quantized source and a bad size are
 #     refused with a message, and no file is left in the cache.
 # Usage: tests/e2e_fit.sh <hf-dir> <quantized.gguf>
@@ -198,7 +201,40 @@ grep -q "\[fit\] evicted" "$TMP/auto4.log" && [ -n "$used" ] && [ -f "$used" ] &
     pass "--fit-cache-mb evicts the least recently used, keeps the one in use" ||
     fail "--fit-cache-mb evicts ($(find "$CA" -name 'fit-*.gguf' | wc -l) files; $(grep -E 'evicted|Error' "$TMP/auto4.log" | head -2))"
 
-# 7. Refusals, and nothing left behind.
+# 7. --fit-measure: kill, resume, use.  On a copy (the measurement goes next to the
+# source), one chunk of 64 tokens of the built-in-free calibration text.
+MS="$TMP/msrc"
+mkdir -p "$MS"
+cp "$HF"/*.json "$HF"/*.safetensors "$MS"/ 2>/dev/null
+for _ in $(seq 1 40); do echo "The river town woke slowly that spring, and the harbor smelled of salt and bread."; done > "$TMP/mcalib.txt"
+mrun() { "$BIN" --model "$MS" --fit-measure "$TMP/mcalib.txt" --ppl-ctx 64 --ppl-chunks 1 \
+            --fit-cache "$TMP/mcache" --threads 4 --no-update-check; }
+mrun > "$TMP/meas1.log" 2>&1 &
+mpid=$!
+for _ in $(seq 1 600); do
+    grep -q "^\[fit-measure\] 3/" "$TMP/meas1.log" 2>/dev/null && break
+    kill -0 "$mpid" 2>/dev/null || break
+    sleep 0.2
+done
+kill -KILL "$mpid" 2>/dev/null; wait "$mpid" 2>/dev/null
+part=$(find "$MS" -name 'davros-sens-*.json.partial' | head -1)
+[ -n "$part" ] && [ -z "$(find "$MS" -name 'davros-sens-*.json')" ] &&
+    pass "a killed --fit-measure leaves a .partial, no complete file" ||
+    fail "a killed --fit-measure leaves a .partial ($(ls "$MS"); $(tail -1 "$TMP/meas1.log"))"
+mrun > "$TMP/meas2.log" 2>&1
+total=$(grep -o "^\[fit-measure\] [0-9]*/[0-9]*" "$TMP/meas2.log" | tail -1 | cut -d/ -f2)
+grep -q "resuming" "$TMP/meas2.log" && grep -q "\[fit-measure\] wrote" "$TMP/meas2.log" &&
+    [ -n "$(find "$MS" -name 'davros-sens-*.json')" ] && [ -z "$(find "$MS" -name '*.partial')" ] &&
+    pass "the resumed run measures the rest ($total items) and completes the file" ||
+    fail "the resumed run completes ($(grep -E 'resuming|wrote|Error' "$TMP/meas2.log" | head -3))"
+tm=$(timeout 600 "$BIN" --model "$MS" --fit "$B1" --fit-target disk --fit-cache "$TMP/mcache" \
+        --prompt "What is the capital of France?" --max-tokens 12 --temperature 0 --threads 4 \
+        --no-update-check 2> /dev/null | tee "$TMP/meas3.log" | sed -n '/^KV cache:/,/^\[gen\]/p')
+grep -q "measured (--fit-measure)" "$TMP/meas3.log" && grep -q "measured+proxy" "$TMP/meas3.log" &&
+    echo "$tm" | grep -q Paris && pass "--fit plans from the measurement and answers Paris" ||
+    fail "--fit uses the measurement ($(grep -E '\[fit\] (plan|.*measured)|Error' "$TMP/meas3.log" | head -3))"
+
+# 8. Refusals, and nothing left behind.
 refused() {   # name args... : exits non-zero with an Error line
     if timeout 120 "$BIN" "${@:2}" --prompt hi --max-tokens 1 --no-update-check > "$TMP/bad.log" 2>&1; then
         fail "$1 refused"

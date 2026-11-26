@@ -100,6 +100,12 @@ void print_usage(const char *prog_name) {
     printf("                      (Q2_K..Q8_0, F16); trellis or all add TR2..TR4 for the\n");
     printf("                      tensors that run on the CPU (smaller, ~3-4x slower to decode)\n");
     printf("  --fit-show <file>   Print a fitted file's plan, then exit (first argument)\n");
+    printf("  --fit-measure <text> Measure each tensor's sensitivity of a BF16/F16/F32 --model\n");
+    printf("                      on the CPU: the KL to the source when that tensor alone is\n");
+    printf("                      quantized to each --fit-codes type, over --ppl-chunks N\n");
+    printf("                      (default 2) chunks of --ppl-ctx tokens of the text; saved\n");
+    printf("                      as a --fit-sens file next to the source (or in --fit-cache),\n");
+    printf("                      resumed after a stop, and used by --fit; then exit\n");
     printf("  --quantize <in> <out> --type <T>  Write a quantized GGUF, as llama-quantize\n");
     printf("                      does (first argument; davros --quantize --help).\n");
     printf("  --embed <text>      Print the embedding of each line of text (embedding models:\n");
@@ -450,7 +456,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->imatrix_collect = NULL;
     args->imatrix_out = NULL;
     args->fit = args->fit_target = args->fit_cache = NULL;
-    args->fit_sens = args->fit_imatrix = args->fit_codes = NULL;
+    args->fit_sens = args->fit_imatrix = args->fit_codes = args->fit_measure = NULL;
     args->fit_cache_mb = 0;
     args->verbose = false;
     args->log_level = XTC_LOG_INFO;
@@ -637,6 +643,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->fit_imatrix = argv[++i];
         } else if (strcmp(argv[i], "--fit-codes") == 0 && i + 1 < argc) {
             args->fit_codes = argv[++i];
+        } else if (strcmp(argv[i], "--fit-measure") == 0 && i + 1 < argc) {
+            args->fit_measure = argv[++i];
         } else if (strcmp(argv[i], "--embed") == 0 && i + 1 < argc) {
             args->embed_text = argv[++i];
         } else if (strcmp(argv[i], "--ppl-ctx") == 0 && i + 1 < argc) {

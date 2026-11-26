@@ -1,0 +1,122 @@
+#ifndef DAVROS_QUANT_FIT_MEASURE_H
+#define DAVROS_QUANT_FIT_MEASURE_H
+
+/*
+ * quant/fit_measure: davros's own per-tensor sensitivity, LookAtMyQuant's
+ * protocol (compiler.py measure; MIT, Copyright (c) 2026 Shin Megami Boson;
+ * see NOTICE) on the CPU (docs/design/fit-quantization.md, "The mode" step
+ * 3b, ROADMAP 5.17).
+ *
+ * For every fit item and every option: quantize that one tensor as the fit
+ * writes it (quant/kquant.h with its importance weights; a trellis code by
+ * tr_encode), leave every other tensor at the source's precision, and take
+ * the mean KL divergence, over every position of a calibration text, of the
+ * quantized model's next-token distribution from the source model's.  The
+ * text is cut into chunks of n_ctx tokens run from position 0 with BOS first,
+ * as --perplexity and --imatrix-collect do.
+ *
+ * The reference pass runs layer by layer and keeps each layer's input rows
+ * for the whole text, so a tensor of layer l reruns only layers l..L-1 and
+ * the head.  The quantized tensor runs through davros's own kernel for its
+ * type: the measurement sees what the fitted file will run.
+ *
+ * Results are LookAtMyQuant's measurement records ({"item", "option",
+ * "dkl"}; item the GGUF name, option the davros type name, TR2..TR4 for the
+ * trellis codes), which quant/fit_sens.h reads as --fit-sens reads
+ * LookAtMyQuant's files.  The file is rewritten (atomically) after every
+ * item, so a killed run resumes where it stopped (fit_measure_load).
+ *
+ * Not measured (the proxy keeps them): the token embedding and the output
+ * head (a vocabulary-sized tensor quantized for every option, and on a tied
+ * model one tensor in two roles), and MoE shared experts.  A stacked MoE
+ * expert tensor is measured whole: every expert at one type, as the fit
+ * plans it.
+ */
+
+#include "core/config.h"
+#include "core/error.h"
+#include "core/moe_config.h"
+#include "core/run_state.h"
+#include "core/src_tensor.h"
+#include "core/weights.h"
+#include "quant/fit.h"
+#include "quant/imatrix.h"
+#include "threading/thread_pool.h"
+
+#include <stdatomic.h>
+
+/* The model to measure, as loaded from its source (BF16/F16/F32), and the
+ * calibration text.  Borrowed. */
+typedef struct {
+    const Config *cfg;
+    TransformerWeights *w;  /* weights are swapped in place one at a time, then restored */
+    const MoEConfig *mc;
+    RunState *s;
+    const SrcModel *src;    /* the tensors the options are quantized from */
+    const ImatSet *im;      /* importance weights for the quantizers; NULL for none */
+    const int *tokens;      /* n_chunks * n_ctx */
+    int n_ctx, n_chunks, bos;
+    const atomic_int *abort; /* non-NULL: stop between items when it reads non-zero */
+} FitMeasureSource;
+
+/* 1 when src can be measured: the batched CPU forward runs it (dense and GQA
+ * MoE models; not MLA, Mamba, Qwen3.5 or Nemotron-H). */
+int fit_measure_supported(const FitMeasureSource *src);
+
+/* One measurement. */
+typedef struct {
+    char item[GGUF_MAX_KEY_LEN];
+    int type; /* GGUFType or QMIX_TYPE_TR(k) */
+    double dkl;
+} FitMeasureRec;
+
+typedef struct {
+    FitMeasureRec *r;
+    int n, cap;
+} FitMeasureSet;
+
+void fit_measure_set_free(FitMeasureSet *s);
+
+/* The records of a measurement file (davros's or LookAtMyQuant's shape;
+ * records with an option name davros does not know are skipped).  0, -1
+ * when the file cannot be read (*out is then empty). */
+int fit_measure_load(FitMeasureSet *out, const char *path);
+
+/* Writes s as a measurement file through a temp name and a rename; header
+ * fields name the source, the text's chunks and the floor (the KL of a
+ * rerun with nothing quantized, LookAtMyQuant's "kl floor"; NAN when not
+ * known yet).  0, or -1 with a message. */
+int fit_measure_save(const FitMeasureSet *s, const char *path, const char *model,
+                     const FitMeasureSource *src, double floor);
+
+/* Progress after each item: done of total items, seconds so far, and the
+ * floor (see fit_measure_save). */
+typedef void (*FitMeasureProgress)(int done, int total, const char *item, double seconds,
+                                   double floor, void *user);
+
+/* Measures every option of every item of it that has no record in *set yet
+ * (measurable items only: see the header comment), appending to *set and
+ * calling save(set) after each item.  A record for every option of an item
+ * is written together, so an item is either complete or absent.  TN_OK,
+ * TN_ERR_UNSUPPORTED, TN_ERR_OOM or the forward pass's error; on abort
+ * TN_OK with the items done so far. */
+TernaryError fit_measure_run(const FitMeasureSource *src, const FitItems *it, FitMeasureSet *set,
+                             int (*save)(const FitMeasureSet *set, double floor, void *user),
+                             FitMeasureProgress progress, void *user, ThreadPool *tp);
+
+/* 1 when fit_measure_run measures tensor name (not the embedding, the head
+ * or a shared expert). */
+int fit_measure_item_ok(const char *name);
+
+/* Sets the losses of it's options from set (a record per option of an item:
+ * the item is "measured"); items set does not cover keep their losses.
+ * Options without a record of their own (a type measured under another
+ * name) take the loss of the measured option with the nearest bits, as
+ * quant/fit_sens.h does.  The number of items set, through *n_mapped. */
+void fit_measure_apply(FitItems *it, const FitMeasureSet *set, int *n_mapped);
+
+/* KL(p || q) of two rows of logits (natural log), computed as
+ * LookAtMyQuant's kl(): sum p (log p - log q).  Exposed for tests. */
+double fit_measure_kl(const float *ref_logits, const float *q_logits, int vocab);
+
+#endif /* DAVROS_QUANT_FIT_MEASURE_H */

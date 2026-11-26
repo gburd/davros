@@ -455,8 +455,20 @@ TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in
                                             const Config *cfg, const TransformerWeights *w,
                                             SpecBatchScratch *sb, const MoEConfig *mc,
                                             ThreadPool *tp, float *logits_out) {
-  if ((!tokens) == (!x_in) || !pos_arr || !states || n_tokens <= 0 || !sb ||
-      (head && !logits_out))
+  return transformer_forward_layers(tokens, x_in, pos_arr, states, n_tokens, 0,
+                                    cfg ? cfg->n_layers : 0, head, want_logits, cfg, w, sb, mc,
+                                    tp, logits_out);
+}
+
+TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
+                                        const int *pos_arr, RunState *const *states,
+                                        int n_tokens, int l0, int l1, int head,
+                                        const unsigned char *want_logits,
+                                        const Config *cfg, const TransformerWeights *w,
+                                        SpecBatchScratch *sb, const MoEConfig *mc,
+                                        ThreadPool *tp, float *logits_out) {
+  if ((!tokens) == (!x_in) || !pos_arr || !states || n_tokens <= 0 || !sb || !cfg ||
+      (head && !logits_out) || l0 < 0 || l1 < l0 || l1 > cfg->n_layers || (tokens && l0 != 0))
     return TN_ERR_INVALID_ARGS;
   if (n_tokens > sb->n_tokens) return TN_ERR_INVALID_ARGS;
   if (!transformer_forward_multi_supported(w, mc)) return TN_ERR_UNSUPPORTED;
@@ -475,7 +487,7 @@ TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in
       transformer_embed_token(sb->x + (size_t)k * dim, token, cfg, w);
   }
   if (x_in && x_in != sb->x) memcpy(sb->x, x_in, (size_t)n_tokens * dim * sizeof(float));
-  for (int l = 0; l < cfg->n_layers; l++) {
+  for (int l = l0; l < l1; l++) {
     TernaryError err = TN_OK;
     if (mc && mc->is_ssm) {
       err = mamba_block_forward_rows(sb, states, pos_arr, n_tokens, w->mamba, cfg, l, tp);

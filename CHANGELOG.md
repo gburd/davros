@@ -325,6 +325,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Added
 
+- `--fit-measure <text>` measures each tensor's sensitivity of a high-precision model on the CPU, LookAtMyQuant's way: the KL divergence to the source when that tensor alone is quantized to each type `--fit` offers, over `--ppl-chunks` chunks of the text. The result is written next to the source after every tensor (a stopped run resumes), and `--fit` then plans from it instead of the proxy (`sensitivity: measured+proxy` in `/v1/config`). See docs/QUANTIZE.md.
 - Add Qwen 3.5/3.6 hybrid-attention models (e.g. Ternary-Bonsai-27B) and the Q2_0 quant.
 - Add Qwen3-MoE GGUF models.
 - Add Mamba-1 state-space models.

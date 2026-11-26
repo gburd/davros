@@ -259,6 +259,7 @@ set(CORE_SOURCES
     src/quant/requant.c
     src/quant/fit_plan.c
     src/quant/fit.c
+    src/quant/fit_measure.c
     src/quant/fit_proxy.c
     src/quant/fit_sens.c
     src/quant/fit_calib.c
