@@ -15,7 +15,7 @@
 #   - a split that does not sum to the model's layers is refused, and so
 #     is a list of counts without a device list.
 # E2E_DEVICES: the device list (default: the first two devices of
-# E2E_DEVICE's kind, vulkan or cuda, that --list-devices shows, llvmpipe
+# E2E_DEVICE's kind, vulkan, cuda or hip, that --list-devices shows, llvmpipe
 # last: it is slow). Skips (exit 0) with fewer than two.
 # Usage: tests/e2e_multi_gpu.sh <model.gguf>
 set -u
@@ -36,7 +36,7 @@ trap 'stop_server; rm -rf "$TMP"' EXIT
 
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found" >&2; exit 1; }
 "$BIN" --list-devices > "$TMP/devices.txt" 2>&1
-want=$([ "$DEV" = cuda ] && echo CUDA || echo Vulkan)
+want=$(case $DEV in cuda) echo CUDA;; hip) echo HIP;; *) echo Vulkan;; esac)
 if [ -z "${E2E_DEVICES:-}" ]; then
     # This kind's section of --list-devices: "N <Kind> devices" then "i: name" lines.
     idx=$(awk -v k="$want" '$2 == k && $3 ~ /^device/ { on = 1; next } on && /^[0-9]+: / { print } on && !/^[0-9]+: / { on = 0 }' \
@@ -169,8 +169,8 @@ fi
 # T4, 2026-11-25). DAVROS_CU_ATTN_ROWS=0 keeps every row on the one-row
 # kernel for this comparison.
 ROWS="--max-batched-tokens 16"
-[ "$DEV" = cuda ] && ROWS="--max-batched-tokens 7"
-[ "$DEV" = cuda ] && export DAVROS_CU_ATTN_ROWS=0
+[ "$DEV" = cuda ] || [ "$DEV" = hip ] && ROWS="--max-batched-tokens 7"
+[ "$DEV" = cuda ] || [ "$DEV" = hip ] && export DAVROS_CU_ATTN_ROWS=0
 start_server --device "$E2E_DEVICES" --gpu-layers "$SPLIT" --parallel 8 $ROWS --placement single || exit 1
 serial=$(ask8)
 stop_server

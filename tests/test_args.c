@@ -198,6 +198,9 @@ static void test_device_list(void) {
     char *a4[] = {"prog", "--model", "m.gguf", "--server", "--device", "cpu,cuda:0,cuda:1,cuda:2,cuda:3"};
     char *a5[] = {"prog", "--model", "m.gguf", "--gpu-layers", "20,x"};
     char *a6[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan:a"};
+    char *a7[] = {"prog", "--model", "m.gguf", "--server", "--device", "hip:0,hip:1"};
+    char *a8[] = {"prog", "--model", "m.gguf", "--server", "--device", "hip"};
+    char *a9[] = {"prog", "--model", "m.gguf", "--server", "--device", "hipx:0"};
     CliArgs args;
     TEST_ASSERT(parse_args(&args, 8, a1) == TN_OK && strcmp(args.device, "vulkan:0,vulkan:1") == 0 &&
                 args.gpu_layer_n == 2 && args.gpu_layer_list[0] == 20 && args.gpu_layer_list[1] == 10 &&
@@ -207,6 +210,10 @@ static void test_device_list(void) {
     TEST_ASSERT(parse_args(&args, 6, a4) == TN_OK, "cpu first, then four GPUs");
     TEST_ASSERT(parse_args(&args, 5, a5) != TN_OK, "--gpu-layers 20,x is refused");
     TEST_ASSERT(parse_args(&args, 6, a6) != TN_OK, "vulkan:a is refused");
+    TEST_ASSERT(parse_args(&args, 6, a7) == TN_OK && strcmp(args.device, "hip:0,hip:1") == 0,
+                "--device hip:0,hip:1");
+    TEST_ASSERT(parse_args(&args, 6, a8) == TN_OK, "--device hip");
+    TEST_ASSERT(parse_args(&args, 6, a9) != TN_OK, "hipx:0 is refused");
     int l[16];
     TEST_ASSERT(layer_list_parse("1,2,3", l, 16) == 3 && l[2] == 3, "layer_list_parse");
     TEST_ASSERT(layer_list_parse("1,2,", l, 16) == -1 && layer_list_parse("1,2", l, 1) == -1,
