@@ -161,6 +161,31 @@
   in its longest loop) applies to the routes that existed before it too: when a fix adds a
   guard to some routes of one kind, list every route of that kind and check each.
 
+### 2026-11-25 — the OpenVINO module freed the IR's weights after compiling (wip/w5-ov)
+
+- `davros-openvino` built a graph's IR, compiled it and freed the IR's weights buffer, as
+  `tools/ov_prefill` did. The weights enter OpenVINO as `ov_tensor_create_from_host_ptr` over that
+  buffer, and OpenVINO's CPU plugin keeps reading such constants after `compile_model` returns:
+  the server crashed (SIGSEGV) on the first prompt chunk. The NPU plugin copies them (the tool
+  never crashed there), so a test on the NPU alone would not have found it.
+- Fix: a graph keeps its IR buffer for its life unless the compiled model reports
+  `LOADED_FROM_CACHE` (then OpenVINO holds no reference to it).
+- Prevention: treat a host pointer handed to OpenVINO (or any runtime) as borrowed for the life
+  of what was made from it, unless its documentation says it copies; run the module on a second
+  OpenVINO device (the CPU plugin, on Linux) as well as the NPU.
+
+### 2026-11-25 — the RoPE form that is cheap on a CPU was 96% of the NPU's time (wip/w5-ov)
+
+- The first whole-model NPU graph (2026-11-24) wrote RoPE as gather even and odd elements,
+  multiply by broadcast `[C][1][hd/2][1]` tables, concatenate. On the Lunar Lake NPU the eight
+  multiplies per layer ran on the DSP at about 2 ms each, 96% of a layer's device time; the
+  projections ran on the matrix engine in 0.07 ms. The design doc's suspects (f32 activations,
+  the attention scores) were wrong; only the profile showed it.
+- Fix: `y = x * cos + (x R) * sin`, R a fixed `[hd][hd]` matrix of 0 and +-1 (the rotation is a
+  matmul), with full-width tables: 23.5 -> 1.47 ms a layer, 275 -> 27 ms the 135M chunk.
+- Prevention: profile a device graph per op (`PERF_COUNT`, `ov_prefill DAVROS_OV_PROFILE=1`)
+  before guessing; on an NPU keep work on the matrix engine and give elementwise ops whole rows.
+
 ### 2026-11-25 — BERT encoders used the tanh GELU, and llama.cpp was taken as the reference
 
 - The bert path (bge-small, now XLM-R) ran its FFN with the tanh approximation of GELU, as

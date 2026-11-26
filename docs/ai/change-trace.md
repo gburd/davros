@@ -105,6 +105,21 @@
 - Verified: docs/reports/fit-moe-measure-2026-11-26.md (rho 0.909 against LookAtMyQuant; KL
   below the proxy at 3 budgets on SmolLM2-360M; MoE results); e2e_fit 25/25, e2e_quantize 22/22
   with a MoE source; test_fit_measure, test_fit, test_moe_experts; t4 matrix.
+### 2026-11-25 — the NPU through OpenVINO: davros-openvino, prefill-only placement (wip/w5-ov, ROADMAP 5.7)
+
+- `tools/ov_prefill` profiles a graph per op; RoPE as a rotation matmul and attention as one
+  SDPA op made a 256-row SmolLM2-135M chunk on the NPU 275 -> 27 ms.
+- `src/ov/ov_graph.c`: a dense decoder's prompt chunk as one OpenVINO graph with the KV cache as
+  input and output, positions as inputs (RoPE tables, mask), from `TransformerWeights`.
+- `src/ov/ov_backend.c` (`davros-openvino.dll`/`.so`): prefill parts, graphs per past length
+  compiled on a thread into the davros cache; ABI 8 appends `prefill_begin`/`prefill_end` to
+  `DvBackendOps` (`DV_BACKEND_ABI_MIN` 7: older modules still load).
+- `src/engine/prefill_dev.c` + `batch_core.c`: a step's oldest prompt chunk runs on the device
+  while the CPU runs the step's other rows; the KV goes through `kv_get`/`kv_put` into the
+  slot's `RunState` (contiguous or paged). `tests/test_prefill_dev.c` (a fake device with the
+  CPU's arithmetic: text identical; a dropped or misplaced KV row fails it).
+- `--device openvino[:NPU|GPU|CPU|N]`, `/v1/config` `features.device.prefill`, `/metrics`
+  `davros_prefill_device_*`.
 
 ### 2026-11-25 — --placement auto: a stable rule, a cached decision, memory per mode (wip/w5-place, ROADMAP 3.18)
 

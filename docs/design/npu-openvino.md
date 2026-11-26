@@ -1,7 +1,9 @@
 # The Intel NPU through OpenVINO: a `davros-openvino` backend module
 
-Status: 2026-11-24 (ROADMAP 5.7). The probe and a whole-model prefill graph run on the NPU
-(tools `ov_probe` and `ov_prefill`, "Measured" below); the backend module does not exist yet.
+Status: 2026-11-25 (ROADMAP 5.7). `davros-openvino` exists: `--device openvino` runs prompt
+chunks of a dense Llama-family model on the NPU while the CPU decodes (prefill-only placement,
+"The module as built" below). The probe and the prompt-chunk graph are measured under
+"Measured".
 The host is wini (Windows 11, Core Ultra 7 258V "Lunar Lake", Arc 140V 16 GB, Intel AI Boost
 NPU, 31.5 GB, NPU driver 1005540 as OpenVINO reports it). OpenVINO 2026.4.1 is unpacked under
 `C:\Users\gregb\dv4` as below; nothing else was installed.
@@ -77,7 +79,51 @@ The repacked weights live in host memory (the NPU shares RAM on Lunar Lake). A Q
 SmolLM2-1.7B is about 1 GB; the repack doubles that while the part exists, because the CPU keeps
 its own copy for decode.
 
-## The module
+## The module as built (2026-11-25)
+
+The plan below this section was written before the module; where they differ, this section is
+what the code does.
+
+- **A prefill part, not a layer range.** `DvBackendOps` gained two ops (ABI 8, appended; a host
+  still loads an ABI 7 module, its missing ops absent): `prefill_begin(part, DvPrefill)` and
+  `prefill_end(part)`. A prefill part holds every layer and keeps no KV. `DvPrefill` carries one
+  sequence's chunk (its embeddings, its start position) and two callbacks, `kv_get` (layer l's K
+  or V of positions `[0, pos0)`, laid out `[n_kv][stride][head_dim]`) and `kv_put` (the chunk's
+  K or V, same layout), both called on the caller's thread inside begin and end. So the KV
+  stays in the host's `RunState`, contiguous or paged, where the CPU decodes from it; nothing
+  moves between devices but the rows. `begin`/`end` and the step interface are unused (begin
+  refuses).
+- **The graph (`src/ov/ov_graph.c`).** Built from the loaded `TransformerWeights`, every layer
+  for C rows, stopping before the final norm (the host runs the head with the CPU's kernels).
+  Inputs: the embeddings, the RoPE cos and sin tables (host-computed for the rows' positions),
+  an additive mask `[C][P + C]`, and with P > 0 each layer's past K and V `[n_kv][P][hd]`.
+  Outputs: the hidden states and each layer's K (after RoPE) and V of the chunk. Q8_0 keeps its
+  codes, Q4_0 its nibbles (u4, zero point 8); other types are dequantized through
+  `DvHost.dequant` and stored as i8 blocks of 32 with an f16 scale (amax / 127), not as Q4_0.
+- **One graph per past length.** P = 0 (a chunk at position 0), then C, 2C, 4C, ... below the
+  context, and the context itself: a chunk at `pos0` runs on the smallest P >= `pos0` with the
+  rest of the past masked. The graphs compile on a thread of the module, smallest first, into the
+  davros cache (`$DAVROS_CACHE_DIR/openvino`, else `$XDG_CACHE_HOME/davros/openvino`,
+  `%LOCALAPPDATA%\davros\openvino`, `~/.cache/davros/openvino`); `prefill_begin` answers 1
+  ("not now") for a P whose graph is not ready and the batch core runs that chunk on the CPU,
+  so the server answers at once and the NPU joins when ready (`/metrics`
+  `davros_prefill_device_declined_rows_total`).
+- **Placement (`engine/prefill_dev.c`, `batch_core.c`).** With a prefill device the model runs on
+  the CPU (no device parts, the batch core even at `--parallel 1`). Each step, the oldest job
+  whose next rows are prompt rows sends its next C rows (`--parallel-batch`, 256 by default with
+  a `--device`) or the rest of its prompt to the device, if at least 32 rows, and the CPU runs
+  the step's other rows (decode rows of other requests) at the same time; the device's chunk is
+  collected after the CPU's rows. Other jobs' device chunks wait for a later step instead of
+  running on the CPU, so which device computes a prompt's KV depends on the request alone. A
+  request with a LoRA adapter, steering or prompt logprobs, and a preempted job's recompute,
+  stay on the CPU.
+- **Text.** The NPU computes in f16 and rounds differently from the CPU, so greedy text can
+  differ from the CPU's where two tokens nearly tie; the first token after the prompt matched
+  on every prompt measured, and short prompts (under 32 tokens) never reach the device.
+- **Completion.** `prefill_end` blocks the device thread in `ov_infer_request_wait_for`, as the
+  plan below says for Windows; no fence fd.
+
+## The module (plan, 2026-11-24)
 
 `davros-openvino.dll` (`.so` on Linux), loaded by `dv_backend_load("openvino")` like
 `davros-vulkan`. It links `openvino_c` and nothing of davros, and gets what it needs through
@@ -141,6 +187,29 @@ The Arc 140V is also an OpenVINO device (`GPU.0`). The same module could compile
 graph for it; that is not the plan (davros's Vulkan module already runs the Arc for decode and
 prefill), but it gives a second check of the IR writer on a device with dynamic shapes.
 
+## Measured (wini, 2026-11-25): where the chunk's time went
+
+Profiled with `ov_prefill`'s `DAVROS_OV_PROFILE=1` (OpenVINO `PERF_COUNT`, device time per op
+type and per node), the 275 ms SmolLM2-135M chunk of 2026-11-24 was RoPE: the gather,
+broadcast and concat form put eight Multiply nodes per layer on the NPU's DSP ("Shave") at
+about 2 ms each, 96% of a layer's device time, while the projections ran on the matrix engine
+("DPU") in 0.07 ms. Two changes, both in the graph:
+
+| Change | 1 layer, 256 rows | 30 layers, 256 rows | compile, 30 layers |
+|---|---|---|---|
+| before (gather RoPE, MatMul-Softmax-MatMul) | 23.5 ms | 275 ms | 673 s |
+| RoPE as `x * cos + (x R) * sin`, R a fixed `[hd][hd]` +-1 matrix (a DPU matmul) | 1.47 ms | 31.2 ms | 81 s |
+| and attention as one opset13 `ScaledDotProductAttention` | | 27.3-29.9 ms (8 600-9 400 rows/s) | 86 s |
+
+Tried and not kept: an RMSNorm form OpenVINO's RMS fusion matches (Power on the DSP, no
+gain); `NPU_USE_NPUW=YES` (27 -> 38.9 ms a chunk); `NPU_USE_NPUW=YES,NPUW_FOLD=YES`
+(compile 86 s -> 5.3 s, but 109 ms a chunk; SmolLM2-1.7B 886 s -> 47 s, 143 ms -> 346 ms).
+
+With the KV graph (inputs and outputs above): 135M chunk 1 (P 0) 26.7 ms, chunk 2 (P 256,
+reading chunk 1's KV) 31.2 ms, hidden states worst row cosine 0.99998 against davros's CPU,
+last-row argmax equal. SmolLM2-1.7B Q8_0, one chunk: 142.8 ms (1 793 rows/s), MatMul on the
+DPU 80% of device time, logits cosine 0.999998.
+
 ## Measured (wini, 2026-11-24)
 
 OpenVINO lists `CPU GPU NPU`. All runs at 8 CPU threads; while the first probe ran an MSVC
@@ -166,10 +235,12 @@ build; that comparison decides whether the module is worth building for small mo
    Q4_0 matmul on 256 rows, 8 threads. The bar was 2x; it is 28x.
 2. Done: one layer of SmolLM2-135M Q8_0 against the CPU forward of the same layer.
 3. Done: the whole model's first chunk on the NPU, last-token logits against the CPU.
-4. Next: profile the whole-model graph (f16 activations, the scores), and time a 256-row CPU
-   prefill of the same model on the same build.
-5. The KV-input graph above, then the module behind `--device openvino` for prefill only, then
-   the placement path.
+4. Done (2026-11-25): the profile (RoPE on the DSP, fixed); the chunk is 9x faster.
+5. Done (2026-11-25): the KV graph, the module behind `--device openvino` with prefill-only
+   placement. Not done: decode on the NPU (a 1-row graph), splitting one step's prompt rows
+   between the NPU and the CPU, the planner choosing the NPU from measured step times, K-quant
+   models as Q4_0, Qwen3 (QK-norm) and biased models in the graph, the Linux NPU (the Linux
+   runtime is verified against the CPU plugin only: no Linux host here has an Intel NPU).
 
 ## Risks
 

@@ -775,17 +775,29 @@ if(DAVROS_DIST AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64)")
         COMPILE_DEFINITIONS "TN_KERNEL_DISPATCH")
 endif()
 
-# tools/ov_probe: the NPU go/no-go of docs/design/npu-openvino.md, a Q4_0
-# matmul compiled by OpenVINO for the NPU against davros's CPU kernel.
-# DAVROS_OPENVINO_DIR is the runtime directory of an OpenVINO archive
-# (include/, lib/intel64/Release/).
-set(DAVROS_OPENVINO_DIR "" CACHE PATH "OpenVINO runtime directory (builds ov_probe)")
+# The OpenVINO backend (--device openvino, docs/design/npu-openvino.md): the
+# module davros-openvino.dll / .so beside the binary (src/ov/; never part of
+# the binary), linked against openvino_c, plus the NPU tools ov_probe and
+# ov_prefill. DAVROS_OPENVINO_DIR is the runtime directory of an OpenVINO
+# archive (include/, lib/intel64/Release/ or lib/intel64/).
+set(DAVROS_OPENVINO_DIR "" CACHE PATH "OpenVINO runtime directory (builds davros-openvino)")
 if(DAVROS_OPENVINO_DIR)
     find_library(OPENVINO_C_LIB openvino_c PATHS ${DAVROS_OPENVINO_DIR}/lib/intel64/Release
                  ${DAVROS_OPENVINO_DIR}/lib/intel64 ${DAVROS_OPENVINO_DIR}/lib NO_DEFAULT_PATH REQUIRED)
+    add_library(davros-openvino MODULE src/ov/ov_backend.c src/ov/ov_graph.c src/ov/ov_ir.c)
+    set_target_properties(davros-openvino PROPERTIES PREFIX ""
+                          C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
+                          LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    if(NOT WIN32)
+        set_target_properties(davros-openvino PROPERTIES SUFFIX ".so")
+    endif()
+    target_include_directories(davros-openvino PRIVATE ${DAVROS_OPENVINO_DIR}/include)
+    target_link_libraries(davros-openvino PRIVATE ${OPENVINO_C_LIB} Threads::Threads ${DAVROS_LIBM})
     set(OV_PROBE_LIB_SOURCES ${SOURCES})
     list(FILTER OV_PROBE_LIB_SOURCES EXCLUDE REGEX ".*cli/main\\.c$")
-    # ov_prefill: a dense model's prefill as one OpenVINO graph, against the CPU.
+    # ov_probe: one Q4_0 matmul on the NPU against davros's CPU kernel (the
+    # go/no-go); ov_prefill: a prompt in two chunks through the module's
+    # graph, against the CPU.
     foreach(OV_TOOL ov_probe ov_prefill)
         add_executable(${OV_TOOL} tools/${OV_TOOL}.c src/ov/ov_ir.c src/ov/ov_graph.c ${OV_PROBE_LIB_SOURCES}
                        ${DAVROS_KCOPY_OBJS})
@@ -804,6 +816,9 @@ target_link_libraries(davros PRIVATE xtc Threads::Threads ${DAVROS_LIBM} ${CMAKE
 set_target_properties(davros PROPERTIES ENABLE_EXPORTS ON)
 if(DAVROS_VULKAN)
     add_dependencies(davros davros-vulkan)   # the module beside the binary
+endif()
+if(DAVROS_OPENVINO_DIR)
+    add_dependencies(davros davros-openvino)
 endif()
 if(DAVROS_CUDA)
     add_dependencies(davros davros-cuda)

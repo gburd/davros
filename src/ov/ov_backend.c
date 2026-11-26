@@ -1,0 +1,590 @@
+/*
+ * ov/ov_backend.c: the Intel NPU (or any OpenVINO device) as a prefill
+ * backend module, davros-openvino (docs/design/npu-openvino.md, ROADMAP
+ * 5.7). Built only into davros-openvino.dll / .so (CMake
+ * -DDAVROS_OPENVINO_DIR=<runtime>); its one exported symbol is
+ * DV_BACKEND_ENTRY_SYMBOL. It links openvino_c and nothing of davros: the
+ * model-format helpers come from DvHost.
+ *
+ * A part is a prefill part (DvBackendOps.prefill_begin): it keeps no KV and
+ * runs prompt chunks of one sequence, C rows at a time, through every layer
+ * as one static graph (ov/ov_graph.h). The past a chunk attends to is a
+ * graph input of fixed length P, so the part keeps one compiled graph per
+ * P: 0 (a chunk at position 0) and the powers of two from C up to the
+ * context. A chunk at pos0 runs on the smallest P >= pos0, its unused past
+ * masked. The NPU compiles a graph in seconds to minutes (SmolLM2-1.7B:
+ * 15 minutes the first time; the blob cache serves it in under a second
+ * later), so the graphs compile on a thread of their own, smallest P
+ * first, and prefill_begin answers 1 (run the chunk elsewhere) for a P
+ * that is not ready yet: the server starts at once and serves from the
+ * CPU until the NPU is ready.
+ *
+ * Completion: prefill_begin starts the request (ov_infer_request_start_async)
+ * and prefill_end waits for it (ov_infer_request_wait_for) on the device
+ * thread. OpenVINO completes on its own thread; a pollable fence would need
+ * an eventfd written from OpenVINO's callback (Linux) and has no Windows
+ * twin, so the device thread blocks in end, as the design says.
+ */
+#include "backend/backend.h"
+#include "ov/ov_graph.h"
+
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#include <direct.h>
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <sys/stat.h>
+#include <time.h>
+#endif
+
+/* Last: on Windows it defines BOOLEAN as its own enumerator, which breaks
+ * <windows.h> included after it. */
+#include <openvino/c/openvino.h>
+
+#define OVB_MAX_GRAPHS 16
+#define OVB_WAIT_MS    (120 * 1000)
+
+static const DvHost *g_host;
+
+/* ── Small portable pieces (the module links nothing of davros) ──────── */
+
+static unsigned long long now_ns(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (unsigned long long)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+#endif
+}
+
+static void set_err(char *err, size_t cap, const char *what) {
+    if (err && cap) snprintf(err, cap, "%s", what);
+}
+
+/* what plus OpenVINO's last message into err. */
+static void ov_err(char *err, size_t cap, const char *what) {
+    const char *m = ov_get_last_err_msg();
+    if (err && cap) snprintf(err, cap, "%s: %s", what, m && *m ? m : "failed");
+}
+
+static void make_dir(const char *p) {
+#if defined(_WIN32)
+    (void)_mkdir(p);
+#else
+    (void)mkdir(p, 0755);
+#endif
+}
+
+/* The blob cache: $DAVROS_CACHE_DIR/openvino, else
+ * $XDG_CACHE_HOME/davros/openvino, else ~/.cache/davros/openvino
+ * (%LOCALAPPDATA%\davros\openvino on Windows), as the rest of davros
+ * places its caches. Creates the directories. "" when none applies. */
+static void cache_dir(char *out, size_t cap) {
+    const char *d;
+    out[0] = '\0';
+    if ((d = getenv("DAVROS_CACHE_DIR")) && *d) {
+        make_dir(d);
+        snprintf(out, cap, "%s/openvino", d);
+    } else if ((d = getenv("XDG_CACHE_HOME")) && *d) {
+        snprintf(out, cap, "%s/davros", d);
+        make_dir(out);
+        snprintf(out, cap, "%s/davros/openvino", d);
+#if defined(_WIN32)
+    } else if ((d = getenv("LOCALAPPDATA")) && *d) {
+        snprintf(out, cap, "%s/davros", d);
+        make_dir(out);
+        snprintf(out, cap, "%s/davros/openvino", d);
+#endif
+    } else if ((d = getenv("HOME")) && *d) {
+        snprintf(out, cap, "%s/.cache", d);
+        make_dir(out);
+        snprintf(out, cap, "%s/.cache/davros", d);
+        make_dir(out);
+        snprintf(out, cap, "%s/.cache/davros/openvino", d);
+    }
+    if (out[0]) make_dir(out);
+}
+
+/* ── Device ──────────────────────────────────────────────────────────── */
+
+struct DvDevice {
+    ov_core_t         *core;
+    char               name[64];      /* the OpenVINO device: "NPU", "GPU.0", "CPU" */
+    char               full[160];     /* its full name */
+    char               cache[1024];
+    atomic_ullong      busy_ns, steps;
+};
+
+/* The OpenVINO devices, in OpenVINO's order; -1 with the reason in buf. */
+static int ovb_list(char *buf, size_t cap) {
+    ov_core_t *core = NULL;
+    if (ov_core_create(&core) != OK) {
+        ov_err(buf, cap, "ov_core_create");
+        return -1;
+    }
+    ov_available_devices_t devs = { 0 };
+    if (ov_core_get_available_devices(core, &devs) != OK) {
+        ov_err(buf, cap, "ov_core_get_available_devices");
+        ov_core_free(core);
+        return -1;
+    }
+    size_t len = 0;
+    if (buf && cap) buf[0] = '\0';
+    for (size_t i = 0; i < devs.size && buf && len < cap; i++) {
+        char *full = NULL;
+        (void)ov_core_get_property(core, devs.devices[i], ov_property_key_device_full_name, &full);
+        int k = snprintf(buf + len, cap - len, "%zu: %s %s (openvino)\n", i, devs.devices[i],
+                         full ? full : "");
+        if (full) ov_free(full);
+        if (k > 0) len += (size_t)k;
+    }
+    int n = (int)devs.size;
+    ov_available_devices_free(&devs);
+    ov_core_free(core);
+    return n;
+}
+
+/* index -1: the NPU (the device this module is for); else OpenVINO's
+ * device index (ovb_list). DAVROS_OV_DEVICE=<name> overrides both (CPU, GPU:
+ * the same graph on another OpenVINO device, for checking). */
+static DvDevice *ovb_open(int index, char *err, size_t err_cap) {
+    DvDevice *d = (DvDevice *)calloc(1, sizeof(*d));
+    if (!d) { set_err(err, err_cap, "out of memory"); return NULL; }
+    if (ov_core_create(&d->core) != OK) {
+        ov_err(err, err_cap, "ov_core_create");
+        free(d);
+        return NULL;
+    }
+    ov_available_devices_t devs = { 0 };
+    if (ov_core_get_available_devices(d->core, &devs) != OK) {
+        ov_err(err, err_cap, "ov_core_get_available_devices");
+        ov_core_free(d->core);
+        free(d);
+        return NULL;
+    }
+    const char *want = getenv("DAVROS_OV_DEVICE");
+    for (size_t i = 0; i < devs.size && !d->name[0]; i++) {
+        const char *n = devs.devices[i];
+        int pick = want && *want ? strcmp(n, want) == 0
+                 : index < 0 ? strncmp(n, "NPU", 3) == 0 : (size_t)index == i;
+        if (pick) snprintf(d->name, sizeof(d->name), "%s", n);
+    }
+    ov_available_devices_free(&devs);
+    if (!d->name[0]) {
+        snprintf(err, err_cap, "OpenVINO lists no %s device (openvino --list-devices shows what it has)",
+                 want && *want ? want : index < 0 ? "NPU" : "such");
+        ov_core_free(d->core);
+        free(d);
+        return NULL;
+    }
+    char *full = NULL;
+    if (ov_core_get_property(d->core, d->name, ov_property_key_device_full_name, &full) == OK && full) {
+        snprintf(d->full, sizeof(d->full), "%s", full);
+        ov_free(full);
+    } else {
+        snprintf(d->full, sizeof(d->full), "%s", d->name);
+    }
+    cache_dir(d->cache, sizeof(d->cache));
+    return d;
+}
+
+static void ovb_close(DvDevice *d) {
+    if (!d) return;
+    ov_core_free(d->core);
+    free(d);
+}
+
+static const char *ovb_device_name(const DvDevice *d) { return d->full; }
+static size_t ovb_device_memory(const DvDevice *d) { (void)d; return 0; }   /* host RAM */
+
+static const char *ovb_supported(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                                 const MoEConfig *mc) {
+    (void)d;
+    return ov_graph_supported(cfg, w, mc);
+}
+
+/* ── Parts ───────────────────────────────────────────────────────────── */
+
+/* One compiled graph: C rows reading P past positions. */
+typedef struct {
+    int                  P;
+    ov_compiled_model_t *cm;
+    ov_infer_request_t  *rq;
+    /* The IR's weights buffer. The graph's constants are views of it
+     * (ov_tensor_create_from_host_ptr), and a device may keep reading
+     * them after compiling (OpenVINO's CPU plugin does): it lives as long
+     * as the graph, unless the graph came from the blob cache. */
+    OvIr                 ir;
+    atomic_int           ready;      /* 1 once compiled; 2 when its compile failed */
+    double               compile_s;
+} Graph;
+
+struct DvPart {
+    DvDevice                 *d;
+    const Config             *cfg;
+    const TransformerWeights *w;
+    int                       C, max_seq, n_graphs;
+    Graph                     g[OVB_MAX_GRAPHS];
+    float                    *freq;           /* RoPE base frequencies [hd / 2] */
+    float                    *cq, *sq, *ck, *sk, *mask;   /* input staging */
+    float                    *out;            /* [C][dim] the chunk's hidden states */
+    Graph                    *run;            /* the graph of the chunk in flight */
+    DvPrefill                 cur;
+    unsigned long long        t_begin;
+    atomic_int                stop;           /* part_free: the compile thread ends */
+#if defined(_WIN32)
+    HANDLE                    thr;
+#else
+    pthread_t                 thr;
+#endif
+    int                       have_thr;
+};
+
+/* 1 when OpenVINO read compiled model cm from its blob cache (it then
+ * holds no reference to the IR's buffers). */
+static int from_cache(const ov_compiled_model_t *cm) {
+    char *v = NULL;
+    int yes = ov_compiled_model_get_property(cm, "LOADED_FROM_CACHE", &v) == OK && v &&
+              (strcmp(v, "YES") == 0 || strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
+    if (v) ov_free(v);
+    return yes;
+}
+
+/* Builds and compiles graph g of part p. 0, or -1 (g->ready 2). */
+static int compile_one(DvPart *p, Graph *g) {
+    OvIr *ir = &g->ir;
+    memset(ir, 0, sizeof(*ir));
+    char err[256] = "";
+    unsigned long long t0 = now_ns();
+    ov_model_t *model = NULL;
+    ov_tensor_t *wt = NULL;
+    char *xml = NULL;
+    size_t xml_len = 0;
+    int rc = -1;
+    if (ov_graph_build(ir, p->cfg, p->w, p->C, g->P, g_host->dequant, err, sizeof(err)) != 0) goto out;
+    if (!(xml = ovir_finish(ir, &xml_len))) { set_err(err, sizeof(err), "out of memory"); goto out; }
+    int64_t wd = (int64_t)ir->w_n;
+    ov_shape_t ws;
+    if (ov_shape_create(1, &wd, &ws) != OK) { ov_err(err, sizeof(err), "shape"); goto out; }
+    ov_status_e st = ov_tensor_create_from_host_ptr(U8, ws, ir->w, &wt);
+    ov_shape_free(&ws);
+    if (st != OK) { ov_err(err, sizeof(err), "weights tensor"); goto out; }
+    if (ov_core_read_model_from_memory_buffer(p->d->core, xml, xml_len, wt, &model) != OK) {
+        ov_err(err, sizeof(err), "read the graph");
+        goto out;
+    }
+    /* The cache directory is the only property: tools/ov_prefill compiles
+     * the same graph with the same one, so it can fill this cache ahead. */
+    ov_property_t prop = { ov_property_key_cache_dir, p->d->cache };
+    if (ov_core_compile_model_props(p->d->core, model, p->d->name, p->d->cache[0] ? 1 : 0, &prop, &g->cm) != OK) {
+        ov_err(err, sizeof(err), "compile");
+        goto out;
+    }
+    if (ov_compiled_model_create_infer_request(g->cm, &g->rq) != OK) {
+        ov_err(err, sizeof(err), "infer request");
+        goto out;
+    }
+    /* The past inputs hold zeros until a chunk writes its past: a masked
+     * position still enters the attention (a NaN there would spread). */
+    for (int i = 0; g->P && i < 2 * p->cfg->n_layers; i++) {
+        ov_tensor_t *t = NULL;
+        void *dst = NULL;
+        size_t bytes = 0;
+        if (ov_infer_request_get_input_tensor_by_index(g->rq, OV_GRAPH_IN_PAST + (size_t)i, &t) != OK ||
+            ov_tensor_data(t, &dst) != OK || ov_tensor_get_byte_size(t, &bytes) != OK || !dst) {
+            ov_tensor_free(t);
+            ov_err(err, sizeof(err), "past input");
+            goto out;
+        }
+        memset(dst, 0, bytes);
+        ov_tensor_free(t);
+    }
+    rc = 0;
+out:
+    ov_model_free(model);
+    ov_tensor_free(wt);
+    free(xml);
+    if (rc != 0 || from_cache(g->cm)) ovir_free(ir);
+    g->compile_s = (double)(now_ns() - t0) * 1e-9;
+    if (rc == 0) {
+        fprintf(stderr, "[openvino] %s: prompt-chunk graph (%d rows, past %d) ready in %.1f s\n",
+                p->d->name, p->C, g->P, g->compile_s);
+    } else {
+        fprintf(stderr, "[openvino] %s: prompt-chunk graph (%d rows, past %d) failed: %s\n",
+                p->d->name, p->C, g->P, err);
+    }
+    atomic_store(&g->ready, rc == 0 ? 1 : 2);
+    return rc;
+}
+
+/* The compile thread: every graph in order (smallest past first). */
+#if defined(_WIN32)
+static DWORD WINAPI compile_main(LPVOID arg) {
+#else
+static void *compile_main(void *arg) {
+#endif
+    DvPart *p = (DvPart *)arg;
+    for (int i = 0; i < p->n_graphs && !atomic_load(&p->stop); i++)
+        if (compile_one(p, &p->g[i]) != 0 && i == 0) break;   /* the first failed: the rest will */
+#if defined(_WIN32)
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static void ovb_part_free(DvPart *p) {
+    if (!p) return;
+    atomic_store(&p->stop, 1);
+    if (p->have_thr) {
+#if defined(_WIN32)
+        WaitForSingleObject(p->thr, INFINITE);
+        CloseHandle(p->thr);
+#else
+        pthread_join(p->thr, NULL);
+#endif
+    }
+    for (int i = 0; i < p->n_graphs; i++) {
+        if (p->g[i].rq) ov_infer_request_free(p->g[i].rq);
+        if (p->g[i].cm) ov_compiled_model_free(p->g[i].cm);
+        ovir_free(&p->g[i].ir);
+    }
+    free(p->freq); free(p->cq); free(p->sq); free(p->ck); free(p->sk); free(p->mask);
+    free(p->out);
+    free(p);
+}
+
+/* A prefill part of every layer: C = spec->max_rows rows a chunk, graphs
+ * for past 0, C, 2C, 4C, ... below max_seq, and max_seq. The graphs
+ * compile on the part's thread; part_create returns at once. */
+static DvPart *ovb_part_create(DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                               const DvPartSpec *spec, char *err, size_t err_cap) {
+    if (!spec || spec->l0 != 0 || spec->l1 != cfg->n_layers || spec->max_rows < 1 || spec->max_seq < 1) {
+        set_err(err, err_cap, "an OpenVINO part holds every layer");
+        return NULL;
+    }
+    const char *why = ov_graph_supported(cfg, w, spec->mc);
+    if (why) { set_err(err, err_cap, why); return NULL; }
+    DvPart *p = (DvPart *)calloc(1, sizeof(*p));
+    if (!p) { set_err(err, err_cap, "out of memory"); return NULL; }
+    p->d = d;
+    p->cfg = cfg;
+    p->w = w;
+    p->C = spec->max_rows;
+    p->max_seq = spec->max_seq;
+    /* Step 1: the graphs' pasts: 0, then C, 2C, 4C, ... below max_seq,
+     * then max_seq itself, so a chunk at any position has one (a cached
+     * prefix can start a chunk anywhere). */
+    p->g[p->n_graphs++].P = 0;
+    for (int P = p->C; P < p->max_seq && p->n_graphs < OVB_MAX_GRAPHS - 1; P *= 2) p->g[p->n_graphs++].P = P;
+    if (p->max_seq > p->C) p->g[p->n_graphs++].P = p->max_seq;
+    int P_max = p->g[p->n_graphs - 1].P;
+    /* Step 2: staging for the inputs and the output. */
+    const int hd = cfg->dim / cfg->n_heads, half = hd / 2;
+    const size_t C = (size_t)p->C, qw = (size_t)cfg->n_heads * hd, kw = (size_t)cfg->n_kv_heads * hd;
+    p->freq = (float *)malloc((size_t)half * sizeof(float));
+    p->cq = (float *)malloc(C * qw * sizeof(float));
+    p->sq = (float *)malloc(C * qw * sizeof(float));
+    p->ck = (float *)malloc(C * kw * sizeof(float));
+    p->sk = (float *)malloc(C * kw * sizeof(float));
+    p->mask = (float *)malloc(C * ((size_t)P_max + C) * sizeof(float));
+    p->out = (float *)malloc(C * (size_t)cfg->dim * sizeof(float));
+    if (!p->freq || !p->cq || !p->sq || !p->ck || !p->sk || !p->mask || !p->out) {
+        set_err(err, err_cap, "out of memory");
+        ovb_part_free(p);
+        return NULL;
+    }
+    g_host->rope_freqs(p->freq, hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
+    /* Step 3: compile in the background. */
+#if defined(_WIN32)
+    p->thr = CreateThread(NULL, 0, compile_main, p, 0, NULL);
+    p->have_thr = p->thr != NULL;
+#else
+    p->have_thr = pthread_create(&p->thr, NULL, compile_main, p) == 0;
+#endif
+    if (!p->have_thr) {
+        set_err(err, err_cap, "cannot start the compile thread");
+        ovb_part_free(p);
+        return NULL;
+    }
+    fprintf(stderr, "[openvino] %s: compiling %d prompt-chunk graph%s (%d rows; past up to %d) in the "
+            "background; cache %s\n", d->name, p->n_graphs, p->n_graphs == 1 ? "" : "s", p->C, P_max,
+            d->cache[0] ? d->cache : "(none)");
+    return p;
+}
+
+/* The weights live in the compiled graphs (repacked); OpenVINO does not
+ * say how much the device holds. shortcut: the staging buffers only. */
+static size_t ovb_part_memory(const DvPart *p) {
+    if (!p) return 0;
+    const size_t C = (size_t)p->C;
+    return C * (size_t)p->cfg->dim * sizeof(float) * 4;
+}
+
+/* Prefill parts keep no KV. */
+static size_t ovb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const MoEConfig *mc, int l0, int l1) {
+    (void)d; (void)cfg; (void)mc; (void)l0; (void)l1;
+    return 0;
+}
+
+/* A prefill part runs no DvSteps. */
+static int ovb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    (void)p; (void)s;
+    *fence_fd = -1;
+    return -1;
+}
+
+static float *ovb_end(DvPart *p) { (void)p; return NULL; }
+
+static int ovb_set_attention(DvPart *p, DvAttention kind) {
+    (void)p;
+    return kind == DV_ATTN_HEAD ? 0 : -1;
+}
+
+static DvAttention ovb_attention(const DvPart *p) { (void)p; return DV_ATTN_HEAD; }
+
+static void ovb_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned long long *steps) {
+    *busy_ns = d ? atomic_load_explicit(&d->busy_ns, memory_order_relaxed) : 0;
+    *steps = d ? atomic_load_explicit(&d->steps, memory_order_relaxed) : 0;
+}
+
+static int ovb_same_kernel_rows(const DvPart *p, int rows) { (void)p; return rows; }
+
+/* Copies n floats into request rq's input i. 0, or -1. */
+static int put_input(ov_infer_request_t *rq, size_t i, const float *src, size_t n) {
+    ov_tensor_t *t = NULL;
+    void *dst = NULL;
+    if (ov_infer_request_get_input_tensor_by_index(rq, i, &t) != OK) return -1;
+    int rc = ov_tensor_data(t, &dst) == OK && dst ? 0 : -1;
+    if (rc == 0) memcpy(dst, src, n * sizeof(float));
+    ov_tensor_free(t);
+    return rc;
+}
+
+/* Request rq's output i's data, or NULL. */
+static const float *get_output(ov_infer_request_t *rq, size_t i) {
+    ov_tensor_t *t = NULL;
+    void *p = NULL;
+    if (ov_infer_request_get_output_tensor_by_index(rq, i, &t) != OK) return NULL;
+    if (ov_tensor_data(t, &p) != OK) p = NULL;
+    ov_tensor_free(t);   /* the request keeps the tensor */
+    return (const float *)p;
+}
+
+static int ovb_prefill_begin(DvPart *p, const DvPrefill *s) {
+    p->run = NULL;
+    if (!s || s->n < 1 || s->n > p->C || s->pos0 < 0 || !s->x || !s->kv_get || !s->kv_put) return -1;
+    /* Step 1: the smallest compiled past that holds pos0. */
+    Graph *g = NULL;
+    for (int i = 0; i < p->n_graphs; i++) {
+        if (p->g[i].P < s->pos0 || (p->g[i].P == 0 && s->pos0 > 0)) continue;
+        g = &p->g[i];
+        break;
+    }
+    if (s->pos0 + s->n > p->max_seq) return -1;
+    if (!g || atomic_load(&g->ready) != 1) return 1;   /* none, compiling or failed: run it elsewhere */
+    /* Step 2: the inputs. Rows past n are padding: zeros, masked. */
+    const Config *cfg = p->cfg;
+    const int D = cfg->dim, hd = D / cfg->n_heads, L = cfg->n_layers, C = p->C, P = g->P;
+    const size_t qw = (size_t)cfg->n_heads * hd, kw = (size_t)cfg->n_kv_heads * hd;
+    ov_infer_request_t *rq = g->rq;
+    ov_tensor_t *xt = NULL;
+    float *x = NULL;
+    if (ov_infer_request_get_input_tensor_by_index(rq, OV_GRAPH_IN_X, &xt) != OK ||
+        ov_tensor_data(xt, (void **)&x) != OK || !x) {
+        ov_tensor_free(xt);
+        return -1;
+    }
+    memcpy(x, s->x, (size_t)s->n * D * sizeof(float));
+    memset(x + (size_t)s->n * D, 0, (size_t)(C - s->n) * D * sizeof(float));
+    ov_tensor_free(xt);
+    ov_graph_rope(cfg, p->freq, C, s->pos0, s->n, p->cq, p->sq, p->ck, p->sk);
+    ov_graph_mask(C, P, s->pos0, s->n, p->mask);
+    if (put_input(rq, OV_GRAPH_IN_CQ, p->cq, (size_t)C * qw) || put_input(rq, OV_GRAPH_IN_SQ, p->sq, (size_t)C * qw) ||
+        put_input(rq, OV_GRAPH_IN_CK, p->ck, (size_t)C * kw) || put_input(rq, OV_GRAPH_IN_SK, p->sk, (size_t)C * kw) ||
+        put_input(rq, OV_GRAPH_IN_MASK, p->mask, (size_t)C * (size_t)(P + C)))
+        return -1;
+    /* The past K and V straight into the request's input tensors. The
+     * positions from pos0 on keep an earlier chunk's rows (or the zeros
+     * the graph started with): finite, and masked. */
+    for (int i = 0; P && i < 2 * L; i++) {
+        ov_tensor_t *t = NULL;
+        float *dst = NULL;
+        if (ov_infer_request_get_input_tensor_by_index(rq, OV_GRAPH_IN_PAST + (size_t)i, &t) != OK ||
+            ov_tensor_data(t, (void **)&dst) != OK || !dst) {
+            ov_tensor_free(t);
+            return -1;
+        }
+        s->kv_get(s->ud, i / 2, i % 2, dst, P);
+        ov_tensor_free(t);
+    }
+    /* Step 3: start it. */
+    p->t_begin = now_ns();
+    if (ov_infer_request_start_async(rq) != OK) return -1;
+    p->run = g;
+    p->cur = *s;
+    return 0;
+}
+
+static const float *ovb_prefill_end(DvPart *p) {
+    Graph *g = p->run;
+    if (!g) return NULL;
+    p->run = NULL;
+    if (ov_infer_request_wait_for(g->rq, OVB_WAIT_MS) != OK) {
+        fprintf(stderr, "[openvino] %s: a prompt chunk did not finish: %s\n", p->d->name, ov_get_last_err_msg());
+        return NULL;
+    }
+    atomic_fetch_add(&p->d->busy_ns, now_ns() - p->t_begin);
+    atomic_fetch_add(&p->d->steps, 1);
+    const Config *cfg = p->cfg;
+    const float *h = get_output(g->rq, 0);
+    if (!h) return NULL;
+    memcpy(p->out, h, (size_t)p->cur.n * cfg->dim * sizeof(float));
+    /* The chunk's K and V, [n_kv][C][hd] per layer: rows past n are padding. */
+    for (int i = 0; i < 2 * cfg->n_layers; i++) {
+        const float *kv = get_output(g->rq, 1 + (size_t)i);
+        if (!kv) return NULL;
+        p->cur.kv_put(p->cur.ud, i / 2, i % 2, kv, p->C);
+    }
+    return p->out;
+}
+
+static const DvBackendOps g_ops = {
+    sizeof(DvBackendOps), DV_BACKEND_ABI, "openvino",
+    ovb_list, ovb_open, ovb_close, ovb_device_name, ovb_device_memory,
+    ovb_supported, ovb_part_create, ovb_part_free, ovb_part_memory, ovb_kv_bytes_per_pos,
+    ovb_begin, ovb_end, ovb_set_attention, ovb_attention, ovb_busy, ovb_same_kernel_rows,
+    NULL, NULL, NULL,   /* device_driver, device_host_memory, device_free: placement's, not used */
+    NULL, NULL, NULL, NULL,   /* no encoder models */
+    ovb_prefill_begin, ovb_prefill_end,
+};
+
+#if defined(_WIN32)
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char *err, size_t err_cap);
+
+/* Refuses a host of another ABI or another build (the model structs this
+ * module reads must be the ones it was compiled against). */
+const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char *err, size_t err_cap) {
+    static const DvBuild mine = DV_BUILD_THIS;
+    if (dv_host_refused(host, abi, &mine, err, err_cap)) return NULL;
+    if (!host->rope_freqs || !host->dequant) {
+        snprintf(err, err_cap, "the host gave no model helpers");
+        return NULL;
+    }
+    g_host = host;
+    return &g_ops;
+}
