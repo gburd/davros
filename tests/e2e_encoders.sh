@@ -30,7 +30,8 @@
 #     float32 (llama.cpp's CPU GELU goes through F16, 5e-4 and 2.4e-2 away
 #     from both: its values only within 1e-3 and 5e-2), its ids, usage and
 #     order equal; the token budget, deadline and hang-up hold for it too;
-#     a GGUF with a tokenizer model davros lacks is refused at load.
+#     a GGUF with a tokenizer model davros lacks is refused at load, and so
+#     is an encoder whose tokenizer does not load (--embed and --server).
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
@@ -432,26 +433,53 @@ PY
     kill -0 "$SERVER_PID" 2>/dev/null && pass "xlm-r: the server is still up" \
         || fail "xlm-r: the server exited ($(grep -v '^\[API\]' "$TMP/server.log" | tail -2))"
     stop
-    # The same file with its tokenizer model renamed: refused at load, not
-    # encoded with another algorithm. The string is 2 bytes long in both.
-    "$PY" - "$DAVROS_XLMR_RERANK" "$TMP/bad-tok.gguf" <<'PY'
-import sys
-src, dst = sys.argv[1], sys.argv[2]
-with open(src, "rb") as f: head = bytearray(f.read(1 << 20))
-key = b"tokenizer.ggml.model"
-i = head.find(key) + len(key) + 4 + 8   # key, value type, string length
-assert head[i:i + 2] == b"t5"
-head[i:i + 2] = b"zz"
+    # The same file with its tokenizer model renamed (the string is 2 bytes
+    # long in both): refused at load, not encoded with another algorithm.
+    # And with tokenizer.ggml.unknown_token_id outside the vocab: the
+    # tokenizer does not load, and an encoder without one is refused too,
+    # by --embed and --server alike (the server used to start and answer
+    # every request 400).
+    patch_gguf() {
+        find "$TMP" -name bad-tok.gguf -delete
+        "$PY" - "$DAVROS_XLMR_RERANK" "$TMP/bad-tok.gguf" "$1" <<'PY'
+import struct, sys
+src, dst, what = sys.argv[1:4]
+# The metadata: the vocab (6.8 MB in bge-m3) sits before unknown_token_id.
+with open(src, "rb") as f: head = bytearray(f.read(16 << 20))
+def value_at(key):   # the value after a key's length, bytes and u32 type
+    i = head.find(struct.pack("<Q", len(key)) + key)
+    assert i >= 0, key
+    return i + 8 + len(key)
+if what == "model":
+    i = value_at(b"tokenizer.ggml.model") + 4 + 8   # type, string length
+    assert head[i:i + 2] == b"t5"
+    head[i:i + 2] = b"zz"
+else:
+    i = value_at(b"tokenizer.ggml.unknown_token_id")
+    assert struct.unpack_from("<I", head, i)[0] == 4   # GGUF_VAL_UINT32
+    struct.pack_into("<I", head, i + 4, 999999)
 with open(dst, "wb") as o:
     o.write(head)
     with open(src, "rb") as f:
         f.seek(len(head))
         while chunk := f.read(1 << 24): o.write(chunk)
 PY
+    }
+    patch_gguf model || fail "patching tokenizer.ggml.model"
     out=$($BIN --model "$TMP/bad-tok.gguf" --embed "hello" --no-update-check 2>&1); rc=$?
     [ $rc -ne 0 ] && echo "$out" | grep -q "tokenizer 'zz' is not supported" \
         && pass "an unknown tokenizer model is refused at load (exit $rc)" \
         || fail "unknown tokenizer model (exit $rc: $(echo "$out" | tail -2))"
+    patch_gguf unk || fail "patching tokenizer.ggml.unknown_token_id"
+    out=$($BIN --model "$TMP/bad-tok.gguf" --embed "hello" --no-update-check 2>&1); rc=$?
+    [ $rc -eq 1 ] && echo "$out" | grep -q '\[gguf-tok\] ERROR' && echo "$out" | grep -q 'tokenizer did not load' \
+        && pass "an encoder whose tokenizer does not load: --embed exits 1" \
+        || fail "bad unknown_token_id, --embed (exit $rc: $(echo "$out" | tail -2))"
+    out=$(timeout 120 $BIN --model "$TMP/bad-tok.gguf" --server --port "${E2E_PORT:-$((24000 + RANDOM % 10000))}" \
+          --web-ui off --no-update-check 2>&1); rc=$?
+    [ $rc -eq 1 ] && echo "$out" | grep -q '\[gguf-tok\] ERROR' && echo "$out" | grep -q 'tokenizer did not load' \
+        && pass "an encoder whose tokenizer does not load: --server exits 1" \
+        || fail "bad unknown_token_id, --server (exit $rc: $(echo "$out" | grep -v '^\[API\]' | tail -2))"
     find "$TMP" -name bad-tok.gguf -delete
 fi
 echo "=== $n_pass passed, $n_fail failed ==="

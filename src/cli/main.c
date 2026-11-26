@@ -1052,9 +1052,17 @@ int main(int argc, char **argv) {
     } else if (is_gguf) {
         /* Phase 34.5: Auto-load tokenizer from GGUF when no external file given */
         TernaryError terr = tokenizer_load_from_gguf(&t, &gguf_hdr);
-        if (terr == TN_ERR_UNSUPPORTED) {
-            /* A tokenizer davros cannot run exactly: other ids than the model was trained on. */
-            fprintf(stderr, "Error: the model's tokenizer is not supported (see above).\n");
+        /* A tokenizer davros cannot run exactly gives other ids than the
+         * model was trained on. An encoder or a Unigram vocab is refused on
+         * any other load error too: without its tokenizer such a server
+         * answers every text request 400, and --embed fails each line. A
+         * decoder keeps the warning below. */
+        const char *tok_model = gguf_meta_str(&gguf_hdr, "tokenizer.ggml.model");
+        if (terr == TN_ERR_UNSUPPORTED ||
+            (terr != TN_OK && (p.is_encoder || (tok_model && strcmp(tok_model, "t5") == 0)))) {
+            fprintf(stderr, terr == TN_ERR_UNSUPPORTED
+                            ? "Error: the model's tokenizer is not supported (see above).\n"
+                            : "Error: the model's tokenizer did not load (see above).\n");
             run_state_free(s);
             free(s);
             if (mc.is_moe) moe_weights_free(&w, &mc);
