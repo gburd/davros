@@ -54,8 +54,13 @@ davros --quantize SmolLM2-1.7B-Instruct-bf16.gguf smollm2-q4_k_m.gguf --type Q4_
 `--ppl-ctx` tokens (`--ppl-chunks N` takes the first N), each run from
 position 0 with BOS first. The file is llama.cpp's GGUF imatrix, so
 `llama-quantize --imatrix` reads it, and `--imatrix` reads llama-imatrix's
-GGUF and older `.dat` files. It measures dense models on the CPU; MoE
-experts are not measured yet.
+GGUF and older `.dat` files. It measures on the CPU's batched forward pass.
+On a mixture-of-experts model each routed expert gets its own statistics
+(the stacked `ffn_*_exps` tensors hold one set and one count per expert, as
+llama-imatrix writes them), and so does a shared expert (`ffn_*_shexp`); the
+run prints how many experts the text reached. An expert no token picked
+keeps a count of 0, and the quantizer gives it flat weights. MLA models
+(DeepSeek-V2) are not measured yet.
 
 ## Trellis codes (TR1..TR4)
 

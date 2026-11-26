@@ -11,6 +11,9 @@
 #     a quantized source without --allow-requantize);
 #   - with LLAMA_QUANTIZE set (a llama-quantize binary of llama.cpp 7d7f028), each
 #     type's output is byte-identical to llama-quantize's;
+#   - with DAVROS_QUANT_MOE (a high-precision MoE model, e.g. TinyMixtral-4x248M's
+#     Hugging Face directory) set, --imatrix-collect measures every routed expert
+#     (each expert of each stacked ffn_*_exps tensor saw rows);
 #   - with DAVROS_QUANT_HF (a Hugging Face directory) and DAVROS_QUANT_HF_GGUF
 #     (convert_hf_to_gguf.py's BF16 GGUF of it) set, --quantize reads the
 #     directory and its Q4_K_M output has the GGUF's tensor table and data (the
@@ -113,6 +116,19 @@ if $BIN --quantize "$MODEL" "$TMP/tr4c.gguf" --type TR4 --calib "$TMP/calib-long
         fail "TR4 --calib: 1 and 4 threads write the same bytes"
 else
     fail "TR4 --calib quantize ($(tail -1 "$TMP/tr4c.log"))"
+fi
+if [ -n "${DAVROS_QUANT_MOE:-}" ]; then
+    for _ in $(seq 1 20); do cat "$TMP/calib.txt"; done > "$TMP/calib-moe.txt"
+    if $BIN --model "$DAVROS_QUANT_MOE" --imatrix-collect "$TMP/calib-moe.txt" \
+            --imatrix-out "$TMP/im-moe.gguf" --ppl-ctx 128 --ppl-chunks 2 --threads 4 \
+            --no-update-check > "$TMP/im-moe.log" 2>&1; then
+        cov=$(grep -o "[0-9]* expert tensors, [0-9]* of [0-9]* experts" "$TMP/im-moe.log")
+        echo "$cov" | awk '$1 > 0 && $4 == $6 { ok = 1 } END { exit !ok }' &&
+            pass "--imatrix-collect measures every routed expert ($cov)" ||
+            fail "--imatrix-collect measures every routed expert (${cov:-no coverage line})"
+    else
+        fail "--imatrix-collect on a MoE model ($(tail -1 "$TMP/im-moe.log"))"
+    fi
 fi
 if [ -n "${DAVROS_QUANT_HF:-}" ] && [ -n "${DAVROS_QUANT_HF_GGUF:-}" ]; then
     if $BIN --quantize "$DAVROS_QUANT_HF" "$TMP/hf.gguf" --type Q4_K_M > "$TMP/hf.log" 2>&1; then

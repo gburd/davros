@@ -11,9 +11,11 @@
  * the row count.  The result is llama.cpp's GGUF imatrix.
  *
  * The measurement rides on tn_imatrix_hook (transformer/
- * dense_matmul_dispatch.h), NULL outside this mode.
- * shortcut: dense FFNs only (MoE experts run through their own kernels and
- * are not measured); upgrade when the fit mode quantizes MoE models.
+ * dense_matmul_dispatch.h), NULL outside this mode.  MoE layers: each
+ * routed expert's inputs go to its own matrix of the stacked
+ * ffn_{gate,up,down}_exps entry (llama-imatrix's per-expert counts), a
+ * shared expert's to ffn_{gate,up,down}_shexp; an expert no row picked
+ * keeps a count of 0.  MLA (DeepSeek-V2) models are refused.
  */
 
 #include "core/config.h"

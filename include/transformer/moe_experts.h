@@ -47,7 +47,8 @@ typedef struct {
 
 /* 1 if a weight of GGUF type `type` with `n_inner` columns has a row-dot
  * kernel in this executor (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS:
- * n_inner % 256; Q5_0, Q5_1, Q8_0, MXFP4: n_inner % 32). */
+ * n_inner % 256; Q5_0, Q5_1, Q8_0, MXFP4: n_inner % 32; F32, F16, BF16,
+ * against unquantized activations: any n_inner). */
 int moe_experts_type_ok(int type, int n_inner);
 
 /* 1 if every matrix of `job` is supported for model width `dim`. */

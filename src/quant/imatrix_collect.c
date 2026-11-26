@@ -3,7 +3,10 @@
  * llama-imatrix's (tools/imatrix/imatrix.cpp at 7d7f028, collect_imatrix):
  * for each input row x of a projection, in_sum2[j] += x[j]^2, in_sum[j] +=
  * x[j], counts += 1, accumulated in float in row order; output.weight and
- * token_embd.weight are not measured (llama-imatrix's default).
+ * token_embd.weight are not measured (llama-imatrix's default).  A routed
+ * expert's rows go to its own slice of the stacked tensor's entry, as
+ * llama-imatrix does for MUL_MAT_ID (one in_sum2 row and one count per
+ * expert): moe_experts.c hands the hook each (row, expert) pair it runs.
  */
 #include "quant/imatrix_collect.h"
 #include "kv_cache/sliding_window.h"
@@ -15,15 +18,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Projections per layer the hook can see: q, k, v, o, gate, up, down. */
-#define IC_PER_LAYER 7
+/* Projections per layer the hook can see: q, k, v, o, gate, up, down, and
+ * a shared expert's gate, up and down. */
+#define IC_PER_LAYER 10
 
-/* The weight pointer of a projection and the index of the imatrix entry
- * its inputs go to (-1: a row view of a fused tensor already counted under
- * another).  An index, not a pointer: imat_get grows the entry array. */
+/* The weight pointer of a projection, the index of the imatrix entry its
+ * inputs go to (-1: a row view of a fused tensor already counted under
+ * another), and which of the entry's matrices (an expert of a stacked
+ * tensor; 0 otherwise).  An index, not a pointer: imat_get grows the entry
+ * array. */
 typedef struct {
     const tn_i8 *w;
-    int e;
+    int e, mat;
 } IcSlot;
 
 /* The run's state for the hook (one collection at a time, on the device
@@ -38,26 +44,52 @@ static void ic_hook(const tn_i8 *w, const float *x, int n, int n_tokens) {
         if (g_slots[i].e < 0) return;
         ImatEntry *e = &g_set->e[g_slots[i].e];
         if (e->ne0 != n) return;
+        float *s2 = e->in_sum2 + (size_t)g_slots[i].mat * (size_t)n;
+        float *s1 = e->in_sum + (size_t)g_slots[i].mat * (size_t)n;
         for (int r = 0; r < n_tokens; r++) {
             const float *xr = x + (size_t)r * (size_t)n;
-            for (int j = 0; j < n; j++) e->in_sum2[j] += xr[j] * xr[j];
-            for (int j = 0; j < n; j++) e->in_sum[j] += xr[j];
+            for (int j = 0; j < n; j++) s2[j] += xr[j] * xr[j];
+            for (int j = 0; j < n; j++) s1[j] += xr[j];
         }
-        e->counts[0] += n_tokens;
+        e->counts[g_slots[i].mat] += n_tokens;
         return;
     }
 }
 
-/* Adds slot (w, the entry for blk.<l>.<tname> with ne0 columns). */
-static int add_slot(ImatSet *s, int *k, const tn_i8 *w, int l, const char *tname, int ne0) {
+/* Adds slot (w, matrix mat of the entry for blk.<l>.<tname>, which has
+ * ne0 columns and n_mat matrices). */
+static int add_slot_mat(ImatSet *s, int *k, const tn_i8 *w, int l, const char *tname, int ne0,
+                        int mat, int n_mat) {
     char name[GGUF_MAX_KEY_LEN];
     snprintf(name, sizeof(name), "blk.%d.%s", l, tname);
-    ImatEntry *e = tname[0] ? imat_get(s, name, ne0, 1) : NULL;
+    ImatEntry *e = tname[0] ? imat_get(s, name, ne0, n_mat) : NULL;
     if (tname[0] && !e) return -1;
     g_slots[*k].w = w;
     g_slots[*k].e = e ? (int)(e - s->e) : -1;
+    g_slots[*k].mat = mat;
     (*k)++;
     return 0;
+}
+
+static int add_slot(ImatSet *s, int *k, const tn_i8 *w, int l, const char *tname, int ne0) {
+    return add_slot_mat(s, k, w, l, tname, ne0, 0, 1);
+}
+
+/* A MoE layer's routed experts (one slot each for gate, up and down, into
+ * the stacked tensors' entries) and its shared expert. */
+static int add_moe_slots(ImatSet *s, int *k, const TransformerWeights *w, const MoEConfig *mc,
+                         int l, int dim) {
+    const int ne = mc->num_experts, eh = mc->expert_hidden_dim;
+    int rc = 0;
+    for (int e = 0; e < ne && rc == 0; e++)
+        rc = add_slot_mat(s, k, w->moe_w1[l][e], l, "ffn_gate_exps.weight", dim, e, ne) |
+             add_slot_mat(s, k, w->moe_w3[l][e], l, "ffn_up_exps.weight", dim, e, ne) |
+             add_slot_mat(s, k, w->moe_w2[l][e], l, "ffn_down_exps.weight", eh, e, ne);
+    if (rc || mc->n_shared_experts <= 0 || !w->moe_shared_w1 || !w->moe_shared_w1[l]) return rc;
+    const int sh = mc->shared_expert_hidden_dim;
+    return add_slot(s, k, w->moe_shared_w1[l], l, "ffn_gate_shexp.weight", dim) |
+           add_slot(s, k, w->moe_shared_w3[l], l, "ffn_up_shexp.weight", dim) |
+           add_slot(s, k, w->moe_shared_w2[l], l, "ffn_down_shexp.weight", sh);
 }
 
 static int has_tensor(const GGUFHeader *h, int l, const char *tname) {
@@ -71,7 +103,8 @@ static int has_tensor(const GGUFHeader *h, int l, const char *tname) {
  * (gate rows then up rows) once under ffn_up. */
 static int build_slots(ImatSet *s, const GGUFHeader *h, const Config *cfg,
                        const TransformerWeights *w, const MoEConfig *mc) {
-    g_slots = calloc((size_t)cfg->n_layers * IC_PER_LAYER, sizeof(IcSlot));
+    const int per_layer = IC_PER_LAYER + (mc && mc->is_moe ? 3 * mc->num_experts : 0);
+    g_slots = calloc((size_t)cfg->n_layers * (size_t)per_layer, sizeof(IcSlot));
     if (!g_slots) return -1;
     /* attn_output's input: the heads' outputs, n_heads x the model's own
      * head width (Qwen3: key_length 128, not dim / n_heads = 64). */
@@ -83,6 +116,7 @@ static int build_slots(ImatSet *s, const GGUFHeader *h, const Config *cfg,
                  add_slot(s, &k, w->wk[l], l, qkv ? "" : "attn_k.weight", dim) |
                  add_slot(s, &k, w->wv[l], l, qkv ? "" : "attn_v.weight", dim) |
                  add_slot(s, &k, w->wo[l], l, "attn_output.weight", q_cols);
+        if (moe_layer_is_moe(mc, l)) rc |= add_moe_slots(s, &k, w, mc, l, dim);
         if (!moe_layer_is_moe(mc, l)) {
             int fused_up = !has_tensor(h, l, "ffn_gate.weight");
             rc |= add_slot(s, &k, w->w1[l], l, fused_up ? "ffn_up.weight" : "ffn_gate.weight", dim) |
@@ -129,8 +163,10 @@ TernaryError imatrix_collect(const int *tokens, int n_tokens, const ImatCollectO
                              ThreadPool *tp, void (*progress)(int chunk, void *user), void *user,
                              ImatSet *out) {
     memset(out, 0, sizeof(*out));
-    if (!transformer_forward_multi_supported(w, mc) || w->layers_are_ternary || !w->wq) {
-        fprintf(stderr, "Error: --imatrix-collect runs on the batched CPU forward of dense models only\n");
+    if (!transformer_forward_multi_supported(w, mc) || w->layers_are_ternary || !w->wq ||
+        (mc && mc->is_moe && (mc->has_mla || !w->has_expert_quant))) {
+        fprintf(stderr, "Error: --imatrix-collect runs on the batched CPU forward of dense and "
+                        "GQA MoE models only\n");
         return TN_ERR_UNSUPPORTED;
     }
     int n_ctx = opt->n_ctx > 0 ? opt->n_ctx : 512;

@@ -15,8 +15,10 @@
 #include "math/matmul_q6k.h"
 #include "math/q8_0_act.h"
 #include "math/simd_dispatch.h"
+#include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
 #include "core/platform.h"
+#include "transformer/dense_matmul_dispatch.h"   /* tn_imatrix_hook */
 #include "memory/thread_buf.h"
 
 #include <limits.h>
@@ -71,8 +73,18 @@ static int is_kquant(int type) {
            type == GGUF_TYPE_Q5_K || type == GGUF_TYPE_Q3_K || type == GGUF_TYPE_Q2_K;
 }
 
+/* Weights kept in a float format (a high-precision source, as --fit and
+ * --imatrix-collect load it): dotted against the F32 activations as they
+ * are, nothing quantized. */
+static int is_float(int type) {
+    return type == GGUF_TYPE_F32 || type == GGUF_TYPE_F16 || type == GGUF_TYPE_BF16;
+}
+
 static size_t row_bytes(int type, int n_inner) {
     switch (type) {
+    case GGUF_TYPE_F32: return (size_t)n_inner * 4;
+    case GGUF_TYPE_F16:
+    case GGUF_TYPE_BF16: return (size_t)n_inner * 2;
     case GGUF_TYPE_Q4_K: return (size_t)(n_inner / 256) * 144;
     case GGUF_TYPE_Q6_K: return (size_t)(n_inner / 256) * TN_Q6K_BYTES;
     case GGUF_TYPE_IQ2_XXS: return (size_t)(n_inner / 256) * TN_IQ2XXS_BYTES;
@@ -89,12 +101,14 @@ static size_t row_bytes(int type, int n_inner) {
 
 /* bytes of activation blocks needed to quantize an n-vector for `type` */
 static size_t act_bytes(int type, int n) {
+    if (is_float(type)) return (size_t)n * sizeof(float);
     return is_kquant(type) ? (size_t)(n / 256) * sizeof(TnQ8KActBlock)
                            : (size_t)(n / 32)  * sizeof(TnQ8_0ActBlock);
 }
 
 int moe_experts_type_ok(int type, int n_inner) {
     if (n_inner <= 0) return 0;
+    if (is_float(type)) return 1;
     if (is_kquant(type)) return n_inner % 256 == 0;
     if (type == GGUF_TYPE_Q5_0 || type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_Q8_0 ||
         type == GGUF_TYPE_MXFP4)
@@ -109,9 +123,24 @@ int moe_experts_job_ok(const TnMoEExpertJob *j, int dim) {
            moe_experts_type_ok(j->down_type, j->hdim);
 }
 
+/* A F16 or BF16 row against F32 activations: 256 values at a time widened
+ * to F32, then the F32 dot. */
+static float half_rowdot(int type, const uint8_t *row, const float *x, int n) {
+    float buf[256], sum = 0.0f;
+    for (int j0 = 0; j0 < n; j0 += 256) {
+        const int c = n - j0 < 256 ? n - j0 : 256;
+        gguf_dequant(buf, row + (size_t)j0 * 2, type, (size_t)c);
+        sum += tn_vec_dot(buf, x + j0, c);
+    }
+    return sum;
+}
+
 static inline float rowdot(int type, const uint8_t *row, const void *acts,
                            int n_inner, int vq4, int vq8) {
     switch (type) {
+    case GGUF_TYPE_F32: return tn_vec_dot((const float *)(const void *)row, (const float *)acts, n_inner);
+    case GGUF_TYPE_F16:
+    case GGUF_TYPE_BF16: return half_rowdot(type, row, (const float *)acts, n_inner);
     case GGUF_TYPE_Q4_K: return tn_dot_q4k_row_q8k(row, (const TnQ8KActBlock *)acts, n_inner / 256, vq4);
     case GGUF_TYPE_Q6_K: return tn_dot_q6k_row_q8k(row, (const TnQ8KActBlock *)acts, n_inner / 256);
     case GGUF_TYPE_IQ2_XXS: return tn_dot_iq2xxs_q8k(row, (const TnQ8KActBlock *)acts, n_inner / 256);
@@ -159,8 +188,10 @@ static inline void kq_multidot(int type, const uint8_t *row, const TnQ8KActBlock
     else                        tn_dot_q6k_row_q8k_multi(row, acts, n, n_inner / 256, out);
 }
 
-/* Row `row` of x, quantized for a weight of `type`. */
+/* Row `row` of x, quantized for a weight of `type` (as it is for a float
+ * weight). */
 static inline const void *x_acts_for(const MoEPlan *m, int type, int row) {
+    if (is_float(type)) return m->r->x + (size_t)row * m->r->x_stride;
     return is_kquant(type) ? (const void *)(m->xk + (size_t)row * (size_t)(m->dim / 256))
                            : (const void *)(m->x0 + (size_t)row * (size_t)(m->dim / 32));
 }
@@ -277,7 +308,9 @@ static void act_task(void *arg, int thread_id, int start, int end) {
             if (jb->w_gate) tn_vec_mul(h, h, u, jb->hdim);
         }
         if (m->gemm[m->use_exp[us]]) continue;   /* its down GEMM quantizes h itself */
-        if (is_kquant(jb->down_type))
+        if (is_float(jb->down_type))
+            memcpy(dst, h, (size_t)jb->hdim * sizeof(float));
+        else if (is_kquant(jb->down_type))
             tn_quantize_q8k((TnQ8KActBlock *)dst, h, jb->hdim / 256);
         else
             tn_quantize_q8_0_act((TnQ8_0ActBlock *)dst, h, jb->hdim / 32);
@@ -446,7 +479,9 @@ static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
         m->use_off[us] = (int)off;
         m->hq_off[us] = hq_total;
         off += jb->hdim;
-        hq_total += act_bytes(jb->down_type, jb->hdim);
+        /* Rounded so the next use's vector, F32 for a float down matrix,
+         * starts aligned whatever the block size before it. */
+        hq_total += (act_bytes(jb->down_type, jb->hdim) + 63) & ~(size_t)63;
         if (off > INT_MAX) return -1;
     }
 
@@ -511,6 +546,21 @@ static int gemm_pass(MoEPlan *m, int pass, ThreadPool *tp) {
     return 0;
 }
 
+/* --imatrix-collect (quant/imatrix_collect.h): every use's input row to its
+ * expert's gate and up matrices, and its hidden vector to the down matrix,
+ * use by use in row order, on the dispatching thread.  The hook tells the
+ * experts apart by their weight pointers. */
+static void imatrix_rows(const MoEPlan *m) {
+    const TnMoERows *r = m->r;
+    for (int us = 0; us < m->n_uses; us++) {
+        const TnMoEExpertJob *jb = r->experts + m->use_exp[us];
+        const float *x = r->x + (size_t)m->use_row[us] * r->x_stride;
+        if (jb->w_gate) tn_imatrix_hook((const tn_i8 *)jb->w_gate, x, m->dim, 1);
+        tn_imatrix_hook((const tn_i8 *)jb->w_up, x, m->dim, 1);
+        tn_imatrix_hook((const tn_i8 *)jb->w_down, m->g + m->use_off[us], jb->hdim, 1);
+    }
+}
+
 int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPool *tp) {
     if (!r || !r->out || !r->x || !r->experts || !r->pick || !r->weight || r->n_rows <= 0 ||
         r->n_pick <= 0 || r->n_experts <= 0 || dim <= 0)
@@ -528,7 +578,8 @@ int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPo
     for (int a = 0; a < m.n_act; a++) {
         const TnMoEExpertJob *jb = r->experts + m.act[a];
         need_k |= ((jb->w_gate && is_kquant(jb->gate_type)) || is_kquant(jb->up_type));
-        need_0 |= ((jb->w_gate && !is_kquant(jb->gate_type)) || !is_kquant(jb->up_type));
+        need_0 |= ((jb->w_gate && !is_kquant(jb->gate_type) && !is_float(jb->gate_type)) ||
+                   (!is_kquant(jb->up_type) && !is_float(jb->up_type)));
     }
     for (int k = 0; k < r->n_rows; k++) {
         const float *x = r->x + (size_t)k * r->x_stride;
@@ -547,6 +598,7 @@ int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPo
      * dispatch would cost more than the work (~11K elements per layer). */
     if (m.n_uses >= MOE_ACT_DISPATCH_USES) threadpool_dispatch_chunked(tp, act_task, &m, m.n_uses, 1);
     else                                   act_task(&m, 0, 0, m.n_uses);
+    if (tn_imatrix_hook) imatrix_rows(&m);
     if (gemm_pass(&m, 1, tp) != 0) return -1;
     threadpool_dispatch_chunked(tp, phase2_task, &m, dim, 0);
     return 0;

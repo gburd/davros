@@ -221,6 +221,22 @@ static int print_piece(const char *piece, void *ud) {
     return 0;
 }
 
+/* For a MoE model: how many routed experts the text reached, over all
+ * layers (an expert no row picked keeps the quantizer's flat weights). */
+static void print_expert_coverage(const ImatSet *s) {
+    long long seen = 0, total = 0;
+    int tensors = 0;
+    for (int i = 0; i < s->n; i++) {
+        const ImatEntry *e = &s->e[i];
+        if (e->n_mat < 2) continue;
+        tensors++;
+        for (int m = 0; m < e->n_mat; m++) seen += e->counts[m] > 0;
+        total += e->n_mat;
+    }
+    if (tensors)
+        printf("imatrix: %d expert tensors, %lld of %lld experts saw rows\n", tensors, seen, total);
+}
+
 int imatrix_collect_mode(CliApp *app, void *arg) {
     ImatrixRun *r = (ImatrixRun *)arg;
     const char *path = r->args->imatrix_collect;
@@ -253,6 +269,7 @@ int imatrix_collect_mode(CliApp *app, void *arg) {
             fprintf(stderr, "\nError: the engine did not run the imatrix job\n");
         else if (ij.err == TN_OK && imat_save(&ij.set, out) == 0) {
             printf("\nimatrix: %d chunks, %d matrices -> %s\n", ij.set.chunk_count, ij.set.n, out);
+            print_expert_coverage(&ij.set);
             rc = 0;
         }
     }

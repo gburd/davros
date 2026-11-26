@@ -21,6 +21,11 @@
  *     executor: they match an F32 reference of their dequantized weights
  *     within the activation rounding, and rows at once give each row the
  *     bits it gets alone.
+ *  8. F32, F16 and BF16 experts (a high-precision source) run in it too,
+ *     against unquantized activations: they match the F32 reference to
+ *     rounding, and the imatrix hook sees each (row, expert) use once per
+ *     matrix with that use's input (x for gate and up, the hidden vector
+ *     for down).
  *  4. Router weighting options (MoEConfig gating / norm / scale): default =
  *     raw softmax probabilities (DeepSeek-V2-Lite), norm sums the selected
  *     weights to 1 (Qwen3-MoE), scale multiplies, sigmoid gating selects on
@@ -46,6 +51,7 @@
 #include "core/run_state.h"
 #include "core/weights.h"
 #include "speculative/spec_scratch.h"
+#include "transformer/dense_matmul_dispatch.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -695,6 +701,108 @@ static void test_kq_experts(void) {
     free(wf); free(wd);
 }
 
+/* The imatrix hook's record of one call: which weight, and the sum of its
+ * input (enough to tell inputs apart). */
+#define HOOK_MAX 64
+static struct { const tn_i8 *w; int n; double sum; } g_hook[HOOK_MAX];
+static int g_n_hook;
+static void record_hook(const tn_i8 *w, const float *x, int n, int n_tokens) {
+    if (g_n_hook >= HOOK_MAX || n_tokens != 1) { g_n_hook = HOOK_MAX + 1; return; }
+    double s = 0;
+    for (int j = 0; j < n; j++) s += x[j];
+    g_hook[g_n_hook].w = w; g_hook[g_n_hook].n = n; g_hook[g_n_hook].sum = s;
+    g_n_hook++;
+}
+
+static uint16_t f32_to_bf16(float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)(u >> 16); }
+
+/* Float experts (F32, F16, BF16): the fused executor against the F32
+ * reference, and the imatrix hook's view of the uses. */
+static void test_float_experts(void) {
+    enum { FD = 64, FH = 48, FE = 3, FR = 3, FP = 2 };
+    static const int types[3] = { GGUF_TYPE_F32, GGUF_TYPE_F16, GGUF_TYPE_BF16 };
+    unsigned long long r; rng_seed(&r, 5151);
+    const size_t ne = (size_t)FD * FH * FE;
+    float *wf = (float *)malloc(sizeof(float) * ne * 3), *wd = (float *)malloc(sizeof(float) * ne * 3);
+    uint8_t *raw = (uint8_t *)malloc(sizeof(float) * ne * 3);
+    for (int t = 0; t < 3; t++) {
+        const int ty = types[t], eb = ty == GGUF_TYPE_F32 ? 4 : 2;
+        for (size_t i = 0; i < ne * 3; i++) {
+            wf[i] = (rng_float(&r) * 2.0f - 1.0f) * 0.2f;
+            if (ty == GGUF_TYPE_F32) memcpy(raw + i * 4, &wf[i], 4);
+            else {
+                uint16_t h = ty == GGUF_TYPE_F16 ? f32_to_fp16(wf[i]) : f32_to_bf16(wf[i]);
+                memcpy(raw + i * 2, &h, 2);
+                wd[i] = ty == GGUF_TYPE_F16 ? fp16_to_f32(h) : 0.0f;
+                if (ty == GGUF_TYPE_BF16) { uint32_t u = (uint32_t)h << 16; memcpy(&wd[i], &u, 4); }
+            }
+            if (ty == GGUF_TYPE_F32) wd[i] = wf[i];
+        }
+        const uint8_t *g = raw, *u = raw + ne * eb, *dn = raw + 2 * ne * eb;
+        TnMoEExpertJob ex[FE];
+        for (int e = 0; e < FE; e++) {
+            TnMoEExpertJob j = { g + (size_t)e * FH * FD * eb, u + (size_t)e * FH * FD * eb,
+                                 dn + (size_t)e * FD * FH * eb, ty, ty, ty, FH, 1.0f, NULL, NULL, NULL };
+            ex[e] = j;
+        }
+        TEST_ASSERT(moe_experts_job_ok(&ex[0], FD), "float expert jobs supported");
+        static float x[FR][FD], out[FR][FD], h[FR][FP][FH];
+        const int pick[FR][FP] = { { 0, 2 }, { 1, 0 }, { 2, 1 } };
+        const float wgt[FR][FP] = { { 0.7f, 0.3f }, { 0.6f, 0.4f }, { 0.55f, 0.45f } };
+        for (int k = 0; k < FR; k++)
+            for (int i = 0; i < FD; i++) x[k][i] = rng_float(&r) * 2.0f - 1.0f;
+        memset(out, 0, sizeof(out));
+        g_n_hook = 0;
+        tn_imatrix_hook = record_hook;
+        TnMoERows rr = { &out[0][0], &x[0][0], FD, FD, FR, ex, FE, &pick[0][0], &wgt[0][0], FP };
+        TEST_ASSERT(moe_experts_forward_rows(&rr, FD, 0, NULL) == 0, "float experts run");
+        tn_imatrix_hook = NULL;
+        float maxd = 0.0f, maxr = 0.0f;
+        for (int k = 0; k < FR; k++) {
+            float ref[FD] = { 0 };
+            for (int p = 0; p < FP; p++) {
+                const int e = pick[k][p];
+                const float *wg = wd + (size_t)e * FH * FD, *wu = wg + ne, *wn = wd + 2 * ne + (size_t)e * FD * FH;
+                for (int o = 0; o < FH; o++) {
+                    float a = 0.0f, b = 0.0f;
+                    for (int i = 0; i < FD; i++) { a += wg[o * FD + i] * x[k][i]; b += wu[o * FD + i] * x[k][i]; }
+                    h[k][p][o] = a / (1.0f + expf(-a)) * b;
+                }
+                for (int o = 0; o < FD; o++) {
+                    float d = 0.0f;
+                    for (int i = 0; i < FH; i++) d += wn[o * FH + i] * h[k][p][i];
+                    ref[o] += wgt[k][p] * d;
+                }
+            }
+            for (int o = 0; o < FD; o++) {
+                maxr = fmaxf(maxr, fabsf(ref[o]));
+                maxd = fmaxf(maxd, fabsf(out[k][o] - ref[o]));
+            }
+        }
+        printf("  %s experts vs F32 reference: max |diff| %.3g of %.3g\n", gguf_type_name(ty),
+               (double)maxd, (double)maxr);
+        TEST_ASSERT(maxr > 0.0f && maxd <= 1e-3f * maxr, "float experts match the reference");
+        /* Three calls a use (gate, up, down), each use once, with its input. */
+        int seen_ok = g_n_hook == FR * FP * 3;
+        for (int k = 0; seen_ok && k < FR; k++)
+            for (int p = 0; p < FP; p++) {
+                const TnMoEExpertJob *jb = &ex[pick[k][p]];
+                double xs = 0, hs = 0;
+                for (int i = 0; i < FD; i++) xs += x[k][i];
+                for (int i = 0; i < FH; i++) hs += h[k][p][i];
+                int got_g = 0, got_u = 0, got_d = 0;
+                for (int c = 0; c < g_n_hook; c++) {
+                    got_g += g_hook[c].w == (const tn_i8 *)jb->w_gate && g_hook[c].n == FD && fabs(g_hook[c].sum - xs) < 1e-4;
+                    got_u += g_hook[c].w == (const tn_i8 *)jb->w_up && g_hook[c].n == FD && fabs(g_hook[c].sum - xs) < 1e-4;
+                    got_d += g_hook[c].w == (const tn_i8 *)jb->w_down && g_hook[c].n == FH && fabs(g_hook[c].sum - hs) < 1e-3 * (1 + fabs(hs));
+                }
+                seen_ok &= got_g == 1 && got_u == 1 && got_d == 1;
+            }
+        TEST_ASSERT(seen_ok, "the imatrix hook sees each use's gate/up input and down input once");
+    }
+    free(wf); free(wd); free(raw);
+}
+
 int main(void) {
     tn_simd_init();
     printf("=== MoE fused experts / Q8_0-activation kernels ===\n");
@@ -706,5 +814,6 @@ int main(void) {
     RUN_TEST(test_ffn_rows_match_single);
     RUN_TEST(test_gpt_oss_experts);
     RUN_TEST(test_kq_experts);
+    RUN_TEST(test_float_experts);
     TEST_SUMMARY();
 }
