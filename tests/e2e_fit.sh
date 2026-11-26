@@ -229,7 +229,7 @@ mrun() { "$BIN" --model "$MS" --fit-measure "$TMP/mcalib.txt" --ppl-ctx 64 --ppl
             --fit-cache "$TMP/mcache" --threads 4 --no-update-check; }
 mrun > "$TMP/meas1.log" 2>&1 &
 mpid=$!
-for _ in $(seq 1 600); do
+for _ in $(seq 1 3000); do
     grep -q "^\[fit-measure\] 3/" "$TMP/meas1.log" 2>/dev/null && break
     kill -0 "$mpid" 2>/dev/null || break
     sleep 0.2
@@ -253,7 +253,8 @@ for _ in $(seq 1 40); do echo "Snow fell on the mountain pass, and the traveller
 "$BIN" --model "$MS" --fit-measure "$TMP/mcalib2.txt" --ppl-ctx 64 --ppl-chunks 1 \
     --fit-cache "$TMP/mcache" --threads 4 --no-update-check > "$TMP/meas4.log" 2>&1 &
 mpid=$!
-for _ in $(seq 1 600); do
+# Up to 10 min: loading and the reference pass alone can pass 2 min on a loaded host.
+for _ in $(seq 1 3000); do
     grep -q "^\[fit-measure\] 1/" "$TMP/meas4.log" 2>/dev/null && break
     kill -0 "$mpid" 2>/dev/null || break
     sleep 0.2
@@ -263,7 +264,7 @@ grep -q "is complete" "$TMP/meas-same.log" && ! grep -q -E "is complete|resuming
     grep -q "^\[fit-measure\] 1/" "$TMP/meas4.log" &&
     [ "$(find "$MS" -name 'davros-sens-*.json.partial' | wc -l)" -eq 1 ] &&
     pass "another text starts a measurement of its own" ||
-    fail "another text starts its own measurement ($(grep -E 'complete|resuming|Error' "$TMP/meas4.log" | head -2))"
+    fail "another text starts its own measurement ($(grep -E 'complete|resuming|Error' "$TMP/meas4.log" | head -2); last: $(tail -1 "$TMP/meas4.log"); partials: $(find "$MS" -name 'davros-sens-*.json.partial' | wc -l))"
 tm=$(timeout 600 "$BIN" --model "$MS" --fit "$B1" --fit-target disk --fit-cache "$TMP/mcache" \
         --prompt "What is the capital of France?" --max-tokens 12 --temperature 0 --threads 4 \
         --no-update-check 2> /dev/null | tee "$TMP/meas3.log" | sed -n '/^KV cache:/,/^\[gen\]/p')
