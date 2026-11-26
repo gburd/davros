@@ -481,13 +481,13 @@ AVX2_TUS := math/ternary_matmul_avx2 math/ternary_matmul_packed_avx2 \
             core/unpack_avx2 \
             math/matmul_q4k math/matmul_q4k_x8 math/matmul_q2k math/matmul_q8_0 \
             math/matmul_q5_0 math/matmul_q5_1 math/matmul_q2_0 \
-            math/matmul_f16 math/gemm_tiled math/quantize_i8 math/parallel_matmul math/matmul_q6k \
+            math/matmul_f16 math/gemm_tiled_avx2 math/quantize_i8 math/parallel_matmul math/matmul_q6k \
             math/q8_0_act math/kvq4_avx2 math/matmul_nvfp4 math/matmul_iq2xxs \
             math/matmul_kq math/matmul_trellis quant/rht quant/trellis_enc quant/trellis_ldlq
 AVX2_OBJS := $(addprefix build/,$(addsuffix .o,$(AVX2_TUS)))
 
 AVX512_TUS := math/ternary_matmul_packed_avx512 math/ternary_matmul_lut_avx512bw \
-              math/elementwise_avx512 \
+              math/elementwise_avx512 math/gemm_tiled_avx512 \
               math/rmsnorm_avx512 math/softmax_avx512 math/kvq4_avx512
 AVX512_OBJS := $(addprefix build/,$(addsuffix .o,$(AVX512_TUS)))
 
@@ -531,6 +531,12 @@ build/quant/kquant.o: src/quant/kquant.c
 
 # Calibration decides which backends to benchmark from the same macros.
 build/core/calibration.o: src/core/calibration.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DISPATCH_DEFS) -c -o $@ $<
+
+# The tiled GEMM picks its AVX2 or AVX-512 tile (their own TUs, above) by
+# which tn_vec_dot simd_dispatch chose, from the same macros.
+build/math/gemm_tiled.o: src/math/gemm_tiled.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DISPATCH_DEFS) -c -o $@ $<
 

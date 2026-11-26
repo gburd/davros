@@ -1,0 +1,71 @@
+/*
+ * gemm_tiled_avx512.c: the AVX-512 tile of the tiled GEMM
+ * (math/gemm_tiled.c), each pair summed in vec_dot_avx512()'s order. Built
+ * with the AVX-512 flags (Makefile AVX512_TUS), so the portable dist build
+ * runs it on AVX-512 CPUs; empty in a build without AVX-512.
+ */
+#include "math/gemm_tiled_kernels.h"
+#include "core/f16.h"
+
+#if TN_HAS_AVX512
+
+#include <immintrin.h>
+
+/* XXX: gcc at -mtune=generic (the dist build's) folds each weight load
+ * into its three FMAs, 12 loads a step instead of 4 + 3; that made this
+ * tile slower than the AVX2 one in `make dist` (Xeon 8259CL, 16 threads,
+ * 2048 x 8192 x 512 F16: 33-37 ms, against 27-28 ms built -march=native).
+ * The empty asm keeps the loaded vector in a register. */
+#if defined(__GNUC__)
+#  define GT_IN_REG(v) __asm__("" : "+v"(v))
+#else
+#  define GT_IN_REG(v) ((void)0)
+#endif
+
+/* One tile in vec_dot_avx512's order: a 16-lane chain reduced by
+ * _mm512_reduce_add_ps, then at most one 8-lane step whose horizontal sum
+ * is added even when the step does not run (as vec_dot_avx512 adds its
+ * zero acc8), then the scalar tail. 12 accumulators + 3 loads + 1 of 32
+ * zmm. w[] and x[] always hold GT_TM / GT_TN pointers. */
+static inline void gt_tile(float *out, size_t ld, const float *const w[GT_TM],
+                           const float *const x[GT_TN], int rm, int rn, int n) {
+    float r[GT_TN][GT_TM];
+    int j = 0;
+    __m512 acc[GT_TN][GT_TM];
+    for (int t = 0; t < GT_TN; t++)
+        for (int i = 0; i < GT_TM; i++) acc[t][i] = _mm512_setzero_ps();
+    for (; j + 15 < n; j += 16) {
+        __m512 xv[GT_TN];
+        for (int t = 0; t < GT_TN; t++) xv[t] = _mm512_loadu_ps(x[t] + j);
+        for (int i = 0; i < GT_TM; i++) {
+            __m512 wv = _mm512_loadu_ps(w[i] + j);
+            GT_IN_REG(wv);
+            for (int t = 0; t < GT_TN; t++) acc[t][i] = _mm512_fmadd_ps(wv, xv[t], acc[t][i]);
+        }
+    }
+    /* After the 16-lane loop at most one 8-lane step is left (n - j < 16). */
+    const int j8 = j + 8 <= n ? j : -1;
+    if (j8 >= 0) j += 8;
+    for (int t = 0; t < GT_TN; t++)
+        for (int i = 0; i < GT_TM; i++) {
+            r[t][i] = _mm512_reduce_add_ps(acc[t][i]);
+            __m256 a8 = _mm256_setzero_ps();
+            if (j8 >= 0)
+                a8 = _mm256_fmadd_ps(_mm256_loadu_ps(w[i] + j8), _mm256_loadu_ps(x[t] + j8), a8);
+            const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(a8), _mm256_extractf128_ps(a8, 1));
+            const __m128 s2 = _mm_add_ps(s4, _mm_movehdup_ps(s4));
+            r[t][i] += _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)));
+        }
+    /* The scalar tail, one element at a time as tn_vec_dot adds it. */
+    for (int t = 0; t < rn; t++)
+        for (int i = 0; i < rm; i++) {
+            float s = r[t][i];
+            for (int k = j; k < n; k++) s += w[i][k] * x[t][k];
+            out[(size_t)t * ld + i] = s;
+        }
+}
+
+#define GT_TASK tn_gemm_tiled_task_avx512
+#include "gemm_tiled_task.inc"
+
+#endif /* TN_HAS_AVX512 */

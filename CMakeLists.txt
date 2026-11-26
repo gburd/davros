@@ -335,6 +335,9 @@ set(MATH_SOURCES
     src/math/batched_matmul.c
     src/math/batched_matmul_f16.c
     src/math/gemm_tiled.c
+    src/math/gemm_tiled_avx2.c
+    src/math/gemm_tiled_avx512.c
+    src/math/gemm_tiled_neon.c
     src/math/batched_matmul_classifier.c
     src/math/lora_matmul.c
 )
@@ -783,13 +786,13 @@ if(DAVROS_DIST AND NOT MSVC)
         src/core/unpack_avx2.c
         src/math/matmul_q4k.c src/math/matmul_q4k_x8.c src/math/matmul_q2k.c src/math/matmul_q8_0.c
         src/math/matmul_q5_0.c src/math/matmul_q5_1.c src/math/matmul_q6k.c
-        src/math/matmul_f16.c src/math/gemm_tiled.c src/math/quantize_i8.c src/math/parallel_matmul.c
+        src/math/matmul_f16.c src/math/gemm_tiled_avx2.c src/math/quantize_i8.c src/math/parallel_matmul.c
         src/math/q8_0_act.c src/math/kvq4_avx2.c src/math/matmul_nvfp4.c src/math/matmul_iq2xxs.c
         src/math/matmul_kq.c src/math/matmul_trellis.c src/quant/rht.c src/quant/trellis_enc.c
         src/quant/trellis_ldlq.c)
     set(DAVROS_AVX512_SRCS
         src/math/ternary_matmul_packed_avx512.c src/math/ternary_matmul_lut_avx512bw.c
-        src/math/elementwise_avx512.c
+        src/math/elementwise_avx512.c src/math/gemm_tiled_avx512.c
         src/math/rmsnorm_avx512.c src/math/softmax_avx512.c src/math/kvq4_avx512.c)
     set_source_files_properties(${DAVROS_AVX2_SRCS} PROPERTIES
         COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
@@ -804,7 +807,7 @@ if(DAVROS_DIST AND NOT MSVC)
         COMPILE_OPTIONS "-mavx512vnni;-mavx512vl;-mf16c")
     set_source_files_properties(src/math/ternary_matmul_packed_avx_vnni.c PROPERTIES
         COMPILE_OPTIONS "-mavxvnni")
-    set_source_files_properties(src/math/simd_dispatch.c src/core/calibration.c PROPERTIES
+    set_source_files_properties(src/math/simd_dispatch.c src/core/calibration.c src/math/gemm_tiled.c PROPERTIES
         COMPILE_DEFINITIONS "TN_FORCE_DISPATCH_ALL")
     target_link_options(davros PRIVATE -static-libstdc++ -static-libgcc)
 endif()
