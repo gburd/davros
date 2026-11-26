@@ -757,6 +757,17 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     if (cd && !pp.auto_fit) {
         double budget = 0;
         int fit = fit_cpu_context(cfg, mc, cpu_layers, o->slots, ctx_len, max_seq, &budget);
+        if (fit == 0 && pp.auto_pipe && o->gpu_layers == GPU_LAYERS_UNSET) {
+            /* auto chose this split, and the CPU's own path already holds
+             * the model and its KV: serve there rather than refuse. */
+            printf("[placement] auto: the split's %d CPU layers need more KV for %d request%s than "
+                   "their budget, %.2f GB: the model runs on the CPU alone\n", cpu_layers, o->slots,
+                   o->slots == 1 ? "" : "s", budget / 1e9);
+            cpu->close(cd);
+            ops->close(gd);
+            ctx->placement = "single";
+            return 0;
+        }
         if (fit == 0) {
             fprintf(stderr, "Error: --device %s: the KV cache of the %d CPU layers for %d request%s "
                     "does not fit in its budget, %.2f GB (--kv-ram-fraction); use a smaller "
