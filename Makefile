@@ -483,7 +483,8 @@ AVX2_TUS := math/ternary_matmul_avx2 math/ternary_matmul_packed_avx2 \
             math/matmul_q5_0 math/matmul_q5_1 math/matmul_q2_0 \
             math/matmul_f16 math/gemm_tiled_avx2 math/quantize_i8 math/parallel_matmul math/matmul_q6k \
             math/q8_0_act math/kvq4_avx2 math/matmul_nvfp4 math/matmul_iq2xxs \
-            math/matmul_kq math/matmul_trellis quant/rht quant/trellis_enc quant/trellis_ldlq
+            math/matmul_kq math/matmul_trellis quant/rht quant/trellis_enc quant/trellis_ldlq \
+            core/isa_need
 AVX2_OBJS := $(addprefix build/,$(addsuffix .o,$(AVX2_TUS)))
 
 AVX512_TUS := math/ternary_matmul_packed_avx512 math/ternary_matmul_lut_avx512bw \
@@ -498,6 +499,15 @@ $(AVX2_OBJS): build/%.o: src/%.c
 $(AVX512_OBJS): build/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(ISA_AVX512) -c -o $@ $<
+
+# core/isa_need.c records the most demanding flags a TU gets without a
+# run-time check (it is in AVX2_TUS); core/isa_check.c compares them with the
+# CPU before main, so it is built for plain x86-64 and runs on any x86 CPU.
+ifneq ($(filter x86_64,$(UNAME_M)),)
+build/core/isa_check.o: src/core/isa_check.c
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -march=% -mtune=%,$(CFLAGS)) -march=x86-64 -mtune=generic -mno-avx -c -o $@ $<
+endif
 
 # RISC-V vector kernels: this file alone is built for RVV 1.0 with Zvfhmin;
 # its callers check tn_cpu_use_rvv() first.  Elsewhere it compiles empty.

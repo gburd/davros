@@ -5,6 +5,24 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-26.
 
+### 2026-11-26 — Any GGUF model died with SIGILL on an x86 CPU without AVX2
+
+- On meh (Xeon E5-2697 v2: AVX and F16C, no AVX2 or FMA) `davros --model smollm2-q8_0.gguf
+  --prompt ...` exited 132 after loading: `dot_q8_0_row` ran `vpmovsxbd ymm`, and the forward
+  pass's `tn_quantize_q8_0_act` ran `vbroadcastss ymm` (AVX2). The Makefile builds the kernel
+  TUs (`AVX2_TUS`) with `-mavx2 -mfma -mf16c` on every x86 host, so their `#if TN_HAS_AVX2`
+  paths compile in whatever the CPU has, and the direct-call kernels (matmul_q*, q8_0_act,
+  matmul_f16, parallel_matmul) never ask the CPU. simd_dispatch's runtime choice only covers the
+  ops behind its function pointers. A `-march=native` binary copied to an older CPU fails the
+  same way with AVX-512.
+- Fix (step 1): core/isa_check.c, built for plain x86-64, compares the features the build's
+  flags define (core/isa_need.c, compiled with the kernel TUs' flags) with CPUID and XCR0
+  before main, and exits 1 with a message naming what is missing. `TN_CPU_DISABLE=avx2,...`
+  pretends the CPU lacks features (test_isa_check, golden_regression) and also masks
+  `tn_cpu_features_detect()`.
+- Prevention: every TU built with ISA flags beyond the baseline is either reached only through a
+  run-time CPU check or counted by the start-up check; a new kernel TU goes into `AVX2_TUS`
+  (which isa_need.c is part of) or checks the CPU itself.
 ### 2026-11-26 — one CUDA out of memory failed every later encoder request
 
 - Review of wip/w5-gpuenc (F1): `cu_enc_run`'s scratch allocation failed once (bge-m3 F32 on a

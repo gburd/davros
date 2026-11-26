@@ -50,6 +50,7 @@
 #include "transformer/embed.h"
 #include "cli/model_load.h"
 #include "cli/fit_cmd.h"
+#include "core/isa_check.h"
 #include "cli/quantize_cmd.h"
 #include "api/served_model.h"
 #include "cli/repl.h"
@@ -504,6 +505,7 @@ static int repl_mode(CliApp *app, void *arg) {
 }
 
 int main(int argc, char **argv) {
+    tn_isa_require();   /* also a constructor where the compiler has them */
     {   /* GGUF tensor data is used in host byte order. */
         const char *be = tn_big_endian_host_error();
         if (be) { fprintf(stderr, "%s\n", be); return 1; }
@@ -552,6 +554,8 @@ int main(int argc, char **argv) {
     if (args.show_version) {
         printf("davros %s\n", DAVROS_VERSION_STR);
         printf("SIMD backend (this CPU): %s\n", tn_simd_init());
+        char isa[256];
+        printf("Built for: %s\n", tn_isa_names(tn_isa_needed(), isa, (int)sizeof(isa)));
         printf("libxtc %s\n", davros_rt_version());
         printf("TLS (--tls-cert): %s\n", conn_tls_available() ? "openssl" : "none (built without OpenSSL)");
         return 0;

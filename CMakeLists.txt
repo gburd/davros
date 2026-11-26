@@ -287,6 +287,8 @@ set(CORE_SOURCES
     src/core/src_model.c
     src/core/hf_config.c
     src/core/lora_load.c
+    src/core/isa_check.c
+    src/core/isa_need.c
 )
 
 set(MATH_SOURCES
@@ -793,7 +795,7 @@ if(DAVROS_DIST AND NOT MSVC)
         src/math/matmul_f16.c src/math/gemm_tiled_avx2.c src/math/quantize_i8.c src/math/parallel_matmul.c
         src/math/q8_0_act.c src/math/kvq4_avx2.c src/math/matmul_nvfp4.c src/math/matmul_iq2xxs.c
         src/math/matmul_kq.c src/math/matmul_trellis.c src/quant/rht.c src/quant/trellis_enc.c
-        src/quant/trellis_ldlq.c)
+        src/quant/trellis_ldlq.c src/core/isa_need.c)
     set(DAVROS_AVX512_SRCS
         src/math/ternary_matmul_packed_avx512.c src/math/ternary_matmul_lut_avx512bw.c
         src/math/elementwise_avx512.c src/math/gemm_tiled_avx512.c
@@ -819,6 +821,11 @@ if(NOT MSVC)
     # After the dist block's set_source_files_properties, which would replace
     # COMPILE_OPTIONS: append, so both the ISA flags and this one apply.
     set_property(SOURCE ${DAVROS_NO_FMA_CONTRACT_SRCS} APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
+# The start-up ISA check runs before main on any x86-64 CPU (core/isa_check.h).
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64)" AND NOT MSVC)
+    set_property(SOURCE src/core/isa_check.c APPEND PROPERTY COMPILE_OPTIONS
+        -march=x86-64 -mtune=generic -mno-avx)
 endif()
 # RISC-V: the vector kernels carry RVV 1.0 + Zvfhmin; the callers pick them
 # at run time (cpu_features.h tn_cpu_use_rvv).

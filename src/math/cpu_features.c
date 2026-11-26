@@ -11,6 +11,7 @@
 /* ── x86-64 CPUID detection ───────────────────────────────────────────────── */
 #if TN_ARCH_X86
 #include "core/x86_cpuid.h"
+#include "core/isa_check.h"
 
 /*
  * CPUID leaf/sub-leaf/register/bit positions for each feature:
@@ -62,6 +63,25 @@ static void detect_x86(TnCpuFeatures *f) {
         f->avx_vnni    = os_avx    && ((eax >> 4) & 1);
         f->avx512bf16  = os_avx512 && ((eax >> 5) & 1);
     }
+}
+
+/* Each flag says a kernel set may run, so it needs every feature that set
+ * was compiled with: the AVX2 kernels are built with -mavx2 -mfma -mf16c,
+ * the AVX-512 ones also with -mavx512{f,bw,vl,dq} (Knights Landing has F
+ * without the rest).  tn_isa_cpu() also drops what TN_CPU_DISABLE names. */
+static void apply_isa_mask(TnCpuFeatures *f) {
+    const uint32_t isa = tn_isa_cpu();
+    const uint32_t avx2_set = TN_ISA_AVX2 | TN_ISA_FMA | TN_ISA_F16C;
+    const uint32_t avx512_set = TN_ISA_AVX512F | TN_ISA_AVX512BW | TN_ISA_AVX512VL |
+                                TN_ISA_AVX512DQ;
+    f->avx2 = f->avx2 && (isa & avx2_set) == avx2_set;
+    f->avx512f = f->avx512f && f->avx2 && (isa & avx512_set) == avx512_set;
+    f->avx512bw = f->avx512bw && f->avx512f;
+    f->avx512vnni = f->avx512vnni && f->avx512f && (isa & TN_ISA_AVX512VNNI);
+    f->avx512vbmi = f->avx512vbmi && f->avx512f && (isa & TN_ISA_AVX512VBMI);
+    f->avx512bf16 = f->avx512bf16 && f->avx512f && (isa & TN_ISA_AVX512BF16);
+    f->avx512fp16 = f->avx512fp16 && f->avx512f && (isa & TN_ISA_AVX512FP16);
+    f->avx_vnni = f->avx_vnni && f->avx2 && (isa & TN_ISA_AVXVNNI);
 }
 
 #if TN_HAS_AVX512VBMI || TN_HAS_AVX512VNNI
@@ -264,6 +284,7 @@ const TnCpuFeatures *tn_cpu_features_detect(void) {
         g_features.avx512vnni = false;
     }
 #endif
+    apply_isa_mask(&g_features);
 #endif
 
 #if TN_ARCH_ARM

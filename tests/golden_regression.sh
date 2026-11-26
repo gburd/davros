@@ -112,6 +112,25 @@ else
     n_fail=$((n_fail + 1))
 fi
 
+echo "--- a CPU without a feature the build uses: a message and exit 1, not SIGILL ---"
+# TN_CPU_DISABLE makes this CPU look as if it lacked the build's last feature
+# (the most demanding one: "Built for:" lists them in order).
+last=$($BIN --version 2>/dev/null | sed -n 's/^Built for: //p' | awk -F', ' '{print $NF}')
+if [ -z "$last" ] || [ "$last" = none ]; then
+    echo "  [SKIP] this build needs no optional x86 feature"
+else
+    out=$(TN_CPU_DISABLE="$last" $BIN --model "$MODEL" --prompt "The capital of France is" \
+          --max-tokens 4 --temperature 0 --threads 2 --no-update-check 2>&1)
+    rc=$?
+    if [ "$rc" = 1 ] && echo "$out" | grep -q "this CPU lacks $last"; then
+        echo "  [PASS] TN_CPU_DISABLE=$last: exit 1 naming $last"
+        n_pass=$((n_pass + 1))
+    else
+        echo "  [FAIL] TN_CPU_DISABLE=$last: rc=$rc $(echo "$out" | tail -2)"
+        n_fail=$((n_fail + 1))
+    fi
+fi
+
 echo "--- JSON mode: syntactic validity ---"
 out=$(run_once "auto" "4" "Return a JSON object with a single key 'ok' set to true." "--json")
 if command -v python3 >/dev/null 2>&1; then
