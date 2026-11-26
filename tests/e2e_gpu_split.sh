@@ -270,8 +270,11 @@ if [ -n "$LVP" ]; then
     # part (its memory is host RAM: 1.15 GB of F32 weights and KV) fits,
     # and the CPU's copy's KV for 4 requests does not fit what is left, so
     # data is not a choice (2026-11-25: auto picked modes that the host's
-    # RAM could not hold).
-    DAVROS_TEST_FREE_RAM=1610612736 start_server --device "vulkan:$LVP" --parallel 4 --gpu-layers all || exit 1
+    # RAM could not hold). That decision never compared data, so it is not
+    # cached: a later start with the RAM back probes again.
+    mkdir -p "$TMP/cache"
+    DAVROS_CACHE_DIR="$TMP/cache" DAVROS_TEST_FREE_RAM=1610612736 \
+        start_server --device "vulkan:$LVP" --parallel 4 --gpu-layers all || exit 1
     devs=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
            python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["placement"]["devices"])')
     stop_server
@@ -279,6 +282,12 @@ if [ -n "$LVP" ]; then
         pass "auto, 1.5 GB of RAM free: not data, the GPU alone"
     else
         fail "auto, 1.5 GB of RAM free: devices $devs, $(grep -c 'not data' "$TMP/server.log") 'not data' lines"
+    fi
+    if [ -z "$(ls -A "$TMP/cache/placement" 2>/dev/null)" ] &&
+       grep -q '^\[placement\] auto: not cached: ' "$TMP/server.log"; then
+        pass "auto, data left out for RAM: the decision is not cached"
+    else
+        fail "auto, data left out for RAM: cache holds $(ls "$TMP/cache/placement" 2>/dev/null | wc -l) entries"
     fi
 else
     echo "  (llvmpipe not listed: the slow-GPU checks skipped)"

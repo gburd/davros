@@ -459,8 +459,9 @@ static int data_room(const Config *cfg, const MoEConfig *mc, const DeviceSetupOp
  * which devices serve it. The decision comes from the placement cache
  * (engine/placement_cache.h) when it holds one for this model, host and
  * shape and --placement-reprobe is not given; else from probe_fit, and is
- * stored. Leaves the numbers in ctx's probe fields in data mode's part
- * order (CPU first) and the decision in ctx->auto_*. Logs both. A probe
+ * stored unless data was left out for RAM. Leaves the numbers in ctx's
+ * probe fields in data mode's part order (CPU first) and the decision in
+ * ctx->auto_*. Logs both. A probe
  * that fails: PLACEMENT_GPU, with a warning.
  * Data mode needs the CPU's copy's KV for --parallel requests in the RAM
  * left once the GPU's part exists (an integrated GPU's part took its share
@@ -487,7 +488,11 @@ static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tran
     int cached = have_dir && !o->reprobe && placement_cache_load(dir, key, o->slots, &e);
     if (!cached && probe_fit(ctx, cd, cfg, w, mc, o, rows, data_no_room, &e) != 0) return PLACEMENT_GPU;
     double probe_ms = cached ? 0 : (secs_now() - t0) * 1e3;
-    if (!cached && have_dir && placement_cache_save(dir, key, &e) != 0)
+    /* A probe that left data out for want of RAM never compared it, so its
+     * choice must not stand for a start with the RAM back. */
+    if (!cached && have_dir && data_no_room)
+        printf("[placement] auto: not cached: data was left out for RAM, so the next start probes again\n");
+    else if (!cached && have_dir && placement_cache_save(dir, key, &e) != 0)
         fprintf(stderr, "Warning: [placement] auto: could not write the decision to %s\n", dir);
     PlacementChoice *ch = &e.choice;
     if (cached && data_no_room && ch->pick == PLACEMENT_DATA) {
