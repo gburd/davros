@@ -521,6 +521,22 @@ static void test_pick_stable_tie(void) {
     TEST_ASSERT(!placement_tie(&c.data), "no tie");
 }
 
+/* Rewrites the cache line at path with its field i (0-based, by spaces)
+ * replaced by v. */
+static void edit_field(const char *path, int i, const char *v) {
+    char line[1024] = "", out[1100] = "";
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    if (!fgets(line, sizeof(line), f)) line[0] = '\0';
+    fclose(f);
+    size_t len = 0;
+    int k = 0;
+    for (char *t = strtok(line, " \n"); t; t = strtok(NULL, " \n"), k++)
+        len += (size_t)snprintf(out + len, sizeof(out) - len, "%s%s", k ? " " : "", k == i ? v : t);
+    f = fopen(path, "w");
+    if (f) { fprintf(f, "%s\n", out); fclose(f); }
+}
+
 /* The placement cache: a saved decision comes back bit for bit under its
  * key; another model, driver, thread count or --parallel is another key;
  * a damaged file is a miss. */
@@ -557,17 +573,31 @@ static void test_cache(void) {
     char path[1200];
     snprintf(path, sizeof(path), "%s/%016llx", got_dir, (unsigned long long)key);
     remove(path);
-    TEST_ASSERT(placement_cache_load(got_dir, key, &back) == 0, "nothing saved: a miss");
+    TEST_ASSERT(placement_cache_load(got_dir, key, 4, &back) == 0, "nothing saved: a miss");
     TEST_ASSERT(placement_cache_save(got_dir, key, &e) == 0, "saved");
     memset(&back, 0, sizeof(back));
-    TEST_ASSERT(placement_cache_load(got_dir, key, &back) == 1, "a hit");
+    TEST_ASSERT(placement_cache_load(got_dir, key, 4, &back) == 1, "a hit");
     TEST_ASSERT(memcmp(&back.choice, &e.choice, sizeof(e.choice)) == 0 && back.t1[1] == e.t1[1] &&
                 back.tn[0] == e.tn[0] && back.drag[1] == e.drag[1] && back.probe_rows == 4,
                 "the entry comes back exactly");
-    TEST_ASSERT(placement_cache_load(got_dir, key ^ 1, &back) == 0, "another key: a miss");
+    TEST_ASSERT(placement_cache_load(got_dir, key ^ 1, 4, &back) == 0, "another key: a miss");
+    /* Hand edits a well-formed line can carry: a comparison's mode index
+     * past the name tables (field 9, the CPU comparison's challenger), a
+     * rate that is not a number (field 6, the GPU's tok/s), and data's CPU
+     * requests over --parallel (field 4). */
+    edit_field(path, 9, "9");
+    TEST_ASSERT(placement_cache_load(got_dir, key, 4, &back) == 0, "a comparison index of 9: a miss");
+    TEST_ASSERT(placement_cache_save(got_dir, key, &e) == 0, "saved again");
+    edit_field(path, 6, "nan");
+    TEST_ASSERT(placement_cache_load(got_dir, key, 4, &back) == 0, "a rate of nan: a miss");
+    TEST_ASSERT(placement_cache_save(got_dir, key, &e) == 0, "saved again");
+    edit_field(path, 4, "5");
+    TEST_ASSERT(placement_cache_load(got_dir, key, 4, &back) == 0, "5 requests on the CPU of 4: a miss");
+    TEST_ASSERT(placement_cache_save(got_dir, key, &e) == 0 && placement_cache_load(got_dir, key, 4, &back) == 1,
+                "an unedited line still loads");
     FILE *f = fopen(path, "w");
     if (f) { fputs("davros-placement 3 00000000 0 1\n", f); fclose(f); }
-    TEST_ASSERT(placement_cache_load(got_dir, key, &back) == 0, "a truncated file: a miss");
+    TEST_ASSERT(placement_cache_load(got_dir, key, 4, &back) == 0, "a truncated file: a miss");
     remove(path);
     unsetenv("DAVROS_CACHE_DIR");
 }

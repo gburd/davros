@@ -59,8 +59,10 @@ uint64_t placement_cache_key(const PlacementKey *k);
  * there is no home or the directory cannot be made. */
 int placement_cache_dir(char *buf, size_t cap);
 
-/* 1 with *e filled when dir holds a well-formed entry for key, else 0. */
-int placement_cache_load(const char *dir, uint64_t key, PlacementEntry *e);
+/* 1 with *e filled when dir holds a well-formed entry for key, else 0.
+ * Well-formed: every mode index in range, every number finite, and data's
+ * CPU requests at most slots (--parallel). */
+int placement_cache_load(const char *dir, uint64_t key, int slots, PlacementEntry *e);
 
 /* Writes the entry for key (temp file and rename). 0 or -1. */
 int placement_cache_save(const char *dir, uint64_t key, const PlacementEntry *e);

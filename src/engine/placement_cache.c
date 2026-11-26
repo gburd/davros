@@ -7,6 +7,7 @@
 #include "runtime/file_io.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,7 +92,28 @@ int placement_cache_save(const char *dir, uint64_t key, const PlacementEntry *e)
     return davros_file_replace(path, line, (size_t)w);
 }
 
-int placement_cache_load(const char *dir, uint64_t key, PlacementEntry *e) {
+/* A comparison as placement_pick_stable makes one: modes -1..2 (-1: not
+ * compared), finite numbers, won 0 or 1. */
+static int cmp_ok(const PlacementCmp *c) {
+    return c->a >= -1 && c->a <= PLACEMENT_DATA && c->b >= -1 && c->b <= PLACEMENT_DATA && isfinite(c->gain) &&
+           isfinite(c->spread) && isfinite(c->need) && (c->won == 0 || c->won == 1);
+}
+
+/* Every field of a parsed entry in the range the probe gives it: the
+ * modes index name tables in the log and /v1/config. */
+static int entry_ok(const PlacementEntry *x, int slots) {
+    const PlacementChoice *c = &x->choice;
+    int ok = c->pick >= PLACEMENT_GPU && c->pick <= PLACEMENT_DATA && c->rounds >= 1 && c->rounds <= 64 &&
+             c->cpu_rows >= 0 && c->cpu_rows <= slots && x->probe_rows >= 1 && cmp_ok(&c->cpu) &&
+             cmp_ok(&c->data);
+    for (int i = 0; i < 3; i++) ok = ok && isfinite(c->tps[i]) && c->tps[i] >= 0;
+    for (int i = 0; i < 2; i++)
+        ok = ok && x->t1[i] > 0 && isfinite(x->t1[i]) && x->tn[i] > 0 && isfinite(x->tn[i]) &&
+             x->drag[i] >= 1 && isfinite(x->drag[i]);
+    return ok;
+}
+
+int placement_cache_load(const char *dir, uint64_t key, int slots, PlacementEntry *e) {
     char path[1024], *text = NULL;
     if (entry_path(path, sizeof(path), dir, key) != 0) return 0;
     if (davros_file_read(path, 4096, &text, NULL) != 0) return 0;
@@ -110,10 +132,7 @@ int placement_cache_load(const char *dir, uint64_t key, PlacementEntry *e) {
     snprintf(got, sizeof(got), "%s %s", tag, ver);
     /* Another version, another key, a truncated or edited file: a miss, so
      * the caller probes and rewrites it. */
-    if (n != 28 || strcmp(got, PLACEMENT_CACHE_TAG) != 0 || k != key || c->pick < PLACEMENT_GPU ||
-        c->pick > PLACEMENT_DATA || x.probe_rows < 1 || !(x.t1[0] > 0) || !(x.tn[0] > 0) ||
-        !(x.t1[1] > 0) || !(x.tn[1] > 0) || !(x.drag[0] >= 1) || !(x.drag[1] >= 1))
-        return 0;
+    if (n != 28 || strcmp(got, PLACEMENT_CACHE_TAG) != 0 || k != key || !entry_ok(&x, slots)) return 0;
     *e = x;
     return 1;
 }

@@ -484,7 +484,7 @@ static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tran
     uint64_t key = have_dir ? fit_key(ops, ctx->part_dev[0], o) : 0;
     PlacementEntry e;
     double t0 = secs_now();
-    int cached = have_dir && !o->reprobe && placement_cache_load(dir, key, &e);
+    int cached = have_dir && !o->reprobe && placement_cache_load(dir, key, o->slots, &e);
     if (!cached && probe_fit(ctx, cd, cfg, w, mc, o, rows, data_no_room, &e) != 0) return PLACEMENT_GPU;
     double probe_ms = cached ? 0 : (secs_now() - t0) * 1e3;
     if (!cached && have_dir && placement_cache_save(dir, key, &e) != 0)
